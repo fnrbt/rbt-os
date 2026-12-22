@@ -400,11 +400,20 @@ class BeamBuilder:
     def is_ne_exact(self, fail: int, a: Op, b: Op) -> None:
         self.emit(OP_IS_NE_EXACT, F(fail), a, b)
 
+    def is_lt(self, fail: int, a: Op, b: Op) -> None:
+        self.emit(OP_IS_LT, F(fail), a, b)
+
+    def is_ge(self, fail: int, a: Op, b: Op) -> None:
+        self.emit(OP_IS_GE, F(fail), a, b)
+
     def is_integer(self, fail: int, a: Op) -> None:
         self.emit(OP_IS_INTEGER, F(fail), a)
 
     def is_atom(self, fail: int, a: Op) -> None:
         self.emit(OP_IS_ATOM, F(fail), a)
+
+    def is_reference(self, fail: int, a: Op) -> None:
+        self.emit(OP_IS_REFERENCE, F(fail), a)
 
     def is_binary(self, fail: int, a: Op) -> None:
         self.emit(OP_IS_BINARY, F(fail), a)
@@ -10928,6 +10937,405 @@ def build_w19_sort() -> bytes:
     return b.build()
 
 
+def build_w20_cmp_keysort() -> bytes:
+    """Wave 20: beam_term_cmp in IS_LT/IS_GE and erlang:{<,>,=<,>=},
+    erlang:make_ref/0, and lists:keysort/2."""
+    b = BeamBuilder("w20_cmp_keysort")
+    A = b.A
+    for fn, arity, lbl in [
+        ("main", 0, 2),
+        ("grow_main", 0, 11),
+        ("badarg_case", 1, 31),
+        ("cycle_case", 2, 51),
+        ("heap_limit_case", 0, 71),
+        ("unknown_case", 1, 91),
+        ("tail_make_ref", 0, 111),
+        ("tail_keysort", 2, 113),
+        ("tail_lt", 2, 115),
+        ("tail_ge", 2, 117),
+        ("tail_le", 2, 119),
+        ("tail_gt", 2, 121),
+        ("make_tuple_list", 2, 141),
+        ("is_lt_lit_check", 1, 151),
+        ("is_ge_lit_check", 1, 157),
+        ("nonkey_cycle_ok", 1, 163),
+    ]:
+        b.export(fn, arity, lbl)
+
+    f_ok = b.fun_entry("-main/0-fun-0-", 0, 131, 0, old_uniq=2001)
+    lit_empty_map = b.lit({})
+    lit_bin_empty = b.lit(b"")
+    lit_bin_0 = b.lit(b"\x00")
+    lit_bin_ff = b.lit(b"\xff")
+    lit_tup_12 = b.lit((1, 2))
+    lit_map_ab = b.lit({AtomRef("a"): 2, AtomRef("b"): 1})
+    lit_map_ac = b.lit({AtomRef("a"): 1, AtomRef("c"): 0})
+    lit_list_12 = b.lit([1, 2])
+
+    def make_list(elems: List[Op], dst: Op, live: int, tail: Op | None = None) -> None:
+        if tail is None:
+            b.move(NIL(), dst)
+        else:
+            b.move(tail, dst)
+        if not elems:
+            return
+        b.test_heap(2 * len(elems), live)
+        for e in reversed(elems):
+            b.put_list(e, dst, dst)
+
+    def make_tuple(elems: List[Op], dst: Op, live: int) -> None:
+        b.test_heap(len(elems) + 1, live)
+        b.put_tuple2(dst, elems)
+
+    def assert_eq(got: Op, exp: Op) -> None:
+        b.is_eq_exact(220, got, exp)
+
+    SMALL_MIN = -(1 << 60)
+    SMALL_MAX = (1 << 60) - 1
+
+    # main() -> {ok, 2020}
+    b.label(1); b.func_info("main", 0); b.label(2)
+    b.allocate(7, 0)
+
+    # 1. erlang:make_ref/0 (call_ext & bif0) + monotonicity with monitor/2
+    b.call_ext(0, "erlang", "make_ref")
+    b.move(X(0), Y(0))  # R1
+    b.is_reference(220, Y(0))
+
+    b.bif0("erlang", "make_ref", Y(1))  # R2
+    b.is_reference(220, Y(1))
+
+    b.bif0("erlang", "self", Y(2))  # Self
+    b.move(A("process"), X(0)); b.move(Y(2), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(3))  # M1
+    b.is_reference(220, Y(3))
+
+    b.call_ext(0, "erlang", "make_ref")
+    b.move(X(0), Y(4))  # R3
+    b.is_reference(220, Y(4))
+
+    # R1 < R2 < M1 < R3 via is_lt, is_ge, and erlang:{<,>,=<,>=}
+    b.is_lt(220, Y(0), Y(1))
+    b.is_lt(220, Y(1), Y(3))
+    b.is_lt(220, Y(3), Y(4))
+    b.is_ge(220, Y(1), Y(0))
+    b.is_ge(220, Y(0), Y(0))
+    b.is_lt(200, Y(0), Y(0)); b.jump(220)
+    b.label(200)
+    b.is_lt(201, Y(1), Y(0)); b.jump(220)
+    b.label(201)
+    b.is_ge(202, Y(0), Y(1)); b.jump(220)
+    b.label(202)
+    b.is_ne_exact(220, Y(0), Y(1))
+    b.is_ne_exact(220, Y(1), Y(3))
+    b.is_ne_exact(220, Y(3), Y(4))
+
+    # 2. Integer fast-path in is_lt / is_ge & erlang:{<,>,=<,>=}
+    b.is_lt(220, I(SMALL_MIN), I(SMALL_MAX))
+    b.is_ge(220, I(SMALL_MAX), I(SMALL_MIN))
+    b.is_ge(220, I(-5), I(-5))
+    b.is_lt(203, I(5), I(5)); b.jump(220)
+    b.label(203)
+    b.is_ge(204, I(-1), I(0)); b.jump(220)
+    b.label(204)
+
+    # 3. Full OTP cross-type ordering via IS_LT / IS_GE:
+    # int < atom < ref < fun < pid < tuple < map < nil < list < binary
+    b.make_fun3(f_ok, Y(5), [])
+    b.is_lt(220, I(999), A("a"))
+    b.is_lt(220, A("z"), Y(0))
+    b.is_lt(220, Y(4), Y(5))
+    b.is_lt(220, Y(5), Y(2))
+    b.is_lt(220, Y(2), lit_tup_12)
+    b.is_lt(220, lit_tup_12, lit_empty_map)
+    b.is_lt(220, lit_empty_map, NIL())
+    b.is_lt(220, NIL(), lit_list_12)
+    b.is_lt(220, lit_list_12, lit_bin_empty)
+    b.is_lt(220, lit_bin_empty, lit_bin_0)
+    b.is_lt(220, lit_bin_0, lit_bin_ff)
+
+    # Map keys-before-values via IS_LT / IS_GE on z=4 literals
+    b.is_lt(220, lit_map_ab, lit_map_ac)
+    b.is_ge(220, lit_map_ac, lit_map_ab)
+
+    # Heap vs literal equality/order (insertion order independent)
+    b.put_map_assoc(0, lit_empty_map, X(1), 0, [(A("b"), I(1)), (A("a"), I(2))])
+    b.is_ge(220, X(1), lit_map_ab)
+    b.is_ge(220, lit_map_ab, X(1))
+    b.is_lt(205, X(1), lit_map_ab); b.jump(220)
+    b.label(205)
+
+    # 4. erlang:{<,>,=<,>=} via call_ext and bif2
+    b.move(I(1), X(0)); b.move(A("a"), X(1))
+    b.call_ext(2, "erlang", "<"); assert_eq(X(0), A("true"))
+    b.move(A("a"), X(0)); b.move(I(1), X(1))
+    b.call_ext(2, "erlang", "<"); assert_eq(X(0), A("false"))
+    b.move(A("b"), X(0)); b.move(A("a"), X(1))
+    b.call_ext(2, "erlang", ">"); assert_eq(X(0), A("true"))
+    b.move(A("a"), X(0)); b.move(A("b"), X(1))
+    b.call_ext(2, "erlang", ">"); assert_eq(X(0), A("false"))
+
+    b.put_map_assoc(0, lit_empty_map, X(1), 0, [(A("b"), I(1)), (A("a"), I(2))])
+    b.bif2(0, "erlang", "=<", X(1), lit_map_ab, X(0)); assert_eq(X(0), A("true"))
+    b.put_map_assoc(0, lit_empty_map, X(1), 0, [(A("b"), I(1)), (A("a"), I(2))])
+    b.bif2(0, "erlang", ">=", X(1), lit_map_ab, X(0)); assert_eq(X(0), A("true"))
+    b.put_map_assoc(0, lit_empty_map, X(1), 0, [(A("b"), I(1)), (A("a"), I(2))])
+    b.bif2(0, "erlang", "<", X(1), lit_map_ab, X(0)); assert_eq(X(0), A("false"))
+    b.put_map_assoc(0, lit_empty_map, X(1), 0, [(A("b"), I(1)), (A("a"), I(2))])
+    b.bif2(0, "erlang", ">", X(1), lit_map_ab, X(0)); assert_eq(X(0), A("false"))
+
+    b.bif2(0, "erlang", "<", lit_map_ab, lit_map_ac, X(0)); assert_eq(X(0), A("true"))
+    b.bif2(0, "erlang", ">", lit_bin_ff, lit_list_12, X(0)); assert_eq(X(0), A("true"))
+    b.bif2(0, "erlang", "=<", I(SMALL_MIN), I(SMALL_MAX), X(0)); assert_eq(X(0), A("true"))
+    b.bif2(0, "erlang", ">=", I(SMALL_MIN), I(SMALL_MAX), X(0)); assert_eq(X(0), A("false"))
+
+    # Tail-call wrappers for erlang:{<,>,=<,>=}
+    b.move(Y(0), X(0)); b.move(Y(1), X(1)); b.call(2, 115); assert_eq(X(0), A("true"))
+    b.move(Y(0), X(0)); b.move(Y(1), X(1)); b.call(2, 117); assert_eq(X(0), A("false"))
+    b.move(Y(0), X(0)); b.move(Y(0), X(1)); b.call(2, 119); assert_eq(X(0), A("true"))
+    b.move(Y(1), X(0)); b.move(Y(0), X(1)); b.call(2, 121); assert_eq(X(0), A("true"))
+
+    # 5. lists:keysort/2
+    # Empty & singleton (incl. non-tuple / short-tuple singleton matching OTP)
+    b.move(I(1), X(0)); b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "keysort"); assert_eq(X(0), NIL())
+    b.move(I(99), X(0)); b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "keysort"); assert_eq(X(0), NIL())
+
+    make_tuple([A("a")], X(2), 0)
+    make_list([X(2)], Y(6), 3)
+    b.move(I(2), X(0)); b.move(Y(6), X(1))
+    b.call_ext(2, "lists", "keysort"); assert_eq(X(0), Y(6))
+
+    make_list([A("foo")], Y(6), 0)
+    b.move(I(5), X(0)); b.move(Y(6), X(1))
+    b.call_ext(2, "lists", "keysort"); assert_eq(X(0), Y(6))
+
+    # Stable tie-preserving sort on keypos 2
+    make_tuple([A("first"), I(2)], X(1), 0)
+    make_tuple([A("second"), I(1)], X(2), 2)
+    make_tuple([A("third"), I(2)], X(3), 3)
+    make_tuple([A("fourth"), I(1)], X(4), 4)
+    make_tuple([A("fifth"), I(2)], X(5), 5)
+    make_list([X(1), X(2), X(3), X(4), X(5)], Y(6), 6)
+    b.move(I(2), X(0)); b.move(Y(6), X(1))
+    b.call_ext(2, "lists", "keysort")
+    make_tuple([A("first"), I(2)], X(1), 1)
+    make_tuple([A("second"), I(1)], X(2), 2)
+    make_tuple([A("third"), I(2)], X(3), 3)
+    make_tuple([A("fourth"), I(1)], X(4), 4)
+    make_tuple([A("fifth"), I(2)], X(5), 5)
+    make_list([X(2), X(4), X(1), X(3), X(5)], X(6), 6)
+    assert_eq(X(0), X(6))
+
+    # Verify original Y(6) is immutable
+    b.get_list(Y(6), X(1), X(2))
+    make_tuple([A("first"), I(2)], X(3), 2)
+    assert_eq(X(1), X(3))
+
+    # Mixed-arity tuples all >= keypos 2, via non-tail bif2
+    make_tuple([A("a"), I(3), A("x")], X(1), 0)
+    make_tuple([A("b"), I(1)], X(2), 2)
+    make_tuple([A("c"), I(2), A("y"), I(9)], X(3), 3)
+    make_list([X(1), X(2), X(3)], X(4), 4)
+    b.bif2(0, "lists", "keysort", I(2), X(4), X(0))
+    make_tuple([A("a"), I(3), A("x")], X(1), 1)
+    make_tuple([A("b"), I(1)], X(2), 2)
+    make_tuple([A("c"), I(2), A("y"), I(9)], X(3), 3)
+    make_list([X(2), X(3), X(1)], X(5), 4)
+    assert_eq(X(0), X(5))
+
+    # Full OTP term ordering on keypos 1
+    make_tuple([lit_bin_empty, I(7)], X(1), 0)
+    make_tuple([NIL(), I(5)], X(2), 2)
+    make_tuple([lit_empty_map, I(4)], X(3), 3)
+    make_tuple([Y(0), I(6)], X(4), 4)
+    make_tuple([A("a"), I(2)], X(5), 5)
+    make_tuple([I(1), I(3)], X(6), 6)
+    make_list([X(1), X(2), X(3), X(4), X(5), X(6)], X(0), 7)
+    b.move(X(0), X(1)); b.move(I(1), X(0))
+    b.call(2, 113)  # tail_keysort
+    make_tuple([lit_bin_empty, I(7)], X(1), 1)
+    make_tuple([NIL(), I(5)], X(2), 2)
+    make_tuple([lit_empty_map, I(4)], X(3), 3)
+    make_tuple([Y(0), I(6)], X(4), 4)
+    make_tuple([A("a"), I(2)], X(5), 5)
+    make_tuple([I(1), I(3)], X(6), 6)
+    make_list([X(6), X(5), X(4), X(3), X(2), X(1)], X(7), 7)
+    assert_eq(X(0), X(7))
+
+    # Multi-key sort composition: keysort(2, ...) then keysort(1, ...)
+    make_tuple([I(1), I(2)], X(1), 0)
+    make_tuple([I(2), I(1)], X(2), 2)
+    make_tuple([I(1), I(1)], X(3), 3)
+    make_tuple([I(2), I(2)], X(4), 4)
+    make_list([X(1), X(2), X(3), X(4)], X(5), 5)
+    b.move(I(2), X(0)); b.move(X(5), X(1))
+    b.call_ext(2, "lists", "keysort")
+    b.move(X(0), X(1)); b.move(I(1), X(0))
+    b.call_ext(2, "lists", "keysort")
+    make_tuple([I(1), I(1)], X(1), 1)
+    make_tuple([I(1), I(2)], X(2), 2)
+    make_tuple([I(2), I(1)], X(3), 3)
+    make_tuple([I(2), I(2)], X(4), 4)
+    make_list([X(1), X(2), X(3), X(4)], X(5), 5)
+    assert_eq(X(0), X(5))
+
+    make_tuple([A("ok"), I(2020)], X(0), 0)
+    b.deallocate(7)
+    b.ret()
+
+    # grow_main() -> {ok, 2099} (forces GC + arena growth 3p -> 4p+ + exit shrink)
+    b.label(10); b.func_info("grow_main", 0); b.label(11)
+    b.allocate(1, 0)
+    b.move(I(100), X(0)); b.move(NIL(), X(1))
+    b.call(2, 141)  # [{100, 1}, {99, 2}, ..., {1, 100}]
+    b.move(X(0), Y(0))
+    b.move(I(2), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "keysort")
+    b.get_list(X(0), X(1), X(2))
+    make_tuple([I(100), I(1)], X(3), 2)
+    assert_eq(X(1), X(3))
+    b.call_ext(1, "lists", "last")
+    make_tuple([I(1), I(100)], X(3), 1)
+    assert_eq(X(0), X(3))
+    # Sort again on key 1 to verify head == {1, 100} and last == {100, 1}
+    b.move(I(1), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "keysort")
+    b.get_list(X(0), X(1), X(2))
+    make_tuple([I(1), I(100)], X(3), 2)
+    assert_eq(X(1), X(3))
+    b.call_ext(1, "lists", "last")
+    make_tuple([I(100), I(1)], X(3), 1)
+    assert_eq(X(0), X(3))
+    make_tuple([A("ok"), I(2099)], X(0), 0)
+    b.deallocate(1)
+    b.ret()
+
+    # badarg_case(1..14)
+    b.label(30); b.func_info("badarg_case", 1); b.label(31)
+    b.select_val(X(0), 220, [(I(i), 31 + i) for i in range(1, 15)])
+    b.label(32); b.move(I(0), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "keysort")
+    b.label(33); make_tuple([A("a"), I(1)], X(2), 0); make_list([X(2)], X(1), 3); b.move(I(-1), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(34); make_tuple([A("a"), I(1)], X(2), 0); make_list([X(2)], X(1), 3); b.move(A("a"), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(35); b.move(I(1), X(0)); b.move(A("bad"), X(1)); b.call_ext_only(2, "lists", "keysort")
+    b.label(36); make_tuple([A("a")], X(2), 0); make_list([X(2)], X(1), 3, tail=A("bad")); b.move(I(1), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(37); make_tuple([A("a"), I(1)], X(2), 0); make_tuple([A("b"), I(2)], X(3), 3); make_list([X(2), X(3)], X(1), 4, tail=A("bad")); b.move(I(1), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(38); make_tuple([A("a"), I(2)], X(2), 0); make_list([X(2), A("foo")], X(1), 3); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(39); make_tuple([A("a"), I(2)], X(2), 0); make_tuple([A("b")], X(3), 3); make_list([X(2), X(3)], X(1), 4); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(40); b.put_map_assoc(0, lit_empty_map, X(2), 0, [(I(1), A("a")), (I(2), A("b"))]); make_tuple([A("b"), I(1)], X(3), 3); make_list([X(2), X(3)], X(1), 4); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(41); b.make_fun3(f_ok, X(2), []); make_tuple([A("b"), I(1)], X(3), 3); make_list([X(2), X(3)], X(1), 4); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(42); make_tuple([A("a"), I(2)], X(2), 0); make_tuple([A("b")], X(3), 3); make_list([X(2), X(3)], X(1), 4); b.bif2(0, "lists", "keysort", I(2), X(1), X(0)); b.ret()
+    b.label(43); b.bif2(0, "lists", "keysort", I(0), NIL(), X(0)); b.ret()
+    b.label(44); make_tuple([A("a"), I(1)], X(2), 0); make_tuple([A("b"), I(2)], X(3), 3); make_tuple([A("c")], X(4), 4); make_list([X(2), X(3), X(4)], X(1), 5); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(45); make_tuple([], X(2), 0); make_tuple([A("a")], X(3), 3); make_list([X(2), X(3)], X(1), 4); b.move(I(1), X(0)); b.call_ext_only(2, "lists", "keysort")
+
+    # cycle_case(Term, Id) (host injects cyclic Term into X(0))
+    b.label(50); b.func_info("cycle_case", 2); b.label(51)
+    b.select_val(X(1), 220, [(I(i), 51 + i) for i in range(1, 11)])
+    b.label(52); b.is_lt(221, X(0), X(0)); b.move(A("ok"), X(0)); b.ret()
+    b.label(53); b.is_ge(221, X(0), X(0)); b.move(A("ok"), X(0)); b.ret()
+    b.label(54); b.move(X(0), X(1)); b.call_ext_only(2, "erlang", "<")
+    b.label(55); b.move(X(0), X(1)); b.call_ext_only(2, "erlang", ">")
+    b.label(56); b.move(X(0), X(1)); b.call_ext_only(2, "erlang", "=<")
+    b.label(57); b.move(X(0), X(1)); b.call_ext_only(2, "erlang", ">=")
+    b.label(58); b.move(X(0), X(1)); b.move(I(1), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(59); b.move(X(0), X(1)); b.move(I(1), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(60); b.move(X(0), X(1)); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "keysort")
+    b.label(61); b.is_lt(221, X(0), lit_empty_map); b.move(A("ok"), X(0)); b.ret()
+
+    # heap_limit_case() under tight 3-page cap (512 words)
+    b.label(70); b.func_info("heap_limit_case", 0); b.label(71)
+    b.allocate(0, 0)
+    b.move(I(100), X(0)); b.move(NIL(), X(1))
+    b.call(2, 141)
+    b.move(X(0), X(1)); b.move(I(2), X(0))
+    b.call_ext(2, "lists", "keysort")
+    b.deallocate(0); b.ret()
+
+    # unknown_case(1..4) -> cap_denied
+    b.label(90); b.func_info("unknown_case", 1); b.label(91)
+    b.select_val(X(0), 220, [(I(1), 92), (I(2), 93), (I(3), 94), (I(4), 95)])
+    b.label(92); b.move(I(1), X(0)); b.call_ext_only(1, "erlang", "make_ref")
+    b.label(93); b.move(NIL(), X(0)); b.call_ext_only(1, "lists", "keysort")
+    b.label(94); b.move(I(1), X(0)); b.move(NIL(), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "keysort")
+    b.label(95); b.move(I(1), X(0)); b.move(I(2), X(1)); b.call_ext_only(2, "erlang", "compare")
+
+    # Zero-alloc / tail wrappers
+    b.label(110); b.func_info("tail_make_ref", 0); b.label(111); b.call_ext_only(0, "erlang", "make_ref")
+    b.label(112); b.func_info("tail_keysort", 2); b.label(113); b.call_ext_only(2, "lists", "keysort")
+    b.label(114); b.func_info("tail_lt", 2); b.label(115); b.call_ext_only(2, "erlang", "<")
+    b.label(116); b.func_info("tail_ge", 2); b.label(117); b.call_ext_only(2, "erlang", ">=")
+    b.label(118); b.func_info("tail_le", 2); b.label(119); b.call_ext_only(2, "erlang", "=<")
+    b.label(120); b.func_info("tail_gt", 2); b.label(121); b.call_ext_only(2, "erlang", ">")
+
+    # Helper fun () -> ok
+    b.label(130); b.func_info("-main/0-fun-0-", 0); b.label(131)
+    b.move(A("ok"), X(0))
+    b.ret()
+
+    # make_tuple_list(N, Acc) -> [{1, N}, ..., {N, 1} | Acc]
+    b.label(140); b.func_info("make_tuple_list", 2); b.label(141)
+    b.is_eq_exact(142, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(142)
+    b.allocate(2, 2)
+    b.move(X(0), Y(0))
+    b.move(X(1), Y(1))
+    b.gc_bif2(0, 0, "erlang", "-", I(101), Y(0), X(2))
+    b.test_heap(5, 3)
+    b.put_tuple2(X(3), [Y(0), X(2)])
+    b.put_list(X(3), Y(1), X(1))
+    b.gc_bif2(0, 2, "erlang", "-", Y(0), I(1), X(0))
+    b.call_last(2, 141, 2)
+
+    # Zero-alloc z=4 literal guard comparison checks
+    b.label(150); b.func_info("is_lt_lit_check", 1); b.label(151)
+    b.is_lt(152, X(0), lit_map_ac)
+    b.move(A("true"), X(0))
+    b.ret()
+    b.label(152)
+    b.move(A("false"), X(0))
+    b.ret()
+
+    b.label(156); b.func_info("is_ge_lit_check", 1); b.label(157)
+    b.is_ge(158, X(0), lit_tup_12)
+    b.move(A("true"), X(0))
+    b.ret()
+    b.label(158)
+    b.move(A("false"), X(0))
+    b.ret()
+
+    # Non-key cyclic payload ignored by keysort(1, [{2, C}, {1, ok}])
+    b.label(162); b.func_info("nonkey_cycle_ok", 1); b.label(163)
+    b.allocate(0, 1)
+    b.move(X(0), X(1))
+    b.move(I(1), X(0))
+    b.call_ext(2, "lists", "keysort")
+    b.get_list(X(0), X(1), X(2))
+    b.get_tuple_element(X(1), 0, X(3))
+    assert_eq(X(3), I(1))
+    b.get_list(X(2), X(4), X(5))
+    assert_eq(X(5), NIL())
+    b.get_tuple_element(X(4), 0, X(6))
+    assert_eq(X(6), I(2))
+    b.move(A("ok"), X(0))
+    b.deallocate(0)
+    b.ret()
+
+    # Assert traps
+    b.label(220)
+    b.badmatch(X(0))
+    b.label(221)
+    b.move(A("swallowed_cycle"), X(0))
+    b.ret()
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -10956,6 +11364,7 @@ FIXTURES = {
     "w17_lists_util": build_w17_lists_util,
     "w18_lists_maps": build_w18_lists_maps,
     "w19_sort": build_w19_sort,
+    "w20_cmp_keysort": build_w20_cmp_keysort,
 }
 
 

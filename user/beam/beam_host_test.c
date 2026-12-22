@@ -5028,6 +5028,293 @@ static int test_w19_sort(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int test_w20_cmp_keysort(const uint8_t *beam, size_t len) {
+    static beam_vm_t vm;
+    host_alloc_ctx_t actx = {0};
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {0};
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+    uint64_t peak_pages = 0;
+
+    /* 1. main/0 -> {ok, 2020} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w20_cmp_keysort");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn w20 main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 2020),
+          "w20 main returns {ok, 2020}");
+    CHECK(vm.next_ref == 5ULL, "make_ref(x3) + monitor(x1) share monotonic next_ref");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. Zero-alloc checks: make_ref/0, keysort(1, []), keysort(2, [{a}]), keysort(5, [foo]), is_lt/is_ge literal */
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "tail_make_ref", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              "spawn tail_make_ref");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        uint32_t before = p->heap_top;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              p->heap_top == before &&
+              beam_term_tag(res) == BEAM_TT_REF &&
+              beam_get_ref(res) == 1ULL,
+              "erlang:make_ref/0 is zero-alloc and starts at ref 1");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        beam_term_t args[2] = { beam_make_int(1), BEAM_TERM_NIL };
+        CHECK(beam_vm_spawn(&vm, mod_idx, "tail_keysort", 2U, args, NULL, 0U, &root) == BEAM_OK,
+              "spawn keysort []");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        uint32_t before = p->heap_top;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              p->heap_top == before &&
+              res == BEAM_TERM_NIL,
+              "lists:keysort(1, []) is zero-alloc");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        beam_term_t args[2] = { beam_make_int(2), BEAM_TERM_NIL };
+        CHECK(beam_vm_spawn(&vm, mod_idx, "tail_keysort", 2U, args, NULL, 0U, &root) == BEAM_OK,
+              "spawn keysort [{a}]");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        uint32_t a_id = 0;
+        CHECK(beam_vm_intern_atom(&vm, "a", 1U, &a_id) == BEAM_OK, "intern a");
+        p->heap[0] = 1ULL;
+        p->heap[1] = beam_make_atom(a_id);
+        p->heap[2] = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+        p->heap[3] = BEAM_TERM_NIL;
+        p->heap_top = 4U;
+        p->x[1] = beam_make_boxed(BEAM_TT_LIST, 2U);
+        uint32_t before = p->heap_top;
+        beam_term_t hd = 0, tl = 0;
+        uint32_t ar = 0;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              p->heap_top == before &&
+              beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, res, &hd) == BEAM_OK &&
+              beam_buf_list_tl(buf, BEAM_MSG_MAX_WORDS, res, &tl) == BEAM_OK &&
+              beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, hd, &ar) == BEAM_OK &&
+              ar == 1U && tl == BEAM_TERM_NIL,
+              "lists:keysort(2, [{a}]) is zero-alloc and matches OTP singleton clause");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        beam_term_t arg = beam_make_int(1);
+        CHECK(beam_vm_spawn(&vm, mod_idx, "is_lt_lit_check", 1U, &arg, NULL, 0U, &root) == BEAM_OK,
+              "spawn is_lt_lit_check");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        uint32_t before = p->heap_top;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              p->heap_top == before &&
+              res == beam_make_atom(vm.a_true),
+              "is_lt against z=4 literal map is zero-alloc");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        beam_term_t arg = beam_make_int(1);
+        CHECK(beam_vm_spawn(&vm, mod_idx, "is_ge_lit_check", 1U, &arg, NULL, 0U, &root) == BEAM_OK,
+              "spawn is_ge_lit_check");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        uint32_t before = p->heap_top;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              p->heap_top == before &&
+              res == beam_make_atom(vm.a_false),
+              "is_ge against z=4 literal tuple is zero-alloc");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 3. Non-key cyclic payload ignored by lists:keysort(1, [{2, C}, {1, ok}]) */
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        beam_term_t arg = BEAM_TERM_NIL;
+        CHECK(beam_vm_spawn(&vm, mod_idx, "nonkey_cycle_ok", 1U, &arg, NULL, 0U, &root) == BEAM_OK,
+              "spawn nonkey_cycle_ok");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        beam_term_t cyc = beam_make_boxed(BEAM_TT_LIST, 0U);
+        p->heap[0] = beam_make_int(9);
+        p->heap[1] = cyc;
+        /* {2, C} at 2 */
+        p->heap[2] = 2ULL;
+        p->heap[3] = beam_make_int(2);
+        p->heap[4] = cyc;
+        /* {1, ok} at 5 */
+        p->heap[5] = 2ULL;
+        p->heap[6] = beam_make_int(1);
+        p->heap[7] = beam_make_atom(vm.a_ok);
+        /* [{2, C}, {1, ok}] at 8 */
+        p->heap[8] = beam_make_boxed(BEAM_TT_TUPLE, 2U);
+        p->heap[9] = beam_make_boxed(BEAM_TT_LIST, 10U);
+        p->heap[10] = beam_make_boxed(BEAM_TT_TUPLE, 5U);
+        p->heap[11] = BEAM_TERM_NIL;
+        p->heap_top = 12U;
+        p->x[0] = beam_make_boxed(BEAM_TT_LIST, 8U);
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              res == beam_make_atom(vm.a_ok),
+              "keysort(1, [{2, C}, {1, ok}]) ignores non-key cyclic payload");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 4. grow_main/0 -> {ok, 2099} (GC + 3p->4p+ growth + exit shrink) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_main", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 2099) &&
+          vm.stats.heap_growths >= 1U &&
+          vm.stats.heap_shrinks == 1U &&
+          vm.stats.heap_peak_pages >= 4U,
+          "w20 grow_main exercises GC + 3p->4p+ growth + exit shrink");
+    peak_pages = vm.stats.heap_peak_pages;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 5. 14 badarg_case traces */
+    for (int i = 1; i <= 14; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "badarg_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w20_cmp_keysort", "badarg_case", 1),
+              "w20 badarg_case raises {badarg, Trace}");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 6. 10 forged cycle cases fail closed with badarg (never swallowed by guard fail label) */
+    for (int i = 1; i <= 10; i++) {
+        beam_term_t args[2] = { BEAM_TERM_NIL, beam_make_int(i) };
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "cycle_case", 2U, args, NULL, 0U, &root) == BEAM_OK,
+              "spawn w20 cycle_case");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        beam_term_t injected = BEAM_TERM_NIL;
+        if (i <= 7) {
+            /* C = [1 | C] */
+            beam_term_t cyc = beam_make_boxed(BEAM_TT_LIST, 0U);
+            p->heap[0] = beam_make_int(1);
+            p->heap[1] = cyc;
+            p->heap_top = 2U;
+            injected = cyc;
+        } else if (i == 8) {
+            /* [{C, 1}, {C, 2}] where C = [1 | C] */
+            beam_term_t cyc = beam_make_boxed(BEAM_TT_LIST, 0U);
+            p->heap[0] = beam_make_int(1);
+            p->heap[1] = cyc;
+            p->heap[2] = 2ULL; p->heap[3] = cyc; p->heap[4] = beam_make_int(1);
+            p->heap[5] = 2ULL; p->heap[6] = cyc; p->heap[7] = beam_make_int(2);
+            p->heap[8] = beam_make_boxed(BEAM_TT_TUPLE, 2U);
+            p->heap[9] = beam_make_boxed(BEAM_TT_LIST, 10U);
+            p->heap[10] = beam_make_boxed(BEAM_TT_TUPLE, 5U);
+            p->heap[11] = BEAM_TERM_NIL;
+            p->heap_top = 12U;
+            injected = beam_make_boxed(BEAM_TT_LIST, 8U);
+        } else if (i == 9) {
+            /* [{1, T}, {2, T}] where T = {T} */
+            beam_term_t cyc = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+            p->heap[0] = 1ULL; p->heap[1] = cyc;
+            p->heap[2] = 2ULL; p->heap[3] = beam_make_int(1); p->heap[4] = cyc;
+            p->heap[5] = 2ULL; p->heap[6] = beam_make_int(2); p->heap[7] = cyc;
+            p->heap[8] = beam_make_boxed(BEAM_TT_TUPLE, 2U);
+            p->heap[9] = beam_make_boxed(BEAM_TT_LIST, 10U);
+            p->heap[10] = beam_make_boxed(BEAM_TT_TUPLE, 5U);
+            p->heap[11] = BEAM_TERM_NIL;
+            p->heap_top = 12U;
+            injected = beam_make_boxed(BEAM_TT_LIST, 8U);
+        } else {
+            /* Corrupt map header passed to is_lt(fail, M, #{}) */
+            p->heap[0] = BEAM_HDR_MAP_MAGIC | 99ULL;
+            p->heap_top = 1U;
+            injected = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+        }
+        p->x[0] = injected;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w20_cmp_keysort", "cycle_case", 2),
+              "w20 forged cycle/corrupt rejected fail-closed with badarg");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 7. heap_limit_case under tight 3-page cap */
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_set_max_proc_pages(&vm, 3U) == BEAM_OK, "set tight 3p cap");
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "heap_limit_case", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "heap_limit",
+                                     "w20_cmp_keysort", "heap_limit_case", 0) &&
+              vm.stats.heap_limit_kills == 1U,
+              "w20 heap_limit_case enforces 3p cap");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 8. 4 unknown arities fail closed with cap_denied */
+    for (int i = 1; i <= 4; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "unknown_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_cap_denied) && vm.stats.cap_denials == 1U,
+              "w20 unknown arity denied with cap_denied");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 9. 61-bit next_ref exhaustion fails closed with system_limit */
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w20");
+        vm.next_ref = (1ULL << 61);
+        CHECK(beam_vm_spawn(&vm, mod_idx, "tail_make_ref", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "system_limit",
+                                     "w20_cmp_keysort", "tail_make_ref", 0),
+              "make_ref/0 fails closed with system_limit at 61-bit bound");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    printf("PASS: test_w20_cmp_keysort (IS_LT/IS_GE + erlang:{<,>,=<,>=} term_cmp, make_ref/0, lists:keysort/2, 0-alloc, non-key cycle, grow peak=%llup, 14 badarg, 10 cyclic/corrupt, 1 heap_limit, 4 cap_denied, ref system_limit)\n",
+           (unsigned long long)peak_pages);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -5037,7 +5324,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0, w17_len = 0, w18_len = 0, w19_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0, w17_len = 0, w18_len = 0, w19_len = 0, w20_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -5093,11 +5380,13 @@ int main(int argc, char **argv) {
     uint8_t *w18 = load_file(path, &w18_len);
     snprintf(path, sizeof(path), "%s/w19_sort.beam", argv[1]);
     uint8_t *w19 = load_file(path, &w19_len);
+    snprintf(path, sizeof(path), "%s/w20_cmp_keysort.beam", argv[1]);
+    uint8_t *w20 = load_file(path, &w20_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16 || !w17 || !w18 || !w19) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16 || !w17 || !w18 || !w19 || !w20) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16); free(w17); free(w18); free(w19);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16); free(w17); free(w18); free(w19); free(w20);
         return 2;
     }
 
@@ -5129,6 +5418,7 @@ int main(int argc, char **argv) {
     (void)test_w18_lists_maps(w18, w18_len);
     (void)test_term_cmp_direct();
     (void)test_w19_sort(w19, w19_len);
+    (void)test_w20_cmp_keysort(w20, w20_len);
 
     free(pp);
     free(sr);
@@ -5157,6 +5447,7 @@ int main(int argc, char **argv) {
     free(w17);
     free(w18);
     free(w19);
+    free(w20);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
