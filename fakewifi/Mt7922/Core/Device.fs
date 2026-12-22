@@ -442,6 +442,10 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
             let r = env.Control "gtk-rekey"
             log 0 ($"env: gtk-rekey -> {r}")
             if r = "ok" then 0 else 1
+        | [| "igtk-rekey" |] ->
+            let r = env.Control "igtk-rekey"
+            log 0 ($"env: igtk-rekey -> {r}")
+            if r = "ok" then 0 else 1
         | [| "status" |] ->
             try log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
             with ex -> log 2 ("status failed: " + ex.ToString()); 1
