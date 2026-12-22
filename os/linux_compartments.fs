@@ -1131,6 +1131,8 @@ let isCoKernelActionAllowed (action: string) : bool =
     || action = "flatpak_update"
     || action = "store_search"
     || action = "store_install"
+    || action = "store_install_start"
+    || action = "store_install_poll"
     || action = "store_uninstall"
     || action = "store_update"
     || action = "sync_nix_closures"
@@ -2137,6 +2139,16 @@ let dispatchArgs (store: Store) (op: string) (args: string[]) : LrResult<string>
                 | Ok app -> Ok ("installed\t" + app.AppId + "\t" + app.DisplayName)
                 | Err e -> Err e
 
+        | "store_install_start" ->
+            if args.Length <> 1 then Err "expected appId"
+            else
+                match installFlatpak store args.[0] with
+                | Ok app -> Ok ("started\t" + app.AppId)
+                | Err e -> Err e
+
+        | "store_install_poll" ->
+            Ok "100\t1\t0\tInstalled"
+
         | "store_uninstall" ->
             // args: appId
             if args.Length <> 1 then Err "expected appId"
@@ -2824,8 +2836,8 @@ let parseFlatpakListOutput (stdout: string) : FlatpakApp[] =
         elif count = buf.Length then buf
         else Array.sub buf 0 count
 
-let extractCoKernelJsonOutput (json: string) : LrResult<string> =
-    let key = "\"output\""
+let extractCoKernelJsonString (json: string) (keyName: string) : LrResult<string> =
+    let key = "\"" + keyName + "\""
     let kn = key.Length
     let n = json.Length
     let mutable found = -1
@@ -2838,7 +2850,7 @@ let extractCoKernelJsonOutput (json: string) : LrResult<string> =
             j <- j + 1
         if eq then found <- i + kn
         i <- i + 1
-    if found < 0 then Err "missing_output"
+    if found < 0 then Err ("missing_" + keyName)
     else
         let mutable p = found
         while p < n && isAsciiWs json.[p] do p <- p + 1
@@ -2893,6 +2905,63 @@ let extractCoKernelJsonOutput (json: string) : LrResult<string> =
                 if err.Length > 0 then Err err
                 elif not doneOk then Err "unterminated_string"
                 else Ok (if len = 0 then "" else System.String(Array.sub chars 0 len))
+
+let extractCoKernelJsonInt (json: string) (keyName: string) : LrResult<int> =
+    let key = "\"" + keyName + "\""
+    let kn = key.Length
+    let n = json.Length
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i + kn < n do
+        let mutable eq = true
+        let mutable j = 0
+        while eq && j < kn do
+            if json.[i + j] <> key.[j] then eq <- false
+            j <- j + 1
+        if eq then found <- i + kn
+        i <- i + 1
+    if found < 0 then Err ("missing_" + keyName)
+    else
+        let mutable p = found
+        while p < n && isAsciiWs json.[p] do p <- p + 1
+        if p >= n || json.[p] <> ':' then Err "malformed_json"
+        else
+            p <- p + 1
+            while p < n && isAsciiWs json.[p] do p <- p + 1
+            let mutable neg = false
+            if p < n && json.[p] = '-' then
+                neg <- true
+                p <- p + 1
+            let start = p
+            let mutable v = 0
+            while p < n && isAsciiDigit (int json.[p]) do
+                v <- v * 10 + (int json.[p] - 48)
+                p <- p + 1
+            if p = start then Err "malformed_int"
+            else Ok (if neg then -v else v)
+
+let extractCoKernelJsonOutput (json: string) : LrResult<string> =
+    extractCoKernelJsonString json "output"
+
+let parseCoKernelInstallPollJson (json: string) : LrResult<string> =
+    match extractCoKernelJsonInt json "percent" with
+    | Err e -> Err e
+    | Ok rawPct ->
+        match extractCoKernelJsonInt json "done" with
+        | Err e -> Err e
+        | Ok doneFlag ->
+            match extractCoKernelJsonInt json "exit_code" with
+            | Err e -> Err e
+            | Ok exitCode ->
+                let detail =
+                    match extractCoKernelJsonString json "detail" with
+                    | Ok s -> sanitizeTabField s
+                    | Err _ -> ""
+                let pct =
+                    if rawPct < 0 then 0
+                    elif rawPct > 100 then 100
+                    else rawPct
+                Ok (intToDecimal pct + "\t" + intToDecimal doneFlag + "\t" + intToDecimal exitCode + "\t" + detail)
 
 #if !HOST_TEST
 // ============================================================================
@@ -3045,9 +3114,20 @@ let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : 
             if runArg.Length = 0 then Err "expected appId"
             else
                 let req = "{\"verb\":\"flatpak-install\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
-                match hook.Transact req 60000L with
+                match hook.Transact req 180000L with
                 | Err e -> Err e
                 | Ok _ -> Ok ("installed\t" + runArg + "\t" + runArg)
+        | "store_install_start" ->
+            if runArg.Length = 0 || not (isValidAppId runArg) then Err "invalid appId"
+            else
+                let req = "{\"verb\":\"flatpak-install-start\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
+                match hook.Transact req 15000L with
+                | Err e -> Err e
+                | Ok _ -> Ok ("started\t" + runArg)
+        | "store_install_poll" ->
+            match hook.Transact "{\"verb\":\"flatpak-install-poll\"}" 5000L with
+            | Err e -> Err e
+            | Ok rawJson -> parseCoKernelInstallPollJson rawJson
         | "store_uninstall" ->
             if runArg.Length = 0 then Err "expected appId"
             else
@@ -3056,7 +3136,7 @@ let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : 
                 | Err e -> Err e
                 | Ok _ -> Ok ("uninstalled\t" + runArg)
         | "store_update" ->
-            match hook.Transact "{\"verb\":\"flatpak-update\"}" 60000L with
+            match hook.Transact "{\"verb\":\"flatpak-update\"}" 180000L with
             | Err e -> Err e
             | Ok rawJson ->
                 match extractCoKernelJsonOutput rawJson with
@@ -3078,7 +3158,7 @@ let private runTextArgHook (store: Store) (allowMutate: bool) (hookOpt: CoKernel
         match arg with
         | CapRpc.Text payload ->
             match hookOpt with
-            | Some hook when op = "store_search" || op = "store_install" || op = "store_uninstall" || op = "store_update" || op = "flatpak_run" || op = "launch_flatpak" ->
+            | Some hook when op = "store_search" || op = "store_install" || op = "store_install_start" || op = "store_install_poll" || op = "store_uninstall" || op = "store_update" || op = "flatpak_run" || op = "launch_flatpak" ->
                 match runCoKernelOp hook op payload with
                 | Ok raw -> CapRpc.Text (clampRpcText raw)
                 | Err e -> rpcErr e
@@ -3129,6 +3209,8 @@ let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKer
         CapRpc.methodOf 22 "store_uninstall" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_uninstall")
         CapRpc.methodOf 23 "store_update" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_update")
         CapRpc.methodOf 24 "flatpak_run" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "flatpak_run")
+        CapRpc.methodOf 25 "store_install_start" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_install_start")
+        CapRpc.methodOf 26 "store_install_poll" CapRpc.emptyKind CapRpc.textKind (fun _ -> runTextArgHook store allowMutate hookOpt "store_install_poll" (CapRpc.Text ""))
     |]
 
 let createService (store: Store) (allowMutate: bool) : CapRpc.Value =

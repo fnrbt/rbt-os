@@ -71,6 +71,9 @@ extern int rbt_ck_valid_flatpak_app_id(const char *s);
 extern int rbt_ck_valid_search_query(const char *s);
 extern int rbt_ck_valid_nix_hash(const char *s);
 extern int rbt_ck_valid_tail_count(const char *s);
+extern int rbt_ck_parse_progress_chunk(const char *chunk, size_t len,
+                                       int *percent_io, char *detail_out,
+                                       size_t detail_cap);
 extern int rbt_ck_handle_request_json(const uint8_t *payload, size_t len,
                                       bool dry_run, uint16_t *resp_type_out,
                                       char *resp_buf, size_t resp_cap);
@@ -1009,6 +1012,15 @@ static void test_cokernel_agent(void) {
                      "{\"verb\":\"flatpak-install\",\"arg\":\"org.gnome.Calculator\"}",
                      RBT_CTL_RESP_OK, "[\"flatpak\",\"install\",\"-y\",\"--noninteractive\",\"org.gnome.Calculator\"]");
     check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-install-start\",\"arg\":\"org.gimp.GIMP\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"install\",\"-y\",\"--no-related\",\"flathub\",\"org.gimp.GIMP\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-install-start\",\"arg\":\"--bad\"}",
+                     RBT_CTL_RESP_ERR, "invalid_flatpak_app_id");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-install-poll\"}",
+                     RBT_CTL_RESP_OK, "\"verb\":\"flatpak-install-poll\"");
+    check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"flatpak-uninstall\",\"arg\":\"org.gnome.Calculator\"}",
                      RBT_CTL_RESP_OK, "[\"flatpak\",\"uninstall\",\"-y\",\"--noninteractive\",\"org.gnome.Calculator\"]");
     check_ck_dry_run(pair[0], pair[1],
@@ -1243,6 +1255,28 @@ static void test_cokernel_cli_and_live_exec(void) {
                                           false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
         CHECK(rlen > 0 && rtype == RBT_CTL_RESP_OK);
         CHECK(strstr(resp_buf, "Calc \\\"Pro\\\"\\\\1") != NULL);
+
+        /* flatpak-install-poll with no active install returns no_active_install */
+        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-install-poll\"}", 31u,
+                                          false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
+        CHECK(rlen > 0 && rtype == RBT_CTL_RESP_ERR);
+        CHECK(strstr(resp_buf, "no_active_install") != NULL);
+
+        /* Progress parser handles ANSI escapes, UTF-8 block chars, and real MB/s */
+        {
+            int pct = 0;
+            char detail[128];
+            const char *tty1 = "\x1b[2K\rInstalling app/org.gimp.GIMP/x86_64/stable\r\n";
+            const char *tty2 = "\x1b[2K\r\xE2\x96\x88\xE2\x96\x88\xE2\x96\x91\xE2\x96\x91  42%  43.1 MB/102.6 MB  18.4 MB/s\r";
+            const char *tty3 = "Installing... 100%  102.6 MB/102.6 MB  21.0 MB/s\n";
+            detail[0] = '\0';
+            CHECK(rbt_ck_parse_progress_chunk(tty1, strlen(tty1), &pct, detail, sizeof(detail)) == 1);
+            CHECK(pct == 0 && strstr(detail, "Installing") != NULL);
+            CHECK(rbt_ck_parse_progress_chunk(tty2, strlen(tty2), &pct, detail, sizeof(detail)) == 1);
+            CHECK(pct == 42 && strstr(detail, "43.1 MB/102.6 MB") != NULL);
+            CHECK(rbt_ck_parse_progress_chunk(tty3, strlen(tty3), &pct, detail, sizeof(detail)) == 1);
+            CHECK(pct == 100 && strstr(detail, "100%") != NULL);
+        }
 
         /* flatpak-install failure: RESP_ERR includes stderr message */
         rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-install\",\"arg\":\"org.gnome.Calculator\"}", 55u,

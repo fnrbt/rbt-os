@@ -1540,14 +1540,29 @@ let private handleSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) 
                         if b.Offset < 0 || span <= 0L || endOff > int64 poolBytes.Length then
                             failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "commit_buffer_out_of_bounds"
                         else
-                            let byteLen = int span
+                            let useGeo =
+                                s.GeoW > 0 && s.GeoH > 0
+                                && s.GeoX >= 0 && s.GeoY >= 0
+                                && s.GeoX + s.GeoW <= b.Width
+                                && s.GeoY + s.GeoH <= b.Height
+                            let frameW = if useGeo then s.GeoW else b.Width
+                            let frameH = if useGeo then s.GeoH else b.Height
+                            let frameStride = if useGeo then frameW * 4 else b.Stride
+                            let byteLen = frameH * frameStride
                             let pixels = Array.zeroCreate<byte> byteLen
-                            copyBytes poolBytes b.Offset pixels 0 byteLen
+                            if useGeo then
+                                let mutable ry = 0
+                                while ry < frameH do
+                                    let srcRow = b.Offset + (s.GeoY + ry) * b.Stride + s.GeoX * 4
+                                    copyBytes poolBytes srcRow pixels (ry * frameStride) frameStride
+                                    ry <- ry + 1
+                            else
+                                copyBytes poolBytes b.Offset pixels 0 byteLen
                             let frame : CommittedFrame =
                                 { SurfaceId = s.SurfaceId
-                                  Width = b.Width
-                                  Height = b.Height
-                                  Stride = b.Stride
+                                  Width = frameW
+                                  Height = frameH
+                                  Stride = frameStride
                                   Format = b.Format
                                   Title = s.Title
                                   AppId = s.AppId

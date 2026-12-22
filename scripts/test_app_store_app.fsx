@@ -308,5 +308,28 @@ checkEq "Next increments ScrollRow to 1" mPage2.ScrollRow 1
 let mBack, _ = update mPage2 (Key(KeyUp, false))
 checkEq "KeyUp decrements ScrollRow back to 0" mBack.ScrollRow 0
 
+// ---------------------------------------------------------------------------
+// 8. Real streaming PTY install progress bar helpers & Tk 8.6 rendering
+// ---------------------------------------------------------------------------
+let mProg0 = beginInstallProgress m "org.gimp.GIMP"
+checkEq "beginInstallProgress sets active" mProg0.InstallActive (Some "org.gimp.GIMP")
+checkEq "beginInstallProgress starts at 0%" mProg0.InstallPercent 0
+let mProg42, pDone42, pRc42 = applyInstallPollReply mProg0 "42\t0\t0\t42% 43.1 MB/102.6 MB 18.4 MB/s"
+checkEq "poll 42% pct" mProg42.InstallPercent 42
+check "poll 42% not done" (not pDone42)
+checkEq "poll 42% rc" pRc42 0
+let _, progCmds = layoutAndRender mProg42
+let hasProgFill =
+    progCmds |> List.exists (function
+        | FillRect(r, col) when col = ColProgFill && r.W > 50 && r.H >= 10 -> true
+        | _ -> false)
+check "layoutAndRender emits scaled ColProgFill bar during install" hasProgFill
+let mProg100, pDone100, pRc100 = applyInstallPollReply mProg42 "100\t1\t0\tInstalled"
+checkEq "poll 100% pct" mProg100.InstallPercent 100
+check "poll 100% done" pDone100
+checkEq "poll 100% rc" pRc100 0
+let mProgDone = finishInstallProgress mProg100
+check "finishInstallProgress clears active" mProgDone.InstallActive.IsNone
+
 printfn "test_app_store_app: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

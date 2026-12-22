@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -58,6 +59,21 @@ typedef struct rbt_ck_req {
     char arg[RBT_CK_MAX_FIELD_LEN + 1u];
     char tail[16];
 } rbt_ck_req_t;
+
+typedef struct rbt_ck_async_install {
+    bool active;
+    bool done;
+    pid_t pid;
+    int pty_fd;
+    int percent;
+    int exit_code;
+    char app_id[RBT_CK_MAX_FIELD_LEN + 1u];
+    char detail[128];
+} rbt_ck_async_install_t;
+
+static rbt_ck_async_install_t g_install = {
+    false, false, -1, -1, 0, 0, {0}, {0}
+};
 
 /* ---------- Low-level I/O helpers ---------- */
 
@@ -628,6 +644,34 @@ int rbt_ck_build_argv(const rbt_ck_req_t *req, const char *argv_out[RBT_CK_MAX_A
         return 1;
     }
 
+    if (strcmp(req->verb, "flatpak-install-start") == 0) {
+        if (req->seen_tail || !req->seen_arg ||
+            !rbt_ck_valid_flatpak_app_id(req->arg)) {
+            if (err_out) {
+                *err_out = "invalid_flatpak_app_id";
+            }
+            return -1;
+        }
+        argv_out[0] = "flatpak";
+        argv_out[1] = "install";
+        argv_out[2] = "-y";
+        argv_out[3] = "--no-related";
+        argv_out[4] = "flathub";
+        argv_out[5] = req->arg;
+        *argc_out = 6u;
+        return 3;
+    }
+
+    if (strcmp(req->verb, "flatpak-install-poll") == 0) {
+        if (req->seen_arg || req->seen_tail) {
+            if (err_out) {
+                *err_out = "unexpected_argument";
+            }
+            return -1;
+        }
+        return 4;
+    }
+
     if (strcmp(req->verb, "flatpak-uninstall") == 0) {
         if (req->seen_tail || !req->seen_arg ||
             !rbt_ck_valid_flatpak_app_id(req->arg)) {
@@ -949,9 +993,306 @@ static int rbt_ck_exec_argv(const char *const argv_in[RBT_CK_MAX_ARGV],
     return (int)out_total;
 }
 
+/* ---------- Real PTY progress parser & async Flatpak installer ---------- */
+
+static void rbt_ck_copy_cstr(char *dst, size_t cap, const char *src) {
+    size_t n;
+    if (!dst || cap == 0u) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1u;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/*
+ * Parse raw PTY output from `flatpak install -y --no-related flathub <app>`.
+ * Strips ANSI CSI escapes (\x1b[...letter) and non-ASCII UTF-8 block chars,
+ * extracts real integer percentages (0..100), and stores the latest clean
+ * human-readable progress line (e.g. "42% 43.2 MB/102.6 MB 18.4 MB/s").
+ */
+int rbt_ck_parse_progress_chunk(const char *chunk, size_t len,
+                                int *percent_io, char *detail_out,
+                                size_t detail_cap) {
+    char line[256];
+    size_t llen = 0u;
+    size_t i = 0u;
+    int updated = 0;
+    bool prev_space = true;
+
+    if (!chunk || !percent_io || !detail_out || detail_cap < 2u) {
+        return 0;
+    }
+
+    while (i <= len) {
+        unsigned char c = (i < len) ? (unsigned char)chunk[i] : (unsigned char)'\n';
+        if (i < len && c == 0x1Bu) {
+            i++;
+            if (i < len && chunk[i] == '[') {
+                i++;
+                while (i < len) {
+                    unsigned char e = (unsigned char)chunk[i++];
+                    if ((e >= 'A' && e <= 'Z') || (e >= 'a' && e <= 'z')) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (c == '\r' || c == '\n') {
+            while (llen > 0u && line[llen - 1u] == ' ') {
+                llen--;
+            }
+            line[llen] = '\0';
+            if (llen > 0u) {
+                int found_pct = -1;
+                size_t k = 0u;
+                while (k < llen) {
+                    if (line[k] >= '0' && line[k] <= '9') {
+                        size_t start = k;
+                        int val = 0;
+                        while (k < llen && line[k] >= '0' && line[k] <= '9') {
+                            if (val <= 1000) {
+                                val = val * 10 + (int)(line[k] - '0');
+                            }
+                            k++;
+                        }
+                        if (k < llen && line[k] == '%' && val >= 0 && val <= 100) {
+                            /* Avoid matching unrelated tokens if already matched; last % wins */
+                            (void)start;
+                            found_pct = val;
+                        }
+                    } else {
+                        k++;
+                    }
+                }
+                if (found_pct >= 0) {
+                    if (found_pct >= *percent_io) {
+                        *percent_io = found_pct;
+                    } else if (found_pct > 0 && *percent_io == 0) {
+                        *percent_io = found_pct;
+                    }
+                    rbt_ck_copy_cstr(detail_out, detail_cap, line);
+                    updated = 1;
+                } else if (llen >= 6u &&
+                           (strstr(line, "Installing") != NULL ||
+                            strstr(line, "Updating") != NULL ||
+                            strstr(line, "Looking") != NULL ||
+                            strstr(line, "Download") != NULL ||
+                            strstr(line, "Error") != NULL ||
+                            strstr(line, "error") != NULL)) {
+                    rbt_ck_copy_cstr(detail_out, detail_cap, line);
+                    updated = 1;
+                }
+            }
+            llen = 0u;
+            prev_space = true;
+            i++;
+            continue;
+        }
+        i++;
+        if (c < 0x20u || c >= 0x7Fu) {
+            /* Strip non-ASCII UTF-8 bar glyphs / control bytes; fold to single space */
+            if (!prev_space && llen + 1u < sizeof(line)) {
+                line[llen++] = ' ';
+                prev_space = true;
+            }
+            continue;
+        }
+        if (c == ' ' || c == '\t') {
+            if (!prev_space && llen + 1u < sizeof(line)) {
+                line[llen++] = ' ';
+                prev_space = true;
+            }
+            continue;
+        }
+        if (llen + 1u < sizeof(line)) {
+            line[llen++] = (char)c;
+            prev_space = false;
+        }
+    }
+    return updated;
+}
+
+static void rbt_ck_drain_install_pty(void) {
+    char buf[4096];
+    if (g_install.pty_fd < 0) {
+        return;
+    }
+    for (;;) {
+        ssize_t n = read(g_install.pty_fd, buf, sizeof(buf));
+        if (n > 0) {
+            (void)rbt_ck_parse_progress_chunk(buf, (size_t)n,
+                                              &g_install.percent,
+                                              g_install.detail,
+                                              sizeof(g_install.detail));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+static int rbt_ck_start_async_install(const char *const argv_in[RBT_CK_MAX_ARGV],
+                                      const char *app_id,
+                                      pid_t *pid_out) {
+    int master_fd;
+    char *slave_name;
+    pid_t pid;
+    char *exec_argv[RBT_CK_MAX_ARGV];
+
+    if (g_install.active && !g_install.done) {
+        return -2; /* install_in_progress */
+    }
+    if (g_install.pty_fd >= 0) {
+        close(g_install.pty_fd);
+        g_install.pty_fd = -1;
+    }
+    rbt_ck_prepare_exec_argv(argv_in, exec_argv);
+
+    master_fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master_fd < 0) {
+        return -1;
+    }
+    if (grantpt(master_fd) != 0 || unlockpt(master_fd) != 0) {
+        close(master_fd);
+        return -1;
+    }
+    slave_name = ptsname(master_fd);
+    if (!slave_name) {
+        close(master_fd);
+        return -1;
+    }
+
+    pid = fork();
+    if (pid < 0) {
+        close(master_fd);
+        return -1;
+    }
+    if (pid == 0) {
+        int slave_fd;
+        (void)close(master_fd);
+        if (setsid() < 0) {
+            _exit(126);
+        }
+        slave_fd = open(slave_name, O_RDWR);
+        if (slave_fd < 0) {
+            _exit(126);
+        }
+        (void)ioctl(slave_fd, TIOCSCTTY, 0);
+        if (dup2(slave_fd, STDIN_FILENO) < 0 ||
+            dup2(slave_fd, STDOUT_FILENO) < 0 ||
+            dup2(slave_fd, STDERR_FILENO) < 0) {
+            _exit(126);
+        }
+        if (slave_fd > STDERR_FILENO) {
+            (void)close(slave_fd);
+        }
+        (void)setenv("TERM", "dumb", 1);
+        (void)setenv("COLUMNS", "120", 1);
+        execvp(exec_argv[0], exec_argv);
+        _exit(127);
+    }
+
+    (void)rbt_ck_set_nonblock(master_fd);
+    memset(&g_install, 0, sizeof(g_install));
+    g_install.active = true;
+    g_install.done = false;
+    g_install.pid = pid;
+    g_install.pty_fd = master_fd;
+    g_install.percent = 0;
+    g_install.exit_code = 0;
+    rbt_ck_copy_cstr(g_install.app_id, sizeof(g_install.app_id), app_id);
+    rbt_ck_copy_cstr(g_install.detail, sizeof(g_install.detail), "Connecting to Flathub...");
+    if (pid_out) {
+        *pid_out = pid;
+    }
+    return 0;
+}
+
+static int rbt_ck_poll_async_install(char *resp_buf, size_t resp_cap,
+                                     uint16_t *resp_type_out) {
+    int status = 0;
+    size_t pos = 0u;
+    int n;
+
+    if (!g_install.active) {
+        *resp_type_out = RBT_CTL_RESP_ERR;
+        return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"no_active_install\"}");
+    }
+
+    rbt_ck_drain_install_pty();
+
+    if (!g_install.done && g_install.pid > 0) {
+        pid_t w = waitpid(g_install.pid, &status, WNOHANG);
+        if (w == g_install.pid) {
+            rbt_ck_drain_install_pty();
+            if (g_install.pty_fd >= 0) {
+                close(g_install.pty_fd);
+                g_install.pty_fd = -1;
+            }
+            g_install.done = true;
+            if (WIFEXITED(status)) {
+                g_install.exit_code = WEXITSTATUS(status);
+            } else if (WIFSIGNALED(status)) {
+                g_install.exit_code = 128 + WTERMSIG(status);
+            } else {
+                g_install.exit_code = -1;
+            }
+            if (g_install.exit_code == 0) {
+                g_install.percent = 100;
+                rbt_ck_copy_cstr(g_install.detail, sizeof(g_install.detail), "Installed");
+            } else if (g_install.detail[0] == '\0' ||
+                       strcmp(g_install.detail, "Connecting to Flathub...") == 0) {
+                rbt_ck_copy_cstr(g_install.detail, sizeof(g_install.detail), "Install failed");
+            }
+        }
+    }
+
+    n = snprintf(resp_buf, resp_cap,
+                 "{\"ok\":true,\"verb\":\"flatpak-install-poll\",\"app_id\":\"");
+    if (n < 0 || (size_t)n >= resp_cap) {
+        return -1;
+    }
+    pos = (size_t)n;
+    if (rbt_ck_append_json_escaped(resp_buf, resp_cap, &pos,
+                                   g_install.app_id, strlen(g_install.app_id)) != 0) {
+        return -1;
+    }
+    n = snprintf(resp_buf + pos, resp_cap - pos,
+                 "\",\"percent\":%d,\"done\":%d,\"exit_code\":%d,\"detail\":\"",
+                 g_install.percent, g_install.done ? 1 : 0, g_install.exit_code);
+    if (n < 0 || pos + (size_t)n >= resp_cap) {
+        return -1;
+    }
+    pos += (size_t)n;
+    if (rbt_ck_append_json_escaped(resp_buf, resp_cap, &pos,
+                                   g_install.detail, strlen(g_install.detail)) != 0) {
+        return -1;
+    }
+    if (pos + 2u >= resp_cap) {
+        return -1;
+    }
+    resp_buf[pos++] = '"';
+    resp_buf[pos++] = '}';
+    resp_buf[pos] = '\0';
+    *resp_type_out = RBT_CTL_RESP_OK;
+    return (int)pos;
+}
+
 /*
  * Detached double-fork launcher for flatpak-run:
  *   - Sets WAYLAND_DISPLAY=wayland-0, XDG_RUNTIME_DIR=/run/rbt,
+ *     DBUS_SESSION_BUS_ADDRESS=unix:path=/run/rbt/bus,
  *     GDK_BACKEND=wayland, GSK_RENDERER=cairo, LIBGL_ALWAYS_SOFTWARE=1.
  *   - Detaches stdio to /dev/null and calls setsid().
  *   - Reports grandchild PID back over a pipe and immediately reaps the
@@ -961,7 +1302,8 @@ static int rbt_ck_spawn_detached(const char *const argv_in[RBT_CK_MAX_ARGV],
                                  pid_t *pid_out) {
     int pfd[2];
     pid_t mid;
-    char *flatpak_argv[16];
+    char *flatpak_argv[20];
+    size_t fa = 0u;
     int64_t grandchild_id = -1;
     ssize_t got;
     size_t off = 0u;
@@ -971,19 +1313,23 @@ static int rbt_ck_spawn_detached(const char *const argv_in[RBT_CK_MAX_ARGV],
         !argv_in[1] || !argv_in[2]) {
         return -1;
     }
-    flatpak_argv[0] = (char *)"flatpak";
-    flatpak_argv[1] = (char *)"run";
-    flatpak_argv[2] = (char *)"--share=ipc";
-    flatpak_argv[3] = (char *)"--filesystem=/run/rbt:rw";
-    flatpak_argv[4] = (char *)"--socket=wayland";
-    flatpak_argv[5] = (char *)"--env=XDG_RUNTIME_DIR=/run/rbt";
-    flatpak_argv[6] = (char *)"--env=WAYLAND_DISPLAY=wayland-0";
-    flatpak_argv[7] = (char *)"--env=GDK_BACKEND=wayland";
-    flatpak_argv[8] = (char *)"--env=GSK_RENDERER=cairo";
-    flatpak_argv[9] = (char *)"--env=LIBGL_ALWAYS_SOFTWARE=1";
-    flatpak_argv[10] = (char *)"--env=GSETTINGS_BACKEND=memory";
-    flatpak_argv[11] = (char *)argv_in[2];
-    flatpak_argv[12] = NULL;
+    flatpak_argv[fa++] = (char *)"flatpak";
+    flatpak_argv[fa++] = (char *)"run";
+    flatpak_argv[fa++] = (char *)"--share=ipc";
+    flatpak_argv[fa++] = (char *)"--filesystem=/run/rbt:rw";
+    flatpak_argv[fa++] = (char *)"--socket=wayland";
+    flatpak_argv[fa++] = (char *)"--env=XDG_RUNTIME_DIR=/run/rbt";
+    flatpak_argv[fa++] = (char *)"--env=WAYLAND_DISPLAY=wayland-0";
+    flatpak_argv[fa++] = (char *)"--env=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/rbt/bus";
+    flatpak_argv[fa++] = (char *)"--env=GDK_BACKEND=wayland";
+    flatpak_argv[fa++] = (char *)"--env=GSK_RENDERER=cairo";
+    flatpak_argv[fa++] = (char *)"--env=LIBGL_ALWAYS_SOFTWARE=1";
+    flatpak_argv[fa++] = (char *)"--env=GSETTINGS_BACKEND=memory";
+    flatpak_argv[fa++] = (char *)argv_in[2];
+    if (strcmp(argv_in[2], "org.gimp.GIMP") == 0) {
+        flatpak_argv[fa++] = (char *)"--no-splash";
+    }
+    flatpak_argv[fa] = NULL;
 
     if (pipe2(pfd, O_CLOEXEC) != 0) {
         return -1;
@@ -1015,6 +1361,7 @@ static int rbt_ck_spawn_detached(const char *const argv_in[RBT_CK_MAX_ARGV],
             }
             if (setenv("WAYLAND_DISPLAY", "wayland-0", 1) != 0 ||
                 setenv("XDG_RUNTIME_DIR", "/run/rbt", 1) != 0 ||
+                setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/rbt/bus", 1) != 0 ||
                 setenv("GDK_BACKEND", "wayland", 1) != 0 ||
                 setenv("GSK_RENDERER", "cairo", 1) != 0 ||
                 setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) != 0) {
@@ -1105,7 +1452,8 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
             "{\"ok\":true,\"agent\":\"rbt-cokernel-agent\",\"verbs\":["
             "\"health\",\"podman-ps\",\"podman-logs\",\"podman-restart\","
             "\"podman-nix-fetch\",\"flatpak-list\",\"flatpak-info\",\"flatpak-run\","
-            "\"flatpak-search\",\"flatpak-install\",\"flatpak-uninstall\",\"flatpak-update\"]}";
+            "\"flatpak-search\",\"flatpak-install\",\"flatpak-install-start\","
+            "\"flatpak-install-poll\",\"flatpak-uninstall\",\"flatpak-update\"]}";
         size_t hlen = sizeof(health_json) - 1u;
         if (hlen >= resp_cap) {
             return -1;
@@ -1113,6 +1461,15 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
         memcpy(resp_buf, health_json, hlen + 1u);
         *resp_type_out = RBT_CTL_RESP_OK;
         return (int)hlen;
+    }
+
+    if (kind == 4) {
+        if (dry_run) {
+            *resp_type_out = RBT_CTL_RESP_OK;
+            return snprintf(resp_buf, resp_cap,
+                            "{\"ok\":true,\"dry_run\":true,\"verb\":\"flatpak-install-poll\"}");
+        }
+        return rbt_ck_poll_async_install(resp_buf, resp_cap, resp_type_out);
     }
 
     if (dry_run) {
@@ -1123,6 +1480,37 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
         }
         *resp_type_out = RBT_CTL_RESP_OK;
         return n;
+    }
+
+    if (kind == 3) {
+        pid_t child_pid = -1;
+        size_t pos = 0u;
+        int rc = rbt_ck_start_async_install(argv, req.arg, &child_pid);
+        int n;
+        if (rc == -2) {
+            *resp_type_out = RBT_CTL_RESP_ERR;
+            return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"install_in_progress\"}");
+        }
+        if (rc != 0) {
+            *resp_type_out = RBT_CTL_RESP_ERR;
+            return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"install_start_failed\"}");
+        }
+        n = snprintf(resp_buf, resp_cap, "{\"ok\":true,\"verb\":\"flatpak-install-start\",\"app_id\":\"");
+        if (n < 0 || (size_t)n >= resp_cap) {
+            return -1;
+        }
+        pos = (size_t)n;
+        if (rbt_ck_append_json_escaped(resp_buf, resp_cap, &pos,
+                                       req.arg, strlen(req.arg)) != 0) {
+            return -1;
+        }
+        n = snprintf(resp_buf + pos, resp_cap - pos, "\",\"pid\":%ld}", (long)child_pid);
+        if (n < 0 || pos + (size_t)n >= resp_cap) {
+            return -1;
+        }
+        pos += (size_t)n;
+        *resp_type_out = RBT_CTL_RESP_OK;
+        return (int)pos;
     }
 
     if (strcmp(req.verb, "flatpak-run") == 0) {

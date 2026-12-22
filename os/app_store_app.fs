@@ -127,6 +127,8 @@ let ColInstBorder = 0x1B5E20
 let ColInstFg = 0x1B5E20
 [<Literal>]
 let ColDangerFg = 0x991B1B
+[<Literal>]
+let ColProgFill = 0x2B6CB0
 
 // ============================================================================
 // Pure Domain Types
@@ -207,7 +209,10 @@ type Model =
       StatusText: string
       StatusOk: bool
       RpcConnected: bool
-      ScrollRow: int }
+      ScrollRow: int
+      InstallActive: string option
+      InstallPercent: int
+      InstallDetail: string }
 
 // ============================================================================
 // Pure String & Utility Helpers
@@ -501,10 +506,13 @@ let initialModel (w: int) (h: int) : Model =
       SearchFocused = false
       HoverTarget = None
       PressedTarget = None
-      StatusText = "Enter a query (e.g. calc) to search Flathub — co-kernel starts on demand"
+      StatusText = "Search Flathub (e.g. gimp) — co-kernel starts on demand"
       StatusOk = true
       RpcConnected = false
-      ScrollRow = 0 }
+      ScrollRow = 0
+      InstallActive = None
+      InstallPercent = 0
+      InstallDetail = "" }
 
 let filteredItems (m: Model) : StoreItem[] =
     if m.Items.Length = 0 then [||]
@@ -603,6 +611,39 @@ let applyOpenReply (m: Model) (appId: string) (reply: string) : Model =
         RpcConnected = true
         StatusText = msg
         StatusOk = true }
+
+let beginInstallProgress (m: Model) (appId: string) : Model =
+    { m with
+        InstallActive = Some appId
+        InstallPercent = 0
+        InstallDetail = "Connecting to Flathub..."
+        StatusText = "Downloading & installing " + appId + "..."
+        StatusOk = true }
+
+let applyInstallPollReply (m: Model) (raw: string) : Model * bool * int =
+    let cols = splitOnChar raw '\t'
+    let rawPct = if cols.Length >= 1 then parseIntSafe cols.[0] else m.InstallPercent
+    let pct = if rawPct < 0 then 0 elif rawPct > 100 then 100 else rawPct
+    let doneFlag = if cols.Length >= 2 then parseIntSafe cols.[1] else 0
+    let exitCode = if cols.Length >= 3 then parseIntSafe cols.[2] else 0
+    let detail = if cols.Length >= 4 && cols.[3].Length > 0 then cols.[3] else m.InstallDetail
+    let status =
+        if detail.Length > 0 then detail
+        else "Downloading " + intToStr pct + "%..."
+    let m1 =
+        { m with
+            InstallPercent = pct
+            InstallDetail = detail
+            RpcConnected = true
+            StatusText = status
+            StatusOk = (doneFlag = 0 || exitCode = 0) }
+    m1, (doneFlag <> 0), exitCode
+
+let finishInstallProgress (m: Model) : Model =
+    { m with
+        InstallActive = None
+        InstallPercent = 0
+        InstallDetail = "" }
 
 // ============================================================================
 // Pure Layout & Classic Tk 8.6 Render Command Generation
@@ -761,10 +802,11 @@ let layoutAndRender (m: Model) : HitBox list * RenderCmd list =
     // ------------------------------------------------------------------------
     // Application list pane (sunken white #FFFFFF)
     // ------------------------------------------------------------------------
+    let progH = if m.InstallActive.IsSome then 38 else 0
     let paneX = pad
     let paneY = HeaderH + toolbarH + 6
     let paneW = w - pad * 2
-    let paneH = maxInt 80 (footerY - paneY - 8)
+    let paneH = maxInt 80 (footerY - progH - paneY - 8)
     cmds <- SunkenBevel(mkRect paneX paneY paneW paneH, ColPaneBg) :: cmds
 
     let inX = paneX + 2
@@ -834,9 +876,14 @@ let layoutAndRender (m: Model) : HitBox list * RenderCmd list =
 
             if not it.Installed then
                 let instR = mkRect (rightEdge - 80) by 80 btnH
-                let hBtn, cBtn =
-                    drawTkButton hits cmds m.HoverTarget m.PressedTarget (HitInstall it.AppId) instR false ColInk true 12 "Install" ("install:" + it.AppId)
-                hits <- hBtn; cmds <- cBtn
+                if m.InstallActive = Some it.AppId then
+                    let pctLbl = intToStr m.InstallPercent + "%"
+                    cmds <- SunkenBevel(instR, ColBtnActive) :: cmds
+                    cmds <- Text(instR.X + 24, instR.Y + 19, 12, true, ColInk, pctLbl) :: cmds
+                else
+                    let hBtn, cBtn =
+                        drawTkButton hits cmds m.HoverTarget m.PressedTarget (HitInstall it.AppId) instR false ColInk true 12 "Install" ("install:" + it.AppId)
+                    hits <- hBtn; cmds <- cBtn
             else
                 let openR = mkRect (rightEdge - 74) by 74 btnH
                 let hOpen, cOpen =
@@ -863,7 +910,9 @@ let layoutAndRender (m: Model) : HitBox list * RenderCmd list =
                     afterOrigX + instW + 8
                 else
                     afterOrigX + 2
-            let metaTxt = "v" + it.Version + " · " + intToStr it.SizeMb + " MB"
+            let metaTxt =
+                if it.SizeMb > 0 then "v" + it.Version + " · " + intToStr it.SizeMb + " MB"
+                else "v" + it.Version
             let metaW = metaTxt.Length * 7
             if afterBadgesX + metaW <= textLimitX then
                 cmds <- Text(afterBadgesX, cy + 22, 12, false, ColMuted, metaTxt) :: cmds
@@ -879,6 +928,39 @@ let layoutAndRender (m: Model) : HitBox list * RenderCmd list =
 
             cy <- cy + RowH
             i <- i + 1
+
+    // ------------------------------------------------------------------------
+    // Real Tk 8.6 sunken install progress bar (visible only during install)
+    // ------------------------------------------------------------------------
+    match m.InstallActive with
+    | Some activeId ->
+        let pbY = footerY - progH
+        cmds <- FillRect(mkRect 0 pbY w progH, ColWinBg) :: cmds
+        cmds <- EtchedHLine(0, pbY, w) :: cmds
+        let activeName =
+            match findItem m.Items activeId with
+            | Some it -> it.Name
+            | None -> activeId
+        let lbl = "Installing " + truncateText activeName 18 + ":"
+        let lblW = lbl.Length * 7 + 12
+        cmds <- Text(pad + 2, pbY + 23, 12, true, ColInk, lbl) :: cmds
+        let troughX = pad + lblW
+        let troughW = if compact then 140 else 240
+        let troughH = 18
+        let troughY = pbY + 10
+        cmds <- SunkenBevel(mkRect troughX troughY troughW troughH, ColPaneBg) :: cmds
+        let pctClamped = maxInt 0 (minInt 100 m.InstallPercent)
+        let fillW = ((troughW - 4) * pctClamped) / 100
+        if fillW > 0 then
+            cmds <- FillRect(mkRect (troughX + 2) (troughY + 2) fillW (troughH - 4), ColProgFill) :: cmds
+        let pctTxt = intToStr pctClamped + "%"
+        let infoX = troughX + troughW + 10
+        cmds <- Text(infoX, pbY + 23, 12, true, ColInk, pctTxt) :: cmds
+        let detX = infoX + 42
+        let detMax = maxInt 10 ((w - pad - detX) / 7)
+        if m.InstallDetail.Length > 0 && detX + 40 < w - pad then
+            cmds <- Text(detX, pbY + 23, 12, false, ColMuted, truncateText m.InstallDetail detMax) :: cmds
+    | None -> ()
 
     // ------------------------------------------------------------------------
     // Etched sunken status bar at bottom
@@ -1227,7 +1309,7 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                 Items = [||]
                 RpcConnected = rpcOpt.IsSome
                 StatusText =
-                    if rpcOpt.IsSome then "Enter a query (e.g. calc) to search Flathub — co-kernel starts on demand"
+                    if rpcOpt.IsSome then "Search Flathub (e.g. gimp) — co-kernel starts on demand"
                     else "Offline: LinuxRun/1 disconnected" }
         let refreshCatalog (query: string) =
             match rpcOpt with
@@ -1273,10 +1355,35 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
         let mutable pointerX = 0
         let mutable pointerY = 0
         let mutable running = true
+        let mutable nextInstallPoll = 0L<ms>
         while running do
             let ev = RawSurface.poll surface
             let mutable actions : UiAction list = []
             let mutable dirty = false
+            let mutable submitSearch = false
+            match model.InstallActive, rpcOpt with
+            | Some activeId, Some rpc when deadlinePassed nextInstallPoll ->
+                nextInstallPoll <- deadlineInMs 250L<ms>
+                match CapRpc.byName rpc "store_install_poll" CapRpc.Empty with
+                | CapRpc.Text raw ->
+                    let m1, isDone, exitCode = applyInstallPollReply model raw
+                    model <- m1
+                    dirty <- true
+                    if isDone then
+                        model <- finishInstallProgress model
+                        if exitCode = 0 then
+                            putS "[APP-STORE] installed "; putS activeId; nl ()
+                            refreshCatalog model.Query
+                            model <- applyInstallReply model activeId ("installed\t" + activeId)
+                        else
+                            putS "[APP-STORE] install ERR "; putS activeId; putS " exit="; putd exitCode; nl ()
+                            model <- applyRpcError model "store_install" exitCode
+                | CapRpc.Error code ->
+                    putS "[APP-STORE] install-poll ERR code="; putd code; nl ()
+                    model <- finishInstallProgress (applyRpcError model "store_install_poll" code)
+                    dirty <- true
+                | _ -> ()
+            | _ -> ()
             match ev.Scalar with
             | -1 | 0x06000000 -> running <- false
             | s when (s >>> 24) = 0x02 ->
@@ -1288,6 +1395,7 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                 actions <- a1
                 if m1.HoverTarget <> prevHover then dirty <- true
             | BtnLeftDown ->
+                submitSearch <- true
                 let m1, a1 = update model (Click(pointerX, pointerY))
                 model <- m1
                 actions <- a1
@@ -1302,6 +1410,7 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                 let code = key &&& 0xFFFF
                 let shift = (ev.Mods &&& 0x22) <> 0
                 if code = KeyEsc || code = KeyEnter || code = KeyBackspace || code = KeyUp || code = KeyDown then
+                    if code = KeyEnter || code = KeyEsc then submitSearch <- true
                     let m1, a1 = update model (Key(code, shift))
                     model <- m1
                     actions <- a1
@@ -1319,21 +1428,26 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
             for a in actions do
                 match a with
                 | SearchStore q ->
-                    refreshCatalog q
-                    dirty <- true
+                    if submitSearch then
+                        model <- { model with StatusText = "Searching Flathub for '" + q + "'..."; StatusOk = true }
+                        present ()
+                        refreshCatalog q
+                        dirty <- true
                 | InstallApp appId ->
                     match rpcOpt with
                     | Some rpc ->
-                        match CapRpc.byName rpc "store_install" (CapRpc.Text appId) with
-                        | CapRpc.Text reply ->
-                            putS "[APP-STORE] installed "; putS appId; nl ()
-                            refreshCatalog model.Query
-                            model <- applyInstallReply model appId reply
-                        | CapRpc.Error code ->
-                            putS "[APP-STORE] install ERR "; putS appId; putS " code="; putd code; nl ()
-                            model <- applyRpcError model "store_install" code
-                        | _ ->
-                            model <- { model with StatusText = "store_install unexpected reply"; StatusOk = false }
+                        if model.InstallActive.IsNone then
+                            model <- beginInstallProgress model appId
+                            present ()
+                            match CapRpc.byName rpc "store_install_start" (CapRpc.Text appId) with
+                            | CapRpc.Text _ ->
+                                nextInstallPoll <- deadlineInMs 250L<ms>
+                                putS "[APP-STORE] install-start "; putS appId; nl ()
+                            | CapRpc.Error code ->
+                                putS "[APP-STORE] install-start ERR "; putS appId; putS " code="; putd code; nl ()
+                                model <- finishInstallProgress (applyRpcError model "store_install_start" code)
+                            | _ ->
+                                model <- finishInstallProgress { model with StatusText = "store_install_start unexpected reply"; StatusOk = false }
                     | None ->
                         model <- applyRpcDisconnected model "store_install"
                     dirty <- true

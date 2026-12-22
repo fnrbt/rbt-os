@@ -832,5 +832,17 @@ match HvVsock.rct1Feed hostBridgeDec brRx 0 brErrGot with
     check "bridge err payload has exit_code" ((Encoding.ASCII.GetString(fr.Payload)).Contains("\"exit_code\":1"))
 | other -> check (sprintf "bridge host err decode failed: %A" other) false
 
+// parseCoKernelInstallPollJson tests
+match parseCoKernelInstallPollJson "{\"ok\":true,\"verb\":\"flatpak-install-poll\",\"app_id\":\"org.gimp.GIMP\",\"percent\":42,\"done\":0,\"exit_code\":0,\"detail\":\"42% 43.1 MB/102.6 MB 18.4 MB/s\"}" with
+| Ok row -> checkEq "poll 42%" row "42\t0\t0\t42% 43.1 MB/102.6 MB 18.4 MB/s"
+| Err e -> check (sprintf "poll 42%% failed: %s" e) false
+match parseCoKernelInstallPollJson "{\"ok\":true,\"percent\":100,\"done\":1,\"exit_code\":0,\"detail\":\"Installed\"}" with
+| Ok row -> checkEq "poll 100% done" row "100\t1\t0\tInstalled"
+| Err e -> check (sprintf "poll 100%% failed: %s" e) false
+match parseCoKernelInstallPollJson "{\"ok\":true,\"percent\":12,\"done\":1,\"exit_code\":1,\"detail\":\"Network error\"}" with
+| Ok row -> checkEq "poll failed rc=1" row "12\t1\t1\tNetwork error"
+| Err e -> check (sprintf "poll err failed: %s" e) false
+expectErr "poll rejects missing percent" (parseCoKernelInstallPollJson "{\"ok\":true,\"done\":0,\"exit_code\":0}")
+
 printfn "test_linux_compartments: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

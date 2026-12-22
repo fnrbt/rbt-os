@@ -611,9 +611,13 @@ let private desktopRun (args: HomeArgs) =
                   else
                       match hvWaylandBridgeTryPopOpen (hvWaylandBridgeGetActive ()) with
                       | Some (wlW, wlH, wlTitle) ->
-                          let safeW = min (max 64 wlW) HvVmm.wlBridgeMaxW
-                          let safeH = min (max 64 wlH) HvVmm.wlBridgeMaxH
-                          let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle 720 12 true
+                          let maxFitW = min HvVmm.wlBridgeMaxW (max 320 (args.Width - 24))
+                          let maxFitH = min HvVmm.wlBridgeMaxH (max 240 (args.Height - 72))
+                          let safeW = min (max 64 wlW) maxFitW
+                          let safeH = min (max 64 wlH) maxFitH
+                          let wx = max 12 (min 720 (args.Width - safeW - 16))
+                          let wy = max 12 (min 36 (args.Height - safeH - 64))
+                          let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle wx wy true
                           if not (gpuPortAvailable clientPort) then None
                           else
                               let pid =
@@ -623,7 +627,7 @@ let private desktopRun (args: HomeArgs) =
                                           if gpuPortAvailable moved then Some (moved, safeW, safeH) else None)
                                       waylandWindowProc endpointAbort
                               if int64 pid <> 0L then
-                                  putS "[DESKTOP-HOME] attached real Wayland window title="; putS wlTitle; putS " "; putd safeW; putS "x"; putd safeH; nl ()
+                                  putS "[DESKTOP-HOME] attached real Wayland window title="; putS wlTitle; putS " origin="; putd wx; putS ","; putd wy; putS " "; putd safeW; putS "x"; putd safeH; nl ()
                                   Some serverPort
                               else
                                   gpuClosePort clientPort

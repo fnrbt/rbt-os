@@ -2287,17 +2287,22 @@ let private hvVsockFindWlObj (srv: HvWayland.WaylandServer) (kind: HvWayland.Obj
         i <- i + 1
     found
 
-let private hvVsockFindWlToplevel (srv: HvWayland.WaylandServer) : struct (uint32 * uint32) =
+let private hvVsockFindWlToplevel (srv: HvWayland.WaylandServer) : struct (uint32 * uint32 * int * int) =
     let mutable sid = 0u
     let mutable tlid = 0u
+    let mutable gx = 0
+    let mutable gy = 0
     let mutable i = 0
     while i < srv.Surfaces.Length && tlid = 0u do
         let s = srv.Surfaces.[i]
         if s.InUse && s.ToplevelId <> 0u then
             sid <- s.SurfaceId
             tlid <- s.ToplevelId
+            if s.GeoW > 0 && s.GeoH > 0 && s.GeoX >= 0 && s.GeoY >= 0 then
+                gx <- s.GeoX
+                gy <- s.GeoY
         i <- i + 1
-    struct (sid, tlid)
+    struct (sid, tlid, gx, gy)
 
 let private hvVsockFlushWaylandOut (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) : unit =
     let outFrames = HvWayland.drainOutFrames svc.Wayland
@@ -2317,7 +2322,7 @@ let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService
     if sid >= 0 && HvVsock.streamState mux sid = HvVsock.Connected then
         let ptrId = hvVsockFindWlObj svc.Wayland HvWayland.ObjPointer
         let kbdId = hvVsockFindWlObj svc.Wayland HvWayland.ObjKeyboard
-        let struct (surfId, tlId) = hvVsockFindWlToplevel svc.Wayland
+        let struct (surfId, tlId, geoX, geoY) = hvVsockFindWlToplevel svc.Wayland
         let nextSerial () =
             let s = svc.WlSerial
             svc.WlSerial <- if s = 0xFFFFFFFFu then 1u else s + 1u
@@ -2326,8 +2331,8 @@ let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService
         svc.WlTimeMs <- t + 16u
         let tag = (scalar >>> 24) &&& 0xFF
         if tag = 0x02 && ptrId <> 0u && surfId <> 0u then
-            let x = scalar &&& 0xFFF
-            let y = (scalar >>> 12) &&& 0xFFF
+            let x = (scalar &&& 0xFFF) + geoX
+            let y = ((scalar >>> 12) &&& 0xFFF) + geoY
             svc.WlPointerX <- x
             svc.WlPointerY <- y
             if not svc.WlEntered then
