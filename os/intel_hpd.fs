@@ -37,8 +37,11 @@ let regTcHotplug = 0x44038
 let mutable mdDeHpdMask = 0
 
 let mdLive (s: int) =
-    if moIsTc s = 1 then (if tcLiveMode (moTc s) <> 0 then 1 else 0)
-    else ((intelRd (regSdeIsr * 1<regoff>)) >>> (moHpdBit s)) &&& 1
+    if s < 0 || s >= moSlots () then 0
+    elif moIsTc s = 1 then (if tcLiveMode (moTc s) <> 0 then 1 else 0)
+    else
+    let sde = intelRd (regSdeIsr * 1<regoff>)
+    if sde = -1 then 0 else (sde >>> (moHpdBit s)) &&& 1
 
 // ----------------------------------------------------------------------------
 // Detection.
@@ -159,14 +162,16 @@ let mdHpdSetup () =
             mdDeHpdMask <- mdDeHpdMask ||| (1 <<< (16 + moTc s)) ||| (1 <<< moTc s)
         s <- s + 1
     if (mdI ()).IsDgfx = 0 then intelWr (regHpdFilter * 1<regoff>) 0xF8     // SHPD_FILTER_CNT (PCH <= TGP only)
-    intelWr (regSdeImr * 1<regoff>) ((intelRd (regSdeImr * 1<regoff>)) &&& ~~~mdHpdMask)
+    let sdeImr = intelRd (regSdeImr * 1<regoff>)
+    if sdeImr <> -1 then intelWr (regSdeImr * 1<regoff>) (sdeImr &&& ~~~mdHpdMask)
     intelWr (regHotplugDdi * 1<regoff>) ddi
     intelWr (regHotplugTc * 1<regoff>) tc
     if mdHas featNorthTcHpd = 1 then
         // Type-C DP-alt / TBT: north GEN11_TC/TBT_HOTPLUG_CTL + DE HPD IMR.
         intelWr (regTcHotplug * 1<regoff>) (tc &&& 0x888888)
         intelWr (regTbtHotplug * 1<regoff>) (tc &&& 0x888888)
-        intelWr (regDeHpdImr * 1<regoff>) ((intelRd (regDeHpdImr * 1<regoff>)) &&& ~~~mdDeHpdMask)
+        let deImr = intelRd (regDeHpdImr * 1<regoff>)
+        if deImr <> -1 then intelWr (regDeHpdImr * 1<regoff>) (deImr &&& ~~~mdDeHpdMask)
     mdHpdOn <- 1
 
 // Sticky pulse status of slot s from SHOTPLUG_CTL: 2 = long, 1 = short.
@@ -180,15 +185,20 @@ let mdPulseShift (s: int) = (mdPt s).HpdShift
 // registers in powered wells).
 let mdPipePowered (p: int) =
     let ctl = intelRd (regPwrCtl * 1<regoff>)
+    if ctl = -1 then 0
+    else
     let pw1 = ctl &&& 1
     if pw1 = 0 then 0
     elif mdPipeAInPg1 () = 1 && p = 0 then 1
     else (ctl >>> (2 * (mdPipeWell p))) &&& 1
 
 let mdEdpTransForPipe (p: int) =
-    if mdHas featSklDpll = 1 && (intelRd (regTransConfEdp * 1<regoff>)) >>> 31 &&& 1 = 1 then
-        let fc = intelRd (0x6F400 * 1<regoff>)
-        if IntelScanout.sklEdpTransPipe fc = p then 1 else 0
+    if mdHas featSklDpll = 1 then
+        let conf = intelRd (regTransConfEdp * 1<regoff>)
+        if conf <> -1 && (conf >>> 31) &&& 1 = 1 then
+            let fc = intelRd (0x6F400 * 1<regoff>)
+            if fc <> -1 && IntelScanout.sklEdpTransPipe fc = p then 1 else 0
+        else 0
     else 0
 
 let mdFirmwareLit () =
@@ -197,9 +207,13 @@ let mdFirmwareLit () =
     let mutable p = 0
     while p < pipes do
         if mdPipePowered p = 1 then
-            let tc = if mdEdpTransForPipe p = 1 then 1 else ((intelRd ((regTransConf p) * 1<regoff>)) >>> 31) &&& 1
-            let pc = (intelRd ((regPlaneCtl p 0) * 1<regoff>)) >>> 31
-            if tc = 1 && (pc &&& 1) = 1 then lit <- 1
+            let tc =
+                if mdEdpTransForPipe p = 1 then 1
+                else
+                    let tcRaw = intelRd ((regTransConf p) * 1<regoff>)
+                    if tcRaw = -1 then 0 else (tcRaw >>> 31) &&& 1
+            let pcRaw = intelRd ((regPlaneCtl p 0) * 1<regoff>)
+            if tc = 1 && pcRaw <> -1 && ((pcRaw >>> 31) &&& 1) = 1 then lit <- 1
         p <- p + 1
     lit
 
@@ -261,19 +275,22 @@ let mdAdoptPllCombo (s: int) =
     if mdHas featSklDpll = 1 then
         let port = moPort s
         let ctrl2 = intelRd (0x6C05C * 1<regoff>)
-        let pll = (ctrl2 >>> (port * 3 + 1)) &&& 3
-        moPll.[s] <- pll
-        mdPllUsers.[pll] <- mdPllUsers.[pll] ||| (1 <<< s)
-        if pll >= 1 && pll <= 3 then
-            mdPllCfg0.[pll] <- intelRd ((IntelScanout.sklDpllCfgcr1Reg pll) * 1<regoff>)
-            mdPllCfg1.[pll] <- intelRd ((IntelScanout.sklDpllCfgcr2Reg pll) * 1<regoff>)
+        if ctrl2 <> -1 then
+            let pll = (ctrl2 >>> (port * 3 + 1)) &&& 3
+            moPll.[s] <- pll
+            mdPllUsers.[pll] <- mdPllUsers.[pll] ||| (1 <<< s)
+            if pll >= 1 && pll <= 3 then
+                mdPllCfg0.[pll] <- intelRd ((IntelScanout.sklDpllCfgcr1Reg pll) * 1<regoff>)
+                mdPllCfg1.[pll] <- intelRd ((IntelScanout.sklDpllCfgcr2Reg pll) * 1<regoff>)
     else
     let phy = moPhy s
-    let pll = ((intelRd ((mdDpclkaReg phy) * 1<regoff>)) >>> (mdDpclkaShift phy)) &&& 3
-    moPll.[s] <- pll
-    mdPllUsers.[pll] <- mdPllUsers.[pll] ||| (1 <<< s)
-    mdPllCfg0.[pll] <- intelRd (mdPllCfg0Regs.[pll] * 1<regoff>)
-    mdPllCfg1.[pll] <- intelRd (mdPllCfg1Regs.[pll] * 1<regoff>)
+    let dpclka = intelRd ((mdDpclkaReg phy) * 1<regoff>)
+    if dpclka <> -1 then
+        let pll = (dpclka >>> (mdDpclkaShift phy)) &&& 3
+        moPll.[s] <- pll
+        mdPllUsers.[pll] <- mdPllUsers.[pll] ||| (1 <<< s)
+        mdPllCfg0.[pll] <- intelRd (mdPllCfg0Regs.[pll] * 1<regoff>)
+        mdPllCfg1.[pll] <- intelRd (mdPllCfg1Regs.[pll] * 1<regoff>)
 
 // PLL of a lit non-Type-C slot: SNPS -> its own MPLLB, combo -> the DPLL
 // selected in DPCLKA.
@@ -599,41 +616,46 @@ let mdReportShort (s: int) =
 
 let mdHpdSlotAt audio (s: int) (r: int) (sh: int) =
     let v = intelRd (r * 1<regoff>)
-    let st = (v >>> sh) &&& 3
-    if st <> 0 then intelWr (r * 1<regoff>) ((v &&& ~~~(0x33333333)) ||| (st <<< sh))   // W1C just ours
-    if gpuOutConsumer = 1 then
-        if st &&& 2 <> 0 then mdReportLong audio s
-        elif st &&& 1 <> 0 then mdReportShort s
-    elif st &&& 2 <> 0 then
-        mdOnLong audio s
-        mdOutPublish s
-    elif st &&& 1 <> 0 then mdOnShort audio s
+    if v <> -1 then
+        let st = (v >>> sh) &&& 3
+        if st <> 0 then intelWr (r * 1<regoff>) ((v &&& ~~~(0x33333333)) ||| (st <<< sh))   // W1C just ours
+        if gpuOutConsumer = 1 then
+            if st &&& 2 <> 0 then mdReportLong audio s
+            elif st &&& 1 <> 0 then mdReportShort s
+        elif st &&& 2 <> 0 then
+            mdOnLong audio s
+            mdOutPublish s
+        elif st &&& 1 <> 0 then mdOnShort audio s
 
 let mdHpdSlot audio (s: int) = mdHpdSlotAt audio s (mdPulseReg s) (mdPulseShift s)
 
 // Type-C DP-alt / TBT pulses (gen11_hpd_irq_handler).
 let mdHpdPollDe audio =
-    let iir = (intelRd (regDeHpdIir * 1<regoff>)) &&& mdDeHpdMask
-    if iir <> 0 then
-        intelWr (regDeHpdIir * 1<regoff>) iir
-        mdHpdEvents <- mdHpdEvents + 1
-        let mutable s = 2
-        while s < moSlots () do
-            let tc = moTc s
-            if (iir >>> (16 + tc)) &&& 1 = 1 then mdHpdSlotAt audio s regTcHotplug (4 * tc)
-            elif (iir >>> tc) &&& 1 = 1 then mdHpdSlotAt audio s regTbtHotplug (4 * tc)
-            s <- s + 1
+    let raw = intelRd (regDeHpdIir * 1<regoff>)
+    if raw <> -1 then
+        let iir = raw &&& mdDeHpdMask
+        if iir <> 0 then
+            intelWr (regDeHpdIir * 1<regoff>) iir
+            mdHpdEvents <- mdHpdEvents + 1
+            let mutable s = 2
+            while s < moSlots () do
+                let tc = moTc s
+                if (iir >>> (16 + tc)) &&& 1 = 1 then mdHpdSlotAt audio s regTcHotplug (4 * tc)
+                elif (iir >>> tc) &&& 1 = 1 then mdHpdSlotAt audio s regTbtHotplug (4 * tc)
+                s <- s + 1
 
 let mdHpdPoll audio =
     if mdDeHpdMask <> 0 then mdHpdPollDe audio
-    let iir = (intelRd (regSdeIir * 1<regoff>)) &&& mdHpdMask
-    if iir <> 0 then
-        intelWr (regSdeIir * 1<regoff>) iir
-        mdHpdEvents <- mdHpdEvents + 1
-        let mutable s = 0
-        while s < moSlots () do
-            if (iir >>> (moHpdBit s)) &&& 1 = 1 then mdHpdSlot audio s
-            s <- s + 1
+    let raw = intelRd (regSdeIir * 1<regoff>)
+    if raw <> -1 then
+        let iir = raw &&& mdHpdMask
+        if iir <> 0 then
+            intelWr (regSdeIir * 1<regoff>) iir
+            mdHpdEvents <- mdHpdEvents + 1
+            let mutable s = 0
+            while s < moSlots () do
+                if (iir >>> (moHpdBit s)) &&& 1 = 1 then mdHpdSlot audio s
+                s <- s + 1
 
 // One hotplug service pass, run by the GPU proc (never by another proc).
 let mdHpdService audio =

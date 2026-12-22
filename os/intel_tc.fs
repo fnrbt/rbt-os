@@ -85,14 +85,15 @@ let tcColdUnblock () =
             ()
 
 let tcColdHold (tc: int) =
-    if tcColdHeld.[tc] = 1 then 1
+    if tc < 0 || tc >= tcColdHeld.Length then 0
+    elif tcColdHeld.[tc] = 1 then 1
     else
     let ok = tcColdBlock ()
     if ok = 1 && tcIsTgl () = 1 then tcColdHeld.[tc] <- 1
     ok
 
 let tcColdRelease (tc: int) =
-    if tcColdHeld.[tc] = 1 then
+    if tc >= 0 && tc < tcColdHeld.Length && tcColdHeld.[tc] = 1 then
         tcColdHeld.[tc] <- 0
         tcColdUnblock ()
 
@@ -115,13 +116,19 @@ let tcPutMode (m: int) =
 // Live status (adlp_tc_phy_hpd_live_status): north DE HPD ISR for DP-alt
 // (16+tc) / TBT (tc), SDEISR for legacy (24+tc).
 let tcLiveAdlp (tc: int) =
+    if tc < 0 || tc >= tcMode.Length then 0
+    else
     let de = intelRd (0x44470 * 1<regoff>)
-    if (de >>> (16 + tc)) &&& 1 = 1 then 1
-    elif (de >>> tc) &&& 1 = 1 then 2
-    elif ((intelRd (0xC4000 * 1<regoff>)) >>> (24 + tc)) &&& 1 = 1 then 3
+    if de <> -1 && (de >>> (16 + tc)) &&& 1 = 1 then 1
+    elif de <> -1 && (de >>> tc) &&& 1 = 1 then 2
+    else
+    let sde = intelRd (0xC4000 * 1<regoff>)
+    if sde <> -1 && (sde >>> (24 + tc)) &&& 1 = 1 then 3
     else 0
 
 let tcLiveTgl (tc: int) =
+    if tc < 0 || tc >= tcColdHeld.Length then 0
+    else
     let held = tcColdHeld.[tc]
     let ok = if held = 1 then 1 else tcColdBlock ()
     let sp = if ok = 1 then intelRd ((tcFia tc + 0x8A0) * 1<regoff>) else -1
@@ -130,7 +137,7 @@ let tcLiveTgl (tc: int) =
     let idx = tcFiaIdx tc
     if tcAllOnes sp = 0 && (sp >>> (8 * idx + 5)) &&& 1 = 1 then 1
     elif tcAllOnes sp = 0 && (sp >>> (8 * idx + 6)) &&& 1 = 1 then 2
-    elif (sde >>> (24 + tc)) &&& 1 = 1 then 3
+    elif tcAllOnes sde = 0 && (sde >>> (24 + tc)) &&& 1 = 1 then 3
     else 0
 
 let tcLiveMode (tc: int) = if tcIsTgl () = 1 then tcLiveTgl tc else tcLiveAdlp tc
@@ -148,6 +155,8 @@ let tcPopcount (v: int) =
 // Block TC-cold and connect the PHY to display (adlp_tc_phy_connect).
 // Returns 1 when the port is usable; tcLanes = lanes the IOM assigned.
 let tcConnectAdlp (tc: int) (mode: int) =
+    if tc < 0 || tc >= tcMode.Length then 0
+    else
     tcMode.[tc] <- 0
     let port = tc + 3
     if mode = 2 then
@@ -166,15 +175,19 @@ let tcConnectAdlp (tc: int) (mode: int) =
     while (intelRd ((tcDkl tc + 0x36C) * 1<regoff>)) &&& (1 <<< 15) = 0 && n < 10000 do
         delayUs 1
         n <- n + 1
-    let health = ((intelRd ((tcDkl tc + 0x36C) * 1<regoff>)) >>> 15) &&& 1
+    let healthRaw = intelRd ((tcDkl tc + 0x36C) * 1<regoff>)
+    let health = if tcAllOnes healthRaw = 1 then 0 else (healthRaw >>> 15) &&& 1
     mdRmw (tcDdiBuf tc) 0 (1 <<< 6)                 // take PHY ownership
-    let ready = ((intelRd ((tcStatus tc) * 1<regoff>)) >>> 2) &&& 1
+    let readyRaw = intelRd ((tcStatus tc) * 1<regoff>)
+    let ready = if tcAllOnes readyRaw = 1 then 0 else (readyRaw >>> 2) &&& 1
     let fia = tcFia tc
     let idx = tcFiaIdx tc
     let sp = intelRd ((fia + 0x8A0) * 1<regoff>)
-    let asg = (sp >>> (8 * idx)) &&& 0xF
-    tcPinAsg.[tc] <- ((intelRd ((fia + 0x880) * 1<regoff>)) >>> (4 * idx)) &&& 0xF
-    let pms = ((intelRd ((fia + 0x890) * 1<regoff>)) >>> idx) &&& 1
+    let asg = if tcAllOnes sp = 1 then 0 else (sp >>> (8 * idx)) &&& 0xF
+    let pinRaw = intelRd ((fia + 0x880) * 1<regoff>)
+    tcPinAsg.[tc] <- if tcAllOnes pinRaw = 1 then 0 else (pinRaw >>> (4 * idx)) &&& 0xF
+    let pmsRaw = intelRd ((fia + 0x890) * 1<regoff>)
+    let pms = if tcAllOnes pmsRaw = 1 then 0 else (pmsRaw >>> idx) &&& 1
     tcLanes.[tc] <- if mode = 3 then 4 else tcPopcount asg
     let ok = if w = 1 && health = 1 && ready = 1 && (mode = 3 || (pms = 1 && tcLanes.[tc] > 0)) then 1 else 0
     if ok = 1 then tcMode.[tc] <- mode
@@ -206,20 +219,29 @@ let tcUcHealth (tc: int) =
     while (intelRd ((tcDkl tc + 0x36C) * 1<regoff>)) &&& (1 <<< 15) = 0 && n < 10000 do
         delayUs 1
         n <- n + 1
-    ((intelRd ((tcDkl tc + 0x36C) * 1<regoff>)) >>> 15) &&& 1
+    let v = intelRd ((tcDkl tc + 0x36C) * 1<regoff>)
+    if tcAllOnes v = 1 then 0 else (v >>> 15) &&& 1
 
 let tcConnectTgl (tc: int) (mode: int) =
+    if tc < 0 || tc >= tcMode.Length then 0
+    else
     tcMode.[tc] <- 0
     let port = tc + 3
     let cold = tcColdHold tc
     let fia = tcFia tc
     let idx = tcFiaIdx tc
-    let ready = if cold = 0 then 0 elif mode = 2 then 1 else ((intelRd ((fia + 0x890) * 1<regoff>)) >>> idx) &&& 1
+    let ready =
+        if cold = 0 then 0
+        elif mode = 2 then 1
+        else
+            let r = intelRd ((fia + 0x890) * 1<regoff>)
+            if tcAllOnes r = 1 then 0 else (r >>> idx) &&& 1
     let own = cold = 1 && mode <> 2 && (ready = 1 || mode = 3)
     if own then tcOwnFia tc 1
-    let sp = if cold = 1 then intelRd ((fia + 0x8A0) * 1<regoff>) else 0
-    let asg = (sp >>> (8 * idx)) &&& 0xF
-    tcPinAsg.[tc] <- if cold = 0 || mode = 2 then 0 else ((intelRd ((fia + 0x880) * 1<regoff>)) >>> (4 * idx)) &&& 0xF
+    let sp = if cold = 1 then intelRd ((fia + 0x8A0) * 1<regoff>) else -1
+    let asg = if tcAllOnes sp = 1 then 0 else (sp >>> (8 * idx)) &&& 0xF
+    let pinRaw = if cold = 0 || mode = 2 then -1 else intelRd ((fia + 0x880) * 1<regoff>)
+    tcPinAsg.[tc] <- if tcAllOnes pinRaw = 1 then 0 else (pinRaw >>> (4 * idx)) &&& 0xF
     tcLanes.[tc] <- if mode = 1 then tcPopcount asg else 4
     let live = if mode = 1 then tcLiveTgl tc else mode
     mdAuxIo.[port] <- if mode = 2 then 1 <<< 11 else 0
@@ -240,14 +262,15 @@ let tcConnectTgl (tc: int) (mode: int) =
 let tcConnect (tc: int) (mode: int) = if tcIsTgl () = 1 then tcConnectTgl tc mode else tcConnectAdlp tc mode
 
 let tcDisconnect (tc: int) =
-    let m = tcMode.[tc]
-    if m <> 0 then
-        if m <> 2 then
-            if tcIsTgl () = 1 then tcOwnFia tc 0 else mdRmw (tcDdiBuf tc) (1 <<< 6) 0
-        let _ = mdWellOff regPwrAux (tcAuxWell tc m)
-        mdAuxIo.[tc + 3] <- 0
-        tcMode.[tc] <- 0
-    tcColdRelease tc
+    if tc >= 0 && tc < tcMode.Length then
+        let m = tcMode.[tc]
+        if m <> 0 then
+            if m <> 2 then
+                if tcIsTgl () = 1 then tcOwnFia tc 0 else mdRmw (tcDdiBuf tc) (1 <<< 6) 0
+            let _ = mdWellOff regPwrAux (tcAuxWell tc m)
+            mdAuxIo.[tc + 3] <- 0
+            tcMode.[tc] <- 0
+        tcColdRelease tc
 
 // ----------------------------------------------------------------------------
 // DKL PLL (icl_calc_mg_pll_state, is_dkl; no SSC) and enable sequence.
@@ -264,17 +287,19 @@ let mutable tcPTdc = 0
 let tcHsDiv (div1: int) = if div1 = 2 then 0 elif div1 = 3 then 1 elif div1 = 5 then 2 else 3
 
 let tcCalcPll (clock: int) (isDp: int) =
-    let dmin = if isDp = 1 then 8100000 else 7992000
-    let dmax = if isDp = 1 then 8100000 else 10000000
+    if clock <= 0 || mdRefKHz <= 0 then 0
+    else
+    let dmin = if isDp = 1 then 8100000L else 7992000L
+    let dmax = if isDp = 1 then 8100000L else 10000000L
     let mutable dco = 0
     let mutable i = 0
     while dco = 0 && i < 4 do
         let div1 = if i = 0 then 7 elif i = 1 then 5 elif i = 2 then 3 else 2
         let mutable div2 = 10
         while dco = 0 && div2 > 0 do
-            let d = div1 * div2 * clock * 5
+            let d = int64 div1 * int64 div2 * int64 clock * 5L
             if d >= dmin && d <= dmax then
-                dco <- d
+                dco <- int d
                 let adiv = if div2 >= 2 then (if isDp = 1 then 10 else 5) else 5
                 let tl = if div2 >= 2 then 1 else 0
                 let insel = if isDp = 1 then 0 else 1
@@ -448,7 +473,10 @@ let tcTransHdmi : int[] =
 let tcHdmiDefaultLevel = 9
 
 let tcLevelVal (t: int[]) (level: int) =
-    let e = level * 3
+    if t.Length < 3 then 0
+    else
+    let lv = gpuMax 0 (gpuMin (t.Length / 3 - 1) level)
+    let e = lv * 3
     (t.[e + 1] <<< 13) ||| (t.[e + 2] <<< 8) ||| t.[e]
 
 // tgl_dkl_phy_set_signal_levels (ADL-P, display stepping past D0).
@@ -485,6 +513,8 @@ let tcBufBits (tc: int) (dp: int) (rate: int) =
 
 // Adopt firmware ownership and hold TC-cold while the TGL port is in use.
 let tcAdopt (tc: int) =
+    if tc < 0 || tc >= tcMode.Length then 0
+    else
     let m = tcLiveMode tc
     tcMode.[tc] <- m
     if m > 0 then
@@ -501,6 +531,8 @@ let tcAdopt (tc: int) =
         mdAuxIo.[tc + 3] <- 0
         let fia = tcFia tc
         let idx = tcFiaIdx tc
-        tcLanes.[tc] <- if m = 3 then 4 else tcPopcount (((intelRd ((fia + 0x8A0) * 1<regoff>)) >>> (8 * idx)) &&& 0xF)
-        tcPinAsg.[tc] <- ((intelRd ((fia + 0x880) * 1<regoff>)) >>> (4 * idx)) &&& 0xF
+        let sp = intelRd ((fia + 0x8A0) * 1<regoff>)
+        let pinRaw = intelRd ((fia + 0x880) * 1<regoff>)
+        tcLanes.[tc] <- if m = 3 then 4 elif tcAllOnes sp = 1 then 0 else tcPopcount ((sp >>> (8 * idx)) &&& 0xF)
+        tcPinAsg.[tc] <- if tcAllOnes pinRaw = 1 then 0 else (pinRaw >>> (4 * idx)) &&& 0xF
     m

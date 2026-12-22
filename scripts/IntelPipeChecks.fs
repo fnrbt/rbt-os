@@ -6949,6 +6949,260 @@ let checkGen9Wave26 () =
     cd2xOk && setCdclkGuardOk && readCdclkOk && readCdclkSklOk && phyEnabledOk &&
     edidRejectBadOk && edidNoMutateDupOk && edidZeroPorchPrefOk && refreshBoundsOk
 
+// Wave 27 regression checks: PLL/WRPLL/clock-mux/combo-levels bounds & MMIO -1
+// guards (os/intel_pll.fs), Type-C/Dekel bounds & MMIO -1 & tcCalcPll overflow
+// guards (os/intel_tc.fs), SNPS/DG2 PHY bounds, MMIO -1 & 64-bit snpsPortClock
+// overflow fix & SPI VBT guards (os/intel_snps.fs), OpRegion/VBT parser bounds
+// (os/intel_vbt.fs), and HPD/hotplug/cold-start MMIO -1 guards (os/intel_hpd.fs).
+let checkGen9Wave27 () =
+    // 1. os/intel_pll.fs mirrors
+    let mdPllUsers = Array.zeroCreate<int> 4
+    let mdPllCfg0 = Array.zeroCreate<int> 4
+    let mdPllCfg1 = Array.zeroCreate<int> 4
+    let mdWrpllDividers =
+        [| 2; 4; 6; 8; 10; 12; 14; 16; 18; 20; 24; 28; 30; 32; 36; 40
+           42; 44; 48; 50; 52; 54; 56; 60; 64; 66; 68; 70; 72; 76; 78; 80
+           84; 88; 90; 92; 96; 98; 100; 102; 3; 5; 7; 9; 15; 21 |]
+    let mdCalcWrpll refKHz portClock =
+        if portClock <= 0 || refKHz <= 0 then 0
+        else
+            let afe = int64 portClock * 5L
+            let dcoMin = 7998000L
+            let dcoMax = 10000000L
+            let mid = (dcoMin + dcoMax) / 2L
+            let mutable bestDiv = 0
+            let mutable bestCent = dcoMax - dcoMin
+            for dv in mdWrpllDividers do
+                let dco = afe * int64 dv
+                if dco <= dcoMax && dco >= dcoMin then
+                    let c = if dco > mid then dco - mid else mid - dco
+                    if c < bestCent then
+                        bestCent <- c
+                        bestDiv <- dv
+            if bestDiv = 0 then 0 else bestDiv
+    let mdPllAlloc pllCount slot cfg0 cfg1 =
+        if slot < 0 || slot >= 31 then -1
+        else
+            let count = min mdPllUsers.Length pllCount
+            let mutable pick = -1
+            for i = 0 to count - 1 do
+                if pick < 0 && mdPllUsers.[i] <> 0 && mdPllCfg0.[i] = cfg0 && mdPllCfg1.[i] = cfg1 then pick <- i
+            for i = 0 to count - 1 do
+                if pick < 0 && mdPllUsers.[i] = 0 then pick <- i
+            if pick >= 0 then
+                mdPllUsers.[pick] <- mdPllUsers.[pick] ||| (1 <<< slot)
+                mdPllCfg0.[pick] <- cfg0
+                mdPllCfg1.[pick] <- cfg1
+            pick
+    let mutable pllOffCalls = 0
+    let mdPllRelease slot pll =
+        if slot >= 0 && slot < 31 && pll >= 0 && pll < mdPllUsers.Length then
+            mdPllUsers.[pll] <- mdPllUsers.[pll] &&& ~~~(1 <<< slot)
+            if mdPllUsers.[pll] = 0 then pllOffCalls <- pllOffCalls + 1
+    let mdPllOnGuard pll isSkl raw =
+        if pll < 0 || pll >= 4 then 0
+        elif raw = -1 then 0
+        elif isSkl then (if (raw &&& (1 <<< (pll * 8))) <> 0 then 1 else 2)
+        else (if (raw &&& (1 <<< 30)) <> 0 then 1 else 2)
+    let mdDdiClockOnOk phy pll dpclkaMod =
+        phy >= 0 && phy < 5 && pll >= 0 && pll <= 3 && dpclkaMod > 0
+    let mdDpLevel vs pe =
+        let v = max 0 (min 3 vs)
+        let p = max 0 (min 3 pe)
+        if v = 0 then p elif v = 1 then 4 + min p 2 elif v = 2 then 7 + min p 1 else 9
+    let pllWrpllOk =
+        mdCalcWrpll 24000 0 = 0 && mdCalcWrpll 24000 -148500 = 0 &&
+        mdCalcWrpll 0 148500 = 0 && mdCalcWrpll 24000 1000000000 = 0 &&
+        mdCalcWrpll 24000 148500 > 0
+    let pllAllocRelOk =
+        mdPllAlloc 4 -1 1 2 = -1 && mdPllAlloc 4 31 1 2 = -1 &&
+        mdPllAlloc 8 0 0x11 0x22 = 0 && mdPllAlloc 8 1 0x11 0x22 = 0 &&
+        mdPllAlloc 8 2 0x33 0x44 = 1 &&
+        (mdPllRelease -1 0; mdPllRelease 31 0; mdPllRelease 0 -1; mdPllRelease 0 4;
+         pllOffCalls = 0 && mdPllUsers.[0] = 3) &&
+        (mdPllRelease 0 0; pllOffCalls = 0 && mdPllUsers.[0] = 2) &&
+        (mdPllRelease 1 0; pllOffCalls = 1 && mdPllUsers.[0] = 0)
+    let pllMmioOk =
+        mdPllOnGuard -1 false (1 <<< 30) = 0 && mdPllOnGuard 4 false (1 <<< 30) = 0 &&
+        mdPllOnGuard 1 false -1 = 0 && mdPllOnGuard 1 true -1 = 0 &&
+        mdPllOnGuard 1 false (1 <<< 30) = 1 && mdPllOnGuard 1 true (1 <<< 8) = 1 &&
+        not (mdDdiClockOnOk -1 0 3) && not (mdDdiClockOnOk 5 0 3) &&
+        not (mdDdiClockOnOk 0 -1 3) && not (mdDdiClockOnOk 0 4 3) &&
+        not (mdDdiClockOnOk 0 0 0) && mdDdiClockOnOk 4 3 3
+    let dpLevelOk =
+        mdDpLevel -1 -5 = 0 && mdDpLevel 0 3 = 3 && mdDpLevel 1 9 = 6 &&
+        mdDpLevel 2 9 = 8 && mdDpLevel 9 9 = 9
+
+    // 2. os/intel_tc.fs mirrors
+    let tcAllOnes v = if v = -1 then 1 else 0
+    let tcPopcount v =
+        let mutable n = 0
+        for i = 0 to 3 do
+            if (v >>> i) &&& 1 = 1 then n <- n + 1
+        n
+    let tcLiveAdlp tc de sde =
+        if tc < 0 || tc >= 6 then 0
+        elif de <> -1 && (de >>> (16 + tc)) &&& 1 = 1 then 1
+        elif de <> -1 && (de >>> tc) &&& 1 = 1 then 2
+        elif sde <> -1 && (sde >>> (24 + tc)) &&& 1 = 1 then 3
+        else 0
+    let tcLiveTgl tc sp sde =
+        if tc < 0 || tc >= 6 then 0
+        else
+            let idx = tc % 2
+            if tcAllOnes sp = 0 && (sp >>> (8 * idx + 5)) &&& 1 = 1 then 1
+            elif tcAllOnes sp = 0 && (sp >>> (8 * idx + 6)) &&& 1 = 1 then 2
+            elif tcAllOnes sde = 0 && (sde >>> (24 + tc)) &&& 1 = 1 then 3
+            else 0
+    let tcConnectAdlp tc mode healthRaw readyRaw sp pmsRaw =
+        if tc < 0 || tc >= 6 then 0
+        else
+            let health = if tcAllOnes healthRaw = 1 then 0 else (healthRaw >>> 15) &&& 1
+            let ready = if tcAllOnes readyRaw = 1 then 0 else (readyRaw >>> 2) &&& 1
+            let idx = tc % 2
+            let asg = if tcAllOnes sp = 1 then 0 else (sp >>> (8 * idx)) &&& 0xF
+            let pms = if tcAllOnes pmsRaw = 1 then 0 else (pmsRaw >>> idx) &&& 1
+            let lanes = if mode = 3 then 4 else tcPopcount asg
+            if health = 1 && ready = 1 && (mode = 3 || (pms = 1 && lanes > 0)) then 1 else 0
+    let tcCalcPllOk refKHz clock isDp =
+        if clock <= 0 || refKHz <= 0 then 0
+        else
+            let dmin = if isDp = 1 then 8100000L else 7992000L
+            let dmax = if isDp = 1 then 8100000L else 10000000L
+            let mutable dco = 0
+            for div1 in [7; 5; 3; 2] do
+                for div2 = 10 downto 1 do
+                    if dco = 0 then
+                        let d = int64 div1 * int64 div2 * int64 clock * 5L
+                        if d >= dmin && d <= dmax then dco <- int d
+            if dco = 0 then 0 elif dco / (refKHz * 2) > 255 then 0 else 1
+    let tcLevelVal (t: int[]) level =
+        if t.Length < 3 then 0
+        else
+            let lv = max 0 (min (t.Length / 3 - 1) level)
+            let e = lv * 3
+            (t.[e + 1] <<< 13) ||| (t.[e + 2] <<< 8) ||| t.[e]
+    let tcLiveOk =
+        tcLiveAdlp -1 (1 <<< 16) 0 = 0 && tcLiveAdlp 6 (1 <<< 16) 0 = 0 &&
+        tcLiveAdlp 0 -1 -1 = 0 && tcLiveAdlp 0 -1 (1 <<< 24) = 3 &&
+        tcLiveAdlp 0 (1 <<< 16) 0 = 1 && tcLiveAdlp 0 1 0 = 2 &&
+        tcLiveTgl -1 0x20 0 = 0 && tcLiveTgl 6 0x20 0 = 0 &&
+        tcLiveTgl 0 -1 -1 = 0 && tcLiveTgl 0 0x20 0 = 1 && tcLiveTgl 0 0 (1 <<< 24) = 3
+    let tcConnectOk =
+        tcConnectAdlp -1 1 (1 <<< 15) (1 <<< 2) 0xF 1 = 0 &&
+        tcConnectAdlp 0 1 -1 (1 <<< 2) 0xF 1 = 0 &&
+        tcConnectAdlp 0 1 (1 <<< 15) -1 0xF 1 = 0 &&
+        tcConnectAdlp 0 1 (1 <<< 15) (1 <<< 2) -1 1 = 0 &&
+        tcConnectAdlp 0 1 (1 <<< 15) (1 <<< 2) 0xF -1 = 0 &&
+        tcConnectAdlp 0 3 -1 (1 <<< 2) 0 0 = 0 &&
+        tcConnectAdlp 0 1 (1 <<< 15) (1 <<< 2) 0xF 1 = 1
+    let tcPllLvlOk =
+        tcCalcPllOk 0 270000 1 = 0 && tcCalcPllOk 24000 0 1 = 0 &&
+        tcCalcPllOk 24000 -270000 1 = 0 && tcCalcPllOk 24000 1000000000 1 = 0 &&
+        tcCalcPllOk 24000 270000 1 = 1 && tcCalcPllOk 38400 540000 1 = 1 &&
+        tcLevelVal [||] 0 = 0 &&
+        tcLevelVal [| 7; 0; 1; 2; 0; 8 |] -3 = (1 <<< 8 ||| 7) &&
+        tcLevelVal [| 7; 0; 1; 2; 0; 8 |] 99 = (8 <<< 8 ||| 2)
+
+    // 3. os/intel_snps.fs mirrors: snpsPortClock 64-bit math on real DG2 MPLLB entries + guards.
+    let snpsPortClock phy divRaw div2 f1 f2 =
+        if phy < 0 || phy > 5 then 0
+        else
+            let refShift = ((div2 >>> 12) &&& 7) - 1
+            if divRaw = -1 || div2 = -1 || f1 = -1 || f2 = -1 || refShift < 0 || refShift > 6 then 0
+            else
+                let div = divRaw &&& ~~~(1 <<< 31)
+                let refclk = int64 (100000 >>> refShift)
+                let fracEn = (f1 >>> 31) &&& 1
+                let quot = if fracEn = 1 then int64 (f2 &&& 0xFFFF) else 0L
+                let rem = if fracEn = 1 then int64 ((f2 >>> 16) &&& 0xFFFF) else 0L
+                let den = if fracEn = 1 then int64 (max 1 (f1 &&& 0xFFFF)) else 1L
+                let mult = int64 ((div2 &&& 0xFFF) / 2 + 16)
+                let tx = (div >>> 5) &&& 7
+                let d = 10L <<< (tx + 16)
+                let num = refclk * ((mult <<< 16) + quot) + (refclk * rem + den / 2L) / den
+                int ((num + d / 2L) / d)
+    let snpsPllLocked phy v =
+        if phy < 0 || phy > 5 || v = -1 then 0 else (v >>> 30) &&& 1
+    let snpsLevelClamp hdmi level = if hdmi = 1 then 9 else max 0 (min level 9)
+    let snpsRows =
+        [| 162000, 0x2A000440, 0x20E2, ((1 <<< 31) ||| 0x40000005), 0x39999
+           270000, 0x2B000020, 0x20B8, 0x40000001, 0x0
+           540000, 0x2B000000, 0x20B8, 0x40000001, 0x0
+           810000, 0x28000000, 0x2124, 0x40000001, 0x0
+           148500, 0x2B000440, 0x9056, ((1 <<< 31) ||| 0x40000005), 0x26666
+           297000, 0x2B000420, 0x9056, ((1 <<< 31) ||| 0x4000FFFF), 0x66666666
+           594000, 0x2B000400, 0x9056, ((1 <<< 31) ||| 0x40000005), 0x26666 |]
+    let snpsClockOk =
+        snpsPortClock -1 0x2A000440 0x20E2 ((1 <<< 31) ||| 0x40000005) 0x39999 = 0 &&
+        snpsPortClock 6 0x2A000440 0x20E2 ((1 <<< 31) ||| 0x40000005) 0x39999 = 0 &&
+        snpsPortClock 5 -1 0x20E2 0x40000001 0 = 0 &&
+        snpsPortClock 0 0x2A000440 -1 0x40000001 0 = 0 &&
+        snpsPortClock 0 0x2A000440 0x00E2 0x40000001 0 = 0 && // refShift = -1
+        (snpsRows |> Array.forall (fun (exp, div, div2, f1, f2) ->
+            let got = snpsPortClock 5 (div ||| (1 <<< 31)) div2 f1 f2
+            abs (got - exp) <= 1)) &&
+        snpsPllLocked -1 (1 <<< 30) = 0 && snpsPllLocked 6 (1 <<< 30) = 0 &&
+        snpsPllLocked 5 -1 = 0 && snpsPllLocked 5 (1 <<< 30) = 1 &&
+        snpsLevelClamp 0 -5 = 0 && snpsLevelClamp 0 42 = 9 && snpsLevelClamp 1 0 = 9
+
+    // 4. os/intel_vbt.fs mirrors: vbtCheck bounds, vbtFindBlock header bounds & reset, child size guard.
+    let vbtCheck sigV vbtSize bdbOff bdbSig =
+        if sigV <> 0x54425624 then 0
+        elif vbtSize < 0x30 || bdbOff < 0x30 || bdbOff + 0x16 > vbtSize then 0
+        elif bdbSig <> 0x534f4942 then 0
+        else 1
+    let mutable vbtBlockSize = 99
+    let vbtFindBlockOk hdr e =
+        vbtBlockSize <- 0
+        if hdr < 0x16 || e < hdr then 0 else 1
+    let vbtChildSafe csize = (csize >= 4, csize >= 26)
+    let vbtOk =
+        vbtCheck 0x54425624 0x20 0x30 0x534f4942 = 0 &&
+        vbtCheck 0x54425624 0x100 0x20 0x534f4942 = 0 &&
+        vbtCheck 0x54425624 0x40 0x30 0x534f4942 = 0 && // 0x30 + 0x16 > 0x40
+        vbtCheck 0x54425624 0x46 0x30 0x534f4942 = 1 &&
+        vbtFindBlockOk 0x10 0x40 = 0 && vbtBlockSize = 0 &&
+        vbtFindBlockOk 0x16 0x10 = 0 && vbtBlockSize = 0 &&
+        vbtFindBlockOk 0x16 0x40 = 1 &&
+        vbtChildSafe 3 = (false, false) &&
+        vbtChildSafe 16 = (true, false) &&
+        vbtChildSafe 26 = (true, true)
+
+    // 5. os/intel_hpd.fs mirrors: MMIO -1 fail-closed guards for live/powered/lit/poll/slot/adopt.
+    let mdLive slots s bit sde =
+        if s < 0 || s >= slots || sde = -1 then 0 else (sde >>> bit) &&& 1
+    let mdPipePowered ctl =
+        if ctl = -1 || (ctl &&& 1) = 0 then 0 else 1
+    let mdFirmwareLit tcRaw pcRaw =
+        if tcRaw = -1 || pcRaw = -1 then 0
+        elif ((tcRaw >>> 31) &&& 1) = 1 && ((pcRaw >>> 31) &&& 1) = 1 then 1
+        else 0
+    let mutable hpdW1c = 0
+    let mutable hpdEvents = 0
+    let mdHpdPoll raw mask =
+        if raw <> -1 then
+            let iir = raw &&& mask
+            if iir <> 0 then
+                hpdW1c <- hpdW1c + 1
+                hpdEvents <- hpdEvents + 1
+    let mdHpdSlotAt v sh =
+        if v <> -1 then
+            let st = (v >>> sh) &&& 3
+            if st <> 0 then hpdW1c <- hpdW1c + 1
+    let hpdOk =
+        mdLive 4 -1 16 (1 <<< 16) = 0 && mdLive 4 4 16 (1 <<< 16) = 0 &&
+        mdLive 4 0 16 -1 = 0 && mdLive 4 0 16 (1 <<< 16) = 1 &&
+        mdPipePowered -1 = 0 && mdPipePowered 0 = 0 && mdPipePowered 1 = 1 &&
+        mdFirmwareLit -1 (1 <<< 31) = 0 && mdFirmwareLit (1 <<< 31) -1 = 0 &&
+        mdFirmwareLit (1 <<< 31) (1 <<< 31) = 1 &&
+        (mdHpdPoll -1 0x0F0000; mdHpdSlotAt -1 4; hpdW1c = 0 && hpdEvents = 0) &&
+        (mdHpdPoll 0x010000 0x0F0000; mdHpdSlotAt 0x20 4; hpdW1c = 2 && hpdEvents = 1)
+
+    pllWrpllOk && pllAllocRelOk && pllMmioOk && dpLevelOk &&
+    tcLiveOk && tcConnectOk && tcPllLvlOk &&
+    snpsClockOk && vbtOk && hpdOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -7016,4 +7270,5 @@ let main () =
     if result = 42 && not (checkGen9Wave24 ()) then result <- 620
     if result = 42 && not (checkGen9Wave25 ()) then result <- 630
     if result = 42 && not (checkGen9Wave26 ()) then result <- 640
+    if result = 42 && not (checkGen9Wave27 ()) then result <- 650
     result
