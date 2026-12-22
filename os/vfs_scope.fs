@@ -79,6 +79,8 @@ type Provider = private {
     Store: BackingStore
     HasRename: bool
     RenameFn: string[] -> string[] -> ScopeResult<unit>
+    HasTruncate: bool
+    TruncateFn: string[] -> int64 -> ScopeResult<unit>
     mutable NextGen: int64
     mutable Retired: bool
 }
@@ -269,11 +271,13 @@ let private checkQuotaChain (store: BackingStore) (lease: Lease) (deltaBytes: in
     | Some e -> Err e
     | None -> Ok ()
 
-/// Create an isolated scoped VFS provider over a BackingStore without atomic rename.
+/// Create an isolated scoped VFS provider over a BackingStore without optional rename/truncate hooks.
 let createProvider (store: BackingStore) : Provider =
     { Store = store
       HasRename = false
       RenameFn = (fun _ _ -> Err BackendError)
+      HasTruncate = false
+      TruncateFn = (fun _ _ -> Err BackendError)
       NextGen = 1L
       Retired = false }
 
@@ -285,6 +289,22 @@ let createProviderWithRename
     { Store = store
       HasRename = true
       RenameFn = renameFn
+      HasTruncate = false
+      TruncateFn = (fun _ _ -> Err BackendError)
+      NextGen = 1L
+      Retired = false }
+
+/// Create an isolated scoped VFS provider over a BackingStore with atomic rename and truncate hooks.
+let createProviderWithRenameAndTruncate
+    (store: BackingStore)
+    (renameFn: string[] -> string[] -> ScopeResult<unit>)
+    (truncateFn: string[] -> int64 -> ScopeResult<unit>)
+    : Provider =
+    { Store = store
+      HasRename = true
+      RenameFn = renameFn
+      HasTruncate = true
+      TruncateFn = truncateFn
       NextGen = 1L
       Retired = false }
 
@@ -490,10 +510,37 @@ let rename (grant: Grant) (oldPath: string) (newPath: string) : ScopeResult<unit
                     | Err NotFound -> grant.Scope.RenameFn src dst
                     | Err e -> Err e
 
-/// Pure in-memory BackingStore paired with its atomic file rename hook
-/// (matching transactional JFS semantics; zero ambient filesystem; safe in
-/// both host FSI and rbtc kernel builds).
-let memStoreWithRename () : struct (BackingStore * (string[] -> string[] -> ScopeResult<unit>)) =
+/// Resize a regular file within the granted subtree (shrink truncates to exact
+/// length; extend zero-fills the new tail while enforcing byte quotas across
+/// the lease chain). Returns BackendError on backing stores that do not
+/// provide truncate or when newSize is negative/unsupported.
+let truncate (grant: Grant) (path: string) (newSize: int64) : ScopeResult<unit> =
+    if not (checkLive grant) then Err Revoked
+    elif not (hasWriteRight grant.Lease) then Err Denied
+    elif not grant.Scope.HasTruncate then Err BackendError
+    elif newSize < 0L then Err BackendError
+    else
+        match validatePath false path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            let store = grant.Scope.Store
+            match store.Stat target with
+            | Err e -> Err e
+            | Ok s when s.Kind = Dir -> Err IsDirectory
+            | Ok s ->
+                let deltaBytes = newSize - s.Size
+                if deltaBytes > 0L then
+                    match checkQuotaChain store grant.Lease deltaBytes 0 with
+                    | Err e -> Err e
+                    | Ok () -> grant.Scope.TruncateFn target newSize
+                else
+                    grant.Scope.TruncateFn target newSize
+
+/// Pure in-memory BackingStore paired with its atomic file rename and truncate
+/// hooks (matching transactional JFS semantics; zero ambient filesystem; safe
+/// in both host FSI and rbtc kernel builds).
+let memStoreWithRenameAndTruncate () : struct (BackingStore * (string[] -> string[] -> ScopeResult<unit>) * (string[] -> int64 -> ScopeResult<unit>)) =
     let dirs = ResizeArray<string>()
     let filePaths = ResizeArray<string>()
     let fileData = ResizeArray<byte[]>()
@@ -649,6 +696,28 @@ let memStoreWithRename () : struct (BackingStore * (string[] -> string[] -> Scop
                     filePaths.[fi] <- dstKey
                     Ok ()
 
+    let truncatePath (segs: string[]) (newSize: int64) : ScopeResult<unit> =
+        if segs.Length = 0 then Err IsDirectory
+        elif newSize < 0L || newSize > 0x7FFFFFFFL then Err BackendError
+        else
+            let key = joinPath segs
+            if findDir key >= 0 then Err IsDirectory
+            else
+                let fi = findFile key
+                if fi < 0 then Err NotFound
+                else
+                    let oldData = fileData.[fi]
+                    let targetLen = int newSize
+                    if targetLen = oldData.Length then
+                        Ok ()
+                    else
+                        let next = Array.zeroCreate<byte> targetLen
+                        let copyLen = if oldData.Length < targetLen then oldData.Length else targetLen
+                        for i = 0 to copyLen - 1 do
+                            next.[i] <- oldData.[i]
+                        fileData.[fi] <- next
+                        Ok ()
+
     let store : BackingStore =
         { Stat = statPath
           List = listPath
@@ -656,18 +725,25 @@ let memStoreWithRename () : struct (BackingStore * (string[] -> string[] -> Scop
           WriteFile = writePath
           Delete = deletePath
           Mkdir = mkdirPath }
-    struct (store, renamePath)
+    struct (store, renamePath, truncatePath)
+
+/// Pure in-memory BackingStore paired with its atomic file rename hook
+/// (matching transactional JFS semantics; zero ambient filesystem; safe in
+/// both host FSI and rbtc kernel builds).
+let memStoreWithRename () : struct (BackingStore * (string[] -> string[] -> ScopeResult<unit>)) =
+    let struct (store, renameFn, _) = memStoreWithRenameAndTruncate ()
+    struct (store, renameFn)
 
 /// Pure in-memory BackingStore matching transactional JFS semantics (zero
 /// ambient filesystem; safe in both host FSI and rbtc kernel builds).
 let memStore () : BackingStore =
-    let struct (store, _) = memStoreWithRename ()
+    let struct (store, _, _) = memStoreWithRenameAndTruncate ()
     store
 
-/// Create an isolated Provider over a fresh in-memory store with atomic rename.
+/// Create an isolated Provider over a fresh in-memory store with atomic rename and truncate.
 let createMemProvider () : Provider =
-    let struct (store, renameFn) = memStoreWithRename ()
-    createProviderWithRename store renameFn
+    let struct (store, renameFn, truncateFn) = memStoreWithRenameAndTruncate ()
+    createProviderWithRenameAndTruncate store renameFn truncateFn
 
 #if !VFS_SCOPE_HOST
 // ============================================================================

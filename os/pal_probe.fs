@@ -10,8 +10,8 @@ open UmSandbox
 // from kernel boot, maps RX/RW PT_LOAD segments into an UmSandbox domain with
 // strict W^X, provisions a RAM-backed Packages/1 store, and runs a cooperative
 // round-robin multi-thread scheduler over UmSandbox.resumeThreadWithGate
-// servicing all 29 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h),
-// including capability-scoped VfsScope file/dir/rename/revoke handles (os/vfs_scope.fs).
+// servicing all 30 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h),
+// including capability-scoped VfsScope file/dir/rename/truncate/revoke handles (os/vfs_scope.fs).
 // ============================================================================
 
 // Syscall numbers matching user/dotnet-pal/rbt_pal.h byte-for-byte.
@@ -73,6 +73,8 @@ let private sysVfsList = 0x101BL
 let private sysVfsRevoke = 0x101CL
 [<Literal>]
 let private sysVfsRename = 0x101DL
+[<Literal>]
+let private sysVfsTruncate = 0x101EL
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]
@@ -179,7 +181,7 @@ let private maxAssetReadBytes = 65536L
 [<Literal>]
 let private maxLogWriteBytes = 256L
 [<Literal>]
-let private allSyscallsMask = 0x1FFFFFFF
+let private allSyscallsMask = 0x3FFFFFFF
 [<Literal>]
 let private maxCanonicalUserEnd = 0x0000800000000000L
 
@@ -827,10 +829,12 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let mutable sawVfsMkdir = false
                                         let mutable sawVfsListed = false
                                         let mutable sawVfsRenamed = false
+                                        let mutable sawVfsTruncated = false
                                         let mutable sawVfsRevoked = false
                                         let mutable vfsRevokedOpsMask = 0
                                         let mutable vfsGcRevokedOpsMask = 0
                                         let mutable sawVfsWriteQuotaRejected = false
+                                        let mutable sawVfsTruncateQuotaRejected = false
                                         let mutable sawVfsMkdirQuotaRejected = false
                                         let mutable sawVfsBadCapRejected = false
                                         let mutable sawVfsPathEscapeRejected = false
@@ -845,7 +849,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
 
                                         let markSeen (nr: int64) =
                                             let idx = int (nr - sysAllocPages)
-                                            if idx >= 0 && idx < 29 then
+                                            if idx >= 0 && idx < 30 then
                                                 seenMask <- seenMask ||| (1 <<< idx)
 
                                         let findDualSlotByRid (rid: int) : int =
@@ -2020,6 +2024,38 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                     | VfsScope.Ok () ->
                                                                         sawVfsRenamed <- true
                                                                         0L
+                                                elif rax = sysVfsTruncate then
+                                                    match resolveVfsGrant rdi with
+                                                    | None ->
+                                                        sawVfsBadCapRejected <- true
+                                                        errPerm
+                                                    | Some g ->
+                                                        if not (VfsScope.isLive g) then
+                                                            recordVfsRevoked rdi 256
+                                                            errRevoked
+                                                        elif VfsScope.grantRights g <> VfsScope.ReadWrite then
+                                                            errPerm
+                                                        elif rsi <= 0L || rdx < 0L then
+                                                            errInval
+                                                        elif rdx > maxVfsFileBytes then
+                                                            errNoMem
+                                                        else
+                                                            let slot = findVfsFdSlot rdi rsi
+                                                            if slot < 0 then
+                                                                errNoEnt
+                                                            elif (vfsFdRights.[slot] &&& vfsRightWrite) = 0L then
+                                                                errPerm
+                                                            else
+                                                                // Read/write syscalls are stateless positional ops (no hidden per-fd cursor),
+                                                                // so shrinking safely leaves read(offset == new_size) == 0 and offset > new_size == -RBT_EINVAL.
+                                                                match VfsScope.truncate g vfsFdPaths.[slot] rdx with
+                                                                | VfsScope.Err VfsScope.QuotaExceeded ->
+                                                                    sawVfsTruncateQuotaRejected <- true
+                                                                    errNoMem
+                                                                | VfsScope.Err e -> mapVfsErr e
+                                                                | VfsScope.Ok () ->
+                                                                    sawVfsTruncated <- true
+                                                                    0L
                                                 elif rax = sysVfsRevoke then
                                                     if rdi <> vfsChildCapHandle then
                                                         sawVfsBadCapRejected <- true
@@ -2148,18 +2184,22 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             fail "VfsScope list did not run"
                                         | None when not sawVfsRenamed ->
                                             fail "VfsScope rename did not run"
+                                        | None when not sawVfsTruncated ->
+                                            fail "VfsScope truncate did not run"
                                         | None when not sawVfsRevoked ->
                                             fail "VfsScope child revoke did not run"
-                                        | None when vfsRevokedOpsMask <> 0xFF ->
+                                        | None when vfsRevokedOpsMask <> 0x1FF ->
                                             putS "[PAL-PROBE] FAIL: VfsScope revoked-child ops incomplete mask=0x"
                                             putxL (int64 vfsRevokedOpsMask)
                                             nl ()
-                                        | None when vfsGcRevokedOpsMask <> 0xFF ->
+                                        | None when vfsGcRevokedOpsMask <> 0x1FF ->
                                             putS "[PAL-PROBE] FAIL: VfsScope revoked-grandchild ops incomplete mask=0x"
                                             putxL (int64 vfsGcRevokedOpsMask)
                                             nl ()
                                         | None when not sawVfsWriteQuotaRejected ->
                                             fail "VfsScope write QuotaExceeded ENOMEM rejection did not run"
+                                        | None when not sawVfsTruncateQuotaRejected ->
+                                            fail "VfsScope truncate QuotaExceeded ENOMEM rejection did not run"
                                         | None when not sawVfsMkdirQuotaRejected ->
                                             fail "VfsScope mkdir EntryLimitExceeded ENOMEM rejection did not run"
                                         | None when not sawVfsBadCapRejected ->
@@ -2169,7 +2209,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         | None when not sawVfsDoubleCloseRejected ->
                                             fail "VfsScope double-close/invalid-fd rejection did not run"
                                         | None ->
-                                            putS "[PAL-PROBE] ALL 29 syscalls exercised in "
+                                            putS "[PAL-PROBE] ALL 30 syscalls exercised in "
                                             putd steps
                                             putS " steps (dual committed="
                                             putd dualPagesCommitted

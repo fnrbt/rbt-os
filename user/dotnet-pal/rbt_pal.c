@@ -504,6 +504,18 @@ int rbt_pal_vfs_rename(
         (int64_t)new_path_len));
 }
 
+int rbt_pal_vfs_truncate(uint64_t vfs_cap, int64_t fd, uint64_t new_size) {
+    if (fd <= 0 || new_size > (uint64_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall3(
+        RBT_SYS_VFS_TRUNCATE,
+        (int64_t)vfs_cap,
+        fd,
+        (int64_t)new_size));
+}
+
 _Noreturn void rbt_pal_exit(int64_t code) {
     (void)rbt_syscall1(RBT_SYS_EXIT, code);
     for (;;) {
