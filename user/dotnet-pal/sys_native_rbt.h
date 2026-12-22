@@ -20,6 +20,65 @@ extern "C" {
 #define PAL_PAGE_READWRITE     RBT_PROT_READWRITE
 #define PAL_PAGE_EXECUTE_READ  RBT_PROT_EXECREAD
 
+/* CoreCLR PAL virtual memory allocation / free type flags (strict W^X; no RWX). */
+#define PAL_MEM_COMMIT         0x00001000U
+#define PAL_MEM_RESERVE        0x00002000U
+#define PAL_MEM_DECOMMIT       0x00004000U
+#define PAL_MEM_RELEASE        0x00008000U
+
+/* Per-reservation tracking bounds (pure BSS, zero heap pointers). */
+#define PAL_VM_MAX_RESERVATIONS 32U
+#define PAL_VM_MAX_RES_PAGES    256U
+
+/* Capability rights bits matching os/vfs_scope.fs (zero ambient paths). */
+#define PAL_VFS_RIGHT_READ        (1U << 0)
+#define PAL_VFS_RIGHT_WRITE       (1U << 1)
+#define PAL_VFS_MAX_SEGMENTS      32U
+#define PAL_VFS_MAX_SEGMENT_LEN   56U
+
+/* Capability rights bits for scoped netsvc transports (zero ambient sockets/DNS). */
+#define PAL_NET_RIGHT_TCP_CLIENT  (1U << 0)
+#define PAL_NET_RIGHT_TCP_LISTEN  (1U << 1)
+#define PAL_NET_RIGHT_UDP         (1U << 2)
+#define PAL_NET_RIGHT_DNS         (1U << 3)
+
+#define PAL_VFS_CAP_NONE          { 0ULL, 0ULL, 0U, 0U }
+#define PAL_NET_CAP_NONE          { 0ULL, 0ULL, 0U, 0U }
+
+/* Capability-scoped VfsScope handle (handle == 0 means ungranted). */
+typedef struct pal_vfs_cap {
+    uint64_t handle;
+    uint64_t generation;
+    uint32_t rights;
+    uint32_t reserved;
+} pal_vfs_cap_t;
+
+/* Capability-scoped netsvc transport handle (handle == 0 means ungranted). */
+typedef struct pal_net_cap {
+    uint64_t handle;
+    uint64_t generation;
+    uint32_t rights;
+    uint32_t reserved;
+} pal_net_cap_t;
+
+/* Minimal System.Native FileStatus mirror for scoped VfsScope stat queries. */
+typedef struct pal_vfs_stat {
+    uint32_t is_dir;
+    uint32_t reserved;
+    int64_t  size;
+} pal_vfs_stat_t;
+
+/* Capability-scoped descriptor / socket handle. */
+typedef int64_t pal_fd_t;
+
+/* Explicit IPv4/IPv6 capability-scoped endpoint (no ambient sockaddr/AF_UNIX). */
+typedef struct pal_net_endpoint {
+    uint8_t  addr_len;   /* 4 = IPv4, 16 = IPv6 */
+    uint8_t  reserved;
+    uint16_t port;       /* network byte order */
+    uint8_t  addr[16];
+} pal_net_endpoint_t;
+
 /* Futex-backed 3-state mutex (0=unlocked, 1=locked uncontended, 2=locked contended). */
 typedef struct pal_mutex {
     _Alignas(4) uint32_t state;
@@ -57,15 +116,52 @@ int32_t SystemNative_GetCryptographicallySecureRandomBytes(uint8_t *buffer, int3
 int64_t SystemNative_GetTimestamp(void);
 int64_t SystemNative_GetTimestampResolution(void);
 
-/* ---- CoreCLR PAL virtual memory (strict W^X) ---- */
+/* ---- CoreCLR PAL virtual memory (strict W^X; GC-segment reserve/commit) ---- */
 
+/* Explicit reserve/commit splitting over NoAccess (reserve) -> RW/RO/RX (commit).
+ * `flAllocationType` must be PAL_MEM_RESERVE, PAL_MEM_COMMIT, or both.
+ * - PAL_MEM_RESERVE: reserves pages strictly as NoAccess and records bounds.
+ * - PAL_MEM_COMMIT: requires an existing reservation fully covering the range;
+ *   rejects unreserved/out-of-bounds commits with RBT_EINVAL and exec->RW with RBT_EACCES.
+ * - PAL_MEM_RESERVE | PAL_MEM_COMMIT: reserves and commits in one step.
+ */
+void *PalVirtualAllocEx(void *lpAddress, size_t dwSize, uint32_t flAllocationType, uint32_t flProtect);
 void *PalVirtualAlloc(void *lpAddress, size_t dwSize, uint32_t flProtect);
 /* Changes page protection over [lpAddress, lpAddress + dwSize).
  * When lpflOldProtect is non-NULL, receives the real prior protection of the
  * first page via RBT_SYS_PROTECT_PAGES (r10 out-param); preserved on failure.
+ * Latches per-page exec state permanently inside any matching reservation.
  */
 int PalVirtualProtect(void *lpAddress, size_t dwSize, uint32_t flNewProtect, uint32_t *lpflOldProtect);
+/* Explicit decommit/release:
+ * - PAL_MEM_DECOMMIT: reverts a sub-range within an active reservation to NoAccess
+ *   without releasing the reservation (rejects exec pages with RBT_EACCES).
+ * - PAL_MEM_RELEASE: releases an entire reservation given its base address
+ *   (`dwSize == 0` or exact reservation size). Rejects double-release / partial
+ *   release with RBT_EINVAL and any reservation containing exec pages with RBT_EACCES.
+ */
+int PalVirtualFreeEx(void *lpAddress, size_t dwSize, uint32_t dwFreeType);
 int PalVirtualFree(void *lpAddress, size_t dwSize);
+
+/* ---- Capability-scoped VfsScope & netsvc fd/socket ABI stubs ----
+ * Zero ambient paths, zero POSIX open("/..."), zero ambient sockets/DNS.
+ * Ungranted/zero-handle/insufficient-right capabilities return -1 with RBT_EPERM;
+ * invalid arguments or traversal/absolute paths fail deterministically;
+ * validly granted calls return -1 with RBT_ENOSYS until ring-0 IPC binding.
+ */
+pal_fd_t PalVfsOpen(const pal_vfs_cap_t *cap, const char *rel_path, uint32_t open_rights);
+int64_t PalVfsRead(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, void *dst, size_t len);
+int64_t PalVfsWrite(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, const void *src, size_t len);
+int PalVfsStat(const pal_vfs_cap_t *cap, const char *rel_path, pal_vfs_stat_t *out_stat);
+int PalVfsClose(const pal_vfs_cap_t *cap, pal_fd_t fd);
+int PalVfsUnlink(const pal_vfs_cap_t *cap, const char *rel_path);
+
+pal_fd_t PalNetSocket(const pal_net_cap_t *cap, uint32_t kind);
+int PalNetConnect(const pal_net_cap_t *cap, pal_fd_t sock, const pal_net_endpoint_t *ep);
+int64_t PalNetSend(const pal_net_cap_t *cap, pal_fd_t sock, const void *buf, size_t len);
+int64_t PalNetRecv(const pal_net_cap_t *cap, pal_fd_t sock, void *buf, size_t len);
+int PalNetClose(const pal_net_cap_t *cap, pal_fd_t sock);
+int PalNetResolve(const pal_net_cap_t *cap, const char *hostname, pal_net_endpoint_t *out_ep);
 
 /* ---- CoreCLR PAL threads ---- */
 
