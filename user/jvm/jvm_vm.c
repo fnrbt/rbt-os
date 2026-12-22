@@ -1,7 +1,7 @@
 /* Stack-based freestanding JVM bytecode interpreter for rbt-os ring-3.
  *
  * Security model:
- *   - Explicit capability dispatch only (`rbt/cap/Clock`, `rbt/cap/Random`, `rbt/cap/Pkg`).
+ *   - Explicit capability dispatch only (`rbt/cap/Clock`, `rbt/cap/Random`, `rbt/cap/Pkg`, `rbt/cap/Vfs`).
  *   - Zero ambient authority: java.io.*, java.net.*, java.nio.file.*,
  *     java.lang.Runtime, java.lang.ProcessBuilder, java.lang.System,
  *     java.lang.Thread strictly throw java.lang.SecurityException.
@@ -7398,6 +7398,107 @@ static int try_invoke_builtin_static(
     return 0;
 }
 
+/* Validate a relative VfsScope path (mirrors os/pal_probe.fs validateVfsPathBytes).
+ * Returns 0 on success, JVM_PAL_EPERM on traversal/absolute escape, or JVM_PAL_EINVAL.
+ */
+static int validate_vfs_rel_path(const uint8_t *buf, uint32_t len, int allow_empty) {
+    if (len > JVM_VFS_MAX_PATH_LEN) {
+        return JVM_PAL_EINVAL;
+    }
+    if (len == 0U) {
+        return allow_empty ? 0 : JVM_PAL_EINVAL;
+    }
+    if (buf == NULL) {
+        return JVM_PAL_EINVAL;
+    }
+    if (buf[0] == (uint8_t)'/') {
+        return JVM_PAL_EPERM;
+    }
+    if (buf[len - 1U] == (uint8_t)'/') {
+        return JVM_PAL_EINVAL;
+    }
+    uint32_t seg_count = 0U;
+    uint32_t pos = 0U;
+    while (pos < len) {
+        uint32_t seg_start = pos;
+        while (pos < len && buf[pos] != (uint8_t)'/') {
+            uint8_t c = buf[pos];
+            if (c < 32U || c >= 127U || c == (uint8_t)'\\') {
+                return JVM_PAL_EINVAL;
+            }
+            pos++;
+        }
+        uint32_t seg_len = pos - seg_start;
+        if (seg_len == 0U || seg_len > JVM_VFS_NAME_MAX) {
+            return JVM_PAL_EINVAL;
+        }
+        if (seg_len == 1U && buf[seg_start] == (uint8_t)'.') {
+            return JVM_PAL_EINVAL;
+        }
+        if (seg_len == 2U && buf[seg_start] == (uint8_t)'.' && buf[seg_start + 1U] == (uint8_t)'.') {
+            return JVM_PAL_EPERM;
+        }
+        seg_count++;
+        if (seg_count > 16U) {
+            return JVM_PAL_EINVAL;
+        }
+        if (pos < len) {
+            pos++;
+            if (pos >= len || buf[pos] == (uint8_t)'/') {
+                return JVM_PAL_EINVAL;
+            }
+        }
+    }
+    return 0;
+}
+
+static int get_vfs_last_err(const jvm_vm_t *vm) {
+    if (vm->caps.vfs_last_err != NULL) {
+        return vm->caps.vfs_last_err(vm->caps.ctx);
+    }
+    return JVM_PAL_EPERM;
+}
+
+static jvm_status_t throw_for_vfs_err(jvm_vm_t *vm, int pal_err) {
+    switch (pal_err) {
+    case JVM_PAL_EPERM:
+    case JVM_PAL_EACCES:
+    case JVM_PAL_EREVOKED:
+    case JVM_PAL_ENOSYS:
+        return throw_builtin(vm, "java/lang/SecurityException");
+    case JVM_PAL_ENOMEM:
+        return throw_builtin(vm, "java/lang/OutOfMemoryError");
+    case JVM_PAL_EINVAL:
+    case JVM_PAL_ENOENT:
+    default:
+        return throw_builtin(vm, "java/lang/IllegalArgumentException");
+    }
+}
+
+static int check_vfs_path_or_throw(
+    jvm_vm_t *vm,
+    const jvm_obj_t *str_obj,
+    int allow_empty,
+    jvm_status_t *out_rc)
+{
+    int perr = validate_vfs_rel_path(str_obj->data.bytes, str_obj->count, allow_empty);
+    if (perr != 0) {
+        *out_rc = (perr == JVM_PAL_EPERM)
+            ? throw_builtin(vm, "java/lang/SecurityException")
+            : throw_builtin(vm, "java/lang/IllegalArgumentException");
+        return 0;
+    }
+    return 1;
+}
+
+static int check_vfs_cap_enabled(jvm_vm_t *vm, jvm_status_t *out_rc) {
+    if (!vm->caps.allow_vfs || vm->caps.vfs_cap == 0ULL) {
+        *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+        return 0;
+    }
+    return 1;
+}
+
 /* Dispatch explicit capability-only rbt.cap.* natives.
  * Returns 1 if handled (with *out_rc set to JVM_OK or unwind result),
  * or 0 if target is not an rbt.cap.* native.
@@ -7507,6 +7608,491 @@ static int try_invoke_rbt_cap(
         }
         *out_rc = frame_push(caller, val_long((int64_t)vm->last_asset_size));
         return 1;
+    }
+
+    if (jvm_slice_eq_cstr(cname, cname_len, "rbt/cap/Pkg") &&
+        jvm_slice_eq_cstr(mname, mname_len, "readAsset") &&
+        jvm_slice_eq_cstr(desc, desc_len, "(JJ[B)I")) {
+        jvm_val_t arr_val, off_val, handle_val;
+        jvm_status_t rc = frame_pop(caller, &arr_val);
+        if (rc != JVM_OK) { *out_rc = rc; return 1; }
+        rc = frame_pop(caller, &off_val);
+        if (rc != JVM_OK) { *out_rc = rc; return 1; }
+        rc = frame_pop(caller, &handle_val);
+        if (rc != JVM_OK) { *out_rc = rc; return 1; }
+        if (!vm->caps.allow_pkg || vm->caps.pkg_read_asset == NULL || vm->caps.pkg_cap == 0U) {
+            *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+            return 1;
+        }
+        if (arr_val.kind != JVM_VAL_REF || off_val.kind != JVM_VAL_LONG || handle_val.kind != JVM_VAL_LONG) {
+            *out_rc = JVM_ERR_VERIFY;
+            return 1;
+        }
+        jvm_obj_t *dst = get_obj(vm, arr_val.v.ref);
+        if (dst == NULL) {
+            *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+            return 1;
+        }
+        if (dst->kind != JVM_OBJ_BYTE_ARRAY) {
+            *out_rc = JVM_ERR_VERIFY;
+            return 1;
+        }
+        if (handle_val.v.l <= 0L || off_val.v.l < 0L || dst->count > JVM_VFS_MAX_IO_LEN) {
+            *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+            return 1;
+        }
+        int64_t nread = vm->caps.pkg_read_asset(
+            vm->caps.ctx,
+            handle_val.v.l,
+            (uint64_t)off_val.v.l,
+            dst->data.bytes,
+            (size_t)dst->count);
+        if (nread < 0L) {
+            *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+            return 1;
+        }
+        *out_rc = frame_push(caller, val_int((int32_t)nread));
+        return 1;
+    }
+
+    if (jvm_slice_eq_cstr(cname, cname_len, "rbt/cap/Pkg") &&
+        jvm_slice_eq_cstr(mname, mname_len, "closeAsset") &&
+        jvm_slice_eq_cstr(desc, desc_len, "(J)I")) {
+        jvm_val_t handle_val;
+        jvm_status_t rc = frame_pop(caller, &handle_val);
+        if (rc != JVM_OK) { *out_rc = rc; return 1; }
+        if (!vm->caps.allow_pkg || vm->caps.pkg_close_asset == NULL || vm->caps.pkg_cap == 0U) {
+            *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+            return 1;
+        }
+        if (handle_val.kind != JVM_VAL_LONG) {
+            *out_rc = JVM_ERR_VERIFY;
+            return 1;
+        }
+        if (handle_val.v.l <= 0L) {
+            *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+            return 1;
+        }
+        if (vm->caps.pkg_close_asset(vm->caps.ctx, handle_val.v.l) != 0) {
+            *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+            return 1;
+        }
+        *out_rc = frame_push(caller, val_int(0));
+        return 1;
+    }
+
+    if (jvm_slice_eq_cstr(cname, cname_len, "rbt/cap/Vfs")) {
+        if (jvm_slice_eq_cstr(mname, mname_len, "open") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(Ljava/lang/String;I)J")) {
+            jvm_val_t rights_val, path_val;
+            jvm_status_t rc = frame_pop(caller, &rights_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &path_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_open == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (rights_val.kind != JVM_VAL_INT || path_val.kind != JVM_VAL_REF) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            jvm_obj_t *path_obj = get_obj(vm, path_val.v.ref);
+            if (path_obj == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            if (path_obj->kind != JVM_OBJ_STRING) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            uint32_t rights = (uint32_t)rights_val.v.i;
+            if (rights_val.v.i <= 0 || (rights & ~(JVM_VFS_RIGHT_READ | JVM_VFS_RIGHT_WRITE)) != 0U) {
+                *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+                return 1;
+            }
+            if (!check_vfs_path_or_throw(vm, path_obj, 0, out_rc)) return 1;
+            int64_t fd = vm->caps.vfs_open(
+                vm->caps.ctx,
+                vm->caps.vfs_cap,
+                (const char *)path_obj->data.bytes,
+                (size_t)path_obj->count,
+                rights);
+            if (fd <= 0L) {
+                *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+                return 1;
+            }
+            *out_rc = frame_push(caller, val_long(fd));
+            return 1;
+        }
+
+        if (jvm_slice_eq_cstr(mname, mname_len, "read") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(JJ[B)I")) {
+            jvm_val_t arr_val, off_val, fd_val;
+            jvm_status_t rc = frame_pop(caller, &arr_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &off_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &fd_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_read == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (arr_val.kind != JVM_VAL_REF || off_val.kind != JVM_VAL_LONG || fd_val.kind != JVM_VAL_LONG) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            jvm_obj_t *dst = get_obj(vm, arr_val.v.ref);
+            if (dst == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            if (dst->kind != JVM_OBJ_BYTE_ARRAY) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (fd_val.v.l <= 0L || off_val.v.l < 0L || dst->count > JVM_VFS_MAX_IO_LEN) {
+                *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+                return 1;
+            }
+            int64_t nread = vm->caps.vfs_read(
+                vm->caps.ctx,
+                vm->caps.vfs_cap,
+                fd_val.v.l,
+                (uint64_t)off_val.v.l,
+                dst->data.bytes,
+                (size_t)dst->count);
+            if (nread < 0L) {
+                *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+                return 1;
+            }
+            *out_rc = frame_push(caller, val_int((int32_t)nread));
+            return 1;
+        }
+
+        if (jvm_slice_eq_cstr(mname, mname_len, "write") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(JJ[BI)I")) {
+            jvm_val_t len_val, arr_val, off_val, fd_val;
+            jvm_status_t rc = frame_pop(caller, &len_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &arr_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &off_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &fd_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_write == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (len_val.kind != JVM_VAL_INT || arr_val.kind != JVM_VAL_REF ||
+                off_val.kind != JVM_VAL_LONG || fd_val.kind != JVM_VAL_LONG) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            jvm_obj_t *src = get_obj(vm, arr_val.v.ref);
+            if (src == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            if (src->kind != JVM_OBJ_BYTE_ARRAY) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (len_val.v.i < 0 || (uint32_t)len_val.v.i > src->count) {
+                *out_rc = throw_builtin(vm, "java/lang/ArrayIndexOutOfBoundsException");
+                return 1;
+            }
+            if (fd_val.v.l <= 0L || off_val.v.l < 0L || (uint32_t)len_val.v.i > JVM_VFS_MAX_IO_LEN) {
+                *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+                return 1;
+            }
+            int64_t nwritten = vm->caps.vfs_write(
+                vm->caps.ctx,
+                vm->caps.vfs_cap,
+                fd_val.v.l,
+                (uint64_t)off_val.v.l,
+                src->data.bytes,
+                (size_t)(uint32_t)len_val.v.i);
+            if (nwritten < 0L) {
+                *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+                return 1;
+            }
+            *out_rc = frame_push(caller, val_int((int32_t)nwritten));
+            return 1;
+        }
+
+        if (jvm_slice_eq_cstr(mname, mname_len, "stat") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(Ljava/lang/String;[J)I")) {
+            jvm_val_t out_val, path_val;
+            jvm_status_t rc = frame_pop(caller, &out_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &path_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_stat == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (out_val.kind != JVM_VAL_REF || path_val.kind != JVM_VAL_REF) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            jvm_obj_t *path_obj = get_obj(vm, path_val.v.ref);
+            jvm_obj_t *out_arr = get_obj(vm, out_val.v.ref);
+            if (path_obj == NULL || out_arr == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            if (path_obj->kind != JVM_OBJ_STRING || out_arr->kind != JVM_OBJ_LONG_ARRAY) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (out_arr->count < 2U) {
+                *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+                return 1;
+            }
+            if (!check_vfs_path_or_throw(vm, path_obj, 1, out_rc)) return 1;
+            jvm_vfs_stat_t st;
+            jvm_memset(&st, 0, sizeof(st));
+            if (vm->caps.vfs_stat(
+                    vm->caps.ctx,
+                    vm->caps.vfs_cap,
+                    (const char *)path_obj->data.bytes,
+                    (size_t)path_obj->count,
+                    &st) != 0) {
+                int perr = get_vfs_last_err(vm);
+                if (perr == JVM_PAL_ENOENT) {
+                    *out_rc = frame_push(caller, val_int(-1));
+                    return 1;
+                }
+                *out_rc = throw_for_vfs_err(vm, perr);
+                return 1;
+            }
+            out_arr->data.longs[0] = (int64_t)st.is_dir;
+            out_arr->data.longs[1] = st.size;
+            *out_rc = frame_push(caller, val_int(0));
+            return 1;
+        }
+
+        if (jvm_slice_eq_cstr(mname, mname_len, "mkdir") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(Ljava/lang/String;)I")) {
+            jvm_val_t path_val;
+            jvm_status_t rc = frame_pop(caller, &path_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_mkdir == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (path_val.kind != JVM_VAL_REF) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            jvm_obj_t *path_obj = get_obj(vm, path_val.v.ref);
+            if (path_obj == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            if (path_obj->kind != JVM_OBJ_STRING) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (!check_vfs_path_or_throw(vm, path_obj, 0, out_rc)) return 1;
+            if (vm->caps.vfs_mkdir(
+                    vm->caps.ctx,
+                    vm->caps.vfs_cap,
+                    (const char *)path_obj->data.bytes,
+                    (size_t)path_obj->count) != 0) {
+                *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+                return 1;
+            }
+            *out_rc = frame_push(caller, val_int(0));
+            return 1;
+        }
+
+        if (jvm_slice_eq_cstr(mname, mname_len, "list") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(Ljava/lang/String;)[Ljava/lang/String;")) {
+            jvm_val_t path_val;
+            jvm_status_t rc = frame_pop(caller, &path_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_list == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (path_val.kind != JVM_VAL_REF) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            jvm_obj_t *path_obj = get_obj(vm, path_val.v.ref);
+            if (path_obj == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            if (path_obj->kind != JVM_OBJ_STRING) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (!check_vfs_path_or_throw(vm, path_obj, 1, out_rc)) return 1;
+            jvm_memset(vm->vfs_list_buf, 0, sizeof(vm->vfs_list_buf));
+            uint64_t total = 0ULL;
+            int64_t count = vm->caps.vfs_list(
+                vm->caps.ctx,
+                vm->caps.vfs_cap,
+                (const char *)path_obj->data.bytes,
+                (size_t)path_obj->count,
+                vm->vfs_list_buf,
+                JVM_VFS_MAX_LIST_ENTRIES,
+                &total);
+            if (count < 0L) {
+                *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+                return 1;
+            }
+            if ((uint64_t)count > JVM_VFS_MAX_LIST_ENTRIES) {
+                *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+                return 1;
+            }
+            uint32_t arr_ref = alloc_ref_array(
+                vm,
+                (const uint8_t *)"java/lang/String",
+                16U,
+                (int32_t)count);
+            if (arr_ref == 0U) {
+                *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError");
+                return 1;
+            }
+            /* Keep arr_ref rooted on caller operand stack across alloc_string GC calls. */
+            rc = frame_push(caller, val_ref(arr_ref));
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            for (int32_t i = 0; i < (int32_t)count; i++) {
+                uint32_t nlen = vm->vfs_list_buf[i].name_len;
+                if (nlen > JVM_VFS_NAME_MAX) {
+                    nlen = JVM_VFS_NAME_MAX;
+                }
+                uint32_t sref = alloc_string(
+                    vm,
+                    (const uint8_t *)vm->vfs_list_buf[i].name,
+                    nlen);
+                if (sref == 0U) {
+                    (void)frame_pop(caller, &path_val);
+                    *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError");
+                    return 1;
+                }
+                jvm_obj_t *arr_obj = get_obj(vm, arr_ref);
+                arr_obj->data.refs[i] = sref;
+            }
+            *out_rc = JVM_OK;
+            return 1;
+        }
+
+        if (jvm_slice_eq_cstr(mname, mname_len, "rename") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(Ljava/lang/String;Ljava/lang/String;)I")) {
+            jvm_val_t new_val, old_val;
+            jvm_status_t rc = frame_pop(caller, &new_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &old_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_rename == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (new_val.kind != JVM_VAL_REF || old_val.kind != JVM_VAL_REF) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            jvm_obj_t *old_obj = get_obj(vm, old_val.v.ref);
+            jvm_obj_t *new_obj = get_obj(vm, new_val.v.ref);
+            if (old_obj == NULL || new_obj == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            if (old_obj->kind != JVM_OBJ_STRING || new_obj->kind != JVM_OBJ_STRING) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (!check_vfs_path_or_throw(vm, old_obj, 0, out_rc)) return 1;
+            if (!check_vfs_path_or_throw(vm, new_obj, 0, out_rc)) return 1;
+            if (vm->caps.vfs_rename(
+                    vm->caps.ctx,
+                    vm->caps.vfs_cap,
+                    (const char *)old_obj->data.bytes,
+                    (size_t)old_obj->count,
+                    (const char *)new_obj->data.bytes,
+                    (size_t)new_obj->count) != 0) {
+                *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+                return 1;
+            }
+            *out_rc = frame_push(caller, val_int(0));
+            return 1;
+        }
+
+        if (jvm_slice_eq_cstr(mname, mname_len, "truncate") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(JJ)I")) {
+            jvm_val_t sz_val, fd_val;
+            jvm_status_t rc = frame_pop(caller, &sz_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            rc = frame_pop(caller, &fd_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_truncate == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (sz_val.kind != JVM_VAL_LONG || fd_val.kind != JVM_VAL_LONG) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (fd_val.v.l <= 0L || sz_val.v.l < 0L) {
+                *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+                return 1;
+            }
+            if ((uint64_t)sz_val.v.l > JVM_VFS_MAX_IO_LEN) {
+                *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError");
+                return 1;
+            }
+            if (vm->caps.vfs_truncate(
+                    vm->caps.ctx,
+                    vm->caps.vfs_cap,
+                    fd_val.v.l,
+                    (uint64_t)sz_val.v.l) != 0) {
+                *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+                return 1;
+            }
+            *out_rc = frame_push(caller, val_int(0));
+            return 1;
+        }
+
+        if (jvm_slice_eq_cstr(mname, mname_len, "close") &&
+            jvm_slice_eq_cstr(desc, desc_len, "(J)I")) {
+            jvm_val_t fd_val;
+            jvm_status_t rc = frame_pop(caller, &fd_val);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (!check_vfs_cap_enabled(vm, out_rc)) return 1;
+            if (vm->caps.vfs_close == NULL) {
+                *out_rc = throw_builtin(vm, "java/lang/SecurityException");
+                return 1;
+            }
+            if (fd_val.kind != JVM_VAL_LONG) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (fd_val.v.l <= 0L) {
+                *out_rc = throw_builtin(vm, "java/lang/IllegalArgumentException");
+                return 1;
+            }
+            if (vm->caps.vfs_close(vm->caps.ctx, vm->caps.vfs_cap, fd_val.v.l) != 0) {
+                *out_rc = throw_for_vfs_err(vm, get_vfs_last_err(vm));
+                return 1;
+            }
+            *out_rc = frame_push(caller, val_int(0));
+            return 1;
+        }
     }
 
     /* Unknown rbt.cap.* method denied cleanly. */
