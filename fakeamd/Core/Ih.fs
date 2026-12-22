@@ -124,7 +124,7 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
         if enabled () && cntl () &&& (1u <<< 21) <> 0u && ihUnread v then raise ()
 
     override _.Reset() =
-        wptr <- 0u; overflow <- false
+        wptr <- 0u; overflow <- false; posted <- 0L; dropped <- 0L
         for a in [ Osssys.IH_RB_BASE; Osssys.IH_RB_BASE_HI; Osssys.IH_RB_WPTR_ADDR_HI; Osssys.IH_RB_WPTR_ADDR_LO
                    Osssys.IH_DOORBELL_RPTR; Osssys.IH_CNTL; Osssys.IH_STATUS ] do
             r.Plain(a, 0u)
