@@ -362,6 +362,18 @@ let private xhciHubControlResult (cc: int) (resetCc: int) : int =
     if cc = 6 && resetCc = XHCI_CC_GONE then XHCI_CC_GONE
     else cc
 
+let private xhciHidCtrlAction (cc: int) (disconnected: bool) : int =
+    if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
+    elif cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 1
+    elif cc = 6 then 2
+    else 0
+
+let private xhciHidBindAllowed (kind: int) (protoCc: int) (idleCc: int) (disconnected: bool) : bool =
+    if disconnected || protoCc = XHCI_CC_GONE || idleCc = XHCI_CC_GONE then false
+    elif kind = 5 then true
+    elif kind = 1 || kind = 2 then protoCc = CC_SUCCESS
+    else false
+
 let private xhciHubDebounceAction (cutoffPassed: bool) (statusOk: bool) (statusGone: bool) (changed: bool) (level: int) (prevLevel: int) (clearOk: bool) (clearGone: bool) (stablePassed: bool) : int =
     if cutoffPassed then 3
     elif statusGone then XHCI_CC_GONE
@@ -2077,6 +2089,88 @@ check "xhciHubDebounceAction: cutoff, disconnect, error, clear failure, edge res
     xhciHubDebounceAction false true false false 0 1 true false true = 1 &&
     xhciHubDebounceAction false true false false 1 1 true false true = 2 &&
     xhciHubDebounceAction false true false false 1 1 true false false = 0)
+
+// ---- Wave 13: XHCI_CC_GONE propagation in xhciTabletReport, usbSetIdle, xhciBuiltinDevice & usbClsProbe ----
+let xhciTextW13 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+
+check "source sync: xhciHidCtrlAction" (containsBlock "os/xhci.fs" """let xhciHidCtrlAction (cc: int) (disconnected: bool) : int =
+    if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
+    elif cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 1
+    elif cc = 6 then 2
+    else 0""")
+
+check "source sync: xhciHidBindAllowed" (containsBlock "os/xhci.fs" """let xhciHidBindAllowed (kind: int) (protoCc: int) (idleCc: int) (disconnected: bool) : bool =
+    if disconnected || protoCc = XHCI_CC_GONE || idleCc = XHCI_CC_GONE then false
+    elif kind = 5 then true
+    elif kind = 1 || kind = 2 then protoCc = CC_SUCCESS
+    else false""")
+
+check "xhci.fs xhciTabletReport and usbSetIdle never discard usbClsResetEp or ignore XHCI_CC_GONE" (
+    not (xhciTextW13.Contains("usbClsResetEp hc slot 1 |> ignore")) &&
+    xhciTextW13.Contains("let action = xhciHidCtrlAction cc (xhciDisconnected hc)") &&
+    xhciTextW13.Contains("let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)") &&
+    xhciTextW13.Contains("let struct (rep, repGone) = xhciTabletReport hc slot ifNum hidReportLength packet") &&
+    xhciTextW13.Contains("while not selected && not gone && pos + 2<bytes> <= cfgLen do") &&
+    xhciTextW13.Contains("let idleAction = xhciHidCtrlAction rawIdle (xhciDisconnected hc)") &&
+    xhciTextW13.Contains("elif idleAction = 2 then xhciHubControlResult rawIdle (usbClsResetEp hc slot 1)") &&
+    xhciTextW13.Contains("elif xhciHidBindAllowed kind protoCc idleCc disconnected then") &&
+    xhciTextW13.Contains("if setcc = XHCI_CC_GONE then -1 else 0"))
+
+check "xhciHidCtrlAction: gone/disconnected aborts, success/short parses, stall resets, others skip" (
+    xhciHidCtrlAction XHCI_CC_GONE false = XHCI_CC_GONE &&
+    xhciHidCtrlAction XHCI_CC_GONE true = XHCI_CC_GONE &&
+    xhciHidCtrlAction CC_SUCCESS true = XHCI_CC_GONE &&
+    xhciHidCtrlAction CC_SHORT_PACKET true = XHCI_CC_GONE &&
+    xhciHidCtrlAction 6 true = XHCI_CC_GONE &&
+    xhciHidCtrlAction 0 true = XHCI_CC_GONE &&
+    xhciHidCtrlAction CC_SUCCESS false = 1 &&
+    xhciHidCtrlAction CC_SHORT_PACKET false = 1 &&
+    xhciHidCtrlAction 6 false = 2 &&
+    xhciHidCtrlAction 0 false = 0 &&
+    xhciHidCtrlAction 3 false = 0 &&
+    xhciHidCtrlAction 4 false = 0)
+
+check "xhciHidBindAllowed: guards disconnect/XHCI_CC_GONE, allows kbd stall-reset survival, rejects unknown kind" (
+    xhciHidBindAllowed 1 CC_SUCCESS CC_SUCCESS false &&
+    xhciHidBindAllowed 1 CC_SUCCESS 6 false &&
+    xhciHidBindAllowed 1 CC_SUCCESS 0 false &&
+    not (xhciHidBindAllowed 1 CC_SUCCESS XHCI_CC_GONE false) &&
+    not (xhciHidBindAllowed 1 CC_SUCCESS CC_SUCCESS true) &&
+    not (xhciHidBindAllowed 1 XHCI_CC_GONE CC_SUCCESS false) &&
+    not (xhciHidBindAllowed 1 0 CC_SUCCESS false) &&
+    not (xhciHidBindAllowed 1 6 CC_SUCCESS false) &&
+    xhciHidBindAllowed 2 CC_SUCCESS CC_SUCCESS false &&
+    not (xhciHidBindAllowed 2 XHCI_CC_GONE CC_SUCCESS false) &&
+    not (xhciHidBindAllowed 2 CC_SUCCESS XHCI_CC_GONE false) &&
+    not (xhciHidBindAllowed 2 CC_SUCCESS CC_SUCCESS true) &&
+    not (xhciHidBindAllowed 2 0 CC_SUCCESS false) &&
+    xhciHidBindAllowed 5 CC_SUCCESS CC_SUCCESS false &&
+    not (xhciHidBindAllowed 5 XHCI_CC_GONE CC_SUCCESS false) &&
+    not (xhciHidBindAllowed 5 CC_SUCCESS XHCI_CC_GONE false) &&
+    not (xhciHidBindAllowed 5 CC_SUCCESS CC_SUCCESS true) &&
+    not (xhciHidBindAllowed 0 CC_SUCCESS CC_SUCCESS false) &&
+    not (xhciHidBindAllowed 3 CC_SUCCESS CC_SUCCESS false) &&
+    not (xhciHidBindAllowed 4 CC_SUCCESS CC_SUCCESS false) &&
+    not (xhciHidBindAllowed -1 CC_SUCCESS CC_SUCCESS false))
+
+check "xhci HID probe composition: stall+reset-gone propagates XHCI_CC_GONE and blocks bind" (
+    let resolveIdle rawIdle resetCc disconnected =
+        let a = xhciHidCtrlAction rawIdle disconnected
+        if a = XHCI_CC_GONE then XHCI_CC_GONE
+        elif a = 2 then xhciHubControlResult rawIdle resetCc
+        else rawIdle
+    let goneAfterStall = resolveIdle 6 XHCI_CC_GONE false
+    let okAfterStall = resolveIdle 6 CC_SUCCESS false
+    let directGone = resolveIdle XHCI_CC_GONE CC_SUCCESS false
+    let stallWhileDisconnected = resolveIdle 6 CC_SUCCESS true
+    goneAfterStall = XHCI_CC_GONE &&
+    not (xhciHidBindAllowed 1 CC_SUCCESS goneAfterStall false) &&
+    okAfterStall = 6 &&
+    xhciHidBindAllowed 1 CC_SUCCESS okAfterStall false &&
+    directGone = XHCI_CC_GONE &&
+    not (xhciHidBindAllowed 1 CC_SUCCESS directGone false) &&
+    stallWhileDisconnected = XHCI_CC_GONE &&
+    not (xhciHidBindAllowed 1 CC_SUCCESS stallWhileDisconnected true))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
