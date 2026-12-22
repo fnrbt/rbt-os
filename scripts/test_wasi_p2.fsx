@@ -1067,7 +1067,553 @@ let testIoPollAndStreams () =
     check "io-revoked-timer" (match ioClockSubscribeDuration host 0L with Err Perm -> true | _ -> false)
 
 // ============================================================================
-// 14. Built-in bootProbe ()
+// 14. Wave 2: Component Sections 2/3/5/6/9 & Multi-Module Linking
+// ============================================================================
+
+let compCoreInstInstantiate (modIdx: int) (args: (string * int) list) : byte[] =
+    cat [ [| 0x00uy |]; lebU32 (uint32 modIdx); vec (args |> List.map (fun (n, i) -> cat [ wasmName n; [| 0x12uy |]; lebU32 (uint32 i) ])) ]
+
+let compCoreInstFromExports (exps: (string * byte * int) list) : byte[] =
+    cat [ [| 0x01uy |]; vec (exps |> List.map (fun (n, cs, i) -> cat [ wasmName n; [| cs |]; lebU32 (uint32 i) ])) ]
+
+let compCoreInstSec (entries: byte[] list) : byte * byte[] =
+    (2uy, vec entries)
+
+let compCoreTypeFunc (ps: byte list) (rs: byte list) : byte[] =
+    cat [ [| 0x60uy |]; vec (ps |> List.map (fun b -> [| b |])); vec (rs |> List.map (fun b -> [| b |])) ]
+
+let compCoreTypeMod (decls: byte[] list) : byte[] =
+    cat [ [| 0x50uy |]; vec decls ]
+
+let compCoreTypeSec (entries: byte[] list) : byte * byte[] =
+    (3uy, vec entries)
+
+let compInstInstantiate (compIdx: int) (args: (string * byte * byte option * int) list) : byte[] =
+    let encArg (n, s, csOpt, idx) =
+        let sBytes = match csOpt with Some cs -> [| s; cs |] | None -> [| s |]
+        cat [ wasmName n; sBytes; lebU32 (uint32 idx) ]
+    cat [ [| 0x00uy |]; lebU32 (uint32 compIdx); vec (args |> List.map encArg) ]
+
+let compInstFromExports (exps: (bool * string * byte * byte option * int) list) : byte[] =
+    let encExp (isIf, n, s, csOpt, idx) =
+        let sBytes = match csOpt with Some cs -> [| s; cs |] | None -> [| s |]
+        cat [ compName isIf n; sBytes; lebU32 (uint32 idx) ]
+    cat [ [| 0x01uy |]; vec (exps |> List.map encExp) ]
+
+let compInstSec (entries: byte[] list) : byte * byte[] =
+    (5uy, vec entries)
+
+let compAliasExport (sort: byte) (instIdx: int) (name: string) : byte[] =
+    cat [ [| sort; 0x00uy |]; lebU32 (uint32 instIdx); wasmName name ]
+
+let compAliasCoreExport (coreSort: byte) (coreInstIdx: int) (name: string) : byte[] =
+    cat [ [| 0x00uy; coreSort; 0x01uy |]; lebU32 (uint32 coreInstIdx); wasmName name ]
+
+let compAliasOuter (sort: byte) (coreSortOpt: byte option) (outerCt: int) (idx: int) : byte[] =
+    let sBytes = match coreSortOpt with Some cs -> [| sort; cs |] | None -> [| sort |]
+    cat [ sBytes; [| 0x02uy |]; lebU32 (uint32 outerCt); lebU32 (uint32 idx) ]
+
+let compAliasSec (entries: byte[] list) : byte * byte[] =
+    (6uy, vec entries)
+
+let compStartSec (funcIdx: int) (argValIdxs: int list) (resCnt: int) : byte * byte[] =
+    (9uy, cat [ lebU32 (uint32 funcIdx); vec (argValIdxs |> List.map (fun v -> lebU32 (uint32 v))); lebU32 (uint32 resCnt) ])
+
+let compImportInst (isIf: bool) (name: string) (typeIdx: int) : byte[] =
+    cat [ compName isIf name; [| 0x05uy |]; lebU32 (uint32 typeIdx) ]
+
+let expMem (name: string) (memIdx: int) : byte[] =
+    cat [ wasmName name; [| 0x02uy |]; lebU32 (uint32 memIdx) ]
+
+let testMultiModuleComponentLinking () =
+    // Build helper core module 0:
+    //   imports: wasi:cli/stdout::write(i32, i32) -> i32
+    //   global[0]: mut i32 = 0 (set to 1 by start hook `init`)
+    //   memory 1..1: "hi!" at 0
+    //   exports: "memory", "init"() -> (), "compute"(i32) -> i32 (x * 2 + global[0]), "bump"() -> i32
+    let helperCore =
+        let parts = [
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+            sec 1uy (vec [
+                funcType [ i32t; i32t ] [ i32t ]
+                funcType [] []
+                funcType [ i32t ] [ i32t ]
+                funcType [] [ i32t ]
+            ])
+            sec 2uy (vec [ impFunc "wasi:cli/stdout" "write" 0 ])
+            sec 3uy (vec [ lebU32 1u; lebU32 2u; lebU32 3u ])
+            memSec 1 1
+            sec 6uy (vec [ cat [ [| i32t; 0x01uy; 0x41uy |]; lebI32 0; [| 0x0Buy |] ] ])
+            sec 7uy (vec [ expMem "memory" 0; expFunc "init" 1; expFunc "compute" 2; expFunc "bump" 3 ])
+            sec 10uy (vec [
+                // init: global[0] = 1; write(0, 3); drop
+                codeBody [] (cat [ opI32Const 1; [| 0x24uy; 0x00uy |]; opI32Const 0; opI32Const 3; opCall 0; opDrop ])
+                // compute(x): x * 2 + global[0]
+                codeBody [] (cat [ opLocalGet 0; opI32Const 2; [| 0x6Cuy |]; [| 0x23uy; 0x00uy |]; opI32Add ])
+                // bump(): global[0] = global[0] + 1; return global[0]
+                codeBody [] (cat [ [| 0x23uy; 0x00uy |]; opI32Const 1; opI32Add; [| 0x24uy; 0x00uy |]; [| 0x23uy; 0x00uy |] ])
+            ])
+            sec 11uy (vec [ dataSeg 0 (encUtf8 "hi!") ])
+        ]
+        cat parts
+
+    // Build main core module 1:
+    //   imports: helper::compute(i32) -> i32
+    //   exports: "calc"(i32) -> i32 (helper::compute(x) + 10)
+    let mainCore =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ] ]
+            [ impFunc "helper" "compute" 0 ]
+            [ 0 ] 0 0
+            [ expFunc "calc" 1 ]
+            [ codeBody [] (cat [ opLocalGet 0; opCall 0; opI32Const 10; opI32Add ]) ]
+            []
+
+    let nestedWithStart =
+        buildComponent [
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |] ]
+            compCoreModSec (buildWasm [ funcType [] [] ] [] [ 0 ] 0 0 [ expFunc "s" 0 ] [ codeBody [] [||] ] [])
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "s" ]
+            compCanonSec [ compCanonLift 0 [] 0 ]
+            compStartSec 0 [] 0
+        ]
+
+    // Full multi-module component using sections 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11!
+    let multiComp =
+        buildComponent [
+            // core:type 0 = func(i32,i32)->i32; core:type 1 = module[import "wasi:cli/stdout" "write" func 0; export "compute" func 0]
+            compCoreTypeSec [
+                compCoreTypeFunc [ i32t; i32t ] [ i32t ]
+                compCoreTypeMod [
+                    cat [ [| 0x00uy |]; wasmName "wasi:cli/stdout"; wasmName "write"; [| 0x00uy; 0x00uy |] ]
+                    cat [ [| 0x03uy |]; wasmName "compute"; [| 0x00uy; 0x00uy |] ]
+                ]
+            ]
+            // type 0 = func()->(), type 1 = func(i32)->i32, type 2 = func(i32,i32)->i32
+            compTypeSec [
+                [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |]
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x7Auy; 0x00uy; 0x7Auy |] ]
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "p"; [| 0x7Auy |]; wasmName "l"; [| 0x7Auy; 0x00uy; 0x7Auy |] ]
+            ]
+            // import component instance 0 = "wasi:cli/stdout@0.2.0"
+            compImportSec [ compImportInst true "wasi:cli/stdout@0.2.0" 0 ]
+            // alias export 0 "write" -> compFunc[0]
+            compAliasSec [ compAliasExport 0x01uy 0 "write" ]
+            // canon lower compFunc[0] -> coreFunc[0]
+            compCanonSec [ compCanonLower 0 [] ]
+            // core:instance 0 = from-exports { "write": coreFunc[0] }
+            compCoreInstSec [ compCoreInstFromExports [ ("write", 0x00uy, 0) ] ]
+            // core:module 0 = helperCore
+            compCoreModSec helperCore
+            // core:instance 1 = instantiate mod 0 { "wasi:cli/stdout": coreInst[0] }
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("wasi:cli/stdout", 0) ] ]
+            // alias core:export coreInst[1] "compute" -> coreFunc[1], "init" -> coreFunc[2], "memory" -> coreMem[0]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 1 "compute"
+                compAliasCoreExport 0x00uy 1 "init"
+                compAliasCoreExport 0x02uy 1 "memory"
+            ]
+            // canon lift coreFunc[2] [] type 0 -> compFunc[1] (init)
+            // canon lift coreFunc[1] [memory 0] type 1 -> compFunc[2] (compute)
+            // canon lower compFunc[2] [] -> coreFunc[3] (bridge across canon lift/lower!)
+            compCanonSec [
+                compCanonLift 2 [] 0
+                compCanonLift 1 [ cat [ [| 0x03uy |]; lebU32 0u ] ] 1
+                compCanonLower 2 []
+            ]
+            // start section runs compFunc[1] (helper.init) automatically during instantiation!
+            compStartSec 1 [] 0
+            // core:instance 2 = from-exports { "compute": coreFunc[3] }
+            compCoreInstSec [ compCoreInstFromExports [ ("compute", 0x00uy, 3) ] ]
+            // core:module 1 = mainCore
+            compCoreModSec mainCore
+            // core:instance 3 = instantiate mod 1 { "helper": coreInst[2] }
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("helper", 2) ] ]
+            // alias core:export coreInst[3] "calc" -> coreFunc[4]
+            compAliasSec [ compAliasCoreExport 0x00uy 3 "calc" ]
+            // canon lift coreFunc[4] [] type 1 -> compFunc[3]
+            compCanonSec [ compCanonLift 4 [] 1 ]
+            // instance 1 = from-exports { "calc": compFunc[3] }
+            compInstSec [ compInstFromExports [ (false, "calc", 0x01uy, None, 3) ] ]
+            // export "calc" func compFunc[3], export "rbt:app/math@0.1.0" instance compInst[1]
+            compExportSec [
+                compExport false "calc" 0x01uy 3
+                compExport true "rbt:app/math@0.1.0" 0x05uy 1
+            ]
+            // nested component with its own single start section (must be allowed!)
+            compNestedSec nestedWithStart
+        ]
+
+    match parseComponent multiComp with
+    | Ok pc ->
+        check "mm-parse-core-mods" (pc.CoreModules.Length = 3) // 2 root + 1 nested
+        check "mm-parse-core-insts" (pc.CoreInstances.Length = 5) // 4 root + 1 nested
+        check "mm-parse-core-types" (pc.CoreTypes.Length = 2)
+        check "mm-parse-insts" (pc.Instances.Length = 1)
+        check "mm-parse-aliases" (pc.Aliases.Length = 6) // 5 root + 1 nested
+        check "mm-parse-start" (pc.Start.IsSome && pc.Start.Value.FuncIdx = 1)
+        check "mm-parse-nested" (pc.NestedCount = 1)
+    | Err e ->
+        printfn "mm parse err: %A" e
+        check "mm-parse-ok" false
+
+    let host = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 64) }
+    match instantiateComponent host multiComp 10000 1 with
+    | Err e ->
+        printfn "mm inst err: %A" e
+        check "mm-inst-ok" false
+    | Ok lc ->
+        check "mm-start-executed" (componentStartExecuted lc)
+        check "mm-wasm-inst-count" (componentWasmInstanceCount lc = 2)
+        check "mm-start-stdout" (decUtf8 (readStdout host) = "hi!")
+        check "mm-export-calc" (match callComponentExport lc "calc" [| 21L |] 10000 with Ok r -> r.ReturnValue = 53L | _ -> false)
+        check "mm-inst-export-calc" (match callComponentInstanceExport lc "rbt:app/math@0.1.0" "calc" [| 5L |] 10000 with Ok r -> r.ReturnValue = 21L | _ -> false)
+
+    // runComponent automatically dispatches through multi-module linker
+    let host2 = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 64) }
+    check "mm-run-component" (
+        match runComponent host2 multiComp 0 "calc" [| 7L |] 10000 1 with
+        | Ok r -> r.ReturnValue = 25L && decUtf8 (readStdout host2) = "hi!"
+        | Err _ -> false)
+
+    // Shared-nothing multi-instantiation of the same core module (independent globals!)
+    let dualComp =
+        buildComponent [
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |]; cat [ [| 0x40uy; 0x00uy; 0x00uy; 0x7Auy |] ] ]
+            compImportSec [ compImportInst true "wasi:cli/stdout@0.2.0" 0 ]
+            compAliasSec [ compAliasExport 0x01uy 0 "write" ]
+            compCanonSec [ compCanonLower 0 [] ]
+            compCoreInstSec [ compCoreInstFromExports [ ("write", 0x00uy, 0) ] ]
+            compCoreModSec helperCore
+            // Instantiate helperCore TWICE
+            compCoreInstSec [
+                compCoreInstInstantiate 0 [ ("wasi:cli/stdout", 0) ]
+                compCoreInstInstantiate 0 [ ("wasi:cli/stdout", 0) ]
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 1 "bump"
+                compAliasCoreExport 0x00uy 2 "bump"
+            ]
+            compCanonSec [ compCanonLift 1 [] 1; compCanonLift 2 [] 1 ]
+            compExportSec [
+                compExport false "bump-a" 0x01uy 1
+                compExport false "bump-b" 0x01uy 2
+            ]
+        ]
+    let hostDual = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 64) }
+    match instantiateComponent hostDual dualComp 10000 1 with
+    | Ok lc ->
+        let a1 = match callComponentExport lc "bump-a" [||] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        let a2 = match callComponentExport lc "bump-a" [||] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        let b1 = match callComponentExport lc "bump-b" [||] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        check "mm-shared-nothing-globals" (a1 = 1L && a2 = 2L && b1 = 1L)
+    | Err e ->
+        printfn "dual err: %A" e
+        check "mm-dual-ok" false
+
+    // CanonLift with post-return option
+    let prCore =
+        cat [
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+            sec 1uy (vec [ funcType [] [ i32t ]; funcType [ i32t ] [] ])
+            sec 3uy (vec [ lebU32 0u; lebU32 1u; lebU32 0u ])
+            sec 6uy (vec [ cat [ [| i32t; 0x01uy; 0x41uy |]; lebI32 0; [| 0x0Buy |] ] ])
+            sec 7uy (vec [ expFunc "get" 0; expFunc "post" 1; expFunc "seen" 2 ])
+            sec 10uy (vec [
+                codeBody [] (opI32Const 42)
+                codeBody [] (cat [ opLocalGet 0; [| 0x24uy; 0x00uy |] ])
+                codeBody [] [| 0x23uy; 0x00uy |]
+            ])
+        ]
+    let prComp =
+        buildComponent [
+            compTypeSec [ cat [ [| 0x40uy; 0x00uy; 0x00uy; 0x7Auy |] ] ]
+            compCoreModSec prCore
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "get"
+                compAliasCoreExport 0x00uy 0 "post"
+                compAliasCoreExport 0x00uy 0 "seen"
+            ]
+            compCanonSec [
+                compCanonLift 0 [ cat [ [| 0x05uy |]; lebU32 1u ] ] 0
+                compCanonLift 2 [] 0
+            ]
+            compExportSec [
+                compExport false "get" 0x01uy 0
+                compExport false "seen" 0x01uy 1
+            ]
+        ]
+    let hostPr = createHost emptyCapabilities
+    match instantiateComponent hostPr prComp 10000 1 with
+    | Ok lc ->
+        let v = match callComponentExport lc "get" [||] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        let s = match callComponentExport lc "seen" [||] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        check "mm-canon-post-return" (v = 42L && s = 42L)
+    | Err _ -> check "mm-canon-post-return" false
+
+    // Fail-closed: ungranted import in multi-module component rejected BEFORE start executes
+    let hostNoStdout = createHost emptyCapabilities
+    check "mm-reject-ungranted-import" (match instantiateComponent hostNoStdout multiComp 10000 1 with Err NoSys -> true | _ -> false)
+
+    // Fail-closed: self-cycles in core:instance & instance
+    let selfCycleInst =
+        buildComponent [
+            compCoreModSec mainCore
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("helper", 0) ] ]
+        ]
+    check "mm-reject-core-inst-self-cycle" (match instantiateComponent host selfCycleInst 10000 1 with Err Loop -> true | _ -> false)
+
+    let selfCycleFromExp =
+        buildComponent [
+            compCoreInstSec [ compCoreInstFromExports [ ("self", 0x12uy, 0) ] ]
+        ]
+    check "mm-reject-core-fromexp-cycle" (match instantiateComponent host selfCycleFromExp 10000 1 with Err Loop -> true | _ -> false)
+
+    let selfCycleCompInst =
+        buildComponent [
+            compInstSec [ compInstFromExports [ (false, "self", 0x05uy, None, 0) ] ]
+        ]
+    check "mm-reject-comp-inst-self-cycle" (match instantiateComponent host selfCycleCompInst 10000 1 with Err Loop -> true | _ -> false)
+
+    // Fail-closed: bad/forward indices
+    let badModIdx = buildComponent [ compCoreInstSec [ compCoreInstInstantiate 5 [] ] ]
+    check "mm-reject-bad-mod-idx" (match instantiateComponent host badModIdx 10000 1 with Err Inval -> true | _ -> false)
+
+    let badArgIdx = buildComponent [ compCoreModSec mainCore; compCoreInstSec [ compCoreInstInstantiate 0 [ ("helper", 9) ] ] ]
+    check "mm-reject-bad-arg-idx" (match instantiateComponent host badArgIdx 10000 1 with Err Inval -> true | _ -> false)
+
+    let badAliasIdx = buildComponent [ compAliasSec [ compAliasCoreExport 0x00uy 3 "x" ] ]
+    check "mm-reject-bad-alias-idx" (match instantiateComponent host badAliasIdx 10000 1 with Err Inval -> true | _ -> false)
+
+    let badOuterAlias = buildComponent [ compAliasSec [ compAliasOuter 0x03uy None 1 0 ] ]
+    check "mm-reject-outer-alias-depth" (match parseComponent badOuterAlias with Err Inval -> true | _ -> false)
+
+    let badAliasSortMismatch = buildComponent [ compAliasSec [ [| 0x01uy; 0x01uy; 0x00uy; 0x01uy; 0x61uy |] ] ]
+    check "mm-reject-alias-sort-mismatch" (match parseComponent badAliasSortMismatch with Err Inval -> true | _ -> false)
+
+    // Fail-closed: missing export name & signature mismatch
+    let missingExp =
+        buildComponent [
+            compCoreInstSec [ compCoreInstFromExports [] ]
+            compCoreModSec mainCore
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("helper", 0) ] ]
+        ]
+    check "mm-reject-missing-export" (match instantiateComponent host missingExp 10000 1 with Err NoEnt -> true | _ -> false)
+
+    let wrongSigMod = buildWasm [ funcType [] [ i32t ] ] [] [ 0 ] 0 0 [ expFunc "compute" 0 ] [ codeBody [] (opI32Const 1) ] []
+    let sigMismatch =
+        buildComponent [
+            compCoreModSec wrongSigMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compCoreModSec mainCore
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("helper", 0) ] ]
+        ]
+    check "mm-reject-sig-mismatch" (match instantiateComponent host sigMismatch 10000 1 with Err Inval -> true | _ -> false)
+
+    // Fail-closed: duplicate start, bad start func/value idx, trapping start
+    let dupStart = buildComponent [ compStartSec 0 [] 0; compStartSec 0 [] 0 ]
+    check "mm-reject-dup-start" (match parseComponent dupStart with Err Inval -> true | _ -> false)
+
+    let badStartFunc = buildComponent [ compStartSec 3 [] 0 ]
+    check "mm-reject-bad-start-func" (match instantiateComponent host badStartFunc 10000 1 with Err Inval -> true | _ -> false)
+
+    let badStartVal =
+        buildComponent [
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |] ]
+            compCoreModSec (buildWasm [ funcType [] [] ] [] [ 0 ] 0 0 [ expFunc "s" 0 ] [ codeBody [] [||] ] [])
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "s" ]
+            compCanonSec [ compCanonLift 0 [] 0 ]
+            compStartSec 0 [ 7 ] 0
+        ]
+    check "mm-reject-bad-start-val" (match instantiateComponent host badStartVal 10000 1 with Err Inval -> true | _ -> false)
+
+    let trapStart =
+        buildComponent [
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |] ]
+            compCoreModSec (buildWasm [ funcType [] [] ] [] [ 0 ] 0 0 [ expFunc "boom" 0 ] [ codeBody [] (cat [ opI32Const 1; opI32Const 0; opI32DivS; opDrop ]) ] [])
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "boom" ]
+            compCanonSec [ compCanonLift 0 [] 0 ]
+            compStartSec 0 [] 0
+        ]
+    check "mm-start-trap-fails-inst" (match instantiateComponent host trapStart 10000 1 with Err Inval -> true | _ -> false)
+
+    // Fail-closed: canon lift/lower invalid options & bad core:type / trailing bytes
+    let badLowerPostRet =
+        buildComponent [
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |] ]
+            compCoreModSec (buildWasm [ funcType [] [] ] [] [ 0 ] 0 0 [ expFunc "s" 0 ] [ codeBody [] [||] ] [])
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "s" ]
+            compCanonSec [
+                compCanonLift 0 [] 0
+                compCanonLower 0 [ cat [ [| 0x05uy |]; lebU32 0u ] ]
+            ]
+        ]
+    check "mm-reject-lower-post-return" (match instantiateComponent host badLowerPostRet 10000 1 with Err Inval -> true | _ -> false)
+
+    let badCoreTypeLim = buildComponent [ compCoreTypeSec [ compCoreTypeMod [ cat [ [| 0x00uy |]; wasmName "m"; wasmName "f"; [| 0x02uy; 0x01uy; 0x05uy; 0x02uy |] ] ] ] ]
+    check "mm-reject-coretype-bad-limits" (match parseComponent badCoreTypeLim with Err Inval -> true | _ -> false)
+
+    let badCoreInstSort = buildComponent [ compCoreInstSec [ cat [ [| 0x00uy; 0x00uy; 0x01uy |]; wasmName "a"; [| 0x00uy; 0x00uy |] ] ] ]
+    check "mm-reject-coreinst-bad-arg-sort" (match parseComponent badCoreInstSort with Err Inval -> true | _ -> false)
+
+    let trailStart = buildComponent [ (9uy, [| 0x00uy; 0x00uy; 0x00uy; 0xFFuy |]) ]
+    check "mm-reject-start-trailing" (match parseComponent trailStart with Err Inval -> true | _ -> false)
+
+    revokeAll host
+    check "mm-reject-revoked-host" (match instantiateComponent host multiComp 10000 1 with Err Perm -> true | _ -> false)
+
+// ============================================================================
+// 15. Wave 2: Canonical ABI record / variant / enum / flags Layouts & Traps
+// ============================================================================
+
+let testCanonicalAbiWave2 () =
+    let mem = Array.zeroCreate<byte> 4096
+    let bump = match createCabiBump 512 3072 4096 with Ok b -> b | Err _ -> failwith "bump"
+    let alloc = cabiAllocOfBump bump
+
+    // --- record ---
+    let recFields = [|
+        { Name = "a"; Ty = CabiU8 }
+        { Name = "b"; Ty = CabiU32 }
+        { Name = "c"; Ty = CabiU8 }
+        { Name = "d"; Ty = CabiU64 }
+        { Name = "e"; Ty = CabiString }
+        { Name = "f"; Ty = CabiList CabiU16 }
+    |]
+    let recTy = CabiRecord recFields
+    check "cabi-rec-layout" (
+        match cabiRecordLayout recFields, cabiLayout recTy with
+        | Ok (struct (ra, rsz, offs)), Ok (struct (la, lsz)) ->
+            ra = 8 && rsz = 40 && la = 8 && lsz = 40 && offs = [| 0; 4; 8; 16; 24; 32 |]
+        | _ -> false)
+    let recVal = [|
+        { Name = "a"; Value = CValU8 0x5Auy }
+        { Name = "b"; Value = CValU32 0x12345678u }
+        { Name = "c"; Value = CValU8 0xFFuy }
+        { Name = "d"; Value = CValU64 0x0102030405060708UL }
+        { Name = "e"; Value = CValString "rec-ok-€" }
+        { Name = "f"; Value = CValList [| CValU16 1; CValU16 258; CValU16 65535 |] }
+    |]
+    check "cabi-rec-roundtrip" (
+        match cabiLowerRecord alloc mem 4096 recFields recVal 0, cabiLiftRecord mem 4096 recFields 0 with
+        | Ok (), Ok got -> got = recVal
+        | _ -> false)
+    check "cabi-rec-empty-reject" (match cabiLayout (CabiRecord [||]) with Err Inval -> true | _ -> false)
+    check "cabi-rec-bad-name-reject" (
+        let bad = Array.copy recVal
+        bad.[0] <- { Name = "wrong"; Value = CValU8 1uy }
+        match cabiLowerRecord alloc mem 4096 recFields bad 0 with Err Inval -> true | _ -> false)
+    check "cabi-rec-unaligned-reject" (match cabiLiftRecord mem 4096 recFields 4 with Err Inval -> true | _ -> false)
+    check "cabi-rec-oob-reject" (match cabiLiftRecord mem 4096 recFields 4088 with Err Fault -> true | _ -> false)
+
+    // --- variant (1-byte, 2-byte, and 4-byte discriminants!) ---
+    let var1Cases = [|
+        { Name = "none"; Payload = None }
+        { Name = "byte"; Payload = Some CabiU8 }
+        { Name = "big"; Payload = Some CabiU64 }
+    |]
+    let var1Ty = CabiVariant var1Cases
+    check "cabi-var1-layout" (match cabiVariantLayout var1Cases, cabiLayout var1Ty with Ok (struct (8, 16, 1, 8)), Ok (struct (8, 16)) -> true | _ -> false)
+    check "cabi-var1-rt-unit" (
+        match cabiLowerVariant alloc mem 4096 var1Cases 0 None 48, cabiLiftVariant mem 4096 var1Cases 48 with
+        | Ok (), Ok (struct (0, None)) -> true | _ -> false)
+    check "cabi-var1-rt-u8" (
+        match cabiLowerVariant alloc mem 4096 var1Cases 1 (Some (CValU8 0x77uy)) 48, cabiLiftVariant mem 4096 var1Cases 48 with
+        | Ok (), Ok (struct (1, Some (CValU8 0x77uy))) -> true | _ -> false)
+    check "cabi-var1-rt-u64" (
+        match cabiLowerVariant alloc mem 4096 var1Cases 2 (Some (CValU64 0xDEADBEEFCAFEBABEUL)) 48, cabiLiftVariant mem 4096 var1Cases 48 with
+        | Ok (), Ok (struct (2, Some (CValU64 0xDEADBEEFCAFEBABEUL))) -> true | _ -> false)
+    mem.[48] <- 3uy
+    check "cabi-var1-bad-disc" (match cabiLiftVariant mem 4096 var1Cases 48 with Err Inval -> true | _ -> false)
+    check "cabi-var1-lower-bad-idx" (match cabiLowerVariant alloc mem 4096 var1Cases 3 None 48 with Err Inval -> true | _ -> false)
+    check "cabi-var1-lower-bad-payload" (match cabiLowerVariant alloc mem 4096 var1Cases 0 (Some (CValU8 1uy)) 48 with Err Inval -> true | _ -> false)
+
+    // 2-byte discriminant variant (257 cases)
+    let var2Cases = Array.init 257 (fun i -> { Name = "c" + string i; Payload = if i = 256 then Some CabiU32 else None })
+    check "cabi-var2-layout" (match cabiVariantLayout var2Cases, cabiLayout (CabiVariant var2Cases) with Ok (struct (4, 8, 2, 4)), Ok (struct (4, 8)) -> true | _ -> false)
+    check "cabi-var2-rt" (
+        match cabiLowerVariant alloc mem 4096 var2Cases 256 (Some (CValU32 0xABCD1234u)) 64, cabiLiftVariant mem 4096 var2Cases 64 with
+        | Ok (), Ok (struct (256, Some (CValU32 0xABCD1234u))) -> true | _ -> false)
+    BitConverter.GetBytes(257us).CopyTo(mem, 64)
+    check "cabi-var2-bad-disc" (match cabiLiftVariant mem 4096 var2Cases 64 with Err Inval -> true | _ -> false)
+
+    // 4-byte discriminant variant (65537 cases)
+    let var4Cases = Array.init 65537 (fun i -> { Name = "k"; Payload = if i = 65536 then Some CabiU16 else None })
+    check "cabi-var4-layout" (match cabiVariantLayout var4Cases, cabiLayout (CabiVariant var4Cases) with Ok (struct (4, 8, 4, 4)), Ok (struct (4, 8)) -> true | _ -> false)
+    check "cabi-var4-rt" (
+        match cabiLowerVariant alloc mem 4096 var4Cases 65536 (Some (CValU16 4321)) 80, cabiLiftVariant mem 4096 var4Cases 80 with
+        | Ok (), Ok (struct (65536, Some (CValU16 4321))) -> true | _ -> false)
+    BitConverter.GetBytes(65537u).CopyTo(mem, 80)
+    check "cabi-var4-bad-disc" (match cabiLiftVariant mem 4096 var4Cases 80 with Err Inval -> true | _ -> false)
+    check "cabi-var4-unaligned" (match cabiLiftVariant mem 4096 var4Cases 82 with Err Inval -> true | _ -> false)
+    check "cabi-var4-oob" (match cabiLiftVariant mem 4096 var4Cases 4092 with Err Fault -> true | _ -> false)
+
+    // --- enum (1-byte, 2-byte, 4-byte discriminants!) ---
+    let enum1 = [| "red"; "green"; "blue"; "alpha" |]
+    let enum2 = Array.create 257 "e"
+    let enum4 = Array.create 65537 "e"
+    check "cabi-enum-layouts" (
+        match cabiLayout (CabiEnum enum1), cabiLayout (CabiEnum enum2), cabiLayout (CabiEnum enum4) with
+        | Ok (struct (1, 1)), Ok (struct (2, 2)), Ok (struct (4, 4)) -> true | _ -> false)
+    check "cabi-enum1-rt" (match cabiLowerEnum alloc mem 4096 enum1 3 96, cabiLiftEnum mem 4096 enum1 96 with Ok (), Ok 3 -> true | _ -> false)
+    mem.[96] <- 4uy
+    check "cabi-enum1-bad" (match cabiLiftEnum mem 4096 enum1 96 with Err Inval -> true | _ -> false)
+    check "cabi-enum2-rt" (match cabiLowerEnum alloc mem 4096 enum2 256 98, cabiLiftEnum mem 4096 enum2 98 with Ok (), Ok 256 -> true | _ -> false)
+    BitConverter.GetBytes(257us).CopyTo(mem, 98)
+    check "cabi-enum2-bad" (match cabiLiftEnum mem 4096 enum2 98 with Err Inval -> true | _ -> false)
+    check "cabi-enum2-unaligned" (match cabiLiftEnum mem 4096 enum2 99 with Err Inval -> true | _ -> false)
+    check "cabi-enum4-rt" (match cabiLowerEnum alloc mem 4096 enum4 65536 100, cabiLiftEnum mem 4096 enum4 100 with Ok (), Ok 65536 -> true | _ -> false)
+    BitConverter.GetBytes(65537u).CopyTo(mem, 100)
+    check "cabi-enum4-bad" (match cabiLiftEnum mem 4096 enum4 100 with Err Inval -> true | _ -> false)
+    check "cabi-enum-empty-reject" (match cabiLayout (CabiEnum [||]) with Err Inval -> true | _ -> false)
+
+    // --- flags (1-byte, 2-byte, 4-byte, 8-byte!) ---
+    let fl1 = Array.create 5 "f"
+    let fl2 = Array.create 12 "f"
+    let fl4 = Array.create 24 "f"
+    let fl8 = Array.create 48 "f"
+    let fl64 = Array.create 64 "f"
+    check "cabi-flags-layouts" (
+        match cabiLayout (CabiFlags fl1), cabiLayout (CabiFlags fl2), cabiLayout (CabiFlags fl4), cabiLayout (CabiFlags fl8) with
+        | Ok (struct (1, 1)), Ok (struct (2, 2)), Ok (struct (4, 4)), Ok (struct (4, 8)) -> true | _ -> false)
+    check "cabi-flags1-rt" (match cabiLowerFlags alloc mem 4096 fl1 0x15UL 112, cabiLiftFlags mem 4096 fl1 112 with Ok (), Ok 0x15UL -> true | _ -> false)
+    check "cabi-flags1-lower-extra-bit" (match cabiLowerFlags alloc mem 4096 fl1 0x20UL 112 with Err Inval -> true | _ -> false)
+    mem.[112] <- 0x20uy
+    check "cabi-flags1-lift-extra-bit" (match cabiLiftFlags mem 4096 fl1 112 with Err Inval -> true | _ -> false)
+    check "cabi-flags2-rt" (match cabiLowerFlags alloc mem 4096 fl2 0xA55UL 114, cabiLiftFlags mem 4096 fl2 114 with Ok (), Ok 0xA55UL -> true | _ -> false)
+    BitConverter.GetBytes(0x1000us).CopyTo(mem, 114)
+    check "cabi-flags2-lift-extra-bit" (match cabiLiftFlags mem 4096 fl2 114 with Err Inval -> true | _ -> false)
+    check "cabi-flags4-rt" (match cabiLowerFlags alloc mem 4096 fl4 0x00C0FFEEUL 116, cabiLiftFlags mem 4096 fl4 116 with Ok (), Ok 0x00C0FFEEUL -> true | _ -> false)
+    check "cabi-flags8-rt" (match cabiLowerFlags alloc mem 4096 fl8 0x0000ABCD12345678UL 120, cabiLiftFlags mem 4096 fl8 120 with Ok (), Ok 0x0000ABCD12345678UL -> true | _ -> false)
+    BitConverter.GetBytes(0x00010000u).CopyTo(mem, 124)
+    check "cabi-flags8-lift-extra-bit" (match cabiLiftFlags mem 4096 fl8 120 with Err Inval -> true | _ -> false)
+    check "cabi-flags64-rt" (match cabiLowerFlags alloc mem 4096 fl64 0xFEDCBA9876543210UL 128, cabiLiftFlags mem 4096 fl64 128 with Ok (), Ok 0xFEDCBA9876543210UL -> true | _ -> false)
+    check "cabi-flags-bounds-reject" (
+        match cabiLayout (CabiFlags [||]), cabiLayout (CabiFlags (Array.create 65 "f")) with
+        | Err Inval, Err Inval -> true | _ -> false)
+    check "cabi-flags-unaligned-oob" (
+        match cabiLiftFlags mem 4096 fl4 118, cabiLiftFlags mem 4096 fl8 4092 with
+        | Err Inval, Err Fault -> true | _ -> false)
+
+    // Nested composite: list<result<record, variant>>
+    let nestedTy = CabiList (CabiResult (Some (CabiRecord [| { Name = "tag"; Ty = CabiEnum enum1 }; { Name = "perms"; Ty = CabiFlags fl2 } |]), Some var1Ty))
+    let nestedVal =
+        CValList [|
+            CValResultOk (Some (CValRecord [| { Name = "tag"; Value = CValEnum 2 }; { Name = "perms"; Value = CValFlags 0x0F0FUL } |]))
+            CValResultErr (Some (CValVariant (2, Some (CValU64 99UL))))
+        |]
+    check "cabi-nested-composite-rt" (
+        match cabiLower alloc mem 4096 nestedTy nestedVal 144, cabiLift mem 4096 nestedTy 144 with
+        | Ok (), Ok got -> got = nestedVal
+        | _ -> false)
+
+// ============================================================================
+// 16. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -1087,6 +1633,8 @@ testRbtWasmAdapters ()
 testComponentParser ()
 testCanonicalAbi ()
 testIoPollAndStreams ()
+testMultiModuleComponentLinking ()
+testCanonicalAbiWave2 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
