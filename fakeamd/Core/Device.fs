@@ -158,15 +158,21 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
         | 2 ->
             // 64-bit doorbells (WDOORBELL64) arrive as one 8-byte write; a
             // split pair delivers on the low half with the last high half.
-            let dw = int (off >>> 2)
+            let barSize = uint64 chip.DoorbellBarSize
             let v = readLe buf len
             if not nbio.DoorbellApertureEnabled then
                 lint.Report("doorbell_aperture_off", "", $"""doorbell write 0x{off:x} <- 0x{v:x} with RCC_DOORBELL_APER_EN clear""")
-            elif len = 8 then
-                doorbellHi.[dw] <- uint32 (v >>> 32)
-                doorbell dw v
-            elif dw &&& 1 = 1 then doorbellHi.[dw - 1] <- uint32 v
-            else doorbell dw ((uint64 doorbellHi.[dw] <<< 32) ||| v)
+            elif len <= 0 || uint64 len > barSize || off > barSize - uint64 len then
+                lint.Report("doorbell_oob", $"{off:x}", $"""doorbell write 0x{off:x} ({len} B) outside BAR2 size 0x{barSize:x}""")
+            else
+                let dw = int (off >>> 2)
+                if dw >= doorbellHi.Length then
+                    lint.Report("doorbell_oob", $"{off:x}", $"""doorbell write 0x{off:x} ({len} B) outside BAR2 size 0x{barSize:x}""")
+                elif len = 8 then
+                    doorbellHi.[dw] <- uint32 (v >>> 32)
+                    doorbell dw v
+                elif dw &&& 1 = 1 then doorbellHi.[dw - 1] <- uint32 v
+                else doorbell dw ((uint64 doorbellHi.[dw] <<< 32) ||| v)
         | _ -> ()
 
     member _.ConfigRead(off: int, len: int) = pci.Read(off, len)
