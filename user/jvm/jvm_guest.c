@@ -75,6 +75,7 @@ static jvm_class_t g_c_w6;
 static jvm_class_t g_c_w7;
 static jvm_class_t g_c_w8;
 static jvm_class_t g_c_w10;
+static jvm_class_t g_c_w11;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -217,7 +218,7 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         rbt_pal_exit(4);
     }
 
-    /* Load 25 classes into g_vm (JVM_MAX_CLASSES = 64, 39 slots headroom). */
+    /* Load 26 classes into g_vm (JVM_MAX_CLASSES = 64, 38 slots headroom). */
     if (load_cls(&g_c_base, g_class_Base, sizeof(g_class_Base)) != 0 ||
         load_cls(&g_c_derived, g_class_Derived, sizeof(g_class_Derived)) != 0 ||
         load_cls(&g_c_obj, g_class_ObjectTest, sizeof(g_class_ObjectTest)) != 0 ||
@@ -242,7 +243,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_w6, g_class_Wave6Test, sizeof(g_class_Wave6Test)) != 0 ||
         load_cls(&g_c_w7, g_class_Wave7Test, sizeof(g_class_Wave7Test)) != 0 ||
         load_cls(&g_c_w8, g_class_Wave8Test, sizeof(g_class_Wave8Test)) != 0 ||
-        load_cls(&g_c_w10, g_class_Wave10Test, sizeof(g_class_Wave10Test)) != 0) {
+        load_cls(&g_c_w10, g_class_Wave10Test, sizeof(g_class_Wave10Test)) != 0 ||
+        load_cls(&g_c_w11, g_class_Wave11Test, sizeof(g_class_Wave11Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -538,6 +540,23 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave10Test", "multiNewArrayExtraPrimTest", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 1) {
         exit_code = 31;
+        goto done;
+    }
+
+    /* Wave 11 Arrays.copyOf([Z), OP_BASTORE & 1 masking, String.substring(I), StringBuilder.reverse/insert. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave11Test", "arraysCopyOfBoolTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave11Test", "boolBastoreMaskTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave11Test", "stringSubstring1ArgTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave11Test", "stringBuilderReverseTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave11Test", "stringBuilderInsertTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave11Test", "wave11ErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1023) {
+        exit_code = 32;
         goto done;
     }
 
