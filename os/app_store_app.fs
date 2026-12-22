@@ -569,17 +569,13 @@ let applyRpcDisconnected (m: Model) (verb: string) : Model =
 
 let private formatStatusReply (prefix: string) (fallback: string) (reply: string) : string =
     if reply.Length = 0 then fallback
-    elif reply.IndexOf('\t') >= 0 then
+    else
         let parts = splitOnChar reply '\t'
         if parts.Length >= 2 && parts.[1].Length > 0 then prefix + " " + parts.[1]
-        else fallback
-    else reply
+        else reply
 
 let applyInstallReply (m: Model) (appId: string) (reply: string) : Model =
-    let msg =
-        if reply.Length > 0 && startsWith reply "installed\t" then "Installed " + appId
-        elif reply.Length > 0 then formatStatusReply "Installed" ("Installed " + appId) reply
-        else "Installed " + appId
+    let msg = formatStatusReply "Installed" ("Installed " + appId) reply
     { m with
         Items = setItemInstalled m.Items appId true
         RpcConnected = true
@@ -587,10 +583,7 @@ let applyInstallReply (m: Model) (appId: string) (reply: string) : Model =
         StatusOk = true }
 
 let applyUninstallReply (m: Model) (appId: string) (reply: string) : Model =
-    let msg =
-        if reply.Length > 0 && startsWith reply "uninstalled\t" then "Removed " + appId
-        elif reply.Length > 0 then formatStatusReply "Removed" ("Removed " + appId) reply
-        else "Removed " + appId
+    let msg = formatStatusReply "Removed" ("Removed " + appId) reply
     { m with
         Items = setItemInstalled m.Items appId false
         RpcConnected = true
@@ -605,10 +598,7 @@ let applyUpdateReply (m: Model) (reply: string) : Model =
         StatusOk = true }
 
 let applyOpenReply (m: Model) (appId: string) (reply: string) : Model =
-    let msg =
-        if reply.Length > 0 && startsWith reply "launched\t" then "Launched " + appId
-        elif reply.Length > 0 then reply
-        else "flatpak_run ok: " + appId
+    let msg = formatStatusReply "Launched" ("flatpak_run ok: " + appId) reply
     { m with
         RpcConnected = true
         StatusText = msg
