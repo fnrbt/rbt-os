@@ -822,7 +822,7 @@ let private wlIpn (f: KPtr) (off: int<bytes>) =
     (int64 (kRd32 f off) &&& 0xFFFFFFFFL) ||| (int64 (kRd16 f (off + 4<bytes>)) <<< 32)
 
 let private wlVerifyGroupMgmt (state0: WlanState) (f: KPtr) (len: int) =
-    if len < 44 then false
+    if len < 44 || len > 2500 then false
     else
         let mmie = kAdd f ((len - 18) * 1<bytes>)
         let idx = kRd16 mmie 2<bytes> - 4
@@ -840,10 +840,11 @@ let private wlVerifyGroupMgmt (state0: WlanState) (f: KPtr) (len: int) =
                 kCopy (kAdd input 2<bytes>) (kAdd f 4<bytes>) 18<bytes>
                 kCopy (kAdd input 20<bytes>) (kAdd f 24<bytes>) ((len - 32) * 1<bytes>)
                 kZero (kAdd input ((len - 12) * 1<bytes>)) 8<bytes>
-                let ok = cryptoAesInitK aes key 16<bytes> state0.Crypto = 1 &&
-                         cryptoAesCmacK aes mac input ((len - 4) * 1<bytes>) state0.Crypto = 1 &&
+                let ok = cryptoAesInitK aes key 16<bytes> state0.Crypto > 0 &&
+                         cryptoAesCmacK aes mac input ((len - 4) * 1<bytes>) state0.Crypto = 16 &&
                          cryptoCtEqK mac (kAdd mmie 10<bytes>) 8<bytes> = 1
                 kZero aes 1472<bytes>
+                kZero mac 16<bytes>
                 if ok then kWr64 key 16<bytes> ipn
                 ok
 

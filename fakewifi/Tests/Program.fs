@@ -5387,6 +5387,225 @@ let private testRadioBcastMgmtDelivery (tmp: string) (checkName: string) (subtyp
         (iwlCcOk && iwlFhOk && mtOk)
         $"iwlCc={iwlCcOk} iwlFh={iwlFhOk} mt7922=({mtMsg})"
 
+let private testWlVerifyGroupMgmtBipCmacParityAndSourceSync () =
+    let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
+    let isZeroRange (buf: byte[]) (off: int) (len: int) =
+        let mutable ok = true
+        for i in off .. off + len - 1 do
+            if buf.[i] <> 0uy then ok <- false
+        ok
+    let bcast = Mac.broadcast
+    let bssid = [| 0x02uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0x10uy |]
+    let key4a = Array.init 16 (fun i -> byte (0x10 + i))
+    let key5  = Array.init 16 (fun i -> byte (0x50 + i))
+    let key4b = Array.init 16 (fun i -> byte (0x90 + i))
+
+    // Mirror of os/wlan.fs:wlVerifyGroupMgmt using the exact PmfBuf page layout
+    // and rbt-crypto return-value contract (aes_init -> rounds 10/12/14 or 0,
+    // aes_cmac -> 16, ct_eq -> 1 or 0).
+    let pmfBuf = Array.zeroCreate<byte> 4096
+    let mutable igtkMask = 0
+    let readIpn (buf: byte[]) (off: int) =
+        let mutable v = 0UL
+        for i in 0 .. 5 do v <- v ||| (uint64 buf.[off + i] <<< (8 * i))
+        v
+    let readU64 (buf: byte[]) (off: int) = BitConverter.ToUInt64(buf, off)
+    let writeU64 (buf: byte[]) (off: int) (v: uint64) =
+        BitConverter.GetBytes(v).CopyTo(buf, off)
+    let installIgtk (keyIdx: int) (key: byte[]) (rsc: uint64) =
+        let idx = keyIdx - 4
+        let off = idx * 24
+        Array.blit key 0 pmfBuf off 16
+        writeU64 pmfBuf (off + 16) rsc
+        igtkMask <- igtkMask ||| (1 <<< idx)
+    let simAesInit (ctxOff: int) (keyLen: int) =
+        match keyLen with
+        | 16 -> pmfBuf.[ctxOff] <- 0xAAuy; 10
+        | 24 -> pmfBuf.[ctxOff] <- 0xAAuy; 12
+        | 32 -> pmfBuf.[ctxOff] <- 0xAAuy; 14
+        | _ -> 0
+    let simAesCmac (key: byte[]) (macOff: int) (msgOff: int) (msgLen: int) =
+        let tag = Cmac.compute key pmfBuf.[msgOff .. msgOff + msgLen - 1]
+        Array.blit tag 0 pmfBuf macOff tag.Length
+        tag.Length
+    let simCtEq (aOff: int) (b: byte[]) (bOff: int) (len: int) =
+        if eqBytes pmfBuf.[aOff .. aOff + len - 1] b.[bOff .. bOff + len - 1] then 1 else 0
+
+    let verifyWithChecks (f: byte[]) (buggyEqOne: bool) =
+        let len = f.Length
+        if len < 44 || len > 2500 then false, [||], true
+        else
+            let mOff = len - 18
+            let eid = int f.[mOff]
+            let elen = int f.[mOff + 1]
+            let idx = (int f.[mOff + 2] ||| (int f.[mOff + 3] <<< 8)) - 4
+            if eid <> 76 || elen <> 16 || idx < 0 || idx > 1 || (igtkMask &&& (1 <<< idx) = 0) then
+                false, [||], true
+            else
+                let keyOff = idx * 24
+                let ipn = readIpn f (mOff + 4)
+                if ipn <= readU64 pmfBuf (keyOff + 16) then false, [||], true
+                else
+                    let aesOff = 64
+                    let macOff = 1568
+                    let inputOff = 1600
+                    let fc = (int f.[0] ||| (int f.[1] <<< 8)) &&& ~~~0x3800
+                    pmfBuf.[inputOff] <- byte fc
+                    pmfBuf.[inputOff + 1] <- byte (fc >>> 8)
+                    Array.blit f 4 pmfBuf (inputOff + 2) 18
+                    Array.blit f 24 pmfBuf (inputOff + 20) (len - 32)
+                    Array.fill pmfBuf (inputOff + (len - 12)) 8 0uy
+                    let captured = Array.copy pmfBuf.[inputOff .. inputOff + (len - 4) - 1]
+                    let key = pmfBuf.[keyOff .. keyOff + 15]
+                    let rcInit = simAesInit aesOff 16
+                    let rcCmac = simAesCmac key macOff inputOff (len - 4)
+                    let rcEq = simCtEq macOff f (mOff + 10) 8
+                    let ok =
+                        if buggyEqOne then rcInit = 1 && rcCmac = 1 && rcEq = 1
+                        else rcInit > 0 && rcCmac = 16 && rcEq = 1
+                    Array.fill pmfBuf aesOff 1472 0uy
+                    Array.fill pmfBuf macOff 16 0uy
+                    let wiped = isZeroRange pmfBuf aesOff 1472 && isZeroRange pmfBuf macOff 16
+                    if ok then writeU64 pmfBuf (keyOff + 16) ipn
+                    ok, captured, wiped
+
+    let mkBcastFrame (subtype: byte) (seq: int) (body: byte[]) (key: byte[]) (keyId: int) (ipn: uint64) =
+        let hdr = Mgmt.header subtype bcast bssid bssid seq
+        Array.append hdr (Bip.protect hdr body key keyId ipn)
+
+    let runSubtypeChecks (label: string) (subtype: byte) (reason: int) =
+        Array.Clear(pmfBuf, 0, pmfBuf.Length)
+        igtkMask <- 0
+        installIgtk 4 key4a 0UL
+
+        // 1. Exact layout parity + rbt-crypto return contract (old = 1 bug MUST reject, fixed MUST accept).
+        let f4 = mkBcastFrame subtype 1 (Mgmt.reason reason) key4a 4 1UL
+        let expectedInput =
+            let z = Array.copy f4.[24..]
+            Array.fill z (z.Length - 8) 8 0uy
+            Array.append (Bip.aad f4.[0..23]) z
+        let buggyOk, _, buggyWiped = verifyWithChecks f4 true
+        let posOk, captured, posWiped = verifyWithChecks f4 false
+        let layoutOk =
+            not buggyOk && buggyWiped && posOk && posWiped &&
+            captured.Length = f4.Length - 4 && eqBytes captured expectedInput &&
+            readU64 pmfBuf 16 = 1UL
+
+        // 2. FC mask ~~~0x3800 (Retry=0x0800, PwrMgt=0x1000, MoreData=0x2000) + Duration/SeqCtl invariance.
+        let fMasked = mkBcastFrame subtype 2 (Mgmt.reason reason) key4a 4 2UL
+        fMasked.[1] <- fMasked.[1] ||| 0x38uy
+        fMasked.[2] <- 0x34uy
+        fMasked.[3] <- 0x12uy
+        fMasked.[22] <- 0xABuy
+        fMasked.[23] <- 0xCDuy
+        let maskedOk, maskedCap, maskedWiped = verifyWithChecks fMasked false
+        let fcUnmasked = (int maskedCap.[0] ||| (int maskedCap.[1] <<< 8))
+        let fcMaskOk =
+            maskedOk && maskedWiped && (fcUnmasked &&& 0x3800) = 0 &&
+            readU64 pmfBuf 16 = 2UL
+
+        // 3. Length bounds: 43 rejected, 2500 accepted, 2501 rejected.
+        let bodyMax = Array.init (2500 - 24 - 18) (fun i -> byte (i &&& 0xFF))
+        let f2500 = mkBcastFrame subtype 3 bodyMax key4a 4 3UL
+        let bodyOver = Array.init (2501 - 24 - 18) (fun i -> byte (i &&& 0xFF))
+        let f2501 = mkBcastFrame subtype 4 bodyOver key4a 4 4UL
+        let rej43, _, _ = verifyWithChecks f4.[0..42] false
+        let acc2500, cap2500, wipe2500 = verifyWithChecks f2500 false
+        let rej2501, _, _ = verifyWithChecks f2501 false
+        let boundsOk =
+            not rej43 && f2500.Length = 2500 && acc2500 && cap2500.Length = 2496 && wipe2500 &&
+            f2501.Length = 2501 && not rej2501 && readU64 pmfBuf 16 = 3UL
+
+        // 4. Bad MMIE & tampering checks (IPN must remain 3 and scratch buffers must be wiped).
+        let baseGood = mkBcastFrame subtype 5 (Mgmt.reason reason) key4a 4 10UL
+        let badEid = Array.copy baseGood in badEid.[badEid.Length - 18] <- 75uy
+        let badLen = Array.copy baseGood in badLen.[badLen.Length - 17] <- 15uy
+        let badKid3 = mkBcastFrame subtype 5 (Mgmt.reason reason) key4a 3 10UL
+        let badKid6 = mkBcastFrame subtype 5 (Mgmt.reason reason) key4a 6 10UL
+        let uninst5 = mkBcastFrame subtype 5 (Mgmt.reason reason) key5 5 10UL
+        let badMic = Array.copy baseGood in badMic.[badMic.Length - 1] <- badMic.[badMic.Length - 1] ^^^ 0x55uy
+        let badBody = Array.copy baseGood in badBody.[24] <- badBody.[24] ^^^ 0x01uy
+        let badA1 = Array.copy baseGood in badA1.[9] <- badA1.[9] ^^^ 0x01uy
+        let badA2 = Array.copy baseGood in badA2.[15] <- badA2.[15] ^^^ 0x01uy
+        let badA3 = Array.copy baseGood in badA3.[21] <- badA3.[21] ^^^ 0x01uy
+        let badFcBit = Array.copy baseGood in badFcBit.[1] <- badFcBit.[1] ||| 0x04uy
+        let badFrames = [ badEid; badLen; badKid3; badKid6; uninst5; badMic; badBody; badA1; badA2; badA3; badFcBit ]
+        let badOk =
+            (badFrames |> List.forall (fun bf ->
+                let ok, _, wiped = verifyWithChecks bf false
+                not ok && wiped)) &&
+            readU64 pmfBuf 16 = 3UL
+
+        // 5. Stale / replay IPN rejection.
+        let rej0, _, _ = verifyWithChecks (mkBcastFrame subtype 6 (Mgmt.reason reason) key4a 4 0UL) false
+        let rej2, _, _ = verifyWithChecks (mkBcastFrame subtype 6 (Mgmt.reason reason) key4a 4 2UL) false
+        let rej3, _, _ = verifyWithChecks (mkBcastFrame subtype 6 (Mgmt.reason reason) key4a 4 3UL) false
+        let staleOk = not rej0 && not rej2 && not rej3 && readU64 pmfBuf 16 = 3UL
+
+        // 6. Slot 4 -> Slot 5 -> Slot 4 rotation with independent IPN tracking.
+        installIgtk 5 key5 0UL
+        let f5_1 = mkBcastFrame subtype 7 (Mgmt.reason reason) key5 5 1UL
+        let acc5_1, _, wipe5_1 = verifyWithChecks f5_1 false
+        let rej5_1, _, _ = verifyWithChecks f5_1 false
+        let f5_2 = mkBcastFrame subtype 8 (Mgmt.reason reason) key5 5 2UL
+        let acc5_2, _, wipe5_2 = verifyWithChecks f5_2 false
+        // Old slot 4 IPN=3 is unaffected by slot 5 traffic; IPN=4 with key4a still works.
+        let acc4_4, _, _ = verifyWithChecks (mkBcastFrame subtype 9 (Mgmt.reason reason) key4a 4 4UL) false
+        // Rotate slot 4 to key4b with RSC=0; old key4a must fail, slot 5 IPN stays 2.
+        installIgtk 4 key4b 0UL
+        let rejOldKey4, _, wipeOld4 = verifyWithChecks (mkBcastFrame subtype 10 (Mgmt.reason reason) key4a 4 5UL) false
+        let accNewKey4, _, wipeNew4 = verifyWithChecks (mkBcastFrame subtype 11 (Mgmt.reason reason) key4b 4 1UL) false
+        let rejNewKey4Replay, _, _ = verifyWithChecks (mkBcastFrame subtype 11 (Mgmt.reason reason) key4b 4 1UL) false
+        let rejSlot5Stale, _, _ = verifyWithChecks f5_2 false
+        let rotOk =
+            acc5_1 && wipe5_1 && not rej5_1 && acc5_2 && wipe5_2 &&
+            acc4_4 && not rejOldKey4 && wipeOld4 &&
+            accNewKey4 && wipeNew4 && not rejNewKey4Replay && not rejSlot5Stale &&
+            readU64 pmfBuf 16 = 1UL && readU64 pmfBuf 40 = 2UL
+
+        check $"pmf-bip-cmac-{label}-parity"
+            (layoutOk && fcMaskOk && boundsOk && badOk && staleOk && rotOk)
+            $"layout={layoutOk} fcMask={fcMaskOk} bounds={boundsOk} bad={badOk} stale={staleOk} rot={rotOk}"
+
+    runSubtypeChecks "deauth" Fc.DEAUTH 3
+    runSubtypeChecks "disassoc" Fc.DISASSOC 8
+
+    // Source-sync guard against os/wlan.fs:wlVerifyGroupMgmt.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "pmf-bip-cmac-wlan-source-sync" false "could not locate os/wlan.fs"
+    | Some root ->
+        let src = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
+        let fnStart = src.IndexOf("let private wlVerifyGroupMgmt", StringComparison.Ordinal)
+        let fnEnd = if fnStart >= 0 then src.IndexOf("let wlOnRxMgmt", fnStart, StringComparison.Ordinal) else -1
+        let body = if fnStart >= 0 && fnEnd > fnStart then src.Substring(fnStart, fnEnd - fnStart) else ""
+        let hasLenBound = body.Contains("if len < 44 || len > 2500 then false")
+        let hasFcMask = body.Contains("kWr16 input 0<bytes> (kRd16 f 0<bytes> &&& ~~~0x3800)")
+        let hasAadCopy = body.Contains("kCopy (kAdd input 2<bytes>) (kAdd f 4<bytes>) 18<bytes>")
+        let hasBodyCopy = body.Contains("kCopy (kAdd input 20<bytes>) (kAdd f 24<bytes>) ((len - 32) * 1<bytes>)")
+        let hasMicZero = body.Contains("kZero (kAdd input ((len - 12) * 1<bytes>)) 8<bytes>")
+        let hasAesInitGt0 = body.Contains("cryptoAesInitK aes key 16<bytes> state0.Crypto > 0 &&")
+        let hasCmacEq16 = body.Contains("cryptoAesCmacK aes mac input ((len - 4) * 1<bytes>) state0.Crypto = 16 &&")
+        let hasCtEq1 = body.Contains("cryptoCtEqK mac (kAdd mmie 10<bytes>) 8<bytes> = 1")
+        let hasWipeAes = body.Contains("kZero aes 1472<bytes>")
+        let hasWipeMac = body.Contains("kZero mac 16<bytes>")
+        let noOldBug =
+            not (body.Contains("cryptoAesInitK aes key 16<bytes> state0.Crypto = 1")) &&
+            not (System.Text.RegularExpressions.Regex.IsMatch(body, @"cryptoAesCmacK aes mac input \(\(len - 4\) \* 1<bytes>\) state0\.Crypto = 1(?![0-9])"))
+        check "pmf-bip-cmac-wlan-source-sync"
+            (body.Length > 0 && hasLenBound && hasFcMask && hasAadCopy && hasBodyCopy && hasMicZero &&
+             hasAesInitGt0 && hasCmacEq16 && hasCtEq1 && hasWipeAes && hasWipeMac && noOldBug)
+            $"found={body.Length > 0} len={hasLenBound} fc={hasFcMask} aad={hasAadCopy} body={hasBodyCopy} zero={hasMicZero} initGt0={hasAesInitGt0} cmac16={hasCmacEq16} ctEq1={hasCtEq1} wAes={hasWipeAes} wMac={hasWipeMac} noBug={noOldBug}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -5438,6 +5657,7 @@ let main _ =
         testApBcastDeauthFaultControls tmp
         testRadioBcastMgmtDelivery tmp "radio-bcast-deauth-delivery" Fc.DEAUTH 7
         testRadioBcastMgmtDelivery tmp "radio-bcast-disassoc-delivery" Fc.DISASSOC 8
+        testWlVerifyGroupMgmtBipCmacParityAndSourceSync ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
