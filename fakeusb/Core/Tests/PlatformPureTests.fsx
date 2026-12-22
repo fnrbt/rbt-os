@@ -2215,7 +2215,8 @@ check "xhci.fs W14 configure/hub/probe/scan XHCI_CC_GONE guards" (
     xhciTextW14.Contains("let setAction = xhciUsbClsProbeAction setcc (xhciDisconnected hc) false") &&
     xhciTextW14.Contains("if probe = XHCI_CC_GONE then XHCI_CC_GONE") &&
     xhciTextW14.Contains("let probeCc = xhciProbePort hc slot port speed") &&
-    xhciTextW14.Contains("if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS") &&
+    xhciTextW14.Contains("if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot") &&
+    xhciTextW14.Contains("if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc child") &&
     xhciTextW14.Contains("if not gone && xhciScanRoot hc true port = XHCI_CC_GONE then gone <- true") &&
     xhciTextW14.Contains("if not rootGone && xhciScanRoot hc false port = XHCI_CC_GONE then rootGone <- true") &&
     xhciTextW14.Contains("if xhciDisconnected hc then rootGone <- true") &&
@@ -2705,7 +2706,7 @@ check "w19 source sync: xhciTabletReport and xhciBuiltinDevice unify EP0 stall r
                                     else rawIdle""")
 
 check "w19 source sync: usbHubFinishPort reset-timeout exit propagates XHCI_CC_GONE on disconnect" (
-    containsBlock "os/xhci.fs" """                                if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
+    containsBlock "os/xhci.fs" """                                if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
                             else xhciStatusOrGone hc slot
                 else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
@@ -2847,8 +2848,8 @@ check "w20 source sync: usbHubScanPort guards clearConnCc, removeTree, and statu
     else CC_SUCCESS""")
 
 check "w20 source sync: xhciScanRoot guards trailing else exits with xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """            elif isOnes32 ps || xhciDisconnected hc then XHCI_CC_GONE
-            else CC_SUCCESS
+    containsBlock "os/xhci.fs" """            elif isOnes32 ps then XHCI_CC_GONE
+            else xhciStatusOrGone hc child
         else xhciStatusOrGone hc child
     else xhciStatusOrGone hc child""")
 
@@ -2986,7 +2987,7 @@ check "w21 source sync: xhciScanRoot not-connected and settle-arming exits fail 
             xhciStatusOrGone hc child""")
 
 check "w21 source sync: usbHubFinishPort folds post-recovery and reset-timeout exits onto xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """                                if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
+    containsBlock "os/xhci.fs" """                                if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
                             else xhciStatusOrGone hc slot
                 else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
@@ -3126,6 +3127,136 @@ check "w21 sim: usbHubFinishPort post-recovery and reset-timeout exits fail hub 
     r4 = XHCI_CC_GONE && f4.Value &&
     r5 = CC_SUCCESS && not f5.Value &&
     r6 = CC_SUCCESS && not f6.Value)
+
+// ---- Wave 22: fold remaining hub/root probeCc and isOnes32 disconnect exits onto xhciStatusOrGone ----
+check "w22 source sync: usbHubFinishPort folds probeCc exit onto xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """                                let probeCc = xhciProbePort hc slot port speed
+                                if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
+                            else xhciStatusOrGone hc slot
+                else xhciStatusOrGone hc slot
+    else xhciStatusOrGone hc slot""")
+
+check "w22 source sync: xhciScanRoot folds probeCc, recovered, and ps exits onto xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """                    if speed > 0 && xhciPortReady recovered 0 then
+                        let probeCc = xhciProbePort hc 0 port speed
+                        if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc child
+                    elif isOnes32 recovered then XHCI_CC_GONE
+                    else xhciStatusOrGone hc child
+                elif isOnes32 ps then XHCI_CC_GONE
+                else xhciStatusOrGone hc child
+            elif isOnes32 ps then XHCI_CC_GONE
+            else xhciStatusOrGone hc child
+        else xhciStatusOrGone hc child
+    else xhciStatusOrGone hc child""")
+
+check "w22 source sync: no inline probeCc/isOnes32 xhciDisconnected CC_SUCCESS exits remain in hub/root scan" (
+    not (xhciTextW14.Contains("if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS")) &&
+    not (xhciTextW14.Contains("elif isOnes32 recovered || xhciDisconnected hc then XHCI_CC_GONE")) &&
+    not (xhciTextW14.Contains("elif isOnes32 ps || xhciDisconnected hc then XHCI_CC_GONE")))
+
+check "w22 sim: usbHubFinishPort probeCc exit fails hub slot on disconnect and preserves XHCI_CC_GONE" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simFinishProbe (slotFailed: bool ref) (slot: int) (probeCc: int) (disc: bool) : int =
+        if probeCc = XHCI_CC_GONE then XHCI_CC_GONE
+        else simStatusOrGone slotFailed slot disc
+    // probeCc = XHCI_CC_GONE -> preserves XHCI_CC_GONE without re-failing hub slot
+    let f1 = ref false
+    let r1 = simFinishProbe f1 5 XHCI_CC_GONE false
+    // probeCc = CC_SUCCESS + disconnect -> fails hub slot immediately, XHCI_CC_GONE
+    let f2 = ref false
+    let r2 = simFinishProbe f2 5 CC_SUCCESS true
+    // probeCc = CC_SUCCESS without disconnect -> CC_SUCCESS, hub slot healthy
+    let f3 = ref false
+    let r3 = simFinishProbe f3 5 CC_SUCCESS false
+    // probeCc = 0 (non-gone failure) + disconnect -> fails hub slot immediately, XHCI_CC_GONE
+    let f4 = ref false
+    let r4 = simFinishProbe f4 5 0 true
+    // probeCc = 0 without disconnect -> CC_SUCCESS, hub slot healthy
+    let f5 = ref false
+    let r5 = simFinishProbe f5 5 0 false
+    r1 = XHCI_CC_GONE && not f1.Value &&
+    r2 = XHCI_CC_GONE && f2.Value &&
+    r3 = CC_SUCCESS && not f3.Value &&
+    r4 = XHCI_CC_GONE && f4.Value &&
+    r5 = CC_SUCCESS && not f5.Value)
+
+check "w22 sim: xhciScanRoot probeCc, recovered, and ps exits propagate XHCI_CC_GONE and fold through xhciStatusOrGone" (
+    let simStatusOrGone (childFailed: bool ref) (statusCalls: int ref) (child: int) (disc: bool) : int =
+        statusCalls.Value <- statusCalls.Value + 1
+        if disc then
+            if child > 0 then childFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simRootReset (childFailed: bool ref) (statusCalls: int ref) (child: int) (action: int) (ps: int) (psReady: bool) (recovered: int) (recReady: bool) (speed: int) (probeCc: int) (disc: bool) : int =
+        if action >= 0 then
+            if psReady then
+                if speed > 0 && recReady then
+                    if probeCc = XHCI_CC_GONE then XHCI_CC_GONE
+                    else simStatusOrGone childFailed statusCalls child disc
+                elif isOnes32 recovered then XHCI_CC_GONE
+                else simStatusOrGone childFailed statusCalls child disc
+            elif isOnes32 ps then XHCI_CC_GONE
+            else simStatusOrGone childFailed statusCalls child disc
+        elif isOnes32 ps then XHCI_CC_GONE
+        else simStatusOrGone childFailed statusCalls child disc
+    // action < 0, isOnes32 ps -> XHCI_CC_GONE fast-fail (no xhciStatusOrGone)
+    let f1, c1 = ref false, ref 0
+    let r1 = simRootReset f1 c1 0 -1 -1 false 0 false 0 0 false
+    // action < 0, valid ps, disconnect -> xhciStatusOrGone fails nonzero child, leaves slot 0 untouched
+    let f2, c2 = ref false, ref 0
+    let r2 = simRootReset f2 c2 7 -1 0 false 0 false 0 0 true
+    let f2z, c2z = ref false, ref 0
+    let r2z = simRootReset f2z c2z 0 -1 0 false 0 false 0 0 true
+    // action < 0, valid ps, healthy -> CC_SUCCESS
+    let f3, c3 = ref false, ref 0
+    let r3 = simRootReset f3 c3 0 -1 0 false 0 false 0 0 false
+    // action >= 0, not ready, isOnes32 ps -> XHCI_CC_GONE fast-fail
+    let f4, c4 = ref false, ref 0
+    let r4 = simRootReset f4 c4 0 1 -1 false 0 false 0 0 false
+    // action >= 0, not ready, valid ps, disconnect -> xhciStatusOrGone
+    let f5, c5 = ref false, ref 0
+    let r5 = simRootReset f5 c5 7 1 1 false 0 false 0 0 true
+    // action >= 0, ready, recovered not ready, isOnes32 recovered -> XHCI_CC_GONE fast-fail
+    let f6, c6 = ref false, ref 0
+    let r6 = simRootReset f6 c6 0 1 1 true -1 false 0 0 false
+    // action >= 0, ready, recovered not ready, valid recovered, disconnect -> xhciStatusOrGone
+    let f7, c7 = ref false, ref 0
+    let r7 = simRootReset f7 c7 7 1 1 true 1 false 0 0 true
+    // action >= 0, ready, recovered not ready, valid recovered, healthy -> CC_SUCCESS
+    let f8, c8 = ref false, ref 0
+    let r8 = simRootReset f8 c8 0 1 1 true 1 false 0 0 false
+    // action >= 0, ready, recovered ready, probeCc = XHCI_CC_GONE -> XHCI_CC_GONE fast-fail
+    let f9, c9 = ref false, ref 0
+    let r9 = simRootReset f9 c9 0 1 1 true 1 true 3 XHCI_CC_GONE false
+    // action >= 0, ready, recovered ready, probeCc = CC_SUCCESS, disconnect -> xhciStatusOrGone
+    let f10, c10 = ref false, ref 0
+    let r10 = simRootReset f10 c10 7 1 1 true 1 true 3 CC_SUCCESS true
+    let f10z, c10z = ref false, ref 0
+    let r10z = simRootReset f10z c10z 0 1 1 true 1 true 3 CC_SUCCESS true
+    // action >= 0, ready, recovered ready, probeCc = 0, disconnect -> xhciStatusOrGone
+    let f11, c11 = ref false, ref 0
+    let r11 = simRootReset f11 c11 7 1 1 true 1 true 3 0 true
+    // action >= 0, ready, recovered ready, probeCc = CC_SUCCESS, healthy -> CC_SUCCESS
+    let f12, c12 = ref false, ref 0
+    let r12 = simRootReset f12 c12 0 1 1 true 1 true 3 CC_SUCCESS false
+    r1 = XHCI_CC_GONE && not f1.Value && c1.Value = 0 &&
+    r2 = XHCI_CC_GONE && f2.Value && c2.Value = 1 &&
+    r2z = XHCI_CC_GONE && not f2z.Value && c2z.Value = 1 &&
+    r3 = CC_SUCCESS && not f3.Value && c3.Value = 1 &&
+    r4 = XHCI_CC_GONE && not f4.Value && c4.Value = 0 &&
+    r5 = XHCI_CC_GONE && f5.Value && c5.Value = 1 &&
+    r6 = XHCI_CC_GONE && not f6.Value && c6.Value = 0 &&
+    r7 = XHCI_CC_GONE && f7.Value && c7.Value = 1 &&
+    r8 = CC_SUCCESS && not f8.Value && c8.Value = 1 &&
+    r9 = XHCI_CC_GONE && not f9.Value && c9.Value = 0 &&
+    r10 = XHCI_CC_GONE && f10.Value && c10.Value = 1 &&
+    r10z = XHCI_CC_GONE && not f10z.Value && c10z.Value = 1 &&
+    r11 = XHCI_CC_GONE && f11.Value && c11.Value = 1 &&
+    r12 = CC_SUCCESS && not f12.Value && c12.Value = 1)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
