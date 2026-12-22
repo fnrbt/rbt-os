@@ -278,6 +278,14 @@ let private hdaResetLink (d: HdaState) () =
             d.CodecMask <- if st = 0xFFFF then 0 else st
             a &&& b
 
+// Pure HDA CORBRP.RST wait check (bit 15): 0xFFFF = disconnected.
+let hdaCorbRstOk (rp: int) (wantSet: bool) : bool =
+    rp <> 0xFFFF && not (isOnes32 rp) && ((rp &&& 0x8000) <> 0) = wantSet
+
+// Pure HDA SDnCTL.SRST wait check (bit 0): 0xFF = disconnected.
+let hdaSdSrstOk (ctl: int) (wantSet: bool) : bool =
+    ctl <> 0xFF && not (isOnes32 ctl) && ((ctl &&& 1) <> 0) = wantSet
+
 let private hdaSetupCorbRirb (d: HdaState) () =
     if isOnes32 (hdaR32 d hdaGctl) then 0
     else
@@ -294,7 +302,7 @@ let private hdaSetupCorbRirb (d: HdaState) () =
             spinUs 10L<us>
             rp <- hdaR16 d hdaCorbRp
             i <- i + 1
-        if rp = 0xFFFF then 0
+        if not (hdaCorbRstOk rp true) then 0
         else
             hdaW16 d hdaCorbRp 0
             i <- 0
@@ -303,7 +311,7 @@ let private hdaSetupCorbRirb (d: HdaState) () =
                 spinUs 10L<us>
                 rp <- hdaR16 d hdaCorbRp
                 i <- i + 1
-            if rp = 0xFFFF then 0
+            if not (hdaCorbRstOk rp false) then 0
             else
                 hdaW16 d hdaCorbWp 0
                 d.CorbWpos <- 0
@@ -933,6 +941,10 @@ let private stFlushFill (d: HdaState) (s: int) =
 
 let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
     let b = stBase d s
+    if regRd8 b sdCtl = 0xFF then
+        stFlushFill d s
+        -19
+    else
     regWr8 b sdCtl 0
     regWr8 b sdCtl 1                           // SRST
     let mutable sr = 0
@@ -941,6 +953,10 @@ let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
         spinUs 10L<us>
         ctl <- regRd8 b sdCtl
         sr <- sr + 1
+    if not (hdaSdSrstOk ctl true) then
+        stFlushFill d s
+        if ctl = 0xFF then -19 else -110
+    else
     regWr8 b sdCtl 0
     sr <- 0
     ctl <- regRd8 b sdCtl
@@ -948,9 +964,9 @@ let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
         spinUs 10L<us>
         ctl <- regRd8 b sdCtl
         sr <- sr + 1
-    if ctl = 0xFF then
+    if not (hdaSdSrstOk ctl false) then
         stFlushFill d s
-        -19
+        if ctl = 0xFF then -19 else -110
     else
     regWr8 b sdSts 0x1C
     regWrDmaHalves b sdBdlLo (dmaBufDma (stBdl d s))
@@ -1223,7 +1239,9 @@ let private hdaWireInterrupt (b: Bdf) =
         if msiProgram b (irqWaitVector w) bspLapicId then
             pciIntxDisable b
             WaitIrq w
-        else Never
+        else
+            irqWaitFree w true |> ignore
+            Never
 
 let private hdaInit (d: HdaState) () =
     let gcap = hdaR16 d hdaGcap
@@ -1283,7 +1301,8 @@ let private hdaProc (ports, display, bar, irq) =
         | WaitIrq _ -> putS "[HDA] driver running, irq msi\n"
         | _ -> putS "[HDA] driver running, irq poll\n"
         let evt = Choose(irq, endpointRecvEvent d.Client.Control)
-        hdaW32 d hdaIntctl 0xC0000000
+        if not (isOnes32 (hdaR32 d hdaIntctl)) then
+            hdaW32 d hdaIntctl 0xC0000000
         diProbe d ()
         let mutable connected = true
         while connected do

@@ -907,7 +907,7 @@ let nvmeSubmit (c: KPtr) (m: int) (cid: int) =
     let mutable ok = 1
     if rop <> BDEV_FLUSH then
         let bs = kRd64 p (REQ_AUX * 1<bytes>)
-        if cnt < 1L || cnt > 65536L || cnt * bs > int64 (ncGet c NC_MAXB) then ok <- 0
+        if bs <= 0L || cnt < 1L || cnt > 65536L || cnt > int64 (ncGet c NC_MAXB) / bs then ok <- 0
         else
             let size = int (cnt * bs)
             let addr = if nvmeTranslated c then nvmeMapData c cid buf (size * 1<bytes>) (rop = BDEV_READ) else dmaOfKva buf

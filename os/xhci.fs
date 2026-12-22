@@ -2951,27 +2951,32 @@ let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len:
             xhciFailSlot hc slot
             XHCI_CC_GONE
         else
-            if len <= usbClsBoundary addr * 1<bytes> then usbClsNormal hc slot dci addr (int len) 0 32 true
+            let key = slot * 32 + dci
+            let ring = usbCeRing hc slot dci
+            if not (dmaBufValid ring) then
+                xhciFailSlot hc slot
+                XHCI_CC_GONE
             else
-                let key = slot * 32 + dci
-                let start = ringSlotK (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
-                let phase = xhciTrGet hc key 2
-                let ep = kStruct<XhciEpCtx> epCtx
-                let mutable offset = 0<bytes>
-                while offset < len do
-                    let next = dmaAdd addr (int64 offset * 1L<bytes>)
-                    let size = xhciBulkChunkLen (dmaRaw next) (int (len - offset)) * 1<bytes>
-                    let owned = offset <> 0<bytes>
-                    offset <- offset + size
-                    let last = offset = len
-                    let tdSize = xhciTdSize (int len) (int offset) ep.maxPacketSize last
-                    usbClsNormal hc slot dci next (int size) tdSize (if last then 32 else 16) owned
-                // Publish the complete chain before the controller can fetch its head.
-                let ctrl = kRd32 start 12<bytes>
-                dmaWmb ()
-                kWr32 start 12<bytes> ((ctrl &&& ~~~1) ||| phase)
-            xhciRingDoorbell hc slot dci
-            xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci (dmaOfDevice 0L)
+                if len <= usbClsBoundary addr * 1<bytes> then usbClsNormal hc slot dci addr (int len) 0 32 true
+                else
+                    let start = ringSlotK ring 16<bytes> (xhciTrGet hc key 1)
+                    let phase = xhciTrGet hc key 2
+                    let ep = kStruct<XhciEpCtx> epCtx
+                    let mutable offset = 0<bytes>
+                    while offset < len do
+                        let next = dmaAdd addr (int64 offset * 1L<bytes>)
+                        let size = xhciBulkChunkLen (dmaRaw next) (int (len - offset)) * 1<bytes>
+                        let owned = offset <> 0<bytes>
+                        offset <- offset + size
+                        let last = offset = len
+                        let tdSize = xhciTdSize (int len) (int offset) ep.maxPacketSize last
+                        usbClsNormal hc slot dci next (int size) tdSize (if last then 32 else 16) owned
+                    // Publish the complete chain before the controller can fetch its head.
+                    let ctrl = kRd32 start 12<bytes>
+                    dmaWmb ()
+                    kWr32 start 12<bytes> ((ctrl &&& ~~~1) ||| phase)
+                xhciRingDoorbell hc slot dci
+                xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci (dmaOfDevice 0L)
     if cc = XHCI_CC_GONE then
         xhciFailSlot hc slot
         putS "[XHCI] controller disconnected during storage timeout cleanup\n"

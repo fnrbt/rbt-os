@@ -129,9 +129,13 @@ let ahciPortStop (ps: KPtr) =
             a &&& b
 
 let ahciPortStart (ps: KPtr) =
-    let _ = ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us>
-    let cmd = portR ps 0x18<regoff>
-    if not (isOnes32 cmd) then portW ps 0x18<regoff> (cmd ||| 0x10 ||| 1)
+    if ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us> = 0 then 0
+    else
+        let cmd = portR ps 0x18<regoff>
+        if isOnes32 cmd then 0
+        else
+            portW ps 0x18<regoff> (cmd ||| 0x10 ||| 1)
+            1
 
 // AHCI 1.3.1 command-slot / port index check (0..ncs, with ncs in 0..31).
 let ahciSlotValid (slot: int) (ncs: int) : bool =
@@ -216,18 +220,21 @@ let ahciRecover (ps: KPtr) =
     if ahciPortStop ps = 0 then
         kernelPanic "AHCI port failed to quiesce after command error"
     // Enable reception before COMRESET so the first D2H FIS can update PxTFD.
-    portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x10)
-    let ctl = portR ps 0x2C<regoff> &&& ~~~0xF
-    portW ps 0x2C<regoff> (ctl ||| 1)
-    spinUs 1000L<us>
-    portW ps 0x2C<regoff> ctl
-    let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
-    let ready = link = 1 && ahciPortWait ps 0x20<regoff> 0x88 0 1000000L<us> = 1 &&
-                portR ps 0x24<regoff> = 0x101 && portR ps 0x38<regoff> = 0
-    portW ps 0x30<regoff> (-1)
-    ahciAck ps
-    if ready then ahciPortStart ps
-    ready
+    let cmd = portR ps 0x18<regoff>
+    let sctl = portR ps 0x2C<regoff>
+    if isOnes32 cmd || isOnes32 sctl then false
+    else
+        portW ps 0x18<regoff> (cmd ||| 0x10)
+        let ctl = sctl &&& ~~~0xF
+        portW ps 0x2C<regoff> (ctl ||| 1)
+        spinUs 1000L<us>
+        portW ps 0x2C<regoff> ctl
+        let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
+        let ready = link = 1 && ahciPortWait ps 0x20<regoff> 0x88 0 1000000L<us> = 1 &&
+                    portR ps 0x24<regoff> = 0x101 && portR ps 0x38<regoff> = 0
+        portW ps 0x30<regoff> (-1)
+        ahciAck ps
+        if ready then ahciPortStart ps = 1 else false
 
 // Synchronous IDENTIFY (init and recovery). A faulting command is quiesced before
 // returning to the owner of the DMA mapping.
@@ -428,26 +435,34 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
         portW ps 0x30<regoff> (-1)
         portW ps 0x10<regoff> (-1)
         // FIS receive on, spin-up (staggered spin-up HBAs need SUD), power on
-        portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x10 ||| 0x2 ||| 0x4)
-        let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
+        let cmdInit = portR ps 0x18<regoff>
         let identified =
-            if link = 0 then false
+            if isOnes32 cmdInit then
+                ahciPortLog ps "controller disconnected during port init\n"
+                false
             else
-                portW ps 0x30<regoff> (-1)
-                let ready = ahciPortWait ps 0x20<regoff> 0x88 0 10000000L<us>
-                let sigv = portR ps 0x24<regoff>
-                if ready = 0 then
-                    ahciPortLog ps "device busy, skipped\n"
-                    false
-                elif sigv <> 0x101 then
-                    ahciPortLog ps "not an ATA disk, sig="
-                    putx32 sigv
-                    nl ()
-                    false
+                portW ps 0x18<regoff> (cmdInit ||| 0x10 ||| 0x2 ||| 0x4)
+                let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
+                if link = 0 then false
                 else
-                    portW ps 0x10<regoff> (-1)
-                    ahciPortStart ps
-                    ahciIdentify ps test = 1
+                    portW ps 0x30<regoff> (-1)
+                    let ready = ahciPortWait ps 0x20<regoff> 0x88 0 10000000L<us>
+                    let sigv = portR ps 0x24<regoff>
+                    if ready = 0 then
+                        ahciPortLog ps "device busy, skipped\n"
+                        false
+                    elif sigv <> 0x101 then
+                        ahciPortLog ps "not an ATA disk, sig="
+                        putx32 sigv
+                        nl ()
+                        false
+                    else
+                        portW ps 0x10<regoff> (-1)
+                        if ahciPortStart ps = 0 then
+                            ahciPortLog ps "port failed to start\n"
+                            false
+                        else
+                            ahciIdentify ps test = 1
         let fifo = if identified && queued then ringCreate 64 else 0
         if identified && (not queued || fifo <> 0) then
             portW ps 0x14<regoff> (ahciFatalIrqs ||| 0xF)
@@ -456,7 +471,7 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
             ahSet ps AP_PRESENT 1
             ps
         else
-            if ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unused port"
+            if not (isOnes32 cmdInit) && ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unused port"
             if translated then ioDomainRevoke d (ioSlot (ahciPortSlot ps)) memPages
             dmaFree dma
             pageFreeK ps
@@ -497,15 +512,23 @@ let ahciIrqEnable = 1
 let ahciSetupIrq (h: KPtr) =
     let b = bdfOf (ahGet h AH_BUS) (ahGet h AH_DEV) (ahGet h AH_FUNC)
     if pciCapFind b 0x05 <> 0<regoff> && ahciIrqEnable = 1 then
-        let w = irqWaitAlloc ()
-        if msiProgram b (irqWaitVector w) (rtLapicId ()) then
-            pciIntxDisable b
-            ahSet h AH_VEC (int w)
-            hbaW h 0x08<regoff> (-1)
-            hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| 2)
+        if isOnes32 (hbaR h 0x04<regoff>) then
+            ahciLog h "controller disconnected during IRQ setup\n"
         else
-            irqWaitFree w true |> ignore
-            ahciLog h "MSI programming failed, using polling\n"
+            let w = irqWaitAlloc ()
+            if msiProgram b (irqWaitVector w) (rtLapicId ()) then
+                let ghc = hbaR h 0x04<regoff>
+                if isOnes32 ghc then
+                    irqWaitFree w false |> ignore
+                    ahciLog h "controller disconnected during IRQ setup\n"
+                else
+                    pciIntxDisable b
+                    ahSet h AH_VEC (int w)
+                    hbaW h 0x08<regoff> (-1)
+                    hbaW h 0x04<regoff> (ghc ||| 2)
+            else
+                irqWaitFree w true |> ignore
+                ahciLog h "MSI programming failed, using polling\n"
 
 // Register every working port as a block device
 let ahciPorts (h: KPtr) (test: bool) =
@@ -539,8 +562,17 @@ let ahciPorts (h: KPtr) (test: bool) =
 
 let ahciInitHba (h: KPtr) (test: bool) =
     let cap = hbaR h 0x00<regoff>
+    if isOnes32 cap then
+        ahciLog h "controller disconnected\n"
+        0
+    else
     ahSet h AH_S64 ((cap >>> 31) &&& 1)
     let vs = hbaR h 0x10<regoff>
+    let pi0 = hbaR h 0x0C<regoff>
+    if isOnes32 vs || isOnes32 pi0 then
+        ahciLog h "controller disconnected\n"
+        0
+    else
     ahciLog h "ver="
     putd (vs >>> 16)
     putc 46
@@ -552,17 +584,22 @@ let ahciInitHba (h: KPtr) (test: bool) =
     putS " s64a="
     putd (ahGet h AH_S64)
     putS " pi="
-    putx32 (hbaR h 0x0C<regoff>)
+    putx32 pi0
     nl ()
     ahciHandoff h
     if ahciReset h = 0 then
         ahciLog h "HBA reset timeout\n"
         0
     else
+        let pi = hbaR h 0x0C<regoff>
+        if isOnes32 pi then
+            ahciLog h "controller disconnected after reset\n"
+            0
+        else
         let d = ahciDmaDomain h
         let translated = ioDomainPresent d
         if translated && ahGet h AH_S64 = 0 then kernelPanic "AHCI: IOMMU window requires 64-bit DMA"
-        ahSet h AH_PI (hbaR h 0x0C<regoff>)
+        ahSet h AH_PI pi
         let n = ahciPorts h test
         if n > 0 then
             ahciSetupIrq h
@@ -860,7 +897,9 @@ let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
     if ahciPortStop ps = 0 then kernelPanic "AHCI S3 reset left port running"
     regWrDmaHalves regs 0<regoff> saved.CommandList
     regWrDmaHalves regs 8<regoff> saved.Fis
-    portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x6)
+    let pcmd = portR ps 0x18<regoff>
+    if isOnes32 pcmd then kernelPanic "AHCI S3 controller disconnected"
+    portW ps 0x18<regoff> (pcmd ||| 0x6)
     let b = ahciBdf h
     pciEnable b true false true
     if not (ahciRecover ps) || ahciIdentify ps false <> 1 then
@@ -871,8 +910,10 @@ let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
     if not (msiProgram b (irqWaitVector (vec * 1<irqwait>)) (rtLapicId ())) then
         kernelPanic "AHCI S3 MSI restore failed"
     pciIntxDisable b
+    let ghc = hbaR h 0x04<regoff>
+    if isOnes32 ghc then kernelPanic "AHCI S3 controller disconnected"
     hbaW h 0x08<regoff> (-1)
-    hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| 2)
+    hbaW h 0x04<regoff> (ghc ||| 2)
 
 let private ahciServe (h: KPtr) =
     let ring = ahGet h AH_RING
