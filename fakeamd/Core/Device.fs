@@ -83,10 +83,13 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
 
     let readLe (b: byte[]) len =
         let mutable v = 0UL
-        for i in 0 .. len - 1 do v <- v ||| (uint64 b.[i] <<< (8 * i))
+        let n = min (min len 8) b.Length
+        for i in 0 .. n - 1 do v <- v ||| (uint64 b.[i] <<< (8 * i))
         v
     let writeLe (b: byte[]) len (v: uint64) =
-        for i in 0 .. len - 1 do b.[i] <- byte (v >>> (8 * i))
+        let n = min len b.Length
+        for i in 0 .. n - 1 do
+            b.[i] <- if i < 8 then byte (v >>> (8 * i)) else 0uy
 
     let mmioAddr (off: uint64) =
         let dw = off >>> 2
@@ -103,13 +106,13 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
                 else writeLe buf len (uint64 (regs.Read a) >>> sh)
     let mmioWrite (off: uint64) (buf: byte[]) (len: int) =
         let a = mmioAddr off
-        if a >= 0 then
+        if a >= 0 && len > 0 && len <= buf.Length then
             let v = readLe buf len
             match len with
             | 4 -> regs.Write(a, uint32 v)
             | 8 -> regs.Write(a, uint32 v); regs.Write(a + 1, uint32 (v >>> 32))
             | _ ->
-                if len > 0 && len < 4 then
+                if len < 4 then
                     // sub-dword: read-modify-write of the backing value
                     let sh = int (off &&& 3UL) * 8
                     let mask = ((1UL <<< (len * 8)) - 1UL) <<< sh
@@ -148,37 +151,42 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
         match bar with
         | 5 -> mmioRead off buf len
         | 4 ->
-            let v =
-                match off with
-                | 0UL -> ioIndex
-                | 4UL -> regs.Read(ioRegAddr ())
-                | 0x18UL -> ioIndexHi
-                | _ -> 0u
-            writeLe buf len (uint64 v)
+            if len > 0 && len <= 4 && len <= buf.Length then
+                let v =
+                    match off with
+                    | 0UL -> ioIndex
+                    | 4UL -> regs.Read(ioRegAddr ())
+                    | 0x18UL -> ioIndexHi
+                    | _ -> 0u
+                writeLe buf len (uint64 v)
+            elif len > 0 then
+                System.Array.Clear(buf, 0, min len buf.Length)
         | 2 ->
-            System.Array.Clear(buf, 0, len)
-        | _ -> System.Array.Clear(buf, 0, len)
+            if len > 0 then System.Array.Clear(buf, 0, min len buf.Length)
+        | _ -> if len > 0 then System.Array.Clear(buf, 0, min len buf.Length)
 
     member _.BarWrite(bar: int, off: uint64, buf: byte[], len: int) =
         match bar with
         | 5 -> mmioWrite off buf len
         | 4 ->
-            let v = uint32 (readLe buf len)
-            match off with
-            | 0UL -> ioIndex <- v
-            | 4UL -> regs.Write(ioRegAddr (), v)
-            | 0x18UL -> ioIndexHi <- v
-            | _ -> ()
+            if len > 0 && len <= 4 && len <= buf.Length then
+                let v = uint32 (readLe buf len)
+                match off with
+                | 0UL -> ioIndex <- v
+                | 4UL -> regs.Write(ioRegAddr (), v)
+                | 0x18UL -> ioIndexHi <- v
+                | _ -> ()
         | 2 ->
             // 64-bit doorbells (WDOORBELL64) arrive as one 8-byte write; a
             // split pair delivers on the low half with the last high half.
             let barSize = uint64 chip.DoorbellBarSize
-            let v = readLe buf len
             if not nbio.DoorbellApertureEnabled then
+                let v = readLe buf len
                 lint.Report("doorbell_aperture_off", "", $"""doorbell write 0x{off:x} <- 0x{v:x} with RCC_DOORBELL_APER_EN clear""")
-            elif len <= 0 || uint64 len > barSize || off > barSize - uint64 len then
+            elif len <= 0 || len > 8 || len > buf.Length || uint64 len > barSize || off > barSize - uint64 len then
                 lint.Report("doorbell_oob", $"{off:x}", $"""doorbell write 0x{off:x} ({len} B) outside BAR2 size 0x{barSize:x}""")
             else
+                let v = readLe buf len
                 let dw = int (off >>> 2)
                 if dw >= doorbellHi.Length then
                     lint.Report("doorbell_oob", $"{off:x}", $"""doorbell write 0x{off:x} ({len} B) outside BAR2 size 0x{barSize:x}""")

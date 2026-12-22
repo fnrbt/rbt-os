@@ -2118,6 +2118,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         q.PollForce <- false
         q.IbStack <- []
         q.Blocked <- false
+        q.Faulted <- false
         let mqd = mcPair q.Hqd.[hqdIdx Navi22Regs.CP_MQD_BASE_ADDR] q.Hqd.[hqdIdx Navi22Regs.CP_MQD_BASE_ADDR_HI]
         if mqd <> 0UL then
             if mqd > UInt64.MaxValue - uint64 (184 * 4 - 1) then
@@ -3098,8 +3099,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     member _.ConfigRead(off, len) = pci.Read(off, len)
     member _.ConfigWrite(off, len, value) = pci.Write(off, len, value)
     member _.BarRead(bar: int, off: uint64, buf: byte[], len: int) =
-        Array.Clear(buf, 0, len)
-        if bar = 5 && len = 4 then
+        if len > 0 then Array.Clear(buf, 0, min len buf.Length)
+        if bar = 5 && len = 4 && buf.Length >= 4 then
             let read (value: uint32) = BitConverter.TryWriteBytes(Span(buf, 0, 4), value) |> ignore
             let mutable v = 0u
             if off = discoveryReady then
@@ -3173,7 +3174,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             else report ($"BAR{bar} read 0x{off:x}")
         else report ($"BAR{bar} read 0x{off:x}")
     member _.BarWrite(bar: int, off: uint64, buf: byte[], len: int) =
-        if bar = 2 && enableMailboxStubs && (len = 4 || len = 8) && off &&& 3UL = 0UL then
+        if bar = 2 && enableMailboxStubs && (len = 4 || len = 8) && buf.Length >= len && off &&& 3UL = 0UL then
             let barSize = uint64 chip.DoorbellBarSize
             if uint64 len > barSize || off > barSize - uint64 len then
                 report ($"BAR2 doorbell OOB write 0x{off:x} ({len} B)")
@@ -3234,7 +3235,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     hqdPostedDoorbells.[dbInt] <- BitConverter.ToUInt64(buf, 0)
                 | None -> ()
             if not matched then report ($"BAR{bar} write 0x{off:x}")
-        elif bar = 5 && len = 4 then
+        elif bar = 5 && len = 4 && buf.Length >= 4 then
             let value = BitConverter.ToUInt32(buf, 0)
             match off with
             | 0UL -> mmIndex <- value

@@ -88,8 +88,9 @@ type Dcn1(ctx: Ctx) =
         if ctx.Opts.Scanout then
             requested <- Gmc9.FbMcBase + 0x100000UL
             let base16 = uint32 (Gmc9.FbMcBase >>> 24)
+            let sizeMb24 = uint32 (max 1UL (ctx.VramSize >>> 24))
             r.Plain(reg 0x493, base16)
-            r.Plain(reg 0x494, base16 + uint32 (ctx.VramSize >>> 24) - 1u)
+            r.Plain(reg 0x494, base16 + sizeMb24 - 1u)
             r.Plain(reg 0x495, uint32 (ctx.VramBase >>> 24))
             r.Plain(reg 0x559, 8u)
             r.Plain(reg 0x55B, 0u)

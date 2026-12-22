@@ -901,7 +901,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     override _.Reset() =
         runner.Cancel()
-        banks.Clear(); queues.Clear(); postedDoorbells.Clear()
+        banks.Clear(); queues.Clear(); postedDoorbells.Clear(); unknownOps.Clear()
         gfxQ.Rptr <- 0UL; gfxQ.Wptr <- 0UL; gfxQ.Ibs <- []
         gfxQ.AtomicReturn <- 0UL
         gfxQ.Faulted <- false
