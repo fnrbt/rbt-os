@@ -3028,7 +3028,638 @@ let testWave4CanonResources () =
         | Err Inval -> true | _ -> false)
 
 // ============================================================================
-// 21. Built-in bootProbe ()
+// 21. Wave 5: Canonical ABI f32/f64 Scalars, NaN Canonicalization & Mixed Layout
+// ============================================================================
+
+let testWave5Floats () =
+    // Bit-pattern helpers (exact IEEE-754)
+    let f32Bits (v: float32) : uint32 = BitConverter.SingleToUInt32Bits(v)
+    let f64Bits (v: float) : uint64 = BitConverter.DoubleToUInt64Bits(v)
+
+    let posZero32 = 0x00000000u
+    let negZero32 = 0x80000000u
+    let canonNan32 = 0x7FC00000u
+    let sNan32 = 0x7F800001u
+    let negQNan32 = 0xFFFFFFFFu
+    let payloadNan32 = 0x7FC12345u
+    let posInf32 = 0x7F800000u
+    let negInf32 = 0xFF800000u
+    let subnorm32 = 0x00000001u
+
+    let posZero64 = 0x0000000000000000UL
+    let negZero64 = 0x8000000000000000UL
+    let canonNan64 = 0x7FF8000000000000UL
+    let sNan64 = 0x7FF0000000000001UL
+    let negQNan64 = 0xFFFFFFFFFFFFFFFFUL
+    let payloadNan64 = 0x7FF8123456789ABCUL
+    let posInf64 = 0x7FF0000000000000UL
+    let negInf64 = 0xFFF0000000000000UL
+    let subnorm64 = 0x0000000000000001UL
+
+    // Layout checks
+    check "w5-f32-layout" (cabiLayout CabiF32 = Ok (struct (4, 4)))
+    check "w5-f64-layout" (cabiLayout CabiF64 = Ok (struct (8, 8)))
+
+    // Flat type mappings & spec-exact join rules
+    check "w5-f32-flat" (cabiFlatType CabiF32 = Ok [| 0x7Duy |])
+    check "w5-f64-flat" (cabiFlatType CabiF64 = Ok [| 0x7Cuy |])
+    check "w5-opt-f32-flat" (cabiFlatType (CabiOption CabiF32) = Ok [| 0x7Fuy; 0x7Duy |])
+    check "w5-opt-f64-flat" (cabiFlatType (CabiOption CabiF64) = Ok [| 0x7Fuy; 0x7Cuy |])
+    check "w5-res-f32-f64-flat" (cabiFlatType (CabiResult (Some CabiF32, Some CabiF64)) = Ok [| 0x7Fuy; 0x7Euy |])
+    check "w5-res-f32-u32-flat" (cabiFlatType (CabiResult (Some CabiF32, Some CabiU32)) = Ok [| 0x7Fuy; 0x7Fuy |])
+
+    let mem = Array.zeroCreate<byte> 256
+    let bump = match createCabiBump 128 128 256 with Ok b -> b | Err _ -> failwith "bump"
+    let alloc = cabiAllocOfBump bump
+
+    // Valid f32 values, -0.0, +-inf, subnormal
+    let f32Cases = [ f32Bits 1.5f; f32Bits -42.25f; posZero32; negZero32; posInf32; negInf32; subnorm32 ]
+    for bits in f32Cases do
+        check (sprintf "w5-f32-rt-%08x" bits) (
+            match cabiLowerF32 alloc mem 256 bits 0, cabiLiftF32 mem 256 0 with
+            | Ok (), Ok got -> got = bits
+            | _ -> false)
+
+    // Valid f64 values, -0.0, +-inf, subnormal
+    let f64Cases = [ f64Bits 3.141592653589793; f64Bits -1234.5; posZero64; negZero64; posInf64; negInf64; subnorm64 ]
+    for bits in f64Cases do
+        check (sprintf "w5-f64-rt-%016x" bits) (
+            match cabiLowerF64 alloc mem 256 bits 8, cabiLiftF64 mem 256 8 with
+            | Ok (), Ok got -> got = bits
+            | _ -> false)
+
+    // NaN canonicalization on BOTH lower AND lift (raw pre-written memory)
+    for nanB in [ sNan32; negQNan32; payloadNan32; canonNan32 ] do
+        check (sprintf "w5-f32-nan-lower-%08x" nanB) (
+            match cabiLowerF32 alloc mem 256 nanB 16 with
+            | Ok () -> BitConverter.ToUInt32(mem, 16) = canonNan32
+            | Err _ -> false)
+        BitConverter.GetBytes(nanB).CopyTo(mem, 20)
+        check (sprintf "w5-f32-nan-lift-%08x" nanB) (
+            cabiLiftF32 mem 256 20 = Ok canonNan32)
+
+    for nanB in [ sNan64; negQNan64; payloadNan64; canonNan64 ] do
+        check (sprintf "w5-f64-nan-lower-%016x" nanB) (
+            match cabiLowerF64 alloc mem 256 nanB 24 with
+            | Ok () -> BitConverter.ToUInt64(mem, 24) = canonNan64
+            | Err _ -> false)
+        BitConverter.GetBytes(nanB).CopyTo(mem, 32)
+        check (sprintf "w5-f64-nan-lift-%016x" nanB) (
+            cabiLiftF64 mem 256 32 = Ok canonNan64)
+
+    // Alignment and OOB rejections
+    check "w5-f32-misalign-lift" (cabiLiftF32 mem 256 2 = Err Inval)
+    check "w5-f32-misalign-lower" (cabiLowerF32 alloc mem 256 posZero32 2 = Err Inval)
+    check "w5-f64-misalign-lift" (cabiLiftF64 mem 256 4 = Err Inval)
+    check "w5-f64-misalign-lower" (cabiLowerF64 alloc mem 256 posZero64 4 = Err Inval)
+    check "w5-f32-oob-lift" (cabiLiftF32 mem 256 256 = Err Fault)
+    check "w5-f32-oob-lower" (cabiLowerF32 alloc mem 256 posZero32 256 = Err Fault)
+    check "w5-f64-oob-lift" (cabiLiftF64 mem 256 252 = Err Fault)
+    check "w5-f64-oob-lower" (cabiLowerF64 alloc mem 256 posZero64 252 = Err Fault)
+
+    // Mixed-alignment tuple: (u8, f32, u8, f64, u8) -> align 8, size 32, offsets [0; 4; 8; 16; 24]
+    let tupTys = [| CabiU8; CabiF32; CabiU8; CabiF64; CabiU8 |]
+    check "w5-mixed-tuple-layout" (
+        match cabiTupleLayout tupTys with
+        | Ok (struct (8, 32, offs)) -> offs = [| 0; 4; 8; 16; 24 |]
+        | _ -> false)
+    let tupVals = [| CValU8 0xAAuy; CValF32 negZero32; CValU8 0xBBuy; CValF64 sNan64; CValU8 0xCCuy |]
+    check "w5-mixed-tuple-roundtrip" (
+        match cabiLowerTuple alloc mem 256 tupTys tupVals 64, cabiLiftTuple mem 256 tupTys 64 with
+        | Ok (), Ok got ->
+            got.Length = 5
+            && got.[0] = CValU8 0xAAuy
+            && got.[1] = CValF32 negZero32
+            && got.[2] = CValU8 0xBBuy
+            && got.[3] = CValF64 canonNan64
+            && got.[4] = CValU8 0xCCuy
+        | _ -> false)
+
+    // Mixed-alignment record: { flag: bool; x: f32; tag: u8; y: f64 } -> align 8, size 24, offsets [0; 4; 8; 16]
+    let recFields = [|
+        { Name = "flag"; Ty = CabiBool }
+        { Name = "x"; Ty = CabiF32 }
+        { Name = "tag"; Ty = CabiU8 }
+        { Name = "y"; Ty = CabiF64 }
+    |]
+    check "w5-mixed-record-layout" (
+        match cabiRecordLayout recFields with
+        | Ok (struct (8, 24, offs)) -> offs = [| 0; 4; 8; 16 |]
+        | _ -> false)
+    let recVals = [|
+        { Name = "flag"; Value = CValBool true }
+        { Name = "x"; Value = CValF32 payloadNan32 }
+        { Name = "tag"; Value = CValU8 7uy }
+        { Name = "y"; Value = CValF64 negZero64 }
+    |]
+    check "w5-mixed-record-roundtrip" (
+        match cabiLowerRecord alloc mem 256 recFields recVals 96, cabiLiftRecord mem 256 recFields 96 with
+        | Ok (), Ok got ->
+            got.Length = 4
+            && got.[0].Value = CValBool true
+            && got.[1].Value = CValF32 canonNan32
+            && got.[2].Value = CValU8 7uy
+            && got.[3].Value = CValF64 negZero64
+        | _ -> false)
+
+    // Component Model binary 0x76 (f32) / 0x75 (f64) typed canon lift round-trip + NaN normalization
+    let f32t = 0x7Duy
+    let f64t = 0x7Cuy
+    let floatMod =
+        buildWasm
+            [ funcType [ f32t ] [ f32t ]; funcType [ f64t ] [ f64t ] ]
+            []
+            [ 0; 1 ] 0 0
+            [ expFunc "id_f32" 0; expFunc "id_f64" 1 ]
+            [ codeBody [] (opLocalGet 0); codeBody [] (opLocalGet 0) ]
+            []
+    let floatComp =
+        buildComponent [
+            compTypeSec [
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x76uy; 0x00uy; 0x76uy |] ] // (f32)->f32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "y"; [| 0x75uy; 0x00uy; 0x75uy |] ] // (f64)->f64
+            ]
+            compCoreModSec floatMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "id_f32"
+                compAliasCoreExport 0x00uy 0 "id_f64"
+            ]
+            compCanonSec [
+                compCanonLift 0 [] 0
+                compCanonLift 1 [] 1
+            ]
+            compExportSec [
+                compExport false "id-f32" 0x01uy 0
+                compExport false "id-f64" 0x01uy 1
+            ]
+        ]
+    let hF = createHost emptyCapabilities
+    match instantiateComponent hF floatComp 10000 1 with
+    | Err e -> check (sprintf "w5-float-comp-inst (%A)" e) false
+    | Ok lc ->
+        check "w5-float-comp-f32-neg0" (
+            callComponentExportTyped lc "id-f32" [| CValF32 negZero32 |] 10000 = Ok (Some (CValF32 negZero32)))
+        check "w5-float-comp-f32-nan" (
+            callComponentExportTyped lc "id-f32" [| CValF32 sNan32 |] 10000 = Ok (Some (CValF32 canonNan32)))
+        check "w5-float-comp-f64-neg0" (
+            callComponentExportTyped lc "id-f64" [| CValF64 negZero64 |] 10000 = Ok (Some (CValF64 negZero64)))
+        check "w5-float-comp-f64-nan" (
+            callComponentExportTyped lc "id-f64" [| CValF64 negQNan64 |] 10000 = Ok (Some (CValF64 canonNan64)))
+
+// ============================================================================
+// 22. Wave 5: own<T> / borrow<T> Handle Transfer Across Typed Bridges
+// ============================================================================
+
+let testWave5OwnBorrow () =
+    let compExportCoreFunc (name: string) (idx: int) : byte[] =
+        cat [ [| 0x00uy |]; wasmName name; [| 0x00uy; 0x00uy |]; lebU32 (uint32 idx); [| 0x00uy |] ]
+    // --- A. Direct host-level own<T> transfer & borrow<T> lifetime checks ---
+    let h = createHost emptyCapabilities
+    let rT1 = match allocGuestResourceType h with Ok t -> t | Err _ -> 0
+    let rT2 = match allocGuestResourceType h with Ok t -> t | Err _ -> 0
+    let dtorLog = ResizeArray<int64>()
+    let cbDtor = ResDtorCallback (fun rep -> dtorLog.Add(rep); Ok ())
+
+    let srcH = match guestResourceNew h 0 rT1 4242L cbDtor with Ok x -> x | Err _ -> -1
+    check "w5-own-created" (srcH > 0 && activeGuestResourceCount h = 1)
+    // Wrong-type transfer rejected
+    check "w5-own-wrong-type-reject" (guestResourceTransferOwn h 0 0 rT2 srcH = Err Perm)
+    // Borrow begin -> read rep -> reject drop & own-transfer while borrowed -> end -> drop succeeds
+    let bh1 = match guestResourceBorrowBegin h 0 0 rT1 srcH with Ok x -> x | Err _ -> -1
+    check "w5-borrow-begin-1" (bh1 > srcH && guestResourceBorrowCount h srcH = Ok 1)
+    let bh2 = match guestResourceBorrowBegin h 0 0 rT1 srcH with Ok x -> x | Err _ -> -1
+    check "w5-borrow-begin-2" (bh2 > bh1 && guestResourceBorrowCount h srcH = Ok 2)
+    check "w5-borrow-rep-reads" (guestResourceRep h 0 rT1 bh1 = Ok 4242L && guestResourceRep h 0 rT1 bh2 = Ok 4242L)
+    check "w5-borrow-drop-busy" (guestResourceDrop h 0 rT1 srcH = Err Busy)
+    check "w5-borrow-xfer-own-busy" (guestResourceTransferOwn h 0 0 rT1 srcH = Err Busy)
+    check "w5-borrow-as-own-reject" (guestResourceTransferOwn h 0 0 rT1 bh1 = Err Perm)
+    // Explicit drop of borrow handle ends borrow cleanly WITHOUT invoking dtor
+    check "w5-borrow-drop-early" (guestResourceDrop h 0 rT1 bh2 = Ok () && dtorLog.Count = 0 && guestResourceBorrowCount h srcH = Ok 1)
+    check "w5-borrow-drop-still-busy" (guestResourceDrop h 0 rT1 srcH = Err Busy)
+    guestResourceBorrowEnd h bh1
+    check "w5-borrow-end-count-0" (guestResourceBorrowCount h srcH = Ok 0)
+    check "w5-borrow-use-after-return" (guestResourceRep h 0 rT1 bh1 = Err BadF)
+    // Now transfer own<T> succeeds, invalidating source and preserving rep/type/dtor
+    let dstH = match guestResourceTransferOwn h 0 0 rT1 srcH with Ok x -> x | Err _ -> -1
+    check "w5-own-xfer-ok" (dstH > bh2 && activeGuestResourceCount h = 1)
+    check "w5-own-src-invalidated" (guestResourceRep h 0 rT1 srcH = Err BadF && guestResourceDrop h 0 rT1 srcH = Err BadF)
+    check "w5-own-dst-rep" (guestResourceRep h 0 rT1 dstH = Ok 4242L)
+    check "w5-own-dst-drop-dtor" (guestResourceDrop h 0 rT1 dstH = Ok () && dtorLog.Count = 1 && dtorLog.[0] = 4242L && activeGuestResourceCount h = 0)
+
+    // --- B. Host <-> Component typed own<T> / borrow<T> & trap unwind ---
+    let compOwnBorrow =
+        let dtorMod =
+            buildWasm
+                [ funcType [ i32t ] []; funcType [] [ i32t ]; funcType [ i32t ] [ i32t ] ]
+                []
+                [ 0; 1; 2 ] 1 1
+                [ expMem "memory" 0; expFunc "dtor" 0; expFunc "dtor_count" 1; expFunc "dtor_val" 2 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opI32Const 0; opI32Load 0; opLocalSet 1
+                      opI32Const 4; opLocalGet 1; opI32Const 4; [| 0x6Cuy |]; opI32Add
+                      opLocalGet 0; opI32Store 0
+                      opI32Const 0; opLocalGet 1; opI32Const 1; opI32Add; opI32Store 0
+                  ])
+                  codeBody [] (cat [ opI32Const 0; opI32Load 0 ])
+                  codeBody [] (cat [ opI32Const 4; opLocalGet 0; opI32Const 4; [| 0x6Cuy |]; opI32Add; opI32Load 0 ]) ]
+                []
+        let apiMod =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]; funcType [ i32t ] [] ]
+                [ impFunc "r" "new" 0; impFunc "r" "rep" 0; impFunc "r" "drop" 1 ]
+                [ 0; 0; 0; 0 ] 0 0
+                [ expFunc "make" 3; expFunc "consume" 4; expFunc "peek" 5; expFunc "peek_trap" 6 ]
+                [ // make(rep) -> own<R>
+                  codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  // consume(h) -> rep (reads rep, drops h)
+                  codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 0; opCall 1; opLocalSet 1
+                      opLocalGet 0; opCall 2
+                      opLocalGet 1
+                  ])
+                  // peek(h) -> rep
+                  codeBody [] (cat [ opLocalGet 0; opCall 1 ])
+                  // peek_trap(h) -> traps via div-by-zero
+                  codeBody [] (cat [ opLocalGet 0; opCall 1; opI32Const 0; opI32DivS ]) ]
+                []
+        buildComponent [
+            compCoreModSec dtorMod                                         // coreMod 0
+            compCoreModSec apiMod                                          // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]               // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "dtor"                        // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor_count"                  // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "dtor_val"                    // coreFunc 2
+            ]
+            compTypeSec [
+                compTypeResource i32t (Some 0)                             // type 0: R
+                [| 0x69uy; 0x00uy |]                                       // type 1: own<R>
+                [| 0x68uy; 0x00uy |]                                       // type 2: borrow<R>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "rep"; [| 0x79uy; 0x00uy; 0x01uy |] ] // type 3: (u32)->own<R>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x01uy; 0x00uy; 0x79uy |] ]   // type 4: (own<R>)->u32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x02uy; 0x00uy; 0x79uy |] ]   // type 5: (borrow<R>)->u32
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                     // coreFunc 3
+                compCanonResourceRep 0                                     // coreFunc 4
+                compCanonResourceDrop 0                                    // coreFunc 5
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("new", 0x00uy, 3)
+                    ("rep", 0x00uy, 4)
+                    ("drop", 0x00uy, 5)
+                ]
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 1 [ ("r", 1) ]                     // coreInst 2
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "make"                        // coreFunc 6
+                compAliasCoreExport 0x00uy 2 "consume"                     // coreFunc 7
+                compAliasCoreExport 0x00uy 2 "peek"                        // coreFunc 8
+                compAliasCoreExport 0x00uy 2 "peek_trap"                   // coreFunc 9
+            ]
+            compCanonSec [
+                compCanonLift 6 [] 3                                       // compFunc 0: make
+                compCanonLift 7 [] 4                                       // compFunc 1: consume
+                compCanonLift 8 [] 5                                       // compFunc 2: peek
+                compCanonLift 9 [] 5                                       // compFunc 3: peek-trap
+            ]
+            compExportSec [
+                compExport false "make" 0x01uy 0
+                compExport false "consume" 0x01uy 1
+                compExport false "peek" 0x01uy 2
+                compExport false "peek-trap" 0x01uy 3
+                compExportCoreFunc "dtor-count" 1
+                compExportCoreFunc "dtor-val" 2
+            ]
+        ]
+
+    let hOB = createHost emptyCapabilities
+    match instantiateComponent hOB compOwnBorrow 50000 1 with
+    | Err e -> check (sprintf "w5-ob-comp-inst (%A)" e) false
+    | Ok lc ->
+        let lcOwner = componentOwnerId lc
+        // 1. make returns own<R> transferred to Host (owner 0)
+        let hostH =
+            match callComponentExportTyped lc "make" [| CValS32 777 |] 10000 with
+            | Ok (Some (CValOwn hh)) -> hh
+            | _ -> -1
+        check "w5-ob-make-returns-own" (hostH > 0 && activeOwnedResourceCount hOB 0 = 1 && activeOwnedResourceCount hOB lcOwner = 0)
+        // 2. Host peeks via borrow<R> -> callee reads rep, borrow count returns to 0
+        check "w5-ob-peek-ok" (
+            callComponentExportTyped lc "peek" [| CValBorrow hostH |] 10000 = Ok (Some (CValS32 777))
+            && guestResourceBorrowCount hOB hostH = Ok 0)
+        // 3. Host calls peek-trap via borrow<R> -> traps, STILL decrements borrow count to 0!
+        check "w5-ob-peek-trap-releases-borrow" (
+            callComponentExportTyped lc "peek-trap" [| CValBorrow hostH |] 10000 = Err Inval
+            && guestResourceBorrowCount hOB hostH = Ok 0)
+        // 4. Host transfers own<R> back into component via consume -> source invalidated, dtor invoked!
+        check "w5-ob-consume-ok" (
+            callComponentExportTyped lc "consume" [| CValOwn hostH |] 10000 = Ok (Some (CValS32 777))
+            && activeGuestResourceCount hOB = 0
+            && (match callComponentExport lc "dtor-count" [||] 10000 with Ok r -> r.ReturnValue = 1L | _ -> false)
+            && (match callComponentExport lc "dtor-val" [| 0L |] 10000 with Ok r -> r.ReturnValue = 777L | _ -> false))
+        // 5. Re-using transferred host handle fails closed with Err BadF
+        check "w5-ob-stale-host-handle" (
+            callComponentExportTyped lc "consume" [| CValOwn hostH |] 10000 = Err BadF)
+        // 6. make -> drop directly from Host (owner 0) still runs component's original Wasm dtor via DtorOwnerId!
+        let hostH2 =
+            match callComponentExportTyped lc "make" [| CValS32 888 |] 10000 with
+            | Ok (Some (CValOwn hh)) -> hh
+            | _ -> -1
+        let rTypeGuessed =
+            let mutable found = 0
+            for rt = 1 to 16 do
+                if found = 0 && (match guestResourceRep hOB 0 rt hostH2 with Ok 888L -> true | _ -> false) then
+                    found <- rt
+            found
+        check "w5-ob-host-drop-runs-guest-dtor" (
+            rTypeGuessed > 0
+            && guestResourceDrop hOB 0 rTypeGuessed hostH2 = Ok ()
+            && (match callComponentExport lc "dtor-count" [||] 10000 with Ok r -> r.ReturnValue = 2L | _ -> false)
+            && (match callComponentExport lc "dtor-val" [| 1L |] 10000 with Ok r -> r.ReturnValue = 888L | _ -> false))
+
+    // --- C. Cross-Owner Nested Component TypedBridge (own<T> transfer + borrow<T> Busy + trap unwind) ---
+    let consumerChild =
+        let modB =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]; funcType [ i32t ] [] ]
+                [ impFunc "r" "rep" 0; impFunc "r" "drop" 1; impFunc "cb" "try_drop" 0 ]
+                [ 0; 0; 0; 0 ] 0 0
+                [ expFunc "take_own" 3; expFunc "read_borrow" 4; expFunc "borrow_try_drop" 5; expFunc "borrow_trap" 6 ]
+                [ // take_own(h) -> rep, drops h in owner B
+                  codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 0; opCall 0; opLocalSet 1
+                      opLocalGet 0; opCall 1
+                      opLocalGet 1
+                  ])
+                  // read_borrow(bh) -> rep
+                  codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  // borrow_try_drop(bh) -> calls cb.try_drop(bh) (tries dropping caller's handle while borrowed!)
+                  codeBody [] (cat [ opLocalGet 0; opCall 2 ])
+                  // borrow_trap(bh) -> div0 trap
+                  codeBody [] (cat [ opLocalGet 0; opCall 0; opI32Const 0; opI32DivS ]) ]
+                []
+        buildComponent [
+            compImportSec [
+                cat [ compName false "r"; [| 0x03uy; 0x01uy |] ] // type 0: imported resource R
+            ]
+            compTypeSec [
+                [| 0x69uy; 0x00uy |]                                       // type 1: own<R>
+                [| 0x68uy; 0x00uy |]                                       // type 2: borrow<R>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x01uy; 0x00uy; 0x79uy |] ] // type 3: (own<R>)->u32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x02uy; 0x00uy; 0x79uy |] ] // type 4: (borrow<R>)->u32
+            ]
+            compImportSec [
+                compImportFunc false "try-drop" 4                          // compFunc 0: (borrow<R>)->u32
+            ]
+            compCanonSec [
+                compCanonResourceRep 0                                     // coreFunc 0
+                compCanonResourceDrop 0                                    // coreFunc 1
+                compCanonLower 0 []                                        // coreFunc 2
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("rep", 0x00uy, 0); ("drop", 0x00uy, 1) ]
+                compCoreInstFromExports [ ("try_drop", 0x00uy, 2) ]
+            ]
+            compCoreModSec modB
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("r", 0); ("cb", 1) ] ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "take_own"                    // coreFunc 3
+                compAliasCoreExport 0x00uy 2 "read_borrow"                 // coreFunc 4
+                compAliasCoreExport 0x00uy 2 "borrow_try_drop"             // coreFunc 5
+                compAliasCoreExport 0x00uy 2 "borrow_trap"                 // coreFunc 6
+            ]
+            compCanonSec [
+                compCanonLift 3 [] 3                                       // compFunc 1: take-own
+                compCanonLift 4 [] 4                                       // compFunc 2: read-borrow
+                compCanonLift 5 [] 4                                       // compFunc 3: borrow-try-drop
+                compCanonLift 6 [] 4                                       // compFunc 4: borrow-trap
+            ]
+            compExportSec [
+                compExport false "take-own" 0x01uy 1
+                compExport false "read-borrow" 0x01uy 2
+                compExport false "borrow-try-drop" 0x01uy 3
+                compExport false "borrow-trap" 0x01uy 4
+            ]
+        ]
+
+    // Parent defines R + dtorMod + stub try-drop, instantiates consumerChild as B, calls B via TypedBridge
+    let dtorModP =
+        buildWasm
+            [ funcType [ i32t ] []; funcType [] [ i32t ]; funcType [ i32t ] [ i32t ] ]
+            []
+            [ 0; 1; 2; 0; 1 ] 1 1
+            [ expMem "memory" 0
+              expFunc "dtor" 0
+              expFunc "dtor_count" 1
+              expFunc "dtor_val" 2
+              expFunc "save_h" 3
+              expFunc "load_h" 4 ]
+            [ codeBody [ (1, i32t) ] (cat [
+                  opI32Const 0; opI32Load 0; opLocalSet 1
+                  opI32Const 4; opLocalGet 1; opI32Const 4; [| 0x6Cuy |]; opI32Add
+                  opLocalGet 0; opI32Store 0
+                  opI32Const 0; opLocalGet 1; opI32Const 1; opI32Add; opI32Store 0
+              ])
+              codeBody [] (cat [ opI32Const 0; opI32Load 0 ])
+              codeBody [] (cat [ opI32Const 4; opLocalGet 0; opI32Const 4; [| 0x6Cuy |]; opI32Add; opI32Load 0 ])
+              codeBody [] (cat [ opI32Const 256; opLocalGet 0; opI32Store 0 ])
+              codeBody [] (cat [ opI32Const 256; opI32Load 0 ]) ]
+            []
+    let dropSavedModP =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ]; funcType [] [ i32t ]; funcType [ i32t ] [] ]
+            [ impFunc "mem" "load_h" 1; impFunc "r" "drop" 2 ]
+            [ 0 ] 0 0
+            [ expFunc "try_drop" 2 ]
+            [ codeBody [] (cat [ opCall 0; opCall 1; opI32Const 0 ]) ]
+            []
+    let callerModP =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ]; funcType [ i32t ] [] ]
+            [ impFunc "r" "new" 0
+              impFunc "r" "rep" 0
+              impFunc "r" "drop" 1
+              impFunc "b" "take_own" 0
+              impFunc "b" "read_borrow" 0
+              impFunc "b" "borrow_trap" 0
+              impFunc "b" "borrow_try_drop" 0
+              impFunc "mem" "save_h" 1 ]
+            [ 0; 0; 0; 0; 0; 0 ] 0 0
+            [ expFunc "xfer_own" 8
+              expFunc "xfer_borrow_then_drop" 9
+              expFunc "xfer_borrow_trap_then_drop" 10
+              expFunc "make_raw" 11
+              expFunc "drop_raw" 12
+              expFunc "xfer_borrow_try_drop_busy" 13 ]
+            [ // xfer_own(rep): h = r.new(rep); return b.take_own(h)
+              codeBody [] (cat [ opLocalGet 0; opCall 0; opCall 3 ])
+              // xfer_borrow_then_drop(rep): h = r.new(rep); v = b.read_borrow(h); r.drop(h); return v
+              codeBody [ (2, i32t) ] (cat [
+                  opLocalGet 0; opCall 0; opLocalSet 1
+                  opLocalGet 1; opCall 4; opLocalSet 2
+                  opLocalGet 1; opCall 2
+                  opLocalGet 2
+              ])
+              // xfer_borrow_trap_then_drop(rep): h = r.new(rep); return b.borrow_trap(h) (should trap & release borrow)
+              codeBody [] (cat [ opLocalGet 0; opCall 0; opCall 5 ])
+              // make_raw(rep)
+              codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+              // drop_raw(h)
+              codeBody [] (cat [ opLocalGet 0; opCall 2; opI32Const 0 ])
+              // xfer_borrow_try_drop_busy(rep): h = r.new(rep); mem.save_h(h); return b.borrow_try_drop(h)
+              codeBody [ (1, i32t) ] (cat [
+                  opLocalGet 0; opCall 0; opLocalTee 1
+                  opCall 7
+                  opLocalGet 1; opCall 6
+              ]) ]
+            []
+
+    let crossComp =
+        buildComponent [
+            compCoreModSec dtorModP                                        // coreMod 0
+            compCoreModSec dropSavedModP                                   // coreMod 1
+            compCoreModSec callerModP                                      // coreMod 2
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]               // coreInst 0 (dtorModP)
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "dtor"                        // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor_count"                  // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "dtor_val"                    // coreFunc 2
+                compAliasCoreExport 0x00uy 0 "save_h"                      // coreFunc 3
+                compAliasCoreExport 0x00uy 0 "load_h"                      // coreFunc 4
+            ]
+            compTypeSec [
+                compTypeResource i32t (Some 0)                             // type 0: R
+                [| 0x69uy; 0x00uy |]                                       // type 1: own<R>
+                [| 0x68uy; 0x00uy |]                                       // type 2: borrow<R>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x01uy; 0x00uy; 0x79uy |] ] // type 3: (own<R>)->u32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x02uy; 0x00uy; 0x79uy |] ] // type 4: (borrow<R>)->u32
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                     // coreFunc 5
+                compCanonResourceRep 0                                     // coreFunc 6
+                compCanonResourceDrop 0                                    // coreFunc 7
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("load_h", 0x00uy, 4) ]          // coreInst 1 (mem load)
+                compCoreInstFromExports [ ("new", 0x00uy, 5); ("rep", 0x00uy, 6); ("drop", 0x00uy, 7) ] // coreInst 2 (r)
+                compCoreInstFromExports [ ("save_h", 0x00uy, 3) ]          // coreInst 3 (mem save)
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 1 [ ("mem", 1); ("r", 2) ]         // coreInst 4 (dropSavedModP)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 4 "try_drop"                    // coreFunc 8
+            ]
+            compCanonSec [
+                compCanonLift 8 [] 4                                       // compFunc 0: try-drop (calls r.drop(saved_h))
+            ]
+            (0x04uy, consumerChild)                                        // nestedComp 0
+            compInstSec [
+                compInstInstantiate 0 [ ("r", 0x03uy, None, 0); ("try-drop", 0x01uy, None, 0) ] // compInst 0: B
+            ]
+            compAliasSec [
+                compAliasExport 0x01uy 0 "take-own"                        // compFunc 1
+                compAliasExport 0x01uy 0 "read-borrow"                     // compFunc 2
+                compAliasExport 0x01uy 0 "borrow-trap"                     // compFunc 3
+                compAliasExport 0x01uy 0 "borrow-try-drop"                 // compFunc 4
+            ]
+            compCanonSec [
+                compCanonLower 1 []                                        // coreFunc 9: b.take_own
+                compCanonLower 2 []                                        // coreFunc 10: b.read_borrow
+                compCanonLower 3 []                                        // coreFunc 11: b.borrow_trap
+                compCanonLower 4 []                                        // coreFunc 12: b.borrow_try_drop
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("take_own", 0x00uy, 9)
+                    ("read_borrow", 0x00uy, 10)
+                    ("borrow_trap", 0x00uy, 11)
+                    ("borrow_try_drop", 0x00uy, 12) ]                      // coreInst 5 (b)
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 2 [ ("r", 2); ("b", 5); ("mem", 3) ] // coreInst 6 (callerModP)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 6 "xfer_own"                    // coreFunc 13
+                compAliasCoreExport 0x00uy 6 "xfer_borrow_then_drop"       // coreFunc 14
+                compAliasCoreExport 0x00uy 6 "xfer_borrow_trap_then_drop"  // coreFunc 15
+                compAliasCoreExport 0x00uy 6 "make_raw"                    // coreFunc 16
+                compAliasCoreExport 0x00uy 6 "drop_raw"                    // coreFunc 17
+                compAliasCoreExport 0x00uy 6 "xfer_borrow_try_drop_busy"   // coreFunc 18
+            ]
+            compExportSec [
+                compExport false "b" 0x05uy 0
+                compExportCoreFunc "xfer_own" 13
+                compExportCoreFunc "xfer_borrow_then_drop" 14
+                compExportCoreFunc "xfer_borrow_trap_then_drop" 15
+                compExportCoreFunc "make_raw" 16
+                compExportCoreFunc "drop_raw" 17
+                compExportCoreFunc "xfer_borrow_try_drop_busy" 18
+                compExportCoreFunc "dtor_count" 1
+                compExportCoreFunc "dtor_val" 2
+            ]
+        ]
+
+    let hCross = createHost emptyCapabilities
+    match instantiateComponent hCross crossComp 50000 1 with
+    | Err e -> check (sprintf "w5-cross-inst (%A)" e) false
+    | Ok lc ->
+        let oParent = componentOwnerId lc
+        let oChild = match componentInstanceOwnerId lc "b" with Ok o -> o | Err _ -> -1
+        check "w5-cross-distinct-owners" (oParent > 0 && oChild > oParent)
+        // 1. own<R> transferred parent -> child B -> dropped in B -> invokes parent's guest Wasm dtor!
+        check "w5-cross-own-xfer-and-drop" (
+            (match callComponentExport lc "xfer_own" [| 1234L |] 20000 with Ok r -> r.ReturnValue = 1234L | _ -> false)
+            && activeGuestResourceCount hCross = 0
+            && (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 1L | _ -> false)
+            && (match callComponentExport lc "dtor_val" [| 0L |] 10000 with Ok r -> r.ReturnValue = 1234L | _ -> false))
+        // 2. borrow<R> parent -> child B -> reads rep -> returns -> parent drops cleanly (dtor count = 2)!
+        check "w5-cross-borrow-then-drop" (
+            (match callComponentExport lc "xfer_borrow_then_drop" [| 5678L |] 20000 with Ok r -> r.ReturnValue = 5678L | _ -> false)
+            && activeGuestResourceCount hCross = 0
+            && (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 2L | _ -> false)
+            && (match callComponentExport lc "dtor_val" [| 1L |] 10000 with Ok r -> r.ReturnValue = 5678L | _ -> false))
+        // 3. borrow<R> parent -> child B -> child TRAPS -> trampoline unwinds borrow -> parent's handle LendCount is 0!
+        let preCount = activeGuestResourceCount hCross
+        check "w5-cross-borrow-trap-unwinds" (
+            (match callComponentExport lc "xfer_borrow_trap_then_drop" [| 9012L |] 20000 with Err Inval -> true | _ -> false)
+            && activeGuestResourceCount hCross = preCount + 1)
+        // Find the surviving handle in parent and verify LendCount = 0
+        let mutable leakedH = 0
+        for hTry = 1 to 64 do
+            if leakedH = 0 && guestResourceBorrowCount hCross hTry = Ok 0 then
+                leakedH <- hTry
+        check "w5-cross-borrow-trap-lendcount-0" (leakedH > 0)
+        // 4. Live drop-while-borrowed via nested callback MUST fail with Err Busy, unwind borrow count to 0!
+        let preBusyCount = activeGuestResourceCount hCross
+        check "w5-cross-borrow-drop-while-borrowed-busy" (
+            (match callComponentExport lc "xfer_borrow_try_drop_busy" [| 4444L |] 20000 with Err Busy -> true | _ -> false)
+            && activeGuestResourceCount hCross = preBusyCount + 1
+            && (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 2L | _ -> false))
+        // 5. Revoking borrower child releases lend count on parent handle cleanly
+        let pHandle = match callComponentExport lc "make_raw" [| 3333L |] 10000 with Ok r -> int r.ReturnValue | _ -> -1
+        let rTypeP =
+            let mutable found = 0
+            for rt = 1 to 16 do
+                if found = 0 && (match guestResourceRep hCross oParent rt pHandle with Ok 3333L -> true | _ -> false) then
+                    found <- rt
+            found
+        let crossBh = match guestResourceBorrowBegin hCross oParent oChild rTypeP pHandle with Ok x -> x | Err _ -> -1
+        check "w5-cross-borrow-busy-before-revoke" (
+            crossBh > 0
+            && guestResourceDrop hCross oParent rTypeP pHandle = Err Busy)
+        check "w5-cross-revoke-borrower" (revokeComponentInstance lc "b" = Ok ())
+        check "w5-cross-borrow-released-by-revoke" (
+            guestResourceBorrowCount hCross pHandle = Ok 0
+            && guestResourceDrop hCross oParent rTypeP pHandle = Ok ())
+
+// ============================================================================
+// 23. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -3055,6 +3686,8 @@ testCanonicalAbiWave3 ()
 testTypedCanonLiftLowerMarshaling ()
 testWave4ClocksAndRngGating ()
 testWave4CanonResources ()
+testWave5Floats ()
+testWave5OwnBorrow ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
