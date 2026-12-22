@@ -79,6 +79,7 @@ static jvm_class_t g_c_w11;
 static jvm_class_t g_c_w12;
 static jvm_class_t g_c_w13;
 static jvm_class_t g_c_w14;
+static jvm_class_t g_c_w15;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -221,7 +222,7 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         rbt_pal_exit(4);
     }
 
-    /* Load 29 classes into g_vm (JVM_MAX_CLASSES = 64, 35 slots headroom). */
+    /* Load 30 classes into g_vm (JVM_MAX_CLASSES = 64, 34 slots headroom). */
     if (load_cls(&g_c_base, g_class_Base, sizeof(g_class_Base)) != 0 ||
         load_cls(&g_c_derived, g_class_Derived, sizeof(g_class_Derived)) != 0 ||
         load_cls(&g_c_obj, g_class_ObjectTest, sizeof(g_class_ObjectTest)) != 0 ||
@@ -250,7 +251,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_w11, g_class_Wave11Test, sizeof(g_class_Wave11Test)) != 0 ||
         load_cls(&g_c_w12, g_class_Wave12Test, sizeof(g_class_Wave12Test)) != 0 ||
         load_cls(&g_c_w13, g_class_Wave13Test, sizeof(g_class_Wave13Test)) != 0 ||
-        load_cls(&g_c_w14, g_class_Wave14Test, sizeof(g_class_Wave14Test)) != 0) {
+        load_cls(&g_c_w14, g_class_Wave14Test, sizeof(g_class_Wave14Test)) != 0 ||
+        load_cls(&g_c_w15, g_class_Wave15Test, sizeof(g_class_Wave15Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -614,6 +616,21 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave14Test", "wave14ErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 16383) {
         exit_code = 35;
+        goto done;
+    }
+
+    /* Wave 15 String.lastIndexOf(String,I)/contains(CharSequence), StringBuilder.insert(IZ)/substring(I). */
+    if (jvm_vm_invoke_static(&g_vm, "Wave15Test", "stringLastIndexOfStrFromTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave15Test", "stringContainsTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave15Test", "sbInsertBoolTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave15Test", "sbSubstring1Test", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave15Test", "wave15ErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 8191) {
+        exit_code = 36;
         goto done;
     }
 
