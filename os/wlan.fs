@@ -204,7 +204,8 @@ let wlOnBeacon (state0: WlanState) (f: KPtr) (len: int) (band: int) (chan: int) 
             let ilen = len - 36
             wlBSet state0 i 16 band
             let ds = ieFind ies ilen 3
-            wlBSet state0 i 24 (if ds <> kptrNull && kRd8 ds 1<bytes> = 1 && band = wfBand2 then kRd8 ds 2<bytes> else chan)
+            let dsChan = if ds <> kptrNull && kRd8 ds 1<bytes> = 1 && band = wfBand2 then kRd8 ds 2<bytes> else 0
+            wlBSet state0 i 24 (if dsChan >= 1 && dsChan <= 14 then dsChan else chan)
             wlBSet state0 i 32 rssi
             wlBSet state0 i 48 (kRd16 f 32<bytes>)
             wlBSet state0 i 64 (kRd16 f 34<bytes>)
@@ -264,6 +265,7 @@ let wlUserState (state0: WlanState) =
     else wfStIdle
 
 // ---------------------------------------------------------------- requests to the driver
+let wlCmdOk (state0: WlanState) (h: int) = wfSend state0.Ports.Commands h = 1
 let wlCmd (state0: WlanState) (h: int) = wfSend state0.Ports.Commands h |> ignore
 
 let wlSendScan (state0: WlanState) (ssid: KPtr) (ssidLen: int) =
@@ -437,7 +439,8 @@ let wlStartJoin (state0: WlanState) (i: int) =
     putd (wfSx32 (wlB state0 i 32))
     putS (if state0.Sec = wfSecOpen then " open\n" elif state0.Sec = wfSecWpa2 then " wpa2\n" else " wpa3\n")
     let h = wfMsgAlloc wfkJoin 0
-    if h > 0 then
+    if h <= 0 then wlFailBss state0
+    else
         let c = wlNextCookie state0
         let mutable m = kStruct<WfJoin> (wfBody h)
         m.cookie <- c
@@ -448,9 +451,10 @@ let wlStartJoin (state0: WlanState) (i: int) =
         m.bssidLo <- state0.CurLo
         m.bssidHi <- state0.CurHi
         m.mfp <- (if state0.Mfp > 0 then 1 else 0)
-        state0.WaitCookie <- c
-        wlCmd state0 h
-    wlSetStep state0 wlSJoin 2000
+        if wlCmdOk state0 h then
+            state0.WaitCookie <- c
+            wlSetStep state0 wlSJoin 2000
+        else wlFailBss state0
 
 let wlConnectScan (state0: WlanState) =
     wlSetStep state0 wlSScan 25000
@@ -667,8 +671,17 @@ let wlLost (state0: WlanState) (why: int) =
     else wlEvent state0 wlEvDisconnected why wfStIdle
 
 let private wlOpenPort (state0: WlanState) =
-    state0.WaitCookie <- wlSendCookie state0 wfkPort 1
-    wlSetStep state0 wlSPort 2000
+    let h = wfMsgAlloc wfkPort 0
+    if h <= 0 then wlFailBss state0
+    else
+        let c = wlNextCookie state0
+        let mutable m = kStruct<WfCookie> (wfBody h)
+        m.cookie <- c
+        m.arg <- 1
+        if wlCmdOk state0 h then
+            state0.WaitCookie <- c
+            wlSetStep state0 wlSPort 2000
+        else wlFailBss state0
 
 let private wlFinishHandshake (state0: WlanState) =
     // Commands and data use different HW queues: key-install completions
@@ -776,7 +789,7 @@ let wlOnDone (state0: WlanState) (h: int) =
         if st <> 0 then wlFailBss state0
         else
             state0.KeysPending <- state0.KeysPending - 1
-            state0.KeysInstalled <- state0.KeysInstalled ||| m.arg
+            state0.KeysInstalled <- state0.KeysInstalled ||| (m.arg &&& (wfKeyPairwise ||| wfKeyGroup))
             wlFinishHandshake state0
     elif op = wfkSetKey && state0.State = wlSConnected && m.cookie > state0.WaitCookie then
         if st <> 0 then wlRekeyFail state0 false st
@@ -799,27 +812,31 @@ let wlOnAssocResp (state0: WlanState) (f: KPtr) (len: int) =
     if state0.State = wlSAssoc && len >= 30 then
         let st = kRd16 f 26<bytes>
         if st = 0 then
-            state0.Aid <- kRd16 f 28<bytes> &&& 0x3FFF
-            let h = wfMsgAlloc wfkAssoc 0
-            if h > 0 then
-                let c = wlNextCookie state0
-                let mutable m = kStruct<WfAssoc> (wfBody h)
-                m.cookie <- c
-                state0.WaitCookie <- c
-                m.assoc <- 1
-                m.aid <- state0.Aid
-                m.dtim <- wlB state0 state0.Cur 56
-                m.beaconInt <- wlB state0 state0.Cur 48
-                m.mfp <- (if state0.Mfp > 0 then 1 else 0)
-                wlCmd state0 h
-                // The AP can send M1 while firmware is still applying the association.
-                if state0.Sec = wfSecWpa2 then
-                    if wlSuppStart state0 then
-                        state0.SuppActive <- 1
-                        wlSetStep state0 wlSAssocDone 2000
+            let aid = kRd16 f 28<bytes> &&& 0x3FFF
+            if aid < 1 || aid > 2007 then wlFailBss state0
+            else
+                state0.Aid <- aid
+                let h = wfMsgAlloc wfkAssoc 0
+                if h > 0 then
+                    let c = wlNextCookie state0
+                    let mutable m = kStruct<WfAssoc> (wfBody h)
+                    m.cookie <- c
+                    m.assoc <- 1
+                    m.aid <- state0.Aid
+                    m.dtim <- wlB state0 state0.Cur 56
+                    m.beaconInt <- wlB state0 state0.Cur 48
+                    m.mfp <- (if state0.Mfp > 0 then 1 else 0)
+                    if wlCmdOk state0 h then
+                        state0.WaitCookie <- c
+                        // The AP can send M1 while firmware is still applying the association.
+                        if state0.Sec = wfSecWpa2 then
+                            if wlSuppStart state0 then
+                                state0.SuppActive <- 1
+                                wlSetStep state0 wlSAssocDone 2000
+                            else wlFailBss state0
+                        else wlSetStep state0 wlSAssocDone 2000
                     else wlFailBss state0
-                else wlSetStep state0 wlSAssocDone 2000
-            else wlFailBss state0
+                else wlFailBss state0
         elif st = 30 then wlSetStep state0 wlSAssoc 1100        // assoc comeback (PMF SA query)
         else wlFailBss state0
 
@@ -977,7 +994,8 @@ let wlOnSupp (state0: WlanState) (h: int) =
             let m = kStruct<WsKey> (wfBody h)
             let handshake = state0.State <> wlSConnected
             if wfFits h m.keyLen && m.keyLen = 16 then
-                if m.flags = wfKeyIgtk && m.cipher = wfCipherBipCmac && m.keyIdx >= 4 && m.keyIdx <= 5 && state0.Mfp > 0 then
+                let rscOk = m.rsc >= 0L && m.rsc <= 0xFFFFFFFFFFFFL
+                if m.flags = wfKeyIgtk && m.cipher = wfCipherBipCmac && m.keyIdx >= 4 && m.keyIdx <= 5 && state0.Mfp > 0 && rscOk then
                     let idx = m.keyIdx - 4
                     let p = kAdd state0.PmfBuf ((idx * 24) * 1<bytes>)
                     kCopy p (wfTailAddr h) 16<bytes>
@@ -985,7 +1003,7 @@ let wlOnSupp (state0: WlanState) (h: int) =
                     state0.IgtkMask <- state0.IgtkMask ||| (1 <<< idx)
                     state0.KeysInstalled <- state0.KeysInstalled ||| wfKeyIgtk
                     wlFinishHandshake state0
-                elif m.cipher = wfCipherCcmp &&
+                elif m.cipher = wfCipherCcmp && rscOk &&
                      ((m.flags = wfKeyGroup && m.keyIdx >= 0 && m.keyIdx <= 3) ||
                       (handshake && m.flags = wfKeyPairwise && m.keyIdx = 0)) then
                     let e = wfMsgAlloc wfkSetKey m.keyLen
@@ -1065,7 +1083,7 @@ let wlOnClient (state0: WlanState) (h: int) =
                 kCopy (kAdd state0.WantSsid 8<bytes>) (wfTailAddr h) (sl * 1<bytes>)
                 kWr64 state0.WantSsid 64<bytes> (int64 pl)
                 if pl > 0 then kCopy (kAdd state0.WantSsid 72<bytes>) (kAdd (wfTailAddr h) (sl * 1<bytes>)) (pl * 1<bytes>)
-                kZero (wfTailAddr h) ((sl + pl) * 1<bytes>)
+                kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
                 state0.Want <- 1
                 state0.Connects <- 0
                 state0.Tries <- 0

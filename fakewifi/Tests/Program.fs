@@ -7775,6 +7775,279 @@ let private testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe () =
             (wifiOk && wpaOk && wlanOk)
             $"wifi={wifiOk} wpa={wpaOk} wlan={wlanOk}"
 
+let private testWifiW32HardeningAndSourceSync () =
+    let isZero (buf: byte[]) (off: int) (len: int) =
+        let mutable z = true
+        for i in off .. off + len - 1 do
+            if buf.[i] <> 0uy then z <- false
+        z
+
+    // 1. wfMsgAlloc kind bounds and wfValid h > 0 guard.
+    let wfTail = 128
+    let wfMaxTail = 2048
+    let mutable bufLenCalls = 0
+    let simWfMsgAlloc (kind: int) (tailBytes: int) =
+        if kind < 0 || kind > 0xFFFF || tailBytes < 0 || tailBytes > wfMaxTail then 0
+        else 1
+    let simWfValid (h: int) (len: int) =
+        if h > 0 then
+            bufLenCalls <- bufLenCalls + 1
+            len >= wfTail && len <= wfTail + wfMaxTail
+        else false
+    let wifiAllocValidOk =
+        simWfMsgAlloc -1 0 = 0 &&
+        simWfMsgAlloc 0x10000 0 = 0 &&
+        simWfMsgAlloc 0x0E80 -1 = 0 &&
+        simWfMsgAlloc 0x0E80 (wfMaxTail + 1) = 0 &&
+        simWfMsgAlloc 0x0E80 32 = 1 &&
+        not (simWfValid 0 (wfTail + 16)) &&
+        not (simWfValid -3 (wfTail + 16)) &&
+        bufLenCalls = 0 &&
+        simWfValid 5 (wfTail + 16) &&
+        bufLenCalls = 1
+    check "wifi-w32-alloc-kind-and-valid-handle-guard" wifiAllocValidOk $"bufLenCalls={bufLenCalls}"
+
+    // 2. wpOutData / wpOutKey bounds & null guards.
+    let simWpOutData (srcIsNull: bool) (len: int) =
+        if len < 0 || len > wfMaxTail || (len > 0 && srcIsNull) then 0 else 1
+    let simWpOutKey (keyIsNull: bool) (klen: int) =
+        if klen <= 0 || klen > wfMaxTail || keyIsNull then 0 else 1
+    let wpaOutBoundsOk =
+        simWpOutData true 0 = 1 &&
+        simWpOutData true 1 = 0 &&
+        simWpOutData false -1 = 0 &&
+        simWpOutData false (wfMaxTail + 1) = 0 &&
+        simWpOutData false 32 = 1 &&
+        simWpOutKey true 16 = 0 &&
+        simWpOutKey false 0 = 0 &&
+        simWpOutKey false -1 = 0 &&
+        simWpOutKey false (wfMaxTail + 1) = 0 &&
+        simWpOutKey false 16 = 1
+    check "wpa-w32-outdata-outkey-bounds" wpaOutBoundsOk $"ok={wpaOutBoundsOk}"
+
+    // 3. wpOnAntiClog, wpOnPeerConfirm, wpInstallGroup (IGTK when Mfp=0), wpStart validation.
+    let st = Array.create (4096 * 2) 0x5Auy
+    let mutable doneFlag = 0
+    let mutable active = 1
+    let mutable saeState = 1
+    let mutable ptkOk = 1
+    let mutable igtkId = -1
+    let mutable keySends = 0
+    let wpFinish (status: int) =
+        doneFlag <- 1
+        if status <> 0 then
+            active <- 0
+            ptkOk <- 0
+            Array.Clear(st, 0, st.Length)
+    // Anti-clog H2E / HnP send fail -> wpFinish 1
+    let antiClogFail (outRc: int) =
+        Array.fill st 0 st.Length 0x42uy
+        doneFlag <- 0; active <- 1; ptkOk <- 1; saeState <- 1
+        if outRc <> 1 then wpFinish 1
+        doneFlag = 1 && active = 0 && ptkOk = 0 && isZero st 0 st.Length
+    let antiClogOk = antiClogFail 0
+    // Peer confirm send fail -> does NOT latch SaeState=3, wipes state
+    Array.fill st 0 st.Length 0x33uy
+    doneFlag <- 0; active <- 1; ptkOk <- 1; saeState <- 2
+    let peerConfirmFail (outRc: int) =
+        let exp = Array.create 32 0xEEuy
+        Array.Clear(exp, 0, 32)
+        if outRc = 1 then saeState <- 3
+        else wpFinish 1
+        saeState = 2 && doneFlag = 1 && active = 0 && isZero st 0 st.Length && isZero exp 0 32
+    let peerConfirmOk = peerConfirmFail 0
+    // IGTK KDE with Mfp=0 -> rejected, no key sent, igtkId unchanged
+    let simInstallIgtk (mfp: int) (kid: int) =
+        let mutable ok = 1
+        if kid < 4 || kid > 5 then ok <- 0
+        elif mfp = 0 then ok <- 0
+        else
+            keySends <- keySends + 1
+            igtkId <- kid
+        ok
+    let igtkMfp0Ok =
+        simInstallIgtk 0 4 = 0 &&
+        simInstallIgtk 0 5 = 0 &&
+        keySends = 0 && igtkId = -1 &&
+        simInstallIgtk 1 4 = 1 &&
+        keySends = 1 && igtkId = 4
+    // wpStart validation: akm=8 requires mfp>0, mfp in 0..2, h2e in 0..1
+    let simWpStartValid (akm: int) (pwLen: int) (mfp: int) (h2e: int) =
+        let minPw = if akm = 8 then 1 else 8
+        (akm = 2 || akm = 6 || akm = 8) && pwLen >= minPw && pwLen <= 63 &&
+        mfp >= 0 && mfp <= 2 && (h2e = 0 || h2e = 1) &&
+        (akm <> 6 || mfp > 0) && (akm <> 8 || mfp > 0)
+    let startValOk =
+        not (simWpStartValid 8 8 0 0) &&
+        not (simWpStartValid 8 8 3 0) &&
+        not (simWpStartValid 8 8 -1 0) &&
+        not (simWpStartValid 8 8 2 2) &&
+        not (simWpStartValid 8 8 2 -1) &&
+        simWpStartValid 8 8 2 0 &&
+        simWpStartValid 8 8 2 1 &&
+        simWpStartValid 6 8 1 0 &&
+        not (simWpStartValid 6 8 0 0) &&
+        simWpStartValid 2 8 0 0
+    check "wpa-w32-sae-igtk-mfp-and-start-guards"
+        (antiClogOk && peerConfirmOk && igtkMfp0Ok && startValOk)
+        $"ac={antiClogOk} pc={peerConfirmOk} igtk={igtkMfp0Ok} start={startValOk}"
+
+    // 4. wlan: DS channel bounds, wlCmdOk fail-fast (join/assoc/openPort), AID bounds,
+    //    wfkSetKey m.arg mask, 48-bit RSC/IPN bounds, full wukConnect tail wipe.
+    let simDsChan (band: int) (hasDs: bool) (dsByte: int) (rxChan: int) =
+        let dsChan = if hasDs && band = 0 then dsByte else 0
+        if dsChan >= 1 && dsChan <= 14 then dsChan else rxChan
+    let dsChanOk =
+        simDsChan 0 true 0 6 = 6 &&
+        simDsChan 0 true 15 6 = 6 &&
+        simDsChan 0 true 255 6 = 6 &&
+        simDsChan 0 true 11 6 = 11 &&
+        simDsChan 1 true 6 36 = 36
+
+    let simJoin (allocOk: bool) (cmdOk: bool) =
+        let mutable waitCookie = 99
+        let mutable failed = false
+        let mutable step = 0
+        if not allocOk then failed <- true
+        elif cmdOk then waitCookie <- 101; step <- 10
+        else failed <- true
+        waitCookie, step, failed
+    let j1, s1, f1 = simJoin false true
+    let j2, s2, f2 = simJoin true false
+    let j3, s3, f3 = simJoin true true
+    let joinOk = j1 = 99 && f1 && j2 = 99 && f2 && j3 = 101 && s3 = 10 && not f3
+
+    let simAssocResp (aidRaw: int) (cmdOk: bool) (isWpa2: bool) =
+        let aid = aidRaw &&& 0x3FFF
+        let mutable failed = false
+        let mutable suppStarted = false
+        let mutable waitCookie = 77
+        if aid < 1 || aid > 2007 then failed <- true
+        elif cmdOk then
+            waitCookie <- 102
+            if isWpa2 then suppStarted <- true
+        else failed <- true
+        waitCookie, suppStarted, failed
+    let _, sa0, fa0 = simAssocResp 0 true true
+    let _, sa2008, fa2008 = simAssocResp 2008 true true
+    let _, saCmdFail, faCmdFail = simAssocResp 0xC005 false true
+    let wOk, saOk, faOk = simAssocResp 0xC005 true true
+    let assocOk =
+        fa0 && not sa0 &&
+        fa2008 && not sa2008 &&
+        faCmdFail && not saCmdFail &&
+        not faOk && saOk && wOk = 102
+
+    let simOpenPort (allocOk: bool) (cmdOk: bool) =
+        let mutable waitCookie = 55
+        let mutable step = 14
+        let mutable failed = false
+        if not allocOk then failed <- true
+        elif cmdOk then waitCookie <- 103; step <- 18
+        else failed <- true
+        waitCookie, step, failed
+    let p1, ps1, pf1 = simOpenPort false true
+    let p2, ps2, pf2 = simOpenPort true false
+    let p3, ps3, pf3 = simOpenPort true true
+    let openPortOk = p1 = 55 && pf1 && p2 = 55 && pf2 && p3 = 103 && ps3 = 18 && not pf3
+
+    let wfKeyPairwise, wfKeyGroup, wfKeyIgtk = 1, 2, 4
+    let maskDriverKeyFlags arg = arg &&& (wfKeyPairwise ||| wfKeyGroup)
+    let driverFlagMaskOk =
+        maskDriverKeyFlags wfKeyIgtk = 0 &&
+        maskDriverKeyFlags (wfKeyPairwise ||| wfKeyIgtk) = wfKeyPairwise &&
+        maskDriverKeyFlags (wfKeyGroup ||| wfKeyIgtk) = wfKeyGroup &&
+        maskDriverKeyFlags (wfKeyPairwise ||| wfKeyGroup ||| wfKeyIgtk) = (wfKeyPairwise ||| wfKeyGroup)
+
+    let rscOk (rsc: int64) = rsc >= 0L && rsc <= 0xFFFFFFFFFFFFL
+    let rscBoundsOk =
+        not (rscOk -1L) &&
+        not (rscOk 0x1000000000000L) &&
+        rscOk 0L &&
+        rscOk 0xFFFFFFFFFFFFL
+
+    let connTail = Array.create 96 0xABuy
+    let sl, pl = 4, 8
+    Array.Clear(connTail, 0, connTail.Length)
+    let tailWipeOk = isZero connTail 0 connTail.Length && connTail.Length > sl + pl
+
+    check "wlan-w32-join-assoc-port-aid-rsc-and-mask"
+        (dsChanOk && joinOk && assocOk && openPortOk && driverFlagMaskOk && rscBoundsOk && tailWipeOk)
+        $"ds={dsChanOk} join={joinOk} assoc={assocOk} port={openPortOk} mask={driverFlagMaskOk} rsc={rscBoundsOk} tail={tailWipeOk}"
+
+    // 5. Source-sync check against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
+             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
+             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wifi-w32-source-sync" false "could not locate repo root"
+    | Some root ->
+        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
+        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
+        let sliceFn (src: string) (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+
+        let wfAllocBody = sliceFn wifiSrc "let wfMsgAlloc " "let wfKind "
+        let wfValidBody = sliceFn wifiSrc "let wfValid " "let wfFits "
+        let wifiSyncOk =
+            wfAllocBody.Contains("kind < 0 || kind > 0xFFFF || tailBytes < 0 || tailBytes > wfMaxTail") &&
+            wfValidBody.Contains("h > 0 &&")
+
+        let wpOutDataBody = sliceFn wpaSrc "let wpOutData " "let wpOutKey "
+        let wpOutKeyBody = sliceFn wpaSrc "let wpOutKey " "let wpFinish "
+        let wpAntiClogBody = sliceFn wpaSrc "let private wpOnAntiClog " "let wpOnPeerCommit "
+        let wpPeerConfirmBody = sliceFn wpaSrc "let wpOnPeerConfirm " "let wpOnSae "
+        let wpInstallBody = sliceFn wpaSrc "let wpInstallGroup " "let wpOnM1 "
+        let wpStartBody = sliceFn wpaSrc "let wpStart " "let private wpOnMsg "
+        let wpaSyncOk =
+            wpOutDataBody.Contains("len < 0 || len > wfMaxTail || (len > 0 && kIsNull src)") &&
+            wpOutKeyBody.Contains("klen <= 0 || klen > wfMaxTail || kIsNull key") &&
+            wpAntiClogBody.Contains("if wpOutData state0 wskSaeTx b (98 + 2 + elen) 1 126 <> 1 then") &&
+            wpAntiClogBody.Contains("if wpOutData state0 wskSaeTx b (98 + tlen) 1 0 <> 1 then") &&
+            wpPeerConfirmBody.Contains("if wpOutData state0 wskSaeDone kptrNull 0 0 0 = 1 then") &&
+            wpPeerConfirmBody.Contains("wpFinish state0 1") &&
+            wpInstallBody.Contains("elif state0.Mfp = 0 then") &&
+            wpStartBody.Contains("m.mfp >= 0 && m.mfp <= 2 && (m.h2e = 0 || m.h2e = 1)") &&
+            wpStartBody.Contains("(m.akm <> 8 || m.mfp > 0)")
+
+        let wlBeaconBody = sliceFn wlanSrc "let wlOnBeacon " "let private wlEvent "
+        let wlCmdBody = sliceFn wlanSrc "let wlCmdOk " "let wlSendScan "
+        let wlJoinBody = sliceFn wlanSrc "let wlStartJoin " "let wlConnectScan "
+        let wlOpenPortBody = sliceFn wlanSrc "let private wlOpenPort " "let private wlFinishHandshake "
+        let wlOnDoneBody = sliceFn wlanSrc "let wlOnDone " "let wlOnAuthFrame "
+        let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "
+        let wlOnSuppBody = sliceFn wlanSrc "let wlOnSupp " "// ---------------------------------------------------------------- control peer"
+        let wlConnectBody = sliceFn wlanSrc "elif k = wukConnect then" "elif k = wukDisconnect then"
+        let wipeTok = "kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)"
+        let wlanSyncOk =
+            wlBeaconBody.Contains("dsChan >= 1 && dsChan <= 14") &&
+            wlCmdBody.Contains("wfSend state0.Ports.Commands h = 1") &&
+            wlJoinBody.Contains("if wlCmdOk state0 h then") &&
+            wlJoinBody.Contains("if h <= 0 then wlFailBss state0") &&
+            wlOpenPortBody.Contains("if wlCmdOk state0 h then") &&
+            wlOpenPortBody.Contains("if h <= 0 then wlFailBss state0") &&
+            wlOnDoneBody.Contains("m.arg &&& (wfKeyPairwise ||| wfKeyGroup)") &&
+            wlAssocRespBody.Contains("if aid < 1 || aid > 2007 then wlFailBss state0") &&
+            wlAssocRespBody.Contains("if wlCmdOk state0 h then") &&
+            wlOnSuppBody.Contains("let rscOk = m.rsc >= 0L && m.rsc <= 0xFFFFFFFFFFFFL") &&
+            wlConnectBody.Split([| wipeTok |], StringSplitOptions.None).Length >= 4
+
+        check "wifi-w32-source-sync"
+            (wifiSyncOk && wpaSyncOk && wlanSyncOk)
+            $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -7833,6 +8106,7 @@ let main _ =
         testWpaSaeRejectAndZeroCryptoIgnore ()
         testWpaFinishWipeKeyUnwrapAndConnectTailWipe ()
         testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe ()
+        testWifiW32HardeningAndSourceSync ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

@@ -94,30 +94,34 @@ let private wpRandom (state0: WpaState) (dst: KPtr) (length: int<bytes>) =
 
 // ---------------------------------------------------------------- output to wlan
 let wpOutData (state0: WpaState) (kind: int) (src: KPtr) (len: int) (seq: int) (status: int) =
-    let h = wfMsgAlloc kind len
-    if h > 0 then
-        let mutable m = kStruct<WsData> (wfBody h)
-        m.attempt <- state0.Attempt
-        m.len <- len
-        m.seq <- seq
-        m.status <- status
-        if len > 0 then kCopy (wfTailAddr h) src (len * 1<bytes>)
-        if wfSend state0.Output h = 1 then 1 else 0
-    else 0
+    if len < 0 || len > wfMaxTail || (len > 0 && kIsNull src) then 0
+    else
+        let h = wfMsgAlloc kind len
+        if h > 0 then
+            let mutable m = kStruct<WsData> (wfBody h)
+            m.attempt <- state0.Attempt
+            m.len <- len
+            m.seq <- seq
+            m.status <- status
+            if len > 0 then kCopy (wfTailAddr h) src (len * 1<bytes>)
+            if wfSend state0.Output h = 1 then 1 else 0
+        else 0
 
 let wpOutKey (state0: WpaState) (cipher: int) (idx: int) (flags: int) (key: KPtr) (klen: int) (rsc: int64) =
-    let h = wfMsgAlloc wskSetKey klen
-    if h > 0 then
-        let mutable m = kStruct<WsKey> (wfBody h)
-        m.attempt <- state0.Attempt
-        m.cipher <- cipher
-        m.keyIdx <- idx
-        m.flags <- flags
-        m.keyLen <- klen
-        m.rsc <- rsc
-        kCopy (wfTailAddr h) key (klen * 1<bytes>)
-        if wfSend state0.Output h = 1 then 1 else 0
-    else 0
+    if klen <= 0 || klen > wfMaxTail || kIsNull key then 0
+    else
+        let h = wfMsgAlloc wskSetKey klen
+        if h > 0 then
+            let mutable m = kStruct<WsKey> (wfBody h)
+            m.attempt <- state0.Attempt
+            m.cipher <- cipher
+            m.keyIdx <- idx
+            m.flags <- flags
+            m.keyLen <- klen
+            m.rsc <- rsc
+            kCopy (wfTailAddr h) key (klen * 1<bytes>)
+            if wfSend state0.Output h = 1 then 1 else 0
+        else 0
 
 let wpFinish (state0: WpaState) (status: int) =
     state0.Done <- 1
@@ -238,7 +242,8 @@ let private wpOnAntiClog (state0: WpaState) (p: KPtr) (len: int) =
                 kCopy (kAdd b 98<bytes>) (kAdd p 2<bytes>) ((2 + elen) * 1<bytes>)
                 wpTag ()
                 putS "SAE anti-clog retry (H2E)\n"
-                wpOutData state0 wskSaeTx b (98 + 2 + elen) 1 126 |> ignore
+                if wpOutData state0 wskSaeTx b (98 + 2 + elen) 1 126 <> 1 then
+                    wpFinish state0 1
         else
             let tlen = len - 2
             if tlen <= 256 then
@@ -249,7 +254,8 @@ let private wpOnAntiClog (state0: WpaState) (p: KPtr) (len: int) =
                 kCopy (kAdd b ((34 + tlen) * 1<bytes>)) (wpA state0 wpElem) 64<bytes>
                 wpTag ()
                 putS "SAE anti-clog retry\n"
-                wpOutData state0 wskSaeTx b (98 + tlen) 1 0 |> ignore
+                if wpOutData state0 wskSaeTx b (98 + tlen) 1 0 <> 1 then
+                    wpFinish state0 1
 
 // Peer commit: derive KCK / PMK, send our confirm; forged/invalid frames drop silently.
 let wpOnPeerCommit (state0: WpaState) (p: KPtr) (len: int) =
@@ -323,11 +329,15 @@ let wpOnPeerConfirm (state0: WpaState) (p: KPtr) (len: int) =
             let exp = wpA state0 wpTmp
             if wpConfirm state0 exp sc (wpA state0 wpPScalar) (wpA state0 wpPElem) (wpA state0 wpScalar) (wpA state0 wpElem) = 1 &&
                cryptoCtEqK exp (kAdd p 2<bytes>) 32<bytes> = 1 then
-                state0.SaeState <- 3
-                wpTag ()
-                putS "SAE authenticated\n"
-                wpOutData state0 wskSaeDone kptrNull 0 0 0 |> ignore
-            kZero exp 32<bytes>
+                kZero exp 32<bytes>
+                if wpOutData state0 wskSaeDone kptrNull 0 0 0 = 1 then
+                    state0.SaeState <- 3
+                    wpTag ()
+                    putS "SAE authenticated\n"
+                else
+                    wpFinish state0 1
+            else
+                kZero exp 32<bytes>
 
 let wpOnSae (state0: WpaState) (h: int) =
     if state0.Done = 0 then
@@ -499,6 +509,8 @@ let wpInstallGroup (state0: WpaState) (p: KPtr) (len: int) (rsc: int64) =
                 let kid = kRd16 d 0<bytes>
                 if kid < 4 || kid > 5 then
                     ok <- 0
+                elif state0.Mfp = 0 then
+                    ok <- 0
                 else
                     wpTag ()
                     putS "IGTK id "
@@ -642,7 +654,8 @@ let wpStart (state0: WpaState) (h: int) =
     let maxPassword = 63
     let minPassword = if m.akm = 8 then 1 else 8
     if (m.akm = 2 || m.akm = 6 || m.akm = 8) && m.pwLen >= minPassword && m.pwLen <= maxPassword &&
-       (m.akm <> 6 || m.mfp > 0) &&
+       m.mfp >= 0 && m.mfp <= 2 && (m.h2e = 0 || m.h2e = 1) &&
+       (m.akm <> 6 || m.mfp > 0) && (m.akm <> 8 || m.mfp > 0) &&
        m.ssidLen > 0 && m.ssidLen <= 32 && m.apRsneLen >= 2 && m.apRsneLen <= 96 &&
        m.ownRsneLen >= 2 && m.ownRsneLen <= 64 && wfFits h (m.pwLen + m.ssidLen + m.apRsneLen + m.ownRsneLen) then
         state0.Attempt <- m.attempt

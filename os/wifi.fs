@@ -275,7 +275,7 @@ type WuMsg = {
 
 // ---------------------------------------------------------------- buf helpers
 let wfMsgAlloc (kind: int) (tailBytes: int) =
-    let h = if tailBytes < 0 || tailBytes > wfMaxTail then 0 else bufAlloc (wfTail + tailBytes)
+    let h = if kind < 0 || kind > 0xFFFF || tailBytes < 0 || tailBytes > wfMaxTail then 0 else bufAlloc (wfTail + tailBytes)
     if h > 0 then
         let a = bufAddrPtr h
         kZero a (wfTail * 1<bytes>)
@@ -286,6 +286,7 @@ let wfKind (h: int) = int (kRd64 (bufAddrPtr h) 0<bytes>) &&& 0xFFFF
 let wfBody (h: int) : KPtr = kAdd (bufAddrPtr h) 8<bytes>
 let wfTailAddr (h: int) : KPtr = kAdd (bufAddrPtr h) (wfTail * 1<bytes>)
 let wfValid (h: int) =
+    h > 0 &&
     let len = bufLen h
     len >= wfTail && len <= wfTail + wfMaxTail && bufIsContig h = 1 &&
     ((kRd64 (bufAddrPtr h) 0<bytes> >>> 16) &&& 0xFFFFL) = int64 len
