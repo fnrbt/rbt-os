@@ -2116,6 +2116,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI] <- uint32 (q.Wptr >>> 32)
         q.LastPolledWptr <- 0UL
         q.PollForce <- false
+        q.AtomicReturn <- 0UL
         q.IbStack <- []
         q.Blocked <- false
         q.Faulted <- false
@@ -3036,6 +3037,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     member _.HqdFaulted(me: int, pipe: int, queue: int) =
         let mutable q = Unchecked.defaultof<Navi22HqdQueue>
         hqdQueues.TryGetValue(hqdKey me pipe queue, &q) && q.Faulted
+    member _.HqdAtomicReturn(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        if hqdQueues.TryGetValue(hqdKey me pipe queue, &q) then q.AtomicReturn else 0UL
     member _.HqdDoorbell(me: int, pipe: int, queue: int) =
         let mutable q = Unchecked.defaultof<Navi22HqdQueue>
         if hqdQueues.TryGetValue(hqdKey me pipe queue, &q) then hqdDoorbell q else -1

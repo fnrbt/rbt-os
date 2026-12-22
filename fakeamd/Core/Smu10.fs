@@ -147,7 +147,7 @@ type Smu10(ctx: Ctx, gmc: Gmc9) =
 
     override _.Reset() =
         dramAddr <- 0UL; gfxOff <- false; sdmaOn <- false; vcnOn <- false
-        hardMinGfx <- gfxMinMhz; softMaxGfx <- gfxMaxMhz; watermarks <- null
+        hardMinGfx <- gfxMinMhz; softMaxGfx <- gfxMaxMhz; messages <- 0; unknown <- 0; watermarks <- null
         r.Plain(Mp.MP1_SMN_C2PMSG_82, 0u)
         r.Plain(Mp.MP1_SMN_C2PMSG_90, Ppsmc.Result_OK)     // idle: last response OK
         r.Plain(Mp.MP1_SMN_C2PMSG_66, 0u)

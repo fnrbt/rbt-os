@@ -469,6 +469,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 match fetchRing () with
                 | None ->
                     faulted <- true
+                    retrying <- false
                     Idle
                 | Some [||] ->
                     retrying <- false
