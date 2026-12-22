@@ -259,7 +259,9 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
     override _.Reset() =
         loaded.Clear(); sessions.Clear(); taShared.Clear()
         nextSession <- 1u
-        ringActive <- false; rptr <- 0u; tmrMc <- 0UL; tmrSize <- 0UL; tmrNext <- 0UL
+        ringBase <- 0UL; ringSize <- 0u; ringActive <- false; rptr <- 0u
+        tmrMc <- 0UL; tmrSize <- 0UL; tmrNext <- 0UL
+        commands <- 0; failures <- 0
         for a in [ Mp.MP0_SMN_C2PMSG_69; Mp.MP0_SMN_C2PMSG_70; Mp.MP0_SMN_C2PMSG_71; Mp.MP0_SMN_C2PMSG_81 ] do
             r.Plain(a, 0u)
         // sOS sign of life (non-zero when the secure OS runs)

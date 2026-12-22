@@ -1359,36 +1359,40 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         let o2 = o1 + yOff
                         if not (addOk o2 zOff) then None
                         else Some (o2 + zOff, pitch, slice)
+        let rangeOk (origin: uint64) (pitch: uint64) (slice: uint64) (depth: int) (height: int) (rowSpan: uint64) =
+            let maxLayer = uint64 (depth - 1)
+            let maxRow = uint64 (height - 1)
+            if (slice > 0UL && maxLayer > UInt64.MaxValue / slice) ||
+               (pitch > 0UL && maxRow > UInt64.MaxValue / pitch) then false
+            else
+                let layerSpan = maxLayer * slice
+                let rowStepSpan = maxRow * pitch
+                if not (addOk origin layerSpan) then false
+                else
+                    let o1 = origin + layerSpan
+                    if not (addOk o1 rowStepSpan) then false
+                    else addOk (o1 + rowStepSpan) rowSpan
         match surface 1, surface 6 with
         | Some (src, srcPitch, srcSlice), Some (dst, dstPitch, dstSlice) ->
             let rowBytes = int ((x (dw 11) + 1UL) <<< shift)
+            let rowSpan = if rowBytes > 0 then uint64 (rowBytes - 1) else 0UL
             let height = int (y (dw 11) + 1UL)
             let depth = int (z (dw 12) + 1UL)
-            let mutable layer = 0
-            let mutable ok = true
-            while ok && layer < depth do
-                let layerU = uint64 layer
-                if (srcSlice > 0UL && layerU > UInt64.MaxValue / srcSlice) ||
-                   (dstSlice > 0UL && layerU > UInt64.MaxValue / dstSlice) ||
-                   not (addOk src (layerU * srcSlice)) ||
-                   not (addOk dst (layerU * dstSlice)) then
-                    ok <- false
-                else
-                    let srcBase = src + layerU * srcSlice
-                    let dstBase = dst + layerU * dstSlice
+            if not (rangeOk src srcPitch srcSlice depth height rowSpan) ||
+               not (rangeOk dst dstPitch dstSlice depth height rowSpan) then
+                None
+            else
+                let mutable layer = 0
+                let mutable ok = true
+                while ok && layer < depth do
+                    let srcBase = src + uint64 layer * srcSlice
+                    let dstBase = dst + uint64 layer * dstSlice
                     let mutable row = 0
                     while ok && row < height do
-                        let rowU = uint64 row
-                        if (srcPitch > 0UL && rowU > UInt64.MaxValue / srcPitch) ||
-                           (dstPitch > 0UL && rowU > UInt64.MaxValue / dstPitch) ||
-                           not (addOk srcBase (rowU * srcPitch)) ||
-                           not (addOk dstBase (rowU * dstPitch)) then
-                            ok <- false
-                        else
-                            ok <- copySdmaBytes vmid (srcBase + rowU * srcPitch) (dstBase + rowU * dstPitch) rowBytes false 0UL
+                        ok <- copySdmaBytes vmid (srcBase + uint64 row * srcPitch) (dstBase + uint64 row * dstPitch) rowBytes false 0UL
                         row <- row + 1
-                layer <- layer + 1
-            Some ok
+                    layer <- layer + 1
+                Some ok
         | _ -> None
     let sdmaReg inst rel = gcReg (rel + inst * Navi22Regs.SDMA_INSTANCE_STRIDE)
     let sdmaRbSize inst =
