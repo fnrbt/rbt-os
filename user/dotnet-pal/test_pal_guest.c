@@ -414,12 +414,99 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     if (reuse_rid2 < 0 || reuse_va2 != reuse_va1) {
         rbt_pal_exit(61);
     }
+    /* Stale rid from the freed allocation must stay rejected even after VA reuse. */
+    if (rbt_pal_write_dual_code(reuse_rid1, 0ULL, patch, sizeof(patch)) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES) {
+        rbt_pal_exit(78);
+    }
     if (rbt_pal_free_pages((void *)(uintptr_t)reuse_va2, 1U) != 0) {
         rbt_pal_exit(62);
     }
 
+    /* W3: multi-page DualCodeWx coalesce, cross-page write, split, and independent sealing. */
+    uint64_t mp_a_va = 0, mp_b_va = 0, mp_c_va = 0;
+    int64_t mp_a_rid = rbt_pal_alloc_dual_code(0ULL, 1U, &mp_a_va);
+    int64_t mp_b_rid = rbt_pal_alloc_dual_code(0ULL, 2U, &mp_b_va);
+    int64_t mp_c_rid = rbt_pal_alloc_dual_code(0ULL, 1U, &mp_c_va);
+    if (mp_a_rid < 0 || mp_b_rid < 0 || mp_c_rid < 0 ||
+        mp_a_va != reuse_va1 ||
+        mp_b_va != mp_a_va + PAL_PAGE_SIZE ||
+        mp_c_va != mp_b_va + 2ULL * PAL_PAGE_SIZE) {
+        rbt_pal_exit(79);
+    }
+    if (rbt_pal_free_pages((void *)(uintptr_t)mp_a_va, 1U) != 0 ||
+        rbt_pal_free_pages((void *)(uintptr_t)mp_b_va, 2U) != 0) {
+        rbt_pal_exit(80);
+    }
+    /* Coalesce freed [mp_a (1) + mp_b (2)] into one 3-page DualCodeWx region. */
+    uint64_t mp_coal_va = 0;
+    int64_t mp_coal_rid = rbt_pal_alloc_dual_code(0ULL, 3U, &mp_coal_va);
+    if (mp_coal_rid < 0 || mp_coal_va != mp_a_va) {
+        rbt_pal_exit(81);
+    }
+    /* Cross-page write spanning page 0 -> page 1 inside the coalesced region. */
+    static const uint8_t cross_page_code[6] = { 0x90U, 0x90U, 0x90U, 0x90U, 0x90U, 0xC3U };
+    if (rbt_pal_write_dual_code(mp_coal_rid, PAL_PAGE_SIZE - 2ULL, cross_page_code, sizeof(cross_page_code)) != 0) {
+        rbt_pal_exit(82);
+    }
+    /* Out-of-bounds write past the 3-page logical region must fail with RBT_EINVAL. */
+    if (rbt_pal_write_dual_code(mp_coal_rid, 3ULL * PAL_PAGE_SIZE - 1ULL, cross_page_code, 2U) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_exit(83);
+    }
+    /* Stale pre-coalesce rids must remain rejected. */
+    if (rbt_pal_write_dual_code(mp_a_rid, 0ULL, patch, sizeof(patch)) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES ||
+        rbt_pal_write_dual_code(mp_b_rid, 0ULL, patch, sizeof(patch)) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES) {
+        rbt_pal_exit(84);
+    }
+    if (rbt_pal_free_pages((void *)(uintptr_t)mp_coal_va, 3U) != 0) {
+        rbt_pal_exit(85);
+    }
+    /* Split recycled 3-page run into 1-page (to seal RX) + 2-page (remains unsealed RW-alias). */
+    uint64_t mp_split_rx_va = 0, mp_split_tail_va = 0;
+    int64_t mp_split_rx_rid = rbt_pal_alloc_dual_code(0ULL, 1U, &mp_split_rx_va);
+    int64_t mp_split_tail_rid = rbt_pal_alloc_dual_code(0ULL, 2U, &mp_split_tail_va);
+    if (mp_split_rx_rid < 0 || mp_split_tail_rid < 0 ||
+        mp_split_rx_va != mp_a_va ||
+        mp_split_tail_va != mp_a_va + PAL_PAGE_SIZE) {
+        rbt_pal_exit(86);
+    }
+    /* x86-64 SysV ABI: mov eax, edi; add eax, 7; ret */
+    static const uint8_t jit_add7[] = { 0x89U, 0xF8U, 0x83U, 0xC0U, 0x07U, 0xC3U };
+    if (rbt_pal_write_dual_code(mp_split_rx_rid, 0ULL, jit_add7, sizeof(jit_add7)) != 0 ||
+        rbt_pal_seal_code_rx(mp_split_rx_rid) != 0) {
+        rbt_pal_exit(87);
+    }
+    jit_add41_fn_t jit_fn2 = (jit_add41_fn_t)(uintptr_t)mp_split_rx_va;
+    if (jit_fn2(35) != 42 || jit_fn(1) != 42) {
+        rbt_pal_exit(88);
+    }
+    /* Sibling unsealed split region must stay writable while sealed page rejects write/free. */
+    if (rbt_pal_write_dual_code(mp_split_tail_rid, 0ULL, jit_code, sizeof(jit_code)) != 0 ||
+        rbt_pal_write_dual_code(mp_split_rx_rid, 0ULL, patch, sizeof(patch)) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES ||
+        rbt_pal_free_pages((void *)(uintptr_t)mp_split_rx_va, 1U) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES) {
+        rbt_pal_exit(89);
+    }
+    /* Free sibling unsealed tail + mp_c and verify they coalesce without touching sealed pages. */
+    if (rbt_pal_free_pages((void *)(uintptr_t)mp_split_tail_va, 2U) != 0 ||
+        rbt_pal_free_pages((void *)(uintptr_t)mp_c_va, 1U) != 0) {
+        rbt_pal_exit(90);
+    }
+    uint64_t mp_recoal_va = 0;
+    int64_t mp_recoal_rid = rbt_pal_alloc_dual_code(0ULL, 3U, &mp_recoal_va);
+    if (mp_recoal_rid < 0 || mp_recoal_va != mp_split_tail_va || jit_fn2(35) != 42 || jit_fn(1) != 42) {
+        rbt_pal_exit(91);
+    }
+    if (rbt_pal_free_pages((void *)(uintptr_t)mp_recoal_va, 3U) != 0) {
+        rbt_pal_exit(92);
+    }
+
     /* 9. Bounded capability log write via PalWriteLog (reject zero cap, emit verified message). */
-    static const char log_msg[] = "dotnet-pal W2: lpflOldProtect, hash-lookup, TLS, atomics OK\n";
+    static const char log_msg[] = "dotnet-pal W3: VM reserve/commit, VFS/net caps, dual split/coalesce OK\n";
     if (PalWriteLog(0ULL, log_msg, 4U) != -1 || *rbt_pal_errno() != RBT_EPERM) {
         rbt_pal_exit(37);
     }
@@ -467,6 +554,10 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     if (PalVirtualFree(vm, PAL_PAGE_SIZE) != 0) {
         rbt_pal_exit(43);
     }
+    /* Double-release of a released reservation must fail with RBT_EINVAL. */
+    if (PalVirtualFree(vm, PAL_PAGE_SIZE) != -1 || *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_exit(93);
+    }
     /* Dedicated page: RW -> RX succeeds (old_prot == RW), reject-upgrade back to RW & free. */
     void *vm_rx = PalVirtualAlloc(NULL, PAL_PAGE_SIZE, PAL_PAGE_READWRITE);
     if (vm_rx == NULL) {
@@ -485,6 +576,101 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     if (PalVirtualFree(vm_rx, PAL_PAGE_SIZE) != -1 ||
         *rbt_pal_errno() != RBT_EACCES) {
         rbt_pal_exit(69);
+    }
+
+    /* W3: GC-segment reserve/commit/decommit/release splitting. */
+    uint8_t *seg = (uint8_t *)PalVirtualAllocEx(NULL, 3ULL * PAL_PAGE_SIZE, PAL_MEM_RESERVE, PAL_PAGE_NOACCESS);
+    if (seg == NULL) {
+        rbt_pal_exit(94);
+    }
+    /* Out-of-bounds commit, partial release, and interior release must fail with RBT_EINVAL. */
+    if (PalVirtualAllocEx(seg + 2ULL * PAL_PAGE_SIZE, 2ULL * PAL_PAGE_SIZE, PAL_MEM_COMMIT, PAL_PAGE_READWRITE) != NULL ||
+        *rbt_pal_errno() != RBT_EINVAL ||
+        PalVirtualFreeEx(seg, PAL_PAGE_SIZE, PAL_MEM_RELEASE) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL ||
+        PalVirtualFreeEx(seg + PAL_PAGE_SIZE, 0U, PAL_MEM_RELEASE) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_exit(95);
+    }
+    /* Commit middle page (RW), first page (RO), and third page (RW -> decommit -> re-commit). */
+    if (PalVirtualAllocEx(seg + PAL_PAGE_SIZE, PAL_PAGE_SIZE, PAL_MEM_COMMIT, PAL_PAGE_READWRITE) != seg + PAL_PAGE_SIZE ||
+        PalVirtualAllocEx(seg, PAL_PAGE_SIZE, PAL_MEM_COMMIT, PAL_PAGE_READONLY) != seg ||
+        PalVirtualAllocEx(seg + 2ULL * PAL_PAGE_SIZE, PAL_PAGE_SIZE, PAL_MEM_COMMIT, PAL_PAGE_READWRITE) != seg + 2ULL * PAL_PAGE_SIZE) {
+        rbt_pal_exit(96);
+    }
+    *(volatile uint32_t *)(seg + PAL_PAGE_SIZE) = 0x13579BDFU;
+    *(volatile uint32_t *)(seg + 2ULL * PAL_PAGE_SIZE) = 0x2468ACE0U;
+    if (*(volatile uint32_t *)(seg + PAL_PAGE_SIZE) != 0x13579BDFU ||
+        PalVirtualFreeEx(seg + 2ULL * PAL_PAGE_SIZE, PAL_PAGE_SIZE, PAL_MEM_DECOMMIT) != 0 ||
+        PalVirtualAllocEx(seg + 2ULL * PAL_PAGE_SIZE, PAL_PAGE_SIZE, PAL_MEM_COMMIT, PAL_PAGE_READWRITE) != seg + 2ULL * PAL_PAGE_SIZE ||
+        *(volatile uint32_t *)(seg + 2ULL * PAL_PAGE_SIZE) != 0x2468ACE0U) {
+        rbt_pal_exit(97);
+    }
+    /* Full release with dwSize == 0, then reject double-release and post-release commit. */
+    if (PalVirtualFreeEx(seg, 0U, PAL_MEM_RELEASE) != 0 ||
+        PalVirtualFreeEx(seg, 0U, PAL_MEM_RELEASE) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL ||
+        PalVirtualAllocEx(seg, PAL_PAGE_SIZE, PAL_MEM_COMMIT, PAL_PAGE_READWRITE) != NULL ||
+        *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_exit(98);
+    }
+    /* Reserve+commit RX page rejects re-commit RW, decommit, and release with RBT_EACCES. */
+    void *seg_rx = PalVirtualAllocEx(NULL, PAL_PAGE_SIZE, PAL_MEM_RESERVE | PAL_MEM_COMMIT, PAL_PAGE_EXECUTE_READ);
+    if (seg_rx == NULL ||
+        PalVirtualAllocEx(seg_rx, PAL_PAGE_SIZE, PAL_MEM_COMMIT, PAL_PAGE_READWRITE) != NULL ||
+        *rbt_pal_errno() != RBT_EACCES ||
+        PalVirtualFreeEx(seg_rx, PAL_PAGE_SIZE, PAL_MEM_DECOMMIT) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES ||
+        PalVirtualFreeEx(seg_rx, 0U, PAL_MEM_RELEASE) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES) {
+        rbt_pal_exit(99);
+    }
+
+    /* W3: Capability-only VfsScope & netsvc fd/socket ABI stubs (zero ambient authority). */
+    const pal_vfs_cap_t vfs_none = PAL_VFS_CAP_NONE;
+    const pal_vfs_cap_t vfs_ro = { 10ULL, 1ULL, PAL_VFS_RIGHT_READ, 0U };
+    const pal_vfs_cap_t vfs_rw = { 11ULL, 1ULL, PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE, 0U };
+    pal_vfs_stat_t vfs_st;
+    uint8_t io_buf[8];
+    if (PalVfsOpen(&vfs_none, "config.json", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsRead(&vfs_none, 1, 0ULL, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsWrite(&vfs_none, 1, 0ULL, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsStat(&vfs_none, "config.json", &vfs_st) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsClose(&vfs_none, 1) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsUnlink(&vfs_none, "config.json") != -1 || *rbt_pal_errno() != RBT_EPERM) {
+        rbt_pal_exit(100);
+    }
+    if (PalVfsOpen(&vfs_ro, "/etc/passwd", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsOpen(&vfs_ro, "../secret", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsOpen(&vfs_ro, "a.txt", PAL_VFS_RIGHT_WRITE) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsUnlink(&vfs_ro, "a.txt") != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsOpen(&vfs_ro, "app/config.json", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
+        PalVfsStat(&vfs_rw, "", &vfs_st) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
+        PalVfsWrite(&vfs_rw, 1, 0ULL, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
+        PalVfsUnlink(&vfs_rw, "tmp/file.bin") != -1 || *rbt_pal_errno() != RBT_ENOSYS) {
+        rbt_pal_exit(101);
+    }
+    const pal_net_cap_t net_none = PAL_NET_CAP_NONE;
+    const pal_net_cap_t net_dns = { 20ULL, 1ULL, PAL_NET_RIGHT_DNS, 0U };
+    const pal_net_cap_t net_tcp = { 21ULL, 1ULL, PAL_NET_RIGHT_TCP_CLIENT, 0U };
+    pal_net_endpoint_t ep = { 4U, 0U, 0x5000U, { 127U, 0U, 0U, 1U } };
+    if (PalNetSocket(&net_none, PAL_NET_RIGHT_TCP_CLIENT) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalNetConnect(&net_none, 1, &ep) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalNetSend(&net_none, 1, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalNetRecv(&net_none, 1, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalNetClose(&net_none, 1) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalNetResolve(&net_none, "example.invalid", &ep) != -1 || *rbt_pal_errno() != RBT_EPERM) {
+        rbt_pal_exit(102);
+    }
+    if (PalNetSocket(&net_dns, PAL_NET_RIGHT_TCP_CLIENT) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalNetResolve(&net_dns, "example.invalid", &ep) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
+        PalNetSocket(&net_tcp, PAL_NET_RIGHT_TCP_LISTEN) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalNetSocket(&net_tcp, PAL_NET_RIGHT_TCP_CLIENT) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
+        PalNetConnect(&net_tcp, 1, &ep) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
+        PalNetSend(&net_tcp, 1, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
+        PalNetRecv(&net_tcp, 1, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
+        PalNetClose(&net_tcp, 1) != -1 || *rbt_pal_errno() != RBT_ENOSYS) {
+        rbt_pal_exit(103);
     }
 
     /* Full-barrier Interlocked* 32-bit and 64-bit atomics. */

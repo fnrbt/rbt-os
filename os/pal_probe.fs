@@ -454,11 +454,10 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                 putd elfSegs.Length
                 nl ()
 
-                let mainStackVa = userWindowBase + 0x30000L
+                let mainStackVa = userWindowBase + 0x2000000L
                 let mainStackTop = mainStackVa + int64 mainStackPages * pageBytes64 - 16L
-                let heapPoolVa = userWindowBase + 0x40000L
-                let dualVaBase = userWindowBase + 0x60000L
-                let mutable nextDualVa = dualVaBase
+                let heapPoolVa = userWindowBase + 0x2040000L
+                let dualVaBase = userWindowBase + 0x2080000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -568,11 +567,21 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let poolEverExec = Array.zeroCreate<bool> heapPoolPages
                                         let mutable poolPagesUsed = 0
 
+                                        // Per-page 1-page-backed DualCodeWx/CodeRx pool (enables clean split/coalesce
+                                        // of recycled unsealed ranges without ever touching sealed CodeRx pages).
+                                        let dualPoolBackingRids = Array.create dualHeadroomPages -1
+                                        let dualPoolStates = Array.create dualHeadroomPages dualStateFree
+                                        let dualPoolPerms = Array.create dualHeadroomPages protNoAccess
+                                        let dualPoolFreeEpoch = Array.zeroCreate<int> dualHeadroomPages
+                                        let mutable dualFreeEpoch = 0
+
+                                        // Logical multi-page DualCodeWx/CodeRx allocation table (monotonic regionIds
+                                        // prevent stale-id writes from aliasing newly recycled allocations).
                                         let dualIds = Array.create maxDualRegions -1
-                                        let dualVas = Array.zeroCreate<int64> maxDualRegions
+                                        let dualStarts = Array.create maxDualRegions -1
                                         let dualPageCounts = Array.zeroCreate<int> maxDualRegions
                                         let dualStates = Array.create maxDualRegions dualStateFree
-                                        let dualPagePerms = Array.create (maxDualRegions * dualHeadroomPages) protNoAccess
+                                        let mutable nextDualLogicalId = 1
                                         let mutable dualPagesCommitted = 0
                                         let mutable dualPagesActive = 0
                                         let mutable dualPagesSealed = 0
@@ -595,6 +604,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let mutable sawPkgReadClosed = false
                                         let mutable sawDualJitSealed = false
                                         let mutable sawDualReused = false
+                                        let mutable sawDualSplit = false
+                                        let mutable sawDualCoalesced = false
                                         let mutable sawLogWrite = false
                                         let mutable guestExited = false
                                         let mutable exitCode = -1L
@@ -618,46 +629,45 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                 i <- i + 1
                                             found
 
-                                        let findDualSlotByVa (va: int64) : int =
+                                        let findDualSlotByStartPage (startPg: int) : int =
                                             let mutable found = -1
                                             let mutable i = 0
                                             while i < maxDualRegions && found < 0 do
-                                                if dualStates.[i] <> dualStateFree &&
-                                                   va >= dualVas.[i] &&
-                                                   va < dualVas.[i] + int64 dualPageCounts.[i] * pageBytes64 then
+                                                if dualStates.[i] <> dualStateFree && dualStarts.[i] = startPg then
                                                     found <- i
                                                 i <- i + 1
                                             found
 
                                         let lookupPage (va: int64) : PageLookup =
                                             let poolEnd = heapPoolVa + int64 heapPoolPages * pageBytes64
+                                            let dualEnd = dualVaBase + int64 dualHeadroomPages * pageBytes64
                                             if va >= heapPoolVa && va < poolEnd then
                                                 let pg = int ((va - heapPoolVa) / pageBytes64)
                                                 { Kind = 1; Perm = poolPerms.[pg]; EverExec = poolEverExec.[pg]; Slot = pg; PageOff = pg }
-                                            else
-                                                let dSlot = findDualSlotByVa va
-                                                if dSlot >= 0 then
-                                                    let pg = int ((va - dualVas.[dSlot]) / pageBytes64)
-                                                    let p = dualPagePerms.[dSlot * dualHeadroomPages + pg]
-                                                    let isSealed = dualStates.[dSlot] = dualStateSealed
-                                                    { Kind = 2; Perm = p; EverExec = isSealed; Slot = dSlot; PageOff = pg }
+                                            elif va >= dualVaBase && va < dualEnd then
+                                                let pg = int ((va - dualVaBase) / pageBytes64)
+                                                if dualPoolStates.[pg] = dualStateFree then
+                                                    notFoundPage
                                                 else
-                                                    let mutable found = notFoundPage
-                                                    let mutable i = 0
-                                                    while i < staticCount && found.Kind = 0 do
-                                                        let sVa = staticVas.[i]
-                                                        let sEnd = sVa + int64 staticPages.[i] * pageBytes64
-                                                        if va >= sVa && va < sEnd then
-                                                            let pg = int ((va - sVa) / pageBytes64)
-                                                            let p =
-                                                                if trackStaticPerPage then staticPagePerms.[staticPermBase.[i] + pg]
-                                                                else staticDefaultPerms.[i]
-                                                            let e =
-                                                                if trackStaticPerPage then staticPageExec.[staticPermBase.[i] + pg]
-                                                                else staticEverExec.[i]
-                                                            found <- { Kind = 3; Perm = p; EverExec = e; Slot = i; PageOff = pg }
-                                                        i <- i + 1
-                                                    found
+                                                    let isSealed = dualPoolStates.[pg] = dualStateSealed
+                                                    { Kind = 2; Perm = dualPoolPerms.[pg]; EverExec = isSealed; Slot = pg; PageOff = pg }
+                                            else
+                                                let mutable found = notFoundPage
+                                                let mutable i = 0
+                                                while i < staticCount && found.Kind = 0 do
+                                                    let sVa = staticVas.[i]
+                                                    let sEnd = sVa + int64 staticPages.[i] * pageBytes64
+                                                    if va >= sVa && va < sEnd then
+                                                        let pg = int ((va - sVa) / pageBytes64)
+                                                        let p =
+                                                            if trackStaticPerPage then staticPagePerms.[staticPermBase.[i] + pg]
+                                                            else staticDefaultPerms.[i]
+                                                        let e =
+                                                            if trackStaticPerPage then staticPageExec.[staticPermBase.[i] + pg]
+                                                            else staticEverExec.[i]
+                                                        found <- { Kind = 3; Perm = p; EverExec = e; Slot = i; PageOff = pg }
+                                                    i <- i + 1
+                                                found
 
                                         let isWritableUserSpan (va: int64) (byteLen: int64) : bool =
                                             if va <= 0L || byteLen <= 0L || va > maxCanonicalUserEnd - byteLen then
@@ -671,7 +681,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                     let info = lookupPage cur
                                                     if info.Kind = 0 || info.Perm <> protReadWrite then
                                                         ok <- false
-                                                    elif info.Kind = 2 && dualStates.[info.Slot] <> dualStateWritable then
+                                                    elif info.Kind = 2 && dualPoolStates.[info.Slot] <> dualStateWritable then
                                                         ok <- false
                                                     cur <- cur + pageBytes64
                                                 ok
@@ -705,64 +715,170 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                 assetIds.[i] <- 0L
                                                 i <- i + 1
 
+                                        let findRecycledRunLen (startPg: int) : int =
+                                            let mutable len = 0
+                                            let mutable cur = startPg
+                                            while cur < dualHeadroomPages && dualPoolStates.[cur] = dualStateRecycled do
+                                                len <- len + 1
+                                                cur <- cur + 1
+                                            len
+
                                         let allocDualChecked (hintVa: int64) (pageCount: int) : Result<struct (int * int64), int64> =
                                             if pageCount <= 0 || pageCount > dualHeadroomPages then
                                                 Error errInval
                                             else
-                                                // First check recycled unsealed DualCodeWx slots of matching page count.
-                                                let mutable reuseSlot = -1
-                                                if hintVa = 0L then
-                                                    let mutable s = 0
-                                                    while s < maxDualRegions && reuseSlot < 0 do
-                                                        if dualStates.[s] = dualStateRecycled && dualPageCounts.[s] = pageCount then
-                                                            reuseSlot <- s
-                                                        s <- s + 1
-                                                if reuseSlot >= 0 then
-                                                    let va = dualVas.[reuseSlot]
-                                                    match protectPages sb va pageCount ExecRead with
-                                                    | Error e -> Error (mapSandboxErr e)
-                                                    | Ok () ->
-                                                        dualStates.[reuseSlot] <- dualStateWritable
-                                                        let mutable pg = 0
-                                                        while pg < pageCount do
-                                                            dualPagePerms.[reuseSlot * dualHeadroomPages + pg] <- protExecRead
-                                                            pg <- pg + 1
-                                                        dualPagesRecycled <- dualPagesRecycled - pageCount
-                                                        dualPagesActive <- dualPagesActive + pageCount
-                                                        sawDualReused <- true
-                                                        Ok (struct (dualIds.[reuseSlot], va))
+                                                let mutable freeSlot = -1
+                                                let mutable s = 0
+                                                while s < maxDualRegions && freeSlot < 0 do
+                                                    if dualStates.[s] = dualStateFree then
+                                                        freeSlot <- s
+                                                    s <- s + 1
+                                                if freeSlot < 0 then
+                                                    Error errNoMem
                                                 else
-                                                    let mutable freeSlot = -1
-                                                    let mutable s = 0
-                                                    while s < maxDualRegions && freeSlot < 0 do
-                                                        if dualStates.[s] = dualStateFree then
-                                                            freeSlot <- s
-                                                        s <- s + 1
-                                                    if freeSlot < 0 || dualPagesCommitted + pageCount > dualHeadroomPages then
+                                                    // Choose a contiguous page run inside [0..dualHeadroomPages-1].
+                                                    // Sealed CodeRx and active Writable pages are never touched.
+                                                    let mutable chosenStart = -1
+                                                    let mutable chosenIsPureRecycled = false
+                                                    let mutable chosenRunLen = 0
+                                                    if hintVa <> 0L then
+                                                        let dualEnd = dualVaBase + int64 dualHeadroomPages * pageBytes64
+                                                        if (hintVa &&& 4095L) <> 0L || hintVa < dualVaBase || hintVa >= dualEnd then
+                                                            chosenStart <- -2 // invalid hint
+                                                        else
+                                                            let hStart = int ((hintVa - dualVaBase) / pageBytes64)
+                                                            if hStart + pageCount > dualHeadroomPages then
+                                                                chosenStart <- -2
+                                                            else
+                                                                let mutable ok = true
+                                                                let mutable allRec = true
+                                                                let mutable k = 0
+                                                                while k < pageCount && ok do
+                                                                    let st = dualPoolStates.[hStart + k]
+                                                                    if st <> dualStateFree && st <> dualStateRecycled then
+                                                                        ok <- false
+                                                                    elif st <> dualStateRecycled then
+                                                                        allRec <- false
+                                                                    k <- k + 1
+                                                                if ok then
+                                                                    chosenStart <- hStart
+                                                                    chosenIsPureRecycled <- allRec
+                                                                    if allRec then
+                                                                        chosenRunLen <- findRecycledRunLen hStart
+                                                                else
+                                                                    chosenStart <- -2
+                                                    else
+                                                        // Pass 1: best-fit over contiguous recycled unsealed runs (supports split & coalesce).
+                                                        let mutable bestLen = dualHeadroomPages + 1
+                                                        let mutable p = 0
+                                                        while p < dualHeadroomPages do
+                                                            if dualPoolStates.[p] = dualStateRecycled then
+                                                                let runLen = findRecycledRunLen p
+                                                                if runLen >= pageCount && runLen < bestLen then
+                                                                    bestLen <- runLen
+                                                                    chosenStart <- p
+                                                                    chosenRunLen <- runLen
+                                                                    chosenIsPureRecycled <- true
+                                                                p <- p + runLen
+                                                            else
+                                                                p <- p + 1
+                                                        // Pass 2: first-fit over contiguous Recycled|Free pages (coalesces recycled tail with fresh headroom).
+                                                        if chosenStart < 0 then
+                                                            let mutable start = 0
+                                                            while start <= dualHeadroomPages - pageCount && chosenStart < 0 do
+                                                                let mutable ok = true
+                                                                let mutable k = 0
+                                                                while k < pageCount && ok do
+                                                                    let st = dualPoolStates.[start + k]
+                                                                    if st <> dualStateFree && st <> dualStateRecycled then
+                                                                        ok <- false
+                                                                    k <- k + 1
+                                                                if ok then
+                                                                    chosenStart <- start
+                                                                    chosenIsPureRecycled <- false
+                                                                start <- start + 1
+                                                    if chosenStart = -2 then
+                                                        Error errInval
+                                                    elif chosenStart < 0 then
                                                         Error errNoMem
                                                     else
-                                                        let bytes = int64 pageCount * pageBytes64
-                                                        let va = if hintVa = 0L then nextDualVa else hintVa
-                                                        if (va &&& 4095L) <> 0L || va < 0L || va > maxCanonicalUserEnd - bytes then
-                                                            Error errInval
+                                                        // Count pages needing fresh UmSandbox backing vs already recycled.
+                                                        let mutable freshNeeded = 0
+                                                        let mutable recycledUsed = 0
+                                                        let mutable firstEpoch = 0
+                                                        let mutable sawDistinctEpochs = false
+                                                        let mutable c = 0
+                                                        while c < pageCount do
+                                                            let idx = chosenStart + c
+                                                            if dualPoolStates.[idx] = dualStateFree then
+                                                                freshNeeded <- freshNeeded + 1
+                                                            else
+                                                                recycledUsed <- recycledUsed + 1
+                                                                let ep = dualPoolFreeEpoch.[idx]
+                                                                if ep <> 0 then
+                                                                    if firstEpoch = 0 then firstEpoch <- ep
+                                                                    elif firstEpoch <> ep then sawDistinctEpochs <- true
+                                                            c <- c + 1
+                                                        if dualPagesCommitted + freshNeeded > dualHeadroomPages then
+                                                            Error errNoMem
                                                         else
-                                                            match allocDualRegion sb va pageCount with
-                                                            | Error e -> Error (mapSandboxErr e)
-                                                            | Ok regionId ->
-                                                                dualIds.[freeSlot] <- regionId
-                                                                dualVas.[freeSlot] <- va
+                                                            // Ensure every page has a 1-page DualCodeWx backing region and ExecRead PTE.
+                                                            let mutable opErr = 0L
+                                                            let mutable k = 0
+                                                            while k < pageCount && opErr = 0L do
+                                                                let idx = chosenStart + k
+                                                                let pVa = dualVaBase + int64 idx * pageBytes64
+                                                                if dualPoolStates.[idx] = dualStateFree then
+                                                                    match allocDualRegion sb pVa 1 with
+                                                                    | Error e -> opErr <- mapSandboxErr e
+                                                                    | Ok backRid ->
+                                                                        dualPoolBackingRids.[idx] <- backRid
+                                                                        dualPoolStates.[idx] <- dualStateRecycled
+                                                                        dualPoolPerms.[idx] <- protExecRead
+                                                                        dualPagesCommitted <- dualPagesCommitted + 1
+                                                                        dualPagesRecycled <- dualPagesRecycled + 1
+                                                                else
+                                                                    match protectPages sb pVa 1 ExecRead with
+                                                                    | Error e -> opErr <- mapSandboxErr e
+                                                                    | Ok () ->
+                                                                        dualPoolPerms.[idx] <- protExecRead
+                                                                k <- k + 1
+                                                            if opErr <> 0L then
+                                                                // Roll back any page transitions performed during this failed call.
+                                                                let mutable r = 0
+                                                                while r < k do
+                                                                    let idx = chosenStart + r
+                                                                    let pVa = dualVaBase + int64 idx * pageBytes64
+                                                                    if dualPoolStates.[idx] = dualStateRecycled then
+                                                                        match protectPages sb pVa 1 NoAccess with
+                                                                        | Ok () -> dualPoolPerms.[idx] <- protNoAccess
+                                                                        | Error _ -> ()
+                                                                    r <- r + 1
+                                                                Error opErr
+                                                            else
+                                                                let logicalRid = nextDualLogicalId
+                                                                if nextDualLogicalId < 0x7FFFFFFE then
+                                                                    nextDualLogicalId <- nextDualLogicalId + 1
+                                                                let mutable m = 0
+                                                                while m < pageCount do
+                                                                    let idx = chosenStart + m
+                                                                    dualPoolStates.[idx] <- dualStateWritable
+                                                                    dualPoolPerms.[idx] <- protExecRead
+                                                                    dualPoolFreeEpoch.[idx] <- 0
+                                                                    m <- m + 1
+                                                                dualIds.[freeSlot] <- logicalRid
+                                                                dualStarts.[freeSlot] <- chosenStart
                                                                 dualPageCounts.[freeSlot] <- pageCount
                                                                 dualStates.[freeSlot] <- dualStateWritable
-                                                                let mutable pg = 0
-                                                                while pg < pageCount do
-                                                                    dualPagePerms.[freeSlot * dualHeadroomPages + pg] <- protExecRead
-                                                                    pg <- pg + 1
-                                                                dualPagesCommitted <- dualPagesCommitted + pageCount
+                                                                dualPagesRecycled <- dualPagesRecycled - pageCount
                                                                 dualPagesActive <- dualPagesActive + pageCount
-                                                                let allocEnd = va + bytes
-                                                                if allocEnd > nextDualVa then
-                                                                    nextDualVa <- allocEnd
-                                                                Ok (struct (regionId, va))
+                                                                if recycledUsed > 0 then
+                                                                    sawDualReused <- true
+                                                                if chosenIsPureRecycled && chosenRunLen > pageCount then
+                                                                    sawDualSplit <- true
+                                                                if sawDistinctEpochs then
+                                                                    sawDualCoalesced <- true
+                                                                Ok (struct (logicalRid, dualVaBase + int64 chosenStart * pageBytes64))
 
                                         let allocHeap (pageCount: int) (perm: PagePerm) : int64 =
                                             if pageCount <= 0 || pageCount > heapPoolPages then
@@ -854,39 +970,58 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                     poolPagesUsed <- poolPagesUsed - pageCount
                                                                     0L
                                                 else
-                                                    let dSlot = findDualSlotByVa userVa
-                                                    if dSlot < 0 || dualVas.[dSlot] <> userVa then
-                                                        errInval
-                                                    elif dualStates.[dSlot] = dualStateSealed then
-                                                        errAcces
-                                                    elif dualStates.[dSlot] <> dualStateWritable then
-                                                        errInval
-                                                    elif dualPageCounts.[dSlot] <> pageCount then
+                                                    let dualEnd = dualVaBase + int64 dualHeadroomPages * pageBytes64
+                                                    if userVa < dualVaBase || userVa >= dualEnd then
                                                         errInval
                                                     else
-                                                        // Scrub kernel RW alias before recycling unsealed DualCodeWx region.
-                                                        let rid = dualIds.[dSlot]
-                                                        let mutable scrubErr = 0L
-                                                        let mutable p = 0
-                                                        while p < pageCount && scrubErr = 0L do
-                                                            match writeDualCode sb rid (p * 4096) zeroPageBuf with
-                                                            | Ok () -> ()
-                                                            | Error e -> scrubErr <- mapSandboxErr e
-                                                            p <- p + 1
-                                                        if scrubErr <> 0L then
-                                                            scrubErr
+                                                        let startPg = int ((userVa - dualVaBase) / pageBytes64)
+                                                        if startPg < 0 || startPg + pageCount > dualHeadroomPages then
+                                                            errInval
+                                                        elif dualPoolStates.[startPg] = dualStateSealed then
+                                                            errAcces
                                                         else
-                                                            match protectPages sb userVa pageCount NoAccess with
-                                                            | Error e -> mapSandboxErr e
-                                                            | Ok () ->
-                                                                dualStates.[dSlot] <- dualStateRecycled
-                                                                let mutable pg = 0
-                                                                while pg < pageCount do
-                                                                    dualPagePerms.[dSlot * dualHeadroomPages + pg] <- protNoAccess
-                                                                    pg <- pg + 1
-                                                                dualPagesActive <- dualPagesActive - pageCount
-                                                                dualPagesRecycled <- dualPagesRecycled + pageCount
-                                                                0L
+                                                            let dSlot = findDualSlotByStartPage startPg
+                                                            if dSlot < 0 then
+                                                                errInval
+                                                            elif dualStates.[dSlot] = dualStateSealed then
+                                                                errAcces
+                                                            elif dualStates.[dSlot] <> dualStateWritable then
+                                                                errInval
+                                                            elif dualPageCounts.[dSlot] <> pageCount then
+                                                                errInval
+                                                            else
+                                                                // Scrub every 1-page kernel RW alias before recycling unsealed DualCodeWx pages.
+                                                                let mutable scrubErr = 0L
+                                                                let mutable p = 0
+                                                                while p < pageCount && scrubErr = 0L do
+                                                                    let backRid = dualPoolBackingRids.[startPg + p]
+                                                                    match writeDualCode sb backRid 0 zeroPageBuf with
+                                                                    | Ok () -> ()
+                                                                    | Error e -> scrubErr <- mapSandboxErr e
+                                                                    p <- p + 1
+                                                                if scrubErr <> 0L then
+                                                                    scrubErr
+                                                                else
+                                                                    match protectPages sb userVa pageCount NoAccess with
+                                                                    | Error e -> mapSandboxErr e
+                                                                    | Ok () ->
+                                                                        dualFreeEpoch <- dualFreeEpoch + 1
+                                                                        let ep = dualFreeEpoch
+                                                                        let mutable pg = 0
+                                                                        while pg < pageCount do
+                                                                            let idx = startPg + pg
+                                                                            dualPoolStates.[idx] <- dualStateRecycled
+                                                                            dualPoolPerms.[idx] <- protNoAccess
+                                                                            dualPoolFreeEpoch.[idx] <- ep
+                                                                            pg <- pg + 1
+                                                                        // Release logical slot so adjacent freed pages coalesce naturally.
+                                                                        dualIds.[dSlot] <- -1
+                                                                        dualStarts.[dSlot] <- -1
+                                                                        dualPageCounts.[dSlot] <- 0
+                                                                        dualStates.[dSlot] <- dualStateFree
+                                                                        dualPagesActive <- dualPagesActive - pageCount
+                                                                        dualPagesRecycled <- dualPagesRecycled + pageCount
+                                                                        0L
 
                                         let makeHandler (th: SandboxThread) : SyscallHandler =
                                             fun rax rdi rsi rdx r10 _r8 _r9 ->
@@ -920,7 +1055,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                 let info = lookupPage pVa
                                                                 if info.Kind = 0 then
                                                                     valErr <- errInval
-                                                                elif info.Kind = 2 && dualStates.[info.Slot] = dualStateRecycled then
+                                                                elif info.Kind = 2 && dualPoolStates.[info.Slot] = dualStateRecycled then
                                                                     valErr <- errAcces
                                                                 elif perm = ReadWrite && (info.Kind = 2 || info.EverExec) then
                                                                     valErr <- errAcces
@@ -966,7 +1101,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                                     if perm = ExecRead then
                                                                                         poolEverExec.[uInfo.Slot] <- true
                                                                                 elif uInfo.Kind = 2 then
-                                                                                    dualPagePerms.[uInfo.Slot * dualHeadroomPages + uInfo.PageOff] <- newProt
+                                                                                    dualPoolPerms.[uInfo.Slot] <- newProt
                                                                                 elif uInfo.Kind = 3 && trackStaticPerPage then
                                                                                     let idx = staticPermBase.[uInfo.Slot] + uInfo.PageOff
                                                                                     staticPagePerms.[idx] <- newProt
@@ -1180,19 +1315,41 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         let dSlot = findDualSlotByRid rid
                                                         if dSlot < 0 || dualStates.[dSlot] <> dualStateWritable then
                                                             errAcces
-                                                        elif r10 = 0L then
-                                                            match writeDualCode sb rid (int rsi) [||] with
-                                                            | Ok () -> 0L
-                                                            | Error e -> mapSandboxErr e
                                                         else
-                                                            let codeLen = int r10
-                                                            let codeBuf = Array.zeroCreate<byte> codeLen
-                                                            match readGuest sb rdx codeBuf 0 codeLen with
-                                                            | Error e -> mapSandboxErr e
-                                                            | Ok () ->
-                                                                match writeDualCode sb rid (int rsi) codeBuf with
+                                                            let startPg = dualStarts.[dSlot]
+                                                            let pCnt = dualPageCounts.[dSlot]
+                                                            let regBytes = int64 pCnt * pageBytes64
+                                                            if rsi > regBytes || r10 > regBytes - rsi then
+                                                                errInval
+                                                            elif r10 = 0L then
+                                                                let backRid = dualPoolBackingRids.[startPg]
+                                                                match writeDualCode sb backRid 0 [||] with
                                                                 | Ok () -> 0L
                                                                 | Error e -> mapSandboxErr e
+                                                            else
+                                                                let codeLen = int r10
+                                                                let codeBuf = Array.zeroCreate<byte> codeLen
+                                                                match readGuest sb rdx codeBuf 0 codeLen with
+                                                                | Error e -> mapSandboxErr e
+                                                                | Ok () ->
+                                                                    // Chunk write across 1-page UmSandbox DualCodeWx backing regions.
+                                                                    let mutable writeErr = 0L
+                                                                    let mutable written = 0
+                                                                    while written < codeLen && writeErr = 0L do
+                                                                        let relOff = int rsi + written
+                                                                        let pgOff = relOff / 4096
+                                                                        let within = relOff % 4096
+                                                                        let chunkLen = min (codeLen - written) (4096 - within)
+                                                                        let chunkBuf = Array.zeroCreate<byte> chunkLen
+                                                                        let mutable ci = 0
+                                                                        while ci < chunkLen do
+                                                                            chunkBuf.[ci] <- codeBuf.[written + ci]
+                                                                            ci <- ci + 1
+                                                                        let backRid = dualPoolBackingRids.[startPg + pgOff]
+                                                                        match writeDualCode sb backRid within chunkBuf with
+                                                                        | Ok () -> written <- written + chunkLen
+                                                                        | Error e -> writeErr <- mapSandboxErr e
+                                                                    writeErr
                                                 elif rax = sysSealCodeRx then
                                                     if rdi < 0L || rdi > 0x7FFFFFFFL then
                                                         errInval
@@ -1204,19 +1361,29 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         elif dualStates.[dSlot] = dualStateSealed then
                                                             0L
                                                         else
-                                                            match sealRegionRx sb rid with
-                                                            | Ok () ->
+                                                            let startPg = dualStarts.[dSlot]
+                                                            let pCnt = dualPageCounts.[dSlot]
+                                                            let mutable sealErr = 0L
+                                                            let mutable pg = 0
+                                                            while pg < pCnt && sealErr = 0L do
+                                                                let idx = startPg + pg
+                                                                let backRid = dualPoolBackingRids.[idx]
+                                                                match sealRegionRx sb backRid with
+                                                                | Ok () ->
+                                                                    dualPoolStates.[idx] <- dualStateSealed
+                                                                    if dualPoolPerms.[idx] <> protNoAccess then
+                                                                        dualPoolPerms.[idx] <- protExecRead
+                                                                | Error e -> sealErr <- mapSandboxErr e
+                                                                pg <- pg + 1
+                                                            if sealErr <> 0L then
+                                                                sealErr
+                                                            else
                                                                 dualStates.[dSlot] <- dualStateSealed
-                                                                let pCnt = dualPageCounts.[dSlot]
-                                                                let mutable pg = 0
-                                                                while pg < pCnt do
-                                                                    dualPagePerms.[dSlot * dualHeadroomPages + pg] <- protExecRead
-                                                                    pg <- pg + 1
+                                                                dualPagesActive <- dualPagesActive - pCnt
                                                                 dualPagesSealed <- dualPagesSealed + pCnt
                                                                 sawDualJitSealed <- true
                                                                 putS "[PAL-PROBE] DualCodeWx region sealed to immutable CodeRx\n"
                                                                 0L
-                                                            | Error e -> mapSandboxErr e
                                                 elif rax = sysWriteLog then
                                                     if rdi <> logCapHandle then
                                                         errPerm
@@ -1316,6 +1483,10 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             fail "DualCodeWx seal to CodeRx did not run"
                                         | None when not sawDualReused ->
                                             fail "DualCodeWx free/reuse accounting did not run"
+                                        | None when not sawDualSplit ->
+                                            fail "DualCodeWx recycled multi-page split did not run"
+                                        | None when not sawDualCoalesced ->
+                                            fail "DualCodeWx recycled multi-page coalesce did not run"
                                         | None when not sawLogWrite ->
                                             fail "capability log write did not run"
                                         | None ->
@@ -1323,6 +1494,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             putd steps
                                             putS " steps (dual committed="
                                             putd dualPagesCommitted
+                                            putS " active="
+                                            putd dualPagesActive
                                             putS " sealed="
                                             putd dualPagesSealed
                                             putS " recycled="
