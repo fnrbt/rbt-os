@@ -165,9 +165,8 @@ let wpSaeCommit (state0: WpaState) =
         let mutable good = 0
         while good = 0 do
             if wpRandScalar state0 (wpA state0 wpRand) < 0 || wpRandScalar state0 (wpA state0 wpMask) < 0 then good <- -1
-            else
-                cryptoP256ScalarAddK (wpA state0 wpScalar) (wpA state0 wpRand) (wpA state0 wpMask) |> ignore
-                good <- cryptoP256ScalarCheckK (wpA state0 wpScalar)
+            elif cryptoP256ScalarAddK (wpA state0 wpScalar) (wpA state0 wpRand) (wpA state0 wpMask) <> 1 then good <- -1
+            else good <- cryptoP256ScalarCheckK (wpA state0 wpScalar)
         if good < 0 then
             kZero (wpA state0 wpRand) 32<bytes>
             kZero (wpA state0 wpMask) 32<bytes>
@@ -177,8 +176,8 @@ let wpSaeCommit (state0: WpaState) =
         else
             // element = -(mask * PWE)
             let t = wpA state0 wpTmp
-            if cryptoP256MulK t (wpA state0 wpMask) (wpA state0 wpPwe) = 1 then
-                cryptoP256NegK (wpA state0 wpElem) t |> ignore
+            if cryptoP256MulK t (wpA state0 wpMask) (wpA state0 wpPwe) = 1 &&
+               cryptoP256NegK (wpA state0 wpElem) t = 1 then
                 kZero t 64<bytes>
                 let b = wpA state0 wpBuf
                 kWr16 b 0<bytes> 19
@@ -272,8 +271,7 @@ let wpOnPeerCommit (state0: WpaState) (p: KPtr) (len: int) =
                 let label = "SAE KCK and PMK"
                 let ksOk = cryptoHmacK 3 ks z 32<bytes> (kAdd t 128<bytes>) 32<bytes> state0.Feat = 32
                 let kdfOk =
-                    if ksOk then
-                        cryptoP256ScalarAddK ctx (wpA state0 wpScalar) ps |> ignore
+                    if ksOk && cryptoP256ScalarAddK ctx (wpA state0 wpScalar) ps = 1 then
                         strCopyBytes label lbl 15<bytes> |> ignore
                         cryptoWlanKdfK 3 kp 512 ks 32<bytes> lbl (label.Length * 1<bytes>) ctx 32<bytes> state0.Feat = 64
                     else false
@@ -331,6 +329,9 @@ let wpOnSae (state0: WpaState) (h: int) =
                 if m.seq = 1 && state0.SaeState = 1 then wpOnAntiClog state0 p m.len
             elif m.status <> 0 && m.status <> 126 then
                 if (m.seq = 1 && state0.SaeState = 1) || (m.seq = 2 && state0.SaeState = 2) then
+                    state0.Done <- 1
+                    state0.Active <- 0
+                    if state0.St <> kptrNull then kZero state0.St ((4096 * 2) * 1<bytes>)
                     wpTag ()
                     putS "SAE rejected, status "
                     putd m.status
