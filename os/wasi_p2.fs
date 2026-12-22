@@ -8953,24 +8953,16 @@ let private liftCallResult
 /// typed `canon lift`/`canon lower` bridges and `canon resource.drop` guest
 /// destructors with ZERO host recursion, shared fuel metering, runtime cycle
 /// detection, and strict bounds/alignment.
-let private runWithTypedBridgesWithMode
+let private runWithTypedBridgesFromState
     (host: Host)
     (wasmInsts: LinkedWasmInst[])
     (bridges: TypedBridge[])
     (entryInstIdx: int)
     (entryFunc: int)
-    (entryArgs: int64[])
+    (initial: ExecChunkState)
     (fuelLimit: int)
-    (entryIsBridge: bool)
     (allowRevokedOwner: bool)
     : WasiResult<WasmRunResult> =
-    if host.Revoked then Err Perm
-    elif entryInstIdx < 0 || entryInstIdx >= wasmInsts.Length then Err NoEnt
-    elif not allowRevokedOwner && not (isOwnerLive host wasmInsts.[entryInstIdx].OwnerId) then Err Perm
-    else
-        match initExecChunkStateWithMode host wasmInsts entryInstIdx entryFunc entryArgs fuelLimit entryIsBridge allowRevokedOwner with
-        | Err e -> Err e
-        | Ok initial ->
             let remFuelRef = [| max 1 fuelLimit |]
             let totalStepsRef = [| 0 |]
             let pending = Array.zeroCreate<TrampolineFrame> maxCallDepth
@@ -9207,6 +9199,26 @@ let private runWithTypedBridgesWithMode
             | None, Some r -> Ok r
             | None, None -> Err Inval
 
+let private runWithTypedBridgesWithMode
+    (host: Host)
+    (wasmInsts: LinkedWasmInst[])
+    (bridges: TypedBridge[])
+    (entryInstIdx: int)
+    (entryFunc: int)
+    (entryArgs: int64[])
+    (fuelLimit: int)
+    (entryIsBridge: bool)
+    (allowRevokedOwner: bool)
+    : WasiResult<WasmRunResult> =
+    if host.Revoked then Err Perm
+    elif entryInstIdx < 0 || entryInstIdx >= wasmInsts.Length then Err NoEnt
+    elif not allowRevokedOwner && not (isOwnerLive host wasmInsts.[entryInstIdx].OwnerId) then Err Perm
+    else
+        match initExecChunkStateWithMode host wasmInsts entryInstIdx entryFunc entryArgs fuelLimit entryIsBridge allowRevokedOwner with
+        | Err e -> Err e
+        | Ok initial ->
+            runWithTypedBridgesFromState host wasmInsts bridges entryInstIdx entryFunc initial fuelLimit allowRevokedOwner
+
 let private runWithTypedBridges
     (host: Host)
     (wasmInsts: LinkedWasmInst[])
@@ -9311,42 +9323,50 @@ let private execLinkedCompFuncTyped
                                     if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
                                     Err NoSpc
                                 else
-                                    let runRes = runWithTypedBridges host wasmInsts bridges instIdx funcIdx flatArgs remFuelRef.[0] true
-                                    // Always release scoped borrows on return OR trap/error!
-                                    if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
-                                    match runRes with
-                                    | Err e -> Err e
-                                    | Ok res ->
-                                        remFuelRef.[0] <- max 0 (remFuelRef.[0] - res.StepsUsed)
-                                        totalStepsRef.[0] <- totalStepsRef.[0] + res.StepsUsed
-                                        let liftedRes =
-                                            match liftCallResult calleeMemView fs res.ReturnValue with
-                                            | Err e -> Err e
-                                            | Ok rawResOpt ->
-                                                match fs.Result, rawResOpt with
-                                                | Some rt, Some rv when fs.ResultHaveHandle ->
-                                                    match transferHandlesInValue host calleeOwnerId 0 false rt rv [||] [| 0 |] with
-                                                    | Ok tv -> Ok (Some tv)
-                                                    | Err e -> Err e
-                                                | _ -> Ok rawResOpt
-                                        match liftedRes with
+                                    match initExecChunkStateWithMode host wasmInsts instIdx funcIdx flatArgs remFuelRef.[0] true false with
+                                    | Err e ->
+                                        if undoCntRef.[0] > 0 then
+                                            rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+                                            undoCntRef.[0] <- 0
+                                        if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
+                                        Err e
+                                    | Ok initial ->
+                                        let runRes = runWithTypedBridgesFromState host wasmInsts bridges instIdx funcIdx initial remFuelRef.[0] false
+                                        // Always release scoped borrows on return OR trap/error!
+                                        if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
+                                        match runRes with
                                         | Err e -> Err e
-                                        | Ok finalRes ->
-                                            match postRetOpt with
-                                            | None -> Ok finalRes
-                                            | Some (struct (prInstIdx, prFuncIdx)) ->
-                                                if remFuelRef.[0] <= 0 then Err NoSpc
-                                                else
-                                                    let prMod = wasmInsts.[prInstIdx].Mod
-                                                    let prLocal = prFuncIdx - prMod.Imports.Length
-                                                    let prArgs =
-                                                        if prLocal >= 0 && prLocal < prMod.FuncTypeIdxs.Length then
-                                                            let pt = prMod.Types.[prMod.FuncTypeIdxs.[prLocal]]
-                                                            if pt.Params.Length = 1 then [| res.ReturnValue |] else [||]
-                                                        else [||]
-                                                    match execLinkedEntry host wasmInsts prInstIdx prFuncIdx prArgs remFuelRef.[0] false with
-                                                    | Err e -> Err e
-                                                    | Ok _ -> Ok finalRes
+                                        | Ok res ->
+                                            remFuelRef.[0] <- max 0 (remFuelRef.[0] - res.StepsUsed)
+                                            totalStepsRef.[0] <- totalStepsRef.[0] + res.StepsUsed
+                                            let liftedRes =
+                                                match liftCallResult calleeMemView fs res.ReturnValue with
+                                                | Err e -> Err e
+                                                | Ok rawResOpt ->
+                                                    match fs.Result, rawResOpt with
+                                                    | Some rt, Some rv when fs.ResultHaveHandle ->
+                                                        match transferHandlesInValue host calleeOwnerId 0 false rt rv [||] [| 0 |] with
+                                                        | Ok tv -> Ok (Some tv)
+                                                        | Err e -> Err e
+                                                    | _ -> Ok rawResOpt
+                                            match liftedRes with
+                                            | Err e -> Err e
+                                            | Ok finalRes ->
+                                                match postRetOpt with
+                                                | None -> Ok finalRes
+                                                | Some (struct (prInstIdx, prFuncIdx)) ->
+                                                    if remFuelRef.[0] <= 0 then Err NoSpc
+                                                    else
+                                                        let prMod = wasmInsts.[prInstIdx].Mod
+                                                        let prLocal = prFuncIdx - prMod.Imports.Length
+                                                        let prArgs =
+                                                            if prLocal >= 0 && prLocal < prMod.FuncTypeIdxs.Length then
+                                                                let pt = prMod.Types.[prMod.FuncTypeIdxs.[prLocal]]
+                                                                if pt.Params.Length = 1 then [| res.ReturnValue |] else [||]
+                                                            else [||]
+                                                        match execLinkedEntry host wasmInsts prInstIdx prFuncIdx prArgs remFuelRef.[0] false with
+                                                        | Err e -> Err e
+                                                        | Ok _ -> Ok finalRes
 
 type private ResolvedCompBinding =
     | RbCompInst of LinkedCompInstance
@@ -9903,10 +9923,14 @@ let instantiateComponent
                                                 if args.[k].Name = imp.Module then argInstIdx <- args.[k].InstanceIdx
                                                 k <- k + 1
                                             if argInstIdx < 0 then
-                                                if isGrantedCoreImport host imp.Module imp.Name then
-                                                    bindings.[ii] <- BindHost (imp.Module, imp.Name)
-                                                else
+                                                if not (isGrantedCoreImport host imp.Module imp.Name) then
                                                     linkErr <- Some NoSys
+                                                else
+                                                    match hostImportCoreTypeOpt (stripInterfaceVersion imp.Module) imp.Name with
+                                                    | Some ct when wasmTypesMatch impType ct ->
+                                                        bindings.[ii] <- BindHost (imp.Module, imp.Name)
+                                                    | _ ->
+                                                        linkErr <- Some Inval
                                             else
                                                 match fr.CoreInsts.[argInstIdx] with
                                                 | LCoreInstFromExports exps ->
@@ -9940,7 +9964,10 @@ let instantiateComponent
                                                                     match b with
                                                                     | BindHost (hm, hf) ->
                                                                         if not (isGrantedCoreImport host hm hf) then linkErr <- Some NoSys
-                                                                        else bindings.[ii] <- b
+                                                                        else
+                                                                            match hostImportCoreTypeOpt (stripInterfaceVersion hm) hf with
+                                                                            | Some ct when wasmTypesMatch impType ct -> bindings.[ii] <- b
+                                                                            | _ -> linkErr <- Some Inval
                                                                     | BindCoreFunc _ | BindTypedBridge _ | BindResourceOp _ -> bindings.[ii] <- b
                                                             else linkErr <- Some Inval
                                                         elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then

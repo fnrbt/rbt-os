@@ -7673,7 +7673,382 @@ let testWave12 () =
             | _ -> false))
 
 // ============================================================================
-// 28. Built-in bootProbe ()
+// 28. Wave 13: direct/re-export BindHost sig validation & typed root-entry rollback
+// ============================================================================
+
+let testWave13 () =
+    let compExportCoreFunc (name: string) (idx: int) : byte[] =
+        cat [ [| 0x00uy |]; wasmName name; [| 0x00uy; 0x00uy |]; lebU32 (uint32 idx); [| 0x00uy |] ]
+
+    let rngCaps = { emptyCapabilities with Rng = Some (deterministicRng 0x3333UL) }
+
+    // --- A. Direct unaliased host import binding (argInstIdx < 0) ---
+    let mkDirectHostImport (modName: string) (fieldName: string) (pTypes: byte list) (rTypes: byte list) =
+        let m =
+            buildWasm [ funcType pTypes rTypes ] [ impFunc modName fieldName 0 ] [ 0 ] 0 0
+                [ expFunc "run" 1 ]
+                [ codeBody [] (
+                    let pushArgs = pTypes |> List.map (fun t -> if t = i64t then [| 0x42uy; 0x00uy |] else opI32Const 0) |> cat
+                    cat [ pushArgs; opCall 0 ]) ]
+                []
+        buildComponent [
+            compCoreModSec m                                    // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]    // coreInst 0 (argInstIdx < 0)
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "run" ] // coreFunc 0
+            compExportSec [ compExportCoreFunc "run" 0 ]
+        ]
+
+    check "w13-direct-host-match-ok" (
+        match instantiateComponent (createHost rngCaps) (mkDirectHostImport "wasi:random/random" "get-random-u64" [] [ i64t ]) 10000 1 with
+        | Ok lc ->
+            match callComponentExport lc "run" [||] 5000 with
+            | Ok _ -> true | Err _ -> false
+        | Err _ -> false)
+    check "w13-direct-host-versioned-match-ok" (
+        match instantiateComponent (createHost rngCaps) (mkDirectHostImport "wasi:random/random@0.2.0" "get-random-u64" [] [ i64t ]) 10000 1 with
+        | Ok lc ->
+            match callComponentExport lc "run" [||] 5000 with
+            | Ok _ -> true | Err _ -> false
+        | Err _ -> false)
+    check "w13-direct-host-result-mismatch-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkDirectHostImport "wasi:random/random" "get-random-u64" [] [ i32t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w13-direct-host-param-mismatch-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkDirectHostImport "wasi:random/random" "get-random-u64" [ i32t ] [ i64t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w13-direct-host-versioned-mismatch-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkDirectHostImport "wasi:random/random@0.2.0" "get-random-u64" [] [ i32t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w13-direct-host-ungranted-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkDirectHostImport "wasi:random/random" "get-random-u64" [] [ i32t ]) 10000 1 with
+        | Err NoSys -> true | _ -> false)
+    check "w13-direct-host-p1-match-ok" (
+        let m =
+            buildWasm [ funcType [ i32t; i32t ] [ i32t ]; funcType [] [ i32t ] ]
+                [ impFunc "wasi_snapshot_preview1" "random_get" 0 ]
+                [ 1 ] 1 1
+                [ expFunc "run" 1 ]
+                [ codeBody [] (cat [ opI32Const 0; opI32Const 8; opCall 0 ]) ]
+                []
+        let comp = buildComponent [
+            compCoreModSec m
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "run" ]
+            compExportSec [ compExportCoreFunc "run" 0 ]
+        ]
+        match instantiateComponent (createHost rngCaps) comp 10000 1 with
+        | Ok lc ->
+            match callComponentExport lc "run" [||] 5000 with
+            | Ok r -> r.ReturnValue = 0L | Err _ -> false
+        | Err _ -> false)
+    check "w13-direct-host-p1-mismatch-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkDirectHostImport "wasi_snapshot_preview1" "random_get" [ i32t ] [ i32t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+    // --- B. LCoreInstModule direct BindHost re-export ---
+    let mkDirectModBindHostReexp (reexpParams: byte list) (reexpResults: byte list) (consumerParams: byte list) (consumerResults: byte list) =
+        let reexpMod =
+            buildWasm [ funcType reexpParams reexpResults ]
+                [ impFunc "wasi:random/random" "get-random-u64" 0 ] [] 0 0
+                [ expFunc "rng" 0 ] [] []
+        let consumerMod =
+            buildWasm [ funcType consumerParams consumerResults ]
+                [ impFunc "env" "rng" 0 ] [ 0 ] 0 0
+                [ expFunc "run" 1 ]
+                [ codeBody [] (if consumerResults.Length > 0 then opCall 0 else cat [ opCall 0; [| 0x1Auy |] ]) ]
+                []
+        buildComponent [
+            compCoreModSec reexpMod                                             // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                    // coreInst 0 (LCoreInstModule, BoundImports.[0] = BindHost)
+            compCoreModSec consumerMod                                          // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("env", 0) ] ]        // coreInst 1 (direct LCoreInstModule re-export!)
+            compAliasSec [ compAliasCoreExport 0x00uy 1 "run" ]                 // coreFunc 0
+            compExportSec [ compExportCoreFunc "run" 0 ]
+        ]
+
+    check "w13-mod-bindhost-reexp-match-ok" (
+        match instantiateComponent (createHost rngCaps) (mkDirectModBindHostReexp [] [ i64t ] [] [ i64t ]) 10000 1 with
+        | Ok lc ->
+            match callComponentExport lc "run" [||] 5000 with
+            | Ok _ -> true | Err _ -> false
+        | Err _ -> false)
+    check "w13-mod-bindhost-reexp-consumer-mismatch-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkDirectModBindHostReexp [] [ i64t ] [] [ i32t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w13-mod-bindhost-reexp-provider-mismatch-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkDirectModBindHostReexp [] [ i32t ] [] [ i32t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w13-mod-bindhost-reexp-ungranted-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkDirectModBindHostReexp [] [ i64t ] [] [ i64t ]) 10000 1 with
+        | Err NoSys -> true | _ -> false)
+
+    // --- C. execLinkedCompFuncTyped post-lowerCallArgs rollback (root-entry typed calls) ---
+    let mkBumpReallocMod () =
+        buildWasm
+            [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]
+            [] [ 0 ] 1 1
+            [ expMem "memory" 0; expFunc "cabi_realloc" 0 ]
+            [ codeBody [ (1, i32t) ] (cat [
+                  opI32Const 1024; opI32Load 0; opLocalTee 4
+                  opI32Const 1024; opLocalGet 4; opLocalGet 3; opI32Add; opI32Const 15; opI32Add; opI32Const -16; [| 0x71uy |]
+                  opI32Store 0
+              ]) ]
+            [ dataSeg 1024 [| 0x00uy; 0x08uy; 0x00uy; 0x00uy |] ]
+
+    let mkRootTypedPostLowerFailComp (extraLocals: int) =
+        let memMod = mkBumpReallocMod ()
+        let coreMod =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]
+                  funcType [ i32t ] []
+                  funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]
+                [ impFunc "r" "new" 0; impFunc "r" "rep" 0; impFunc "r" "drop" 1 ]
+                [ 0; 0; 1; 2 ] 0 0
+                [ expFunc "make" 3; expFunc "rep" 4; expFunc "drop" 5; expFunc "take" 6 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 1 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 2 ])
+                  codeBody [ (extraLocals, i32t) ] (cat [
+                      opLocalGet 1; opCall 1; opLocalSet 4
+                      opLocalGet 1; opCall 2
+                      opLocalGet 0; opCall 1; opI32Const 1000; [| 0x6Cuy |]; opLocalGet 4; opI32Add
+                  ]) ]
+                []
+        buildComponent [
+            compTypeSec [
+                compTypeResource i32t None                                          // type 0: resource r
+                [| 0x69uy; 0x00uy |]                                                // type 1: own<r>
+                [| 0x68uy; 0x00uy |]                                                // type 2: borrow<r>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "v"; [| 0x79uy; 0x00uy; 0x01uy |] ] // type 3: (v: u32) -> own<r>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x02uy; 0x00uy; 0x79uy |] ] // type 4: (h: borrow<r>) -> u32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x01uy; 0x01uy; 0x00uy |] ] // type 5: (h: own<r>) -> ()
+                cat [ [| 0x40uy; 0x03uy |]
+                      wasmName "b"; [| 0x02uy |]
+                      wasmName "o"; [| 0x01uy |]
+                      wasmName "s"; [| 0x73uy |]
+                      [| 0x00uy; 0x79uy |] ]                                         // type 6: (b: borrow<r>, o: own<r>, s: string) -> u32
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                              // coreFunc 0
+                compCanonResourceRep 0                                              // coreFunc 1
+                compCanonResourceDrop 0                                             // coreFunc 2
+            ]
+            compCoreInstSec [ compCoreInstFromExports [ ("new", 0x00uy, 0); ("rep", 0x00uy, 1); ("drop", 0x00uy, 2) ] ] // coreInst 0
+            compCoreModSec memMod                                                   // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                        // coreInst 1
+            compAliasSec [
+                compAliasCoreExport 0x02uy 1 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 1 "cabi_realloc"                         // coreFunc 3
+            ]
+            compCoreModSec coreMod                                                  // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("r", 0) ] ]              // coreInst 2
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "make"                                 // coreFunc 4
+                compAliasCoreExport 0x00uy 2 "rep"                                  // coreFunc 5
+                compAliasCoreExport 0x00uy 2 "drop"                                 // coreFunc 6
+                compAliasCoreExport 0x00uy 2 "take"                                 // coreFunc 7
+            ]
+            compCanonSec [
+                compCanonLift 4 [] 3                                                // compFunc 0: make
+                compCanonLift 5 [] 4                                                // compFunc 1: rep
+                compCanonLift 6 [] 5                                                // compFunc 2: drop
+                compCanonLift 7 [ compCanonOptMem 0; compCanonOptRealloc 3 ] 6      // compFunc 3: take
+            ]
+            compExportSec [
+                compExport false "make" 0x01uy 0
+                compExport false "rep" 0x01uy 1
+                compExport false "drop" 0x01uy 2
+                compExport false "take" 0x01uy 3
+            ]
+        ]
+
+    let findExactTypedPostLowerBoundary (compBin: byte[]) (mkArgs: int -> int -> CabiVal[]) : int =
+        let host = createHost emptyCapabilities
+        match instantiateComponent host compBin 10000 1 with
+        | Err _ -> -1
+        | Ok lc ->
+            match callComponentExportTyped lc "make" [| CValU32 1u |] 5000, callComponentExportTyped lc "make" [| CValU32 2u |] 5000 with
+            | Ok (Some (CValOwn h1)), Ok (Some (CValOwn h2)) ->
+                let mutable found = -1
+                let mutable f = 1
+                while f <= 64 && found < 0 do
+                    match callComponentExportTyped lc "take" (mkArgs h1 h2) f with
+                    | Err Inval -> found <- f - 1
+                    | _ -> f <- f + 1
+                found
+            | _ -> -1
+
+    let singleArgs h1 h2 = [| CValBorrow h1; CValOwn h2; CValString "hi" |]
+    let rootValidComp = mkRootTypedPostLowerFailComp 1
+    let rootFailComp = mkRootTypedPostLowerFailComp maxLocalsPerFunc
+    let rootExactFuel = findExactTypedPostLowerBoundary rootFailComp singleArgs
+
+    check "w13-typed-post-lower-sanity-ok" (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host rootValidComp 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExportTyped lc "make" [| CValU32 12u |] 5000, callComponentExportTyped lc "make" [| CValU32 34u |] 5000 with
+            | Ok (Some (CValOwn h1)), Ok (Some (CValOwn h2)) ->
+                callComponentExportTyped lc "take" (singleArgs h1 h2) 5000 = Ok (Some (CValU32 12034u))
+                && activeGuestResourceCount host = 1
+                && callComponentExportTyped lc "drop" [| CValOwn h1 |] 5000 = Ok None
+                && activeGuestResourceCount host = 0
+            | _ -> false)
+
+    check "w13-typed-post-lower-boundary-found" (rootExactFuel > 0)
+
+    check "w13-typed-post-lower-zero-fuel-rollback" (
+        rootExactFuel > 0 && (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host rootFailComp 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExportTyped lc "make" [| CValU32 111u |] 5000, callComponentExportTyped lc "make" [| CValU32 222u |] 5000 with
+            | Ok (Some (CValOwn h1)), Ok (Some (CValOwn h2)) ->
+                let callRes = callComponentExportTyped lc "take" (singleArgs h1 h2) rootExactFuel
+                let failOk = callRes = Err NoSpc
+                let countIntact = activeGuestResourceCount host = 2 && activeOwnedResourceCount host 0 = 2
+                let h1Live = callComponentExportTyped lc "rep" [| CValBorrow h1 |] 5000 = Ok (Some (CValU32 111u))
+                let h2Live = callComponentExportTyped lc "rep" [| CValBorrow h2 |] 5000 = Ok (Some (CValU32 222u))
+                let h1Free = guestResourceBorrowCount host h1 = Ok 0
+                let h2Free = guestResourceBorrowCount host h2 = Ok 0
+                let dropBothOk =
+                    callComponentExportTyped lc "drop" [| CValOwn h1 |] 5000 = Ok None
+                    && callComponentExportTyped lc "drop" [| CValOwn h2 |] 5000 = Ok None
+                failOk && countIntact && h1Live && h2Live && h1Free && h2Free && dropBothOk && activeGuestResourceCount host = 0
+            | _ -> false))
+
+    check "w13-typed-post-lower-init-state-fail-rollback" (
+        rootExactFuel > 0 && (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host rootFailComp 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExportTyped lc "make" [| CValU32 333u |] 5000, callComponentExportTyped lc "make" [| CValU32 444u |] 5000 with
+            | Ok (Some (CValOwn h1)), Ok (Some (CValOwn h2)) ->
+                let callRes = callComponentExportTyped lc "take" (singleArgs h1 h2) (rootExactFuel + 1)
+                let failOk = callRes = Err Inval
+                let countIntact = activeGuestResourceCount host = 2 && activeOwnedResourceCount host 0 = 2
+                let h1Live = callComponentExportTyped lc "rep" [| CValBorrow h1 |] 5000 = Ok (Some (CValU32 333u))
+                let h2Live = callComponentExportTyped lc "rep" [| CValBorrow h2 |] 5000 = Ok (Some (CValU32 444u))
+                let h1Free = guestResourceBorrowCount host h1 = Ok 0
+                let h2Free = guestResourceBorrowCount host h2 = Ok 0
+                let dropBothOk =
+                    callComponentExportTyped lc "drop" [| CValOwn h1 |] 5000 = Ok None
+                    && callComponentExportTyped lc "drop" [| CValOwn h2 |] 5000 = Ok None
+                failOk && countIntact && h1Live && h2Live && h1Free && h2Free && dropBothOk && activeGuestResourceCount host = 0
+            | _ -> false))
+
+    let mkRootTypedMultiOwnPostLowerFailComp (extraLocals: int) =
+        let memMod = mkBumpReallocMod ()
+        let coreMod =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]
+                  funcType [ i32t ] []
+                  funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]
+                [ impFunc "r" "new" 0; impFunc "r" "rep" 0; impFunc "r" "drop" 1 ]
+                [ 0; 0; 1; 2 ] 0 0
+                [ expFunc "make" 3; expFunc "rep" 4; expFunc "drop" 5; expFunc "take" 6 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 1 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 2 ])
+                  codeBody [ (extraLocals, i32t) ] (cat [
+                      opLocalGet 0; opCall 1; opI32Const 1000; [| 0x6Cuy |]
+                      opLocalGet 1; opCall 1; opI32Add; opLocalSet 4
+                      opLocalGet 0; opCall 2
+                      opLocalGet 1; opCall 2
+                      opLocalGet 4
+                  ]) ]
+                []
+        buildComponent [
+            compTypeSec [
+                compTypeResource i32t None
+                [| 0x69uy; 0x00uy |]
+                [| 0x68uy; 0x00uy |]
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "v"; [| 0x79uy; 0x00uy; 0x01uy |] ]
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x02uy; 0x00uy; 0x79uy |] ]
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x01uy; 0x01uy; 0x00uy |] ]
+                cat [ [| 0x40uy; 0x03uy |]
+                      wasmName "a"; [| 0x01uy |]
+                      wasmName "b"; [| 0x01uy |]
+                      wasmName "s"; [| 0x73uy |]
+                      [| 0x00uy; 0x79uy |] ]
+            ]
+            compCanonSec [ compCanonResourceNew 0; compCanonResourceRep 0; compCanonResourceDrop 0 ]
+            compCoreInstSec [ compCoreInstFromExports [ ("new", 0x00uy, 0); ("rep", 0x00uy, 1); ("drop", 0x00uy, 2) ] ]
+            compCoreModSec memMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [
+                compAliasCoreExport 0x02uy 1 "memory"
+                compAliasCoreExport 0x00uy 1 "cabi_realloc"
+            ]
+            compCoreModSec coreMod
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("r", 0) ] ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "make"
+                compAliasCoreExport 0x00uy 2 "rep"
+                compAliasCoreExport 0x00uy 2 "drop"
+                compAliasCoreExport 0x00uy 2 "take"
+            ]
+            compCanonSec [
+                compCanonLift 4 [] 3
+                compCanonLift 5 [] 4
+                compCanonLift 6 [] 5
+                compCanonLift 7 [ compCanonOptMem 0; compCanonOptRealloc 3 ] 6
+            ]
+            compExportSec [
+                compExport false "make" 0x01uy 0
+                compExport false "rep" 0x01uy 1
+                compExport false "drop" 0x01uy 2
+                compExport false "take" 0x01uy 3
+            ]
+        ]
+
+    let multiArgs h1 h2 = [| CValOwn h1; CValOwn h2; CValString "ok" |]
+    let multiRootFailComp = mkRootTypedMultiOwnPostLowerFailComp maxLocalsPerFunc
+    let multiRootExactFuel = findExactTypedPostLowerBoundary multiRootFailComp multiArgs
+
+    check "w13-typed-multi-own-post-lower-zero-fuel-rollback" (
+        multiRootExactFuel > 0 && (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host multiRootFailComp 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExportTyped lc "make" [| CValU32 55u |] 5000, callComponentExportTyped lc "make" [| CValU32 66u |] 5000 with
+            | Ok (Some (CValOwn h1)), Ok (Some (CValOwn h2)) ->
+                let callRes = callComponentExportTyped lc "take" (multiArgs h1 h2) multiRootExactFuel
+                let failOk = callRes = Err NoSpc
+                let countIntact = activeGuestResourceCount host = 2 && activeOwnedResourceCount host 0 = 2
+                let h1Live = callComponentExportTyped lc "rep" [| CValBorrow h1 |] 5000 = Ok (Some (CValU32 55u))
+                let h2Live = callComponentExportTyped lc "rep" [| CValBorrow h2 |] 5000 = Ok (Some (CValU32 66u))
+                let dropOk =
+                    callComponentExportTyped lc "drop" [| CValOwn h1 |] 5000 = Ok None
+                    && callComponentExportTyped lc "drop" [| CValOwn h2 |] 5000 = Ok None
+                failOk && countIntact && h1Live && h2Live && dropOk && activeGuestResourceCount host = 0
+            | _ -> false))
+
+    check "w13-typed-multi-own-post-lower-init-state-fail-rollback" (
+        multiRootExactFuel > 0 && (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host multiRootFailComp 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExportTyped lc "make" [| CValU32 77u |] 5000, callComponentExportTyped lc "make" [| CValU32 88u |] 5000 with
+            | Ok (Some (CValOwn h1)), Ok (Some (CValOwn h2)) ->
+                let callRes = callComponentExportTyped lc "take" (multiArgs h1 h2) (multiRootExactFuel + 1)
+                let failOk = callRes = Err Inval
+                let countIntact = activeGuestResourceCount host = 2 && activeOwnedResourceCount host 0 = 2
+                let h1Live = callComponentExportTyped lc "rep" [| CValBorrow h1 |] 5000 = Ok (Some (CValU32 77u))
+                let h2Live = callComponentExportTyped lc "rep" [| CValBorrow h2 |] 5000 = Ok (Some (CValU32 88u))
+                let dropOk =
+                    callComponentExportTyped lc "drop" [| CValOwn h1 |] 5000 = Ok None
+                    && callComponentExportTyped lc "drop" [| CValOwn h2 |] 5000 = Ok None
+                failOk && countIntact && h1Live && h2Live && dropOk && activeGuestResourceCount host = 0
+            | _ -> false))
+
+// ============================================================================
+// 29. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -7709,6 +8084,7 @@ testWave9 ()
 testWave10 ()
 testWave11 ()
 testWave12 ()
+testWave13 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
