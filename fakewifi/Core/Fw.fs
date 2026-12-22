@@ -46,6 +46,7 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     let warns = List<string>()
     let mutable alive = false
     let mutable failScdRemoveCount = 0
+    let mutable failInitCmdCount = 0
     let pnvm = opts.Pnvm |> Option.map (Ucode.pnvmPayloads opts)
     do
         if opts.FhBoot then
@@ -72,6 +73,20 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     member _.TakeFailScdRemove() =
         if failScdRemoveCount > 0 then
             failScdRemoveCount <- failScdRemoveCount - 1
+            true
+        else false
+    /// fault injection: drop the next N firmware init command responses
+    /// (INIT_EXTENDED_CFG_CMD on unified devices; PHY_CONFIGURATION_CMD on FH split boot)
+    member _.FailInitCmd
+        with get () = failInitCmdCount > 0
+        and set v = failInitCmdCount <- if v then 1 else 0
+    member _.FailInitCmdCount
+        with get () = failInitCmdCount
+        and set v = failInitCmdCount <- max 0 v
+    /// Consume one armed firmware init-command fault if present.
+    member _.TakeFailInitCmd() =
+        if failInitCmdCount > 0 then
+            failInitCmdCount <- failInitCmdCount - 1
             true
         else false
     member _.Errors = errors

@@ -75,6 +75,23 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
         let first = e |> List.truncate 10 |> String.concat " | "
         $"{trans.Summary()} cmds={fw.CmdCount} fw_errors={fw.Errors.Count} fw_warns={fw.Warns.Count} {first}"
     member _.Control(cmd: string) : int =
+        let setFault (name: string) (setCount: int -> unit) (countStr: string) =
+            match Int32.TryParse(countStr, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+            | true, 0 ->
+                setCount 0
+                log 0 ($"fault-inject: disarmed {name} failure")
+                0
+            | true, 1 ->
+                setCount 1
+                log 0 ($"fault-inject: armed one-shot {name} failure")
+                0
+            | true, n when n > 1 ->
+                setCount n
+                log 0 ($"fault-inject: armed {n} {name} failures")
+                0
+            | _ ->
+                log 1 ("unknown control command: " + cmd)
+                1
         match cmd.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) with
         | [| "rfkill"; "on" |] -> trans.SetRfkill true; 0
         | [| "rfkill"; "off" |] -> trans.SetRfkill false; 0
@@ -87,23 +104,17 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
             log 0 "fault-inject: disarmed SCD_QUEUE_CONFIG remove failure"
             0
         | [| arg |] when arg.StartsWith("fail-scd-remove:", StringComparison.Ordinal) ->
-            let countStr = arg.Substring("fail-scd-remove:".Length)
-            match Int32.TryParse(countStr, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
-            | true, 0 ->
-                fw.FailScdRemoveCount <- 0
-                log 0 "fault-inject: disarmed SCD_QUEUE_CONFIG remove failure"
-                0
-            | true, 1 ->
-                fw.FailScdRemoveCount <- 1
-                log 0 "fault-inject: armed one-shot SCD_QUEUE_CONFIG remove failure"
-                0
-            | true, n when n > 1 ->
-                fw.FailScdRemoveCount <- n
-                log 0 ($"fault-inject: armed {n} SCD_QUEUE_CONFIG remove failures")
-                0
-            | _ ->
-                log 1 ("unknown control command: " + cmd)
-                1
+            setFault "SCD_QUEUE_CONFIG remove" (fun n -> fw.FailScdRemoveCount <- n) (arg.Substring("fail-scd-remove:".Length))
+        | [| "fail-init-cmd" |] | [| "fail-init-cmd"; "on" |] ->
+            fw.FailInitCmdCount <- 1
+            log 0 "fault-inject: armed one-shot INIT_CMD failure"
+            0
+        | [| "fail-init-cmd"; "off" |] ->
+            fw.FailInitCmdCount <- 0
+            log 0 "fault-inject: disarmed INIT_CMD failure"
+            0
+        | [| arg |] when arg.StartsWith("fail-init-cmd:", StringComparison.Ordinal) ->
+            setFault "INIT_CMD" (fun n -> fw.FailInitCmdCount <- n) (arg.Substring("fail-init-cmd:".Length))
         | [| "status" |] -> log 0 (fw.Trans.Summary()); log 0 (env.Control "aps"); 0
         | a when a.Length >= 1 && (a.[0] = "ap" || a.[0] = "aps") -> log 0 (env.Control(cmd.Trim())); 0
         | _ -> log 1 ("unknown control command: " + cmd); 1

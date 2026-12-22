@@ -19,6 +19,7 @@ let mtIntSta = 0xd4200
 let mtIntEna = 0xd4204
 let mtGloCfg = 0xd4208
 let mtRstDtx = 0xd420c
+let mtRstDrx = 0xd4280
 let mtPcieIntEna = 0x10188
 let mtLpctl = 0xe0010
 let mtConnMisc = 0xe00f0
@@ -287,6 +288,8 @@ let mtRxRingInit (state0: MtState) (ring: int) (n: int) (b: KPtr) : KPtr =
 
 let mtDmaInit (state0: MtState) =
     mtW state0 mtGloCfg (mtR state0 mtGloCfg &&& ~~~5)
+    mtW state0 mtRstDtx -1
+    mtW state0 mtRstDrx -1
     if kIsNull state0.Tx0 then
         state0.Tx0 <- iwlDma (mtTxDataN * 16)
         state0.Tx0Buf <- iwlDma (mtTxDataN * 128)
