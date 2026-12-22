@@ -77,6 +77,9 @@ type private VgState = {
     mutable Damage: VgBox
     mutable Front: int
     Buffers: VgBuffer[]
+    mutable Features: uint64
+    mutable VirglEnabled: bool
+    mutable Virgl: HvGpuVirgl.VirglState option
 }
 
 let private vgEmpty = { X0 = 0; Y0 = 0; X1 = 0; Y1 = 0 }
@@ -124,6 +127,47 @@ let private vgUnref (s: VgState) (p: KPtr) =
     kZero p vgResourceBytes
 
 let private vgFormatOk f = f = 1 || f = 2 || f = 3 || f = 4 || f = 67 || f = 68 || f = 121 || f = 134
+
+let hvGpuVirglFeature = HvGpuVirgl.VIRTIO_GPU_F_VIRGL
+
+let private vgNegotiateFeatures (s: VgState) (guestFeatures: uint64) =
+    let negotiated = guestFeatures &&& HvGpuVirgl.VIRTIO_GPU_F_VIRGL
+    s.Features <- negotiated
+    if (negotiated &&& HvGpuVirgl.VIRTIO_GPU_F_VIRGL) <> 0UL then
+        s.VirglEnabled <- true
+        s.Virgl <- Some (HvGpuVirgl.createState ())
+    else
+        s.VirglEnabled <- false
+        s.Virgl <- None
+    negotiated
+
+let private vgIsVirglCmd (typ: int) =
+    typ = HvGpuVirgl.VIRTIO_GPU_CMD_GET_CAPSET_INFO
+    || typ = HvGpuVirgl.VIRTIO_GPU_CMD_GET_CAPSET
+    || (typ >= HvGpuVirgl.VIRTIO_GPU_CMD_CTX_CREATE && typ <= HvGpuVirgl.VIRTIO_GPU_CMD_SUBMIT_3D)
+
+let private vgSubmitVirgl (s: VgState) (q: KPtr) (len: int<bytes>) =
+    match s.Virgl with
+    | None -> vgErr, 24<bytes>
+    | Some vs ->
+        let reqLen = int len
+        if reqLen < HvGpuVirgl.VIRTIO_GPU_HDR_SIZE || reqLen > int vgMaxRequest then
+            vgInvalidParam, 24<bytes>
+        else
+            let req = Array.zeroCreate<byte> reqLen
+            let mutable i = 0
+            while i < reqLen do
+                req.[i] <- byte (kRd8 q (i * 1<bytes>) &&& 0xFF)
+                i <- i + 1
+            let resp = HvGpuVirgl.processControl vs req None
+            let copyLen = min resp.Length (int vgMaxResponse)
+            let mutable j = 0
+            while j < copyLen do
+                kWr8 s.Response (j * 1<bytes>) (int resp.[j] &&& 0xFF)
+                j <- j + 1
+            let rc = if copyLen >= 4 then kRd32 s.Response 0<bytes> else vgErr
+            let outLen = max 24 copyLen * 1<bytes>
+            rc, outLen
 
 let private vgCreate (s: VgState) (q: KPtr) =
     let id = kRd32 q 24<bytes>
@@ -543,10 +587,17 @@ let private vgControl (s: VgState) (q: KPtr) (len: int<bytes>) =
             responseLen <- 408<bytes>
             0x1101
         elif typ = 0x0101 && len >= 40<bytes> then vgCreate s q
+        elif s.VirglEnabled && vgIsVirglCmd typ then
+            let vrc, vlen = vgSubmitVirgl s q len
+            responseLen <- vlen
+            vrc
         elif typ = 0x0102 && len >= 32<bytes> then
             let id = kRd32 q 24<bytes>
             let p = vgGet s id
-            if kIsNull p then vgInvalidResource
+            if kIsNull p then
+                match s.Virgl with
+                | Some vs when s.VirglEnabled -> HvGpuVirgl.handleResourceUnref vs (uint32 id)
+                | _ -> vgInvalidResource
             else
                 if id = s.CursorId then
                     let old = vgCursorBox s
@@ -879,6 +930,7 @@ let private vgReset (s: VgState) =
     vgFreePages s.Cursor vgCursorPages
     s.Cursor <- kptrNull
     s.Damage <- vgEmpty
+    if s.VirglEnabled then s.Virgl <- Some (HvGpuVirgl.createState ())
 
 let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoint) (tabEv: SendEndpoint) (width: int) (height: int) (acpiPower: bool) =
     bufCapStrict ()
@@ -905,7 +957,9 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
               Keyboard = kbdEv; Tablet = tabEv; InputMsg = 0; InputTo = 0; Damage = vgEmpty; Front = -1
               Buffers = [| { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty }
                            { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty }
-                           { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty } |] }
+                           { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty } |]
+              Features = 0UL; VirglEnabled = false; Virgl = None }
+        vgNegotiateFeatures s 0UL |> ignore
         let connected = gpuClientAvailable s.Compositor
         if connected then vioBackendSend up slot VIO_CODE_READY
         else putS "[HV] guest compositor connection failed\n"

@@ -176,6 +176,12 @@ let mutable private supplies : Battery.Supply[] = [||]
 let mutable private refreshSupplies = false
 [<PerProc>]
 let mutable private zones : ThermalZone[] = [||]
+[<PerProc>]
+let mutable private thermalStates : AcpiThermal.ThermalZoneState option[] = [||]
+[<PerProc>]
+let mutable private backlightState : Backlight.BacklightState option = None
+[<PerProc>]
+let mutable private powerPolicy : AcpiPower.PowerState option = None
 
 let private bindSupplies () =
     let ac = abOfString "ACPI0003"
@@ -1266,13 +1272,116 @@ let private thermalLine (z: ThermalZone) boot =
         outHex (int64 z.Crossed)
     nl ()
 
+let private optTripDk (raw: int64) : int option =
+    if AcpiThermal.isValidRawDecikelvin raw then Some (int raw) else None
+
+let private thermalConfigOfZone (z: ThermalZone) : AcpiThermal.ThermalZoneConfig =
+    let crt = optTripDk z.Trips.[0]
+    let rawHot = optTripDk z.Trips.[1]
+    let hot =
+        match crt, rawHot with
+        | Some c, Some h when h > c -> Some c
+        | _ -> rawHot
+    let psv = optTripDk z.Trips.[2]
+    let active = Array.zeroCreate AcpiThermal.activeTripCount
+    let mutable prev = -1
+    for i = 0 to AcpiThermal.activeTripCount - 1 do
+        match optTripDk z.Trips.[3 + i] with
+        | Some dk when prev < 0 || dk <= prev ->
+            active.[i] <- Some dk
+            prev <- dk
+        | _ -> active.[i] <- None
+    { Name = "TZ"
+      CriticalDk = crt
+      HotDk = hot
+      PassiveDk = psv
+      ActiveDk = active
+      Tc1 = 4
+      Tc2 = 3
+      TspDs = AcpiThermal.defaultTspDs
+      HysteresisDk = AcpiThermal.defaultHysteresisDk
+      MaxConsecutiveFaults = AcpiThermal.defaultMaxConsecutiveFaults }
+
+let private thermalSnapshotOf (z: ThermalZone) (stOpt: AcpiThermal.ThermalZoneState option) : AcpiPower.ThermalSnapshot =
+    match stOpt with
+    | Some st ->
+        { TempDk = st.LastValidTempDk
+          ActiveLevel = st.ActiveLevel
+          PassiveActive = st.PassiveActive
+          PassiveThrottlePct = st.PassiveThrottle
+          HotActive = st.HotActive
+          CriticalActive = st.CriticalActive
+          FailClosed = st.FailClosed }
+    | None ->
+        { TempDk = optTripDk z.Temperature
+          ActiveLevel = -1
+          PassiveActive = (z.Crossed &&& 4) <> 0
+          PassiveThrottlePct = if (z.Crossed &&& 4) <> 0 then 50 else 0
+          HotActive = (z.Crossed &&& 2) <> 0
+          CriticalActive = (z.Crossed &&& 1) <> 0
+          FailClosed = false }
+
+let private applyPowerDirectives (dirs: AcpiPower.PowerDirective[]) =
+    for d in dirs do
+        match d with
+        | AcpiPower.DirSetBacklight levelPct
+        | AcpiPower.DirDimDisplay (_, levelPct) ->
+            match backlightState with
+            | Some bs ->
+                match Backlight.setBrightness Backlight.fullCap bs levelPct with
+                | Backlight.BlOk (next, _) -> backlightState <- Some next
+                | Backlight.BlErr _ -> ()
+            | None -> ()
+        | _ -> ()
+
+let private stepPowerPolicy (ev: AcpiPower.PowerEvent) =
+    match powerPolicy with
+    | Some st ->
+        match AcpiPower.step st ev with
+        | AcpiPower.PowerOk (next, dirs) ->
+            powerPolicy <- Some next
+            applyPowerDirectives dirs
+        | AcpiPower.PowerErr _ -> ()
+    | None -> ()
+
+let private initPowerPolicy () =
+    match AcpiPower.createState (AcpiPower.defaultPolicyConfig ()) AcpiPower.SupplyUnknown with
+    | AcpiPower.PowerOk st -> powerPolicy <- Some st
+    | AcpiPower.PowerErr _ -> powerPolicy <- None
+
+let initBacklightFromBcl (rawBcl: int[]) (maxDuty: int) (minNonZeroDuty: int) =
+    match Backlight.parseBcl rawBcl, Backlight.createPwmConfig maxDuty minNonZeroDuty Backlight.Quadratic with
+    | Backlight.BlOk table, Backlight.BlOk pwm ->
+        backlightState <- Some (Backlight.createState table pwm Backlight.AcPower)
+        true
+    | _ -> false
+
+let setBacklightLevel (level: int) =
+    match backlightState with
+    | Some bs ->
+        match Backlight.setBrightness Backlight.fullCap bs level with
+        | Backlight.BlOk (next, chosen) ->
+            backlightState <- Some next
+            chosen
+        | Backlight.BlErr _ -> -1
+    | None -> -1
+
 let private serviceThermal boot =
     if zones.Length > 0 then
         let now = int64 (nowMs ())
-        for z in zones do
+        for i = 0 to zones.Length - 1 do
+            let z = zones.[i]
             let before = z.Crossed
             if thermalSample z now then
                 thermalLine z boot
+                if i < thermalStates.Length then
+                    match thermalStates.[i] with
+                    | Some st when z.Temperature >= 0L ->
+                        let nextSt, _ = AcpiThermal.evaluateSample st z.Temperature
+                        thermalStates.[i] <- Some nextSt
+                        stepPowerPolicy (AcpiPower.ThermalUpdated (thermalSnapshotOf z (Some nextSt)))
+                    | _ ->
+                        stepPowerPolicy (AcpiPower.ThermalUpdated (thermalSnapshotOf z None))
                 let rising = z.Crossed &&& ~~~before
                 if rising &&& 3 <> 0 then
                     let event = if rising &&& 1 <> 0 then 0xF0 else 0xF1
@@ -1288,6 +1397,12 @@ let private bindThermal () =
         if nsType.[n] = tyThermal then found <- thermalZone n :: found
         n <- nsWalkNext 0 n
     zones <- List.toArray found
+    let states = Array.create zones.Length None
+    for i = 0 to zones.Length - 1 do
+        match AcpiThermal.createZone (thermalConfigOfZone zones.[i]) with
+        | AcpiThermal.ThermalOk st -> states.[i] <- Some st
+        | AcpiThermal.ThermalErr _ -> states.[i] <- None
+    thermalStates <- states
     serviceThermal true
 
 // The interpreter keeps its state (namespace arrays, objects, dispatch
@@ -1346,6 +1461,7 @@ let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), 
     yield_ ()
     sciInit hw.Mode fadt routes.IsaGsi sci
     logGpes ()
+    initPowerPolicy ()
     bindThermal ()
     bindSupplies ()
     acpiHeapLine ()
