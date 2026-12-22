@@ -4573,7 +4573,1016 @@ let testWave6 () =
             && activeGuestResourceCount hHop = 0)
 
 // ============================================================================
-// 24. Built-in bootProbe ()
+// 24. Wave 7: Flat CabiVariant, Compound borrow<T> Rejection, Mixed-Width Padding
+// ============================================================================
+
+let testWave7 () =
+    let opI32Eqz = [| 0x45uy |]
+    let opI32Mul = [| 0x6Cuy |]
+    let opI32Load8U (off: int) = cat [ [| 0x2Duy; 0x00uy |]; lebU32 (uint32 off) ]
+    let lebI64 (v: int64) : byte[] = lebI32 (int v)
+    let compExportCoreFunc (name: string) (idx: int) : byte[] =
+        cat [ [| 0x00uy |]; wasmName name; [| 0x00uy; 0x00uy |]; lebU32 (uint32 idx); [| 0x00uy |] ]
+    let compVariantType (cases: (string * byte[] option) list) : byte[] =
+        let encCase (nm, ptOpt) =
+            match ptOpt with
+            | None -> cat [ wasmName nm; [| 0x00uy; 0x00uy |] ]
+            | Some pt -> cat [ wasmName nm; [| 0x01uy |]; pt; [| 0x00uy |] ]
+        cat ([ [| 0x71uy |]; lebU32 (uint32 cases.Length) ] @ (cases |> List.map encCase))
+    let reallocBody =
+        codeBody [ (1, i32t) ] (cat [
+            opI32Const 0; opI32Load 0
+            opLocalGet 2; opI32Const 1; opI32Sub; opI32Add
+            opI32Const 0; opLocalGet 2; opI32Sub; [| 0x71uy |]
+            opLocalTee 4
+            opI32Const 0; opLocalGet 4; opLocalGet 3; opI32Add; opI32Store 0
+            opLocalGet 4
+        ])
+    // Reusable memory + realloc + dtor module (mem[0] = bump ptr 512, mem[4] = dtor count)
+    let memDtorModW7 =
+        buildWasm
+            [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ]                   // 0: cabi_realloc
+              funcType [ i32t ] []                                           // 1: dtor
+              funcType [] [ i32t ]                                           // 2: dtor_count
+              funcType [ i32t ] [ i32t ]                                     // 3: load32
+              funcType [ i32t; i32t ] []                                     // 4: store32
+              funcType [ i32t ] [ i64t ]                                     // 5: load64
+              funcType [ i32t; i64t ] []                                     // 6: store64
+              funcType [ i32t; i32t ] [] ]                                   // 7: store8
+            []
+            [ 0; 1; 2; 3; 4; 5; 6; 7 ] 1 1
+            [ expMem "memory" 0
+              expFunc "cabi_realloc" 0
+              expFunc "dtor" 1
+              expFunc "dtor_count" 2
+              expFunc "load32" 3
+              expFunc "store32" 4
+              expFunc "load64" 5
+              expFunc "store64" 6
+              expFunc "store8" 7 ]
+            [ reallocBody
+              codeBody [] (cat [ opI32Const 4; opI32Const 4; opI32Load 0; opI32Const 1; opI32Add; opI32Store 0 ])
+              codeBody [] (cat [ opI32Const 4; opI32Load 0 ])
+              codeBody [] (cat [ opLocalGet 0; opI32Load 0 ])
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Store 0 ])
+              codeBody [] (cat [ opLocalGet 0; [| 0x29uy; 0x03uy; 0x00uy |] ])
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; [| 0x37uy; 0x03uy; 0x00uy |] ])
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; [| 0x3Auy; 0x00uy; 0x00uy |] ]) ]
+            [ dataSeg 0 [| 0x00uy; 0x02uy; 0x00uy; 0x00uy |] ] // mem[0] = 512
+
+    // --- A. Direct unit checks of CabiVariant flat lowering/lifting & dirty-slot zeroing ---
+    let mixedVar =
+        CabiVariant [|
+            { Name = "empty"; Payload = None }
+            { Name = "num"; Payload = Some CabiU32 }
+            { Name = "wide"; Payload = Some CabiU64 }
+            { Name = "text"; Payload = Some CabiString }
+            { Name = "f"; Payload = Some CabiF32 }
+            { Name = "d"; Payload = Some CabiF64 }
+        |]
+    let memW7 = Array.zeroCreate<byte> 4096
+    let bumpW7 = match createCabiBump 64 3072 memW7.Length with Ok b -> b | Err e -> failwith (sprintf "bumpW7: %A" e)
+    let allocW7 = cabiAllocOfBump bumpW7
+    let memViewW7 = Some (struct (memW7, memW7.Length))
+    check "w7-flat-variant-type-width" (cabiFlatType mixedVar = Ok [| 0x7Fuy; 0x7Euy; 0x7Fuy |])
+
+    let checkDirtyFlatVariant (label: string) (v: CabiVal) (expectedFlat: int64[]) =
+        let out = Array.create 5 -1L
+        match cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar v out 0 with
+        | Err e -> check (sprintf "%s-lower (%A)" label e) false
+        | Ok nextPos ->
+            let padOk =
+                nextPos = 3
+                && out.[3] = -1L && out.[4] = -1L
+                && Array.forall2 (=) (Array.sub out 0 3) expectedFlat
+            check (sprintf "%s-lower-pad" label) padOk
+            match cabiLiftFlatValue memViewW7 mixedVar out 0 with
+            | Ok (struct (lv, liftPos)) ->
+                check (sprintf "%s-lift" label) (liftPos = 3 && lv = v)
+            | Err e -> check (sprintf "%s-lift (%A)" label e) false
+
+    checkDirtyFlatVariant "w7-fv-empty" (CValVariant (0, None)) [| 0L; 0L; 0L |]
+    checkDirtyFlatVariant "w7-fv-num" (CValVariant (1, Some (CValU32 0x12345678u))) [| 1L; 0x12345678L; 0L |]
+    checkDirtyFlatVariant "w7-fv-wide" (CValVariant (2, Some (CValU64 0xFEDCBA9876543210UL))) [| 2L; int64 0xFEDCBA9876543210UL; 0L |]
+    checkDirtyFlatVariant "w7-fv-f32-neg" (CValVariant (4, Some (CValF32 0xBFC00000u))) [| 4L; 0xBFC00000L; 0L |]
+    checkDirtyFlatVariant "w7-fv-f64-neg" (CValVariant (5, Some (CValF64 0xFFF0000000000000UL))) [| 5L; int64 0xFFF0000000000000UL; 0L |]
+
+    let strOut = Array.create 5 -1L
+    check "w7-fv-string-roundtrip" (
+        match cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar (CValVariant (3, Some (CValString "w7-str"))) strOut 0 with
+        | Ok 3 ->
+            match cabiLiftFlatValue memViewW7 mixedVar strOut 0 with
+            | Ok (struct (CValVariant (3, Some (CValString "w7-str")), 3)) -> strOut.[3] = -1L
+            | _ -> false
+        | _ -> false)
+
+    let nanOut = Array.create 3 -1L
+    check "w7-fv-nan-canon" (
+        match cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar (CValVariant (4, Some (CValF32 0x7FC01234u))) nanOut 0 with
+        | Ok 3 when nanOut.[1] = 0x7FC00000L && nanOut.[2] = 0L ->
+            let dirtyNan = [| 4L; 0xFFFF_FFFF_7F80_0001L; 999L |]
+            cabiLiftFlatValue memViewW7 mixedVar dirtyNan 0 = Ok (struct (CValVariant (4, Some (CValF32 0x7FC00000u)), 3))
+        | _ -> false)
+
+    let optVar = CabiOption mixedVar
+    let optOut = Array.create 6 -1L
+    check "w7-fv-nested-opt-and-tail" (
+        match cabiLowerFlatValue (Some allocW7) memViewW7 optVar (CValOption (Some (CValVariant (1, Some (CValU32 77u))))) optOut 0 with
+        | Ok 4 ->
+            match cabiLowerFlatValue (Some allocW7) memViewW7 CabiU32 (CValU32 999u) optOut 4 with
+            | Ok 5 ->
+                optOut.[0] = 1L && optOut.[1] = 1L && optOut.[2] = 77L && optOut.[3] = 0L && optOut.[4] = 999L
+                && (match cabiLiftFlatValue memViewW7 optVar optOut 0 with
+                    | Ok (struct (CValOption (Some (CValVariant (1, Some (CValU32 77u)))), 4)) ->
+                        cabiLiftFlatValue memViewW7 CabiU32 optOut 4 = Ok (struct (CValU32 999u, 5))
+                    | _ -> false)
+            | _ -> false
+        | _ -> false)
+
+    check "w7-fv-reject-oob-disc-lift" (cabiLiftFlatValue memViewW7 mixedVar [| 6L; 0L; 0L |] 0 = Err Inval)
+    check "w7-fv-reject-neg-disc-lift" (cabiLiftFlatValue memViewW7 mixedVar [| -1L; 0L; 0L |] 0 = Err Inval)
+    check "w7-fv-reject-short-lift" (cabiLiftFlatValue memViewW7 mixedVar [| 0L; 0L |] 0 = Err Inval)
+    check "w7-fv-reject-oob-disc-lower" (cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar (CValVariant (6, None)) (Array.zeroCreate 3) 0 = Err Inval)
+    check "w7-fv-reject-neg-disc-lower" (cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar (CValVariant (-1, None)) (Array.zeroCreate 3) 0 = Err Inval)
+    check "w7-fv-reject-payload-on-unit" (cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar (CValVariant (0, Some (CValU32 1u))) (Array.zeroCreate 3) 0 = Err Inval)
+    check "w7-fv-reject-missing-payload" (cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar (CValVariant (1, None)) (Array.zeroCreate 3) 0 = Err Inval)
+    check "w7-fv-reject-short-lower" (cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar (CValVariant (0, None)) (Array.zeroCreate 2) 0 = Err Inval)
+
+    // --- B. Variant carrying own<R> / borrow<R> / mixed-width payloads across TypedBridge ---
+    let vTypeDef =
+        compVariantType [ ("empty", None); ("own", Some [| 0x01uy |]); ("brw", Some [| 0x02uy |]); ("wide", Some [| 0x77uy |]) ]
+    let vStrTypeDef =
+        compVariantType [ ("none", None); ("code", Some [| 0x79uy |]); ("text", Some [| 0x73uy |]); ("own", Some [| 0x01uy |]) ]
+
+    let varCalleeLogic =
+        buildWasm
+            [ funcType [ i32t ] []                                           // 0: drop
+              funcType [ i32t ] [ i32t ]                                     // 1: new / rep
+              funcType [ i32t; i32t; i32t; i32t ] [ i32t ]                   // 2: realloc
+              funcType [ i32t; i64t ] [ i64t ]                               // 3: take_v
+              funcType [ i32t; i64t ] [ i32t ]                               // 4: make_v -> retptr
+              funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]                 // 5: take_vstr
+            [ impFunc "r" "drop" 0; impFunc "r" "new" 1; impFunc "r" "rep" 1 ]
+            [ 2; 3; 3; 4; 5 ] 1 1
+            [ expMem "memory" 0
+              expFunc "cabi_realloc" 3
+              expFunc "take_v" 4
+              expFunc "take_v_trap" 5
+              expFunc "make_v" 6
+              expFunc "take_vstr" 7 ]
+            [ reallocBody
+              codeBody [ (2, i32t); (1, i64t) ] (cat [
+                  opLocalGet 0; opI32Eqz;
+                  [| 0x04uy; 0x7Euy |];
+                      opLocalGet 1; [| 0x42uy; 0x00uy; 0x52uy |];
+                      [| 0x04uy; 0x40uy |]; [| 0x00uy |]; [| 0x0Buy |];
+                      [| 0x42uy |]; lebI64 1111L;
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 1; [| 0x46uy |];
+                  [| 0x04uy; 0x7Euy |];
+                      opLocalGet 1; [| 0xA7uy |]; opLocalTee 2; opCall 2; opLocalSet 3;
+                      opLocalGet 2; opCall 0;
+                      opLocalGet 3; [| 0xADuy |];
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 2; [| 0x46uy |];
+                  [| 0x04uy; 0x7Euy |];
+                      opLocalGet 1; [| 0xA7uy |]; opCall 2; [| 0xADuy |];
+                  [| 0x05uy |];
+                      opLocalGet 1;
+                  [| 0x0Buy; 0x0Buy; 0x0Buy |]
+              ])
+              codeBody [] [| 0x00uy |]
+              codeBody [] (cat [
+                  opI32Const 128; opLocalGet 0; [| 0x3Auy; 0x00uy; 0x00uy |];
+                  opLocalGet 0; opI32Const 1; [| 0x46uy |];
+                  [| 0x04uy; 0x40uy |];
+                      opI32Const 128; opLocalGet 1; [| 0xA7uy |]; opCall 1; [| 0x36uy; 0x02uy; 0x08uy |];
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 2; [| 0x46uy |];
+                  [| 0x04uy; 0x40uy |];
+                      opI32Const 128; opLocalGet 1; [| 0xA7uy |]; opCall 1; [| 0x36uy; 0x02uy; 0x08uy |];
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 3; [| 0x46uy |];
+                  [| 0x04uy; 0x40uy |];
+                      opI32Const 128; opLocalGet 1; [| 0x37uy; 0x03uy; 0x08uy |];
+                  [| 0x0Buy; 0x0Buy; 0x0Buy |];
+                  opI32Const 128
+              ])
+              codeBody [ (1, i32t) ] (cat [
+                  opLocalGet 0; opI32Eqz;
+                  [| 0x04uy; 0x7Fuy |];
+                      opLocalGet 1; opLocalGet 2; [| 0x72uy |];
+                      [| 0x04uy; 0x40uy |]; [| 0x00uy |]; [| 0x0Buy |];
+                      opLocalGet 3;
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 1; [| 0x46uy |];
+                  [| 0x04uy; 0x7Fuy |];
+                      opLocalGet 2;
+                      [| 0x04uy; 0x40uy |]; [| 0x00uy |]; [| 0x0Buy |];
+                      opLocalGet 1; opLocalGet 3; opI32Add;
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 2; [| 0x46uy |];
+                  [| 0x04uy; 0x7Fuy |];
+                      opLocalGet 1; opI32Load8U 0; opI32Const 100; opI32Mul;
+                      opLocalGet 2; opI32Const 10; opI32Mul; opI32Add;
+                      opLocalGet 3; opI32Add;
+                  [| 0x05uy |];
+                      opLocalGet 2;
+                      [| 0x04uy; 0x40uy |]; [| 0x00uy |]; [| 0x0Buy |];
+                      opLocalGet 1; opCall 2; opLocalSet 4;
+                      opLocalGet 1; opCall 0;
+                      opLocalGet 4; opLocalGet 3; opI32Add;
+                  [| 0x0Buy; 0x0Buy; 0x0Buy |]
+              ]) ]
+            [ dataSeg 0 [| 0x00uy; 0x02uy; 0x00uy; 0x00uy |] ]
+
+    let varCalleeNested =
+        buildComponent [
+            compImportSec [ cat [ compName false "r"; [| 0x03uy; 0x01uy |] ] ]     // type 0: R
+            compCoreModSec varCalleeLogic                                           // coreMod 0
+            compTypeSec [
+                [| 0x69uy; 0x00uy |]                                                // type 1: own<R>
+                [| 0x68uy; 0x00uy |]                                                // type 2: borrow<R>
+                vTypeDef                                                            // type 3: v
+                vStrTypeDef                                                         // type 4: vstr
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x03uy; 0x00uy; 0x77uy |] ] // type 5: (v)->u64
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "m"; [| 0x79uy |]; wasmName "x"; [| 0x77uy; 0x00uy; 0x03uy |] ] // type 6: (u32,u64)->v
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "x"; [| 0x04uy |]; wasmName "t"; [| 0x79uy; 0x00uy; 0x79uy |] ] // type 7: (vstr,u32)->u32
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                              // coreFunc 0
+                compCanonResourceDrop 0                                             // coreFunc 1
+                compCanonResourceRep 0                                              // coreFunc 2
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("drop", 0x00uy, 1); ("new", 0x00uy, 0); ("rep", 0x00uy, 2)
+                ]                                                                   // coreInst 0
+                compCoreInstInstantiate 0 [ ("r", 0) ]                              // coreInst 1
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x02uy 1 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 1 "cabi_realloc"                         // coreFunc 3
+                compAliasCoreExport 0x00uy 1 "take_v"                               // coreFunc 4
+                compAliasCoreExport 0x00uy 1 "take_v_trap"                          // coreFunc 5
+                compAliasCoreExport 0x00uy 1 "make_v"                               // coreFunc 6
+                compAliasCoreExport 0x00uy 1 "take_vstr"                            // coreFunc 7
+            ]
+            compCanonSec [
+                compCanonLift 4 [] 5                                                // compFunc 0: take_v
+                compCanonLift 5 [] 5                                                // compFunc 1: take_v_trap
+                compCanonLift 6 [ compCanonOptMem 0 ] 6                             // compFunc 2: make_v
+                compCanonLift 7 [ compCanonOptMem 0; compCanonOptRealloc 3 ] 7      // compFunc 3: take_vstr
+            ]
+            compExportSec [
+                compExport false "take_v" 0x01uy 0
+                compExport false "take_v_trap" 0x01uy 1
+                compExport false "make_v" 0x01uy 2
+                compExport false "take_vstr" 0x01uy 3
+            ]
+        ]
+
+    let varCallerLogic =
+        buildWasm
+            [ funcType [ i32t ] []                                           // 0: drop
+              funcType [ i32t ] [ i32t ]                                     // 1: new / rep
+              funcType [ i32t; i64t ] [ i64t ]                               // 2: imp take_v
+              funcType [ i32t; i64t; i32t ] []                               // 3: imp make_v
+              funcType [ i32t; i32t; i32t; i32t ] [ i32t ]                   // 4: imp take_vstr
+              funcType [ i32t ] [ i32t ]                                     // 5: load32
+              funcType [ i32t; i32t ] []                                     // 6: store32
+              funcType [ i32t ] [ i64t ]                                     // 7: load64
+              funcType [ i32t; i32t ] []                                     // 8: store8
+              funcType [ i32t; i64t ] [ i64t ]                               // 9: test_take_v / trap / make_v
+              funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]                 // 10: test_take_vstr
+            [ impFunc "r" "drop" 0; impFunc "r" "new" 1; impFunc "r" "rep" 1
+              impFunc "b" "take_v" 2; impFunc "b" "take_v_trap" 2
+              impFunc "b" "make_v" 3; impFunc "b" "take_vstr" 4
+              impFunc "m" "load32" 5; impFunc "m" "store32" 6
+              impFunc "m" "load64" 7; impFunc "m" "store8" 8 ]
+            [ 9; 9; 9; 10 ] 0 0
+            [ expFunc "test_take_v" 11
+              expFunc "test_take_v_brw_trap" 12
+              expFunc "test_make_v" 13
+              expFunc "test_take_vstr" 14 ]
+            [ codeBody [ (1, i32t); (1, i64t) ] (cat [
+                  opLocalGet 0; opI32Eqz;
+                  [| 0x04uy; 0x7Euy |];
+                      opI32Const 0; [| 0x42uy |]; lebI64 999L; opCall 3;
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 1; [| 0x46uy |];
+                  [| 0x04uy; 0x7Euy |];
+                      opI32Const 1; opLocalGet 1; [| 0xA7uy |]; opCall 1; [| 0xADuy |]; opCall 3;
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 2; [| 0x46uy |];
+                  [| 0x04uy; 0x7Euy |];
+                      opLocalGet 1; [| 0xA7uy |]; opCall 1; opLocalSet 2;
+                      opI32Const 2; opLocalGet 2; [| 0xADuy |]; opCall 3; opLocalSet 3;
+                      opLocalGet 2; opCall 0;
+                      opLocalGet 3;
+                  [| 0x05uy |];
+                      opLocalGet 0; opLocalGet 1; opCall 3;
+                  [| 0x0Buy; 0x0Buy; 0x0Buy |]
+              ])
+              codeBody [ (1, i32t) ] (cat [
+                  opLocalGet 1; [| 0xA7uy |]; opCall 1; opLocalTee 2;
+                  opI32Const 2; opLocalGet 2; [| 0xADuy |]; opCall 4
+              ])
+              codeBody [ (1, i32t); (1, i64t) ] (cat [
+                  opLocalGet 0; opLocalGet 1; opI32Const 32; opCall 5;
+                  opLocalGet 0; opI32Const 1; [| 0x46uy |];
+                  [| 0x04uy; 0x7Euy |];
+                      opI32Const 40; opCall 7; opLocalTee 2; opCall 2; [| 0xADuy |]; opLocalSet 3;
+                      opLocalGet 2; opCall 0;
+                      opLocalGet 3;
+                  [| 0x05uy |];
+                      opI32Const 40; opCall 9;
+                  [| 0x0Buy |]
+              ])
+              codeBody [] (cat [
+                  opLocalGet 0; opI32Const 2; [| 0x46uy |];
+                  [| 0x04uy; 0x7Fuy |];
+                      opI32Const 64; opI32Const 104; opCall 10;
+                      opI32Const 65; opI32Const 105; opCall 10;
+                      opI32Const 2; opI32Const 64; opI32Const 2; opLocalGet 3; opCall 6;
+                  [| 0x05uy |];
+                  opLocalGet 0; opI32Const 3; [| 0x46uy |];
+                  [| 0x04uy; 0x7Fuy |];
+                      opI32Const 3; opLocalGet 1; opCall 1; opI32Const 0x7777; opLocalGet 3; opCall 6;
+                  [| 0x05uy |];
+                      opLocalGet 0; opLocalGet 1; opLocalGet 2; opLocalGet 3; opCall 6;
+                  [| 0x0Buy; 0x0Buy |]
+              ]) ]
+            []
+
+    let varRootComp =
+        buildComponent [
+            compCoreModSec memDtorModW7                                             // coreMod 0
+            compCoreModSec varCallerLogic                                           // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                        // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"                         // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor"                                 // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "dtor_count"                           // coreFunc 2
+                compAliasCoreExport 0x00uy 0 "load32"                               // coreFunc 3
+                compAliasCoreExport 0x00uy 0 "store32"                              // coreFunc 4
+                compAliasCoreExport 0x00uy 0 "load64"                               // coreFunc 5
+                compAliasCoreExport 0x00uy 0 "store8"                               // coreFunc 6
+            ]
+            compTypeSec [ compTypeResource i32t (Some 1) ]                          // type 0: R
+            compCanonSec [
+                compCanonResourceNew 0                                              // coreFunc 7
+                compCanonResourceRep 0                                              // coreFunc 8
+                compCanonResourceDrop 0                                             // coreFunc 9
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("new", 0x00uy, 7); ("rep", 0x00uy, 8); ("drop", 0x00uy, 9)
+                ]                                                                   // coreInst 1 (r)
+                compCoreInstFromExports [
+                    ("load32", 0x00uy, 3); ("store32", 0x00uy, 4)
+                    ("load64", 0x00uy, 5); ("store8", 0x00uy, 6)
+                ]                                                                   // coreInst 2 (m)
+            ]
+            (0x04uy, varCalleeNested)                                               // nestedComp 0
+            compInstSec [ compInstInstantiate 0 [ ("r", 0x03uy, None, 0) ] ]        // compInst 0 (b)
+            compAliasSec [
+                compAliasExport 0x01uy 0 "take_v"                                   // compFunc 0
+                compAliasExport 0x01uy 0 "take_v_trap"                              // compFunc 1
+                compAliasExport 0x01uy 0 "make_v"                                   // compFunc 2
+                compAliasExport 0x01uy 0 "take_vstr"                                // compFunc 3
+            ]
+            compCanonSec [
+                compCanonLower 0 []                                                 // coreFunc 10
+                compCanonLower 1 []                                                 // coreFunc 11
+                compCanonLower 2 [ compCanonOptMem 0 ]                              // coreFunc 12
+                compCanonLower 3 [ compCanonOptMem 0; compCanonOptRealloc 0 ]       // coreFunc 13
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("take_v", 0x00uy, 10); ("take_v_trap", 0x00uy, 11)
+                    ("make_v", 0x00uy, 12); ("take_vstr", 0x00uy, 13)
+                ]                                                                   // coreInst 3 (b)
+                compCoreInstInstantiate 1 [ ("r", 1); ("b", 3); ("m", 2) ]          // coreInst 4 (caller)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 4 "test_take_v"                          // coreFunc 14
+                compAliasCoreExport 0x00uy 4 "test_take_v_brw_trap"                 // coreFunc 15
+                compAliasCoreExport 0x00uy 4 "test_make_v"                          // coreFunc 16
+                compAliasCoreExport 0x00uy 4 "test_take_vstr"                       // coreFunc 17
+            ]
+            compExportSec [
+                compExportCoreFunc "test_take_v" 14
+                compExportCoreFunc "test_take_v_brw_trap" 15
+                compExportCoreFunc "test_make_v" 16
+                compExportCoreFunc "test_take_vstr" 17
+                compExportCoreFunc "dtor_count" 2
+            ]
+        ]
+
+    let hVar = createHost emptyCapabilities
+    match instantiateComponent hVar varRootComp 50000 1 with
+    | Err e -> check (sprintf "w7-var-inst (%A)" e) false
+    | Ok lc ->
+        let oVar = componentOwnerId lc
+        check "w7-var-bridge-empty-padded" (
+            callComponentExport lc "test_take_v" [| 0L; 0L |] 20000 |> function Ok r -> r.ReturnValue = 1111L | _ -> false)
+        check "w7-var-bridge-own" (
+            (callComponentExport lc "test_take_v" [| 1L; 3333L |] 20000 |> function Ok r -> r.ReturnValue = 3333L | _ -> false)
+            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 1L | _ -> false)
+            && activeGuestResourceCount hVar = 0)
+        check "w7-var-bridge-borrow" (
+            (callComponentExport lc "test_take_v" [| 2L; 4444L |] 20000 |> function Ok r -> r.ReturnValue = 4444L | _ -> false)
+            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 2L | _ -> false)
+            && activeGuestResourceCount hVar = 0)
+        check "w7-var-bridge-borrow-trap-unwinds" (
+            match callComponentExport lc "test_take_v_brw_trap" [| 2L; 5555L |] 20000 with
+            | Err Inval ->
+                let mutable foundH = 0
+                let mutable foundRT = 0
+                for h = 1 to 16 do
+                    for rt = 1 to 8 do
+                        if foundH = 0 && guestResourceRep hVar oVar rt h = Ok 5555L then
+                            foundH <- h; foundRT <- rt
+                foundH > 0
+                && guestResourceBorrowCount hVar foundH = Ok 0
+                && guestResourceDrop hVar oVar foundRT foundH = Ok ()
+                && activeGuestResourceCount hVar = 0
+            | _ -> false)
+        check "w7-var-bridge-wide-u64" (
+            callComponentExport lc "test_take_v" [| 3L; int64 0x0123456789ABCDEFUL |] 20000
+            |> function Ok r -> r.ReturnValue = int64 0x0123456789ABCDEFUL | _ -> false)
+        check "w7-var-bridge-invalid-disc" (
+            callComponentExport lc "test_take_v" [| 4L; 0L |] 20000 = Err Inval)
+        check "w7-var-bridge-ret-own" (
+            (callComponentExport lc "test_make_v" [| 1L; 6666L |] 20000 |> function Ok r -> r.ReturnValue = 6666L | _ -> false)
+            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 4L | _ -> false)
+            && activeGuestResourceCount hVar = 0)
+        check "w7-var-bridge-ret-borrow-rejected" (
+            callComponentExport lc "test_make_v" [| 2L; 7777L |] 20000 = Err Inval)
+        check "w7-var-bridge-ret-wide" (
+            callComponentExport lc "test_make_v" [| 3L; int64 0xFEDCBA9876543210UL |] 20000
+            |> function Ok r -> r.ReturnValue = int64 0xFEDCBA9876543210UL | _ -> false)
+        check "w7-vstr-none-pad-and-tail" (
+            callComponentExport lc "test_take_vstr" [| 0L; 0xAAAAL; 0xBBBBL; 91L |] 20000
+            |> function Ok r -> r.ReturnValue = 91L | _ -> false)
+        check "w7-vstr-code-pad-and-tail" (
+            callComponentExport lc "test_take_vstr" [| 1L; 42L; 0xCCCCL; 7L |] 20000
+            |> function Ok r -> r.ReturnValue = 49L | _ -> false)
+        check "w7-vstr-text-and-tail" (
+            callComponentExport lc "test_take_vstr" [| 2L; 0L; 0L; 5L |] 20000
+            |> function Ok r -> r.ReturnValue = 10425L | _ -> false)
+        check "w7-vstr-own-pad-and-tail" (
+            (callComponentExport lc "test_take_vstr" [| 3L; 800L; 0L; 12L |] 20000 |> function Ok r -> r.ReturnValue = 812L | _ -> false)
+            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 5L | _ -> false))
+
+    // --- C. Return rejection of list<borrow<R>>, option<borrow<R>>, result<borrow<R>, u32>
+    //        AND result<u32, borrow<R>> (err-branch borrow param + return rejection) across TypedBridge ---
+    let brwCalleeLogic =
+        buildWasm
+            [ funcType [ i32t ] []                                           // 0: drop
+              funcType [ i32t ] [ i32t ]                                     // 1: new / rep
+              funcType [ i32t; i32t; i32t; i32t ] [ i32t ]                   // 2: realloc
+              funcType [ i32t ] [ i32t ]                                     // 3: ret_*_brw(b) -> retptr
+              funcType [ i32t; i32t ] [ i32t ] ]                             // 4: take_res_err_brw
+            [ impFunc "r" "drop" 0; impFunc "r" "new" 1; impFunc "r" "rep" 1 ]
+            [ 2; 3; 3; 3; 3; 4; 4 ] 1 1
+            [ expMem "memory" 0
+              expFunc "cabi_realloc" 3
+              expFunc "ret_list_brw" 4
+              expFunc "ret_opt_brw" 5
+              expFunc "ret_res_ok_brw" 6
+              expFunc "ret_res_err_brw" 7
+              expFunc "take_res_err_brw" 8
+              expFunc "take_res_err_brw_trap" 9 ]
+            [ reallocBody
+              codeBody [] (cat [
+                  opI32Const 64; opLocalGet 0; opI32Store 0;
+                  opI32Const 128; opI32Const 64; opI32Store 0;
+                  opI32Const 128; opI32Const 1; [| 0x36uy; 0x02uy; 0x04uy |];
+                  opI32Const 128
+              ])
+              codeBody [] (cat [
+                  opI32Const 128; opI32Const 1; [| 0x3Auy; 0x00uy; 0x00uy |];
+                  opI32Const 128; opLocalGet 0; [| 0x36uy; 0x02uy; 0x04uy |];
+                  opI32Const 128
+              ])
+              codeBody [] (cat [
+                  opI32Const 128; opI32Const 0; [| 0x3Auy; 0x00uy; 0x00uy |];
+                  opI32Const 128; opLocalGet 0; [| 0x36uy; 0x02uy; 0x04uy |];
+                  opI32Const 128
+              ])
+              codeBody [] (cat [
+                  opI32Const 128; opI32Const 1; [| 0x3Auy; 0x00uy; 0x00uy |];
+                  opI32Const 128; opLocalGet 0; [| 0x36uy; 0x02uy; 0x04uy |];
+                  opI32Const 128
+              ])
+              codeBody [] (cat [
+                  opLocalGet 0; opI32Eqz;
+                  [| 0x04uy; 0x7Fuy |];
+                      opLocalGet 1;
+                  [| 0x05uy |];
+                      opLocalGet 1; opCall 2;
+                  [| 0x0Buy |]
+              ])
+              codeBody [] [| 0x00uy |] ]
+            [ dataSeg 0 [| 0x00uy; 0x02uy; 0x00uy; 0x00uy |] ]
+
+    let brwCalleeNested =
+        buildComponent [
+            compImportSec [ cat [ compName false "r"; [| 0x03uy; 0x01uy |] ] ]     // type 0: R
+            compCoreModSec brwCalleeLogic                                           // coreMod 0
+            compTypeSec [
+                [| 0x68uy; 0x00uy |]                                                // type 1: borrow<R>
+                [| 0x70uy; 0x01uy |]                                                // type 2: list<borrow<R>>
+                [| 0x6Buy; 0x01uy |]                                                // type 3: option<borrow<R>>
+                [| 0x6Auy; 0x01uy; 0x01uy; 0x01uy; 0x79uy |]                        // type 4: result<borrow<R>, u32>
+                [| 0x6Auy; 0x01uy; 0x79uy; 0x01uy; 0x01uy |]                        // type 5: result<u32, borrow<R>>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "b"; [| 0x01uy; 0x00uy; 0x02uy |] ] // type 6
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "b"; [| 0x01uy; 0x00uy; 0x03uy |] ] // type 7
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "b"; [| 0x01uy; 0x00uy; 0x04uy |] ] // type 8
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "b"; [| 0x01uy; 0x00uy; 0x05uy |] ] // type 9
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x05uy; 0x00uy; 0x79uy |] ] // type 10
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                              // coreFunc 0
+                compCanonResourceDrop 0                                             // coreFunc 1
+                compCanonResourceRep 0                                              // coreFunc 2
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("drop", 0x00uy, 1); ("new", 0x00uy, 0); ("rep", 0x00uy, 2)
+                ]                                                                   // coreInst 0
+                compCoreInstInstantiate 0 [ ("r", 0) ]                              // coreInst 1
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x02uy 1 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 1 "cabi_realloc"                         // coreFunc 3
+                compAliasCoreExport 0x00uy 1 "ret_list_brw"                         // coreFunc 4
+                compAliasCoreExport 0x00uy 1 "ret_opt_brw"                          // coreFunc 5
+                compAliasCoreExport 0x00uy 1 "ret_res_ok_brw"                       // coreFunc 6
+                compAliasCoreExport 0x00uy 1 "ret_res_err_brw"                      // coreFunc 7
+                compAliasCoreExport 0x00uy 1 "take_res_err_brw"                     // coreFunc 8
+                compAliasCoreExport 0x00uy 1 "take_res_err_brw_trap"                // coreFunc 9
+            ]
+            compCanonSec [
+                compCanonLift 4 [ compCanonOptMem 0; compCanonOptRealloc 3 ] 6      // compFunc 0
+                compCanonLift 5 [ compCanonOptMem 0 ] 7                             // compFunc 1
+                compCanonLift 6 [ compCanonOptMem 0 ] 8                             // compFunc 2
+                compCanonLift 7 [ compCanonOptMem 0 ] 9                             // compFunc 3
+                compCanonLift 8 [] 10                                               // compFunc 4
+                compCanonLift 9 [] 10                                               // compFunc 5
+            ]
+            compExportSec [
+                compExport false "ret_list_brw" 0x01uy 0
+                compExport false "ret_opt_brw" 0x01uy 1
+                compExport false "ret_res_ok_brw" 0x01uy 2
+                compExport false "ret_res_err_brw" 0x01uy 3
+                compExport false "take_res_err_brw" 0x01uy 4
+                compExport false "take_res_err_brw_trap" 0x01uy 5
+            ]
+        ]
+
+    let brwCallerLogic =
+        buildWasm
+            [ funcType [ i32t ] []                                           // 0: drop
+              funcType [ i32t ] [ i32t ]                                     // 1: new / rep
+              funcType [ i32t; i32t ] []                                     // 2: ret_*_brw(b, retptr)
+              funcType [ i32t; i32t ] [ i32t ]                               // 3: take_res_err_brw
+              funcType [ i32t ] [ i32t ]                                     // 4: call_ret(val)
+              funcType [ i32t; i32t ] [ i32t ] ]                             // 5: call_take(tag, val)
+            [ impFunc "r" "drop" 0; impFunc "r" "new" 1; impFunc "r" "rep" 1
+              impFunc "b" "ret_list_brw" 2; impFunc "b" "ret_opt_brw" 2
+              impFunc "b" "ret_res_ok_brw" 2; impFunc "b" "ret_res_err_brw" 2
+              impFunc "b" "take_res_err_brw" 3; impFunc "b" "take_res_err_brw_trap" 3 ]
+            [ 4; 4; 4; 4; 5; 5 ] 0 0
+            [ expFunc "test_ret_list_brw" 9
+              expFunc "test_ret_opt_brw" 10
+              expFunc "test_ret_res_ok_brw" 11
+              expFunc "test_ret_res_err_brw" 12
+              expFunc "test_take_res_err_brw" 13
+              expFunc "test_take_res_err_brw_trap" 14 ]
+            [ codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 1; opLocalTee 1; opI32Const 32; opCall 3; opLocalGet 1; opCall 0; opI32Const 0 ])
+              codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 1; opLocalTee 1; opI32Const 32; opCall 4; opLocalGet 1; opCall 0; opI32Const 0 ])
+              codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 1; opLocalTee 1; opI32Const 32; opCall 5; opLocalGet 1; opCall 0; opI32Const 0 ])
+              codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 1; opLocalTee 1; opI32Const 32; opCall 6; opLocalGet 1; opCall 0; opI32Const 0 ])
+              codeBody [ (2, i32t) ] (cat [
+                  opLocalGet 0; opI32Eqz;
+                  [| 0x04uy; 0x7Fuy |];
+                      opI32Const 0; opLocalGet 1; opCall 7;
+                  [| 0x05uy |];
+                      opLocalGet 1; opCall 1; opLocalSet 2;
+                      opI32Const 1; opLocalGet 2; opCall 7; opLocalSet 3;
+                      opLocalGet 2; opCall 0;
+                      opLocalGet 3;
+                  [| 0x0Buy |]
+              ])
+              codeBody [ (1, i32t) ] (cat [
+                  opLocalGet 1; opCall 1; opLocalSet 2
+                  opI32Const 1; opLocalGet 2; opCall 8
+              ]) ]
+            []
+
+    let brwRootComp =
+        buildComponent [
+            compCoreModSec memDtorModW7                                             // coreMod 0
+            compCoreModSec brwCallerLogic                                           // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                        // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"                         // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor"                                 // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "dtor_count"                           // coreFunc 2
+            ]
+            compTypeSec [ compTypeResource i32t (Some 1) ]                          // type 0: R
+            compCanonSec [
+                compCanonResourceNew 0                                              // coreFunc 3
+                compCanonResourceRep 0                                              // coreFunc 4
+                compCanonResourceDrop 0                                             // coreFunc 5
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("new", 0x00uy, 3); ("rep", 0x00uy, 4); ("drop", 0x00uy, 5)
+                ]                                                                   // coreInst 1 (r)
+            ]
+            (0x04uy, brwCalleeNested)                                               // nestedComp 0
+            compInstSec [ compInstInstantiate 0 [ ("r", 0x03uy, None, 0) ] ]        // compInst 0 (b)
+            compAliasSec [
+                compAliasExport 0x01uy 0 "ret_list_brw"                             // compFunc 0
+                compAliasExport 0x01uy 0 "ret_opt_brw"                              // compFunc 1
+                compAliasExport 0x01uy 0 "ret_res_ok_brw"                           // compFunc 2
+                compAliasExport 0x01uy 0 "ret_res_err_brw"                          // compFunc 3
+                compAliasExport 0x01uy 0 "take_res_err_brw"                         // compFunc 4
+                compAliasExport 0x01uy 0 "take_res_err_brw_trap"                    // compFunc 5
+            ]
+            compCanonSec [
+                compCanonLower 0 [ compCanonOptMem 0; compCanonOptRealloc 0 ]       // coreFunc 6
+                compCanonLower 1 [ compCanonOptMem 0 ]                              // coreFunc 7
+                compCanonLower 2 [ compCanonOptMem 0 ]                              // coreFunc 8
+                compCanonLower 3 [ compCanonOptMem 0 ]                              // coreFunc 9
+                compCanonLower 4 []                                                 // coreFunc 10
+                compCanonLower 5 []                                                 // coreFunc 11
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("ret_list_brw", 0x00uy, 6); ("ret_opt_brw", 0x00uy, 7)
+                    ("ret_res_ok_brw", 0x00uy, 8); ("ret_res_err_brw", 0x00uy, 9)
+                    ("take_res_err_brw", 0x00uy, 10); ("take_res_err_brw_trap", 0x00uy, 11)
+                ]                                                                   // coreInst 2 (b)
+                compCoreInstInstantiate 1 [ ("r", 1); ("b", 2) ]                    // coreInst 3 (caller)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 3 "test_ret_list_brw"                    // coreFunc 12
+                compAliasCoreExport 0x00uy 3 "test_ret_opt_brw"                     // coreFunc 13
+                compAliasCoreExport 0x00uy 3 "test_ret_res_ok_brw"                  // coreFunc 14
+                compAliasCoreExport 0x00uy 3 "test_ret_res_err_brw"                 // coreFunc 15
+                compAliasCoreExport 0x00uy 3 "test_take_res_err_brw"                // coreFunc 16
+                compAliasCoreExport 0x00uy 3 "test_take_res_err_brw_trap"           // coreFunc 17
+            ]
+            compExportSec [
+                compExportCoreFunc "test_ret_list_brw" 12
+                compExportCoreFunc "test_ret_opt_brw" 13
+                compExportCoreFunc "test_ret_res_ok_brw" 14
+                compExportCoreFunc "test_ret_res_err_brw" 15
+                compExportCoreFunc "test_take_res_err_brw" 16
+                compExportCoreFunc "test_take_res_err_brw_trap" 17
+                compExportCoreFunc "dtor_count" 2
+            ]
+        ]
+
+    let hBrw = createHost emptyCapabilities
+    match instantiateComponent hBrw brwRootComp 50000 1 with
+    | Err e -> check (sprintf "w7-brw-inst (%A)" e) false
+    | Ok lc ->
+        let oBrw = componentOwnerId lc
+        let checkRetRejected (label: string) (fnName: string) (repVal: int64) =
+            let res = callComponentExport lc fnName [| repVal |] 20000
+            let mutable foundH = 0
+            let mutable foundRT = 0
+            for h = 1 to 32 do
+                for rt = 1 to 8 do
+                    if foundH = 0 && guestResourceRep hBrw oBrw rt h = Ok repVal then
+                        foundH <- h; foundRT <- rt
+            check label (
+                res = Err Inval
+                && foundH > 0
+                && guestResourceBorrowCount hBrw foundH = Ok 0
+                && guestResourceDrop hBrw oBrw foundRT foundH = Ok ())
+
+        checkRetRejected "w7-ret-list-borrow-rejected" "test_ret_list_brw" 101L
+        checkRetRejected "w7-ret-opt-borrow-rejected" "test_ret_opt_brw" 102L
+        checkRetRejected "w7-ret-res-ok-borrow-rejected" "test_ret_res_ok_brw" 103L
+        checkRetRejected "w7-ret-res-err-borrow-rejected" "test_ret_res_err_brw" 104L
+        check "w7-res-err-borrow-all-dropped" (
+            activeGuestResourceCount hBrw = 0
+            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 4L | _ -> false))
+
+        check "w7-res-err-borrow-ok-path" (
+            (callComponentExport lc "test_take_res_err_brw" [| 0L; 222L |] 20000 |> function Ok r -> r.ReturnValue = 222L | _ -> false)
+            && activeGuestResourceCount hBrw = 0)
+        check "w7-res-err-borrow-err-path" (
+            (callComponentExport lc "test_take_res_err_brw" [| 1L; 333L |] 20000 |> function Ok r -> r.ReturnValue = 333L | _ -> false)
+            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 5L | _ -> false)
+            && activeGuestResourceCount hBrw = 0)
+        check "w7-res-err-borrow-trap-unwinds" (
+            match callComponentExport lc "test_take_res_err_brw_trap" [| 1L; 444L |] 20000 with
+            | Err Inval ->
+                let mutable foundH = 0
+                let mutable foundRT = 0
+                for h = 1 to 32 do
+                    for rt = 1 to 8 do
+                        if foundH = 0 && guestResourceRep hBrw oBrw rt h = Ok 444L then
+                            foundH <- h; foundRT <- rt
+                foundH > 0
+                && guestResourceBorrowCount hBrw foundH = Ok 0
+                && guestResourceDrop hBrw oBrw foundRT foundH = Ok ()
+                && activeGuestResourceCount hBrw = 0
+            | _ -> false)
+
+    // --- D. Mixed-width result<f32, f64> and result<string, u32> across real component binaries ---
+    let fResMod =
+        buildWasm
+            [ funcType [ i32t; i64t ] [ i32t ]                               // 0: echo_res_f32_f64 -> retptr
+              funcType [ i32t; i64t ] [ i64t ]                               // 1: raw_payload_bits
+              funcType [ i32t; i64t ] [ i32t ] ]                             // 2: bad_disc_f32_f64 -> retptr
+            []
+            [ 0; 1; 2 ] 1 1
+            [ expMem "memory" 0
+              expFunc "echo" 0
+              expFunc "raw_bits" 1
+              expFunc "bad_disc" 2 ]
+            [ codeBody [] (cat [
+                  opI32Const 128; opLocalGet 0; [| 0x3Auy; 0x00uy; 0x00uy |];
+                  opI32Const 128; opLocalGet 1; [| 0x37uy; 0x03uy; 0x08uy |];
+                  opI32Const 128
+              ])
+              codeBody [] (opLocalGet 1)
+              codeBody [] (cat [
+                  opI32Const 128; opI32Const 2; [| 0x3Auy; 0x00uy; 0x00uy |];
+                  opI32Const 128
+              ]) ]
+            [ dataSeg 0 [| 0x00uy; 0x01uy; 0x00uy; 0x00uy |] ]
+
+    let fResComp =
+        buildComponent [
+            compCoreModSec fResMod                                                  // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                        // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 0 "echo"                                 // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "raw_bits"                             // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "bad_disc"                             // coreFunc 2
+            ]
+            compTypeSec [
+                [| 0x6Auy; 0x01uy; 0x76uy; 0x01uy; 0x75uy |]                        // type 0: result<f32, f64>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "r"; [| 0x00uy; 0x00uy; 0x00uy |] ] // type 1
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "r"; [| 0x00uy; 0x00uy; 0x77uy |] ] // type 2
+            ]
+            compCanonSec [
+                compCanonLift 0 [ compCanonOptMem 0 ] 1                             // compFunc 0: echo
+                compCanonLift 1 [] 2                                                // compFunc 1: raw_bits
+                compCanonLift 2 [ compCanonOptMem 0 ] 1                             // compFunc 2: bad_disc
+            ]
+            compExportSec [
+                compExport false "echo" 0x01uy 0
+                compExport false "raw_bits" 0x01uy 1
+                compExport false "bad_disc" 0x01uy 2
+            ]
+        ]
+
+    let hFRes = createHost emptyCapabilities
+    match instantiateComponent hFRes fResComp 30000 1 with
+    | Err e -> check (sprintf "w7-fres-inst (%A)" e) false
+    | Ok lc ->
+        check "w7-fres-ok-neg-zero" (
+            callComponentExportTyped lc "echo" [| CValResultOk (Some (CValF32 0x80000000u)) |] 10000
+                = Ok (Some (CValResultOk (Some (CValF32 0x80000000u)))))
+        check "w7-fres-ok-neg-zext-slot" (
+            callComponentExportTyped lc "raw_bits" [| CValResultOk (Some (CValF32 0xBFC00000u)) |] 10000
+                = Ok (Some (CValU64 0x00000000BFC00000UL)))
+        check "w7-fres-ok-nan-canon" (
+            callComponentExportTyped lc "echo" [| CValResultOk (Some (CValF32 0x7FC01234u)) |] 10000
+                = Ok (Some (CValResultOk (Some (CValF32 0x7FC00000u)))))
+        check "w7-fres-ok-snan-canon" (
+            callComponentExportTyped lc "echo" [| CValResultOk (Some (CValF32 0x7F800001u)) |] 10000
+                = Ok (Some (CValResultOk (Some (CValF32 0x7FC00000u)))))
+        check "w7-fres-err-neg-inf" (
+            callComponentExportTyped lc "echo" [| CValResultErr (Some (CValF64 0xFFF0000000000000UL)) |] 10000
+                = Ok (Some (CValResultErr (Some (CValF64 0xFFF0000000000000UL)))))
+        check "w7-fres-err-pi" (
+            callComponentExportTyped lc "echo" [| CValResultErr (Some (CValF64 0x400921FB54442D18UL)) |] 10000
+                = Ok (Some (CValResultErr (Some (CValF64 0x400921FB54442D18UL)))))
+        check "w7-fres-err-subnormal" (
+            callComponentExportTyped lc "echo" [| CValResultErr (Some (CValF64 0x0000000000000001UL)) |] 10000
+                = Ok (Some (CValResultErr (Some (CValF64 0x0000000000000001UL)))))
+        check "w7-fres-err-nan-canon" (
+            callComponentExportTyped lc "echo" [| CValResultErr (Some (CValF64 0x7FF800000000ABCDUL)) |] 10000
+                = Ok (Some (CValResultErr (Some (CValF64 0x7FF8000000000000UL)))))
+        check "w7-fres-reject-bad-disc" (
+            callComponentExportTyped lc "bad_disc" [| CValResultOk (Some (CValF32 0x3F800000u)) |] 10000 = Err Inval)
+
+    let sResMod =
+        buildWasm
+            [ funcType [ i32t; i32t; i32t ] [ i32t ]                         // 0: echo_res_str_u32 -> retptr
+              funcType [ i32t; i32t; i32t; i32t ] [ i32t ]                   // 1: check_pad_and_tail
+              funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]                 // 2: realloc
+            []
+            [ 0; 1; 2 ] 1 1
+            [ expMem "memory" 0
+              expFunc "echo" 0
+              expFunc "check_pad_and_tail" 1
+              expFunc "cabi_realloc" 2 ]
+            [ codeBody [] (cat [
+                  opI32Const 128; opLocalGet 0; [| 0x3Auy; 0x00uy; 0x00uy |];
+                  opI32Const 128; opLocalGet 1; [| 0x36uy; 0x02uy; 0x04uy |];
+                  opI32Const 128; opLocalGet 2; [| 0x36uy; 0x02uy; 0x08uy |];
+                  opI32Const 128
+              ])
+              codeBody [] (cat [
+                  opLocalGet 0; opI32Const 1; [| 0x46uy |];
+                  [| 0x04uy; 0x7Fuy |];
+                      opLocalGet 2;
+                      [| 0x04uy; 0x40uy |]; [| 0x00uy |]; [| 0x0Buy |];
+                      opLocalGet 1; opLocalGet 3; [| 0x73uy |];
+                  [| 0x05uy |];
+                      opLocalGet 2; opLocalGet 3; opI32Add;
+                  [| 0x0Buy |]
+              ])
+              reallocBody ]
+            [ dataSeg 0 [| 0x00uy; 0x01uy; 0x00uy; 0x00uy |] ]
+
+    let sResComp =
+        buildComponent [
+            compCoreModSec sResMod                                                  // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                        // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"                         // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "echo"                                 // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "check_pad_and_tail"                   // coreFunc 2
+            ]
+            compTypeSec [
+                [| 0x6Auy; 0x01uy; 0x73uy; 0x01uy; 0x79uy |]                        // type 0: result<string, u32>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "r"; [| 0x00uy; 0x00uy; 0x00uy |] ] // type 1
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "r"; [| 0x00uy |]; wasmName "t"; [| 0x79uy; 0x00uy; 0x79uy |] ] // type 2
+            ]
+            compCanonSec [
+                compCanonLift 1 [ compCanonOptMem 0; compCanonOptRealloc 0 ] 1      // compFunc 0: echo
+                compCanonLift 2 [ compCanonOptMem 0; compCanonOptRealloc 0 ] 2      // compFunc 1: check_pad_and_tail
+            ]
+            compExportSec [
+                compExport false "echo" 0x01uy 0
+                compExport false "check_pad_and_tail" 0x01uy 1
+            ]
+        ]
+
+    let hSRes = createHost emptyCapabilities
+    match instantiateComponent hSRes sResComp 30000 1 with
+    | Err e -> check (sprintf "w7-sres-inst (%A)" e) false
+    | Ok lc ->
+        check "w7-sres-ok-utf8" (
+            callComponentExportTyped lc "echo" [| CValResultOk (Some (CValString "hello-w7-\u03B1")) |] 10000
+                = Ok (Some (CValResultOk (Some (CValString "hello-w7-\u03B1")))))
+        check "w7-sres-ok-empty" (
+            callComponentExportTyped lc "echo" [| CValResultOk (Some (CValString "")) |] 10000
+                = Ok (Some (CValResultOk (Some (CValString "")))))
+        check "w7-sres-err-u32" (
+            callComponentExportTyped lc "echo" [| CValResultErr (Some (CValU32 0xDEADBEEFu)) |] 10000
+                = Ok (Some (CValResultErr (Some (CValU32 0xDEADBEEFu)))))
+        check "w7-sres-err-pad-zero-and-tail" (
+            callComponentExportTyped lc "check_pad_and_tail" [| CValResultErr (Some (CValU32 0x0F00u)); CValU32 0x00ABu |] 10000
+                = Ok (Some (CValU32 0x0FABu)))
+        check "w7-sres-ok-len-and-tail" (
+            callComponentExportTyped lc "check_pad_and_tail" [| CValResultOk (Some (CValString "abcdef")); CValU32 10u |] 10000
+                = Ok (Some (CValU32 16u)))
+
+    // Cross-component TypedBridge round-trip for result<f32, f64> and result<string, u32>
+    // verifying zero-padding of slot 2 on Err(u32) even when caller passes dirty 0x77777777!
+    let padBridgeCallee =
+        buildComponent [
+            compCoreModSec sResMod                                                  // coreMod 0
+            compCoreModSec fResMod                                                  // coreMod 1
+            compCoreInstSec [
+                compCoreInstInstantiate 0 []                                        // coreInst 0 (sRes)
+                compCoreInstInstantiate 1 []                                        // coreInst 1 (fRes)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"                         // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "check_pad_and_tail"                   // coreFunc 1
+                compAliasCoreExport 0x02uy 1 "memory"                               // coreMem 1
+                compAliasCoreExport 0x00uy 1 "echo"                                 // coreFunc 2
+            ]
+            compTypeSec [
+                [| 0x6Auy; 0x01uy; 0x73uy; 0x01uy; 0x79uy |]                        // type 0: result<string, u32>
+                [| 0x6Auy; 0x01uy; 0x76uy; 0x01uy; 0x75uy |]                        // type 1: result<f32, f64>
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "r"; [| 0x00uy |]; wasmName "t"; [| 0x79uy; 0x00uy; 0x79uy |] ] // type 2
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "r"; [| 0x01uy; 0x00uy; 0x01uy |] ] // type 3
+            ]
+            compCanonSec [
+                compCanonLift 1 [ compCanonOptMem 0; compCanonOptRealloc 0 ] 2      // compFunc 0: sres_pad
+                compCanonLift 2 [ compCanonOptMem 1 ] 3                             // compFunc 1: fres_echo
+            ]
+            compExportSec [
+                compExport false "sres_pad" 0x01uy 0
+                compExport false "fres_echo" 0x01uy 1
+            ]
+        ]
+
+    let padBridgeCallerLogic =
+        buildWasm
+            [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ]                   // 0: imp sres_pad
+              funcType [ i32t; i64t; i32t ] []                               // 1: imp fres_echo
+              funcType [ i32t; i32t ] []                                     // 2: store8
+              funcType [ i32t; i64t ] []                                     // 3: store64
+              funcType [ i32t ] [ i64t ]                                     // 4: load64
+              funcType [ i32t; i32t ] [ i32t ]                               // 5: test_sres_err_dirty
+              funcType [ i32t ] [ i32t ]                                     // 6: test_sres_ok
+              funcType [ i32t; i64t ] [ i64t ] ]                             // 7: test_fres_echo
+            [ impFunc "b" "sres_pad" 0; impFunc "b" "fres_echo" 1
+              impFunc "m" "store8" 2; impFunc "m" "store64" 3; impFunc "m" "load64" 4 ]
+            [ 5; 6; 7 ] 0 0
+            [ expFunc "test_sres_err_dirty" 5
+              expFunc "test_sres_ok" 6
+              expFunc "test_fres_echo" 7 ]
+            [ codeBody [] (cat [
+                  opI32Const 1; opLocalGet 0; opI32Const 0x77777777; opLocalGet 1; opCall 0
+              ])
+              codeBody [] (cat [
+                  opI32Const 64; opI32Const 120; opCall 2
+                  opI32Const 65; opI32Const 121; opCall 2
+                  opI32Const 0; opI32Const 64; opI32Const 2; opLocalGet 0; opCall 0
+              ])
+              codeBody [] (cat [
+                  opI32Const 32; [| 0x42uy; 0x7Fuy |]; opCall 3
+                  opI32Const 40; [| 0x42uy; 0x7Fuy |]; opCall 3
+                  opLocalGet 0; opLocalGet 1; opI32Const 32; opCall 1
+                  opI32Const 40; opCall 4
+              ]) ]
+            []
+
+    let padBridgeRoot =
+        buildComponent [
+            compCoreModSec memDtorModW7                                             // coreMod 0
+            compCoreModSec padBridgeCallerLogic                                     // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                        // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                               // coreMem 0
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"                         // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "store8"                               // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "store64"                              // coreFunc 2
+                compAliasCoreExport 0x00uy 0 "load64"                               // coreFunc 3
+            ]
+            (0x04uy, padBridgeCallee)                                               // nestedComp 0
+            compInstSec [ compInstInstantiate 0 [] ]                                // compInst 0
+            compAliasSec [
+                compAliasExport 0x01uy 0 "sres_pad"                                 // compFunc 0
+                compAliasExport 0x01uy 0 "fres_echo"                                // compFunc 1
+            ]
+            compCanonSec [
+                compCanonLower 0 [ compCanonOptMem 0; compCanonOptRealloc 0 ]       // coreFunc 4
+                compCanonLower 1 [ compCanonOptMem 0 ]                              // coreFunc 5
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("sres_pad", 0x00uy, 4); ("fres_echo", 0x00uy, 5) ] // coreInst 1
+                compCoreInstFromExports [ ("store8", 0x00uy, 1); ("store64", 0x00uy, 2); ("load64", 0x00uy, 3) ] // coreInst 2
+                compCoreInstInstantiate 1 [ ("b", 1); ("m", 2) ]                    // coreInst 3
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 3 "test_sres_err_dirty"                  // coreFunc 6
+                compAliasCoreExport 0x00uy 3 "test_sres_ok"                         // coreFunc 7
+                compAliasCoreExport 0x00uy 3 "test_fres_echo"                       // coreFunc 8
+            ]
+            compExportSec [
+                compExportCoreFunc "test_sres_err_dirty" 6
+                compExportCoreFunc "test_sres_ok" 7
+                compExportCoreFunc "test_fres_echo" 8
+            ]
+        ]
+
+    let hPad = createHost emptyCapabilities
+    match instantiateComponent hPad padBridgeRoot 50000 1 with
+    | Err e -> check (sprintf "w7-pad-bridge-inst (%A)" e) false
+    | Ok lc ->
+        check "w7-pad-bridge-sres-err-zeroed" (
+            callComponentExport lc "test_sres_err_dirty" [| 0x0F00L; 0x0055L |] 20000
+            |> function Ok r -> r.ReturnValue = 0x0F55L | _ -> false)
+        check "w7-pad-bridge-sres-ok-tail" (
+            callComponentExport lc "test_sres_ok" [| 9L |] 20000
+            |> function Ok r -> r.ReturnValue = 11L | _ -> false)
+        check "w7-pad-bridge-fres-ok-nan-canon" (
+            callComponentExport lc "test_fres_echo" [| 0L; 0x7FC01234L |] 20000
+            |> function Ok r -> uint32 r.ReturnValue = 0x7FC00000u | _ -> false)
+        check "w7-pad-bridge-fres-err-nan-canon" (
+            callComponentExport lc "test_fres_echo" [| 1L; int64 0x7FF8000000001234UL |] 20000
+            |> function Ok r -> uint64 r.ReturnValue = 0x7FF8000000000000UL | _ -> false)
+        check "w7-pad-bridge-fres-err-neg-inf" (
+            callComponentExport lc "test_fres_echo" [| 1L; int64 0xFFF0000000000000UL |] 20000
+            |> function Ok r -> uint64 r.ReturnValue = 0xFFF0000000000000UL | _ -> false)
+
+// ============================================================================
+// 25. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -4603,6 +5612,7 @@ testWave4CanonResources ()
 testWave5Floats ()
 testWave5OwnBorrow ()
 testWave6 ()
+testWave7 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
