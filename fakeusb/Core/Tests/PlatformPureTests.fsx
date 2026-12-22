@@ -2120,6 +2120,8 @@ check "xhci.fs xhciTabletReport and usbSetIdle never discard usbClsResetEp or ig
     xhciTextW13.Contains("let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)") &&
     xhciTextW13.Contains("let struct (rep, repGone) = xhciTabletReport hc slot ifNum hidReportLength packet") &&
     xhciTextW13.Contains("while not selected && not gone && pos + 2<bytes> <= cfgLen do") &&
+    xhciTextW13.Contains("let protoAction = xhciHidCtrlAction rawProto (xhciDisconnected hc)") &&
+    xhciTextW13.Contains("elif protoAction = 2 then xhciHubControlResult rawProto (usbClsResetEp hc slot 1)") &&
     xhciTextW13.Contains("let idleAction = xhciHidCtrlAction rawIdle (xhciDisconnected hc)") &&
     xhciTextW13.Contains("elif idleAction = 2 then xhciHubControlResult rawIdle (usbClsResetEp hc slot 1)") &&
     xhciTextW13.Contains("elif xhciHidBindAllowed kind protoCc idleCc disconnected then") &&
@@ -2296,7 +2298,7 @@ let private newSimState () =
 let private simBuiltin (st: SimState) (kind: int) (setCfgCc: int) (setCfgDisc: bool)
                        (reportCc: int) (reportDisc: bool) (reportResetCc: int) (reportValid: bool)
                        (cfgEpCc: int) (cfgEpDisc: bool)
-                       (protoCc: int) (protoDisc: bool)
+                       (protoCc: int) (protoDisc: bool) (protoResetCc: int)
                        (idleCc: int) (idleDisc: bool) (idleResetCc: int) (postDisc: bool) : int =
     let mutable configured = false
     let mutable gone = false
@@ -2360,8 +2362,13 @@ let private simBuiltin (st: SimState) (kind: int) (setCfgCc: int) (setCfgDisc: b
             else
                 let effProto =
                     if kind = 5 then CC_SUCCESS
-                    elif protoDisc then XHCI_CC_GONE
-                    else protoCc
+                    else
+                        let protoAct = xhciHidCtrlAction protoCc protoDisc
+                        if protoAct = XHCI_CC_GONE then XHCI_CC_GONE
+                        elif protoAct = 2 then
+                            st.Ep0Resets <- st.Ep0Resets + 1
+                            xhciHubControlResult protoCc protoResetCc
+                        else protoCc
                 let effIdle =
                     if kind = 1 && effProto = CC_SUCCESS && not protoDisc then
                         let idleAct = xhciHidCtrlAction idleCc idleDisc
@@ -2415,17 +2422,17 @@ let private simClsProbe (st: SimState) (hdrCc: int) (hdrDisc: bool) (cfgLen: int
 
 check "w15 sim: tablet report fetch disconnect, stall+reset-gone, stall+reset-ok, and controller gone" (
     let s1 = newSimState ()
-    let r1 = simBuiltin s1 5 CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let r1 = simBuiltin s1 5 CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s2 = newSimState ()
-    let r2 = simBuiltin s2 5 CC_SUCCESS false CC_SUCCESS true CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let r2 = simBuiltin s2 5 CC_SUCCESS false CC_SUCCESS true CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s3 = newSimState ()
-    let r3 = simBuiltin s3 5 CC_SUCCESS false 6 false XHCI_CC_GONE true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let r3 = simBuiltin s3 5 CC_SUCCESS false 6 false XHCI_CC_GONE true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s4 = newSimState ()
-    let r4 = simBuiltin s4 5 CC_SUCCESS false 6 false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let r4 = simBuiltin s4 5 CC_SUCCESS false 6 false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s5 = newSimState ()
-    let r5 = simBuiltin s5 5 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let r5 = simBuiltin s5 5 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s6 = newSimState ()
-    let r6 = simBuiltin s6 5 CC_SUCCESS false CC_SHORT_PACKET false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let r6 = simBuiltin s6 5 CC_SUCCESS false CC_SHORT_PACKET false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     r1 = XHCI_CC_GONE && s1.SlotFailed && not s1.HidBound &&
     r2 = XHCI_CC_GONE && s2.SlotFailed && not s2.HidBound &&
     r3 = XHCI_CC_GONE && s3.SlotFailed && not s3.HidBound && s3.Ep0Resets = 1 &&
@@ -2435,46 +2442,61 @@ check "w15 sim: tablet report fetch disconnect, stall+reset-gone, stall+reset-ok
 
 check "w15 sim: SET_IDLE disconnect, stall+reset-gone, stall+reset-ok, and controller gone" (
     let s1 = newSimState ()
-    let r1 = simBuiltin s1 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS false
+    let r1 = simBuiltin s1 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS XHCI_CC_GONE false CC_SUCCESS false
     let s2 = newSimState ()
-    let r2 = simBuiltin s2 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false
+    let r2 = simBuiltin s2 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS true CC_SUCCESS false
     let s3 = newSimState ()
-    let r3 = simBuiltin s3 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false XHCI_CC_GONE false
+    let r3 = simBuiltin s3 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS 6 false XHCI_CC_GONE false
     let s4 = newSimState ()
-    let r4 = simBuiltin s4 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS false
+    let r4 = simBuiltin s4 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS 6 false CC_SUCCESS false
     r1 = XHCI_CC_GONE && s1.SlotFailed && not s1.HidBound &&
     r2 = XHCI_CC_GONE && s2.SlotFailed && not s2.HidBound &&
     r3 = XHCI_CC_GONE && s3.SlotFailed && not s3.HidBound && s3.Ep0Resets = 1 &&
     r4 = CC_SUCCESS && not s4.SlotFailed && s4.HidBound && s4.HidKind = 1 && s4.Ep0Resets = 1)
 
-check "w15 sim: SET_PROTOCOL disconnect, controller gone, and stall leave zero stale ready state" (
+check "w16 sim: SET_PROTOCOL disconnect, stall+reset-ok, stall+reset-gone, post-reset disconnect, and short packet" (
     let s1 = newSimState ()
-    let r1 = simBuiltin s1 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS false
+    let r1 = simBuiltin s1 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s2 = newSimState ()
-    let r2 = simBuiltin s2 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false
+    let r2 = simBuiltin s2 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s3 = newSimState ()
-    let r3 = simBuiltin s3 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS false CC_SUCCESS false
+    let r3 = simBuiltin s3 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s4 = newSimState ()
-    let r4 = simBuiltin s4 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS false CC_SUCCESS false
+    let r4 = simBuiltin s4 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let s5 = newSimState ()
-    let r5 = simBuiltin s5 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
-    r1 = XHCI_CC_GONE && s1.SlotFailed && not s1.HidBound &&
-    r2 = XHCI_CC_GONE && s2.SlotFailed && not s2.HidBound &&
-    r3 = 0 && not s3.HidBound && s3.Ep0Resets = 0 &&
-    r4 = 0 && not s4.HidBound && s4.Ep0Resets = 0 &&
-    r5 = CC_SUCCESS && s5.HidBound && s5.HidKind = 2)
+    let r5 = simBuiltin s5 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false XHCI_CC_GONE CC_SUCCESS false CC_SUCCESS false
+    let s6 = newSimState ()
+    let r6 = simBuiltin s6 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false XHCI_CC_GONE CC_SUCCESS false CC_SUCCESS false
+    let s7 = newSimState ()
+    let r7 = simBuiltin s7 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 true CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
+    let s8 = newSimState ()
+    let r8 = simBuiltin s8 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS CC_SUCCESS false CC_SUCCESS true
+    let s9 = newSimState ()
+    let r9 = simBuiltin s9 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SHORT_PACKET false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
+    let s10 = newSimState ()
+    let r10 = simBuiltin s10 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
+    r1 = XHCI_CC_GONE && s1.SlotFailed && not s1.HidBound && s1.Ep0Resets = 0 &&
+    r2 = XHCI_CC_GONE && s2.SlotFailed && not s2.HidBound && s2.Ep0Resets = 0 &&
+    r3 = 0 && not s3.SlotFailed && not s3.HidBound && s3.Ep0Resets = 1 &&
+    r4 = 0 && not s4.SlotFailed && not s4.HidBound && s4.Ep0Resets = 1 &&
+    r5 = XHCI_CC_GONE && s5.SlotFailed && not s5.HidBound && s5.Ep0Resets = 1 &&
+    r6 = XHCI_CC_GONE && s6.SlotFailed && not s6.HidBound && s6.Ep0Resets = 1 &&
+    r7 = XHCI_CC_GONE && s7.SlotFailed && not s7.HidBound && s7.Ep0Resets = 0 &&
+    r8 = XHCI_CC_GONE && s8.SlotFailed && not s8.HidBound && s8.Ep0Resets = 1 &&
+    r9 = 0 && not s9.SlotFailed && not s9.HidBound && s9.Ep0Resets = 0 &&
+    r10 = CC_SUCCESS && not s10.SlotFailed && s10.HidBound && s10.HidKind = 2 && s10.Ep0Resets = 0)
 
 check "w15 sim: SET_CONFIGURATION disconnect across tablet, keyboard, mouse, MSC, hub, and usbClsProbe" (
     let sTab = newSimState ()
-    let rTab = simBuiltin sTab 5 XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let rTab = simBuiltin sTab 5 XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let sKbd = newSimState ()
-    let rKbd = simBuiltin sKbd 1 CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let rKbd = simBuiltin sKbd 1 CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let sMsc = newSimState ()
-    let rMsc = simBuiltin sMsc 3 XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let rMsc = simBuiltin sMsc 3 XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let sMscPost = newSimState ()
-    let rMscPost = simBuiltin sMscPost 3 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true
+    let rMscPost = simBuiltin sMscPost 3 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS true
     let sHub = newSimState ()
-    let rHub = simBuiltin sHub 4 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let rHub = simBuiltin sHub 4 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS CC_SUCCESS false CC_SUCCESS false
     let p1 = newSimState ()
     let pr1 = simClsProbe p1 XHCI_CC_GONE false 32 CC_SUCCESS false true CC_SUCCESS false
     let p2 = newSimState ()
