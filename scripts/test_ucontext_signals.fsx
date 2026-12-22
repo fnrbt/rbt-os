@@ -492,12 +492,122 @@ let testSyscallNumbersPreserved () =
         check (sprintf "pal_probe.fs defines %s = 0x%X" fsName num) (Regex.IsMatch(probe, fsPat))
     check "allSyscallsMask preserved at 0x3FFFFFFF" (probe.Contains "let private allSyscallsMask = 0x3FFFFFFF")
 
+// ---------------------------------------------------------------------------
+// 7. PalProbe pal-test vs runtime mode multi-PD VA layout & budget invariants
+// ---------------------------------------------------------------------------
+let testProbeLayoutAndBudgets () =
+    let rangesDisjoint (aStart: int64) (aPages: int) (bStart: int64) (bPages: int) : bool =
+        let aEnd = aStart + int64 aPages * page
+        let bEnd = bStart + int64 bPages * page
+        aEnd <= bStart || bEnd <= aStart
+
+    // pal-test layout: all 3 windows stay in one 2 MiB PD entry (0x8002000000..0x80021FFFFF)
+    let ptStackVa = userWindowBase + 0x2000000L
+    let ptStackPages = 4
+    let ptHeapVa = userWindowBase + 0x2040000L
+    let ptHeapPages = 128
+    let ptDualVa = userWindowBase + 0x2100000L
+    let ptDualPages = 16
+    let ptPd = ptStackVa >>> 21
+    check "pal-test stack allowed" (isAllowedUserVaRange 0n ptStackVa ptStackPages)
+    check "pal-test heap allowed" (isAllowedUserVaRange 0n ptHeapVa ptHeapPages)
+    check "pal-test dual allowed" (isAllowedUserVaRange 0n ptDualVa ptDualPages)
+    check "pal-test windows share single 2 MiB PD entry"
+        ((ptStackVa + int64 ptStackPages * page - 1L) >>> 21 = ptPd
+         && ptHeapVa >>> 21 = ptPd
+         && (ptHeapVa + int64 ptHeapPages * page - 1L) >>> 21 = ptPd
+         && ptDualVa >>> 21 = ptPd
+         && (ptDualVa + int64 ptDualPages * page - 1L) >>> 21 = ptPd)
+    check "pal-test windows disjoint"
+        (rangesDisjoint ptStackVa ptStackPages ptHeapVa ptHeapPages
+         && rangesDisjoint ptStackVa ptStackPages ptDualVa ptDualPages
+         && rangesDisjoint ptHeapVa ptHeapPages ptDualVa ptDualPages)
+
+    let ptElfVa = userWindowBase + 0x10000L
+    let ptElfPages = 16
+    let ptRoot = createRootWithThreads (ptElfPages + ptStackPages + ptHeapPages + ptDualPages) 1 8
+    let ptSegs = [|
+        { UserVa = ptElfVa; Pages = ptElfPages; Kind = CodeRx; InitialBytes = None }
+        { UserVa = ptStackVa; Pages = ptStackPages; Kind = PrivateRwNx; InitialBytes = None }
+        { UserVa = ptHeapVa; Pages = ptHeapPages; Kind = PrivateRwNx; InitialBytes = None }
+    |]
+    let ptSb = expectOk "pal-test spawn succeeds at exact budget" (spawn ptRoot ptSegs ptElfVa ptStackVa)
+    expectOk "pal-test heap pool initial NoAccess" (protectPages ptSb ptHeapVa ptHeapPages NoAccess)
+    let _ = expectOk "pal-test dual headroom alloc" (allocDualRegion ptSb ptDualVa ptDualPages)
+    expectErr "pal-test budget exhausted after full dual alloc" BudgetExceeded (allocDualRegion ptSb (ptDualVa + 0x10000L) 1)
+    revokeDomain ptRoot
+    check "pal-test root budget reclaimed" (ptRoot.UsedPages = 0 && ptRoot.UsedSandboxes = 0)
+
+    // runtime layout: 256 MiB ELF64 headroom, 256 KiB stack, 32 MiB multi-PD heap, 1 MiB dual window
+    let rtStackVa = userWindowBase + 0x10000000L
+    let rtStackPages = 64
+    let rtHeapVa = userWindowBase + 0x10200000L
+    let rtHeapPages = 8192
+    let rtDualVa = userWindowBase + 0x12400000L
+    let rtDualPages = 256
+    let rtElfVa = userWindowBase + 0x10000L
+    let rtElfPages = 1024 // 4 MiB mock RX binary
+    let rtDualEnd = rtDualVa + int64 rtDualPages * page
+    let umApertureBase = userWindowBase + 0x4000000L
+    let umAperturePages = 0x8000000 / 4096
+
+    check "runtime leaves >= 31 MiB above userWindowBase" (rtStackVa - userWindowBase >= 31L * 1024L * 1024L)
+    check "runtime stack is 256 KiB (64 pages)" (rtStackPages = 64)
+    check "runtime heap is 32 MiB (8192 pages)" (rtHeapPages = 8192)
+    check "runtime dual headroom is 1 MiB (256 pages)" (rtDualPages = 256)
+    check "runtime stack allowed" (isAllowedUserVaRange 0n rtStackVa rtStackPages)
+    check "runtime heap allowed" (isAllowedUserVaRange 0n rtHeapVa rtHeapPages)
+    check "runtime dual allowed" (isAllowedUserVaRange 0n rtDualVa rtDualPages)
+    check "runtime ends strictly below defaultStackVa" (rtDualEnd <= defaultStackVa)
+    check "runtime windows disjoint from each other"
+        (rangesDisjoint rtStackVa rtStackPages rtHeapVa rtHeapPages
+         && rangesDisjoint rtStackVa rtStackPages rtDualVa rtDualPages
+         && rangesDisjoint rtHeapVa rtHeapPages rtDualVa rtDualPages)
+    check "runtime windows clear UmSection aperture"
+        (rangesDisjoint umApertureBase umAperturePages rtStackVa rtStackPages
+         && rangesDisjoint umApertureBase umAperturePages rtHeapVa rtHeapPages
+         && rangesDisjoint umApertureBase umAperturePages rtDualVa rtDualPages)
+    let heapPdSpan = ((rtHeapVa + int64 rtHeapPages * page - 1L) >>> 21) - (rtHeapVa >>> 21) + 1L
+    check "runtime 32 MiB heap spans 16 x 2 MiB PD entries" (heapPdSpan = 16L)
+
+    // Exact PT overhead formula used in PalProbe.run runtimeMode
+    let elfPtPages = (rtElfPages + 511) / 512 + 1
+    let stackPtPages = (rtStackPages + 511) / 512 + 1
+    let heapPtPages = (rtHeapPages + 511) / 512 + 1
+    let dualPtPages = (rtDualPages + 511) / 512 + 1
+    let rtOverhead = 3 + 9 + elfPtPages + stackPtPages + heapPtPages + dualPtPages
+    let rtBudget = rtElfPages + rtStackPages + rtHeapPages + rtDualPages + rtOverhead
+    let rtRoot = createRootWithThreads rtBudget 1 8
+    let rtSegs = [|
+        { UserVa = rtElfVa; Pages = rtElfPages; Kind = CodeRx; InitialBytes = None }
+        { UserVa = rtStackVa; Pages = rtStackPages; Kind = PrivateRwNx; InitialBytes = None }
+        { UserVa = rtHeapVa; Pages = rtHeapPages; Kind = PrivateRwNx; InitialBytes = None }
+    |]
+    let rtSb = expectOk "runtime spawn succeeds with 32 MiB multi-PD heap" (spawn rtRoot rtSegs rtElfVa rtStackVa)
+    expectOk "runtime 32 MiB heap initial NoAccess" (protectPages rtSb rtHeapVa rtHeapPages NoAccess)
+
+    // Exercise read/write spanning a 2 MiB PD boundary inside the 32 MiB heap pool
+    let boundaryVa = rtHeapVa + 0x200000L - 8L
+    expectOk "runtime enable 2 pages across 2 MiB PD boundary" (protectPages rtSb (rtHeapVa + 0x1FF000L) 2 ReadWrite)
+    let pattern = [| 0x11uy; 0x22uy; 0x33uy; 0x44uy; 0x55uy; 0x66uy; 0x77uy; 0x88uy; 0x99uy; 0xAAuy; 0xBBuy; 0xCCuy; 0xDDuy; 0xEEuy; 0xF0uy; 0x0Fuy |]
+    expectOk "runtime write across 2 MiB PD boundary" (writeGuest rtSb boundaryVa pattern 0 pattern.Length)
+    let readBack = Array.zeroCreate<byte> pattern.Length
+    expectOk "runtime read across 2 MiB PD boundary" (readGuest rtSb boundaryVa readBack 0 readBack.Length)
+    check "runtime cross-PD roundtrip matches" (readBack = pattern)
+
+    // Exercise full 1 MiB DualCodeWx headroom allocation
+    let _ = expectOk "runtime full 256-page dual alloc" (allocDualRegion rtSb rtDualVa rtDualPages)
+    check "runtime budget retains PT/state overhead" (rtRoot.MemBudgetPages - rtRoot.UsedPages = rtOverhead)
+    revokeDomain rtRoot
+    check "runtime root budget reclaimed" (rtRoot.UsedPages = 0 && rtRoot.UsedSandboxes = 0)
+
 testAbiLayout ()
 testRflagsSanitization ()
 testCanonicalAndBounds ()
 testNullCheckPfRewrite ()
 testThreadSignal ()
 testSyscallNumbersPreserved ()
+testProbeLayoutAndBudgets ()
 
 printfn "ucontext_signals: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

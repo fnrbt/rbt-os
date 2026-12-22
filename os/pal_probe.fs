@@ -117,11 +117,17 @@ let private maxElfPhnum = 32
 [<Literal>]
 let private maxSegBytes = 16777216L // 16 MiB per PT_LOAD sanity cap
 [<Literal>]
-let private mainStackPages = 4      // 16 KiB writable main stack
+let private mainStackPages = 4      // 16 KiB writable main stack (pal-test)
 [<Literal>]
-let private heapPoolPages = 128     // 512 KiB anonymous RW/RO/NoAccess pool
+let private heapPoolPages = 128     // 512 KiB anonymous RW/RO/NoAccess pool (pal-test)
 [<Literal>]
-let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom
+let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom (pal-test)
+[<Literal>]
+let private runtimeMainStackPages = 64      // 256 KiB writable main stack (runtime)
+[<Literal>]
+let private runtimeHeapPoolPages = 8192     // 32 MiB anonymous RW/RO/NoAccess pool (runtime)
+[<Literal>]
+let private runtimeDualHeadroomPages = 256  // 1 MiB dynamic DualCodeWx headroom (runtime)
 [<Literal>]
 let private maxDualRegions = 16     // bounded DualCodeWx/CodeRx tracking table
 [<Literal>]
@@ -656,14 +662,27 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                 if runtimeMode then putS "runtime" else putS "pal-test"
                 nl ()
 
-                // Keep all 3 probe windows inside the same 2 MiB PD entry (0x8002000000..0x80021FFFFF):
+                let stackPages = if runtimeMode then runtimeMainStackPages else mainStackPages
+                let heapPages = if runtimeMode then runtimeHeapPoolPages else heapPoolPages
+                let dualPages = if runtimeMode then runtimeDualHeadroomPages else dualHeadroomPages
+
+                // Default pal-test mode keeps all 3 probe windows inside the same 2 MiB PD entry
+                // (0x8002000000..0x80021FFFFF):
                 //   mainStackVa = +0x000000 (16 KiB)
                 //   heapPoolVa  = +0x040000 (512 KiB, ends +0x0C0000)
                 //   dualVaBase  = +0x100000 (64 KiB, ends +0x110000)
-                let mainStackVa = userWindowBase + 0x2000000L
-                let mainStackTop = mainStackVa + int64 mainStackPages * pageBytes64 - 16L
-                let heapPoolVa = userWindowBase + 0x2040000L
-                let dualVaBase = userWindowBase + 0x2100000L
+                // Runtime mode (musl 1.2.5 + CPython 3.12) leaves 256 MiB above userWindowBase
+                // for large ELF64 binaries and avoids UmSection's aperture (+0x04000000..+0x0C000000):
+                //   mainStackVa = +0x10000000 (256 KiB, ends +0x10040000)
+                //   heapPoolVa  = +0x10200000 (32 MiB across 16 PD entries, ends +0x12200000)
+                //   dualVaBase  = +0x12400000 (1 MiB, ends +0x12500000)
+                let mainStackVa =
+                    if runtimeMode then userWindowBase + 0x10000000L else userWindowBase + 0x2000000L
+                let mainStackTop = mainStackVa + int64 stackPages * pageBytes64 - 16L
+                let heapPoolVa =
+                    if runtimeMode then userWindowBase + 0x10200000L else userWindowBase + 0x2040000L
+                let dualVaBase =
+                    if runtimeMode then userWindowBase + 0x12400000L else userWindowBase + 0x2100000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -671,9 +690,9 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                 while si < elfSegs.Length do
                     let s = elfSegs.[si]
                     elfPages <- elfPages + s.Pages
-                    if rangesOverlap s.UserVa s.Pages mainStackVa mainStackPages ||
-                       rangesOverlap s.UserVa s.Pages heapPoolVa heapPoolPages ||
-                       rangesOverlap s.UserVa s.Pages dualVaBase dualHeadroomPages then
+                    if rangesOverlap s.UserVa s.Pages mainStackVa stackPages ||
+                       rangesOverlap s.UserVa s.Pages heapPoolVa heapPages ||
+                       rangesOverlap s.UserVa s.Pages dualVaBase dualPages then
                         overlap <- true
                     si <- si + 1
                 if overlap then
@@ -690,7 +709,17 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                         let vfsChildGrant = testVfs.Child
                         let vfsGrandchildGrant = testVfs.Grandchild
                         putS "[PAL-PROBE] Packages/1 + VfsScope RAM store ready (pal-test: hello.txt, config.txt, vfsCap=3, vfsChildCap=4, vfsGcCap=5)\n"
-                        let budgetPages = elfPages + mainStackPages + heapPoolPages + dualHeadroomPages
+                        let budgetPages =
+                            if runtimeMode then
+                                // Reserve page-table (PML4/PDPT/PD/PT) and state-page overhead for multi-PD mappings.
+                                let elfPtPages = (elfPages + 511) / 512 + elfSegs.Length
+                                let stackPtPages = (stackPages + 511) / 512 + 1
+                                let heapPtPages = (heapPages + 511) / 512 + 1
+                                let dualPtPages = (dualPages + 511) / 512 + 1
+                                let ptAndStateOverhead = 3 + 9 + elfPtPages + stackPtPages + heapPtPages + dualPtPages
+                                elfPages + stackPages + heapPages + dualPages + ptAndStateOverhead
+                            else
+                                elfPages + stackPages + heapPages + dualPages
                         let root = createRootWithThreads budgetPages 1 8
                         match bindGate root gate with
                         | Error e ->
@@ -704,13 +733,13 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                 ai <- ai + 1
                             allSegs.[elfSegs.Length] <- {
                                 UserVa = mainStackVa
-                                Pages = mainStackPages
+                                Pages = stackPages
                                 Kind = PrivateRwNx
                                 InitialBytes = None
                             }
                             allSegs.[elfSegs.Length + 1] <- {
                                 UserVa = heapPoolVa
-                                Pages = heapPoolPages
+                                Pages = heapPages
                                 Kind = PrivateRwNx
                                 InitialBytes = None
                             }
@@ -720,7 +749,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                 failCode "UmSandbox.spawn failed" (mapSandboxErr e)
                             | Ok sb ->
                                 // Keep heap pool NoAccess until guest allocates via SYS_ALLOC_PAGES.
-                                match protectPages sb heapPoolVa heapPoolPages NoAccess with
+                                match protectPages sb heapPoolVa heapPages NoAccess with
                                 | Error e ->
                                     revokeDomain root
                                     failCode "initial heap pool NoAccess failed" (mapSandboxErr e)
@@ -750,11 +779,11 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             totalStaticPages <- totalStaticPages + seg.Pages
                                             sIdx <- sIdx + 1
                                         staticVas.[elfSegs.Length] <- mainStackVa
-                                        staticPages.[elfSegs.Length] <- mainStackPages
+                                        staticPages.[elfSegs.Length] <- stackPages
                                         staticDefaultPerms.[elfSegs.Length] <- protReadWrite
                                         staticEverExec.[elfSegs.Length] <- false
                                         staticPermBase.[elfSegs.Length] <- totalStaticPages
-                                        totalStaticPages <- totalStaticPages + mainStackPages
+                                        totalStaticPages <- totalStaticPages + stackPages
                                         let trackStaticPerPage = totalStaticPages <= maxStaticTrackedPages
                                         let staticPagePerms =
                                             if trackStaticPerPage then Array.zeroCreate<int64> totalStaticPages
@@ -775,17 +804,17 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                     pg <- pg + 1
                                                 initSeg <- initSeg + 1
 
-                                        let poolUsed = Array.zeroCreate<bool> heapPoolPages
-                                        let poolPerms = Array.create heapPoolPages protNoAccess
-                                        let poolEverExec = Array.zeroCreate<bool> heapPoolPages
+                                        let poolUsed = Array.zeroCreate<bool> heapPages
+                                        let poolPerms = Array.create heapPages protNoAccess
+                                        let poolEverExec = Array.zeroCreate<bool> heapPages
                                         let mutable poolPagesUsed = 0
 
                                         // Per-page 1-page-backed DualCodeWx/CodeRx pool (enables clean split/coalesce
                                         // of recycled unsealed ranges without ever touching sealed CodeRx pages).
-                                        let dualPoolBackingRids = Array.create dualHeadroomPages -1
-                                        let dualPoolStates = Array.create dualHeadroomPages dualStateFree
-                                        let dualPoolPerms = Array.create dualHeadroomPages protNoAccess
-                                        let dualPoolFreeEpoch = Array.zeroCreate<int> dualHeadroomPages
+                                        let dualPoolBackingRids = Array.create dualPages -1
+                                        let dualPoolStates = Array.create dualPages dualStateFree
+                                        let dualPoolPerms = Array.create dualPages protNoAccess
+                                        let dualPoolFreeEpoch = Array.zeroCreate<int> dualPages
                                         let mutable dualFreeEpoch = 0
 
                                         // Logical multi-page DualCodeWx/CodeRx allocation table (monotonic regionIds
@@ -877,8 +906,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             found
 
                                         let lookupPage (va: int64) : PageLookup =
-                                            let poolEnd = heapPoolVa + int64 heapPoolPages * pageBytes64
-                                            let dualEnd = dualVaBase + int64 dualHeadroomPages * pageBytes64
+                                            let poolEnd = heapPoolVa + int64 heapPages * pageBytes64
+                                            let dualEnd = dualVaBase + int64 dualPages * pageBytes64
                                             if va >= heapPoolVa && va < poolEnd then
                                                 let pg = int ((va - heapPoolVa) / pageBytes64)
                                                 { Kind = 1; Perm = poolPerms.[pg]; EverExec = poolEverExec.[pg]; Slot = pg; PageOff = pg }
@@ -1020,13 +1049,13 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let findRecycledRunLen (startPg: int) : int =
                                             let mutable len = 0
                                             let mutable cur = startPg
-                                            while cur < dualHeadroomPages && dualPoolStates.[cur] = dualStateRecycled do
+                                            while cur < dualPages && dualPoolStates.[cur] = dualStateRecycled do
                                                 len <- len + 1
                                                 cur <- cur + 1
                                             len
 
                                         let allocDualChecked (hintVa: int64) (pageCount: int) : Result<struct (int * int64), int64> =
-                                            if pageCount <= 0 || pageCount > dualHeadroomPages then
+                                            if pageCount <= 0 || pageCount > dualPages then
                                                 Error errInval
                                             else
                                                 let mutable freeSlot = -1
@@ -1038,18 +1067,18 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                 if freeSlot < 0 then
                                                     Error errNoMem
                                                 else
-                                                    // Choose a contiguous page run inside [0..dualHeadroomPages-1].
+                                                    // Choose a contiguous page run inside [0..dualPages-1].
                                                     // Sealed CodeRx and active Writable pages are never touched.
                                                     let mutable chosenStart = -1
                                                     let mutable chosenIsPureRecycled = false
                                                     let mutable chosenRunLen = 0
                                                     if hintVa <> 0L then
-                                                        let dualEnd = dualVaBase + int64 dualHeadroomPages * pageBytes64
+                                                        let dualEnd = dualVaBase + int64 dualPages * pageBytes64
                                                         if (hintVa &&& 4095L) <> 0L || hintVa < dualVaBase || hintVa >= dualEnd then
                                                             chosenStart <- -2 // invalid hint
                                                         else
                                                             let hStart = int ((hintVa - dualVaBase) / pageBytes64)
-                                                            if hStart + pageCount > dualHeadroomPages then
+                                                            if hStart + pageCount > dualPages then
                                                                 chosenStart <- -2
                                                             else
                                                                 let mutable ok = true
@@ -1071,9 +1100,9 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                     chosenStart <- -2
                                                     else
                                                         // Pass 1: best-fit over contiguous recycled unsealed runs (supports split & coalesce).
-                                                        let mutable bestLen = dualHeadroomPages + 1
+                                                        let mutable bestLen = dualPages + 1
                                                         let mutable p = 0
-                                                        while p < dualHeadroomPages do
+                                                        while p < dualPages do
                                                             if dualPoolStates.[p] = dualStateRecycled then
                                                                 let runLen = findRecycledRunLen p
                                                                 if runLen >= pageCount && runLen < bestLen then
@@ -1087,7 +1116,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         // Pass 2: first-fit over contiguous Recycled|Free pages (coalesces recycled tail with fresh headroom).
                                                         if chosenStart < 0 then
                                                             let mutable start = 0
-                                                            while start <= dualHeadroomPages - pageCount && chosenStart < 0 do
+                                                            while start <= dualPages - pageCount && chosenStart < 0 do
                                                                 let mutable ok = true
                                                                 let mutable k = 0
                                                                 while k < pageCount && ok do
@@ -1121,7 +1150,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                     if firstEpoch = 0 then firstEpoch <- ep
                                                                     elif firstEpoch <> ep then sawDistinctEpochs <- true
                                                             c <- c + 1
-                                                        if dualPagesCommitted + freshNeeded > dualHeadroomPages then
+                                                        if dualPagesCommitted + freshNeeded > dualPages then
                                                             Error errNoMem
                                                         else
                                                             // Ensure every page has a 1-page DualCodeWx backing region and ExecRead PTE.
@@ -1183,7 +1212,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                 Ok (struct (logicalRid, dualVaBase + int64 chosenStart * pageBytes64))
 
                                         let allocHeap (pageCount: int) (perm: PagePerm) : int64 =
-                                            if pageCount <= 0 || pageCount > heapPoolPages then
+                                            if pageCount <= 0 || pageCount > heapPages then
                                                 errInval
                                             elif perm = ExecRead then
                                                 match allocDualChecked 0L pageCount with
@@ -1192,7 +1221,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             else
                                                 let mutable found = -1
                                                 let mutable start = 0
-                                                while start <= heapPoolPages - pageCount && found < 0 do
+                                                while start <= heapPages - pageCount && found < 0 do
                                                     let mutable freeRun = true
                                                     let mutable off = 0
                                                     while off < pageCount && freeRun do
@@ -1222,10 +1251,10 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             if pageCount <= 0 || (userVa &&& 4095L) <> 0L then
                                                 errInval
                                             else
-                                                let poolEnd = heapPoolVa + int64 heapPoolPages * pageBytes64
+                                                let poolEnd = heapPoolVa + int64 heapPages * pageBytes64
                                                 if userVa >= heapPoolVa && userVa < poolEnd then
                                                     let start = int ((userVa - heapPoolVa) / pageBytes64)
-                                                    if start < 0 || start + pageCount > heapPoolPages then
+                                                    if start < 0 || start + pageCount > heapPages then
                                                         errInval
                                                     else
                                                         let mutable errCode = 0L
@@ -1272,12 +1301,12 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                     poolPagesUsed <- poolPagesUsed - pageCount
                                                                     0L
                                                 else
-                                                    let dualEnd = dualVaBase + int64 dualHeadroomPages * pageBytes64
+                                                    let dualEnd = dualVaBase + int64 dualPages * pageBytes64
                                                     if userVa < dualVaBase || userVa >= dualEnd then
                                                         errInval
                                                     else
                                                         let startPg = int ((userVa - dualVaBase) / pageBytes64)
-                                                        if startPg < 0 || startPg + pageCount > dualHeadroomPages then
+                                                        if startPg < 0 || startPg + pageCount > dualPages then
                                                             errInval
                                                         elif dualPoolStates.[startPg] = dualStateSealed then
                                                             errAcces
@@ -1333,16 +1362,16 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                     match protToPerm rdx with
                                                     | None -> errInval
                                                     | Some perm ->
-                                                        if rsi <= 0L || rsi > int64 heapPoolPages then errInval
+                                                        if rsi <= 0L || rsi > int64 heapPages then errInval
                                                         else allocHeap (int rsi) perm
                                                 elif rax = sysFreePages then
-                                                    if rsi <= 0L || rsi > int64 (max heapPoolPages dualHeadroomPages) then errInval
+                                                    if rsi <= 0L || rsi > int64 (max heapPages dualPages) then errInval
                                                     else freeHeap rdi (int rsi)
                                                 elif rax = sysProtectPages then
                                                     match protToPerm rdx with
                                                     | None -> errInval
                                                     | Some perm ->
-                                                        let maxProtPages = int64 (heapPoolPages + dualHeadroomPages)
+                                                        let maxProtPages = int64 (heapPages + dualPages)
                                                         if rsi <= 0L || rsi > maxProtPages || (rdi &&& 4095L) <> 0L then
                                                             errInval
                                                         elif r10 <> 0L && (((r10 &&& 3L) <> 0L) || not (isWritableUserSpan r10 4L)) then
@@ -1593,7 +1622,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                             sawPkgReadClosed <- true
                                                             0L
                                                 elif rax = sysAllocDualCode then
-                                                    if rsi <= 0L || rsi > int64 dualHeadroomPages || rdx = 0L then
+                                                    if rsi <= 0L || rsi > int64 dualPages || rdx = 0L then
                                                         errInval
                                                     else
                                                         let zeroBuf = Array.zeroCreate<byte> 8
@@ -1609,7 +1638,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                 | Error e -> mapSandboxErr e
                                                                 | Ok () -> int64 regionId
                                                 elif rax = sysWriteDualCode then
-                                                    let maxDualBytes = int64 dualHeadroomPages * pageBytes64
+                                                    let maxDualBytes = int64 dualPages * pageBytes64
                                                     if rdi < 0L || rdi > 0x7FFFFFFFL || rsi < 0L || r10 < 0L then
                                                         errInval
                                                     elif r10 > maxDualBytes || rsi > maxDualBytes - r10 then
