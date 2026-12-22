@@ -5677,6 +5677,472 @@ let checkGen9Wave23 () =
 
     directOk && byteParityOk && deferRecOk && shortOk && xportOk
 
+// Wave 24:
+//  1. Direct exhaustive tests of shared dpAuxDecodeCtlStatus across all
+//     message lengths (0..31), missing done, busy, timeout, rxError, and -1.
+//  2. Mock-MMIO regression for mdAuxEdidBlock (mirroring os/intel_dpaux.fs
+//     using shared dpAuxDecodeCtlStatus & dpAuxClassifyReply) covering clean
+//     8-chunk reads, multi-chunk short-ACK / I2C DEFER / native DEFER /
+//     transport-error recovery, persistent short-ACK exhaustion, short-ACK
+//     after DEFER (tries >= 4), oversized ACK rejection, fail-fast on native
+//     (0x10) and I2C (0x40) NACKs, segment 1 (block 2), and offset 128 (block 1).
+let checkGen9Wave24 () =
+    // 1. Direct dpAuxDecodeCtlStatus checks.
+    let ctlConstOk =
+        dpAuxCtlSendBusy = (1 <<< 31) &&
+        dpAuxCtlDone = (1 <<< 30) &&
+        dpAuxCtlTimeout = (1 <<< 28) &&
+        dpAuxCtlRxError = (1 <<< 25)
+    let mutable decodeOk = ctlConstOk && dpAuxDecodeCtlStatus -1 = -1
+    let extraBits = (3 <<< 26) ||| ((18 - 1) <<< 5) ||| (32 - 1)
+    for len = 0 to 31 do
+        let exp = if len >= 1 && len <= 20 then len else -1
+        let okSt = dpAuxCtlDone ||| (len <<< 20)
+        if dpAuxDecodeCtlStatus okSt <> exp then decodeOk <- false
+        if dpAuxDecodeCtlStatus (okSt ||| extraBits) <> exp then decodeOk <- false
+        if dpAuxDecodeCtlStatus (len <<< 20) <> -1 then decodeOk <- false
+        if dpAuxDecodeCtlStatus (okSt ||| dpAuxCtlSendBusy) <> -1 then decodeOk <- false
+        if dpAuxDecodeCtlStatus (okSt ||| dpAuxCtlTimeout) <> -1 then decodeOk <- false
+        if dpAuxDecodeCtlStatus (okSt ||| dpAuxCtlRxError) <> -1 then decodeOk <- false
+        if dpAuxDecodeCtlStatus (okSt ||| dpAuxCtlTimeout ||| dpAuxCtlRxError) <> -1 then decodeOk <- false
+
+    // 2. Shared mock AUX MMIO controller.
+    let mutable activePort = 0
+    let mutable auxCtlReg = 0
+    let mutable attempts = 0
+    let mutable chunkAttempts = 0
+    let mutable curChunkIdx = -1
+    let mutable curChunkTry = 0
+    let mutable maxChunkSeen = -1
+    let mutable stopCount = 0
+    let mutable segSeen = -1
+    let mutable segTry = 0
+    let mutable offsetSeen = -1
+    let mutable delay400 = 0
+    let mutable delay500 = 0
+    let mutable mdAuxErrors = 0
+    let txBuf = Array.zeroCreate<byte> 20
+    let pendingReply = Array.zeroCreate<byte> 20
+    let mdTx = Array.zeroCreate<int> 20
+    let mdRx = Array.zeroCreate<int> 20
+    let mdEdidMax = 1024
+    let mdEdid = Array.zeroCreate<int> (8 * mdEdidMax)
+    let edidSrc = Array.zeroCreate<int> 128
+    let fillEdidSrc seed =
+        edidSrc.[0] <- 0x00
+        for i = 1 to 6 do edidSrc.[i] <- 0xFF
+        edidSrc.[7] <- 0x00
+        let mutable sum = 0
+        for i = 0 to 7 do sum <- sum + edidSrc.[i]
+        for i = 8 to 126 do
+            let v = (seed * 37 + i * 13 + 7) &&& 0xFF
+            edidSrc.[i] <- v
+            sum <- sum + v
+        edidSrc.[127] <- (256 - (sum &&& 0xFF)) &&& 0xFF
+    let clearEdidSlot () =
+        for i = 0 to mdEdidMax - 1 do mdEdid.[i] <- 0xEE
+    let mutable lastTxLen = 0
+    let mutable responder : int -> int -> int -> int -> int -> unit = fun _ _ _ _ _ -> ()
+    let auxCtlOf port = 0x64010 + port * 0x100
+    let auxDataOf port = 0x64014 + port * 0x100
+    let resetEdid port seed fn =
+        activePort <- port
+        auxCtlReg <- 0
+        attempts <- 0
+        chunkAttempts <- 0
+        curChunkIdx <- -1
+        curChunkTry <- 0
+        maxChunkSeen <- -1
+        stopCount <- 0
+        segSeen <- -1
+        segTry <- 0
+        offsetSeen <- -1
+        delay400 <- 0
+        delay500 <- 0
+        mdAuxErrors <- 0
+        lastTxLen <- 0
+        for i = 0 to 19 do
+            txBuf.[i] <- 0uy
+            pendingReply.[i] <- 0uy
+            mdTx.[i] <- 0
+            mdRx.[i] <- 0
+        fillEdidSrc seed
+        clearEdidSlot ()
+        responder <- fn
+    let dDelay us =
+        if us = 400 then delay400 <- delay400 + 1
+        elif us = 500 then delay500 <- delay500 + 1
+    let dRead r =
+        let ctl = auxCtlOf activePort
+        let data = auxDataOf activePort
+        if r = ctl then auxCtlReg
+        elif r >= data && r < data + 20 then
+            let off = r - data
+            (int pendingReply.[off] <<< 24) ||| (int pendingReply.[off + 1] <<< 16) |||
+            (int pendingReply.[off + 2] <<< 8) ||| int pendingReply.[off + 3]
+        else 0
+    let setStatusReply stFlags len code =
+        for i = 0 to 19 do pendingReply.[i] <- 0uy
+        pendingReply.[0] <- byte code
+        auxCtlReg <- stFlags ||| ((len &&& 0x1F) <<< 20)
+    let setChunkReply stFlags len code chunkIdx =
+        for i = 0 to 19 do pendingReply.[i] <- 0uy
+        pendingReply.[0] <- byte code
+        let payload = if len > 1 then len - 1 else 0
+        let copyN = if payload > 16 then 16 else payload
+        let baseOff = chunkIdx * 16
+        for i = 0 to copyN - 1 do
+            if baseOff + i < 128 then
+                pendingReply.[1 + i] <- byte edidSrc.[baseOff + i]
+        auxCtlReg <- stFlags ||| ((len &&& 0x1F) <<< 20)
+    let dWrite r v =
+        let ctl = auxCtlOf activePort
+        let data = auxDataOf activePort
+        if r >= data && r < data + 20 then
+            let off = r - data
+            txBuf.[off] <- byte ((v >>> 24) &&& 0xFF)
+            txBuf.[off + 1] <- byte ((v >>> 16) &&& 0xFF)
+            txBuf.[off + 2] <- byte ((v >>> 8) &&& 0xFF)
+            txBuf.[off + 3] <- byte (v &&& 0xFF)
+        elif r = ctl then
+            if (v &&& dpAuxCtlSendBusy) = 0 then auxCtlReg <- 0
+            else
+                attempts <- attempts + 1
+                lastTxLen <- (v >>> 20) &&& 0x1F
+                let t0 = int txBuf.[0]
+                let t2 = int txBuf.[2]
+                let t3 = int txBuf.[3]
+                let t4 = int txBuf.[4]
+                if t0 = 0x10 && lastTxLen = 3 && t2 = 0x50 then
+                    stopCount <- stopCount + 1
+                elif t0 = 0x40 && lastTxLen = 5 && t2 = 0x30 then
+                    segSeen <- t4
+                    segTry <- segTry + 1
+                elif t0 = 0x40 && lastTxLen = 5 && t2 = 0x50 then
+                    offsetSeen <- t4
+                elif t0 = 0x50 && lastTxLen = 4 && t2 = 0x50 && t3 = 15 then
+                    chunkAttempts <- chunkAttempts + 1
+                    let nextIdx = if curChunkIdx < 0 then 0 else curChunkIdx
+                    let idx =
+                        if attempts > 0 && curChunkTry = 0 then nextIdx
+                        else curChunkIdx
+                    curChunkIdx <- idx
+                    if curChunkIdx > maxChunkSeen then maxChunkSeen <- curChunkIdx
+                    curChunkTry <- curChunkTry + 1
+                responder t0 lastTxLen t2 t3 t4
+
+    // Mirror of os/intel_dpaux.fs using shared dpAuxDecodeCtlStatus & dpAuxClassifyReply.
+    let mdAuxCtlVal n =
+        dpAuxCtlSendBusy ||| dpAuxCtlDone ||| dpAuxCtlTimeout ||| (3 <<< 26) ||| dpAuxCtlRxError
+        ||| (n <<< 20) ||| ((18 - 1) <<< 5) ||| (32 - 1)
+    let mdAuxRaw port n =
+        let ctl = auxCtlOf port
+        if (dRead ctl) &&& dpAuxCtlSendBusy <> 0 then -1
+        else
+            for w = 0 to 4 do
+                let mutable v = 0
+                for b = 0 to 3 do
+                    let k = w * 4 + b
+                    let by = if k < n then mdTx.[k] &&& 0xFF else 0
+                    v <- v ||| (by <<< (24 - 8 * b))
+                dWrite (auxDataOf port + w * 4) v
+            dWrite ctl (mdAuxCtlVal n)
+            let mutable polls = 0
+            let mutable st = dRead ctl
+            while st <> -1 && (st &&& dpAuxCtlSendBusy) <> 0 && polls < 1000 do
+                dDelay 10
+                st <- dRead ctl
+                polls <- polls + 1
+            if st = -1 || (st &&& dpAuxCtlSendBusy) <> 0 then -1
+            else
+                dWrite ctl st
+                let len = dpAuxDecodeCtlStatus st
+                if len < 0 then -1
+                else
+                    for i = 0 to len - 1 do
+                        let v = dRead (auxDataOf port + (i / 4) * 4)
+                        mdRx.[i] <- (v >>> (24 - 8 * (i % 4))) &&& 0xFF
+                    len
+    let mdAuxHdr req addr len =
+        mdTx.[0] <- (req <<< 4) ||| ((addr >>> 16) &&& 0xF)
+        mdTx.[1] <- (addr >>> 8) &&& 0xFF
+        mdTx.[2] <- addr &&& 0xFF
+        mdTx.[3] <- len - 1
+    let mdAuxXferMin port n minRx =
+        let mutable r = -2
+        let mutable tries = 0
+        while r = -2 && tries < 32 do
+            let len = mdAuxRaw port n
+            if len < 0 then
+                dDelay 400
+                if tries >= 4 then r <- -1
+            else
+                let cls = dpAuxClassifyReply mdRx.[0] len minRx
+                if cls = dpAuxReplyDefer then dDelay 500
+                elif cls = dpAuxReplyNackOrErr then r <- -1
+                elif cls = dpAuxReplyShortAck then
+                    dDelay 400
+                    if tries >= 4 then r <- -1
+                else r <- len
+            tries <- tries + 1
+        if r < 0 then
+            mdAuxErrors <- mdAuxErrors + 1
+            -1
+        else r
+    let mdAuxXfer port n = mdAuxXferMin port n 1
+    let mdI2cAddrOnly port req addr =
+        mdTx.[0] <- req <<< 4
+        mdTx.[1] <- 0
+        mdTx.[2] <- addr
+        mdAuxXfer port 3
+    let mdI2cWrite1 port addr v =
+        if mdI2cAddrOnly port 4 addr < 0 then -1
+        else
+            mdAuxHdr 4 addr 1
+            mdTx.[4] <- v
+            mdAuxXfer port 5
+    let mdAuxEdidBlock port slot block =
+        let seg = block / 2
+        let mutable ok =
+            if (seg = 0 || mdI2cWrite1 port 0x30 seg > 0) &&
+               mdI2cWrite1 port 0x50 ((block % 2) * 128) > 0 && mdI2cAddrOnly port 5 0x50 > 0 then 1 else 0
+        let mutable off = 0
+        while ok = 1 && off < 128 do
+            mdAuxHdr 5 0x50 16
+            let r = mdAuxXferMin port 4 17
+            if r <> 17 then ok <- 0
+            else
+                for i = 0 to 15 do
+                    mdEdid.[slot * mdEdidMax + block * 128 + off + i] <- mdRx.[1 + i]
+            off <- off + 16
+        let _ = mdI2cAddrOnly port 1 0x50
+        ok
+    let mdEdidAt slot i = mdEdid.[slot * mdEdidMax + i]
+    let mdEdidBlockOk slot block =
+        let mutable sum = 0
+        for i = 0 to 127 do
+            sum <- sum + mdEdidAt slot (block * 128 + i)
+        let mutable hdr = true
+        if block = 0 then
+            hdr <- mdEdidAt slot 0 = 0 && mdEdidAt slot 7 = 0
+            for j = 1 to 6 do
+                if mdEdidAt slot j <> 255 then hdr <- false
+        (sum &&& 0xFF) = 0 && hdr
+    let blockMatches block =
+        let mutable m = true
+        for i = 0 to 127 do
+            if mdEdidAt 0 (block * 128 + i) <> edidSrc.[i] then m <- false
+        m
+    let rangeUntouched block fromOff =
+        let mutable u = true
+        for i = fromOff to 127 do
+            if mdEdidAt 0 (block * 128 + i) <> 0xEE then u <- false
+        u
+    let advanceChunk () =
+        curChunkIdx <- curChunkIdx + 1
+        curChunkTry <- 0
+    let defaultChunkReply t0 nTx t2 t3 =
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 then
+            setChunkReply dpAuxCtlDone 17 dpAuxI2cReplyAck curChunkIdx
+            advanceChunk ()
+        else
+            setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyAck
+
+    // 2a. Parity between edpAuxXfer and mdAuxRaw using dpAuxDecodeCtlStatus.
+    let statusCases =
+        [| 0
+           dpAuxCtlSendBusy ||| dpAuxCtlDone ||| (2 <<< 20)
+           dpAuxCtlDone ||| (0 <<< 20)
+           dpAuxCtlDone ||| (21 <<< 20)
+           dpAuxCtlDone ||| dpAuxCtlTimeout ||| (2 <<< 20)
+           dpAuxCtlDone ||| dpAuxCtlRxError ||| (2 <<< 20) |]
+    let mutable rawParityOk = true
+    for stBad in statusCases do
+        resetEdid 0 1 (fun _ _ _ _ _ ->
+            for i = 0 to 19 do pendingReply.[i] <- 0uy
+            pendingReply.[0] <- byte 0x00
+            pendingReply.[1] <- byte 0x5A
+            auxCtlReg <- stBad)
+        let struct (eOk, _, _, _, _) = edpAuxDpcdRead4 0 0x721 1 dRead dWrite dDelay
+        let eAtt, e400, e500 = attempts, delay400, delay500
+        resetEdid 0 1 (fun _ _ _ _ _ ->
+            for i = 0 to 19 do pendingReply.[i] <- 0uy
+            pendingReply.[0] <- byte 0x00
+            pendingReply.[1] <- byte 0x5A
+            auxCtlReg <- stBad)
+        mdAuxHdr 9 0x721 1
+        let mR = mdAuxXferMin 0 4 2
+        let mOk = mR >= 2
+        let expAtt = if (stBad &&& dpAuxCtlSendBusy) <> 0 then 1 else 5
+        if eOk || mOk || eAtt <> attempts || e400 <> delay400 || e500 <> delay500 ||
+           eAtt <> expAtt || e400 <> 5 || e500 <> 0 || mdAuxErrors <> 1 then
+            rawParityOk <- false
+
+    // 2b. Clean 8-chunk block 0 read.
+    resetEdid 0 1 (fun t0 nTx t2 t3 _ -> defaultChunkReply t0 nTx t2 t3)
+    let cleanOk =
+        mdAuxEdidBlock 0 0 0 = 1 &&
+        attempts = 12 && chunkAttempts = 8 && stopCount = 1 &&
+        segSeen = -1 && offsetSeen = 0 &&
+        delay400 = 0 && delay500 = 0 && mdAuxErrors = 0 &&
+        mdEdidBlockOk 0 0 && blockMatches 0
+
+    // 2c. Multi-chunk recovery: short-ACK, I2C DEFER (>5 tries), mixed native/I2C DEFER + short-ACK,
+    //     and max-budget 4 short-ACKs recovering on try 5.
+    resetEdid 0 2 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 then
+            if curChunkIdx = 0 && curChunkTry = 1 then
+                setChunkReply dpAuxCtlDone 9 dpAuxI2cReplyAck curChunkIdx
+            elif curChunkIdx = 2 && curChunkTry <= 2 then
+                setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyDefer
+            elif curChunkIdx = 4 && curChunkTry <= 6 then
+                setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyDefer
+            elif curChunkIdx = 5 && curChunkTry = 1 then
+                setChunkReply dpAuxCtlDone 16 dpAuxI2cReplyAck curChunkIdx
+            elif curChunkIdx = 5 && curChunkTry = 2 then
+                setStatusReply dpAuxCtlDone 1 dpAuxNativeReplyDefer
+            elif curChunkIdx = 5 && curChunkTry = 3 then
+                setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyDefer
+            elif curChunkIdx = 5 && curChunkTry = 4 then
+                setChunkReply dpAuxCtlDone 1 dpAuxI2cReplyAck curChunkIdx
+            elif curChunkIdx = 7 && curChunkTry <= 4 then
+                setChunkReply dpAuxCtlDone 5 dpAuxI2cReplyAck curChunkIdx
+            else
+                setChunkReply dpAuxCtlDone 17 dpAuxI2cReplyAck curChunkIdx
+                advanceChunk ()
+        else
+            setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyAck)
+    let multiRecOk =
+        mdAuxEdidBlock 0 0 0 = 1 &&
+        chunkAttempts = 25 && attempts = 29 && stopCount = 1 &&
+        delay400 = 7 && delay500 = 10 && mdAuxErrors = 0 &&
+        mdEdidBlockOk 0 0 && blockMatches 0
+
+    // 2d. Persistent short-ACK exhaustion on chunk 3 (5 attempts, stops before chunk 4).
+    resetEdid 0 3 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 && curChunkIdx = 3 then
+            setChunkReply dpAuxCtlDone 16 dpAuxI2cReplyAck curChunkIdx
+        else
+            defaultChunkReply t0 nTx t2 t3)
+    let shortExhaustOk =
+        mdAuxEdidBlock 0 0 0 = 0 &&
+        chunkAttempts = 8 && maxChunkSeen = 3 && stopCount = 1 &&
+        delay400 = 5 && delay500 = 0 && mdAuxErrors = 1 &&
+        rangeUntouched 0 48 &&
+        mdEdidAt 0 0 = edidSrc.[0] && mdEdidAt 0 47 = edidSrc.[47]
+
+    // 2e. Short-ACK on tries=4 after 4 I2C DEFERs fails immediately at attempt 5.
+    resetEdid 0 4 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 && curChunkIdx = 2 then
+            if curChunkTry <= 4 then setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyDefer
+            else setChunkReply dpAuxCtlDone 12 dpAuxI2cReplyAck curChunkIdx
+        else
+            defaultChunkReply t0 nTx t2 t3)
+    let deferThenShortFailOk =
+        mdAuxEdidBlock 0 0 0 = 0 &&
+        chunkAttempts = 7 && maxChunkSeen = 2 && stopCount = 1 &&
+        delay500 = 4 && delay400 = 1 && mdAuxErrors = 1 &&
+        rangeUntouched 0 32
+
+    // 2f. Fail-fast on native NACK (0x10), I2C NACK (0x40), full-length I2C NACK,
+    //     offset-write NACK, and oversized 18-byte ACK rejection.
+    resetEdid 0 5 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 && curChunkIdx = 2 then
+            setStatusReply dpAuxCtlDone 1 dpAuxNativeReplyNack
+        else
+            defaultChunkReply t0 nTx t2 t3)
+    let natNackOk =
+        mdAuxEdidBlock 0 0 0 = 0 &&
+        chunkAttempts = 3 && maxChunkSeen = 2 && stopCount = 1 &&
+        delay400 = 0 && delay500 = 0 && mdAuxErrors = 1 &&
+        rangeUntouched 0 32
+
+    resetEdid 0 6 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 && curChunkIdx = 4 then
+            setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyNack
+        else
+            defaultChunkReply t0 nTx t2 t3)
+    let i2cNackOk =
+        mdAuxEdidBlock 0 0 0 = 0 &&
+        chunkAttempts = 5 && maxChunkSeen = 4 && stopCount = 1 &&
+        delay400 = 0 && delay500 = 0 && mdAuxErrors = 1 &&
+        rangeUntouched 0 64
+
+    resetEdid 0 7 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 && curChunkIdx = 1 then
+            setChunkReply dpAuxCtlDone 17 dpAuxI2cReplyNack curChunkIdx
+        else
+            defaultChunkReply t0 nTx t2 t3)
+    let i2cFullNackOk =
+        mdAuxEdidBlock 0 0 0 = 0 &&
+        chunkAttempts = 2 && maxChunkSeen = 1 && stopCount = 1 &&
+        delay400 = 0 && delay500 = 0 && mdAuxErrors = 1 &&
+        rangeUntouched 0 16
+
+    resetEdid 0 8 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x40 && nTx = 5 && t2 = 0x50 then
+            setStatusReply dpAuxCtlDone 1 dpAuxNativeReplyNack
+        else
+            defaultChunkReply t0 nTx t2 t3)
+    let offsetNackOk =
+        mdAuxEdidBlock 0 0 0 = 0 &&
+        chunkAttempts = 0 && stopCount = 1 &&
+        delay400 = 0 && delay500 = 0 && mdAuxErrors = 1 &&
+        rangeUntouched 0 0
+
+    resetEdid 0 9 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 && curChunkIdx = 0 then
+            setChunkReply dpAuxCtlDone 18 dpAuxI2cReplyAck curChunkIdx
+        else
+            defaultChunkReply t0 nTx t2 t3)
+    let oversizedAckOk =
+        mdAuxEdidBlock 0 0 0 = 0 &&
+        chunkAttempts = 1 && maxChunkSeen = 0 && stopCount = 1 &&
+        delay400 = 0 && delay500 = 0 && mdAuxErrors = 0 &&
+        rangeUntouched 0 0
+
+    // 2g. Block 2 (seg = 1, offset = 0): segment write DEFER + chunk short-ACK & DEFER recovery.
+    resetEdid 1 10 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x40 && nTx = 5 && t2 = 0x30 && segTry <= 2 then
+            setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyDefer
+        elif t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 then
+            if curChunkIdx = 0 && curChunkTry = 1 then
+                setChunkReply dpAuxCtlDone 9 dpAuxI2cReplyAck curChunkIdx
+            elif curChunkIdx = 6 && curChunkTry <= 3 then
+                setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyDefer
+            else
+                setChunkReply dpAuxCtlDone 17 dpAuxI2cReplyAck curChunkIdx
+                advanceChunk ()
+        else
+            setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyAck)
+    let segBlockOk =
+        mdAuxEdidBlock 1 0 2 = 1 &&
+        segSeen = 1 && offsetSeen = 0 && stopCount = 1 &&
+        delay400 = 1 && delay500 = 5 && mdAuxErrors = 0 &&
+        blockMatches 2 && rangeUntouched 0 0
+
+    // 2h. Block 1 (seg = 0, offset = 128): transport-error recovery via dpAuxDecodeCtlStatus.
+    resetEdid 0 11 (fun t0 nTx t2 t3 _ ->
+        if t0 = 0x50 && nTx = 4 && t2 = 0x50 && t3 = 15 then
+            if curChunkIdx = 0 && curChunkTry = 1 then
+                setStatusReply (dpAuxCtlDone ||| dpAuxCtlTimeout) 17 dpAuxI2cReplyAck
+            elif curChunkIdx = 5 && curChunkTry = 1 then
+                setStatusReply (dpAuxCtlDone ||| dpAuxCtlRxError) 17 dpAuxI2cReplyAck
+            else
+                setChunkReply dpAuxCtlDone 17 dpAuxI2cReplyAck curChunkIdx
+                advanceChunk ()
+        else
+            setStatusReply dpAuxCtlDone 1 dpAuxI2cReplyAck)
+    let xportBlockOk =
+        mdAuxEdidBlock 0 0 1 = 1 &&
+        segSeen = -1 && offsetSeen = 128 && stopCount = 1 &&
+        delay400 = 2 && delay500 = 0 && mdAuxErrors = 0 &&
+        blockMatches 1 && rangeUntouched 0 0
+
+    decodeOk && rawParityOk && cleanOk && multiRecOk && shortExhaustOk &&
+    deferThenShortFailOk && natNackOk && i2cNackOk && i2cFullNackOk &&
+    offsetNackOk && oversizedAckOk && segBlockOk && xportBlockOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -5741,4 +6207,5 @@ let main () =
     if result = 42 && not (checkGen9Wave21 ()) then result <- 590
     if result = 42 && not (checkGen9Wave22 ()) then result <- 600
     if result = 42 && not (checkGen9Wave23 ()) then result <- 610
+    if result = 42 && not (checkGen9Wave24 ()) then result <- 620
     result

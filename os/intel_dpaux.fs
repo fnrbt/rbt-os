@@ -12,10 +12,10 @@ module IntelDpAux
 let regAuxCtl (port: int) = 0x64010 + port * 0x100
 let regAuxData (port: int) (i: int) = 0x64014 + port * 0x100 + i * 4
 
-let auxSendBusy = 1 <<< 31
-let auxDone = 1 <<< 30
-let auxTimeout = 1 <<< 28
-let auxRxError = 1 <<< 25
+let auxSendBusy = IntelScanout.dpAuxCtlSendBusy
+let auxDone = IntelScanout.dpAuxCtlDone
+let auxTimeout = IntelScanout.dpAuxCtlTimeout
+let auxRxError = IntelScanout.dpAuxCtlRxError
 
 let mdTx : int[] = Array.zeroCreate 20
 let mdRx : int[] = Array.zeroCreate 20
@@ -55,8 +55,8 @@ let mdAuxRaw (port: int) (n: int) =
     if ok = 0 || st &&& auxSendBusy <> 0 then -1
     else
     intelWr (ctl * 1<regoff>) st
-    let len = (st >>> 20) &&& 0x1F
-    if st &&& (auxDone ||| auxTimeout ||| auxRxError) <> auxDone || len < 1 || len > 20 then -1
+    let len = IntelScanout.dpAuxDecodeCtlStatus st
+    if len < 0 then -1
     else
     let mutable i = 0
     while i < len do

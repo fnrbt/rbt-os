@@ -1381,18 +1381,30 @@ let dpAuxClassifyReply code rxLen minRx =
     elif rxLen < minRx then dpAuxReplyShortAck
     else dpAuxReplyAck
 
+// SKL+ AUX_CH_CTL status bits (Linux i915 intel_dp_aux_regs.h).
+let dpAuxCtlSendBusy = 1 <<< 31
+let dpAuxCtlDone = 1 <<< 30
+let dpAuxCtlTimeout = 1 <<< 28
+let dpAuxCtlRxError = 1 <<< 25
+
+// Decode SKL+ AUX_CH_CTL status register into received byte count (1..20),
+// or -1 if unreadable/still busy, timed out, receive error, not done, or
+// MESSAGE_SIZE out of range.
+let dpAuxDecodeCtlStatus st =
+    if st = -1 || (st &&& dpAuxCtlSendBusy) <> 0 then -1
+    elif (st &&& (dpAuxCtlDone ||| dpAuxCtlTimeout ||| dpAuxCtlRxError)) <> dpAuxCtlDone then -1
+    else
+        let rxLen = (st >>> 20) &&& 0x1F
+        if rxLen < 1 || rxLen > 20 then -1 else rxLen
+
 // Pure callback-based native DP AUX transaction helper (SKL+ AUX_CH_CTL layout,
 // matching intel_dpaux.fs and Linux drm_dp_dpcd_access). Used by gpu_intel.fs
 // (compiled before intel_dpaux.fs) and mock-MMIO tests with zero heap globals.
 let private edpAuxXfer port tx0 tx1 nTx minRx read write delay =
     let ctl = 0x64010 + port * 0x100
     let data0 = 0x64014 + port * 0x100
-    let sendBusy = 1 <<< 31
-    let auxDone = 1 <<< 30
-    let auxTimeout = 1 <<< 28
-    let auxRxErr = 1 <<< 25
     let ctlVal =
-        sendBusy ||| auxDone ||| auxTimeout ||| (3 <<< 26) ||| auxRxErr
+        dpAuxCtlSendBusy ||| dpAuxCtlDone ||| dpAuxCtlTimeout ||| (3 <<< 26) ||| dpAuxCtlRxError
         ||| (nTx <<< 20) ||| ((18 - 1) <<< 5) ||| (32 - 1)
     let mutable doneFlag = false
     let mutable ok = false
@@ -1401,7 +1413,7 @@ let private edpAuxXfer port tx0 tx1 nTx minRx read write delay =
     let mutable tries = 0
     while not doneFlag && tries < 32 do
         let cur = read ctl
-        if cur = -1 || (cur &&& sendBusy) <> 0 then
+        if cur = -1 || (cur &&& dpAuxCtlSendBusy) <> 0 then
             delay 400
             if tries >= 4 then doneFlag <- true
         else
@@ -1413,17 +1425,17 @@ let private edpAuxXfer port tx0 tx1 nTx minRx read write delay =
             write ctl ctlVal
             let mutable polls = 0
             let mutable st = read ctl
-            while st <> -1 && (st &&& sendBusy) <> 0 && polls < 1000 do
+            while st <> -1 && (st &&& dpAuxCtlSendBusy) <> 0 && polls < 1000 do
                 delay 10
                 st <- read ctl
                 polls <- polls + 1
-            if st = -1 || (st &&& sendBusy) <> 0 then
+            if st = -1 || (st &&& dpAuxCtlSendBusy) <> 0 then
                 delay 400
                 if tries >= 4 then doneFlag <- true
             else
                 write ctl st
-                let rxLen = (st >>> 20) &&& 0x1F
-                if (st &&& (auxDone ||| auxTimeout ||| auxRxErr)) <> auxDone || rxLen < 1 || rxLen > 20 then
+                let rxLen = dpAuxDecodeCtlStatus st
+                if rxLen < 0 then
                     delay 400
                     if tries >= 4 then doneFlag <- true
                 else
