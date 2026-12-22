@@ -732,7 +732,7 @@ int64_t PalInterlockedAdd64(volatile int64_t *addend, int64_t value) {
     return __atomic_add_fetch(addend, value, __ATOMIC_SEQ_CST);
 }
 
-/* ---- Capability-scoped VfsScope syscalls (0x1014..0x101D) & netsvc ABI stubs ---- */
+/* ---- Capability-scoped VfsScope syscalls (0x1014..0x101E) & netsvc ABI stubs ---- */
 
 static int pal_vfs_check_cap(const pal_vfs_cap_t *cap, uint32_t required_rights) {
     if (cap == NULL || cap->handle == 0ULL || cap->generation == 0ULL) {
@@ -956,10 +956,9 @@ int PalVfsRename(const pal_vfs_cap_t *cap, const char *old_rel_path, const char 
     return rbt_pal_vfs_rename(cap->handle, old_rel_path, old_len, new_rel_path, new_len);
 }
 
-/* VfsScope does not yet expose truncate; enforce capability and argument
- * bounds strictly and fail closed with RBT_ENOSYS on valid granted caps.
+/* Route granted PalVfsTruncate through RBT_SYS_VFS_TRUNCATE (0x101E) backed by
+ * VfsScope.truncate; keep capability, write-right, fd, and size bounds guards.
  */
-
 int PalVfsTruncate(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t new_size) {
     if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_WRITE) != 0) {
         return -1;
@@ -968,8 +967,7 @@ int PalVfsTruncate(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t new_size) {
         *rbt_pal_errno() = RBT_EINVAL;
         return -1;
     }
-    *rbt_pal_errno() = RBT_ENOSYS;
-    return -1;
+    return rbt_pal_vfs_truncate(cap->handle, fd, new_size);
 }
 
 int64_t PalVfsList(

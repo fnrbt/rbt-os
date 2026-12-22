@@ -1,5 +1,5 @@
 /* Freestanding guest smoke test for the rbt-os capability PAL.
- * Exercises ALL 28 PAL syscalls under UmSandbox cooperative multi-threading:
+ * Exercises ALL 30 PAL syscalls under UmSandbox cooperative multi-threading:
  *   1. SYS_SET_FS_BASE           (per-thread %fs TLS & %fs-relative errno)
  *   2. SYS_ALLOC_PAGES           (anonymous RW pages)
  *   3. SYS_PROTECT_PAGES         (strict W^X rejection, RO, NoAccess guard, RW restore)
@@ -27,7 +27,9 @@
  *  25. SYS_VFS_UNLINK            (scoped file/empty-dir unlink + ENOENT verification)
  *  26. SYS_VFS_MKDIR             (scoped dir creation + duplicate/escape/right checks)
  *  27. SYS_VFS_LIST              (bounded scoped dir listing + truncation/sizing checks)
- *  28. SYS_VFS_REVOKE            (child cap revoke -> EREVOKED on 7 ops, root stays live)
+ *  28. SYS_VFS_REVOKE            (child cap revoke -> EREVOKED on 9 ops, root stays live)
+ *  29. SYS_VFS_RENAME            (atomic scoped file rename + traversal/dup/dir checks)
+ *  30. SYS_VFS_TRUNCATE          (scoped file shrink/extend/zero/quota/revoked checks)
  * Also exercises sys_native_rbt.c (SystemNative RNG/timestamp, PalVirtual*,
  * PalCreateThread, futex mutex & condvar, PalVfs* syscalls, PalNet* stubs).
  */
@@ -1053,7 +1055,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_exit(153);
     }
 
-    /* W8: PalVfsTruncate wrapper contract (RBT_ENOSYS on valid granted caps). */
+    /* W10: PalVfsTruncate + RBT_SYS_VFS_TRUNCATE (0x101E) guards and real truncate lifecycle. */
     if (PalVfsTruncate(NULL, 1, 0ULL) != -1 || *rbt_pal_errno() != RBT_EPERM ||
         PalVfsTruncate(&vfs_none, 1, 0ULL) != -1 || *rbt_pal_errno() != RBT_EPERM ||
         PalVfsTruncate(&vfs_ro, 1, 0ULL) != -1 || *rbt_pal_errno() != RBT_EPERM ||
@@ -1061,9 +1063,85 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         PalVfsTruncate(&vfs_rw, -1, 0ULL) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsTruncate(&vfs_rw, 1, (uint64_t)INT64_MAX + 1ULL) != -1 ||
         *rbt_pal_errno() != RBT_EINVAL ||
-        PalVfsTruncate(&vfs_rw, 1, 4ULL) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
-        PalVfsTruncate(&vfs_wo, 1, 0ULL) != -1 || *rbt_pal_errno() != RBT_ENOSYS) {
+        PalVfsTruncate(&vfs_rw, 1, (uint64_t)-1ULL) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_truncate(0x99ULL, 1, 0ULL) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_truncate(RBT_PAL_VFS_CAP_DEFAULT, 0, 0ULL) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_truncate(RBT_PAL_VFS_CAP_DEFAULT, -1, 0ULL) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_truncate(RBT_PAL_VFS_CAP_DEFAULT, 1, (uint64_t)INT64_MAX + 1ULL) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_truncate(RBT_PAL_VFS_CAP_DEFAULT, 9999, 0ULL) != -1 || *rbt_pal_errno() != RBT_ENOENT) {
         rbt_pal_exit(144);
+    }
+    /* Direct ring-0 negative signed new_size rejection (-RBT_EINVAL). */
+    int64_t raw_trunc_neg = 0;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(raw_trunc_neg)
+        : "a"(RBT_SYS_VFS_TRUNCATE), "D"((int64_t)RBT_PAL_VFS_CAP_DEFAULT), "S"((int64_t)1), "d"((int64_t)-1)
+        : "rcx", "r11", "memory");
+    if (raw_trunc_neg != -RBT_EINVAL) {
+        rbt_pal_exit(144);
+    }
+    static const char trunc_seed[] = "0123456789abcdef";
+    pal_fd_t tr_rw = PalVfsOpen(&vfs_rw, "empty/trunc.txt", PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE);
+    pal_fd_t tr_ro = PalVfsOpen(&vfs_ro, "empty/trunc.txt", PAL_VFS_RIGHT_READ);
+    if (tr_rw <= 0 || tr_ro <= 0 ||
+        PalVfsWrite(&vfs_rw, tr_rw, 0ULL, trunc_seed, 16U) != 16 ||
+        /* RO fd denied even with RW cap; huge size > 64 KiB rejected (-RBT_ENOMEM). */
+        PalVfsTruncate(&vfs_rw, tr_ro, 4ULL) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_truncate(RBT_PAL_VFS_CAP_DEFAULT, tr_ro, 4ULL) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsTruncate(&vfs_rw, tr_rw, 65537ULL) != -1 || *rbt_pal_errno() != RBT_ENOMEM ||
+        PalVfsStat(&vfs_ro, "empty/trunc.txt", &vfs_st) != 0 ||
+        vfs_st.is_dir != 0U || vfs_st.size != 16LL) {
+        rbt_pal_exit(155);
+    }
+    /* Shrink 16 -> 6, verify exact prefix, new EOF == 0, past EOF == -RBT_EINVAL, and no-op 6 -> 6. */
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0xAAU;
+    }
+    if (PalVfsTruncate(&vfs_rw, tr_rw, 6ULL) != 0 ||
+        PalVfsStat(&vfs_ro, "empty/trunc.txt", &vfs_st) != 0 || vfs_st.size != 6LL ||
+        PalVfsRead(&vfs_ro, tr_ro, 0ULL, io_buf, sizeof(io_buf)) != 6 ||
+        !pal_bytes_eq(io_buf, "012345", 6U) ||
+        PalVfsRead(&vfs_ro, tr_ro, 6ULL, io_buf, 4U) != 0 ||
+        PalVfsRead(&vfs_ro, tr_ro, 7ULL, io_buf, 4U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsTruncate(&vfs_rw, tr_rw, 6ULL) != 0 ||
+        PalVfsStat(&vfs_ro, "empty/trunc.txt", &vfs_st) != 0 || vfs_st.size != 6LL) {
+        rbt_pal_exit(156);
+    }
+    /* Extend 6 -> 14 and verify new tail bytes [6..13] are strictly zero-filled. */
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0xAAU;
+    }
+    if (PalVfsTruncate(&vfs_rw, tr_rw, 14ULL) != 0 ||
+        PalVfsStat(&vfs_ro, "empty/trunc.txt", &vfs_st) != 0 || vfs_st.size != 14LL ||
+        PalVfsRead(&vfs_ro, tr_ro, 0ULL, io_buf, sizeof(io_buf)) != 14 ||
+        !pal_bytes_eq(io_buf, "012345", 6U)) {
+        rbt_pal_exit(157);
+    }
+    for (size_t i = 6U; i < 14U; i++) {
+        if (io_buf[i] != 0U) {
+            rbt_pal_exit(157);
+        }
+    }
+    /* Truncate to 0, extend 0 -> 4 (all zero), close, verify closed fd ENOENT, unlink. */
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0xAAU;
+    }
+    if (PalVfsTruncate(&vfs_rw, tr_rw, 0ULL) != 0 ||
+        PalVfsStat(&vfs_ro, "empty/trunc.txt", &vfs_st) != 0 || vfs_st.size != 0LL ||
+        PalVfsRead(&vfs_ro, tr_ro, 0ULL, io_buf, 4U) != 0 ||
+        PalVfsRead(&vfs_ro, tr_ro, 1ULL, io_buf, 4U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsTruncate(&vfs_rw, tr_rw, 4ULL) != 0 ||
+        PalVfsStat(&vfs_ro, "empty/trunc.txt", &vfs_st) != 0 || vfs_st.size != 4LL ||
+        PalVfsRead(&vfs_ro, tr_ro, 0ULL, io_buf, sizeof(io_buf)) != 4 ||
+        io_buf[0] != 0U || io_buf[1] != 0U || io_buf[2] != 0U || io_buf[3] != 0U ||
+        PalVfsClose(&vfs_ro, tr_ro) != 0 ||
+        PalVfsClose(&vfs_rw, tr_rw) != 0 ||
+        PalVfsTruncate(&vfs_rw, tr_rw, 0ULL) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsUnlink(&vfs_rw, "empty/trunc.txt") != 0) {
+        rbt_pal_exit(158);
     }
 
     /* W8: open mode flags, zero-length I/O, dir-open, and non-empty-unlink edge cases. */
@@ -1092,6 +1170,9 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         *rbt_pal_errno() != RBT_EPERM ||
         PalVfsStat(&vfs_ro, "empty/wo.txt", &vfs_st) != 0 ||
         vfs_st.is_dir != 0U || vfs_st.size != 7LL ||
+        PalVfsTruncate(&vfs_wo, wofd, 3ULL) != 0 ||
+        PalVfsStat(&vfs_ro, "empty/wo.txt", &vfs_st) != 0 ||
+        vfs_st.is_dir != 0U || vfs_st.size != 3LL ||
         PalVfsClose(&vfs_wo, wofd) != 0) {
         rbt_pal_exit(145);
     }
@@ -1265,9 +1346,10 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         !pal_dirent_eq(&dir_entries[0], "c.txt", 5U, 0U, 8LL)) {
         rbt_pal_exit(131);
     }
-    /* W8: cross-cap fd isolation — root cap (3) cannot read/write/close child cap (4)'s fd. */
+    /* W8/W10: cross-cap fd isolation — root cap (3) cannot read/write/truncate/close child cap (4)'s fd. */
     if (PalVfsRead(&vfs_ro, cfd, 0ULL, io_buf, 8U) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
         PalVfsWrite(&vfs_rw, cfd, 0ULL, child_body, 1U) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsTruncate(&vfs_rw, cfd, 0ULL) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
         PalVfsClose(&vfs_rw, cfd) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
         PalVfsRead(&vfs_child_rw, cfd, 0ULL, io_buf, 8U) != 8 ||
         !pal_bytes_eq(io_buf, "child-ok", 8U)) {
@@ -1300,6 +1382,30 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         PalVfsRead(&vfs_gc_rw, gfd, 0ULL, io_buf, sizeof(io_buf)) != 16 ||
         !pal_bytes_eq(io_buf, "0123456789abcdef", 16U)) {
         rbt_pal_exit(138);
+    }
+    /* W10: Byte-quota exhaustion on truncate: 16->33 returns -RBT_ENOMEM preserving 16 bytes; 16->32->16 OK. */
+    uint8_t gc_buf[32];
+    for (size_t i = 0; i < sizeof(gc_buf); i++) {
+        gc_buf[i] = 0xAAU;
+    }
+    if (PalVfsTruncate(&vfs_gc_rw, gfd, 33ULL) != -1 || *rbt_pal_errno() != RBT_ENOMEM ||
+        PalVfsStat(&vfs_gc_rw, "q.txt", &vfs_st) != 0 || vfs_st.size != 16LL ||
+        PalVfsRead(&vfs_gc_rw, gfd, 0ULL, gc_buf, sizeof(gc_buf)) != 16 ||
+        !pal_bytes_eq(gc_buf, "0123456789abcdef", 16U) ||
+        PalVfsTruncate(&vfs_gc_rw, gfd, 32ULL) != 0 ||
+        PalVfsStat(&vfs_gc_rw, "q.txt", &vfs_st) != 0 || vfs_st.size != 32LL ||
+        PalVfsRead(&vfs_gc_rw, gfd, 0ULL, gc_buf, sizeof(gc_buf)) != 32 ||
+        !pal_bytes_eq(gc_buf, "0123456789abcdef", 16U)) {
+        rbt_pal_exit(159);
+    }
+    for (size_t i = 16U; i < 32U; i++) {
+        if (gc_buf[i] != 0U) {
+            rbt_pal_exit(159);
+        }
+    }
+    if (PalVfsTruncate(&vfs_gc_rw, gfd, 16ULL) != 0 ||
+        PalVfsStat(&vfs_gc_rw, "q.txt", &vfs_st) != 0 || vfs_st.size != 16LL) {
+        rbt_pal_exit(159);
     }
     /* Entry-quota exhaustion on mkdir (and create-open): 2/2 succeeds, 3rd returns -RBT_ENOMEM without corruption. */
     if (PalVfsMkdir(&vfs_gc_rw, "d1") != 0 ||
@@ -1341,7 +1447,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     if (PalVfsRevoke(&vfs_child_rw) != 0 || rbt_pal_vfs_revoke(RBT_PAL_VFS_CHILD_CAP_DEFAULT) != 0) {
         rbt_pal_exit(133);
     }
-    /* All 8 VFS ops on revoked child cap must return -RBT_EREVOKED. */
+    /* All 9 VFS ops on revoked child cap must return -RBT_EREVOKED. */
     if (rbt_pal_vfs_open(RBT_PAL_VFS_CHILD_CAP_DEFAULT, "nested/c.txt", 12U, RBT_VFS_RIGHT_READ) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED ||
         rbt_pal_vfs_read(RBT_PAL_VFS_CHILD_CAP_DEFAULT, cfd, 0ULL, io_buf, 8U) != -1 ||
@@ -1357,10 +1463,12 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_vfs_list(RBT_PAL_VFS_CHILD_CAP_DEFAULT, "", 0U, raw_entries, 2U, &dir_total) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED ||
         rbt_pal_vfs_rename(RBT_PAL_VFS_CHILD_CAP_DEFAULT, "nested/c.txt", 12U, "nested/c2.txt", 13U) != -1 ||
+        *rbt_pal_errno() != RBT_EREVOKED ||
+        rbt_pal_vfs_truncate(RBT_PAL_VFS_CHILD_CAP_DEFAULT, cfd, 0ULL) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED) {
         rbt_pal_exit(134);
     }
-    /* W7/W9: Cascade revocation: all 8 VFS ops on grandchild cap (5) must return -RBT_EREVOKED. */
+    /* W7/W9/W10: Cascade revocation: all 9 VFS ops on grandchild cap (5) must return -RBT_EREVOKED. */
     if (rbt_pal_vfs_open(RBT_PAL_VFS_GC_CAP_DEFAULT, "q.txt", 5U, RBT_VFS_RIGHT_READ) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED ||
         rbt_pal_vfs_read(RBT_PAL_VFS_GC_CAP_DEFAULT, gfd, 0ULL, io_buf, 8U) != -1 ||
@@ -1376,6 +1484,8 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_vfs_list(RBT_PAL_VFS_GC_CAP_DEFAULT, "", 0U, raw_entries, 2U, &dir_total) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED ||
         rbt_pal_vfs_rename(RBT_PAL_VFS_GC_CAP_DEFAULT, "q.txt", 5U, "q2.txt", 6U) != -1 ||
+        *rbt_pal_errno() != RBT_EREVOKED ||
+        rbt_pal_vfs_truncate(RBT_PAL_VFS_GC_CAP_DEFAULT, gfd, 0ULL) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED) {
         rbt_pal_exit(141);
     }
@@ -1400,11 +1510,23 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         PalVfsStat(&vfs_ro, "sub/nested/c.txt", &vfs_st) != -1 || *rbt_pal_errno() != RBT_ENOENT) {
         rbt_pal_exit(154);
     }
-    pal_fd_t rfd = PalVfsOpen(&vfs_ro, "sub/nested/c_renamed.txt", PAL_VFS_RIGHT_READ);
+    /* W10: Root cap (3) can also truncate inside revoked child's subtree, then clean up. */
+    pal_fd_t rfd = PalVfsOpen(&vfs_rw, "sub/nested/c_renamed.txt", PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE);
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0xAAU;
+    }
     if (rfd <= 0 ||
-        PalVfsRead(&vfs_ro, rfd, 0ULL, io_buf, sizeof(io_buf)) != 8 ||
+        PalVfsRead(&vfs_rw, rfd, 0ULL, io_buf, sizeof(io_buf)) != 8 ||
         !pal_bytes_eq(io_buf, "child-ok", 8U) ||
-        PalVfsClose(&vfs_ro, rfd) != 0 ||
+        PalVfsTruncate(&vfs_rw, rfd, 5ULL) != 0 ||
+        PalVfsStat(&vfs_ro, "sub/nested/c_renamed.txt", &vfs_st) != 0 || vfs_st.size != 5LL ||
+        PalVfsRead(&vfs_rw, rfd, 0ULL, io_buf, sizeof(io_buf)) != 5 ||
+        !pal_bytes_eq(io_buf, "child", 5U) ||
+        PalVfsTruncate(&vfs_rw, rfd, 8ULL) != 0 ||
+        PalVfsRead(&vfs_rw, rfd, 0ULL, io_buf, sizeof(io_buf)) != 8 ||
+        !pal_bytes_eq(io_buf, "child", 5U) ||
+        io_buf[5] != 0U || io_buf[6] != 0U || io_buf[7] != 0U ||
+        PalVfsClose(&vfs_rw, rfd) != 0 ||
         PalVfsUnlink(&vfs_rw, "sub/gc/q.txt") != 0 ||
         PalVfsUnlink(&vfs_rw, "sub/gc/d1") != 0 ||
         PalVfsUnlink(&vfs_rw, "sub/gc") != 0 ||

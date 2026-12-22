@@ -44,6 +44,7 @@ extern "C" {
 #define RBT_SYS_VFS_LIST              0x101BL
 #define RBT_SYS_VFS_REVOKE            0x101CL
 #define RBT_SYS_VFS_RENAME            0x101DL
+#define RBT_SYS_VFS_TRUNCATE          0x101EL
 
 /* Default initial capability handles passed to the guest sandbox. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
@@ -205,6 +206,7 @@ int rbt_pal_vfs_rename(
     size_t old_path_len,
     const char *new_rel_path,
     size_t new_path_len);
+int rbt_pal_vfs_truncate(uint64_t vfs_cap, int64_t fd, uint64_t new_size);
 
 /* Terminate the current sandbox. */
 _Noreturn void rbt_pal_exit(int64_t code);
