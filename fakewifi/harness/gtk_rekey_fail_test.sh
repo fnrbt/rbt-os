@@ -178,7 +178,7 @@ if "[WIFITEST] ping 3/3" not in serial:
 
 if re.search(r"(^|\] )error:", model, re.I | re.M):
     errors.append("model.log contains protocol error(s)")
-if drv == "mt7922" and re.search(r"(^|\] )lint:", model, re.I | re.M):
+if drv == "mt7922" and re.search(r"(^|\] )(hw-)?lint:", model, re.I | re.M):
     errors.append("model.log contains mt7922 lint warning(s)")
 
 if errors:
