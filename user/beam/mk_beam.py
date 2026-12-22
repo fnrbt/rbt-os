@@ -11336,6 +11336,779 @@ def build_w20_cmp_keysort() -> bytes:
     return b.build()
 
 
+def build_w21_key_mon() -> bytes:
+    """Wave 21: lists:{keydelete/3, keytake/3, ukeysort/2} and erlang:demonitor/1,2."""
+    b = BeamBuilder("w21_key_mon")
+    A = b.A
+    for fn, arity, lbl in [
+        ("main", 0, 2),
+        ("worker_wait", 0, 11),
+        ("worker_steal_demon", 2, 21),
+        ("grow_main", 0, 41),
+        ("make_tuple_list", 2, 51),
+        ("make_dup_list", 3, 61),
+        ("ukeysort_dedup_tight", 0, 71),
+        ("badarg_case", 1, 81),
+        ("cycle_case", 2, 101),
+        ("heap_limit_case", 0, 111),
+        ("unknown_case", 1, 121),
+        ("tail_keydelete", 3, 131),
+        ("tail_keytake", 3, 133),
+        ("tail_ukeysort", 2, 135),
+        ("tail_demonitor1", 1, 137),
+        ("tail_demonitor2", 2, 139),
+        ("bif1_demonitor", 1, 141),
+        ("bif2_demonitor", 2, 143),
+        ("nonkey_cycle_ukeysort", 1, 145),
+    ]:
+        b.export(fn, arity, lbl)
+
+    f_dummy = b.fun_entry("-main/0-fun-0-", 0, 151, 0, old_uniq=2101)
+
+    lit_empty_map = b.lit({})
+    lit_map_k1 = b.lit({AtomRef("k"): 1})
+    lit_opts_flush = b.lit([AtomRef("flush")])
+    lit_opts_info = b.lit([AtomRef("info")])
+    lit_opts_fi = b.lit([AtomRef("flush"), AtomRef("info")])
+    lit_opts_dup = b.lit([AtomRef("flush"), AtomRef("flush"), AtomRef("info"), AtomRef("info")])
+    lit_boxed_key = b.lit((AtomRef("k"), 42))
+    lit_tup_a = b.lit((AtomRef("a"),))
+    lit_tup_7a = b.lit((7, AtomRef("a")))
+    lit_tup_7b = b.lit((7, AtomRef("b")))
+    lit_mod = b.lit(AtomRef("w21_key_mon"))
+    lit_w_wait = b.lit(AtomRef("worker_wait"))
+    lit_w_steal = b.lit(AtomRef("worker_steal_demon"))
+
+    def make_list(elems: List[Op], dst: Op, live: int, tail: Op | None = None) -> None:
+        if tail is None:
+            b.move(NIL(), dst)
+        else:
+            b.move(tail, dst)
+        if not elems:
+            return
+        b.test_heap(2 * len(elems), live)
+        for e in reversed(elems):
+            b.put_list(e, dst, dst)
+
+    def make_tuple(elems: List[Op], dst: Op, live: int) -> None:
+        b.test_heap(len(elems) + 1, live)
+        b.put_tuple2(dst, elems)
+
+    def assert_eq(got: Op, exp: Op) -> None:
+        b.is_eq_exact(220, got, exp)
+
+    def assert_mailbox_empty(wait_lbl: int) -> None:
+        # receive _ -> badmatch after 0 -> ok end
+        b.loop_rec(wait_lbl, X(0))
+        b.remove_message()
+        b.jump(220)
+        b.label(wait_lbl)
+        b.timeout()
+
+    def recv_down_for(ref_reg: Op, loop_lbl: int, next_lbl: int, wait_lbl: int) -> None:
+        b.label(loop_lbl)
+        b.loop_rec(wait_lbl, X(0))
+        b.is_tuple(next_lbl, X(0))
+        b.test_arity(next_lbl, X(0), 5)
+        b.get_tuple_element(X(0), 0, X(1))
+        b.is_eq_exact(next_lbl, X(1), A("DOWN"))
+        b.get_tuple_element(X(0), 1, X(1))
+        b.is_eq_exact(next_lbl, X(1), ref_reg)
+        b.remove_message()
+        b.jump(wait_lbl + 1)
+        b.label(next_lbl)
+        b.loop_rec_end(loop_lbl)
+        b.label(wait_lbl)
+        b.wait(loop_lbl)
+        b.label(wait_lbl + 1)
+
+    def assert_tuple_elems(tup: Op, expected: List[Op], tmp: Op) -> None:
+        b.is_tuple(220, tup)
+        b.test_arity(220, tup, len(expected))
+        for idx, exp in enumerate(expected):
+            b.get_tuple_element(tup, idx, tmp)
+            assert_eq(tmp, exp)
+
+    # ------------------------------------------------------------------
+    # main/0 -> {ok, 2121}
+    # ------------------------------------------------------------------
+    b.label(1); b.func_info("main", 0); b.label(2)
+    b.allocate(8, 0)
+    b.init_yregs([Y(0), Y(1), Y(2), Y(3), Y(4), Y(5), Y(6), Y(7)])
+
+    # --- A. lists:keydelete/3 ---
+    # Build kd_miss -> Y(6), kd_list -> Y(7) on process heap
+    make_tuple([A("x")], X(0), 0)
+    make_tuple([A("y"), I(1)], X(1), 1)
+    make_list([A("skip"), X(0), X(1)], Y(6), 2)
+
+    make_tuple([A("only_one")], X(0), 0)
+    make_tuple([A("a"), I(1)], X(1), 1)
+    make_tuple([A("b"), I(2)], X(2), 2)
+    make_tuple([A("a"), I(3)], X(3), 3)
+    make_tuple([A("c"), I(4)], X(4), 4)
+    make_list([A("skip"), X(0), lit_map_k1, X(1), X(2), X(3), X(4)], Y(7), 5)
+
+    # 1. empty list -> []
+    b.move(A("a"), X(0))
+    b.move(I(1), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "lists", "keydelete")
+    assert_eq(X(0), NIL())
+
+    # 2. miss (skips atom, short tuple) -> unchanged list
+    b.move(A("missing"), X(0))
+    b.move(I(1), X(1))
+    b.move(Y(6), X(2))
+    b.call_ext(3, "lists", "keydelete")
+    assert_eq(X(0), Y(6))
+
+    # 3. hit at middle with non-tuples/short-tuple/map skipped + duplicate keys (only FIRST removed)
+    b.move(A("a"), X(0))
+    b.move(I(1), X(1))
+    b.move(Y(7), X(2))
+    b.call_ext(3, "lists", "keydelete")
+    # Expect: [skip, {only_one}, #{k=>1}, {b, 2}, {a, 3}, {c, 4}]
+    b.get_list(X(0), X(1), X(0)); assert_eq(X(1), A("skip"))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("only_one")], X(2))
+    b.get_list(X(0), X(1), X(0)); b.is_map(220, X(1))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("b"), I(2)], X(2))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("a"), I(3)], X(2))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("c"), I(4)], X(2))
+    assert_eq(X(0), NIL())
+
+    # 4. hit at head (skipping first tuple deleted)
+    make_tuple([A("a"), I(1)], X(3), 4)
+    make_tuple([A("b"), I(2)], X(4), 5)
+    make_list([X(3), X(4)], Y(0), 5)
+    b.move(A("a"), X(0))
+    b.move(I(1), X(1))
+    b.move(Y(0), X(2))
+    b.call_ext(3, "lists", "keydelete")
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("b"), I(2)], X(2))
+    assert_eq(X(0), NIL())
+
+    # 5. hit at last & keypos=2
+    b.move(I(2), X(0))
+    b.move(I(2), X(1))
+    b.move(Y(0), X(2))
+    b.call_ext(3, "lists", "keydelete")
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("a"), I(1)], X(2))
+    assert_eq(X(0), NIL())
+
+    # 6. immutability of Y(0)
+    b.get_list(Y(0), X(1), X(2)); assert_tuple_elems(X(1), [A("a"), I(1)], X(3))
+    b.get_list(X(2), X(1), X(2)); assert_tuple_elems(X(1), [A("b"), I(2)], X(3))
+    assert_eq(X(2), NIL())
+
+    # 7. skipping fun closure in keydelete
+    b.make_fun3(f_dummy, X(3), [])
+    make_tuple([A("hit"), I(9)], X(4), 5)
+    make_list([X(3), lit_empty_map, X(4)], X(2), 5)
+    b.move(A("hit"), X(0))
+    b.move(I(1), X(1))
+    b.call_ext(3, "lists", "keydelete")
+    b.get_list(X(0), X(1), X(0)); b.is_function(220, X(1))
+    b.get_list(X(0), X(1), X(0)); b.is_map(220, X(1))
+    assert_eq(X(0), NIL())
+
+    # 8. boxed key equality at pos 2
+    make_tuple([A("k"), I(99)], X(3), 0)
+    make_tuple([I(1), lit_boxed_key], X(4), 4)
+    make_tuple([I(2), X(3)], X(5), 5)
+    make_tuple([I(3), lit_boxed_key], X(6), 6)
+    make_list([X(4), X(5), X(6)], Y(5), 7)
+
+    b.move(lit_boxed_key, X(0))
+    b.move(I(2), X(1))
+    b.move(Y(5), X(2))
+    b.call_ext(3, "lists", "keydelete")
+    b.get_list(X(0), X(1), X(0))
+    b.get_tuple_element(X(1), 0, X(2)); assert_eq(X(2), I(2))
+    b.get_tuple_element(X(1), 1, X(2)); assert_tuple_elems(X(2), [A("k"), I(99)], X(3))
+    b.get_list(X(0), X(1), X(0)); b.get_tuple_element(X(1), 0, X(2)); assert_eq(X(2), I(3))
+    assert_eq(X(0), NIL())
+
+    # --- B. lists:keytake/3 ---
+    # 1. empty list -> false
+    b.move(A("a"), X(0))
+    b.move(I(1), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "lists", "keytake")
+    assert_eq(X(0), A("false"))
+
+    # 2. miss -> false
+    b.move(A("nope"), X(0))
+    b.move(I(1), X(1))
+    b.move(Y(6), X(2))
+    b.call_ext(3, "lists", "keytake")
+    assert_eq(X(0), A("false"))
+
+    # 3. hit at middle (first duplicate extracted, skips non-tuples/short/map)
+    b.move(A("a"), X(0))
+    b.move(I(1), X(1))
+    b.move(Y(7), X(2))
+    b.call_ext(3, "lists", "keytake")
+    b.is_tuple(220, X(0))
+    b.test_arity(220, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1)); assert_eq(X(1), A("value"))
+    b.get_tuple_element(X(0), 1, X(1)); assert_tuple_elems(X(1), [A("a"), I(1)], X(2))
+    b.get_tuple_element(X(0), 2, X(0))
+    b.get_list(X(0), X(1), X(0)); assert_eq(X(1), A("skip"))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("only_one")], X(2))
+    b.get_list(X(0), X(1), X(0)); b.is_map(220, X(1))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("b"), I(2)], X(2))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("a"), I(3)], X(2))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("c"), I(4)], X(2))
+    assert_eq(X(0), NIL())
+
+    # 4. hit at head
+    b.move(A("a"), X(0))
+    b.move(I(1), X(1))
+    b.move(Y(0), X(2))
+    b.call_ext(3, "lists", "keytake")
+    b.is_tuple(220, X(0)); b.test_arity(220, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1)); assert_eq(X(1), A("value"))
+    b.get_tuple_element(X(0), 1, X(1)); assert_tuple_elems(X(1), [A("a"), I(1)], X(2))
+    b.get_tuple_element(X(0), 2, X(0))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("b"), I(2)], X(2))
+    assert_eq(X(0), NIL())
+
+    # 5. hit at last & pos=2
+    b.move(I(2), X(0))
+    b.move(I(2), X(1))
+    b.move(Y(0), X(2))
+    b.call_ext(3, "lists", "keytake")
+    b.is_tuple(220, X(0)); b.test_arity(220, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1)); assert_eq(X(1), A("value"))
+    b.get_tuple_element(X(0), 1, X(1)); assert_tuple_elems(X(1), [A("b"), I(2)], X(2))
+    b.get_tuple_element(X(0), 2, X(0))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("a"), I(1)], X(2))
+    assert_eq(X(0), NIL())
+
+    # 6. boxed key match at pos 2
+    b.move(lit_boxed_key, X(0))
+    b.move(I(2), X(1))
+    b.move(Y(5), X(2))
+    b.call_ext(3, "lists", "keytake")
+    b.is_tuple(220, X(0)); b.test_arity(220, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1)); assert_eq(X(1), A("value"))
+    b.get_tuple_element(X(0), 1, X(1)); b.get_tuple_element(X(1), 0, X(2)); assert_eq(X(2), I(1))
+
+    # --- C. lists:ukeysort/2 ---
+    # 1. empty list -> []
+    b.move(I(1), X(0))
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "ukeysort")
+    assert_eq(X(0), NIL())
+
+    # 2. singleton non-tuple and short tuple (OTP clause)
+    make_list([A("foo")], X(1), 2)
+    b.move(I(5), X(0))
+    b.call_ext(2, "lists", "ukeysort")
+    b.get_list(X(0), X(1), X(2)); assert_eq(X(1), A("foo")); assert_eq(X(2), NIL())
+
+    make_list([lit_tup_a], X(1), 2)
+    b.move(I(2), X(0))
+    b.call_ext(2, "lists", "ukeysort")
+    b.get_list(X(0), X(1), X(2)); assert_tuple_elems(X(1), [A("a")], X(3)); assert_eq(X(2), NIL())
+
+    # 3. sort + stable dedup (first occurrence retained!)
+    make_tuple([I(2), A("first2")], X(2), 0)
+    make_tuple([I(1), A("first1")], X(3), 3)
+    make_tuple([I(2), A("second2")], X(4), 4)
+    make_tuple([I(1), A("second1")], X(5), 5)
+    make_tuple([I(3), A("only3")], X(6), 6)
+    make_list([X(2), X(3), X(4), X(5), X(6)], Y(5), 7)
+
+    b.move(I(1), X(0))
+    b.move(Y(5), X(1))
+    b.call_ext(2, "lists", "ukeysort")
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [I(1), A("first1")], X(2))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [I(2), A("first2")], X(2))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [I(3), A("only3")], X(2))
+    assert_eq(X(0), NIL())
+
+    # 4. mixed arities
+    make_tuple([I(2), A("a"), A("extra")], X(2), 0)
+    make_tuple([I(1), A("b")], X(3), 3)
+    make_tuple([I(2), A("c")], X(4), 4)
+    make_list([X(2), X(3), X(4)], X(1), 5)
+    b.move(I(1), X(0))
+    b.call_ext(2, "lists", "ukeysort")
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [I(1), A("b")], X(2))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [I(2), A("a"), A("extra")], X(2))
+    assert_eq(X(0), NIL())
+
+    # 5. keypos=2
+    make_tuple([A("x"), A("b")], X(2), 0)
+    make_tuple([A("y"), A("a")], X(3), 3)
+    make_tuple([A("z"), A("b")], X(4), 4)
+    make_list([X(2), X(3), X(4)], X(1), 5)
+    b.move(I(2), X(0))
+    b.call_ext(2, "lists", "ukeysort")
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("y"), A("a")], X(2))
+    b.get_list(X(0), X(1), X(0)); assert_tuple_elems(X(1), [A("x"), A("b")], X(2))
+    assert_eq(X(0), NIL())
+
+    # 6. full OTP term key order + dedup
+    make_tuple([b.lit(b"\x00"), I(7)], X(2), 0)
+    make_list([I(1)], X(10), 3)
+    make_tuple([X(10), I(6)], X(3), 11)
+    make_tuple([NIL(), I(5)], X(4), 4)
+    make_tuple([lit_map_k1, I(4)], X(5), 5)
+    make_tuple([I(1), I(2)], X(10), 6)
+    make_tuple([X(10), I(3)], X(6), 11)
+    make_tuple([A("a"), I(2)], X(7), 7)
+    make_tuple([I(9), I(1)], X(8), 8)
+    make_tuple([A("a"), I(99)], X(9), 9)
+    make_list([X(2), X(3), X(4), X(5), X(6), X(7), X(8), X(9)], X(1), 10)
+    b.move(I(1), X(0))
+    b.call_ext(2, "lists", "ukeysort")
+    for exp_idx in [1, 2, 3, 4, 5, 6, 7]:
+        b.get_list(X(0), X(1), X(0))
+        b.get_tuple_element(X(1), 1, X(2))
+        assert_eq(X(2), I(exp_idx))
+    assert_eq(X(0), NIL())
+
+    # 7. immutability of Y(5) (uk_list, still 5 items)
+    b.bif1(220, "erlang", "length", Y(5), X(0))
+    assert_eq(X(0), I(5))
+
+    # --- D. erlang:demonitor/1,2 ---
+    # 1. demonitor(Ref) on live worker -> true, worker exits, no DOWN
+    b.move(lit_mod, X(0)); b.move(lit_w_wait, X(1)); b.move(NIL(), X(2))
+    b.call_ext(3, "erlang", "spawn")
+    b.move(X(0), Y(1))  # W1
+
+    b.move(A("process"), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(2))  # R1
+
+    b.move(A("process"), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(3))  # R1b
+
+    b.move(Y(2), X(0))
+    b.call_ext(1, "erlang", "demonitor")
+    assert_eq(X(0), A("true"))
+
+    # Also verify demonitor(R1, [info]) now returns false
+    b.move(Y(2), X(0)); b.move(lit_opts_info, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("false"))
+
+    # Stop W1, receive DOWN for R1b, verify NO DOWN for R1
+    b.move(Y(1), X(0)); b.move(A("stop"), X(1)); b.send()
+    recv_down_for(Y(3), 160, 161, 162)
+    assert_mailbox_empty(164)
+
+    # 2. demonitor on dead pid: [info] -> false (keeps DOWN), [flush, info] -> false (flushes), [flush] -> true
+    b.move(A("process"), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(2))  # Rd
+
+    b.move(Y(2), X(0)); b.move(lit_opts_info, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("false"))
+
+    b.move(Y(2), X(0)); b.move(lit_opts_fi, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("false"))
+
+    b.move(Y(2), X(0)); b.move(lit_opts_flush, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("true"))
+    assert_mailbox_empty(165)
+
+    # 3. demonitor with [], [info], [flush, info], duplicate opts on active monitors
+    b.move(lit_mod, X(0)); b.move(lit_w_wait, X(1)); b.move(NIL(), X(2))
+    b.call_ext(3, "erlang", "spawn")
+    b.move(X(0), Y(1))  # W2
+
+    b.move(A("process"), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(2))  # Ra
+    b.move(Y(2), X(0)); b.move(NIL(), X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("true"))
+
+    b.move(A("process"), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(2))  # Rb
+    b.move(Y(2), X(0)); b.move(lit_opts_info, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("true"))
+
+    b.move(A("process"), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(2))  # Rc
+    b.move(Y(2), X(0)); b.move(lit_opts_dup, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("true"))
+
+    # Duplicate opts on already-demonitored ref -> false
+    b.move(Y(2), X(0)); b.move(lit_opts_dup, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("false"))
+
+    # 4. Ownership isolation: helper cannot demonitor parent's monitor
+    b.move(A("process"), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(4))  # R_own
+
+    b.bif0("erlang", "self", X(3))
+    make_list([X(3), Y(4)], X(2), 4)
+    b.move(lit_mod, X(0)); b.move(lit_w_steal, X(1))
+    b.call_ext(3, "erlang", "spawn")
+
+    # Wait for {steal_res, false}
+    b.label(166)
+    b.loop_rec(168, X(0))
+    b.is_tuple(167, X(0))
+    b.test_arity(167, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1)); b.is_eq_exact(167, X(1), A("steal_res"))
+    b.get_tuple_element(X(0), 1, X(1)); assert_eq(X(1), A("false"))
+    b.remove_message()
+    b.jump(169)
+    b.label(167)
+    b.loop_rec_end(166)
+    b.label(168)
+    b.wait(166)
+    b.label(169)
+
+    # 5. Flush DOWN sandwiched between {keep, 1} and {keep, 2}
+    # First enqueue {keep, 1}
+    b.bif0("erlang", "self", X(0))
+    make_tuple([A("keep"), I(1)], X(1), 2)
+    b.send()
+
+    # Monitor W2 with R_flush (in addition to R_own)
+    b.move(A("process"), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(5))  # R_flush
+
+    # Stop W2, wait for R_own DOWN (guarantees R_flush DOWN is in mailbox too)
+    b.move(Y(1), X(0)); b.move(A("stop"), X(1)); b.send()
+    recv_down_for(Y(4), 170, 171, 172)
+
+    # Enqueue {keep, 2}
+    b.bif0("erlang", "self", X(0))
+    make_tuple([A("keep"), I(2)], X(1), 2)
+    b.send()
+
+    # Flush R_flush -> false
+    b.move(Y(5), X(0)); b.move(lit_opts_fi, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("false"))
+
+    # Verify {keep, 1} then {keep, 2}, then empty mailbox
+    b.label(174)
+    b.loop_rec(175, X(0))
+    assert_tuple_elems(X(0), [A("keep"), I(1)], X(1))
+    b.remove_message()
+    b.jump(176)
+    b.label(175)
+    b.wait(174)
+    b.label(176)
+
+    b.label(177)
+    b.loop_rec(178, X(0))
+    assert_tuple_elems(X(0), [A("keep"), I(2)], X(1))
+    b.remove_message()
+    b.jump(179)
+    b.label(178)
+    b.wait(177)
+    b.label(179)
+    assert_mailbox_empty(180)
+
+    # 6. Unknown ref from make_ref/0
+    b.bif0("erlang", "make_ref", Y(6))
+    b.move(Y(6), X(0)); b.move(lit_opts_info, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("false"))
+    b.move(Y(6), X(0)); b.move(lit_opts_flush, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    assert_eq(X(0), A("true"))
+
+    make_tuple([A("ok"), I(2121)], X(0), 0)
+    b.deallocate(8)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # worker_wait/0
+    # ------------------------------------------------------------------
+    b.label(10); b.func_info("worker_wait", 0); b.label(11)
+    b.label(12)
+    b.loop_rec(14, X(0))
+    b.is_eq_exact(13, X(0), A("stop"))
+    b.remove_message()
+    b.move(A("ok"), X(0))
+    b.ret()
+    b.label(13)
+    b.loop_rec_end(12)
+    b.label(14)
+    b.wait(12)
+
+    # ------------------------------------------------------------------
+    # worker_steal_demon/2 -> sends {steal_res, Res} to Caller
+    # ------------------------------------------------------------------
+    b.label(20); b.func_info("worker_steal_demon", 2); b.label(21)
+    b.allocate(1, 2)
+    b.move(X(0), Y(0))
+    b.move(X(1), X(0))
+    b.move(lit_opts_info, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    make_tuple([A("steal_res"), X(0)], X(1), 1)
+    b.move(Y(0), X(0))
+    b.send()
+    b.move(A("ok"), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # grow_main/0 -> forces GC + 3p->4p arena growth across keydelete/keytake/ukeysort
+    # ------------------------------------------------------------------
+    b.label(40); b.func_info("grow_main", 0); b.label(41)
+    b.allocate(2, 0)
+    b.init_yregs([Y(0), Y(1)])
+    b.move(I(120), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 51)  # [{120, 120}, ..., {1, 1}] (len 120)
+    b.move(X(0), Y(0))
+
+    b.move(I(1), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "ukeysort")
+    b.move(X(0), Y(1))
+
+    # keydelete last element (120)
+    b.move(I(120), X(0))
+    b.move(I(1), X(1))
+    b.move(Y(1), X(2))
+    b.call_ext(3, "lists", "keydelete")
+    b.bif1(220, "erlang", "length", X(0), X(1))
+    assert_eq(X(1), I(119))
+
+    # keytake element 60
+    b.move(I(60), X(0))
+    b.move(I(1), X(1))
+    b.move(Y(1), X(2))
+    b.call_ext(3, "lists", "keytake")
+    b.is_tuple(220, X(0)); b.test_arity(220, X(0), 3)
+    b.get_tuple_element(X(0), 1, X(1))
+    assert_tuple_elems(X(1), [I(60), I(60)], X(2))
+    b.get_tuple_element(X(0), 2, X(0))
+    b.bif1(220, "erlang", "length", X(0), X(1))
+    assert_eq(X(1), I(119))
+
+    make_tuple([A("ok"), I(2199)], X(0), 0)
+    b.deallocate(2)
+    b.ret()
+
+    # make_tuple_list(N, Acc) -> [{N, N}, ..., {1, 1} | Acc]
+    b.label(50); b.func_info("make_tuple_list", 2); b.label(51)
+    b.is_eq_exact(52, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(52)
+    b.test_heap(5, 2)
+    b.put_tuple2(X(2), [X(0), X(0)])
+    b.put_list(X(2), X(1), X(1))
+    b.gc_bif2(220, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 51)
+
+    # make_dup_list(N, T, Acc) -> N copies of T prepended to Acc
+    b.label(60); b.func_info("make_dup_list", 3); b.label(61)
+    b.is_eq_exact(62, X(0), I(0))
+    b.move(X(2), X(0))
+    b.ret()
+    b.label(62)
+    b.test_heap(2, 3)
+    b.put_list(X(1), X(2), X(2))
+    b.gc_bif2(220, 3, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(3, 61)
+
+    # ukeysort_dedup_tight/0 -> 140 alternating shared tuples {7,a}/{7,b} -> [{7,a}] under 3p cap
+    b.label(70); b.func_info("ukeysort_dedup_tight", 0); b.label(71)
+    b.allocate(1, 0)
+    b.move(I(70), X(0))
+    b.move(lit_tup_7b, X(1))
+    b.move(NIL(), X(2))
+    b.call(3, 61)
+    b.move(X(0), X(2))
+    b.move(I(70), X(0))
+    b.move(lit_tup_7a, X(1))
+    b.call(3, 61)
+    b.move(X(0), X(1))
+    b.move(I(1), X(0))
+    b.call_ext(2, "lists", "ukeysort")
+    b.get_list(X(0), X(1), X(2))
+    assert_eq(X(2), NIL())
+    assert_tuple_elems(X(1), [I(7), A("a")], X(3))
+    make_tuple([A("ok"), I(7)], X(0), 0)
+    b.deallocate(1)
+    b.ret()
+
+    # badarg_case(Tag)
+    b.label(80); b.func_info("badarg_case", 1); b.label(81)
+    b.select_val(X(0), 220, [
+        (I(0), 82), (I(1), 83), (I(2), 84), (I(3), 85), (I(4), 86),
+        (I(5), 87), (I(6), 88), (I(7), 89), (I(8), 90), (I(9), 91),
+        (I(10), 92), (I(11), 93), (I(12), 94), (I(13), 95), (I(14), 96),
+        (I(15), 97), (I(16), 98), (I(17), 99),
+    ])
+
+    # keydelete badargs
+    b.label(82)  # N=0 on []
+    b.move(A("a"), X(0)); b.move(I(0), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "keydelete")
+    b.label(83)  # N=-1 on []
+    b.move(A("a"), X(0)); b.move(I(-1), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "keydelete")
+    b.label(84)  # N=foo
+    b.move(A("a"), X(0)); b.move(A("foo"), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "keydelete")
+    b.label(85)  # non-list
+    b.move(A("a"), X(0)); b.move(I(1), X(1)); b.move(A("notlist"), X(2)); b.call_ext_only(3, "lists", "keydelete")
+    b.label(86)  # improper tail before match
+    make_tuple([A("b"), I(1)], X(3), 4)
+    make_list([X(3)], X(2), 4, tail=A("bad"))
+    b.move(A("a"), X(0)); b.move(I(1), X(1)); b.call_ext_only(3, "lists", "keydelete")
+    b.label(87)  # improper tail after match
+    make_tuple([A("a"), I(1)], X(3), 4)
+    make_list([X(3)], X(2), 4, tail=A("bad"))
+    b.move(A("a"), X(0)); b.move(I(1), X(1)); b.call_ext_only(3, "lists", "keydelete")
+
+    # keytake badargs
+    b.label(88)  # N=0 on []
+    b.move(A("a"), X(0)); b.move(I(0), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "keytake")
+    b.label(89)  # non-list
+    b.move(A("a"), X(0)); b.move(I(1), X(1)); b.move(I(9), X(2)); b.call_ext_only(3, "lists", "keytake")
+    b.label(90)  # improper tail after match
+    make_tuple([A("a"), I(1)], X(3), 4)
+    make_list([X(3)], X(2), 4, tail=A("bad"))
+    b.move(A("a"), X(0)); b.move(I(1), X(1)); b.call_ext_only(3, "lists", "keytake")
+
+    # ukeysort badargs
+    b.label(91)  # N=0 on []
+    b.move(I(0), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "ukeysort")
+    b.label(92)  # non-tuple in len>=2
+    make_list([lit_tup_a, A("foo")], X(1), 2)
+    b.move(I(1), X(0)); b.call_ext_only(2, "lists", "ukeysort")
+    b.label(93)  # map in len>=2
+    make_list([lit_tup_a, lit_empty_map], X(1), 2)
+    b.move(I(1), X(0)); b.call_ext_only(2, "lists", "ukeysort")
+    b.label(94)  # short tuple in len>=2
+    make_list([lit_tup_a, lit_tup_a], X(1), 2)
+    b.move(I(2), X(0)); b.call_ext_only(2, "lists", "ukeysort")
+    b.label(95)  # improper list
+    make_list([lit_tup_a], X(1), 2, tail=A("bad"))
+    b.move(I(1), X(0)); b.call_ext_only(2, "lists", "ukeysort")
+
+    # demonitor badargs
+    b.label(96)  # demonitor(int)
+    b.move(I(42), X(0)); b.call_ext_only(1, "erlang", "demonitor")
+    b.label(97)  # demonitor(ref, [badopt])
+    b.bif0("erlang", "make_ref", X(0))
+    make_list([A("bogus")], X(1), 1)
+    b.call_ext_only(2, "erlang", "demonitor")
+    b.label(98)  # demonitor(ref, notlist)
+    b.bif0("erlang", "make_ref", X(0))
+    b.move(A("flush"), X(1))
+    b.call_ext_only(2, "erlang", "demonitor")
+    b.label(99)  # demonitor(ref, [flush | bad])
+    b.bif0("erlang", "make_ref", X(0))
+    make_list([A("flush")], X(1), 1, tail=A("bad"))
+    b.call_ext_only(2, "erlang", "demonitor")
+
+    # cycle_case(Tag, CyclicTerm)
+    b.label(100); b.func_info("cycle_case", 2); b.label(101)
+    b.select_val(X(0), 220, [
+        (I(0), 102), (I(1), 103), (I(2), 104), (I(3), 105), (I(4), 106),
+    ])
+    b.label(102)  # keydelete cyclic
+    b.move(X(1), X(2)); b.move(A("a"), X(0)); b.move(I(1), X(1)); b.call_ext_only(3, "lists", "keydelete")
+    b.label(103)  # keytake cyclic
+    b.move(X(1), X(2)); b.move(A("a"), X(0)); b.move(I(1), X(1)); b.call_ext_only(3, "lists", "keytake")
+    b.label(104)  # ukeysort cyclic outer list
+    b.move(I(1), X(0)); b.call_ext_only(2, "lists", "ukeysort")
+    b.label(105)  # ukeysort cyclic key
+    b.move(I(1), X(0)); b.call_ext_only(2, "lists", "ukeysort")
+    b.label(106)  # demonitor cyclic opts
+    b.bif0("erlang", "make_ref", X(0)); b.call_ext_only(2, "erlang", "demonitor")
+
+    # heap_limit_case/0 -> 90 unique tuples ukeysort under tight 3p cap
+    b.label(110); b.func_info("heap_limit_case", 0); b.label(111)
+    b.allocate(0, 0)
+    b.move(I(90), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 51)
+    b.move(X(0), X(1))
+    b.move(I(1), X(0))
+    b.call_ext(2, "lists", "ukeysort")
+    b.deallocate(0)
+    b.ret()
+
+    # unknown_case(Tag) -> cap_denied
+    b.label(120); b.func_info("unknown_case", 1); b.label(121)
+    b.select_val(X(0), 220, [
+        (I(0), 122), (I(1), 123), (I(2), 124), (I(3), 125),
+    ])
+    b.label(122)
+    b.move(A("a"), X(0)); b.move(I(1), X(1)); b.call_ext_only(2, "lists", "keydelete")
+    b.label(123)
+    b.move(A("a"), X(0)); b.move(I(1), X(1)); b.call_ext_only(2, "lists", "keytake")
+    b.label(124)
+    b.move(NIL(), X(0)); b.call_ext_only(1, "lists", "ukeysort")
+    b.label(125)
+    b.move(I(1), X(0)); b.move(NIL(), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "erlang", "demonitor")
+
+    # Tail / bif helpers
+    b.label(130); b.func_info("tail_keydelete", 3); b.label(131)
+    b.call_ext_only(3, "lists", "keydelete")
+    b.label(132); b.func_info("tail_keytake", 3); b.label(133)
+    b.call_ext_only(3, "lists", "keytake")
+    b.label(134); b.func_info("tail_ukeysort", 2); b.label(135)
+    b.call_ext_only(2, "lists", "ukeysort")
+    b.label(136); b.func_info("tail_demonitor1", 1); b.label(137)
+    b.call_ext_only(1, "erlang", "demonitor")
+    b.label(138); b.func_info("tail_demonitor2", 2); b.label(139)
+    b.call_ext_only(2, "erlang", "demonitor")
+    b.label(140); b.func_info("bif1_demonitor", 1); b.label(141)
+    b.bif1(221, "erlang", "demonitor", X(0), X(0))
+    b.ret()
+    b.label(142); b.func_info("bif2_demonitor", 2); b.label(143)
+    b.bif2(221, "erlang", "demonitor", X(0), X(1), X(0))
+    b.ret()
+
+    # Non-key cyclic payload ignored by ukeysort(1, [{2, C}, {1, ok}, {2, C2}])
+    b.label(144); b.func_info("nonkey_cycle_ukeysort", 1); b.label(145)
+    b.allocate(0, 1)
+    b.move(X(0), X(1))
+    b.move(I(1), X(0))
+    b.call_ext(2, "lists", "ukeysort")
+    b.get_list(X(0), X(1), X(2))
+    b.get_tuple_element(X(1), 0, X(3)); assert_eq(X(3), I(1))
+    b.get_list(X(2), X(4), X(5)); assert_eq(X(5), NIL())
+    b.get_tuple_element(X(4), 0, X(6)); assert_eq(X(6), I(2))
+    b.move(A("ok"), X(0))
+    b.deallocate(0)
+    b.ret()
+
+    # f_dummy/0
+    b.label(150); b.func_info("-main/0-fun-0-", 0); b.label(151)
+    b.move(A("ok"), X(0))
+    b.ret()
+
+    # Assert traps
+    b.label(220)
+    b.badmatch(X(0))
+    b.label(221)
+    b.move(A("swallowed"), X(0))
+    b.ret()
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -11365,6 +12138,7 @@ FIXTURES = {
     "w18_lists_maps": build_w18_lists_maps,
     "w19_sort": build_w19_sort,
     "w20_cmp_keysort": build_w20_cmp_keysort,
+    "w21_key_mon": build_w21_key_mon,
 }
 
 
