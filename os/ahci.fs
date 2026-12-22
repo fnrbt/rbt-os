@@ -176,9 +176,23 @@ let ahciDmaBaseValid (addr: int64) (align: int64) : bool =
 let ahciLba48Valid (lba: int64) (cnt: int) : bool =
     lba >= 0L && lba <= 0xFFFFFFFFFFFFL && cnt >= 0 && cnt <= 0xFFFF
 
+// Overflow-safe DMA buffer window check for 32-bit/64-bit HBAs (non-zero address, positive length).
+let ahciDmaWindowOk (addr: int64) (bytes: int) (s64: bool) : bool =
+    addr > 0L && bytes > 0 && (s64 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))
+
+// True when PxCMD was readable both at port-init entry and at teardown (avoids panic on hot-unplug).
+let ahciPortCanStop (cmdInit: int) (cmdNow: int) : bool =
+    not (isOnes32 cmdInit) && not (isOnes32 cmdNow)
+
+// Validate scoped S3 AHCI grant: implemented port, positive sector grant within disk geometry.
+let ahciGrantValid (port: int) (pi: int) (grantedSectors: int) (diskSectors: int64) : bool =
+    port >= 0 && port < 32 && ((pi >>> port) &&& 1) <> 0 &&
+    grantedSectors > 0 && diskSectors >= int64 grantedSectors
+
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
 let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
     if not (ahciLba48Valid lba cnt) then kernelPanic "AHCI: invalid LBA48 command geometry"
+    if bytes < 0<bytes> then kernelPanic "AHCI: negative PRD byte count"
     let clb = ahGetPtr ps AP_CLB
     let ct = ahGetPtr ps AP_CTBA
     kZero ct 256<bytes>
@@ -346,7 +360,7 @@ let ahciPutAta (a: KPtr) (words: int) =
 let ahciIdentify (ps: KPtr) (test: bool) =
     let dma = dmaPagesTry 1<pages>
     if not (dmaBufValid dma) then 0
-    elif ahGet (ahGetPtr ps AP_HBA) AH_S64 = 0 && dmaRaw (dmaBufDma dma) + int64 pageBytes > 4294967296L then
+    elif not (ahciDmaWindowOk (dmaRaw (dmaBufDma dma)) (int pageBytes) (ahGet (ahGetPtr ps AP_HBA) AH_S64 <> 0)) then
         dmaFree dma
         0
     else
@@ -419,7 +433,7 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
         if not (kIsNull ps) then pageFreeP (paddrOfKva ps)
         if dmaBufValid dma then dmaFree dma
         kptrNull
-    elif ahGet h AH_S64 = 0 && dmaRaw (dmaBufDma dma) + int64 (pagesToBytes memPages) > 4294967296L then
+    elif not (ahciDmaWindowOk (dmaRaw (dmaBufDma dma)) (int (pagesToBytes memPages)) (ahGet h AH_S64 <> 0)) then
         pageFreeP (paddrOfKva ps)
         dmaFree dma
         kptrNull
@@ -494,7 +508,7 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
             ps
         else
             if fifo <> 0 then ringFree fifo
-            if not (isOnes32 cmdInit) && ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unused port"
+            if ahciPortCanStop cmdInit (portR ps 0x18<regoff>) && ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unused port"
             if translated then ioDomainRevoke d (ioSlot (ahciPortSlot ps)) memPages
             dmaFree dma
             pageFreeK ps
@@ -1054,8 +1068,8 @@ let ahciPowerStart (grant: AhciPowerPort, request: RecvEndpoint, reply: SendEndp
     if grant.Port < 0 || grant.Port >= 32 || pi &&& (1 <<< grant.Port) = 0 then
         kernelPanic "S3 AHCI port not implemented"
     let ps = ahciPortInit h grant.Port false false
-    if ps = kptrNull || kRd64 ps (AP_NBLK * 1<bytes>) < int64 grant.GrantedSectors then
-        kernelPanic "S3 AHCI port too small"
+    if ps = kptrNull || not (ahciGrantValid grant.Port pi grant.GrantedSectors (kRd64 ps (AP_NBLK * 1<bytes>))) then
+        kernelPanic "S3 AHCI port grant invalid or too small"
     ahciSetupIrq h
     let vec = ahGet h AH_VEC
     if vec = 0 then kernelPanic "S3 AHCI requires MSI"
