@@ -1224,6 +1224,14 @@ let edpAuxBlcDecodeFreqSet raw =
     if raw < 0 then -1
     else raw &&& 0xFF
 
+// Whether firmware already programmed a valid AUX PWM frequency setting:
+// DP_EDP_BACKLIGHT_FREQ_AUX_SET_ENABLE (0x721[3]) is set and
+// DP_EDP_BACKLIGHT_FREQ_SET (0x728) holds a valid pre-divider (1..255).
+// Returns false on unreadable (-1) bytes or when either bit/divider is unset.
+let edpAuxBlcHasValidBiosFreq curMode rawFreqSet =
+    if curMode < 0 || rawFreqSet < 0 then false
+    else ((curMode &&& edpBlcFreqAuxSetEn) <> 0) && edpAuxBlcDecodeFreqSet rawFreqSet >= 1
+
 // Compute PWM frequency (Hz) from VESA eDP 1.4 27 MHz / (F * 2^Pn).
 // Returns 0 on invalid pre-divider or bit count.
 let edpAuxBlcFreqHzFromPreDivider f pn =
@@ -1491,6 +1499,12 @@ let audioFreqCntrlVal displayVer saved =
 
 // AUD_PIN_BUF_CTL (0x48414) AUD_PIN_BUF_ENABLE is Gen12+ only.
 let audioHasPinBufCtl displayVer = displayVer >= 12
+
+// Compute AUD_TS_CDCLK_N (24 MHz reference clock: cdclk_kHz * 60 / 24000 = cdclk_kHz / 400).
+// Returns -1 when cdclk is non-positive or too small to yield a valid non-zero N ratio.
+let audioTsCdclkN cdclkKhz =
+    if cdclkKhz < 400 then -1
+    else cdclkKhz / 400
 
 // HDMI audio pixel clock index (audio_config_hdmi_pixel_clock):
 // maps exact kHz pixel clock to AUD_CONFIG_PIXEL_CLOCK_HDMI index 0..13,

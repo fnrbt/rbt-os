@@ -269,9 +269,11 @@ let private adInitOnce (a: DisplayAudio) =
             a.Initialized <- true
             let saved = if ver >= 12 then audFreqGen12 else intelRd (regAudFreqCntrl * 1<regoff>)
             a.FreqCntrl <- IntelScanout.audioFreqCntrlVal ver saved
-            if ver >= 13 && mdCdclk > 0 then
-                intelWr (regAudTsCdclkN * 1<regoff>) (mdCdclk * 60 / 24000)
-                intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
+            if ver >= 13 then
+                let tsN = IntelScanout.audioTsCdclkN mdCdclk
+                if tsN > 0 then
+                    intelWr (regAudTsCdclkN * 1<regoff>) tsN
+                    intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
 
 let private adActiveSlots (a: DisplayAudio) =
     let mutable n = 0
