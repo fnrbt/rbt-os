@@ -403,16 +403,18 @@ let ekData = 99
 
 // a < b as big-endian byte strings
 let bytesLt (a: KPtr) (b: KPtr) (n: int) =
-    let mutable r = 0
-    let mutable i = 0
-    while i < n do
-        let x = kRd8 a (i * 1<bytes>)
-        let y = kRd8 b (i * 1<bytes>)
-        if x <> y then
-            r <- (if x < y then 1 else 0)
-            i <- n
-        else i <- i + 1
-    r
+    if n <= 0 || kIsNull a || kIsNull b then 0
+    else
+        let mutable r = 0
+        let mutable i = 0
+        while i < n do
+            let x = kRd8 a (i * 1<bytes>)
+            let y = kRd8 b (i * 1<bytes>)
+            if x <> y then
+                r <- (if x < y then 1 else 0)
+                i <- n
+            else i <- i + 1
+        r
 
 let wpSha1Akm (state0: WpaState) = if state0.Akm = 2 then 1 else 0
 
@@ -473,7 +475,7 @@ let wpKeyVer (state0: WpaState) =
 
 // Build and send an EAPOL-Key frame: info, replay from rx frame, nonce, key data
 let wpSendKey (state0: WpaState) (info: int) (rx: KPtr) (nonce: KPtr) (data: KPtr) (dataLen: int) =
-    if dataLen < 0 || ekData + dataLen > wfMaxTail || (dataLen > 0 && kIsNull data) then 0
+    if kIsNull rx || dataLen < 0 || ekData + dataLen > wfMaxTail || (dataLen > 0 && kIsNull data) then 0
     else
         let f = wpA state0 wpBuf
         let len = ekData + dataLen
@@ -501,19 +503,50 @@ let wpSendKey (state0: WpaState) (info: int) (rx: KPtr) (nonce: KPtr) (data: KPt
             0
 
 let wpCheckMic (state0: WpaState) (f: KPtr) (len: int) =
-    let saved = wpA state0 (wpTmp2 + 512)
-    kCopy saved (kAdd f (ekMic * 1<bytes>)) 16<bytes>
-    kZero (kAdd f (ekMic * 1<bytes>)) 16<bytes>
-    let calc = wpA state0 (wpTmp2 + 544)
-    let ok =
-        if wpMic state0 calc f len = 1 then cryptoCtEqK calc saved 16<bytes>
-        else 0
-    kCopy (kAdd f (ekMic * 1<bytes>)) saved 16<bytes>
-    kZero calc 16<bytes>
-    kZero saved 16<bytes>
-    ok
+    if kIsNull f || len < ekData then 0
+    else
+        let saved = wpA state0 (wpTmp2 + 512)
+        kCopy saved (kAdd f (ekMic * 1<bytes>)) 16<bytes>
+        kZero (kAdd f (ekMic * 1<bytes>)) 16<bytes>
+        let calc = wpA state0 (wpTmp2 + 544)
+        let ok =
+            if wpMic state0 calc f len = 1 then cryptoCtEqK calc saved 16<bytes>
+            else 0
+        kCopy (kAdd f (ekMic * 1<bytes>)) saved 16<bytes>
+        kZero calc 16<bytes>
+        kZero saved 16<bytes>
+        ok
 
 // KDEs in the decrypted key data: GTK (00-0F-AC:1), IGTK (00-0F-AC:9)
+// Validate all KDEs and return bitmask (1 = GTK, 2 = IGTK), or 0 on any invalid/truncated entry.
+let wpValidateGroupKdes (state0: WpaState) (p: KPtr) (len: int) =
+    if kIsNull p || len <= 0 then 0
+    else
+        let mutable ok = 1
+        let mutable mask = 0
+        let mutable o = 0
+        while ok = 1 && o + 2 <= len do
+            let id = kRd8 p (o * 1<bytes>)
+            let l = kRd8 p ((o + 1) * 1<bytes>)
+            if o + 2 + l > len then
+                ok <- 0
+                o <- len
+            elif id = 0xDD && l >= 6 && kRd8 p ((o + 2) * 1<bytes>) = 0 && kRd8 p ((o + 3) * 1<bytes>) = 0x0F && kRd8 p ((o + 4) * 1<bytes>) = 0xAC then
+                let t = kRd8 p ((o + 5) * 1<bytes>)
+                let d = kAdd p ((o + 6) * 1<bytes>)
+                if t = 1 then
+                    if l <> 22 then ok <- 0
+                    else mask <- mask ||| 1
+                elif t = 9 then
+                    if l <> 28 then ok <- 0
+                    else
+                        let kid = kRd16 d 0<bytes>
+                        if kid < 4 || kid > 5 || state0.Mfp = 0 then ok <- 0
+                        else mask <- mask ||| 2
+            if id = 0 && l = 0 then o <- len
+            else o <- o + 2 + l
+        if ok = 1 then mask else 0
+
 // Returns 1 if all matching KDEs succeeded (or were already installed), 0 on failure.
 let wpInstallGroup (state0: WpaState) (p: KPtr) (len: int) (rsc: int64) =
     if kIsNull p || len <= 0 then 0
@@ -628,26 +661,34 @@ let wpOnM3 (state0: WpaState) (f: KPtr) (len: int) =
                 kZero kd (n * 1<bytes>)
                 wpFinish state0 3
             else
-                wpTag ()
-                putS "4-way M3 -> M4\n"
-                // M4 goes out before the keys are installed (it travels unprotected)
-                if wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then
-                    let ptkSent = wpOutKey state0 wfCipherCcmp 0 wfKeyPairwise (wpA state0 (wpPtk + 32)) 16 0L
-                    let grpOk =
-                        if ptkSent = 1 then
-                            wpInstallGroup state0 kd n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
-                        else 0
+                // Validate GTK/IGTK KDEs before sending M4 or installing PTK.
+                let kdeMask = wpValidateGroupKdes state0 kd n
+                if (kdeMask &&& 1) = 0 || (state0.Mfp > 0 && (kdeMask &&& 2) = 0) then
                     kZero kd (n * 1<bytes>)
-                    if ptkSent = 1 && grpOk = 1 then
-                        kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
-                        wpFinish state0 0
-                    else
-                        wpTag ()
-                        putS "M3 key install failed\n"
-                        wpFinish state0 3
-                else
-                    kZero kd (n * 1<bytes>)
+                    wpTag ()
+                    putS "M3 invalid group KDE\n"
                     wpFinish state0 3
+                else
+                    wpTag ()
+                    putS "4-way M3 -> M4\n"
+                    // M4 goes out before the keys are installed (it travels unprotected)
+                    if wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then
+                        let ptkSent = wpOutKey state0 wfCipherCcmp 0 wfKeyPairwise (wpA state0 (wpPtk + 32)) 16 0L
+                        let grpOk =
+                            if ptkSent = 1 then
+                                wpInstallGroup state0 kd n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
+                            else 0
+                        kZero kd (n * 1<bytes>)
+                        if ptkSent = 1 && grpOk = 1 then
+                            kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
+                            wpFinish state0 0
+                        else
+                            wpTag ()
+                            putS "M3 key install failed\n"
+                            wpFinish state0 3
+                    else
+                        kZero kd (n * 1<bytes>)
+                        wpFinish state0 3
 
 // Group key handshake (rekey): message 1 -> install GTK, answer message 2
 let wpOnGroup1 (state0: WpaState) (f: KPtr) (len: int) =
@@ -685,10 +726,11 @@ let wpOnEapol (state0: WpaState) (h: int) =
         let mic = info &&& 0x0100
         let secure = info &&& 0x0200
         let errReq = info &&& 0x0C00
+        let keyIdxBits = info &&& 0x0030
         let smk = info &&& 0x2000
         let rsvd = info &&& 0xC000
         if (state0.Akm = 2 || state0.Akm = 6 || state0.Akm = 8) &&
-           info &&& 7 = wpKeyVer state0 && ack <> 0 && errReq = 0 && smk = 0 && rsvd = 0 && dl = len - ekData &&
+           info &&& 7 = wpKeyVer state0 && ack <> 0 && errReq = 0 && keyIdxBits = 0 && smk = 0 && rsvd = 0 && dl = len - ekData &&
            (state0.Akm <> 8 || state0.SaeState = 3) then
             if pairwise <> 0 && mic = 0 && (info &&& 0x1240) = 0 && state0.Done = 0 then
                 if state0.PtkOk = 0 || newer then wpOnM1 state0 f len
