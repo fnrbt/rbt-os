@@ -4690,6 +4690,501 @@ def build_wave11_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave12_test() -> bytes:
+    """Wave 12: StringBuilder.insert(I/J/C), String.isEmpty/concat/lastIndexOf, Arrays.copyOfRange([I/[B)."""
+    cb = ClassBuilder("Wave12Test")
+
+    def fail_ret(c: CodeBuilder, code: int) -> None:
+        c.iconst(code).op(OP_IRETURN)
+
+    def emit_sb_chars(c: CodeBuilder, chars: list[int]) -> None:
+        c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+        for ch in chars:
+            c.ldc_int(ch).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+
+    def check_str_chars(c: CodeBuilder, local_idx: int, chars: list[int], tag: str, err_base: int) -> None:
+        c.u1(OP_ALOAD, local_idx).invokevirtual("java/lang/String", "length", "()I")
+        c.ldc_int(len(chars)).branch(OP_IF_ICMPEQ, f"{tag}_len_ok")
+        fail_ret(c, err_base)
+        c.label(f"{tag}_len_ok")
+        for i, ch in enumerate(chars):
+            c.u1(OP_ALOAD, local_idx).ldc_int(i).invokevirtual("java/lang/String", "charAt", "(I)C")
+            c.ldc_int(ch).branch(OP_IF_ICMPEQ, f"{tag}_c{i}")
+            fail_ret(c, err_base + 1 + i)
+            c.label(f"{tag}_c{i}")
+
+    def catch_bit(c: CodeBuilder, label: str, body_fn, exc_cls: str, bit: int) -> None:
+        c.label(f"{label}_s")
+        body_fn()
+        c.label(f"{label}_e")
+        c.branch(OP_GOTO, f"{label}_done")
+        c.label(f"{label}_h")
+        c.op(OP_POP)
+        c.op(OP_ILOAD_0).ldc_int(bit).op(OP_IOR).op(OP_ISTORE_0)
+        c.label(f"{label}_done")
+        c.catch(f"{label}_s", f"{label}_e", f"{label}_h", exc_cls)
+
+    # 1. sbInsertIntTest()I -> returns 1
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(0).iconst(0).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;")
+    c.op(OP_ALOAD_0).branch(OP_IF_ACMPEQ, "ii1")
+    fail_ret(c, 10)
+    c.label("ii1")
+    c.op(OP_ALOAD_0).iconst(1).iconst(42).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;")
+    c.iconst(0).s1(OP_BIPUSH, -99).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;")
+    c.iconst(3).ldc_int(2147483647).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;")
+    c.iconst(0).ldc_int(-2147483648).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("-2147483648-992147483647042").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "ii2")
+    fail_ret(c, 11)
+    c.label("ii2")
+    # MUTF-8 insert at code-unit offset 2
+    emit_sb_chars(c, [ord('a'), 0x0000, 0x00E9, 0x20AC, ord('b')])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(2).s1(OP_BIPUSH, -7).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ASTORE_1)
+    check_str_chars(c, 1, [ord('a'), 0x0000, ord('-'), ord('7'), 0x00E9, 0x20AC, ord('b')], "ii_m", 20)
+    # Growth past initial 64B cap via repeated insert(II)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_0)
+    c.iconst(0).op(OP_ISTORE_2)
+    c.label("ii_gl")
+    c.op(OP_ILOAD_2).s1(OP_BIPUSH, 8).branch(OP_IF_ICMPGE, "ii_gd")
+    c.op(OP_ALOAD_0).iconst(0).ldc_int(-2147483648).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.iinc(2, 1)
+    c.branch(OP_GOTO, "ii_gl")
+    c.label("ii_gd")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I").s1(OP_BIPUSH, 88).branch(OP_IF_ICMPEQ, "ii3")
+    fail_ret(c, 30)
+    c.label("ii3")
+    # Exact cap boundary: setLength(2042) (4084B) + INT32_MIN (11B) = 4095B
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).s2(OP_SIPUSH, 2042).invokevirtual("java/lang/StringBuilder", "setLength", "(I)V")
+    c.op(OP_ALOAD_0).iconst(0).ldc_int(-2147483648).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I").s2(OP_SIPUSH, 2053).branch(OP_IF_ICMPEQ, "ii4")
+    fail_ret(c, 31)
+    c.label("ii4")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.iconst(0).s1(OP_BIPUSH, 11).invokevirtual("java/lang/String", "substring", "(II)Ljava/lang/String;")
+    c.ldc_str("-2147483648").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "ii_ok")
+    fail_ret(c, 32)
+    c.label("ii_ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInsertIntTest", "()I", 6, 3, c)
+
+    # 2. sbInsertLongTest()I -> returns 1
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(0).ldc_long(0).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;")
+    c.op(OP_ALOAD_0).branch(OP_IF_ACMPEQ, "ij1")
+    fail_ret(c, 10)
+    c.label("ij1")
+    c.op(OP_ALOAD_0).iconst(1).ldc_long(42).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;")
+    c.iconst(0).ldc_long(-99).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;")
+    c.iconst(3).ldc_long(9223372036854775807).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;")
+    c.iconst(0).ldc_long(-9223372036854775808).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("-9223372036854775808-999223372036854775807042").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "ij2")
+    fail_ret(c, 11)
+    c.label("ij2")
+    # MUTF-8 insert at code-unit offset 2
+    emit_sb_chars(c, [ord('a'), 0x0000, 0x00E9, 0x20AC, ord('b')])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(2).ldc_long(1234567890123).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ASTORE_1)
+    want_ij = [ord('a'), 0x0000] + [ord(ch) for ch in "1234567890123"] + [0x00E9, 0x20AC, ord('b')]
+    check_str_chars(c, 1, want_ij, "ij_m", 20)
+    # Exact cap boundary: setLength(2038) (4076B) + INT64_MIN (20B) = 4096B
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).s2(OP_SIPUSH, 2038).invokevirtual("java/lang/StringBuilder", "setLength", "(I)V")
+    c.op(OP_ALOAD_0).iconst(0).ldc_long(-9223372036854775808).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I").s2(OP_SIPUSH, 2058).branch(OP_IF_ICMPEQ, "ij3")
+    fail_ret(c, 40)
+    c.label("ij3")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.iconst(0).s1(OP_BIPUSH, 20).invokevirtual("java/lang/String", "substring", "(II)Ljava/lang/String;")
+    c.ldc_str("-9223372036854775808").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "ij_ok")
+    fail_ret(c, 41)
+    c.label("ij_ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInsertLongTest", "()I", 6, 2, c)
+
+    # 3. sbInsertCharTest()I -> returns 1
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(0).ldc_int(ord('X')).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.op(OP_ALOAD_0).branch(OP_IF_ACMPEQ, "ic1")
+    fail_ret(c, 10)
+    c.label("ic1")
+    # Insert NUL (2B MUTF-8), 2B (0x00E9, 0x07FF), 3B (0x0800, 0x20AC, 0xFFFF), and masked >16-bit int
+    c.op(OP_ALOAD_0).iconst(0).ldc_int(0x0000).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.iconst(2).ldc_int(0x00E9).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.iconst(1).ldc_int(0x07FF).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.iconst(2).ldc_int(0x0800).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.iconst(0).ldc_int(0x20AC).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.iconst(5).ldc_int(0xFFFF).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.iconst(6).ldc_int(0x10000 | ord('Z')).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ASTORE_1)
+    check_str_chars(c, 1, [0x20AC, 0x0000, 0x07FF, 0x0800, ord('X'), 0xFFFF, ord('Z'), 0x00E9], "ic_m", 20)
+    # Exact cap boundary: setLength(2046) (4092B) + 0x20AC (3B) + '!' (1B) = 4096B
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).s2(OP_SIPUSH, 2046).invokevirtual("java/lang/StringBuilder", "setLength", "(I)V")
+    c.op(OP_ALOAD_0).iconst(0).ldc_int(0x20AC).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_0).iconst(0).ldc_int(ord('!')).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I").s2(OP_SIPUSH, 2048).branch(OP_IF_ICMPEQ, "ic2")
+    fail_ret(c, 30)
+    c.label("ic2")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).iconst(0).invokevirtual("java/lang/String", "charAt", "(I)C").ldc_int(ord('!')).branch(OP_IF_ICMPEQ, "ic3")
+    fail_ret(c, 31)
+    c.label("ic3")
+    c.op(OP_ALOAD_1).iconst(1).invokevirtual("java/lang/String", "charAt", "(I)C").ldc_int(0x20AC).branch(OP_IF_ICMPEQ, "ic_ok")
+    fail_ret(c, 32)
+    c.label("ic_ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInsertCharTest", "()I", 6, 2, c)
+
+    # 4. stringIsEmptyConcatTest()I -> returns 1
+    c = CodeBuilder(cb)
+    c.ldc_str("").invokevirtual("java/lang/String", "isEmpty", "()Z").iconst(1).branch(OP_IF_ICMPEQ, "se1")
+    fail_ret(c, 10)
+    c.label("se1")
+    c.ldc_str("a").invokevirtual("java/lang/String", "isEmpty", "()Z").branch(OP_IFEQ, "se2")
+    fail_ret(c, 11)
+    c.label("se2")
+    emit_sb_chars(c, [0x0000])
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.invokevirtual("java/lang/String", "isEmpty", "()Z").branch(OP_IFEQ, "se3")
+    fail_ret(c, 12)
+    c.label("se3")
+    emit_sb_chars(c, [0x20AC])
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.invokevirtual("java/lang/String", "isEmpty", "()Z").branch(OP_IFEQ, "se4")
+    fail_ret(c, 13)
+    c.label("se4")
+    # s.concat("") returns `this` (reference identity)
+    c.ldc_str("abc").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).ldc_str("").invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;")
+    c.op(OP_ALOAD_0).branch(OP_IF_ACMPEQ, "se5")
+    fail_ret(c, 14)
+    c.label("se5")
+    c.ldc_str("").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).ldc_str("").invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;")
+    c.op(OP_ALOAD_0).branch(OP_IF_ACMPEQ, "se6")
+    fail_ret(c, 15)
+    c.label("se6")
+    # "".concat("abc")
+    c.ldc_str("").ldc_str("abc").invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;")
+    c.ldc_str("abc").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "se7")
+    fail_ret(c, 16)
+    c.label("se7")
+    # "hello".concat(" world")
+    c.ldc_str("hello").ldc_str(" world").invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;")
+    c.ldc_str("hello world").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "se8")
+    fail_ret(c, 17)
+    c.label("se8")
+    # MUTF-8 concat
+    emit_sb_chars(c, [ord('a'), 0x0000, 0x00E9])
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ASTORE_0)
+    emit_sb_chars(c, [0x20AC, ord('z')])
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;").op(OP_ASTORE_2)
+    check_str_chars(c, 2, [ord('a'), 0x0000, 0x00E9, 0x20AC, ord('z')], "sc_m", 20)
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringIsEmptyConcatTest", "()I", 6, 3, c)
+
+    # 5. stringLastIndexOfTest()I -> returns 1
+    c = CodeBuilder(cb)
+    checks_ascii = [
+        ("", ord('a'), -1, 10),
+        ("ababa", ord('a'), 4, 11),
+        ("ababa", ord('b'), 3, 12),
+        ("ababa", ord('c'), -1, 13),
+        ("abc", -1, -1, 14),
+        ("abc", 0x10000 | ord('a'), -1, 15),
+    ]
+    for i, (s, ch, want, err) in enumerate(checks_ascii):
+        c.ldc_str(s).ldc_int(ch).invokevirtual("java/lang/String", "lastIndexOf", "(I)I")
+        c.ldc_int(want).branch(OP_IF_ICMPEQ, f"li_a{i}")
+        fail_ret(c, err)
+        c.label(f"li_a{i}")
+    # MUTF-8 + surrogate pair UTF-16 code-unit indices:
+    # 0:'a', 1:0x0000, 2:0x00E9, 3:0x20AC, 4:0xD83D, 5:0xDE00, 6:0x0000, 7:0x00E9, 8:0x20AC, 9:'z'
+    chars_li = [ord('a'), 0x0000, 0x00E9, 0x20AC, 0xD83D, 0xDE00, 0x0000, 0x00E9, 0x20AC, ord('z')]
+    emit_sb_chars(c, chars_li)
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ASTORE_0)
+    checks_u16 = [
+        (ord('a'), 0, 20),
+        (0x0000, 6, 21),
+        (0x00E9, 7, 22),
+        (0x20AC, 8, 23),
+        (0xD83D, 4, 24),
+        (0xDE00, 5, 25),
+        (ord('z'), 9, 26),
+        (0xFFFF, -1, 27),
+    ]
+    for i, (ch, want, err) in enumerate(checks_u16):
+        c.op(OP_ALOAD_0).ldc_int(ch).invokevirtual("java/lang/String", "lastIndexOf", "(I)I")
+        c.ldc_int(want).branch(OP_IF_ICMPEQ, f"li_u{i}")
+        fail_ret(c, err)
+        c.label(f"li_u{i}")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringLastIndexOfTest", "()I", 6, 1, c)
+
+    # 6. arraysCopyOfRangeTest()I -> returns 1
+    c = CodeBuilder(cb)
+    # int[] src = {10, 20, 30, 40, 50}
+    c.iconst(5).u1(OP_NEWARRAY, T_INT).op(OP_ASTORE_0)
+    for i, v in enumerate([10, 20, 30, 40, 50]):
+        c.op(OP_ALOAD_0).iconst(i).s1(OP_BIPUSH, v).op(OP_IASTORE)
+    # copyOfRange(src, 1, 4) -> [20, 30, 40]
+    c.op(OP_ALOAD_0).iconst(1).iconst(4).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).instanceof("[I").branch(OP_IFNE, "ri1")
+    fail_ret(c, 10)
+    c.label("ri1")
+    c.op(OP_ALOAD_1).op(OP_ARRAYLENGTH).iconst(3).branch(OP_IF_ICMPEQ, "ri2")
+    fail_ret(c, 11)
+    c.label("ri2")
+    for i, want in enumerate([20, 30, 40]):
+        c.op(OP_ALOAD_1).iconst(i).op(OP_IALOAD).s1(OP_BIPUSH, want).branch(OP_IF_ICMPEQ, f"ri_e{i}")
+        fail_ret(c, 12 + i)
+        c.label(f"ri_e{i}")
+    # independence
+    c.op(OP_ALOAD_1).iconst(0).s1(OP_BIPUSH, 99).op(OP_IASTORE)
+    c.op(OP_ALOAD_0).iconst(1).op(OP_IALOAD).s1(OP_BIPUSH, 20).branch(OP_IF_ICMPEQ, "ri3")
+    fail_ret(c, 15)
+    c.label("ri3")
+    # empty slice at from == to == src.length
+    c.op(OP_ALOAD_0).iconst(5).iconst(5).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_ARRAYLENGTH).branch(OP_IFEQ, "ri4")
+    fail_ret(c, 16)
+    c.label("ri4")
+    # zero-fill past end: [3, 7) -> [40, 50, 0, 0]
+    c.op(OP_ALOAD_0).iconst(3).s1(OP_BIPUSH, 7).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).op(OP_ARRAYLENGTH).iconst(4).branch(OP_IF_ICMPEQ, "ri5")
+    fail_ret(c, 17)
+    c.label("ri5")
+    for i, want in enumerate([40, 50, 0, 0]):
+        c.op(OP_ALOAD_1).iconst(i).op(OP_IALOAD).s1(OP_BIPUSH, want).branch(OP_IF_ICMPEQ, f"ri_z{i}")
+        fail_ret(c, 20 + i)
+        c.label(f"ri_z{i}")
+    # from == src.length, to == src.length + 2 -> [0, 0]
+    c.op(OP_ALOAD_0).iconst(5).s1(OP_BIPUSH, 7).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).op(OP_ARRAYLENGTH).iconst(2).branch(OP_IF_ICMPEQ, "ri6")
+    fail_ret(c, 24)
+    c.label("ri6")
+    c.op(OP_ALOAD_1).iconst(0).op(OP_IALOAD).op(OP_ALOAD_1).iconst(1).op(OP_IALOAD).op(OP_IOR).branch(OP_IFEQ, "ri7")
+    fail_ret(c, 25)
+    c.label("ri7")
+    # byte[] src = {-128, -1, 0, 127}
+    c.iconst(4).u1(OP_NEWARRAY, T_BYTE).op(OP_ASTORE_0)
+    for i, v in enumerate([-128, -1, 0, 127]):
+        c.op(OP_ALOAD_0).iconst(i).s1(OP_BIPUSH, v).op(OP_BASTORE)
+    # copyOfRange(bsrc, 1, 6) -> [-1, 0, 127, 0, 0]
+    c.op(OP_ALOAD_0).iconst(1).s1(OP_BIPUSH, 6).invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).instanceof("[B").branch(OP_IFNE, "rb1")
+    fail_ret(c, 30)
+    c.label("rb1")
+    c.op(OP_ALOAD_1).instanceof("[Z").branch(OP_IFEQ, "rb2")
+    fail_ret(c, 31)
+    c.label("rb2")
+    c.op(OP_ALOAD_1).op(OP_ARRAYLENGTH).iconst(5).branch(OP_IF_ICMPEQ, "rb3")
+    fail_ret(c, 32)
+    c.label("rb3")
+    for i, want in enumerate([-1, 0, 127, 0, 0]):
+        c.op(OP_ALOAD_1).iconst(i).op(OP_BALOAD).s1(OP_BIPUSH, want).branch(OP_IF_ICMPEQ, f"rb_e{i}")
+        fail_ret(c, 33 + i)
+        c.label(f"rb_e{i}")
+    # byte[] independence & empty slice
+    c.op(OP_ALOAD_1).iconst(0).s1(OP_BIPUSH, 5).op(OP_BASTORE)
+    c.op(OP_ALOAD_0).iconst(1).op(OP_BALOAD).iconst(-1).branch(OP_IF_ICMPEQ, "rb4")
+    fail_ret(c, 38)
+    c.label("rb4")
+    c.op(OP_ALOAD_0).iconst(4).iconst(4).invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B").op(OP_ARRAYLENGTH).branch(OP_IFEQ, "rb_ok")
+    fail_ret(c, 39)
+    c.label("rb_ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysCopyOfRangeTest", "()I", 6, 2, c)
+
+    # 7. wave12ErrorsCaught()I -> bitmask (1 << 20) - 1 = 1048575
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.ldc_str("abc").invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;").op(OP_ASTORE_1)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_2)
+    c.op(OP_ALOAD_2).s2(OP_SIPUSH, 2048).invokevirtual("java/lang/StringBuilder", "setLength", "(I)V")
+    c.iconst(3).u1(OP_NEWARRAY, T_INT).op(OP_ASTORE_3)
+    c.iconst(3).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 4)
+
+    catch_bit(c, "ii_neg",
+              lambda: c.op(OP_ALOAD_1).iconst(-1).iconst(5).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/StringIndexOutOfBoundsException", 1 << 0)
+    catch_bit(c, "ii_gt",
+              lambda: c.op(OP_ALOAD_1).iconst(4).iconst(5).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/StringIndexOutOfBoundsException", 1 << 1)
+    catch_bit(c, "ij_neg",
+              lambda: c.op(OP_ALOAD_1).iconst(-1).ldc_long(5).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/StringIndexOutOfBoundsException", 1 << 2)
+    catch_bit(c, "ij_gt",
+              lambda: c.op(OP_ALOAD_1).iconst(4).ldc_long(5).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/StringIndexOutOfBoundsException", 1 << 3)
+    catch_bit(c, "ic_neg",
+              lambda: c.op(OP_ALOAD_1).iconst(-1).ldc_int(ord('x')).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/StringIndexOutOfBoundsException", 1 << 4)
+    catch_bit(c, "ic_gt",
+              lambda: c.op(OP_ALOAD_1).iconst(4).ldc_int(ord('x')).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/StringIndexOutOfBoundsException", 1 << 5)
+    catch_bit(c, "ii_oob_oom",
+              lambda: c.op(OP_ALOAD_2).s2(OP_SIPUSH, 2049).iconst(1).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/StringIndexOutOfBoundsException", 1 << 6)
+    catch_bit(c, "ii_oom",
+              lambda: c.op(OP_ALOAD_2).iconst(0).iconst(1).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/OutOfMemoryError", 1 << 7)
+    catch_bit(c, "ij_oom",
+              lambda: c.op(OP_ALOAD_2).iconst(0).ldc_long(1).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/OutOfMemoryError", 1 << 8)
+    catch_bit(c, "ic_oom",
+              lambda: c.op(OP_ALOAD_2).iconst(0).ldc_int(ord('x')).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;").op(OP_POP),
+              "java/lang/OutOfMemoryError", 1 << 9)
+    catch_bit(c, "cat_npe",
+              lambda: c.ldc_str("abc").op(OP_ACONST_NULL).invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;").op(OP_POP),
+              "java/lang/NullPointerException", 1 << 10)
+    catch_bit(c, "ri_inv",
+              lambda: c.op(OP_ALOAD_3).iconst(3).iconst(2).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_POP),
+              "java/lang/IllegalArgumentException", 1 << 11)
+    catch_bit(c, "ri_null_inv",
+              lambda: c.op(OP_ACONST_NULL).iconst(2).iconst(1).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_POP),
+              "java/lang/IllegalArgumentException", 1 << 12)
+    catch_bit(c, "ri_npe",
+              lambda: c.op(OP_ACONST_NULL).iconst(0).iconst(2).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_POP),
+              "java/lang/NullPointerException", 1 << 13)
+    catch_bit(c, "ri_neg",
+              lambda: c.op(OP_ALOAD_3).iconst(-1).iconst(2).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_POP),
+              "java/lang/ArrayIndexOutOfBoundsException", 1 << 14)
+    catch_bit(c, "ri_gt",
+              lambda: c.op(OP_ALOAD_3).iconst(4).iconst(5).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_POP),
+              "java/lang/ArrayIndexOutOfBoundsException", 1 << 15)
+    catch_bit(c, "rb_inv",
+              lambda: c.u1(OP_ALOAD, 4).iconst(2).iconst(1).invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B").op(OP_POP),
+              "java/lang/IllegalArgumentException", 1 << 16)
+    catch_bit(c, "rb_npe",
+              lambda: c.op(OP_ACONST_NULL).iconst(0).iconst(2).invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B").op(OP_POP),
+              "java/lang/NullPointerException", 1 << 17)
+    catch_bit(c, "rb_neg",
+              lambda: c.u1(OP_ALOAD, 4).iconst(-1).iconst(1).invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B").op(OP_POP),
+              "java/lang/ArrayIndexOutOfBoundsException", 1 << 18)
+    catch_bit(c, "rb_gt",
+              lambda: c.u1(OP_ALOAD, 4).iconst(4).iconst(4).invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B").op(OP_POP),
+              "java/lang/ArrayIndexOutOfBoundsException", 1 << 19)
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "wave12ErrorsCaught", "()I", 6, 5, c)
+
+    # 8. wave12GcStress(I)I -> returns iters * (iters + 1) / 2
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_1)   # sum = 0
+    c.iconst(1).op(OP_ISTORE_2)   # i = 1
+    c.label("loop")
+    c.op(OP_ILOAD_2).op(OP_ILOAD_0).branch(OP_IF_ICMPGT, "done")
+    # StringBuilder insert(I/J/C) growing past 64B cap + concat + isEmpty + lastIndexOf
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.iconst(0).ldc_str("0123456789012345678901234567890123456789").invokevirtual("java/lang/StringBuilder", "insert", "(ILjava/lang/String;)Ljava/lang/StringBuilder;")
+    c.iconst(10).ldc_int(-2147483648).invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;")
+    c.iconst(5).ldc_long(-9223372036854775808).invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;")
+    c.iconst(0).ldc_int(0x20AC).invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("-end").invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;").op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).invokevirtual("java/lang/String", "isEmpty", "()Z").branch(OP_IFEQ, "gs1")
+    fail_ret(c, -1)
+    c.label("gs1")
+    c.op(OP_ALOAD_3).ldc_int(ord('d')).invokevirtual("java/lang/String", "lastIndexOf", "(I)I").s1(OP_BIPUSH, 75).branch(OP_IF_ICMPEQ, "gs2")
+    fail_ret(c, -2)
+    c.label("gs2")
+    # Arrays.copyOfRange([III)[I and ([BII)[B with zero-fill extension
+    c.iconst(4).u1(OP_NEWARRAY, T_INT).op(OP_DUP).iconst(2).s1(OP_BIPUSH, 77).op(OP_IASTORE)
+    c.iconst(1).s1(OP_BIPUSH, 10).invokestatic("java/util/Arrays", "copyOfRange", "([III)[I")
+    c.iconst(1).op(OP_IALOAD).s1(OP_BIPUSH, 77).branch(OP_IF_ICMPEQ, "gs3")
+    fail_ret(c, -3)
+    c.label("gs3")
+    c.iconst(4).u1(OP_NEWARRAY, T_BYTE).op(OP_DUP).iconst(2).s1(OP_BIPUSH, -5).op(OP_BASTORE)
+    c.iconst(1).s1(OP_BIPUSH, 12).invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B")
+    c.iconst(1).op(OP_BALOAD).s1(OP_BIPUSH, -5).branch(OP_IF_ICMPEQ, "gs4")
+    fail_ret(c, -4)
+    c.label("gs4")
+    c.op(OP_ILOAD_1).op(OP_ILOAD_2).op(OP_IADD).op(OP_ISTORE_1)
+    c.iinc(2, 1)
+    c.branch(OP_GOTO, "loop")
+    c.label("done")
+    c.op(OP_ILOAD_1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "wave12GcStress", "(I)I", 8, 4, c)
+
+    return cb.build()
+
+
+def build_wave12_malformed_ops() -> bytes:
+    """Malformed operand checks for Wave 12."""
+    cb = ClassBuilder("Wave12BadOps")
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.ldc_str("bad").iconst(1)
+    c.invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInsertIntWithObjOff", "()V", 6, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.iconst(0).ldc_str("bad")
+    c.invokevirtual("java/lang/StringBuilder", "insert", "(II)Ljava/lang/StringBuilder;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInsertIntWithObjVal", "()V", 6, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.iconst(0).iconst(1)
+    c.invokevirtual("java/lang/StringBuilder", "insert", "(IJ)Ljava/lang/StringBuilder;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInsertLongWithIntVal", "()V", 6, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.iconst(0).ldc_str("bad")
+    c.invokevirtual("java/lang/StringBuilder", "insert", "(IC)Ljava/lang/StringBuilder;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInsertCharWithObjVal", "()V", 6, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("abc").new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringConcatWithNonString", "()V", 6, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("abc").ldc_str("x")
+    c.invokevirtual("java/lang/String", "lastIndexOf", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringLastIndexOfWithObj", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(3).u1(OP_NEWARRAY, T_BYTE).iconst(0).iconst(2)
+    c.invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "copyOfRangeIntOnByteArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(3).u1(OP_NEWARRAY, T_BOOLEAN).iconst(0).iconst(2)
+    c.invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "copyOfRangeByteOnBoolArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(3).u1(OP_NEWARRAY, T_INT).iconst(0).iconst(2)
+    c.invokestatic("java/util/Arrays", "copyOfRange", "([BII)[B").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "copyOfRangeByteOnIntArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(3).u1(OP_NEWARRAY, T_INT).ldc_str("x").iconst(2)
+    c.invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "copyOfRangeIntWithObjFrom", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(3).u1(OP_NEWARRAY, T_INT).iconst(0).ldc_str("x")
+    c.invokestatic("java/util/Arrays", "copyOfRange", "([III)[I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "copyOfRangeIntWithObjTo", "()V", 4, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -4882,6 +5377,8 @@ def main() -> int:
         "Wave10BadOps": build_wave10_malformed_ops(),
         "Wave11Test": build_wave11_test(),
         "Wave11BadOps": build_wave11_malformed_ops(),
+        "Wave12Test": build_wave12_test(),
+        "Wave12BadOps": build_wave12_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
