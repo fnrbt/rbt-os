@@ -7118,6 +7118,316 @@ let private testWpaSaeRejectAndZeroCryptoIgnore () =
             (countsOk && saeCommitOk && peerCommitOk && onSaeRejectOk)
             $"noIgn={not anyCryptoIgnore && not pipeIgnoreNextLine} sa={scalarAddLines.Length} neg={negLines.Length} sc={saeCommitOk} pc={peerCommitOk} rej={onSaeRejectOk}"
 
+let private testWpaFinishWipeKeyUnwrapAndConnectTailWipe () =
+    let isZeroRange (buf: byte[]) (off: int) (len: int) =
+        let mutable z = true
+        for i in off .. off + len - 1 do
+            if buf.[i] <> 0uy then z <- false
+        z
+
+    // Deterministic behavioral mirror of W30 os/wpa.fs hardening:
+    // wpFinish(status <> 0) latches Done=1, Active=0, PtkOk=0 and wipes 8 KiB St;
+    // wpFinish(0) preserves Active=1, PtkOk=1, St;
+    // wpRandScalar/wpOnM1 fail closed on wpRandom <> 1;
+    // wpSaeCommit fails closed on cryptoSaePtK/PweH2eK/PweHnpK <> 1;
+    // wpOnM3/wpOnGroup1 require cryptoAesKeyUnwrapK = dl - 8 (> 0) and wipe dl bytes on failure.
+    let st = Array.zeroCreate<byte> (4096 * 2)
+    let wpPwOff = 0
+    let wpPmkOff = 272
+    let wpPtkOff = 304
+    let wpSNonceOff = 400
+    let wpPweOff = 432
+    let wpReplayOff = 784
+    let wpTmpOff = 1024
+    let wpTmp2Off = 2048
+
+    let mutable active = 1
+    let mutable doneFlag = 0
+    let mutable ptkOk = 1
+    let mutable akm = 2
+    let mutable saeState = 0
+    let mutable h2e = 0
+    let mutable saeDoneCount = 0
+    let mutable doneCount = 0
+    let mutable lastStatus = -1
+    let mutable installCount = 0
+    let mutable sendKeyCount = 0
+    let mutable replayVal = 0uy
+
+    let mutable nextRandRc = 1
+    let mutable nextPtRc = 1
+    let mutable nextPweH2eRc = 1
+    let mutable nextPweHnpRc = 1
+    let mutable nextUnwrapRc = 0
+
+    let reset () =
+        Array.Clear(st, 0, st.Length)
+        active <- 1
+        doneFlag <- 0
+        ptkOk <- 1
+        akm <- 2
+        saeState <- 0
+        h2e <- 0
+        saeDoneCount <- 0
+        doneCount <- 0
+        lastStatus <- -1
+        installCount <- 0
+        sendKeyCount <- 0
+        replayVal <- 0uy
+        nextRandRc <- 1
+        nextPtRc <- 1
+        nextPweH2eRc <- 1
+        nextPweHnpRc <- 1
+        nextUnwrapRc <- 0
+
+    let fillSecrets () =
+        Array.fill st wpPwOff 16 0x11uy
+        Array.fill st wpPmkOff 32 0x22uy
+        Array.fill st wpPtkOff 64 0x33uy
+        Array.fill st wpSNonceOff 32 0x44uy
+        Array.fill st wpPweOff 64 0x55uy
+
+    let wpFinish (status: int) =
+        doneFlag <- 1
+        if status <> 0 then
+            active <- 0
+            ptkOk <- 0
+            Array.Clear(st, 0, st.Length)
+        lastStatus <- status
+        if status <> 0 && akm = 8 && saeState < 3 then saeDoneCount <- saeDoneCount + 1
+        else doneCount <- doneCount + 1
+
+    let wpStop () =
+        Array.Clear(st, 0, st.Length)
+        ptkOk <- 0
+        active <- 0
+
+    let wpRandScalar () =
+        Array.fill st wpTmp2Off 48 0xA5uy
+        if nextRandRc <> 1 then
+            Array.Clear(st, wpTmp2Off, 48)
+            -1
+        else
+            Array.Clear(st, wpTmp2Off, 48)
+            1
+
+    let wpSaeCommit () =
+        let ok =
+            if h2e = 1 then
+                Array.fill st wpTmpOff 64 0x77uy
+                if nextPtRc <> 1 then
+                    Array.Clear(st, wpTmpOff, 64)
+                    0
+                else
+                    Array.fill st wpPweOff 64 0x88uy
+                    let pweOk = nextPweH2eRc
+                    Array.Clear(st, wpTmpOff, 64)
+                    pweOk
+            else
+                Array.fill st wpPweOff 64 0x99uy
+                nextPweHnpRc
+        if ok <> 1 then
+            Array.Clear(st, wpPweOff, 64)
+            wpFinish 1
+
+    let wpOnM1 () =
+        Array.fill st wpSNonceOff 32 0xBBuy
+        if nextRandRc <> 1 then wpFinish 1
+        else sendKeyCount <- sendKeyCount + 1
+
+    let wpOnM3 (dl: int) (newReplay: byte) =
+        Array.fill st wpTmp2Off dl 0xCCuy
+        let n = nextUnwrapRc
+        if n <= 0 || n <> dl - 8 then
+            Array.Clear(st, wpTmp2Off, dl)
+            wpFinish 3
+        else
+            Array.Copy(st, wpTmp2Off, st, wpTmpOff, n)
+            Array.Clear(st, wpTmp2Off, n)
+            st.[wpReplayOff] <- newReplay
+            replayVal <- newReplay
+            installCount <- installCount + 1
+            Array.Clear(st, wpTmpOff, n)
+            wpFinish 0
+
+    let wpOnGroup1 (dl: int) (newReplay: byte) =
+        Array.fill st wpTmpOff dl 0xDDuy
+        let n = nextUnwrapRc
+        if n > 0 && n = dl - 8 then
+            st.[wpReplayOff] <- newReplay
+            replayVal <- newReplay
+            installCount <- installCount + 1
+            Array.Clear(st, wpTmpOff, n)
+            sendKeyCount <- sendKeyCount + 1
+        else
+            Array.Clear(st, wpTmpOff, dl)
+
+    // 1. wpFinish(0) preserves Active, PtkOk, and state page; wpFinish(nonzero) latches & wipes.
+    reset ()
+    fillSecrets ()
+    wpFinish 0
+    let finishZeroPreserves =
+        doneFlag = 1 && active = 1 && ptkOk = 1 && doneCount = 1 && lastStatus = 0 &&
+        not (isZeroRange st wpPtkOff 64) && not (isZeroRange st wpPmkOff 32)
+    wpFinish 3
+    let finishFailWipes =
+        doneFlag = 1 && active = 0 && ptkOk = 0 && doneCount = 2 && lastStatus = 3 &&
+        isZeroRange st 0 st.Length
+
+    // wpFinish(nonzero) during SAE (< 3) emits wskSaeDone and wipes.
+    reset ()
+    fillSecrets ()
+    akm <- 8
+    saeState <- 1
+    wpFinish 1
+    let finishSaeWipes =
+        doneFlag = 1 && active = 0 && ptkOk = 0 && saeDoneCount = 1 && doneCount = 0 &&
+        isZeroRange st 0 st.Length
+
+    // wpStop clears PtkOk, Active, and wipes St.
+    reset ()
+    fillSecrets ()
+    wpStop ()
+    let stopWipes = active = 0 && ptkOk = 0 && isZeroRange st 0 st.Length
+
+    // 2. wpRandScalar and wpOnM1 fail closed on non-1 wpRandom return (0, -1, 2).
+    let randCasesOk =
+        [ 0; -1; 2 ] |> List.forall (fun rc ->
+            reset ()
+            fillSecrets ()
+            nextRandRc <- rc
+            let rs = wpRandScalar ()
+            let rsOk = rs = -1 && isZeroRange st wpTmp2Off 48
+            reset ()
+            fillSecrets ()
+            nextRandRc <- rc
+            wpOnM1 ()
+            let m1Ok = active = 0 && ptkOk = 0 && doneFlag = 1 && sendKeyCount = 0 && isZeroRange st 0 st.Length
+            rsOk && m1Ok)
+
+    // 3. wpSaeCommit fails closed on non-1 cryptoSaePtK / cryptoSaePweH2eK / cryptoSaePweHnpK (0, -1, 2).
+    let saeRcOk =
+        [ 0; -1; 2 ] |> List.forall (fun rc ->
+            reset ()
+            fillSecrets ()
+            akm <- 8
+            h2e <- 1
+            nextPtRc <- rc
+            wpSaeCommit ()
+            let ptBad = doneFlag = 1 && active = 0 && saeDoneCount = 1 && isZeroRange st 0 st.Length
+
+            reset ()
+            fillSecrets ()
+            akm <- 8
+            h2e <- 1
+            nextPtRc <- 1
+            nextPweH2eRc <- rc
+            wpSaeCommit ()
+            let h2eBad = doneFlag = 1 && active = 0 && saeDoneCount = 1 && isZeroRange st 0 st.Length
+
+            reset ()
+            fillSecrets ()
+            akm <- 8
+            h2e <- 0
+            nextPweHnpRc <- rc
+            wpSaeCommit ()
+            let hnpBad = doneFlag = 1 && active = 0 && saeDoneCount = 1 && isZeroRange st 0 st.Length
+
+            ptBad && h2eBad && hnpBad)
+
+    // 4. wpOnM3 and wpOnGroup1 reject invalid unwrap lengths (0, -1, dl-16, dl, dl+8) and wipe dl bytes.
+    let dl = 48
+    let unwrapBadOk =
+        [ 0; -1; dl - 16; dl; dl + 8 ] |> List.forall (fun badN ->
+            reset ()
+            fillSecrets ()
+            nextUnwrapRc <- badN
+            wpOnM3 dl 9uy
+            let m3Bad =
+                doneFlag = 1 && active = 0 && ptkOk = 0 && lastStatus = 3 &&
+                installCount = 0 && replayVal = 0uy && isZeroRange st 0 st.Length
+
+            reset ()
+            fillSecrets ()
+            nextUnwrapRc <- badN
+            wpOnGroup1 dl 9uy
+            let g1Bad =
+                active = 1 && ptkOk = 1 && installCount = 0 && sendKeyCount = 0 &&
+                replayVal = 0uy && isZeroRange st wpTmpOff dl
+            m3Bad && g1Bad)
+
+    // Happy path: exact dl - 8 succeeds for both M3 and Group1.
+    reset ()
+    fillSecrets ()
+    nextUnwrapRc <- dl - 8
+    wpOnM3 dl 5uy
+    let m3Good = doneFlag = 1 && active = 1 && ptkOk = 1 && lastStatus = 0 && installCount = 1 && replayVal = 5uy
+    nextUnwrapRc <- dl - 8
+    wpOnGroup1 dl 6uy
+    let g1Good = active = 1 && installCount = 2 && sendKeyCount = 1 && replayVal = 6uy && isZeroRange st wpTmpOff (dl - 8)
+
+    check "wpa-w30-finish-wipe-rng-sae-unwrap-behavior"
+        (finishZeroPreserves && finishFailWipes && finishSaeWipes && stopWipes &&
+         randCasesOk && saeRcOk && unwrapBadOk && m3Good && g1Good)
+        $"fz={finishZeroPreserves} ff={finishFailWipes} fs={finishSaeWipes} stp={stopWipes} rng={randCasesOk} sae={saeRcOk} uwBad={unwrapBadOk} uwGood={m3Good}/{g1Good}"
+
+    // Source-sync guards against os/wpa.fs and os/wlan.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) && File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wpa-w30-source-sync" false "could not locate os/wpa.fs and os/wlan.fs"
+    | Some root ->
+        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
+        let sliceFn (src: string) (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+        let finishBody = sliceFn wpaSrc "let wpFinish " "// ---------------------------------------------------------------- SAE"
+        let randBody = sliceFn wpaSrc "let wpRandScalar " "let wpSaeCommit "
+        let saeCommitBody = sliceFn wpaSrc "let wpSaeCommit " "let wpConfirm "
+        let m1Body = sliceFn wpaSrc "let wpOnM1 " "let wpOnM3 "
+        let m3Body = sliceFn wpaSrc "let wpOnM3 " "// Group key handshake"
+        let g1Body = sliceFn wpaSrc "let wpOnGroup1 " "let wpOnEapol "
+        let stopBody = sliceFn wpaSrc "let wpStop " "let wpStart "
+        let connectBody = sliceFn wlanSrc "elif k = wukConnect then" "elif k = wukDisconnect then"
+
+        let finishOk =
+            finishBody.Contains("if status <> 0 then") &&
+            finishBody.Contains("state0.Active <- 0") &&
+            finishBody.Contains("state0.PtkOk <- 0") &&
+            finishBody.Contains("if state0.St <> kptrNull then kZero state0.St ((4096 * 2) * 1<bytes>)")
+        let rngOk =
+            randBody.Contains("wpRandom state0 tmp 48<bytes> <> 1 ||") &&
+            m1Body.Contains("wpRandom state0 (wpA state0 wpSNonce) 32<bytes> <> 1 then wpFinish state0 1")
+        let saeOk =
+            saeCommitBody.Contains("state0.Feat <> 1 then") &&
+            saeCommitBody.Contains("if ok <> 1 then")
+        let m3Ok =
+            m3Body.Contains("if n <= 0 || n <> dl - 8 then") &&
+            m3Body.Contains("kZero out (dl * 1<bytes>)")
+        let g1Ok =
+            g1Body.Contains("if n > 0 && n = dl - 8 then") &&
+            g1Body.Contains("kZero (wpA state0 wpTmp) (dl * 1<bytes>)")
+        let stopOk =
+            stopBody.Contains("state0.PtkOk <- 0") &&
+            stopBody.Contains("state0.Active <- 0")
+        let wlanConnectOk =
+            let wipeTok = "kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)"
+            let parts = connectBody.Split([| wipeTok |], StringSplitOptions.None)
+            parts.Length >= 3 // both early-reject branches wipe the request tail
+        check "wpa-w30-source-sync"
+            (finishOk && rngOk && saeOk && m3Ok && g1Ok && stopOk && wlanConnectOk)
+            $"fin={finishOk} rng={rngOk} sae={saeOk} m3={m3Ok} g1={g1Ok} stp={stopOk} wconn={wlanConnectOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -7174,6 +7484,7 @@ let main _ =
         testWpaKeyDerivCryptoReturnChecksAndSourceSync ()
         testWpaSaeEcReturnChecksAndDoneGate ()
         testWpaSaeRejectAndZeroCryptoIgnore ()
+        testWpaFinishWipeKeyUnwrapAndConnectTailWipe ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

@@ -1042,8 +1042,11 @@ let wlOnClient (state0: WlanState) (h: int) =
         elif k = wukConnect then
             let sl = m.ssidLen
             let pl = m.pwLen
-            if not state0.Ready then wlEvent state0 wlEvFailed 19 wfStIdle
+            if not state0.Ready then
+                kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
+                wlEvent state0 wlEvFailed 19 wfStIdle
             elif sl <= 0 || sl > 32 || pl < 0 || pl > 63 || not (wfFits h (sl + pl)) then
+                kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
                 wlEvent state0 wlEvFailed 22 (wlUserState state0)
             else
                 if state0.State <> wfStIdle then
