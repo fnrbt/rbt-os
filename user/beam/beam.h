@@ -56,9 +56,11 @@ typedef enum beam_err {
 /* Tunable static bounds (compact for freestanding UmSandbox budgets)        */
 /* ========================================================================= */
 
-#define BEAM_PAGE_SIZE          4096U
-#define BEAM_PROC_ARENA_PAGES   3U
-#define BEAM_PROC_ARENA_BYTES   (BEAM_PAGE_SIZE * BEAM_PROC_ARENA_PAGES)
+#define BEAM_PAGE_SIZE              4096U
+#define BEAM_PROC_ARENA_PAGES       3U
+#define BEAM_MAX_PROC_PAGES         6U
+#define BEAM_PROC_ARENA_BYTES       (BEAM_PAGE_SIZE * BEAM_PROC_ARENA_PAGES)
+#define BEAM_EXTRA_WORDS_PER_PAGE   (BEAM_PAGE_SIZE / 8U)
 
 #define BEAM_MAX_MODULES        8U
 #define BEAM_MAX_ATOMS          256U
@@ -74,6 +76,9 @@ typedef enum beam_err {
 #define BEAM_MAX_FUNS               32U
 #define BEAM_FUN_MAX_FREE           16U
 #define BEAM_BS_MATCH_MAX_WORDS     64U
+#define BEAM_BS_CREATE_MAX_SEGS     16U
+#define BEAM_BS_CREATE_MAX_WORDS    (BEAM_BS_CREATE_MAX_SEGS * 6U)
+#define BEAM_BS_CREATE_MAX_BYTES    8192U
 #define BEAM_SELECT_MAX_PAIRS       32U
 #define BEAM_MAX_TRACE_DEPTH        3U
 
@@ -81,7 +86,10 @@ typedef enum beam_err {
 #define BEAM_MAX_LINKS          64U
 #define BEAM_MAX_MONITORS       64U
 
-#define BEAM_PROC_HEAP_WORDS    512U
+#define BEAM_PROC_HEAP_WORDS        512U
+#define BEAM_MAX_PROC_HEAP_WORDS    (BEAM_PROC_HEAP_WORDS + \
+                                     (BEAM_MAX_PROC_PAGES - BEAM_PROC_ARENA_PAGES) * \
+                                     BEAM_EXTRA_WORDS_PER_PAGE)
 #define BEAM_PROC_STACK_WORDS   128U
 #define BEAM_STACK_CP_WORDS     (BEAM_PROC_STACK_WORDS / 64U)
 #define BEAM_NUM_X_REGS         16U
@@ -130,6 +138,7 @@ typedef enum beam_err {
 #define BEAM_OP_IS_PID              49U
 #define BEAM_OP_IS_REFERENCE        50U
 #define BEAM_OP_IS_NIL              52U
+#define BEAM_OP_IS_FUNCTION         53U
 #define BEAM_OP_IS_BINARY           54U
 #define BEAM_OP_IS_LIST             55U
 #define BEAM_OP_IS_NONEMPTY_LIST    56U
@@ -154,13 +163,19 @@ typedef enum beam_err {
 #define BEAM_OP_BS_TEST_TAIL2       121U
 #define BEAM_OP_GC_BIF1             124U
 #define BEAM_OP_GC_BIF2             125U
+#define BEAM_OP_TRIM                136U
 #define BEAM_OP_GC_BIF3             152U
+#define BEAM_OP_IS_FUNCTION2        153U
+#define BEAM_OP_GET_HD              162U
+#define BEAM_OP_GET_TL              163U
 #define BEAM_OP_PUT_TUPLE2          164U
 #define BEAM_OP_BS_START_MATCH3     166U
 #define BEAM_OP_SWAP                169U
 #define BEAM_OP_BS_START_MATCH4     170U
 #define BEAM_OP_MAKE_FUN3           171U
+#define BEAM_OP_INIT_YREGS          172U
 #define BEAM_OP_CALL_FUN2           178U
+#define BEAM_OP_BS_CREATE_BIN       179U
 #define BEAM_OP_BS_MATCH            182U
 
 /* Bit-syntax field flags (OTP erl_bits.h). */
@@ -404,6 +419,8 @@ typedef struct beam_proc {
     uint32_t cp_mod;
     uint32_t cp_pc;
     uint32_t heap_top;
+    uint32_t heap_cap;
+    uint32_t arena_pages;
     uint32_t stack_top; /* grows upward from 0; Y[i] is stack[stack_top - 1 - i] */
     uint32_t reductions;
     uint32_t wait_label;
@@ -428,10 +445,11 @@ typedef struct beam_proc {
     uint8_t mb_count;
     beam_mb_slot_t mb_slots[BEAM_MAILBOX_SLOTS];
 
-    /* Registers, isolated stack, and isolated term heap (all offset-addressed). */
+    /* Registers, isolated stack, and isolated term heap (flexible trailing array
+     * spanning the process's contiguous arena_pages allocation, all offset-addressed). */
     beam_term_t x[BEAM_NUM_X_REGS];
     beam_term_t stack[BEAM_PROC_STACK_WORDS];
-    beam_term_t heap[BEAM_PROC_HEAP_WORDS];
+    beam_term_t heap[];
 } beam_proc_t;
 
 typedef struct beam_link {
@@ -488,6 +506,10 @@ typedef struct beam_stats {
     uint64_t cap_denials;
     uint64_t gc_runs;
     uint64_t gc_words_reclaimed;
+    uint64_t heap_growths;
+    uint64_t heap_shrinks;
+    uint64_t heap_peak_pages;
+    uint64_t heap_limit_kills;
 } beam_stats_t;
 
 typedef struct beam_vm {
@@ -518,6 +540,7 @@ typedef struct beam_vm {
     uint32_t a_undef;
     uint32_t a_function_clause;
     uint32_t a_cap_denied;
+    uint32_t a_heap_limit;
     uint32_t a_all;
     uint32_t a_no_fail;
     uint32_t a_resume;
@@ -536,7 +559,8 @@ typedef struct beam_vm {
     uint32_t module_count;
     beam_module_t modules[BEAM_MAX_MODULES];
 
-    /* Processes: each pointer owns an isolated BEAM_PROC_ARENA_BYTES arena. */
+    /* Processes: each pointer owns an isolated [3..max_proc_pages] page arena. */
+    uint32_t max_proc_pages;
     beam_proc_t *procs[BEAM_MAX_PROCS];
     uint32_t proc_gen[BEAM_MAX_PROCS];
     uint32_t sched_cursor;
@@ -547,10 +571,10 @@ typedef struct beam_vm {
     beam_monitor_t monitors[BEAM_MAX_MONITORS];
 
     /* Single-threaded stop-the-copy GC scratch space (never persists across calls). */
-    beam_term_t gc_to[BEAM_PROC_HEAP_WORDS];
-    int16_t gc_fwd[BEAM_PROC_HEAP_WORDS];
-    uint16_t gc_wq_off[BEAM_PROC_HEAP_WORDS];
-    uint8_t gc_wq_tag[BEAM_PROC_HEAP_WORDS];
+    beam_term_t gc_to[BEAM_MAX_PROC_HEAP_WORDS];
+    int16_t gc_fwd[BEAM_MAX_PROC_HEAP_WORDS];
+    uint16_t gc_wq_off[BEAM_MAX_PROC_HEAP_WORDS];
+    uint8_t gc_wq_tag[BEAM_MAX_PROC_HEAP_WORDS];
 
     beam_stats_t stats;
 } beam_vm_t;
@@ -607,6 +631,7 @@ int beam_module_find_atom(const beam_module_t *mod, const char *name, uint32_t *
 
 /* VM lifecycle & execution (beam_vm.c). */
 void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps);
+int beam_vm_set_max_proc_pages(beam_vm_t *vm, uint32_t max_pages);
 void beam_vm_reset(beam_vm_t *vm);
 int beam_vm_intern_atom(beam_vm_t *vm, const char *name, size_t len, uint32_t *out_id);
 const char *beam_vm_atom_name(const beam_vm_t *vm, uint32_t atom_id, uint8_t *out_len);

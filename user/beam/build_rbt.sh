@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build freestanding x86-64 ET_EXEC ring-3 BEAM guest ELF (beam_guest.elf)
-# linking read-only against ../dotnet-pal/rbt_pal.c and ../dotnet-pal/pal.ld.
+# linking read-only against ../dotnet-pal/rbt_pal.c using BEAM's beam.ld.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/beam_guest.elf}
@@ -40,7 +40,7 @@ gcc "${flags[@]}" -c "$here/beam_iff.c" -o "$tmp/beam_iff.o"
 gcc "${flags[@]}" -c "$here/beam_vm.c" -o "$tmp/beam_vm.o"
 gcc "${flags[@]}" -I"$tmp" -c "$here/beam_guest.c" -o "$tmp/beam_guest.o"
 
-ld -static -z max-page-size=4096 -T "$here/../dotnet-pal/pal.ld" \
+ld -static -z max-page-size=4096 -T "$here/beam.ld" \
     -o "$tmp/beam_guest.elf" \
     "$tmp/beam_guest.o" \
     "$tmp/beam_iff.o" \

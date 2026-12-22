@@ -660,6 +660,7 @@ static int test_gc_stress(const uint8_t *beam, size_t len) {
     CHECK(vm.stats.gc_runs >= 5U, "gc ran multiple cycles");
     CHECK(vm.stats.gc_words_reclaimed >= 3000U, "gc reclaimed >= 3000 words");
     CHECK(actx.allocs == 1U, "single 3-page arena allocated (zero dynamic growth)");
+    CHECK(vm.stats.heap_growths == 0U, "gc_stress never triggered dynamic arena growth");
     uint64_t gc_runs = vm.stats.gc_runs;
     uint64_t gc_reclaimed = vm.stats.gc_words_reclaimed;
     beam_vm_reset(&vm);
@@ -929,6 +930,162 @@ static int test_w3_features(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int test_w4_features(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = { 0 };
+    host_cap_ctx_t cctx = { 0 };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. get_hd/get_tl, trim/init_yregs, is_function/is_function2, bs_create_bin + bs_match round-trip */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w4_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w4_features:main/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w4_features:main/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "w4_features:main exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 1467),
+          "w4_features:main returned {ok, 1467}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. Invalid UTF-8 surrogate (0xD800) rejected with {badarg, [{w4_features, bs_bad_utf8, 0}]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w4_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "bs_bad_utf8", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w4_features:bs_bad_utf8/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w4_features:bs_bad_utf8/0");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "copy exit reason for bs_bad_utf8");
+    uint32_t rar = 0;
+    beam_term_t r_tag = 0, r_stack = 0, f0 = 0;
+    CHECK(beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "badarg") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_stack) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_stack, &f0) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, f0, "w4_features", "bs_bad_utf8", 0),
+          "bs_bad_utf8 exited {badarg, [{w4_features, bs_bad_utf8, 0}]}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 3. Short binary slice jumps cleanly to fail label -> {ok, fail_ok} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w4_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "bs_short_bin", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w4_features:bs_short_bin/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w4_features:bs_short_bin/0");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "fail_ok"),
+          "bs_short_bin returned {ok, fail_ok}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w4_features (get_hd/tl, trim/init_yregs, is_function/2, bs_create_bin)\n");
+    return 0;
+}
+
+static int test_w4_arena_grow(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = { 0 };
+    host_cap_ctx_t cctx = { 0 };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. Single growth step: 3p (512w) -> 4p (1024w) with 90 live elements (~720 words) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w4_arena_grow.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_ok", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w4_arena_grow:grow_ok/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w4_arena_grow:grow_ok/0");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 4005),
+          "grow_ok returned {ok, 4005}");
+    CHECK(vm.stats.heap_growths == 1U && vm.stats.heap_peak_pages == 4U,
+          "grow_ok grew 3p -> 4p once");
+    CHECK(vm.stats.heap_shrinks == 1U &&
+          vm.procs[beam_pid_slot(root)]->arena_pages == BEAM_PROC_ARENA_PAGES,
+          "grow_ok shrunk back to base 3p on exit");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. Multi-step growth: 3p (512w) -> 4p (1024w) -> 5p (1536w) with 160 live elements (~1280 words) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w4_arena_grow.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_multi", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w4_arena_grow:grow_multi/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w4_arena_grow:grow_multi/0");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 12720),
+          "grow_multi returned {ok, 12720}");
+    CHECK(vm.stats.heap_growths == 2U && vm.stats.heap_peak_pages == 5U,
+          "grow_multi grew 3p -> 4p -> 5p");
+    CHECK(vm.stats.heap_shrinks == 1U &&
+          vm.procs[beam_pid_slot(root)]->arena_pages == BEAM_PROC_ARENA_PAGES,
+          "grow_multi shrunk back to base 3p on exit");
+    uint64_t multi_peak = vm.stats.heap_peak_pages;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 3. Cap enforcement: 300 live elements (~2400w) exceeds 6p/2048w cap -> heap_limit */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w4_arena_grow.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "supervised_oom", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w4_arena_grow:supervised_oom/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w4_arena_grow:supervised_oom/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "supervisor survived child heap_limit");
+    uint32_t rar = 0;
+    beam_term_t r_tag = 0, r_stack = 0, f0 = 0;
+    CHECK(beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, res, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, res, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "heap_limit") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, res, 1U, &r_stack) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_stack, &f0) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, f0, "w4_arena_grow", "build_live", 2),
+          "child exited {heap_limit, [{w4_arena_grow, build_live, 2} | ...]}");
+    CHECK(vm.stats.heap_limit_kills == 1U && vm.stats.heap_peak_pages == BEAM_MAX_PROC_PAGES,
+          "heap_limit enforced strictly at BEAM_MAX_PROC_PAGES");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 4. Tightened capability cap (max_proc_pages = 3) rejects grow_ok cleanly with heap_limit */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_set_max_proc_pages(&vm, 2U) == BEAM_ERR_BAD_ARG, "reject cap < 3 pages");
+    CHECK(beam_vm_set_max_proc_pages(&vm, BEAM_MAX_PROC_PAGES + 1U) == BEAM_ERR_BAD_ARG,
+          "reject cap > BEAM_MAX_PROC_PAGES");
+    CHECK(beam_vm_set_max_proc_pages(&vm, 3U) == BEAM_OK, "set cap = 3 pages");
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w4_arena_grow.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_ok", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn grow_ok with cap=3");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run grow_ok with cap=3");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "heap_limit"),
+          "grow_ok terminated with heap_limit under 3-page cap");
+    CHECK(vm.stats.heap_growths == 0U && vm.stats.heap_limit_kills == 1U,
+          "zero growth attempted under 3-page cap");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w4_arena_grow (3p->4p, 3p->4p->%llup, shrink=3p, heap_limit, tight_cap=3p)\n",
+           (unsigned long long)multi_peak);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -937,7 +1094,7 @@ int main(int argc, char **argv) {
 
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
-    size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0;
+    size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -959,11 +1116,15 @@ int main(int argc, char **argv) {
     uint8_t *ld = load_file(path, &ld_len);
     snprintf(path, sizeof(path), "%s/w3_features.beam", argv[1]);
     uint8_t *w3 = load_file(path, &w3_len);
+    snprintf(path, sizeof(path), "%s/w4_features.beam", argv[1]);
+    uint8_t *w4 = load_file(path, &w4_len);
+    snprintf(path, sizeof(path), "%s/w4_arena_grow.beam", argv[1]);
+    uint8_t *wg = load_file(path, &wg_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg);
         return 2;
     }
 
@@ -977,6 +1138,8 @@ int main(int argc, char **argv) {
     (void)test_gc_stress(gc, gc_len);
     (void)test_w3_zlib_litt(ls, ls_len, lf, lf_len, ld, ld_len);
     (void)test_w3_features(w3, w3_len);
+    (void)test_w4_features(w4, w4_len);
+    (void)test_w4_arena_grow(wg, wg_len);
 
     free(pp);
     free(sr);
@@ -988,6 +1151,8 @@ int main(int argc, char **argv) {
     free(lf);
     free(ld);
     free(w3);
+    free(w4);
+    free(wg);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
