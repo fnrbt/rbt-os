@@ -2281,7 +2281,7 @@ let private iwlRecoverTxQuarantine (state0: IwlState) =
         iwlPowerDown state0
         iwlBlock state0
         false
-    elif state0.TxRecoveryAttempts >= iwlMaxTxRecovery then false
+    elif state0.ResumeFailed || state0.TxRecoveryAttempts >= iwlMaxTxRecovery then false
     else
         state0.TxRecoveryAttempts <- state0.TxRecoveryAttempts + 1
         iwlTag ()

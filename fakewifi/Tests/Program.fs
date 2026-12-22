@@ -2155,6 +2155,253 @@ let private testMt7922DmaInitResetsDrxPtr () =
         (advancedBefore && staleAfterWfsysRst && clearedByRstDrx && cidxReprog && oldSlotClean && landedAtSlot0)
         $"adv={advancedBefore}({didxBefore}) stale={staleAfterWfsysRst} clr={clearedByRstDrx} cidx={cidxReprog} old={oldSlotClean} slot0={landedAtSlot0} protoErr={dev.Firmware.ProtocolErrors}"
 
+let private testIwlResumeFailedLatchSymmetry () =
+    // Mirrors os/iwl.fs:2244-2316 with FAIL_INIT_COUNT=1 and verifies that
+    // ResumeFailed stays latched across wfkJoin retries (even when TxQuarantined
+    // remains true) until an rfkill toggle clears ResumeFailed.
+    let maxRecovery = 2
+    let mutable activated = true
+    let mutable rfkill = false
+    let mutable hwBlocked = false
+    let mutable txQuarantined = false
+    let mutable txQid = 1
+    let mutable attempts = 0
+    let mutable resumeFailed = false
+    let mutable failInitRemaining = 1
+    let mutable restarts = 0
+    let mutable rfkillOffEvents = 0
+    let iwlBlock () =
+        rfkill <- true
+    let powerDown (retireClearsQ: bool) =
+        activated <- false
+        if retireClearsQ && txQid > 0 then
+            txQid <- 0
+            txQuarantined <- false
+    let restartFw emitRfkill =
+        restarts <- restarts + 1
+        let ok =
+            if failInitRemaining > 0 then
+                failInitRemaining <- failInitRemaining - 1
+                false
+            else true
+        if ok && not hwBlocked then
+            activated <- true
+            rfkill <- false
+            resumeFailed <- false
+            if emitRfkill then rfkillOffEvents <- rfkillOffEvents + 1
+            true
+        else
+            let blocked = hwBlocked
+            powerDown true
+            if blocked then iwlBlock ()
+            resumeFailed <- not ok && not blocked
+            false
+    let recoverTxQuarantine () =
+        if not txQuarantined then true
+        elif hwBlocked then
+            powerDown true
+            iwlBlock ()
+            false
+        elif resumeFailed || attempts >= maxRecovery then false
+        else
+            attempts <- attempts + 1
+            powerDown true
+            restartFw false
+    let joinWithRecovery () =
+        if txQuarantined && not (recoverTxQuarantine ()) then
+            if rfkill then 132 else 5
+        elif not activated then 5
+        else
+            attempts <- 0
+            0
+    let powerStep () =
+        if activated then ()
+        elif hwBlocked then
+            resumeFailed <- false
+            attempts <- 0
+        elif not resumeFailed then
+            restartFw true |> ignore
+    // 1. Trigger quarantine recovery while FAIL_INIT_COUNT=1: single restart fails & latches ResumeFailed.
+    txQuarantined <- true
+    let rc1 = joinWithRecovery ()
+    let latchedAfter1 =
+        rc1 = 5 && resumeFailed && not activated && attempts = 1 && restarts = 1 && failInitRemaining = 0
+    // 2. Even if TxQuarantined stays true (e.g. TxQid = 0 edge) across wfkJoin retries and powerStep,
+    //    os/iwl.fs:2284 gates recoverTxQuarantine on not ResumeFailed so FAIL_INIT_COUNT=1 stays latched.
+    txQuarantined <- true
+    let rc2 = joinWithRecovery ()
+    let rc3 = joinWithRecovery ()
+    powerStep ()
+    let stayedLatched =
+        rc2 = 5 && rc3 = 5 && resumeFailed && not activated && attempts = 1 && restarts = 1 && rfkillOffEvents = 0
+    // 3. Also verify standard case (TxQuarantined=false after iwlTxRetire) stays latched.
+    txQuarantined <- false
+    let rc4 = joinWithRecovery ()
+    powerStep ()
+    let stayedLatchedClearedQ =
+        rc4 = 5 && resumeFailed && not activated && attempts = 1 && restarts = 1
+    // 4. Rfkill ON -> OFF clears ResumeFailed and recovers cleanly.
+    hwBlocked <- true
+    powerStep ()
+    let clearedByRfkill = not resumeFailed && attempts = 0 && not activated
+    hwBlocked <- false
+    powerStep ()
+    let rc5 = joinWithRecovery ()
+    let recoveredAfterRfkill =
+        rc5 = 0 && activated && not rfkill && not resumeFailed && attempts = 0 && restarts = 2 && rfkillOffEvents = 1
+    check "iwl-resumefailed-latch-symmetry"
+        (latchedAfter1 && stayedLatched && stayedLatchedClearedQ && clearedByRfkill && recoveredAfterRfkill)
+        $"l1={latchedAfter1} stay={stayedLatched} clrQ={stayedLatchedClearedQ} rfClr={clearedByRfkill} rec={recoveredAfterRfkill} restarts={restarts} attempts={attempts}"
+
+let private testSaeAntiClogChallenge () =
+    // Verify EnvSpec default (off) and opt-in parsing
+    let defSpec, _ = EnvSpec.parseAp 0 "ssid=def,ch=149,sec=wpa3:pw"
+    let onSpec, _ = EnvSpec.parseAp 0 "ssid=on,ch=149,sec=wpa3:pw,anticlog"
+    let on1Spec, _ = EnvSpec.parseAp 0 "ssid=on1,ch=149,sec=wpa3:pw,anticlog=1"
+    let onTrueSpec, _ = EnvSpec.parseAp 0 "ssid=ont,ch=149,sec=wpa3:pw,anticlog=true"
+    let off0Spec, _ = EnvSpec.parseAp 0 "ssid=off0,ch=149,sec=wpa3:pw,anticlog=0"
+    let offFalseSpec, _ = EnvSpec.parseAp 0 "ssid=offf,ch=149,sec=wpa3:pw,anticlog=false"
+    let parseOk =
+        not defSpec.SaeAntiClog && onSpec.SaeAntiClog && on1Spec.SaeAntiClog &&
+        onTrueSpec.SaeAntiClog && not off0Spec.SaeAntiClog && not offFalseSpec.SaeAntiClog
+
+    let mkAuthFrame (apMac: byte[]) (staMac: byte[]) (trans: int) (status: int) (rest: byte[]) : Frame =
+        Frame(Array.append (Mgmt.header Fc.AUTH apMac staMac apMac 0) (Mgmt.auth 3 trans status rest))
+
+    let runFlow (h2e: bool) (antiClog: bool) =
+        let clock = TestClock()
+        let log = { new IMediumLog with member _.Log(_, _) = () }
+        let uplink = { new IUplink with member _.Send(_) = true }
+        let medium = Medium(clock, log)
+        let apMac = [| 0x02uy; 0xf5uy; 0xc0uy; 0x00uy; 0x00uy; if h2e then 0x14uy else 0x13uy |]
+        let staMac = [| 0x02uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; if h2e then 0x24uy else 0x23uy |]
+        let ssid = if h2e then "fsc-test-h2e" else "fsc-test-hnp"
+        let pw = "fsc-test-sae-pass"
+        let specText =
+            $"ssid={ssid},ch=149,sec=wpa3:{pw},bssid={Mac.str apMac},pwe={(if h2e then 1 else 0)}" +
+            (if antiClog then ",anticlog" else "")
+        let spec, _ = EnvSpec.parseAp 0 specText
+        let ap = AccessPoint(medium, uplink, spec)
+        SaeAp.attach ap
+        let rxAuth = Collections.Generic.List<int * int * byte[]>()
+        let staPort =
+            medium.Attach {
+                new IRadio with
+                    member _.Name = "test-sta"
+                    member _.WouldAck(ra) = ra.SequenceEqual(ReadOnlySpan staMac)
+                    member _.Receive(frame, _) =
+                        let f = Frame frame
+                        if f.TypeSub = Fc.AUTH && f.Body.Length >= 6 then
+                            let trans = int f.Body.[2] ||| (int f.Body.[3] <<< 8)
+                            let status = int f.Body.[4] ||| (int f.Body.[5] <<< 8)
+                            rxAuth.Add(trans, status, f.Body.[6..]) }
+        staPort.Tune(Some spec.Channel)
+        let sta = ApSta(Array.copy staMac)
+        let pwB = Text.Encoding.UTF8.GetBytes pw
+        let pwe =
+            if h2e then SaeCore.pweH2E (SaeCore.pt (Text.Encoding.UTF8.GetBytes ssid) pwB [||]) apMac staMac
+            else SaeCore.pweHnP pwB apMac staMac
+        let staInst = SaeInstance(pwe, h2e)
+        let commitStatus = if h2e then 126 else 0
+        let sendCommit (rest: byte[]) =
+            ap.OnSae(sta, 1, mkAuthFrame apMac staMac 1 commitStatus rest, pw)
+            clock.Advance(2_000_000L)
+
+        if not antiClog then
+            sendCommit staInst.CommitBody
+            if rxAuth.Count <> 1 then false
+            else
+                let t, s, body = rxAuth.[0]
+                t = 1 && s = commitStatus && body.Length = 98 && not (isNull sta.Sae)
+        else
+            // 1. Initial commit without token -> status 76 challenge
+            sendCommit staInst.CommitBody
+            if rxAuth.Count <> 1 then false
+            else
+                let t0, s0, cBody = rxAuth.[0]
+                let tokOpt =
+                    if t0 = 1 && s0 = 76 && isNull sta.Sae && sta.State = 0 then
+                        if h2e then
+                            if cBody.Length >= 6 && cBody.[0] = 19uy && cBody.[1] = 0uy &&
+                               cBody.[2] = 255uy && int cBody.[3] = cBody.Length - 4 && cBody.[4] = 93uy then
+                                Some cBody.[5..]
+                            else None
+                        else
+                            if cBody.Length > 2 && cBody.[0] = 19uy && cBody.[1] = 0uy then
+                                Some cBody.[2..]
+                            else None
+                    else None
+                match tokOpt with
+                | None -> false
+                | Some tok ->
+                    let wrapCommit (t: byte[]) =
+                        if h2e then
+                            Array.concat [ staInst.CommitBody; [| 255uy; byte (1 + t.Length); 93uy |]; t ]
+                        else
+                            Array.concat [ [| 19uy; 0uy |]; t; staInst.CommitBody.[2..] ]
+                    // 2. Wrong token -> rejected (re-challenged with status 76, sta.Sae stays null)
+                    let badTok = Array.copy tok
+                    badTok.[0] <- badTok.[0] ^^^ 0xFFuy
+                    sendCommit (wrapCommit badTok)
+                    // 3. Empty/short token -> rejected
+                    sendCommit (wrapCommit [| 0x42uy |])
+                    // 4. For H2E, malformed/truncated ext IE -> rejected; wrong ext ID -> rejected
+                    if h2e then
+                        sendCommit (Array.concat [ staInst.CommitBody; [| 255uy; 33uy; 93uy; 1uy; 2uy |] ])
+                        sendCommit (Array.concat [ staInst.CommitBody; [| 255uy; byte (1 + tok.Length); 92uy |]; tok ])
+                    let expectedRejects = if h2e then 4 else 2
+                    let rejectsOk =
+                        rxAuth.Count = 1 + expectedRejects &&
+                        isNull sta.Sae && sta.State = 0 &&
+                        (seq { 1 .. expectedRejects } |> Seq.forall (fun i ->
+                            let ti, si, bi = rxAuth.[i]
+                            ti = 1 && si = 76 && bi = cBody))
+                    // 5. Retried commit with matching token (for H2E: preceded by a rejected-groups ext IE)
+                    let retryBody =
+                        if h2e then
+                            Array.concat [ staInst.CommitBody; [| 255uy; 3uy; 92uy; 19uy; 0uy |]; [| 255uy; byte (1 + tok.Length); 93uy |]; tok ]
+                        else
+                            wrapCommit tok
+                    sendCommit retryBody
+                    let retryIdx = 1 + expectedRejects
+                    if rxAuth.Count <> retryIdx + 1 then false
+                    else
+                        let tc, sc, apCommit = rxAuth.[retryIdx]
+                        let commitOk =
+                            tc = 1 && sc = commitStatus && apCommit.Length = 98 &&
+                            not (isNull sta.Sae) && sta.State = 1 &&
+                            staInst.PeerCommit(apCommit.[2..33], apCommit.[34..97])
+                        if not commitOk then false
+                        else
+                            // 6. Confirm completes cleanly and sets PMK / PMKID / SaeAuthed
+                            let confirmBody =
+                                Array.append [| byte staInst.SendConfirm; byte (staInst.SendConfirm >>> 8) |] (staInst.OwnConfirm())
+                            ap.OnSae(sta, 2, mkAuthFrame apMac staMac 2 0 confirmBody, pw)
+                            clock.Advance(2_000_000L)
+                            let confirmOk =
+                                rxAuth.Count = retryIdx + 2 &&
+                                (let t2, s2, b2 = rxAuth.[retryIdx + 1]
+                                 t2 = 2 && s2 = 0 && b2.Length = 34 &&
+                                 staInst.CheckPeerConfirm(int b2.[0] ||| (int b2.[1] <<< 8), b2.[2..33])) &&
+                                sta.SaeAuthed && not (isNull sta.Pmk) && sta.Pmk = staInst.Pmk && sta.Pmkid = staInst.Pmkid
+                            // 7. Late wrong-token commit must not clobber authenticated sta.Sae / sta.Pmk
+                            let savedSae = sta.Sae
+                            let savedPmk = sta.Pmk
+                            sendCommit (wrapCommit badTok)
+                            let noClobber =
+                                rxAuth.Count = retryIdx + 3 &&
+                                (let _, sl, _ = rxAuth.[retryIdx + 2] in sl = 76) &&
+                                obj.ReferenceEquals(sta.Sae, savedSae) && sta.Pmk = savedPmk && sta.SaeAuthed
+                            rejectsOk && confirmOk && noClobber
+
+    let defHnp = runFlow false false
+    let defH2e = runFlow true false
+    let acHnp = runFlow false true
+    let acH2e = runFlow true true
+    check "sae-anticlog-challenge"
+        (parseOk && defHnp && defH2e && acHnp && acH2e)
+        $"parse={parseOk} defHnp={defHnp} defH2e={defH2e} acHnp={acHnp} acH2e={acH2e}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -2183,6 +2430,8 @@ let main _ =
         testWpaForgedM3Hardening ()
         testWpaSaeForgedCommitConfirmAndAntiClog ()
         testMt7922DmaInitResetsDrxPtr ()
+        testIwlResumeFailedLatchSymmetry ()
+        testSaeAntiClogChallenge ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

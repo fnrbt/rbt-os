@@ -169,9 +169,44 @@ type SaeInstance(pwe: P256.Pt, h2e: bool) =
         CryptographicOperations.FixedTimeEquals(ReadOnlySpan exp, ReadOnlySpan c)
 
 module SaeAp =
+    /// Anti-clogging token container extension element ID (IEEE 802.11-2020 9.4.2.263).
+    [<Literal>]
+    let private EidExt = 255
+    [<Literal>]
+    let private ExtAntiClogToken = 93uy
+
+    let private challengeBody (h2e: bool) (tok: byte[]) =
+        if h2e then Array.concat [ [| 19uy; 0uy; byte EidExt; byte (1 + tok.Length); ExtAntiClogToken |]; tok ]
+        else Array.append [| 19uy; 0uy |] tok
+
+    let private extractH2eToken (body: byte[]) =
+        let mutable off = 98
+        let mutable found : byte[] option = None
+        let mutable scanning = true
+        while scanning && off + 2 <= body.Length do
+            let eid = int body.[off]
+            let elen = int body.[off + 1]
+            if off + 2 + elen > body.Length then
+                scanning <- false
+            elif eid = EidExt && elen >= 1 && body.[off + 2] = ExtAntiClogToken then
+                found <- Some body.[off + 3 .. off + 1 + elen]
+                scanning <- false
+            else
+                off <- off + 2 + elen
+        found
+
+    let private tokenMatches (actual: byte[] option) (expected: byte[]) =
+        match actual with
+        | Some tok when tok.Length = expected.Length ->
+            CryptographicOperations.FixedTimeEquals(ReadOnlySpan tok, ReadOnlySpan expected)
+        | _ -> false
+
     /// Install the SAE handler on an AP (Wpa3 / Wpa23).
     let attach (ap: AccessPoint) =
         let ptCache = Collections.Generic.Dictionary<string, P256.Pt>()
+        let tokenKey = Array.zeroCreate<byte> 32
+        RandomNumberGenerator.Fill(Span tokenKey)
+        let expectedToken (mac: byte[]) = HMACSHA256.HashData(tokenKey, mac)
         ap.SaeHandler <- fun ap sta trans f pw ->
             let b = f.Body
             let status = int b.[4] ||| (int b.[5] <<< 8)
@@ -186,24 +221,42 @@ module SaeAp =
                     ap.SendAuth(sta, 3, 1, 77, [| 19uy; 0uy |])
                 elif body.Length < 2 + 32 + 64 then ap.SendAuth(sta, 3, 1, 1, [||])
                 else
-                    let pwB = Text.Encoding.UTF8.GetBytes(pw: string)
-                    let pwe =
-                        if h2e then
-                            let key = ap.Spec.Ssid + "\u0000" + pw
-                            let ptv =
-                                match ptCache.TryGetValue key with
-                                | true, v -> v
-                                | _ -> let v = SaeCore.pt (Text.Encoding.UTF8.GetBytes ap.Spec.Ssid) pwB [||] in ptCache.[key] <- v; v
-                            SaeCore.pweH2E ptv ap.Bssid sta.Mac
-                        else SaeCore.pweHnP pwB ap.Bssid sta.Mac
-                    // the elements of the peer commit start after group; H2E may carry
-                    // a rejected-groups / token element after the element (ignored)
-                    let inst = SaeInstance(pwe, h2e)
-                    if inst.PeerCommit(body.[2..33], body.[34..97]) then
-                        sta.Sae <- box inst
-                        sta.State <- 1
-                        ap.SendAuth(sta, 3, 1, (if h2e then 126 else 0), inst.CommitBody)
-                    else ap.SendAuth(sta, 3, 1, 1, [||])
+                    let commitFields =
+                        if not ap.Spec.SaeAntiClog then
+                            Some (body.[2..33], body.[34..97])
+                        else
+                            let expected = expectedToken sta.Mac
+                            let tok =
+                                if h2e then extractH2eToken body
+                                elif body.Length > 98 then Some body.[2 .. body.Length - 97]
+                                else None
+                            if tokenMatches tok expected then
+                                if h2e then Some (body.[2..33], body.[34..97])
+                                else Some (body.[body.Length - 96 .. body.Length - 65], body.[body.Length - 64 .. body.Length - 1])
+                            else
+                                ap.SendAuth(sta, 3, 1, 76, challengeBody h2e expected)
+                                None
+                    match commitFields with
+                    | None -> ()
+                    | Some (peerScalar, peerElement) ->
+                        let pwB = Text.Encoding.UTF8.GetBytes(pw: string)
+                        let pwe =
+                            if h2e then
+                                let key = ap.Spec.Ssid + "\u0000" + pw
+                                let ptv =
+                                    match ptCache.TryGetValue key with
+                                    | true, v -> v
+                                    | _ -> let v = SaeCore.pt (Text.Encoding.UTF8.GetBytes ap.Spec.Ssid) pwB [||] in ptCache.[key] <- v; v
+                                SaeCore.pweH2E ptv ap.Bssid sta.Mac
+                            else SaeCore.pweHnP pwB ap.Bssid sta.Mac
+                        // the elements of the peer commit start after group; H2E may carry
+                        // a rejected-groups / token element after the element
+                        let inst = SaeInstance(pwe, h2e)
+                        if inst.PeerCommit(peerScalar, peerElement) then
+                            sta.Sae <- box inst
+                            sta.State <- 1
+                            ap.SendAuth(sta, 3, 1, (if h2e then 126 else 0), inst.CommitBody)
+                        else ap.SendAuth(sta, 3, 1, 1, [||])
             | 2 ->
                 match sta.Sae with
                 | :? SaeInstance as inst when body.Length >= 34 ->

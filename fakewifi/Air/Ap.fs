@@ -26,7 +26,9 @@ type ApSpec =
       /// 0 = PMF off, 1 = capable, 2 = required (WPA3 forces 2)
       Pmf: int
       /// SAE password element method: 0 hunting-and-pecking only, 1 H2E only, 2 both
-      SaePwe: int }
+      SaePwe: int
+      /// Require SAE anti-clogging token challenge (status 76) before accepting commit
+      SaeAntiClog: bool }
 
 type IUplink =
     /// Hand an Ethernet frame to the wired side; false = dropped.

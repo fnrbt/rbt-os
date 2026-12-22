@@ -91,7 +91,13 @@ trap cleanup EXIT
 WIFI_CTL_WAIT_FOR_VM=1 python3 -I "$ROOT/fakewifi/Mt7922/harness/mt7922_ctl.py" \
     "$W/os/serial.raw" "$mon" "wifi_mt7922" "$W/ctl.log" & ctl=$!
 
+expect_latch=0
+if (( fault_count >= 2 )); then
+    expect_latch=1
+fi
+
 MT7922_ALLOW_ERRORS=1 \
+WIFI_EXPECT_LATCH="$expect_latch" \
 MT7922_MODEL_ARGS="--verbose ${MT7922_MODEL_ARGS:-}" \
 WIFI_ENV_SPEC="$env_spec" \
 WIFI_SECURITY=wpa2 \
