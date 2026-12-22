@@ -1609,7 +1609,296 @@ type HvVsockSpec =
     { GuestCid: uint64
       ListenPorts: uint32[]
       CompartmentId: string
-      Marking: HvVsock.Rwl1Marking }
+      Marking: HvVsock.Rwl1Marking
+      CoKernelBridge: KPtr }
+
+// ============================================================================
+// Heap-isolated Co-Kernel Port 5002 RPC Bridge (two kernel rings + KPtr
+// bounce pages; zero shared GC heap pointers, zero module-level ref mutables).
+// ============================================================================
+
+let private ckBridgeMagic = 0x52434B42 // "RCKB"
+let private ckBridgeReqTag = 0x52430000
+let private ckBridgeRespTag = 0x52440000
+let private ckBridgeReqPages = 2       // 8 KiB request bounce region
+let private ckBridgeRespPages = 72     // 288 KiB reply bounce region (> 256 KiB stdout + JSON)
+let private ckBridgeReqCap = ckBridgeReqPages * 4096
+let private ckBridgeRespCap = ckBridgeRespPages * 4096
+
+// Control page (1 page = 4 KiB) field offsets:
+let private CKB_MAGIC = 0<bytes>       // int32 = ckBridgeMagic
+let private CKB_CONNECTED = 4<bytes>   // int32: 1 when guest port-5002 stream is Connected
+let private CKB_CLOSED = 8<bytes>      // int32: 1 when shutting down / destroyed
+let private CKB_NEXT_SEQ = 12<bytes>   // int32: monotonic request sequence (1..0x0FFF)
+let private CKB_REQ_RING = 16<bytes>   // int32: kernel ring handle (caller -> hvVsockProc)
+let private CKB_RESP_RING = 20<bytes>  // int32: kernel ring handle (hvVsockProc -> caller)
+let private CKB_REQ_SEQ = 24<bytes>    // int32: active request sequence
+let private CKB_REQ_TYPE = 28<bytes>   // int32: RCT1 msg_type (RCT1_COKERNEL_REQUEST)
+let private CKB_REQ_LEN = 32<bytes>    // int32: byte length in ReqBounce
+let private CKB_RESP_SEQ = 36<bytes>   // int32: reply sequence
+let private CKB_RESP_TYPE = 40<bytes>  // int32: RCT1_RESP_OK / RCT1_RESP_ERR
+let private CKB_RESP_LEN = 44<bytes>   // int32: byte length in RespBounce
+let private CKB_IN_FLIGHT = 48<bytes>  // int32: 1 while a request awaits reply
+let private CKB_STATUS = 52<bytes>     // int32: 0=idle, 1=queued, 2=forwarded, 3=replied, -1=err
+let private CKB_GUEST_SID = 56<bytes>  // int32: active guest stream ID or -1
+let private CKB_LOCK = 64<bytes>       // int64: spinlock word
+let private CKB_REQ_PA = 72<bytes>     // int64: physical address of ReqBounce
+let private CKB_RESP_PA = 80<bytes>    // int64: physical address of RespBounce
+
+// Module-level scalar ONLY (physical address of kernel control page; zero GC pointer).
+let mutable private ckBridgeActiveCtlPa = 0L
+
+let private ckBridgeLock (ctl: KPtr) =
+    while kXchg64 ctl CKB_LOCK 1L <> 0L do ()
+
+let private ckBridgeUnlock (ctl: KPtr) =
+    kXchg64 ctl CKB_LOCK 0L |> ignore
+
+let private ckBridgeCopyFromBytes (dst: KPtr) (src: byte[]) (len: int) =
+    let mutable i = 0
+    while i < len do
+        kWr8 dst (i * 1<bytes>) (int src.[i])
+        i <- i + 1
+
+let private ckBridgeCopyToBytes (src: KPtr) (len: int) : byte[] =
+    let out = Array.zeroCreate<byte> len
+    let mutable i = 0
+    while i < len do
+        out.[i] <- byte (kRd8 src (i * 1<bytes>))
+        i <- i + 1
+    out
+
+let private ckBridgeBytesToSafeAscii (buf: byte[]) : string =
+    let n = buf.Length
+    if n = 0 then ""
+    else
+        let chars = Array.zeroCreate<char> n
+        let mutable i = 0
+        while i < n do
+            let b = int buf.[i] &&& 0xFF
+            chars.[i] <-
+                if b >= 0x20 && b < 0x7F then char b
+                elif b = 9 || b = 10 || b = 13 then char b
+                else '?'
+            i <- i + 1
+        System.String(chars)
+
+let hvCoKernelBridgeCreate () : KPtr =
+    let ctl = pageAllocK ()
+    let reqB = pageAllocContiguousK ckBridgeReqPages
+    let respB = pageAllocContiguousK ckBridgeRespPages
+    let reqRing = ringCreate 4
+    let respRing = ringCreate 4
+    if kIsNull ctl || kIsNull reqB || kIsNull respB || reqRing = 0 || respRing = 0 then
+        if reqRing <> 0 then ringFree reqRing
+        if respRing <> 0 then ringFree respRing
+        if not (kIsNull respB) then pageFreeContiguousK respB (ckBridgeRespPages * 1<pages>)
+        if not (kIsNull reqB) then pageFreeContiguousK reqB (ckBridgeReqPages * 1<pages>)
+        if not (kIsNull ctl) then pageFreeK ctl
+        kptrNull
+    else
+        kZero ctl 4096<bytes>
+        kWr32 ctl CKB_MAGIC ckBridgeMagic
+        kWr32 ctl CKB_CONNECTED 0
+        kWr32 ctl CKB_CLOSED 0
+        kWr32 ctl CKB_NEXT_SEQ 1
+        kWr32 ctl CKB_REQ_RING reqRing
+        kWr32 ctl CKB_RESP_RING respRing
+        kWr32 ctl CKB_IN_FLIGHT 0
+        kWr32 ctl CKB_STATUS 0
+        kWr32 ctl CKB_GUEST_SID (-1)
+        kWr64 ctl CKB_LOCK 0L
+        kWr64 ctl CKB_REQ_PA (int64 (paddrOfKva reqB))
+        kWr64 ctl CKB_RESP_PA (int64 (paddrOfKva respB))
+        cpuMfence ()
+        ctl
+
+let hvCoKernelBridgePublish (ctl: KPtr) : unit =
+    if not (kIsNull ctl) && kRd32 ctl CKB_MAGIC = ckBridgeMagic then
+        ckBridgeActiveCtlPa <- int64 (paddrOfKva ctl)
+
+let hvCoKernelBridgeUnpublish (ctl: KPtr) : unit =
+    if not (kIsNull ctl) then
+        let pa = int64 (paddrOfKva ctl)
+        if ckBridgeActiveCtlPa = pa then
+            ckBridgeActiveCtlPa <- 0L
+
+let hvCoKernelBridgeGetActive () : KPtr =
+    let pa = ckBridgeActiveCtlPa
+    if pa = 0L then kptrNull
+    else
+        let ctl = kvaOfPaddr (paddrOf pa)
+        if kIsNull ctl || kRd32 ctl CKB_MAGIC <> ckBridgeMagic || kRd32 ctl CKB_CLOSED <> 0 then kptrNull
+        else ctl
+
+let hvCoKernelBridgeDestroy (ctl: KPtr) : unit =
+    if not (kIsNull ctl) then
+        hvCoKernelBridgeUnpublish ctl
+        ckBridgeLock ctl
+        let valid = kRd32 ctl CKB_MAGIC = ckBridgeMagic
+        let reqRing = if valid then kRd32 ctl CKB_REQ_RING else 0
+        let respRing = if valid then kRd32 ctl CKB_RESP_RING else 0
+        let reqPa = if valid then kRd64 ctl CKB_REQ_PA else 0L
+        let respPa = if valid then kRd64 ctl CKB_RESP_PA else 0L
+        kWr32 ctl CKB_CLOSED 1
+        kWr32 ctl CKB_CONNECTED 0
+        kWr32 ctl CKB_MAGIC 0
+        cpuMfence ()
+        ckBridgeUnlock ctl
+        if respRing <> 0 then ringTryWriteWake respRing ckBridgeRespTag |> ignore
+        if reqRing <> 0 then ringFree reqRing
+        if respRing <> 0 then ringFree respRing
+        if respPa <> 0L then pageFreeContiguousK (kvaOfPaddr (paddrOf respPa)) (ckBridgeRespPages * 1<pages>)
+        if reqPa <> 0L then pageFreeContiguousK (kvaOfPaddr (paddrOf reqPa)) (ckBridgeReqPages * 1<pages>)
+        pageFreeK ctl
+
+let hvCoKernelBridgeReqRing (ctl: KPtr) : int =
+    if kIsNull ctl || kRd32 ctl CKB_MAGIC <> ckBridgeMagic then 0
+    else kRd32 ctl CKB_REQ_RING
+
+let hvCoKernelBridgeConnected (ctl: KPtr) : bool =
+    not (kIsNull ctl)
+    && kRd32 ctl CKB_MAGIC = ckBridgeMagic
+    && kRd32 ctl CKB_CLOSED = 0
+    && kRd32 ctl CKB_CONNECTED <> 0
+
+let private hvCoKernelBridgeSetConnected (ctl: KPtr) (streamId: int) (connected: int) : unit =
+    if not (kIsNull ctl) then
+        ckBridgeLock ctl
+        if kRd32 ctl CKB_MAGIC = ckBridgeMagic && kRd32 ctl CKB_CLOSED = 0 then
+            kWr32 ctl CKB_GUEST_SID streamId
+            kWr32 ctl CKB_CONNECTED connected
+            cpuMfence ()
+        ckBridgeUnlock ctl
+
+let private hvCoKernelBridgeComplete (ctl: KPtr) (seq: int) (msgType: uint16) (payload: byte[]) : unit =
+    if not (kIsNull ctl) && seq > 0 then
+        let mutable respRing = 0
+        ckBridgeLock ctl
+        if kRd32 ctl CKB_MAGIC = ckBridgeMagic && kRd32 ctl CKB_CLOSED = 0 &&
+           kRd32 ctl CKB_IN_FLIGHT <> 0 && kRd32 ctl CKB_REQ_SEQ = seq then
+            let respPa = kRd64 ctl CKB_RESP_PA
+            if respPa <> 0L then
+                let respB = kvaOfPaddr (paddrOf respPa)
+                if payload.Length <= ckBridgeRespCap then
+                    ckBridgeCopyFromBytes respB payload payload.Length
+                    kWr32 ctl CKB_RESP_TYPE (int msgType)
+                    kWr32 ctl CKB_RESP_LEN payload.Length
+                else
+                    let errBytes = HvVsock.asciiToBytes "{\"ok\":false,\"error\":\"response_too_large\"}"
+                    ckBridgeCopyFromBytes respB errBytes errBytes.Length
+                    kWr32 ctl CKB_RESP_TYPE (int HvVsock.RCT1_RESP_ERR)
+                    kWr32 ctl CKB_RESP_LEN errBytes.Length
+                kWr32 ctl CKB_RESP_SEQ seq
+                kWr32 ctl CKB_STATUS 3
+                cpuMfence ()
+                respRing <- kRd32 ctl CKB_RESP_RING
+        ckBridgeUnlock ctl
+        if respRing <> 0 then
+            ringTryWriteWake respRing (ckBridgeRespTag ||| (seq &&& 0x0FFF)) |> ignore
+
+let hvCoKernelBridgeSubmit (ctl: KPtr) (msgType: uint16) (payload: byte[]) : int =
+    if kIsNull ctl || kRd32 ctl CKB_MAGIC <> ckBridgeMagic then -1
+    elif msgType <> HvVsock.RCT1_COKERNEL_REQUEST || payload.Length = 0 || payload.Length > ckBridgeReqCap then -4
+    else
+        let mutable rc = -1
+        let mutable reqRing = 0
+        ckBridgeLock ctl
+        if kRd32 ctl CKB_MAGIC <> ckBridgeMagic || kRd32 ctl CKB_CLOSED <> 0 then
+            rc <- -1
+        elif kRd32 ctl CKB_CONNECTED = 0 then
+            rc <- -2
+        elif kRd32 ctl CKB_IN_FLIGHT <> 0 then
+            rc <- -3
+        else
+            let rawSeq = kRd32 ctl CKB_NEXT_SEQ
+            let seq = if rawSeq <= 0 || rawSeq > 0x0FFF then 1 else rawSeq
+            let nextSeq = if seq >= 0x0FFF then 1 else seq + 1
+            let reqPa = kRd64 ctl CKB_REQ_PA
+            let respRing = kRd32 ctl CKB_RESP_RING
+            reqRing <- kRd32 ctl CKB_REQ_RING
+            if reqPa = 0L || reqRing = 0 || respRing = 0 then
+                rc <- -1
+            else
+                while ringTryRead respRing > 0 do ()
+                let reqB = kvaOfPaddr (paddrOf reqPa)
+                ckBridgeCopyFromBytes reqB payload payload.Length
+                kWr32 ctl CKB_NEXT_SEQ nextSeq
+                kWr32 ctl CKB_REQ_SEQ seq
+                kWr32 ctl CKB_REQ_TYPE (int msgType)
+                kWr32 ctl CKB_REQ_LEN payload.Length
+                kWr32 ctl CKB_RESP_SEQ 0
+                kWr32 ctl CKB_RESP_TYPE 0
+                kWr32 ctl CKB_RESP_LEN 0
+                kWr32 ctl CKB_IN_FLIGHT 1
+                kWr32 ctl CKB_STATUS 1
+                cpuMfence ()
+                rc <- seq
+        ckBridgeUnlock ctl
+        if rc > 0 then
+            if ringTryWriteWake reqRing (ckBridgeReqTag ||| (rc &&& 0x0FFF)) <> 1 then
+                ckBridgeLock ctl
+                if kRd32 ctl CKB_MAGIC = ckBridgeMagic && kRd32 ctl CKB_REQ_SEQ = rc then
+                    kWr32 ctl CKB_IN_FLIGHT 0
+                    kWr32 ctl CKB_STATUS (-1)
+                ckBridgeUnlock ctl
+                -5
+            else rc
+        else rc
+
+let hvCoKernelBridgeTryTakeReply (ctl: KPtr) (seq: int) : (bool * byte[]) option =
+    if kIsNull ctl || seq <= 0 then None
+    else
+        let mutable out : (bool * byte[]) option = None
+        ckBridgeLock ctl
+        if kRd32 ctl CKB_MAGIC <> ckBridgeMagic || kRd32 ctl CKB_CLOSED <> 0 then
+            kWr32 ctl CKB_IN_FLIGHT 0
+            out <- Some (false, HvVsock.asciiToBytes "{\"ok\":false,\"error\":\"bridge_closed\"}")
+        elif kRd32 ctl CKB_STATUS = 3 && kRd32 ctl CKB_RESP_SEQ = seq then
+            let rlen = kRd32 ctl CKB_RESP_LEN
+            let rtype = uint16 (kRd32 ctl CKB_RESP_TYPE)
+            let respPa = kRd64 ctl CKB_RESP_PA
+            let bytes =
+                if respPa <> 0L && rlen >= 0 && rlen <= ckBridgeRespCap then
+                    ckBridgeCopyToBytes (kvaOfPaddr (paddrOf respPa)) rlen
+                else Array.zeroCreate<byte> 0
+            kWr32 ctl CKB_IN_FLIGHT 0
+            kWr32 ctl CKB_STATUS 0
+            kWr32 ctl CKB_RESP_SEQ 0
+            kWr32 ctl CKB_RESP_LEN 0
+            out <- Some ((rtype = HvVsock.RCT1_RESP_OK), bytes)
+        ckBridgeUnlock ctl
+        out
+
+let hvCoKernelBridgeTransact (ctl: KPtr) (jsonPayload: string) (timeoutMs: int64) : Result<string, string> =
+    let payload = HvVsock.asciiToBytes jsonPayload
+    let seq = hvCoKernelBridgeSubmit ctl HvVsock.RCT1_COKERNEL_REQUEST payload
+    if seq = -2 then Error "{\"ok\":false,\"error\":\"guest_agent_disconnected\"}"
+    elif seq = -3 then Error "{\"ok\":false,\"error\":\"bridge_busy\"}"
+    elif seq = -4 then Error "{\"ok\":false,\"error\":\"invalid_request\"}"
+    elif seq <= 0 then Error "{\"ok\":false,\"error\":\"bridge_unavailable\"}"
+    else
+        let respRing = kRd32 ctl CKB_RESP_RING
+        let deadline = deadlineInMs (timeoutMs * 1L<ms>)
+        let mutable doneResult : Result<string, string> option = None
+        while Option.isNone doneResult do
+            match hvCoKernelBridgeTryTakeReply ctl seq with
+            | Some (ok, bytes) ->
+                let text = ckBridgeBytesToSafeAscii bytes
+                doneResult <- Some (if ok then Ok text else Error text)
+            | None ->
+                if deadlinePassed deadline then
+                    ckBridgeLock ctl
+                    if kRd32 ctl CKB_MAGIC = ckBridgeMagic && kRd32 ctl CKB_REQ_SEQ = seq then
+                        kWr32 ctl CKB_IN_FLIGHT 0
+                        kWr32 ctl CKB_STATUS 0
+                    ckBridgeUnlock ctl
+                    doneResult <- Some (Error "{\"ok\":false,\"error\":\"timeout\"}")
+                else
+                    syncUntil (Recv respRing) deadline |> ignore
+        match doneResult with
+        | Some r -> r
+        | None -> Error "{\"ok\":false,\"error\":\"timeout\"}"
 
 type HvFsSpec =
     { Tag: string
@@ -1631,10 +1920,14 @@ type private HvVsockService =
       Portal: LinuxCompartments.PortalSession
       CoKernelDec: HvVsock.Rct1Decoder
       CoKernel: LinuxCompartments.CoKernelSession
+      Bridge: KPtr
       OutBufs: HvVsockStreamOut[]
       mutable LastRwl1Stream: int
       mutable LastPortalStream: int
-      mutable LastCoKernelStream: int }
+      mutable LastCoKernelStream: int
+      mutable CoKernelStream: int
+      mutable BridgeInFlightSeq: int
+      mutable BridgeInFlightStream: int }
 
 let private hvVsockQueueReply (svc: HvVsockService) (streamId: int) (data: byte[]) : unit =
     let st = svc.OutBufs.[streamId]
@@ -1696,14 +1989,26 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
               Rwl1 = rwl1
               PortalDec = HvVsock.createRct1Decoder 65536
               Portal = LinuxCompartments.createPortalSession (LinuxCompartments.createPortalVfsFromScope grant)
-              CoKernelDec = HvVsock.createRct1Decoder 65536
+              CoKernelDec = HvVsock.createRct1Decoder 327680
               CoKernel = LinuxCompartments.createCoKernelSession store compId
+              Bridge = spec.CoKernelBridge
               OutBufs = outBufs
               LastRwl1Stream = -1
               LastPortalStream = -1
-              LastCoKernelStream = -1 }
+              LastCoKernelStream = -1
+              CoKernelStream = -1
+              BridgeInFlightSeq = 0
+              BridgeInFlightStream = -1 }
+
+let private hvVsockFailBridgeInFlight (svc: HvVsockService) (reasonJson: string) : unit =
+    if svc.BridgeInFlightSeq > 0 then
+        hvCoKernelBridgeComplete svc.Bridge svc.BridgeInFlightSeq HvVsock.RCT1_RESP_ERR (HvVsock.asciiToBytes reasonJson)
+        svc.BridgeInFlightSeq <- 0
+        svc.BridgeInFlightStream <- -1
 
 let private hvVsockResetService (svc: HvVsockService) : unit =
+    hvVsockFailBridgeInFlight svc "{\"ok\":false,\"error\":\"guest_agent_disconnected\"}"
+    hvCoKernelBridgeSetConnected svc.Bridge (-1) 0
     HvVsock.resetRwl1Session svc.Rwl1
     HvVsock.resetRct1Decoder svc.PortalDec
     HvVsock.resetRct1Decoder svc.CoKernelDec
@@ -1714,6 +2019,7 @@ let private hvVsockResetService (svc: HvVsockService) : unit =
     svc.LastRwl1Stream <- -1
     svc.LastPortalStream <- -1
     svc.LastCoKernelStream <- -1
+    svc.CoKernelStream <- -1
 
 let private hvVsockApplyListenPorts (mux: HvVsock.VsockMux) (ports: uint32[]) =
     for i = 0 to ports.Length - 1 do
@@ -1736,6 +2042,63 @@ let private hvVsockDrainTx (txq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (s
     bqNoNotify txq 0
     used
 
+let private hvVsockRefreshCoKernelStream (mux: HvVsock.VsockMux) (svc: HvVsockService) : unit =
+    if svc.CoKernelStream >= 0 &&
+       (HvVsock.streamState mux svc.CoKernelStream <> HvVsock.Connected ||
+        HvVsock.streamHostPort mux svc.CoKernelStream <> HvVsock.VSOCK_PORT_COKERNEL) then
+        svc.CoKernelStream <- -1
+    if svc.CoKernelStream < 0 then
+        let mutable sid = 0
+        while sid < HvVsock.maxStreams && svc.CoKernelStream < 0 do
+            if HvVsock.streamState mux sid = HvVsock.Connected &&
+               HvVsock.streamHostPort mux sid = HvVsock.VSOCK_PORT_COKERNEL then
+                svc.CoKernelStream <- sid
+            sid <- sid + 1
+    hvCoKernelBridgeSetConnected svc.Bridge svc.CoKernelStream (if svc.CoKernelStream >= 0 then 1 else 0)
+
+let private hvVsockPumpBridge (mux: HvVsock.VsockMux) (svc: HvVsockService) : unit =
+    let ctl = svc.Bridge
+    if not (kIsNull ctl) then
+        hvVsockRefreshCoKernelStream mux svc
+        let mutable seq = 0
+        let mutable msgType = 0us
+        let mutable reqBytes : byte[] = Array.zeroCreate<byte> 0
+        let mutable haveReq = false
+        ckBridgeLock ctl
+        if kRd32 ctl CKB_MAGIC = ckBridgeMagic && kRd32 ctl CKB_CLOSED = 0 &&
+           kRd32 ctl CKB_IN_FLIGHT <> 0 && kRd32 ctl CKB_STATUS = 1 then
+            let rlen = kRd32 ctl CKB_REQ_LEN
+            let reqPa = kRd64 ctl CKB_REQ_PA
+            if reqPa <> 0L && rlen > 0 && rlen <= ckBridgeReqCap then
+                seq <- kRd32 ctl CKB_REQ_SEQ
+                msgType <- uint16 (kRd32 ctl CKB_REQ_TYPE)
+                reqBytes <- ckBridgeCopyToBytes (kvaOfPaddr (paddrOf reqPa)) rlen
+                kWr32 ctl CKB_STATUS 2
+                cpuMfence ()
+                haveReq <- true
+        ckBridgeUnlock ctl
+        if haveReq then
+            let sid = svc.CoKernelStream
+            if sid < 0 || HvVsock.streamState mux sid <> HvVsock.Connected then
+                hvCoKernelBridgeComplete ctl seq HvVsock.RCT1_RESP_ERR
+                    (HvVsock.asciiToBytes "{\"ok\":false,\"error\":\"guest_agent_disconnected\"}")
+            else
+                match HvVsock.rct1Encode msgType reqBytes with
+                | None ->
+                    hvCoKernelBridgeComplete ctl seq HvVsock.RCT1_RESP_ERR
+                        (HvVsock.asciiToBytes "{\"ok\":false,\"error\":\"encode_failed\"}")
+                | Some frame ->
+                    svc.BridgeInFlightSeq <- seq
+                    svc.BridgeInFlightStream <- sid
+                    hvVsockQueueReply svc sid frame
+                    hvVsockFlushStreamOut mux svc sid
+                    putcLineAcquire ()
+                    putS "[HV-VSOCK] cokernel bridge fwd seq="; putd seq
+                    putS " sid="; putd sid
+                    putS " bytes="; putd frame.Length
+                    nl ()
+                    putcLineRelease ()
+
 let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (rxBuf: byte[]) : unit =
     for sid = 0 to HvVsock.maxStreams - 1 do
         match HvVsock.streamState mux sid with
@@ -1754,8 +2117,13 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
             if svc.LastCoKernelStream = sid then
                 HvVsock.resetRct1Decoder svc.CoKernelDec
                 svc.LastCoKernelStream <- -1
+            if svc.BridgeInFlightStream = sid && svc.BridgeInFlightSeq > 0 then
+                hvVsockFailBridgeInFlight svc "{\"ok\":false,\"error\":\"guest_agent_disconnected\"}"
         | _ ->
             let port = HvVsock.streamHostPort mux sid
+            if port = HvVsock.VSOCK_PORT_COKERNEL && HvVsock.streamState mux sid = HvVsock.Connected then
+                if svc.CoKernelStream < 0 || HvVsock.streamState mux svc.CoKernelStream <> HvVsock.Connected then
+                    svc.CoKernelStream <- sid
             hvVsockFlushStreamOut mux svc sid
             let mutable draining = true
             while draining do
@@ -1830,32 +2198,54 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                     | Ok frames ->
                         for k = 0 to frames.Length - 1 do
                             let fr = frames.[k]
-                            let replyOpt =
-                                match HvVsock.rct1ParseFlatStringJson fr.Payload false with
-                                | Error err -> HvVsock.rct1EncodeErr err
-                                | Ok kv ->
-                                    let (ok, text) = LinuxCompartments.handleCoKernelRequest svc.CoKernel fr.MsgType kv
+                            if fr.MsgType = HvVsock.RCT1_RESP_OK || fr.MsgType = HvVsock.RCT1_RESP_ERR then
+                                if svc.BridgeInFlightSeq > 0 && svc.BridgeInFlightStream = sid then
+                                    let seq = svc.BridgeInFlightSeq
+                                    let isOk = fr.MsgType = HvVsock.RCT1_RESP_OK
+                                    hvCoKernelBridgeComplete svc.Bridge seq fr.MsgType fr.Payload
+                                    svc.BridgeInFlightSeq <- 0
+                                    svc.BridgeInFlightStream <- -1
                                     putcLineAcquire ()
-                                    putS "[HV-VSOCK] cokernel verb="; putS svc.CoKernel.LastVerb
-                                    putS " ok="; putd (if ok then 1 else 0)
-                                    putS " hb="; putd svc.CoKernel.Heartbeats
+                                    putS "[HV-VSOCK] cokernel bridge reply seq="; putd seq
+                                    putS " ok="; putd (if isOk then 1 else 0)
+                                    putS " bytes="; putd fr.Payload.Length
                                     nl ()
                                     putcLineRelease ()
-                                    if ok then HvVsock.rct1EncodeOk text
-                                    else HvVsock.rct1EncodeErr text
-                            match replyOpt with
+                            elif fr.MsgType = HvVsock.RCT1_COKERNEL_REQUEST then
+                                let replyOpt =
+                                    match HvVsock.rct1ParseFlatStringJson fr.Payload false with
+                                    | Error err -> HvVsock.rct1EncodeErr err
+                                    | Ok kv ->
+                                        let (ok, text) = LinuxCompartments.handleCoKernelRequest svc.CoKernel fr.MsgType kv
+                                        putcLineAcquire ()
+                                        putS "[HV-VSOCK] cokernel verb="; putS svc.CoKernel.LastVerb
+                                        putS " ok="; putd (if ok then 1 else 0)
+                                        putS " hb="; putd svc.CoKernel.Heartbeats
+                                        nl ()
+                                        putcLineRelease ()
+                                        if ok then HvVsock.rct1EncodeOk text
+                                        else HvVsock.rct1EncodeErr text
+                                match replyOpt with
+                                | Some reply -> hvVsockQueueReply svc sid reply
+                                | None -> ()
+                            else
+                                match HvVsock.rct1EncodeErr "unexpected_msg_type" with
+                                | Some reply -> hvVsockQueueReply svc sid reply
+                                | None -> ()
+                    | Error err ->
+                        if svc.BridgeInFlightStream = sid && svc.BridgeInFlightSeq > 0 then
+                            hvVsockFailBridgeInFlight svc ("{\"ok\":false,\"error\":\"" + HvVsock.rct1JsonEscape err + "\"}")
+                        else
+                            match HvVsock.rct1EncodeErr err with
                             | Some reply -> hvVsockQueueReply svc sid reply
                             | None -> ()
-                    | Error err ->
-                        match HvVsock.rct1EncodeErr err with
-                        | Some reply -> hvVsockQueueReply svc sid reply
-                        | None -> ()
                         hvVsockFlushStreamOut mux svc sid
                         HvVsock.hostReset mux sid |> ignore
                         HvVsock.resetRct1Decoder svc.CoKernelDec
                         svc.LastCoKernelStream <- -1
                         draining <- false
             hvVsockFlushStreamOut mux svc sid
+    hvVsockRefreshCoKernelStream mux svc
 
 let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (scratch: byte[]) =
     HvVsock.pollCreditUpdate mux |> ignore
@@ -1902,7 +2292,9 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                 hvVsockApplyListenPorts mux spec.ListenPorts
                 let scratch = Array.zeroCreate<byte> (HvVsock.hdrSize + HvVsock.maxPayloadBytes)
                 let svcBuf = Array.zeroCreate<byte> 16384
-                let command = Recv ring
+                let bridgeReqRing = hvCoKernelBridgeReqRing spec.CoKernelBridge
+                let cmdOnly = Recv ring
+                let command = if bridgeReqRing <> 0 then Choose (cmdOnly, Recv bridgeReqRing) else cmdOnly
                 let work = Choose (command, Always 0)
                 let mutable rxPending = false
                 let mutable txPending = false
@@ -1911,7 +2303,8 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                 vioBackendSend vmmRing slot VIO_CODE_READY
                 while running do
                     let busy = paused = 0 && (txPending || (rxPending && HvVsock.txQueueCount mux > 0))
-                    let x = syncUntil (if busy then work else command) deadlineNever
+                    let waitEvt = if paused <> 0 then cmdOnly elif busy then work else command
+                    let x = syncUntil waitEvt deadlineNever
                     let m = hvRingUnpack x
                     if m <> 0 then
                         let q = msgReadI64 m 0
@@ -1924,6 +2317,16 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                         elif q = 2 then
                             bqSetup evq m
                         msgRelease m
+                    elif x >= 0 && (x &&& 0xFFFF0000) = ckBridgeReqTag then
+                        if paused = 0 then
+                            hvVsockPumpBridge mux svc
+                            let mutable used = 0
+                            if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
+                                if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
+                                rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
+                            else
+                                rxPending <- HvVsock.txQueueCount mux > 0
+                            if used <> 0 then vioBackendQueuesUsed vmmRing slot used
                     elif vioIsPauseControl x then
                         paused <- vioBackendPause vmmRing slot paused x
                     elif x &&& 0xF000 = VIO_CODE_RESET then
@@ -1958,6 +2361,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                             if hvVsockDrainTx txq bounce mux scratch then used <- used ||| 2
                             txPending <- bqHasWork txq = 1
                         hvVsockPumpServices mux svc svcBuf
+                        hvVsockPumpBridge mux svc
                         if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
                             if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
                             rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0

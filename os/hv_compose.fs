@@ -48,14 +48,15 @@ let private settle ready =
     if stable < 10 then putS "[HV] stop: allocator did not settle after boot\n"
     stable >= 10
 
-let private defaultLinuxVsockSpec () : HvVsockSpec =
+let private defaultLinuxVsockSpec (bridge: KPtr) : HvVsockSpec =
     { GuestCid = 3UL
       ListenPorts = [| HvVsock.VSOCK_PORT_WAYLAND; HvVsock.VSOCK_PORT_PORTAL; HvVsock.VSOCK_PORT_COKERNEL |]
       CompartmentId = LinuxCompartments.CoKernelId
       Marking =
         { Label = "CO-KERNEL"
           AccentRgb = LinuxCompartments.DefaultCoKernelAccent
-          ForceSsd = true } }
+          ForceSsd = true }
+      CoKernelBridge = bridge }
 
 let private defaultLinuxFsSpec () : HvFsSpec =
     { Tag = HvFs.defaultNixTag
@@ -66,7 +67,11 @@ let private singleProc (boot: HvBootInput, cpus, disk, record, devices: Devices[
     if hvTakeBootMedia boot.Media then
         let display = if hvHwVendor () <> HV_NONE then hvFbOpen devices.[0].Graphics boot.FbMode else None
         let attachLinuxSlots = boot.Mode = 2 && not boot.PciProfile && not boot.PauseTest && not boot.EduProbe && not boot.Viommu
-        let vsock = if attachLinuxSlots then Some (defaultLinuxVsockSpec ()) else None
+        let ckBridge = if attachLinuxSlots then hvCoKernelBridgeCreate () else kptrNull
+        if attachLinuxSlots && not (kIsNull ckBridge) then
+            hvCoKernelBridgePublish ckBridge
+            putS "[HV] cokernel bridge published (port 5002)\n"
+        let vsock = if attachLinuxSlots then Some (defaultLinuxVsockSpec ckBridge) else None
         let fs = if attachLinuxSlots then Some (defaultLinuxFsSpec ()) else None
         let mutable i = 0
         while i < boot.Repeats do
@@ -74,6 +79,8 @@ let private singleProc (boot: HvBootInput, cpus, disk, record, devices: Devices[
             let agent = Option.map (fun grant -> grant, None) ports.Agent
             if hvVmmProcEx boot cpus disk record ports.Network ports.Graphics display edu sound None agent vsock fs then i <- i + 1
             else i <- boot.Repeats
+        if not (kIsNull ckBridge) then
+            hvCoKernelBridgeDestroy ckBridge
         hvFbClose display
         hvReleaseBootMedia boot.Media
 

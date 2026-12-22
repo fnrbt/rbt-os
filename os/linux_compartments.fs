@@ -2703,6 +2703,197 @@ let handleCoKernelRequest (sess: CoKernelSession) (msgType: uint16) (kv: (string
             else
                 ckErr sess "verb_not_allowed"
 
+// ============================================================================
+// Pure Parsers for Real Guest `flatpak` Tab-Delimited Stdout & JSON Envelope
+// Zero module-level mutables; standalone under HOST_TEST.
+// ============================================================================
+
+let private stripTrailingCr (s: string) : string =
+    if s.Length > 0 && s.[s.Length - 1] = '\r' then s.Substring(0, s.Length - 1)
+    else s
+
+let private sanitizeTabField (s: string) : string =
+    let trimmed = trimSpaces s
+    let n = trimmed.Length
+    if n = 0 then ""
+    else
+        let mutable needsFix = false
+        let mutable i = 0
+        while not needsFix && i < n do
+            let c = int trimmed.[i]
+            if c < 32 || c = 127 then needsFix <- true
+            i <- i + 1
+        if not needsFix then trimmed
+        else
+            let chars = Array.zeroCreate<char> n
+            for j = 0 to n - 1 do
+                let c = int trimmed.[j]
+                chars.[j] <- if c < 32 || c = 127 then ' ' else trimmed.[j]
+            trimSpaces (System.String(chars))
+
+let parseFlatpakSearchOutput (stdout: string) : CatalogEntry[] =
+    if stdout.Length = 0 then [||]
+    else
+        let lines = splitOnChar stdout '\n'
+        let emptyEntry : CatalogEntry =
+            { AppId = ""
+              Name = ""
+              Origin = "Flathub"
+              Category = "Apps"
+              Summary = ""
+              Version = "latest"
+              SizeMb = 0
+              Capabilities = [| "wayland"; "portal" |]
+              DefaultInstalled = false }
+        let buf = Array.create lines.Length emptyEntry
+        let mutable count = 0
+        for i = 0 to lines.Length - 1 do
+            let line = stripTrailingCr lines.[i]
+            if line.Length > 0 then
+                let cols = splitOnChar line '\t'
+                if cols.Length >= 2 then
+                    let appId = trimSpaces cols.[0]
+                    if isValidAppId appId then
+                        let mutable dup = false
+                        let mutable j = 0
+                        while not dup && j < count do
+                            if buf.[j].AppId = appId then dup <- true
+                            j <- j + 1
+                        if not dup then
+                            let nameRaw = sanitizeTabField cols.[1]
+                            let summary =
+                                if cols.Length >= 3 then sanitizeTabField cols.[2]
+                                else ""
+                            let verRaw =
+                                if cols.Length >= 4 then sanitizeTabField cols.[3]
+                                else ""
+                            buf.[count] <-
+                                { AppId = appId
+                                  Name = if nameRaw.Length > 0 then nameRaw else appId
+                                  Origin = "Flathub"
+                                  Category = "Apps"
+                                  Summary = summary
+                                  Version = if verRaw.Length > 0 then verRaw else "latest"
+                                  SizeMb = 0
+                                  Capabilities = [| "wayland"; "portal" |]
+                                  DefaultInstalled = false }
+                            count <- count + 1
+        if count = 0 then [||]
+        elif count = buf.Length then buf
+        else Array.sub buf 0 count
+
+let parseFlatpakListOutput (stdout: string) : FlatpakApp[] =
+    if stdout.Length = 0 then [||]
+    else
+        let lines = splitOnChar stdout '\n'
+        let emptyApp : FlatpakApp =
+            { AppId = ""
+              DisplayName = ""
+              Category = "Apps"
+              Runtime = "flatpak"
+              Profiles = [||] }
+        let buf = Array.create lines.Length emptyApp
+        let mutable count = 0
+        for i = 0 to lines.Length - 1 do
+            let line = stripTrailingCr lines.[i]
+            if line.Length > 0 then
+                let cols = splitOnChar line '\t'
+                if cols.Length >= 1 then
+                    let appId = trimSpaces cols.[0]
+                    if isValidAppId appId then
+                        let mutable dup = false
+                        let mutable j = 0
+                        while not dup && j < count do
+                            if buf.[j].AppId = appId then dup <- true
+                            j <- j + 1
+                        if not dup then
+                            let nameRaw =
+                                if cols.Length >= 2 then sanitizeTabField cols.[1]
+                                else ""
+                            let verRaw =
+                                if cols.Length >= 3 then sanitizeTabField cols.[2]
+                                else ""
+                            buf.[count] <-
+                                { AppId = appId
+                                  DisplayName = if nameRaw.Length > 0 then nameRaw else appId
+                                  Category = "Apps"
+                                  Runtime = if verRaw.Length > 0 then "flatpak/" + verRaw else "flatpak"
+                                  Profiles = [| makeDefaultProfile () |] }
+                            count <- count + 1
+        if count = 0 then [||]
+        elif count = buf.Length then buf
+        else Array.sub buf 0 count
+
+let extractCoKernelJsonOutput (json: string) : LrResult<string> =
+    let key = "\"output\""
+    let kn = key.Length
+    let n = json.Length
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i + kn < n do
+        let mutable eq = true
+        let mutable j = 0
+        while eq && j < kn do
+            if json.[i + j] <> key.[j] then eq <- false
+            j <- j + 1
+        if eq then found <- i + kn
+        i <- i + 1
+    if found < 0 then Err "missing_output"
+    else
+        let mutable p = found
+        while p < n && isAsciiWs json.[p] do p <- p + 1
+        if p >= n || json.[p] <> ':' then Err "malformed_json"
+        else
+            p <- p + 1
+            while p < n && isAsciiWs json.[p] do p <- p + 1
+            if p >= n || json.[p] <> '"' then Err "malformed_json"
+            else
+                p <- p + 1
+                let chars = Array.zeroCreate<char> (n - p)
+                let mutable len = 0
+                let mutable doneOk = false
+                let mutable err = ""
+                while not doneOk && err.Length = 0 && p < n do
+                    let ch = json.[p]
+                    p <- p + 1
+                    if ch = '"' then
+                        doneOk <- true
+                    elif ch = '\\' then
+                        if p >= n then
+                            err <- "truncated_escape"
+                        else
+                            let esc = json.[p]
+                            p <- p + 1
+                            if esc = '"' then chars.[len] <- '"'; len <- len + 1
+                            elif esc = '\\' then chars.[len] <- '\\'; len <- len + 1
+                            elif esc = '/' then chars.[len] <- '/'; len <- len + 1
+                            elif esc = 'n' then chars.[len] <- '\n'; len <- len + 1
+                            elif esc = 'r' then chars.[len] <- '\r'; len <- len + 1
+                            elif esc = 't' then chars.[len] <- '\t'; len <- len + 1
+                            elif esc = 'u' then
+                                if p + 4 > n then
+                                    err <- "truncated_unicode"
+                                else
+                                    let h0 = hexVal (int json.[p])
+                                    let h1 = hexVal (int json.[p + 1])
+                                    let h2 = hexVal (int json.[p + 2])
+                                    let h3 = hexVal (int json.[p + 3])
+                                    if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 then
+                                        err <- "invalid_unicode"
+                                    else
+                                        let code = (h0 <<< 12) ||| (h1 <<< 8) ||| (h2 <<< 4) ||| h3
+                                        chars.[len] <- if code >= 32 && code < 127 then char code else ' '
+                                        len <- len + 1
+                                        p <- p + 4
+                            else
+                                err <- "invalid_escape"
+                    else
+                        chars.[len] <- ch
+                        len <- len + 1
+                if err.Length > 0 then Err err
+                elif not doneOk then Err "unterminated_string"
+                else Ok (if len = 0 then "" else System.String(Array.sub chars 0 len))
+
 #if !HOST_TEST
 // ============================================================================
 // VfsScope.Grant adapter for PortalSession (live kernel / non-HOST_TEST)
