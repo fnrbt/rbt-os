@@ -580,6 +580,555 @@ const char *beam_vm_atom_name(const beam_vm_t *vm, uint32_t atom_id, uint8_t *ou
     return vm->atoms[atom_id - 1U].text;
 }
 
+/* ========================================================================= */
+/* Bounded, iterative OTP term comparator (zero C recursion)                 */
+/* Order: number < atom < ref < fun < port < pid < tuple < map < nil < list  */
+/*        < bitstring                                                        */
+/* ========================================================================= */
+
+#define BEAM_CMP_MAX_DEPTH      BEAM_COPY_MAX_DEPTH
+#define BEAM_CMP_MAX_WORK       48U
+#define BEAM_CMP_MAX_MAP_DEPTH  BEAM_COPY_MAX_DEPTH
+#define BEAM_CMP_MAX_STEPS      65536U
+
+enum {
+    BEAM_RANK_NUMBER = 0,
+    BEAM_RANK_ATOM   = 1,
+    BEAM_RANK_REF    = 2,
+    BEAM_RANK_FUN    = 3,
+    BEAM_RANK_PORT   = 4,
+    BEAM_RANK_PID    = 5,
+    BEAM_RANK_TUPLE  = 6,
+    BEAM_RANK_MAP    = 7,
+    BEAM_RANK_NIL    = 8,
+    BEAM_RANK_LIST   = 9,
+    BEAM_RANK_BIN    = 10
+};
+
+enum {
+    CMP_WORK_PAIR    = 0,
+    CMP_WORK_TUPLE   = 1,
+    CMP_WORK_FUN_ENV = 2
+};
+
+typedef struct cmp_work {
+    uint8_t kind;
+    uint8_t depth;
+    uint8_t ha_id;
+    uint8_t hb_id;
+    uint32_t idx;
+    uint32_t count;
+    uint64_t a;
+    uint64_t b;
+} cmp_work_t;
+
+typedef struct cmp_map_frame {
+    uint32_t oa;
+    uint32_t ob;
+    uint8_t ha_id;
+    uint8_t hb_id;
+    uint8_t cnt;
+    uint8_t phase; /* 0=sort A keys, 1=sort B keys, 2=cmp keys, 3=cmp vals */
+    uint8_t i;
+    uint8_t j;
+    uint8_t depth;
+    uint8_t base_wsp;
+    uint8_t order_a[BEAM_MAP_MAX_PAIRS];
+    uint8_t order_b[BEAM_MAP_MAX_PAIRS];
+} cmp_map_frame_t;
+
+static int term_cmp_rank(const beam_term_t *heap, uint32_t len, beam_term_t t,
+                         int *out_rank) {
+    switch (beam_term_tag(t)) {
+    case BEAM_TT_INT:
+        *out_rank = BEAM_RANK_NUMBER;
+        return BEAM_OK;
+    case BEAM_TT_ATOM:
+        *out_rank = BEAM_RANK_ATOM;
+        return BEAM_OK;
+    case BEAM_TT_REF:
+        *out_rank = BEAM_RANK_REF;
+        return BEAM_OK;
+    case BEAM_TT_PID:
+        *out_rank = BEAM_RANK_PID;
+        return BEAM_OK;
+    case BEAM_TT_NIL:
+        *out_rank = BEAM_RANK_NIL;
+        return BEAM_OK;
+    case BEAM_TT_TUPLE: {
+        uint32_t off = beam_boxed_off(t);
+        if (heap == NULL || off >= len) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        uint64_t hdr = heap[off];
+        if (beam_is_fun_hdr(hdr)) {
+            *out_rank = BEAM_RANK_FUN;
+            return BEAM_OK;
+        }
+        if (beam_is_map_hdr(hdr)) {
+            *out_rank = BEAM_RANK_MAP;
+            return BEAM_OK;
+        }
+        if (beam_is_ms_hdr(hdr)) {
+            return BEAM_ERR_BAD_ARG;
+        }
+        *out_rank = BEAM_RANK_TUPLE;
+        return BEAM_OK;
+    }
+    case BEAM_TT_LIST: {
+        uint32_t off = beam_boxed_off(t);
+        if (heap == NULL || off >= len || len - off < 2U) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        *out_rank = BEAM_RANK_LIST;
+        return BEAM_OK;
+    }
+    case BEAM_TT_BIN: {
+        uint32_t off = beam_boxed_off(t);
+        if (heap == NULL || off >= len) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        *out_rank = BEAM_RANK_BIN;
+        return BEAM_OK;
+    }
+    default:
+        return BEAM_ERR_BAD_ARG;
+    }
+}
+
+static inline int cmp_u64(uint64_t a, uint64_t b) {
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+
+static inline int cmp_i64(int64_t a, int64_t b) {
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+
+static inline int cmp_bytes_lex(const uint8_t *a, uint64_t la,
+                                const uint8_t *b, uint64_t lb) {
+    uint64_t n = (la < lb) ? la : lb;
+    for (uint64_t i = 0U; i < n; i++) {
+        if (a[i] != b[i]) {
+            return (a[i] < b[i]) ? -1 : 1;
+        }
+    }
+    return cmp_u64(la, lb);
+}
+
+int beam_term_cmp(const beam_vm_t *vm,
+                  const beam_term_t *heap_a, uint32_t len_a, beam_term_t a,
+                  const beam_term_t *heap_b, uint32_t len_b, beam_term_t b,
+                  int *out_cmp) {
+    if (vm == NULL || out_cmp == NULL) {
+        return BEAM_ERR_BAD_ARG;
+    }
+    const beam_term_t *heaps[2] = { heap_a, heap_b };
+    uint32_t lens[2] = { len_a, len_b };
+
+    cmp_work_t work_stack[BEAM_CMP_MAX_WORK];
+    cmp_map_frame_t map_stack[BEAM_CMP_MAX_MAP_DEPTH];
+    uint32_t wsp = 0U;
+    uint32_t map_sp = 0U;
+    uint32_t steps = 0U;
+
+    uint64_t cur_a = a;
+    uint64_t cur_b = b;
+    uint8_t cur_ha = 0U;
+    uint8_t cur_hb = 1U;
+    uint8_t cur_depth = 0U;
+
+    for (;;) {
+        if (++steps > BEAM_CMP_MAX_STEPS) {
+            return BEAM_ERR_OVERFLOW;
+        }
+
+        int rank_a = 0, rank_b = 0;
+        int rc = term_cmp_rank(heaps[cur_ha], lens[cur_ha], cur_a, &rank_a);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        rc = term_cmp_rank(heaps[cur_hb], lens[cur_hb], cur_b, &rank_b);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+
+        int decided = 0;
+        int res = 0;
+        if (rank_a != rank_b) {
+            res = (rank_a < rank_b) ? -1 : 1;
+            decided = 1;
+        } else {
+            switch (rank_a) {
+            case BEAM_RANK_NUMBER:
+                res = cmp_i64(beam_get_int(cur_a), beam_get_int(cur_b));
+                decided = 1;
+                break;
+
+            case BEAM_RANK_ATOM: {
+                uint8_t la = 0U, lb = 0U;
+                const char *na = beam_vm_atom_name(vm, beam_get_atom(cur_a), &la);
+                const char *nb = beam_vm_atom_name(vm, beam_get_atom(cur_b), &lb);
+                if (na == NULL || nb == NULL) {
+                    return BEAM_ERR_BAD_ARG;
+                }
+                if (beam_get_atom(cur_a) == beam_get_atom(cur_b)) {
+                    res = 0;
+                } else {
+                    res = cmp_bytes_lex((const uint8_t *)na, (uint64_t)la,
+                                        (const uint8_t *)nb, (uint64_t)lb);
+                }
+                decided = 1;
+                break;
+            }
+
+            case BEAM_RANK_REF:
+                res = cmp_u64(beam_get_ref(cur_a), beam_get_ref(cur_b));
+                decided = 1;
+                break;
+
+            case BEAM_RANK_PID: {
+                uint64_t pa = ((uint64_t)beam_pid_gen(cur_a) << 16) |
+                              (uint64_t)beam_pid_slot(cur_a);
+                uint64_t pb = ((uint64_t)beam_pid_gen(cur_b) << 16) |
+                              (uint64_t)beam_pid_slot(cur_b);
+                res = cmp_u64(pa, pb);
+                decided = 1;
+                break;
+            }
+
+            case BEAM_RANK_NIL:
+                res = 0;
+                decided = 1;
+                break;
+
+            case BEAM_RANK_BIN: {
+                uint32_t oa = beam_boxed_off(cur_a);
+                uint32_t ob = beam_boxed_off(cur_b);
+                uint64_t blen_a = heaps[cur_ha][oa];
+                uint64_t blen_b = heaps[cur_hb][ob];
+                if (blen_a > (uint64_t)(lens[cur_ha] - oa - 1U) * 8ULL ||
+                    blen_b > (uint64_t)(lens[cur_hb] - ob - 1U) * 8ULL) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                res = cmp_bytes_lex((const uint8_t *)(heaps[cur_ha] + oa + 1U), blen_a,
+                                    (const uint8_t *)(heaps[cur_hb] + ob + 1U), blen_b);
+                decided = 1;
+                break;
+            }
+
+            case BEAM_RANK_LIST: {
+                uint32_t oa = beam_boxed_off(cur_a);
+                uint32_t ob = beam_boxed_off(cur_b);
+                if (cur_depth >= BEAM_CMP_MAX_DEPTH || wsp >= BEAM_CMP_MAX_WORK) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                cmp_work_t *w = &work_stack[wsp++];
+                w->kind = CMP_WORK_PAIR;
+                w->depth = cur_depth; /* tail chasing does not consume depth */
+                w->ha_id = cur_ha;
+                w->hb_id = cur_hb;
+                w->idx = 0U;
+                w->count = 0U;
+                w->a = heaps[cur_ha][oa + 1U];
+                w->b = heaps[cur_hb][ob + 1U];
+                cur_a = heaps[cur_ha][oa];
+                cur_b = heaps[cur_hb][ob];
+                cur_depth = (uint8_t)(cur_depth + 1U);
+                continue;
+            }
+
+            case BEAM_RANK_TUPLE: {
+                uint32_t oa = beam_boxed_off(cur_a);
+                uint32_t ob = beam_boxed_off(cur_b);
+                uint64_t ar_a = heaps[cur_ha][oa];
+                uint64_t ar_b = heaps[cur_hb][ob];
+                if (ar_a > (uint64_t)(lens[cur_ha] - oa - 1U) ||
+                    ar_b > (uint64_t)(lens[cur_hb] - ob - 1U)) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                if (ar_a != ar_b) {
+                    res = (ar_a < ar_b) ? -1 : 1;
+                    decided = 1;
+                    break;
+                }
+                if (ar_a == 0ULL) {
+                    res = 0;
+                    decided = 1;
+                    break;
+                }
+                if (cur_depth >= BEAM_CMP_MAX_DEPTH) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                uint8_t next_d = (uint8_t)(cur_depth + 1U);
+                if (ar_a > 1ULL) {
+                    if (wsp >= BEAM_CMP_MAX_WORK) {
+                        return BEAM_ERR_OVERFLOW;
+                    }
+                    cmp_work_t *w = &work_stack[wsp++];
+                    w->kind = CMP_WORK_TUPLE;
+                    w->depth = next_d;
+                    w->ha_id = cur_ha;
+                    w->hb_id = cur_hb;
+                    w->idx = 1U;
+                    w->count = (uint32_t)ar_a;
+                    w->a = oa;
+                    w->b = ob;
+                }
+                cur_a = heaps[cur_ha][oa + 1U];
+                cur_b = heaps[cur_hb][ob + 1U];
+                cur_depth = next_d;
+                continue;
+            }
+
+            case BEAM_RANK_FUN: {
+                uint32_t oa = beam_boxed_off(cur_a);
+                uint32_t ob = beam_boxed_off(cur_b);
+                uint32_t nfree_a = (uint32_t)(heaps[cur_ha][oa] & 0xFFFFFFFFULL);
+                uint32_t nfree_b = (uint32_t)(heaps[cur_hb][ob] & 0xFFFFFFFFULL);
+                if (nfree_a > BEAM_FUN_MAX_FREE || 3U + nfree_a > lens[cur_ha] - oa ||
+                    nfree_b > BEAM_FUN_MAX_FREE || 3U + nfree_b > lens[cur_hb] - ob) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                uint64_t w1_a = heaps[cur_ha][oa + 1U];
+                uint64_t w1_b = heaps[cur_hb][ob + 1U];
+                uint64_t w2_a = heaps[cur_ha][oa + 2U];
+                uint64_t w2_b = heaps[cur_hb][ob + 2U];
+                int c = cmp_u64(w2_a >> 32, w2_b >> 32); /* arity */
+                if (c == 0) {
+                    c = cmp_u64(w1_a >> 32, w1_b >> 32); /* mod_idx */
+                }
+                if (c == 0) {
+                    c = cmp_u64(w1_a & 0xFFFFFFFFULL, w1_b & 0xFFFFFFFFULL); /* fun_idx */
+                }
+                if (c == 0) {
+                    c = cmp_u64(w2_a & 0xFFFFFFFFULL, w2_b & 0xFFFFFFFFULL); /* label */
+                }
+                if (c == 0) {
+                    c = cmp_u64(nfree_a, nfree_b);
+                }
+                if (c != 0) {
+                    res = c;
+                    decided = 1;
+                    break;
+                }
+                if (nfree_a == 0U) {
+                    res = 0;
+                    decided = 1;
+                    break;
+                }
+                if (cur_depth >= BEAM_CMP_MAX_DEPTH) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                uint8_t next_d = (uint8_t)(cur_depth + 1U);
+                if (nfree_a > 1U) {
+                    if (wsp >= BEAM_CMP_MAX_WORK) {
+                        return BEAM_ERR_OVERFLOW;
+                    }
+                    cmp_work_t *w = &work_stack[wsp++];
+                    w->kind = CMP_WORK_FUN_ENV;
+                    w->depth = next_d;
+                    w->ha_id = cur_ha;
+                    w->hb_id = cur_hb;
+                    w->idx = 1U;
+                    w->count = nfree_a;
+                    w->a = oa;
+                    w->b = ob;
+                }
+                cur_a = heaps[cur_ha][oa + 3U];
+                cur_b = heaps[cur_hb][ob + 3U];
+                cur_depth = next_d;
+                continue;
+            }
+
+            case BEAM_RANK_MAP: {
+                uint32_t oa = beam_boxed_off(cur_a);
+                uint32_t ob = beam_boxed_off(cur_b);
+                uint32_t cnt_a = (uint32_t)(heaps[cur_ha][oa] & 0xFFFFFFFFULL);
+                uint32_t cnt_b = (uint32_t)(heaps[cur_hb][ob] & 0xFFFFFFFFULL);
+                if (cnt_a > BEAM_MAP_MAX_PAIRS || 1U + 2U * cnt_a > lens[cur_ha] - oa ||
+                    cnt_b > BEAM_MAP_MAX_PAIRS || 1U + 2U * cnt_b > lens[cur_hb] - ob) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                if (cnt_a != cnt_b) {
+                    res = (cnt_a < cnt_b) ? -1 : 1;
+                    decided = 1;
+                    break;
+                }
+                if (cnt_a == 0U) {
+                    res = 0;
+                    decided = 1;
+                    break;
+                }
+                if (cur_depth >= BEAM_CMP_MAX_DEPTH) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                uint8_t next_d = (uint8_t)(cur_depth + 1U);
+                if (cnt_a == 1U) {
+                    if (wsp >= BEAM_CMP_MAX_WORK) {
+                        return BEAM_ERR_OVERFLOW;
+                    }
+                    cmp_work_t *w = &work_stack[wsp++];
+                    w->kind = CMP_WORK_PAIR;
+                    w->depth = next_d;
+                    w->ha_id = cur_ha;
+                    w->hb_id = cur_hb;
+                    w->idx = 0U;
+                    w->count = 0U;
+                    w->a = heaps[cur_ha][oa + 2U]; /* value A */
+                    w->b = heaps[cur_hb][ob + 2U]; /* value B */
+                    cur_a = heaps[cur_ha][oa + 1U]; /* key A */
+                    cur_b = heaps[cur_hb][ob + 1U]; /* key B */
+                    cur_depth = next_d;
+                    continue;
+                }
+                if (map_sp >= BEAM_CMP_MAX_MAP_DEPTH) {
+                    return BEAM_ERR_OVERFLOW;
+                }
+                cmp_map_frame_t *mf = &map_stack[map_sp++];
+                mf->oa = oa;
+                mf->ob = ob;
+                mf->ha_id = cur_ha;
+                mf->hb_id = cur_hb;
+                mf->cnt = (uint8_t)cnt_a;
+                mf->phase = 0U;
+                mf->i = 1U;
+                mf->j = 1U;
+                mf->depth = cur_depth;
+                mf->base_wsp = (uint8_t)wsp;
+                for (uint32_t k = 0U; k < cnt_a; k++) {
+                    mf->order_a[k] = (uint8_t)k;
+                    mf->order_b[k] = (uint8_t)k;
+                }
+                cur_a = heaps[mf->ha_id][mf->oa + 1U + 2U * mf->order_a[0]];
+                cur_b = heaps[mf->ha_id][mf->oa + 1U + 2U * mf->order_a[1]];
+                cur_hb = mf->ha_id;
+                cur_depth = next_d;
+                continue;
+            }
+
+            default:
+                return BEAM_ERR_BAD_ARG;
+            }
+        }
+
+        while (decided) {
+            if (++steps > BEAM_CMP_MAX_STEPS) {
+                return BEAM_ERR_OVERFLOW;
+            }
+            uint32_t floor_wsp = (map_sp > 0U)
+                                     ? (uint32_t)map_stack[map_sp - 1U].base_wsp
+                                     : 0U;
+            if (res == 0 && wsp > floor_wsp) {
+                cmp_work_t *w = &work_stack[--wsp];
+                if (w->kind == CMP_WORK_PAIR) {
+                    cur_a = w->a;
+                    cur_b = w->b;
+                    cur_ha = w->ha_id;
+                    cur_hb = w->hb_id;
+                    cur_depth = w->depth;
+                    decided = 0;
+                    break;
+                }
+                uint32_t oa = (uint32_t)w->a;
+                uint32_t ob = (uint32_t)w->b;
+                uint32_t idx = w->idx;
+                uint32_t cnt = w->count;
+                uint8_t ha = w->ha_id;
+                uint8_t hb = w->hb_id;
+                uint8_t d = w->depth;
+                uint32_t base_off = (w->kind == CMP_WORK_TUPLE) ? 1U : 3U;
+                if (idx + 1U < cnt) {
+                    w->idx = idx + 1U;
+                    wsp++;
+                }
+                cur_a = heaps[ha][oa + base_off + idx];
+                cur_b = heaps[hb][ob + base_off + idx];
+                cur_ha = ha;
+                cur_hb = hb;
+                cur_depth = d;
+                decided = 0;
+                break;
+            }
+
+            wsp = floor_wsp;
+            if (map_sp == 0U) {
+                *out_cmp = res;
+                return BEAM_OK;
+            }
+
+            cmp_map_frame_t *mf = &map_stack[map_sp - 1U];
+            if (mf->phase == 0U || mf->phase == 1U) {
+                uint8_t *ord = (mf->phase == 0U) ? mf->order_a : mf->order_b;
+                if (res > 0) {
+                    uint8_t tmp = ord[mf->j - 1U];
+                    ord[mf->j - 1U] = ord[mf->j];
+                    ord[mf->j] = tmp;
+                    mf->j--;
+                    if (mf->j == 0U) {
+                        mf->i++;
+                        mf->j = mf->i;
+                    }
+                } else {
+                    mf->i++;
+                    mf->j = mf->i;
+                }
+                if (mf->i >= mf->cnt) {
+                    mf->phase++;
+                    if (mf->phase == 1U) {
+                        mf->i = 1U;
+                        mf->j = 1U;
+                    } else {
+                        mf->i = 0U;
+                    }
+                }
+                if (mf->phase == 0U || mf->phase == 1U) {
+                    ord = (mf->phase == 0U) ? mf->order_a : mf->order_b;
+                    uint8_t hid = (mf->phase == 0U) ? mf->ha_id : mf->hb_id;
+                    uint32_t moff = (mf->phase == 0U) ? mf->oa : mf->ob;
+                    cur_a = heaps[hid][moff + 1U + 2U * ord[mf->j - 1U]];
+                    cur_b = heaps[hid][moff + 1U + 2U * ord[mf->j]];
+                    cur_ha = hid;
+                    cur_hb = hid;
+                    cur_depth = (uint8_t)(mf->depth + 1U);
+                    decided = 0;
+                    break;
+                }
+                cur_a = heaps[mf->ha_id][mf->oa + 1U + 2U * mf->order_a[0]];
+                cur_b = heaps[mf->hb_id][mf->ob + 1U + 2U * mf->order_b[0]];
+                cur_ha = mf->ha_id;
+                cur_hb = mf->hb_id;
+                cur_depth = (uint8_t)(mf->depth + 1U);
+                decided = 0;
+                break;
+            }
+
+            if (res != 0) {
+                map_sp--;
+                continue;
+            }
+            mf->i++;
+            if (mf->i >= mf->cnt) {
+                if (mf->phase == 2U) {
+                    mf->phase = 3U;
+                    mf->i = 0U;
+                } else {
+                    map_sp--;
+                    res = 0;
+                    continue;
+                }
+            }
+            uint32_t stride_off = (mf->phase == 2U) ? 1U : 2U;
+            cur_a = heaps[mf->ha_id][mf->oa + stride_off + 2U * mf->order_a[mf->i]];
+            cur_b = heaps[mf->hb_id][mf->ob + stride_off + 2U * mf->order_b[mf->i]];
+            cur_ha = mf->ha_id;
+            cur_hb = mf->hb_id;
+            cur_depth = (uint8_t)(mf->depth + 1U);
+            decided = 0;
+            break;
+        }
+    }
+}
+
 void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     beam_zero(vm, sizeof(*vm));
     vm->alloc = alloc;
@@ -657,6 +1206,8 @@ void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     vm->a_duplicate = must_intern(vm, "duplicate");
     vm->a_sublist = must_intern(vm, "sublist");
     vm->a_droplast = must_intern(vm, "droplast");
+    vm->a_sort = must_intern(vm, "sort");
+    vm->a_usort = must_intern(vm, "usort");
     vm->a_filtermap = must_intern(vm, "filtermap");
     vm->a_map = must_intern(vm, "map");
     vm->a_filter = must_intern(vm, "filter");
@@ -2891,6 +3442,94 @@ static int lists_validate_proper(const beam_term_t *heap, uint32_t heap_len,
     if (out_len != NULL) {
         *out_len = len;
     }
+    return BEAM_OK;
+}
+
+/* Iterative bottom-up stable mergesort (+ optional adjacent deduplication for
+ * lists:usort/1) using caller-supplied scratch buffer of at least 2*len words.
+ * Zero C recursion; fails closed if beam_term_cmp detects a cycle/corruption. */
+static int lists_sort_run(const beam_vm_t *vm, const beam_term_t *heap,
+                          uint32_t heap_len, beam_term_t list_term,
+                          uint32_t len, int unique,
+                          beam_term_t *scratch, uint32_t *out_len) {
+    beam_term_t *elems = scratch;
+    beam_term_t *tmp = scratch + len;
+    beam_term_t cur = list_term;
+    for (uint32_t i = 0U; i < len; i++) {
+        beam_term_t hd = BEAM_TERM_NIL, tl = BEAM_TERM_NIL;
+        int rc = beam_buf_list_hd(heap, heap_len, cur, &hd);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        rc = beam_buf_list_tl(heap, heap_len, cur, &tl);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        elems[i] = hd;
+        cur = tl;
+    }
+
+    beam_term_t *src = elems;
+    beam_term_t *dst = tmp;
+    for (uint32_t width = 1U; width < len; width *= 2U) {
+        for (uint32_t lo = 0U; lo < len; lo += 2U * width) {
+            uint32_t mid = (lo + width < len) ? (lo + width) : len;
+            uint32_t hi = (lo + 2U * width < len) ? (lo + 2U * width) : len;
+            if (mid >= hi) {
+                for (uint32_t k = lo; k < mid; k++) {
+                    dst[k] = src[k];
+                }
+                continue;
+            }
+            uint32_t i = lo;
+            uint32_t j = mid;
+            uint32_t k = lo;
+            while (i < mid && j < hi) {
+                int c = 0;
+                int rc = beam_term_cmp(vm, heap, heap_len, src[i],
+                                       heap, heap_len, src[j], &c);
+                if (rc != BEAM_OK) {
+                    return rc;
+                }
+                if (c <= 0) {
+                    dst[k++] = src[i++];
+                } else {
+                    dst[k++] = src[j++];
+                }
+            }
+            while (i < mid) {
+                dst[k++] = src[i++];
+            }
+            while (j < hi) {
+                dst[k++] = src[j++];
+            }
+        }
+        beam_term_t *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src != elems) {
+        for (uint32_t i = 0U; i < len; i++) {
+            elems[i] = src[i];
+        }
+    }
+
+    uint32_t n = len;
+    if (unique) {
+        n = 1U;
+        for (uint32_t i = 1U; i < len; i++) {
+            int c = 0;
+            int rc = beam_term_cmp(vm, heap, heap_len, elems[n - 1U],
+                                   heap, heap_len, elems[i], &c);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            if (c != 0) {
+                elems[n++] = elems[i];
+            }
+        }
+    }
+    *out_len = n;
     return BEAM_OK;
 }
 
@@ -5869,6 +6508,69 @@ static bif_status_t dispatch_bif(beam_vm_t *vm, beam_proc_t **proc_io,
                         ? beam_make_boxed(BEAM_TT_LIST, base + 2U * (i + 1U))
                         : BEAM_TERM_NIL;
                 cur = tl;
+            }
+            proc->heap_top = base + need;
+            *out_res = beam_make_boxed(BEAM_TT_LIST, base);
+            return BIF_DONE;
+        }
+        if ((fun_atom == vm->a_sort || fun_atom == vm->a_usort) && arity == 1U) {
+            int unique = (fun_atom == vm->a_usort);
+            beam_term_t saved[1] = { args[0] };
+            uint32_t len = 0U;
+            if (lists_validate_proper(proc->heap, proc->heap_top, saved[0], &len) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (len <= 1U) {
+                *out_res = (len == 0U) ? BEAM_TERM_NIL : saved[0];
+                return BIF_DONE;
+            }
+            if (len > BEAM_MAX_PROC_HEAP_WORDS / 2U) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            uint32_t out_len = 0U;
+            if (lists_sort_run(vm, proc->heap, proc->heap_top, saved[0],
+                               len, unique, vm->gc_to, &out_len) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            uint32_t need = 2U * out_len;
+            int did_gc = 0;
+            bif_status_t hst = bif_ensure_heap_saving_args(
+                vm, proc_io, args, 1U, saved, need, live_x, &did_gc,
+                out_exit_reason, out_is_crash);
+            if (hst != BIF_DONE) {
+                return hst;
+            }
+            proc = *proc_io;
+            uint32_t base = proc->heap_top;
+            if (base > proc->heap_cap || proc->heap_cap - base < need) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (did_gc) {
+                uint32_t re_out_len = 0U;
+                if (lists_sort_run(vm, proc->heap, base, saved[0],
+                                   len, unique, vm->gc_to, &re_out_len) != BEAM_OK ||
+                    re_out_len != out_len) {
+                    *out_exit_reason = beam_make_atom(vm->a_badarg);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+            }
+            for (uint32_t i = 0U; i < out_len; i++) {
+                proc->heap[base + 2U * i] = vm->gc_to[i];
+                proc->heap[base + 2U * i + 1U] =
+                    (i + 1U < out_len)
+                        ? beam_make_boxed(BEAM_TT_LIST, base + 2U * (i + 1U))
+                        : BEAM_TERM_NIL;
             }
             proc->heap_top = base + need;
             *out_res = beam_make_boxed(BEAM_TT_LIST, base);
