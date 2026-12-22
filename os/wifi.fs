@@ -324,7 +324,10 @@ let wfSend (tx: SendEndpoint) (h: int) =
             0
 
 let wfTake (rx: RecvEndpoint) (h: int) =
-    h > 0 && bufTakeFrom h (endpointSenderForRecv rx) = 1
+    if h <= 0 then false
+    else
+        let sender = endpointSenderForRecv rx
+        sender > 0 && bufTakeFrom h sender = 1
 
 // ---------------------------------------------------------------- bytes
 let rd8 (a: KPtr) = kRd8 a 0<bytes>
@@ -348,8 +351,9 @@ let bytesEq (a: KPtr) (b: KPtr) (n: int) =
 let macLoAt (a: KPtr) = rd32le a
 let macHiAt (a: KPtr) = rd16le (kAdd a 4<bytes>)
 let macPut (a: KPtr) (lo: int) (hi: int) =
-    wr32le a lo
-    wr16le (kAdd a 4<bytes>) hi
+    if not (kIsNull a) then
+        wr32le a lo
+        wr16le (kAdd a 4<bytes>) hi
 let putMac (lo: int) (hi: int) =
     let mutable i = 0
     while i < 6 do
@@ -389,16 +393,19 @@ type WfDriverPorts = {
 }
 
 let wfDrvRegister (events: SendEndpoint) (chip: int) (caps: int) (macLo: int) (macHi: int) (rfkill: int) =
-    let h = wfMsgAlloc wfkRegister 0
-    if h <= 0 then 0
+    let mhi = macHi &&& 0xFFFF
+    if (macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0 then 0
     else
-        let mutable m = kStruct<WfRegister> (wfBody h)
-        m.chip <- chip
-        m.caps <- caps
-        m.macLo <- macLo
-        m.macHi <- macHi
-        m.rfkill <- rfkill
-        wfSend events h
+        let h = wfMsgAlloc wfkRegister 0
+        if h <= 0 then 0
+        else
+            let mutable m = kStruct<WfRegister> (wfBody h)
+            m.chip <- chip
+            m.caps <- caps
+            m.macLo <- macLo
+            m.macHi <- mhi
+            m.rfkill <- rfkill
+            wfSend events h
 
 let wfDrvDone (evtRing: SendEndpoint) (cookie: int) (op: int) (status: int) (arg: int) =
     let h = wfMsgAlloc wfkDone 0
@@ -446,7 +453,7 @@ let ieExt = 255
 let ieFind (p: KPtr) (len: int) (id: int) : KPtr =
     let mutable o = 0
     let mutable r = kptrNull
-    while not (kIsNull p) && kIsNull r && o + 2 <= len do
+    while not (kIsNull p) && id >= 0 && id <= 255 && kIsNull r && o + 2 <= len do
         let l = kRd8 p ((o + 1) * 1<bytes>)
         if o + 2 + l > len then o <- len
         elif kRd8 p (o * 1<bytes>) = id then r <- kAdd p (o * 1<bytes>)

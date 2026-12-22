@@ -167,12 +167,15 @@ let wlParseRsn (state0: WlanState) (e: KPtr) (i: int) =
     let valid = len >= 8 && len + 2 <= 96 && kRd16 p 0<bytes> = 1 && kRd8 p 2<bytes> = 0 &&
                 kRd8 p 3<bytes> = 0x0F && kRd8 p 4<bytes> = 0xAC && kRd8 p 5<bytes> = 4 &&
                 ao + 2 + 4 * ac <= len && ccmp && (caps &&& 0xC0 <> 0x40)
-    wlBSet state0 i 96 akm
+    wlBSet state0 i 96 (if valid then akm else 0)
     wlBSet state0 i 40 (if not valid then -1 elif akm = 8 && mfp > 0 then wfSecWpa3 elif (akm = 6 && mfp > 0) || akm = 2 then wfSecWpa2 else -1)
-    wlBSet state0 i 80 mfp
-    let n = if len + 2 > 96 then 96 else len + 2
-    kCopy (wlBssRsne state0 i) e (n * 1<bytes>)
-    wlBSet state0 i 144 n
+    wlBSet state0 i 80 (if valid then mfp else 0)
+    if valid then
+        let n = if len + 2 > 96 then 96 else len + 2
+        kCopy (wlBssRsne state0 i) e (n * 1<bytes>)
+        wlBSet state0 i 144 n
+    else
+        wlBSet state0 i 144 0
 
 // Beacon / probe response (24-byte header, frame body at +24)
 let wlOnBeacon (state0: WlanState) (f: KPtr) (len: int) (band: int) (chan: int) (rssi: int) =
@@ -303,6 +306,7 @@ let wlSendCookie (state0: WlanState) (kind: int) (arg: int) =
 let wlTxMgmt (state0: WlanState) (fc: int) (bodyLen: int) (protect: int) =
     let len = 24 + bodyLen
     if bodyLen < 0 || len > wfMaxTail then false
+    elif state0.Cur < 0 || state0.Cur >= state0.BssN || (state0.CurLo = 0 && state0.CurHi = 0) then false
     else
         let h = wfMsgAlloc wfkTxMgmt len
         if h <= 0 then false
@@ -436,44 +440,46 @@ let wlEvRfkill = 4
 let wlEvFailed = 5
 
 let rec wlStartJoin (state0: WlanState) (i: int) =
-    state0.Cur <- i
-    state0.CurLo <- wlB state0 i 0
-    state0.CurHi <- wlB state0 i 8
-    state0.Sec <- wlB state0 i 40
-    state0.Mfp <- (if state0.Sec = wfSecWpa3 then 2 else wlB state0 i 80)
-    state0.Aid <- 0
-    state0.Tries <- 0
-    state0.IgtkMask <- 0
-    kZero state0.PmfBuf 48<bytes>
-    state0.KeysPending <- 0
-    state0.EapolCookie <- 0
-    state0.KeysInstalled <- 0
-    state0.HandshakeDone <- 0
-    wlTag ()
-    putS "join "
-    putMac state0.CurLo state0.CurHi
-    putS " ch "
-    putd (wlB state0 i 24)
-    putS " rssi "
-    putd (wfSx32 (wlB state0 i 32))
-    putS (if state0.Sec = wfSecOpen then " open\n" elif state0.Sec = wfSecWpa2 then " wpa2\n" else " wpa3\n")
-    let h = wfMsgAlloc wfkJoin 0
-    if h <= 0 then wlFailBss state0
+    if i < 0 || i >= state0.BssN then wlFailBss state0
     else
-        let c = wlNextCookie state0
-        let mutable m = kStruct<WfJoin> (wfBody h)
-        m.cookie <- c
-        m.band <- wlB state0 i 16
-        m.chan <- wlB state0 i 24
-        m.beaconInt <- (if wlB state0 i 48 > 0 then wlB state0 i 48 else 100)
-        m.dtim <- (if wlB state0 i 56 > 0 then wlB state0 i 56 else 1)
-        m.bssidLo <- state0.CurLo
-        m.bssidHi <- state0.CurHi
-        m.mfp <- (if state0.Mfp > 0 then 1 else 0)
-        if wlCmdOk state0 h then
-            state0.WaitCookie <- c
-            wlSetStep state0 wlSJoin 2000
-        else wlFailBss state0
+        state0.Cur <- i
+        state0.CurLo <- wlB state0 i 0
+        state0.CurHi <- wlB state0 i 8
+        state0.Sec <- wlB state0 i 40
+        state0.Mfp <- (if state0.Sec = wfSecWpa3 then 2 else wlB state0 i 80)
+        state0.Aid <- 0
+        state0.Tries <- 0
+        state0.IgtkMask <- 0
+        kZero state0.PmfBuf 48<bytes>
+        state0.KeysPending <- 0
+        state0.EapolCookie <- 0
+        state0.KeysInstalled <- 0
+        state0.HandshakeDone <- 0
+        wlTag ()
+        putS "join "
+        putMac state0.CurLo state0.CurHi
+        putS " ch "
+        putd (wlB state0 i 24)
+        putS " rssi "
+        putd (wfSx32 (wlB state0 i 32))
+        putS (if state0.Sec = wfSecOpen then " open\n" elif state0.Sec = wfSecWpa2 then " wpa2\n" else " wpa3\n")
+        let h = wfMsgAlloc wfkJoin 0
+        if h <= 0 then wlFailBss state0
+        else
+            let c = wlNextCookie state0
+            let mutable m = kStruct<WfJoin> (wfBody h)
+            m.cookie <- c
+            m.band <- wlB state0 i 16
+            m.chan <- wlB state0 i 24
+            m.beaconInt <- (if wlB state0 i 48 > 0 then wlB state0 i 48 else 100)
+            m.dtim <- (if wlB state0 i 56 > 0 then wlB state0 i 56 else 1)
+            m.bssidLo <- state0.CurLo
+            m.bssidHi <- state0.CurHi
+            m.mfp <- (if state0.Mfp > 0 then 1 else 0)
+            if wlCmdOk state0 h then
+                state0.WaitCookie <- c
+                wlSetStep state0 wlSJoin 2000
+            else wlFailBss state0
 
 and wlConnectScan (state0: WlanState) =
     wlSetStep state0 wlSScan 25000
@@ -810,16 +816,17 @@ let wlOnDone (state0: WlanState) (h: int) =
         if st = 0 then wlConnected state0 else wlFailBss state0
 
 let wlOnAuthFrame (state0: WlanState) (f: KPtr) (len: int) =
-    let alg = kRd16 f 24<bytes>
-    let seq = kRd16 f 26<bytes>
-    let st = kRd16 f 28<bytes>
-    if alg = 3 && state0.State = wlSSae && state0.SuppActive = 1 then wlSuppData state0 wskSaeRx (kAdd f 30<bytes>) (len - 30) seq st
-    elif alg = 0 && state0.State = wlSAuth && seq = 2 then
-        if st = 0 then
-            state0.Tries <- 0
-            if wlSendAssoc state0 then wlSetStep state0 wlSAssoc 500
+    if len >= 30 then
+        let alg = kRd16 f 24<bytes>
+        let seq = kRd16 f 26<bytes>
+        let st = kRd16 f 28<bytes>
+        if alg = 3 && state0.State = wlSSae && state0.SuppActive = 1 then wlSuppData state0 wskSaeRx (kAdd f 30<bytes>) (len - 30) seq st
+        elif alg = 0 && state0.State = wlSAuth && seq = 2 then
+            if st = 0 then
+                state0.Tries <- 0
+                if wlSendAssoc state0 then wlSetStep state0 wlSAssoc 500
+                else wlFailBss state0
             else wlFailBss state0
-        else wlFailBss state0
 
 let wlOnAssocResp (state0: WlanState) (f: KPtr) (len: int) =
     if state0.State = wlSAssoc && state0.Cur >= 0 && state0.Cur < state0.BssN && len >= 30 then
@@ -893,7 +900,7 @@ let wlOnRxMgmt (state0: WlanState) (h: int) =
     if len >= 24 && wfFits h len && m.band >= wfBand2 && m.band <= wfBand6 && m.chan > 0 then
         let fc = kRd8 f 0<bytes>
         if fc = fcBeacon || fc = fcProbeResp then wlOnBeacon state0 f len m.band m.chan m.rssi
-        elif state0.Cur >= 0 && m.chan = wlB state0 state0.Cur 24 && m.band = wlB state0 state0.Cur 16 &&
+        elif state0.Cur >= 0 && state0.Cur < state0.BssN && m.chan = wlB state0 state0.Cur 24 && m.band = wlB state0 state0.Cur 16 &&
              kRd32 f 10<bytes> = state0.CurLo && kRd16 f 14<bytes> = state0.CurHi &&
              kRd32 f 16<bytes> = state0.CurLo && kRd16 f 20<bytes> = state0.CurHi then
             let unicast = kRd32 f 4<bytes> = state0.MacLo && kRd16 f 8<bytes> = state0.MacHi
@@ -1129,11 +1136,11 @@ let wlTick (state0: WlanState) =
         state0.Tries <- state0.Tries + 1
         if state0.Tries >= 3 || (state0.State <> wlSAuth && state0.State <> wlSAssoc) then wlFailBss state0
         elif state0.State = wlSAuth then
-            wlSetStep state0 wlSAuth 500
-            wlSendAuth state0 0 1 0 kptrNull 0 |> ignore
+            if wlSendAuth state0 0 1 0 kptrNull 0 then wlSetStep state0 wlSAuth 500
+            else wlFailBss state0
         else
-            wlSetStep state0 wlSAssoc 500
-            wlSendAssoc state0 |> ignore
+            if wlSendAssoc state0 then wlSetStep state0 wlSAssoc 500
+            else wlFailBss state0
 
 let wlanMain (ports: WlanPorts) =
     bufCapStrict ()
