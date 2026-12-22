@@ -2603,28 +2603,22 @@ static int mutf8_trim_bounds(
     return 1;
 }
 
-static int parse_i32_radix(const uint8_t *bytes, uint32_t len, int32_t radix, int32_t *out_val) {
-    if (bytes == NULL || len == 0U || radix < 2 || radix > 36) {
-        return 0;
-    }
-    uint32_t i = 0U;
-    int negative = 0;
-    uint8_t first = bytes[0];
-    if (first == (uint8_t)'-') {
-        negative = 1;
-        i = 1U;
-    } else if (first == (uint8_t)'+') {
-        i = 1U;
-    }
-    if (i >= len) {
+static int parse_u32_radix_bounded(
+    const uint8_t *bytes,
+    uint32_t len,
+    uint32_t start,
+    int32_t radix,
+    uint32_t max_mag,
+    uint32_t *out_val)
+{
+    if (bytes == NULL || start >= len || radix < 2 || radix > 36) {
         return 0;
     }
     uint32_t r = (uint32_t)radix;
-    uint32_t max_mag = negative ? 2147483648U : 2147483647U;
     uint32_t multmax = max_mag / r;
     uint32_t result = 0U;
-    while (i < len) {
-        int32_t d = char_digit((uint16_t)bytes[i++], radix);
+    for (uint32_t i = start; i < len; i++) {
+        int32_t d = char_digit((uint16_t)bytes[i], radix);
         if (d < 0) {
             return 0;
         }
@@ -2638,7 +2632,73 @@ static int parse_i32_radix(const uint8_t *bytes, uint32_t len, int32_t radix, in
         }
         result += digit;
     }
+    *out_val = result;
+    return 1;
+}
+
+static int parse_i32_radix(const uint8_t *bytes, uint32_t len, int32_t radix, int32_t *out_val) {
+    if (bytes == NULL || len == 0U || radix < 2 || radix > 36) {
+        return 0;
+    }
+    uint32_t i = 0U;
+    int negative = 0;
+    uint8_t first = bytes[0];
+    if (first == (uint8_t)'-') {
+        negative = 1;
+        i = 1U;
+    } else if (first == (uint8_t)'+') {
+        i = 1U;
+    }
+    uint32_t max_mag = negative ? 2147483648U : 2147483647U;
+    uint32_t result = 0U;
+    if (!parse_u32_radix_bounded(bytes, len, i, radix, max_mag, &result)) {
+        return 0;
+    }
     *out_val = negative ? (int32_t)(0U - result) : (int32_t)result;
+    return 1;
+}
+
+static int parse_u32_radix(const uint8_t *bytes, uint32_t len, int32_t radix, uint32_t *out_val) {
+    if (bytes == NULL || len == 0U || radix < 2 || radix > 36) {
+        return 0;
+    }
+    if (bytes[0] == (uint8_t)'-') {
+        return 0;
+    }
+    uint32_t start = (bytes[0] == (uint8_t)'+') ? 1U : 0U;
+    return parse_u32_radix_bounded(bytes, len, start, radix, 0xFFFFFFFFU, out_val);
+}
+
+static int parse_u64_radix_bounded(
+    const uint8_t *bytes,
+    uint32_t len,
+    uint32_t start,
+    int32_t radix,
+    uint64_t max_mag,
+    uint64_t *out_val)
+{
+    if (bytes == NULL || start >= len || radix < 2 || radix > 36) {
+        return 0;
+    }
+    uint64_t r = (uint64_t)(uint32_t)radix;
+    uint64_t multmax = max_mag / r;
+    uint64_t result = 0ULL;
+    for (uint32_t i = start; i < len; i++) {
+        int32_t d = char_digit((uint16_t)bytes[i], radix);
+        if (d < 0) {
+            return 0;
+        }
+        uint64_t digit = (uint64_t)(uint32_t)d;
+        if (result > multmax) {
+            return 0;
+        }
+        result *= r;
+        if (digit > max_mag - result) {
+            return 0;
+        }
+        result += digit;
+    }
+    *out_val = result;
     return 1;
 }
 
@@ -2655,30 +2715,24 @@ static int parse_i64_radix(const uint8_t *bytes, uint32_t len, int32_t radix, in
     } else if (first == (uint8_t)'+') {
         i = 1U;
     }
-    if (i >= len) {
-        return 0;
-    }
-    uint64_t r = (uint64_t)(uint32_t)radix;
     uint64_t max_mag = negative ? 9223372036854775808ULL : 9223372036854775807ULL;
-    uint64_t multmax = max_mag / r;
     uint64_t result = 0ULL;
-    while (i < len) {
-        int32_t d = char_digit((uint16_t)bytes[i++], radix);
-        if (d < 0) {
-            return 0;
-        }
-        uint64_t digit = (uint64_t)(uint32_t)d;
-        if (result > multmax) {
-            return 0;
-        }
-        result *= r;
-        if (digit > max_mag - result) {
-            return 0;
-        }
-        result += digit;
+    if (!parse_u64_radix_bounded(bytes, len, i, radix, max_mag, &result)) {
+        return 0;
     }
     *out_val = negative ? (int64_t)(0ULL - result) : (int64_t)result;
     return 1;
+}
+
+static int parse_u64_radix(const uint8_t *bytes, uint32_t len, int32_t radix, uint64_t *out_val) {
+    if (bytes == NULL || len == 0U || radix < 2 || radix > 36) {
+        return 0;
+    }
+    if (bytes[0] == (uint8_t)'-') {
+        return 0;
+    }
+    uint32_t start = (bytes[0] == (uint8_t)'+') ? 1U : 0U;
+    return parse_u64_radix_bounded(bytes, len, start, radix, 0xFFFFFFFFFFFFFFFFULL, out_val);
 }
 
 static jvm_status_t sb_set_length(
@@ -6239,7 +6293,9 @@ static int try_invoke_builtin_static(
     }
 
     if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Integer")) {
-        if (jvm_slice_eq_cstr(mn, mnl, "parseInt")) {
+        int is_parse_int = jvm_slice_eq_cstr(mn, mnl, "parseInt");
+        int is_parse_uint = !is_parse_int && jvm_slice_eq_cstr(mn, mnl, "parseUnsignedInt");
+        if (is_parse_int || is_parse_uint) {
             int has_radix = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)I");
             if (!has_radix && !jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)I")) {
                 return 0;
@@ -6271,7 +6327,15 @@ static int try_invoke_builtin_static(
                 return 1;
             }
             int32_t parsed = 0;
-            if (!parse_i32_radix(s_obj->data.bytes, s_obj->count, radix_v.v.i, &parsed)) {
+            int ok;
+            if (is_parse_uint) {
+                uint32_t uparsed = 0U;
+                ok = parse_u32_radix(s_obj->data.bytes, s_obj->count, radix_v.v.i, &uparsed);
+                parsed = (int32_t)uparsed;
+            } else {
+                ok = parse_i32_radix(s_obj->data.bytes, s_obj->count, radix_v.v.i, &parsed);
+            }
+            if (!ok) {
                 *out_rc = throw_builtin(vm, "java/lang/NumberFormatException");
                 return 1;
             }
@@ -6319,6 +6383,12 @@ static int try_invoke_builtin_static(
                 kind = 2;
             } else if (jvm_slice_eq_cstr(mn, mnl, "compare")) {
                 kind = 3;
+            } else if (jvm_slice_eq_cstr(mn, mnl, "compareUnsigned")) {
+                kind = 4;
+            } else if (jvm_slice_eq_cstr(mn, mnl, "divideUnsigned")) {
+                kind = 5;
+            } else if (jvm_slice_eq_cstr(mn, mnl, "remainderUnsigned")) {
+                kind = 6;
             }
             if (kind == 0) {
                 return 0;
@@ -6327,11 +6397,20 @@ static int try_invoke_builtin_static(
             jvm_status_t rc = frame_pop(fr, &b_v);
             if (rc != JVM_OK || (rc = frame_pop(fr, &a_v)) != JVM_OK) { *out_rc = rc; return 1; }
             if (a_v.kind != JVM_VAL_INT || b_v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint32_t ua = (uint32_t)a_v.v.i;
+            uint32_t ub = (uint32_t)b_v.v.i;
+            if ((kind == 5 || kind == 6) && ub == 0U) {
+                *out_rc = throw_builtin(vm, "java/lang/ArithmeticException");
+                return 1;
+            }
             int32_t res = 0;
             switch (kind) {
-            case 1: res = i32_rotl((uint32_t)a_v.v.i, b_v.v.i); break;
-            case 2: res = i32_rotr((uint32_t)a_v.v.i, b_v.v.i); break;
-            default: res = (a_v.v.i < b_v.v.i) ? -1 : ((a_v.v.i == b_v.v.i) ? 0 : 1); break;
+            case 1: res = i32_rotl(ua, b_v.v.i); break;
+            case 2: res = i32_rotr(ua, b_v.v.i); break;
+            case 3: res = (a_v.v.i < b_v.v.i) ? -1 : ((a_v.v.i == b_v.v.i) ? 0 : 1); break;
+            case 4: res = (ua < ub) ? -1 : ((ua == ub) ? 0 : 1); break;
+            case 5: res = (int32_t)(ua / ub); break;
+            default: res = (int32_t)(ua % ub); break;
             }
             *out_rc = frame_push(fr, val_int(res));
             return 1;
@@ -6391,7 +6470,9 @@ static int try_invoke_builtin_static(
     }
 
     if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Long")) {
-        if (jvm_slice_eq_cstr(mn, mnl, "parseLong")) {
+        int is_parse_long = jvm_slice_eq_cstr(mn, mnl, "parseLong");
+        int is_parse_ulong = !is_parse_long && jvm_slice_eq_cstr(mn, mnl, "parseUnsignedLong");
+        if (is_parse_long || is_parse_ulong) {
             int has_radix = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)J");
             if (!has_radix && !jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)J")) {
                 return 0;
@@ -6423,7 +6504,15 @@ static int try_invoke_builtin_static(
                 return 1;
             }
             int64_t parsed = 0;
-            if (!parse_i64_radix(s_obj->data.bytes, s_obj->count, radix_v.v.i, &parsed)) {
+            int ok;
+            if (is_parse_ulong) {
+                uint64_t uparsed = 0ULL;
+                ok = parse_u64_radix(s_obj->data.bytes, s_obj->count, radix_v.v.i, &uparsed);
+                parsed = (int64_t)uparsed;
+            } else {
+                ok = parse_i64_radix(s_obj->data.bytes, s_obj->count, radix_v.v.i, &parsed);
+            }
+            if (!ok) {
                 *out_rc = throw_builtin(vm, "java/lang/NumberFormatException");
                 return 1;
             }
@@ -6484,14 +6573,39 @@ static int try_invoke_builtin_static(
             *out_rc = frame_push(fr, val_long(res));
             return 1;
         }
-        if (jvm_slice_eq_cstr(mn, mnl, "compare") &&
-            jvm_slice_eq_cstr(md, mdl, "(JJ)I")) {
+        int is_cmp = jvm_slice_eq_cstr(mn, mnl, "compare");
+        int is_ucmp = !is_cmp && jvm_slice_eq_cstr(mn, mnl, "compareUnsigned");
+        if ((is_cmp || is_ucmp) && jvm_slice_eq_cstr(md, mdl, "(JJ)I")) {
             jvm_val_t b_v, a_v;
             jvm_status_t rc = frame_pop(fr, &b_v);
             if (rc != JVM_OK || (rc = frame_pop(fr, &a_v)) != JVM_OK) { *out_rc = rc; return 1; }
             if (a_v.kind != JVM_VAL_LONG || b_v.kind != JVM_VAL_LONG) { *out_rc = JVM_ERR_VERIFY; return 1; }
-            int32_t res = (a_v.v.l < b_v.v.l) ? -1 : ((a_v.v.l == b_v.v.l) ? 0 : 1);
+            int32_t res;
+            if (is_ucmp) {
+                uint64_t ua = (uint64_t)a_v.v.l;
+                uint64_t ub = (uint64_t)b_v.v.l;
+                res = (ua < ub) ? -1 : ((ua == ub) ? 0 : 1);
+            } else {
+                res = (a_v.v.l < b_v.v.l) ? -1 : ((a_v.v.l == b_v.v.l) ? 0 : 1);
+            }
             *out_rc = frame_push(fr, val_int(res));
+            return 1;
+        }
+        int is_udiv = jvm_slice_eq_cstr(mn, mnl, "divideUnsigned");
+        int is_urem = !is_udiv && jvm_slice_eq_cstr(mn, mnl, "remainderUnsigned");
+        if ((is_udiv || is_urem) && jvm_slice_eq_cstr(md, mdl, "(JJ)J")) {
+            jvm_val_t b_v, a_v;
+            jvm_status_t rc = frame_pop(fr, &b_v);
+            if (rc != JVM_OK || (rc = frame_pop(fr, &a_v)) != JVM_OK) { *out_rc = rc; return 1; }
+            if (a_v.kind != JVM_VAL_LONG || b_v.kind != JVM_VAL_LONG) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint64_t ua = (uint64_t)a_v.v.l;
+            uint64_t ub = (uint64_t)b_v.v.l;
+            if (ub == 0ULL) {
+                *out_rc = throw_builtin(vm, "java/lang/ArithmeticException");
+                return 1;
+            }
+            uint64_t res = is_udiv ? (ua / ub) : (ua % ub);
+            *out_rc = frame_push(fr, val_long((int64_t)res));
             return 1;
         }
         if ((jvm_slice_eq_cstr(mn, mnl, "toString") ||

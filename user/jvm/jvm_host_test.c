@@ -2920,8 +2920,9 @@ int main(void) {
             { "longParseRadixIntStrArg",         JVM_ERR_VERIFY },
             { "longParseRadixBadRadixType",      JVM_ERR_VERIFY },
             { "longParseRadixNonStringObj",      JVM_ERR_VERIFY },
-            { "unknownIntParseUnsignedInt",      JVM_ERR_NOT_FOUND },
-            { "unknownLongParseUnsignedLong",    JVM_ERR_NOT_FOUND },
+            /* Implemented in Wave 29. */
+            { "unknownIntParseUnsignedInt",      JVM_OK },
+            { "unknownLongParseUnsignedLong",    JVM_OK },
         };
         for (size_t i = 0; i < sizeof(w28_bad_ops) / sizeof(w28_bad_ops[0]); i++) {
             char msg[128];
@@ -2937,6 +2938,65 @@ int main(void) {
               vm.last_exception[0] != '\0' &&
               strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
               "java/lang/System.arraycopy remains strictly denied in W28");
+    }
+
+    /* Wave 29: Integer/Long unsigned parsing, comparison, division, and remainder verification. */
+    {
+        static jvm_class_t c_w29, c_w29_bad;
+        CHECK(load_class(&vm, &c_w29, g_class_Wave29Test, sizeof(g_class_Wave29Test)) == 0,
+              "load Wave29Test");
+        CHECK(load_class(&vm, &c_w29_bad, g_class_Wave29BadOps, sizeof(g_class_Wave29BadOps)) == 0,
+              "load Wave29BadOps");
+        CHECK(vm.class_count == 72U, "host VM loaded 72/96 classes");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave29Test", "intUnsignedParseTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave29Test.intUnsignedParseTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave29Test", "intUnsignedOpsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave29Test.intUnsignedOpsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave29Test", "longUnsignedParseTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave29Test.longUnsignedParseTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave29Test", "longUnsignedOpsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave29Test.longUnsignedOpsTest() == 1");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w29_bad_ops[] = {
+            { "intParseUintOneIntArg",       JVM_ERR_VERIFY },
+            { "intParseUintOneNonStr",       JVM_ERR_VERIFY },
+            { "intParseUintRadixBadRadix",   JVM_ERR_VERIFY },
+            { "intCompareUintLongArg",       JVM_ERR_VERIFY },
+            { "intDivideUintLongArg",        JVM_ERR_VERIFY },
+            { "intRemUintStrArg",            JVM_ERR_VERIFY },
+            { "longParseUlongOneIntArg",     JVM_ERR_VERIFY },
+            { "longParseUlongOneNonStr",     JVM_ERR_VERIFY },
+            { "longParseUlongRadixBadRadix", JVM_ERR_VERIFY },
+            { "longCompareUintIntArg",       JVM_ERR_VERIFY },
+            { "longDivideUintIntArg",        JVM_ERR_VERIFY },
+            { "longRemUintStrArg",           JVM_ERR_VERIFY },
+            { "unknownIntParseUintSlice",    JVM_ERR_NOT_FOUND },
+            { "unknownLongParseUlongSlice",  JVM_ERR_NOT_FOUND },
+            { "unknownIntDivUintBadRet",     JVM_ERR_NOT_FOUND },
+            { "unknownLongDivUintBadRet",    JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w29_bad_ops) / sizeof(w29_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave29BadOps", w29_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave29BadOps.%s rejected with %d",
+                     w29_bad_ops[i].name, (int)w29_bad_ops[i].want);
+            CHECK(rc == w29_bad_ops[i].want, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W29");
     }
 
     (void)jvm_vm_gc(&vm);
