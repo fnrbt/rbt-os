@@ -60,16 +60,17 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
     let wr32 (b: byte[]) o (v: uint32) = BitConverter.TryWriteBytes(Span(b, o, 4), v) |> ignore
     let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
 
-    /// Copy `len` bytes at MC `src` into the TMR; return the TMR MC address used.
+    /// Copy `len` bytes at MC `src` into the TMR; return the TMR MC address used
+    /// and the first dword of the firmware image, or None on read fault.
     let copyToTmr (src: uint64) (len: int) =
         let dst = tmrMc + tmrNext
-        if tmrSize = 0UL || tmrNext + uint64 len > tmrSize then 0UL
+        let buf = Array.zeroCreate<byte> len
+        if not (view.ReadBytes(src, buf, 0, len)) then None
         else
-            let buf = Array.zeroCreate<byte> len
-            view.ReadBytes(src, buf, 0, len) |> ignore
+            let first = if len >= 4 then rd32 buf 0 else 0u
             view.WriteBytes(dst, buf, 0, len) |> ignore
             tmrNext <- (tmrNext + uint64 len + 0xFFFUL) &&& ~~~0xFFFUL
-            dst
+            Some (dst, first)
 
     let taName (len: uint32) = $"""TA({len} bytes)"""
 
@@ -93,18 +94,21 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             let src = mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
             let size = int (rd32 cmdBuf (u + 8))
             let t = int (rd32 cmdBuf (u + 12))
-            let at = copyToTmr src size
-            if at = 0UL then
+            if size < 0 || tmrSize = 0UL || uint64 size > tmrSize - tmrNext then
                 ctx.Warn($"""PSP: LOAD_IP_FW {PspFw.name t}: no room in TMR""")
                 status <- 0xFFFF0005u
             else
-                let first = view.Read32 src
-                loaded.[t] <- { Type = t; Size = size; TmrMc = at; Version = first }
-                match fwSlots.TryGetValue t with
-                | true, slot -> slot.Load()
-                | _ -> ()
-                fwLo <- uint32 at; fwHi <- uint32 (at >>> 32)
-                ctx.Log($"""PSP: LOAD_IP_FW {PspFw.name t} {size} bytes -> TMR 0x{at:x}""")
+                match copyToTmr src size with
+                | None ->
+                    ctx.Lint("psp_fw_fault", PspFw.name t, $"PSP: LOAD_IP_FW {PspFw.name t} read fault at 0x{src:x} ({size} bytes)")
+                    status <- 0xFFFF0005u
+                | Some (at, first) ->
+                    loaded.[t] <- { Type = t; Size = size; TmrMc = at; Version = first }
+                    match fwSlots.TryGetValue t with
+                    | true, slot -> slot.Load()
+                    | _ -> ()
+                    fwLo <- uint32 at; fwHi <- uint32 (at >>> 32)
+                    ctx.Log($"""PSP: LOAD_IP_FW {PspFw.name t} {size} bytes -> TMR 0x{at:x}""")
         | 4u | 1u -> // LOAD_ASD / LOAD_TA
             let len = rd32 cmdBuf (u + 8)
             session <- nextSession
@@ -136,37 +140,48 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         if ringActive then
             let sizeDw = ringSize / 4u
             let mutable guard = 0
-            while rptr <> wptr % sizeDw && guard < 64 do
+            let mutable stop = false
+            while not stop && rptr <> wptr % sizeDw && guard < 64 do
                 guard <- guard + 1
-                view.ReadBytes(ringBase + uint64 rptr * 4UL, frame, 0, 64) |> ignore
-                let cmdMc = mc (rd32 frame 0) (rd32 frame 4)
-                let fenceMc = mc (rd32 frame 12) (rd32 frame 16)
-                let fenceVal = rd32 frame 20
-                view.ReadBytes(cmdMc, cmdBuf, 0, 1024) |> ignore
-                let id = rd32 cmdBuf 8
-                execute ()
-                // TA protocol responses written into the TA's shared buffer
-                if id = 1u then
-                    let sid = rd32 cmdBuf 868
-                    taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
-                elif id = 3u then
-                    let sid = rd32 cmdBuf 28
-                    match taShared.TryGetValue sid with
-                    | true, shm when shm <> 0UL ->
-                        let taCmd = rd32 cmdBuf 32
-                        let name = match sessions.TryGetValue sid with | true, n -> n | _ -> "?"
-                        // SECUREDISPLAY QUERY_TA: status 0, query_cmd_ret 0xAB.
-                        // DTM topology (2/3/4): dtm_status (+8) = 0.  Others: status 0.
-                        if taCmd = 1u && view.Read32 shm = 1u && view.Read32(shm + 4UL) = 1u && view.Read32(shm + 8UL) = 0u then
-                            view.Write32(shm + 4UL, 0u)
-                            view.Write32(shm + 32UL, 0xABu)
-                        else
-                            view.Write32(shm + 8UL, 0u)
-                        ignore name
-                    | _ -> ()
-                view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96) |> ignore   // response first
-                view.Write32(fenceMc, fenceVal)                       // then the fence
-                rptr <- (rptr + 16u) % sizeDw
+                let frameAddr = ringBase + uint64 rptr * 4UL
+                if not (view.ReadBytes(frameAddr, frame, 0, 64)) then
+                    ctx.Lint("psp_ring_fault", "gpcom", $"PSP: GPCOM ring read fault at 0x{frameAddr:x}")
+                    failures <- failures + 1
+                    stop <- true
+                else
+                    let cmdMc = mc (rd32 frame 0) (rd32 frame 4)
+                    let fenceMc = mc (rd32 frame 12) (rd32 frame 16)
+                    let fenceVal = rd32 frame 20
+                    if not (view.ReadBytes(cmdMc, cmdBuf, 0, 1024)) then
+                        ctx.Lint("psp_cmd_fault", $"0x{cmdMc:x}", $"PSP: command buffer read fault at 0x{cmdMc:x}")
+                        failures <- failures + 1
+                        rptr <- (rptr + 16u) % sizeDw
+                        stop <- true
+                    else
+                        let id = rd32 cmdBuf 8
+                        execute ()
+                        // TA protocol responses written into the TA's shared buffer
+                        if id = 1u then
+                            let sid = rd32 cmdBuf 868
+                            taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
+                        elif id = 3u then
+                            let sid = rd32 cmdBuf 28
+                            match taShared.TryGetValue sid with
+                            | true, shm when shm <> 0UL ->
+                                let taCmd = rd32 cmdBuf 32
+                                let name = match sessions.TryGetValue sid with | true, n -> n | _ -> "?"
+                                // SECUREDISPLAY QUERY_TA: status 0, query_cmd_ret 0xAB.
+                                // DTM topology (2/3/4): dtm_status (+8) = 0.  Others: status 0.
+                                if taCmd = 1u && view.Read32 shm = 1u && view.Read32(shm + 4UL) = 1u && view.Read32(shm + 8UL) = 0u then
+                                    view.Write32(shm + 4UL, 0u)
+                                    view.Write32(shm + 32UL, 0xABu)
+                                else
+                                    view.Write32(shm + 8UL, 0u)
+                                ignore name
+                            | _ -> ()
+                        view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96) |> ignore   // response first
+                        view.Write32(fenceMc, fenceVal)                       // then the fence
+                        rptr <- (rptr + 16u) % sizeDw
 
     member _.Loaded(t: int) = loaded.ContainsKey t
     /// An engine's firmware slot, filled when LOAD_IP_FW delivers that type.

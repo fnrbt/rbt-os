@@ -8049,6 +8049,349 @@ let private testNavi22RbSizeBounds () =
         (sdma0Ok && sdma1Ok && cpOk)
         $"sdma0={sdma0Ok} sdma1={sdma1Ok} cp={cpOk}({cpBadOk}/{cpMinOk}/{cpMaxOk})"
 
+let private testVegaEngineReadFaults (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let host = TestHost(4 * 1048576)
+    let clock = ManualClock()
+    let lintMsgs = ResizeArray<string>()
+    let lint = Lint(fun m -> lintMsgs.Add m)
+    let regs = RegFile(int (opts.Chip.MmioBarSize / 4L), fun _ _ -> ())
+    let ctx =
+        { Chip = opts.Chip; Opts = opts; Regs = regs; Host = host; Clock = clock
+          VramBase = AmdOptions.vramBase opts; VramSize = 16UL * 1048576UL; Linter = lint }
+    let mem = PhysMem(host)
+    let gmc = Gmc9(ctx, mem)
+    let ih = Ih4(ctx, mem)
+    let gfx = Gfx9(ctx, gmc, ih)
+    let psp = Psp10(ctx, gmc)
+    let vcn = Vcn1(ctx, gmc, ih)
+    let smu = Smu10(ctx, gmc)
+    gmc.Reset(); ih.Reset(); gfx.Reset(); psp.Reset(); vcn.Reset(); smu.Reset()
+
+    let gartPt = 0x12_0000UL
+    let pRing = 0x12_1000UL      // VA 0x0000
+    let pIb = 0x12_2000UL        // VA 0x1000
+    let pData = 0x12_3000UL      // VA 0x2000
+    let pTmr = 0x12_4000UL       // VA 0x3000
+    let pExtra = 0x12_5000UL     // VA 0x4000 (starts unmapped)
+    let pFault = 0x12_6000UL     // VA 0x5000 (starts unmapped)
+    let setGart idx pte = host.W64(gartPt + uint64 (idx * 8), pte)
+    for (ptbLo, ptbHi, sLo, sHi, eLo, eHi, c0) in
+        [ (Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_CNTL)
+          (Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32,
+           Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32,
+           Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32,
+           Gc.VM_CONTEXT0_CNTL) ] do
+        regs.Write(ptbLo, uint32 gartPt); regs.Write(ptbHi, uint32 (gartPt >>> 32))
+        regs.Write(sLo, 0u); regs.Write(sHi, 0u)
+        regs.Write(eLo, 5u); regs.Write(eHi, 0u)
+        regs.Write(c0, 1u)
+    setGart 0 (pRing ||| 1UL)
+    setGart 1 (pIb ||| 1UL)
+    setGart 2 (pData ||| 1UL)
+    setGart 3 (pTmr ||| 1UL)
+    setGart 4 0UL
+    setGart 5 0UL
+
+    let pm4Hdr op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let writePkt va v = [| pm4Hdr 0x37u 3; (2u <<< 8); uint32 va; uint32 (va >>> 32); v |]
+    let ibPkt va sz = [| pm4Hdr 0x3Fu 2; uint32 va; uint32 (va >>> 32); uint32 sz |]
+    let dmaDataPkt srcSel dstSel srcVa dstVa bytes =
+        [| pm4Hdr 0x50u 5
+           ((uint32 srcSel <<< 29) ||| (uint32 dstSel <<< 20))
+           uint32 srcVa; uint32 (srcVa >>> 32)
+           uint32 dstVa; uint32 (dstVa >>> 32)
+           uint32 bytes |]
+    let writeDws phys off (dws: uint32[]) =
+        for i = 0 to dws.Length - 1 do host.W32(phys + off + uint64 (i * 4), dws.[i])
+    let hasLint (prefix: string) = lintMsgs |> Seq.exists (fun m -> m.StartsWith(prefix))
+
+    // 1. Gfx9.loadIb (top-level & nested) + DMA_DATA (SRC_SEL 0 & 3) read-fault propagation.
+    regs.Write(Gc.CP_PFP_UCODE_DATA, 1u)
+    regs.Write(Gc.CP_ME_RAM_DATA, 1u)
+    regs.Write(Gc.CP_MEC_ME1_UCODE_DATA, 1u)
+    regs.Write(Gc.CP_RB0_BASE, 0u)
+    regs.Write(Gc.CP_RB0_BASE_HI, 0u)
+    regs.Write(Gc.CP_RB0_RPTR_ADDR, 0x3000u)
+    regs.Write(Gc.CP_RB0_RPTR_ADDR_HI, 0u)
+    regs.Write(Gc.CP_RB0_CNTL, 10u) // 2048 dw
+    regs.Write(Gc.CP_ME_CNTL, 0u)
+
+    // Top-level IB fault at unmapped VA 0x5000 followed by trailing WRITE_DATA sentinel.
+    host.W32(pData, 0xDEAD_1B00u)
+    regs.Write(Gc.SCRATCH_REG0, 0x1122_3344u)
+    let rb0 = Array.concat [| ibPkt 0x5000UL 4; writePkt 0x2000UL 0xBAD0_1B01u |]
+    writeDws pRing 0UL rb0
+    let pkts0 = gfx.Packets
+    regs.Write(Gc.CP_RB0_WPTR, uint32 rb0.Length)
+    clock.Advance(1_000_000L)
+    let gfxIbFaultOk =
+        gfx.GfxFaulted &&
+        gfx.Packets = pkts0 &&
+        regs.Read(Gc.SCRATCH_REG0) = 0x1122_3344u &&
+        host.R32(pData) = 0xDEAD_1B00u &&
+        regs.Read(Gc.CP_RB0_RPTR) = 4u &&
+        hasLint "HWLINT cp_ib_fault:"
+
+    // Recover with a valid outer IB at VA 0x1000 that calls a faulted nested IB at VA 0x5000.
+    // Trailing WRITE_DATA in the outer IB must NOT run once the nested IB fails to load.
+    regs.Write(Gc.CP_RB0_RPTR, 0u)
+    let outerIb = Array.concat [| ibPkt 0x5000UL 4; writePkt 0x2000UL 0xBAD0_1B02u |]
+    writeDws pIb 0UL outerIb
+    let rb1 = ibPkt 0x1000UL outerIb.Length
+    writeDws pRing 0UL rb1
+    let pkts1 = gfx.Packets
+    regs.Write(Gc.CP_RB0_WPTR, uint32 rb1.Length)
+    clock.Advance(1_000_000L)
+    let gfxNestedIbFaultOk =
+        gfx.GfxFaulted &&
+        gfx.Packets = pkts1 &&
+        host.R32(pData) = 0xDEAD_1B00u
+
+    // DMA_DATA SRC_SEL=0 (read fault) and SRC_SEL=3 (read fault): dest must keep sentinel.
+    host.W32(pData, 0xDEAD_BEEFu)
+    let dma0 = dmaDataPkt 0 0 0x5000UL 0x2000UL 16
+    writeDws pRing 16UL dma0
+    regs.Write(Gc.CP_RB0_WPTR, uint32 (4 + dma0.Length))
+    clock.Advance(1_000_000L)
+    let gfxDma0FaultOk =
+        gfx.GfxFaulted &&
+        host.R32(pData) = 0xDEAD_BEEFu &&
+        hasLint "HWLINT cp_dma_data_fault:"
+
+    let dma3 = dmaDataPkt 3 3 0x5000UL 0x2000UL 16
+    writeDws pRing 44UL dma3
+    regs.Write(Gc.CP_RB0_WPTR, uint32 (4 + dma0.Length + dma3.Length))
+    clock.Advance(1_000_000L)
+    let gfxDma3FaultOk =
+        gfx.GfxFaulted &&
+        host.R32(pData) = 0xDEAD_BEEFu
+
+    // Map VA 0x5000 and verify DMA_DATA SRC_SEL=3 recovers cleanly.
+    setGart 5 (pFault ||| 1UL)
+    host.W32(pFault, 0x5A6B_7C8Du)
+    let dmaOkPkt = dmaDataPkt 3 3 0x5000UL 0x2000UL 4
+    writeDws pRing 72UL dmaOkPkt
+    regs.Write(Gc.CP_RB0_WPTR, uint32 (4 + dma0.Length + dma3.Length + dmaOkPkt.Length))
+    clock.Advance(1_000_000L)
+    let gfxDmaRecoverOk =
+        not gfx.GfxFaulted &&
+        host.R32(pData) = 0x5A6B_7C8Du
+    setGart 5 0UL
+
+    // 2. Psp10: GPCOM ring frame fault, cmdBuf fault, and LOAD_IP_FW read fault.
+    setGart 0 0UL // unmap ring page VA 0x0000
+    regs.Write(Mp.MP0_SMN_C2PMSG_69, 0u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_70, 0u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_71, 0x1000u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_64, 2u <<< 16) // INIT_GPCOM_RING
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let pspRingFaultOk =
+        psp.Failures = 1 &&
+        psp.Commands = 0 &&
+        hasLint "HWLINT psp_ring_fault:"
+
+    // Map ring page VA 0x0000; frame 0 points cmdMc to unmapped VA 0x5000.
+    setGart 0 (pRing ||| 1UL)
+    let writePspFrame slot cmdMc fenceMc fenceVal =
+        let off = uint64 (slot * 64)
+        host.W64(pRing + off + 0UL, cmdMc)
+        host.W64(pRing + off + 12UL, fenceMc)
+        host.W32(pRing + off + 20UL, fenceVal)
+    host.W32(pData, 0xCAFE_1111u)
+    writePspFrame 0 0x5000UL 0x2000UL 0xF00Du
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let pspCmdFaultOk =
+        psp.Failures = 2 &&
+        psp.Commands = 0 &&
+        host.R32(pData) = 0xCAFE_1111u &&
+        hasLint "HWLINT psp_cmd_fault:"
+
+    // Frame 1: valid SETUP_TMR at VA 0x1000 -> TMR at VA 0x3000 size 0x1000.
+    for i = 0 to 255 do host.W32(pIb + uint64 (i * 4), 0u)
+    host.W32(pIb + 8UL, 5u)      // SETUP_TMR
+    host.W64(pIb + 28UL, 0x3000UL)
+    host.W32(pIb + 36UL, 0x1000u)
+    writePspFrame 1 0x1000UL 0x2000UL 0xF00Eu
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let pspSetupOk = psp.Commands = 1 && host.R32(pData) = 0xF00Eu
+
+    // Frame 2: LOAD_IP_FW from unmapped VA 0x5000 -> status 0xFFFF0005, TMR untouched, not loaded.
+    for i = 0 to 255 do host.W32(pIb + uint64 (i * 4), 0u)
+    host.W32(pTmr, 0xCAFE_2222u)
+    host.W32(pIb + 8UL, 6u)      // LOAD_IP_FW
+    host.W64(pIb + 28UL, 0x5000UL)
+    host.W32(pIb + 36UL, 64u)
+    host.W32(pIb + 40UL, uint32 PspFw.SDMA0)
+    writePspFrame 2 0x1000UL 0x2000UL 0xF00Fu
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 48u)
+    let pspFwFaultOk =
+        psp.Failures = 3 &&
+        psp.Commands = 2 &&
+        not (psp.Loaded PspFw.SDMA0) &&
+        host.R32(pIb + 864UL) = 0xFFFF0005u &&
+        host.R32(pTmr) = 0xCAFE_2222u &&
+        host.R32(pData) = 0xF00Fu &&
+        hasLint "HWLINT psp_fw_fault:"
+
+    // 3. Vcn1 dec IB read fault (UVD_RBC_IB_SIZE).
+    vcn.Firmware.Load()
+    regs.Write(Vcn.UVD_LMI_RBC_RB_64BIT_BAR_LOW, 0u)
+    regs.Write(Vcn.UVD_LMI_RBC_RB_64BIT_BAR_HIGH, 0u)
+    regs.Write(Vcn.UVD_RBC_RB_CNTL, 0u)
+    regs.Write(Vcn.UVD_RBC_RB_RPTR, 0u)
+    regs.Write(Vcn.UVD_CONTEXT_ID, 0x7777_8888u)
+    regs.Write(Vcn.UVD_SOFT_RESET, 0u)
+    regs.Write(Vcn.UVD_VCPU_CNTL, 0x200u)
+    let vcnPkt0 reg v = [| uint32 reg; v |]
+    let vcnBatch =
+        Array.concat
+            [| vcnPkt0 Vcn.UVD_LMI_RBC_IB_64BIT_BAR_LOW 0x5000u
+               vcnPkt0 Vcn.UVD_LMI_RBC_IB_64BIT_BAR_HIGH 0u
+               vcnPkt0 Vcn.UVD_LMI_RBC_IB_VMID 0u
+               vcnPkt0 Vcn.UVD_RBC_IB_SIZE 4u |]
+    writeDws pRing 0UL vcnBatch
+    regs.Write(Vcn.UVD_RBC_RB_WPTR, uint32 vcnBatch.Length)
+    clock.Advance(1_000_000L)
+    let vcnFaultOk =
+        regs.Read(Vcn.UVD_RBC_RB_RPTR) = uint32 vcnBatch.Length &&
+        regs.Read(Vcn.UVD_CONTEXT_ID) = 0x7777_8888u &&
+        hasLint "HWLINT vcn_ib_fault:"
+    // Map VA 0x5000 with a valid dec IB that updates UVD_CONTEXT_ID.
+    setGart 5 (pFault ||| 1UL)
+    writeDws pFault 0UL (Array.concat [| vcnPkt0 Vcn.UVD_CONTEXT_ID 0x55AA_1234u; [| 0u; 0u |] |])
+    writeDws pRing (uint64 (vcnBatch.Length * 4)) (vcnPkt0 Vcn.UVD_RBC_IB_SIZE 4u)
+    regs.Write(Vcn.UVD_RBC_RB_WPTR, uint32 (vcnBatch.Length + 2))
+    clock.Advance(1_000_000L)
+    let vcnRecoverOk = regs.Read(Vcn.UVD_CONTEXT_ID) = 0x55AA_1234u
+    setGart 5 0UL
+
+    // 4. Smu10 TABLE_WATERMARKS read fault (does not clobber valid table, returns Result_Failed).
+    let smuSend msg arg =
+        regs.Write(Mp.MP1_SMN_C2PMSG_82, arg)
+        regs.Write(Mp.MP1_SMN_C2PMSG_66, msg)
+        regs.Read(Mp.MP1_SMN_C2PMSG_90)
+    host.W32(pData, 0x1122_3344u)
+    host.W32(pData + 120UL, 0xAABB_CCDDu)
+    ignore (smuSend Ppsmc.SetDriverDramAddrHigh 0u)
+    ignore (smuSend Ppsmc.SetDriverDramAddrLow 0x2000u)
+    let smuLoadOk = smuSend Ppsmc.TransferTableDram2Smu Smu10Tables.TABLE_WATERMARKS = Ppsmc.Result_OK
+    ignore (smuSend Ppsmc.SetDriverDramAddrLow 0x5000u) // unmapped VA
+    let smuFaultResp = smuSend Ppsmc.TransferTableDram2Smu Smu10Tables.TABLE_WATERMARKS
+    let smuFaultLint = hasLint "HWLINT smu_table_fault:"
+    host.W32(pTmr, 0u)
+    host.W32(pTmr + 120UL, 0u)
+    ignore (smuSend Ppsmc.SetDriverDramAddrLow 0x3000u)
+    let smuReadbackOk =
+        smuSend Ppsmc.TransferTableSmu2Dram Smu10Tables.TABLE_WATERMARKS = Ppsmc.Result_OK &&
+        host.R32(pTmr) = 0x1122_3344u &&
+        host.R32(pTmr + 120UL) = 0xAABB_CCDDu
+    let smuOk = smuLoadOk && smuFaultResp = Ppsmc.Result_Failed && smuFaultLint && smuReadbackOk
+
+    let gfxOk = gfxIbFaultOk && gfxNestedIbFaultOk && gfxDma0FaultOk && gfxDma3FaultOk && gfxDmaRecoverOk
+    let pspOk = pspRingFaultOk && pspCmdFaultOk && pspSetupOk && pspFwFaultOk
+    let vcnOk = vcnFaultOk && vcnRecoverOk
+    check $"{chipName} Vega Gfx9/Psp10/Vcn1/Smu10 ReadBytes fault propagation"
+        (gfxOk && pspOk && vcnOk && smuOk)
+        $"gfx={gfxOk}({gfxIbFaultOk}/{gfxNestedIbFaultOk}/{gfxDma0FaultOk}/{gfxDma3FaultOk}/{gfxDmaRecoverOk}) psp={pspOk}({pspRingFaultOk}/{pspCmdFaultOk}/{pspSetupOk}/{pspFwFaultOk}) vcn={vcnOk}({vcnFaultOk}/{vcnRecoverOk}) smu={smuOk}({smuLoadOk}/{smuFaultResp:x}/{smuFaultLint}/{smuReadbackOk})"
+
+let private testNavi22HqdSizeBoundsAndKiqPending () =
+    let logs = Collections.Generic.List<string>()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.RaiseVector _ = ()
+            member _.IrqMode() = 1
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg }
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    let mem = SparseNavi22Memory(dev.VramSize)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 8
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let gc1Off off = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 off) * 4UL
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let db64 (dwOff: int) (v: uint64) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 8), v) |> ignore
+        dev.BarWrite(2, uint64 dwOff * 4UL, buf, 8)
+    let selectMec me pipe queue = (uint32 me <<< 2) ||| uint32 pipe ||| (uint32 queue <<< 8)
+    let pm4Hdr op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let writeGfxPkt addr target v =
+        mem.Write32(addr + 0UL, pm4Hdr 0x37u 3)
+        mem.Write32(addr + 4UL, 2u <<< 8)
+        mem.Write32(addr + 8UL, uint32 target)
+        mem.Write32(addr + 12UL, uint32 (target >>> 32))
+        mem.Write32(addr + 16UL, v)
+    let hasUnmatchedDb (dwOff: int) =
+        let needle = $"BAR2 write 0x{uint64 dwOff * 4UL:x}"
+        logs |> Seq.exists (fun m -> m.Contains needle)
+
+    let kiqRb = 0x1304_0000UL
+    let scratch = 0x1305_0000UL
+    writeGfxPkt kiqRb scratch 0x7100_0001u
+    mem.Write32(scratch, 0u)
+
+    set (gc1Off Navi22Regs.RLC_CP_SCHEDULERS) 0x80u // KIQ = ME1, pipe 0, queue 0
+    set (gcOff Navi22Regs.CP_MEC_CNTL) 0u
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 0)
+    set (gcOff Navi22Regs.CP_HQD_VMID) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (kiqRb >>> 8))
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (kiqRb >>> 40))
+    set (gcOff Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x30u <<< 2))
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 5u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+
+    // Invalid CP_HQD_PQ_CONTROL values outside [3..19] must clamp hqdSizeDw to 0 and keep kiqPending false.
+    let mutable badOk = true
+    let mutable dbIdx = 0x70
+    for badShift in [| 0u; 2u; 20u; 62u; 63u |] do
+        set (gcOff Navi22Regs.CP_HQD_ACTIVE) 0u
+        set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) badShift
+        set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+        set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 5u
+        set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+        db64 0x30 5UL
+        let beforeCount = logs.Count
+        db64 dbIdx 1UL
+        let unmatched = logs.Count > beforeCount && hasUnmatchedDb dbIdx
+        dbIdx <- dbIdx + 1
+        if dev.HqdExecuted(1, 0, 0) <> 0L || dev.HqdFaulted(1, 0, 0) || mem.Read32 scratch <> 0u || not unmatched then
+            badOk <- false
+
+    // Min valid CP_HQD_PQ_CONTROL = 3 (16 dw = 64 B) executes cleanly.
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 3u
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 0u
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    db64 0x30 5UL
+    let minOk =
+        not (dev.HqdFaulted(1, 0, 0)) &&
+        dev.HqdExecuted(1, 0, 0) = 1L &&
+        dev.HqdRptr(1, 0, 0) = 5UL &&
+        mem.Read32 scratch = 0x7100_0001u
+
+    // Max valid CP_HQD_PQ_CONTROL = 19 (0x100000 dw = 4 MiB) executes cleanly.
+    writeGfxPkt (kiqRb + 20UL) scratch 0x7100_0002u
+    set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 19u
+    db64 0x30 10UL
+    let maxOk =
+        not (dev.HqdFaulted(1, 0, 0)) &&
+        dev.HqdExecuted(1, 0, 0) = 2L &&
+        dev.HqdRptr(1, 0, 0) = 10UL &&
+        mem.Read32 scratch = 0x7100_0002u
+
+    check "Navi22 hqdSizeDw bounds & kiqPending invalid RB_SIZE guard"
+        (badOk && minOk && maxOk)
+        $"bad={badOk} min={minOk} max={maxOk}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -8093,9 +8436,11 @@ let main argv =
             testNavi22SimultaneousFaultAndCrashOnRetryStress ()
             testNavi22MecSimultaneousFaultAndMapWptrFault ()
             testNavi22RbSizeBounds ()
+            testNavi22HqdSizeBoundsAndKiqPending ()
         else
             run c
             testVegaWraparoundRegressions c
             testVegaRingFetchReadFaults c
+            testVegaEngineReadFaults c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

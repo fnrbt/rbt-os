@@ -35,6 +35,7 @@ module Ppsmc =
     let Count = 0x42u
     let Result_OK = 0x1u
     let Result_UnknownCmd = 0xFEu
+    let Result_Failed = 0xFFu
 
 /// Clock table the SMU firmware reports (DpmClocks_t, 160 bytes): {Freq MHz, Vol mV}.
 module Smu10Tables =
@@ -100,9 +101,14 @@ type Smu10(ctx: Ctx, gmc: Gmc9) =
             ok 0u
         | 0x1Du ->
             if arg = Smu10Tables.TABLE_WATERMARKS then
-                watermarks <- Array.zeroCreate 124
-                view.ReadBytes(dramAddr, watermarks, 0, 124) |> ignore
-            ok 0u
+                let tmp = Array.zeroCreate<byte> 124
+                if view.ReadBytes(dramAddr, tmp, 0, 124) then
+                    watermarks <- tmp
+                    ok 0u
+                else
+                    ctx.Lint("smu_table_fault", string arg, $"SMU: TABLE_WATERMARKS read fault at 0x{dramAddr:x} (124 bytes)")
+                    Ppsmc.Result_Failed, 0u
+            else ok 0u
         | 0x1Eu -> ok 0u                                   // DeviceDriverReset (mode 2)
         | 0x2Au -> ok (if gfxOff then 0u else max hardMinGfx (min softMaxGfx gfxMaxMhz))
         | 0x2Bu -> ok 1200u

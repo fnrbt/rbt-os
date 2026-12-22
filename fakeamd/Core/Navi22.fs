@@ -1848,7 +1848,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let hqdBase (q: Navi22HqdQueue) =
         (uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_BASE] <<< 8) |||
         (uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_BASE_HI] <<< 40)
-    let hqdSizeDw (q: Navi22HqdQueue) = 2UL <<< int (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_CONTROL] &&& 0x3Fu)
+    let hqdSizeDw (q: Navi22HqdQueue) =
+        // Require ring size in [16 dw (64 B), 0x100000 dw (4 MiB)] (parity with Gfx9.sizeDwOf / cpRbSizeDw;
+        // avoids 2UL <<< 63 = 0UL divide-by-zero and huge allocations).
+        let bits = int (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_CONTROL] &&& 0x3Fu)
+        if bits < 3 || bits > 19 then 0UL else 2UL <<< bits
     let hqdVmid (q: Navi22HqdQueue) = int (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_VMID] &&& 0xFu)
     let hqdDoorbell (q: Navi22HqdQueue) =
         let c = q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL]
@@ -1865,9 +1869,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         (s &&& 0x80u <> 0u) && q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
     let kiqPending () =
         hqdQueues.Values |> Seq.exists (fun q ->
-            let sizeDw = max 1UL (hqdSizeDw q)
+            let sizeDw = hqdSizeDw q
             isKiq q && hqdActive q && not (mecHalted q.Me) &&
-            (not q.IbStack.IsEmpty || q.Rptr % sizeDw <> q.Wptr % sizeDw))
+            (not q.IbStack.IsEmpty || (sizeDw >= 16UL && q.Rptr % sizeDw <> q.Wptr % sizeDw)))
     let hqdMqdPollAddr (q: Navi22HqdQueue) =
         mcPair (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR] &&& 0xFFFFFFFCu)
                q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR_HI]

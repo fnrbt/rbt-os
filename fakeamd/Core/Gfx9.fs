@@ -358,11 +358,23 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 ctx.Lint("pm4_dma_data_dst", string dstSel, $"""CP {q.Name}: DMA_DATA DST_SEL {dstSel} not modelled""")
             elif bytes > 0 then
                 let b = Array.zeroCreate<byte> bytes
-                (match srcSel with
-                 | 2u -> let pat = BitConverter.GetBytes(dw 2) in (for i in 0 .. bytes - 1 do b.[i] <- pat.[i &&& 3])
-                 | 0u | 3u -> view.ReadBytes(mc (dw 2) (dw 3), b, 0, bytes) |> ignore
-                 | s -> ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled"""))
-                view.WriteBytes(dst, b, 0, bytes) |> ignore
+                let ready =
+                    match srcSel with
+                    | 2u ->
+                        let pat = BitConverter.GetBytes(dw 2)
+                        for i in 0 .. bytes - 1 do b.[i] <- pat.[i &&& 3]
+                        true
+                    | 0u | 3u ->
+                        let src = mc (dw 2) (dw 3)
+                        if view.ReadBytes(src, b, 0, bytes) then true
+                        else
+                            q.Faulted <- true
+                            ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA read fault at 0x{src:x} ({bytes} B, vmid {view.Vmid})")
+                            false
+                    | s ->
+                        ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled""")
+                        false
+                if ready then view.WriteBytes(dst, b, 0, bytes) |> ignore
             Ok len
         | 0xA2u ->                                                     // MAP_QUEUES (KIQ)
             let c = dw 1
@@ -426,12 +438,16 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             elif h &&& 1u <> 0u && q.Me = 0 && not gfxPredicate then Ok (cnt + 2)
             else exec3 q view buf p n h cnt op (cnt + 2)
 
-    let loadIb (addr: uint64) (size: int) (vmid: int) =
+    let loadIb (q: CpQueue) (addr: uint64) (size: int) (vmid: int) : uint32[] option =
         let b = Array.zeroCreate<byte> (size * 4)
-        views.[vmid].ReadBytes(addr, b, 0, b.Length) |> ignore
-        let d = Array.zeroCreate<uint32> size
-        Buffer.BlockCopy(b, 0, d, 0, b.Length)
-        d
+        if not (views.[vmid].ReadBytes(addr, b, 0, b.Length)) then
+            q.Faulted <- true
+            ctx.Lint("cp_ib_fault", q.Name, $"CP {q.Name}: IB read fault at 0x{addr:x} ({size} dw, vmid {vmid})")
+            None
+        else
+            let d = Array.zeroCreate<uint32> size
+            Buffer.BlockCopy(b, 0, d, 0, b.Length)
+            Some d
 
     // PAL implements loops by chaining back to a conditional IB. Yield
     // between blocks so even a loop waiting for another engine can progress.
@@ -458,7 +474,12 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         ctx.Lint("pm4_ib_depth", q.Name, $"CP {q.Name}: IB nesting deeper than the CP supports")
                     else
                         let stack = if resume then (buf, p, vmid) :: rest else rest
-                        pending <- (loadIb a sz vmid, 0, vmid) :: stack
+                        match loadIb q a sz vmid with
+                        | Some d -> pending <- (d, 0, vmid) :: stack
+                        | None ->
+                            // Abort cleanly without executing zero-filled dwords.
+                            pending <- []
+                            blocked <- false
                         p <- buf.Length
             if blocked then
                 q.Ibs <- (buf, p, vmid) :: rest
@@ -508,9 +529,15 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                             | Partial -> stop <- true
                             | Ib (a, sz, v, len, _) ->
                                 p <- p + len
-                                q.Ibs <- [ (loadIb a sz v, 0, v) ]
-                                result <- runIbs q ibBudget
-                                stop <- result <> Idle
+                                match loadIb q a sz v with
+                                | Some d ->
+                                    q.Ibs <- [ (d, 0, v) ]
+                                    result <- runIbs q ibBudget
+                                    stop <- result <> Idle
+                                | None ->
+                                    q.Ibs <- []
+                                    result <- Idle
+                                    stop <- true
                         q.Rptr <- (rp + uint64 (min p avail)) % size
                         reportRptr q
                         result
