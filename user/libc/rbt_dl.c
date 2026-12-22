@@ -389,7 +389,7 @@ static const rbt_dl_seg_t *dl_find_seg_const(const rbt_dl_mod_t *mod,
         }
         uint64_t rel = vaddr - seg->p_vaddr;
         if (access_len == 0U) {
-            if (rel <= seg->p_memsz) {
+            if (rel < seg->p_memsz) {
                 if (out_seg_off != NULL) {
                     *out_seg_off = (vaddr - seg->vaddr_start);
                 }

@@ -4,17 +4,26 @@ SANFLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g
 
 LIB_SRC := rbt_posix.c
 ADAPTER_SRC := rbt_posix_pal_adapter.c
+DL_SRC := rbt_dl.c
+DL_PAL_SRC := rbt_dl_pal.c
 TEST_SRC := test_posix_libc.c
 TEST_PAL_SRC := test_posix_pal_adapter.c
+TEST_DL_SRC := test_dl.c
+TEST_DL_PAL_SRC := test_dl_pal.c
 BIN := test_posix_libc
 BIN_SAN := test_posix_libc_asan
 BIN_PAL := test_posix_pal_adapter
 BIN_PAL_SAN := test_posix_pal_adapter_asan
+BIN_DL := test_dl
+BIN_DL_SAN := test_dl_asan
+BIN_DL_PAL := test_dl_pal
+BIN_DL_PAL_SAN := test_dl_pal_asan
 ADAPTER_OBJ := rbt_posix_pal_adapter.o
+DL_PAL_OBJ := rbt_dl_pal.o
 
 .PHONY: all test test-asan test-pal-obj check clean
 
-all: $(BIN) $(BIN_PAL)
+all: $(BIN) $(BIN_PAL) $(BIN_DL) $(BIN_DL_PAL)
 
 $(BIN): $(LIB_SRC) $(TEST_SRC) rbt_posix.h
 	$(CC) $(CFLAGS) $(LIB_SRC) $(TEST_SRC) -o $(BIN)
@@ -28,18 +37,35 @@ $(BIN_PAL): $(LIB_SRC) $(ADAPTER_SRC) $(TEST_PAL_SRC) rbt_posix.h rbt_posix_pal_
 $(BIN_PAL_SAN): $(LIB_SRC) $(ADAPTER_SRC) $(TEST_PAL_SRC) rbt_posix.h rbt_posix_pal_adapter.h ../dotnet-pal/rbt_pal.h
 	$(CC) $(CFLAGS) $(SANFLAGS) -DRBT_PAL_HOST_MOCK $(LIB_SRC) $(ADAPTER_SRC) $(TEST_PAL_SRC) -o $(BIN_PAL_SAN)
 
-test-pal-obj: $(ADAPTER_SRC) rbt_posix.h rbt_posix_pal_adapter.h ../dotnet-pal/rbt_pal.h
-	$(CC) $(CFLAGS) -c $(ADAPTER_SRC) -o $(ADAPTER_OBJ)
+$(BIN_DL): $(DL_SRC) $(TEST_DL_SRC) rbt_dl.h
+	$(CC) $(CFLAGS) $(DL_SRC) $(TEST_DL_SRC) -o $(BIN_DL)
 
-test: $(BIN) $(BIN_PAL)
+$(BIN_DL_SAN): $(DL_SRC) $(TEST_DL_SRC) rbt_dl.h
+	$(CC) $(CFLAGS) $(SANFLAGS) $(DL_SRC) $(TEST_DL_SRC) -o $(BIN_DL_SAN)
+
+$(BIN_DL_PAL): $(LIB_SRC) $(ADAPTER_SRC) $(DL_SRC) $(DL_PAL_SRC) $(TEST_DL_PAL_SRC) rbt_posix.h rbt_posix_pal_adapter.h rbt_dl.h rbt_dl_pal.h ../dotnet-pal/rbt_pal.h
+	$(CC) $(CFLAGS) -DRBT_PAL_HOST_MOCK $(LIB_SRC) $(ADAPTER_SRC) $(DL_SRC) $(DL_PAL_SRC) $(TEST_DL_PAL_SRC) -o $(BIN_DL_PAL)
+
+$(BIN_DL_PAL_SAN): $(LIB_SRC) $(ADAPTER_SRC) $(DL_SRC) $(DL_PAL_SRC) $(TEST_DL_PAL_SRC) rbt_posix.h rbt_posix_pal_adapter.h rbt_dl.h rbt_dl_pal.h ../dotnet-pal/rbt_pal.h
+	$(CC) $(CFLAGS) $(SANFLAGS) -DRBT_PAL_HOST_MOCK $(LIB_SRC) $(ADAPTER_SRC) $(DL_SRC) $(DL_PAL_SRC) $(TEST_DL_PAL_SRC) -o $(BIN_DL_PAL_SAN)
+
+test-pal-obj: $(ADAPTER_SRC) $(DL_PAL_SRC) rbt_posix.h rbt_posix_pal_adapter.h rbt_dl.h rbt_dl_pal.h ../dotnet-pal/rbt_pal.h
+	$(CC) $(CFLAGS) -c $(ADAPTER_SRC) -o $(ADAPTER_OBJ)
+	$(CC) $(CFLAGS) -c $(DL_PAL_SRC) -o $(DL_PAL_OBJ)
+
+test: $(BIN) $(BIN_PAL) $(BIN_DL) $(BIN_DL_PAL)
 	./$(BIN)
 	./$(BIN_PAL)
+	./$(BIN_DL)
+	./$(BIN_DL_PAL)
 
-test-asan: $(BIN_SAN) $(BIN_PAL_SAN)
+test-asan: $(BIN_SAN) $(BIN_PAL_SAN) $(BIN_DL_SAN) $(BIN_DL_PAL_SAN)
 	./$(BIN_SAN)
 	./$(BIN_PAL_SAN)
+	./$(BIN_DL_SAN)
+	./$(BIN_DL_PAL_SAN)
 
 check: test test-asan test-pal-obj
 
 clean:
-	rm -f $(BIN) $(BIN_SAN) $(BIN_PAL) $(BIN_PAL_SAN) $(ADAPTER_OBJ)
+	rm -f $(BIN) $(BIN_SAN) $(BIN_PAL) $(BIN_PAL_SAN) $(BIN_DL) $(BIN_DL_SAN) $(BIN_DL_PAL) $(BIN_DL_PAL_SAN) $(ADAPTER_OBJ) $(DL_PAL_OBJ)
