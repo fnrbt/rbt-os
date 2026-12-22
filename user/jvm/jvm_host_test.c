@@ -1660,6 +1660,85 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 12: StringBuilder.insert(I/J/C), String.isEmpty/concat/lastIndexOf, Arrays.copyOfRange([I/[B) ===== */
+    {
+        static jvm_class_t c_w12, c_w12_bad;
+        CHECK(load_class(&vm, &c_w12, g_class_Wave12Test, sizeof(g_class_Wave12Test)) == 0, "load Wave12Test");
+        CHECK(load_class(&vm, &c_w12_bad, g_class_Wave12BadOps, sizeof(g_class_Wave12BadOps)) == 0, "load Wave12BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave12Test", "sbInsertIntTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave12Test.sbInsertIntTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave12Test", "sbInsertLongTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave12Test.sbInsertLongTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave12Test", "sbInsertCharTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave12Test.sbInsertCharTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave12Test", "stringIsEmptyConcatTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave12Test.stringIsEmptyConcatTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave12Test", "stringLastIndexOfTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave12Test.stringLastIndexOfTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave12Test", "arraysCopyOfRangeTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave12Test.arraysCopyOfRangeTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave12Test", "wave12ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1048575,
+              "Wave12Test.wave12ErrorsCaught() == 1048575");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w12_bad_ops[] = {
+            { "sbInsertIntWithObjOff",      JVM_ERR_VERIFY },
+            { "sbInsertIntWithObjVal",      JVM_ERR_VERIFY },
+            { "sbInsertLongWithIntVal",     JVM_ERR_VERIFY },
+            { "sbInsertCharWithObjVal",     JVM_ERR_VERIFY },
+            { "stringConcatWithNonString",  JVM_ERR_VERIFY },
+            { "stringLastIndexOfWithObj",   JVM_ERR_VERIFY },
+            { "copyOfRangeIntOnByteArray",  JVM_ERR_VERIFY },
+            { "copyOfRangeByteOnBoolArray", JVM_ERR_VERIFY },
+            { "copyOfRangeByteOnIntArray",  JVM_ERR_VERIFY },
+            { "copyOfRangeIntWithObjFrom",  JVM_ERR_VERIFY },
+            { "copyOfRangeIntWithObjTo",    JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w12_bad_ops) / sizeof(w12_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave12BadOps", w12_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave12BadOps.%s rejected with %d",
+                     w12_bad_ops[i].name, (int)w12_bad_ops[i].want);
+            CHECK(rc == w12_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for StringBuilder.insert(I/J/C), String.concat/isEmpty/lastIndexOf, Arrays.copyOfRange. */
+        size_t w12_cap = 16384U;
+        uint8_t *w12_buf = (uint8_t *)malloc(w12_cap);
+        CHECK(w12_buf != NULL, "malloc w12 gc stress arena");
+        if (w12_buf != NULL) {
+            static jvm_vm_t w12vm;
+            static jvm_class_t w12c;
+            CHECK(jvm_vm_init(&w12vm, w12_buf, w12_cap, NULL) == JVM_OK, "w12vm init");
+            CHECK(load_class(&w12vm, &w12c, g_class_Wave12Test, sizeof(g_class_Wave12Test)) == 0,
+                  "w12vm load Wave12Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w12vm, "Wave12Test", "wave12GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave12GcStress(300) == 45150");
+            CHECK(w12vm.gc_runs > 0U, "wave12GcStress triggered GC");
+            CHECK(w12vm.bytes_allocated > w12_cap, "wave12GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w12vm);
+            CHECK(w12vm.objs_used == 0U && w12vm.free_count == 0U &&
+                  w12vm.bytes_reclaimed == w12vm.bytes_allocated,
+                  "w12vm wave12GcStress reclaimed 100% of slots and payload bytes");
+            free(w12_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
