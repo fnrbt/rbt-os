@@ -101,7 +101,7 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
         | 4 -> regs.Write(a, uint32 v)
         | 8 -> regs.Write(a, uint32 v); regs.Write(a + 1, uint32 (v >>> 32))
         | _ ->
-            if a >= 0 && a < regs.Size then
+            if len > 0 && len < 4 && a >= 0 && a < regs.Size then
                 // sub-dword: read-modify-write of the backing value
                 let sh = int (off &&& 3UL) * 8
                 let mask = ((1UL <<< (len * 8)) - 1UL) <<< sh
@@ -110,6 +110,9 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
 
     let mutable ioIndex = 0u
     let mutable ioIndexHi = 0u
+    let ioRegAddr () =
+        let dw = ((uint64 ioIndexHi <<< 31) ||| uint64 (ioIndex &&& 0x7FFFFFFFu)) >>> 2
+        if dw < uint64 regs.Size then int dw else -1
 
     let reset () =
         regs.Reset()
@@ -140,7 +143,7 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
             let v =
                 match off with
                 | 0UL -> ioIndex
-                | 4UL -> regs.Read(int (((uint64 ioIndexHi <<< 31) ||| uint64 (ioIndex &&& 0x7FFFFFFFu)) >>> 2))
+                | 4UL -> regs.Read(ioRegAddr ())
                 | 0x18UL -> ioIndexHi
                 | _ -> 0u
             writeLe buf len (uint64 v)
@@ -155,7 +158,7 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
             let v = uint32 (readLe buf len)
             match off with
             | 0UL -> ioIndex <- v
-            | 4UL -> regs.Write(int (((uint64 ioIndexHi <<< 31) ||| uint64 (ioIndex &&& 0x7FFFFFFFu)) >>> 2), v)
+            | 4UL -> regs.Write(ioRegAddr (), v)
             | 0x18UL -> ioIndexHi <- v
             | _ -> ()
         | 2 ->

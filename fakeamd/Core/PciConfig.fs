@@ -21,7 +21,7 @@ type PciConfig(?discrete: bool) =
     static member MsiOff = 0xA0
     static member MsixOff = 0xC0
     static member HostOwned(off: int, len: int) =
-        (off < 0xA0 + 0x18 && off + len > 0xA0) || (off < 0xC0 + 12 && off + len > 0xC0)
+        len > 0 && ((off < 0xA0 + 0x18 && off > 0xA0 - len) || (off < 0xC0 + 12 && off > 0xC0 - len))
 
     member _.Init() =
         System.Array.Clear cfg
