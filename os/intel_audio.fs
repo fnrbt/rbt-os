@@ -79,13 +79,15 @@ type DisplayAudio =
       mutable WellOwned: bool
       mutable UseSwDpMaud: bool
       mutable FreqCntrl: int
+      mutable LastTsCdclk: int
       mutable Initialized: bool }
 
 let displayAudioState wire =
     { Wire = wire; Slots = [| -1; -1; -1; -1 |]
       Clocks = Array.zeroCreate 4; Tmds = Array.zeroCreate 4; Rates = Array.zeroCreate 4
       Eld = Array.zeroCreate (4 * adEldMax); EldLength = Array.zeroCreate 4
-      PowerRefs = 0; WellOwned = false; UseSwDpMaud = false; FreqCntrl = -1; Initialized = false }
+      PowerRefs = 0; WellOwned = false; UseSwDpMaud = false; FreqCntrl = -1
+      LastTsCdclk = -1; Initialized = false }
 
 let adEdid (s: int) (i: int) = mdEdidAt s i
 
@@ -261,7 +263,8 @@ let private adNotify (a: DisplayAudio) (port: int) =
 // Re-program AUD_TS_CDCLK_M/N on display 13+ after a runtime CDCLK change
 // (cdclk_change_post).  Safe no-op when audio is uninitialized, displayVer < 13,
 // the audio power well is down or unreadable, or newCdclk is non-positive /
-// below 400 kHz / -1.
+// below 400 kHz / -1.  Records LastTsCdclk only after programming so adPowerGet
+// can catch up when PW_2 comes back up.
 let adOnCdclkChange (a: DisplayAudio) (newCdclk: int) =
     if a.Initialized then
         let ver = (mdI ()).DisplayVer
@@ -270,6 +273,7 @@ let adOnCdclkChange (a: DisplayAudio) (newCdclk: int) =
             if tsN > 0 && IntelScanout.audioWellIsOn (intelRd (regPwrCtl * 1<regoff>)) (mdI ()).PowerWells then
                 intelWr (regAudTsCdclkN * 1<regoff>) tsN
                 intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
+                a.LastTsCdclk <- newCdclk
 
 // intel_audio_component_init + cdclk_change_post: AUD_FREQ_CNTRL value to
 // restore at get_power (BIOS value on Gen9..11, AUD_FREQ_GEN12 on Gen12+);
@@ -433,12 +437,17 @@ let private adTrOfPort (a: DisplayAudio) (port: int) =
 // Audio power: PW_3 on display 12 (tgl_pwdoms_pw_3), PW_2 on display 13
 // (xelpd_pwdoms_pw_2) and display 9 (skl_power_wells_main) hold
 // POWER_DOMAIN_AUDIO_PLAYBACK.  AUD_PIN_BUF_CTL is Gen12+ only.
+// On display 13+, also syncs deferred AUD_TS_CDCLK_M/N if PW_2 was brought up
+// or mdCdclk changed while PW_2 was down.
 let private adPowerGet (a: DisplayAudio) =
     if a.PowerRefs > 0 then
         a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs 1
     else
         let ver = (mdI ()).DisplayVer
-        let idx = IntelScanout.audioPowerWellIdx (mdI ()).PowerWells
+        let wells = (mdI ()).PowerWells
+        let idx = IntelScanout.audioPowerWellIdx wells
+        let wasInit = a.Initialized
+        let pwrWasOn = wasInit && ver >= 13 && IntelScanout.audioWellIsOn (intelRd (regPwrCtl * 1<regoff>)) wells
         if adAcquireWell a idx = 1 then
             adInitOnce a
             if a.FreqCntrl <> -1 then
@@ -447,6 +456,8 @@ let private adPowerGet (a: DisplayAudio) =
                 let curBuf = intelRd (regAudPinBufCtl * 1<regoff>)
                 if curBuf <> -1 then
                     intelWr (regAudPinBufCtl * 1<regoff>) (curBuf ||| (1 <<< 31))
+            if wasInit && ver >= 13 && (not pwrWasOn || a.LastTsCdclk <> mdCdclk) then
+                adOnCdclkChange a mdCdclk
             a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs 1
         else
             putS "[AUDIO] power well unavailable for get_power\n"

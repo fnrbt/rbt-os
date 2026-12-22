@@ -576,11 +576,22 @@ let mdEdpAuxBlcPreserveBiosFreq (port: int) (curMode: int) =
         elif act = 1 then true
         else false
 
+// Resolve eDP AUX backlight PWM frequency setting for bring-up: apply
+// vbtBlcHz when requested, otherwise preserve BIOS 0x721[3]/0x728 when
+// curMode is readable.  Mirrors the freqOk branch in gpu_intel.fs
+// intelAuxBlcInitEx.
+let mdEdpAuxBlcResolveFreq (port: int) (curMode: int) =
+    if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then
+        mdEdpAuxBlcApplyFreq port vbtBlcHz = 1
+    elif intelAuxBlcFreqAuxCap = 1 && curMode >= 0 then
+        mdEdpAuxBlcPreserveBiosFreq port curMode
+    else false
+
 // Enable eDP AUX backlight.  Opt-in vblankSync (gated by 0x702[7]) is applied
 // on bring-up and on alreadyDpcd && alreadyOn when brightness readback fails
 // (pct < 0); a readable already-on backlight keeps firmware state with zero
 // DPCD writes.  When pct < 0, vbtBlcHz > 0 is re-applied or BIOS 0x721[3]/0x728
-// is preserved, matching gpu_intel.fs intelAuxBlcInit.
+// is preserved via mdEdpAuxBlcResolveFreq, matching gpu_intel.fs intelAuxBlcInitEx.
 let mdEdpAuxBlcOnEx (s: int) (vblankSync: bool) =
     if mdEdpAuxBlcProbe s = 1 then
         let port = moPort s
@@ -602,12 +613,7 @@ let mdEdpAuxBlcOnEx (s: int) (vblankSync: bool) =
             gpuBrightnessPct <- pct
             1
         else
-            let freqOk =
-                if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then
-                    mdEdpAuxBlcApplyFreq port vbtBlcHz = 1
-                elif intelAuxBlcFreqAuxCap = 1 && curMode >= 0 then
-                    mdEdpAuxBlcPreserveBiosFreq port curMode
-                else false
+            let freqOk = mdEdpAuxBlcResolveFreq port curMode
             if mdEdpAuxBlcSetPct port 100 = 1 then
                 mdEdpAuxBlcEnableEx port true freqOk wantVblank
             else 0
