@@ -290,15 +290,48 @@ int jvm_pkg_read_via_asset_api(
     const uint8_t **out_bytes,
     size_t *out_len);
 
+/* Capability-scoped VfsScope rights & bounds (matching rbt_pal.h ABI). */
+#define JVM_VFS_RIGHT_READ        (1U << 0)
+#define JVM_VFS_RIGHT_WRITE       (1U << 1)
+#define JVM_VFS_NAME_MAX          56U
+#define JVM_VFS_MAX_LIST_ENTRIES  32U
+#define JVM_VFS_MAX_PATH_LEN      256U
+#define JVM_VFS_MAX_IO_LEN        65536U
+
+/* PAL-compatible positive errno codes returned by vfs_last_err / pkg callbacks. */
+#define JVM_PAL_OK                0
+#define JVM_PAL_EPERM             1
+#define JVM_PAL_ENOENT            2
+#define JVM_PAL_ENOMEM            12
+#define JVM_PAL_EACCES            13
+#define JVM_PAL_EINVAL            22
+#define JVM_PAL_ENOSYS            38
+#define JVM_PAL_EREVOKED          130
+
+typedef struct jvm_vfs_stat {
+    uint32_t is_dir;
+    uint32_t reserved;
+    int64_t  size;
+} jvm_vfs_stat_t;
+
+typedef struct jvm_vfs_dirent {
+    uint32_t is_dir;
+    uint32_t name_len;
+    int64_t  size;
+    char     name[64];
+} jvm_vfs_dirent_t;
+
 /* Explicit capability callbacks for rbt.cap.* natives.
  * If allow_* is 0 or the callback is NULL, calls throw SecurityException.
  */
 typedef struct jvm_caps {
     void *ctx;
     uint64_t pkg_cap;
+    uint64_t vfs_cap;
     uint8_t allow_clock;
     uint8_t allow_random;
     uint8_t allow_pkg;
+    uint8_t allow_vfs;
     int (*clock_now_ns)(void *ctx, uint64_t *out_ns);
     int (*get_random)(void *ctx, uint8_t *buf, size_t len);
     int64_t (*pkg_open_asset)(
@@ -307,7 +340,70 @@ typedef struct jvm_caps {
         uint64_t hash_hi,
         uint64_t hash_lo,
         uint64_t *out_size);
+    int64_t (*pkg_read_asset)(
+        void *ctx,
+        int64_t asset_handle,
+        uint64_t offset,
+        void *dst,
+        size_t len);
+    int (*pkg_close_asset)(void *ctx, int64_t asset_handle);
     jvm_pkg_read_fn pkg_read_class;
+    int (*vfs_last_err)(void *ctx);
+    int64_t (*vfs_open)(
+        void *ctx,
+        uint64_t vfs_cap,
+        const char *rel_path,
+        size_t path_len,
+        uint32_t open_rights);
+    int64_t (*vfs_read)(
+        void *ctx,
+        uint64_t vfs_cap,
+        int64_t fd,
+        uint64_t offset,
+        void *dst,
+        size_t len);
+    int64_t (*vfs_write)(
+        void *ctx,
+        uint64_t vfs_cap,
+        int64_t fd,
+        uint64_t offset,
+        const void *src,
+        size_t len);
+    int (*vfs_stat)(
+        void *ctx,
+        uint64_t vfs_cap,
+        const char *rel_path,
+        size_t path_len,
+        jvm_vfs_stat_t *out_stat);
+    int (*vfs_mkdir)(
+        void *ctx,
+        uint64_t vfs_cap,
+        const char *rel_path,
+        size_t path_len);
+    int64_t (*vfs_list)(
+        void *ctx,
+        uint64_t vfs_cap,
+        const char *rel_path,
+        size_t path_len,
+        jvm_vfs_dirent_t *out_entries,
+        size_t max_entries,
+        uint64_t *out_total);
+    int (*vfs_rename)(
+        void *ctx,
+        uint64_t vfs_cap,
+        const char *old_rel_path,
+        size_t old_path_len,
+        const char *new_rel_path,
+        size_t new_path_len);
+    int (*vfs_truncate)(
+        void *ctx,
+        uint64_t vfs_cap,
+        int64_t fd,
+        uint64_t new_size);
+    int (*vfs_close)(
+        void *ctx,
+        uint64_t vfs_cap,
+        int64_t fd);
 } jvm_caps_t;
 
 typedef struct jvm_static_store {
@@ -335,6 +431,7 @@ typedef struct jvm_vm {
     uint32_t pending_ex;
     char last_exception[JVM_MAX_NAME_LEN];
     uint64_t last_asset_size;
+    jvm_vfs_dirent_t vfs_list_buf[JVM_VFS_MAX_LIST_ENTRIES];
 } jvm_vm_t;
 
 /* Freestanding-safe byte/string helpers (used by parser, VM, and tests). */

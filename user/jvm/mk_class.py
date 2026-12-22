@@ -12470,6 +12470,625 @@ def build_wave31_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_array_list() -> bytes:
+    """Minimal real bytecode java/util/ArrayList backed by Object[]."""
+    cb = ClassBuilder("java/util/ArrayList")
+    cb.add_field(ACC_PRIVATE, "data", "[Ljava/lang/Object;")
+    cb.add_field(ACC_PRIVATE, "len", "I")
+
+    # <init>()V
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokespecial("java/lang/Object", "<init>", "()V")
+    c.op(OP_ALOAD_0).iconst(4).anewarray("java/lang/Object").putfield("java/util/ArrayList", "data", "[Ljava/lang/Object;")
+    c.op(OP_ALOAD_0).iconst(0).putfield("java/util/ArrayList", "len", "I")
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "()V", 3, 1, c)
+
+    # size()I
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).getfield("java/util/ArrayList", "len", "I").op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "size", "()I", 1, 1, c)
+
+    # add(Ljava/lang/Object;)Z
+    c = CodeBuilder(cb)
+    # if (this.len == this.data.length) this.data = Arrays.copyOf(this.data, this.data.length * 2);
+    c.op(OP_ALOAD_0).getfield("java/util/ArrayList", "len", "I")
+    c.op(OP_ALOAD_0).getfield("java/util/ArrayList", "data", "[Ljava/lang/Object;").op(OP_ARRAYLENGTH)
+    c.branch(OP_IF_ICMPNE, "no_grow")
+    c.op(OP_ALOAD_0)
+    c.op(OP_ALOAD_0).getfield("java/util/ArrayList", "data", "[Ljava/lang/Object;")
+    c.op(OP_ALOAD_0).getfield("java/util/ArrayList", "data", "[Ljava/lang/Object;").op(OP_ARRAYLENGTH)
+    c.iconst(2).op(OP_IMUL)
+    c.invokestatic("java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;")
+    c.putfield("java/util/ArrayList", "data", "[Ljava/lang/Object;")
+    c.label("no_grow")
+    c.op(OP_ALOAD_0).getfield("java/util/ArrayList", "data", "[Ljava/lang/Object;")
+    c.op(OP_ALOAD_0).getfield("java/util/ArrayList", "len", "I")
+    c.op(OP_ALOAD_1).op(OP_AASTORE)
+    c.op(OP_ALOAD_0).op(OP_ALOAD_0).getfield("java/util/ArrayList", "len", "I").iconst(1).op(OP_IADD)
+    c.putfield("java/util/ArrayList", "len", "I")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "add", "(Ljava/lang/Object;)Z", 4, 2, c)
+
+    # get(I)Ljava/lang/Object;
+    c = CodeBuilder(cb)
+    c.op(OP_ILOAD_1).branch(OP_IFLT, "oob")
+    c.op(OP_ILOAD_1).op(OP_ALOAD_0).getfield("java/util/ArrayList", "len", "I")
+    c.branch(OP_IF_ICMPGE, "oob")
+    c.op(OP_ALOAD_0).getfield("java/util/ArrayList", "data", "[Ljava/lang/Object;")
+    c.op(OP_ILOAD_1).op(OP_AALOAD).op(OP_ARETURN)
+    c.label("oob")
+    c.new("java/lang/ArrayIndexOutOfBoundsException").op(OP_DUP)
+    c.invokespecial("java/lang/ArrayIndexOutOfBoundsException", "<init>", "()V").op(OP_ATHROW)
+    cb.add_method(ACC_PUBLIC, "get", "(I)Ljava/lang/Object;", 3, 2, c)
+
+    return cb.build()
+
+
+def build_hash_map() -> bytes:
+    """Minimal real bytecode java/util/HashMap using open addressing and String polynomial hash."""
+    cb = ClassBuilder("java/util/HashMap")
+    cb.add_field(ACC_PRIVATE, "keys", "[Ljava/lang/String;")
+    cb.add_field(ACC_PRIVATE, "vals", "[Ljava/lang/Object;")
+    cb.add_field(ACC_PRIVATE, "len", "I")
+
+    # private static int hashKey(String s)
+    # locals: 0=s, 1=h, 2=i, 3=n
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_1)
+    c.iconst(0).op(OP_ISTORE_2)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/String", "length", "()I").op(OP_ISTORE_3)
+    c.label("hloop")
+    c.op(OP_ILOAD_2).op(OP_ILOAD_3).branch(OP_IF_ICMPGE, "hdone")
+    c.op(OP_ILOAD_1).iconst(31).op(OP_IMUL)
+    c.op(OP_ALOAD_0).op(OP_ILOAD_2).invokevirtual("java/lang/String", "charAt", "(I)C")
+    c.op(OP_IADD).op(OP_ISTORE_1)
+    c.iinc(2, 1)
+    c.branch(OP_GOTO, "hloop")
+    c.label("hdone")
+    c.op(OP_ILOAD_1).ldc_int(0x7FFFFFFF).op(OP_IAND).op(OP_IRETURN)
+    cb.add_method(ACC_PRIVATE | ACC_STATIC, "hashKey", "(Ljava/lang/String;)I", 4, 4, c)
+
+    # <init>()V
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokespecial("java/lang/Object", "<init>", "()V")
+    c.op(OP_ALOAD_0).iconst(8).anewarray("java/lang/String").putfield("java/util/HashMap", "keys", "[Ljava/lang/String;")
+    c.op(OP_ALOAD_0).iconst(8).anewarray("java/lang/Object").putfield("java/util/HashMap", "vals", "[Ljava/lang/Object;")
+    c.op(OP_ALOAD_0).iconst(0).putfield("java/util/HashMap", "len", "I")
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "()V", 3, 1, c)
+
+    # size()I
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "len", "I").op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "size", "()I", 1, 1, c)
+
+    # put(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;
+    # locals: 0=this, 1=key, 2=val, 3=cap, 4=idx, 5=probe, 6=old
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_1).branch(OP_IFNONNULL, "key_ok")
+    c.new("java/lang/NullPointerException").op(OP_DUP)
+    c.invokespecial("java/lang/NullPointerException", "<init>", "()V").op(OP_ATHROW)
+    c.label("key_ok")
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "keys", "[Ljava/lang/String;").op(OP_ARRAYLENGTH).op(OP_ISTORE_3)
+    c.op(OP_ALOAD_1).invokestatic("java/util/HashMap", "hashKey", "(Ljava/lang/String;)I")
+    c.op(OP_ILOAD_3).op(OP_IREM).u1(OP_ISTORE, 4)
+    c.iconst(0).u1(OP_ISTORE, 5)
+    c.label("ploop")
+    c.u1(OP_ILOAD, 5).op(OP_ILOAD_3).branch(OP_IF_ICMPGE, "pfull")
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "keys", "[Ljava/lang/String;")
+    c.u1(OP_ILOAD, 4).op(OP_AALOAD).branch(OP_IFNONNULL, "pslot_used")
+    # empty slot: insert
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "keys", "[Ljava/lang/String;")
+    c.u1(OP_ILOAD, 4).op(OP_ALOAD_1).op(OP_AASTORE)
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "vals", "[Ljava/lang/Object;")
+    c.u1(OP_ILOAD, 4).op(OP_ALOAD_2).op(OP_AASTORE)
+    c.op(OP_ALOAD_0).op(OP_ALOAD_0).getfield("java/util/HashMap", "len", "I").iconst(1).op(OP_IADD)
+    c.putfield("java/util/HashMap", "len", "I")
+    c.op(OP_ACONST_NULL).op(OP_ARETURN)
+    c.label("pslot_used")
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "keys", "[Ljava/lang/String;")
+    c.u1(OP_ILOAD, 4).op(OP_AALOAD)
+    c.op(OP_ALOAD_1).invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "pnext")
+    # replace existing
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "vals", "[Ljava/lang/Object;")
+    c.u1(OP_ILOAD, 4).op(OP_AALOAD).u1(OP_ASTORE, 6)
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "vals", "[Ljava/lang/Object;")
+    c.u1(OP_ILOAD, 4).op(OP_ALOAD_2).op(OP_AASTORE)
+    c.u1(OP_ALOAD, 6).op(OP_ARETURN)
+    c.label("pnext")
+    c.u1(OP_ILOAD, 4).iconst(1).op(OP_IADD).op(OP_ILOAD_3).op(OP_IREM).u1(OP_ISTORE, 4)
+    c.iinc(5, 1)
+    c.branch(OP_GOTO, "ploop")
+    c.label("pfull")
+    c.new("java/lang/OutOfMemoryError").op(OP_DUP)
+    c.invokespecial("java/lang/OutOfMemoryError", "<init>", "()V").op(OP_ATHROW)
+    cb.add_method(ACC_PUBLIC, "put", "(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;", 5, 7, c)
+
+    # get(Ljava/lang/String;)Ljava/lang/Object;
+    # locals: 0=this, 1=key, 2=cap, 3=idx, 4=probe
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_1).branch(OP_IFNONNULL, "gkey_ok")
+    c.op(OP_ACONST_NULL).op(OP_ARETURN)
+    c.label("gkey_ok")
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "keys", "[Ljava/lang/String;").op(OP_ARRAYLENGTH).op(OP_ISTORE_2)
+    c.op(OP_ALOAD_1).invokestatic("java/util/HashMap", "hashKey", "(Ljava/lang/String;)I")
+    c.op(OP_ILOAD_2).op(OP_IREM).op(OP_ISTORE_3)
+    c.iconst(0).u1(OP_ISTORE, 4)
+    c.label("gloop")
+    c.u1(OP_ILOAD, 4).op(OP_ILOAD_2).branch(OP_IF_ICMPGE, "gmiss")
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "keys", "[Ljava/lang/String;")
+    c.op(OP_ILOAD_3).op(OP_AALOAD).branch(OP_IFNONNULL, "gslot_used")
+    c.op(OP_ACONST_NULL).op(OP_ARETURN)
+    c.label("gslot_used")
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "keys", "[Ljava/lang/String;")
+    c.op(OP_ILOAD_3).op(OP_AALOAD)
+    c.op(OP_ALOAD_1).invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "gnext")
+    c.op(OP_ALOAD_0).getfield("java/util/HashMap", "vals", "[Ljava/lang/Object;")
+    c.op(OP_ILOAD_3).op(OP_AALOAD).op(OP_ARETURN)
+    c.label("gnext")
+    c.op(OP_ILOAD_3).iconst(1).op(OP_IADD).op(OP_ILOAD_2).op(OP_IREM).op(OP_ISTORE_3)
+    c.iinc(4, 1)
+    c.branch(OP_GOTO, "gloop")
+    c.label("gmiss")
+    c.op(OP_ACONST_NULL).op(OP_ARETURN)
+    cb.add_method(ACC_PUBLIC, "get", "(Ljava/lang/String;)Ljava/lang/Object;", 4, 5, c)
+
+    return cb.build()
+
+
+def build_cap_report_entry() -> bytes:
+    """Data model class holding a Packages/1 asset entry with boxed Integer size."""
+    cb = ClassBuilder("CapReportEntry")
+    cb.add_field(ACC_PRIVATE, "name", "Ljava/lang/String;")
+    cb.add_field(ACC_PRIVATE, "size", "Ljava/lang/Integer;")
+    cb.add_field(ACC_PRIVATE, "content", "Ljava/lang/String;")
+
+    # <init>(String name, Integer size, String content)
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokespecial("java/lang/Object", "<init>", "()V")
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).putfield("CapReportEntry", "name", "Ljava/lang/String;")
+    c.op(OP_ALOAD_0).op(OP_ALOAD_2).putfield("CapReportEntry", "size", "Ljava/lang/Integer;")
+    c.op(OP_ALOAD_0).op(OP_ALOAD_3).putfield("CapReportEntry", "content", "Ljava/lang/String;")
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "(Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;)V", 2, 4, c)
+
+    for fname, mname, desc in [
+        ("name", "getName", "()Ljava/lang/String;"),
+        ("size", "getSize", "()Ljava/lang/Integer;"),
+        ("content", "getContent", "()Ljava/lang/String;"),
+    ]:
+        c = CodeBuilder(cb)
+        c.op(OP_ALOAD_0).getfield("CapReportEntry", fname, desc[2:]).op(OP_ARETURN)
+        cb.add_method(ACC_PUBLIC, mname, desc, 1, 1, c)
+
+    return cb.build()
+
+
+def build_cap_report_app() -> bytes:
+    """Multi-class Java app fixture exercising Packages/1 + Collections + Comparable + rbt/cap/Vfs."""
+    cb = ClassBuilder("CapReportApp")
+
+    # Helper: emit try { action } catch (exc_cls) { set bit }
+    def catch_exc_bit(c: CodeBuilder, exc_cls: str, bit: int, mask_slot: int, lbl: str, action) -> None:
+        s_lbl = f"{lbl}_s"
+        e_lbl = f"{lbl}_e"
+        h_lbl = f"{lbl}_h"
+        d_lbl = f"{lbl}_d"
+        c.label(s_lbl)
+        action(c)
+        c.label(e_lbl)
+        c.branch(OP_GOTO, d_lbl)
+        c.label(h_lbl)
+        c.op(OP_POP)
+        c.u1(OP_ILOAD, mask_slot).iconst(bit).op(OP_IOR).u1(OP_ISTORE, mask_slot)
+        c.label(d_lbl)
+        c.catch(s_lbl, e_lbl, h_lbl, exc_cls)
+
+    # public static String bytesToString(byte[] buf, int len)
+    # locals: 0=buf, 1=len, 2=sb, 3=i
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_2)
+    c.iconst(0).op(OP_ISTORE_3)
+    c.label("b2s_loop")
+    c.op(OP_ILOAD_3).op(OP_ILOAD_1).branch(OP_IF_ICMPGE, "b2s_done")
+    c.op(OP_ALOAD_2)
+    c.op(OP_ALOAD_0).op(OP_ILOAD_3).op(OP_BALOAD)
+    c.ldc_int(0xFF).op(OP_IAND).op(OP_I2C)
+    c.invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.iinc(3, 1)
+    c.branch(OP_GOTO, "b2s_loop")
+    c.label("b2s_done")
+    c.op(OP_ALOAD_2).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ARETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bytesToString", "([BI)Ljava/lang/String;", 4, 4, c)
+
+    # public static byte[] stringToBytes(String s)
+    # locals: 0=s, 1=n, 2=arr, 3=i
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/String", "length", "()I").op(OP_ISTORE_1)
+    c.op(OP_ILOAD_1).u1(OP_NEWARRAY, T_BYTE).op(OP_ASTORE_2)
+    c.iconst(0).op(OP_ISTORE_3)
+    c.label("s2b_loop")
+    c.op(OP_ILOAD_3).op(OP_ILOAD_1).branch(OP_IF_ICMPGE, "s2b_done")
+    c.op(OP_ALOAD_2).op(OP_ILOAD_3)
+    c.op(OP_ALOAD_0).op(OP_ILOAD_3).invokevirtual("java/lang/String", "charAt", "(I)C").op(OP_I2B)
+    c.op(OP_BASTORE)
+    c.iinc(3, 1)
+    c.branch(OP_GOTO, "s2b_loop")
+    c.label("s2b_done")
+    c.op(OP_ALOAD_2).op(OP_ARETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringToBytes", "(Ljava/lang/String;)[B", 4, 4, c)
+
+    # public static CapReportEntry readPkgAsset(long hi, long lo, String name)
+    # locals: 0=hi(2), 2=lo(2), 4=name, 5=handle(2), 7=sz(2), 9=buf, 10=nread, 11=text
+    c = CodeBuilder(cb)
+    c.op(OP_LLOAD_0).op(OP_LLOAD_2)
+    c.invokestatic("rbt/cap/Pkg", "openAsset", "(JJ)J").u1(OP_LSTORE, 5)
+    c.u1(OP_LLOAD, 5).op(OP_LCONST_0).op(OP_LCMP).branch(OP_IFGT, "pkg_ok")
+    c.op(OP_ACONST_NULL).op(OP_ARETURN)
+    c.label("pkg_ok")
+    c.invokestatic("rbt/cap/Pkg", "lastAssetSize", "()J").u1(OP_LSTORE, 7)
+    c.u1(OP_LLOAD, 7).op(OP_L2I).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 9)
+    c.u1(OP_LLOAD, 5).op(OP_LCONST_0).u1(OP_ALOAD, 9)
+    c.invokestatic("rbt/cap/Pkg", "readAsset", "(JJ[B)I").u1(OP_ISTORE, 10)
+    c.u1(OP_LLOAD, 5).invokestatic("rbt/cap/Pkg", "closeAsset", "(J)I").op(OP_POP)
+    c.u1(OP_ALOAD, 9).u1(OP_ILOAD, 10)
+    c.invokestatic("CapReportApp", "bytesToString", "([BI)Ljava/lang/String;").u1(OP_ASTORE, 11)
+    c.new("CapReportEntry").op(OP_DUP)
+    c.u1(OP_ALOAD, 4)
+    c.u1(OP_LLOAD, 7).op(OP_L2I).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.u1(OP_ALOAD, 11)
+    c.invokespecial("CapReportEntry", "<init>", "(Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;)V")
+    c.op(OP_ARETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "readPkgAsset", "(JJLjava/lang/String;)LCapReportEntry;", 6, 12, c)
+
+    # public static int run()
+    # locals:
+    #   0=hello(CapReportEntry), 1=cfg(CapReportEntry), 2=list(ArrayList), 3=map(HashMap)
+    #   4=cmp(I), 5=sb(StringBuilder), 6=report(String), 7=rbytes(byte[])
+    #   8=rlen(I), 9=fd(long: 9,10), 11=st(long[]), 12=entries(String[])
+    #   13=idx(I), 14=found(I), 15=readbuf(byte[]), 16=nread(I), 17=esc_mask(I), 18=tmpStr
+    c = CodeBuilder(cb)
+
+    # 1. Read hello.txt + config.txt from Packages/1
+    c.ldc_long(0xF694CE8DD5ED3057).ldc_long(0x69B458AD8C5C2657).ldc_str("hello.txt")
+    c.invokestatic("CapReportApp", "readPkgAsset", "(JJLjava/lang/String;)LCapReportEntry;").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).branch(OP_IFNONNULL, "h_nn")
+    c.iconst(-1).op(OP_IRETURN)
+    c.label("h_nn")
+    c.op(OP_ALOAD_0).invokevirtual("CapReportEntry", "getContent", "()Ljava/lang/String;")
+    c.ldc_str("from-packages-1").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFNE, "h_eq")
+    c.iconst(-2).op(OP_IRETURN)
+    c.label("h_eq")
+
+    c.ldc_long(0xFB7E1B4715060B78).ldc_long(0xBAF03003C07846C4).ldc_str("config.txt")
+    c.invokestatic("CapReportApp", "readPkgAsset", "(JJLjava/lang/String;)LCapReportEntry;").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).branch(OP_IFNONNULL, "c_nn")
+    c.iconst(-3).op(OP_IRETURN)
+    c.label("c_nn")
+    c.op(OP_ALOAD_1).invokevirtual("CapReportEntry", "getContent", "()Ljava/lang/String;")
+    c.ldc_str("rbt-pal-w2-config").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFNE, "c_eq")
+    c.iconst(-4).op(OP_IRETURN)
+    c.label("c_eq")
+
+    # 2. Populate ArrayList & HashMap
+    c.new("java/util/ArrayList").op(OP_DUP).invokespecial("java/util/ArrayList", "<init>", "()V").op(OP_ASTORE_2)
+    c.op(OP_ALOAD_2).op(OP_ALOAD_0).invokevirtual("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z").op(OP_POP)
+    c.op(OP_ALOAD_2).op(OP_ALOAD_1).invokevirtual("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z").op(OP_POP)
+    c.op(OP_ALOAD_2).invokevirtual("java/util/ArrayList", "size", "()I").iconst(2).branch(OP_IF_ICMPEQ, "list_ok")
+    c.iconst(-5).op(OP_IRETURN)
+    c.label("list_ok")
+
+    c.new("java/util/HashMap").op(OP_DUP).invokespecial("java/util/HashMap", "<init>", "()V").op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).op(OP_ALOAD_0).invokevirtual("CapReportEntry", "getName", "()Ljava/lang/String;").op(OP_ALOAD_0)
+    c.invokevirtual("java/util/HashMap", "put", "(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;").op(OP_POP)
+    c.op(OP_ALOAD_3).op(OP_ALOAD_1).invokevirtual("CapReportEntry", "getName", "()Ljava/lang/String;").op(OP_ALOAD_1)
+    c.invokevirtual("java/util/HashMap", "put", "(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;").op(OP_POP)
+    c.op(OP_ALOAD_3).invokevirtual("java/util/HashMap", "size", "()I").iconst(2).branch(OP_IF_ICMPEQ, "map_sz_ok")
+    c.iconst(-6).op(OP_IRETURN)
+    c.label("map_sz_ok")
+    c.op(OP_ALOAD_3).ldc_str("hello.txt").invokevirtual("java/util/HashMap", "get", "(Ljava/lang/String;)Ljava/lang/Object;")
+    c.op(OP_ALOAD_0).branch(OP_IF_ACMPEQ, "map_g1_ok")
+    c.iconst(-7).op(OP_IRETURN)
+    c.label("map_g1_ok")
+    c.op(OP_ALOAD_3).ldc_str("config.txt").invokevirtual("java/util/HashMap", "get", "(Ljava/lang/String;)Ljava/lang/Object;")
+    c.op(OP_ALOAD_1).branch(OP_IF_ACMPEQ, "map_g2_ok")
+    c.iconst(-8).op(OP_IRETURN)
+    c.label("map_g2_ok")
+
+    # 3. Compare boxed Integer sizes via Comparable.compareTo(Object)
+    # (list.get(0)).getSize().compareTo((list.get(1)).getSize()) < 0
+    c.op(OP_ALOAD_2).iconst(0).invokevirtual("java/util/ArrayList", "get", "(I)Ljava/lang/Object;")
+    c.checkcast("CapReportEntry").invokevirtual("CapReportEntry", "getSize", "()Ljava/lang/Integer;")
+    c.op(OP_ALOAD_2).iconst(1).invokevirtual("java/util/ArrayList", "get", "(I)Ljava/lang/Object;")
+    c.checkcast("CapReportEntry").invokevirtual("CapReportEntry", "getSize", "()Ljava/lang/Integer;")
+    c.invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
+    c.u1(OP_ISTORE, 4)
+    c.u1(OP_ILOAD, 4).branch(OP_IFLT, "cmp1_ok")
+    c.iconst(-9).op(OP_IRETURN)
+    c.label("cmp1_ok")
+
+    c.op(OP_ALOAD_1).invokevirtual("CapReportEntry", "getSize", "()Ljava/lang/Integer;")
+    c.op(OP_ALOAD_0).invokevirtual("CapReportEntry", "getSize", "()Ljava/lang/Integer;")
+    c.invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
+    c.branch(OP_IFGT, "cmp2_ok")
+    c.iconst(-10).op(OP_IRETURN)
+    c.label("cmp2_ok")
+
+    c.op(OP_ALOAD_0).invokevirtual("CapReportEntry", "getSize", "()Ljava/lang/Integer;")
+    c.op(OP_ALOAD_0).invokevirtual("CapReportEntry", "getSize", "()Ljava/lang/Integer;")
+    c.invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
+    c.branch(OP_IFEQ, "cmp3_ok")
+    c.iconst(-11).op(OP_IRETURN)
+    c.label("cmp3_ok")
+
+    # 4. Build report string via StringBuilder
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").u1(OP_ASTORE, 5)
+    c.u1(OP_ALOAD, 5)
+    c.ldc_str("hello=").invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    c.op(OP_ALOAD_0).invokevirtual("CapReportEntry", "getContent", "()Ljava/lang/String;")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    c.ldc_str("(").invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    c.op(OP_ALOAD_0).invokevirtual("CapReportEntry", "getSize", "()Ljava/lang/Integer;")
+    c.invokevirtual("java/lang/Integer", "intValue", "()I")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;")
+    c.ldc_str(");config=").invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    c.op(OP_ALOAD_1).invokevirtual("CapReportEntry", "getContent", "()Ljava/lang/String;")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    c.ldc_str("(").invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    c.op(OP_ALOAD_1).invokevirtual("CapReportEntry", "getSize", "()Ljava/lang/Integer;")
+    c.invokevirtual("java/lang/Integer", "intValue", "()I")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;")
+    c.ldc_str(");cmp=").invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    c.u1(OP_ILOAD, 4).invokevirtual("java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").u1(OP_ASTORE, 6)
+
+    c.u1(OP_ALOAD, 6).ldc_str("hello=from-packages-1(15);config=rbt-pal-w2-config(17);cmp=-1")
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFNE, "rep_ok")
+    c.iconst(-12).op(OP_IRETURN)
+    c.label("rep_ok")
+
+    c.u1(OP_ALOAD, 6).invokestatic("CapReportApp", "stringToBytes", "(Ljava/lang/String;)[B").u1(OP_ASTORE, 7)
+    c.u1(OP_ALOAD, 7).op(OP_ARRAYLENGTH).u1(OP_ISTORE, 8)
+
+    # 5. Vfs.mkdir("reports")
+    c.ldc_str("reports").invokestatic("rbt/cap/Vfs", "mkdir", "(Ljava/lang/String;)I")
+    c.branch(OP_IFEQ, "mk_ok")
+    c.iconst(-13).op(OP_IRETURN)
+    c.label("mk_ok")
+
+    # 6. Open "reports/draft.txt" RW (3), write report, close
+    c.ldc_str("reports/draft.txt").iconst(3).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").u1(OP_LSTORE, 9)
+    c.u1(OP_LLOAD, 9).op(OP_LCONST_0).u1(OP_ALOAD, 7).u1(OP_ILOAD, 8)
+    c.invokestatic("rbt/cap/Vfs", "write", "(JJ[BI)I")
+    c.u1(OP_ILOAD, 8).branch(OP_IF_ICMPEQ, "wr_ok")
+    c.iconst(-14).op(OP_IRETURN)
+    c.label("wr_ok")
+    c.u1(OP_LLOAD, 9).invokestatic("rbt/cap/Vfs", "close", "(J)I")
+    c.branch(OP_IFEQ, "cl1_ok")
+    c.iconst(-15).op(OP_IRETURN)
+    c.label("cl1_ok")
+
+    # 7. Stat "reports/draft.txt"
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).u1(OP_ASTORE, 11)
+    c.ldc_str("reports/draft.txt").u1(OP_ALOAD, 11).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I")
+    c.branch(OP_IFEQ, "st1_ok")
+    c.iconst(-16).op(OP_IRETURN)
+    c.label("st1_ok")
+    c.u1(OP_ALOAD, 11).iconst(0).op(OP_LALOAD).op(OP_LCONST_0).op(OP_LCMP).branch(OP_IFEQ, "st1_file")
+    c.iconst(-17).op(OP_IRETURN)
+    c.label("st1_file")
+    c.u1(OP_ALOAD, 11).iconst(1).op(OP_LALOAD).u1(OP_ILOAD, 8).op(OP_I2L).op(OP_LCMP).branch(OP_IFEQ, "st1_sz")
+    c.iconst(-18).op(OP_IRETURN)
+    c.label("st1_sz")
+
+    # 8. List "reports" and verify "draft.txt" is present
+    c.ldc_str("reports").invokestatic("rbt/cap/Vfs", "list", "(Ljava/lang/String;)[Ljava/lang/String;").u1(OP_ASTORE, 12)
+    c.iconst(0).u1(OP_ISTORE, 13)
+    c.iconst(0).u1(OP_ISTORE, 14)
+    c.label("ls_loop")
+    c.u1(OP_ILOAD, 13).u1(OP_ALOAD, 12).op(OP_ARRAYLENGTH).branch(OP_IF_ICMPGE, "ls_done")
+    c.u1(OP_ALOAD, 12).u1(OP_ILOAD, 13).op(OP_AALOAD).ldc_str("draft.txt")
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "ls_next")
+    c.iconst(1).u1(OP_ISTORE, 14)
+    c.label("ls_next")
+    c.iinc(13, 1)
+    c.branch(OP_GOTO, "ls_loop")
+    c.label("ls_done")
+    c.u1(OP_ILOAD, 14).iconst(1).branch(OP_IF_ICMPEQ, "ls_ok")
+    c.iconst(-19).op(OP_IRETURN)
+    c.label("ls_ok")
+
+    # 9. Rename "reports/draft.txt" -> "reports/final.txt", verify old missing and new matches
+    c.ldc_str("reports/draft.txt").ldc_str("reports/final.txt")
+    c.invokestatic("rbt/cap/Vfs", "rename", "(Ljava/lang/String;Ljava/lang/String;)I")
+    c.branch(OP_IFEQ, "rn_ok")
+    c.iconst(-20).op(OP_IRETURN)
+    c.label("rn_ok")
+    c.ldc_str("reports/draft.txt").u1(OP_ALOAD, 11).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I")
+    c.iconst(-1).branch(OP_IF_ICMPEQ, "st_old_gone")
+    c.iconst(-21).op(OP_IRETURN)
+    c.label("st_old_gone")
+    c.ldc_str("reports/final.txt").u1(OP_ALOAD, 11).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I")
+    c.branch(OP_IFEQ, "st2_ok")
+    c.iconst(-22).op(OP_IRETURN)
+    c.label("st2_ok")
+    c.u1(OP_ALOAD, 11).iconst(1).op(OP_LALOAD).u1(OP_ILOAD, 8).op(OP_I2L).op(OP_LCMP).branch(OP_IFEQ, "st2_sz")
+    c.iconst(-23).op(OP_IRETURN)
+    c.label("st2_sz")
+
+    # 10. Open "reports/final.txt" RW (3), read back & verify exact content
+    c.ldc_str("reports/final.txt").iconst(3).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").u1(OP_LSTORE, 9)
+    c.u1(OP_ILOAD, 8).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 15)
+    c.u1(OP_LLOAD, 9).op(OP_LCONST_0).u1(OP_ALOAD, 15)
+    c.invokestatic("rbt/cap/Vfs", "read", "(JJ[B)I").u1(OP_ISTORE, 16)
+    c.u1(OP_ILOAD, 16).u1(OP_ILOAD, 8).branch(OP_IF_ICMPEQ, "rd1_len")
+    c.iconst(-24).op(OP_IRETURN)
+    c.label("rd1_len")
+    c.u1(OP_ALOAD, 15).u1(OP_ILOAD, 16).invokestatic("CapReportApp", "bytesToString", "([BI)Ljava/lang/String;")
+    c.u1(OP_ALOAD, 6).invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFNE, "rd1_eq")
+    c.iconst(-25).op(OP_IRETURN)
+    c.label("rd1_eq")
+
+    # 11. Truncate to 16 bytes, close, stat == 16, reopen RO (1), read 16 + EOF at 16, close
+    c.u1(OP_LLOAD, 9).ldc_long(16).invokestatic("rbt/cap/Vfs", "truncate", "(JJ)I")
+    c.branch(OP_IFEQ, "tr_ok")
+    c.iconst(-26).op(OP_IRETURN)
+    c.label("tr_ok")
+    c.u1(OP_LLOAD, 9).invokestatic("rbt/cap/Vfs", "close", "(J)I")
+    c.branch(OP_IFEQ, "cl2_ok")
+    c.iconst(-27).op(OP_IRETURN)
+    c.label("cl2_ok")
+
+    c.ldc_str("reports/final.txt").u1(OP_ALOAD, 11).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I")
+    c.branch(OP_IFEQ, "st3_ok")
+    c.iconst(-28).op(OP_IRETURN)
+    c.label("st3_ok")
+    c.u1(OP_ALOAD, 11).iconst(1).op(OP_LALOAD).ldc_long(16).op(OP_LCMP).branch(OP_IFEQ, "st3_sz")
+    c.iconst(-29).op(OP_IRETURN)
+    c.label("st3_sz")
+
+    c.ldc_str("reports/final.txt").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").u1(OP_LSTORE, 9)
+    c.iconst(32).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 15)
+    c.u1(OP_LLOAD, 9).op(OP_LCONST_0).u1(OP_ALOAD, 15)
+    c.invokestatic("rbt/cap/Vfs", "read", "(JJ[B)I").u1(OP_ISTORE, 16)
+    c.u1(OP_ILOAD, 16).iconst(16).branch(OP_IF_ICMPEQ, "rd2_len")
+    c.iconst(-30).op(OP_IRETURN)
+    c.label("rd2_len")
+    c.u1(OP_ALOAD, 15).u1(OP_ILOAD, 16).invokestatic("CapReportApp", "bytesToString", "([BI)Ljava/lang/String;")
+    c.u1(OP_ALOAD, 6).iconst(0).iconst(16).invokevirtual("java/lang/String", "substring", "(II)Ljava/lang/String;")
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFNE, "rd2_eq")
+    c.iconst(-31).op(OP_IRETURN)
+    c.label("rd2_eq")
+    # EOF read at offset 16 must yield 0
+    c.u1(OP_LLOAD, 9).ldc_long(16).u1(OP_ALOAD, 15)
+    c.invokestatic("rbt/cap/Vfs", "read", "(JJ[B)I")
+    c.branch(OP_IFEQ, "rd2_eof")
+    c.iconst(-32).op(OP_IRETURN)
+    c.label("rd2_eof")
+    c.u1(OP_LLOAD, 9).invokestatic("rbt/cap/Vfs", "close", "(J)I")
+    c.branch(OP_IFEQ, "cl3_ok")
+    c.iconst(-33).op(OP_IRETURN)
+    c.label("cl3_ok")
+
+    # 12. Verify traversal escape ("../escape") rejected with SecurityException across all path ops
+    c.iconst(0).u1(OP_ISTORE, 17)
+    catch_exc_bit(c, "java/lang/SecurityException", 1, 17, "esc_open",
+                  lambda c=c: c.ldc_str("../escape").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    catch_exc_bit(c, "java/lang/SecurityException", 2, 17, "esc_stat",
+                  lambda c=c: c.ldc_str("../escape").u1(OP_ALOAD, 11).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 4, 17, "esc_mkdir",
+                  lambda c=c: c.ldc_str("../escape").invokestatic("rbt/cap/Vfs", "mkdir", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 8, 17, "esc_list",
+                  lambda c=c: c.ldc_str("../escape").invokestatic("rbt/cap/Vfs", "list", "(Ljava/lang/String;)[Ljava/lang/String;").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 16, 17, "esc_rn1",
+                  lambda c=c: c.ldc_str("../escape").ldc_str("ok.txt").invokestatic("rbt/cap/Vfs", "rename", "(Ljava/lang/String;Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 32, 17, "esc_rn2",
+                  lambda c=c: c.ldc_str("reports/final.txt").ldc_str("../escape").invokestatic("rbt/cap/Vfs", "rename", "(Ljava/lang/String;Ljava/lang/String;)I").op(OP_POP))
+    c.u1(OP_ILOAD, 17).iconst(63).branch(OP_IF_ICMPEQ, "esc_all_ok")
+    c.iconst(-34).op(OP_IRETURN)
+    c.label("esc_all_ok")
+
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "run", "()I", 6, 19, c)
+
+    # public static int capDeniedTest() -> returns bitmask 511 when all 9 Vfs natives throw SecurityException
+    c = CodeBuilder(cb)
+    c.iconst(0).u1(OP_ISTORE, 0)
+    c.iconst(4).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 1)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).u1(OP_ASTORE, 2)
+    catch_exc_bit(c, "java/lang/SecurityException", 1, 0, "cd_open",
+                  lambda c=c: c.ldc_str("a.txt").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    catch_exc_bit(c, "java/lang/SecurityException", 2, 0, "cd_read",
+                  lambda c=c: c.op(OP_LCONST_1).op(OP_LCONST_0).op(OP_ALOAD_1).invokestatic("rbt/cap/Vfs", "read", "(JJ[B)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 4, 0, "cd_write",
+                  lambda c=c: c.op(OP_LCONST_1).op(OP_LCONST_0).op(OP_ALOAD_1).iconst(4).invokestatic("rbt/cap/Vfs", "write", "(JJ[BI)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 8, 0, "cd_stat",
+                  lambda c=c: c.ldc_str("a.txt").op(OP_ALOAD_2).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 16, 0, "cd_mkdir",
+                  lambda c=c: c.ldc_str("dir").invokestatic("rbt/cap/Vfs", "mkdir", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 32, 0, "cd_list",
+                  lambda c=c: c.ldc_str("").invokestatic("rbt/cap/Vfs", "list", "(Ljava/lang/String;)[Ljava/lang/String;").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 64, 0, "cd_rename",
+                  lambda c=c: c.ldc_str("a.txt").ldc_str("b.txt").invokestatic("rbt/cap/Vfs", "rename", "(Ljava/lang/String;Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 128, 0, "cd_trunc",
+                  lambda c=c: c.op(OP_LCONST_1).op(OP_LCONST_0).invokestatic("rbt/cap/Vfs", "truncate", "(JJ)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 256, 0, "cd_close",
+                  lambda c=c: c.op(OP_LCONST_1).invokestatic("rbt/cap/Vfs", "close", "(J)I").op(OP_POP))
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "capDeniedTest", "()I", 6, 3, c)
+
+    # public static int vfsErrorsTest() -> tests bad paths, bad rights, write quota, double close, RO write
+    c = CodeBuilder(cb)
+    c.iconst(0).u1(OP_ISTORE, 0)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).u1(OP_ASTORE, 1)
+    # 1: absolute path "/abs" -> SecurityException
+    catch_exc_bit(c, "java/lang/SecurityException", 1, 0, "ve_abs",
+                  lambda c=c: c.ldc_str("/abs").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    # 2: nested traversal "a/../b" -> SecurityException
+    catch_exc_bit(c, "java/lang/SecurityException", 2, 0, "ve_trav",
+                  lambda c=c: c.ldc_str("a/../b").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    # 4: dot segment "a/./b" -> IllegalArgumentException
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 4, 0, "ve_dot",
+                  lambda c=c: c.ldc_str("a/./b").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    # 8: empty path for open -> IllegalArgumentException
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 8, 0, "ve_empty",
+                  lambda c=c: c.ldc_str("").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    # 16: invalid rights 0 -> IllegalArgumentException
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 16, 0, "ve_r0",
+                  lambda c=c: c.ldc_str("ok.txt").iconst(0).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    # 32: invalid rights 4 -> IllegalArgumentException
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 32, 0, "ve_r4",
+                  lambda c=c: c.ldc_str("ok.txt").iconst(4).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    # 64: backslash "a\\b" -> IllegalArgumentException
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 64, 0, "ve_bslash",
+                  lambda c=c: c.ldc_str("a\\b").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    # 128: trailing slash "a/" -> IllegalArgumentException
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 128, 0, "ve_tslash",
+                  lambda c=c: c.ldc_str("a/").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    # 256: write quota exceeded via large truncate -> OutOfMemoryError
+    c.ldc_str("q.txt").iconst(3).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").u1(OP_LSTORE, 2)
+    catch_exc_bit(c, "java/lang/OutOfMemoryError", 256, 0, "ve_qtrunc",
+                  lambda c=c: c.u1(OP_LLOAD, 2).ldc_long(100000).invokestatic("rbt/cap/Vfs", "truncate", "(JJ)I").op(OP_POP))
+    c.u1(OP_LLOAD, 2).invokestatic("rbt/cap/Vfs", "close", "(J)I").op(OP_POP)
+    # 512: double close -> IllegalArgumentException
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 512, 0, "ve_dclose",
+                  lambda c=c: c.u1(OP_LLOAD, 2).invokestatic("rbt/cap/Vfs", "close", "(J)I").op(OP_POP))
+    # 1024: write on RO fd -> SecurityException
+    c.ldc_str("q.txt").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").u1(OP_LSTORE, 2)
+    c.iconst(4).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 4)
+    catch_exc_bit(c, "java/lang/SecurityException", 1024, 0, "ve_rowr",
+                  lambda c=c: c.u1(OP_LLOAD, 2).op(OP_LCONST_0).u1(OP_ALOAD, 4).iconst(4).invokestatic("rbt/cap/Vfs", "write", "(JJ[BI)I").op(OP_POP))
+    c.u1(OP_LLOAD, 2).invokestatic("rbt/cap/Vfs", "close", "(J)I").op(OP_POP)
+    # 2048: unknown Vfs method -> SecurityException
+    catch_exc_bit(c, "java/lang/SecurityException", 2048, 0, "ve_unk",
+                  lambda c=c: c.ldc_str("q.txt").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "vfsErrorsTest", "()I", 6, 5, c)
+
+    return cb.build()
+
+
+def build_cap_report_bad_ops() -> bytes:
+    """Negative test class calling quota-exceeding write and unknown rbt/cap/Vfs method."""
+    cb = ClassBuilder("CapReportBadOps")
+
+    c = CodeBuilder(cb)
+    c.invokestatic("rbt/cap/Vfs", "revoke", "()I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownVfsMethod", "()V", 2, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -12703,6 +13322,11 @@ def main() -> int:
         "Wave30BadOps": build_wave30_malformed_ops(),
         "Wave31Test": build_wave31_test(),
         "Wave31BadOps": build_wave31_malformed_ops(),
+        "ArrayList": build_array_list(),
+        "HashMap": build_hash_map(),
+        "CapReportEntry": build_cap_report_entry(),
+        "CapReportApp": build_cap_report_app(),
+        "CapReportBadOps": build_cap_report_bad_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
