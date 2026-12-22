@@ -46,9 +46,34 @@ build_bin rbt_guest_probe.c rbt-guest-probe
 BB_BIN="$(command -v busybox)"
 cp "$BB_BIN" "$STAGE/bin/busybox"
 chmod 0755 "$STAGE/bin/busybox"
-for app in sh mount umount mkdir ls cat echo poweroff sleep dmesg; do
+for app in sh mount umount mkdir ls cat echo poweroff sleep dmesg insmod; do
     ln -sf /bin/busybox "$STAGE/bin/$app"
 done
+
+# Optionally bundle vsock + virtiofs kernel modules for modular guest kernels.
+MOD_ROOT=""
+if [ -n "${KMOD_DIR:-}" ]; then
+    MOD_ROOT="$KMOD_DIR"
+elif [ "${INCLUDE_KMODS:-0}" = "1" ]; then
+    MOD_ROOT="/lib/modules/${KVER:-$(uname -r)}"
+fi
+if [ -n "$MOD_ROOT" ]; then
+    mkdir -p "$STAGE/lib/modules"
+    for mod in \
+        kernel/net/vmw_vsock/vsock.ko \
+        kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko \
+        kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko \
+        kernel/fs/fuse/virtiofs.ko; do
+        dst="$STAGE/lib/modules/$(basename "$mod")"
+        if [ -f "$MOD_ROOT/$mod" ]; then
+            cp "$MOD_ROOT/$mod" "$dst"
+        elif [ -f "$MOD_ROOT/$mod.zst" ]; then
+            zstd -dq -c "$MOD_ROOT/$mod.zst" >"$dst"
+        else
+            echo "warning: module not found: $MOD_ROOT/$mod(.zst)" >&2
+        fi
+    done
+fi
 
 # If binaries are dynamically linked, warn clearly so host operators know.
 if [ "${#LINK_FLAGS[@]}" -eq 0 ]; then
@@ -61,6 +86,12 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /nix/store
+
+for m in vsock.ko vmw_vsock_virtio_transport_common.ko vmw_vsock_virtio_transport.ko virtiofs.ko; do
+    if [ -f "/lib/modules/$m" ]; then
+        insmod "/lib/modules/$m" || echo "[LINUX-GUEST-INIT] insmod $m failed"
+    fi
+done
 
 echo "[LINUX-GUEST-INIT] starting rbt-guest-probe"
 /bin/rbt-guest-probe
