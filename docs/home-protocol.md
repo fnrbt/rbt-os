@@ -57,3 +57,28 @@ Home apps list available apps without forcing upfront setup. On the first **`lau
 - **`os/pkg_app_host.fs`** is a generic `RBP1` `.rbo` graphical app host (`magic = 0x31504252`, `entry = __managed_v1_app_pkg_1`) that loads any `TrustedManagedRbo` bundle resolved from `Packages/1` via `ManagedLink.prepareSingle` + `rtManagedOpenSized` and drives its `Init` / `Paint` / `Click` control-page ABI over a handed-in `GpuPort` and `ProfileStore/1` capability.
 - **`user/apps/pkg_notes/App.fs`** (*Notes (.rbo)*) is the first standalone graphical app compiled completely outside `os/files.txt` (`user/apps/pkg_notes/build.sh` -> `pkg_notes.rbo`). At boot, `DesktopHome`'s provider commits it into `Packages/1` with `TrustedManagedRbo` provenance and resolves it dynamically on launch. It persists its counter to the profile's `BlockLease` block 0 and `VfsScope` `config.kv` via `ProfileStore/1` (using `VfsScope.memStore` when no JFS disk is attached).
 - The follow-up step peels the remaining built-in apps (`Containers`, `Dinah REPL`, `SSH Terminal`, `MobileHome`, `Browser` host, and `DesktopHome` itself) and shared libraries out of `os/files.txt` into `.rbo` packages resolved through `Packages/1`.
+
+## 6. Three-Layer `App` / `Profile` / `AppRunner` Architecture (`os/app_runner.fs`)
+
+To keep **`AppManager/1`** completely runner-agnostic — so Desktop Home, Mobile Home, and the App Store treat native apps, Flatpaks, PWAs, and ring-3 language runtimes identically — `os/app_runner.fs` (`module AppRunner`) splits launch and lifecycle management into three pure, zero-global-mutable layers:
+
+1. **`App` (`AppManifest`)** — Immutable declaration of a single installed app: `(AppId, Name, Runner, ArtifactRef, DeclaredCaps, OriginAllowlist, MinimalChrome)`. One immutable install exists per `AppId`, regardless of how many profiles use it.
+2. **`Profile` (`ProfileSpec`)** — Runner-agnostic stateful record: `(ProfileId, AppId, DisplayName, Generation, VfsRootPath, NetPolicy, GrantedCaps, Active)`. Any app on **any** runner can have multiple isolated profiles (for example, *Personal* and *Work*). Calling `resetProfile` behaves uniformly across every runner: it bumps `Generation`, revokes all `GrantedCaps`, resets `NetPolicy` to `"off"`, records the old VFS root as wiped, and rotates `VfsRootPath` to `.../gen<N>`.
+3. **`AppRunner` (`LaunchPlan` projection)** — Concrete capability projection produced from `(AppManifest, ProfileSpec, WindowW, WindowH)` by `projectLaunch` / `Registry.resolveLaunch`:
+
+| `RunnerKind` | `LaunchPlan` | Isolation & Security Invariants |
+|---|---|---|
+| `Native` | `NativeLaunch(pkgRef, profileId, gen)` | Content-addressed `.rbo` package from `Packages/1`; per-profile `ProfileStore/1` backing root `/profiles/native/<appId>/<profileId>/gen<N>`. |
+| `Flatpak` (`FlatpakRunner`) | `FlatpakLaunch(flatpakAppId, profileId, xdgVfsRoot, portalGrantTag, markingLabel, markingRgb, forceSsd)` | Strict reverse-DNS App ID; **1 immutable install** + per-profile isolated `XDG_*` root (`/profiles/flatpak/<appId>/<profileId>/gen<N>/xdg` with `config`/`data`/`cache`/`state`) and `VfsScope` portal grant tag; server-side title-bar marking enforced with `forceSsd = true`. |
+| `Pwa` (`PwaRunner`) | `PwaLaunch(startUrl, allowedOrigins, storageVfsRoot, minimalChrome, profileId, gen)` | `pwa:<host>` App ID; strict `http://` or `https://` start URL; origin-attenuated `Net` allowlist strictly bounded by `OriginAllowlist` (fail-closed on cross-origin, scheme downgrade, port mismatch, subdomain/suffix spoof, userinfo `@`, backslash `\`, percent-encoding in authority, non-`http(s)` schemes such as `javascript:`/`data:`/`file:`, and malformed URLs); isolated per-profile storage root (`/profiles/pwa/<host>/<profileId>/gen<N>/pwa-storage`); `minimalChrome = true` always enforced. |
+| `DotnetAot`, `Beam`, `Jvm`, `Wasi` | `Ring3RuntimeLaunch(runtimeKind, elfArtifact, pkgRef, vfsCapRoot, profileId, gen)` | Unified launcher projection for untrusted ring-3 `UmSandbox` language runtimes (`/runtimes/dotnet_aot_guest.elf`, `/runtimes/beam_guest.elf`, `/runtimes/jvm_guest.elf`, `/runtimes/wasi_guest.elf`) with immutable `pkgRef` and isolated per-profile capability root `/profiles/<runtime>/<appId>/<profileId>/gen<N>/cap`. |
+
+### Registry API & Fail-Closed Guarantees
+
+`AppRunner.Registry` provides the runner-agnostic backing store for `AppManager/1`:
+
+- `registerApp`, `uninstallApp`, `getApp`, `listApps` (defensive copies; `uninstallApp` wipes every profile owned by that app).
+- `createProfile`, `createProfileWithPolicy`, `resetProfile`, `getProfile`, `listProfiles`, `listAllProfiles`, `setProfileCaps`, `setProfileNetPolicy`, `setProfileActive`.
+- `resolveLaunch` / `projectLaunch` (validates active flag, matching `AppId`, window bounds, valid VFS root, and capability ceiling `GrantedCaps ⊆ DeclaredCaps`).
+- `checkPwaOriginAllowed` / `checkPwaPlanUrlAllowed` (strict canonical origin equality; poisoned allowlist entries and malformed candidate URLs always return `false`).
+- Host tests: `dotnet fsi --define:HOST_TEST scripts/test_app_runner.fsx`.
