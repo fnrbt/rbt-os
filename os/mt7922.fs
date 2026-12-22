@@ -1276,10 +1276,14 @@ let mtTxFrame (state0: MtState) (fmt: int) (f: KPtr) (len: int) (h: int) (cookie
             1
 
 let mtTxMgmt (state0: MtState) (h: int) (f: KPtr) (len: int) (cookie: int) (protect: int) =
-    // the model numbers only QoS data: give non-QoS frames a sequence number
-    kWr16 f 22<bytes> ((state0.TxSeq &&& 0xFFF) <<< 4)
-    state0.TxSeq <- state0.TxSeq + 1
-    mtTxFrame state0 2 f len h cookie 1 protect
+    if not state0.Activated || state0.McuQuarantined then
+        if h > 0 then bufRelease h
+        0
+    else
+        // the model numbers only QoS data: give non-QoS frames a sequence number
+        kWr16 f 22<bytes> ((state0.TxSeq &&& 0xFFF) <<< 4)
+        state0.TxSeq <- state0.TxSeq + 1
+        mtTxFrame state0 2 f len h cookie 1 protect
 
 // ---------------------------------------------------------------- serving wlan + the stack
 let private mtCancelScan (state0: MtState) =
