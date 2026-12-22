@@ -1965,6 +1965,85 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 16: StringBuilder.append(Z), String.valueOf(Z/C), String.equalsIgnoreCase(String) ===== */
+    {
+        static jvm_class_t c_w16, c_w16_bad;
+        CHECK(load_class(&vm, &c_w16, g_class_Wave16Test, sizeof(g_class_Wave16Test)) == 0,
+              "load Wave16Test");
+        CHECK(load_class(&vm, &c_w16_bad, g_class_Wave16BadOps, sizeof(g_class_Wave16BadOps)) == 0,
+              "load Wave16BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave16Test", "sbAppendBoolTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave16Test.sbAppendBoolTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave16Test", "stringValueOfBoolTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave16Test.stringValueOfBoolTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave16Test", "stringEqualsIgnoreCaseTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave16Test.stringEqualsIgnoreCaseTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave16Test", "stringValueOfCharTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave16Test.stringValueOfCharTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave16Test", "wave16ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 3,
+              "Wave16Test.wave16ErrorsCaught() == 3");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave16Test", "nullCharString", "()Ljava/lang/String;", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_REF && ret.v.ref != 0U &&
+              ret.v.ref <= JVM_MAX_OBJECTS &&
+              vm.objs[ret.v.ref - 1U].kind == JVM_OBJ_STRING &&
+              vm.objs[ret.v.ref - 1U].count == 2U &&
+              vm.objs[ret.v.ref - 1U].data.bytes != NULL &&
+              vm.objs[ret.v.ref - 1U].data.bytes[0] == 0xC0U &&
+              vm.objs[ret.v.ref - 1U].data.bytes[1] == 0x80U,
+              "String.valueOf('\\u0000') encodes raw MUTF-8 0xC0 0x80");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w16_bad_ops[] = {
+            { "sbAppendBoolWithObjArg",           JVM_ERR_VERIFY },
+            { "stringValueOfBoolWithObjArg",      JVM_ERR_VERIFY },
+            { "stringValueOfCharWithObjArg",      JVM_ERR_VERIFY },
+            { "stringEqualsIgnoreCaseWithIntArg", JVM_ERR_VERIFY },
+            { "stringEqualsIgnoreCaseWithNonStr", JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w16_bad_ops) / sizeof(w16_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave16BadOps", w16_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave16BadOps.%s rejected with %d",
+                     w16_bad_ops[i].name, (int)w16_bad_ops[i].want);
+            CHECK(rc == w16_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for StringBuilder.append(Z), String.valueOf(Z/C), equalsIgnoreCase. */
+        size_t w16_cap = 16384U;
+        uint8_t *w16_buf = (uint8_t *)malloc(w16_cap);
+        CHECK(w16_buf != NULL, "malloc w16 gc stress arena");
+        if (w16_buf != NULL) {
+            static jvm_vm_t w16vm;
+            static jvm_class_t w16c;
+            CHECK(jvm_vm_init(&w16vm, w16_buf, w16_cap, NULL) == JVM_OK, "w16vm init");
+            CHECK(load_class(&w16vm, &w16c, g_class_Wave16Test, sizeof(g_class_Wave16Test)) == 0,
+                  "w16vm load Wave16Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w16vm, "Wave16Test", "wave16GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave16GcStress(300) == 45150");
+            CHECK(w16vm.gc_runs > 0U, "wave16GcStress triggered GC");
+            CHECK(w16vm.bytes_allocated > w16_cap, "wave16GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w16vm);
+            CHECK(w16vm.objs_used == 0U && w16vm.free_count == 0U &&
+                  w16vm.bytes_reclaimed == w16vm.bytes_allocated,
+                  "w16vm wave16GcStress reclaimed 100% of slots and payload bytes");
+            free(w16_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
