@@ -7428,6 +7428,353 @@ let private testWpaFinishWipeKeyUnwrapAndConnectTailWipe () =
             (finishOk && rngOk && saeOk && m3Ok && g1Ok && stopOk && wlanConnectOk)
             $"fin={finishOk} rng={rngOk} sae={saeOk} m3={m3Ok} g1={g1Ok} stp={stopOk} wconn={wlanConnectOk}"
 
+let private testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe () =
+    let isZero (buf: byte[]) (off: int) (len: int) =
+        let mutable z = true
+        for i in off .. off + len - 1 do
+            if buf.[i] <> 0uy then z <- false
+        z
+
+    // 1. wfSend exclusive-owner failure branch zeroes secret message tails only.
+    let wfTail = 128
+    let wskStart = 0x0E80
+    let wskSetKey = 0x0E86
+    let wfkSetKey = 0x0E06
+    let wukConnect = 0x0EC4
+    let wfkScan = 0x0E01
+    let isSecretKind k = k = wskStart || k = wskSetKey || k = wfkSetKey || k = wukConnect
+    let simWfSendFail (kind: int) (tailLen: int) (serial: int) (giveRc: int) =
+        let buf = Array.create (wfTail + tailLen) 0xA5uy
+        let mutable released = false
+        let rc =
+            if serial <= 0 || giveRc <> 1 then
+                if isSecretKind kind then Array.Clear(buf, wfTail, tailLen)
+                released <- true
+                0
+            else 1
+        rc, released, isZero buf wfTail tailLen
+    let secretKinds = [| wskStart; wskSetKey; wfkSetKey; wukConnect |]
+    let secretWipeOk =
+        secretKinds |> Array.forall (fun k ->
+            let rc1, rel1, z1 = simWfSendFail k 32 0 1
+            let rc2, rel2, z2 = simWfSendFail k 32 7 0
+            rc1 = 0 && rel1 && z1 && rc2 = 0 && rel2 && z2)
+    let nonSecretOk =
+        let rc, rel, z = simWfSendFail wfkScan 32 0 1
+        rc = 0 && rel && not z
+
+    // 2. wpOutData / wpOutKey / wpInstallGroup / wpOnM3 / wpOnGroup1 / wpSaeCommit / wpOnPeerCommit / wpOnSae.
+    let st = Array.zeroCreate<byte> (4096 * 2)
+    let wpGtkOff = 800
+    let wpIgtkOff = 816
+    let wpReplayOff = 784
+    let wpTmpOff = 1024
+    let wpBufOff = 4096 + 1536
+    let mutable active = 1
+    let mutable doneFlag = 0
+    let mutable ptkOk = 1
+    let mutable gtkId = -1
+    let mutable igtkId = -1
+    let mutable outKeySent = 0
+    let mutable outDataSent = 0
+    let mutable lastFinish = -1
+    let mutable outKeyPlan: int list = []
+    let mutable outDataPlan: int list = []
+
+    let reset () =
+        Array.Clear(st, 0, st.Length)
+        active <- 1
+        doneFlag <- 0
+        ptkOk <- 1
+        gtkId <- -1
+        igtkId <- -1
+        outKeySent <- 0
+        outDataSent <- 0
+        lastFinish <- -1
+        outKeyPlan <- []
+        outDataPlan <- []
+
+    let nextKeyRc () =
+        match outKeyPlan with
+        | x :: rest -> outKeyPlan <- rest; x
+        | [] -> 1
+    let nextDataRc () =
+        match outDataPlan with
+        | x :: rest -> outDataPlan <- rest; x
+        | [] -> 1
+
+    let wpOutKey _idx _flags (_key: byte[]) =
+        let rc = nextKeyRc ()
+        if rc = 1 then outKeySent <- outKeySent + 1
+        rc
+    let wpOutData () =
+        let rc = nextDataRc ()
+        if rc = 1 then outDataSent <- outDataSent + 1
+        rc
+    let wpFinish status =
+        doneFlag <- 1
+        lastFinish <- status
+        if status <> 0 then
+            active <- 0
+            ptkOk <- 0
+            Array.Clear(st, 0, st.Length)
+
+    let wpSendKey (len: int) =
+        for i in 0 .. len - 1 do st.[wpBufOff + i] <- 0x5Auy
+        if wpOutData () = 1 then 1
+        else
+            Array.Clear(st, wpBufOff, len)
+            0
+
+    let wpInstallGroup (kdes: (int * int * byte[]) list) =
+        let mutable ok = 1
+        for (t, kid, key) in kdes do
+            if ok = 1 then
+                if t = 1 then
+                    let mutable same = kid = gtkId
+                    if same then
+                        for i in 0 .. 15 do if st.[wpGtkOff + i] <> key.[i] then same <- false
+                    if not same then
+                        if wpOutKey kid 2 key = 1 then
+                            Array.Copy(key, 0, st, wpGtkOff, 16)
+                            gtkId <- kid
+                        else ok <- 0
+                elif t = 9 then
+                    if kid < 4 || kid > 5 then ok <- 0
+                    else
+                        let mutable same = kid = igtkId
+                        if same then
+                            for i in 0 .. 15 do if st.[wpIgtkOff + i] <> key.[i] then same <- false
+                        if not same then
+                            if wpOutKey kid 4 key = 1 then
+                                Array.Copy(key, 0, st, wpIgtkOff, 16)
+                                igtkId <- kid
+                            else ok <- 0
+        ok
+
+    let wpOnM3 (replay: byte) (kdes: (int * int * byte[]) list) (kdLen: int) =
+        for i in 0 .. kdLen - 1 do st.[wpTmpOff + i] <- 0x77uy
+        if wpSendKey 99 = 1 then
+            let ptkSent = wpOutKey 0 1 (Array.create 16 0x11uy)
+            let grpOk = if ptkSent = 1 then wpInstallGroup kdes else 0
+            Array.Clear(st, wpTmpOff, kdLen)
+            if ptkSent = 1 && grpOk = 1 then
+                st.[wpReplayOff] <- replay
+                wpFinish 0
+            else wpFinish 3
+        else
+            Array.Clear(st, wpTmpOff, kdLen)
+            wpFinish 3
+
+    let wpOnGroup1 (replay: byte) (kdes: (int * int * byte[]) list) (kdLen: int) =
+        for i in 0 .. kdLen - 1 do st.[wpTmpOff + i] <- 0x88uy
+        let grpOk = wpInstallGroup kdes
+        Array.Clear(st, wpTmpOff, kdLen)
+        if grpOk = 1 && wpSendKey 99 = 1 then
+            st.[wpReplayOff] <- replay
+
+    let gtkKey = Array.create 16 0x22uy
+    let igtkKey = Array.create 16 0x33uy
+
+    // GTK send failure leaves cache untouched, so retry sends again and succeeds.
+    reset ()
+    outKeyPlan <- [ 0; 1 ]
+    let gtkFailRc = wpInstallGroup [ (1, 1, gtkKey) ]
+    let gtkCacheClean = gtkFailRc = 0 && gtkId = -1 && isZero st wpGtkOff 16 && outKeySent = 0
+    let gtkRetryRc = wpInstallGroup [ (1, 1, gtkKey) ]
+    let gtkRetryOk = gtkRetryRc = 1 && gtkId = 1 && outKeySent = 1 && st.[wpGtkOff] = 0x22uy
+
+    // IGTK invalid keyIds rejected without sending or mutating cache.
+    reset ()
+    let badIgtkLow = wpInstallGroup [ (9, 3, igtkKey) ] = 0 && igtkId = -1 && outKeySent = 0
+    let badIgtkHigh = wpInstallGroup [ (9, 6, igtkKey) ] = 0 && igtkId = -1 && outKeySent = 0
+    outKeyPlan <- [ 0; 1 ]
+    let igtkFailRc = wpInstallGroup [ (9, 4, igtkKey) ] = 0 && igtkId = -1 && isZero st wpIgtkOff 16 && outKeySent = 0
+    let igtkRetryRc = wpInstallGroup [ (9, 4, igtkKey) ] = 1 && igtkId = 4 && outKeySent = 1 && st.[wpIgtkOff] = 0x33uy
+
+    // wpOnM3: M4 send fail, PTK send fail, group install fail, and happy path.
+    reset ()
+    outDataPlan <- [ 0 ]
+    wpOnM3 5uy [ (1, 1, gtkKey) ] 48
+    let m3M4Fail =
+        lastFinish = 3 && doneFlag = 1 && active = 0 && ptkOk = 0 &&
+        outKeySent = 0 && st.[wpReplayOff] = 0uy && isZero st wpBufOff 99 && isZero st wpTmpOff 48
+
+    reset ()
+    outDataPlan <- [ 1 ]
+    outKeyPlan <- [ 0 ]
+    wpOnM3 6uy [ (1, 1, gtkKey) ] 48
+    let m3PtkFail =
+        lastFinish = 3 && doneFlag = 1 && active = 0 && ptkOk = 0 &&
+        outKeySent = 0 && gtkId = -1 && st.[wpReplayOff] = 0uy && isZero st wpTmpOff 48
+
+    reset ()
+    outDataPlan <- [ 1 ]
+    outKeyPlan <- [ 1; 0 ]
+    wpOnM3 7uy [ (1, 1, gtkKey) ] 48
+    let m3GrpFail =
+        lastFinish = 3 && doneFlag = 1 && active = 0 && ptkOk = 0 &&
+        outKeySent = 1 && gtkId = -1 && st.[wpReplayOff] = 0uy && isZero st wpTmpOff 48
+
+    reset ()
+    outDataPlan <- [ 1 ]
+    outKeyPlan <- [ 1; 1; 1 ]
+    wpOnM3 8uy [ (1, 1, gtkKey); (9, 4, igtkKey) ] 64
+    let m3Happy =
+        lastFinish = 0 && doneFlag = 1 && active = 1 && ptkOk = 1 &&
+        outKeySent = 3 && gtkId = 1 && igtkId = 4 && st.[wpReplayOff] = 8uy && isZero st wpTmpOff 64
+
+    // wpOnGroup1: install fail, invalid IGTK id, M2 send fail, happy path.
+    reset ()
+    st.[wpReplayOff] <- 10uy
+    outKeyPlan <- [ 0 ]
+    outDataPlan <- [ 1 ]
+    wpOnGroup1 11uy [ (1, 2, gtkKey) ] 32
+    let g1KeyFail = st.[wpReplayOff] = 10uy && outDataSent = 0 && gtkId = -1 && isZero st wpTmpOff 32
+
+    reset ()
+    st.[wpReplayOff] <- 10uy
+    outDataPlan <- [ 1 ]
+    wpOnGroup1 12uy [ (9, 7, igtkKey) ] 32
+    let g1BadIgtk = st.[wpReplayOff] = 10uy && outDataSent = 0 && igtkId = -1 && isZero st wpTmpOff 32
+
+    reset ()
+    st.[wpReplayOff] <- 10uy
+    outKeyPlan <- [ 1 ]
+    outDataPlan <- [ 0 ]
+    wpOnGroup1 13uy [ (1, 2, gtkKey) ] 32
+    let g1SendFail = st.[wpReplayOff] = 10uy && outDataSent = 0 && isZero st wpBufOff 99 && isZero st wpTmpOff 32
+
+    reset ()
+    st.[wpReplayOff] <- 10uy
+    outKeyPlan <- [ 1 ]
+    outDataPlan <- [ 1 ]
+    wpOnGroup1 14uy [ (1, 2, gtkKey) ] 32
+    let g1Happy = st.[wpReplayOff] = 14uy && outDataSent = 1 && gtkId = 2 && isZero st wpTmpOff 32
+
+    // SAE commit/peer-commit send failure calls wpFinish 1; SAE reject clears PtkOk.
+    reset ()
+    outDataPlan <- [ 0 ]
+    if wpOutData () <> 1 then wpFinish 1
+    let saeSendFail = lastFinish = 1 && doneFlag = 1 && active = 0 && ptkOk = 0
+
+    reset ()
+    st.[wpTmpOff] <- 0x44uy
+    doneFlag <- 1; active <- 0; ptkOk <- 0; Array.Clear(st, 0, st.Length)
+    let saeRejectClearsPtkOk = doneFlag = 1 && active = 0 && ptkOk = 0 && isZero st wpTmpOff 1
+
+    // 3. wlan: wlSuppStart bounds/send gate, EAPOL EtherType 0x888E check, wskSetKey keyIdx bounds.
+    let simSuppStart ol pwLen sl apr allocOk sendOk =
+        if ol < 22 || pwLen < 0 || pwLen > 63 || sl <= 0 || sl > 32 || apr < 2 || apr > 96 then false
+        elif not allocOk then false
+        else sendOk
+    let suppStartOk =
+        not (simSuppStart 21 8 4 22 true true) &&
+        not (simSuppStart 22 -1 4 22 true true) &&
+        not (simSuppStart 22 64 4 22 true true) &&
+        not (simSuppStart 22 8 0 22 true true) &&
+        not (simSuppStart 22 8 33 22 true true) &&
+        not (simSuppStart 22 8 4 1 true true) &&
+        not (simSuppStart 22 8 4 97 true true) &&
+        not (simSuppStart 22 8 4 22 false true) &&
+        not (simSuppStart 22 8 4 22 true false) &&
+        simSuppStart 22 8 4 22 true true
+
+    let acceptEapol ethType = ethType = 0x888E
+    let eapolTypeOk = acceptEapol 0x888E && not (acceptEapol 0x0800) && not (acceptEapol 0x86DD)
+
+    let acceptCcmpKey handshake flags keyIdx =
+        (flags = 2 && keyIdx >= 0 && keyIdx <= 3) || (handshake && flags = 1 && keyIdx = 0)
+    let keyIdxOk =
+        not (acceptCcmpKey true 2 -1) &&
+        acceptCcmpKey true 2 0 &&
+        acceptCcmpKey false 2 3 &&
+        not (acceptCcmpKey false 2 4) &&
+        acceptCcmpKey true 1 0 &&
+        not (acceptCcmpKey true 1 1) &&
+        not (acceptCcmpKey false 1 0)
+
+    check "wifi-w31-key-out-fail-closed-eapol-and-tail-wipe-behavior"
+        (secretWipeOk && nonSecretOk &&
+         gtkCacheClean && gtkRetryOk && badIgtkLow && badIgtkHigh && igtkFailRc && igtkRetryRc &&
+         m3M4Fail && m3PtkFail && m3GrpFail && m3Happy &&
+         g1KeyFail && g1BadIgtk && g1SendFail && g1Happy &&
+         saeSendFail && saeRejectClearsPtkOk &&
+         suppStartOk && eapolTypeOk && keyIdxOk)
+        $"sw={secretWipeOk}/{nonSecretOk} gtk={gtkCacheClean}/{gtkRetryOk} igtk={badIgtkLow}/{badIgtkHigh}/{igtkFailRc}/{igtkRetryRc} m3={m3M4Fail}/{m3PtkFail}/{m3GrpFail}/{m3Happy} g1={g1KeyFail}/{g1BadIgtk}/{g1SendFail}/{g1Happy} sae={saeSendFail}/{saeRejectClearsPtkOk} wl={suppStartOk}/{eapolTypeOk}/{keyIdxOk}"
+
+    // Source-sync guards against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
+             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
+             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wifi-w31-source-sync" false "could not locate os/wifi.fs, os/wpa.fs, and os/wlan.fs"
+    | Some root ->
+        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
+        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
+        let sliceFn (src: string) (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+
+        let wfSendBody = sliceFn wifiSrc "let wfIsSecretKind " "let wfTake "
+        let wifiOk =
+            wfSendBody.Contains("k = wskStart || k = wskSetKey || k = wfkSetKey || k = wukConnect") &&
+            wfSendBody.Contains("kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)") &&
+            wfSendBody.Contains("wfZeroSecretTail h")
+
+        let wpOutDataBody = sliceFn wpaSrc "let wpOutData " "let wpOutKey "
+        let wpOutKeyBody = sliceFn wpaSrc "let wpOutKey " "let wpFinish "
+        let wpSaeCommitBody = sliceFn wpaSrc "let wpSaeCommit " "let wpConfirm "
+        let wpPeerCommitBody = sliceFn wpaSrc "let wpOnPeerCommit " "let wpOnPeerConfirm "
+        let wpOnSaeBody = sliceFn wpaSrc "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
+        let wpSendKeyBody = sliceFn wpaSrc "let wpSendKey " "let wpCheckMic "
+        let wpInstallBody = sliceFn wpaSrc "let wpInstallGroup " "let wpOnM1 "
+        let wpM3Body = sliceFn wpaSrc "let wpOnM3 " "// Group key handshake"
+        let wpG1Body = sliceFn wpaSrc "let wpOnGroup1 " "let wpOnEapol "
+        let wpaOk =
+            wpOutDataBody.Contains("if wfSend state0.Output h = 1 then 1 else 0") &&
+            wpOutKeyBody.Contains("if wfSend state0.Output h = 1 then 1 else 0") &&
+            wpSaeCommitBody.Contains("if wpOutData state0 wskSaeTx b 98 1 (if state0.H2e = 1 then 126 else 0) <> 1 then") &&
+            wpPeerCommitBody.Contains("if wpOutData state0 wskSaeTx b 34 2 0 <> 1 then") &&
+            wpOnSaeBody.Contains("state0.PtkOk <- 0") &&
+            wpSendKeyBody.Contains("if wpOutData state0 wskEapolTx f len 0 0 = 1 then 1") &&
+            wpInstallBody.Contains("let mutable ok = 1") &&
+            wpInstallBody.Contains("if wpOutKey state0 wfCipherCcmp kid wfKeyGroup") &&
+            wpInstallBody.Contains("if kid < 4 || kid > 5 then") &&
+            wpInstallBody.Contains("if wpOutKey state0 wfCipherBipCmac kid wfKeyIgtk") &&
+            wpM3Body.Contains("let ptkSent = wpOutKey state0 wfCipherCcmp 0 wfKeyPairwise") &&
+            wpM3Body.Contains("if ptkSent = 1 && grpOk = 1 then") &&
+            wpG1Body.Contains("if grpOk = 1 && wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then")
+
+        let wlSuppStartBody = sliceFn wlanSrc "let wlSuppStart " "let wlSuppStop "
+        let wlAuthStartBody = sliceFn wlanSrc "let wlAuthStart " "// event codes"
+        let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "
+        let wlDevEventBody = sliceFn wlanSrc "let wlOnDevEvent " "// ---------------------------------------------------------------- supplicant output"
+        let wlOnSuppBody = sliceFn wlanSrc "let wlOnSupp " "// ---------------------------------------------------------------- control peer"
+        let wlanOk =
+            wlSuppStartBody.Contains("if ol < 22 || pwLen < 0 || pwLen > 63 || sl <= 0 || sl > 32 || apr < 2 || apr > 96 then false") &&
+            wlSuppStartBody.Contains("wfSend state0.Ports.Supplicant h = 1") &&
+            wlAuthStartBody.Contains("if wlSuppStart state0 then state0.SuppActive <- 1") &&
+            wlAssocRespBody.Contains("if wlSuppStart state0 then") &&
+            wlDevEventBody.Contains("rd16be (kAdd f 12<bytes>) = 0x888E &&") &&
+            wlOnSuppBody.Contains("(m.flags = wfKeyGroup && m.keyIdx >= 0 && m.keyIdx <= 3) ||") &&
+            wlOnSuppBody.Contains("(handshake && m.flags = wfKeyPairwise && m.keyIdx = 0)")
+
+        check "wifi-w31-source-sync"
+            (wifiOk && wpaOk && wlanOk)
+            $"wifi={wifiOk} wpa={wpaOk} wlan={wlanOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -7485,6 +7832,7 @@ let main _ =
         testWpaSaeEcReturnChecksAndDoneGate ()
         testWpaSaeRejectAndZeroCryptoIgnore ()
         testWpaFinishWipeKeyUnwrapAndConnectTailWipe ()
+        testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
