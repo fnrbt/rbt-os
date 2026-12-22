@@ -751,22 +751,22 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     member this.DisassocAll(reason: int) =
         for s in List.ofSeq stas.Values do if s.State >= 2 then this.Disassoc(s, reason)
 
-    member private _.SendBcastDeauth(reason: int, frameIpn: uint64, corruptMic: bool) : int =
+    member private _.SendBcastMgmt(subtype: byte, kind: string, reason: int, frameIpn: uint64, corruptMic: bool) : int =
         let targets =
             stas.Values
             |> Seq.filter (fun s -> s.State >= 3 && s.Mfp)
             |> List.ofSeq
         if spec.Security = Open || targets.IsEmpty then 0
         else
-            let hdr = Mgmt.header Fc.DEAUTH Mac.broadcast spec.Bssid spec.Bssid (nextSeq ())
+            let hdr = Mgmt.header subtype Mac.broadcast spec.Bssid spec.Bssid (nextSeq ())
             let body = Bip.protect hdr (Mgmt.reason reason) igtk igtkId frameIpn
             if corruptMic then
                 body.[body.Length - 1] <- body.[body.Length - 1] ^^^ 0xFFuy
-                log 0 ($"fault-inject: broadcast deauth reason={reason} with corrupted MMIE MIC (key id {igtkId}, ipn {frameIpn})")
+                log 0 ($"fault-inject: broadcast {kind} reason={reason} with corrupted MMIE MIC (key id {igtkId}, ipn {frameIpn})")
             elif frameIpn <= ipn then
-                log 0 ($"fault-inject: broadcast deauth reason={reason} with stale IPN (key id {igtkId}, ipn {frameIpn})")
+                log 0 ($"fault-inject: broadcast {kind} reason={reason} with stale IPN (key id {igtkId}, ipn {frameIpn})")
             else
-                log 0 ($"broadcast deauth reason={reason} (key id {igtkId}, ipn {frameIpn})")
+                log 0 ($"broadcast {kind} reason={reason} (key id {igtkId}, ipn {frameIpn})")
             sendSoon (Array.append hdr body) (mgmtRate ())
             targets.Length
 
@@ -782,11 +782,11 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     /// Transmit a valid BIP-CMAC-128 protected broadcast deauthentication frame
     /// using the current IGTK and a fresh IPN (ipn + 1). Advances the AP's IPN
     /// when at least one associated PMF STA is addressed so a subsequent
-    /// DeauthBcastStaleIpn replays a non-zero IPN. Leaves the STA table untouched.
-    /// Returns the number of associated PMF STAs addressed.
+    /// DeauthBcastStaleIpn / DisassocBcastStaleIpn replays a non-zero IPN.
+    /// Leaves the STA table untouched. Returns the number of associated PMF STAs addressed.
     member this.DeauthBcast(reason: int) : int =
         let nextIpn = ipn + 1UL
-        let n = this.SendBcastDeauth(reason, nextIpn, false)
+        let n = this.SendBcastMgmt(Fc.DEAUTH, "deauth", reason, nextIpn, false)
         if n > 0 then ipn <- nextIpn
         n
 
@@ -796,7 +796,7 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     /// or advancing its stored IPN; the AP's own IPN and STA table are untouched.
     /// Returns the number of associated PMF STAs addressed.
     member this.DeauthBcastBadMmie(reason: int) : int =
-        this.SendBcastDeauth(reason, ipn + 1UL, true)
+        this.SendBcastMgmt(Fc.DEAUTH, "deauth", reason, ipn + 1UL, true)
 
     /// Transmit a broadcast deauthentication frame with a valid BIP-CMAC-128 MMIE
     /// MIC reusing the AP's current (already-seen) IPN instead of advancing it.
@@ -804,7 +804,32 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     /// and STA table are untouched. Returns the number of associated PMF STAs
     /// addressed.
     member this.DeauthBcastStaleIpn(reason: int) : int =
-        this.SendBcastDeauth(reason, ipn, false)
+        this.SendBcastMgmt(Fc.DEAUTH, "deauth", reason, ipn, false)
+
+    /// Transmit a valid BIP-CMAC-128 protected broadcast disassociation frame
+    /// (subtype 0xA0) using the current IGTK and a fresh IPN (ipn + 1). Advances
+    /// the AP's IPN when at least one associated PMF STA is addressed so a subsequent
+    /// replay uses a non-zero IPN. Leaves the STA table untouched.
+    /// Returns the number of associated PMF STAs addressed.
+    member this.DisassocBcast(reason: int) : int =
+        let nextIpn = ipn + 1UL
+        let n = this.SendBcastMgmt(Fc.DISASSOC, "disassoc", reason, nextIpn, false)
+        if n > 0 then ipn <- nextIpn
+        n
+
+    /// Transmit a broadcast disassociation frame (subtype 0xA0) protected with the
+    /// current IGTK and a fresh IPN (ipn + 1) whose BIP-CMAC-128 MMIE MIC is
+    /// deterministically corrupted (last byte flipped). Leaves AP IPN and STA
+    /// table untouched. Returns the number of associated PMF STAs addressed.
+    member this.DisassocBcastBadMmie(reason: int) : int =
+        this.SendBcastMgmt(Fc.DISASSOC, "disassoc", reason, ipn + 1UL, true)
+
+    /// Transmit a broadcast disassociation frame (subtype 0xA0) with a valid
+    /// BIP-CMAC-128 MMIE MIC reusing the AP's current (already-seen) IPN.
+    /// Leaves AP IPN and STA table untouched.
+    /// Returns the number of associated PMF STAs addressed.
+    member this.DisassocBcastStaleIpn(reason: int) : int =
+        this.SendBcastMgmt(Fc.DISASSOC, "disassoc", reason, ipn, false)
 
     member internal _.SetPowerSave(sta: ApSta, ps: bool) =
         sta.PowerSave <- ps

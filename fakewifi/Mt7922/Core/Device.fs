@@ -446,29 +446,15 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
             let r = env.Control "igtk-rekey"
             log 0 ($"env: igtk-rekey -> {r}")
             if r = "ok" then 0 else 1
-        | [| "deauth-bcast" |] ->
-            let r = env.Control "deauth-bcast"
-            log 0 ($"env: deauth-bcast -> {r}")
+        | [| ("deauth-bcast" | "deauth-bcast-bad-mmie" | "deauth-bcast-stale-ipn"
+            | "disassoc-bcast" | "disassoc-bcast-bad-mmie" | "disassoc-bcast-stale-ipn") as op |] ->
+            let r = env.Control op
+            log 0 ($"env: {op} -> {r}")
             if r = "ok" then 0 else 1
-        | [| "deauth-bcast"; reason |] ->
-            let r = env.Control($"deauth-bcast {reason}")
-            log 0 ($"env: deauth-bcast {reason} -> {r}")
-            if r = "ok" then 0 else 1
-        | [| "deauth-bcast-bad-mmie" |] ->
-            let r = env.Control "deauth-bcast-bad-mmie"
-            log 0 ($"env: deauth-bcast-bad-mmie -> {r}")
-            if r = "ok" then 0 else 1
-        | [| "deauth-bcast-bad-mmie"; reason |] ->
-            let r = env.Control($"deauth-bcast-bad-mmie {reason}")
-            log 0 ($"env: deauth-bcast-bad-mmie {reason} -> {r}")
-            if r = "ok" then 0 else 1
-        | [| "deauth-bcast-stale-ipn" |] ->
-            let r = env.Control "deauth-bcast-stale-ipn"
-            log 0 ($"env: deauth-bcast-stale-ipn -> {r}")
-            if r = "ok" then 0 else 1
-        | [| "deauth-bcast-stale-ipn"; reason |] ->
-            let r = env.Control($"deauth-bcast-stale-ipn {reason}")
-            log 0 ($"env: deauth-bcast-stale-ipn {reason} -> {r}")
+        | [| ("deauth-bcast" | "deauth-bcast-bad-mmie" | "deauth-bcast-stale-ipn"
+            | "disassoc-bcast" | "disassoc-bcast-bad-mmie" | "disassoc-bcast-stale-ipn") as op; reason |] ->
+            let r = env.Control($"{op} {reason}")
+            log 0 ($"env: {op} {reason} -> {r}")
             if r = "ok" then 0 else 1
         | [| "status" |] ->
             try log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
