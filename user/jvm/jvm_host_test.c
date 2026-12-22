@@ -1739,6 +1739,83 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 13: Arrays.copyOfRange([C/[S/[J/[Z/[Object;), String.indexOf(II)/lastIndexOf(String), StringBuilder.charAt(I) ===== */
+    {
+        static jvm_class_t c_w13, c_w13_bad;
+        CHECK(load_class(&vm, &c_w13, g_class_Wave13Test, sizeof(g_class_Wave13Test)) == 0, "load Wave13Test");
+        CHECK(load_class(&vm, &c_w13_bad, g_class_Wave13BadOps, sizeof(g_class_Wave13BadOps)) == 0, "load Wave13BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave13Test", "copyOfRangeCharShortLongTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave13Test.copyOfRangeCharShortLongTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave13Test", "copyOfRangeBoolRefTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave13Test.copyOfRangeBoolRefTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave13Test", "stringIndexOfFromTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave13Test.stringIndexOfFromTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave13Test", "stringLastIndexOfStrTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave13Test.stringLastIndexOfStrTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave13Test", "sbCharAtTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave13Test.sbCharAtTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave13Test", "wave13ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 8388607,
+              "Wave13Test.wave13ErrorsCaught() == 8388607");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w13_bad_ops[] = {
+            { "copyOfRangeCharOnShortArray",   JVM_ERR_VERIFY },
+            { "copyOfRangeShortOnCharArray",   JVM_ERR_VERIFY },
+            { "copyOfRangeLongOnIntArray",     JVM_ERR_VERIFY },
+            { "copyOfRangeBoolOnByteArray",    JVM_ERR_VERIFY },
+            { "copyOfRangeRefOnIntArray",      JVM_ERR_VERIFY },
+            { "copyOfRangeRefOnString",        JVM_ERR_VERIFY },
+            { "copyOfRangeCharWithObjFrom",    JVM_ERR_VERIFY },
+            { "stringIndexOfFromWithObjCh",    JVM_ERR_VERIFY },
+            { "stringIndexOfFromWithObjFrom",  JVM_ERR_VERIFY },
+            { "stringLastIndexOfStrWithInt",   JVM_ERR_VERIFY },
+            { "stringLastIndexOfStrWithNonStr",JVM_ERR_VERIFY },
+            { "sbCharAtWithObjIdx",            JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w13_bad_ops) / sizeof(w13_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave13BadOps", w13_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave13BadOps.%s rejected with %d",
+                     w13_bad_ops[i].name, (int)w13_bad_ops[i].want);
+            CHECK(rc == w13_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for Arrays.copyOfRange([C/[S/[J/[Z/[Object;), String.indexOf/lastIndexOf, StringBuilder.charAt. */
+        size_t w13_cap = 16384U;
+        uint8_t *w13_buf = (uint8_t *)malloc(w13_cap);
+        CHECK(w13_buf != NULL, "malloc w13 gc stress arena");
+        if (w13_buf != NULL) {
+            static jvm_vm_t w13vm;
+            static jvm_class_t w13c;
+            CHECK(jvm_vm_init(&w13vm, w13_buf, w13_cap, NULL) == JVM_OK, "w13vm init");
+            CHECK(load_class(&w13vm, &w13c, g_class_Wave13Test, sizeof(g_class_Wave13Test)) == 0,
+                  "w13vm load Wave13Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w13vm, "Wave13Test", "wave13GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave13GcStress(300) == 45150");
+            CHECK(w13vm.gc_runs > 0U, "wave13GcStress triggered GC");
+            CHECK(w13vm.bytes_allocated > w13_cap, "wave13GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w13vm);
+            CHECK(w13vm.objs_used == 0U && w13vm.free_count == 0U &&
+                  w13vm.bytes_reclaimed == w13vm.bytes_allocated,
+                  "w13vm wave13GcStress reclaimed 100% of slots and payload bytes");
+            free(w13_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
