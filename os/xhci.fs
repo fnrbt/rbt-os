@@ -1990,7 +1990,11 @@ let private usbClsServe (hc: Controller) (owner: int) (m: int) =
         if cc <> CC_SUCCESS then usbClsDone m (xhciEpCmdStatus cc (cc = XHCI_CC_GONE || xhciDisconnected hc))
         else
             let mutable cc2 = xhciControlXfer hc slot 1 11 alt ifnum 0 kptrNull 0
-            if cc2 = CC_SUCCESS then kWr8 hc.usbCeTable altOff alt
+            if cc2 = CC_SUCCESS then
+                if xhciDisconnected hc then
+                    xhciFailSlot hc slot
+                    cc2 <- XHCI_CC_GONE
+                else kWr8 hc.usbCeTable altOff alt
             else
                 cc2 <- usbEp0CtrlResult hc slot cc2
                 if cc2 <> XHCI_CC_GONE && not (xhciDisconnected hc) then
@@ -2303,10 +2307,7 @@ let private xhciTabletReport (hc: Controller) slot intf length packet =
         elif action = 1 then
             struct (usbTabletLayout buf length packet, false)
         elif action = 2 then
-            let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)
-            let gone = finalCc = XHCI_CC_GONE || xhciDisconnected hc
-            if gone then xhciFailSlot hc slot
-            struct (None, gone)
+            struct (None, usbEp0CtrlResult hc slot cc = XHCI_CC_GONE)
         else
             struct (None, false)
 
@@ -2463,14 +2464,14 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass =
                                     let rawProto = usbSetProtocol hc slot ifNum 0
                                     let protoAction = xhciHidCtrlAction rawProto (xhciDisconnected hc)
                                     if protoAction = XHCI_CC_GONE then XHCI_CC_GONE
-                                    elif protoAction = 2 then xhciHubControlResult rawProto (usbClsResetEp hc slot 1)
+                                    elif protoAction = 2 then usbEp0CtrlResult hc slot rawProto
                                     else rawProto
                             let idleCc =
                                 if kind = 1 && protoCc = CC_SUCCESS && not (xhciDisconnected hc) then
                                     let rawIdle = usbSetIdle hc slot ifNum
                                     let idleAction = xhciHidCtrlAction rawIdle (xhciDisconnected hc)
                                     if idleAction = XHCI_CC_GONE then XHCI_CC_GONE
-                                    elif idleAction = 2 then xhciHubControlResult rawIdle (usbClsResetEp hc slot 1)
+                                    elif idleAction = 2 then usbEp0CtrlResult hc slot rawIdle
                                     else rawIdle
                                 else CC_SUCCESS
                             let disconnected = xhciDisconnected hc
@@ -2654,7 +2655,7 @@ let private usbHubFinishPort (hc: Controller) slot port status vacant =
                                 if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
                             elif xhciDisconnected hc then XHCI_CC_GONE
                             else CC_SUCCESS
-                else CC_SUCCESS
+                else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
     else CC_SUCCESS
 
 // Like Linux hub_port_debounce, sample every 25 ms and require 100 ms

@@ -2120,14 +2120,17 @@ check "source sync: xhciHidBindAllowed" (containsBlock "os/xhci.fs" """let xhciH
 
 check "xhci.fs xhciTabletReport and usbSetIdle never discard usbClsResetEp or ignore XHCI_CC_GONE" (
     not (xhciTextW13.Contains("usbClsResetEp hc slot 1 |> ignore")) &&
+    not (xhciTextW13.Contains("let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)")) &&
+    not (xhciTextW13.Contains("xhciHubControlResult rawProto (usbClsResetEp hc slot 1)")) &&
+    not (xhciTextW13.Contains("xhciHubControlResult rawIdle (usbClsResetEp hc slot 1)")) &&
     xhciTextW13.Contains("let action = xhciHidCtrlAction cc (xhciDisconnected hc)") &&
-    xhciTextW13.Contains("let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)") &&
+    xhciTextW13.Contains("struct (None, usbEp0CtrlResult hc slot cc = XHCI_CC_GONE)") &&
     xhciTextW13.Contains("let struct (rep, repGone) = xhciTabletReport hc slot ifNum hidReportLength packet") &&
     xhciTextW13.Contains("while not selected && not gone && pos + 2<bytes> <= cfgLen do") &&
     xhciTextW13.Contains("let protoAction = xhciHidCtrlAction rawProto (xhciDisconnected hc)") &&
-    xhciTextW13.Contains("elif protoAction = 2 then xhciHubControlResult rawProto (usbClsResetEp hc slot 1)") &&
+    xhciTextW13.Contains("elif protoAction = 2 then usbEp0CtrlResult hc slot rawProto") &&
     xhciTextW13.Contains("let idleAction = xhciHidCtrlAction rawIdle (xhciDisconnected hc)") &&
-    xhciTextW13.Contains("elif idleAction = 2 then xhciHubControlResult rawIdle (usbClsResetEp hc slot 1)") &&
+    xhciTextW13.Contains("elif idleAction = 2 then usbEp0CtrlResult hc slot rawIdle") &&
     xhciTextW13.Contains("elif xhciHidBindAllowed kind protoCc idleCc disconnected then") &&
     xhciTextW13.Contains("let setAction = xhciUsbClsProbeAction setcc (xhciDisconnected hc) false"))
 
@@ -2673,6 +2676,152 @@ check "w18 sim: usbEp0CtrlResult handles non-stall and stall disconnect uniforml
     not g7 && not s7.SlotFailed &&
     r8 = XHCI_CC_GONE && s8.SlotFailed && s8.Ep0Resets = 1 &&
     r9 = 6 && not s9.SlotFailed && s9.Ep0Resets = 1)
+
+// ---- Wave 19: SET_INTERFACE CC_SUCCESS disconnect guard, unified HID usbEp0CtrlResult, and hub reset-timeout disconnect ----
+check "w19 source sync: usbClsServe SET_INTERFACE CC_SUCCESS re-checks xhciDisconnected before committing altOff" (
+    containsBlock "os/xhci.fs" """            let mutable cc2 = xhciControlXfer hc slot 1 11 alt ifnum 0 kptrNull 0
+            if cc2 = CC_SUCCESS then
+                if xhciDisconnected hc then
+                    xhciFailSlot hc slot
+                    cc2 <- XHCI_CC_GONE
+                else kWr8 hc.usbCeTable altOff alt
+            else
+                cc2 <- usbEp0CtrlResult hc slot cc2""")
+
+check "w19 source sync: xhciTabletReport and xhciBuiltinDevice unify EP0 stall reset onto usbEp0CtrlResult" (
+    let xhciTextW19 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+    let hubCtrlResCalls =
+        xhciTextW19.Split('\n')
+        |> Array.filter (fun l -> l.Contains("xhciHubControlResult ") && not (l.TrimStart().StartsWith("let xhciHubControlResult ")))
+    hubCtrlResCalls.Length = 1 &&
+    hubCtrlResCalls.[0].Trim() = "let finalCc = if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1) else cc" &&
+    containsBlock "os/xhci.fs" """        elif action = 2 then
+            struct (None, usbEp0CtrlResult hc slot cc = XHCI_CC_GONE)""" &&
+    containsBlock "os/xhci.fs" """                                    if protoAction = XHCI_CC_GONE then XHCI_CC_GONE
+                                    elif protoAction = 2 then usbEp0CtrlResult hc slot rawProto
+                                    else rawProto""" &&
+    containsBlock "os/xhci.fs" """                                    if idleAction = XHCI_CC_GONE then XHCI_CC_GONE
+                                    elif idleAction = 2 then usbEp0CtrlResult hc slot rawIdle
+                                    else rawIdle""")
+
+check "w19 source sync: usbHubFinishPort reset-timeout exit propagates XHCI_CC_GONE on disconnect" (
+    containsBlock "os/xhci.fs" """                            elif xhciDisconnected hc then XHCI_CC_GONE
+                            else CC_SUCCESS
+                else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
+    else CC_SUCCESS""")
+
+check "w19 sim: usbClsServe SET_INTERFACE CC_SUCCESS skips altOff commit and fails slot on disconnect" (
+    let simSetIf (st: SimState) (altState: int ref) (previous: int) (alt: int) (xferCc: int) (postDisc: bool) (resetCc: int) (postResetDisc: bool) =
+        let mutable cc2 = xferCc
+        let mutable restored = false
+        if cc2 = CC_SUCCESS then
+            if postDisc then
+                st.SlotFailed <- true
+                cc2 <- XHCI_CC_GONE
+            else altState.Value <- alt
+        else
+            let finalCc =
+                if cc2 = 6 then
+                    st.Ep0Resets <- st.Ep0Resets + 1
+                    xhciHubControlResult cc2 resetCc
+                else cc2
+            if finalCc = XHCI_CC_GONE || (if cc2 = 6 then postResetDisc else postDisc) then
+                st.SlotFailed <- true
+                cc2 <- XHCI_CC_GONE
+            else
+                cc2 <- finalCc
+                restored <- true
+                altState.Value <- previous
+        struct (cc2, restored)
+    // CC_SUCCESS with post-transfer disconnect: never commits alt, fails slot, returns XHCI_CC_GONE
+    let s1 = newSimState ()
+    let a1 = ref 0
+    let struct (r1, rest1) = simSetIf s1 a1 0 2 CC_SUCCESS true CC_SUCCESS false
+    // CC_SUCCESS without disconnect: commits alt, slot stays healthy
+    let s2 = newSimState ()
+    let a2 = ref 0
+    let struct (r2, rest2) = simSetIf s2 a2 0 2 CC_SUCCESS false CC_SUCCESS false
+    // Stall with reset-ok + post-reset disconnect: fails slot, does not restore or commit alt
+    let s3 = newSimState ()
+    let a3 = ref 1
+    let struct (r3, rest3) = simSetIf s3 a3 1 3 6 false CC_SUCCESS true
+    // Stall with reset-ok and no disconnect: restores previous alt without failing slot
+    let s4 = newSimState ()
+    let a4 = ref 1
+    let struct (r4, rest4) = simSetIf s4 a4 1 3 6 false CC_SUCCESS false
+    r1 = XHCI_CC_GONE && a1.Value = 0 && s1.SlotFailed && not rest1 &&
+    r2 = CC_SUCCESS && a2.Value = 2 && not s2.SlotFailed && not rest2 &&
+    r3 = XHCI_CC_GONE && a3.Value = 1 && s3.SlotFailed && s3.Ep0Resets = 1 && not rest3 &&
+    r4 = 6 && a4.Value = 1 && not s4.SlotFailed && s4.Ep0Resets = 1 && rest4)
+
+check "w19 sim: unified usbEp0CtrlResult in tablet report, SET_PROTOCOL, and SET_IDLE handles stall+disconnect" (
+    let simEp0Ctrl (st: SimState) (cc: int) (resetCc: int) (postDisc: bool) : int =
+        let finalCc =
+            if cc = 6 then
+                st.Ep0Resets <- st.Ep0Resets + 1
+                xhciHubControlResult cc resetCc
+            else cc
+        if finalCc = XHCI_CC_GONE || postDisc then
+            st.SlotFailed <- true
+            XHCI_CC_GONE
+        else finalCc
+    let simTablet (st: SimState) (cc: int) (discBefore: bool) (resetCc: int) (discAfterReset: bool) =
+        let action = xhciHidCtrlAction cc discBefore
+        if action = XHCI_CC_GONE then
+            st.SlotFailed <- true
+            true
+        elif action = 1 then false
+        elif action = 2 then simEp0Ctrl st cc resetCc discAfterReset = XHCI_CC_GONE
+        else false
+    let simHidCtrl (st: SimState) (cc: int) (discBefore: bool) (resetCc: int) (discAfterReset: bool) =
+        let action = xhciHidCtrlAction cc discBefore
+        if action = XHCI_CC_GONE then XHCI_CC_GONE
+        elif action = 2 then simEp0Ctrl st cc resetCc discAfterReset
+        else cc
+    let s1 = newSimState ()
+    let g1 = simTablet s1 6 false CC_SUCCESS true
+    let s2 = newSimState ()
+    let g2 = simTablet s2 6 false CC_SUCCESS false
+    let s3 = newSimState ()
+    let g3 = simTablet s3 6 false XHCI_CC_GONE false
+    let s4 = newSimState ()
+    let p4 = simHidCtrl s4 6 false CC_SUCCESS true
+    let s5 = newSimState ()
+    let p5 = simHidCtrl s5 6 false CC_SUCCESS false
+    let s6 = newSimState ()
+    let p6 = simHidCtrl s6 6 false XHCI_CC_GONE false
+    g1 && s1.SlotFailed && s1.Ep0Resets = 1 &&
+    not g2 && not s2.SlotFailed && s2.Ep0Resets = 1 &&
+    g3 && s3.SlotFailed && s3.Ep0Resets = 1 &&
+    p4 = XHCI_CC_GONE && s4.SlotFailed && s4.Ep0Resets = 1 &&
+    p5 = 6 && not s5.SlotFailed && s5.Ep0Resets = 1 &&
+    p6 = XHCI_CC_GONE && s6.SlotFailed && s6.Ep0Resets = 1)
+
+check "w19 sim: usbHubFinishPort reset-timeout exit returns XHCI_CC_GONE on disconnect" (
+    let usbPortConnected = 1
+    let usbPortEnabled = 2
+    let usbCHubConnection = 1 <<< 16
+    let usbCHubReset = 1 <<< 20
+    let enabled = usbPortEnabled ||| usbPortConnected
+    let ready = usbCHubReset ||| enabled
+    let simFinishAfterReset (resetCc: int) (reset: int) (postTimeoutDisc: bool) : int =
+        if resetCc = XHCI_CC_GONE then XHCI_CC_GONE
+        elif resetCc = CC_SUCCESS && reset >= 0 && reset &&& (ready ||| usbCHubConnection) = ready then CC_SUCCESS
+        else (if postTimeoutDisc then XHCI_CC_GONE else CC_SUCCESS)
+    // Timeout with port still connected & reset latch unset, disconnected during wait -> XHCI_CC_GONE
+    let r1 = simFinishAfterReset CC_SUCCESS usbPortConnected true
+    // Same timeout without disconnect -> CC_SUCCESS
+    let r2 = simFinishAfterReset CC_SUCCESS usbPortConnected false
+    // Reset failed with non-gone status across disconnect -> XHCI_CC_GONE
+    let r3 = simFinishAfterReset 4 0 true
+    // Reset completed with connection-change edge across disconnect -> XHCI_CC_GONE
+    let r4 = simFinishAfterReset CC_SUCCESS (ready ||| usbCHubConnection) true
+    // Reset command itself returned XHCI_CC_GONE -> XHCI_CC_GONE
+    let r5 = simFinishAfterReset XHCI_CC_GONE 0 false
+    // Reset succeeded cleanly -> CC_SUCCESS
+    let r6 = simFinishAfterReset CC_SUCCESS ready false
+    r1 = XHCI_CC_GONE && r2 = CC_SUCCESS && r3 = XHCI_CC_GONE &&
+    r4 = XHCI_CC_GONE && r5 = XHCI_CC_GONE && r6 = CC_SUCCESS)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
