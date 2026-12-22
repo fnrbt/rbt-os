@@ -751,6 +751,23 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     member this.DisassocAll(reason: int) =
         for s in List.ofSeq stas.Values do if s.State >= 2 then this.Disassoc(s, reason)
 
+    member private _.SendBcastDeauth(reason: int, frameIpn: uint64, corruptMic: bool) : int =
+        let targets =
+            stas.Values
+            |> Seq.filter (fun s -> s.State >= 3 && s.Mfp)
+            |> List.ofSeq
+        if spec.Security = Open || targets.IsEmpty then 0
+        else
+            let hdr = Mgmt.header Fc.DEAUTH Mac.broadcast spec.Bssid spec.Bssid (nextSeq ())
+            let body = Bip.protect hdr (Mgmt.reason reason) igtk igtkId frameIpn
+            if corruptMic then
+                body.[body.Length - 1] <- body.[body.Length - 1] ^^^ 0xFFuy
+                log 0 ($"fault-inject: broadcast deauth reason={reason} with corrupted MMIE MIC (key id {igtkId}, ipn {frameIpn})")
+            else
+                log 0 ($"fault-inject: broadcast deauth reason={reason} with stale IPN (key id {igtkId}, ipn {frameIpn})")
+            sendSoon (Array.append hdr body) (mgmtRate ())
+            targets.Length
+
     /// Unprotected deauthentication even under MFP (an attacker's frame, in effect):
     /// a PMF STA must drop it and start an SA Query, which this AP answers; the
     /// association is kept.
@@ -759,6 +776,22 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             let hdr = Mgmt.header Fc.DEAUTH sta.Mac spec.Bssid spec.Bssid (nextSeq ())
             sendSoon (Array.append hdr (Mgmt.reason reason)) (mgmtRate ())
             if not sta.Mfp then clock.Schedule(clock.NowNs() + 100_000L, fun () -> stas.Remove(staKey sta.Mac) |> ignore) |> ignore
+
+    /// Transmit a broadcast deauthentication frame protected with the current IGTK
+    /// and a fresh IPN (ipn + 1) whose BIP-CMAC-128 MMIE MIC is deterministically
+    /// corrupted (last byte flipped). A PMF STA must drop it without disconnecting
+    /// or advancing its stored IPN; the AP's own IPN and STA table are untouched.
+    /// Returns the number of associated PMF STAs addressed.
+    member this.DeauthBcastBadMmie(reason: int) : int =
+        this.SendBcastDeauth(reason, ipn + 1UL, true)
+
+    /// Transmit a broadcast deauthentication frame with a valid BIP-CMAC-128 MMIE
+    /// MIC reusing the AP's current (already-seen) IPN instead of advancing it.
+    /// A PMF STA must drop it as a replay without disconnecting; the AP's own IPN
+    /// and STA table are untouched. Returns the number of associated PMF STAs
+    /// addressed.
+    member this.DeauthBcastStaleIpn(reason: int) : int =
+        this.SendBcastDeauth(reason, ipn, false)
 
     member internal _.SetPowerSave(sta: ApSta, ps: bool) =
         sta.PowerSave <- ps

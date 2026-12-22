@@ -110,21 +110,37 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
                     | _ -> false
             if not forwarded then
                 for ap in aps do ap.FromUplink eth |> ignore
-    /// Runtime control: "gtk-rekey", "igtk-rekey", or "ap <ssid|bssid> off|on|loss N|
+    /// Runtime control: "gtk-rekey", "igtk-rekey", "deauth-bcast-bad-mmie [reason]",
+    /// "deauth-bcast-stale-ipn [reason]", or "ap <ssid|bssid> off|on|loss N|
     /// power N|chan C|deauth [reason]|disassoc [reason]|deauth-unprot [reason]|
-    /// gtk-rekey|igtk-rekey".
+    /// gtk-rekey|igtk-rekey|deauth-bcast-bad-mmie [reason]|deauth-bcast-stale-ipn [reason]".
     member this.Control(cmd: string) : string =
+        let parseReason (s: string) =
+            match Int32.TryParse(s, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture) with
+            | true, v when v >= 0 && v <= 65535 -> Some v
+            | _ -> None
+        let runAll (fn: AccessPoint -> int) (emptyMsg: string) =
+            let mutable total = 0
+            for ap in aps do
+                if ap.Enabled then total <- total + fn ap
+            if total > 0 then "ok" else emptyMsg
         match cmd.Split(' ', StringSplitOptions.RemoveEmptyEntries) |> List.ofArray with
         | [ "gtk-rekey" ] ->
-            let mutable total = 0
-            for ap in aps do
-                if ap.Enabled then total <- total + ap.RekeyGtk()
-            if total > 0 then "ok" else "no associated STA"
+            runAll (fun ap -> ap.RekeyGtk()) "no associated STA"
         | [ "igtk-rekey" ] ->
-            let mutable total = 0
-            for ap in aps do
-                if ap.Enabled then total <- total + ap.RekeyIgtk()
-            if total > 0 then "ok" else "no associated PMF STA"
+            runAll (fun ap -> ap.RekeyIgtk()) "no associated PMF STA"
+        | [ "deauth-bcast-bad-mmie" ] ->
+            runAll (fun ap -> ap.DeauthBcastBadMmie 7) "no associated PMF STA"
+        | [ "deauth-bcast-bad-mmie"; r ] ->
+            match parseReason r with
+            | Some reason -> runAll (fun ap -> ap.DeauthBcastBadMmie reason) "no associated PMF STA"
+            | None -> "bad reason"
+        | [ "deauth-bcast-stale-ipn" ] ->
+            runAll (fun ap -> ap.DeauthBcastStaleIpn 7) "no associated PMF STA"
+        | [ "deauth-bcast-stale-ipn"; r ] ->
+            match parseReason r with
+            | Some reason -> runAll (fun ap -> ap.DeauthBcastStaleIpn reason) "no associated PMF STA"
+            | None -> "bad reason"
         | "ap" :: key :: rest ->
             match this.Find key with
             | None -> $"no AP '{key}'"
@@ -146,6 +162,16 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
                 | [ "deauth-unprot"; r ] -> ap.DeauthUnprotected(int r); "ok"
                 | [ "gtk-rekey" ] -> if ap.RekeyGtk() > 0 then "ok" else "no associated STA"
                 | [ "igtk-rekey" ] -> if ap.RekeyIgtk() > 0 then "ok" else "no associated PMF STA"
+                | [ "deauth-bcast-bad-mmie" ] -> if ap.DeauthBcastBadMmie 7 > 0 then "ok" else "no associated PMF STA"
+                | [ "deauth-bcast-bad-mmie"; r ] ->
+                    match parseReason r with
+                    | Some reason -> if ap.DeauthBcastBadMmie reason > 0 then "ok" else "no associated PMF STA"
+                    | None -> "bad reason"
+                | [ "deauth-bcast-stale-ipn" ] -> if ap.DeauthBcastStaleIpn 7 > 0 then "ok" else "no associated PMF STA"
+                | [ "deauth-bcast-stale-ipn"; r ] ->
+                    match parseReason r with
+                    | Some reason -> if ap.DeauthBcastStaleIpn reason > 0 then "ok" else "no associated PMF STA"
+                    | None -> "bad reason"
                 | _ -> "bad ap command"
         | [ "aps" ] ->
             String.Join("; ", aps |> Seq.map (fun a -> $"{a.Ssid} {Mac.str a.Bssid} {a.Channel} on={a.Enabled} stas={a.Stations.Length} beacons={a.Beacons}"))

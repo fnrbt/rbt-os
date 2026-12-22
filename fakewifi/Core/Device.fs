@@ -133,6 +133,22 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
             let r = env.Control "igtk-rekey"
             log 0 ($"env: igtk-rekey -> {r}")
             if r = "ok" then 0 else 1
+        | [| "deauth-bcast-bad-mmie" |] ->
+            let r = env.Control "deauth-bcast-bad-mmie"
+            log 0 ($"env: deauth-bcast-bad-mmie -> {r}")
+            if r = "ok" then 0 else 1
+        | [| "deauth-bcast-bad-mmie"; reason |] ->
+            let r = env.Control($"deauth-bcast-bad-mmie {reason}")
+            log 0 ($"env: deauth-bcast-bad-mmie {reason} -> {r}")
+            if r = "ok" then 0 else 1
+        | [| "deauth-bcast-stale-ipn" |] ->
+            let r = env.Control "deauth-bcast-stale-ipn"
+            log 0 ($"env: deauth-bcast-stale-ipn -> {r}")
+            if r = "ok" then 0 else 1
+        | [| "deauth-bcast-stale-ipn"; reason |] ->
+            let r = env.Control($"deauth-bcast-stale-ipn {reason}")
+            log 0 ($"env: deauth-bcast-stale-ipn {reason} -> {r}")
+            if r = "ok" then 0 else 1
         | [| "status" |] -> log 0 (fw.Trans.Summary()); log 0 (env.Control "aps"); 0
         | a when a.Length >= 1 && (a.[0] = "ap" || a.[0] = "aps") -> log 0 (env.Control(cmd.Trim())); 0
         | _ -> log 1 ("unknown control command: " + cmd); 1
