@@ -2498,16 +2498,17 @@ let private xhciProbePort (hc: Controller) parent port speed =
     if slot = 0 then
         if xhciDisconnected hc then XHCI_CC_GONE else 0
     elif not (xhciDeviceDescriptor hc slot) then
-        if xhciDisconnected hc || (xhciDevice hc slot).failed <> 0 then XHCI_CC_GONE else 0
+        if (xhciDevice hc slot).failed <> 0 then XHCI_CC_GONE
+        elif xhciDisconnected hc then
+            xhciFailSlot hc slot
+            XHCI_CC_GONE
+        else 0
     else
         let cls = kRd8 hc.xhciDescBuf 4<bytes>
         let probe = if cls = USB_CLASS_HUB then 0 else usbClsProbe hc slot
         if probe = XHCI_CC_GONE then XHCI_CC_GONE
         elif probe = 0 then xhciBuiltinDevice hc slot cls
-        elif xhciDisconnected hc then
-            xhciFailSlot hc slot
-            XHCI_CC_GONE
-        else CC_SUCCESS
+        else xhciStatusOrGone hc slot
 
 // --- USB2 hub and root port topology ---
 let private xhciChild (hc: Controller) parent port =
@@ -2623,7 +2624,7 @@ let private usbHubClearPortChanges (hc: Controller) slot port status =
     for feature = 17 to 20 do
         if not gone && status &&& (1 <<< feature) <> 0 then
             if usbHubPortFeatureCc hc slot 1 feature port = XHCI_CC_GONE then gone <- true
-    if gone then XHCI_CC_GONE else CC_SUCCESS
+    if gone then XHCI_CC_GONE else xhciStatusOrGone hc slot
 
 let private usbHubFinishPort (hc: Controller) slot port status vacant =
     if usbHubClearPortChanges hc slot port status = XHCI_CC_GONE then XHCI_CC_GONE
@@ -2694,7 +2695,7 @@ let private usbHubDebounce (hc: Controller) slot port state =
         putS " port="
         putd port
         nl ()
-        CC_SUCCESS
+        xhciStatusOrGone hc slot
     elif action = XHCI_CC_GONE then
         kWrDeadline state 0<bytes> deadlineNever
         XHCI_CC_GONE
@@ -2705,13 +2706,13 @@ let private usbHubDebounce (hc: Controller) slot port state =
         kWr32 state 24<bytes> level
         kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
         kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
-        CC_SUCCESS
+        xhciStatusOrGone hc slot
     elif action = 2 then
         kWrDeadline state 0<bytes> deadlineNever
         usbHubFinishPort hc slot port status true
     else
         kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
-        CC_SUCCESS
+        xhciStatusOrGone hc slot
 
 let private usbHubScanPort (hc: Controller) boot slot port =
     let debounce = hc.hubDebounce.[slot]
@@ -2747,7 +2748,7 @@ let private usbHubScanPort (hc: Controller) boot slot port =
                 else usbHubFinishPort hc slot port status vacant
             else xhciStatusOrGone hc slot
         else xhciStatusOrGone hc slot
-    else CC_SUCCESS
+    else xhciStatusOrGone hc slot
 
 let private usbHubArm (hc: Controller) slot dci (buf: DmaBuf) len =
     let addr = dmaBufDma buf

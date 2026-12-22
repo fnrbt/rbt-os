@@ -2845,7 +2845,7 @@ check "w20 source sync: usbHubScanPort guards clearConnCc, removeTree, and statu
                 else usbHubFinishPort hc slot port status vacant
             else xhciStatusOrGone hc slot
         else xhciStatusOrGone hc slot
-    else CC_SUCCESS""")
+    else xhciStatusOrGone hc slot""")
 
 check "w20 source sync: xhciScanRoot guards trailing else exits with xhciStatusOrGone" (
     containsBlock "os/xhci.fs" """            elif isOnes32 ps then XHCI_CC_GONE
@@ -3257,6 +3257,230 @@ check "w22 sim: xhciScanRoot probeCc, recovered, and ps exits propagate XHCI_CC_
     r10z = XHCI_CC_GONE && not f10z.Value && c10z.Value = 1 &&
     r11 = XHCI_CC_GONE && f11.Value && c11.Value = 1 &&
     r12 = CC_SUCCESS && not f12.Value && c12.Value = 1)
+
+// ---- Wave 23: close remaining hub/probe else-CC_SUCCESS and bare-CC_SUCCESS disconnect exits ----
+check "w23 source sync: xhciProbePort fails slot on descriptor-fail disconnect and folds trailing exit onto xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """    elif not (xhciDeviceDescriptor hc slot) then
+        if (xhciDevice hc slot).failed <> 0 then XHCI_CC_GONE
+        elif xhciDisconnected hc then
+            xhciFailSlot hc slot
+            XHCI_CC_GONE
+        else 0
+    else
+        let cls = kRd8 hc.xhciDescBuf 4<bytes>
+        let probe = if cls = USB_CLASS_HUB then 0 else usbClsProbe hc slot
+        if probe = XHCI_CC_GONE then XHCI_CC_GONE
+        elif probe = 0 then xhciBuiltinDevice hc slot cls
+        else xhciStatusOrGone hc slot""")
+
+check "w23 source sync: usbHubClearPortChanges fails closed via xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """    for feature = 17 to 20 do
+        if not gone && status &&& (1 <<< feature) <> 0 then
+            if usbHubPortFeatureCc hc slot 1 feature port = XHCI_CC_GONE then gone <- true
+    if gone then XHCI_CC_GONE else xhciStatusOrGone hc slot""")
+
+check "w23 source sync: usbHubDebounce folds action=3, action=1, and else exits onto xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """    if action = 3 then
+        // Don't consume any late change; a new indication can start a fresh
+        // debounce window, but this one cannot authorize a reset.
+        kWrDeadline state 0<bytes> deadlineNever
+        putS "[USB] Hub debounce timeout slot="
+        putd slot
+        putS " port="
+        putd port
+        nl ()
+        xhciStatusOrGone hc slot
+    elif action = XHCI_CC_GONE then
+        kWrDeadline state 0<bytes> deadlineNever
+        XHCI_CC_GONE
+    elif action = 4 then
+        kWrDeadline state 0<bytes> deadlineNever
+        xhciStatusOrGone hc slot
+    elif action = 1 then
+        kWr32 state 24<bytes> level
+        kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
+        kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
+        xhciStatusOrGone hc slot
+    elif action = 2 then
+        kWrDeadline state 0<bytes> deadlineNever
+        usbHubFinishPort hc slot port status true
+    else
+        kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
+        xhciStatusOrGone hc slot""")
+
+check "w23 source sync: usbHubScanPort folds active-debounce exit onto xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """                        else xhciStatusOrGone hc slot
+                else usbHubFinishPort hc slot port status vacant
+            else xhciStatusOrGone hc slot
+        else xhciStatusOrGone hc slot
+    else xhciStatusOrGone hc slot""")
+
+check "w23 source sync: only provably non-masking else CC_SUCCESS sites remain in os/xhci.fs" (
+    let hits =
+        xhciTextW14.Split('\n')
+        |> Array.choose (fun line ->
+            if line.Contains("else CC_SUCCESS") then Some (line.Trim()) else None)
+    hits.Length = 4 &&
+    hits.[0] = "else CC_SUCCESS" && // xhciStatusOrGone definition
+    hits.[1] = "else CC_SUCCESS" && // xhciBuiltinDevice idleCc (immediately checked by let disconnected)
+    hits.[2] = "else CC_SUCCESS" && // usbHubDebounce clearCc (ignored when cutoffPassed || not changed)
+    hits.[3] = "let clearConnCc = if changed then usbHubPortFeatureCc hc slot 1 16 port else CC_SUCCESS" &&
+    not (xhciTextW14.Contains("if gone then XHCI_CC_GONE else CC_SUCCESS")) &&
+    containsBlock "os/xhci.fs" """    let clearCc =
+        if not cutoffPassed && changed then usbHubPortFeatureCc hc slot 1 16 port
+        else CC_SUCCESS""" &&
+    containsBlock "os/xhci.fs" """                            let disconnected = xhciDisconnected hc
+                            if disconnected || protoCc = XHCI_CC_GONE || idleCc = XHCI_CC_GONE then""")
+
+check "w23 sim: xhciProbePort descriptor-fail and trailing probe exits fail slot on disconnect" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simProbe (slotFailed: bool ref) (slot: int) (descOk: bool) (probe: int) (builtinCc: int) (disc: bool) : int =
+        if slot = 0 then
+            if disc then XHCI_CC_GONE else 0
+        elif not descOk then
+            if slotFailed.Value then XHCI_CC_GONE
+            elif disc then
+                slotFailed.Value <- true
+                XHCI_CC_GONE
+            else 0
+        else
+            if probe = XHCI_CC_GONE then XHCI_CC_GONE
+            elif probe = 0 then builtinCc
+            else simStatusOrGone slotFailed slot disc
+    // slot = 0, disconnect -> XHCI_CC_GONE (no slot to fail)
+    let f0 = ref false
+    let r0 = simProbe f0 0 false 0 0 true
+    // descOk = false, not yet failed, disconnect -> fails slot, XHCI_CC_GONE
+    let f1 = ref false
+    let r1 = simProbe f1 4 false 0 0 true
+    // descOk = false, already failed, healthy -> XHCI_CC_GONE
+    let f2 = ref true
+    let r2 = simProbe f2 4 false 0 0 false
+    // descOk = false, not failed, healthy -> 0
+    let f3 = ref false
+    let r3 = simProbe f3 4 false 0 0 false
+    // probe = XHCI_CC_GONE -> fast-fail preserves XHCI_CC_GONE
+    let f4 = ref false
+    let r4 = simProbe f4 4 true XHCI_CC_GONE 0 false
+    // probe = 1 (claimed), disconnect -> xhciStatusOrGone fails slot, XHCI_CC_GONE
+    let f5 = ref false
+    let r5 = simProbe f5 4 true 1 0 true
+    // probe = 1 (claimed), healthy -> CC_SUCCESS
+    let f6 = ref false
+    let r6 = simProbe f6 4 true 1 0 false
+    r0 = XHCI_CC_GONE && not f0.Value &&
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = XHCI_CC_GONE && f2.Value &&
+    r3 = 0 && not f3.Value &&
+    r4 = XHCI_CC_GONE && not f4.Value &&
+    r5 = XHCI_CC_GONE && f5.Value &&
+    r6 = CC_SUCCESS && not f6.Value)
+
+check "w23 sim: usbHubClearPortChanges fails hub slot on disconnect even with zero change bits" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simClearChanges (slotFailed: bool ref) (slot: int) (status: int) (featCc: int) (disc: bool) : int =
+        let mutable gone = false
+        for feature = 17 to 20 do
+            if not gone && status &&& (1 <<< feature) <> 0 then
+                if featCc = XHCI_CC_GONE then gone <- true
+        if gone then XHCI_CC_GONE else simStatusOrGone slotFailed slot disc
+    // No change bits set, disconnect -> fails hub slot, XHCI_CC_GONE
+    let f1 = ref false
+    let r1 = simClearChanges f1 3 0 CC_SUCCESS true
+    // No change bits set, healthy -> CC_SUCCESS
+    let f2 = ref false
+    let r2 = simClearChanges f2 3 0 CC_SUCCESS false
+    // Change bit cleared, post-loop disconnect -> fails hub slot, XHCI_CC_GONE
+    let f3 = ref false
+    let r3 = simClearChanges f3 3 (1 <<< 20) CC_SUCCESS true
+    // Feature clear returns XHCI_CC_GONE -> fast-fail preserves XHCI_CC_GONE
+    let f4 = ref false
+    let r4 = simClearChanges f4 3 (1 <<< 20) XHCI_CC_GONE false
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = CC_SUCCESS && not f2.Value &&
+    r3 = XHCI_CC_GONE && f3.Value &&
+    r4 = XHCI_CC_GONE && not f4.Value)
+
+check "w23 sim: usbHubDebounce action=3, action=1, and action=0 fail hub slot on disconnect" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simDebounce (slotFailed: bool ref) (slot: int) (cutoffPassed: bool) (changed: bool) (level: int) (prevLevel: int) (clearCc: int) (stablePassed: bool) (disc: bool) : int =
+        let effClear = if not cutoffPassed && changed then clearCc else CC_SUCCESS
+        let action =
+            xhciHubDebounceAction
+                cutoffPassed true false changed level prevLevel
+                (effClear = CC_SUCCESS) (effClear = XHCI_CC_GONE) stablePassed
+        if action = 3 then simStatusOrGone slotFailed slot disc
+        elif action = XHCI_CC_GONE then XHCI_CC_GONE
+        elif action = 4 then simStatusOrGone slotFailed slot disc
+        elif action = 1 then simStatusOrGone slotFailed slot disc
+        elif action = 2 then CC_SUCCESS
+        else simStatusOrGone slotFailed slot disc
+    // action = 3 (cutoff passed, no I/O) + disconnect -> fails hub slot, XHCI_CC_GONE
+    let f1 = ref false
+    let r1 = simDebounce f1 5 true false 1 1 CC_SUCCESS false true
+    // action = 3 (cutoff passed, no I/O) healthy -> CC_SUCCESS
+    let f2 = ref false
+    let r2 = simDebounce f2 5 true false 1 1 CC_SUCCESS false false
+    // action = 1 (changed) + post-clear disconnect -> fails hub slot, XHCI_CC_GONE
+    let f3 = ref false
+    let r3 = simDebounce f3 5 false true 1 1 CC_SUCCESS false true
+    // action = 1 (changed) healthy -> CC_SUCCESS
+    let f4 = ref false
+    let r4 = simDebounce f4 5 false true 1 1 CC_SUCCESS false false
+    // action = 1 (level edge, clearCc not invoked) + disconnect -> fails hub slot, XHCI_CC_GONE
+    let f5 = ref false
+    let r5 = simDebounce f5 5 false false 1 0 CC_SUCCESS false true
+    // action = 0 (waiting, clearCc not invoked) + disconnect -> fails hub slot, XHCI_CC_GONE
+    let f6 = ref false
+    let r6 = simDebounce f6 5 false false 1 1 CC_SUCCESS false true
+    // action = 0 (waiting) healthy -> CC_SUCCESS
+    let f7 = ref false
+    let r7 = simDebounce f7 5 false false 1 1 CC_SUCCESS false false
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = CC_SUCCESS && not f2.Value &&
+    r3 = XHCI_CC_GONE && f3.Value &&
+    r4 = CC_SUCCESS && not f4.Value &&
+    r5 = XHCI_CC_GONE && f5.Value &&
+    r6 = XHCI_CC_GONE && f6.Value &&
+    r7 = CC_SUCCESS && not f7.Value)
+
+check "w23 sim: usbHubScanPort active-debounce exit fails hub slot on disconnect" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simScanDebounce (slotFailed: bool ref) (slot: int) (debounceActive: bool) (changed: bool) (disc: bool) : int =
+        if not debounceActive then
+            let clearConnCc = if changed then CC_SUCCESS else CC_SUCCESS
+            if clearConnCc = XHCI_CC_GONE then XHCI_CC_GONE
+            elif clearConnCc = CC_SUCCESS then simStatusOrGone slotFailed slot disc
+            else simStatusOrGone slotFailed slot disc
+        else simStatusOrGone slotFailed slot disc
+    // Debounce already active (no I/O) + disconnect -> fails hub slot, XHCI_CC_GONE
+    let f1 = ref false
+    let r1 = simScanDebounce f1 6 true false true
+    // Debounce already active (no I/O) healthy -> CC_SUCCESS
+    let f2 = ref false
+    let r2 = simScanDebounce f2 6 true false false
+    // Not debouncing, not changed (clearConnCc local default) + disconnect -> still hits xhciStatusOrGone
+    let f3 = ref false
+    let r3 = simScanDebounce f3 6 false false true
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = CC_SUCCESS && not f2.Value &&
+    r3 = XHCI_CC_GONE && f3.Value)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
