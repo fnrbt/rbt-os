@@ -170,6 +170,37 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
     }
     beam_vm_reset(&g_vm);
 
+    /* 5. Wave 2: LitT (z=4), select_val, select_tuple_arity */
+    beam_vm_init(&g_vm, aops, cops);
+    if (beam_vm_load_module(&g_vm, g_beam_w2_features, g_beam_w2_features_len, &mod_idx) != BEAM_OK) {
+        rbt_pal_exit(14);
+    }
+    if (beam_vm_spawn(&g_vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) != BEAM_OK) {
+        rbt_pal_exit(15);
+    }
+    if (beam_vm_run(&g_vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) != BEAM_OK ||
+        reason != beam_make_atom(g_vm.a_normal) ||
+        !check_ok_int(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, 1200)) {
+        rbt_pal_exit(16);
+    }
+    beam_vm_reset(&g_vm);
+
+    /* 6. Wave 2: Per-process bounded stop-the-copy GC stress loop */
+    beam_vm_init(&g_vm, aops, cops);
+    if (beam_vm_load_module(&g_vm, g_beam_gc_stress, g_beam_gc_stress_len, &mod_idx) != BEAM_OK) {
+        rbt_pal_exit(17);
+    }
+    if (beam_vm_spawn(&g_vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) != BEAM_OK) {
+        rbt_pal_exit(18);
+    }
+    if (beam_vm_run(&g_vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) != BEAM_OK ||
+        reason != beam_make_atom(g_vm.a_normal) ||
+        !check_ok_int(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, 300) ||
+        g_vm.stats.gc_runs < 5U) {
+        rbt_pal_exit(19);
+    }
+    beam_vm_reset(&g_vm);
+
     rbt_pal_exit(0);
 }
 

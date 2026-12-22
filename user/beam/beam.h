@@ -9,8 +9,9 @@
  *   a word offset within the owning process's heap array — never a raw cross-
  *   process pointer.
  * - Explicit capability-only BIFs (rbt_cap:clock_ns/0, rbt_cap:random/1,
- *   rbt_cap:pkg_open/2). All ambient BIFs (os:cmd, file:open, gen_tcp:connect,
- *   etc.) and unknown imports fail closed with exit reason `cap_denied`.
+ *   rbt_cap:pkg_open/2, rbt_cap:pkg_open_bin/1). All ambient BIFs (os:cmd,
+ *   file:open, gen_tcp:connect, etc.) and unknown imports fail closed with
+ *   exit reason `cap_denied`.
  */
 #ifndef RBT_BEAM_H
 #define RBT_BEAM_H
@@ -64,8 +65,13 @@ typedef enum beam_err {
 #define BEAM_MAX_LABELS         256U
 #define BEAM_MAX_IMPORTS        64U
 #define BEAM_MAX_EXPORTS        64U
-#define BEAM_MAX_LITERALS       32U
-#define BEAM_MAX_LIT_WORDS      128U
+#define BEAM_MAX_LITERALS           32U
+#define BEAM_MAX_LIT_WORDS          128U
+#define BEAM_MAX_LIT_BYTES          1024U
+#define BEAM_MAX_LITT_INFLATE_BYTES 8192U
+#define BEAM_MAX_FUNCS              64U
+#define BEAM_SELECT_MAX_PAIRS       32U
+#define BEAM_MAX_TRACE_DEPTH        3U
 
 #define BEAM_MAX_PROCS          16U
 #define BEAM_MAX_LINKS          64U
@@ -73,9 +79,10 @@ typedef enum beam_err {
 
 #define BEAM_PROC_HEAP_WORDS    512U
 #define BEAM_PROC_STACK_WORDS   128U
+#define BEAM_STACK_CP_WORDS     (BEAM_PROC_STACK_WORDS / 64U)
 #define BEAM_NUM_X_REGS         16U
 #define BEAM_MAILBOX_SLOTS      16U
-#define BEAM_MSG_MAX_WORDS      24U
+#define BEAM_MSG_MAX_WORDS      32U
 #define BEAM_COPY_MAX_DEPTH     16U
 
 #define BEAM_DEFAULT_REDUCTIONS 64U
@@ -124,6 +131,8 @@ typedef enum beam_err {
 #define BEAM_OP_IS_NONEMPTY_LIST    56U
 #define BEAM_OP_IS_TUPLE            57U
 #define BEAM_OP_TEST_ARITY          58U
+#define BEAM_OP_SELECT_VAL          59U
+#define BEAM_OP_SELECT_TUPLE_ARITY  60U
 #define BEAM_OP_JUMP                61U
 #define BEAM_OP_MOVE                64U
 #define BEAM_OP_GET_LIST            65U
@@ -253,6 +262,13 @@ typedef struct beam_export {
     uint32_t label;
 } beam_export_t;
 
+typedef struct beam_func_entry {
+    uint32_t start_off;  /* byte offset of func_info instruction in code */
+    uint32_t mod_atom;   /* 1-based module local atom index */
+    uint32_t fun_atom;   /* 1-based module local atom index */
+    uint32_t arity;
+} beam_func_entry_t;
+
 typedef struct beam_module {
     int loaded;
     const uint8_t *raw;
@@ -286,12 +302,20 @@ typedef struct beam_module {
     uint32_t export_count;
     beam_export_t exports[BEAM_MAX_EXPORTS];
 
-    /* Optional uncompressed LitT table. */
+    /* Indexed func_info table for MFA stack-trace capture. */
+    uint32_t func_count;
+    beam_func_entry_t funcs[BEAM_MAX_FUNCS];
+
+    /* Optional uncompressed LitT table + pre-decoded literal heap. */
     uint32_t lit_count;
     uint32_t lit_off[BEAM_MAX_LITERALS]; /* byte offset inside lit_data */
     uint32_t lit_len[BEAM_MAX_LITERALS];
     const uint8_t *lit_data;
     size_t lit_data_len;
+    beam_term_t lit_roots[BEAM_MAX_LITERALS];
+    uint32_t lit_word_size[BEAM_MAX_LITERALS];
+    beam_term_t lit_heap[BEAM_MAX_LIT_WORDS];
+    uint32_t lit_heap_used;
 } beam_module_t;
 
 /* ========================================================================= */
@@ -331,9 +355,14 @@ typedef struct beam_proc {
 
     /* Saved exit info when state == BEAM_PROC_EXITED. */
     beam_term_t exit_reason;
+    beam_term_t exit_reason_buf[BEAM_MSG_MAX_WORDS];
+    uint32_t exit_reason_words;
     beam_term_t result_term;
     beam_term_t result_buf[BEAM_MSG_MAX_WORDS];
     uint32_t result_words;
+
+    /* Bitmap distinguishing saved CP slots from live Y registers on stack[]. */
+    uint64_t stack_is_cp[BEAM_STACK_CP_WORDS];
 
     /* Intrusive doubly-linked mailbox queue + selective-receive save cursor. */
     int8_t mb_head;
@@ -398,7 +427,10 @@ typedef struct beam_stats {
     uint64_t cap_clock_calls;
     uint64_t cap_random_calls;
     uint64_t cap_pkg_calls;
+    uint64_t cap_pkg_bin_calls;
     uint64_t cap_denials;
+    uint64_t gc_runs;
+    uint64_t gc_words_reclaimed;
 } beam_stats_t;
 
 typedef struct beam_vm {
@@ -425,6 +457,7 @@ typedef struct beam_vm {
     uint32_t a_case_clause;
     uint32_t a_undefined;
     uint32_t a_undef;
+    uint32_t a_function_clause;
     uint32_t a_cap_denied;
     uint32_t a_EXIT;
     uint32_t a_DOWN;
@@ -435,6 +468,7 @@ typedef struct beam_vm {
     uint32_t a_clock_ns;
     uint32_t a_random;
     uint32_t a_pkg_open;
+    uint32_t a_pkg_open_bin;
 
     /* Loaded modules. */
     uint32_t module_count;
@@ -449,6 +483,12 @@ typedef struct beam_vm {
     /* Link and monitor tables (store slot+gen only, zero heap pointers!). */
     beam_link_t links[BEAM_MAX_LINKS];
     beam_monitor_t monitors[BEAM_MAX_MONITORS];
+
+    /* Single-threaded stop-the-copy GC scratch space (never persists across calls). */
+    beam_term_t gc_to[BEAM_PROC_HEAP_WORDS];
+    int16_t gc_fwd[BEAM_PROC_HEAP_WORDS];
+    uint16_t gc_wq_off[BEAM_PROC_HEAP_WORDS];
+    uint8_t gc_wq_tag[BEAM_PROC_HEAP_WORDS];
 
     beam_stats_t stats;
 } beam_vm_t;
@@ -516,12 +556,19 @@ int beam_vm_spawn(beam_vm_t *vm, uint32_t mod_idx, const char *fun_name,
 int beam_vm_run(beam_vm_t *vm, uint32_t max_steps, beam_term_t root_pid,
                 beam_term_t *out_reason, beam_term_t *out_result,
                 beam_term_t *out_buf, uint32_t out_buf_words);
+int beam_vm_copy_exit_reason(const beam_vm_t *vm, beam_term_t pid,
+                             beam_term_t *out_reason, beam_term_t *out_buf,
+                             uint32_t out_buf_words);
 
 /* Helper to inspect a flattened term buffer (e.g. from beam_vm_run). */
 int beam_buf_tuple_arity(const beam_term_t *buf, uint32_t buf_words,
                          beam_term_t t, uint32_t *out_arity);
 int beam_buf_tuple_elem(const beam_term_t *buf, uint32_t buf_words,
                         beam_term_t t, uint32_t idx, beam_term_t *out_elem);
+int beam_buf_list_hd(const beam_term_t *buf, uint32_t buf_words,
+                     beam_term_t t, beam_term_t *out_hd);
+int beam_buf_list_tl(const beam_term_t *buf, uint32_t buf_words,
+                     beam_term_t t, beam_term_t *out_tl);
 int beam_buf_bin_bytes(const beam_term_t *buf, uint32_t buf_words,
                        beam_term_t t, const uint8_t **out_bytes, uint32_t *out_len);
 
