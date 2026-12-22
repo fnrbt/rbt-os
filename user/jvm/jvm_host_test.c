@@ -854,6 +854,97 @@ int main(void) {
         }
     }
 
+    /* 16. Wave 5: dup_x1, dup_x2, strict pop2/lcmp, multianewarray,
+     *     String indexOf/valueOf/startsWith/endsWith, StringBuilder append(J/C),
+     *     negative tests, and multianewarray GC stress. */
+    {
+        static jvm_class_t c_w5, c_w5_bad;
+        CHECK(load_class(&vm, &c_w5, g_class_Wave5Test, sizeof(g_class_Wave5Test)) == 0, "load Wave5Test");
+        CHECK(load_class(&vm, &c_w5_bad, g_class_Wave5BadOps, sizeof(g_class_Wave5BadOps)) == 0, "load Wave5BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave5Test", "dupX1Test", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave5Test.dupX1Test() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave5Test", "dupX2Test", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave5Test.dupX2Test() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave5Test", "pop2AndLcmpTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave5Test.pop2AndLcmpTest() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave5Test", "multiNewArrayTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave5Test.multiNewArrayTest() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave5Test", "multiNewArrayErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 31,
+              "Wave5Test.multiNewArrayErrorsCaught() == 31");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave5Test", "stringOpsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave5Test.stringOpsTest() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave5Test", "stringOpsNullCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 7,
+              "Wave5Test.stringOpsNullCaught() == 7");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave5Test", "stringBuilderW5Test", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave5Test.stringBuilderW5Test() == 1");
+
+        struct { const char *name; jvm_status_t want; } w5_bad_ops[] = {
+            { "dupX1WithLong",                JVM_ERR_VERIFY },
+            { "dupX1Underflow",               JVM_ERR_STACK_UNDERFLOW },
+            { "dupX2LongTop",                 JVM_ERR_VERIFY },
+            { "dupX2Cat1Cat1Long",            JVM_ERR_VERIFY },
+            { "pop2MismatchedPair",           JVM_ERR_VERIFY },
+            { "lcmpWithInt",                  JVM_ERR_VERIFY },
+            { "multiNewArrayZeroDims",        JVM_ERR_VERIFY },
+            { "multiNewArrayTooManyDims",     JVM_ERR_VERIFY },
+            { "multiNewArrayNonArrayDesc",    JVM_ERR_VERIFY },
+            { "multiNewArrayBadDesc",         JVM_ERR_VERIFY },
+            { "multiNewArrayUnknownClass",    JVM_ERR_NOT_FOUND },
+            { "multiNewArrayUnsupportedPrim", JVM_ERR_UNSUPPORTED_OP },
+            { "multiNewArrayUnderflow",       JVM_ERR_STACK_UNDERFLOW },
+        };
+        for (size_t i = 0; i < sizeof(w5_bad_ops) / sizeof(w5_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave5BadOps", w5_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave5BadOps.%s rejected with %d",
+                     w5_bad_ops[i].name, (int)w5_bad_ops[i].want);
+            CHECK(rc == w5_bad_ops[i].want, msg);
+        }
+
+        /* multianewarray GC stress in a tight arena (forces both slot & payload GC). */
+        size_t ma_cap = 20480U;
+        uint8_t *ma_buf = (uint8_t *)malloc(ma_cap);
+        CHECK(ma_buf != NULL, "malloc multianewarray gc stress arena");
+        if (ma_buf != NULL) {
+            static jvm_vm_t mavm;
+            static jvm_class_t mac_w5;
+            CHECK(jvm_vm_init(&mavm, ma_buf, ma_cap, NULL) == JVM_OK, "mavm init");
+            CHECK(load_class(&mavm, &mac_w5, g_class_Wave5Test, sizeof(g_class_Wave5Test)) == 0,
+                  "mavm load Wave5Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&mavm, "Wave5Test", "multiNewArrayGcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "multiNewArrayGcStress(300) == 45150");
+            CHECK(mavm.gc_runs > 0U, "multiNewArrayGcStress triggered GC");
+            CHECK(mavm.bytes_allocated > ma_cap, "multiNewArrayGcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&mavm);
+            CHECK(mavm.objs_used == 0U && mavm.free_count == 0U,
+                  "mavm GC leaves zero leaked slots or fragments");
+            CHECK(mavm.bytes_reclaimed == mavm.bytes_allocated,
+                  "mavm every allocated payload byte reclaimed");
+            free(ma_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
