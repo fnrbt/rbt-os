@@ -107,7 +107,7 @@ if [[ "${LINK_CXX_ABI:-0}" == "1" ]]; then
     done
 fi
 
-ld -static -z max-page-size=4096 -T "$ldscript" \
+ld -static --eh-frame-hdr -z max-page-size=4096 -T "$ldscript" \
     -o "$tmp/coreclr-host.elf" \
     "$tmp/coreclr_host.o" \
     --start-group \

@@ -46,6 +46,7 @@ public sealed class CapVfsException : IOException
 /// </summary>
 public interface ICapVfs
 {
+    bool IsReadOnly => false;
     CapVfsStat Stat(string relPath);
     IReadOnlyList<CapVfsEntry> List(string relPath);
     byte[] Read(string relPath);
@@ -79,6 +80,8 @@ public sealed class MemCapVfs : ICapVfs
     {
         _readOnly = readOnly;
     }
+
+    public bool IsReadOnly => _readOnly;
 
     public void Revoke()
     {

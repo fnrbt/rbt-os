@@ -1170,8 +1170,10 @@ int rbt_musl_dl_iterate_phdr(rbt_dl_phdr_cb_t callback, void *data) {
         uint16_t phnum = mdl_u16(__ehdr_start + 56U);
         if (phoff >= MDL_EHDR_SIZE && phent >= MDL_PHDR_SIZE && phnum > 0U && phnum <= 64U) {
             /* Omit empty PT_GNU_EH_FRAME headers (p_memsz == 0) so libgcc_eh's
-             * _Unwind_Find_FDE never dereferences NULL on static host ELFs. */
-            uint8_t filtered_phdrs[64U * 56U];
+             * _Unwind_Find_FDE never dereferences NULL on static host ELFs.
+             * Keep static storage so callers caching dlpi_phdr never retain a
+             * dangling stack pointer across dl_iterate_phdr() calls. */
+            static uint8_t filtered_phdrs[64U * 56U];
             uint16_t out_phnum = 0U;
             if (phent == 56U) {
                 for (uint16_t i = 0U; i < phnum; i++) {
@@ -1196,10 +1198,13 @@ int rbt_musl_dl_iterate_phdr(rbt_dl_phdr_cb_t callback, void *data) {
                                   : (const void *)(__ehdr_start + phoff);
             hinfo.dlpi_phnum = (phent == 56U) ? out_phnum : phnum;
             if (g_dl_bound) {
-                hinfo.dlpi_adds = g_dl_ctx.mods_added + 1ULL;
+                /* Must match rbt_dl_iterate_phdr()'s dlpi_adds/dlpi_subs exactly
+                 * so libgcc_eh's frame_hdr_cache does not thrash/invalidate itself
+                 * on every lookup between the host ELF and loaded .so modules. */
+                hinfo.dlpi_adds = g_dl_ctx.mods_added;
                 hinfo.dlpi_subs = g_dl_ctx.mods_removed;
             } else {
-                hinfo.dlpi_adds = 1ULL;
+                hinfo.dlpi_adds = 0ULL;
             }
             int rc = callback(&hinfo, sizeof(hinfo), data);
             if (rc != 0) {
