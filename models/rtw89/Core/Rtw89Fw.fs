@@ -171,12 +171,14 @@ module Rtw89FwFormat =
             let cat = buf.[2]
             let seq = buf.[3]
             let declaredLen = Le.u16 buf 4
-            let totalLen = if declaredLen >= Rtw89Regs.RTW89_H2C_HDR_SIZE && declaredLen <= buf.Length then declaredLen else buf.Length
-            let payloadLen = totalLen - Rtw89Regs.RTW89_H2C_HDR_SIZE
-            let payload = Array.zeroCreate<byte> payloadLen
-            if payloadLen > 0 then
-                Array.blit buf Rtw89Regs.RTW89_H2C_HDR_SIZE payload 0 payloadLen
-            Some { Category = cat; Class = cls; Func = func; Seq = seq; TotalLen = totalLen; Payload = payload }
+            if declaredLen < Rtw89Regs.RTW89_H2C_HDR_SIZE || declaredLen > buf.Length then None
+            else
+                let totalLen = declaredLen
+                let payloadLen = totalLen - Rtw89Regs.RTW89_H2C_HDR_SIZE
+                let payload = Array.zeroCreate<byte> payloadLen
+                if payloadLen > 0 then
+                    Array.blit buf Rtw89Regs.RTW89_H2C_HDR_SIZE payload 0 payloadLen
+                Some { Category = cat; Class = cls; Func = func; Seq = seq; TotalLen = totalLen; Payload = payload }
 
 type Rtw89Fw() =
     let supportedChipId = uint16 Rtw89Regs.RTW89_FW_CHIP_8852A
@@ -199,10 +201,12 @@ type Rtw89Fw() =
     let mutable psMode = 0
     let mutable h2cCount = 0
     let mutable c2hCount = 0
+    let mutable h2cInvalidCount = 0
 
     let mutable onEmitC2h: (byte[] -> unit) = fun _ -> ()
     let mutable onFwdlError: (FwdlStatus * string -> unit) = fun _ -> ()
     let mutable onFwReady: (unit -> unit) = fun () -> ()
+    let mutable onScanRequest: (int -> unit) = fun _ -> ()
 
     let mutable faultForceBadChecksum = false
     let mutable faultForceSecurityFail = false
@@ -278,10 +282,15 @@ type Rtw89Fw() =
             let chCount = if cmd.Payload.Length >= 1 then int cmd.Payload.[0] else 0
             let ack = [| 0uy; byte chCount; 0uy; 0uy |]
             emitC2h (byte Rtw89Regs.RTW89_C2H_CAT_MAC) (byte Rtw89Regs.RTW89_MAC_CLASS_FW_ACK) cmd.Func cmd.Seq ack
+            onScanRequest chCount
         | Rtw89Regs.RTW89_MAC_CLASS_CFG, Rtw89Regs.RTW89_MAC_FUNC_PS_MODE ->
             if cmd.Payload.Length >= 1 then
                 psMode <- int cmd.Payload.[0]
             let ack = [| 0uy; byte psMode; 0uy; 0uy |]
+            emitC2h (byte Rtw89Regs.RTW89_C2H_CAT_MAC) (byte Rtw89Regs.RTW89_MAC_CLASS_FW_ACK) cmd.Func cmd.Seq ack
+        | 0xFF, _ ->
+            // Explicitly rejected command class: return non-zero FW_ACK status (0x02).
+            let ack = [| 0x02uy; cmd.Class; cmd.Func; cmd.Seq |]
             emitC2h (byte Rtw89Regs.RTW89_C2H_CAT_MAC) (byte Rtw89Regs.RTW89_MAC_CLASS_FW_ACK) cmd.Func cmd.Seq ack
         | _ ->
             // Generic ACK for unrecognized MAC/OUTSRC commands once FW is ready.
@@ -298,12 +307,17 @@ type Rtw89Fw() =
     member _.PsMode = psMode
     member _.H2cCount = h2cCount
     member _.C2hCount = c2hCount
+    member _.H2cInvalidCount = h2cInvalidCount
     member _.H2cPathReady = h2cPathRdy
     member _.FwdlPathReady = fwdlPathRdy
 
     member _.SetEmitC2hCallback(cb: byte[] -> unit) = onEmitC2h <- cb
     member _.SetFwdlErrorCallback(cb: FwdlStatus * string -> unit) = onFwdlError <- cb
     member _.SetFwReadyCallback(cb: unit -> unit) = onFwReady <- cb
+    member _.SetScanHandler(cb: int -> unit) = onScanRequest <- cb
+    member _.EmitRawC2h(pkt: byte[]) =
+        c2hCount <- c2hCount + 1
+        onEmitC2h pkt
 
     member _.InjectBadChecksum(enabled: bool) = faultForceBadChecksum <- enabled
     member _.InjectSecurityFail(enabled: bool) = faultForceSecurityFail <- enabled
@@ -356,6 +370,7 @@ type Rtw89Fw() =
         psMode <- 0
         h2cCount <- 0
         c2hCount <- 0
+        h2cInvalidCount <- 0
         faultForceBadChecksum <- false
         faultForceSecurityFail <- false
 
@@ -367,7 +382,12 @@ type Rtw89Fw() =
         | FwdlStatus.WcpuFwInitRdy ->
             match Rtw89FwFormat.tryParseH2c pkt with
             | Some cmd -> handleH2cCommand cmd
-            | None -> ()
+            | None ->
+                h2cInvalidCount <- h2cInvalidCount + 1
+                let errFunc = if pkt.Length >= 2 then pkt.[1] else 0xFFuy
+                let errSeq = if pkt.Length >= 4 then pkt.[3] else 0uy
+                let ack = [| 0x01uy; byte pkt.Length; 0uy; 0uy |]
+                emitC2h (byte Rtw89Regs.RTW89_C2H_CAT_MAC) (byte Rtw89Regs.RTW89_MAC_CLASS_FW_ACK) errFunc errSeq ack
         | FwdlStatus.InitialState
         | FwdlStatus.WcpuFwdlRdy ->
             if faultForceSecurityFail then

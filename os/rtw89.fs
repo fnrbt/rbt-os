@@ -222,6 +222,22 @@ let RTW89_MAC_FUNC_SET_CHANNEL = 0x10uy
 let RTW89_MAC_FUNC_SCAN     = 0x11uy
 let RTW89_MAC_FUNC_PS_MODE  = 0x12uy
 
+let FWDL_POLL_LIMIT         = 1024
+let H2C_POLL_LIMIT          = 1024
+let RTW89_PENDING_H2C_CAP   = 16
+let RTW89_C2H_STATUS_OK     = 0uy
+let RTW89_MAX_H2C_PAYLOAD   = 0xFFFF - RTW89_H2C_HDR_SIZE
+
+// IEEE 802.11 management/data header constants (for beacon/scan & data frame checks)
+let RTW89_FRAME_TYPE_MGMT       = 0x00us
+let RTW89_FRAME_TYPE_DATA       = 0x08us
+let RTW89_FRAME_TYPE_MASK       = 0x0Cus
+let RTW89_MGMT_SUBTYPE_PROBE_RESP = 0x50us
+let RTW89_MGMT_SUBTYPE_BEACON   = 0x80us
+let RTW89_MGMT_SUBTYPE_MASK     = 0xF0us
+let RTW89_IE_SSID               = 0uy
+let RTW89_IE_DS_PARAMS          = 3uy
+
 // ============================================================================
 // Abstract hardware interfaces (kernel MMIO/DMA or host test harness)
 // ============================================================================
@@ -277,7 +293,12 @@ type Rtw89Error =
     | ErrDmaFailed
     | ErrFwNotReady of int
     | ErrFwdlFailed of int
+    | ErrFwdlTimeout of int
     | ErrH2cNotReady
+    | ErrH2cTimeout of byte
+    | ErrBadC2h of int
+    | ErrC2hStatus of byte
+    | ErrBadDmaAddr
     | ErrBadRxDesc
 
 type Rtw89Result<'T> =
@@ -296,6 +317,14 @@ type Rtw89C2hPacket = {
     Seq: byte
     TotalLen: int
     Payload: byte[]
+}
+
+type Rtw89BeaconInfo = {
+    Bssid: byte[]
+    Ssid: byte[]
+    Channel: int
+    BeaconInterval: uint16
+    CapInfo: uint16
 }
 
 type Rtw89Ring = {
@@ -321,6 +350,16 @@ type Rtw89State = {
     Rxq: Rtw89Ring
     Rpq: Rtw89Ring
     mutable NextH2cSeq: byte
+    mutable LastC2hSeq: byte
+    mutable HasC2hSeq: bool
+    PendingH2cSeqs: byte[]
+    mutable PendingH2cHead: int
+    mutable PendingH2cCount: int
+    mutable C2hSeqMismatches: int
+    mutable C2hErrors: int
+    mutable RxErrors: int
+    mutable FwdlAttempts: int
+    mutable FwdlLastStatus: int
     mutable TxSubmitted: int
     mutable TxCompleted: int
     mutable Ch12Submitted: int
@@ -379,6 +418,16 @@ let createState (bus: Rtw89Bus) (dma: Rtw89DmaOps) : Rtw89State = {
     Rxq = emptyRing ()
     Rpq = emptyRing ()
     NextH2cSeq = 0uy
+    LastC2hSeq = 0uy
+    HasC2hSeq = false
+    PendingH2cSeqs = Array.zeroCreate<byte> RTW89_PENDING_H2C_CAP
+    PendingH2cHead = 0
+    PendingH2cCount = 0
+    C2hSeqMismatches = 0
+    C2hErrors = 0
+    RxErrors = 0
+    FwdlAttempts = 0
+    FwdlLastStatus = FWDL_STS_INITIAL
     TxSubmitted = 0
     TxCompleted = 0
     Ch12Submitted = 0
@@ -752,12 +801,16 @@ let private initRxRingCommon
         let mutable i = 0
         while ok && i < num do
             let slotAddr = bufBase + uint64 (i * slotSize)
-            if not (writeRxBd state.Dma ring i slotAddr slotSize) then
+            if slotAddr > 0xFFFFFFFFUL then
+                ok <- false
+            elif not (writeRxBd state.Dma ring i slotAddr slotSize) then
                 ok <- false
             else
                 i <- i + 1
         if not ok then
-            Rtw89Err ErrDmaFailed
+            let lastAddr = bufBase + uint64 (i * slotSize)
+            if lastAddr > 0xFFFFFFFFUL then Rtw89Err ErrBadDmaAddr
+            else Rtw89Err ErrDmaFailed
         else
             // Post num - 1 descriptors so hw_idx never collides with host_idx when full.
             let postIdx = num - 1
@@ -786,12 +839,87 @@ let stopDma (state: Rtw89State) : unit =
     let stopMask = B_AX_STOP_ACH0 ||| B_AX_STOP_CH12 ||| B_AX_STOP_RXQ ||| B_AX_STOP_RPQ
     state.Bus.Write32 R_AX_PCIE_DMA_STOP1 stopMask
 
+/// Returns (hostIdx / WP, hwIdx / RP) packed in a TX/RX BD index register.
+let readRingPointers (state: Rtw89State) (idxReg: uint32) : int * int =
+    let reg = state.Bus.Read32 idxReg
+    let hostIdx = int (reg &&& 0xFFFFu)
+    let hwIdx = int ((reg >>> 16) &&& 0xFFFFu)
+    (hostIdx, hwIdx)
+
+/// Returns the number of descriptors posted and not yet completed by hardware on a TX ring.
+let ringPendingCount (ring: Rtw89Ring) : int =
+    if not ring.Initialized || ring.Num <= 0 then 0
+    elif ring.HostIdx >= ring.CleanIdx then ring.HostIdx - ring.CleanIdx
+    else ring.Num - ring.CleanIdx + ring.HostIdx
+
+let isTxRingFull (state: Rtw89State) (ring: Rtw89Ring) (idxReg: uint32) : bool =
+    if not ring.Initialized || ring.Num < 2 then true
+    else
+        let nextHost = (ring.HostIdx + 1) % ring.Num
+        let (_, hwIdx) = readRingPointers state idxReg
+        nextHost = hwIdx
+
+let resetRing (ring: Rtw89Ring) : unit =
+    ring.Desa <- 0UL
+    ring.BufBase <- 0UL
+    ring.SlotSize <- 0
+    ring.Num <- 0
+    ring.HostIdx <- 0
+    ring.CleanIdx <- 0
+    ring.RxNext <- 0
+    ring.Initialized <- false
+
+let private clearPendingH2c (state: Rtw89State) : unit =
+    state.PendingH2cHead <- 0
+    state.PendingH2cCount <- 0
+    state.HasC2hSeq <- false
+    state.LastC2hSeq <- 0uy
+
+/// Stops DMA engines, clears hardware ring pointers/DESAs/counts, masks and clears IRQs,
+/// and resets all software ring and pending-H2C tracking state.
+let teardownRings (state: Rtw89State) : unit =
+    disableInterrupts state
+    stopDma state
+    state.Bus.Write32 R_AX_TXBD_RWPTR_CLR1 (B_AX_CLR_ACH0_IDX ||| B_AX_CLR_CH12_IDX)
+    state.Bus.Write32 R_AX_RXBD_RWPTR_CLR (B_AX_CLR_RXQ_IDX ||| B_AX_CLR_RPQ_IDX)
+    state.Bus.Write32 R_AX_ACH0_TXBD_DESA_L 0u
+    state.Bus.Write32 R_AX_ACH0_TXBD_DESA_H 0u
+    state.Bus.Write32 R_AX_CH12_TXBD_DESA_L 0u
+    state.Bus.Write32 R_AX_CH12_TXBD_DESA_H 0u
+    state.Bus.Write32 R_AX_RXQ_RXBD_DESA_L 0u
+    state.Bus.Write32 R_AX_RXQ_RXBD_DESA_H 0u
+    state.Bus.Write32 R_AX_RPQ_RXBD_DESA_L 0u
+    state.Bus.Write32 R_AX_RPQ_RXBD_DESA_H 0u
+    state.Bus.Write16 R_AX_ACH0_TXBD_NUM 0us
+    state.Bus.Write16 R_AX_CH12_TXBD_NUM 0us
+    state.Bus.Write16 R_AX_RXQ_RXBD_NUM 0us
+    state.Bus.Write16 R_AX_RPQ_RXBD_NUM 0us
+    let _ = readAndClearHisr00 state
+    let _ = readAndClearHisr01 state
+    resetRing state.Ach0
+    resetRing state.Ch12
+    resetRing state.Rxq
+    resetRing state.Rpq
+    clearPendingH2c state
+
+/// Cleanly tears down DMA rings and interrupts, then powers down the RTL8852AE.
+let shutdown (state: Rtw89State) : unit =
+    teardownRings state
+    powerOff state
+    state.FwdlLastStatus <- FWDL_STS_INITIAL
+
 // ============================================================================
 // CH12 FWCMD submission & WCPU firmware download
 // ============================================================================
 
+let readFwdlCtrl (bus: Rtw89Bus) : uint32 =
+    bus.Read32 R_AX_WCPU_FW_CTRL
+
 let readFwdlStatus (bus: Rtw89Bus) : int =
     int ((bus.Read32 R_AX_WCPU_FW_CTRL &&& B_AX_WCPU_FWDL_STS_MASK) >>> B_AX_WCPU_FWDL_STS_SHIFT)
+
+let isFwdlPathReady (bus: Rtw89Bus) : bool =
+    (bus.Read32 R_AX_WCPU_FW_CTRL &&& B_AX_FWDL_PATH_RDY) <> 0u
 
 let isFwReady (bus: Rtw89Bus) : bool =
     let v = bus.Read32 R_AX_WCPU_FW_CTRL
@@ -803,6 +931,32 @@ let isH2cPathReady (bus: Rtw89Bus) : bool =
 
 let enableFwdl (bus: Rtw89Bus) : unit =
     setBits32 bus R_AX_WCPU_FW_CTRL B_AX_WCPU_FWDL_EN
+
+let private isFwdlErrorStatus (sts: int) : bool =
+    sts = FWDL_STS_CHECKSUM_FAIL || sts = FWDL_STS_SECURITY_FAIL || sts = FWDL_STS_CV_NOT_MATCH
+
+/// Polls R_AX_WCPU_FW_CTRL until targetSts and requirePathBit are set, an error status
+/// appears, or limit iterations elapse.
+let waitFwdlStatus (bus: Rtw89Bus) (targetSts: int) (requirePathBit: uint32) (limit: int) : Rtw89Result<int> =
+    let maxTries = if limit <= 0 then 1 else limit
+    let mutable i = 0
+    let mutable doneFlag = false
+    let mutable lastSts = FWDL_STS_INITIAL
+    let mutable result = Rtw89Err (ErrFwdlTimeout FWDL_STS_INITIAL)
+    while not doneFlag && i < maxTries do
+        let v = bus.Read32 R_AX_WCPU_FW_CTRL
+        let sts = int ((v &&& B_AX_WCPU_FWDL_STS_MASK) >>> B_AX_WCPU_FWDL_STS_SHIFT)
+        lastSts <- sts
+        if sts = targetSts && (requirePathBit = 0u || (v &&& requirePathBit) <> 0u) then
+            doneFlag <- true
+            result <- Rtw89Ok sts
+        elif isFwdlErrorStatus sts then
+            doneFlag <- true
+            result <- Rtw89Err (ErrFwdlFailed sts)
+        else
+            i <- i + 1
+    if doneFlag then result
+    else Rtw89Err (ErrFwdlTimeout lastSts)
 
 let private submitTxRingPacket
     (state: Rtw89State)
@@ -816,19 +970,26 @@ let private submitTxRingPacket
         Rtw89Err (ErrInvalidLength len)
     else
         let nextHost = (ring.HostIdx + 1) % ring.Num
-        let slot = ring.HostIdx
-        let bufAddr = ring.BufBase + uint64 (slot * ring.SlotSize)
-        let writeOk =
-            if len = 0 then true
-            else state.Dma.WritePhys bufAddr pkt offset len
-        if not writeOk then
-            Rtw89Err ErrDmaFailed
-        elif not (writeTxBd state.Dma ring slot bufAddr len RTW89_PCI_TXBD_OPT_LS) then
-            Rtw89Err ErrDmaFailed
+        let (_, hwIdx) = readRingPointers state idxReg
+        if nextHost = hwIdx then
+            Rtw89Err ErrRingFull
         else
-            ring.HostIdx <- nextHost
-            state.Bus.Write32 idxReg (uint32 nextHost)
-            Rtw89Ok slot
+            let slot = ring.HostIdx
+            let bufAddr = ring.BufBase + uint64 (slot * ring.SlotSize)
+            if bufAddr > 0xFFFFFFFFUL then
+                Rtw89Err ErrBadDmaAddr
+            else
+                let writeOk =
+                    if len = 0 then true
+                    else state.Dma.WritePhys bufAddr pkt offset len
+                if not writeOk then
+                    Rtw89Err ErrDmaFailed
+                elif not (writeTxBd state.Dma ring slot bufAddr len RTW89_PCI_TXBD_OPT_LS) then
+                    Rtw89Err ErrDmaFailed
+                else
+                    ring.HostIdx <- nextHost
+                    state.Bus.Write32 idxReg (uint32 nextHost)
+                    Rtw89Ok slot
 
 /// Submits a raw packet descriptor onto the CH12 FWCMD TX BD ring.
 let submitCh12Packet (state: Rtw89State) (pkt: byte[]) : Rtw89Result<int> =
@@ -838,44 +999,109 @@ let submitCh12Packet (state: Rtw89State) (pkt: byte[]) : Rtw89Result<int> =
         Rtw89Ok slot
     | Rtw89Err e -> Rtw89Err e
 
+let private reapTxRingCompletions (state: Rtw89State) (ring: Rtw89Ring) (idxReg: uint32) : Rtw89Result<int> =
+    if not ring.Initialized then
+        Rtw89Err ErrRingNotInit
+    else
+        let reg = state.Bus.Read32 idxReg
+        let hwIdx = int ((reg >>> 16) &&& 0xFFFFu)
+        let mutable count = 0
+        while ring.CleanIdx <> hwIdx && count < ring.Num do
+            ring.CleanIdx <- (ring.CleanIdx + 1) % ring.Num
+            count <- count + 1
+        Rtw89Ok count
+
+/// Reaps completed FWCMD/H2C descriptors on CH12.
+let reapCh12Completions (state: Rtw89State) : Rtw89Result<int> =
+    match reapTxRingCompletions state state.Ch12 R_AX_CH12_TXBD_IDX with
+    | Rtw89Ok n ->
+        state.Ch12Completed <- state.Ch12Completed + n
+        Rtw89Ok n
+    | Rtw89Err e -> Rtw89Err e
+
+let private submitCh12SliceWithRetry (state: Rtw89State) (buf: byte[]) (off: int) (len: int) : Rtw89Result<int> =
+    let mutable tries = 0
+    let mutable finished = false
+    let mutable out = Rtw89Err ErrRingFull
+    while not finished && tries < FWDL_POLL_LIMIT do
+        match submitTxRingPacket state state.Ch12 R_AX_CH12_TXBD_IDX buf off len with
+        | Rtw89Ok slot ->
+            state.Ch12Submitted <- state.Ch12Submitted + 1
+            finished <- true
+            out <- Rtw89Ok slot
+        | Rtw89Err ErrRingFull ->
+            let _ = reapCh12Completions state
+            tries <- tries + 1
+        | Rtw89Err e ->
+            finished <- true
+            out <- Rtw89Err e
+    out
+
 /// Submits a firmware header buffer followed by payload chunks over CH12 and
-/// verifies WCPU transitions to WcpuFwInitRdy with H2C_PATH_RDY asserted.
+/// polls until WCPU transitions to WcpuFwInitRdy with H2C_PATH_RDY asserted.
 let downloadFirmware (state: Rtw89State) (hdr: byte[]) (payload: byte[]) (maxChunkSize: int) : Rtw89Result<unit> =
     if not state.Ch12.Initialized then
         Rtw89Err ErrRingNotInit
-    elif hdr.Length < RTW89_FW_HDR_SIZE then
+    elif hdr.Length < RTW89_FW_HDR_SIZE || hdr.Length > state.Ch12.SlotSize then
         Rtw89Err (ErrInvalidLength hdr.Length)
     else
         let chunkLimit =
             if maxChunkSize <= 0 || maxChunkSize > state.Ch12.SlotSize then state.Ch12.SlotSize
             else maxChunkSize
+        state.FwdlAttempts <- state.FwdlAttempts + 1
         enableFwdl state.Bus
-        let sts0 = readFwdlStatus state.Bus
-        if sts0 <> FWDL_STS_WCPU_FWDL_RDY then
+        // Wait for boot ROM to advertise WCPU_FWDL_RDY with FWDL_PATH_RDY asserted.
+        let mutable readyTries = 0
+        let mutable ready = false
+        let mutable sts0 = readFwdlStatus state.Bus
+        while not ready && readyTries < FWDL_POLL_LIMIT do
+            let v = state.Bus.Read32 R_AX_WCPU_FW_CTRL
+            sts0 <- int ((v &&& B_AX_WCPU_FWDL_STS_MASK) >>> B_AX_WCPU_FWDL_STS_SHIFT)
+            if sts0 = FWDL_STS_WCPU_FWDL_RDY && (v &&& B_AX_FWDL_PATH_RDY) <> 0u then
+                ready <- true
+            else
+                readyTries <- readyTries + 1
+        state.FwdlLastStatus <- sts0
+        if not ready then
             Rtw89Err (ErrFwNotReady sts0)
         else
-            match submitCh12Packet state hdr with
+            match submitCh12SliceWithRetry state hdr 0 hdr.Length with
             | Rtw89Err e -> Rtw89Err e
             | Rtw89Ok _ ->
-                let mutable off = 0
-                let mutable err = None
-                while off < payload.Length && err.IsNone do
-                    let rem = payload.Length - off
-                    let take = if rem < chunkLimit then rem else chunkLimit
-                    match submitTxRingPacket state state.Ch12 R_AX_CH12_TXBD_IDX payload off take with
-                    | Rtw89Ok _ ->
-                        state.Ch12Submitted <- state.Ch12Submitted + 1
-                        off <- off + take
-                    | Rtw89Err e ->
-                        err <- Some e
-                match err with
-                | Some e -> Rtw89Err e
-                | None ->
-                    let finalSts = readFwdlStatus state.Bus
-                    if isFwReady state.Bus then
-                        Rtw89Ok ()
-                    else
-                        Rtw89Err (ErrFwdlFailed finalSts)
+                // Abort early if the boot ROM rejected the header immediately.
+                let afterHdr = readFwdlStatus state.Bus
+                state.FwdlLastStatus <- afterHdr
+                if isFwdlErrorStatus afterHdr then
+                    Rtw89Err (ErrFwdlFailed afterHdr)
+                else
+                    let mutable off = 0
+                    let mutable err = None
+                    while off < payload.Length && err.IsNone do
+                        let rem = payload.Length - off
+                        let take = if rem < chunkLimit then rem else chunkLimit
+                        match submitCh12SliceWithRetry state payload off take with
+                        | Rtw89Ok _ ->
+                            off <- off + take
+                            let midSts = readFwdlStatus state.Bus
+                            state.FwdlLastStatus <- midSts
+                        | Rtw89Err e ->
+                            err <- Some e
+                    match err with
+                    | Some e -> Rtw89Err e
+                    | None ->
+                        match waitFwdlStatus state.Bus FWDL_STS_WCPU_INIT_RDY B_AX_H2C_PATH_RDY FWDL_POLL_LIMIT with
+                        | Rtw89Ok sts ->
+                            state.FwdlLastStatus <- sts
+                            clearPendingH2c state
+                            Rtw89Ok ()
+                        | Rtw89Err (ErrFwdlFailed sts) ->
+                            state.FwdlLastStatus <- sts
+                            Rtw89Err (ErrFwdlFailed sts)
+                        | Rtw89Err (ErrFwdlTimeout sts) ->
+                            state.FwdlLastStatus <- sts
+                            Rtw89Err (ErrFwdlTimeout sts)
+                        | Rtw89Err e ->
+                            Rtw89Err e
 
 // ============================================================================
 // H2C / C2H ring packets & register mailboxes
@@ -894,39 +1120,81 @@ let buildH2cPacket (category: byte) (cls: byte) (func: byte) (seq: byte) (payloa
         buf.[RTW89_H2C_HDR_SIZE + i] <- payload.[i]
     buf
 
-let tryParseC2hPacket (buf: byte[]) : Rtw89C2hPacket option =
-    if buf.Length < RTW89_C2H_HDR_SIZE then None
+let parseC2hPacket (buf: byte[]) : Rtw89Result<Rtw89C2hPacket> =
+    if buf.Length < RTW89_C2H_HDR_SIZE then
+        Rtw89Err (ErrBadC2h buf.Length)
     else
-        let cls = buf.[0]
-        let func = buf.[1]
-        let cat = buf.[2]
-        let seq = buf.[3]
         let declared = int (rdU16 buf 4)
-        let totalLen =
-            if declared >= RTW89_C2H_HDR_SIZE && declared <= buf.Length then declared
-            else buf.Length
-        let payLen = totalLen - RTW89_C2H_HDR_SIZE
-        let payload = Array.zeroCreate<byte> payLen
-        for i in 0 .. payLen - 1 do
-            payload.[i] <- buf.[RTW89_C2H_HDR_SIZE + i]
-        Some {
-            Category = cat
-            Class = cls
-            Func = func
-            Seq = seq
-            TotalLen = totalLen
-            Payload = payload
-        }
+        if declared < RTW89_C2H_HDR_SIZE || declared > buf.Length then
+            Rtw89Err (ErrBadC2h declared)
+        else
+            let cls = buf.[0]
+            let func = buf.[1]
+            let cat = buf.[2]
+            let seq = buf.[3]
+            let payLen = declared - RTW89_C2H_HDR_SIZE
+            let payload = Array.zeroCreate<byte> payLen
+            for i in 0 .. payLen - 1 do
+                payload.[i] <- buf.[RTW89_C2H_HDR_SIZE + i]
+            Rtw89Ok {
+                Category = cat
+                Class = cls
+                Func = func
+                Seq = seq
+                TotalLen = declared
+                Payload = payload
+            }
+
+let tryParseC2hPacket (buf: byte[]) : Rtw89C2hPacket option =
+    match parseC2hPacket buf with
+    | Rtw89Ok pkt -> Some pkt
+    | Rtw89Err _ -> None
+
+let isC2hAckOk (pkt: Rtw89C2hPacket) : bool =
+    if pkt.Class <> RTW89_MAC_CLASS_FW_ACK then true
+    else pkt.Payload.Length > 0 && pkt.Payload.[0] = RTW89_C2H_STATUS_OK
+
+let private recordPendingH2c (state: Rtw89State) (seq: byte) : unit =
+    if state.PendingH2cCount < RTW89_PENDING_H2C_CAP then
+        let tail = (state.PendingH2cHead + state.PendingH2cCount) % RTW89_PENDING_H2C_CAP
+        state.PendingH2cSeqs.[tail] <- seq
+        state.PendingH2cCount <- state.PendingH2cCount + 1
+
+let private trackC2hSeq (state: Rtw89State) (seq: byte) : unit =
+    state.LastC2hSeq <- seq
+    state.HasC2hSeq <- true
+    if state.PendingH2cCount > 0 then
+        if state.PendingH2cSeqs.[state.PendingH2cHead] = seq then
+            state.PendingH2cHead <- (state.PendingH2cHead + 1) % RTW89_PENDING_H2C_CAP
+            state.PendingH2cCount <- state.PendingH2cCount - 1
+        else
+            state.C2hSeqMismatches <- state.C2hSeqMismatches + 1
+            // If seq appears deeper in the pending queue, pop up through it to resync.
+            let mutable foundAt = -1
+            let mutable i = 1
+            while i < state.PendingH2cCount && foundAt < 0 do
+                let idx = (state.PendingH2cHead + i) % RTW89_PENDING_H2C_CAP
+                if state.PendingH2cSeqs.[idx] = seq then
+                    foundAt <- i
+                else
+                    i <- i + 1
+            if foundAt >= 0 then
+                let drop = foundAt + 1
+                state.PendingH2cHead <- (state.PendingH2cHead + drop) % RTW89_PENDING_H2C_CAP
+                state.PendingH2cCount <- state.PendingH2cCount - drop
 
 /// Encodes and submits an H2C command over the CH12 FWCMD ring.
 let sendH2cCmd (state: Rtw89State) (category: byte) (cls: byte) (func: byte) (payload: byte[]) : Rtw89Result<byte> =
-    if not (isH2cPathReady state.Bus) then
+    if not (isFwReady state.Bus) then
         Rtw89Err ErrH2cNotReady
+    elif payload.Length > RTW89_MAX_H2C_PAYLOAD then
+        Rtw89Err (ErrInvalidLength payload.Length)
     else
         let seq = state.NextH2cSeq
         let pkt = buildH2cPacket category cls func seq payload
         match submitCh12Packet state pkt with
         | Rtw89Ok _ ->
+            recordPendingH2c state seq
             state.NextH2cSeq <- seq + 1uy
             Rtw89Ok seq
         | Rtw89Err e -> Rtw89Err e
@@ -955,18 +1223,6 @@ let readC2hMailbox (state: Rtw89State) : (uint32 * uint32 * uint32 * uint32) opt
 // Data TX / RX BD submission & completion reaping
 // ============================================================================
 
-let private reapTxRingCompletions (state: Rtw89State) (ring: Rtw89Ring) (idxReg: uint32) : Rtw89Result<int> =
-    if not ring.Initialized then
-        Rtw89Err ErrRingNotInit
-    else
-        let reg = state.Bus.Read32 idxReg
-        let hwIdx = int ((reg >>> 16) &&& 0xFFFFu)
-        let mutable count = 0
-        while ring.CleanIdx <> hwIdx && count < ring.Num do
-            ring.CleanIdx <- (ring.CleanIdx + 1) % ring.Num
-            count <- count + 1
-        Rtw89Ok count
-
 /// Submits a frame onto the ACH0 TX BD ring.
 let submitTxFrame (state: Rtw89State) (frame: byte[]) : Rtw89Result<int> =
     match submitTxRingPacket state state.Ach0 R_AX_ACH0_TXBD_IDX frame 0 frame.Length with
@@ -983,16 +1239,9 @@ let reapTxCompletions (state: Rtw89State) : Rtw89Result<int> =
         Rtw89Ok n
     | Rtw89Err e -> Rtw89Err e
 
-/// Reaps completed FWCMD/H2C descriptors on CH12.
-let reapCh12Completions (state: Rtw89State) : Rtw89Result<int> =
-    match reapTxRingCompletions state state.Ch12 R_AX_CH12_TXBD_IDX with
-    | Rtw89Ok n ->
-        state.Ch12Completed <- state.Ch12Completed + n
-        Rtw89Ok n
-    | Rtw89Err e -> Rtw89Err e
-
 /// Reaps one completed buffer from RXQ or RPQ, validating rxbd_info and short RXD.
 /// Re-posts the consumed BD slot immediately by advancing host_idx.
+/// On ErrBadRxDesc the slot is recycled so a single corrupt descriptor cannot wedge the ring.
 let private reapRxRingPacket
     (state: Rtw89State)
     (ring: Rtw89Ring)
@@ -1025,6 +1274,12 @@ let private reapRxRingPacket
                     && RTW89_RX_HDR_TOTAL + payloadLen <= ring.SlotSize
                     && pktType = expectedPktType
                 if not valid then
+                    let newHost = (ring.HostIdx + 1) % ring.Num
+                    let repostAddr = ring.BufBase + uint64 (ring.HostIdx * ring.SlotSize)
+                    if writeRxBd state.Dma ring ring.HostIdx repostAddr ring.SlotSize then
+                        ring.RxNext <- (slot + 1) % ring.Num
+                        ring.HostIdx <- newHost
+                        state.Bus.Write32 idxReg (uint32 newHost)
                     Rtw89Err ErrBadRxDesc
                 else
                     let payload = Array.zeroCreate<byte> payloadLen
@@ -1034,13 +1289,16 @@ let private reapRxRingPacket
                     if not payOk then
                         Rtw89Err ErrDmaFailed
                     else
-                        // Advance consumer pointer and re-post consumed BD slot.
-                        ring.RxNext <- (slot + 1) % ring.Num
+                        // Re-post consumed BD slot first; only advance indices if DMA write succeeds.
                         let newHost = (ring.HostIdx + 1) % ring.Num
-                        let _ = writeRxBd state.Dma ring ring.HostIdx (ring.BufBase + uint64 (ring.HostIdx * ring.SlotSize)) ring.SlotSize
-                        ring.HostIdx <- newHost
-                        state.Bus.Write32 idxReg (uint32 newHost)
-                        Rtw89Ok (Some payload)
+                        let repostAddr = ring.BufBase + uint64 (ring.HostIdx * ring.SlotSize)
+                        if not (writeRxBd state.Dma ring ring.HostIdx repostAddr ring.SlotSize) then
+                            Rtw89Err ErrDmaFailed
+                        else
+                            ring.RxNext <- (slot + 1) % ring.Num
+                            ring.HostIdx <- newHost
+                            state.Bus.Write32 idxReg (uint32 newHost)
+                            Rtw89Ok (Some payload)
 
 /// Reaps one completed data frame from RXQ (if available).
 let reapRxFrame (state: Rtw89State) : Rtw89Result<byte[] option> =
@@ -1049,16 +1307,149 @@ let reapRxFrame (state: Rtw89State) : Rtw89Result<byte[] option> =
         state.RxReceived <- state.RxReceived + 1
         Rtw89Ok (Some frame)
     | Rtw89Ok None -> Rtw89Ok None
-    | Rtw89Err e -> Rtw89Err e
+    | Rtw89Err e ->
+        state.RxErrors <- state.RxErrors + 1
+        Rtw89Err e
 
 /// Reaps and parses one completed C2H packet from RPQ (if available).
 let reapC2h (state: Rtw89State) : Rtw89Result<Rtw89C2hPacket option> =
     match reapRxRingPacket state state.Rpq R_AX_RPQ_RXBD_IDX RTW89_PKT_TYPE_C2H with
     | Rtw89Ok (Some raw) ->
-        match tryParseC2hPacket raw with
-        | Some pkt ->
+        match parseC2hPacket raw with
+        | Rtw89Ok pkt ->
+            trackC2hSeq state pkt.Seq
             state.C2hReceived <- state.C2hReceived + 1
             Rtw89Ok (Some pkt)
-        | None -> Rtw89Err ErrBadRxDesc
+        | Rtw89Err e ->
+            state.C2hErrors <- state.C2hErrors + 1
+            Rtw89Err e
     | Rtw89Ok None -> Rtw89Ok None
+    | Rtw89Err e ->
+        state.C2hErrors <- state.C2hErrors + 1
+        Rtw89Err e
+
+/// Submits an H2C command over CH12 and polls RPQ until the matching sequence C2H arrives.
+/// Returns ErrC2hStatus if an FW_ACK reports a non-zero status byte, or ErrH2cTimeout on expiry.
+let sendH2cAndWait
+    (state: Rtw89State)
+    (category: byte)
+    (cls: byte)
+    (func: byte)
+    (payload: byte[])
+    (pollLimit: int) : Rtw89Result<Rtw89C2hPacket> =
+    match sendH2cCmd state category cls func payload with
     | Rtw89Err e -> Rtw89Err e
+    | Rtw89Ok seq ->
+        let maxTries = if pollLimit <= 0 then 1 else pollLimit
+        let mutable tries = 0
+        let mutable finished = false
+        let mutable out = Rtw89Err (ErrH2cTimeout seq)
+        while not finished && tries < maxTries do
+            match reapC2h state with
+            | Rtw89Ok (Some pkt) ->
+                if pkt.Seq = seq then
+                    finished <- true
+                    if pkt.Class = RTW89_MAC_CLASS_FW_ACK && not (isC2hAckOk pkt) then
+                        let status = if pkt.Payload.Length > 0 then pkt.Payload.[0] else 0xFFuy
+                        state.C2hErrors <- state.C2hErrors + 1
+                        out <- Rtw89Err (ErrC2hStatus status)
+                    else
+                        out <- Rtw89Ok pkt
+                else
+                    tries <- tries + 1
+            | Rtw89Ok None ->
+                tries <- tries + 1
+            | Rtw89Err e ->
+                finished <- true
+                out <- Rtw89Err e
+        out
+
+// ============================================================================
+// IEEE 802.11 beacon/scan parsing & data frame helpers
+// ============================================================================
+
+/// Returns true if the 802.11 frame header represents a Data frame.
+let isDataFrame (frame: byte[]) : bool =
+    if frame.Length < 24 then false
+    else (rdU16 frame 0 &&& RTW89_FRAME_TYPE_MASK) = RTW89_FRAME_TYPE_DATA
+
+/// Parses an IEEE 802.11 Beacon or Probe Response frame (BSSID, SSID, DS channel).
+let tryParseBeacon (frame: byte[]) : Rtw89BeaconInfo option =
+    if frame.Length < 36 then None
+    else
+        let fc = rdU16 frame 0
+        let isMgmt = (fc &&& RTW89_FRAME_TYPE_MASK) = RTW89_FRAME_TYPE_MGMT
+        let sub = fc &&& RTW89_MGMT_SUBTYPE_MASK
+        if not isMgmt || (sub <> RTW89_MGMT_SUBTYPE_BEACON && sub <> RTW89_MGMT_SUBTYPE_PROBE_RESP) then
+            None
+        else
+            let bssid = Array.zeroCreate<byte> 6
+            for i in 0 .. 5 do
+                bssid.[i] <- frame.[16 + i]
+            let beaconInterval = rdU16 frame 32
+            let capInfo = rdU16 frame 34
+            let mutable off = 36
+            let mutable ssid = Array.zeroCreate<byte> 0
+            let mutable channel = 0
+            let mutable ok = true
+            while ok && off + 2 <= frame.Length do
+                let tag = frame.[off]
+                let len = int frame.[off + 1]
+                if off + 2 + len > frame.Length then
+                    ok <- false
+                else
+                    if tag = RTW89_IE_SSID then
+                        let s = Array.zeroCreate<byte> len
+                        for i in 0 .. len - 1 do
+                            s.[i] <- frame.[off + 2 + i]
+                        ssid <- s
+                    elif tag = RTW89_IE_DS_PARAMS && len = 1 then
+                        channel <- int frame.[off + 2]
+                    off <- off + 2 + len
+            if not ok then None
+            else
+                Some {
+                    Bssid = bssid
+                    Ssid = ssid
+                    Channel = channel
+                    BeaconInterval = beaconInterval
+                    CapInfo = capInfo
+                }
+
+/// Submits a SCAN H2C command and waits for the firmware ACK.
+let requestScan (state: Rtw89State) (channelCount: byte) (pollLimit: int) : Rtw89Result<byte> =
+    match sendH2cAndWait state RTW89_H2C_CAT_MAC RTW89_MAC_CLASS_CFG RTW89_MAC_FUNC_SCAN [| channelCount |] pollLimit with
+    | Rtw89Err e -> Rtw89Err e
+    | Rtw89Ok pkt ->
+        if pkt.Payload.Length >= 2 then Rtw89Ok pkt.Payload.[1]
+        else Rtw89Ok 0uy
+
+/// Drains up to maxFrames from RXQ and returns all valid Beacon/ProbeResp entries parsed.
+let drainScanBeacons (state: Rtw89State) (maxFrames: int) : Rtw89Result<Rtw89BeaconInfo[]> =
+    if maxFrames <= 0 then Rtw89Ok (Array.zeroCreate<Rtw89BeaconInfo> 0)
+    else
+        let tmp = Array.zeroCreate<Rtw89BeaconInfo> maxFrames
+        let mutable count = 0
+        let mutable seen = 0
+        let mutable err = None
+        let mutable more = true
+        while more && seen < maxFrames && err.IsNone do
+            match reapRxFrame state with
+            | Rtw89Ok (Some frame) ->
+                seen <- seen + 1
+                match tryParseBeacon frame with
+                | Some info ->
+                    tmp.[count] <- info
+                    count <- count + 1
+                | None -> ()
+            | Rtw89Ok None ->
+                more <- false
+            | Rtw89Err e ->
+                err <- Some e
+        match err with
+        | Some e -> Rtw89Err e
+        | None ->
+            let out = Array.zeroCreate<Rtw89BeaconInfo> count
+            for i in 0 .. count - 1 do
+                out.[i] <- tmp.[i]
+            Rtw89Ok out

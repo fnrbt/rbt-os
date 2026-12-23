@@ -50,6 +50,7 @@ type Rtw89Device(dma: IRtw89Dma) =
     let mutable c2hFramesCount = 0
     let mutable droppedRxCount = 0
     let mutable dmaErrorCount = 0
+    let scanBeacons = System.Collections.Generic.List<byte[]>()
 
     let mutable pciRef: Rtw89Pci = Unchecked.defaultof<Rtw89Pci>
 
@@ -243,6 +244,9 @@ type Rtw89Device(dma: IRtw89Dma) =
             raiseHisr01 Rtw89Regs.B_AX_FWDL_ERR_INT_EN)
         fw.SetFwReadyCallback(fun () ->
             mac.ClearFault())
+        fw.SetScanHandler(fun _chCount ->
+            for beacon in scanBeacons do
+                injectRxFrameInternal beacon |> ignore)
 
     let packIdx (r: Rtw89RingState) =
         uint32 r.HostIdx ||| (uint32 r.HwIdx <<< 16)
@@ -281,6 +285,21 @@ type Rtw89Device(dma: IRtw89Dma) =
     /// Injects an incoming wireless/data frame into the RXQ BD ring.
     member _.InjectRxFrame(frame: byte[]) : bool =
         injectRxFrameInternal frame
+
+    /// Registers a beacon/probe-response frame emitted onto RXQ when SCAN H2C executes.
+    member _.AddScanBeacon(beacon: byte[]) =
+        scanBeacons.Add(Array.copy beacon)
+
+    member _.ClearScanBeacons() =
+        scanBeacons.Clear()
+
+    /// Injects a raw packet onto the RPQ ring with the specified RXD pkt_type (for C2H error/malformed tests).
+    member _.InjectRawRpqPacket(pktType: int, payload: byte[]) : bool =
+        if writeRxDescriptorBuffer &rpq pktType payload Rtw89Regs.B_AX_RPQBD_FULL_INT_EN Rtw89Regs.B_AX_RPQDMA_INT_EN then
+            c2hFramesCount <- c2hFramesCount + 1
+            true
+        else
+            false
 
     /// Full hardware reset (clears MAC, FW, rings, IRQs, fault injection flags).
     member _.Reset() =
