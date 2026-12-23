@@ -13,7 +13,7 @@ public sealed class RbtOsRenderTimer : IRenderTimer
 
     public bool RunsInBackground => false;
 
-    public event Action<TimeSpan>? Tick;
+    public Action<TimeSpan>? Tick { get; set; }
 
     public void TriggerTick()
     {

@@ -1,4 +1,5 @@
 using Avalonia.Input;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 
 namespace Avalonia.RbtOs;
@@ -14,7 +15,7 @@ public sealed class RbtOsCursorFactory : ICursorFactory
 
     public ICursorImpl GetCursor(StandardCursorType cursorType) => new RbtOsCursorImpl(cursorType);
 
-    public ICursorImpl CreateCursor(IBitmapImpl cursor, PixelPoint hotSpot) =>
+    public ICursorImpl CreateCursor(Bitmap cursor, PixelPoint hotSpot) =>
         new RbtOsCursorImpl(StandardCursorType.Arrow);
 
     private sealed class RbtOsCursorImpl : ICursorImpl

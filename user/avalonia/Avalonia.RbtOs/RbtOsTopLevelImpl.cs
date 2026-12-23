@@ -1,7 +1,9 @@
 using Avalonia.Controls;
+using Avalonia.Controls.Platform;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.Platform;
+using Avalonia.Platform.Surfaces;
 using Avalonia.Rendering.Composition;
 
 namespace Avalonia.RbtOs;
@@ -41,7 +43,7 @@ public sealed class RbtOsTopLevelImpl : IWindowImpl
         _screens = new RbtOsScreenImpl(new PixelRect(0, 0, (int)info.Width, (int)info.Height), scaling);
 
         Handle = new PlatformHandle(new IntPtr(unchecked((long)info.FbVa)), "rbt-os-surface");
-        Surfaces = new object[] { _fbSurface };
+        Surfaces = new IPlatformRenderSurface[] { _fbSurface };
     }
 
     public IPlatformHandle Handle { get; }
@@ -49,7 +51,7 @@ public sealed class RbtOsTopLevelImpl : IWindowImpl
     public Size? FrameSize => _clientSize;
     public double RenderScaling => _scaling;
     public double DesktopScaling => _scaling;
-    public IEnumerable<object> Surfaces { get; }
+    public IPlatformRenderSurface[] Surfaces { get; }
     public Compositor Compositor => _compositor;
     public PixelPoint Position => PixelPoint.Origin;
     public Size MaxAutoSizeHint => _clientSize;
@@ -57,6 +59,9 @@ public sealed class RbtOsTopLevelImpl : IWindowImpl
     public AcrylicPlatformCompensationLevels AcrylicCompensationLevels => new(1.0, 1.0, 1.0);
     public bool IsClientAreaExtendedToDecorations => false;
     public bool NeedsManagedDecorations => false;
+    public PlatformRequestedDrawnDecoration RequestedDrawnDecorations => PlatformRequestedDrawnDecoration.None;
+    public PlatformAllowedWindowActions AllowedWindowActions => PlatformAllowedWindowActions.All;
+    public bool WindowStateGetterIsUsable => true;
     public Thickness ExtendedMargins => default;
     public Thickness OffScreenMargin => default;
     public WindowState WindowState
@@ -86,6 +91,8 @@ public sealed class RbtOsTopLevelImpl : IWindowImpl
     public Action? GotInputWhenDisabled { get; set; }
     public Func<WindowCloseReason, bool>? Closing { get; set; }
     public Action<bool>? ExtendClientAreaToDecorationsChanged { get; set; }
+    public Action? DrawnDecorationsRequestChanged { get; set; }
+    public Action<PlatformAllowedWindowActions>? AllowedWindowActionsChanged { get; set; }
 
     public IInputRoot? InputRoot => _inputRoot;
     public RbtOsInputMap? InputMap => _inputMap;
@@ -163,21 +170,23 @@ public sealed class RbtOsTopLevelImpl : IWindowImpl
     public void SetCursor(ICursorImpl? cursor) { }
     public IPopupImpl? CreatePopup() => null;
     public void SetTransparencyLevelHint(IReadOnlyList<WindowTransparencyLevel> transparencyLevels) { }
-    public void SetFrameThemeVariant(PlatformThemeVariant themeVariant) { }
+    public void SetFrameThemeVariant(PlatformThemeVariant? themeVariant) { }
     public void SetTopmost(bool value) { }
     public void SetParent(IWindowImpl? parent) { }
     public void SetEnabled(bool enable) { }
-    public void SetSystemDecorations(SystemDecorations enabled) { }
+    public void SetWindowDecorations(WindowDecorations enabled) { }
     public void SetIcon(IWindowIconImpl? icon) { }
     public void ShowTaskbarIcon(bool value) { }
     public void CanResize(bool value) { }
+    public void SetCanMinimize(bool value) { }
+    public void SetCanMaximize(bool value) { }
     public void BeginMoveDrag(PointerPressedEventArgs e) { }
     public void BeginResizeDrag(WindowEdge edge, PointerPressedEventArgs e) { }
     public void Move(PixelPoint point) { }
     public void SetMinMaxSize(Size minSize, Size maxSize) { }
     public void SetExtendClientAreaToDecorationsHint(bool extendIntoClientAreaHint) { }
-    public void SetExtendClientAreaChromeHints(ExtendClientAreaChromeHints hints) { }
     public void SetExtendClientAreaTitleBarHeightHint(double titleBarHeight) { }
+    public void SetShadowExtents(Thickness extents) { }
     public object? TryGetFeature(Type featureType)
     {
         if (featureType == typeof(IScreenImpl))
@@ -210,6 +219,19 @@ public sealed class RbtOsTopLevelImpl : IWindowImpl
         }
     }
 
+    private sealed class RbtOsScreen : PlatformScreen
+    {
+        public RbtOsScreen(double scaling, PixelRect bounds, PixelRect workingArea, bool isPrimary)
+            : base(new PlatformHandle(IntPtr.Zero, "rbt-os-screen"))
+        {
+            DisplayName = "rbt-os Surface/1";
+            Scaling = scaling;
+            Bounds = bounds;
+            WorkingArea = workingArea;
+            IsPrimary = isPrimary;
+        }
+    }
+
     private sealed class RbtOsScreenImpl : IScreenImpl
     {
         private readonly Screen _screen;
@@ -217,7 +239,7 @@ public sealed class RbtOsTopLevelImpl : IWindowImpl
 
         public RbtOsScreenImpl(PixelRect bounds, double scaling)
         {
-            _screen = new Screen(scaling, bounds, bounds, isPrimary: true);
+            _screen = new RbtOsScreen(scaling, bounds, bounds, isPrimary: true);
             _screens = new[] { _screen };
         }
 
