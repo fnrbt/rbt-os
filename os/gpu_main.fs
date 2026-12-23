@@ -682,36 +682,38 @@ let private readFrozenBytes (buf: FrozenBuf) : byte[] option =
             pageFreeK scratch
             if ok then Some out else None
 
-let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) : (Rbt.Renderer.Text.FontData * Rbt.Renderer.Text.FontData) option =
-    if regBuf <> noFrozenBuf && not (bufFrozenTake regBuf) then failwith "gpu ui reg font grant"
-    if boldBuf <> noFrozenBuf && not (bufFrozenTake boldBuf) then failwith "gpu ui bold font grant"
-    let result =
-        match readFrozenBytes regBuf with
-        | None -> None
-        | Some regBytes ->
-            let registry = WebFont.create ()
-            let rh = WebFont.register registry regBytes
-            if rh < 3 then None
-            else
-                match WebFont.scalableFace registry rh with
-                | None -> None
-                | Some regFace ->
-                    let boldFace =
-                        match readFrozenBytes boldBuf with
-                        | Some boldBytes ->
-                            let bh = WebFont.register registry boldBytes
-                            if bh >= 3 then WebFont.scalableFace registry bh |> Option.defaultValue regFace
-                            else regFace
-                        | None -> regFace
-                    putS "[GPU-P] UI fonts loaded (Fonts/1)\n"
-                    Some (regFace, boldFace)
-    if boldBuf <> noFrozenBuf then bufFrozenRelease boldBuf
-    if regBuf <> noFrozenBuf then bufFrozenRelease regBuf
-    result
+let private loadUiFontFace (buf: FrozenBuf) : Rbt.Renderer.Text.FontData option =
+    if buf = noFrozenBuf then None
+    elif not (bufFrozenTake buf) then failwith "gpu ui font grant"
+    else
+        let face =
+            match readFrozenBytes buf with
+            | None -> None
+            | Some bytes ->
+                if Rbt.Renderer.Pcf.isPcfData bytes then
+                    Some (Rbt.Renderer.Text.loadPcf bytes)
+                else
+                    let registry = WebFont.create ()
+                    let h = WebFont.register registry bytes
+                    if h >= 3 then WebFont.scalableFace registry h else None
+        bufFrozenRelease buf
+        face
 
-let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render, proof, renderEnv, uiRegFont, uiBoldFont, themeName) =
+let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) (wm2TitleBuf: FrozenBuf) (menuBuf: FrozenBuf) : DesktopHost.UiFonts option =
+    let regOpt = loadUiFontFace regBuf
+    let boldOpt = loadUiFontFace boldBuf
+    let wm2Opt = loadUiFontFace wm2TitleBuf
+    let menuOpt = loadUiFontFace menuBuf
+    match regOpt with
+    | None -> None
+    | Some regFace ->
+        let boldFace = boldOpt |> Option.defaultValue regFace
+        putS "[GPU-P] UI fonts loaded (Fonts/1) lucida="; putd (if wm2Opt.IsSome then 1 else 0); nl ()
+        Some { DesktopHost.Regular = regFace; DesktopHost.Bold = boldFace; DesktopHost.Wm2Title = wm2Opt; DesktopHost.Menu = menuOpt }
+
+let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render, proof, renderEnv, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName) =
     let audio = displayAudioState audioPort
-    let uiFonts = loadUiFonts uiRegFont uiBoldFont
+    let uiFonts = loadUiFonts uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont
     putS "[GPU-P] detect + bind in the GPU proc\n"
     gpuYieldOff <- 1
     gpuDetectAndBind root audio
@@ -772,7 +774,7 @@ let private gpuDisplayRoot () =
 
 type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort }
 
-let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (themeName: string) =
+let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (uiWm2TitleFont: FrozenBuf) (uiMenuFont: FrozenBuf) (themeName: string) =
     let root = gpuDisplayRoot ()
     let proof = gfxRenderProbeMode ()
     let presentation = if proof = RenderProbeOff then presentation else GpuApplicationDesktop
@@ -825,10 +827,25 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
                 else
                     if uiRegFont <> noFrozenBuf then bufFrozenReclaim uiRegFont owner
                     false
-            if not boldOk then None
+            let titleOk =
+                if not boldOk then false
+                elif uiWm2TitleFont = noFrozenBuf || bufFrozenShare uiWm2TitleFont owner then true
+                else
+                    if uiBoldFont <> noFrozenBuf then bufFrozenReclaim uiBoldFont owner
+                    if uiRegFont <> noFrozenBuf then bufFrozenReclaim uiRegFont owner
+                    false
+            let menuOk =
+                if not titleOk then false
+                elif uiMenuFont = noFrozenBuf || bufFrozenShare uiMenuFont owner then true
+                else
+                    if uiWm2TitleFont <> noFrozenBuf then bufFrozenReclaim uiWm2TitleFont owner
+                    if uiBoldFont <> noFrozenBuf then bufFrozenReclaim uiBoldFont owner
+                    if uiRegFont <> noFrozenBuf then bufFrozenReclaim uiRegFont owner
+                    false
+            if not menuOk then None
             else
                 let env = Option.map (fun worker -> CapRpc.wireClient worker owner true) renderEnv
-                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, render, proof, env, uiRegFont, uiBoldFont, themeName)
+                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, render, proof, env, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName)
         | _ -> None
     let pid = spawnWithEndpointWiring "gpu" 0 (heapSize 33554432L<bytes>) 524288L<bytes> wire gpuMain
     putS "[GPU] pid="

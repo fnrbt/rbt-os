@@ -9,7 +9,7 @@ open Wisp.Reactive
 
 // A host drains at most one operation after each input. Back/forward already
 // advanced the history cursor; they require a load, not another history push.
-type Kind = Navigate | Reload | Select | NewTab | CloseTab
+type Kind = Navigate | Reload | Select | NewTab | CloseTab | InstallPwa
 type Action = { Kind: Kind; TabId: int; Url: string; ClosedId: int }
 
 type private Tab =
@@ -119,6 +119,11 @@ let private settings model show =
     model.Settings <- show
     model.Dirty <- true
 
+let setPwaState state canInstall installed =
+    state.Model.Chrome.CanInstallPwa.Value <- canInstall
+    state.Model.Chrome.IsPwaInstalled.Value <- installed
+    state.Model.Dirty <- true
+
 let private makeCallbacks model =
     let chrome = model.Chrome
     let move f () =
@@ -184,6 +189,7 @@ let createWithFonts width initialUrl (regular: Text.FontData) (bold: Text.FontDa
     let model =
         { Width = width; Chrome = chrome; Tabs = tabs; Current = first; NextId = 1
           Pending = None; Settings = false; Dirty = true }
+    chrome.OnInstallPwa <- fun () -> request model InstallPwa -1
     publishTabs model
     sync model
     let callbacks = makeCallbacks model

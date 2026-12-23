@@ -17,9 +17,12 @@ Format (little-endian):
     ttfBytes:   dataLen bytes
 """
 import argparse
+import gzip
 import struct
 import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
 
 GENERIC = {
     "sans": 0,
@@ -30,6 +33,18 @@ GENERIC = {
     "other": 3,
 }
 
+
+def find_lucida(name: str) -> Path | None:
+    for candidate in (
+        Path(f"/usr/share/fonts/X11/75dpi/{name}.pcf.gz"),
+        Path(f"/usr/share/fonts/X11/100dpi/{name}.pcf.gz"),
+        ROOT / "assets" / "fonts" / f"{name}.pcf",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 DEFAULT_FACES = [
     ("Liberation Sans", "sans-serif", 400, 0, "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
     ("Liberation Sans", "sans-serif", 700, 0, "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
@@ -38,6 +53,11 @@ DEFAULT_FACES = [
     ("Liberation Serif", "serif", 700, 0, "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"),
     ("Liberation Mono", "monospace", 400, 0, "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
 ]
+
+for _w, _stem in ((400, "luRS14"), (700, "luBS14")):
+    _p = find_lucida(_stem)
+    if _p is not None:
+        DEFAULT_FACES.append(("Lucida", "other", _w, 0, str(_p)))
 
 
 def parse_spec(spec: str):
@@ -51,20 +71,28 @@ def parse_spec(spec: str):
     return family, gen, weight, italic, Path(path)
 
 
-def validate_ttf(data: bytes, path: Path):
+def read_font_payload(path: Path) -> bytes:
+    data = path.read_bytes()
+    if len(data) >= 2 and data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    return data
+
+
+def validate_font(data: bytes, path: Path):
     if len(data) < 12:
         raise ValueError(f"{path}: truncated font")
-    sfnt = struct.unpack_from(">I", data, 0)[0]
-    if sfnt not in (0x00010000, 0x74727565):
-        raise ValueError(f"{path}: unsupported sfnt version 0x{sfnt:08x} (expected TrueType)")
+    sfnt_be = struct.unpack_from(">I", data, 0)[0]
+    magic_le = struct.unpack_from("<I", data, 0)[0]
+    if sfnt_be not in (0x00010000, 0x74727565) and magic_le != 0x70636601:
+        raise ValueError(f"{path}: unsupported font magic be=0x{sfnt_be:08x} le=0x{magic_le:08x} (expected TrueType or PCF)")
 
 
 def build_pack(entries, out_path: Path):
     buf = bytearray()
     buf += struct.pack("<4sII", b"RBTF", 1, len(entries))
     for family, gen, weight, italic, path in entries:
-        data = path.read_bytes()
-        validate_ttf(data, path)
+        data = read_font_payload(path)
+        validate_font(data, path)
         fam = family.encode("utf-8")
         buf += struct.pack("<BBHHHI", gen, italic, weight, len(fam), 0, len(data))
         buf += fam

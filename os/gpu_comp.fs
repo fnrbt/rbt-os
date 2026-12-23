@@ -247,7 +247,7 @@ type private GpuSurfaceState = {
     Cursor: Rbt.Renderer.Types.Framebuffer
     mutable Graph: Graph.Graph<int, SceneNode> option
     Desktop: CompositImage.Instance
-    UiFonts: (Rbt.Renderer.Text.FontData * Rbt.Renderer.Text.FontData) option
+    UiFonts: DesktopHost.UiFonts option
     mutable Chrome: DesktopHost.Chrome option
     mutable Layer: Shell.Layer option
     Overlay: HostedOverlay option
@@ -414,7 +414,7 @@ let private gpuTitle state s =
 
 let private gpuMakeChrome state =
     match state.UiFonts with
-    | Some (reg, bold) -> DesktopHost.chromeWithFonts gpuSurfMax reg bold
+    | Some fonts -> DesktopHost.chromeWithFonts gpuSurfMax fonts
     | None -> DesktopHost.chrome gpuSurfMax
 
 let private gpuNode state s =

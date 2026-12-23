@@ -49,59 +49,7 @@ type private ProviderState =
       PendingLaunchRing: int
       CoKernelTriggerRing: int
       InitialUrl: string
-      PwaUrl: string
       InitialLanes: AppManager.Lane[] }
-
-[<Literal>]
-let private DefaultPwaUrl = "https://www.sqlite.org/"
-
-[<Literal>]
-let private BuiltinPwaId = "pwa:web-app"
-
-let private trimAsciiWhitespace (s: string) : string =
-    let mutable lo = 0
-    let mutable hi = s.Length - 1
-    while lo <= hi && (let c = int s.[lo] in c = 32 || c = 9 || c = 10 || c = 13) do
-        lo <- lo + 1
-    while hi >= lo && (let c = int s.[hi] in c = 32 || c = 9 || c = 10 || c = 13) do
-        hi <- hi - 1
-    if lo > hi then ""
-    elif lo = 0 && hi = s.Length - 1 then s
-    else s.Substring(lo, hi - lo + 1)
-
-let private readPwaUrlOverride () : string =
-    let key = fwcfgFind "opt/fsc/pwa-url"
-    if key = 0 then ""
-    else
-        fwcfgSel key
-        let tmp = pageAllocK ()
-        if kIsNull tmp then ""
-        else
-            let mutable n = 0
-            let mutable done_ = false
-            while not done_ && n < 511 do
-                let b = fwcfgByte ()
-                if b = 0 then done_ <- true
-                else
-                    kWr8 tmp (n * 1<bytes>) b
-                    n <- n + 1
-            let raw = if n > 0 then strFromBytes tmp (n * 1<bytes>) else ""
-            pageFreeK tmp
-            trimAsciiWhitespace raw
-
-let private resolvePwaStartAndOrigin (overrideUrl: string) : struct (string * string) =
-    if overrideUrl.Length > 0 then
-        match AppRunner.extractOrigin overrideUrl with
-        | AppRunner.Ok origin -> struct (overrideUrl, origin)
-        | AppRunner.Err e ->
-            putS "[PWA] WARN invalid opt/fsc/pwa-url ("; putS e; putS "), using default\n"
-            match AppRunner.extractOrigin DefaultPwaUrl with
-            | AppRunner.Ok defOrigin -> struct (DefaultPwaUrl, defOrigin)
-            | AppRunner.Err _ -> struct (DefaultPwaUrl, "https://www.sqlite.org")
-    else
-        match AppRunner.extractOrigin DefaultPwaUrl with
-        | AppRunner.Ok defOrigin -> struct (DefaultPwaUrl, defOrigin)
-        | AppRunner.Err _ -> struct (DefaultPwaUrl, "https://www.sqlite.org")
 
 let private panelProfiles : AppManager.ProfileInfo[] =
     [| { Id = "browser"; Label = "Browser"; Badge = "Net · TLS"; DefaultW = 800; DefaultH = 590 }
@@ -111,8 +59,7 @@ let private panelProfiles : AppManager.ProfileInfo[] =
        { Id = "ssh-term"; Label = "SSH Terminal"; Badge = "SSH · PTY"; DefaultW = 760; DefaultH = 490 }
        { Id = "linux-mgr"; Label = "Linux Mgr"; Badge = "LinuxRun/1"; DefaultW = 780; DefaultH = 520 }
        { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH }
-       { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 }
-       { Id = BuiltinPwaId; Label = "Web App (PWA)"; Badge = "PWA"; DefaultW = 820; DefaultH = 600 } |]
+       { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 } |]
 
 let private allProfiles : AppManager.ProfileInfo[] =
     panelProfiles
@@ -140,7 +87,7 @@ let private panelBadge (id: string) : string =
     | "linux-mgr" -> "Linux"
     | "mobile-home" -> "Nested"
     | "pkg-notes" -> "RBO"
-    | "pwa:web-app" -> "PWA"
+    | p when p.StartsWith("pwa:") -> "PWA"
     | _ -> "App"
 
 let private windowOrigin (id: string) : struct (int * int) =
@@ -152,7 +99,7 @@ let private windowOrigin (id: string) : struct (int * int) =
     | "linux-mgr" -> struct (320, 80)
     | "mobile-home" -> struct (860, 32)
     | "pkg-notes" -> struct (120, 90)
-    | "pwa:web-app" -> struct (200, 52)
+    | p when p.StartsWith("pwa:") -> struct (200, 52)
     | _ -> struct (0, 0)
 
 // Non-capturing action sink so zero parent-heap pointers cross into linux-manager.
@@ -178,7 +125,7 @@ let private logLinuxAction (action: LinuxManagerApp.UiAction) : unit =
     | LinuxManagerApp.ResetFlatpakProfile (appId, _) -> putS "[LINUX-MGR] action reset_flatpak_profile "; putS appId; nl ()
     | LinuxManagerApp.OpenContainersApp -> putS "[LINUX-MGR] action open_containers\n"
 
-let private loadUiFonts (fontPack: FrozenBuf) : (Text.FontData * Text.FontData) option =
+let private loadUiFonts (fontPack: FrozenBuf) : DesktopHost.UiFonts option =
     if fontPack = noFrozenBuf || not (bufFrozenTake fontPack) then None
     else
         let result =
@@ -186,6 +133,16 @@ let private loadUiFonts (fontPack: FrozenBuf) : (Text.FontData * Text.FontData) 
             | None -> None
             | Some cat ->
                 let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
+                let lucView = Fonts.grant cat (Fonts.filterByFamilies ["Lucida"])
+                let loadPcfQuery family weight italic =
+                    match Fonts.matchQuery lucView family weight italic with
+                    | Some info ->
+                        match Fonts.readFace lucView info.Handle with
+                        | Some bytes when Pcf.isPcfData bytes -> Some (Text.loadPcf bytes)
+                        | _ -> None
+                    | None -> None
+                let lucBold = loadPcfQuery "Lucida" 700 false
+                let lucReg = loadPcfQuery "Lucida" 400 false
                 match Fonts.defaultFace view with
                 | None -> None
                 | Some regInfo ->
@@ -209,7 +166,8 @@ let private loadUiFonts (fontPack: FrozenBuf) : (Text.FontData * Text.FontData) 
                                             else regFace
                                         | None -> regFace
                                     | None -> regFace
-                                Some (regFace, boldFace)
+                                putS "[DESKTOP-HOME] UI fonts loaded (lucida="; putd (if lucBold.IsSome then 1 else 0); putS ")\n"
+                                Some { DesktopHost.Regular = regFace; DesktopHost.Bold = boldFace; DesktopHost.Wm2Title = lucBold; DesktopHost.Menu = lucReg }
         bufFrozenRelease fontPack
         result
 
@@ -221,10 +179,10 @@ type private ProfileSlot =
       mutable VolumeName: string
       mutable DirGrant: VfsScope.Grant option }
 
-let private findSlot (slots: ProfileSlot[]) (profileId: string) : ProfileSlot option =
+let private findSlot (slots: ResizeArray<ProfileSlot>) (profileId: string) : ProfileSlot option =
     let mutable found = None
     let mutable i = 0
-    while found.IsNone && i < slots.Length do
+    while found.IsNone && i < slots.Count do
         if slots.[i].Id = profileId then found <- Some slots.[i]
         i <- i + 1
     found
@@ -328,39 +286,58 @@ let private providerRun (st: ProviderState) =
     let appReg = AppRunner.createRegistry ()
     let pwaHost : AppRunner.IPwaHost<GpuPort, ProcIdentity> =
         BrowserApp.createPwaHost st.Gate st.WallClock st.NetFactory st.BrowserCa st.FontPack st.VmImage
-    let struct (pwaStartUrl, pwaOrigin) = resolvePwaStartAndOrigin st.PwaUrl
-    let builtinPwaManifest : AppRunner.AppManifest =
-        { AppId = BuiltinPwaId
-          Name = "Web App"
-          Runner = AppRunner.Pwa
-          ArtifactRef = pwaStartUrl
-          DeclaredCaps = [| "Net"; "VfsScope"; "Fonts/1" |]
-          OriginAllowlist = [| pwaOrigin |]
-          MinimalChrome = true }
-    match AppRunner.registerApp appReg builtinPwaManifest with
-    | AppRunner.Ok _ ->
-        match AppRunner.createProfile appReg BuiltinPwaId "default" "Default" with
-        | AppRunner.Ok spec ->
-            putS "[APP-MGR] registered PWA "; putS BuiltinPwaId
-            putS " host="; putS pwaHost.HostId
-            putS " iface="; putS AppRunner.PwaHostInterface
-            putS " url="; putS pwaStartUrl
-            putS " origin="; putS pwaOrigin
-            putS " gen="; putd spec.Generation
-            putS " storage="; putS spec.VfsRootPath; putS "/pwa-storage\n"
-        | AppRunner.Err e ->
-            putS "[APP-MGR] WARN PWA default profile failed: "; putS e; nl ()
-    | AppRunner.Err e ->
-        putS "[APP-MGR] WARN PWA register failed: "; putS e; nl ()
 
-    let profileSlots =
-        Array.init allProfiles.Length (fun i ->
+    let profileSlots = ResizeArray<ProfileSlot>()
+    for i = 0 to allProfiles.Length - 1 do
+        profileSlots.Add
             { Id = allProfiles.[i].Id
               Provisioned = false
               Generation = 0
               ExtraCount = 0
               VolumeName = ""
-              DirGrant = None })
+              DirGrant = None }
+
+    let registerPwa (appId: string) (name: string) (startUrl: string) (origin: string) : bool =
+        match AppRunner.getApp appReg appId with
+        | Some existing -> existing.Runner = AppRunner.Pwa
+        | None ->
+            let manifest : AppRunner.AppManifest =
+                { AppId = appId
+                  Name = name
+                  Runner = AppRunner.Pwa
+                  ArtifactRef = startUrl
+                  DeclaredCaps = [| "Net"; "VfsScope"; "Fonts/1" |]
+                  OriginAllowlist = [| origin |]
+                  MinimalChrome = true }
+            match AppRunner.registerApp appReg manifest with
+            | AppRunner.Err e ->
+                putS "[APP-MGR] WARN PWA register failed: "; putS e; nl ()
+                false
+            | AppRunner.Ok _ ->
+                match AppRunner.createProfile appReg appId "default" "Default" with
+                | AppRunner.Err e ->
+                    putS "[APP-MGR] WARN PWA default profile failed: "; putS e; nl ()
+                    false
+                | AppRunner.Ok spec ->
+                    profileSlots.Add
+                        { Id = appId
+                          Provisioned = false
+                          Generation = 0
+                          ExtraCount = 0
+                          VolumeName = ""
+                          DirGrant = None }
+                    AppManager.addCatalogItem srv
+                        { Id = appId
+                          Label = name
+                          Badge = "PWA"
+                          DefaultW = 820
+                          DefaultH = 600 }
+                    putS "[APP-MGR] installed PWA "; putS appId
+                    putS " name=\""; putS name
+                    putS "\" url="; putS startUrl
+                    putS " origin="; putS origin
+                    putS " storage="; putS spec.VfsRootPath; putS "/pwa-storage\n"
+                    true
 
     let mutable browserLaunched = false
 
@@ -404,7 +381,9 @@ let private providerRun (st: ProviderState) =
             ensureDefaultProvisioned profileId
             let navRing = if not browserLaunched then st.BrowserNavRing else 0
             browserLaunched <- true
-            BrowserApp.startVmLiveSized st.Gate st.WallClock handedPort st.NetFactory st.BrowserCa st.FontPack st.VmImage st.InitialUrl w h navRing
+            let pwaInstaller = AppManager.mintPwaInstaller srv
+            let installerOpt = if AppManager.clientAvailable pwaInstaller then Some pwaInstaller else None
+            BrowserApp.startVmLiveSized st.Gate st.WallClock handedPort st.NetFactory st.BrowserCa st.FontPack st.VmImage st.InitialUrl w h navRing installerOpt
         | "containers" ->
             ensureDefaultProvisioned profileId
             let pClient = AppManager.mintClient srv isBrowserOnly
@@ -634,6 +613,7 @@ let private providerRun (st: ProviderState) =
           OnActivate = activateProfile
           OnReset = resetProfile
           OnCreate = createProfile
+          OnRegisterPwa = registerPwa
           OnPoll = fun () ->
               let p1 = if kIsNull svcScratch then false else ProfileServices.pollOnce profileSvc svcScratch
               let p2 = LinuxCompartments.pollRpcOnce linuxRpc
@@ -704,8 +684,10 @@ let private waylandWindowProc (gpuPort: GpuPort, w: int, h: int) =
 let private desktopRun (args: HomeArgs) =
     bufCapStrict ()
     let uiFonts = loadUiFonts args.FontPack
-    let items = AppManager.list args.AppMgr
-    let menuItems = Array.init panelProfiles.Length (fun i -> (panelProfiles.[i].Label, panelBadge panelProfiles.[i].Id))
+    let mutable items = AppManager.list args.AppMgr
+    let mutable menuItems = Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i].Id))
+    let mutable lastCatalogGen = AppManager.catalogGen args.AppMgr
+    let mutable lastCatalogPollMs = int64 (nowMs ())
     let launchOne (idx: int) : GpuServerPort option =
         if idx < 0 || idx >= items.Length then None
         else
@@ -769,6 +751,16 @@ let private desktopRun (args: HomeArgs) =
               OsPanel.tick panel || panel.Dirty
           OnBoot = fun () -> launchOne 0
           OnPoll = fun () ->
+              let now = int64 (nowMs ())
+              if now - lastCatalogPollMs >= 250L then
+                  lastCatalogPollMs <- now
+                  let g = AppManager.catalogGen args.AppMgr
+                  if g > 0 && g <> lastCatalogGen then
+                      if AppManager.refresh args.AppMgr then
+                          items <- AppManager.list args.AppMgr
+                          menuItems <- Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i].Id))
+                          OsPanel.setItems panel menuItems
+                          lastCatalogGen <- g
               if autoOpenPending then
                   autoOpenPending <- false
                   let storeIdx = findAllProfileIndex "app-store"
@@ -817,8 +809,7 @@ let start (env: BootEnv) : ProcIdentity =
     let browserNavRing = ringCreate 8
     let pendingLaunchRing = ringCreate 8
     let autoOpenStore = fwcfgFind "opt/fsc/auto-open-store" <> 0
-    let pwaUrlOverride = readPwaUrlOverride ()
-    let struct (deskC, deskL) = AppManager.wireLane 0L<procidentity> allProfiles AppManager.allowAll
+    let struct (deskC, deskL) = AppManager.wireDynamicLane 0L<procidentity> allProfiles
 
     let providerAbort child =
         endpointAbort child
@@ -853,7 +844,6 @@ let start (env: BootEnv) : ProcIdentity =
                            PendingLaunchRing = pendingLaunchRing
                            CoKernelTriggerRing = env.CoKernelTriggerRing
                            InitialUrl = env.InitialUrl
-                           PwaUrl = pwaUrlOverride
                            InitialLanes = [| movedDeskL |] })
             providerRun providerAbort
 

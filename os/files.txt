@@ -353,6 +353,7 @@ user/browser/WebMedia.fs
 user/browser/WebTls.fs
 user/browser/WebHost.fs
 os/app_runner.fs
+os/app_manager.fs
 user/browser/RjsHost.fs
 user/browser/BrowserApp.fs
 user/ssh_term/Transport.fs
@@ -360,7 +361,6 @@ user/ssh_term/TermCore.fs
 user/ssh_term/Config.fs
 user/ssh_term/SshTermApp.fs
 os/profile_services.fs
-os/app_manager.fs
 user/dinah/DinahReplApp.fs
 user/dinah/DinahWispApp.fs
 user/apps/LinuxManagerApp.fs

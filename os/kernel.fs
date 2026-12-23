@@ -954,28 +954,32 @@ let private readThemeName () : string =
             s
 let private uiThemeName = readThemeName ()
 let graphics =
-    let struct (uiRegFont, uiBoldFont) =
-        if fontPack = noFrozenBuf then struct (noFrozenBuf, noFrozenBuf)
+    let struct (uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont) =
+        if fontPack = noFrozenBuf then struct (noFrozenBuf, noFrozenBuf, noFrozenBuf, noFrozenBuf)
         else
             match Fonts.openCatalog fontPack with
-            | None -> struct (noFrozenBuf, noFrozenBuf)
+            | None -> struct (noFrozenBuf, noFrozenBuf, noFrozenBuf, noFrozenBuf)
             | Some cat ->
                 let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
+                let lucView = Fonts.grant cat (Fonts.filterByFamilies ["Lucida"])
+                let freezeQuery (v: Fonts.View) family weight italic =
+                    match Fonts.matchQuery v family weight italic with
+                    | Some info ->
+                        match Fonts.readFace v info.Handle with
+                        | Some bytes -> Fonts.freezeBytes bytes
+                        | None -> noFrozenBuf
+                    | None -> noFrozenBuf
+                let wm2TitleBuf = freezeQuery lucView "Lucida" 700 false
+                let menuBuf = freezeQuery lucView "Lucida" 400 false
                 match Fonts.defaultFace view with
-                | None -> struct (noFrozenBuf, noFrozenBuf)
+                | None -> struct (noFrozenBuf, noFrozenBuf, wm2TitleBuf, menuBuf)
                 | Some regInfo ->
                     let regBuf =
                         match Fonts.readFace view regInfo.Handle with
                         | Some bytes -> Fonts.freezeBytes bytes
                         | None -> noFrozenBuf
-                    let boldBuf =
-                        match Fonts.matchQuery view regInfo.Family 700 false with
-                        | Some boldInfo ->
-                            match Fonts.readFace view boldInfo.Handle with
-                            | Some bytes -> Fonts.freezeBytes bytes
-                            | None -> noFrozenBuf
-                        | None -> noFrozenBuf
-                    struct (regBuf, boldBuf)
+                    let boldBuf = freezeQuery view regInfo.Family 700 false
+                    struct (regBuf, boldBuf, wm2TitleBuf, menuBuf)
     let struct (_, gpuAudio) = displayAudio
     let presentation =
         if fwcfgFind "opt/fsc/compblit-test" <> 0 then GpuSurfaceProof
@@ -1008,7 +1012,7 @@ let graphics =
         match recCaptureServer recPlan with
         | Some s -> Some s
         | None -> VsockDisplay.captureServer vsockDisplayPlan
-    gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiThemeName
+    gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1217,7 +1221,7 @@ if sshfsProbe then
     | Error e -> putS "[SSHFS] FAIL: "; putS e; nl ()
 if vmLiveUrl && not rootEnv && not desktopHome then
     let struct (client, _) = webLane
-    BrowserApp.startVmLiveSized userBoot.Gate wallClock client network.web browserCa fontPack vmLiveImage (BrowserApp.readVmUrl ()) 800 590 0 |> ignore
+    BrowserApp.startVmLiveSized userBoot.Gate wallClock client network.web browserCa fontPack vmLiveImage (BrowserApp.readVmUrl ()) 800 590 0 None |> ignore
 elif web && not rootEnv && not desktopHome then
     let struct (client, _) = webLane
     BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage

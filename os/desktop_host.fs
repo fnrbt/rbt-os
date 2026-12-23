@@ -33,6 +33,12 @@ let bootClock (cmos: IoPort) =
     epoch - int64 (nowMs ())
 
 
+type UiFonts =
+    { Regular: Text.FontData
+      Bold: Text.FontData
+      Wm2Title: Text.FontData option
+      Menu: Text.FontData option }
+
 type Chrome =
     { Resources: Decor.DecorationResources
       Nodes: Window.Node option[] }
@@ -42,10 +48,15 @@ let chrome capacity =
     let bold = NotoSans.bold ()
     { Resources = Decor.createResources regular bold; Nodes = Array.create capacity None }
 
-let chromeWithFonts capacity (regular: Text.FontData) (bold: Text.FontData) =
+let chromeWithFonts capacity (fonts: UiFonts) =
+    let baseRes = Decor.createResources fonts.Regular fonts.Bold
     let res =
-        { Decor.createResources regular bold with
-            Wm2TitleFont = fun () -> Some { Decor.Fonts = [ regular; bold ]; Decor.FontSize = 12.0 } }
+        match fonts.Wm2Title with
+        | Some luc ->
+            { baseRes with
+                Wm2TitleFont = fun () ->
+                    Some { Decor.Fonts = [ luc; fonts.Bold; fonts.Regular ]; Decor.FontSize = Text.unitsPerEm luc } }
+        | None -> baseRes
     { Resources = res; Nodes = Array.create capacity None }
 
 let node chrome sid title active x y w h =

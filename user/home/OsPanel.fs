@@ -45,7 +45,7 @@ type State =
       FontSize: float
       BoldFonts: Text.FontData list
       RecTrigger: int
-      Items: (string * string)[]
+      mutable Items: (string * string)[]
       mutable MenuOpen: bool
       mutable HoverId: int     // 0=none, 1=Apps, 2=Rec, 10..=menu items, 100+sid=tab
       mutable Recording: bool
@@ -73,10 +73,15 @@ let private formatClock (offsetMs: int64) (nowMsVal: int64) =
     let mm = (secDay % 3600) / 60
     struct (hh * 60 + mm, format2 hh + ":" + format2 mm)
 
-let create width height (clockOffsetMs: int64) (uiFonts: (Text.FontData * Text.FontData) option) recTrigger (items: (string * string)[]) =
+let create width height (clockOffsetMs: int64) (uiFonts: DesktopHost.UiFonts option) recTrigger (items: (string * string)[]) =
     let reg, bold, sz =
         match uiFonts with
-        | Some (r, b) -> [ r; b ], [ b; r ], 12.0
+        | Some f ->
+            match f.Menu, f.Wm2Title with
+            | Some lucR, Some lucB -> [ lucR; f.Regular; lucB; f.Bold ], [ lucB; f.Bold; lucR; f.Regular ], Text.unitsPerEm lucR
+            | Some lucR, None -> [ lucR; f.Regular ], [ lucR; f.Bold; f.Regular ], Text.unitsPerEm lucR
+            | None, Some lucB -> [ lucB; f.Regular ], [ lucB; f.Bold ], Text.unitsPerEm lucB
+            | None, None -> [ f.Regular; f.Bold ], [ f.Bold; f.Regular ], 12.0
         | None ->
             let r = NotoSans.regular ()
             let b = NotoSans.bold ()
@@ -126,12 +131,15 @@ let private emitText (fonts: Text.FontData list) (size: float) (x: float) (basel
 let private drawButton cmds x y w h bg border fg fonts size (text: string) =
     let borderRect = rect (float x) (float y) (float w) (float h)
     let innerRect = rect (float (x + 1)) (float (y + 1)) (float (w - 2)) (float (h - 2))
-    let tw = float (min (w - 10) (text.Length * 7))
-    let tx = float x + max 5.0 ((float w - tw) * 0.5)
+    let tw =
+        match fonts with
+        | f :: _ -> min (float (w - 8)) (Text.measureWidth f size text)
+        | [] -> float (min (w - 10) (text.Length * 7))
+    let tx = float x + max 4.0 ((float w - tw) * 0.5)
     cmds
     @ [ FillRect(borderRect, border)
         FillRect(innerRect, bg) ]
-    @ emitText fonts size tx (float y + 15.0) fg text
+    @ emitText fonts size tx (float y + 16.0) fg text
 
 let private truncateTitle (s: string) maxChars =
     if s.Length <= maxChars then s
@@ -242,6 +250,10 @@ let ensureFrames (s: State) =
         s.BarFrame <- Some (renderBar s)
         s.MenuFrame <- if s.MenuOpen then Some (renderMenu s) else None
         s.Dirty <- false
+
+let setItems (s: State) (items: (string * string)[]) =
+    s.Items <- items
+    s.Dirty <- true
 
 let setSize (s: State) width height =
     if s.Width <> width || s.Height <> height then

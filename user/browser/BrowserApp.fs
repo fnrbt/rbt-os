@@ -713,7 +713,8 @@ type ShellConfig =
       Generation: int
       WinW: int
       WinH: int
-      NavRing: int }
+      NavRing: int
+      PwaInstaller: AppManager.Client option }
 
 type ShellSpawnSpec =
     { Chrome: ChromeMode
@@ -724,7 +725,8 @@ type ShellSpawnSpec =
       Generation: int
       WinW: int
       WinH: int
-      NavRing: int }
+      NavRing: int
+      PwaInstaller: AppManager.Client option }
 
 let private intToDecimalStr (v: int) : string =
     if v = 0 then "0"
@@ -777,16 +779,16 @@ let pwaOriginBadge (allowedOrigins: string[]) : string =
         | AppRunner.Err _ -> "untrusted"
 
 [<Literal>]
-let private PwaBarH = 36
+let private PwaBarH = 30
 
 [<Literal>]
-let private PwaReloadW = 64
+let private PwaReloadW = 60
 
 [<Literal>]
-let private PwaReloadH = 24
+let private PwaReloadH = 22
 
 [<Literal>]
-let private PwaReloadPadR = 10
+let private PwaReloadPadR = 8
 
 let private pwaReloadRect (winW: int) : struct (int * int * int * int) =
     let rx = max 0 (winW - PwaReloadW - PwaReloadPadR)
@@ -806,17 +808,20 @@ let private paintMinimalBar
     (regFonts: Rbt.Renderer.Text.FontData list)
     (boldFonts: Rbt.Renderer.Text.FontData list) =
     let w = fb.W
-    let bg = Rbt.Renderer.Types.Color.rgb 31uy 41uy 55uy
-    let border = Rbt.Renderer.Types.Color.rgb 55uy 65uy 81uy
-    let pillBg = Rbt.Renderer.Types.Color.rgb 17uy 24uy 39uy
-    let btnBg = Rbt.Renderer.Types.Color.rgb 55uy 65uy 81uy
-    let btnBdr = Rbt.Renderer.Types.Color.rgb 75uy 85uy 99uy
-    let fgMain = Rbt.Renderer.Types.Color.rgb 249uy 250uy 251uy
-    let fgMuted = Rbt.Renderer.Types.Color.rgb 156uy 163uy 175uy
-    let fgWarn = Rbt.Renderer.Types.Color.rgb 248uy 113uy 113uy
+    // Match desktop Wisp/Atrium/Tk8.6 light gray chrome (App.Shell.Controls.theme).
+    let bg = Rbt.Renderer.Types.Color.rgb 242uy 242uy 242uy
+    let topHi = Rbt.Renderer.Types.Color.rgb 255uy 255uy 255uy
+    let border = Rbt.Renderer.Types.Color.rgb 168uy 168uy 168uy
+    let pillBg = Rbt.Renderer.Types.Color.rgb 252uy 252uy 252uy
+    let btnBg = Rbt.Renderer.Types.Color.rgb 252uy 252uy 252uy
+    let btnHi = Rbt.Renderer.Types.Color.rgb 255uy 255uy 255uy
+    let btnBdr = Rbt.Renderer.Types.Color.rgb 168uy 168uy 168uy
+    let fgMain = Rbt.Renderer.Types.Color.rgb 32uy 32uy 32uy
+    let fgMuted = Rbt.Renderer.Types.Color.rgb 80uy 80uy 80uy
+    let fgWarn = Rbt.Renderer.Types.Color.rgb 168uy 40uy 40uy
     let dotCol =
-        if hasOrigins then Rbt.Renderer.Types.Color.rgb 16uy 185uy 129uy
-        else Rbt.Renderer.Types.Color.rgb 239uy 68uy 68uy
+        if hasOrigins then Rbt.Renderer.Types.Color.rgb 42uy 128uy 74uy
+        else Rbt.Renderer.Types.Color.rgb 168uy 40uy 40uy
     let fillRectI x y rw rh c =
         Rbt.Renderer.FillRect(Rbt.Renderer.Types.rect (float x) (float y) (float rw) (float rh), c)
     let drawStr fonts size x baseY col (s: string) =
@@ -824,17 +829,18 @@ let private paintMinimalBar
             let runs = Rbt.Renderer.Text.layoutWithFallback fonts size s
             Rbt.Renderer.Raster.dispatch fb (Rbt.Renderer.DrawGlyphs(Rbt.Renderer.Types.vec2 x baseY, runs, Rbt.Renderer.Types.Solid col))
     Rbt.Renderer.Raster.dispatch fb (fillRectI 0 0 w PwaBarH bg)
+    Rbt.Renderer.Raster.dispatch fb (fillRectI 0 0 w 1 topHi)
     Rbt.Renderer.Raster.dispatch fb (fillRectI 0 (PwaBarH - 1) w 1 border)
     let struct (rx, ry, rw, rh) = pwaReloadRect w
     let titleText = if title.Length > 28 then title.Substring(0, 25) + "..." else title
-    let titleX = 12.0
-    drawStr boldFonts 13.0 titleX 23.0 fgMain titleText
+    let titleX = 10.0
+    drawStr boldFonts 12.5 titleX 20.0 fgMain titleText
     let titleW =
         match boldFonts with
-        | f :: _ -> Rbt.Renderer.Text.measureWidth f 13.0 titleText
+        | f :: _ -> Rbt.Renderer.Text.measureWidth f 12.5 titleText
         | [] -> float (titleText.Length * 7)
-    let pillX = int titleX + int titleW + 12
-    let maxPillRight = rx - 10
+    let pillX = int titleX + int titleW + 10
+    let maxPillRight = rx - 8
     if pillX + 48 < maxPillRight then
         let availW = maxPillRight - pillX
         let badgeText =
@@ -843,29 +849,216 @@ let private paintMinimalBar
             match regFonts with
             | f :: _ -> Rbt.Renderer.Text.measureWidth f 11.0 badgeText
             | [] -> float (badgeText.Length * 6)
-        let pillW = min availW (int badgeW + 28)
-        let pillY = 7
+        let pillW = min availW (int badgeW + 26)
+        let pillY = 4
         let pillH = 22
         Rbt.Renderer.Raster.dispatch fb (fillRectI pillX pillY pillW pillH border)
         Rbt.Renderer.Raster.dispatch fb (fillRectI (pillX + 1) (pillY + 1) (pillW - 2) (pillH - 2) pillBg)
-        Rbt.Renderer.Raster.dispatch fb (fillRectI (pillX + 8) (pillY + 8) 6 6 dotCol)
-        drawStr regFonts 11.0 (float (pillX + 20)) 22.0 (if hasOrigins then fgMuted else fgWarn) badgeText
+        Rbt.Renderer.Raster.dispatch fb (fillRectI (pillX + 7) (pillY + 8) 6 6 dotCol)
+        drawStr regFonts 11.0 (float (pillX + 18)) 19.0 (if hasOrigins then fgMuted else fgWarn) badgeText
     if statusText.Length > 0 then
         let stW =
             match regFonts with
             | f :: _ -> Rbt.Renderer.Text.measureWidth f 11.0 statusText
             | [] -> float (statusText.Length * 6)
-        let stX = float rx - stW - 12.0
+        let stX = float rx - stW - 10.0
         if stX > float (pillX + 40) then
-            drawStr regFonts 11.0 stX 22.0 fgWarn statusText
+            drawStr regFonts 11.0 stX 19.0 fgWarn statusText
     Rbt.Renderer.Raster.dispatch fb (fillRectI rx ry rw rh btnBdr)
     Rbt.Renderer.Raster.dispatch fb (fillRectI (rx + 1) (ry + 1) (rw - 2) (rh - 2) btnBg)
+    Rbt.Renderer.Raster.dispatch fb (fillRectI (rx + 1) (ry + 1) (rw - 2) 1 btnHi)
+    Rbt.Renderer.Raster.dispatch fb (fillRectI (rx + 1) (ry + 1) 1 (rh - 2) btnHi)
     let reloadLbl = "Reload"
     let lblW =
         match regFonts with
         | f :: _ -> Rbt.Renderer.Text.measureWidth f 11.5 reloadLbl
         | [] -> 36.0
-    drawStr regFonts 11.5 (float rx + (float rw - lblW) / 2.0) (float ry + 16.0) fgMain reloadLbl
+    drawStr regFonts 11.5 (float rx + (float rw - lblW) / 2.0) (float ry + 15.0) fgMain reloadLbl
+
+type private InstallablePwa =
+    { AppId: string
+      Name: string
+      StartUrl: string
+      Origin: string }
+
+let private findSubstrCI (hay: string) (start: int) (needle: string) : int =
+    if needle.Length = 0 then start
+    else
+        let limit = hay.Length - needle.Length
+        let mutable found = -1
+        let mutable i = start
+        while found < 0 && i <= limit do
+            let mutable ok = true
+            let mutable j = 0
+            while ok && j < needle.Length do
+                if asciiLower (int hay.[i + j]) <> asciiLower (int needle.[j]) then ok <- false
+                j <- j + 1
+            if ok then found <- i
+            i <- i + 1
+        found
+
+let private extractAttrCI (tag: string) (attrName: string) : string option =
+    let mutable found = None
+    let mutable i = 0
+    while found.IsNone && i < tag.Length do
+        while i < tag.Length && (tag.[i] = ' ' || tag.[i] = '\t' || tag.[i] = '\n' || tag.[i] = '\r') do i <- i + 1
+        let nameStart = i
+        while i < tag.Length && tag.[i] <> '=' && tag.[i] <> ' ' && tag.[i] <> '\t' && tag.[i] <> '>' && tag.[i] <> '/' do i <- i + 1
+        let nameLen = i - nameStart
+        while i < tag.Length && (tag.[i] = ' ' || tag.[i] = '\t') do i <- i + 1
+        if i < tag.Length && tag.[i] = '=' then
+            i <- i + 1
+            while i < tag.Length && (tag.[i] = ' ' || tag.[i] = '\t') do i <- i + 1
+            let value =
+                if i < tag.Length && (tag.[i] = '"' || tag.[i] = '\'') then
+                    let q = tag.[i]
+                    i <- i + 1
+                    let vStart = i
+                    while i < tag.Length && tag.[i] <> q do i <- i + 1
+                    let s = tag.Substring(vStart, i - vStart)
+                    if i < tag.Length then i <- i + 1
+                    s
+                else
+                    let vStart = i
+                    while i < tag.Length && tag.[i] <> ' ' && tag.[i] <> '\t' && tag.[i] <> '>' do i <- i + 1
+                    tag.Substring(vStart, i - vStart)
+            if nameLen = attrName.Length then
+                let mutable eq = true
+                let mutable k = 0
+                while eq && k < nameLen do
+                    if asciiLower (int tag.[nameStart + k]) <> asciiLower (int attrName.[k]) then eq <- false
+                    k <- k + 1
+                if eq then found <- Some value
+        else
+            i <- i + 1
+    found
+
+let private extractManifestHref (html: string) : string option =
+    let mutable found = None
+    let mutable pos = 0
+    while found.IsNone && pos < html.Length do
+        let idx = findSubstrCI html pos "<link"
+        if idx < 0 then pos <- html.Length
+        else
+            let endIdx = html.IndexOf('>', idx)
+            if endIdx < 0 then pos <- html.Length
+            else
+                let tag = html.Substring(idx + 5, endIdx - idx - 5)
+                match extractAttrCI tag "rel", extractAttrCI tag "href" with
+                | Some rel, Some href when href.Length > 0 && findSubstrCI rel 0 "manifest" >= 0 ->
+                    found <- Some href
+                | _ -> ()
+                pos <- endIdx + 1
+    found
+
+let private extractJsonStringField (json: string) (key: string) : string option =
+    let needle = "\"" + key + "\""
+    let mutable found = None
+    let mutable pos = 0
+    while found.IsNone && pos < json.Length do
+        let idx = json.IndexOf(needle, pos)
+        if idx < 0 then pos <- json.Length
+        else
+            let mutable i = idx + needle.Length
+            while i < json.Length && (json.[i] = ' ' || json.[i] = '\t' || json.[i] = '\r' || json.[i] = '\n') do i <- i + 1
+            if i < json.Length && json.[i] = ':' then
+                i <- i + 1
+                while i < json.Length && (json.[i] = ' ' || json.[i] = '\t' || json.[i] = '\r' || json.[i] = '\n') do i <- i + 1
+                if i < json.Length && json.[i] = '"' then
+                    i <- i + 1
+                    let sb = System.Text.StringBuilder()
+                    let mutable stop = false
+                    while not stop && i < json.Length do
+                        let ch = json.[i]
+                        if ch = '\\' && i + 1 < json.Length then
+                            sb.Append(json.[i + 1]) |> ignore
+                            i <- i + 2
+                        elif ch = '"' then
+                            stop <- true
+                        else
+                            sb.Append(ch) |> ignore
+                            i <- i + 1
+                    if stop && sb.Length > 0 then found <- Some (sb.ToString())
+            pos <- idx + needle.Length
+    found
+
+let private resolveAgainst (baseUrl: string) (refUrl: string) : string =
+    if refUrl.StartsWith("http://") || refUrl.StartsWith("https://") then refUrl
+    else
+        match parseUrlParts baseUrl with
+        | Some (isHttps, _, _, _, authority) ->
+            let scheme = if isHttps then "https://" else "http://"
+            if refUrl.StartsWith("//") then (if isHttps then "https:" else "http:") + refUrl
+            elif refUrl.StartsWith("/") then scheme + authority + refUrl
+            elif refUrl.StartsWith("./") then scheme + authority + "/" + refUrl.Substring(2)
+            else scheme + authority + "/" + refUrl
+        | None -> refUrl
+
+let private slugifyPwaId (raw: string) : string =
+    let sb = System.Text.StringBuilder()
+    sb.Append("pwa:") |> ignore
+    let mutable lastDash = true
+    for i = 0 to raw.Length - 1 do
+        let c = asciiLower (int raw.[i])
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) then
+            sb.Append(char c) |> ignore
+            lastDash <- false
+        elif not lastDash && sb.Length < 40 then
+            sb.Append('-') |> ignore
+            lastDash <- true
+    let mutable s = sb.ToString()
+    while s.Length > 4 && s.[s.Length - 1] = '-' do s <- s.Substring(0, s.Length - 1)
+    if s.Length <= 4 then "pwa:app" else s
+
+let private bytesToUtf8Chunked (buf: byte[]) (maxLen: int) : string =
+    let total = min buf.Length maxLen
+    if total <= 4096 then sliceStr buf 0 total
+    else
+        let sb = System.Text.StringBuilder()
+        let mutable off = 0
+        while off < total do
+            let n = min 4096 (total - off)
+            sb.Append(sliceStr buf off n) |> ignore
+            off <- off + n
+        sb.ToString()
+
+let private discoverManifestPwa anchors nowSec (finalUrl: string) (body: byte[]) : InstallablePwa option =
+    let html = bytesToUtf8Chunked body 65536
+    match extractManifestHref html, AppRunner.extractOrigin finalUrl with
+    | Some href, AppRunner.Ok pageOrigin ->
+        let manifestUrl = resolveAgainst finalUrl href
+        if not (AppRunner.checkPwaOriginAllowed [| pageOrigin |] manifestUrl) then
+            putS "[WEB-LIVE] PWA manifest cross-origin skipped: "; putS manifestUrl; nl ()
+            None
+        else
+            match fetchSubresourceFollow anchors nowSec (Some (AppRunner.checkPwaOriginAllowed [| pageOrigin |])) None manifestUrl with
+            | Ok (finalManifestUrl, st, _, mBody) when st >= 200 && st < 300 && mBody.Length > 0 ->
+                let json = bytesToUtf8Chunked mBody 32768
+                let nameOpt =
+                    match extractJsonStringField json "short_name" with
+                    | Some s -> Some s
+                    | None -> extractJsonStringField json "name"
+                match nameOpt with
+                | None ->
+                    putS "[WEB-LIVE] PWA manifest missing name: "; putS finalManifestUrl; nl ()
+                    None
+                | Some name ->
+                    let startRaw = extractJsonStringField json "start_url" |> Option.defaultValue "/"
+                    let startUrl = resolveAgainst finalManifestUrl startRaw
+                    if not (AppRunner.checkPwaOriginAllowed [| pageOrigin |] startUrl) then
+                        putS "[WEB-LIVE] PWA manifest start_url cross-origin: "; putS startUrl; nl ()
+                        None
+                    else
+                        let idSeed = extractJsonStringField json "id" |> Option.defaultValue name
+                        let appId = slugifyPwaId idSeed
+                        Some { AppId = appId; Name = name; StartUrl = startUrl; Origin = pageOrigin }
+            | Ok (_, st, _, _) ->
+                putS "[WEB-LIVE] PWA manifest HTTP status="; putd st; nl ()
+                None
+            | Error e ->
+                putS "[WEB-LIVE] PWA manifest fetch failed: "; putS e; nl ()
+                None
+    | _ -> None
 #endif
 
 // ============================================================================
@@ -3237,11 +3430,12 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
         let minimalBarFbOpt =
             match cfg.Chrome with
             | MinimalPwaChrome _ ->
-                Some (Rbt.Renderer.Types.Framebuffer.create winW PwaBarH (Rbt.Renderer.Types.Color.rgb 31uy 41uy 55uy))
+                Some (Rbt.Renderer.Types.Framebuffer.create winW PwaBarH (Rbt.Renderer.Types.Color.rgb 242uy 242uy 242uy))
             | _ -> None
         let chromelessBarFb =
             Rbt.Renderer.Types.Framebuffer.create winW 0 Rbt.Renderer.Types.Color.white
         let mutable minimalStatus = ""
+        let mutable installablePwa : InstallablePwa option = None
         let mutable currentUrl = cfg.InitialUrl
         let mutable ptrX = 0
         let mutable ptrY = 0
@@ -3627,6 +3821,10 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                 resetPageState ()
                 hostState.Canvases.Clear()
                 minimalStatus <- ""
+                installablePwa <- None
+                match chromeOpt with
+                | Some c -> BrowserChrome.setPwaState c false false
+                | None -> ()
                 putS "[WEB-LIVE] FETCH "; putS url; nl ()
                 match fetchHttpFollow anchors nowSec (Some cfg.Policy.AllowNavigation) (Some cfg.Policy.OnBlockedNavigation) url with
                 | Error e ->
@@ -3643,6 +3841,18 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     else
                         currentUrl <- finalUrl
                         putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
+                        match chromeOpt, cfg.PwaInstaller with
+                        | Some c, Some _ when status >= 200 && status < 300 ->
+                            match discoverManifestPwa anchors nowSec finalUrl body with
+                            | Some pwa ->
+                                installablePwa <- Some pwa
+                                BrowserChrome.setPwaState c true false
+                                putS "[WEB-LIVE] PWA MANIFEST id="; putS pwa.AppId
+                                putS " name=\""; putS pwa.Name
+                                putS "\" start="; putS pwa.StartUrl
+                                putS " origin="; putS pwa.Origin; nl ()
+                            | None -> ()
+                        | _ -> ()
                         match BrowserRjsHost.openSession gate vmImg (Some engineQuery) (Some moduleFetch) activeTimerHints (Some fetchAsync) logLine with
                         | Error e ->
                             putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
@@ -3856,6 +4066,16 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                 match BrowserChrome.take c with
                 | Some action when action.Kind = BrowserChrome.Navigate || action.Kind = BrowserChrome.Reload ->
                     navigateLive action.Url
+                | Some action when action.Kind = BrowserChrome.InstallPwa ->
+                    match installablePwa, cfg.PwaInstaller with
+                    | Some pwa, Some mgr ->
+                        if AppManager.registerPwa mgr pwa.AppId pwa.Name pwa.StartUrl pwa.Origin then
+                            BrowserChrome.setPwaState c true true
+                            presentCurrent display.Frame |> ignore
+                            putS "[WEB-LIVE] PWA INSTALLED id="; putS pwa.AppId; putS " name=\""; putS pwa.Name; putS "\"\n"
+                        else
+                            putS "[WEB-LIVE] PWA INSTALL FAIL id="; putS pwa.AppId; nl ()
+                    | _ -> ()
                 | _ -> ()
             | None -> ()
             if cfg.NavRing <> 0 && running then
@@ -3874,6 +4094,9 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
         | None -> ()
         RawSurface.retire surface
         netCloseEndpoint netEp
+    match cfg.PwaInstaller with
+    | Some mgr -> AppManager.closeClient mgr
+    | None -> ()
     if fontPack <> noFrozenBuf then bufFrozenRelease fontPack
     if caBuf <> noFrozenBuf then bufFrozenRelease caBuf
     bufFrozenRelease vmImg
@@ -3892,7 +4115,8 @@ let private runShellChild (gate, epoch, port, netEp, caBuf, fontPack, vmImg, spe
           Generation = spec.Generation
           WinW = spec.WinW
           WinH = spec.WinH
-          NavRing = spec.NavRing }
+          NavRing = spec.NavRing
+          PwaInstaller = spec.PwaInstaller }
     runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg)
 
 let spawnShell gate epoch port netFactory caBuf fontPack vmImage (spec: ShellSpawnSpec) : ProcIdentity =
@@ -3909,17 +4133,30 @@ let spawnShell gate epoch port netFactory caBuf fontPack vmImage (spec: ShellSpa
             (fun child ->
                 let bound = gpuBindPort port child
                 let ep = netWebDelegate netFactory child
-                if not (gpuPortAvailable bound) || not (netEndpointValid ep) || not (bufFrozenShare vmImage child) then None
+                let movedInstaller =
+                    match safeSpec.PwaInstaller with
+                    | Some mgr ->
+                        let m = AppManager.moveClient mgr child
+                        if AppManager.clientAvailable m then Some m else None
+                    | None -> None
+                let installerOk = safeSpec.PwaInstaller.IsNone || movedInstaller.IsSome
+                if not (gpuPortAvailable bound) || not (netEndpointValid ep) || not installerOk || not (bufFrozenShare vmImage child) then
+                    match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
+                    None
                 elif caBuf <> noFrozenBuf && not (bufFrozenShare caBuf child) then
+                    match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
                     bufFrozenReclaim vmImage child
                     None
                 elif fontPack <> noFrozenBuf && not (bufFrozenShare fontPack child) then
+                    match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
                     bufFrozenReclaim vmImage child
                     if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
                     None
-                else Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, safeSpec)) runShellChild abort
+                else
+                    Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, { safeSpec with PwaInstaller = movedInstaller })) runShellChild abort
     if int64 id = 0L then
         gpuClosePort port
+        match spec.PwaInstaller with Some m -> AppManager.closeClient m | None -> ()
         putS "[WEB-LIVE] FAIL wiring\n"
     id
 
@@ -3941,10 +4178,11 @@ let createPwaHost gate epoch netFactory caBuf fontPack vmImage : AppRunner.IPwaH
                 Generation = req.Generation
                 WinW = req.WinW
                 WinH = req.WinH
-                NavRing = 0 }
+                NavRing = 0
+                PwaInstaller = None }
           spawnShell gate epoch port netFactory caBuf fontPack vmImage spec }
 
-let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing =
+let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing pwaInstaller =
     let spec : ShellSpawnSpec =
         { Chrome = FullChrome
           OriginAllowlist = None
@@ -3954,10 +4192,11 @@ let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUr
           Generation = 0
           WinW = winW
           WinH = winH
-          NavRing = navRing }
+          NavRing = navRing
+          PwaInstaller = pwaInstaller }
     spawnShell gate epoch port netFactory caBuf fontPack vmImage spec
 
 let startVmLive gate epoch port netFactory caBuf fontPack vmImage initialUrl =
-    startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl 800 590 0
+    startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl 800 590 0 None
 #endif
 
