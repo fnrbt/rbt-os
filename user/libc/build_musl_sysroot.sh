@@ -14,6 +14,13 @@
 #   lib/libc.a         patched musl 1.2.5 static archive (ZERO raw `syscall`)
 #   lib/librbt_musl.a  combined archive: rbt_musl_bridge + rbt_posix* + rbt_dl*
 #                      + rbt_pal + musl libc.a (ZERO raw `syscall` outside rbt_pal.o)
+#   lib/libc.musl-x86_64.so.1
+#                      -fPIC shared library build (strict W^X, zero DT_TEXTREL,
+#                      ZERO raw `syscall` outside rbt_pal_*)
+#   lib/libc.so        symlink -> libc.musl-x86_64.so.1
+#   lib/ld-musl-x86_64.so.1
+#                      symlink -> libc.musl-x86_64.so.1
+#   smoke_dyn_app.so   dynamic test module with DT_NEEDED libc.musl-x86_64.so.1
 #   lib/crt0.o         freestanding musl ring-3 entry stub (rbt_musl_crt0.c)
 #   smoke_musl.elf     strict-W^X ET_EXEC smoke binary (stdio, regex, dirent,
 #                      mallocng, math, signal, poll)
@@ -116,7 +123,7 @@ vfork:
 	xor %ecx,%ecx
 	xor %r8d,%r8d
 	xor %r9d,%r9d
-	call rbt_musl_syscall
+	call rbt_musl_syscall@PLT
 	add $8,%rsp
 	mov %rax,%rdi
 	.hidden __syscall_ret
@@ -138,7 +145,7 @@ __restore_rt:
 	xor %ecx,%ecx
 	xor %r8d,%r8d
 	xor %r9d,%r9d
-	call rbt_musl_syscall
+	call rbt_musl_syscall@PLT
 	add $16,%rsp
 	ud2
 .size __restore_rt,.-__restore_rt
@@ -172,7 +179,7 @@ __cp_begin:
 	mov %r8,%rcx
 	mov %r9,%r8
 	mov %r10,%r9
-	call rbt_musl_syscall
+	call rbt_musl_syscall@PLT
 	add $8,%rsp
 __cp_end:
 	ret
@@ -186,7 +193,7 @@ cat > "$src/src/thread/x86_64/clone.s" <<'EOF'
 .hidden __clone
 .type   __clone,@function
 __clone:
-	jmp rbt_musl_clone_entry
+	jmp rbt_musl_clone_entry@PLT
 EOF
 
 cat > "$src/src/thread/x86_64/__unmapself.s" <<'EOF'
@@ -202,14 +209,14 @@ __unmapself:
 	xor %ecx,%ecx
 	xor %r8d,%r8d
 	xor %r9d,%r9d
-	call rbt_musl_syscall
+	call rbt_musl_syscall@PLT
 	mov $60,%edi
 	xor %esi,%esi
 	xor %edx,%edx
 	xor %ecx,%ecx
 	xor %r8d,%r8d
 	xor %r9d,%r9d
-	call rbt_musl_syscall
+	call rbt_musl_syscall@PLT
 	add $8,%rsp
 	ud2
 EOF
@@ -228,7 +235,7 @@ __set_thread_area:
 	xor %ecx,%ecx
 	xor %r8d,%r8d
 	xor %r9d,%r9d
-	call rbt_musl_syscall
+	call rbt_musl_syscall@PLT
 	add $8,%rsp
 	ret
 EOF
@@ -485,5 +492,297 @@ if [ "$elf_sc_count" -gt "$pal_sc_count" ]; then
     exit 1
 fi
 
+echo "==> Building shared -fPIC musl 1.2.5 (libc.musl-x86_64.so.1)"
+build_pic="$tmp/musl-build-pic"
+rbt_obj_pic="$tmp/rbt-obj-pic"
+mkdir -p "$build_pic" "$rbt_obj_pic"
+
+(
+    cd "$build_pic"
+    if ! "$src/configure" \
+        CC="${CC:-gcc}" \
+        --target=x86_64-linux-musl \
+        --prefix="$OUT_DIR" \
+        --disable-shared \
+        --enable-static \
+        --disable-gcc-wrapper \
+        CFLAGS="-O2 -fPIC -mno-red-zone -fno-stack-protector -fno-asynchronous-unwind-tables -Wno-array-bounds" \
+        LDFLAGS="" \
+        >"$tmp/musl-pic-configure.log" 2>&1; then
+        echo "error: musl PIC configure failed:" >&2
+        tail -n 40 "$tmp/musl-pic-configure.log" >&2
+        exit 1
+    fi
+    if ! make -j"$JOBS" AR="${AR:-ar}" RANLIB="${RANLIB:-ranlib}" \
+        lib/libc.a \
+        >"$tmp/musl-pic-build.log" 2>&1; then
+        echo "error: musl PIC build failed:" >&2
+        tail -n 60 "$tmp/musl-pic-build.log" >&2
+        exit 1
+    fi
+)
+
+rbt_pic_cflags=(
+    -std=c11
+    -O2
+    -Wall -Wextra -Werror -pedantic
+    -ffreestanding
+    -fno-builtin
+    -fPIC
+    -mno-red-zone
+    -fno-stack-protector
+    -fno-asynchronous-unwind-tables
+    -D_FORTIFY_SOURCE=0
+    -DRBT_PAL_USE_LIBC_ERRNO
+    -isystem "$OUT_DIR/include"
+)
+
+compile_rbt_pic() {
+    local src_file=$1
+    local name=$2
+    gcc "${rbt_pic_cflags[@]}" -c "$src_file" -o "$rbt_obj_pic/$name.o"
+}
+
+compile_rbt_pic "$here/../dotnet-pal/rbt_pal.c" rbt_pal
+compile_rbt_pic "$here/rbt_posix.c" rbt_posix
+compile_rbt_pic "$here/rbt_posix_pal_adapter.c" rbt_posix_pal_adapter
+compile_rbt_pic "$here/rbt_posix_net.c" rbt_posix_net
+compile_rbt_pic "$here/rbt_dl.c" rbt_dl
+compile_rbt_pic "$here/rbt_dl_pal.c" rbt_dl_pal
+compile_rbt_pic "$here/rbt_musl_dl.c" rbt_musl_dl
+compile_rbt_pic "$here/rbt_posix_sig.c" rbt_posix_sig
+compile_rbt_pic "$here/rbt_posix_global.c" rbt_posix_global
+compile_rbt_pic "$here/rbt_musl_bridge.c" rbt_musl_bridge
+
+cp "$build_pic/lib/libc.a" "$tmp/libc_pic.a"
+# Remove musl's static dl* stubs and __tls_get_addr (both .o and .lo names) so rbt_musl_dl.o owns them cleanly.
+ar d "$tmp/libc_pic.a" \
+    dlopen.o dlsym.o __dlsym.o dlclose.o dlerror.o dladdr.o dlinfo.o dl_iterate_phdr.o __tls_get_addr.o \
+    dlopen.lo dlsym.lo __dlsym.lo dlclose.lo dlerror.lo dladdr.lo dlinfo.lo dl_iterate_phdr.lo __tls_get_addr.lo \
+    2>/dev/null || true
+
+so_out="$OUT_DIR/lib/libc.musl-x86_64.so.1"
+echo "==> Linking $so_out"
+gcc -shared -nostdlib \
+    -Wl,-soname,libc.musl-x86_64.so.1 \
+    -Wl,-Bsymbolic \
+    -Wl,-z,now \
+    -Wl,-z,noexecstack \
+    -Wl,-z,max-page-size=4096 \
+    -Wl,-z,common-page-size=4096 \
+    -Wl,--hash-style=both \
+    -Wl,--build-id=none \
+    -Wl,--no-undefined \
+    -o "$so_out" \
+    "$rbt_obj_pic/rbt_pal.o" \
+    "$rbt_obj_pic/rbt_posix.o" \
+    "$rbt_obj_pic/rbt_posix_pal_adapter.o" \
+    "$rbt_obj_pic/rbt_posix_net.o" \
+    "$rbt_obj_pic/rbt_dl.o" \
+    "$rbt_obj_pic/rbt_dl_pal.o" \
+    "$rbt_obj_pic/rbt_musl_dl.o" \
+    "$rbt_obj_pic/rbt_posix_sig.o" \
+    "$rbt_obj_pic/rbt_posix_global.o" \
+    "$rbt_obj_pic/rbt_musl_bridge.o" \
+    -Wl,--whole-archive "$tmp/libc_pic.a" -Wl,--no-whole-archive \
+    -lgcc
+
+ln -sfn libc.musl-x86_64.so.1 "$OUT_DIR/lib/libc.so"
+ln -sfn libc.musl-x86_64.so.1 "$OUT_DIR/lib/ld-musl-x86_64.so.1"
+
+echo "==> Auditing $so_out"
+readelf -hW "$so_out" | grep -E 'Class:|Type:|Machine:'
+readelf -lW "$so_out" | grep -E 'Type|LOAD'
+
+if readelf -lW "$so_out" | grep 'LOAD' | grep -q 'RWE'; then
+    echo "FAIL: libc.musl-x86_64.so.1 contains an RWE PT_LOAD segment!" >&2
+    exit 1
+fi
+echo "PASS: libc.musl-x86_64.so.1 is strict W^X (zero RWE PT_LOAD segments)"
+
+if readelf -dW "$so_out" | grep -qE 'TEXTREL'; then
+    echo "FAIL: libc.musl-x86_64.so.1 contains DT_TEXTREL!" >&2
+    exit 1
+fi
+echo "PASS: libc.musl-x86_64.so.1 has zero DT_TEXTREL"
+
+so_soname=$(readelf -dW "$so_out" | sed -n 's/.*(SONAME).*Library soname: \[\(.*\)\].*/\1/p')
+if [ "$so_soname" != "libc.musl-x86_64.so.1" ]; then
+    echo "FAIL: unexpected SONAME '$so_soname' (expected libc.musl-x86_64.so.1)" >&2
+    exit 1
+fi
+echo "PASS: SONAME is $so_soname"
+
+# Audit raw syscall instructions outside rbt_pal_*.
+so_bad_sc=$(objdump -d "$so_out" | python3 -c '
+import re, sys
+cur = ""
+bad = []
+for line in sys.stdin:
+    m = re.match(r"^[0-9a-f]+ <([^>]+)>:", line)
+    if m:
+        cur = m.group(1)
+        continue
+    if re.search(r"\tsyscall(\s|$)", line):
+        if not cur.startswith("rbt_pal_"):
+            bad.append(f"{cur}: {line.strip()}")
+for b in bad:
+    print(b, file=sys.stderr)
+print(len(bad))
+')
+if [ "$so_bad_sc" -ne 0 ]; then
+    echo "FAIL: libc.musl-x86_64.so.1 has $so_bad_sc raw syscall instructions outside rbt_pal_*" >&2
+    exit 1
+fi
+so_pal_sc=$(objdump -d "$so_out" | grep -cE $'\tsyscall([[:space:]]|$)' || true)
+echo "PASS: libc.musl-x86_64.so.1 has zero raw syscall instructions outside rbt_pal_* ($so_pal_sc in rbt_pal_*)"
+
+# Verify key exports exist in .dynsym (defined, non-UND).
+python3 - "$so_out" <<'PY'
+import subprocess, sys
+so_path = sys.argv[1]
+out = subprocess.check_output(["readelf", "--dyn-syms", "-W", so_path], text=True)
+defined = set()
+for line in out.splitlines():
+    parts = line.split()
+    if len(parts) >= 8 and parts[0].endswith(":") and parts[6] != "UND":
+        defined.add(parts[7])
+required = [
+    "printf",
+    "malloc",
+    "pthread_create",
+    "dlopen",
+    "rbt_musl_syscall",
+    "rbt_pal_exit",
+    "rbt_pal_surface_map",
+    "__tls_get_addr",
+]
+missing = [sym for sym in required if sym not in defined]
+if missing:
+    print("FAIL: missing .dynsym exports:", missing, file=sys.stderr)
+    sys.exit(1)
+print(f"PASS: .dynsym contains all required exports ({len(defined)} defined dynamic symbols)")
+PY
+
+# Verify PT_LOAD spans fit inside rbt_dl's 16 MiB slot (15 MiB RO+RX, 1 MiB RW).
+python3 - "$so_out" <<'PY'
+import subprocess, sys
+so_path = sys.argv[1]
+out = subprocess.check_output(["readelf", "-lW", so_path], text=True)
+segs = []
+for line in out.splitlines():
+    parts = line.split()
+    if not parts or parts[0] != "LOAD":
+        continue
+    vaddr = int(parts[2], 16)
+    memsz = int(parts[5], 16)
+    # readelf -lW can print flags as "R", "R E", "RW", "RWE" before align
+    align_idx = len(parts) - 1
+    flags = "".join(parts[6:align_idx])
+    if memsz == 0:
+        continue
+    is_rw = "W" in flags
+    if is_rw and "E" in flags:
+        print("FAIL: RWE segment", line, file=sys.stderr)
+        sys.exit(1)
+    vstart = vaddr & ~0xfff
+    vend = (vaddr + memsz + 0xfff) & ~0xfff
+    segs.append((vstart, vend, is_rw, flags))
+ro_rx = [s for s in segs if not s[2]]
+rw = [s for s in segs if s[2]]
+ro_rx_min = min(s[0] for s in ro_rx)
+ro_rx_max = max(s[1] for s in ro_rx)
+rw_min = min(s[0] for s in rw)
+rw_max = max(s[1] for s in rw)
+ro_rx_span = rw_min - ro_rx_min
+rw_span = rw_max - rw_min
+RX_LIMIT = 0x00F00000  # 15 MiB
+RW_LIMIT = 0x00100000  # 1 MiB
+print(f"INFO: PT_LOAD count={len(segs)} RO+RX span={ro_rx_span:#x} (limit {RX_LIMIT:#x}), RW span={rw_span:#x} (limit {RW_LIMIT:#x})")
+if ro_rx_max > rw_min:
+    print("FAIL: RO+RX overlaps RW", file=sys.stderr)
+    sys.exit(1)
+if ro_rx_span > RX_LIMIT:
+    print(f"FAIL: RO+RX span {ro_rx_span:#x} exceeds 15 MiB slot limit!", file=sys.stderr)
+    sys.exit(1)
+if rw_span > RW_LIMIT:
+    print(f"FAIL: RW span {rw_span:#x} exceeds 1 MiB slot limit!", file=sys.stderr)
+    sys.exit(1)
+print("PASS: libc.musl-x86_64.so.1 fits inside rbt_dl 16 MiB slot (15 MiB RO+RX, 1 MiB RW)")
+PY
+
+echo "==> Building dynamic smoke module smoke_dyn_app.so (DT_NEEDED libc.musl-x86_64.so.1)"
+cat > "$tmp/smoke_dyn_app.c" <<'EOF'
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int rbt_pal_surface_map(unsigned long long surface_cap, void *out_info);
+
+/* Exported GOT/data pointers resolved strictly from libc.musl-x86_64.so.1 .dynsym. */
+void *const smoke_dyn_printf_ref = (void *)(uintptr_t)printf;
+void *const smoke_dyn_malloc_ref = (void *)(uintptr_t)malloc;
+void *const smoke_dyn_dlopen_ref = (void *)(uintptr_t)dlopen;
+void *const smoke_dyn_surface_map_ref = (void *)(uintptr_t)rbt_pal_surface_map;
+
+int smoke_dyn_entry(char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return -1;
+    }
+    char *buf = (char *)malloc(64U);
+    if (buf == NULL) {
+        return -2;
+    }
+    int n = snprintf(buf, 64U, "dyn-libc-ok:%zu", strlen("rbt-os"));
+    if (n > 0) {
+        size_t copy = ((size_t)n < cap - 1U) ? (size_t)n : (cap - 1U);
+        memcpy(out, buf, copy);
+        out[copy] = '\0';
+    }
+    free(buf);
+    return n;
+}
+EOF
+
+dyn_app_out="$OUT_DIR/smoke_dyn_app.so"
+gcc "${rbt_pic_cflags[@]}" -c "$tmp/smoke_dyn_app.c" -o "$tmp/smoke_dyn_app.o"
+gcc -shared -nostdlib \
+    -L"$OUT_DIR/lib" \
+    -Wl,-soname,smoke_dyn_app.so \
+    -Wl,-z,now \
+    -Wl,-z,noexecstack \
+    -Wl,-z,max-page-size=4096 \
+    -Wl,-z,common-page-size=4096 \
+    -Wl,--hash-style=both \
+    -Wl,--build-id=none \
+    -Wl,--no-undefined \
+    -o "$dyn_app_out" \
+    "$tmp/smoke_dyn_app.o" \
+    -lc
+
+if readelf -lW "$dyn_app_out" | grep 'LOAD' | grep -q 'RWE'; then
+    echo "FAIL: smoke_dyn_app.so contains an RWE PT_LOAD segment!" >&2
+    exit 1
+fi
+if readelf -dW "$dyn_app_out" | grep -qE 'TEXTREL'; then
+    echo "FAIL: smoke_dyn_app.so contains DT_TEXTREL!" >&2
+    exit 1
+fi
+if ! readelf -dW "$dyn_app_out" | grep -q 'Shared library: \[libc.musl-x86_64.so.1\]'; then
+    echo "FAIL: smoke_dyn_app.so missing DT_NEEDED libc.musl-x86_64.so.1!" >&2
+    exit 1
+fi
+dyn_sc=$(objdump -d "$dyn_app_out" | grep -cE $'\tsyscall([[:space:]]|$)' || true)
+if [ "$dyn_sc" -ne 0 ]; then
+    echo "FAIL: smoke_dyn_app.so contains $dyn_sc raw syscall instructions!" >&2
+    exit 1
+fi
+echo "PASS: smoke_dyn_app.so is strict W^X, zero DT_TEXTREL, DT_NEEDED libc.musl-x86_64.so.1, zero raw syscalls"
+
 echo "==> Done! musl sysroot staged at $OUT_DIR"
-ls -lh "$OUT_DIR/lib/libc.a" "$OUT_DIR/lib/librbt_musl.a" "$OUT_DIR/lib/crt0.o" "$OUT_DIR/smoke_musl.elf"
+ls -lh "$OUT_DIR/lib/libc.a" "$OUT_DIR/lib/librbt_musl.a" "$OUT_DIR/lib/crt0.o" \
+    "$OUT_DIR/lib/libc.musl-x86_64.so.1" "$OUT_DIR/lib/libc.so" "$OUT_DIR/lib/ld-musl-x86_64.so.1" \
+    "$OUT_DIR/smoke_dyn_app.so" "$OUT_DIR/smoke_musl.elf"

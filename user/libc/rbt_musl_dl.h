@@ -67,6 +67,14 @@ int rbt_musl_dl_bind(rbt_posix_ctx_t *posix,
 /* Unbind and reset loader state (intended for tests and teardown). */
 void rbt_musl_dl_reset(void);
 
+/* Opt in or out of loading a real shared libc.musl-x86_64.so.1 image via
+ * rbt_dl instead of treating it as a built-in host-symbol SONAME.
+ * Defaults to false on every rbt_musl_dl_bind() so existing static binaries
+ * and host-symbol fallback behavior remain unchanged.
+ */
+void rbt_musl_dl_set_shared_libc(bool enabled);
+bool rbt_musl_dl_using_shared_libc(void);
+
 /* Return the active rbt_dl_ctx_t when bound, or NULL otherwise. */
 rbt_dl_ctx_t *rbt_musl_dl_ctx(void);
 

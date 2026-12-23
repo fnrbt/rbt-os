@@ -24,14 +24,16 @@
 #define MDL_PHDR_SIZE    56U
 
 #define MDL_TLS_MAX_THREADS  64U
-#define MDL_TLS_BLOCK_BYTES  1024U
+#define MDL_TLS_BLOCK_BYTES  128U
 #define MDL_TLS_ALIGN_MAX    64U
 
 typedef struct mdl_pending_slot {
     rbt_so_slot_plan_t plan;
+    uint64_t           file_handle;
     uint32_t           dual_next;
     uint32_t           rw_next;
     bool               active;
+    bool               any_alloc;
     bool               any_sealed;
 } mdl_pending_slot_t;
 
@@ -60,6 +62,7 @@ static rbt_dl_ops_t         g_wrap_ops;
 static int                  g_dl_bound;
 static bool                 g_dl_custom_dir;
 static bool                 g_dl_use_so_arena;
+static bool                 g_dl_shared_libc;
 static bool                 g_dl_has_err;
 static char                 g_dl_err[RBT_DL_ERR_MAX];
 
@@ -206,6 +209,16 @@ bool rbt_musl_is_builtin_soname(const char *soname) {
            mdl_streq(soname, "libgcc_s.so.1");
 }
 
+static bool mdl_is_builtin_active(const char *soname) {
+    if (soname == NULL || soname[0] == '\0') {
+        return false;
+    }
+    if (g_dl_shared_libc && mdl_streq(soname, "libc.musl-x86_64.so.1")) {
+        return false;
+    }
+    return rbt_musl_is_builtin_soname(soname);
+}
+
 /* --- Contiguous RO+RX+RW slot reservation for 2..8 PT_LOAD .so images --- */
 
 static mdl_pending_slot_t *mdl_cur_slot(void) {
@@ -222,7 +235,7 @@ static void mdl_pop_slot(bool release_if_unsealed) {
     }
     g_slot_depth--;
     mdl_pending_slot_t *ps = &g_slot_stack[g_slot_depth];
-    if (ps->active && release_if_unsealed && !ps->any_sealed &&
+    if (ps->active && release_if_unsealed && !ps->any_alloc && !ps->any_sealed &&
         ps->plan.slot >= 0 && (uint32_t)ps->plan.slot < RBT_SO_SLOT_COUNT) {
         g_so_slot_used[ps->plan.slot] = 0U;
     }
@@ -469,6 +482,7 @@ static void mdl_try_reserve_so_slot(uint64_t file_size, uint64_t handle) {
             mdl_pending_slot_t *ps = &g_slot_stack[g_slot_depth++];
             mdl_zero(ps, sizeof(*ps));
             ps->plan = plan;
+            ps->file_handle = handle;
             ps->active = true;
             g_so_slot_used[s] = 1U;
             return;
@@ -481,7 +495,7 @@ static void mdl_try_reserve_so_slot(uint64_t file_size, uint64_t handle) {
 
 static bool mdl_op_is_builtin_soname(void *ctx, const char *soname) {
     (void)ctx;
-    return rbt_musl_is_builtin_soname(soname);
+    return mdl_is_builtin_active(soname);
 }
 
 static int mdl_op_open_lib(void *ctx, const char *soname,
@@ -513,6 +527,10 @@ static int mdl_op_read_lib(void *ctx, uint64_t handle, uint64_t offset,
 
 static int mdl_op_close_lib(void *ctx, uint64_t handle) {
     (void)ctx;
+    mdl_pending_slot_t *ps = mdl_cur_slot();
+    if (ps != NULL && ps->file_handle == handle) {
+        mdl_pop_slot(!ps->any_alloc && !ps->any_sealed);
+    }
     return g_base_ops.close_lib(g_base_ops.ctx, handle);
 }
 
@@ -526,6 +544,7 @@ static int mdl_op_alloc_dual_code(void *ctx, uint64_t page_count,
         uint64_t rx_va = 0ULL;
         int64_t rid = rbt_pal_alloc_dual_code(hint, (size_t)page_count, &rx_va);
         if (rid >= 0 && rx_va == hint) {
+            ps->any_alloc = true;
             *out_region_id = (uint64_t)rid;
             *out_rx_va = rx_va;
             return RBT_DL_OK;
@@ -562,6 +581,7 @@ static int mdl_op_alloc_data(void *ctx, uint64_t page_count, uint64_t *out_va) {
         uint64_t hint = ps->plan.rw_hints[ps->rw_next++];
         void *ptr = rbt_pal_alloc_pages(hint, (size_t)page_count, RBT_PROT_READWRITE);
         if (ptr != NULL && (uint64_t)(uintptr_t)ptr == hint) {
+            ps->any_alloc = true;
             *out_va = (uint64_t)(uintptr_t)ptr;
             return RBT_DL_OK;
         }
@@ -652,8 +672,17 @@ int rbt_musl_dl_bind(rbt_posix_ctx_t *posix,
     mdl_clear_all_pending_slots(true);
     mdl_zero(g_tls_threads, sizeof(g_tls_threads));
     mdl_clear_err();
+    g_dl_shared_libc = false;
     g_dl_bound = 1;
     return RBT_DL_OK;
+}
+
+void rbt_musl_dl_set_shared_libc(bool enabled) {
+    g_dl_shared_libc = enabled;
+}
+
+bool rbt_musl_dl_using_shared_libc(void) {
+    return g_dl_shared_libc;
 }
 
 void rbt_musl_dl_reset(void) {
@@ -671,6 +700,7 @@ void rbt_musl_dl_reset(void) {
     mdl_clear_err();
     g_dl_custom_dir = false;
     g_dl_use_so_arena = false;
+    g_dl_shared_libc = false;
     g_dl_bound = 0;
 }
 
@@ -712,7 +742,7 @@ void *rbt_musl_dlopen(const char *filename, int flags) {
     }
     mdl_clear_err();
 
-    if (filename == NULL || rbt_musl_is_builtin_soname(filename)) {
+    if (filename == NULL || mdl_is_builtin_active(filename)) {
         return &g_musl_dl_self_handle;
     }
     if (filename[0] == '\0') {
@@ -787,6 +817,19 @@ void *rbt_musl_dlsym(void *handle, const char *symbol) {
 
     if (handle == NULL || handle == &g_musl_dl_self_handle) {
         void *addr = mdl_lookup_host_symbol(symbol);
+        if (addr == NULL && g_dl_shared_libc) {
+            for (uint32_t i = 0U; i < RBT_DL_MAX_MODS; i++) {
+                rbt_dl_mod_t *m = &g_dl_ctx.mods[i];
+                if (m->state == RBT_DL_MOD_LOADED &&
+                    (mdl_streq(m->soname, "libc.musl-x86_64.so.1") ||
+                     mdl_streq(m->name, "libc.musl-x86_64.so.1"))) {
+                    addr = rbt_dl_sym(&g_dl_ctx, m, symbol);
+                    if (addr != NULL) {
+                        break;
+                    }
+                }
+            }
+        }
         if (addr == NULL) {
             mdl_set_err("dlsym: host symbol not found");
         }
