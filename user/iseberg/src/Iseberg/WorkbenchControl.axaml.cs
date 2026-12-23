@@ -90,7 +90,7 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
         managesWindow = desktop;
         this.persistBeforeInitialization = persistBeforeInitialization;
         DesktopTheme.Start();
-        releaseUpdateChecker = updateChecker ?? new ReleaseUpdateChecker(updateClient);
+        releaseUpdateChecker = updateChecker;
         settingsFilePath = options.SettingsPath;
         workbenchStore = new(settingsFilePath is null ? null : settingsFilePath + ".workbench.json");
         recovery = new(recoveryDirectory ?? (settingsFilePath is null ? null : settingsFilePath + ".recovery"));
@@ -243,6 +243,7 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
         try
         {
             if (hostingOptions.EnablePersistence) settings = await UserSettings.LoadAsync(settingsFilePath);
+            if (Directory.Exists("/pkg")) settings.PromptToSaveBeforeRun = false;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {

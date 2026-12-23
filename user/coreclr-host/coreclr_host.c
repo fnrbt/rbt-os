@@ -96,7 +96,100 @@ static int is_host_builtin_lib(const char *path) {
     return strcmp(base, "rbt_avalonia_shim") == 0 ||
            strcmp(base, "rbt_avalonia_shim.so") == 0 ||
            strcmp(base, "librbt_avalonia_shim") == 0 ||
-           strcmp(base, "librbt_avalonia_shim.so") == 0;
+           strcmp(base, "librbt_avalonia_shim.so") == 0 ||
+           strcmp(base, "libpsl-native") == 0 ||
+           strcmp(base, "libpsl-native.so") == 0 ||
+           strcmp(base, "psl-native") == 0 ||
+           strcmp(base, "psl-native.so") == 0;
+}
+
+/* Minimal freestanding libpsl-native compatibility shim for in-process
+ * PowerShell 7.6.6 on rbt-os (zero fork/execve, zero libstdc++.so.6). */
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+void Native_OpenLog(const char *ident, int option, int facility) {
+    (void)ident; (void)option; (void)facility;
+}
+void Native_SysLog(int priority, const char *message) {
+    (void)priority; (void)message;
+}
+void Native_CloseLog(void) {}
+int32_t GetCurrentProcessId(void) { return (int32_t)getpid(); }
+int32_t GetCurrentThreadId(void) { return (int32_t)getpid(); }
+int32_t GetPPid(int32_t pid) { (void)pid; return (int32_t)getppid(); }
+int32_t GetComputerName(char *buf, size_t len) {
+    const char *name = "rbt-os";
+    size_t n = 6U;
+    if (buf == NULL || len <= n) { errno = EINVAL; return -1; }
+    memcpy(buf, name, n + 1U);
+    return 0;
+}
+const char *GetPwUid(uint32_t uid) { return uid == 0U ? "root" : "rbt"; }
+const char *GetGrGid(uint32_t gid) { return gid == 0U ? "root" : "rbt"; }
+const char *GetUserFromPid(int32_t pid) { (void)pid; return "rbt"; }
+int32_t IsDirectory(const char *path) {
+    struct stat st;
+    if (path == NULL || stat(path, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+int32_t IsFile(const char *path) {
+    struct stat st;
+    if (path == NULL || stat(path, &st) != 0) return 0;
+    return S_ISREG(st.st_mode) ? 1 : 0;
+}
+int32_t IsSymLink(const char *path) {
+    struct stat st;
+    if (path == NULL || lstat(path, &st) != 0) return 0;
+    return S_ISLNK(st.st_mode) ? 1 : 0;
+}
+int32_t IsExecutable(const char *path) {
+    struct stat st;
+    if (path == NULL || stat(path, &st) != 0) return 0;
+    return (st.st_mode & 0111U) != 0U ? 1 : 0;
+}
+int32_t IsSameFileSystemItem(const char *p1, const char *p2) {
+    struct stat s1, s2;
+    if (p1 == NULL || p2 == NULL) return 0;
+    if (stat(p1, &s1) != 0 || stat(p2, &s2) != 0) return 0;
+    return (s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino) ? 1 : 0;
+}
+int32_t GetLinkCount(const char *path, uint32_t *count) {
+    struct stat st;
+    if (path == NULL || count == NULL || lstat(path, &st) != 0) return -1;
+    *count = (uint32_t)st.st_nlink;
+    return 0;
+}
+const char *GetFileOwner(const char *path) { (void)path; return "rbt"; }
+int32_t GetErrorCategory(int32_t err) { (void)err; return 0; }
+char *FollowSymLink(const char *path) { (void)path; errno = EINVAL; return NULL; }
+int32_t CreateHardLink(const char *oldpath, const char *newpath) {
+    (void)oldpath; (void)newpath; errno = ENOSYS; return -1;
+}
+int32_t CreateSymLink(const char *target, const char *linkpath) {
+    (void)target; (void)linkpath; errno = ENOSYS; return -1;
+}
+int32_t ForkAndExecProcess(const char *path, char *const argv[], char *const envp[],
+                           const char *cwd, int32_t *stdin_fd, int32_t *stdout_fd,
+                           int32_t *stderr_fd, int32_t *child_pid) {
+    (void)path; (void)argv; (void)envp; (void)cwd;
+    (void)stdin_fd; (void)stdout_fd; (void)stderr_fd; (void)child_pid;
+    errno = ENOSYS; return -1;
+}
+int32_t KillProcess(int32_t pid, int32_t sig) {
+    (void)pid; (void)sig; errno = ENOSYS; return -1;
+}
+int32_t WaitPid(int32_t pid, int32_t options, int32_t *status) {
+    (void)pid; (void)options; (void)status; errno = ENOSYS; return -1;
+}
+int32_t SetDate(void *tm_ptr) { (void)tm_ptr; errno = ENOSYS; return -1; }
+int32_t GetInodeData(const char *path, uint64_t *dev, uint64_t *ino) {
+    struct stat st;
+    if (path == NULL || lstat(path, &st) != 0) return -1;
+    if (dev != NULL) *dev = (uint64_t)st.st_dev;
+    if (ino != NULL) *ino = (uint64_t)st.st_ino;
+    return 0;
 }
 
 extern void *rbt_musl_dlopen(const char *filename, int flags);
@@ -107,7 +200,18 @@ void *dlopen(const char *filename, int flags) {
     if (is_host_builtin_lib(filename)) {
         return rbt_musl_dlopen(NULL, flags);
     }
-    return rbt_musl_dlopen(filename, flags);
+    void *h = rbt_musl_dlopen(filename, flags);
+    if (h == NULL && filename != NULL) {
+        size_t len = strlen(filename);
+        if (len > 0U && len + 4U < CORECLR_PATH_BUF_CAP &&
+            (len < 3U || strcmp(filename + len - 3U, ".so") != 0)) {
+            char with_so[CORECLR_PATH_BUF_CAP];
+            memcpy(with_so, filename, len);
+            memcpy(with_so + len, ".so", 4U);
+            h = rbt_musl_dlopen(with_so, flags);
+        }
+    }
+    return h;
 }
 
 static void *open_coreclr_so(void) {
@@ -195,10 +299,15 @@ int main(int argc, char **argv) {
     };
     const int prop_count = (int)(sizeof(prop_keys) / sizeof(prop_keys[0]));
 
-    /* Also export DOTNET_* knobs in process environment for CLRConfig lookups. */
+    /* Also export DOTNET_* knobs and writable XDG/HOME defaults. */
     (void)setenv("DOTNET_EnableWriteXorExecute", "1", 1);
     (void)setenv("DOTNET_EnableDiagnostics", "0", 1);
     (void)setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1);
+    (void)setenv("HOME", "/tmp", 0);
+    (void)setenv("TMPDIR", "/tmp", 0);
+    (void)setenv("XDG_CONFIG_HOME", "/tmp/.config", 0);
+    (void)setenv("XDG_DATA_HOME", "/tmp/.local/share", 0);
+    (void)setenv("XDG_CACHE_HOME", "/tmp/.cache", 0);
 
     void *host_handle = NULL;
     unsigned int domain_id = 0U;

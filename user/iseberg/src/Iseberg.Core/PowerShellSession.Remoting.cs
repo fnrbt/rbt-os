@@ -14,9 +14,9 @@ public sealed partial class PowerShellSession
     private readonly Dictionary<Guid, Dictionary<int, BreakpointSpec>> runspaceBreakpointSpecs = [];
     public event Action? RunspaceChanged;
     public bool IsRunspacePushed => pushedRunspace is not null;
-    public bool IsRemote => runspace.ConnectionInfo is not null;
-    public Guid RunspaceId => runspace.InstanceId;
-    public string? RemoteComputerName => runspace.ConnectionInfo?.ComputerName;
+    public bool IsRemote => (pushedRunspace ?? localRunspace)?.ConnectionInfo is not null;
+    public Guid RunspaceId => (pushedRunspace ?? localRunspace)?.InstanceId ?? Guid.Empty;
+    public string? RemoteComputerName => (pushedRunspace ?? localRunspace)?.ConnectionInfo?.ComputerName;
     public string DebugPrompt => IsRemote ? $"[{RemoteComputerName}]: [DBG]: PS> " : "[DBG]: PS> ";
 
     public async Task ConnectAsync(RunspaceConnectionInfo connection, CancellationToken cancellationToken = default)

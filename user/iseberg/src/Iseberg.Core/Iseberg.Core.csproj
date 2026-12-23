@@ -11,4 +11,7 @@
       <ExcludeAssets Condition="'$(IsebergCompact)' == 'true'">runtime;contentFiles</ExcludeAssets>
     </PackageReference>
   </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\powershell\RbtOs.PowerShell\RbtOs.PowerShell.csproj" />
+  </ItemGroup>
 </Project>

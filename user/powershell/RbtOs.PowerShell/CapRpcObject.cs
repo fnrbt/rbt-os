@@ -14,6 +14,7 @@ public sealed class CapRpcObject : IDynamicMetaObjectProvider
     private readonly ulong _handle;
     private readonly string _interfaceName;
     private readonly Dictionary<string, CapRpcSignature> _shapeCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CapRpcObject> _childCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lock = new();
 
     public CapRpcObject(ICapRpcClient client, ulong handle)
@@ -34,8 +35,31 @@ public sealed class CapRpcObject : IDynamicMetaObjectProvider
 
     public IReadOnlyList<string> GetMemberNames()
     {
+        var names = new List<string>();
         lock (_lock)
-            return _shapeCache.Keys.ToArray();
+        {
+            names.AddRange(_shapeCache.Keys);
+        }
+
+        if (string.Equals(_interfaceName, "Environment/1", StringComparison.OrdinalIgnoreCase))
+        {
+            var svcSig = ResolveMember("service");
+            if (svcSig.HasValue)
+            {
+                for (var i = 0; i < 64; i++)
+                {
+                    var reply = _client.Invoke(_handle, svcSig.Value.Id, CapRpcValue.Word(i));
+                    if (reply.Kind == CapRpcKind.Text && !string.IsNullOrEmpty(reply.TextValue))
+                    {
+                        if (!names.Contains(reply.TextValue, StringComparer.OrdinalIgnoreCase))
+                            names.Add(reply.TextValue);
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        return names.ToArray();
     }
 
     /// <summary>
@@ -81,7 +105,31 @@ public sealed class CapRpcObject : IDynamicMetaObjectProvider
 
         var sig = ResolveMember(name);
         if (!sig.HasValue)
+        {
+            // Environment/1 services resolve directly as properties ($cap.linux, $cap.fonts, ...).
+            if (string.Equals(_interfaceName, "Environment/1", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (_lock)
+                {
+                    if (_childCache.TryGetValue(name, out var cachedChild))
+                        return cachedChild;
+                }
+
+                var resolveSig = ResolveMember("resolve");
+                if (resolveSig.HasValue)
+                {
+                    var resolved = _client.Invoke(_handle, resolveSig.Value.Id, CapRpcValue.Text(name));
+                    if (resolved.Kind == CapRpcKind.Object)
+                    {
+                        var child = new CapRpcObject(_client, resolved.HandleValue);
+                        lock (_lock)
+                            _childCache[name] = child;
+                        return child;
+                    }
+                }
+            }
             throw new MissingMemberException(_interfaceName, name);
+        }
 
         // Zero-input CapRpc methods behave cleanly as readable PowerShell properties.
         if (sig.Value.Input == CapRpcKind.Empty)

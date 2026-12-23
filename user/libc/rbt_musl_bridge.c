@@ -1014,7 +1014,8 @@ enum {
     RBT_PROC_SYS_CPU_RANGE,
     RBT_PROC_URANDOM,
     RBT_PROC_ETC_PASSWD,
-    RBT_PROC_ETC_GROUP
+    RBT_PROC_ETC_GROUP,
+    RBT_PROC_MOUNTS
 };
 
 static bool match_proc_pid_prefix(const char *path, const char **out_rest) {
@@ -1068,6 +1069,10 @@ static int classify_proc_path(const char *path) {
     }
     if (strcmp(path, "/proc/meminfo") == 0) {
         return RBT_PROC_MEMINFO;
+    }
+    if (strcmp(path, "/proc/mounts") == 0 ||
+        strcmp(path, "/proc/self/mounts") == 0) {
+        return RBT_PROC_MOUNTS;
     }
     const char *rest = NULL;
     if (!match_proc_pid_prefix(path, &rest)) {
@@ -1188,6 +1193,11 @@ static size_t format_proc_content(int kind, char *dst, size_t cap) {
         sb_puts(&sb, "postgres:x:");
         sb_putu(&sb, g_state.gid);
         sb_puts(&sb, ":postgres\n");
+        break;
+    case RBT_PROC_MOUNTS:
+        sb_puts(&sb, "tmpfs / tmpfs rw,relatime 0 0\n");
+        sb_puts(&sb, "tmpfs /tmp tmpfs rw,relatime 0 0\n");
+        sb_puts(&sb, "rpk /pkg rpk ro,relatime 0 0\n");
         break;
     default:
         break;
@@ -2098,7 +2108,55 @@ static long sys_mprotect_impl(const rbt_pal_backend_t *pal, void *addr,
         return 0L;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
-    return (long)bridge_protect_pages(pal, addr, pages, rbt_prot);
+    int rc = bridge_protect_pages(pal, addr, pages, rbt_prot);
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (rc == -EACCES && rbt_prot == RBT_PROT_EXECREAD &&
+        g_state.mem_ops == NULL && pal == rbt_pal_default_backend() &&
+        pages > 0U && pages <= 1024U) {
+        /* LazyRwNx denies direct protect(ExecRead); carve the range into a
+         * strict-W^X DualCodeWx region and seal it one-way to immutable RX. */
+        int err = 0;
+        void *tmp = pal_alloc_pages_safe(pal, 0ULL, pages, RBT_PROT_READWRITE, &err);
+        if (tmp != NULL) {
+            size_t nbytes = pages * RBT_LX_PAGE_SIZE;
+            (void)memcpy(tmp, addr, nbytes);
+            uint64_t rx_va = 0ULL;
+            uint64_t saved = rbt_musl_save_fs8();
+            int64_t rid = rbt_pal_alloc_dual_code((uint64_t)(uintptr_t)addr, pages, &rx_va);
+            rbt_musl_restore_fs8(saved);
+            if (rid >= 0 && rx_va == (uint64_t)(uintptr_t)addr) {
+                int ok = 1;
+                size_t done = 0U;
+                while (done < nbytes && ok) {
+                    size_t chunk = nbytes - done;
+                    if (chunk > 32768U) {
+                        chunk = 32768U;
+                    }
+                    saved = rbt_musl_save_fs8();
+                    int wrc = rbt_pal_write_dual_code(
+                        rid, (uint64_t)done, (const uint8_t *)tmp + done, chunk);
+                    rbt_musl_restore_fs8(saved);
+                    if (wrc < 0) {
+                        ok = 0;
+                        break;
+                    }
+                    done += chunk;
+                }
+                if (ok) {
+                    saved = rbt_musl_save_fs8();
+                    int src = rbt_pal_seal_code_rx(rid);
+                    rbt_musl_restore_fs8(saved);
+                    if (src == 0) {
+                        (void)pal_free_pages_ring3(tmp, pages);
+                        return 0L;
+                    }
+                }
+            }
+            (void)pal_free_pages_ring3(tmp, pages);
+        }
+    }
+#endif
+    return (long)rc;
 }
 
 static long sys_rt_sigaction_impl(rbt_posix_sig_ctx_t *sig_ctx, int signo,

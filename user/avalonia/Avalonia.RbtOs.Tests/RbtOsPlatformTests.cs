@@ -91,6 +91,15 @@ public sealed class RbtOsPlatformTests
         Assert.Equal("!", Assert.IsType<RawTextInputEventArgs>(shift1[1]).Text);
         _ = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_LEFTSHIFT, 0), 0), mouse, keyboard);
 
+        // Host-supplied USB HID modifier bitmask (os/gpu_comp.fs: 0x11=Ctrl, 0x22=Shift)
+        var hostShiftG = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_G, 1), 0x02), mouse, keyboard);
+        Assert.Equal("G", Assert.IsType<RawTextInputEventArgs>(hostShiftG[1]).Text);
+        Assert.True((Assert.IsType<RawKeyEventArgs>(hostShiftG[0]).Modifiers & RawInputModifiers.Shift) != 0);
+        Assert.True((Assert.IsType<RawKeyEventArgs>(hostShiftG[0]).Modifiers & RawInputModifiers.Control) == 0);
+
+        var hostRShift4 = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_4, 1), 0x20), mouse, keyboard);
+        Assert.Equal("$", Assert.IsType<RawTextInputEventArgs>(hostRShift4[1]).Text);
+
         // Host-supplied Ctrl mod suppresses text input
         var ctrlC = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_C, 1), RbtOsSurfaceAbi.ModCtrl), mouse, keyboard);
         Assert.Single(ctrlC);

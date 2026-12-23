@@ -1849,6 +1849,76 @@ let private invokeLinuxRun (rpcOpt: CapRpc.Value option) (prevModel: Model) (nex
                 putS "[LINUX-MGR] LinuxRun/1 "; putS methodName; putS " unexpected reply\n"
                 methodName + " failed", false
 
+let private splitCharPure (s: string) (sep: char) : string[] =
+    let parts = ResizeArray<string>()
+    let mutable start = 0
+    for i = 0 to s.Length - 1 do
+        if s.[i] = sep then
+            parts.Add(s.Substring(start, i - start))
+            start <- i + 1
+    parts.Add(s.Substring(start, s.Length - start))
+    parts.ToArray()
+
+let private parseHexColorPure (hexRgb: string) : MarkingColor =
+    match hexRgb with
+    | "7B4EA3" | "7b4ea3" | "805AD5" | "805ad5" -> Purple
+    | "2E8B57" | "2e8b57" -> Green
+    | "2B6CB0" | "2b6cb0" -> Blue
+    | "C89D1A" | "c89d1a" -> Amber
+    | "C0392B" | "c0392b" -> Red
+    | "D35400" | "d35400" -> Orange
+    | _ -> Purple
+
+let private mergeLiveCompartments (model: Model) (raw: string) : Model =
+    let items = ResizeArray<Compartment>()
+    let mutable nextId = model.NextCompId
+    for i = 0 to model.Compartments.Length - 1 do
+        let c = model.Compartments.[i]
+        items.Add c
+        if c.Id >= nextId then nextId <- c.Id + 1
+    let mutable added = false
+    let mutable lastAddedId = model.SelectedCompId
+    let lines = splitCharPure raw '\n'
+    for li = 0 to lines.Length - 1 do
+        let line = lines.[li]
+        if line.Length > 0 then
+            let cols = splitCharPure line '\t'
+            if cols.Length >= 6 then
+                let id = cols.[0]
+                let name = cols.[1]
+                let modeStr = cols.[2]
+                let stateStr = cols.[3]
+                let hexRgb = cols.[5]
+                let mutable exists = false
+                for ei = 0 to items.Count - 1 do
+                    if items.[ei].Label = name || items.[ei].Label = id then
+                        exists <- true
+                if not exists then
+                    let compId = nextId
+                    nextId <- nextId + 1
+                    items.Add
+                        { Id = compId
+                          Label = name
+                          Mode = if modeStr = "persistent" then Persistent else Ephemeral
+                          Running = (stateStr = "running")
+                          Color = parseHexColorPure hexRgb
+                          ForceSsd = true
+                          ShareNix = true
+                          Toolchains = defaultToolchains true false
+                          Net = NetAllowlist
+                          Audio = false
+                          Clipboard = false
+                          VfsGrants = [||] }
+                    added <- true
+                    lastAddedId <- compId
+    if added then
+        { model with
+            Compartments = items.ToArray()
+            NextCompId = nextId
+            SelectedCompId = lastAddedId }
+    else
+        model
+
 let private run (gpuPort: GpuPort, winW: int, winH: int, dispatch: UiAction -> unit, rpcChannelOpt: CapRpc.Channel option, fontsBuf: FrozenBuf) =
     bufCapStrict ()
     let safeW = max 320 winW
@@ -1865,9 +1935,9 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, dispatch: UiAction -> u
         match rpcOpt with
         | Some rpc ->
             match CapRpc.byName rpc "list" CapRpc.Empty with
-            | CapRpc.Text _ ->
+            | CapRpc.Text raw ->
                 putS "[LINUX-MGR] LinuxRun/1 connected\n"
-                model <- { model with StatusText = "LinuxRun/1 ready"; StatusOk = true }
+                model <- { mergeLiveCompartments model raw with StatusText = "LinuxRun/1 ready"; StatusOk = true }
             | CapRpc.Error code ->
                 putS "[LINUX-MGR] WARN LinuxRun/1 list err="; putd code; nl ()
                 model <- { model with StatusText = "LinuxRun/1 err=" + string code; StatusOk = false }

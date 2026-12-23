@@ -8,8 +8,9 @@ namespace Iseberg;
 
 public sealed partial class WorkbenchControl
 {
-    private static readonly HttpClient updateClient = new() { Timeout = TimeSpan.FromSeconds(10) };
-    private readonly ReleaseUpdateChecker releaseUpdateChecker;
+    private static ReleaseUpdateChecker CreateDefaultUpdateChecker() =>
+        new(new HttpClient { Timeout = TimeSpan.FromSeconds(10) });
+    private ReleaseUpdateChecker? releaseUpdateChecker;
     private bool checkingForUpdates;
     private string? updateNotice;
     public static string ApplicationVersion => typeof(WorkbenchControl).Assembly
@@ -27,6 +28,7 @@ public sealed partial class WorkbenchControl
         {
             var platform = OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux";
             var runtime = platform + "-" + RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+            releaseUpdateChecker ??= CreateDefaultUpdateChecker();
             var update = await releaseUpdateChecker.CheckAsync(ApplicationVersion, runtime, cancellation.Token);
             if (windowClosed || closingInProgress || (automatic && !settings.CheckForUpdates)) return;
             if (update is null)

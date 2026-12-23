@@ -38,12 +38,13 @@ public static class RbtOsSurfaceAbi
     public const int BtnSide = 0x113;
     public const int BtnExtra = 0x114;
 
-    // Modifier bitmask carried in RawInput.Mods (Linux/XKB-compatible order).
-    public const int ModShift = 1 << 0;
-    public const int ModCtrl = 1 << 1;
-    public const int ModAlt = 1 << 2;
-    public const int ModMeta = 1 << 3;
-    public const int ModCapsLock = 1 << 4;
+    // Modifier bitmask carried in RawInput.Mods (matches os/gpu_comp.fs USB HID
+    // usage 0xE0..0xE7 bit order: bit 0/4 = Ctrl, 1/5 = Shift, 2/6 = Alt, 3/7 = Meta).
+    public const int ModCtrl = 0x11;
+    public const int ModShift = 0x22;
+    public const int ModAlt = 0x44;
+    public const int ModMeta = 0x88;
+    public const int ModCapsLock = 1 << 8;
 
     public static int PackKey(int evdevCode, int value) =>
         TagKey | ((value & 0x3) << 16) | (evdevCode & 0xFFFF);

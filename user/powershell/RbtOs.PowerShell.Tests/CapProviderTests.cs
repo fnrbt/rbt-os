@@ -255,4 +255,106 @@ public sealed class CapProviderTests
             Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void CapRpcProvider_EnumeratesServicesMethodsAndContentAndResolvesDynamicProxy()
+    {
+        var rpc = new InMemoryCapRpcClient();
+        var appsHandle = rpc.RegisterService(
+            "AppManager/1",
+            (2, "list", CapRpcKind.Empty, CapRpcKind.Text, _ => CapRpcValue.Text("browser\tBrowser\nlinux-mgr\tLinux Mgr")),
+            (3, "activate", CapRpcKind.Text, CapRpcKind.Text, arg => CapRpcValue.Text($"activated:{arg.TextValue}")));
+        var fontsHandle = rpc.RegisterService(
+            "Fonts/1",
+            (2, "list", CapRpcKind.Empty, CapRpcKind.Text, _ => CapRpcValue.Text("1\tNoto Sans\n2\tLiberation Mono")),
+            (3, "match", CapRpcKind.Text, CapRpcKind.Text, arg => CapRpcValue.Text($"match:{arg.TextValue}")));
+        var clockHandle = rpc.RegisterService(
+            "Clock/1",
+            (2, "uptimeMs", CapRpcKind.Empty, CapRpcKind.Word, _ => CapRpcValue.Word(12345L)));
+
+        var names = new[] { "apps", "fonts", "clock" };
+        var handles = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["apps"] = appsHandle,
+            ["fonts"] = fontsHandle,
+            ["clock"] = clockHandle
+        };
+        var rootHandle = rpc.RegisterService(
+            "Environment/1",
+            (2, "service", CapRpcKind.Word, CapRpcKind.Text, arg =>
+                arg.WordValue >= 0 && arg.WordValue < names.Length
+                    ? CapRpcValue.Text(names[arg.WordValue])
+                    : CapRpcValue.Error(2)),
+            (3, "resolve", CapRpcKind.Text, CapRpcKind.Object, arg =>
+                arg.TextValue is not null && handles.TryGetValue(arg.TextValue, out var h)
+                    ? CapRpcValue.Object(h)
+                    : CapRpcValue.Error(2)));
+
+        CapRpcDriveRegistry.Register("cap", rpc, rootHandle);
+        try
+        {
+            var iss = InitialSessionState.CreateDefault();
+            iss.Providers.Add(new SessionStateProviderEntry("CapRpc", typeof(CapRpcProvider), helpFileName: null));
+            using var rs = RunspaceFactory.CreateRunspace(iss);
+            rs.Open();
+            rs.SessionStateProxy.SetVariable("cap", new CapRpcObject(rpc, rootHandle));
+
+            using var ps = System.Management.Automation.PowerShell.Create();
+            ps.Runspace = rs;
+            ps.AddCommand("New-PSDrive")
+                .AddParameter("Name", "cap")
+                .AddParameter("PSProvider", "CapRpc")
+                .AddParameter("Root", "cap:\\")
+                .AddParameter("Scope", "Global");
+            _ = ps.Invoke();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+
+            // Get-ChildItem cap:\
+            ps.Commands.Clear();
+            ps.AddScript("Get-ChildItem 'cap:\\' | ForEach-Object { \"$($_.Name):$($_.Interface)\" }");
+            var svcs = ps.Invoke().Select(o => o.ToString()).ToArray();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Equal(new[] { "apps:AppManager/1", "fonts:Fonts/1", "clock:Clock/1" }, svcs);
+
+            // Get-ChildItem cap:\fonts
+            ps.Commands.Clear();
+            ps.AddScript("Get-ChildItem 'cap:\\fonts' | Select-Object -ExpandProperty Name");
+            var methods = ps.Invoke().Select(o => o.ToString()).ToArray();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Equal(new[] { "list", "match" }, methods);
+
+            // Get-Item cap:\fonts returns live proxy
+            ps.Commands.Clear();
+            ps.AddScript("(Get-Item 'cap:\\fonts').match('monospace')");
+            var matched = ps.Invoke().Select(o => o.ToString()).Single();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Equal("match:monospace", matched);
+
+            // Get-Content cap:\fonts\list & cap:\clock\uptimeMs
+            ps.Commands.Clear();
+            ps.AddScript("Get-Content 'cap:\\fonts\\list'");
+            var fontLines = ps.Invoke().Select(o => o.ToString()).ToArray();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Equal(new[] { "1\tNoto Sans", "2\tLiberation Mono" }, fontLines);
+
+            ps.Commands.Clear();
+            ps.AddScript("Get-Content 'cap:\\clock\\uptimeMs'");
+            var uptime = ps.Invoke().Select(o => o.ToString()).Single();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Equal("12345", uptime);
+
+            // Dynamic Environment/1 resolution on $cap
+            ps.Commands.Clear();
+            ps.AddScript("[PSCustomObject]@{ Match = $cap.fonts.match('sans'); Act = $cap.apps.activate('linux-mgr'); Up = $cap.clock.uptimeMs }");
+            var obj = Assert.Single(ps.Invoke());
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Equal("match:sans", obj.Properties["Match"].Value);
+            Assert.Equal("activated:linux-mgr", obj.Properties["Act"].Value);
+            Assert.Equal(12345L, obj.Properties["Up"].Value);
+        }
+        finally
+        {
+            CapRpcDriveRegistry.Unregister("cap");
+        }
+    }
 }

@@ -526,10 +526,70 @@ let private providerRun (st: ProviderState) =
                 gpuClosePort handedPort
                 0L<procidentity>
             else
-                let dnWorker (gate: Ring3Gate, elf: FrozenBuf, pkg: FrozenBuf, gpuPort: GpuPort, ww: int, hh: int) =
+                let decodeUtf8Slice (buf: byte[]) (offset: int) (len: int) : string =
+                    if len <= 0 || offset < 0 || offset + len > buf.Length then ""
+                    else
+                        let tmp = pageAllocK ()
+                        if kIsNull tmp then ""
+                        else
+                            let n = min len 4095
+                            for i = 0 to n - 1 do
+                                kWr8 tmp (i * 1<bytes>) (int buf.[offset + i])
+                            let s = strFromBytes tmp (n * 1<bytes>)
+                            pageFreeK tmp
+                            s
+                let encodeStrUtf8 (s: string) (maxBytes: int) : byte[] =
+                    let n = min (int (strByteLen s)) maxBytes
+                    if n <= 0 then [||]
+                    else
+                        let out = Array.zeroCreate<byte> n
+                        for i = 0 to n - 1 do
+                            out.[i] <- byte (strByteAt s i)
+                        out
+                let wrU32LE (buf: byte[]) (off: int) (v: uint32) =
+                    buf.[off] <- byte (v &&& 0xFFu)
+                    buf.[off + 1] <- byte ((v >>> 8) &&& 0xFFu)
+                    buf.[off + 2] <- byte ((v >>> 16) &&& 0xFFu)
+                    buf.[off + 3] <- byte ((v >>> 24) &&& 0xFFu)
+                let wrI64LE (buf: byte[]) (off: int) (v: int64) =
+                    let uv = uint64 v
+                    for i = 0 to 7 do
+                        buf.[off + i] <- byte ((uv >>> (i * 8)) &&& 0xFFUL)
+                let rdU32LE (buf: byte[]) (off: int) : uint32 =
+                    uint32 buf.[off]
+                    ||| (uint32 buf.[off + 1] <<< 8)
+                    ||| (uint32 buf.[off + 2] <<< 16)
+                    ||| (uint32 buf.[off + 3] <<< 24)
+                let rdI64LE (buf: byte[]) (off: int) : int64 =
+                    let mutable uv = 0UL
+                    for i = 0 to 7 do
+                        uv <- uv ||| (uint64 buf.[off + i] <<< (i * 8))
+                    int64 uv
+                let packRpcReply (reqId: uint32) (resKind: uint32) (resWord: int64) (payload: byte[]) : byte[] =
+                    let plen = min payload.Length 3900
+                    let out = Array.zeroCreate<byte> (20 + plen)
+                    wrU32LE out 0 reqId
+                    wrU32LE out 4 resKind
+                    wrI64LE out 8 resWord
+                    wrU32LE out 16 (uint32 plen)
+                    for i = 0 to plen - 1 do
+                        out.[20 + i] <- payload.[i]
+                    out
+                let formatAppList (client: AppManager.Client) : string =
+                    let items = AppManager.list client
+                    let mutable s = ""
+                    for i = 0 to items.Length - 1 do
+                        if i > 0 then s <- s + "\n"
+                        let it = items.[i]
+                        s <- s + it.Id + "\t" + it.Label + "\t" + it.Badge + "\t" + string it.DefaultW + "x" + string it.DefaultH
+                    s
+                let linuxClient = LinuxCompartments.mintRpcClient linuxRpc
+                let appClient = AppManager.mintClient srv AppManager.allowAll
+                let dnWorker (gate: Ring3Gate, elf: FrozenBuf, pkg: FrozenBuf, fontPack: FrozenBuf, wallClock: int64, appsCli: AppManager.Client, linuxCli: LinuxCompartments.RpcClient, gpuPort: GpuPort, ww: int, hh: int) =
                     bufCapStrict ()
                     bufFrozenTake elf |> ignore
                     if pkg <> noFrozenBuf then bufFrozenTake pkg |> ignore
+                    if fontPack <> noFrozenBuf then bufFrozenTake fontPack |> ignore
                     let elfOpt = bufFrozenBytes elf (bufFrozenLength elf)
                     bufFrozenRelease elf
                     let pkgOpt =
@@ -538,21 +598,157 @@ let private providerRun (st: ProviderState) =
                             bufFrozenRelease pkg
                             b
                         else None
+                    let cleanupCaps () =
+                        AppManager.closeClient appsCli
+                        LinuxCompartments.closeRpcClient linuxCli
+                        if fontPack <> noFrozenBuf then bufFrozenRelease fontPack
                     match elfOpt with
                     | None ->
                         putS "[DOTNET-APP] FAIL copy ELF\n"
+                        cleanupCaps ()
                         gpuClosePort gpuPort
                     | Some elfBytes ->
                         match RawSurface.openClient gpuPort ww hh with
                         | None ->
                             putS "[DOTNET-APP] FAIL openClient\n"
+                            cleanupCaps ()
                         | Some surface ->
                             match PalProbe.openSurfaceWorker gate elfBytes pkgOpt ww hh 4096 16 with
                             | Error e ->
                                 putS "[DOTNET-APP] FAIL openSurfaceWorker: "; putS e; nl ()
+                                cleanupCaps ()
                                 RawSurface.retire surface
                             | Ok sess ->
-                                putS "[DOTNET-APP] ready "; putd ww; putS "x"; putd hh; nl ()
+                                let appsSvc =
+                                    CapRpc.service "AppManager/1" [|
+                                        CapRpc.methodOf 2 "list" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+                                            CapRpc.Text (formatAppList appsCli))
+                                        CapRpc.methodOf 3 "count" CapRpc.emptyKind CapRpc.wordKind (fun _ ->
+                                            CapRpc.Word (int64 (AppManager.list appsCli).Length))
+                                        CapRpc.methodOf 4 "activate" CapRpc.textKind CapRpc.textKind (fun arg ->
+                                            match arg with
+                                            | CapRpc.Text profileId ->
+                                                if AppManager.activate appsCli profileId 0 then
+                                                    CapRpc.Text ("activated:" + profileId)
+                                                else
+                                                    CapRpc.Error CapRpc.unknown
+                                            | _ -> CapRpc.Error CapRpc.badType)
+                                    |]
+                                let clockSvc =
+                                    CapRpc.service "Clock/1" [|
+                                        CapRpc.methodOf 2 "uptimeMs" CapRpc.emptyKind CapRpc.wordKind (fun _ ->
+                                            CapRpc.Word (int64 (nowMs ())))
+                                        CapRpc.methodOf 3 "wallMs" CapRpc.emptyKind CapRpc.wordKind (fun _ ->
+                                            CapRpc.Word (wallClock + int64 (nowMs ())))
+                                    |]
+                                let fontsSvc =
+                                    if fontPack <> noFrozenBuf then
+                                        match Fonts.openCatalog fontPack with
+                                        | Some cat -> Fonts.capRpcService (Fonts.grant cat Fonts.allowAll)
+                                        | None -> CapRpc.service "Fonts/1" [||]
+                                    else
+                                        CapRpc.service "Fonts/1" [||]
+                                let hasLinux = LinuxCompartments.rpcClientAvailable linuxCli
+                                let linuxSvc =
+                                    if hasLinux then CapRpc.root linuxCli.Channel
+                                    else CapRpc.service "LinuxRun/1" [||]
+                                let svcNames = [| "apps"; "clock"; "fonts"; "linux" |]
+                                let rootEnv =
+                                    CapRpc.environment svcNames (fun name ->
+                                        match name with
+                                        | "apps" -> appsSvc
+                                        | "clock" -> clockSvc
+                                        | "fonts" -> fontsSvc
+                                        | "linux" -> linuxSvc
+                                        | _ -> CapRpc.Error CapRpc.unknown)
+                                let rpcTable = ResizeArray<CapRpc.Value>()
+                                rpcTable.Add rootEnv
+                                let resolvedNames = ResizeArray<string>()
+                                let resolvedHandles = ResizeArray<int>()
+                                let findResolved (name: string) : int =
+                                    let mutable found = -1
+                                    let mutable i = 0
+                                    while found < 0 && i < resolvedNames.Count do
+                                        if resolvedNames.[i] = name then found <- resolvedHandles.[i]
+                                        i <- i + 1
+                                    found
+                                let handleCapRpcReq (payload: byte[]) =
+                                    if payload.Length >= 24 then
+                                        let reqId = rdU32LE payload 0
+                                        let handle = int (rdU32LE payload 4)
+                                        let methodId = int (rdU32LE payload 8)
+                                        let argKind = rdU32LE payload 12
+                                        let argWord = rdI64LE payload 16
+                                        let reply =
+                                            if handle < 0 || handle >= rpcTable.Count then
+                                                packRpcReply reqId 6u (int64 CapRpc.unknown) [||]
+                                            else
+                                                let extraLen = payload.Length - 24
+                                                let argOpt =
+                                                    if argKind = 0u then Some CapRpc.Empty
+                                                    elif argKind = 1u then Some (CapRpc.Word argWord)
+                                                    elif argKind = 2u then Some (CapRpc.Text (decodeUtf8Slice payload 24 extraLen))
+                                                    elif argKind = 3u then
+                                                        let h = bufAllocPrivate (extraLen * 1<bytes>)
+                                                        if h = 0 then None
+                                                        else
+                                                            for i = 0 to extraLen - 1 do
+                                                                bufWr8 h i (int payload.[24 + i])
+                                                            let fb = bufFreeze h
+                                                            if fb = noFrozenBuf then
+                                                                bufRelease h
+                                                                None
+                                                            else
+                                                                Some (CapRpc.Bytes fb)
+                                                    else None
+                                                match argOpt with
+                                                | None -> packRpcReply reqId 6u (int64 CapRpc.badType) [||]
+                                                | Some arg ->
+                                                    let cachedHandle =
+                                                        if handle = 0 && methodId = 3 then
+                                                            match arg with
+                                                            | CapRpc.Text n -> findResolved n
+                                                            | _ -> -1
+                                                        else -1
+                                                    if cachedHandle >= 0 then
+                                                        packRpcReply reqId 4u (int64 cachedHandle) [||]
+                                                    else
+                                                        let res = CapRpc.invoke rpcTable.[handle] methodId arg
+                                                        match arg with
+                                                        | CapRpc.Bytes fb -> bufFrozenRelease fb
+                                                        | _ -> ()
+                                                        match res with
+                                                        | CapRpc.Empty -> packRpcReply reqId 0u 0L [||]
+                                                        | CapRpc.Word w -> packRpcReply reqId 1u w [||]
+                                                        | CapRpc.Text s -> packRpcReply reqId 2u 0L (encodeStrUtf8 s 3900)
+                                                        | CapRpc.Bytes fb ->
+                                                            let blen = min (bufFrozenLength fb) 3900
+                                                            let data =
+                                                                match bufFrozenBytes fb blen with
+                                                                | Some b -> b
+                                                                | None -> [||]
+                                                            bufFrozenRelease fb
+                                                            packRpcReply reqId 3u 0L data
+                                                        | CapRpc.Capability _ | CapRpc.Remote _ as objVal ->
+                                                            if rpcTable.Count >= 256 then
+                                                                packRpcReply reqId 6u (int64 CapRpc.exhausted) [||]
+                                                            else
+                                                                let newH = rpcTable.Count
+                                                                rpcTable.Add objVal
+                                                                if handle = 0 && methodId = 3 then
+                                                                    match arg with
+                                                                    | CapRpc.Text n ->
+                                                                        resolvedNames.Add n
+                                                                        resolvedHandles.Add newH
+                                                                    | _ -> ()
+                                                                packRpcReply reqId 4u (int64 newH) [||]
+                                                        | CapRpc.Description sigInfo ->
+                                                            let packed = int64 (sigInfo.Id ||| (sigInfo.Input <<< 16) ||| (sigInfo.Output <<< 24))
+                                                            packRpcReply reqId 5u packed (encodeStrUtf8 sigInfo.Name 256)
+                                                        | CapRpc.Error code -> packRpcReply reqId 6u (int64 code) [||]
+                                                        | _ -> packRpcReply reqId 6u (int64 CapRpc.badType) [||]
+                                        Rbt.Ipc.MemPipe.writeMessageBytes sess.Endpoint 21u reply |> ignore
+                                putS "[DOTNET-APP] ready "; putd ww; putS "x"; putd hh; putS " caprpc=4\n"
                                 let mutable running = true
                                 let inputMsg = Array.zeroCreate<byte> 8
                                 while running do
@@ -581,7 +777,7 @@ let private providerRun (st: ProviderState) =
                                         match sess.PumpSlice 8192 with
                                         | Ok true ->
                                             let mutable drained = 0
-                                            while drained < 8 && Rbt.Ipc.MemPipe.hasPending sess.Endpoint do
+                                            while drained < 16 && Rbt.Ipc.MemPipe.hasPending sess.Endpoint do
                                                 match Rbt.Ipc.MemPipe.readMessageBytes sess.Endpoint 0 with
                                                 | Ok (Some (kind, payload)) when kind = 1u && payload.Length >= 16 ->
                                                     let rx = int payload.[0] ||| (int payload.[1] <<< 8) ||| (int payload.[2] <<< 16) ||| (int payload.[3] <<< 24)
@@ -591,8 +787,10 @@ let private providerRun (st: ProviderState) =
                                                     RawSurface.presentDamageWith surface (struct (rx, ry, rw, rh)) (fun _slot buf _len ->
                                                         let dst = bufAddrPtr buf
                                                         sess.CopySurfaceRect dst rx ry rw rh) |> ignore
+                                                | Ok (Some (kind, payload)) when kind = 20u ->
+                                                    handleCapRpcReq payload
                                                 | Ok (Some _) -> ()
-                                                | _ -> drained <- 8
+                                                | _ -> drained <- 16
                                                 drained <- drained + 1
                                         | Ok false -> running <- false
                                         | Error e ->
@@ -600,23 +798,37 @@ let private providerRun (st: ProviderState) =
                                             running <- false
                                     yieldProc ()
                                 sess.Close ()
+                                cleanupCaps ()
                                 RawSurface.retire surface
                                 putS "[DOTNET-APP] closed\n"
                 let dnAbort child =
                     gpuClosePort handedPort
                     if st.DotnetAppElf <> noFrozenBuf then bufFrozenReclaim st.DotnetAppElf child
                     if st.DotnetAppPkg <> noFrozenBuf then bufFrozenReclaim st.DotnetAppPkg child
+                    if st.FontPack <> noFrozenBuf then bufFrozenReclaim st.FontPack child
+                    AppManager.closeClient appClient
+                    LinuxCompartments.closeRpcClient linuxClient
                     endpointAbort child
                 spawnWithWiring "dotnet-app" 0 (heapSize 805306368L<bytes>) 524288L<bytes>
                     (fun child ->
                         let mp = gpuMovePort handedPort child
                         let elfOk = bufFrozenShare st.DotnetAppElf child
                         let pkgOk = st.DotnetAppPkg = noFrozenBuf || bufFrozenShare st.DotnetAppPkg child
-                        if not (gpuPortAvailable mp && elfOk && pkgOk) then
+                        let fontOk = st.FontPack = noFrozenBuf || bufFrozenShare st.FontPack child
+                        let movedApps =
+                            if AppManager.clientAvailable appClient then AppManager.moveClient appClient child
+                            else AppManager.emptyClient
+                        let movedLinux =
+                            if LinuxCompartments.rpcClientAvailable linuxClient then LinuxCompartments.moveRpcClient linuxClient child
+                            else LinuxCompartments.emptyRpcClient
+                        if not (gpuPortAvailable mp && elfOk && pkgOk && fontOk) then
                             if elfOk then bufFrozenReclaim st.DotnetAppElf child
                             if pkgOk && st.DotnetAppPkg <> noFrozenBuf then bufFrozenReclaim st.DotnetAppPkg child
+                            if fontOk && st.FontPack <> noFrozenBuf then bufFrozenReclaim st.FontPack child
+                            AppManager.closeClient movedApps
+                            LinuxCompartments.closeRpcClient movedLinux
                             None
-                        else Some (st.Gate, st.DotnetAppElf, st.DotnetAppPkg, mp, w, h))
+                        else Some (st.Gate, st.DotnetAppElf, st.DotnetAppPkg, st.FontPack, st.WallClock, movedApps, movedLinux, mp, w, h))
                     dnWorker dnAbort
         | _ ->
             match AppRunner.getApp appReg profileId with
