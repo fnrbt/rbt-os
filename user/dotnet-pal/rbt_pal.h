@@ -49,6 +49,9 @@ extern "C" {
 #define RBT_SYS_SIGRETURN             0x1020L
 #define RBT_SYS_THREAD_SIGNAL         0x1021L
 #define RBT_SYS_PIPE_MAP              0x1022L
+#define RBT_SYS_SURFACE_MAP           0x1023L
+#define RBT_SYS_MEMFD_CREATE          0x1024L
+#define RBT_SYS_MEMFD_MAP             0x1025L
 
 /* Default initial capability handles passed to the guest user process. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
@@ -57,6 +60,7 @@ extern "C" {
 #define RBT_PAL_VFS_CHILD_CAP_DEFAULT 4ULL
 #define RBT_PAL_VFS_GC_CAP_DEFAULT    5ULL
 #define RBT_PAL_PIPE_CAP_DEFAULT      6ULL
+#define RBT_PAL_SURFACE_CAP_DEFAULT   7ULL
 #define RBT_PAL_VFS_GEN_DEFAULT       1ULL
 
 /* Capability-scoped VfsScope open rights bits (matching os/vfs_scope.fs). */
@@ -271,6 +275,48 @@ int rbt_pal_thread_signal(int64_t target_tid, int32_t sig);
 
 /* Map a host-provisioned shared-memory pipe capability into the guest address space. */
 int rbt_pal_pipe_map(uint64_t pipe_cap, uint64_t *out_va, uint64_t *out_bytes);
+
+/* Syscall ABI surface descriptor for RBT_SYS_SURFACE_MAP (32 bytes, LE). */
+typedef struct rbt_pal_surface_info {
+    uint64_t fb_va;       /* offset  0 (0x00) */
+    uint32_t width;       /* offset  8 (0x08) */
+    uint32_t height;      /* offset 12 (0x0C) */
+    uint32_t stride;      /* offset 16 (0x10) */
+    uint32_t format;      /* offset 20 (0x14) */
+    uint32_t size_bytes;  /* offset 24 (0x18) */
+    uint32_t flags;       /* offset 28 (0x1C) */
+} rbt_pal_surface_info_t;
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(rbt_pal_surface_info_t) == 32U, "rbt_pal_surface_info_t size mismatch");
+_Static_assert(offsetof(rbt_pal_surface_info_t, fb_va) == 0U, "fb_va offset");
+_Static_assert(offsetof(rbt_pal_surface_info_t, width) == 8U, "width offset");
+_Static_assert(offsetof(rbt_pal_surface_info_t, height) == 12U, "height offset");
+_Static_assert(offsetof(rbt_pal_surface_info_t, stride) == 16U, "stride offset");
+_Static_assert(offsetof(rbt_pal_surface_info_t, format) == 20U, "format offset");
+_Static_assert(offsetof(rbt_pal_surface_info_t, size_bytes) == 24U, "size_bytes offset");
+_Static_assert(offsetof(rbt_pal_surface_info_t, flags) == 28U, "flags offset");
+#endif
+
+/* Map a host-provisioned framebuffer surface capability into the guest address space. */
+int rbt_pal_surface_map(uint64_t surface_cap, rbt_pal_surface_info_t *out_info);
+
+/* Create a refcounted shared-frame backing object (memfd) for strict-W^X dual-VA mapping.
+ * Returns a non-negative memfd handle on success, or -1 with errno set on error.
+ */
+int64_t rbt_pal_memfd_create(size_t page_count, uint32_t flags);
+
+/* Map a subrange [offset_pages, offset_pages + page_count) of a memfd handle at
+ * `hint_va` (0 lets the kernel choose) with a strict-W^X RBT_PROT_* permission.
+ * Never allows RWX. Writes the mapped VA into `*out_va`.
+ */
+int rbt_pal_memfd_map(
+    int64_t memfd_handle,
+    uint64_t hint_va,
+    size_t offset_pages,
+    size_t page_count,
+    uint32_t prot,
+    uint64_t *out_va);
 
 /* Monotonic clock and cryptographic entropy from host capability. */
 int rbt_pal_clock_now_ns(uint64_t *out_ns);

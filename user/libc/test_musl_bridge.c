@@ -14,6 +14,7 @@
  *     getpeername, setsockopt, getsockopt).
  *   - Memory/time/RNG/thread/sync/identity/misc syscalls.
  */
+#define _POSIX_C_SOURCE 200809L
 #include "rbt_musl_bridge.h"
 
 #include <assert.h>
@@ -22,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 /* Local ABI mirrors matching rbt_musl_bridge.c */
 struct t_kstat {
@@ -136,6 +139,25 @@ typedef struct mock_pal_state {
     int64_t  last_thread_tid;
     int      stdio_len;
     char     stdio_out[256];
+    /* Host-backed shared-frame memfd mock (real OS dual-VA aliasing via tmpfile+mmap). */
+    struct {
+        bool   active;
+        int    fd;
+        size_t pages;
+        int    refcount;
+        int    freed;
+    } memfds[8];
+    struct {
+        bool   active;
+        int    slot;
+        void  *addr;
+        size_t bytes;
+        uint32_t prot;
+    } memfd_maps[16];
+    int      memfd_create_calls;
+    int      memfd_map_calls;
+    int      memfd_unmap_calls;
+    int      memfd_close_calls;
 } mock_pal_state_t;
 
 static int *mp_errno(void *u) { return &((mock_pal_state_t *)u)->err; }
@@ -194,6 +216,113 @@ static int mp_protect(void *u, void *addr, size_t pages, uint32_t prot) {
     mock_pal_state_t *s = (mock_pal_state_t *)u;
     s->protect_calls++;
     s->last_prot = prot;
+    return 0;
+}
+static void mock_memfd_decref(mock_pal_state_t *s, int slot) {
+    if (slot < 0 || slot >= 8 || s->memfds[slot].refcount <= 0) {
+        return;
+    }
+    s->memfds[slot].refcount--;
+    if (s->memfds[slot].refcount == 0 && !s->memfds[slot].freed) {
+        s->memfds[slot].freed = 1;
+        s->memfds[slot].active = false;
+        if (s->memfds[slot].fd >= 0) {
+            (void)close(s->memfds[slot].fd);
+            s->memfds[slot].fd = -1;
+        }
+    }
+}
+static int64_t mp_memfd_create(void *u, size_t pages, uint32_t flags, int *out_err) {
+    (void)flags;
+    mock_pal_state_t *s = (mock_pal_state_t *)u;
+    s->memfd_create_calls++;
+    for (int i = 0; i < 8; i++) {
+        if (!s->memfds[i].active) {
+            FILE *fp = tmpfile();
+            if (fp == NULL) {
+                *out_err = ENOMEM;
+                return -1;
+            }
+            int fd = dup(fileno(fp));
+            (void)fclose(fp);
+            if (fd < 0 || ftruncate(fd, (off_t)(pages * 4096U)) != 0) {
+                if (fd >= 0) (void)close(fd);
+                *out_err = ENOMEM;
+                return -1;
+            }
+            s->memfds[i].active = true;
+            s->memfds[i].fd = fd;
+            s->memfds[i].pages = pages;
+            s->memfds[i].refcount = 1;
+            s->memfds[i].freed = 0;
+            return (int64_t)i;
+        }
+    }
+    *out_err = ENOMEM;
+    return -1;
+}
+static int mp_memfd_map(void *u, int64_t handle, uint64_t hint_va,
+                        size_t offset_pages, size_t page_count, uint32_t prot,
+                        uint64_t *out_va, int *out_err) {
+    mock_pal_state_t *s = (mock_pal_state_t *)u;
+    s->memfd_map_calls++;
+    if (handle < 0 || handle >= 8 || !s->memfds[handle].active) {
+        *out_err = ENOENT;
+        return -1;
+    }
+    int os_prot = PROT_NONE;
+    if (prot == RBT_PROT_READONLY) os_prot = PROT_READ;
+    else if (prot == RBT_PROT_READWRITE) os_prot = PROT_READ | PROT_WRITE;
+    else if (prot == RBT_PROT_EXECREAD) os_prot = PROT_READ | PROT_EXEC;
+    else if (prot != RBT_PROT_NOACCESS) {
+        *out_err = EACCES;
+        return -1;
+    }
+    size_t bytes = page_count * 4096U;
+    void *p = mmap((void *)(uintptr_t)hint_va, bytes, os_prot, MAP_SHARED,
+                   s->memfds[handle].fd, (off_t)(offset_pages * 4096U));
+    if (p == MAP_FAILED) {
+        *out_err = errno;
+        return -1;
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!s->memfd_maps[i].active) {
+            s->memfd_maps[i].active = true;
+            s->memfd_maps[i].slot = (int)handle;
+            s->memfd_maps[i].addr = p;
+            s->memfd_maps[i].bytes = bytes;
+            s->memfd_maps[i].prot = prot;
+            s->memfds[handle].refcount++;
+            *out_va = (uint64_t)(uintptr_t)p;
+            return 0;
+        }
+    }
+    (void)munmap(p, bytes);
+    *out_err = ENOMEM;
+    return -1;
+}
+static int mp_memfd_unmap(void *u, void *addr, size_t page_count) {
+    mock_pal_state_t *s = (mock_pal_state_t *)u;
+    (void)page_count;
+    for (int i = 0; i < 16; i++) {
+        if (s->memfd_maps[i].active && s->memfd_maps[i].addr == addr) {
+            int slot = s->memfd_maps[i].slot;
+            size_t bytes = s->memfd_maps[i].bytes;
+            s->memfd_maps[i].active = false;
+            s->memfd_maps[i].addr = NULL;
+            s->memfd_maps[i].bytes = 0U;
+            s->memfd_unmap_calls++;
+            (void)munmap(addr, bytes);
+            mock_memfd_decref(s, slot);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+static int mp_memfd_close(void *u, int64_t handle) {
+    mock_pal_state_t *s = (mock_pal_state_t *)u;
+    s->memfd_close_calls++;
+    mock_memfd_decref(s, (int)handle);
     return 0;
 }
 static int mp_sig_reg(void *u, int32_t sig, rbt_pal_sigaction_handler_t h,
@@ -404,6 +533,7 @@ static void test_unbound_fail_closed(void) {
     assert(sc(150, 0x1000, 4096, 0, 0, 0, 0) == -EACCES);   /* munlock */
     assert(sc(228, 1, (long)&ts, 0, 0, 0, 0) == -EACCES);   /* clock_gettime */
     assert(sc(318, (long)buf, 16, 0, 0, 0, 0) == -EACCES);  /* getrandom */
+    assert(sc(319, (long)"wx", 1, 0, 0, 0, 0) == -EACCES);   /* memfd_create */
     assert(sc(202, (long)&mask, 0, 0, 0, 0, 0) == -EACCES); /* futex */
     assert(sc(56, 0x10000, 0x10000, 0, 0, 0, 0) == -EACCES);/* clone CLONE_THREAD */
 
@@ -705,6 +835,187 @@ static void test_bound_mem_time_sig_net(mock_pal_state_t *mp, mock_net_state_t *
     assert(sc(231, 0, 0, 0, 0, 0, 0) == 0);
 }
 
+static int32_t g_pf_sig;
+static int32_t g_pf_code;
+static uint64_t g_pf_addr;
+static uint64_t g_pf_rip;
+static uint64_t g_pf_rsp;
+static uint64_t g_pf_err;
+
+static void pf_sigsegv_handler(int signo, const rbt_siginfo_t *info, rbt_ucontext_t *uctx) {
+    g_pf_sig = signo;
+    g_pf_code = info->si_code;
+    g_pf_addr = info->si_addr;
+    g_pf_err = info->si_err_code;
+    g_pf_rip = uctx->rip;
+    g_pf_rsp = uctx->rsp;
+}
+
+static void test_memfd_dual_va_sigsegv_and_proc(mock_pal_state_t *mp, rbt_posix_sig_ctx_t *sig) {
+    /* 1. memfd_create + ftruncate + dual mmap(MAP_SHARED) with strict W^X */
+    assert(sc(319, 0, 1, 0, 0, 0, 0) == -EFAULT);               /* NULL name */
+    assert(sc(319, (long)"bad", 0x8000, 0, 0, 0, 0) == -EINVAL);/* bad flags */
+
+    long mfd = sc(319, (long)"dotnet-dm", 1 /* MFD_CLOEXEC */, 0, 0, 0, 0);
+    assert(mfd >= RBT_MEMFD_FD_BASE);
+
+    /* Mapping before ftruncate fails cleanly */
+    assert(sc(9, 0, 4096, 3, 0x01 /* MAP_SHARED */, mfd, 0) == -EINVAL);
+    assert(sc(77, mfd, -1, 0, 0, 0, 0) == -EINVAL);
+    assert(sc(77, mfd, 8192, 0, 0, 0, 0) == 0);                 /* ftruncate 2 pages */
+    assert(mp->memfd_create_calls == 1);
+
+    /* fstat & lseek on memfd */
+    struct t_kstat mst;
+    assert(sc(5, mfd, (long)&mst, 0, 0, 0, 0) == 0);
+    assert(mst.st_size == 8192 && (mst.st_mode & 0170000U) == 0100000U);
+    assert(sc(8, mfd, 0, 2 /* SEEK_END */, 0, 0, 0) == 8192);
+    assert(sc(72, mfd, RBT_F_GETFD, 0, 0, 0, 0) == RBT_FD_CLOEXEC);
+
+    /* Strict W^X: PROT_WRITE|PROT_EXEC and RWX strictly rejected with -EACCES */
+    assert(sc(9, 0, 8192, 6 /* W|X */, 0x01, mfd, 0) == -EACCES);
+    assert(sc(9, 0, 8192, 7 /* R|W|X */, 0x01, mfd, 0) == -EACCES);
+    /* MAP_PRIVATE and MAP_ANONYMOUS rejected for memfd */
+    assert(sc(9, 0, 8192, 3, 0x02 /* MAP_PRIVATE */, mfd, 0) == -EINVAL);
+    assert(sc(9, 0, 8192, 3, 0x21 /* MAP_SHARED|ANON */, mfd, 0) == -EINVAL);
+    /* Out-of-bounds offset/length rejected */
+    assert(sc(9, 0, 4096, 3, 0x01, mfd, 8192) == -EINVAL);
+    assert(sc(9, 0, 12288, 3, 0x01, mfd, 0) == -EINVAL);
+
+    /* Dual-VA mapping: separate RW and RX aliases backed by the exact same pages */
+    long rw_va = sc(9, 0, 8192, 3 /* R|W */, 0x01 /* MAP_SHARED */, mfd, 0);
+    long rx_va = sc(9, 0, 8192, 5 /* R|X */, 0x01 /* MAP_SHARED */, mfd, 0);
+    assert(rw_va > 0 && rx_va > 0 && rw_va != rx_va);
+    assert(mp->memfd_map_calls == 2 && mp->memfds[0].refcount == 3);
+
+    /* Close memfd handle early: both aliases remain alive (refcount 2) */
+    assert(sc(3, mfd, 0, 0, 0, 0, 0) == 0);
+    assert(mp->memfd_close_calls == 1 && mp->memfds[0].refcount == 2 && !mp->memfds[0].freed);
+
+    /* Write via RW alias across page boundary; verify immediate visibility via RX alias */
+    const unsigned char code_stub[6] = { 0xB8U, 0x2AU, 0x00U, 0x00U, 0x00U, 0xC3U };
+    memcpy((void *)(uintptr_t)(rw_va + 4093), code_stub, sizeof(code_stub));
+    assert(memcmp((const void *)(uintptr_t)(rx_va + 4093), code_stub, sizeof(code_stub)) == 0);
+
+    /* Unmap RX: RW stays alive (refcount 1, not freed) */
+    assert(sc(11, rx_va, 8192, 0, 0, 0, 0) == 0);
+    assert(mp->memfd_unmap_calls == 1 && mp->memfds[0].refcount == 1 && !mp->memfds[0].freed);
+    assert(memcmp((const void *)(uintptr_t)(rw_va + 4093), code_stub, sizeof(code_stub)) == 0);
+
+    /* Unmap RW: final ref drops, backing freed cleanly */
+    assert(sc(11, rw_va, 8192, 0, 0, 0, 0) == 0);
+    assert(mp->memfd_unmap_calls == 2 && mp->memfds[0].refcount == 0 && mp->memfds[0].freed);
+
+    /* 2. #PF fault upcall -> SIGSEGV ucontext_t translation & dispatch */
+    rbt_ucontext_t uctx;
+    memset(&uctx, 0, sizeof(uctx));
+    uctx.magic = RBT_UCONTEXT_MAGIC;
+    uctx.version = RBT_UCONTEXT_VERSION;
+    uctx.rip = 0x460000001234ULL;
+    uctx.rsp = 0x530000500FF0ULL;
+    uctx.rbp = 0x530000501000ULL;
+    uctx.rax = 0x1122334455667788ULL;
+    uctx.rflags = 0x00003246ULL; /* includes IOPL bits to be stripped */
+
+    rbt_musl_sigsegv_info_t sinfo;
+    assert(rbt_musl_translate_pf_to_sigsegv(0xDEADBEEF000ULL, 0x06ULL, &uctx, &sinfo) == 0);
+    assert(sinfo.si_signo == RBT_SIGSEGV);
+    assert(sinfo.si_code == 1); /* SEGV_MAPERR (P=0) */
+    assert(sinfo.si_addr == 0xDEADBEEF000ULL);
+    assert(sinfo.rip == 0x460000001234ULL);
+    assert(sinfo.rsp == 0x530000500FF0ULL);
+    assert(sinfo.rax == 0x1122334455667788ULL);
+    assert(sinfo.err == 0x06ULL);
+    assert((sinfo.rflags & 0x3000ULL) == 0ULL); /* IOPL stripped */
+    assert((sinfo.rflags & 0x0202ULL) == 0x0202ULL);
+
+    /* Present-bit fault (P=1) yields SEGV_ACCERR (2) */
+    assert(rbt_musl_translate_pf_to_sigsegv(0x470000000000ULL, 0x07ULL, &uctx, &sinfo) == 0);
+    assert(sinfo.si_code == 2); /* SEGV_ACCERR */
+
+    /* Bad magic rejected */
+    rbt_ucontext_t bad_uc = uctx;
+    bad_uc.magic = 0ULL;
+    assert(rbt_musl_translate_pf_to_sigsegv(0x1000ULL, 0x04ULL, &bad_uc, &sinfo) == -EINVAL);
+    assert(rbt_musl_translate_pf_to_sigsegv(0x1000ULL, 0x04ULL, &uctx, NULL) == -EINVAL);
+
+    /* Full dispatch through rbt_posix_sig_dispatch */
+    rbt_posix_sigaction_t sact;
+    memset(&sact, 0, sizeof(sact));
+    sact.sa_flags = RBT_SA_SIGINFO;
+    sact.sa_sigaction = pf_sigsegv_handler;
+    assert(rbt_posix_sig_action(sig, RBT_SIGSEGV, &sact, NULL) == 0);
+    g_pf_sig = 0; g_pf_code = 0; g_pf_addr = 0; g_pf_rip = 0; g_pf_rsp = 0; g_pf_err = 0;
+    assert(rbt_musl_dispatch_pf_sigsegv(0x55AA0010ULL, 0x05ULL, &uctx) == 0);
+    assert(g_pf_sig == RBT_SIGSEGV && g_pf_code == 2);
+    assert(g_pf_addr == 0x55AA0010ULL && g_pf_err == 0x05ULL);
+    assert(g_pf_rip == 0x460000001234ULL && g_pf_rsp == 0x530000500FF0ULL);
+    assert(uctx.signo == RBT_SIGSEGV && uctx.fault_addr == 0x55AA0010ULL);
+
+    /* 3. Synthetic read-only /proc entries */
+    static const char *const proc_paths[] = {
+        "/proc/meminfo",
+        "/proc/self/stat",
+        "/proc/self/statm",
+        "/proc/self/status",
+        "/proc/self/maps",
+        "/proc/1/status"
+    };
+    static const char *const proc_needles[] = {
+        "MemTotal:",
+        "(py-user process)",
+        "4096 1024",
+        "Pid:\t1",
+        "[stack]",
+        "VmRSS:"
+    };
+    for (size_t i = 0; i < sizeof(proc_paths) / sizeof(proc_paths[0]); i++) {
+        /* Read-only enforcement: O_RDWR / O_WRONLY rejected */
+        assert(sc(257, -100, (long)proc_paths[i], RBT_O_WRONLY, 0, 0, 0) == -EACCES);
+        assert(sc(257, -100, (long)proc_paths[i], RBT_O_RDWR, 0, 0, 0) == -EACCES);
+
+        long pfd = sc(2, (long)proc_paths[i], RBT_O_RDONLY, 0, 0, 0, 0);
+        assert(pfd >= RBT_PROC_FD_BASE);
+        assert(sc(1, pfd, (long)"x", 1, 0, 0, 0) == -EACCES);  /* write denied */
+        assert(sc(77, pfd, 0, 0, 0, 0, 0) == -EACCES);          /* ftruncate denied */
+
+        char pbuf[512];
+        memset(pbuf, 0, sizeof(pbuf));
+        long n = sc(0, pfd, (long)pbuf, sizeof(pbuf) - 1U, 0, 0, 0);
+        assert(n > 0 && strstr(pbuf, proc_needles[i]) != NULL);
+        assert(sc(0, pfd, (long)pbuf, 16, 0, 0, 0) == 0);       /* EOF */
+
+        struct t_kstat pst;
+        assert(sc(5, pfd, (long)&pst, 0, 0, 0, 0) == 0);
+        assert(pst.st_size == n && (pst.st_mode & 0170000U) == 0100000U);
+
+        /* pread64 & lseek work */
+        char head[4] = {0};
+        assert(sc(17, pfd, (long)head, 3, 0, 0, 0) == 3);
+        assert(memcmp(head, pbuf, 3) == 0);
+        assert(sc(8, pfd, 0, 0 /* SEEK_SET */, 0, 0, 0) == 0);
+        assert(sc(0, pfd, (long)head, 3, 0, 0, 0) == 3);
+        assert(sc(3, pfd, 0, 0, 0, 0, 0) == 0);
+    }
+
+    /* /proc/self/exe via readlink, readlinkat, lstat, and truncation */
+    char lbuf[64];
+    memset(lbuf, 0, sizeof(lbuf));
+    long ln = sc(89, (long)"/proc/self/exe", (long)lbuf, sizeof(lbuf), 0, 0, 0);
+    assert(ln == (long)strlen("/app/coreclr-host"));
+    assert(memcmp(lbuf, "/app/coreclr-host", (size_t)ln) == 0);
+    memset(lbuf, 0, sizeof(lbuf));
+    assert(sc(267, -100, (long)"/proc/1/exe", (long)lbuf, 5, 0, 0) == 5);
+    assert(memcmp(lbuf, "/app/", 5) == 0);
+    struct t_kstat est;
+    assert(sc(6, (long)"/proc/self/exe", (long)&est, 0, 0, 0, 0) == 0);
+    assert((est.st_mode & 0170000U) == 0120000U); /* S_IFLNK */
+    assert(sc(2, (long)"/proc/self/exe", RBT_O_RDONLY, 0, 0, 0, 0) == -EACCES);
+    assert(sc(89, (long)"/proc/meminfo", (long)lbuf, sizeof(lbuf), 0, 0, 0) == -EINVAL);
+    assert(sc(262, -100, (long)"/proc/meminfo", (long)&est, 0, 0, 0) == 0);
+    assert(est.st_size > 0);
+}
+
 int main(void) {
     test_unbound_fail_closed();
 
@@ -723,10 +1034,15 @@ int main(void) {
     pal.spawn_thread = mp_spawn;
 
     rbt_musl_mem_ops_t mem;
+    memset(&mem, 0, sizeof(mem));
     mem.user = &mp;
     mem.alloc_pages = mp_alloc;
     mem.free_pages = mp_free;
     mem.protect_pages = mp_protect;
+    mem.memfd_create = mp_memfd_create;
+    mem.memfd_map = mp_memfd_map;
+    mem.memfd_unmap = mp_memfd_unmap;
+    mem.memfd_close = mp_memfd_close;
 
     rbt_stdio_ops_t stdio_ops = { NULL, mp_stdio_write, mp_stdio_poll, NULL };
     rbt_posix_cfg_t pcfg;
@@ -791,6 +1107,7 @@ int main(void) {
 
     test_bound_fs_io_mux(&posix, &mp);
     test_bound_mem_time_sig_net(&mp, &mn);
+    test_memfd_dual_va_sigsegv_and_proc(&mp, &sig);
 
     rbt_musl_bridge_reset();
     rbt_posix_global_reset();

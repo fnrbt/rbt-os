@@ -980,6 +980,163 @@ let testLazyVirtualReservations () =
     check "kill returned full budget after lazy ops" (root.UsedPages = 0 && root.UsedProcesses = 0)
     revokeDomain root
 
+// ---------------------------------------------------------------------------
+// 17. SharedRegion strict-W^X dual-VA mapping & refcount lifecycle
+// ---------------------------------------------------------------------------
+let testSharedRegionDualVa () =
+    // Strict PTE flag invariants: NEVER RWX
+    let rxFlags = sharedPteFlags ExecRead
+    let rwFlags = sharedPteFlags ReadWrite
+    let roFlags = sharedPteFlags ReadOnly
+    let naFlags = sharedPteFlags NoAccess
+    let nxBit = 1L <<< 63
+    check "ExecRead PTE has P|U, no W, no NX" (rxFlags = 5L && (rxFlags &&& 2L) = 0L && (rxFlags &&& nxBit) = 0L)
+    check "ReadWrite PTE has P|W|U|NX" (rwFlags = (nxBit ||| 7L) && (rwFlags &&& 2L) <> 0L && (rwFlags &&& nxBit) <> 0L)
+    check "ReadOnly PTE has P|U|NX, no W" (roFlags = (nxBit ||| 5L) && (roFlags &&& 2L) = 0L && (roFlags &&& nxBit) <> 0L)
+    check "NoAccess PTE is non-present 0x400L" (naFlags = 0x400L && (naFlags &&& 1L) = 0L)
+
+    let root = createRoot 16 4
+    let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0xC3uy |] }
+    // SharedAlias cannot be passed directly to spawn
+    expectErr "spawn rejects SharedAlias" InvalidSegment
+        (spawn root [| code; { UserVa = dualBase; Pages = 1; Kind = SharedAlias; InitialBytes = None } |] codeBase defaultStackVa)
+
+    let sb1 = expectOk "spawn sb1 shared" (spawn root [| code |] codeBase defaultStackVa)
+    let sb2 = expectOk "spawn sb2 shared" (spawn root [| code |] codeBase defaultStackVa)
+    // sb1 (2) + sb2 (2) = 4 pages used
+    check "initial used = 4" (root.UsedPages = 4)
+
+    // Invalid createSharedRegion args
+    expectErr "createSharedRegion 0 pages" InvalidSegment (createSharedRegion root 0)
+    expectErr "createSharedRegion -1 pages" InvalidSegment (createSharedRegion root -1)
+    expectErr "createSharedRegion over budget" BudgetExceeded (createSharedRegion root 13)
+
+    let sr = expectOk "createSharedRegion 2 pages" (createSharedRegion root 2)
+    check "sr initial ref=1 budget=6" (sr.RefCount = 1 && sr.HandleLive && not sr.Freed && sr.FreeCount = 0 && root.UsedPages = 6)
+
+    let rxVa = 0x470000000000L
+    let rwVa = 0x470000100000L
+    let roVa = 0x470000200000L
+    let naVa = 0x470000300000L
+
+    // Validation errors: alignment, overflow, overlap, bad VAs
+    expectErr "mapSharedRegion unaligned" InvalidSegment (mapSharedRegion sb1 sr (rxVa + 16L) 0 1 ExecRead)
+    expectErr "mapSharedRegion 0 pages" InvalidSegment (mapSharedRegion sb1 sr rxVa 0 0 ExecRead)
+    expectErr "mapSharedRegion negative offset" InvalidSegment (mapSharedRegion sb1 sr rxVa -1 1 ExecRead)
+    expectErr "mapSharedRegion offset overflow" InvalidSegment (mapSharedRegion sb1 sr rxVa 1 2 ExecRead)
+    expectErr "mapSharedRegion int max overflow" InvalidSegment (mapSharedRegion sb1 sr rxVa 0x7FFFFFFF 2 ExecRead)
+    expectErr "mapSharedRegion kernel VA" InvalidAddress (mapSharedRegion sb1 sr 0x800000000000L 0 1 ReadWrite)
+    expectErr "mapSharedRegion PML4[0] VA" InvalidAddress (mapSharedRegion sb1 sr 0x10000L 0 1 ReadWrite)
+    expectErr "mapSharedRegion overlaps code" InvalidSegment (mapSharedRegion sb1 sr codeBase 0 1 ReadWrite)
+    expectErr "mapDualSharedPair overlapping RX/RW" InvalidSegment (mapDualSharedPair sb1 sr rxVa (rxVa + page) 0 2)
+    expectErr "mapDualSharedPair same RX/RW" InvalidSegment (mapDualSharedPair sb1 sr rxVa rxVa 0 1)
+    expectErr "mapDualSharedPair over sr pages" InvalidSegment (mapDualSharedPair sb1 sr rxVa rwVa 1 2)
+    expectErr "mapDualSharedPair rw overlaps code" InvalidSegment (mapDualSharedPair sb1 sr rxVa codeBase 0 1)
+    check "failed dual map left ref=1" (sr.RefCount = 1)
+
+    // Atomic dual-VA mapping: RX (no write) + RW (no exec) backed by exact same frames
+    let (rxId, rwId) = expectOk "mapDualSharedPair 2 pages" (mapDualSharedPair sb1 sr rxVa rwVa 0 2)
+    check "dual map ids distinct" (rxId <> rwId)
+    check "ref=3 after RX+RW maps" (sr.RefCount = 3)
+    check "RX perm is ExecRead" (queryPagePerm sb1 rxVa = Some ExecRead)
+    check "RW perm is ReadWrite" (queryPagePerm sb1 rwVa = Some ReadWrite)
+
+    // Additional ReadOnly and NoAccess aliases
+    let _roId = expectOk "mapSharedRegion ReadOnly" (mapSharedRegion sb1 sr roVa 0 2 ReadOnly)
+    let _naId = expectOk "mapSharedRegion NoAccess" (mapSharedRegion sb1 sr naVa 0 2 NoAccess)
+    check "ref=5 after RO+NA maps" (sr.RefCount = 5)
+
+    // Write via RW alias across page boundary; immediately visible via RX and RO aliases
+    let stub = [| 0xB8uy; 0x2Auy; 0x00uy; 0x00uy; 0x00uy; 0xC3uy |]
+    expectOk "writeGuest via RW alias cross-page" (writeGuest sb1 (rwVa + 4093L) stub 0 stub.Length)
+    let rxBuf = Array.zeroCreate<byte> stub.Length
+    let roBuf = Array.zeroCreate<byte> stub.Length
+    expectOk "readGuest via RX alias sees RW write" (readGuest sb1 (rxVa + 4093L) rxBuf 0 rxBuf.Length)
+    expectOk "readGuest via RO alias sees RW write" (readGuest sb1 (roVa + 4093L) roBuf 0 roBuf.Length)
+    check "RX bytes match RW write" (rxBuf = stub)
+    check "RO bytes match RW write" (roBuf = stub)
+
+    // Strict W^X enforcement across all aliases
+    expectErr "writeGuest on RX alias denied" Denied (writeGuest sb1 rxVa [| 0x90uy |] 0 1)
+    expectErr "writeGuest on RO alias denied" Denied (writeGuest sb1 roVa [| 0x90uy |] 0 1)
+    expectErr "writeGuest on NA alias denied" Denied (writeGuest sb1 naVa [| 0x90uy |] 0 1)
+    expectErr "readGuest on NA alias denied" Denied (readGuest sb1 naVa rxBuf 0 1)
+    expectErr "protectPages RX->RW denied" Denied (protectPages sb1 rxVa 1 ReadWrite)
+    expectErr "protectPages RW->RX denied" Denied (protectPages sb1 rwVa 1 ExecRead)
+    expectErr "protectPages RO->RW denied" Denied (protectPages sb1 roVa 1 ReadWrite)
+    expectErr "protectPages RO->RX denied" Denied (protectPages sb1 roVa 1 ExecRead)
+    expectErr "sealRegionRx on SharedAlias denied" Denied (sealRegionRx sb1 rxId)
+    expectErr "writeDualCode on SharedAlias denied" Denied (writeDualCode sb1 rxId 0 [| 0x90uy |])
+    expectErr "freeVirtualRegion on SharedAlias denied" Denied (freeVirtualRegion sb1 rwVa 1)
+
+    // Exec checks: RX alias allows registerFaultUpcall/spawnThread entry; RW/RO/NA reject
+    expectOk "registerFaultUpcall on RX alias ok" (registerFaultUpcall sb1 rxVa)
+    expectErr "registerFaultUpcall on RW alias denied" InvalidAddress (registerFaultUpcall sb1 rwVa)
+    expectErr "registerFaultUpcall on RO alias denied" InvalidAddress (registerFaultUpcall sb1 roVa)
+    expectErr "registerFaultUpcall on NA alias denied" InvalidAddress (registerFaultUpcall sb1 naVa)
+
+    // Narrowing RW -> RO -> RW works; RX -> NA -> RX works
+    expectOk "narrow RW alias page 0 to ReadOnly" (protectPages sb1 rwVa 1 ReadOnly)
+    expectErr "writeGuest denied on narrowed RO page 0" Denied (writeGuest sb1 rwVa [| 1uy |] 0 1)
+    expectOk "restore RW alias page 0 to ReadWrite" (protectPages sb1 rwVa 1 ReadWrite)
+    expectOk "narrow RX alias page 0 to NoAccess" (protectPages sb1 rxVa 1 NoAccess)
+    expectErr "readGuest denied on narrowed NA RX page 0" Denied (readGuest sb1 rxVa rxBuf 0 1)
+    expectOk "restore RX alias page 0 to ExecRead" (protectPages sb1 rxVa 1 ExecRead)
+
+    // Map into a second process sb2 before releasing creator handle
+    let _sb2Rx = expectOk "mapSharedRegion into sb2 RX" (mapSharedRegion sb2 sr rxVa 0 1 ExecRead)
+    check "ref=6 with sb2 mapped" (sr.RefCount = 6)
+
+    // Release creator handle: idempotent, frames stay alive while mapped, new maps denied
+    releaseSharedRegion sr
+    releaseSharedRegion sr
+    check "handle released, ref=5, not freed" (not sr.HandleLive && sr.RefCount = 5 && not sr.Freed && root.UsedPages = 6)
+    expectErr "mapSharedRegion after handle release denied" Revoked (mapSharedRegion sb2 sr rwVa 0 1 ReadWrite)
+
+    // Unmap RX in sb1: RW/RO/NA/sb2 remain alive
+    expectOk "unmap RX in sb1" (unmapSharedRegion sb1 rxVa)
+    expectErr "double unmap RX returns NotFound" NotFound (unmapSharedRegion sb1 rxVa)
+    check "ref=4 after unmap RX, still not freed" (sr.RefCount = 4 && not sr.Freed && sr.FreeCount = 0)
+    expectOk "RW still readable after RX unmap" (readGuest sb1 (rwVa + 4093L) roBuf 0 stub.Length)
+    check "RW bytes intact after RX unmap" (roBuf = stub)
+
+    // Kill sb1: drops RW, RO, NA (3 refs -> ref=1), frames STILL alive for sb2!
+    kill sb1
+    check "ref=1 after kill sb1, sb2 keeps frames alive" (sr.RefCount = 1 && not sr.Freed && sr.FreeCount = 0 && root.UsedPages = 4)
+    let sb2Buf = Array.zeroCreate<byte> 1
+    expectOk "sb2 RX still readable after sb1 killed" (readGuest sb2 rxVa sb2Buf 0 1)
+
+    // Kill sb2: final ref drops (ref=0), frames freed EXACTLY once, budget returned cleanly!
+    kill sb2
+    check "sr freed once when last mapping dropped" (sr.RefCount = 0 && sr.Freed && sr.FreeCount = 2 && root.UsedPages = 0 && root.UsedProcesses = 0)
+    // Extra releaseSharedRegion is a safe no-op (zero double-free)
+    releaseSharedRegion sr
+    check "no double-free on post-free release" (sr.FreeCount = 2 && root.UsedPages = 0)
+
+    // Verify revokeDomain frees owned SharedRegion frames cleanly when unmapped
+    let sub = expectOk "derive sub for sr revoke" (derive root 8 2 fullRights)
+    let subSb = expectOk "spawn subSb" (spawn sub [| code |] codeBase defaultStackVa)
+    let sr2 = expectOk "create sr2 in sub" (createSharedRegion sub 3)
+    let _pair = expectOk "dual map sr2 in subSb" (mapDualSharedPair subSb sr2 rxVa rwVa 0 3)
+    check "sr2 ref=3 sub used=5" (sr2.RefCount = 3 && sub.UsedPages = 5)
+    revokeDomain sub
+    check "revokeDomain freed sr2 once and restored root budget" (sr2.RefCount = 0 && sr2.Freed && sr2.FreeCount = 3 && not sr2.HandleLive && root.UsedPages = 0 && root.UsedProcesses = 0)
+
+    // Cross-domain revoke: process in root keeps frames alive after child owner revoked
+    let ownerDom = expectOk "derive ownerDom" (derive root 6 2 fullRights)
+    let holderSb = expectOk "spawn holderSb in root" (spawn root [| code |] codeBase defaultStackVa)
+    let sr3 = expectOk "create sr3 in ownerDom" (createSharedRegion ownerDom 2)
+    let _hRw = expectOk "map sr3 RW in holderSb" (mapSharedRegion holderSb sr3 rwVa 0 2 ReadWrite)
+    expectOk "write marker in sr3 via holderSb" (writeGuest holderSb rwVa [| 0x5Auy; 0xA5uy |] 0 2)
+    revokeDomain ownerDom
+    check "sr3 survives owner revoke while holderSb mapped" (sr3.RefCount = 1 && not sr3.Freed && sr3.FreeCount = 0 && not sr3.HandleLive)
+    let marker = Array.zeroCreate<byte> 2
+    expectOk "holderSb still reads sr3 after owner revoke" (readGuest holderSb rwVa marker 0 2)
+    check "sr3 marker intact" (marker = [| 0x5Auy; 0xA5uy |])
+    kill holderSb
+    check "sr3 freed once when holderSb dies" (sr3.RefCount = 0 && sr3.Freed && sr3.FreeCount = 2 && root.UsedPages = 0)
+    revokeDomain root
+
 testDeriveAndBudget ()
 testSpawnValidation ()
 testDualCodeAndGuestMemory ()
@@ -996,6 +1153,7 @@ testHighCanonicalUserVas ()
 testThreadFsBaseAndCleanup ()
 testInSyscallGuestAccess ()
 testLazyVirtualReservations ()
+testSharedRegionDualVa ()
 
 printfn "PASS=%d FAIL=%d" passed failed
 if failed > 0 then exit 1

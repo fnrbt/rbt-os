@@ -153,6 +153,7 @@ type SegmentKind =
     | DualCodeWx
     | PrivateRwNx
     | LazyRwNx
+    | SharedAlias
 
 /// Per-page protection states (strictly no RWX).
 type PagePerm =
@@ -307,7 +308,21 @@ type UserProcessStop =
     | Faulted of vector: int * errorCode: int64 * faultLocation: int64
     | Killed
 
-type Region = {
+type SharedRegion = {
+    Owner: Domain
+    Pages: int
+    mutable RefCount: int
+    mutable HandleLive: bool
+    mutable Freed: bool
+    mutable FreeCount: int
+#if HOST_TEST
+    HostPages: byte[][]
+#else
+    Frames: KPtr[]
+#endif
+}
+
+and Region = {
     UserVa: int64
     Pages: int
     mutable Kind: SegmentKind
@@ -316,6 +331,8 @@ type Region = {
     mutable DefaultPerm: PagePerm
     SparsePerms: ResizeArray<struct (int * int * PagePerm)>
     mutable CommittedPages: int
+    mutable Shared: SharedRegion option
+    SharedOffsetPages: int
 #if HOST_TEST
     HostPages: byte[][]
     LazyHostPages: ResizeArray<struct (int * byte[])>
@@ -324,7 +341,7 @@ type Region = {
 #endif
 }
 
-type Domain = {
+and Domain = {
     mutable Generation: int64
     mutable Parent: Domain option
     mutable MemBudgetPages: int
@@ -337,6 +354,7 @@ type Domain = {
     mutable Active: bool
     Children: ResizeArray<Domain>
     Processes: ResizeArray<UserProc>
+    SharedRegions: ResizeArray<SharedRegion>
     mutable Mark: int
 #if !HOST_TEST
     mutable Gate: Ring3Gate option
@@ -484,6 +502,7 @@ let createRootWithThreads (memBudgetPages: int) (maxProcesses: int) (maxThreads:
         Active = true
         Children = ResizeArray<Domain>()
         Processes = ResizeArray<UserProc>()
+        SharedRegions = ResizeArray<SharedRegion>()
         Mark = 0
 #if !HOST_TEST
         Gate = None
@@ -541,6 +560,7 @@ let deriveWithThreads
             Active = true
             Children = ResizeArray<Domain>()
             Processes = ResizeArray<UserProc>()
+            SharedRegions = ResizeArray<SharedRegion>()
             Mark = 0
 #if !HOST_TEST
             Gate = parent.Gate
@@ -597,8 +617,27 @@ let private syncSupervisorIfNeeded (sb: UserProc) : unit =
         sb.SyncedSupervisorEpoch <- epoch
 #endif
 
+let private sharedRegionDecRef (sr: SharedRegion) : unit =
+    if sr.RefCount > 0 then
+        sr.RefCount <- sr.RefCount - 1
+    if sr.RefCount = 0 && not sr.Freed then
+        sr.Freed <- true
+#if HOST_TEST
+        for p = 0 to sr.HostPages.Length - 1 do
+            sr.HostPages.[p] <- [||]
+        sr.FreeCount <- sr.FreeCount + sr.Pages
+#else
+        for p = 0 to sr.Frames.Length - 1 do
+            if sr.Frames.[p] <> kptrNull then
+                pageFreeK sr.Frames.[p]
+                sr.Frames.[p] <- kptrNull
+                sr.FreeCount <- sr.FreeCount + 1
+#endif
+        if sr.Owner.Active then
+            sr.Owner.UsedPages <- sr.Owner.UsedPages - sr.Pages
+
 /// Free a user process's backing pages, kill all live threads, bump generation, and mark it dead.
-/// Does NOT touch owner accounting.
+/// Does NOT touch owner accounting (except releasing shared-region refs when their last ref drops).
 let private reapProcessPages (sb: UserProc) : int =
     if sb.Alive then
         sb.Alive <- false
@@ -632,17 +671,28 @@ let private reapProcessPages (sb: UserProc) : int =
             let pages = r.HostPages
             for p = 0 to pages.Length - 1 do
                 pages.[p] <- [||]
+            match r.Shared with
+            | Some sr ->
+                r.Shared <- None
+                sharedRegionDecRef sr
+            | None -> ()
             r.LazyHostPages.Clear()
             r.CommittedPages <- 0
 #else
         if sb.Root <> kptrNull then
-            // releaseUserPages skips non-present 0x400L (NoAccess) leaves; free those frames explicitly first.
+            // releaseUserPages skips non-present 0x400L (NoAccess) and umLoan (SharedAlias) leaves.
+            // Release shared-region refs and free owned NoAccess frames explicitly first.
             for i = 0 to sb.Regions.Count - 1 do
                 let r = sb.Regions.[i]
-                for p = 0 to r.Frames.Length - 1 do
-                    if r.Perms.[p] = NoAccess && r.Frames.[p] <> kptrNull then
-                        pageFreeK r.Frames.[p]
-                        r.Frames.[p] <- kptrNull
+                match r.Shared with
+                | Some sr ->
+                    r.Shared <- None
+                    sharedRegionDecRef sr
+                | None ->
+                    for p = 0 to r.Frames.Length - 1 do
+                        if r.Perms.[p] = NoAccess && r.Frames.[p] <> kptrNull then
+                            pageFreeK r.Frames.[p]
+                            r.Frames.[p] <- kptrNull
                 r.CommittedPages <- 0
             umFreeUserTable sb.Root 4
             sb.Root <- kptrNull
@@ -692,6 +742,13 @@ let revokeDomain (d: Domain) : unit =
                 let sb = cur.Processes.[last]
                 cur.Processes.RemoveAt last
                 reapProcessPages sb |> ignore
+            while cur.SharedRegions.Count > 0 do
+                let last = cur.SharedRegions.Count - 1
+                let sr = cur.SharedRegions.[last]
+                cur.SharedRegions.RemoveAt last
+                if sr.HandleLive then
+                    sr.HandleLive <- false
+                    sharedRegionDecRef sr
             while cur.Children.Count > 0 do
                 let last = cur.Children.Count - 1
                 let ch = cur.Children.[last]
@@ -847,6 +904,7 @@ let private defaultPermForKind (kind: SegmentKind) : PagePerm =
     match kind with
     | CodeRx | DualCodeWx -> ExecRead
     | PrivateRwNx | LazyRwNx -> ReadWrite
+    | SharedAlias -> ReadOnly
 
 let private pteFlagsForPerm (perm: PagePerm) : int64 =
     match perm with
@@ -855,11 +913,15 @@ let private pteFlagsForPerm (perm: PagePerm) : int64 =
     | ReadWrite -> rwNxPteFlags
     | ExecRead -> rxPteFlags
 
+/// Return the effective guest PTE flags for a `PagePerm` (strictly no RWX).
+let sharedPteFlags (perm: PagePerm) : int64 = pteFlagsForPerm perm
+
 let private regionPteFlags (kind: SegmentKind) : int64 =
     match kind with
     | CodeRx -> rxPteFlags
     | DualCodeWx -> rxPteFlags
     | PrivateRwNx | LazyRwNx -> rwNxPteFlags
+    | SharedAlias -> roNxPteFlags
 
 /// Return the effective guest PTE flags for a region kind (5L for RX/DualCodeWx, umNx ||| 7L for PrivateRwNx/LazyRwNx).
 let pteFlagsForKind (kind: SegmentKind) : int64 = regionPteFlags kind
@@ -945,6 +1007,8 @@ let private lazyRegionNew (userVa: int64) (pages: int) (defaultPerm: PagePerm) :
         DefaultPerm = defaultPerm
         SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
         CommittedPages = 0
+        Shared = None
+        SharedOffsetPages = 0
 #if HOST_TEST
         HostPages = [||]
         LazyHostPages = ResizeArray<struct (int * byte[])>()
@@ -1122,9 +1186,10 @@ let private validateSpawnSpec
             elif not (isAllowedAtRoot seg.UserVa seg.Pages) then
                 okErr <- Some InvalidAddress
             else
-                // Check InitialBytes length fits inside segment (LazyRwNx must have None).
+                // Check InitialBytes length fits inside segment (LazyRwNx must have None; SharedAlias disallowed in spawn).
                 let byteCap = int64 seg.Pages * pageSize64
                 match seg.Kind, seg.InitialBytes with
+                | SharedAlias, _ -> okErr <- Some InvalidSegment
                 | LazyRwNx, Some _ -> okErr <- Some InvalidSegment
                 | _, Some init when int64 init.Length > byteCap -> okErr <- Some InvalidSegment
                 | _ -> ()
@@ -1139,14 +1204,14 @@ let private validateSpawnSpec
                 if okErr = None && rangesOverlap seg.UserVa seg.Pages stackVa 1 then
                     match seg.Kind with
                     | PrivateRwNx -> stackCovered <- true
-                    | CodeRx | DualCodeWx | LazyRwNx -> okErr <- Some InvalidSegment
+                    | CodeRx | DualCodeWx | LazyRwNx | SharedAlias -> okErr <- Some InvalidSegment
                 // Check whether entryVa falls inside an executable segment.
                 if okErr = None then
                     let segEnd = seg.UserVa + int64 seg.Pages * pageSize64
                     if entryVa >= seg.UserVa && entryVa < segEnd then
                         match seg.Kind with
                         | CodeRx | DualCodeWx -> hasEntry <- true
-                        | PrivateRwNx | LazyRwNx -> okErr <- Some InvalidAddress
+                        | PrivateRwNx | LazyRwNx | SharedAlias -> okErr <- Some InvalidAddress
                 if okErr = None && seg.Kind <> LazyRwNx then
                     segPages <- segPages + seg.Pages
             i <- i + 1
@@ -1200,6 +1265,8 @@ let spawn
                             DefaultPerm = defaultPermForKind spec.Kind
                             SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
                             CommittedPages = 0
+                            Shared = None
+                            SharedOffsetPages = 0
                             HostPages = hostPages
                             LazyHostPages = ResizeArray<struct (int * byte[])>()
                         }
@@ -1213,6 +1280,8 @@ let spawn
                         DefaultPerm = ReadWrite
                         SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
                         CommittedPages = 0
+                        Shared = None
+                        SharedOffsetPages = 0
                         HostPages = [| Array.zeroCreate<byte> pageSize |]
                         LazyHostPages = ResizeArray<struct (int * byte[])>()
                     }
@@ -1292,6 +1361,8 @@ let spawn
                                         DefaultPerm = defaultPermForKind spec.Kind
                                         SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
                                         CommittedPages = 0
+                                        Shared = None
+                                        SharedOffsetPages = 0
                                         Frames = frames
                                     }
                             i <- i + 1
@@ -1312,6 +1383,8 @@ let spawn
                                     DefaultPerm = ReadWrite
                                     SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
                                     CommittedPages = 0
+                                    Shared = None
+                                    SharedOffsetPages = 0
                                     Frames = [| stackPage |]
                                 }
                         if not ok then
@@ -1375,7 +1448,7 @@ let private isWritableVa (sb: UserProc) (userVa: int64) : bool =
     else
         let r = sb.Regions.[rIdx]
         let pg = int ((userVa - r.UserVa) / pageSize64)
-        (r.Kind = PrivateRwNx || r.Kind = LazyRwNx) && regionPermAt r pg = ReadWrite
+        (r.Kind = PrivateRwNx || r.Kind = LazyRwNx || r.Kind = SharedAlias) && regionPermAt r pg = ReadWrite
 
 /// Query the current per-page permission at `userVa` without allocating or committing pages.
 let queryPagePerm (sb: UserProc) (userVa: int64) : PagePerm option =
@@ -1418,7 +1491,7 @@ let private validateGuestRange (sb: UserProc) (userVa: int64) (len: int) (requir
                         let within = int (rel64 &&& pageMask)
                         let perm = regionPermAt r pg
                         if requireWritable then
-                            if (r.Kind <> PrivateRwNx && r.Kind <> LazyRwNx) || perm <> ReadWrite then
+                            if (r.Kind <> PrivateRwNx && r.Kind <> LazyRwNx && r.Kind <> SharedAlias) || perm <> ReadWrite then
                                 err <- Some Denied
                         elif perm = NoAccess then
                             err <- Some Denied
@@ -1490,6 +1563,11 @@ let protectPages (sb: UserProc) (userVa: int64) (pageCount: int) (perm: PagePerm
                         err <- Some Denied
                     elif r.Kind = LazyRwNx && perm = ExecRead then
                         err <- Some Denied
+                    elif r.Kind = SharedAlias &&
+                         ((r.DefaultPerm = ExecRead && perm = ReadWrite) ||
+                          (r.DefaultPerm = ReadWrite && perm = ExecRead) ||
+                          (r.DefaultPerm = ReadOnly && (perm = ReadWrite || perm = ExecRead))) then
+                        err <- Some Denied
 #if !HOST_TEST
                     elif r.Kind <> LazyRwNx then
                         let mutable va = curVa
@@ -1528,7 +1606,8 @@ let protectPages (sb: UserProc) (userVa: int64) (pageCount: int) (perm: PagePerm
                             let va = applyVa + int64 p * pageSize64
                             let slot = umLeafSlot sb.Root (va * 1L<userva>)
                             let phys = int64 (paddrOfKva r.Frames.[pg]) &&& umPageAddressMask
-                            kWr64 slot 0<bytes> (phys ||| flags)
+                            let loanBit = if r.Kind = SharedAlias then umLoan else 0L
+                            kWr64 slot 0<bytes> (phys ||| flags ||| loanBit)
 #else
                             ignore flags
 #endif
@@ -1616,6 +1695,8 @@ let freeVirtualRegion (sb: UserProc) (userVa: int64) (pages: int) : Result<unit,
                                     DefaultPerm = r.DefaultPerm
                                     SparsePerms = sp
                                     CommittedPages = hp.Count
+                                    Shared = None
+                                    SharedOffsetPages = 0
                                     HostPages = [||]
                                     LazyHostPages = hp
                                 }
@@ -1631,6 +1712,8 @@ let freeVirtualRegion (sb: UserProc) (userVa: int64) (pages: int) : Result<unit,
                                     DefaultPerm = r.DefaultPerm
                                     SparsePerms = sp
                                     CommittedPages = cnt
+                                    Shared = None
+                                    SharedOffsetPages = 0
                                     Frames = [||]
                                 }
 #endif
@@ -1704,6 +1787,8 @@ let allocDualRegion (sb: UserProc) (userVa: int64) (pages: int) : Result<int, Us
                     DefaultPerm = ExecRead
                     SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
                     CommittedPages = 0
+                    Shared = None
+                    SharedOffsetPages = 0
                     HostPages = hostPages
                     LazyHostPages = ResizeArray<struct (int * byte[])>()
                 }
@@ -1748,6 +1833,8 @@ let allocDualRegion (sb: UserProc) (userVa: int64) (pages: int) : Result<int, Us
                             DefaultPerm = ExecRead
                             SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
                             CommittedPages = 0
+                            Shared = None
+                            SharedOffsetPages = 0
                             Frames = frames
                         }
                         sb.Regions.Add region
@@ -1764,7 +1851,7 @@ let sealRegionRx (sb: UserProc) (regionId: int) : Result<unit, UserProcessError>
     elif regionId < 0 || regionId >= sb.Regions.Count then Error NotFound
     else
         let r = sb.Regions.[regionId]
-        if r.IsImplicitStack || r.Kind = LazyRwNx then Error Denied
+        if r.IsImplicitStack || r.Kind = LazyRwNx || r.Kind = SharedAlias then Error Denied
         elif r.Kind = CodeRx then Ok ()
         else
 #if !HOST_TEST
@@ -1792,6 +1879,238 @@ let sealRegionRx (sb: UserProc) (regionId: int) : Result<unit, UserProcessError>
                     r.Perms.[p] <- ExecRead
             Ok ()
 #endif
+
+// ---- Refcounted shared-frame dual-VA mappings (strict W^X) ----------------
+
+let private sameShared (a: SharedRegion) (b: SharedRegion) : bool =
+    let saved = a.HandleLive
+    a.HandleLive <- not saved
+    let same = b.HandleLive = a.HandleLive
+    a.HandleLive <- saved
+    same
+
+let private findSharedIndex (owner: Domain) (sr: SharedRegion) : int =
+    let mutable idx = -1
+    let mutable i = 0
+    while i < owner.SharedRegions.Count && idx < 0 do
+        if sameShared owner.SharedRegions.[i] sr then idx <- i
+        i <- i + 1
+    idx
+
+/// Allocate a refcounted shared-frame backing object charged against `d.MemBudgetPages`.
+/// Frames stay alive until the handle is released AND every mapped alias is unmapped or reaped.
+let createSharedRegion (d: Domain) (pages: int) : Result<SharedRegion, UserProcessError> =
+    if not (domainChainActive d) then Error Revoked
+    elif pages <= 0 then Error InvalidSegment
+    elif pages > d.MemBudgetPages - d.UsedPages then Error BudgetExceeded
+    else
+#if HOST_TEST
+        let hostPages = Array.init pages (fun _ -> Array.zeroCreate<byte> pageSize)
+        let sr = {
+            Owner = d
+            Pages = pages
+            RefCount = 1
+            HandleLive = true
+            Freed = false
+            FreeCount = 0
+            HostPages = hostPages
+        }
+        d.UsedPages <- d.UsedPages + pages
+        d.SharedRegions.Add sr
+        Ok sr
+#else
+        let frames = Array.create pages kptrNull
+        let mutable ok = true
+        let mutable p = 0
+        while ok && p < pages do
+            let page = umTryNewPage ()
+            if page = kptrNull then
+                ok <- false
+            else
+                frames.[p] <- page
+                p <- p + 1
+        if not ok then
+            for q = 0 to p - 1 do
+                pageFreeK frames.[q]
+            Error BackendError
+        else
+            let sr = {
+                Owner = d
+                Pages = pages
+                RefCount = 1
+                HandleLive = true
+                Freed = false
+                FreeCount = 0
+                Frames = frames
+            }
+            d.UsedPages <- d.UsedPages + pages
+            d.SharedRegions.Add sr
+            Ok sr
+#endif
+
+/// Release the creator handle reference on `sr`. Idempotent.
+/// Existing mappings remain valid until unmapped or reaped; frames are freed and
+/// domain budget returned only when the final reference drops.
+let releaseSharedRegion (sr: SharedRegion) : unit =
+    if sr.HandleLive then
+        sr.HandleLive <- false
+        if sr.Owner.Active then
+            let idx = findSharedIndex sr.Owner sr
+            if idx >= 0 then
+                sr.Owner.SharedRegions.RemoveAt idx
+        sharedRegionDecRef sr
+
+let private hasRegionOverlap (sb: UserProc) (userVa: int64) (pages: int) : bool =
+    let mutable overlaps = false
+    let mutable i = 0
+    while i < sb.Regions.Count && not overlaps do
+        let r = sb.Regions.[i]
+        if rangesOverlap userVa pages r.UserVa r.Pages then overlaps <- true
+        i <- i + 1
+    overlaps
+
+/// Map a subrange `[offsetPages, offsetPages + mapPages)` of `sr` into `sb` at `userVa`
+/// with a single strict-W^X `PagePerm` (`ExecRead`, `ReadWrite`, `ReadOnly`, or `NoAccess`).
+/// On kernel builds, leaf PTEs carry `umLoan` so `umFreeUserTable` never double-frees shared frames.
+let mapSharedRegion
+    (sb: UserProc)
+    (sr: SharedRegion)
+    (userVa: int64)
+    (offsetPages: int)
+    (mapPages: int)
+    (perm: PagePerm)
+    : Result<int, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif not sr.HandleLive || sr.Freed || not (domainChainActive sr.Owner) then Error Revoked
+    elif mapPages <= 0 || offsetPages < 0 || offsetPages > sr.Pages - mapPages then Error InvalidSegment
+    elif (userVa &&& pageMask) <> 0L then Error InvalidSegment
+    elif not (isAllowedForProcess sb userVa mapPages) then Error InvalidAddress
+    elif hasRegionOverlap sb userVa mapPages then Error InvalidSegment
+    else
+#if HOST_TEST
+        let aliasPages = Array.init mapPages (fun p -> sr.HostPages.[offsetPages + p])
+        let region = {
+            UserVa = userVa
+            Pages = mapPages
+            Kind = SharedAlias
+            IsImplicitStack = false
+            Perms = Array.create mapPages perm
+            DefaultPerm = perm
+            SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+            CommittedPages = 0
+            Shared = Some sr
+            SharedOffsetPages = offsetPages
+            HostPages = aliasPages
+            LazyHostPages = ResizeArray<struct (int * byte[])>()
+        }
+        sr.RefCount <- sr.RefCount + 1
+        sb.Regions.Add region
+        Ok (sb.Regions.Count - 1)
+#else
+        if sb.Root = kptrNull then Error BackendError
+        else
+            let flags = pteFlagsForPerm perm ||| umLoan
+            let aliasFrames = Array.create mapPages kptrNull
+            let mutable ok = true
+            let mutable p = 0
+            while ok && p < mapPages do
+                let frame = sr.Frames.[offsetPages + p]
+                let va = (userVa + int64 p * pageSize64) * 1L<userva>
+                if frame = kptrNull || not (umTryMapUserPage sb.Root va (paddrOfKva frame) flags) then
+                    ok <- false
+                else
+                    aliasFrames.[p] <- frame
+                    p <- p + 1
+            if not ok then
+                for q = 0 to p - 1 do
+                    let va = (userVa + int64 q * pageSize64) * 1L<userva>
+                    let slot = umLeafSlot sb.Root va
+                    if slot <> kptrNull then
+                        kWr64 slot 0<bytes> 0L
+                Error BackendError
+            else
+                let region = {
+                    UserVa = userVa
+                    Pages = mapPages
+                    Kind = SharedAlias
+                    IsImplicitStack = false
+                    Perms = Array.create mapPages perm
+                    DefaultPerm = perm
+                    SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+                    CommittedPages = 0
+                    Shared = Some sr
+                    SharedOffsetPages = offsetPages
+                    Frames = aliasFrames
+                }
+                sr.RefCount <- sr.RefCount + 1
+                sb.Regions.Add region
+                Ok (sb.Regions.Count - 1)
+#endif
+
+/// Unmap a `SharedAlias` region whose base matches `userVa`, clearing its leaf PTEs
+/// and decrementing the backing `SharedRegion` refcount.
+let unmapSharedRegion (sb: UserProc) (userVa: int64) : Result<unit, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif (userVa &&& pageMask) <> 0L || not (isAllowedForProcess sb userVa 1) then Error InvalidAddress
+    else
+        let mutable idx = -1
+        let mutable i = 0
+        while i < sb.Regions.Count && idx < 0 do
+            let r = sb.Regions.[i]
+            if r.UserVa = userVa && r.Kind = SharedAlias then
+                idx <- i
+            i <- i + 1
+        if idx < 0 then Error NotFound
+        else
+            let r = sb.Regions.[idx]
+            sb.Regions.RemoveAt idx
+#if HOST_TEST
+            for p = 0 to r.HostPages.Length - 1 do
+                r.HostPages.[p] <- [||]
+#else
+            if sb.Root <> kptrNull then
+                for p = 0 to r.Pages - 1 do
+                    let va = (r.UserVa + int64 p * pageSize64) * 1L<userva>
+                    let slot = umLeafSlot sb.Root va
+                    if slot <> kptrNull then
+                        kWr64 slot 0<bytes> 0L
+            for p = 0 to r.Frames.Length - 1 do
+                r.Frames.[p] <- kptrNull
+#endif
+            match r.Shared with
+            | Some sr ->
+                r.Shared <- None
+                sharedRegionDecRef sr
+            | None -> ()
+            Ok ()
+
+/// Atomically map two separate non-overlapping canonical VAs backed by the exact same
+/// physical frames of `sr`: `rxVa` as `ExecRead` (`rxPteFlags`, no write) and `rwVa` as
+/// `ReadWrite` (`rwNxPteFlags`, no exec). Never maps `RWX`.
+let mapDualSharedPair
+    (sb: UserProc)
+    (sr: SharedRegion)
+    (rxVa: int64)
+    (rwVa: int64)
+    (offsetPages: int)
+    (mapPages: int)
+    : Result<int * int, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif not sr.HandleLive || sr.Freed || not (domainChainActive sr.Owner) then Error Revoked
+    elif mapPages <= 0 || offsetPages < 0 || offsetPages > sr.Pages - mapPages then Error InvalidSegment
+    elif (rxVa &&& pageMask) <> 0L || (rwVa &&& pageMask) <> 0L then Error InvalidSegment
+    elif not (isAllowedForProcess sb rxVa mapPages) || not (isAllowedForProcess sb rwVa mapPages) then Error InvalidAddress
+    elif rangesOverlap rxVa mapPages rwVa mapPages then Error InvalidSegment
+    else
+        match mapSharedRegion sb sr rxVa offsetPages mapPages ExecRead with
+        | Error e -> Error e
+        | Ok rxId ->
+            match mapSharedRegion sb sr rwVa offsetPages mapPages ReadWrite with
+            | Error e ->
+                unmapSharedRegion sb rxVa |> ignore
+                Error e
+            | Ok rwId ->
+                Ok (rxId, rwId)
 
 /// Register an executable ring-3 `#PF` fault upcall handler in `sb`.
 let registerFaultUpcall (sb: UserProc) (handlerVa: int64) : Result<unit, UserProcessError> =

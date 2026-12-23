@@ -316,6 +316,61 @@ int rbt_pal_pipe_map(uint64_t pipe_cap, uint64_t *out_va, uint64_t *out_bytes) {
         (int64_t)(uintptr_t)out_bytes));
 }
 
+int rbt_pal_surface_map(uint64_t surface_cap, rbt_pal_surface_info_t *out_info) {
+    if (surface_cap == 0ULL || out_info == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall2(
+        RBT_SYS_SURFACE_MAP,
+        (int64_t)surface_cap,
+        (int64_t)(uintptr_t)out_info));
+}
+
+int64_t rbt_pal_memfd_create(size_t page_count, uint32_t flags) {
+    if (page_count == 0 || page_count > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall2(
+        RBT_SYS_MEMFD_CREATE,
+        (int64_t)page_count,
+        (int64_t)flags);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int rbt_pal_memfd_map(
+    int64_t memfd_handle,
+    uint64_t hint_va,
+    size_t offset_pages,
+    size_t page_count,
+    uint32_t prot,
+    uint64_t *out_va)
+{
+    if (memfd_handle < 0 ||
+        page_count == 0 ||
+        page_count > (size_t)INT64_MAX ||
+        offset_pages > (size_t)INT64_MAX ||
+        !rbt_is_valid_prot(prot) ||
+        out_va == NULL ||
+        (hint_va != 0ULL && (hint_va & 4095ULL) != 0ULL)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall6(
+        RBT_SYS_MEMFD_MAP,
+        memfd_handle,
+        (int64_t)hint_va,
+        (int64_t)offset_pages,
+        (int64_t)page_count,
+        (int64_t)prot,
+        (int64_t)(uintptr_t)out_va));
+}
+
 int rbt_pal_clock_now_ns(uint64_t *out_ns) {
     if (out_ns == NULL) {
         rbt_set_errno(RBT_EINVAL);

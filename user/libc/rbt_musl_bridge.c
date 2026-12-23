@@ -33,6 +33,9 @@
 #ifndef EOVERFLOW
 #define EOVERFLOW 75
 #endif
+#ifndef EMFILE
+#define EMFILE 24
+#endif
 
 /* --------------------------------------------------------------------------
  * Linux x86-64 syscall numbers
@@ -170,6 +173,7 @@
 #define RBT_NR_PRLIMIT64          302L
 #define RBT_NR_RENAMEAT2          316L
 #define RBT_NR_GETRANDOM          318L
+#define RBT_NR_MEMFD_CREATE       319L
 #define RBT_NR_STATX              332L
 #define RBT_NR_CLONE3             435L
 #define RBT_NR_FACCESSAT2         439L
@@ -186,8 +190,22 @@
 #define RBT_LX_PROT_READ          0x1U
 #define RBT_LX_PROT_WRITE         0x2U
 #define RBT_LX_PROT_EXEC          0x4U
+#define RBT_LX_MAP_SHARED         0x01U
+#define RBT_LX_MAP_PRIVATE        0x02U
 #define RBT_LX_MAP_FIXED          0x10U
 #define RBT_LX_MAP_ANONYMOUS      0x20U
+
+#define RBT_LX_MFD_CLOEXEC        0x0001U
+#define RBT_LX_MFD_ALLOW_SEALING  0x0002U
+
+#define RBT_LX_SEGV_MAPERR        1
+#define RBT_LX_SEGV_ACCERR        2
+
+#define RBT_LX_S_IFLNK            0120000U
+#define RBT_LX_S_IFREG            0100000U
+
+#define RBT_LX_PROC_BUF_MAX       512U
+#define RBT_LX_PROC_EXE_PATH      "/app/coreclr-host"
 
 #define RBT_LX_MADVISE_NORMAL     0
 #define RBT_LX_MADVISE_RANDOM     1
@@ -416,6 +434,22 @@ typedef struct rbt_dir_fd_state {
     char     path[RBT_POSIX_PATH_MAX];
 } rbt_dir_fd_state_t;
 
+typedef struct rbt_memfd_entry {
+    bool     active;
+    int64_t  handle;
+    size_t   size_bytes;
+    size_t   pages;
+    uint32_t flags;
+    char     name[32];
+} rbt_memfd_entry_t;
+
+typedef struct rbt_proc_fd_entry {
+    bool   active;
+    size_t offset;
+    size_t len;
+    char   buf[RBT_LX_PROC_BUF_MAX];
+} rbt_proc_fd_entry_t;
+
 typedef struct rbt_musl_state {
     int64_t            pid;
     int64_t            ppid;
@@ -437,6 +471,8 @@ typedef struct rbt_musl_state {
     uint64_t                  mempipe_va;
     uint64_t                  mempipe_bytes;
     bool                      mempipe_active;
+    rbt_memfd_entry_t         memfds[RBT_MEMFD_MAX];
+    rbt_proc_fd_entry_t       proc_fds[RBT_PROC_MAX_FDS];
     rbt_dir_fd_state_t        dirs[RBT_POSIX_MAX_FDS];
 } rbt_musl_state_t;
 
@@ -807,15 +843,430 @@ int rbt_musl_bridge_mempipe_fd(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * #PF -> SIGSEGV ucontext_t translation helpers
+ * -------------------------------------------------------------------------- */
+int rbt_musl_translate_pf_to_sigsegv(
+    uint64_t fault_va,
+    uint64_t error_code,
+    const rbt_ucontext_t *src_uctx,
+    rbt_musl_sigsegv_info_t *out_info)
+{
+    if (out_info == NULL) {
+        return -EINVAL;
+    }
+    (void)memset(out_info, 0, sizeof(*out_info));
+    uint64_t eff_va = fault_va;
+    if (src_uctx != NULL) {
+        if (src_uctx->magic != RBT_UCONTEXT_MAGIC ||
+            src_uctx->version != RBT_UCONTEXT_VERSION) {
+            return -EINVAL;
+        }
+        if (eff_va == 0ULL && src_uctx->fault_addr != 0ULL) {
+            eff_va = src_uctx->fault_addr;
+        }
+        out_info->rip = src_uctx->rip;
+        out_info->rsp = src_uctx->rsp;
+        out_info->rbp = src_uctx->rbp;
+        out_info->rax = src_uctx->rax;
+        out_info->rbx = src_uctx->rbx;
+        out_info->rcx = src_uctx->rcx;
+        out_info->rdx = src_uctx->rdx;
+        out_info->rsi = src_uctx->rsi;
+        out_info->rdi = src_uctx->rdi;
+        out_info->r8  = src_uctx->r8;
+        out_info->r9  = src_uctx->r9;
+        out_info->r10 = src_uctx->r10;
+        out_info->r11 = src_uctx->r11;
+        out_info->r12 = src_uctx->r12;
+        out_info->r13 = src_uctx->r13;
+        out_info->r14 = src_uctx->r14;
+        out_info->r15 = src_uctx->r15;
+        out_info->rflags = (src_uctx->rflags & RBT_RFLAGS_USER_SAFE_MASK) |
+                           RBT_RFLAGS_FORCED_BITS;
+    }
+    out_info->si_signo = RBT_SIGSEGV;
+    out_info->si_errno = 0;
+    out_info->si_code = ((error_code & 1ULL) != 0ULL) ? RBT_LX_SEGV_ACCERR : RBT_LX_SEGV_MAPERR;
+    out_info->si_addr = eff_va;
+    out_info->err = error_code;
+    return 0;
+}
+
+int rbt_musl_dispatch_pf_sigsegv(
+    uint64_t fault_va,
+    uint64_t error_code,
+    rbt_ucontext_t *uctx)
+{
+    rbt_posix_sig_ctx_t *sig = rbt_posix_get_sig_ctx();
+    if (sig == NULL) {
+        return -EACCES;
+    }
+    rbt_musl_sigsegv_info_t info_x;
+    int trc = rbt_musl_translate_pf_to_sigsegv(fault_va, error_code, uctx, &info_x);
+    if (trc != 0) {
+        return trc;
+    }
+    rbt_siginfo_t si;
+    (void)memset(&si, 0, sizeof(si));
+    si.si_signo = info_x.si_signo;
+    si.si_errno = info_x.si_errno;
+    si.si_code = info_x.si_code;
+    si.si_tid = (int32_t)g_state.tid;
+    si.si_addr = info_x.si_addr;
+    si.si_err_code = info_x.err;
+    if (uctx != NULL) {
+        uctx->signo = RBT_SIGSEGV;
+        uctx->fault_addr = info_x.si_addr;
+        uctx->err_code = info_x.err;
+        uctx->rflags = info_x.rflags;
+    }
+    return rbt_posix_sig_dispatch(sig, RBT_SIGSEGV, &si, uctx);
+}
+
+/* --------------------------------------------------------------------------
+ * Synthetic read-only /proc entries (freestanding, zero libc printf deps)
+ * -------------------------------------------------------------------------- */
+typedef struct rbt_strbuf {
+    char  *dst;
+    size_t cap;
+    size_t len;
+} rbt_strbuf_t;
+
+static void sb_putc(rbt_strbuf_t *sb, char c) {
+    if (sb->len + 1U < sb->cap) {
+        sb->dst[sb->len] = c;
+    }
+    sb->len++;
+}
+
+static void sb_puts(rbt_strbuf_t *sb, const char *s) {
+    if (s == NULL) {
+        return;
+    }
+    while (*s != '\0') {
+        sb_putc(sb, *s++);
+    }
+}
+
+static void sb_putu(rbt_strbuf_t *sb, uint64_t v) {
+    char tmp[24];
+    size_t n = 0U;
+    if (v == 0ULL) {
+        sb_putc(sb, '0');
+        return;
+    }
+    while (v > 0ULL && n < sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    }
+    while (n > 0U) {
+        sb_putc(sb, tmp[--n]);
+    }
+}
+
+static void sb_puti(rbt_strbuf_t *sb, int64_t v) {
+    if (v < 0) {
+        sb_putc(sb, '-');
+        sb_putu(sb, (uint64_t)(-(v + 1)) + 1ULL);
+    } else {
+        sb_putu(sb, (uint64_t)v);
+    }
+}
+
+static bool is_proc_fd(int fd) {
+    return fd >= RBT_PROC_FD_BASE &&
+           fd < RBT_PROC_FD_BASE + (int)RBT_PROC_MAX_FDS &&
+           g_state.proc_fds[fd - RBT_PROC_FD_BASE].active;
+}
+
+static bool is_memfd_fd(int fd) {
+    return fd >= RBT_MEMFD_FD_BASE &&
+           fd < RBT_MEMFD_FD_BASE + (int)RBT_MEMFD_MAX &&
+           g_state.memfds[fd - RBT_MEMFD_FD_BASE].active;
+}
+
+enum {
+    RBT_PROC_NONE = 0,
+    RBT_PROC_MEMINFO,
+    RBT_PROC_SELF_STAT,
+    RBT_PROC_SELF_STATM,
+    RBT_PROC_SELF_STATUS,
+    RBT_PROC_SELF_MAPS,
+    RBT_PROC_SELF_EXE
+};
+
+static bool match_proc_pid_prefix(const char *path, const char **out_rest) {
+    if (strncmp(path, "/proc/self/", 11U) == 0) {
+        *out_rest = path + 11U;
+        return true;
+    }
+    if (strncmp(path, "/proc/", 6U) != 0) {
+        return false;
+    }
+    const char *p = path + 6U;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    int64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (val > 1000000000LL) {
+            return false;
+        }
+        val = val * 10 + (int64_t)(*p - '0');
+        p++;
+    }
+    if (*p != '/' || val != g_state.pid) {
+        return false;
+    }
+    *out_rest = p + 1U;
+    return true;
+}
+
+static int classify_proc_path(const char *path) {
+    if (path == NULL || strncmp(path, "/proc/", 6U) != 0) {
+        return RBT_PROC_NONE;
+    }
+    if (strcmp(path, "/proc/meminfo") == 0) {
+        return RBT_PROC_MEMINFO;
+    }
+    const char *rest = NULL;
+    if (!match_proc_pid_prefix(path, &rest)) {
+        return RBT_PROC_NONE;
+    }
+    if (strcmp(rest, "stat") == 0) return RBT_PROC_SELF_STAT;
+    if (strcmp(rest, "statm") == 0) return RBT_PROC_SELF_STATM;
+    if (strcmp(rest, "status") == 0) return RBT_PROC_SELF_STATUS;
+    if (strcmp(rest, "maps") == 0) return RBT_PROC_SELF_MAPS;
+    if (strcmp(rest, "exe") == 0) return RBT_PROC_SELF_EXE;
+    return RBT_PROC_NONE;
+}
+
+static size_t format_proc_content(int kind, char *dst, size_t cap) {
+    rbt_strbuf_t sb = { dst, cap, 0U };
+    const char *comm = g_state.comm[0] ? g_state.comm : "rbt-guest";
+    switch (kind) {
+    case RBT_PROC_MEMINFO:
+        sb_puts(&sb, "MemTotal:         524288 kB\n");
+        sb_puts(&sb, "MemFree:          393216 kB\n");
+        sb_puts(&sb, "MemAvailable:     393216 kB\n");
+        sb_puts(&sb, "Buffers:               0 kB\n");
+        sb_puts(&sb, "Cached:                0 kB\n");
+        sb_puts(&sb, "SwapTotal:             0 kB\n");
+        sb_puts(&sb, "SwapFree:              0 kB\n");
+        break;
+    case RBT_PROC_SELF_STAT:
+        sb_puti(&sb, g_state.pid);
+        sb_puts(&sb, " (");
+        sb_puts(&sb, comm);
+        sb_puts(&sb, ") R ");
+        sb_puti(&sb, g_state.ppid);
+        sb_puts(&sb, " ");
+        sb_puti(&sb, g_state.pid);
+        sb_puts(&sb, " ");
+        sb_puti(&sb, g_state.pid);
+        sb_puts(&sb, " 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 16777216 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+        break;
+    case RBT_PROC_SELF_STATM:
+        sb_puts(&sb, "4096 1024 0 256 0 1024 0\n");
+        break;
+    case RBT_PROC_SELF_STATUS:
+        sb_puts(&sb, "Name:\t");
+        sb_puts(&sb, comm);
+        sb_puts(&sb, "\nState:\tR (running)\nTgid:\t");
+        sb_puti(&sb, g_state.pid);
+        sb_puts(&sb, "\nPid:\t");
+        sb_puti(&sb, g_state.pid);
+        sb_puts(&sb, "\nPPid:\t");
+        sb_puti(&sb, g_state.ppid);
+        sb_puts(&sb, "\nUid:\t");
+        sb_putu(&sb, g_state.uid);
+        sb_puts(&sb, "\t");
+        sb_putu(&sb, g_state.uid);
+        sb_puts(&sb, "\t");
+        sb_putu(&sb, g_state.uid);
+        sb_puts(&sb, "\t");
+        sb_putu(&sb, g_state.uid);
+        sb_puts(&sb, "\nGid:\t");
+        sb_putu(&sb, g_state.gid);
+        sb_puts(&sb, "\t");
+        sb_putu(&sb, g_state.gid);
+        sb_puts(&sb, "\t");
+        sb_putu(&sb, g_state.gid);
+        sb_puts(&sb, "\t");
+        sb_putu(&sb, g_state.gid);
+        sb_puts(&sb, "\nVmSize:\t   16384 kB\nVmRSS:\t    4096 kB\nThreads:\t1\n");
+        break;
+    case RBT_PROC_SELF_MAPS:
+        sb_puts(&sb, "8000010000-8000020000 r-xp 00000000 00:00 0 ");
+        sb_puts(&sb, RBT_LX_PROC_EXE_PATH);
+        sb_puts(&sb, "\n803fff0000-8040000000 rw-p 00000000 00:00 0 [stack]\n");
+        break;
+    case RBT_PROC_SELF_EXE:
+        sb_puts(&sb, RBT_LX_PROC_EXE_PATH);
+        break;
+    default:
+        break;
+    }
+    if (sb.len >= cap) {
+        if (cap > 0U) {
+            dst[cap - 1U] = '\0';
+            return cap - 1U;
+        }
+        return 0U;
+    }
+    dst[sb.len] = '\0';
+    return sb.len;
+}
+
+static long proc_open_synth(int kind, uint32_t flags) {
+    if ((flags & RBT_O_ACCMODE) != RBT_O_RDONLY) {
+        return -EACCES;
+    }
+    if (kind == RBT_PROC_SELF_EXE) {
+        /* Opening /proc/self/exe directly is not backed by an asset fd. */
+        return -EACCES;
+    }
+    for (size_t i = 0U; i < RBT_PROC_MAX_FDS; i++) {
+        if (!g_state.proc_fds[i].active) {
+            rbt_proc_fd_entry_t *e = &g_state.proc_fds[i];
+            e->active = true;
+            e->offset = 0U;
+            e->len = format_proc_content(kind, e->buf, sizeof(e->buf));
+            return (long)(RBT_PROC_FD_BASE + (int)i);
+        }
+    }
+    return -EMFILE;
+}
+
+static long proc_read_slice(rbt_proc_fd_entry_t *e, void *buf, size_t count,
+                            size_t off, bool advance) {
+    if (buf == NULL && count > 0U) {
+        return -EFAULT;
+    }
+    if (off >= e->len || count == 0U) {
+        return 0L;
+    }
+    size_t avail = e->len - off;
+    size_t take = (count < avail) ? count : avail;
+    (void)memcpy(buf, e->buf + off, take);
+    if (advance) {
+        e->offset = off + take;
+    }
+    return (long)take;
+}
+
+static void fill_proc_kstat(int kind, size_t size_bytes, struct rbt_kstat *kst) {
+    (void)memset(kst, 0, sizeof(*kst));
+    kst->st_dev = 4ULL;
+    kst->st_ino = (uint64_t)(1000 + kind);
+    kst->st_nlink = 1ULL;
+    kst->st_mode = (kind == RBT_PROC_SELF_EXE) ? (RBT_LX_S_IFLNK | 0777U)
+                                               : (RBT_LX_S_IFREG | 0444U);
+    kst->st_uid = g_state.uid;
+    kst->st_gid = g_state.gid;
+    kst->st_size = (int64_t)size_bytes;
+    kst->st_blksize = 4096;
+    kst->st_blocks = (size_bytes > 0U) ? (int64_t)((size_bytes + 511U) / 512U) : 0;
+}
+
+/* --------------------------------------------------------------------------
+ * memfd_create + ftruncate + mmap(MAP_SHARED) helpers
+ * -------------------------------------------------------------------------- */
+static long sys_memfd_create_impl(const rbt_pal_backend_t *pal,
+                                  const char *name, uint32_t flags) {
+    if (pal == NULL) {
+        return -EACCES;
+    }
+    if (name == NULL) {
+        return -EFAULT;
+    }
+    if ((flags & ~(RBT_LX_MFD_CLOEXEC | RBT_LX_MFD_ALLOW_SEALING)) != 0U) {
+        return -EINVAL;
+    }
+    for (size_t i = 0U; i < RBT_MEMFD_MAX; i++) {
+        if (!g_state.memfds[i].active) {
+            rbt_memfd_entry_t *e = &g_state.memfds[i];
+            (void)memset(e, 0, sizeof(*e));
+            e->active = true;
+            e->handle = -1;
+            e->flags = flags;
+            size_t n = 0U;
+            while (n + 1U < sizeof(e->name) && name[n] != '\0') {
+                e->name[n] = name[n];
+                n++;
+            }
+            e->name[n] = '\0';
+            return (long)(RBT_MEMFD_FD_BASE + (int)i);
+        }
+    }
+    return -EMFILE;
+}
+
+static long sys_memfd_ftruncate_impl(const rbt_pal_backend_t *pal, int fd, int64_t length) {
+    if (pal == NULL) {
+        return -EACCES;
+    }
+    if (length < 0) {
+        return -EINVAL;
+    }
+    rbt_memfd_entry_t *e = &g_state.memfds[fd - RBT_MEMFD_FD_BASE];
+    if (length == 0) {
+        e->size_bytes = 0U;
+        return 0L;
+    }
+    uint64_t ulen = (uint64_t)length;
+    if (ulen > UINT64_MAX - (RBT_LX_PAGE_SIZE - 1U)) {
+        return -EINVAL;
+    }
+    size_t need_pages = (size_t)((ulen + (RBT_LX_PAGE_SIZE - 1U)) / RBT_LX_PAGE_SIZE);
+    if (e->handle < 0) {
+        int64_t h = -1;
+        int err = 0;
+        if (g_state.mem_ops != NULL && g_state.mem_ops->memfd_create != NULL) {
+            h = g_state.mem_ops->memfd_create(g_state.mem_ops->user, need_pages, e->flags, &err);
+            if (h < 0) {
+                return neg_err(err > 0 ? err : ENOMEM);
+            }
+        }
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+        else if (pal == rbt_pal_default_backend()) {
+            uint64_t saved = rbt_musl_save_fs8();
+            h = rbt_pal_memfd_create(need_pages, e->flags);
+            if (h < 0) {
+                return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+            }
+            rbt_musl_restore_fs8(saved);
+        }
+#endif
+        else {
+            return -ENOSYS;
+        }
+        e->handle = h;
+        e->pages = need_pages;
+        e->size_bytes = (size_t)ulen;
+        return 0L;
+    }
+    if (need_pages <= e->pages) {
+        e->size_bytes = (size_t)ulen;
+        return 0L;
+    }
+    return -EINVAL;
+}
+
+/* --------------------------------------------------------------------------
  * Internal syscall handlers
  * -------------------------------------------------------------------------- */
 static long sys_openat_impl(rbt_posix_ctx_t *ctx, long dirfd, const char *path,
                             uint32_t flags, uint32_t mode) {
-    if (ctx == NULL) {
-        return -EACCES;
-    }
     if (path == NULL) {
         return -EFAULT;
+    }
+    int pkind = classify_proc_path(path);
+    if (pkind != RBT_PROC_NONE) {
+        return proc_open_synth(pkind, flags);
+    }
+    if (ctx == NULL) {
+        return -EACCES;
     }
     char abs_path[RBT_POSIX_PATH_MAX];
     int rc = resolve_abs_path(ctx, dirfd, path, abs_path, NULL);
@@ -1148,6 +1599,55 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
         }
         return (long)(g_state.mempipe_va + offset);
     }
+    if (is_memfd_fd(fd)) {
+        if ((flags & RBT_LX_MAP_ANONYMOUS) != 0U) {
+            return -EINVAL;
+        }
+        if ((flags & RBT_LX_MAP_SHARED) == 0U) {
+            return -EINVAL;
+        }
+        rbt_memfd_entry_t *e = &g_state.memfds[fd - RBT_MEMFD_FD_BASE];
+        if (e->handle < 0 || e->pages == 0U) {
+            return -EINVAL;
+        }
+        size_t off_pages = (size_t)(offset / RBT_LX_PAGE_SIZE);
+        if (length > SIZE_MAX - (RBT_LX_PAGE_SIZE - 1U)) {
+            return -EINVAL;
+        }
+        size_t map_pages = (length + (RBT_LX_PAGE_SIZE - 1U)) / RBT_LX_PAGE_SIZE;
+        if (map_pages == 0U || off_pages >= e->pages || map_pages > e->pages - off_pages) {
+            return -EINVAL;
+        }
+        if ((flags & RBT_LX_MAP_FIXED) != 0U && addr != 0ULL &&
+            (addr & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
+            return -EINVAL;
+        }
+        uint64_t hint_va = ((flags & RBT_LX_MAP_FIXED) != 0U) ? addr : 0ULL;
+        uint64_t mapped_va = 0ULL;
+        int err = 0;
+        if (g_state.mem_ops != NULL && g_state.mem_ops->memfd_map != NULL) {
+            int rc = g_state.mem_ops->memfd_map(
+                g_state.mem_ops->user, e->handle, hint_va,
+                off_pages, map_pages, rbt_prot, &mapped_va, &err);
+            if (rc < 0) {
+                return neg_err(err > 0 ? err : EINVAL);
+            }
+            return (long)mapped_va;
+        }
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+        if (pal == rbt_pal_default_backend()) {
+            uint64_t saved = rbt_musl_save_fs8();
+            int rc = rbt_pal_memfd_map(
+                e->handle, hint_va, off_pages, map_pages, rbt_prot, &mapped_va);
+            if (rc < 0) {
+                return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+            }
+            rbt_musl_restore_fs8(saved);
+            return (long)mapped_va;
+        }
+#endif
+        return -ENOSYS;
+    }
     if ((flags & RBT_LX_MAP_ANONYMOUS) == 0U || fd >= 0) {
         return -ENOSYS;
     }
@@ -1208,6 +1708,15 @@ static long sys_munmap_impl(const rbt_pal_backend_t *pal, void *addr, size_t len
         return 0L;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
+    if (g_state.mem_ops != NULL && g_state.mem_ops->memfd_unmap != NULL) {
+        int mrc = g_state.mem_ops->memfd_unmap(g_state.mem_ops->user, addr, pages);
+        if (mrc == 0) {
+            return 0L;
+        }
+        if (mrc != -ENOENT) {
+            return neg_err(mrc < -1 ? -mrc : EINVAL);
+        }
+    }
     if (g_state.mem_ops != NULL && g_state.mem_ops->free_pages != NULL) {
         int rc = g_state.mem_ops->free_pages(g_state.mem_ops->user, addr, pages);
         return (rc < 0) ? neg_err(rc < -1 ? -rc : EINVAL) : 0L;
@@ -1402,6 +1911,10 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
      * FS / FD / Dir / IO / Pipe / Poll / Select / Epoll / Eventfd
      * ------------------------------------------------------------------ */
     case RBT_NR_READ:
+        if (is_proc_fd((int)a1)) {
+            rbt_proc_fd_entry_t *e = &g_state.proc_fds[(int)a1 - RBT_PROC_FD_BASE];
+            return proc_read_slice(e, (void *)(uintptr_t)a2, (size_t)a3, e->offset, true);
+        }
         if (posix == NULL) return -EACCES;
         {
             int64_t r = rbt_posix_read(posix, (int)a1, (void *)(uintptr_t)a2, (size_t)a3);
@@ -1409,6 +1922,7 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         }
 
     case RBT_NR_WRITE:
+        if (is_proc_fd((int)a1)) return -EACCES;
         if (posix == NULL) return -EACCES;
         {
             int64_t r = rbt_posix_write(posix, (int)a1, (const void *)(uintptr_t)a2, (size_t)a3);
@@ -1416,12 +1930,32 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         }
 
     case RBT_NR_READV:
+        if (is_proc_fd((int)a1)) {
+            rbt_proc_fd_entry_t *e = &g_state.proc_fds[(int)a1 - RBT_PROC_FD_BASE];
+            const struct rbt_kiovec *iov = (const struct rbt_kiovec *)(uintptr_t)a2;
+            int iovcnt = (int)a3;
+            if (iovcnt < 0 || (iovcnt > 0 && iov == NULL)) return -EINVAL;
+            long total = 0;
+            for (int i = 0; i < iovcnt; i++) {
+                long n = proc_read_slice(e, iov[i].iov_base, iov[i].iov_len, e->offset, true);
+                if (n < 0) return (total > 0) ? total : n;
+                total += n;
+                if ((size_t)n < iov[i].iov_len) break;
+            }
+            return total;
+        }
         return sys_readv_impl(posix, (int)a1, (const struct rbt_kiovec *)(uintptr_t)a2, (int)a3);
 
     case RBT_NR_WRITEV:
+        if (is_proc_fd((int)a1)) return -EACCES;
         return sys_writev_impl(posix, (int)a1, (const struct rbt_kiovec *)(uintptr_t)a2, (int)a3);
 
     case RBT_NR_PREAD64:
+        if (is_proc_fd((int)a1)) {
+            if ((int64_t)a4 < 0) return -EINVAL;
+            rbt_proc_fd_entry_t *e = &g_state.proc_fds[(int)a1 - RBT_PROC_FD_BASE];
+            return proc_read_slice(e, (void *)(uintptr_t)a2, (size_t)a3, (size_t)a4, false);
+        }
         if (posix == NULL) return -EACCES;
         {
             int64_t r = rbt_posix_pread(posix, (int)a1, (void *)(uintptr_t)a2, (size_t)a3, (int64_t)a4);
@@ -1429,6 +1963,7 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         }
 
     case RBT_NR_PWRITE64:
+        if (is_proc_fd((int)a1)) return -EACCES;
         if (posix == NULL) return -EACCES;
         {
             int64_t r = rbt_posix_pwrite(posix, (int)a1, (const void *)(uintptr_t)a2, (size_t)a3, (int64_t)a4);
@@ -1443,6 +1978,20 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 
     case RBT_NR_CLOSE:
         if ((int)a1 == RBT_MEMPIPE_FD && g_state.mempipe_active) {
+            return 0L;
+        }
+        if (is_proc_fd((int)a1)) {
+            rbt_proc_fd_entry_t *e = &g_state.proc_fds[(int)a1 - RBT_PROC_FD_BASE];
+            (void)memset(e, 0, sizeof(*e));
+            return 0L;
+        }
+        if (is_memfd_fd((int)a1)) {
+            rbt_memfd_entry_t *e = &g_state.memfds[(int)a1 - RBT_MEMFD_FD_BASE];
+            if (e->handle >= 0 && g_state.mem_ops != NULL &&
+                g_state.mem_ops->memfd_close != NULL) {
+                (void)g_state.mem_ops->memfd_close(g_state.mem_ops->user, e->handle);
+            }
+            (void)memset(e, 0, sizeof(*e));
             return 0L;
         }
         if (posix == NULL) return -EACCES;
@@ -1468,6 +2017,36 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
             }
             return -EINVAL;
         }
+        if (is_proc_fd((int)a1)) {
+            rbt_proc_fd_entry_t *e = &g_state.proc_fds[(int)a1 - RBT_PROC_FD_BASE];
+            int64_t off = (int64_t)a2;
+            int whence = (int)a3;
+            int64_t next = -1;
+            if (whence == RBT_SEEK_SET) {
+                next = off;
+            } else if (whence == 1 /* SEEK_CUR */) {
+                next = (int64_t)e->offset + off;
+            } else if (whence == 2 /* SEEK_END */) {
+                next = (int64_t)e->len + off;
+            } else {
+                return -EINVAL;
+            }
+            if (next < 0) return -EINVAL;
+            e->offset = (size_t)next;
+            return (long)next;
+        }
+        if (is_memfd_fd((int)a1)) {
+            rbt_memfd_entry_t *e = &g_state.memfds[(int)a1 - RBT_MEMFD_FD_BASE];
+            int64_t off = (int64_t)a2;
+            int whence = (int)a3;
+            if (whence == 2 /* SEEK_END */ && off == 0) {
+                return (long)e->size_bytes;
+            }
+            if (whence == RBT_SEEK_SET && off >= 0) {
+                return (long)off;
+            }
+            return -EINVAL;
+        }
         if (posix == NULL) return -EACCES;
         {
             int fd = (int)a1;
@@ -1486,11 +2065,18 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 
     case RBT_NR_STAT:
     case RBT_NR_LSTAT:
-        if (posix == NULL) return -EACCES;
         {
             const char *path = (const char *)(uintptr_t)a1;
             struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a2;
             if (path == NULL || kst == NULL) return -EFAULT;
+            int pkind = classify_proc_path(path);
+            if (pkind != RBT_PROC_NONE) {
+                char tmp[RBT_LX_PROC_BUF_MAX];
+                size_t len = format_proc_content(pkind, tmp, sizeof(tmp));
+                fill_proc_kstat(pkind, len, kst);
+                return 0L;
+            }
+            if (posix == NULL) return -EACCES;
             rbt_stat_t st;
             if (rbt_posix_stat(posix, path, &st) != 0) {
                 return posix_fail(posix);
@@ -1511,6 +2097,25 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
             kst->st_blocks = (int64_t)(g_state.mempipe_bytes / 512ULL);
             return 0L;
         }
+        if (is_proc_fd((int)a1)) {
+            struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a2;
+            if (kst == NULL) return -EFAULT;
+            const rbt_proc_fd_entry_t *e = &g_state.proc_fds[(int)a1 - RBT_PROC_FD_BASE];
+            fill_proc_kstat(RBT_PROC_MEMINFO, e->len, kst);
+            return 0L;
+        }
+        if (is_memfd_fd((int)a1)) {
+            struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a2;
+            if (kst == NULL) return -EFAULT;
+            const rbt_memfd_entry_t *e = &g_state.memfds[(int)a1 - RBT_MEMFD_FD_BASE];
+            (void)memset(kst, 0, sizeof(*kst));
+            kst->st_mode = RBT_LX_S_IFREG | 0600U;
+            kst->st_nlink = 1U;
+            kst->st_size = (int64_t)e->size_bytes;
+            kst->st_blksize = 4096L;
+            kst->st_blocks = (e->size_bytes > 0U) ? (int64_t)((e->size_bytes + 511U) / 512U) : 0;
+            return 0L;
+        }
         if (posix == NULL) return -EACCES;
         {
             struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a2;
@@ -1524,12 +2129,37 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         }
 
     case RBT_NR_NEWFSTATAT:
-        if (posix == NULL) return -EACCES;
         {
             const char *path = (const char *)(uintptr_t)a2;
             struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a3;
             int flags = (int)a4;
             if (path == NULL || kst == NULL) return -EFAULT;
+            if ((flags & RBT_LX_AT_EMPTY_PATH) != 0 && path[0] == '\0') {
+                if (is_proc_fd((int)a1)) {
+                    const rbt_proc_fd_entry_t *e = &g_state.proc_fds[(int)a1 - RBT_PROC_FD_BASE];
+                    fill_proc_kstat(RBT_PROC_MEMINFO, e->len, kst);
+                    return 0L;
+                }
+                if (is_memfd_fd((int)a1)) {
+                    const rbt_memfd_entry_t *e = &g_state.memfds[(int)a1 - RBT_MEMFD_FD_BASE];
+                    (void)memset(kst, 0, sizeof(*kst));
+                    kst->st_mode = RBT_LX_S_IFREG | 0600U;
+                    kst->st_nlink = 1U;
+                    kst->st_size = (int64_t)e->size_bytes;
+                    kst->st_blksize = 4096L;
+                    kst->st_blocks = (e->size_bytes > 0U) ? (int64_t)((e->size_bytes + 511U) / 512U) : 0;
+                    return 0L;
+                }
+            } else {
+                int pkind = classify_proc_path(path);
+                if (pkind != RBT_PROC_NONE) {
+                    char tmp[RBT_LX_PROC_BUF_MAX];
+                    size_t len = format_proc_content(pkind, tmp, sizeof(tmp));
+                    fill_proc_kstat(pkind, len, kst);
+                    return 0L;
+                }
+            }
+            if (posix == NULL) return -EACCES;
             rbt_stat_t st;
             if ((flags & RBT_LX_AT_EMPTY_PATH) != 0 && path[0] == '\0') {
                 if (rbt_posix_fstat(posix, (int)a1, &st) != 0) {
@@ -1687,10 +2317,27 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 
     case RBT_NR_READLINK:
     case RBT_NR_READLINKAT:
-        if (posix == NULL) return -EACCES;
         {
             long dfd = (n == RBT_NR_READLINK) ? -100L : a1;
             const char *path = (const char *)(uintptr_t)((n == RBT_NR_READLINK) ? a1 : a2);
+            char *buf = (char *)(uintptr_t)((n == RBT_NR_READLINK) ? a2 : a3);
+            size_t bufsiz = (size_t)((n == RBT_NR_READLINK) ? a3 : a4);
+            if (path == NULL) return -EFAULT;
+            int pkind = classify_proc_path(path);
+            if (pkind == RBT_PROC_SELF_EXE) {
+                if (buf == NULL && bufsiz > 0U) return -EFAULT;
+                const char *target = RBT_LX_PROC_EXE_PATH;
+                size_t tlen = strlen(target);
+                size_t copy = (tlen < bufsiz) ? tlen : bufsiz;
+                if (copy > 0U) {
+                    (void)memcpy(buf, target, copy);
+                }
+                return (long)copy;
+            }
+            if (pkind != RBT_PROC_NONE) {
+                return -EINVAL;
+            }
+            if (posix == NULL) return -EACCES;
             char abs_path[RBT_POSIX_PATH_MAX];
             int rc = resolve_abs_path(posix, dfd, path, abs_path, NULL);
             if (rc != 0) return rc;
@@ -1709,6 +2356,10 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         return -ENOSYS;
 
     case RBT_NR_FTRUNCATE:
+        if (is_proc_fd((int)a1)) return -EACCES;
+        if (is_memfd_fd((int)a1)) {
+            return sys_memfd_ftruncate_impl(pal, (int)a1, (int64_t)a2);
+        }
         if (posix == NULL) return -EACCES;
         if (rbt_posix_ftruncate(posix, (int)a1, (int64_t)a2) != 0) {
             return posix_fail(posix);
@@ -1804,6 +2455,16 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         }
 
     case RBT_NR_FCNTL:
+        if (is_memfd_fd((int)a1) || is_proc_fd((int)a1)) {
+            int cmd = (int)a2;
+            if (cmd == RBT_F_GETFD || cmd == RBT_F_SETFD) {
+                return (cmd == RBT_F_GETFD) ? (long)RBT_FD_CLOEXEC : 0L;
+            }
+            if (cmd == RBT_F_GETFL) {
+                return is_proc_fd((int)a1) ? (long)RBT_O_RDONLY : (long)RBT_O_RDWR;
+            }
+            return -EINVAL;
+        }
         if (posix == NULL) return -EACCES;
         {
             int fd = (int)a1;
@@ -2383,6 +3044,9 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 
     case RBT_NR_GETRANDOM:
         return bridge_getrandom(pal, (void *)(uintptr_t)a1, (size_t)a2, (uint32_t)a3);
+
+    case RBT_NR_MEMFD_CREATE:
+        return sys_memfd_create_impl(pal, (const char *)(uintptr_t)a1, (uint32_t)a2);
 
     case RBT_NR_UNAME:
         {
