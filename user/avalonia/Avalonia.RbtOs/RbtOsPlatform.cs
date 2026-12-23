@@ -108,7 +108,7 @@ public sealed class RbtOsIconLoader : IPlatformIconLoader
 }
 
 /// <summary>
-/// Static entry point and <see cref="AppBuilder"/> extension for running Avalonia 11.3.2
+/// Static entry point and <see cref="AppBuilder"/> extension for running Avalonia 12.1.3
 /// natively on rbt-os <c>Surface/1</c> + <c>MemPipe</c> with zero X11, zero Wayland,
 /// and zero Fontconfig.
 /// </summary>
@@ -123,6 +123,7 @@ public static class RbtOsPlatform
             .UseStandardRuntimePlatformSubsystem()
             .UseWindowingSubsystem(() => Initialize(opts), "RbtOs")
             .UseSkia()
+            .UseHarfBuzz()
             .AfterPlatformServicesSetup(_ => InstallZeroFontconfigFonts())
             .With(new FontManagerOptions
             {
@@ -157,12 +158,14 @@ public static class RbtOsPlatform
 
         var threading = new RbtOsPlatformThreading();
         var renderTimer = new RbtOsRenderTimer();
+        var renderLoop = RenderLoop.FromTimer(renderTimer);
         var settings = new RbtOsPlatformSettings();
         var keyboard = new KeyboardDevice();
 
         AvaloniaLocator.CurrentMutable
             .Bind<IPlatformThreadingInterface>().ToConstant(threading)
             .Bind<IRenderTimer>().ToConstant(renderTimer)
+            .Bind<IRenderLoop>().ToConstant(renderLoop)
             .Bind<ICursorFactory>().ToConstant(RbtOsCursorFactory.Instance)
             .Bind<IPlatformSettings>().ToConstant(settings)
             .Bind<IPlatformIconLoader>().ToConstant(RbtOsIconLoader.Instance)

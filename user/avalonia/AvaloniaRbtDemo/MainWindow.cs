@@ -8,7 +8,7 @@ using Avalonia.RbtOs;
 namespace AvaloniaRbtDemo;
 
 /// <summary>
-/// Multi-tab Avalonia 11.3.2 Fluent UI showcase running natively on rbt-os
+/// Multi-tab Avalonia 12.1.3 Fluent UI showcase running natively on rbt-os
 /// <c>Surface/1</c> + <c>MemPipe</c>.
 /// </summary>
 public sealed class MainWindow : Window
@@ -35,7 +35,7 @@ public sealed class MainWindow : Window
     public MainWindow(App app)
     {
         _app = app;
-        Title = "Avalonia 11.3.2 on rbt-os (Surface/1)";
+        Title = "Avalonia 12.1.3 on rbt-os (Surface/1)";
         Width = 960;
         Height = 640;
         Padding = new Thickness(20);

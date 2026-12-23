@@ -39,4 +39,10 @@ public sealed class RbtOsWindowingPlatform : IWindowingPlatform
     public ITopLevelImpl CreateEmbeddableTopLevel() => CreateWindow();
 
     public ITrayIconImpl? CreateTrayIcon() => null;
+
+    public void GetWindowsZOrder(ReadOnlySpan<IWindowImpl> windows, Span<long> zOrder)
+    {
+        for (var i = 0; i < zOrder.Length; i++)
+            zOrder[i] = i;
+    }
 }

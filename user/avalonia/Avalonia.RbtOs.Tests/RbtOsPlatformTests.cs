@@ -13,6 +13,30 @@ namespace Avalonia.RbtOs.Tests;
 
 public sealed class RbtOsPlatformTests
 {
+    private static readonly object InitLock = new();
+    private static bool s_initialized;
+    private static InMemoryRbtOsSurfaceTransport? s_transport;
+    private static MainWindow? s_window;
+
+    private static (InMemoryRbtOsSurfaceTransport Transport, MainWindow Window, RbtOsPlatformRuntime Runtime) EnsureDemoInitialized()
+    {
+        lock (InitLock)
+        {
+            if (!s_initialized)
+            {
+                s_transport = new InMemoryRbtOsSurfaceTransport(960, 640);
+                var builder = Program.BuildAvaloniaApp(s_transport, 960, 640);
+                var lifetime = new ClassicDesktopStyleApplicationLifetime();
+                builder.SetupWithLifetime(lifetime);
+
+                var app = Assert.IsType<App>(Application.Current);
+                s_window = app.DemoWindow!;
+                Assert.NotNull(s_window);
+                s_initialized = true;
+            }
+            return (s_transport!, s_window!, RbtOsPlatform.Current!);
+        }
+    }
     [Fact]
     public void SurfaceInfoAbi_Is32BytesLittleEndian()
     {
@@ -29,11 +53,12 @@ public sealed class RbtOsPlatformTests
     [Fact]
     public void InputMap_MapsKeysShiftTextPointerButtonsWheelFocusClose()
     {
+        var (_, _, runtime) = EnsureDemoInitialized();
         var focusEvents = new List<bool>();
         var closeCount = 0;
-        var dummyRoot = NoopInputRootProxy.Create();
+        var inputRoot = runtime.PrimaryWindow!.InputRoot!;
         var map = new RbtOsInputMap(
-            dummyRoot,
+            inputRoot,
             onFocusChanged: f => focusEvents.Add(f),
             onCloseRequested: () => closeCount++);
         var mouse = new MouseDevice();
@@ -99,15 +124,7 @@ public sealed class RbtOsPlatformTests
     [Fact]
     public void AvaloniaRbtDemo_RendersRealSkiaFrame_HandlesClickAndKeys()
     {
-        using var transport = new InMemoryRbtOsSurfaceTransport(960, 640);
-        var builder = Program.BuildAvaloniaApp(transport, 960, 640);
-        var lifetime = new ClassicDesktopStyleApplicationLifetime();
-        builder.SetupWithLifetime(lifetime);
-
-        var app = Assert.IsType<App>(Application.Current);
-        var window = app.DemoWindow!;
-        Assert.NotNull(window);
-        var runtime = RbtOsPlatform.Current!;
+        var (transport, window, runtime) = EnsureDemoInitialized();
         Assert.NotNull(runtime);
 
         window.Show();
@@ -115,7 +132,7 @@ public sealed class RbtOsPlatformTests
             runtime.PumpFrame();
 
         // 1. Verify title and MSG_PRESENT dirty rect were reported
-        Assert.Contains("Avalonia 11.3.2 on rbt-os", transport.LastTitle);
+        Assert.Contains("Avalonia 12.1.3 on rbt-os", transport.LastTitle);
         Assert.True(transport.PresentCount > 0, "Expected at least one MSG_PRESENT call.");
         var lastRect = transport.PresentHistory[^1];
         Assert.Equal(960, lastRect.Width);
@@ -188,6 +205,25 @@ public sealed class RbtOsPlatformTests
         Assert.True(CountDiffPixels(beforeDark, afterDark) > 100_000, "Expected Dark Fluent theme toggle to repaint window.");
     }
 
+    [Fact]
+    public void FontManager_ResolvesMonospaceAndProportionalEmbeddedFonts()
+    {
+        var (_, _, runtime) = EnsureDemoInitialized();
+        var fontManager = runtime.FontManager;
+
+        Assert.Contains(RbtOsFontManagerImpl.DefaultFamily, fontManager.GetInstalledFontFamilyNames());
+        Assert.Contains(RbtOsFontManagerImpl.DefaultMonoFamily, fontManager.GetInstalledFontFamilyNames());
+
+        foreach (var monoName in new[] { "Liberation Mono", "DejaVu Sans Mono", "Cascadia Mono", "Consolas", "Courier New", "Lucida Console", "monospace" })
+        {
+            Assert.True(fontManager.TryCreateGlyphTypeface(monoName, Avalonia.Media.FontStyle.Normal, Avalonia.Media.FontWeight.Normal, Avalonia.Media.FontStretch.Normal, out var tf));
+            Assert.Equal("Liberation Mono", tf.FamilyName);
+        }
+
+        Assert.True(fontManager.TryCreateGlyphTypeface("Liberation Sans", Avalonia.Media.FontStyle.Normal, Avalonia.Media.FontWeight.Normal, Avalonia.Media.FontStretch.Normal, out var sansTf));
+        Assert.Equal("Liberation Sans", sansTf.FamilyName);
+    }
+
     private static int CountDistinctColors(byte[] bgra, int sampleStridePixels)
     {
         var seen = new HashSet<uint>();
@@ -210,11 +246,5 @@ public sealed class RbtOsPlatformTests
                 diff++;
         }
         return diff;
-    }
-
-    public class NoopInputRootProxy : System.Reflection.DispatchProxy
-    {
-        public static IInputRoot Create() => Create<IInputRoot, NoopInputRootProxy>();
-        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args) => null;
     }
 }

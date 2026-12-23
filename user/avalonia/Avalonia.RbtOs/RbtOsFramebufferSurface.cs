@@ -1,5 +1,5 @@
-using Avalonia.Controls.Platform.Surfaces;
 using Avalonia.Platform;
+using Avalonia.Platform.Surfaces;
 
 namespace Avalonia.RbtOs;
 
@@ -19,6 +19,8 @@ public sealed class RbtOsFramebufferSurface : IFramebufferPlatformSurface
         _scaling = scaling;
     }
 
+    public bool IsReady => _transport.Info.FbVa != 0 && _transport.Info.Width != 0 && _transport.Info.Height != 0;
+
     public IFramebufferRenderTarget CreateFramebufferRenderTarget() =>
         new RbtOsFramebufferRenderTarget(_transport, _scaling);
 
@@ -33,12 +35,15 @@ public sealed class RbtOsFramebufferSurface : IFramebufferPlatformSurface
             _scaling = scaling;
         }
 
-        public ILockedFramebuffer Lock()
+        public bool RetainsFrameContents => true;
+
+        public ILockedFramebuffer Lock(IRenderTarget.RenderTargetSceneInfo sceneInfo, out FramebufferLockProperties properties)
         {
             var info = _transport.Info;
             if (info.FbVa == 0 || info.Width == 0 || info.Height == 0)
                 throw new InvalidOperationException("rbt-os Surface/1 framebuffer is not mapped.");
 
+            properties = new FramebufferLockProperties(PreviousFrameIsRetained: true);
             return new RbtOsLockedFramebuffer(
                 _transport,
                 new IntPtr(unchecked((long)info.FbVa)),

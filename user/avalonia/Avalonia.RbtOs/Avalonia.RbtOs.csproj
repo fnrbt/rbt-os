@@ -11,14 +11,15 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="11.3.2" />
-    <PackageReference Include="Avalonia.Skia" Version="11.3.2" />
-    <PackageReference Include="SkiaSharp" Version="2.88.9" />
-    <PackageReference Include="HarfBuzzSharp" Version="8.3.1.1" />
+    <PackageReference Include="Avalonia" Version="12.1.3" />
+    <PackageReference Include="Avalonia.Skia" Version="12.1.3" />
+    <PackageReference Include="Avalonia.HarfBuzz" Version="12.1.3" />
   </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="Fonts\LiberationSans-Regular.ttf" LogicalName="Avalonia.RbtOs.Fonts.LiberationSans-Regular.ttf" />
     <EmbeddedResource Include="Fonts\LiberationSans-Bold.ttf" LogicalName="Avalonia.RbtOs.Fonts.LiberationSans-Bold.ttf" />
+    <EmbeddedResource Include="Fonts\LiberationMono-Regular.ttf" LogicalName="Avalonia.RbtOs.Fonts.LiberationMono-Regular.ttf" />
+    <EmbeddedResource Include="Fonts\LiberationMono-Bold.ttf" LogicalName="Avalonia.RbtOs.Fonts.LiberationMono-Bold.ttf" />
   </ItemGroup>
 </Project>
