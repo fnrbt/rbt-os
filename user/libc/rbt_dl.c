@@ -357,7 +357,9 @@ static int dl_read_code_seg(const rbt_dl_ctx_t *ctx, const rbt_dl_seg_t *seg,
 }
 
 static bool dl_seg_uses_dual(const rbt_dl_seg_t *seg) {
-    return seg->is_code || seg->is_ro;
+    /* Strictly reserve DualCodeWx -> CodeRx for executable (PF_X) segments.
+     * Pure PF_R segments stay non-executable (NX) via alloc_data + protect_ro. */
+    return seg->is_code;
 }
 
 static int dl_zero_seg_range(const rbt_dl_ctx_t *ctx, const rbt_dl_seg_t *seg,
@@ -1699,7 +1701,8 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
         }
     }
 
-    /* Seal every DualCodeWx / pure RO segment to immutable CodeRx (one-way transition). */
+    /* Seal every executable DualCodeWx segment to immutable CodeRx, and
+     * drop write permission on pure PF_R segments while keeping them NX. */
     for (uint32_t i = 0U; i < mod->seg_count; i++) {
         rbt_dl_seg_t *seg = &mod->segs[i];
         if (dl_seg_uses_dual(seg)) {
@@ -1708,6 +1711,11 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
                 goto fail;
             }
             seg->sealed = true;
+        } else if (seg->is_ro && !seg->is_code && ctx->ops.protect_ro != NULL) {
+            if (ctx->ops.protect_ro(ctx->ops.ctx, seg->mapped_va, seg->page_count) != 0) {
+                dl_set_err(ctx, "protect_ro failed");
+                goto fail;
+            }
         }
     }
 

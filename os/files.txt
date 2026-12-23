@@ -56,6 +56,7 @@ os/battery.fs
 os/acpi_thermal.fs
 os/backlight.fs
 os/acpi_power.fs
+os/ucsi.fs
 os/acpi_svc.fs
 os/input.fs
 # NIC <-> stack interface, ring messages only (track N2)

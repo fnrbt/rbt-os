@@ -516,12 +516,12 @@ static void test_four_seg_slot_tls_and_phdr(void) {
     assert(rbt_musl_compute_so_slot_plan(img, sz, 0U, &plan) == RBT_DL_OK);
     uint64_t boundary = RBT_SO_ARENA_BASE + RBT_SO_SLOT_RX_BYTES;
     assert(plan.load_bias == boundary - 0x3000ULL);
-    assert(plan.dual_count == 3U);
-    assert(plan.rw_count == 1U);
-    assert(plan.dual_hints[0] == plan.load_bias + 0x0000ULL);
-    assert(plan.dual_hints[1] == plan.load_bias + 0x1000ULL);
-    assert(plan.dual_hints[2] == plan.load_bias + 0x2000ULL);
-    assert(plan.rw_hints[0] == boundary);
+    assert(plan.dual_count == 1U);
+    assert(plan.rw_count == 3U);
+    assert(plan.rw_hints[0] == plan.load_bias + 0x0000ULL);
+    assert(plan.dual_hints[0] == plan.load_bias + 0x1000ULL);
+    assert(plan.rw_hints[1] == plan.load_bias + 0x2000ULL);
+    assert(plan.rw_hints[2] == boundary);
 
     /* Load through rbt_musl_dlopen and exercise per-thread __tls_get_addr + dl_iterate_phdr. */
     rbt_posix_ctx_t p;
@@ -546,7 +546,7 @@ static void test_four_seg_slot_tls_and_phdr(void) {
 
     void *h = rbt_musl_dlopen("/pkg/libtls4.so", 0);
     assert(h != NULL);
-    assert(ms.seal_calls == 3);
+    assert(ms.seal_calls == 1);
 
     phdr_seen_t seen;
     memset(&seen, 0, sizeof(seen));
@@ -618,12 +618,12 @@ static void test_real_nuget_slot_plans(void) {
         uint64_t slot_base = RBT_SO_ARENA_BASE + (uint64_t)i * RBT_SO_SLOT_STRIDE;
         uint64_t boundary = slot_base + RBT_SO_SLOT_RX_BYTES;
         assert(plan.load_bias == boundary - plan.rw_min);
-        assert(plan.dual_count >= 2U && plan.rw_count >= 1U);
+        assert(plan.dual_count >= 1U && plan.rw_count >= 1U);
         for (uint32_t d = 0U; d < plan.dual_count; d++) {
             assert(plan.dual_hints[d] >= slot_base && plan.dual_hints[d] < boundary);
         }
         for (uint32_t w = 0U; w < plan.rw_count; w++) {
-            assert(plan.rw_hints[w] >= boundary && plan.rw_hints[w] < slot_base + RBT_SO_SLOT_STRIDE);
+            assert(plan.rw_hints[w] >= slot_base && plan.rw_hints[w] < slot_base + RBT_SO_SLOT_STRIDE);
         }
         free(buf);
     }

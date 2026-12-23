@@ -39,7 +39,7 @@ extern "C" {
 #define RBT_PAL_GETENTROPY_MAX        256U
 
 /* Packages/1 fixed path -> SHA/content-hash lookup table capacity. */
-#define RBT_PAL_PKG_MAX_ASSETS        64U
+#define RBT_PAL_PKG_MAX_ASSETS        512U
 
 /* POSIX minimum destructor iterations on thread exit. */
 #define RBT_POSIX_PTHREAD_DTOR_ITERS  4U

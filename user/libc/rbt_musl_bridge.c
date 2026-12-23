@@ -137,6 +137,7 @@
 #define RBT_NR_GETTID             186L
 #define RBT_NR_TKILL              200L
 #define RBT_NR_FUTEX              202L
+#define RBT_NR_SCHED_SETAFFINITY  203L
 #define RBT_NR_SCHED_GETAFFINITY  204L
 #define RBT_NR_SET_THREAD_AREA    205L
 #define RBT_NR_EPOLL_CREATE       213L
@@ -992,7 +993,8 @@ enum {
     RBT_PROC_SELF_STATM,
     RBT_PROC_SELF_STATUS,
     RBT_PROC_SELF_MAPS,
-    RBT_PROC_SELF_EXE
+    RBT_PROC_SELF_EXE,
+    RBT_PROC_SYS_CPU_RANGE
 };
 
 static bool match_proc_pid_prefix(const char *path, const char **out_rest) {
@@ -1023,7 +1025,15 @@ static bool match_proc_pid_prefix(const char *path, const char **out_rest) {
 }
 
 static int classify_proc_path(const char *path) {
-    if (path == NULL || strncmp(path, "/proc/", 6U) != 0) {
+    if (path == NULL) {
+        return RBT_PROC_NONE;
+    }
+    if (strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
+        strcmp(path, "/sys/devices/system/cpu/online") == 0 ||
+        strcmp(path, "/sys/devices/system/cpu/present") == 0) {
+        return RBT_PROC_SYS_CPU_RANGE;
+    }
+    if (strncmp(path, "/proc/", 6U) != 0) {
         return RBT_PROC_NONE;
     }
     if (strcmp(path, "/proc/meminfo") == 0) {
@@ -1039,6 +1049,34 @@ static int classify_proc_path(const char *path) {
     if (strcmp(rest, "maps") == 0) return RBT_PROC_SELF_MAPS;
     if (strcmp(rest, "exe") == 0) return RBT_PROC_SELF_EXE;
     return RBT_PROC_NONE;
+}
+
+static int classify_synth_path(const char *path) {
+    if (path == NULL) return 0;
+    if (strcmp(path, "/proc") == 0 ||
+        strcmp(path, "/proc/self") == 0 ||
+        strcmp(path, "/app") == 0) {
+        return 1; /* synthetic directory */
+    }
+    if (strcmp(path, RBT_LX_PROC_EXE_PATH) == 0) {
+        return 2; /* synthetic executable regular file */
+    }
+    return 0;
+}
+
+static void fill_synth_kstat(int skind, struct rbt_kstat *kst) {
+    (void)memset(kst, 0, sizeof(*kst));
+    if (skind == 1) {
+        kst->st_mode = 0040555U; /* S_IFDIR | 0555 */
+        kst->st_nlink = 2U;
+        kst->st_size = 0;
+    } else {
+        kst->st_mode = RBT_LX_S_IFREG | 0555U;
+        kst->st_nlink = 1U;
+        kst->st_size = 4096;
+        kst->st_blocks = 8;
+    }
+    kst->st_blksize = 4096;
 }
 
 static size_t format_proc_content(int kind, char *dst, size_t cap) {
@@ -1099,10 +1137,13 @@ static size_t format_proc_content(int kind, char *dst, size_t cap) {
     case RBT_PROC_SELF_MAPS:
         sb_puts(&sb, "8000010000-8000020000 r-xp 00000000 00:00 0 ");
         sb_puts(&sb, RBT_LX_PROC_EXE_PATH);
-        sb_puts(&sb, "\n803fff0000-8040000000 rw-p 00000000 00:00 0 [stack]\n");
+        sb_puts(&sb, "\n8010000000-8010800000 rw-p 00000000 00:00 0 [stack]\n");
         break;
     case RBT_PROC_SELF_EXE:
         sb_puts(&sb, RBT_LX_PROC_EXE_PATH);
+        break;
+    case RBT_PROC_SYS_CPU_RANGE:
+        sb_puts(&sb, "0\n");
         break;
     default:
         break;
@@ -1537,6 +1578,171 @@ static int bridge_protect_pages(const rbt_pal_backend_t *pal,
 }
 
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+#define RBT_MAX_THREAD_SLOTS 128
+
+typedef struct rbt_thread_slot {
+    uint64_t fs_base;
+    int64_t  tid;
+    int     *clear_child_tid;
+    int      in_use;
+} rbt_thread_slot_t;
+
+static rbt_thread_slot_t g_thread_slots[RBT_MAX_THREAD_SLOTS];
+static volatile int g_thread_slot_lock = 0;
+static volatile int g_fs_base_ready = 0;
+
+static void bridge_slot_lock(void) {
+    while (__atomic_exchange_n(&g_thread_slot_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        __asm__ volatile ("pause");
+    }
+}
+
+static void bridge_slot_unlock(void) {
+    __atomic_store_n(&g_thread_slot_lock, 0, __ATOMIC_RELEASE);
+}
+
+static uint64_t bridge_cur_fs_base(void) {
+    if (!__atomic_load_n(&g_fs_base_ready, __ATOMIC_ACQUIRE)) {
+        return 0ULL;
+    }
+    uint64_t self = 0ULL;
+    __asm__ volatile ("movq %%fs:0, %0" : "=r"(self));
+    return self;
+}
+
+static int bridge_thread_slot_reserve(uint64_t fs_base, int *clear_tid) {
+    if (fs_base == 0ULL) {
+        return -1;
+    }
+    bridge_slot_lock();
+    int found = -1;
+    int free_idx = -1;
+    for (int i = 0; i < RBT_MAX_THREAD_SLOTS; i++) {
+        if (g_thread_slots[i].in_use) {
+            if (g_thread_slots[i].fs_base == fs_base) {
+                found = i;
+                break;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    int idx = (found >= 0) ? found : free_idx;
+    if (idx >= 0) {
+        g_thread_slots[idx].fs_base = fs_base;
+        g_thread_slots[idx].tid = 0;
+        g_thread_slots[idx].clear_child_tid = clear_tid;
+        g_thread_slots[idx].in_use = 1;
+    }
+    bridge_slot_unlock();
+    return idx;
+}
+
+static void bridge_thread_slot_release(uint64_t fs_base) {
+    if (fs_base == 0ULL) {
+        return;
+    }
+    bridge_slot_lock();
+    for (int i = 0; i < RBT_MAX_THREAD_SLOTS; i++) {
+        if (g_thread_slots[i].in_use && g_thread_slots[i].fs_base == fs_base) {
+            g_thread_slots[i].fs_base = 0ULL;
+            g_thread_slots[i].tid = 0;
+            g_thread_slots[i].clear_child_tid = NULL;
+            g_thread_slots[i].in_use = 0;
+            break;
+        }
+    }
+    bridge_slot_unlock();
+}
+
+static void bridge_thread_slot_set_tid(uint64_t fs_base, int64_t tid) {
+    if (fs_base == 0ULL) {
+        return;
+    }
+    bridge_slot_lock();
+    for (int i = 0; i < RBT_MAX_THREAD_SLOTS; i++) {
+        if (g_thread_slots[i].in_use && g_thread_slots[i].fs_base == fs_base) {
+            g_thread_slots[i].tid = tid;
+            break;
+        }
+    }
+    bridge_slot_unlock();
+}
+
+static void bridge_thread_slot_set_ctid(uint64_t fs_base, int *ctid) {
+    if (fs_base == 0ULL) {
+        return;
+    }
+    bridge_slot_lock();
+    int free_idx = -1;
+    for (int i = 0; i < RBT_MAX_THREAD_SLOTS; i++) {
+        if (g_thread_slots[i].in_use) {
+            if (g_thread_slots[i].fs_base == fs_base) {
+                g_thread_slots[i].clear_child_tid = ctid;
+                bridge_slot_unlock();
+                return;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx >= 0) {
+        g_thread_slots[free_idx].fs_base = fs_base;
+        g_thread_slots[free_idx].tid = g_state.tid;
+        g_thread_slots[free_idx].clear_child_tid = ctid;
+        g_thread_slots[free_idx].in_use = 1;
+    }
+    bridge_slot_unlock();
+}
+
+static int64_t bridge_thread_slot_get_tid(uint64_t fs_base) {
+    if (fs_base == 0ULL) {
+        return g_state.tid;
+    }
+    int64_t tid = g_state.tid;
+    bridge_slot_lock();
+    for (int i = 0; i < RBT_MAX_THREAD_SLOTS; i++) {
+        if (g_thread_slots[i].in_use && g_thread_slots[i].fs_base == fs_base) {
+            if (g_thread_slots[i].tid > 0) {
+                tid = g_thread_slots[i].tid;
+            }
+            break;
+        }
+    }
+    bridge_slot_unlock();
+    return tid;
+}
+
+static void bridge_thread_exit_clear_tid(void) {
+    uint64_t fs_base = bridge_cur_fs_base();
+    if (fs_base == 0ULL) {
+        return;
+    }
+    {
+        extern void rbt_musl_tls_cleanup_thread(uint64_t key);
+        rbt_musl_tls_cleanup_thread(fs_base);
+    }
+    int *ctid = NULL;
+    bridge_slot_lock();
+    for (int i = 0; i < RBT_MAX_THREAD_SLOTS; i++) {
+        if (g_thread_slots[i].in_use && g_thread_slots[i].fs_base == fs_base) {
+            ctid = g_thread_slots[i].clear_child_tid;
+            g_thread_slots[i].fs_base = 0ULL;
+            g_thread_slots[i].tid = 0;
+            g_thread_slots[i].clear_child_tid = NULL;
+            g_thread_slots[i].in_use = 0;
+            break;
+        }
+    }
+    bridge_slot_unlock();
+    if (ctid != NULL) {
+        __atomic_store_n(ctid, 0, __ATOMIC_RELEASE);
+        uint64_t saved = rbt_musl_save_fs8();
+        (void)rbt_pal_futex_wake((uint32_t *)ctid, 1U);
+        rbt_musl_restore_fs8(saved);
+    }
+}
+
 typedef struct rbt_clone_frame {
     int      (*func)(void *);
     void      *arg;
@@ -1559,9 +1765,11 @@ void rbt_musl_clone_trampoline(uint64_t frame_arg) {
         (void)rbt_pal_set_fs_base(tls);
     }
     if ((flags & RBT_LX_CLONE_CHILD_SETTID) != 0ULL && ctid != NULL) {
-        *ctid = (int)g_state.tid;
+        int64_t my_tid = bridge_thread_slot_get_tid(tls);
+        *ctid = (int)my_tid;
     }
     int rc = fn(arg);
+    bridge_thread_exit_clear_tid();
     rbt_pal_exit_thread((int64_t)rc);
 }
 
@@ -1575,6 +1783,10 @@ __asm__(
     "    call rbt_musl_clone_trampoline\n"
     "    ud2\n");
 #endif
+
+static long sys_munmap_impl(const rbt_pal_backend_t *pal, void *addr, size_t length);
+static long sys_mprotect_impl(const rbt_pal_backend_t *pal, void *addr,
+                              size_t length, uint32_t prot);
 
 static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
                           size_t length, uint32_t prot, uint32_t flags,
@@ -1649,7 +1861,99 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
         return -ENOSYS;
     }
     if ((flags & RBT_LX_MAP_ANONYMOUS) == 0U || fd >= 0) {
-        return -ENOSYS;
+        rbt_posix_ctx_t *posix = rbt_posix_get_process_ctx();
+        bool ro_shared = ((flags & RBT_LX_MAP_SHARED) != 0U) && ((prot & RBT_LX_PROT_WRITE) == 0U);
+        bool is_priv = (flags & RBT_LX_MAP_PRIVATE) != 0U;
+        if (posix == NULL || fd < 0 || (!is_priv && !ro_shared)) {
+            return -ENOSYS;
+        }
+        if ((prot & RBT_LX_PROT_EXEC) != 0U) {
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+            if (pal == rbt_pal_default_backend() && is_priv &&
+                (prot & RBT_LX_PROT_WRITE) == 0U) {
+                if (length > SIZE_MAX - (RBT_LX_PAGE_SIZE - 1U)) {
+                    return -EINVAL;
+                }
+                size_t pages = (length + (RBT_LX_PAGE_SIZE - 1U)) / RBT_LX_PAGE_SIZE;
+                uint64_t hint_va = ((flags & RBT_LX_MAP_FIXED) != 0U) ? addr : 0ULL;
+                if (hint_va != 0ULL && (hint_va & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
+                    return -EINVAL;
+                }
+                uint64_t rx_va = 0ULL;
+                uint64_t saved = rbt_musl_save_fs8();
+                int64_t rid = rbt_pal_alloc_dual_code(hint_va, pages, &rx_va);
+                if (rid < 0) {
+                    return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+                }
+                rbt_musl_restore_fs8(saved);
+                uint8_t chunk[32768];
+                size_t done = 0U;
+                while (done < length) {
+                    size_t want = length - done;
+                    if (want > sizeof(chunk)) {
+                        want = sizeof(chunk);
+                    }
+                    int64_t got = rbt_posix_pread(posix, fd, chunk, want,
+                                                  (int64_t)(offset + done));
+                    if (got < 0) {
+                        return posix_fail(posix);
+                    }
+                    if (got == 0) {
+                        break;
+                    }
+                    saved = rbt_musl_save_fs8();
+                    int wrc = rbt_pal_write_dual_code(rid, (uint64_t)done, chunk, (size_t)got);
+                    if (wrc < 0) {
+                        return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+                    }
+                    rbt_musl_restore_fs8(saved);
+                    done += (size_t)got;
+                }
+                saved = rbt_musl_save_fs8();
+                int src = rbt_pal_seal_code_rx(rid);
+                if (src < 0) {
+                    return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+                }
+                rbt_musl_restore_fs8(saved);
+                return (long)rx_va;
+            }
+#endif
+            return -ENOSYS;
+        }
+        long rw_va = sys_mmap_impl(
+            pal, addr, length,
+            RBT_LX_PROT_READ | RBT_LX_PROT_WRITE,
+            RBT_LX_MAP_PRIVATE | RBT_LX_MAP_ANONYMOUS | (flags & RBT_LX_MAP_FIXED),
+            -1, 0ULL);
+        if (rw_va < 0L) {
+            return rw_va;
+        }
+        uint8_t *dst = (uint8_t *)(uintptr_t)rw_va;
+        size_t done = 0U;
+        while (done < length) {
+            size_t chunk = length - done;
+            if (chunk > (1024U * 1024U)) {
+                chunk = 1024U * 1024U;
+            }
+            int64_t got = rbt_posix_pread(posix, fd, dst + done, chunk,
+                                          (int64_t)(offset + done));
+            if (got < 0) {
+                (void)sys_munmap_impl(pal, dst, length);
+                return posix_fail(posix);
+            }
+            if (got == 0) {
+                break;
+            }
+            done += (size_t)got;
+        }
+        if (prot != (RBT_LX_PROT_READ | RBT_LX_PROT_WRITE)) {
+            long mrc = sys_mprotect_impl(pal, dst, length, prot);
+            if (mrc < 0L) {
+                (void)sys_munmap_impl(pal, dst, length);
+                return mrc;
+            }
+        }
+        return rw_va;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
     if ((flags & RBT_LX_MAP_FIXED) != 0U && addr != 0ULL) {
@@ -1834,10 +2138,98 @@ static long sys_sigaltstack_impl(rbt_posix_sig_ctx_t *sig_ctx,
     return 0L;
 }
 
+static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, long a5, long a6);
+
+long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6) {
+    return rbt_musl_syscall_impl(n, a1, a2, a3, a4, a5, a6);
+}
+
+static long sys_clone_impl(const rbt_pal_backend_t *pal,
+                           unsigned long cflags, uintptr_t sp_raw,
+                           int *ptid, void *arg, uintptr_t func_addr,
+                           uint64_t tls, int *ctid) {
+    if ((cflags & RBT_LX_CLONE_THREAD) == 0UL) {
+        return -ENOSYS;
+    }
+    if (pal == NULL || pal->spawn_thread == NULL) {
+        return -EACCES;
+    }
+    if (func_addr == 0U || sp_raw == 0U) {
+        return -EINVAL;
+    }
+    int64_t tid = -1;
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (pal == rbt_pal_default_backend()) {
+        sp_raw &= ~(uintptr_t)15U;
+        if (sp_raw <= sizeof(rbt_clone_frame_t) + 16U) {
+            return -EINVAL;
+        }
+        uintptr_t frame_va = (sp_raw - sizeof(rbt_clone_frame_t)) & ~(uintptr_t)15U;
+        rbt_clone_frame_t *frame = (rbt_clone_frame_t *)frame_va;
+        (void)memcpy(&frame->func, &func_addr, sizeof(frame->func));
+        frame->arg = arg;
+        frame->tls = tls;
+        frame->flags = (uint64_t)cflags;
+        frame->ctid = ctid;
+        int *clear_tid = ((cflags & RBT_LX_CLONE_CHILD_CLEARTID) != 0UL) ? ctid : NULL;
+        if ((cflags & RBT_LX_CLONE_SETTLS) != 0UL && tls != 0ULL) {
+            if (bridge_thread_slot_reserve(tls, clear_tid) < 0) {
+                return -EAGAIN;
+            }
+        }
+        uint64_t saved = rbt_musl_save_fs8();
+        tid = rbt_pal_spawn_thread(rbt_musl_clone_entry_stub,
+                                   (void *)frame_va,
+                                   (uint64_t)frame_va);
+        if (tid < 0) {
+            int err = rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+            if ((cflags & RBT_LX_CLONE_SETTLS) != 0UL && tls != 0ULL) {
+                bridge_thread_slot_release(tls);
+            }
+            return -err;
+        }
+        rbt_musl_restore_fs8(saved);
+        if ((cflags & RBT_LX_CLONE_SETTLS) != 0UL && tls != 0ULL) {
+            bridge_thread_slot_set_tid(tls, tid);
+        }
+    } else
+#endif
+    {
+        (void)tls;
+        (void)ctid;
+        rbt_pal_thread_entry_t entry = NULL;
+        (void)memcpy(&entry, &func_addr, sizeof(entry));
+        if (entry == NULL) {
+            return -EINVAL;
+        }
+        tid = pal->spawn_thread(pal->user, entry, (void *)sp_raw, (uint64_t)(uintptr_t)arg);
+        if (tid < 0) {
+            return neg_err(pal_last_errno(pal, EAGAIN));
+        }
+    }
+    if ((cflags & RBT_LX_CLONE_PARENT_SETTID) != 0UL && ptid != NULL) {
+        *ptid = (int)tid;
+    }
+    return (long)tid;
+}
+
+long rbt_musl_clone_entry(int (*func)(void *), void *stack, int flags,
+                          void *arg, int *ptid, void *tls, int *ctid) {
+    const rbt_pal_backend_t *pal = rbt_posix_get_pal_backend();
+    return sys_clone_impl(pal,
+                          (unsigned long)(unsigned int)flags,
+                          (uintptr_t)stack,
+                          ptid,
+                          arg,
+                          (uintptr_t)func,
+                          (uint64_t)(uintptr_t)tls,
+                          ctid);
+}
+
 /* --------------------------------------------------------------------------
  * Primary syscall dispatcher
  * -------------------------------------------------------------------------- */
-long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6) {
+static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, long a5, long a6) {
     rbt_posix_ctx_t *posix = rbt_posix_get_process_ctx();
     rbt_posix_net_ctx_t *net = rbt_posix_get_net_ctx();
     rbt_posix_sig_ctx_t *sig = rbt_posix_get_sig_ctx();
@@ -1854,58 +2246,9 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         return -ENOSYS;
 
     case RBT_NR_CLONE:
-        if (((unsigned long)a1 & RBT_LX_CLONE_THREAD) == 0UL) {
-            return -ENOSYS;
-        }
-        if (pal == NULL || pal->spawn_thread == NULL) {
-            return -EACCES;
-        }
-        {
-            unsigned long cflags = (unsigned long)a1;
-            int *ptid = (int *)(uintptr_t)a3;
-            if (a5 == 0L || a2 == 0L) {
-                return -EINVAL;
-            }
-            int64_t tid = -1;
-#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
-            if (pal == rbt_pal_default_backend()) {
-                uintptr_t sp_raw = (uintptr_t)a2;
-                if (sp_raw <= sizeof(rbt_clone_frame_t) + 16U) {
-                    return -EINVAL;
-                }
-                uintptr_t frame_va = (sp_raw - sizeof(rbt_clone_frame_t)) & ~(uintptr_t)15U;
-                rbt_clone_frame_t *frame = (rbt_clone_frame_t *)frame_va;
-                (void)memcpy(&frame->func, &a5, sizeof(frame->func));
-                frame->arg = (void *)(uintptr_t)a4;
-                frame->tls = (uint64_t)a6;
-                frame->flags = (uint64_t)cflags;
-                frame->ctid = NULL;
-                uint64_t saved = rbt_musl_save_fs8();
-                tid = rbt_pal_spawn_thread(rbt_musl_clone_entry_stub,
-                                           (void *)frame_va,
-                                           (uint64_t)frame_va);
-                if (tid < 0) {
-                    return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
-                }
-                rbt_musl_restore_fs8(saved);
-            } else
-#endif
-            {
-                rbt_pal_thread_entry_t entry = NULL;
-                (void)memcpy(&entry, &a5, sizeof(entry));
-                if (entry == NULL) {
-                    return -EINVAL;
-                }
-                tid = pal->spawn_thread(pal->user, entry, (void *)(uintptr_t)a2, (uint64_t)a4);
-                if (tid < 0) {
-                    return neg_err(pal_last_errno(pal, EAGAIN));
-                }
-            }
-            if ((cflags & RBT_LX_CLONE_PARENT_SETTID) != 0UL && ptid != NULL) {
-                *ptid = (int)tid;
-            }
-            return (long)tid;
-        }
+        return sys_clone_impl(pal, (unsigned long)a1, (uintptr_t)a2,
+                              (int *)(uintptr_t)a3, (void *)(uintptr_t)a4,
+                              (uintptr_t)a5, (uint64_t)a6, NULL);
 
     /* ------------------------------------------------------------------
      * FS / FD / Dir / IO / Pipe / Poll / Select / Epoll / Eventfd
@@ -2076,6 +2419,11 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
                 fill_proc_kstat(pkind, len, kst);
                 return 0L;
             }
+            int skind = classify_synth_path(path);
+            if (skind != 0) {
+                fill_synth_kstat(skind, kst);
+                return 0L;
+            }
             if (posix == NULL) return -EACCES;
             rbt_stat_t st;
             if (rbt_posix_stat(posix, path, &st) != 0) {
@@ -2158,6 +2506,11 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
                     fill_proc_kstat(pkind, len, kst);
                     return 0L;
                 }
+                int skind = classify_synth_path(path);
+                if (skind != 0) {
+                    fill_synth_kstat(skind, kst);
+                    return 0L;
+                }
             }
             if (posix == NULL) return -EACCES;
             rbt_stat_t st;
@@ -2184,12 +2537,17 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
     case RBT_NR_ACCESS:
     case RBT_NR_FACCESSAT:
     case RBT_NR_FACCESSAT2:
-        if (posix == NULL) return -EACCES;
         {
             long dfd = (n == RBT_NR_ACCESS) ? -100L : a1;
             const char *path = (const char *)(uintptr_t)((n == RBT_NR_ACCESS) ? a1 : a2);
             int mode = (int)((n == RBT_NR_ACCESS) ? a2 : a3);
             if (path == NULL) return -EFAULT;
+            int skind = classify_synth_path(path);
+            if (skind != 0) {
+                /* W_OK is bit 2; read-only synthetic paths reject write checks. */
+                return ((mode & 2) != 0) ? -EACCES : 0L;
+            }
+            if (posix == NULL) return -EACCES;
             char abs_path[RBT_POSIX_PATH_MAX];
             const rbt_mount_t *mnt = NULL;
             int rc = resolve_abs_path(posix, dfd, path, abs_path, &mnt);
@@ -2334,7 +2692,7 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
                 }
                 return (long)copy;
             }
-            if (pkind != RBT_PROC_NONE) {
+            if (pkind != RBT_PROC_NONE || classify_synth_path(path) != 0) {
                 return -EINVAL;
             }
             if (posix == NULL) return -EACCES;
@@ -2687,6 +3045,21 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
                              (uint32_t)a4, (int)a5, (uint64_t)a6);
 
     case RBT_NR_MUNMAP:
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+        {
+            uint64_t uaddr = (uint64_t)a1;
+            uint64_t ulen = (uint64_t)a2;
+            uint64_t cur_sp = 0ULL;
+            __asm__ volatile("movq %%rsp, %0" : "=r"(cur_sp));
+            if (ulen > 0ULL && cur_sp >= uaddr && ulen <= UINT64_MAX - uaddr && cur_sp < uaddr + ulen) {
+                /* __unmapself() unmaps the current thread's own stack; clear
+                 * CLONE_CHILD_CLEARTID and wake waiters (e.g. musl
+                 * __thread_list_lock) before exiting cleanly. */
+                bridge_thread_exit_clear_tid();
+                rbt_pal_exit_thread(0L);
+            }
+        }
+#endif
         return sys_munmap_impl(pal, (void *)(uintptr_t)a1, (size_t)a2);
 
     case RBT_NR_MPROTECT:
@@ -2789,7 +3162,15 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
      * ------------------------------------------------------------------ */
     case RBT_NR_SET_TID_ADDRESS:
         g_state.tid_addr = (uintptr_t)a1;
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+        {
+            uint64_t fs_base = bridge_cur_fs_base();
+            bridge_thread_slot_set_ctid(fs_base, (int *)(uintptr_t)a1);
+            return (long)bridge_thread_slot_get_tid(fs_base);
+        }
+#else
         return (long)g_state.tid;
+#endif
 
     case RBT_NR_SET_ROBUST_LIST:
         if ((size_t)a2 == 0U) return -EINVAL;
@@ -2798,7 +3179,11 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         return 0L;
 
     case RBT_NR_GETTID:
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+        return (long)bridge_thread_slot_get_tid(bridge_cur_fs_base());
+#else
         return (long)g_state.tid;
+#endif
 
     case RBT_NR_GETPID:
         return (long)g_state.pid;
@@ -2908,18 +3293,28 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         }
 
     case RBT_NR_EXIT:
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+        bridge_thread_exit_clear_tid();
+        rbt_pal_exit_thread((int64_t)a1);
+#else
+        g_state.exited = true;
+        g_state.last_exit_code = (int64_t)a1;
+#endif
+        return 0L;
+
     case RBT_NR_EXIT_GROUP:
         g_state.exited = true;
         g_state.last_exit_code = (int64_t)a1;
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
-        if (n == RBT_NR_EXIT && pal != NULL && pal->exit_thread != NULL) {
-            pal->exit_thread(pal->user, (int64_t)a1);
-        }
         rbt_pal_exit((int64_t)a1);
 #endif
         return 0L;
 
     case RBT_NR_SCHED_YIELD:
+        return 0L;
+
+    case RBT_NR_SCHED_SETAFFINITY:
+        if ((size_t)a2 == 0U || a3 == 0L) return -EINVAL;
         return 0L;
 
     case RBT_NR_SCHED_GETAFFINITY:
@@ -2950,6 +3345,12 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
             int rc = rbt_pal_set_fs_base((uint64_t)a2);
             if (rc != RBT_OK) return neg_err(rbt_pal_err_to_posix(rc));
+            __atomic_store_n(&g_fs_base_ready, 1, __ATOMIC_RELEASE);
+            if ((uint64_t)a2 != 0ULL) {
+                if (bridge_thread_slot_reserve((uint64_t)a2, NULL) >= 0) {
+                    bridge_thread_slot_set_tid((uint64_t)a2, g_state.tid);
+                }
+            }
 #endif
             g_state.fs_base = (uint64_t)a2;
             return 0L;
@@ -3077,11 +3478,23 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
             return 0L;
         }
 
+    case 124L: /* getsid */
+        return g_state.pid;
+
     case RBT_NR_GETRLIMIT:
         {
             struct rbt_krlimit *rl = (struct rbt_krlimit *)(uintptr_t)a2;
             if (rl == NULL) return -EFAULT;
-            rl->rlim_cur = (a1 == 7L) ? (uint64_t)RBT_POSIX_MAX_FDS : UINT64_MAX;
+            if (a1 == 1L) {
+                /* RLIMIT_FSIZE: caps CoreCLR doublemapper memfd to PalHost maxMemfdPages (64 MiB). */
+                rl->rlim_cur = 64ULL * 1024ULL * 1024ULL;
+            } else if (a1 == 3L) {
+                rl->rlim_cur = 8ULL * 1024ULL * 1024ULL;
+            } else if (a1 == 7L) {
+                rl->rlim_cur = (uint64_t)RBT_POSIX_MAX_FDS;
+            } else {
+                rl->rlim_cur = UINT64_MAX;
+            }
             rl->rlim_max = rl->rlim_cur;
             return 0L;
         }
@@ -3094,7 +3507,15 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
             if (a1 != 0L && a1 != g_state.pid) return -EPERM;
             struct rbt_krlimit *old_rl = (struct rbt_krlimit *)(uintptr_t)a4;
             if (old_rl != NULL) {
-                old_rl->rlim_cur = (a2 == 7L) ? (uint64_t)RBT_POSIX_MAX_FDS : UINT64_MAX;
+                if (a2 == 1L) {
+                    old_rl->rlim_cur = 64ULL * 1024ULL * 1024ULL;
+                } else if (a2 == 3L) {
+                    old_rl->rlim_cur = 8ULL * 1024ULL * 1024ULL;
+                } else if (a2 == 7L) {
+                    old_rl->rlim_cur = (uint64_t)RBT_POSIX_MAX_FDS;
+                } else {
+                    old_rl->rlim_cur = UINT64_MAX;
+                }
                 old_rl->rlim_max = old_rl->rlim_cur;
             }
             return 0L;

@@ -7,6 +7,7 @@
  * ambient host Linux paths, executes the target managed assembly, and shuts
  * down cleanly.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <dlfcn.h>
 #include <dirent.h>
 #include <stdint.h>
@@ -21,7 +22,7 @@
 #define CORECLR_PKG_DIR       "/pkg"
 #define CORECLR_USRLIB_DIR    "/usr/lib"
 #define CORECLR_DEFAULT_APP   "/pkg/app.dll"
-#define CORECLR_TPA_BUF_CAP   16384U
+#define CORECLR_TPA_BUF_CAP   65536U
 #define CORECLR_PATH_BUF_CAP  512U
 
 typedef int (*coreclr_initialize_fn)(
@@ -84,6 +85,29 @@ static void scan_tpa_dir(const char *dir, char *buf, size_t cap, size_t *pos) {
         }
     }
     closedir(dp);
+}
+
+static int is_host_builtin_lib(const char *path) {
+    if (path == NULL) {
+        return 0;
+    }
+    const char *base = strrchr(path, '/');
+    base = (base != NULL) ? (base + 1) : path;
+    return strcmp(base, "rbt_avalonia_shim") == 0 ||
+           strcmp(base, "rbt_avalonia_shim.so") == 0 ||
+           strcmp(base, "librbt_avalonia_shim") == 0 ||
+           strcmp(base, "librbt_avalonia_shim.so") == 0;
+}
+
+extern void *rbt_musl_dlopen(const char *filename, int flags);
+
+/* Route P/Invoke probes for the statically linked rbt_avalonia_shim straight
+ * to the host self-handle so rbt_surface_* resolves without an extra .so. */
+void *dlopen(const char *filename, int flags) {
+    if (is_host_builtin_lib(filename)) {
+        return rbt_musl_dlopen(NULL, flags);
+    }
+    return rbt_musl_dlopen(filename, flags);
 }
 
 static void *open_coreclr_so(void) {
@@ -153,7 +177,6 @@ int main(int argc, char **argv) {
         (void)dlclose(lib);
         return 2;
     }
-
     const char *prop_keys[] = {
         "TRUSTED_PLATFORM_ASSEMBLIES",
         "APP_PATHS",
@@ -171,6 +194,11 @@ int main(int argc, char **argv) {
         "1"
     };
     const int prop_count = (int)(sizeof(prop_keys) / sizeof(prop_keys[0]));
+
+    /* Also export DOTNET_* knobs in process environment for CLRConfig lookups. */
+    (void)setenv("DOTNET_EnableWriteXorExecute", "1", 1);
+    (void)setenv("DOTNET_EnableDiagnostics", "0", 1);
+    (void)setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1);
 
     void *host_handle = NULL;
     unsigned int domain_id = 0U;

@@ -28,6 +28,9 @@ type BootEnv =
       FontPack: FrozenBuf
       VmImage: FrozenBuf
       SeedPackage: FrozenBuf
+      DotnetAppElf: FrozenBuf
+      DotnetAppPkg: FrozenBuf
+      DotnetAppTitle: string
       RboMinter: RboMinter
       RecTrigger: int
       CoKernelTriggerRing: int
@@ -42,6 +45,9 @@ type private ProviderState =
       FontPack: FrozenBuf
       VmImage: FrozenBuf
       SeedPackage: FrozenBuf
+      DotnetAppElf: FrozenBuf
+      DotnetAppPkg: FrozenBuf
+      DotnetAppTitle: string
       RboMinter: RboMinter
       ContainersCfg: ContainersSvc.Config
       SshCfg: SshTerm.Config.SshTargetConfig
@@ -87,6 +93,7 @@ let private panelBadge (id: string) : string =
     | "linux-mgr" -> "Linux"
     | "mobile-home" -> "Nested"
     | "pkg-notes" -> "RBO"
+    | "dotnet-app" -> ".NET"
     | p when p.StartsWith("pwa:") -> "PWA"
     | _ -> "App"
 
@@ -99,6 +106,7 @@ let private windowOrigin (id: string) : struct (int * int) =
     | "linux-mgr" -> struct (320, 80)
     | "mobile-home" -> struct (860, 32)
     | "pkg-notes" -> struct (120, 90)
+    | "dotnet-app" -> struct (160, 60)
     | p when p.StartsWith("pwa:") -> struct (200, 52)
     | _ -> struct (0, 0)
 
@@ -195,10 +203,21 @@ let private providerRun (st: ProviderState) =
     if st.FontPack <> noFrozenBuf then bufFrozenTake st.FontPack |> ignore
     if st.VmImage <> noFrozenBuf then bufFrozenTake st.VmImage |> ignore
     if st.SeedPackage <> noFrozenBuf then bufFrozenTake st.SeedPackage |> ignore
+    if st.DotnetAppElf <> noFrozenBuf then bufFrozenTake st.DotnetAppElf |> ignore
+    if st.DotnetAppPkg <> noFrozenBuf then bufFrozenTake st.DotnetAppPkg |> ignore
 
     let me = currentProcIdentity ()
     let srv = AppManager.createServer me allProfiles st.InitialLanes
     let profileSvc = ProfileServices.createServer me
+    if st.DotnetAppElf <> noFrozenBuf then
+        let label = if st.DotnetAppTitle.Length > 0 then st.DotnetAppTitle else "Avalonia"
+        AppManager.addCatalogItem srv
+            { Id = "dotnet-app"
+              Label = label
+              Badge = ".NET"
+              DefaultW = 960
+              DefaultH = 640 }
+        putS "[DOTNET-APP] registered menu item "; putS label; nl ()
     let linuxStore = LinuxCompartments.createStore ()
     LinuxCompartments.seedDefaultCompartments linuxStore
     let mutable coKernelWoken = false
@@ -501,6 +520,104 @@ let private providerRun (st: ProviderState) =
                                     | Packages.Err _ -> "unknown"
                                 let storeClient = ProfileServices.mintClient profileSvc profileId gen blkOpt dirOpt
                                 PkgAppHost.start handedPort w h img digestPrefix storeClient
+        | "dotnet-app" ->
+            if st.DotnetAppElf = noFrozenBuf then
+                putS "[DOTNET-APP] FAIL no opt/fsc/dotnet-app ELF\n"
+                gpuClosePort handedPort
+                0L<procidentity>
+            else
+                let dnWorker (gate: Ring3Gate, elf: FrozenBuf, pkg: FrozenBuf, gpuPort: GpuPort, ww: int, hh: int) =
+                    bufCapStrict ()
+                    bufFrozenTake elf |> ignore
+                    if pkg <> noFrozenBuf then bufFrozenTake pkg |> ignore
+                    let elfOpt = bufFrozenBytes elf (bufFrozenLength elf)
+                    bufFrozenRelease elf
+                    let pkgOpt =
+                        if pkg <> noFrozenBuf then
+                            let b = bufFrozenBytes pkg (bufFrozenLength pkg)
+                            bufFrozenRelease pkg
+                            b
+                        else None
+                    match elfOpt with
+                    | None ->
+                        putS "[DOTNET-APP] FAIL copy ELF\n"
+                        gpuClosePort gpuPort
+                    | Some elfBytes ->
+                        match RawSurface.openClient gpuPort ww hh with
+                        | None ->
+                            putS "[DOTNET-APP] FAIL openClient\n"
+                        | Some surface ->
+                            match PalProbe.openSurfaceWorker gate elfBytes pkgOpt ww hh 4096 16 with
+                            | Error e ->
+                                putS "[DOTNET-APP] FAIL openSurfaceWorker: "; putS e; nl ()
+                                RawSurface.retire surface
+                            | Ok sess ->
+                                putS "[DOTNET-APP] ready "; putd ww; putS "x"; putd hh; nl ()
+                                let mutable running = true
+                                let inputMsg = Array.zeroCreate<byte> 8
+                                while running do
+                                    let ev = RawSurface.poll surface
+                                    match ev.Scalar with
+                                    | -1 | 0x06000000 ->
+                                        inputMsg.[0] <- byte (ev.Scalar &&& 0xFF)
+                                        inputMsg.[1] <- byte ((ev.Scalar >>> 8) &&& 0xFF)
+                                        inputMsg.[2] <- byte ((ev.Scalar >>> 16) &&& 0xFF)
+                                        inputMsg.[3] <- byte ((ev.Scalar >>> 24) &&& 0xFF)
+                                        inputMsg.[4] <- 0uy; inputMsg.[5] <- 0uy; inputMsg.[6] <- 0uy; inputMsg.[7] <- 0uy
+                                        Rbt.Ipc.MemPipe.writeMessageBytes sess.Endpoint 10u inputMsg |> ignore
+                                        running <- false
+                                    | 0 -> ()
+                                    | s ->
+                                        inputMsg.[0] <- byte (s &&& 0xFF)
+                                        inputMsg.[1] <- byte ((s >>> 8) &&& 0xFF)
+                                        inputMsg.[2] <- byte ((s >>> 16) &&& 0xFF)
+                                        inputMsg.[3] <- byte ((s >>> 24) &&& 0xFF)
+                                        inputMsg.[4] <- byte (ev.Mods &&& 0xFF)
+                                        inputMsg.[5] <- byte ((ev.Mods >>> 8) &&& 0xFF)
+                                        inputMsg.[6] <- byte ((ev.Mods >>> 16) &&& 0xFF)
+                                        inputMsg.[7] <- byte ((ev.Mods >>> 24) &&& 0xFF)
+                                        Rbt.Ipc.MemPipe.writeMessageBytes sess.Endpoint 10u inputMsg |> ignore
+                                    if running then
+                                        match sess.PumpSlice 8192 with
+                                        | Ok true ->
+                                            let mutable drained = 0
+                                            while drained < 8 && Rbt.Ipc.MemPipe.hasPending sess.Endpoint do
+                                                match Rbt.Ipc.MemPipe.readMessageBytes sess.Endpoint 0 with
+                                                | Ok (Some (kind, payload)) when kind = 1u && payload.Length >= 16 ->
+                                                    let rx = int payload.[0] ||| (int payload.[1] <<< 8) ||| (int payload.[2] <<< 16) ||| (int payload.[3] <<< 24)
+                                                    let ry = int payload.[4] ||| (int payload.[5] <<< 8) ||| (int payload.[6] <<< 16) ||| (int payload.[7] <<< 24)
+                                                    let rw = int payload.[8] ||| (int payload.[9] <<< 8) ||| (int payload.[10] <<< 16) ||| (int payload.[11] <<< 24)
+                                                    let rh = int payload.[12] ||| (int payload.[13] <<< 8) ||| (int payload.[14] <<< 16) ||| (int payload.[15] <<< 24)
+                                                    RawSurface.presentDamageWith surface (struct (rx, ry, rw, rh)) (fun _slot buf _len ->
+                                                        let dst = bufAddrPtr buf
+                                                        sess.CopySurfaceRect dst rx ry rw rh) |> ignore
+                                                | Ok (Some _) -> ()
+                                                | _ -> drained <- 8
+                                                drained <- drained + 1
+                                        | Ok false -> running <- false
+                                        | Error e ->
+                                            putS "[DOTNET-APP] FAULT: "; putS e; nl ()
+                                            running <- false
+                                    yieldProc ()
+                                sess.Close ()
+                                RawSurface.retire surface
+                                putS "[DOTNET-APP] closed\n"
+                let dnAbort child =
+                    gpuClosePort handedPort
+                    if st.DotnetAppElf <> noFrozenBuf then bufFrozenReclaim st.DotnetAppElf child
+                    if st.DotnetAppPkg <> noFrozenBuf then bufFrozenReclaim st.DotnetAppPkg child
+                    endpointAbort child
+                spawnWithWiring "dotnet-app" 0 (heapSize 805306368L<bytes>) 524288L<bytes>
+                    (fun child ->
+                        let mp = gpuMovePort handedPort child
+                        let elfOk = bufFrozenShare st.DotnetAppElf child
+                        let pkgOk = st.DotnetAppPkg = noFrozenBuf || bufFrozenShare st.DotnetAppPkg child
+                        if not (gpuPortAvailable mp && elfOk && pkgOk) then
+                            if elfOk then bufFrozenReclaim st.DotnetAppElf child
+                            if pkgOk && st.DotnetAppPkg <> noFrozenBuf then bufFrozenReclaim st.DotnetAppPkg child
+                            None
+                        else Some (st.Gate, st.DotnetAppElf, st.DotnetAppPkg, mp, w, h))
+                    dnWorker dnAbort
         | _ ->
             match AppRunner.getApp appReg profileId with
             | Some app when app.Runner = AppRunner.Pwa ->
@@ -629,6 +746,8 @@ let private providerRun (st: ProviderState) =
     if st.FontPack <> noFrozenBuf then bufFrozenRelease st.FontPack
     if st.VmImage <> noFrozenBuf then bufFrozenRelease st.VmImage
     if st.SeedPackage <> noFrozenBuf then bufFrozenRelease st.SeedPackage
+    if st.DotnetAppElf <> noFrozenBuf then bufFrozenRelease st.DotnetAppElf
+    if st.DotnetAppPkg <> noFrozenBuf then bufFrozenRelease st.DotnetAppPkg
 
 type private HomeArgs =
     { Display: GpuPort
@@ -684,9 +803,11 @@ let private waylandWindowProc (gpuPort: GpuPort, w: int, h: int) =
 let private desktopRun (args: HomeArgs) =
     bufCapStrict ()
     let uiFonts = loadUiFonts args.FontPack
+    let mutable lastCatalogGen = 0
+    if AppManager.refresh args.AppMgr then
+        lastCatalogGen <- AppManager.catalogGen args.AppMgr
     let mutable items = AppManager.list args.AppMgr
     let mutable menuItems = Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i].Id))
-    let mutable lastCatalogGen = AppManager.catalogGen args.AppMgr
     let mutable lastCatalogPollMs = int64 (nowMs ())
     let launchOne (idx: int) : GpuServerPort option =
         if idx < 0 || idx >= items.Length then None
@@ -817,6 +938,8 @@ let start (env: BootEnv) : ProcIdentity =
         if env.FontPack <> noFrozenBuf then bufFrozenReclaim env.FontPack child
         if env.VmImage <> noFrozenBuf then bufFrozenReclaim env.VmImage child
         if env.SeedPackage <> noFrozenBuf then bufFrozenReclaim env.SeedPackage child
+        if env.DotnetAppElf <> noFrozenBuf then bufFrozenReclaim env.DotnetAppElf child
+        if env.DotnetAppPkg <> noFrozenBuf then bufFrozenReclaim env.DotnetAppPkg child
 
     let providerId =
         spawnWithWiring "profiles-provider" 0 (heapSize 33554432L<bytes>) 524288L<bytes>
@@ -826,7 +949,9 @@ let start (env: BootEnv) : ProcIdentity =
                     (env.BrowserCa = noFrozenBuf || bufFrozenShare env.BrowserCa child) &&
                     (env.FontPack = noFrozenBuf || bufFrozenShare env.FontPack child) &&
                     (env.VmImage = noFrozenBuf || bufFrozenShare env.VmImage child) &&
-                    (env.SeedPackage = noFrozenBuf || bufFrozenShare env.SeedPackage child)
+                    (env.SeedPackage = noFrozenBuf || bufFrozenShare env.SeedPackage child) &&
+                    (env.DotnetAppElf = noFrozenBuf || bufFrozenShare env.DotnetAppElf child) &&
+                    (env.DotnetAppPkg = noFrozenBuf || bufFrozenShare env.DotnetAppPkg child)
                 let movedWeb = netMoveWebFactory env.NetFactory child false
                 if not (AppManager.laneValid movedDeskL && sharesOk && netWebFactoryValid movedWeb) then None
                 else
@@ -837,6 +962,9 @@ let start (env: BootEnv) : ProcIdentity =
                            FontPack = env.FontPack
                            VmImage = env.VmImage
                            SeedPackage = env.SeedPackage
+                           DotnetAppElf = env.DotnetAppElf
+                           DotnetAppPkg = env.DotnetAppPkg
+                           DotnetAppTitle = env.DotnetAppTitle
                            RboMinter = env.RboMinter
                            ContainersCfg = ContainersSvc.defaultConfig
                            SshCfg = env.SshCfg

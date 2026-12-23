@@ -1160,21 +1160,21 @@ static void test_four_seg_tls_init_fini_phdr(void) {
     assert(h != NULL);
     assert(rbt_dl_error(&ctx) == NULL);
 
-    /* 3 DualCodeWx regions (RO1, RX, RO2) must all be sealed; only 1 RW region allocated. */
-    assert(env.code_count == 3U);
-    assert(env.seal_count == 3);
-    assert(env.data_count == 1U);
+    /* Only executable RX uses DualCodeWx (sealed); pure RO1/RO2 and RW use NX data regions. */
+    assert(env.code_count == 1U);
+    assert(env.seal_count == 1);
+    assert(env.data_count == 3U);
     assert(env.init_saw_sealed == true);
 
     /* Verify exact init order: DT_INIT -> INIT_ARRAY[0] -> INIT_ARRAY[1]. */
-    uint64_t rx_base = env.code[1].rx_va;
+    uint64_t rx_base = env.code[0].rx_va;
     assert(env.init_seq_len == 3U);
     assert(env.init_seq[0] == rx_base + 0x0010U);
     assert(env.init_seq[1] == rx_base + 0x0020U);
     assert(env.init_seq[2] == rx_base + 0x0030U);
 
     /* Verify DTPMOD64, DTPOFF64, and built-in host symbol relocations. */
-    const uint8_t *rw = env.data[0].buf;
+    const uint8_t *rw = env.data[2].buf;
     assert(get64(rw + 0x0300U) == 2ULL);
     assert(get64(rw + 0x0308U) == 8ULL);
     assert(get64(rw + 0x0310U) == 0x70001000ULL);
@@ -1188,7 +1188,7 @@ static void test_four_seg_tls_init_fini_phdr(void) {
     assert(strcmp(cap.name, "lib4seg.so") == 0);
     assert(cap.phnum == 7U);
     assert(cap.tls_modid == 2ULL);
-    assert(cap.tls_data == env.data[0].va + 0x0400U);
+    assert(cap.tls_data == env.data[2].va + 0x0400U);
 
     /* Close and verify reverse fini order: FINI_ARRAY[1] -> FINI_ARRAY[0] -> DT_FINI. */
     assert(rbt_dl_close(&ctx, h) == RBT_DL_OK);
@@ -1196,7 +1196,7 @@ static void test_four_seg_tls_init_fini_phdr(void) {
     assert(env.fini_seq[0] == rx_base + 0x0050U);
     assert(env.fini_seq[1] == rx_base + 0x0040U);
     assert(env.fini_seq[2] == rx_base + 0x0060U);
-    assert(env.free_data_count == 1);
+    assert(env.free_data_count == 3);
     assert(env.free_code_count == 0);
 
     mock_env_destroy(&env);

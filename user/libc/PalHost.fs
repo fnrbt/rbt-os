@@ -84,7 +84,21 @@ let private sysThreadSignal = 0x1021L
 [<Literal>]
 let private sysPipeMap = 0x1022L
 [<Literal>]
+let private sysSurfaceMap = 0x1023L
+[<Literal>]
+let private sysMemfdCreate = 0x1024L
+[<Literal>]
+let private sysMemfdMap = 0x1025L
+[<Literal>]
 let private pipeCapDefault = 6L
+[<Literal>]
+let private surfaceCapDefault = 7L
+[<Literal>]
+let private surfaceFmtBgra8888 = 1u
+[<Literal>]
+let private maxMemfdHandles = 128
+[<Literal>]
+let private maxMemfdPages = 16384 // 64 MiB cap per memfd SharedRegion
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]
@@ -133,7 +147,7 @@ let private heapPoolPages = 128     // 512 KiB anonymous RW/RO/NoAccess pool (pa
 [<Literal>]
 let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom (pal-test)
 [<Literal>]
-let private runtimeMainStackPages = 128     // 512 KiB writable main stack (runtime)
+let private runtimeMainStackPages = 2048    // 8 MiB writable main stack (runtime, matches Linux RLIMIT_STACK)
 [<Literal>]
 let private runtimeMmapArenaBase = 0x600000000000L // 96 TiB (PML4[192..199]) lazy virtual reservation arena (runtime)
 [<Literal>]
@@ -154,27 +168,28 @@ let private findRuntimeMmapArenaBase () : int64 =
 [<Literal>]
 let private runtimeDualHeadroomPages = 2048 // 8 MiB dynamic DualCodeWx headroom (runtime)
 [<Literal>]
-let private maxDualRegions = 64     // bounded DualCodeWx/CodeRx tracking table
+let private maxDualRegions = 256    // bounded DualCodeWx/CodeRx tracking table
+let private maxR2rAllocPages = 16384 // 64 MiB cap per direct R2R DualCodeWx/CodeRx mapping
 [<Literal>]
 let private soSlotCount = 8         // contiguous RX+RW slots for -fPIC -shared .so files (runtime)
 [<Literal>]
-let private soSlotStride = 0x00400000L // 4 MiB per slot
+let private soSlotStride = 0x01000000L // 16 MiB per slot (matches rbt_musl_dl.h)
 [<Literal>]
-let private soSlotRxBytes = 0x003C0000L // 3.75 MiB (960 pages) DualCodeWx RX half
+let private soSlotRxBytes = 0x00F00000L // 15 MiB (3840 pages) RO+RX DualCodeWx half
 [<Literal>]
-let private soSlotRxPages = 960
+let private soSlotRxPages = 3840
 [<Literal>]
-let private soSlotRwPages = 64      // 256 KiB PrivateRwNx RW half per slot
+let private soSlotRwPages = 256     // 1 MiB PrivateRwNx RW half per slot
 [<Literal>]
-let private maxRpkAssets = 64
+let private maxRpkAssets = 512
 [<Literal>]
-let private maxRpkBytes = 33554432  // 32 MiB cap for opt/fsc/pal-pkg RPK1 bundle
+let private maxRpkBytes = 100663296 // 96 MiB cap for opt/fsc/pal-pkg / dotnet-app-pkg RPK1 bundle
 [<Literal>]
 let private pkgIndexHashHi = 0x52504B3149445831L // "RPK1IDX1"
 [<Literal>]
 let private pkgIndexHashLo = 1L
 [<Literal>]
-let private runtimeMaxAssetReadBytes = 8388608L // 8 MiB single-read cap (runtime)
+let private runtimeMaxAssetReadBytes = 16777216L // 16 MiB single-read cap (fits libSkiaSharp.so 2.88.9)
 [<Literal>]
 let private dualStateFree = 0
 [<Literal>]
@@ -242,7 +257,7 @@ let private pkgHelloPath = "hello.txt"
 [<Literal>]
 let private pkgConfigPath = "config.txt"
 [<Literal>]
-let private maxOpenAssets = 16
+let private maxOpenAssets = 256
 [<Literal>]
 let private maxAssetReadBytes = 65536L
 [<Literal>]
@@ -479,6 +494,17 @@ type MemPipeWorkerSession = {
     Close: unit -> unit
 }
 
+/// Reusable ring-3 GUI worker session backed by a Bgra8888 Surface/1 framebuffer and RMP1 MemPipe.
+type SurfaceWorkerSession = {
+    Endpoint: Rbt.Ipc.MemPipe.MemPipeEndpoint
+    Width: int
+    Height: int
+    Stride: int
+    PumpSlice: int -> Result<bool, string>
+    CopySurfaceRect: KPtr -> int -> int -> int -> int -> bool
+    Close: unit -> unit
+}
+
 /// Reusable ring-3 ELF worker session backed by a capability-scoped VfsScope request/response channel.
 type VfsWorkerSession = {
     Call: byte[] -> Result<byte[], string>
@@ -682,7 +708,7 @@ let private emitSanitizedLog (data: byte[]) (len: int) : unit =
         i <- i + 1
     if not lastWasNl then nl ()
 
-let private readFwStringTrimmed (name: string) (maxLen: int) : string =
+let readFwStringTrimmed (name: string) (maxLen: int) : string =
     let key = fwcfgFind name
     if key = 0 then ""
     else
@@ -820,9 +846,10 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
             | Some m -> Error m
             | None when pos <> rpk.Length -> Error "RPK1 trailing bytes"
             | None ->
-                let rawBlocks = (rpk.Length + 4095) / 4096
-                let ramBlocks = max 256 (rawBlocks * 2 + 256)
-                let ram = BlockLease.createRamBackend ramBlocks
+                // Keep a lightweight Packages/1 capability store for grant/resolve/revocation
+                // checks without duplicating multi-tens-of-MiB runtime bundles into a second
+                // RAM block backend (runtime assets are served directly from `datas`).
+                let ram = BlockLease.createRamBackend 256
                 match Packages.createStore ram 8 with
                 | Packages.Err _ -> Error "Packages.createStore (runtime) failed"
                 | Packages.Ok store ->
@@ -836,17 +863,19 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
                         let mutable ai = 0
                         while ai < count && addErr.IsNone do
                             let data = datas.[ai]
-                            match Packages.addAsset st paths.[ai] data with
-                            | Packages.Err _ -> addErr <- Some "Packages.addAsset (runtime) failed"
-                            | Packages.Ok () ->
-                                let digest = Packages.sha256Hex data
-                                match parseHexI64 digest 0, parseHexI64 digest 16 with
-                                | Ok hi, Ok lo ->
-                                    his.[ai] <- hi
-                                    los.[ai] <- lo
-                                    sizes.[ai] <- int64 data.Length
-                                | _ -> addErr <- Some "Packages SHA-256 digest parse failed"
+                            let digest = Packages.sha256Hex data
+                            match parseHexI64 digest 0, parseHexI64 digest 16 with
+                            | Ok hi, Ok lo ->
+                                his.[ai] <- hi
+                                los.[ai] <- lo
+                                sizes.[ai] <- int64 data.Length
+                            | _ -> addErr <- Some "Packages SHA-256 digest parse failed"
                             ai <- ai + 1
+                        let catalog = buildPkgCatalog paths his los sizes
+                        if addErr.IsNone then
+                            match Packages.addAsset st "__index__" catalog with
+                            | Packages.Err _ -> addErr <- Some "Packages.addAsset (runtime index) failed"
+                            | Packages.Ok () -> ()
                         match addErr with
                         | Some m -> Error m
                         | None ->
@@ -859,7 +888,6 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
                                     match Packages.delegateClosure store "pal-profile" with
                                     | Packages.Err _ -> Error "Packages.delegateClosure (runtime) failed"
                                     | Packages.Ok grant ->
-                                        let catalog = buildPkgCatalog paths his los sizes
                                         Ok {
                                             Grant = grant
                                             PackageName = "pal-runtime"
@@ -872,6 +900,11 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
                                             Logged = Array.zeroCreate<bool> count
                                         }
 
+type private WorkerResult =
+    | VfsWorker of VfsWorkerSession
+    | PipeWorker of MemPipeWorkerSession
+    | SurfaceWorker of SurfaceWorkerSession
+
 let private runWithPkgCore
     (gate: Ring3Gate)
     (elfBytes: byte[])
@@ -879,14 +912,22 @@ let private runWithPkgCore
     (runtimeMode: bool)
     (vfsChannel: (string * string) option)
     (memPipeCfg: (int * int) option)
-    : Result<Choice<VfsWorkerSession, MemPipeWorkerSession> option, string> =
-            let isWorker = vfsChannel.IsSome || memPipeCfg.IsSome
+    (surfaceCfg: (int * int) option)
+    : Result<WorkerResult option, string> =
+            let isWorker = vfsChannel.IsSome || memPipeCfg.IsSome || surfaceCfg.IsSome
             let memPipeTotalBytes, memPipePages =
                 match memPipeCfg with
                 | Some (cs, cc) ->
                     let tb = Rbt.Ipc.MemPipe.computeRegionBytes cs cc
                     if tb > 0 then tb, (tb + 4095) / 4096 else 0, 0
                 | None -> 0, 0
+            let surfW, surfH, surfStride, surfBytes, surfPages =
+                match surfaceCfg with
+                | Some (w, h) when w > 0 && w <= 4096 && h > 0 && h <= 4096 ->
+                    let st = w * 4
+                    let sb = st * h
+                    w, h, st, sb, (sb + 4095) / 4096
+                | _ -> 0, 0, 0, 0, 0
             match parseElf64 runtimeMode elfBytes with
             | Error msg ->
                 if not isWorker then fail msg
@@ -920,9 +961,10 @@ let private runWithPkgCore
                 // (default PML4[192..199], 0x6000_0000_0000..0x6400_0000_0000, above 46-bit OVMF identity maps):
                 //   mainStackVa = +0x10000000 (512 KiB, ends +0x10080000)
                 //   dualVaBase  = +0x14400000 (8 MiB, ends +0x14C00000)
-                //   soArenaBase = +0x15000000 (8 * 4 MiB = 32 MiB, ends +0x17000000)
-                //   pipeVa      = +0x18000000 (MemPipe shared ring)
-                //   mmapArena   = 4 TiB LazyRwNx (0 eager RAM)
+                //   soArenaBase = +0x15000000 (8 * 16 MiB = 128 MiB, ends +0x1D000000)
+                //   pipeVa      = +0x1E000000 (MemPipe shared ring)
+                //   surfVa      = +0x1F000000 (Surface/1 Bgra8888 shared framebuffer)
+                //   mmapArena   = 4 TiB LazyRwNx (0 eager RAM; +2 TiB reserved for memfd aliases)
                 let mainStackVa =
                     if runtimeMode then userWindowBase + 0x10000000L else userWindowBase + 0x2000000L
                 let mainStackTop = mainStackVa + int64 stackPages * pageBytes64 - 16L
@@ -933,7 +975,10 @@ let private runWithPkgCore
                 let dualVaBase =
                     if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
                 let soArenaBase = userWindowBase + 0x15000000L
-                let pipeVa = userWindowBase + 0x18000000L
+                let pipeVa = userWindowBase + 0x1E000000L
+                let surfVa = userWindowBase + 0x1F000000L
+                let memfdArenaBase = if runtimeMode then mmapArenaBase + 0x020000000000L else 0L
+                let memfdArenaEnd = if runtimeMode then mmapArenaBase + 0x03F000000000L else 0L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -944,7 +989,8 @@ let private runWithPkgCore
                     if rangesOverlap s.UserVa s.Pages mainStackVa stackPages ||
                        rangesOverlap s.UserVa s.Pages heapPoolVa heapArenaPages ||
                        rangesOverlap s.UserVa s.Pages dualVaBase dualPages ||
-                       (memPipePages > 0 && rangesOverlap s.UserVa s.Pages pipeVa memPipePages) then
+                       (memPipePages > 0 && rangesOverlap s.UserVa s.Pages pipeVa memPipePages) ||
+                       (surfPages > 0 && rangesOverlap s.UserVa s.Pages surfVa surfPages) then
                         overlap <- true
                     if runtimeMode then
                         let mutable slotIdx = 0
@@ -1003,10 +1049,10 @@ let private runWithPkgCore
                                 // Reserve generous physical cap for demand-paged LazyRwNx + sparse page-table overhead (0 eager RAM).
                                 let physCap = max 131072 (min 393216 (pageFreeCount () * 3 / 4))
                                 let ptAndStateOverhead = 4096
-                                elfPages + stackPages + dualPages + memPipePages + soSlotRxPages * 2 + soRwTotalPages + physCap + ptAndStateOverhead
+                                elfPages + stackPages + dualPages + memPipePages + surfPages + soSlotRxPages * 3 + soRwTotalPages + physCap + ptAndStateOverhead
                             else
-                                elfPages + stackPages + heapPages + dualPages + memPipePages
-                        let root = createRootWithThreads budgetPages 1 8
+                                elfPages + stackPages + heapPages + dualPages + memPipePages + surfPages
+                        let root = createRootWithThreads budgetPages 1 (if runtimeMode then 64 else 8)
                         match bindGate root gate with
                         | Error e ->
                             revokeDomain root
@@ -1016,7 +1062,8 @@ let private runWithPkgCore
                             let extraHeapSegs = if runtimeMode then 0 else 1
                             let extraSoSegs = if runtimeMode then soSlotCount else 0
                             let extraPipeSegs = if memPipePages > 0 then 1 else 0
-                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 1 + extraHeapSegs + extraSoSegs + extraPipeSegs)
+                            let extraSurfSegs = if surfPages > 0 then 1 else 0
+                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 1 + extraHeapSegs + extraSoSegs + extraPipeSegs + extraSurfSegs)
                             let mutable ai = 0
                             while ai < elfSegs.Length do
                                 allSegs.[ai] <- elfSegs.[ai]
@@ -1049,6 +1096,13 @@ let private runWithPkgCore
                                 allSegs.[elfSegs.Length + 1 + extraHeapSegs + extraSoSegs] <- {
                                     UserVa = pipeVa
                                     Pages = memPipePages
+                                    Kind = PrivateRwNx
+                                    InitialBytes = None
+                                }
+                            if surfPages > 0 then
+                                allSegs.[elfSegs.Length + 1 + extraHeapSegs + extraSoSegs + extraPipeSegs] <- {
+                                    UserVa = surfVa
+                                    Pages = surfPages
                                     Kind = PrivateRwNx
                                     InitialBytes = None
                                 }
@@ -1243,6 +1297,8 @@ let private runWithPkgCore
                                         let mutable killedInfo = false
                                         let mutable deadlocked = false
                                         let rngFallback : RngFallback = { Seed = 0UL; Warned = false }
+                                        let memfdHandles : SharedRegion option[] = Array.create maxMemfdHandles None
+                                        let mutable memfdNextVa = memfdArenaBase
 
                                         let markSeen (nr: int64) =
                                             let idx = int (nr - sysAllocPages)
@@ -1266,6 +1322,13 @@ let private runWithPkgCore
                                                     found <- i
                                                 i <- i + 1
                                             found
+
+                                        let isSoRxAreaVa (va: int64) (pageCount: int) : bool =
+                                            if not runtimeMode || pageCount <= 0 || (va &&& 4095L) <> 0L then false
+                                            elif va < soArenaBase || va >= soArenaBase + int64 soSlotCount * soSlotStride then false
+                                            else
+                                                let offInSlot = (va - soArenaBase) % soSlotStride
+                                                offInSlot + int64 pageCount * pageBytes64 <= soSlotRxBytes
 
                                         let findSoRwSlot (va: int64) : struct (int * int) =
                                             if not runtimeMode then struct (-1, -1)
@@ -1479,10 +1542,21 @@ let private runWithPkgCore
                                                     s <- s + 1
                                                 ok
 
+                                        let isInMmapArenaLazy (va: int64) (pageCount: int) : bool =
+                                            if not runtimeMode || mmapArenaBase <= 0L || pageCount <= 0 || pageCount > maxR2rAllocPages || (va &&& 4095L) <> 0L then
+                                                false
+                                            else
+                                                let span = int64 pageCount * pageBytes64
+                                                let arenaEnd = mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64
+                                                let inArena = va >= mmapArenaBase && va <= arenaEnd - span
+                                                let hitsMemfd = memfdArenaBase > 0L && va < memfdArenaEnd && va + span > memfdArenaBase
+                                                inArena && not hitsMemfd
+
                                         let allocDualChecked (hintVa: int64) (pageCount: int) : Result<struct (int * int64), int64> =
-                                            if pageCount <= 0 || pageCount > max dualPages soSlotRxPages then
+                                            let maxAllowed = if runtimeMode then max (max dualPages soSlotRxPages) maxR2rAllocPages else dualPages
+                                            if pageCount <= 0 || pageCount > maxAllowed then
                                                 Error errInval
-                                            elif hintVa <> 0L && isInSoArenaRx hintVa pageCount then
+                                            elif hintVa <> 0L && (isInSoArenaRx hintVa pageCount || isInMmapArenaLazy hintVa pageCount) then
                                                 let mutable freeSlot = -1
                                                 let mutable s = 0
                                                 while s < maxDualRegions && freeSlot < 0 do
@@ -1492,21 +1566,31 @@ let private runWithPkgCore
                                                 if freeSlot < 0 then
                                                     Error errNoMem
                                                 else
-                                                    match allocDualRegion sb hintVa pageCount with
-                                                    | Error e -> Error (mapUserProcessErr e)
-                                                    | Ok backRid ->
-                                                        let logicalRid = nextDualLogicalId
-                                                        if nextDualLogicalId < 0x7FFFFFFE then
-                                                            nextDualLogicalId <- nextDualLogicalId + 1
-                                                        dualIds.[freeSlot] <- logicalRid
-                                                        dualStarts.[freeSlot] <- -2
-                                                        dualPageCounts.[freeSlot] <- pageCount
-                                                        dualStates.[freeSlot] <- dualStateWritable
-                                                        dualDirectRids.[freeSlot] <- backRid
-                                                        dualDirectVas.[freeSlot] <- hintVa
-                                                        dualPagesCommitted <- dualPagesCommitted + pageCount
-                                                        dualPagesActive <- dualPagesActive + pageCount
-                                                        Ok (struct (logicalRid, hintVa))
+                                                    let carveRes =
+                                                        if isInMmapArenaLazy hintVa pageCount then
+                                                            match freeVirtualRegion sb hintVa pageCount with
+                                                            | Ok () -> Ok ()
+                                                            | Error InvalidAddress -> Ok ()
+                                                            | Error e -> Error (mapUserProcessErr e)
+                                                        else Ok ()
+                                                    match carveRes with
+                                                    | Error err -> Error err
+                                                    | Ok () ->
+                                                        match allocDualRegion sb hintVa pageCount with
+                                                        | Error e -> Error (mapUserProcessErr e)
+                                                        | Ok backRid ->
+                                                            let logicalRid = nextDualLogicalId
+                                                            if nextDualLogicalId < 0x7FFFFFFE then
+                                                                nextDualLogicalId <- nextDualLogicalId + 1
+                                                            dualIds.[freeSlot] <- logicalRid
+                                                            dualStarts.[freeSlot] <- -2
+                                                            dualPageCounts.[freeSlot] <- pageCount
+                                                            dualStates.[freeSlot] <- dualStateWritable
+                                                            dualDirectRids.[freeSlot] <- backRid
+                                                            dualDirectVas.[freeSlot] <- hintVa
+                                                            dualPagesCommitted <- dualPagesCommitted + pageCount
+                                                            dualPagesActive <- dualPagesActive + pageCount
+                                                            Ok (struct (logicalRid, hintVa))
                                             elif pageCount > dualPages then
                                                 Error errInval
                                             else
@@ -1796,7 +1880,11 @@ let private runWithPkgCore
                                                 errInval
                                             else
                                                 let poolEnd = heapPoolVa + int64 heapArenaPages * pageBytes64
-                                                if userVa >= heapPoolVa && userVa < poolEnd then
+                                                if runtimeMode && userVa >= memfdArenaBase && userVa < memfdArenaEnd then
+                                                    match unmapSharedRegion sb userVa with
+                                                    | Ok () -> 0L
+                                                    | Error e -> mapUserProcessErr e
+                                                elif userVa >= heapPoolVa && userVa < poolEnd then
                                                     if runtimeMode then
                                                         if int64 pageCount > (poolEnd - userVa) / pageBytes64 then
                                                             errInval
@@ -1906,7 +1994,11 @@ let private runWithPkgCore
                                                                         0L
                                                     else
                                                         let dualEnd = dualVaBase + int64 dualPages * pageBytes64
-                                                        if userVa < dualVaBase || userVa >= dualEnd then
+                                                        if isSoRxAreaVa userVa pageCount && (lookupPage userVa).Kind = 0 then
+                                                            match freeVirtualRegion sb userVa pageCount with
+                                                            | Error e -> mapUserProcessErr e
+                                                            | Ok () -> 0L
+                                                        elif userVa < dualVaBase || userVa >= dualEnd then
                                                             errInval
                                                         else
                                                             let startPg = int ((userVa - dualVaBase) / pageBytes64)
@@ -1970,6 +2062,10 @@ let private runWithPkgCore
                                                         elif runtimeMode && rdi <> 0L then
                                                             let struct (rwSlot, _) = findSoRwSlot rdi
                                                             if rwSlot >= 0 then allocSoRwAt rdi (int rsi) perm
+                                                            elif isSoRxAreaVa rdi (int rsi) && perm <> ExecRead then
+                                                                match allocVirtualRegion sb rdi (int rsi) perm with
+                                                                | Error e -> mapUserProcessErr e
+                                                                | Ok _ -> rdi
                                                             else allocHeap (int rsi) perm
                                                         else allocHeap (int rsi) perm
                                                 elif rax = sysFreePages then
@@ -1987,15 +2083,24 @@ let private runWithPkgCore
                                                         else
                                                             let pageCount = int rsi
                                                             let rangeEnd = rdi + int64 pageCount * pageBytes64
+                                                            let isSoRoLazy =
+                                                                isSoRxAreaVa rdi pageCount && (lookupPage rdi).Kind = 0
+                                                            let isMemfdArenaRange =
+                                                                runtimeMode && memfdArenaBase > 0L && rdi >= memfdArenaBase && rangeEnd <= memfdArenaEnd
                                                             let isLazyArenaRange =
-                                                                runtimeMode && mmapArenaBase > 0L && rdi >= mmapArenaBase && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64
+                                                                runtimeMode && mmapArenaBase > 0L && rdi >= mmapArenaBase && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64 && not isMemfdArenaRange
                                                             let mutable valErr = 0L
                                                             let mutable oldProt = protNoAccess
-                                                            if isLazyArenaRange then
+                                                            let isSealedDirectDual =
+                                                                let sd = findSoDualSlotByVa rdi
+                                                                sd >= 0 && dualStates.[sd] = dualStateSealed && rangeEnd <= dualDirectVas.[sd] + int64 dualPageCounts.[sd] * pageBytes64
+                                                            if isLazyArenaRange || isMemfdArenaRange || isSoRoLazy then
                                                                 match queryPagePerm sb rdi with
                                                                 | None -> valErr <- errInval
                                                                 | Some p0 -> oldProt <- permToProt p0
-                                                                if valErr = 0L && perm = ExecRead then
+                                                                if valErr = 0L && (isLazyArenaRange || isSoRoLazy) && perm = ExecRead && not isSealedDirectDual then
+                                                                    valErr <- errAcces
+                                                                elif valErr = 0L && isSealedDirectDual && perm = ReadWrite then
                                                                     valErr <- errAcces
                                                             else
                                                                 let mutable p = 0
@@ -2039,7 +2144,7 @@ let private runWithPkgCore
                                                                         if postWriteErr <> 0L then
                                                                             postWriteErr
                                                                         else
-                                                                            if not isLazyArenaRange then
+                                                                            if not isLazyArenaRange && not isMemfdArenaRange && not isSoRoLazy then
                                                                                 let newProt = permToProt perm
                                                                                 let mutable u = 0
                                                                                 while u < pageCount do
@@ -2117,6 +2222,69 @@ let private runWithPkgCore
                                                             match writeGuest sb rdx b 0 8 with
                                                             | Error e -> mapUserProcessErr e
                                                             | Ok () -> 0L
+                                                elif rax = sysSurfaceMap then
+                                                    if surfPages <= 0 || rdi <> surfaceCapDefault then
+                                                        errPerm
+                                                    elif rsi = 0L then
+                                                        errInval
+                                                    else
+                                                        let b = Array.zeroCreate<byte> 32
+                                                        putI64LE b 0 surfVa
+                                                        putU32LE b 8 (int64 surfW)
+                                                        putU32LE b 12 (int64 surfH)
+                                                        putU32LE b 16 (int64 surfStride)
+                                                        putU32LE b 20 (int64 surfaceFmtBgra8888)
+                                                        putU32LE b 24 (int64 surfBytes)
+                                                        putU32LE b 28 0L
+                                                        match writeGuest sb rsi b 0 32 with
+                                                        | Error e -> mapUserProcessErr e
+                                                        | Ok () -> 0L
+                                                elif rax = sysMemfdCreate then
+                                                    if not runtimeMode then errNoSys
+                                                    elif rdi <= 0L || rdi > int64 maxMemfdPages then errInval
+                                                    else
+                                                        let mutable freeSlot = -1
+                                                        let mutable mi = 0
+                                                        while mi < maxMemfdHandles && freeSlot < 0 do
+                                                            if memfdHandles.[mi].IsNone then freeSlot <- mi
+                                                            mi <- mi + 1
+                                                        if freeSlot < 0 then errNoMem
+                                                        else
+                                                            match createSharedRegion root (int rdi) with
+                                                            | Error e -> mapUserProcessErr e
+                                                            | Ok sr ->
+                                                                memfdHandles.[freeSlot] <- Some sr
+                                                                int64 freeSlot
+                                                elif rax = sysMemfdMap then
+                                                    if not runtimeMode then errNoSys
+                                                    elif rdi < 0L || rdi >= int64 maxMemfdHandles then errInval
+                                                    elif rdx < 0L || r10 <= 0L || r10 > int64 maxMemfdPages || r9 = 0L then errInval
+                                                    else
+                                                        match memfdHandles.[int rdi], protToPerm r8 with
+                                                        | None, _ -> errNoEnt
+                                                        | _, None -> errAcces
+                                                        | Some sr, Some perm ->
+                                                            let targetVa =
+                                                                if rsi <> 0L then rsi
+                                                                else
+                                                                    let needed = r10 * pageBytes64
+                                                                    if memfdNextVa + needed <= memfdArenaEnd then
+                                                                        let v = memfdNextVa
+                                                                        memfdNextVa <- memfdNextVa + needed
+                                                                        v
+                                                                    else 0L
+                                                            if targetVa = 0L || (targetVa &&& 4095L) <> 0L then errNoMem
+                                                            else
+                                                                match mapSharedRegion sb sr targetVa (int rdx) (int r10) perm with
+                                                                | Error e -> mapUserProcessErr e
+                                                                | Ok _ ->
+                                                                    let b = Array.zeroCreate<byte> 8
+                                                                    putI64LE b 0 targetVa
+                                                                    match writeGuest sb r9 b 0 8 with
+                                                                    | Error e ->
+                                                                        unmapSharedRegion sb targetVa |> ignore
+                                                                        mapUserProcessErr e
+                                                                    | Ok () -> 0L
                                                 elif rax = sysFutexWake then
                                                     let maxWake =
                                                         if rsi <= 0L then 0
@@ -2340,7 +2508,7 @@ let private runWithPkgCore
                                                             sawPkgReadClosed <- true
                                                             0L
                                                 elif rax = sysAllocDualCode then
-                                                    let maxAllocPages = if runtimeMode then max dualPages soSlotRxPages else dualPages
+                                                    let maxAllocPages = if runtimeMode then max (max dualPages soSlotRxPages) maxR2rAllocPages else dualPages
                                                     if rsi <= 0L || rsi > int64 maxAllocPages || rdx = 0L then
                                                         errInval
                                                     else
@@ -2357,7 +2525,7 @@ let private runWithPkgCore
                                                                 | Error e -> mapUserProcessErr e
                                                                 | Ok () -> int64 regionId
                                                 elif rax = sysWriteDualCode then
-                                                    let maxWritePages = if runtimeMode then max dualPages soSlotRxPages else dualPages
+                                                    let maxWritePages = if runtimeMode then max (max dualPages soSlotRxPages) maxR2rAllocPages else dualPages
                                                     let maxDualBytes = int64 maxWritePages * pageBytes64
                                                     if rdi < 0L || rdi > 0x7FFFFFFFL || rsi < 0L || r10 < 0L then
                                                         errInval
@@ -2974,6 +3142,14 @@ let private runWithPkgCore
                                                         killedInfo <- true
 
                                         let cleanupAll () =
+                                            let mutable mi = 0
+                                            while mi < maxMemfdHandles do
+                                                match memfdHandles.[mi] with
+                                                | Some sr ->
+                                                    releaseSharedRegion sr
+                                                    memfdHandles.[mi] <- None
+                                                | None -> ()
+                                                mi <- mi + 1
                                             releaseAllAssets ()
                                             closeAllVfsFds ()
                                             VfsScope.revoke vfsGrandchildGrant
@@ -3161,7 +3337,70 @@ let private runWithPkgCore
                                                                     deadlocked <- false
                                                                     stepLoop false 4096
                                                                 cleanupAll ()
-                                                        Ok (Some (Choice2Of2 { Endpoint = ep; PumpUntilPending = pumpUntilPending; Close = closeFn }))
+                                                        if surfPages > 0 then
+                                                            match getRegionBackingPages sb surfVa surfPages with
+                                                            | None ->
+                                                                cleanupAll ()
+                                                                Error "surface backing pages unavailable"
+                                                            | Some surfBackingPages ->
+                                                                let copySurfaceRect (dst: KPtr) (rx: int) (ry: int) (rw: int) (rh: int) : bool =
+                                                                    if kIsNull dst then false
+                                                                    else
+                                                                        let cx0 = if rx < 0 then 0 else min surfW rx
+                                                                        let cy0 = if ry < 0 then 0 else min surfH ry
+                                                                        let cw = if rw <= 0 then surfW else min (surfW - cx0) rw
+                                                                        let ch = if rh <= 0 then surfH else min (surfH - cy0) rh
+                                                                        if cw <= 0 || ch <= 0 then false
+                                                                        else
+                                                                            let full = (cx0 = 0 && cy0 = 0 && cw = surfW && ch = surfH)
+                                                                            if full then
+                                                                                let mutable off = 0
+                                                                                while off < surfBytes do
+                                                                                    let pg = surfBackingPages.[off >>> 12]
+                                                                                    let pgOff = off &&& 4095
+                                                                                    let n = min (4096 - pgOff) (surfBytes - off)
+                                                                                    kCopy (kAdd dst (off * 1<bytes>)) (kAdd pg (pgOff * 1<bytes>)) (n * 1<bytes>)
+                                                                                    off <- off + n
+                                                                            else
+                                                                                let rowBytes = cw * 4
+                                                                                let mutable yy = cy0
+                                                                                let endY = cy0 + ch
+                                                                                while yy < endY do
+                                                                                    let rowStart = yy * surfStride + cx0 * 4
+                                                                                    let mutable rem = rowBytes
+                                                                                    let mutable cur = rowStart
+                                                                                    while rem > 0 do
+                                                                                        let pg = surfBackingPages.[cur >>> 12]
+                                                                                        let pgOff = cur &&& 4095
+                                                                                        let n = min (4096 - pgOff) rem
+                                                                                        kCopy (kAdd dst (cur * 1<bytes>)) (kAdd pg (pgOff * 1<bytes>)) (n * 1<bytes>)
+                                                                                        cur <- cur + n
+                                                                                        rem <- rem - n
+                                                                                    yy <- yy + 1
+                                                                            true
+                                                                let pumpSlice (maxSteps: int) : Result<bool, string> =
+                                                                    if closed then Ok false
+                                                                    elif guestExited then Ok false
+                                                                    elif killedInfo then Error "surface worker killed"
+                                                                    else
+                                                                        match faultInfo with
+                                                                        | Some (vec, err, cr2) ->
+                                                                            Error ("surface worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
+                                                                        | None ->
+                                                                            deadlocked <- false
+                                                                            steps <- 0
+                                                                            let slice = if maxSteps <= 0 then 16384 else maxSteps
+                                                                            stepLoop true slice
+                                                                            if guestExited then Ok false
+                                                                            elif killedInfo then Error "surface worker killed"
+                                                                            else
+                                                                                match faultInfo with
+                                                                                | Some (vec, err, cr2) ->
+                                                                                    Error ("surface worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
+                                                                                | None -> Ok true
+                                                                Ok (Some (SurfaceWorker { Endpoint = ep; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
+                                                        else
+                                                            Ok (Some (PipeWorker { Endpoint = ep; PumpUntilPending = pumpUntilPending; Close = closeFn }))
                                         | None, Some (reqPath, respPath) ->
                                             ensureParentDirs reqPath
                                             if respPath <> reqPath then ensureParentDirs respPath
@@ -3203,7 +3442,7 @@ let private runWithPkgCore
                                                             | VfsScope.Ok () -> stepLoop false 2048
                                                             | VfsScope.Err _ -> ()
                                                         cleanupAll ()
-                                                Ok (Some (Choice1Of2 { Call = callFn; Close = closeFn }))
+                                                Ok (Some (VfsWorker { Call = callFn; Close = closeFn }))
                                         | None, None ->
                                           stepLoop false maxSteps
                                           cleanupAll ()
@@ -3215,6 +3454,8 @@ let private runWithPkgCore
                                               putxL err
                                               putS " cr2=0x"
                                               putxL cr2
+                                              putS " rip=0x"
+                                              putxL faultRip
                                               putS " lastSys=0x"
                                               putxL lastSyscall
                                               nl ()
@@ -3323,18 +3564,29 @@ let private runWithPkgCore
                                               putS "[PAL-PROBE] ALL PASS\n"
                                           Ok None
 
+let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] option) (width: int) (height: int) (chunkSize: int) (chunkCount: int) : Result<SurfaceWorkerSession, string> =
+    if Rbt.Ipc.MemPipe.computeRegionBytes chunkSize chunkCount <= 0 then
+        Error "invalid MemPipe geometry"
+    elif width <= 0 || width > 4096 || height <= 0 || height > 4096 then
+        Error "invalid surface dimensions"
+    else
+        match runWithPkgCore gate elfBytes rpkBytesOpt true None (Some (chunkSize, chunkCount)) (Some (width, height)) with
+        | Ok (Some (SurfaceWorker sess)) -> Ok sess
+        | Ok _ -> Error "surface worker did not return session"
+        | Error msg -> Error msg
+
 let openMemPipeWorker (gate: Ring3Gate) (elfBytes: byte[]) (chunkSize: int) (chunkCount: int) : Result<MemPipeWorkerSession, string> =
     if Rbt.Ipc.MemPipe.computeRegionBytes chunkSize chunkCount <= 0 then
         Error "invalid MemPipe geometry"
     else
-        match runWithPkgCore gate elfBytes None true None (Some (chunkSize, chunkCount)) with
-        | Ok (Some (Choice2Of2 sess)) -> Ok sess
+        match runWithPkgCore gate elfBytes None true None (Some (chunkSize, chunkCount)) None with
+        | Ok (Some (PipeWorker sess)) -> Ok sess
         | Ok _ -> Error "mempipe worker did not return session"
         | Error msg -> Error msg
 
 let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
-    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) None with
-    | Ok (Some (Choice1Of2 sess)) -> Ok sess
+    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) None None with
+    | Ok (Some (VfsWorker sess)) -> Ok sess
     | Ok _ -> Error "vfs worker did not return session"
     | Error msg -> Error msg
 
@@ -3359,7 +3611,7 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
         match elfBytesOpt with
         | None -> fail "failed to copy pal-guest ELF from FrozenBuf"
         | Some elfBytes ->
-            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None None with
+            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None None None with
             | Ok _ -> ()
             | Error _ -> ()
 

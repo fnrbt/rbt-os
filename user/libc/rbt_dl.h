@@ -96,6 +96,7 @@ typedef struct rbt_dl_ops {
 
     int (*alloc_data)(void *ctx, uint64_t page_count, uint64_t *out_va);
     int (*free_data)(void *ctx, uint64_t va, uint64_t page_count);
+    int (*protect_ro)(void *ctx, uint64_t va, uint64_t page_count);
 
     int (*write_data)(void *ctx, uint64_t va, uint64_t offset,
                       const void *src, size_t len);

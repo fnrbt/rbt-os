@@ -362,7 +362,20 @@ typedef struct rbt_pipe {
     size_t  len;
     uint32_t readers;
     uint32_t writers;
+    int     lock;
 } rbt_pipe_t;
+
+static void pipe_lock(rbt_pipe_t *p) {
+    while (__atomic_exchange_n(&p->lock, 1, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__x86_64__)
+        __asm__ volatile ("pause");
+#endif
+    }
+}
+
+static void pipe_unlock(rbt_pipe_t *p) {
+    __atomic_store_n(&p->lock, 0, __ATOMIC_RELEASE);
+}
 
 typedef struct rbt_eventfd {
     uint64_t counter;
@@ -461,17 +474,25 @@ static void ofd_release(rbt_posix_ctx_t *ctx, rbt_ofd_t *ofd) {
             break;
         case RBT_FD_PIPE_R:
             if (ofd->pipe) {
-                if (ofd->pipe->readers > 0) ofd->pipe->readers--;
-                if (ofd->pipe->readers == 0 && ofd->pipe->writers == 0) {
-                    free(ofd->pipe);
+                rbt_pipe_t *p = ofd->pipe;
+                pipe_lock(p);
+                if (p->readers > 0) p->readers--;
+                bool do_free = (p->readers == 0 && p->writers == 0);
+                pipe_unlock(p);
+                if (do_free) {
+                    free(p);
                 }
             }
             break;
         case RBT_FD_PIPE_W:
             if (ofd->pipe) {
-                if (ofd->pipe->writers > 0) ofd->pipe->writers--;
-                if (ofd->pipe->readers == 0 && ofd->pipe->writers == 0) {
-                    free(ofd->pipe);
+                rbt_pipe_t *p = ofd->pipe;
+                pipe_lock(p);
+                if (p->writers > 0) p->writers--;
+                bool do_free = (p->readers == 0 && p->writers == 0);
+                pipe_unlock(p);
+                if (do_free) {
+                    free(p);
                 }
             }
             break;
@@ -1367,25 +1388,34 @@ int64_t rbt_posix_read(rbt_posix_ctx_t *ctx, int fd, void *buf, size_t count) {
         case RBT_FD_PIPE_R: {
             rbt_pipe_t *p = ofd->pipe;
             if (!p) return set_err64(ctx, EIO);
-            if (p->len == 0) {
-                if (p->writers == 0) {
+            for (;;) {
+                pipe_lock(p);
+                if (p->len > 0) {
+                    size_t take = count < p->len ? count : p->len;
+                    uint8_t *dst = (uint8_t *)buf;
+                    size_t first = RBT_POSIX_PIPE_BUF_SIZE - p->head;
+                    if (first > take) first = take;
+                    memcpy(dst, p->buf + p->head, first);
+                    if (take > first) {
+                        memcpy(dst + first, p->buf, take - first);
+                    }
+                    p->head = (p->head + take) % RBT_POSIX_PIPE_BUF_SIZE;
+                    p->len -= take;
+                    pipe_unlock(p);
+                    clear_err(ctx);
+                    return (int64_t)take;
+                }
+                bool no_writers = (p->writers == 0);
+                pipe_unlock(p);
+                if (no_writers) {
                     clear_err(ctx);
                     return 0; /* EOF */
                 }
-                return set_err64(ctx, EAGAIN);
+                if ((ofd->status_flags & RBT_O_NONBLOCK) != 0U || !ctx->cfg.sleep_ns) {
+                    return set_err64(ctx, EAGAIN);
+                }
+                ctx->cfg.sleep_ns(ctx->cfg.sleep_user, 1000000ULL);
             }
-            size_t take = count < p->len ? count : p->len;
-            uint8_t *dst = (uint8_t *)buf;
-            size_t first = RBT_POSIX_PIPE_BUF_SIZE - p->head;
-            if (first > take) first = take;
-            memcpy(dst, p->buf + p->head, first);
-            if (take > first) {
-                memcpy(dst + first, p->buf, take - first);
-            }
-            p->head = (p->head + take) % RBT_POSIX_PIPE_BUF_SIZE;
-            p->len -= take;
-            clear_err(ctx);
-            return (int64_t)take;
         }
         case RBT_FD_EVENTFD: {
             if (count < sizeof(uint64_t)) return set_err64(ctx, EINVAL);
@@ -1451,13 +1481,21 @@ int64_t rbt_posix_write(rbt_posix_ctx_t *ctx, int fd, const void *buf, size_t co
         case RBT_FD_PIPE_W: {
             rbt_pipe_t *p = ofd->pipe;
             if (!p) return set_err64(ctx, EIO);
-            if (p->readers == 0) return set_err64(ctx, EPIPE);
+            pipe_lock(p);
+            if (p->readers == 0) {
+                pipe_unlock(p);
+                return set_err64(ctx, EPIPE);
+            }
             if (count == 0) {
+                pipe_unlock(p);
                 clear_err(ctx);
                 return 0;
             }
             size_t avail = RBT_POSIX_PIPE_BUF_SIZE - p->len;
-            if (avail == 0) return set_err64(ctx, EAGAIN);
+            if (avail == 0) {
+                pipe_unlock(p);
+                return set_err64(ctx, EAGAIN);
+            }
             size_t put = count < avail ? count : avail;
             size_t tail = (p->head + p->len) % RBT_POSIX_PIPE_BUF_SIZE;
             size_t first = RBT_POSIX_PIPE_BUF_SIZE - tail;
@@ -1468,6 +1506,7 @@ int64_t rbt_posix_write(rbt_posix_ctx_t *ctx, int fd, const void *buf, size_t co
                 memcpy(p->buf, src + first, put - first);
             }
             p->len += put;
+            pipe_unlock(p);
             clear_err(ctx);
             return (int64_t)put;
         }

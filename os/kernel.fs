@@ -1159,10 +1159,10 @@ if palProbe then
         elif pgSize = -1<bytes> then fwBootObject "opt/fsc/pal-guest" (16384 * 4096)
         else noFrozenBuf
     let palSize = if palElf <> noFrozenBuf then bufFrozenLength palElf * 1<bytes> else 0<bytes>
-    let struct (ppPkg, ppSize) = fwBootPages "opt/fsc/pal-pkg" 8192<pages>
+    let struct (ppPkg, ppSize) = fwBootPages "opt/fsc/pal-pkg" 24576<pages>
     let palPkg =
         if ppPkg <> noFrozenBuf then ppPkg
-        elif ppSize = -1<bytes> then fwBootObject "opt/fsc/pal-pkg" (8192 * 4096)
+        elif ppSize = -1<bytes> then fwBootObject "opt/fsc/pal-pkg" (24576 * 4096)
         else noFrozenBuf
     let palPkgSize = if palPkg <> noFrozenBuf then bufFrozenLength palPkg * 1<bytes> else 0<bytes>
     let doneRing = ringCreate 1
@@ -1176,7 +1176,7 @@ if palProbe then
         if palPkg <> noFrozenBuf then bufFrozenReclaim palPkg child
         endpointAbort child
     let palPid =
-        spawnWithWiring "pal-probe" 0 (heapSize 134217728L<bytes>) 131072L<bytes>
+        spawnWithWiring "pal-probe" 0 (heapSize 805306368L<bytes>) 131072L<bytes>
             (fun child ->
                 if palElf <> noFrozenBuf && not (bufFrozenShare palElf child) then None
                 elif palPkg <> noFrozenBuf && not (bufFrozenShare palPkg child) then
@@ -1258,6 +1258,25 @@ if desktopHome then
     let initialUrl = if vmLiveUrl then BrowserApp.readVmUrl () else "http://10.0.100.20:8080/"
     let recTrigger = match recPlan with Some p -> p.Trigger | None -> 0
     let seedPkg = fwBootObject "opt/fsc/pkg-notes" 8388608
+    let struct (dnElfRaw, dnElfSize) = fwBootPages "opt/fsc/dotnet-app" 16384<pages>
+    let dnElf =
+        if dnElfRaw <> noFrozenBuf then dnElfRaw
+        elif dnElfSize = -1<bytes> then fwBootObject "opt/fsc/dotnet-app" (16384 * 4096)
+        else noFrozenBuf
+    let struct (dnPkgRaw, dnPkgSize) = fwBootPages "opt/fsc/dotnet-app-pkg" 24576<pages>
+    let dnPkg =
+        if dnPkgRaw <> noFrozenBuf then dnPkgRaw
+        elif dnPkgSize = -1<bytes> then fwBootObject "opt/fsc/dotnet-app-pkg" (24576 * 4096)
+        else noFrozenBuf
+    let dnTitle =
+        if dnElf <> noFrozenBuf then
+            let s = PalProbe.readFwStringTrimmed "opt/fsc/dotnet-app-title" 63
+            if s.Length > 0 then s else "Avalonia"
+        else ""
+    if fwcfgFind "opt/fsc/dotnet-app" <> 0 then
+        putS "[DOTNET-APP] boot elf="; putd (if dnElf <> noFrozenBuf then bufFrozenLength dnElf else -1)
+        putS " pkg="; putd (if dnPkg <> noFrozenBuf then bufFrozenLength dnPkg else -1)
+        putS " title="; putS dnTitle; nl ()
     let bootEnv: DesktopHome.BootEnv =
         { Display = displayClient
           Width = 1280
@@ -1270,6 +1289,9 @@ if desktopHome then
           FontPack = fontPack
           VmImage = vmLiveImage
           SeedPackage = seedPkg
+          DotnetAppElf = dnElf
+          DotnetAppPkg = dnPkg
+          DotnetAppTitle = dnTitle
           RboMinter = bootRboMinter
           RecTrigger = recTrigger
           CoKernelTriggerRing = coKernelTriggerRing

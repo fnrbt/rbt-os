@@ -186,23 +186,7 @@ cat > "$src/src/thread/x86_64/clone.s" <<'EOF'
 .hidden __clone
 .type   __clone,@function
 __clone:
-	/* __clone(func=%rdi, stack=%rsi, flags=%rdx, arg=%rcx, ptid=%r8, tls=%r9, ctid=8(%rsp))
-	 * -> rbt_musl_syscall(56, flags, stack, ptid, arg, func, tls)
-	 */
-	sub $8,%rsp
-	mov %r9,(%rsp)
-	mov %rdi,%r9
-	mov %r8,%r10
-	mov %rcx,%r8
-	mov %r10,%rcx
-	mov %rsi,%r10
-	and $-16,%r10
-	mov %rdx,%rsi
-	mov %r10,%rdx
-	mov $56,%edi
-	call rbt_musl_syscall
-	add $8,%rsp
-	ret
+	jmp rbt_musl_clone_entry
 EOF
 
 cat > "$src/src/thread/x86_64/__unmapself.s" <<'EOF'
@@ -335,8 +319,8 @@ cp "$here/../dotnet-pal/rbt_pal.h" "$OUT_DIR/dotnet-pal/rbt_pal.h"
 
 echo "==> Creating combined $OUT_DIR/lib/librbt_musl.a"
 cp "$OUT_DIR/lib/libc.a" "$OUT_DIR/lib/librbt_musl.a"
-# Remove musl's static dl* stubs so librbt_musl.a resolves strictly to rbt_musl_dl.o.
-ar d "$OUT_DIR/lib/librbt_musl.a" dlopen.o dlsym.o dlclose.o dlerror.o 2>/dev/null || true
+# Remove musl's static dl*/dynamic-TLS stubs so librbt_musl.a resolves strictly to rbt_musl_dl.o.
+ar d "$OUT_DIR/lib/librbt_musl.a" dlopen.o dlsym.o __dlsym.o dlclose.o dlerror.o dladdr.o dlinfo.o dl_iterate_phdr.o __tls_get_addr.o 2>/dev/null || true
 ar rcs "$OUT_DIR/lib/librbt_musl.a" \
     "$rbt_obj/rbt_pal.o" \
     "$rbt_obj/rbt_posix.o" \

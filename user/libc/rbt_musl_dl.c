@@ -23,7 +23,7 @@
 #define MDL_EHDR_SIZE    64U
 #define MDL_PHDR_SIZE    56U
 
-#define MDL_TLS_MAX_THREADS  8U
+#define MDL_TLS_MAX_THREADS  64U
 #define MDL_TLS_BLOCK_BYTES  1024U
 #define MDL_TLS_ALIGN_MAX    64U
 
@@ -239,6 +239,7 @@ typedef struct mdl_raw_seg {
     uint64_t vstart;
     uint64_t vend;
     bool     is_rw;
+    bool     is_exec;
 } mdl_raw_seg_t;
 
 static int mdl_build_slot_plan_from_segs(const mdl_raw_seg_t *segs,
@@ -319,7 +320,12 @@ static int mdl_build_slot_plan_from_segs(const mdl_raw_seg_t *segs,
             return RBT_DL_ERR_FORMAT;
         }
         uint64_t hint = load_bias + segs[i].vstart;
-        if (segs[i].is_rw) {
+        if (segs[i].is_exec) {
+            if (hint < slot_base || segs[i].vend - segs[i].vstart > boundary - hint) {
+                return RBT_DL_ERR_NOMEM;
+            }
+            out_plan->dual_hints[out_plan->dual_count++] = hint;
+        } else if (segs[i].is_rw) {
             if (hint < boundary || segs[i].vend - segs[i].vstart > (slot_base + RBT_SO_SLOT_STRIDE) - hint) {
                 return RBT_DL_ERR_NOMEM;
             }
@@ -328,7 +334,7 @@ static int mdl_build_slot_plan_from_segs(const mdl_raw_seg_t *segs,
             if (hint < slot_base || segs[i].vend - segs[i].vstart > boundary - hint) {
                 return RBT_DL_ERR_NOMEM;
             }
-            out_plan->dual_hints[out_plan->dual_count++] = hint;
+            out_plan->rw_hints[out_plan->rw_count++] = hint;
         }
     }
     return RBT_DL_OK;
@@ -385,6 +391,7 @@ int rbt_musl_compute_so_slot_plan(const void *elf_bytes, size_t elf_size,
         segs[load_count].vstart = vstart;
         segs[load_count].vend = vend;
         segs[load_count].is_rw = (flags & MDL_PF_W) != 0U;
+        segs[load_count].is_exec = (flags & MDL_PF_X) != 0U;
         load_count++;
     }
     return mdl_build_slot_plan_from_segs(segs, load_count, slot_index, out_plan);
@@ -449,6 +456,7 @@ static void mdl_try_reserve_so_slot(uint64_t file_size, uint64_t handle) {
         segs[load_count].vstart = vstart;
         segs[load_count].vend = vend;
         segs[load_count].is_rw = (flags & MDL_PF_W) != 0U;
+        segs[load_count].is_exec = (flags & MDL_PF_X) != 0U;
         load_count++;
     }
 
@@ -569,6 +577,16 @@ static int mdl_op_free_data(void *ctx, uint64_t va, uint64_t page_count) {
 }
 
 #ifndef RBT_PAL_HOST_MOCK
+static int mdl_op_protect_ro(void *ctx, uint64_t va, uint64_t page_count) {
+    (void)ctx;
+    if (va == 0ULL || page_count == 0ULL) {
+        return RBT_DL_ERR_INVAL;
+    }
+    return (rbt_pal_protect_pages((void *)(uintptr_t)va, (size_t)page_count, RBT_PROT_READONLY) == 0)
+               ? RBT_DL_OK
+               : RBT_DL_ERR_ACCES;
+}
+
 static void mdl_op_invoke_init(void *ctx, uint64_t va) {
     (void)ctx;
     if (va != 0ULL) {
@@ -619,6 +637,7 @@ int rbt_musl_dl_bind(rbt_posix_ctx_t *posix,
     g_wrap_ops.write_data        = g_base_ops.write_data;
     g_wrap_ops.is_builtin_soname = mdl_op_is_builtin_soname;
 #ifndef RBT_PAL_HOST_MOCK
+    g_wrap_ops.protect_ro        = mdl_op_protect_ro;
     g_wrap_ops.invoke_init       = mdl_op_invoke_init;
     g_wrap_ops.invoke_fini       = mdl_op_invoke_fini;
 #endif
@@ -722,6 +741,16 @@ void *rbt_musl_dlopen(const char *filename, int flags) {
             mdl_set_err(e != NULL ? e : "dlopen failed");
         }
         return h;
+    }
+
+    /* Already-normalized package/lib path (e.g. round-tripped from dladdr().dli_fname). */
+    if ((filename[0] == 'p' && filename[1] == 'k' && filename[2] == 'g' && filename[3] == '/') ||
+        (filename[0] == 'u' && filename[1] == 's' && filename[2] == 'r' && filename[3] == '/' &&
+         filename[4] == 'l' && filename[5] == 'i' && filename[6] == 'b' && filename[7] == '/')) {
+        void *h = mdl_open_one(filename);
+        if (h != NULL) {
+            return h;
+        }
     }
 
     /* Relative name: search /pkg first, then /usr/lib. */
@@ -930,6 +959,44 @@ static uint64_t mdl_current_thread_key(void) {
 #endif
 }
 
+static int g_tls_lock = 0;
+
+static void mdl_tls_lock(void) {
+    while (__atomic_exchange_n(&g_tls_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__x86_64__)
+        __asm__ volatile ("pause");
+#endif
+    }
+}
+
+static void mdl_tls_unlock(void) {
+    __atomic_store_n(&g_tls_lock, 0, __ATOMIC_RELEASE);
+}
+
+void rbt_musl_tls_cleanup_thread(uint64_t key) {
+    if (key == 0ULL) {
+        return;
+    }
+    mdl_tls_lock();
+    for (uint32_t i = 0U; i < MDL_TLS_MAX_THREADS; i++) {
+        if (g_tls_threads[i].active && g_tls_threads[i].thread_key == key) {
+#ifndef RBT_PAL_HOST_MOCK
+            for (uint32_t m = 0U; m < RBT_DL_MAX_MODS; m++) {
+                if (g_tls_threads[i].entries[m].from_pal &&
+                    g_tls_threads[i].entries[m].ptr != NULL &&
+                    g_tls_threads[i].entries[m].size > 0U) {
+                    size_t pages = g_tls_threads[i].entries[m].size / (size_t)RBT_DL_PAGE_SIZE;
+                    (void)rbt_pal_free_pages(g_tls_threads[i].entries[m].ptr, pages);
+                }
+            }
+#endif
+            mdl_zero(&g_tls_threads[i], sizeof(g_tls_threads[i]));
+            break;
+        }
+    }
+    mdl_tls_unlock();
+}
+
 static mdl_tls_thread_t *mdl_find_or_create_thread(uint64_t key) {
     mdl_tls_thread_t *free_slot = NULL;
     for (uint32_t i = 0U; i < MDL_TLS_MAX_THREADS; i++) {
@@ -957,8 +1024,10 @@ void *rbt_musl_tls_get_addr(rbt_tls_index_t *ti) {
         return NULL;
     }
     uint64_t key = mdl_current_thread_key();
+    mdl_tls_lock();
     mdl_tls_thread_t *th = mdl_find_or_create_thread(key);
     if (th == NULL) {
+        mdl_tls_unlock();
         return NULL;
     }
 
@@ -976,6 +1045,7 @@ void *rbt_musl_tls_get_addr(rbt_tls_index_t *ti) {
 
     if (ent == NULL) {
         if (free_ent == NULL) {
+            mdl_tls_unlock();
             return NULL;
         }
         uint64_t memsz = mod->tls_memsz;
@@ -1003,10 +1073,12 @@ void *rbt_musl_tls_get_addr(rbt_tls_index_t *ti) {
                 from_pal = true;
             }
 #else
+            mdl_tls_unlock();
             return NULL;
 #endif
         }
         if (block == NULL) {
+            mdl_tls_unlock();
             return NULL;
         }
 
@@ -1019,6 +1091,7 @@ void *rbt_musl_tls_get_addr(rbt_tls_index_t *ti) {
                     (void)rbt_pal_free_pages(block, pages);
                 }
 #endif
+                mdl_tls_unlock();
                 return NULL;
             }
         }
@@ -1029,10 +1102,9 @@ void *rbt_musl_tls_get_addr(rbt_tls_index_t *ti) {
         ent = free_ent;
     }
 
-    if (ti->ti_offset >= mod->tls_memsz) {
-        return NULL;
-    }
-    return ent->ptr + ti->ti_offset;
+    uint8_t *ret = (ti->ti_offset >= mod->tls_memsz) ? NULL : (ent->ptr + ti->ti_offset);
+    mdl_tls_unlock();
+    return ret;
 }
 
 /* --- dl_iterate_phdr over host ELF + all loaded rbt_dl modules --- */
@@ -1054,14 +1126,32 @@ int rbt_musl_dl_iterate_phdr(rbt_dl_phdr_cb_t callback, void *data) {
         uint16_t phent = mdl_u16(__ehdr_start + 54U);
         uint16_t phnum = mdl_u16(__ehdr_start + 56U);
         if (phoff >= MDL_EHDR_SIZE && phent >= MDL_PHDR_SIZE && phnum > 0U && phnum <= 64U) {
+            /* Omit empty PT_GNU_EH_FRAME headers (p_memsz == 0) so libgcc_eh's
+             * _Unwind_Find_FDE never dereferences NULL on static host ELFs. */
+            uint8_t filtered_phdrs[64U * 56U];
+            uint16_t out_phnum = 0U;
+            if (phent == 56U) {
+                for (uint16_t i = 0U; i < phnum; i++) {
+                    const uint8_t *ph = __ehdr_start + phoff + (size_t)i * 56U;
+                    uint32_t ptype = mdl_u32(ph);
+                    uint64_t pmemsz = mdl_u64(ph + 40U);
+                    if (ptype == 0x6474e550U && pmemsz == 0ULL) {
+                        continue;
+                    }
+                    mdl_copy((char *)(filtered_phdrs + (size_t)out_phnum * 56U), (const char *)ph, 56U);
+                    out_phnum++;
+                }
+            }
             rbt_dl_phdr_info_t hinfo;
             mdl_zero(&hinfo, sizeof(hinfo));
             hinfo.dlpi_addr = (mdl_u16(__ehdr_start + 16U) == MDL_ET_DYN)
                                   ? (uint64_t)(uintptr_t)__ehdr_start
                                   : 0ULL;
             hinfo.dlpi_name = "";
-            hinfo.dlpi_phdr = (const void *)(__ehdr_start + phoff);
-            hinfo.dlpi_phnum = phnum;
+            hinfo.dlpi_phdr = (phent == 56U)
+                                  ? (const void *)filtered_phdrs
+                                  : (const void *)(__ehdr_start + phoff);
+            hinfo.dlpi_phnum = (phent == 56U) ? out_phnum : phnum;
             if (g_dl_bound) {
                 hinfo.dlpi_adds = g_dl_ctx.mods_added + 1ULL;
                 hinfo.dlpi_subs = g_dl_ctx.mods_removed;
@@ -1083,7 +1173,7 @@ int rbt_musl_dl_iterate_phdr(rbt_dl_phdr_cb_t callback, void *data) {
 }
 
 #ifndef RBT_PAL_HOST_MOCK
-void *dlopen(const char *filename, int flags) {
+__attribute__((weak)) void *dlopen(const char *filename, int flags) {
     return rbt_musl_dlopen(filename, flags);
 }
 
@@ -1107,7 +1197,7 @@ int dl_iterate_phdr(rbt_dl_phdr_cb_t callback, void *data) {
     return rbt_musl_dl_iterate_phdr(callback, data);
 }
 
-__attribute__((weak)) void *__tls_get_addr(rbt_tls_index_t *ti) {
+void *__tls_get_addr(rbt_tls_index_t *ti) {
     return rbt_musl_tls_get_addr(ti);
 }
 #endif

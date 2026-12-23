@@ -44,7 +44,7 @@ __attribute__((weak, noinline)) int rbt_musl_get_argv(const char *const **out_ar
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
 #define RBT_PKG_INDEX_HASH_HI 0x52504B3149445831ULL /* "RPK1IDX1" */
 #define RBT_PKG_INDEX_HASH_LO 0x0000000000000001ULL
-#define RBT_PKG_INDEX_MAX_BUF 16384U
+#define RBT_PKG_INDEX_MAX_BUF 65536U
 
 static rbt_posix_ctx_t        g_rbt_default_posix;
 static rbt_posix_sig_ctx_t    g_rbt_default_sig;
@@ -127,6 +127,20 @@ static void rbt_crt_mount_pkg(rbt_posix_ctx_t *posix, const rbt_pal_backend_t *p
 }
 #endif
 
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+static void rbt_crt_sleep_ns(void *user, uint64_t ns) {
+    (void)user;
+    if (ns == 0ULL) {
+        return;
+    }
+    uint32_t dummy = 0U;
+    uint64_t saved = 0ULL;
+    __asm__ volatile ("movq %%fs:8, %0" : "=r"(saved));
+    (void)rbt_pal_futex_wait(&dummy, 0U, ns);
+    __asm__ volatile ("movq %0, %%fs:8" : : "r"(saved) : "memory");
+}
+#endif
+
 __attribute__((weak)) void rbt_musl_ring3_bind(void) {
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
     if (g_rbt_default_bound) {
@@ -165,7 +179,7 @@ __attribute__((weak)) void rbt_musl_ring3_bind(void) {
     pcfg.socket_user = NULL;
     pcfg.clock_now_ns = rbt_pal_adapter_clock_now_ns;
     pcfg.clock_user = (void *)pal;
-    pcfg.sleep_ns = NULL;
+    pcfg.sleep_ns = rbt_crt_sleep_ns;
     pcfg.sleep_user = NULL;
     pcfg.spawn = NULL;
     pcfg.spawn_user = NULL;
