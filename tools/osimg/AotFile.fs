@@ -69,7 +69,7 @@ let empty =
 let Magic = "RBTAOTM1"
 
 [<Literal>]
-let Version = 2u
+let Version = 3u
 
 let private siteCode = function ShortBranch -> 0uy | LongBranch -> 1uy | AddressOf -> 2uy | Imm64 -> 3uy
 let private siteOf = function
@@ -135,8 +135,9 @@ let read (bytes: byte[]) : AotModule =
     let magic = Encoding.ASCII.GetString(br.ReadBytes 8)
     if magic <> Magic then failwithf "not an RBTAOTM1 module (magic '%s')" magic
     let version = br.ReadUInt32()
-    // Version 1 (no symbol alignment) is still read: alignment 0.
-    if version <> Version && version <> 1u then failwithf "RBTAOTM1 version %d unsupported (want %d)" version Version
+    // Versions 1 (no symbol alignment) and 2 (no NoAllocSysV flag) are still read.
+    if version <> Version && version <> 2u && version <> 1u then
+        failwithf "RBTAOTM1 version %d unsupported (want 1..%d)" version Version
     let arch = int (br.ReadUInt32())
     let mutable text, rodata, data = [||], [||], [||]
     let mutable ta, ra, da = 16, 8, 8
@@ -156,7 +157,13 @@ let read (bytes: byte[]) : AotModule =
             let s = str ()
             let o = br.ReadInt32()
             let z = br.ReadInt32()
-            let ex = br.ReadByte() <> 0uy
+            let flags = br.ReadByte()
+            if version < 3u then
+                if flags > 1uy then failwithf "RBTAOTM1: invalid v%d flags 0x%02x for %s" version flags n
+            else
+                if flags <> 0uy && flags <> 1uy && flags <> 3uy && flags <> 4uy && flags <> 5uy then
+                    failwithf "RBTAOTM1: invalid v3 flags 0x%02x for %s" flags n
+            let ex = (flags &&& 1uy) <> 0uy
             let al = if version >= 2u then int (br.ReadUInt32()) else 0
             if al > 1 && al &&& (al - 1) <> 0 then failwithf "RBTAOTM1: symbol %s alignment %d is not a power of two" n al
             { Name = n; Section = s; Offset = o; Size = z; IsExported = ex; Align = al })

@@ -5,8 +5,9 @@ module BrowserVmSlots
 //
 // Keeps all browser-specific import slots (`browser_engine_query`,
 // `browser_buffer_*`, `browser_host_*`, `browser_vm_*`, `browser_compile_*`,
-// `error:engine_type_error`, `libm:*`) and JS-VM heap header/VA constants
-// strictly inside user/browser/.
+// `error:engine_type_error`) and JS-VM heap header/VA constants strictly
+// inside user/browser/. All `libm:*` slots bind directly to `Rbt.Stdlib.rbo`
+// (`NoAllocSysV`) inside ring 3 with zero host syscalls.
 // ============================================================================
 
 open VmProbe
@@ -135,146 +136,6 @@ let private appendUtf8Scalar (out: ResizeArray<byte>) (scalar: int) : bool =
 
 let private appendUtf8Replacement (out: ResizeArray<byte>) : bool =
     appendUtf8Scalar out 0xFFFD
-
-// ---- Pure-F# libm helpers (built on Rbt.Stdlib.Trig) -----------------------
-
-let private mathLn2 = 0.69314718055994530942
-let private mathLn10 = 2.30258509299404568402
-let private mathEulerE = 2.71828182845904523536
-
-let private mathLn (x: float) : float =
-    if System.Double.IsNaN x || x < 0.0 then System.Double.NaN
-    elif x = 0.0 then System.Double.NegativeInfinity
-    elif System.Double.IsInfinity x then x
-    else
-        let mutable m = x
-        let mutable e = 0
-        while m < 0.5 do
-            m <- m * 2.0
-            e <- e - 1
-        while m >= 1.5 do
-            m <- m * 0.5
-            e <- e + 1
-        let t = (m - 1.0) / (m + 1.0)
-        let z = t * t
-        let mutable p = 1.0 / 21.0
-        for i = 9 downto 0 do
-            p <- 1.0 / float (2 * i + 1) + z * p
-        float e * mathLn2 + 2.0 * t * p
-
-let private mathExp (x: float) : float =
-    Rbt.Stdlib.Trig.pow mathEulerE x
-
-let private mathExpm1 (x: float) : float =
-    if abs x < 1e-4 then
-        let x2 = x * x
-        x + x2 * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0)))
-    else
-        mathExp x - 1.0
-
-let private mathLog1p (x: float) : float =
-    if x < -1.0 then System.Double.NaN
-    elif x = -1.0 then System.Double.NegativeInfinity
-    elif abs x < 1e-4 then
-        let x2 = x * x
-        x - x2 * (0.5 - x * (1.0 / 3.0 - x * 0.25))
-    else
-        mathLn (1.0 + x)
-
-let private mathSinh (x: float) : float =
-    if abs x < 1e-4 then x + x * x * x / 6.0
-    else 0.5 * (mathExp x - mathExp (-x))
-
-let private mathCosh (x: float) : float =
-    0.5 * (mathExp x + mathExp (-x))
-
-let private mathTanh (x: float) : float =
-    if x > 20.0 then 1.0
-    elif x < -20.0 then -1.0
-    else mathSinh x / mathCosh x
-
-let private mathHypot (x: float) (y: float) : float =
-    let ax = abs x
-    let ay = abs y
-    if System.Double.IsInfinity ax || System.Double.IsInfinity ay then System.Double.PositiveInfinity
-    elif System.Double.IsNaN ax || System.Double.IsNaN ay then System.Double.NaN
-    else
-        let hi = if ax >= ay then ax else ay
-        let lo = if ax >= ay then ay else ax
-        if hi = 0.0 then 0.0
-        else
-            let r = lo / hi
-            hi * sqrt (1.0 + r * r)
-
-let private mathCbrt (x: float) : float =
-    if System.Double.IsNaN x || System.Double.IsInfinity x || x = 0.0 then x
-    else
-        let neg = x < 0.0
-        let a = if neg then -x else x
-        let mutable g = mathExp (mathLn a / 3.0)
-        for _ = 1 to 3 do
-            g <- (2.0 * g + a / (g * g)) / 3.0
-        if neg then -g else g
-
-let private mathPow (x: float) (y: float) : float =
-    if System.Double.IsNaN y then System.Double.NaN
-    elif y = 0.0 then 1.0
-    elif System.Double.IsNaN x then System.Double.NaN
-    elif System.Double.IsInfinity y then
-        let ax = abs x
-        if ax = 1.0 then System.Double.NaN
-        elif (ax > 1.0 && y > 0.0) || (ax < 1.0 && y < 0.0) then System.Double.PositiveInfinity
-        else 0.0
-    elif x > 0.0 then
-        if y = 1.0 then x
-        elif y = 2.0 then x * x
-        elif y = 0.5 then sqrt x
-        else Rbt.Stdlib.Trig.pow x y
-    elif x = 0.0 then
-        if y < 0.0 then System.Double.PositiveInfinity else 0.0
-    else
-        // x < 0.0: defined for finite integer exponents per IEEE-754 / ECMA-262
-        let ay = abs y
-        let isInt = ay >= 4503599627370496.0 || float (int64 y) = y
-        if not isInt then System.Double.NaN
-        else
-            let isOdd = ay < 4503599627370496.0 && (int64 y &&& 1L) <> 0L
-            let mag =
-                if y = 1.0 then -x
-                elif y = 2.0 then x * x
-                else Rbt.Stdlib.Trig.pow (-x) y
-            if isOdd then -mag else mag
-
-let private dispatchLibm (name: string) (rdi: int64) (rsi: int64) : int64 option =
-    let x = System.BitConverter.Int64BitsToDouble rdi
-    let y = System.BitConverter.Int64BitsToDouble rsi
-    let boxF (v: float) = Some (System.BitConverter.DoubleToInt64Bits v)
-    match name with
-    | "sin" -> boxF (Rbt.Stdlib.Trig.sin x)
-    | "cos" -> boxF (Rbt.Stdlib.Trig.cos x)
-    | "tan" -> boxF (Rbt.Stdlib.Trig.sin x / Rbt.Stdlib.Trig.cos x)
-    | "asin" -> boxF (Rbt.Stdlib.Trig.atan2 x (sqrt ((1.0 - x) * (1.0 + x))))
-    | "acos" -> boxF (Rbt.Stdlib.Trig.acos x)
-    | "atan" -> boxF (Rbt.Stdlib.Trig.atan2 x 1.0)
-    | "atan2" -> boxF (Rbt.Stdlib.Trig.atan2 x y)
-    | "pow" -> boxF (mathPow x y)
-    | "exp" -> boxF (mathExp x)
-    | "expm1" -> boxF (mathExpm1 x)
-    | "log" -> boxF (mathLn x)
-    | "log2" -> boxF (mathLn x / mathLn2)
-    | "log10" -> boxF (mathLn x / mathLn10)
-    | "log1p" -> boxF (mathLog1p x)
-    | "sinh" -> boxF (mathSinh x)
-    | "cosh" -> boxF (mathCosh x)
-    | "tanh" -> boxF (mathTanh x)
-    | "asinh" ->
-        if x >= 0.0 then boxF (mathLn (x + sqrt (x * x + 1.0)))
-        else boxF (-mathLn (-x + sqrt (x * x + 1.0)))
-    | "acosh" -> boxF (mathLn (x + sqrt (x * x - 1.0)))
-    | "atanh" -> boxF (0.5 * mathLn ((1.0 + x) / (1.0 - x)))
-    | "hypot" -> boxF (mathHypot x y)
-    | "cbrt" -> boxF (mathCbrt x)
-    | _ -> None
 
 // ---- Browser VM heap helpers -----------------------------------------------
 
@@ -925,10 +786,6 @@ let attachFull
 
     state.CustomSlot <-
         Some (fun norm rdi rsi rdx ->
-            if strStartsWith norm "libm:" then
-                let fnName = norm.Substring(5)
-                dispatchLibm fnName rdi rsi
-            else
                 match norm with
                 | "browser_engine_query" -> Some (handleEngineQuery (int rdi))
                 | "browser_buffer_from_string" -> Some (bufferFromGuestString state rdi)

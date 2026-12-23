@@ -120,6 +120,7 @@ os/composit_dispatch.fs
 os/composit_image.fs
 ../rbt-composit/src/ResizeGeometry.fs
 ../rbt-compiler/stdlib/Collections.fs
+../rbt-compiler/stdlib/Math.fs
 ../rbt-compiler/stdlib/Trig.fs
 ../rbt-compiler/stdlib/Text.fs
 ../rbt-compiler/stdlib/Calendar.fs

@@ -1,4 +1,3 @@
-#load "../../rbt-compiler/stdlib/Trig.fs"
 #load "../os/um_sandbox.fs"
 #load "../user/browser/VmProbe.fs"
 #load "../../browser/platform/src/RjsAbi.fs"
@@ -366,17 +365,9 @@ nowValue <- 999L
 check "managed runtime_host_date_now_ms" (dispatchSlot st "managed:runtime_host_date_now_ms" 0L 0L 0L 0L 0L 0L = 999L)
 check "runtime_host_now_ms" (dispatchSlot st "runtime_host_now_ms" 0L 0L 0L 0L 0L 0L = 999L)
 
-// libm dispatch
-let f2b (x: float) = BitConverter.DoubleToInt64Bits x
-let b2f (x: int64) = BitConverter.Int64BitsToDouble x
-checkNear "libm:sin(pi/6)" 0.5 (b2f (dispatchSlot st "libm:sin" (f2b (Math.PI / 6.0)) 0L 0L 0L 0L 0L)) 1e-12
-checkNear "managed:libm:cos(0)" 1.0 (b2f (dispatchSlot st "managed:libm:cos" (f2b 0.0) 0L 0L 0L 0L 0L)) 1e-12
-checkNear "libm:pow(2,10)" 1024.0 (b2f (dispatchSlot st "libm:pow" (f2b 2.0) (f2b 10.0) 0L 0L 0L 0L)) 1e-10
-checkNear "libm:hypot(3,4)" 5.0 (b2f (dispatchSlot st "libm:hypot" (f2b 3.0) (f2b 4.0) 0L 0L 0L 0L)) 1e-12
-checkNear "libm:cbrt(-27)" -3.0 (b2f (dispatchSlot st "libm:cbrt" (f2b -27.0) 0L 0L 0L 0L 0L)) 1e-12
-checkNear "libm:log(e)" 1.0 (b2f (dispatchSlot st "libm:log" (f2b Math.E) 0L 0L 0L 0L 0L)) 1e-12
-checkNear "libm:exp(1)" Math.E (b2f (dispatchSlot st "libm:exp" (f2b 1.0) 0L 0L 0L 0L 0L)) 1e-12
-checkNear "libm:tanh(0)" 0.0 (b2f (dispatchSlot st "libm:tanh" (f2b 0.0) 0L 0L 0L 0L 0L)) 1e-12
+// libm:* must NOT be dispatched via host syscall (binds directly to Rbt.Stdlib.rbo in ring 3)
+check "libm:sin not host syscall" (dispatchSlot st "libm:sin" 0L 0L 0L 0L 0L 0L = 0L)
+check "libm:pow not host syscall" (dispatchSlot st "libm:pow" 0L 0L 0L 0L 0L 0L = 0L)
 
 // Unknown slot logging & 24 unique cap + last-10 ring buffer
 let logs2 = ResizeArray<string>()

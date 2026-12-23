@@ -95,6 +95,10 @@ let private slot (b: byte[]) (names: byte[]) (table: int[]) p =
         if not found then k <- (k + 1) % table.Length
     k
 
+let symbolFlagExported = 1uy
+let symbolFlagNoAllocSysV = 2uy
+let symbolFlagNoAllocSysVHelper = 4uy
+
 let private symbols r version (parts: Section[]) (table: int[]) managed =
     let mutable entry = -1
     let mutable i = 0
@@ -103,16 +107,19 @@ let private symbols r version (parts: Section[]) (table: int[]) managed =
         let k = section r.Input (name r)
         let off = word r
         let size = word r
-        let export = octet r
-        let a = if version = 2 then word r else 0
+        let flags = octet r
+        let a = if version >= 2 then word r else 0
+        let flagsOk =
+            if version < 3 then flags <= 1
+            else flags = 0 || flags = 1 || flags = 3 || flags = 4 || flags = 5
         if r.Pos < 0 || k < 0 || off < 0 || size < 0 || off > parts.[k].Length - size ||
-           export > 1 || not (alignment a) || a > parts.[k].Align || align off a <> off ||
+           not flagsOk || not (alignment a) || a > parts.[k].Align || align off a <> off ||
            (not managed && size > 0 && named r.Input p "__rbt_heap_literals") then r.Pos <- -1
         else
             let index = slot r.Input r.Input table p
             if table.[index] <> 0 then r.Pos <- -1
             else table.[index] <- p
-            if export = 1 && named r.Input p "<main>" then
+            if (flags &&& 1) <> 0 && named r.Input p "<main>" then
                 if k <> 0 || size = 0 then r.Pos <- -1 else entry <- off
         i <- i + 1
     entry
@@ -128,7 +135,7 @@ let parseRange (input: byte[]) start length managed maxData =
     let magic = word r
     let magic2 = word r
     let version = word r
-    if magic <> 0x41544252 || magic2 <> 0x314D544F || (version <> 1 && version <> 2) ||
+    if magic <> 0x41544252 || magic2 <> 0x314D544F || (version <> 1 && version <> 2 && version <> 3) ||
        word r <> 0 || word r <> 3 then None
     else
         let parts = sections r (if managed then length else limit) maxData
@@ -161,7 +168,27 @@ let symbol m p =
     let b = m.Bytes
     let sec = p + 4 + wordAt b p
     let off = sec + 4 + wordAt b sec
-    struct (section b sec, wordAt b off, wordAt b (off + 4), b.[off+8] = 1uy)
+    struct (section b sec, wordAt b off, wordAt b (off + 4), (b.[off+8] &&& symbolFlagExported) <> 0uy)
+
+let symbolFlags m p : byte =
+    let b = m.Bytes
+    let sec = p + 4 + wordAt b p
+    let off = sec + 4 + wordAt b sec
+    b.[off + 8]
+
+let isNoAllocSysV m p : bool =
+    (symbolFlags m p &&& symbolFlagNoAllocSysV) <> 0uy
+
+let isNoAllocSysVHelper m p : bool =
+    (symbolFlags m p &&& symbolFlagNoAllocSysVHelper) <> 0uy
+
+let symbolName m p : string =
+    let b = m.Bytes
+    let n = wordAt b p
+    let chars = Array.zeroCreate<char> n
+    for i = 0 to n - 1 do
+        chars.[i] <- char (int b.[p + 4 + i])
+    System.String(chars)
 
 // The managed linker patches the final address directly, or a distinct ELF
 // staging address. In both cases only the caller can publish the result.
@@ -258,3 +285,177 @@ let load (input: byte[]) =
                 for j = 0 to data.Length - 1 do put8 image (ro + j) (int input.[data.Start + j])
                 relocate m text ro image)
     | _ -> None
+
+type ForeignImage =
+    { TextVa: int64
+      TextBytes: byte[]
+      RodataVa: int64
+      RodataBytes: byte[]
+      Exports: (string * int64)[] }
+
+let private maxForeignData = 4 * 1024 * 1024
+
+let private putByte32 (buf: byte[]) i (v: int) =
+    buf.[i] <- byte (v &&& 0xFF)
+    buf.[i + 1] <- byte ((v >>> 8) &&& 0xFF)
+    buf.[i + 2] <- byte ((v >>> 16) &&& 0xFF)
+    buf.[i + 3] <- byte ((v >>> 24) &&& 0xFF)
+
+/// Link ONLY the compiler-verified `NoAllocSysV` transitive closure from a shared
+/// `RBTAOTM1` v3 object at virtual address `baseVa`. Managed symbols, `.data`
+/// references, `__rbt_heap_literals` references, and external/undefined symbols
+/// are mechanically refused. Bytes of unreachable managed code are filled with
+/// `0xCC` (INT3).
+let linkForeign (input: byte[]) (baseVa: int64) : ForeignImage option =
+    if baseVa <= 0L || baseVa % 4096L <> 0L then None
+    else
+        match parse input true maxForeignData with
+        | None -> None
+        | Some m ->
+            let parts = m.Parts
+            // Collect all .text symbols and all NoAllocSysV roots.
+            let roots = ResizeArray<int>()
+            let textSyms = ResizeArray<struct (int * int * int)>() // (symRec, off, size)
+            for i = 0 to m.Symbols.Length - 1 do
+                let p = m.Symbols.[i]
+                if p <> 0 then
+                    let struct (k, off, sz, _) = symbol m p
+                    if k = 0 && sz > 0 then
+                        textSyms.Add(struct (p, off, sz))
+                        if isNoAllocSysV m p then
+                            roots.Add p
+            if roots.Count = 0 then None
+            else
+                // Parse all .text relocations up front (syntax/bounds check).
+                let r = relocations m
+                let relocCount = word r
+                if r.Pos < 0 || relocCount < 0 || relocCount > parts.[0].Length then None
+                else
+                    let allRelocs = Array.zeroCreate<struct (int * int * int * int * int * int64)> relocCount
+                    let mutable i = 0
+                    while i < relocCount && r.Pos >= 0 do
+                        let instr = word r
+                        let form = octet r
+                        let site = word r
+                        let kind = octet r
+                        let targetName = name r
+                        let add = addend r
+                        allRelocs.[i] <- struct (instr, form, site, kind, targetName, add)
+                        i <- i + 1
+                    if r.Pos < 0 then None
+                    else
+                        let findOwner (site: int) =
+                            let mutable found = 0
+                            let mutable j = 0
+                            while found = 0 && j < textSyms.Count do
+                                let struct (p, off, sz) = textSyms.[j]
+                                if site >= off && site < off + sz then found <- p
+                                j <- j + 1
+                            found
+                        let symCount = m.Symbols.Length
+                        let visitedText = Array.create symCount false
+                        let visitedRo = Array.create symCount false
+                        let symSlotIndex (p: int) =
+                            let mutable idx = -1
+                            let mutable j = 0
+                            while idx < 0 && j < symCount do
+                                if m.Symbols.[j] = p then idx <- j
+                                j <- j + 1
+                            idx
+                        let queue = ResizeArray<int>()
+                        let closureTextSyms = ResizeArray<int>()
+                        let closureRoSyms = ResizeArray<int>()
+                        let mutable valid = true
+                        for i = 0 to textSyms.Count - 1 do
+                            let struct (p, _, _) = textSyms.[i]
+                            if isNoAllocSysV m p || isNoAllocSysVHelper m p then
+                                let idx = symSlotIndex p
+                                if idx < 0 then valid <- false
+                                elif not visitedText.[idx] then
+                                    visitedText.[idx] <- true
+                                    queue.Add p
+                                    closureTextSyms.Add p
+                        let closureRelocs = ResizeArray<struct (int * int * int * int * int * int64)>()
+                        let mutable qHead = 0
+                        while valid && qHead < queue.Count do
+                            let cur = queue.[qHead]
+                            qHead <- qHead + 1
+                            let struct (_, curOff, curSz, _) = symbol m cur
+                            for ri = 0 to allRelocs.Length - 1 do
+                                let struct (instr, form, site, kind, targetName, add) = allRelocs.[ri]
+                                if site >= curOff && site < curOff + curSz then
+                                    let width = if form = 0 then 1 else 4
+                                    if findOwner site <> cur || instr < curOff || instr > site || site > curOff + curSz - width ||
+                                       form > 2 || kind > 1 || (form = 0 && kind <> 0) then
+                                        valid <- false
+                                    else
+                                        let targetSym = lookup m m.Bytes targetName
+                                        if targetSym = 0 ||
+                                           named m.Bytes targetSym "__rbt_heap_literals" ||
+                                           named m.Bytes targetSym "__rbt_heap_literals_size" then
+                                            valid <- false
+                                        else
+                                            let struct (tk, tOff, _, _) = symbol m targetSym
+                                            if (tk <> 0 && not (tk = 1 && kind = 1)) ||
+                                               add < -(int64 tOff) || add >= int64 (parts.[tk].Length - tOff) then
+                                                valid <- false
+                                            else
+                                                let tIdx = symSlotIndex targetSym
+                                                if tIdx < 0 then valid <- false
+                                                elif tk = 0 then
+                                                    if not visitedText.[tIdx] then
+                                                        visitedText.[tIdx] <- true
+                                                        queue.Add targetSym
+                                                        closureTextSyms.Add targetSym
+                                                else
+                                                    if not visitedRo.[tIdx] then
+                                                        visitedRo.[tIdx] <- true
+                                                        closureRoSyms.Add targetSym
+                                                closureRelocs.Add(struct (instr, form, site, kind, targetSym, add))
+                        if not valid then None
+                        else
+                            let textLen = align (max 1 parts.[0].Length) 4096
+                            if textLen > limit then None
+                            else
+                                let textBytes = Array.create textLen 0xCCuy
+                                for j = 0 to closureTextSyms.Count - 1 do
+                                    let struct (_, off, sz, _) = symbol m closureTextSyms.[j]
+                                    for b = 0 to sz - 1 do
+                                        textBytes.[off + b] <- input.[parts.[0].Start + off + b]
+                                let roBytes, roVa =
+                                    if closureRoSyms.Count = 0 then [||], 0L
+                                    else
+                                        let roLen = align (max 1 parts.[1].Length) 4096
+                                        let buf = Array.zeroCreate<byte> roLen
+                                        for j = 0 to closureRoSyms.Count - 1 do
+                                            let struct (_, off, sz, _) = symbol m closureRoSyms.[j]
+                                            for b = 0 to sz - 1 do
+                                                buf.[off + b] <- input.[parts.[1].Start + off + b]
+                                        buf, baseVa + int64 textLen
+                                let mutable patchOk = true
+                                for j = 0 to closureRelocs.Count - 1 do
+                                    if patchOk then
+                                        let struct (_, form, site, _, targetSym, add) = closureRelocs.[j]
+                                        let struct (tk, tOff, _, _) = symbol m targetSym
+                                        let width = if form = 0 then 1 else 4
+                                        let targetVa = (if tk = 0 then baseVa else roVa) + int64 tOff + add
+                                        let delta = targetVa - (baseVa + int64 (site + width))
+                                        if width = 4 then
+                                            if delta < -2147483648L || delta > 2147483647L then patchOk <- false
+                                            else putByte32 textBytes site (int delta)
+                                        else
+                                            if delta < -128L || delta > 127L then patchOk <- false
+                                            else textBytes.[site] <- byte (int delta &&& 0xFF)
+                                if not patchOk then None
+                                else
+                                    let exports =
+                                        Array.init roots.Count (fun j ->
+                                            let p = roots.[j]
+                                            let struct (_, off, _, _) = symbol m p
+                                            symbolName m p, baseVa + int64 off)
+                                    Some
+                                        { TextVa = baseVa
+                                          TextBytes = textBytes
+                                          RodataVa = roVa
+                                          RodataBytes = roBytes
+                                          Exports = exports }

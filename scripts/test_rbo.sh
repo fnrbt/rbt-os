@@ -12,6 +12,7 @@ export TMPDIR=$work
 "${compiler[@]}" -o "$work/blend.rbo" --entry main user/boxes/Port.fs ../rbt-renderer/PixelRaster.fs user/boxes/Blend.fs
 dotnet fsi --exec tools/osimg/box.fsx "$work/blend.rbo" "$work/blend.rbx"
 dotnet fsi --define:RBO_HOST --exec scripts/test_rbo.fsx "$work"
+dotnet fsi --define:RBO_HOST --exec scripts/test_rbo_foreign.fsx
 "${compiler[@]}" --run --define RBO_HOST --entry main os/rbo.fs "$work/probe.fs" 2>&1 | tee "$work/run.log"
 grep -qx 'result 1' "$work/run.log"
 

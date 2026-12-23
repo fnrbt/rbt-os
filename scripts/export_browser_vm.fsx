@@ -1,4 +1,4 @@
-#load "/home/dave/Dev/rbt-compiler/stdlib/Trig.fs"
+#load "../os/rbo.fs"
 #load "/home/dave/Dev/browser/platform/src/SnapshotLoader.fs"
 #load "/home/dave/Dev/browser/platform/src/RjsAbi.fs"
 
@@ -8,6 +8,7 @@ open Platform.SnapshotLoader
 open Platform.RjsAbi
 
 let snapPath = "/home/dave/Dev/browser/app/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap"
+let stdlibRboPath = "/home/dave/Dev/rbt-os/.cache/Rbt.Stdlib.rbo"
 let rvm1Out = "/home/dave/Dev/rbt-os/.cache/browser-vm.rvm1"
 let seedOut = "/home/dave/Dev/rbt-os/.cache/browser-vm.rjsseed"
 
@@ -31,9 +32,35 @@ let bytes = File.ReadAllBytes snapPath
 match parseSnapshot bytes with
 | SnapErr e -> failwith ("parseSnapshot failed: " + e)
 | SnapOk img ->
+    let stdlibBytes = File.ReadAllBytes stdlibRboPath
+    let stdlibLinked =
+        match Rbo.linkForeign stdlibBytes stdlibCodeBaseVa with
+        | Some x -> x
+        | None -> failwith ("Rbo.linkForeign failed on " + stdlibRboPath)
+    let expMap = stdlibLinked.Exports |> Map.ofArray
+    let mutable libmCount = 0
+    for s in img.ImportSlots do
+        if s.Key.StartsWith "libm:" then
+            let bare = s.Key.Substring(5)
+            if not (expMap.ContainsKey bare) then
+                failwithf "Missing NoAllocSysV export '%s' in %s for import slot %d" bare stdlibRboPath s.Slot
+            libmCount <- libmCount + 1
+    let libRegions =
+        [| yield { UserVa = stdlibLinked.TextVa
+                   Pages = stdlibLinked.TextBytes.Length / pageSize
+                   Writable = false
+                   Bytes = stdlibLinked.TextBytes }
+           if stdlibLinked.RodataBytes.Length > 0 then
+               yield { UserVa = stdlibLinked.RodataVa
+                       Pages = stdlibLinked.RodataBytes.Length / pageSize
+                       Writable = false
+                       Bytes = stdlibLinked.RodataBytes } |]
+    printfn "Linked shared %s at 0x%X: text=%d rodata=%d exports=%d boundLibmSlots=%d"
+        stdlibRboPath stdlibLinked.TextVa stdlibLinked.TextBytes.Length stdlibLinked.RodataBytes.Length
+        stdlibLinked.Exports.Length libmCount
     let planTrampVa = importSlotsTableBase - int64 pageSize
-    match planVmLayout img planTrampVa with
-    | SnapErr e -> failwith ("planVmLayout failed: " + e)
+    match planVmLayoutWithForeignLib img planTrampVa libRegions stdlibLinked.Exports with
+    | SnapErr e -> failwith ("planVmLayoutWithForeignLib failed: " + e)
     | SnapOk (regions, entryVa, _) ->
         let expandedRegions =
             regions

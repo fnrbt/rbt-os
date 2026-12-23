@@ -1,4 +1,3 @@
-#load "../../rbt-compiler/stdlib/Trig.fs"
 #load "../os/um_sandbox.fs"
 #load "../user/browser/VmProbe.fs"
 #load "../../browser/platform/src/RjsAbi.fs"
@@ -207,16 +206,9 @@ check "patchEntryShimStackTop bytes" (Array.sub shim 0 13) [| 0x48uy; 0xBCuy; 0x
 check "patchEntryShimStackTop rejects bad opcode" (VmProbe.patchEntryShimStackTop [| 0x90uy; 0x90uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |] 0x1234L) false
 check "patchEntryShimStackTop rejects short buf" (VmProbe.patchEntryShimStackTop [| 0x48uy; 0xBCuy; 0uy; 0uy |] 0x1234L) false
 
-// IEEE-754 / ECMA-262 libm:pow negative-base integer exponents and edge cases
-let powVal x y =
-    match handler "libm:pow" (bits x) (bits y) 0L with
-    | Some b -> BitConverter.Int64BitsToDouble b
-    | None -> Double.NaN
-check "libm:pow(-5,2)" (powVal -5.0 2.0) 25.0
-check "libm:pow(-2,3)" (abs (powVal -2.0 3.0 - (-8.0)) < 1e-10) true
-check "libm:pow(-2,-2)" (abs (powVal -2.0 -2.0 - 0.25) < 1e-10) true
-check "libm:pow(-2,0.5) NaN" (Double.IsNaN (powVal -2.0 0.5)) true
-check "libm:pow(NaN,0)" (powVal Double.NaN 0.0) 1.0
+// libm:* must NOT be dispatched via host syscall (binds directly to Rbt.Stdlib.rbo in ring 3)
+check "libm:sin not dispatched via host syscall" (handler "libm:sin" (bits 0.5) 0L 0L) None
+check "libm:pow not dispatched via host syscall" (handler "libm:pow" (bits -5.0) (bits 2.0) 0L) None
 
 printfn "test_vm_slots: %d passed, %d failed (r36=%s)" passed failed r36
 if failed > 0 then exit 1

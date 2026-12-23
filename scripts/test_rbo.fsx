@@ -37,7 +37,7 @@ let corrupt (offset: int) (value: int) =
     System.BitConverter.GetBytes(value).CopyTo(b, offset)
     reject (sprintf "invalid word at %d" offset) b
 corrupt 0 0
-corrupt 8 3
+corrupt 8 4
 corrupt 12 1
 corrupt 16 2
 corrupt 20 0x7FFFFFFF
