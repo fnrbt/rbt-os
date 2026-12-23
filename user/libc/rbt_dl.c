@@ -34,6 +34,7 @@
 #define DL_DT_SYMENT         11LL
 #define DL_DT_INIT           12LL
 #define DL_DT_FINI           13LL
+#define DL_DT_SONAME         14LL
 #define DL_DT_PLTREL         20LL
 #define DL_DT_JMPREL         23LL
 #define DL_DT_INIT_ARRAY     25LL
@@ -1193,7 +1194,8 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
         if (m->state == RBT_DL_MOD_FREE) {
             continue;
         }
-        if (dl_streq(m->name, soname)) {
+        if (dl_streq(m->name, soname) ||
+            (m->soname[0] != '\0' && dl_streq(m->soname, soname))) {
             if (m->state == RBT_DL_MOD_LOADING) {
                 dl_set_err2(ctx, "circular dependency detected: ", soname);
                 return NULL;
@@ -1478,6 +1480,8 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
     bool has_pltrelsz = false;
     bool has_init_arraysz = false;
     bool has_fini_arraysz = false;
+    bool has_soname = false;
+    uint64_t soname_off = 0U;
     uint64_t init_vaddr = 0U;
     uint64_t fini_vaddr = 0U;
 
@@ -1563,6 +1567,10 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
         case DL_DT_FINI:
             fini_vaddr = dyn.d_val;
             break;
+        case DL_DT_SONAME:
+            soname_off = dyn.d_val;
+            has_soname = true;
+            break;
         case DL_DT_INIT_ARRAY:
             mod->init_array_vaddr = dyn.d_val;
             mod->has_init_array = true;
@@ -1602,6 +1610,13 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
     if (!dl_compute_sym_count(ctx, mod)) {
         dl_set_err(ctx, "invalid DT_SYMTAB or hash table bounds");
         goto fail;
+    }
+    if (has_soname) {
+        if (dl_read_dyn_str(ctx, mod, soname_off,
+                            mod->soname, sizeof(mod->soname)) != 0) {
+            dl_set_err(ctx, "DT_SONAME name out of DT_STRTAB bounds");
+            goto fail;
+        }
     }
     if (mod->has_rela && !has_relasz) {
         dl_set_err(ctx, "missing DT_RELASZ for DT_RELA");

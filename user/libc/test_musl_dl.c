@@ -162,9 +162,9 @@ typedef struct mock_data {
 
 typedef struct mock_state {
     rbt_pal_tls_t tls;
-    mock_code_t code[8];
+    mock_code_t code[32];
     size_t code_n;
-    mock_data_t data[8];
+    mock_data_t data[32];
     size_t data_n;
     int seal_calls;
     int free_data_calls;
@@ -629,6 +629,254 @@ static void test_real_nuget_slot_plans(void) {
     }
 }
 
+static uint8_t *slurp_file_opt(const char *path, size_t *out_sz) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return NULL;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) {
+        fclose(f);
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    assert(buf != NULL);
+    assert(fread(buf, 1U, (size_t)sz, f) == (size_t)sz);
+    fclose(f);
+    *out_sz = (size_t)sz;
+    return buf;
+}
+
+static bool va_in_mock_code(const mock_state_t *s, const void *ptr) {
+    uint64_t va = (uint64_t)(uintptr_t)ptr;
+    for (size_t i = 0U; i < s->code_n; i++) {
+        uint64_t base = (uint64_t)(uintptr_t)s->code[i].buf;
+        if (s->code[i].active && s->code[i].sealed && va >= base && va < base + s->code[i].sz) {
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct raw_mem_lib {
+    const char    *name;
+    const uint8_t *bytes;
+    size_t         size;
+} raw_mem_lib_t;
+
+typedef struct raw_dl_env {
+    raw_mem_lib_t libs[4];
+    size_t        lib_n;
+    mock_state_t  ms;
+} raw_dl_env_t;
+
+static int raw_open_lib(void *u, const char *soname, uint64_t *out_sz, uint64_t *out_h) {
+    raw_dl_env_t *e = (raw_dl_env_t *)u;
+    for (size_t i = 0U; i < e->lib_n; i++) {
+        if (strcmp(e->libs[i].name, soname) == 0) {
+            *out_sz = (uint64_t)e->libs[i].size;
+            *out_h = (uint64_t)(i + 1U);
+            return 0;
+        }
+    }
+    return RBT_DL_ERR_NOENT;
+}
+static int raw_read_lib(void *u, uint64_t h, uint64_t off, void *dst, size_t len) {
+    raw_dl_env_t *e = (raw_dl_env_t *)u;
+    if (h == 0U || h > e->lib_n) {
+        return RBT_DL_ERR_INVAL;
+    }
+    const raw_mem_lib_t *lib = &e->libs[h - 1U];
+    if (off > lib->size || len > lib->size - (size_t)off) {
+        return RBT_DL_ERR_INVAL;
+    }
+    memcpy(dst, lib->bytes + off, len);
+    return 0;
+}
+static int raw_close_lib(void *u, uint64_t h) { (void)u; (void)h; return 0; }
+static int raw_alloc_dual(void *u, uint64_t pages, uint64_t *out_rid, uint64_t *out_va) {
+    raw_dl_env_t *e = (raw_dl_env_t *)u;
+    int64_t rid = ms_alloc_dual(&e->ms, 0ULL, (size_t)pages, out_va);
+    if (rid < 0) return RBT_DL_ERR_NOMEM;
+    *out_rid = (uint64_t)rid;
+    return 0;
+}
+static int raw_write_dual(void *u, uint64_t rid, uint64_t off, const void *src, size_t len) {
+    return ms_write_dual(&((raw_dl_env_t *)u)->ms, (int64_t)rid, off, src, len);
+}
+static int raw_seal(void *u, uint64_t rid) {
+    return ms_seal(&((raw_dl_env_t *)u)->ms, (int64_t)rid);
+}
+static int raw_alloc_data(void *u, uint64_t pages, uint64_t *out_va) {
+    void *p = ms_alloc_pages(&((raw_dl_env_t *)u)->ms, 0ULL, (size_t)pages, RBT_PROT_READWRITE);
+    if (p == NULL) return RBT_DL_ERR_NOMEM;
+    *out_va = (uint64_t)(uintptr_t)p;
+    return 0;
+}
+static int raw_free_data(void *u, uint64_t va, uint64_t pages) {
+    return ms_free_pages(&((raw_dl_env_t *)u)->ms, (void *)(uintptr_t)va, (size_t)pages);
+}
+
+static void test_shared_libc_zero_host_syms_and_mode(void) {
+    size_t libc_sz = 0U, app_sz = 0U, sysnat_sz = 0U;
+    uint8_t *libc_img = slurp_file_opt("../../.cache/rbt-musl-sysroot/lib/libc.musl-x86_64.so.1", &libc_sz);
+    uint8_t *app_img = slurp_file_opt("../../.cache/rbt-musl-sysroot/smoke_dyn_app.so", &app_sz);
+    if (libc_img == NULL || app_img == NULL) {
+        free(libc_img);
+        free(app_img);
+        printf("[SKIP] shared libc.musl-x86_64.so.1 / smoke_dyn_app.so not built yet\n");
+        return;
+    }
+    uint8_t *sysnat_img = slurp_file_opt(
+        "/home/dave/Dev/rbt-os/.cache/dotnet-aot-musl/smoke-fs/bin/Release/net10.0/linux-musl-x64/libSystem.Native.so",
+        &sysnat_sz);
+
+    /* 1. Verify contiguous 16 MiB slot plan for real libc.musl-x86_64.so.1. */
+    rbt_so_slot_plan_t plan;
+    assert(rbt_musl_compute_so_slot_plan(libc_img, libc_sz, 0U, &plan) == RBT_DL_OK);
+    assert(plan.dual_count == 3U && plan.rw_count == 1U);
+    assert((plan.rw_min - plan.ro_rx_min) <= RBT_SO_SLOT_RX_BYTES);
+    assert((plan.rw_max - plan.rw_min) <= (uint64_t)RBT_SO_SLOT_RW_PAGES * RBT_DL_PAGE_SIZE);
+
+    /* 2. Load smoke_dyn_app.so + libc.musl-x86_64.so.1 (+ optional libSystem.Native.so)
+     *    through raw rbt_dl with ZERO host_syms table.
+     */
+    raw_dl_env_t env;
+    memset(&env, 0, sizeof(env));
+    env.libs[env.lib_n++] = (raw_mem_lib_t){ "libc.musl-x86_64.so.1", libc_img, libc_sz };
+    env.libs[env.lib_n++] = (raw_mem_lib_t){ "smoke_dyn_app.so", app_img, app_sz };
+    if (sysnat_img != NULL) {
+        env.libs[env.lib_n++] = (raw_mem_lib_t){ "libSystem.Native.so", sysnat_img, sysnat_sz };
+    }
+    rbt_dl_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx = &env;
+    ops.open_lib = raw_open_lib;
+    ops.read_lib = raw_read_lib;
+    ops.close_lib = raw_close_lib;
+    ops.alloc_dual_code = raw_alloc_dual;
+    ops.write_dual_code = raw_write_dual;
+    ops.seal_code_rx = raw_seal;
+    ops.alloc_data = raw_alloc_data;
+    ops.free_data = raw_free_data;
+
+    rbt_dl_ctx_t dl;
+    assert(rbt_dl_init(&dl, &ops, NULL, 0U) == RBT_DL_OK);
+
+    rbt_dl_handle_t h_app = rbt_dl_open(&dl, "smoke_dyn_app.so");
+    assert(h_app != NULL);
+    assert(rbt_dl_error(&dl) == NULL);
+
+    rbt_dl_handle_t h_libc = rbt_dl_open(&dl, "libc.musl-x86_64.so.1");
+    assert(h_libc != NULL);
+    void *va_printf = rbt_dl_sym(&dl, h_libc, "printf");
+    void *va_malloc = rbt_dl_sym(&dl, h_libc, "malloc");
+    void *va_pthread = rbt_dl_sym(&dl, h_libc, "pthread_create");
+    void *va_dlopen = rbt_dl_sym(&dl, h_libc, "dlopen");
+    void *va_sc = rbt_dl_sym(&dl, h_libc, "rbt_musl_syscall");
+    void *va_exit = rbt_dl_sym(&dl, h_libc, "rbt_pal_exit");
+    void *va_surf = rbt_dl_sym(&dl, h_libc, "rbt_pal_surface_map");
+    void *va_tls = rbt_dl_sym(&dl, h_libc, "__tls_get_addr");
+    assert(va_printf && va_malloc && va_pthread && va_dlopen &&
+           va_sc && va_exit && va_surf && va_tls);
+    assert(va_in_mock_code(&env.ms, va_printf));
+    assert(va_in_mock_code(&env.ms, va_malloc));
+    assert(va_in_mock_code(&env.ms, va_surf));
+
+    /* Verify smoke_dyn_app.so GOT/data slots resolved to real libc.musl-x86_64.so.1 VAs. */
+    void *slot_printf = rbt_dl_sym(&dl, h_app, "smoke_dyn_printf_ref");
+    void *slot_malloc = rbt_dl_sym(&dl, h_app, "smoke_dyn_malloc_ref");
+    void *slot_dlopen = rbt_dl_sym(&dl, h_app, "smoke_dyn_dlopen_ref");
+    void *slot_surf   = rbt_dl_sym(&dl, h_app, "smoke_dyn_surface_map_ref");
+    assert(slot_printf && slot_malloc && slot_dlopen && slot_surf);
+    assert(get64((const uint8_t *)slot_printf) == (uint64_t)(uintptr_t)va_printf);
+    assert(get64((const uint8_t *)slot_malloc) == (uint64_t)(uintptr_t)va_malloc);
+    assert(get64((const uint8_t *)slot_dlopen) == (uint64_t)(uintptr_t)va_dlopen);
+    assert(get64((const uint8_t *)slot_surf)   == (uint64_t)(uintptr_t)va_surf);
+    assert(rbt_dl_sym(&dl, h_app, "smoke_dyn_entry") != NULL);
+
+    /* Real libSystem.Native.so check against real libc.musl-x86_64.so.1 (zero host_syms!). */
+    if (sysnat_img != NULL) {
+        rbt_dl_handle_t h_sn = rbt_dl_open(&dl, "libSystem.Native.so");
+        assert(h_sn != NULL);
+        assert(rbt_dl_error(&dl) == NULL);
+        void *sn_ts = rbt_dl_sym(&dl, h_sn, "SystemNative_GetTimestamp");
+        assert(sn_ts != NULL && va_in_mock_code(&env.ms, sn_ts));
+        assert(rbt_dl_close(&dl, h_sn) == RBT_DL_OK);
+    }
+
+    assert(rbt_dl_close(&dl, h_libc) == RBT_DL_OK);
+    assert(rbt_dl_close(&dl, h_app) == RBT_DL_OK);
+    ms_cleanup(&env.ms);
+
+    /* 3. Verify rbt_musl_dl opt-in shared libc mode + DT_SONAME dedup. */
+    rbt_posix_ctx_t p;
+    mock_state_t ms;
+    memset(&ms, 0, sizeof(ms));
+    rbt_posix_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    assert(rbt_posix_init(&p, &cfg) == 0);
+    assert(rbt_vfs_mount_tmpfs(&p, "/", 8U * 1024U * 1024U) == 0);
+    assert(rbt_posix_mkdir(&p, "/pkg", 0755U) == 0);
+    assert(rbt_posix_mkdir(&p, "/usr", 0755U) == 0);
+    assert(rbt_posix_mkdir(&p, "/usr/lib", 0755U) == 0);
+    write_file(&p, "/usr/lib/libc.musl-x86_64.so.1", libc_img, libc_sz);
+    write_file(&p, "/pkg/smoke_dyn_app.so", app_img, app_sz);
+
+    rbt_pal_backend_t pal;
+    memset(&pal, 0, sizeof(pal));
+    pal.user = &ms;
+    pal.get_errno = ms_errno;
+    rbt_dl_pal_mem_ops_t mem = {
+        .user = &ms,
+        .alloc_pages = ms_alloc_pages,
+        .free_pages = ms_free_pages,
+        .alloc_dual_code = ms_alloc_dual,
+        .write_dual_code = ms_write_dual,
+        .seal_code_rx = ms_seal,
+    };
+    assert(rbt_musl_dl_bind(&p, &pal, &mem, NULL) == RBT_DL_OK);
+    assert(!rbt_musl_dl_using_shared_libc()); /* defaults to false */
+    rbt_musl_dl_set_shared_libc(true);
+    assert(rbt_musl_dl_using_shared_libc());
+
+    void *self = rbt_musl_dlopen(NULL, 0);
+    void *ml_libc = rbt_musl_dlopen("libc.musl-x86_64.so.1", 0);
+    assert(ml_libc != NULL && ml_libc != self);
+    int seals_after_libc = ms.seal_calls;
+    assert(seals_after_libc == 3);
+
+    void *real_malloc = rbt_musl_dlsym(ml_libc, "malloc");
+    assert(real_malloc != NULL);
+    assert(real_malloc != (void *)(uintptr_t)0x0000000000402000ULL);
+    assert(va_in_mock_code(&ms, real_malloc));
+
+    /* DT_NEEDED libc.musl-x86_64.so.1 must reuse the already-loaded libc module (DT_SONAME). */
+    void *ml_app = rbt_musl_dlopen("/pkg/smoke_dyn_app.so", 0);
+    assert(ml_app != NULL);
+    assert(ms.seal_calls > seals_after_libc);
+    void *ml_app_malloc = rbt_musl_dlsym(ml_app, "smoke_dyn_malloc_ref");
+    assert(ml_app_malloc != NULL);
+    assert(get64((const uint8_t *)ml_app_malloc) == (uint64_t)(uintptr_t)real_malloc);
+
+    /* Ensure only one libc.musl-x86_64.so.1 instance is loaded (refcount == 2). */
+    assert(rbt_musl_dlopen("libc.musl-x86_64.so.1", 0) == ml_libc);
+    assert(rbt_musl_dlclose(ml_libc) == 0);
+    assert(rbt_musl_dlclose(ml_app) == 0);
+    assert(rbt_musl_dlclose(ml_libc) == 0);
+
+    rbt_musl_dl_reset();
+    assert(!rbt_musl_dl_using_shared_libc());
+    ms_cleanup(&ms);
+    rbt_posix_destroy(&p);
+
+    free(sysnat_img);
+    free(app_img);
+    free(libc_img);
+}
+
 int main(void) {
     RUN_TEST(test_unbound_fails_closed);
     RUN_TEST(test_host_syms_and_self_handle);
@@ -636,6 +884,7 @@ int main(void) {
     RUN_TEST(test_builtin_sonames);
     RUN_TEST(test_four_seg_slot_tls_and_phdr);
     RUN_TEST(test_real_nuget_slot_plans);
+    RUN_TEST(test_shared_libc_zero_host_syms_and_mode);
     printf("ALL %d rbt_musl_dl tests passed.\n", g_passed);
     return 0;
 }

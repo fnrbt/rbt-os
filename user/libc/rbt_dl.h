@@ -136,6 +136,7 @@ typedef enum rbt_dl_mod_state {
 typedef struct rbt_dl_mod {
     rbt_dl_mod_state_t state;
     char               name[RBT_DL_NAME_MAX];
+    char               soname[RBT_DL_NAME_MAX];
     uint32_t           refcount;
 
     rbt_dl_seg_t       segs[RBT_DL_MAX_SEGS];
