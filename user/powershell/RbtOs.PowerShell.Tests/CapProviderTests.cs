@@ -133,4 +133,126 @@ public sealed class CapProviderTests
         Assert.Equal("hi rbt-os", obj.Properties["Greeting"].Value);
         Assert.Equal(1735000000000L, obj.Properties["NestedMs"].Value);
     }
+
+    [Fact]
+    public void CapVfsProvider_SupportsGetSetAddClearContent()
+    {
+        var vfs = new MemCapVfs();
+        using var rs = CreateCapVfsRunspace(vfs, "vfs");
+        using var ps = System.Management.Automation.PowerShell.Create();
+        ps.Runspace = rs;
+
+        ps.AddScript("Set-Content -Path 'vfs:\\hello.txt' -Value 'hi'; Get-Content -Path 'vfs:\\hello.txt'");
+        var single = ps.Invoke().Select(o => o.ToString()).ToArray();
+        Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+        Assert.Equal(new[] { "hi" }, single);
+        Assert.Equal("hi", vfs.ReadUtf8("hello.txt"));
+
+        // Overwrite with multiple lines
+        ps.Commands.Clear();
+        ps.AddScript("Set-Content -Path 'vfs:\\hello.txt' -Value @('alpha','beta'); Get-Content -Path 'vfs:\\hello.txt'");
+        var multi = ps.Invoke().Select(o => o.ToString()).ToArray();
+        Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+        Assert.Equal(new[] { "alpha", "beta" }, multi);
+
+        // Append line
+        ps.Commands.Clear();
+        ps.AddScript("Add-Content -Path 'vfs:\\hello.txt' -Value 'gamma'; Get-Content -Path 'vfs:\\hello.txt'");
+        var appended = ps.Invoke().Select(o => o.ToString()).ToArray();
+        Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+        Assert.Equal(new[] { "alpha", "beta", "gamma" }, appended);
+
+        // Overwrite with shorter content (no stale trailing bytes)
+        ps.Commands.Clear();
+        ps.AddScript("Set-Content -Path 'vfs:\\hello.txt' -Value 'ok'; Get-Content -Path 'vfs:\\hello.txt'");
+        var shorter = ps.Invoke().Select(o => o.ToString()).ToArray();
+        Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+        Assert.Equal(new[] { "ok" }, shorter);
+        Assert.Equal("ok", vfs.ReadUtf8("hello.txt"));
+
+        // Clear-Content
+        ps.Commands.Clear();
+        ps.AddScript("Clear-Content -Path 'vfs:\\hello.txt'; Get-Content -Path 'vfs:\\hello.txt'");
+        var cleared = ps.Invoke();
+        Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+        Assert.Empty(cleared);
+        Assert.Equal(string.Empty, vfs.ReadUtf8("hello.txt"));
+
+        CapVfsDriveRegistry.Unregister("vfs");
+    }
+
+    [Fact]
+    public void ReadOnlyDirCapVfs_ServesReadsAndRejectsMutationsAndTraversal()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"rbt-pkg-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        Directory.CreateDirectory(Path.Combine(tmp, "sub"));
+        File.WriteAllText(Path.Combine(tmp, "app.txt"), "hello pkg");
+        File.WriteAllText(Path.Combine(tmp, "sub", "info.txt"), "line1\nline2");
+
+        try
+        {
+            var pkgVfs = new ReadOnlyDirCapVfs(tmp);
+            using var rs = CreateCapVfsRunspace(pkgVfs, "pkg");
+            using var ps = System.Management.Automation.PowerShell.Create();
+            ps.Runspace = rs;
+
+            ps.AddScript("Get-ChildItem -Path 'pkg:\\' | Select-Object -ExpandProperty Name");
+            var names = ps.Invoke().Select(o => o.ToString()).ToArray();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Equal(new[] { "app.txt", "sub" }, names);
+
+            ps.Commands.Clear();
+            ps.AddScript("Get-Content -Path 'pkg:\\sub\\info.txt'");
+            var lines = ps.Invoke().Select(o => o.ToString()).ToArray();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Equal(new[] { "line1", "line2" }, lines);
+
+            // Mutations must fail with Denied
+            Assert.Throws<CapVfsException>(() => pkgVfs.Write("new.txt", System.Text.Encoding.UTF8.GetBytes("x")));
+            Assert.Throws<CapVfsException>(() => pkgVfs.Mkdir("dir"));
+            Assert.Throws<CapVfsException>(() => pkgVfs.Unlink("app.txt"));
+            Assert.Throws<CapVfsException>(() => pkgVfs.Rename("app.txt", "other.txt"));
+
+            ps.Commands.Clear();
+            ps.AddScript("Set-Content -Path 'pkg:\\app.txt' -Value 'blocked'");
+            _ = ps.Invoke();
+            Assert.True(ps.HadErrors);
+            Assert.Equal("hello pkg", File.ReadAllText(Path.Combine(tmp, "app.txt")));
+
+            ps.Commands.Clear();
+            ps.Streams.Error.Clear();
+            ps.AddScript("Set-Content -Path 'pkg:\\new.txt' -Value 'blocked'");
+            _ = ps.Invoke();
+            Assert.True(ps.HadErrors);
+            Assert.False(File.Exists(Path.Combine(tmp, "new.txt")));
+
+            ps.Commands.Clear();
+            ps.Streams.Error.Clear();
+            ps.AddScript("New-Item -Path 'pkg:\\dir' -ItemType Directory");
+            _ = ps.Invoke();
+            Assert.True(ps.HadErrors);
+
+            ps.Commands.Clear();
+            ps.Streams.Error.Clear();
+            ps.AddScript("Remove-Item -Path 'pkg:\\app.txt'");
+            _ = ps.Invoke();
+            Assert.True(ps.HadErrors);
+            Assert.True(File.Exists(Path.Combine(tmp, "app.txt")));
+
+            // Path traversal must be rejected
+            var ex = Assert.Throws<CapVfsException>(() => pkgVfs.Read("../outside.txt"));
+            Assert.Equal(CapVfsError.InvalidPath, ex.Error);
+
+            // NativePalCapVfs falls back cleanly on host
+            var fallback = NativePalCapVfs.CreateOrFallback();
+            Assert.IsType<MemCapVfs>(fallback);
+
+            CapVfsDriveRegistry.Unregister("pkg");
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Management.Automation;
 using System.Management.Automation.Provider;
 using System.Text;
@@ -67,11 +68,12 @@ public static class CapVfsDriveRegistry
 /// <summary>
 /// Native PowerShell <see cref="NavigationCmdletProvider"/> backed directly by rbt-os
 /// <see cref="ICapVfs"/> (<c>VfsScope</c>). Supports <c>Get-ChildItem</c>, <c>Get-Item</c>,
-/// <c>Test-Path</c>, <c>New-Item</c>, <c>Remove-Item</c>, <c>Rename-Item</c>, and
-/// <c>Set-Location</c> over capability-scoped <c>vfs:\</c> drives with no POSIX wrapper.
+/// <c>Test-Path</c>, <c>New-Item</c>, <c>Remove-Item</c>, <c>Rename-Item</c>,
+/// <c>Set-Location</c>, <c>Get-Content</c>, <c>Set-Content</c>, <c>Add-Content</c>, and
+/// <c>Clear-Content</c> over capability-scoped <c>vfs:\</c> drives with no POSIX wrapper.
 /// </summary>
 [CmdletProvider("CapVfs", ProviderCapabilities.ShouldProcess)]
-public sealed class CapVfsProvider : NavigationCmdletProvider
+public sealed class CapVfsProvider : NavigationCmdletProvider, IContentCmdletProvider
 {
     protected override PSDriveInfo NewDrive(PSDriveInfo drive)
     {
@@ -243,6 +245,176 @@ public sealed class CapVfsProvider : NavigationCmdletProvider
         vfs.Rename(oldRel, newRel);
         var st = vfs.Stat(newRel);
         WriteItemObject(ToItemInfo(GetLeaf(newRel), newRel, st.Kind, st.Size), FormatFullPath(newRel), st.Kind == CapVfsKind.Dir);
+    }
+
+    public IContentReader GetContentReader(string path)
+    {
+        var vfs = GetVfs();
+        var rel = NormalizeToRel(path);
+        return new CapVfsContentReader(vfs, rel);
+    }
+
+    public object? GetContentReaderDynamicParameters(string path) => null;
+
+    public IContentWriter GetContentWriter(string path)
+    {
+        var vfs = GetVfs();
+        if (vfs.IsReadOnly)
+            throw new CapVfsException(CapVfsError.Denied, $"Drive '{PSDriveInfo?.Name}' is read-only.");
+        var rel = NormalizeToRel(path);
+        return new CapVfsContentWriter(vfs, rel);
+    }
+
+    public object? GetContentWriterDynamicParameters(string path) => null;
+
+    public void ClearContent(string path)
+    {
+        var vfs = GetVfs();
+        var rel = NormalizeToRel(path);
+        if (!ShouldProcess(FormatFullPath(rel), "Clear content"))
+            return;
+        vfs.Write(rel, Array.Empty<byte>());
+    }
+
+    public object? ClearContentDynamicParameters(string path) => null;
+
+    private sealed class CapVfsContentReader : IContentReader
+    {
+        private readonly string[] _lines;
+        private int _index;
+
+        public CapVfsContentReader(ICapVfs vfs, string relPath)
+        {
+            var data = vfs.Read(relPath);
+            if (data.Length == 0)
+            {
+                _lines = Array.Empty<string>();
+                return;
+            }
+
+            var text = Encoding.UTF8.GetString(data).Replace("\r\n", "\n");
+            if (text.EndsWith('\n'))
+                text = text[..^1];
+            _lines = text.Split('\n');
+        }
+
+        public IList Read(long readCount)
+        {
+            if (_index >= _lines.Length)
+                return Array.Empty<string>();
+
+            var count = readCount <= 0
+                ? _lines.Length - _index
+                : (int)Math.Min(readCount, _lines.Length - _index);
+            var slice = new string[count];
+            Array.Copy(_lines, _index, slice, 0, count);
+            _index += count;
+            return slice;
+        }
+
+        public void Seek(long offset, SeekOrigin origin)
+        {
+            var target = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => _index + offset,
+                SeekOrigin.End => _lines.Length + offset,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin))
+            };
+            _index = (int)Math.Clamp(target, 0, _lines.Length);
+        }
+
+        public void Close() { }
+        public void Dispose() { }
+    }
+
+    private sealed class CapVfsContentWriter : IContentWriter
+    {
+        private readonly ICapVfs _vfs;
+        private readonly string _relPath;
+        private readonly MemoryStream _buffer = new();
+        private bool _dirty;
+        private bool _closed;
+
+        public CapVfsContentWriter(ICapVfs vfs, string relPath)
+        {
+            _vfs = vfs;
+            _relPath = relPath;
+            try
+            {
+                var existing = vfs.Read(relPath);
+                if (existing.Length > 0)
+                {
+                    _buffer.Write(existing, 0, existing.Length);
+                    _buffer.Position = 0;
+                }
+            }
+            catch (CapVfsException ex) when (ex.Error == CapVfsError.NotFound)
+            {
+                // New file; buffer starts empty.
+            }
+        }
+
+        public IList Write(IList content)
+        {
+            if (content == null || content.Count == 0)
+                return Array.Empty<object>();
+
+            var written = new List<object>(content.Count);
+            var isByteMode = true;
+            foreach (var item in content)
+            {
+                if (item is not byte)
+                {
+                    isByteMode = false;
+                    break;
+                }
+            }
+
+            if (isByteMode)
+            {
+                foreach (var item in content)
+                {
+                    var b = (byte)item!;
+                    _buffer.WriteByte(b);
+                    written.Add(b);
+                }
+            }
+            else
+            {
+                var first = _buffer.Position == 0 && _buffer.Length == 0;
+                foreach (var item in content)
+                {
+                    var s = item?.ToString() ?? string.Empty;
+                    if (!first)
+                        _buffer.WriteByte((byte)'\n');
+                    var bytes = Encoding.UTF8.GetBytes(s);
+                    _buffer.Write(bytes, 0, bytes.Length);
+                    written.Add(s);
+                    first = false;
+                }
+            }
+
+            _dirty = true;
+            return written;
+        }
+
+        public void Seek(long offset, SeekOrigin origin)
+        {
+            _buffer.Seek(offset, origin);
+        }
+
+        public void Close()
+        {
+            if (_closed)
+                return;
+            _closed = true;
+            if (_dirty)
+                _vfs.Write(_relPath, _buffer.ToArray());
+            _buffer.Dispose();
+        }
+
+        public void Dispose() => Close();
     }
 
     protected override string GetChildName(string path) =>

@@ -446,6 +446,7 @@ typedef struct rbt_memfd_entry {
 
 typedef struct rbt_proc_fd_entry {
     bool   active;
+    int    kind;
     size_t offset;
     size_t len;
     char   buf[RBT_LX_PROC_BUF_MAX];
@@ -994,7 +995,9 @@ enum {
     RBT_PROC_SELF_STATUS,
     RBT_PROC_SELF_MAPS,
     RBT_PROC_SELF_EXE,
-    RBT_PROC_SYS_CPU_RANGE
+    RBT_PROC_SYS_CPU_RANGE,
+    RBT_PROC_URANDOM,
+    RBT_PROC_ETC_PASSWD
 };
 
 static bool match_proc_pid_prefix(const char *path, const char **out_rest) {
@@ -1027,6 +1030,13 @@ static bool match_proc_pid_prefix(const char *path, const char **out_rest) {
 static int classify_proc_path(const char *path) {
     if (path == NULL) {
         return RBT_PROC_NONE;
+    }
+    if (strcmp(path, "/dev/urandom") == 0 ||
+        strcmp(path, "/dev/random") == 0) {
+        return RBT_PROC_URANDOM;
+    }
+    if (strcmp(path, "/etc/passwd") == 0) {
+        return RBT_PROC_ETC_PASSWD;
     }
     if (strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
         strcmp(path, "/sys/devices/system/cpu/online") == 0 ||
@@ -1145,6 +1155,9 @@ static size_t format_proc_content(int kind, char *dst, size_t cap) {
     case RBT_PROC_SYS_CPU_RANGE:
         sb_puts(&sb, "0\n");
         break;
+    case RBT_PROC_ETC_PASSWD:
+        sb_puts(&sb, "root:x:0:0:root:/root:/bin/sh\nrbt:x:1000:1000:rbt-os:/tmp:/bin/sh\n");
+        break;
     default:
         break;
     }
@@ -1171,8 +1184,9 @@ static long proc_open_synth(int kind, uint32_t flags) {
         if (!g_state.proc_fds[i].active) {
             rbt_proc_fd_entry_t *e = &g_state.proc_fds[i];
             e->active = true;
+            e->kind = kind;
             e->offset = 0U;
-            e->len = format_proc_content(kind, e->buf, sizeof(e->buf));
+            e->len = (kind == RBT_PROC_URANDOM) ? 0U : format_proc_content(kind, e->buf, sizeof(e->buf));
             return (long)(RBT_PROC_FD_BASE + (int)i);
         }
     }
@@ -2256,6 +2270,20 @@ static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, lo
     case RBT_NR_READ:
         if (is_proc_fd((int)a1)) {
             rbt_proc_fd_entry_t *e = &g_state.proc_fds[(int)a1 - RBT_PROC_FD_BASE];
+            if (e->kind == RBT_PROC_URANDOM) {
+                uint8_t *dst = (uint8_t *)(uintptr_t)a2;
+                size_t total = (size_t)a3;
+                size_t done = 0U;
+                while (done < total) {
+                    size_t chunk = total - done;
+                    if (chunk > 4096U) chunk = 4096U;
+                    long got = bridge_getrandom(pal, dst + done, chunk, 0U);
+                    if (got < 0) return (done > 0U) ? (long)done : got;
+                    done += (size_t)got;
+                    if ((size_t)got < chunk) break;
+                }
+                return (long)done;
+            }
             return proc_read_slice(e, (void *)(uintptr_t)a2, (size_t)a3, e->offset, true);
         }
         if (posix == NULL) return -EACCES;
