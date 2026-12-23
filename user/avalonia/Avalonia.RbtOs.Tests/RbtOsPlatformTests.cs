@@ -1,0 +1,220 @@
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Input;
+using Avalonia.Input.Raw;
+using Avalonia.RbtOs;
+using Avalonia.VisualTree;
+using AvaloniaRbtDemo;
+using Xunit;
+
+namespace Avalonia.RbtOs.Tests;
+
+public sealed class RbtOsPlatformTests
+{
+    [Fact]
+    public void SurfaceInfoAbi_Is32BytesLittleEndian()
+    {
+        Assert.Equal(32, Marshal.SizeOf<RbtOsSurfaceInfo>());
+        Assert.Equal(0, Marshal.OffsetOf<RbtOsSurfaceInfo>(nameof(RbtOsSurfaceInfo.FbVa)).ToInt32());
+        Assert.Equal(8, Marshal.OffsetOf<RbtOsSurfaceInfo>(nameof(RbtOsSurfaceInfo.Width)).ToInt32());
+        Assert.Equal(12, Marshal.OffsetOf<RbtOsSurfaceInfo>(nameof(RbtOsSurfaceInfo.Height)).ToInt32());
+        Assert.Equal(16, Marshal.OffsetOf<RbtOsSurfaceInfo>(nameof(RbtOsSurfaceInfo.Stride)).ToInt32());
+        Assert.Equal(20, Marshal.OffsetOf<RbtOsSurfaceInfo>(nameof(RbtOsSurfaceInfo.Format)).ToInt32());
+        Assert.Equal(24, Marshal.OffsetOf<RbtOsSurfaceInfo>(nameof(RbtOsSurfaceInfo.SizeBytes)).ToInt32());
+        Assert.Equal(28, Marshal.OffsetOf<RbtOsSurfaceInfo>(nameof(RbtOsSurfaceInfo.Flags)).ToInt32());
+    }
+
+    [Fact]
+    public void InputMap_MapsKeysShiftTextPointerButtonsWheelFocusClose()
+    {
+        var focusEvents = new List<bool>();
+        var closeCount = 0;
+        var dummyRoot = NoopInputRootProxy.Create();
+        var map = new RbtOsInputMap(
+            dummyRoot,
+            onFocusChanged: f => focusEvents.Add(f),
+            onCloseRequested: () => closeCount++);
+        var mouse = new MouseDevice();
+        var keyboard = new KeyboardDevice();
+
+        // Lowercase 'r', 'b', 't'
+        var rEvents = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_R, 1), 0), mouse, keyboard);
+        Assert.Equal(2, rEvents.Count);
+        var rKey = Assert.IsType<RawKeyEventArgs>(rEvents[0]);
+        var rText = Assert.IsType<RawTextInputEventArgs>(rEvents[1]);
+        Assert.Equal(Key.R, rKey.Key);
+        Assert.Equal(RawKeyEventType.KeyDown, rKey.Type);
+        Assert.Equal("r", rText.Text);
+
+        var bEvents = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_B, 1), 0), mouse, keyboard);
+        Assert.Equal(Key.B, Assert.IsType<RawKeyEventArgs>(bEvents[0]).Key);
+        Assert.Equal("b", Assert.IsType<RawTextInputEventArgs>(bEvents[1]).Text);
+
+        var tEvents = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_T, 1), 0), mouse, keyboard);
+        Assert.Equal(Key.T, Assert.IsType<RawKeyEventArgs>(tEvents[0]).Key);
+        Assert.Equal("t", Assert.IsType<RawTextInputEventArgs>(tEvents[1]).Text);
+
+        // Shift + 'a' -> 'A' and Shift + '1' -> '!'
+        _ = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_LEFTSHIFT, 1), 0), mouse, keyboard);
+        var shiftA = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_A, 1), 0), mouse, keyboard);
+        Assert.Equal("A", Assert.IsType<RawTextInputEventArgs>(shiftA[1]).Text);
+        Assert.True((Assert.IsType<RawKeyEventArgs>(shiftA[0]).Modifiers & RawInputModifiers.Shift) != 0);
+
+        var shift1 = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_1, 1), 0), mouse, keyboard);
+        Assert.Equal("!", Assert.IsType<RawTextInputEventArgs>(shift1[1]).Text);
+        _ = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_LEFTSHIFT, 0), 0), mouse, keyboard);
+
+        // Host-supplied Ctrl mod suppresses text input
+        var ctrlC = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_C, 1), RbtOsSurfaceAbi.ModCtrl), mouse, keyboard);
+        Assert.Single(ctrlC);
+        Assert.True((Assert.IsType<RawKeyEventArgs>(ctrlC[0]).Modifiers & RawInputModifiers.Control) != 0);
+
+        // Pointer + button + wheel (signed 12-bit negative vertical)
+        var move = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackPointer(321, 234), 0), mouse, keyboard);
+        Assert.Equal(new Point(321, 234), Assert.IsType<RawPointerEventArgs>(move[0]).Position);
+
+        var down = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackButton(RbtOsSurfaceAbi.BtnLeft, 1), 0), mouse, keyboard);
+        Assert.Equal(RawPointerEventType.LeftButtonDown, Assert.IsType<RawPointerEventArgs>(down[0]).Type);
+
+        var up = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackButton(RbtOsSurfaceAbi.BtnLeft, 0), 0), mouse, keyboard);
+        Assert.Equal(RawPointerEventType.LeftButtonUp, Assert.IsType<RawPointerEventArgs>(up[0]).Type);
+
+        var wheel = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackWheel(-3, 2), 0), mouse, keyboard);
+        var wheelEvt = Assert.IsType<RawMouseWheelEventArgs>(wheel[0]);
+        Assert.Equal(new Vector(2, -3), wheelEvt.Delta);
+
+        // Focus out clears held modifiers and notifies; close notifies
+        _ = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackKey(EvdevKeys.KEY_LEFTCTRL, 1), 0), mouse, keyboard);
+        Assert.True((map.CurrentModifiers & RawInputModifiers.Control) != 0);
+        _ = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.PackFocus(false), 0), mouse, keyboard);
+        Assert.Equal(RawInputModifiers.None, map.CurrentModifiers);
+        Assert.Equal(new[] { false }, focusEvents);
+
+        _ = map.Process(new RbtOsRawInput(RbtOsSurfaceAbi.TagClose, 0), mouse, keyboard);
+        Assert.Equal(1, closeCount);
+    }
+
+    [Fact]
+    public void AvaloniaRbtDemo_RendersRealSkiaFrame_HandlesClickAndKeys()
+    {
+        using var transport = new InMemoryRbtOsSurfaceTransport(960, 640);
+        var builder = Program.BuildAvaloniaApp(transport, 960, 640);
+        var lifetime = new ClassicDesktopStyleApplicationLifetime();
+        builder.SetupWithLifetime(lifetime);
+
+        var app = Assert.IsType<App>(Application.Current);
+        var window = app.DemoWindow!;
+        Assert.NotNull(window);
+        var runtime = RbtOsPlatform.Current!;
+        Assert.NotNull(runtime);
+
+        window.Show();
+        for (var i = 0; i < 6; i++)
+            runtime.PumpFrame();
+
+        // 1. Verify title and MSG_PRESENT dirty rect were reported
+        Assert.Contains("Avalonia 11.3.2 on rbt-os", transport.LastTitle);
+        Assert.True(transport.PresentCount > 0, "Expected at least one MSG_PRESENT call.");
+        var lastRect = transport.PresentHistory[^1];
+        Assert.Equal(960, lastRect.Width);
+        Assert.Equal(640, lastRect.Height);
+
+        // 2. Assert initial rendered Bgra8888 frame has rich, non-trivial pixel content
+        var initialPixels = transport.SnapshotPixels();
+        var distinctColors = CountDistinctColors(initialPixels, sampleStridePixels: 11);
+        Assert.True(distinctColors >= 20, $"Expected rich Fluent UI frame (>=20 distinct colors), got {distinctColors}.");
+
+        // 3. Click the CounterButton via real evdev pointer + button input
+        Assert.Equal(0, window.ClickCount);
+        var btnCenter = window.CounterButton.TranslatePoint(
+            new Point(window.CounterButton.Bounds.Width / 2, window.CounterButton.Bounds.Height / 2),
+            window);
+        Assert.True(btnCenter.HasValue, "CounterButton must be laid out in window coordinates.");
+
+        transport.ClearPresentHistory();
+        transport.EnqueueClick((int)Math.Round(btnCenter.Value.X), (int)Math.Round(btnCenter.Value.Y));
+        for (var i = 0; i < 6; i++)
+            runtime.PumpFrame();
+
+        Assert.Equal(1, window.ClickCount);
+        Assert.Equal("Clicks: 1", window.CounterText.Text);
+        Assert.True(transport.PresentCount > 0, "Expected re-render MSG_PRESENT after button click.");
+
+        var afterClickPixels = transport.SnapshotPixels();
+        var diffPixels = CountDiffPixels(initialPixels, afterClickPixels);
+        Assert.True(diffPixels > 20, $"Expected visual change after button click, got {diffPixels} changed pixels.");
+
+        // 4. Focus TextBox via evdev click and type 'r', 'b', 't' via evdev keys
+        var boxCenter = window.LiveTextBox.TranslatePoint(
+            new Point(window.LiveTextBox.Bounds.Width / 2, window.LiveTextBox.Bounds.Height / 2),
+            window);
+        Assert.True(boxCenter.HasValue, "LiveTextBox must be laid out.");
+        transport.EnqueueClick((int)Math.Round(boxCenter.Value.X), (int)Math.Round(boxCenter.Value.Y));
+        for (var i = 0; i < 4; i++)
+            runtime.PumpFrame();
+        Assert.True(window.LiveTextBox.IsFocused, "LiveTextBox should be focused after evdev click.");
+
+        foreach (var code in new[] { EvdevKeys.KEY_R, EvdevKeys.KEY_B, EvdevKeys.KEY_T })
+        {
+            transport.EnqueueKey(code, 1);
+            transport.EnqueueKey(code, 0);
+        }
+        for (var i = 0; i < 6; i++)
+            runtime.PumpFrame();
+
+        Assert.Equal("rbt", window.LiveTextBox.Text);
+        Assert.Equal("Echo: rbt", window.LiveEchoText.Text);
+
+        // 5. Switch to Vector Canvas tab and verify rich Skia gradient/bezier rendering
+        window.MainTabs.SelectedIndex = 1;
+        var beforeVector = transport.SnapshotPixels();
+        for (var i = 0; i < 6; i++)
+            runtime.PumpFrame();
+        var afterVector = transport.SnapshotPixels();
+        Assert.True(CountDiffPixels(beforeVector, afterVector) > 50_000, "Expected Vector Canvas tab to repaint substantially.");
+        Assert.True(CountDistinctColors(afterVector, sampleStridePixels: 13) >= 40, "Expected rich vector gradient colors.");
+
+        // 6. Verify dark Fluent theme toggle changes rendered frame
+        window.MainTabs.SelectedIndex = 0;
+        for (var i = 0; i < 4; i++)
+            runtime.PumpFrame();
+        var beforeDark = transport.SnapshotPixels();
+        window.ThemeToggle.IsChecked = true;
+        for (var i = 0; i < 6; i++)
+            runtime.PumpFrame();
+        var afterDark = transport.SnapshotPixels();
+        Assert.True(CountDiffPixels(beforeDark, afterDark) > 100_000, "Expected Dark Fluent theme toggle to repaint window.");
+    }
+
+    private static int CountDistinctColors(byte[] bgra, int sampleStridePixels)
+    {
+        var seen = new HashSet<uint>();
+        var step = sampleStridePixels * 4;
+        for (var i = 0; i + 3 < bgra.Length; i += step)
+        {
+            seen.Add(BitConverter.ToUInt32(bgra, i));
+            if (seen.Count >= 512)
+                break;
+        }
+        return seen.Count;
+    }
+
+    private static int CountDiffPixels(byte[] a, byte[] b)
+    {
+        var diff = 0;
+        for (var i = 0; i + 3 < a.Length; i += 4)
+        {
+            if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2] || a[i + 3] != b[i + 3])
+                diff++;
+        }
+        return diff;
+    }
+
+    public class NoopInputRootProxy : System.Reflection.DispatchProxy
+    {
+        public static IInputRoot Create() => Create<IInputRoot, NoopInputRootProxy>();
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args) => null;
+    }
+}
