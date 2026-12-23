@@ -180,7 +180,7 @@ let private pkgLoaderProbe = fwcfgFind "opt/fsc/pkg-loader-probe" <> 0
 let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe || palProbe || vmProbe || vmLiveUrl || capBench) stormLevel
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe || palProbe || vmProbe || vmLiveUrl || pwaUrl || capBench) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with

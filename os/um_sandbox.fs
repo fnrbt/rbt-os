@@ -2279,11 +2279,23 @@ let threadSignal (caller: SandboxThread) (target: SandboxThread) (signo: int) : 
     else
         match target.State with
         | ThreadState.Exited _ | ThreadState.Killed -> Error NotFound
-        | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
+        | ThreadState.Ready ->
             if signo = 0 then Ok ()
             elif not (isSupportedSignal signo) then Error InvalidAddress
             else
                 target.PendingSignals <- target.PendingSignals ||| (1L <<< signo)
+                Ok ()
+        | ThreadState.BlockedOnFutex _ ->
+            if signo = 0 then Ok ()
+            elif not (isSupportedSignal signo) then Error InvalidAddress
+            else
+                target.PendingSignals <- target.PendingSignals ||| (1L <<< signo)
+                if hasSigHandler targetSb signo && (target.SignalMask &&& (1L <<< signo)) = 0L then
+                    target.State <- ThreadState.Ready
+#if !HOST_TEST
+                    if target.HwState <> kptrNull then
+                        kWr64 target.HwState 0<bytes> -4L
+#endif
                 Ok ()
 
 /// Compute overflow-free, red-zone-safe, SysV-aligned signal frame layout on user stack.

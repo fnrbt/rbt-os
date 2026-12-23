@@ -92,6 +92,8 @@ let private errPerm = -1L
 [<Literal>]
 let private errNoEnt = -2L
 [<Literal>]
+let private errIntr = -4L
+[<Literal>]
 let private errAgain = -11L
 [<Literal>]
 let private errNoMem = -12L
@@ -101,6 +103,8 @@ let private errAcces = -13L
 let private errInval = -22L
 [<Literal>]
 let private errNoSys = -38L
+[<Literal>]
+let private errTimedOut = -110L
 [<Literal>]
 let private errRevoked = -130L
 
@@ -1180,7 +1184,23 @@ let private runWithPkgCore
                                         let mutable nextVfsFd = 1L
                                         let mutable workerRespReady = false
                                         let threads = ResizeArray<SandboxThread>()
+                                        let threadFutexDeadlines = ResizeArray<int64>()
                                         threads.Add mainThread
+                                        threadFutexDeadlines.Add 0L
+                                        let findThreadIndex (th: SandboxThread) : int =
+                                            let mutable found = -1
+                                            let mutable i = 0
+                                            while i < threads.Count && found < 0 do
+                                                if threads.[i].Id = th.Id then found <- i
+                                                i <- i + 1
+                                            found
+                                        let clearReadyDeadlines () : unit =
+                                            let mutable i = 0
+                                            while i < threads.Count do
+                                                match threads.[i].State with
+                                                | ThreadState.BlockedOnFutex _ -> ()
+                                                | _ -> threadFutexDeadlines.[i] <- 0L
+                                                i <- i + 1
 
                                         let mutable seenMask = 0
                                         let mutable sawFaultUpcall = false
@@ -2056,6 +2076,7 @@ let private runWithPkgCore
                                                     | Error e -> mapSandboxErr e
                                                     | Ok childTh ->
                                                         threads.Add childTh
+                                                        threadFutexDeadlines.Add 0L
                                                         int64 childTh.Id
                                                 elif rax = sysExitThread then
                                                     if sb.InFaultUpcall then
@@ -2064,11 +2085,23 @@ let private runWithPkgCore
                                                     exitThread th rdi
                                                     0L
                                                 elif rax = sysFutexWait then
-                                                    let expected = int32 (rsi &&& 0xFFFFFFFFL)
-                                                    match futexWait sb th rdi expected with
-                                                    | Ok true -> 0L
-                                                    | Ok false -> errAgain
-                                                    | Error e -> mapSandboxErr e
+                                                    if not th.InSignalFrame && (th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask) <> 0L then
+                                                        errIntr
+                                                    else
+                                                        let expected = int32 (rsi &&& 0xFFFFFFFFL)
+                                                        match futexWait sb th rdi expected with
+                                                        | Ok true ->
+                                                            let idx = findThreadIndex th
+                                                            if idx >= 0 then
+                                                                if rdx <> 0L then
+                                                                    let u = uint64 rdx / 1000UL
+                                                                    let tmoUs = if u = 0UL then 1L elif u > 3600000000UL then 3600000000L else int64 u
+                                                                    threadFutexDeadlines.[idx] <- int64 (nowUs ()) + tmoUs
+                                                                else
+                                                                    threadFutexDeadlines.[idx] <- 0L
+                                                            0L
+                                                        | Ok false -> errAgain
+                                                        | Error e -> mapSandboxErr e
                                                 elif rax = sysPipeMap then
                                                     if memPipePages <= 0 || rdi <> pipeCapDefault then
                                                         errPerm
@@ -2090,7 +2123,9 @@ let private runWithPkgCore
                                                         elif rsi > 0x7FFFFFFFL then 0x7FFFFFFF
                                                         else int rsi
                                                     match futexWake sb rdi maxWake with
-                                                    | Ok n -> int64 n
+                                                    | Ok n ->
+                                                        if n > 0 then clearReadyDeadlines ()
+                                                        int64 n
                                                     | Error e -> mapSandboxErr e
                                                 elif rax = sysSetFsBase then
                                                     match setThreadFsBase th rdi with
@@ -2846,7 +2881,9 @@ let private runWithPkgCore
                                                                 errInval
                                                             else
                                                                 match threadSignal th targetTh (int rsi) with
-                                                                | Ok () -> 0L
+                                                                | Ok () ->
+                                                                    clearReadyDeadlines ()
+                                                                    0L
                                                                 | Error Denied -> errPerm
                                                                 | Error InvalidAddress -> errInval
                                                                 | Error Revoked -> errRevoked
@@ -2869,6 +2906,24 @@ let private runWithPkgCore
                                                 | Some ep -> Rbt.Ipc.MemPipe.hasPending ep
                                                 | None -> false
                                             while (not stopOnResp || (not workerRespReady && not (hasPipePending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && batchSteps < stepLimit && steps < maxSteps do
+                                                let nowT = int64 (nowUs ())
+                                                let mutable ti = 0
+                                                while ti < threads.Count do
+                                                    match threads.[ti].State with
+                                                    | ThreadState.BlockedOnFutex _ ->
+                                                        let wth = threads.[ti]
+                                                        if not wth.InSignalFrame && (wth.PendingSignals &&& ~~~wth.SignalMask &&& supportedSignalMask) <> 0L then
+                                                            wth.State <- ThreadState.Ready
+                                                            threadFutexDeadlines.[ti] <- 0L
+                                                            if wth.HwState <> kptrNull then
+                                                                kWr64 wth.HwState 0<bytes> errIntr
+                                                        elif threadFutexDeadlines.[ti] > 0L && threadFutexDeadlines.[ti] <= nowT then
+                                                            wth.State <- ThreadState.Ready
+                                                            threadFutexDeadlines.[ti] <- 0L
+                                                            if wth.HwState <> kptrNull then
+                                                                kWr64 wth.HwState 0<bytes> errTimedOut
+                                                    | _ -> ()
+                                                    ti <- ti + 1
                                                 let count = threads.Count
                                                 let mutable picked = -1
                                                 let mutable probe = 0
@@ -2878,6 +2933,26 @@ let private runWithPkgCore
                                                     | ThreadState.Ready -> picked <- idx
                                                     | _ -> ()
                                                     probe <- probe + 1
+                                                if picked < 0 then
+                                                    let mutable minIdx = -1
+                                                    let mutable minDl = 0L
+                                                    let mutable di = 0
+                                                    while di < count do
+                                                        match threads.[di].State with
+                                                        | ThreadState.BlockedOnFutex va when threadFutexDeadlines.[di] > 0L && not (memPipePages > 0 && va >= pipeVa && va < pipeVa + int64 memPipeTotalBytes) ->
+                                                            let dl = threadFutexDeadlines.[di]
+                                                            if minIdx < 0 || dl < minDl then
+                                                                minIdx <- di
+                                                                minDl <- dl
+                                                        | _ -> ()
+                                                        di <- di + 1
+                                                    if minIdx >= 0 then
+                                                        let wth = threads.[minIdx]
+                                                        wth.State <- ThreadState.Ready
+                                                        threadFutexDeadlines.[minIdx] <- 0L
+                                                        if wth.HwState <> kptrNull then
+                                                            kWr64 wth.HwState 0<bytes> errTimedOut
+                                                        picked <- minIdx
                                                 if picked < 0 then
                                                     deadlocked <- true
                                                 else
@@ -2939,7 +3014,9 @@ let private runWithPkgCore
                                                 let hostFutexWake (off: int) (maxWake: int) : int =
                                                     match futexWake sb (pipeVa + int64 off) maxWake with
                                                     | Ok n ->
-                                                        if n > 0 then deadlocked <- false
+                                                        if n > 0 then
+                                                            clearReadyDeadlines ()
+                                                            deadlocked <- false
                                                         n
                                                     | Error _ -> 0
                                                 let backing = OsMemPipe.createBackingFromPages pipeBackingPages memPipeTotalBytes hostFutexWait hostFutexWake
@@ -2989,7 +3066,91 @@ let private runWithPkgCore
                                                                     | None when killedInfo ->
                                                                         Error "worker killed"
                                                                     | None when deadlocked ->
-                                                                        Error "worker deadlocked"
+                                                                        let readPipeWord (off: int) =
+                                                                            let pg = pipeBackingPages.[off >>> 12]
+                                                                            kRd32 pg ((off &&& 4095) * 1<bytes>)
+                                                                        putS "[PAL-PROBE] mempipe deadlock threads="
+                                                                        putd threads.Count
+                                                                        putS " steps="
+                                                                        putd steps
+                                                                        putS " pumped="
+                                                                        putd totalPumped
+                                                                        putS " lastSys=0x"
+                                                                        putxL lastSyscall
+                                                                        putS " seenMask=0x"
+                                                                        putxL (int64 seenMask)
+                                                                        putS " A2B(wh="
+                                                                        putd (readPipeWord 0x40)
+                                                                        putS ",rt="
+                                                                        putd (readPipeWord 0x80)
+                                                                        putS ",cw="
+                                                                        putd (readPipeWord 0x84)
+                                                                        putS ") B2A(wh="
+                                                                        putd (readPipeWord 0x4C0)
+                                                                        putS ",rt="
+                                                                        putd (readPipeWord 0x500)
+                                                                        putS ",cw="
+                                                                        putd (readPipeWord 0x504)
+                                                                        putS ")\n"
+                                                                        let vbuf = Array.zeroCreate<byte> 4
+                                                                        let sbuf = Array.zeroCreate<byte> 256
+                                                                        let mutable dti = 0
+                                                                        while dti < threads.Count do
+                                                                            let dth = threads.[dti]
+                                                                            let drip = if dth.HwState <> kptrNull then kRd64 dth.HwState 128<bytes> else 0L
+                                                                            let drsp = if dth.HwState <> kptrNull then kRd64 dth.HwState 56<bytes> else 0L
+                                                                            putS "[PAL-PROBE]   tid="
+                                                                            putd dth.Id
+                                                                            putS " state="
+                                                                            match dth.State with
+                                                                            | ThreadState.Ready -> putS "Ready"
+                                                                            | ThreadState.Exited c ->
+                                                                                putS "Exited("
+                                                                                putd (int c)
+                                                                                putS ")"
+                                                                            | ThreadState.Killed -> putS "Killed"
+                                                                            | ThreadState.BlockedOnFutex va ->
+                                                                                let isPipe = va >= pipeVa && va < pipeVa + int64 memPipeTotalBytes
+                                                                                putS "Futex(va=0x"
+                                                                                putxL va
+                                                                                putS ",pipe="
+                                                                                putd (if isPipe then 1 else 0)
+                                                                                putS ",dl="
+                                                                                putd (int (threadFutexDeadlines.[dti] / 1000L))
+                                                                                match readGuest sb va vbuf 0 4 with
+                                                                                | Ok () ->
+                                                                                    putS ",val="
+                                                                                    putd (int (getU32LE vbuf 0))
+                                                                                | Error _ ->
+                                                                                    putS ",val=?"
+                                                                                putS ")"
+                                                                            putS " rip=0x"
+                                                                            putxL drip
+                                                                            putS " rsp=0x"
+                                                                            putxL drsp
+                                                                            putS " pend=0x"
+                                                                            putxL dth.PendingSignals
+                                                                            putS " mask=0x"
+                                                                            putxL dth.SignalMask
+                                                                            putS " bt=["
+                                                                            if drsp > 0L then
+                                                                                match readGuest sb drsp sbuf 0 256 with
+                                                                                | Ok () ->
+                                                                                    let mutable foundBt = 0
+                                                                                    let mutable bi = 0
+                                                                                    while bi <= 248 && foundBt < 8 do
+                                                                                        let w = getI64LE sbuf bi
+                                                                                        if w >= 0x8000010200L && w < 0x80003cc000L then
+                                                                                            if foundBt > 0 then putS ","
+                                                                                            putS "0x"
+                                                                                            putxL w
+                                                                                            foundBt <- foundBt + 1
+                                                                                        bi <- bi + 8
+                                                                                | Error _ -> ()
+                                                                            putS "]"
+                                                                            nl ()
+                                                                            dti <- dti + 1
+                                                                        Error ("worker deadlocked threads=" + string threads.Count + " steps=" + string steps + " lastSys=" + string lastSyscall + " a2b_wh=" + string (readPipeWord 0x40) + " a2b_rt=" + string (readPipeWord 0x80) + " b2a_wh=" + string (readPipeWord 0x4C0) + " b2a_rt=" + string (readPipeWord 0x500))
                                                                     | None ->
                                                                         Error "worker step limit reached"
                                                         let closeFn () =

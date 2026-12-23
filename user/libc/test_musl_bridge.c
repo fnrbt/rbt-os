@@ -608,7 +608,11 @@ static void test_bound_mem_time_sig_net(mock_pal_state_t *mp, mock_net_state_t *
     uint32_t fword = 0U;
     assert(sc(202, (long)&fword, 128, 0, 0, 0, 0) == 0);
     assert(sc(202, (long)&fword, 129, 2, 0, 0, 0) == 2);
-    assert(mp->futex_waits == 1 && mp->futex_wakes == 1);
+    assert(sc(202, (long)&fword, 131, 0, 1, 0, 0) == 1);      /* FUTEX_REQUEUE|PRIVATE */
+    fword = 7U;
+    assert(sc(202, (long)&fword, 132, 1, 2, 0, 9) == -EAGAIN);/* FUTEX_CMP_REQUEUE mismatch */
+    assert(sc(202, (long)&fword, 132, 1, 2, 0, 7) == 3);      /* FUTEX_CMP_REQUEUE match */
+    assert(mp->futex_waits == 1 && mp->futex_wakes == 3);
     uintptr_t fn_addr = 0;
     void (*fn)(uint64_t) = dummy_thread_entry;
     memcpy(&fn_addr, &fn, sizeof(fn_addr));

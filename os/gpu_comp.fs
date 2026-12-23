@@ -2187,11 +2187,12 @@ let private gpuCallWithin budget (client: GpuClient) msg buf =
     else
         let reply = syncUntil (endpointRecvEvent client.Port.Reply) (deadlineInMs budget)
         if reply < 0 then
+            if reply = NOT_READY then putS "[GPU-C] call timeout\n"
             gpuClose client
             -1
         else reply - 2
 
-let gpuCall client msg buf = gpuCallWithin 500L<ms> client msg buf
+let gpuCall client msg buf = gpuCallWithin 4000L<ms> client msg buf
 
 // Creating the initial window is part of connecting. The GPU can still be
 // rendering the console's boot backlog after acknowledging the open.

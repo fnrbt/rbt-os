@@ -204,10 +204,13 @@
 #define RBT_LX_CLONE_CHILD_CLEARTID 0x00200000UL
 #define RBT_LX_CLONE_CHILD_SETTID 0x01000000UL
 
-#define RBT_LX_FUTEX_WAIT         0
-#define RBT_LX_FUTEX_WAKE         1
-#define RBT_LX_FUTEX_PRIVATE_FLAG 128
-#define RBT_LX_FUTEX_CMD_MASK     (~RBT_LX_FUTEX_PRIVATE_FLAG)
+#define RBT_LX_FUTEX_WAIT           0
+#define RBT_LX_FUTEX_WAKE           1
+#define RBT_LX_FUTEX_REQUEUE        3
+#define RBT_LX_FUTEX_CMP_REQUEUE    4
+#define RBT_LX_FUTEX_PRIVATE_FLAG   128
+#define RBT_LX_FUTEX_CLOCK_REALTIME 256
+#define RBT_LX_FUTEX_CMD_MASK       (~(RBT_LX_FUTEX_PRIVATE_FLAG | RBT_LX_FUTEX_CLOCK_REALTIME))
 
 #define RBT_LX_ARCH_SET_FS        0x1002UL
 #define RBT_LX_ARCH_GET_FS        0x1003UL
@@ -2206,6 +2209,36 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
 #endif
                 {
                     woke = pal->futex_wake(pal->user, uaddr, val);
+                    if (woke < 0) return neg_err(pal_last_errno(pal, EINVAL));
+                }
+                return (long)woke;
+            }
+            if (op == RBT_LX_FUTEX_REQUEUE || op == RBT_LX_FUTEX_CMP_REQUEUE) {
+                if (pal->futex_wake == NULL) return -EACCES;
+                if (op == RBT_LX_FUTEX_CMP_REQUEUE) {
+                    uint32_t cur = *(const volatile uint32_t *)uaddr;
+                    if (cur != (uint32_t)a6) {
+                        return -EAGAIN;
+                    }
+                }
+                uint64_t total_wake = (uint64_t)val + (uint64_t)(uint32_t)a4;
+                if (total_wake > 0x7FFFFFFFULL) {
+                    total_wake = 0x7FFFFFFFULL;
+                }
+                uint32_t wake_n = (uint32_t)total_wake;
+                int64_t woke;
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+                if (pal == rbt_pal_default_backend()) {
+                    uint64_t saved = rbt_musl_save_fs8();
+                    woke = rbt_pal_futex_wake(uaddr, wake_n);
+                    if (woke < 0) {
+                        return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+                    }
+                    rbt_musl_restore_fs8(saved);
+                } else
+#endif
+                {
+                    woke = pal->futex_wake(pal->user, uaddr, wake_n);
                     if (woke < 0) return neg_err(pal_last_errno(pal, EINVAL));
                 }
                 return (long)woke;
