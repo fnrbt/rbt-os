@@ -525,14 +525,36 @@ let private gpuSurfOverlayBox (state: GpuSurfaceState) cx0 cy0 cx1 cy1 =
                     gpuLayerBlit state cx0 cy0 cx1 cy1 state.PointerX state.PointerY state.Cursor)
     state.Composes <- state.Composes + 1
 
-// Recompose a screen box: desktop colour, then every surface back to front.
+let private gpuBoxCoveredByOpaque state cx0 cy0 cx1 cy1 =
+    let mutable covered = false
+    let mutable i = 0
+    while not covered && i < gpuSurfMax do
+        if gpuSurfGet state i 0 = 1 && gpuVisible state i &&
+           (gpuSurfGet state i gpuSurfFlags &&& COMP_F_OPAQUE) <> 0 then
+            let b = gpuSurfGet state i 1
+            let raw = gpuSurfGetK state i 8
+            if b <> 0 || not (kIsNull raw) then
+                let x = gpuSurfGet state i 2
+                let y = gpuSurfGet state i 3
+                let w = gpuSurfGet state i 4
+                let h = gpuSurfGet state i 5
+                let pw = if not (kIsNull raw) then w else gpuMin w (gpuSurfGet state i gpuSurfBufW)
+                let ph = if not (kIsNull raw) then h else gpuMin h (gpuSurfGet state i gpuSurfBufH)
+                if x <= cx0 && y <= cy0 && x + pw >= cx1 && y + ph >= cy1 then
+                    covered <- true
+        i <- i + 1
+    covered
+
+// Recompose a screen box: desktop colour (only where not covered by an opaque surface),
+// then every surface back to front.
 let private gpuSurfComposeBox (state: GpuSurfaceState) (x0: int) (y0: int) (x1: int) (y1: int) =
     let cx0 = gpuClamp x0 0 state.Width
     let cy0 = gpuClamp y0 0 state.Height
     let cx1 = gpuClamp x1 0 state.Width
     let cy1 = gpuClamp y1 0 state.Height
     if not state.Frame.Pending && not state.RenderFailed && cx1 > cx0 && cy1 > cy0 then
-        gpuDesktopBackground state cx0 cy0 cx1 cy1
+        if not (gpuBoxCoveredByOpaque state cx0 cy0 cx1 cy1) then
+            gpuDesktopBackground state cx0 cy0 cx1 cy1
         gpuSurfOverlayBox state cx0 cy0 cx1 cy1
 
 let private gpuSurfComposeFrame (state: GpuSurfaceState) decorated x y w h =
@@ -1285,7 +1307,7 @@ let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
                         let px = state.PointerX
                         let py = state.PointerY
                         match Window.hit (gpuNode state sid) px py with
-                        | Scene.Minimize when state.Layer.IsSome ->
+                        | Scene.Minimize when state.Layer.IsSome || state.Overlay.IsSome ->
                             state.Hidden <- state.Hidden ||| (1 <<< sid)
                             state.Graph <- None
                             gpuWindowFocus state (WM.top state.Desktop (gpuEligible state))

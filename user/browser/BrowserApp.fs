@@ -3992,6 +3992,17 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                 else
                                     false
                             | _ -> false
+                        | Chromeless ->
+                            match scalar >>> 24 with
+                            | 1 when scalar &&& 0x30000 <> 0 ->
+                                let code = scalar &&& 65535
+                                let ctrl = input.Mods &&& 0x11 <> 0
+                                if (code = 19 && ctrl) || code = 63 then
+                                    navigateLive (if currentUrl <> "" then currentUrl else cfg.InitialUrl)
+                                    true
+                                else
+                                    false
+                            | _ -> false
                         | _ -> false
                 if (not consumed) && scalar >>> 24 = 2 then
                     ptrX <- scalar &&& 4095
@@ -4167,7 +4178,7 @@ let createPwaHost gate epoch netFactory caBuf fontPack vmImage : AppRunner.IPwaH
       LaunchPwa = fun (req: AppRunner.PwaLaunchRequest) (port: GpuPort) ->
           let badge = pwaOriginBadge req.AllowedOrigins
           let chrome =
-              if req.MinimalChrome then MinimalPwaChrome (req.Title, badge)
+              if req.MinimalChrome then Chromeless
               else FullChrome
           let spec : ShellSpawnSpec =
               { Chrome = chrome

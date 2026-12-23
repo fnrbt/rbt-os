@@ -76,12 +76,7 @@ let private formatClock (offsetMs: int64) (nowMsVal: int64) =
 let create width height (clockOffsetMs: int64) (uiFonts: DesktopHost.UiFonts option) recTrigger (items: (string * string)[]) =
     let reg, bold, sz =
         match uiFonts with
-        | Some f ->
-            match f.Menu, f.Wm2Title with
-            | Some lucR, Some lucB -> [ lucR; f.Regular; lucB; f.Bold ], [ lucB; f.Bold; lucR; f.Regular ], Text.unitsPerEm lucR
-            | Some lucR, None -> [ lucR; f.Regular ], [ lucR; f.Bold; f.Regular ], Text.unitsPerEm lucR
-            | None, Some lucB -> [ lucB; f.Regular ], [ lucB; f.Bold ], Text.unitsPerEm lucB
-            | None, None -> [ f.Regular; f.Bold ], [ f.Bold; f.Regular ], 12.0
+        | Some f -> [ f.Regular; f.Bold ], [ f.Bold; f.Regular ], 12.0
         | None ->
             let r = NotoSans.regular ()
             let b = NotoSans.bold ()
@@ -139,7 +134,7 @@ let private drawButton cmds x y w h bg border fg fonts size (text: string) =
     cmds
     @ [ FillRect(borderRect, border)
         FillRect(innerRect, bg) ]
-    @ emitText fonts size tx (float y + 16.0) fg text
+    @ emitText fonts size tx (float y + 15.0) fg text
 
 let private truncateTitle (s: string) maxChars =
     if s.Length <= maxChars then s
