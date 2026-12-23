@@ -5,8 +5,10 @@
     <AssemblyName>FakeRtw89.Tests</AssemblyName>
     <RootNamespace>FakeRtw89.Tests</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <DefineConstants>$(DefineConstants);HOST_TEST</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../../os/rtw89.fs" Link="rtw89.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>

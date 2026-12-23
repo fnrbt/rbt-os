@@ -684,6 +684,327 @@ let testFaultAndResetRecovery () =
     checkEq "recovery: loopback RX pkt_type" rxType Rtw89Regs.RTW89_PKT_TYPE_WIFI
     checkEq "recovery: loopback RX exact frame" rxFrame txFrame
 
+// ---------------------------------------------------------------------------
+// Driver-vs-model runtime interop helpers (os/rtw89.fs <-> Rtw89Device)
+// ---------------------------------------------------------------------------
+let private makeDrvBus (dev: Rtw89Device) : Rtw89.Rtw89Bus =
+    { Read32 = fun off ->
+          let b = Array.zeroCreate<byte> 4
+          dev.BarRead(uint64 off, b, 4)
+          Rtw89.rdU32 b 0
+      Write32 = fun off v ->
+          let b = Array.zeroCreate<byte> 4
+          Rtw89.wrU32 b 0 v
+          dev.BarWrite(uint64 off, b, 4)
+      Read16 = fun off ->
+          let b = Array.zeroCreate<byte> 2
+          dev.BarRead(uint64 off, b, 2)
+          Rtw89.rdU16 b 0
+      Write16 = fun off v ->
+          let b = Array.zeroCreate<byte> 2
+          Rtw89.wrU16 b 0 v
+          dev.BarWrite(uint64 off, b, 2) }
+
+let private makeDrvDma (mem: TestHostMem) : Rtw89.Rtw89DmaOps =
+    { ReadPhys = fun addr dst off len -> (mem :> IRtw89Dma).ReadPhys(addr, dst, off, len)
+      WritePhys = fun addr src off len -> (mem :> IRtw89Dma).WritePhys(addr, src, off, len) }
+
+let private makeDrvPci (dev: Rtw89Device) : Rtw89.Rtw89PciOps =
+    { Read16 = fun off -> uint16 (dev.Pci.Read(off, 2))
+      Write16 = fun off v -> dev.Pci.Write(off, 2, uint32 v)
+      Read32 = fun off -> dev.Pci.Read(off, 4) }
+
+let private drvUnwrap<'T> (name: string) (r: Rtw89.Rtw89Result<'T>) : 'T =
+    match r with
+    | Rtw89.Rtw89Ok v -> v
+    | Rtw89.Rtw89Err e -> failwithf "%s unexpected error: %A" name e
+
+let private drvInitRings (st: Rtw89.Rtw89State) =
+    drvUnwrap "drv initAch0" (Rtw89.initAch0Ring st ACH0_RING TX_BUF 1024 RING_LEN)
+    drvUnwrap "drv initCh12" (Rtw89.initCh12Ring st CH12_RING CH12_BUF 1024 RING_LEN)
+    drvUnwrap "drv initRxq"  (Rtw89.initRxqRing  st RXQ_RING  RXQ_BUFS RX_SLOT_SZ RING_LEN)
+    drvUnwrap "drv initRpq"  (Rtw89.initRpqRing  st RPQ_RING  RPQ_BUFS RX_SLOT_SZ RING_LEN)
+    Rtw89.enableDma st
+
+let private makeBeaconFrame (bssid: byte[]) (ssid: string) (channel: byte) (isProbeResp: bool) =
+    let ssidBytes = Text.Encoding.ASCII.GetBytes ssid
+    let buf = Array.zeroCreate<byte> (36 + 2 + ssidBytes.Length + 3)
+    buf.[0] <- if isProbeResp then 0x50uy else 0x80uy
+    buf.[1] <- 0x00uy
+    for i in 0 .. 5 do buf.[4 + i] <- 0xFFuy
+    Array.blit bssid 0 buf 10 6
+    Array.blit bssid 0 buf 16 6
+    Rtw89.wrU16 buf 32 100us
+    Rtw89.wrU16 buf 34 0x0401us
+    buf.[36] <- 0uy
+    buf.[37] <- byte ssidBytes.Length
+    Array.blit ssidBytes 0 buf 38 ssidBytes.Length
+    let dsOff = 38 + ssidBytes.Length
+    buf.[dsOff] <- 3uy
+    buf.[dsOff + 1] <- 1uy
+    buf.[dsOff + 2] <- channel
+    buf
+
+let private makeDataFrame (toDs: bool) (a1: byte[]) (a2: byte[]) (a3: byte[]) (seqNum: int) (payload: byte[]) =
+    let buf = Array.zeroCreate<byte> (24 + 8 + payload.Length)
+    buf.[0] <- 0x08uy
+    buf.[1] <- if toDs then 0x01uy else 0x02uy
+    Array.blit a1 0 buf 4 6
+    Array.blit a2 0 buf 10 6
+    Array.blit a3 0 buf 16 6
+    Rtw89.wrU16 buf 22 (uint16 (seqNum <<< 4))
+    buf.[24] <- 0xAAuy; buf.[25] <- 0xAAuy; buf.[26] <- 0x03uy
+    buf.[30] <- 0x08uy; buf.[31] <- 0x00uy
+    Array.blit payload 0 buf 32 payload.Length
+    buf
+
+// ---------------------------------------------------------------------------
+// 9. Driver interop: FWDL ring-wrap streaming, early abort & timeout handling
+// ---------------------------------------------------------------------------
+let testDriverFwdlInterop () =
+    let mem, dev = newSetup ()
+    let st = Rtw89.createState (makeDrvBus dev) (makeDrvDma mem)
+    drvUnwrap "drv9 probe" (Rtw89.probePci (makeDrvPci dev)) |> ignore
+    checkEq "drv9: powerOn CmacEnabled" (drvUnwrap "drv9 powerOn" (Rtw89.powerOn st)) Rtw89.CmacEnabled
+    let ef = drvUnwrap "drv9 efuse" (Rtw89.readEfuseInfo st)
+    checkEq "drv9: default MAC" ef.MacAddr [| 0x02uy; 0xE0uy; 0x4Cuy; 0x88uy; 0x52uy; 0xAEuy |]
+
+    // 64-bit DMA address beyond 32-bit TX/RX BD limit is rejected cleanly.
+    checkEq "drv9: rejects >4GiB RXQ bufBase" (Rtw89.initRxqRing st RXQ_RING 0x100000000UL RX_SLOT_SZ RING_LEN) (Rtw89.Rtw89Err Rtw89.ErrBadDmaAddr)
+
+    drvInitRings st
+
+    // Bad FW magic aborts immediately after header without streaming payload chunks.
+    let badHdr = Array.zeroCreate<byte> 32
+    Le.put32 badHdr 0 0xDEADBEEFu
+    let bigPayload = Array.init 640 (fun i -> byte ((i * 13 + 7) &&& 0xFF))
+    checkEq "drv9: bad magic aborts with SecurityFail" (Rtw89.downloadFirmware st badHdr bigPayload 64) (Rtw89.Rtw89Err (Rtw89.ErrFwdlFailed Rtw89.FWDL_STS_SECURITY_FAIL))
+    checkEq "drv9: bad magic streamed 0 chunks" dev.Fw.ChunkCount 0
+
+    // Wrong cut version aborts immediately after header.
+    let wrongCvHdr, _ = makeSampleFirmware 0x0101us 9u
+    checkEq "drv9: wrong cv aborts with CvNotMatch" (Rtw89.downloadFirmware st wrongCvHdr bigPayload 64) (Rtw89.Rtw89Err (Rtw89.ErrFwdlFailed Rtw89.FWDL_STS_CV_NOT_MATCH))
+    checkEq "drv9: wrong cv streamed 0 chunks" dev.Fw.ChunkCount 0
+
+    // FWDL timeout when WCPU status stays stuck at FwdlOngoing.
+    let stuckOngoingBus =
+        { st.Bus with
+            Read32 = fun off ->
+                if off = Rtw89.R_AX_WCPU_FW_CTRL then uint32 (Rtw89.FWDL_STS_ONGOING <<< Rtw89.B_AX_WCPU_FWDL_STS_SHIFT)
+                else st.Bus.Read32 off }
+    checkEq "drv9: waitFwdlStatus times out on stuck ONGOING" (Rtw89.waitFwdlStatus stuckOngoingBus Rtw89.FWDL_STS_WCPU_INIT_RDY Rtw89.B_AX_H2C_PATH_RDY 8) (Rtw89.Rtw89Err (Rtw89.ErrFwdlTimeout Rtw89.FWDL_STS_ONGOING))
+
+    let stuckSt = Rtw89.createState stuckOngoingBus (makeDrvDma mem)
+    stuckSt.Ch12.Initialized <- true
+    stuckSt.Ch12.SlotSize <- 1024
+    let goodHdr, goodPayload =
+        let s0 = Array.init 320 (fun i -> byte ((i * 5 + 0x11) &&& 0xFF))
+        let s1 = Array.init 320 (fun i -> byte ((i * 9 + 0x33) &&& 0xFF))
+        Rtw89FwFormat.buildHeader (uint16 Rtw89Regs.RTW89_FW_CHIP_8852A) 1u 0x0405us [| (0x18E00000u, 1uy, s0); (0x18E10000u, 2uy, s1) |]
+    checkEq "drv9: downloadFirmware errors when FWDL_PATH_RDY never asserts" (Rtw89.downloadFirmware stuckSt goodHdr goodPayload 64) (Rtw89.Rtw89Err (Rtw89.ErrFwNotReady Rtw89.FWDL_STS_ONGOING))
+
+    // Bad CRC payload rejected cleanly and leaves H2C blocked.
+    let badCrc = Array.copy goodPayload
+    badCrc.[200] <- badCrc.[200] ^^^ 0x55uy
+    checkEq "drv9: corrupt multi-wrap payload -> ChecksumFail" (Rtw89.downloadFirmware st goodHdr badCrc 64) (Rtw89.Rtw89Err (Rtw89.ErrFwdlFailed Rtw89.FWDL_STS_CHECKSUM_FAIL))
+
+    // Valid 640-byte payload split into 64-byte chunks (1 hdr + 10 chunks = 11 descriptors)
+    // wraps cleanly around the 8-entry CH12 ring via automatic ring-full reaping!
+    drvUnwrap "drv9 valid multi-wrap fwdl" (Rtw89.downloadFirmware st goodHdr goodPayload 64)
+    check "drv9: FW ready after multi-wrap FWDL" (dev.Fw.IsReady && Rtw89.isFwReady st.Bus) "FW not ready"
+    checkEq "drv9: fwVersion 0x0405" dev.Fw.FwVersion 0x0405us
+    checkEq "drv9: chunkCount=10 (> RING_LEN)" dev.Fw.ChunkCount 10
+    checkEq "drv9: FwdlLastStatus=WCPU_INIT_RDY" st.FwdlLastStatus Rtw89.FWDL_STS_WCPU_INIT_RDY
+
+// ---------------------------------------------------------------------------
+// 10. Driver interop: H2C/C2H validation, error ACKs, timeouts & seq tracking
+// ---------------------------------------------------------------------------
+let testDriverH2cC2hInterop () =
+    let mem, dev = newSetup ()
+    let st = Rtw89.createState (makeDrvBus dev) (makeDrvDma mem)
+    drvUnwrap "drv10 probe" (Rtw89.probePci (makeDrvPci dev)) |> ignore
+    drvUnwrap "drv10 powerOn" (Rtw89.powerOn st) |> ignore
+    drvInitRings st
+
+    // H2C rejected before FW download completes even if FWDL_EN is set.
+    Rtw89.enableFwdl st.Bus
+    checkEq "drv10: H2C rejected before FW ready" (Rtw89.sendH2cCmd st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_ECHO [| 1uy |]) (Rtw89.Rtw89Err Rtw89.ErrH2cNotReady)
+
+    // Download valid firmware.
+    let hdr, payload = makeSampleFirmware 0x0506us 1u
+    drvUnwrap "drv10 fwdl" (Rtw89.downloadFirmware st hdr payload 128)
+
+    // Oversized H2C payload rejected before touching CH12.
+    let huge = Array.zeroCreate<byte> (Rtw89.RTW89_MAX_H2C_PAYLOAD + 1)
+    checkEq "drv10: oversized H2C rejected" (Rtw89.sendH2cCmd st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_ECHO huge) (Rtw89.Rtw89Err (Rtw89.ErrInvalidLength huge.Length))
+
+    // sendH2cAndWait round-trip for ECHO + FW_INFO + SET_CHANNEL + PS_MODE.
+    let echoPay = [| 0x12uy; 0x34uy; 0x56uy; 0x78uy |]
+    let echoC2h = drvUnwrap "drv10 echo" (Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_ECHO echoPay 16)
+    checkEq "drv10: echo payload" echoC2h.Payload echoPay
+    check "drv10: LastC2hSeq tracked" (st.HasC2hSeq && st.LastC2hSeq = echoC2h.Seq && st.PendingH2cCount = 0) "seq tracking mismatch"
+
+    let infoC2h = drvUnwrap "drv10 info" (Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_FW_INFO [||] 16)
+    checkEq "drv10: info fwVersion" (Rtw89.rdU16 infoC2h.Payload 2) 0x0506us
+
+    drvUnwrap "drv10 setch" (Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_SET_CHANNEL [| 149uy; 2uy |] 16) |> ignore
+    checkEq "drv10: channel=149" dev.Fw.CurrentChannel 149
+
+    // Rejected command class (0xFF) returns FW_ACK status 0x02 -> ErrC2hStatus 0x02.
+    let c2hErrBefore = st.C2hErrors
+    checkEq "drv10: rejected H2C class -> ErrC2hStatus 2" (Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC 0xFFuy 0x01uy [||] 16) (Rtw89.Rtw89Err (Rtw89.ErrC2hStatus 2uy))
+    check "drv10: C2hErrors incremented on status fail" (st.C2hErrors = c2hErrBefore + 1) $"before={c2hErrBefore} after={st.C2hErrors}"
+
+    // Truncated H2C sent to model increments H2cInvalidCount and emits error ACK (status 0x01).
+    let invBefore = dev.Fw.H2cInvalidCount
+    drvUnwrap "drv10 short ch12" (Rtw89.submitCh12Packet st [| 0x01uy; 0x02uy; 0x03uy |]) |> ignore
+    checkEq "drv10: model counted invalid H2C" dev.Fw.H2cInvalidCount (invBefore + 1)
+    match drvUnwrap "drv10 reap inv ack" (Rtw89.reapC2h st) with
+    | Some pkt ->
+        check "drv10: invalid H2C ACK marked not-ok" (not (Rtw89.isC2hAckOk pkt) && pkt.Payload.[0] = 0x01uy) $"payload={Le.hex pkt.Payload}"
+    | None -> check "drv10: invalid H2C ACK present" false "expected error ACK C2H"
+
+    // Corrupt C2H packets injected on RPQ are rejected and recycled without wedging RPQ.
+    let errBase = st.C2hErrors
+    check "drv10: inject short C2H" (dev.InjectRawRpqPacket(Rtw89Regs.RTW89_PKT_TYPE_C2H, [| 1uy; 2uy; 3uy |])) "inject failed"
+    checkEq "drv10: short C2H -> ErrBadC2h 3" (Rtw89.reapC2h st) (Rtw89.Rtw89Err (Rtw89.ErrBadC2h 3))
+
+    let overflowC2h = Array.zeroCreate<byte> 12
+    Rtw89.wrU16 overflowC2h 4 0x0040us // declared 64 > actual 12
+    check "drv10: inject overflow C2H" (dev.InjectRawRpqPacket(Rtw89Regs.RTW89_PKT_TYPE_C2H, overflowC2h)) "inject failed"
+    checkEq "drv10: overflow C2H -> ErrBadC2h 64" (Rtw89.reapC2h st) (Rtw89.Rtw89Err (Rtw89.ErrBadC2h 64))
+
+    let wrongTypeC2h = Rtw89FwFormat.buildC2h 1uy 1uy 1uy 0xAAuy [| 1uy |]
+    check "drv10: inject wrong pkt_type on RPQ" (dev.InjectRawRpqPacket(Rtw89Regs.RTW89_PKT_TYPE_WIFI, wrongTypeC2h)) "inject failed"
+    checkEq "drv10: wrong pkt_type -> ErrBadRxDesc" (Rtw89.reapC2h st) (Rtw89.Rtw89Err Rtw89.ErrBadRxDesc)
+    checkEq "drv10: C2hErrors incremented for all 3 corrupt packets" st.C2hErrors (errBase + 3)
+
+    // RPQ recovers immediately after corrupt packets.
+    let recoverEcho = drvUnwrap "drv10 recover echo" (Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_ECHO [| 0x99uy |] 16)
+    checkEq "drv10: RPQ recovered echo payload" recoverEcho.Payload [| 0x99uy |]
+
+    // Out-of-order C2H sequence mismatch tracking & pending queue resync.
+    st.PendingH2cSeqs.[0] <- 10uy
+    st.PendingH2cSeqs.[1] <- 11uy
+    st.PendingH2cHead <- 0
+    st.PendingH2cCount <- 2
+    let oooC2h = Rtw89FwFormat.buildC2h 1uy 1uy 1uy 11uy [| 0x42uy |]
+    check "drv10: inject ooo C2H seq=11" (dev.InjectRawRpqPacket(Rtw89Regs.RTW89_PKT_TYPE_C2H, oooC2h)) "inject failed"
+    let oooMis = st.C2hSeqMismatches
+    drvUnwrap "drv10 reap ooo" (Rtw89.reapC2h st) |> ignore
+    checkEq "drv10: ooo C2H increments mismatch" st.C2hSeqMismatches (oooMis + 1)
+    checkEq "drv10: ooo C2H resyncs pending queue" st.PendingH2cCount 0
+
+    // H2C sequence wraparound 255 -> 0.
+    st.NextH2cSeq <- 255uy
+    let w255 = drvUnwrap "drv10 seq255" (Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_ECHO [| 0xFFuy |] 16)
+    let w0 = drvUnwrap "drv10 seq0" (Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_ECHO [| 0x00uy |] 16)
+    checkEq "drv10: seq wraps 255 -> 0" (w255.Seq, w0.Seq) (255uy, 0uy)
+
+    // H2C timeout when CH12 is stopped (no C2H emitted).
+    Rtw89.stopDma st
+    match Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_ECHO [| 0x11uy |] 4 with
+    | Rtw89.Rtw89Err (Rtw89.ErrH2cTimeout s) -> checkEq "drv10: timeout returns submitted seq" s 1uy
+    | other -> check "drv10: timeout returns ErrH2cTimeout" false $"got {other}"
+    Rtw89.enableDma st
+
+// ---------------------------------------------------------------------------
+// 11. Driver interop: TX ring full, scan beacons, wrap-around, teardown & recovery
+// ---------------------------------------------------------------------------
+let testDriverRingsScanAndTeardown () =
+    let mem, dev = newSetup ()
+    let st = Rtw89.createState (makeDrvBus dev) (makeDrvDma mem)
+    drvUnwrap "drv11 probe" (Rtw89.probePci (makeDrvPci dev)) |> ignore
+    drvUnwrap "drv11 powerOn" (Rtw89.powerOn st) |> ignore
+    drvInitRings st
+
+    let hdr, payload = makeSampleFirmware 0x0708us 1u
+    drvUnwrap "drv11 fwdl" (Rtw89.downloadFirmware st hdr payload 128)
+
+    // TX ring full backpressure when ACH0 is stopped.
+    Rtw89.stopDma st
+    let apBssid1 = [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x00uy; 0x01uy |]
+    let apBssid2 = [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x00uy; 0x02uy |]
+    let staMac = [| 0x02uy; 0xE0uy; 0x4Cuy; 0x88uy; 0x52uy; 0xAEuy |]
+    let sampleData = makeDataFrame true apBssid1 staMac apBssid1 0 [| 0x45uy; 0x00uy; 0xDEuy; 0xADuy |]
+    for i in 0 .. RING_LEN - 2 do
+        drvUnwrap $"drv11 fill ach0 {i}" (Rtw89.submitTxFrame st sampleData) |> ignore
+    check "drv11: ACH0 reports full at N-1" (Rtw89.isTxRingFull st st.Ach0 Rtw89.R_AX_ACH0_TXBD_IDX) "expected full"
+    checkEq "drv11: pending count N-1" (Rtw89.ringPendingCount st.Ach0) (RING_LEN - 1)
+    checkEq "drv11: overflow TX returns ErrRingFull" (Rtw89.submitTxFrame st sampleData) (Rtw89.Rtw89Err Rtw89.ErrRingFull)
+
+    // Resume DMA and kick ACH0 -> drains all N-1 queued frames.
+    let txBefore = dev.TxFramesCount
+    Rtw89.enableDma st
+    st.Bus.Write32 Rtw89.R_AX_ACH0_TXBD_IDX (uint32 st.Ach0.HostIdx)
+    checkEq "drv11: resumed ACH0 drained all N-1 frames" (dev.TxFramesCount - txBefore) (RING_LEN - 1)
+    checkEq "drv11: reaped all N-1 completions" (drvUnwrap "drv11 reap full" (Rtw89.reapTxCompletions st)) (RING_LEN - 1)
+    checkEq "drv11: pending count 0 after reap" (Rtw89.ringPendingCount st.Ach0) 0
+
+    // Scan H2C triggers device-emitted beacons/probe-resp onto RXQ.
+    let b1 = makeBeaconFrame apBssid1 "rbt-wifi6" 36uy false
+    let b2 = makeBeaconFrame apBssid2 "rbt-mesh" 149uy true
+    dev.AddScanBeacon b1
+    dev.AddScanBeacon b2
+    checkEq "drv11: requestScan ACK chCount=11" (drvUnwrap "drv11 scan" (Rtw89.requestScan st 11uy 16)) 11uy
+    let beacons = drvUnwrap "drv11 drain beacons" (Rtw89.drainScanBeacons st 8)
+    checkEq "drv11: received 2 scan beacons" beacons.Length 2
+    checkEq "drv11: beacon0 bssid" beacons.[0].Bssid apBssid1
+    checkEq "drv11: beacon0 ssid" (Text.Encoding.ASCII.GetString beacons.[0].Ssid) "rbt-wifi6"
+    checkEq "drv11: beacon0 channel" beacons.[0].Channel 36
+    checkEq "drv11: beacon1 ssid" (Text.Encoding.ASCII.GetString beacons.[1].Ssid) "rbt-mesh"
+    checkEq "drv11: beacon1 channel" beacons.[1].Channel 149
+
+    // 802.11 Data frame TX/RX loopback across 3 full ring wraps (24 frames on 8-entry rings).
+    dev.LoopbackEnabled <- true
+    let mutable wrapOk = true
+    for i in 0 .. 23 do
+        let payload = Array.init (32 + i * 7) (fun j -> byte ((i * 19 + j) &&& 0xFF))
+        let f = makeDataFrame true apBssid1 staMac apBssid1 i payload
+        if not (Rtw89.isDataFrame f) then wrapOk <- false
+        drvUnwrap $"drv11 tx {i}" (Rtw89.submitTxFrame st f) |> ignore
+        if drvUnwrap $"drv11 reapTx {i}" (Rtw89.reapTxCompletions st) <> 1 then wrapOk <- false
+        match drvUnwrap $"drv11 rx {i}" (Rtw89.reapRxFrame st) with
+        | Some got when got = f -> ()
+        | _ -> wrapOk <- false
+    check "drv11: 24 802.11 data frames wrap cleanly" wrapOk "wrap loopback mismatch"
+    let (wp, rp) = Rtw89.readRingPointers st Rtw89.R_AX_ACH0_TXBD_IDX
+    checkEq "drv11: ACH0 WP caught up with RP" wp rp
+
+    // RX BD repost DMA failure returns ErrDmaFailed and leaves Rxq pointers uncorrupted.
+    dev.LoopbackEnabled <- false
+    let testFrame = makeDataFrame false staMac apBssid1 apBssid1 99 [| 0xCAuy; 0xFEuy |]
+    check "drv11: inject frame for repost fail" (dev.InjectRxFrame testFrame) "inject failed"
+    let failRepostDma =
+        { makeDrvDma mem with
+            WritePhys = fun _ _ _ _ -> false }
+    let badDmaSt = { st with Dma = failRepostDma }
+    let rxNextBefore = badDmaSt.Rxq.RxNext
+    let hostBefore = badDmaSt.Rxq.HostIdx
+    checkEq "drv11: repost DMA fail returns ErrDmaFailed" (Rtw89.reapRxFrame badDmaSt) (Rtw89.Rtw89Err Rtw89.ErrDmaFailed)
+    checkEq "drv11: repost fail preserves RxNext & HostIdx" (badDmaSt.Rxq.RxNext, badDmaSt.Rxq.HostIdx) (rxNextBefore, hostBefore)
+    checkEq "drv11: repost fail increments RxErrors" badDmaSt.RxErrors 1
+    // Retry with working DMA succeeds cleanly.
+    checkEq "drv11: retry RX after repost fail succeeds" (drvUnwrap "drv11 retry rx" (Rtw89.reapRxFrame st)) (Some testFrame)
+
+    // Clean teardown & shutdown.
+    Rtw89.shutdown st
+    check "drv11: rings uninitialized after shutdown" (not st.Ach0.Initialized && not st.Ch12.Initialized && not st.Rxq.Initialized && not st.Rpq.Initialized) "ring still initialized"
+    checkEq "drv11: hardware ACH0 DESA cleared" dev.Ach0Ring.Desa 0UL
+    checkEq "drv11: hardware RXQ Num cleared" (int dev.RxqRing.Num) 0
+    checkEq "drv11: HIMR00 cleared" dev.Himr00 0u
+    checkEq "drv11: MAC PoweredOff after shutdown" dev.Mac.State PoweredOff
+
+    // Full re-init after shutdown works end-to-end.
+    drvUnwrap "drv11 reopen powerOn" (Rtw89.powerOn st) |> ignore
+    drvInitRings st
+    drvUnwrap "drv11 reopen fwdl" (Rtw89.downloadFirmware st hdr payload 128)
+    let postShutEcho = drvUnwrap "drv11 reopen echo" (Rtw89.sendH2cAndWait st Rtw89.RTW89_H2C_CAT_MAC Rtw89.RTW89_MAC_CLASS_CFG Rtw89.RTW89_MAC_FUNC_ECHO [| 0x5Auy; 0xA5uy |] 16)
+    checkEq "drv11: post-shutdown echo payload" postShutEcho.Payload [| 0x5Auy; 0xA5uy |]
+    dev.LoopbackEnabled <- true
+    drvUnwrap "drv11 reopen tx" (Rtw89.submitTxFrame st testFrame) |> ignore
+    checkEq "drv11: post-shutdown data loopback" (drvUnwrap "drv11 reopen rx" (Rtw89.reapRxFrame st)) (Some testFrame)
+
 [<EntryPoint>]
 let main _ =
     testPciProbe ()
@@ -694,6 +1015,9 @@ let main _ =
     testTxRxDmaAndIrq ()
     testBadFirmwareFaults ()
     testFaultAndResetRecovery ()
+    testDriverFwdlInterop ()
+    testDriverH2cC2hInterop ()
+    testDriverRingsScanAndTeardown ()
 
     printfn ""
     printfn "Summary: %d passed, %d failed" passed failed
