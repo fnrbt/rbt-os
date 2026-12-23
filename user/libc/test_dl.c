@@ -22,6 +22,8 @@
 
 #define T_PT_LOAD          1U
 #define T_PT_DYNAMIC       2U
+#define T_PT_PHDR          6U
+#define T_PT_TLS           7U
 
 #define T_PF_X             1U
 #define T_PF_W             2U
@@ -42,6 +44,10 @@
 #define T_DT_FINI          13LL
 #define T_DT_PLTREL        20LL
 #define T_DT_JMPREL        23LL
+#define T_DT_INIT_ARRAY    25LL
+#define T_DT_FINI_ARRAY    26LL
+#define T_DT_INIT_ARRAYSZ  27LL
+#define T_DT_FINI_ARRAYSZ  28LL
 #define T_DT_GNU_HASH      0x6ffffef5LL
 
 #define T_SHN_UNDEF        0U
@@ -57,6 +63,8 @@
 #define T_R_X86_64_GLOB_DAT  6U
 #define T_R_X86_64_JUMP_SLOT 7U
 #define T_R_X86_64_RELATIVE  8U
+#define T_R_X86_64_DTPMOD64  16U
+#define T_R_X86_64_DTPOFF64  17U
 #define T_R_X86_64_PC32      2U
 
 static uint32_t t_sysv_hash(const char *s) {
@@ -213,7 +221,12 @@ typedef struct mock_env {
     int fini_count;
     uint64_t last_init_va;
     uint64_t last_fini_va;
+    uint64_t init_seq[64];
+    size_t init_seq_len;
+    uint64_t fini_seq[64];
+    size_t fini_seq_len;
     bool init_saw_sealed;
+    bool skip_builtin;
 } mock_env_t;
 
 static void mock_env_init(mock_env_t *e) {
@@ -415,6 +428,9 @@ static void mock_invoke_init(void *ctx, uint64_t va) {
     mock_env_t *e = (mock_env_t *)ctx;
     e->init_count++;
     e->last_init_va = va;
+    if (e->init_seq_len < 64U) {
+        e->init_seq[e->init_seq_len++] = va;
+    }
     /* Verify code region containing init VA is ALREADY sealed! */
     bool found_sealed = false;
     for (size_t i = 0; i < e->code_count; i++) {
@@ -429,6 +445,19 @@ static void mock_invoke_fini(void *ctx, uint64_t va) {
     mock_env_t *e = (mock_env_t *)ctx;
     e->fini_count++;
     e->last_fini_va = va;
+    if (e->fini_seq_len < 64U) {
+        e->fini_seq[e->fini_seq_len++] = va;
+    }
+}
+
+static bool mock_is_builtin_soname(void *ctx, const char *soname) {
+    mock_env_t *e = (mock_env_t *)ctx;
+    if (!e->skip_builtin || soname == NULL) {
+        return false;
+    }
+    return strcmp(soname, "libc.musl-x86_64.so.1") == 0 ||
+           strcmp(soname, "libstdc++.so.6") == 0 ||
+           strcmp(soname, "libgcc_s.so.1") == 0;
 }
 
 static rbt_dl_ops_t make_ops(mock_env_t *e) {
@@ -451,6 +480,7 @@ static rbt_dl_ops_t make_ops(mock_env_t *e) {
     }
     ops.invoke_init = mock_invoke_init;
     ops.invoke_fini = mock_invoke_fini;
+    ops.is_builtin_soname = mock_is_builtin_soname;
     return ops;
 }
 
@@ -974,10 +1004,390 @@ static void test_security_negatives(void) {
     printf("[PASS] all 15 negative security & bounds tests rejected cleanly\n");
 }
 
+typedef struct phdr_capture {
+    int count;
+    char name[128];
+    uint64_t addr;
+    uint16_t phnum;
+    uint64_t tls_modid;
+    uint64_t tls_data;
+} phdr_capture_t;
+
+static int capture_phdr_cb(const rbt_dl_phdr_info_t *info, size_t size, void *data) {
+    assert(size == sizeof(rbt_dl_phdr_info_t));
+    phdr_capture_t *c = (phdr_capture_t *)data;
+    c->count++;
+    if (info->dlpi_name != NULL) {
+        snprintf(c->name, sizeof(c->name), "%s", info->dlpi_name);
+    }
+    c->addr = info->dlpi_addr;
+    c->phnum = info->dlpi_phnum;
+    c->tls_modid = info->dlpi_tls_modid;
+    c->tls_data = (uint64_t)(uintptr_t)info->dlpi_tls_data;
+    return 0;
+}
+
+/* Synthetic 4-segment ELF64 (R / R E / R / RW) + PT_TLS + DT_INIT_ARRAY/DT_FINI_ARRAY
+ * + built-in DT_NEEDED SONAMEs + DTPMOD64/DTPOFF64 relocations.
+ */
+static void test_four_seg_tls_init_fini_phdr(void) {
+    static uint8_t img[5U * 4096U];
+    memset(img, 0, sizeof(img));
+
+    const uint64_t ro1_off = 0x0000U, ro1_va = 0x0000U;
+    const uint64_t rx_off  = 0x1000U, rx_va  = 0x1000U;
+    const uint64_t ro2_off = 0x2000U, ro2_va = 0x2000U;
+    const uint64_t rw_off  = 0x3000U, rw_va  = 0x3000U;
+
+    const uint64_t str_va  = ro1_va + 0x0400U;
+    const uint64_t sym_va  = ro1_va + 0x0500U;
+    const uint64_t hash_va = ro1_va + 0x0700U;
+    const uint64_t rela_va = ro1_va + 0x0800U;
+
+    const uint64_t fn_init   = rx_va + 0x0010U;
+    const uint64_t fn_init_a = rx_va + 0x0020U;
+    const uint64_t fn_init_b = rx_va + 0x0030U;
+    const uint64_t fn_fini_a = rx_va + 0x0040U;
+    const uint64_t fn_fini_b = rx_va + 0x0050U;
+    const uint64_t fn_fini   = rx_va + 0x0060U;
+    const uint64_t fn_export = rx_va + 0x0080U;
+
+    const uint64_t dyn_va     = rw_va + 0x0000U;
+    const uint64_t initarr_va = rw_va + 0x0200U;
+    const uint64_t finiarr_va = rw_va + 0x0220U;
+    const uint64_t slot_dmod  = rw_va + 0x0300U;
+    const uint64_t slot_doff  = rw_va + 0x0308U;
+    const uint64_t slot_host  = rw_va + 0x0310U;
+    const uint64_t tdata_va   = rw_va + 0x0400U;
+
+    img[rx_off + 0x0010U] = 0xc3U;
+    img[rx_off + 0x0020U] = 0xc3U;
+    img[rx_off + 0x0030U] = 0xc3U;
+    img[rx_off + 0x0040U] = 0xc3U;
+    img[rx_off + 0x0050U] = 0xc3U;
+    img[rx_off + 0x0060U] = 0xc3U;
+    img[rx_off + 0x0080U] = 0xc3U;
+
+    /* Pure RO2 marker bytes */
+    put32(img + ro2_off, 0x524f3221U);
+
+    /* .tdata initial bytes (4 bytes) */
+    put32(img + rw_off + 0x0400U, 0x11223344U);
+
+    /* .dynstr */
+    uint32_t sp = 1U;
+    const char *s_need1 = "libc.musl-x86_64.so.1";
+    const char *s_need2 = "libstdc++.so.6";
+    const char *s_need3 = "libgcc_s.so.1";
+    const char *s_exp   = "four_seg_entry";
+    const char *s_h1    = "malloc";
+    const char *s_h2    = "_Znwm";
+    uint32_t o_need1 = sp; memcpy(img + str_va + sp, s_need1, strlen(s_need1) + 1U); sp += (uint32_t)strlen(s_need1) + 1U;
+    uint32_t o_need2 = sp; memcpy(img + str_va + sp, s_need2, strlen(s_need2) + 1U); sp += (uint32_t)strlen(s_need2) + 1U;
+    uint32_t o_need3 = sp; memcpy(img + str_va + sp, s_need3, strlen(s_need3) + 1U); sp += (uint32_t)strlen(s_need3) + 1U;
+    uint32_t o_exp   = sp; memcpy(img + str_va + sp, s_exp,   strlen(s_exp)   + 1U); sp += (uint32_t)strlen(s_exp)   + 1U;
+    uint32_t o_h1    = sp; memcpy(img + str_va + sp, s_h1,    strlen(s_h1)    + 1U); sp += (uint32_t)strlen(s_h1)    + 1U;
+    uint32_t o_h2    = sp; memcpy(img + str_va + sp, s_h2,    strlen(s_h2)    + 1U); sp += (uint32_t)strlen(s_h2)    + 1U;
+
+    /* .dynsym */
+    emit_sym(img + sym_va + 24U * 1U, o_exp, T_STB_GLOBAL, T_STT_FUNC, T_SHN_TEXT, fn_export, 8U);
+    emit_sym(img + sym_va + 24U * 2U, o_h1,  T_STB_GLOBAL, T_STT_FUNC, T_SHN_UNDEF, 0U, 0U);
+    emit_sym(img + sym_va + 24U * 3U, o_h2,  T_STB_GLOBAL, T_STT_FUNC, T_SHN_UNDEF, 0U, 0U);
+
+    /* SysV hash */
+    put32(img + hash_va + 0U, 1U);
+    put32(img + hash_va + 4U, 4U);
+    put32(img + hash_va + 8U, 1U);
+
+    /* .rela.dyn */
+    size_t rn = 0U;
+    emit_rela(img + rela_va + rn * 24U, initarr_va,      0U, T_R_X86_64_RELATIVE, (int64_t)fn_init_a); rn++;
+    emit_rela(img + rela_va + rn * 24U, initarr_va + 8U, 0U, T_R_X86_64_RELATIVE, (int64_t)fn_init_b); rn++;
+    emit_rela(img + rela_va + rn * 24U, finiarr_va,      0U, T_R_X86_64_RELATIVE, (int64_t)fn_fini_a); rn++;
+    emit_rela(img + rela_va + rn * 24U, finiarr_va + 8U, 0U, T_R_X86_64_RELATIVE, (int64_t)fn_fini_b); rn++;
+    emit_rela(img + rela_va + rn * 24U, slot_dmod,       0U, T_R_X86_64_DTPMOD64, 0); rn++;
+    emit_rela(img + rela_va + rn * 24U, slot_doff,       0U, T_R_X86_64_DTPOFF64, 8); rn++;
+    emit_rela(img + rela_va + rn * 24U, slot_host,       2U, T_R_X86_64_GLOB_DAT, 0); rn++;
+    emit_rela(img + rela_va + rn * 24U, slot_host + 8U,  3U, T_R_X86_64_JUMP_SLOT, 0); rn++;
+
+    /* PT_DYNAMIC */
+    uint8_t *d = img + rw_off;
+    size_t dn = 0U;
+    emit_dyn(d + dn * 16U, T_DT_NEEDED, o_need1); dn++;
+    emit_dyn(d + dn * 16U, T_DT_NEEDED, o_need2); dn++;
+    emit_dyn(d + dn * 16U, T_DT_NEEDED, o_need3); dn++;
+    emit_dyn(d + dn * 16U, T_DT_STRTAB, str_va); dn++;
+    emit_dyn(d + dn * 16U, T_DT_STRSZ, sp); dn++;
+    emit_dyn(d + dn * 16U, T_DT_SYMTAB, sym_va); dn++;
+    emit_dyn(d + dn * 16U, T_DT_SYMENT, 24U); dn++;
+    emit_dyn(d + dn * 16U, T_DT_HASH, hash_va); dn++;
+    emit_dyn(d + dn * 16U, T_DT_RELA, rela_va); dn++;
+    emit_dyn(d + dn * 16U, T_DT_RELASZ, rn * 24U); dn++;
+    emit_dyn(d + dn * 16U, T_DT_RELAENT, 24U); dn++;
+    emit_dyn(d + dn * 16U, T_DT_INIT, fn_init); dn++;
+    emit_dyn(d + dn * 16U, T_DT_FINI, fn_fini); dn++;
+    emit_dyn(d + dn * 16U, T_DT_INIT_ARRAY, initarr_va); dn++;
+    emit_dyn(d + dn * 16U, T_DT_INIT_ARRAYSZ, 16U); dn++;
+    emit_dyn(d + dn * 16U, T_DT_FINI_ARRAY, finiarr_va); dn++;
+    emit_dyn(d + dn * 16U, T_DT_FINI_ARRAYSZ, 16U); dn++;
+    emit_dyn(d + dn * 16U, T_DT_NULL, 0U); dn++;
+
+    /* ELF header + 7 phdrs (PHDR, 4 PT_LOAD, TLS, DYNAMIC) */
+    emit_ehdr(img, T_ET_DYN, T_EM_X86_64, 64U, 7U);
+    emit_phdr(img + 64U + 56U * 0U, T_PT_PHDR,    T_PF_R,          64U,     64U,     7U * 56U, 7U * 56U, 8U);
+    emit_phdr(img + 64U + 56U * 1U, T_PT_LOAD,    T_PF_R,          ro1_off, ro1_va,  0x0f00U,  0x0f00U,  0x1000U);
+    emit_phdr(img + 64U + 56U * 2U, T_PT_LOAD,    T_PF_R | T_PF_X, rx_off,  rx_va,   0x0100U,  0x0100U,  0x1000U);
+    emit_phdr(img + 64U + 56U * 3U, T_PT_LOAD,    T_PF_R,          ro2_off, ro2_va,  0x0100U,  0x0100U,  0x1000U);
+    emit_phdr(img + 64U + 56U * 4U, T_PT_LOAD,    T_PF_R | T_PF_W, rw_off,  rw_va,   0x0500U,  0x0800U,  0x1000U);
+    emit_phdr(img + 64U + 56U * 5U, T_PT_TLS,     T_PF_R,          rw_off + 0x0400U, tdata_va, 4U, 16U, 16U);
+    emit_phdr(img + 64U + 56U * 6U, T_PT_DYNAMIC, T_PF_R | T_PF_W, rw_off,  dyn_va,  dn * 16U, dn * 16U, 8U);
+
+    const rbt_dl_host_sym_t host_syms[] = {
+        { "malloc", 0x70001000ULL },
+        { "_Znwm",  0x70002000ULL },
+    };
+
+    mock_env_t env;
+    mock_env_init(&env);
+    env.skip_builtin = true;
+    mock_env_add_lib(&env, "lib4seg.so", img, sizeof(img));
+    rbt_dl_ops_t ops = make_ops(&env);
+
+    rbt_dl_ctx_t ctx;
+    assert(rbt_dl_init(&ctx, &ops, host_syms, 2U) == RBT_DL_OK);
+
+    rbt_dl_handle_t h = rbt_dl_open(&ctx, "lib4seg.so");
+    assert(h != NULL);
+    assert(rbt_dl_error(&ctx) == NULL);
+
+    /* 3 DualCodeWx regions (RO1, RX, RO2) must all be sealed; only 1 RW region allocated. */
+    assert(env.code_count == 3U);
+    assert(env.seal_count == 3);
+    assert(env.data_count == 1U);
+    assert(env.init_saw_sealed == true);
+
+    /* Verify exact init order: DT_INIT -> INIT_ARRAY[0] -> INIT_ARRAY[1]. */
+    uint64_t rx_base = env.code[1].rx_va;
+    assert(env.init_seq_len == 3U);
+    assert(env.init_seq[0] == rx_base + 0x0010U);
+    assert(env.init_seq[1] == rx_base + 0x0020U);
+    assert(env.init_seq[2] == rx_base + 0x0030U);
+
+    /* Verify DTPMOD64, DTPOFF64, and built-in host symbol relocations. */
+    const uint8_t *rw = env.data[0].buf;
+    assert(get64(rw + 0x0300U) == 2ULL);
+    assert(get64(rw + 0x0308U) == 8ULL);
+    assert(get64(rw + 0x0310U) == 0x70001000ULL);
+    assert(get64(rw + 0x0318U) == 0x70002000ULL);
+
+    /* Verify rbt_dl_iterate_phdr reports valid module + TLS info. */
+    phdr_capture_t cap;
+    memset(&cap, 0, sizeof(cap));
+    assert(rbt_dl_iterate_phdr(&ctx, capture_phdr_cb, &cap) == 0);
+    assert(cap.count == 1);
+    assert(strcmp(cap.name, "lib4seg.so") == 0);
+    assert(cap.phnum == 7U);
+    assert(cap.tls_modid == 2ULL);
+    assert(cap.tls_data == env.data[0].va + 0x0400U);
+
+    /* Close and verify reverse fini order: FINI_ARRAY[1] -> FINI_ARRAY[0] -> DT_FINI. */
+    assert(rbt_dl_close(&ctx, h) == RBT_DL_OK);
+    assert(env.fini_seq_len == 3U);
+    assert(env.fini_seq[0] == rx_base + 0x0050U);
+    assert(env.fini_seq[1] == rx_base + 0x0040U);
+    assert(env.fini_seq[2] == rx_base + 0x0060U);
+    assert(env.free_data_count == 1);
+    assert(env.free_code_count == 0);
+
+    mock_env_destroy(&env);
+    printf("[PASS] 4-seg (R/R E/R/RW), PT_TLS, DTPMOD64/DTPOFF64, INIT/FINI_ARRAY order, phdr, built-in SONAMEs\n");
+}
+
+/* Host-mock integration test loading REAL NuGet linux-musl-x64 .so binaries. */
+static uint8_t *slurp_file(const char *path, size_t *out_sz) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return NULL;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) {
+        fclose(f);
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    assert(buf != NULL);
+    size_t got = fread(buf, 1U, (size_t)sz, f);
+    fclose(f);
+    assert(got == (size_t)sz);
+    *out_sz = (size_t)sz;
+    return buf;
+}
+
+static uint64_t elf_vaddr_to_off(const uint8_t *img, size_t sz, uint64_t va) {
+    uint64_t phoff = get64(img + 32U);
+    uint16_t phent = (uint16_t)(img[54] | ((uint16_t)img[55] << 8U));
+    uint16_t phnum = (uint16_t)(img[56] | ((uint16_t)img[57] << 8U));
+    for (uint16_t i = 0U; i < phnum; i++) {
+        const uint8_t *ph = img + phoff + (size_t)i * phent;
+        uint32_t pt = (uint32_t)(ph[0] | (ph[1] << 8U) | (ph[2] << 16U) | (ph[3] << 24U));
+        if (pt != T_PT_LOAD) {
+            continue;
+        }
+        uint64_t p_off = get64(ph + 8U);
+        uint64_t p_va = get64(ph + 16U);
+        uint64_t p_fsz = get64(ph + 32U);
+        if (va >= p_va && va - p_va < p_fsz && p_off + (va - p_va) < sz) {
+            return p_off + (va - p_va);
+        }
+    }
+    return UINT64_MAX;
+}
+
+static rbt_dl_host_sym_t *build_stub_host_syms(const uint8_t *img, size_t sz,
+                                               size_t *out_count) {
+    uint64_t phoff = get64(img + 32U);
+    uint16_t phent = (uint16_t)(img[54] | ((uint16_t)img[55] << 8U));
+    uint16_t phnum = (uint16_t)(img[56] | ((uint16_t)img[57] << 8U));
+    uint64_t dyn_off = 0U, dyn_sz = 0U;
+    for (uint16_t i = 0U; i < phnum; i++) {
+        const uint8_t *ph = img + phoff + (size_t)i * phent;
+        uint32_t pt = (uint32_t)(ph[0] | (ph[1] << 8U) | (ph[2] << 16U) | (ph[3] << 24U));
+        if (pt == T_PT_DYNAMIC) {
+            dyn_off = get64(ph + 8U);
+            dyn_sz = get64(ph + 32U);
+            break;
+        }
+    }
+    uint64_t sym_va = 0U, str_va = 0U, str_sz = 0U, gnu_va = 0U;
+    for (uint64_t off = 0U; off + 16U <= dyn_sz; off += 16U) {
+        int64_t tag = (int64_t)get64(img + dyn_off + off);
+        uint64_t val = get64(img + dyn_off + off + 8U);
+        if (tag == T_DT_NULL) break;
+        if (tag == T_DT_SYMTAB) sym_va = val;
+        if (tag == T_DT_STRTAB) str_va = val;
+        if (tag == T_DT_STRSZ) str_sz = val;
+        if (tag == T_DT_GNU_HASH) gnu_va = val;
+    }
+    uint64_t sym_off = elf_vaddr_to_off(img, sz, sym_va);
+    uint64_t str_off = elf_vaddr_to_off(img, sz, str_va);
+    uint64_t end_va = str_va;
+    if (gnu_va > sym_va && gnu_va < end_va) end_va = gnu_va;
+    size_t max_syms = (size_t)((end_va - sym_va) / 24U);
+    rbt_dl_host_sym_t *tbl = (rbt_dl_host_sym_t *)calloc(max_syms + 1U, sizeof(*tbl));
+    assert(tbl != NULL);
+    size_t n = 0U;
+    for (size_t i = 1U; i < max_syms; i++) {
+        const uint8_t *s = img + sym_off + i * 24U;
+        uint32_t st_name = (uint32_t)(s[0] | (s[1] << 8U) | (s[2] << 16U) | (s[3] << 24U));
+        uint16_t st_shndx = (uint16_t)(s[6] | ((uint16_t)s[7] << 8U));
+        if (st_shndx == 0U && st_name < str_sz) {
+            tbl[n].name = (const char *)(img + str_off + st_name);
+            tbl[n].addr = 0x71000000ULL + (uint64_t)n * 16ULL;
+            n++;
+        }
+    }
+    *out_count = n;
+    return tbl;
+}
+
+static void test_real_nuget_shared_objects(void) {
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] == '\0') {
+        printf("[SKIP] real .so integration test (HOME unset)\n");
+        return;
+    }
+    const struct {
+        const char *soname;
+        const char *rel_path;
+        const char *expect_sym;
+    } targets[] = {
+        { "libSystem.Native.so",
+          ".nuget/packages/microsoft.netcore.app.runtime.linux-musl-x64/10.0.16/runtimes/linux-musl-x64/native/libSystem.Native.so",
+          "SystemNative_GetTimestamp" },
+        { "libHarfBuzzSharp.so",
+          ".nuget/packages/harfbuzzsharp.nativeassets.linux/8.3.1.1/runtimes/linux-musl-x64/native/libHarfBuzzSharp.so",
+          "hb_blob_create" },
+        { "libSkiaSharp.so",
+          ".nuget/packages/skiasharp.nativeassets.linux.nodependencies/2.88.9/runtimes/linux-musl-x64/native/libSkiaSharp.so",
+          "sk_surface_new_raster_direct" },
+        { "libclrjit.so",
+          ".nuget/packages/microsoft.netcore.app.runtime.linux-musl-x64/10.0.16/runtimes/linux-musl-x64/native/libclrjit.so",
+          NULL },
+        { "libcoreclr.so",
+          ".nuget/packages/microsoft.netcore.app.runtime.linux-musl-x64/10.0.16/runtimes/linux-musl-x64/native/libcoreclr.so",
+          "coreclr_initialize" },
+    };
+
+    int loaded = 0;
+    for (size_t i = 0U; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", home, targets[i].rel_path);
+        size_t sz = 0U;
+        uint8_t *img = slurp_file(path, &sz);
+        if (img == NULL) {
+            printf("[SKIP] %s (not found at %s)\n", targets[i].soname, path);
+            continue;
+        }
+        size_t stub_n = 0U;
+        rbt_dl_host_sym_t *stubs = build_stub_host_syms(img, sz, &stub_n);
+
+        mock_env_t env;
+        mock_env_init(&env);
+        env.skip_builtin = true;
+        mock_env_add_lib(&env, targets[i].soname, img, sz);
+        rbt_dl_ops_t ops = make_ops(&env);
+        /* Do not jump into real machine code inside calloc'd mock buffers. */
+        ops.invoke_init = NULL;
+        ops.invoke_fini = NULL;
+
+        rbt_dl_ctx_t ctx;
+        assert(rbt_dl_init(&ctx, &ops, stubs, stub_n) == RBT_DL_OK);
+        rbt_dl_handle_t h = rbt_dl_open(&ctx, targets[i].soname);
+        if (h == NULL) {
+            fprintf(stderr, "FAIL loading real %s: %s\n",
+                    targets[i].soname, rbt_dl_error(&ctx));
+            abort();
+        }
+        assert(rbt_dl_error(&ctx) == NULL);
+
+        if (targets[i].expect_sym != NULL) {
+            void *sym = rbt_dl_sym(&ctx, h, targets[i].expect_sym);
+            assert(sym != NULL);
+        }
+        if (strcmp(targets[i].soname, "libcoreclr.so") == 0) {
+            assert(rbt_dl_sym(&ctx, h, "coreclr_execute_assembly") != NULL);
+            assert(rbt_dl_sym(&ctx, h, "coreclr_shutdown") != NULL);
+        }
+
+        phdr_capture_t cap;
+        memset(&cap, 0, sizeof(cap));
+        assert(rbt_dl_iterate_phdr(&ctx, capture_phdr_cb, &cap) == 0);
+        assert(cap.count == 1 && cap.tls_modid == 2ULL);
+
+        printf("[PASS] real %s (%zu bytes, %zu dual sealed, %zu rw, %zu stub syms, sym=%s)\n",
+               targets[i].soname, sz, env.code_count, env.data_count, stub_n,
+               targets[i].expect_sym != NULL ? targets[i].expect_sym : "(ok)");
+
+        assert(rbt_dl_close(&ctx, h) == RBT_DL_OK);
+        assert(env.free_code_count == 0);
+        mock_env_destroy(&env);
+        free(stubs);
+        free(img);
+        loaded++;
+    }
+    if (loaded > 0) {
+        printf("[PASS] loaded and relocated %d real linux-musl-x64 .so libraries\n", loaded);
+    }
+}
+
 int main(void) {
     test_split_load_relocs_and_sym_modes();
     test_cycles();
     test_security_negatives();
+    test_four_seg_tls_init_fini_phdr();
+    test_real_nuget_shared_objects();
     printf("ALL rbt_dl TESTS PASSED\n");
     return 0;
 }

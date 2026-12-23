@@ -14,6 +14,8 @@
 
 #define DL_PT_LOAD           1U
 #define DL_PT_DYNAMIC        2U
+#define DL_PT_PHDR           6U
+#define DL_PT_TLS            7U
 
 #define DL_PF_X              1U
 #define DL_PF_W              2U
@@ -34,6 +36,10 @@
 #define DL_DT_FINI           13LL
 #define DL_DT_PLTREL         20LL
 #define DL_DT_JMPREL         23LL
+#define DL_DT_INIT_ARRAY     25LL
+#define DL_DT_FINI_ARRAY     26LL
+#define DL_DT_INIT_ARRAYSZ   27LL
+#define DL_DT_FINI_ARRAYSZ   28LL
 #define DL_DT_GNU_HASH       0x6ffffef5LL
 
 #define DL_SHN_UNDEF         0U
@@ -49,6 +55,8 @@
 #define DL_R_X86_64_GLOB_DAT  6U
 #define DL_R_X86_64_JUMP_SLOT 7U
 #define DL_R_X86_64_RELATIVE  8U
+#define DL_R_X86_64_DTPMOD64  16U
+#define DL_R_X86_64_DTPOFF64  17U
 
 #define DL_EHDR_SIZE         64U
 #define DL_PHDR_SIZE         56U
@@ -348,6 +356,10 @@ static int dl_read_code_seg(const rbt_dl_ctx_t *ctx, const rbt_dl_seg_t *seg,
     return RBT_DL_OK;
 }
 
+static bool dl_seg_uses_dual(const rbt_dl_seg_t *seg) {
+    return seg->is_code || seg->is_ro;
+}
+
 static int dl_zero_seg_range(const rbt_dl_ctx_t *ctx, const rbt_dl_seg_t *seg,
                              uint64_t seg_off, uint64_t len) {
     uint8_t zeros[DL_IO_CHUNK];
@@ -357,7 +369,7 @@ static int dl_zero_seg_range(const rbt_dl_ctx_t *ctx, const rbt_dl_seg_t *seg,
         uint64_t rem = len - done;
         size_t chunk = (rem > (uint64_t)sizeof(zeros)) ? sizeof(zeros) : (size_t)rem;
         int rc = RBT_DL_OK;
-        if (seg->is_code) {
+        if (dl_seg_uses_dual(seg)) {
             if (seg->sealed) {
                 return RBT_DL_ERR_ACCES;
             }
@@ -437,7 +449,7 @@ static int dl_read_vaddr(const rbt_dl_ctx_t *ctx, const rbt_dl_mod_t *mod,
     if (seg == NULL) {
         return RBT_DL_ERR_FORMAT;
     }
-    if (seg->is_code) {
+    if (dl_seg_uses_dual(seg)) {
         return dl_read_code_seg(ctx, seg, seg_off, dst, len);
     }
     return dl_read_data_seg(ctx, seg, seg_off, dst, len);
@@ -506,9 +518,12 @@ static bool dl_sym_to_runtime_va(const rbt_dl_mod_t *mod, const dl_sym_t *sym,
     return dl_vaddr_to_mapped(mod, sym->st_value, 0U, out_va);
 }
 
-/* Lookup a defined symbol strictly inside `mod` only. */
-static bool dl_lookup_in_mod(const rbt_dl_ctx_t *ctx, const rbt_dl_mod_t *mod,
-                             const char *name, uint64_t *out_va) {
+/* Lookup a defined symbol strictly inside `mod` only, returning both the
+ * mapped runtime VA and raw Elf64_Sym entry if requested.
+ */
+static bool dl_lookup_in_mod_ex(const rbt_dl_ctx_t *ctx, const rbt_dl_mod_t *mod,
+                                const char *name, uint64_t *out_va,
+                                dl_sym_t *out_sym) {
     if (!mod->has_symtab || !mod->has_strtab || !mod->has_strsz || mod->sym_count == 0U) {
         return false;
     }
@@ -537,7 +552,10 @@ static bool dl_lookup_in_mod(const rbt_dl_ctx_t *ctx, const rbt_dl_mod_t *mod,
                         if (sym.st_shndx != DL_SHN_UNDEF &&
                             dl_read_dyn_str(ctx, mod, sym.st_name, sbuf, sizeof(sbuf)) == 0 &&
                             dl_streq(sbuf, name)) {
-                            return dl_sym_to_runtime_va(mod, &sym, out_va);
+                            if (out_sym != NULL) {
+                                *out_sym = sym;
+                            }
+                            return (out_va == NULL) || dl_sym_to_runtime_va(mod, &sym, out_va);
                         }
                         uint64_t chain_va = mod->hash_vaddr + 8ULL +
                                             ((uint64_t)nbucket + (uint64_t)idx) * 4ULL;
@@ -599,7 +617,10 @@ static bool dl_lookup_in_mod(const rbt_dl_ctx_t *ctx, const rbt_dl_mod_t *mod,
                                 if (sym.st_shndx != DL_SHN_UNDEF &&
                                     dl_read_dyn_str(ctx, mod, sym.st_name, sbuf, sizeof(sbuf)) == 0 &&
                                     dl_streq(sbuf, name)) {
-                                    return dl_sym_to_runtime_va(mod, &sym, out_va);
+                                    if (out_sym != NULL) {
+                                        *out_sym = sym;
+                                    }
+                                    return (out_va == NULL) || dl_sym_to_runtime_va(mod, &sym, out_va);
                                 }
                             }
                             if ((cval & 1U) != 0U) {
@@ -626,15 +647,20 @@ static bool dl_lookup_in_mod(const rbt_dl_ctx_t *ctx, const rbt_dl_mod_t *mod,
         }
         if (dl_read_dyn_str(ctx, mod, sym.st_name, sbuf, sizeof(sbuf)) == 0 &&
             dl_streq(sbuf, name)) {
-            return dl_sym_to_runtime_va(mod, &sym, out_va);
+            if (out_sym != NULL) {
+                *out_sym = sym;
+            }
+            return (out_va == NULL) || dl_sym_to_runtime_va(mod, &sym, out_va);
         }
     }
     return false;
 }
 
-static bool dl_lookup_in_deps(const rbt_dl_ctx_t *ctx, int32_t mod_idx,
-                              const char *name, uint32_t *visited_mask,
-                              bool include_self, uint64_t *out_va) {
+static bool dl_lookup_in_deps_ex(const rbt_dl_ctx_t *ctx, int32_t mod_idx,
+                                 const char *name, uint32_t *visited_mask,
+                                 bool include_self, uint64_t *out_va,
+                                 const rbt_dl_mod_t **out_mod,
+                                 dl_sym_t *out_sym) {
     if (mod_idx < 0 || (uint32_t)mod_idx >= RBT_DL_MAX_MODS) {
         return false;
     }
@@ -648,15 +674,26 @@ static bool dl_lookup_in_deps(const rbt_dl_ctx_t *ctx, int32_t mod_idx,
     if (mod->state != RBT_DL_MOD_LOADED) {
         return false;
     }
-    if (include_self && dl_lookup_in_mod(ctx, mod, name, out_va)) {
+    if (include_self && dl_lookup_in_mod_ex(ctx, mod, name, out_va, out_sym)) {
+        if (out_mod != NULL) {
+            *out_mod = mod;
+        }
         return true;
     }
     for (uint32_t i = 0U; i < mod->dep_count; i++) {
-        if (dl_lookup_in_deps(ctx, mod->deps[i], name, visited_mask, true, out_va)) {
+        if (dl_lookup_in_deps_ex(ctx, mod->deps[i], name, visited_mask, true,
+                                 out_va, out_mod, out_sym)) {
             return true;
         }
     }
     return false;
+}
+
+static bool dl_lookup_in_deps(const rbt_dl_ctx_t *ctx, int32_t mod_idx,
+                              const char *name, uint32_t *visited_mask,
+                              bool include_self, uint64_t *out_va) {
+    return dl_lookup_in_deps_ex(ctx, mod_idx, name, visited_mask, include_self,
+                                out_va, NULL, NULL);
 }
 
 static bool dl_lookup_host_sym(const rbt_dl_ctx_t *ctx, const char *name,
@@ -701,8 +738,8 @@ static void dl_release_mod_resources(rbt_dl_ctx_t *ctx, rbt_dl_mod_t *mod,
         if (!seg->allocated) {
             continue;
         }
-        if (seg->is_code) {
-            /* Strictly NEVER free sealed CodeRx regions; only rollback unsealed DualCodeWx. */
+        if (dl_seg_uses_dual(seg)) {
+            /* Strictly NEVER free sealed CodeRx/RO regions; only rollback unsealed DualCodeWx. */
             if (!seg->sealed && ctx->ops.free_dual_code != NULL) {
                 (void)ctx->ops.free_dual_code(ctx->ops.ctx, seg->region_id);
             }
@@ -775,6 +812,91 @@ static int dl_apply_rela_table(rbt_dl_ctx_t *ctx, rbt_dl_mod_t *mod,
                 dl_set_err(ctx, "R_X86_64_RELATIVE addend out of segment bounds");
                 return RBT_DL_ERR_RELOC;
             }
+        } else if (rtype == DL_R_X86_64_DTPMOD64) {
+            if (sym_idx == 0U) {
+                if (!mod->has_tls) {
+                    dl_set_err(ctx, "R_X86_64_DTPMOD64 without PT_TLS segment");
+                    return RBT_DL_ERR_RELOC;
+                }
+                value = mod->tls_modid;
+            } else {
+                dl_sym_t sym;
+                if (dl_read_sym_entry(ctx, mod, sym_idx, &sym) != 0) {
+                    dl_set_err(ctx, "DTPMOD64 symbol index out of bounds");
+                    return RBT_DL_ERR_RELOC;
+                }
+                if (sym.st_shndx != DL_SHN_UNDEF) {
+                    if (!mod->has_tls) {
+                        dl_set_err(ctx, "R_X86_64_DTPMOD64 without PT_TLS segment");
+                        return RBT_DL_ERR_RELOC;
+                    }
+                    value = mod->tls_modid;
+                } else {
+                    char sname[RBT_DL_NAME_MAX];
+                    sname[0] = '\0';
+                    if (dl_read_dyn_str(ctx, mod, sym.st_name, sname, sizeof(sname)) != 0) {
+                        dl_set_err(ctx, "DTPMOD64 symbol name out of bounds");
+                        return RBT_DL_ERR_RELOC;
+                    }
+                    uint32_t visited = 1U << (uint32_t)mod_idx;
+                    const rbt_dl_mod_t *def_mod = NULL;
+                    bool found = false;
+                    for (uint32_t d = 0U; d < mod->dep_count; d++) {
+                        if (dl_lookup_in_deps_ex(ctx, mod->deps[d], sname, &visited,
+                                                 true, NULL, &def_mod, NULL)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found && def_mod != NULL && def_mod->has_tls) {
+                        value = def_mod->tls_modid;
+                    } else if (DL_ELF64_ST_BIND(sym.st_info) == DL_STB_WEAK) {
+                        value = 0U;
+                    } else {
+                        dl_set_err2(ctx, "unresolved TLS symbol: ", sname);
+                        return RBT_DL_ERR_RELOC;
+                    }
+                }
+            }
+        } else if (rtype == DL_R_X86_64_DTPOFF64) {
+            if (sym_idx == 0U) {
+                value = (uint64_t)rela.r_addend;
+            } else {
+                dl_sym_t sym;
+                if (dl_read_sym_entry(ctx, mod, sym_idx, &sym) != 0) {
+                    dl_set_err(ctx, "DTPOFF64 symbol index out of bounds");
+                    return RBT_DL_ERR_RELOC;
+                }
+                if (sym.st_shndx != DL_SHN_UNDEF) {
+                    value = sym.st_value + (uint64_t)rela.r_addend;
+                } else {
+                    char sname[RBT_DL_NAME_MAX];
+                    sname[0] = '\0';
+                    if (dl_read_dyn_str(ctx, mod, sym.st_name, sname, sizeof(sname)) != 0) {
+                        dl_set_err(ctx, "DTPOFF64 symbol name out of bounds");
+                        return RBT_DL_ERR_RELOC;
+                    }
+                    uint32_t visited = 1U << (uint32_t)mod_idx;
+                    dl_sym_t def_sym;
+                    dl_memset(&def_sym, 0U, sizeof(def_sym));
+                    bool found = false;
+                    for (uint32_t d = 0U; d < mod->dep_count; d++) {
+                        if (dl_lookup_in_deps_ex(ctx, mod->deps[d], sname, &visited,
+                                                 true, NULL, NULL, &def_sym)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) {
+                        value = def_sym.st_value + (uint64_t)rela.r_addend;
+                    } else if (DL_ELF64_ST_BIND(sym.st_info) == DL_STB_WEAK) {
+                        value = 0U;
+                    } else {
+                        dl_set_err2(ctx, "unresolved TLS symbol: ", sname);
+                        return RBT_DL_ERR_RELOC;
+                    }
+                }
+            }
         } else if (rtype == DL_R_X86_64_GLOB_DAT ||
                    rtype == DL_R_X86_64_JUMP_SLOT ||
                    rtype == DL_R_X86_64_64) {
@@ -833,7 +955,7 @@ static int dl_apply_rela_table(rbt_dl_ctx_t *ctx, rbt_dl_mod_t *mod,
         uint8_t out_raw[8];
         dl_put_u64(out_raw, value);
         int rc = RBT_DL_OK;
-        if (tseg->is_code) {
+        if (dl_seg_uses_dual(tseg)) {
             rc = ctx->ops.write_dual_code(ctx->ops.ctx, tseg->region_id,
                                           target_off, out_raw, sizeof(out_raw));
         } else {
@@ -920,6 +1042,13 @@ static bool dl_compute_sym_count(const rbt_dl_ctx_t *ctx, rbt_dl_mod_t *mod) {
             avail = gap;
         }
     }
+    if (mod->has_gnu_hash && mod->gnu_hash_vaddr > mod->symtab_vaddr &&
+        mod->gnu_hash_vaddr <= seg->p_vaddr + seg->p_memsz) {
+        uint64_t gap = mod->gnu_hash_vaddr - mod->symtab_vaddr;
+        if (gap < avail) {
+            avail = gap;
+        }
+    }
     uint64_t count = avail / DL_SYM_SIZE;
     if (count > (uint64_t)RBT_DL_MAX_SYMS_SCAN) {
         count = (uint64_t)RBT_DL_MAX_SYMS_SCAN;
@@ -943,7 +1072,7 @@ static int dl_load_segment(rbt_dl_ctx_t *ctx, uint64_t file_handle,
     }
     seg->page_count = page_count;
 
-    if (seg->is_code) {
+    if (dl_seg_uses_dual(seg)) {
         uint64_t rid = 0U;
         uint64_t rx_va = 0U;
         int rc = ctx->ops.alloc_dual_code(ctx->ops.ctx, page_count, &rid, &rx_va);
@@ -983,7 +1112,7 @@ static int dl_load_segment(rbt_dl_ctx_t *ctx, uint64_t file_handle,
         if (rc != 0) {
             return rc;
         }
-        if (seg->is_code) {
+        if (dl_seg_uses_dual(seg)) {
             rc = ctx->ops.write_dual_code(ctx->ops.ctx, seg->region_id,
                                           page_off + done, buf, chunk);
         } else {
@@ -1030,6 +1159,8 @@ int rbt_dl_init(rbt_dl_ctx_t *ctx,
     ctx->ops = *ops;
     ctx->host_syms = host_syms;
     ctx->host_sym_count = host_sym_count;
+    /* Reserve module ID 1 for the host executable when PT_TLS is present. */
+    ctx->next_tls_modid = 2U;
     return RBT_DL_OK;
 }
 
@@ -1162,8 +1293,12 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
 
     /* Validate all program headers before allocating any memory. */
     bool has_dyn = false;
+    bool has_pt_phdr = false;
     uint64_t dyn_off = 0U;
     uint64_t dyn_filesz = 0U;
+    uint64_t pt_phdr_vaddr = 0U;
+    mod->phnum = ehdr.e_phnum;
+    mod->phentsize = ehdr.e_phentsize;
 
     for (uint16_t i = 0U; i < ehdr.e_phnum; i++) {
         uint8_t phdr_raw[DL_PHDR_SIZE];
@@ -1231,8 +1366,15 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
             seg->p_flags     = ph.p_flags;
             seg->is_code     = (ph.p_flags & DL_PF_X) != 0U;
             seg->is_writable = (ph.p_flags & DL_PF_W) != 0U;
+            seg->is_ro       = (!seg->is_code && !seg->is_writable);
             seg->sealed      = false;
             seg->allocated   = false;
+
+            if (!has_pt_phdr && ph.p_offset <= ehdr.e_phoff &&
+                ehdr.e_phoff - ph.p_offset <= ph.p_filesz &&
+                ph_bytes <= ph.p_filesz - (ehdr.e_phoff - ph.p_offset)) {
+                mod->phdr_vaddr = ph.p_vaddr + (ehdr.e_phoff - ph.p_offset);
+            }
 
             for (uint32_t j = 0U; j < mod->seg_count; j++) {
                 if (dl_segs_overlap_pages(&mod->segs[j], seg)) {
@@ -1241,6 +1383,41 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
                 }
             }
             mod->seg_count++;
+        } else if (ph.p_type == DL_PT_PHDR) {
+            has_pt_phdr = true;
+            pt_phdr_vaddr = ph.p_vaddr;
+        } else if (ph.p_type == DL_PT_TLS) {
+            if (mod->has_tls) {
+                dl_set_err(ctx, "multiple PT_TLS segments rejected");
+                goto fail;
+            }
+            if (ph.p_filesz > ph.p_memsz) {
+                dl_set_err(ctx, "invalid PT_TLS: p_filesz > p_memsz");
+                goto fail;
+            }
+            uint64_t tls_mem_end = 0U;
+            if (!dl_add_u64(ph.p_vaddr, ph.p_memsz, &tls_mem_end)) {
+                dl_set_err(ctx, "PT_TLS vaddr + memsz integer overflow");
+                goto fail;
+            }
+            if (ph.p_filesz > 0U) {
+                uint64_t tls_file_end = 0U;
+                if (!dl_add_u64(ph.p_offset, ph.p_filesz, &tls_file_end) ||
+                    tls_file_end > file_size) {
+                    dl_set_err(ctx, "PT_TLS file range out of bounds");
+                    goto fail;
+                }
+            }
+            mod->has_tls    = true;
+            mod->tls_vaddr  = ph.p_vaddr;
+            mod->tls_filesz = ph.p_filesz;
+            mod->tls_memsz  = ph.p_memsz;
+            mod->tls_align  = (ph.p_align > 0U) ? ph.p_align : 1U;
+            mod->tls_modid  = (ctx->next_tls_modid > 0U) ? ctx->next_tls_modid++ : 2U;
+            if (ctx->next_tls_modid == 0U) {
+                dl_set_err(ctx, "TLS module ID overflow");
+                goto fail;
+            }
         } else if (ph.p_type == DL_PT_DYNAMIC) {
             if (has_dyn) {
                 dl_set_err(ctx, "multiple PT_DYNAMIC segments rejected");
@@ -1268,12 +1445,25 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
         goto fail;
     }
 
+    if (has_pt_phdr) {
+        mod->phdr_vaddr = pt_phdr_vaddr;
+    }
+
     /* Map and populate all validated PT_LOAD segments. */
     for (uint32_t i = 0U; i < mod->seg_count; i++) {
         if (dl_load_segment(ctx, file_handle, &mod->segs[i]) != 0) {
             dl_set_err(ctx, "failed to allocate or load segment");
             goto fail;
         }
+    }
+    {
+        uint32_t low = 0U;
+        for (uint32_t i = 1U; i < mod->seg_count; i++) {
+            if (mod->segs[i].vaddr_start < mod->segs[low].vaddr_start) {
+                low = i;
+            }
+        }
+        mod->load_bias = mod->segs[low].mapped_va - mod->segs[low].vaddr_start;
     }
 
     /* Parse PT_DYNAMIC entries. */
@@ -1286,6 +1476,8 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
 
     bool has_relasz = false;
     bool has_pltrelsz = false;
+    bool has_init_arraysz = false;
+    bool has_fini_arraysz = false;
     uint64_t init_vaddr = 0U;
     uint64_t fini_vaddr = 0U;
 
@@ -1371,6 +1563,22 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
         case DL_DT_FINI:
             fini_vaddr = dyn.d_val;
             break;
+        case DL_DT_INIT_ARRAY:
+            mod->init_array_vaddr = dyn.d_val;
+            mod->has_init_array = true;
+            break;
+        case DL_DT_INIT_ARRAYSZ:
+            mod->init_arraysz = dyn.d_val;
+            has_init_arraysz = true;
+            break;
+        case DL_DT_FINI_ARRAY:
+            mod->fini_array_vaddr = dyn.d_val;
+            mod->has_fini_array = true;
+            break;
+        case DL_DT_FINI_ARRAYSZ:
+            mod->fini_arraysz = dyn.d_val;
+            has_fini_arraysz = true;
+            break;
         default:
             break;
         }
@@ -1401,6 +1609,33 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
     }
     if (mod->has_jmprel && !has_pltrelsz) {
         dl_set_err(ctx, "missing DT_PLTRELSZ for DT_JMPREL");
+        goto fail;
+    }
+    if (mod->has_init_array) {
+        if (!has_init_arraysz || (mod->init_arraysz % 8ULL) != 0ULL) {
+            dl_set_err(ctx, "invalid DT_INIT_ARRAY size");
+            goto fail;
+        }
+        if (mod->init_arraysz > 0ULL &&
+            dl_find_seg_const(mod, mod->init_array_vaddr, mod->init_arraysz, NULL) == NULL) {
+            dl_set_err(ctx, "DT_INIT_ARRAY out of loaded segment bounds");
+            goto fail;
+        }
+    }
+    if (mod->has_fini_array) {
+        if (!has_fini_arraysz || (mod->fini_arraysz % 8ULL) != 0ULL) {
+            dl_set_err(ctx, "invalid DT_FINI_ARRAY size");
+            goto fail;
+        }
+        if (mod->fini_arraysz > 0ULL &&
+            dl_find_seg_const(mod, mod->fini_array_vaddr, mod->fini_arraysz, NULL) == NULL) {
+            dl_set_err(ctx, "DT_FINI_ARRAY out of loaded segment bounds");
+            goto fail;
+        }
+    }
+    if (mod->has_tls && mod->tls_filesz > 0ULL &&
+        dl_find_seg_const(mod, mod->tls_vaddr, mod->tls_filesz, NULL) == NULL) {
+        dl_set_err(ctx, "PT_TLS initialized data out of loaded segment bounds");
         goto fail;
     }
 
@@ -1439,6 +1674,10 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
 
     ctx->load_depth++;
     for (uint32_t i = 0U; i < needed_count; i++) {
+        if (ctx->ops.is_builtin_soname != NULL &&
+            ctx->ops.is_builtin_soname(ctx->ops.ctx, needed_names[i])) {
+            continue;
+        }
         rbt_dl_handle_t dep = rbt_dl_open(ctx, needed_names[i]);
         if (dep == NULL) {
             ctx->load_depth--;
@@ -1460,10 +1699,10 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
         }
     }
 
-    /* Seal every DualCodeWx segment to immutable CodeRx (one-way transition). */
+    /* Seal every DualCodeWx / pure RO segment to immutable CodeRx (one-way transition). */
     for (uint32_t i = 0U; i < mod->seg_count; i++) {
         rbt_dl_seg_t *seg = &mod->segs[i];
-        if (seg->is_code) {
+        if (dl_seg_uses_dual(seg)) {
             if (ctx->ops.seal_code_rx(ctx->ops.ctx, seg->region_id) != 0) {
                 dl_set_err(ctx, "seal_code_rx failed");
                 goto fail;
@@ -1474,9 +1713,36 @@ rbt_dl_handle_t rbt_dl_open(rbt_dl_ctx_t *ctx, const char *soname) {
 
     mod->state = RBT_DL_MOD_LOADED;
     mod->refcount = 1U;
+    ctx->mods_added++;
 
     if (mod->init_va != 0U && ctx->ops.invoke_init != NULL) {
         ctx->ops.invoke_init(ctx->ops.ctx, mod->init_va);
+    }
+    if (mod->has_init_array && mod->init_arraysz > 0ULL && ctx->ops.invoke_init != NULL) {
+        uint64_t count = mod->init_arraysz / 8ULL;
+        for (uint64_t i = 0U; i < count; i++) {
+            uint8_t raw[8];
+            if (dl_read_vaddr(ctx, mod, mod->init_array_vaddr + i * 8ULL, raw, sizeof(raw)) != 0) {
+                break;
+            }
+            uint64_t fn_va = dl_get_u64(raw);
+            if (fn_va == 0ULL || fn_va == UINT64_MAX) {
+                continue;
+            }
+            bool in_code = false;
+            for (uint32_t s = 0U; s < mod->seg_count; s++) {
+                const rbt_dl_seg_t *seg = &mod->segs[s];
+                if (seg->is_code && seg->allocated &&
+                    fn_va >= seg->mapped_va &&
+                    fn_va < seg->mapped_va + seg->page_count * (uint64_t)RBT_DL_PAGE_SIZE) {
+                    in_code = true;
+                    break;
+                }
+            }
+            if (in_code) {
+                ctx->ops.invoke_init(ctx->ops.ctx, fn_va);
+            }
+        }
     }
     return mod;
 
@@ -1532,9 +1798,104 @@ int rbt_dl_close(rbt_dl_ctx_t *ctx, rbt_dl_handle_t handle) {
     }
 
     mod->state = RBT_DL_MOD_CLOSING;
+    if (mod->has_fini_array && mod->fini_arraysz > 0ULL && ctx->ops.invoke_fini != NULL) {
+        uint64_t count = mod->fini_arraysz / 8ULL;
+        for (uint64_t i = count; i > 0U; i--) {
+            uint8_t raw[8];
+            if (dl_read_vaddr(ctx, mod, mod->fini_array_vaddr + (i - 1U) * 8ULL,
+                              raw, sizeof(raw)) != 0) {
+                break;
+            }
+            uint64_t fn_va = dl_get_u64(raw);
+            if (fn_va == 0ULL || fn_va == UINT64_MAX) {
+                continue;
+            }
+            bool in_code = false;
+            for (uint32_t s = 0U; s < mod->seg_count; s++) {
+                const rbt_dl_seg_t *seg = &mod->segs[s];
+                if (seg->is_code && seg->allocated &&
+                    fn_va >= seg->mapped_va &&
+                    fn_va < seg->mapped_va + seg->page_count * (uint64_t)RBT_DL_PAGE_SIZE) {
+                    in_code = true;
+                    break;
+                }
+            }
+            if (in_code) {
+                ctx->ops.invoke_fini(ctx->ops.ctx, fn_va);
+            }
+        }
+    }
     if (mod->fini_va != 0U && ctx->ops.invoke_fini != NULL) {
         ctx->ops.invoke_fini(ctx->ops.ctx, mod->fini_va);
     }
+    ctx->mods_removed++;
     dl_release_mod_resources(ctx, mod, true);
     return RBT_DL_OK;
+}
+
+int rbt_dl_iterate_phdr(const rbt_dl_ctx_t *ctx,
+                        rbt_dl_phdr_cb_t callback,
+                        void *data) {
+    if (ctx == NULL || callback == NULL) {
+        return 0;
+    }
+    for (uint32_t i = 0U; i < RBT_DL_MAX_MODS; i++) {
+        const rbt_dl_mod_t *mod = &ctx->mods[i];
+        if (mod->state != RBT_DL_MOD_LOADED) {
+            continue;
+        }
+        rbt_dl_phdr_info_t info;
+        dl_memset(&info, 0U, sizeof(info));
+        info.dlpi_addr = mod->load_bias;
+        info.dlpi_name = mod->name;
+        info.dlpi_phnum = mod->phnum;
+        info.dlpi_adds = ctx->mods_added;
+        info.dlpi_subs = ctx->mods_removed;
+        if (mod->phdr_vaddr != 0ULL && mod->phnum > 0U && mod->phentsize > 0U) {
+            uint64_t phdr_mapped = 0ULL;
+            uint64_t ph_bytes = (uint64_t)mod->phnum * (uint64_t)mod->phentsize;
+            if (dl_vaddr_to_mapped(mod, mod->phdr_vaddr, ph_bytes, &phdr_mapped)) {
+                info.dlpi_phdr = (const void *)(uintptr_t)phdr_mapped;
+            }
+        }
+        if (mod->has_tls) {
+            info.dlpi_tls_modid = mod->tls_modid;
+            if (mod->tls_filesz > 0ULL) {
+                uint64_t tls_mapped = 0ULL;
+                if (dl_vaddr_to_mapped(mod, mod->tls_vaddr, mod->tls_filesz, &tls_mapped)) {
+                    info.dlpi_tls_data = (void *)(uintptr_t)tls_mapped;
+                }
+            }
+        }
+        int rc = callback(&info, sizeof(info), data);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
+const rbt_dl_mod_t *rbt_dl_find_tls_mod(const rbt_dl_ctx_t *ctx,
+                                        uint64_t modid) {
+    if (ctx == NULL || modid == 0ULL) {
+        return NULL;
+    }
+    for (uint32_t i = 0U; i < RBT_DL_MAX_MODS; i++) {
+        const rbt_dl_mod_t *mod = &ctx->mods[i];
+        if (mod->state == RBT_DL_MOD_LOADED && mod->has_tls && mod->tls_modid == modid) {
+            return mod;
+        }
+    }
+    return NULL;
+}
+
+int rbt_dl_read_mod_vaddr(const rbt_dl_ctx_t *ctx,
+                          const rbt_dl_mod_t *mod,
+                          uint64_t vaddr,
+                          void *dst,
+                          size_t len) {
+    if (ctx == NULL || mod == NULL || (len > 0U && dst == NULL)) {
+        return RBT_DL_ERR_INVAL;
+    }
+    return dl_read_vaddr(ctx, mod, vaddr, dst, len);
 }
