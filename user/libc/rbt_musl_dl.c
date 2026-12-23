@@ -17,12 +17,39 @@
 #define MDL_ET_DYN       3U
 #define MDL_EM_X86_64    62U
 #define MDL_PT_LOAD      1U
+#define MDL_PT_PHDR      6U
 #define MDL_PF_X         1U
 #define MDL_PF_W         2U
 #define MDL_EHDR_SIZE    64U
 #define MDL_PHDR_SIZE    56U
 
-/* Sentinel handle returned for dlopen(NULL, ...) / matched by RTLD_DEFAULT. */
+#define MDL_TLS_MAX_THREADS  8U
+#define MDL_TLS_BLOCK_BYTES  1024U
+#define MDL_TLS_ALIGN_MAX    64U
+
+typedef struct mdl_pending_slot {
+    rbt_so_slot_plan_t plan;
+    uint32_t           dual_next;
+    uint32_t           rw_next;
+    bool               active;
+    bool               any_sealed;
+} mdl_pending_slot_t;
+
+typedef struct mdl_tls_entry {
+    uint64_t modid;
+    uint8_t *ptr;
+    size_t   size;
+    bool     from_pal;
+    uint8_t  slab[MDL_TLS_BLOCK_BYTES + MDL_TLS_ALIGN_MAX];
+} mdl_tls_entry_t;
+
+typedef struct mdl_tls_thread {
+    uint64_t        thread_key;
+    bool            active;
+    mdl_tls_entry_t entries[RBT_DL_MAX_MODS];
+} mdl_tls_thread_t;
+
+/* Sentinel handle returned for dlopen(NULL, ...) / built-in SONAMEs / RTLD_DEFAULT. */
 static uint8_t g_musl_dl_self_handle;
 
 /* Process-global dynamic loader state (single-process ring-3 user process). */
@@ -38,9 +65,14 @@ static char                 g_dl_err[RBT_DL_ERR_MAX];
 
 /* Contiguous RX+RW slot reservation state (ring-3 rbt-os only). */
 static uint8_t              g_so_slot_used[RBT_SO_SLOT_COUNT];
-static uint64_t             g_pending_rx_hint;
-static uint64_t             g_pending_rw_hint;
-static int                  g_pending_slot = -1;
+static mdl_pending_slot_t   g_slot_stack[RBT_DL_MAX_DEPTH];
+static uint32_t             g_slot_depth;
+
+/* Per-thread dynamic TLS table (BSS-backed; zero heap for blocks <= 1024 B). */
+static mdl_tls_thread_t     g_tls_threads[MDL_TLS_MAX_THREADS];
+#ifdef RBT_PAL_HOST_MOCK
+static uint64_t             g_mock_tls_tid = 1ULL;
+#endif
 
 /* Default weak host symbol provider (overridden by host ELFs such as python3-dyn.elf). */
 __attribute__((weak, noinline)) const rbt_dl_host_sym_t *rbt_musl_get_host_syms(size_t *out_count) {
@@ -158,17 +190,208 @@ static bool mdl_has_prefix(const char *s, const char *prefix) {
     return true;
 }
 
-/* --- Contiguous RX+RW slot reservation for real -fPIC -shared .so images --- */
+/* --- Built-in host runtime SONAMEs --- */
 
-static void mdl_clear_pending_slot(void) {
-    g_pending_rx_hint = 0ULL;
-    g_pending_rw_hint = 0ULL;
-    g_pending_slot = -1;
+bool rbt_musl_is_builtin_soname(const char *soname) {
+    if (soname == NULL || soname[0] == '\0') {
+        return false;
+    }
+    return mdl_streq(soname, "libc.musl-x86_64.so.1") ||
+           mdl_streq(soname, "libc.so.6") ||
+           mdl_streq(soname, "libm.so.6") ||
+           mdl_streq(soname, "libpthread.so.0") ||
+           mdl_streq(soname, "libdl.so.2") ||
+           mdl_streq(soname, "librt.so.1") ||
+           mdl_streq(soname, "libstdc++.so.6") ||
+           mdl_streq(soname, "libgcc_s.so.1");
+}
+
+/* --- Contiguous RO+RX+RW slot reservation for 2..8 PT_LOAD .so images --- */
+
+static mdl_pending_slot_t *mdl_cur_slot(void) {
+    if (g_slot_depth == 0U) {
+        return NULL;
+    }
+    mdl_pending_slot_t *ps = &g_slot_stack[g_slot_depth - 1U];
+    return ps->active ? ps : NULL;
+}
+
+static void mdl_pop_slot(bool release_if_unsealed) {
+    if (g_slot_depth == 0U) {
+        return;
+    }
+    g_slot_depth--;
+    mdl_pending_slot_t *ps = &g_slot_stack[g_slot_depth];
+    if (ps->active && release_if_unsealed && !ps->any_sealed &&
+        ps->plan.slot >= 0 && (uint32_t)ps->plan.slot < RBT_SO_SLOT_COUNT) {
+        g_so_slot_used[ps->plan.slot] = 0U;
+    }
+    mdl_zero(ps, sizeof(*ps));
+}
+
+static void mdl_clear_all_pending_slots(bool release_unsealed) {
+    while (g_slot_depth > 0U) {
+        mdl_pop_slot(release_unsealed);
+    }
+}
+
+typedef struct mdl_raw_seg {
+    uint64_t vstart;
+    uint64_t vend;
+    bool     is_rw;
+} mdl_raw_seg_t;
+
+static int mdl_build_slot_plan_from_segs(const mdl_raw_seg_t *segs,
+                                         uint32_t load_count,
+                                         uint32_t slot_index,
+                                         rbt_so_slot_plan_t *out_plan) {
+    if (segs == NULL || out_plan == NULL || slot_index >= RBT_SO_SLOT_COUNT) {
+        return RBT_DL_ERR_INVAL;
+    }
+    if (load_count < 2U || load_count > RBT_DL_MAX_SEGS) {
+        return RBT_DL_ERR_FORMAT;
+    }
+
+    for (uint32_t i = 0U; i < load_count; i++) {
+        for (uint32_t j = i + 1U; j < load_count; j++) {
+            if (segs[i].vstart < segs[j].vend && segs[j].vstart < segs[i].vend) {
+                return RBT_DL_ERR_FORMAT;
+            }
+        }
+    }
+
+    bool has_ro_rx = false;
+    bool has_rw = false;
+    uint64_t ro_rx_min = UINT64_MAX;
+    uint64_t ro_rx_max = 0ULL;
+    uint64_t rw_min = UINT64_MAX;
+    uint64_t rw_max = 0ULL;
+
+    for (uint32_t i = 0U; i < load_count; i++) {
+        if (segs[i].is_rw) {
+            has_rw = true;
+            if (segs[i].vstart < rw_min) {
+                rw_min = segs[i].vstart;
+            }
+            if (segs[i].vend > rw_max) {
+                rw_max = segs[i].vend;
+            }
+        } else {
+            has_ro_rx = true;
+            if (segs[i].vstart < ro_rx_min) {
+                ro_rx_min = segs[i].vstart;
+            }
+            if (segs[i].vend > ro_rx_max) {
+                ro_rx_max = segs[i].vend;
+            }
+        }
+    }
+
+    if (!has_ro_rx || !has_rw || ro_rx_max > rw_min ||
+        rw_min <= ro_rx_min || rw_max <= rw_min) {
+        return RBT_DL_ERR_FORMAT;
+    }
+
+    uint64_t span_ro_rx = rw_min - ro_rx_min;
+    uint64_t span_rw = rw_max - rw_min;
+    uint64_t rw_limit = (uint64_t)RBT_SO_SLOT_RW_PAGES * (uint64_t)RBT_DL_PAGE_SIZE;
+    if (span_ro_rx > RBT_SO_SLOT_RX_BYTES || span_rw > rw_limit) {
+        return RBT_DL_ERR_NOMEM;
+    }
+
+    uint64_t slot_base = RBT_SO_ARENA_BASE + (uint64_t)slot_index * RBT_SO_SLOT_STRIDE;
+    uint64_t boundary = slot_base + RBT_SO_SLOT_RX_BYTES;
+    if (rw_min > boundary) {
+        return RBT_DL_ERR_FORMAT;
+    }
+    uint64_t load_bias = boundary - rw_min;
+
+    mdl_zero(out_plan, sizeof(*out_plan));
+    out_plan->slot = (int)slot_index;
+    out_plan->load_bias = load_bias;
+    out_plan->ro_rx_min = ro_rx_min;
+    out_plan->ro_rx_max = ro_rx_max;
+    out_plan->rw_min = rw_min;
+    out_plan->rw_max = rw_max;
+
+    for (uint32_t i = 0U; i < load_count; i++) {
+        if (segs[i].vstart > UINT64_MAX - load_bias) {
+            return RBT_DL_ERR_FORMAT;
+        }
+        uint64_t hint = load_bias + segs[i].vstart;
+        if (segs[i].is_rw) {
+            if (hint < boundary || segs[i].vend - segs[i].vstart > (slot_base + RBT_SO_SLOT_STRIDE) - hint) {
+                return RBT_DL_ERR_NOMEM;
+            }
+            out_plan->rw_hints[out_plan->rw_count++] = hint;
+        } else {
+            if (hint < slot_base || segs[i].vend - segs[i].vstart > boundary - hint) {
+                return RBT_DL_ERR_NOMEM;
+            }
+            out_plan->dual_hints[out_plan->dual_count++] = hint;
+        }
+    }
+    return RBT_DL_OK;
+}
+
+int rbt_musl_compute_so_slot_plan(const void *elf_bytes, size_t elf_size,
+                                  uint32_t slot_index,
+                                  rbt_so_slot_plan_t *out_plan) {
+    if (elf_bytes == NULL || elf_size < MDL_EHDR_SIZE || out_plan == NULL) {
+        return RBT_DL_ERR_INVAL;
+    }
+    const uint8_t *eh = (const uint8_t *)elf_bytes;
+    if (eh[0] != 0x7fU || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F' ||
+        eh[MDL_EI_CLASS] != MDL_ELFCLASS64 || eh[MDL_EI_DATA] != MDL_ELFDATA2LSB) {
+        return RBT_DL_ERR_FORMAT;
+    }
+    if (mdl_u16(eh + 16U) != MDL_ET_DYN || mdl_u16(eh + 18U) != MDL_EM_X86_64) {
+        return RBT_DL_ERR_FORMAT;
+    }
+    uint64_t phoff = mdl_u64(eh + 32U);
+    uint16_t phentsize = mdl_u16(eh + 54U);
+    uint16_t phnum = mdl_u16(eh + 56U);
+    if (phentsize != MDL_PHDR_SIZE || phnum == 0U || phnum > RBT_DL_MAX_PHDRS) {
+        return RBT_DL_ERR_FORMAT;
+    }
+    if (phoff > (uint64_t)elf_size || (uint64_t)phnum * MDL_PHDR_SIZE > (uint64_t)elf_size - phoff) {
+        return RBT_DL_ERR_FORMAT;
+    }
+
+    mdl_raw_seg_t segs[RBT_DL_MAX_SEGS];
+    uint32_t load_count = 0U;
+    for (uint16_t i = 0U; i < phnum; i++) {
+        const uint8_t *ph = eh + phoff + (size_t)i * MDL_PHDR_SIZE;
+        if (mdl_u32(ph + 0U) != MDL_PT_LOAD) {
+            continue;
+        }
+        uint32_t flags = mdl_u32(ph + 4U);
+        uint64_t vaddr = mdl_u64(ph + 16U);
+        uint64_t memsz = mdl_u64(ph + 40U);
+        if (memsz == 0ULL) {
+            continue;
+        }
+        if ((flags & (MDL_PF_W | MDL_PF_X)) == (MDL_PF_W | MDL_PF_X)) {
+            return RBT_DL_ERR_ACCES;
+        }
+        if (load_count >= RBT_DL_MAX_SEGS) {
+            return RBT_DL_ERR_FORMAT;
+        }
+        uint64_t vstart = vaddr & ~((uint64_t)RBT_DL_PAGE_SIZE - 1ULL);
+        uint64_t vend = 0ULL;
+        if (vaddr > UINT64_MAX - memsz || !mdl_align_up_page(vaddr + memsz, &vend)) {
+            return RBT_DL_ERR_FORMAT;
+        }
+        segs[load_count].vstart = vstart;
+        segs[load_count].vend = vend;
+        segs[load_count].is_rw = (flags & MDL_PF_W) != 0U;
+        load_count++;
+    }
+    return mdl_build_slot_plan_from_segs(segs, load_count, slot_index, out_plan);
 }
 
 static void mdl_try_reserve_so_slot(uint64_t file_size, uint64_t handle) {
-    mdl_clear_pending_slot();
-    if (!g_dl_use_so_arena || file_size < MDL_EHDR_SIZE) {
+    if (!g_dl_use_so_arena || file_size < MDL_EHDR_SIZE || g_slot_depth >= RBT_DL_MAX_DEPTH) {
         return;
     }
 
@@ -193,12 +416,8 @@ static void mdl_try_reserve_so_slot(uint64_t file_size, uint64_t handle) {
         return;
     }
 
+    mdl_raw_seg_t segs[RBT_DL_MAX_SEGS];
     uint32_t load_count = 0U;
-    bool has_rx = false;
-    bool has_rw = false;
-    uint64_t rx_start = 0ULL;
-    uint64_t rw_start = 0ULL;
-    uint64_t rw_end = 0ULL;
 
     for (uint16_t i = 0U; i < phnum; i++) {
         uint8_t ph[MDL_PHDR_SIZE];
@@ -219,55 +438,43 @@ static void mdl_try_reserve_so_slot(uint64_t file_size, uint64_t handle) {
         if ((flags & (MDL_PF_W | MDL_PF_X)) == (MDL_PF_W | MDL_PF_X)) {
             return;
         }
+        if (load_count >= RBT_DL_MAX_SEGS) {
+            return;
+        }
         uint64_t vstart = vaddr & ~((uint64_t)RBT_DL_PAGE_SIZE - 1ULL);
         uint64_t vend = 0ULL;
         if (vaddr > UINT64_MAX - memsz || !mdl_align_up_page(vaddr + memsz, &vend)) {
             return;
         }
+        segs[load_count].vstart = vstart;
+        segs[load_count].vend = vend;
+        segs[load_count].is_rw = (flags & MDL_PF_W) != 0U;
         load_count++;
-        if ((flags & MDL_PF_X) != 0U) {
-            if (has_rx) {
-                return;
-            }
-            has_rx = true;
-            rx_start = vstart;
-        } else if ((flags & MDL_PF_W) != 0U) {
-            if (has_rw) {
-                return;
-            }
-            has_rw = true;
-            rw_start = vstart;
-            rw_end = vend;
-        } else {
-            return;
-        }
-    }
-
-    if (load_count != 2U || !has_rx || !has_rw || rx_start >= rw_start) {
-        return;
-    }
-    uint64_t span_rx = rw_start - rx_start;
-    uint64_t rw_pages = (rw_end - rw_start) / (uint64_t)RBT_DL_PAGE_SIZE;
-    if (span_rx == 0ULL || span_rx > RBT_SO_SLOT_RX_BYTES ||
-        rw_pages == 0ULL || rw_pages > RBT_SO_SLOT_RW_PAGES) {
-        return;
     }
 
     for (uint32_t s = 0U; s < RBT_SO_SLOT_COUNT; s++) {
-        if (!g_so_slot_used[s]) {
-            uint64_t boundary = RBT_SO_ARENA_BASE +
-                                (uint64_t)s * RBT_SO_SLOT_STRIDE +
-                                RBT_SO_SLOT_RX_BYTES;
+        if (g_so_slot_used[s]) {
+            continue;
+        }
+        rbt_so_slot_plan_t plan;
+        if (mdl_build_slot_plan_from_segs(segs, load_count, s, &plan) == RBT_DL_OK) {
+            mdl_pending_slot_t *ps = &g_slot_stack[g_slot_depth++];
+            mdl_zero(ps, sizeof(*ps));
+            ps->plan = plan;
+            ps->active = true;
             g_so_slot_used[s] = 1U;
-            g_pending_slot = (int)s;
-            g_pending_rx_hint = boundary - span_rx;
-            g_pending_rw_hint = boundary;
             return;
         }
+        return;
     }
 }
 
 /* --- Wrapped rbt_dl_ops_t callbacks --- */
+
+static bool mdl_op_is_builtin_soname(void *ctx, const char *soname) {
+    (void)ctx;
+    return rbt_musl_is_builtin_soname(soname);
+}
 
 static int mdl_op_open_lib(void *ctx, const char *soname,
                            uint64_t *out_size, uint64_t *out_handle) {
@@ -305,19 +512,15 @@ static int mdl_op_alloc_dual_code(void *ctx, uint64_t page_count,
                                   uint64_t *out_region_id, uint64_t *out_rx_va) {
     (void)ctx;
 #ifndef RBT_PAL_HOST_MOCK
-    if (g_pending_rx_hint != 0ULL && g_dl_use_so_arena) {
+    mdl_pending_slot_t *ps = mdl_cur_slot();
+    if (ps != NULL && ps->dual_next < ps->plan.dual_count && g_dl_use_so_arena) {
+        uint64_t hint = ps->plan.dual_hints[ps->dual_next++];
         uint64_t rx_va = 0ULL;
-        int64_t rid = rbt_pal_alloc_dual_code(g_pending_rx_hint,
-                                              (size_t)page_count, &rx_va);
-        g_pending_rx_hint = 0ULL;
-        if (rid >= 0 && rx_va != 0ULL) {
+        int64_t rid = rbt_pal_alloc_dual_code(hint, (size_t)page_count, &rx_va);
+        if (rid >= 0 && rx_va == hint) {
             *out_region_id = (uint64_t)rid;
             *out_rx_va = rx_va;
             return RBT_DL_OK;
-        }
-        if (g_pending_slot >= 0) {
-            g_so_slot_used[g_pending_slot] = 0U;
-            mdl_clear_pending_slot();
         }
         return RBT_DL_ERR_NOMEM;
     }
@@ -335,7 +538,10 @@ static int mdl_op_seal_code_rx(void *ctx, uint64_t region_id) {
     (void)ctx;
     int rc = g_base_ops.seal_code_rx(g_base_ops.ctx, region_id);
     if (rc == 0) {
-        mdl_clear_pending_slot();
+        mdl_pending_slot_t *ps = mdl_cur_slot();
+        if (ps != NULL) {
+            ps->any_sealed = true;
+        }
     }
     return rc;
 }
@@ -343,18 +549,13 @@ static int mdl_op_seal_code_rx(void *ctx, uint64_t region_id) {
 static int mdl_op_alloc_data(void *ctx, uint64_t page_count, uint64_t *out_va) {
     (void)ctx;
 #ifndef RBT_PAL_HOST_MOCK
-    if (g_pending_rw_hint != 0ULL && g_dl_use_so_arena) {
-        void *ptr = rbt_pal_alloc_pages(g_pending_rw_hint,
-                                        (size_t)page_count,
-                                        RBT_PROT_READWRITE);
-        g_pending_rw_hint = 0ULL;
-        if (ptr != NULL) {
+    mdl_pending_slot_t *ps = mdl_cur_slot();
+    if (ps != NULL && ps->rw_next < ps->plan.rw_count && g_dl_use_so_arena) {
+        uint64_t hint = ps->plan.rw_hints[ps->rw_next++];
+        void *ptr = rbt_pal_alloc_pages(hint, (size_t)page_count, RBT_PROT_READWRITE);
+        if (ptr != NULL && (uint64_t)(uintptr_t)ptr == hint) {
             *out_va = (uint64_t)(uintptr_t)ptr;
             return RBT_DL_OK;
-        }
-        if (g_pending_slot >= 0) {
-            g_so_slot_used[g_pending_slot] = 0U;
-            mdl_clear_pending_slot();
         }
         return RBT_DL_ERR_NOMEM;
     }
@@ -366,6 +567,22 @@ static int mdl_op_free_data(void *ctx, uint64_t va, uint64_t page_count) {
     (void)ctx;
     return g_base_ops.free_data(g_base_ops.ctx, va, page_count);
 }
+
+#ifndef RBT_PAL_HOST_MOCK
+static void mdl_op_invoke_init(void *ctx, uint64_t va) {
+    (void)ctx;
+    if (va != 0ULL) {
+        ((void (*)(void))(uintptr_t)va)();
+    }
+}
+
+static void mdl_op_invoke_fini(void *ctx, uint64_t va) {
+    (void)ctx;
+    if (va != 0ULL) {
+        ((void (*)(void))(uintptr_t)va)();
+    }
+}
+#endif
 
 /* --- Public bind/reset API --- */
 
@@ -389,14 +606,22 @@ int rbt_musl_dl_bind(rbt_posix_ctx_t *posix,
     g_dl_use_so_arena = (mem == NULL);
 
     mdl_zero(&g_wrap_ops, sizeof(g_wrap_ops));
-    g_wrap_ops.open_lib        = mdl_op_open_lib;
-    g_wrap_ops.read_lib        = mdl_op_read_lib;
-    g_wrap_ops.close_lib       = mdl_op_close_lib;
-    g_wrap_ops.alloc_dual_code = mdl_op_alloc_dual_code;
-    g_wrap_ops.write_dual_code = mdl_op_write_dual_code;
-    g_wrap_ops.seal_code_rx    = mdl_op_seal_code_rx;
-    g_wrap_ops.alloc_data      = mdl_op_alloc_data;
-    g_wrap_ops.free_data       = mdl_op_free_data;
+    g_wrap_ops.open_lib          = mdl_op_open_lib;
+    g_wrap_ops.read_lib          = mdl_op_read_lib;
+    g_wrap_ops.close_lib         = mdl_op_close_lib;
+    g_wrap_ops.alloc_dual_code   = mdl_op_alloc_dual_code;
+    g_wrap_ops.write_dual_code   = mdl_op_write_dual_code;
+    g_wrap_ops.seal_code_rx      = mdl_op_seal_code_rx;
+    g_wrap_ops.alloc_data        = mdl_op_alloc_data;
+    g_wrap_ops.free_data         = mdl_op_free_data;
+    g_wrap_ops.read_code         = g_base_ops.read_code;
+    g_wrap_ops.read_data         = g_base_ops.read_data;
+    g_wrap_ops.write_data        = g_base_ops.write_data;
+    g_wrap_ops.is_builtin_soname = mdl_op_is_builtin_soname;
+#ifndef RBT_PAL_HOST_MOCK
+    g_wrap_ops.invoke_init       = mdl_op_invoke_init;
+    g_wrap_ops.invoke_fini       = mdl_op_invoke_fini;
+#endif
 
     size_t host_count = 0U;
     const rbt_dl_host_sym_t *host_syms = rbt_musl_get_host_syms(&host_count);
@@ -405,7 +630,8 @@ int rbt_musl_dl_bind(rbt_posix_ctx_t *posix,
         return rc;
     }
 
-    mdl_clear_pending_slot();
+    mdl_clear_all_pending_slots(true);
+    mdl_zero(g_tls_threads, sizeof(g_tls_threads));
     mdl_clear_err();
     g_dl_bound = 1;
     return RBT_DL_OK;
@@ -417,7 +643,12 @@ void rbt_musl_dl_reset(void) {
     mdl_zero(&g_base_ops, sizeof(g_base_ops));
     mdl_zero(&g_wrap_ops, sizeof(g_wrap_ops));
     mdl_zero(g_so_slot_used, sizeof(g_so_slot_used));
-    mdl_clear_pending_slot();
+    mdl_zero(g_slot_stack, sizeof(g_slot_stack));
+    g_slot_depth = 0U;
+    mdl_zero(g_tls_threads, sizeof(g_tls_threads));
+#ifdef RBT_PAL_HOST_MOCK
+    g_mock_tls_tid = 1ULL;
+#endif
     mdl_clear_err();
     g_dl_custom_dir = false;
     g_dl_use_so_arena = false;
@@ -448,9 +679,9 @@ static void *mdl_lookup_host_symbol(const char *symbol) {
 }
 
 static void *mdl_open_one(const char *path) {
-    mdl_clear_pending_slot();
+    mdl_clear_all_pending_slots(true);
     rbt_dl_handle_t h = rbt_dl_open(&g_dl_ctx, path);
-    mdl_clear_pending_slot();
+    mdl_clear_all_pending_slots(h == NULL);
     return h;
 }
 
@@ -462,7 +693,7 @@ void *rbt_musl_dlopen(const char *filename, int flags) {
     }
     mdl_clear_err();
 
-    if (filename == NULL) {
+    if (filename == NULL || rbt_musl_is_builtin_soname(filename)) {
         return &g_musl_dl_self_handle;
     }
     if (filename[0] == '\0') {
@@ -541,6 +772,32 @@ void *rbt_musl_dlsym(void *handle, const char *symbol) {
     return addr;
 }
 
+static void mdl_tls_invalidate_modid(uint64_t modid) {
+    if (modid == 0ULL) {
+        return;
+    }
+    for (uint32_t t = 0U; t < MDL_TLS_MAX_THREADS; t++) {
+        if (!g_tls_threads[t].active) {
+            continue;
+        }
+        for (uint32_t e = 0U; e < RBT_DL_MAX_MODS; e++) {
+            mdl_tls_entry_t *ent = &g_tls_threads[t].entries[e];
+            if (ent->modid == modid) {
+#ifndef RBT_PAL_HOST_MOCK
+                if (ent->from_pal && ent->ptr != NULL && ent->size > 0U) {
+                    size_t pages = (ent->size + RBT_DL_PAGE_SIZE - 1U) / RBT_DL_PAGE_SIZE;
+                    (void)rbt_pal_free_pages(ent->ptr, pages);
+                }
+#endif
+                ent->modid = 0ULL;
+                ent->ptr = NULL;
+                ent->size = 0U;
+                ent->from_pal = false;
+            }
+        }
+    }
+}
+
 int rbt_musl_dlclose(void *handle) {
     if (!g_dl_bound) {
         mdl_set_err("dlclose: dynamic loader not bound");
@@ -550,11 +807,24 @@ int rbt_musl_dlclose(void *handle) {
     if (handle == NULL || handle == &g_musl_dl_self_handle) {
         return 0;
     }
+    uint64_t closing_modid = 0ULL;
+    for (uint32_t i = 0U; i < RBT_DL_MAX_MODS; i++) {
+        if ((void *)&g_dl_ctx.mods[i] == handle &&
+            g_dl_ctx.mods[i].state == RBT_DL_MOD_LOADED &&
+            g_dl_ctx.mods[i].refcount == 1U &&
+            g_dl_ctx.mods[i].has_tls) {
+            closing_modid = g_dl_ctx.mods[i].tls_modid;
+            break;
+        }
+    }
     int rc = rbt_dl_close(&g_dl_ctx, (rbt_dl_handle_t)handle);
     if (rc != RBT_DL_OK) {
         const char *e = rbt_dl_error(&g_dl_ctx);
         mdl_set_err(e != NULL ? e : "dlclose failed");
         return -1;
+    }
+    if (closing_modid != 0ULL) {
+        mdl_tls_invalidate_modid(closing_modid);
     }
     return 0;
 }
@@ -640,6 +910,178 @@ int rbt_musl_dladdr(const void *addr, rbt_dl_info_t *info) {
     return 0;
 }
 
+/* --- Per-thread dynamic TLS (__tls_get_addr) --- */
+
+#ifdef RBT_PAL_HOST_MOCK
+void rbt_musl_tls_set_thread_id(uint64_t tid) {
+    g_mock_tls_tid = (tid == 0ULL) ? 1ULL : tid;
+}
+#endif
+
+static uint64_t mdl_current_thread_key(void) {
+#ifdef RBT_PAL_HOST_MOCK
+    return g_mock_tls_tid;
+#elif defined(__x86_64__)
+    uint64_t tp = 0ULL;
+    __asm__ volatile("movq %%fs:0, %0" : "=r"(tp));
+    return (tp != 0ULL) ? tp : 1ULL;
+#else
+    return 1ULL;
+#endif
+}
+
+static mdl_tls_thread_t *mdl_find_or_create_thread(uint64_t key) {
+    mdl_tls_thread_t *free_slot = NULL;
+    for (uint32_t i = 0U; i < MDL_TLS_MAX_THREADS; i++) {
+        if (g_tls_threads[i].active && g_tls_threads[i].thread_key == key) {
+            return &g_tls_threads[i];
+        }
+        if (!g_tls_threads[i].active && free_slot == NULL) {
+            free_slot = &g_tls_threads[i];
+        }
+    }
+    if (free_slot != NULL) {
+        mdl_zero(free_slot, sizeof(*free_slot));
+        free_slot->thread_key = key;
+        free_slot->active = true;
+    }
+    return free_slot;
+}
+
+void *rbt_musl_tls_get_addr(rbt_tls_index_t *ti) {
+    if (!g_dl_bound || ti == NULL || ti->ti_module == 0ULL) {
+        return NULL;
+    }
+    const rbt_dl_mod_t *mod = rbt_dl_find_tls_mod(&g_dl_ctx, ti->ti_module);
+    if (mod == NULL) {
+        return NULL;
+    }
+    uint64_t key = mdl_current_thread_key();
+    mdl_tls_thread_t *th = mdl_find_or_create_thread(key);
+    if (th == NULL) {
+        return NULL;
+    }
+
+    mdl_tls_entry_t *ent = NULL;
+    mdl_tls_entry_t *free_ent = NULL;
+    for (uint32_t i = 0U; i < RBT_DL_MAX_MODS; i++) {
+        if (th->entries[i].modid == ti->ti_module) {
+            ent = &th->entries[i];
+            break;
+        }
+        if (th->entries[i].modid == 0ULL && free_ent == NULL) {
+            free_ent = &th->entries[i];
+        }
+    }
+
+    if (ent == NULL) {
+        if (free_ent == NULL) {
+            return NULL;
+        }
+        uint64_t memsz = mod->tls_memsz;
+        uint64_t align = (mod->tls_align >= 16ULL) ? mod->tls_align : 16ULL;
+        if ((align & (align - 1ULL)) != 0ULL || align > MDL_TLS_ALIGN_MAX) {
+            align = 16ULL;
+        }
+
+        uint8_t *block = NULL;
+        bool from_pal = false;
+        size_t alloc_sz = (size_t)memsz;
+        if (memsz <= (uint64_t)MDL_TLS_BLOCK_BYTES) {
+            uintptr_t raw = (uintptr_t)free_ent->slab;
+            uintptr_t aligned = (raw + (uintptr_t)(align - 1ULL)) & ~(uintptr_t)(align - 1ULL);
+            block = (uint8_t *)aligned;
+            mdl_zero(block, (size_t)memsz);
+        } else {
+#ifndef RBT_PAL_HOST_MOCK
+            size_t pages = (size_t)((memsz + (uint64_t)RBT_DL_PAGE_SIZE - 1ULL) /
+                                    (uint64_t)RBT_DL_PAGE_SIZE);
+            block = (uint8_t *)rbt_pal_alloc_pages(0ULL, pages, RBT_PROT_READWRITE);
+            if (block != NULL) {
+                alloc_sz = pages * (size_t)RBT_DL_PAGE_SIZE;
+                mdl_zero(block, alloc_sz);
+                from_pal = true;
+            }
+#else
+            return NULL;
+#endif
+        }
+        if (block == NULL) {
+            return NULL;
+        }
+
+        if (mod->tls_filesz > 0ULL) {
+            if (rbt_dl_read_mod_vaddr(&g_dl_ctx, mod, mod->tls_vaddr,
+                                      block, (size_t)mod->tls_filesz) != RBT_DL_OK) {
+#ifndef RBT_PAL_HOST_MOCK
+                if (from_pal) {
+                    size_t pages = alloc_sz / (size_t)RBT_DL_PAGE_SIZE;
+                    (void)rbt_pal_free_pages(block, pages);
+                }
+#endif
+                return NULL;
+            }
+        }
+        free_ent->modid = ti->ti_module;
+        free_ent->ptr = block;
+        free_ent->size = alloc_sz;
+        free_ent->from_pal = from_pal;
+        ent = free_ent;
+    }
+
+    if (ti->ti_offset >= mod->tls_memsz) {
+        return NULL;
+    }
+    return ent->ptr + ti->ti_offset;
+}
+
+/* --- dl_iterate_phdr over host ELF + all loaded rbt_dl modules --- */
+
+int rbt_musl_dl_iterate_phdr(rbt_dl_phdr_cb_t callback, void *data) {
+    if (callback == NULL) {
+        return 0;
+    }
+
+#ifndef RBT_PAL_HOST_MOCK
+    if (__ehdr_start != NULL &&
+        __ehdr_start[0] == 0x7FU &&
+        __ehdr_start[1] == (unsigned char)'E' &&
+        __ehdr_start[2] == (unsigned char)'L' &&
+        __ehdr_start[3] == (unsigned char)'F' &&
+        __ehdr_start[MDL_EI_CLASS] == MDL_ELFCLASS64 &&
+        __ehdr_start[MDL_EI_DATA] == MDL_ELFDATA2LSB) {
+        uint64_t phoff = mdl_u64(__ehdr_start + 32U);
+        uint16_t phent = mdl_u16(__ehdr_start + 54U);
+        uint16_t phnum = mdl_u16(__ehdr_start + 56U);
+        if (phoff >= MDL_EHDR_SIZE && phent >= MDL_PHDR_SIZE && phnum > 0U && phnum <= 64U) {
+            rbt_dl_phdr_info_t hinfo;
+            mdl_zero(&hinfo, sizeof(hinfo));
+            hinfo.dlpi_addr = (mdl_u16(__ehdr_start + 16U) == MDL_ET_DYN)
+                                  ? (uint64_t)(uintptr_t)__ehdr_start
+                                  : 0ULL;
+            hinfo.dlpi_name = "";
+            hinfo.dlpi_phdr = (const void *)(__ehdr_start + phoff);
+            hinfo.dlpi_phnum = phnum;
+            if (g_dl_bound) {
+                hinfo.dlpi_adds = g_dl_ctx.mods_added + 1ULL;
+                hinfo.dlpi_subs = g_dl_ctx.mods_removed;
+            } else {
+                hinfo.dlpi_adds = 1ULL;
+            }
+            int rc = callback(&hinfo, sizeof(hinfo), data);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+    }
+#endif
+
+    if (g_dl_bound) {
+        return rbt_dl_iterate_phdr(&g_dl_ctx, callback, data);
+    }
+    return 0;
+}
+
 #ifndef RBT_PAL_HOST_MOCK
 void *dlopen(const char *filename, int flags) {
     return rbt_musl_dlopen(filename, flags);
@@ -659,5 +1101,13 @@ char *dlerror(void) {
 
 int dladdr(const void *addr, rbt_dl_info_t *info) {
     return rbt_musl_dladdr(addr, info);
+}
+
+int dl_iterate_phdr(rbt_dl_phdr_cb_t callback, void *data) {
+    return rbt_musl_dl_iterate_phdr(callback, data);
+}
+
+__attribute__((weak)) void *__tls_get_addr(rbt_tls_index_t *ti) {
+    return rbt_musl_tls_get_addr(ti);
 }
 #endif

@@ -27,6 +27,7 @@ static uint64_t host_helper_stub(uint64_t x) { return x + 100ULL; }
 static const rbt_dl_host_sym_t g_test_host_syms[] = {
     { "host_helper", 0xdeadbeef00001234ULL },
     { "host_fn",     0x0000000000401000ULL },
+    { "malloc",      0x0000000000402000ULL },
 };
 
 const rbt_dl_host_sym_t *rbt_musl_get_host_syms(size_t *out_count) {
@@ -398,10 +399,243 @@ static void test_pkg_usrlib_and_wx_enforcement(void) {
     rbt_posix_destroy(&p);
 }
 
+static void test_builtin_sonames(void) {
+    assert(rbt_musl_is_builtin_soname("libc.musl-x86_64.so.1"));
+    assert(rbt_musl_is_builtin_soname("libc.so.6"));
+    assert(rbt_musl_is_builtin_soname("libm.so.6"));
+    assert(rbt_musl_is_builtin_soname("libpthread.so.0"));
+    assert(rbt_musl_is_builtin_soname("libdl.so.2"));
+    assert(rbt_musl_is_builtin_soname("librt.so.1"));
+    assert(rbt_musl_is_builtin_soname("libstdc++.so.6"));
+    assert(rbt_musl_is_builtin_soname("libgcc_s.so.1"));
+    assert(!rbt_musl_is_builtin_soname("libcustom.so"));
+    assert(!rbt_musl_is_builtin_soname(""));
+    assert(!rbt_musl_is_builtin_soname(NULL));
+
+    rbt_posix_ctx_t p;
+    mock_state_t ms;
+    memset(&ms, 0, sizeof(ms));
+    setup_posix(&p);
+    rbt_pal_backend_t pal;
+    memset(&pal, 0, sizeof(pal));
+    pal.user = &ms;
+    pal.get_errno = ms_errno;
+    rbt_dl_pal_mem_ops_t mem = {
+        .user = &ms,
+        .alloc_pages = ms_alloc_pages,
+        .free_pages = ms_free_pages,
+        .alloc_dual_code = ms_alloc_dual,
+        .write_dual_code = ms_write_dual,
+        .seal_code_rx = ms_seal,
+    };
+    assert(rbt_musl_dl_bind(&p, &pal, &mem, NULL) == RBT_DL_OK);
+
+    void *h = rbt_musl_dlopen("libc.musl-x86_64.so.1", 0);
+    assert(h != NULL);
+    assert(rbt_musl_dlsym(h, "malloc") == (void *)(uintptr_t)0x0000000000402000ULL);
+    assert(rbt_musl_dlclose(h) == 0);
+
+    rbt_musl_dl_reset();
+    ms_cleanup(&ms);
+    rbt_posix_destroy(&p);
+}
+
+static size_t build_four_seg_tls_so(uint8_t *img, size_t cap) {
+    assert(cap >= 4U * 4096U);
+    memset(img, 0, 4U * 4096U);
+
+    const uint64_t ro1_va = 0x0000U, rx_va = 0x1000U, ro2_va = 0x2000U, rw_va = 0x3000U;
+    const uint64_t str_va = 0x0400U, sym_va = 0x0500U, hash_va = 0x0700U, rela_va = 0x0800U;
+    const uint64_t tdata_va = 0x3400U, slot_va = 0x3300U;
+
+    const char *s_need = "libc.musl-x86_64.so.1";
+    const char *s_exp  = "tls_mod_fn";
+    const char *s_imp  = "malloc";
+    uint32_t sp = 1U;
+    uint32_t o_need = sp; memcpy(img + str_va + sp, s_need, strlen(s_need) + 1U); sp += (uint32_t)strlen(s_need) + 1U;
+    uint32_t o_exp  = sp; memcpy(img + str_va + sp, s_exp,  strlen(s_exp)  + 1U); sp += (uint32_t)strlen(s_exp)  + 1U;
+    uint32_t o_imp  = sp; memcpy(img + str_va + sp, s_imp,  strlen(s_imp)  + 1U); sp += (uint32_t)strlen(s_imp)  + 1U;
+
+    emit_sym(img + sym_va + 24U * 1U, o_exp, 1U, 2U, 1U, rx_va + 0x10U, 4U);
+    emit_sym(img + sym_va + 24U * 2U, o_imp, 1U, 2U, 0U, 0U, 0U);
+    put32(img + hash_va + 0U, 1U);
+    put32(img + hash_va + 4U, 3U);
+    put32(img + hash_va + 8U, 1U);
+
+    emit_rela(img + rela_va + 0U,  slot_va,      0U, 16U /* DTPMOD64 */, 0);
+    emit_rela(img + rela_va + 24U, slot_va + 8U, 2U, 6U  /* GLOB_DAT */, 0);
+
+    img[rx_va + 0x10U] = 0xc3U;
+    put32(img + ro2_va, 0x12345678U);
+    put32(img + tdata_va, 0xCAFEBABEU);
+
+    uint8_t *d = img + rw_va;
+    emit_dyn(d, 1,  o_need);  d += 16U;
+    emit_dyn(d, 5,  str_va);  d += 16U;
+    emit_dyn(d, 10, sp);      d += 16U;
+    emit_dyn(d, 6,  sym_va);  d += 16U;
+    emit_dyn(d, 11, 24U);     d += 16U;
+    emit_dyn(d, 4,  hash_va); d += 16U;
+    emit_dyn(d, 7,  rela_va); d += 16U;
+    emit_dyn(d, 8,  48U);     d += 16U;
+    emit_dyn(d, 9,  24U);     d += 16U;
+    emit_dyn(d, 0,  0U);      d += 16U;
+
+    emit_ehdr(img, 7U);
+    emit_phdr(img + 64U + 56U * 0U, 6U /* PT_PHDR */, 4U, 64U, 64U, 7U * 56U, 7U * 56U);
+    emit_phdr(img + 64U + 56U * 1U, 1U, 4U /* R   */, ro1_va, ro1_va, 0x0f00U, 0x0f00U);
+    emit_phdr(img + 64U + 56U * 2U, 1U, 5U /* R E */, rx_va,  rx_va,  0x0100U, 0x0100U);
+    emit_phdr(img + 64U + 56U * 3U, 1U, 4U /* R   */, ro2_va, ro2_va, 0x0100U, 0x0100U);
+    emit_phdr(img + 64U + 56U * 4U, 1U, 6U /* RW  */, rw_va,  rw_va,  0x0500U, 0x0800U);
+    emit_phdr(img + 64U + 56U * 5U, 7U /* PT_TLS */,  4U, tdata_va, tdata_va, 4U, 16U);
+    emit_phdr(img + 64U + 56U * 6U, 2U, 6U,           rw_va, rw_va, (uint64_t)(d - (img + rw_va)), (uint64_t)(d - (img + rw_va)));
+    return 4U * 4096U;
+}
+
+typedef struct phdr_seen {
+    int count;
+    uint64_t modid;
+    char name[128];
+} phdr_seen_t;
+
+static int phdr_cb(const rbt_dl_phdr_info_t *info, size_t size, void *data) {
+    assert(size == sizeof(rbt_dl_phdr_info_t));
+    phdr_seen_t *s = (phdr_seen_t *)data;
+    s->count++;
+    s->modid = info->dlpi_tls_modid;
+    snprintf(s->name, sizeof(s->name), "%s", info->dlpi_name);
+    return 0;
+}
+
+static void test_four_seg_slot_tls_and_phdr(void) {
+    uint8_t img[4U * 4096U];
+    size_t sz = build_four_seg_tls_so(img, sizeof(img));
+
+    /* Verify contiguous 16 MiB slot plan (15 MiB RO+RX, 1 MiB RW). */
+    rbt_so_slot_plan_t plan;
+    assert(rbt_musl_compute_so_slot_plan(img, sz, 0U, &plan) == RBT_DL_OK);
+    uint64_t boundary = RBT_SO_ARENA_BASE + RBT_SO_SLOT_RX_BYTES;
+    assert(plan.load_bias == boundary - 0x3000ULL);
+    assert(plan.dual_count == 3U);
+    assert(plan.rw_count == 1U);
+    assert(plan.dual_hints[0] == plan.load_bias + 0x0000ULL);
+    assert(plan.dual_hints[1] == plan.load_bias + 0x1000ULL);
+    assert(plan.dual_hints[2] == plan.load_bias + 0x2000ULL);
+    assert(plan.rw_hints[0] == boundary);
+
+    /* Load through rbt_musl_dlopen and exercise per-thread __tls_get_addr + dl_iterate_phdr. */
+    rbt_posix_ctx_t p;
+    mock_state_t ms;
+    memset(&ms, 0, sizeof(ms));
+    setup_posix(&p);
+    write_file(&p, "/pkg/libtls4.so", img, sz);
+
+    rbt_pal_backend_t pal;
+    memset(&pal, 0, sizeof(pal));
+    pal.user = &ms;
+    pal.get_errno = ms_errno;
+    rbt_dl_pal_mem_ops_t mem = {
+        .user = &ms,
+        .alloc_pages = ms_alloc_pages,
+        .free_pages = ms_free_pages,
+        .alloc_dual_code = ms_alloc_dual,
+        .write_dual_code = ms_write_dual,
+        .seal_code_rx = ms_seal,
+    };
+    assert(rbt_musl_dl_bind(&p, &pal, &mem, NULL) == RBT_DL_OK);
+
+    void *h = rbt_musl_dlopen("/pkg/libtls4.so", 0);
+    assert(h != NULL);
+    assert(ms.seal_calls == 3);
+
+    phdr_seen_t seen;
+    memset(&seen, 0, sizeof(seen));
+    assert(rbt_musl_dl_iterate_phdr(phdr_cb, &seen) == 0);
+    assert(seen.count == 1);
+    assert(strcmp(seen.name, "pkg/libtls4.so") == 0);
+    assert(seen.modid == 2ULL);
+
+    rbt_tls_index_t ti0 = { .ti_module = seen.modid, .ti_offset = 0U };
+    rbt_tls_index_t ti4 = { .ti_module = seen.modid, .ti_offset = 4U };
+
+    rbt_musl_tls_set_thread_id(1ULL);
+    uint8_t *t1 = (uint8_t *)rbt_musl_tls_get_addr(&ti0);
+    assert(t1 != NULL);
+    assert(((uint32_t)t1[0] | ((uint32_t)t1[1] << 8U) | ((uint32_t)t1[2] << 16U) | ((uint32_t)t1[3] << 24U)) == 0xCAFEBABEU);
+    for (size_t i = 4U; i < 16U; i++) {
+        assert(t1[i] == 0U);
+    }
+    uint8_t *t1_off4 = (uint8_t *)rbt_musl_tls_get_addr(&ti4);
+    assert(t1_off4 == t1 + 4);
+    t1[0] = 0x55U;
+
+    /* Thread 2 must receive an independent fresh TLS copy. */
+    rbt_musl_tls_set_thread_id(2ULL);
+    uint8_t *t2 = (uint8_t *)rbt_musl_tls_get_addr(&ti0);
+    assert(t2 != NULL && t2 != t1);
+    assert(((uint32_t)t2[0] | ((uint32_t)t2[1] << 8U) | ((uint32_t)t2[2] << 16U) | ((uint32_t)t2[3] << 24U)) == 0xCAFEBABEU);
+
+    /* Thread 1 retains its mutation. */
+    rbt_musl_tls_set_thread_id(1ULL);
+    assert(((uint8_t *)rbt_musl_tls_get_addr(&ti0))[0] == 0x55U);
+
+    assert(rbt_musl_dlclose(h) == 0);
+    rbt_musl_dl_reset();
+    ms_cleanup(&ms);
+    rbt_posix_destroy(&p);
+}
+
+static void test_real_nuget_slot_plans(void) {
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] == '\0') {
+        return;
+    }
+    const char *rels[] = {
+        ".nuget/packages/microsoft.netcore.app.runtime.linux-musl-x64/10.0.16/runtimes/linux-musl-x64/native/libSystem.Native.so",
+        ".nuget/packages/harfbuzzsharp.nativeassets.linux/8.3.1.1/runtimes/linux-musl-x64/native/libHarfBuzzSharp.so",
+        ".nuget/packages/skiasharp.nativeassets.linux.nodependencies/2.88.9/runtimes/linux-musl-x64/native/libSkiaSharp.so",
+        ".nuget/packages/microsoft.netcore.app.runtime.linux-musl-x64/10.0.16/runtimes/linux-musl-x64/native/libclrjit.so",
+        ".nuget/packages/microsoft.netcore.app.runtime.linux-musl-x64/10.0.16/runtimes/linux-musl-x64/native/libcoreclr.so",
+    };
+    for (size_t i = 0U; i < sizeof(rels) / sizeof(rels[0]); i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", home, rels[i]);
+        FILE *f = fopen(path, "rb");
+        if (f == NULL) {
+            continue;
+        }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+        assert(buf != NULL);
+        assert(fread(buf, 1U, (size_t)sz, f) == (size_t)sz);
+        fclose(f);
+
+        rbt_so_slot_plan_t plan;
+        int rc = rbt_musl_compute_so_slot_plan(buf, (size_t)sz, (uint32_t)i, &plan);
+        assert(rc == RBT_DL_OK);
+        uint64_t slot_base = RBT_SO_ARENA_BASE + (uint64_t)i * RBT_SO_SLOT_STRIDE;
+        uint64_t boundary = slot_base + RBT_SO_SLOT_RX_BYTES;
+        assert(plan.load_bias == boundary - plan.rw_min);
+        assert(plan.dual_count >= 2U && plan.rw_count >= 1U);
+        for (uint32_t d = 0U; d < plan.dual_count; d++) {
+            assert(plan.dual_hints[d] >= slot_base && plan.dual_hints[d] < boundary);
+        }
+        for (uint32_t w = 0U; w < plan.rw_count; w++) {
+            assert(plan.rw_hints[w] >= boundary && plan.rw_hints[w] < slot_base + RBT_SO_SLOT_STRIDE);
+        }
+        free(buf);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_unbound_fails_closed);
     RUN_TEST(test_host_syms_and_self_handle);
     RUN_TEST(test_pkg_usrlib_and_wx_enforcement);
+    RUN_TEST(test_builtin_sonames);
+    RUN_TEST(test_four_seg_slot_tls_and_phdr);
+    RUN_TEST(test_real_nuget_slot_plans);
     printf("ALL %d rbt_musl_dl tests passed.\n", g_passed);
     return 0;
 }

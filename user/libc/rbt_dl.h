@@ -32,7 +32,7 @@ extern "C" {
 #define RBT_DL_NAME_MAX        128U
 #define RBT_DL_ERR_MAX         160U
 #define RBT_DL_MAX_DEPTH       16U
-#define RBT_DL_MAX_SYMS_SCAN   4096U
+#define RBT_DL_MAX_SYMS_SCAN   65536U
 #define RBT_DL_MAX_DYN_ENTRIES 512U
 #define RBT_DL_MAX_FILE_SIZE   (64ULL * 1024ULL * 1024ULL)
 
@@ -66,9 +66,13 @@ typedef struct rbt_dl_host_sym {
  *     returned VAs are not directly addressable in the caller's address space
  *     (e.g. mocked guest VAs). When NULL, rbt_dl.c accesses directly through
  *     (uintptr_t)va.
- *   - invoke_init / invoke_fini: called for validated DT_INIT / DT_FINI VAs.
- *     When NULL, DT_INIT / DT_FINI VAs are validated and recorded without
- *     jumping directly to potentially unmapped mock addresses.
+ *   - invoke_init / invoke_fini: called for validated DT_INIT / DT_INIT_ARRAY
+ *     (forward) and DT_FINI_ARRAY (reverse) / DT_FINI VAs.
+ *     When NULL, init/fini VAs are validated and recorded without jumping
+ *     directly to potentially unmapped mock addresses.
+ *   - is_builtin_soname: optional predicate identifying SONAMEs satisfied
+ *     directly by the host symbol table (e.g. libc.musl-x86_64.so.1). When
+ *     true for a DT_NEEDED entry, no .so file is opened.
  *
  * All callbacks returning int use 0 for success and negative values for error.
  */
@@ -100,6 +104,8 @@ typedef struct rbt_dl_ops {
 
     void (*invoke_init)(void *ctx, uint64_t va);
     void (*invoke_fini)(void *ctx, uint64_t va);
+
+    bool (*is_builtin_soname)(void *ctx, const char *soname);
 } rbt_dl_ops_t;
 
 typedef struct rbt_dl_seg {
@@ -114,6 +120,7 @@ typedef struct rbt_dl_seg {
     uint64_t region_id;
     uint32_t p_flags;
     bool     is_code;
+    bool     is_ro;
     bool     is_writable;
     bool     sealed;
     bool     allocated;
@@ -148,6 +155,19 @@ typedef struct rbt_dl_mod {
     uint64_t           pltrelsz;
     uint64_t           init_va;
     uint64_t           fini_va;
+    uint64_t           init_array_vaddr;
+    uint64_t           init_arraysz;
+    uint64_t           fini_array_vaddr;
+    uint64_t           fini_arraysz;
+    uint64_t           tls_modid;
+    uint64_t           tls_vaddr;
+    uint64_t           tls_filesz;
+    uint64_t           tls_memsz;
+    uint64_t           tls_align;
+    uint64_t           load_bias;
+    uint64_t           phdr_vaddr;
+    uint16_t           phnum;
+    uint16_t           phentsize;
     uint32_t           sym_count;
     bool               has_strtab;
     bool               has_strsz;
@@ -156,7 +176,25 @@ typedef struct rbt_dl_mod {
     bool               has_gnu_hash;
     bool               has_rela;
     bool               has_jmprel;
+    bool               has_init_array;
+    bool               has_fini_array;
+    bool               has_tls;
 } rbt_dl_mod_t;
+
+/* ABI-compatible dl_phdr_info layout for rbt_dl_iterate_phdr / dl_iterate_phdr. */
+typedef struct rbt_dl_phdr_info {
+    uint64_t    dlpi_addr;
+    const char *dlpi_name;
+    const void *dlpi_phdr;
+    uint16_t    dlpi_phnum;
+    uint64_t    dlpi_adds;
+    uint64_t    dlpi_subs;
+    uint64_t    dlpi_tls_modid;
+    void       *dlpi_tls_data;
+} rbt_dl_phdr_info_t;
+
+typedef int (*rbt_dl_phdr_cb_t)(const rbt_dl_phdr_info_t *info,
+                                size_t size, void *data);
 
 typedef void *rbt_dl_handle_t;
 
@@ -166,6 +204,9 @@ typedef struct rbt_dl_ctx {
     size_t                    host_sym_count;
     rbt_dl_mod_t              mods[RBT_DL_MAX_MODS];
     uint32_t                  load_depth;
+    uint64_t                  next_tls_modid;
+    uint64_t                  mods_added;
+    uint64_t                  mods_removed;
     bool                      has_error;
     char                      last_error[RBT_DL_ERR_MAX];
 } rbt_dl_ctx_t;
@@ -201,6 +242,28 @@ int rbt_dl_close(rbt_dl_ctx_t *ctx, rbt_dl_handle_t handle);
  * Returns NULL if no error is pending.
  */
 const char *rbt_dl_error(rbt_dl_ctx_t *ctx);
+
+/* Iterate all currently loaded modules in dl_iterate_phdr style.
+ * Stops early and returns the callback's non-zero return value if any.
+ */
+int rbt_dl_iterate_phdr(const rbt_dl_ctx_t *ctx,
+                        rbt_dl_phdr_cb_t callback,
+                        void *data);
+
+/* Locate a loaded module owning PT_TLS module ID `modid`.
+ * Returns NULL if no loaded module matches.
+ */
+const rbt_dl_mod_t *rbt_dl_find_tls_mod(const rbt_dl_ctx_t *ctx,
+                                        uint64_t modid);
+
+/* Copy `len` bytes from a loaded module's segment covering `vaddr` using the
+ * backend's read_code / read_data callbacks (or direct memory read if NULL).
+ */
+int rbt_dl_read_mod_vaddr(const rbt_dl_ctx_t *ctx,
+                          const rbt_dl_mod_t *mod,
+                          uint64_t vaddr,
+                          void *dst,
+                          size_t len);
 
 #ifdef __cplusplus
 }
