@@ -3215,6 +3215,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
         let decodedImages = ResizeArray<int * int * Rbt.Renderer.Types.Framebuffer>()
         let imageCache = ResizeArray<string * (byte[] * byte[] option)>()
         let mutable activeSess : VmProbe.RvmSession option = None
+        let mutable activeTimerHints = BrowserVmSlots.createTimerHintState ()
         let mutable scrollY = 0.0
         let mutable lastOpsBuf : byte[] = [||]
         let mutable lastOpsOff = 0
@@ -3233,6 +3234,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             decodedImages.Clear()
             imageCache.Clear()
             subresourceChanged <- false
+            activeTimerHints <- BrowserVmSlots.createTimerHintState ()
             scrollY <- 0.0
             lastOpsBuf <- [||]
             lastOpsOff <- 0
@@ -3450,6 +3452,47 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                             WebPaint.paint display lastOpsBuf lastOpsOff lastOpsLen 0.0 scrollYVal resolveImage |> ignore
                         presentCurrent display.Frame |> ignore
                         putS "[WEB-LIVE] SCROLL y="; putd (int scrollYVal); nl ()
+        let renderCurrentFrame (logChange: bool) =
+            match activeSess with
+            | None -> ()
+            | Some sess ->
+                let prevOpsLen = lastOpsLen
+                match VmProbe.callSession sess (Platform.VmDocumentSession.encodeRenderFrame (float winW) (float viewH) 1.0 0.0 scrollY) 2000000 with
+                | Error e ->
+                    putS "[WEB-LIVE] FRAME FAIL: "; putS e; nl ()
+                | Ok (frameReply, _) ->
+                    match Platform.VmDocumentSession.decodeFrameReply frameReply with
+                    | Error e ->
+                        putS "[WEB-LIVE] FRAME DECODE FAIL: "; putS e; nl ()
+                    | Ok f ->
+                        lastAnimMs <- f.FiniteAnimRemainingMs
+                        display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
+                        let resolveImage id = resolveAnyImage id
+                        if not f.OpsUnchanged && f.OpsLength > 0 then
+                            lastOpsBuf <- frameReply
+                            lastOpsOff <- f.OpsOffset
+                            lastOpsLen <- f.OpsLength
+                            WebPaint.paint display lastOpsBuf lastOpsOff lastOpsLen 0.0 scrollY resolveImage |> ignore
+                            let presentOk = presentCurrent display.Frame
+                            if logChange && f.OpsLength <> prevOpsLen then
+                                putS "[WEB-LIVE] FRAME ops_bytes="; putd f.OpsLength
+                                putS " imgs="; putd decodedImages.Count
+                                putS " anim_ms="; putd lastAnimMs
+                                putS " timers="; putd activeTimerHints.Count
+                                putS " present_ok="; putd (if presentOk then 1 else 0)
+                                nl ()
+        let isGetOrHead (m: string) : bool =
+            let mb = Array.init m.Length (fun i -> byte m.[i])
+            matchAsciiCI mb 0 mb.Length "GET" || matchAsciiCI mb 0 mb.Length "HEAD"
+        let fetchAsync (methodName: string) (rawUrl: string) : Result<int * string * byte[], string> =
+            let resolvedUrl = Platform.VmDocumentSession.resolveUrl currentUrl rawUrl
+            putS "[WEB-LIVE] FETCH-JS "; putS methodName; putS " "; putS resolvedUrl; nl ()
+            if isGetOrHead methodName then
+                match cachedFetch resolvedUrl with
+                | Ok (_effUrl, status, ct, body) -> Ok (status, ct, body)
+                | Error e -> Error e
+            else
+                Error ("unsupported fetch method: " + methodName)
         let moduleFetch (url: string) : Result<string, string> =
             match cachedFetch url with
             | Ok (_effUrl, status, _, body) when status >= 200 && status < 400 ->
@@ -3457,13 +3500,18 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             | Ok (_, status, _, _) ->
                 Error ("http error " + string status)
             | Error e -> Error e
-        let pumpPendingTurns (maxBatch: int) =
+        let mutable vmConsolePos = 0L
+        let pumpPendingTurns (maxBatch: int) : bool =
             match activeSess with
-            | None -> ()
+            | None -> false
             | Some sess ->
                 let mutable count = 0
                 let mutable more = pendingTurns
-                while more && count < maxBatch do
+                let hasWork () =
+                    more
+                    || activeTimerHints.PendingAsyncCount > 0
+                    || BrowserVmSlots.hasOverdueTimer sess.State activeTimerHints
+                while hasWork () && count < maxBatch do
                     match VmProbe.callSession sess (Platform.VmDocumentSession.encodeTurn ()) 500000 with
                     | Ok (tr, _) ->
                         match Platform.VmDocumentSession.decodeTurnReply tr with
@@ -3471,8 +3519,13 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         | Error _ -> more <- false
                     | Error _ -> more <- false
                     count <- count + 1
-                pendingTurns <- more
-                lastTurnUs <- int64 (nowUs ())
+                if count > 0 then
+                    vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "pump" vmConsolePos logLine
+                    pendingTurns <- more
+                    lastTurnUs <- int64 (nowUs ())
+                    true
+                else
+                    false
         let mutable pendingNavUrl : string option = None
         let dispatchViewportInput (ev: Platform.VmDocumentSession.VmInputEvent) =
             match activeSess with
@@ -3496,7 +3549,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         | None -> ()
                         if ir.LayoutDirty || ir.PaintDirty || ir.ScrollY.IsSome then
                             pendingTurns <- true
-                            pumpPendingTurns 4
+                            pumpPendingTurns 4 |> ignore
                             renderAtScroll scrollY
         let navigateLive (url: string) =
             if not (cfg.Policy.AllowNavigation url) then
@@ -3524,14 +3577,14 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     else
                         currentUrl <- finalUrl
                         putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
-                        match BrowserRjsHost.openSession gate vmImg (Some engineQuery) (Some moduleFetch) logLine with
+                        match BrowserRjsHost.openSession gate vmImg (Some engineQuery) (Some moduleFetch) activeTimerHints (Some fetchAsync) logLine with
                         | Error e ->
                             putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
                             setStatus "VM open failed"
                             presentCurrent display.Frame |> ignore
                         | Ok sess ->
                             let mutable keepSession = false
-                            let mutable vmConsolePos = 0L
+                            vmConsolePos <- 0L
                             let openReq = Platform.VmDocumentSession.encodeOpenDocument finalUrl body (float winW) (float viewH) 1.0
                             match VmProbe.callSession sess openReq 2000000 with
                             | Error e ->
@@ -3554,7 +3607,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                         putS "[WEB-LIVE] INSTALLED more="; putd (if instMore then 1 else 0); putS " syscalls="; putd instSys; nl ()
                                     vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "install" vmConsolePos logLine
                                     let mutable turns = 0
-                                    while instMore && turns < MaxVmTurns do
+                                    while (instMore || activeTimerHints.PendingAsyncCount > 0 || BrowserVmSlots.hasOverdueTimer sess.State activeTimerHints) && turns < MaxVmTurns do
                                         match VmProbe.callSession sess (Platform.VmDocumentSession.encodeTurn ()) 500000 with
                                         | Ok (tr, _) ->
                                             match Platform.VmDocumentSession.decodeTurnReply tr with
@@ -3562,6 +3615,19 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                             | Error _ -> instMore <- false
                                         | Error _ -> instMore <- false
                                         turns <- turns + 1
+                                    let dueMs =
+                                        match BrowserVmSlots.nextTimerDueInMs sess.State activeTimerHints with
+                                        | Some d ->
+                                            if d > 2147483647L then 2147483647
+                                            elif d < -2147483648L then -2147483648
+                                            else int d
+                                        | None -> -1
+                                    putS "[WEB-LIVE] TURNS count="; putd turns
+                                    putS " more="; putd (if instMore then 1 else 0)
+                                    putS " timers="; putd activeTimerHints.Count
+                                    putS " next_ms="; putd dueMs
+                                    putS " async="; putd activeTimerHints.PendingAsyncCount
+                                    nl ()
                                     vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "turns" vmConsolePos logLine
                                     pendingTurns <- instMore
                                     lastTurnUs <- int64 (nowUs ())
@@ -3595,7 +3661,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                             match chromeOpt with
                                             | Some c -> BrowserChrome.commit c (BrowserChrome.active c) finalUrl f.Title
                                             | None -> minimalStatus <- ""
-                                            presentCurrent display.Frame |> ignore
+                                            let presentOk = presentCurrent display.Frame
                                             keepSession <- true
                                             putS "[WEB-LIVE] RENDERED url="; putS finalUrl
                                             putS " title=\""; putS f.Title
@@ -3603,6 +3669,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                             putS " imgs="; putd decodedImages.Count
                                             putS " syscalls="; putd frameSys
                                             putS " paint_ok="; putd (if paintOk then 1 else 0)
+                                            putS " present_ok="; putd (if presentOk then 1 else 0)
                                             nl ()
                                 else
                                     let struct (errMsg, _) = Platform.VmDocumentSession.rdVmString openReply 1
@@ -3699,11 +3766,20 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     | Some text when text.Length > 0 ->
                         dispatchViewportInput (Platform.VmDocumentSession.KeyUp (text, shift, ctrl))
                     | _ -> ()
-            elif activeSess.IsSome && (pendingTurns || lastAnimMs > 0) then
-                let now = int64 (nowUs ())
-                if now - lastTurnUs >= 16000L then
-                    pumpPendingTurns 4
-                    renderAtScroll scrollY
+            elif activeSess.IsSome then
+                let timerDue =
+                    match activeSess with
+                    | Some sess -> BrowserVmSlots.hasOverdueTimer sess.State activeTimerHints
+                    | None -> false
+                let asyncReady = activeTimerHints.PendingAsyncCount > 0
+                if pendingTurns || asyncReady || timerDue then
+                    if pumpPendingTurns 8 then
+                        renderCurrentFrame true
+                elif lastAnimMs > 0 then
+                    let now = int64 (nowUs ())
+                    if now - lastTurnUs >= 16000L then
+                        pumpPendingTurns 4 |> ignore
+                        renderCurrentFrame true
             match pendingNavUrl with
             | Some nextUrl ->
                 pendingNavUrl <- None

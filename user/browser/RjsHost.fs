@@ -36,6 +36,18 @@ let private rjsGlobalsBaseVa = 0x5600E0000000L
 let private rjsGlobalsPages = 16 // 64 KiB RW JIT globals (GlobalLexicalEpoch = 1L at +0)
 
 [<Literal>]
+let private rjsLargeStackBaseVa = 0x560100000000L // PML4[172], vacant
+
+[<Literal>]
+let private rjsLargeStackPages = 32768 // 128 MiB LazyRwNx (0 eager RAM)
+
+[<Literal>]
+let private rjsLargeStackTop16 = 0x560107FFFFF0L // 16-byte aligned top
+
+[<Literal>]
+let private rjsLargeStackLimit = 0x560100400000L // 4 MiB bottom guard -> 124 MiB JS budget
+
+[<Literal>]
 let private rjsExtraPages = 131072 // 512 MiB physical cap for lazy VM tables/RoData + DualCodeWx slabs (0 eager RAM)
 
 [<Literal>]
@@ -124,6 +136,8 @@ let openSession
     (media: FrozenBuf)
     (engineQuery: (byte[] -> (byte[] * byte[] option) option) option)
     (moduleFetch: (string -> Result<string, string>) option)
+    (timerHints: BrowserVmSlots.TimerHintState)
+    (fetchAsync: (string -> string -> Result<int * string * byte[], string>) option)
     (logFn: string -> unit)
     : Result<VmProbe.RvmSession, string> =
     let rjsWorkerOpt = tryReadFwBytes "opt/fsc/rjs-worker" rjsWorkerMaxPages
@@ -146,15 +160,19 @@ let openSession
                { UserVa = 0x500009000000L; Pages = 61440; Kind = LazyRwNx; InitialBytes = None }                // +240 MiB -> 256 MiB OldGen
                { UserVa = 0x540000800000L; Pages = 63488; Kind = LazyRwNx; InitialBytes = None }                // +248 MiB -> 256 MiB ShapeTable
                { UserVa = 0x520000100000L; Pages = 16128; Kind = LazyRwNx; InitialBytes = None }                // +63 MiB -> 64 MiB FuncTable
-               { UserVa = 0x528000200000L; Pages = 32256; Kind = LazyRwNx; InitialBytes = None } |]             // +126 MiB -> 128 MiB FuncTableMeta
+               { UserVa = 0x528000200000L; Pages = 32256; Kind = LazyRwNx; InitialBytes = None }                // +126 MiB -> 128 MiB FuncTableMeta
+               { UserVa = rjsLargeStackBaseVa; Pages = rjsLargeStackPages; Kind = LazyRwNx; InitialBytes = None } |] // 128 MiB JS stack
         | None -> [||]
     let extraPages = if rjsSeedOpt.IsSome then rjsExtraPages else 0
-    match VmProbe.openSessionWithSegments gate media extraSegs extraPages logFn with
+    let stackOverride =
+        if rjsSeedOpt.IsSome then Some (rjsLargeStackTop16, rjsLargeStackLimit)
+        else None
+    match VmProbe.openSessionWithSegmentsAndStack gate media extraSegs extraPages stackOverride logFn with
     | Error e -> Error e
     | Ok sess ->
         match rjsSeedOpt with
         | None ->
-            BrowserVmSlots.attach sess.State None engineQuery None None
+            BrowserVmSlots.attachFull sess.State None engineQuery None None timerHints fetchAsync
             Ok sess
         | Some (workerElf, seedReq) ->
             // Initialize GlobalLexicalEpoch = 1L at rjsGlobalsBaseVa.
@@ -237,11 +255,12 @@ let openSession
                     match moduleFetch with
                     | Some f -> f
                     | None -> fun _ -> Error "module fetch unavailable"
-                Some (Platform.VmDocumentSession.createModuleResolver
+                Some (Platform.VmDocumentSession.createModuleResolverWithSourceBase
                     fetcher
                     (fun cacheEntry mods edges entryIdx -> compileModuleGraph rjsSess cacheEntry mods edges entryIdx)
+                    (Platform.RjsInstaller.lookupSourceBase rjsSess)
                     logFn)
-            BrowserVmSlots.attach sess.State None engineQuery (Some compileScript) resolverOpt
+            BrowserVmSlots.attachFull sess.State None engineQuery (Some compileScript) resolverOpt timerHints fetchAsync
             sess.OnClose <-
                 Some (fun () ->
                     match workerOpt with

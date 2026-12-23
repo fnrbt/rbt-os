@@ -800,6 +800,15 @@ let dispatchSlot
         recordUnknownKey state key rdi rsi
         0L
 
+/// Patch the `mov rsp, imm64` (48 BC <imm64>) prologue at the start of an RVM1 entry shim page.
+let patchEntryShimStackTop (buf: byte[]) (newStackTop16: int64) : bool =
+    if buf.Length >= 10 && buf.[0] = 0x48uy && buf.[1] = 0xBCuy then
+        for i = 0 to 7 do
+            buf.[2 + i] <- byte ((newStackTop16 >>> (i * 8)) &&& 0xFFL)
+        true
+    else
+        false
+
 // ---- Kernel ring-3 runner --------------------------------------------------
 
 #if !HOST_TEST
@@ -901,11 +910,12 @@ let closeSession (sess: RvmSession) : unit =
 /// W^X sealing on code segments plus optional caller-supplied extra RW/WX segments,
 /// and return a reusable `RvmSession`.
 /// Note: borrows `media` without releasing it so callers retain ownership.
-let openSessionWithSegments
+let openSessionWithSegmentsAndStack
     (gate: Ring3Gate)
     (media: FrozenBuf)
     (extraSegments: SegmentSpec[])
     (extraPages: int)
+    (stackOverride: (int64 * int64) option)
     (logFn: string -> unit)
     : Result<RvmSession, string> =
     if media = noFrozenBuf then
@@ -981,6 +991,8 @@ let openSessionWithSegments
                     nextSegIdx <- nextSegIdx + 1
                 for ei = 0 to extraSegCount - 1 do
                     segSpecs.[nextSegIdx + ei] <- extraSegments.[ei]
+                // Keep img.StackVa for spawn validation (page-aligned PrivateRwNx);
+                // stackOverride switches RSP in the entry shim prologue before any call.
                 match spawn root segSpecs img.EntryVa img.StackVa with
                 | Error err ->
                     let reason =
@@ -1008,10 +1020,39 @@ let openSessionWithSegments
                         if not (copyFrozenRegion media sb ri r scratch pageBuf) then
                             loadOk <- false
                         elif r.Flags = flagCodeRx then
-                            match sealRegionRx sb ri with
-                            | Ok () -> ()
-                            | Error _ -> loadOk <- false
+                            if r.UserVa = img.EntryVa && r.DataLen >= 10 then
+                                match stackOverride with
+                                | Some (newTop16, _) ->
+                                    let patch10 = Array.zeroCreate<byte> 10
+                                    if not (bufFrozenCopyOut media (r.DataOffset * 1<bytes>) scratch 10<bytes>) then
+                                        loadOk <- false
+                                    else
+                                        for k = 0 to 9 do
+                                            patch10.[k] <- byte (kRd8 scratch (k * 1<bytes>))
+                                        if not (patchEntryShimStackTop patch10 newTop16) then
+                                            loadOk <- false
+                                        else
+                                            match writeDualCode sb ri 0 patch10 with
+                                            | Ok () -> ()
+                                            | Error _ -> loadOk <- false
+                                | None -> ()
+                            if loadOk then
+                                match sealRegionRx sb ri with
+                                | Ok () -> ()
+                                | Error _ -> loadOk <- false
                         ri <- ri + 1
+                    if loadOk then
+                        match stackOverride with
+                        | Some (newTop16, newLimit) ->
+                            let limBuf = Array.zeroCreate<byte> 8
+                            for i = 0 to 7 do
+                                limBuf.[i] <- byte ((newLimit >>> (i * 8)) &&& 0xFFL)
+                            match writeGuest sb 0x500000000240L limBuf 0 8 with
+                            | Ok () ->
+                                logFn ("[VM-PROBE] large stack top=0x" + u64ToHex newTop16 + " limit=0x" + u64ToHex newLimit)
+                            | Error _ ->
+                                loadOk <- false
+                        | None -> ()
                     if not loadOk then
                         revokeDomain root
                         pageFreeK scratch
@@ -1049,6 +1090,15 @@ let openSessionWithSegments
                             OnClose = None
                             Closed = false
                         }
+
+let openSessionWithSegments
+    (gate: Ring3Gate)
+    (media: FrozenBuf)
+    (extraSegments: SegmentSpec[])
+    (extraPages: int)
+    (logFn: string -> unit)
+    : Result<RvmSession, string> =
+    openSessionWithSegmentsAndStack gate media extraSegments extraPages None logFn
 
 let openSession (gate: Ring3Gate) (media: FrozenBuf) (logFn: string -> unit) : Result<RvmSession, string> =
     openSessionWithSegments gate media [||] 0 logFn
