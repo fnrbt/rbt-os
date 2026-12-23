@@ -283,6 +283,7 @@ typedef struct rbt_vfs_ops {
                       const char *new_rel_path);
     int64_t (*list)(void *user, uint64_t vfs_cap, const char *rel_path,
                     rbt_dirent_t *out_entries, size_t max_entries, uint64_t *out_total);
+    int     (*fsync)(void *user, uint64_t vfs_cap, int64_t handle);
 } rbt_vfs_ops_t;
 
 typedef struct rbt_stdio_ops {
@@ -503,6 +504,7 @@ int     rbt_posix_mkdir(rbt_posix_ctx_t *ctx, const char *path, uint32_t mode);
 int     rbt_posix_rmdir(rbt_posix_ctx_t *ctx, const char *path);
 int     rbt_posix_rename(rbt_posix_ctx_t *ctx, const char *oldpath, const char *newpath);
 int     rbt_posix_ftruncate(rbt_posix_ctx_t *ctx, int fd, int64_t length);
+int     rbt_posix_fsync(rbt_posix_ctx_t *ctx, int fd);
 int64_t rbt_posix_list(rbt_posix_ctx_t *ctx, const char *path,
                        rbt_dirent_t *out_entries, size_t max_entries, uint64_t *out_total);
 int     rbt_posix_close(rbt_posix_ctx_t *ctx, int fd);

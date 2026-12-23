@@ -36,13 +36,13 @@ extern "C" {
  */
 #define PGFS_SB_SLOT_A_LBA        0ULL
 #define PGFS_SB_SLOT_B_LBA        1ULL
-#define PGFS_TABLE_BLOCKS         32U         /* 32 * 4096 = 131072 bytes */
+#define PGFS_TABLE_BLOCKS         64U         /* 64 * 4096 = 262144 bytes */
 #define PGFS_TABLE_SLOT_A_LBA     2ULL
 #define PGFS_TABLE_SLOT_B_LBA     (PGFS_TABLE_SLOT_A_LBA + PGFS_TABLE_BLOCKS)
-#define PGFS_DATA_START_LBA       (PGFS_TABLE_SLOT_B_LBA + PGFS_TABLE_BLOCKS) /* 66 (even = 8 KiB aligned) */
+#define PGFS_DATA_START_LBA       (PGFS_TABLE_SLOT_B_LBA + PGFS_TABLE_BLOCKS) /* 130 (even = 8 KiB aligned) */
 
-#define PGFS_MAX_FILES            256U
-#define PGFS_MAX_FDS              64U
+#define PGFS_MAX_FILES            512U
+#define PGFS_MAX_FDS              128U
 #define PGFS_MAX_PATH             128U        /* Includes NUL terminator */
 #define PGFS_MAX_EXTENTS_PER_FILE 80U
 #define PGFS_MAX_FREE_RANGES      512U

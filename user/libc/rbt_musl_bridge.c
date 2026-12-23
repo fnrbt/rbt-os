@@ -70,6 +70,9 @@
 #define RBT_NR_DUP                32L
 #define RBT_NR_DUP2               33L
 #define RBT_NR_NANOSLEEP          35L
+#define RBT_NR_GETITIMER          36L
+#define RBT_NR_ALARM              37L
+#define RBT_NR_SETITIMER          38L
 #define RBT_NR_GETPID             39L
 #define RBT_NR_SOCKET             41L
 #define RBT_NR_CONNECT            42L
@@ -94,6 +97,7 @@
 #define RBT_NR_KILL               62L
 #define RBT_NR_UNAME              63L
 #define RBT_NR_FCNTL              72L
+#define RBT_NR_FLOCK              73L
 #define RBT_NR_FSYNC              74L
 #define RBT_NR_FDATASYNC          75L
 #define RBT_NR_TRUNCATE           76L
@@ -124,6 +128,7 @@
 #define RBT_NR_GETEUID            107L
 #define RBT_NR_GETEGID            108L
 #define RBT_NR_GETPPID            110L
+#define RBT_NR_SETSID             112L
 #define RBT_NR_GETGROUPS          115L
 #define RBT_NR_RT_SIGPENDING      127L
 #define RBT_NR_SIGALTSTACK        131L
@@ -164,13 +169,19 @@
 #define RBT_NR_PSELECT6           270L
 #define RBT_NR_PPOLL              271L
 #define RBT_NR_SET_ROBUST_LIST    273L
+#define RBT_NR_SYNC_FILE_RANGE    277L
 #define RBT_NR_EPOLL_PWAIT        281L
+#define RBT_NR_SIGNALFD           282L
 #define RBT_NR_EVENTFD            284L
+#define RBT_NR_FALLOCATE          285L
 #define RBT_NR_ACCEPT4            288L
+#define RBT_NR_SIGNALFD4          289L
 #define RBT_NR_EVENTFD2           290L
 #define RBT_NR_EPOLL_CREATE1      291L
 #define RBT_NR_DUP3               292L
 #define RBT_NR_PIPE2              293L
+#define RBT_NR_PREADV             295L
+#define RBT_NR_PWRITEV            296L
 #define RBT_NR_PRLIMIT64          302L
 #define RBT_NR_RENAMEAT2          316L
 #define RBT_NR_GETRANDOM          318L
@@ -314,6 +325,11 @@ struct rbt_kiovec {
 struct rbt_ktimeval {
     int64_t tv_sec;
     int64_t tv_usec;
+};
+
+struct rbt_kitimerval {
+    struct rbt_ktimeval it_interval;
+    struct rbt_ktimeval it_value;
 };
 
 struct rbt_kwinsize {
@@ -994,7 +1010,9 @@ enum {
     RBT_PROC_SELF_STATUS,
     RBT_PROC_SELF_MAPS,
     RBT_PROC_SELF_EXE,
-    RBT_PROC_SYS_CPU_RANGE
+    RBT_PROC_SYS_CPU_RANGE,
+    RBT_PROC_ETC_PASSWD,
+    RBT_PROC_ETC_GROUP
 };
 
 static bool match_proc_pid_prefix(const char *path, const char **out_rest) {
@@ -1033,6 +1051,12 @@ static int classify_proc_path(const char *path) {
         strcmp(path, "/sys/devices/system/cpu/present") == 0) {
         return RBT_PROC_SYS_CPU_RANGE;
     }
+    if (strcmp(path, "/etc/passwd") == 0) {
+        return RBT_PROC_ETC_PASSWD;
+    }
+    if (strcmp(path, "/etc/group") == 0) {
+        return RBT_PROC_ETC_GROUP;
+    }
     if (strncmp(path, "/proc/", 6U) != 0) {
         return RBT_PROC_NONE;
     }
@@ -1055,10 +1079,12 @@ static int classify_synth_path(const char *path) {
     if (path == NULL) return 0;
     if (strcmp(path, "/proc") == 0 ||
         strcmp(path, "/proc/self") == 0 ||
+        strcmp(path, "/etc") == 0 ||
         strcmp(path, "/app") == 0) {
         return 1; /* synthetic directory */
     }
-    if (strcmp(path, RBT_LX_PROC_EXE_PATH) == 0) {
+    if (strcmp(path, RBT_LX_PROC_EXE_PATH) == 0 ||
+        strcmp(path, "/app/postgres") == 0) {
         return 2; /* synthetic executable regular file */
     }
     return 0;
@@ -1144,6 +1170,18 @@ static size_t format_proc_content(int kind, char *dst, size_t cap) {
         break;
     case RBT_PROC_SYS_CPU_RANGE:
         sb_puts(&sb, "0\n");
+        break;
+    case RBT_PROC_ETC_PASSWD:
+        sb_puts(&sb, "postgres:x:");
+        sb_putu(&sb, g_state.uid);
+        sb_puts(&sb, ":");
+        sb_putu(&sb, g_state.gid);
+        sb_puts(&sb, ":postgres:/pgdata:/bin/sh\n");
+        break;
+    case RBT_PROC_ETC_GROUP:
+        sb_puts(&sb, "postgres:x:");
+        sb_putu(&sb, g_state.gid);
+        sb_puts(&sb, ":postgres\n");
         break;
     default:
         break;
@@ -2293,6 +2331,45 @@ static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, lo
         if (is_proc_fd((int)a1)) return -EACCES;
         return sys_writev_impl(posix, (int)a1, (const struct rbt_kiovec *)(uintptr_t)a2, (int)a3);
 
+    case RBT_NR_PREADV:
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = (int)a1;
+            const struct rbt_kiovec *iov = (const struct rbt_kiovec *)(uintptr_t)a2;
+            int iovcnt = (int)a3;
+            int64_t off = (int64_t)(((uint64_t)(uint32_t)a5 << 32) | (uint64_t)(uint32_t)a4);
+            if (off < 0 || iovcnt < 0 || (iovcnt > 0 && iov == NULL)) return -EINVAL;
+            long total = 0;
+            for (int i = 0; i < iovcnt; i++) {
+                if (iov[i].iov_len == 0U) continue;
+                int64_t r = rbt_posix_pread(posix, fd, iov[i].iov_base, iov[i].iov_len, off + total);
+                if (r < 0) return (total > 0) ? total : posix_fail(posix);
+                total += (long)r;
+                if ((size_t)r < iov[i].iov_len) break;
+            }
+            return total;
+        }
+
+    case RBT_NR_PWRITEV:
+        if (is_proc_fd((int)a1)) return -EACCES;
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = (int)a1;
+            const struct rbt_kiovec *iov = (const struct rbt_kiovec *)(uintptr_t)a2;
+            int iovcnt = (int)a3;
+            int64_t off = (int64_t)(((uint64_t)(uint32_t)a5 << 32) | (uint64_t)(uint32_t)a4);
+            if (off < 0 || iovcnt < 0 || (iovcnt > 0 && iov == NULL)) return -EINVAL;
+            long total = 0;
+            for (int i = 0; i < iovcnt; i++) {
+                if (iov[i].iov_len == 0U) continue;
+                int64_t r = rbt_posix_pwrite(posix, fd, iov[i].iov_base, iov[i].iov_len, off + total);
+                if (r < 0) return (total > 0) ? total : posix_fail(posix);
+                total += (long)r;
+                if ((size_t)r < iov[i].iov_len) break;
+            }
+            return total;
+        }
+
     case RBT_NR_PREAD64:
         if (is_proc_fd((int)a1)) {
             if ((int64_t)a4 < 0) return -EINVAL;
@@ -3008,13 +3085,60 @@ static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, lo
             return (efd < 0) ? posix_fail(posix) : (long)efd;
         }
 
-    case RBT_NR_FSYNC:
-    case RBT_NR_FDATASYNC:
+    case RBT_NR_SIGNALFD:
+    case RBT_NR_SIGNALFD4:
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = (int)a1;
+            if (fd >= 0) {
+                return (long)fd; /* Mask update on existing signalfd */
+            }
+            uint32_t flags = (n == RBT_NR_SIGNALFD) ? 0U : (uint32_t)a4;
+            int efd = rbt_posix_eventfd(posix, 0U,
+                                        (flags & (RBT_O_NONBLOCK | RBT_O_CLOEXEC)));
+            return (efd < 0) ? posix_fail(posix) : (long)efd;
+        }
+
+    case RBT_NR_FLOCK:
         if (posix == NULL) return -EACCES;
         {
             rbt_stat_t st;
             if (rbt_posix_fstat(posix, (int)a1, &st) != 0) {
                 return posix_fail(posix);
+            }
+            return 0L; /* Single-owner BlockLease capability */
+        }
+
+    case RBT_NR_FSYNC:
+    case RBT_NR_FDATASYNC:
+    case RBT_NR_SYNC_FILE_RANGE:
+        if (posix == NULL) return -EACCES;
+        {
+            if (rbt_posix_fsync(posix, (int)a1) != 0) {
+                return posix_fail(posix);
+            }
+            return 0L;
+        }
+
+    case RBT_NR_FALLOCATE:
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = (int)a1;
+            int mode = (int)a2;
+            int64_t off = (int64_t)a3;
+            int64_t len = (int64_t)a4;
+            if (off < 0 || len <= 0) return -EINVAL;
+            if (mode != 0) return -ENOSYS;
+            rbt_stat_t st;
+            if (rbt_posix_fstat(posix, fd, &st) != 0) {
+                return posix_fail(posix);
+            }
+            if (off > INT64_MAX - len) return -EINVAL;
+            int64_t end = off + len;
+            if (end > st.st_size) {
+                if (rbt_posix_ftruncate(posix, fd, end) != 0) {
+                    return posix_fail(posix);
+                }
             }
             return 0L;
         }
@@ -3477,6 +3601,29 @@ static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, lo
             si->mem_unit = 1U;
             return 0L;
         }
+
+    case RBT_NR_GETITIMER:
+        {
+            struct rbt_kitimerval *curr = (struct rbt_kitimerval *)(uintptr_t)a2;
+            if (curr == NULL) return -EFAULT;
+            (void)memset(curr, 0, sizeof(*curr));
+            return 0L;
+        }
+
+    case RBT_NR_SETITIMER:
+        {
+            struct rbt_kitimerval *old = (struct rbt_kitimerval *)(uintptr_t)a3;
+            if (old != NULL) {
+                (void)memset(old, 0, sizeof(*old));
+            }
+            return 0L;
+        }
+
+    case RBT_NR_ALARM:
+        return 0L;
+
+    case RBT_NR_SETSID:
+        return g_state.pid;
 
     case 124L: /* getsid */
         return g_state.pid;

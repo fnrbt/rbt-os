@@ -1923,6 +1923,20 @@ int rbt_posix_ftruncate(rbt_posix_ctx_t *ctx, int fd, int64_t length) {
     }
 }
 
+int rbt_posix_fsync(rbt_posix_ctx_t *ctx, int fd) {
+    rbt_ofd_t *ofd = fd_get(ctx, fd, NULL);
+    if (!ofd) return set_err(ctx, EBADF);
+    if (ofd->kind == RBT_FD_VFS && ofd->mount && ofd->mount->u.vfs.fsync) {
+        int rc = ofd->mount->u.vfs.fsync(ofd->mount->ops_user,
+                                         ofd->mount->cap_handle,
+                                         ofd->backing_handle);
+        if (rc < 0) return set_err(ctx, -rc);
+        if (rc > 0) return set_err(ctx, rc);
+    }
+    clear_err(ctx);
+    return 0;
+}
+
 int64_t rbt_posix_list(rbt_posix_ctx_t *ctx, const char *path,
                        rbt_dirent_t *out_entries, size_t max_entries, uint64_t *out_total) {
     if (!ctx || !ctx->initialized) return set_err64(ctx, EINVAL);
