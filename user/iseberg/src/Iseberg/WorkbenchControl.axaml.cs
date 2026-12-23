@@ -407,6 +407,7 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
                 if (Completion?.TextArea == ConsoleEditor.TextArea) Completion.Close();
                 ConsoleEditor.TextArea.TextView.Redraw();
                 ConsoleEditor.ScrollToEnd();
+                Dispatcher.UIThread.Post(() => ConsoleEditor.ScrollToEnd(), DispatcherPriority.Render);
             }
         }
         RefreshState();

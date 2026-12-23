@@ -133,7 +133,7 @@ public sealed class CapVfsProvider : NavigationCmdletProvider, IContentCmdletPro
         var rel = NormalizeToRel(path);
         var st = vfs.Stat(rel);
         var name = string.IsNullOrEmpty(rel) ? string.Empty : rel.Split('/')[^1];
-        WriteItemObject(ToItemInfo(name, rel, st.Kind, st.Size), FormatFullPath(rel), st.Kind == CapVfsKind.Dir);
+        WriteItemObject(WrapDisplay(ToItemInfo(name, rel, st.Kind, st.Size)), FormatFullPath(rel), st.Kind == CapVfsKind.Dir);
     }
 
     protected override void GetChildItems(string path, bool recurse)
@@ -144,7 +144,7 @@ public sealed class CapVfsProvider : NavigationCmdletProvider, IContentCmdletPro
         if (st.Kind != CapVfsKind.Dir)
         {
             var leaf = rel.Split('/')[^1];
-            WriteItemObject(ToItemInfo(leaf, rel, st.Kind, st.Size), FormatFullPath(rel), false);
+            WriteItemObject(WrapDisplay(ToItemInfo(leaf, rel, st.Kind, st.Size)), FormatFullPath(rel), false);
             return;
         }
 
@@ -152,7 +152,7 @@ public sealed class CapVfsProvider : NavigationCmdletProvider, IContentCmdletPro
         {
             var childRel = string.IsNullOrEmpty(rel) ? entry.Name : $"{rel}/{entry.Name}";
             var isDir = entry.Kind == CapVfsKind.Dir;
-            WriteItemObject(ToItemInfo(entry.Name, childRel, entry.Kind, entry.Size), FormatFullPath(childRel), isDir);
+            WriteItemObject(WrapDisplay(ToItemInfo(entry.Name, childRel, entry.Kind, entry.Size)), FormatFullPath(childRel), isDir);
             if (recurse && isDir)
                 GetChildItems(childRel, true);
         }
@@ -483,6 +483,17 @@ public sealed class CapVfsProvider : NavigationCmdletProvider, IContentCmdletPro
         Kind = kind,
         Size = size
     };
+
+    private static PSObject WrapDisplay(CapVfsItemInfo item)
+    {
+        var ps = PSObject.AsPSObject(item);
+        ps.Members.Remove("PSStandardMembers");
+        var std = new PSMemberSet(
+            "PSStandardMembers",
+            new PSMemberInfo[] { new PSPropertySet("DefaultDisplayPropertySet", new[] { "Mode", "Size", "Name" }) });
+        ps.Members.Add(std);
+        return ps;
+    }
 
     private static string GetLeaf(string rel)
     {

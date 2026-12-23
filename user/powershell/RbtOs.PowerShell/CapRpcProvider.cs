@@ -203,7 +203,7 @@ public sealed class CapRpcProvider : NavigationCmdletProvider, IContentCmdletPro
 
         var sig = proxy.ResolveMember(parts[1])
             ?? throw new InvalidOperationException($"CapRpc method '{parts[0]}.{parts[1]}' not found.");
-        WriteItemObject(ToMethodInfo(parts[0], sig), FormatFullPath($"{parts[0]}/{sig.Name}"), false);
+        WriteItemObject(WrapDisplay(ToMethodInfo(parts[0], sig), "Id", "Name", "Input", "Output"), FormatFullPath($"{parts[0]}/{sig.Name}"), false);
     }
 
     protected override void GetChildItems(string path, bool recurse)
@@ -225,7 +225,7 @@ public sealed class CapRpcProvider : NavigationCmdletProvider, IContentCmdletPro
                     Handle = proxy.Handle,
                     Proxy = proxy
                 };
-                WriteItemObject(info, FormatFullPath(name), true);
+                WriteItemObject(WrapDisplay(info, "Name", "Interface", "Members", "Handle"), FormatFullPath(name), true);
                 if (recurse)
                     GetChildItems(name, true);
             }
@@ -239,14 +239,14 @@ public sealed class CapRpcProvider : NavigationCmdletProvider, IContentCmdletPro
         {
             foreach (var sig in drive.Client.DescribeMembers(svcProxy.Handle))
             {
-                WriteItemObject(ToMethodInfo(parts[0], sig), FormatFullPath($"{parts[0]}/{sig.Name}"), false);
+                WriteItemObject(WrapDisplay(ToMethodInfo(parts[0], sig), "Id", "Name", "Input", "Output"), FormatFullPath($"{parts[0]}/{sig.Name}"), false);
             }
             return;
         }
 
         var methodSig = svcProxy.ResolveMember(parts[1])
             ?? throw new InvalidOperationException($"CapRpc method '{parts[0]}.{parts[1]}' not found.");
-        WriteItemObject(ToMethodInfo(parts[0], methodSig), FormatFullPath($"{parts[0]}/{methodSig.Name}"), false);
+        WriteItemObject(WrapDisplay(ToMethodInfo(parts[0], methodSig), "Id", "Name", "Input", "Output"), FormatFullPath($"{parts[0]}/{methodSig.Name}"), false);
     }
 
     protected override void GetChildNames(string path, ReturnContainers returnContainers)
@@ -401,6 +401,17 @@ public sealed class CapRpcProvider : NavigationCmdletProvider, IContentCmdletPro
         Input = sig.Input,
         Output = sig.Output
     };
+
+    private static PSObject WrapDisplay(object item, params string[] defaultProperties)
+    {
+        var ps = PSObject.AsPSObject(item);
+        ps.Members.Remove("PSStandardMembers");
+        var std = new PSMemberSet(
+            "PSStandardMembers",
+            new PSMemberInfo[] { new PSPropertySet("DefaultDisplayPropertySet", defaultProperties) });
+        ps.Members.Add(std);
+        return ps;
+    }
 
     private sealed class LinesContentReader : IContentReader
     {

@@ -131,8 +131,8 @@
         </DataTemplate>
       </TabStrip.ItemTemplate>
     </TabStrip>
-    <Grid Grid.Row="3" x:Name="OuterGrid" ColumnDefinitions="*,5,290,0,0">
-      <Grid x:Name="PaneGrid" RowDefinitions="3*,5,2*" ColumnDefinitions="*">
+    <Grid Grid.Row="3" x:Name="OuterGrid" ColumnDefinitions="*,5,220,0,0">
+      <Grid x:Name="PaneGrid" RowDefinitions="2*,5,3*" ColumnDefinitions="*">
         <Grid x:Name="ScriptPane" RowDefinitions="Auto,*,Auto" Background="White">
           <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Background="{DynamicResource ControlBrush}">
             <TabStrip x:Name="FileTabs" ItemsSource="{Binding SelectedSession.Files}" SelectedItem="{Binding SelectedSession.SelectedFile, Mode=OneWay}" SelectionChanged="OnFileChanged">
@@ -154,7 +154,7 @@
         <Grid x:Name="ConsolePane" Grid.Row="2" RowDefinitions="*,Auto" Background="#012456">
           <editor:AccessibleTextEditor x:Name="ConsoleEditor"
                            FontFamily="Liberation Mono, Consolas, Cascadia Code, DejaVu Sans Mono, Menlo, monospace"
-                           FontSize="16" Background="#012456" Foreground="White"
+                           FontSize="12" Background="#012456" Foreground="White"
                            WordWrap="True" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
                            AutomationProperties.Name="PowerShell console" />
           <Border Grid.Row="1" x:Name="ProgressPanel" IsVisible="False" Background="{DynamicResource ControlBrush}" Padding="8,4" VerticalAlignment="Bottom">
@@ -214,7 +214,7 @@
           </Grid>
           <Grid Grid.Row="1" ColumnDefinitions="Auto,*" Margin="0,0,0,7">
             <TextBlock Text="{local:Ui Modules}" VerticalAlignment="Center" Margin="0,0,6,0" />
-            <ComboBox x:Name="ModuleFilter" Grid.Column="1" SelectionChanged="OnCommandFilterChanged" MinHeight="26" HorizontalAlignment="Stretch" AutomationProperties.Name="{local:Ui Modules}" />
+            <ComboBox x:Name="ModuleFilter" Grid.Column="1" SelectionChanged="OnCommandFilterChanged" MinHeight="22" HorizontalAlignment="Stretch" AutomationProperties.Name="{local:Ui Modules}" />
           </Grid>
           <TextBox Grid.Row="2" x:Name="CommandSearch" PlaceholderText="{local:Ui Name}" TextChanged="OnCommandSearchChanged" Margin="0,0,0,7" AutomationProperties.Name="Command search" />
           <ListBox Grid.Row="3" x:Name="CommandList" Background="{DynamicResource WindowBrush}" BorderThickness="1" BorderBrush="{DynamicResource BorderBrush}" SelectionChanged="OnCommandSelected" DoubleTapped="OnInsertCommand" AutomationProperties.Name="{local:Ui CommandsTitle}">

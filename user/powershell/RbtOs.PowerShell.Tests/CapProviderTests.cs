@@ -316,6 +316,15 @@ public sealed class CapProviderTests
             Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
             Assert.Equal(new[] { "apps:AppManager/1", "fonts:Fonts/1", "clock:Clock/1" }, svcs);
 
+            // DefaultDisplayPropertySet renders a compact table without PSParentPath clutter
+            ps.Commands.Clear();
+            ps.AddScript("Get-ChildItem 'cap:\\' | Out-String");
+            var svcTable = ps.Invoke().Select(o => o.ToString()).Single();
+            Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
+            Assert.Contains("Interface", svcTable);
+            Assert.Contains("Fonts/1", svcTable);
+            Assert.DoesNotContain("PSParentPath", svcTable);
+
             // Get-ChildItem cap:\fonts
             ps.Commands.Clear();
             ps.AddScript("Get-ChildItem 'cap:\\fonts' | Select-Object -ExpandProperty Name");

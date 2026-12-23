@@ -211,9 +211,9 @@ internal sealed class WorkbenchRawUi(Action clear) : PSHostRawUserInterface
     public override Coordinates CursorPosition { get => new(0, 0); set => throw Unsupported(); }
     public override Coordinates WindowPosition { get => new(0, 0); set => throw Unsupported(); }
     public override int CursorSize { get => 25; set => throw Unsupported(); }
-    public override Size BufferSize { get => new(120, 3000); set => throw Unsupported(); }
-    public override Size WindowSize { get => new(120, 40); set => throw Unsupported(); }
-    public override Size MaxWindowSize => new(120, 40);
+    public override Size BufferSize { get => new(90, 3000); set => throw Unsupported(); }
+    public override Size WindowSize { get => new(90, 40); set => throw Unsupported(); }
+    public override Size MaxWindowSize => new(90, 40);
     public override Size MaxPhysicalWindowSize => MaxWindowSize;
     public override bool KeyAvailable => false;
     public override string WindowTitle { get; set; } = "Iseberg";
