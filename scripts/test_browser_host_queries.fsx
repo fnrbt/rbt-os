@@ -674,5 +674,71 @@ let (urlHdr, _) = call stA (fun b ->
     wrByte b 29; wrInt b 8; wrInt b 20; wrInt b 20; wrStr b "image/png")
 checkEq "canvas toDataUrl returns clean error tag 2" urlHdr.[0] 2uy
 
+// Positive-ID canvas-to-canvas Drawing.Image blit (matches CanvasBacking.fs:546)
+let (posBlitHdr, _) = call stA (fun b ->
+    wrByte b 27; wrBool b true; wrInt b 2
+    // Fill canvas #10 (16x16) with solid red
+    wrByte b 1; wrInt b 10; wrInt b 16; wrInt b 16
+    wrFloat b 1.0; wrFloat b 0.0; wrFloat b 0.0; wrFloat b 1.0; wrFloat b 0.0; wrFloat b 0.0
+    wrInt b 0
+    wrByte b 0 // Drawing.Fill
+    wrPath b (rectPath 0.0 0.0 16.0 16.0)
+    wrBool b false
+    wrByte b 255; wrByte b 0; wrByte b 0; wrByte b 255
+    // Blit canvas #10 (POSITIVE srcId=10) onto canvas #20 (16x16)
+    wrByte b 1; wrInt b 20; wrInt b 16; wrInt b 16
+    wrFloat b 1.0; wrFloat b 0.0; wrFloat b 0.0; wrFloat b 1.0; wrFloat b 0.0; wrFloat b 0.0
+    wrInt b 0
+    wrByte b 3 // Drawing.Image
+    wrInt b 10
+    wrFloat b 0.0; wrFloat b 0.0; wrFloat b 16.0; wrFloat b 16.0
+    wrFloat b 0.0; wrFloat b 0.0; wrFloat b 16.0; wrFloat b 16.0
+    wrBool b false; wrFloat b 1.0)
+checkEq "canvas positive-id blit reply tag 9" posBlitHdr.[0] 9uy
+let (_, redBlitPx) = call stA (fun b ->
+    wrByte b 28; wrInt b 20; wrInt b 16; wrInt b 16
+    wrInt b 8; wrInt b 8; wrInt b 1; wrInt b 1)
+checkEq "canvas positive-id blit red pixel (8,8)" redBlitPx (Some [| 255uy; 0uy; 0uy; 255uy |])
+
+// 1px StrokePath rectangle under 4x AA has non-zero alpha on all 4 edges
+let (stkHdr, _) = call stA (fun b ->
+    wrByte b 27; wrBool b true; wrInt b 1
+    wrByte b 1; wrInt b 21; wrInt b 16; wrInt b 16
+    wrFloat b 1.0; wrFloat b 0.0; wrFloat b 0.0; wrFloat b 1.0; wrFloat b 0.0; wrFloat b 0.0
+    wrInt b 0
+    wrByte b 1 // Drawing.Stroke
+    wrPath b (rectPath 2.0 2.0 10.0 10.0)
+    wrByte b 0; wrByte b 0; wrByte b 255; wrByte b 255
+    wrFloat b 1.0
+    wrStr b "butt"; wrStr b "miter"; wrFloat b 4.0
+    wrInt b 0; wrFloat b 0.0)
+checkEq "canvas 1px stroke reply tag 9" stkHdr.[0] 9uy
+let (_, stkPix) = call stA (fun b ->
+    wrByte b 28; wrInt b 21; wrInt b 16; wrInt b 16
+    wrInt b 0; wrInt b 0; wrInt b 16; wrInt b 16)
+let stkArr = match stkPix with Some b -> b | None -> [||]
+let stkAlpha x y = stkArr.[(y * 16 + x) * 4 + 3]
+check "canvas 1px stroke top edge alpha > 0" (stkAlpha 7 2 > 0uy)
+check "canvas 1px stroke bottom edge alpha > 0" (stkAlpha 7 12 > 0uy)
+check "canvas 1px stroke left edge alpha > 0" (stkAlpha 2 7 > 0uy)
+check "canvas 1px stroke right edge alpha > 0" (stkAlpha 12 7 > 0uy)
+
+// Drawing.Text decodes glyphs and invokes ResolveCanvasFont(face, ppem)
+let mutable seenFont : (int * int) option = None
+stA.ResolveCanvasFont <- fun face ppem -> seenFont <- Some (face, ppem); None
+let (txtHdr, _) = call stA (fun b ->
+    wrByte b 27; wrBool b true; wrInt b 1
+    wrByte b 1; wrInt b 22; wrInt b 16; wrInt b 16
+    wrFloat b 1.0; wrFloat b 0.0; wrFloat b 0.0; wrFloat b 1.0; wrFloat b 0.0; wrFloat b 0.0
+    wrInt b 0
+    wrByte b 4 // Drawing.Text
+    wrInt b 1
+    wrFloat b 14.0; wrInt b 3; wrInt b 400; wrInt b 1
+    wrInt b 65; wrFloat b 2.0; wrFloat b 12.0
+    wrByte b 0; wrByte b 0; wrByte b 0; wrByte b 255
+    wrBool b false)
+checkEq "canvas text run reply tag 9" txtHdr.[0] 9uy
+checkEq "canvas text invokes ResolveCanvasFont(3, 14)" seenFont (Some (3, 14))
+
 printfn "test_browser_host_queries: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

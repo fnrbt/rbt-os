@@ -161,7 +161,9 @@ let openSession
                { UserVa = 0x540000800000L; Pages = 63488; Kind = LazyRwNx; InitialBytes = None }                // +248 MiB -> 256 MiB ShapeTable
                { UserVa = 0x520000100000L; Pages = 16128; Kind = LazyRwNx; InitialBytes = None }                // +63 MiB -> 64 MiB FuncTable
                { UserVa = 0x528000200000L; Pages = 32256; Kind = LazyRwNx; InitialBytes = None }                // +126 MiB -> 128 MiB FuncTableMeta
-               { UserVa = rjsLargeStackBaseVa; Pages = rjsLargeStackPages; Kind = LazyRwNx; InitialBytes = None } |] // 128 MiB JS stack
+               { UserVa = rjsLargeStackBaseVa; Pages = rjsLargeStackPages; Kind = LazyRwNx; InitialBytes = None } // 128 MiB JS stack
+               { UserVa = 0x5600C0100000L; Pages = 3840; Kind = LazyRwNx; InitialBytes = None } // +15 MiB -> 16 MiB GcObjectBits
+               { UserVa = 0x5600C1100000L; Pages = 3840; Kind = LazyRwNx; InitialBytes = None } |] // +15 MiB -> 16 MiB GcObjectCover
         | None -> [||]
     let extraPages = if rjsSeedOpt.IsSome then rjsExtraPages else 0
     let stackOverride =

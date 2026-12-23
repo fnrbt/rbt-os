@@ -216,6 +216,35 @@ let private mathCbrt (x: float) : float =
             g <- (2.0 * g + a / (g * g)) / 3.0
         if neg then -g else g
 
+let private mathPow (x: float) (y: float) : float =
+    if System.Double.IsNaN y then System.Double.NaN
+    elif y = 0.0 then 1.0
+    elif System.Double.IsNaN x then System.Double.NaN
+    elif System.Double.IsInfinity y then
+        let ax = abs x
+        if ax = 1.0 then System.Double.NaN
+        elif (ax > 1.0 && y > 0.0) || (ax < 1.0 && y < 0.0) then System.Double.PositiveInfinity
+        else 0.0
+    elif x > 0.0 then
+        if y = 1.0 then x
+        elif y = 2.0 then x * x
+        elif y = 0.5 then sqrt x
+        else Rbt.Stdlib.Trig.pow x y
+    elif x = 0.0 then
+        if y < 0.0 then System.Double.PositiveInfinity else 0.0
+    else
+        // x < 0.0: defined for finite integer exponents per IEEE-754 / ECMA-262
+        let ay = abs y
+        let isInt = ay >= 4503599627370496.0 || float (int64 y) = y
+        if not isInt then System.Double.NaN
+        else
+            let isOdd = ay < 4503599627370496.0 && (int64 y &&& 1L) <> 0L
+            let mag =
+                if y = 1.0 then -x
+                elif y = 2.0 then x * x
+                else Rbt.Stdlib.Trig.pow (-x) y
+            if isOdd then -mag else mag
+
 let private dispatchLibm (name: string) (rdi: int64) (rsi: int64) : int64 option =
     let x = System.BitConverter.Int64BitsToDouble rdi
     let y = System.BitConverter.Int64BitsToDouble rsi
@@ -228,7 +257,7 @@ let private dispatchLibm (name: string) (rdi: int64) (rsi: int64) : int64 option
     | "acos" -> boxF (Rbt.Stdlib.Trig.acos x)
     | "atan" -> boxF (Rbt.Stdlib.Trig.atan2 x 1.0)
     | "atan2" -> boxF (Rbt.Stdlib.Trig.atan2 x y)
-    | "pow" -> boxF (Rbt.Stdlib.Trig.pow x y)
+    | "pow" -> boxF (mathPow x y)
     | "exp" -> boxF (mathExp x)
     | "expm1" -> boxF (mathExpm1 x)
     | "log" -> boxF (mathLn x)

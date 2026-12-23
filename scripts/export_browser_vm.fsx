@@ -1,11 +1,11 @@
 #load "/home/dave/Dev/rbt-compiler/stdlib/Trig.fs"
 #load "/home/dave/Dev/browser/platform/src/SnapshotLoader.fs"
-#load "/home/dave/Dev/rbt-os/user/browser/RjsAbi.fs"
+#load "/home/dave/Dev/browser/platform/src/RjsAbi.fs"
 
 open System
 open System.IO
 open Platform.SnapshotLoader
-open RjsAbi
+open Platform.RjsAbi
 
 let snapPath = "/home/dave/Dev/browser/app/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap"
 let rvm1Out = "/home/dave/Dev/rbt-os/.cache/browser-vm.rvm1"

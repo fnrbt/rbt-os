@@ -1646,7 +1646,8 @@ type HostQueryState =
       mutable SubresourceChanged: bool
       FetchUrl: string -> Result<string * int * string * byte[], string>
       FillRandom: byte[] -> int -> bool
-      ResolveExternalImage: int -> (int * int * Rbt.Renderer.Types.Framebuffer) option }
+      ResolveExternalImage: int -> (int * int * Rbt.Renderer.Types.Framebuffer) option
+      mutable ResolveCanvasFont: int -> int -> Rbt.Renderer.Text.FontData option }
 
 let createHostQueryState
     (storageNamespace: string)
@@ -1667,7 +1668,8 @@ let createHostQueryState
       SubresourceChanged = false
       FetchUrl = fetchUrl
       FillRandom = fillRandom
-      ResolveExternalImage = resolveExternalImage }
+      ResolveExternalImage = resolveExternalImage
+      ResolveCanvasFont = fun _ _ -> None }
 
 let private hAllocId (st: HostQueryState) : int =
     st.NextIdbId <- st.NextIdbId + 1
@@ -2737,12 +2739,23 @@ let private hRdCanvasPen (r: WireReader) : Result<Rbt.Renderer.Types.StrokeStyle
     | _, _, _, _, _, Error e -> Error e
     | _ -> Error "Invalid canvas pen dash length"
 
-let private hSkipCanvasTextRun (r: WireReader) : Result<unit, string> =
+let private hRdCanvasTextRun (r: WireReader) : Result<float * int * Rbt.Renderer.Text.PositionedGlyph[], string> =
     match wrFloat r, wrInt r, wrInt r, wrInt r with
-    | Ok _, Ok _, Ok _, Ok n when n >= 0 && n <= wrRemaining r / 20 ->
-        let bytes = n * 20
-        r.Pos <- r.Pos + bytes
-        Ok ()
+    | Ok fontSize, Ok face, Ok _weight, Ok n when n >= 0 && n <= wrRemaining r / 20 ->
+        let glyphs = Array.zeroCreate<Rbt.Renderer.Text.PositionedGlyph> n
+        let mutable err : string option = None
+        let mutable i = 0
+        while err.IsNone && i < n do
+            match wrInt r, wrFloat r, wrFloat r with
+            | Ok gid, Ok x, Ok y ->
+                glyphs.[i] <- { GlyphId = gid; X = x; Y = y; XAdv = 0.0 }
+            | Error e, _, _ -> err <- Some e
+            | _, Error e, _ -> err <- Some e
+            | _, _, Error e -> err <- Some e
+            i <- i + 1
+        match err with
+        | Some e -> Error e
+        | None -> Ok (fontSize, face, glyphs)
     | Error e, _, _, _ -> Error e
     | _, Error e, _, _ -> Error e
     | _, _, Error e, _ -> Error e
@@ -2819,7 +2832,7 @@ let private hExecCanvasOps (st: HostQueryState) (r: WireReader) : Result<unit, s
                                 match hEnsureCanvas st nodeId w h with
                                 | Some surf ->
                                     let rule = if evenOdd then Rbt.Renderer.Types.EvenOdd else Rbt.Renderer.Types.NonZero
-                                    let cmds = hWrapCanvasCmd mat clips [ Rbt.Renderer.Cmd.FillPath (path, Rbt.Renderer.Types.Solid col, rule) ]
+                                    let cmds = hWrapCanvasCmd mat clips [ Rbt.Renderer.Cmd.AntiAlias (4, [ Rbt.Renderer.Cmd.FillPath (path, Rbt.Renderer.Types.Solid col, rule) ]) ]
                                     for cmd in cmds do Rbt.Renderer.Raster.dispatch surf.Fb cmd
                                 | None -> ()
                             | Error e, _, _ -> err <- Some e
@@ -2830,7 +2843,7 @@ let private hExecCanvasOps (st: HostQueryState) (r: WireReader) : Result<unit, s
                             | Ok path, Ok pen ->
                                 match hEnsureCanvas st nodeId w h with
                                 | Some surf ->
-                                    let cmds = hWrapCanvasCmd mat clips [ Rbt.Renderer.Cmd.StrokePath (path, pen) ]
+                                    let cmds = hWrapCanvasCmd mat clips [ Rbt.Renderer.Cmd.AntiAlias (4, [ Rbt.Renderer.Cmd.StrokePath (path, pen) ]) ]
                                     for cmd in cmds do Rbt.Renderer.Raster.dispatch surf.Fb cmd
                                 | None -> ()
                             | Error e, _ -> err <- Some e
@@ -2865,24 +2878,42 @@ let private hExecCanvasOps (st: HostQueryState) (r: WireReader) : Result<unit, s
                             | Error e -> err <- Some e
                         | Ok 3 ->
                             match wrInt r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrBool r, wrFloat r with
-                            | Ok srcId, Ok sx, Ok sy, Ok sw, Ok sh, Ok dx, Ok dy, Ok dw, Ok dh, Ok smooth, Ok _alpha ->
-                                match hEnsureCanvas st nodeId w h with
-                                | Some surf ->
-                                    let srcOpt =
-                                        if srcId < 0 then tryGetCanvasFramebuffer st (-srcId)
-                                        else st.ResolveExternalImage srcId
-                                    match srcOpt with
-                                    | Some (_, _, srcFb) ->
-                                        let cmd =
-                                            Rbt.Renderer.Cmd.DrawImage (
-                                                srcFb,
-                                                Rbt.Renderer.Types.rect sx sy sw sh,
-                                                Rbt.Renderer.Types.rect dx dy dw dh,
-                                                smooth)
-                                        let cmds = hWrapCanvasCmd mat clips [ cmd ]
-                                        for c in cmds do Rbt.Renderer.Raster.dispatch surf.Fb c
+                            | Ok srcId, Ok sx, Ok sy, Ok sw, Ok sh, Ok dx, Ok dy, Ok dw, Ok dh, Ok smooth, Ok alpha ->
+                                if alpha > 0.0 then
+                                    match hEnsureCanvas st nodeId w h with
+                                    | Some surf ->
+                                        let srcOpt =
+                                            if srcId < 0 then tryGetCanvasFramebuffer st (-srcId)
+                                            else
+                                                match tryGetCanvasFramebuffer st srcId with
+                                                | Some fb -> Some fb
+                                                | None -> st.ResolveExternalImage srcId
+                                        match srcOpt with
+                                        | Some (_, _, srcFb) ->
+                                            let srcFbSnap =
+                                                if srcId = nodeId || srcId = -nodeId then
+#if RBT
+                                                    let copy = Array.zeroCreate<uint32> srcFb.Px.Length
+                                                    Array.blit srcFb.Px 0 copy 0 srcFb.Px.Length
+                                                    Rbt.Renderer.Types.Framebuffer.ofArray copy srcFb.W srcFb.H
+#else
+                                                    Rbt.Renderer.Types.Framebuffer.ofArray (srcFb.Px.ToArray()) srcFb.W srcFb.H
+#endif
+                                                else srcFb
+                                            let drawCmd =
+                                                Rbt.Renderer.Cmd.DrawImage (
+                                                    srcFbSnap,
+                                                    Rbt.Renderer.Types.rect sx sy sw sh,
+                                                    Rbt.Renderer.Types.rect dx dy dw dh,
+                                                    smooth)
+                                            let inner =
+                                                if alpha < 1.0 then
+                                                    Rbt.Renderer.Cmd.Filtered ([ Rbt.Renderer.Types.OpacityFilter alpha ], [ drawCmd ])
+                                                else drawCmd
+                                            let cmds = hWrapCanvasCmd mat clips [ inner ]
+                                            for c in cmds do Rbt.Renderer.Raster.dispatch surf.Fb c
+                                        | None -> ()
                                     | None -> ()
-                                | None -> ()
                             | Error e, _, _, _, _, _, _, _, _, _, _ -> err <- Some e
                             | _, Error e, _, _, _, _, _, _, _, _, _ -> err <- Some e
                             | _, _, Error e, _, _, _, _, _, _, _, _ -> err <- Some e
@@ -2899,19 +2930,41 @@ let private hExecCanvasOps (st: HostQueryState) (r: WireReader) : Result<unit, s
                             | Error e -> err <- Some e
                             | Ok runCount when runCount < 0 || runCount > wrRemaining r / 20 -> err <- Some "Invalid canvas text runs length"
                             | Ok runCount ->
+                                let mutable runsRev : (float * int * Rbt.Renderer.Text.PositionedGlyph[]) list = []
                                 let mutable ri = 0
                                 while err.IsNone && ri < runCount do
-                                    match hSkipCanvasTextRun r with
-                                    | Ok () -> ()
+                                    match hRdCanvasTextRun r with
+                                    | Ok run -> runsRev <- run :: runsRev
                                     | Error e -> err <- Some e
                                     ri <- ri + 1
                                 if err.IsNone then
                                     match hRdCanvasColor r, wrBool r with
-                                    | Ok _, Ok hasPen ->
+                                    | Ok col, Ok hasPen ->
                                         if hasPen then
                                             match hRdCanvasPen r with
                                             | Ok _ -> ()
                                             | Error e -> err <- Some e
+                                        if err.IsNone then
+                                            match hEnsureCanvas st nodeId w h with
+                                            | Some surf ->
+                                                let runs = List.rev runsRev
+                                                let mutable glyphRunsRev : Rbt.Renderer.Text.GlyphRun list = []
+                                                for (fontSize, face, glyphs) in runs do
+                                                    if glyphs.Length > 0 then
+                                                        let ppem = max 1 (int (round fontSize))
+                                                        match st.ResolveCanvasFont face ppem with
+                                                        | Some font ->
+#if RBT
+                                                            glyphRunsRev <- { Font = font; FontSize = fontSize; Glyphs = glyphs } :: glyphRunsRev
+#else
+                                                            glyphRunsRev <- { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = Rbt.Shaper.Shaper.LeftToRight } :: glyphRunsRev
+#endif
+                                                        | None -> ()
+                                                if not glyphRunsRev.IsEmpty then
+                                                    let cmd = Rbt.Renderer.Cmd.DrawGlyphs (Rbt.Renderer.Types.vec2 0.0 0.0, List.rev glyphRunsRev, Rbt.Renderer.Types.Solid col)
+                                                    let cmds = hWrapCanvasCmd mat clips [ cmd ]
+                                                    for c in cmds do Rbt.Renderer.Raster.dispatch surf.Fb c
+                                            | None -> ()
                                     | Error e, _ -> err <- Some e
                                     | _, Error e -> err <- Some e
                         | Ok 5 ->
@@ -3092,21 +3145,12 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             false
     let winW = max 280 cfg.WinW
     let winH = max 320 cfg.WinH
-    let barH =
-        match cfg.Chrome with
-        | FullChrome -> 90
-        | MinimalPwaChrome _ -> PwaBarH
-        | Chromeless -> 0
-    let viewH = max 120 (winH - barH)
     let surfaceOpt = if storageOk then RawSurface.openClient port winW winH else None
     match surfaceOpt with
     | None ->
         if storageOk then putS "[WEB-LIVE] FAIL window\n"
     | Some surface ->
-        let display =
-            let d0 = WebPaint.create ()
-            if winW = d0.Frame.W && viewH = d0.Frame.H then d0
-            else { d0 with Frame = Rbt.Renderer.Types.Framebuffer.create winW viewH Rbt.Renderer.Types.Color.white }
+        let d0 = WebPaint.create ()
         let fontViewOpt =
             if fontPack = noFrozenBuf then None
             else
@@ -3129,7 +3173,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                 let info = faces.[i]
                 match Fonts.readFace fv info.Handle with
                 | Some bytes ->
-                    let wh = WebPaint.registerFont display bytes
+                    let wh = WebPaint.registerFont d0 bytes
                     if wh >= 3 then
                         osToWeb.Add(struct (info.Handle, wh, info))
                 | None -> ()
@@ -3150,8 +3194,8 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             putS "[WEB-LIVE] fonts ready count="; putd osToWeb.Count
             putS " default="; putS defaultFamilyName
             putS " handle="; putd defaultWebHandle; nl ()
-        let regOpt = if defaultWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultWebHandle else None
-        let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultBoldWebHandle else None
+        let regOpt = if defaultWebHandle >= 3 then WebFont.scalableFace d0.Fonts defaultWebHandle else None
+        let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.scalableFace d0.Fonts defaultBoldWebHandle else None
         let chromeOpt =
             match cfg.Chrome with
             | FullChrome ->
@@ -3163,6 +3207,16 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                 Some c
             | MinimalPwaChrome _
             | Chromeless -> None
+        let barH =
+            match cfg.Chrome, chromeOpt with
+            | FullChrome, Some c -> BrowserChrome.height c
+            | FullChrome, None -> 90
+            | MinimalPwaChrome _, _ -> PwaBarH
+            | Chromeless, _ -> 0
+        let viewH = max 120 (winH - barH)
+        let display =
+            if winW = d0.Frame.W && viewH = d0.Frame.H then d0
+            else { d0 with Frame = Rbt.Renderer.Types.Framebuffer.create winW viewH Rbt.Renderer.Types.Color.white }
         let minimalRegFonts =
             match cfg.Chrome with
             | MinimalPwaChrome _ ->
@@ -3280,6 +3334,14 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
         let hostState = createHostQueryState cfg.StorageVfsRoot cachedFetch fillKernelRandom resolveDecodedImg
         hostState.RngState <- (uint64 (nowUs ()) ^^^ (uint64 epoch * 0x9E3779B97F4A7C15UL)) ||| 1UL
+        hostState.ResolveCanvasFont <-
+            fun face ppem ->
+                if face = WebPaintFonts.regularId then Some display.Regular
+                elif face = WebPaintFonts.boldId then Some display.Bold
+                else
+                    match WebFont.face display.Fonts face ppem with
+                    | Some f -> Some f
+                    | None -> Some display.Regular
         let resolveAnyImage (id: int) =
             if id < 0 then tryGetCanvasFramebuffer hostState (-id)
             else resolveDecodedImg id
@@ -3547,10 +3609,14 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         | Some sy ->
                             scrollY <- max 0.0 (min 1048576.0 sy)
                         | None -> ()
-                        if ir.LayoutDirty || ir.PaintDirty || ir.ScrollY.IsSome then
+                        if ir.ScrollY.IsSome then
                             pendingTurns <- true
                             pumpPendingTurns 4 |> ignore
                             renderAtScroll scrollY
+                        elif ir.LayoutDirty || ir.PaintDirty then
+                            pendingTurns <- true
+                            pumpPendingTurns 4 |> ignore
+                            renderCurrentFrame false
         let navigateLive (url: string) =
             if not (cfg.Policy.AllowNavigation url) then
                 cfg.Policy.OnBlockedNavigation url
@@ -3801,6 +3867,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     | 3 -> navigateLive "https://xkcd.com/"
                     | _ -> ()
                     navVal <- trySync (Recv cfg.NavRing)
+        putS "[WEB-LIVE] EXIT ok="; putd (if ok then 1 else 0); putS " running="; putd (if running then 1 else 0); nl ()
         closeActiveSession ()
         match chromeOpt with
         | Some c -> BrowserChrome.dispose c
