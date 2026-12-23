@@ -1189,7 +1189,27 @@ if palProbe then
 if vmProbe then BrowserVmSlots.runProbe userBoot.Gate
 if capBench then CapBench.run userBoot.Gate
 if ntCapProbe then NtCapBridge.bootProbe () |> ignore
-if pkgLoaderProbe then PkgLoaderProbe.bootProbe ()
+let private bootRboMinterOpt = rboMintAuthority ()
+if Option.isNone bootRboMinterOpt then kernelPanic "rboMintAuthority already claimed"
+let private bootRboMinter =
+    match bootRboMinterOpt with
+    | Some m -> m
+    | None -> failwith "rboMintAuthority already claimed"
+if pkgLoaderProbe then
+    let doneRing = ringCreate 4
+    let minter = bootRboMinter
+    let pkgProbeWorker (m: RboMinter, ring: int) =
+        PkgLoaderProbe.bootProbeWithMinter m
+        ringTryWriteWake ring 1 |> ignore
+    let pid =
+        spawnWithWiring "pkg-loader-probe" 0 (heapSize 16777216L<bytes>) 65536L<bytes>
+            (fun _ -> Some (minter, doneRing))
+            pkgProbeWorker
+            (fun _ -> ())
+    if int64 pid <> 0L then
+        sync (Recv doneRing) |> ignore
+    else
+        putS "[PKG-LOADER-PROBE] FAIL: failed to spawn pkg-loader-probe process\n"
 if dinahShellProbe then DinahShell.bootProbe () |> ignore
 if sshfsProbe then
     match SshFs.bootProbe () with
@@ -1246,6 +1266,7 @@ if desktopHome then
           FontPack = fontPack
           VmImage = vmLiveImage
           SeedPackage = seedPkg
+          RboMinter = bootRboMinter
           RecTrigger = recTrigger
           CoKernelTriggerRing = coKernelTriggerRing
           InitialUrl = initialUrl

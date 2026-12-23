@@ -832,7 +832,112 @@ let private makeInspectableBackend (totalBlocks: int) : struct (BlockLease.Block
           Flush = fun () -> true }
     struct (backend, blocks)
 
+#if RBT
+let private runTrustedRboChecks (minter: RboMinter) (grant: Packages.ClosureGrant) (vCore: Packages.PackageView) (vUntrusted: Packages.PackageView) (record: string -> bool -> unit) : unit =
+    let expected = asciiBytes "SYNTH-RBO-HEADER-V1"
+
+    // 1. Boot-once enforcement: second call to rboMintAuthority () MUST return None.
+    record "trustedRbo: second rboMintAuthority() returns None" (Option.isNone (rboMintAuthority ()))
+
+    // 2. Plain FrozenBuf cannot be relabelled as TrustedRbo over IPC/CapRpc.
+    let struct (_, tx, rx) = endpointCreate 8
+    let plainH = bufAllocPrivate (expected.Length * 1<bytes>)
+    let plainRejected =
+        if plainH = 0 then false
+        else
+            Rt.bytesCopyIn expected (bufAddrPtr plainH)
+            let plainFb = bufFreeze plainH
+            if plainFb = noFrozenBuf then
+                bufRelease plainH
+                false
+            else
+                let sent = bufFrozenSend4 tx CapRpc.trustedCodeKind 0 plainFb 0
+                let tag = if sent then sync (endpointRecvEvent rx) 0 else -1
+                let struct (status, _, handle, _) = if tag >= 0 then endpointTryRead3 rx else struct (0, 0, 0, 0)
+                let forged = status = 1 && tag = CapRpc.trustedCodeKind && Option.isNone (rboReceive rx handle)
+                bufFrozenRelease plainFb
+                forged
+    record "trustedRbo: plain FrozenBuf rejected by rboReceive" plainRejected
+
+    // 3. UntrustedArtifact view rejected by requireTrustedRboHandle.
+    let untrustedDenied =
+        match Packages.requireTrustedRboHandle minter vUntrusted "plugin.rbo" with
+        | Packages.Err Packages.UntrustedForNative -> true
+        | Packages.Ok rbo -> rboRelease rbo; false
+        | _ -> false
+    record "trustedRbo: requireTrustedRboHandle rejects UntrustedArtifact" untrustedDenied
+
+    // 4. Genuine TrustedRbo survives rboSend/rboReceive, rejects replay and boxReceive,
+    //    and works through RootEnv.packagesClosureService (CapRpc.trustedCodeKind) + PkgAppHost.loadTrusted.
+    match Packages.requireTrustedRboHandle minter vCore "core.rbo" with
+    | Packages.Err _ -> record "trustedRbo: requireTrustedRboHandle core.rbo" false
+    | Packages.Ok rbo ->
+        let readOk =
+            rboLength rbo = expected.Length &&
+            (match rboReadBytes rbo with Some b -> bytesEqual b expected | None -> false)
+        record "trustedRbo: mint & rboReadBytes match" readOk
+
+        let ipcOk =
+            if not (rboSend tx CapRpc.trustedCodeKind rbo) then false
+            else
+                let tag = sync (endpointRecvEvent rx) 0
+                let struct (status, _, handle, _) = endpointTryRead3 rx
+                if status <> 1 || tag <> CapRpc.trustedCodeKind then false
+                else
+                    match rboReceive rx handle with
+                    | None -> false
+                    | Some rbo2 ->
+                        let matchOk =
+                            match rboReadBytes rbo2 with Some b -> bytesEqual b expected | None -> false
+                        let replayBlocked = Option.isNone (rboReceive rx handle)
+                        rboRelease rbo2
+                        matchOk && replayBlocked
+        record "trustedRbo: rboSend/rboReceive round-trip & no replay" ipcOk
+
+        let boxRejected =
+            if not (rboSend tx CapRpc.moduleKind rbo) then false
+            else
+                let tag = sync (endpointRecvEvent rx) 0
+                let struct (status, _, handle, _) = endpointTryRead3 rx
+                status = 1 && tag = CapRpc.moduleKind && Option.isNone (boxReceive rx handle)
+        record "trustedRbo: TrustedRbo rejected by boxReceive" boxRejected
+
+        let svc = RootEnv.packagesClosureService minter grant
+        let capRpcOk =
+            match CapRpc.byName svc "resolve" (CapRpc.Text "core-native") with
+            | CapRpc.Capability _ as viewSvc ->
+                match CapRpc.byName viewSvc "requireTrustedRbo" (CapRpc.Text "core.rbo") with
+                | CapRpc.TrustedCode capRbo as v ->
+                    let ok =
+                        CapRpc.kind v = CapRpc.trustedCodeKind &&
+                        (match rboReadBytes capRbo with Some b -> bytesEqual b expected | None -> false)
+                    rboRelease capRbo
+                    ok
+                | _ -> false
+            | _ -> false
+        let capRpcDenied =
+            match CapRpc.byName svc "resolve" (CapRpc.Text "third-party") with
+            | CapRpc.Capability _ as viewSvc ->
+                match CapRpc.byName viewSvc "requireTrustedRbo" (CapRpc.Text "plugin.rbo") with
+                | CapRpc.Error code -> code = CapRpc.denied
+                | CapRpc.TrustedCode capRbo -> rboRelease capRbo; false
+                | _ -> false
+            | _ -> false
+        record "trustedRbo: CapRpc Packages/1 returns TrustedCode & denies untrusted" (capRpcOk && capRpcDenied)
+
+        // Synthetic non-RBP1 bytes must be cleanly rejected by loadTrusted without crashing.
+        let loadGateOk = Option.isNone (PkgAppHost.loadTrusted rbo)
+        record "trustedRbo: PkgAppHost.loadTrusted rejects non-RBP1 synthetic payload cleanly" loadGateOk
+
+        rboRelease rbo
+
+    endpointCloseSend tx |> ignore
+    endpointCloseRecv rx |> ignore
+
+let private runAllWithMinter (minterOpt: RboMinter option) : ProbeSummary =
+#else
 let runAll () : ProbeSummary =
+#endif
     let mutable passed = 0
     let mutable failed = 0
     let record (label: string) (cond: bool) =
@@ -1060,6 +1165,15 @@ let runAll () : ProbeSummary =
                             w && d && m
                     record "denial(d): asReadOnlyVfs denies write/delete/mkdir" roWriteDenied
 
+#if RBT
+                    match minterOpt with
+                    | Some minter ->
+                        match Packages.resolve grantV1 "third-party" with
+                        | Packages.Ok vUnt2 -> runTrustedRboChecks minter grantV1 vCore1 vUnt2 record
+                        | Packages.Err _ -> record "trustedRbo: resolve third-party" false
+                    | None -> ()
+#endif
+
                 // Denial (c): reading a package outside ClosureGrant
                 let outOfClosure =
                     match Packages.resolve grantV1 "secret-vault" with
@@ -1235,6 +1349,23 @@ let runAll () : ProbeSummary =
             record "stage all probe packages" false
 
         { Passed = passed; Failed = failed }
+
+#if RBT
+let runAll () : ProbeSummary = runAllWithMinter None
+
+let bootProbeWithMinter (minter: RboMinter) : unit =
+    putS "[PKG-LOADER-PROBE] starting...\n"
+    let s = runAllWithMinter (Some minter)
+    putS "[PKG-LOADER-PROBE] passed="
+    putd s.Passed
+    putS " failed="
+    putd s.Failed
+    nl ()
+    if s.Failed = 0 then
+        putS "[PKG-LOADER-PROBE] ALL PASS\n"
+    else
+        putS "[PKG-LOADER-PROBE] FAIL\n"
+#endif
 
 let bootProbe () : unit =
     putS "[PKG-LOADER-PROBE] starting...\n"

@@ -14,6 +14,7 @@ let private descriptionKind = 5
 let private errorKind = 6
 let private introductionTag = 7
 let moduleKind = 8
+let trustedCodeKind = 9
 
 // In a pipeline, negative targets address earlier answers (-1 = first).
 // The provider retains the answers, not the caller. Finish selects one
@@ -41,6 +42,7 @@ type Value =
     | Remote of RemoteRef
     | Handoff of Channel
     | Image of BoxImage
+    | TrustedCode of TrustedRbo
     | Description of Signature
     | Error of int
 
@@ -54,6 +56,7 @@ let kind value =
     | Bytes _ -> bytesKind
     | Capability _ | Remote _ | Handoff _ -> objectKind
     | Image _ -> moduleKind
+    | TrustedCode _ -> trustedCodeKind
     | Description _ -> descriptionKind
     | Error _ -> errorKind
 
@@ -121,6 +124,7 @@ let private send tx id target value =
     | Text s -> sendText tx tag target s 0
     | Bytes b -> bufFrozenSend4 tx tag target b 0
     | Image image -> boxSend tx tag image
+    | TrustedCode rbo -> rboSend tx tag rbo
     | Description s -> sendText tx tag target s.Name (s.Id ||| (s.Input <<< 16) ||| (s.Output <<< 24))
     | Error code -> endpointTrySend4 tx tag target code 0 = 1
     | Handoff client -> endpointIntroduce tx ((id <<< 8) ||| introductionTag) target client.Send client.Receive
@@ -133,6 +137,8 @@ let private decode rx tag lo hi =
     elif k = errorKind then Error lo
     elif k = moduleKind then
         match boxReceive rx lo with Some image -> Image image | None -> Error badType
+    elif k = trustedCodeKind then
+        match rboReceive rx lo with Some rbo -> TrustedCode rbo | None -> Error badType
     elif k = bytesKind || k = textKind || k = descriptionKind then
         let b = bufFrozenReceive rx lo
         if b = noFrozenBuf then Error badType
@@ -328,6 +334,7 @@ let serve channel bootstrap =
             match arg with
             | Bytes b -> bufFrozenRelease b
             | Image image -> boxRelease image
+            | TrustedCode rbo -> rboRelease rbo
             | _ -> ()
             match result with
             | _ when piped ->
@@ -338,6 +345,7 @@ let serve channel bootstrap =
                     | Capability _ | Word _ | Error _ -> result
                     | Handoff client -> close client; Error badType
                     | Bytes b -> bufFrozenRelease b; Error badType
+                    | TrustedCode rbo -> rboRelease rbo; Error badType
                     | _ -> Error badType
                 if count = maxPending then running <- false
                 else
@@ -360,7 +368,10 @@ let serve channel bootstrap =
                     next <- next + 1
             | _ ->
                 running <- send channel.Send 0 0 result
-                match result with Bytes b -> bufFrozenRelease b | _ -> ()
+                match result with
+                | Bytes b -> bufFrozenRelease b
+                | TrustedCode rbo -> rboRelease rbo
+                | _ -> ()
             // Moving a borrowed route onward invalidates our tickets.
             match arg with Remote r -> close r.Route | _ -> ()
     close channel

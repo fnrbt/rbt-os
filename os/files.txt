@@ -230,7 +230,6 @@ user/ssh_term/SshFs.fs
 os/block_lease.fs
 os/block_pool.fs
 os/packages.fs
-os/pkg_loader_probe.fs
 # screen recording (track E): encoder protocol, H.264 backends, capture stub, encoder service, MP4, recorder
 os/enc_proto.fs
 os/h264enc.fs
@@ -368,6 +367,7 @@ user/apps/AppStoreApp.fs
 user/home/MobileHome.fs
 os/pkg_app_host.fs
 os/root_env.fs
+os/pkg_loader_probe.fs
 os/app_caps.fs
 os/hv_vmm.fs
 os/hv_manager.fs

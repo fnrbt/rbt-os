@@ -58,7 +58,7 @@ let plan (bytes: byte[]) =
         else
             ManagedLink.prepareSingle entryName bytes 16 [| guest; stubs; runtime |]
 
-let loadBytes (bytes: byte[]) : Image option =
+let private loadBytes (bytes: byte[]) : Image option =
     match plan bytes with
     | None -> None
     | Some p ->
@@ -78,6 +78,11 @@ let loadBytes (bytes: byte[]) : Image option =
                        Literals = layout.Literals
                        LiteralSize = layout.LiteralSize
                        Initializers = layout.Initializers }
+
+let loadTrusted (rbo: TrustedRbo) : Image option =
+    match rboReadBytes rbo with
+    | None -> None
+    | Some bytes -> loadBytes bytes
 
 let private callGuest (img: Image) (heap: ManagedWindow) (word: int64) : int64 =
     match rtManagedCall heap (img.Base + int64 img.Entry) word with

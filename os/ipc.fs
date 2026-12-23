@@ -2103,8 +2103,9 @@ type FrozenBuf = private FrozenBuf of int
 let noFrozenBuf = FrozenBuf 0
 
 let private bufFrozenBit = 0x80000
-// Not in the wire handle. A data grant can never be relabelled executable.
+// Not in the wire handle. A data grant can never be relabelled executable or trusted RBO.
 let private bufExecutableBit = 0x100000
+let private bufTrustedRboBit = 0x200000
 
 let private bufCheckFrozen (h: int) =
     let idx = h &&& 0xFFF
@@ -2113,7 +2114,7 @@ let private bufCheckFrozen (h: int) =
     else
         let e = bufE idx
         let b = bufEnt e
-        if (b.Gen &&& ~~~bufExecutableBit) = (gen ||| bufFrozenBit) && b.Refs > 0 then e else kptrNull
+        if (b.Gen &&& ~~~(bufExecutableBit ||| bufTrustedRboBit)) = (gen ||| bufFrozenBit) && b.Refs > 0 then e else kptrNull
 
 let bufRcAdd (e: KPtr) (d: int) =
     let mutable b = bufEnt e
@@ -3103,6 +3104,70 @@ let boxCall (BoxImage (FrozenBuf h)) (word: int64) =
         Raw.wr64 (ctx + 48L) (ctx + rtCtxBytes)
         Some (Raw.callRaw1 (int64 p + int64 (kRd32 p 8<bytes>)) ctx)
 
+// Unforgeable ring-0 trusted RBO code capability. Like BoxImage, the brand bit
+// lives only in the kernel table and never on the wire; a plain FrozenBuf or
+// BoxImage grant can never be relabelled as TrustedRbo.
+[<Struct>]
+type RboMinter = private RboMinter of int
+
+[<Struct>]
+type TrustedRbo = private TrustedRbo of FrozenBuf
+
+let noTrustedRbo = TrustedRbo noFrozenBuf
+
+let private rboMinterToken = 0x52424F4D
+let mutable private rboMinterClaimed = false
+
+let rboMintAuthority () : RboMinter option =
+    ipcLock bufLock
+    let minted =
+        if rboMinterClaimed then None
+        else
+            rboMinterClaimed <- true
+            Some (RboMinter rboMinterToken)
+    ipcUnlock bufLock
+    minted
+
+let rboSealTrusted (RboMinter tok) (h: int) : TrustedRbo option =
+    if tok <> rboMinterToken || h <= 0 || bufLen h <= 0 then None
+    else
+        let e = bufCheck h
+        if kIsNull e || not (bufIsPrivate e) then None
+        else
+            let image = bufSeal h bufTrustedRboBit
+            if image = noFrozenBuf then None else Some (TrustedRbo image)
+
+let rboSend tx tag (TrustedRbo image) = bufFrozenSend4 tx tag 0 image 0
+
+let rboReceive rx handle : TrustedRbo option =
+    let image = bufFrozenReceive rx handle
+    if image = noFrozenBuf then None
+    else
+        ipcLock bufLock
+        let e = bufCheckFrozen handle
+        let ok = not (kIsNull e) && not (kIsNull (bufHFind e (bufMe ()) bufHeldKey)) && ((bufEnt e).Gen &&& bufTrustedRboBit <> 0)
+        ipcUnlock bufLock
+        if ok then Some (TrustedRbo image)
+        else
+            bufFrozenRelease image
+            None
+
+let rboShare (TrustedRbo image) id = bufFrozenShare image id
+let rboReclaim (TrustedRbo image) id = bufFrozenReclaim image id
+let rboTake (TrustedRbo image) = bufFrozenTake image
+let rboRelease (TrustedRbo image) = bufFrozenRelease image
+let rboLength (TrustedRbo image) = bufFrozenLength image
+
+let rboReadBytes (TrustedRbo image) : byte[] option =
+    let (FrozenBuf h) = image
+    ipcLock bufLock
+    let e = bufCheckFrozen h
+    let ok = not (kIsNull e) && not (kIsNull (bufHFind e (bufMe ()) bufHeldKey)) && ((bufEnt e).Gen &&& bufTrustedRboBit <> 0)
+    let len = if ok then (bufEnt e).Len else -1
+    ipcUnlock bufLock
+    if not ok || len <= 0 then None
+    else bufFrozenBytes image len
+
 let bufRd8 (h: int) (off: int) =
     let a = bufAtPtr h off 1
     if kIsNull a then 0 else kRd8 a 0<bytes>
@@ -3173,6 +3238,42 @@ let bufAllocPrivate (length: int<bytes>) : int =
         for i = 0 to bufChunks h - 1 do
             kZero (bufChunkPtr h i) (bufChunkBytes h i * 1<bytes>)
     h
+
+let rboMintFromBytes (minter: RboMinter) (data: byte[]) : TrustedRbo option =
+    if data.Length <= 0 then None
+    else
+        let h = bufAllocPrivate (data.Length * 1<bytes>)
+        if h = 0 then None
+        else
+            let copied =
+                if bufIsContig h = 1 then
+                    let dst = bufAddrPtr h
+                    if kIsNull dst then false
+                    else
+                        Rt.bytesCopyIn data dst
+                        true
+                else
+                    let mutable off = 0
+                    while off < data.Length do
+                        let sp = bufSpan h off
+                        let k = if sp < data.Length - off then sp else data.Length - off
+                        let dst = bufAtPtr h off k
+                        if kIsNull dst || k <= 0 then
+                            off <- data.Length + 1
+                        else
+                            for i = 0 to k - 1 do
+                                kWr8 dst (i * 1<bytes>) (int data.[off + i])
+                            off <- off + k
+                    off = data.Length
+            if not copied then
+                bufRelease h
+                None
+            else
+                match rboSealTrusted minter h with
+                | Some rbo -> Some rbo
+                | None ->
+                    bufRelease h
+                    None
 
 let private bufRegionFits (size: int<bytes>) (off: int<bytes>) (n: int<bytes>) =
     off >= 0<bytes> && n > 0<bytes> && off <= size - n

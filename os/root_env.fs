@@ -707,7 +707,7 @@ let private packageErrorCode = function
 /// Expose a read-only Packages.ClosureGrant over CapRpc ("Packages/1").
 /// Callers may only resolve packages inside the granted closure; revoked or
 /// out-of-closure requests strictly return Error denied.
-let packagesClosureService (closure: Packages.ClosureGrant) : CapRpc.Value =
+let packagesClosureService (minter: RboMinter) (closure: Packages.ClosureGrant) : CapRpc.Value =
     let viewService (view: Packages.PackageView) : CapRpc.Value =
         let manifestSize _ =
             match Packages.manifest view with
@@ -733,15 +733,15 @@ let packagesClosureService (closure: Packages.ClosureGrant) : CapRpc.Value =
         let requireTrustedRbo arg =
             match arg with
             | Text path ->
-                match Packages.requireTrustedRbo view path with
-                | Packages.Ok data -> grant (buffer data)
+                match Packages.requireTrustedRboHandle minter view path with
+                | Packages.Ok rbo -> TrustedCode rbo
                 | Packages.Err e -> Error (packageErrorCode e)
             | _ -> Error badType
         service "PackageView/1" [|
             methodOf 2 "manifestSize" wordKind wordKind manifestSize
             methodOf 3 "listCount" wordKind wordKind listCount
             methodOf 4 "openAsset" textKind bytesKind openAsset
-            methodOf 5 "requireTrustedRbo" textKind bytesKind requireTrustedRbo
+            methodOf 5 "requireTrustedRbo" textKind trustedCodeKind requireTrustedRbo
         |]
     let resolve arg =
         match arg with
@@ -777,8 +777,8 @@ let packageAdminService (store: Packages.PackageStore) : CapRpc.Value =
 
 /// Wrap an existing CapRpc Environment/1 capability so "packages" resolves to
 /// the granted read-only Packages/1 closure and all other names delegate cleanly.
-let withPackagesGrant (env: CapRpc.Value) (closure: Packages.ClosureGrant) : CapRpc.Value =
-    let pkgsSvc = packagesClosureService closure
+let withPackagesGrant (minter: RboMinter) (env: CapRpc.Value) (closure: Packages.ClosureGrant) : CapRpc.Value =
+    let pkgsSvc = packagesClosureService minter closure
     let mutable count = 0
     let mutable hasPackages = false
     let mutable scanning = true

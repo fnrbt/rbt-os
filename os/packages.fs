@@ -1695,6 +1695,22 @@ let requireTrustedRbo (view: PackageView) (path: string) : PackageResult<byte[]>
     elif view.Provenance <> TrustedManagedRbo then Err UntrustedForNative
     else openAsset view path
 
+#if RBT
+/// Unforgeable ring-0 provenance gate: verifies live view and TrustedManagedRbo
+/// provenance, reads verified asset bytes, and seals them with the boot-once
+/// RboMinter into an unforgeable TrustedRbo capability.
+let requireTrustedRboHandle (minter: RboMinter) (view: PackageView) (path: string) : PackageResult<TrustedRbo> =
+    if not (isViewLive view) then Err Revoked
+    elif view.Provenance <> TrustedManagedRbo then Err UntrustedForNative
+    else
+        match openAsset view path with
+        | Err e -> Err e
+        | Ok bytes ->
+            match rboMintFromBytes minter bytes with
+            | Some rbo -> Ok rbo
+            | None -> Err CorruptStore
+#endif
+
 /// Project a PackageView as a read-only VfsScope.BackingStore with synthesized
 /// subdirectories. WriteFile, Delete, and Mkdir always return VfsScope.Err VfsScope.Denied.
 let asReadOnlyVfs (view: PackageView) : VfsScope.BackingStore =

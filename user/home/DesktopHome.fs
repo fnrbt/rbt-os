@@ -28,6 +28,7 @@ type BootEnv =
       FontPack: FrozenBuf
       VmImage: FrozenBuf
       SeedPackage: FrozenBuf
+      RboMinter: RboMinter
       RecTrigger: int
       CoKernelTriggerRing: int
       InitialUrl: string
@@ -41,6 +42,7 @@ type private ProviderState =
       FontPack: FrozenBuf
       VmImage: FrozenBuf
       SeedPackage: FrozenBuf
+      RboMinter: RboMinter
       ContainersCfg: ContainersSvc.Config
       SshCfg: SshTerm.Config.SshTargetConfig
       BrowserNavRing: int
@@ -485,13 +487,15 @@ let private providerRun (st: ProviderState) =
                         gpuClosePort handedPort
                         0L<procidentity>
                     | Packages.Ok view ->
-                        match Packages.requireTrustedRbo view "app.rbo" with
+                        match Packages.requireTrustedRboHandle st.RboMinter view "app.rbo" with
                         | Packages.Err _ ->
                             putS "[PKG-APP] FAIL untrusted or missing app.rbo\n"
                             gpuClosePort handedPort
                             0L<procidentity>
-                        | Packages.Ok rboBytes ->
-                            match PkgAppHost.loadBytes rboBytes with
+                        | Packages.Ok rbo ->
+                            let imgOpt = PkgAppHost.loadTrusted rbo
+                            rboRelease rbo
+                            match imgOpt with
                             | None ->
                                 putS "[PKG-APP] FAIL RBP1 link rejected\n"
                                 gpuClosePort handedPort
@@ -842,6 +846,7 @@ let start (env: BootEnv) : ProcIdentity =
                            FontPack = env.FontPack
                            VmImage = env.VmImage
                            SeedPackage = env.SeedPackage
+                           RboMinter = env.RboMinter
                            ContainersCfg = ContainersSvc.defaultConfig
                            SshCfg = env.SshCfg
                            BrowserNavRing = browserNavRing
