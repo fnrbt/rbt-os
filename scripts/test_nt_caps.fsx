@@ -3,7 +3,7 @@
 #load "../user/nt/objects.fs"
 #load "../os/vfs_scope.fs"
 #load "../user/nt/nt_vfs_bridge.fs"
-#load "../os/um_sandbox.fs"
+#load "../os/user_process.fs"
 #load "../user/nt/nt_cap_bridge.fs"
 
 open NtStatus
@@ -171,15 +171,15 @@ let testNamespaces () =
     retireSession sC success
 
 // ---------------------------------------------------------------------------
-// 2. NT Job Objects backed by UmSandbox.Domain
+// 2. NT Job Objects backed by UserProcess.Domain
 // ---------------------------------------------------------------------------
 let testJobObjects () =
-    printfn "--- Test 2: NT Job Objects (UmSandbox.Domain) ---"
+    printfn "--- Test 2: NT Job Objects (UserProcess.Domain) ---"
     let l = createLauncher ()
-    let root = UmSandbox.createRootWithThreads 100 10 20
+    let root = UserProcess.createRootWithThreads 100 10 20
 
     let parent = expectCapOk "createJob parent" (createJob l root 60 6 12 rightAllJob)
-    check "root carved by parent" (root.UsedPages = 60 && root.UsedSandboxes = 6 && root.UsedThreads = 12)
+    check "root carved by parent" (root.UsedPages = 60 && root.UsedProcesses = 6 && root.UsedThreads = 12)
 
     // Over-budget job rejected with STATUS_QUOTA_EXCEEDED.
     expectCapErr "job exceeds root pages" statusQuotaExceeded (createJob l root 41 1 1 rightAllJob)
@@ -238,14 +238,14 @@ let testJobObjects () =
     check "sGrand retired" (not (isSessionActive sGrand) && sessionExitStatus sGrand = statusProcessIsTerminating)
     check "all 3 retire hooks fired" (retiredCount = 3)
     check "root pages 100% conserved" (root.UsedPages = 0)
-    check "root sandboxes 100% conserved" (root.UsedSandboxes = 0)
+    check "root processes 100% conserved" (root.UsedProcesses = 0)
     check "root threads 100% conserved" (root.UsedThreads = 0)
 
     retireSession sExtra success
 
-    // Revoking parent UmSandbox.Domain also invalidates attached job.
+    // Revoking parent UserProcess.Domain also invalidates attached job.
     let j2 = expectCapOk "createJob j2" (createJob l root 10 1 1 rightAllJob)
-    UmSandbox.revokeDomain root
+    UserProcess.revokeDomain root
     check "job dead after domain revoke" (not (isJobLive j2))
 
 // ---------------------------------------------------------------------------

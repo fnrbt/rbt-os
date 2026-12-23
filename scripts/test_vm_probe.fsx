@@ -1,4 +1,4 @@
-#load "../os/um_sandbox.fs"
+#load "../os/user_process.fs"
 #load "../user/browser/VmProbe.fs"
 #load "../../browser/platform/src/RjsAbi.fs"
 #load "../../browser/platform/src/VmDocumentSession.fs"
@@ -66,9 +66,9 @@ let buildRvm1
     ms.ToArray()
 
 let magicOk = [| 0x52uy; 0x56uy; 0x4Duy; 0x31uy |]
-let codeVa = UmSandbox.userWindowBase + 0x10000L
-let dataVa = UmSandbox.userWindowBase + 0x20000L
-let stackVa = UmSandbox.userWindowBase + 0x30000L
+let codeVa = UserProcess.userWindowBase + 0x10000L
+let dataVa = UserProcess.userWindowBase + 0x20000L
+let stackVa = UserProcess.userWindowBase + 0x30000L
 
 // ---- 1. parseRvm1 tests ----------------------------------------------------
 
@@ -105,7 +105,7 @@ let hiTramp = 0x5300003FF000L
 let hiSlots = 0x530000400000L
 let hiImgBytes =
     buildRvm1
-        magicOk 1u (hiCode + 0x10L) UmSandbox.defaultStackVa
+        magicOk 1u (hiCode + 0x10L) UserProcess.defaultStackVa
         [ (hiCode, 4, 0, [| 0xC3uy |])
           (hiTramp, 1, 0, [| 0xB8uy; 1uy; 0uy; 0uy; 0uy; 0x0Fuy; 0x05uy; 0xC3uy |])
           (hiSlots, 1, 1, Array.zeroCreate<byte> 16) ]

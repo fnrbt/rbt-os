@@ -4,7 +4,7 @@ In `rbt-os`, **Home is not a special app type or kernel privilege.** It is simpl
 
 ## 1. Terminology: `Package` → `Profile` → `Instance`
 
-- **`Package`** — Immutable, content-addressed, inert bundle of code, assets, and manifest stored in `Packages/1` (`.rbo` bundles with `TrustedManagedRbo` provenance, or untrusted artifacts for ring-3 `UmSandbox`), carrying **zero ambient authority and zero mutable state**. Every app is implemented as a `Package`.
+- **`Package`** — Immutable, content-addressed, inert bundle of code, assets, and manifest stored in `Packages/1` (`.rbo` bundles with `TrustedManagedRbo` provenance, or untrusted artifacts for ring-3 `UserProcess`), carrying **zero ambient authority and zero mutable state**. Every app is implemented as a `Package`.
 - **`Profile`** (short for *app profile*) — A named, durable binding of a `Package` plus its attenuated capability grants (`Net`, `Fonts`, `BlockLease`, `VfsScope`, `Ring3`, `AppManager/1`, named `CapRpc` services) and presentation hints (`Label`, `Badge`, `DefaultW`, `DefaultH`). Two profiles (e.g. *Browser (Work)* and *Browser (Private)*) can run the exact same `Package` with completely different authority and storage.
 - **`Instance`** — A live running process tree spawned for a `Profile` into a caller-supplied `GpuPort` surface.
 
@@ -71,7 +71,7 @@ To keep **`AppManager/1`** completely runner-agnostic — so Desktop Home, Mobil
 | `Native` | `NativeLaunch(pkgRef, profileId, gen)` | Content-addressed `.rbo` package from `Packages/1`; per-profile `ProfileStore/1` backing root `/profiles/native/<appId>/<profileId>/gen<N>`. |
 | `Flatpak` (`FlatpakRunner`) | `FlatpakLaunch(flatpakAppId, profileId, xdgVfsRoot, portalGrantTag, markingLabel, markingRgb, forceSsd)` | Strict reverse-DNS App ID; **1 immutable install** + per-profile isolated `XDG_*` root (`/profiles/flatpak/<appId>/<profileId>/gen<N>/xdg` with `config`/`data`/`cache`/`state`) and `VfsScope` portal grant tag; server-side title-bar marking enforced with `forceSsd = true`. |
 | `Pwa` (`PwaRunner`) | `PwaLaunch(startUrl, allowedOrigins, storageVfsRoot, minimalChrome, profileId, gen)` | `pwa:<host>` App ID; strict `http://` or `https://` start URL; origin-attenuated `Net` allowlist strictly bounded by `OriginAllowlist` (fail-closed on cross-origin, scheme downgrade, port mismatch, subdomain/suffix spoof, userinfo `@`, backslash `\`, percent-encoding in authority, non-`http(s)` schemes such as `javascript:`/`data:`/`file:`, and malformed URLs); isolated per-profile storage root (`/profiles/pwa/<host>/<profileId>/gen<N>/pwa-storage`); `minimalChrome = true` always enforced. |
-| `DotnetAot`, `Beam`, `Jvm`, `Wasi` | `Ring3RuntimeLaunch(runtimeKind, elfArtifact, pkgRef, vfsCapRoot, profileId, gen)` | Unified launcher projection for untrusted ring-3 `UmSandbox` language runtimes (`/runtimes/dotnet_aot_guest.elf`, `/runtimes/beam_guest.elf`, `/runtimes/jvm_guest.elf`, `/runtimes/wasi_guest.elf`) with immutable `pkgRef` and isolated per-profile capability root `/profiles/<runtime>/<appId>/<profileId>/gen<N>/cap`. |
+| `DotnetAot`, `Beam`, `Jvm`, `Wasi` | `Ring3RuntimeLaunch(runtimeKind, elfArtifact, pkgRef, vfsCapRoot, profileId, gen)` | Unified launcher projection for untrusted ring-3 `UserProcess` language runtimes (`/runtimes/dotnet_aot_guest.elf`, `/runtimes/beam_guest.elf`, `/runtimes/jvm_guest.elf`, `/runtimes/wasi_guest.elf`) with immutable `pkgRef` and isolated per-profile capability root `/profiles/<runtime>/<appId>/<profileId>/gen<N>/cap`. |
 
 ### Registry API & Fail-Closed Guarantees
 

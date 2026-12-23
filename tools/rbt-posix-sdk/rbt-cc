@@ -1,6 +1,6 @@
 #!/bin/sh
 # POSIX C compiler/linker wrapper for rbt-os ring-3 ELF64 ET_EXEC binaries.
-# Targets the freestanding rbt-posix-libc + UmSandbox capability PAL ABI with
+# Targets the freestanding rbt-posix-libc + UserProcess capability PAL ABI with
 # strict W^X PT_LOAD segments (RX + RW, zero RWE).
 set -eu
 

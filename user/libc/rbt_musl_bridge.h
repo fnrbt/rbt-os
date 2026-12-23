@@ -32,7 +32,7 @@ extern "C" {
 #endif
 
 /* Optional memory-page capability callbacks (used by host tests or custom
- * sandboxes; when NULL on ring-3 builds, the bridge uses rbt_pal_* directly
+ * user processes; when NULL on ring-3 builds, the bridge uses rbt_pal_* directly
  * with %fs:8 DTV preservation).
  */
 typedef struct rbt_musl_mem_ops {
@@ -42,7 +42,7 @@ typedef struct rbt_musl_mem_ops {
     int   (*protect_pages)(void *user, void *addr, size_t page_count, uint32_t prot);
 } rbt_musl_mem_ops_t;
 
-/* Optional sandbox identity / initial context configuration. */
+/* Optional user process identity / initial context configuration. */
 typedef struct rbt_musl_bridge_cfg {
     rbt_posix_ctx_t          *posix;
     rbt_posix_net_ctx_t      *net;

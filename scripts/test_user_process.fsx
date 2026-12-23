@@ -1,6 +1,6 @@
-#load "../os/um_sandbox.fs"
+#load "../os/user_process.fs"
 
-open UmSandbox
+open UserProcess
 
 let mutable passed = 0
 let mutable failed = 0
@@ -48,32 +48,32 @@ let testDeriveAndBudget () =
     let root = createRoot 100 10
     check "root active" root.Active
     check "root initial gen" (root.Generation = 1L)
-    check "root initial used" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+    check "root initial used" (root.UsedPages = 0 && root.UsedProcesses = 0)
 
     let c1 = expectOk "derive c1" (derive root 40 4 deriveAndSpawn)
-    check "root used after c1" (root.UsedPages = 40 && root.UsedSandboxes = 4)
+    check "root used after c1" (root.UsedPages = 40 && root.UsedProcesses = 4)
 
-    // Budget / sandbox slot exhaustion
+    // Budget / process slot exhaustion
     expectErr "derive over page budget" BudgetExceeded (derive root 61 1 spawnOnly)
-    expectErr "derive over sandbox budget" SandboxLimitExceeded (derive root 10 7 spawnOnly)
+    expectErr "derive over process budget" ProcessLimitExceeded (derive root 10 7 spawnOnly)
 
     // Rights attenuation enforcement
     expectErr "escalate CanHandover" Denied (derive c1 10 1 fullRights)
     let c1a = expectOk "derive c1a spawnOnly" (derive c1 15 2 spawnOnly)
     expectErr "derive from !CanDerive" Denied (derive c1a 1 1 noRights)
-    check "c1 used after c1a" (c1.UsedPages = 15 && c1.UsedSandboxes = 2)
+    check "c1 used after c1a" (c1.UsedPages = 15 && c1.UsedProcesses = 2)
 
     // Revoking c1a returns reserved budget to c1
     let genBefore = c1a.Generation
     revokeDomain c1a
     check "c1a inactive" (not c1a.Active)
     check "c1a gen bumped" (c1a.Generation > genBefore)
-    check "c1 budget restored" (c1.UsedPages = 0 && c1.UsedSandboxes = 0)
+    check "c1 budget restored" (c1.UsedPages = 0 && c1.UsedProcesses = 0)
     expectErr "derive from revoked" Revoked (derive c1a 1 1 noRights)
 
     // Negative budget rejected
     expectErr "negative memPages" Denied (derive root -1 1 noRights)
-    expectErr "negative maxSandboxes" Denied (derive root 1 -1 noRights)
+    expectErr "negative maxProcesses" Denied (derive root 1 -1 noRights)
 
 // ---------------------------------------------------------------------------
 // 2. spawn validation: alignment, bounds, overlap, entry, stack, PTE flags
@@ -132,17 +132,17 @@ let testSpawnValidation () =
     let stackSeg = { UserVa = defaultStackVa; Pages = 1; Kind = PrivateRwNx; InitialBytes = None }
     let sbOk = expectOk "spawn explicit stack fits" (spawn tiny [| code; stackSeg |] codeBase defaultStackVa)
     check "explicit stack page count" (sbOk.PageCount = 2)
-    check "tiny used after spawn" (tiny.UsedPages = 2 && tiny.UsedSandboxes = 1)
+    check "tiny used after spawn" (tiny.UsedPages = 2 && tiny.UsedProcesses = 1)
     // Slot limit check
     let oneSlot = expectOk "derive oneSlot" (derive d 10 1 spawnOnly)
     let sb1 = expectOk "spawn sb1" (spawn oneSlot [| code |] codeBase defaultStackVa)
     check "implicit stack charged" (sb1.PageCount = 2)
-    expectErr "spawn slot limit" SandboxLimitExceeded (spawn oneSlot [| code |] codeBase defaultStackVa)
+    expectErr "spawn slot limit" ProcessLimitExceeded (spawn oneSlot [| code |] codeBase defaultStackVa)
     // Kill is idempotent and returns budget
     kill sb1
     kill sb1
     check "sb1 dead" (not sb1.Alive)
-    check "oneSlot budget returned" (oneSlot.UsedPages = 0 && oneSlot.UsedSandboxes = 0)
+    check "oneSlot budget returned" (oneSlot.UsedPages = 0 && oneSlot.UsedProcesses = 0)
     // resume on killed returns Killed
     let mutable called = false
     let stop = resume sb1 (fun _ _ _ _ _ _ _ -> called <- true; 42L)
@@ -208,44 +208,44 @@ let testDualCodeAndGuestMemory () =
     expectErr "writeDualCode revoked" Revoked (writeDualCode sb 1 0 [| 1uy |])
 
 // ---------------------------------------------------------------------------
-// 4. reparentSandbox, single-use & revoked AdoptCap
+// 4. reparentProcess, single-use & revoked AdoptCap
 // ---------------------------------------------------------------------------
-let testReparentSandbox () =
+let testReparentProcess () =
     let root = createRoot 40 10
     let a = expectOk "derive a" (derive root 15 3 fullRights)
     let b = expectOk "derive b" (derive root 15 3 fullRights)
     let code = { UserVa = codeBase; Pages = 2; Kind = CodeRx; InitialBytes = None }
     let sb = expectOk "spawn in a" (spawn a [| code |] codeBase defaultStackVa)
     check "sb pages = 3" (sb.PageCount = 3)
-    check "a used = 3/1" (a.UsedPages = 3 && a.UsedSandboxes = 1)
+    check "a used = 3/1" (a.UsedPages = 3 && a.UsedProcesses = 1)
 
     // AdoptCap with insufficient MaxPages fails and is NOT consumed
     let smallCap = expectOk "mint small" (mintAdopt b 2 1 true)
-    expectErr "reparent over cap MaxPages" BudgetExceeded (reparentSandbox sb smallCap)
+    expectErr "reparent over cap MaxPages" BudgetExceeded (reparentProcess sb smallCap)
     check "smallCap not consumed on failure" (not smallCap.Used)
 
     // Single-use cap succeeds once then rejects reuse
     let oneCap = expectOk "mint single" (mintAdopt b 5 1 true)
-    expectOk "reparent sb a->b" (reparentSandbox sb oneCap)
-    check "a returned budget" (a.UsedPages = 0 && a.UsedSandboxes = 0)
-    check "b charged budget" (b.UsedPages = 3 && b.UsedSandboxes = 1)
+    expectOk "reparent sb a->b" (reparentProcess sb oneCap)
+    check "a returned budget" (a.UsedPages = 0 && a.UsedProcesses = 0)
+    check "b charged budget" (b.UsedPages = 3 && b.UsedProcesses = 1)
     check "sb owner is b" (obj.ReferenceEquals(sb.Owner, b))
-    expectErr "reuse single-use cap" Revoked (reparentSandbox sb oneCap)
+    expectErr "reuse single-use cap" Revoked (reparentProcess sb oneCap)
 
     // Revoked AdoptCap rejected
     let revCap = expectOk "mint revCap" (mintAdopt a 10 2 false)
     revokeAdopt revCap
-    expectErr "reparent with revoked cap" Revoked (reparentSandbox sb revCap)
+    expectErr "reparent with revoked cap" Revoked (reparentProcess sb revCap)
 
     // Revoking old owner `a` does NOT kill reparented `sb`!
     revokeDomain a
     check "sb survived old owner revoke" sb.Alive
-    check "root recovered a budget" (root.UsedPages = 15 && root.UsedSandboxes = 3)
+    check "root recovered a budget" (root.UsedPages = 15 && root.UsedProcesses = 3)
 
     // Revoking new owner `b` DOES kill `sb`!
     revokeDomain b
     check "sb killed by new owner revoke" (not sb.Alive)
-    check "root fully cleared" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+    check "root fully cleared" (root.UsedPages = 0 && root.UsedProcesses = 0)
 
 // ---------------------------------------------------------------------------
 // 5. reparentDomain + cycle detection
@@ -276,8 +276,8 @@ let testReparentDomainAndCycles () =
     // Valid reparent branchA/child -> branchB/child
     let bCap = expectOk "mint bCap" (mintAdopt branchB 25 5 true)
     expectOk "reparentDomain child->branchB" (reparentDomain child bCap)
-    check "branchA returned child budget" (branchA.UsedPages = 0 && branchA.UsedSandboxes = 0)
-    check "branchB charged child budget" (branchB.UsedPages = 25 && branchB.UsedSandboxes = 5)
+    check "branchA returned child budget" (branchA.UsedPages = 0 && branchA.UsedProcesses = 0)
+    check "branchB charged child budget" (branchB.UsedPages = 25 && branchB.UsedProcesses = 5)
     check "grandchild sb still alive" sb.Alive
     expectErr "single-use domain cap spent" Revoked (reparentDomain child bCap)
 
@@ -288,7 +288,7 @@ let testReparentDomainAndCycles () =
     // Revoke branchB -> cascade kills child, grand, sb
     revokeDomain branchB
     check "cascade killed subtree" (not child.Active && not grand.Active && not sb.Alive)
-    check "root back to 0" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+    check "root back to 0" (root.UsedPages = 0 && root.UsedProcesses = 0)
 
 // ---------------------------------------------------------------------------
 // 6. handover (non-root, root, CanHandover=false, non-direct child, sibling teardown)
@@ -315,20 +315,20 @@ let testHandover () =
     // AdoptCap minted by `parent` must become invalid after handover
     let parentAdopt = expectOk "mint parentAdopt" (mintAdopt parent 10 2 false)
     let rootUsedPagesBefore = root.UsedPages
-    let rootUsedSbBefore = root.UsedSandboxes
+    let rootUsedSbBefore = root.UsedProcesses
 
     expectOk "handover parent -> promoted" (handover parent promoted)
     check "parent retired" (not parent.Active)
     check "parentAdopt invalidated by handover" (
-        match reparentSandbox grandSb parentAdopt with Error Revoked -> true | _ -> false
+        match reparentProcess grandSb parentAdopt with Error Revoked -> true | _ -> false
     )
     check "sibling & sibSb killed" (not sibling.Active && not sibSb.Alive)
     check "parentSb killed" (not parentSb.Alive)
     check "promoted kept grand & grandSb" (promoted.Active && grand.Active && grandSb.Alive)
-    check "promoted inherited parent ceiling" (promoted.MemBudgetPages = 50 && promoted.MaxSandboxes = 10)
-    check "promoted preserved used accounting" (promoted.UsedPages = 8 && promoted.UsedSandboxes = 2)
+    check "promoted inherited parent ceiling" (promoted.MemBudgetPages = 50 && promoted.MaxProcesses = 10)
+    check "promoted preserved used accounting" (promoted.UsedPages = 8 && promoted.UsedProcesses = 2)
     check "promoted did NOT escalate rights" (not promoted.Rights.CanHandover)
-    check "root accounting unchanged" (root.UsedPages = rootUsedPagesBefore && root.UsedSandboxes = rootUsedSbBefore)
+    check "root accounting unchanged" (root.UsedPages = rootUsedPagesBefore && root.UsedProcesses = rootUsedSbBefore)
     check "promoted is now direct child of root" (
         match promoted.Parent with
         | Some p -> obj.ReferenceEquals(p, root)
@@ -347,8 +347,8 @@ let testHandover () =
     let heirSb = expectOk "spawn heirSb" (spawn heir [| code |] codeBase defaultStackVa)
     expectOk "root handover r2 -> heir" (handover r2 heir)
     check "r2 retired" (not r2.Active)
-    check "heir is new root" (heir.Parent = None && heir.MemBudgetPages = 60 && heir.MaxSandboxes = 12)
-    check "heir preserved used" (heir.UsedPages = 2 && heir.UsedSandboxes = 1)
+    check "heir is new root" (heir.Parent = None && heir.MemBudgetPages = 60 && heir.MaxProcesses = 12)
+    check "heir preserved used" (heir.UsedPages = 2 && heir.UsedProcesses = 1)
     check "sib2 killed" (not sib2.Active && not sib2Sb.Alive)
     check "heirSb survived" heirSb.Alive
     check "heir kept attenuated rights" (not heir.Rights.CanDerive && not heir.Rights.CanHandover)
@@ -359,7 +359,7 @@ let testHandover () =
 let testDeepCascade () =
     let root = createRoot 200 50
     let chain = Array.zeroCreate<Domain> 16
-    let sbs = Array.zeroCreate<Sandbox> 16
+    let sbs = Array.zeroCreate<UserProc> 16
     let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = None }
     chain.[0] <- root
     sbs.[0] <- expectOk "spawn d0" (spawn root [| code |] codeBase defaultStackVa)
@@ -369,22 +369,22 @@ let testDeepCascade () =
         sbs.[i] <- expectOk (sprintf "spawn d%d" i) (spawn d [| code |] codeBase defaultStackVa)
     revokeDomain chain.[1]
     check "root survived revoke of chain.[1]" (root.Active && sbs.[0].Alive)
-    check "root usage returned" (root.UsedPages = 2 && root.UsedSandboxes = 1)
+    check "root usage returned" (root.UsedPages = 2 && root.UsedProcesses = 1)
     for i = 1 to 15 do
         check (sprintf "d%d dead" i) (not chain.[i].Active && not sbs.[i].Alive)
     // Idempotent revoke
     revokeDomain chain.[1]
-    check "root usage unchanged after second revoke" (root.UsedPages = 2 && root.UsedSandboxes = 1)
+    check "root usage unchanged after second revoke" (root.UsedPages = 2 && root.UsedProcesses = 1)
 
 // ---------------------------------------------------------------------------
 // 8. Multi-thread shared CR3, thread budgets, and lifecycle conservation
 // ---------------------------------------------------------------------------
 let testThreadsAndBudgets () =
-    // Default maxThreads = max 1 (maxSandboxes * 8)
+    // Default maxThreads = max 1 (maxProcesses * 8)
     let rDef = createRoot 40 2
     check "default maxThreads = max(1, 2*8)" (rDef.MaxThreads = 16 && rDef.UsedThreads = 0)
     let rZero = createRoot 40 0
-    check "default maxThreads when maxSandboxes=0" (rZero.MaxThreads = 1)
+    check "default maxThreads when maxProcesses=0" (rZero.MaxThreads = 1)
 
     // derive caps threads to parent's remaining thread budget
     let rTight = createRootWithThreads 40 4 5
@@ -431,25 +431,25 @@ let testThreadsAndBudgets () =
     check "t2 exited with first code" (t2.State = ThreadState.Exited 9L)
     check "dA usedThreads = 2 after exit" (dA.UsedThreads = 2 && sb.LiveThreadCount = 2)
 
-    // Reparent sandbox with 2 live threads into dB (MaxThreads = 2) succeeds and transfers accounting
+    // Reparent user process with 2 live threads into dB (MaxThreads = 2) succeeds and transfers accounting
     let bCap = expectOk "mint bCap" (mintAdopt dB 10 2 true)
-    expectOk "reparent sb with live threads" (reparentSandbox sb bCap)
+    expectOk "reparent sb with live threads" (reparentProcess sb bCap)
     check "dA usedThreads = 0 after reparent" (dA.UsedThreads = 0)
     check "dB usedThreads = 2 after reparent" (dB.UsedThreads = 2)
 
-    // Reparent sandbox exceeding target thread budget fails
+    // Reparent user process exceeding target thread budget fails
     let dTiny = expectOk "deriveWithThreads dTiny" (deriveWithThreads (createRootWithThreads 20 2 1) 10 1 1 fullRights)
     let tinyCap = expectOk "mint tinyCap" (mintAdopt dTiny 10 1 true)
-    expectErr "reparentSandbox over target thread budget" BudgetExceeded (reparentSandbox sb tinyCap)
+    expectErr "reparentProcess over target thread budget" BudgetExceeded (reparentProcess sb tinyCap)
     check "tinyCap not consumed" (not tinyCap.Used)
 
     // kill deterministically kills & reaps all remaining live threads and returns budget
     kill sb
-    check "t1 killed by sandbox kill" (t1.State = ThreadState.Killed)
+    check "t1 killed by process kill" (t1.State = ThreadState.Killed)
     check "t2 stays Exited 9L" (t2.State = ThreadState.Exited 9L)
-    check "t3 killed by sandbox kill" (t3.State = ThreadState.Killed)
+    check "t3 killed by process kill" (t3.State = ThreadState.Killed)
     check "dB usedThreads returned after kill" (dB.UsedThreads = 0 && sb.LiveThreadCount = 0)
-    expectErr "spawnThread on killed sandbox" Revoked (spawnThread sb codeBase dataBase 0L)
+    expectErr "spawnThread on killed process" Revoked (spawnThread sb codeBase dataBase 0L)
 
     // revokeDomain kills threads and conserves parent UsedThreads
     let root2 = createRootWithThreads 40 4 10
@@ -503,11 +503,11 @@ let testFutex () =
     let noPark = expectOk "futexWait mismatch" (futexWait sb t1 futexVa 99)
     check "mismatch returns false and stays Ready" (not noPark && t1.State = ThreadState.Ready)
 
-    // Unaligned / unmapped / wrong-sandbox rejected
+    // Unaligned / unmapped / wrong-process rejected
     expectErr "futexWait unaligned" InvalidAddress (futexWait sb t1 (futexVa + 2L) 42)
     expectErr "futexWake unaligned" InvalidAddress (futexWake sb (futexVa + 1L) 1)
     expectErr "futexWait unmapped" InvalidAddress (futexWait sb t1 (dataBase + page) 0)
-    expectErr "futexWait cross-sandbox thread" Denied (futexWait otherSb t1 futexVa 42)
+    expectErr "futexWait cross-process thread" Denied (futexWait otherSb t1 futexVa 42)
 
     // Guard page (NoAccess) blocks futexWait read
     expectOk "guard futex page" (protectPages sb dataBase 1 NoAccess)
@@ -539,10 +539,10 @@ let testFutex () =
     expectErr "futexWait on exited thread" Revoked (futexWait sb t3 futexVa 42)
     check "wake after exit returns 0" (expectOk "wake exited" (futexWake sb otherVa 10) = 0)
 
-    // Wake/wait on killed sandbox return Revoked
+    // Wake/wait on killed process return Revoked
     kill sb
-    expectErr "futexWait on killed sandbox" Revoked (futexWait sb t1 futexVa 42)
-    expectErr "futexWake on killed sandbox" Revoked (futexWake sb futexVa 1)
+    expectErr "futexWait on killed process" Revoked (futexWait sb t1 futexVa 42)
+    expectErr "futexWake on killed process" Revoked (futexWake sb futexVa 1)
 
 // ---------------------------------------------------------------------------
 // 10. protectPages & W^X enforcement
@@ -593,7 +593,7 @@ let testProtectPages () =
     expectOk "registerFaultUpcall on ExecRead data page ok" (registerFaultUpcall sb dataBase)
     expectOk "restore data page to ReadWrite" (protectPages sb dataBase 1 ReadWrite)
 
-    // Protect on killed sandbox returns Revoked
+    // Protect on killed process returns Revoked
     kill sb
     expectErr "protectPages revoked" Revoked (protectPages sb dataBase 1 ReadOnly)
 
@@ -632,9 +632,9 @@ let testFaultUpcall () =
     expectOk "guard code page" (protectPages sb codeBase 1 NoAccess)
     expectErr "fault upcall on NoAccess code denied" InvalidAddress (registerFaultUpcall sb handlerVa)
 
-    // Killed sandbox propagates even with registered handler
+    // Killed process propagates even with registered handler
     kill sb
-    check "killed sandbox fault propagates" (simulateFaultDelivery sb dataBase 4L = PropagateFault)
+    check "killed process fault propagates" (simulateFaultDelivery sb dataBase 4L = PropagateFault)
     expectErr "registerFaultUpcall on killed" Revoked (registerFaultUpcall sb handlerVa)
 
 // ---------------------------------------------------------------------------
@@ -689,9 +689,9 @@ let testDynamicWxAndSeal () =
     expectErr "seal implicit stack denied" Denied (sealRegionRx sb 2)
     expectErr "seal invalid regionId" NotFound (sealRegionRx sb 99)
 
-    // Killed sandbox returns all pages including dynamically allocated dual region
+    // Killed process returns all pages including dynamically allocated dual region
     kill sb
-    check "budget fully returned after kill" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+    check "budget fully returned after kill" (root.UsedPages = 0 && root.UsedProcesses = 0)
     expectErr "allocDualRegion on killed" Revoked (allocDualRegion sb dualBase 1)
     expectErr "sealRegionRx on killed" Revoked (sealRegionRx sb dynId)
 
@@ -739,8 +739,8 @@ let testHighCanonicalUserVas () =
         (spawn root [| { highCode with UserVa = -0x1000L } |] -0x1000L defaultStackVa)
 
     // Spawn with BLV4SNAP-like code VA + ImportSlots-like data VA + high stack VA
-    let sb = expectOk "spawn high canonical sandbox" (spawn root [| highCode; highSlots |] snapCodeVa highStackVa)
-    check "high sandbox page count (2+1+1stack)" (sb.PageCount = 4)
+    let sb = expectOk "spawn high canonical user process" (spawn root [| highCode; highSlots |] snapCodeVa highStackVa)
+    check "high user process page count (2+1+1stack)" (sb.PageCount = 4)
 
     // Read/write guest memory at high canonical VA
     let slotBytes = [| 0xB8uy; 0x85uy; 0x00uy; 0x00uy; 0x00uy; 0x0Fuy; 0x05uy; 0xC3uy |]
@@ -771,7 +771,7 @@ let testHighCanonicalUserVas () =
     expectErr "protectPages 0x1000" InvalidAddress (protectPages sb 0x1000L 1 ReadOnly)
 
     kill sb
-    check "high sandbox budget returned on kill" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+    check "high user process budget returned on kill" (root.UsedPages = 0 && root.UsedProcesses = 0)
 
 // ---------------------------------------------------------------------------
 // 14. Per-thread %fs TLS base (setThreadFsBase) and multi-thread cleanup
@@ -829,7 +829,7 @@ let testThreadFsBaseAndCleanup () =
     expectErr "setThreadFsBase on killed thread" Revoked (setThreadFsBase t2 tls2)
     check "all thread budgets returned after kill" (root.UsedThreads = 0 && sb.LiveThreadCount = 0)
 
-    // revokeDomain clears FsBase on nested child sandbox threads
+    // revokeDomain clears FsBase on nested child user process threads
     let child = expectOk "derive child mt" (deriveWithThreads root 16 2 4 fullRights)
     let sb2 = expectOk "spawn child sb2" (spawn child [| code; data |] highCodeVa defaultStackVa)
     let ct1 = expectOk "spawn ct1" (spawnThread sb2 highCodeVa highDataVa 7L)
@@ -977,13 +977,13 @@ let testLazyVirtualReservations () =
 
     // kill returns all committed + eager pages
     kill sb
-    check "kill returned full budget after lazy ops" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+    check "kill returned full budget after lazy ops" (root.UsedPages = 0 && root.UsedProcesses = 0)
     revokeDomain root
 
 testDeriveAndBudget ()
 testSpawnValidation ()
 testDualCodeAndGuestMemory ()
-testReparentSandbox ()
+testReparentProcess ()
 testReparentDomainAndCycles ()
 testHandover ()
 testDeepCascade ()

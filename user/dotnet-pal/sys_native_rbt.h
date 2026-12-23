@@ -14,7 +14,7 @@ extern "C" {
 
 #define PAL_PAGE_SIZE          4096ULL
 
-/* CoreCLR PAL page protection constants (strictly matching UmSandbox.PagePerm; NO RWX). */
+/* CoreCLR PAL page protection constants (strictly matching UserProcess.PagePerm; NO RWX). */
 #define PAL_PAGE_NOACCESS      RBT_PROT_NOACCESS
 #define PAL_PAGE_READONLY      RBT_PROT_READONLY
 #define PAL_PAGE_READWRITE     RBT_PROT_READWRITE

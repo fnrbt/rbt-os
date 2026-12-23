@@ -7,7 +7,7 @@ module NtCapBridge
 //   1. A per-domain isolated NT Object Manager namespace (no ambient
 //      \BaseNamedObjects leakage; cross-namespace sharing requires an explicit
 //      launcher-mounted revocable grant with monotonic rights attenuation).
-//   2. An NT Job Object backed directly by UmSandbox.Domain (nested monotonic
+//   2. An NT Job Object backed directly by UserProcess.Domain (nested monotonic
 //      page/session/thread budgets + atomic cascade teardown with exact budget
 //      conservation).
 //   3. Virtual NT capability devices (\Device\RbtCap\<name>) translating
@@ -317,10 +317,10 @@ type CapSession = private {
     mutable Mark: int
 }
 
-// NT Job Object backed directly by UmSandbox.Domain.
+// NT Job Object backed directly by UserProcess.Domain.
 type JobObject = private {
     JobId: int64
-    Domain: UmSandbox.Domain
+    Domain: UserProcess.Domain
     Rights: int<access>
     Parent: JobObject option
     Children: JobObject option[]
@@ -686,7 +686,7 @@ let closeSharedEvent (s: CapSession) (token: int<handle>) : int<status> =
                 success
 
 // ----------------------------------------------------------------------------
-// 2. NT Job Objects backed by UmSandbox.Domain
+// 2. NT Job Objects backed by UserProcess.Domain
 // ----------------------------------------------------------------------------
 
 let rec private isJobChainLive (job: JobObject) : bool =
@@ -695,7 +695,7 @@ let rec private isJobChainLive (job: JobObject) : bool =
     | None -> true
     | Some p -> isJobChainLive p
 
-let private makeDomainRights (jobRights: int<access>) : UmSandbox.DomainRights =
+let private makeDomainRights (jobRights: int<access>) : UserProcess.DomainRights =
     let canAssign = allows jobRights rightAssign
     { CanDerive = canAssign
       CanSpawn = canAssign
@@ -703,7 +703,7 @@ let private makeDomainRights (jobRights: int<access>) : UmSandbox.DomainRights =
 
 let private jobCreateInternal
     (launcher: Launcher)
-    (parentDomain: UmSandbox.Domain)
+    (parentDomain: UserProcess.Domain)
     (parentJob: JobObject option)
     (memPages: int)
     (maxSessions: int)
@@ -715,11 +715,11 @@ let private jobCreateInternal
     elif masked = 0<access> then CapErr accessDenied
     else
         let dRights = makeDomainRights masked
-        match UmSandbox.deriveWithThreads parentDomain memPages maxSessions maxThreads dRights with
-        | Error UmSandbox.Revoked -> CapErr invalidHandle
-        | Error UmSandbox.Denied -> CapErr accessDenied
-        | Error UmSandbox.BudgetExceeded
-        | Error UmSandbox.SandboxLimitExceeded -> CapErr statusQuotaExceeded
+        match UserProcess.deriveWithThreads parentDomain memPages maxSessions maxThreads dRights with
+        | Error UserProcess.Revoked -> CapErr invalidHandle
+        | Error UserProcess.Denied -> CapErr accessDenied
+        | Error UserProcess.BudgetExceeded
+        | Error UserProcess.ProcessLimitExceeded -> CapErr statusQuotaExceeded
         | Error _ -> CapErr noResources
         | Ok dom ->
             let job = {
@@ -740,10 +740,10 @@ let private jobCreateInternal
             CapOk job
 
 /// Create a top-level NT Job Object whose budget is strictly carved from
-/// the caller-supplied UmSandbox.Domain.
+/// the caller-supplied UserProcess.Domain.
 let createJob
     (launcher: Launcher)
-    (parentDomain: UmSandbox.Domain)
+    (parentDomain: UserProcess.Domain)
     (memPages: int)
     (maxSessions: int)
     (maxThreads: int)
@@ -777,11 +777,11 @@ let createNestedJob
                 parentJob.ChildCount <- parentJob.ChildCount + 1
                 CapOk child
 
-let jobDomain (job: JobObject) : UmSandbox.Domain = job.Domain
+let jobDomain (job: JobObject) : UserProcess.Domain = job.Domain
 let isJobLive (job: JobObject) : bool = isJobChainLive job && job.Domain.Active
 
 /// Assign an isolated NT session to a Job Object, reserving explicit page and
-/// thread budgets within the job's UmSandbox.Domain limits.
+/// thread budgets within the job's UserProcess.Domain limits.
 let assignToJob (job: JobObject) (session: CapSession) (reservePages: int) (reserveThreads: int) : int<status> =
     if not (isJobChainLive job) then statusProcessIsTerminating
     elif not (isSessionActive session) then invalidHandle
@@ -791,7 +791,7 @@ let assignToJob (job: JobObject) (session: CapSession) (reservePages: int) (rese
     elif job.AssignedCount >= job.Assigned.Length then noResources
     else
         let availPages = job.Domain.MemBudgetPages - job.Domain.UsedPages - job.DirectPages
-        let availSessions = job.Domain.MaxSandboxes - job.Domain.UsedSandboxes - job.AssignedCount
+        let availSessions = job.Domain.MaxProcesses - job.Domain.UsedProcesses - job.AssignedCount
         let availThreads = job.Domain.MaxThreads - job.Domain.UsedThreads - job.DirectThreads
         if reservePages > availPages || availSessions < 1 || reserveThreads > availThreads then
             statusQuotaExceeded
@@ -836,15 +836,15 @@ let rec private terminateJobCascade (job: JobObject) (exitStatus: int<status>) :
         job.AssignedCount <- 0
         job.DirectPages <- 0
         job.DirectThreads <- 0
-        // 3. Atomically revoke the backing UmSandbox.Domain so all carved
-        //    budgets return to the parent domain and any sandboxes are reaped.
-        UmSandbox.revokeDomain job.Domain
+        // 3. Atomically revoke the backing UserProcess.Domain so all carved
+        //    budgets return to the parent domain and any user processes are reaped.
+        UserProcess.revokeDomain job.Domain
 
 /// Atomically terminate a Job Object, cascading to every nested child job and
-/// every assigned session, and returning all reserved UmSandbox.Domain budgets.
+/// every assigned session, and returning all reserved UserProcess.Domain budgets.
 let terminateJob (job: JobObject) (exitStatus: int<status>) : int<status> =
     if not (allows job.Rights rightTerminate) then accessDenied
-    elif not job.Active then success // Idempotent like UmSandbox.revokeDomain / kill.
+    elif not job.Active then success // Idempotent like UserProcess.revokeDomain / kill.
     else
         let parentOpt = job.Parent
         terminateJobCascade job exitStatus
@@ -872,8 +872,8 @@ let queryJobInfo (job: JobObject) : JobInfo option =
             ExitStatus = job.ExitStatus
             MemBudgetPages = job.Domain.MemBudgetPages
             UsedPages = job.Domain.UsedPages + job.DirectPages
-            MaxSessions = job.Domain.MaxSandboxes
-            ActiveSessions = job.Domain.UsedSandboxes + job.AssignedCount
+            MaxSessions = job.Domain.MaxProcesses
+            ActiveSessions = job.Domain.UsedProcesses + job.AssignedCount
             MaxThreads = job.Domain.MaxThreads
             UsedThreads = job.Domain.UsedThreads + job.DirectThreads
             ChildJobs = job.ChildCount
@@ -1559,8 +1559,8 @@ let bootProbe () : bool =
     retireSession sA success
     retireSession sB success
 
-    // 2. NT Job Objects backed by UmSandbox.Domain with cascade teardown & budget conservation.
-    let rootDom = UmSandbox.createRootWithThreads 32 8 16
+    // 2. NT Job Objects backed by UserProcess.Domain with cascade teardown & budget conservation.
+    let rootDom = UserProcess.createRootWithThreads 32 8 16
     let jobOk =
         match createJob launcher rootDom 20 4 8 rightAllJob with
         | CapErr _ -> false
@@ -1581,7 +1581,7 @@ let bootProbe () : bool =
                     t = success &&
                     not (isJobLive parentJob) && not (isJobLive childJob) &&
                     not (isSessionActive s1) && not (isSessionActive s2) &&
-                    rootDom.UsedPages = 0 && rootDom.UsedSandboxes = 0 && rootDom.UsedThreads = 0
+                    rootDom.UsedPages = 0 && rootDom.UsedProcesses = 0 && rootDom.UsedThreads = 0
                 conserved
 
     // 3. Virtual \Device\RbtCap\* deny-by-default & CapRpc-style dispatch.

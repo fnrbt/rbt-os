@@ -1,7 +1,7 @@
 module VmProbe
 
 // ============================================================================
-// Format-agnostic RVM1 ring-3 segment runner over os/um_sandbox.fs.
+// Format-agnostic RVM1 ring-3 segment runner over os/user_process.fs.
 //
 // Zero knowledge of BLV4SNAP, HTTP, TLS, .NET, or Browser internals.
 // Loads an RVM1 segment pack (code/data/stack regions, import slot key table,
@@ -18,9 +18,9 @@ open Page
 open Time
 open Ipc
 open HvBoot
-open UmSandbox
+open UserProcess
 #else
-open UmSandbox
+open UserProcess
 #endif
 
 [<Literal>]
@@ -259,9 +259,9 @@ let private rangesOverlap (aStart: int64) (aPages: int) (bStart: int64) (bPages:
 
 let private isAllowedVa (userVa: int64) (pages: int) : bool =
 #if HOST_TEST
-    UmSandbox.isAllowedUserVaRange 0n userVa pages
+    UserProcess.isAllowedUserVaRange 0n userVa pages
 #else
-    UmSandbox.isAllowedUserVaRange kptrNull userVa pages
+    UserProcess.isAllowedUserVaRange kptrNull userVa pages
 #endif
 
 // ---- Strict RVM1 parser ----------------------------------------------------
@@ -291,7 +291,7 @@ let private parseRvm1FromSource
                 let regionCountU = readU32Le readU8 24
                 if (stackVa &&& pageMask) <> 0L || not (isAllowedVa stackVa 1) then
                     RvmErr (InvalidHeader "stackVa unaligned or outside allowed user VA range")
-                elif entryVa < UmSandbox.minCanonicalUserVa || entryVa > UmSandbox.maxCanonicalUserVa + pageSize64 - 1L ||
+                elif entryVa < UserProcess.minCanonicalUserVa || entryVa > UserProcess.maxCanonicalUserVa + pageSize64 - 1L ||
                      not (isAllowedVa (entryVa &&& ~~~pageMask) 1) then
                     RvmErr (InvalidHeader "entryVa outside allowed user VA range")
                 elif uint64 regionCountU > uint64 maxRegions then
@@ -850,7 +850,7 @@ let private describeError (e: RvmError) : string =
     | InvalidSlot m -> "invalid slot: " + m
     | InvalidInput m -> "invalid input: " + m
 
-let private copyFrozenRegion (media: FrozenBuf) (sb: Sandbox) (regionIdx: int) (region: RvmRegion) (scratch: KPtr) (pageBuf: byte[]) : bool =
+let private copyFrozenRegion (media: FrozenBuf) (sb: UserProc) (regionIdx: int) (region: RvmRegion) (scratch: KPtr) (pageBuf: byte[]) : bool =
     let mutable copied = 0
     let mutable ok = true
     while ok && copied < region.DataLen do
@@ -879,7 +879,7 @@ let private copyFrozenRegion (media: FrozenBuf) (sb: Sandbox) (regionIdx: int) (
 type RvmSession = {
     Gate: Ring3Gate
     Root: Domain
-    Sandbox: Sandbox
+    UserProc: UserProc
     Slots: RvmSlot[]
     State: RunState
     DefaultInput: byte[]
@@ -906,7 +906,7 @@ let closeSession (sess: RvmSession) : unit =
         if not (kIsNull sess.Scratch) then
             pageFreeK sess.Scratch
 
-/// Parse an RVM1 image from a FrozenBuf, spawn its isolated ring-3 sandbox with
+/// Parse an RVM1 image from a FrozenBuf, spawn its isolated ring-3 user process with
 /// W^X sealing on code segments plus optional caller-supplied extra RW/WX segments,
 /// and return a reusable `RvmSession`.
 /// Note: borrows `media` without releasing it so callers retain ownership.
@@ -1000,7 +1000,7 @@ let openSessionWithSegmentsAndStack
                         | Revoked -> "revoked"
                         | Denied -> "denied"
                         | BudgetExceeded -> "budget"
-                        | SandboxLimitExceeded -> "sandbox-limit"
+                        | ProcessLimitExceeded -> "process-limit"
                         | InvalidSegment -> "invalid-seg"
                         | InvalidAddress -> "invalid-addr"
                         | NotDirectChild -> "not-direct-child"
@@ -1010,7 +1010,7 @@ let openSessionWithSegmentsAndStack
                         | BackendError -> "backend"
                     revokeDomain root
                     pageFreeK scratch
-                    Error ("sandbox spawn failed: " + reason + " ext=0x" + u64ToHex stackExtVa + " pages=" + intToDec stackExtCount)
+                    Error ("user process spawn failed: " + reason + " ext=0x" + u64ToHex stackExtVa + " pages=" + intToDec stackExtCount)
                 | Ok sb ->
                     let pageBuf = Array.zeroCreate<byte> pageSize
                     let mutable loadOk = true
@@ -1082,7 +1082,7 @@ let openSessionWithSegmentsAndStack
                         Ok {
                             Gate = gate
                             Root = root
-                            Sandbox = sb
+                            UserProc = sb
                             Slots = img.Slots
                             State = state
                             DefaultInput = img.InputBytes
@@ -1130,7 +1130,7 @@ let callSession (sess: RvmSession) (inputBytes: byte[]) (syscallLimit: int) : Re
                         | Some k -> k
                         | None -> "slot:" + intToDec slotId
                     dispatchSlot sess.State key rdi rsi rdx r10 r8 r9
-            match resumeWithGate sess.Gate sess.Sandbox handler with
+            match resumeWithGate sess.Gate sess.UserProc handler with
             | SyscallReturn _ when sawYield ->
                 running <- false
                 let used = sess.State.TotalSyscalls - startSyscalls
@@ -1154,7 +1154,7 @@ let callSession (sess: RvmSession) (inputBytes: byte[]) (syscallLimit: int) : Re
             | Faulted (vec, err, faultLocation) ->
                 running <- false
                 let used = sess.State.TotalSyscalls - startSyscalls
-                let st = sess.Sandbox.State
+                let st = sess.UserProc.State
                 let rip = if kIsNull st then 0L else kRd64 st 128<bytes>
                 let rax = if kIsNull st then 0L else kRd64 st 0<bytes>
                 let rdi = if kIsNull st then 0L else kRd64 st 40<bytes>

@@ -15,7 +15,7 @@ let check name cond =
         failed <- failed + 1
         printfn "FAIL: %s" name
 
-// 1. In-memory paged backing (simulating UmSandbox KPtr[] pages)
+// 1. In-memory paged backing (simulating UserProcess KPtr[] pages)
 let testPagedPipe () =
     let chunkSize = 4096
     let chunkCount = 4 // Peer A owns 2 chunks (8 KiB), Peer B owns 2 chunks (8 KiB)

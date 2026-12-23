@@ -8,18 +8,19 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 
 ## 1. Core Capability Model & Process / Domain Tree
 - [comparisons.md](comparisons.md) — comparison of `rbt-os` against Midori/Singularity, Fuchsia, Genode/Sculpt, seL4, and Redox, plus `os/cap_bench.fs` benchmark targets.
+- [trusted-code-and-loading.md](trusted-code-and-loading.md) — coequal managed (ring-0) vs. user (ring-3) processes, kernel capability table brand bits (`FrozenBuf`/`BoxImage`/`TrustedRbo`), boot-once `RboMinter`, private-store boot re-minting (no PKI/signing), format-blind capability loaders, and `NoAllocSysV` (`RBTAOTM1` v3).
 - **No ambient authority:** processes receive only explicit, revocable capability grants from their launcher.
-- **Trust boundary (`rbt-compiler` in the TCB):** safe language-secured `.rbo` outputs (no kernel `Raw`/MMIO primitives, valid `RBTGCTB1` GC maps, attested by a trusted `rbt-compiler`) may run natively in ring-0 with capability-only authority. All non-`rbt-compiler` binaries and dynamic JIT outputs (`.NET`, `rbt-media`, Browser `BLV4SNAP` Document VM) are untrusted artifacts confined to ring-3 `UmSandbox`.
-- **Hierarchical `Domain` tree** ([`os/um_sandbox.fs`](../os/um_sandbox.fs)):
-  - `derive`: carves memory and sandbox budgets strictly from parent, attenuates rights (`CanDerive`, `CanSpawn`, `CanHandover`).
+- **Trust boundary (`rbt-compiler` in the TCB):** safe language-secured `.rbo` outputs (no kernel `Raw`/MMIO primitives, valid `RBTGCTB1` GC maps, attested by a trusted `rbt-compiler`) may run natively in ring-0 with capability-only authority. All non-`rbt-compiler` binaries and dynamic JIT outputs (`.NET`, `rbt-media`, Browser `BLV4SNAP` Document VM) are untrusted artifacts confined to ring-3 `UserProcess`.
+- **Hierarchical `Domain` tree** ([`os/user_process.fs`](../os/user_process.fs)):
+  - `derive`: carves memory and user process budgets strictly from parent, attenuates rights (`CanDerive`, `CanSpawn`, `CanHandover`).
   - **Default lifetime:** children die with their parent via transitive cascade teardown.
-  - **`AdoptCap` reparenting** (`mintAdopt`, `reparentSandbox`, `reparentDomain`): cycle-checked, budgeted transfer into another live `Domain` that explicitly consents.
+  - **`AdoptCap` reparenting** (`mintAdopt`, `reparentProcess`, `reparentDomain`): cycle-checked, budgeted transfer into another live `Domain` that explicitly consents.
   - **`handover` self-replacement:** atomically promotes a direct child into the caller's seat while retiring the caller and reaping siblings (gated by `CanHandover`).
 - **App vs. instance lifetime:** the kernel enforces process/session teardown only; Home/desktop composes app `Profile` and instance lifetimes out of durable leases and ephemeral session grants ([`home-protocol.md`](home-protocol.md), [`os/app_manager.fs`](../os/app_manager.fs), [`os/desktop_home.fs`](../os/desktop_home.fs), [`docs/native-apps-and-graphics.md`](native-apps-and-graphics.md)).
 
 ## 2. IPC & Capability RPC
 - **`CapRpc`** ([`os/cap_rpc.fs`](../os/cap_rpc.fs)): typed, generation-safe capability invocation, method discovery, pipelining, and opaque handle transfer over kernel endpoints (no ambient registry or global namespace).
-- **`AppCaps`** ([`os/app_caps.fs`](../os/app_caps.fs)): format-agnostic bounded, generation-tagged capability port (`CapPort`) for dynamically loaded `.rbo` apps (`Net`, `BlockLease`, `VfsScope`, `UmSandbox`, `Gpu`, `Audio`, `Fonts`, `TrustAnchors`, `Clock`, `Custom`).
+- **`AppCaps`** ([`os/app_caps.fs`](../os/app_caps.fs)): format-agnostic bounded, generation-tagged capability port (`CapPort`) for dynamically loaded `.rbo` apps (`Net`, `BlockLease`, `VfsScope`, `UserProcess`, `Gpu`, `Audio`, `Fonts`, `TrustAnchors`, `Clock`, `Custom`).
 - **Case study — Dinah as dynamic RPC usage** ([`docs/native-apps-and-graphics.md`](native-apps-and-graphics.md), [`os/env_app.fs`](../os/env_app.fs), [`user/dinah/`](../user/dinah/)):
   - Dynamic method-signature discovery by name over `CapRpc` (`describe`, `lookup`, `invoke`).
   - Separating `open` (remote worker handle) vs. `load` (local scalar call, never exposing native pointers to ring-3).
@@ -39,11 +40,11 @@ Existing documents are linked directly. Planned sections carry brief topic notes
   - Content-addressed immutable store (Nix-store model without ambient `/nix/store` paths). Any parent or nested desktop can run its own provider over a `BlockLease`.
   - **Runtime read-only interface (`Packages/1`):** `resolve` (closure-scoped), `manifest` (distinguishes `TrustedManagedRbo` provenance from `UntrustedArtifact`), `list`, `openAsset` → immutable zero-copy `FrozenBuf` (plus optional read-only `VfsScope` projection).
   - **Admin write interface (`PackageStoreAdmin/1`, installer-only):** `stage` (writable scratch), `commit` (seal immutable + content-addressed), `bind` (atomic profile closure switch / rollback).
-  - **Note on provenance:** `rbt-compiler` holds a special TCB role for emitting `TrustedManagedRbo` packages (eligible for native ring-0 execution via `ManagedLink`); an arbitrary `.rbo` from an untrusted source or any other compiler/runtime is treated as `UntrustedArtifact` and restricted to ring-3 `UmSandbox`.
+  - **Note on provenance:** `rbt-compiler` holds a special TCB role for emitting `TrustedManagedRbo` packages (eligible for native ring-0 execution via `ManagedLink`); an arbitrary `.rbo` from an untrusted source or any other compiler/runtime is treated as `UntrustedArtifact` and restricted to ring-3 `UserProcess`.
 - [packages-and-toolchains.md](packages-and-toolchains.md) — empirical toolchain lab testing Python/Dotnet/Node/BEAM/JVM/NativeAOT/`user/libc` against immutable read-only `Packages/1` closures (`os/pkg_loader_probe.fs`, `scripts/test_pkg_toolchains.py`).
 - **Wrapping language package managers** (planned design note):
   - Cleanly hostable read-only runtime + install-time commit: native `rbt` (`.rbo`), `.NET` / NuGet (`AssemblyLoadContext` + TPA over `Packages/1`), JS / ESM / Deno / pnpm, Python (`uv` / wheels via `MetaPathFinder` / `zipimport`), JVM (`.jar` `ClassLoader`), Rust (`cargo`), Go (`go mod`), Wasm components.
-  - Requiring a builder sandbox (cannot run with ambient authority): `apt`/`dpkg`/`rpm`/`pacman` (assume mutable global `/usr`), live self-mutating installs (`pip install` / `npm install -g` / `conda` in place), and build-on-install native hooks (`node-gyp`, C `sdist`, arbitrary `postinstall` scripts).
+  - Requiring a builder user process (cannot run with ambient authority): `apt`/`dpkg`/`rpm`/`pacman` (assume mutable global `/usr`), live self-mutating installs (`pip install` / `npm install -g` / `conda` in place), and build-on-install native hooks (`node-gyp`, C `sdist`, arbitrary `postinstall` scripts).
 
 ## 4. Storage & Persistence
 - **Why raw blocks for databases:** apps like IndexedDB, B+ trees, WAL stores, and HTTP caches map directly to 4 KiB blocks without double-journaling over a filesystem.
@@ -53,11 +54,11 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - **`SshFs/1` remote capability filesystem** ([`user/ssh_term/Sftp.fs`](../user/ssh_term/Sftp.fs), [`os/sshfs.fs`](../os/sshfs.fs)): pure-F# SFTP v3 client exposed as a strictly rooted, attenuable, revocable `CapRpc` remote FS for clean host↔guest file sharing.
 
 ## 5. Foreign & Untrusted Runtimes
-- **Format-agnostic ring-3 execution** ([`os/um_sandbox.fs`](../os/um_sandbox.fs), [`os/usermode.fs`](../os/usermode.fs), [`os/um_section.fs`](../os/um_section.fs)):
+- **Format-agnostic ring-3 execution** ([`os/user_process.fs`](../os/user_process.fs), [`os/usermode.fs`](../os/usermode.fs), [`os/um_section.fs`](../os/um_section.fs)):
   - Kernel has no ELF/PE/`BLV4SNAP` loader policy; launchers map `CodeRx`, `DualCodeWx` (host RW alias / guest RX-only hardware W^X), and `PrivateRwNx` pages and handle `syscall` traps.
 - **Browser Document VM (`BLV4SNAP`)** (owned by the `browser` repo: `browser/platform/src/SnapshotLoader.fs`): unified F# HTML/CSS/DOM/layout/paint + JS + Wasm heap with `ImportSlots` syscall trampolines.
-- **Capability-scoped POSIX libc (`user/libc`)** ([`user/libc/build.sh`](../user/libc/build.sh), [`user/libc/runtime.c`](../user/libc/runtime.c), [`user/libc/rbt_posix.h`](../user/libc/rbt_posix.h), [`user/libc/rbt_dl.h`](../user/libc/rbt_dl.h)): freestanding C runtime + capability-scoped libc (`vfork`/`posix_spawn` with no CoW `fork()`, scoped VFS/tmpfs/`Packages/1` mounts, `poll`/`epoll`, pthreads, `ucontext_t` signals `0x101F..0x1021`, strict-W^X `dlopen`) for native ring-3 runtimes (`.NET`, OpenJDK, BEAM, CPython, `rbt-media`). No POSIX shell or userland (`bash`, `sed`, `make`) is shipped in `rbt-os`; build systems stay in Linux/Podman SDK containers that cross-compile native `rbt-os` binaries targeting `rbt-posix-libc`.
-- [dotnet-on-rbt.md](dotnet-on-rbt.md) — CoreCLR / NativeAOT as an ordinary ring-3 package over `UmSandbox` (multi-thread shared CR3 + `futex`, dynamic page `protect` + `#PF` upcall, W^X commit), minimal capability PAL, `AssemblyLoadContext` over `Packages/1`, and capability-backed `System.Native` (`VfsScope`, `netsvc`).
+- **Capability-scoped POSIX libc (`user/libc`)** ([`user/libc/build_musl_sysroot.sh`](../user/libc/build_musl_sysroot.sh), [`user/libc/rbt_posix.h`](../user/libc/rbt_posix.h), [`user/libc/rbt_dl.h`](../user/libc/rbt_dl.h), [`tools/rbt-posix-sdk/README.md`](../tools/rbt-posix-sdk/README.md)): freestanding musl 1.2.5 port + capability-scoped libc (`vfork`/`posix_spawn` with no CoW `fork()`, scoped `VfsScope`/`Packages/1` mounts, `futex` pthreads, `ucontext_t` signals `0x101F..0x1021`, `MemPipe` `0x1022`, strict-W^X `dlopen`) for native ring-3 runtimes (`.NET`, OpenJDK, BEAM, CPython, `rbt-media`). No POSIX shell or userland (`bash`, `sed`, `make`) is shipped in `rbt-os`; build systems stay in Linux/Podman `rbt-posix-sdk` containers (hosted in the Linux service VM) that cross-compile native strict-W^X ring-3 ELFs with a full POSIX shell.
+- [dotnet-on-rbt.md](dotnet-on-rbt.md) — CoreCLR / NativeAOT as an ordinary ring-3 package over `UserProcess` (multi-thread shared CR3 + `futex`, dynamic page `protect` + `#PF` upcall, W^X commit), minimal capability PAL, `AssemblyLoadContext` over `Packages/1`, and capability-backed `System.Native` (`VfsScope`, `netsvc`).
 - [docker-vm-and-ports.md](docker-vm-and-ports.md) — capability-scoped dedicated Linux Docker VM (`virtio-vsock` / `virtio-fs` / `BlockLease`) and 10-runtime port strategy matrix.
 - [linux-compartments-and-flatpak.md](linux-compartments-and-flatpak.md) — `LinuxRun/1` Linux service VM (Podman + Flatpak), persistent/ephemeral `HvCow` compartments, read-only `Packages/1` `/nix/store` closures, forced SSD title bars over `RWL1` `virtio-vsock`, and Linux Manager UI.
 
@@ -98,5 +99,5 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - Building `BOOTX64.EFI` and running live QEMU/KVM tests (local & `vst`).
 - Writing and publishing a native `.rbo` F# app and multi-library bundle.
 - Provisioning Home catalogs, `BlockPool` volumes, `VfsScope` grants, and `Packages/1` closures.
-- Porting and packaging a foreign runtime / language package manager inside `UmSandbox`.
+- Porting and packaging a foreign runtime / language package manager inside `UserProcess`.
 - Debugging faults, GC pauses, IPC/capability denials, and GPU/network traces.

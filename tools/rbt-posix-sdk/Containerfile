@@ -5,7 +5,7 @@
 #
 # Linux build tooling (gcc/clang/lld/make/cmake/pkgconf) stays inside this
 # container and emits freestanding strict-W^X ring-3 ET_EXEC ELF64 binaries
-# targeting rbt-posix-libc and the rbt-os UmSandbox capability PAL.
+# targeting rbt-posix-libc and the rbt-os UserProcess capability PAL.
 
 FROM alpine:3.21
 

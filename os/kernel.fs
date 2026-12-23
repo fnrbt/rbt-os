@@ -171,7 +171,7 @@ let private homeGuest = home && (fwcfgFind "opt/fsc/home-nt" <> 0 || fwcfgFind "
 let private nativeWeb = (web || home) && fwcfgFind "opt/fsc/browser-image" <> 0
 let private liveWeb = nativeWeb && home && fwcfgFind "opt/fsc/browser-live" <> 0
 let private mediaProbe = fwcfgFind "opt/fsc/media-probe" <> 0
-let private sandboxProbe = fwcfgFind "opt/fsc/sandbox-probe" <> 0
+let private userProcessProbe = fwcfgFind "opt/fsc/user-process-probe" <> 0
 let private palProbe = fwcfgFind "opt/fsc/pal-probe" <> 0
 let private vmProbe = fwcfgFind "opt/fsc/vm-probe" <> 0
 let private capBench = fwcfgFind "opt/fsc/cap-bench" <> 0
@@ -180,7 +180,7 @@ let private pkgLoaderProbe = fwcfgFind "opt/fsc/pkg-loader-probe" <> 0
 let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe || palProbe || vmProbe || vmLiveUrl || pwaUrl || capBench) stormLevel
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || vmProbe || vmLiveUrl || pwaUrl || capBench) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -922,7 +922,7 @@ let private desktopHome = appDesktop && not rootEnv && not home && not directEdi
 let private rootDisplayLane = gpuWirePort true false false "Desktop Home" 0 0 desktopHome
 let private widgetLane =
     gpuWirePort true false false "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget
-let private nativeLane = gpuWirePort true false false "F# sandbox" 360 0 rootPair
+let private nativeLane = gpuWirePort true false false "Managed process" 360 0 rootPair
 let private rootApps = if rootEnv && nativeApps then AppHost.wire () else struct ([||], [||])
 let private initialLane =
     gpuWirePort true false false (if directEditor then "F# editor" else "Home")
@@ -1151,7 +1151,7 @@ let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else
 let private browserCa = if liveWeb || vmLiveUrl || pwaUrl then BrowserApp.readTrustAnchors () else noFrozenBuf
 let private vmLiveImage = if vmLiveUrl || pwaUrl then VmProbe.readImage () else noFrozenBuf
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
-if sandboxProbe then SandboxProbe.run userBoot.Gate
+if userProcessProbe then UserProcessProbe.run userBoot.Gate
 if palProbe then
     let struct (pgElf, pgSize) = fwBootPages "opt/fsc/pal-guest" 16384<pages>
     let palElf =

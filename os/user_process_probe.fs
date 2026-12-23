@@ -1,6 +1,6 @@
-module SandboxProbe
+module UserProcessProbe
 
-open UmSandbox
+open UserProcess
 
 let private putU32LE (buf: byte[]) (off: int) (v: uint32) =
     buf.[off] <- byte (v &&& 0xFFu)
@@ -14,7 +14,7 @@ let private putU64LE (buf: byte[]) (off: int) (v: int64) =
         buf.[off + i] <- byte ((u >>> (i * 8)) &&& 0xFFUL)
 
 let private fail msg =
-    putS "[SANDBOX-PROBE] FAIL: "
+    putS "[USER-PROC-PROBE] FAIL: "
     putS msg
     nl ()
     false
@@ -64,7 +64,7 @@ let private proofTrampoline (gate: Ring3Gate) =
         revokeDomain root
         match s1, s2 with
         | SyscallReturn 0x5678L, SyscallReturn 0x5678L when sawSlot133 && sawExit && exitVal = 0x5678L ->
-            putS "[SANDBOX-PROBE] 1. CodeRx + ImportSlots trampoline PASS\n"
+            putS "[USER-PROC-PROBE] 1. CodeRx + ImportSlots trampoline PASS\n"
             true
         | _ ->
             fail "trampoline syscall round-trip mismatch"
@@ -110,7 +110,7 @@ let private proofDualCodeWx (gate: Ring3Gate) =
             match s1, s2 with
             | SyscallReturn 42L, Faulted (14, err, faultLocation)
                 when faultLocation = codeVa && (err &&& 2L) <> 0L && sealOk ->
-                putS "[SANDBOX-PROBE] 2. DualCodeWx hardware W^X (#PF on write) + sealRegionRx PASS\n"
+                putS "[USER-PROC-PROBE] 2. DualCodeWx hardware W^X (#PF on write) + sealRegionRx PASS\n"
                 true
             | _ ->
                 fail "DualCodeWx W^X fault did not match expected #PF"
@@ -155,12 +155,12 @@ let private proofGuardPage (gate: Ring3Gate) =
             match s1, s2 with
             | Faulted (14, err, faultLocation), SyscallReturn 0xDEADBEEFL
                 when faultLocation = dataVa && (err &&& 1L) = 0L && restoreOk ->
-                putS "[SANDBOX-PROBE] 3. protectPages NoAccess guard #PF + ReadWrite restore PASS\n"
+                putS "[USER-PROC-PROBE] 3. protectPages NoAccess guard #PF + ReadWrite restore PASS\n"
                 true
             | _ ->
                 fail "guard page #PF / restore mismatch"
 
-// Proof 4: hierarchical Domain cascade teardown reaps nested child domains & sandboxes.
+// Proof 4: hierarchical Domain cascade teardown reaps nested child domains & user processes.
 let private proofCascade (gate: Ring3Gate) =
     let root = createRootWithGate gate 32 4
     let rights = { CanDerive = true; CanSpawn = true; CanHandover = false }
@@ -178,11 +178,11 @@ let private proofCascade (gate: Ring3Gate) =
             revokeDomain root
             fail "child spawn failed"
         | Ok sb ->
-            let beforeOk = child.Active && sb.Alive && root.UsedPages = 16 && root.UsedSandboxes = 2 && child.UsedPages = 2
+            let beforeOk = child.Active && sb.Alive && root.UsedPages = 16 && root.UsedProcesses = 2 && child.UsedPages = 2
             revokeDomain root
-            let afterOk = not root.Active && not child.Active && not sb.Alive && child.UsedPages = 0 && child.UsedSandboxes = 0
+            let afterOk = not root.Active && not child.Active && not sb.Alive && child.UsedPages = 0 && child.UsedProcesses = 0
             if beforeOk && afterOk then
-                putS "[SANDBOX-PROBE] 4. Domain cascade teardown PASS\n"
+                putS "[USER-PROC-PROBE] 4. Domain cascade teardown PASS\n"
                 true
             else
                 fail "cascade teardown accounting mismatch"
@@ -237,7 +237,7 @@ let private proofHighVaImportSlots (gate: Ring3Gate) =
         revokeDomain root
         match s1, s2 with
         | SyscallReturn 0x9988L, SyscallReturn 0x9988L when sawSlot && sawExit ->
-            putS "[SANDBOX-PROBE] 5. High-VA BLV4SNAP (0x460000000000/0x530000400000) ImportSlots PASS\n"
+            putS "[USER-PROC-PROBE] 5. High-VA BLV4SNAP (0x460000000000/0x530000400000) ImportSlots PASS\n"
             true
         | _ ->
             fail "high-VA BLV4SNAP ImportSlots mismatch"
@@ -365,7 +365,7 @@ let private proofMtTlsFutexUpcall (gate: Ring3Gate) =
         | _ -> ()
         revokeDomain root
         if ok then
-            putS "[SANDBOX-PROBE] 6. Multi-thread %fs TLS + futex + #PF upcall PASS\n"
+            putS "[USER-PROC-PROBE] 6. Multi-thread %fs TLS + futex + #PF upcall PASS\n"
             true
         else
             fail "MT %fs TLS / futex / #PF upcall mismatch"
@@ -378,6 +378,6 @@ let run (gate: Ring3Gate) =
     let ok5 = proofHighVaImportSlots gate
     let ok6 = proofMtTlsFutexUpcall gate
     if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 then
-        putS "[SANDBOX-PROBE] ALL PASS\n"
+        putS "[USER-PROC-PROBE] ALL PASS\n"
     else
-        putS "[SANDBOX-PROBE] FAILED\n"
+        putS "[USER-PROC-PROBE] FAILED\n"

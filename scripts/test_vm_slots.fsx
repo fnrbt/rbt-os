@@ -1,4 +1,4 @@
-#load "../os/um_sandbox.fs"
+#load "../os/user_process.fs"
 #load "../user/browser/VmProbe.fs"
 #load "../../browser/platform/src/RjsAbi.fs"
 #load "../../browser/platform/src/RjsInstaller.fs"

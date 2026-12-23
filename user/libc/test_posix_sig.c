@@ -8,7 +8,7 @@
  *   5. SA_RESETHAND one-shot disposition reset to SIG_DFL
  *   6. Masked reentrancy (default) vs SA_NODEFER immediate reentrancy
  *   7. sigaltstack validation, SS_DISABLE, SS_ONSTACK active flag, EPERM while active
- *   8. thread_kill wiring to thread_signal PAL op and cross-sandbox -RBT_EPERM propagation
+ *   8. thread_kill wiring to thread_signal PAL op and cross-process -RBT_EPERM propagation
  *   9. Central dispatcher auto_sigreturn invocation and error propagation
  */
 #include "rbt_posix_sig.h"
@@ -49,8 +49,8 @@ typedef struct mock_sig_pal {
     int                         thread_sig_calls;
     int64_t                     last_target_tid;
     int32_t                     last_thread_sig;
-    int64_t                     allowed_sandbox_min_tid;
-    int64_t                     allowed_sandbox_max_tid;
+    int64_t                     allowed_proc_min_tid;
+    int64_t                     allowed_proc_max_tid;
     int                         thread_sig_rc;
 
     int                         mock_errno;
@@ -90,8 +90,8 @@ static int mock_thread_signal(void *user, int64_t target_tid, int32_t sig) {
     if (m->thread_sig_rc != 0) {
         return m->thread_sig_rc;
     }
-    if (target_tid < m->allowed_sandbox_min_tid ||
-        target_tid > m->allowed_sandbox_max_tid) {
+    if (target_tid < m->allowed_proc_min_tid ||
+        target_tid > m->allowed_proc_max_tid) {
         m->mock_errno = RBT_EPERM;
         return -1;
     }
@@ -128,8 +128,8 @@ static void init_test_ctx(rbt_posix_sig_ctx_t *ctx,
                           rbt_sig_pal_ops_t *ops,
                           bool auto_sigreturn) {
     memset(m, 0, sizeof(*m));
-    m->allowed_sandbox_min_tid = 100;
-    m->allowed_sandbox_max_tid = 199;
+    m->allowed_proc_min_tid = 100;
+    m->allowed_proc_max_tid = 199;
     *ops = make_mock_ops(m);
 
     rbt_posix_sig_cfg_t cfg;
@@ -600,7 +600,7 @@ static void test_sigaltstack_validation_and_onstack_flag(void) {
     assert(g_saw_onstack_inside == 0);
 }
 
-static void test_thread_kill_and_cross_sandbox_eperm(void) {
+static void test_thread_kill_and_cross_process_eperm(void) {
     mock_sig_pal_t mock;
     rbt_sig_pal_ops_t ops;
     rbt_posix_sig_ctx_t ctx;
@@ -611,7 +611,7 @@ static void test_thread_kill_and_cross_sandbox_eperm(void) {
     assert(rbt_posix_sig_thread_kill(&ctx, -5, RBT_SIGUSR1) == -RBT_EINVAL);
     assert(rbt_posix_sig_thread_kill(&ctx, 102, RBT_POSIX_SIG_MAX + 1) == -RBT_EINVAL);
 
-    /* Same-sandbox liveness probe (sig == 0) and signal send succeed. */
+    /* Same-user process liveness probe (sig == 0) and signal send succeed. */
     assert(rbt_posix_sig_thread_kill(&ctx, 102, 0) == RBT_OK);
     assert(mock.thread_sig_calls == 1);
     assert(mock.last_target_tid == 102);
@@ -622,7 +622,7 @@ static void test_thread_kill_and_cross_sandbox_eperm(void) {
     assert(mock.last_target_tid == 105);
     assert(mock.last_thread_sig == RBT_SIGUSR1);
 
-    /* Cross-sandbox thread ID returns -1 with errno=RBT_EPERM -> propagated as -RBT_EPERM. */
+    /* Cross-user process thread ID returns -1 with errno=RBT_EPERM -> propagated as -RBT_EPERM. */
     assert(rbt_posix_sig_thread_kill(&ctx, 999, RBT_SIGUSR1) == -RBT_EPERM);
     assert(mock.thread_sig_calls == 3);
 
@@ -670,7 +670,7 @@ int main(void) {
     RUN_TEST(test_sa_resethand);
     RUN_TEST(test_masked_reentrancy_vs_sa_nodefer);
     RUN_TEST(test_sigaltstack_validation_and_onstack_flag);
-    RUN_TEST(test_thread_kill_and_cross_sandbox_eperm);
+    RUN_TEST(test_thread_kill_and_cross_process_eperm);
     RUN_TEST(test_sigreturn_error_propagation);
     printf("All %d POSIX signal wrapper tests passed.\n", g_passed);
     return 0;

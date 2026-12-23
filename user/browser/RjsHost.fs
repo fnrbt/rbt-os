@@ -15,7 +15,7 @@ open Base
 open Page
 open Ipc
 open HvBoot
-open UmSandbox
+open UserProcess
 open PalProbe
 open Platform.RjsAbi
 open Platform.RjsInstaller
@@ -83,13 +83,13 @@ let private readI64Le (buf: byte[]) (off: int) : int64 =
     let hi = uint64 (uint32 (readI32Le buf (off + 4)))
     int64 (lo ||| (hi <<< 32))
 
-let private readGuestI64 (sb: Sandbox) (va: int64) : int64 =
+let private readGuestI64 (sb: UserProc) (va: int64) : int64 =
     let b = Array.zeroCreate<byte> 8
     match readGuest sb va b 0 8 with
     | Ok () -> readI64Le b 0
     | Error _ -> 0L
 
-let private writeGuestI64 (sb: Sandbox) (va: int64) (v: int64) : bool =
+let private writeGuestI64 (sb: UserProc) (va: int64) (v: int64) : bool =
     let b = Array.zeroCreate<byte> 8
     writeI64Le b 0 v
     match writeGuest sb va b 0 8 with
@@ -178,20 +178,20 @@ let openSession
             Ok sess
         | Some (workerElf, seedReq) ->
             // Initialize GlobalLexicalEpoch = 1L at rjsGlobalsBaseVa.
-            writeGuestI64 sess.Sandbox rjsGlobalsBaseVa 1L |> ignore
+            writeGuestI64 sess.UserProc rjsGlobalsBaseVa 1L |> ignore
             // Ensure NativeRootTableBase (ctx+360) and RegexScratchBase (ctx+408) are valid RW guest buffers
             // (used by timer/callback root allocation and regexp execution).
-            if readGuestI64 sess.Sandbox (0x500000000000L + 360L) = 0L then
-                writeGuestI64 sess.Sandbox (0x500000000000L + 360L) (rjsGlobalsBaseVa + 4096L) |> ignore
-                writeGuestI64 sess.Sandbox (0x500000000000L + 368L) 256L |> ignore
-            if readGuestI64 sess.Sandbox (0x500000000000L + 408L) = 0L then
-                writeGuestI64 sess.Sandbox (0x500000000000L + 408L) (rjsGlobalsBaseVa + 36864L) |> ignore
-                writeGuestI64 sess.Sandbox (0x500000000000L + 416L) 24576L |> ignore
+            if readGuestI64 sess.UserProc (0x500000000000L + 360L) = 0L then
+                writeGuestI64 sess.UserProc (0x500000000000L + 360L) (rjsGlobalsBaseVa + 4096L) |> ignore
+                writeGuestI64 sess.UserProc (0x500000000000L + 368L) 256L |> ignore
+            if readGuestI64 sess.UserProc (0x500000000000L + 408L) = 0L then
+                writeGuestI64 sess.UserProc (0x500000000000L + 408L) (rjsGlobalsBaseVa + 36864L) |> ignore
+                writeGuestI64 sess.UserProc (0x500000000000L + 416L) 24576L |> ignore
             // Match extended lazy OldGen (256 MiB) and NameTable (256 MiB / 16 B = 16,777,216 entries) segments above.
-            if readGuestI64 sess.Sandbox (0x500000000000L + 104L) = 0x500009000000L then
-                writeGuestI64 sess.Sandbox (0x500000000000L + 104L) 0x500018000000L |> ignore
-            if readGuestI64 sess.Sandbox (0x500000000000L + 528L) < 16777216L then
-                writeGuestI64 sess.Sandbox (0x500000000000L + 528L) 16777216L |> ignore
+            if readGuestI64 sess.UserProc (0x500000000000L + 104L) = 0x500009000000L then
+                writeGuestI64 sess.UserProc (0x500000000000L + 104L) 0x500018000000L |> ignore
+            if readGuestI64 sess.UserProc (0x500000000000L + 528L) < 16777216L then
+                writeGuestI64 sess.UserProc (0x500000000000L + 528L) 16777216L |> ignore
             logFn ("[RJS1] enabled via MemPipe (builtins=" + string seedReq.Builtins.Length + " syms=" + string seedReq.NameSymbols.Length + " worker=" + string workerElf.Length + "B)")
             let mutable workerOpt : MemPipeWorkerSession option = None
             let mutable workerElfRef : byte[] option = Some workerElf
@@ -211,22 +211,22 @@ let openSession
                         | Error e -> Error e
             let ops : RjsHostOps = {
                 ReadGuest = fun va dst dstOff len ->
-                    match readGuest sess.Sandbox va dst dstOff len with
+                    match readGuest sess.UserProc va dst dstOff len with
                     | Ok () -> true
                     | Error _ -> false
                 WriteGuest = fun va src srcOff len ->
-                    match writeGuest sess.Sandbox va src srcOff len with
+                    match writeGuest sess.UserProc va src srcOff len with
                     | Ok () -> true
                     | Error _ -> false
                 InstallCodeRx = fun codeVa codeBytes ->
                     let codePages = (codeBytes.Length + pageSize - 1) / pageSize
-                    match allocDualRegion sess.Sandbox codeVa codePages with
+                    match allocDualRegion sess.UserProc codeVa codePages with
                     | Error _ -> Error ("allocDualRegion failed at 0x" + string codeVa)
                     | Ok regId ->
-                        match writeDualCode sess.Sandbox regId 0 codeBytes with
+                        match writeDualCode sess.UserProc regId 0 codeBytes with
                         | Error _ -> Error "writeDualCode failed"
                         | Ok () ->
-                            match sealRegionRx sess.Sandbox regId with
+                            match sealRegionRx sess.UserProc regId with
                             | Error _ -> Error "sealRegionRx failed"
                             | Ok () -> Ok codeVa
                 ExchangeRequest = fun req ->
@@ -291,16 +291,16 @@ let private i64ToHex (v: int64) : string =
 /// latched `ExceptionValue` (ctx+192). Returns the updated console cursor position.
 let dumpVmConsole (sess: VmProbe.RvmSession) (label: string) (lastPos: int64) (logFn: string -> unit) : int64 =
     let ctxBase = 0x500000000000L
-    let consoleBase = readGuestI64 sess.Sandbox (ctxBase + 176L)
-    let consolePos = readGuestI64 sess.Sandbox (ctxBase + 184L)
-    let excVal = readGuestI64 sess.Sandbox (ctxBase + 192L)
+    let consoleBase = readGuestI64 sess.UserProc (ctxBase + 176L)
+    let consolePos = readGuestI64 sess.UserProc (ctxBase + 184L)
+    let excVal = readGuestI64 sess.UserProc (ctxBase + 192L)
     if excVal <> 0L then
         logFn ("[VM-EXC] " + label + " val=0x" + i64ToHex excVal)
     if consoleBase <> 0L && consolePos > lastPos then
         let total = consolePos - lastPos
         let take = if total > 2048L then 2048 else int total
         let buf = Array.zeroCreate<byte> take
-        match readGuest sess.Sandbox (consoleBase + lastPos) buf 0 take with
+        match readGuest sess.UserProc (consoleBase + lastPos) buf 0 take with
         | Ok () ->
             let mutable out = ""
             for i = 0 to take - 1 do

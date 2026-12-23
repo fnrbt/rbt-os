@@ -1,28 +1,28 @@
 # .NET on `rbt-os`
 
-Design note for running `.NET` (NativeAOT and CoreCLR) as an ordinary, untrusted ring-3 package over [`os/um_sandbox.fs`](../os/um_sandbox.fs).
+Design note for running `.NET` (NativeAOT and CoreCLR) as an ordinary, untrusted ring-3 package over [`os/user_process.fs`](../os/user_process.fs).
 
 ## Principles
 
 - **Zero `.NET`-specific code in the OS kernel:** the kernel exposes only format-agnostic memory, thread, fault-delivery, and capability primitives. No CLR types, assembly loaders, or runtime assumptions enter ring-0.
-- **Untrusted artifact provenance:** unlike `rbt-compiler`-attested `TrustedManagedRbo` packages, `.NET` runtimes, IL assemblies, NativeAOT binaries, and RyuJIT outputs are `UntrustedArtifact`s confined to ring-3 `UmSandbox` with explicit capability grants and revocable hierarchical `Domain` budgets.
+- **Untrusted artifact provenance:** unlike `rbt-compiler`-attested `TrustedManagedRbo` packages, `.NET` runtimes, IL assemblies, NativeAOT binaries, and RyuJIT outputs are `UntrustedArtifact`s confined to ring-3 `UserProcess` with explicit capability grants and revocable hierarchical `Domain` budgets.
 - **Strict W^X & no ambient authority:** no `RWX` page protection exists. Every file, network, clock, and package operation is mediated by an explicit capability (`VfsScope`, `netsvc`, `Packages/1`).
 
-## Generic Ring-3 Primitives (`os/um_sandbox.fs`)
+## Generic Ring-3 Primitives (`os/user_process.fs`)
 
 Three generic primitives support `.NET` as well as multi-threaded C++ and Wasm workers:
 
 1. **Multi-thread shared CR3 & `futex` wait/wake**
-   - `Domain` tracks `MaxThreads` and `UsedThreads` (`createRootWithThreads`, `deriveWithThreads`; `createRoot`/`derive` default to `max 1 (maxSandboxes * 8)`, capped to parent's remaining budget on `derive`).
-   - `spawnThread` / `exitThread` create and retire `SandboxThread`s sharing the sandbox's address space (`CR3`), enforcing executable entry and 16-byte-aligned writable stack validation.
+   - `Domain` tracks `MaxThreads` and `UsedThreads` (`createRootWithThreads`, `deriveWithThreads`; `createRoot`/`derive` default to `max 1 (maxProcesses * 8)`, capped to parent's remaining budget on `derive`).
+   - `spawnThread` / `exitThread` create and retire `UserThread`s sharing the user process's address space (`CR3`), enforcing executable entry and 16-byte-aligned writable stack validation.
    - `futexWait` / `futexWake` park and wake threads on 4-byte-aligned readable guest words.
-   - `kill`, `revokeDomain`, `reparentSandbox`, `reparentDomain`, and `handover` deterministically reap killed threads and conserve `UsedThreads`.
+   - `kill`, `revokeDomain`, `reparentProcess`, `reparentDomain`, and `handover` deterministically reap killed threads and conserve `UsedThreads`.
 2. **Dynamic page protection & `#PF` fault upcall**
    - `PagePerm` = `NoAccess | ReadOnly | ReadWrite | ExecRead` (strictly no `RWX`).
    - `protectPages` validates page-aligned mapped ranges atomically, rejects `CodeRx` → `ReadWrite` and `DualCodeWx` → `ReadWrite` upgrades, and updates leaf PTE flags via `umLeafSlot` (`0x400L` reserved non-present bit for `NoAccess`, `umNx ||| 5L` for `ReadOnly`, `umNx ||| 7L` for `ReadWrite`, `5L` for `ExecRead`). Non-host teardown frees `NoAccess` frames explicitly before `umFreeUserTable` so guard pages cannot leak.
    - `registerFaultUpcall` / `completeFaultUpcall` / `simulateFaultDelivery` route `#PF` faults to a registered executable ring-3 handler with an `InFaultUpcall` recursion guard (nested `#PF` propagates safely).
 3. **Dynamic W^X code commit**
-   - `allocDualRegion` allocates a new non-overlapping `DualCodeWx` region in a live sandbox, charging `Domain.MemBudgetPages` and returning a `regionId` for `writeDualCode` (kernel/host RW alias; ring-3 PTE remains RX-only).
+   - `allocDualRegion` allocates a new non-overlapping `DualCodeWx` region in a live user process, charging `Domain.MemBudgetPages` and returning a `regionId` for `writeDualCode` (kernel/host RW alias; ring-3 PTE remains RX-only).
    - `sealRegionRx` performs a one-way transition from `PrivateRwNx` or `DualCodeWx` to immutable `CodeRx`, permanently rejecting subsequent `writeDualCode`, `writeGuest`, or `protectPages ... ReadWrite` calls.
 
 ## Capability Syscall ABI (`user/dotnet-pal/rbt_pal.h`, `os/pal_probe.fs`)
@@ -33,20 +33,20 @@ All 30 ring-3 capability syscalls (`0x1001`..`0x101E`) match byte-for-byte betwe
 | --- | --- | --- |
 | `0x1001` | `RBT_SYS_ALLOC_PAGES` | Allocate anonymous pages (`NoAccess`/`ReadOnly`/`ReadWrite`/`ExecRead`, no `RWX`). |
 | `0x1002` | `RBT_SYS_FREE_PAGES` | Scrub and return anonymous heap pool pages or unsealed `DualCodeWx` regions to `NoAccess` for reuse (sealed `CodeRx` and latched-exec pages permanently rejected with `-RBT_EACCES`). |
-| `0x1003` | `RBT_SYS_PROTECT_PAGES` | `UmSandbox.protectPages` with per-page VMA tracking and optional `r10` `out_old_prot` out-param (backwards-compatible; rejects `CodeRx`, `DualCodeWx`, and latched-exec → `ReadWrite` with `-RBT_EACCES` without clobbering `out_old_prot`). |
-| `0x1004` | `RBT_SYS_SPAWN_THREAD` | `UmSandbox.spawnThread` (shared CR3, RX entry, 16-byte-aligned RW stack). |
-| `0x1005` | `RBT_SYS_EXIT_THREAD` | `UmSandbox.exitThread` (completes active `#PF` upcall when applicable). |
-| `0x1006` | `RBT_SYS_FUTEX_WAIT` | `UmSandbox.futexWait` (4-byte-aligned readable guest word). |
-| `0x1007` | `RBT_SYS_FUTEX_WAKE` | `UmSandbox.futexWake`. |
-| `0x1008` | `RBT_SYS_SET_FS_BASE` | `UmSandbox.setThreadFsBase` (per-thread `%fs` TLS / errno slot). |
-| `0x1009` | `RBT_SYS_REGISTER_FAULT_UPCALL` | `UmSandbox.registerFaultUpcall` (RX ring-3 `#PF` trampoline). |
+| `0x1003` | `RBT_SYS_PROTECT_PAGES` | `UserProcess.protectPages` with per-page VMA tracking and optional `r10` `out_old_prot` out-param (backwards-compatible; rejects `CodeRx`, `DualCodeWx`, and latched-exec → `ReadWrite` with `-RBT_EACCES` without clobbering `out_old_prot`). |
+| `0x1004` | `RBT_SYS_SPAWN_THREAD` | `UserProcess.spawnThread` (shared CR3, RX entry, 16-byte-aligned RW stack). |
+| `0x1005` | `RBT_SYS_EXIT_THREAD` | `UserProcess.exitThread` (completes active `#PF` upcall when applicable). |
+| `0x1006` | `RBT_SYS_FUTEX_WAIT` | `UserProcess.futexWait` (4-byte-aligned readable guest word). |
+| `0x1007` | `RBT_SYS_FUTEX_WAKE` | `UserProcess.futexWake`. |
+| `0x1008` | `RBT_SYS_SET_FS_BASE` | `UserProcess.setThreadFsBase` (per-thread `%fs` TLS / errno slot). |
+| `0x1009` | `RBT_SYS_REGISTER_FAULT_UPCALL` | `UserProcess.registerFaultUpcall` (RX ring-3 `#PF` trampoline). |
 | `0x100A` | `RBT_SYS_CLOCK_NOW_NS` | Monotonic nanosecond clock read into validated guest pointer. |
 | `0x100B` | `RBT_SYS_GET_RANDOM` | Bounded entropy fill (`<= 4096` bytes per call). |
 | `0x100C` | `RBT_SYS_PKG_OPEN_ASSET` | Content-addressed SHA-256 `(hash_hi, hash_lo)` lookup over provisioned `Packages/1` assets into a real kernel `FrozenBuf` handle (zero paths; unknown hash → `-RBT_ENOENT`, wrong cap → `-RBT_EPERM`). |
-| `0x100D` | `RBT_SYS_EXIT` | Terminate sandbox with exit code. |
-| `0x100E` | `RBT_SYS_ALLOC_DUAL_CODE` | `UmSandbox.allocDualRegion` (returns non-negative `regionId`, writes RX VA to pre-validated `out_va`). |
-| `0x100F` | `RBT_SYS_WRITE_DUAL_CODE` | `UmSandbox.writeDualCode` on guest-owned tracked `DualCodeWx` regions only (overflow-free bounds checks). |
-| `0x1010` | `RBT_SYS_SEAL_CODE_RX` | One-way `UmSandbox.sealRegionRx` on tracked `DualCodeWx` regions → immutable `CodeRx`. |
+| `0x100D` | `RBT_SYS_EXIT` | Terminate user process with exit code. |
+| `0x100E` | `RBT_SYS_ALLOC_DUAL_CODE` | `UserProcess.allocDualRegion` (returns non-negative `regionId`, writes RX VA to pre-validated `out_va`). |
+| `0x100F` | `RBT_SYS_WRITE_DUAL_CODE` | `UserProcess.writeDualCode` on guest-owned tracked `DualCodeWx` regions only (overflow-free bounds checks). |
+| `0x1010` | `RBT_SYS_SEAL_CODE_RX` | One-way `UserProcess.sealRegionRx` on tracked `DualCodeWx` regions → immutable `CodeRx`. |
 | `0x1011` | `RBT_SYS_PKG_READ_ASSET` | Overflow-free slice read from an open `FrozenBuf` asset handle (`0` at EOF; invalid offset → `-RBT_EINVAL`; closed/stale → `-RBT_ENOENT`). |
 | `0x1012` | `RBT_SYS_PKG_CLOSE_ASSET` | Release `FrozenBuf` grant and invalidate handle so stale reads/double-closes fail. |
 | `0x1013` | `RBT_SYS_WRITE_LOG` | Bounded (`<= 256` bytes), sanitized capability log write (`RBT_PAL_LOG_CAP_DEFAULT = 2`; zero ambient stdout; invalid cap → `-RBT_EPERM`). |
@@ -76,7 +76,7 @@ All 30 ring-3 capability syscalls (`0x1001`..`0x101E`) match byte-for-byte betwe
    - Zero Linux syscall emulation and zero ambient `/proc`, `/sys`, or global `/tmp` assumptions.
 2. **Capability-backed `System.Native` & package loading**
    - `SystemNative_GetCryptographicallySecureRandomBytes` (chunked `<= 4096`-byte `RBT_SYS_GET_RANDOM`, zeroing buffer on failure) and `SystemNative_GetTimestamp` / `SystemNative_GetTimestampResolution` (1 GHz monotonic nanoseconds).
-   - Filesystem calls bind to the sandbox's scoped [`VfsScope`](../os/vfs_scope.fs) via capability-only `pal_vfs_cap_t` / `PalVfs{Open,Read,Write,Stat,Close,Unlink,Mkdir,List,Rename,Truncate,Revoke}` wrappers routed to `RBT_SYS_VFS_*` (`0x1014`..`0x101E`) with dual ring-3 and ring-0 enforcement (zero ambient paths; ungranted/wrong-cap/absolute/`..`/insufficient-right calls fail closed with `RBT_EPERM`; revoked grants fail with `RBT_EREVOKED`).
+   - Filesystem calls bind to the user process's scoped [`VfsScope`](../os/vfs_scope.fs) via capability-only `pal_vfs_cap_t` / `PalVfs{Open,Read,Write,Stat,Close,Unlink,Mkdir,List,Rename,Truncate,Revoke}` wrappers routed to `RBT_SYS_VFS_*` (`0x1014`..`0x101E`) with dual ring-3 and ring-0 enforcement (zero ambient paths; ungranted/wrong-cap/absolute/`..`/insufficient-right calls fail closed with `RBT_EPERM`; revoked grants fail with `RBT_EREVOKED`).
    - Sockets and DNS bind to capability-scoped `netsvc` transports via `pal_net_cap_t` / `PalNet{Socket,Connect,Send,Recv,Close,Resolve}` stubs (zero ambient sockets/DNS, ungranted/missing-right calls fail with `RBT_EPERM`, valid granted calls return `RBT_ENOSYS` pending ring-0 IPC binding).
    - Assembly loading resolves closures over the read-only `Packages/1` provider via `AssemblyLoadContext` / TPA using immutable zero-copy `FrozenBuf` asset handles (`RBT_SYS_PKG_OPEN_ASSET` / `RBT_SYS_PKG_READ_ASSET` / `RBT_SYS_PKG_CLOSE_ASSET`, no mutable global NuGet cache).
 
@@ -93,7 +93,7 @@ Building on the existing freestanding musl subset in [`user/libc/`](../user/libc
 - **Phase 1 — NativeAOT & CoreCLR Interpreter:** brings up threads, `futex`, `NoAccess`/`ReadOnly`/`ReadWrite` guard pages, `#PF` upcalls, `System.Native`, and `Packages/1` assembly resolution with static `CodeRx` images only.
 - **Phase 2 — RyuJIT:** enables dynamic code generation over `allocDualRegion` + `writeDualCode` + `sealRegionRx` without ever mapping `RWX` memory.
   - **Verification flow (`user/dotnet-pal/test_pal_guest.c` + `os/pal_probe.fs`):**
-    1. `rbt_pal_alloc_dual_code(0, 1, &code_va)` allocates a `DualCodeWx` region (ring-3 PTE remains RX-only) and records its `regionId` in the sandbox's tracked dual-region list.
+    1. `rbt_pal_alloc_dual_code(0, 1, &code_va)` allocates a `DualCodeWx` region (ring-3 PTE remains RX-only) and records its `regionId` in the user process's tracked dual-region list.
     2. `rbt_pal_write_dual_code` emits x86-64 machine code (`mov eax, edi; add eax, 41; ret`) through the kernel RW alias.
     3. `rbt_pal_seal_code_rx` performs the one-way transition to immutable `CodeRx`.
     4. The guest calls `code_va` directly and asserts `fn(1) == 42` and `fn(100) == 141`.
@@ -102,12 +102,12 @@ Building on the existing freestanding musl subset in [`user/libc/`](../user/libc
     7. Wave 2 checks: `lpflOldProtect` transitions (`RW -> RO -> RW`, `RW -> NoAccess -> RW`, `RW -> RX` reject-upgrade back to `RW` preserving sentinel and rejecting free), unsealed `DualCodeWx` scrub/free/reuse (same VA recycled) vs sealed `CodeRx` permanent non-freeability, `PalTls*` per-thread isolation and generation-safe reuse across worker threads, `PalInterlocked*` 32/64-bit atomics, and manual/auto-reset `pal_event_t` primitives.
     8. Wave 3 checks:
        - `os/pal_probe.fs` places `mainStackVa` (`0x8002000000`), `heapPoolVa` (`0x8002040000`), and `dualVaBase` (`0x8002080000` in W3; shifted to `0x8002100000` in W4) 32 MiB above `userWindowBase` so multi-MiB `.bss` guests (e.g. `beam_guest.elf`, `jvm_guest.elf`) load without overlap.
-       - Multi-page `DualCodeWx` pool uses 1-page `UmSandbox` backing regions with monotonic logical `regionId`s (eliminating stale-id aliasing across VA reuse), per-region overflow-free `writeDualCode` chunking across page boundaries, and best-fit split/coalesce over recycled unsealed ranges without touching sealed `CodeRx` pages.
+       - Multi-page `DualCodeWx` pool uses 1-page `UserProcess` backing regions with monotonic logical `regionId`s (eliminating stale-id aliasing across VA reuse), per-region overflow-free `writeDualCode` chunking across page boundaries, and best-fit split/coalesce over recycled unsealed ranges without touching sealed `CodeRx` pages.
        - `test_pal_guest.c` verifies stale-rid denial after VA reuse, coalesce of adjacent freed ranges (`1 + 2 -> 3` pages), cross-page write, OOB write denial, split (`3 -> 1 sealed RX + 2 writable sibling`), independent sealing, re-coalesce adjacent to sealed `CodeRx`, `PalVirtualAllocEx`/`PalVirtualFreeEx` GC-segment reserve/commit/decommit/release (including out-of-bounds commit, partial/interior/double release, and exec-page rejection), and ungranted/ambient-path/traversal/granted `PalVfs*` & `PalNet*` capability stubs.
     9. Wave 4 checks:
        - `os/pal_probe.fs` raises `heapPoolPages` from `16` (64 KiB) to `128` (512 KiB, giving 64-page `jvm_guest.elf` 2× headroom) and shifts `dualVaBase` to `userWindowBase + 0x2100000L` (`0x8002100000`). All three probe windows remain inside the same 2 MiB PD entry (`0x8002000000..0x80021FFFFF`): `mainStackVa` (`+0x000000`, 16 KiB), `heapPoolVa` (`+0x040000`, 512 KiB ending `+0x0C0000`), and `dualVaBase` (`+0x100000`, 64 KiB ending `+0x110000`).
        - Optional `opt/fsc/pal-guest-mode` fw_cfg flag: when its trimmed value equals `"runtime"` (used by `beam_guest.elf`, `jvm_guest.elf`, etc.), `os/pal_probe.fs` checks zero faults, zero kills, zero deadlock, and `exitCode = 0L`, then prints `[PAL-PROBE] RUNTIME PASS (steps=<N> seenMask=0x<M> heapUsed=<P>)`. When absent or any other value (default `"pal-test"`), all strict 19-syscall `test_pal_guest.elf` assertions run unchanged (`[PAL-PROBE] ALL PASS`).
-       - `#PF` write-watch dirty-card barrier test in `test_pal_guest.c` (alongside the existing `NoAccess` guard-page test): commits a heap page `RW`, writes sentinel words, protects it `RBT_PROT_READONLY`, triggers a ring-3 write `#PF` at `+512` (512-byte GC card 1) on a worker thread, traps `(error_code & 3) == 3` (`P=1, W=1`) in `fault_upcall_c`, records `1ULL << card_bit` in BSS `g_dirty_cards`, restores `RBT_PROT_READWRITE`, exits the faulting thread (clearing `UmSandbox.InFaultUpcall`), confirms the RO trap preserved the sentinel, replays the write on the restored `RW` page, and confirms both the landed value and dirty-card bit (`sawWriteWatchUpcall` verified in `os/pal_probe.fs` for `pal-test` mode).
+       - `#PF` write-watch dirty-card barrier test in `test_pal_guest.c` (alongside the existing `NoAccess` guard-page test): commits a heap page `RW`, writes sentinel words, protects it `RBT_PROT_READONLY`, triggers a ring-3 write `#PF` at `+512` (512-byte GC card 1) on a worker thread, traps `(error_code & 3) == 3` (`P=1, W=1`) in `fault_upcall_c`, records `1ULL << card_bit` in BSS `g_dirty_cards`, restores `RBT_PROT_READWRITE`, exits the faulting thread (clearing `UserProcess.InFaultUpcall`), confirms the RO trap preserved the sentinel, replays the write on the restored `RW` page, and confirms both the landed value and dirty-card bit (`sawWriteWatchUpcall` verified in `os/pal_probe.fs` for `pal-test` mode).
     10. Wave 5 checks:
        - `RBT_SYS_VFS_OPEN`/`READ`/`WRITE`/`STAT`/`CLOSE`/`UNLINK` (`0x1014`..`0x1019`) bound to an isolated RAM-backed `VfsScope` handle table (`vfsCapHandle = 3`, `16` fds, `64 KiB` / `32`-entry quota, `VfsScope.revoke` + `VfsScope.retire` on teardown) inside `os/pal_probe.fs`, leaving `0x1001`..`0x1013`, `rbt_pal_entry` (`pal_main(uint64_t pkg_cap)`), and `opt/fsc/pal-guest-mode=runtime` (`beam_guest.elf`, `jvm_guest.elf`) completely untouched.
        - `user/dotnet-pal/sys_native_rbt.c` routes granted `PalVfs*` calls through the real syscalls (replacing `RBT_ENOSYS` on granted calls; also tightening DEL `>= 0x7F` rejection to match `VfsScope.validatePath`) while preserving `RBT_EPERM` fail-closed guards.

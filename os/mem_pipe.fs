@@ -1,10 +1,10 @@
 module OsMemPipe
 
 // ============================================================================
-// OS-level zero-copy binding for Rbt.Ipc.MemPipe (RMP1) over UmSandbox pages.
+// OS-level zero-copy binding for Rbt.Ipc.MemPipe (RMP1) over UserProcess pages.
 //
 // Zero knowledge of JS, browser, or any specific guest runtime — maps directly
-// onto the KPtr[] physical pages backing a PrivateRwNx UmSandbox region.
+// onto the KPtr[] physical pages backing a PrivateRwNx UserProcess region.
 // ============================================================================
 
 #if !HOST_TEST

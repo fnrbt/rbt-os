@@ -10,7 +10,7 @@ module Packages
 //   - TrustedManagedRbo: attested by rbt-compiler; eligible for native ring-0
 //     loading via requireTrustedRbo -> ManagedLink.
 //   - UntrustedArtifact: rejected by requireTrustedRbo (Err UntrustedForNative)
-//     and restricted to ring-3 sandboxes (UmSandbox).
+//     and restricted to ring-3 user processes (UserProcess).
 //
 // On-pool layout (inside BlockPool catalog on reserved VolumeId 1L):
 //   - "__pkg/idx0": double-buffered index slot 0 (CRC-32-protected)

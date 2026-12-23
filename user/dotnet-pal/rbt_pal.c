@@ -1,4 +1,4 @@
-/* Freestanding x86-64 capability syscall wrappers for rbt-os ring-3 sandboxes.
+/* Freestanding x86-64 capability syscall wrappers for rbt-os ring-3 user processes.
  * Zero Linux syscalls, zero ambient paths, zero libc dependency.
  */
 #include "rbt_pal.h"

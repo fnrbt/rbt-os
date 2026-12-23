@@ -54,7 +54,7 @@ All local numbers below were measured directly by running:
     - `tpa_count=175`, `tpa_has_corelib=true`, `tpa_any_missing=false`
     - `alc_stream_load=System.Console` via collectible `AssemblyLoadContext.LoadFromStream`
 - **Loader adapter (`os/pkg_loader_probe.fs`)**: `loadDotNetTpaClosure` reads an explicit `tpa.list` inside the granted `Packages/1` `PackageView`, wraps each PE/CLR DLL in an immutable `FrozenBuf` / `FrozenAsset`, rejects pure native PE DLLs (missing CLR directory #14) and `.so`/`.dylib` entries, rejects traversal, and denies unlisted assemblies.
-- **Fit**: **Two-tier**. Pure managed IL closures fit `Packages/1` cleanly inside a ring-3 runtime sandbox (once the runtime itself exists); `dotnet` CLI / NuGet restore (with MSBuild targets and analyzers that execute arbitrary code at build time) belong in a **builder sandbox or Linux VM**.
+- **Fit**: **Two-tier**. Pure managed IL closures fit `Packages/1` cleanly inside a ring-3 runtime user process (once the runtime itself exists); `dotnet` CLI / NuGet restore (with MSBuild targets and analyzers that execute arbitrary code at build time) belong in a **builder user process or Linux VM**.
 
 ### 2.3 Python (`Python 3.14.4`)
 - **Empirical stdlib audit**: `49` native `.so` modules in `lib-dynload` alongside `627` pure `.py` modules.
@@ -64,15 +64,15 @@ All local numbers below were measured directly by running:
   - Simulated C-extension wheel (`_fast.cpython-314-x86_64-linux-gnu.so`) fails `zipimport` (`cext_zipimport=FAIL_AS_EXPECTED`) because POSIX `dlopen` cannot load a `.so` straight out of a read-only ZIP without extracting it to writable storage.
 - **Loader adapter (`os/pkg_loader_probe.fs`)**: `openPyPureWheel` parses ZIP central directory entries directly from `Packages/1` bytes, requires `*.dist-info/WHEEL` containing `Root-Is-Purelib: true`, rejects `.so`/`.pyd`/`.dylib` members and `../`/leading-`/` member names, and imports dotted modules (`demo_pkg.hello`) from frozen bytes.
 - **Fit**:
-  - **Pure-Python wheels (`py3-none-any`)**: **Good fit** for a ring-3 CPython/bytecode sandbox over `Packages/1` read-only `FrozenBuf`s (with `__pycache__` disabled or redirected to ephemeral RAM).
-  - **C-extension wheels / sdists (`setup.py`, `setuptools`, `scikit-build`, `maturin`)**: **Do NOT fit** native capability sandboxes — run inside a **builder sandbox or dedicated Docker Linux VM** because they install/execute arbitrary native `.so` code and often run native build scripts at install time.
+  - **Pure-Python wheels (`py3-none-any`)**: **Good fit** for a ring-3 CPython/bytecode user process over `Packages/1` read-only `FrozenBuf`s (with `__pycache__` disabled or redirected to ephemeral RAM).
+  - **C-extension wheels / sdists (`setup.py`, `setuptools`, `scikit-build`, `maturin`)**: **Do NOT fit** native capability user processes — run inside a **builder user process or dedicated Docker Linux VM** because they install/execute arbitrary native `.so` code and often run native build scripts at install time.
 
 ### 2.4 Node.js (`v24.22.2`) / npm (`11.19.1`)
 - **Empirical findings**:
   - `--experimental-policy` was **removed** in Node 24 (`supports_experimental_policy=False`).
   - `--permission --allow-fs-read=<ro_dir>` **PASSES** read-only `NODE_PATH` loading (`value=42`, `ro_home_writes=0`).
   - `npm` supports `--ignore-scripts` (`True`) to suppress `postinstall` / `node-gyp` native builds.
-- **Fit**: Pure JS bundles can run inside a ring-3 JS sandbox with `--permission`-style capability gating; `npm install` (especially packages using `node-gyp`, native `.node` addons, or `postinstall` scripts) belongs strictly in a **builder sandbox or Linux VM**.
+- **Fit**: Pure JS bundles can run inside a ring-3 JS user process with `--permission`-style capability gating; `npm install` (especially packages using `node-gyp`, native `.node` addons, or `postinstall` scripts) belongs strictly in a **builder user process or Linux VM**.
 
 ### 2.5 Erlang (`.beam`), JVM (`.jar`), Go, Rust (Format / Design Assessment)
 *(Not installed on this host — no local CLI benchmarks claimed.)*
@@ -80,7 +80,7 @@ All local numbers below were measured directly by running:
 | Ecosystem | Runtime Artifact Model | `Packages/1` Fit | Why |
 | --- | --- | --- | --- |
 | **Erlang / OTP (`.beam`)** | Self-contained IFF `FOR1`/`BEAM` chunk files loaded by code server | **Strong fit** (pure `.beam`) | `loadBeamModule` in `os/pkg_loader_probe.fs` parses `FOR1`/`BEAM` + `AtU8` + `Code` and rejects mismatched module atoms. NIFs (`.so` native code) must be rejected or isolated in a Linux VM. |
-| **JVM (`.jar`)** | ZIP archive with `META-INF/MANIFEST.MF` + `0xCAFEBABE` `.class` bytecode | **Strong fit** (pure bytecode) | `openJvmJar` parses ZIP central directory, requires `MANIFEST.MF`, rejects JNI `.so`/`.dll`/`.dylib`/`.jnilib`, and checks `0xCAFEBABE` + major version bounds. Build plugins (Gradle/Maven) belong in a builder sandbox. |
+| **JVM (`.jar`)** | ZIP archive with `META-INF/MANIFEST.MF` + `0xCAFEBABE` `.class` bytecode | **Strong fit** (pure bytecode) | `openJvmJar` parses ZIP central directory, requires `MANIFEST.MF`, rejects JNI `.so`/`.dll`/`.dylib`/`.jnilib`, and checks `0xCAFEBABE` + major version bounds. Build plugins (Gradle/Maven) belong in a builder user process. |
 | **Go** | Statically linked native binaries; module downloads are immutable source trees (`GOMODCACHE`) | **Builder / Linux VM** | Source modules compile to native code at build time; `cgo` pulls C toolchains and shared libs. Good candidate for reproducible *offline* builds in a builder VM emitting vetted ring-3 ELFs. |
 | **Rust (`cargo`)** | Source crates compiled with arbitrary `build.rs` scripts and proc-macro dylibs | **Builder / Linux VM** | `build.rs` and proc-macros execute arbitrary host native code *during compilation*. Never run `cargo build` with ambient host authority; compile in a builder VM and ship resulting static ring-3 ELF or `wasm32` artifact. |
 
@@ -123,8 +123,8 @@ From `nm -u` on `/home/dave/.nuget/packages/microsoft.netcore.app.runtime.native
 1. **Decouple `user/libc/runtime.c` from Linux syscall 60**: behind a `-DRBT_PAL` build flag, route `abort()` to `rbt_pal_exit(134)`, switch `__errno_location()` to `rbt_pal_errno()` (`%fs:8`), and replace the fixed `192 MiB` static BSS arena with `rbt_pal_alloc_pages` / `rbt_pal_free_pages` chunks so guests don't reserve 192 MiB upfront.
 2. **Build a thin `user/dotnet-pal/rbt_aot_pal.c` adapter**: implement the minimal subset of `mmap64`/`munmap`/`mprotect`, `pthread_*` (backed by `rbt_pal_spawn_thread` + futexes + `%fs` TLS), `clock_gettime`, `getrandom`, and `sigaction` (mapping `SIGSEGV` guard/write-barrier faults onto `rbt_pal_register_fault_upcall`).
 3. **Link a tiny NativeAOT smoke guest** with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` (eliminating ICU), `libRuntime.WorkstationGC.a`, `libaotminipal.a`, `libSystem.Native.a` (stubbing `opendir`/`dlopen` to fail closed), and run it under `PalProbe` on KVM!
-4. **Keep untrusted build/install pipelines outside ring-0**: run `pip`/`uv` C-extension builds, `npm install` (`node-gyp`), `cargo build` (`build.rs`), and NuGet MSBuild restores inside a dedicated builder sandbox or Linux VM that emits immutable, SHA-256-hashed artifacts into `Packages/1`.
-5. **Preserve strict provenance separation**: only `rbt-compiler`-attested `TrustedManagedRbo` bundles may ever reach `Packages.requireTrustedRbo` -> `ManagedLink`; every third-party bytecode, wheel, JAR, BEAM, or NativeAOT ELF stays `UntrustedArtifact` inside `UmSandbox`.
+4. **Keep untrusted build/install pipelines outside ring-0**: run `pip`/`uv` C-extension builds, `npm install` (`node-gyp`), `cargo build` (`build.rs`), and NuGet MSBuild restores inside a dedicated builder user process or Linux VM that emits immutable, SHA-256-hashed artifacts into `Packages/1`.
+5. **Preserve strict provenance separation**: only `rbt-compiler`-attested `TrustedManagedRbo` bundles may ever reach `Packages.requireTrustedRbo` -> `ManagedLink`; every third-party bytecode, wheel, JAR, BEAM, or NativeAOT ELF stays `UntrustedArtifact` inside `UserProcess`.
 
 ---
 

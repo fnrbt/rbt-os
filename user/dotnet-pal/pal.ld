@@ -1,4 +1,4 @@
-/* Freestanding x86-64 linker script for rbt-os ring-3 PAL guests (UmSandbox).
+/* Freestanding x86-64 linker script for rbt-os ring-3 PAL guests (UserProcess).
  *
  * Layout:
  *   0x8000010000  PT_LOAD RX (PF_R | PF_X): .text, .text.*, .rodata, .rodata.*

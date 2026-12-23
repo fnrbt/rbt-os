@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build freestanding x86-64 capability PAL prototype for rbt-os ring-3 sandboxes.
+# Build freestanding x86-64 capability PAL prototype for rbt-os ring-3 user processes.
 # Matches user/media/build.sh flags (no host libc, no Linux ABI, PIC above 2 GiB).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

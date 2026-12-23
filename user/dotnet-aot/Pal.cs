@@ -132,7 +132,7 @@ namespace RbtOs.DotNetAot
         [SuppressGCTransition]
         public static extern long Log(ulong logCap, void* buf, nuint len);
 
-        // Sandbox termination.
+        // User process termination.
         [DllImport(Lib, EntryPoint = "rbt_pal_exit")]
         [SuppressGCTransition]
         public static extern void Exit(long code);

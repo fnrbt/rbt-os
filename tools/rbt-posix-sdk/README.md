@@ -1,7 +1,7 @@
 # rbt-posix-sdk
 
 Minimal Podman cross-compilation SDK for building native `rbt-os` ring-3 ELF64
-`ET_EXEC` binaries targeting `rbt-posix-libc` and the UmSandbox capability PAL.
+`ET_EXEC` binaries targeting `rbt-posix-libc` and the UserProcess capability PAL.
 
 Linux build tooling (`make`, `cmake`, `pkg-config`, `gcc`/`clang`, `ld`/`lld`)
 stays strictly inside the container — no POSIX shell or hosted libc is shipped

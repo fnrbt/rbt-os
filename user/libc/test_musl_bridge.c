@@ -698,10 +698,10 @@ static void test_bound_mem_time_sig_net(mock_pal_state_t *mp, mock_net_state_t *
     assert(sc(3, sfd, 0, 0, 0, 0, 0) == 0);
 
     /* Misc identity / prctl / rlimit / exit_group (mock records only) */
-    assert(sc(157, 15, (long)"py-sandbox", 0, 0, 0, 0) == 0);
+    assert(sc(157, 15, (long)"py-user process", 0, 0, 0, 0) == 0);
     char comm[16] = {0};
     assert(sc(157, 16, (long)comm, 0, 0, 0, 0) == 0);
-    assert(strcmp(comm, "py-sandbox") == 0);
+    assert(strcmp(comm, "py-user process") == 0);
     assert(sc(231, 0, 0, 0, 0, 0, 0) == 0);
 }
 

@@ -12,7 +12,7 @@ type CapKind =
     | Net
     | BlockLease
     | VfsScope
-    | UmSandbox
+    | UserProcess
     | Gpu
     | Audio
     | Fonts
@@ -61,7 +61,7 @@ let private sameKind a b =
     | Net, Net -> true
     | BlockLease, BlockLease -> true
     | VfsScope, VfsScope -> true
-    | UmSandbox, UmSandbox -> true
+    | UserProcess, UserProcess -> true
     | Gpu, Gpu -> true
     | Audio, Audio -> true
     | Fonts, Fonts -> true

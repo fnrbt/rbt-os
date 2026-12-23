@@ -2,7 +2,7 @@
  *
  * Zero Linux syscalls, zero ambient filesystem paths, zero libc dependency.
  * All memory, threading, TLS, fault upcall, clock, RNG, and package-asset
- * operations go through explicit capability syscalls backed by UmSandbox.
+ * operations go through explicit capability syscalls backed by UserProcess.
  */
 #ifndef RBT_PAL_H
 #define RBT_PAL_H
@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-/* Generic ring-3 capability syscall numbers (rbt-os UmSandbox ABI). */
+/* Generic ring-3 capability syscall numbers (rbt-os UserProcess ABI). */
 #define RBT_SYS_ALLOC_PAGES           0x1001L
 #define RBT_SYS_FREE_PAGES            0x1002L
 #define RBT_SYS_PROTECT_PAGES         0x1003L
@@ -50,7 +50,7 @@ extern "C" {
 #define RBT_SYS_THREAD_SIGNAL         0x1021L
 #define RBT_SYS_PIPE_MAP              0x1022L
 
-/* Default initial capability handles passed to the guest sandbox. */
+/* Default initial capability handles passed to the guest user process. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
 #define RBT_PAL_LOG_CAP_DEFAULT       2ULL
 #define RBT_PAL_VFS_CAP_DEFAULT       3ULL
@@ -63,7 +63,7 @@ extern "C" {
 #define RBT_VFS_RIGHT_READ            (1U << 0)
 #define RBT_VFS_RIGHT_WRITE           (1U << 1)
 
-/* Per-page protection flags matching UmSandbox.PagePerm (strictly NO RWX). */
+/* Per-page protection flags matching UserProcess.PagePerm (strictly NO RWX). */
 #define RBT_PROT_NOACCESS             0U
 #define RBT_PROT_READONLY             1U
 #define RBT_PROT_READWRITE            2U
@@ -263,9 +263,9 @@ int rbt_pal_register_sig_handler(
  */
 int rbt_pal_sigreturn(const rbt_ucontext_t *uctx);
 
-/* Latch a pending signal bit on a sibling thread inside the same sandbox/CR3.
- * Cross-sandbox or unknown thread targets fail with -1 and errno = RBT_EPERM.
- * Passing sig == 0 probes liveness/ownership within the same sandbox.
+/* Latch a pending signal bit on a sibling thread inside the same user process/CR3.
+ * Cross-user process or unknown thread targets fail with -1 and errno = RBT_EPERM.
+ * Passing sig == 0 probes liveness/ownership within the same user process.
  */
 int rbt_pal_thread_signal(int64_t target_tid, int32_t sig);
 
@@ -291,7 +291,7 @@ int64_t rbt_pal_pkg_read_asset(int64_t asset_handle, uint64_t offset, void *dst,
  */
 int rbt_pal_pkg_close_asset(int64_t asset_handle);
 
-/* Dynamic W^X JIT code generation (backed by UmSandbox dual-view regions).
+/* Dynamic W^X JIT code generation (backed by UserProcess dual-view regions).
  * Ring-3 PTEs remain strictly RX; writes go through the kernel RW alias until
  * rbt_pal_seal_code_rx performs a one-way transition to immutable CodeRx.
  */
@@ -352,7 +352,7 @@ int rbt_pal_vfs_rename(
     size_t new_path_len);
 int rbt_pal_vfs_truncate(uint64_t vfs_cap, int64_t fd, uint64_t new_size);
 
-/* Terminate the current sandbox. */
+/* Terminate the current user process. */
 _Noreturn void rbt_pal_exit(int64_t code);
 
 #ifdef __cplusplus

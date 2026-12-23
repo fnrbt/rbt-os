@@ -403,7 +403,7 @@ let private native worker =
     for name in [| "filesystem"; "network"; "document" |] do
         match byName env "resolve" (Text name) with
         | Error code when code = denied -> ()
-        | _ -> failwith "sandbox authority"
+        | _ -> failwith "managed process authority"
     gcCollect ()
     EnvApp.run env
     stop worker |> ignore
@@ -453,9 +453,9 @@ let private pair (gate, left, right) =
     let replacement = selected next
     if boxCall replacement 0L <> Some (int64 next) then failwith "bad replacement"
     if not (RootVolume.write root "version" [| byte next |]) then failwith "module publish"
-    let sandbox = host right None renderer accent (Some replacement)
+    let managedHost = host right None renderer accent (Some replacement)
     let child = spawnWithEndpointWiring "env-app" 0 (heapSize 1048576L<bytes>) 131072L<bytes>
-                    (fun id -> Some (wireClient sandbox id false)) native
+                    (fun id -> Some (wireClient managedHost id false)) native
     started child
     callOld ()
     stop existing |> ignore
@@ -476,7 +476,7 @@ let startPair gate left right =
 
 // ============================================================================
 // Batch 3 (A3): Capability services for BlockLease, VfsScope, read-only
-// platform grants (fonts, trustAnchors), UTC clock, and hierarchical UmSandbox
+// platform grants (fonts, trustAnchors), UTC clock, and hierarchical UserProcess
 // domains for browser instances (durable profile/cache or RAM private mode).
 // ============================================================================
 
@@ -610,26 +610,26 @@ let clockService (nowMsFn: unit -> int64) : CapRpc.Value =
         methodOf 2 "nowMs" wordKind wordKind (fun _ -> Word (nowMsFn ()))
     |]
 
-/// Derive a per-instance ring-3 sandbox Domain from Home's root domain.
+/// Derive a per-instance ring-3 user process Domain from Home's root domain.
 /// Browser instances get CanSpawn only (no nested derive, no handover), so
 /// revoking the browser instance transitively kills every tab Document VM.
-let browserSandboxDomain (rootDomain: UmSandbox.Domain) (memPages: int) (maxTabs: int) : Result<UmSandbox.Domain, UmSandbox.SandboxError> =
-    let rights : UmSandbox.DomainRights =
+let browserUserProcessDomain (rootDomain: UserProcess.Domain) (memPages: int) (maxTabs: int) : Result<UserProcess.Domain, UserProcess.UserProcessError> =
+    let rights : UserProcess.DomainRights =
         { CanDerive = false; CanSpawn = true; CanHandover = false }
-    UmSandbox.derive rootDomain memPages maxTabs rights
+    UserProcess.derive rootDomain memPages maxTabs rights
 
 /// Per-instance browser capability bundle composed by Home.
 /// Private instances pass None for durable owners and get ephemeral RAM leases.
 type BrowserInstanceCaps =
-    { SandboxDomain: UmSandbox.Domain
+    { UserProcessDomain: UserProcess.Domain
       ProfileSession: BlockLease.SessionGrant option
       CacheSession: BlockLease.SessionGrant option
       Env: CapRpc.Value
       Revoke: unit -> unit }
 
 let provisionBrowserCaps
-    (rootDomain: UmSandbox.Domain)
-    (sandboxPages: int)
+    (rootDomain: UserProcess.Domain)
+    (userProcessPages: int)
     (maxTabs: int)
     (profileOwner: BlockLease.OwnerGrant option)
     (cacheOwner: BlockLease.OwnerGrant option)
@@ -638,7 +638,7 @@ let provisionBrowserCaps
     (trustAnchorsPem: byte[])
     (nowMsFn: unit -> int64)
     : BrowserInstanceCaps option =
-    match browserSandboxDomain rootDomain sandboxPages maxTabs with
+    match browserUserProcessDomain rootDomain userProcessPages maxTabs with
     | Result.Error _ -> None
     | Result.Ok domain ->
         let profileSession =
@@ -682,11 +682,11 @@ let provisionBrowserCaps
                 | "clock" -> clockSvc
                 | _ -> Error denied)
         let revoke () =
-            UmSandbox.revokeDomain domain
+            UserProcess.revokeDomain domain
             Option.iter (fun owner -> BlockLease.revokeSessions owner |> ignore) profileOwner
             Option.iter (fun owner -> BlockLease.revokeSessions owner |> ignore) cacheOwner
             Option.iter VfsScope.revoke downloadGrant
-        Some { SandboxDomain = domain
+        Some { UserProcessDomain = domain
                ProfileSession = profileSession
                CacheSession = cacheSession
                Env = env

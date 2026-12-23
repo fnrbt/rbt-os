@@ -1,6 +1,6 @@
 module CapBench
 
-open UmSandbox
+open UserProcess
 
 [<Literal>]
 let private SyscallIters = 1000
@@ -67,7 +67,7 @@ let private mibPerSecForBlocks (blocks: int) (totalNs: int64) : int64 =
     // blocks * 4096 bytes / 1048576 = blocks / 256 MiB
     (int64 blocks * 1000000000L) / (safeNs * 256L)
 
-let private benchUmSandboxSyscall (gate: Ring3Gate) : bool =
+let private benchUserProcessSyscall (gate: Ring3Gate) : bool =
     let root = createRootWithGate gate 32 4
     let codeVa = userWindowBase + 0x10000L
     let stackVa = userWindowBase + 0x20000L
@@ -78,7 +78,7 @@ let private benchUmSandboxSyscall (gate: Ring3Gate) : bool =
     match spawn root segs codeVa stackVa with
     | Error _ ->
         revokeDomain root
-        fail "um_sandbox spawn failed"
+        fail "user_process spawn failed"
     | Ok sb ->
         let handler rax _ _ _ _ _ _ = rax + 1L
         let mutable ok = true
@@ -90,7 +90,7 @@ let private benchUmSandboxSyscall (gate: Ring3Gate) : bool =
             w <- w + 1
         if not ok then
             revokeDomain root
-            fail "um_sandbox warmup failed"
+            fail "user_process warmup failed"
         else
             let samples = Array.zeroCreate<int64> SyscallIters
             let mutable i = 0
@@ -106,7 +106,7 @@ let private benchUmSandboxSyscall (gate: Ring3Gate) : bool =
                 i <- i + 1
             revokeDomain root
             if not ok then
-                fail "um_sandbox syscall loop faulted"
+                fail "user_process syscall loop faulted"
             else
                 shellSort samples
                 let medianCyc = samples.[SyscallIters / 2]
@@ -115,7 +115,7 @@ let private benchUmSandboxSyscall (gate: Ring3Gate) : bool =
                 let medianNs = int64 (cyclesToNs (medianCyc * 1L<tsc>))
                 let p90Ns = int64 (cyclesToNs (p90Cyc * 1L<tsc>))
                 let worstNs = int64 (cyclesToNs (worstCyc * 1L<tsc>))
-                putS "[CAP-BENCH] um_sandbox_syscall iters="; putd SyscallIters
+                putS "[CAP-BENCH] user_process_syscall iters="; putd SyscallIters
                 putS " median_cycles="; putdU medianCyc; putS " median_ns="; putdU medianNs
                 putS " p90_cycles="; putdU p90Cyc; putS " p90_ns="; putdU p90Ns
                 putS " worst_cycles="; putdU worstCyc; putS " worst_ns="; putdU worstNs
@@ -296,7 +296,7 @@ let private benchAppCaps () : bool =
 
 let run (gate: Ring3Gate) =
     putS "[CAP-BENCH] START tsc_per_us="; putd tscPerUs; nl ()
-    let ok1 = benchUmSandboxSyscall gate
+    let ok1 = benchUserProcessSyscall gate
     let ok2 = benchBlockLease ()
     let ok3 = benchPackages ()
     let ok4 = benchAppCaps ()

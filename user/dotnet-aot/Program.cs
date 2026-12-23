@@ -1,4 +1,4 @@
-// Real C# NativeAOT freestanding ring-3 guest for rbt-os UmSandbox.
+// Real C# NativeAOT freestanding ring-3 guest for rbt-os UserProcess.
 // Compiled with Roslyn csc (/nostdlib) + Microsoft.DotNet.ILCompiler (ilc) 10.0.16.
 //
 // Exercises:

@@ -1,9 +1,9 @@
-#load "../os/um_sandbox.fs"
+#load "../os/user_process.fs"
 
 open System
 open System.IO
 open System.Text.RegularExpressions
-open UmSandbox
+open UserProcess
 
 let mutable passed = 0
 let mutable failed = 0
@@ -64,7 +64,7 @@ let dataBase = userWindowBase + 0x30000L
 let stackBase = userWindowBase + 0x40000L
 let stackTop = stackBase + 4L * page - 16L
 
-let makeSandbox (root: Domain) (baseOff: int64) =
+let makeUserProc (root: Domain) (baseOff: int64) =
     let cVa = userWindowBase + baseOff
     let dVa = cVa + 0x10000L
     let sVa = cVa + 0x20000L
@@ -73,7 +73,7 @@ let makeSandbox (root: Domain) (baseOff: int64) =
         { UserVa = dVa; Pages = 2; Kind = PrivateRwNx; InitialBytes = None }
         { UserVa = sVa; Pages = 4; Kind = PrivateRwNx; InitialBytes = None }
     |]
-    let sb = expectOk "spawn sandbox" (spawn root segs cVa defaultStackVa)
+    let sb = expectOk "spawn user process" (spawn root segs cVa defaultStackVa)
     (sb, cVa, dVa, sVa, sVa + 4L * page - 16L)
 
 let sampleCtx (rip: int64) (rsp: int64) : UContext =
@@ -219,7 +219,7 @@ let testRflagsSanitization () =
     check "arithmetic flags + hostile bits yields exact clean flags" (sanitizeRflags (arith ||| hostile) = (arith ||| 0x202L))
 
 // ---------------------------------------------------------------------------
-// 3. Canonical VA validation, alignment, frame overflow & sandbox bounds
+// 3. Canonical VA validation, alignment, frame overflow & user process bounds
 // ---------------------------------------------------------------------------
 let testCanonicalAndBounds () =
     check "low null rejected" (not (isCanonicalUserVa 0L))
@@ -242,9 +242,9 @@ let testCanonicalAndBounds () =
     check "red zone of 128 bytes respected" (layout.FrameHiVa <= (stackTop - 7L) - 128L)
     check "layout ordered cleanly" (layout.RetSlotVa + 8L = layout.UContextVa && layout.UContextVa + int64 ucontextSize = layout.SigInfoVa && layout.SigInfoVa + int64 siginfoSize = layout.FrameHiVa)
 
-    // Sandbox registration & restore bounds checks
+    // User process registration & restore bounds checks
     let root = createRoot 128 8
-    let (sb, cVa, dVa, sVa, sTop) = makeSandbox root 0x10000L
+    let (sb, cVa, dVa, sVa, sTop) = makeUserProc root 0x10000L
     let th = expectOk "spawn main thread" (spawnThread sb cVa sTop 0L)
     let handlerVa = cVa + 0x200L
     let restorerVa = cVa + 0x300L
@@ -292,7 +292,7 @@ let testCanonicalAndBounds () =
 // ---------------------------------------------------------------------------
 let testNullCheckPfRewrite () =
     let root = createRoot 128 8
-    let (sb, cVa, _dVa, _sVa, sTop) = makeSandbox root 0x10000L
+    let (sb, cVa, _dVa, _sVa, sTop) = makeUserProc root 0x10000L
     let th = expectOk "spawn thread" (spawnThread sb cVa sTop 0L)
     let faultRip = cVa + 0x100L
     let resumeRip = cVa + 0x104L // skip 4-byte faulting mov
@@ -374,12 +374,12 @@ let testNullCheckPfRewrite () =
     revokeDomain root
 
 // ---------------------------------------------------------------------------
-// 5. THREAD_SIGNAL (SIGUSR1/SIGUSR2), cross-sandbox -EPERM & single delivery
+// 5. THREAD_SIGNAL (SIGUSR1/SIGUSR2), cross-process -EPERM & single delivery
 // ---------------------------------------------------------------------------
 let testThreadSignal () =
     let root = createRoot 256 16
-    let (sbA, cVaA, _dVaA, _sVaA, sTopA) = makeSandbox root 0x10000L
-    let (sbB, cVaB, _dVaB, _sVaB, sTopB) = makeSandbox root 0x50000L
+    let (sbA, cVaA, _dVaA, _sVaA, sTopA) = makeUserProc root 0x10000L
+    let (sbB, cVaB, _dVaB, _sVaB, sTopB) = makeUserProc root 0x50000L
     let tA1 = expectOk "spawn tA1" (spawnThread sbA cVaA sTopA 0L)
     let tA2 = expectOk "spawn tA2" (spawnThread sbA cVaA (sTopA - 0x1000L) 0L)
     let tB1 = expectOk "spawn tB1" (spawnThread sbB cVaB sTopB 0L)
@@ -390,13 +390,13 @@ let testThreadSignal () =
     expectOk "register SIGUSR1" (registerSigHandler sbA sigUsr1 hUsr1 saSiginfo 0L restorer)
     expectOk "register SIGUSR2" (registerSigHandler sbA sigUsr2 hUsr2 saSiginfo 0L restorer)
 
-    // Cross-sandbox target strictly rejected with Denied (mapped to -RBT_EPERM in pal_probe.fs)
-    expectErr "cross-sandbox SIGUSR1 rejected" Denied (threadSignal tA1 tB1 sigUsr1)
-    expectErr "cross-sandbox sig=0 probe rejected" Denied (threadSignal tA1 tB1 0)
+    // Cross-process target strictly rejected with Denied (mapped to -RBT_EPERM in PalHost.fs)
+    expectErr "cross-process SIGUSR1 rejected" Denied (threadSignal tA1 tB1 sigUsr1)
+    expectErr "cross-process sig=0 probe rejected" Denied (threadSignal tA1 tB1 0)
     check "tB1 pending mask untouched" (tB1.PendingSignals = 0L)
 
-    // Same-sandbox probe and invalid signal check
-    expectOk "same-sandbox sig=0 probe" (threadSignal tA1 tA2 0)
+    // Same-process probe and invalid signal check
+    expectOk "same-process sig=0 probe" (threadSignal tA1 tA2 0)
     expectErr "invalid signal rejected" InvalidAddress (threadSignal tA1 tA2 99)
 
     // Latch SIGUSR1 and SIGUSR2 on sibling thread tA2
@@ -489,7 +489,7 @@ let testSyscallNumbersPreserved () =
         let cPat = sprintf @"#define\s+%s\s+0x%XL" cName num
         let fsPat = sprintf @"let\s+private\s+%s\s*=\s*0x%XL" fsName num
         check (sprintf "rbt_pal.h defines %s = 0x%X" cName num) (Regex.IsMatch(header, cPat))
-        check (sprintf "pal_probe.fs defines %s = 0x%X" fsName num) (Regex.IsMatch(probe, fsPat))
+        check (sprintf "PalHost.fs defines %s = 0x%X" fsName num) (Regex.IsMatch(probe, fsPat))
     check "allSyscallsMask preserved at 0x3FFFFFFF" (probe.Contains "let private allSyscallsMask = 0x3FFFFFFF")
 
 // ---------------------------------------------------------------------------
@@ -536,7 +536,7 @@ let testProbeLayoutAndBudgets () =
     let _ = expectOk "pal-test dual headroom alloc" (allocDualRegion ptSb ptDualVa ptDualPages)
     expectErr "pal-test budget exhausted after full dual alloc" BudgetExceeded (allocDualRegion ptSb (ptDualVa + 0x10000L) 1)
     revokeDomain ptRoot
-    check "pal-test root budget reclaimed" (ptRoot.UsedPages = 0 && ptRoot.UsedSandboxes = 0)
+    check "pal-test root budget reclaimed" (ptRoot.UsedPages = 0 && ptRoot.UsedProcesses = 0)
 
     // runtime layout: 256 MiB ELF64 headroom, 256 KiB stack, 32 MiB multi-PD heap, 1 MiB dual window
     let rtStackVa = userWindowBase + 0x10000000L
@@ -599,7 +599,7 @@ let testProbeLayoutAndBudgets () =
     let _ = expectOk "runtime full 256-page dual alloc" (allocDualRegion rtSb rtDualVa rtDualPages)
     check "runtime budget retains PT/state overhead" (rtRoot.MemBudgetPages - rtRoot.UsedPages = rtOverhead)
     revokeDomain rtRoot
-    check "runtime root budget reclaimed" (rtRoot.UsedPages = 0 && rtRoot.UsedSandboxes = 0)
+    check "runtime root budget reclaimed" (rtRoot.UsedPages = 0 && rtRoot.UsedProcesses = 0)
 
 testAbiLayout ()
 testRflagsSanitization ()

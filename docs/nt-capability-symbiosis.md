@@ -1,6 +1,6 @@
 # Native NT Capability Symbiosis in `rbt-os`
 
-This document describes how `rbt-os` pairs its capability-isolated kernel primitives (`UmSandbox.Domain`, `VfsScope`, `AppCaps`/`CapRpc`, `NtObjects`) with native NT/Win32 compatibility via [`os/nt_cap_bridge.fs`](../os/nt_cap_bridge.fs), reports an empirical PE import/export gap audit performed against the locally built ReactOS AMD64 tree, and outlines a concrete design for reviving **NT Environment Subsystems** on a capability-native foundation.
+This document describes how `rbt-os` pairs its capability-isolated kernel primitives (`UserProcess.Domain`, `VfsScope`, `AppCaps`/`CapRpc`, `NtObjects`) with native NT/Win32 compatibility via [`os/nt_cap_bridge.fs`](../os/nt_cap_bridge.fs), reports an empirical PE import/export gap audit performed against the locally built ReactOS AMD64 tree, and outlines a concrete design for reviving **NT Environment Subsystems** on a capability-native foundation.
 
 ---
 
@@ -11,7 +11,7 @@ The NT Executive itself is structurally surprisingly friendly to capability syst
 | NT/Win32 Ambient Global | Failure Mode | `rbt-os` Symbiosis Mechanism (`NtCapBridge`) |
 | --- | --- | --- |
 | `\BaseNamedObjects` (`Global\*`, `Local\*`) | Any app can squat, sniff, signal, or DoS another app's named events/mutexes/sections. | **Per-domain isolated `Namespace`:** every `CapSession` gets a private `NtObjects.Directory`. Sibling sessions see `STATUS_OBJECT_NAME_NOT_FOUND` unless the launcher explicitly mounts a revocable, monotonically attenuated `SharedEventGrant` into both namespaces. |
-| Ambient process trees & ad-hoc resource accounting | Runaway child processes/threads leak pages, handles, and CPU after parent exit. | **NT Job Objects backed by `UmSandbox.Domain`:** `createJob` / `createNestedJob` carve real memory page, session, and thread budgets from `UmSandbox.Domain`. `terminateJob` performs atomic cascade teardown across nested child jobs and assigned sessions and invokes `UmSandbox.revokeDomain`, restoring 100% of carved budgets. |
+| Ambient process trees & ad-hoc resource accounting | Runaway child processes/threads leak pages, handles, and CPU after parent exit. | **NT Job Objects backed by `UserProcess.Domain`:** `createJob` / `createNestedJob` carve real memory page, session, and thread budgets from `UserProcess.Domain`. `terminateJob` performs atomic cascade teardown across nested child jobs and assigned sessions and invokes `UserProcess.revokeDomain`, restoring 100% of carved budgets. |
 | Global device namespace (`\Device\*`, raw `CreateFileW`) | Unrestricted device probing / driver IOCTL surface. | **Virtual capability device (`\Device\RbtCap\<name>`):** deny-by-default. Ungranted devices fail with `STATUS_ACCESS_DENIED`; non-`RbtCap` paths (e.g. `\Device\PhysicalMemory`) fail with `STATUS_OBJECT_NAME_INVALID`. Granted handles translate `ioControl` into `CapRpc`-style service dispatch (`Fonts/1`, `Packages/1`, `Clipboard/1`) with per-grant IOCTL allowlists, monotonic attenuation, and immediate revocation. |
 | Ambient `C:\`, UNC (`\\server\share`), in-process `GetOpenFileName` | Document editors inherit read/write authority over the entire user profile before a file is picked. | **Powerbox `VfsScope` single-file grant injection:** apps launch with zero ambient `C:\` mount. Trusted `powerboxOpenFile` / `powerboxSaveFile` dialogs validate paths via `NtVfsBridge.normalizeNtPath` and mount *only* the chosen file alias (e.g. `\??\Powerbox\report.txt`) backed by `VfsScope.Grant`. Sibling files, parent dirs, `C:\`, UNC, and ADS (`:`) are rejected with `STATUS_ACCESS_DENIED` or `STATUS_OBJECT_NAME_INVALID`. Revoking either the `FileGrant` or parent `VfsScope.Grant` immediately cuts off open handles. |
 
@@ -106,7 +106,7 @@ Note: the entries below for `7-Zip`, `SumatraPDF`, `Notepad++`, and `PuTTY` refl
    - **NT gaps:** `NtDeviceIoControlFile` (routed to a capability-granted `\Device\RbtCap\Net` or Winsock shim), `NtCreateTimer`/`NtCancelTimer`, `NtCreateNamedPipeFile` (Pageant IPC — ideally replaced by explicit mounted `SharedEventGrant` + `\Device\RbtCap\SshAgent`), `BCryptGenRandom`/`CryptGenRandom` CSPRNG backed by kernel entropy capability.
    - **Win32/DLL gaps:** `ws2_32.dll` (`WSAStartup`, `getaddrinfo`, `socket`, `connect`, `send`, `recv`, `select`/`WSAAsyncSelect`), `advapi32.dll` (Registry session storage -> scoped `VfsScope` config), `crypt32.dll`/`bcrypt.dll`, `winmm.dll` (bell), `imm32.dll`.
 
-**Key takeaway from the survey:** The top high-leverage NT additions are (a) the 13 `Nt*File` / `NtDeviceIoControlFile` / `NtFsControlFile` syscalls routed through `NtCapBridge` + `NtVfsBridge`, (b) the 8 `Nt*JobObject` syscalls wired directly to `NtCapBridge` + `UmSandbox.Domain`, (c) the 5 directory/symlink lookup syscalls scoped strictly to per-domain `Namespace`s, and (d) Powerbox shims for `comdlg32.dll` (`GetOpenFileNameW`/`GetSaveFileNameW`). Notice that **`NtDeviceIoControlFile` alone unlocks virtualized capability devices without needing WDM kernel drivers**!
+**Key takeaway from the survey:** The top high-leverage NT additions are (a) the 13 `Nt*File` / `NtDeviceIoControlFile` / `NtFsControlFile` syscalls routed through `NtCapBridge` + `NtVfsBridge`, (b) the 8 `Nt*JobObject` syscalls wired directly to `NtCapBridge` + `UserProcess.Domain`, (c) the 5 directory/symlink lookup syscalls scoped strictly to per-domain `Namespace`s, and (d) Powerbox shims for `comdlg32.dll` (`GetOpenFileNameW`/`GetSaveFileNameW`). Notice that **`NtDeviceIoControlFile` alone unlocks virtualized capability devices without needing WDM kernel drivers**!
 
 ---
 
@@ -114,18 +114,18 @@ Note: the entries below for `7-Zip`, `SumatraPDF`, `Notepad++`, and `PuTTY` refl
 
 Original Windows NT designed `IMAGE_SUBSYSTEM_*` so multiple personality servers (Win32, POSIX, OS/2) could share one Executive kernel, Object Manager, Virtual Memory, and LPC transport. In practice only Win32 survived, and `win32k.sys` swallowed the GUI into ring 0.
 
-`rbt-os` can revive the **clean NT Environment Subsystem architecture** while keeping **every subsystem strictly in ring 3** and **sharing the exact same `UmSandbox.Domain` budgets and isolated `NtCapBridge.Namespace` tables**:
+`rbt-os` can revive the **clean NT Environment Subsystem architecture** while keeping **every subsystem strictly in ring 3** and **sharing the exact same `UserProcess.Domain` budgets and isolated `NtCapBridge.Namespace` tables**:
 
 ```text
                       ┌─────────────────────────────────────────┐
                       │         rbt-os Capability Core          │
-                      │  UmSandbox.Domain  │  VfsScope  │ CapRpc│
+                      │  UserProcess.Domain  │  VfsScope  │ CapRpc│
                       └──────────┬─────────┴─────┬──────┴───┬───┘
                                  │               │          │
                       ┌──────────▼───────────────▼──────────▼───┐
                       │      NtCapBridge (per-domain exec)      │
                       │  • Private Namespace (no ambient \BNO)  │
-                      │  • JobObject  ↔ UmSandbox.Domain        │
+                      │  • JobObject  ↔ UserProcess.Domain        │
                       │  • \Device\RbtCap\* ↔ CapRpc handlers   │
                       │  • \??\Powerbox\* ↔ single-file grants  │
                       └──────────┬──────────────────┬───────────┘
@@ -146,7 +146,7 @@ Original Windows NT designed `IMAGE_SUBSYSTEM_*` so multiple personality servers
 1. **Single Launcher, Explicit Dispatch:** The PE loader inspects `OptionalHeader.Subsystem`:
    - `IMAGE_SUBSYSTEM_WINDOWS_GUI` (`2`) / `WINDOWS_CUI` (`3`): attaches the Win32 personality DLL closure (`ntdll`, `kernel32`, `user32`/`gdi32`), Powerbox `comdlg32` shim, and a `RawSurface` display grant.
    - `IMAGE_SUBSYSTEM_NATIVE` (`1`): launches directly into ring 3 with only `ntdll`, a private `NtCapBridge.Namespace`, explicit `\Device\RbtCap\*` mounts, and optional Powerbox/stdin/stdout pipe grants — zero `win32k.sys`, zero `csrss.exe`, zero registry hive.
-2. **Shared Job & Domain Accounting:** Both subsystems' sessions are assigned to the **same `NtCapBridge.JobObject` hierarchy**. A Win32 IDE (`7zFM` / `Notepad++`) spawning a headless `IMAGE_SUBSYSTEM_NATIVE` worker (e.g., archive compressor, indexer, compiler) creates a nested child job (`createNestedJob`) whose memory, session, and thread caps are strictly carved from the parent app's `UmSandbox.Domain`. Closing the GUI app calls `terminateJob` and deterministically reaps every worker and revokes every grant in one atomic step.
+2. **Shared Job & Domain Accounting:** Both subsystems' sessions are assigned to the **same `NtCapBridge.JobObject` hierarchy**. A Win32 IDE (`7zFM` / `Notepad++`) spawning a headless `IMAGE_SUBSYSTEM_NATIVE` worker (e.g., archive compressor, indexer, compiler) creates a nested child job (`createNestedJob`) whose memory, session, and thread caps are strictly carved from the parent app's `UserProcess.Domain`. Closing the GUI app calls `terminateJob` and deterministically reaps every worker and revokes every grant in one atomic step.
 3. **Explicit Cross-Subsystem Communication:** Instead of global ALPC ports or `\BaseNamedObjects\Global\...`, the launcher mints a `SharedEventGrant` (plus optional `CapRpc` channel mapped as `\Device\RbtCap\<peer>`) and mounts attenuated handles into both the Win32 and Native sessions. Neither subsystem can discover or connect to unrelated sessions.
 4. **Revocation Without Process Corruption:** Every cross-subsystem reference (`SharedEventGrant`, `DeviceGrant`, `FileGrant`) is generation-tagged. Revoking a grant cleanly returns `STATUS_ACCESS_DENIED` on the next syscall rather than tearing down shared global tables.
 
@@ -154,6 +154,6 @@ Original Windows NT designed `IMAGE_SUBSYSTEM_*` so multiple personality servers
 
 ## 4. Verification & Reproducibility
 
-- **Unit & Integration Tests:** [`scripts/test_nt_caps.fsx`](../scripts/test_nt_caps.fsx) (`dotnet fsi --define:HOST_TEST`) verifies all 4 invariants (namespace isolation + explicit attenuated sharing + revocation, nested Job Objects + `UmSandbox.Domain` cascade teardown + 100% budget conservation, `\Device\RbtCap\*` deny-by-default + IOCTL allowlists + `Fonts/1`/`Packages/1`/`Clipboard/1` dispatch, and Powerbox single-file injection + sibling/`C:\`/UNC/ADS rejection + `FileGrant` & parent `VfsScope.Grant` revocation) plus `NtCapBridge.bootProbe ()`.
+- **Unit & Integration Tests:** [`scripts/test_nt_caps.fsx`](../scripts/test_nt_caps.fsx) (`dotnet fsi --define:HOST_TEST`) verifies all 4 invariants (namespace isolation + explicit attenuated sharing + revocation, nested Job Objects + `UserProcess.Domain` cascade teardown + 100% budget conservation, `\Device\RbtCap\*` deny-by-default + IOCTL allowlists + `Fonts/1`/`Packages/1`/`Clipboard/1` dispatch, and Powerbox single-file injection + sibling/`C:\`/UNC/ADS rejection + `FileGrant` & parent `VfsScope.Grant` revocation) plus `NtCapBridge.bootProbe ()`.
 - **Legacy NT Regression Check:** `dotnet fsi user/nt/test.fsx` runs unmodified with zero regressions.
 - **Architecture Check:** `python3 scripts/check_architecture.py --report /home/dave/Dev/rbt-os os/nt_cap_bridge.fs` reports `0 candidates`.

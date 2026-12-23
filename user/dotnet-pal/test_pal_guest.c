@@ -1,5 +1,5 @@
 /* Freestanding guest smoke test for the rbt-os capability PAL.
- * Exercises ALL 30 PAL syscalls under UmSandbox cooperative multi-threading:
+ * Exercises ALL 30 PAL syscalls under UserProcess cooperative multi-threading:
  *   1. SYS_SET_FS_BASE           (per-thread %fs TLS & %fs-relative errno)
  *   2. SYS_ALLOC_PAGES           (anonymous RW pages)
  *   3. SYS_PROTECT_PAGES         (strict W^X rejection, RO, NoAccess guard, RW restore)
@@ -12,7 +12,7 @@
  *  10. SYS_FUTEX_WAIT            (park until woken)
  *  11. SYS_FUTEX_WAKE            (wake blocked waiter)
  *  12. SYS_EXIT_THREAD           (clean per-thread exit)
- *  13. SYS_EXIT                  (terminate sandbox with exit code 0)
+ *  13. SYS_EXIT                  (terminate user process with exit code 0)
  *  14. SYS_ALLOC_DUAL_CODE       (Phase-2 W^X DualCodeWx region allocation)
  *  15. SYS_WRITE_DUAL_CODE       (emit x86-64 machine code via kernel RW alias)
  *  16. SYS_SEAL_CODE_RX          (one-way seal to immutable CodeRx + post-seal denial)
@@ -78,7 +78,7 @@ static void *volatile g_watch_page;
  *   - NoAccess guard-page #PF: restores READWRITE and wakes g_fault_done_futex.
  *   - ReadOnly write-watch #PF (P=1, W=1): records the 512-byte dirty card bit
  *     in g_dirty_cards, restores READWRITE, and wakes g_watch_done_futex.
- * Exits the faulting thread deterministically (UmSandbox upcalls are one-way
+ * Exits the faulting thread deterministically (UserProcess upcalls are one-way
  * register-redirects, not C call frames; EXIT_THREAD clears InFaultUpcall).
  */
 void __attribute__((used)) fault_upcall_c(uint64_t fault_va, uint64_t error_code) {

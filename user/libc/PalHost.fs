@@ -1,15 +1,15 @@
 module PalProbe
 
-open UmSandbox
+open UserProcess
 
 // ============================================================================
 // Live KVM / QEMU probe for freestanding ring-3 capability PAL guests
 // (user/dotnet-pal/test_pal_guest.elf).
 //
 // Parses a standard ET_EXEC ELF64 image passed as an immutable FrozenBuf grant
-// from kernel boot, maps RX/RW PT_LOAD segments into an UmSandbox domain with
+// from kernel boot, maps RX/RW PT_LOAD segments into an UserProcess domain with
 // strict W^X, provisions a RAM-backed Packages/1 store, and runs a cooperative
-// round-robin multi-thread scheduler over UmSandbox.resumeThreadWithGate
+// round-robin multi-thread scheduler over UserProcess.resumeThreadWithGate
 // servicing all 30 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h),
 // including capability-scoped VfsScope file/dir/rename/truncate/revoke handles (os/vfs_scope.fs).
 // ============================================================================
@@ -318,11 +318,11 @@ let private bytesEqual (a: byte[]) (b: byte[]) : bool =
             i <- i + 1
         ok
 
-let private mapSandboxErr (e: SandboxError) : int64 =
+let private mapUserProcessErr (e: UserProcessError) : int64 =
     match e with
     | Revoked -> errRevoked
     | Denied -> errAcces
-    | BudgetExceeded | SandboxLimitExceeded -> errNoMem
+    | BudgetExceeded | ProcessLimitExceeded -> errNoMem
     | InvalidSegment | InvalidAddress -> errInval
     | NotFound -> errNoEnt
     | NotDirectChild | CycleDetected | AlreadyExists | BackendError -> errPerm
@@ -490,7 +490,7 @@ let private rangesOverlap (aStart: int64) (aPages: int) (bStart: int64) (bPages:
     let bEnd = bStart + int64 bPages * pageBytes64
     aStart < bEnd && bStart < aEnd
 
-// Parse a standard ET_EXEC ELF64 x86-64 image into validated UmSandbox SegmentSpecs.
+// Parse a standard ET_EXEC ELF64 x86-64 image into validated UserProcess SegmentSpecs.
 // Rejects W+X segments, unaligned VAs, truncated offsets, and non-EXEC images.
 let private parseElf64 (runtimeMode: bool) (elf: byte[]) : Result<struct (int64 * SegmentSpec[] * bool[]), string> =
     let segBytesLimit = if runtimeMode then runtimeMaxSegBytes else maxSegBytes
@@ -1010,7 +1010,7 @@ let private runWithPkgCore
                         match bindGate root gate with
                         | Error e ->
                             revokeDomain root
-                            if not isWorker then failCode "bindGate failed" (mapSandboxErr e)
+                            if not isWorker then failCode "bindGate failed" (mapUserProcessErr e)
                             Error "bindGate failed"
                         | Ok () ->
                             let extraHeapSegs = if runtimeMode then 0 else 1
@@ -1055,12 +1055,12 @@ let private runWithPkgCore
                             match spawn root allSegs entryVa mainStackVa with
                             | Error e ->
                                 revokeDomain root
-                                if not isWorker then failCode "UmSandbox.spawn failed" (mapSandboxErr e)
-                                Error "UmSandbox.spawn failed"
+                                if not isWorker then failCode "UserProcess.spawn failed" (mapUserProcessErr e)
+                                Error "UserProcess.spawn failed"
                             | Ok sb ->
                                 // Keep pal-test heap pool (and runtime soArena RW halves) NoAccess until allocated,
                                 // and downgrade PF_R ELF segments (e.g. .rodata) from initial RW load to ReadOnly.
-                                let mutable initProtErr : SandboxError option =
+                                let mutable initProtErr : UserProcessError option =
                                     if runtimeMode then None
                                     else
                                         match protectPages sb heapPoolVa heapPages NoAccess with
@@ -1085,13 +1085,13 @@ let private runWithPkgCore
                                 match initProtErr with
                                 | Some e ->
                                     revokeDomain root
-                                    if not isWorker then failCode "initial heap pool NoAccess failed" (mapSandboxErr e)
+                                    if not isWorker then failCode "initial heap pool NoAccess failed" (mapUserProcessErr e)
                                     Error "initial heap pool NoAccess failed"
                                 | None ->
                                     match spawnThread sb entryVa mainStackTop pkgCapHandle with
                                     | Error e ->
                                         revokeDomain root
-                                        if not isWorker then failCode "main spawnThread failed" (mapSandboxErr e)
+                                        if not isWorker then failCode "main spawnThread failed" (mapUserProcessErr e)
                                         Error "main spawnThread failed"
                                     | Ok mainThread ->
                                         // Per-page VMA protection tracking tables.
@@ -1183,11 +1183,11 @@ let private runWithPkgCore
                                         let vfsFdRights = Array.create vfsFdsLimit 0L
                                         let mutable nextVfsFd = 1L
                                         let mutable workerRespReady = false
-                                        let threads = ResizeArray<SandboxThread>()
+                                        let threads = ResizeArray<UserThread>()
                                         let threadFutexDeadlines = ResizeArray<int64>()
                                         threads.Add mainThread
                                         threadFutexDeadlines.Add 0L
-                                        let findThreadIndex (th: SandboxThread) : int =
+                                        let findThreadIndex (th: UserThread) : int =
                                             let mutable found = -1
                                             let mutable i = 0
                                             while i < threads.Count && found < 0 do
@@ -1444,7 +1444,7 @@ let private runWithPkgCore
                                                 let pLen = int pathLen64
                                                 let pBuf = Array.zeroCreate<byte> pLen
                                                 match readGuest sb pathPtr pBuf 0 pLen with
-                                                | Error e -> Error (mapSandboxErr e)
+                                                | Error e -> Error (mapUserProcessErr e)
                                                 | Ok () ->
                                                     let vErr = validateVfsPathBytes pBuf pLen allowEmpty
                                                     if vErr <> 0L then
@@ -1493,7 +1493,7 @@ let private runWithPkgCore
                                                     Error errNoMem
                                                 else
                                                     match allocDualRegion sb hintVa pageCount with
-                                                    | Error e -> Error (mapSandboxErr e)
+                                                    | Error e -> Error (mapUserProcessErr e)
                                                     | Ok backRid ->
                                                         let logicalRid = nextDualLogicalId
                                                         if nextDualLogicalId < 0x7FFFFFFE then
@@ -1585,7 +1585,7 @@ let private runWithPkgCore
                                                     elif chosenStart < 0 then
                                                         Error errNoMem
                                                     else
-                                                        // Count pages needing fresh UmSandbox backing vs already recycled.
+                                                        // Count pages needing fresh UserProcess backing vs already recycled.
                                                         let mutable freshNeeded = 0
                                                         let mutable recycledUsed = 0
                                                         let mutable firstEpoch = 0
@@ -1613,7 +1613,7 @@ let private runWithPkgCore
                                                                 let pVa = dualVaBase + int64 idx * pageBytes64
                                                                 if dualPoolStates.[idx] = dualStateFree then
                                                                     match allocDualRegion sb pVa 1 with
-                                                                    | Error e -> opErr <- mapSandboxErr e
+                                                                    | Error e -> opErr <- mapUserProcessErr e
                                                                     | Ok backRid ->
                                                                         dualPoolBackingRids.[idx] <- backRid
                                                                         dualPoolStates.[idx] <- dualStateRecycled
@@ -1622,7 +1622,7 @@ let private runWithPkgCore
                                                                         dualPagesRecycled <- dualPagesRecycled + 1
                                                                 else
                                                                     match protectPages sb pVa 1 ExecRead with
-                                                                    | Error e -> opErr <- mapSandboxErr e
+                                                                    | Error e -> opErr <- mapUserProcessErr e
                                                                     | Ok () ->
                                                                         dualPoolPerms.[idx] <- protExecRead
                                                                 k <- k + 1
@@ -1682,7 +1682,7 @@ let private runWithPkgCore
                                                         errNoMem
                                                     else
                                                         match protectPages sb hintVa pageCount perm with
-                                                        | Error e -> mapSandboxErr e
+                                                        | Error e -> mapUserProcessErr e
                                                         | Ok () ->
                                                             let pVal = permToProt perm
                                                             let mutable j = 0
@@ -1757,7 +1757,7 @@ let private runWithPkgCore
                                                 if va < 0L then errNoMem
                                                 else
                                                     match allocVirtualRegion sb va pageCount perm with
-                                                    | Error e -> mapSandboxErr e
+                                                    | Error e -> mapUserProcessErr e
                                                     | Ok _ ->
                                                         insertVmaSorted va pageCount
                                                         poolPagesUsed <- poolPagesUsed + pageCount
@@ -1780,7 +1780,7 @@ let private runWithPkgCore
                                                 else
                                                     let va = heapPoolVa + int64 found * pageBytes64
                                                     match protectPages sb va pageCount perm with
-                                                    | Error e -> mapSandboxErr e
+                                                    | Error e -> mapUserProcessErr e
                                                     | Ok () ->
                                                         let pVal = permToProt perm
                                                         let mutable k = 0
@@ -1802,7 +1802,7 @@ let private runWithPkgCore
                                                             errInval
                                                         else
                                                             match freeVirtualRegion sb userVa pageCount with
-                                                            | Error e -> mapSandboxErr e
+                                                            | Error e -> mapUserProcessErr e
                                                             | Ok () ->
                                                                 removeVmaRange userVa pageCount
                                                                 poolPagesUsed <- poolPagesUsed - pageCount
@@ -1834,19 +1834,19 @@ let private runWithPkgCore
                                                                             match protectPages sb pVa 1 ReadWrite with
                                                                             | Ok () -> true
                                                                             | Error e ->
-                                                                                scrubErr <- mapSandboxErr e
+                                                                                scrubErr <- mapUserProcessErr e
                                                                                 false
                                                                         else true
                                                                     if prepOk then
                                                                         match writeGuest sb pVa zeroPageBuf 0 4096 with
                                                                         | Ok () -> ()
-                                                                        | Error e -> scrubErr <- mapSandboxErr e
+                                                                        | Error e -> scrubErr <- mapUserProcessErr e
                                                                     s <- s + 1
                                                                 if scrubErr <> 0L then
                                                                     scrubErr
                                                                 else
                                                                     match protectPages sb userVa pageCount NoAccess with
-                                                                    | Error e -> mapSandboxErr e
+                                                                    | Error e -> mapUserProcessErr e
                                                                     | Ok () ->
                                                                         let mutable j = 0
                                                                         while j < pageCount do
@@ -1883,19 +1883,19 @@ let private runWithPkgCore
                                                                             match protectPages sb pVa 1 ReadWrite with
                                                                             | Ok () -> true
                                                                             | Error e ->
-                                                                                scrubErr <- mapSandboxErr e
+                                                                                scrubErr <- mapUserProcessErr e
                                                                                 false
                                                                         else true
                                                                     if prepOk then
                                                                         match writeGuest sb pVa zeroPageBuf 0 4096 with
                                                                         | Ok () -> ()
-                                                                        | Error e -> scrubErr <- mapSandboxErr e
+                                                                        | Error e -> scrubErr <- mapUserProcessErr e
                                                                     s <- s + 1
                                                                 if scrubErr <> 0L then
                                                                     scrubErr
                                                                 else
                                                                     match protectPages sb userVa pageCount NoAccess with
-                                                                    | Error e -> mapSandboxErr e
+                                                                    | Error e -> mapUserProcessErr e
                                                                     | Ok () ->
                                                                         let mutable j = 0
                                                                         while j < pageCount do
@@ -1932,13 +1932,13 @@ let private runWithPkgCore
                                                                         let backRid = dualPoolBackingRids.[startPg + p]
                                                                         match writeDualCode sb backRid 0 zeroPageBuf with
                                                                         | Ok () -> ()
-                                                                        | Error e -> scrubErr <- mapSandboxErr e
+                                                                        | Error e -> scrubErr <- mapUserProcessErr e
                                                                         p <- p + 1
                                                                     if scrubErr <> 0L then
                                                                         scrubErr
                                                                     else
                                                                         match protectPages sb userVa pageCount NoAccess with
-                                                                        | Error e -> mapSandboxErr e
+                                                                        | Error e -> mapUserProcessErr e
                                                                         | Ok () ->
                                                                             dualFreeEpoch <- dualFreeEpoch + 1
                                                                             let ep = dualFreeEpoch
@@ -1958,7 +1958,7 @@ let private runWithPkgCore
                                                                             dualPagesRecycled <- dualPagesRecycled + pageCount
                                                                             0L
 
-                                        let makeHandler (th: SandboxThread) : SyscallHandler =
+                                        let makeHandler (th: UserThread) : SyscallHandler =
                                             fun rax rdi rsi rdx r10 r8 r9 ->
                                                 lastSyscall <- rax
                                                 markSeen rax
@@ -2022,19 +2022,19 @@ let private runWithPkgCore
                                                                     if outOverlaps && perm <> ReadWrite then
                                                                         match writeGuest sb r10 oldBuf 0 4 with
                                                                         | Ok () -> 0L
-                                                                        | Error e -> mapSandboxErr e
+                                                                        | Error e -> mapUserProcessErr e
                                                                     else 0L
                                                                 if preWriteErr <> 0L then
                                                                     preWriteErr
                                                                 else
                                                                     match protectPages sb rdi pageCount perm with
-                                                                    | Error e -> mapSandboxErr e
+                                                                    | Error e -> mapUserProcessErr e
                                                                     | Ok () ->
                                                                         let postWriteErr =
                                                                             if r10 <> 0L && not (outOverlaps && perm <> ReadWrite) then
                                                                                 match writeGuest sb r10 oldBuf 0 4 with
                                                                                 | Ok () -> 0L
-                                                                                | Error e -> mapSandboxErr e
+                                                                                | Error e -> mapUserProcessErr e
                                                                             else 0L
                                                                         if postWriteErr <> 0L then
                                                                             postWriteErr
@@ -2073,7 +2073,7 @@ let private runWithPkgCore
                                                                             0L
                                                 elif rax = sysSpawnThread then
                                                     match spawnThread sb rdi rsi rdx with
-                                                    | Error e -> mapSandboxErr e
+                                                    | Error e -> mapUserProcessErr e
                                                     | Ok childTh ->
                                                         threads.Add childTh
                                                         threadFutexDeadlines.Add 0L
@@ -2101,7 +2101,7 @@ let private runWithPkgCore
                                                                     threadFutexDeadlines.[idx] <- 0L
                                                             0L
                                                         | Ok false -> errAgain
-                                                        | Error e -> mapSandboxErr e
+                                                        | Error e -> mapUserProcessErr e
                                                 elif rax = sysPipeMap then
                                                     if memPipePages <= 0 || rdi <> pipeCapDefault then
                                                         errPerm
@@ -2111,11 +2111,11 @@ let private runWithPkgCore
                                                         let b = Array.zeroCreate<byte> 8
                                                         putI64LE b 0 pipeVa
                                                         match writeGuest sb rsi b 0 8 with
-                                                        | Error e -> mapSandboxErr e
+                                                        | Error e -> mapUserProcessErr e
                                                         | Ok () ->
                                                             putI64LE b 0 (int64 memPipeTotalBytes)
                                                             match writeGuest sb rdx b 0 8 with
-                                                            | Error e -> mapSandboxErr e
+                                                            | Error e -> mapUserProcessErr e
                                                             | Ok () -> 0L
                                                 elif rax = sysFutexWake then
                                                     let maxWake =
@@ -2126,22 +2126,22 @@ let private runWithPkgCore
                                                     | Ok n ->
                                                         if n > 0 then clearReadyDeadlines ()
                                                         int64 n
-                                                    | Error e -> mapSandboxErr e
+                                                    | Error e -> mapUserProcessErr e
                                                 elif rax = sysSetFsBase then
                                                     match setThreadFsBase th rdi with
                                                     | Ok () -> 0L
-                                                    | Error e -> mapSandboxErr e
+                                                    | Error e -> mapUserProcessErr e
                                                 elif rax = sysRegisterFaultUpcall then
                                                     match registerFaultUpcall sb rdi with
                                                     | Ok () -> 0L
-                                                    | Error e -> mapSandboxErr e
+                                                    | Error e -> mapUserProcessErr e
                                                 elif rax = sysClockNowNs then
                                                     let ns = int64 (nowUs ()) * 1000L
                                                     let outBuf = Array.zeroCreate<byte> 8
                                                     putI64LE outBuf 0 ns
                                                     match writeGuest sb rdi outBuf 0 8 with
                                                     | Ok () -> 0L
-                                                    | Error e -> mapSandboxErr e
+                                                    | Error e -> mapUserProcessErr e
                                                 elif rax = sysGetRandom then
                                                     if rsi < 0L || rsi > 4096L then errInval
                                                     elif rsi = 0L then 0L
@@ -2153,7 +2153,7 @@ let private runWithPkgCore
                                                         else
                                                             match writeGuest sb rdi rnd 0 n with
                                                             | Ok () -> 0L
-                                                            | Error e -> mapSandboxErr e
+                                                            | Error e -> mapUserProcessErr e
                                                 elif rax = sysPkgOpenAsset then
                                                     if rdi <> pkgCapHandle then
                                                         sawPkgBadCapRejected <- true
@@ -2196,7 +2196,7 @@ let private runWithPkgCore
                                                                         putI64LE szBuf 0 (int64 matchedData.Length)
                                                                         match writeGuest sb r10 szBuf 0 8 with
                                                                         | Error e ->
-                                                                            mapSandboxErr e
+                                                                            mapUserProcessErr e
                                                                         | Ok () ->
                                                                             let handle = nextAssetId
                                                                             if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
@@ -2254,7 +2254,7 @@ let private runWithPkgCore
                                                                                     match writeGuest sb r10 szBuf 0 8 with
                                                                                     | Error e ->
                                                                                         bufFrozenRelease frozen
-                                                                                        mapSandboxErr e
+                                                                                        mapUserProcessErr e
                                                                                     | Ok () ->
                                                                                         let handle = nextAssetId
                                                                                         if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
@@ -2292,7 +2292,7 @@ let private runWithPkgCore
                                                                         0L
                                                                     else
                                                                         match writeGuest sb rdx data (int rsi) toRead with
-                                                                        | Error e -> mapSandboxErr e
+                                                                        | Error e -> mapUserProcessErr e
                                                                         | Ok () -> int64 toRead
                                                             else
                                                                 let fb = assetBufs.[slot]
@@ -2321,7 +2321,7 @@ let private runWithPkgCore
                                                                             errNoEnt
                                                                         else
                                                                             match writeGuest sb rdx outBuf 0 toRead with
-                                                                            | Error e -> mapSandboxErr e
+                                                                            | Error e -> mapUserProcessErr e
                                                                             | Ok () -> int64 toRead
                                                 elif rax = sysPkgCloseAsset then
                                                     if rdi <= 0L then
@@ -2346,7 +2346,7 @@ let private runWithPkgCore
                                                     else
                                                         let zeroBuf = Array.zeroCreate<byte> 8
                                                         match writeGuest sb rdx zeroBuf 0 8 with
-                                                        | Error e -> mapSandboxErr e
+                                                        | Error e -> mapUserProcessErr e
                                                         | Ok () ->
                                                             match allocDualChecked rdi (int rsi) with
                                                             | Error err -> err
@@ -2354,7 +2354,7 @@ let private runWithPkgCore
                                                                 let vaBuf = Array.zeroCreate<byte> 8
                                                                 putI64LE vaBuf 0 va
                                                                 match writeGuest sb rdx vaBuf 0 8 with
-                                                                | Error e -> mapSandboxErr e
+                                                                | Error e -> mapUserProcessErr e
                                                                 | Ok () -> int64 regionId
                                                 elif rax = sysWriteDualCode then
                                                     let maxWritePages = if runtimeMode then max dualPages soSlotRxPages else dualPages
@@ -2381,28 +2381,28 @@ let private runWithPkgCore
                                                                 if r10 = 0L then
                                                                     match writeDualCode sb backRid 0 [||] with
                                                                     | Ok () -> 0L
-                                                                    | Error e -> mapSandboxErr e
+                                                                    | Error e -> mapUserProcessErr e
                                                                 else
                                                                     let codeLen = int r10
                                                                     let codeBuf = Array.zeroCreate<byte> codeLen
                                                                     match readGuest sb rdx codeBuf 0 codeLen with
-                                                                    | Error e -> mapSandboxErr e
+                                                                    | Error e -> mapUserProcessErr e
                                                                     | Ok () ->
                                                                         match writeDualCode sb backRid (int rsi) codeBuf with
                                                                         | Ok () -> 0L
-                                                                        | Error e -> mapSandboxErr e
+                                                                        | Error e -> mapUserProcessErr e
                                                             elif r10 = 0L then
                                                                 let backRid = dualPoolBackingRids.[startPg]
                                                                 match writeDualCode sb backRid 0 [||] with
                                                                 | Ok () -> 0L
-                                                                | Error e -> mapSandboxErr e
+                                                                | Error e -> mapUserProcessErr e
                                                             else
                                                                 let codeLen = int r10
                                                                 let codeBuf = Array.zeroCreate<byte> codeLen
                                                                 match readGuest sb rdx codeBuf 0 codeLen with
-                                                                | Error e -> mapSandboxErr e
+                                                                | Error e -> mapUserProcessErr e
                                                                 | Ok () ->
-                                                                    // Chunk write across 1-page UmSandbox DualCodeWx backing regions.
+                                                                    // Chunk write across 1-page UserProcess DualCodeWx backing regions.
                                                                     let mutable writeErr = 0L
                                                                     let mutable written = 0
                                                                     while written < codeLen && writeErr = 0L do
@@ -2418,7 +2418,7 @@ let private runWithPkgCore
                                                                         let backRid = dualPoolBackingRids.[startPg + pgOff]
                                                                         match writeDualCode sb backRid within chunkBuf with
                                                                         | Ok () -> written <- written + chunkLen
-                                                                        | Error e -> writeErr <- mapSandboxErr e
+                                                                        | Error e -> writeErr <- mapUserProcessErr e
                                                                     writeErr
                                                 elif rax = sysSealCodeRx then
                                                     if rdi < 0L || rdi > 0x7FFFFFFFL then
@@ -2434,7 +2434,7 @@ let private runWithPkgCore
                                                             let pCnt = dualPageCounts.[dSlot]
                                                             let backRid = dualDirectRids.[dSlot]
                                                             match sealRegionRx sb backRid with
-                                                            | Error e -> mapSandboxErr e
+                                                            | Error e -> mapUserProcessErr e
                                                             | Ok () ->
                                                                 dualStates.[dSlot] <- dualStateSealed
                                                                 dualPagesActive <- dualPagesActive - pCnt
@@ -2455,7 +2455,7 @@ let private runWithPkgCore
                                                                     dualPoolStates.[idx] <- dualStateSealed
                                                                     if dualPoolPerms.[idx] <> protNoAccess then
                                                                         dualPoolPerms.[idx] <- protExecRead
-                                                                | Error e -> sealErr <- mapSandboxErr e
+                                                                | Error e -> sealErr <- mapUserProcessErr e
                                                                 pg <- pg + 1
                                                             if sealErr <> 0L then
                                                                 sealErr
@@ -2479,7 +2479,7 @@ let private runWithPkgCore
                                                         let logLen = int rdx
                                                         let logBuf = Array.zeroCreate<byte> logLen
                                                         match readGuest sb rsi logBuf 0 logLen with
-                                                        | Error e -> mapSandboxErr e
+                                                        | Error e -> mapUserProcessErr e
                                                         | Ok () ->
                                                             emitSanitizedLog logBuf logLen
                                                             sawLogWrite <- true
@@ -2563,7 +2563,7 @@ let private runWithPkgCore
                                                                             0L
                                                                         else
                                                                             match writeGuest sb r10 data (int rdx) toRead with
-                                                                            | Error e -> mapSandboxErr e
+                                                                            | Error e -> mapUserProcessErr e
                                                                             | Ok () ->
                                                                                 sawVfsRead <- true
                                                                                 int64 toRead
@@ -2599,7 +2599,7 @@ let private runWithPkgCore
                                                                     else
                                                                         let inBuf = Array.zeroCreate<byte> writeLen
                                                                         match readGuest sb r10 inBuf 0 writeLen with
-                                                                        | Error e -> mapSandboxErr e
+                                                                        | Error e -> mapUserProcessErr e
                                                                         | Ok () ->
                                                                             let endPos = int rdx + writeLen
                                                                             let newLen = if endPos > curData.Length then endPos else curData.Length
@@ -2645,7 +2645,7 @@ let private runWithPkgCore
                                                                     putU32LE stBuf 4 0L
                                                                     putI64LE stBuf 8 st.Size
                                                                     match writeGuest sb r10 stBuf 0 16 with
-                                                                    | Error e -> mapSandboxErr e
+                                                                    | Error e -> mapUserProcessErr e
                                                                     | Ok () ->
                                                                         sawVfsStatted <- true
                                                                         0L
@@ -2770,7 +2770,7 @@ let private runWithPkgCore
                                                                                 ei <- ei + 1
                                                                             match writeGuest sb r10 outBuf 0 outBuf.Length with
                                                                             | Ok () -> 0L
-                                                                            | Error e -> mapSandboxErr e
+                                                                            | Error e -> mapUserProcessErr e
                                                                     if writeEntriesErr <> 0L then
                                                                         writeEntriesErr
                                                                     else
@@ -2781,7 +2781,7 @@ let private runWithPkgCore
                                                                                 putI64LE totBuf 0 (int64 total)
                                                                                 match writeGuest sb r9 totBuf 0 8 with
                                                                                 | Ok () -> 0L
-                                                                                | Error e -> mapSandboxErr e
+                                                                                | Error e -> mapUserProcessErr e
                                                                         if writeTotalErr <> 0L then
                                                                             writeTotalErr
                                                                         else
@@ -2856,7 +2856,7 @@ let private runWithPkgCore
                                                     else
                                                         match registerSigHandler sb (int rdi) rsi rdx r10 r8 with
                                                         | Ok () -> 0L
-                                                        | Error e -> mapSandboxErr e
+                                                        | Error e -> mapUserProcessErr e
                                                 elif rax = sysSigreturn then
                                                     match sigreturnThread sb th rdi with
                                                     | Ok restoredRax -> restoredRax
@@ -2867,7 +2867,7 @@ let private runWithPkgCore
                                                         errInval
                                                     else
                                                         let targetTid = int rdi
-                                                        let mutable found : SandboxThread option = None
+                                                        let mutable found : UserThread option = None
                                                         let mutable ti = 0
                                                         while ti < sb.Threads.Count && found.IsNone do
                                                             let cand = sb.Threads.[ti]
@@ -2888,7 +2888,7 @@ let private runWithPkgCore
                                                                 | Error InvalidAddress -> errInval
                                                                 | Error Revoked -> errRevoked
                                                                 | Error NotFound -> errNoEnt
-                                                                | Error e -> mapSandboxErr e
+                                                                | Error e -> mapUserProcessErr e
                                                 elif rax = sysExit then
                                                     guestExited <- true
                                                     exitCode <- rdi

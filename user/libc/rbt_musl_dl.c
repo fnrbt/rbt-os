@@ -25,7 +25,7 @@
 /* Sentinel handle returned for dlopen(NULL, ...) / matched by RTLD_DEFAULT. */
 static uint8_t g_musl_dl_self_handle;
 
-/* Process-global dynamic loader state (single-process ring-3 sandbox). */
+/* Process-global dynamic loader state (single-process ring-3 user process). */
 static rbt_dl_pal_ctx_t     g_dl_pal;
 static rbt_dl_ctx_t         g_dl_ctx;
 static rbt_dl_ops_t         g_base_ops;

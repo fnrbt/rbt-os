@@ -2,7 +2,7 @@
  *
  * Initializes the main thread's %fs TLS control block (enabling %fs:0 / %fs:8
  * errno access inside rbt_pal.c and __errno_location()) before invoking main(),
- * then terminates the sandbox with main()'s exit code via rbt_pal_exit().
+ * then terminates the user process with main()'s exit code via rbt_pal_exit().
  */
 #include "../dotnet-pal/rbt_pal.h"
 

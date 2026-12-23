@@ -1,4 +1,4 @@
-/* Freestanding ring-3 smoke guest for rbt-posix-libc on rbt-os UmSandbox.
+/* Freestanding ring-3 smoke guest for rbt-posix-libc on rbt-os UserProcess.
  *
  * Linked with rbt_crt0.c (sets up %fs TLS and invokes main), rbt_freestanding.c,
  * rbt_pal.c, rbt_posix.c, rbt_posix_pal_adapter.c, rbt_dl.c, rbt_dl_pal.c, and

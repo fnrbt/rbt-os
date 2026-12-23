@@ -1204,7 +1204,7 @@ static long sys_munmap_impl(const rbt_pal_backend_t *pal, void *addr, size_t len
     if (g_state.mempipe_active &&
         (uint64_t)(uintptr_t)addr >= g_state.mempipe_va &&
         (uint64_t)(uintptr_t)addr < g_state.mempipe_va + g_state.mempipe_bytes) {
-        /* Capability pipe stays mapped for the sandbox lifetime. */
+        /* Capability pipe stays mapped for the user process lifetime. */
         return 0L;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
@@ -1236,7 +1236,7 @@ static long sys_mprotect_impl(const rbt_pal_backend_t *pal, void *addr,
     if (g_state.mempipe_active &&
         (uint64_t)(uintptr_t)addr >= g_state.mempipe_va &&
         (uint64_t)(uintptr_t)addr < g_state.mempipe_va + g_state.mempipe_bytes) {
-        /* Capability pipe stays mapped for the sandbox lifetime. */
+        /* Capability pipe stays mapped for the user process lifetime. */
         return 0L;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
@@ -2390,7 +2390,7 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
             if (u == NULL) return -EFAULT;
             (void)memset(u, 0, sizeof(*u));
             (void)memcpy(u->sysname, "rbt-os", 7U);
-            (void)memcpy(u->nodename, "sandbox", 8U);
+            (void)memcpy(u->nodename, "user process", 8U);
             (void)memcpy(u->release, "0.1", 4U);
             (void)memcpy(u->version, "rbt-musl-1.2.5", 15U);
             (void)memcpy(u->machine, "x86_64", 7U);

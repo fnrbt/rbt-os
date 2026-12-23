@@ -214,7 +214,7 @@ let startWithProfile gate epoch port provider image =
     launch gate epoch port (Option.map CapRpc.remote provider) image None |> ignore
 
 // ============================================================================
-// Live Ring-3 Document VM Browser (HTTP/HTTPS -> UmSandbox -> WebPaint -> GPU)
+// Live Ring-3 Document VM Browser (HTTP/HTTPS -> UserProcess -> WebPaint -> GPU)
 // ============================================================================
 
 let readVmUrl () : string =

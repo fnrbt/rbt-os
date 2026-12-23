@@ -20,7 +20,7 @@ Scalars travel in the ring. Larger data travels by frozen, reference-counted gra
 
 Run `bash scripts/test_caps.sh` for a freestanding C caller with no collector. It uses the same environment and method discovery as Dinah. The C ABI returns full 64-bit words and separate status codes.
 
-To use a native C provider instead of F# or translated Wasm, run `bash user/boxes/build-c.sh blend.rbx user/wasm/blend.c blend` with GCC and GNU binutils on x86-64. Pass the result as `OS_KVM_BOX` or `RENDER_BOX`, or replace `blend.rbx` in the caller's unit directory. This is a trusted scalar leaf taking and returning an unsigned 64-bit word. The packer rejects writable state and non-relative relocations; it does not prove purity or sandbox machine code.
+To use a native C provider instead of F# or translated Wasm, run `bash user/boxes/build-c.sh blend.rbx user/wasm/blend.c blend` with GCC and GNU binutils on x86-64. Pass the result as `OS_KVM_BOX` or `RENDER_BOX`, or replace `blend.rbx` in the caller's unit directory. This is a trusted scalar leaf taking and returning an unsigned 64-bit word. The packer rejects writable state and non-relative relocations; it does not prove purity or user process machine code.
 
 For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinned EFI and `RENDER_BOX` set to either the F# blend image or `wasm-blend.rbx` from `user/wasm/test.sh`. The leaf loads `rbt.renderer` through its supplied environment, disconnects from the registry and uses the image when **Tint** is clicked. Without `RENDER_BOX` the software probe uses the built-in blend function.
 

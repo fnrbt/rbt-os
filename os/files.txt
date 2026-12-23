@@ -287,11 +287,11 @@ os/hv_block.fs
 user/nt/nt_vfs_bridge.fs
 user/nt/nt_services.fs
 os/usermode.fs
-os/um_sandbox.fs
+os/user_process.fs
 ../rbt-compiler/ipc/MemPipe.fs
 os/mem_pipe.fs
 user/nt/nt_cap_bridge.fs
-os/sandbox_probe.fs
+os/user_process_probe.fs
 user/libc/PalHost.fs
 os/hv_control.fs
 os/hv_dev.fs
