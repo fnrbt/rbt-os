@@ -59,7 +59,7 @@ public sealed class CapRpcDriveInfo : PSDriveInfo
             return Array.Empty<string>();
 
         var names = new List<string>();
-        for (var i = 0; i < 64; i++)
+        for (var i = 0; i < 65536; i++)
         {
             var reply = Client.Invoke(RootHandle, svcSig.Value.Id, CapRpcValue.Word(i));
             if (reply.Kind == CapRpcKind.Text && !string.IsNullOrEmpty(reply.TextValue))

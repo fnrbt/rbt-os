@@ -15,6 +15,348 @@ let private errorKind = 6
 let private introductionTag = 7
 let moduleKind = 8
 let trustedCodeKind = 9
+let boolKind = 10
+let tupleKind = 11
+let listKind = 12
+let recordKind = 13
+
+// RVal1 binary codec constants (shared byte-for-byte with RbtOs.PowerShell.RVal1Codec).
+[<Literal>]
+let rval1Magic = 0x314C5652u // "RVL1"
+[<Literal>]
+let rval1MaxDepth = 64
+[<Literal>]
+let rval1MaxBytes = 16777216 // 16 MiB
+
+// Channel-backed CapRpc frame tags (used by serveChan / remoteChan).
+[<Literal>]
+let chanMsgCall = 1
+[<Literal>]
+let chanMsgReply = 2
+[<Literal>]
+let chanMsgClose = 3
+[<Literal>]
+let chanFlagHasCap = 1
+
+// ============================================================================
+// RVal1 rich value model & bounds-checked binary codec
+// ============================================================================
+
+type Signature = { Name: string; Id: int; Input: int; Output: int }
+
+type RVal =
+    | REmpty
+    | RWord of int64
+    | RText of string
+    | RBytes of byte[]
+    | RObject of int64
+    | RDescription of Signature
+    | RError of int
+    | RBool of bool
+    | RTuple of RVal[]
+    | RList of RVal[]
+    | RRecord of (string * RVal)[]
+
+let private rvalWrU8 (out: ResizeArray<byte>) (v: byte) = out.Add v
+
+let private rvalWrU16LE (out: ResizeArray<byte>) (v: int) =
+    out.Add (byte (v &&& 0xFF))
+    out.Add (byte ((v >>> 8) &&& 0xFF))
+
+let private rvalWrU32LE (out: ResizeArray<byte>) (v: uint32) =
+    out.Add (byte (v &&& 0xFFu))
+    out.Add (byte ((v >>> 8) &&& 0xFFu))
+    out.Add (byte ((v >>> 16) &&& 0xFFu))
+    out.Add (byte ((v >>> 24) &&& 0xFFu))
+
+let private rvalWrI32LE (out: ResizeArray<byte>) (v: int) =
+    rvalWrU32LE out (uint32 v)
+
+let private rvalWrI64LE (out: ResizeArray<byte>) (v: int64) =
+    let u = uint64 v
+    for i = 0 to 7 do
+        out.Add (byte ((u >>> (i * 8)) &&& 0xFFUL))
+
+let private rvalUtf8Bytes (s: string) : byte[] =
+#if HOST_TEST
+    if isNull s then [||] else System.Text.Encoding.UTF8.GetBytes s
+#else
+    let n = int (strByteLen s)
+    if n <= 0 then [||]
+    else
+        let out = Array.zeroCreate<byte> n
+        let mutable i = 0
+        while i < n do
+            out.[i] <- byte (strByteAt s i)
+            i <- i + 1
+        out
+#endif
+
+let private rvalUtf8String (buf: byte[]) (off: int) (len: int) : string =
+    if len <= 0 then ""
+    else
+#if HOST_TEST
+        System.Text.Encoding.UTF8.GetString(buf, off, len)
+#else
+        let pages = (len + 4095) / 4096
+        let p = pageAllocContiguousK pages
+        if kIsNull p then ""
+        else
+            let mutable i = 0
+            while i < len do
+                kWr8 p (i * 1<bytes>) (int buf.[off + i])
+                i <- i + 1
+            let s = strFromBytes p (len * 1<bytes>)
+            pageFreeContiguousK p (pages * 1<pages>)
+            s
+#endif
+
+let private rvalWrStr (out: ResizeArray<byte>) (s: string) =
+    let bytes = rvalUtf8Bytes s
+    rvalWrU32LE out (uint32 bytes.Length)
+    let mutable i = 0
+    while i < bytes.Length do
+        out.Add bytes.[i]
+        i <- i + 1
+
+let rec private encodeRValNode (out: ResizeArray<byte>) (depth: int) (v: RVal) : Result<unit, string> =
+    if depth > rval1MaxDepth then Error "RVal1 max depth exceeded"
+    else
+        match v with
+        | REmpty ->
+            rvalWrU8 out (byte emptyKind)
+            Ok ()
+        | RWord w ->
+            rvalWrU8 out (byte wordKind)
+            rvalWrI64LE out w
+            Ok ()
+        | RText s ->
+            rvalWrU8 out (byte textKind)
+            rvalWrStr out s
+            Ok ()
+        | RBytes data ->
+            let len = if isNull (box data) then 0 else data.Length
+            if len > rval1MaxBytes then Error "RVal1 bytes exceed max size"
+            else
+                rvalWrU8 out (byte bytesKind)
+                rvalWrU32LE out (uint32 len)
+                let mutable i = 0
+                while i < len do
+                    out.Add data.[i]
+                    i <- i + 1
+                Ok ()
+        | RObject h ->
+            rvalWrU8 out (byte objectKind)
+            rvalWrI64LE out h
+            Ok ()
+        | RDescription s ->
+            rvalWrU8 out (byte descriptionKind)
+            rvalWrU16LE out s.Id
+            rvalWrU8 out (byte (s.Input &&& 0xFF))
+            rvalWrU8 out (byte (s.Output &&& 0xFF))
+            rvalWrStr out s.Name
+            Ok ()
+        | RError code ->
+            rvalWrU8 out (byte errorKind)
+            rvalWrI32LE out code
+            Ok ()
+        | RBool b ->
+            rvalWrU8 out (byte boolKind)
+            rvalWrU8 out (if b then 1uy else 0uy)
+            Ok ()
+        | RTuple items ->
+            rvalWrU8 out (byte tupleKind)
+            rvalWrU32LE out (uint32 items.Length)
+            let mutable err = ""
+            let mutable i = 0
+            while i < items.Length && err = "" do
+                match encodeRValNode out (depth + 1) items.[i] with
+                | Ok () -> ()
+                | Error e -> err <- e
+                i <- i + 1
+            if err = "" then Ok () else Error err
+        | RList items ->
+            rvalWrU8 out (byte listKind)
+            rvalWrU32LE out (uint32 items.Length)
+            let mutable err = ""
+            let mutable i = 0
+            while i < items.Length && err = "" do
+                match encodeRValNode out (depth + 1) items.[i] with
+                | Ok () -> ()
+                | Error e -> err <- e
+                i <- i + 1
+            if err = "" then Ok () else Error err
+        | RRecord fields ->
+            rvalWrU8 out (byte recordKind)
+            rvalWrU32LE out (uint32 fields.Length)
+            let mutable err = ""
+            let mutable i = 0
+            while i < fields.Length && err = "" do
+                let (k, fv) = fields.[i]
+                rvalWrStr out k
+                match encodeRValNode out (depth + 1) fv with
+                | Ok () -> ()
+                | Error e -> err <- e
+                i <- i + 1
+            if err = "" then Ok () else Error err
+
+/// Encode an RVal into a self-delimited RVL1 binary buffer.
+let encodeRVal1 (v: RVal) : Result<byte[], string> =
+    let out = ResizeArray<byte>(32)
+    rvalWrU32LE out rval1Magic
+    match encodeRValNode out 0 v with
+    | Error e -> Error e
+    | Ok () ->
+        if out.Count > rval1MaxBytes then Error "RVal1 payload exceeds max size"
+        else
+            let arr = Array.zeroCreate<byte> out.Count
+            let mutable i = 0
+            while i < out.Count do
+                arr.[i] <- out.[i]
+                i <- i + 1
+            Ok arr
+
+let private rvalRdU16LE (buf: byte[]) (pos: int) : int =
+    int buf.[pos] ||| (int buf.[pos + 1] <<< 8)
+
+let private rvalRdU32LE (buf: byte[]) (pos: int) : uint32 =
+    uint32 buf.[pos]
+    ||| (uint32 buf.[pos + 1] <<< 8)
+    ||| (uint32 buf.[pos + 2] <<< 16)
+    ||| (uint32 buf.[pos + 3] <<< 24)
+
+let private rvalRdI64LE (buf: byte[]) (pos: int) : int64 =
+    let mutable u = 0UL
+    for i = 0 to 7 do
+        u <- u ||| (uint64 buf.[pos + i] <<< (i * 8))
+    int64 u
+
+let private rvalRdLen (buf: byte[]) (pos: int ref) (maxElem: int) : Result<int, string> =
+    if !pos + 4 > buf.Length then Error "RVal1 truncated length"
+    else
+        let raw = rvalRdU32LE buf !pos
+        pos := !pos + 4
+        if raw > uint32 rval1MaxBytes || int64 raw > int64 maxElem then
+            Error "RVal1 length out of bounds"
+        else
+            Ok (int raw)
+
+let private rvalRdStr (buf: byte[]) (pos: int ref) : Result<string, string> =
+    match rvalRdLen buf pos (buf.Length - !pos) with
+    | Error e -> Error e
+    | Ok n ->
+        if n > buf.Length - !pos then Error "RVal1 truncated string"
+        else
+            let s = rvalUtf8String buf !pos n
+            pos := !pos + n
+            Ok s
+
+let rec private decodeRValNode (buf: byte[]) (pos: int ref) (depth: int) : Result<RVal, string> =
+    if depth > rval1MaxDepth then Error "RVal1 max depth exceeded"
+    elif !pos >= buf.Length then Error "RVal1 unexpected end of input"
+    else
+        let tag = int buf.[!pos]
+        pos := !pos + 1
+        if tag = emptyKind then Ok REmpty
+        elif tag = wordKind then
+            if !pos + 8 > buf.Length then Error "RVal1 truncated word"
+            else
+                let w = rvalRdI64LE buf !pos
+                pos := !pos + 8
+                Ok (RWord w)
+        elif tag = textKind then
+            match rvalRdStr buf pos with
+            | Ok s -> Ok (RText s)
+            | Error e -> Error e
+        elif tag = bytesKind then
+            match rvalRdLen buf pos (buf.Length - !pos) with
+            | Error e -> Error e
+            | Ok n ->
+                if n > buf.Length - !pos then Error "RVal1 truncated bytes"
+                else
+                    let data = Array.zeroCreate<byte> n
+                    if n > 0 then Array.blit buf !pos data 0 n
+                    pos := !pos + n
+                    Ok (RBytes data)
+        elif tag = objectKind then
+            if !pos + 8 > buf.Length then Error "RVal1 truncated object handle"
+            else
+                let h = rvalRdI64LE buf !pos
+                pos := !pos + 8
+                Ok (RObject h)
+        elif tag = descriptionKind then
+            if !pos + 4 > buf.Length then Error "RVal1 truncated description header"
+            else
+                let id = rvalRdU16LE buf !pos
+                let inp = int buf.[!pos + 2]
+                let outp = int buf.[!pos + 3]
+                pos := !pos + 4
+                match rvalRdStr buf pos with
+                | Ok name -> Ok (RDescription { Name = name; Id = id; Input = inp; Output = outp })
+                | Error e -> Error e
+        elif tag = errorKind then
+            if !pos + 4 > buf.Length then Error "RVal1 truncated error code"
+            else
+                let code = int (rvalRdU32LE buf !pos)
+                pos := !pos + 4
+                Ok (RError code)
+        elif tag = boolKind then
+            if !pos >= buf.Length then Error "RVal1 truncated bool"
+            else
+                let b = buf.[!pos]
+                pos := !pos + 1
+                if b = 0uy then Ok (RBool false)
+                elif b = 1uy then Ok (RBool true)
+                else Error "RVal1 invalid bool byte"
+        elif tag = tupleKind || tag = listKind then
+            match rvalRdLen buf pos (buf.Length - !pos) with
+            | Error e -> Error e
+            | Ok count ->
+                let items = Array.zeroCreate<RVal> count
+                let mutable err = ""
+                let mutable i = 0
+                while i < count && err = "" do
+                    match decodeRValNode buf pos (depth + 1) with
+                    | Ok v -> items.[i] <- v
+                    | Error e -> err <- e
+                    i <- i + 1
+                if err <> "" then Error err
+                elif tag = tupleKind then Ok (RTuple items)
+                else Ok (RList items)
+        elif tag = recordKind then
+            match rvalRdLen buf pos (buf.Length - !pos) with
+            | Error e -> Error e
+            | Ok count ->
+                let fields = Array.zeroCreate<string * RVal> count
+                let mutable err = ""
+                let mutable i = 0
+                while i < count && err = "" do
+                    match rvalRdStr buf pos with
+                    | Error e -> err <- e
+                    | Ok k ->
+                        match decodeRValNode buf pos (depth + 1) with
+                        | Error e -> err <- e
+                        | Ok fv -> fields.[i] <- (k, fv)
+                    i <- i + 1
+                if err <> "" then Error err
+                else Ok (RRecord fields)
+        else
+            Error "RVal1 unknown value tag"
+
+/// Decode an RVL1 binary buffer with strict bounds checking and no trailing bytes.
+let decodeRVal1 (buf: byte[]) : Result<RVal, string> =
+    if isNull (box buf) || buf.Length < 5 then Error "RVal1 buffer truncated"
+    elif buf.Length > rval1MaxBytes then Error "RVal1 buffer exceeds max size"
+    elif rvalRdU32LE buf 0 <> rval1Magic then Error "RVal1 bad magic"
+    else
+        let pos = ref 4
+        match decodeRValNode buf pos 0 with
+        | Error e -> Error e
+        | Ok v ->
+            if !pos <> buf.Length then Error "RVal1 trailing bytes"
+            else Ok v
+
+#if !HOST_TEST
 
 // In a pipeline, negative targets address earlier answers (-1 = first).
 // The provider retains the answers, not the caller. Finish selects one
@@ -32,7 +374,6 @@ let denied = 5
 
 type Channel = { Send: SendEndpoint; Receive: RecvEndpoint }
 type RemoteRef = private { Route: Channel; Target: int }
-type Signature = { Name: string; Id: int; Input: int; Output: int }
 type Value =
     | Empty
     | Word of int64
@@ -45,8 +386,22 @@ type Value =
     | TrustedCode of TrustedRbo
     | Description of Signature
     | Error of int
+    | Bool of bool
+    | Tuple of Value[]
+    | List of Value[]
+    | Record of (string * Value)[]
 
 type Method = { Signature: Signature; Run: Value -> Value }
+
+/// Transport abstraction allowing CapRpc.serveChan / CapRpc.remoteChan to run
+/// directly over OsChan (os/chan.fs) without reversing os/files.txt order.
+type ChanTransport = {
+    SendFrame: int -> byte[] -> bool
+    RecvFrame: unit -> (int * byte[]) option
+    SendCap: int -> Value -> bool
+    RecvCap: int -> Value option
+    Close: unit -> unit
+}
 
 let kind value =
     match value with
@@ -59,6 +414,10 @@ let kind value =
     | TrustedCode _ -> trustedCodeKind
     | Description _ -> descriptionKind
     | Error _ -> errorKind
+    | Bool _ -> boolKind
+    | Tuple _ -> tupleKind
+    | List _ -> listKind
+    | Record _ -> recordKind
 
 let methodOf id name input output run =
     { Signature = { Id = id; Name = name; Input = input; Output = output }; Run = run }
@@ -103,10 +462,20 @@ let private close channel =
 
 let private sendText tx tag target text extra =
     let n = strByteLen text
-    let h = if n > 4096<bytes> then 0 else bufAllocPrivate n
+    let h = if int n < 0 then 0 else bufAllocPrivate n
     if h = 0 then false
     else
-        strCopyBytes text (bufAddrPtr h) n |> ignore
+        let total = int n
+        let mutable pos = 0
+        while pos < total do
+            let chunk = min (total - pos) (bufSpan h pos)
+            let p = bufAtPtr h pos chunk
+            let mutable i = 0
+            while i < chunk do
+                kWr8 p (i * 1<bytes>) (strByteAt text (pos + i))
+                i <- i + 1
+            pos <- pos + chunk
+        bufSetLen h total
         let grant = bufFreeze h
         if grant = noFrozenBuf then
             bufRelease h
@@ -128,6 +497,8 @@ let private send tx id target value =
     | Description s -> sendText tx tag target s.Name (s.Id ||| (s.Input <<< 16) ||| (s.Output <<< 24))
     | Error code -> endpointTrySend4 tx tag target code 0 = 1
     | Handoff client -> endpointIntroduce tx ((id <<< 8) ||| introductionTag) target client.Send client.Receive
+    | Bool b -> endpointTrySend4 tx tag target (if b then 1 else 0) 0 = 1
+    | Tuple _ | List _ | Record _ -> false
     | Capability _ | Remote _ -> false
 
 let private decode rx tag lo hi =
@@ -135,6 +506,7 @@ let private decode rx tag lo hi =
     if k = emptyKind then Empty
     elif k = wordKind then Word ((int64 hi <<< 32) ||| (int64 lo &&& 0xFFFFFFFFL))
     elif k = errorKind then Error lo
+    elif k = boolKind then Bool (lo <> 0)
     elif k = moduleKind then
         match boxReceive rx lo with Some image -> Image image | None -> Error badType
     elif k = trustedCodeKind then
@@ -144,9 +516,16 @@ let private decode rx tag lo hi =
         if b = noFrozenBuf then Error badType
         elif k = bytesKind then Bytes b
         else
-            let text = bufFrozenText b
+            let blen = bufFrozenLength b
+            let textOpt =
+                if blen <= 0 then Some ""
+                elif blen <= 4096 then bufFrozenText b
+                else
+                    match bufFrozenBytes b blen with
+                    | Some raw -> Some (rvalUtf8String raw 0 raw.Length)
+                    | None -> None
             bufFrozenRelease b
-            match text with
+            match textOpt with
             | None -> Error badType
             | Some s when k = textKind -> Text s
             | Some s -> Description { Name = s; Id = hi &&& 65535; Input = (hi >>> 16) &&& 255; Output = hi >>> 24 }
@@ -273,13 +652,14 @@ let byName target name arg =
     | Some s -> invoke target s.Id arg
     | None -> Error unknown
 
-// Export slots are connection-local strong roots. Reuse storage, never IDs:
-// an escaped proxy cannot address a later occupant. Disconnect drops all.
+// Export slots are connection-local strong roots. Dynamically grown with no
+// 64-slot cap. Reuse storage, never IDs: an escaped proxy cannot address a
+// later occupant. Disconnect drops all.
 let serve channel bootstrap =
-    let exports = Array.create 64 Empty
-    let tickets = Array.create 64 -1
-    exports.[0] <- bootstrap
-    tickets.[0] <- 0
+    let exports = ResizeArray<Value>(64)
+    let tickets = ResizeArray<int>(64)
+    exports.Add bootstrap
+    tickets.Add 0
     let mutable next = 1
     let mutable running = true
     let mutable answers = [||]
@@ -295,7 +675,7 @@ let serve channel bootstrap =
             let arg = if introduced then accept channel.Receive lo hi else decode channel.Receive tag lo hi
             let mutable slot = 0
             if target >= 0 then
-                while slot < tickets.Length && tickets.[slot] <> target do slot <- slot + 1
+                while slot < tickets.Count && tickets.[slot] <> target do slot <- slot + 1
             let result =
                 if op = finish || op = abandon then
                     if target >= 0 || target < -count then Error unknown
@@ -314,7 +694,7 @@ let serve channel bootstrap =
                 elif piped then
                     if id < 2 || (kind arg <> textKind && kind arg <> wordKind) then Error badType
                     elif count >= maxPending then Error exhausted
-                    elif count = 0 && target >= 0 && slot < tickets.Length then invoke exports.[slot] id arg
+                    elif count = 0 && target >= 0 && slot < tickets.Count then invoke exports.[slot] id arg
                     elif target < 0 && target >= -count then
                         match answers.[-target - 1] with
                         | Capability _ as cap -> invoke cap id arg
@@ -322,12 +702,12 @@ let serve channel bootstrap =
                         | _ -> Error badType
                     else Error unknown
                 elif count <> 0 || op <> id then Error badType
-                elif target < 0 || slot = tickets.Length then Error unknown
+                elif target < 0 || slot = tickets.Count then Error unknown
                 elif id = 1 && target > 0 then
                     tickets.[slot] <- -1
                     exports.[slot] <- Empty
                     Empty
-                elif kind arg > bytesKind && not (introduced && kind arg = objectKind) then Error badType
+                elif kind arg > bytesKind && kind arg < boolKind && not (introduced && kind arg = objectKind) then Error badType
                 else invoke exports.[slot] id arg
             // Release inputs before acknowledging completion. A buffer
             // result must carry an independently owned reference.
@@ -358,12 +738,16 @@ let serve channel bootstrap =
                     running <- send channel.Send 0 0 (Error closed)
             | Capability _ | Remote _ ->
                 let mutable free = 1
-                while free < tickets.Length && tickets.[free] >= 0 do free <- free + 1
-                if free = tickets.Length || next = 2147483647 then
+                while free < tickets.Count && tickets.[free] >= 0 do free <- free + 1
+                if next = 2147483647 then
                     running <- send channel.Send 0 0 (Error exhausted)
                 else
-                    exports.[free] <- result
-                    tickets.[free] <- next
+                    if free = tickets.Count then
+                        exports.Add result
+                        tickets.Add next
+                    else
+                        exports.[free] <- result
+                        tickets.[free] <- next
                     running <- endpointTrySend4 channel.Send objectKind 0 next 0 = 1
                     next <- next + 1
             | _ ->
@@ -439,3 +823,264 @@ let spawn name cpu heap stack wire abort ([<HeapEntry>] entry: Channel * 'R -> u
 let stop worker =
     close worker.Client
     worker.Id
+
+// ============================================================================
+// Rich CapRpc over ChanTransport (serveChan / remoteChan)
+// ============================================================================
+
+let private freezeBytesExact (data: byte[]) : FrozenBuf =
+    let len = data.Length
+    let h = bufAllocPrivate (len * 1<bytes>)
+    if h = 0 then noFrozenBuf
+    else
+        let mutable off = 0
+        while off < len do
+            let n = min (len - off) (bufSpan h off)
+            let p = bufAtPtr h off n
+            let mutable i = 0
+            while i < n do
+                kWr8 p (i * 1<bytes>) (int data.[off + i])
+                i <- i + 1
+            off <- off + n
+        bufSetLen h len
+        let fb = bufFreeze h
+        if fb = noFrozenBuf then bufRelease h
+        fb
+
+let rec valueToRVal (v: Value) (exportCap: Value -> int64) : RVal =
+    match v with
+    | Empty -> REmpty
+    | Word w -> RWord w
+    | Text s -> RText s
+    | Bytes fb ->
+        let len = bufFrozenLength fb
+        let raw =
+            if len <= 0 then [||]
+            else
+                match bufFrozenBytes fb len with
+                | Some b -> b
+                | None -> [||]
+        RBytes raw
+    | Capability _ | Remote _ -> RObject (exportCap v)
+    | Handoff _ -> RError badType
+    | Image _ -> RError badType
+    | TrustedCode _ -> RError badType
+    | Description s -> RDescription s
+    | Error code -> RError code
+    | Bool b -> RBool b
+    | Tuple items ->
+        let out = Array.zeroCreate<RVal> items.Length
+        for i = 0 to items.Length - 1 do
+            out.[i] <- valueToRVal items.[i] exportCap
+        RTuple out
+    | List items ->
+        let out = Array.zeroCreate<RVal> items.Length
+        for i = 0 to items.Length - 1 do
+            out.[i] <- valueToRVal items.[i] exportCap
+        RList out
+    | Record fields ->
+        let out = Array.zeroCreate<string * RVal> fields.Length
+        for i = 0 to fields.Length - 1 do
+            let (k, fv) = fields.[i]
+            out.[i] <- (k, valueToRVal fv exportCap)
+        RRecord out
+
+let rec rvalToValue (rv: RVal) (importCap: int64 -> Value) : Value =
+    match rv with
+    | REmpty -> Empty
+    | RWord w -> Word w
+    | RText s -> Text s
+    | RBytes data ->
+        let fb = freezeBytesExact data
+        if fb = noFrozenBuf then Error exhausted else Bytes fb
+    | RObject h -> importCap h
+    | RDescription s -> Description s
+    | RError code -> Error code
+    | RBool b -> Bool b
+    | RTuple items ->
+        let out = Array.zeroCreate<Value> items.Length
+        for i = 0 to items.Length - 1 do
+            out.[i] <- rvalToValue items.[i] importCap
+        Tuple out
+    | RList items ->
+        let out = Array.zeroCreate<Value> items.Length
+        for i = 0 to items.Length - 1 do
+            out.[i] <- rvalToValue items.[i] importCap
+        List out
+    | RRecord fields ->
+        let out = Array.zeroCreate<string * Value> fields.Length
+        for i = 0 to fields.Length - 1 do
+            let (k, fv) = fields.[i]
+            out.[i] <- (k, rvalToValue fv importCap)
+        Record out
+
+let rec private releaseValueBuffers (v: Value) : unit =
+    match v with
+    | Bytes fb -> bufFrozenRelease fb
+    | Image img -> boxRelease img
+    | TrustedCode rbo -> rboRelease rbo
+    | Tuple items | List items ->
+        for i = 0 to items.Length - 1 do releaseValueBuffers items.[i]
+    | Record fields ->
+        for i = 0 to fields.Length - 1 do releaseValueBuffers (snd fields.[i])
+    | _ -> ()
+
+let private packChanCall (reqId: uint32) (target: int64) (methodId: int) (flags: uint32) (argBytes: byte[]) : byte[] =
+    let out = Array.zeroCreate<byte> (20 + argBytes.Length)
+    let wr32 off (v: uint32) =
+        out.[off]     <- byte (v &&& 0xFFu)
+        out.[off + 1] <- byte ((v >>> 8) &&& 0xFFu)
+        out.[off + 2] <- byte ((v >>> 16) &&& 0xFFu)
+        out.[off + 3] <- byte ((v >>> 24) &&& 0xFFu)
+    let wr64 off (v: int64) =
+        let u = uint64 v
+        for i = 0 to 7 do out.[off + i] <- byte ((u >>> (i * 8)) &&& 0xFFUL)
+    wr32 0 reqId
+    wr64 4 target
+    wr32 12 (uint32 methodId)
+    wr32 16 flags
+    if argBytes.Length > 0 then Array.blit argBytes 0 out 20 argBytes.Length
+    out
+
+let private packChanReply (reqId: uint32) (flags: uint32) (resBytes: byte[]) : byte[] =
+    let out = Array.zeroCreate<byte> (8 + resBytes.Length)
+    out.[0] <- byte (reqId &&& 0xFFu)
+    out.[1] <- byte ((reqId >>> 8) &&& 0xFFu)
+    out.[2] <- byte ((reqId >>> 16) &&& 0xFFu)
+    out.[3] <- byte ((reqId >>> 24) &&& 0xFFu)
+    out.[4] <- byte (flags &&& 0xFFu)
+    out.[5] <- byte ((flags >>> 8) &&& 0xFFu)
+    out.[6] <- byte ((flags >>> 16) &&& 0xFFu)
+    out.[7] <- byte ((flags >>> 24) &&& 0xFFu)
+    if resBytes.Length > 0 then Array.blit resBytes 0 out 8 resBytes.Length
+    out
+
+/// Serve a CapRpc bootstrap capability over a unified ChanTransport (RVal1 framing,
+/// dynamic export table, unlimited Text/Bytes, optional sidecar cap attachments).
+let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
+    let exports = ResizeArray<Value>(64)
+    let tickets = ResizeArray<int64>(64)
+    exports.Add bootstrap
+    tickets.Add 0L
+    let mutable nextTicket = 1L
+    let exportCap (v: Value) : int64 =
+        let mutable free = 1
+        while free < tickets.Count && tickets.[free] >= 0L do free <- free + 1
+        let t = nextTicket
+        nextTicket <- nextTicket + 1L
+        if free = tickets.Count then
+            exports.Add v
+            tickets.Add t
+        else
+            exports.[free] <- v
+            tickets.[free] <- t
+        t
+    let findSlot (target: int64) : int =
+        let mutable i = 0
+        while i < tickets.Count && tickets.[i] <> target do i <- i + 1
+        if i < tickets.Count then i else -1
+    let mutable running = true
+    while running do
+        match transport.RecvFrame () with
+        | None -> running <- false
+        | Some (tag, _) when tag = chanMsgClose -> running <- false
+        | Some (tag, frame) when tag = chanMsgCall && frame.Length >= 20 ->
+            let reqId = rvalRdU32LE frame 0
+            let target = rvalRdI64LE frame 4
+            let methodId = int (rvalRdU32LE frame 12)
+            let flags = rvalRdU32LE frame 16
+            let hasCap = (flags &&& uint32 chanFlagHasCap) <> 0u
+            let argSlice = Array.zeroCreate<byte> (frame.Length - 20)
+            if argSlice.Length > 0 then Array.blit frame 20 argSlice 0 argSlice.Length
+            let slot = findSlot target
+            let result =
+                if slot < 0 then Error unknown
+                elif methodId = 1 && target > 0L then
+                    tickets.[slot] <- -1L
+                    exports.[slot] <- Empty
+                    Empty
+                elif hasCap then
+                    match transport.RecvCap 0 with
+                    | Some capVal -> invoke exports.[slot] methodId capVal
+                    | None -> Error badType
+                else
+                    match decodeRVal1 argSlice with
+                    | Error _ -> Error badType
+                    | Ok rv ->
+                        let argVal = rvalToValue rv (fun h ->
+                            let s = findSlot h
+                            if s >= 0 then exports.[s] else Error unknown)
+                        let res = invoke exports.[slot] methodId argVal
+                        releaseValueBuffers argVal
+                        res
+            let mutable outFlags = 0u
+            let rv =
+                match result with
+                | Image _ | TrustedCode _ | Handoff _ ->
+                    if transport.SendCap 0 result then
+                        outFlags <- uint32 chanFlagHasCap
+                        REmpty
+                    else
+                        RError closed
+                | _ ->
+                    valueToRVal result exportCap
+            let encoded =
+                match encodeRVal1 rv with
+                | Ok bytes -> bytes
+                | Error _ ->
+                    match encodeRVal1 (RError exhausted) with
+                    | Ok b -> b
+                    | Error _ -> [||]
+            let replyFrame = packChanReply reqId outFlags encoded
+            running <- transport.SendFrame chanMsgReply replyFrame
+            releaseValueBuffers result
+        | Some _ -> ()
+    transport.Close ()
+
+/// Return a rich CapRpc Capability proxy backed by a unified ChanTransport (RVal1 framing).
+let remoteChan (transport: ChanTransport) : Value =
+    let mutable nextReqId = 1u
+    let rec makeProxy (target: int64) : Value =
+        Capability (fun methodId arg ->
+            let reqId = nextReqId
+            nextReqId <- nextReqId + 1u
+            if nextReqId = 0u then nextReqId <- 1u
+            if methodId = 1 && target = 0L then
+                transport.SendFrame chanMsgClose [||] |> ignore
+                transport.Close ()
+                Empty
+            else
+                let mutable flags = 0u
+                let argBytes =
+                    match arg with
+                    | Capability _ | Remote _ | Image _ | TrustedCode _ | Handoff _ ->
+                        if transport.SendCap 0 arg then
+                            flags <- uint32 chanFlagHasCap
+                            match encodeRVal1 REmpty with Ok b -> b | Error _ -> [||]
+                        else
+                            [||]
+                    | _ ->
+                        let rv = valueToRVal arg (fun _ -> -1L)
+                        match encodeRVal1 rv with Ok b -> b | Error _ -> [||]
+                if argBytes.Length = 0 && flags = 0u then Error badType
+                else
+                    let frame = packChanCall reqId target methodId flags argBytes
+                    if not (transport.SendFrame chanMsgCall frame) then Error closed
+                    else
+                        match transport.RecvFrame () with
+                        | None -> Error closed
+                        | Some (tag, reply) when tag = chanMsgReply && reply.Length >= 8 ->
+                            let rFlags = rvalRdU32LE reply 4
+                            if (rFlags &&& uint32 chanFlagHasCap) <> 0u then
+                                match transport.RecvCap 0 with
+                                | Some capVal -> capVal
+                                | None -> Error badType
+                            else
+                                let body = Array.zeroCreate<byte> (reply.Length - 8)
+                                if body.Length > 0 then Array.blit reply 8 body 0 body.Length
+                                match decodeRVal1 body with
+                                | Error _ -> Error badType
+                                | Ok rv -> rvalToValue rv makeProxy
+                        | Some _ -> Error closed)
+    makeProxy 0L
+#endif

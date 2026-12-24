@@ -26,8 +26,9 @@
 #define RBT_MSG_CAPRPC_RESP   21U
 
 #define RBT_INPUT_QUEUE_CAP   128U
-#define RBT_CAPRPC_MAX_BODY   3900U
-#define RBT_CAPRPC_BUF_CAP    4096U
+#define RBT_CAPRPC_MAX_BODY   (16U * 1024U * 1024U)
+#define RBT_CAPRPC_RESP_CAP   (1024U * 1024U)
+#define RMP_FLAG_MORE         1U
 
 /* RMP1 static header offsets (little-endian, matches MemPipe.fs). */
 #define RMP_MAGIC             0x31504D52U /* "RMP1" */
@@ -93,14 +94,19 @@ typedef struct rbt_surface_state {
     uint32_t input_head;
     uint32_t input_tail;
     int resp_ready;
+    int resp_assembling;
+    uint32_t resp_hdr_got;
+    uint8_t resp_hdr[20];
+    uint32_t resp_write_off;
     uint32_t resp_req_id;
     uint32_t resp_kind;
     int64_t resp_word;
     uint32_t resp_len;
-    uint8_t resp_buf[RBT_CAPRPC_BUF_CAP];
+    int resp_truncated;
 } rbt_surface_state_t;
 
 static rbt_surface_state_t g_state;
+static uint8_t g_rpc_resp_buf[RBT_CAPRPC_RESP_CAP];
 static volatile int g_tx_lock;
 static volatile int g_rx_lock;
 static volatile int g_rpc_call_lock;
@@ -217,13 +223,52 @@ static inline int64_t rd_i64_le(const uint8_t *src) {
     return (int64_t)uv;
 }
 
-static int send_message_b_to_a(uint32_t kind, const void *payload, uint32_t len) {
+static uint32_t copy_from_two(
+    uint8_t *dst,
+    uint32_t dst_cap,
+    const uint8_t *hdr,
+    uint32_t hdr_len,
+    uint32_t *hdr_off,
+    const uint8_t *body,
+    uint32_t body_len,
+    uint32_t *body_off)
+{
+    uint32_t written = 0U;
+    while (written < dst_cap && *hdr_off < hdr_len) {
+        uint32_t rem_h = hdr_len - *hdr_off;
+        uint32_t take = rem_h < (dst_cap - written) ? rem_h : (dst_cap - written);
+        for (uint32_t i = 0; i < take; i++)
+            dst[written + i] = hdr[*hdr_off + i];
+        *hdr_off += take;
+        written += take;
+    }
+    while (written < dst_cap && *body_off < body_len) {
+        uint32_t rem_b = body_len - *body_off;
+        uint32_t take = rem_b < (dst_cap - written) ? rem_b : (dst_cap - written);
+        for (uint32_t i = 0; i < take; i++)
+            dst[written + i] = body[*body_off + i];
+        *body_off += take;
+        written += take;
+    }
+    return written;
+}
+
+/* Send (hdr[0..hdr_len] || body[0..body_len]) over RMP1 B->A ring using
+ * multi-chunk chains and RMP_FLAG_MORE continuation segments so messages
+ * of any size (far exceeding 3900 B) transfer cleanly. */
+static int send_message_b_to_a_vec(
+    uint32_t kind,
+    const uint8_t *hdr,
+    uint32_t hdr_len,
+    const uint8_t *body,
+    uint32_t body_len)
+{
     spin_lock(&g_tx_lock);
     if (!g_state.initialized || !g_state.pipe_base) {
         spin_unlock(&g_tx_lock);
         return -1;
     }
-    if (len > g_state.chunk_size) {
+    if (g_state.chunk_size == 0U || g_state.ring_cap == 0U) {
         spin_unlock(&g_tx_lock);
         return -2;
     }
@@ -234,44 +279,117 @@ static int send_message_b_to_a(uint32_t kind, const void *payload, uint32_t len)
         return -3;
     }
 
-    uint32_t head = rd_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_WRITE_HEAD);
-    uint32_t tail = rd_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_READ_TAIL);
-    if ((uint32_t)(head - tail) >= g_state.ring_cap) {
-        spin_unlock(&g_tx_lock);
-        return -4;
-    }
+    uint32_t hdr_off = 0U;
+    uint32_t body_off = 0U;
+    uint32_t total_len = hdr_len + body_len;
 
-    int32_t head_chunk = -1;
-    if (len > 0) {
-        uint32_t cidx = 0;
-        if (pop_free_chunk_b(&cidx) != 0) {
-            spin_unlock(&g_tx_lock);
-            return -5;
+    if (total_len == 0U) {
+        int waits = 0;
+        while (1) {
+            if (rd_i32(p, RMP_OFF_CLOSED) != 0) {
+                spin_unlock(&g_tx_lock);
+                return -3;
+            }
+            uint32_t head = rd_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_WRITE_HEAD);
+            uint32_t tail = rd_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_READ_TAIL);
+            if ((uint32_t)(head - tail) < g_state.ring_cap) {
+                rbt_mem_barrier();
+                uint32_t mask = g_state.ring_cap - 1U;
+                uint32_t slot = RMP_OFF_RING_B_TO_A + RMP_RING_SLOTS + (head & mask) * RMP_SLOT_SIZE;
+                wr_i32(p, slot + 0, -1);
+                wr_i32(p, slot + 4, 0);
+                wr_u32(p, slot + 8, kind);
+                wr_u32(p, slot + 12, 0U);
+                rbt_mem_barrier();
+                wr_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_WRITE_HEAD, head + 1U);
+                spin_unlock(&g_tx_lock);
+                return 0;
+            }
+            if (++waits > 45000) {
+                spin_unlock(&g_tx_lock);
+                return -4;
+            }
+            rbt_syscall3(RBT_SYS_FUTEX_WAIT, (int64_t)(uintptr_t)&g_rpc_wait_word, 0, 1000000LL);
         }
-        uint32_t data_pos = g_state.data_off + cidx * g_state.chunk_size;
-        const uint8_t *src = (const uint8_t *)payload;
-        for (uint32_t i = 0; i < len; i++)
-            p[data_pos + i] = src[i];
-
-        uint32_t d_off = g_state.desc_table_off + cidx * RMP_DESC_SIZE;
-        wr_i32(p, d_off + 0, -1);
-        wr_i32(p, d_off + 4, 0);
-        wr_i32(p, d_off + 8, (int32_t)len);
-        wr_u32(p, d_off + 12, 0U);
-        head_chunk = (int32_t)cidx;
     }
 
-    rbt_mem_barrier();
-    uint32_t mask = g_state.ring_cap - 1U;
-    uint32_t slot = RMP_OFF_RING_B_TO_A + RMP_RING_SLOTS + (head & mask) * RMP_SLOT_SIZE;
-    wr_i32(p, slot + 0, head_chunk);
-    wr_i32(p, slot + 4, (int32_t)len);
-    wr_u32(p, slot + 8, kind);
-    wr_u32(p, slot + 12, 0U);
-    rbt_mem_barrier();
-    wr_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_WRITE_HEAD, head + 1U);
+    int waits = 0;
+    while (hdr_off < hdr_len || body_off < body_len) {
+        if (rd_i32(p, RMP_OFF_CLOSED) != 0) {
+            spin_unlock(&g_tx_lock);
+            return -3;
+        }
+
+        uint32_t head = rd_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_WRITE_HEAD);
+        uint32_t tail = rd_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_READ_TAIL);
+        if ((uint32_t)(head - tail) >= g_state.ring_cap) {
+            if (++waits > 45000) {
+                spin_unlock(&g_tx_lock);
+                return -4;
+            }
+            rbt_syscall3(RBT_SYS_FUTEX_WAIT, (int64_t)(uintptr_t)&g_rpc_wait_word, 0, 1000000LL);
+            continue;
+        }
+
+        int32_t seg_head = -1;
+        int32_t seg_tail = -1;
+        uint32_t seg_bytes = 0U;
+
+        while (hdr_off < hdr_len || body_off < body_len) {
+            uint32_t cidx = 0U;
+            if (pop_free_chunk_b(&cidx) != 0) {
+                break;
+            }
+            uint32_t data_pos = g_state.data_off + cidx * g_state.chunk_size;
+            uint32_t chunk_len = copy_from_two(
+                p + data_pos, g_state.chunk_size,
+                hdr, hdr_len, &hdr_off,
+                body, body_len, &body_off);
+
+            uint32_t d_off = g_state.desc_table_off + cidx * RMP_DESC_SIZE;
+            wr_i32(p, d_off + 0, -1);
+            wr_i32(p, d_off + 4, 0);
+            wr_i32(p, d_off + 8, (int32_t)chunk_len);
+            wr_u32(p, d_off + 12, 0U);
+
+            if (seg_tail >= 0) {
+                uint32_t prev_off = g_state.desc_table_off + (uint32_t)seg_tail * RMP_DESC_SIZE;
+                wr_i32(p, prev_off + 0, (int32_t)cidx);
+            } else {
+                seg_head = (int32_t)cidx;
+            }
+            seg_tail = (int32_t)cidx;
+            seg_bytes += chunk_len;
+        }
+
+        if (seg_head < 0) {
+            if (++waits > 45000) {
+                spin_unlock(&g_tx_lock);
+                return -5;
+            }
+            rbt_syscall3(RBT_SYS_FUTEX_WAIT, (int64_t)(uintptr_t)&g_rpc_wait_word, 0, 1000000LL);
+            continue;
+        }
+
+        uint32_t more = (hdr_off < hdr_len || body_off < body_len) ? RMP_FLAG_MORE : 0U;
+        rbt_mem_barrier();
+        uint32_t mask = g_state.ring_cap - 1U;
+        uint32_t slot = RMP_OFF_RING_B_TO_A + RMP_RING_SLOTS + (head & mask) * RMP_SLOT_SIZE;
+        wr_i32(p, slot + 0, seg_head);
+        wr_i32(p, slot + 4, (int32_t)seg_bytes);
+        wr_u32(p, slot + 8, kind);
+        wr_u32(p, slot + 12, more);
+        rbt_mem_barrier();
+        wr_u32(p, RMP_OFF_RING_B_TO_A + RMP_RING_WRITE_HEAD, head + 1U);
+        waits = 0;
+    }
+
     spin_unlock(&g_tx_lock);
     return 0;
+}
+
+static int send_message_b_to_a(uint32_t kind, const void *payload, uint32_t len) {
+    return send_message_b_to_a_vec(kind, NULL, 0U, (const uint8_t *)payload, len);
 }
 
 /* Copy up to dst_cap bytes from a chunk chain starting at head_chunk. */
@@ -320,6 +438,7 @@ static int drain_a_to_b_locked(void) {
         int32_t head_chunk = rd_i32(p, slot + 0);
         int32_t total_len = rd_i32(p, slot + 4);
         uint32_t kind = rd_u32(p, slot + 8);
+        uint32_t flags = rd_u32(p, slot + 12);
         rbt_mem_barrier();
         wr_u32(p, RMP_OFF_RING_A_TO_B + RMP_RING_READ_TAIL, tail + 1U);
 
@@ -334,26 +453,62 @@ static int drain_a_to_b_locked(void) {
                     g_state.input_head = next_h;
                 }
             }
-        } else if (kind == RBT_MSG_CAPRPC_RESP && head_chunk >= 0 && total_len >= 20) {
-            uint8_t rbuf[RBT_CAPRPC_BUF_CAP];
-            uint32_t copied = copy_chunk_chain(p, head_chunk, total_len, rbuf, RBT_CAPRPC_BUF_CAP);
-            if (copied >= 20U) {
-                uint32_t req_id = rd_u32_le(rbuf + 0);
-                uint32_t rkind = rd_u32_le(rbuf + 4);
-                int64_t rword = rd_i64_le(rbuf + 8);
-                uint32_t plen = rd_u32_le(rbuf + 16);
-                if (plen > copied - 20U)
-                    plen = copied - 20U;
-                if (plen > RBT_CAPRPC_MAX_BODY)
-                    plen = RBT_CAPRPC_MAX_BODY;
-                g_state.resp_req_id = req_id;
-                g_state.resp_kind = rkind;
-                g_state.resp_word = rword;
-                g_state.resp_len = plen;
-                for (uint32_t i = 0; i < plen; i++) {
-                    g_state.resp_buf[i] = rbuf[20U + i];
+        } else if (kind == RBT_MSG_CAPRPC_RESP) {
+            if (!g_state.resp_assembling) {
+                g_state.resp_assembling = 1;
+                g_state.resp_hdr_got = 0U;
+                g_state.resp_write_off = 0U;
+                g_state.resp_truncated = 0;
+            }
+            int32_t cur_c = head_chunk;
+            int32_t seg_rem = total_len;
+            while (cur_c >= 0 && (uint32_t)cur_c < g_state.chunk_count && seg_rem > 0) {
+                uint32_t d_off = g_state.desc_table_off + (uint32_t)cur_c * RMP_DESC_SIZE;
+                int32_t next = rd_i32(p, d_off + 0);
+                int32_t off = rd_i32(p, d_off + 4);
+                int32_t len = rd_i32(p, d_off + 8);
+                if (off >= 0 && len > 0) {
+                    uint32_t take = (uint32_t)len;
+                    if (take > (uint32_t)seg_rem)
+                        take = (uint32_t)seg_rem;
+                    uint32_t data_pos = g_state.data_off + (uint32_t)cur_c * g_state.chunk_size + (uint32_t)off;
+                    uint32_t idx = 0U;
+                    while (idx < take && g_state.resp_hdr_got < 20U) {
+                        g_state.resp_hdr[g_state.resp_hdr_got++] = p[data_pos + idx];
+                        idx++;
+                    }
+                    uint32_t body_take = take - idx;
+                    if (body_take > 0U) {
+                        uint32_t avail_buf = (g_state.resp_write_off < RBT_CAPRPC_RESP_CAP)
+                                                 ? (RBT_CAPRPC_RESP_CAP - g_state.resp_write_off)
+                                                 : 0U;
+                        uint32_t copy_n = body_take < avail_buf ? body_take : avail_buf;
+                        for (uint32_t i = 0; i < copy_n; i++) {
+                            g_rpc_resp_buf[g_state.resp_write_off + i] = p[data_pos + idx + i];
+                        }
+                        if (copy_n < body_take)
+                            g_state.resp_truncated = 1;
+                        g_state.resp_write_off += copy_n;
+                    }
+                    seg_rem -= (int32_t)take;
                 }
-                g_state.resp_ready = 1;
+                cur_c = next;
+            }
+            if ((flags & RMP_FLAG_MORE) == 0U) {
+                g_state.resp_assembling = 0;
+                if (g_state.resp_hdr_got >= 20U) {
+                    uint32_t req_id = rd_u32_le(g_state.resp_hdr + 0);
+                    uint32_t rkind = rd_u32_le(g_state.resp_hdr + 4);
+                    int64_t rword = rd_i64_le(g_state.resp_hdr + 8);
+                    uint32_t plen = rd_u32_le(g_state.resp_hdr + 16);
+                    if (plen > g_state.resp_write_off && !g_state.resp_truncated)
+                        plen = g_state.resp_write_off;
+                    g_state.resp_req_id = req_id;
+                    g_state.resp_kind = rkind;
+                    g_state.resp_word = rword;
+                    g_state.resp_len = plen;
+                    g_state.resp_ready = 1;
+                }
             }
         }
 
@@ -401,6 +556,10 @@ int rbt_surface_init(uint64_t surface_cap, uint64_t pipe_cap, rbt_pal_surface_in
     g_state.input_head = 0U;
     g_state.input_tail = 0U;
     g_state.resp_ready = 0;
+    g_state.resp_assembling = 0;
+    g_state.resp_hdr_got = 0U;
+    g_state.resp_write_off = 0U;
+    g_state.resp_truncated = 0;
     g_state.initialized = 1;
     return 0;
 }
@@ -468,19 +627,20 @@ int rbt_caprpc_call(
 
     spin_lock(&g_rx_lock);
     g_state.resp_ready = 0;
+    g_state.resp_assembling = 0;
+    g_state.resp_hdr_got = 0U;
+    g_state.resp_write_off = 0U;
+    g_state.resp_truncated = 0;
     spin_unlock(&g_rx_lock);
 
-    uint8_t req_pkt[24U + RBT_CAPRPC_MAX_BODY];
-    wr_u32_le(req_pkt + 0, req_id);
-    wr_u32_le(req_pkt + 4, handle);
-    wr_u32_le(req_pkt + 8, (uint32_t)method_id);
-    wr_u32_le(req_pkt + 12, arg_kind);
-    wr_i64_le(req_pkt + 16, arg_word);
-    for (uint32_t i = 0; i < arg_len; i++) {
-        req_pkt[24U + i] = arg_buf[i];
-    }
+    uint8_t req_hdr[24];
+    wr_u32_le(req_hdr + 0, req_id);
+    wr_u32_le(req_hdr + 4, handle);
+    wr_u32_le(req_hdr + 8, (uint32_t)method_id);
+    wr_u32_le(req_hdr + 12, arg_kind);
+    wr_i64_le(req_hdr + 16, arg_word);
 
-    int send_rc = send_message_b_to_a(RBT_MSG_CAPRPC_REQ, req_pkt, 24U + arg_len);
+    int send_rc = send_message_b_to_a_vec(RBT_MSG_CAPRPC_REQ, req_hdr, 24U, arg_buf, arg_len);
     if (send_rc != 0) {
         spin_unlock(&g_rpc_call_lock);
         return send_rc;
@@ -491,12 +651,13 @@ int rbt_caprpc_call(
         int drain_rc = drain_a_to_b_locked();
         if (g_state.resp_ready && g_state.resp_req_id == req_id) {
             uint32_t plen = g_state.resp_len;
-            uint32_t copy_n = (out_buf && out_cap > 0U) ? (plen < out_cap ? plen : out_cap) : 0U;
+            uint32_t avail = plen < g_state.resp_write_off ? plen : g_state.resp_write_off;
+            uint32_t copy_n = (out_buf && out_cap > 0U) ? (avail < out_cap ? avail : out_cap) : 0U;
             *out_res_kind = g_state.resp_kind;
             *out_res_word = g_state.resp_word;
             *out_len = plen;
             for (uint32_t i = 0; i < copy_n; i++) {
-                out_buf[i] = g_state.resp_buf[i];
+                out_buf[i] = g_rpc_resp_buf[i];
             }
             g_state.resp_ready = 0;
             spin_unlock(&g_rx_lock);
@@ -513,6 +674,27 @@ int rbt_caprpc_call(
 
     spin_unlock(&g_rpc_call_lock);
     return -110;
+}
+
+/* Read bytes from the last completed CapRpc response buffer starting at offset.
+ * Allows callers with smaller initial buffers to fetch full multi-segment payloads. */
+int rbt_caprpc_read_resp(uint32_t offset, uint8_t *out_buf, uint32_t out_cap) {
+    if (!out_buf && out_cap > 0U)
+        return -22;
+    spin_lock(&g_rx_lock);
+    uint32_t avail = g_state.resp_write_off;
+    if (offset >= avail) {
+        spin_unlock(&g_rx_lock);
+        return 0;
+    }
+    uint32_t copy_n = avail - offset;
+    if (copy_n > out_cap)
+        copy_n = out_cap;
+    for (uint32_t i = 0; i < copy_n; i++) {
+        out_buf[i] = g_rpc_resp_buf[offset + i];
+    }
+    spin_unlock(&g_rx_lock);
+    return (int)copy_n;
 }
 
 void rbt_surface_shutdown(void) {

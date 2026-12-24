@@ -544,17 +544,17 @@ let private providerRun (st: ProviderState) =
                 let decodeUtf8Slice (buf: byte[]) (offset: int) (len: int) : string =
                     if len <= 0 || offset < 0 || offset + len > buf.Length then ""
                     else
-                        let tmp = pageAllocK ()
+                        let pages = (len + 4095) / 4096
+                        let tmp = pageAllocContiguousK pages
                         if kIsNull tmp then ""
                         else
-                            let n = min len 4095
-                            for i = 0 to n - 1 do
+                            for i = 0 to len - 1 do
                                 kWr8 tmp (i * 1<bytes>) (int buf.[offset + i])
-                            let s = strFromBytes tmp (n * 1<bytes>)
-                            pageFreeK tmp
+                            let s = strFromBytes tmp (len * 1<bytes>)
+                            pageFreeContiguousK tmp (pages * 1<pages>)
                             s
-                let encodeStrUtf8 (s: string) (maxBytes: int) : byte[] =
-                    let n = min (int (strByteLen s)) maxBytes
+                let encodeStrUtf8 (s: string) : byte[] =
+                    let n = int (strByteLen s)
                     if n <= 0 then [||]
                     else
                         let out = Array.zeroCreate<byte> n
@@ -581,7 +581,7 @@ let private providerRun (st: ProviderState) =
                         uv <- uv ||| (uint64 buf.[off + i] <<< (i * 8))
                     int64 uv
                 let packRpcReply (reqId: uint32) (resKind: uint32) (resWord: int64) (payload: byte[]) : byte[] =
-                    let plen = min payload.Length 3900
+                    let plen = payload.Length
                     let out = Array.zeroCreate<byte> (20 + plen)
                     wrU32LE out 0 reqId
                     wrU32LE out 4 resKind
@@ -707,14 +707,32 @@ let private providerRun (st: ProviderState) =
                                                         let h = bufAllocPrivate (extraLen * 1<bytes>)
                                                         if h = 0 then None
                                                         else
-                                                            for i = 0 to extraLen - 1 do
-                                                                bufWr8 h i (int payload.[24 + i])
+                                                            let mutable pos = 0
+                                                            while pos < extraLen do
+                                                                let chunk = min (extraLen - pos) (bufSpan h pos)
+                                                                let p = bufAtPtr h pos chunk
+                                                                for i = 0 to chunk - 1 do
+                                                                    kWr8 p (i * 1<bytes>) (int payload.[24 + pos + i])
+                                                                pos <- pos + chunk
+                                                            bufSetLen h extraLen
                                                             let fb = bufFreeze h
                                                             if fb = noFrozenBuf then
                                                                 bufRelease h
                                                                 None
                                                             else
                                                                 Some (CapRpc.Bytes fb)
+                                                    elif argKind = uint32 CapRpc.boolKind then
+                                                        Some (CapRpc.Bool (argWord <> 0L))
+                                                    elif argKind = uint32 CapRpc.tupleKind || argKind = uint32 CapRpc.listKind || argKind = uint32 CapRpc.recordKind then
+                                                        let slice = Array.zeroCreate<byte> extraLen
+                                                        if extraLen > 0 then Array.blit payload 24 slice 0 extraLen
+                                                        match CapRpc.decodeRVal1 slice with
+                                                        | Ok rv ->
+                                                            Some (CapRpc.rvalToValue rv (fun h ->
+                                                                let idx = int h
+                                                                if idx >= 0 && idx < rpcTable.Count then rpcTable.[idx]
+                                                                else CapRpc.Error CapRpc.unknown))
+                                                        | Error _ -> None
                                                     else None
                                                 match argOpt with
                                                 | None -> packRpcReply reqId 6u (int64 CapRpc.badType) [||]
@@ -729,37 +747,52 @@ let private providerRun (st: ProviderState) =
                                                         packRpcReply reqId 4u (int64 cachedHandle) [||]
                                                     else
                                                         let res = CapRpc.invoke rpcTable.[handle] methodId arg
-                                                        match arg with
-                                                        | CapRpc.Bytes fb -> bufFrozenRelease fb
-                                                        | _ -> ()
+                                                        let rec releaseArgBufs (v: CapRpc.Value) =
+                                                            match v with
+                                                            | CapRpc.Bytes fb -> bufFrozenRelease fb
+                                                            | CapRpc.Tuple items | CapRpc.List items ->
+                                                                for i = 0 to items.Length - 1 do releaseArgBufs items.[i]
+                                                            | CapRpc.Record fields ->
+                                                                for i = 0 to fields.Length - 1 do releaseArgBufs (snd fields.[i])
+                                                            | _ -> ()
+                                                        releaseArgBufs arg
                                                         match res with
                                                         | CapRpc.Empty -> packRpcReply reqId 0u 0L [||]
                                                         | CapRpc.Word w -> packRpcReply reqId 1u w [||]
-                                                        | CapRpc.Text s -> packRpcReply reqId 2u 0L (encodeStrUtf8 s 3900)
+                                                        | CapRpc.Text s -> packRpcReply reqId 2u 0L (encodeStrUtf8 s)
                                                         | CapRpc.Bytes fb ->
-                                                            let blen = min (bufFrozenLength fb) 3900
+                                                            let blen = bufFrozenLength fb
                                                             let data =
-                                                                match bufFrozenBytes fb blen with
-                                                                | Some b -> b
-                                                                | None -> [||]
+                                                                if blen <= 0 then [||]
+                                                                else
+                                                                    match bufFrozenBytes fb blen with
+                                                                    | Some b -> b
+                                                                    | None -> [||]
                                                             bufFrozenRelease fb
                                                             packRpcReply reqId 3u 0L data
-                                                        | CapRpc.Capability _ | CapRpc.Remote _ as objVal ->
-                                                            if rpcTable.Count >= 256 then
-                                                                packRpcReply reqId 6u (int64 CapRpc.exhausted) [||]
-                                                            else
+                                                        | CapRpc.Bool b -> packRpcReply reqId (uint32 CapRpc.boolKind) (if b then 1L else 0L) [||]
+                                                        | CapRpc.Tuple _ | CapRpc.List _ | CapRpc.Record _ as rich ->
+                                                            let exportObj (v: CapRpc.Value) : int64 =
                                                                 let newH = rpcTable.Count
-                                                                rpcTable.Add objVal
-                                                                if handle = 0 && methodId = 3 then
-                                                                    match arg with
-                                                                    | CapRpc.Text n ->
-                                                                        resolvedNames.Add n
-                                                                        resolvedHandles.Add newH
-                                                                    | _ -> ()
-                                                                packRpcReply reqId 4u (int64 newH) [||]
+                                                                rpcTable.Add v
+                                                                int64 newH
+                                                            let rv = CapRpc.valueToRVal rich exportObj
+                                                            match CapRpc.encodeRVal1 rv with
+                                                            | Ok encoded -> packRpcReply reqId (uint32 (CapRpc.kind rich)) 0L encoded
+                                                            | Error _ -> packRpcReply reqId 6u (int64 CapRpc.exhausted) [||]
+                                                        | CapRpc.Capability _ | CapRpc.Remote _ as objVal ->
+                                                            let newH = rpcTable.Count
+                                                            rpcTable.Add objVal
+                                                            if handle = 0 && methodId = 3 then
+                                                                match arg with
+                                                                | CapRpc.Text n ->
+                                                                    resolvedNames.Add n
+                                                                    resolvedHandles.Add newH
+                                                                | _ -> ()
+                                                            packRpcReply reqId 4u (int64 newH) [||]
                                                         | CapRpc.Description sigInfo ->
                                                             let packed = int64 (sigInfo.Id ||| (sigInfo.Input <<< 16) ||| (sigInfo.Output <<< 24))
-                                                            packRpcReply reqId 5u packed (encodeStrUtf8 sigInfo.Name 256)
+                                                            packRpcReply reqId 5u packed (encodeStrUtf8 sigInfo.Name)
                                                         | CapRpc.Error code -> packRpcReply reqId 6u (int64 code) [||]
                                                         | _ -> packRpcReply reqId 6u (int64 CapRpc.badType) [||]
                                         Rbt.Ipc.MemPipe.writeMessageBytes sess.Endpoint 21u reply |> ignore

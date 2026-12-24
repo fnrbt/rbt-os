@@ -112,6 +112,15 @@ let private sysNetTcpPoll = 0x102FL
 [<Literal>]
 let private sysNetStatus = 0x1030L
 [<Literal>]
+let private sysChanCreate = 0x1031L
+[<Literal>]
+let private sysChanSend = 0x1032L
+[<Literal>]
+let private sysChanRecv = 0x1033L
+[<Literal>]
+let private sysChanPoll = 0x1034L
+let mutable private nextChanOwnerId = 1L
+[<Literal>]
 let private pipeCapDefault = 6L
 [<Literal>]
 let private surfaceCapDefault = 7L
@@ -1461,6 +1470,10 @@ let private runWithPkgCore
                                         let vfsFdPaths = Array.create vfsFdsLimit ""
                                         let vfsFdRights = Array.create vfsFdsLimit 0L
                                         let mutable nextVfsFd = 1L
+                                        let chanOwnerId =
+                                            let oid = nextChanOwnerId
+                                            nextChanOwnerId <- oid + 1L
+                                            oid
                                         let mutable workerRespReady = false
                                         let threads = ResizeArray<UserThread>()
                                         let threadFutexDeadlines = ResizeArray<int64>()
@@ -2643,6 +2656,81 @@ let private runWithPkgCore
                                                                 | Error e -> rc <- mapUserProcessErr e
                                                                 | Ok () -> ()
                                                             rc
+                                                elif rax = sysChanCreate then
+                                                    if rsi = 0L || rdx = 0L then errInval
+                                                    elif rdi < 0L || rdi > int64 OsChan.MaxRingBytes then errInval
+                                                    else
+                                                        let ringBytes = if rdi = 0L then OsChan.DefaultRingBytes else int rdi
+                                                        let struct (ha, hb) = OsChan.createHandlePair chanOwnerId OsChan.EndRing3 OsChan.EndRing3 ringBytes
+                                                        let ba = Array.zeroCreate<byte> 8
+                                                        putI64LE ba 0 ha
+                                                        match writeGuest sb rsi ba 0 8 with
+                                                        | Error e ->
+                                                            OsChan.closeHandle chanOwnerId ha |> ignore
+                                                            OsChan.closeHandle chanOwnerId hb |> ignore
+                                                            mapUserProcessErr e
+                                                        | Ok () ->
+                                                            let bb = Array.zeroCreate<byte> 8
+                                                            putI64LE bb 0 hb
+                                                            match writeGuest sb rdx bb 0 8 with
+                                                            | Error e ->
+                                                                OsChan.closeHandle chanOwnerId ha |> ignore
+                                                                OsChan.closeHandle chanOwnerId hb |> ignore
+                                                                mapUserProcessErr e
+                                                            | Ok () -> 0L
+                                                elif rax = sysChanSend then
+                                                    match OsChan.lookupHandle chanOwnerId rdi with
+                                                    | None -> errNoEnt
+                                                    | Some ch ->
+                                                        if r10 < 0L || r10 > int64 OsChan.DefaultMaxMessageBytes then errInval
+                                                        elif r10 > 0L && rdx = 0L then errInval
+                                                        else
+                                                            let len = int r10
+                                                            let buf = if len > 0 then Array.zeroCreate<byte> len else [||]
+                                                            let readRes =
+                                                                if len > 0 then readGuest sb rdx buf 0 len
+                                                                else Ok ()
+                                                            match readRes with
+                                                            | Error e -> mapUserProcessErr e
+                                                            | Ok () ->
+                                                                match OsChan.sendFramed ch (uint32 (rsi &&& 0xFFFFFFFFL)) buf with
+                                                                | Ok n -> int64 n
+                                                                | Error _ -> errPerm
+                                                elif rax = sysChanRecv then
+                                                    match OsChan.lookupHandle chanOwnerId rdi with
+                                                    | None -> errNoEnt
+                                                    | Some ch ->
+                                                        if r10 < 0L then errInval
+                                                        elif r10 > 0L && rdx = 0L then errInval
+                                                        else
+                                                            match OsChan.tryPeekFramedLen ch with
+                                                            | Error _ -> errPerm
+                                                            | Ok None -> errAgain
+                                                            | Ok (Some (_, msgLen)) ->
+                                                                if int64 msgLen > r10 then errNoMem
+                                                                else
+                                                                    match OsChan.tryRecvFramed ch with
+                                                                    | Error _ -> errPerm
+                                                                    | Ok None -> errAgain
+                                                                    | Ok (Some (tag, payload)) ->
+                                                                        let mutable rc = 0L
+                                                                        if rsi <> 0L then
+                                                                            let tb = Array.zeroCreate<byte> 4
+                                                                            putU32LE tb 0 (int64 tag)
+                                                                            match writeGuest sb rsi tb 0 4 with
+                                                                            | Error e -> rc <- mapUserProcessErr e
+                                                                            | Ok () -> ()
+                                                                        if rc = 0L && payload.Length > 0 then
+                                                                            match writeGuest sb rdx payload 0 payload.Length with
+                                                                            | Error e -> rc <- mapUserProcessErr e
+                                                                            | Ok () -> ()
+                                                                        if rc = 0L then int64 payload.Length else rc
+                                                elif rax = sysChanPoll then
+                                                    match OsChan.lookupHandle chanOwnerId rdi with
+                                                    | None -> errNoEnt
+                                                    | Some ch ->
+                                                        let evMask = if rsi = 0L then 0xF else int (rsi &&& 0xFL)
+                                                        int64 (OsChan.poll ch &&& evMask)
                                                 elif rax = sysNetTcpListen then
                                                     match netStateOpt with
                                                     | None -> errNoEnt

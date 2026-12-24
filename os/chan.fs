@@ -1,0 +1,987 @@
+module OsChan
+
+// ============================================================================
+// Unified bidirectional channel & signaling (os/chan.fs).
+//
+// Covers all 4 endpoint privilege combinations:
+//   - Ring0 <-> Ring0 (managed process <-> managed process)
+//   - Ring0 <-> Ring3 (managed process <-> user process)
+//   - Ring3 <-> Ring0 (user process <-> managed process)
+//   - Ring3 <-> Ring3 (user process <-> user process)
+//
+// Components:
+//   1. Signal / WaitCell with armed wake flags (spinlock-safe, no lost wakeups).
+//   2. Power-of-two ByteRing supporting streaming bytes AND CHN1 multi-frame
+//      chunked messages (lifting the 3900-byte MemPipe cap arbitrarily).
+//   3. Kernel sidecar cap-attach queue (lives strictly in ring-0 memory;
+//      never written into untrusted ring-3 shared pages).
+//   4. Channel handle table for RBT_SYS_CHAN_{CREATE,SEND,RECV,POLL} syscalls.
+//
+// Pure F# subset compatible with rbt-compiler; compiles under dotnet fsi with
+// -d:HOST_TEST for host unit verification.
+// ============================================================================
+
+#if !HOST_TEST
+open Units
+open Addr
+open Base
+open Page
+open Proc
+#endif
+
+[<Literal>]
+let FrameMagic = 0x314E4843u // "CHN1"
+
+[<Literal>]
+let FrameHeaderBytes = 16
+
+[<Literal>]
+let FlagMore = 1u
+
+[<Literal>]
+let FlagFirst = 2u
+
+[<Literal>]
+let FlagLast = 4u
+
+[<Literal>]
+let FlagHasCap = 8u
+
+[<Literal>]
+let FlagClose = 16u
+
+[<Literal>]
+let DefaultRingBytes = 65536
+
+[<Literal>]
+let MinRingBytes = 4096
+
+[<Literal>]
+let MaxRingBytes = 16777216 // 16 MiB
+
+[<Literal>]
+let DefaultFrameChunk = 4096
+
+[<Literal>]
+let DefaultMaxMessageBytes = 16777216 // 16 MiB
+
+[<Literal>]
+let DefaultCapQueueSlots = 64
+
+// Poll readiness bitmask (matches RBT_SYS_CHAN_POLL ABI).
+[<Literal>]
+let PollReadable = 1
+
+[<Literal>]
+let PollWritable = 2
+
+[<Literal>]
+let PollClosed = 4
+
+[<Literal>]
+let PollCapPending = 8
+
+// Endpoint privilege domains.
+[<Literal>]
+let EndRing0 = 0
+
+[<Literal>]
+let EndRing3 = 3
+
+// ============================================================================
+// 1. Signal / WaitCell — armed wake flags (spinlock-safe, zero lost wakeups)
+// ============================================================================
+
+type WaitCell = {
+    mutable Armed: bool
+    mutable Signaled: bool
+    mutable WaiterPid: int
+    mutable Generation: int64
+    mutable WakeCount: int64
+#if HOST_TEST
+    LockObj: obj
+    mutable WakeHook: int -> unit
+#else
+    LockPage: KPtr
+#endif
+}
+
+let private lockCell (cell: WaitCell) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Enter cell.LockObj
+#else
+    if not (kIsNull cell.LockPage) then spinLockK cell.LockPage
+#endif
+
+let private unlockCell (cell: WaitCell) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Exit cell.LockObj
+#else
+    if not (kIsNull cell.LockPage) then spinUnlockK cell.LockPage
+#endif
+
+let createWaitCell () : WaitCell =
+#if HOST_TEST
+    { Armed = false
+      Signaled = false
+      WaiterPid = 0
+      Generation = 0L
+      WakeCount = 0L
+      LockObj = obj ()
+      WakeHook = fun _ -> () }
+#else
+    let lp = pageAllocK ()
+    if not (kIsNull lp) then kZero lp pageBytes
+    { Armed = false
+      Signaled = false
+      WaiterPid = 0
+      Generation = 0L
+      WakeCount = 0L
+      LockPage = lp }
+#endif
+
+let freeWaitCell (cell: WaitCell) : unit =
+#if HOST_TEST
+    ()
+#else
+    if not (kIsNull cell.LockPage) then pageFreeK cell.LockPage
+#endif
+
+/// Arm a waiter on the cell.
+/// Returns false (without arming) if a signal is already pending so callers
+/// never sleep past an already-published event (no lost wakeups).
+let waitCellArm (cell: WaitCell) (waiterPid: int) : bool =
+    lockCell cell
+    let armed =
+        if cell.Signaled then
+            false
+        else
+            cell.Armed <- true
+            cell.WaiterPid <- waiterPid
+            true
+    unlockCell cell
+    armed
+
+/// Disarm a waiter without consuming any pending signal.
+let waitCellDisarm (cell: WaitCell) : unit =
+    lockCell cell
+    cell.Armed <- false
+    cell.WaiterPid <- 0
+    unlockCell cell
+
+/// Atomically consume and return the pending signal flag, clearing Armed.
+let waitCellConsume (cell: WaitCell) : bool =
+    lockCell cell
+    let was = cell.Signaled
+    cell.Signaled <- false
+    cell.Armed <- false
+    cell.WaiterPid <- 0
+    unlockCell cell
+    was
+
+/// Publish a signal. If a waiter is armed, wakes it and disarms; always sets
+/// Signaled = true so a racing arm() between check and sleep observes it.
+let waitCellSignal (cell: WaitCell) : bool =
+    lockCell cell
+    cell.Signaled <- true
+    cell.Generation <- cell.Generation + 1L
+    let shouldWake = cell.Armed
+    let pid = cell.WaiterPid
+    if shouldWake then
+        cell.Armed <- false
+        cell.WaiterPid <- 0
+        cell.WakeCount <- cell.WakeCount + 1L
+    unlockCell cell
+    if shouldWake && pid > 0 then
+#if HOST_TEST
+        cell.WakeHook pid
+#else
+        rtSignalWaiter pid
+#endif
+    shouldWake
+
+let waitCellPeek (cell: WaitCell) : bool =
+    lockCell cell
+    let s = cell.Signaled
+    unlockCell cell
+    s
+
+let waitCellIsArmed (cell: WaitCell) : bool =
+    lockCell cell
+    let a = cell.Armed
+    unlockCell cell
+    a
+
+let waitCellGeneration (cell: WaitCell) : int64 =
+    lockCell cell
+    let g = cell.Generation
+    unlockCell cell
+    g
+
+/// Signal handle wrapping a WaitCell.
+type Signal = WaitCell
+
+let createSignal () : Signal = createWaitCell ()
+let signalRaise (s: Signal) : bool = waitCellSignal s
+let signalTryWait (s: Signal) : bool = waitCellConsume s
+let signalArm (s: Signal) (waiterPid: int) : bool = waitCellArm s waiterPid
+let signalDisarm (s: Signal) : unit = waitCellDisarm s
+let signalPeek (s: Signal) : bool = waitCellPeek s
+
+// ============================================================================
+// 2. Power-of-two ByteRing (streaming bytes + lock safety)
+// ============================================================================
+
+let private nextPow2 (n: int) : int =
+    let mutable p = 1
+    while p < n && p < 0x40000000 do
+        p <- p <<< 1
+    p
+
+let private clampRingSize (bytes: int) : int =
+    let raw =
+        if bytes <= 0 then DefaultRingBytes
+        elif bytes < MinRingBytes then MinRingBytes
+        elif bytes > MaxRingBytes then MaxRingBytes
+        else bytes
+    nextPow2 raw
+
+type ByteRing = {
+    Data: byte[]
+    Mask: int
+    mutable Head: int // total bytes written (wraps mod 2^32 via subtraction)
+    mutable Tail: int // total bytes read
+#if HOST_TEST
+    LockObj: obj
+#else
+    LockPage: KPtr
+#endif
+}
+
+let createByteRing (capacityBytes: int) : ByteRing =
+    let cap = clampRingSize capacityBytes
+#if HOST_TEST
+    { Data = Array.zeroCreate<byte> cap
+      Mask = cap - 1
+      Head = 0
+      Tail = 0
+      LockObj = obj () }
+#else
+    let lp = pageAllocK ()
+    if not (kIsNull lp) then kZero lp pageBytes
+    { Data = Array.zeroCreate<byte> cap
+      Mask = cap - 1
+      Head = 0
+      Tail = 0
+      LockPage = lp }
+#endif
+
+let private lockRing (r: ByteRing) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Enter r.LockObj
+#else
+    if not (kIsNull r.LockPage) then spinLockK r.LockPage
+#endif
+
+let private unlockRing (r: ByteRing) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Exit r.LockObj
+#else
+    if not (kIsNull r.LockPage) then spinUnlockK r.LockPage
+#endif
+
+let ringCapacity (r: ByteRing) : int = r.Data.Length
+
+let ringUsed (r: ByteRing) : int =
+    lockRing r
+    let u = r.Head - r.Tail
+    unlockRing r
+    u
+
+let ringFree (r: ByteRing) : int =
+    lockRing r
+    let f = r.Data.Length - (r.Head - r.Tail)
+    unlockRing r
+    f
+
+/// Write up to `count` bytes from `src[srcOff..]`. Returns bytes written.
+let ringWrite (r: ByteRing) (src: byte[]) (srcOff: int) (count: int) : int =
+    if count <= 0 || srcOff < 0 || srcOff > src.Length - count then 0
+    else
+        lockRing r
+        let cap = r.Data.Length
+        let avail = cap - (r.Head - r.Tail)
+        let n = if count < avail then count else avail
+        if n > 0 then
+            let idx = r.Head &&& r.Mask
+            let first = cap - idx
+            if n <= first then
+                Array.blit src srcOff r.Data idx n
+            else
+                Array.blit src srcOff r.Data idx first
+                Array.blit src (srcOff + first) r.Data 0 (n - first)
+            r.Head <- r.Head + n
+        unlockRing r
+        n
+
+/// Write all `count` bytes atomically, or 0 if insufficient free space.
+let ringWriteAll (r: ByteRing) (src: byte[]) (srcOff: int) (count: int) : bool =
+    if count = 0 then true
+    elif count < 0 || srcOff < 0 || srcOff > src.Length - count then false
+    else
+        lockRing r
+        let cap = r.Data.Length
+        let avail = cap - (r.Head - r.Tail)
+        let ok =
+            if count > avail then false
+            else
+                let idx = r.Head &&& r.Mask
+                let first = cap - idx
+                if count <= first then
+                    Array.blit src srcOff r.Data idx count
+                else
+                    Array.blit src srcOff r.Data idx first
+                    Array.blit src (srcOff + first) r.Data 0 (count - first)
+                r.Head <- r.Head + count
+                true
+        unlockRing r
+        ok
+
+/// Read up to `count` bytes into `dst[dstOff..]`. Returns bytes read.
+let ringRead (r: ByteRing) (dst: byte[]) (dstOff: int) (count: int) : int =
+    if count <= 0 || dstOff < 0 || dstOff > dst.Length - count then 0
+    else
+        lockRing r
+        let cap = r.Data.Length
+        let avail = r.Head - r.Tail
+        let n = if count < avail then count else avail
+        if n > 0 then
+            let idx = r.Tail &&& r.Mask
+            let first = cap - idx
+            if n <= first then
+                Array.blit r.Data idx dst dstOff n
+            else
+                Array.blit r.Data idx dst dstOff first
+                Array.blit r.Data 0 dst (dstOff + first) (n - first)
+            r.Tail <- r.Tail + n
+        unlockRing r
+        n
+
+/// Peek up to `count` bytes into `dst[dstOff..]` without advancing Tail.
+let ringPeek (r: ByteRing) (dst: byte[]) (dstOff: int) (count: int) : int =
+    if count <= 0 || dstOff < 0 || dstOff > dst.Length - count then 0
+    else
+        lockRing r
+        let cap = r.Data.Length
+        let avail = r.Head - r.Tail
+        let n = if count < avail then count else avail
+        if n > 0 then
+            let idx = r.Tail &&& r.Mask
+            let first = cap - idx
+            if n <= first then
+                Array.blit r.Data idx dst dstOff n
+            else
+                Array.blit r.Data idx dst dstOff first
+                Array.blit r.Data 0 dst (dstOff + first) (n - first)
+        unlockRing r
+        n
+
+let private wrU32LE (buf: byte[]) (off: int) (v: uint32) : unit =
+    buf.[off]     <- byte (v &&& 0xFFu)
+    buf.[off + 1] <- byte ((v >>> 8) &&& 0xFFu)
+    buf.[off + 2] <- byte ((v >>> 16) &&& 0xFFu)
+    buf.[off + 3] <- byte ((v >>> 24) &&& 0xFFu)
+
+let private rdU32LE (buf: byte[]) (off: int) : uint32 =
+    uint32 buf.[off]
+    ||| (uint32 buf.[off + 1] <<< 8)
+    ||| (uint32 buf.[off + 2] <<< 16)
+    ||| (uint32 buf.[off + 3] <<< 24)
+
+// ============================================================================
+// 3. Kernel sidecar capability-attach queue (strictly ring-0 memory)
+// ============================================================================
+
+#if HOST_TEST
+type SidecarCap =
+    | NoCap
+    | TokenCap of int * int64
+    | ChanHandleCap of int64
+#else
+type SidecarCap =
+    | NoCap
+    | RpcValueCap of CapRpc.Value
+    | FrozenBufCap of FrozenBuf
+    | ChanHandleCap of int64
+#endif
+
+type CapQueue = {
+    Slots: SidecarCap[]
+    mutable Head: int
+    mutable Tail: int
+#if HOST_TEST
+    LockObj: obj
+#else
+    LockPage: KPtr
+#endif
+}
+
+let createCapQueue (capacity: int) : CapQueue =
+    let cap = nextPow2 (if capacity < 4 then 4 else capacity)
+#if HOST_TEST
+    { Slots = Array.create cap NoCap
+      Head = 0
+      Tail = 0
+      LockObj = obj () }
+#else
+    let lp = pageAllocK ()
+    if not (kIsNull lp) then kZero lp pageBytes
+    { Slots = Array.create cap NoCap
+      Head = 0
+      Tail = 0
+      LockPage = lp }
+#endif
+
+let private lockCapQ (q: CapQueue) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Enter q.LockObj
+#else
+    if not (kIsNull q.LockPage) then spinLockK q.LockPage
+#endif
+
+let private unlockCapQ (q: CapQueue) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Exit q.LockObj
+#else
+    if not (kIsNull q.LockPage) then spinUnlockK q.LockPage
+#endif
+
+let capQueueCount (q: CapQueue) : int =
+    lockCapQ q
+    let c = q.Head - q.Tail
+    unlockCapQ q
+    c
+
+let capQueueTryPush (q: CapQueue) (cap: SidecarCap) : bool =
+    lockCapQ q
+    let len = q.Slots.Length
+    let ok =
+        if q.Head - q.Tail >= len then false
+        else
+            let mask = len - 1
+            q.Slots.[q.Head &&& mask] <- cap
+            q.Head <- q.Head + 1
+            true
+    unlockCapQ q
+    ok
+
+let capQueueTryRollback (q: CapQueue) : bool =
+    lockCapQ q
+    let ok =
+        if q.Head = q.Tail then false
+        else
+            let mask = q.Slots.Length - 1
+            q.Head <- q.Head - 1
+            q.Slots.[q.Head &&& mask] <- NoCap
+            true
+    unlockCapQ q
+    ok
+
+let capQueueTryPop (q: CapQueue) : SidecarCap option =
+    lockCapQ q
+    let res =
+        if q.Head = q.Tail then None
+        else
+            let mask = q.Slots.Length - 1
+            let idx = q.Tail &&& mask
+            let item = q.Slots.[idx]
+            q.Slots.[idx] <- NoCap
+            q.Tail <- q.Tail + 1
+            Some item
+    unlockCapQ q
+    res
+
+let capQueueDrain (q: CapQueue) : unit =
+    let mutable more = true
+    while more do
+        match capQueueTryPop q with
+        | None -> more <- false
+        | Some item ->
+#if !HOST_TEST
+            match item with
+            | FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
+            | _ -> ()
+#else
+            ignore item
+#endif
+
+// ============================================================================
+// 4. Unified Bidirectional Channel (0<->0, 0<->3, 3<->0, 3<->3)
+// ============================================================================
+
+type FrameAssembler = {
+    mutable Active: bool
+    mutable Tag: uint32
+    mutable HasCap: bool
+    mutable TotalBytes: int
+    Chunks: ResizeArray<byte[]>
+    MaxMessageBytes: int
+}
+
+let createAssembler (maxMessageBytes: int) : FrameAssembler =
+    { Active = false
+      Tag = 0u
+      HasCap = false
+      TotalBytes = 0
+      Chunks = ResizeArray<byte[]>()
+      MaxMessageBytes = if maxMessageBytes > 0 then maxMessageBytes else DefaultMaxMessageBytes }
+
+let private resetAssembler (a: FrameAssembler) : unit =
+    a.Active <- false
+    a.Tag <- 0u
+    a.HasCap <- false
+    a.TotalBytes <- 0
+    a.Chunks.Clear()
+
+type ChanCore = {
+    Id: int64
+    KindA: int
+    KindB: int
+    AtoB: ByteRing
+    BtoA: ByteRing
+    CapsAtoB: CapQueue
+    CapsBtoA: CapQueue
+    SigForB: WaitCell // raised when A writes or closes; B waits here
+    SigForA: WaitCell // raised when B writes or closes; A waits here
+    SigSpaceForA: WaitCell // raised when B reads; A waits here
+    SigSpaceForB: WaitCell // raised when A reads; B waits here
+    mutable ClosedA: bool
+    mutable ClosedB: bool
+    MaxMessageBytes: int
+    FrameChunkBytes: int
+}
+
+type ChanEnd = {
+    Core: ChanCore
+    IsB: bool
+    Kind: int
+    EndId: int64
+    mutable Closed: bool
+    Asm: FrameAssembler
+    mutable ReadyFrames: ResizeArray<uint32 * byte[] * SidecarCap>
+}
+
+let mutable private nextChanId = 1L
+
+let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : ChanEnd * ChanEnd =
+    let cid = nextChanId
+    nextChanId <- nextChanId + 1L
+    let actualRing = clampRingSize ringBytes
+    let maxChunk =
+        let quarter = actualRing / 4
+        if quarter < DefaultFrameChunk then
+            let half = actualRing - FrameHeaderBytes
+            if half < 64 then 64 else min half DefaultFrameChunk
+        else
+            DefaultFrameChunk
+    let core =
+        { Id = cid
+          KindA = kindA
+          KindB = kindB
+          AtoB = createByteRing actualRing
+          BtoA = createByteRing actualRing
+          CapsAtoB = createCapQueue capSlots
+          CapsBtoA = createCapQueue capSlots
+          SigForB = createWaitCell ()
+          SigForA = createWaitCell ()
+          SigSpaceForA = createWaitCell ()
+          SigSpaceForB = createWaitCell ()
+          ClosedA = false
+          ClosedB = false
+          MaxMessageBytes = DefaultMaxMessageBytes
+          FrameChunkBytes = maxChunk }
+    let endA =
+        { Core = core
+          IsB = false
+          Kind = kindA
+          EndId = cid * 2L
+          Closed = false
+          Asm = createAssembler DefaultMaxMessageBytes
+          ReadyFrames = ResizeArray<uint32 * byte[] * SidecarCap>() }
+    let endB =
+        { Core = core
+          IsB = true
+          Kind = kindB
+          EndId = cid * 2L + 1L
+          Closed = false
+          Asm = createAssembler DefaultMaxMessageBytes
+          ReadyFrames = ResizeArray<uint32 * byte[] * SidecarCap>() }
+    (endA, endB)
+
+let private txRing (ch: ChanEnd) : ByteRing = if ch.IsB then ch.Core.BtoA else ch.Core.AtoB
+let private rxRing (ch: ChanEnd) : ByteRing = if ch.IsB then ch.Core.AtoB else ch.Core.BtoA
+let private txCaps (ch: ChanEnd) : CapQueue = if ch.IsB then ch.Core.CapsBtoA else ch.Core.CapsAtoB
+let private rxCaps (ch: ChanEnd) : CapQueue = if ch.IsB then ch.Core.CapsAtoB else ch.Core.CapsBtoA
+let private peerRxSig (ch: ChanEnd) : WaitCell = if ch.IsB then ch.Core.SigForA else ch.Core.SigForB
+let private myRxSig (ch: ChanEnd) : WaitCell = if ch.IsB then ch.Core.SigForB else ch.Core.SigForA
+let private peerSpaceSig (ch: ChanEnd) : WaitCell = if ch.IsB then ch.Core.SigSpaceForA else ch.Core.SigSpaceForB
+let private mySpaceSig (ch: ChanEnd) : WaitCell = if ch.IsB then ch.Core.SigSpaceForB else ch.Core.SigSpaceForA
+let private isPeerClosed (ch: ChanEnd) : bool = if ch.IsB then ch.Core.ClosedA else ch.Core.ClosedB
+
+let closeEnd (ch: ChanEnd) : unit =
+    if not ch.Closed then
+        ch.Closed <- true
+        if ch.IsB then ch.Core.ClosedB <- true else ch.Core.ClosedA <- true
+        waitCellSignal (peerRxSig ch) |> ignore
+        waitCellSignal (peerSpaceSig ch) |> ignore
+        if ch.Core.ClosedA && ch.Core.ClosedB then
+            capQueueDrain ch.Core.CapsAtoB
+            capQueueDrain ch.Core.CapsBtoA
+
+// --- Streaming byte transport ---
+
+let writeStream (ch: ChanEnd) (src: byte[]) (srcOff: int) (count: int) : Result<int, string> =
+    if ch.Closed || isPeerClosed ch then Error "channel closed"
+    else
+        let n = ringWrite (txRing ch) src srcOff count
+        if n > 0 then waitCellSignal (peerRxSig ch) |> ignore
+        Ok n
+
+let readStream (ch: ChanEnd) (dst: byte[]) (dstOff: int) (count: int) : Result<int, string> =
+    let n = ringRead (rxRing ch) dst dstOff count
+    if n > 0 then
+        waitCellSignal (peerSpaceSig ch) |> ignore
+        Ok n
+    elif isPeerClosed ch then Error "channel closed"
+    else Ok 0
+
+// --- Multi-frame chunked transport (arbitrary message sizes) ---
+
+let private writeOneFrame (ch: ChanEnd) (tag: uint32) (flags: uint32) (src: byte[]) (srcOff: int) (chunkLen: int) : Result<bool, string> =
+    let r = txRing ch
+    let needed = FrameHeaderBytes + chunkLen
+    if needed > ringCapacity r then Error "frame exceeds ring capacity"
+    else
+        let hdr = Array.zeroCreate<byte> FrameHeaderBytes
+        wrU32LE hdr 0 FrameMagic
+        wrU32LE hdr 4 tag
+        wrU32LE hdr 8 (uint32 chunkLen)
+        wrU32LE hdr 12 flags
+        let combined = Array.zeroCreate<byte> needed
+        Array.blit hdr 0 combined 0 FrameHeaderBytes
+        if chunkLen > 0 then Array.blit src srcOff combined FrameHeaderBytes chunkLen
+        if ringWriteAll r combined 0 needed then
+            waitCellSignal (peerRxSig ch) |> ignore
+            Ok true
+        else
+            Ok false
+
+/// Send a message of arbitrary length (chunked into CHN1 frames automatically)
+/// with an optional capability pushed strictly into the kernel sidecar queue.
+let sendFramedWithCap (ch: ChanEnd) (tag: uint32) (payload: byte[]) (cap: SidecarCap) : Result<int, string> =
+    if ch.Closed || isPeerClosed ch then Error "channel closed"
+    elif payload.Length > ch.Core.MaxMessageBytes then Error "message exceeds MaxMessageBytes"
+    else
+        let hasCap = match cap with NoCap -> false | _ -> true
+        if hasCap && not (capQueueTryPush (txCaps ch) cap) then
+            Error "sidecar cap queue full"
+        else
+            let total = payload.Length
+            let maxChunk = ch.Core.FrameChunkBytes
+            let mutable off = 0
+            let mutable first = true
+            let mutable err = ""
+            let mutable stop = false
+            while not stop && err = "" do
+                let rem = total - off
+                let chunkLen = if rem < maxChunk then rem else maxChunk
+                let isLast = off + chunkLen >= total
+                let mutable flags = 0u
+                if first then flags <- flags ||| FlagFirst
+                if isLast then flags <- flags ||| FlagLast else flags <- flags ||| FlagMore
+                if first && hasCap then flags <- flags ||| FlagHasCap
+                let mutable pushed = false
+                let mutable spins = 0
+                while not pushed && err = "" do
+                    if ch.Closed || isPeerClosed ch then
+                        err <- "channel closed"
+                    else
+                        match writeOneFrame ch tag flags payload off chunkLen with
+                        | Error e -> err <- e
+                        | Ok true -> pushed <- true
+                        | Ok false ->
+                            spins <- spins + 1
+                            if spins > 200000 then
+                                err <- "channel send backpressure timeout"
+                            else
+                                waitCellConsume (mySpaceSig ch) |> ignore
+#if !HOST_TEST
+                                yieldProc ()
+#else
+                                System.Threading.Thread.Yield () |> ignore
+#endif
+                if err = "" then
+                    off <- off + chunkLen
+                    first <- false
+                    if isLast then stop <- true
+            if err <> "" then
+                if hasCap && off = 0 then capQueueTryRollback (txCaps ch) |> ignore
+                Error err
+            else
+                Ok total
+
+let sendFramed (ch: ChanEnd) (tag: uint32) (payload: byte[]) : Result<int, string> =
+    sendFramedWithCap ch tag payload NoCap
+
+let private assembleChunks (chunks: ResizeArray<byte[]>) (total: int) : byte[] =
+    if total <= 0 then [||]
+    else
+        let out = Array.zeroCreate<byte> total
+        let mutable off = 0
+        let mutable i = 0
+        while i < chunks.Count do
+            let c = chunks.[i]
+            Array.blit c 0 out off c.Length
+            off <- off + c.Length
+            i <- i + 1
+        out
+
+/// Drain one or more complete CHN1 frames from the receive ring into ReadyFrames.
+let private pumpRecvFrames (ch: ChanEnd) : Result<unit, string> =
+    let r = rxRing ch
+    let hdr = Array.zeroCreate<byte> FrameHeaderBytes
+    let mutable err = ""
+    let mutable keepGoing = true
+    while keepGoing && err = "" do
+        let avail = ringUsed r
+        if avail < FrameHeaderBytes then
+            keepGoing <- false
+        else
+            let peeked = ringPeek r hdr 0 FrameHeaderBytes
+            if peeked < FrameHeaderBytes then
+                keepGoing <- false
+            else
+                let magic = rdU32LE hdr 0
+                let tag = rdU32LE hdr 4
+                let chunkLenU = rdU32LE hdr 8
+                let flags = rdU32LE hdr 12
+                if magic <> FrameMagic then
+                    err <- "CHN1 bad frame magic"
+                elif int chunkLenU < 0 || chunkLenU > uint32 (ringCapacity r) then
+                    err <- "CHN1 invalid chunk length"
+                else
+                    let chunkLen = int chunkLenU
+                    if avail < FrameHeaderBytes + chunkLen then
+                        keepGoing <- false
+                    else
+                        let _ = ringRead r hdr 0 FrameHeaderBytes
+                        let data = if chunkLen > 0 then Array.zeroCreate<byte> chunkLen else [||]
+                        if chunkLen > 0 then
+                            let got = ringRead r data 0 chunkLen
+                            if got <> chunkLen then
+                                err <- "CHN1 short frame payload"
+                        if err = "" then
+                            waitCellSignal (peerSpaceSig ch) |> ignore
+                            let isFirst = (flags &&& FlagFirst) <> 0u
+                            let isLast = (flags &&& FlagLast) <> 0u
+                            let hasCap = (flags &&& FlagHasCap) <> 0u
+                            if isFirst then
+                                if ch.Asm.Active then
+                                    err <- "CHN1 unexpected FlagFirst mid-message"
+                                else
+                                    ch.Asm.Active <- true
+                                    ch.Asm.Tag <- tag
+                                    ch.Asm.HasCap <- hasCap
+                                    ch.Asm.TotalBytes <- 0
+                                    ch.Asm.Chunks.Clear()
+                            elif not ch.Asm.Active then
+                                err <- "CHN1 continuation without FlagFirst"
+                            elif tag <> ch.Asm.Tag then
+                                err <- "CHN1 tag mismatch across continuation"
+                            if err = "" then
+                                let newTotal = int64 ch.Asm.TotalBytes + int64 chunkLen
+                                if newTotal > int64 ch.Asm.MaxMessageBytes then
+                                    resetAssembler ch.Asm
+                                    err <- "CHN1 message exceeds MaxMessageBytes"
+                                else
+                                    if chunkLen > 0 then ch.Asm.Chunks.Add data
+                                    ch.Asm.TotalBytes <- int newTotal
+                                    if isLast then
+                                        let full = assembleChunks ch.Asm.Chunks ch.Asm.TotalBytes
+                                        let fTag = ch.Asm.Tag
+                                        let cap =
+                                            if ch.Asm.HasCap then
+                                                match capQueueTryPop (rxCaps ch) with
+                                                | Some c -> c
+                                                | None -> NoCap
+                                            else NoCap
+                                        resetAssembler ch.Asm
+                                        ch.ReadyFrames.Add (fTag, full, cap)
+    if err <> "" then Error err else Ok ()
+
+/// Non-blocking receive of a complete reassembled message + optional sidecar cap.
+let tryRecvFramedWithCap (ch: ChanEnd) : Result<(uint32 * byte[] * SidecarCap) option, string> =
+    if ch.ReadyFrames.Count > 0 then
+        let item = ch.ReadyFrames.[0]
+        ch.ReadyFrames.RemoveAt 0
+        Ok (Some item)
+    else
+        match pumpRecvFrames ch with
+        | Error e -> Error e
+        | Ok () ->
+            if ch.ReadyFrames.Count > 0 then
+                let item = ch.ReadyFrames.[0]
+                ch.ReadyFrames.RemoveAt 0
+                Ok (Some item)
+            elif isPeerClosed ch && ringUsed (rxRing ch) = 0 then
+                Error "channel closed"
+            else
+                Ok None
+
+let tryRecvFramed (ch: ChanEnd) : Result<(uint32 * byte[]) option, string> =
+    match tryRecvFramedWithCap ch with
+    | Error e -> Error e
+    | Ok None -> Ok None
+    | Ok (Some (tag, data, cap)) ->
+#if !HOST_TEST
+        match cap with
+        | FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
+        | _ -> ()
+#else
+        ignore cap
+#endif
+        Ok (Some (tag, data))
+
+/// Peek the next ready frame without dequeuing it (useful for short-buffer retry).
+let tryPeekFramedLen (ch: ChanEnd) : Result<(uint32 * int) option, string> =
+    if ch.ReadyFrames.Count > 0 then
+        let (tag, data, _) = ch.ReadyFrames.[0]
+        Ok (Some (tag, data.Length))
+    else
+        match pumpRecvFrames ch with
+        | Error e -> Error e
+        | Ok () ->
+            if ch.ReadyFrames.Count > 0 then
+                let (tag, data, _) = ch.ReadyFrames.[0]
+                Ok (Some (tag, data.Length))
+            else Ok None
+
+let recvFramedWithCap (ch: ChanEnd) (maxSpins: int) : Result<(uint32 * byte[] * SidecarCap) option, string> =
+    let limit = if maxSpins <= 0 then 200000 else maxSpins
+    let mutable spins = 0
+    let mutable result : Result<(uint32 * byte[] * SidecarCap) option, string> = Ok None
+    let mutable doneLoop = false
+    while not doneLoop do
+        match tryRecvFramedWithCap ch with
+        | Error e ->
+            result <- Error e
+            doneLoop <- true
+        | Ok (Some item) ->
+            result <- Ok (Some item)
+            doneLoop <- true
+        | Ok None ->
+            spins <- spins + 1
+            if spins >= limit then
+                doneLoop <- true
+            else
+                waitCellConsume (myRxSig ch) |> ignore
+#if !HOST_TEST
+                yieldProc ()
+#else
+                System.Threading.Thread.Yield () |> ignore
+#endif
+    result
+
+let poll (ch: ChanEnd) : int =
+    let mutable mask = 0
+    if ch.ReadyFrames.Count > 0 || ringUsed (rxRing ch) >= FrameHeaderBytes then
+        mask <- mask ||| PollReadable
+    if ringFree (txRing ch) >= FrameHeaderBytes + 64 then
+        mask <- mask ||| PollWritable
+    if ch.Closed || isPeerClosed ch then
+        mask <- mask ||| PollClosed
+    if capQueueCount (rxCaps ch) > 0 then
+        mask <- mask ||| PollCapPending
+    mask
+
+// ============================================================================
+// 5. Kernel handle table for RBT_SYS_CHAN_{CREATE,SEND,RECV,POLL}
+// ============================================================================
+
+type private HandleEntry = {
+    mutable End: ChanEnd option
+    mutable OwnerId: int64
+}
+
+let private handleTable = ResizeArray<HandleEntry>()
+let mutable private nextHandleId = 1L
+
+let registerHandle (ownerId: int64) (ch: ChanEnd) : int64 =
+    let h = nextHandleId
+    nextHandleId <- nextHandleId + 1L
+    handleTable.Add { End = Some ch; OwnerId = ownerId }
+    h
+
+let private findEntry (handle: int64) : HandleEntry option =
+    let idx = int (handle - 1L)
+    if handle <= 0L || idx < 0 || idx >= handleTable.Count then None
+    else Some handleTable.[idx]
+
+let createHandlePair (ownerId: int64) (kindA: int) (kindB: int) (ringBytes: int) : struct (int64 * int64) =
+    let (endA, endB) = createPair kindA kindB ringBytes DefaultCapQueueSlots
+    let ha = registerHandle ownerId endA
+    let hb = registerHandle ownerId endB
+    struct (ha, hb)
+
+let lookupHandle (ownerId: int64) (handle: int64) : ChanEnd option =
+    match findEntry handle with
+    | Some e when e.OwnerId = ownerId -> e.End
+    | _ -> None
+
+let closeHandle (ownerId: int64) (handle: int64) : bool =
+    match findEntry handle with
+    | Some e when e.OwnerId = ownerId ->
+        match e.End with
+        | Some ch ->
+            closeEnd ch
+            e.End <- None
+            true
+        | None -> false
+    | _ -> false
+
+// ============================================================================
+// 6. CapRpc transport adapter (available in kernel build after os/cap_rpc.fs)
+// ============================================================================
+
+#if !HOST_TEST
+let capRpcTransport (ch: ChanEnd) : CapRpc.ChanTransport =
+    let mutable lastCap : SidecarCap = NoCap
+    { SendFrame = fun tag payload ->
+          let cap = lastCap
+          lastCap <- NoCap
+          match sendFramedWithCap ch (uint32 tag) payload cap with
+          | Ok _ -> true
+          | Error _ -> false
+      RecvFrame = fun () ->
+          match recvFramedWithCap ch 200000 with
+          | Ok (Some (tag, payload, cap)) ->
+              lastCap <- cap
+              Some (int tag, payload)
+          | _ -> None
+      SendCap = fun _tag value ->
+          lastCap <- RpcValueCap value
+          true
+      RecvCap = fun _tag ->
+          match lastCap with
+          | RpcValueCap v ->
+              lastCap <- NoCap
+              Some v
+          | _ -> None
+      Close = fun () -> closeEnd ch }
+
+let serveCapRpc (ch: ChanEnd) (bootstrap: CapRpc.Value) : unit =
+    CapRpc.serveChan (capRpcTransport ch) bootstrap
+
+let remoteCapRpc (ch: ChanEnd) : CapRpc.Value =
+    CapRpc.remoteChan (capRpcTransport ch)
+#endif
