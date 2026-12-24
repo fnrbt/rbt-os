@@ -936,7 +936,7 @@ let private runWithPkgCore
     (chanRingBytes: int)
     (surfaceCfg: (int * int) option)
     (netEpOpt: NetEndpoint option)
-    (wantBlk: bool)
+    (blkCapOpt: BlockCap.BlockCap option)
     : Result<WorkerResult option, string> =
             let isWorker = vfsChannel.IsSome || chanRingBytes > 0 || surfaceCfg.IsSome
             let surfW, surfH, surfStride, surfBytes, surfPages =
@@ -1334,42 +1334,6 @@ let private runWithPkgCore
                                                 | Shm.Ok cap -> Some cap
                                                 | Shm.Err _ -> None
                                             else None
-                                        let mutable blkHandle = 0
-                                        let mutable blkDma = 0
-                                        let mutable blkBs = 0
-                                        let mutable blkTotal4k = 0L
-                                        let mutable blkWritable = 0
-                                        let blkChunkMax = 16
-                                        if wantBlk then
-                                            let scanLim = deadlineInMs 10000L<ms>
-                                            while partScanDone = 0 && not (deadlinePassed scanLim) do
-                                                syncUntil Never (deadlineInMs 10L<ms>) |> ignore
-                                            let pi = partFindName "FSCVM-pgdata"
-                                            if pi >= 0 then
-                                                let h = bdevOpen pi
-                                                if h <> 0 then
-                                                    let bs = hBs h
-                                                    let dma = bdevBufAlloc (blkChunkMax * 4096)
-                                                    if (bs = 512 || bs = 4096) && dma <> 0 then
-                                                        blkHandle <- h
-                                                        blkDma <- dma
-                                                        blkBs <- bs
-                                                        blkTotal4k <- (hBlocks64 h * int64 bs) / 4096L
-                                                        blkWritable <- if partWritable pi = 1 then 1 else 0
-                                                        putS "[PAL-PROBE] Block/1 attached FSCVM-pgdata pi="
-                                                        putd pi
-                                                        putS " bs="
-                                                        putd bs
-                                                        putS " blocks4k="
-                                                        putd (int blkTotal4k)
-                                                        putS " wr="
-                                                        putd blkWritable
-                                                        nl ()
-                                                    else
-                                                        if dma <> 0 then bdevBufFree dma
-                                                        bdevClose h
-                                            else
-                                                putS "[PAL-PROBE] Block/1: FSCVM-pgdata partition not found (RAM fallback)\n"
 
                                         // Synchronous per-process PAL CapRpc environment served on palChanCapDefault (10).
                                         let palExports = ResizeArray<CapRpc.Value>(32)
@@ -1556,37 +1520,7 @@ let private runWithPkgCore
                                                 |])
 
                                         let blkSvcOpt : CapRpc.Value option =
-                                            if blkHandle = 0 || blkDma = 0 || blkBs <= 0 then None
-                                            else
-                                                let spb4k = 4096 / blkBs
-                                                let dmaPtr = bufAddrK (bufH blkDma)
-                                                let backend : BlockCap.BlockBackend = {
-                                                    BlockSize = 4096
-                                                    TotalBlocks = blkTotal4k
-                                                    ReadBlock = fun lba dst dstOff ->
-                                                        if bdevIo64 blkHandle BDEV_READ (lba * int64 spb4k) spb4k blkDma 0 <> 0 then false
-                                                        else
-                                                            let mutable bi = 0
-                                                            while bi < 4096 do
-                                                                dst.[dstOff + bi] <- byte (kRd8 dmaPtr (bi * 1<bytes>))
-                                                                bi <- bi + 1
-                                                            true
-                                                    WriteBlock = fun lba src srcOff ->
-                                                        if blkWritable = 0 then false
-                                                        else
-                                                            let mutable bi = 0
-                                                            while bi < 4096 do
-                                                                kWr8 dmaPtr (bi * 1<bytes>) (int src.[srcOff + bi])
-                                                                bi <- bi + 1
-                                                            bdevIo64 blkHandle BDEV_WRITE (lba * int64 spb4k) spb4k blkDma 0 = 0
-                                                    Flush = fun () ->
-                                                        if blkWritable = 0 then false
-                                                        else bdevFlush blkHandle = 0
-                                                }
-                                                let rights = if blkWritable = 1 then BlockCap.fullRights else BlockCap.readOnlyRights
-                                                match BlockCap.create backend rights with
-                                                | BlockCap.Ok cap -> Some (BlockCap.capRpcServiceForOwner chanOwnerId cap)
-                                                | BlockCap.Err _ -> None
+                                            blkCapOpt |> Option.map (BlockCap.capRpcServiceForOwner chanOwnerId)
 
                                         let netSvcOpt : CapRpc.Value option =
                                             match netEpOpt with
@@ -3105,8 +3039,6 @@ let private runWithPkgCore
                                             | Some sc -> Shm.release sc
                                             | None -> ()
                                             Shm.closeAllForOwner chanOwnerId
-                                            if blkDma <> 0 then bdevBufFree blkDma
-                                            if blkHandle <> 0 then bdevClose blkHandle
                                             VfsScope.revoke vfsGrandchildGrant
                                             VfsScope.revoke vfsChildGrant
                                             VfsScope.revoke vfsGrant
@@ -3351,7 +3283,7 @@ let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] 
     elif width <= 0 || width > 4096 || height <= 0 || height > 4096 then
         Error "invalid surface dimensions"
     else
-        match runWithPkgCore gate elfBytes rpkBytesOpt true None ringBytes (Some (width, height)) None false with
+        match runWithPkgCore gate elfBytes rpkBytesOpt true None ringBytes (Some (width, height)) None None with
         | Ok (Some (SurfaceWorker sess)) -> Ok sess
         | Ok _ -> Error "surface worker did not return session"
         | Error msg -> Error msg
@@ -3360,18 +3292,18 @@ let openChanWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Resul
     if ringBytes < OsChan.MinRingBytes || ringBytes > OsChan.MaxRingBytes then
         Error "invalid channel ring size"
     else
-        match runWithPkgCore gate elfBytes None true None ringBytes None None false with
+        match runWithPkgCore gate elfBytes None true None ringBytes None None None with
         | Ok (Some (ChanWorker sess)) -> Ok sess
         | Ok _ -> Error "chan worker did not return session"
         | Error msg -> Error msg
 
 let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
-    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) 0 None None false with
+    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) 0 None None None with
     | Ok (Some (VfsWorker sess)) -> Ok sess
     | Ok _ -> Error "vfs worker did not return session"
     | Error msg -> Error msg
 
-let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) (netEpOpt: NetEndpoint option) (wantBlk: bool) : unit =
+let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) (netEpOpt: NetEndpoint option) (blkCapOpt: BlockCap.BlockCap option) : unit =
     let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
     let runtimeMode = guestMode = "runtime"
     let grantLen = bufFrozenLength elfGrant
@@ -3399,12 +3331,12 @@ let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes
             | None -> ()
             fail "failed to copy pal-guest ELF from FrozenBuf"
         | Some elfBytes ->
-            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None 0 None netEpOpt wantBlk with
+            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None 0 None netEpOpt blkCapOpt with
             | Ok _ -> ()
             | Error _ -> ()
 
 let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) : unit =
-    runWithNetAndBlk gate elfGrant elfSize pkgGrantBuf pkgBufSize None false
+    runWithNetAndBlk gate elfGrant elfSize pkgGrantBuf pkgBufSize None None
 
 let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
     runWithPkg gate elfGrant elfSize noFrozenBuf 0<bytes>

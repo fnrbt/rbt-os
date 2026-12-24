@@ -391,7 +391,7 @@ int rbt_pal_chan_create(uint32_t ring_bytes, uint64_t *out_a, uint64_t *out_b) {
         (int64_t)(uintptr_t)out_b));
 }
 
-int64_t rbt_pal_chan_send(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len) {
+__attribute__((noinline)) int64_t rbt_pal_chan_send(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len) {
     if (len > 0U && buf == NULL) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
@@ -409,7 +409,7 @@ int64_t rbt_pal_chan_send(uint64_t chan_cap, uint32_t tag, const void *buf, size
     return res;
 }
 
-int64_t rbt_pal_chan_recv(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap) {
+__attribute__((noinline)) int64_t rbt_pal_chan_recv(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap) {
     if (cap > 0U && buf == NULL) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
@@ -467,7 +467,7 @@ int64_t rbt_pal_chan_send_cap(
     return res;
 }
 
-int64_t rbt_pal_chan_recv_cap(
+__attribute__((noinline)) int64_t rbt_pal_chan_recv_cap(
     uint64_t chan_cap,
     uint32_t *out_tag,
     void *buf,
@@ -549,7 +549,7 @@ int rbt_pal_shm_unmap(void *addr) {
     return rbt_finish_int(rbt_syscall1(RBT_SYS_SHM_UNMAP, (int64_t)(uintptr_t)addr));
 }
 
-int rbt_pal_shm_close(int64_t shm_handle) {
+__attribute__((noinline)) int rbt_pal_shm_close(int64_t shm_handle) {
     if (shm_handle <= 0) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
@@ -1681,6 +1681,81 @@ int rbt_pal_blk_flush(uint64_t blk_cap) {
               pal_expect_bool(rx_len, &rpos, &flushed) == 0 && flushed != 0) ? 0 : -1;
     pal_unlock();
     return rc;
+}
+
+#define RBT_PAL_BLK_SHM_CHUNK_MAX 256U
+
+/* Block/1 methods 6 (read_shm) and 7 (write_shm) take CapRpc.Text
+ * "lba:count:shmHandle:shmOff" (matching os/block_cap.fs) and return Word
+ * equal to count * RBT_PAL_BLK_SIZE.
+ */
+static int pal_blk_shm_xfer(
+    uint64_t blk_cap,
+    uint32_t method_id,
+    uint64_t lba,
+    uint32_t count,
+    int64_t shm_handle,
+    uint64_t shm_offset)
+{
+    if (blk_cap == 0ULL ||
+        shm_handle <= 0 ||
+        lba > (uint64_t)INT64_MAX ||
+        shm_offset > (uint64_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    uint32_t done = 0U;
+    while (done < count) {
+        uint32_t chunk = count - done;
+        if (chunk > RBT_PAL_BLK_SHM_CHUNK_MAX) chunk = RBT_PAL_BLK_SHM_CHUNK_MAX;
+        if ((uint64_t)done > (uint64_t)INT64_MAX - lba ||
+            (uint64_t)done > ((uint64_t)INT64_MAX - shm_offset) / RBT_PAL_BLK_SIZE) {
+            rbt_set_errno(RBT_EINVAL);
+            return -1;
+        }
+        uint64_t cur_lba = lba + (uint64_t)done;
+        uint64_t cur_off = shm_offset + (uint64_t)done * RBT_PAL_BLK_SIZE;
+        char spec[128];
+        uint32_t slen = pal_fmt_u64_dec(spec, cur_lba);
+        spec[slen++] = ':';
+        slen += pal_fmt_u64_dec(spec + slen, (uint64_t)chunk);
+        spec[slen++] = ':';
+        slen += pal_fmt_u64_dec(spec + slen, (uint64_t)shm_handle);
+        spec[slen++] = ':';
+        slen += pal_fmt_u64_dec(spec + slen, cur_off);
+
+        uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+        int ok = 1;
+        int64_t xfer = 0;
+        uint32_t expect_bytes = chunk * RBT_PAL_BLK_SIZE;
+
+        pal_lock();
+        uint32_t pos = pal_rpc_begin(blk_cap, method_id, &req_id, &ok);
+        pal_rv_text(&pos, spec, slen, &ok);
+        int rc = -1;
+        if (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+            pal_expect_word(rx_len, &rpos, &xfer) == 0) {
+            if (xfer == (int64_t)expect_bytes) {
+                rc = 0;
+            } else {
+                rbt_set_errno(RBT_EINVAL);
+            }
+        }
+        pal_unlock();
+        if (rc != 0) {
+            return -1;
+        }
+        done += chunk;
+    }
+    return 0;
+}
+
+int rbt_pal_blk_read_shm(uint64_t blk_cap, uint64_t lba, uint32_t count, int64_t shm_handle, uint64_t shm_offset) {
+    return pal_blk_shm_xfer(blk_cap, 6U /* read_shm */, lba, count, shm_handle, shm_offset);
+}
+
+int rbt_pal_blk_write_shm(uint64_t blk_cap, uint64_t lba, uint32_t count, int64_t shm_handle, uint64_t shm_offset) {
+    return pal_blk_shm_xfer(blk_cap, 7U /* write_shm */, lba, count, shm_handle, shm_offset);
 }
 
 /* ============================================================================

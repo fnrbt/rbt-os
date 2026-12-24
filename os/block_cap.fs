@@ -704,4 +704,80 @@ let rec capRpcServiceForOwner (ownerId: int64) (cap: BlockCap) : CapRpc.Value =
 
 let capRpcService (cap: BlockCap) : CapRpc.Value =
     capRpcServiceForOwner 0L cap
+
+/// Open a named GPT partition as a decoupled BlockCap (4 KiB logical blocks).
+/// Waits up to `waitMs` ms for partition discovery to finish, returning
+/// `Some (cap, cleanup)` so the caller revokes `cap` and releases the DMA
+/// buffer and bdev handle on teardown, or `None` if unavailable.
+let ofPartitionName (name: string) (waitMs: int64) : (BlockCap * (unit -> unit)) option =
+    if waitMs > 0L then
+        let scanLim = deadlineInMs (waitMs * 1L<ms>)
+        while partScanDone = 0 && not (deadlinePassed scanLim) do
+            syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+    let pi = partFindName name
+    if pi < 0 then None
+    else
+        let h = bdevOpen pi
+        if h = 0 then None
+        else
+            let bs = hBs h
+            let dma = bdevBufAlloc DefaultBlockSize
+            if (bs <> 512 && bs <> DefaultBlockSize) || dma = 0 then
+                if dma <> 0 then bdevBufFree dma
+                bdevClose h
+                None
+            else
+                let spb4k = DefaultBlockSize / bs
+                let total4k = (hBlocks64 h * int64 bs) / int64 DefaultBlockSize
+                let writable = partWritable pi = 1
+                let dmaPtr = bufAddrK (bufH dma)
+                let backend : BlockBackend = {
+                    BlockSize = DefaultBlockSize
+                    TotalBlocks = total4k
+                    ReadBlock = fun lba dst dstOff ->
+                        if bdevIo64 h BDEV_READ (lba * int64 spb4k) spb4k dma 0 <> 0 then false
+                        else
+                            let mutable bi = 0
+                            while bi < DefaultBlockSize do
+                                dst.[dstOff + bi] <- byte (kRd8 dmaPtr (bi * 1<bytes>))
+                                bi <- bi + 1
+                            true
+                    WriteBlock = fun lba src srcOff ->
+                        if not writable then false
+                        else
+                            let mutable bi = 0
+                            while bi < DefaultBlockSize do
+                                kWr8 dmaPtr (bi * 1<bytes>) (int src.[srcOff + bi])
+                                bi <- bi + 1
+                            bdevIo64 h BDEV_WRITE (lba * int64 spb4k) spb4k dma 0 = 0
+                    Flush = fun () ->
+                        if not writable then false
+                        else bdevFlush h = 0
+                }
+                let rights = if writable then fullRights else readOnlyRights
+                match create backend rights with
+                | Ok cap ->
+                    let mutable cleaned = false
+                    let cleanup () =
+                        if not cleaned then
+                            cleaned <- true
+                            revoke cap
+                            bdevBufFree dma
+                            bdevClose h
+                    putS "[BLOCK-CAP] attached partition "
+                    putS name
+                    putS " pi="
+                    putd pi
+                    putS " bs="
+                    putd bs
+                    putS " blocks4k="
+                    putd (int total4k)
+                    putS " wr="
+                    putd (if writable then 1 else 0)
+                    nl ()
+                    Some (cap, cleanup)
+                | Err _ ->
+                    bdevBufFree dma
+                    bdevClose h
+                    None
 #endif

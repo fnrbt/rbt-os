@@ -1169,10 +1169,19 @@ let private runPalProbe (useNet: bool) (useBlk: bool) =
         else noFrozenBuf
     let palPkgSize = if palPkg <> noFrozenBuf then bufFrozenLength palPkg * 1<bytes> else 0<bytes>
     let doneRing = ringCreate 1
-    let palWorker (gate, elf, size, pkg, pkgSize, netOpt, wantBlk, ring) =
+    let palWorker (gate, elf, size, pkg, pkgSize, netOpt, useBlk, ring) =
         if elf <> noFrozenBuf then bufFrozenTake elf |> ignore
         if pkg <> noFrozenBuf then bufFrozenTake pkg |> ignore
-        PalProbe.runWithNetAndBlk gate elf size pkg pkgSize netOpt wantBlk
+        let blkCapOpt, blkCleanup =
+            if useBlk then
+                match BlockCap.ofPartitionName "FSCVM-pgdata" 10000L with
+                | Some (cap, cleanup) -> (Some cap, cleanup)
+                | None ->
+                    putS "[PAL-PROBE] Block/1: FSCVM-pgdata partition not found (RAM fallback)\n"
+                    (None, fun () -> ())
+            else (None, fun () -> ())
+        PalProbe.runWithNetAndBlk gate elf size pkg pkgSize netOpt blkCapOpt
+        blkCleanup ()
         ringTryWriteWake ring 1 |> ignore
     let palAbort child =
         if palElf <> noFrozenBuf then bufFrozenReclaim palElf child

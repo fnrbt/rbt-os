@@ -418,6 +418,8 @@ int rbt_pal_blk_info(uint64_t blk_cap, rbt_pal_blk_info_t *out_info);
 int rbt_pal_blk_read(uint64_t blk_cap, uint64_t lba, uint32_t count, void *dst);
 int rbt_pal_blk_write(uint64_t blk_cap, uint64_t lba, uint32_t count, const void *src);
 int rbt_pal_blk_flush(uint64_t blk_cap);
+int rbt_pal_blk_read_shm(uint64_t blk_cap, uint64_t lba, uint32_t count, int64_t shm_handle, uint64_t shm_offset);
+int rbt_pal_blk_write_shm(uint64_t blk_cap, uint64_t lba, uint32_t count, int64_t shm_handle, uint64_t shm_offset);
 
 /* Capability-scoped Net/1 passive TCP server ABI (IPv4, host byte order ip/port). */
 int64_t rbt_pal_net_tcp_listen(uint64_t net_cap, uint32_t port);

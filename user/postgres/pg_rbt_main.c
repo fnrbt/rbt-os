@@ -127,9 +127,76 @@ static void pg_sleep_ns(void *user, uint64_t ns) {
 /* --------------------------------------------------------------------------
  * Block/1 persistent block device callbacks for PgBlockFs
  * -------------------------------------------------------------------------- */
+#define PG_BLK_SHM_PAGES 16U
+
+static int64_t  g_blk_shm_handle;
+static uint8_t *g_blk_shm_buf;
+static int      g_blk_shm_active;
+
+static void pg_blk_shm_disable(void) {
+    if (g_blk_shm_buf != NULL) {
+        (void)rbt_pal_shm_unmap(g_blk_shm_buf);
+        g_blk_shm_buf = NULL;
+    }
+    if (g_blk_shm_handle > 0) {
+        (void)rbt_pal_shm_close(g_blk_shm_handle);
+        g_blk_shm_handle = 0;
+    }
+    g_blk_shm_active = 0;
+}
+
+static void pg_blk_shm_init(void) {
+    if (g_blk_shm_active) {
+        return;
+    }
+    int64_t h = rbt_pal_shm_create(PG_BLK_SHM_PAGES, RBT_SHM_RIGHT_READ | RBT_SHM_RIGHT_WRITE);
+    if (h <= 0) {
+        printf("[PG-RBT] Block/1 Shm/1 create failed (errno=%d); using copy RPC fallback\n",
+               rbt_pal_errno() ? *rbt_pal_errno() : -1);
+        return;
+    }
+    uint64_t va = 0ULL;
+    if (rbt_pal_shm_map(h, 0ULL, 0U, PG_BLK_SHM_PAGES, RBT_PROT_READWRITE, &va) != 0 || va == 0ULL) {
+        printf("[PG-RBT] Block/1 Shm/1 map failed (errno=%d); using copy RPC fallback\n",
+               rbt_pal_errno() ? *rbt_pal_errno() : -1);
+        (void)rbt_pal_shm_close(h);
+        return;
+    }
+    g_blk_shm_handle = h;
+    g_blk_shm_buf = (uint8_t *)(uintptr_t)va;
+    g_blk_shm_active = 1;
+    printf("[PG-RBT] Block/1 zero-copy Shm/1 active (handle=%" PRId64 ", %u pages = %u KiB)\n",
+           h, PG_BLK_SHM_PAGES, (PG_BLK_SHM_PAGES * PGBLK_BLOCK_SIZE) / 1024U);
+}
+
 static int pal_blk_read_cb(void *ctx, uint64_t lba, uint32_t count, void *buf) {
     (void)ctx;
     if (count == 0U) {
+        return 0;
+    }
+    if (g_blk_shm_active) {
+        uint8_t *dst = (uint8_t *)buf;
+        uint32_t done = 0U;
+        while (done < count) {
+            uint32_t chunk = count - done;
+            if (chunk > PG_BLK_SHM_PAGES) {
+                chunk = PG_BLK_SHM_PAGES;
+            }
+            if (rbt_pal_blk_read_shm(RBT_PAL_BLK_CAP_DEFAULT, lba + (uint64_t)done,
+                                     chunk, g_blk_shm_handle, 0ULL) != 0) {
+                int err = rbt_pal_errno() ? *rbt_pal_errno() : 0;
+                if (err == RBT_ENOSYS || err == RBT_ENOENT) {
+                    printf("[PG-RBT] Block/1 read_shm unavailable (errno=%d); falling back to copy RPC\n", err);
+                    pg_blk_shm_disable();
+                    return (rbt_pal_blk_read(RBT_PAL_BLK_CAP_DEFAULT, lba + (uint64_t)done,
+                                             count - done, dst + (size_t)done * PGBLK_BLOCK_SIZE) == 0) ? 0 : -1;
+                }
+                return -1;
+            }
+            memcpy(dst + (size_t)done * PGBLK_BLOCK_SIZE, g_blk_shm_buf,
+                   (size_t)chunk * PGBLK_BLOCK_SIZE);
+            done += chunk;
+        }
         return 0;
     }
     return (rbt_pal_blk_read(RBT_PAL_BLK_CAP_DEFAULT, lba, count, buf) == 0) ? 0 : -1;
@@ -138,6 +205,31 @@ static int pal_blk_read_cb(void *ctx, uint64_t lba, uint32_t count, void *buf) {
 static int pal_blk_write_cb(void *ctx, uint64_t lba, uint32_t count, const void *buf) {
     (void)ctx;
     if (count == 0U) {
+        return 0;
+    }
+    if (g_blk_shm_active) {
+        const uint8_t *src = (const uint8_t *)buf;
+        uint32_t done = 0U;
+        while (done < count) {
+            uint32_t chunk = count - done;
+            if (chunk > PG_BLK_SHM_PAGES) {
+                chunk = PG_BLK_SHM_PAGES;
+            }
+            memcpy(g_blk_shm_buf, src + (size_t)done * PGBLK_BLOCK_SIZE,
+                   (size_t)chunk * PGBLK_BLOCK_SIZE);
+            if (rbt_pal_blk_write_shm(RBT_PAL_BLK_CAP_DEFAULT, lba + (uint64_t)done,
+                                      chunk, g_blk_shm_handle, 0ULL) != 0) {
+                int err = rbt_pal_errno() ? *rbt_pal_errno() : 0;
+                if (err == RBT_ENOSYS || err == RBT_ENOENT) {
+                    printf("[PG-RBT] Block/1 write_shm unavailable (errno=%d); falling back to copy RPC\n", err);
+                    pg_blk_shm_disable();
+                    return (rbt_pal_blk_write(RBT_PAL_BLK_CAP_DEFAULT, lba + (uint64_t)done,
+                                              count - done, src + (size_t)done * PGBLK_BLOCK_SIZE) == 0) ? 0 : -1;
+                }
+                return -1;
+            }
+            done += chunk;
+        }
         return 0;
     }
     return (rbt_pal_blk_write(RBT_PAL_BLK_CAP_DEFAULT, lba, count, buf) == 0) ? 0 : -1;
@@ -814,6 +906,9 @@ static int mount_pgdata(bool *out_need_boot) {
         ext_dev.read_blocks = pal_blk_read_cb;
         ext_dev.write_blocks = pal_blk_write_cb;
         ext_dev.flush = pal_blk_flush_cb;
+
+        /* Provision reusable 64 KiB zero-copy Shm/1 bounce region (copy RPC fallback if unavailable). */
+        pg_blk_shm_init();
 
         /* Try mounting an existing persistent cluster first (zero format / zero --boot). */
         if (pg_rbt_mount_init_dev(g_pg_mount, &ext_dev, false) == 0) {
