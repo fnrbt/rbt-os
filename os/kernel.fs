@@ -179,7 +179,7 @@ let private ntCapProbe = fwcfgFind "opt/fsc/nt-cap-probe" <> 0
 let private pkgLoaderProbe = fwcfgFind "opt/fsc/pkg-loader-probe" <> 0
 let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
-let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
+let private wallClock = if home || web then BootExt.bootClock (ioPortOf 0x70) else 0L
 let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || vmProbe || vmLiveUrl || pwaUrl || capBench) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
@@ -391,9 +391,7 @@ let private consoleInputs = if desktopInput then [consoleInput.Rx] else nativeIn
 let hdaController = hdaSelect ()
 let private hdaTest = fwcfgFind "opt/fsc/hdatest" <> 0
 let private audioTestGates =
-    if hdaTest && Option.isSome hdaController && uacTestIndex >= 0 && fwcfgFind "opt/fsc/audio-sync" <> 0 then
-        audioTestGateCreate ()
-    else struct (audioTestGateAbsent, audioTestGateAbsent)
+    BootExt.audioTestGates (hdaTest && Option.isSome hdaController && uacTestIndex >= 0 && fwcfgFind "opt/fsc/audio-sync" <> 0)
 let private firmware = wireFirmware usbControllers.Length true
 
 // Wire class owners before starting each USB bus; all buses get independent input and MSC ports.
@@ -419,7 +417,7 @@ let private usbBuses =
         Uac.uacBoot server audioReceive
         if i = uacTestIndex then
             let struct (_, gate) = audioTestGates
-            UacTest.uacTestStart client gate
+            BootExt.uacTestStart client gate
         classes <- { Class = 1; Subclass = 1; Protocol = 0x20; NoticePort = audioNotice } :: classes
         let keyboard = if i = 0 then 3 else 32 + (i - 1) * 2
         let struct (msc, _) = xhciStart bdf bar (List.toArray classes) usbInputs.[i].Tx keyboard (keyboard + 1) false
@@ -916,14 +914,14 @@ let private displayAudio =
     | Some _ -> displayAudioConnect ()
     | None -> struct (displayAudioAbsent, displayAudioAbsent)
 pageInitPatWc ()
-let private recPlan = recPrepare ()
-let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (recCaptureServer recPlan))
+let private recPlan = BootExt.recPrepare ()
+let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (BootExt.recCaptureServer recPlan))
 let private desktopHome = appDesktop && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
 let private rootDisplayLane = gpuWirePort true false false "Desktop Home" 0 0 desktopHome
 let private widgetLane =
     gpuWirePort true false false "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget
 let private nativeLane = gpuWirePort true false false "Managed process" 360 0 rootPair
-let private rootApps = if rootEnv && nativeApps then AppHost.wire () else struct ([||], [||])
+let private rootApps = BootExt.wireRootApps (rootEnv && nativeApps)
 let private initialLane =
     gpuWirePort true false false (if directEditor then "F# editor" else "Home")
         (if mixedDesktop then 8 else 0) (if mixedDesktop then 292 else 0) (home || directEditor)
@@ -986,7 +984,7 @@ let graphics =
         elif fwcfgFind "opt/fsc/compdemo" <> 0 then GpuCompositorDemo
         elif appDesktop || engineScreen || (winProbe && fwcfgFind "opt/fsc/win-left" <> 0) then GpuApplicationDesktop
         else GpuDemoDesktop
-    let renderEnv = if fwcfgFind "opt/fsc/render-probe" <> 0 then BoxProbe.renderEnvironment () else None
+    let renderEnv = if fwcfgFind "opt/fsc/render-probe" <> 0 then BootExt.renderEnvironment () else None
     let struct (_, widgetServer) = widgetLane
     let struct (_, webServer) = webLane
     let ports =
@@ -995,7 +993,7 @@ let graphics =
         elif web && not desktopHome then [| webServer |]
         else [||]
     let struct (_, nativeServer) = nativeLane
-    let struct (_, appServers) = rootApps
+    let appServers = rootApps.Servers
     let ports = if rootPair then Array.append ports [| nativeServer |] else Array.append ports appServers
     let struct (_, initial) = initialLane
     let ports = if home || directEditor then Array.append ports [| initial |] else ports
@@ -1009,7 +1007,7 @@ let graphics =
         | Some p -> p.InputRx :: desktopInputs
         | None -> desktopInputs
     let gpuCapture =
-        match recCaptureServer recPlan with
+        match BootExt.recCaptureServer recPlan with
         | Some s -> Some s
         | None -> VsockDisplay.captureServer vsockDisplayPlan
     gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
@@ -1092,14 +1090,14 @@ igcBoot network.igc None
 tcp6ProbeBoot network.probe network.probeWitness
 #endif
 #if !TCP_PROBE && !FIRMWARE_PROBE
-ndTestBoot network.test network.dummy vnetRestart
+BootExt.ndTestBoot network.test network.dummy vnetRestart
 #endif
 #if NETWORK_PROBE && FIRMWARE_PROBE
 do
     let firmware = wireFirmware 0 false
     let started = storageInitOutWired false 0 0L<sendendpoint> firmware.Storage
     startFirmwareTest started firmware.Test
-    wifiBoot network.iwl network.mt network.wifi firmware.IntelWifi firmware.MediaTekWifi
+    BootExt.wifiBoot network.iwl network.mt network.wifi firmware.IntelWifi firmware.MediaTekWifi
 #endif
 
 #if !NETWORK_PROBE
@@ -1111,13 +1109,13 @@ let private audioGrants =
         let driver = hdaBoot audioServer hdaDisplay bdf device
         if driver <> 0L<procidentity> && hdaTest then
             let struct (gate, _) = audioTestGates
-            hdaTestStart audioClient gate
+            BootExt.hdaTestStart audioClient gate
             None, None
         elif driver <> 0L<procidentity> then
             match hvInput with
             | Some boot when boot.Sound <> 0 ->
                 Some (hvSoundGrant audioClient (boot.Sound <> 3) (boot.Sound = 2) (boot.Sound >= 3)), None
-            | _ when liveWeb -> None, Some (WebAudio.grant audioClient)
+            | _ when liveWeb -> None, BootExt.webAudioGrant audioClient
             | _ -> None, None
         else None, None
     | None -> None, None
@@ -1144,14 +1142,14 @@ if faultProbeKey <> 0 then
     putS "[RING3] divide pid="; putd (int faultPid); nl ()
 let umHostPid = usermodeStartIsolated userBoot
 umLatStart userBoot
-if componentProbe then umComponentStart userBoot.Gate
+if componentProbe then BootExt.componentStart userBoot.Gate
 // One immutable engine image for the initial browser and any launches from Home.
-let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFrozenBuf
-let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else noFrozenBuf
-let private browserCa = if liveWeb || vmLiveUrl || pwaUrl then BrowserApp.readTrustAnchors () else noFrozenBuf
-let private vmLiveImage = if vmLiveUrl || pwaUrl then VmProbe.readImage () else noFrozenBuf
-if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
-if userProcessProbe then UserProcessProbe.run userBoot.Gate
+let private browserImage = if nativeWeb then BootExt.readBrowserImage () else noFrozenBuf
+let private decoderImage = if liveWeb || mediaProbe then BootExt.readDecoderImage () else noFrozenBuf
+let private browserCa = if liveWeb || vmLiveUrl || pwaUrl then BootExt.readBrowserCa () else noFrozenBuf
+let private vmLiveImage = if vmLiveUrl || pwaUrl then BootExt.readVmLiveImage () else noFrozenBuf
+if mediaProbe then BootExt.mediaBootProbe userBoot.Gate decoderImage
+if userProcessProbe then BootExt.userProcessProbe userBoot.Gate
 let private palWantNet = palProbe && fwcfgFind "opt/fsc/pal-net" <> 0
 let private palWantBlk = palProbe && fwcfgFind "opt/fsc/pal-blk" <> 0
 let private palDeferred = palWantNet || palWantBlk
@@ -1209,9 +1207,9 @@ let private runPalProbe (useNet: bool) (useBlk: bool) =
     else
         putS "[PAL-PROBE] FAIL: failed to spawn pal-probe process\n"
 if palProbe && not palDeferred then runPalProbe false false
-if vmProbe then BrowserVmSlots.runProbe userBoot.Gate
-if capBench then CapBench.run userBoot.Gate
-if ntCapProbe then NtCapBridge.bootProbe () |> ignore
+if vmProbe then BootExt.vmProbe userBoot.Gate
+if capBench then BootExt.capBench userBoot.Gate
+if ntCapProbe then BootExt.ntCapProbe ()
 let private bootRboMinterOpt = rboMintAuthority ()
 if Option.isNone bootRboMinterOpt then kernelPanic "rboMintAuthority already claimed"
 let private bootRboMinter =
@@ -1222,7 +1220,7 @@ if pkgLoaderProbe then
     let doneRing = ringCreate 4
     let minter = bootRboMinter
     let pkgProbeWorker (m: RboMinter, ring: int) =
-        PkgLoaderProbe.bootProbeWithMinter m
+        BootExt.pkgLoaderProbe m
         ringTryWriteWake ring 1 |> ignore
     let pid =
         spawnWithWiring "pkg-loader-probe" 0 (heapSize 16777216L<bytes>) 65536L<bytes>
@@ -1233,94 +1231,17 @@ if pkgLoaderProbe then
         sync (Recv doneRing) |> ignore
     else
         putS "[PKG-LOADER-PROBE] FAIL: failed to spawn pkg-loader-probe process\n"
-if dinahShellProbe then DinahShell.bootProbe () |> ignore
-if sshfsProbe then
-    match SshFs.bootProbe () with
-    | Ok msg -> putS msg; nl ()
-    | Error e -> putS "[SSHFS] FAIL: "; putS e; nl ()
-if vmLiveUrl && not rootEnv && not desktopHome then
-    let struct (client, _) = webLane
-    BrowserApp.startVmLiveSized userBoot.Gate wallClock client network.web browserCa fontPack vmLiveImage (BrowserApp.readVmUrl ()) 800 590 0 None |> ignore
-elif web && not rootEnv && not desktopHome then
-    let struct (client, _) = webLane
-    BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
-if sshTerm then
-    match SshTermApp.readBootConfig () with
-    | Some cfg ->
-        let monoBuf =
-            if fontPack = noFrozenBuf then noFrozenBuf
-            else
-                match Fonts.openCatalog fontPack with
-                | Some cat -> SshTermApp.selectMonoFont (Fonts.grant cat (Fonts.filterByGenerics [Fonts.Monospace]))
-                | None -> noFrozenBuf
-        let struct (client, _) = sshLane
-        let netOpt = if cfg.Host = "loopback" || cfg.Host = "demo" then None else Some network.web
-        SshTermApp.start client netOpt monoBuf cfg |> ignore
-        if monoBuf <> noFrozenBuf then bufFrozenRelease monoBuf
-    | None -> ()
+if dinahShellProbe then BootExt.dinahShellProbe ()
+if sshfsProbe then BootExt.sshfsProbe ()
+BootExt.startWebAndSsh vmLiveUrl web rootEnv desktopHome sshTerm userBoot.Gate wallClock webLane sshLane network.web browserCa fontPack vmLiveImage browserImage
 let private coKernelLazy = desktopHome && Option.isSome hvInput && not homeLinux && (fwcfgFind "opt/fsc/hv/eager" = 0)
 let private coKernelTriggerRing = if coKernelLazy then ringCreate 4 else 0
 if desktopHome then
-    let struct (displayClient, _) = rootDisplayLane
-    let defaultSshCfg =
-        match SshTermApp.readBootConfig () with
-        | Some cfg -> cfg
-        | None ->
-            { SshTerm.Config.defaultConfig with
-                User = "rbt"
-                Host = "10.0.100.2"
-                Port = 22
-                Cols = 90
-                Rows = 26
-                HostKeyPin = SshTerm.Config.PinnedSha256 "SHA256:28jRfUxugm29n2vPTlHoTPglExhcOPop//JhcA0nxc8"
-                Auth = SshTerm.Config.PasswordAuth "rbtos" }
-    let initialUrl = if vmLiveUrl then BrowserApp.readVmUrl () else "http://10.0.100.20:8080/"
-    let recTrigger = match recPlan with Some p -> p.Trigger | None -> 0
-    let seedPkg = fwBootObject "opt/fsc/pkg-notes" 8388608
-    let struct (dnElfRaw, dnElfSize) = fwBootPages "opt/fsc/dotnet-app" 16384<pages>
-    let dnElf =
-        if dnElfRaw <> noFrozenBuf then dnElfRaw
-        elif dnElfSize = -1<bytes> then fwBootObject "opt/fsc/dotnet-app" (16384 * 4096)
-        else noFrozenBuf
-    let struct (dnPkgRaw, dnPkgSize) = fwBootPages "opt/fsc/dotnet-app-pkg" 24576<pages>
-    let dnPkg =
-        if dnPkgRaw <> noFrozenBuf then dnPkgRaw
-        elif dnPkgSize = -1<bytes> then fwBootObject "opt/fsc/dotnet-app-pkg" (24576 * 4096)
-        else noFrozenBuf
-    let dnTitle =
-        if dnElf <> noFrozenBuf then
-            let s = PalProbe.readFwStringTrimmed "opt/fsc/dotnet-app-title" 63
-            if s.Length > 0 then s else "Avalonia"
-        else ""
-    if fwcfgFind "opt/fsc/dotnet-app" <> 0 then
-        putS "[DOTNET-APP] boot elf="; putd (if dnElf <> noFrozenBuf then bufFrozenLength dnElf else -1)
-        putS " pkg="; putd (if dnPkg <> noFrozenBuf then bufFrozenLength dnPkg else -1)
-        putS " title="; putS dnTitle; nl ()
-    let bootEnv: DesktopHome.BootEnv =
-        { Display = displayClient
-          Width = 1280
-          Height = 800
-          ThemeName = uiThemeName
-          Gate = userBoot.Gate
-          WallClock = wallClock
-          NetFactory = network.web
-          BrowserCa = browserCa
-          FontPack = fontPack
-          VmImage = vmLiveImage
-          SeedPackage = seedPkg
-          DotnetAppElf = dnElf
-          DotnetAppPkg = dnPkg
-          DotnetAppTitle = dnTitle
-          RboMinter = bootRboMinter
-          RecTrigger = recTrigger
-          CoKernelTriggerRing = coKernelTriggerRing
-          InitialUrl = initialUrl
-          SshCfg = defaultSshCfg }
-    DesktopHome.start bootEnv |> ignore
+    BootExt.startDesktopHome rootDisplayLane uiThemeName userBoot.Gate wallClock network.web browserCa fontPack vmLiveImage bootRboMinter recPlan coKernelTriggerRing vmLiveUrl
 if dinahProbe && not rootEnv then
     let struct (client, _) = widgetLane
-    ForeignApp.boot userBoot.Gate true client
-if capsProbe then ForeignApp.boot userBoot.Gate false gpuNoPort
+    BootExt.bootForeignApp userBoot.Gate true client
+if capsProbe then BootExt.bootForeignApp userBoot.Gate false gpuNoPort
 let private startPager diskBoot =
     let profile =
         if fwcfgFind "opt/fsc/engine" <> 0 then 10
@@ -1330,17 +1251,17 @@ let private startPager diskBoot =
     let limit = if profile = 10 then 16392<pages> elif profile = 8 then 4094<pages> else 34<pages>
     let struct (media, size) = fwBootPages "opt/fsc/pager" limit
     let left, right = if engineScreen then graphics.Guest0, graphics.Guest1 else gpuNoPort, gpuNoPort
-    umPagerStart userBoot.Gate media size profile left right diskBoot
+    BootExt.startPager userBoot.Gate media size profile left right diskBoot
 if pagerProbe && not ntDisksRequested then startPager None
 if ntProbe then
     // RCS1 bundles three separately validated RBP images in one grant.
     let struct (media, size) = fwBootPages "opt/fsc/nt-pages" 8192<pages>
-    umNtStart userBoot.Gate media size
+    BootExt.startNt userBoot.Gate media size
 if winProbe then
     let struct (left, leftSize) = fwBootPages "opt/fsc/win-left" 4094<pages>
     let struct (right, rightSize) = fwBootPages "opt/fsc/win-right" 4094<pages>
     if leftSize = 0<bytes> && rightSize = 0<bytes> then
-        umWinStart userBoot.Gate graphics.Guest0 graphics.Guest1
+        BootExt.startWin userBoot.Gate graphics.Guest0 graphics.Guest1
     else
         // Epoch is an explicit launch input, never a clock-device handle.
         let key = fwcfgFind "opt/fsc/win-epoch"
@@ -1352,8 +1273,8 @@ if winProbe then
             if digit < 0 || digit > 9 then kernelPanic "bad Windows clock grant"
             epoch <- epoch * 10L + int64 digit * 1L<ms>
         if fwcfgByte () <> 0 then kernelPanic "oversized Windows clock grant"
-        umWinAppStart userBoot.Gate graphics.Guest0 left leftSize epoch 1
-        umWinAppStart userBoot.Gate graphics.Guest1 right rightSize epoch 2
+        BootExt.startWinApp userBoot.Gate graphics.Guest0 left leftSize epoch 1
+        BootExt.startWinApp userBoot.Gate graphics.Guest1 right rightSize epoch 2
 
 // --- NVMe / AHCI storage: publish scan and firmware readiness on separate endpoints ---
 type private StorageBoot = { Started: int; HvControl: EndpointCtl; HvReceive: RecvEndpoint }
@@ -1391,43 +1312,18 @@ let private storageBoot =
     if needHvScan then { Started = started; HvControl = ctl; HvReceive = rx }
     else { Started = started; HvControl = 0L<endpointctl>; HvReceive = 0L<recvendpoint> }
 if palProbe && palDeferred then runPalProbe palWantNet palWantBlk
-if home || directEditor then
-    if (home && directEditor) || nativeApps || (rootEnv && (widget || web)) then kernelPanic "choose one initial app"
-    let struct (client, _) = initialLane
-    let installs =
-        if rootEnv then Some (RootEnv.installations (fwcfgFind "opt/fsc/revoke-document" <> 0) (fwcfgFind "opt/fsc/root-resource" <> 0))
-        else None
-    let linux = if homeLinux then HvCompose.linux hvInput hvDiskLabels storageBoot.HvReceive network.guests else None
-    let grants: WebHost.Grants option =
-        if liveWeb then Some { Network = network.web; Decoder = decoderImage; TrustAnchors = browserCa; Audio = browserAudio }
-        else None
-    Home.start client directEditor installs userBoot.Gate linux browserImage grants wallClock initialFreePages
-elif rootEnv then
-    if storageBoot.Started = 0 then kernelPanic "root storage unavailable"
-    if (if rootPair then 1 else 0) + (if web then 1 else 0) + (if nativeApps then 1 else 0) <> 1 then
-        kernelPanic "choose one root desktop"
-    let memory = fwcfgFind "opt/fsc/ephemeral" <> 0
-    if rootPair then
-        let struct (left, _) = widgetLane
-        let struct (right, _) = nativeLane
-        RootEnv.startPair userBoot.Gate left right
-    elif web then
-        let struct (client, _) = webLane
-        RootEnv.startBrowser userBoot.Gate wallClock client memory browserImage
-    else
-        let struct (clients, _) = rootApps
-        RootEnv.startApps clients (AppHost.readPages appFile) memory (fwcfgFind "opt/fsc/revoke-document" <> 0)
+BootExt.startHomeOrRootEnv home directEditor nativeApps rootEnv rootPair widget web liveWeb homeLinux storageBoot.Started appFile initialLane widgetLane nativeLane webLane rootApps userBoot.Gate hvInput hvDiskLabels storageBoot.HvReceive network.guests network.web browserImage decoderImage browserCa browserAudio wallClock initialFreePages
 if not (rootEnv && web) then bufFrozenRelease browserImage
 bufFrozenRelease decoderImage
 bufFrozenRelease browserCa
 bufFrozenRelease fontPack
 bufFrozenRelease vmLiveImage
-let recTriggerRing = recBoot recPlan recVfsRing
+let recTriggerRing = BootExt.recBoot recPlan recVfsRing
 VsockDisplay.boot vsockDisplayPlan
 startFirmwareTest storageBoot.Started firmware.Test
 
 // --- Wi-Fi: wired control, network and per-radio firmware clients ---
-wifiBoot network.iwl network.mt network.wifi firmware.IntelWifi firmware.MediaTekWifi
+BootExt.wifiBoot network.iwl network.mt network.wifi firmware.IntelWifi firmware.MediaTekWifi
 
 // --- Boot APs ---
 bootAPs ()
@@ -1454,7 +1350,7 @@ let conPid =
 putS "[CON] console pid="
 putd (int conPid)
 putS " (type help + Enter)\n"
-if fwcfgFind "opt/fsc/ipc-bench" <> 0 then IpcBench.ipcBenchBoot smpCpusOnline
+if fwcfgFind "opt/fsc/ipc-bench" <> 0 then BootExt.ipcBenchBoot smpCpusOnline
 if fwcfgFind "opt/fsc/mbench" <> 0 then
     let benchPid = spawnProc "heapbench" 0 (heapSize 1048576L<bytes>) 0L<bytes> rtNativeHeapBenchWorker
     if int benchPid = 0 then kernelPanic "native heap benchmark spawn"
@@ -1464,13 +1360,13 @@ tpdStart touchpadInput.Tx
 ecStart bootAcpi.Ec
 btnStart buttonInput.Tx bootAcpi.Buttons
 
-if fwcfgFind "opt/fsc/buf-regions" <> 0 then bufRegionTestBoot ()
-if fwcfgFind "opt/fsc/facet-lab" <> 0 then FacetLab.boot ()
-if fwcfgFind "opt/fsc/app-probe" <> 0 then AppProbe.boot ()
-if fwcfgFind "opt/fsc/box" <> 0 then BoxProbe.boot ()
+if fwcfgFind "opt/fsc/buf-regions" <> 0 then BootExt.bufRegionTestBoot ()
+if fwcfgFind "opt/fsc/facet-lab" <> 0 then BootExt.facetLabBoot ()
+if fwcfgFind "opt/fsc/app-probe" <> 0 then BootExt.appProbeBoot ()
+if fwcfgFind "opt/fsc/box" <> 0 then BootExt.boxProbeBoot ()
 
 // --- Hypervisor: a VMM proc per guest, only with fw_cfg opt/fsc/hv (track H) ---
-hvNetTestBoot network.hvTest0 network.hvTest1
+BootExt.hvNetTestBoot network.hvTest0 network.hvTest1
 let private hvLaunched =
     if homeLinux then true
     elif needHvScan && storageBoot.Started = 0 then
@@ -1526,7 +1422,7 @@ let main () : int64 =
     preemptTestStart ()
     apSignalReady ()
     pageGuardTestStart ()
-    lineTestStart ()
+    BootExt.lineTestStart ()
     dmaWmb ()
     putS "[RBT] Ready.\n"
     kernelSchedule ()

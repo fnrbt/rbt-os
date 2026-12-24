@@ -1,0 +1,26 @@
+# Extracted test probes, demos, benchmarks, and embedded test blobs.
+# These are excluded from the pure-OS kernel manifest (os/files.txt) and
+# included in the full desktop/probe manifest (os/files_desktop.txt).
+# To run individual probes in a custom build, use os/files_desktop.txt or
+# layer the needed files + os/boot_ext_desktop.fs before os/kernel.fs.
+os/buf_region_test.fs
+os/facet_lab.fs
+os/app_probe.fs
+os/gkp_samples.fs
+os/gt_test.fs
+os/ndtest.fs
+os/hda_test.fs
+os/uac_test.fs
+os/user_process_probe.fs
+os/hv_nettest.fs
+user/browser/VmProbe.fs
+os/pkg_loader_probe.fs
+os/linetest.fs
+os/wifitest.fs
+os/ipc_bench.fs
+os/cap_bench.fs
+user/boxes/WasmMemory.fs
+user/boxes/BoxProbe.fs
+os/user_blobs.fs
+os/component_images.fs
+os/operator_image.fs

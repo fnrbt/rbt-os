@@ -14,7 +14,8 @@ open Base
 open Page
 open Ipc
 open Proc
-open ShellWire
+
+let private pack (op: int) (payload: int64) = (int64 op <<< 56) ||| (payload &&& 0x00FFFFFFFFFFFFFFL)
 
 [<Literal>]
 let entryName = "__managed_v1_app_pkg_1"
