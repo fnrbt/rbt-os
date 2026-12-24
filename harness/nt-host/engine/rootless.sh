@@ -46,6 +46,11 @@ sed -f - "$ntuser/windc.c" > windc.c.new <<'SED'
          rect.right  -= TopLevel->rcWindow.left;\
          rect.bottom -= TopLevel->rcWindow.top;\
       }
+162a\
+  else\
+  {\
+      RbtRootlessRestoreDC(hDC, NULL, FALSE);\
+  }
 196a\
    PWND RootlessTop = NULL;\
    PSURFACE RootlessSurface = NULL;\
@@ -85,7 +90,10 @@ sed -f - "$ntuser/windc.c" > windc.c.new <<'SED'
 297a\
    if (RbtRootlessIsEnabled())\
    {\
-      RbtRootlessRestoreDC(dce->hDC, dce->pwndOrg, TRUE);\
+      if (dce->DCXFlags & DCX_CACHE)\
+         RbtRootlessRestoreDC(dce->hDC, dce->pwndOrg, TRUE);\
+      else\
+         RbtRootlessMarkDirty(dce->pwndOrg, NULL);\
    }\
 
 663a\
@@ -127,4 +135,20 @@ sed -f - "$ntuser/window.c" > window.c.new <<'SED'
 #include "rootless.h"
 2982a\
    if (RbtRootlessIsEnabled()) RbtRootlessDestroyWindow(Window);
+SED
+
+ntgdi=$1/win32ss/gdi/ntgdi
+(cd "$ntgdi" && sha256sum -c --quiet - <<'EOF'
+e1b1db9f45dd3304b41865607d05311eb1a3a6baa0682ffb2f105ccb2d465b34  dclife.c
+EOF
+)
+sed -f - "$ntgdi/dclife.c" > dclife.c.new <<'SED'
+11a\
+#include "rootless.h"
+558c\
+        if (pdcFirst->ppdev->pSurface != pdcFirst->dclevel.pSurface &&\
+            !RbtRootlessIsRedirectedSurface(pdcFirst->BaseObject.hHmgr, pdcFirst->dclevel.pSurface))
+589c\
+        if (pdcSecond->ppdev->pSurface != pdcSecond->dclevel.pSurface &&\
+            !RbtRootlessIsRedirectedSurface(pdcSecond->BaseObject.hHmgr, pdcSecond->dclevel.pSurface))
 SED

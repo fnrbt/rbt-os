@@ -48,6 +48,7 @@ typedef struct _RBT_ROOTLESS_WINDOW
     BOOLEAN Visible;
     BOOLEAN Dirty;
     RECTL DirtyRect;
+    ULONG ZOrder;
     BOOLEAN Active;
 } RBT_ROOTLESS_WINDOW, *PRBT_ROOTLESS_WINDOW;
 
@@ -103,7 +104,14 @@ BOOLEAN NTAPI RbtRootlessDequeueInput(RBT_ROOTLESS_INPUT *OutInput);
 
 BOOLEAN NTAPI RbtRootlessRedirectDC(HDC hDC, PWND Wnd, PWND *OutTopLevel);
 VOID NTAPI RbtRootlessRestoreDC(HDC hDC, PWND Wnd, BOOLEAN MarkDirty);
+BOOLEAN NTAPI RbtRootlessIsRedirectedSurface(HDC hDC, PSURFACE Surface);
 
 BOOLEAN NTAPI RbtRootlessSelfTest(VOID);
+
+ULONG NTAPI RbtRootlessCompositeTo(PVOID DstBase,
+                                   ULONG DstWidth,
+                                   ULONG DstHeight,
+                                   ULONG DstStride,
+                                   ULONG BgColor);
 
 #endif /* RBT_ROOTLESS_H */

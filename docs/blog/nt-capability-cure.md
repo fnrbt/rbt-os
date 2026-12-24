@@ -268,3 +268,20 @@ For the final published article, five short, reproducible visual beats will carr
 3. **Beat 3 — "Namespace Isolation & Nested Job Cascade":** Show two `CapSession`s trying to open each other's `\BaseNamedObjects` event (`STATUS_OBJECT_NAME_NOT_FOUND`), mount an attenuated `SharedEventGrant`, then call `terminateJob` on a parent Job Object and display the exact `UserProcess.Domain` budget returning to 100%.
 4. **Beat 4 — "System Linux Next to System NT":** Side-by-side desktop shot showing a **System Linux** / **Ephemeral Linux** window (forced SSD badge from `rbt-composit`) next to a ring-3 NT window — highlighting the identical symmetry (stateless, unprivileged service, disposable tier, immutable read-only code sharing).
 5. **Beat 5 — "The Honest Gap Board":** Put the measured `ntdll.def` (`33` vs `494` imports, `467` missing, `743` `w32ksvc64` slots) on screen as a concrete engineering checklist leading toward `mspaint`, `wordpad`, `7-Zip`, `SumatraPDF`, and `PuTTY` — ending on why `NtDeviceIoControlFile` + `Nt*JobObject` + Powerbox `comdlg32` give the biggest security-per-syscall payoff.
+
+---
+
+## 8. Live KVM Proof (Dual Ring-3 Rootless Win32)
+
+Verified live on `vst` KVM (`ee3ba501b40aac25785e/BOOTX64.EFI` + rebuilt `engine.pages`, 13,377 pages, 49s, `scripts/record_rootless_nt_demo.py`, 128 frames):
+
+- **Both isolated ring-3 NT executives (`mode=10` and `mode=11`) passed:**
+  - `RBT CapSymbiosis: PASS (RbtCap + Powerbox + LiveRevoke + DomainNS)`
+  - `RBT Rootless: PASS (2 toplevels + popup + zero bleed + resize + destroy)`
+- **Key `win32k` redirector discovery:** ReactOS's `DC_vPrepareDCsForBlit` (`dclife.c:558,589`) resets `pdc->dclevel.pSurface` back to `ppdev->pSurface` whenever `dctype == DCTYPE_DIRECT`. Guarding both checks with `!RbtRootlessIsRedirectedSurface(hDC, pdc->dclevel.pSurface)` keeps GDI rendering locked onto each top-level `HWND`'s isolated `BMF_32BPP | BMF_TOPDOWN` `SURFOBJ`.
+- **Live window composition over dark `#131A26` canvas (zero ReactOS desktop wallpaper, zero `explorer.exe`):**
+  - `rbtlogon.exe` Editor (`sid=1024`, `role=1`, `652x492 @(0,0)`, `#3B82F6` blue top-level border) in both domains, with live typing in domain 0 (`"Rootless Win32 on rbt-os!"`).
+  - `calc.exe` (`sid=1281`, `role=1`, `260x253 @(0,0)`, `#3B82F6` blue border) launched independently in both domains (`42.` in domain 0, `1379.` in domain 1).
+  - `notepad.exe` (`pid 160` in domain 0) opened its **File** popup menu (`sid=1538`, `role=2`, `167x160 @(27,65)`, `#10B981` emerald popup border); pressing `Esc` emitted `DESTROY sid=1538`.
+- **Known follow-ups observed in the capture:**
+  - `notepad.exe`'s own main top-level window did not emit `[ROOTLESS] CREATE` in this run even though its File popup menu did (`sid=1538`), and the bottom ~60px of the `167x160` menu popup backing remained black (unpainted after zero-init before menu shrink/draw).

@@ -131,7 +131,10 @@ def launch_inputs(cache, images, pages, stage, media, session):
         print(f'{name}: {base:#014x}-{base + size:#014x} entry RVA {entry:#x}')
     symbols = subprocess.check_output(['llvm-nm', '--defined-only', stage / 'win32k.sys'], text=True)
     probe = code_symbol(symbols, 'RbtProbeDisplay', images['win32k.sys'], pages)
-    struct.pack_into('<IQ', inventory, 0x1fc, int(session), probe)
+    rl_enable = code_symbol(symbols, 'RbtRootlessSetEnabled', images['win32k.sys'], pages)
+    rl_selftest = code_symbol(symbols, 'RbtRootlessSelfTest', images['win32k.sys'], pages)
+    rl_composite = code_symbol(symbols, 'RbtRootlessCompositeTo', images['win32k.sys'], pages)
+    struct.pack_into('<IQQQQ', inventory, 0x1fc, int(session), probe, rl_enable, rl_selftest, rl_composite)
     if len(media) > 8 + 64 * 112:
         raise ValueError('volume directory exceeds the file grant count')
     for offset in (0, PAGE):

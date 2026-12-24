@@ -133,7 +133,7 @@ let private readInput (s: Client) n =
     input
 
 let private awaitConfigure (s: Client) =
-    let deadline = deadlineInMs 500L<ms>
+    let deadline = deadlineInMs 5000L<ms>
     let mutable count = 0
     let mutable waiting = true
     // Old-generation records can still be in the event ring after reset.

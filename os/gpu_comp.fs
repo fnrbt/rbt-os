@@ -2175,7 +2175,7 @@ let gpuClose (client: GpuClient) =
 let gpuOpen port =
     let connection = { Port = port }
     if gpuPortAvailable port then
-        if endpointTrySend port.Send 0 <> 1 || syncUntil (endpointRecvEvent port.Reply) (deadlineInMs 4000L<ms>) <> 3 then
+        if endpointTrySend port.Send 0 <> 1 || syncUntil (endpointRecvEvent port.Reply) (deadlineInMs 12000L<ms>) <> 3 then
             gpuClose connection
     connection
 
@@ -2214,12 +2214,12 @@ let private gpuCallWithin budget (client: GpuClient) msg buf =
             -1
         else reply - 2
 
-let gpuCall client msg buf = gpuCallWithin 4000L<ms> client msg buf
+let gpuCall client msg buf = gpuCallWithin 12000L<ms> client msg buf
 
 // Creating the initial window is part of connecting. The GPU can still be
 // rendering the console's boot backlog after acknowledging the open.
-let gpuCreateWindow client msg = gpuCallWithin 4000L<ms> client msg 0
-let gpuFirstPresent client msg buf = gpuCallWithin 4000L<ms> client msg buf
+let gpuCreateWindow client msg = gpuCallWithin 12000L<ms> client msg 0
+let gpuFirstPresent client msg buf = gpuCallWithin 12000L<ms> client msg buf
 
 let gpuDestroyWindow client sid =
     let m = msgAlloc COMP_SURF_DESTROY_SIZE

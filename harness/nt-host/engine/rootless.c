@@ -267,6 +267,7 @@ static VOID RbtRootlessDestroySlotLocked(PRBT_ROOTLESS_WINDOW Entry,
                                          HBITMAP *OutBitmap,
                                          PSURFACE *OutSurface)
 {
+    DbgPrint("[ROOTLESS] DESTROY sid=%lu hwnd=%p\n", Entry->SurfaceId, Entry->Hwnd);
     *OutBitmap = Entry->Bitmap;
     *OutSurface = Entry->Surface;
     RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_DESTROY, Entry);
@@ -542,7 +543,13 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
 
     if (Created)
     {
+        Entry->ZOrder = 0xFFFFU;
         RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_CREATE, Entry);
+        DbgPrint("[ROOTLESS] CREATE sid=%lu hwnd=%p role=%lu %lux%lu @(%ld,%ld) owner=%lu\n",
+                 Entry->SurfaceId, Entry->Hwnd, Entry->Role,
+                 Entry->Width, Entry->Height,
+                 Entry->ScreenRect.left, Entry->ScreenRect.top,
+                 Entry->OwnerSurfaceId);
         if (Entry->OwnerHwnd != NULL)
             RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_POPUP_POS, Entry);
         if (Entry->Visible)
@@ -551,7 +558,11 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
     else
     {
         if (Resized)
+        {
             RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_RESIZE, Entry);
+            DbgPrint("[ROOTLESS] RESIZE sid=%lu hwnd=%p %lux%lu\n",
+                     Entry->SurfaceId, Entry->Hwnd, Entry->Width, Entry->Height);
+        }
         if (Entry->Visible != PrevVisible)
         {
             RbtRootlessEmitEventLocked(Entry->Visible
@@ -565,6 +576,26 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
              Entry->OwnerSurfaceId != PrevOwnerSurfaceId))
         {
             RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_POPUP_POS, Entry);
+        }
+    }
+
+    /* Snapshot exact Win32 top-level z-order (0 = frontmost) so the
+     * non-Win32 compositor pump never needs to touch ntuser state. */
+    {
+        ULONG i, Z = 0;
+        PWND Desktop = RbtRootlessDesktop();
+        PWND Walk = Desktop ? Desktop->spwndChild : NULL;
+        for (i = 0; i < RBT_ROOTLESS_MAX_WINDOWS; i++)
+        {
+            if (g_Windows[i].Active)
+                g_Windows[i].ZOrder = 0xFFFFU;
+        }
+        for (i = 0; Walk && i < 1024; i++, Walk = Walk->spwndNext)
+        {
+            HWND WalkHwnd = UserHMGetHandle(Walk);
+            PRBT_ROOTLESS_WINDOW Slot = RbtRootlessFindByHwndLocked(WalkHwnd);
+            if (Slot && Slot->ZOrder == 0xFFFFU)
+                Slot->ZOrder = Z++;
         }
     }
     RbtRootlessUnlock();
@@ -884,6 +915,28 @@ VOID NTAPI RbtRootlessRestoreDC(HDC hDC, PWND Wnd, BOOLEAN MarkDirty)
         RbtRootlessMarkDirty(Wnd, NULL);
 }
 
+BOOLEAN NTAPI RbtRootlessIsRedirectedSurface(HDC hDC, PSURFACE Surface)
+{
+    ULONG i;
+    BOOLEAN Match = FALSE;
+
+    if (!g_RootlessEnabled || !hDC || !Surface)
+        return FALSE;
+
+    RbtRootlessLock();
+    for (i = 0; i < RBT_ROOTLESS_MAX_DC_REDIRECTS; i++)
+    {
+        const RBT_ROOTLESS_DC_REDIRECT *Rec = &g_DcRedirects[i];
+        if (Rec->Active && Rec->hDC == hDC && Rec->Surface == Surface)
+        {
+            Match = TRUE;
+            break;
+        }
+    }
+    RbtRootlessUnlock();
+    return Match;
+}
+
 static ULONG RbtRootlessCountActiveLocked(VOID)
 {
     ULONG i, Count = 0;
@@ -892,6 +945,186 @@ static ULONG RbtRootlessCountActiveLocked(VOID)
         if (g_Windows[i].Active)
             Count++;
     }
+    return Count;
+}
+
+static BOOLEAN RbtRootlessShouldDrawBefore(const RBT_ROOTLESS_WINDOW *A,
+                                           const RBT_ROOTLESS_WINDOW *B)
+{
+    BOOLEAN APopup, BPopup;
+    if (A->ZOrder != B->ZOrder)
+        return A->ZOrder > B->ZOrder;
+    APopup = (A->Role == RBT_ROOTLESS_ROLE_POPUP);
+    BPopup = (B->Role == RBT_ROOTLESS_ROLE_POPUP);
+    if (APopup != BPopup)
+        return !APopup;
+    return A->SurfaceId < B->SurfaceId;
+}
+
+static VOID RbtRootlessDrawBorderClipped(PVOID DstBase,
+                                         ULONG DstWidth,
+                                         ULONG DstHeight,
+                                         ULONG DstStride,
+                                         LONG X,
+                                         LONG Y,
+                                         ULONG Width,
+                                         ULONG Height,
+                                         ULONG Color)
+{
+    LONG OuterLeft = X - 2;
+    LONG OuterTop = Y - 2;
+    LONG OuterRight = X + (LONG)Width + 2;
+    LONG OuterBottom = Y + (LONG)Height + 2;
+    LONG InnerLeft = X;
+    LONG InnerTop = Y;
+    LONG InnerRight = X + (LONG)Width;
+    LONG InnerBottom = Y + (LONG)Height;
+    LONG ClampLeft = OuterLeft < 0 ? 0 : OuterLeft;
+    LONG ClampTop = OuterTop < 0 ? 0 : OuterTop;
+    LONG ClampRight = OuterRight > (LONG)DstWidth ? (LONG)DstWidth : OuterRight;
+    LONG ClampBottom = OuterBottom > (LONG)DstHeight ? (LONG)DstHeight : OuterBottom;
+    LONG Row, Col;
+
+    for (Row = ClampTop; Row < ClampBottom; Row++)
+    {
+        PULONG DstRow = (PULONG)((PUCHAR)DstBase + (ULONG)Row * DstStride);
+        BOOLEAN InInnerY = (Row >= InnerTop && Row < InnerBottom);
+        if (!InInnerY)
+        {
+            for (Col = ClampLeft; Col < ClampRight; Col++)
+                DstRow[Col] = Color;
+        }
+        else
+        {
+            LONG LeftEnd = InnerLeft < ClampRight ? InnerLeft : ClampRight;
+            LONG RightStart = InnerRight > ClampLeft ? InnerRight : ClampLeft;
+            for (Col = ClampLeft; Col < LeftEnd; Col++)
+                DstRow[Col] = Color;
+            for (Col = RightStart; Col < ClampRight; Col++)
+                DstRow[Col] = Color;
+        }
+    }
+}
+
+ULONG NTAPI RbtRootlessCompositeTo(PVOID DstBase,
+                                   ULONG DstWidth,
+                                   ULONG DstHeight,
+                                   ULONG DstStride,
+                                   ULONG BgColor)
+{
+    ULONG Order[RBT_ROOTLESS_MAX_WINDOWS];
+    ULONG OrderCount = 0;
+    ULONG Count = 0;
+    ULONG i, j;
+
+    if (!DstBase || DstWidth == 0 || DstHeight == 0 ||
+        DstStride < DstWidth * sizeof(ULONG))
+    {
+        return 0;
+    }
+
+    for (i = 0; i < DstHeight; i++)
+    {
+        PULONG Row = (PULONG)((PUCHAR)DstBase + i * DstStride);
+        for (j = 0; j < DstWidth; j++)
+            Row[j] = BgColor;
+    }
+
+    RbtRootlessLock();
+    for (i = 0; i < RBT_ROOTLESS_MAX_WINDOWS; i++)
+    {
+        const RBT_ROOTLESS_WINDOW *Entry = &g_Windows[i];
+        if (Entry->Active && Entry->Visible && Entry->Bits &&
+            Entry->Width > 0 && Entry->Height > 0)
+        {
+            Order[OrderCount++] = i;
+        }
+    }
+
+    for (i = 1; i < OrderCount; i++)
+    {
+        ULONG Key = Order[i];
+        j = i;
+        while (j > 0 &&
+               RbtRootlessShouldDrawBefore(&g_Windows[Key], &g_Windows[Order[j - 1]]))
+        {
+            Order[j] = Order[j - 1];
+            j--;
+        }
+        Order[j] = Key;
+    }
+
+    for (i = 0; i < OrderCount; i++)
+    {
+        RBT_ROOTLESS_WINDOW *Entry = &g_Windows[Order[i]];
+        LONG DestX = Entry->ScreenRect.left;
+        LONG DestY = Entry->ScreenRect.top;
+        LONG SrcX = 0, SrcY = 0;
+        LONG CopyLeft, CopyTop, CopyRight, CopyBottom;
+        ULONG CopyW, CopyH, Row;
+        ULONG BorderColor;
+
+        if (Entry->OwnerSurfaceId != 0)
+        {
+            PRBT_ROOTLESS_WINDOW Owner = RbtRootlessFindByIdLocked(Entry->OwnerSurfaceId);
+            if (Owner)
+            {
+                DestX = Owner->ScreenRect.left + Entry->RelX;
+                DestY = Owner->ScreenRect.top + Entry->RelY;
+            }
+        }
+
+        if (Entry->Role == RBT_ROOTLESS_ROLE_POPUP)
+            BorderColor = 0x0010B981U;
+        else if (Entry->Role == RBT_ROOTLESS_ROLE_DIALOG)
+            BorderColor = 0x00F59E0BU;
+        else
+            BorderColor = 0x003B82F6U;
+
+        RbtRootlessDrawBorderClipped(DstBase, DstWidth, DstHeight, DstStride,
+                                     DestX, DestY, Entry->Width, Entry->Height,
+                                     BorderColor);
+
+        CopyLeft = DestX;
+        CopyTop = DestY;
+        CopyRight = DestX + (LONG)Entry->Width;
+        CopyBottom = DestY + (LONG)Entry->Height;
+
+        if (CopyLeft < 0)
+        {
+            SrcX = -CopyLeft;
+            CopyLeft = 0;
+        }
+        if (CopyTop < 0)
+        {
+            SrcY = -CopyTop;
+            CopyTop = 0;
+        }
+        if (CopyRight > (LONG)DstWidth)
+            CopyRight = (LONG)DstWidth;
+        if (CopyBottom > (LONG)DstHeight)
+            CopyBottom = (LONG)DstHeight;
+
+        if (CopyLeft < CopyRight && CopyTop < CopyBottom)
+        {
+            CopyW = (ULONG)(CopyRight - CopyLeft);
+            CopyH = (ULONG)(CopyBottom - CopyTop);
+            for (Row = 0; Row < CopyH; Row++)
+            {
+                const UCHAR *SrcRow = (const UCHAR *)Entry->Bits +
+                                      (ULONG)(SrcY + (LONG)Row) * Entry->Stride +
+                                      (ULONG)SrcX * sizeof(ULONG);
+                PUCHAR DstRow = (PUCHAR)DstBase +
+                                (ULONG)(CopyTop + (LONG)Row) * DstStride +
+                                (ULONG)CopyLeft * sizeof(ULONG);
+                RtlCopyMemory(DstRow, SrcRow, CopyW * sizeof(ULONG));
+            }
+            Entry->Dirty = FALSE;
+            Count++;
+        }
+    }
+    RbtRootlessUnlock();
+
     return Count;
 }
 
@@ -1108,5 +1341,7 @@ cleanup:
     g_TestDesktopOverride = PrevDeskOverride;
     g_RootlessEnabled = PrevEnabled;
     ExFreePoolWithTag(Ctx, RBT_ROOTLESS_POOL_TAG);
+    if (Ok)
+        DbgPrint("RBT Rootless: PASS (2 toplevels + popup + zero bleed + resize + destroy)\n");
     return Ok;
 }

@@ -154,6 +154,7 @@ SED
     stage windc.c.new windc.c
     stage winpos.c.new winpos.c
     stage window.c.new window.c
+    stage dclife.c.new dclife.c
     # Attaching changes only the root, not the calling thread's GS.
     sed '13a\extern VOID NTAPI RbtSwapProcessRoot(PKPROCESS, PKPROCESS);
          56i\    extern SIZE_T NTAPI RbtKernelStackSize(BOOLEAN);\n    StackLimit = (PUCHAR)StackBase - RbtKernelStackSize(TRUE);
@@ -175,7 +176,7 @@ SED
     for unit in boot.c pool.c loader.c registry.c hive.c hive.h processor.h platform.cmake projection.c projection.h proof.c \
                 graphics.c client.c io.c stacks.c roots.c workers.c child.c nls.c parameters.c interrupts.c \
                 video.c video_settings.c video_probe.c volume.c volume.h documents.c documents.h disk.c disk.h input.c input.h logon.c \
-                rootless.c rootless.h; do
+                rbtcap.c rbtcap.h rootless.c rootless.h; do
         stage "$here/$unit" "$unit"
     done
     cmake -G Ninja -S "$cache/src" -B out -DCMAKE_TOOLCHAIN_FILE="$cache/src/toolchain-gcc.cmake" \

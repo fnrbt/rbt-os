@@ -142,6 +142,17 @@ VOID NTAPI RbtPhaseOne(PVOID context)
         (!RbtStartDisk() || !RbtDiskProof())) exit_instance(102);
     if (RbtCall(0x0c700000 | identity)) exit_instance(53);
     if (!RbtLoadGraphics()) exit_instance(48);
+    {
+        typedef VOID (NTAPI *RL_ENABLE)(BOOLEAN);
+        typedef BOOLEAN (NTAPI *RL_SELFTEST)(VOID);
+        RL_SELFTEST rl_selftest = *(RL_SELFTEST const *)0x8000e00210ULL;
+        RL_ENABLE rl_enable = *(RL_ENABLE const *)0x8000e00208ULL;
+        if (!rl_selftest || !rl_selftest()) exit_instance(106);
+        if (RBT_DESKTOP_BOOT) {
+            if (!rl_enable) exit_instance(106);
+            rl_enable(TRUE);
+        }
+    }
     if (RbtCall(0x0c500000 | identity)) exit_instance(49);
     if (!RbtProveClient()) exit_instance(50);
     if (RbtCall(0x0c600000 | identity)) exit_instance(51);
@@ -224,14 +235,16 @@ VOID NTAPI RbtPhaseOne(PVOID context)
             if (!RbtVideoSurface(display, &surface, &size) || size != width * height * sizeof(ULONG))
                 exit_instance(99);
             if (RbtCall(0x0ce60000 | identity)) exit_instance(98);
-        }
-        if (RbtCall(0x0d000000)) exit_instance(94);
-        if (desktop) {
+            if (RbtCall(0x0d000000)) exit_instance(94);
             LONG64 connected = RbtCall(0x39000001);
             if (connected < 0 || connected > 1) exit_instance(74);
             if (connected) {
+                typedef ULONG (NTAPI *RL_COMPOSITE)(PVOID, ULONG, ULONG, ULONG, ULONG);
+                RL_COMPOSITE rl_composite = *(RL_COMPOSITE const *)0x8000e00218ULL;
+                if (!rl_composite) exit_instance(106);
                 /* The input and graphics threads run ahead of this pump. */
                 KeSetPriorityThread(KeGetCurrentThread(), LOW_PRIORITY + 1);
+                rl_composite(surface, width, height, width * sizeof(ULONG), 0x00131A26U);
                 if (!RbtPresentVideo(display)) exit_instance(75);
                 if (RbtCall(0x0ce70000 | identity)) exit_instance(98);
                 ULONG paint = 0;
@@ -249,6 +262,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
                         paint = 2;
                     }
                     if (!event && (paint || ((now - lastPaint) & 0x3fffffff) >= 100)) {
+                        rl_composite(surface, width, height, width * sizeof(ULONG), 0x00131A26U);
                         if (!RbtPresentVideo(display)) exit_instance(77);
                         lastPaint = now;
                         if (paint) --paint;
@@ -257,6 +271,8 @@ VOID NTAPI RbtPhaseOne(PVOID context)
             }
             ObDereferenceObject(display);
             if (!RbtSaveHives()) exit_instance(103);
+        } else {
+            if (RbtCall(0x0d000000)) exit_instance(94);
         }
         if (RbtCall(0x0f000000 | identity)) exit_instance(94);
         exit_instance(0);
