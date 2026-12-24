@@ -17,6 +17,72 @@ public sealed class RbtOsPlatformTests
     private static bool s_initialized;
     private static InMemoryRbtOsSurfaceTransport? s_transport;
     private static MainWindow? s_window;
+    private static FixtureFontProvider? s_fontProvider;
+
+    private sealed class FixtureFontProvider : IRbtOsFontProvider
+    {
+        private readonly Dictionary<int, (RbtOsFontFaceInfo Info, byte[] Bytes)> _faces = new();
+        public int ReadCalls { get; private set; }
+        public int MaxChunkRequested { get; private set; }
+        public int OpenCount { get; private set; }
+        public int DisposeCount { get; private set; }
+
+        public bool IsAvailable => true;
+        public string? LastError => null;
+
+        public FixtureFontProvider()
+        {
+            AddFixture(3, "Liberation Sans", 400, false, "Avalonia.RbtOs.Tests.Fonts.LiberationSans-Regular.ttf");
+            AddFixture(4, "Liberation Sans", 700, false, "Avalonia.RbtOs.Tests.Fonts.LiberationSans-Bold.ttf");
+            AddFixture(5, "Liberation Mono", 400, false, "Avalonia.RbtOs.Tests.Fonts.LiberationMono-Regular.ttf");
+            AddFixture(6, "Liberation Mono", 700, false, "Avalonia.RbtOs.Tests.Fonts.LiberationMono-Bold.ttf");
+        }
+
+        private void AddFixture(int handle, string family, int weight, bool italic, string resourceName)
+        {
+            var asm = typeof(RbtOsPlatformTests).Assembly;
+            using var stream = asm.GetManifestResourceStream(resourceName)
+                ?? throw new InvalidOperationException($"Missing test fixture '{resourceName}'.");
+            using var ms = new MemoryStream();
+            stream.CopyTo(ms);
+            _faces[handle] = (new RbtOsFontFaceInfo(handle, family, weight, italic), ms.ToArray());
+        }
+
+        public IReadOnlyList<RbtOsFontFaceInfo> ListFaces() =>
+            _faces.Values.OrderBy(f => f.Info.Handle).Select(f => f.Info).ToArray();
+
+        public RbtOsFontFaceInfo? DefaultFace() => _faces[3].Info;
+
+        public RbtOsFontFaceInfo? MatchFace(string spec) =>
+            spec.Contains("mono", StringComparison.OrdinalIgnoreCase) ? _faces[5].Info : _faces[3].Info;
+
+        public IRbtOsBlob? OpenFace(int handle)
+        {
+            if (!_faces.TryGetValue(handle, out var entry))
+                return null;
+            OpenCount++;
+            return new InMemoryRbtOsBlob(
+                entry.Bytes,
+                "font/ttf",
+                onRead: (_, len) =>
+                {
+                    ReadCalls++;
+                    if (len > MaxChunkRequested)
+                        MaxChunkRequested = len;
+                },
+                onDispose: () => DisposeCount++);
+        }
+    }
+
+    private sealed class UnavailableFontProvider : IRbtOsFontProvider
+    {
+        public bool IsAvailable => false;
+        public string? LastError => "simulated missing Fonts/1 capability";
+        public IReadOnlyList<RbtOsFontFaceInfo> ListFaces() => Array.Empty<RbtOsFontFaceInfo>();
+        public RbtOsFontFaceInfo? DefaultFace() => null;
+        public RbtOsFontFaceInfo? MatchFace(string spec) => null;
+        public IRbtOsBlob? OpenFace(int handle) => null;
+    }
 
     private static (InMemoryRbtOsSurfaceTransport Transport, MainWindow Window, RbtOsPlatformRuntime Runtime) EnsureDemoInitialized()
     {
@@ -24,6 +90,8 @@ public sealed class RbtOsPlatformTests
         {
             if (!s_initialized)
             {
+                s_fontProvider = new FixtureFontProvider();
+                RbtOsPlatform.DefaultFontProvider = s_fontProvider;
                 s_transport = new InMemoryRbtOsSurfaceTransport(960, 640);
                 var builder = Program.BuildAvaloniaApp(s_transport, 960, 640);
                 var lifetime = new ClassicDesktopStyleApplicationLifetime();
@@ -215,7 +283,63 @@ public sealed class RbtOsPlatformTests
     }
 
     [Fact]
-    public void FontManager_ResolvesMonospaceAndProportionalEmbeddedFonts()
+    public void AvaloniaRbtOsAssembly_HasNoEmbeddedTtfResources()
+    {
+        var resources = typeof(RbtOsFontManagerImpl).Assembly.GetManifestResourceNames();
+        Assert.DoesNotContain(resources, r => r.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void FontManager_LoadsSystemFontsViaChunkedBlobReads_AndDisposesHandles()
+    {
+        var (_, _, runtime) = EnsureDemoInitialized();
+        var fontManager = runtime.FontManager;
+        Assert.True(fontManager.HasFontsCapability);
+        Assert.Equal(4, fontManager.LoadedFaceCount);
+        Assert.NotNull(s_fontProvider);
+        Assert.Equal(4, s_fontProvider!.OpenCount);
+        Assert.Equal(4, s_fontProvider.DisposeCount);
+        Assert.True(s_fontProvider.ReadCalls > 100, $"Expected chunked Blob/1 reads, got {s_fontProvider.ReadCalls}.");
+        Assert.InRange(s_fontProvider.MaxChunkRequested, 1, RbtOsBlobReader.DefaultChunkBytes);
+    }
+
+    [Fact]
+    public void FontManager_GracefullyHandlesUnavailableFontsCap()
+    {
+        var (_, _, runtime) = EnsureDemoInitialized();
+        var fallback = new RbtOsFontManagerImpl(runtime.FontManager, new UnavailableFontProvider());
+        Assert.False(fallback.HasFontsCapability);
+        Assert.Equal(0, fallback.LoadedFaceCount);
+        Assert.Contains("missing Fonts/1", fallback.FontLoadError);
+        Assert.True(fallback.TryCreateGlyphTypeface(
+            RbtOsFontManagerImpl.DefaultFamily,
+            Avalonia.Media.FontStyle.Normal,
+            Avalonia.Media.FontWeight.Normal,
+            Avalonia.Media.FontStretch.Normal,
+            out var tf));
+        Assert.NotNull(tf);
+    }
+
+    [Fact]
+    public void NativeFontProvider_ReportsUnavailableOnHost_AndParsersHandleWireFormat()
+    {
+        var native = new NativeRbtOsFontProvider();
+        Assert.False(native.IsAvailable);
+        Assert.False(string.IsNullOrWhiteSpace(native.LastError));
+        Assert.Empty(native.ListFaces());
+        Assert.Null(native.OpenFace(3));
+
+        var parsed = RbtOsBlobReader.ParseFontList("3|Liberation Sans|400|0\n4|Liberation Mono|700|1\nbadline\n");
+        Assert.Equal(2, parsed.Count);
+        Assert.Equal(new RbtOsFontFaceInfo(3, "Liberation Sans", 400, false), parsed[0]);
+        Assert.Equal(new RbtOsFontFaceInfo(4, "Liberation Mono", 700, true), parsed[1]);
+
+        var st = RbtOsBlobReader.ParseBlobStat("410820||font/ttf|1");
+        Assert.Equal(new RbtOsBlobStat(410820, "", "font/ttf", true), st);
+    }
+
+    [Fact]
+    public void FontManager_ResolvesMonospaceAndProportionalSystemFonts()
     {
         var (_, _, runtime) = EnsureDemoInitialized();
         var fontManager = runtime.FontManager;

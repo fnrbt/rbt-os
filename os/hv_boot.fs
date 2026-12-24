@@ -53,9 +53,17 @@ let hvReclaimBootMedia (media: HvBootMedia) identity = bufFrozenReclaim media.By
 
 let hvHasTestPayload (media: HvBootMedia) = media.PayloadSize > 0<bytes>
 let hvBootInputSize (media: HvBootMedia) = media.InputSize
-let hvBootInputByte (media: HvBootMedia) (pos: int<bytes>) =
-    if pos < 0<bytes> || pos >= media.InputSize then -1
-    else bufFrozenRd8 media.Bytes (media.KernelSize + media.InitrdSize + media.CmdlineSize + pos)
+
+/// Open the boot media snapshot as a zero-copy read-only Blob/1 view.
+let hvBootMediaBlob (media: HvBootMedia) : Blob.BlobResult<Blob.Blob> =
+    Blob.ofFrozenBuf media.Bytes "application/octet-stream"
+
+/// Open the guest input payload as a zero-copy read-only Blob/1 sub-view.
+let hvBootInputBlob (media: HvBootMedia) : Blob.BlobResult<Blob.Blob> =
+    if media.InputSize = 0<bytes> then Blob.Ok (Blob.empty "application/octet-stream")
+    else
+        let start = media.KernelSize + media.InitrdSize + media.CmdlineSize
+        Blob.ofFrozenRange media.Bytes start media.InputSize "application/octet-stream"
 
 let hvBootFileSize (media: HvBootMedia) file =
     match file with
@@ -64,9 +72,12 @@ let hvBootFileSize (media: HvBootMedia) file =
     | HvBootFile.Cmdline -> media.CmdlineSize
     | HvBootFile.TestPayload -> media.PayloadSize
 
-let hvBootCopy (media: HvBootMedia) file (off: int<bytes>) (dst: KPtr) (n: int<bytes>) =
-    if off < 0<bytes> || n < 0<bytes> || off > hvBootFileSize media file - n then false
-    elif n = 0<bytes> then true
+/// Open a specific boot media file as a zero-copy read-only Blob/1 sub-view.
+/// Note: Blob/1 grants read-only bytes only; code-signing/seal verification
+/// remains strictly separate from HvBoot/Blob.
+let hvBootBlob (media: HvBootMedia) file : Blob.BlobResult<Blob.Blob> =
+    let len = hvBootFileSize media file
+    if len = 0<bytes> then Blob.Ok (Blob.empty "application/octet-stream")
     else
         let start =
             match file with
@@ -74,7 +85,28 @@ let hvBootCopy (media: HvBootMedia) file (off: int<bytes>) (dst: KPtr) (n: int<b
             | HvBootFile.Initrd -> media.KernelSize
             | HvBootFile.Cmdline -> media.KernelSize + media.InitrdSize
             | HvBootFile.TestPayload -> media.KernelSize + media.InitrdSize + media.CmdlineSize + media.InputSize
-        bufFrozenCopyOut media.Bytes (start + off) dst n
+        Blob.ofFrozenRange media.Bytes start len "application/octet-stream"
+
+let hvBootInputByte (media: HvBootMedia) (pos: int<bytes>) =
+    if pos < 0<bytes> || pos >= media.InputSize then -1
+    else
+        match hvBootInputBlob media with
+        | Blob.Err _ -> -1
+        | Blob.Ok blob ->
+            match Blob.read blob (int64 (int pos)) 1 with
+            | Blob.Ok b when b.Length = 1 -> int b.[0]
+            | _ -> -1
+
+let hvBootCopy (media: HvBootMedia) file (off: int<bytes>) (dst: KPtr) (n: int<bytes>) =
+    if off < 0<bytes> || n < 0<bytes> || off > hvBootFileSize media file - n then false
+    elif n = 0<bytes> then true
+    else
+        match hvBootBlob media file with
+        | Blob.Err _ -> false
+        | Blob.Ok blob ->
+            match Blob.readIntoKPtr blob (int64 (int off)) dst n with
+            | Blob.Ok copied -> copied = n
+            | Blob.Err _ -> false
 
 // fw_cfg helpers are restricted to the boot composer. Select, stream and
 // DMA all share the device's cursor (including unrelated boot options).

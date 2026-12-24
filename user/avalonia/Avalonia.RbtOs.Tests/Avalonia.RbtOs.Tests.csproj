@@ -22,4 +22,11 @@
     <ProjectReference Include="..\Avalonia.RbtOs\Avalonia.RbtOs.csproj" />
     <ProjectReference Include="..\AvaloniaRbtDemo\AvaloniaRbtDemo.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Fonts\LiberationSans-Regular.ttf" LogicalName="Avalonia.RbtOs.Tests.Fonts.LiberationSans-Regular.ttf" />
+    <EmbeddedResource Include="Fonts\LiberationSans-Bold.ttf" LogicalName="Avalonia.RbtOs.Tests.Fonts.LiberationSans-Bold.ttf" />
+    <EmbeddedResource Include="Fonts\LiberationMono-Regular.ttf" LogicalName="Avalonia.RbtOs.Tests.Fonts.LiberationMono-Regular.ttf" />
+    <EmbeddedResource Include="Fonts\LiberationMono-Bold.ttf" LogicalName="Avalonia.RbtOs.Tests.Fonts.LiberationMono-Bold.ttf" />
+  </ItemGroup>
 </Project>
