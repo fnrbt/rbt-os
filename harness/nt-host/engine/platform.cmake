@@ -69,7 +69,7 @@ function(rbt_units)
     rbt_delay_imports(calc shell32) # About; common controls are needed at startup.
     include("${port}/apps.cmake")
 
-    target_sources(ntoskrnl PRIVATE "${port}/input.c" "${port}/disk.c" "${port}/hive.c" "${port}/documents.c")
+    target_sources(ntoskrnl PRIVATE "${port}/input.c" "${port}/disk.c" "${port}/hive.c" "${port}/documents.c" "${port}/rbtcap.c")
     get_target_property(sources win32k SOURCES)
     list(FILTER sources EXCLUDE REGEX "(^|/)user/ntuser/(desktop|msgqueue)[.]c$")
     set_property(TARGET win32k PROPERTY SOURCES "${sources}")

@@ -26,6 +26,7 @@ extern BOOLEAN NTAPI RbtCreateChild(HANDLE, PHANDLE, BOOLEAN);
 #include "input.h"
 #include "disk.h"
 #include "documents.h"
+#include "rbtcap.h"
 extern BOOLEAN NTAPI RbtFontSettings(VOID);
 extern BOOLEAN NTAPI RbtServerRan(HANDLE, BOOLEAN);
 extern BOOLEAN NTAPI RbtCheckServer(HANDLE);
@@ -136,6 +137,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
     KeInitializeGuardedMutex(&PopVolumeLock);
     KeInitializeSpinLock(&PopDopeGlobalLock);
     if (!RbtInitIo()) exit_instance(52);
+    if (!RbtStartCapDevices() || !RbtProveCapSymbiosis()) exit_instance(105);
     if (RBT_DESKTOP_BOOT && RbtCall(0x3d400000) &&
         (!RbtStartDisk() || !RbtDiskProof())) exit_instance(102);
     if (RbtCall(0x0c700000 | identity)) exit_instance(53);
