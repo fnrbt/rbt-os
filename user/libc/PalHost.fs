@@ -90,9 +90,35 @@ let private sysMemfdCreate = 0x1024L
 [<Literal>]
 let private sysMemfdMap = 0x1025L
 [<Literal>]
+let private sysBlkInfo = 0x1026L
+[<Literal>]
+let private sysBlkRead = 0x1027L
+[<Literal>]
+let private sysBlkWrite = 0x1028L
+[<Literal>]
+let private sysBlkFlush = 0x1029L
+[<Literal>]
+let private sysNetTcpListen = 0x102AL
+[<Literal>]
+let private sysNetTcpAccept = 0x102BL
+[<Literal>]
+let private sysNetTcpRecv = 0x102CL
+[<Literal>]
+let private sysNetTcpSend = 0x102DL
+[<Literal>]
+let private sysNetTcpClose = 0x102EL
+[<Literal>]
+let private sysNetTcpPoll = 0x102FL
+[<Literal>]
+let private sysNetStatus = 0x1030L
+[<Literal>]
 let private pipeCapDefault = 6L
 [<Literal>]
 let private surfaceCapDefault = 7L
+[<Literal>]
+let private blkCapDefault = 8L
+[<Literal>]
+let private netCapDefault = 9L
 [<Literal>]
 let private surfaceFmtBgra8888 = 1u
 [<Literal>]
@@ -905,6 +931,203 @@ type private WorkerResult =
     | PipeWorker of MemPipeWorkerSession
     | SurfaceWorker of SurfaceWorkerSession
 
+type private PalNetSock = {
+    mutable SockId: int64
+    mutable IsListen: bool
+    mutable Eof: bool
+    mutable Closed: bool
+    mutable RxOff: int
+    RxChunks: ResizeArray<byte[]>
+}
+
+type private PalNetState = {
+    Ep: NetEndpoint
+    Socks: PalNetSock[]
+    AcceptQueue: ResizeArray<struct (int64 * uint32 * uint16)>
+    mutable Opened: bool
+    mutable OpenAck: bool
+    mutable LocalIp: uint32
+    mutable GwIp: uint32
+    mutable HasLease: bool
+    mutable ListenReplyReady: bool
+    mutable ListenReplySock: int64
+    mutable ListenReplyStatus: int64
+}
+
+let private palNetCreate (ep: NetEndpoint) : PalNetState =
+    let socks = Array.init 16 (fun _ -> { SockId = -1L; IsListen = false; Eof = false; Closed = false; RxOff = 0; RxChunks = ResizeArray<byte[]>() })
+    { Ep = ep
+      Socks = socks
+      AcceptQueue = ResizeArray<struct (int64 * uint32 * uint16)>()
+      Opened = false
+      OpenAck = false
+      LocalIp = 0u
+      GwIp = 0u
+      HasLease = false
+      ListenReplyReady = false
+      ListenReplySock = -1L
+      ListenReplyStatus = -1L }
+
+let private palNetFindSock (st: PalNetState) (sockId: int64) : PalNetSock option =
+    let mutable found : PalNetSock option = None
+    let mutable i = 0
+    while i < st.Socks.Length && found.IsNone do
+        if st.Socks.[i].SockId = sockId then found <- Some st.Socks.[i]
+        i <- i + 1
+    found
+
+let private palNetAllocSock (st: PalNetState) (sockId: int64) (isListen: bool) : PalNetSock option =
+    match palNetFindSock st sockId with
+    | Some s ->
+        s.IsListen <- isListen
+        s.Eof <- false
+        s.Closed <- false
+        s.RxOff <- 0
+        s.RxChunks.Clear()
+        Some s
+    | None ->
+        let mutable found : PalNetSock option = None
+        let mutable i = 0
+        while i < st.Socks.Length && found.IsNone do
+            if st.Socks.[i].SockId < 0L then
+                let s = st.Socks.[i]
+                s.SockId <- sockId
+                s.IsListen <- isListen
+                s.Eof <- false
+                s.Closed <- false
+                s.RxOff <- 0
+                s.RxChunks.Clear()
+                found <- Some s
+            i <- i + 1
+        found
+
+let private palNetHandleMsg (st: PalNetState) (h: int) : unit =
+    let m = netMsgOf h
+    let op = int m.op
+    if op = nmOpen then
+        st.OpenAck <- true
+    elif op = nmStatus then
+        if m.status > 0L && m.ip <> 0L then
+            st.LocalIp <- uint32 m.ip
+            st.GwIp <- uint32 m.arg
+            st.HasLease <- true
+            putS "[PAL-NET] lease ip=0x"
+            putxL (int64 st.LocalIp)
+            putS " gw=0x"
+            putxL (int64 st.GwIp)
+            putS " cfg="
+            putd (int m.status)
+            nl ()
+    elif op = nmTcpListen then
+        st.ListenReplySock <- m.sock
+        st.ListenReplyStatus <- m.status
+        st.ListenReplyReady <- true
+        putS "[PAL-NET] listen reply sock="
+        putd (int m.sock)
+        putS " status="
+        putd (int m.status)
+        nl ()
+        if m.status = 0L && m.sock >= 0L then
+            palNetAllocSock st m.sock true |> ignore
+    elif op = nmTcpAccept then
+        if m.status = 0L && m.arg >= 0L then
+            palNetAllocSock st m.arg false |> ignore
+            st.AcceptQueue.Add (struct (m.arg, uint32 m.ip, uint16 m.port))
+            putS "[PAL-NET] accept sock="
+            putd (int m.arg)
+            putS " port="
+            putd (int m.port)
+            nl ()
+    elif op = nmTcpData then
+        let len = int m.len
+        if len > 0 && len <= netMaxData then
+            match palNetFindSock st m.sock with
+            | Some s ->
+                let chunk = Array.zeroCreate<byte> len
+                let src = netData h
+                let mutable k = 0
+                while k < len do
+                    chunk.[k] <- byte (kRd8 src (k * 1<bytes>))
+                    k <- k + 1
+                s.RxChunks.Add chunk
+            | None -> ()
+    elif op = nmTcpEof then
+        match palNetFindSock st m.sock with
+        | Some s -> s.Eof <- true
+        | None -> ()
+    elif op = nmTcpClosed then
+        match palNetFindSock st m.sock with
+        | Some s ->
+            s.Closed <- true
+            s.Eof <- true
+        | None -> ()
+    bufRelease h
+
+let private palNetDrain (st: PalNetState) : unit =
+    let mutable go = true
+    while go do
+        let h = netTryRecv st.Ep
+        if h <= 0 then
+            go <- false
+        else
+            palNetHandleMsg st h
+
+let private palNetWaitAndDrain (st: PalNetState) (ms: int64<ms>) : unit =
+    let h = syncUntil (netRecvEvent st.Ep) (deadlineInMs ms)
+    if h > 0 && netTake st.Ep h = 1 then
+        palNetHandleMsg st h
+    palNetDrain st
+
+let private palNetEnsureOpen (st: PalNetState) : bool =
+    if st.OpenAck then true
+    else
+        if not st.Opened then
+            if netOpen st.Ep = 1 then
+                st.Opened <- true
+        if not st.Opened then false
+        else
+            let lim = deadlineInMs 3000L<ms>
+            while not st.OpenAck && not (deadlinePassed lim) do
+                palNetDrain st
+                if not st.OpenAck then
+                    palNetWaitAndDrain st 20L<ms>
+            st.OpenAck
+
+let private palNetQueryStatus (st: PalNetState) : bool =
+    if not (palNetEnsureOpen st) then false
+    else
+        palNetDrain st
+        if st.HasLease then true
+        else
+            for nd = 0 to 3 do
+                if not st.HasLease then
+                    let h = netMsgAlloc nmStatus
+                    if h > 0 then
+                        let mutable m = netMsgOf h
+                        m.nd <- int64 nd
+                        if netSend st.Ep h = 1 then
+                            let lim = deadlineInMs 50L<ms>
+                            while not st.HasLease && not (deadlinePassed lim) do
+                                palNetDrain st
+                                if not st.HasLease then
+                                    palNetWaitAndDrain st 5L<ms>
+                        else
+                            bufRelease h
+            st.HasLease
+
+let private palNetCloseAll (st: PalNetState) : unit =
+    for i = 0 to st.Socks.Length - 1 do
+        let s = st.Socks.[i]
+        if s.SockId >= 0L then
+            let h = netMsgAlloc nmTcpClose
+            if h > 0 then
+                let mutable m = netMsgOf h
+                m.sock <- s.SockId
+                if netSend st.Ep h <> 1 then bufRelease h
+            s.SockId <- -1L
+            s.RxChunks.Clear()
+    netCloseEndpoint st.Ep
+
 let private runWithPkgCore
     (gate: Ring3Gate)
     (elfBytes: byte[])
@@ -913,6 +1136,8 @@ let private runWithPkgCore
     (vfsChannel: (string * string) option)
     (memPipeCfg: (int * int) option)
     (surfaceCfg: (int * int) option)
+    (netEpOpt: NetEndpoint option)
+    (wantBlk: bool)
     : Result<WorkerResult option, string> =
             let isWorker = vfsChannel.IsSome || memPipeCfg.IsSome || surfaceCfg.IsSome
             let memPipeTotalBytes, memPipePages =
@@ -1299,6 +1524,46 @@ let private runWithPkgCore
                                         let rngFallback : RngFallback = { Seed = 0UL; Warned = false }
                                         let memfdHandles : SharedRegion option[] = Array.create maxMemfdHandles None
                                         let mutable memfdNextVa = memfdArenaBase
+                                        let netStateOpt : PalNetState option =
+                                            match netEpOpt with
+                                            | Some ep -> Some (palNetCreate ep)
+                                            | None -> None
+                                        let mutable blkHandle = 0
+                                        let mutable blkDma = 0
+                                        let mutable blkBs = 0
+                                        let mutable blkTotal4k = 0L
+                                        let mutable blkWritable = 0
+                                        let blkChunkMax = 16
+                                        if wantBlk then
+                                            let scanLim = deadlineInMs 10000L<ms>
+                                            while partScanDone = 0 && not (deadlinePassed scanLim) do
+                                                syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+                                            let pi = partFindName "FSCVM-pgdata"
+                                            if pi >= 0 then
+                                                let h = bdevOpen pi
+                                                if h <> 0 then
+                                                    let bs = hBs h
+                                                    let dma = bdevBufAlloc (blkChunkMax * 4096)
+                                                    if (bs = 512 || bs = 4096) && dma <> 0 then
+                                                        blkHandle <- h
+                                                        blkDma <- dma
+                                                        blkBs <- bs
+                                                        blkTotal4k <- (hBlocks64 h * int64 bs) / 4096L
+                                                        blkWritable <- if partWritable pi = 1 then 1 else 0
+                                                        putS "[PAL-PROBE] Block/1 attached FSCVM-pgdata pi="
+                                                        putd pi
+                                                        putS " bs="
+                                                        putd bs
+                                                        putS " blocks4k="
+                                                        putd (int blkTotal4k)
+                                                        putS " wr="
+                                                        putd blkWritable
+                                                        nl ()
+                                                    else
+                                                        if dma <> 0 then bdevBufFree dma
+                                                        bdevClose h
+                                            else
+                                                putS "[PAL-PROBE] Block/1: FSCVM-pgdata partition not found (RAM fallback)\n"
 
                                         let markSeen (nr: int64) =
                                             let idx = int (nr - sysAllocPages)
@@ -2285,6 +2550,260 @@ let private runWithPkgCore
                                                                         unmapSharedRegion sb targetVa |> ignore
                                                                         mapUserProcessErr e
                                                                     | Ok () -> 0L
+                                                elif rax = sysBlkInfo then
+                                                    if rdi <> blkCapDefault || blkHandle = 0 then errNoEnt
+                                                    elif rsi = 0L then errInval
+                                                    else
+                                                        let b = Array.zeroCreate<byte> 16
+                                                        putI64LE b 0 blkTotal4k
+                                                        putU32LE b 8 4096L
+                                                        putU32LE b 12 (int64 blkWritable)
+                                                        match writeGuest sb rsi b 0 16 with
+                                                        | Error e -> mapUserProcessErr e
+                                                        | Ok () -> 0L
+                                                elif rax = sysBlkRead then
+                                                    if rdi <> blkCapDefault || blkHandle = 0 then errNoEnt
+                                                    elif rsi < 0L || rdx <= 0L || rdx > 1024L || r10 = 0L then errInval
+                                                    elif rsi > blkTotal4k || rdx > blkTotal4k - rsi then errInval
+                                                    else
+                                                        let dmaPtr = bufAddrK (bufH blkDma)
+                                                        let totalCnt = int rdx
+                                                        let spb4k = 4096 / blkBs
+                                                        let mutable doneCnt = 0
+                                                        let mutable ioErr = 0L
+                                                        let tmp = Array.zeroCreate<byte> (blkChunkMax * 4096)
+                                                        while doneCnt < totalCnt && ioErr = 0L do
+                                                            let chunk = min (totalCnt - doneCnt) blkChunkMax
+                                                            let bytes = chunk * 4096
+                                                            let devLba = (rsi + int64 doneCnt) * int64 spb4k
+                                                            let devCnt = chunk * spb4k
+                                                            if bdevIo64 blkHandle BDEV_READ devLba devCnt blkDma 0 <> 0 then
+                                                                ioErr <- errInval
+                                                            else
+                                                                let mutable bi = 0
+                                                                while bi < bytes do
+                                                                    tmp.[bi] <- byte (kRd8 dmaPtr (bi * 1<bytes>))
+                                                                    bi <- bi + 1
+                                                                match writeGuest sb (r10 + int64 doneCnt * 4096L) tmp 0 bytes with
+                                                                | Error e -> ioErr <- mapUserProcessErr e
+                                                                | Ok () -> doneCnt <- doneCnt + chunk
+                                                        ioErr
+                                                elif rax = sysBlkWrite then
+                                                    if rdi <> blkCapDefault || blkHandle = 0 then errNoEnt
+                                                    elif blkWritable = 0 then errPerm
+                                                    elif rsi < 0L || rdx <= 0L || rdx > 1024L || r10 = 0L then errInval
+                                                    elif rsi > blkTotal4k || rdx > blkTotal4k - rsi then errInval
+                                                    else
+                                                        let dmaPtr = bufAddrK (bufH blkDma)
+                                                        let totalCnt = int rdx
+                                                        let spb4k = 4096 / blkBs
+                                                        let mutable doneCnt = 0
+                                                        let mutable ioErr = 0L
+                                                        let tmp = Array.zeroCreate<byte> (blkChunkMax * 4096)
+                                                        while doneCnt < totalCnt && ioErr = 0L do
+                                                            let chunk = min (totalCnt - doneCnt) blkChunkMax
+                                                            let bytes = chunk * 4096
+                                                            match readGuest sb (r10 + int64 doneCnt * 4096L) tmp 0 bytes with
+                                                            | Error e -> ioErr <- mapUserProcessErr e
+                                                            | Ok () ->
+                                                                let mutable bi = 0
+                                                                while bi < bytes do
+                                                                    kWr8 dmaPtr (bi * 1<bytes>) (int tmp.[bi])
+                                                                    bi <- bi + 1
+                                                                let devLba = (rsi + int64 doneCnt) * int64 spb4k
+                                                                let devCnt = chunk * spb4k
+                                                                if bdevIo64 blkHandle BDEV_WRITE devLba devCnt blkDma 0 <> 0 then
+                                                                    ioErr <- errInval
+                                                                else
+                                                                    doneCnt <- doneCnt + chunk
+                                                        ioErr
+                                                elif rax = sysBlkFlush then
+                                                    if rdi <> blkCapDefault || blkHandle = 0 then errNoEnt
+                                                    elif blkWritable = 0 then errPerm
+                                                    elif bdevFlush blkHandle <> 0 then errInval
+                                                    else 0L
+                                                elif rax = sysNetStatus then
+                                                    match netStateOpt with
+                                                    | None -> errNoEnt
+                                                    | Some st when rdi <> netCapDefault -> errPerm
+                                                    | Some st ->
+                                                        if not (palNetQueryStatus st) then errAgain
+                                                        else
+                                                            let mutable rc = 0L
+                                                            if rsi <> 0L then
+                                                                let b = Array.zeroCreate<byte> 4
+                                                                putU32LE b 0 (int64 st.LocalIp)
+                                                                match writeGuest sb rsi b 0 4 with
+                                                                | Error e -> rc <- mapUserProcessErr e
+                                                                | Ok () -> ()
+                                                            if rc = 0L && rdx <> 0L then
+                                                                let b = Array.zeroCreate<byte> 4
+                                                                putU32LE b 0 (int64 st.GwIp)
+                                                                match writeGuest sb rdx b 0 4 with
+                                                                | Error e -> rc <- mapUserProcessErr e
+                                                                | Ok () -> ()
+                                                            rc
+                                                elif rax = sysNetTcpListen then
+                                                    match netStateOpt with
+                                                    | None -> errNoEnt
+                                                    | Some st when rdi <> netCapDefault -> errPerm
+                                                    | Some _ when rsi <= 0L || rsi > 65535L -> errInval
+                                                    | Some st ->
+                                                        if not (palNetEnsureOpen st) then errAgain
+                                                        else
+                                                            palNetDrain st
+                                                            st.ListenReplyReady <- false
+                                                            let h = netMsgAlloc nmTcpListen
+                                                            if h <= 0 then errNoMem
+                                                            else
+                                                                let mutable m = netMsgOf h
+                                                                m.port <- rsi
+                                                                if netSend st.Ep h <> 1 then
+                                                                    bufRelease h
+                                                                    errAgain
+                                                                else
+                                                                    let lim = deadlineInMs 3000L<ms>
+                                                                    while not st.ListenReplyReady && not (deadlinePassed lim) do
+                                                                        palNetDrain st
+                                                                        if not st.ListenReplyReady then
+                                                                            palNetWaitAndDrain st 10L<ms>
+                                                                    if not st.ListenReplyReady then errTimedOut
+                                                                    elif st.ListenReplyStatus <> 0L then errInval
+                                                                    else st.ListenReplySock
+                                                elif rax = sysNetTcpAccept then
+                                                    match netStateOpt with
+                                                    | None -> errNoEnt
+                                                    | Some st when rdi <> netCapDefault -> errPerm
+                                                    | Some st ->
+                                                        palNetDrain st
+                                                        if st.AcceptQueue.Count = 0 then
+                                                            palNetWaitAndDrain st 5L<ms>
+                                                        if st.AcceptQueue.Count = 0 then errAgain
+                                                        else
+                                                            let struct (csock, cip, cport) = st.AcceptQueue.[0]
+                                                            st.AcceptQueue.RemoveAt 0
+                                                            let mutable rc = 0L
+                                                            if rdx <> 0L then
+                                                                let b = Array.zeroCreate<byte> 4
+                                                                putU32LE b 0 (int64 cip)
+                                                                match writeGuest sb rdx b 0 4 with
+                                                                | Error e -> rc <- mapUserProcessErr e
+                                                                | Ok () -> ()
+                                                            if rc = 0L && r10 <> 0L then
+                                                                let b = Array.zeroCreate<byte> 2
+                                                                b.[0] <- byte (cport &&& 0xFFus)
+                                                                b.[1] <- byte ((cport >>> 8) &&& 0xFFus)
+                                                                match writeGuest sb r10 b 0 2 with
+                                                                | Error e -> rc <- mapUserProcessErr e
+                                                                | Ok () -> ()
+                                                            if rc = 0L then csock else rc
+                                                elif rax = sysNetTcpRecv then
+                                                    match netStateOpt with
+                                                    | None -> errNoEnt
+                                                    | Some st when rdi <> netCapDefault -> errPerm
+                                                    | Some _ when rsi < 0L || r10 < 0L || (r10 > 0L && rdx = 0L) -> errInval
+                                                    | Some st ->
+                                                        palNetDrain st
+                                                        match palNetFindSock st rsi with
+                                                        | None -> errNoEnt
+                                                        | Some s ->
+                                                            if s.RxChunks.Count = 0 && not s.Eof && not s.Closed then
+                                                                palNetWaitAndDrain st 2L<ms>
+                                                            if s.RxChunks.Count > 0 then
+                                                                let want = int (min r10 65536L)
+                                                                let out = Array.zeroCreate<byte> want
+                                                                let mutable copied = 0
+                                                                while copied < want && s.RxChunks.Count > 0 do
+                                                                    let ch = s.RxChunks.[0]
+                                                                    let avail = ch.Length - s.RxOff
+                                                                    let take = min avail (want - copied)
+                                                                    System.Array.Copy(ch, s.RxOff, out, copied, take)
+                                                                    copied <- copied + take
+                                                                    s.RxOff <- s.RxOff + take
+                                                                    if s.RxOff >= ch.Length then
+                                                                        s.RxChunks.RemoveAt 0
+                                                                        s.RxOff <- 0
+                                                                match writeGuest sb rdx out 0 copied with
+                                                                | Error e -> mapUserProcessErr e
+                                                                | Ok () -> int64 copied
+                                                            elif s.Eof || s.Closed then 0L
+                                                            else errAgain
+                                                elif rax = sysNetTcpSend then
+                                                    match netStateOpt with
+                                                    | None -> errNoEnt
+                                                    | Some st when rdi <> netCapDefault -> errPerm
+                                                    | Some _ when rsi < 0L || r10 < 0L || (r10 > 0L && rdx = 0L) -> errInval
+                                                    | Some st ->
+                                                        palNetDrain st
+                                                        match palNetFindSock st rsi with
+                                                        | None -> errNoEnt
+                                                        | Some s when s.Closed -> errPerm
+                                                        | Some _ ->
+                                                            if r10 = 0L then 0L
+                                                            else
+                                                                let chunk = int (min r10 (int64 netMaxData))
+                                                                let tmp = Array.zeroCreate<byte> chunk
+                                                                match readGuest sb rdx tmp 0 chunk with
+                                                                | Error e -> mapUserProcessErr e
+                                                                | Ok () ->
+                                                                    let h = netMsgAlloc nmTcpSend
+                                                                    if h <= 0 then errAgain
+                                                                    else
+                                                                        let mutable m = netMsgOf h
+                                                                        m.sock <- rsi
+                                                                        m.len <- int64 chunk
+                                                                        let dst = netData h
+                                                                        let mutable k = 0
+                                                                        while k < chunk do
+                                                                            kWr8 dst (k * 1<bytes>) (int tmp.[k])
+                                                                            k <- k + 1
+                                                                        if netSend st.Ep h = 1 then int64 chunk
+                                                                        else
+                                                                            bufRelease h
+                                                                            errAgain
+                                                elif rax = sysNetTcpClose then
+                                                    match netStateOpt with
+                                                    | None -> errNoEnt
+                                                    | Some st when rdi <> netCapDefault -> errPerm
+                                                    | Some st ->
+                                                        match palNetFindSock st rsi with
+                                                        | None -> 0L
+                                                        | Some s ->
+                                                            let h = netMsgAlloc nmTcpClose
+                                                            if h > 0 then
+                                                                let mutable m = netMsgOf h
+                                                                m.sock <- rsi
+                                                                if netSend st.Ep h <> 1 then bufRelease h
+                                                            s.SockId <- -1L
+                                                            s.IsListen <- false
+                                                            s.Eof <- true
+                                                            s.Closed <- true
+                                                            s.RxOff <- 0
+                                                            s.RxChunks.Clear()
+                                                            0L
+                                                elif rax = sysNetTcpPoll then
+                                                    match netStateOpt with
+                                                    | None -> errNoEnt
+                                                    | Some st when rdi <> netCapDefault -> errPerm
+                                                    | Some st ->
+                                                        palNetDrain st
+                                                        match palNetFindSock st rsi with
+                                                        | None -> 0x20L // POLLNVAL
+                                                        | Some s ->
+                                                            let checkReady () =
+                                                                let mutable rev = 0L
+                                                                if s.IsListen then
+                                                                    if st.AcceptQueue.Count > 0 then rev <- rev ||| 1L
+                                                                else
+                                                                    if s.RxChunks.Count > 0 || s.Eof || s.Closed then rev <- rev ||| 1L
+                                                                    if not s.Closed && (rdx &&& 4L) <> 0L then rev <- rev ||| 4L
+                                                                    if s.Closed then rev <- rev ||| 0x10L
+                                                                rev
+                                                            let mutable rev = checkReady ()
+                                                            if rev = 0L then
+                                                                palNetWaitAndDrain st 1L<ms>
+                                                                rev <- checkReady ()
+                                                            rev
                                                 elif rax = sysFutexWake then
                                                     let maxWake =
                                                         if rsi <= 0L then 0
@@ -3152,6 +3671,11 @@ let private runWithPkgCore
                                                 mi <- mi + 1
                                             releaseAllAssets ()
                                             closeAllVfsFds ()
+                                            if blkDma <> 0 then bdevBufFree blkDma
+                                            if blkHandle <> 0 then bdevClose blkHandle
+                                            match netStateOpt with
+                                            | Some st -> palNetCloseAll st
+                                            | None -> ()
                                             VfsScope.revoke vfsGrandchildGrant
                                             VfsScope.revoke vfsChildGrant
                                             VfsScope.revoke vfsGrant
@@ -3570,7 +4094,7 @@ let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] 
     elif width <= 0 || width > 4096 || height <= 0 || height > 4096 then
         Error "invalid surface dimensions"
     else
-        match runWithPkgCore gate elfBytes rpkBytesOpt true None (Some (chunkSize, chunkCount)) (Some (width, height)) with
+        match runWithPkgCore gate elfBytes rpkBytesOpt true None (Some (chunkSize, chunkCount)) (Some (width, height)) None false with
         | Ok (Some (SurfaceWorker sess)) -> Ok sess
         | Ok _ -> Error "surface worker did not return session"
         | Error msg -> Error msg
@@ -3579,18 +4103,18 @@ let openMemPipeWorker (gate: Ring3Gate) (elfBytes: byte[]) (chunkSize: int) (chu
     if Rbt.Ipc.MemPipe.computeRegionBytes chunkSize chunkCount <= 0 then
         Error "invalid MemPipe geometry"
     else
-        match runWithPkgCore gate elfBytes None true None (Some (chunkSize, chunkCount)) None with
+        match runWithPkgCore gate elfBytes None true None (Some (chunkSize, chunkCount)) None None false with
         | Ok (Some (PipeWorker sess)) -> Ok sess
         | Ok _ -> Error "mempipe worker did not return session"
         | Error msg -> Error msg
 
 let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
-    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) None None with
+    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) None None None false with
     | Ok (Some (VfsWorker sess)) -> Ok sess
     | Ok _ -> Error "vfs worker did not return session"
     | Error msg -> Error msg
 
-let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) : unit =
+let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) (netEpOpt: NetEndpoint option) (wantBlk: bool) : unit =
     let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
     let runtimeMode = guestMode = "runtime"
     let grantLen = bufFrozenLength elfGrant
@@ -3604,16 +4128,26 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
             None
     if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize then
         if elfGrant <> noFrozenBuf then bufFrozenRelease elfGrant
+        match netEpOpt with
+        | Some ep -> netCloseEndpoint ep
+        | None -> ()
         fail "missing or truncated opt/fsc/pal-guest ELF"
     else
         let elfBytesOpt = bufFrozenBytes elfGrant (int elfSize)
         bufFrozenRelease elfGrant
         match elfBytesOpt with
-        | None -> fail "failed to copy pal-guest ELF from FrozenBuf"
+        | None ->
+            match netEpOpt with
+            | Some ep -> netCloseEndpoint ep
+            | None -> ()
+            fail "failed to copy pal-guest ELF from FrozenBuf"
         | Some elfBytes ->
-            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None None None with
+            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None None None netEpOpt wantBlk with
             | Ok _ -> ()
             | Error _ -> ()
+
+let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) : unit =
+    runWithNetAndBlk gate elfGrant elfSize pkgGrantBuf pkgBufSize None false
 
 let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
     runWithPkg gate elfGrant elfSize noFrozenBuf 0<bytes>

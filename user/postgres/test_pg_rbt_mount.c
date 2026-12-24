@@ -21,6 +21,43 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct test_ext_blk {
+    uint8_t *buf;
+    uint64_t total_blocks;
+    uint64_t reads;
+    uint64_t writes;
+    uint64_t flushes;
+} test_ext_blk_t;
+
+static int test_ext_read(void *ctx, uint64_t lba, uint32_t count, void *dst) {
+    test_ext_blk_t *b = (test_ext_blk_t *)ctx;
+    if (!b || !b->buf || lba > b->total_blocks || (uint64_t)count > b->total_blocks - lba) {
+        return -1;
+    }
+    memcpy(dst, b->buf + (size_t)(lba * PGBLK_BLOCK_SIZE), (size_t)count * PGBLK_BLOCK_SIZE);
+    b->reads += count;
+    return 0;
+}
+
+static int test_ext_write(void *ctx, uint64_t lba, uint32_t count, const void *src) {
+    test_ext_blk_t *b = (test_ext_blk_t *)ctx;
+    if (!b || !b->buf || lba > b->total_blocks || (uint64_t)count > b->total_blocks - lba) {
+        return -1;
+    }
+    memcpy(b->buf + (size_t)(lba * PGBLK_BLOCK_SIZE), src, (size_t)count * PGBLK_BLOCK_SIZE);
+    b->writes += count;
+    return 0;
+}
+
+static int test_ext_flush(void *ctx) {
+    test_ext_blk_t *b = (test_ext_blk_t *)ctx;
+    if (!b) {
+        return -1;
+    }
+    b->flushes++;
+    return 0;
+}
+
 struct test_kdirent64_hdr {
     uint64_t d_ino;
     int64_t  d_off;
@@ -212,6 +249,65 @@ int main(void) {
 
     assert(pg_rbt_mount_unmount(mnt) == 0);
     rbt_posix_destroy(&posix);
+
+    /* 5. External Block/1-shaped device backend persistence (cold remount) */
+    uint8_t *ext_raw = (uint8_t *)calloc((size_t)PG_RBT_DEFAULT_DEV_BLOCKS, PGBLK_BLOCK_SIZE);
+    assert(ext_raw != NULL);
+    test_ext_blk_t ext_state = {
+        .buf = ext_raw,
+        .total_blocks = PG_RBT_DEFAULT_DEV_BLOCKS,
+        .reads = 0ULL,
+        .writes = 0ULL,
+        .flushes = 0ULL,
+    };
+    pgblk_dev_t ext_dev = {
+        .ctx = &ext_state,
+        .block_size = PGBLK_BLOCK_SIZE,
+        .total_blocks = PG_RBT_DEFAULT_DEV_BLOCKS,
+        .read_blocks = test_ext_read,
+        .write_blocks = test_ext_write,
+        .flush = test_ext_flush,
+    };
+
+    memset(mnt, 0, sizeof(*mnt));
+    assert(pg_rbt_mount_init_dev(mnt, &ext_dev, true) == 0);
+    assert(ext_state.writes > 0ULL && ext_state.flushes > 0ULL);
+
+    rbt_posix_ctx_t posix2;
+    assert(rbt_posix_init(&posix2, NULL) == 0);
+    assert(pg_rbt_mount_attach(mnt, &posix2, PG_RBT_DEFAULT_MOUNT_PATH) == 0);
+    assert(rbt_posix_mkdir(&posix2, "/pgdata/global", 0700) == 0);
+    int efd = rbt_posix_open(&posix2, "/pgdata/global/pg_control", RBT_O_RDWR | RBT_O_CREAT, 0600);
+    assert(efd >= 0);
+    const char *ext_payload = "PERSISTENT-BLOCK1-OK";
+    assert(rbt_posix_write(&posix2, efd, ext_payload, strlen(ext_payload)) == (int64_t)strlen(ext_payload));
+    assert(rbt_posix_fsync(&posix2, efd) == 0);
+    assert(rbt_posix_close(&posix2, efd) == 0);
+    assert(pg_rbt_mount_unmount(mnt) == 0);
+    rbt_posix_destroy(&posix2);
+
+    /* Fresh mount over the same backing buffer (simulating OS cold reboot). */
+    pg_rbt_mount_t *mnt2 = (pg_rbt_mount_t *)calloc(1U, sizeof(pg_rbt_mount_t));
+    assert(mnt2 != NULL);
+    uint64_t flushes_before = ext_state.flushes;
+    assert(pg_rbt_mount_init_dev(mnt2, &ext_dev, false) == 0);
+    assert(ext_state.flushes == flushes_before);
+    rbt_posix_ctx_t posix3;
+    assert(rbt_posix_init(&posix3, NULL) == 0);
+    assert(pg_rbt_mount_attach(mnt2, &posix3, PG_RBT_DEFAULT_MOUNT_PATH) == 0);
+    efd = rbt_posix_open(&posix3, "/pgdata/global/pg_control", RBT_O_RDONLY, 0);
+    assert(efd >= 0);
+    char erbuf[64];
+    memset(erbuf, 0, sizeof(erbuf));
+    assert(rbt_posix_read(&posix3, efd, erbuf, sizeof(erbuf)) == (int64_t)strlen(ext_payload));
+    assert(strcmp(erbuf, ext_payload) == 0);
+    assert(rbt_posix_close(&posix3, efd) == 0);
+    assert(pg_rbt_mount_unmount(mnt2) == 0);
+    rbt_posix_destroy(&posix3);
+    free(mnt2);
+    free(ext_raw);
+    printf("  [PASS] external Block/1 device backend cold remount persistence\n");
+
     free(aligned);
     free(mnt);
     free(raw);

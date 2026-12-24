@@ -20,6 +20,7 @@ type TcpConn = {
     Route: StackRoute
     Session: int
     Socket: int
+    ParentSock: int
     ConnectOp: int
     ConnectReq: int64
     LocalPort: int
@@ -29,7 +30,7 @@ type TcpConn = {
     Queue: TcpQueued[]
     Pending: TcpReceived[]
     mutable PendingCount: int
-    mutable State: int // 1 SYN-SENT, 2 ESTABLISHED (incl. half-close), 3 TIME-WAIT
+    mutable State: int // 1 SYN-SENT, 2 ESTABLISHED (incl. half-close), 3 TIME-WAIT, 4 LISTEN, 5 SYN-RCVD
     mutable Irs: int64
     mutable PeerMss: int
     mutable Una: int64
@@ -70,6 +71,7 @@ type TcpStack = {
     Connections: TcpConn option[]
     Resolve: StackRoute -> int64
     RouteAlive: StackRoute -> bool
+    Route4: int -> StackRoute option
     Tx: int -> int -> int -> int -> int
     Tso: int -> bool
     TsoQueued: int -> unit
@@ -80,8 +82,8 @@ type TcpStack = {
     mutable NextIss: int64
 }
 
-let tcCreate resolve alive tx tso tsoQueued reply now =
-    { Connections = Array.zeroCreate tcMax; Resolve = resolve; RouteAlive = alive; Tx = tx; Tso = tso
+let tcCreate resolve alive route4 tx tso tsoQueued reply now =
+    { Connections = Array.zeroCreate tcMax; Resolve = resolve; RouteAlive = alive; Route4 = route4; Tx = tx; Tso = tso
       TsoQueued = tsoQueued; Reply = reply; Now = now; NextId = 0; NextPort = 49152; NextIss = int64 (now ()) }
 
 let private tcDiff left right =
@@ -92,12 +94,14 @@ let private tcReply (s: TcpStack) (c: TcpConn) op req status =
     let h = netMsgAllocWithReq op req
     if h > 0 then
         let mutable m = netMsgOf h
-        m.sock <- int64 c.Socket
+        m.sock <- int64 (if op = nmTcpAccept then c.ParentSock else c.Socket)
         m.nd <- int64 c.Route.Link
         m.ip <- if c.Route.Destination.V6 then c.Route.Destination.Hi else c.Route.Destination.Lo
         m.port <- int64 c.RemotePort
         m.status <- int64 status
-        if op = nmTcpClosed then
+        if op = nmTcpAccept then
+            m.arg <- int64 c.Socket
+        elif op = nmTcpClosed then
             m.arg <- int64 c.Rexmit
             m.arg2 <- int64 c.OutOfOrder
         elif c.Route.Destination.V6 then m.arg <- c.Route.Destination.Lo
@@ -131,7 +135,7 @@ let private tcHeader (c: TcpConn) f mac flags off len tso =
     writeBE16 t c.LocalPort
     writeBE16 (kAdd t 2<bytes>) c.RemotePort
     writeBE32 (kAdd t 4<bytes>) (int (if syn then c.Iss else (c.Iss + 1L + off) &&& tcSeqMask))
-    writeBE32 (kAdd t 8<bytes>) (int (if syn then 0L else (c.Irs + 1L + tcAckOffset c) &&& tcSeqMask))
+    writeBE32 (kAdd t 8<bytes>) (int (if syn && (flags &&& 16 = 0) then 0L else (c.Irs + 1L + tcAckOffset c) &&& tcSeqMask))
     kWr8 t 12<bytes> (hl <<< 2)
     kWr8 t 13<bytes> flags
     writeBE16 (kAdd t 14<bytes>) tcWindow
@@ -176,8 +180,11 @@ let private tcRelease (s: TcpStack) slot (c: TcpConn) =
     s.Connections.[slot] <- None
 
 let private tcFail s slot (c: TcpConn) status =
-    if c.State = 1 || c.ConnectDue then tcReply s c c.ConnectOp c.ConnectReq status |> ignore
-    elif c.State = 2 then tcReply s c nmTcpClosed c.CloseReq status |> ignore
+    if c.State = 5 || c.State = 4 then ()
+    elif c.State = 1 || (c.State = 2 && c.ConnectDue && c.ParentSock < 0) then
+        tcReply s c c.ConnectOp c.ConnectReq status |> ignore
+    elif c.State = 2 then
+        tcReply s c nmTcpClosed c.CloseReq status |> ignore
     tcRelease s slot c
 
 let tcOpen (s: TcpStack) session op req port (route: StackRoute option) =
@@ -210,7 +217,7 @@ let tcOpen (s: TcpStack) session op req port (route: StackRoute option) =
             s.NextId <- (s.NextId + tcMax) &&& 0x7FFFFFF0
             s.NextIss <- (s.NextIss + 0x01000001L) &&& tcSeqMask
             let c =
-                { Route = r; Session = session; Socket = s.NextId + slot; ConnectOp = op; ConnectReq = req
+                { Route = r; Session = session; Socket = s.NextId + slot; ParentSock = -1; ConnectOp = op; ConnectReq = req
                   LocalPort = local; RemotePort = int port; Iss = s.NextIss
                   LocalMss = min netMaxData (r.Mtu - (if r.Source.V6 then 60 else 40))
                   Queue = Array.zeroCreate tcQMax
@@ -224,6 +231,37 @@ let tcOpen (s: TcpStack) session op req port (route: StackRoute option) =
                   Closing = false; CloseReq = 0L; CloseAt = 0L<us>; FinSent = false }
             s.Connections.[slot] <- Some c
             tcSeg s c 0x02 0L kptrNull 0 |> ignore
+
+let tcListen (s: TcpStack) session op req port =
+    if port <= 0L || port > 65535L then tcReject s session -1L op req -5
+    else
+        let mutable slot = -1
+        let mutable dup = false
+        for i = 0 to tcMax - 1 do
+            match s.Connections.[i] with
+            | None when slot < 0 -> slot <- i
+            | Some existing when existing.State = 4 && existing.LocalPort = int port -> dup <- true
+            | _ -> ()
+        if dup then tcReject s session -1L op req -3
+        elif slot < 0 then tcReject s session -1L op req -2
+        else
+            s.NextId <- (s.NextId + tcMax) &&& 0x7FFFFFF0
+            let dummyAddr = { V6 = false; Hi = 0L; Lo = 0L }
+            let dummyRoute = { Link = -1; Source = dummyAddr; Destination = dummyAddr; Hop = dummyAddr; Mtu = 1500 }
+            let c =
+                { Route = dummyRoute; Session = session; Socket = s.NextId + slot; ParentSock = -1
+                  ConnectOp = op; ConnectReq = req; LocalPort = int port; RemotePort = 0; Iss = 0L
+                  LocalMss = netMaxData; Queue = Array.zeroCreate tcQMax
+                  Pending = Array.init tcRxMax (fun _ -> { Buf = 0; At = 0L; Len = 0; Start = 0<bytes> }); PendingCount = 0
+                  State = 4; Irs = 0L; PeerMss = 0; Una = 0L; Nxt = 0L; End = 0L; Head = 0; Tail = 0; Next = 0
+                  Rcv = 0L; RemoteFin = -1L; PeerFin = false; AckDue = false; EofDue = false; ConnectDue = false
+                  Credit = 0L; CreditedBuffers = 0; ReadSlots = -1
+                  WindowEnd = 0L; WindowSeq = 0L; WindowAck = 0L; Dup = 0
+                  Cwnd = 0; Threshold = 65535; CaCredit = 0L; RecoveryEnd = 0L
+                  Deadline = 0L<us>; Rto = tcRto; Retries = 0; Rexmit = 0; OutOfOrder = 0
+                  Closing = false; CloseReq = 0L; CloseAt = 0L<us>; FinSent = false }
+            s.Connections.[slot] <- Some c
+            tcReply s c op req 0 |> ignore
 
 let private tcFind (s: TcpStack) session sock =
     match s.Connections.[int sock &&& (tcMax - 1)] with
@@ -492,6 +530,17 @@ let private tcOnSegment (s: TcpStack) slot (c: TcpConn) h start hl len =
                 c.ConnectDue <- not (tcReply s c c.ConnectOp c.ConnectReq 0)
                 tcAckNow s c
                 if len > 0 || fin then tcReceive s c h (start + hl) 0L len fin
+    elif c.State = 5 then
+        if rst then tcRelease s slot c
+        elif syn && not hasAck then tcSeg s c 0x12 0L kptrNull 0 |> ignore
+        elif hasAck && ack = ((c.Iss + 1L) &&& tcSeqMask) then
+            c.State <- 2
+            c.WindowEnd <- int64 win
+            c.Retries <- 0
+            c.Rto <- tcRto
+            c.Deadline <- s.Now () + tcRto
+            c.ConnectDue <- not (tcReply s c nmTcpAccept 0L 0)
+            if len > 0 || fin then tcReceive s c h (start + hl) 0L len fin
     else
         let expect = tcAckOffset c
         let offset = expect + tcDiff seq (c.Irs + 1L + expect)
@@ -521,19 +570,66 @@ let tcOnIp (s: TcpStack) nd h src dst start bytes =
             let rp = netRd16 t
             let lp = netRd16 (kAdd t 2<bytes>)
             let mutable slot = 0
-            let mutable go = true
-            while go && slot < tcMax do
+            let mutable matched = false
+            while not matched && slot < tcMax do
                 match s.Connections.[slot] with
-                | Some c when c.Route.Link = nd && c.LocalPort = lp && c.RemotePort = rp &&
+                | Some c when c.State <> 4 && c.Route.Link = nd && c.LocalPort = lp && c.RemotePort = rp &&
                               c.Route.Destination = src && c.Route.Source = dst ->
                     tcOnSegment s slot c h start hl (bytes - hl)
-                    go <- false
+                    matched <- true
                 | _ -> ()
                 slot <- slot + 1
+            if not matched && not src.V6 then
+                let flags = kRd8 t 13<bytes>
+                let syn = flags &&& 2 <> 0
+                let hasAck = flags &&& 16 <> 0
+                let rst = flags &&& 4 <> 0
+                if syn && not hasAck && not rst then
+                    let mutable listener : TcpConn option = None
+                    for i = 0 to tcMax - 1 do
+                        match s.Connections.[i] with
+                        | Some c when c.State = 4 && c.LocalPort = lp -> listener <- Some c
+                        | _ -> ()
+                    match listener with
+                    | Some lst ->
+                        let mutable freeSlot = -1
+                        for i = 0 to tcMax - 1 do
+                            if Option.isNone s.Connections.[i] && freeSlot < 0 then freeSlot <- i
+                        if freeSlot >= 0 then
+                            match s.Route4 (int src.Lo) with
+                            | Some r ->
+                                let childRoute = { r with Link = nd; Source = dst; Destination = src }
+                                let peerMss = min (min netMaxData (childRoute.Mtu - 40)) (tcPeerMss t hl 536)
+                                s.NextId <- (s.NextId + tcMax) &&& 0x7FFFFFF0
+                                s.NextIss <- (s.NextIss + 0x01000001L) &&& tcSeqMask
+                                let seq = u32ToI64 (readBE32 (kAdd t 4<bytes>))
+                                let win = netRd16 (kAdd t 14<bytes>)
+                                let child =
+                                    { Route = childRoute; Session = lst.Session; Socket = s.NextId + freeSlot
+                                      ParentSock = lst.Socket; ConnectOp = nmTcpAccept; ConnectReq = 0L
+                                      LocalPort = lp; RemotePort = rp; Iss = s.NextIss
+                                      LocalMss = min netMaxData (childRoute.Mtu - 40)
+                                      Queue = Array.zeroCreate tcQMax
+                                      Pending = Array.init tcRxMax (fun _ -> { Buf = 0; At = 0L; Len = 0; Start = 0<bytes> }); PendingCount = 0
+                                      State = 5; Irs = seq; PeerMss = peerMss; Una = 0L; Nxt = 0L; End = 0L; Head = 0; Tail = 0; Next = 0
+                                      Rcv = 0L; RemoteFin = -1L; PeerFin = false; AckDue = false; EofDue = false; ConnectDue = false
+                                      Credit = 0L; CreditedBuffers = 0; ReadSlots = -1
+                                      WindowEnd = int64 win; WindowSeq = 0L; WindowAck = 0L; Dup = 0
+                                      Cwnd = min (10 * peerMss) (max (2 * peerMss) 14600); Threshold = 65535; CaCredit = 0L; RecoveryEnd = 0L
+                                      Deadline = s.Now () + tcRto; Rto = tcRto; Retries = 0; Rexmit = 0; OutOfOrder = 0
+                                      Closing = false; CloseReq = 0L; CloseAt = 0L<us>; FinSent = false }
+                                s.Connections.[freeSlot] <- Some child
+                                tcSeg s child 0x12 0L kptrNull 0 |> ignore
+                            | None -> ()
+                    | None -> ()
 
 let tcClose (s: TcpStack) session sock req =
-    match tcFind s session sock with
-    | Some c when not c.Closing ->
+    let slot = int sock &&& (tcMax - 1)
+    match s.Connections.[slot] with
+    | Some c when c.Session = session && int64 c.Socket = sock && c.State = 4 ->
+        tcReply s c nmTcpClosed req 0 |> ignore
+        tcRelease s slot c
+    | Some c when c.Session = session && int64 c.Socket = sock && c.State = 2 && not c.Closing ->
         c.Closing <- true
         c.CloseReq <- req
         c.CloseAt <- s.Now () + 5000000L<us>
@@ -573,7 +669,8 @@ let tcTick (s: TcpStack) =
         match s.Connections.[slot] with
         | None -> ()
         | Some c ->
-            if not (s.RouteAlive c.Route) then tcFail s slot c -7
+            if c.State = 4 then ()
+            elif not (s.RouteAlive c.Route) then tcFail s slot c -7
             elif c.State = 1 then
                 if now >= c.Deadline then
                     if c.Retries >= 7 then tcFail s slot c -1
@@ -581,6 +678,13 @@ let tcTick (s: TcpStack) =
                         c.Retries <- c.Retries + 1
                         c.Deadline <- now + 600000L<us>
                         tcSeg s c 0x02 0L kptrNull 0 |> ignore
+            elif c.State = 5 then
+                if now >= c.Deadline then
+                    if c.Retries >= 7 then tcRelease s slot c
+                    else
+                        c.Retries <- c.Retries + 1
+                        c.Deadline <- now + 600000L<us>
+                        tcSeg s c 0x12 0L kptrNull 0 |> ignore
             elif c.State = 3 then
                 if now >= c.CloseAt then tcRelease s slot c
                 elif c.AckDue then tcAckNow s c
@@ -617,7 +721,7 @@ let tcTick (s: TcpStack) =
 let tcDropNd (s: TcpStack) nd onlyV4 =
     for slot = 0 to tcMax - 1 do
         match s.Connections.[slot] with
-        | Some c when c.Route.Link = nd && (not onlyV4 || not c.Route.Source.V6) -> tcFail s slot c -7
+        | Some c when c.State <> 4 && c.Route.Link = nd && (not onlyV4 || not c.Route.Source.V6) -> tcFail s slot c -7
         | _ -> ()
 
 let tcDropSession (s: TcpStack) session =

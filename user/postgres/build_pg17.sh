@@ -45,9 +45,11 @@ if [ ! -f "$tarball" ]; then
         "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.gz"
 fi
 
-echo "==> Staging PG17 musl sysroot (with updated rbt_posix + rbt_musl_bridge)"
+echo "==> Staging PG17 musl sysroot (with updated rbt_pal + rbt_posix + rbt_musl_bridge)"
 cp -a "$RBT_MUSL_SYSROOT/." "$PG_WORK_DIR/sysroot/"
 cp "$repo_root/user/libc/rbt_posix.h" "$PG_WORK_DIR/sysroot/include/"
+mkdir -p "$PG_WORK_DIR/sysroot/dotnet-pal"
+cp "$repo_root/user/dotnet-pal/rbt_pal.h" "$PG_WORK_DIR/sysroot/dotnet-pal/rbt_pal.h"
 sysroot="$PG_WORK_DIR/sysroot"
 gcc_inc=$(gcc -print-file-name=include)
 libgcc=$(gcc -print-libgcc-file-name)
@@ -61,6 +63,7 @@ rbt_cflags=(
     -isystem "$sysroot/include"
 )
 
+gcc "${rbt_cflags[@]}" -c "$repo_root/user/dotnet-pal/rbt_pal.c" -o "$PG_WORK_DIR/rbt_pal.o"
 gcc "${rbt_cflags[@]}" -c "$repo_root/user/libc/rbt_posix.c" -o "$PG_WORK_DIR/rbt_posix.o"
 gcc "${rbt_cflags[@]}" -c "$repo_root/user/libc/rbt_musl_bridge.c" -o "$PG_WORK_DIR/rbt_musl_bridge.o"
 gcc "${rbt_cflags[@]}" -c "$repo_root/user/libc/rbt_posix_pal_adapter.c" -o "$PG_WORK_DIR/rbt_posix_pal_adapter.o"
@@ -70,6 +73,7 @@ gcc "${rbt_cflags[@]}" -c "$repo_root/user/libc/rbt_musl_dl.c" -o "$PG_WORK_DIR/
 gcc "${rbt_cflags[@]}" -c "$repo_root/user/libc/rbt_musl_crt0.c" -o "$sysroot/lib/crt0.o"
 
 ar rcs "$sysroot/lib/librbt_musl.a" \
+    "$PG_WORK_DIR/rbt_pal.o" \
     "$PG_WORK_DIR/rbt_posix.o" \
     "$PG_WORK_DIR/rbt_musl_bridge.o" \
     "$PG_WORK_DIR/rbt_posix_pal_adapter.o" \
@@ -228,20 +232,28 @@ echo "==> Compiling rbt-os PostgreSQL adapter objects"
 "$wrap" -DEXEC_BACKEND -O2 -fno-strict-aliasing -fwrapv \
     -I"$PG_WORK_DIR/build/src/include" -I"$PG_WORK_DIR/src/src/include" -D_GNU_SOURCE \
     -c "$here/pg_rbt_shmem.c" -o "$PG_WORK_DIR/pg_rbt_shmem.o"
+"$wrap" -DEXEC_BACKEND -O2 -fno-strict-aliasing -fwrapv \
+    -I"$PG_WORK_DIR/build/src/include" -I"$PG_WORK_DIR/src/src/include" -D_GNU_SOURCE \
+    -c "$here/pg_rbt_backend.c" -o "$PG_WORK_DIR/pg_rbt_backend.o"
 "$wrap" -O2 -c "$PG_WORK_DIR/pg_rbt_bki.c" -o "$PG_WORK_DIR/pg_rbt_bki.o"
 "$wrap" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
     -c "$repo_root/user/pgblockfs/pgblockfs.c" -o "$PG_WORK_DIR/pgblockfs.o"
 "$wrap" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
     -c "$here/pg_rbt_mount.c" -o "$PG_WORK_DIR/pg_rbt_mount.o"
 "$wrap" -std=c11 -O2 -Wall -Wextra -Werror -pedantic -DRBT_PAL_USE_LIBC_ERRNO \
-    -c "$here/pg_rbt_main.c" -o "$PG_WORK_DIR/pg_rbt_main.o"
+    -I"$sysroot" -c "$here/pg_rbt_main.c" -o "$PG_WORK_DIR/pg_rbt_main.o"
 
 echo "==> Merging PG17 server objects into pg17_all.o"
 (
     cd "$PG_WORK_DIR/build"
-    OBJS=$(cat src/backend/*/objfiles.txt src/timezone/objfiles.txt | tr ' ' '\n' | grep -v '^$' | grep -vE 'src/backend/(port/pg_shmem|storage/ipc/dsm_impl)\.o$' | sort -u)
+    objcopy --redefine-sym InitPostgres=__real_InitPostgres \
+        src/backend/utils/init/postinit.o "$PG_WORK_DIR/postinit_rbt.o"
+    objcopy --redefine-sym check_on_shmem_exit_lists_are_empty=__real_check_on_shmem_exit_lists_are_empty \
+        src/backend/storage/ipc/ipc.o "$PG_WORK_DIR/ipc_rbt.o"
+    OBJS=$(cat src/backend/*/objfiles.txt src/timezone/objfiles.txt | tr ' ' '\n' | grep -v '^$' | grep -vE 'src/backend/(port/pg_shmem|storage/ipc/dsm_impl|utils/init/postinit|storage/ipc/ipc)\.o$' | sort -u)
     ld -r -o "$PG_WORK_DIR/pg17_all.o" \
-        $OBJS "$PG_WORK_DIR/pg_rbt_shmem.o" \
+        $OBJS "$PG_WORK_DIR/postinit_rbt.o" "$PG_WORK_DIR/ipc_rbt.o" \
+        "$PG_WORK_DIR/pg_rbt_shmem.o" "$PG_WORK_DIR/pg_rbt_backend.o" \
         --start-group src/common/libpgcommon_srv.a src/port/libpgport_srv.a --end-group
 )
 

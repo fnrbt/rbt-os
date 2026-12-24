@@ -50,11 +50,24 @@ static bool is_direct_dma_buf(const pg_rbt_mount_t *m, uint64_t lba, uint32_t co
 
 static int blk_read_blocks(void *ctx, uint64_t lba, uint32_t count, void *buf) {
     pg_rbt_mount_t *m = (pg_rbt_mount_t *)ctx;
-    if (!m || !m->storage || lba > m->total_blocks || (uint64_t)count > m->total_blocks - lba) {
+    if (!m || lba > m->total_blocks || (uint64_t)count > m->total_blocks - lba) {
         return -1;
     }
-    size_t bytes = (size_t)count * PGBLK_BLOCK_SIZE;
-    memcpy(buf, m->storage + (size_t)(lba * PGBLK_BLOCK_SIZE), bytes);
+    if (m->use_ext_dev) {
+        if (!m->ext_dev.read_blocks) {
+            return -1;
+        }
+        int rc = m->ext_dev.read_blocks(m->ext_dev.ctx, lba, count, buf);
+        if (rc != 0) {
+            return rc;
+        }
+    } else {
+        if (!m->storage) {
+            return -1;
+        }
+        size_t bytes = (size_t)count * PGBLK_BLOCK_SIZE;
+        memcpy(buf, m->storage + (size_t)(lba * PGBLK_BLOCK_SIZE), bytes);
+    }
     m->stats.read_ops++;
     if (lba < PGFS_DATA_START_LBA) {
         m->stats.meta_read_blocks += count;
@@ -69,11 +82,24 @@ static int blk_read_blocks(void *ctx, uint64_t lba, uint32_t count, void *buf) {
 
 static int blk_write_blocks(void *ctx, uint64_t lba, uint32_t count, const void *buf) {
     pg_rbt_mount_t *m = (pg_rbt_mount_t *)ctx;
-    if (!m || !m->storage || lba > m->total_blocks || (uint64_t)count > m->total_blocks - lba) {
+    if (!m || lba > m->total_blocks || (uint64_t)count > m->total_blocks - lba) {
         return -1;
     }
-    size_t bytes = (size_t)count * PGBLK_BLOCK_SIZE;
-    memcpy(m->storage + (size_t)(lba * PGBLK_BLOCK_SIZE), buf, bytes);
+    if (m->use_ext_dev) {
+        if (!m->ext_dev.write_blocks) {
+            return -1;
+        }
+        int rc = m->ext_dev.write_blocks(m->ext_dev.ctx, lba, count, buf);
+        if (rc != 0) {
+            return rc;
+        }
+    } else {
+        if (!m->storage) {
+            return -1;
+        }
+        size_t bytes = (size_t)count * PGBLK_BLOCK_SIZE;
+        memcpy(m->storage + (size_t)(lba * PGBLK_BLOCK_SIZE), buf, bytes);
+    }
     m->stats.write_ops++;
     if (lba < PGFS_DATA_START_LBA) {
         m->stats.meta_write_blocks += count;
@@ -90,6 +116,12 @@ static int blk_flush(void *ctx) {
     pg_rbt_mount_t *m = (pg_rbt_mount_t *)ctx;
     if (!m) {
         return -1;
+    }
+    if (m->use_ext_dev && m->ext_dev.flush) {
+        int rc = m->ext_dev.flush(m->ext_dev.ctx);
+        if (rc != 0) {
+            return rc;
+        }
     }
     m->stats.flushes++;
     return 0;
@@ -380,12 +412,38 @@ const rbt_vfs_ops_t *pg_rbt_mount_vfs_ops(void) {
     return &g_pg_rbt_vfs_ops;
 }
 
+int pg_rbt_mount_init_dev(pg_rbt_mount_t *m, const pgblk_dev_t *dev, bool format) {
+    if (!m || !dev || dev->block_size != PGBLK_BLOCK_SIZE ||
+        !dev->read_blocks || !dev->write_blocks ||
+        dev->total_blocks <= PGFS_DATA_START_LBA + PGFS_BLOCKS_PER_PAGE) {
+        return -EINVAL;
+    }
+    memset(m, 0, sizeof(*m));
+    m->ext_dev = *dev;
+    m->use_ext_dev = true;
+    m->total_blocks = dev->total_blocks;
+    m->dev.ctx = m;
+    m->dev.block_size = PGBLK_BLOCK_SIZE;
+    m->dev.total_blocks = dev->total_blocks;
+    m->dev.read_blocks = blk_read_blocks;
+    m->dev.write_blocks = blk_write_blocks;
+    m->dev.flush = blk_flush;
+
+    int rc = format ? pgfs_format(&m->fs, &m->dev) : pgfs_mount(&m->fs, &m->dev);
+    if (rc != PGFS_OK) {
+        return pgfs_err_to_neg_errno(rc);
+    }
+    m->initialized = true;
+    return 0;
+}
+
 int pg_rbt_mount_init(pg_rbt_mount_t *m, uint8_t *storage, uint64_t total_blocks, bool format) {
     if (!m || !storage || total_blocks <= PGFS_DATA_START_LBA + PGFS_BLOCKS_PER_PAGE) {
         return -EINVAL;
     }
     memset(m, 0, sizeof(*m));
     m->storage = storage;
+    m->use_ext_dev = false;
     m->total_blocks = total_blocks;
     m->dev.ctx = m;
     m->dev.block_size = PGBLK_BLOCK_SIZE;
