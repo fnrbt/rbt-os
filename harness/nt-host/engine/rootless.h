@@ -26,6 +26,11 @@
 #define RBT_ROOTLESS_INPUT_KEY_DOWN    5
 #define RBT_ROOTLESS_INPUT_KEY_UP      6
 
+#define RBT_ROOTLESS_COMMIT_NONE    0U
+#define RBT_ROOTLESS_COMMIT_SYSVIEW 1U
+#define RBT_ROOTLESS_COMMIT_SESSION 2U
+#define RBT_ROOTLESS_COMMIT_POOL    3U
+
 typedef struct _RBT_ROOTLESS_WINDOW
 {
     ULONG SurfaceId;
@@ -45,6 +50,7 @@ typedef struct _RBT_ROOTLESS_WINDOW
     PSURFACE Surface;
     PVOID Bits;
     ULONG BitsBytes;
+    ULONG CommitKind;
     PVOID CommitSection;
     PVOID CommittedBits;
     ULONG CommittedBytes;

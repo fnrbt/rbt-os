@@ -25,12 +25,6 @@ sed -f - "$ntuser/vis.c" > vis.c.new <<'SED'
          break;\
       }\
 
-140a\
-   if (IsRootless && RootlessTop)\
-   {\
-      REGION_bOffsetRgn(VisRgn, -RootlessTop->rcWindow.left, -RootlessTop->rcWindow.top);\
-   }\
-
 SED
 
 sed -f - "$ntuser/windc.c" > windc.c.new <<'SED'
@@ -55,38 +49,11 @@ sed -f - "$ntuser/windc.c" > windc.c.new <<'SED'
    PWND RootlessTop = NULL;\
    PSURFACE RootlessSurface = NULL;\
    BOOLEAN IsRootless = (Window && RbtRootlessLookupSurface(Window, &RootlessTop, &RootlessSurface) && RootlessTop);
-247c\
-         if (IsRootless)\
-         {\
-            PREGION TempRgn = IntSysCreateRectpRgn(0, 0, 0, 0);\
-            if (TempRgn)\
-            {\
-               IntGdiCombineRgn(TempRgn, RgnClip, NULL, RGN_COPY);\
-               REGION_bOffsetRgn(TempRgn, -RootlessTop->rcWindow.left, -RootlessTop->rcWindow.top);\
-               IntGdiCombineRgn(RgnVisible, RgnVisible, TempRgn, RGN_AND);\
-               REGION_Delete(TempRgn);\
-            }\
-         }\
-         else\
-         {\
-            IntGdiCombineRgn(RgnVisible, RgnVisible, RgnClip, RGN_AND);\
-         }
-262c\
-       if (IsRootless)\
-       {\
-          PREGION TempRgn = IntSysCreateRectpRgn(0, 0, 0, 0);\
-          if (TempRgn)\
-          {\
-             IntGdiCombineRgn(TempRgn, RgnClip, NULL, RGN_COPY);\
-             REGION_bOffsetRgn(TempRgn, -RootlessTop->rcWindow.left, -RootlessTop->rcWindow.top);\
-             IntGdiCombineRgn(RgnVisible, RgnVisible, TempRgn, RGN_DIFF);\
-             REGION_Delete(TempRgn);\
-          }\
-       }\
-       else\
-       {\
-          IntGdiCombineRgn(RgnVisible, RgnVisible, RgnClip, RGN_DIFF);\
-       }
+267i\
+   if (IsRootless && RgnVisible)\
+   {\
+      REGION_bOffsetRgn(RgnVisible, -RootlessTop->rcWindow.left, -RootlessTop->rcWindow.top);\
+   }
 297a\
    if (RbtRootlessIsEnabled())\
    {\

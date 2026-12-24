@@ -273,7 +273,7 @@ For the final published article, five short, reproducible visual beats will carr
 
 ## 8. Live KVM Proof (Tear-Free Rootless Win32 with Native `wm2` SSD)
 
-Verified live on `vst` KVM (`257286074d1bcf1a2cd2/BOOTX64.EFI` + rebuilt `engine.pages`, 13,380 pages, 49s, `scripts/record_rootless_nt_demo.py`, 146 frames, `-fw_cfg name=opt/fsc/engine-rootless,string=1`):
+Verified live on `vst` KVM (`257286074d1bcf1a2cd2/BOOTX64.EFI` + rebuilt `engine.pages`, 13,380 pages, 42s, `scripts/record_rootless_nt_demo.py`, 145 frames, `-fw_cfg name=opt/fsc/engine-rootless,string=1`):
 
 - **Both isolated ring-3 NT executives (`mode=10` and `mode=11`) passed:**
   - `RBT CapSymbiosis: PASS (RbtCap + Powerbox + LiveRevoke + DomainNS)`
@@ -283,11 +283,11 @@ Verified live on `vst` KVM (`257286074d1bcf1a2cd2/BOOTX64.EFI` + rebuilt `engine
   - Live `Wnd->strName` titles propagate over `RLF2` and `COMP_SURF_SET_TITLE` so `wm2` SSD vertical tabs display real Win32 titles (`ReactOS Editor`, `Calculator`).
   - Popup menus (`Role == POPUP`) stay undecorated (`COMP_F_OPAQUE | COMP_F_NO_FOCUS`) and track their owner surface via `q.Pad = ownerCompSid` in `os/gpu_comp.fs`.
 - **Tear-free double-buffered commits (`RLF2`):**
-  - Each `RBT_ROOTLESS_WINDOW` maintains a `CommittedBits` front buffer (`EngAllocSectionMem` with paged-pool fallback) updated atomically under `RbtRootlessLock()` at paint completion (`RbtRootlessMarkDirty`) and `CREATE`/`RESIZE`, incrementing `CommitSeq`.
+  - Each `RBT_ROOTLESS_WINDOW` maintains a `CommittedBits` front buffer allocated via `MmCreateSection` + `MmMapViewInSystemSpace` (the dedicated 4 MiB SystemView, avoiding pressure on the 16 MiB SessionView shared with `video.c` and `BMF_KMSECTION` window backings), falling back to `EngAllocSectionMem` -> `PagedPool` -> graceful single-buffered mode if exhausted. It updates atomically under `RbtRootlessLock()` at paint completion (`RbtRootlessMarkDirty`) and `CREATE`/`RESIZE`, incrementing `CommitSeq`.
   - `RbtRootlessPackFrame` reads exclusively from `CommittedBits`, and `os/raw_surface.fs` skips `COMP_SURF_PRESENT` whenever `CommitSeq` is unchanged.
   - Native `wm2` SSD drags execute entirely inside `rbt-composit` without Win32 round-trips (20 smooth viewport updates dragging `Calculator` `42.` from `(103, 103)` across bare desktop to `(678, 542)`).
-- **Live capture (`wm2-rootless-nt-demo.mp4`, 146 frames, `CREATE=11 VIEWPORTS=25`):**
-  - Domain 0: `ReactOS Editor` (`"Native wm2 SSD rootless Win32!"`), `Calculator` (`42.`, dragged via its `wm2` SSD vertical tab onto open gray desktop), and Notepad's `File` popup menu (`sid=1538`, cleanly destroyed on `Esc`).
+- **Screen-space visibility clipping fix (zero menu/window edge clipping):**
+  - `VIS_ComputeVisibleRegion` (`vis.c`) now stays strictly in screen coordinates (only stopping before sibling top-levels above `RootlessTop`), so `winpos.c`'s intersection with screen-space `Window->hrgnUpdate` never clips non-zero-origin windows or popup menus. `DceUpdateVisRgn` (`windc.c`) shifts `RgnVisible` into surface-local coordinates exactly once immediately before `GdiSelectVisRgn`.
+- **Live capture (`wm2-rootless-nt-demo.mp4`, 145 frames, `CREATE=12 VIEWPORTS=26`):**
+  - Domain 0: `ReactOS Editor` (`"Native wm2 SSD rootless Win32!"`), `Calculator` (`42.`, dragged via its `wm2` SSD vertical tab onto open gray desktop), `*Untitled - Notepad` (`sid=1538`, `768x576 @(23,23)`, `"Tear-free wm2 SSD!"` with complete unclipped right scrollbar and bottom status bar `Line 1, column 19 | Windows (CR + LF) | UTF-8`), and its owner-relative `File` popup menu (`sid=1795`, `167x160 @(27,65) owner=1538`, fully painted edge-to-edge from `New Ctrl+N` and `New Window Ctrl+Shift+N` down to `Exit`, cleanly dismissed on `Esc`).
   - Domain 1: independent `ReactOS Editor` and `Calculator` (`1379.`) floating simultaneously with native `wm2` SSD tabs.
-- **Follow-ups observed in capture:**
-  - With double-buffered `CommittedBits` enabled alongside `Bits`, `notepad.exe`'s `768x576` main window (`2 × 1.77 MiB`) hit the session allocation budget before registering a slot (`RbtRootlessAllocCommit` returned `FALSE` cleanly without crashing), while its `File` popup menu still opened (`sid=1538`, bottom ~60px black before shrink/repaint).

@@ -288,32 +288,91 @@ static VOID RbtRootlessDropDcRedirectsForSurfaceLocked(PWND TopLevel,
     }
 }
 
-static BOOLEAN RbtRootlessAllocCommit(ULONG Bytes, PVOID *OutSec, PVOID *OutBits)
+static BOOLEAN RbtRootlessAllocCommit(ULONG Bytes,
+                                      ULONG *OutKind,
+                                      PVOID *OutSec,
+                                      PVOID *OutBits)
 {
-    PVOID Sec = NULL;
-    PVOID Bits = EngAllocSectionMem(&Sec, FL_ZERO_MEMORY, Bytes, RBT_ROOTLESS_POOL_TAG);
-    if (!Bits)
-    {
-        Sec = NULL;
-        Bits = ExAllocatePoolWithTag(PagedPool, Bytes, RBT_ROOTLESS_POOL_TAG);
-        if (Bits)
-            RtlZeroMemory(Bits, Bytes);
-    }
-    if (!Bits)
+    LARGE_INTEGER MaxSize;
+    SIZE_T ViewSize = Bytes;
+    PVOID Section = NULL;
+    PVOID Base = NULL;
+    NTSTATUS Status;
+
+    *OutKind = RBT_ROOTLESS_COMMIT_NONE;
+    *OutSec = NULL;
+    *OutBits = NULL;
+
+    if (Bytes == 0)
         return FALSE;
-    *OutSec = Sec;
-    *OutBits = Bits;
-    return TRUE;
+
+    MaxSize.QuadPart = Bytes;
+    Status = MmCreateSection(&Section,
+                             SECTION_MAP_READ | SECTION_MAP_WRITE,
+                             NULL,
+                             &MaxSize,
+                             PAGE_READWRITE,
+                             SEC_COMMIT,
+                             NULL,
+                             NULL);
+    if (NT_SUCCESS(Status))
+    {
+        Status = MmMapViewInSystemSpace(Section, &Base, &ViewSize);
+        if (NT_SUCCESS(Status) && Base)
+        {
+            RtlZeroMemory(Base, Bytes);
+            *OutKind = RBT_ROOTLESS_COMMIT_SYSVIEW;
+            *OutSec = Section;
+            *OutBits = Base;
+            return TRUE;
+        }
+        ObDereferenceObject(Section);
+    }
+
+    Section = NULL;
+    Base = EngAllocSectionMem(&Section, FL_ZERO_MEMORY, Bytes, RBT_ROOTLESS_POOL_TAG);
+    if (Base)
+    {
+        *OutKind = RBT_ROOTLESS_COMMIT_SESSION;
+        *OutSec = Section;
+        *OutBits = Base;
+        return TRUE;
+    }
+
+    Base = ExAllocatePoolWithTag(PagedPool, Bytes, RBT_ROOTLESS_POOL_TAG);
+    if (Base)
+    {
+        RtlZeroMemory(Base, Bytes);
+        *OutKind = RBT_ROOTLESS_COMMIT_POOL;
+        *OutSec = NULL;
+        *OutBits = Base;
+        return TRUE;
+    }
+
+    DbgPrint("[ROOTLESS] commit alloc fallback single-buf %lu bytes\n", Bytes);
+    return FALSE;
 }
 
-static VOID RbtRootlessFreeCommit(PVOID Sec, PVOID Bits)
+static VOID RbtRootlessFreeCommit(ULONG Kind, PVOID Sec, PVOID Bits)
 {
     if (!Bits && !Sec)
         return;
-    if (Sec)
+    if (Kind == RBT_ROOTLESS_COMMIT_SYSVIEW)
+    {
+        if (Bits)
+            MmUnmapViewInSystemSpace(Bits);
+        if (Sec)
+            ObDereferenceObject(Sec);
+    }
+    else if (Kind == RBT_ROOTLESS_COMMIT_SESSION)
+    {
         EngFreeSectionMem(Sec, Bits);
-    else
-        ExFreePoolWithTag(Bits, RBT_ROOTLESS_POOL_TAG);
+    }
+    else if (Kind == RBT_ROOTLESS_COMMIT_POOL)
+    {
+        if (Bits)
+            ExFreePoolWithTag(Bits, RBT_ROOTLESS_POOL_TAG);
+    }
 }
 
 static VOID RbtRootlessCopyTitle(PWND Wnd, CHAR OutTitle[32])
@@ -402,12 +461,14 @@ static VOID RbtRootlessComputeCrop(PWND Wnd,
 static VOID RbtRootlessDestroySlotLocked(PRBT_ROOTLESS_WINDOW Entry,
                                          HBITMAP *OutBitmap,
                                          PSURFACE *OutSurface,
+                                         ULONG *OutCommitKind,
                                          PVOID *OutCommitSec,
                                          PVOID *OutCommitBits)
 {
     DbgPrint("[ROOTLESS] DESTROY sid=%lu hwnd=%p\n", Entry->SurfaceId, Entry->Hwnd);
     *OutBitmap = Entry->Bitmap;
     *OutSurface = Entry->Surface;
+    *OutCommitKind = Entry->CommitKind;
     *OutCommitSec = Entry->CommitSection;
     *OutCommitBits = Entry->CommittedBits;
     RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_DESTROY, Entry);
@@ -508,10 +569,12 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
     PVOID NewBits = NULL;
     ULONG NewStride = 0;
     ULONG NewBytes = 0;
+    ULONG NewCommitKind = RBT_ROOTLESS_COMMIT_NONE;
     PVOID NewCommitSec = NULL;
     PVOID NewCommitBits = NULL;
     HBITMAP OldBitmap = NULL;
     PSURFACE OldSurface = NULL;
+    ULONG OldCommitKind = RBT_ROOTLESS_COMMIT_NONE;
     PVOID OldCommitSec = NULL;
     PVOID OldCommitBits = NULL;
     LONG CropL = 0, CropT = 0, CropR = 0, CropB = 0;
@@ -595,11 +658,7 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         {
             return FALSE;
         }
-        if (!RbtRootlessAllocCommit(NewBytes, &NewCommitSec, &NewCommitBits))
-        {
-            RbtRootlessReleaseBacking(NewBitmap, NewSurface);
-            return FALSE;
-        }
+        RbtRootlessAllocCommit(NewBytes, &NewCommitKind, &NewCommitSec, &NewCommitBits);
     }
 
     RbtRootlessComputeCrop(Wnd, Role, Width, Height, &CropL, &CropT, &CropR, &CropB, &HasSsd);
@@ -626,6 +685,7 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         {
             RbtRootlessUnlock();
             RbtRootlessReleaseBacking(NewBitmap, NewSurface);
+            RbtRootlessFreeCommit(NewCommitKind, NewCommitSec, NewCommitBits);
             return FALSE;
         }
         Entry->SurfaceId = RbtRootlessNextSurfaceId(SlotIndex);
@@ -645,9 +705,10 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         Entry->Surface = NewSurface;
         Entry->Bits = NewBits;
         Entry->BitsBytes = NewBytes;
+        Entry->CommitKind = NewCommitKind;
         Entry->CommitSection = NewCommitSec;
         Entry->CommittedBits = NewCommitBits;
-        Entry->CommittedBytes = NewBytes;
+        Entry->CommittedBytes = NewCommitBits ? NewBytes : 0;
         Entry->CommitSeq = 1;
         Entry->CropLeft = CropL;
         Entry->CropTop = CropT;
@@ -666,6 +727,7 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         Entry->Active = TRUE;
         NewBitmap = NULL;
         NewSurface = NULL;
+        NewCommitKind = RBT_ROOTLESS_COMMIT_NONE;
         NewCommitSec = NULL;
         NewCommitBits = NULL;
         Created = TRUE;
@@ -697,6 +759,7 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         {
             OldBitmap = Entry->Bitmap;
             OldSurface = Entry->Surface;
+            OldCommitKind = Entry->CommitKind;
             OldCommitSec = Entry->CommitSection;
             OldCommitBits = Entry->CommittedBits;
             RbtRootlessDropDcRedirectsForSurfaceLocked(Wnd, OldSurface);
@@ -707,9 +770,10 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
             Entry->Surface = NewSurface;
             Entry->Bits = NewBits;
             Entry->BitsBytes = NewBytes;
+            Entry->CommitKind = NewCommitKind;
             Entry->CommitSection = NewCommitSec;
             Entry->CommittedBits = NewCommitBits;
-            Entry->CommittedBytes = NewBytes;
+            Entry->CommittedBytes = NewCommitBits ? NewBytes : 0;
             Entry->CommitSeq++;
             if (NewBits && NewCommitBits && NewBytes)
                 RtlCopyMemory(NewCommitBits, NewBits, NewBytes);
@@ -720,6 +784,7 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
             Entry->DirtyRect.bottom = (LONG)Height;
             NewBitmap = NULL;
             NewSurface = NULL;
+            NewCommitKind = RBT_ROOTLESS_COMMIT_NONE;
             NewCommitSec = NULL;
             NewCommitBits = NULL;
             Resized = TRUE;
@@ -788,11 +853,11 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
     if (OldBitmap || OldSurface)
         RbtRootlessReleaseBacking(OldBitmap, OldSurface);
     if (OldCommitSec || OldCommitBits)
-        RbtRootlessFreeCommit(OldCommitSec, OldCommitBits);
+        RbtRootlessFreeCommit(OldCommitKind, OldCommitSec, OldCommitBits);
     if (NewBitmap || NewSurface)
         RbtRootlessReleaseBacking(NewBitmap, NewSurface);
     if (NewCommitSec || NewCommitBits)
-        RbtRootlessFreeCommit(NewCommitSec, NewCommitBits);
+        RbtRootlessFreeCommit(NewCommitKind, NewCommitSec, NewCommitBits);
 
     return TRUE;
 }
@@ -803,6 +868,7 @@ VOID NTAPI RbtRootlessDestroyWindow(PWND Wnd)
     ULONG i;
     HBITMAP FreeBitmaps[RBT_ROOTLESS_MAX_WINDOWS];
     PSURFACE FreeSurfaces[RBT_ROOTLESS_MAX_WINDOWS];
+    ULONG FreeCommitKinds[RBT_ROOTLESS_MAX_WINDOWS];
     PVOID FreeCommitSecs[RBT_ROOTLESS_MAX_WINDOWS];
     PVOID FreeCommitBits[RBT_ROOTLESS_MAX_WINDOWS];
     ULONG FreeCount = 0;
@@ -824,14 +890,16 @@ VOID NTAPI RbtRootlessDestroyWindow(PWND Wnd)
         {
             HBITMAP Bmp = NULL;
             PSURFACE Surf = NULL;
+            ULONG CKind = RBT_ROOTLESS_COMMIT_NONE;
             PVOID CSec = NULL;
             PVOID CBits = NULL;
             RbtRootlessDropDcRedirectsForSurfaceLocked(Entry->Wnd, Entry->Surface);
-            RbtRootlessDestroySlotLocked(Entry, &Bmp, &Surf, &CSec, &CBits);
+            RbtRootlessDestroySlotLocked(Entry, &Bmp, &Surf, &CKind, &CSec, &CBits);
             if (Bmp || Surf || CSec || CBits)
             {
                 FreeBitmaps[FreeCount] = Bmp;
                 FreeSurfaces[FreeCount] = Surf;
+                FreeCommitKinds[FreeCount] = CKind;
                 FreeCommitSecs[FreeCount] = CSec;
                 FreeCommitBits[FreeCount] = CBits;
                 FreeCount++;
@@ -843,7 +911,7 @@ VOID NTAPI RbtRootlessDestroyWindow(PWND Wnd)
     for (i = 0; i < FreeCount; i++)
     {
         RbtRootlessReleaseBacking(FreeBitmaps[i], FreeSurfaces[i]);
-        RbtRootlessFreeCommit(FreeCommitSecs[i], FreeCommitBits[i]);
+        RbtRootlessFreeCommit(FreeCommitKinds[i], FreeCommitSecs[i], FreeCommitBits[i]);
     }
 }
 
@@ -911,8 +979,8 @@ VOID NTAPI RbtRootlessMarkDirty(PWND Wnd, const RECTL *Rect)
     if (Entry->Bits && Entry->CommittedBits && Entry->CommittedBytes == Entry->BitsBytes)
     {
         RtlCopyMemory(Entry->CommittedBits, Entry->Bits, Entry->CommittedBytes);
-        Entry->CommitSeq++;
     }
+    Entry->CommitSeq++;
 
     RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_PRESENT, Entry);
     RbtRootlessUnlock();
