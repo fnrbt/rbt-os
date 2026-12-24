@@ -47,6 +47,7 @@ let capBench (gate: Ring3Gate) : unit = CapBench.run gate
 let ntCapProbe () : unit = NtCapBridge.bootProbe () |> ignore
 let pkgLoaderProbe (minter: RboMinter) : unit = PkgLoaderProbe.bootProbeWithMinter minter
 let dinahShellProbe () : unit = DinahShell.bootProbe () |> ignore
+let dinahRboProbe () : unit = Ring0DinahProbe.bootProbe ()
 let sshfsProbe () : unit =
     match SshFs.bootProbe () with
     | Ok msg -> putS msg; nl ()

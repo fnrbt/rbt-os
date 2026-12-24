@@ -178,6 +178,7 @@ let private capBench = fwcfgFind "opt/fsc/cap-bench" <> 0
 let private ntCapProbe = fwcfgFind "opt/fsc/nt-cap-probe" <> 0
 let private pkgLoaderProbe = fwcfgFind "opt/fsc/pkg-loader-probe" <> 0
 let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
+let private dinahRboProbe = fwcfgFind "opt/fsc/dinah-rbo-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock = if home || web then BootExt.bootClock (ioPortOf 0x70) else 0L
 let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || vmProbe || vmLiveUrl || pwaUrl || capBench) stormLevel
@@ -1232,6 +1233,20 @@ if pkgLoaderProbe then
     else
         putS "[PKG-LOADER-PROBE] FAIL: failed to spawn pkg-loader-probe process\n"
 if dinahShellProbe then BootExt.dinahShellProbe ()
+if dinahRboProbe then
+    let doneRing = ringCreate 4
+    let dinahRboWorker (ring: int) =
+        BootExt.dinahRboProbe ()
+        ringTryWriteWake ring 1 |> ignore
+    let pid =
+        spawnWithWiring "dinah-rbo-probe" 0 (heapSize 16777216L<bytes>) 65536L<bytes>
+            (fun _ -> Some doneRing)
+            dinahRboWorker
+            (fun _ -> ())
+    if int64 pid <> 0L then
+        sync (Recv doneRing) |> ignore
+    else
+        putS "[DINAH-RBO] FAIL: failed to spawn dinah-rbo-probe process\n"
 if sshfsProbe then BootExt.sshfsProbe ()
 BootExt.startWebAndSsh vmLiveUrl web rootEnv desktopHome sshTerm userBoot.Gate wallClock webLane sshLane network.web browserCa fontPack vmLiveImage browserImage
 let private coKernelLazy = desktopHome && Option.isSome hvInput && not homeLinux && (fwcfgFind "opt/fsc/hv/eager" = 0)

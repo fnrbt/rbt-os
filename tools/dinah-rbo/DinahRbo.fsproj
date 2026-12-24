@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);RBO_HOST</DefineConstants>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <RbtCompilerDir Condition="'$(RbtCompilerDir)' == ''">$(MSBuildThisFileDirectory)../../.cache/rbt-compiler-dinah/</RbtCompilerDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../../os/rbo.fs" />
+    <Compile Include="../../os/managed_link.fs" />
+    <Compile Include="../../os/dyn_rbo.fs" />
+    <Compile Include="../../user/dinah/Ring0Dinah.fs" />
+    <Compile Include="HostMain.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(RbtCompilerDir)compiler/Asm/Asm.fsproj" />
+    <ProjectReference Include="$(RbtCompilerDir)compiler/Compiler.fsproj" />
+    <ProjectReference Include="$(RbtCompilerDir)compiler/Native/Compiler.Native.fsproj" />
+    <ProjectReference Include="$(RbtCompilerDir)compiler/Dinah/Compiler.Dinah.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" Version="10.1.403" />
+  </ItemGroup>
+
+</Project>

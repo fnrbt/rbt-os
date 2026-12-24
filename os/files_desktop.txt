@@ -116,6 +116,7 @@ os/gpu_capture.fs
 ../rbt-composit/src/ScenePolicy.fs
 ../rbt-composit/src/Desktop/Server.fs
 os/managed_link.fs
+os/dyn_rbo.fs
 os/composit_wire.fs
 os/composit_dispatch.fs
 os/composit_image.fs
@@ -398,5 +399,7 @@ os/ipc_bench.fs
 os/cap_bench.fs
 user/boxes/WasmMemory.fs
 user/boxes/BoxProbe.fs
+user/dinah/Ring0Dinah.fs
+user/dinah/Ring0DinahProbe.fs
 os/boot_ext_desktop.fs
 os/kernel.fs

@@ -1,0 +1,4 @@
+require fslib, fslib2
+
+var folded = fslib.reverseUpper("live")
+fslib2.tagWrap("R0", folded + "+dyn")

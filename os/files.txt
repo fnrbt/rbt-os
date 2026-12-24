@@ -107,6 +107,7 @@ os/gpu_disp.fs
 os/gfx.fs
 os/gpu_capture.fs
 os/managed_link.fs
+os/dyn_rbo.fs
 ../rbt-compiler/stdlib/Collections.fs
 ../rbt-compiler/stdlib/Math.fs
 ../rbt-compiler/stdlib/Trig.fs

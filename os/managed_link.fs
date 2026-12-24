@@ -55,7 +55,7 @@ type Plan = { Objects: Rbo.Object[]; Maps: int[]; Layout: Layout; AllowCrossGues
 
 // Parse RBTGCTB1 once, including the bounds of the indirect slices. Offsets
 // in this format are relative to the beginning of the whole object's text.
-let private gcStart m required =
+let gcStart m required =
     let r = relocations m
     let skipRecords header limit =
         let count = word r
@@ -297,7 +297,7 @@ let prepareBundle (spec: BundleSpec) (aliases: string[]) (inputs: byte[][]) : Pl
         prepareCore maxBundleGuests (fun i -> aliases.[i]) true spec.SlotLimit spec.ObjectLimit spec.LiteralLimit spec.AllowCrossGuestCalls
             inputs.Length (fun i -> struct (inputs.[i], 0, inputs.[i].Length))
 
-let private safepoint baseAddr range pc =
+let safepoint baseAddr range pc =
     let map = baseAddr + int64 range.Map
     if range.Map = 0 || pc < range.Text || pc >= range.Text + range.Length then false
     else

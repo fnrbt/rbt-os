@@ -114,6 +114,7 @@ let capBench (_gate: Ring3Gate) : unit = ()
 let ntCapProbe () : unit = ()
 let pkgLoaderProbe (_minter: RboMinter) : unit = ()
 let dinahShellProbe () : unit = ()
+let dinahRboProbe () : unit = ()
 let sshfsProbe () : unit = ()
 
 let startWebAndSsh

@@ -50,6 +50,77 @@ let rtManagedCall heap entry input =
     let result = Raw.callRaw3 entry heap.Record input 0L
     if Raw.rd64 (heap.Context - 168L) <> 0L then None else Some result
 
+// Dynamic .rbo heap helpers (keep all Raw.* access strictly inside rt_heap.fs).
+type DynHeapWindow =
+    private { DBase: KPtr; DRecord: int64; DContext: int64; DRoots: int64; DHeapBase: int64; DPermStart: int64; DPermCap: int64 }
+
+let rtDynWindowClose (w: DynHeapWindow) =
+    rtHeapWindowFree w.DBase
+
+let rtDynWindowOpen (semispace: int) (permReserve: int) (cleaners: int) (roots: int) : DynHeapWindow option =
+    let permAligned = (permReserve + 7) &&& ~~~7
+    let bytes = 4096L + 8L + int64 permAligned + 2L * int64 semispace + int64 cleaners * 24L + int64 roots * 8L + 16L
+    let pages = int ((bytes + 4095L) / 4096L)
+    let guaranteed = bytesToPagesCeil ((1048576L + int64 permAligned) * 1L<bytes>)
+    let win = rtHeapWindowAlloc (pages * 1<pages>) guaranteed
+    if kIsNull win then None
+    else
+        let total = int64 pages * 4096L - 16L
+        let record = int64 win + total
+        let permStart = int64 win + 4096L + 8L
+        // Pass permSrc = permStart so rt_heap_window_init copies zeroed pages onto themselves.
+        let ctx = Raw.heapWindowInit (int64 win) total permStart (int64 permAligned) (int64 cleaners) (int64 roots)
+        Raw.wr64 record ctx
+        Raw.wr64 (record + 8L) 0L
+        let rootsBase = Raw.rd64 (ctx - 80L)
+        let hb = int64 win + 4096L
+        Some { DBase = win; DRecord = record; DContext = ctx; DRoots = rootsBase; DHeapBase = hb; DPermStart = permStart; DPermCap = int64 permAligned }
+
+let rtDynWindowContext (w: DynHeapWindow) = w.DContext
+let rtDynWindowRoots (w: DynHeapWindow) = w.DRoots
+let rtDynWindowHeapBase (w: DynHeapWindow) = w.DHeapBase
+let rtDynWindowPermStart (w: DynHeapWindow) = w.DPermStart
+let rtDynWindowPermCap (w: DynHeapWindow) = w.DPermCap
+let rtDynWindowRoot (w: DynHeapWindow) (slot: int) = Raw.rd64 (w.DRoots + int64 slot * 8L)
+let rtDynWindowSetRoot (w: DynHeapWindow) (slot: int) (v: int64) = Raw.wr64 (w.DRoots + int64 slot * 8L) v
+let rtDynWindowGcCount (w: DynHeapWindow) = Raw.rd64 (w.DContext + int64 rtHostGcCount)
+let rtDynWindowThrew (w: DynHeapWindow) = Raw.rd64 (w.DContext - 168L) <> 0L
+let rtDynWindowGcCollect (w: DynHeapWindow) =
+    Raw.wr64 (w.DContext - 168L) 0L
+    // Call gc_collect via Raw.callRaw1 if supplied by caller.
+    ()
+
+let rtDynCallMain (w: DynHeapWindow) (entryAddr: int64) : bool =
+    Raw.wr64 (w.DContext - 168L) 0L
+    Raw.callRaw1 entryAddr w.DContext |> ignore
+    Raw.wr64 (w.DContext + 168L) 0L // reset outer EntryRBP after <main>
+    Raw.rd64 (w.DContext - 168L) = 0L
+
+let rtDynCallClosure (w: DynHeapWindow) (closureEntryAddr: int64) (rootSlot: int) (arg1: int64) (arg2: int64) : int64 option =
+    Raw.wr64 w.DRecord w.DContext
+    Raw.wr64 (w.DRecord + 8L) (int64 rootSlot)
+    let res = Raw.callRaw3 closureEntryAddr w.DRecord arg1 arg2
+    if Raw.rd64 (w.DContext - 168L) <> 0L then None else Some res
+
+let rtDynCallRaw1 (addr: int64) (arg0: int64) : int64 = Raw.callRaw1 addr arg0
+let rtDynCallRaw3 (addr: int64) (arg0: int64) (arg1: int64) (arg2: int64) : int64 = Raw.callRaw3 addr arg0 arg1 arg2
+[<NoAlloc>]
+let rtDynRd8 (addr: int64) : int = Raw.rd8 addr
+[<NoAlloc>]
+let rtDynRd16 (addr: int64) : int = Raw.rd16 addr
+[<NoAlloc>]
+let rtDynRd32 (addr: int64) : int = Raw.rd32 addr
+[<NoAlloc>]
+let rtDynRd64 (addr: int64) : int64 = Raw.rd64 addr
+[<NoAlloc>]
+let rtDynWr8 (addr: int64) (v: int) = Raw.wr8 addr v
+[<NoAlloc>]
+let rtDynWr16 (addr: int64) (v: int) = Raw.wr16 addr v
+[<NoAlloc>]
+let rtDynWr32 (addr: int64) (v: int) = Raw.wr32 addr v
+[<NoAlloc>]
+let rtDynWr64 (addr: int64) (v: int64) = Raw.wr64 addr v
+
 // Keep a large object alive across allocation-triggered collections and a
 // pressure-triggered safepoint. Its size deliberately exceeds the initial
 // voluntary budget but remains well within the actual semispace.

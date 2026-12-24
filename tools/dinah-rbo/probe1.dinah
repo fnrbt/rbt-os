@@ -1,0 +1,26 @@
+require fslib
+
+var base = object {
+    kind() = "dinah"
+    label() = this.kind() + "+r0"
+}
+var child = extend base {
+    kind() = "r0dinah"
+}
+var makeAdder = object {
+    make(k) = object {
+        call(x) = x + k
+    }
+}
+var add5 = makeAdder.make(5)
+var big = ((1 << 70) + 7) - (1 << 70)
+var items = [10, 20, 30]
+var sum = for i = 0, acc = 0 {
+    if i == 20 { break acc }
+    continue i + 1, acc + fslib.fib(i % 10)
+}
+var raw = "RBT".utf8()
+var csum = fslib.byteChecksum(raw.backing())
+var rev = fslib.reverseUpper(child.label())
+var rep = fslib.concatRepeat("ok", 3)
+rev + "|" + sum.toString() + "|" + csum.toString() + "|" + big.toString() + "|" + add5(items[2]).toString() + "|" + rep
