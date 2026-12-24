@@ -82,7 +82,8 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - **NT Compatibility Subsystem** ([`os/nt_session.fs`](../os/nt_session.fs), [`os/nt_services.fs`](../os/nt_services.fs), [`os/nt_vfs_bridge.fs`](../os/nt_vfs_bridge.fs), [`user/nt/`](../user/nt/)):
   - Scoped `VfsScope` directory bridge with strict NT path normalization (`\??\`, drive/UNC/ADS/traversal rejection).
   - 4 KiB `BlockLease` → 512-byte sector `DesktopDisk` adapter and deterministic teardown on `NtSession.retire`.
-  - [nt-capability-symbiosis.md](nt-capability-symbiosis.md) — taming NT global state pollution via per-domain Object Manager namespaces, `Domain`-backed Job Objects, `\Device\RbtCap\*` virtual devices, Powerbox `VfsScope` file grants, ReactOS AMD64 PE32+ gap audit, and NT Environment Subsystem design ([`os/nt_cap_bridge.fs`](../os/nt_cap_bridge.fs)).
+  - [nt-capability-symbiosis.md](nt-capability-symbiosis.md) — taming NT global state pollution via per-domain Object Manager namespaces, `Domain`-backed Job Objects, `\Device\RbtCap\*` virtual devices, Powerbox `VfsScope` file grants, ReactOS AMD64 PE32+ gap audit, and NT Environment Subsystem design ([`user/nt/nt_cap_bridge.fs`](../user/nt/nt_cap_bridge.fs)).
+  - [blog/nt-capability-cure.md](blog/nt-capability-cure.md) — blog post foundation: *"Curing NT's Capability Model (Without Rewriting Windows Apps)"* — ring-3 ReactOS executive, two-level Model A/B cure, System Linux vs. System NT symmetry, Environment Subsystems, empirical gap check, and demo beats.
   - [win32-reactivity.md](win32-reactivity.md) — Win32 UI / reactivity design notes.
 - **Hypervisor** ([`os/vmx.fs`](../os/vmx.fs), [`os/hv_*.fs`](../os/)):
   - Planned design chapter: VMX architecture, authority protocol, device assignment/IOMMU, virtual PCI/virtio/audio/input/GPU/network transports, COW block layers, and guest composition.
