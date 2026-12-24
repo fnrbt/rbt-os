@@ -1,5 +1,12 @@
 /* Freestanding x86-64 capability syscall wrappers for rbt-os ring-3 user processes.
  * Zero Linux syscalls, zero ambient paths, zero libc dependency.
+ *
+ * All per-service operations (Vfs/1, Packages/1, Blob/1, Log/1, Surface/1,
+ * Block/1, Net/1) are marshaled as CapRpc (RVL1) frames over the pre-granted
+ * synchronous OsChan (RBT_PAL_CHAN_CAP_DEFAULT = 10) and Shm/1 capabilities.
+ *
+ * IMPORTANT AUDIT INVARIANT: Every raw `syscall` instruction MUST remain
+ * inside an exported `rbt_pal_*` function (verified by build_musl_sysroot.sh).
  */
 #include "rbt_pal.h"
 
@@ -26,10 +33,6 @@ static inline int64_t rbt_syscall6(
         : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
         : "rcx", "r11", "memory");
     return ret;
-}
-
-static inline int64_t rbt_syscall0(int64_t nr) {
-    return rbt_syscall6(nr, 0, 0, 0, 0, 0, 0);
 }
 
 static inline int64_t rbt_syscall1(int64_t nr, int64_t a0) {
@@ -92,6 +95,10 @@ static inline int rbt_finish_int(int64_t res) {
     }
     return 0;
 }
+
+/* ============================================================================
+ * Core kernel capability syscalls (all `syscall` instructions live in rbt_pal_*)
+ * ============================================================================ */
 
 int rbt_pal_set_fs_base(uint64_t fs_base) {
     int64_t res = rbt_syscall1(RBT_SYS_SET_FS_BASE, (int64_t)fs_base);
@@ -304,73 +311,6 @@ int rbt_pal_thread_signal(int64_t target_tid, int32_t sig) {
         (int64_t)sig));
 }
 
-int rbt_pal_pipe_map(uint64_t pipe_cap, uint64_t *out_va, uint64_t *out_bytes) {
-    if (pipe_cap == 0ULL || out_va == NULL || out_bytes == NULL) {
-        rbt_set_errno(RBT_EINVAL);
-        return -1;
-    }
-    return rbt_finish_int(rbt_syscall3(
-        RBT_SYS_PIPE_MAP,
-        (int64_t)pipe_cap,
-        (int64_t)(uintptr_t)out_va,
-        (int64_t)(uintptr_t)out_bytes));
-}
-
-int rbt_pal_surface_map(uint64_t surface_cap, rbt_pal_surface_info_t *out_info) {
-    if (surface_cap == 0ULL || out_info == NULL) {
-        rbt_set_errno(RBT_EINVAL);
-        return -1;
-    }
-    return rbt_finish_int(rbt_syscall2(
-        RBT_SYS_SURFACE_MAP,
-        (int64_t)surface_cap,
-        (int64_t)(uintptr_t)out_info));
-}
-
-int64_t rbt_pal_memfd_create(size_t page_count, uint32_t flags) {
-    if (page_count == 0 || page_count > (size_t)INT64_MAX) {
-        rbt_set_errno(RBT_EINVAL);
-        return -1;
-    }
-    int64_t res = rbt_syscall2(
-        RBT_SYS_MEMFD_CREATE,
-        (int64_t)page_count,
-        (int64_t)flags);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
-        return -1;
-    }
-    return res;
-}
-
-int rbt_pal_memfd_map(
-    int64_t memfd_handle,
-    uint64_t hint_va,
-    size_t offset_pages,
-    size_t page_count,
-    uint32_t prot,
-    uint64_t *out_va)
-{
-    if (memfd_handle < 0 ||
-        page_count == 0 ||
-        page_count > (size_t)INT64_MAX ||
-        offset_pages > (size_t)INT64_MAX ||
-        !rbt_is_valid_prot(prot) ||
-        out_va == NULL ||
-        (hint_va != 0ULL && (hint_va & 4095ULL) != 0ULL)) {
-        rbt_set_errno(RBT_EINVAL);
-        return -1;
-    }
-    return rbt_finish_int(rbt_syscall6(
-        RBT_SYS_MEMFD_MAP,
-        memfd_handle,
-        (int64_t)hint_va,
-        (int64_t)offset_pages,
-        (int64_t)page_count,
-        (int64_t)prot,
-        (int64_t)(uintptr_t)out_va));
-}
-
 int rbt_pal_clock_now_ns(uint64_t *out_ns) {
     if (out_ns == NULL) {
         rbt_set_errno(RBT_EINVAL);
@@ -396,53 +336,6 @@ int rbt_pal_get_random(void *buf, size_t len) {
         RBT_SYS_GET_RANDOM,
         (int64_t)(uintptr_t)buf,
         (int64_t)len));
-}
-
-int64_t rbt_pal_pkg_open_asset(uint64_t pkg_cap, uint64_t hash_hi, uint64_t hash_lo, uint64_t *out_size) {
-    if (pkg_cap == 0 || out_size == NULL) {
-        rbt_set_errno(RBT_EINVAL);
-        return -1;
-    }
-    int64_t res = rbt_syscall4(
-        RBT_SYS_PKG_OPEN_ASSET,
-        (int64_t)pkg_cap,
-        (int64_t)hash_hi,
-        (int64_t)hash_lo,
-        (int64_t)(uintptr_t)out_size);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
-        return -1;
-    }
-    return res;
-}
-
-int64_t rbt_pal_pkg_read_asset(int64_t asset_handle, uint64_t offset, void *dst, size_t len) {
-    if (asset_handle <= 0 ||
-        (len > 0 && dst == NULL) ||
-        offset > (uint64_t)INT64_MAX ||
-        len > (size_t)INT64_MAX) {
-        rbt_set_errno(RBT_EINVAL);
-        return -1;
-    }
-    int64_t res = rbt_syscall4(
-        RBT_SYS_PKG_READ_ASSET,
-        asset_handle,
-        (int64_t)offset,
-        (int64_t)(uintptr_t)dst,
-        (int64_t)len);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
-        return -1;
-    }
-    return res;
-}
-
-int rbt_pal_pkg_close_asset(int64_t asset_handle) {
-    if (asset_handle <= 0) {
-        rbt_set_errno(RBT_EINVAL);
-        return -1;
-    }
-    return rbt_finish_int(rbt_syscall1(RBT_SYS_PKG_CLOSE_ASSET, asset_handle));
 }
 
 int64_t rbt_pal_alloc_dual_code(uint64_t hint_va, size_t page_count, uint64_t *out_va) {
@@ -486,14 +379,27 @@ int rbt_pal_seal_code_rx(int64_t region_id) {
     return rbt_finish_int(rbt_syscall1(RBT_SYS_SEAL_CODE_RX, region_id));
 }
 
-int64_t rbt_pal_write_log(uint64_t log_cap, const void *buf, size_t len) {
-    if ((len > 0 && buf == NULL) || len > (size_t)INT64_MAX) {
+int rbt_pal_chan_create(uint32_t ring_bytes, uint64_t *out_a, uint64_t *out_b) {
+    if (out_a == NULL || out_b == NULL) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall3(
-        RBT_SYS_WRITE_LOG,
-        (int64_t)log_cap,
+    return rbt_finish_int(rbt_syscall3(
+        RBT_SYS_CHAN_CREATE,
+        (int64_t)ring_bytes,
+        (int64_t)(uintptr_t)out_a,
+        (int64_t)(uintptr_t)out_b));
+}
+
+int64_t rbt_pal_chan_send(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len) {
+    if (len > 0U && buf == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall4(
+        RBT_SYS_CHAN_SEND,
+        (int64_t)chan_cap,
+        (int64_t)tag,
         (int64_t)(uintptr_t)buf,
         (int64_t)len);
     if (res < 0) {
@@ -503,104 +409,1015 @@ int64_t rbt_pal_write_log(uint64_t log_cap, const void *buf, size_t len) {
     return res;
 }
 
-int64_t rbt_pal_vfs_open(uint64_t vfs_cap, const char *rel_path, size_t path_len, uint32_t open_rights) {
-    if ((path_len > 0 && rel_path == NULL) || path_len > (size_t)INT64_MAX) {
+int64_t rbt_pal_chan_recv(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap) {
+    if (cap > 0U && buf == NULL) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
     int64_t res = rbt_syscall4(
-        RBT_SYS_VFS_OPEN,
-        (int64_t)vfs_cap,
-        (int64_t)(uintptr_t)rel_path,
-        (int64_t)path_len,
-        (int64_t)open_rights);
+        RBT_SYS_CHAN_RECV,
+        (int64_t)chan_cap,
+        (int64_t)(uintptr_t)out_tag,
+        (int64_t)(uintptr_t)buf,
+        (int64_t)cap);
     if (res < 0) {
         rbt_set_errno((int)(-res));
         return -1;
     }
     return res;
+}
+
+int64_t rbt_pal_chan_poll(uint64_t chan_cap, uint32_t ev_mask, uint64_t timeout_ns) {
+    int64_t res = rbt_syscall3(
+        RBT_SYS_CHAN_POLL,
+        (int64_t)chan_cap,
+        (int64_t)ev_mask,
+        (int64_t)timeout_ns);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_chan_send_cap(
+    uint64_t chan_cap,
+    uint32_t tag,
+    const void *buf,
+    size_t len,
+    int64_t shm_handle,
+    uint32_t flags)
+{
+    if (len > 0U && buf == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall6(
+        RBT_SYS_CHAN_SEND_CAP,
+        (int64_t)chan_cap,
+        (int64_t)tag,
+        (int64_t)(uintptr_t)buf,
+        (int64_t)len,
+        shm_handle,
+        (int64_t)flags);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_chan_recv_cap(
+    uint64_t chan_cap,
+    uint32_t *out_tag,
+    void *buf,
+    size_t cap,
+    int64_t *out_shm_handle)
+{
+    if (cap > 0U && buf == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall5(
+        RBT_SYS_CHAN_RECV_CAP,
+        (int64_t)chan_cap,
+        (int64_t)(uintptr_t)out_tag,
+        (int64_t)(uintptr_t)buf,
+        (int64_t)cap,
+        (int64_t)(uintptr_t)out_shm_handle);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_shm_create(size_t page_count, uint32_t rights_mask) {
+    if (page_count == 0 || page_count > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall2(
+        RBT_SYS_SHM_CREATE,
+        (int64_t)page_count,
+        (int64_t)rights_mask);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int rbt_pal_shm_map(
+    int64_t shm_handle,
+    uint64_t hint_va,
+    size_t offset_pages,
+    size_t page_count,
+    uint32_t prot,
+    uint64_t *out_va)
+{
+    if (shm_handle <= 0 ||
+        page_count == 0 ||
+        page_count > (size_t)INT64_MAX ||
+        offset_pages > (size_t)INT64_MAX ||
+        !rbt_is_valid_prot(prot) ||
+        out_va == NULL ||
+        (hint_va != 0ULL && (hint_va & 4095ULL) != 0ULL)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall5(
+        RBT_SYS_SHM_MAP,
+        shm_handle,
+        (int64_t)offset_pages,
+        (int64_t)page_count,
+        (int64_t)prot,
+        (int64_t)hint_va);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    *out_va = (uint64_t)res;
+    return 0;
+}
+
+int rbt_pal_shm_unmap(void *addr) {
+    if (addr == NULL || (((uintptr_t)addr & 4095U) != 0U)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall1(RBT_SYS_SHM_UNMAP, (int64_t)(uintptr_t)addr));
+}
+
+int rbt_pal_shm_close(int64_t shm_handle) {
+    if (shm_handle <= 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall1(RBT_SYS_SHM_CLOSE, shm_handle));
+}
+
+_Noreturn void rbt_pal_exit(int64_t code) {
+    (void)rbt_syscall1(RBT_SYS_EXIT, code);
+    for (;;) {
+        __asm__ volatile("ud2");
+    }
+}
+
+/* ============================================================================
+ * Retired MemPipe and Shm-backed memfd compatibility shims
+ * ============================================================================ */
+
+int rbt_pal_pipe_map(uint64_t pipe_cap, uint64_t *out_va, uint64_t *out_bytes) {
+    (void)pipe_cap;
+    (void)out_va;
+    (void)out_bytes;
+    rbt_set_errno(RBT_ENOSYS);
+    return -1;
+}
+
+int64_t rbt_pal_memfd_create(size_t page_count, uint32_t flags) {
+    (void)flags;
+    return rbt_pal_shm_create(
+        page_count,
+        RBT_SHM_RIGHT_READ | RBT_SHM_RIGHT_WRITE | RBT_SHM_RIGHT_SEAL | RBT_SHM_RIGHT_DUAL_EXEC);
+}
+
+int rbt_pal_memfd_map(
+    int64_t memfd_handle,
+    uint64_t hint_va,
+    size_t offset_pages,
+    size_t page_count,
+    uint32_t prot,
+    uint64_t *out_va)
+{
+    return rbt_pal_shm_map(memfd_handle, hint_va, offset_pages, page_count, prot, out_va);
+}
+
+/* ============================================================================
+ * Compact freestanding CapRpc (RVL1) client over RBT_PAL_CHAN_CAP_DEFAULT (10)
+ * ============================================================================ */
+
+#define RBT_RVAL1_MAGIC        0x314C5652U /* "RVL1" */
+#define RBT_CAPRPC_MSG_CALL    1U
+#define RBT_CAPRPC_MSG_REPLY   2U
+#define RBT_CAPRPC_FLAG_CAP    1U
+
+#define RBT_RV_EMPTY           0U
+#define RBT_RV_WORD            1U
+#define RBT_RV_TEXT            2U
+#define RBT_RV_BYTES           3U
+#define RBT_RV_OBJECT          4U
+#define RBT_RV_DESC            5U
+#define RBT_RV_ERROR           6U
+#define RBT_RV_BOOL            10U
+#define RBT_RV_TUPLE           11U
+#define RBT_RV_LIST            12U
+#define RBT_RV_RECORD          13U
+
+#define RBT_PAL_RPC_BUF_CAP    40960U
+#define RBT_PAL_RPC_CHUNK_MAX  32768U
+#define RBT_PAL_BLK_SIZE       4096U
+#define RBT_PAL_BLK_CHUNK_MAX  8U
+
+static volatile int g_pal_rpc_lock;
+static uint32_t g_pal_next_req_id = 1U;
+static uint8_t g_pal_tx_buf[RBT_PAL_RPC_BUF_CAP];
+static uint8_t g_pal_rx_buf[RBT_PAL_RPC_BUF_CAP];
+
+static inline void pal_lock(void) {
+    while (__sync_lock_test_and_set(&g_pal_rpc_lock, 1)) {
+        __asm__ volatile("" ::: "memory");
+    }
+}
+
+static inline void pal_unlock(void) {
+    __sync_lock_release(&g_pal_rpc_lock);
+}
+
+static inline void pal_copy(uint8_t *dst, const uint8_t *src, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = src[i];
+    }
+}
+
+static inline int pal_str_eq_len(const uint8_t *a, uint32_t alen, const char *b) {
+    uint32_t i = 0;
+    while (i < alen && b[i] != '\0') {
+        if (a[i] != (uint8_t)b[i]) return 0;
+        i++;
+    }
+    return i == alen && b[i] == '\0';
+}
+
+static inline void pal_wr_u8(uint8_t *buf, uint32_t *pos, uint32_t cap, uint8_t v, int *ok) {
+    if (*pos + 1U > cap) { *ok = 0; return; }
+    buf[(*pos)++] = v;
+}
+
+static inline void pal_wr_u32(uint8_t *buf, uint32_t *pos, uint32_t cap, uint32_t v, int *ok) {
+    if (*pos + 4U > cap) { *ok = 0; return; }
+    buf[*pos + 0] = (uint8_t)(v & 0xFFU);
+    buf[*pos + 1] = (uint8_t)((v >> 8) & 0xFFU);
+    buf[*pos + 2] = (uint8_t)((v >> 16) & 0xFFU);
+    buf[*pos + 3] = (uint8_t)((v >> 24) & 0xFFU);
+    *pos += 4U;
+}
+
+static inline void pal_wr_i64(uint8_t *buf, uint32_t *pos, uint32_t cap, int64_t v, int *ok) {
+    if (*pos + 8U > cap) { *ok = 0; return; }
+    uint64_t u = (uint64_t)v;
+    for (uint32_t i = 0; i < 8U; i++) {
+        buf[*pos + i] = (uint8_t)((u >> (i * 8U)) & 0xFFULL);
+    }
+    *pos += 8U;
+}
+
+static inline void pal_wr_bytes_raw(uint8_t *buf, uint32_t *pos, uint32_t cap, const uint8_t *src, uint32_t len, int *ok) {
+    if (len > cap - *pos) { *ok = 0; return; }
+    if (len > 0U) {
+        pal_copy(buf + *pos, src, len);
+        *pos += len;
+    }
+}
+
+static inline void pal_rv_empty(uint32_t *pos, int *ok) {
+    pal_wr_u8(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, (uint8_t)RBT_RV_EMPTY, ok);
+}
+
+static inline void pal_rv_word(uint32_t *pos, int64_t v, int *ok) {
+    pal_wr_u8(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, (uint8_t)RBT_RV_WORD, ok);
+    pal_wr_i64(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, v, ok);
+}
+
+static inline void pal_rv_text(uint32_t *pos, const char *s, uint32_t len, int *ok) {
+    pal_wr_u8(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, (uint8_t)RBT_RV_TEXT, ok);
+    pal_wr_u32(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, len, ok);
+    pal_wr_bytes_raw(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, (const uint8_t *)s, len, ok);
+}
+
+static inline void pal_rv_bytes(uint32_t *pos, const uint8_t *b, uint32_t len, int *ok) {
+    pal_wr_u8(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, (uint8_t)RBT_RV_BYTES, ok);
+    pal_wr_u32(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, len, ok);
+    pal_wr_bytes_raw(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, b, len, ok);
+}
+
+static inline void pal_rv_tuple(uint32_t *pos, uint32_t count, int *ok) {
+    pal_wr_u8(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, (uint8_t)RBT_RV_TUPLE, ok);
+    pal_wr_u32(g_pal_tx_buf, pos, RBT_PAL_RPC_BUF_CAP, count, ok);
+}
+
+static inline int pal_rd_u8(const uint8_t *buf, uint32_t len, uint32_t *pos, uint8_t *out) {
+    if (*pos + 1U > len) return 0;
+    *out = buf[(*pos)++];
+    return 1;
+}
+
+static inline int pal_rd_u32(const uint8_t *buf, uint32_t len, uint32_t *pos, uint32_t *out) {
+    if (*pos + 4U > len) return 0;
+    *out = (uint32_t)buf[*pos + 0]
+         | ((uint32_t)buf[*pos + 1] << 8)
+         | ((uint32_t)buf[*pos + 2] << 16)
+         | ((uint32_t)buf[*pos + 3] << 24);
+    *pos += 4U;
+    return 1;
+}
+
+static inline int pal_rd_i32(const uint8_t *buf, uint32_t len, uint32_t *pos, int32_t *out) {
+    uint32_t u = 0U;
+    if (!pal_rd_u32(buf, len, pos, &u)) return 0;
+    *out = (int32_t)u;
+    return 1;
+}
+
+static inline int pal_rd_i64(const uint8_t *buf, uint32_t len, uint32_t *pos, int64_t *out) {
+    if (*pos + 8U > len) return 0;
+    uint64_t u = 0ULL;
+    for (uint32_t i = 0; i < 8U; i++) {
+        u |= ((uint64_t)buf[*pos + i] << (i * 8U));
+    }
+    *pos += 8U;
+    *out = (int64_t)u;
+    return 1;
+}
+
+static inline int pal_map_rpc_err(int32_t code) {
+    switch (code) {
+        case 2: return RBT_ENOENT;
+        case 3: return RBT_EINVAL;
+        case 4: return RBT_ENOMEM;
+        case 5: return RBT_EPERM;
+        case 1: return RBT_EPERM;
+        default: return RBT_EPERM;
+    }
+}
+
+static uint32_t pal_fmt_u64_dec(char *dst, uint64_t v) {
+    char tmp[24];
+    uint32_t n = 0U;
+    if (v == 0ULL) {
+        dst[0] = '0';
+        return 1U;
+    }
+    while (v > 0ULL && n < 24U) {
+        tmp[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        dst[i] = tmp[n - 1U - i];
+    }
+    return n;
+}
+
+static int pal_parse_u64_dec(const uint8_t *src, uint32_t start, uint32_t end, uint64_t *out) {
+    if (end <= start) return 0;
+    uint64_t v = 0ULL;
+    for (uint32_t i = start; i < end; i++) {
+        uint8_t c = src[i];
+        if (c < '0' || c > '9') return 0;
+        uint64_t d = (uint64_t)(c - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return 0;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return 1;
+}
+
+static uint32_t pal_rpc_begin(uint64_t target, uint32_t method_id, uint32_t *out_req_id, int *ok) {
+    uint32_t req_id = g_pal_next_req_id++;
+    if (req_id == 0U) req_id = g_pal_next_req_id++;
+    *out_req_id = req_id;
+    uint32_t pos = 0U;
+    *ok = 1;
+    pal_wr_u32(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, req_id, ok);
+    pal_wr_i64(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, (int64_t)target, ok);
+    pal_wr_u32(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, method_id, ok);
+    pal_wr_u32(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, 0U, ok);
+    pal_wr_u32(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, RBT_RVAL1_MAGIC, ok);
+    return pos;
+}
+
+/* Send encoded call frame in g_pal_tx_buf[0..tx_len), receive RVL1 reply into
+ * g_pal_rx_buf[0..*out_rx_len), check RVL1 magic and Error tag.
+ * Caller holds g_pal_rpc_lock.
+ * Returns 0 on success (with *out_pos pointing to the RVal1 tag), or -1 with errno set.
+ */
+static int pal_rpc_transact(
+    uint32_t req_id,
+    uint32_t tx_len,
+    uint32_t *out_rx_len,
+    uint32_t *out_pos,
+    int64_t *out_shm_handle)
+{
+    if (out_shm_handle != NULL) *out_shm_handle = 0;
+    if (rbt_pal_chan_send(RBT_PAL_CHAN_CAP_DEFAULT, RBT_CAPRPC_MSG_CALL, g_pal_tx_buf, tx_len) < 0) {
+        return -1;
+    }
+    uint32_t rx_tag = 0U;
+    int64_t shm_h = 0;
+    int64_t rx_rc;
+    if (out_shm_handle != NULL) {
+        rx_rc = rbt_pal_chan_recv_cap(RBT_PAL_CHAN_CAP_DEFAULT, &rx_tag, g_pal_rx_buf, RBT_PAL_RPC_BUF_CAP, &shm_h);
+    } else {
+        rx_rc = rbt_pal_chan_recv(RBT_PAL_CHAN_CAP_DEFAULT, &rx_tag, g_pal_rx_buf, RBT_PAL_RPC_BUF_CAP);
+    }
+    if (rx_rc < 0) {
+        return -1;
+    }
+    uint32_t rx_len = (uint32_t)rx_rc;
+    uint32_t pos = 0U;
+    uint32_t r_req_id = 0U;
+    uint32_t r_flags = 0U;
+    uint32_t magic = 0U;
+    if (rx_tag != RBT_CAPRPC_MSG_REPLY ||
+        !pal_rd_u32(g_pal_rx_buf, rx_len, &pos, &r_req_id) ||
+        !pal_rd_u32(g_pal_rx_buf, rx_len, &pos, &r_flags) ||
+        r_req_id != req_id ||
+        !pal_rd_u32(g_pal_rx_buf, rx_len, &pos, &magic) ||
+        magic != RBT_RVAL1_MAGIC ||
+        pos >= rx_len) {
+        if (shm_h > 0) (void)rbt_pal_shm_close(shm_h);
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    if (g_pal_rx_buf[pos] == RBT_RV_ERROR) {
+        pos++;
+        int32_t err_code = 0;
+        if (shm_h > 0) (void)rbt_pal_shm_close(shm_h);
+        if (!pal_rd_i32(g_pal_rx_buf, rx_len, &pos, &err_code)) {
+            rbt_set_errno(RBT_EINVAL);
+        } else {
+            rbt_set_errno(pal_map_rpc_err(err_code));
+        }
+        return -1;
+    }
+    if (out_shm_handle != NULL) {
+        *out_shm_handle = shm_h;
+    }
+    *out_rx_len = rx_len;
+    *out_pos = pos;
+    return 0;
+}
+
+static int pal_expect_empty(uint32_t rx_len, uint32_t *pos) {
+    uint8_t tag = 0U;
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, pos, &tag) || tag != RBT_RV_EMPTY) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return 0;
+}
+
+static int pal_expect_word(uint32_t rx_len, uint32_t *pos, int64_t *out) {
+    uint8_t tag = 0U;
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, pos, &tag) || tag != RBT_RV_WORD ||
+        !pal_rd_i64(g_pal_rx_buf, rx_len, pos, out)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return 0;
+}
+
+static int pal_expect_bool(uint32_t rx_len, uint32_t *pos, int *out) {
+    uint8_t tag = 0U;
+    uint8_t b = 0U;
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, pos, &tag) || tag != RBT_RV_BOOL ||
+        !pal_rd_u8(g_pal_rx_buf, rx_len, pos, &b)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    *out = (b != 0U) ? 1 : 0;
+    return 0;
+}
+
+static int pal_expect_object(uint32_t rx_len, uint32_t *pos, int64_t *out) {
+    uint8_t tag = 0U;
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, pos, &tag) || tag != RBT_RV_OBJECT ||
+        !pal_rd_i64(g_pal_rx_buf, rx_len, pos, out)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return 0;
+}
+
+static int pal_expect_bytes_slice(uint32_t rx_len, uint32_t *pos, const uint8_t **out_ptr, uint32_t *out_len) {
+    uint8_t tag = 0U;
+    uint32_t n = 0U;
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, pos, &tag) || tag != RBT_RV_BYTES ||
+        !pal_rd_u32(g_pal_rx_buf, rx_len, pos, &n) || n > rx_len - *pos) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    *out_ptr = g_pal_rx_buf + *pos;
+    *out_len = n;
+    *pos += n;
+    return 0;
+}
+
+static int pal_expect_text_slice(uint32_t rx_len, uint32_t *pos, const uint8_t **out_ptr, uint32_t *out_len) {
+    uint8_t tag = 0U;
+    uint32_t n = 0U;
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, pos, &tag) || tag != RBT_RV_TEXT ||
+        !pal_rd_u32(g_pal_rx_buf, rx_len, pos, &n) || n > rx_len - *pos) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    *out_ptr = g_pal_rx_buf + *pos;
+    *out_len = n;
+    *pos += n;
+    return 0;
+}
+
+static int pal_expect_record_hdr(uint32_t rx_len, uint32_t *pos, uint32_t *out_fields) {
+    uint8_t tag = 0U;
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, pos, &tag) || tag != RBT_RV_RECORD ||
+        !pal_rd_u32(g_pal_rx_buf, rx_len, pos, out_fields)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return 0;
+}
+
+static int pal_read_field_key(uint32_t rx_len, uint32_t *pos, const uint8_t **out_key, uint32_t *out_klen) {
+    uint32_t klen = 0U;
+    if (!pal_rd_u32(g_pal_rx_buf, rx_len, pos, &klen) || klen > rx_len - *pos) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    *out_key = g_pal_rx_buf + *pos;
+    *out_klen = klen;
+    *pos += klen;
+    return 0;
+}
+
+static int pal_skip_rval(uint32_t rx_len, uint32_t *pos, uint32_t depth) {
+    if (depth > 32U) return 0;
+    uint8_t tag = 0U;
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, pos, &tag)) return 0;
+    switch (tag) {
+        case RBT_RV_EMPTY:
+            return 1;
+        case RBT_RV_BOOL: {
+            uint8_t b = 0U;
+            return pal_rd_u8(g_pal_rx_buf, rx_len, pos, &b);
+        }
+        case RBT_RV_WORD:
+        case RBT_RV_OBJECT: {
+            int64_t v = 0;
+            return pal_rd_i64(g_pal_rx_buf, rx_len, pos, &v);
+        }
+        case RBT_RV_ERROR: {
+            int32_t e = 0;
+            return pal_rd_i32(g_pal_rx_buf, rx_len, pos, &e);
+        }
+        case RBT_RV_TEXT:
+        case RBT_RV_BYTES: {
+            uint32_t n = 0U;
+            if (!pal_rd_u32(g_pal_rx_buf, rx_len, pos, &n) || n > rx_len - *pos) return 0;
+            *pos += n;
+            return 1;
+        }
+        case RBT_RV_TUPLE:
+        case RBT_RV_LIST: {
+            uint32_t cnt = 0U;
+            if (!pal_rd_u32(g_pal_rx_buf, rx_len, pos, &cnt)) return 0;
+            for (uint32_t i = 0; i < cnt; i++) {
+                if (!pal_skip_rval(rx_len, pos, depth + 1U)) return 0;
+            }
+            return 1;
+        }
+        case RBT_RV_RECORD: {
+            uint32_t cnt = 0U;
+            if (!pal_rd_u32(g_pal_rx_buf, rx_len, pos, &cnt)) return 0;
+            for (uint32_t i = 0; i < cnt; i++) {
+                const uint8_t *k = NULL;
+                uint32_t kl = 0U;
+                if (pal_read_field_key(rx_len, pos, &k, &kl) != 0) return 0;
+                if (!pal_skip_rval(rx_len, pos, depth + 1U)) return 0;
+            }
+            return 1;
+        }
+        default:
+            return 0;
+    }
+}
+
+/* ============================================================================
+ * Surface/1 over CapRpc + Shm/1
+ * ============================================================================ */
+
+int rbt_pal_surface_map(uint64_t surface_cap, rbt_pal_surface_info_t *out_info) {
+    if (surface_cap == 0ULL || out_info == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, fields = 0U;
+    int ok = 1;
+    int64_t shm_h = 0;
+    uint32_t width = 0U, height = 0U, stride = 0U, format = 0U, size_bytes = 0U, flags = 0U;
+
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(surface_cap, 2U, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, &shm_h) != 0) {
+        if (!ok) rbt_set_errno(RBT_EINVAL);
+        pal_unlock();
+        return -1;
+    }
+    if (shm_h <= 0 || pal_expect_record_hdr(rx_len, &rpos, &fields) != 0) {
+        if (shm_h > 0) (void)rbt_pal_shm_close(shm_h);
+        rbt_set_errno(RBT_EINVAL);
+        pal_unlock();
+        return -1;
+    }
+    for (uint32_t i = 0; i < fields; i++) {
+        const uint8_t *k = NULL;
+        uint32_t kl = 0U;
+        int64_t v = 0;
+        if (pal_read_field_key(rx_len, &rpos, &k, &kl) != 0) {
+            (void)rbt_pal_shm_close(shm_h);
+            pal_unlock();
+            return -1;
+        }
+        if (pal_str_eq_len(k, kl, "width") && pal_expect_word(rx_len, &rpos, &v) == 0) width = (uint32_t)v;
+        else if (pal_str_eq_len(k, kl, "height") && pal_expect_word(rx_len, &rpos, &v) == 0) height = (uint32_t)v;
+        else if (pal_str_eq_len(k, kl, "stride") && pal_expect_word(rx_len, &rpos, &v) == 0) stride = (uint32_t)v;
+        else if (pal_str_eq_len(k, kl, "format") && pal_expect_word(rx_len, &rpos, &v) == 0) format = (uint32_t)v;
+        else if (pal_str_eq_len(k, kl, "size_bytes") && pal_expect_word(rx_len, &rpos, &v) == 0) size_bytes = (uint32_t)v;
+        else if (pal_str_eq_len(k, kl, "flags") && pal_expect_word(rx_len, &rpos, &v) == 0) flags = (uint32_t)v;
+        else if (!pal_skip_rval(rx_len, &rpos, 0U)) {
+            (void)rbt_pal_shm_close(shm_h);
+            rbt_set_errno(RBT_EINVAL);
+            pal_unlock();
+            return -1;
+        }
+    }
+    pal_unlock();
+
+    if (size_bytes == 0U) {
+        (void)rbt_pal_shm_close(shm_h);
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    size_t pages = ((size_t)size_bytes + 4095U) / 4096U;
+    uint64_t fb_va = 0ULL;
+    if (rbt_pal_shm_map(shm_h, 0ULL, 0U, pages, RBT_PROT_READWRITE, &fb_va) != 0) {
+        int saved_err = *rbt_pal_errno();
+        (void)rbt_pal_shm_close(shm_h);
+        rbt_set_errno(saved_err);
+        return -1;
+    }
+    /* Underlying SharedRegion frames stay loaned until unmapped/process exit. */
+    (void)rbt_pal_shm_close(shm_h);
+
+    out_info->fb_va = fb_va;
+    out_info->width = width;
+    out_info->height = height;
+    out_info->stride = stride;
+    out_info->format = format;
+    out_info->size_bytes = size_bytes;
+    out_info->flags = flags;
+    return 0;
+}
+
+/* ============================================================================
+ * Packages/1 + Blob/1 over CapRpc
+ * ============================================================================ */
+
+int64_t rbt_pal_pkg_open_asset(uint64_t pkg_cap, uint64_t hash_hi, uint64_t hash_lo, uint64_t *out_size) {
+    if (pkg_cap == 0ULL || out_size == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    int64_t blob_target = 0;
+    int64_t sz = 0;
+
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(pkg_cap, 6U /* open_hash */, &req_id, &ok);
+    pal_rv_tuple(&pos, 2U, &ok);
+    pal_rv_word(&pos, (int64_t)hash_hi, &ok);
+    pal_rv_word(&pos, (int64_t)hash_lo, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+        pal_expect_object(rx_len, &rpos, &blob_target) != 0 || blob_target <= 0) {
+        if (!ok) rbt_set_errno(RBT_EINVAL);
+        pal_unlock();
+        return -1;
+    }
+    /* Query Blob/1 method 2 ("size"). */
+    pos = pal_rpc_begin((uint64_t)blob_target, 2U /* size */, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+        pal_expect_word(rx_len, &rpos, &sz) != 0 || sz < 0) {
+        int saved_err = *rbt_pal_errno();
+        pos = pal_rpc_begin((uint64_t)blob_target, 1U /* drop */, &req_id, &ok);
+        pal_rv_empty(&pos, &ok);
+        if (ok) (void)pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL);
+        rbt_set_errno(saved_err);
+        pal_unlock();
+        return -1;
+    }
+    pal_unlock();
+
+    *out_size = (uint64_t)sz;
+    return blob_target;
+}
+
+int64_t rbt_pal_pkg_read_asset(int64_t asset_handle, uint64_t offset, void *dst, size_t len) {
+    if (asset_handle <= 0 ||
+        (len > 0U && dst == NULL) ||
+        offset > (uint64_t)INT64_MAX ||
+        len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    if (len == 0U) {
+        return 0;
+    }
+    uint8_t *out = (uint8_t *)dst;
+    size_t total = 0U;
+    while (total < len) {
+        size_t want = len - total;
+        if (want > RBT_PAL_RPC_CHUNK_MAX) want = RBT_PAL_RPC_CHUNK_MAX;
+        char spec[64];
+        uint32_t slen = pal_fmt_u64_dec(spec, offset + (uint64_t)total);
+        spec[slen++] = ':';
+        slen += pal_fmt_u64_dec(spec + slen, (uint64_t)want);
+
+        uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, blen = 0U;
+        const uint8_t *bptr = NULL;
+        int ok = 1;
+
+        pal_lock();
+        uint32_t pos = pal_rpc_begin((uint64_t)asset_handle, 5U /* Blob/1 read */, &req_id, &ok);
+        pal_rv_text(&pos, spec, slen, &ok);
+        if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+            pal_expect_bytes_slice(rx_len, &rpos, &bptr, &blen) != 0) {
+            int saved_err = *rbt_pal_errno();
+            pal_unlock();
+            if (total > 0U && saved_err == RBT_EINVAL) {
+                break;
+            }
+            rbt_set_errno(saved_err);
+            return -1;
+        }
+        uint32_t copy_n = (blen < want) ? blen : (uint32_t)want;
+        if (copy_n > 0U) {
+            pal_copy(out + total, bptr, copy_n);
+        }
+        pal_unlock();
+        total += copy_n;
+        if (copy_n < want) {
+            break;
+        }
+    }
+    return (int64_t)total;
+}
+
+int rbt_pal_pkg_close_asset(int64_t asset_handle) {
+    if (asset_handle <= 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin((uint64_t)asset_handle, 1U /* drop */, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
+}
+
+/* ============================================================================
+ * Log/1 over CapRpc
+ * ============================================================================ */
+
+int64_t rbt_pal_write_log(uint64_t log_cap, const void *buf, size_t len) {
+    if ((len > 0U && buf == NULL) || len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    if (len == 0U) {
+        return 0;
+    }
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t sent = 0U;
+    while (sent < len) {
+        size_t chunk = len - sent;
+        if (chunk > RBT_PAL_RPC_CHUNK_MAX) chunk = RBT_PAL_RPC_CHUNK_MAX;
+        uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+        int ok = 1;
+        pal_lock();
+        uint32_t pos = pal_rpc_begin(log_cap, 2U /* Log/1 write */, &req_id, &ok);
+        pal_rv_text(&pos, (const char *)(src + sent), (uint32_t)chunk, &ok);
+        int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+                  pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+        pal_unlock();
+        if (rc != 0) {
+            return -1;
+        }
+        sent += chunk;
+    }
+    return (int64_t)sent;
+}
+
+/* ============================================================================
+ * Vfs/1 over CapRpc
+ * ============================================================================ */
+
+int64_t rbt_pal_vfs_open(uint64_t vfs_cap, const char *rel_path, size_t path_len, uint32_t open_rights) {
+    if ((path_len > 0U && rel_path == NULL) || path_len > RBT_PAL_RPC_CHUNK_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    int64_t fd = -1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 2U /* open */, &req_id, &ok);
+    pal_rv_tuple(&pos, 2U, &ok);
+    pal_rv_text(&pos, rel_path != NULL ? rel_path : "", (uint32_t)path_len, &ok);
+    pal_rv_word(&pos, (int64_t)open_rights, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_word(rx_len, &rpos, &fd) == 0) ? 0 : -1;
+    pal_unlock();
+    return (rc == 0) ? fd : -1;
 }
 
 int64_t rbt_pal_vfs_read(uint64_t vfs_cap, int64_t fd, uint64_t offset, void *dst, size_t len) {
-    if (offset > (uint64_t)INT64_MAX || len > (size_t)INT64_MAX || (len > 0 && dst == NULL)) {
+    if (offset > (uint64_t)INT64_MAX || len > (size_t)INT64_MAX || (len > 0U && dst == NULL)) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall5(
-        RBT_SYS_VFS_READ,
-        (int64_t)vfs_cap,
-        fd,
-        (int64_t)offset,
-        (int64_t)(uintptr_t)dst,
-        (int64_t)len);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
-        return -1;
+    if (len == 0U) {
+        return 0;
     }
-    return res;
+    uint8_t *out = (uint8_t *)dst;
+    size_t total = 0U;
+    while (total < len) {
+        size_t want = len - total;
+        if (want > RBT_PAL_RPC_CHUNK_MAX) want = RBT_PAL_RPC_CHUNK_MAX;
+        uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, blen = 0U;
+        const uint8_t *bptr = NULL;
+        int ok = 1;
+        pal_lock();
+        uint32_t pos = pal_rpc_begin(vfs_cap, 3U /* read */, &req_id, &ok);
+        pal_rv_tuple(&pos, 3U, &ok);
+        pal_rv_word(&pos, fd, &ok);
+        pal_rv_word(&pos, (int64_t)(offset + (uint64_t)total), &ok);
+        pal_rv_word(&pos, (int64_t)want, &ok);
+        if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+            pal_expect_bytes_slice(rx_len, &rpos, &bptr, &blen) != 0) {
+            pal_unlock();
+            return -1;
+        }
+        uint32_t copy_n = (blen < want) ? blen : (uint32_t)want;
+        if (copy_n > 0U) {
+            pal_copy(out + total, bptr, copy_n);
+        }
+        pal_unlock();
+        total += copy_n;
+        if (copy_n < want) {
+            break;
+        }
+    }
+    return (int64_t)total;
 }
 
 int64_t rbt_pal_vfs_write(uint64_t vfs_cap, int64_t fd, uint64_t offset, const void *src, size_t len) {
-    if (offset > (uint64_t)INT64_MAX || len > (size_t)INT64_MAX || (len > 0 && src == NULL)) {
+    if (offset > (uint64_t)INT64_MAX || len > (size_t)INT64_MAX || (len > 0U && src == NULL)) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall5(
-        RBT_SYS_VFS_WRITE,
-        (int64_t)vfs_cap,
-        fd,
-        (int64_t)offset,
-        (int64_t)(uintptr_t)src,
-        (int64_t)len);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
-        return -1;
+    if (len == 0U) {
+        uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+        int ok = 1;
+        int64_t w = 0;
+        pal_lock();
+        uint32_t pos = pal_rpc_begin(vfs_cap, 4U /* write */, &req_id, &ok);
+        pal_rv_tuple(&pos, 3U, &ok);
+        pal_rv_word(&pos, fd, &ok);
+        pal_rv_word(&pos, (int64_t)offset, &ok);
+        pal_rv_bytes(&pos, (const uint8_t *)"", 0U, &ok);
+        int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+                  pal_expect_word(rx_len, &rpos, &w) == 0) ? 0 : -1;
+        pal_unlock();
+        return (rc == 0) ? w : -1;
     }
-    return res;
+    const uint8_t *in = (const uint8_t *)src;
+    size_t total = 0U;
+    while (total < len) {
+        size_t chunk = len - total;
+        if (chunk > RBT_PAL_RPC_CHUNK_MAX) chunk = RBT_PAL_RPC_CHUNK_MAX;
+        uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+        int ok = 1;
+        int64_t wrote = 0;
+        pal_lock();
+        uint32_t pos = pal_rpc_begin(vfs_cap, 4U /* write */, &req_id, &ok);
+        pal_rv_tuple(&pos, 3U, &ok);
+        pal_rv_word(&pos, fd, &ok);
+        pal_rv_word(&pos, (int64_t)(offset + (uint64_t)total), &ok);
+        pal_rv_bytes(&pos, in + total, (uint32_t)chunk, &ok);
+        int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+                  pal_expect_word(rx_len, &rpos, &wrote) == 0) ? 0 : -1;
+        pal_unlock();
+        if (rc != 0 || wrote < 0) {
+            return -1;
+        }
+        total += (size_t)wrote;
+        if ((size_t)wrote < chunk) {
+            break;
+        }
+    }
+    return (int64_t)total;
 }
 
 int rbt_pal_vfs_stat(uint64_t vfs_cap, const char *rel_path, size_t path_len, rbt_pal_vfs_stat_t *out_stat) {
-    if (out_stat == NULL || (path_len > 0 && rel_path == NULL) || path_len > (size_t)INT64_MAX) {
+    if (out_stat == NULL || (path_len > 0U && rel_path == NULL) || path_len > RBT_PAL_RPC_CHUNK_MAX) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall4(
-        RBT_SYS_VFS_STAT,
-        (int64_t)vfs_cap,
-        (int64_t)(uintptr_t)rel_path,
-        (int64_t)path_len,
-        (int64_t)(uintptr_t)out_stat));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, fields = 0U;
+    int ok = 1;
+    int is_dir = 0;
+    int64_t size = 0;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 5U /* stat */, &req_id, &ok);
+    pal_rv_text(&pos, rel_path != NULL ? rel_path : "", (uint32_t)path_len, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+        pal_expect_record_hdr(rx_len, &rpos, &fields) != 0) {
+        pal_unlock();
+        return -1;
+    }
+    for (uint32_t i = 0; i < fields; i++) {
+        const uint8_t *k = NULL;
+        uint32_t kl = 0U;
+        if (pal_read_field_key(rx_len, &rpos, &k, &kl) != 0) {
+            pal_unlock();
+            return -1;
+        }
+        if (pal_str_eq_len(k, kl, "is_dir")) {
+            if (pal_expect_bool(rx_len, &rpos, &is_dir) != 0) { pal_unlock(); return -1; }
+        } else if (pal_str_eq_len(k, kl, "size")) {
+            if (pal_expect_word(rx_len, &rpos, &size) != 0) { pal_unlock(); return -1; }
+        } else if (!pal_skip_rval(rx_len, &rpos, 0U)) {
+            rbt_set_errno(RBT_EINVAL);
+            pal_unlock();
+            return -1;
+        }
+    }
+    pal_unlock();
+    out_stat->is_dir = (uint32_t)(is_dir ? 1 : 0);
+    out_stat->reserved = 0U;
+    out_stat->size = size;
+    return 0;
 }
 
 int rbt_pal_vfs_close(uint64_t vfs_cap, int64_t fd) {
-    return rbt_finish_int(rbt_syscall2(
-        RBT_SYS_VFS_CLOSE,
-        (int64_t)vfs_cap,
-        fd));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 6U /* close */, &req_id, &ok);
+    pal_rv_word(&pos, fd, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
 }
 
 int rbt_pal_vfs_unlink(uint64_t vfs_cap, const char *rel_path, size_t path_len) {
-    if ((path_len > 0 && rel_path == NULL) || path_len > (size_t)INT64_MAX) {
+    if ((path_len > 0U && rel_path == NULL) || path_len > RBT_PAL_RPC_CHUNK_MAX) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall3(
-        RBT_SYS_VFS_UNLINK,
-        (int64_t)vfs_cap,
-        (int64_t)(uintptr_t)rel_path,
-        (int64_t)path_len));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 7U /* unlink */, &req_id, &ok);
+    pal_rv_text(&pos, rel_path != NULL ? rel_path : "", (uint32_t)path_len, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
 }
 
 int rbt_pal_vfs_mkdir(uint64_t vfs_cap, const char *rel_path, size_t path_len) {
-    if ((path_len > 0 && rel_path == NULL) || path_len > (size_t)INT64_MAX) {
+    if ((path_len > 0U && rel_path == NULL) || path_len > RBT_PAL_RPC_CHUNK_MAX) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall3(
-        RBT_SYS_VFS_MKDIR,
-        (int64_t)vfs_cap,
-        (int64_t)(uintptr_t)rel_path,
-        (int64_t)path_len));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 8U /* mkdir */, &req_id, &ok);
+    pal_rv_text(&pos, rel_path != NULL ? rel_path : "", (uint32_t)path_len, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
 }
 
 int64_t rbt_pal_vfs_list(
@@ -611,31 +1428,90 @@ int64_t rbt_pal_vfs_list(
     size_t max_entries,
     uint64_t *out_total)
 {
-    if ((path_len > 0 && rel_path == NULL) ||
-        path_len > (size_t)INT64_MAX ||
+    if ((path_len > 0U && rel_path == NULL) ||
+        path_len > RBT_PAL_RPC_CHUNK_MAX ||
         max_entries > (size_t)INT64_MAX ||
-        (max_entries > 0 && out_entries == NULL) ||
+        (max_entries > 0U && out_entries == NULL) ||
         (out_total != NULL && (((uintptr_t)out_total & 7U) != 0U))) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall6(
-        RBT_SYS_VFS_LIST,
-        (int64_t)vfs_cap,
-        (int64_t)(uintptr_t)rel_path,
-        (int64_t)path_len,
-        (int64_t)(uintptr_t)out_entries,
-        (int64_t)max_entries,
-        (int64_t)(uintptr_t)out_total);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, count = 0U;
+    uint8_t tag = 0U;
+    int ok = 1;
+    size_t written = 0U;
+
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 9U /* list */, &req_id, &ok);
+    pal_rv_text(&pos, rel_path != NULL ? rel_path : "", (uint32_t)path_len, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+        !pal_rd_u8(g_pal_rx_buf, rx_len, &rpos, &tag) || tag != RBT_RV_LIST ||
+        !pal_rd_u32(g_pal_rx_buf, rx_len, &rpos, &count)) {
+        rbt_set_errno(RBT_EINVAL);
+        pal_unlock();
         return -1;
     }
-    return res;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t fields = 0U;
+        if (pal_expect_record_hdr(rx_len, &rpos, &fields) != 0) {
+            pal_unlock();
+            return -1;
+        }
+        rbt_pal_vfs_dirent_t ent;
+        ent.is_dir = 0U;
+        ent.name_len = 0U;
+        ent.size = 0;
+        for (uint32_t z = 0; z < sizeof(ent.name); z++) ent.name[z] = '\0';
+        for (uint32_t f = 0; f < fields; f++) {
+            const uint8_t *k = NULL;
+            uint32_t kl = 0U;
+            if (pal_read_field_key(rx_len, &rpos, &k, &kl) != 0) {
+                pal_unlock();
+                return -1;
+            }
+            if (pal_str_eq_len(k, kl, "name")) {
+                const uint8_t *np = NULL;
+                uint32_t nl = 0U;
+                if (pal_expect_text_slice(rx_len, &rpos, &np, &nl) != 0) { pal_unlock(); return -1; }
+                uint32_t cl = (nl > RBT_PAL_VFS_NAME_MAX) ? RBT_PAL_VFS_NAME_MAX : nl;
+                if (cl > 0U) pal_copy((uint8_t *)ent.name, np, cl);
+                ent.name[cl] = '\0';
+                ent.name_len = cl;
+            } else if (pal_str_eq_len(k, kl, "is_dir")) {
+                int d = 0;
+                if (pal_expect_bool(rx_len, &rpos, &d) != 0) { pal_unlock(); return -1; }
+                ent.is_dir = (uint32_t)(d ? 1 : 0);
+            } else if (pal_str_eq_len(k, kl, "size")) {
+                int64_t sz = 0;
+                if (pal_expect_word(rx_len, &rpos, &sz) != 0) { pal_unlock(); return -1; }
+                ent.size = sz;
+            } else if (!pal_skip_rval(rx_len, &rpos, 0U)) {
+                rbt_set_errno(RBT_EINVAL);
+                pal_unlock();
+                return -1;
+            }
+        }
+        if (written < max_entries) {
+            out_entries[written++] = ent;
+        }
+    }
+    pal_unlock();
+    if (out_total != NULL) {
+        *out_total = (uint64_t)count;
+    }
+    return (int64_t)written;
 }
 
 int rbt_pal_vfs_revoke(uint64_t vfs_cap) {
-    return rbt_finish_int(rbt_syscall1(RBT_SYS_VFS_REVOKE, (int64_t)vfs_cap));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 10U /* revoke */, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
 }
 
 int rbt_pal_vfs_rename(
@@ -645,20 +1521,24 @@ int rbt_pal_vfs_rename(
     const char *new_rel_path,
     size_t new_path_len)
 {
-    if ((old_path_len > 0 && old_rel_path == NULL) ||
-        (new_path_len > 0 && new_rel_path == NULL) ||
-        old_path_len > (size_t)INT64_MAX ||
-        new_path_len > (size_t)INT64_MAX) {
+    if ((old_path_len > 0U && old_rel_path == NULL) ||
+        (new_path_len > 0U && new_rel_path == NULL) ||
+        old_path_len > RBT_PAL_RPC_CHUNK_MAX ||
+        new_path_len > RBT_PAL_RPC_CHUNK_MAX) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall5(
-        RBT_SYS_VFS_RENAME,
-        (int64_t)vfs_cap,
-        (int64_t)(uintptr_t)old_rel_path,
-        (int64_t)old_path_len,
-        (int64_t)(uintptr_t)new_rel_path,
-        (int64_t)new_path_len));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 11U /* rename */, &req_id, &ok);
+    pal_rv_tuple(&pos, 2U, &ok);
+    pal_rv_text(&pos, old_rel_path != NULL ? old_rel_path : "", (uint32_t)old_path_len, &ok);
+    pal_rv_text(&pos, new_rel_path != NULL ? new_rel_path : "", (uint32_t)new_path_len, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
 }
 
 int rbt_pal_vfs_truncate(uint64_t vfs_cap, int64_t fd, uint64_t new_size) {
@@ -666,22 +1546,57 @@ int rbt_pal_vfs_truncate(uint64_t vfs_cap, int64_t fd, uint64_t new_size) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall3(
-        RBT_SYS_VFS_TRUNCATE,
-        (int64_t)vfs_cap,
-        fd,
-        (int64_t)new_size));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(vfs_cap, 12U /* truncate */, &req_id, &ok);
+    pal_rv_tuple(&pos, 2U, &ok);
+    pal_rv_word(&pos, fd, &ok);
+    pal_rv_word(&pos, (int64_t)new_size, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
 }
+
+/* ============================================================================
+ * Block/1 over CapRpc
+ * ============================================================================ */
 
 int rbt_pal_blk_info(uint64_t blk_cap, rbt_pal_blk_info_t *out_info) {
     if (blk_cap == 0ULL || out_info == NULL) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall2(
-        RBT_SYS_BLK_INFO,
-        (int64_t)blk_cap,
-        (int64_t)(uintptr_t)out_info));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, tlen = 0U;
+    const uint8_t *tptr = NULL;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(blk_cap, 2U /* info */, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+        pal_expect_text_slice(rx_len, &rpos, &tptr, &tlen) != 0) {
+        pal_unlock();
+        return -1;
+    }
+    uint32_t sep1 = 0U;
+    while (sep1 < tlen && tptr[sep1] != '|') sep1++;
+    uint32_t sep2 = sep1 + 1U;
+    while (sep2 < tlen && tptr[sep2] != '|') sep2++;
+    uint64_t total = 0ULL, bs = 0ULL, rmask = 0ULL;
+    int parsed = (sep1 < tlen && sep2 < tlen &&
+                  pal_parse_u64_dec(tptr, 0U, sep1, &total) &&
+                  pal_parse_u64_dec(tptr, sep1 + 1U, sep2, &bs) &&
+                  pal_parse_u64_dec(tptr, sep2 + 1U, tlen, &rmask));
+    pal_unlock();
+    if (!parsed) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    out_info->total_blocks = total;
+    out_info->block_size = (uint32_t)bs;
+    out_info->writable = ((rmask & 2ULL) != 0ULL) ? 1U : 0U;
+    return 0;
 }
 
 int rbt_pal_blk_read(uint64_t blk_cap, uint64_t lba, uint32_t count, void *dst) {
@@ -689,12 +1604,34 @@ int rbt_pal_blk_read(uint64_t blk_cap, uint64_t lba, uint32_t count, void *dst) 
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall4(
-        RBT_SYS_BLK_READ,
-        (int64_t)blk_cap,
-        (int64_t)lba,
-        (int64_t)count,
-        (int64_t)(uintptr_t)dst));
+    uint8_t *out = (uint8_t *)dst;
+    uint32_t done = 0U;
+    while (done < count) {
+        uint32_t chunk = count - done;
+        if (chunk > RBT_PAL_BLK_CHUNK_MAX) chunk = RBT_PAL_BLK_CHUNK_MAX;
+        char spec[64];
+        uint32_t slen = pal_fmt_u64_dec(spec, lba + (uint64_t)done);
+        spec[slen++] = ':';
+        slen += pal_fmt_u64_dec(spec + slen, (uint64_t)chunk);
+
+        uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, blen = 0U;
+        const uint8_t *bptr = NULL;
+        int ok = 1;
+        uint32_t expect_bytes = chunk * RBT_PAL_BLK_SIZE;
+
+        pal_lock();
+        uint32_t pos = pal_rpc_begin(blk_cap, 3U /* read */, &req_id, &ok);
+        pal_rv_text(&pos, spec, slen, &ok);
+        if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+            pal_expect_bytes_slice(rx_len, &rpos, &bptr, &blen) != 0 || blen != expect_bytes) {
+            pal_unlock();
+            return -1;
+        }
+        pal_copy(out + (size_t)done * RBT_PAL_BLK_SIZE, bptr, expect_bytes);
+        pal_unlock();
+        done += chunk;
+    }
+    return 0;
 }
 
 int rbt_pal_blk_write(uint64_t blk_cap, uint64_t lba, uint32_t count, const void *src) {
@@ -702,12 +1639,32 @@ int rbt_pal_blk_write(uint64_t blk_cap, uint64_t lba, uint32_t count, const void
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall4(
-        RBT_SYS_BLK_WRITE,
-        (int64_t)blk_cap,
-        (int64_t)lba,
-        (int64_t)count,
-        (int64_t)(uintptr_t)src));
+    const uint8_t *in = (const uint8_t *)src;
+    uint32_t done = 0U;
+    while (done < count) {
+        uint32_t chunk = count - done;
+        if (chunk > RBT_PAL_BLK_CHUNK_MAX) chunk = RBT_PAL_BLK_CHUNK_MAX;
+        uint32_t raw_bytes = chunk * RBT_PAL_BLK_SIZE;
+        uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+        int ok = 1;
+        int64_t wrote = 0;
+
+        pal_lock();
+        uint32_t pos = pal_rpc_begin(blk_cap, 4U /* write */, &req_id, &ok);
+        pal_wr_u8(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, (uint8_t)RBT_RV_BYTES, &ok);
+        pal_wr_u32(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, 12U + raw_bytes, &ok);
+        pal_wr_i64(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, (int64_t)(lba + (uint64_t)done), &ok);
+        pal_wr_u32(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, chunk, &ok);
+        pal_wr_bytes_raw(g_pal_tx_buf, &pos, RBT_PAL_RPC_BUF_CAP, in + (size_t)done * RBT_PAL_BLK_SIZE, raw_bytes, &ok);
+        int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+                  pal_expect_word(rx_len, &rpos, &wrote) == 0 && wrote == (int64_t)raw_bytes) ? 0 : -1;
+        pal_unlock();
+        if (rc != 0) {
+            return -1;
+        }
+        done += chunk;
+    }
+    return 0;
 }
 
 int rbt_pal_blk_flush(uint64_t blk_cap) {
@@ -715,20 +1672,36 @@ int rbt_pal_blk_flush(uint64_t blk_cap) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall1(RBT_SYS_BLK_FLUSH, (int64_t)blk_cap));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1, flushed = 0;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(blk_cap, 5U /* flush */, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_bool(rx_len, &rpos, &flushed) == 0 && flushed != 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
 }
+
+/* ============================================================================
+ * Net/1 over CapRpc
+ * ============================================================================ */
 
 int64_t rbt_pal_net_tcp_listen(uint64_t net_cap, uint32_t port) {
     if (net_cap == 0ULL || port == 0U || port > 65535U) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall2(RBT_SYS_NET_TCP_LISTEN, (int64_t)net_cap, (int64_t)port);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
-        return -1;
-    }
-    return res;
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    int64_t sock = -1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(net_cap, 2U /* tcp_listen */, &req_id, &ok);
+    pal_rv_word(&pos, (int64_t)port, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_word(rx_len, &rpos, &sock) == 0) ? 0 : -1;
+    pal_unlock();
+    return (rc == 0) ? sock : -1;
 }
 
 int64_t rbt_pal_net_tcp_accept(uint64_t net_cap, int64_t listen_sock, uint32_t *out_peer_ip, uint16_t *out_peer_port) {
@@ -736,17 +1709,43 @@ int64_t rbt_pal_net_tcp_accept(uint64_t net_cap, int64_t listen_sock, uint32_t *
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall4(
-        RBT_SYS_NET_TCP_ACCEPT,
-        (int64_t)net_cap,
-        listen_sock,
-        (int64_t)(uintptr_t)out_peer_ip,
-        (int64_t)(uintptr_t)out_peer_port);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, fields = 0U;
+    int ok = 1, ready = 0;
+    int64_t sock = 0, ip = 0, port = 0;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(net_cap, 3U /* tcp_accept */, &req_id, &ok);
+    pal_rv_word(&pos, listen_sock, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+        pal_expect_record_hdr(rx_len, &rpos, &fields) != 0) {
+        pal_unlock();
         return -1;
     }
-    return res;
+    for (uint32_t i = 0; i < fields; i++) {
+        const uint8_t *k = NULL;
+        uint32_t kl = 0U;
+        if (pal_read_field_key(rx_len, &rpos, &k, &kl) != 0) { pal_unlock(); return -1; }
+        if (pal_str_eq_len(k, kl, "ready")) {
+            if (pal_expect_bool(rx_len, &rpos, &ready) != 0) { pal_unlock(); return -1; }
+        } else if (pal_str_eq_len(k, kl, "sock")) {
+            if (pal_expect_word(rx_len, &rpos, &sock) != 0) { pal_unlock(); return -1; }
+        } else if (pal_str_eq_len(k, kl, "ip")) {
+            if (pal_expect_word(rx_len, &rpos, &ip) != 0) { pal_unlock(); return -1; }
+        } else if (pal_str_eq_len(k, kl, "port")) {
+            if (pal_expect_word(rx_len, &rpos, &port) != 0) { pal_unlock(); return -1; }
+        } else if (!pal_skip_rval(rx_len, &rpos, 0U)) {
+            rbt_set_errno(RBT_EINVAL);
+            pal_unlock();
+            return -1;
+        }
+    }
+    pal_unlock();
+    if (!ready) {
+        rbt_set_errno(RBT_EAGAIN);
+        return -1;
+    }
+    if (out_peer_ip != NULL) *out_peer_ip = (uint32_t)ip;
+    if (out_peer_port != NULL) *out_peer_port = (uint16_t)port;
+    return sock;
 }
 
 int64_t rbt_pal_net_tcp_recv(uint64_t net_cap, int64_t sock, void *dst, size_t max_len) {
@@ -754,17 +1753,46 @@ int64_t rbt_pal_net_tcp_recv(uint64_t net_cap, int64_t sock, void *dst, size_t m
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall4(
-        RBT_SYS_NET_TCP_RECV,
-        (int64_t)net_cap,
-        sock,
-        (int64_t)(uintptr_t)dst,
-        (int64_t)max_len);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
+    size_t want = (max_len > RBT_PAL_RPC_CHUNK_MAX) ? RBT_PAL_RPC_CHUNK_MAX : max_len;
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, fields = 0U, blen = 0U;
+    const uint8_t *bptr = NULL;
+    int ok = 1, ready = 0;
+
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(net_cap, 4U /* tcp_recv */, &req_id, &ok);
+    pal_rv_tuple(&pos, 2U, &ok);
+    pal_rv_word(&pos, sock, &ok);
+    pal_rv_word(&pos, (int64_t)want, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+        pal_expect_record_hdr(rx_len, &rpos, &fields) != 0) {
+        pal_unlock();
         return -1;
     }
-    return res;
+    for (uint32_t i = 0; i < fields; i++) {
+        const uint8_t *k = NULL;
+        uint32_t kl = 0U;
+        if (pal_read_field_key(rx_len, &rpos, &k, &kl) != 0) { pal_unlock(); return -1; }
+        if (pal_str_eq_len(k, kl, "ready")) {
+            if (pal_expect_bool(rx_len, &rpos, &ready) != 0) { pal_unlock(); return -1; }
+        } else if (pal_str_eq_len(k, kl, "data")) {
+            if (pal_expect_bytes_slice(rx_len, &rpos, &bptr, &blen) != 0) { pal_unlock(); return -1; }
+        } else if (!pal_skip_rval(rx_len, &rpos, 0U)) {
+            rbt_set_errno(RBT_EINVAL);
+            pal_unlock();
+            return -1;
+        }
+    }
+    if (!ready) {
+        pal_unlock();
+        rbt_set_errno(RBT_EAGAIN);
+        return -1;
+    }
+    uint32_t copy_n = (blen < want) ? blen : (uint32_t)want;
+    if (copy_n > 0U && dst != NULL) {
+        pal_copy((uint8_t *)dst, bptr, copy_n);
+    }
+    pal_unlock();
+    return (int64_t)copy_n;
 }
 
 int64_t rbt_pal_net_tcp_send(uint64_t net_cap, int64_t sock, const void *src, size_t len) {
@@ -772,17 +1800,22 @@ int64_t rbt_pal_net_tcp_send(uint64_t net_cap, int64_t sock, const void *src, si
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall4(
-        RBT_SYS_NET_TCP_SEND,
-        (int64_t)net_cap,
-        sock,
-        (int64_t)(uintptr_t)src,
-        (int64_t)len);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
-        return -1;
+    if (len == 0U) {
+        return 0;
     }
-    return res;
+    size_t chunk = (len > RBT_PAL_RPC_CHUNK_MAX) ? RBT_PAL_RPC_CHUNK_MAX : len;
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    int64_t sent = 0;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(net_cap, 5U /* tcp_send */, &req_id, &ok);
+    pal_rv_tuple(&pos, 2U, &ok);
+    pal_rv_word(&pos, sock, &ok);
+    pal_rv_bytes(&pos, (const uint8_t *)src, (uint32_t)chunk, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_word(rx_len, &rpos, &sent) == 0) ? 0 : -1;
+    pal_unlock();
+    return (rc == 0) ? sent : -1;
 }
 
 int rbt_pal_net_tcp_close(uint64_t net_cap, int64_t sock) {
@@ -790,7 +1823,15 @@ int rbt_pal_net_tcp_close(uint64_t net_cap, int64_t sock) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall2(RBT_SYS_NET_TCP_CLOSE, (int64_t)net_cap, sock));
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(net_cap, 6U /* tcp_close */, &req_id, &ok);
+    pal_rv_word(&pos, sock, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    pal_unlock();
+    return rc;
 }
 
 int rbt_pal_net_tcp_poll(uint64_t net_cap, int64_t sock, int32_t req_events) {
@@ -798,12 +1839,18 @@ int rbt_pal_net_tcp_poll(uint64_t net_cap, int64_t sock, int32_t req_events) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    int64_t res = rbt_syscall3(RBT_SYS_NET_TCP_POLL, (int64_t)net_cap, sock, (int64_t)req_events);
-    if (res < 0) {
-        rbt_set_errno((int)(-res));
-        return -1;
-    }
-    return (int)res;
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    int64_t rev = 0;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(net_cap, 7U /* tcp_poll */, &req_id, &ok);
+    pal_rv_tuple(&pos, 2U, &ok);
+    pal_rv_word(&pos, sock, &ok);
+    pal_rv_word(&pos, (int64_t)req_events, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_word(rx_len, &rpos, &rev) == 0) ? 0 : -1;
+    pal_unlock();
+    return (rc == 0) ? (int)rev : -1;
 }
 
 int rbt_pal_net_status(uint64_t net_cap, uint32_t *out_local_ip, uint32_t *out_gw_ip) {
@@ -811,16 +1858,39 @@ int rbt_pal_net_status(uint64_t net_cap, uint32_t *out_local_ip, uint32_t *out_g
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall3(
-        RBT_SYS_NET_STATUS,
-        (int64_t)net_cap,
-        (int64_t)(uintptr_t)out_local_ip,
-        (int64_t)(uintptr_t)out_gw_ip));
-}
-
-_Noreturn void rbt_pal_exit(int64_t code) {
-    (void)rbt_syscall1(RBT_SYS_EXIT, code);
-    for (;;) {
-        __asm__ volatile("ud2");
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U, fields = 0U;
+    int ok = 1, configured = 0;
+    int64_t ip = 0, gw = 0;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(net_cap, 8U /* status */, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
+        pal_expect_record_hdr(rx_len, &rpos, &fields) != 0) {
+        pal_unlock();
+        return -1;
     }
+    for (uint32_t i = 0; i < fields; i++) {
+        const uint8_t *k = NULL;
+        uint32_t kl = 0U;
+        if (pal_read_field_key(rx_len, &rpos, &k, &kl) != 0) { pal_unlock(); return -1; }
+        if (pal_str_eq_len(k, kl, "ip")) {
+            if (pal_expect_word(rx_len, &rpos, &ip) != 0) { pal_unlock(); return -1; }
+        } else if (pal_str_eq_len(k, kl, "gateway")) {
+            if (pal_expect_word(rx_len, &rpos, &gw) != 0) { pal_unlock(); return -1; }
+        } else if (pal_str_eq_len(k, kl, "configured")) {
+            if (pal_expect_bool(rx_len, &rpos, &configured) != 0) { pal_unlock(); return -1; }
+        } else if (!pal_skip_rval(rx_len, &rpos, 0U)) {
+            rbt_set_errno(RBT_EINVAL);
+            pal_unlock();
+            return -1;
+        }
+    }
+    pal_unlock();
+    if (!configured) {
+        rbt_set_errno(RBT_EAGAIN);
+        return -1;
+    }
+    if (out_local_ip != NULL) *out_local_ip = (uint32_t)ip;
+    if (out_gw_ip != NULL) *out_gw_ip = (uint32_t)gw;
+    return 0;
 }

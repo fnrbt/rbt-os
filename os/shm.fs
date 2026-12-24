@@ -53,6 +53,11 @@ let RightMaskAll = 7
 [<Literal>]
 let StatusSealed = 8
 
+// Optional creation flag allowing simultaneous RW + RX dual-VA mappings
+// (strict W^X per VA; zero RWX pages) for JIT runtimes such as CoreCLR.
+[<Literal>]
+let RightDualExec = 16
+
 // Error codes matching CapRpc (os/cap_rpc.fs).
 [<Literal>]
 let private rpcClosed = 1
@@ -117,6 +122,7 @@ type ShmCore = {
     Region: SharedRegion
     Pages: int
     SizeBytes: int64
+    AllowDualExec: bool
     mutable Sealed: bool
     mutable Revoked: bool
     mutable RefCount: int
@@ -158,7 +164,9 @@ let isLive (cap: ShmCap) : bool =
     not cap.Closed && not cap.Core.Revoked && cap.Core.Region.HandleLive && not cap.Core.Region.Freed
 
 /// Create a new Shm/1 capability backed by a refcounted UserProcess.SharedRegion.
-let create (owner: Domain) (pages: int) (rights: ShmRights) : ShmResult<ShmCap> =
+/// When `allowDualExec` is true, simultaneous strict-W^X RW and RX views are permitted
+/// prior to sealing (used by JIT runtimes such as CoreCLR).
+let createWithDualExec (owner: Domain) (pages: int) (rights: ShmRights) (allowDualExec: bool) : ShmResult<ShmCap> =
     if pages <= 0 then
         Err InvalidArg
     else
@@ -172,6 +180,7 @@ let create (owner: Domain) (pages: int) (rights: ShmRights) : ShmResult<ShmCap> 
                 Region = sr
                 Pages = pages
                 SizeBytes = int64 pages * PageSize64
+                AllowDualExec = allowDualExec
                 Sealed = false
                 Revoked = false
                 RefCount = 1
@@ -181,6 +190,10 @@ let create (owner: Domain) (pages: int) (rights: ShmRights) : ShmResult<ShmCap> 
                 Rights = rights
                 Closed = false
             }
+
+/// Create a new Shm/1 capability backed by a refcounted UserProcess.SharedRegion.
+let create (owner: Domain) (pages: int) (rights: ShmRights) : ShmResult<ShmCap> =
+    createWithDualExec owner pages rights false
 
 /// Release this capability reference. Idempotent; frees backing handle when RefCount hits 0.
 let release (cap: ShmCap) : unit =
@@ -284,9 +297,9 @@ let checkMapPerm (cap: ShmCap) (offsetPages: int) (mapPages: int) (perm: PagePer
             elif not cap.Rights.CanRead then Err Denied
             else Ok ()
         | UserProcess.ExecRead ->
-            // Strict W^X across lifetime: only permanently sealed immutable regions may map RX.
+            // Strict W^X across lifetime by default; AllowDualExec permits dual-VA JIT views.
             if not cap.Rights.CanRead then Err Denied
-            elif not cap.Core.Sealed then Err Denied
+            elif not cap.Core.Sealed && not cap.Core.AllowDualExec then Err Denied
             else Ok ()
 
 /// Map a subrange of this Shm/1 capability into ring-3 process `sb` at `userVa`,

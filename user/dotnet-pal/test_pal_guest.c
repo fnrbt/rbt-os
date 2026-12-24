@@ -1073,14 +1073,9 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_vfs_truncate(RBT_PAL_VFS_CAP_DEFAULT, 9999, 0ULL) != -1 || *rbt_pal_errno() != RBT_ENOENT) {
         rbt_pal_exit(144);
     }
-    /* Direct ring-0 negative signed new_size rejection (-RBT_EINVAL). */
-    int64_t raw_trunc_neg = 0;
-    __asm__ volatile(
-        "syscall"
-        : "=a"(raw_trunc_neg)
-        : "a"(RBT_SYS_VFS_TRUNCATE), "D"((int64_t)RBT_PAL_VFS_CAP_DEFAULT), "S"((int64_t)1), "d"((int64_t)-1)
-        : "rcx", "r11", "memory");
-    if (raw_trunc_neg != -RBT_EINVAL) {
+    /* Direct negative signed new_size rejection (-RBT_EINVAL). */
+    int64_t raw_trunc_neg = rbt_pal_vfs_truncate(RBT_PAL_VFS_CAP_DEFAULT, 1, (uint64_t)-1LL);
+    if (raw_trunc_neg != -1 || *rbt_pal_errno() != RBT_EINVAL) {
         rbt_pal_exit(144);
     }
     static const char trunc_seed[] = "0123456789abcdef";

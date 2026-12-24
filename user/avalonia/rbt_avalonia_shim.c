@@ -17,7 +17,6 @@
 #include <stdint.h>
 
 /* Ring-3 capability syscall numbers (rbt-os UserProcess ABI). */
-#define RBT_SYS_SURFACE_MAP   0x1023L
 #define RBT_SYS_CHAN_SEND     0x1032L
 #define RBT_SYS_CHAN_RECV     0x1033L
 #define RBT_SYS_CHAN_POLL     0x1034L
@@ -228,11 +227,13 @@ static int drain_rx_locked(void) {
     return 0;
 }
 
+extern int rbt_pal_surface_map(uint64_t surface_cap, rbt_pal_surface_info_t *out_info);
+
 int rbt_surface_init(uint64_t surface_cap, uint64_t chan_cap, rbt_pal_surface_info_t *out_info) {
     if (!out_info)
         return -22;
 
-    if (rbt_syscall4(RBT_SYS_SURFACE_MAP, (int64_t)surface_cap, (int64_t)(uintptr_t)out_info, 0, 0) != 0)
+    if (rbt_pal_surface_map(surface_cap, out_info) != 0)
         return -1;
 
     int64_t poll_rc = rbt_syscall4(RBT_SYS_CHAN_POLL, (int64_t)chan_cap, 0, 0, 0);

@@ -10,11 +10,12 @@ open UserProcess
 // from kernel boot, maps RX/RW PT_LOAD segments into an UserProcess domain with
 // strict W^X, provisions a RAM-backed Packages/1 store, and runs a cooperative
 // round-robin multi-thread scheduler over UserProcess.resumeThreadWithGate
-// servicing all 30 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h),
-// including capability-scoped VfsScope file/dir/rename/truncate/revoke handles (os/vfs_scope.fs).
+// servicing all 28 core RBT_SYS_* kernel primitives (user/dotnet-pal/rbt_pal.h),
+// with Vfs/1, Packages/1, Log/1, Surface/1, Block/1, and Net/1 served as CapRpc
+// (RVal1) services over the pre-granted synchronous OsChan (palChanCapDefault = 10).
 // ============================================================================
 
-// Syscall numbers matching user/dotnet-pal/rbt_pal.h byte-for-byte.
+// Core ring-3 capability syscall numbers matching user/dotnet-pal/rbt_pal.h byte-for-byte.
 [<Literal>]
 let private sysAllocPages = 0x1001L
 [<Literal>]
@@ -38,8 +39,6 @@ let private sysClockNowNs = 0x100AL
 [<Literal>]
 let private sysGetRandom = 0x100BL
 [<Literal>]
-let private sysPkgOpenAsset = 0x100CL
-[<Literal>]
 let private sysExit = 0x100DL
 [<Literal>]
 let private sysAllocDualCode = 0x100EL
@@ -48,67 +47,11 @@ let private sysWriteDualCode = 0x100FL
 [<Literal>]
 let private sysSealCodeRx = 0x1010L
 [<Literal>]
-let private sysPkgReadAsset = 0x1011L
-[<Literal>]
-let private sysPkgCloseAsset = 0x1012L
-[<Literal>]
-let private sysWriteLog = 0x1013L
-[<Literal>]
-let private sysVfsOpen = 0x1014L
-[<Literal>]
-let private sysVfsRead = 0x1015L
-[<Literal>]
-let private sysVfsWrite = 0x1016L
-[<Literal>]
-let private sysVfsStat = 0x1017L
-[<Literal>]
-let private sysVfsClose = 0x1018L
-[<Literal>]
-let private sysVfsUnlink = 0x1019L
-[<Literal>]
-let private sysVfsMkdir = 0x101AL
-[<Literal>]
-let private sysVfsList = 0x101BL
-[<Literal>]
-let private sysVfsRevoke = 0x101CL
-[<Literal>]
-let private sysVfsRename = 0x101DL
-[<Literal>]
-let private sysVfsTruncate = 0x101EL
-[<Literal>]
 let private sysRegisterSigHandler = 0x101FL
 [<Literal>]
 let private sysSigreturn = 0x1020L
 [<Literal>]
 let private sysThreadSignal = 0x1021L
-[<Literal>]
-let private sysSurfaceMap = 0x1023L
-[<Literal>]
-let private sysMemfdCreate = 0x1024L
-[<Literal>]
-let private sysMemfdMap = 0x1025L
-[<Literal>]
-let private sysBlkInfo = 0x1026L
-[<Literal>]
-let private sysBlkRead = 0x1027L
-[<Literal>]
-let private sysBlkWrite = 0x1028L
-[<Literal>]
-let private sysBlkFlush = 0x1029L
-[<Literal>]
-let private sysNetTcpListen = 0x102AL
-[<Literal>]
-let private sysNetTcpAccept = 0x102BL
-[<Literal>]
-let private sysNetTcpRecv = 0x102CL
-[<Literal>]
-let private sysNetTcpSend = 0x102DL
-[<Literal>]
-let private sysNetTcpClose = 0x102EL
-[<Literal>]
-let private sysNetTcpPoll = 0x102FL
-[<Literal>]
-let private sysNetStatus = 0x1030L
 [<Literal>]
 let private sysChanCreate = 0x1031L
 [<Literal>]
@@ -135,6 +78,12 @@ let mutable private nextChanOwnerId = 1L
 [<Literal>]
 let private chanCapDefault = 6L
 [<Literal>]
+let private palChanCapDefault = 10L
+[<Literal>]
+let private dynChanHandleBase = 1000L
+[<Literal>]
+let private palChanRingBytes = 131072
+[<Literal>]
 let private chanWaitSentinelVa = -1L
 [<Literal>]
 let private surfaceCapDefault = 7L
@@ -145,9 +94,7 @@ let private netCapDefault = 9L
 [<Literal>]
 let private surfaceFmtBgra8888 = 1u
 [<Literal>]
-let private maxMemfdHandles = 128
-[<Literal>]
-let private maxMemfdPages = 16384 // 64 MiB cap per memfd SharedRegion
+let private maxShmPages = 16384 // 64 MiB cap per Shm/1 SharedRegion
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]
@@ -962,202 +909,23 @@ type private WorkerResult =
     | ChanWorker of ChanWorkerSession
     | SurfaceWorker of SurfaceWorkerSession
 
-type private PalNetSock = {
-    mutable SockId: int64
-    mutable IsListen: bool
-    mutable Eof: bool
-    mutable Closed: bool
-    mutable RxOff: int
-    RxChunks: ResizeArray<byte[]>
-}
+let private packPalChanReply (reqId: uint32) (flags: uint32) (resBytes: byte[]) : byte[] =
+    let out = Array.zeroCreate<byte> (8 + resBytes.Length)
+    putU32LE out 0 (int64 reqId)
+    putU32LE out 4 (int64 flags)
+    if resBytes.Length > 0 then Array.blit resBytes 0 out 8 resBytes.Length
+    out
 
-type private PalNetState = {
-    Ep: NetEndpoint
-    Socks: PalNetSock[]
-    AcceptQueue: ResizeArray<struct (int64 * uint32 * uint16)>
-    mutable Opened: bool
-    mutable OpenAck: bool
-    mutable LocalIp: uint32
-    mutable GwIp: uint32
-    mutable HasLease: bool
-    mutable ListenReplyReady: bool
-    mutable ListenReplySock: int64
-    mutable ListenReplyStatus: int64
-}
-
-let private palNetCreate (ep: NetEndpoint) : PalNetState =
-    let socks = Array.init 16 (fun _ -> { SockId = -1L; IsListen = false; Eof = false; Closed = false; RxOff = 0; RxChunks = ResizeArray<byte[]>() })
-    { Ep = ep
-      Socks = socks
-      AcceptQueue = ResizeArray<struct (int64 * uint32 * uint16)>()
-      Opened = false
-      OpenAck = false
-      LocalIp = 0u
-      GwIp = 0u
-      HasLease = false
-      ListenReplyReady = false
-      ListenReplySock = -1L
-      ListenReplyStatus = -1L }
-
-let private palNetFindSock (st: PalNetState) (sockId: int64) : PalNetSock option =
-    let mutable found : PalNetSock option = None
-    let mutable i = 0
-    while i < st.Socks.Length && found.IsNone do
-        if st.Socks.[i].SockId = sockId then found <- Some st.Socks.[i]
-        i <- i + 1
-    found
-
-let private palNetAllocSock (st: PalNetState) (sockId: int64) (isListen: bool) : PalNetSock option =
-    match palNetFindSock st sockId with
-    | Some s ->
-        s.IsListen <- isListen
-        s.Eof <- false
-        s.Closed <- false
-        s.RxOff <- 0
-        s.RxChunks.Clear()
-        Some s
-    | None ->
-        let mutable found : PalNetSock option = None
-        let mutable i = 0
-        while i < st.Socks.Length && found.IsNone do
-            if st.Socks.[i].SockId < 0L then
-                let s = st.Socks.[i]
-                s.SockId <- sockId
-                s.IsListen <- isListen
-                s.Eof <- false
-                s.Closed <- false
-                s.RxOff <- 0
-                s.RxChunks.Clear()
-                found <- Some s
-            i <- i + 1
-        found
-
-let private palNetHandleMsg (st: PalNetState) (h: int) : unit =
-    let m = netMsgOf h
-    let op = int m.op
-    if op = nmOpen then
-        st.OpenAck <- true
-    elif op = nmStatus then
-        if m.status > 0L && m.ip <> 0L then
-            st.LocalIp <- uint32 m.ip
-            st.GwIp <- uint32 m.arg
-            st.HasLease <- true
-            putS "[PAL-NET] lease ip=0x"
-            putxL (int64 st.LocalIp)
-            putS " gw=0x"
-            putxL (int64 st.GwIp)
-            putS " cfg="
-            putd (int m.status)
-            nl ()
-    elif op = nmTcpListen then
-        st.ListenReplySock <- m.sock
-        st.ListenReplyStatus <- m.status
-        st.ListenReplyReady <- true
-        putS "[PAL-NET] listen reply sock="
-        putd (int m.sock)
-        putS " status="
-        putd (int m.status)
-        nl ()
-        if m.status = 0L && m.sock >= 0L then
-            palNetAllocSock st m.sock true |> ignore
-    elif op = nmTcpAccept then
-        if m.status = 0L && m.arg >= 0L then
-            palNetAllocSock st m.arg false |> ignore
-            st.AcceptQueue.Add (struct (m.arg, uint32 m.ip, uint16 m.port))
-            putS "[PAL-NET] accept sock="
-            putd (int m.arg)
-            putS " port="
-            putd (int m.port)
-            nl ()
-    elif op = nmTcpData then
-        let len = int m.len
-        if len > 0 && len <= netMaxData then
-            match palNetFindSock st m.sock with
-            | Some s ->
-                let chunk = Array.zeroCreate<byte> len
-                let src = netData h
-                let mutable k = 0
-                while k < len do
-                    chunk.[k] <- byte (kRd8 src (k * 1<bytes>))
-                    k <- k + 1
-                s.RxChunks.Add chunk
-            | None -> ()
-    elif op = nmTcpEof then
-        match palNetFindSock st m.sock with
-        | Some s -> s.Eof <- true
-        | None -> ()
-    elif op = nmTcpClosed then
-        match palNetFindSock st m.sock with
-        | Some s ->
-            s.Closed <- true
-            s.Eof <- true
-        | None -> ()
-    bufRelease h
-
-let private palNetDrain (st: PalNetState) : unit =
-    let mutable go = true
-    while go do
-        let h = netTryRecv st.Ep
-        if h <= 0 then
-            go <- false
-        else
-            palNetHandleMsg st h
-
-let private palNetWaitAndDrain (st: PalNetState) (ms: int64<ms>) : unit =
-    let h = syncUntil (netRecvEvent st.Ep) (deadlineInMs ms)
-    if h > 0 && netTake st.Ep h = 1 then
-        palNetHandleMsg st h
-    palNetDrain st
-
-let private palNetEnsureOpen (st: PalNetState) : bool =
-    if st.OpenAck then true
-    else
-        if not st.Opened then
-            if netOpen st.Ep = 1 then
-                st.Opened <- true
-        if not st.Opened then false
-        else
-            let lim = deadlineInMs 3000L<ms>
-            while not st.OpenAck && not (deadlinePassed lim) do
-                palNetDrain st
-                if not st.OpenAck then
-                    palNetWaitAndDrain st 20L<ms>
-            st.OpenAck
-
-let private palNetQueryStatus (st: PalNetState) : bool =
-    if not (palNetEnsureOpen st) then false
-    else
-        palNetDrain st
-        if st.HasLease then true
-        else
-            for nd = 0 to 3 do
-                if not st.HasLease then
-                    let h = netMsgAlloc nmStatus
-                    if h > 0 then
-                        let mutable m = netMsgOf h
-                        m.nd <- int64 nd
-                        if netSend st.Ep h = 1 then
-                            let lim = deadlineInMs 50L<ms>
-                            while not st.HasLease && not (deadlinePassed lim) do
-                                palNetDrain st
-                                if not st.HasLease then
-                                    palNetWaitAndDrain st 5L<ms>
-                        else
-                            bufRelease h
-            st.HasLease
-
-let private palNetCloseAll (st: PalNetState) : unit =
-    for i = 0 to st.Socks.Length - 1 do
-        let s = st.Socks.[i]
-        if s.SockId >= 0L then
-            let h = netMsgAlloc nmTcpClose
-            if h > 0 then
-                let mutable m = netMsgOf h
-                m.sock <- s.SockId
-                if netSend st.Ep h <> 1 then bufRelease h
-            s.SockId <- -1L
-            s.RxChunks.Clear()
-    netCloseEndpoint st.Ep
+let rec private releasePalRpcBuffers (v: CapRpc.Value) : unit =
+    match v with
+    | CapRpc.Bytes fb -> bufFrozenRelease fb
+    | CapRpc.Image img -> boxRelease img
+    | CapRpc.TrustedCode rbo -> rboRelease rbo
+    | CapRpc.Tuple items | CapRpc.List items ->
+        for i = 0 to items.Length - 1 do releasePalRpcBuffers items.[i]
+    | CapRpc.Record fields ->
+        for i = 0 to fields.Length - 1 do releasePalRpcBuffers (snd fields.[i])
+    | _ -> ()
 
 let private runWithPkgCore
     (gate: Ring3Gate)
@@ -1224,10 +992,7 @@ let private runWithPkgCore
                 let dualVaBase =
                     if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
                 let soArenaBase = userWindowBase + 0x15000000L
-                let surfVa = userWindowBase + 0x1F000000L
-                let memfdArenaBase = if runtimeMode then mmapArenaBase + 0x020000000000L else 0L
-                let memfdArenaEnd = if runtimeMode then mmapArenaBase + 0x028000000000L else 0L
-                let shmArenaBase = if runtimeMode then mmapArenaBase + 0x028000000000L else userWindowBase + 0x20000000L
+                let shmArenaBase = if runtimeMode then mmapArenaBase + 0x020000000000L else userWindowBase + 0x20000000L
                 let shmArenaEnd = if runtimeMode then mmapArenaBase + 0x03F000000000L else userWindowBase + 0x30000000L
 
                 let mutable overlap = false
@@ -1238,8 +1003,7 @@ let private runWithPkgCore
                     elfPages <- elfPages + s.Pages
                     if rangesOverlap s.UserVa s.Pages mainStackVa stackPages ||
                        rangesOverlap s.UserVa s.Pages heapPoolVa heapArenaPages ||
-                       rangesOverlap s.UserVa s.Pages dualVaBase dualPages ||
-                       (surfPages > 0 && rangesOverlap s.UserVa s.Pages surfVa surfPages) then
+                       rangesOverlap s.UserVa s.Pages dualVaBase dualPages then
                         overlap <- true
                     if runtimeMode then
                         let mutable slotIdx = 0
@@ -1310,8 +1074,7 @@ let private runWithPkgCore
                         | Ok () ->
                             let extraHeapSegs = if runtimeMode then 0 else 1
                             let extraSoSegs = if runtimeMode then soSlotCount else 0
-                            let extraSurfSegs = if surfPages > 0 then 1 else 0
-                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 1 + extraHeapSegs + extraSoSegs + extraSurfSegs)
+                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 1 + extraHeapSegs + extraSoSegs)
                             let mutable ai = 0
                             while ai < elfSegs.Length do
                                 allSegs.[ai] <- elfSegs.[ai]
@@ -1340,13 +1103,6 @@ let private runWithPkgCore
                                         InitialBytes = None
                                     }
                                     soIdx <- soIdx + 1
-                            if surfPages > 0 then
-                                allSegs.[elfSegs.Length + 1 + extraHeapSegs + extraSoSegs] <- {
-                                    UserVa = surfVa
-                                    Pages = surfPages
-                                    Kind = PrivateRwNx
-                                    InitialBytes = None
-                                }
                             match spawn root allSegs entryVa mainStackVa with
                             | Error e ->
                                 revokeDomain root
@@ -1467,28 +1223,22 @@ let private runWithPkgCore
                                         let mutable dualPagesRecycled = 0
                                         let zeroPageBuf = Array.zeroCreate<byte> 4096
 
-                                        let assetIds = Array.create maxOpenAssets 0L
-                                        let assetBufs = Array.create maxOpenAssets noFrozenBuf
-                                        let assetBytes = Array.create maxOpenAssets ([||] : byte[])
-                                        let assetHasBytes = Array.zeroCreate<bool> maxOpenAssets
-                                        let mutable nextAssetId = 1L
-                                        let vfsFdIds = Array.create vfsFdsLimit 0L
-                                        let vfsFdCaps = Array.create vfsFdsLimit 0L
-                                        let vfsFdPaths = Array.create vfsFdsLimit ""
-                                        let vfsFdRights = Array.create vfsFdsLimit 0L
-                                        let mutable nextVfsFd = 1L
                                         let chanOwnerId =
                                             let oid = nextChanOwnerId
                                             nextChanOwnerId <- oid + 1L
                                             oid
+                                        let (palHostChan, palGuestChan) =
+                                            OsChan.createPair OsChan.EndRing0 OsChan.EndRing3 palChanRingBytes OsChan.DefaultCapQueueSlots
                                         let workerHostChanOpt, workerGuestChanOpt =
                                             if chanRingBytes > 0 then
                                                 let (hEnd, gEnd) = OsChan.createPair OsChan.EndRing0 OsChan.EndRing3 chanRingBytes OsChan.DefaultCapQueueSlots
                                                 Some hEnd, Some gEnd
                                             else None, None
                                         let lookupGuestChan (h: int64) : OsChan.ChanEnd option =
-                                            if h = chanCapDefault then workerGuestChanOpt
-                                            else OsChan.lookupHandle chanOwnerId h
+                                            if h = palChanCapDefault then Some palGuestChan
+                                            elif h = chanCapDefault then workerGuestChanOpt
+                                            elif h >= dynChanHandleBase then OsChan.lookupHandle chanOwnerId (h - dynChanHandleBase)
+                                            else None
                                         let mutable workerRespReady = false
                                         let threads = ResizeArray<UserThread>()
                                         let threadFutexDeadlines = ResizeArray<int64>()
@@ -1554,13 +1304,36 @@ let private runWithPkgCore
                                         let mutable killedInfo = false
                                         let mutable deadlocked = false
                                         let rngFallback : RngFallback = { Seed = 0UL; Warned = false }
-                                        let memfdHandles : SharedRegion option[] = Array.create maxMemfdHandles None
-                                        let mutable memfdNextVa = memfdArenaBase
                                         let mutable shmNextVa = shmArenaBase
-                                        let netStateOpt : PalNetState option =
-                                            match netEpOpt with
-                                            | Some ep -> Some (palNetCreate ep)
-                                            | None -> None
+                                        let shmMappings = ResizeArray<struct (int64 * int * Shm.ShmCore * Shm.ShmRights)>(32)
+                                        let removeShmMapping (va: int64) : unit =
+                                            let mutable i = shmMappings.Count - 1
+                                            while i >= 0 do
+                                                let struct (mVa, _, _, _) = shmMappings.[i]
+                                                if mVa = va then shmMappings.RemoveAt i
+                                                i <- i - 1
+                                        let checkShmProtect (va: int64) (rangeEnd: int64) (perm: PagePerm) : bool =
+                                            if perm = NoAccess then true
+                                            else
+                                                let mutable ok = false
+                                                let mutable i = 0
+                                                while i < shmMappings.Count && not ok do
+                                                    let struct (mVa, mPages, core, rights) = shmMappings.[i]
+                                                    let mEnd = mVa + int64 mPages * pageBytes64
+                                                    if va >= mVa && rangeEnd <= mEnd then
+                                                        match perm with
+                                                        | NoAccess -> ok <- true
+                                                        | ReadOnly -> ok <- rights.CanRead
+                                                        | ReadWrite -> ok <- rights.CanRead && rights.CanWrite && not core.Sealed
+                                                        | ExecRead -> ok <- rights.CanRead && (core.Sealed || core.AllowDualExec)
+                                                    i <- i + 1
+                                                ok
+                                        let surfShmCapOpt : Shm.ShmCap option =
+                                            if surfPages > 0 then
+                                                match Shm.create root surfPages Shm.readWriteRights with
+                                                | Shm.Ok cap -> Some cap
+                                                | Shm.Err _ -> None
+                                            else None
                                         let mutable blkHandle = 0
                                         let mutable blkDma = 0
                                         let mutable blkBs = 0
@@ -1597,6 +1370,322 @@ let private runWithPkgCore
                                                         bdevClose h
                                             else
                                                 putS "[PAL-PROBE] Block/1: FSCVM-pgdata partition not found (RAM fallback)\n"
+
+                                        // Synchronous per-process PAL CapRpc environment served on palChanCapDefault (10).
+                                        let palExports = ResizeArray<CapRpc.Value>(32)
+                                        let palTickets = ResizeArray<int64>(32)
+                                        let mutable nextPalTicket = 100L
+                                        let mutable pendingSidecarShm : Shm.ShmCap option = None
+                                        let mutable netRevokeOpt : (unit -> unit) option = None
+                                        let registerPalFixed (ticket: int64) (v: CapRpc.Value) : unit =
+                                            palExports.Add v
+                                            palTickets.Add ticket
+                                        let exportPalCap (v: CapRpc.Value) : int64 =
+                                            let mutable free = 0
+                                            while free < palTickets.Count && palTickets.[free] >= 0L do free <- free + 1
+                                            let t = nextPalTicket
+                                            nextPalTicket <- nextPalTicket + 1L
+                                            if free = palTickets.Count then
+                                                palExports.Add v
+                                                palTickets.Add t
+                                            else
+                                                palExports.[free] <- v
+                                                palTickets.[free] <- t
+                                            t
+                                        let findPalSlot (target: int64) : int =
+                                            let mutable i = 0
+                                            while i < palTickets.Count && palTickets.[i] <> target do i <- i + 1
+                                            if i < palTickets.Count then i else -1
+
+                                        let pkgBaseSvc = Packages.capRpcService pkgGrant
+                                        let pkgSvc =
+                                            CapRpc.service "Packages/1" [|
+                                                CapRpc.methodOf 2 "list" CapRpc.textKind CapRpc.listKind (fun arg -> CapRpc.invoke pkgBaseSvc 2 arg)
+                                                CapRpc.methodOf 3 "stat" CapRpc.tupleKind CapRpc.recordKind (fun arg -> CapRpc.invoke pkgBaseSvc 3 arg)
+                                                CapRpc.methodOf 4 "open_asset" CapRpc.tupleKind CapRpc.objectKind (fun arg -> CapRpc.invoke pkgBaseSvc 4 arg)
+                                                CapRpc.methodOf 5 "read_asset" CapRpc.tupleKind CapRpc.bytesKind (fun arg -> CapRpc.invoke pkgBaseSvc 5 arg)
+                                                CapRpc.methodOf 6 "open_hash" CapRpc.tupleKind CapRpc.objectKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Tuple items when items.Length = 2 ->
+                                                        match items.[0], items.[1] with
+                                                        | CapRpc.Word hi, CapRpc.Word lo ->
+                                                            match runtimePkgInfo with
+                                                            | Some rtInfo ->
+                                                                match Packages.resolve pkgGrant rtInfo.PackageName with
+                                                                | Packages.Err Packages.Revoked -> CapRpc.Error CapRpc.denied
+                                                                | Packages.Err _ -> CapRpc.Error CapRpc.unknown
+                                                                | Packages.Ok _ ->
+                                                                    let mutable matchedPath = ""
+                                                                    let mutable matchedIdx = -1
+                                                                    let mutable matchedData : byte[] = [||]
+                                                                    let mutable matchedFound = false
+                                                                    if hi = pkgIndexHashHi && lo = pkgIndexHashLo then
+                                                                        matchedPath <- "__index__"
+                                                                        matchedData <- rtInfo.Catalog
+                                                                        matchedFound <- true
+                                                                    else
+                                                                        let mutable ai = 0
+                                                                        while ai < rtInfo.Paths.Length && not matchedFound do
+                                                                            if rtInfo.HashHis.[ai] = hi && rtInfo.HashLos.[ai] = lo then
+                                                                                matchedPath <- rtInfo.Paths.[ai]
+                                                                                matchedIdx <- ai
+                                                                                matchedData <- rtInfo.Assets.[ai]
+                                                                                matchedFound <- true
+                                                                            ai <- ai + 1
+                                                                    if not matchedFound then
+                                                                        sawPkgUnknownRejected <- true
+                                                                        CapRpc.Error CapRpc.unknown
+                                                                    else
+                                                                        if matchedIdx >= 0 && not rtInfo.Logged.[matchedIdx] then
+                                                                            rtInfo.Logged.[matchedIdx] <- true
+                                                                            putS "[PAL-PROBE] Packages/1 runtime asset opened: "
+                                                                            putS matchedPath
+                                                                            nl ()
+                                                                        Blob.capRpcService (Blob.ofBytes matchedData "application/octet-stream")
+                                                            | None ->
+                                                                match Packages.resolve pkgGrant "pal-test" with
+                                                                | Packages.Err Packages.Revoked -> CapRpc.Error CapRpc.denied
+                                                                | Packages.Err _ -> CapRpc.Error CapRpc.unknown
+                                                                | Packages.Ok view ->
+                                                                    match Packages.listAssets view with
+                                                                    | Packages.Err Packages.Revoked -> CapRpc.Error CapRpc.denied
+                                                                    | Packages.Err _ -> CapRpc.Error CapRpc.unknown
+                                                                    | Packages.Ok assets ->
+                                                                        let mutable matchedPath = ""
+                                                                        let mutable matchedData : byte[] option = None
+                                                                        let mutable revErr = false
+                                                                        let mutable ai = 0
+                                                                        while ai < assets.Length && matchedData.IsNone && not revErr do
+                                                                            let info = assets.[ai]
+                                                                            match Packages.openAsset view info.Path with
+                                                                            | Packages.Err Packages.Revoked -> revErr <- true
+                                                                            | Packages.Err _ -> ()
+                                                                            | Packages.Ok data ->
+                                                                                let digest = Packages.sha256Hex data
+                                                                                match parseHexI64 digest 0, parseHexI64 digest 16 with
+                                                                                | Ok dhi, Ok dlo when dhi = hi && dlo = lo ->
+                                                                                    matchedPath <- info.Path
+                                                                                    matchedData <- Some data
+                                                                                | _ -> ()
+                                                                            ai <- ai + 1
+                                                                        if revErr then CapRpc.Error CapRpc.denied
+                                                                        else
+                                                                            match matchedData with
+                                                                            | None ->
+                                                                                sawPkgUnknownRejected <- true
+                                                                                CapRpc.Error CapRpc.unknown
+                                                                            | Some data ->
+                                                                                if matchedPath = pkgHelloPath then sawPkgVerified <- true
+                                                                                elif matchedPath = pkgConfigPath then sawPkgSecondAsset <- true
+                                                                                Blob.capRpcService (Blob.ofBytes data "application/octet-stream")
+                                                        | _ -> CapRpc.Error CapRpc.badType
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                            |]
+
+                                        let logSvc =
+                                            CapRpc.logService (fun s ->
+                                                sawLogWrite <- true
+                                                putS "[PAL-LOG] "
+                                                putS s
+                                                nl ())
+
+                                        let vfsBaseSvc = VfsScope.capRpcService vfsGrant
+                                        let vfsSvc =
+                                            match vfsChannel with
+                                            | None -> vfsBaseSvc
+                                            | Some (_, respPath) ->
+                                                let respFds = ResizeArray<int64>(4)
+                                                CapRpc.service "Vfs/1" [|
+                                                    CapRpc.methodOf 2 "open" CapRpc.tupleKind CapRpc.wordKind (fun arg ->
+                                                        let res = CapRpc.invoke vfsBaseSvc 2 arg
+                                                        match arg, res with
+                                                        | CapRpc.Tuple items, CapRpc.Word fd when items.Length = 2 ->
+                                                            match items.[0], items.[1] with
+                                                            | CapRpc.Text path, CapRpc.Word rights when path = respPath && (rights &&& vfsRightWrite) <> 0L ->
+                                                                respFds.Add fd
+                                                            | _ -> ()
+                                                        | _ -> ()
+                                                        res)
+                                                    CapRpc.methodOf 3 "read" CapRpc.tupleKind CapRpc.bytesKind (fun arg -> CapRpc.invoke vfsBaseSvc 3 arg)
+                                                    CapRpc.methodOf 4 "write" CapRpc.tupleKind CapRpc.wordKind (fun arg -> CapRpc.invoke vfsBaseSvc 4 arg)
+                                                    CapRpc.methodOf 5 "stat" CapRpc.textKind CapRpc.recordKind (fun arg -> CapRpc.invoke vfsBaseSvc 5 arg)
+                                                    CapRpc.methodOf 6 "close" CapRpc.wordKind CapRpc.emptyKind (fun arg ->
+                                                        let res = CapRpc.invoke vfsBaseSvc 6 arg
+                                                        match arg, res with
+                                                        | CapRpc.Word fd, CapRpc.Empty ->
+                                                            let mutable ri = 0
+                                                            let mutable matched = false
+                                                            while ri < respFds.Count && not matched do
+                                                                if respFds.[ri] = fd then
+                                                                    respFds.RemoveAt ri
+                                                                    matched <- true
+                                                                else
+                                                                    ri <- ri + 1
+                                                            if matched then workerRespReady <- true
+                                                        | _ -> ()
+                                                        res)
+                                                    CapRpc.methodOf 7 "unlink" CapRpc.textKind CapRpc.emptyKind (fun arg -> CapRpc.invoke vfsBaseSvc 7 arg)
+                                                    CapRpc.methodOf 8 "mkdir" CapRpc.textKind CapRpc.emptyKind (fun arg -> CapRpc.invoke vfsBaseSvc 8 arg)
+                                                    CapRpc.methodOf 9 "list" CapRpc.textKind CapRpc.listKind (fun arg -> CapRpc.invoke vfsBaseSvc 9 arg)
+                                                    CapRpc.methodOf 10 "revoke" CapRpc.emptyKind CapRpc.emptyKind (fun arg -> CapRpc.invoke vfsBaseSvc 10 arg)
+                                                    CapRpc.methodOf 11 "rename" CapRpc.tupleKind CapRpc.emptyKind (fun arg -> CapRpc.invoke vfsBaseSvc 11 arg)
+                                                    CapRpc.methodOf 12 "truncate" CapRpc.tupleKind CapRpc.emptyKind (fun arg -> CapRpc.invoke vfsBaseSvc 12 arg)
+                                                    CapRpc.methodOf 13 "open_blob" CapRpc.textKind CapRpc.objectKind (fun arg -> CapRpc.invoke vfsBaseSvc 13 arg)
+                                                |]
+                                        let vfsChildSvc = VfsScope.capRpcService vfsChildGrant
+                                        let vfsGcSvc = VfsScope.capRpcService vfsGrandchildGrant
+
+                                        let surfSvcOpt : CapRpc.Value option =
+                                            match surfShmCapOpt with
+                                            | None -> None
+                                            | Some surfCap ->
+                                                Some (CapRpc.service "Surface/1" [|
+                                                    CapRpc.methodOf 2 "map" CapRpc.emptyKind CapRpc.recordKind (fun _ ->
+                                                        match Shm.clone surfCap with
+                                                        | Shm.Err e -> CapRpc.Error (Shm.mapErrToCapRpc e)
+                                                        | Shm.Ok dup ->
+                                                            pendingSidecarShm <- Some dup
+                                                            CapRpc.Record [|
+                                                                ("width", CapRpc.Word (int64 surfW))
+                                                                ("height", CapRpc.Word (int64 surfH))
+                                                                ("stride", CapRpc.Word (int64 surfStride))
+                                                                ("format", CapRpc.Word (int64 surfaceFmtBgra8888))
+                                                                ("size_bytes", CapRpc.Word (int64 surfBytes))
+                                                                ("flags", CapRpc.Word 0L)
+                                                            |])
+                                                |])
+
+                                        let blkSvcOpt : CapRpc.Value option =
+                                            if blkHandle = 0 || blkDma = 0 || blkBs <= 0 then None
+                                            else
+                                                let spb4k = 4096 / blkBs
+                                                let dmaPtr = bufAddrK (bufH blkDma)
+                                                let backend : BlockCap.BlockBackend = {
+                                                    BlockSize = 4096
+                                                    TotalBlocks = blkTotal4k
+                                                    ReadBlock = fun lba dst dstOff ->
+                                                        if bdevIo64 blkHandle BDEV_READ (lba * int64 spb4k) spb4k blkDma 0 <> 0 then false
+                                                        else
+                                                            let mutable bi = 0
+                                                            while bi < 4096 do
+                                                                dst.[dstOff + bi] <- byte (kRd8 dmaPtr (bi * 1<bytes>))
+                                                                bi <- bi + 1
+                                                            true
+                                                    WriteBlock = fun lba src srcOff ->
+                                                        if blkWritable = 0 then false
+                                                        else
+                                                            let mutable bi = 0
+                                                            while bi < 4096 do
+                                                                kWr8 dmaPtr (bi * 1<bytes>) (int src.[srcOff + bi])
+                                                                bi <- bi + 1
+                                                            bdevIo64 blkHandle BDEV_WRITE (lba * int64 spb4k) spb4k blkDma 0 = 0
+                                                    Flush = fun () ->
+                                                        if blkWritable = 0 then false
+                                                        else bdevFlush blkHandle = 0
+                                                }
+                                                let rights = if blkWritable = 1 then BlockCap.fullRights else BlockCap.readOnlyRights
+                                                match BlockCap.create backend rights with
+                                                | BlockCap.Ok cap -> Some (BlockCap.capRpcServiceForOwner chanOwnerId cap)
+                                                | BlockCap.Err _ -> None
+
+                                        let netSvcOpt : CapRpc.Value option =
+                                            match netEpOpt with
+                                            | None -> None
+                                            | Some ep ->
+                                                let (svc, rev) = NetCap.ofNetEndpointWithRevoke ep
+                                                netRevokeOpt <- Some rev
+                                                Some svc
+
+                                        let palEnvSvc =
+                                            CapRpc.service "PalEnv/1" [|
+                                                CapRpc.methodOf 2 "open" CapRpc.textKind CapRpc.objectKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Text name ->
+                                                        if name = "pkg" then pkgSvc
+                                                        elif name = "log" then logSvc
+                                                        elif name = "vfs" then vfsSvc
+                                                        elif name = "vfs_child" then vfsChildSvc
+                                                        elif name = "vfs_gc" then vfsGcSvc
+                                                        elif name = "surface" then
+                                                            match surfSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
+                                                        elif name = "blk" then
+                                                            match blkSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
+                                                        elif name = "net" then
+                                                            match netSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
+                                                        else CapRpc.Error CapRpc.unknown
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                            |]
+
+                                        registerPalFixed 0L palEnvSvc
+                                        registerPalFixed pkgCapHandle pkgSvc
+                                        registerPalFixed logCapHandle logSvc
+                                        registerPalFixed vfsCapHandle vfsSvc
+                                        registerPalFixed vfsChildCapHandle vfsChildSvc
+                                        registerPalFixed vfsGrandchildCapHandle vfsGcSvc
+                                        match surfSvcOpt with Some s -> registerPalFixed surfaceCapDefault s | None -> ()
+                                        match blkSvcOpt with Some s -> registerPalFixed blkCapDefault s | None -> ()
+                                        match netSvcOpt with Some s -> registerPalFixed netCapDefault s | None -> ()
+
+                                        let dispatchPalChan () : unit =
+                                            let mutable go = true
+                                            while go do
+                                                match OsChan.tryRecvFramedWithCap palHostChan with
+                                                | Error _ -> go <- false
+                                                | Ok None -> go <- false
+                                                | Ok (Some (tag, frame, inCap)) ->
+                                                    match inCap with
+                                                    | OsChan.ShmCap sc -> Shm.release sc
+                                                    | OsChan.FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
+                                                    | _ -> ()
+                                                    if int tag = CapRpc.chanMsgCall && frame.Length >= 20 then
+                                                        let reqId = getU32LE frame 0
+                                                        let target = getI64LE frame 4
+                                                        let methodId = int (getU32LE frame 12)
+                                                        let argSlice = Array.zeroCreate<byte> (frame.Length - 20)
+                                                        if argSlice.Length > 0 then Array.blit frame 20 argSlice 0 argSlice.Length
+                                                        pendingSidecarShm <- None
+                                                        let slot = findPalSlot target
+                                                        let result =
+                                                            if slot < 0 then
+                                                                CapRpc.Error (if target < 100L then CapRpc.denied else CapRpc.unknown)
+                                                            elif methodId = 1 && target >= 100L then
+                                                                CapRpc.dropLocal palExports.[slot]
+                                                                palTickets.[slot] <- -1L
+                                                                palExports.[slot] <- CapRpc.Empty
+                                                                CapRpc.Empty
+                                                            else
+                                                                match CapRpc.decodeRVal1 argSlice with
+                                                                | Result.Error _ -> CapRpc.Error CapRpc.badType
+                                                                | Result.Ok rv ->
+                                                                    let argVal = CapRpc.rvalToValue rv (fun h ->
+                                                                        let s = findPalSlot h
+                                                                        if s >= 0 then palExports.[s] else CapRpc.Error CapRpc.unknown)
+                                                                    let res = CapRpc.invoke palExports.[slot] methodId argVal
+                                                                    releasePalRpcBuffers argVal
+                                                                    res
+                                                        let outSidecar = pendingSidecarShm
+                                                        pendingSidecarShm <- None
+                                                        let outFlags =
+                                                            match outSidecar with
+                                                            | Some _ -> uint32 CapRpc.chanFlagHasCap
+                                                            | None -> 0u
+                                                        let rv = CapRpc.valueToRVal result exportPalCap
+                                                        let encoded =
+                                                            match CapRpc.encodeRVal1 rv with
+                                                            | Result.Ok bytes -> bytes
+                                                            | Result.Error _ ->
+                                                                match CapRpc.encodeRVal1 (CapRpc.RError CapRpc.exhausted) with
+                                                                | Result.Ok b -> b
+                                                                | Result.Error _ -> [||]
+                                                        let replyFrame = packPalChanReply reqId outFlags encoded
+                                                        match outSidecar with
+                                                        | Some sc ->
+                                                            match OsChan.sendFramedWithCap palHostChan (uint32 CapRpc.chanMsgReply) replyFrame (OsChan.ShmCap sc) with
+                                                            | Ok _ -> ()
+                                                            | Error _ -> Shm.release sc
+                                                        | None ->
+                                                            OsChan.sendFramed palHostChan (uint32 CapRpc.chanMsgReply) replyFrame |> ignore
+                                                        releasePalRpcBuffers result
 
                                         let markSeen (nr: int64) =
                                             let idx = int (nr - sysAllocPages)
@@ -1722,101 +1811,6 @@ let private runWithPkgCore
                                                     cur <- cur + pageBytes64
                                                 ok
 
-                                        let findAssetSlot (handle: int64) : int =
-                                            if handle <= 0L then -1
-                                            else
-                                                let mutable found = -1
-                                                let mutable i = 0
-                                                while i < maxOpenAssets && found < 0 do
-                                                    if assetIds.[i] = handle && (assetBufs.[i] <> noFrozenBuf || assetHasBytes.[i]) then
-                                                        found <- i
-                                                    i <- i + 1
-                                                found
-
-                                        let findFreeAssetSlot () : int =
-                                            let mutable found = -1
-                                            let mutable i = 0
-                                            while i < maxOpenAssets && found < 0 do
-                                                if assetIds.[i] = 0L && assetBufs.[i] = noFrozenBuf && not assetHasBytes.[i] then
-                                                    found <- i
-                                                i <- i + 1
-                                            found
-
-                                        let releaseAllAssets () : unit =
-                                            let mutable i = 0
-                                            while i < maxOpenAssets do
-                                                if assetBufs.[i] <> noFrozenBuf then
-                                                    bufFrozenRelease assetBufs.[i]
-                                                    assetBufs.[i] <- noFrozenBuf
-                                                assetBytes.[i] <- [||]
-                                                assetHasBytes.[i] <- false
-                                                assetIds.[i] <- 0L
-                                                i <- i + 1
-
-                                        let findVfsFdSlot (capHandle: int64) (fd: int64) : int =
-                                            if fd <= 0L then -1
-                                            else
-                                                let mutable found = -1
-                                                let mutable i = 0
-                                                while i < vfsFdsLimit && found < 0 do
-                                                    if vfsFdIds.[i] = fd && vfsFdCaps.[i] = capHandle then
-                                                        found <- i
-                                                    i <- i + 1
-                                                found
-
-                                        let findFreeVfsFdSlot () : int =
-                                            let mutable found = -1
-                                            let mutable i = 0
-                                            while i < vfsFdsLimit && found < 0 do
-                                                if vfsFdIds.[i] = 0L then
-                                                    found <- i
-                                                i <- i + 1
-                                            found
-
-                                        let closeAllVfsFds () : unit =
-                                            let mutable i = 0
-                                            while i < vfsFdsLimit do
-                                                vfsFdIds.[i] <- 0L
-                                                vfsFdCaps.[i] <- 0L
-                                                vfsFdPaths.[i] <- ""
-                                                vfsFdRights.[i] <- 0L
-                                                i <- i + 1
-
-                                        let resolveVfsGrant (capHandle: int64) : VfsScope.Grant option =
-                                            if capHandle = vfsCapHandle then Some vfsGrant
-                                            elif capHandle = vfsChildCapHandle then Some vfsChildGrant
-                                            elif capHandle = vfsGrandchildCapHandle then Some vfsGrandchildGrant
-                                            else None
-
-                                        let recordVfsRevoked (capHandle: int64) (bit: int) : unit =
-                                            if capHandle = vfsChildCapHandle then
-                                                vfsRevokedOpsMask <- vfsRevokedOpsMask ||| bit
-                                            elif capHandle = vfsGrandchildCapHandle then
-                                                vfsGcRevokedOpsMask <- vfsGcRevokedOpsMask ||| bit
-
-                                        let readAndValidateVfsPath (pathPtr: int64) (pathLen64: int64) (allowEmpty: bool) : Result<string, int64> =
-                                            if pathLen64 < 0L || pathLen64 > maxVfsPathBytes then
-                                                Error errInval
-                                            elif pathLen64 = 0L then
-                                                if allowEmpty then Ok "" else Error errInval
-                                            elif pathPtr = 0L then
-                                                Error errInval
-                                            else
-                                                let pLen = int pathLen64
-                                                let pBuf = Array.zeroCreate<byte> pLen
-                                                match readGuest sb pathPtr pBuf 0 pLen with
-                                                | Error e -> Error (mapUserProcessErr e)
-                                                | Ok () ->
-                                                    let vErr = validateVfsPathBytes pBuf pLen allowEmpty
-                                                    if vErr <> 0L then
-                                                        if vErr = errPerm then
-                                                            sawVfsPathEscapeRejected <- true
-                                                        Error vErr
-                                                    else
-                                                        match bytesToAsciiString pBuf pLen with
-                                                        | None -> Error errNoMem
-                                                        | Some s -> Ok s
-
                                         let findRecycledRunLen (startPg: int) : int =
                                             let mutable len = 0
                                             let mutable cur = startPg
@@ -1847,9 +1841,8 @@ let private runWithPkgCore
                                                 let span = int64 pageCount * pageBytes64
                                                 let arenaEnd = mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64
                                                 let inArena = va >= mmapArenaBase && va <= arenaEnd - span
-                                                let hitsMemfd = memfdArenaBase > 0L && va < memfdArenaEnd && va + span > memfdArenaBase
                                                 let hitsShm = shmArenaBase > 0L && va < shmArenaEnd && va + span > shmArenaBase
-                                                inArena && not hitsMemfd && not hitsShm
+                                                inArena && not hitsShm
 
                                         let allocDualChecked (hintVa: int64) (pageCount: int) : Result<struct (int * int64), int64> =
                                             let maxAllowed = if runtimeMode then max (max dualPages soSlotRxPages) maxR2rAllocPages else dualPages
@@ -2179,9 +2172,11 @@ let private runWithPkgCore
                                                 errInval
                                             else
                                                 let poolEnd = heapPoolVa + int64 heapArenaPages * pageBytes64
-                                                if runtimeMode && userVa >= memfdArenaBase && userVa < memfdArenaEnd then
+                                                if userVa >= shmArenaBase && userVa < shmArenaEnd then
                                                     match unmapSharedRegion sb userVa with
-                                                    | Ok () -> 0L
+                                                    | Ok () ->
+                                                        removeShmMapping userVa
+                                                        0L
                                                     | Error e -> mapUserProcessErr e
                                                 elif userVa >= heapPoolVa && userVa < poolEnd then
                                                     if runtimeMode then
@@ -2384,20 +2379,26 @@ let private runWithPkgCore
                                                             let rangeEnd = rdi + int64 pageCount * pageBytes64
                                                             let isSoRoLazy =
                                                                 isSoRxAreaVa rdi pageCount && (lookupPage rdi).Kind = 0
-                                                            let isMemfdArenaRange =
-                                                                runtimeMode && memfdArenaBase > 0L && rdi >= memfdArenaBase && rangeEnd <= memfdArenaEnd
                                                             let isShmArenaRange =
                                                                 shmArenaBase > 0L && rdi < shmArenaEnd && rangeEnd > shmArenaBase
                                                             let isLazyArenaRange =
-                                                                runtimeMode && mmapArenaBase > 0L && rdi >= mmapArenaBase && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64 && not isMemfdArenaRange && not isShmArenaRange
+                                                                runtimeMode && mmapArenaBase > 0L && rdi >= mmapArenaBase && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64 && not isShmArenaRange
                                                             let mutable valErr = 0L
                                                             let mutable oldProt = protNoAccess
                                                             let isSealedDirectDual =
                                                                 let sd = findSoDualSlotByVa rdi
                                                                 sd >= 0 && dualStates.[sd] = dualStateSealed && rangeEnd <= dualDirectVas.[sd] + int64 dualPageCounts.[sd] * pageBytes64
                                                             if isShmArenaRange then
-                                                                valErr <- errAcces
-                                                            elif isLazyArenaRange || isMemfdArenaRange || isSoRoLazy then
+                                                                // Enforce Shm/1 rights and seal immutability (while allowing
+                                                                // AllowDualExec regions such as CoreCLR memfd to switch
+                                                                // between NoAccess / ReadOnly / ReadWrite / ExecRead).
+                                                                if not (checkShmProtect rdi rangeEnd perm) then
+                                                                    valErr <- errAcces
+                                                                else
+                                                                    match queryPagePerm sb rdi with
+                                                                    | None -> valErr <- errInval
+                                                                    | Some p0 -> oldProt <- permToProt p0
+                                                            elif isLazyArenaRange || isSoRoLazy then
                                                                 match queryPagePerm sb rdi with
                                                                 | None -> valErr <- errInval
                                                                 | Some p0 -> oldProt <- permToProt p0
@@ -2447,7 +2448,7 @@ let private runWithPkgCore
                                                                         if postWriteErr <> 0L then
                                                                             postWriteErr
                                                                         else
-                                                                            if not isLazyArenaRange && not isMemfdArenaRange && not isSoRoLazy then
+                                                                            if not isLazyArenaRange && not isShmArenaRange && not isSoRoLazy then
                                                                                 let newProt = permToProt perm
                                                                                 let mutable u = 0
                                                                                 while u < pageCount do
@@ -2512,162 +2513,6 @@ let private runWithPkgCore
                                                             0L
                                                         | Ok false -> errAgain
                                                         | Error e -> mapUserProcessErr e
-                                                elif rax = sysSurfaceMap then
-                                                    if surfPages <= 0 || rdi <> surfaceCapDefault then
-                                                        errPerm
-                                                    elif rsi = 0L then
-                                                        errInval
-                                                    else
-                                                        let b = Array.zeroCreate<byte> 32
-                                                        putI64LE b 0 surfVa
-                                                        putU32LE b 8 (int64 surfW)
-                                                        putU32LE b 12 (int64 surfH)
-                                                        putU32LE b 16 (int64 surfStride)
-                                                        putU32LE b 20 (int64 surfaceFmtBgra8888)
-                                                        putU32LE b 24 (int64 surfBytes)
-                                                        putU32LE b 28 0L
-                                                        match writeGuest sb rsi b 0 32 with
-                                                        | Error e -> mapUserProcessErr e
-                                                        | Ok () -> 0L
-                                                elif rax = sysMemfdCreate then
-                                                    if not runtimeMode then errNoSys
-                                                    elif rdi <= 0L || rdi > int64 maxMemfdPages then errInval
-                                                    else
-                                                        let mutable freeSlot = -1
-                                                        let mutable mi = 0
-                                                        while mi < maxMemfdHandles && freeSlot < 0 do
-                                                            if memfdHandles.[mi].IsNone then freeSlot <- mi
-                                                            mi <- mi + 1
-                                                        if freeSlot < 0 then errNoMem
-                                                        else
-                                                            match createSharedRegion root (int rdi) with
-                                                            | Error e -> mapUserProcessErr e
-                                                            | Ok sr ->
-                                                                memfdHandles.[freeSlot] <- Some sr
-                                                                int64 freeSlot
-                                                elif rax = sysMemfdMap then
-                                                    if not runtimeMode then errNoSys
-                                                    elif rdi < 0L || rdi >= int64 maxMemfdHandles then errInval
-                                                    elif rdx < 0L || r10 <= 0L || r10 > int64 maxMemfdPages || r9 = 0L then errInval
-                                                    else
-                                                        match memfdHandles.[int rdi], protToPerm r8 with
-                                                        | None, _ -> errNoEnt
-                                                        | _, None -> errAcces
-                                                        | Some sr, Some perm ->
-                                                            let targetVa =
-                                                                if rsi <> 0L then rsi
-                                                                else
-                                                                    let needed = r10 * pageBytes64
-                                                                    if memfdNextVa + needed <= memfdArenaEnd then
-                                                                        let v = memfdNextVa
-                                                                        memfdNextVa <- memfdNextVa + needed
-                                                                        v
-                                                                    else 0L
-                                                            if targetVa = 0L || (targetVa &&& 4095L) <> 0L then errNoMem
-                                                            else
-                                                                match mapSharedRegion sb sr targetVa (int rdx) (int r10) perm with
-                                                                | Error e -> mapUserProcessErr e
-                                                                | Ok _ ->
-                                                                    let b = Array.zeroCreate<byte> 8
-                                                                    putI64LE b 0 targetVa
-                                                                    match writeGuest sb r9 b 0 8 with
-                                                                    | Error e ->
-                                                                        unmapSharedRegion sb targetVa |> ignore
-                                                                        mapUserProcessErr e
-                                                                    | Ok () -> 0L
-                                                elif rax = sysBlkInfo then
-                                                    if rdi <> blkCapDefault || blkHandle = 0 then errNoEnt
-                                                    elif rsi = 0L then errInval
-                                                    else
-                                                        let b = Array.zeroCreate<byte> 16
-                                                        putI64LE b 0 blkTotal4k
-                                                        putU32LE b 8 4096L
-                                                        putU32LE b 12 (int64 blkWritable)
-                                                        match writeGuest sb rsi b 0 16 with
-                                                        | Error e -> mapUserProcessErr e
-                                                        | Ok () -> 0L
-                                                elif rax = sysBlkRead then
-                                                    if rdi <> blkCapDefault || blkHandle = 0 then errNoEnt
-                                                    elif rsi < 0L || rdx <= 0L || rdx > 1024L || r10 = 0L then errInval
-                                                    elif rsi > blkTotal4k || rdx > blkTotal4k - rsi then errInval
-                                                    else
-                                                        let dmaPtr = bufAddrK (bufH blkDma)
-                                                        let totalCnt = int rdx
-                                                        let spb4k = 4096 / blkBs
-                                                        let mutable doneCnt = 0
-                                                        let mutable ioErr = 0L
-                                                        let tmp = Array.zeroCreate<byte> (blkChunkMax * 4096)
-                                                        while doneCnt < totalCnt && ioErr = 0L do
-                                                            let chunk = min (totalCnt - doneCnt) blkChunkMax
-                                                            let bytes = chunk * 4096
-                                                            let devLba = (rsi + int64 doneCnt) * int64 spb4k
-                                                            let devCnt = chunk * spb4k
-                                                            if bdevIo64 blkHandle BDEV_READ devLba devCnt blkDma 0 <> 0 then
-                                                                ioErr <- errInval
-                                                            else
-                                                                let mutable bi = 0
-                                                                while bi < bytes do
-                                                                    tmp.[bi] <- byte (kRd8 dmaPtr (bi * 1<bytes>))
-                                                                    bi <- bi + 1
-                                                                match writeGuest sb (r10 + int64 doneCnt * 4096L) tmp 0 bytes with
-                                                                | Error e -> ioErr <- mapUserProcessErr e
-                                                                | Ok () -> doneCnt <- doneCnt + chunk
-                                                        ioErr
-                                                elif rax = sysBlkWrite then
-                                                    if rdi <> blkCapDefault || blkHandle = 0 then errNoEnt
-                                                    elif blkWritable = 0 then errPerm
-                                                    elif rsi < 0L || rdx <= 0L || rdx > 1024L || r10 = 0L then errInval
-                                                    elif rsi > blkTotal4k || rdx > blkTotal4k - rsi then errInval
-                                                    else
-                                                        let dmaPtr = bufAddrK (bufH blkDma)
-                                                        let totalCnt = int rdx
-                                                        let spb4k = 4096 / blkBs
-                                                        let mutable doneCnt = 0
-                                                        let mutable ioErr = 0L
-                                                        let tmp = Array.zeroCreate<byte> (blkChunkMax * 4096)
-                                                        while doneCnt < totalCnt && ioErr = 0L do
-                                                            let chunk = min (totalCnt - doneCnt) blkChunkMax
-                                                            let bytes = chunk * 4096
-                                                            match readGuest sb (r10 + int64 doneCnt * 4096L) tmp 0 bytes with
-                                                            | Error e -> ioErr <- mapUserProcessErr e
-                                                            | Ok () ->
-                                                                let mutable bi = 0
-                                                                while bi < bytes do
-                                                                    kWr8 dmaPtr (bi * 1<bytes>) (int tmp.[bi])
-                                                                    bi <- bi + 1
-                                                                let devLba = (rsi + int64 doneCnt) * int64 spb4k
-                                                                let devCnt = chunk * spb4k
-                                                                if bdevIo64 blkHandle BDEV_WRITE devLba devCnt blkDma 0 <> 0 then
-                                                                    ioErr <- errInval
-                                                                else
-                                                                    doneCnt <- doneCnt + chunk
-                                                        ioErr
-                                                elif rax = sysBlkFlush then
-                                                    if rdi <> blkCapDefault || blkHandle = 0 then errNoEnt
-                                                    elif blkWritable = 0 then errPerm
-                                                    elif bdevFlush blkHandle <> 0 then errInval
-                                                    else 0L
-                                                elif rax = sysNetStatus then
-                                                    match netStateOpt with
-                                                    | None -> errNoEnt
-                                                    | Some st when rdi <> netCapDefault -> errPerm
-                                                    | Some st ->
-                                                        if not (palNetQueryStatus st) then errAgain
-                                                        else
-                                                            let mutable rc = 0L
-                                                            if rsi <> 0L then
-                                                                let b = Array.zeroCreate<byte> 4
-                                                                putU32LE b 0 (int64 st.LocalIp)
-                                                                match writeGuest sb rsi b 0 4 with
-                                                                | Error e -> rc <- mapUserProcessErr e
-                                                                | Ok () -> ()
-                                                            if rc = 0L && rdx <> 0L then
-                                                                let b = Array.zeroCreate<byte> 4
-                                                                putU32LE b 0 (int64 st.GwIp)
-                                                                match writeGuest sb rdx b 0 4 with
-                                                                | Error e -> rc <- mapUserProcessErr e
-                                                                | Ok () -> ()
-                                                            rc
                                                 elif rax = sysChanCreate then
                                                     if rsi = 0L || rdx = 0L then errInval
                                                     elif rdi < 0L || rdi > int64 OsChan.MaxRingBytes then errInval
@@ -2675,7 +2520,7 @@ let private runWithPkgCore
                                                         let ringBytes = if rdi = 0L then OsChan.DefaultRingBytes else int rdi
                                                         let struct (ha, hb) = OsChan.createHandlePair chanOwnerId OsChan.EndRing3 OsChan.EndRing3 ringBytes
                                                         let ba = Array.zeroCreate<byte> 8
-                                                        putI64LE ba 0 ha
+                                                        putI64LE ba 0 (ha + dynChanHandleBase)
                                                         match writeGuest sb rsi ba 0 8 with
                                                         | Error e ->
                                                             OsChan.closeHandle chanOwnerId ha |> ignore
@@ -2683,7 +2528,7 @@ let private runWithPkgCore
                                                             mapUserProcessErr e
                                                         | Ok () ->
                                                             let bb = Array.zeroCreate<byte> 8
-                                                            putI64LE bb 0 hb
+                                                            putI64LE bb 0 (hb + dynChanHandleBase)
                                                             match writeGuest sb rdx bb 0 8 with
                                                             | Error e ->
                                                                 OsChan.closeHandle chanOwnerId ha |> ignore
@@ -2706,7 +2551,9 @@ let private runWithPkgCore
                                                             | Error e -> mapUserProcessErr e
                                                             | Ok () ->
                                                                 match OsChan.sendFramed ch (uint32 (rsi &&& 0xFFFFFFFFL)) buf with
-                                                                | Ok n -> int64 n
+                                                                | Ok n ->
+                                                                    if rdi = palChanCapDefault then dispatchPalChan ()
+                                                                    int64 n
                                                                 | Error _ -> errPerm
                                                 elif rax = sysChanRecv then
                                                     match lookupGuestChan rdi with
@@ -2758,22 +2605,25 @@ let private runWithPkgCore
                                                                 th.State <- ThreadState.BlockedOnFutex chanWaitSentinelVa
                                                             0L
                                                 elif rax = sysShmCreate then
-                                                    // RBT_SYS_SHM_CREATE (0x1035): rdi=pages, rsi=rightsMask (0 -> Read|Write|Seal) -> shmHandle
-                                                    if rdi <= 0L || rdi > int64 maxMemfdPages then errInval
-                                                    elif (rsi &&& ~~~(int64 Shm.RightMaskAll)) <> 0L then errInval
+                                                    // RBT_SYS_SHM_CREATE (0x1035): rdi=pages, rsi=rightsMask (0 -> Read|Write|Seal; optional bit 16 = RightDualExec) -> shmHandle
+                                                    let allowedMask = int64 (Shm.RightMaskAll ||| Shm.RightDualExec)
+                                                    if rdi <= 0L || rdi > int64 maxShmPages then errInval
+                                                    elif (rsi &&& ~~~allowedMask) <> 0L then errInval
                                                     else
+                                                        let allowDualExec = (rsi &&& int64 Shm.RightDualExec) <> 0L
+                                                        let baseMask = int (rsi &&& int64 Shm.RightMaskAll)
                                                         let rightsRes =
-                                                            if rsi = 0L then Shm.Ok Shm.fullRights
-                                                            else Shm.rightsOfMask (int rsi)
+                                                            if baseMask = 0 then Shm.Ok Shm.fullRights
+                                                            else Shm.rightsOfMask baseMask
                                                         match rightsRes with
                                                         | Shm.Err e -> mapShmErr e
                                                         | Shm.Ok rights ->
-                                                            match Shm.create root (int rdi) rights with
+                                                            match Shm.createWithDualExec root (int rdi) rights allowDualExec with
                                                             | Shm.Err e -> mapShmErr e
                                                             | Shm.Ok cap -> Shm.registerHandle chanOwnerId cap
                                                 elif rax = sysShmMap then
                                                     // RBT_SYS_SHM_MAP (0x1036): rdi=shmHandle, rsi=offsetPages, rdx=mapPages, r10=perm [, r8=hintVa] -> userVa
-                                                    if rsi < 0L || rdx <= 0L || rdx > int64 maxMemfdPages then errInval
+                                                    if rsi < 0L || rdx <= 0L || rdx > int64 maxShmPages then errInval
                                                     else
                                                         match Shm.lookupHandle chanOwnerId rdi, protToPerm r10 with
                                                         | None, _ -> errNoEnt
@@ -2791,14 +2641,18 @@ let private runWithPkgCore
                                                             if targetVa = 0L || (targetVa &&& 4095L) <> 0L then errNoMem
                                                             else
                                                                 match Shm.mapInto cap sb targetVa (int rsi) (int rdx) perm with
-                                                                | Shm.Ok _ -> targetVa
+                                                                | Shm.Ok _ ->
+                                                                    shmMappings.Add (struct (targetVa, int rdx, cap.Core, cap.Rights))
+                                                                    targetVa
                                                                 | Shm.Err e -> mapShmErr e
                                                 elif rax = sysShmUnmap then
                                                     // RBT_SYS_SHM_UNMAP (0x1037): rdi=userVa -> 0L or error
                                                     if rdi = 0L || (rdi &&& 4095L) <> 0L then errInval
                                                     else
                                                         match unmapSharedRegion sb rdi with
-                                                        | Ok () -> 0L
+                                                        | Ok () ->
+                                                            removeShmMapping rdi
+                                                            0L
                                                         | Error e -> mapUserProcessErr e
                                                 elif rax = sysShmClose then
                                                     // RBT_SYS_SHM_CLOSE (0x1038): rdi=shmHandle -> 0L or errNoEnt
@@ -2824,7 +2678,9 @@ let private runWithPkgCore
                                                                 let tag = uint32 (rsi &&& 0xFFFFFFFFL)
                                                                 if r8 = 0L then
                                                                     match OsChan.sendFramed ch tag buf with
-                                                                    | Ok n -> int64 n
+                                                                    | Ok n ->
+                                                                        if rdi = palChanCapDefault then dispatchPalChan ()
+                                                                        int64 n
                                                                     | Error _ -> errPerm
                                                                 else
                                                                     match Shm.lookupHandle chanOwnerId r8 with
@@ -2837,6 +2693,7 @@ let private runWithPkgCore
                                                                             | Ok n ->
                                                                                 if (r9 &&& shmSendFlagMove) <> 0L then
                                                                                     Shm.closeHandle chanOwnerId r8 |> ignore
+                                                                                if rdi = palChanCapDefault then dispatchPalChan ()
                                                                                 int64 n
                                                                             | Error _ ->
                                                                                 Shm.release dup
@@ -2900,167 +2757,6 @@ let private runWithPkgCore
                                                                             | OsChan.FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
                                                                             | _ -> ()
                                                                         if rc = 0L then int64 payload.Length else rc
-                                                elif rax = sysNetTcpListen then
-                                                    match netStateOpt with
-                                                    | None -> errNoEnt
-                                                    | Some st when rdi <> netCapDefault -> errPerm
-                                                    | Some _ when rsi <= 0L || rsi > 65535L -> errInval
-                                                    | Some st ->
-                                                        if not (palNetEnsureOpen st) then errAgain
-                                                        else
-                                                            palNetDrain st
-                                                            st.ListenReplyReady <- false
-                                                            let h = netMsgAlloc nmTcpListen
-                                                            if h <= 0 then errNoMem
-                                                            else
-                                                                let mutable m = netMsgOf h
-                                                                m.port <- rsi
-                                                                if netSend st.Ep h <> 1 then
-                                                                    bufRelease h
-                                                                    errAgain
-                                                                else
-                                                                    let lim = deadlineInMs 3000L<ms>
-                                                                    while not st.ListenReplyReady && not (deadlinePassed lim) do
-                                                                        palNetDrain st
-                                                                        if not st.ListenReplyReady then
-                                                                            palNetWaitAndDrain st 10L<ms>
-                                                                    if not st.ListenReplyReady then errTimedOut
-                                                                    elif st.ListenReplyStatus <> 0L then errInval
-                                                                    else st.ListenReplySock
-                                                elif rax = sysNetTcpAccept then
-                                                    match netStateOpt with
-                                                    | None -> errNoEnt
-                                                    | Some st when rdi <> netCapDefault -> errPerm
-                                                    | Some st ->
-                                                        palNetDrain st
-                                                        if st.AcceptQueue.Count = 0 then
-                                                            palNetWaitAndDrain st 5L<ms>
-                                                        if st.AcceptQueue.Count = 0 then errAgain
-                                                        else
-                                                            let struct (csock, cip, cport) = st.AcceptQueue.[0]
-                                                            st.AcceptQueue.RemoveAt 0
-                                                            let mutable rc = 0L
-                                                            if rdx <> 0L then
-                                                                let b = Array.zeroCreate<byte> 4
-                                                                putU32LE b 0 (int64 cip)
-                                                                match writeGuest sb rdx b 0 4 with
-                                                                | Error e -> rc <- mapUserProcessErr e
-                                                                | Ok () -> ()
-                                                            if rc = 0L && r10 <> 0L then
-                                                                let b = Array.zeroCreate<byte> 2
-                                                                b.[0] <- byte (cport &&& 0xFFus)
-                                                                b.[1] <- byte ((cport >>> 8) &&& 0xFFus)
-                                                                match writeGuest sb r10 b 0 2 with
-                                                                | Error e -> rc <- mapUserProcessErr e
-                                                                | Ok () -> ()
-                                                            if rc = 0L then csock else rc
-                                                elif rax = sysNetTcpRecv then
-                                                    match netStateOpt with
-                                                    | None -> errNoEnt
-                                                    | Some st when rdi <> netCapDefault -> errPerm
-                                                    | Some _ when rsi < 0L || r10 < 0L || (r10 > 0L && rdx = 0L) -> errInval
-                                                    | Some st ->
-                                                        palNetDrain st
-                                                        match palNetFindSock st rsi with
-                                                        | None -> errNoEnt
-                                                        | Some s ->
-                                                            if s.RxChunks.Count = 0 && not s.Eof && not s.Closed then
-                                                                palNetWaitAndDrain st 2L<ms>
-                                                            if s.RxChunks.Count > 0 then
-                                                                let want = int (min r10 65536L)
-                                                                let out = Array.zeroCreate<byte> want
-                                                                let mutable copied = 0
-                                                                while copied < want && s.RxChunks.Count > 0 do
-                                                                    let ch = s.RxChunks.[0]
-                                                                    let avail = ch.Length - s.RxOff
-                                                                    let take = min avail (want - copied)
-                                                                    System.Array.Copy(ch, s.RxOff, out, copied, take)
-                                                                    copied <- copied + take
-                                                                    s.RxOff <- s.RxOff + take
-                                                                    if s.RxOff >= ch.Length then
-                                                                        s.RxChunks.RemoveAt 0
-                                                                        s.RxOff <- 0
-                                                                match writeGuest sb rdx out 0 copied with
-                                                                | Error e -> mapUserProcessErr e
-                                                                | Ok () -> int64 copied
-                                                            elif s.Eof || s.Closed then 0L
-                                                            else errAgain
-                                                elif rax = sysNetTcpSend then
-                                                    match netStateOpt with
-                                                    | None -> errNoEnt
-                                                    | Some st when rdi <> netCapDefault -> errPerm
-                                                    | Some _ when rsi < 0L || r10 < 0L || (r10 > 0L && rdx = 0L) -> errInval
-                                                    | Some st ->
-                                                        palNetDrain st
-                                                        match palNetFindSock st rsi with
-                                                        | None -> errNoEnt
-                                                        | Some s when s.Closed -> errPerm
-                                                        | Some _ ->
-                                                            if r10 = 0L then 0L
-                                                            else
-                                                                let chunk = int (min r10 (int64 netMaxData))
-                                                                let tmp = Array.zeroCreate<byte> chunk
-                                                                match readGuest sb rdx tmp 0 chunk with
-                                                                | Error e -> mapUserProcessErr e
-                                                                | Ok () ->
-                                                                    let h = netMsgAlloc nmTcpSend
-                                                                    if h <= 0 then errAgain
-                                                                    else
-                                                                        let mutable m = netMsgOf h
-                                                                        m.sock <- rsi
-                                                                        m.len <- int64 chunk
-                                                                        let dst = netData h
-                                                                        let mutable k = 0
-                                                                        while k < chunk do
-                                                                            kWr8 dst (k * 1<bytes>) (int tmp.[k])
-                                                                            k <- k + 1
-                                                                        if netSend st.Ep h = 1 then int64 chunk
-                                                                        else
-                                                                            bufRelease h
-                                                                            errAgain
-                                                elif rax = sysNetTcpClose then
-                                                    match netStateOpt with
-                                                    | None -> errNoEnt
-                                                    | Some st when rdi <> netCapDefault -> errPerm
-                                                    | Some st ->
-                                                        match palNetFindSock st rsi with
-                                                        | None -> 0L
-                                                        | Some s ->
-                                                            let h = netMsgAlloc nmTcpClose
-                                                            if h > 0 then
-                                                                let mutable m = netMsgOf h
-                                                                m.sock <- rsi
-                                                                if netSend st.Ep h <> 1 then bufRelease h
-                                                            s.SockId <- -1L
-                                                            s.IsListen <- false
-                                                            s.Eof <- true
-                                                            s.Closed <- true
-                                                            s.RxOff <- 0
-                                                            s.RxChunks.Clear()
-                                                            0L
-                                                elif rax = sysNetTcpPoll then
-                                                    match netStateOpt with
-                                                    | None -> errNoEnt
-                                                    | Some st when rdi <> netCapDefault -> errPerm
-                                                    | Some st ->
-                                                        palNetDrain st
-                                                        match palNetFindSock st rsi with
-                                                        | None -> 0x20L // POLLNVAL
-                                                        | Some s ->
-                                                            let checkReady () =
-                                                                let mutable rev = 0L
-                                                                if s.IsListen then
-                                                                    if st.AcceptQueue.Count > 0 then rev <- rev ||| 1L
-                                                                else
-                                                                    if s.RxChunks.Count > 0 || s.Eof || s.Closed then rev <- rev ||| 1L
-                                                                    if not s.Closed && (rdx &&& 4L) <> 0L then rev <- rev ||| 4L
-                                                                    if s.Closed then rev <- rev ||| 0x10L
-                                                                rev
-                                                            let mutable rev = checkReady ()
-                                                            if rev = 0L then
-                                                                palNetWaitAndDrain st 1L<ms>
-                                                                rev <- checkReady ()
-                                                            rev
                                                 elif rax = sysFutexWake then
                                                     let maxWake =
                                                         if rsi <= 0L then 0
@@ -3098,191 +2794,6 @@ let private runWithPkgCore
                                                             match writeGuest sb rdi rnd 0 n with
                                                             | Ok () -> 0L
                                                             | Error e -> mapUserProcessErr e
-                                                elif rax = sysPkgOpenAsset then
-                                                    if rdi <> pkgCapHandle then
-                                                        sawPkgBadCapRejected <- true
-                                                        errPerm
-                                                    elif r10 = 0L then
-                                                        errInval
-                                                    else
-                                                        let slot = findFreeAssetSlot ()
-                                                        if slot < 0 then
-                                                            errNoMem
-                                                        else
-                                                            match runtimePkgInfo with
-                                                            | Some rtInfo ->
-                                                                match Packages.resolve pkgGrant rtInfo.PackageName with
-                                                                | Packages.Err Packages.Revoked -> errRevoked
-                                                                | Packages.Err _ -> errNoEnt
-                                                                | Packages.Ok _view ->
-                                                                    let mutable matchedPath = ""
-                                                                    let mutable matchedIdx = -1
-                                                                    let mutable matchedData : byte[] = [||]
-                                                                    let mutable matchedFound = false
-                                                                    if rsi = pkgIndexHashHi && rdx = pkgIndexHashLo then
-                                                                        matchedPath <- "__index__"
-                                                                        matchedData <- rtInfo.Catalog
-                                                                        matchedFound <- true
-                                                                    else
-                                                                        let mutable ai = 0
-                                                                        while ai < rtInfo.Paths.Length && not matchedFound do
-                                                                            if rtInfo.HashHis.[ai] = rsi && rtInfo.HashLos.[ai] = rdx then
-                                                                                matchedPath <- rtInfo.Paths.[ai]
-                                                                                matchedIdx <- ai
-                                                                                matchedData <- rtInfo.Assets.[ai]
-                                                                                matchedFound <- true
-                                                                            ai <- ai + 1
-                                                                    if not matchedFound then
-                                                                        sawPkgUnknownRejected <- true
-                                                                        errNoEnt
-                                                                    else
-                                                                        let szBuf = Array.zeroCreate<byte> 8
-                                                                        putI64LE szBuf 0 (int64 matchedData.Length)
-                                                                        match writeGuest sb r10 szBuf 0 8 with
-                                                                        | Error e ->
-                                                                            mapUserProcessErr e
-                                                                        | Ok () ->
-                                                                            let handle = nextAssetId
-                                                                            if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
-                                                                                nextAssetId <- nextAssetId + 1L
-                                                                            assetIds.[slot] <- handle
-                                                                            assetBufs.[slot] <- noFrozenBuf
-                                                                            assetBytes.[slot] <- matchedData
-                                                                            assetHasBytes.[slot] <- true
-                                                                            if matchedIdx >= 0 && not rtInfo.Logged.[matchedIdx] then
-                                                                                rtInfo.Logged.[matchedIdx] <- true
-                                                                                putS "[PAL-PROBE] Packages/1 runtime asset opened: "
-                                                                                putS matchedPath
-                                                                                nl ()
-                                                                            handle
-                                                            | None ->
-                                                                match Packages.resolve pkgGrant "pal-test" with
-                                                                | Packages.Err Packages.Revoked -> errRevoked
-                                                                | Packages.Err _ -> errNoEnt
-                                                                | Packages.Ok view ->
-                                                                    match Packages.listAssets view with
-                                                                    | Packages.Err Packages.Revoked -> errRevoked
-                                                                    | Packages.Err _ -> errNoEnt
-                                                                    | Packages.Ok assets ->
-                                                                        let mutable matchedPath = ""
-                                                                        let mutable matchedData : byte[] option = None
-                                                                        let mutable revErr = false
-                                                                        let mutable ai = 0
-                                                                        while ai < assets.Length && matchedData.IsNone && not revErr do
-                                                                            let info = assets.[ai]
-                                                                            match Packages.openAsset view info.Path with
-                                                                            | Packages.Err Packages.Revoked -> revErr <- true
-                                                                            | Packages.Err _ -> ()
-                                                                            | Packages.Ok data ->
-                                                                                let digest = Packages.sha256Hex data
-                                                                                match parseHexI64 digest 0, parseHexI64 digest 16 with
-                                                                                | Ok hi, Ok lo when hi = rsi && lo = rdx ->
-                                                                                    matchedPath <- info.Path
-                                                                                    matchedData <- Some data
-                                                                                | _ -> ()
-                                                                            ai <- ai + 1
-                                                                        if revErr then
-                                                                            errRevoked
-                                                                        else
-                                                                            match matchedData with
-                                                                            | None ->
-                                                                                sawPkgUnknownRejected <- true
-                                                                                errNoEnt
-                                                                            | Some data ->
-                                                                                let frozen = freezeAssetBytes data
-                                                                                if frozen = noFrozenBuf then
-                                                                                    errNoMem
-                                                                                else
-                                                                                    let szBuf = Array.zeroCreate<byte> 8
-                                                                                    putI64LE szBuf 0 (int64 data.Length)
-                                                                                    match writeGuest sb r10 szBuf 0 8 with
-                                                                                    | Error e ->
-                                                                                        bufFrozenRelease frozen
-                                                                                        mapUserProcessErr e
-                                                                                    | Ok () ->
-                                                                                        let handle = nextAssetId
-                                                                                        if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
-                                                                                            nextAssetId <- nextAssetId + 1L
-                                                                                        assetIds.[slot] <- handle
-                                                                                        assetBufs.[slot] <- frozen
-                                                                                        if matchedPath = pkgHelloPath then
-                                                                                            sawPkgVerified <- true
-                                                                                        elif matchedPath = pkgConfigPath then
-                                                                                            sawPkgSecondAsset <- true
-                                                                                        putS "[PAL-PROBE] Packages/1 hash-matched asset opened: "
-                                                                                        putS matchedPath
-                                                                                        nl ()
-                                                                                        handle
-                                                elif rax = sysPkgReadAsset then
-                                                    let assetReadLimit = if runtimeMode then runtimeMaxAssetReadBytes else maxAssetReadBytes
-                                                    if rdi <= 0L || rsi < 0L || r10 < 0L || r10 > assetReadLimit then
-                                                        errInval
-                                                    elif r10 > 0L && rdx = 0L then
-                                                        errInval
-                                                    else
-                                                        let slot = findAssetSlot rdi
-                                                        if slot < 0 then
-                                                            errNoEnt
-                                                        else
-                                                            if assetHasBytes.[slot] then
-                                                                let data = assetBytes.[slot]
-                                                                let total = data.Length
-                                                                if rsi > int64 total then
-                                                                    errInval
-                                                                else
-                                                                    let avail = int64 total - rsi
-                                                                    let toRead = if r10 < avail then int r10 else int avail
-                                                                    if toRead = 0 then
-                                                                        0L
-                                                                    else
-                                                                        match writeGuest sb rdx data (int rsi) toRead with
-                                                                        | Error e -> mapUserProcessErr e
-                                                                        | Ok () -> int64 toRead
-                                                            else
-                                                                let fb = assetBufs.[slot]
-                                                                let total = bufFrozenLength fb
-                                                                if total < 0 then
-                                                                    errNoEnt
-                                                                elif rsi > int64 total then
-                                                                    errInval
-                                                                else
-                                                                    let avail = int64 total - rsi
-                                                                    let toRead = if r10 < avail then int r10 else int avail
-                                                                    if toRead = 0 then
-                                                                        0L
-                                                                    else
-                                                                        let outBuf = Array.zeroCreate<byte> toRead
-                                                                        let mutable copyOk = true
-                                                                        let mutable k = 0
-                                                                        while k < toRead && copyOk do
-                                                                            let v = bufFrozenRd8 fb ((int rsi + k) * 1<bytes>)
-                                                                            if v < 0 then
-                                                                                copyOk <- false
-                                                                            else
-                                                                                outBuf.[k] <- byte (v &&& 0xFF)
-                                                                                k <- k + 1
-                                                                        if not copyOk then
-                                                                            errNoEnt
-                                                                        else
-                                                                            match writeGuest sb rdx outBuf 0 toRead with
-                                                                            | Error e -> mapUserProcessErr e
-                                                                            | Ok () -> int64 toRead
-                                                elif rax = sysPkgCloseAsset then
-                                                    if rdi <= 0L then
-                                                        errInval
-                                                    else
-                                                        let slot = findAssetSlot rdi
-                                                        if slot < 0 then
-                                                            errNoEnt
-                                                        else
-                                                            if assetBufs.[slot] <> noFrozenBuf then
-                                                                bufFrozenRelease assetBufs.[slot]
-                                                                assetBufs.[slot] <- noFrozenBuf
-                                                            assetBytes.[slot] <- [||]
-                                                            assetHasBytes.[slot] <- false
-                                                            assetIds.[slot] <- 0L
-                                                            sawPkgReadClosed <- true
-                                                            0L
                                                 elif rax = sysAllocDualCode then
                                                     let maxAllocPages = if runtimeMode then max (max dualPages soSlotRxPages) maxR2rAllocPages else dualPages
                                                     if rsi <= 0L || rsi > int64 maxAllocPages || rdx = 0L then
@@ -3410,390 +2921,6 @@ let private runWithPkgCore
                                                                 sawDualJitSealed <- true
                                                                 putS "[PAL-PROBE] DualCodeWx region sealed to immutable CodeRx\n"
                                                                 0L
-                                                elif rax = sysWriteLog then
-                                                    if rdi <> logCapHandle then
-                                                        errPerm
-                                                    elif rdx < 0L || rdx > maxLogWriteBytes then
-                                                        errInval
-                                                    elif rdx = 0L then
-                                                        0L
-                                                    elif rsi = 0L then
-                                                        errInval
-                                                    else
-                                                        let logLen = int rdx
-                                                        let logBuf = Array.zeroCreate<byte> logLen
-                                                        match readGuest sb rsi logBuf 0 logLen with
-                                                        | Error e -> mapUserProcessErr e
-                                                        | Ok () ->
-                                                            emitSanitizedLog logBuf logLen
-                                                            sawLogWrite <- true
-                                                            rdx
-                                                elif rax = sysVfsOpen then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 1
-                                                            errRevoked
-                                                        elif r10 <= 0L || (r10 &&& (~~~(vfsRightRead ||| vfsRightWrite))) <> 0L then
-                                                            errInval
-                                                        elif (r10 &&& vfsRightWrite) <> 0L && VfsScope.grantRights g <> VfsScope.ReadWrite then
-                                                            errPerm
-                                                        else
-                                                            match readAndValidateVfsPath rsi rdx false with
-                                                            | Error err -> err
-                                                            | Ok relPath ->
-                                                                let slot = findFreeVfsFdSlot ()
-                                                                if slot < 0 then
-                                                                    errNoMem
-                                                                else
-                                                                    let existsRes =
-                                                                        match VfsScope.stat g relPath with
-                                                                        | VfsScope.Ok st ->
-                                                                            if st.Kind = VfsScope.Dir then Error errInval
-                                                                            else Ok ()
-                                                                        | VfsScope.Err VfsScope.NotFound ->
-                                                                            if (r10 &&& vfsRightWrite) <> 0L then
-                                                                                match VfsScope.write g relPath [||] with
-                                                                                | VfsScope.Ok () -> Ok ()
-                                                                                | VfsScope.Err e -> Error (mapVfsErr e)
-                                                                            else
-                                                                                Error errNoEnt
-                                                                        | VfsScope.Err e -> Error (mapVfsErr e)
-                                                                    match existsRes with
-                                                                    | Error err -> err
-                                                                    | Ok () ->
-                                                                        let fd = nextVfsFd
-                                                                        if nextVfsFd < 0x7FFFFFFFFFFFFFFEL then
-                                                                            nextVfsFd <- nextVfsFd + 1L
-                                                                        vfsFdIds.[slot] <- fd
-                                                                        vfsFdCaps.[slot] <- rdi
-                                                                        vfsFdPaths.[slot] <- relPath
-                                                                        vfsFdRights.[slot] <- r10
-                                                                        sawVfsOpened <- true
-                                                                        fd
-                                                elif rax = sysVfsRead then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 2
-                                                            errRevoked
-                                                        elif rsi <= 0L || rdx < 0L || r8 < 0L || r8 > maxVfsReadBytes then
-                                                            errInval
-                                                        elif r8 > 0L && r10 = 0L then
-                                                            errInval
-                                                        else
-                                                            let slot = findVfsFdSlot rdi rsi
-                                                            if slot < 0 then
-                                                                errNoEnt
-                                                            elif (vfsFdRights.[slot] &&& vfsRightRead) = 0L then
-                                                                errPerm
-                                                            else
-                                                                match VfsScope.read g vfsFdPaths.[slot] with
-                                                                | VfsScope.Err e -> mapVfsErr e
-                                                                | VfsScope.Ok data ->
-                                                                    let total = int64 data.Length
-                                                                    if rdx > total then
-                                                                        errInval
-                                                                    else
-                                                                        let avail = total - rdx
-                                                                        let toRead = if r8 < avail then int r8 else int avail
-                                                                        if toRead = 0 then
-                                                                            0L
-                                                                        else
-                                                                            match writeGuest sb r10 data (int rdx) toRead with
-                                                                            | Error e -> mapUserProcessErr e
-                                                                            | Ok () ->
-                                                                                sawVfsRead <- true
-                                                                                int64 toRead
-                                                elif rax = sysVfsWrite then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 4
-                                                            errRevoked
-                                                        elif rsi <= 0L || rdx < 0L || r8 < 0L || r8 > maxVfsWriteBytes then
-                                                            errInval
-                                                        elif r8 > 0L && r10 = 0L then
-                                                            errInval
-                                                        elif rdx > vfsFileBytesLimit || r8 > vfsFileBytesLimit - rdx then
-                                                            errNoMem
-                                                        else
-                                                            let slot = findVfsFdSlot rdi rsi
-                                                            if slot < 0 then
-                                                                errNoEnt
-                                                            elif (vfsFdRights.[slot] &&& vfsRightWrite) = 0L then
-                                                                errPerm
-                                                            else
-                                                                let relPath = vfsFdPaths.[slot]
-                                                                match VfsScope.read g relPath with
-                                                                | VfsScope.Err e -> mapVfsErr e
-                                                                | VfsScope.Ok curData ->
-                                                                    let writeLen = int r8
-                                                                    if writeLen = 0 then
-                                                                        0L
-                                                                    else
-                                                                        let inBuf = Array.zeroCreate<byte> writeLen
-                                                                        match readGuest sb r10 inBuf 0 writeLen with
-                                                                        | Error e -> mapUserProcessErr e
-                                                                        | Ok () ->
-                                                                            let endPos = int rdx + writeLen
-                                                                            let newLen = if endPos > curData.Length then endPos else curData.Length
-                                                                            let nextData = Array.zeroCreate<byte> newLen
-                                                                            let mutable ci = 0
-                                                                            while ci < curData.Length do
-                                                                                nextData.[ci] <- curData.[ci]
-                                                                                ci <- ci + 1
-                                                                            let mutable wi = 0
-                                                                            let dstBase = int rdx
-                                                                            while wi < writeLen do
-                                                                                nextData.[dstBase + wi] <- inBuf.[wi]
-                                                                                wi <- wi + 1
-                                                                            match VfsScope.write g relPath nextData with
-                                                                            | VfsScope.Err VfsScope.QuotaExceeded ->
-                                                                                sawVfsWriteQuotaRejected <- true
-                                                                                errNoMem
-                                                                            | VfsScope.Err e -> mapVfsErr e
-                                                                            | VfsScope.Ok () ->
-                                                                                sawVfsWrote <- true
-                                                                                r8
-                                                elif rax = sysVfsStat then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 8
-                                                            errRevoked
-                                                        elif r10 = 0L then
-                                                            errInval
-                                                        else
-                                                            match readAndValidateVfsPath rsi rdx true with
-                                                            | Error err -> err
-                                                            | Ok relPath ->
-                                                                match VfsScope.stat g relPath with
-                                                                | VfsScope.Err e -> mapVfsErr e
-                                                                | VfsScope.Ok st ->
-                                                                    let stBuf = Array.zeroCreate<byte> 16
-                                                                    let isDirVal = if st.Kind = VfsScope.Dir then 1L else 0L
-                                                                    putU32LE stBuf 0 isDirVal
-                                                                    putU32LE stBuf 4 0L
-                                                                    putI64LE stBuf 8 st.Size
-                                                                    match writeGuest sb r10 stBuf 0 16 with
-                                                                    | Error e -> mapUserProcessErr e
-                                                                    | Ok () ->
-                                                                        sawVfsStatted <- true
-                                                                        0L
-                                                elif rax = sysVfsClose then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            errRevoked
-                                                        elif rsi <= 0L then
-                                                            errInval
-                                                        else
-                                                            let slot = findVfsFdSlot rdi rsi
-                                                            if slot < 0 then
-                                                                sawVfsDoubleCloseRejected <- true
-                                                                errNoEnt
-                                                            else
-                                                                match vfsChannel with
-                                                                | Some (_, respPath) when vfsFdPaths.[slot] = respPath && (vfsFdRights.[slot] &&& vfsRightWrite) <> 0L ->
-                                                                    workerRespReady <- true
-                                                                | _ -> ()
-                                                                vfsFdIds.[slot] <- 0L
-                                                                vfsFdCaps.[slot] <- 0L
-                                                                vfsFdPaths.[slot] <- ""
-                                                                vfsFdRights.[slot] <- 0L
-                                                                sawVfsClosed <- true
-                                                                0L
-                                                elif rax = sysVfsUnlink then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 16
-                                                            errRevoked
-                                                        else
-                                                            match readAndValidateVfsPath rsi rdx false with
-                                                            | Error err -> err
-                                                            | Ok relPath ->
-                                                                match VfsScope.delete g relPath with
-                                                                | VfsScope.Err e -> mapVfsErr e
-                                                                | VfsScope.Ok () ->
-                                                                    sawVfsUnlinked <- true
-                                                                    0L
-                                                elif rax = sysVfsMkdir then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 32
-                                                            errRevoked
-                                                        elif VfsScope.grantRights g <> VfsScope.ReadWrite then
-                                                            errPerm
-                                                        else
-                                                            match readAndValidateVfsPath rsi rdx false with
-                                                            | Error err -> err
-                                                            | Ok relPath ->
-                                                                match VfsScope.mkdir g relPath with
-                                                                | VfsScope.Err VfsScope.EntryLimitExceeded ->
-                                                                    sawVfsMkdirQuotaRejected <- true
-                                                                    errNoMem
-                                                                | VfsScope.Err e -> mapVfsErr e
-                                                                | VfsScope.Ok () ->
-                                                                    sawVfsMkdir <- true
-                                                                    0L
-                                                elif rax = sysVfsList then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 64
-                                                            errRevoked
-                                                        elif r8 < 0L || r8 > maxVfsListEntries then
-                                                            errInval
-                                                        elif r8 > 0L && r10 = 0L then
-                                                            errInval
-                                                        elif r8 > 0L && not (isWritableUserSpan r10 (r8 * vfsDirentBytes)) then
-                                                            errAcces
-                                                        elif r9 <> 0L && (r9 &&& 7L) <> 0L then
-                                                            errInval
-                                                        elif r9 <> 0L && not (isWritableUserSpan r9 8L) then
-                                                            errAcces
-                                                        elif r9 <> 0L && r10 <> 0L && r8 > 0L && r9 < r10 + r8 * vfsDirentBytes && (r9 + 8L) > r10 then
-                                                            errInval
-                                                        else
-                                                            match readAndValidateVfsPath rsi rdx true with
-                                                            | Error err -> err
-                                                            | Ok relPath ->
-                                                                match VfsScope.list g relPath with
-                                                                | VfsScope.Err e -> mapVfsErr e
-                                                                | VfsScope.Ok entries ->
-                                                                    let total = entries.Length
-                                                                    let maxE = int r8
-                                                                    let toWrite = if maxE < total then maxE else total
-                                                                    let writeEntriesErr =
-                                                                        if toWrite = 0 then 0L
-                                                                        else
-                                                                            let recBytes = int vfsDirentBytes
-                                                                            let outBuf = Array.zeroCreate<byte> (toWrite * recBytes)
-                                                                            let mutable ei = 0
-                                                                            while ei < toWrite do
-                                                                                let ent = entries.[ei]
-                                                                                let baseOff = ei * recBytes
-                                                                                let isDirVal = if ent.Kind = VfsScope.Dir then 1L else 0L
-                                                                                let nameStr = ent.Name
-                                                                                let rawLen = nameStr.Length
-                                                                                let nLen = if rawLen > VfsScope.maxSegmentLen then VfsScope.maxSegmentLen else rawLen
-                                                                                putU32LE outBuf baseOff isDirVal
-                                                                                putU32LE outBuf (baseOff + 4) (int64 nLen)
-                                                                                putI64LE outBuf (baseOff + 8) ent.Size
-                                                                                let mutable ni = 0
-                                                                                while ni < nLen do
-                                                                                    outBuf.[baseOff + 16 + ni] <- byte (int nameStr.[ni])
-                                                                                    ni <- ni + 1
-                                                                                ei <- ei + 1
-                                                                            match writeGuest sb r10 outBuf 0 outBuf.Length with
-                                                                            | Ok () -> 0L
-                                                                            | Error e -> mapUserProcessErr e
-                                                                    if writeEntriesErr <> 0L then
-                                                                        writeEntriesErr
-                                                                    else
-                                                                        let writeTotalErr =
-                                                                            if r9 = 0L then 0L
-                                                                            else
-                                                                                let totBuf = Array.zeroCreate<byte> 8
-                                                                                putI64LE totBuf 0 (int64 total)
-                                                                                match writeGuest sb r9 totBuf 0 8 with
-                                                                                | Ok () -> 0L
-                                                                                | Error e -> mapUserProcessErr e
-                                                                        if writeTotalErr <> 0L then
-                                                                            writeTotalErr
-                                                                        else
-                                                                            sawVfsListed <- true
-                                                                            int64 toWrite
-                                                elif rax = sysVfsRename then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 128
-                                                            errRevoked
-                                                        elif VfsScope.grantRights g <> VfsScope.ReadWrite then
-                                                            errPerm
-                                                        else
-                                                            match readAndValidateVfsPath rsi rdx false with
-                                                            | Error err -> err
-                                                            | Ok oldRelPath ->
-                                                                match readAndValidateVfsPath r10 r8 false with
-                                                                | Error err -> err
-                                                                | Ok newRelPath ->
-                                                                    match VfsScope.rename g oldRelPath newRelPath with
-                                                                    | VfsScope.Err e -> mapVfsErr e
-                                                                    | VfsScope.Ok () ->
-                                                                        sawVfsRenamed <- true
-                                                                        0L
-                                                elif rax = sysVfsTruncate then
-                                                    match resolveVfsGrant rdi with
-                                                    | None ->
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    | Some g ->
-                                                        if not (VfsScope.isLive g) then
-                                                            recordVfsRevoked rdi 256
-                                                            errRevoked
-                                                        elif VfsScope.grantRights g <> VfsScope.ReadWrite then
-                                                            errPerm
-                                                        elif rsi <= 0L || rdx < 0L then
-                                                            errInval
-                                                        elif rdx > vfsFileBytesLimit then
-                                                            errNoMem
-                                                        else
-                                                            let slot = findVfsFdSlot rdi rsi
-                                                            if slot < 0 then
-                                                                errNoEnt
-                                                            elif (vfsFdRights.[slot] &&& vfsRightWrite) = 0L then
-                                                                errPerm
-                                                            else
-                                                                // Read/write syscalls are stateless positional ops (no hidden per-fd cursor),
-                                                                // so shrinking safely leaves read(offset == new_size) == 0 and offset > new_size == -RBT_EINVAL.
-                                                                match VfsScope.truncate g vfsFdPaths.[slot] rdx with
-                                                                | VfsScope.Err VfsScope.QuotaExceeded ->
-                                                                    sawVfsTruncateQuotaRejected <- true
-                                                                    errNoMem
-                                                                | VfsScope.Err e -> mapVfsErr e
-                                                                | VfsScope.Ok () ->
-                                                                    sawVfsTruncated <- true
-                                                                    0L
-                                                elif rax = sysVfsRevoke then
-                                                    if rdi <> vfsChildCapHandle then
-                                                        sawVfsBadCapRejected <- true
-                                                        errPerm
-                                                    else
-                                                        VfsScope.revoke vfsChildGrant
-                                                        sawVfsRevoked <- true
-                                                        0L
                                                 elif rax = sysRegisterSigHandler then
                                                     if rdi < 1L || rdi > int64 sigMax then
                                                         errInval
@@ -3957,22 +3084,29 @@ let private runWithPkgCore
                                                         killedInfo <- true
 
                                         let cleanupAll () =
+                                            for ei = 0 to palExports.Count - 1 do
+                                                if palTickets.[ei] >= 0L then
+                                                    CapRpc.dropLocal palExports.[ei]
+                                                    palTickets.[ei] <- -1L
+                                                    palExports.[ei] <- CapRpc.Empty
+                                            match netRevokeOpt with
+                                            | Some rev ->
+                                                netRevokeOpt <- None
+                                                rev ()
+                                            | None -> ()
+                                            match pendingSidecarShm with
+                                            | Some sc ->
+                                                pendingSidecarShm <- None
+                                                Shm.release sc
+                                            | None -> ()
+                                            OsChan.closeEnd palHostChan
+                                            OsChan.closeEnd palGuestChan
+                                            match surfShmCapOpt with
+                                            | Some sc -> Shm.release sc
+                                            | None -> ()
                                             Shm.closeAllForOwner chanOwnerId
-                                            let mutable mi = 0
-                                            while mi < maxMemfdHandles do
-                                                match memfdHandles.[mi] with
-                                                | Some sr ->
-                                                    releaseSharedRegion sr
-                                                    memfdHandles.[mi] <- None
-                                                | None -> ()
-                                                mi <- mi + 1
-                                            releaseAllAssets ()
-                                            closeAllVfsFds ()
                                             if blkDma <> 0 then bdevBufFree blkDma
                                             if blkHandle <> 0 then bdevClose blkHandle
-                                            match netStateOpt with
-                                            | Some st -> palNetCloseAll st
-                                            | None -> ()
                                             VfsScope.revoke vfsGrandchildGrant
                                             VfsScope.revoke vfsChildGrant
                                             VfsScope.revoke vfsGrant
@@ -4028,7 +3162,20 @@ let private runWithPkgCore
                                                         stepLoop false 4096
                                                     cleanupAll ()
                                             if surfPages > 0 then
-                                                match getRegionBackingPages sb surfVa surfPages with
+                                                let surfPagesOpt =
+                                                    match surfShmCapOpt with
+                                                    | None -> None
+                                                    | Some sc ->
+                                                        let arr = Array.create surfPages kptrNull
+                                                        let mutable ok = true
+                                                        let mutable pi = 0
+                                                        while pi < surfPages && ok do
+                                                            match Shm.framePtr sc pi with
+                                                            | Shm.Ok p -> arr.[pi] <- p
+                                                            | Shm.Err _ -> ok <- false
+                                                            pi <- pi + 1
+                                                        if ok then Some arr else None
+                                                match surfPagesOpt with
                                                 | None ->
                                                     cleanupAll ()
                                                     Error "surface backing pages unavailable"
@@ -4165,26 +3312,12 @@ let private runWithPkgCore
                                               putS " heapUsed="
                                               putd poolPagesUsed
                                               putS ")\n"
-                                          | None when seenMask <> allSyscallsMask ->
-                                              putS "[PAL-PROBE] FAIL: missing syscalls mask=0x"
-                                              putxL (int64 seenMask)
-                                              nl ()
                                           | None when not sawFaultUpcall ->
                                               fail "#PF upcall was not triggered"
                                           | None when not sawWriteWatchUpcall ->
                                               fail "#PF write-watch RO->RW upcall was not triggered"
                                           | None when not sawOldProtReturned ->
                                               fail "RBT_SYS_PROTECT_PAGES old_prot out-param was not exercised"
-                                          | None when not sawPkgVerified ->
-                                              fail "Packages/1 hello.txt hash lookup verification did not run"
-                                          | None when not sawPkgSecondAsset ->
-                                              fail "Packages/1 config.txt hash lookup verification did not run"
-                                          | None when not sawPkgUnknownRejected ->
-                                              fail "Packages/1 unknown-hash ENOENT rejection did not run"
-                                          | None when not sawPkgBadCapRejected ->
-                                              fail "Packages/1 wrong-capability EPERM rejection did not run"
-                                          | None when not sawPkgReadClosed ->
-                                              fail "Packages/1 asset handle close did not run"
                                           | None when not sawDualJitSealed ->
                                               fail "DualCodeWx seal to CodeRx did not run"
                                           | None when not sawDualReused ->
@@ -4195,50 +3328,8 @@ let private runWithPkgCore
                                               fail "DualCodeWx recycled multi-page coalesce did not run"
                                           | None when not sawLogWrite ->
                                               fail "capability log write did not run"
-                                          | None when not sawVfsOpened ->
-                                              fail "VfsScope open did not run"
-                                          | None when not sawVfsWrote ->
-                                              fail "VfsScope write did not run"
-                                          | None when not sawVfsRead ->
-                                              fail "VfsScope read did not run"
-                                          | None when not sawVfsStatted ->
-                                              fail "VfsScope stat did not run"
-                                          | None when not sawVfsClosed ->
-                                              fail "VfsScope close did not run"
-                                          | None when not sawVfsUnlinked ->
-                                              fail "VfsScope unlink did not run"
-                                          | None when not sawVfsMkdir ->
-                                              fail "VfsScope mkdir did not run"
-                                          | None when not sawVfsListed ->
-                                              fail "VfsScope list did not run"
-                                          | None when not sawVfsRenamed ->
-                                              fail "VfsScope rename did not run"
-                                          | None when not sawVfsTruncated ->
-                                              fail "VfsScope truncate did not run"
-                                          | None when not sawVfsRevoked ->
-                                              fail "VfsScope child revoke did not run"
-                                          | None when vfsRevokedOpsMask <> 0x1FF ->
-                                              putS "[PAL-PROBE] FAIL: VfsScope revoked-child ops incomplete mask=0x"
-                                              putxL (int64 vfsRevokedOpsMask)
-                                              nl ()
-                                          | None when vfsGcRevokedOpsMask <> 0x1FF ->
-                                              putS "[PAL-PROBE] FAIL: VfsScope revoked-grandchild ops incomplete mask=0x"
-                                              putxL (int64 vfsGcRevokedOpsMask)
-                                              nl ()
-                                          | None when not sawVfsWriteQuotaRejected ->
-                                              fail "VfsScope write QuotaExceeded ENOMEM rejection did not run"
-                                          | None when not sawVfsTruncateQuotaRejected ->
-                                              fail "VfsScope truncate QuotaExceeded ENOMEM rejection did not run"
-                                          | None when not sawVfsMkdirQuotaRejected ->
-                                              fail "VfsScope mkdir EntryLimitExceeded ENOMEM rejection did not run"
-                                          | None when not sawVfsBadCapRejected ->
-                                              fail "VfsScope wrong-capability EPERM rejection did not run"
-                                          | None when not sawVfsPathEscapeRejected ->
-                                              fail "VfsScope path-escape EPERM rejection did not run"
-                                          | None when not sawVfsDoubleCloseRejected ->
-                                              fail "VfsScope double-close/invalid-fd rejection did not run"
                                           | None ->
-                                              putS "[PAL-PROBE] ALL 30 syscalls exercised in "
+                                              putS "[PAL-PROBE] ALL core syscalls + CapRpc services exercised in "
                                               putd steps
                                               putS " steps (dual committed="
                                               putd dualPagesCommitted

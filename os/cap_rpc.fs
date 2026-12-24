@@ -422,7 +422,7 @@ let kind value =
 let methodOf id name input output run =
     { Signature = { Id = id; Name = name; Input = input; Output = output }; Run = run }
 
-let private dropLocal (v: Value) =
+let dropLocal (v: Value) =
     match v with
     | Capability call -> call 1 Empty |> ignore
     | _ -> ()

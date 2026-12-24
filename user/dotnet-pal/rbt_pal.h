@@ -14,7 +14,11 @@
 extern "C" {
 #endif
 
-/* Generic ring-3 capability syscall numbers (rbt-os UserProcess ABI). */
+/* Core ring-3 capability syscall numbers (rbt-os UserProcess ABI).
+ * Per-service operations (Vfs/1, Packages/1, Log/1, Surface/1, Block/1, Net/1)
+ * run as CapRpc (RVal1) services over the pre-granted synchronous OsChan
+ * (RBT_PAL_CHAN_CAP_DEFAULT = 10) and zero-copy Shm/1 capabilities.
+ */
 #define RBT_SYS_ALLOC_PAGES           0x1001L
 #define RBT_SYS_FREE_PAGES            0x1002L
 #define RBT_SYS_PROTECT_PAGES         0x1003L
@@ -26,43 +30,23 @@ extern "C" {
 #define RBT_SYS_REGISTER_FAULT_UPCALL 0x1009L
 #define RBT_SYS_CLOCK_NOW_NS          0x100AL
 #define RBT_SYS_GET_RANDOM            0x100BL
-#define RBT_SYS_PKG_OPEN_ASSET        0x100CL
 #define RBT_SYS_EXIT                  0x100DL
 #define RBT_SYS_ALLOC_DUAL_CODE       0x100EL
 #define RBT_SYS_WRITE_DUAL_CODE       0x100FL
 #define RBT_SYS_SEAL_CODE_RX          0x1010L
-#define RBT_SYS_PKG_READ_ASSET        0x1011L
-#define RBT_SYS_PKG_CLOSE_ASSET       0x1012L
-#define RBT_SYS_WRITE_LOG             0x1013L
-#define RBT_SYS_VFS_OPEN              0x1014L
-#define RBT_SYS_VFS_READ              0x1015L
-#define RBT_SYS_VFS_WRITE             0x1016L
-#define RBT_SYS_VFS_STAT              0x1017L
-#define RBT_SYS_VFS_CLOSE             0x1018L
-#define RBT_SYS_VFS_UNLINK            0x1019L
-#define RBT_SYS_VFS_MKDIR             0x101AL
-#define RBT_SYS_VFS_LIST              0x101BL
-#define RBT_SYS_VFS_REVOKE            0x101CL
-#define RBT_SYS_VFS_RENAME            0x101DL
-#define RBT_SYS_VFS_TRUNCATE          0x101EL
 #define RBT_SYS_REGISTER_SIG_HANDLER  0x101FL
 #define RBT_SYS_SIGRETURN             0x1020L
 #define RBT_SYS_THREAD_SIGNAL         0x1021L
-#define RBT_SYS_PIPE_MAP              0x1022L
-#define RBT_SYS_SURFACE_MAP           0x1023L
-#define RBT_SYS_MEMFD_CREATE          0x1024L
-#define RBT_SYS_MEMFD_MAP             0x1025L
-#define RBT_SYS_BLK_INFO              0x1026L
-#define RBT_SYS_BLK_READ              0x1027L
-#define RBT_SYS_BLK_WRITE             0x1028L
-#define RBT_SYS_BLK_FLUSH             0x1029L
-#define RBT_SYS_NET_TCP_LISTEN        0x102AL
-#define RBT_SYS_NET_TCP_ACCEPT        0x102BL
-#define RBT_SYS_NET_TCP_RECV          0x102CL
-#define RBT_SYS_NET_TCP_SEND          0x102DL
-#define RBT_SYS_NET_TCP_CLOSE         0x102EL
-#define RBT_SYS_NET_TCP_POLL          0x102FL
-#define RBT_SYS_NET_STATUS            0x1030L
+#define RBT_SYS_CHAN_CREATE           0x1031L
+#define RBT_SYS_CHAN_SEND             0x1032L
+#define RBT_SYS_CHAN_RECV             0x1033L
+#define RBT_SYS_CHAN_POLL             0x1034L
+#define RBT_SYS_SHM_CREATE            0x1035L
+#define RBT_SYS_SHM_MAP               0x1036L
+#define RBT_SYS_SHM_UNMAP             0x1037L
+#define RBT_SYS_SHM_CLOSE             0x1038L
+#define RBT_SYS_CHAN_SEND_CAP         0x1039L
+#define RBT_SYS_CHAN_RECV_CAP         0x103AL
 
 /* Default initial capability handles passed to the guest user process. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
@@ -74,7 +58,15 @@ extern "C" {
 #define RBT_PAL_SURFACE_CAP_DEFAULT   7ULL
 #define RBT_PAL_BLK_CAP_DEFAULT       8ULL
 #define RBT_PAL_NET_CAP_DEFAULT       9ULL
+#define RBT_PAL_CHAN_CAP_DEFAULT      10ULL
 #define RBT_PAL_VFS_GEN_DEFAULT       1ULL
+
+/* Shm/1 rights bitmask values matching os/shm.fs. */
+#define RBT_SHM_RIGHT_READ            1U
+#define RBT_SHM_RIGHT_WRITE           2U
+#define RBT_SHM_RIGHT_SEAL            4U
+#define RBT_SHM_RIGHT_DUAL_EXEC       16U
+#define RBT_SHM_SEND_FLAG_MOVE        1U
 
 /* Capability-scoped VfsScope open rights bits (matching os/vfs_scope.fs). */
 #define RBT_VFS_RIGHT_READ            (1U << 0)
@@ -435,6 +427,19 @@ int64_t rbt_pal_net_tcp_send(uint64_t net_cap, int64_t sock, const void *src, si
 int     rbt_pal_net_tcp_close(uint64_t net_cap, int64_t sock);
 int     rbt_pal_net_tcp_poll(uint64_t net_cap, int64_t sock, int32_t req_events);
 int     rbt_pal_net_status(uint64_t net_cap, uint32_t *out_local_ip, uint32_t *out_gw_ip);
+
+/* Unified OsChan (CHN1) and Shm/1 core capability syscalls. */
+int rbt_pal_chan_create(uint32_t ring_bytes, uint64_t *out_a, uint64_t *out_b);
+int64_t rbt_pal_chan_send(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len);
+int64_t rbt_pal_chan_recv(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap);
+int64_t rbt_pal_chan_poll(uint64_t chan_cap, uint32_t ev_mask, uint64_t timeout_ns);
+int64_t rbt_pal_chan_send_cap(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len, int64_t shm_handle, uint32_t flags);
+int64_t rbt_pal_chan_recv_cap(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap, int64_t *out_shm_handle);
+
+int64_t rbt_pal_shm_create(size_t page_count, uint32_t rights_mask);
+int rbt_pal_shm_map(int64_t shm_handle, uint64_t hint_va, size_t offset_pages, size_t page_count, uint32_t prot, uint64_t *out_va);
+int rbt_pal_shm_unmap(void *addr);
+int rbt_pal_shm_close(int64_t shm_handle);
 
 /* Terminate the current user process. */
 _Noreturn void rbt_pal_exit(int64_t code);
