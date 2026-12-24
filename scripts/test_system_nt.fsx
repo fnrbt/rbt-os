@@ -7,6 +7,7 @@
 #load "../user/nt/nt_vfs_bridge.fs"
 #load "../os/user_process.fs"
 #load "../user/nt/nt_cap_bridge.fs"
+#load "../user/nt/NtRootlessSurface.fs"
 #load "../user/nt/SystemNtSvc.fs"
 
 open NtStatus
@@ -425,6 +426,229 @@ let testCapRpcSurface () =
     ignore sid2
 
 // ---------------------------------------------------------------------------
+// 6. Rootless NT Window Manager & NtRootless/1 CapRpc bridge
+// ---------------------------------------------------------------------------
+let makeSpyBacking () =
+    let live = System.Collections.Generic.HashSet<int64>()
+    let destroyed = System.Collections.Generic.Dictionary<int64, int>()
+    let mutable nextId = 1L
+    let mutable allocCount = 0
+    let mutable presentCount = 0
+    let mutable resizeCount = 0
+    let mutable destroyCount = 0
+    let backing : NtRootlessSurface.SurfaceBacking = {
+        Alloc = fun w h ->
+            if w <= 0 || w > NtRootlessSurface.maxDisplayW || h <= 0 || h > NtRootlessSurface.maxDisplayH then 0L
+            else
+                let id = nextId
+                nextId <- nextId + 1L
+                live.Add id |> ignore
+                allocCount <- allocCount + 1
+                id
+        Present = fun id dx dy dw dh ->
+            if not (live.Contains id) || dx < 0 || dy < 0 || dw <= 0 || dh <= 0 then false
+            else
+                presentCount <- presentCount + 1
+                true
+        Resize = fun id w h ->
+            if not (live.Contains id) || w <= 0 || w > NtRootlessSurface.maxDisplayW || h <= 0 || h > NtRootlessSurface.maxDisplayH then 0L
+            else
+                live.Remove id |> ignore
+                let newId = nextId
+                nextId <- nextId + 1L
+                live.Add newId |> ignore
+                resizeCount <- resizeCount + 1
+                newId
+        Destroy = fun id ->
+            destroyCount <- destroyCount + 1
+            let prev = if destroyed.ContainsKey id then destroyed.[id] else 0
+            destroyed.[id] <- prev + 1
+            live.Remove id |> ignore
+    }
+    let stats () = (live.Count, allocCount, presentCount, resizeCount, destroyCount, destroyed)
+    backing, stats
+
+let expectCapOk name res =
+    match res with
+    | CapOk v ->
+        passed <- passed + 1
+        v
+    | CapErr e ->
+        failed <- failed + 1
+        failwithf "FAIL: %s (unexpected CapErr %A)" name e
+
+let expectCapErr name expected res =
+    match res with
+    | CapErr e when e = expected -> passed <- passed + 1
+    | CapErr e ->
+        failed <- failed + 1
+        printfn "FAIL: %s (expected CapErr %A, got CapErr %A)" name expected e
+    | CapOk v ->
+        failed <- failed + 1
+        printfn "FAIL: %s (expected CapErr %A, got CapOk %A)" name expected v
+
+let testRootlessSurface () =
+    printfn "--- Test 6: NtRootlessSurface & NtRootless/1 CapRpc ---"
+    let (spy, stats) = makeSpyBacking ()
+    let mgr = createManagerWithBacking "sha256:sys-ro-rootless" 128 64 spy
+    let r = mgr.Rootless
+
+    let sidA = expectOk "rootless launch A" (launchApp mgr 0 { Name = "winA"; Subsystem = Win32GuiSubsystem; PageBudget = 16; ThreadBudget = 2 } noGrants)
+    let sidB = expectOk "rootless launch B" (launchApp mgr 0 { Name = "winB"; Subsystem = Win32GuiSubsystem; PageBudget = 16; ThreadBudget = 2 } noGrants)
+    let ephId = expectOk "rootless spawn eph" (spawnEphemeral mgr "eph-gui" 32 8)
+    let sidE = expectOk "rootless launch eph app" (launchApp mgr ephId { Name = "untrustedGui"; Subsystem = Win32GuiSubsystem; PageBudget = 16; ThreadBudget = 2 } noGrants)
+
+    // Trust markings & same-HWND isolation across distinct sessions
+    let wA = expectCapOk "create wA" (createRootlessToplevel mgr sidA 0x1001L NtRootlessSurface.TopLevel 100 200 800 600)
+    let wB = expectCapOk "create wB same hwnd" (createRootlessToplevel mgr sidB 0x1001L NtRootlessSurface.TopLevel 400 300 640 480)
+    let wE = expectCapOk "create wE ephemeral" (createRootlessToplevel mgr sidE 0x1001L NtRootlessSurface.Dialog 50 60 500 400)
+    check "wA marking SYSTEM NT" (wA.Marking = NtRootlessSurface.systemNtMarking && wA.Marking.Label = "SYSTEM NT" && wA.Marking.BorderRgb = 0x2E7CF6u && wA.Marking.ForceBorder)
+    check "wE marking EPHEMERAL NT" (wE.Marking = NtRootlessSurface.ephemeralNtMarking && wE.Marking.Label = "EPHEMERAL NT" && wE.Marking.BorderRgb = 0xF59E0Bu && wE.Marking.ForceBorder)
+    check "distinct surface IDs" (wA.SurfaceId <> wB.SurfaceId && wA.SurfaceId <> wE.SurfaceId && wB.SurfaceId <> wE.SurfaceId)
+
+    // Duplicate HWND inside SAME session rejected; Popup role rejected on createToplevel; zero HWND / bad dims rejected
+    expectCapErr "dup hwnd in same session" nameCollision (createRootlessToplevel mgr sidA 0x1001L NtRootlessSurface.TopLevel 0 0 100 100)
+    expectCapErr "reject Popup role in createToplevel" invalidParameter (createRootlessToplevel mgr sidA 0x1002L NtRootlessSurface.Popup 0 0 100 100)
+    expectCapErr "reject zero hwnd" invalidParameter (createRootlessToplevel mgr sidA 0L NtRootlessSurface.TopLevel 0 0 100 100)
+    expectCapErr "reject oversize width" invalidParameter (createRootlessToplevel mgr sidA 0x1003L NtRootlessSurface.TopLevel 0 0 (NtRootlessSurface.maxDisplayW + 1) 100)
+
+    // Owner-relative popup positioning & clamping (including overflow-safe huge offsets)
+    let pA = expectCapOk "popup pA" (createRootlessPopup mgr sidA 0x2001L wA.SurfaceId 24 36 200 120)
+    check "popup owner-relative coords" (pA.Role = NtRootlessSurface.Popup && pA.OwnerSurfaceId = wA.SurfaceId && pA.ScreenX = 124 && pA.ScreenY = 236 && pA.Marking = NtRootlessSurface.systemNtMarking)
+    let pNeg = expectCapOk "popup negative clamp" (createRootlessPopup mgr sidA 0x2002L wA.SurfaceId -500 -500 200 120)
+    check "popup clamped to origin" (pNeg.ScreenX = 0 && pNeg.ScreenY = 0)
+    let pMax = expectCapOk "popup max clamp" (createRootlessPopup mgr sidA 0x2003L wA.SurfaceId System.Int32.MaxValue System.Int32.MaxValue 200 120)
+    check "popup clamped to display edge" (pMax.ScreenX = NtRootlessSurface.maxDisplayW - 200 && pMax.ScreenY = NtRootlessSurface.maxDisplayH - 120)
+    let pChild = expectCapOk "nested popup" (createRootlessPopup mgr sidA 0x2004L pA.SurfaceId 10 15 100 80)
+    check "nested popup coords" (pChild.ScreenX = 134 && pChild.ScreenY = 251)
+
+    // Strict per-session HWND isolation on ALL operations
+    expectCapErr "cross-session createPopup" accessDenied (createRootlessPopup mgr sidB 0x9001L wA.SurfaceId 5 5 100 100)
+    expectCapErr "cross-session present" accessDenied (presentRootless mgr sidB wA.SurfaceId 0 0 100 100)
+    expectCapErr "cross-session configure" accessDenied (NtRootlessSurface.configure r sidB wA.SurfaceId 320 240)
+    expectCapErr "cross-session setVisible" accessDenied (NtRootlessSurface.setVisible r sidB wA.SurfaceId false)
+    expectCapErr "cross-session lookupByHwnd" accessDenied (NtRootlessSurface.lookupByHwnd r sidB 0x2001L)
+    expectCapErr "cross-session requestClose" accessDenied (NtRootlessSurface.requestClose r sidB wA.SurfaceId)
+    expectCapErr "cross-session deliverInput" accessDenied (deliverRootlessInput mgr sidB wA.SurfaceId (NtRootlessSurface.Key (65, true, 0)))
+    expectCapErr "cross-session pollInput" accessDenied (pollRootlessInput mgr sidB wA.SurfaceId)
+    expectCapErr "cross-session destroyWindow" accessDenied (NtRootlessSurface.destroyWindow r sidB wA.SurfaceId)
+    expectCapErr "unknown hwnd returns nameNotFound" nameNotFound (NtRootlessSurface.lookupByHwnd r sidB 0xDEADBEEFL)
+    let ownLookupA = expectCapOk "own lookup A on shared hwnd" (NtRootlessSurface.lookupByHwnd r sidA 0x1001L)
+    let ownLookupB = expectCapOk "own lookup B on shared hwnd" (NtRootlessSurface.lookupByHwnd r sidB 0x1001L)
+    check "shared hwnd resolves to respective owner" (ownLookupA.SurfaceId = wA.SurfaceId && ownLookupB.SurfaceId = wB.SurfaceId)
+
+    // Dirty-rect present validation
+    let wAPres = expectCapOk "valid dirty present" (presentRootless mgr sidA wA.SurfaceId 10 20 120 80)
+    check "dirty present recorded" (wAPres.PresentCount = 1 && wAPres.LastDirtyW = 120 && wAPres.LastDirtyH = 80)
+    expectCapErr "dirty present out of bounds" invalidParameter (presentRootless mgr sidA wA.SurfaceId 750 0 100 50)
+    expectCapErr "dirty present zero width" invalidParameter (presentRootless mgr sidA wA.SurfaceId 0 0 0 50)
+
+    // Visibility, configure (resizes backing + enqueues Configure), input queue + focus scoping
+    let wAHid = expectCapOk "setVisible false" (NtRootlessSurface.setVisible r sidA wA.SurfaceId false)
+    check "visible updated" (not wAHid.Visible)
+    let wACfg = expectCapOk "configure resize" (NtRootlessSurface.configure r sidA wA.SurfaceId 900 700)
+    check "configure updates dims & backing" (wACfg.Width = 900 && wACfg.Height = 700 && wACfg.BackingId <> wA.BackingId)
+    let cfgEv = expectCapOk "poll configure event" (pollRootlessInput mgr sidA wA.SurfaceId)
+    check "configure event received" (cfgEv = Some (NtRootlessSurface.Configure (900, 700)))
+
+    expectCapOk "focus wB" (deliverRootlessInput mgr sidB wB.SurfaceId (NtRootlessSurface.Focus true)) |> ignore
+    expectCapOk "focus wA" (deliverRootlessInput mgr sidA wA.SurfaceId (NtRootlessSurface.Focus true)) |> ignore
+    expectCapOk "focus pA clears wA only" (deliverRootlessInput mgr sidA pA.SurfaceId (NtRootlessSurface.Focus true)) |> ignore
+    let wAAfterFocus = expectCapOk "get wA after pA focus" (NtRootlessSurface.getWindow r sidA wA.SurfaceId)
+    let wBAfterFocus = expectCapOk "get wB unaffected" (NtRootlessSurface.getWindow r sidB wB.SurfaceId)
+    check "intra-session focus moves without touching sibling session" (not wAAfterFocus.Focused && wBAfterFocus.Focused)
+
+    // Bounded input queue enforcement (maxInputQueue = 32)
+    expectCapOk "drain wA focus" (pollRootlessInput mgr sidA wA.SurfaceId) |> ignore
+    for i = 1 to NtRootlessSurface.maxInputQueue do
+        expectCapOk (sprintf "queue push %d" i) (deliverRootlessInput mgr sidA wA.SurfaceId (NtRootlessSurface.PointerMove (i, i * 2))) |> ignore
+    expectCapErr "queue overflow rejected" noResources (deliverRootlessInput mgr sidA wA.SurfaceId (NtRootlessSurface.PointerMove (99, 99)))
+    let firstEv = expectCapOk "queue FIFO head" (pollRootlessInput mgr sidA wA.SurfaceId)
+    check "FIFO head matches" (firstEv = Some (NtRootlessSurface.PointerMove (1, 2)))
+
+    // CapRpc "NtRootless/1" roundtrip + encodeRVal1/decodeRVal1
+    check "NtRootless/1 describe name" (NtRootlessSurface.dispatchRVal r 0 (CapRpc.RWord -1L) = CapRpc.RText "NtRootless/1")
+    check "NtRootless/1 describe out of range" (match NtRootlessSurface.dispatchRVal r 0 (CapRpc.RWord 7L) with CapRpc.RError _ -> true | _ -> false)
+    let rpcTop = NtRootlessSurface.dispatchRVal r 3 (CapRpc.RText (sprintf "%d|0|12345|toplevel|10|20|300|200" sidB))
+    let rpcTopId =
+        match rpcTop with
+        | CapRpc.RRecord fields ->
+            match CapRpc.encodeRVal1 rpcTop with
+            | Error e -> failwithf "NtRootless encodeRVal1 failed: %s" e
+            | Ok bytes ->
+                match CapRpc.decodeRVal1 bytes with
+                | Error e -> failwithf "NtRootless decodeRVal1 failed: %s" e
+                | Ok dec -> check "NtRootless create_toplevel RVal1 roundtrip" (dec = rpcTop)
+            match fields.[0] with
+            | ("surface_id", CapRpc.RWord id) -> int id
+            | _ -> failwithf "missing surface_id: %A" fields
+        | other -> failwithf "unexpected create_toplevel rpc: %A" other
+    let rpcPopup = NtRootlessSurface.dispatchRVal r 4 (CapRpc.RText (sprintf "%d|12346|%d|-5|12|80|60" sidB rpcTopId))
+    let rpcPopupId =
+        match rpcPopup with
+        | CapRpc.RRecord fields ->
+            check "rpc popup screen_x = 5" (fields.[9] = ("screen_x", CapRpc.RWord 5L))
+            check "rpc popup screen_y = 32" (fields.[10] = ("screen_y", CapRpc.RWord 32L))
+            match fields.[0] with ("surface_id", CapRpc.RWord id) -> int id | _ -> 0
+        | other -> failwithf "unexpected create_popup rpc: %A" other
+    check "rpc cross-session create_popup denied" (NtRootlessSurface.dispatchRVal r 4 (CapRpc.RText (sprintf "%d|12347|%d|0|0|10|10" sidA rpcTopId)) = CapRpc.RError 5)
+    check "rpc present" (match NtRootlessSurface.dispatchRVal r 5 (CapRpc.RText (sprintf "%d|%d|0|0|40|30" sidB rpcTopId)) with CapRpc.RRecord _ -> true | _ -> false)
+    check "rpc configure" (match NtRootlessSurface.dispatchRVal r 6 (CapRpc.RText (sprintf "%d|%d|320|240" sidB rpcTopId)) with CapRpc.RRecord _ -> true | _ -> false)
+    check "rpc close_window" (match NtRootlessSurface.dispatchRVal r 7 (CapRpc.RText (sprintf "%d|%d" sidB rpcTopId)) with CapRpc.RRecord _ -> true | _ -> false)
+    let rpcList = NtRootlessSurface.dispatchRVal r 2 (CapRpc.RWord (int64 sidB))
+    match rpcList with
+    | CapRpc.RList items ->
+        check "rpc list_windows count = 3" (items.Length = 3)
+        match CapRpc.encodeRVal1 rpcList with
+        | Ok bytes -> check "rpc list_windows RVal1 roundtrip" (CapRpc.decodeRVal1 bytes = Ok rpcList)
+        | Error e -> failwithf "list_windows encodeRVal1 failed: %s" e
+    | _ -> check "rpc list_windows returned RList" false
+    // Destroy via CapRpc cascades popup too (count = 2)
+    check "rpc destroy_window cascades popup" (NtRootlessSurface.dispatchRVal r 8 (CapRpc.RText (sprintf "%d|%d" sidB rpcTopId)) = CapRpc.RWord 2L)
+    expectCapErr "stale popup surfaceId fails" invalidHandle (NtRootlessSurface.getWindow r sidB rpcPopupId)
+    expectCapErr "stale toplevel surfaceId fails" invalidHandle (NtRootlessSurface.getWindow r sidB rpcTopId)
+
+    // Monotonic non-reused surface IDs after destroy
+    let wB2 = expectCapOk "create after destroy" (createRootlessToplevel mgr sidB 0x1002L NtRootlessSurface.TopLevel 0 0 100 100)
+    check "surface ID strictly monotonic & non-reused" (wB2.SurfaceId > rpcPopupId && wB2.SurfaceId <> rpcTopId)
+
+    // Cascade destroy on pA destroys pA + pChild (2 windows)
+    let destCount = expectCapOk "destroy popup cascade" (NtRootlessSurface.destroyWindow r sidA pA.SurfaceId)
+    check "destroy popup cascaded child" (destCount = 2)
+    expectCapErr "stale child fails" invalidHandle (NtRootlessSurface.getWindow r sidA pChild.SurfaceId)
+
+    // terminateApp destroys remaining sidA windows (wA, pNeg, pMax = 3) without touching sidB or sidE
+    check "terminateApp sidA" (terminateApp mgr sidA)
+    check "sidA windows cleared" ((NtRootlessSurface.listWindows r sidA).Length = 0)
+    check "sidB still has 2 windows" ((NtRootlessSurface.listWindows r sidB).Length = 2)
+    check "sidE still has 1 window" ((NtRootlessSurface.listWindows r sidE).Length = 1)
+
+    // resetSystem destroys sidB windows while keeping Ephemeral sidE alive
+    check "resetSystem" (resetSystem mgr)
+    check "sidB windows cleared by resetSystem" ((NtRootlessSurface.listWindows r sidB).Length = 0)
+    check "sidE survives resetSystem" ((NtRootlessSurface.listWindows r sidE).Length = 1)
+
+    // killEphemeral destroys sidE window -> zero live backings, every destroyed handle destroyed exactly once
+    check "killEphemeral" (killEphemeral mgr ephId)
+    let (liveCount, allocCount, presentCount, resizeCount, destroyCount, destroyedMap) = stats ()
+    let noDoubleDestroy = destroyedMap.Values |> Seq.forall (fun c -> c = 1)
+    check "zero active windows" (NtRootlessSurface.countAllWindows r = 0)
+    check "zero live backing handles" (liveCount = 0)
+    check "destroyCount = allocCount" (destroyCount = allocCount && allocCount > 0)
+    check "presentCount = 2" (presentCount = 2)
+    check "resizeCount = 2" (resizeCount = 2)
+    check "every backing destroyed exactly once" noDoubleDestroy
+
+    // Bounded maxWindows = 64 enforcement
+    let sidCap = expectOk "launch cap test" (launchApp mgr 0 { Name = "capwin"; Subsystem = Win32GuiSubsystem; PageBudget = 16; ThreadBudget = 2 } noGrants)
+    for k = 1 to NtRootlessSurface.maxWindows do
+        expectCapOk (sprintf "fill window %d" k) (createRootlessToplevel mgr sidCap (int64 (0x5000 + k)) NtRootlessSurface.TopLevel 0 0 64 64) |> ignore
+    expectCapErr "65th window rejected" noResources (createRootlessToplevel mgr sidCap 0x6000L NtRootlessSurface.TopLevel 0 0 64 64)
+    check "cleanup cap test" (terminateApp mgr sidCap)
+    let (liveEnd, _, _, _, _, _) = stats ()
+    check "zero live backings after cap test" (liveEnd = 0)
+
+// ---------------------------------------------------------------------------
 // Run all suites + bootProbe ()
 // ---------------------------------------------------------------------------
 testSystemNtIsolation ()
@@ -432,6 +656,7 @@ testVirtualDevices ()
 testPowerbox ()
 testEphemeralAndReset ()
 testCapRpcSurface ()
+testRootlessSurface ()
 let probeOk = bootProbe ()
 check "SystemNtSvc.bootProbe () returned true" probeOk
 

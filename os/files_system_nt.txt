@@ -220,6 +220,7 @@ user/nt/status.fs
 user/nt/objects.fs
 user/nt/nt_vfs_bridge.fs
 user/nt/nt_cap_bridge.fs
+user/nt/NtRootlessSurface.fs
 user/nt/SystemNtSvc.fs
 os/boot_ext_system_nt.fs
 os/kernel.fs

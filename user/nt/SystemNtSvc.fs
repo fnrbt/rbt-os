@@ -169,6 +169,7 @@ type NtInstance = {
 
 type SystemNtManager = {
     Launcher: NtCapBridge.Launcher
+    Rootless: NtRootlessSurface.Manager
     SystemImageDigest: string
     SystemPages: int
     SystemThreads: int
@@ -652,7 +653,7 @@ let private createInstance
                 Generation = generation
             }
 
-let private teardownInstance (inst: NtInstance) : bool =
+let private teardownInstance (inst: NtInstance) (rootless: NtRootlessSurface.Manager) : bool =
     if not inst.Active then true
     else
         inst.Active <- false
@@ -661,6 +662,7 @@ let private teardownInstance (inst: NtInstance) : bool =
             match inst.Sessions.[i] with
             | Some sess ->
                 sess.Active <- false
+                NtRootlessSurface.destroySessionWindows rootless sess.SessionId |> ignore
                 revokeAllSessionDevices sess
                 NtCapBridge.terminateJob sess.Job NtCapBridge.statusProcessIsTerminating |> ignore
                 NtCapBridge.retireSession sess.CapSession NtCapBridge.statusProcessIsTerminating
@@ -736,8 +738,14 @@ let private findSessionWithInstance (mgr: SystemNtManager) (sessionId: int) : (N
 // Public SystemNtManager API
 // ----------------------------------------------------------------------------
 
-let createManager (systemImageDigest: string) (systemPages: int) (ephemeralDefaultPages: int) : SystemNtManager =
+let createManagerWithBacking
+    (systemImageDigest: string)
+    (systemPages: int)
+    (ephemeralDefaultPages: int)
+    (backing: NtRootlessSurface.SurfaceBacking)
+    : SystemNtManager =
     let launcher = NtCapBridge.createLauncher ()
+    let rootless = NtRootlessSurface.createManager backing
     let safeSysPages = if systemPages > 0 then systemPages else 128
     let safeEphPages = if ephemeralDefaultPages > 0 then ephemeralDefaultPages else 64
     let sysInst =
@@ -750,6 +758,7 @@ let createManager (systemImageDigest: string) (systemPages: int) (ephemeralDefau
             | Error msg -> failwith msg
     {
         Launcher = launcher
+        Rootless = rootless
         SystemImageDigest = systemImageDigest
         SystemPages = safeSysPages
         SystemThreads = defaultRootThreads
@@ -762,11 +771,14 @@ let createManager (systemImageDigest: string) (systemPages: int) (ephemeralDefau
         SystemGeneration = 1
     }
 
+let createManager (systemImageDigest: string) (systemPages: int) (ephemeralDefaultPages: int) : SystemNtManager =
+    createManagerWithBacking systemImageDigest systemPages ephemeralDefaultPages (NtRootlessSurface.inMemoryBacking ())
+
 /// Atomically tear down every active session on System NT, verify 100% budget
 /// recovery, and recreate a fresh stateless System NT instance with a bumped
 /// generation. Running Ephemeral NT instances remain untouched.
 let resetSystem (mgr: SystemNtManager) : bool =
-    let recovered = teardownInstance mgr.System
+    let recovered = teardownInstance mgr.System mgr.Rootless
     let nextGen = mgr.SystemGeneration + 1
     match createInstance mgr.Launcher 0 SystemNt "system" mgr.SystemImageDigest mgr.SystemPages mgr.SystemThreads nextGen with
     | Error _ -> false
@@ -812,7 +824,7 @@ let killEphemeral (mgr: SystemNtManager) (instanceId: int) : bool =
             match mgr.Ephemerals.[idx] with
             | None -> false
             | Some inst ->
-                let recovered = teardownInstance inst
+                let recovered = teardownInstance inst mgr.Rootless
                 mgr.Ephemerals.[idx] <- None
                 recovered
 
@@ -1005,6 +1017,83 @@ let shareEvent
                     else
                         Ok (srcGrant, dstGrant)
 
+/// Create an isolated rootless top-level or dialog window bound to an active session.
+let createRootlessToplevel
+    (mgr: SystemNtManager)
+    (sessionId: int)
+    (hwnd: int64)
+    (role: NtRootlessSurface.WindowRole)
+    (x: int)
+    (y: int)
+    (w: int)
+    (h: int)
+    : NtCapBridge.CapResult<NtRootlessSurface.RootlessWindow> =
+    match findSessionWithInstance mgr sessionId with
+    | None -> NtCapBridge.CapErr invalidHandle
+    | Some (inst, _, _) ->
+        let marking = NtRootlessSurface.markingForInstance inst.Id
+        NtRootlessSurface.createToplevel mgr.Rootless sessionId inst.Id hwnd role x y w h marking
+
+/// Create an owner-relative rootless popup bound to an owner surface in the same session.
+let createRootlessPopup
+    (mgr: SystemNtManager)
+    (sessionId: int)
+    (hwnd: int64)
+    (ownerSurfaceId: int)
+    (relX: int)
+    (relY: int)
+    (w: int)
+    (h: int)
+    : NtCapBridge.CapResult<NtRootlessSurface.RootlessWindow> =
+    match findSessionWithInstance mgr sessionId with
+    | None -> NtCapBridge.CapErr invalidHandle
+    | Some _ ->
+        NtRootlessSurface.createPopup mgr.Rootless sessionId hwnd ownerSurfaceId relX relY w h
+
+/// Present a dirty rectangle for a rootless surface owned by the given session.
+let presentRootless
+    (mgr: SystemNtManager)
+    (sessionId: int)
+    (surfaceId: int)
+    (dx: int)
+    (dy: int)
+    (dw: int)
+    (dh: int)
+    : NtCapBridge.CapResult<NtRootlessSurface.RootlessWindow> =
+    match findSessionWithInstance mgr sessionId with
+    | None -> NtCapBridge.CapErr invalidHandle
+    | Some _ ->
+        NtRootlessSurface.present mgr.Rootless sessionId surfaceId dx dy dw dh
+
+/// Deliver an input event into the bounded queue of a session-owned rootless window.
+let deliverRootlessInput
+    (mgr: SystemNtManager)
+    (sessionId: int)
+    (surfaceId: int)
+    (ev: NtRootlessSurface.InputEvent)
+    : NtCapBridge.CapResult<unit> =
+    match findSessionWithInstance mgr sessionId with
+    | None -> NtCapBridge.CapErr invalidHandle
+    | Some _ ->
+        NtRootlessSurface.deliverInput mgr.Rootless sessionId surfaceId ev
+
+/// Poll the next FIFO input event for a session-owned rootless window.
+let pollRootlessInput
+    (mgr: SystemNtManager)
+    (sessionId: int)
+    (surfaceId: int)
+    : NtCapBridge.CapResult<NtRootlessSurface.InputEvent option> =
+    match findSessionWithInstance mgr sessionId with
+    | None -> NtCapBridge.CapErr invalidHandle
+    | Some _ ->
+        NtRootlessSurface.pollInput mgr.Rootless sessionId surfaceId
+
+/// List all active rootless windows owned by the given session.
+let listSessionWindows (mgr: SystemNtManager) (sessionId: int) : NtRootlessSurface.RootlessWindow[] =
+    match findSessionWithInstance mgr sessionId with
+    | None -> [||]
+    | Some _ -> NtRootlessSurface.listWindows mgr.Rootless sessionId
+
 /// Atomically terminate one application session via cascade Job teardown and
 /// verify its reserved budget returns to the owning instance's RootJob.
 let terminateApp (mgr: SystemNtManager) (sessionId: int) : bool =
@@ -1013,6 +1102,7 @@ let terminateApp (mgr: SystemNtManager) (sessionId: int) : bool =
     | Some (inst, slot, sess) ->
         let beforePages = instanceUsedPages inst
         sess.Active <- false
+        NtRootlessSurface.destroySessionWindows mgr.Rootless sessionId |> ignore
         revokeAllSessionDevices sess
         let t = NtCapBridge.terminateJob sess.Job NtCapBridge.statusProcessIsTerminating
         NtCapBridge.retireSession sess.CapSession NtCapBridge.statusProcessIsTerminating
@@ -1567,19 +1657,90 @@ let bootProbe () : bool =
                                 match shareEvent mgr sidA sidEph "CrossBus" synchronize with
                                 | Error _ -> true
                                 | Ok _ -> false
+                            // 5b. Rootless HWND isolation, owner-relative popups, dirty-rect present,
+                            //     per-HWND input/configure/close routing, and cascade cleanup
+                            let rootlessOk =
+                                match createRootlessToplevel mgr sidA 0x1001L NtRootlessSurface.TopLevel 100 200 800 600 with
+                                | NtCapBridge.CapErr _ -> false
+                                | NtCapBridge.CapOk wA ->
+                                    match createRootlessToplevel mgr sidB 0x1001L NtRootlessSurface.TopLevel 400 300 640 480 with
+                                    | NtCapBridge.CapErr _ -> false
+                                    | NtCapBridge.CapOk wB ->
+                                        match createRootlessToplevel mgr sidEph 0x1001L NtRootlessSurface.TopLevel 50 60 500 400 with
+                                        | NtCapBridge.CapErr _ -> false
+                                        | NtCapBridge.CapOk wE ->
+                                            let markOk =
+                                                wA.Marking.Label = "SYSTEM NT" && wA.Marking.BorderRgb = 0x2E7CF6u && wA.Marking.ForceBorder &&
+                                                wB.Marking.Label = "SYSTEM NT" &&
+                                                wE.Marking.Label = "EPHEMERAL NT" && wE.Marking.BorderRgb = 0xF59E0Bu && wE.Marking.ForceBorder
+                                            match createRootlessPopup mgr sidA 0x2001L wA.SurfaceId 24 36 200 120 with
+                                            | NtCapBridge.CapErr _ -> false
+                                            | NtCapBridge.CapOk pA ->
+                                                let popupPosOk = pA.ScreenX = 124 && pA.ScreenY = 236 && pA.OwnerSurfaceId = wA.SurfaceId
+                                                let crossWinDenied =
+                                                    (match createRootlessPopup mgr sidB 0x3001L wA.SurfaceId 10 10 100 100 with
+                                                     | NtCapBridge.CapErr e -> e = accessDenied | _ -> false) &&
+                                                    (match presentRootless mgr sidB wA.SurfaceId 0 0 100 100 with
+                                                     | NtCapBridge.CapErr e -> e = accessDenied | _ -> false) &&
+                                                    (match NtRootlessSurface.lookupByHwnd mgr.Rootless sidB 0x2001L with
+                                                     | NtCapBridge.CapErr e -> e = accessDenied | _ -> false) &&
+                                                    (match deliverRootlessInput mgr sidB wA.SurfaceId (NtRootlessSurface.Key (65, true, 0)) with
+                                                     | NtCapBridge.CapErr e -> e = accessDenied | _ -> false) &&
+                                                    (match pollRootlessInput mgr sidB wA.SurfaceId with
+                                                     | NtCapBridge.CapErr e -> e = accessDenied | _ -> false)
+                                                let presOk =
+                                                    match presentRootless mgr sidA wA.SurfaceId 10 20 120 80 with
+                                                    | NtCapBridge.CapOk wp -> wp.PresentCount = 1 && wp.LastDirtyW = 120 && wp.LastDirtyH = 80
+                                                    | NtCapBridge.CapErr _ -> false
+                                                let ioOk =
+                                                    let d1 = deliverRootlessInput mgr sidA wA.SurfaceId (NtRootlessSurface.PointerMove (12, 34))
+                                                    let p1 = pollRootlessInput mgr sidA wA.SurfaceId
+                                                    let cfg = NtRootlessSurface.configure mgr.Rootless sidA wA.SurfaceId 900 700
+                                                    let p2 = pollRootlessInput mgr sidA wA.SurfaceId
+                                                    let cls = NtRootlessSurface.requestClose mgr.Rootless sidA wA.SurfaceId
+                                                    let p3 = pollRootlessInput mgr sidA wA.SurfaceId
+                                                    (match d1 with NtCapBridge.CapOk () -> true | _ -> false) &&
+                                                    (match p1 with NtCapBridge.CapOk (Some (NtRootlessSurface.PointerMove (12, 34))) -> true | _ -> false) &&
+                                                    (match cfg with NtCapBridge.CapOk wc -> wc.Width = 900 && wc.Height = 700 | _ -> false) &&
+                                                    (match p2 with NtCapBridge.CapOk (Some (NtRootlessSurface.Configure (900, 700))) -> true | _ -> false) &&
+                                                    (match cls with NtCapBridge.CapOk wcl -> wcl.CloseRequested | _ -> false) &&
+                                                    (match p3 with NtCapBridge.CapOk (Some NtRootlessSurface.CloseRequested) -> true | _ -> false)
+                                                markOk && popupPosOk && crossWinDenied && presOk && ioOk &&
+                                                wA.SurfaceId <> wB.SurfaceId && wA.SurfaceId <> wE.SurfaceId &&
+                                                (listSessionWindows mgr sidA).Length = 2 &&
+                                                (listSessionWindows mgr sidB).Length = 1 &&
+                                                (listSessionWindows mgr sidEph).Length = 1
                             // Reset System NT while Ephemeral NT stays alive
                             let genBefore = mgr.SystemGeneration
                             let resetOk = resetSystem mgr
                             let stAfterReset = statusSnapshot mgr
                             let ephStillAlive = (tryGetCapSession mgr sidEph).IsSome
                             let sysCleared = (tryGetCapSession mgr sidA).IsNone && (tryGetCapSession mgr sidB).IsNone
+                            let sysWinsCleared =
+                                (listSessionWindows mgr sidA).Length = 0 &&
+                                (listSessionWindows mgr sidB).Length = 0 &&
+                                (listSessionWindows mgr sidEph).Length = 1
                             let ephKilled = killEphemeral mgr ephId
+                            let allWinsCleared = NtRootlessSurface.countAllWindows mgr.Rootless = 0
+                            let termCascadeOk =
+                                match launchApp mgr 0 { Name = "termWin"; Subsystem = Win32GuiSubsystem; PageBudget = 8; ThreadBudget = 2 } noGrants with
+                                | Error _ -> false
+                                | Ok sidT ->
+                                    match createRootlessToplevel mgr sidT 0x4001L NtRootlessSurface.TopLevel 10 10 300 200 with
+                                    | NtCapBridge.CapErr _ -> false
+                                    | NtCapBridge.CapOk wT ->
+                                        match createRootlessPopup mgr sidT 0x4002L wT.SurfaceId 5 5 100 80 with
+                                        | NtCapBridge.CapErr _ -> false
+                                        | NtCapBridge.CapOk _ ->
+                                            terminateApp mgr sidT &&
+                                            NtRootlessSurface.countAllWindows mgr.Rootless = 0
                             let stFinal = statusSnapshot mgr
-                            crossDenied && resetOk &&
+                            rootlessOk && crossDenied && resetOk &&
                             stAfterReset.SystemGeneration = genBefore + 1 &&
                             stAfterReset.SystemSessions = 0 &&
                             stAfterReset.EphemeralCount = 1 &&
-                            ephStillAlive && sysCleared && ephKilled &&
+                            ephStillAlive && sysCleared && sysWinsCleared && ephKilled &&
+                            allWinsCleared && termCascadeOk &&
                             stFinal.EphemeralCount = 0 && stFinal.TotalPagesUsed = 0
 
                 nsIso && shareOk && ungrantedB && netOk && logOk && svcOk && pboxOk && ephOk
@@ -1617,7 +1778,12 @@ let bootProbe () : bool =
             let cap = capRpcService mgr (fun () -> noGrants)
             let desc = CapRpc.invoke cap 0 (CapRpc.Word -1L)
             let stNative = CapRpc.invoke cap 2 CapRpc.Empty
-            (match desc, stNative with CapRpc.Text "SystemNt/1", CapRpc.Record _ -> true | _ -> false)
+            let rCap = NtRootlessSurface.capRpcService mgr.Rootless
+            let rDesc = CapRpc.invoke rCap 0 (CapRpc.Word -1L)
+            let descOk = match desc with CapRpc.Text "SystemNt/1" -> true | _ -> false
+            let stOk = match stNative with CapRpc.Record _ -> true | _ -> false
+            let rDescOk = match rDesc with CapRpc.Text "NtRootless/1" -> true | _ -> false
+            descOk && stOk && rDescOk
 #endif
         (match nameRes with CapRpc.RText "SystemNt/1" -> true | _ -> false) &&
         (match listRes with CapRpc.RList items -> items.Length = 1 | _ -> false) &&
