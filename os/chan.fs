@@ -407,13 +407,23 @@ type SidecarCap =
     | NoCap
     | TokenCap of int * int64
     | ChanHandleCap of int64
+    | ShmCap of Shm.ShmCap
 #else
 type SidecarCap =
     | NoCap
     | RpcValueCap of CapRpc.Value
     | FrozenBufCap of FrozenBuf
     | ChanHandleCap of int64
+    | ShmCap of Shm.ShmCap
 #endif
+
+let private releaseSidecarCap (cap: SidecarCap) : unit =
+    match cap with
+    | ShmCap sc -> Shm.release sc
+#if !HOST_TEST
+    | FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
+#endif
+    | _ -> ()
 
 type CapQueue = {
     Slots: SidecarCap[]
@@ -506,14 +516,7 @@ let capQueueDrain (q: CapQueue) : unit =
     while more do
         match capQueueTryPop q with
         | None -> more <- false
-        | Some item ->
-#if !HOST_TEST
-            match item with
-            | FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
-            | _ -> ()
-#else
-            ignore item
-#endif
+        | Some item -> releaseSidecarCap item
 
 // ============================================================================
 // 4. Unified Bidirectional Channel (0<->0, 0<->3, 3<->0, 3<->3)
@@ -632,6 +635,12 @@ let closeEnd (ch: ChanEnd) : unit =
     if not ch.Closed then
         ch.Closed <- true
         if ch.IsB then ch.Core.ClosedB <- true else ch.Core.ClosedA <- true
+        let mutable i = 0
+        while i < ch.ReadyFrames.Count do
+            let (_, _, cap) = ch.ReadyFrames.[i]
+            releaseSidecarCap cap
+            i <- i + 1
+        ch.ReadyFrames.Clear()
         waitCellSignal (peerRxSig ch) |> ignore
         waitCellSignal (peerSpaceSig ch) |> ignore
         if ch.Core.ClosedA && ch.Core.ClosedB then
@@ -843,13 +852,7 @@ let tryRecvFramed (ch: ChanEnd) : Result<(uint32 * byte[]) option, string> =
     | Error e -> Error e
     | Ok None -> Ok None
     | Ok (Some (tag, data, cap)) ->
-#if !HOST_TEST
-        match cap with
-        | FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
-        | _ -> ()
-#else
-        ignore cap
-#endif
+        releaseSidecarCap cap
         Ok (Some (tag, data))
 
 /// Peek the next ready frame without dequeuing it (useful for short-buffer retry).
