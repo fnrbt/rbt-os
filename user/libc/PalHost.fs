@@ -117,6 +117,20 @@ let private sysChanSend = 0x1032L
 let private sysChanRecv = 0x1033L
 [<Literal>]
 let private sysChanPoll = 0x1034L
+[<Literal>]
+let private sysShmCreate = 0x1035L
+[<Literal>]
+let private sysShmMap = 0x1036L
+[<Literal>]
+let private sysShmUnmap = 0x1037L
+[<Literal>]
+let private sysShmClose = 0x1038L
+[<Literal>]
+let private sysChanSendCap = 0x1039L
+[<Literal>]
+let private sysChanRecvCap = 0x103AL
+[<Literal>]
+let private shmSendFlagMove = 1L
 let mutable private nextChanOwnerId = 1L
 [<Literal>]
 let private chanCapDefault = 6L
@@ -376,6 +390,14 @@ let private mapUserProcessErr (e: UserProcessError) : int64 =
     | InvalidSegment | InvalidAddress -> errInval
     | NotFound -> errNoEnt
     | NotDirectChild | CycleDetected | AlreadyExists | BackendError -> errPerm
+
+let private mapShmErr (e: Shm.ShmError) : int64 =
+    match e with
+    | Shm.Revoked -> errRevoked
+    | Shm.Denied | Shm.ReadOnly | Shm.Sealed -> errAcces
+    | Shm.OutOfBounds | Shm.InvalidArg -> errInval
+    | Shm.NotFound -> errNoEnt
+    | Shm.BudgetExceeded | Shm.BackendError -> errNoMem
 
 let private mapVfsErr (e: VfsScope.ScopeError) : int64 =
     match e with
@@ -1204,7 +1226,9 @@ let private runWithPkgCore
                 let soArenaBase = userWindowBase + 0x15000000L
                 let surfVa = userWindowBase + 0x1F000000L
                 let memfdArenaBase = if runtimeMode then mmapArenaBase + 0x020000000000L else 0L
-                let memfdArenaEnd = if runtimeMode then mmapArenaBase + 0x03F000000000L else 0L
+                let memfdArenaEnd = if runtimeMode then mmapArenaBase + 0x028000000000L else 0L
+                let shmArenaBase = if runtimeMode then mmapArenaBase + 0x028000000000L else userWindowBase + 0x20000000L
+                let shmArenaEnd = if runtimeMode then mmapArenaBase + 0x03F000000000L else userWindowBase + 0x30000000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -1532,6 +1556,7 @@ let private runWithPkgCore
                                         let rngFallback : RngFallback = { Seed = 0UL; Warned = false }
                                         let memfdHandles : SharedRegion option[] = Array.create maxMemfdHandles None
                                         let mutable memfdNextVa = memfdArenaBase
+                                        let mutable shmNextVa = shmArenaBase
                                         let netStateOpt : PalNetState option =
                                             match netEpOpt with
                                             | Some ep -> Some (palNetCreate ep)
@@ -1823,7 +1848,8 @@ let private runWithPkgCore
                                                 let arenaEnd = mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64
                                                 let inArena = va >= mmapArenaBase && va <= arenaEnd - span
                                                 let hitsMemfd = memfdArenaBase > 0L && va < memfdArenaEnd && va + span > memfdArenaBase
-                                                inArena && not hitsMemfd
+                                                let hitsShm = shmArenaBase > 0L && va < shmArenaEnd && va + span > shmArenaBase
+                                                inArena && not hitsMemfd && not hitsShm
 
                                         let allocDualChecked (hintVa: int64) (pageCount: int) : Result<struct (int * int64), int64> =
                                             let maxAllowed = if runtimeMode then max (max dualPages soSlotRxPages) maxR2rAllocPages else dualPages
@@ -2360,14 +2386,18 @@ let private runWithPkgCore
                                                                 isSoRxAreaVa rdi pageCount && (lookupPage rdi).Kind = 0
                                                             let isMemfdArenaRange =
                                                                 runtimeMode && memfdArenaBase > 0L && rdi >= memfdArenaBase && rangeEnd <= memfdArenaEnd
+                                                            let isShmArenaRange =
+                                                                shmArenaBase > 0L && rdi < shmArenaEnd && rangeEnd > shmArenaBase
                                                             let isLazyArenaRange =
-                                                                runtimeMode && mmapArenaBase > 0L && rdi >= mmapArenaBase && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64 && not isMemfdArenaRange
+                                                                runtimeMode && mmapArenaBase > 0L && rdi >= mmapArenaBase && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64 && not isMemfdArenaRange && not isShmArenaRange
                                                             let mutable valErr = 0L
                                                             let mutable oldProt = protNoAccess
                                                             let isSealedDirectDual =
                                                                 let sd = findSoDualSlotByVa rdi
                                                                 sd >= 0 && dualStates.[sd] = dualStateSealed && rangeEnd <= dualDirectVas.[sd] + int64 dualPageCounts.[sd] * pageBytes64
-                                                            if isLazyArenaRange || isMemfdArenaRange || isSoRoLazy then
+                                                            if isShmArenaRange then
+                                                                valErr <- errAcces
+                                                            elif isLazyArenaRange || isMemfdArenaRange || isSoRoLazy then
                                                                 match queryPagePerm sb rdi with
                                                                 | None -> valErr <- errInval
                                                                 | Some p0 -> oldProt <- permToProt p0
@@ -2727,6 +2757,149 @@ let private runWithPkgCore
                                                                 threadFutexDeadlines.[idx] <- int64 (nowUs ()) + tmoUs
                                                                 th.State <- ThreadState.BlockedOnFutex chanWaitSentinelVa
                                                             0L
+                                                elif rax = sysShmCreate then
+                                                    // RBT_SYS_SHM_CREATE (0x1035): rdi=pages, rsi=rightsMask (0 -> Read|Write|Seal) -> shmHandle
+                                                    if rdi <= 0L || rdi > int64 maxMemfdPages then errInval
+                                                    elif (rsi &&& ~~~(int64 Shm.RightMaskAll)) <> 0L then errInval
+                                                    else
+                                                        let rightsRes =
+                                                            if rsi = 0L then Shm.Ok Shm.fullRights
+                                                            else Shm.rightsOfMask (int rsi)
+                                                        match rightsRes with
+                                                        | Shm.Err e -> mapShmErr e
+                                                        | Shm.Ok rights ->
+                                                            match Shm.create root (int rdi) rights with
+                                                            | Shm.Err e -> mapShmErr e
+                                                            | Shm.Ok cap -> Shm.registerHandle chanOwnerId cap
+                                                elif rax = sysShmMap then
+                                                    // RBT_SYS_SHM_MAP (0x1036): rdi=shmHandle, rsi=offsetPages, rdx=mapPages, r10=perm [, r8=hintVa] -> userVa
+                                                    if rsi < 0L || rdx <= 0L || rdx > int64 maxMemfdPages then errInval
+                                                    else
+                                                        match Shm.lookupHandle chanOwnerId rdi, protToPerm r10 with
+                                                        | None, _ -> errNoEnt
+                                                        | _, None -> errAcces
+                                                        | Some cap, Some perm ->
+                                                            let targetVa =
+                                                                if r8 <> 0L then r8
+                                                                else
+                                                                    let needed = rdx * pageBytes64
+                                                                    if shmNextVa + needed <= shmArenaEnd then
+                                                                        let v = shmNextVa
+                                                                        shmNextVa <- shmNextVa + needed
+                                                                        v
+                                                                    else 0L
+                                                            if targetVa = 0L || (targetVa &&& 4095L) <> 0L then errNoMem
+                                                            else
+                                                                match Shm.mapInto cap sb targetVa (int rsi) (int rdx) perm with
+                                                                | Shm.Ok _ -> targetVa
+                                                                | Shm.Err e -> mapShmErr e
+                                                elif rax = sysShmUnmap then
+                                                    // RBT_SYS_SHM_UNMAP (0x1037): rdi=userVa -> 0L or error
+                                                    if rdi = 0L || (rdi &&& 4095L) <> 0L then errInval
+                                                    else
+                                                        match unmapSharedRegion sb rdi with
+                                                        | Ok () -> 0L
+                                                        | Error e -> mapUserProcessErr e
+                                                elif rax = sysShmClose then
+                                                    // RBT_SYS_SHM_CLOSE (0x1038): rdi=shmHandle -> 0L or errNoEnt
+                                                    if Shm.closeHandle chanOwnerId rdi then 0L
+                                                    else errNoEnt
+                                                elif rax = sysChanSendCap then
+                                                    // RBT_SYS_CHAN_SEND_CAP (0x1039): rdi=chan, rsi=tag, rdx=ptr, r10=len, r8=shmHandle(0=none), r9=flags(1=move) -> bytesSent
+                                                    match lookupGuestChan rdi with
+                                                    | None -> errNoEnt
+                                                    | Some ch ->
+                                                        if r10 < 0L || r10 > int64 OsChan.DefaultMaxMessageBytes then errInval
+                                                        elif r10 > 0L && rdx = 0L then errInval
+                                                        elif (r9 &&& ~~~shmSendFlagMove) <> 0L then errInval
+                                                        else
+                                                            let len = int r10
+                                                            let buf = if len > 0 then Array.zeroCreate<byte> len else [||]
+                                                            let readRes =
+                                                                if len > 0 then readGuest sb rdx buf 0 len
+                                                                else Ok ()
+                                                            match readRes with
+                                                            | Error e -> mapUserProcessErr e
+                                                            | Ok () ->
+                                                                let tag = uint32 (rsi &&& 0xFFFFFFFFL)
+                                                                if r8 = 0L then
+                                                                    match OsChan.sendFramed ch tag buf with
+                                                                    | Ok n -> int64 n
+                                                                    | Error _ -> errPerm
+                                                                else
+                                                                    match Shm.lookupHandle chanOwnerId r8 with
+                                                                    | None -> errNoEnt
+                                                                    | Some cap ->
+                                                                        match Shm.clone cap with
+                                                                        | Shm.Err e -> mapShmErr e
+                                                                        | Shm.Ok dup ->
+                                                                            match OsChan.sendFramedWithCap ch tag buf (OsChan.ShmCap dup) with
+                                                                            | Ok n ->
+                                                                                if (r9 &&& shmSendFlagMove) <> 0L then
+                                                                                    Shm.closeHandle chanOwnerId r8 |> ignore
+                                                                                int64 n
+                                                                            | Error _ ->
+                                                                                Shm.release dup
+                                                                                errPerm
+                                                elif rax = sysChanRecvCap then
+                                                    // RBT_SYS_CHAN_RECV_CAP (0x103A): rdi=chan, rsi=outTagPtr, rdx=bufPtr, r10=bufCap, r8=outShmHandlePtr -> bytesRead
+                                                    match lookupGuestChan rdi with
+                                                    | None -> errNoEnt
+                                                    | Some ch ->
+                                                        if r10 < 0L then errInval
+                                                        elif r10 > 0L && rdx = 0L then errInval
+                                                        else
+                                                            match OsChan.tryPeekFramedLen ch with
+                                                            | Error _ -> errPerm
+                                                            | Ok None -> errAgain
+                                                            | Ok (Some (_, msgLen)) ->
+                                                                if int64 msgLen > r10 then errNoMem
+                                                                else
+                                                                    match OsChan.tryRecvFramedWithCap ch with
+                                                                    | Error _ -> errPerm
+                                                                    | Ok None -> errAgain
+                                                                    | Ok (Some (tag, payload, cap)) ->
+                                                                        let mutable rc = 0L
+                                                                        if rsi <> 0L then
+                                                                            let tb = Array.zeroCreate<byte> 4
+                                                                            putU32LE tb 0 (int64 tag)
+                                                                            match writeGuest sb rsi tb 0 4 with
+                                                                            | Error e -> rc <- mapUserProcessErr e
+                                                                            | Ok () -> ()
+                                                                        if rc = 0L && payload.Length > 0 then
+                                                                            match writeGuest sb rdx payload 0 payload.Length with
+                                                                            | Error e -> rc <- mapUserProcessErr e
+                                                                            | Ok () -> ()
+                                                                        if rc = 0L then
+                                                                            match cap with
+                                                                            | OsChan.ShmCap sc ->
+                                                                                if r8 <> 0L then
+                                                                                    let nh = Shm.registerHandle chanOwnerId sc
+                                                                                    let hb = Array.zeroCreate<byte> 8
+                                                                                    putI64LE hb 0 nh
+                                                                                    match writeGuest sb r8 hb 0 8 with
+                                                                                    | Error e ->
+                                                                                        Shm.closeHandle chanOwnerId nh |> ignore
+                                                                                        rc <- mapUserProcessErr e
+                                                                                    | Ok () -> ()
+                                                                                else
+                                                                                    Shm.release sc
+                                                                            | otherCap ->
+                                                                                match otherCap with
+                                                                                | OsChan.FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
+                                                                                | _ -> ()
+                                                                                if r8 <> 0L then
+                                                                                    let hb = Array.zeroCreate<byte> 8
+                                                                                    putI64LE hb 0 0L
+                                                                                    match writeGuest sb r8 hb 0 8 with
+                                                                                    | Error e -> rc <- mapUserProcessErr e
+                                                                                    | Ok () -> ()
+                                                                        else
+                                                                            match cap with
+                                                                            | OsChan.ShmCap sc -> Shm.release sc
+                                                                            | OsChan.FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
+                                                                            | _ -> ()
+                                                                        if rc = 0L then int64 payload.Length else rc
                                                 elif rax = sysNetTcpListen then
                                                     match netStateOpt with
                                                     | None -> errNoEnt
@@ -3784,6 +3957,7 @@ let private runWithPkgCore
                                                         killedInfo <- true
 
                                         let cleanupAll () =
+                                            Shm.closeAllForOwner chanOwnerId
                                             let mutable mi = 0
                                             while mi < maxMemfdHandles do
                                                 match memfdHandles.[mi] with
