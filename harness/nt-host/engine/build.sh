@@ -149,6 +149,11 @@ SED
     bash "$here/dialogs.sh" "$cache/src"
     stage filedlg.c.new filedlg.c
     stage filedlg31.c.new filedlg31.c
+    bash "$here/rootless.sh" "$cache/src"
+    stage vis.c.new vis.c
+    stage windc.c.new windc.c
+    stage winpos.c.new winpos.c
+    stage window.c.new window.c
     # Attaching changes only the root, not the calling thread's GS.
     sed '13a\extern VOID NTAPI RbtSwapProcessRoot(PKPROCESS, PKPROCESS);
          56i\    extern SIZE_T NTAPI RbtKernelStackSize(BOOLEAN);\n    StackLimit = (PUCHAR)StackBase - RbtKernelStackSize(TRUE);
@@ -169,7 +174,8 @@ SED
     done
     for unit in boot.c pool.c loader.c registry.c hive.c hive.h processor.h platform.cmake projection.c projection.h proof.c \
                 graphics.c client.c io.c stacks.c roots.c workers.c child.c nls.c parameters.c interrupts.c \
-                video.c video_settings.c video_probe.c volume.c volume.h documents.c documents.h disk.c disk.h input.c input.h logon.c; do
+                video.c video_settings.c video_probe.c volume.c volume.h documents.c documents.h disk.c disk.h input.c input.h logon.c \
+                rootless.c rootless.h; do
         stage "$here/$unit" "$unit"
     done
     cmake -G Ninja -S "$cache/src" -B out -DCMAKE_TOOLCHAIN_FILE="$cache/src/toolchain-gcc.cmake" \

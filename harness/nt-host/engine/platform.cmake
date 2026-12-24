@@ -71,9 +71,11 @@ function(rbt_units)
 
     target_sources(ntoskrnl PRIVATE "${port}/input.c" "${port}/disk.c" "${port}/hive.c" "${port}/documents.c" "${port}/rbtcap.c")
     get_target_property(sources win32k SOURCES)
-    list(FILTER sources EXCLUDE REGEX "(^|/)user/ntuser/(desktop|msgqueue)[.]c$")
+    list(FILTER sources EXCLUDE REGEX "(^|/)user/ntuser/(desktop|msgqueue|vis|windc|winpos|window)[.]c$")
     set_property(TARGET win32k PROPERTY SOURCES "${sources}")
-    target_sources(win32k PRIVATE "${port}/desktop.c" "${port}/msgqueue.c")
+    target_sources(win32k PRIVATE "${port}/desktop.c" "${port}/msgqueue.c"
+                                    "${port}/vis.c" "${port}/windc.c" "${port}/winpos.c" "${port}/window.c"
+                                    "${port}/rootless.c")
     target_sources(win32k PRIVATE "${port}/video_probe.c")
     target_sources(ntoskrnl PRIVATE "${port}/video.c" "${port}/video_settings.c" "${port}/volume.c")
     target_sources(ntoskrnl PRIVATE "${port}/boot.c" "${port}/pool.c" "${port}/loader.c" "${port}/registry.c"
