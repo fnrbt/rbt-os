@@ -30,10 +30,10 @@ let DigestAlgorithmSha256 = "sha256"
 let DefaultChunkBytes = 4096
 
 [<Literal>]
-let MaxRpcReadBytes = 3900
+let MaxRpcReadBytes = 65536
 
 [<Literal>]
-let SafeRpcChunkBytes = 3584
+let SafeRpcChunkBytes = 32768
 
 type BlobError =
     | OutOfRange
@@ -773,7 +773,7 @@ let readIntoKPtr (blob: Blob) (offset: int64) (dst: KPtr) (len: int<bytes>) : Bl
 ///   2 "size"   (Empty -> Word): byte length
 ///   3 "stat"   (Empty -> Text): "size|digestHex|contentType|1" (never hashes payload)
 ///   4 "digest" (Empty -> Text): "sha256:<64-hex>" (streams in 4 KiB chunks)
-///   5 "read"   (Text  -> Bytes): arg "offset:len" (len <= MaxRpcReadBytes=3900)
+///   5 "read"   (Text  -> Bytes): arg "offset:len" (len <= MaxRpcReadBytes=65536)
 ///   6 "slice"  (Text  -> Object): arg "offset:len" -> child "Blob/1" capability
 let rec capRpcService (blob: Blob) : CapRpc.Value =
     CapRpc.service "Blob/1" [|

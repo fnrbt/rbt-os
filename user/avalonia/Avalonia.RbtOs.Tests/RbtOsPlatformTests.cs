@@ -299,7 +299,7 @@ public sealed class RbtOsPlatformTests
         Assert.NotNull(s_fontProvider);
         Assert.Equal(4, s_fontProvider!.OpenCount);
         Assert.Equal(4, s_fontProvider.DisposeCount);
-        Assert.True(s_fontProvider.ReadCalls > 100, $"Expected chunked Blob/1 reads, got {s_fontProvider.ReadCalls}.");
+        Assert.True(s_fontProvider.ReadCalls > 10, $"Expected chunked Blob/1 reads, got {s_fontProvider.ReadCalls}.");
         Assert.InRange(s_fontProvider.MaxChunkRequested, 1, RbtOsBlobReader.DefaultChunkBytes);
     }
 

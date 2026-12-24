@@ -1005,8 +1005,8 @@ let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
                     | None -> Error badType
                 else
                     match decodeRVal1 argSlice with
-                    | Error _ -> Error badType
-                    | Ok rv ->
+                    | Result.Error _ -> Error badType
+                    | Result.Ok rv ->
                         let argVal = rvalToValue rv (fun h ->
                             let s = findSlot h
                             if s >= 0 then exports.[s] else Error unknown)
@@ -1026,11 +1026,11 @@ let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
                     valueToRVal result exportCap
             let encoded =
                 match encodeRVal1 rv with
-                | Ok bytes -> bytes
-                | Error _ ->
+                | Result.Ok bytes -> bytes
+                | Result.Error _ ->
                     match encodeRVal1 (RError exhausted) with
-                    | Ok b -> b
-                    | Error _ -> [||]
+                    | Result.Ok b -> b
+                    | Result.Error _ -> [||]
             let replyFrame = packChanReply reqId outFlags encoded
             running <- transport.SendFrame chanMsgReply replyFrame
             releaseValueBuffers result
@@ -1056,12 +1056,12 @@ let remoteChan (transport: ChanTransport) : Value =
                     | Capability _ | Remote _ | Image _ | TrustedCode _ | Handoff _ ->
                         if transport.SendCap 0 arg then
                             flags <- uint32 chanFlagHasCap
-                            match encodeRVal1 REmpty with Ok b -> b | Error _ -> [||]
+                            match encodeRVal1 REmpty with Result.Ok b -> b | Result.Error _ -> [||]
                         else
                             [||]
                     | _ ->
                         let rv = valueToRVal arg (fun _ -> -1L)
-                        match encodeRVal1 rv with Ok b -> b | Error _ -> [||]
+                        match encodeRVal1 rv with Result.Ok b -> b | Result.Error _ -> [||]
                 if argBytes.Length = 0 && flags = 0u then Error badType
                 else
                     let frame = packChanCall reqId target methodId flags argBytes
@@ -1079,8 +1079,8 @@ let remoteChan (transport: ChanTransport) : Value =
                                 let body = Array.zeroCreate<byte> (reply.Length - 8)
                                 if body.Length > 0 then Array.blit reply 8 body 0 body.Length
                                 match decodeRVal1 body with
-                                | Error _ -> Error badType
-                                | Ok rv -> rvalToValue rv makeProxy
+                                | Result.Error _ -> Error badType
+                                | Result.Ok rv -> rvalToValue rv makeProxy
                         | Some _ -> Error closed)
     makeProxy 0L
 #endif

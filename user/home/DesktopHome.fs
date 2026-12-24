@@ -687,6 +687,25 @@ let private providerRun (st: ProviderState) =
                                         if resolvedNames.[i] = name then found <- resolvedHandles.[i]
                                         i <- i + 1
                                     found
+                                let isCachedHandle (h: int) : bool =
+                                    let mutable found = false
+                                    let mutable i = 0
+                                    while not found && i < resolvedHandles.Count do
+                                        if resolvedHandles.[i] = h then found <- true
+                                        i <- i + 1
+                                    found
+                                let rpcFree = ResizeArray<int>()
+                                let allocRpcSlot (v: CapRpc.Value) : int =
+                                    if rpcFree.Count > 0 then
+                                        let last = rpcFree.Count - 1
+                                        let slot = rpcFree.[last]
+                                        rpcFree.RemoveAt last
+                                        rpcTable.[slot] <- v
+                                        slot
+                                    else
+                                        let slot = rpcTable.Count
+                                        rpcTable.Add v
+                                        slot
                                 let handleCapRpcReq (payload: byte[]) =
                                     if payload.Length >= 24 then
                                         let reqId = rdU32LE payload 0
@@ -697,6 +716,15 @@ let private providerRun (st: ProviderState) =
                                         let reply =
                                             if handle < 0 || handle >= rpcTable.Count then
                                                 packRpcReply reqId 6u (int64 CapRpc.unknown) [||]
+                                            elif methodId = 1 then
+                                                // Explicit drop: free non-root, non-cached slots (e.g. Blob/1 / slice) for reuse.
+                                                if handle > 0 && not (isCachedHandle handle) then
+                                                    match rpcTable.[handle] with
+                                                    | CapRpc.Empty -> ()
+                                                    | _ ->
+                                                        rpcTable.[handle] <- CapRpc.Empty
+                                                        rpcFree.Add handle
+                                                packRpcReply reqId 0u 0L [||]
                                             else
                                                 let extraLen = payload.Length - 24
                                                 let argOpt =
@@ -773,16 +801,13 @@ let private providerRun (st: ProviderState) =
                                                         | CapRpc.Bool b -> packRpcReply reqId (uint32 CapRpc.boolKind) (if b then 1L else 0L) [||]
                                                         | CapRpc.Tuple _ | CapRpc.List _ | CapRpc.Record _ as rich ->
                                                             let exportObj (v: CapRpc.Value) : int64 =
-                                                                let newH = rpcTable.Count
-                                                                rpcTable.Add v
-                                                                int64 newH
+                                                                int64 (allocRpcSlot v)
                                                             let rv = CapRpc.valueToRVal rich exportObj
                                                             match CapRpc.encodeRVal1 rv with
                                                             | Ok encoded -> packRpcReply reqId (uint32 (CapRpc.kind rich)) 0L encoded
                                                             | Error _ -> packRpcReply reqId 6u (int64 CapRpc.exhausted) [||]
                                                         | CapRpc.Capability _ | CapRpc.Remote _ as objVal ->
-                                                            let newH = rpcTable.Count
-                                                            rpcTable.Add objVal
+                                                            let newH = allocRpcSlot objVal
                                                             if handle = 0 && methodId = 3 then
                                                                 match arg with
                                                                 | CapRpc.Text n ->

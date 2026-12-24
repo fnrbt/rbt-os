@@ -18,6 +18,7 @@ EXTRA_SYMS = [
     "rbt_surface_poll_input",
     "rbt_surface_shutdown",
     "rbt_caprpc_call",
+    "rbt_caprpc_read_resp",
     "rbt_pal_errno",
     "rbt_pal_vfs_open",
     "rbt_pal_vfs_read",

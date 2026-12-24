@@ -46,10 +46,10 @@ public interface IRbtOsFontProvider
 public static class RbtOsBlobReader
 {
     /// <summary>
-    /// Default chunk size matching <c>Blob.SafeRpcChunkBytes</c> (3584 bytes),
-    /// comfortably within <c>RBT_CAPRPC_MAX_BODY</c> (3900 bytes).
+    /// Default chunk size matching <c>Blob.SafeRpcChunkBytes</c> (32768 bytes)
+    /// over the chunked <c>RMP1</c> / <c>CHN1</c> CapRpc transport.
     /// </summary>
-    public const int DefaultChunkBytes = 3584;
+    public const int DefaultChunkBytes = 32768;
 
     /// <summary>
     /// Maximum font face size accepted when materializing a Skia stream (8 MiB).
@@ -254,7 +254,7 @@ public sealed class InMemoryRbtOsBlob : IRbtOsBlob
 public sealed class NativeRbtOsFontProvider : IRbtOsFontProvider
 {
     private const string ShimLib = "rbt_avalonia_shim";
-    private const int MaxBodyBytes = 3900;
+    private const int MaxBodyBytes = 65536;
     private const int MaxDescribeMembers = 32;
 
     // CapRpc kinds matching os/cap_rpc.fs and rbt_avalonia_shim.c.
@@ -292,6 +292,12 @@ public sealed class NativeRbtOsFontProvider : IRbtOsFontProvider
         byte* outBuf,
         uint outCap,
         out uint outLen);
+
+    [DllImport(ShimLib, EntryPoint = "rbt_caprpc_read_resp", ExactSpelling = true)]
+    private static extern unsafe int NativeCapRpcReadResp(
+        uint offset,
+        byte* outBuf,
+        uint outCap);
 
     private readonly uint _fontsHandle;
     private readonly int _defaultMethodId;
@@ -481,12 +487,26 @@ public sealed class NativeRbtOsFontProvider : IRbtOsFontProvider
         if (rc != 0)
             throw new InvalidOperationException($"rbt_caprpc_call failed (rc={rc}, handle={handle}, method={methodId}).");
 
-        var len = (int)Math.Min(outLen, (uint)outBuf.Length);
-        if (len == 0)
+        if (outLen == 0)
             return new RpcReply(resKind, resWord, Array.Empty<byte>());
 
-        var data = new byte[len];
-        Buffer.BlockCopy(outBuf, 0, data, 0, len);
+        var totalLen = (int)outLen;
+        var data = new byte[totalLen];
+        var copied = Math.Min(totalLen, outBuf.Length);
+        Buffer.BlockCopy(outBuf, 0, data, 0, copied);
+        if (copied < totalLen)
+        {
+            fixed (byte* pData = data)
+            {
+                while (copied < totalLen)
+                {
+                    var n = NativeCapRpcReadResp((uint)copied, pData + copied, (uint)(totalLen - copied));
+                    if (n <= 0)
+                        throw new InvalidOperationException($"rbt_caprpc_read_resp failed (rc={n}, offset={copied}, total={totalLen}).");
+                    copied += n;
+                }
+            }
+        }
         return new RpcReply(resKind, resWord, data);
     }
 
