@@ -325,7 +325,7 @@ let colorName (c: MarkingColor) : string =
 
 let modeBadge (m: CompartmentMode) : string =
     match m with
-    | CoKernel -> "CO-KERN"
+    | CoKernel -> "SYSTEM"
     | Persistent -> "PERSIST"
     | Ephemeral -> "EPHEM"
 
@@ -1280,7 +1280,7 @@ let private applyTarget (m: Model) (target: HitTarget) : Model * UiAction list =
         | None -> m, []
         | Some comp ->
             if comp.Mode = CoKernel then
-                { m with StatusText = "Co-kernel is protected"; StatusOk = false }, []
+                { m with StatusText = "System Linux is protected"; StatusOk = false }, []
             else
                 let idx = findCompartmentIndex m comp.Id
                 let nextRun = not comp.Running
@@ -1304,7 +1304,7 @@ let private applyTarget (m: Model) (target: HitTarget) : Model * UiAction list =
         | None -> m, []
         | Some comp ->
             if comp.Mode = CoKernel then
-                { m with StatusText = "Cannot delete co-kernel"; StatusOk = false }, []
+                { m with StatusText = "Cannot delete System Linux"; StatusOk = false }, []
             else
                 let idx = findCompartmentIndex m comp.Id
                 let comps = removeAt m.Compartments idx
@@ -1476,9 +1476,9 @@ let update (m: Model) (ev: UiEvent) : Model * UiAction list =
             if not hb.Enabled then
                 let guardMsg =
                     match hb.Target with
-                    | HitDelete -> "Cannot delete co-kernel"
+                    | HitDelete -> "Cannot delete System Linux"
                     | HitRollback -> "Rollback: persistent only"
-                    | HitStartStop -> "Co-kernel is protected"
+                    | HitStartStop -> "System Linux is protected"
                     | _ -> m.StatusText
                 { m with PressedTarget = None; StatusText = guardMsg; StatusOk = false }, []
             else

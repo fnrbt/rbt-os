@@ -4,8 +4,8 @@ using System.Text;
 namespace RbtOs.PowerShell;
 
 /// <summary>
-/// Native ring-3 <see cref="ICapRpcClient"/> multiplexed over the shared <c>MemPipe</c>
-/// (<c>RMP1</c>) channel via <c>rbt_caprpc_call</c> in <c>rbt_avalonia_shim</c>.
+/// Native ring-3 <see cref="ICapRpcClient"/> multiplexed over the unified <c>OsChan</c>
+/// (<c>CHN1</c>) channel via <c>rbt_caprpc_call</c> in <c>rbt_avalonia_shim</c>.
 /// Talks directly to <c>DesktopHome</c>'s live <c>Environment/1</c> capability tree
 /// (<c>apps</c>, <c>clock</c>, <c>fonts</c>, <c>linux</c>).
 /// </summary>

@@ -126,7 +126,7 @@ type Store =
 let CoKernelId = "cokernel"
 
 [<Literal>]
-let CoKernelName = "co-kernel"
+let CoKernelName = "system-linux"
 
 [<Literal>]
 let private MaxNameLen = 48
@@ -992,7 +992,7 @@ let private makeCoKernelSpec () : CompartmentSpec =
       Mode = CoKernel
       State = Running
       Marking =
-          { Label = "CO-KERNEL"
+          { Label = "SYSTEM LINUX"
             AccentRgb = DefaultCoKernelAccent
             ForceSsd = true }
       NetPolicy = Off

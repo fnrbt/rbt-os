@@ -290,8 +290,6 @@ user/nt/nt_vfs_bridge.fs
 user/nt/nt_services.fs
 os/usermode.fs
 os/user_process.fs
-../rbt-compiler/ipc/MemPipe.fs
-os/mem_pipe.fs
 os/chan.fs
 user/nt/nt_cap_bridge.fs
 os/user_process_probe.fs

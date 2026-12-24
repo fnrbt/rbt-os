@@ -82,8 +82,6 @@ let private sysSigreturn = 0x1020L
 [<Literal>]
 let private sysThreadSignal = 0x1021L
 [<Literal>]
-let private sysPipeMap = 0x1022L
-[<Literal>]
 let private sysSurfaceMap = 0x1023L
 [<Literal>]
 let private sysMemfdCreate = 0x1024L
@@ -121,7 +119,9 @@ let private sysChanRecv = 0x1033L
 let private sysChanPoll = 0x1034L
 let mutable private nextChanOwnerId = 1L
 [<Literal>]
-let private pipeCapDefault = 6L
+let private chanCapDefault = 6L
+[<Literal>]
+let private chanWaitSentinelVa = -1L
 [<Literal>]
 let private surfaceCapDefault = 7L
 [<Literal>]
@@ -522,16 +522,16 @@ let private failCode (msg: string) (code: int64) : unit =
     putd (int code)
     nl ()
 
-/// Reusable ring-3 ELF worker session backed by a zero-copy RMP1 shared-memory pipe.
-type MemPipeWorkerSession = {
-    Endpoint: Rbt.Ipc.MemPipe.MemPipeEndpoint
+/// Reusable ring-3 ELF worker session backed by unified OsChan (CHN1).
+type ChanWorkerSession = {
+    Channel: OsChan.ChanEnd
     PumpUntilPending: int -> Result<unit, string>
     Close: unit -> unit
 }
 
-/// Reusable ring-3 GUI worker session backed by a Bgra8888 Surface/1 framebuffer and RMP1 MemPipe.
+/// Reusable ring-3 GUI worker session backed by a Bgra8888 Surface/1 framebuffer and unified OsChan (CHN1).
 type SurfaceWorkerSession = {
-    Endpoint: Rbt.Ipc.MemPipe.MemPipeEndpoint
+    Channel: OsChan.ChanEnd
     Width: int
     Height: int
     Stride: int
@@ -937,7 +937,7 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
 
 type private WorkerResult =
     | VfsWorker of VfsWorkerSession
-    | PipeWorker of MemPipeWorkerSession
+    | ChanWorker of ChanWorkerSession
     | SurfaceWorker of SurfaceWorkerSession
 
 type private PalNetSock = {
@@ -1143,18 +1143,12 @@ let private runWithPkgCore
     (rpkBytesOpt: byte[] option)
     (runtimeMode: bool)
     (vfsChannel: (string * string) option)
-    (memPipeCfg: (int * int) option)
+    (chanRingBytes: int)
     (surfaceCfg: (int * int) option)
     (netEpOpt: NetEndpoint option)
     (wantBlk: bool)
     : Result<WorkerResult option, string> =
-            let isWorker = vfsChannel.IsSome || memPipeCfg.IsSome || surfaceCfg.IsSome
-            let memPipeTotalBytes, memPipePages =
-                match memPipeCfg with
-                | Some (cs, cc) ->
-                    let tb = Rbt.Ipc.MemPipe.computeRegionBytes cs cc
-                    if tb > 0 then tb, (tb + 4095) / 4096 else 0, 0
-                | None -> 0, 0
+            let isWorker = vfsChannel.IsSome || chanRingBytes > 0 || surfaceCfg.IsSome
             let surfW, surfH, surfStride, surfBytes, surfPages =
                 match surfaceCfg with
                 | Some (w, h) when w > 0 && w <= 4096 && h > 0 && h <= 4096 ->
@@ -1196,7 +1190,6 @@ let private runWithPkgCore
                 //   mainStackVa = +0x10000000 (512 KiB, ends +0x10080000)
                 //   dualVaBase  = +0x14400000 (8 MiB, ends +0x14C00000)
                 //   soArenaBase = +0x15000000 (8 * 16 MiB = 128 MiB, ends +0x1D000000)
-                //   pipeVa      = +0x1E000000 (MemPipe shared ring)
                 //   surfVa      = +0x1F000000 (Surface/1 Bgra8888 shared framebuffer)
                 //   mmapArena   = 4 TiB LazyRwNx (0 eager RAM; +2 TiB reserved for memfd aliases)
                 let mainStackVa =
@@ -1209,7 +1202,6 @@ let private runWithPkgCore
                 let dualVaBase =
                     if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
                 let soArenaBase = userWindowBase + 0x15000000L
-                let pipeVa = userWindowBase + 0x1E000000L
                 let surfVa = userWindowBase + 0x1F000000L
                 let memfdArenaBase = if runtimeMode then mmapArenaBase + 0x020000000000L else 0L
                 let memfdArenaEnd = if runtimeMode then mmapArenaBase + 0x03F000000000L else 0L
@@ -1223,7 +1215,6 @@ let private runWithPkgCore
                     if rangesOverlap s.UserVa s.Pages mainStackVa stackPages ||
                        rangesOverlap s.UserVa s.Pages heapPoolVa heapArenaPages ||
                        rangesOverlap s.UserVa s.Pages dualVaBase dualPages ||
-                       (memPipePages > 0 && rangesOverlap s.UserVa s.Pages pipeVa memPipePages) ||
                        (surfPages > 0 && rangesOverlap s.UserVa s.Pages surfVa surfPages) then
                         overlap <- true
                     if runtimeMode then
@@ -1283,9 +1274,9 @@ let private runWithPkgCore
                                 // Reserve generous physical cap for demand-paged LazyRwNx + sparse page-table overhead (0 eager RAM).
                                 let physCap = max 131072 (min 393216 (pageFreeCount () * 3 / 4))
                                 let ptAndStateOverhead = 4096
-                                elfPages + stackPages + dualPages + memPipePages + surfPages + soSlotRxPages * 3 + soRwTotalPages + physCap + ptAndStateOverhead
+                                elfPages + stackPages + dualPages + surfPages + soSlotRxPages * 3 + soRwTotalPages + physCap + ptAndStateOverhead
                             else
-                                elfPages + stackPages + heapPages + dualPages + memPipePages + surfPages
+                                elfPages + stackPages + heapPages + dualPages + surfPages
                         let root = createRootWithThreads budgetPages 1 (if runtimeMode then 64 else 8)
                         match bindGate root gate with
                         | Error e ->
@@ -1295,9 +1286,8 @@ let private runWithPkgCore
                         | Ok () ->
                             let extraHeapSegs = if runtimeMode then 0 else 1
                             let extraSoSegs = if runtimeMode then soSlotCount else 0
-                            let extraPipeSegs = if memPipePages > 0 then 1 else 0
                             let extraSurfSegs = if surfPages > 0 then 1 else 0
-                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 1 + extraHeapSegs + extraSoSegs + extraPipeSegs + extraSurfSegs)
+                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 1 + extraHeapSegs + extraSoSegs + extraSurfSegs)
                             let mutable ai = 0
                             while ai < elfSegs.Length do
                                 allSegs.[ai] <- elfSegs.[ai]
@@ -1326,15 +1316,8 @@ let private runWithPkgCore
                                         InitialBytes = None
                                     }
                                     soIdx <- soIdx + 1
-                            if memPipePages > 0 then
-                                allSegs.[elfSegs.Length + 1 + extraHeapSegs + extraSoSegs] <- {
-                                    UserVa = pipeVa
-                                    Pages = memPipePages
-                                    Kind = PrivateRwNx
-                                    InitialBytes = None
-                                }
                             if surfPages > 0 then
-                                allSegs.[elfSegs.Length + 1 + extraHeapSegs + extraSoSegs + extraPipeSegs] <- {
+                                allSegs.[elfSegs.Length + 1 + extraHeapSegs + extraSoSegs] <- {
                                     UserVa = surfVa
                                     Pages = surfPages
                                     Kind = PrivateRwNx
@@ -1474,11 +1457,23 @@ let private runWithPkgCore
                                             let oid = nextChanOwnerId
                                             nextChanOwnerId <- oid + 1L
                                             oid
+                                        let workerHostChanOpt, workerGuestChanOpt =
+                                            if chanRingBytes > 0 then
+                                                let (hEnd, gEnd) = OsChan.createPair OsChan.EndRing0 OsChan.EndRing3 chanRingBytes OsChan.DefaultCapQueueSlots
+                                                Some hEnd, Some gEnd
+                                            else None, None
+                                        let lookupGuestChan (h: int64) : OsChan.ChanEnd option =
+                                            if h = chanCapDefault then workerGuestChanOpt
+                                            else OsChan.lookupHandle chanOwnerId h
                                         let mutable workerRespReady = false
                                         let threads = ResizeArray<UserThread>()
                                         let threadFutexDeadlines = ResizeArray<int64>()
+                                        let chanWaitHandles = ResizeArray<int64>()
+                                        let chanWaitMasks = ResizeArray<int>()
                                         threads.Add mainThread
                                         threadFutexDeadlines.Add 0L
+                                        chanWaitHandles.Add 0L
+                                        chanWaitMasks.Add 0
                                         let findThreadIndex (th: UserThread) : int =
                                             let mutable found = -1
                                             let mutable i = 0
@@ -2460,6 +2455,8 @@ let private runWithPkgCore
                                                     | Ok childTh ->
                                                         threads.Add childTh
                                                         threadFutexDeadlines.Add 0L
+                                                        chanWaitHandles.Add 0L
+                                                        chanWaitMasks.Add 0
                                                         int64 childTh.Id
                                                 elif rax = sysExitThread then
                                                     if sb.InFaultUpcall then
@@ -2485,21 +2482,6 @@ let private runWithPkgCore
                                                             0L
                                                         | Ok false -> errAgain
                                                         | Error e -> mapUserProcessErr e
-                                                elif rax = sysPipeMap then
-                                                    if memPipePages <= 0 || rdi <> pipeCapDefault then
-                                                        errPerm
-                                                    elif rsi = 0L || rdx = 0L then
-                                                        errInval
-                                                    else
-                                                        let b = Array.zeroCreate<byte> 8
-                                                        putI64LE b 0 pipeVa
-                                                        match writeGuest sb rsi b 0 8 with
-                                                        | Error e -> mapUserProcessErr e
-                                                        | Ok () ->
-                                                            putI64LE b 0 (int64 memPipeTotalBytes)
-                                                            match writeGuest sb rdx b 0 8 with
-                                                            | Error e -> mapUserProcessErr e
-                                                            | Ok () -> 0L
                                                 elif rax = sysSurfaceMap then
                                                     if surfPages <= 0 || rdi <> surfaceCapDefault then
                                                         errPerm
@@ -2679,7 +2661,7 @@ let private runWithPkgCore
                                                                 mapUserProcessErr e
                                                             | Ok () -> 0L
                                                 elif rax = sysChanSend then
-                                                    match OsChan.lookupHandle chanOwnerId rdi with
+                                                    match lookupGuestChan rdi with
                                                     | None -> errNoEnt
                                                     | Some ch ->
                                                         if r10 < 0L || r10 > int64 OsChan.DefaultMaxMessageBytes then errInval
@@ -2697,7 +2679,7 @@ let private runWithPkgCore
                                                                 | Ok n -> int64 n
                                                                 | Error _ -> errPerm
                                                 elif rax = sysChanRecv then
-                                                    match OsChan.lookupHandle chanOwnerId rdi with
+                                                    match lookupGuestChan rdi with
                                                     | None -> errNoEnt
                                                     | Some ch ->
                                                         if r10 < 0L then errInval
@@ -2726,11 +2708,25 @@ let private runWithPkgCore
                                                                             | Ok () -> ()
                                                                         if rc = 0L then int64 payload.Length else rc
                                                 elif rax = sysChanPoll then
-                                                    match OsChan.lookupHandle chanOwnerId rdi with
+                                                    match lookupGuestChan rdi with
                                                     | None -> errNoEnt
                                                     | Some ch ->
                                                         let evMask = if rsi = 0L then 0xF else int (rsi &&& 0xFL)
-                                                        int64 (OsChan.poll ch &&& evMask)
+                                                        let ready = OsChan.poll ch &&& evMask
+                                                        if ready <> 0 || rdx <= 0L then
+                                                            int64 ready
+                                                        elif not th.InSignalFrame && (th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask) <> 0L then
+                                                            errIntr
+                                                        else
+                                                            let idx = findThreadIndex th
+                                                            if idx >= 0 then
+                                                                let u = uint64 rdx / 1000UL
+                                                                let tmoUs = if u = 0UL then 1L elif u > 3600000000UL then 3600000000L else int64 u
+                                                                chanWaitHandles.[idx] <- rdi
+                                                                chanWaitMasks.[idx] <- evMask
+                                                                threadFutexDeadlines.[idx] <- int64 (nowUs ()) + tmoUs
+                                                                th.State <- ThreadState.BlockedOnFutex chanWaitSentinelVa
+                                                            0L
                                                 elif rax = sysNetTcpListen then
                                                     match netStateOpt with
                                                     | None -> errNoEnt
@@ -3673,26 +3669,44 @@ let private runWithPkgCore
 
                                         let mutable nextIdx = 0
                                         let mutable steps = 0
-                                        let mutable pipeEpOpt : Rbt.Ipc.MemPipe.MemPipeEndpoint option = None
                                         let stepLoop (stopOnResp: bool) (stepLimit: int) : unit =
                                             let mutable batchSteps = 0
                                             let mutable idleSleep = false
-                                            let hasPipePending () =
-                                                match pipeEpOpt with
-                                                | Some ep -> Rbt.Ipc.MemPipe.hasPending ep
+                                            let hasChanPending () =
+                                                match workerHostChanOpt with
+                                                | Some ch -> (OsChan.poll ch &&& OsChan.PollReadable) <> 0
                                                 | None -> false
-                                            while (not stopOnResp || (not workerRespReady && not (hasPipePending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && not idleSleep && batchSteps < stepLimit && steps < maxSteps do
+                                            while (not stopOnResp || (not workerRespReady && not (hasChanPending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && not idleSleep && batchSteps < stepLimit && steps < maxSteps do
                                                 let nowT = int64 (nowUs ())
                                                 let mutable ti = 0
                                                 while ti < threads.Count do
                                                     match threads.[ti].State with
-                                                    | ThreadState.BlockedOnFutex _ ->
+                                                    | ThreadState.BlockedOnFutex va ->
                                                         let wth = threads.[ti]
                                                         if not wth.InSignalFrame && (wth.PendingSignals &&& ~~~wth.SignalMask &&& supportedSignalMask) <> 0L then
                                                             wth.State <- ThreadState.Ready
                                                             threadFutexDeadlines.[ti] <- 0L
                                                             if wth.HwState <> kptrNull then
                                                                 kWr64 wth.HwState 0<bytes> errIntr
+                                                        elif va = chanWaitSentinelVa then
+                                                            match lookupGuestChan chanWaitHandles.[ti] with
+                                                            | None ->
+                                                                wth.State <- ThreadState.Ready
+                                                                threadFutexDeadlines.[ti] <- 0L
+                                                                if wth.HwState <> kptrNull then
+                                                                    kWr64 wth.HwState 0<bytes> errNoEnt
+                                                            | Some ch ->
+                                                                let ready = OsChan.poll ch &&& chanWaitMasks.[ti]
+                                                                if ready <> 0 then
+                                                                    wth.State <- ThreadState.Ready
+                                                                    threadFutexDeadlines.[ti] <- 0L
+                                                                    if wth.HwState <> kptrNull then
+                                                                        kWr64 wth.HwState 0<bytes> (int64 ready)
+                                                                elif threadFutexDeadlines.[ti] > 0L && threadFutexDeadlines.[ti] <= nowT then
+                                                                    wth.State <- ThreadState.Ready
+                                                                    threadFutexDeadlines.[ti] <- 0L
+                                                                    if wth.HwState <> kptrNull then
+                                                                        kWr64 wth.HwState 0<bytes> 0L
                                                         elif threadFutexDeadlines.[ti] > 0L && threadFutexDeadlines.[ti] <= nowT then
                                                             wth.State <- ThreadState.Ready
                                                             threadFutexDeadlines.[ti] <- 0L
@@ -3715,7 +3729,7 @@ let private runWithPkgCore
                                                     let mutable di = 0
                                                     while di < count do
                                                         match threads.[di].State with
-                                                        | ThreadState.BlockedOnFutex va when threadFutexDeadlines.[di] > 0L && not (memPipePages > 0 && va >= pipeVa && va < pipeVa + int64 memPipeTotalBytes) ->
+                                                        | ThreadState.BlockedOnFutex _ when threadFutexDeadlines.[di] > 0L ->
                                                             let dl = threadFutexDeadlines.[di]
                                                             if minIdx < 0 || dl < minDl then
                                                                 minIdx <- di
@@ -3734,17 +3748,19 @@ let private runWithPkgCore
                                                             idleSleep <- true
                                                         else
                                                             let wth = threads.[minIdx]
+                                                            let isChanWait = match wth.State with ThreadState.BlockedOnFutex v -> v = chanWaitSentinelVa | _ -> false
                                                             wth.State <- ThreadState.Ready
                                                             threadFutexDeadlines.[minIdx] <- 0L
                                                             if wth.HwState <> kptrNull then
-                                                                kWr64 wth.HwState 0<bytes> errTimedOut
+                                                                kWr64 wth.HwState 0<bytes> (if isChanWait then 0L else errTimedOut)
                                                             picked <- minIdx
                                                     elif minIdx >= 0 then
                                                         let wth = threads.[minIdx]
+                                                        let isChanWait = match wth.State with ThreadState.BlockedOnFutex v -> v = chanWaitSentinelVa | _ -> false
                                                         wth.State <- ThreadState.Ready
                                                         threadFutexDeadlines.[minIdx] <- 0L
                                                         if wth.HwState <> kptrNull then
-                                                            kWr64 wth.HwState 0<bytes> errTimedOut
+                                                            kWr64 wth.HwState 0<bytes> (if isChanWait then 0L else errTimedOut)
                                                         picked <- minIdx
                                                 if picked < 0 then
                                                     if not idleSleep then
@@ -3798,240 +3814,109 @@ let private runWithPkgCore
                                                     | VfsScope.Err _ -> ()
                                                 i <- i + 1
 
-                                        match memPipeCfg, vfsChannel with
-                                        | Some (chunkSize, chunkCount), _ ->
-                                            match getRegionBackingPages sb pipeVa memPipePages with
-                                            | None ->
-                                                cleanupAll ()
-                                                Error "mempipe: failed to map backing pages"
-                                            | Some pipeBackingPages ->
-                                                let hostFutexWait (off: int) (_expected: int) (_timeoutMs: int) : int =
-                                                    let mutStop = ref false
-                                                    let mutable waited = 0
-                                                    let readWord () =
-                                                        let pg = pipeBackingPages.[off >>> 12]
-                                                        kRd32 pg ((off &&& 4095) * 1<bytes>)
-                                                    while not mutStop.Value && waited < 64 && readWord () = _expected && not guestExited && faultInfo.IsNone && not killedInfo do
+                                        match workerHostChanOpt, vfsChannel with
+                                        | Some hostCh, _ ->
+                                            let mutable closed = false
+                                            let pumpUntilPending (stepLimit: int) : Result<unit, string> =
+                                                if closed then Error "chan worker closed"
+                                                else
+                                                    let mutable totalPumped = 0
+                                                    let mutable donePump = false
+                                                    let hostReadable () = (OsChan.poll hostCh &&& OsChan.PollReadable) <> 0
+                                                    while not donePump && not (hostReadable ()) && not guestExited && faultInfo.IsNone && not killedInfo && totalPumped < stepLimit do
                                                         deadlocked <- false
-                                                        stepLoop true 65536
-                                                        waited <- waited + 1
-                                                        if readWord () <> _expected then mutStop.Value <- true
-                                                        elif deadlocked then mutStop.Value <- true
-                                                    if readWord () <> _expected then 0 else 2
-                                                let hostFutexWake (off: int) (maxWake: int) : int =
-                                                    match futexWake sb (pipeVa + int64 off) maxWake with
-                                                    | Ok n ->
-                                                        if n > 0 then
-                                                            clearReadyDeadlines ()
-                                                            deadlocked <- false
-                                                        n
-                                                    | Error _ -> 0
-                                                let backing = OsMemPipe.createBackingFromPages pipeBackingPages memPipeTotalBytes hostFutexWait hostFutexWake
-                                                match Rbt.Ipc.MemPipe.initRegion backing chunkSize chunkCount with
-                                                | Error e ->
+                                                        let slice = if stepLimit - totalPumped < 65536 then stepLimit - totalPumped else 65536
+                                                        stepLoop true slice
+                                                        totalPumped <- totalPumped + slice
+                                                        if deadlocked then donePump <- true
+                                                    if hostReadable () then Ok ()
+                                                    else
+                                                        match faultInfo with
+                                                        | Some (vec, err, cr2) ->
+                                                            Error ("worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
+                                                        | None when guestExited ->
+                                                            Error ("worker exited code=" + string exitCode)
+                                                        | None when killedInfo ->
+                                                            Error "worker killed"
+                                                        | None when deadlocked ->
+                                                            Error ("worker deadlocked threads=" + string threads.Count + " steps=" + string steps + " lastSys=" + string lastSyscall)
+                                                        | None ->
+                                                            Error "worker step limit reached"
+                                            let closeFn () =
+                                                if not closed then
+                                                    closed <- true
+                                                    OsChan.closeEnd hostCh
+                                                    match workerGuestChanOpt with
+                                                    | Some g -> OsChan.closeEnd g
+                                                    | None -> ()
+                                                    if not guestExited && faultInfo.IsNone then
+                                                        deadlocked <- false
+                                                        stepLoop false 4096
                                                     cleanupAll ()
-                                                    Error ("mempipe init: " + e)
-                                                | Ok () ->
-                                                    match Rbt.Ipc.MemPipe.attachPeerA backing with
-                                                    | Error e ->
-                                                        cleanupAll ()
-                                                        Error ("mempipe attach: " + e)
-                                                    | Ok ep ->
-                                                        pipeEpOpt <- Some ep
-                                                        let mutable closed = false
-                                                        let pumpUntilPending (stepLimit: int) : Result<unit, string> =
-                                                            if closed then Error "mempipe worker closed"
+                                            if surfPages > 0 then
+                                                match getRegionBackingPages sb surfVa surfPages with
+                                                | None ->
+                                                    cleanupAll ()
+                                                    Error "surface backing pages unavailable"
+                                                | Some surfBackingPages ->
+                                                    let copySurfaceRect (dst: KPtr) (rx: int) (ry: int) (rw: int) (rh: int) : bool =
+                                                        if kIsNull dst then false
+                                                        else
+                                                            let cx0 = if rx < 0 then 0 else min surfW rx
+                                                            let cy0 = if ry < 0 then 0 else min surfH ry
+                                                            let cw = if rw <= 0 then surfW else min (surfW - cx0) rw
+                                                            let ch = if rh <= 0 then surfH else min (surfH - cy0) rh
+                                                            if cw <= 0 || ch <= 0 then false
                                                             else
-                                                                let mutable totalPumped = 0
-                                                                let mutable donePump = false
-                                                                while not donePump && not (Rbt.Ipc.MemPipe.hasPending ep) && not guestExited && faultInfo.IsNone && not killedInfo && totalPumped < stepLimit do
-                                                                    deadlocked <- false
-                                                                    let slice = if stepLimit - totalPumped < 65536 then stepLimit - totalPumped else 65536
-                                                                    stepLoop true slice
-                                                                    totalPumped <- totalPumped + slice
-                                                                    if deadlocked then
-                                                                        // Check if any thread is blocked on a pipe futex (waiting for host).
-                                                                        let mutable waitingOnPipe = false
-                                                                        let mutable ti = 0
-                                                                        while ti < threads.Count do
-                                                                            match threads.[ti].State with
-                                                                            | ThreadState.BlockedOnFutex va when va >= pipeVa && va < pipeVa + int64 memPipeTotalBytes ->
-                                                                                waitingOnPipe <- true
-                                                                            | _ -> ()
-                                                                            ti <- ti + 1
-                                                                        if waitingOnPipe || Rbt.Ipc.MemPipe.hasPending ep then
-                                                                            donePump <- true
-                                                                        else
-                                                                            donePump <- true
-                                                                if Rbt.Ipc.MemPipe.hasPending ep then Ok ()
+                                                                let full = (cx0 = 0 && cy0 = 0 && cw = surfW && ch = surfH)
+                                                                if full then
+                                                                    let mutable off = 0
+                                                                    while off < surfBytes do
+                                                                        let pg = surfBackingPages.[off >>> 12]
+                                                                        let pgOff = off &&& 4095
+                                                                        let n = min (4096 - pgOff) (surfBytes - off)
+                                                                        kCopy (kAdd dst (off * 1<bytes>)) (kAdd pg (pgOff * 1<bytes>)) (n * 1<bytes>)
+                                                                        off <- off + n
+                                                                else
+                                                                    let rowBytes = cw * 4
+                                                                    let mutable yy = cy0
+                                                                    let endY = cy0 + ch
+                                                                    while yy < endY do
+                                                                        let rowStart = yy * surfStride + cx0 * 4
+                                                                        let mutable rem = rowBytes
+                                                                        let mutable cur = rowStart
+                                                                        while rem > 0 do
+                                                                            let pg = surfBackingPages.[cur >>> 12]
+                                                                            let pgOff = cur &&& 4095
+                                                                            let n = min (4096 - pgOff) rem
+                                                                            kCopy (kAdd dst (cur * 1<bytes>)) (kAdd pg (pgOff * 1<bytes>)) (n * 1<bytes>)
+                                                                            cur <- cur + n
+                                                                            rem <- rem - n
+                                                                        yy <- yy + 1
+                                                                true
+                                                    let pumpSlice (maxSteps: int) : Result<bool, string> =
+                                                        if closed then Ok false
+                                                        elif guestExited then Ok false
+                                                        elif killedInfo then Error "surface worker killed"
+                                                        else
+                                                            match faultInfo with
+                                                            | Some (vec, err, cr2) ->
+                                                                Error ("surface worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
+                                                            | None ->
+                                                                deadlocked <- false
+                                                                steps <- 0
+                                                                let slice = if maxSteps <= 0 then 16384 else maxSteps
+                                                                stepLoop true slice
+                                                                if guestExited then Ok false
+                                                                elif killedInfo then Error "surface worker killed"
                                                                 else
                                                                     match faultInfo with
                                                                     | Some (vec, err, cr2) ->
-                                                                        Error ("worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
-                                                                    | None when guestExited ->
-                                                                        Error ("worker exited code=" + string exitCode)
-                                                                    | None when killedInfo ->
-                                                                        Error "worker killed"
-                                                                    | None when deadlocked ->
-                                                                        let readPipeWord (off: int) =
-                                                                            let pg = pipeBackingPages.[off >>> 12]
-                                                                            kRd32 pg ((off &&& 4095) * 1<bytes>)
-                                                                        putS "[PAL-PROBE] mempipe deadlock threads="
-                                                                        putd threads.Count
-                                                                        putS " steps="
-                                                                        putd steps
-                                                                        putS " pumped="
-                                                                        putd totalPumped
-                                                                        putS " lastSys=0x"
-                                                                        putxL lastSyscall
-                                                                        putS " seenMask=0x"
-                                                                        putxL (int64 seenMask)
-                                                                        putS " A2B(wh="
-                                                                        putd (readPipeWord 0x40)
-                                                                        putS ",rt="
-                                                                        putd (readPipeWord 0x80)
-                                                                        putS ",cw="
-                                                                        putd (readPipeWord 0x84)
-                                                                        putS ") B2A(wh="
-                                                                        putd (readPipeWord 0x4C0)
-                                                                        putS ",rt="
-                                                                        putd (readPipeWord 0x500)
-                                                                        putS ",cw="
-                                                                        putd (readPipeWord 0x504)
-                                                                        putS ")\n"
-                                                                        let vbuf = Array.zeroCreate<byte> 4
-                                                                        let sbuf = Array.zeroCreate<byte> 256
-                                                                        let mutable dti = 0
-                                                                        while dti < threads.Count do
-                                                                            let dth = threads.[dti]
-                                                                            let drip = if dth.HwState <> kptrNull then kRd64 dth.HwState 128<bytes> else 0L
-                                                                            let drsp = if dth.HwState <> kptrNull then kRd64 dth.HwState 56<bytes> else 0L
-                                                                            putS "[PAL-PROBE]   tid="
-                                                                            putd dth.Id
-                                                                            putS " state="
-                                                                            match dth.State with
-                                                                            | ThreadState.Ready -> putS "Ready"
-                                                                            | ThreadState.Exited c ->
-                                                                                putS "Exited("
-                                                                                putd (int c)
-                                                                                putS ")"
-                                                                            | ThreadState.Killed -> putS "Killed"
-                                                                            | ThreadState.BlockedOnFutex va ->
-                                                                                let isPipe = va >= pipeVa && va < pipeVa + int64 memPipeTotalBytes
-                                                                                putS "Futex(va=0x"
-                                                                                putxL va
-                                                                                putS ",pipe="
-                                                                                putd (if isPipe then 1 else 0)
-                                                                                putS ",dl="
-                                                                                putd (int (threadFutexDeadlines.[dti] / 1000L))
-                                                                                match readGuest sb va vbuf 0 4 with
-                                                                                | Ok () ->
-                                                                                    putS ",val="
-                                                                                    putd (int (getU32LE vbuf 0))
-                                                                                | Error _ ->
-                                                                                    putS ",val=?"
-                                                                                putS ")"
-                                                                            putS " rip=0x"
-                                                                            putxL drip
-                                                                            putS " rsp=0x"
-                                                                            putxL drsp
-                                                                            putS " pend=0x"
-                                                                            putxL dth.PendingSignals
-                                                                            putS " mask=0x"
-                                                                            putxL dth.SignalMask
-                                                                            putS " bt=["
-                                                                            if drsp > 0L then
-                                                                                match readGuest sb drsp sbuf 0 256 with
-                                                                                | Ok () ->
-                                                                                    let mutable foundBt = 0
-                                                                                    let mutable bi = 0
-                                                                                    while bi <= 248 && foundBt < 8 do
-                                                                                        let w = getI64LE sbuf bi
-                                                                                        if w >= 0x8000010200L && w < 0x80003cc000L then
-                                                                                            if foundBt > 0 then putS ","
-                                                                                            putS "0x"
-                                                                                            putxL w
-                                                                                            foundBt <- foundBt + 1
-                                                                                        bi <- bi + 8
-                                                                                | Error _ -> ()
-                                                                            putS "]"
-                                                                            nl ()
-                                                                            dti <- dti + 1
-                                                                        Error ("worker deadlocked threads=" + string threads.Count + " steps=" + string steps + " lastSys=" + string lastSyscall + " a2b_wh=" + string (readPipeWord 0x40) + " a2b_rt=" + string (readPipeWord 0x80) + " b2a_wh=" + string (readPipeWord 0x4C0) + " b2a_rt=" + string (readPipeWord 0x500))
-                                                                    | None ->
-                                                                        Error "worker step limit reached"
-                                                        let closeFn () =
-                                                            if not closed then
-                                                                closed <- true
-                                                                Rbt.Ipc.MemPipe.close ep
-                                                                if not guestExited && faultInfo.IsNone then
-                                                                    deadlocked <- false
-                                                                    stepLoop false 4096
-                                                                cleanupAll ()
-                                                        if surfPages > 0 then
-                                                            match getRegionBackingPages sb surfVa surfPages with
-                                                            | None ->
-                                                                cleanupAll ()
-                                                                Error "surface backing pages unavailable"
-                                                            | Some surfBackingPages ->
-                                                                let copySurfaceRect (dst: KPtr) (rx: int) (ry: int) (rw: int) (rh: int) : bool =
-                                                                    if kIsNull dst then false
-                                                                    else
-                                                                        let cx0 = if rx < 0 then 0 else min surfW rx
-                                                                        let cy0 = if ry < 0 then 0 else min surfH ry
-                                                                        let cw = if rw <= 0 then surfW else min (surfW - cx0) rw
-                                                                        let ch = if rh <= 0 then surfH else min (surfH - cy0) rh
-                                                                        if cw <= 0 || ch <= 0 then false
-                                                                        else
-                                                                            let full = (cx0 = 0 && cy0 = 0 && cw = surfW && ch = surfH)
-                                                                            if full then
-                                                                                let mutable off = 0
-                                                                                while off < surfBytes do
-                                                                                    let pg = surfBackingPages.[off >>> 12]
-                                                                                    let pgOff = off &&& 4095
-                                                                                    let n = min (4096 - pgOff) (surfBytes - off)
-                                                                                    kCopy (kAdd dst (off * 1<bytes>)) (kAdd pg (pgOff * 1<bytes>)) (n * 1<bytes>)
-                                                                                    off <- off + n
-                                                                            else
-                                                                                let rowBytes = cw * 4
-                                                                                let mutable yy = cy0
-                                                                                let endY = cy0 + ch
-                                                                                while yy < endY do
-                                                                                    let rowStart = yy * surfStride + cx0 * 4
-                                                                                    let mutable rem = rowBytes
-                                                                                    let mutable cur = rowStart
-                                                                                    while rem > 0 do
-                                                                                        let pg = surfBackingPages.[cur >>> 12]
-                                                                                        let pgOff = cur &&& 4095
-                                                                                        let n = min (4096 - pgOff) rem
-                                                                                        kCopy (kAdd dst (cur * 1<bytes>)) (kAdd pg (pgOff * 1<bytes>)) (n * 1<bytes>)
-                                                                                        cur <- cur + n
-                                                                                        rem <- rem - n
-                                                                                    yy <- yy + 1
-                                                                            true
-                                                                let pumpSlice (maxSteps: int) : Result<bool, string> =
-                                                                    if closed then Ok false
-                                                                    elif guestExited then Ok false
-                                                                    elif killedInfo then Error "surface worker killed"
-                                                                    else
-                                                                        match faultInfo with
-                                                                        | Some (vec, err, cr2) ->
-                                                                            Error ("surface worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
-                                                                        | None ->
-                                                                            deadlocked <- false
-                                                                            steps <- 0
-                                                                            let slice = if maxSteps <= 0 then 16384 else maxSteps
-                                                                            stepLoop true slice
-                                                                            if guestExited then Ok false
-                                                                            elif killedInfo then Error "surface worker killed"
-                                                                            else
-                                                                                match faultInfo with
-                                                                                | Some (vec, err, cr2) ->
-                                                                                    Error ("surface worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
-                                                                                | None -> Ok true
-                                                                Ok (Some (SurfaceWorker { Endpoint = ep; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
-                                                        else
-                                                            Ok (Some (PipeWorker { Endpoint = ep; PumpUntilPending = pumpUntilPending; Close = closeFn }))
+                                                                        Error ("surface worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
+                                                                    | None -> Ok true
+                                                    Ok (Some (SurfaceWorker { Channel = hostCh; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
+                                            else
+                                                Ok (Some (ChanWorker { Channel = hostCh; PumpUntilPending = pumpUntilPending; Close = closeFn }))
                                         | None, Some (reqPath, respPath) ->
                                             ensureParentDirs reqPath
                                             if respPath <> reqPath then ensureParentDirs respPath
@@ -4195,28 +4080,28 @@ let private runWithPkgCore
                                               putS "[PAL-PROBE] ALL PASS\n"
                                           Ok None
 
-let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] option) (width: int) (height: int) (chunkSize: int) (chunkCount: int) : Result<SurfaceWorkerSession, string> =
-    if Rbt.Ipc.MemPipe.computeRegionBytes chunkSize chunkCount <= 0 then
-        Error "invalid MemPipe geometry"
+let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] option) (width: int) (height: int) (ringBytes: int) : Result<SurfaceWorkerSession, string> =
+    if ringBytes < OsChan.MinRingBytes || ringBytes > OsChan.MaxRingBytes then
+        Error "invalid channel ring size"
     elif width <= 0 || width > 4096 || height <= 0 || height > 4096 then
         Error "invalid surface dimensions"
     else
-        match runWithPkgCore gate elfBytes rpkBytesOpt true None (Some (chunkSize, chunkCount)) (Some (width, height)) None false with
+        match runWithPkgCore gate elfBytes rpkBytesOpt true None ringBytes (Some (width, height)) None false with
         | Ok (Some (SurfaceWorker sess)) -> Ok sess
         | Ok _ -> Error "surface worker did not return session"
         | Error msg -> Error msg
 
-let openMemPipeWorker (gate: Ring3Gate) (elfBytes: byte[]) (chunkSize: int) (chunkCount: int) : Result<MemPipeWorkerSession, string> =
-    if Rbt.Ipc.MemPipe.computeRegionBytes chunkSize chunkCount <= 0 then
-        Error "invalid MemPipe geometry"
+let openChanWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Result<ChanWorkerSession, string> =
+    if ringBytes < OsChan.MinRingBytes || ringBytes > OsChan.MaxRingBytes then
+        Error "invalid channel ring size"
     else
-        match runWithPkgCore gate elfBytes None true None (Some (chunkSize, chunkCount)) None None false with
-        | Ok (Some (PipeWorker sess)) -> Ok sess
-        | Ok _ -> Error "mempipe worker did not return session"
+        match runWithPkgCore gate elfBytes None true None ringBytes None None false with
+        | Ok (Some (ChanWorker sess)) -> Ok sess
+        | Ok _ -> Error "chan worker did not return session"
         | Error msg -> Error msg
 
 let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
-    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) None None None false with
+    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) 0 None None false with
     | Ok (Some (VfsWorker sess)) -> Ok sess
     | Ok _ -> Error "vfs worker did not return session"
     | Error msg -> Error msg
@@ -4249,7 +4134,7 @@ let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes
             | None -> ()
             fail "failed to copy pal-guest ELF from FrozenBuf"
         | Some elfBytes ->
-            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None None None netEpOpt wantBlk with
+            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None 0 None netEpOpt wantBlk with
             | Ok _ -> ()
             | Error _ -> ()
 

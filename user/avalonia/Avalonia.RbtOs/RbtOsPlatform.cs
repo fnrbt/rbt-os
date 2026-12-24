@@ -14,7 +14,7 @@ namespace Avalonia.RbtOs;
 
 /// <summary>
 /// Options controlling how <see cref="RbtOsPlatform"/> initializes the native
-/// <c>Surface/1</c> + <c>MemPipe</c> backend.
+/// <c>Surface/1</c> + unified <c>OsChan</c> backend.
 /// </summary>
 public sealed class RbtOsPlatformOptions
 {
@@ -110,7 +110,7 @@ public sealed class RbtOsIconLoader : IPlatformIconLoader
 
 /// <summary>
 /// Static entry point and <see cref="AppBuilder"/> extension for running Avalonia 12.1.3
-/// natively on rbt-os <c>Surface/1</c> + <c>MemPipe</c> with zero X11, zero Wayland,
+/// natively on rbt-os <c>Surface/1</c> + unified <c>OsChan</c> with zero X11, zero Wayland,
 /// and zero Fontconfig.
 /// </summary>
 public static class RbtOsPlatform
@@ -147,7 +147,7 @@ public static class RbtOsPlatform
         if (!transport.Initialize(opts.Width, opts.Height))
         {
             throw new InvalidOperationException(
-                "Failed to initialize rbt-os Surface/1 transport (RBT_SYS_SURFACE_MAP / RBT_SYS_PIPE_MAP).");
+                "Failed to initialize rbt-os Surface/1 transport (RBT_SYS_SURFACE_MAP / RBT_SYS_CHAN_POLL).");
         }
 
         // Ensure Skia software renderer is registered before creating Compositor.

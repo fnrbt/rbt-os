@@ -628,7 +628,7 @@ let private providerRun (st: ProviderState) =
                             putS "[DOTNET-APP] FAIL openClient\n"
                             cleanupCaps ()
                         | Some surface ->
-                            match PalProbe.openSurfaceWorker gate elfBytes pkgOpt ww hh 4096 16 with
+                            match PalProbe.openSurfaceWorker gate elfBytes pkgOpt ww hh 1048576 with
                             | Error e ->
                                 putS "[DOTNET-APP] FAIL openSurfaceWorker: "; putS e; nl ()
                                 cleanupCaps ()
@@ -820,7 +820,7 @@ let private providerRun (st: ProviderState) =
                                                             packRpcReply reqId 5u packed (encodeStrUtf8 sigInfo.Name)
                                                         | CapRpc.Error code -> packRpcReply reqId 6u (int64 code) [||]
                                                         | _ -> packRpcReply reqId 6u (int64 CapRpc.badType) [||]
-                                        Rbt.Ipc.MemPipe.writeMessageBytes sess.Endpoint 21u reply |> ignore
+                                        OsChan.sendFramed sess.Channel 21u reply |> ignore
                                 putS "[DOTNET-APP] ready "; putd ww; putS "x"; putd hh; putS " caprpc=4\n"
                                 let mutable running = true
                                 let inputMsg = Array.zeroCreate<byte> 8
@@ -833,7 +833,7 @@ let private providerRun (st: ProviderState) =
                                         inputMsg.[2] <- byte ((ev.Scalar >>> 16) &&& 0xFF)
                                         inputMsg.[3] <- byte ((ev.Scalar >>> 24) &&& 0xFF)
                                         inputMsg.[4] <- 0uy; inputMsg.[5] <- 0uy; inputMsg.[6] <- 0uy; inputMsg.[7] <- 0uy
-                                        Rbt.Ipc.MemPipe.writeMessageBytes sess.Endpoint 10u inputMsg |> ignore
+                                        OsChan.sendFramed sess.Channel 10u inputMsg |> ignore
                                         running <- false
                                     | 0 -> ()
                                     | s ->
@@ -845,13 +845,13 @@ let private providerRun (st: ProviderState) =
                                         inputMsg.[5] <- byte ((ev.Mods >>> 8) &&& 0xFF)
                                         inputMsg.[6] <- byte ((ev.Mods >>> 16) &&& 0xFF)
                                         inputMsg.[7] <- byte ((ev.Mods >>> 24) &&& 0xFF)
-                                        Rbt.Ipc.MemPipe.writeMessageBytes sess.Endpoint 10u inputMsg |> ignore
+                                        OsChan.sendFramed sess.Channel 10u inputMsg |> ignore
                                     if running then
                                         match sess.PumpSlice 8192 with
                                         | Ok true ->
                                             let mutable drained = 0
-                                            while drained < 16 && Rbt.Ipc.MemPipe.hasPending sess.Endpoint do
-                                                match Rbt.Ipc.MemPipe.readMessageBytes sess.Endpoint 0 with
+                                            while drained < 16 do
+                                                match OsChan.tryRecvFramed sess.Channel with
                                                 | Ok (Some (kind, payload)) when kind = 1u && payload.Length >= 16 ->
                                                     let rx = int payload.[0] ||| (int payload.[1] <<< 8) ||| (int payload.[2] <<< 16) ||| (int payload.[3] <<< 24)
                                                     let ry = int payload.[4] ||| (int payload.[5] <<< 8) ||| (int payload.[6] <<< 16) ||| (int payload.[7] <<< 24)

@@ -9,7 +9,7 @@ namespace AvaloniaRbtDemo;
 
 /// <summary>
 /// Multi-tab Avalonia 12.1.3 Fluent UI showcase running natively on rbt-os
-/// <c>Surface/1</c> + <c>MemPipe</c>.
+/// <c>Surface/1</c> + unified <c>OsChan</c>.
 /// </summary>
 public sealed class MainWindow : Window
 {
@@ -126,7 +126,7 @@ public sealed class MainWindow : Window
         PresetComboBox = new ComboBox
         {
             Width = 240,
-            ItemsSource = new[] { "Surface/1 (960x640)", "MemPipe RMP1", "Zero Fontconfig" },
+            ItemsSource = new[] { "Surface/1 (960x640)", "OsChan CHN1", "Zero Fontconfig" },
             SelectedIndex = 0
         };
 
@@ -162,7 +162,7 @@ public sealed class MainWindow : Window
                 },
                 new TextBlock
                 {
-                    Text = "Native Surface/1 (Bgra8888) + MemPipe evdev ABI • Zero Wayland • Zero X11 • Zero Fontconfig",
+                    Text = "Native Surface/1 (Bgra8888) + OsChan evdev ABI • Zero Wayland • Zero X11 • Zero Fontconfig",
                     FontSize = 13,
                     Opacity = 0.75
                 }
@@ -262,7 +262,7 @@ public sealed class MainWindow : Window
             ("Surface/1 Stride", $"{info.Stride} bytes/row (Bgra8888)"),
             ("Surface/1 Size", $"{info.SizeBytes:N0} bytes"),
             ("Font Backend", $"{RbtOsFontManagerImpl.DefaultFamily} (embedded TTF, zero Fontconfig)"),
-            ("Display Server", "None (direct rbt-os Surface/1 + MemPipe RMP1)")
+            ("Display Server", "None (direct rbt-os Surface/1 + OsChan CHN1)")
         };
 
         var grid = new Grid

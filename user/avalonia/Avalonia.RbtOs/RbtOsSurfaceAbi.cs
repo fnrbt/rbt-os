@@ -11,8 +11,11 @@ namespace Avalonia.RbtOs;
 public static class RbtOsSurfaceAbi
 {
     // Ring-3 capability syscall numbers (rbt-os UserProcess ABI).
-    public const long SysPipeMap = 0x1022L;
     public const long SysSurfaceMap = 0x1023L;
+    public const long SysChanCreate = 0x1031L;
+    public const long SysChanSend = 0x1032L;
+    public const long SysChanRecv = 0x1033L;
+    public const long SysChanPoll = 0x1034L;
 
     // Scalar input ABI high-byte tags (0 = idle, -1 = lost).
     public const int TagMask = unchecked((int)0xFF000000);
@@ -23,7 +26,7 @@ public static class RbtOsSurfaceAbi
     public const int TagFocus = 0x05000000;
     public const int TagClose = 0x06000000;
 
-    // MemPipe message kinds (Guest <-> Host).
+    // OsChan (CHN1) message tags (Guest <-> Host).
     public const uint MsgPresent = 1;
     public const uint MsgSetTitle = 2;
     public const uint MsgInput = 10;
@@ -95,7 +98,7 @@ public readonly record struct RbtOsRawInput(int Scalar, int Mods);
 public readonly record struct RbtOsDirtyRect(int X, int Y, int Width, int Height);
 
 /// <summary>
-/// Abstraction over rbt-os native <c>Surface/1</c> + <c>MemPipe</c>.
+/// Abstraction over rbt-os native <c>Surface/1</c> + unified <c>OsChan</c>.
 /// The default implementation calls <c>rbt_avalonia_shim.c</c>; tests supply
 /// <see cref="InMemoryRbtOsSurfaceTransport"/> to render real Avalonia/Skia frames on the host.
 /// </summary>
@@ -206,7 +209,7 @@ public sealed class NativeRbtOsSurfaceTransport : IRbtOsSurfaceTransport
 }
 
 /// <summary>
-/// Host-side in-memory <c>Surface/1</c> + <c>MemPipe</c> transport backed by a pinned
+/// Host-side in-memory <c>Surface/1</c> + <c>OsChan</c> transport backed by a pinned
 /// <c>Bgra8888</c> buffer for real headless Avalonia + Skia + HarfBuzz rendering tests.
 /// </summary>
 public sealed class InMemoryRbtOsSurfaceTransport : IRbtOsSurfaceTransport

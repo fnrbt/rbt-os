@@ -47,7 +47,7 @@ public static class RbtOsBlobReader
 {
     /// <summary>
     /// Default chunk size matching <c>Blob.SafeRpcChunkBytes</c> (32768 bytes)
-    /// over the chunked <c>RMP1</c> / <c>CHN1</c> CapRpc transport.
+    /// over the unified <c>OsChan</c> (<c>CHN1</c>) CapRpc transport.
     /// </summary>
     public const int DefaultChunkBytes = 32768;
 

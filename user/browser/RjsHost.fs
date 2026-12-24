@@ -2,7 +2,7 @@ module BrowserRjsHost
 
 // ============================================================================
 // Thin rbt-os browser host adapter over the shared Platform.RjsAbi,
-// Platform.RjsInstaller, and zero-copy RMP1 MemPipe worker (PalProbe).
+// Platform.RjsInstaller, and unified OsChan (CHN1) worker (PalProbe).
 //
 // Zero duplicate RJS1 codec or VM table installer code — linux `browser` and
 // `rbt-os` share the exact same Platform.RjsAbi / Platform.RjsInstaller logic.
@@ -57,10 +57,7 @@ let private rjsWorkerMaxPages = 4096 // 16 MiB boot object cap
 let private rjsSeedMaxPages = 1024 // 4 MiB boot object cap
 
 [<Literal>]
-let private rjsPipeChunkSize = 65536 // 64 KiB chunks
-
-[<Literal>]
-let private rjsPipeChunkCount = 128 // 8 MiB total shared pool (4 MiB per peer + FlagMore streaming)
+let private rjsChanRingBytes = 4194304 // 4 MiB unified OsChan ring per direction
 
 let private writeI32Le (dst: byte[]) (off: int) (v: int) : unit =
     dst.[off] <- byte (v &&& 0xFF)
@@ -130,7 +127,7 @@ let private tryReadFwBytes (fwName: string) (maxPages: int) : byte[] option =
         out
 
 /// Open a browser RVM1 session backed by the shared RjsInstaller and a lazily
-/// spawned ring-3 Js.CompilerWorker connected over a zero-copy RMP1 MemPipe.
+/// spawned ring-3 Js.CompilerWorker connected over unified OsChan (CHN1).
 let openSession
     (gate: Ring3Gate)
     (media: FrozenBuf)
@@ -192,8 +189,8 @@ let openSession
                 writeGuestI64 sess.UserProc (0x500000000000L + 104L) 0x500018000000L |> ignore
             if readGuestI64 sess.UserProc (0x500000000000L + 528L) < 16777216L then
                 writeGuestI64 sess.UserProc (0x500000000000L + 528L) 16777216L |> ignore
-            logFn ("[RJS1] enabled via MemPipe (builtins=" + string seedReq.Builtins.Length + " syms=" + string seedReq.NameSymbols.Length + " worker=" + string workerElf.Length + "B)")
-            let mutable workerOpt : MemPipeWorkerSession option = None
+            logFn ("[RJS1] enabled via OsChan (builtins=" + string seedReq.Builtins.Length + " syms=" + string seedReq.NameSymbols.Length + " worker=" + string workerElf.Length + "B)")
+            let mutable workerOpt : ChanWorkerSession option = None
             let mutable workerElfRef : byte[] option = Some workerElf
             let ensureWorker () =
                 match workerOpt with
@@ -202,8 +199,8 @@ let openSession
                     match workerElfRef with
                     | None -> Error "rjs worker ELF already released"
                     | Some elfBytes ->
-                        logFn "[RJS1] lazy-starting rbt-js-compiler.elf over RMP1 MemPipe..."
-                        match openMemPipeWorker gate elfBytes rjsPipeChunkSize rjsPipeChunkCount with
+                        logFn "[RJS1] lazy-starting rbt-js-compiler.elf over OsChan..."
+                        match openChanWorker gate elfBytes rjsChanRingBytes with
                         | Ok w ->
                             workerElfRef <- None
                             workerOpt <- Some w
@@ -234,15 +231,15 @@ let openSession
                     | Error e -> Error e
                     | Ok w ->
                         let reqBytes = encodeRequest req
-                        match Rbt.Ipc.MemPipe.writeMessageBytes w.Endpoint 1u reqBytes with
-                        | Error e -> Error ("mempipe write: " + e)
+                        match OsChan.sendFramed w.Channel 1u reqBytes with
+                        | Error e -> Error ("chan write: " + e)
                         | Ok _ ->
                             match w.PumpUntilPending 16000000 with
-                            | Error e -> Error ("mempipe pump: " + e)
+                            | Error e -> Error ("chan pump: " + e)
                             | Ok () ->
-                                match Rbt.Ipc.MemPipe.readMessageBytes w.Endpoint 0 with
-                                | Error e -> Error ("mempipe read: " + e)
-                                | Ok None -> Error "mempipe closed before reply"
+                                match OsChan.tryRecvFramed w.Channel with
+                                | Error e -> Error ("chan read: " + e)
+                                | Ok None -> Error "chan closed before reply"
                                 | Ok (Some (_k, respBytes)) -> decodeResponse respBytes
                 Log = logFn
             }

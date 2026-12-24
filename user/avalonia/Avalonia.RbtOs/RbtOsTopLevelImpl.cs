@@ -10,7 +10,7 @@ namespace Avalonia.RbtOs;
 
 /// <summary>
 /// Single-window native rbt-os <see cref="IWindowImpl"/> backed directly by
-/// <c>Surface/1</c> (<see cref="RbtOsFramebufferSurface"/>) and <c>MemPipe</c>
+/// <c>Surface/1</c> (<see cref="RbtOsFramebufferSurface"/>) and unified <c>OsChan</c>
 /// scalar evdev input (<see cref="RbtOsInputMap"/>).
 /// </summary>
 public sealed class RbtOsTopLevelImpl : IWindowImpl
