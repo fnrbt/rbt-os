@@ -2,7 +2,7 @@
  *
  * Layout:
  *   0x8000010000  PT_LOAD RX (PF_R | PF_X): .text, .text.*, .rodata, .rodata.*
- *   0x8000020000  PT_LOAD RW (PF_R | PF_W): .data, .data.*, .bss, .bss.*, COMMON
+ *   next 4 KiB    PT_LOAD RW (PF_R | PF_W): .data, .data.*, .bss, .bss.*, COMMON
  */
 ENTRY(_start)
 
@@ -26,7 +26,7 @@ SECTIONS
         *(.rodata*)
     } :text
 
-    . = 0x8000020000;
+    . = ALIGN(0x1000);
 
     .data ALIGN(0x1000) : {
         *(.data*)
