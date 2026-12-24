@@ -1,0 +1,5 @@
+# Optional manifest extension for the native rbt-os Dinah HTTP server & CMS.
+# Do NOT edit os/files.txt directly in this branch; append/include this file
+# after user/dinah/DinahShell.fs when enabling the CMS service host.
+# Requires: os/net_cap.fs, user/dinah/DinahShell.fs (and os/vfs_scope.fs).
+user/dinah/cms/DinahCmsHost.fs

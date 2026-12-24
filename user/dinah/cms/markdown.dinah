@@ -1,0 +1,357 @@
+# Pure zero-authority read-only Markdown subset renderer & frontmatter parser.
+# Strictly XSS-safe: all text is HTML-escaped and link/image URLs are checked.
+
+fun escapeHtml(s) {
+  var out = "".utf8(), i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c == 38 { out.append("&amp;".utf8()) }
+    else if c == 60 { out.append("&lt;".utf8()) }
+    else if c == 62 { out.append("&gt;".utf8()) }
+    else if c == 34 { out.append("&quot;".utf8()) }
+    else if c == 39 { out.append("&#39;".utf8()) }
+    else { out.append(s.slice(i, i + 1).utf8()) }
+    i = i + 1
+  }
+  out.utf8()
+}
+
+fun trim(s) {
+  var start = 0, end = s.size()
+  while start < end {
+    var c = s.codePointAt(start)
+    if c == 32 || c == 9 || c == 13 { start = start + 1 } else { break }
+  }
+  while end > start {
+    var c = s.codePointAt(end - 1)
+    if c == 32 || c == 9 || c == 13 { end = end - 1 } else { break }
+  }
+  s.slice(start, end)
+}
+
+fun stripQuotes(s) {
+  var n = s.size()
+  if n >= 2 {
+    var a = s.codePointAt(0), b = s.codePointAt(n - 1)
+    if (a == 34 && b == 34) || (a == 39 && b == 39) {
+      return s.slice(1, n - 1)
+    }
+  }
+  s
+}
+
+fun normalizeNewlines(s) {
+  var out = "".utf8(), i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c == 13 {
+      out.u8(10)
+      if i + 1 < n && s.codePointAt(i + 1) == 10 { i = i + 1 }
+    } else {
+      out.append(s.slice(i, i + 1).utf8())
+    }
+    i = i + 1
+  }
+  out.utf8()
+}
+
+fun splitLines(s) {
+  var lines = [], start = 0, i = 0, n = s.size()
+  while i <= n {
+    if i == n || s.codePointAt(i) == 10 {
+      lines.push(s.slice(start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  lines
+}
+
+fun parseTags(val) {
+  var t = trim(val)
+  var n = t.size()
+  if n >= 2 && t.codePointAt(0) == 91 && t.codePointAt(n - 1) == 93 {
+    t = t.slice(1, n - 1)
+  }
+  var tags = [], start = 0, i = 0, len = t.size()
+  while i <= len {
+    if i == len || t.codePointAt(i) == 44 {
+      var item = stripQuotes(trim(t.slice(start, i)))
+      if item.size() > 0 { tags.push(item) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  tags
+}
+
+fun parseFrontmatter(raw) {
+  var norm = normalizeNewlines(raw)
+  var meta = {=>}
+  if norm.size() < 4 || norm.slice(0, 4) != "---\n" {
+    return {meta, body: norm}
+  }
+  var lines = splitLines(norm)
+  var i = 1, n = lines.size(), closed = false
+  while i < n {
+    var line = lines[i]
+    if trim(line) == "---" { closed = true; i = i + 1; break }
+    var colon = -1, ci = 0, clen = line.size()
+    while ci < clen {
+      if line.codePointAt(ci) == 58 { colon = ci; break }
+      ci = ci + 1
+    }
+    if colon > 0 {
+      var key = trim(line.slice(0, colon))
+      var val = trim(line.slice(colon + 1, clen))
+      if key == "tags" {
+        meta["tags"] = parseTags(val)
+      } else {
+        meta[key] = stripQuotes(val)
+      }
+    }
+    i = i + 1
+  }
+  if !closed {
+    return {meta: {=>}, body: norm}
+  }
+  var body = "", j = i
+  while j < n {
+    if j > i { body = body + "\n" }
+    body = body + lines[j]
+    j = j + 1
+  }
+  {meta, body}
+}
+
+fun startsWith(s, prefix) {
+  var pn = prefix.size()
+  s.size() >= pn && s.slice(0, pn) == prefix
+}
+
+fun toLowerAscii(s) {
+  var out = "".utf8(), i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c < 128 { out.u8(c) }
+    else { return out.utf8() + s.slice(i, n) }
+    i = i + 1
+  }
+  out.utf8()
+}
+
+# Allow http://, https://, /, #, or relative paths without a scheme colon.
+fun sanitizeUrl(url) {
+  var t = trim(url)
+  if t.size() == 0 { return "#" }
+  var i = 0, n = t.size()
+  while i < n {
+    var c = t.codePointAt(i)
+    if c < 32 || c == 127 { return "#" }
+    i = i + 1
+  }
+  var lower = toLowerAscii(t)
+  if startsWith(lower, "http://") || startsWith(lower, "https://") ||
+     startsWith(lower, "/") || startsWith(lower, "#") {
+    return t
+  }
+  # Reject any other scheme (javascript:, data:, vbscript:, etc.).
+  i = 0
+  while i < n {
+    var c = t.codePointAt(i)
+    if c == 58 { return "#" }
+    if c == 47 || c == 63 || c == 35 { break }
+    i = i + 1
+  }
+  t
+}
+
+fun findChar(s, fromIdx, code) {
+  var i = fromIdx, n = s.size()
+  while i < n {
+    if s.codePointAt(i) == code { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fun findDouble(s, fromIdx, code) {
+  var i = fromIdx, n = s.size()
+  while i + 1 < n {
+    if s.codePointAt(i) == code && s.codePointAt(i + 1) == code { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fun renderInline(text) {
+  var out = "", i = 0, n = text.size()
+  while i < n {
+    var c = text.codePointAt(i)
+
+    # Inline code: `code`
+    if c == 96 {
+      var close = findChar(text, i + 1, 96)
+      if close > i {
+        out = out + "<code>" + escapeHtml(text.slice(i + 1, close)) + "</code>"
+        i = close + 1
+        continue
+      }
+    }
+
+    # Image: ![alt](url)
+    if c == 33 && i + 1 < n && text.codePointAt(i + 1) == 91 {
+      var closeBracket = findChar(text, i + 2, 93)
+      if closeBracket > i + 1 && closeBracket + 1 < n && text.codePointAt(closeBracket + 1) == 40 {
+        var closeParen = findChar(text, closeBracket + 2, 41)
+        if closeParen > closeBracket + 1 {
+          var alt = escapeHtml(text.slice(i + 2, closeBracket))
+          var url = escapeHtml(sanitizeUrl(text.slice(closeBracket + 2, closeParen)))
+          out = out + "<img src=\"" + url + "\" alt=\"" + alt + "\" loading=\"lazy\">"
+          i = closeParen + 1
+          continue
+        }
+      }
+    }
+
+    # Link: [label](url)
+    if c == 91 {
+      var closeBracket = findChar(text, i + 1, 93)
+      if closeBracket > i && closeBracket + 1 < n && text.codePointAt(closeBracket + 1) == 40 {
+        var closeParen = findChar(text, closeBracket + 2, 41)
+        if closeParen > closeBracket + 1 {
+          var label = renderInline(text.slice(i + 1, closeBracket))
+          var url = escapeHtml(sanitizeUrl(text.slice(closeBracket + 2, closeParen)))
+          out = out + "<a href=\"" + url + "\">" + label + "</a>"
+          i = closeParen + 1
+          continue
+        }
+      }
+    }
+
+    # Bold: **text**
+    if c == 42 && i + 1 < n && text.codePointAt(i + 1) == 42 {
+      var close = findDouble(text, i + 2, 42)
+      if close > i + 2 {
+        out = out + "<strong>" + renderInline(text.slice(i + 2, close)) + "</strong>"
+        i = close + 2
+        continue
+      }
+    }
+
+    # Italic: *text*
+    if c == 42 {
+      var close = findChar(text, i + 1, 42)
+      if close > i + 1 {
+        out = out + "<em>" + renderInline(text.slice(i + 1, close)) + "</em>"
+        i = close + 1
+        continue
+      }
+    }
+
+    out = out + escapeHtml(text.slice(i, i + 1))
+    i = i + 1
+  }
+  out
+}
+
+fun renderMarkdown(md) {
+  var lines = splitLines(normalizeNewlines(md))
+  var out = "", i = 0, n = lines.size()
+
+  while i < n {
+    var line = lines[i]
+    var trimmed = trim(line)
+
+    if trimmed.size() == 0 {
+      i = i + 1
+      continue
+    }
+
+    # Fenced code block
+    if startsWith(trimmed, "```") {
+      var lang = trim(trimmed.slice(3, trimmed.size()))
+      var cls = if lang.size() > 0 then " class=\"language-" + escapeHtml(lang) + "\"" else ""
+      i = i + 1
+      var code = "", firstLine = true
+      while i < n {
+        if startsWith(trim(lines[i]), "```") { i = i + 1; break }
+        if !firstLine { code = code + "\n" }
+        code = code + lines[i]
+        firstLine = false
+        i = i + 1
+      }
+      out = out + "<pre><code" + cls + ">" + escapeHtml(code) + "</code></pre>\n"
+      continue
+    }
+
+    # Headings: #, ##, ###
+    if startsWith(line, "### ") {
+      out = out + "<h3>" + renderInline(trim(line.slice(4, line.size()))) + "</h3>\n"
+      i = i + 1
+      continue
+    }
+    if startsWith(line, "## ") {
+      out = out + "<h2>" + renderInline(trim(line.slice(3, line.size()))) + "</h2>\n"
+      i = i + 1
+      continue
+    }
+    if startsWith(line, "# ") {
+      out = out + "<h1>" + renderInline(trim(line.slice(2, line.size()))) + "</h1>\n"
+      i = i + 1
+      continue
+    }
+
+    # Blockquote
+    if startsWith(line, "> ") || line == ">" {
+      var qLines = ""
+      while i < n && (startsWith(lines[i], "> ") || lines[i] == ">") {
+        var ql = if lines[i].size() >= 2 then lines[i].slice(2, lines[i].size()) else ""
+        if qLines.size() > 0 { qLines = qLines + " " }
+        qLines = qLines + trim(ql)
+        i = i + 1
+      }
+      out = out + "<blockquote><p>" + renderInline(qLines) + "</p></blockquote>\n"
+      continue
+    }
+
+    # Unordered list
+    if startsWith(line, "- ") || startsWith(line, "* ") {
+      out = out + "<ul>\n"
+      while i < n && (startsWith(lines[i], "- ") || startsWith(lines[i], "* ")) {
+        var item = trim(lines[i].slice(2, lines[i].size()))
+        out = out + "<li>" + renderInline(item) + "</li>\n"
+        i = i + 1
+      }
+      out = out + "</ul>\n"
+      continue
+    }
+
+    # Paragraph: join consecutive plain lines
+    var para = ""
+    while i < n {
+      var pl = lines[i]
+      var pt = trim(pl)
+      if pt.size() == 0 || startsWith(pt, "```") ||
+         startsWith(pl, "# ") || startsWith(pl, "## ") || startsWith(pl, "### ") ||
+         startsWith(pl, "> ") || pl == ">" ||
+         startsWith(pl, "- ") || startsWith(pl, "* ") {
+        break
+      }
+      if para.size() > 0 { para = para + " " }
+      para = para + pt
+      i = i + 1
+    }
+    out = out + "<p>" + renderInline(para) + "</p>\n"
+  }
+  out
+}
+
+object {
+  escapeHtml(s) = escapeHtml(s)
+  sanitizeUrl(url) = sanitizeUrl(url)
+  parseFrontmatter(raw) = parseFrontmatter(raw)
+  renderInline(text) = renderInline(text)
+  renderMarkdown(md) = renderMarkdown(md)
+}

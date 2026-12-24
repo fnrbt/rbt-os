@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="44" viewBox="0 0 240 44" role="img" aria-label="Powered by rbt-os / Dinah">
+  <rect x="1" y="1" width="238" height="42" rx="8" fill="#161b22" stroke="#30363d" stroke-width="2"/>
+  <rect x="10" y="10" width="24" height="24" rx="5" fill="#1f6feb"/>
+  <text x="22" y="27" text-anchor="middle" fill="#ffffff" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700">R</text>
+  <text x="44" y="20" fill="#8b949e" font-family="system-ui,-apple-system,sans-serif" font-size="9" font-weight="600" letter-spacing="0.08em">POWERED BY</text>
+  <text x="44" y="34" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700">rbt-os / Dinah</text>
+</svg>

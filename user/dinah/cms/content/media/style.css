@@ -1,0 +1,10 @@
+/* External stylesheet served via /media/style.css with ETag + Cache-Control */
+.card:hover {
+  border-color: #58a6ff;
+}
+.brand a:hover {
+  color: #58a6ff;
+}
+article a {
+  color: #58a6ff;
+}

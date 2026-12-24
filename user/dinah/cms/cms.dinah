@@ -1,0 +1,485 @@
+# Pure zero-authority read-only CMS (blog, RSS 2.0, media, Range/206, ETag/304).
+# Requires an injected read-only store capability:
+#   store.listPosts()       -> list of slug strings
+#   store.readPost(slug)    -> markdown string or null
+#   store.readMedia(path)   -> bytes buffer or null
+#   store.statMedia(path)   -> {size, etag} or null (optional etag)
+
+fun toLowerAscii(s) {
+  var out = "".utf8(), i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c < 128 { out.u8(c) }
+    else { return out.utf8() + s.slice(i, n) }
+    i = i + 1
+  }
+  out.utf8()
+}
+
+fun extOf(path) {
+  var i = path.size() - 1
+  while i >= 0 {
+    var c = path.codePointAt(i)
+    if c == 46 { return toLowerAscii(path.slice(i, path.size())) }
+    if c == 47 { return "" }
+    i = i - 1
+  }
+  ""
+}
+
+fun mimeType(relPath) {
+  var ext = extOf(relPath)
+  if ext == ".png" { return "image/png" }
+  if ext == ".jpg" || ext == ".jpeg" { return "image/jpeg" }
+  if ext == ".gif" { return "image/gif" }
+  if ext == ".webp" { return "image/webp" }
+  if ext == ".svg" { return "image/svg+xml" }
+  if ext == ".mp4" { return "video/mp4" }
+  if ext == ".webm" { return "video/webm" }
+  if ext == ".css" { return "text/css; charset=utf-8" }
+  if ext == ".ico" { return "image/x-icon" }
+  if ext == ".txt" { return "text/plain; charset=utf-8" }
+  if ext == ".json" { return "application/json; charset=utf-8" }
+  "application/octet-stream"
+}
+
+# Strict relative path sanitizer for /media/*path and post slugs.
+# Rejects empty, leading/trailing '/', '//', '\\', NUL, control chars,
+# ':', '.' and '..' segments.
+fun sanitizeMediaPath(rawPath) {
+  var n = rawPath.size()
+  if n == 0 { return null }
+  if rawPath.codePointAt(0) == 47 || rawPath.codePointAt(n - 1) == 47 { return null }
+
+  var i = 0
+  while i < n {
+    var c = rawPath.codePointAt(i)
+    if c == 0 || c == 92 || c == 58 || c < 32 || c == 127 { return null }
+    i = i + 1
+  }
+
+  var start = 0
+  i = 0
+  while i <= n {
+    if i == n || rawPath.codePointAt(i) == 47 {
+      var seg = rawPath.slice(start, i)
+      if seg.size() == 0 || seg == "." || seg == ".." { return null }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  rawPath
+}
+
+fun sanitizeSlug(slug) {
+  var n = slug.size()
+  if n == 0 || n > 128 { return null }
+  var i = 0
+  while i < n {
+    var c = slug.codePointAt(i)
+    var ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+             (c >= 48 && c <= 57) || c == 45 || c == 95
+    if !ok { return null }
+    i = i + 1
+  }
+  slug
+}
+
+fun hexDigit(v) {
+  if v < 10 { return "0123456789".slice(v, v + 1) }
+  "abcdef".slice(v - 10, v - 9)
+}
+
+fun toHex32(v) {
+  var out = "", shift = 28
+  while shift >= 0 {
+    out = out + hexDigit((v >> shift) & 15)
+    shift = shift - 4
+  }
+  out
+}
+
+# Deterministic 32-bit FNV-1a ETag formatted as "<len>-<hex>".
+fun computeEtag(buf) {
+  var h = 2166136261, n = buf.size(), i = 0
+  while i < n {
+    h = ((h ^ buf[i]) * 16777619) & 0xffffffff
+    i = i + 1
+  }
+  "\"" + n + "-" + toHex32(h) + "\""
+}
+
+fun parseUint(s) {
+  var n = s.size()
+  if n == 0 { return -1 }
+  var val = 0, i = 0
+  while i < n {
+    var c = s.codePointAt(i)
+    if c < 48 || c > 57 { return -1 }
+    val = val * 10 + (c - 48)
+    i = i + 1
+  }
+  val
+}
+
+# Parse single HTTP byte range header: bytes=start-end, bytes=start-, bytes=-suffix.
+# Returns:
+#   null                      if header is absent/not bytes
+#   {ok: true, start, end}    if valid inclusive range
+#   {ok: false}               if unsatisfiable or malformed
+fun parseRange(headerVal, total) {
+  if headerVal eq null { return null }
+  var s = headerVal
+  if s.size() < 7 || toLowerAscii(s.slice(0, 6)) != "bytes=" {
+    return {ok: false}
+  }
+  var spec = s.slice(6, s.size())
+  # Reject multi-range requests (comma).
+  var dash = -1, i = 0, n = spec.size()
+  while i < n {
+    var c = spec.codePointAt(i)
+    if c == 44 { return {ok: false} }
+    if c == 45 {
+      if dash >= 0 { return {ok: false} }
+      dash = i
+    }
+    i = i + 1
+  }
+  if dash < 0 || total <= 0 { return {ok: false} }
+
+  var left = spec.slice(0, dash)
+  var right = spec.slice(dash + 1, n)
+
+  if left.size() == 0 {
+    var suffix = parseUint(right)
+    if suffix <= 0 { return {ok: false} }
+    var start = if suffix >= total then 0 else total - suffix
+    return {ok: true, start, end: total - 1}
+  }
+
+  var start = parseUint(left)
+  if start < 0 || start >= total { return {ok: false} }
+
+  if right.size() == 0 {
+    return {ok: true, start, end: total - 1}
+  }
+  var end = parseUint(right)
+  if end < start { return {ok: false} }
+  if end >= total { end = total - 1 }
+  {ok: true, start, end}
+}
+
+fun etagMatches(ifNoneMatch, etag) {
+  if ifNoneMatch eq null { return false }
+  if ifNoneMatch == "*" { return true }
+  var start = 0, i = 0, n = ifNoneMatch.size()
+  while i <= n {
+    if i == n || ifNoneMatch.codePointAt(i) == 44 {
+      var s = start, e = i
+      while s < e && (ifNoneMatch.codePointAt(s) == 32 || ifNoneMatch.codePointAt(s) == 9) { s = s + 1 }
+      while e > s && (ifNoneMatch.codePointAt(e - 1) == 32 || ifNoneMatch.codePointAt(e - 1) == 9) { e = e - 1 }
+      var candidate = ifNoneMatch.slice(s, e)
+      if candidate.size() > 2 && candidate.slice(0, 2) == "W/" {
+        candidate = candidate.slice(2, candidate.size())
+      }
+      if candidate == etag || candidate == "*" { return true }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+fun escapeJson(s) {
+  var out = "", i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c == 34 { out = out + "\\\"" }
+    else if c == 92 { out = out + "\\\\" }
+    else if c == 10 { out = out + "\\n" }
+    else if c == 13 { out = out + "\\r" }
+    else if c == 9 { out = out + "\\t" }
+    else { out = out + s.slice(i, i + 1) }
+    i = i + 1
+  }
+  out
+}
+
+fun embeddedCss() =
+  ":root{--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--code:#1f2937}" +
+  "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}" +
+  ".wrap{max-width:760px;margin:0 auto;padding:2rem 1.25rem}" +
+  "header{border-bottom:1px solid var(--border);padding-bottom:1rem;margin-bottom:2rem;display:flex;justify-content:space-between;align-items:baseline;gap:1rem;flex-wrap:wrap}" +
+  "header a{color:var(--fg);text-decoration:none}header nav a{color:var(--accent);margin-left:1rem;font-size:.95rem}" +
+  ".brand{font-size:1.4rem;font-weight:700;letter-spacing:-.02em}.tagline{color:var(--muted);margin:.25rem 0 0;font-size:.92rem}" +
+  ".card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:1.25rem 1.5rem;margin-bottom:1.25rem}" +
+  ".card h2{margin:0 0 .4rem;font-size:1.25rem}.card h2 a{color:var(--accent);text-decoration:none}" +
+  ".meta{color:var(--muted);font-size:.86rem;margin-bottom:.6rem}" +
+  ".tag{display:inline-block;border:1px solid var(--border);border-radius:999px;padding:.05rem .55rem;margin-right:.35rem;font-size:.78rem;color:var(--muted)}" +
+  "article h1{margin:0 0 .5rem;font-size:2rem;line-height:1.2}article img{max-width:100%;height:auto;border-radius:8px;border:1px solid var(--border)}" +
+  "pre{background:var(--code);border:1px solid var(--border);border-radius:8px;padding:1rem;overflow-x:auto}" +
+  "code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}" +
+  "blockquote{margin:1rem 0;padding:.25rem 1rem;border-left:3px solid var(--accent);color:var(--muted)}" +
+  "footer{margin-top:3rem;padding-top:1rem;border-top:1px solid var(--border);color:var(--muted);font-size:.86rem;display:flex;justify-content:space-between;flex-wrap:wrap;gap:.5rem}" +
+  "footer a{color:var(--accent)}"
+
+fun sortPostsNewestFirst(posts) {
+  # Simple insertion sort (small read-only blog post list; deterministic).
+  var out = [], i = 0, n = posts.size()
+  while i < n {
+    var p = posts[i]
+    out.push(p)
+    var j = out.size() - 1
+    while j > 0 {
+      var prev = out[j - 1]
+      var swap = prev.date < p.date || (prev.date == p.date && prev.slug < p.slug)
+      if !swap { break }
+      out[j] = prev
+      out[j - 1] = p
+      j = j - 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+fun createCms(siteConfig, store, deps) {
+  var http = deps.http
+  var routerMod = deps.router
+  var mdMod = deps.markdown
+  var viewsMod = deps.views
+  fun escapeHtml(s) = routerMod.escapeHtml(s)
+  fun escapeXml(s) = routerMod.escapeXml(s)
+
+  var siteTitle = if siteConfig.has("title") then siteConfig["title"] else "rbt-os / Dinah"
+  var siteDesc = if siteConfig.has("description") then siteConfig["description"] else "Zero-ambient-authority capability blog powered by rbt-os and Dinah."
+  var baseUrl = if siteConfig.has("baseUrl") then siteConfig["baseUrl"] else "https://example.invalid"
+
+  fun loadPosts() {
+    var slugs = store.listPosts()
+    var posts = [], i = 0, n = slugs.size()
+    while i < n {
+      var rawSlug = slugs[i]
+      var safe = sanitizeSlug(rawSlug)
+      if safe neq null {
+        var raw = store.readPost(safe)
+        if raw neq null {
+          var parsed = mdMod.parseFrontmatter(raw)
+          var meta = parsed.meta
+          var slug = if meta.has("slug") && sanitizeSlug(meta["slug"]) neq null then meta["slug"] else safe
+          var title = if meta.has("title") then meta["title"] else slug
+          var date = if meta.has("date") then meta["date"] else "1970-01-01"
+          var summary = if meta.has("summary") then meta["summary"] else ""
+          var author = if meta.has("author") then meta["author"] else "rbt-os"
+          var tags = if meta.has("tags") then meta["tags"] else []
+          posts.push({slug, fileSlug: safe, title, date, summary, author, tags, body: parsed.body})
+        }
+      }
+      i = i + 1
+    }
+    sortPostsNewestFirst(posts)
+  }
+
+  var posts = loadPosts()
+
+  fun findPost(slug) {
+    var i = 0, n = posts.size()
+    while i < n {
+      if posts[i].slug == slug { return posts[i] }
+      i = i + 1
+    }
+    null
+  }
+
+  fun pageShell(title, canonicalPath, bodyHtml) {
+    var fullTitle = escapeHtml(title)
+    var canonical = escapeHtml(baseUrl + canonicalPath)
+    "<!doctype html>\n<html lang=\"en\"><head>" +
+    "<meta charset=\"utf-8\">" +
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+    "<title>" + fullTitle + "</title>" +
+    "<link rel=\"canonical\" href=\"" + canonical + "\">" +
+    "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"" + escapeHtml(siteTitle) + "\" href=\"/rss.xml\">" +
+    "<style>" + embeddedCss() + "</style>" +
+    "<link rel=\"stylesheet\" href=\"/media/style.css\">" +
+    "</head><body><div class=\"wrap\">" +
+    "<header><div><div class=\"brand\"><a href=\"/\">" + escapeHtml(siteTitle) + "</a></div>" +
+    "<p class=\"tagline\">" + escapeHtml(siteDesc) + "</p></div>" +
+    "<nav><a href=\"/\">Posts</a><a href=\"/rss.xml\">RSS</a><a href=\"/healthz\">Health</a></nav></header>" +
+    "<main>" + bodyHtml + "</main>" +
+    "<footer><span>Powered by rbt-os / Dinah</span>" +
+    "<span>Zero ambient authority &middot; <a href=\"/rss.xml\">RSS 2.0</a></span></footer>" +
+    "</div></body></html>\n"
+  }
+
+  fun renderIndex() {
+    var html = ""
+    var i = 0, n = posts.size()
+    while i < n {
+      var p = posts[i]
+      var tagHtml = "", ti = 0, tn = p.tags.size()
+      while ti < tn {
+        tagHtml = tagHtml + "<span class=\"tag\">" + escapeHtml(p.tags[ti]) + "</span>"
+        ti = ti + 1
+      }
+      html = html +
+        "<section class=\"card\">" +
+        "<h2><a href=\"/posts/" + escapeHtml(p.slug) + "\">" + escapeHtml(p.title) + "</a></h2>" +
+        "<div class=\"meta\">" + escapeHtml(p.date) + " &middot; " + escapeHtml(p.author) + "</div>" +
+        "<p>" + escapeHtml(p.summary) + "</p>" +
+        (if tagHtml.size() > 0 then "<div>" + tagHtml + "</div>" else "") +
+        "</section>\n"
+      i = i + 1
+    }
+    pageShell(siteTitle, "/", html)
+  }
+
+  fun renderPost(p) {
+    var tagHtml = "", ti = 0, tn = p.tags.size()
+    while ti < tn {
+      tagHtml = tagHtml + "<span class=\"tag\">" + escapeHtml(p.tags[ti]) + "</span>"
+      ti = ti + 1
+    }
+    var body =
+      "<p><a href=\"/\">&larr; All posts</a></p>" +
+      "<article>" +
+      "<h1>" + escapeHtml(p.title) + "</h1>" +
+      "<div class=\"meta\">" + escapeHtml(p.date) + " &middot; " + escapeHtml(p.author) +
+      (if tagHtml.size() > 0 then " &middot; " + tagHtml else "") +
+      "</div>" +
+      mdMod.renderMarkdown(p.body) +
+      "</article>"
+    pageShell(p.title + " — " + siteTitle, "/posts/" + p.slug, body)
+  }
+
+  fun renderRss() {
+    var xml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+      "<rss version=\"2.0\">\n<channel>\n" +
+      "<title>" + escapeXml(siteTitle) + "</title>\n" +
+      "<link>" + escapeXml(baseUrl + "/") + "</link>\n" +
+      "<description>" + escapeXml(siteDesc) + "</description>\n" +
+      "<generator>rbt-os / Dinah</generator>\n"
+    var i = 0, n = posts.size()
+    while i < n {
+      var p = posts[i]
+      var link = baseUrl + "/posts/" + p.slug
+      xml = xml +
+        "<item>\n" +
+        "<title>" + escapeXml(p.title) + "</title>\n" +
+        "<link>" + escapeXml(link) + "</link>\n" +
+        "<guid isPermaLink=\"true\">" + escapeXml(link) + "</guid>\n" +
+        "<pubDate>" + escapeXml(p.date) + "</pubDate>\n" +
+        "<description>" + escapeXml(p.summary) + "</description>\n" +
+        "</item>\n"
+      i = i + 1
+    }
+    xml + "</channel>\n</rss>\n"
+  }
+
+  var router = routerMod.createRouter()
+
+  router.get("/", (req, params) -> do {
+    var html = renderIndex().utf8()
+    http.makeResponse(200, "text/html; charset=utf-8", html, {
+      "Cache-Control" => "public, max-age=60"
+    })
+  })
+
+  router.get("/posts/:slug", (req, params) -> do {
+    var slug = sanitizeSlug(params["slug"])
+    if slug eq null {
+      return http.makeResponse(400, "text/plain; charset=utf-8", "400 Bad Request\n".utf8(), null)
+    }
+    var p = findPost(slug)
+    if p eq null {
+      return http.makeResponse(404, "text/plain; charset=utf-8", "404 Not Found\n".utf8(), null)
+    }
+    var html = renderPost(p).utf8()
+    http.makeResponse(200, "text/html; charset=utf-8", html, {
+      "Cache-Control" => "public, max-age=300"
+    })
+  })
+
+  router.get("/rss.xml", (req, params) -> do {
+    var xml = renderRss().utf8()
+    http.makeResponse(200, "application/rss+xml; charset=utf-8", xml, {
+      "Cache-Control" => "public, max-age=300"
+    })
+  })
+
+  router.get("/healthz", (req, params) -> do {
+    var json = "{\"ok\":true,\"engine\":\"rbt-os/dinah\",\"posts\":" + posts.size() + "}\n"
+    http.makeResponse(200, "application/json; charset=utf-8", json.utf8(), {
+      "Cache-Control" => "no-store"
+    })
+  })
+
+  router.get("/media/*path", (req, params) -> do {
+    var rel = sanitizeMediaPath(params["path"])
+    if rel eq null {
+      return http.makeResponse(400, "text/plain; charset=utf-8", "400 Bad Request\n".utf8(), null)
+    }
+    var stat = store.statMedia(rel)
+    if stat eq null {
+      return http.makeResponse(404, "text/plain; charset=utf-8", "404 Not Found\n".utf8(), null)
+    }
+    var data = store.readMedia(rel)
+    if data eq null {
+      return http.makeResponse(404, "text/plain; charset=utf-8", "404 Not Found\n".utf8(), null)
+    }
+    var total = data.size()
+    var etag = computeEtag(data)
+    var mime = mimeType(rel)
+
+    var inm = if req.headers.has("if-none-match") then req.headers["if-none-match"] else null
+    if etagMatches(inm, etag) {
+      return http.makeResponse(304, null, "".utf8(), {
+        "ETag" => etag,
+        "Cache-Control" => "public, max-age=3600"
+      })
+    }
+
+    var rangeHdr = if req.headers.has("range") then req.headers["range"] else null
+    if rangeHdr neq null {
+      var parsedRange = parseRange(rangeHdr, total)
+      if parsedRange eq null || !parsedRange.ok {
+        return http.makeResponse(416, "text/plain; charset=utf-8", "416 Range Not Satisfiable\n".utf8(), {
+          "Content-Range" => "bytes */" + total,
+          "ETag" => etag
+        })
+      }
+      var part = if viewsMod neq null then
+        viewsMod.fromBytes(data).slice(parsedRange.start, parsedRange.end - parsedRange.start + 1)
+      else http.sliceBytes(data, parsedRange.start, parsedRange.end + 1)
+      return http.makeResponse(206, mime, part, {
+        "ETag" => etag,
+        "Content-Range" => "bytes " + parsedRange.start + "-" + parsedRange.end + "/" + total,
+        "Cache-Control" => "public, max-age=3600"
+      })
+    }
+
+    http.makeResponse(200, mime, data, {
+      "ETag" => etag,
+      "Cache-Control" => "public, max-age=3600"
+    })
+  })
+
+  object {
+    router() = router
+    handle(req) = router.dispatch(req)
+    postCount() = posts.size()
+    posts() = posts
+  }
+}
+
+object {
+  mimeType(relPath) = mimeType(relPath)
+  sanitizeMediaPath(rawPath) = sanitizeMediaPath(rawPath)
+  sanitizeSlug(slug) = sanitizeSlug(slug)
+  parseRange(headerVal, total) = parseRange(headerVal, total)
+  computeEtag(buf) = computeEtag(buf)
+  etagMatches(ifNoneMatch, etag) = etagMatches(ifNoneMatch, etag)
+  createCms(siteConfig, store, deps) = createCms(siteConfig, store, deps)
+}

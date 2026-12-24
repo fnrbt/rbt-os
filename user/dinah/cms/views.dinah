@@ -1,0 +1,747 @@
+# Zero-copy Dinah shape(...) views and lazy chained transform pipeline.
+# Zero ambient authority, zero external requires.
+#
+# Provides:
+#   - byteView(buf, start, end): flat [buf, start, end] ByteView shape
+#     * slice(off, len) fuses flat via payloadOf -> O(1), zero copy
+#     * equals / equalsIgnoreCase / startsWith / indexOf / trim / utf8 / toBytes
+#     * eachSpan(fn) yields (buf, off, len) directly to sinks
+#   - Chained lazy transforms sharing the uniform view protocol:
+#     * unchunk()             HTTP/1.1 Transfer-Encoding: chunked decoder (zero-copy spans)
+#     * chunked(chunkSize)    HTTP/1.1 chunked encoder (header + original span + CRLF)
+#     * charset(name)         utf-8, ascii, latin1/iso-8859-1 -> UTF-8
+#     * compress(algo)        "deflate-stored" (RFC 1951 BTYPE=00) or "rle"
+#     * decompress(algo)      matching reversible decoder
+#     * concat(other)         multi-span zero-copy rope/iovec
+#   - parseMessageView(rawBytes): zero-copy HttpMessage + HeadersView shapes
+#     * m.method(), m.target(), m.path(), m.query(), m.version(), m.body()
+#     * m.headers().get("content-type"), m.header().get(...),
+#       and dynamic cached camelCase accessors (m.headers().contentType,
+#       m.headers().host, m.headers().range, m.headers().ifNoneMatch, ...)
+
+var MAX_VIEW_HDR_BYTES = 16384
+var MAX_VIEW_REQ_LINE  = 2048
+
+fun lowerByte(b) = if b >= 65 && b <= 90 then b + 32 else b
+
+fun toLowerAscii(s) {
+  var out = "".utf8(), i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c < 128 { out.u8(lowerByte(c)) }
+    else { return out.utf8() + s.slice(i, n) }
+    i = i + 1
+  }
+  out.utf8()
+}
+
+# Convert camelCase (e.g. "contentType", "ifNoneMatch") to lowercase kebab-case
+# UTF-8 byte sequence (e.g. "content-type", "if-none-match"). Cached once per
+# header name on HeadersView's shape!
+fun camelToKebabBytes(name) {
+  var out = "".utf8(), i = 0, n = name.size()
+  while i < n {
+    var c = name.codePointAt(i)
+    if c >= 65 && c <= 90 {
+      if i > 0 { out.u8(45) }
+      out.u8(c + 32)
+    } else if c < 128 {
+      out.u8(c)
+    } else {
+      out.append(name.slice(i, i + 1).utf8())
+    }
+    i = i + 1
+  }
+  out
+}
+
+fun sliceBufCopy(buf, start, end) {
+  var out = "".utf8(), i = start
+  while i < end { out.u8(buf[i]); i = i + 1 }
+  out
+}
+
+fun findSpanBytes(buf, start, end, b) {
+  var i = start
+  while i < end {
+    if buf[i] == b { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fun matchBytesExact(buf, start, end, patBytes) {
+  var pn = patBytes.size()
+  if end - start != pn { return false }
+  var i = 0
+  while i < pn {
+    if buf[start + i] != patBytes[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fun matchBytesCI(buf, start, end, patBytes) {
+  var pn = patBytes.size()
+  if end - start != pn { return false }
+  var i = 0
+  while i < pn {
+    if lowerByte(buf[start + i]) != lowerByte(patBytes[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fun startsWithBytes(buf, start, end, patBytes) {
+  var pn = patBytes.size()
+  if end - start < pn { return false }
+  var i = 0
+  while i < pn {
+    if buf[start + i] != patBytes[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fun hexDigitByte(v) = if v < 10 then 48 + v else 87 + v
+
+fun hexValByte(b) {
+  if b >= 48 && b <= 57 { return b - 48 }
+  if b >= 65 && b <= 70 { return b - 55 }
+  if b >= 97 && b <= 102 { return b - 87 }
+  -1
+}
+
+fun formatChunkHeader(n) {
+  var digits = "".utf8()
+  if n == 0 {
+    digits.u8(48)
+  } else {
+    var tmp = [], v = n
+    while v > 0 {
+      tmp.push(hexDigitByte(v & 15))
+      v = v >> 4
+    }
+    var i = tmp.size() - 1
+    while i >= 0 { digits.u8(tmp[i]); i = i - 1 }
+  }
+  digits.u8(13).u8(10)
+  digits
+}
+
+var CRLF_BYTES = "\r\n".utf8()
+var ZERO_CHUNK_BYTES = "0\r\n\r\n".utf8()
+
+# Collect any view into a single fresh byte buffer (materializes only when asked).
+fun collectViewBytes(view) {
+  var out = "".utf8()
+  view.eachSpan((buf, off, len) -> do {
+    var i = off, end = off + len
+    while i < end { out.u8(buf[i]); i = i + 1 }
+  })
+  out
+}
+
+# Validate strict UTF-8 / ASCII on a materialized buffer or decode via .utf8().
+fun utf8OfView(view) = collectViewBytes(view).utf8()
+
+# Compute logical byte size of a lazy view without allocating a full copy.
+fun sizeOfView(view) {
+  var total = 0
+  view.eachSpan((buf, off, len) -> do {
+    total = total + len
+  })
+  total
+}
+
+# ----------------------------------------------------------------------------
+# Codec helpers for lazy compress/decompress stages
+# ----------------------------------------------------------------------------
+fun rleEncodeSpan(buf, off, len) {
+  var out = "".utf8(), i = off, end = off + len
+  while i < end {
+    var b = buf[i]
+    var run = 1
+    while i + run < end && run < 128 && buf[i + run] == b {
+      run = run + 1
+    }
+    if run >= 2 {
+      out.u8(0x80 | (run - 1)).u8(b)
+      i = i + run
+    } else {
+      var litStart = i
+      var litLen = 0
+      while i < end && litLen < 128 {
+        if i + 1 < end && buf[i + 1] == buf[i] { break }
+        i = i + 1
+        litLen = litLen + 1
+      }
+      out.u8(litLen - 1)
+      var j = 0
+      while j < litLen { out.u8(buf[litStart + j]); j = j + 1 }
+    }
+  }
+  out
+}
+
+fun rleDecodeStream(emit, sink) {
+  # Streaming RLE decoder across arbitrary chunk boundaries:
+  #   state 0 = read control byte
+  #   state 1 = waiting for run value byte (pending = run count)
+  #   state 2 = remaining literal bytes (pending = literal count remaining)
+  var state = 0, pending = 0
+  emit((buf, off, len) -> do {
+    var i = off, end = off + len
+    while i < end {
+      if state == 0 {
+        var ctrl = buf[i]
+        i = i + 1
+        if (ctrl & 0x80) != 0 {
+          pending = (ctrl & 0x7f) + 1
+          state = 1
+        } else {
+          pending = ctrl + 1
+          state = 2
+        }
+      } else if state == 1 {
+        var val = buf[i]
+        i = i + 1
+        var expanded = "".utf8(), k = 0
+        while k < pending { expanded.u8(val); k = k + 1 }
+        sink(expanded, 0, pending)
+        state = 0; pending = 0
+      } else {
+        var avail = end - i
+        var take = if avail < pending then avail else pending
+        # Zero-copy literal span directly from the input buffer!
+        sink(buf, i, take)
+        i = i + take
+        pending = pending - take
+        if pending == 0 { state = 0 }
+      }
+    }
+  })
+  if state != 0 { throw "rle: truncated stream" }
+}
+
+# ----------------------------------------------------------------------------
+# Shared lazy transform pipeline shape (any emitter: fn(sink))
+# ----------------------------------------------------------------------------
+var streamViewShape = null
+var byteViewShape = null
+
+fun makeStreamView(emitter) = streamViewShape.create(emitter)
+fun byteView(buf, start, end) {
+  var n = buf.size()
+  if start < 0 { start = 0 }
+  if end > n { end = n }
+  if end < start { end = start }
+  byteViewShape.create([buf, start, end])
+}
+
+fun attachPipelineMethods(name, getEachSpan) {
+  if name == "toBytes" {
+    return payload -> collectViewBytes(getEachSpan(payload))
+  }
+  if name == "utf8" {
+    return payload -> utf8OfView(getEachSpan(payload))
+  }
+  if name == "concat" {
+    return (payload, other) -> makeStreamView(sink -> do {
+      getEachSpan(payload)(sink)
+      other.eachSpan(sink)
+    })
+  }
+  if name == "unchunk" {
+    return payload -> makeStreamView(sink -> do {
+      # First try direct single-span path without copying; if input spans
+      # multiple chunks, materialize minimal framing window.
+      var spans = []
+      getEachSpan(payload)((buf, off, len) -> do {
+        spans.push([buf, off, len])
+      })
+      var buf = null, pos = 0, end = 0
+      if spans.size() == 1 {
+        buf = spans[0][0]; pos = spans[0][1]; end = pos + spans[0][2]
+      } else {
+        buf = "".utf8()
+        var si = 0
+        while si < spans.size() {
+          var sp = spans[si], j = sp[1], spEnd = sp[1] + sp[2]
+          while j < spEnd { buf.u8(sp[0][j]); j = j + 1 }
+          si = si + 1
+        }
+        pos = 0; end = buf.size()
+      }
+      while pos < end {
+        var cr = findSpanBytes(buf, pos, end, 13)
+        if cr < 0 || cr + 1 >= end || buf[cr + 1] != 10 {
+          throw "unchunk: malformed chunk size line"
+        }
+        var sz = 0, hi = pos
+        if hi == cr { throw "unchunk: empty chunk size" }
+        while hi < cr {
+          var b = buf[hi]
+          if b == 59 { break } # ignore chunk extensions (;...)
+          var d = hexValByte(b)
+          if d < 0 { throw "unchunk: invalid hex digit" }
+          sz = (sz << 4) | d
+          hi = hi + 1
+        }
+        pos = cr + 2
+        if sz == 0 {
+          if pos + 2 > end || buf[pos] != 13 || buf[pos + 1] != 10 {
+            throw "unchunk: missing final CRLF"
+          }
+          break
+        }
+        if pos + sz + 2 > end { throw "unchunk: truncated chunk data" }
+        # Zero-copy yield directly from original buffer!
+        sink(buf, pos, sz)
+        pos = pos + sz
+        if buf[pos] != 13 || buf[pos + 1] != 10 {
+          throw "unchunk: missing chunk CRLF"
+        }
+        pos = pos + 2
+      }
+    })
+  }
+  if name == "chunked" {
+    return (payload, chunkSize) -> do {
+      var maxChunk = if chunkSize eq null || chunkSize <= 0 then 4096 else chunkSize
+      makeStreamView(sink -> do {
+        getEachSpan(payload)((buf, off, len) -> do {
+          var cur = off, end = off + len
+          while cur < end {
+            var take = end - cur
+            if take > maxChunk { take = maxChunk }
+            var hdr = formatChunkHeader(take)
+            sink(hdr, 0, hdr.size())
+            # Zero-copy original payload span!
+            sink(buf, cur, take)
+            sink(CRLF_BYTES, 0, 2)
+            cur = cur + take
+          }
+        })
+        sink(ZERO_CHUNK_BYTES, 0, 5)
+      })
+    }
+  }
+  if name == "charset" {
+    return (payload, charsetName) -> do {
+      var norm = toLowerAscii(charsetName)
+      if norm == "utf-8" || norm == "utf8" {
+        return makeStreamView(sink -> getEachSpan(payload)(sink))
+      }
+      if norm == "ascii" {
+        return makeStreamView(sink -> getEachSpan(payload)((buf, off, len) -> do {
+          var i = off, end = off + len
+          while i < end {
+            if buf[i] >= 128 { throw "charset: non-ASCII byte" }
+            i = i + 1
+          }
+          sink(buf, off, len)
+        }))
+      }
+      if norm == "latin1" || norm == "iso-8859-1" {
+        return makeStreamView(sink -> getEachSpan(payload)((buf, off, len) -> do {
+          var i = off, end = off + len, runStart = off
+          while i < end {
+            var b = buf[i]
+            if b >= 128 {
+              if i > runStart { sink(buf, runStart, i - runStart) }
+              var pair = "".utf8().u8(0xc0 | (b >> 6)).u8(0x80 | (b & 63))
+              sink(pair, 0, 2)
+              runStart = i + 1
+            }
+            i = i + 1
+          }
+          if end > runStart { sink(buf, runStart, end - runStart) }
+        }))
+      }
+      throw "charset: unsupported encoding: " + charsetName
+    }
+  }
+  if name == "compress" {
+    return (payload, algo) -> do {
+      var norm = toLowerAscii(algo)
+      if norm == "deflate-stored" {
+        return makeStreamView(sink -> do {
+          var spans = []
+          getEachSpan(payload)((buf, off, len) -> do {
+            if len > 0 { spans.push([buf, off, len]) }
+          })
+          if spans.size() == 0 {
+            var emptyHdr = "".utf8().u8(1).u16le(0).u16le(0xffff)
+            sink(emptyHdr, 0, 5)
+          } else {
+            var si = 0, last = spans.size() - 1
+            while si <= last {
+              var sp = spans[si], buf = sp[0], off = sp[1], len = sp[2]
+              var cur = off, end = off + len
+              while cur < end {
+                var take = end - cur
+                if take > 65535 { take = 65535 }
+                var isLast = if si == last && cur + take == end then 1 else 0
+                var hdr = "".utf8().u8(isLast).u16le(take).u16le(take ^ 0xffff)
+                sink(hdr, 0, 5)
+                # Zero-copy original payload span!
+                sink(buf, cur, take)
+                cur = cur + take
+              }
+              si = si + 1
+            }
+          }
+        })
+      }
+      if norm == "rle" {
+        return makeStreamView(sink -> do {
+          getEachSpan(payload)((buf, off, len) -> do {
+            if len > 0 {
+              var enc = rleEncodeSpan(buf, off, len)
+              sink(enc, 0, enc.size())
+            }
+          })
+        })
+      }
+      throw "compress: unsupported algorithm: " + algo
+    }
+  }
+  if name == "decompress" {
+    return (payload, algo) -> do {
+      var norm = toLowerAscii(algo)
+      if norm == "deflate-stored" {
+        return makeStreamView(sink -> do {
+          var spans = []
+          getEachSpan(payload)((buf, off, len) -> do {
+            if len > 0 { spans.push([buf, off, len]) }
+          })
+          var buf = null, pos = 0, end = 0
+          if spans.size() == 1 {
+            buf = spans[0][0]; pos = spans[0][1]; end = pos + spans[0][2]
+          } else {
+            buf = "".utf8()
+            var si = 0
+            while si < spans.size() {
+              var sp = spans[si], j = sp[1], spEnd = sp[1] + sp[2]
+              while j < spEnd { buf.u8(sp[0][j]); j = j + 1 }
+              si = si + 1
+            }
+            pos = 0; end = buf.size()
+          }
+          while pos < end {
+            if pos + 5 > end { throw "deflate-stored: truncated header" }
+            var bhdr = buf[pos]
+            var btype = (bhdr >> 1) & 3
+            if btype != 0 { throw "deflate-stored: expected stored block" }
+            var len = buf[pos + 1] | (buf[pos + 2] << 8)
+            var nlen = buf[pos + 3] | (buf[pos + 4] << 8)
+            if (len ^ nlen) != 0xffff { throw "deflate-stored: length check mismatch" }
+            pos = pos + 5
+            if pos + len > end { throw "deflate-stored: truncated block" }
+            if len > 0 {
+              # Zero-copy inner payload span!
+              sink(buf, pos, len)
+            }
+            pos = pos + len
+            if (bhdr & 1) != 0 { break }
+          }
+        })
+      }
+      if norm == "rle" {
+        return makeStreamView(sink -> rleDecodeStream(getEachSpan(payload), sink))
+      }
+      throw "decompress: unsupported algorithm: " + algo
+    }
+  }
+  null
+}
+
+# ----------------------------------------------------------------------------
+# StreamView shape (for lazy chained transform stages)
+# ----------------------------------------------------------------------------
+streamViewShape = shape((name, setter) -> do {
+  if setter { throw "StreamView is immutable" }
+  if name == "eachSpan" {
+    return (emitter, sink) -> emitter(sink)
+  }
+  if name == "size" {
+    return emitter -> do {
+      var total = 0
+      emitter((buf, off, len) -> do { total = total + len })
+      total
+    }
+  }
+  if name == "byteAt" {
+    return (emitter, idx) -> do {
+      var seen = 0, found = null
+      emitter((buf, off, len) -> do {
+        if found eq null && idx >= seen && idx < seen + len {
+          found = buf[off + (idx - seen)]
+        }
+        seen = seen + len
+      })
+      if found eq null { throw "byteAt out of bounds" }
+      found
+    }
+  }
+  if name == "slice" {
+    return (emitter, off, length) -> makeStreamView(sink -> do {
+      var wantStart = if off < 0 then 0 else off
+      var wantEnd = wantStart + (if length < 0 then 0 else length)
+      var pos = 0
+      emitter((buf, bOff, bLen) -> do {
+        var spStart = pos, spEnd = pos + bLen
+        if spEnd > wantStart && spStart < wantEnd {
+          var s = if spStart < wantStart then wantStart - spStart else 0
+          var e = if spEnd > wantEnd then wantEnd - spStart else bLen
+          sink(buf, bOff + s, e - s)
+        }
+        pos = spEnd
+      })
+    })
+  }
+  if name == "toBytes" {
+    return emitter -> do {
+      var out = "".utf8()
+      emitter((buf, off, len) -> do {
+        var i = off, end = off + len
+        while i < end { out.u8(buf[i]); i = i + 1 }
+      })
+      out
+    }
+  }
+  if name == "utf8" {
+    return emitter -> do {
+      var out = "".utf8()
+      emitter((buf, off, len) -> do {
+        var i = off, end = off + len
+        while i < end { out.u8(buf[i]); i = i + 1 }
+      })
+      out.utf8()
+    }
+  }
+  var piped = attachPipelineMethods(name, emitter -> (sink -> emitter(sink)))
+  if piped neq null { return piped }
+  throw "unknown StreamView method: " + name
+})
+
+# ----------------------------------------------------------------------------
+# ByteView shape: flat [buf, start, end], zero-copy, slice-fusing via payloadOf
+# ----------------------------------------------------------------------------
+byteViewShape = shape((name, setter) -> do {
+  if setter { throw "ByteView is immutable" }
+  if name == "size" {
+    return p -> p[2] - p[1]
+  }
+  if name == "byteAt" {
+    return (p, i) -> do {
+      var idx = p[1] + i
+      if idx < p[1] || idx >= p[2] { throw "ByteView byteAt out of bounds" }
+      p[0][idx]
+    }
+  }
+  if name == "slice" {
+    # Flat O(1) bounds fusion directly onto original backing buffer!
+    return (p, off, length) -> do {
+      var base = p[1], limit = p[2]
+      var s = base + (if off < 0 then 0 else off)
+      if s > limit { s = limit }
+      var e = s + (if length < 0 then 0 else length)
+      if e > limit { e = limit }
+      byteViewShape.create([p[0], s, e])
+    }
+  }
+  if name == "equals" {
+    return (p, str) -> matchBytesExact(p[0], p[1], p[2], str.utf8())
+  }
+  if name == "equalsIgnoreCase" {
+    return (p, str) -> matchBytesCI(p[0], p[1], p[2], str.utf8())
+  }
+  if name == "startsWith" {
+    return (p, str) -> startsWithBytes(p[0], p[1], p[2], str.utf8())
+  }
+  if name == "indexOf" {
+    return (p, b, fromIdx) -> do {
+      var start = p[1] + (if fromIdx < 0 then 0 else fromIdx)
+      var found = findSpanBytes(p[0], start, p[2], b)
+      if found < 0 then -1 else found - p[1]
+    }
+  }
+  if name == "trim" {
+    return p -> do {
+      var buf = p[0], s = p[1], e = p[2]
+      while s < e && (buf[s] == 32 || buf[s] == 9) { s = s + 1 }
+      while e > s && (buf[e - 1] == 32 || buf[e - 1] == 9) { e = e - 1 }
+      byteViewShape.create([buf, s, e])
+    }
+  }
+  if name == "utf8" {
+    return p -> sliceBufCopy(p[0], p[1], p[2]).utf8()
+  }
+  if name == "toBytes" {
+    return p -> sliceBufCopy(p[0], p[1], p[2])
+  }
+  if name == "eachSpan" {
+    return (p, sink) -> do {
+      if p[2] > p[1] { sink(p[0], p[1], p[2] - p[1]) }
+    }
+  }
+  var piped = attachPipelineMethods(name, p -> (sink -> do {
+    if p[2] > p[1] { sink(p[0], p[1], p[2] - p[1]) }
+  }))
+  if piped neq null { return piped }
+  throw "unknown ByteView method: " + name
+})
+
+# Fuse any ByteView sub-slice directly via payloadOf (O(1) flat bounds).
+fun sliceView(view, off, length) {
+  var p = byteViewShape.payloadOf(view)
+  if p neq null {
+    var base = p[1], limit = p[2]
+    var s = base + (if off < 0 then 0 else off)
+    if s > limit { s = limit }
+    var e = s + (if length < 0 then 0 else length)
+    if e > limit { e = limit }
+    return byteViewShape.create([p[0], s, e])
+  }
+  view.slice(off, length)
+}
+
+fun viewPayload(view) = byteViewShape.payloadOf(view)
+
+# ----------------------------------------------------------------------------
+# Zero-copy HeadersView shape over [buf, hdrStart, hdrEnd]
+# ----------------------------------------------------------------------------
+fun scanHeaderBytes(buf, hdrStart, hdrEnd, nameBytes) {
+  var pos = hdrStart
+  while pos < hdrEnd {
+    var cr = findSpanBytes(buf, pos, hdrEnd, 13)
+    var lineEnd = if cr < 0 then hdrEnd else cr
+    var colon = findSpanBytes(buf, pos, lineEnd, 58)
+    if colon > pos && matchBytesCI(buf, pos, colon, nameBytes) {
+      var vs = colon + 1, ve = lineEnd
+      while vs < ve && (buf[vs] == 32 || buf[vs] == 9) { vs = vs + 1 }
+      while ve > vs && (buf[ve - 1] == 32 || buf[ve - 1] == 9) { ve = ve - 1 }
+      return byteViewShape.create([buf, vs, ve])
+    }
+    if cr < 0 { break }
+    pos = cr + 2
+  }
+  null
+}
+
+var headersViewShape = shape((name, setter) -> do {
+  if setter { throw "HeadersView is immutable" }
+  if name == "get" {
+    return (p, headerName) -> do {
+      var pat = headerName.utf8()
+      scanHeaderBytes(p[0], p[1], p[2], pat)
+    }
+  }
+  # Dynamic cached header accessor: camelCase -> lowercase kebab-case once!
+  var pat = camelToKebabBytes(name)
+  p -> scanHeaderBytes(p[0], p[1], p[2], pat)
+})
+
+# ----------------------------------------------------------------------------
+# Zero-copy HttpMessage shape over [buf, lineStart, lineEnd, hdrStart, hdrEnd, bodyStart, bodyEnd]
+# ----------------------------------------------------------------------------
+fun splitRequestLine(p) {
+  var buf = p[0], s = p[1], e = p[2]
+  var sp1 = findSpanBytes(buf, s, e, 32)
+  if sp1 <= s { throw "malformed request line" }
+  var sp2 = findSpanBytes(buf, sp1 + 1, e, 32)
+  if sp2 <= sp1 + 1 || sp2 + 1 >= e { throw "malformed request line" }
+  [sp1, sp2]
+}
+
+var httpMessageShape = shape((name, setter) -> do {
+  if setter { throw "HttpMessage is immutable" }
+  if name == "method" {
+    return p -> do {
+      var sp = splitRequestLine(p)
+      byteViewShape.create([p[0], p[1], sp[0]])
+    }
+  }
+  if name == "target" {
+    return p -> do {
+      var sp = splitRequestLine(p)
+      byteViewShape.create([p[0], sp[0] + 1, sp[1]])
+    }
+  }
+  if name == "path" {
+    return p -> do {
+      var sp = splitRequestLine(p)
+      var ts = sp[0] + 1, te = sp[1]
+      var q = findSpanBytes(p[0], ts, te, 63)
+      byteViewShape.create([p[0], ts, if q < 0 then te else q])
+    }
+  }
+  if name == "query" {
+    return p -> do {
+      var sp = splitRequestLine(p)
+      var ts = sp[0] + 1, te = sp[1]
+      var q = findSpanBytes(p[0], ts, te, 63)
+      if q < 0 then byteViewShape.create([p[0], te, te])
+      else byteViewShape.create([p[0], q + 1, te])
+    }
+  }
+  if name == "version" {
+    return p -> do {
+      var sp = splitRequestLine(p)
+      byteViewShape.create([p[0], sp[1] + 1, p[2]])
+    }
+  }
+  if name == "body" {
+    return p -> byteViewShape.create([p[0], p[5], p[6]])
+  }
+  if name == "headers" || name == "header" {
+    return p -> headersViewShape.create([p[0], p[3], p[4]])
+  }
+  if name == "bodyOffset" {
+    return p -> p[5]
+  }
+  throw "unknown HttpMessage method: " + name
+})
+
+fun findHeaderEndBytes(buf) {
+  var n = buf.size(), i = 0
+  while i + 3 < n {
+    if buf[i] == 13 && buf[i + 1] == 10 &&
+       buf[i + 2] == 13 && buf[i + 3] == 10 {
+      return i + 4
+    }
+    i = i + 1
+  }
+  -1
+}
+
+# Single-pass zero-copy HTTP message view parser.
+# Returns HttpMessage shape instance or null if headers are incomplete/oversized.
+fun parseMessageView(rawBytes) {
+  var total = rawBytes.size()
+  if total == 0 { return null }
+  var bodyStart = findHeaderEndBytes(rawBytes)
+  if bodyStart < 0 || bodyStart > MAX_VIEW_HDR_BYTES { return null }
+  var hdrEnd = bodyStart - 2
+  var firstCr = findSpanBytes(rawBytes, 0, hdrEnd, 13)
+  if firstCr <= 0 || firstCr > MAX_VIEW_REQ_LINE { return null }
+  if firstCr + 1 >= bodyStart || rawBytes[firstCr + 1] != 10 { return null }
+  var hdrStart = firstCr + 2
+  if hdrStart > hdrEnd { hdrStart = hdrEnd }
+  httpMessageShape.create([rawBytes, 0, firstCr, hdrStart, hdrEnd, bodyStart, total])
+}
+
+object {
+  byteView(buf, start, end) = byteView(buf, start, end)
+  fromBytes(buf) = byteView(buf, 0, buf.size())
+  sliceView(view, off, length) = sliceView(view, off, length)
+  viewPayload(view) = viewPayload(view)
+  isByteView(v) = byteViewShape.payloadOf(v) neq null
+  parseMessageView(rawBytes) = parseMessageView(rawBytes)
+  byteViewShape() = byteViewShape
+  headersViewShape() = headersViewShape
+  httpMessageShape() = httpMessageShape
+  streamViewShape() = streamViewShape
+}

@@ -1,0 +1,103 @@
+require net, print, port, bundleText, mediaDir, httpUnit, routerUnit, markdownUnit, viewsUnit, cmsUnit, serverUnit
+
+# Host loopback TCP integration server for user/dinah/cms/.
+# Uses Dinah's explicit host net capability + read-only content directory grant.
+# Zero ambient authority inside cmsUnit / serverUnit / httpUnit / routerUnit.
+
+var http = httpUnit({})
+var router = routerUnit({})
+var markdown = markdownUnit({})
+var views = viewsUnit({})
+var cmsMod = cmsUnit({})
+var server = serverUnit({})
+
+fun splitLines(s) {
+  var out = [], start = 0, i = 0, n = s.size()
+  while i <= n {
+    if i == n || s.codePointAt(i) == 10 {
+      var item = s.slice(start, i)
+      if item.size() > 0 { out.push(item) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+# Read-only store backed by an explicitly granted directory capability
+# (posts/<slug>.md and media/<relPath>).
+var postList = splitLines(bundleText)
+var store = object {
+  listPosts() = postList
+  readPost(slug) {
+    try {
+      var data = mediaDir.readOrNull("posts/" + slug + ".md")
+      if data eq null then null else data.utf8()
+    } catch e {
+      null
+    }
+  }
+  readMedia(relPath) {
+    try {
+      mediaDir.readOrNull("media/" + relPath)
+    } catch e {
+      null
+    }
+  }
+  statMedia(relPath) {
+    try {
+      var data = mediaDir.readOrNull("media/" + relPath)
+      if data eq null then null else {size: data.size()}
+    } catch e {
+      null
+    }
+  }
+}
+
+# Adapt Dinah's native/sockets.dinah stream interface to server.dinah's tcp cap.
+fun makeTcpAdapter() = object {
+  listen(p) = net.listen("127.0.0.1", p)
+  accept(l) = l.accept()
+  recv(sock, maxBytes) {
+    var out = "".utf8(), i = 0
+    while i < maxBytes {
+      var b = if i == 0 then sock.read() else sock.tryRead()
+      if b eq null { break }
+      if b == -1 { break }
+      out.u8(b)
+      i = i + 1
+    }
+    out
+  }
+  send(sock, data) = sock.write(data)
+  close(sock) {
+    if sock neq null {
+      try { sock.close() } catch e { null }
+    }
+    null
+  }
+}
+
+fun log(msg) { print(msg + "\n") }
+
+var config = {
+  "title" => "rbt-os / Dinah",
+  "description" => "Zero-ambient-authority capability blog powered by rbt-os and Dinah.",
+  "baseUrl" => "http://127.0.0.1:" + port
+}
+var cms = cmsMod.createCms(config, store, {http, router, markdown, views})
+var portNum = 0
+var pi = 0
+while pi < port.size() {
+  portNum = portNum * 10 + (port.codePointAt(pi) - 48)
+  pi = pi + 1
+}
+
+server.serve(makeTcpAdapter(), req -> cms.handle(req), log, {
+  "http" => http,
+  "views" => views,
+  "port" => portNum,
+  "maxRequestsPerConn" => 8,
+  "maxConnections" => 0,
+  "onReady" => l -> print("READY http://127.0.0.1:" + l.port() + "\n")
+})

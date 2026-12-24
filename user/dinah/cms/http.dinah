@@ -1,0 +1,438 @@
+# Pure zero-authority HTTP/1.1 request parser and response builder.
+# Compatible with Racket host, native x64, and native rbt-os targets.
+
+var MAX_REQUEST_LINE = 2048
+var MAX_HEADERS_BYTES = 16384
+var MAX_HEADER_COUNT = 64
+
+fun toLowerAscii(s) {
+  var out = "".utf8(), i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c < 128 { out.u8(c) }
+    else { return out.utf8() + s.slice(i, n) }
+    i = i + 1
+  }
+  out.utf8()
+}
+
+fun trimAscii(s) {
+  var start = 0, end = s.size()
+  while start < end {
+    var c = s.codePointAt(start)
+    if c == 32 || c == 9 { start = start + 1 } else { break }
+  }
+  while end > start {
+    var c = s.codePointAt(end - 1)
+    if c == 32 || c == 9 { end = end - 1 } else { break }
+  }
+  s.slice(start, end)
+}
+
+fun hasCtl(s) {
+  var i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c < 32 || c == 127 { return true }
+    i = i + 1
+  }
+  false
+}
+
+fun hasCrLf(s) {
+  var i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c == 13 || c == 10 || c == 0 { return true }
+    i = i + 1
+  }
+  false
+}
+
+fun isTokenChar(c) {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+  c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 ||
+  c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 ||
+  c == 96 || c == 124 || c == 126
+}
+
+fun isValidToken(s) {
+  var n = s.size()
+  if n == 0 { return false }
+  var i = 0
+  while i < n {
+    if !isTokenChar(s.codePointAt(i)) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fun hexVal(c) {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  -1
+}
+
+# Strict %XX percent-decoding. Returns null on malformed escape, NUL byte,
+# or invalid UTF-8 sequence.
+fun percentDecode(s) {
+  var raw = s.utf8(), out = "".utf8(), i = 0, n = raw.size()
+  while i < n {
+    var b = raw[i]
+    if b == 37 {
+      if i + 2 >= n { return null }
+      var hi = hexVal(raw[i + 1]), lo = hexVal(raw[i + 2])
+      if hi < 0 || lo < 0 { return null }
+      var decoded = (hi << 4) | lo
+      if decoded == 0 { return null }
+      out.u8(decoded)
+      i = i + 3
+    } else {
+      if b == 0 { return null }
+      out.u8(b)
+      i = i + 1
+    }
+  }
+  try {
+    out.utf8()
+  } catch e {
+    null
+  }
+}
+
+fun containsTokenLower(headerVal, token) {
+  var lower = toLowerAscii(headerVal), n = lower.size(), i = 0
+  while i < n {
+    while i < n {
+      var c = lower.codePointAt(i)
+      if c == 44 || c == 32 || c == 9 { i = i + 1 } else { break }
+    }
+    var start = i
+    while i < n {
+      var c = lower.codePointAt(i)
+      if c == 44 || c == 32 || c == 9 { break }
+      i = i + 1
+    }
+    if lower.slice(start, i) == token { return true }
+  }
+  false
+}
+
+fun statusText(code) {
+  if code == 200 { return "OK" }
+  if code == 204 { return "No Content" }
+  if code == 206 { return "Partial Content" }
+  if code == 301 { return "Moved Permanently" }
+  if code == 302 { return "Found" }
+  if code == 304 { return "Not Modified" }
+  if code == 400 { return "Bad Request" }
+  if code == 403 { return "Forbidden" }
+  if code == 404 { return "Not Found" }
+  if code == 405 { return "Method Not Allowed" }
+  if code == 413 { return "Content Too Large" }
+  if code == 414 { return "URI Too Long" }
+  if code == 416 { return "Range Not Satisfiable" }
+  if code == 500 { return "Internal Server Error" }
+  if code == 501 { return "Not Implemented" }
+  if code == 505 { return "HTTP Version Not Supported" }
+  "Status"
+}
+
+# Locate end of HTTP header block ("\r\n\r\n"). Returns byte offset right
+# after the terminator, or -1 if incomplete.
+fun findHeaderEnd(rawBytes) {
+  var n = rawBytes.size(), i = 0
+  while i + 3 < n {
+    if rawBytes[i] == 13 && rawBytes[i + 1] == 10 &&
+       rawBytes[i + 2] == 13 && rawBytes[i + 3] == 10 {
+      return i + 4
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fun sliceBytes(buf, start, end) {
+  var out = "".utf8(), i = start
+  while i < end {
+    out.u8(buf[i])
+    i = i + 1
+  }
+  out
+}
+
+fun badRequest(status, error) = {ok: false, status, error}
+
+fun parseRequest(rawBytes) {
+  var total = rawBytes.size()
+  if total == 0 { return badRequest(400, "Empty request") }
+  var headerEnd = findHeaderEnd(rawBytes)
+  if headerEnd < 0 {
+    if total > MAX_HEADERS_BYTES { return badRequest(400, "Header block too large") }
+    return badRequest(400, "Incomplete request headers")
+  }
+  if headerEnd > MAX_HEADERS_BYTES {
+    return badRequest(400, "Header block too large")
+  }
+
+  # Reject NUL anywhere in header block.
+  var k = 0
+  while k < headerEnd {
+    if rawBytes[k] == 0 { return badRequest(400, "NUL byte in headers") }
+    k = k + 1
+  }
+
+  var headerText = try {
+    sliceBytes(rawBytes, 0, headerEnd - 2).utf8()
+  } catch e {
+    return badRequest(400, "Invalid UTF-8 in headers")
+  }
+
+  # Split header block strictly on CRLF.
+  var lines = [], pos = 0, len = headerText.size()
+  while pos < len {
+    var nl = pos
+    while nl < len {
+      var c = headerText.codePointAt(nl)
+      if c == 13 {
+        if nl + 1 >= len || headerText.codePointAt(nl + 1) != 10 {
+          return badRequest(400, "Bare CR in headers")
+        }
+        break
+      }
+      if c == 10 { return badRequest(400, "Bare LF in headers") }
+      nl = nl + 1
+    }
+    lines.push(headerText.slice(pos, nl))
+    pos = nl + 2
+  }
+
+  if lines.size() == 0 { return badRequest(400, "Missing request line") }
+  var reqLine = lines[0]
+  if reqLine.size() > MAX_REQUEST_LINE {
+    return badRequest(414, "URI Too Long")
+  }
+
+  # Request-line: METHOD SP request-target SP HTTP-version
+  var sp1 = -1, sp2 = -1, ri = 0, rlen = reqLine.size()
+  while ri < rlen {
+    var c = reqLine.codePointAt(ri)
+    if c == 32 {
+      if sp1 < 0 { sp1 = ri }
+      else if sp2 < 0 { sp2 = ri }
+      else { return badRequest(400, "Malformed request line") }
+    } else if c < 32 || c == 127 {
+      return badRequest(400, "Control character in request line")
+    }
+    ri = ri + 1
+  }
+  if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= rlen {
+    return badRequest(400, "Malformed request line")
+  }
+
+  var method = reqLine.slice(0, sp1)
+  var rawTarget = reqLine.slice(sp1 + 1, sp2)
+  var version = reqLine.slice(sp2 + 1, rlen)
+
+  if !isValidToken(method) { return badRequest(400, "Invalid HTTP method") }
+  if version != "HTTP/1.1" && version != "HTTP/1.0" {
+    return badRequest(400, "Unsupported HTTP version")
+  }
+  if rawTarget.size() > MAX_REQUEST_LINE {
+    return badRequest(414, "URI Too Long")
+  }
+  if rawTarget.codePointAt(0) != 47 {
+    return badRequest(400, "Only origin-form targets are supported")
+  }
+
+  # Split target into rawPath and query.
+  var qPos = -1, ti = 0, tlen = rawTarget.size()
+  while ti < tlen {
+    if rawTarget.codePointAt(ti) == 63 { qPos = ti; break }
+    ti = ti + 1
+  }
+  var rawPath = if qPos < 0 then rawTarget else rawTarget.slice(0, qPos)
+  var query = if qPos < 0 then "" else rawTarget.slice(qPos + 1, tlen)
+  var path = percentDecode(rawPath)
+  if path eq null { return badRequest(400, "Invalid percent-encoding in path") }
+  if hasCtl(path) { return badRequest(400, "Control character in path") }
+
+  # Parse headers (case-insensitive keys).
+  if lines.size() - 1 > MAX_HEADER_COUNT {
+    return badRequest(400, "Too many headers")
+  }
+  var headers = {=>}, hi = 1
+  while hi < lines.size() {
+    var line = lines[hi]
+    if line.size() > 0 {
+      var first = line.codePointAt(0)
+      if first == 32 || first == 9 {
+        return badRequest(400, "Obsolete header folding rejected")
+      }
+      var colon = -1, ci = 0, clen = line.size()
+      while ci < clen {
+        if line.codePointAt(ci) == 58 { colon = ci; break }
+        ci = ci + 1
+      }
+      if colon <= 0 { return badRequest(400, "Invalid header line") }
+      var hname = line.slice(0, colon)
+      if !isValidToken(hname) { return badRequest(400, "Invalid header name") }
+      var hval = trimAscii(line.slice(colon + 1, clen))
+      if hasCrLf(hval) { return badRequest(400, "Invalid header value") }
+      var key = toLowerAscii(hname)
+      if headers.has(key) {
+        headers[key] = headers[key] + ", " + hval
+      } else {
+        headers[key] = hval
+      }
+    }
+    hi = hi + 1
+  }
+
+  if version == "HTTP/1.1" && !headers.has("host") {
+    return badRequest(400, "Missing Host header")
+  }
+
+  var keepAlive = version == "HTTP/1.1"
+  if headers.has("connection") {
+    if containsTokenLower(headers["connection"], "close") {
+      keepAlive = false
+    } else if containsTokenLower(headers["connection"], "keep-alive") {
+      keepAlive = true
+    }
+  }
+
+  {
+    ok: true,
+    method,
+    rawTarget,
+    rawPath,
+    path,
+    query,
+    version,
+    headers,
+    keepAlive,
+    bodyOffset: headerEnd
+  }
+}
+
+fun makeResponse(status, contentType, body, extraHeaders) {
+  var bodyBytes = if body eq null then "".utf8()
+    else if body.size() == 0 then "".utf8()
+    else body
+  var hdrs = {=>}
+  if contentType neq null && contentType.size() > 0 {
+    hdrs["Content-Type"] = contentType
+  }
+  if extraHeaders neq null {
+    for k in extraHeaders {
+      hdrs[k] = extraHeaders[k]
+    }
+  }
+  {
+    status,
+    reason: statusText(status),
+    headers: hdrs,
+    body: bodyBytes,
+    isHead: false
+  }
+}
+
+fun toBytes(body) {
+  if body eq null { return "".utf8() }
+  body
+}
+
+fun formatResponseHeaders(res, isHead, bodyLen) {
+  var status = res.status
+  var reason = res.reason
+  var hdrs = res.headers
+
+  var out = "".utf8()
+  out.append(("HTTP/1.1 " + status + " " + reason + "\r\n").utf8())
+
+  var lowerSeen = {=>}
+  fun emitHeader(name, value) {
+    if value eq null { return }
+    var text = "" + value
+    if hasCrLf(name) || hasCrLf(text) { return }
+    lowerSeen[toLowerAscii(name)] = true
+    out.append((name + ": " + text + "\r\n").utf8())
+  }
+
+  emitHeader("Server", "rbt-os/Dinah")
+  emitHeader("X-Powered-By", "rbt-os + Dinah")
+
+  for k in hdrs {
+    var lk = toLowerAscii(k)
+    if lk != "server" && lk != "x-powered-by" && lk != "content-length" {
+      emitHeader(k, hdrs[k])
+    }
+  }
+
+  if !lowerSeen.has("accept-ranges") {
+    emitHeader("Accept-Ranges", "bytes")
+  }
+  if !lowerSeen.has("cache-control") {
+    emitHeader("Cache-Control", "public, max-age=60")
+  }
+  if !lowerSeen.has("connection") {
+    emitHeader("Connection", "close")
+  }
+  if status != 304 && status != 204 {
+    emitHeader("Content-Length", "" + bodyLen)
+  }
+
+  out.append("\r\n".utf8())
+  out
+}
+
+# Build a zero-copy concat rope/iovec view of [headerView, bodyView].
+# Streams headers and body slice directly via eachSpan without copying body bytes.
+fun formatResponseView(res, isHead, views) {
+  var status = res.status
+  var headOnly = isHead || res.isHead
+  var bodyRaw = res.body
+  var bodyLen = if bodyRaw eq null then 0 else bodyRaw.size()
+  var hdrBytes = formatResponseHeaders(res, headOnly, bodyLen)
+  var hdrView = views.fromBytes(hdrBytes)
+  if headOnly || status == 304 || status == 204 || bodyLen == 0 {
+    return hdrView
+  }
+  var bodyView = if views.isByteView(bodyRaw) then bodyRaw
+    else views.fromBytes(bodyRaw)
+  hdrView.concat(bodyView)
+}
+
+fun formatResponse(res, isHead) {
+  var status = res.status
+  var bodyBytes = toBytes(res.body)
+  var headOnly = isHead || res.isHead
+  var out = formatResponseHeaders(res, headOnly, bodyBytes.size())
+  if !headOnly && status != 304 && status != 204 && bodyBytes.size() > 0 {
+    out.append(bodyBytes)
+  }
+  out
+}
+
+object {
+  MAX_REQUEST_LINE() = MAX_REQUEST_LINE
+  MAX_HEADERS_BYTES() = MAX_HEADERS_BYTES
+  MAX_HEADER_COUNT() = MAX_HEADER_COUNT
+  toLowerAscii(s) = toLowerAscii(s)
+  trimAscii(s) = trimAscii(s)
+  hasCtl(s) = hasCtl(s)
+  hasCrLf(s) = hasCrLf(s)
+  percentDecode(s) = percentDecode(s)
+  statusText(code) = statusText(code)
+  findHeaderEnd(rawBytes) = findHeaderEnd(rawBytes)
+  sliceBytes(buf, start, end) = sliceBytes(buf, start, end)
+  parseRequest(rawBytes) = parseRequest(rawBytes)
+  parseMessageView(rawBytes, views) = views.parseMessageView(rawBytes)
+  makeResponse(status, contentType, body, extraHeaders) = makeResponse(status, contentType, body, extraHeaders)
+  formatResponse(res, isHead) = formatResponse(res, isHead)
+  formatResponseHeaders(res, isHead, bodyLen) = formatResponseHeaders(res, isHead, bodyLen)
+  formatResponseView(res, isHead, views) = formatResponseView(res, isHead, views)
+}

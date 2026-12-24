@@ -1,0 +1,417 @@
+require print, httpUnit, routerUnit, markdownUnit, viewsUnit, cmsUnit, serverUnit
+
+var http = httpUnit({})
+var routerMod = routerUnit({})
+var markdown = markdownUnit({})
+var views = viewsUnit({})
+var cmsMod = cmsUnit({})
+var server = serverUnit({})
+
+var passed = 0
+fun ok(cond, msg) {
+  if !cond {
+    print("FAIL: " + msg + "\n")
+    throw "test failed: " + msg
+  }
+  passed = passed + 1
+}
+
+fun contains(haystack, needle) {
+  var hn = haystack.size(), nn = needle.size()
+  if nn == 0 { return true }
+  if nn > hn { return false }
+  var i = 0
+  while i + nn <= hn {
+    if haystack.slice(i, i + nn) == needle { return true }
+    i = i + 1
+  }
+  false
+}
+
+fun bytesToText(b) = b.utf8()
+
+# ----------------------------------------------------------------------------
+# 1. HTTP/1.1 Parser & Response Builder
+# ----------------------------------------------------------------------------
+var req1 = http.parseRequest("GET /posts/hello-rbt-os?ref=home&x=1 HTTP/1.1\r\nHost: blog.test\r\nUser-Agent: DinahTest/1\r\nIf-None-Match: \"abc\"\r\nRange: bytes=0-9\r\nAccept: text/html\r\nConnection: keep-alive\r\n\r\n".utf8())
+ok(req1.ok, "parseRequest valid GET")
+ok(req1.method == "GET", "method GET")
+ok(req1.rawTarget == "/posts/hello-rbt-os?ref=home&x=1", "rawTarget preserved")
+ok(req1.path == "/posts/hello-rbt-os", "path split")
+ok(req1.query == "ref=home&x=1", "query split")
+ok(req1.version == "HTTP/1.1", "version 1.1")
+ok(req1.headers["host"] == "blog.test", "case-insensitive host")
+ok(req1.headers["user-agent"] == "DinahTest/1", "user-agent header")
+ok(req1.headers["if-none-match"] == "\"abc\"", "if-none-match header")
+ok(req1.headers["range"] == "bytes=0-9", "range header")
+ok(req1.headers["accept"] == "text/html", "accept header")
+ok(req1.keepAlive, "HTTP/1.1 keep-alive default")
+
+var reqClose = http.parseRequest("GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n".utf8())
+ok(reqClose.ok && !reqClose.keepAlive, "Connection: close disables keepAlive")
+
+var req10 = http.parseRequest("GET / HTTP/1.0\r\n\r\n".utf8())
+ok(req10.ok && !req10.keepAlive, "HTTP/1.0 works without Host and closes by default")
+
+var reqMissingHost = http.parseRequest("GET / HTTP/1.1\r\n\r\n".utf8())
+ok(!reqMissingHost.ok && reqMissingHost.status == 400, "HTTP/1.1 missing Host -> 400")
+
+var reqBareLf = http.parseRequest("GET / HTTP/1.1\nHost: a\r\n\r\n".utf8())
+ok(!reqBareLf.ok && reqBareLf.status == 400, "bare LF rejected -> 400")
+
+var reqBadPct = http.parseRequest("GET /media/%ZZ HTTP/1.1\r\nHost: a\r\n\r\n".utf8())
+ok(!reqBadPct.ok && reqBadPct.status == 400, "invalid percent-encoding -> 400")
+
+var reqNulPct = http.parseRequest("GET /media/foo%00bar HTTP/1.1\r\nHost: a\r\n\r\n".utf8())
+ok(!reqNulPct.ok && reqNulPct.status == 400, "NUL percent-encoding -> 400")
+
+var reqFold = http.parseRequest("GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n".utf8())
+ok(!reqFold.ok && reqFold.status == 400, "obs-fold rejected -> 400")
+
+var longPath = "/"
+var li = 0
+while li < 2100 { longPath = longPath + "a"; li = li + 1 }
+var reqLong = http.parseRequest(("GET " + longPath + " HTTP/1.1\r\nHost: a\r\n\r\n").utf8())
+ok(!reqLong.ok && reqLong.status == 414, "oversized request-line -> 414")
+
+var bigHdrs = "GET / HTTP/1.1\r\nHost: a\r\n"
+var bi = 0
+while bi < 300 { bigHdrs = bigHdrs + "X-Pad-" + bi + ": 012345678901234567890123456789012345678901234567890123456789\r\n"; bi = bi + 1 }
+bigHdrs = bigHdrs + "\r\n"
+var reqBigHdr = http.parseRequest(bigHdrs.utf8())
+ok(!reqBigHdr.ok && reqBigHdr.status == 400, "oversized header block -> 400")
+
+var reqPctTrav = http.parseRequest("GET /media/%2e%2e/secret HTTP/1.1\r\nHost: a\r\n\r\n".utf8())
+ok(reqPctTrav.ok && reqPctTrav.path == "/media/../secret", "percent-decoded traversal visible to sanitizer")
+
+var resObj = http.makeResponse(200, "text/plain; charset=utf-8", "hello".utf8(), {
+  "ETag" => "\"5-1\"",
+  "X-Evil" => "ok\r\nInjected: bad"
+})
+var wireGet = bytesToText(http.formatResponse(resObj, false))
+ok(contains(wireGet, "HTTP/1.1 200 OK\r\n"), "status line 200")
+ok(contains(wireGet, "Server: rbt-os/Dinah\r\n"), "Server header")
+ok(contains(wireGet, "X-Powered-By: rbt-os + Dinah\r\n"), "X-Powered-By header")
+ok(contains(wireGet, "Accept-Ranges: bytes\r\n"), "Accept-Ranges header")
+ok(contains(wireGet, "Content-Length: 5\r\n"), "Content-Length header")
+ok(contains(wireGet, "ETag: \"5-1\"\r\n"), "ETag header")
+ok(!contains(wireGet, "Injected: bad"), "CRLF injection stripped")
+ok(contains(wireGet, "\r\n\r\nhello"), "GET includes body")
+
+var wireHead = bytesToText(http.formatResponse(resObj, true))
+ok(contains(wireHead, "Content-Length: 5\r\n"), "HEAD preserves Content-Length")
+ok(!contains(wireHead, "\r\n\r\nhello"), "HEAD omits body")
+
+# ----------------------------------------------------------------------------
+# 2. Router & Escaping
+# ----------------------------------------------------------------------------
+ok(routerMod.escapeHtml("<a href=\"x\">'&'</a>") == "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;", "escapeHtml")
+ok(routerMod.escapeXml("<t a=\"1\">'&'</t>") == "&lt;t a=&quot;1&quot;&gt;&apos;&amp;&apos;&lt;/t&gt;", "escapeXml")
+
+var r = routerMod.createRouter()
+r.get("/", (req, p) -> http.makeResponse(200, "text/plain", "root".utf8(), null))
+r.get("/posts/:slug", (req, p) -> http.makeResponse(200, "text/plain", p["slug"].utf8(), null))
+r.get("/media/*path", (req, p) -> http.makeResponse(200, "text/plain", p["path"].utf8(), null))
+r.get("/boom", (req, p) -> do { throw "kaboom" })
+
+var d1 = r.dispatch({method: "GET", path: "/"})
+ok(d1.status == 200 && bytesToText(d1.body) == "root", "router literal GET")
+var d2 = r.dispatch({method: "HEAD", path: "/posts/abc"})
+ok(d2.status == 200 && d2.isHead && bytesToText(d2.body) == "abc", "router HEAD fallback to GET")
+var d3 = r.dispatch({method: "GET", path: "/media/img/a.png"})
+ok(d3.status == 200 && bytesToText(d3.body) == "img/a.png", "router wildcard capture")
+var d4 = r.dispatch({method: "GET", path: "/missing"})
+ok(d4.status == 404, "router 404")
+var d5 = r.dispatch({method: "POST", path: "/posts/abc"})
+ok(d5.status == 405 && d5.headers["Allow"] == "GET, HEAD", "router 405 with Allow")
+var d6 = r.dispatch({method: "GET", path: "/boom"})
+ok(d6.status == 500, "router 500 on thrown error")
+
+# ----------------------------------------------------------------------------
+# 3. Markdown & Frontmatter & XSS Safety
+# ----------------------------------------------------------------------------
+var rawPost = "---\ntitle: \"Hello <World>\"\ndate: 2026-12-20\nslug: hello-world\nsummary: A & B\ntags: [one, two]\nauthor: Alice\n---\n# Heading\n\n## Sub\n\n### Third\n\nParagraph with **bold**, *em*, `code <x>`, [ok](https://example.com) and [bad](javascript:alert(1)) and ![pic](/media/badge.svg).\n\n- item 1\n- item 2\n\n> quoted <script>alert(1)</script>\n\n```js\nvar x = 1 < 2;\n```\n"
+var fm = markdown.parseFrontmatter(rawPost)
+ok(fm.meta["title"] == "Hello <World>", "frontmatter title unquoted")
+ok(fm.meta["date"] == "2026-12-20", "frontmatter date")
+ok(fm.meta["slug"] == "hello-world", "frontmatter slug")
+ok(fm.meta["tags"].size() == 2 && fm.meta["tags"][0] == "one" && fm.meta["tags"][1] == "two", "frontmatter tags list")
+ok(fm.meta["author"] == "Alice", "frontmatter author")
+
+var html = markdown.renderMarkdown(fm.body)
+ok(contains(html, "<h1>Heading</h1>"), "h1")
+ok(contains(html, "<h2>Sub</h2>"), "h2")
+ok(contains(html, "<h3>Third</h3>"), "h3")
+ok(contains(html, "<strong>bold</strong>"), "bold")
+ok(contains(html, "<em>em</em>"), "italic")
+ok(contains(html, "<code>code &lt;x&gt;</code>"), "inline code escaped")
+ok(contains(html, "<a href=\"https://example.com\">ok</a>"), "safe link")
+ok(contains(html, "<a href=\"#\">bad</a>") && !contains(html, "javascript:"), "javascript: neutralized")
+ok(contains(html, "<img src=\"/media/badge.svg\" alt=\"pic\""), "image rendered")
+ok(contains(html, "<ul>\n<li>item 1</li>\n<li>item 2</li>\n</ul>"), "bullet list")
+ok(contains(html, "<blockquote><p>quoted &lt;script&gt;alert(1)&lt;/script&gt;</p></blockquote>"), "blockquote XSS escaped")
+ok(contains(html, "<pre><code class=\"language-js\">var x = 1 &lt; 2;</code></pre>"), "fenced code escaped")
+
+# ----------------------------------------------------------------------------
+# 4. CMS Routes, MIME, Path Traversal, ETag/304, Range/206
+# ----------------------------------------------------------------------------
+ok(cmsMod.mimeType("a.png") == "image/png", "mime png")
+ok(cmsMod.mimeType("a.jpg") == "image/jpeg", "mime jpg")
+ok(cmsMod.mimeType("a.jpeg") == "image/jpeg", "mime jpeg")
+ok(cmsMod.mimeType("a.gif") == "image/gif", "mime gif")
+ok(cmsMod.mimeType("a.webp") == "image/webp", "mime webp")
+ok(cmsMod.mimeType("a.svg") == "image/svg+xml", "mime svg")
+ok(cmsMod.mimeType("a.mp4") == "video/mp4", "mime mp4")
+ok(cmsMod.mimeType("a.webm") == "video/webm", "mime webm")
+ok(cmsMod.mimeType("a.css") == "text/css; charset=utf-8", "mime css")
+ok(cmsMod.mimeType("a.ico") == "image/x-icon", "mime ico")
+ok(cmsMod.mimeType("a.txt") == "text/plain; charset=utf-8", "mime txt")
+ok(cmsMod.mimeType("a.json") == "application/json; charset=utf-8", "mime json")
+
+ok(cmsMod.sanitizeMediaPath("../etc/passwd") eq null, "reject .. traversal")
+ok(cmsMod.sanitizeMediaPath("a/../../secret") eq null, "reject nested ..")
+ok(cmsMod.sanitizeMediaPath("foo\\bar") eq null, "reject backslash")
+ok(cmsMod.sanitizeMediaPath("/leading") eq null, "reject leading slash")
+ok(cmsMod.sanitizeMediaPath("a//b") eq null, "reject double slash")
+ok(cmsMod.sanitizeMediaPath("a/./b") eq null, "reject dot segment")
+ok(cmsMod.sanitizeMediaPath("img/badge.svg") == "img/badge.svg", "accept safe nested path")
+
+var fakePosts = {
+  "01-old" => "---\ntitle: Old Post\ndate: 2026-01-01\nslug: old-post\nsummary: Older & wiser\n---\nOld body",
+  "02-new" => "---\ntitle: New <Post>\ndate: 2026-12-20\nslug: new-post\nsummary: Latest update\n---\nNew **body**"
+}
+var fakeMedia = {
+  "hello.txt" => "0123456789abcdef".utf8(),
+  "badge.svg" => "<svg/>".utf8()
+}
+var fakeStore = object {
+  listPosts() = ["01-old", "02-new"]
+  readPost(slug) = if fakePosts.has(slug) then fakePosts[slug] else null
+  readMedia(rel) = if fakeMedia.has(rel) then fakeMedia[rel] else null
+  statMedia(rel) = if fakeMedia.has(rel) then {size: fakeMedia[rel].size()} else null
+}
+var cms = cmsMod.createCms({
+  "title" => "rbt-os / Dinah",
+  "description" => "Test & Demo",
+  "baseUrl" => "https://cms.test"
+}, fakeStore, {http, router: routerMod, markdown, views})
+
+fun dispatchRaw(raw) {
+  var req = http.parseRequest(raw.utf8())
+  if !req.ok { return http.makeResponse(req.status, "text/plain", req.error.utf8(), null) }
+  cms.handle(req)
+}
+
+var idxRes = dispatchRaw("GET / HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+var idxHtml = bytesToText(idxRes.body)
+ok(idxRes.status == 200, "index 200")
+ok(contains(idxHtml, "Powered by rbt-os / Dinah"), "index branding")
+ok(contains(idxHtml, "/rss.xml"), "index rss link")
+ok(contains(idxHtml, "New &lt;Post&gt;"), "index escapes post title")
+var newPos = 0, oldPos = 0, xi = 0
+while xi + 8 <= idxHtml.size() {
+  if idxHtml.slice(xi, xi + 8) == "new-post" && newPos == 0 { newPos = xi }
+  if idxHtml.slice(xi, xi + 8) == "old-post" && oldPos == 0 { oldPos = xi }
+  xi = xi + 1
+}
+ok(newPos > 0 && oldPos > 0 && newPos < oldPos, "index sorted newest-first")
+
+var postRes = dispatchRaw("GET /posts/new-post HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+var postHtml = bytesToText(postRes.body)
+ok(postRes.status == 200 && contains(postHtml, "<strong>body</strong>") && contains(postHtml, "canonical"), "post HTML rendered")
+
+var rssRes = dispatchRaw("GET /rss.xml HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+var rssXml = bytesToText(rssRes.body)
+ok(rssRes.status == 200 && rssRes.headers["Content-Type"] == "application/rss+xml; charset=utf-8", "rss content type")
+ok(contains(rssXml, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>") && contains(rssXml, "<rss version=\"2.0\">"), "rss 2.0 header")
+ok(contains(rssXml, "New &lt;Post&gt;") && contains(rssXml, "Older &amp; wiser"), "rss XML escaped")
+ok(contains(rssXml, "</channel>\n</rss>"), "rss closed properly")
+
+var hzRes = dispatchRaw("GET /healthz HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+ok(hzRes.status == 200 && bytesToText(hzRes.body) == "{\"ok\":true,\"engine\":\"rbt-os/dinah\",\"posts\":2}\n", "healthz JSON")
+
+var mRes = dispatchRaw("GET /media/hello.txt HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+ok(mRes.status == 200 && bytesToText(mRes.body) == "0123456789abcdef", "media 200")
+var etag = mRes.headers["ETag"]
+ok(etag neq null && etag.size() > 3, "media ETag emitted")
+
+var m304 = dispatchRaw("GET /media/hello.txt HTTP/1.1\r\nHost: cms.test\r\nIf-None-Match: " + etag + "\r\n\r\n")
+ok(m304.status == 304 && m304.body.size() == 0, "media 304 Not Modified")
+
+var m206 = dispatchRaw("GET /media/hello.txt HTTP/1.1\r\nHost: cms.test\r\nRange: bytes=4-9\r\n\r\n")
+ok(m206.status == 206 && bytesToText(m206.body) == "456789" && m206.headers["Content-Range"] == "bytes 4-9/16", "media 206 Range")
+
+var m206Suffix = dispatchRaw("GET /media/hello.txt HTTP/1.1\r\nHost: cms.test\r\nRange: bytes=-4\r\n\r\n")
+ok(m206Suffix.status == 206 && bytesToText(m206Suffix.body) == "cdef" && m206Suffix.headers["Content-Range"] == "bytes 12-15/16", "media 206 suffix Range")
+
+var m416 = dispatchRaw("GET /media/hello.txt HTTP/1.1\r\nHost: cms.test\r\nRange: bytes=99-120\r\n\r\n")
+ok(m416.status == 416 && m416.headers["Content-Range"] == "bytes */16", "media 416 bad Range")
+
+var mMulti = dispatchRaw("GET /media/hello.txt HTTP/1.1\r\nHost: cms.test\r\nRange: bytes=0-1, 4-5\r\n\r\n")
+ok(mMulti.status == 416, "media multi-range rejected -> 416")
+
+var t1 = dispatchRaw("GET /media/../etc/passwd HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+ok(t1.status == 400, "traversal ../ -> 400")
+var t2 = dispatchRaw("GET /media/%2e%2e/secret HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+ok(t2.status == 400, "traversal %2e%2e -> 400")
+var t3 = dispatchRaw("GET /media/foo%5cbar HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+ok(t3.status == 400, "traversal backslash -> 400")
+var t4 = dispatchRaw("GET /media/foo%00bar HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+ok(t4.status == 400, "traversal NUL -> 400")
+
+var mHead = dispatchRaw("HEAD /media/hello.txt HTTP/1.1\r\nHost: cms.test\r\n\r\n")
+var mHeadWire = bytesToText(http.formatResponse(mHead, true))
+ok(mHead.status == 200 && contains(mHeadWire, "Content-Length: 16\r\n") && !contains(mHeadWire, "0123456789abcdef"), "HEAD omits body preserves Content-Length")
+
+# ----------------------------------------------------------------------------
+# 5. Server Loop & Keep-Alive & Chunked Reads & Socket Teardown
+# ----------------------------------------------------------------------------
+var chunks = [
+  "GET /healthz HTTP/1.1\r\nHo".utf8(),
+  "st: cms.test\r\n\r\nGET /media/badge.svg HTTP/1.1\r\nHost: cms.test\r\nConnection: close\r\n\r\n".utf8()
+]
+var chunkIdx = 0, sent = "".utf8(), closed = false
+var fakeTcp = object {
+  listen(p) = 1
+  accept(l) = null
+  recv(s, max) {
+    if chunkIdx >= chunks.size() { return "".utf8() }
+    var c = chunks[chunkIdx]
+    chunkIdx = chunkIdx + 1
+    c
+  }
+  send(s, data) {
+    sent.append(data)
+    data.size()
+  }
+  close(s) { closed = true; null }
+}
+var servedCount = server.handleConnection(fakeTcp, 42, req -> cms.handle(req), null, http, 8, 16384, views)
+var sentText = bytesToText(sent)
+ok(servedCount == 2, "keep-alive served 2 pipelined requests")
+ok(closed, "defer closed client socket")
+ok(contains(sentText, "\"posts\":2") && contains(sentText, "<svg/>"), "both responses emitted cleanly")
+
+# ----------------------------------------------------------------------------
+# 6. Zero-Copy shape(...) Views & Chained Lazy Transform Pipeline
+# ----------------------------------------------------------------------------
+var rawMsg = ("POST /upload?mode=fast&v=1 HTTP/1.1\r\n" +
+              "Host: zero.test\r\n" +
+              "Content-Type: text/plain; charset=latin1\r\n" +
+              "If-None-Match: \"abc-123\"\r\n" +
+              "Range: bytes=2-5\r\n" +
+              "Transfer-Encoding: chunked\r\n\r\n" +
+              "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").utf8()
+var msg = views.parseMessageView(rawMsg)
+ok(msg neq null, "parseMessageView non-null")
+ok(msg.method().equals("POST"), "view method POST")
+ok(msg.target().equals("/upload?mode=fast&v=1"), "view target")
+ok(msg.path().equals("/upload"), "view path")
+ok(msg.query().equals("mode=fast&v=1"), "view query")
+ok(msg.version().equals("HTTP/1.1"), "view version")
+
+# Verify backing buffer identity (zero copy) on slices and headers.
+ok(views.viewPayload(msg.method())[0] eq rawMsg, "method shares exact raw buffer")
+ok(views.viewPayload(msg.path())[0] eq rawMsg, "path shares exact raw buffer")
+ok(views.viewPayload(msg.body())[0] eq rawMsg, "body shares exact raw buffer")
+
+var h1 = msg.headers().get("content-type")
+var h2 = msg.headers().contentType
+var h3 = msg.header().get("content-type")
+ok(h1 neq null && h1.equals("text/plain; charset=latin1"), "headers().get('content-type')")
+ok(h2 neq null && h2.equals("text/plain; charset=latin1"), "headers().contentType cached camelCase accessor")
+ok(h3 neq null && h3.equals("text/plain; charset=latin1"), "header().get('content-type') alias")
+ok(views.viewPayload(h1)[0] eq rawMsg, "header value shares exact raw buffer (zero copy)")
+ok(views.viewPayload(h2)[0] eq rawMsg, "camelCase header value shares exact raw buffer (zero copy)")
+ok(msg.headers().host.equals("zero.test"), "headers().host")
+ok(msg.headers().range.equals("bytes=2-5"), "headers().range")
+ok(msg.headers().ifNoneMatch.equals("\"abc-123\""), "headers().ifNoneMatch")
+ok(msg.headers().xMissing eq null, "missing dynamic header returns null")
+
+# Verify slice().slice() fuses flat to [buf, start, end] (O(1), zero copy).
+var baseBuf = "0123456789abcdef".utf8()
+var fused = views.fromBytes(baseBuf).slice(2, 10).slice(3, 4)
+var fp = views.viewPayload(fused)
+ok(fp[0] eq baseBuf && fp[1] == 5 && fp[2] == 9, "slice().slice() fuses flat to [buf, 5, 9]")
+ok(fused.equals("5678"), "fused slice content")
+ok(fused.equalsIgnoreCase("5678") && fused.startsWith("56"), "ByteView equalsIgnoreCase/startsWith")
+ok(fused.indexOf(55, 0) == 2, "ByteView indexOf('7')")
+ok(views.fromBytes("  hi\t ".utf8()).trim().equals("hi"), "ByteView trim")
+
+# Verify unchunk() yields zero-copy spans from original wire buffer.
+var unchunkSpans = []
+msg.body().unchunk().eachSpan((b, off, len) -> do {
+  unchunkSpans.push([b, off, len])
+})
+ok(unchunkSpans.size() == 2, "unchunk yielded 2 spans")
+ok(unchunkSpans[0][0] eq rawMsg && unchunkSpans[1][0] eq rawMsg, "unchunk spans point into exact original wire buffer")
+ok(msg.body().unchunk().utf8() == "hello world", "unchunk decoded text")
+
+# Verify chunked() wraps original payload span zero-copy.
+var payloadBuf = "abcdefgh".utf8()
+var payloadSharedHits = 0
+views.fromBytes(payloadBuf).chunked(4).eachSpan((b, off, len) -> do {
+  if b eq payloadBuf { payloadSharedHits = payloadSharedHits + 1 }
+})
+ok(payloadSharedHits == 2, "chunked() emitted 2 original payload spans zero-copy")
+ok(views.fromBytes(payloadBuf).chunked(4).unchunk().utf8() == "abcdefgh", "chunked->unchunk round-trip")
+
+# Verify charset("latin1") lazily transcodes 0xE9 ('é') to UTF-8 while keeping ASCII zero-copy.
+var latin1Buf = "".utf8().u8(99).u8(97).u8(102).u8(0xe9) # "café" in ISO-8859-1
+var latin1AsciiZeroCopy = false
+views.fromBytes(latin1Buf).charset("latin1").eachSpan((b, off, len) -> do {
+  if b eq latin1Buf && off == 0 && len == 3 { latin1AsciiZeroCopy = true }
+})
+ok(latin1AsciiZeroCopy, "charset(latin1) kept ASCII prefix zero-copy")
+ok(views.fromBytes(latin1Buf).charset("latin1").utf8() == "café", "charset(latin1) decoded café")
+
+# Full chained pipeline 1: chunked(deflate-stored(latin1)) -> m.body().unchunk().decompress("deflate-stored").charset("latin1")
+var framedDeflate = views.fromBytes(latin1Buf).compress("deflate-stored").chunked(4).toBytes()
+var wireDeflate = ("POST /pipe HTTP/1.1\r\nHost: zero.test\r\nTransfer-Encoding: chunked\r\n\r\n").utf8()
+wireDeflate.append(framedDeflate)
+var msgDeflate = views.parseMessageView(wireDeflate)
+ok(msgDeflate.body().unchunk().decompress("deflate-stored").charset("latin1").utf8() == "café",
+   "pipeline: m.body().unchunk().decompress('deflate-stored').charset('latin1')")
+
+# Verify deflate-stored decompress yields exact zero-copy inner payload span directly.
+var compressedDeflate = views.fromBytes(payloadBuf).compress("deflate-stored")
+var deflatePayloadZeroCopy = false
+compressedDeflate.eachSpan((b, off, len) -> do {
+  if b eq payloadBuf && off == 0 && len == 8 { deflatePayloadZeroCopy = true }
+})
+ok(deflatePayloadZeroCopy, "compress('deflate-stored') yielded original payload span zero-copy")
+var deflateBytes = compressedDeflate.toBytes()
+var deflateDecompZeroCopy = false
+views.fromBytes(deflateBytes).decompress("deflate-stored").eachSpan((b, off, len) -> do {
+  if b eq deflateBytes && off == 5 && len == 8 { deflateDecompZeroCopy = true }
+})
+ok(deflateDecompZeroCopy, "decompress('deflate-stored') yielded inner span zero-copy")
+
+# Full chained pipeline 2: raw.compress("rle").chunked(3) -> unchunk().decompress("rle")
+var rleSrc = "AAAAABBBBBCCXYZ".utf8()
+var rlePipe = views.fromBytes(rleSrc).compress("rle").chunked(3)
+ok(rlePipe.unchunk().decompress("rle").utf8() == "AAAAABBBBBCCXYZ",
+   "pipeline: raw.compress('rle').chunked(3).unchunk().decompress('rle')")
+
+# Verify formatResponseView streams headers + body slice zero-copy via concat rope.
+var bigMedia = "0123456789abcdefghijklmnopqrstuvwxyz".utf8()
+var bodySlice = views.fromBytes(bigMedia).slice(10, 6) # "abcdef"
+var respWithSlice = http.makeResponse(206, "text/plain", bodySlice, {"Content-Range" => "bytes 10-15/36"})
+var rope = http.formatResponseView(respWithSlice, false, views)
+var ropeSawBodySlice = false
+var ropeText = "".utf8()
+rope.eachSpan((b, off, len) -> do {
+  if b eq bigMedia && off == 10 && len == 6 { ropeSawBodySlice = true }
+  var i = off, end = off + len
+  while i < end { ropeText.u8(b[i]); i = i + 1 }
+})
+ok(ropeSawBodySlice, "formatResponseView streamed exact original body slice zero-copy")
+ok(contains(ropeText.utf8(), "Content-Length: 6\r\n") && contains(ropeText.utf8(), "\r\n\r\nabcdef"),
+   "formatResponseView wire output exact")
+
+# Verify CMS Range 206 response body is itself a zero-copy ByteView slice!
+ok(views.isByteView(m206.body), "CMS 206 body is a zero-copy ByteView")
+ok(views.viewPayload(m206.body)[0] eq fakeMedia["hello.txt"], "CMS 206 body shares exact media backing buffer")
+
+print("UNIT TESTS PASSED: " + passed + " assertions\n")
+passed

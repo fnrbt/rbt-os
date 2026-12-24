@@ -1,0 +1,180 @@
+# Pure zero-authority HTTP micro-router and HTML/XML escaping utilities.
+# Supports literal paths, :param segments, *rest wildcards, HEAD auto-fallback,
+# and clean 404/405/500 responses.
+
+fun escapeHtml(s) {
+  var out = "".utf8(), i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c == 38 { out.append("&amp;".utf8()) }
+    else if c == 60 { out.append("&lt;".utf8()) }
+    else if c == 62 { out.append("&gt;".utf8()) }
+    else if c == 34 { out.append("&quot;".utf8()) }
+    else if c == 39 { out.append("&#39;".utf8()) }
+    else { out.append(s.slice(i, i + 1).utf8()) }
+    i = i + 1
+  }
+  out.utf8()
+}
+
+fun escapeXml(s) {
+  var out = "".utf8(), i = 0, n = s.size()
+  while i < n {
+    var c = s.codePointAt(i)
+    if c == 38 { out.append("&amp;".utf8()) }
+    else if c == 60 { out.append("&lt;".utf8()) }
+    else if c == 62 { out.append("&gt;".utf8()) }
+    else if c == 34 { out.append("&quot;".utf8()) }
+    else if c == 39 { out.append("&apos;".utf8()) }
+    else { out.append(s.slice(i, i + 1).utf8()) }
+    i = i + 1
+  }
+  out.utf8()
+}
+
+# Split a path starting with '/' into segments without collapsing '.' or '..'
+# or empty segments (so traversal checks see the raw structure).
+fun splitPath(path) {
+  if path == "/" { return [] }
+  var start = if path.size() > 0 && path.codePointAt(0) == 47 then 1 else 0
+  var segs = [], i = start, n = path.size()
+  while i <= n {
+    if i == n || path.codePointAt(i) == 47 {
+      segs.push(path.slice(start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  segs
+}
+
+fun joinRange(segs, fromIdx) {
+  var out = "", i = fromIdx, n = segs.size()
+  while i < n {
+    if i > fromIdx { out = out + "/" }
+    out = out + segs[i]
+    i = i + 1
+  }
+  out
+}
+
+fun matchPattern(patternSegs, pathSegs) {
+  var params = {=>}
+  var pi = 0, pn = patternSegs.size(), xn = pathSegs.size()
+  while pi < pn {
+    var seg = patternSegs[pi]
+    if seg.size() > 0 && seg.codePointAt(0) == 42 {
+      var name = seg.slice(1, seg.size())
+      params[name] = joinRange(pathSegs, pi)
+      return params
+    }
+    if pi >= xn { return null }
+    var actual = pathSegs[pi]
+    if seg.size() > 0 && seg.codePointAt(0) == 58 {
+      if actual.size() == 0 { return null }
+      var name = seg.slice(1, seg.size())
+      params[name] = actual
+    } else if seg != actual {
+      return null
+    }
+    pi = pi + 1
+  }
+  if pi != xn { return null }
+  params
+}
+
+fun plainResponse(status, text, extraHeaders) {
+  var hdrs = {"Content-Type" => "text/plain; charset=utf-8"}
+  if extraHeaders neq null {
+    for k in extraHeaders { hdrs[k] = extraHeaders[k] }
+  }
+  var reason = if status == 404 then "Not Found"
+    else if status == 405 then "Method Not Allowed"
+    else if status == 500 then "Internal Server Error"
+    else "Status"
+  {
+    status,
+    reason,
+    headers: hdrs,
+    body: text.utf8(),
+    isHead: false
+  }
+}
+
+fun createRouter() {
+  var routes = []
+
+  fun addRoute(method, pattern, handler) {
+    routes.push({method, pattern, segs: splitPath(pattern), handler})
+  }
+
+  object {
+    get(pattern, handler) {
+      addRoute("GET", pattern, handler)
+      this
+    }
+    head(pattern, handler) {
+      addRoute("HEAD", pattern, handler)
+      this
+    }
+    dispatch(req) {
+      var method = req.method
+      var isHead = method == "HEAD"
+      var pathSegs = splitPath(req.path)
+      var pathMatched = false
+      var chosen = null
+      var params = null
+
+      var i = 0, n = routes.size()
+      while i < n {
+        var r = routes[i]
+        var m = matchPattern(r.segs, pathSegs)
+        if m neq null {
+          pathMatched = true
+          if r.method == method {
+            chosen = r
+            params = m
+            break
+          }
+          if isHead && r.method == "GET" && chosen eq null {
+            chosen = r
+            params = m
+          }
+        }
+        i = i + 1
+      }
+
+      if chosen eq null {
+        if pathMatched {
+          var errRes = plainResponse(405, "405 Method Not Allowed\n", {"Allow" => "GET, HEAD"})
+          return extend errRes { isHead() = isHead }
+        }
+        var notFound = plainResponse(404, "404 Not Found\n", null)
+        return extend notFound { isHead() = isHead }
+      }
+
+      try {
+        var fn = chosen.handler
+        var res = fn(req, params)
+        if res eq null {
+          var nf = plainResponse(404, "404 Not Found\n", null)
+          return extend nf { isHead() = isHead }
+        }
+        if isHead {
+          return extend res { isHead() = true }
+        }
+        res
+      } catch e {
+        var fail = plainResponse(500, "500 Internal Server Error\n", null)
+        extend fail { isHead() = isHead }
+      }
+    }
+  }
+}
+
+object {
+  escapeHtml(s) = escapeHtml(s)
+  escapeXml(s) = escapeXml(s)
+  splitPath(path) = splitPath(path)
+  createRouter() = createRouter()
+}

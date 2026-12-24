@@ -1,0 +1,238 @@
+require machine, httpUnit, routerUnit, markdownUnit, viewsUnit, cmsUnit, serverUnit
+
+# Native rbt-os Dinah CMS unit over the cap_shell machine ABI.
+# Zero ambient authority: discovers NetText/1, ContentStore/1, and Log/1
+# exclusively through Environment/1 (root ticket 0).
+
+var KIND_EMPTY  = 0
+var KIND_WORD   = 1
+var KIND_TEXT   = 2
+var KIND_BYTES  = 3
+var KIND_OBJECT = 4
+var KIND_MODULE = 8
+
+var ERR_UNKNOWN = 2
+
+var FLAG_TEXT         = 65536
+var OP_STAGE_RESET    = 2097152
+var OP_STAGE_APPEND   = 4194304
+var FLAG_STAGED_TEXT  = 8388608
+var FLAG_STAGED_BYTES = 16777216
+var OP_READ_RESULT    = 33554432
+
+var SCRATCH_BYTES  = 64
+var MAX_TEXT_BYTES = 4096
+var MAX_BLOB_BYTES = 65536
+
+fun check(ok, reason) { if !ok { throw reason } }
+fun status() = machine.readByte(64)
+
+fun spelling() {
+  var buf = "".utf8(), i = 0
+  while i < SCRATCH_BYTES {
+    var c = machine.readByte(i)
+    if c == 0 { return buf.utf8() }
+    buf.u8(c)
+    i = i + 1
+  }
+  throw "unterminated interface spelling"
+}
+
+fun stagePayload(raw, limit) {
+  var total = raw.size()
+  check(total <= limit, "payload exceeds shell limit")
+  check(machine(0, OP_STAGE_RESET, 0) == 0 && status() == 0, "stage reset failed")
+  var offset = 0, chunk = 0
+  for c in raw {
+    machine.writeByte(chunk, c)
+    chunk = chunk + 1
+    if chunk == SCRATCH_BYTES {
+      var stored = machine(0, OP_STAGE_APPEND, chunk)
+      check(status() == 0 && stored == offset + chunk, "stage append failed")
+      offset = offset + chunk
+      chunk = 0
+    }
+  }
+  if chunk > 0 {
+    var stored = machine(0, OP_STAGE_APPEND, chunk)
+    check(status() == 0 && stored == offset + chunk, "stage tail append failed")
+  }
+  total
+}
+
+fun readStagedBytes(total) {
+  check(total >= 0 && total <= MAX_BLOB_BYTES, "bad staged result length")
+  var out = "".utf8(), offset = 0
+  while offset < total {
+    var got = machine(0, OP_READ_RESULT, offset)
+    check(status() == 0 && got > 0 && got <= SCRATCH_BYTES, "result chunk read failed")
+    var i = 0
+    while i < got {
+      out.u8(machine.readByte(i))
+      i = i + 1
+    }
+    offset = offset + got
+  }
+  out
+}
+
+var interfaces = {=>}
+
+fun send(target, method, input, arg) {
+  if input == KIND_EMPTY { return machine(target, method, 0) }
+  if input == KIND_WORD { return machine(target, method, arg) }
+  if input == KIND_TEXT {
+    var raw = arg.utf8(), n = raw.size()
+    if n > 0 && n <= SCRATCH_BYTES {
+      var i = 0
+      for c in raw { machine.writeByte(i, c); i = i + 1 }
+      return machine(target, method | FLAG_TEXT, n)
+    }
+    stagePayload(raw, MAX_TEXT_BYTES)
+    return machine(target, method | FLAG_STAGED_TEXT, n)
+  }
+  if input == KIND_BYTES {
+    var total = stagePayload(arg, MAX_BLOB_BYTES)
+    return machine(target, method | FLAG_STAGED_BYTES, total)
+  }
+  throw "unsupported input kind"
+}
+
+fun signature(entry) {
+  var method = entry & 65535
+  var input = (entry >> 16) & 255
+  var output = (entry >> 24) & 255
+  check(method > 1, "unexpected RPC method")
+  {method, input, output}
+}
+
+fun wrapOutput(output, result) {
+  if output == KIND_EMPTY { return null }
+  if output == KIND_WORD { return result }
+  if output == KIND_TEXT { return readStagedBytes(result).utf8() }
+  if output == KIND_BYTES { return readStagedBytes(result) }
+  if output == KIND_OBJECT || output == KIND_MODULE { return endpoint(result) }
+  null
+}
+
+fun endpoint(handle) {
+  machine(handle, 0, -1)
+  check(status() == 0, "unknown endpoint")
+  var key = spelling()
+  if !interfaces.has(key) {
+    var slots = {=>}, ordinal = 0
+    while true {
+      var entry = machine(handle, 0, ordinal)
+      if status() == ERR_UNKNOWN { break }
+      check(status() == 0, "discovery failed")
+      slots[spelling()] = entry
+      ordinal = ordinal + 1
+    }
+    var direct = shape((name, setter) -> do {
+      if setter { throw "RPC setters are unsupported" }
+      if name == "release" { return target -> machine(target, 1, 0) }
+      if !slots.has(name) { throw "unknown RPC: " + name }
+      var {method, input, output} = signature(slots[name])
+      if input == KIND_EMPTY {
+        return target -> do {
+          var result = send(target, method, input, null)
+          if status() != 0 { return null }
+          wrapOutput(output, result)
+        }
+      }
+      (target, arg) -> do {
+        var result = send(target, method, input, arg)
+        if status() != 0 { return null }
+        wrapOutput(output, result)
+      }
+    })
+    interfaces[key] = direct
+  }
+  interfaces[key].create(handle)
+}
+
+fun splitLines(s) {
+  var out = [], start = 0, i = 0, n = s.size()
+  while i <= n {
+    if i == n || s.codePointAt(i) == 10 {
+      var item = s.slice(start, i)
+      if item.size() > 0 { out.push(item) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+# Build read-only store capability adapter over ContentStore/1.
+fun makeStore(contentCap) = object {
+  listPosts() {
+    var raw = contentCap.listPosts()
+    if raw eq null { return [] }
+    splitLines(raw)
+  }
+  readPost(slug) = contentCap.readPost(slug)
+  readMedia(relPath) = contentCap.readMedia(relPath)
+  statMedia(relPath) {
+    var sz = contentCap.statMedia(relPath)
+    if sz eq null || sz < 0 { return null }
+    {size: sz}
+  }
+}
+
+# Build TCP capability adapter over NetText/1 + Listener/1 + Conn/1.
+# Each listener/conn capability ticket is released on close().
+fun makeTcp(netCap) = object {
+  listen(port) = netCap.listen(port)
+  accept(lsock) = lsock.accept()
+  recv(sock, maxBytes) = sock.recv(maxBytes)
+  send(sock, data) {
+    var sent = sock.send(data)
+    if sent eq null then 0 else sent
+  }
+  close(sock) {
+    if sock neq null {
+      sock.close()
+      sock.release()
+    }
+    null
+  }
+}
+
+var http = httpUnit({})
+var router = routerUnit({})
+var markdown = markdownUnit({})
+var views = viewsUnit({})
+var cmsMod = cmsUnit({})
+var server = serverUnit({})
+
+var env = endpoint(0)
+var netCap = env.resolve("net")
+defer { if netCap neq null { netCap.release() } }
+var contentCap = env.resolve("content")
+defer { if contentCap neq null { contentCap.release() } }
+var logCap = env.resolve("log")
+defer { if logCap neq null { logCap.release() } }
+
+check(netCap neq null && contentCap neq null, "missing required capabilities")
+
+fun log(msg) {
+  if logCap neq null { logCap.write(msg) }
+}
+
+var config = {
+  "title" => "rbt-os / Dinah",
+  "description" => "Zero-ambient-authority blog powered by rbt-os and Dinah.",
+  "baseUrl" => "https://rbt-os.example"
+}
+
+var cms = cmsMod.createCms(config, makeStore(contentCap), {http, router, markdown, views})
+log("dinah-cms posts=" + cms.postCount())
+server.serve(makeTcp(netCap), req -> cms.handle(req), log, {
+  "http" => http,
+  "views" => views,
+  "port" => 8080,
+  "maxRequestsPerConn" => 8,
+  "maxConnections" => 0
+})
+cms.postCount()

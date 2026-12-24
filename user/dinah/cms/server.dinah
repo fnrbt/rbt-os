@@ -1,0 +1,152 @@
+# Pure zero-authority HTTP/1.1 TCP server loop.
+# Accepts a minimal tcp capability:
+#   tcp.listen(port)        -> lsock
+#   tcp.accept(lsock)       -> sock (or null to stop cleanly)
+#   tcp.recv(sock, max)     -> bytes (empty buffer or null on EOF)
+#   tcp.send(sock, bytes)   -> int bytes sent
+#   tcp.close(sock)         -> null
+
+fun writeAll(tcp, sock, data) {
+  var total = data.size(), off = 0
+  while off < total {
+    var slice = if off == 0 then data else do {
+      var out = "".utf8(), i = off
+      while i < total { out.u8(data[i]); i = i + 1 }
+      out
+    }
+    var n = tcp.send(sock, slice)
+    if n eq null || n <= 0 { return false }
+    off = off + n
+  }
+  true
+}
+
+fun dropPrefix(buf, count) {
+  var n = buf.size()
+  if count >= n { return "".utf8() }
+  var out = "".utf8(), i = count
+  while i < n { out.u8(buf[i]); i = i + 1 }
+  out
+}
+
+fun makeErrorResponse(http, status, message, keepAlive) {
+  var body = ("" + status + " " + http.statusText(status) + ": " + message + "\n").utf8()
+  http.makeResponse(status, "text/plain; charset=utf-8", body, {
+    "Connection" => if keepAlive then "keep-alive" else "close",
+    "Cache-Control" => "no-store"
+  })
+}
+
+fun writeSpan(tcp, sock, buf, off, len) {
+  if len <= 0 { return true }
+  var slice = if off == 0 && len == buf.size() then buf else do {
+    var out = "".utf8(), i = off, end = off + len
+    while i < end { out.u8(buf[i]); i = i + 1 }
+    out
+  }
+  writeAll(tcp, sock, slice)
+}
+
+fun writeResponse(tcp, sock, http, views, res, isHead) {
+  if views neq null {
+    var rope = http.formatResponseView(res, isHead, views)
+    var ok = true
+    rope.eachSpan((buf, off, len) -> do {
+      if ok {
+        if !writeSpan(tcp, sock, buf, off, len) { ok = false }
+      }
+    })
+    return ok
+  }
+  writeAll(tcp, sock, http.formatResponse(res, isHead))
+}
+
+fun handleConnection(tcp, sock, handler, log, http, maxReqs, maxHeaderBytes, views) {
+  defer { tcp.close(sock) }
+  var pending = "".utf8()
+  var served = 0
+
+  while served < maxReqs {
+    var headerEnd = http.findHeaderEnd(pending)
+    while headerEnd < 0 {
+      if pending.size() > maxHeaderBytes {
+        var errRes = makeErrorResponse(http, 400, "Header block too large", false)
+        writeResponse(tcp, sock, http, views, errRes, false)
+        if log neq null { log("400 header-too-large") }
+        return served
+      }
+      var chunk = tcp.recv(sock, 4096)
+      if chunk eq null || chunk.size() == 0 {
+        return served
+      }
+      pending.append(chunk)
+      headerEnd = http.findHeaderEnd(pending)
+    }
+
+    var req = http.parseRequest(pending)
+    if !req.ok {
+      var errRes = makeErrorResponse(http, req.status, req.error, false)
+      writeResponse(tcp, sock, http, views, errRes, false)
+      if log neq null { log("" + req.status + " " + req.error) }
+      return served
+    }
+
+    pending = dropPrefix(pending, req.bodyOffset)
+    served = served + 1
+    var keepAlive = req.keepAlive && served < maxReqs
+
+    var res = try {
+      handler(req)
+    } catch e {
+      makeErrorResponse(http, 500, "Internal error", false)
+    }
+
+    var finalHeaders = {=>}
+    for k in res.headers { finalHeaders[k] = res.headers[k] }
+    finalHeaders["Connection"] = if keepAlive then "keep-alive" else "close"
+    var finalRes = extend res { headers() = finalHeaders }
+
+    if log neq null {
+      log(req.method + " " + req.rawPath + " -> " + res.status)
+    }
+
+    if !writeResponse(tcp, sock, http, views, finalRes, req.method == "HEAD") { return served }
+    if !keepAlive { return served }
+  }
+  served
+}
+
+fun serve(tcp, handler, log, options) {
+  var http = options["http"]
+  var views = if options.has("views") then options["views"] else null
+  var port = if options.has("port") then options["port"] else 8080
+  var maxReqs = if options.has("maxRequestsPerConn") then options["maxRequestsPerConn"] else 16
+  var maxHeaderBytes = if options.has("maxHeaderBytes") then options["maxHeaderBytes"] else 16384
+  var maxConnections = if options.has("maxConnections") then options["maxConnections"] else 0
+  var onReady = if options.has("onReady") then options["onReady"] else null
+
+  var lsock = tcp.listen(port)
+  defer { tcp.close(lsock) }
+
+  if onReady neq null { onReady(lsock) }
+  if log neq null { log("dinah-cms listening on port " + port) }
+
+  var accepted = 0
+  while maxConnections == 0 || accepted < maxConnections {
+    var sock = tcp.accept(lsock)
+    if sock eq null { break }
+    accepted = accepted + 1
+    try {
+      handleConnection(tcp, sock, handler, log, http, maxReqs, maxHeaderBytes, views)
+    } catch e {
+      if log neq null { log("connection error") }
+    }
+  }
+  accepted
+}
+
+object {
+  handleConnection(tcp, sock, handler, log, http, maxReqs, maxHeaderBytes, views) =
+    handleConnection(tcp, sock, handler, log, http, maxReqs, maxHeaderBytes, views)
+  serve(tcp, handler, log, options) = serve(tcp, handler, log, options)
+}
