@@ -102,6 +102,8 @@ let nmTcpConnect6 = 17 // {ip=high64 arg=low64 port nd=scope (-1: unscoped)} -> 
 let nmDns = 18         // {len + ASCII hostname} -> {ip status}, DHCP resolver only
 let nmWebConnect = 19  // like nmTcpConnect with bounded, consumer-paced receive
 let nmWebRead = 20     // {sock arg=number of consumed nmTcpData buffers}
+let nmTcpListen = 21   // {port} -> {sock status}: bind IPv4 TCP listener
+let nmTcpAccept = 22   // stack -> app {sock=listenSock arg=clientSock ip port}
 let netWebWindow = 16  // max outstanding nmTcpData grants per browser socket
 let netWebStreams = 5  // four media feeds plus a foreground request
 let netWebSlots = 8    // contiguous browser sessions; one outstanding lookup each

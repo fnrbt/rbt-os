@@ -1152,7 +1152,10 @@ let private browserCa = if liveWeb || vmLiveUrl || pwaUrl then BrowserApp.readTr
 let private vmLiveImage = if vmLiveUrl || pwaUrl then VmProbe.readImage () else noFrozenBuf
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
 if userProcessProbe then UserProcessProbe.run userBoot.Gate
-if palProbe then
+let private palWantNet = palProbe && fwcfgFind "opt/fsc/pal-net" <> 0
+let private palWantBlk = palProbe && fwcfgFind "opt/fsc/pal-blk" <> 0
+let private palDeferred = palWantNet || palWantBlk
+let private runPalProbe (useNet: bool) (useBlk: bool) =
     let struct (pgElf, pgSize) = fwBootPages "opt/fsc/pal-guest" 16384<pages>
     let palElf =
         if pgElf <> noFrozenBuf then pgElf
@@ -1166,10 +1169,10 @@ if palProbe then
         else noFrozenBuf
     let palPkgSize = if palPkg <> noFrozenBuf then bufFrozenLength palPkg * 1<bytes> else 0<bytes>
     let doneRing = ringCreate 1
-    let palWorker (gate, elf, size, pkg, pkgSize, ring) =
+    let palWorker (gate, elf, size, pkg, pkgSize, netOpt, wantBlk, ring) =
         if elf <> noFrozenBuf then bufFrozenTake elf |> ignore
         if pkg <> noFrozenBuf then bufFrozenTake pkg |> ignore
-        PalProbe.runWithPkg gate elf size pkg pkgSize
+        PalProbe.runWithNetAndBlk gate elf size pkg pkgSize netOpt wantBlk
         ringTryWriteWake ring 1 |> ignore
     let palAbort child =
         if palElf <> noFrozenBuf then bufFrozenReclaim palElf child
@@ -1182,7 +1185,13 @@ if palProbe then
                 elif palPkg <> noFrozenBuf && not (bufFrozenShare palPkg child) then
                     if palElf <> noFrozenBuf then bufFrozenReclaim palElf child
                     None
-                else Some (userBoot.Gate, palElf, palSize, palPkg, palPkgSize, doneRing))
+                else
+                    let netOpt =
+                        if useNet then
+                            let moved = netMoveEndpoint network.palNet child false
+                            if netEndpointValid moved then Some moved else None
+                        else None
+                    Some (userBoot.Gate, palElf, palSize, palPkg, palPkgSize, netOpt, useBlk, doneRing))
             palWorker palAbort
     if palElf <> noFrozenBuf then bufFrozenRelease palElf
     if palPkg <> noFrozenBuf then bufFrozenRelease palPkg
@@ -1190,6 +1199,7 @@ if palProbe then
         sync (Recv doneRing) |> ignore
     else
         putS "[PAL-PROBE] FAIL: failed to spawn pal-probe process\n"
+if palProbe && not palDeferred then runPalProbe false false
 if vmProbe then BrowserVmSlots.runProbe userBoot.Gate
 if capBench then CapBench.run userBoot.Gate
 if ntCapProbe then NtCapBridge.bootProbe () |> ignore
@@ -1371,6 +1381,7 @@ let private storageBoot =
         startPager (Some (labels, rx))
     if needHvScan then { Started = started; HvControl = ctl; HvReceive = rx }
     else { Started = started; HvControl = 0L<endpointctl>; HvReceive = 0L<recvendpoint> }
+if palProbe && palDeferred then runPalProbe palWantNet palWantBlk
 if home || directEditor then
     if (home && directEditor) || nativeApps || (rootEnv && (widget || web)) then kernelPanic "choose one initial app"
     let struct (client, _) = initialLane

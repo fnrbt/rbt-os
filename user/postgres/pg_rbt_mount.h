@@ -35,6 +35,8 @@ typedef struct pg_rbt_io_stats {
 typedef struct pg_rbt_mount {
     uint8_t           *storage;
     uint64_t           total_blocks;
+    pgblk_dev_t        ext_dev;
+    bool               use_ext_dev;
     pgblk_dev_t        dev;
     pgfs_t             fs;
     pg_rbt_io_stats_t  stats;
@@ -44,6 +46,7 @@ typedef struct pg_rbt_mount {
 } pg_rbt_mount_t;
 
 int  pg_rbt_mount_init(pg_rbt_mount_t *m, uint8_t *storage, uint64_t total_blocks, bool format);
+int  pg_rbt_mount_init_dev(pg_rbt_mount_t *m, const pgblk_dev_t *dev, bool format);
 int  pg_rbt_mount_attach(pg_rbt_mount_t *m, rbt_posix_ctx_t *ctx, const char *mount_path);
 int  pg_rbt_mount_remount(pg_rbt_mount_t *m);
 int  pg_rbt_mount_unmount(pg_rbt_mount_t *m);

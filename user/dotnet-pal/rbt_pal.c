@@ -673,6 +673,151 @@ int rbt_pal_vfs_truncate(uint64_t vfs_cap, int64_t fd, uint64_t new_size) {
         (int64_t)new_size));
 }
 
+int rbt_pal_blk_info(uint64_t blk_cap, rbt_pal_blk_info_t *out_info) {
+    if (blk_cap == 0ULL || out_info == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall2(
+        RBT_SYS_BLK_INFO,
+        (int64_t)blk_cap,
+        (int64_t)(uintptr_t)out_info));
+}
+
+int rbt_pal_blk_read(uint64_t blk_cap, uint64_t lba, uint32_t count, void *dst) {
+    if (blk_cap == 0ULL || (count > 0U && dst == NULL) || lba > (uint64_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall4(
+        RBT_SYS_BLK_READ,
+        (int64_t)blk_cap,
+        (int64_t)lba,
+        (int64_t)count,
+        (int64_t)(uintptr_t)dst));
+}
+
+int rbt_pal_blk_write(uint64_t blk_cap, uint64_t lba, uint32_t count, const void *src) {
+    if (blk_cap == 0ULL || (count > 0U && src == NULL) || lba > (uint64_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall4(
+        RBT_SYS_BLK_WRITE,
+        (int64_t)blk_cap,
+        (int64_t)lba,
+        (int64_t)count,
+        (int64_t)(uintptr_t)src));
+}
+
+int rbt_pal_blk_flush(uint64_t blk_cap) {
+    if (blk_cap == 0ULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall1(RBT_SYS_BLK_FLUSH, (int64_t)blk_cap));
+}
+
+int64_t rbt_pal_net_tcp_listen(uint64_t net_cap, uint32_t port) {
+    if (net_cap == 0ULL || port == 0U || port > 65535U) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall2(RBT_SYS_NET_TCP_LISTEN, (int64_t)net_cap, (int64_t)port);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_net_tcp_accept(uint64_t net_cap, int64_t listen_sock, uint32_t *out_peer_ip, uint16_t *out_peer_port) {
+    if (net_cap == 0ULL || listen_sock < 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall4(
+        RBT_SYS_NET_TCP_ACCEPT,
+        (int64_t)net_cap,
+        listen_sock,
+        (int64_t)(uintptr_t)out_peer_ip,
+        (int64_t)(uintptr_t)out_peer_port);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_net_tcp_recv(uint64_t net_cap, int64_t sock, void *dst, size_t max_len) {
+    if (net_cap == 0ULL || sock < 0 || (max_len > 0U && dst == NULL) || max_len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall4(
+        RBT_SYS_NET_TCP_RECV,
+        (int64_t)net_cap,
+        sock,
+        (int64_t)(uintptr_t)dst,
+        (int64_t)max_len);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_net_tcp_send(uint64_t net_cap, int64_t sock, const void *src, size_t len) {
+    if (net_cap == 0ULL || sock < 0 || (len > 0U && src == NULL) || len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall4(
+        RBT_SYS_NET_TCP_SEND,
+        (int64_t)net_cap,
+        sock,
+        (int64_t)(uintptr_t)src,
+        (int64_t)len);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int rbt_pal_net_tcp_close(uint64_t net_cap, int64_t sock) {
+    if (net_cap == 0ULL || sock < 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall2(RBT_SYS_NET_TCP_CLOSE, (int64_t)net_cap, sock));
+}
+
+int rbt_pal_net_tcp_poll(uint64_t net_cap, int64_t sock, int32_t req_events) {
+    if (net_cap == 0ULL || sock < 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall3(RBT_SYS_NET_TCP_POLL, (int64_t)net_cap, sock, (int64_t)req_events);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return (int)res;
+}
+
+int rbt_pal_net_status(uint64_t net_cap, uint32_t *out_local_ip, uint32_t *out_gw_ip) {
+    if (net_cap == 0ULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall3(
+        RBT_SYS_NET_STATUS,
+        (int64_t)net_cap,
+        (int64_t)(uintptr_t)out_local_ip,
+        (int64_t)(uintptr_t)out_gw_ip));
+}
+
 _Noreturn void rbt_pal_exit(int64_t code) {
     (void)rbt_syscall1(RBT_SYS_EXIT, code);
     for (;;) {

@@ -397,6 +397,7 @@ let netReq ip6 tcp (session: NetSession) (s: int) (h: int) (op: int) =
                 if m.nd < -1L || m.nd >= int64 ndMax then None
                 else ip6Route ip6 (int m.nd) (ip6Address m.ip m.arg)
             tcOpen tcp s op m.req m.port route
+        if op = nmTcpListen then tcListen tcp s op m.req m.port
         if op = nmTcpClose then tcClose tcp s m.sock m.req
         if op = nmTcpAbort then tcAbort tcp s m.sock m.req
         if op = nmRoute then netReqRoute s ip
@@ -602,6 +603,7 @@ let private netProc (egress, registrations: NdRegistration[], fixedSessions: Net
             (fun r ->
                 ndLive r.Link = 1 && netSlotSeen.[r.Link] = ndSlotGen.[r.Link] &&
                 (if r.Source.V6 then ip6RouteAlive ip6 r else int r.Source.Lo = netIp r.Link))
+            netTcpRoute4
             netTxFrame netTsoOk (fun nd -> netTsoFrames.[nd] <- netTsoFrames.[nd] + 1) netReply nowUs
     putS "[NET] stack up\n"
     let mutable eventKind = 0
@@ -646,6 +648,7 @@ type NetWiring = {
     hvTest1: NetEndpoint
     probe: NetEndpoint
     probeWitness: NetEndpoint
+    palNet: NetEndpoint
     web: WebFactory
 }
 
@@ -669,6 +672,7 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
     let struct (_, _, hvTest1, hvSession1) = netEndpointCreate 32 64 1
     let struct (_, _, probe, probeSession) = netEndpointCreate 32 64 -1
     let struct (_, _, probeWitness, probeWitnessSession) = netEndpointCreate 32 64 -1
+    let struct (_, _, palNet, palNetSession) = netEndpointCreate 64 256 -1
     let fixedPorts = [| uplink; vnetReplacementReg; rtlReg; igcReg; e1000Reg; iwlReg; mtReg; dummyReg |]
     let registrations = Array.init (fixedPorts.Length + guestCount) (fun i ->
         if i < fixedPorts.Length then fixedPorts.[i]
@@ -679,7 +683,7 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
             match forward with
             | Some (launch, grant) when index = launch -> { registration with routing = NdForwardGuest grant }
             | _ -> registration)
-    let sessions = [| testSession; wifiSession; hvSession0; hvSession1; probeSession; probeWitnessSession |]
+    let sessions = [| testSession; wifiSession; hvSession0; hvSession1; probeSession; probeWitnessSession; palNetSession |]
     let struct (web, accept) = netWebFactoryCreate ()
     let p = spawnWithEndpointWiring "netsvc" 0 (heapSize 1048576L<bytes>) 0L<bytes> (fun child ->
         let rs = Array.map (fun port -> ndMoveRegistration port child) registrations
@@ -694,4 +698,4 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
     putS "[NET] stack pid="; putd (int (procIdentityPid p)); nl ()
     { vnet = vnet; vnetReplacement = vnetReplacement; rtl = rtl; igc = igc; e1000 = e1000; iwl = iwl; mt = mt
       guests = guests; dummy = dummy; test = test; wifi = wifi; hvTest0 = hvTest0; hvTest1 = hvTest1
-      probe = probe; probeWitness = probeWitness; web = web }
+      probe = probe; probeWitness = probeWitness; palNet = palNet; web = web }

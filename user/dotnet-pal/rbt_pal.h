@@ -52,6 +52,17 @@ extern "C" {
 #define RBT_SYS_SURFACE_MAP           0x1023L
 #define RBT_SYS_MEMFD_CREATE          0x1024L
 #define RBT_SYS_MEMFD_MAP             0x1025L
+#define RBT_SYS_BLK_INFO              0x1026L
+#define RBT_SYS_BLK_READ              0x1027L
+#define RBT_SYS_BLK_WRITE             0x1028L
+#define RBT_SYS_BLK_FLUSH             0x1029L
+#define RBT_SYS_NET_TCP_LISTEN        0x102AL
+#define RBT_SYS_NET_TCP_ACCEPT        0x102BL
+#define RBT_SYS_NET_TCP_RECV          0x102CL
+#define RBT_SYS_NET_TCP_SEND          0x102DL
+#define RBT_SYS_NET_TCP_CLOSE         0x102EL
+#define RBT_SYS_NET_TCP_POLL          0x102FL
+#define RBT_SYS_NET_STATUS            0x1030L
 
 /* Default initial capability handles passed to the guest user process. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
@@ -61,6 +72,8 @@ extern "C" {
 #define RBT_PAL_VFS_GC_CAP_DEFAULT    5ULL
 #define RBT_PAL_PIPE_CAP_DEFAULT      6ULL
 #define RBT_PAL_SURFACE_CAP_DEFAULT   7ULL
+#define RBT_PAL_BLK_CAP_DEFAULT       8ULL
+#define RBT_PAL_NET_CAP_DEFAULT       9ULL
 #define RBT_PAL_VFS_GEN_DEFAULT       1ULL
 
 /* Capability-scoped VfsScope open rights bits (matching os/vfs_scope.fs). */
@@ -397,6 +410,31 @@ int rbt_pal_vfs_rename(
     const char *new_rel_path,
     size_t new_path_len);
 int rbt_pal_vfs_truncate(uint64_t vfs_cap, int64_t fd, uint64_t new_size);
+
+/* Capability-scoped Block/1 persistent block device ABI (4 KiB logical blocks). */
+typedef struct rbt_pal_blk_info {
+    uint64_t total_blocks; /* offset  0 */
+    uint32_t block_size;   /* offset  8 (always 4096) */
+    uint32_t writable;     /* offset 12 (1 = writable, 0 = read-only) */
+} rbt_pal_blk_info_t;
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(rbt_pal_blk_info_t) == 16U, "rbt_pal_blk_info_t size mismatch");
+#endif
+
+int rbt_pal_blk_info(uint64_t blk_cap, rbt_pal_blk_info_t *out_info);
+int rbt_pal_blk_read(uint64_t blk_cap, uint64_t lba, uint32_t count, void *dst);
+int rbt_pal_blk_write(uint64_t blk_cap, uint64_t lba, uint32_t count, const void *src);
+int rbt_pal_blk_flush(uint64_t blk_cap);
+
+/* Capability-scoped Net/1 passive TCP server ABI (IPv4, host byte order ip/port). */
+int64_t rbt_pal_net_tcp_listen(uint64_t net_cap, uint32_t port);
+int64_t rbt_pal_net_tcp_accept(uint64_t net_cap, int64_t listen_sock, uint32_t *out_peer_ip, uint16_t *out_peer_port);
+int64_t rbt_pal_net_tcp_recv(uint64_t net_cap, int64_t sock, void *dst, size_t max_len);
+int64_t rbt_pal_net_tcp_send(uint64_t net_cap, int64_t sock, const void *src, size_t len);
+int     rbt_pal_net_tcp_close(uint64_t net_cap, int64_t sock);
+int     rbt_pal_net_tcp_poll(uint64_t net_cap, int64_t sock, int32_t req_events);
+int     rbt_pal_net_status(uint64_t net_cap, uint32_t *out_local_ip, uint32_t *out_gw_ip);
 
 /* Terminate the current user process. */
 _Noreturn void rbt_pal_exit(int64_t code);
