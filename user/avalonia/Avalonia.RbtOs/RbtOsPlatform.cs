@@ -19,6 +19,7 @@ namespace Avalonia.RbtOs;
 public sealed class RbtOsPlatformOptions
 {
     public IRbtOsSurfaceTransport? Transport { get; set; }
+    public IRbtOsFontProvider? FontProvider { get; set; }
     public int Width { get; set; } = 960;
     public int Height { get; set; } = 640;
     public double Scaling { get; set; } = 1.0;
@@ -115,6 +116,7 @@ public sealed class RbtOsIconLoader : IPlatformIconLoader
 public static class RbtOsPlatform
 {
     public static RbtOsPlatformRuntime? Current { get; private set; }
+    public static IRbtOsFontProvider? DefaultFontProvider { get; set; }
 
     public static AppBuilder UseRbtOs(this AppBuilder builder, RbtOsPlatformOptions? options = null)
     {
@@ -124,7 +126,7 @@ public static class RbtOsPlatform
             .UseWindowingSubsystem(() => Initialize(opts), "RbtOs")
             .UseSkia()
             .UseHarfBuzz()
-            .AfterPlatformServicesSetup(_ => InstallZeroFontconfigFonts())
+            .AfterPlatformServicesSetup(_ => InstallZeroFontconfigFonts(opts.FontProvider ?? DefaultFontProvider))
             .With(new FontManagerOptions
             {
                 DefaultFamilyName = RbtOsFontManagerImpl.DefaultFamily,
@@ -154,7 +156,7 @@ public static class RbtOsPlatform
             SkiaPlatform.Initialize(new SkiaOptions { UseOpacitySaveLayer = true });
         }
 
-        var skiaFontManager = InstallZeroFontconfigFonts();
+        var skiaFontManager = InstallZeroFontconfigFonts(opts.FontProvider ?? DefaultFontProvider);
 
         var threading = new RbtOsPlatformThreading();
         var renderTimer = new RbtOsRenderTimer();
@@ -190,7 +192,7 @@ public static class RbtOsPlatform
         };
     }
 
-    private static RbtOsFontManagerImpl InstallZeroFontconfigFonts()
+    private static RbtOsFontManagerImpl InstallZeroFontconfigFonts(IRbtOsFontProvider? fontProvider)
     {
         var existing = AvaloniaLocator.Current.GetService<IFontManagerImpl>();
         if (existing is RbtOsFontManagerImpl already)
@@ -203,7 +205,7 @@ public static class RbtOsPlatform
                 ?? throw new InvalidOperationException("Avalonia.Skia did not register an IFontManagerImpl.");
         }
 
-        var rbtFonts = new RbtOsFontManagerImpl(existing);
+        var rbtFonts = new RbtOsFontManagerImpl(existing, fontProvider);
         AvaloniaLocator.CurrentMutable
             .Bind<IFontManagerImpl>().ToConstant(rbtFonts);
         return rbtFonts;

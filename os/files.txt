@@ -226,6 +226,7 @@ os/block_cache.fs
 # storage manager: GPT/FAT32 on NVMe/AHCI, self-test (track V)
 os/storage.fs
 os/root_volume.fs
+os/blob.fs
 os/vfs_scope.fs
 user/ssh_term/Sftp.fs
 user/ssh_term/SshFs.fs

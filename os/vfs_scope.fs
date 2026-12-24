@@ -81,6 +81,8 @@ type Provider = private {
     RenameFn: string[] -> string[] -> ScopeResult<unit>
     HasTruncate: bool
     TruncateFn: string[] -> int64 -> ScopeResult<unit>
+    HasReadRange: bool
+    ReadRangeFn: string[] -> int64 -> int -> ScopeResult<byte[]>
     mutable NextGen: int64
     mutable Retired: bool
 }
@@ -271,13 +273,15 @@ let private checkQuotaChain (store: BackingStore) (lease: Lease) (deltaBytes: in
     | Some e -> Err e
     | None -> Ok ()
 
-/// Create an isolated scoped VFS provider over a BackingStore without optional rename/truncate hooks.
+/// Create an isolated scoped VFS provider over a BackingStore without optional rename/truncate/readRange hooks.
 let createProvider (store: BackingStore) : Provider =
     { Store = store
       HasRename = false
       RenameFn = (fun _ _ -> Err BackendError)
       HasTruncate = false
       TruncateFn = (fun _ _ -> Err BackendError)
+      HasReadRange = false
+      ReadRangeFn = (fun _ _ _ -> Err BackendError)
       NextGen = 1L
       Retired = false }
 
@@ -291,6 +295,8 @@ let createProviderWithRename
       RenameFn = renameFn
       HasTruncate = false
       TruncateFn = (fun _ _ -> Err BackendError)
+      HasReadRange = false
+      ReadRangeFn = (fun _ _ _ -> Err BackendError)
       NextGen = 1L
       Retired = false }
 
@@ -305,6 +311,40 @@ let createProviderWithRenameAndTruncate
       RenameFn = renameFn
       HasTruncate = true
       TruncateFn = truncateFn
+      HasReadRange = false
+      ReadRangeFn = (fun _ _ _ -> Err BackendError)
+      NextGen = 1L
+      Retired = false }
+
+/// Create an isolated scoped VFS provider over a BackingStore with an on-demand range-read hook.
+let createProviderWithReadRange
+    (store: BackingStore)
+    (readRangeFn: string[] -> int64 -> int -> ScopeResult<byte[]>)
+    : Provider =
+    { Store = store
+      HasRename = false
+      RenameFn = (fun _ _ -> Err BackendError)
+      HasTruncate = false
+      TruncateFn = (fun _ _ -> Err BackendError)
+      HasReadRange = true
+      ReadRangeFn = readRangeFn
+      NextGen = 1L
+      Retired = false }
+
+/// Create an isolated scoped VFS provider with rename, truncate, and on-demand range-read hooks.
+let createProviderWithHooks
+    (store: BackingStore)
+    (renameFn: string[] -> string[] -> ScopeResult<unit>)
+    (truncateFn: string[] -> int64 -> ScopeResult<unit>)
+    (readRangeFn: string[] -> int64 -> int -> ScopeResult<byte[]>)
+    : Provider =
+    { Store = store
+      HasRename = true
+      RenameFn = renameFn
+      HasTruncate = true
+      TruncateFn = truncateFn
+      HasReadRange = true
+      ReadRangeFn = readRangeFn
       NextGen = 1L
       Retired = false }
 
@@ -431,6 +471,85 @@ let read (grant: Grant) (path: string) : ScopeResult<byte[]> =
             let target = concatSegments grant.Lease.Root rel
             grant.Scope.Store.ReadFile target
 
+let private readRangeTarget (scope: Provider) (target: string[]) (offset: int64) (len: int) : ScopeResult<byte[]> =
+    if offset < 0L || len < 0 then Err BackendError
+    elif scope.HasReadRange then
+        scope.ReadRangeFn target offset len
+    else
+        match scope.Store.ReadFile target with
+        | Err e -> Err e
+        | Ok data ->
+            let total = int64 data.Length
+            if offset > total then Err BackendError
+            elif len = 0 || offset = total then Ok [||]
+            else
+                let remLen = total - offset
+                let take = if int64 len < remLen then len else int remLen
+                let out = Array.zeroCreate<byte> take
+                for i = 0 to take - 1 do
+                    out.[i] <- data.[int offset + i]
+                Ok out
+
+/// Read a byte window `[offset, offset + len)` from a regular file within the grant.
+/// Uses the provider's on-demand range-read hook when available (never pinning the full file).
+let readRange (grant: Grant) (path: string) (offset: int64) (len: int) : ScopeResult<byte[]> =
+    if not (checkLive grant) then Err Revoked
+    elif offset < 0L || len < 0 then Err BackendError
+    else
+        match validatePath false path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            match grant.Scope.Store.Stat target with
+            | Err e -> Err e
+            | Ok s when s.Kind = Dir -> Err IsDirectory
+            | Ok s ->
+                if offset > s.Size then Err BackendError
+                elif len = 0 || offset = s.Size then Ok [||]
+                else readRangeTarget grant.Scope target offset len
+
+#if RBT || BLOB_HOST
+let private mapScopeErrToBlob (e: ScopeError) : Blob.BlobError =
+    match e with
+    | Revoked -> Blob.Revoked
+    | NotFound -> Blob.NotFound
+    | Denied -> Blob.Denied
+    | InvalidPath | IsDirectory | NotDirectory -> Blob.InvalidArg
+    | _ -> Blob.BackendError
+
+/// Open a regular file as a non-RAM-pinned read-only Blob/1 capability bound
+/// to this grant. Revoking the grant or retiring the provider immediately
+/// invalidates the returned Blob and all slices derived from it.
+let openReadBlob (grant: Grant) (path: string) : ScopeResult<Blob.Blob> =
+    if not (checkLive grant) then Err Revoked
+    else
+        match validatePath false path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            match grant.Scope.Store.Stat target with
+            | Err e -> Err e
+            | Ok s when s.Kind = Dir -> Err IsDirectory
+            | Ok s ->
+                let ct = "application/octet-stream"
+                let statFn () =
+                    if not (checkLive grant) then Blob.Err Blob.Revoked
+                    else
+                        match grant.Scope.Store.Stat target with
+                        | Err e -> Blob.Err (mapScopeErrToBlob e)
+                        | Ok cur when cur.Kind = Dir -> Blob.Err Blob.InvalidArg
+                        | Ok cur -> Blob.Ok ({ Size = cur.Size; DigestHex = ""; ContentType = ct; ReadOnly = true } : Blob.BlobStat)
+                let readAt (offset: int64) (len: int) =
+                    if not (checkLive grant) then Blob.Err Blob.Revoked
+                    else
+                        match readRangeTarget grant.Scope target offset len with
+                        | Ok bytes -> Blob.Ok bytes
+                        | Err e -> Blob.Err (mapScopeErrToBlob e)
+                match Blob.createWithHooks s.Size ct statFn None readAt with
+                | Blob.Ok b -> Ok b
+                | Blob.Err _ -> Err BackendError
+#endif
+
 let write (grant: Grant) (path: string) (data: byte[]) : ScopeResult<unit> =
     if not (checkLive grant) then Err Revoked
     elif not (hasWriteRight grant.Lease) then Err Denied
@@ -537,10 +656,10 @@ let truncate (grant: Grant) (path: string) (newSize: int64) : ScopeResult<unit> 
                 else
                     grant.Scope.TruncateFn target newSize
 
-/// Pure in-memory BackingStore paired with its atomic file rename and truncate
-/// hooks (matching transactional JFS semantics; zero ambient filesystem; safe
-/// in both host FSI and rbtc kernel builds).
-let memStoreWithRenameAndTruncate () : struct (BackingStore * (string[] -> string[] -> ScopeResult<unit>) * (string[] -> int64 -> ScopeResult<unit>)) =
+/// Pure in-memory BackingStore paired with its atomic file rename, truncate,
+/// and on-demand range-read hooks (matching transactional JFS semantics; zero
+/// ambient filesystem; safe in both host FSI and rbtc kernel builds).
+let memStoreWithHooks () : struct (BackingStore * (string[] -> string[] -> ScopeResult<unit>) * (string[] -> int64 -> ScopeResult<unit>) * (string[] -> int64 -> int -> ScopeResult<byte[]>)) =
     let dirs = ResizeArray<string>()
     let filePaths = ResizeArray<string>()
     let fileData = ResizeArray<byte[]>()
@@ -718,6 +837,28 @@ let memStoreWithRenameAndTruncate () : struct (BackingStore * (string[] -> strin
                         fileData.[fi] <- next
                         Ok ()
 
+    let readRangePath (segs: string[]) (offset: int64) (len: int) : ScopeResult<byte[]> =
+        if offset < 0L || len < 0 then Err BackendError
+        else
+            let key = joinPath segs
+            if findDir key >= 0 then Err IsDirectory
+            else
+                let fi = findFile key
+                if fi < 0 then Err NotFound
+                else
+                    let data = fileData.[fi]
+                    let total = int64 data.Length
+                    if offset > total then Err BackendError
+                    elif len = 0 || offset = total then Ok [||]
+                    else
+                        let remLen = total - offset
+                        let take = if int64 len < remLen then len else int remLen
+                        let out = Array.zeroCreate<byte> take
+                        let startOff = int offset
+                        for i = 0 to take - 1 do
+                            out.[i] <- data.[startOff + i]
+                        Ok out
+
     let store : BackingStore =
         { Stat = statPath
           List = listPath
@@ -725,25 +866,32 @@ let memStoreWithRenameAndTruncate () : struct (BackingStore * (string[] -> strin
           WriteFile = writePath
           Delete = deletePath
           Mkdir = mkdirPath }
-    struct (store, renamePath, truncatePath)
+    struct (store, renamePath, truncatePath, readRangePath)
+
+/// Pure in-memory BackingStore paired with its atomic file rename and truncate
+/// hooks (matching transactional JFS semantics; zero ambient filesystem; safe
+/// in both host FSI and rbtc kernel builds).
+let memStoreWithRenameAndTruncate () : struct (BackingStore * (string[] -> string[] -> ScopeResult<unit>) * (string[] -> int64 -> ScopeResult<unit>)) =
+    let struct (store, renameFn, truncateFn, _) = memStoreWithHooks ()
+    struct (store, renameFn, truncateFn)
 
 /// Pure in-memory BackingStore paired with its atomic file rename hook
 /// (matching transactional JFS semantics; zero ambient filesystem; safe in
 /// both host FSI and rbtc kernel builds).
 let memStoreWithRename () : struct (BackingStore * (string[] -> string[] -> ScopeResult<unit>)) =
-    let struct (store, renameFn, _) = memStoreWithRenameAndTruncate ()
+    let struct (store, renameFn, _, _) = memStoreWithHooks ()
     struct (store, renameFn)
 
 /// Pure in-memory BackingStore matching transactional JFS semantics (zero
 /// ambient filesystem; safe in both host FSI and rbtc kernel builds).
 let memStore () : BackingStore =
-    let struct (store, _, _) = memStoreWithRenameAndTruncate ()
+    let struct (store, _, _, _) = memStoreWithHooks ()
     store
 
-/// Create an isolated Provider over a fresh in-memory store with atomic rename and truncate.
+/// Create an isolated Provider over a fresh in-memory store with rename, truncate, and range-read hooks.
 let createMemProvider () : Provider =
-    let struct (store, renameFn, truncateFn) = memStoreWithRenameAndTruncate ()
-    createProviderWithRenameAndTruncate store renameFn truncateFn
+    let struct (store, renameFn, truncateFn, readRangeFn) = memStoreWithHooks ()
+    createProviderWithHooks store renameFn truncateFn readRangeFn
 
 #if !VFS_SCOPE_HOST
 // ============================================================================
@@ -1008,4 +1156,107 @@ let jfsStore (fsReqRing: int) (fsRespRing: int) : BackingStore =
       WriteFile = writePath
       Delete = deletePath
       Mkdir = mkdirPath }
+
+/// On-demand JFS range-read hook issuing FS_READ(2) for `[offset, offset + len)`
+/// without pinning the entire file in RAM.
+let jfsReadRange (fsReqRing: int) (fsRespRing: int) : string[] -> int64 -> int -> ScopeResult<byte[]> =
+    let call msg =
+        if ringTryWriteWake fsReqRing msg = 1 then sync (Recv fsRespRing) 0
+        else
+            msgRelease msg
+            0
+
+    let copyName m off (name: string) n =
+        strCopyBytes name (kAdd (msgPayloadK m) (off * 1<bytes>)) (n * 1<bytes>) |> ignore
+
+    let lookupChild dirIno (name: string) =
+        let n = int (strByteLen name)
+        if n <= 0 || n > maxSegmentLen then -1
+        else
+            let m = msgAlloc (12 + n)
+            if m = 0 then -1
+            else
+                msgWriteI32 m 0 1 // FS_LOOKUP
+                msgWriteI32 m 4 dirIno
+                msgWriteI32 m 8 n
+                copyName m 12 name n
+                let r = call m
+                if r <= 0 then -1
+                else
+                    let st = msgReadI32 r 0
+                    let ino = if st = 1 then msgReadI32 r 4 else -1
+                    msgRelease r
+                    ino
+
+    let resolve (segs: string[]) =
+        let mutable ino = 1
+        let mutable i = 0
+        while i < segs.Length && ino > 0 do
+            ino <- lookupChild ino segs.[i]
+            i <- i + 1
+        ino
+
+    let statIno ino : ScopeResult<Stat> =
+        let m = msgAlloc 8
+        if m = 0 then Err BackendError
+        else
+            msgWriteI32 m 0 9 // FS_STAT
+            msgWriteI32 m 4 ino
+            let r = call m
+            if r <= 0 then Err BackendError
+            else
+                let st = msgReadI32 r 0
+                let typ = if st = 1 then msgReadI32 r 4 else 0
+                let sz = if st = 1 then u32ToI64 (msgReadI32 r 8) else 0L
+                msgRelease r
+                if st <> 1 then Err NotFound
+                elif typ = jfsTypeDir then Ok { Kind = Dir; Size = sz }
+                elif typ = jfsTypeFile then Ok { Kind = File; Size = sz }
+                else Err BackendError
+
+    fun (segs: string[]) (offset: int64) (len: int) ->
+        if offset < 0L || len < 0 || offset > 0x7FFFFFFFL then Err BackendError
+        else
+            let ino = resolve segs
+            if ino <= 0 then Err NotFound
+            else
+                match statIno ino with
+                | Err e -> Err e
+                | Ok s when s.Kind = Dir -> Err IsDirectory
+                | Ok s ->
+                    if offset > s.Size then Err BackendError
+                    elif len = 0 || offset = s.Size then Ok [||]
+                    else
+                        let remLen = s.Size - offset
+                        let want = if int64 len < remLen then len else int remLen
+                        if want > jfsPutLimit then Err BackendError
+                        else
+                            let m = msgAlloc 16
+                            if m = 0 then Err BackendError
+                            else
+                                ringSetReader fsRespRing
+                                msgWriteI32 m 0 2 // FS_READ
+                                msgWriteI32 m 4 ino
+                                msgWriteI32 m 8 (int offset)
+                                msgWriteI32 m 12 want
+                                let r = call m
+                                if r <= 0 then Err BackendError
+                                else
+                                    let st = msgReadI32 r 0
+                                    let got = if st = 1 then msgReadI32 r 4 else 0
+                                    let h = if st = 1 then msgReadI32 r 8 else 0
+                                    msgRelease r
+                                    if st <> 1 || h = 0 || bufTakeFrom h (ringReaderSerial fsReqRing) <> 1 then
+                                        Err BackendError
+                                    else
+                                        let out = Array.zeroCreate<byte> got
+                                        let mutable off = 0
+                                        while off < got do
+                                            let span = min (got - off) (bufSpan h off)
+                                            let src = bufAtPtr h off span
+                                            for j = 0 to span - 1 do
+                                                out.[off + j] <- byte (kRd8 src (j * 1<bytes>))
+                                            off <- off + span
+                                        bufRelease h
+                                        Ok out
 #endif

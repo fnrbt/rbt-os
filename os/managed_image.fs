@@ -5,20 +5,44 @@ open ManagedLink
 
 // Only the trusted provider can supply native objects. Workers receive a
 // reference to the finished image, never a writable handle or a volume.
+// Blob/1 is used strictly as a bounded byte reader; TrustedRbo / ManagedLink
+// verification remains separate and is never weakened or bypassed.
+[<Literal>]
+let private maxObjectBytes = 16777216 // 16 MiB bound per managed object
+
 type private Image = { Grant: FrozenBuf; Base: int64; Layout: Layout }
 
-let private load read =
-    match prepare (Array.map read (files ())) with
-    | None -> None
-    | Some plan ->
-        let h = bufAllocPrivate (plan.Layout.Size * 1<bytes>)
-        if h = 0 then failwith "managed allocation"
-        let code = if bufIsContig h = 1 then int64 (bufAddrPtr h) else 0L
-        let grant = if code <> 0L && link plan code code then bufFreeze h else noFrozenBuf
-        if grant = noFrozenBuf then
-            bufRelease h
-            failwith "managed RBO link"
-        Some { Grant = grant; Base = code; Layout = plan.Layout }
+let private readBlobObject (openBlob: string -> Blob.BlobResult<Blob.Blob>) (name: string) : byte[] option =
+    match openBlob name with
+    | Blob.Err _ -> None
+    | Blob.Ok blob ->
+        match Blob.readAll blob maxObjectBytes with
+        | Blob.Ok bytes -> Some bytes
+        | Blob.Err _ -> None
+
+let private loadBlobs (openBlob: string -> Blob.BlobResult<Blob.Blob>) =
+    let names = files ()
+    let items = Array.zeroCreate<byte[]> names.Length
+    let mutable ok = true
+    let mutable i = 0
+    while ok && i < names.Length do
+        match readBlobObject openBlob names.[i] with
+        | Some bytes -> items.[i] <- bytes
+        | None -> ok <- false
+        i <- i + 1
+    if not ok then None
+    else
+        match prepare items with
+        | None -> None
+        | Some plan ->
+            let h = bufAllocPrivate (plan.Layout.Size * 1<bytes>)
+            if h = 0 then failwith "managed allocation"
+            let code = if bufIsContig h = 1 then int64 (bufAddrPtr h) else 0L
+            let grant = if code <> 0L && link plan code code then bufFreeze h else noFrozenBuf
+            if grant = noFrozenBuf then
+                bufRelease h
+                failwith "managed RBO link"
+            Some { Grant = grant; Base = code; Layout = plan.Layout }
 
 let private run (channel, (image, provider)) =
     if not (bufFrozenTake image.Grant) then failwith "managed grant"
@@ -74,7 +98,10 @@ let private exerciseImage image =
         Option.iter (fun worker -> close worker 0) first
         failwith "managed spawn"
 
-let exercise read =
-    match load read with
+let exerciseBlobs (openBlob: string -> Blob.BlobResult<Blob.Blob>) =
+    match loadBlobs openBlob with
     | Some image -> exerciseImage image
     | None -> putS "[ENV] rejected incompatible managed objects\n"
+
+let exercise read =
+    exerciseBlobs (fun name -> Blob.Ok (Blob.ofBytes (read name) "application/x-rbt-rbo"))

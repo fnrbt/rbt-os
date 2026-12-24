@@ -1285,6 +1285,218 @@ let private loadViewBlob (view: PackageView) : PackageResult<DecodedBlob> =
             | Err e -> Err e
             | Ok raw -> decodeAndVerifyBlob view.Ref view.Provenance view.BlobBytes raw
 
+/// On-demand range read from a BlockPool volume without allocating or reading
+/// blocks outside `[byteOffset, byteOffset + byteLen)`.
+let private readVolumeRange (cat: BlockPool.Catalog) (scratch: byte[]) (volName: string) (byteOffset: int64) (byteLen: int) (maxVolumeBytes: int64) : PackageResult<byte[]> =
+    if byteOffset < 0L || byteLen < 0 then Err InvalidAsset
+    elif byteLen = 0 then Ok [||]
+    else
+        match BlockPool.openOwner cat volName with
+        | BlockPool.Err e -> Err (mapCatalogErr e)
+        | BlockPool.Ok owner ->
+            match BlockLease.delegateSession owner false with
+            | BlockLease.Err e -> Err (Lease e)
+            | BlockLease.Ok sess ->
+                match BlockLease.capacity sess with
+                | BlockLease.Err e -> Err (Lease e)
+                | BlockLease.Ok blocks ->
+                    if blocks < 0 then Err CorruptStore
+                    else
+                        let totalBytes = int64 blocks * int64 BlockSize
+                        if byteOffset > maxVolumeBytes || int64 byteLen > maxVolumeBytes - byteOffset ||
+                           byteOffset > totalBytes || int64 byteLen > totalBytes - byteOffset then
+                            Err CorruptStore
+                        else
+                            let out = Array.zeroCreate<byte> byteLen
+                            let bs64 = int64 BlockSize
+                            let mutable copied = 0
+                            let mutable err : PackageError option = None
+                            while copied < byteLen && err.IsNone do
+                                let curPos = byteOffset + int64 copied
+                                let blk = int (curPos / bs64)
+                                let inBlk = int (curPos % bs64)
+                                let avail = BlockSize - inBlk
+                                let take = if byteLen - copied < avail then byteLen - copied else avail
+                                match BlockLease.readBlock sess blk scratch 0 with
+                                | BlockLease.Ok () ->
+                                    copyBytes scratch inBlk out copied take
+                                    copied <- copied + take
+                                | BlockLease.Err e -> err <- Some (Lease e)
+                            match err with
+                            | Some e -> Err e
+                            | None -> Ok out
+
+/// Scan a package volume's metadata header block-by-block using a single 4 KiB
+/// scratch buffer (skipping asset payloads without reading payload blocks) to
+/// find an asset's exact `(dataOffsetInVolume, dataSize)`.
+let private locateAssetInVolume (view: PackageView) (path: string) : PackageResult<struct (int64 * int64)> =
+    if not (isViewLive view) then Err Revoked
+    elif findInstalledByRef view.Store.Packages view.Ref < 0 then Err Revoked
+    else
+        match BlockPool.openOwner view.Store.Catalog view.Ref.DigestHex with
+        | BlockPool.Err e -> Err (mapCatalogErr e)
+        | BlockPool.Ok owner ->
+            match BlockLease.delegateSession owner false with
+            | BlockLease.Err e -> Err (Lease e)
+            | BlockLease.Ok sess ->
+                match BlockLease.capacity sess with
+                | BlockLease.Err e -> Err (Lease e)
+                | BlockLease.Ok blocks ->
+                    let expectedBytes = view.BlobBytes
+                    if blocks < 0 || expectedBytes < BlobHeaderBytes ||
+                       int64 expectedBytes > int64 blocks * int64 BlockSize then
+                        Err CorruptStore
+                    else
+                        let scratch = view.Store.Scratch
+                        let mutable cachedBlk = -1
+                        let bs64 = int64 BlockSize
+                        let ensureBlk blk =
+                            if cachedBlk = blk then Ok ()
+                            else
+                                match BlockLease.readBlock sess blk scratch 0 with
+                                | BlockLease.Ok () ->
+                                    cachedBlk <- blk
+                                    Ok ()
+                                | BlockLease.Err e -> Err (Lease e)
+                        let readExact (pos: int64) (dst: byte[]) (len: int) : PackageResult<unit> =
+                            if pos < 0L || len < 0 || pos > int64 expectedBytes - int64 len then Err CorruptStore
+                            else
+                                let mutable copied = 0
+                                let mutable err : PackageError option = None
+                                while copied < len && err.IsNone do
+                                    let cur = pos + int64 copied
+                                    let blk = int (cur / bs64)
+                                    let inBlk = int (cur % bs64)
+                                    let avail = BlockSize - inBlk
+                                    let take = if len - copied < avail then len - copied else avail
+                                    match ensureBlk blk with
+                                    | Err e -> err <- Some e
+                                    | Ok () ->
+                                        copyBytes scratch inBlk dst copied take
+                                        copied <- copied + take
+                                match err with
+                                | Some e -> Err e
+                                | None -> Ok ()
+                        let hdr = Array.zeroCreate<byte> BlobHeaderBytes
+                        match readExact 0L hdr BlobHeaderBytes with
+                        | Err e -> Err e
+                        | Ok () ->
+                            let magic = readU32LE hdr 0
+                            let ver = readI32LE hdr 4
+                            let provInt = readI32LE hdr 8
+                            let payloadLen = readI32LE hdr 12
+                            let assetCount = readI32LE hdr 16
+                            if magic <> BlobMagic || ver <> BlobVersion ||
+                               payloadLen < 0 || BlobHeaderBytes + payloadLen <> expectedBytes ||
+                               assetCount < 0 then
+                                Err CorruptStore
+                            else
+                                match provenanceFromInt provInt with
+                                | None -> Err CorruptStore
+                                | Some prov when prov <> view.Provenance -> Err CorruptStore
+                                | Some _ ->
+                                    let limit = int64 (BlobHeaderBytes + payloadLen)
+                                    let lenBuf = Array.zeroCreate<byte> 4
+                                    let readI32At pos =
+                                        match readExact pos lenBuf 4 with
+                                        | Err e -> Err e
+                                        | Ok () -> Ok (readI32LE lenBuf 0)
+                                    let readStrAt pos =
+                                        match readI32At pos with
+                                        | Err e -> Err e
+                                        | Ok slen ->
+                                            if slen < 0 || pos + 4L + int64 slen > limit then Err CorruptStore
+                                            else
+                                                let sbuf = Array.zeroCreate<byte> slen
+                                                match readExact (pos + 4L) sbuf slen with
+                                                | Err e -> Err e
+                                                | Ok () -> Ok (decodeAscii sbuf 0 slen, pos + 4L + int64 slen)
+                                    let skipStrAt pos =
+                                        match readI32At pos with
+                                        | Err e -> Err e
+                                        | Ok slen ->
+                                            if slen < 0 || pos + 4L + int64 slen > limit then Err CorruptStore
+                                            else Ok (pos + 4L + int64 slen)
+                                    let mutable pos = int64 BlobHeaderBytes
+                                    let mutable err : PackageError option = None
+                                    let nameRes = readStrAt pos
+                                    match nameRes with
+                                    | Err e -> err <- Some e
+                                    | Ok (name, p1) ->
+                                        match readStrAt p1 with
+                                        | Err e -> err <- Some e
+                                        | Ok (verStr, p2) ->
+                                            if name <> view.Ref.Name || verStr <> view.Ref.Version then
+                                                err <- Some CorruptStore
+                                            else
+                                                match readI32At p2 with
+                                                | Err e -> err <- Some e
+                                                | Ok depCount ->
+                                                    if depCount < 0 || depCount > 4096 then err <- Some CorruptStore
+                                                    else
+                                                        pos <- p2 + 4L
+                                                        let mutable di = 0
+                                                        while di < depCount && err.IsNone do
+                                                            match skipStrAt pos with
+                                                            | Err e -> err <- Some e
+                                                            | Ok q1 ->
+                                                                match skipStrAt q1 with
+                                                                | Err e -> err <- Some e
+                                                                | Ok q2 ->
+                                                                    match skipStrAt q2 with
+                                                                    | Err e -> err <- Some e
+                                                                    | Ok q3 -> pos <- q3
+                                                            di <- di + 1
+                                    if err.IsNone then
+                                        match readI32At pos with
+                                        | Err e -> err <- Some e
+                                        | Ok epCount ->
+                                            if epCount < 0 || epCount > 4096 then err <- Some CorruptStore
+                                            else
+                                                pos <- pos + 4L
+                                                let mutable ei = 0
+                                                while ei < epCount && err.IsNone do
+                                                    match skipStrAt pos with
+                                                    | Err e -> err <- Some e
+                                                    | Ok q1 -> pos <- q1
+                                                    ei <- ei + 1
+                                    match err with
+                                    | Some e -> Err e
+                                    | None ->
+                                        match readI32At pos with
+                                        | Err e -> Err e
+                                        | Ok aCount ->
+                                            if aCount <> assetCount then Err CorruptStore
+                                            else
+                                                pos <- pos + 4L
+                                                let mutable found : struct (int64 * int64) option = None
+                                                let mutable ai = 0
+                                                while ai < aCount && err.IsNone && found.IsNone do
+                                                    match readStrAt pos with
+                                                    | Err e -> err <- Some e
+                                                    | Ok (apath, a1) ->
+                                                        match validateAssetPath apath with
+                                                        | Err _ -> err <- Some CorruptStore
+                                                        | Ok _ ->
+                                                            match readI32At a1 with
+                                                            | Err e -> err <- Some e
+                                                            | Ok dlen ->
+                                                                let dstart = a1 + 4L
+                                                                if dlen < 0 || dstart + int64 dlen > limit then
+                                                                    err <- Some CorruptStore
+                                                                else
+                                                                    if apath = path then
+                                                                        found <- Some (struct (dstart, int64 dlen))
+                                                                    pos <- dstart + int64 dlen
+                                                    ai <- ai + 1
+                                                match err with
+                                                | Some e -> Err e
+                                                | None ->
+                                                    match found with
+                                                    | Some loc -> Ok loc
+                                                    | None -> Err NotFound
+
+
 // ============================================================================
 // Admin / Installer API (PackageStoreAdmin/1 — Home / installer only)
 // ============================================================================
@@ -1687,6 +1899,48 @@ let openAsset (view: PackageView) (path: string) : PackageResult<byte[]> =
                     i <- i + 1
                 if found < 0 then Err NotFound
                 else Ok decoded.Assets.[found].Data
+
+#if RBT || BLOB_HOST
+let private mapPkgErrToBlob (e: PackageError) : Blob.BlobError =
+    match e with
+    | Revoked -> Blob.Revoked
+    | NotFound -> Blob.NotFound
+    | Denied | UntrustedForNative -> Blob.Denied
+    | InvalidName | InvalidAsset -> Blob.InvalidArg
+    | CorruptStore -> Blob.Corrupt
+    | _ -> Blob.BackendError
+
+/// Open a package asset as a non-RAM-pinned read-only Blob/1 capability.
+/// Reads ONLY the BlockPool blocks overlapping each requested range without
+/// pinning the full package or asset in RAM.
+/// NOTE: Does NOT confer TrustedManagedRbo / TrustedRbo authority; ring-0
+/// native object loading must continue using requireTrustedRbo / requireTrustedRboHandle.
+let openAssetBlob (view: PackageView) (path: string) : PackageResult<Blob.Blob> =
+    if not (isViewLive view) then Err Revoked
+    else
+        match validateAssetPath path with
+        | Err e -> Err e
+        | Ok _ ->
+            match locateAssetInVolume view path with
+            | Err e -> Err e
+            | Ok (struct (assetOff, assetSize)) ->
+                let ct = "application/octet-stream"
+                let maxVolBytes = int64 (view.BlobBytes + BlockSize)
+                let checkLive () =
+                    isViewLive view && findInstalledByRef view.Store.Packages view.Ref >= 0
+                let statFn () =
+                    if not (checkLive ()) then Blob.Err Blob.Revoked
+                    else Blob.Ok ({ Size = assetSize; DigestHex = ""; ContentType = ct; ReadOnly = true } : Blob.BlobStat)
+                let readAt (offset: int64) (take: int) =
+                    if not (checkLive ()) then Blob.Err Blob.Revoked
+                    else
+                        match readVolumeRange view.Store.Catalog view.Store.Scratch view.Ref.DigestHex (assetOff + offset) take maxVolBytes with
+                        | Ok bytes -> Blob.Ok bytes
+                        | Err e -> Blob.Err (mapPkgErrToBlob e)
+                match Blob.createWithHooks assetSize ct statFn None readAt with
+                | Blob.Ok b -> Ok b
+                | Blob.Err _ -> Err CorruptStore
+#endif
 
 /// Strict native ring-0 provenance gate: returns asset bytes ONLY when the
 /// package carries TrustedManagedRbo provenance; otherwise Err UntrustedForNative.

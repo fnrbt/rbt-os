@@ -393,18 +393,25 @@ let private findAllowedEntry (view: View) (handle: int) : Entry option =
             i <- i + 1
         found
 
-let readSlice (view: View) (handle: int) (offset: int) (maxLen: int) : (byte[] * int) option =
-    if offset < 0 || maxLen < 0 then None
-    else
-        match findAllowedEntry view handle with
-        | None -> None
-        | Some e ->
-            let total = e.Info.Size
-            if offset > total then None
+/// Open an allowed font face as a non-RAM-pinned read-only Blob/1 capability.
+/// Reads directly from the boot pack FrozenBuf on demand without duplicating
+/// the full TTF into a managed byte[]. Revoking `view` immediately invalidates
+/// the returned Blob and all slices derived from it.
+let openFaceBlob (view: View) (handle: int) : Blob.Blob option =
+    match findAllowedEntry view handle with
+    | None -> None
+    | Some e ->
+        let ct = "font/ttf"
+        let total = int64 e.Info.Size
+        let baseOff = e.Offset
+        let statFn () =
+            if view.Revoked || not (isAllowed view e.Info) then Blob.Err Blob.Revoked
+            else Blob.Ok ({ Size = total; DigestHex = ""; ContentType = ct; ReadOnly = true } : Blob.BlobStat)
+        let readAt (offset: int64) (len: int) =
+            if view.Revoked || not (isAllowed view e.Info) then Blob.Err Blob.Revoked
             else
-                let len = min maxLen (total - offset)
                 let out = Array.zeroCreate<byte> len
-                let srcOff = e.Offset + offset
+                let srcOff = baseOff + int offset
                 if len > 0 then
                     let tmp = bufAllocPrivate (len * 1<bytes>)
                     if tmp <> 0 && bufIsContig tmp = 1 then
@@ -415,7 +422,23 @@ let readSlice (view: View) (handle: int) (offset: int) (maxLen: int) : (byte[] *
                     else
                         if tmp <> 0 then bufRelease tmp
                         for i = 0 to len - 1 do out.[i] <- byte (rdU8 view.Catalog.Pack (srcOff + i))
-                Some (out, total)
+                Blob.Ok out
+        match Blob.createWithHooks total ct statFn None readAt with
+        | Blob.Ok blob -> Some blob
+        | Blob.Err _ -> None
+
+let readSlice (view: View) (handle: int) (offset: int) (maxLen: int) : (byte[] * int) option =
+    if offset < 0 || maxLen < 0 then None
+    else
+        match findAllowedEntry view handle with
+        | None -> None
+        | Some e ->
+            match openFaceBlob view handle with
+            | None -> None
+            | Some blob ->
+                match Blob.read blob (int64 offset) maxLen with
+                | Blob.Ok bytes -> Some (bytes, e.Info.Size)
+                | Blob.Err _ -> None
 
 let readFace (view: View) (handle: int) : byte[] option =
     match readSlice view handle 0 MaxFaceBytes with
@@ -482,6 +505,15 @@ let capRpcService (view: View) : CapRpc.Value =
                         let frozen = freezeBytes bytes
                         if frozen = noFrozenBuf then CapRpc.Error CapRpc.exhausted
                         else CapRpc.Bytes frozen
+                    | None -> CapRpc.Error CapRpc.denied
+                | _ -> CapRpc.Error CapRpc.badType)
+        CapRpc.methodOf 6 "open" CapRpc.wordKind CapRpc.objectKind (fun arg ->
+            if view.Revoked then CapRpc.Error CapRpc.denied
+            else
+                match arg with
+                | CapRpc.Word h ->
+                    match openFaceBlob view (int h) with
+                    | Some blob -> Blob.capRpcService blob
                     | None -> CapRpc.Error CapRpc.denied
                 | _ -> CapRpc.Error CapRpc.badType)
     |]
