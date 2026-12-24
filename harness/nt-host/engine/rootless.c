@@ -195,12 +195,26 @@ static BOOLEAN RbtRootlessCreateBacking(ULONG Width,
                                Height,
                                Stride,
                                BMF_32BPP,
-                               BMF_TOPDOWN,
+                               BMF_TOPDOWN | BMF_KMSECTION,
                                Bytes,
                                NULL,
                                DDB_SURFACE);
     if (!Bitmap)
+    {
+        Bitmap = GreCreateBitmapEx(Width,
+                                   Height,
+                                   Stride,
+                                   BMF_32BPP,
+                                   BMF_TOPDOWN,
+                                   Bytes,
+                                   NULL,
+                                   DDB_SURFACE);
+    }
+    if (!Bitmap)
+    {
+        DbgPrint("[ROOTLESS] backing alloc failed %lux%lu\n", Width, Height);
         return FALSE;
+    }
 
     Surface = SURFACE_ShareLockSurface(Bitmap);
     if (!Surface)
@@ -1126,6 +1140,110 @@ ULONG NTAPI RbtRootlessCompositeTo(PVOID DstBase,
     RbtRootlessUnlock();
 
     return Count;
+}
+
+ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
+                                 ULONG DstBytes,
+                                 ULONG VirtualWidth,
+                                 ULONG VirtualHeight)
+{
+    RBT_ROOTLESS_FRAME_HEADER *Hdr;
+    ULONG Order[RBT_ROOTLESS_MAX_WINDOWS];
+    ULONG OrderCount = 0;
+    ULONG Packed = 0;
+    ULONG Offset = 4096U;
+    ULONG i, j;
+
+    if (!DstBase || DstBytes < 4096U)
+        return 0;
+
+    RtlZeroMemory(DstBase, 4096U);
+    Hdr = (RBT_ROOTLESS_FRAME_HEADER *)DstBase;
+    Hdr->Magic = RBT_ROOTLESS_FRAME_MAGIC;
+    Hdr->VirtualWidth = VirtualWidth;
+    Hdr->VirtualHeight = VirtualHeight;
+
+    RbtRootlessLock();
+    for (i = 0; i < RBT_ROOTLESS_MAX_WINDOWS; i++)
+    {
+        const RBT_ROOTLESS_WINDOW *Entry = &g_Windows[i];
+        if (Entry->Active && Entry->Visible && Entry->Bits &&
+            Entry->Width > 0 && Entry->Height > 0)
+        {
+            Order[OrderCount++] = i;
+        }
+    }
+
+    for (i = 1; i < OrderCount; i++)
+    {
+        ULONG Key = Order[i];
+        j = i;
+        while (j > 0 &&
+               RbtRootlessShouldDrawBefore(&g_Windows[Key], &g_Windows[Order[j - 1]]))
+        {
+            Order[j] = Order[j - 1];
+            j--;
+        }
+        Order[j] = Key;
+    }
+
+    for (i = 0; i < OrderCount && Packed < RBT_ROOTLESS_MAX_PACKED; i++)
+    {
+        RBT_ROOTLESS_WINDOW *Entry = &g_Windows[Order[i]];
+        ULONG RowBytes;
+        ULONGLONG Needed64;
+        ULONG Needed, Row;
+        LONG X = Entry->ScreenRect.left;
+        LONG Y = Entry->ScreenRect.top;
+        RBT_ROOTLESS_PACKED_WIN *Out;
+
+        if (Entry->Width > MAXULONG / sizeof(ULONG))
+            continue;
+        RowBytes = Entry->Width * sizeof(ULONG);
+        Needed64 = (ULONGLONG)RowBytes * Entry->Height;
+        if (Needed64 == 0 || Needed64 > (ULONGLONG)(DstBytes - Offset))
+            continue;
+        Needed = (ULONG)Needed64;
+
+        if (Entry->OwnerSurfaceId != 0)
+        {
+            PRBT_ROOTLESS_WINDOW Owner = RbtRootlessFindByIdLocked(Entry->OwnerSurfaceId);
+            if (Owner)
+            {
+                X = Owner->ScreenRect.left + Entry->RelX;
+                Y = Owner->ScreenRect.top + Entry->RelY;
+            }
+        }
+
+        Out = &Hdr->Windows[Packed];
+        Out->SurfaceId = Entry->SurfaceId;
+        Out->OwnerSurfaceId = Entry->OwnerSurfaceId;
+        Out->Role = Entry->Role;
+        Out->ZOrder = Entry->ZOrder;
+        Out->X = X;
+        Out->Y = Y;
+        Out->Width = Entry->Width;
+        Out->Height = Entry->Height;
+        Out->PixelOffset = Offset;
+        Out->Flags = Entry->Visible ? 1U : 0U;
+
+        for (Row = 0; Row < Entry->Height; Row++)
+        {
+            const UCHAR *SrcRow = (const UCHAR *)Entry->Bits + Row * Entry->Stride;
+            PUCHAR DstRow = (PUCHAR)DstBase + Offset + Row * RowBytes;
+            RtlCopyMemory(DstRow, SrcRow, RowBytes);
+        }
+
+        Offset = (Offset + Needed + 63U) & ~63U;
+        if (Offset > DstBytes)
+            Offset = DstBytes;
+        Entry->Dirty = FALSE;
+        Packed++;
+    }
+    Hdr->Count = Packed;
+    RbtRootlessUnlock();
+
+    return Packed;
 }
 
 BOOLEAN NTAPI RbtRootlessSelfTest(VOID)

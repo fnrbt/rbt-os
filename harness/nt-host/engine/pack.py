@@ -134,7 +134,8 @@ def launch_inputs(cache, images, pages, stage, media, session):
     rl_enable = code_symbol(symbols, 'RbtRootlessSetEnabled', images['win32k.sys'], pages)
     rl_selftest = code_symbol(symbols, 'RbtRootlessSelfTest', images['win32k.sys'], pages)
     rl_composite = code_symbol(symbols, 'RbtRootlessCompositeTo', images['win32k.sys'], pages)
-    struct.pack_into('<IQQQQ', inventory, 0x1fc, int(session), probe, rl_enable, rl_selftest, rl_composite)
+    rl_pack = code_symbol(symbols, 'RbtRootlessPackFrame', images['win32k.sys'], pages)
+    struct.pack_into('<IQQQQQ', inventory, 0x1fc, int(session), probe, rl_enable, rl_selftest, rl_composite, rl_pack)
     if len(media) > 8 + 64 * 112:
         raise ValueError('volume directory exceeds the file grant count')
     for offset in (0, PAGE):

@@ -288,6 +288,8 @@ BOOLEAN NTAPI RbtStartVideo(ULONG width, ULONG height, PDEVICE_OBJECT *adapter)
     if (!width || !height || width > MAXLONG / sizeof(ULONG)) return FALSE;
     ULONG stride = width * sizeof(ULONG);
     ULONGLONG bytes = (ULONGLONG)stride * height;
+    if (adapter && bytes < 6u * 1024u * 1024u)
+        bytes = 6u * 1024u * 1024u;
     if (bytes > MAXULONG) return FALSE;
 
     const RBT_VIDEO_SETTINGS settings = {width, height, stride, (ULONG)bytes, adapter};

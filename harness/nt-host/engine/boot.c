@@ -142,6 +142,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
         (!RbtStartDisk() || !RbtDiskProof())) exit_instance(102);
     if (RbtCall(0x0c700000 | identity)) exit_instance(53);
     if (!RbtLoadGraphics()) exit_instance(48);
+    BOOLEAN rootlessMode = FALSE;
     {
         typedef VOID (NTAPI *RL_ENABLE)(BOOLEAN);
         typedef BOOLEAN (NTAPI *RL_SELFTEST)(VOID);
@@ -149,8 +150,9 @@ VOID NTAPI RbtPhaseOne(PVOID context)
         RL_ENABLE rl_enable = *(RL_ENABLE const *)0x8000e00208ULL;
         if (!rl_selftest || !rl_selftest()) exit_instance(106);
         if (RBT_DESKTOP_BOOT) {
+            rootlessMode = (RbtCall(0x39000003) == 1);
             if (!rl_enable) exit_instance(106);
-            rl_enable(TRUE);
+            rl_enable(rootlessMode);
         }
     }
     if (RbtCall(0x0c500000 | identity)) exit_instance(49);
@@ -232,19 +234,19 @@ VOID NTAPI RbtPhaseOne(PVOID context)
             ZwClose(desktop);
             PVOID surface;
             ULONG size;
-            if (!RbtVideoSurface(display, &surface, &size) || size != width * height * sizeof(ULONG))
+            if (!RbtVideoSurface(display, &surface, &size) || size < width * height * sizeof(ULONG))
                 exit_instance(99);
             if (RbtCall(0x0ce60000 | identity)) exit_instance(98);
             if (RbtCall(0x0d000000)) exit_instance(94);
             LONG64 connected = RbtCall(0x39000001);
             if (connected < 0 || connected > 1) exit_instance(74);
             if (connected) {
-                typedef ULONG (NTAPI *RL_COMPOSITE)(PVOID, ULONG, ULONG, ULONG, ULONG);
-                RL_COMPOSITE rl_composite = *(RL_COMPOSITE const *)0x8000e00218ULL;
-                if (!rl_composite) exit_instance(106);
+                typedef ULONG (NTAPI *RL_PACK)(PVOID, ULONG, ULONG, ULONG);
+                RL_PACK rl_pack = *(RL_PACK const *)0x8000e00220ULL;
+                if (rootlessMode && !rl_pack) exit_instance(106);
                 /* The input and graphics threads run ahead of this pump. */
                 KeSetPriorityThread(KeGetCurrentThread(), LOW_PRIORITY + 1);
-                rl_composite(surface, width, height, width * sizeof(ULONG), 0x00131A26U);
+                if (rootlessMode) rl_pack(surface, size, width, height);
                 if (!RbtPresentVideo(display)) exit_instance(75);
                 if (RbtCall(0x0ce70000 | identity)) exit_instance(98);
                 ULONG paint = 0;
@@ -262,7 +264,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
                         paint = 2;
                     }
                     if (!event && (paint || ((now - lastPaint) & 0x3fffffff) >= 100)) {
-                        rl_composite(surface, width, height, width * sizeof(ULONG), 0x00131A26U);
+                        if (rootlessMode) rl_pack(surface, size, width, height);
                         if (!RbtPresentVideo(display)) exit_instance(77);
                         lastPaint = now;
                         if (paint) --paint;

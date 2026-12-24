@@ -2067,14 +2067,17 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
             if endpointTrySend replies (allocate ()) <> 1 then
                 ok <- false
                 serving <- false
-        elif pending < 0 && expected = 0 && not complete && word >= 0x39000000 && word <= 0x39000002 then
+        elif pending < 0 && expected = 0 && not complete && word >= 0x39000000 && word <= 0x39000003 then
             let response =
-                match screen with
-                | Some display ->
-                    if word = 0x39000001 then 1
-                    elif word = 0x39000002 then int (nowMs () - epoch) &&& 0x3fffffff
-                    else desktopPoll display
-                | None -> if word = 0x39000001 then 0 else -1
+                if word = 0x39000003 then
+                    if fwcfgFind "opt/fsc/engine-rootless" <> 0 then 1 else 0
+                else
+                    match screen with
+                    | Some display ->
+                        if word = 0x39000001 then 1
+                        elif word = 0x39000002 then int (nowMs () - epoch) &&& 0x3fffffff
+                        else desktopPoll display
+                    | None -> if word = 0x39000001 then 0 else -1
             if interrupted screen then serving <- false
             elif response < 0 || endpointTrySend replies response <> 1 then
                 ok <- false
@@ -2277,8 +2280,11 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
         ok
 
 let private runPageWorker gate image mode peer grants port disk =
+    let rootless = fwcfgFind "opt/fsc/engine-rootless" <> 0
     let screen =
         if not (gpuPortAvailable port) then None
+        elif rootless && mode = 10 then RawSurface.openRootlessClient port 80 80 1024 768
+        elif rootless then RawSurface.openRootlessClient port 1040 80 800 600
         elif mode = 10 then RawSurface.openClient port 1024 768
         else RawSurface.openClient port 800 600
     match screen with

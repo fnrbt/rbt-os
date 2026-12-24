@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot rebuilt ReactOS engine with rbtcap + rootless win32k and record a demo."""
+"""Boot true zero-box rootless Win32 on rbt-composit and record a demo."""
 from contextlib import ExitStack
 from pathlib import Path
 import os
@@ -11,8 +11,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'storage'))
-from composit_qmp import active
-from engine_screen import Drive, FRAME, LAST, SCREEN, SIZES, qmp
+from engine_screen import Drive, LAST, qmp
 from qemu_session import qmp_session, stop_process
 
 
@@ -26,7 +25,6 @@ class Recorder(Drive):
         self.recording = False
         self.stamps = []
         self.next_frame = 0.0
-        self.right = 544
         Path('frames').mkdir(exist_ok=True)
 
     def update(self):
@@ -62,6 +60,18 @@ class Recorder(Drive):
         self.button(True, button)
         self.button(False, button)
 
+    def drag(self, start, end, steps=24):
+        self.move(start)
+        self.button(True)
+        self.pause(0.25)
+        for i in range(1, steps + 1):
+            x = start[0] + (end[0] - start[0]) * i // steps
+            y = start[1] + (end[1] - start[1]) * i // steps
+            self.move((x, y))
+            self.pause(0.06)
+        self.button(False)
+        self.pause(0.5)
+
     def chord(self, modifier, key):
         def edge(down):
             self.input({'type': 'key', 'data': {'key': {'type': 'qcode', 'data': modifier}, 'down': down}})
@@ -94,7 +104,7 @@ class Recorder(Drive):
             self.pause(0.06)
 
     def origin(self, i):
-        return (96, 96) if i == 0 else (self.right, 96)
+        return (80, 80) if i == 0 else (1040, 80)
 
     def ready(self, i, gen=1):
         mark = f'word=0x000000000ce7000{"ab"[i]}'.encode()
@@ -104,7 +114,7 @@ class Recorder(Drive):
         mark = f'{10 + i}: Desktop: editor click'.encode()
         n = self.log.count(mark)
         x, y = self.origin(i)
-        self.click((x + 320, y + 240))
+        self.click((x + 560, y + 420))
         self.until(f'editor {i} click', lambda: self.log.count(mark) > n, 8)
 
     def launch(self, i, key, app):
@@ -113,18 +123,6 @@ class Recorder(Drive):
         start = len(self.log)
         self.key(key)
         self.until(f'desktop {i} {app}', lambda: pat.search(self.log, start), 20)
-
-    def arrange_right(self):
-        # Drag wm2's left vertical tab ("Application 2", x=520..537, y=161..270)
-        # so Application 2 (800x600) sits cleanly beside Application 1 at (1100, 96).
-        bg = self.capture().getpixel((1850, 300))
-        self.move((529, 215))
-        self.button(True)
-        self.move((1085, 143))
-        self.button(False)
-        self.right = 1100
-        self.until('arranged right desktop',
-                   lambda: self.capture().getpixel((1850, 300)) != bg, 10, 0.15)
 
     def encode(self):
         if len(self.stamps) < 2:
@@ -140,7 +138,7 @@ class Recorder(Drive):
                         '-f', 'concat', '-safe', '0', '-i', 'frames/clip.ffconcat',
                         '-fps_mode', 'passthrough', '-enc_time_base', '1:1000',
                         '-c:v', 'libx264', '-threads', '4', '-crf', '18', '-pix_fmt', 'yuv420p',
-                        '-movflags', '+faststart', 'rootless-nt-demo.mp4'], check=True, timeout=60)
+                        '-movflags', '+faststart', 'true-rootless-nt-demo.mp4'], check=True, timeout=60)
 
 
 def main():
@@ -166,75 +164,74 @@ def main():
         stream = qmp_session(proc, stack, deadline)
         d = Recorder(proc, stream, serial, deadline)
 
-        print('Waiting for both ring-3 NT desktops...', flush=True)
+        print('Waiting for both true rootless NT domains...', flush=True)
         d.ready(0)
         d.ready(1)
         d.until('CAP_PASS x2', lambda: d.log.count(CAP_PASS) >= 2, 10)
         d.until('RL_PASS x2', lambda: d.log.count(RL_PASS) >= 2, 10)
-        d.pause(1.0)
-        d.arrange_right()
-        d.pause(0.8)
+        d.pause(1.8)
 
         d.recording = True
-        d.save_shot('rootless-01-initial.png')
-        print('Saved rootless-01-initial.png', flush=True)
+        d.save_shot('true-rootless-01-initial.png')
+        print('Saved true-rootless-01-initial.png', flush=True)
 
-        # Beat 2: Focus Editor 0 and type
+        # Beat 2: Focus Domain 0's floating ReactOS Editor and type
         d.focus_editor(0)
         d.pause(0.4)
-        d.type_text('Rootless Win32 on rbt-os!')
+        d.type_text('True rootless Win32 on rbt-os!')
         d.pause(0.8)
-        d.save_shot('rootless-02-typed.png')
-        print('Saved rootless-02-typed.png', flush=True)
+        d.save_shot('true-rootless-02-typed.png')
+        print('Saved true-rootless-02-typed.png', flush=True)
 
-        # Beat 3: Launch calc.exe in domain 0 and compute 7*6=
+        # Beat 3: Launch Calculator in Domain 0, compute 7*6=, drag it cleanly into open rbt-os desktop!
         d.launch(0, 'f6', 'calc')
-        d.pause(1.5)
+        d.pause(1.8)
         d.type_text('7*6=')
-        d.pause(1.0)
-        d.save_shot('rootless-03-calc.png')
-        print('Saved rootless-03-calc.png', flush=True)
+        d.pause(0.8)
+        d.drag((80 + 110, 80 + 12), (760, 480))
+        d.pause(0.8)
+        d.save_shot('true-rootless-03-calc-dragged.png')
+        print('Saved true-rootless-03-calc-dragged.png', flush=True)
 
-        # Beat 4: Launch notepad.exe in domain 0, type, open File popup menu (Alt+F)
+        # Beat 4: Focus Editor 0, launch Notepad, type, open File popup menu (Alt+F)
         d.focus_editor(0)
         d.pause(0.4)
         d.launch(0, 'f7', 'notepad')
-        d.pause(1.5)
+        d.pause(1.8)
         d.type_text('Isolated HWND SURFOBJ')
         d.pause(0.8)
         d.chord('alt', 'f')
         d.pause(1.2)
-        d.save_shot('rootless-04-notepad-menu.png')
-        print('Saved rootless-04-notepad-menu.png', flush=True)
+        d.save_shot('true-rootless-04-notepad-menu.png')
+        print('Saved true-rootless-04-notepad-menu.png', flush=True)
         d.key('esc')
-        d.pause(0.4)
+        d.pause(0.5)
 
-        # Beat 5: Focus domain 1 (right) and launch calc.exe there too
+        # Beat 5: Focus Domain 1 on the right and launch Calculator there too
         d.focus_editor(1)
         d.pause(0.4)
         d.type_text('Domain 1 isolated!')
-        d.pause(0.5)
+        d.pause(0.6)
         d.launch(1, 'f6', 'calc')
-        d.pause(1.5)
+        d.pause(1.6)
         d.type_text('1337+42=')
         d.pause(1.5)
-        d.save_shot('rootless-05-dual-domain.png')
-        print('Saved rootless-05-dual-domain.png', flush=True)
+        d.save_shot('true-rootless-05-dual-domain.png')
+        print('Saved true-rootless-05-dual-domain.png', flush=True)
 
         d.recording = False
         d.encode()
-        print(f'Encoded rootless-nt-demo.mp4 with {len(d.stamps)} frames', flush=True)
+        print(f'Encoded true-rootless-nt-demo.mp4 with {len(d.stamps)} frames', flush=True)
 
-        # Print summary lines from serial
         cap_n = d.log.count(CAP_PASS)
         rl_n = d.log.count(RL_PASS)
         creates = re.findall(rb'\[COMP-LOG\] [^\n]*\[ROOTLESS\] CREATE[^\n]*', d.log)
         resizes = re.findall(rb'\[COMP-LOG\] [^\n]*\[ROOTLESS\] RESIZE[^\n]*', d.log)
         destroys = re.findall(rb'\[COMP-LOG\] [^\n]*\[ROOTLESS\] DESTROY[^\n]*', d.log)
         print(f'SUMMARY: CAP_PASS={cap_n} RL_PASS={rl_n} CREATE={len(creates)} RESIZE={len(resizes)} DESTROY={len(destroys)}', flush=True)
-        for line in creates[:20]:
+        for line in creates[:24]:
             print(line.decode('ascii', 'replace'), flush=True)
-        for line in resizes[:10]:
+        for line in destroys[:16]:
             print(line.decode('ascii', 'replace'), flush=True)
 
 

@@ -64,7 +64,7 @@ let private gpuDesktopStartY = 96
 let private gpuDesktopWideStartW = 800
 let private gpuDesktopWideOffset = 1040 - 544
 type private SceneNode = Surface of int | PanelLayer | PointerLayer
-let private gpuWindowMin = 64
+let private gpuWindowMin = 24
 // GT fence test for fenced presents: J3's gpuFenceDone (gpu_bo.fs, a
 // lock-free read of the timeline breadcrumb).  GT work itself goes by
 // message to gtReqRing.
@@ -1400,6 +1400,12 @@ let private gpuSingleSurface (state: GpuSurfaceState) owner =
     while i < gpuSurfMax && gpuSurfMine state i owner = 0 do i <- i + 1
     i = gpuSurfMax
 
+let private gpuClientSurfaces (state: GpuSurfaceState) owner =
+    let mutable count = 0
+    for i = 0 to gpuSurfMax - 1 do
+        if gpuSurfMine state i owner = 1 then count <- count + 1
+    count
+
 let private gpuLegacyRequest (state: GpuSurfaceState) (port: GpuServerPort) owner length (payload: KPtr) =
     let op = kRd32 payload 0<bytes>
     if op = GPU_SURF_CREATE && length >= 20 then
@@ -1496,14 +1502,15 @@ let private gpuTypedHandle (state: GpuSurfaceState) (port: GpuServerPort) donor 
     let p = payload
     if gpuTypedMsg payload length COMP_SURF_CREATE_SIZE COMP_SURF_CREATE_HDR then
         let q = kStruct<CompSurfCreate> p
-        if endpointReceiverForSend port.Output = donor && gpuSingleSurface state owner then
+        if endpointReceiverForSend port.Output = donor && gpuClientSurfaces state owner < 4 then
             let flags = q.Flags
             let w = q.W
             let h = q.H
-            // A launcher supplies an absolute origin. Legacy boot lanes
-            // offset the position requested by the client instead.
+            // A launcher supplies an absolute origin. Undecorated (rootless)
+            // surfaces share desktop coordinates with COMP_SURF_MOVE.
             let x, y =
                 if state.Shell.IsSome then port.X, port.Y
+                elif (flags &&& COMP_F_DECORATED) = 0 then q.X, q.Y
                 else q.X + port.X, q.Y + port.Y
             let x =
                 if state.Shell.IsNone && state.ApplicationDesktop && state.DesktopWideFirst && port.X > 0 &&

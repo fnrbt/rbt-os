@@ -271,17 +271,22 @@ For the final published article, five short, reproducible visual beats will carr
 
 ---
 
-## 8. Live KVM Proof (Dual Ring-3 Rootless Win32)
+## 8. Live KVM Proof (True Zero-Box Rootless Win32)
 
-Verified live on `vst` KVM (`ee3ba501b40aac25785e/BOOTX64.EFI` + rebuilt `engine.pages`, 13,377 pages, 49s, `scripts/record_rootless_nt_demo.py`, 128 frames):
+Verified live on `vst` KVM (`3a2c5f7b287fd2d1bf33/BOOTX64.EFI` + rebuilt `engine.pages`, 13,377 pages, 39s, `scripts/record_rootless_nt_demo.py`, 159 frames, `-fw_cfg name=opt/fsc/engine-rootless,string=1`):
 
 - **Both isolated ring-3 NT executives (`mode=10` and `mode=11`) passed:**
   - `RBT CapSymbiosis: PASS (RbtCap + Powerbox + LiveRevoke + DomainNS)`
   - `RBT Rootless: PASS (2 toplevels + popup + zero bleed + resize + destroy)`
-- **Key `win32k` redirector discovery:** ReactOS's `DC_vPrepareDCsForBlit` (`dclife.c:558,589`) resets `pdc->dclevel.pSurface` back to `ppdev->pSurface` whenever `dctype == DCTYPE_DIRECT`. Guarding both checks with `!RbtRootlessIsRedirectedSurface(hDC, pdc->dclevel.pSurface)` keeps GDI rendering locked onto each top-level `HWND`'s isolated `BMF_32BPP | BMF_TOPDOWN` `SURFOBJ`.
-- **Live window composition over dark `#131A26` canvas (zero ReactOS desktop wallpaper, zero `explorer.exe`):**
-  - `rbtlogon.exe` Editor (`sid=1024`, `role=1`, `652x492 @(0,0)`, `#3B82F6` blue top-level border) in both domains, with live typing in domain 0 (`"Rootless Win32 on rbt-os!"`).
-  - `calc.exe` (`sid=1281`, `role=1`, `260x253 @(0,0)`, `#3B82F6` blue border) launched independently in both domains (`42.` in domain 0, `1379.` in domain 1).
-  - `notepad.exe` (`pid 160` in domain 0) opened its **File** popup menu (`sid=1538`, `role=2`, `167x160 @(27,65)`, `#10B981` emerald popup border); pressing `Esc` emitted `DESTROY sid=1538`.
-- **Known follow-ups observed in the capture:**
-  - `notepad.exe`'s own main top-level window did not emit `[ROOTLESS] CREATE` in this run even though its File popup menu did (`sid=1538`), and the bottom ~60px of the `167x160` menu popup backing remained black (unpainted after zero-init before menu shrink/draw).
+- **True per-`HWND` native `rbt-composit` windows (zero container boxes, zero dark backdrop, zero `explorer.exe`):**
+  - `win32k` packs each visible redirected `HWND` surface into an `RLF1` header + tightly packed pixel buffers inside a 6 MiB desktop section (`RbtRootlessPackFrame`), sorted back-to-front with owner-relative popup coordinates.
+  - `os/raw_surface.fs` (`openRootlessClient`) and `os/gpu_comp.fs` (up to 4 concurrent undecorated surfaces per NT domain, `gpuWindowMin = 24`) create, move, resize, and destroy an independent native `rbt-composit` surface for every Win32 `HWND` directly on the bare `rbt-os` desktop (`COMP_F_OPAQUE`, plus `COMP_F_NO_FOCUS` for popup menus so keyboard focus remains in the owner window).
+  - Pointer events translate from each surface's local coordinates back to Win32 virtual screen coordinates, so dragging `Calculator` by its own Win32 titlebar moves its native `rbt-composit` window live (`[GFX] guest viewport 80 80 260 253` -> moved across `Editor`).
+- **Key `win32k` discoveries:**
+  1. ReactOS's `DC_vPrepareDCsForBlit` (`dclife.c:558,589`) resets `pdc->dclevel.pSurface` back to `ppdev->pSurface` whenever `dctype == DCTYPE_DIRECT`; guarding both checks with `!RbtRootlessIsRedirectedSurface(hDC, pdc->dclevel.pSurface)` keeps GDI rendering locked onto each `HWND`'s isolated `SURFOBJ`.
+  2. Allocating backing surfaces with `BMF_TOPDOWN | BMF_KMSECTION` avoids exhausting the 4 MiB paged pool (`pool.c:9`), allowing `notepad.exe`'s `768x576` (1.77 MiB) main window (`sid=1538`) and its owner-relative **File** popup menu (`sid=1795`, `role=2`, `167x160 @(27,65)`, `owner=1538`) to run alongside `rbtlogon.exe` and `calc.exe`.
+- **Live capture (`true-rootless-nt-demo.mp4`, 159 frames, `CREATE=12 RESIZE=2 DESTROY=7`):**
+  - Domain 0: `ReactOS Editor` (`sid=1024`, `"True rootless Win32 on rbt-os!"`), `Calculator` (`sid=1281`, `42.`, dragged live), `*Untitled - Notepad` (`sid=1538`, `"Isolated HWND SURFOBJ"`), and its **File** popup menu (`sid=1795`, cleanly destroyed on `Esc`).
+  - Domain 1: independent `ReactOS Editor` (`sid=1024`) and `Calculator` (`sid=1281`, `1379.`) floating simultaneously side-by-side on the bare `rbt-os` desktop.
+- **Minor visual follow-ups observed in capture:**
+  - The bottom ~60px of Notepad's `167x160` popup menu backing and one segment of Notepad's status bar stayed black (initial zero-fill before full menu/status repaint).

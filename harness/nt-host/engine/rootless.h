@@ -114,4 +114,38 @@ ULONG NTAPI RbtRootlessCompositeTo(PVOID DstBase,
                                    ULONG DstStride,
                                    ULONG BgColor);
 
+#define RBT_ROOTLESS_FRAME_MAGIC 0x524C4631U /* "RLF1" */
+#define RBT_ROOTLESS_MAX_PACKED  16
+
+typedef struct _RBT_ROOTLESS_PACKED_WIN
+{
+    ULONG SurfaceId;
+    ULONG OwnerSurfaceId;
+    ULONG Role;
+    ULONG ZOrder;
+    LONG  X;
+    LONG  Y;
+    ULONG Width;
+    ULONG Height;
+    ULONG PixelOffset;
+    ULONG Flags;
+    ULONG Pad0;
+    ULONG Pad1;
+} RBT_ROOTLESS_PACKED_WIN;
+
+typedef struct _RBT_ROOTLESS_FRAME_HEADER
+{
+    ULONG Magic;
+    ULONG Count;
+    ULONG VirtualWidth;
+    ULONG VirtualHeight;
+    ULONG Reserved[12];
+    RBT_ROOTLESS_PACKED_WIN Windows[RBT_ROOTLESS_MAX_PACKED];
+} RBT_ROOTLESS_FRAME_HEADER;
+
+ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
+                                 ULONG DstBytes,
+                                 ULONG VirtualWidth,
+                                 ULONG VirtualHeight);
+
 #endif /* RBT_ROOTLESS_H */
