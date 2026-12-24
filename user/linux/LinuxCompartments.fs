@@ -3028,7 +3028,8 @@ let private runTextArg (store: Store) (allowMutate: bool) (op: string) (arg: Cap
 
 type CoKernelHook =
     { EnsureConnected: unit -> bool
-      Transact: string -> int64 -> LrResult<string> }
+      Transact: string -> int64 -> LrResult<string>
+      CloseWindow: unit -> bool }
 
 let private jsonEscapeStr (s: string) : string =
     let mutable extra = 0
@@ -3150,6 +3151,13 @@ let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : 
                 match hook.Transact req 15000L with
                 | Err e -> Err e
                 | Ok _ -> Ok ("launched\t" + runArg + "\tdefault")
+        | "co_kernel_health" ->
+            match hook.Transact "{\"verb\":\"health\"}" 15000L with
+            | Err e -> Err e
+            | Ok rawJson ->
+                match extractCoKernelJsonOutput rawJson with
+                | Ok out -> Ok (if out.Length > 0 then out else "ok")
+                | Err _ -> Ok "ok"
         | _ -> Err "unknown co-kernel op"
 
 let private runTextArgHook (store: Store) (allowMutate: bool) (hookOpt: CoKernelHook option) (op: string) (arg: CapRpc.Value) : CapRpc.Value =
@@ -3211,6 +3219,21 @@ let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKer
         CapRpc.methodOf 24 "flatpak_run" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "flatpak_run")
         CapRpc.methodOf 25 "store_install_start" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_install_start")
         CapRpc.methodOf 26 "store_install_poll" CapRpc.emptyKind CapRpc.textKind (fun _ -> runTextArgHook store allowMutate hookOpt "store_install_poll" (CapRpc.Text ""))
+        CapRpc.methodOf 27 "co_kernel_health" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+            match hookOpt with
+            | Some hook ->
+                match runCoKernelOp hook "co_kernel_health" "" with
+                | Ok raw -> CapRpc.Text (clampRpcText raw)
+                | Err e -> rpcErr e
+            | None -> CapRpc.Text "offline")
+        CapRpc.methodOf 28 "close_window" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+            if not allowMutate then CapRpc.Error CapRpc.denied
+            else
+                match hookOpt with
+                | Some hook ->
+                    if hook.CloseWindow () then CapRpc.Text "closed"
+                    else CapRpc.Text "no-window"
+                | None -> CapRpc.Text "offline")
     |]
 
 let createService (store: Store) (allowMutate: bool) : CapRpc.Value =

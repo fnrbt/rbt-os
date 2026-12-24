@@ -486,7 +486,7 @@ int rbt_caprpc_call(
         return send_rc;
     }
 
-    for (int attempt = 0; attempt < 5000; attempt++) {
+    for (int attempt = 0; attempt < 45000; attempt++) {
         spin_lock(&g_rx_lock);
         int drain_rc = drain_a_to_b_locked();
         if (g_state.resp_ready && g_state.resp_req_id == req_id) {

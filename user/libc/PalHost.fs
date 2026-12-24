@@ -3069,11 +3069,12 @@ let private runWithPkgCore
                                         let mutable pipeEpOpt : Rbt.Ipc.MemPipe.MemPipeEndpoint option = None
                                         let stepLoop (stopOnResp: bool) (stepLimit: int) : unit =
                                             let mutable batchSteps = 0
+                                            let mutable idleSleep = false
                                             let hasPipePending () =
                                                 match pipeEpOpt with
                                                 | Some ep -> Rbt.Ipc.MemPipe.hasPending ep
                                                 | None -> false
-                                            while (not stopOnResp || (not workerRespReady && not (hasPipePending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && batchSteps < stepLimit && steps < maxSteps do
+                                            while (not stopOnResp || (not workerRespReady && not (hasPipePending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && not idleSleep && batchSteps < stepLimit && steps < maxSteps do
                                                 let nowT = int64 (nowUs ())
                                                 let mutable ti = 0
                                                 while ti < threads.Count do
@@ -3114,7 +3115,24 @@ let private runWithPkgCore
                                                                 minDl <- dl
                                                         | _ -> ()
                                                         di <- di + 1
-                                                    if minIdx >= 0 then
+                                                    if surfPages > 0 && stopOnResp then
+                                                        if minIdx >= 0 && minDl > nowT then
+                                                            if batchSteps = 0 then
+                                                                let waitMs = min 4L (max 1L ((minDl - nowT + 999L) / 1000L))
+                                                                syncUntil Never (deadlineInMs (waitMs * 1L<ms>)) |> ignore
+                                                            idleSleep <- true
+                                                        elif minIdx < 0 then
+                                                            if batchSteps = 0 then
+                                                                syncUntil Never (deadlineInMs 4L<ms>) |> ignore
+                                                            idleSleep <- true
+                                                        else
+                                                            let wth = threads.[minIdx]
+                                                            wth.State <- ThreadState.Ready
+                                                            threadFutexDeadlines.[minIdx] <- 0L
+                                                            if wth.HwState <> kptrNull then
+                                                                kWr64 wth.HwState 0<bytes> errTimedOut
+                                                            picked <- minIdx
+                                                    elif minIdx >= 0 then
                                                         let wth = threads.[minIdx]
                                                         wth.State <- ThreadState.Ready
                                                         threadFutexDeadlines.[minIdx] <- 0L
@@ -3122,7 +3140,8 @@ let private runWithPkgCore
                                                             kWr64 wth.HwState 0<bytes> errTimedOut
                                                         picked <- minIdx
                                                 if picked < 0 then
-                                                    deadlocked <- true
+                                                    if not idleSleep then
+                                                        deadlocked <- true
                                                 else
                                                     let th = threads.[picked]
                                                     nextIdx <- (picked + 1) % count

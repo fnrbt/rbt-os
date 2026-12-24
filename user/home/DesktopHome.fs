@@ -248,7 +248,22 @@ let private providerRun (st: ProviderState) =
                       else
                           match hvCoKernelBridgeTransact ctl json timeoutMs with
                           | Ok s -> LinuxCompartments.Ok s
-                          | Error e -> LinuxCompartments.Err e }
+                          | Error e -> LinuxCompartments.Err e
+                  CloseWindow = fun () ->
+                      let ctl = hvWaylandBridgeGetActive ()
+                      if kIsNull ctl || hvWaylandBridgeIsClosed ctl then false
+                      else
+                          hvWaylandBridgePushInput ctl 0x06000000
+                          hvWaylandBridgePushInput ctl 0x0101001D
+                          hvWaylandBridgePushInput ctl 0x01010010
+                          hvWaylandBridgePushInput ctl 0x01000010
+                          hvWaylandBridgePushInput ctl 0x0100001D
+                          let limit = deadlineInMs 1500L<ms>
+                          while not (hvWaylandBridgeIsClosed ctl) && not (deadlinePassed limit) do
+                              syncUntil Never (deadlineInMs 50L<ms>) |> ignore
+                          if not (hvWaylandBridgeIsClosed ctl) then
+                              hvWaylandBridgeResetWindow ctl
+                          true }
     let linuxRpc = LinuxCompartments.createRpcServerWithCoKernel me linuxStore true coKernelHookOpt
     putS "[APP-MGR] LinuxRun/1 CapRpc server ready\n"
     let svcScratch = pageAllocK ()
