@@ -1514,6 +1514,7 @@ let main () : int64 =
     irqStormStart stormLevel
     syncWrapStart ()
     syncHogStart ()
+    preemptTestStart ()
     apSignalReady ()
     pageGuardTestStart ()
     lineTestStart ()

@@ -191,7 +191,7 @@ def dotnet_tc():
 OS_MANIFEST = "os/files.txt"
 RBT_PRELUDE = "os/rbt_prelude.fs"
 EFI_DEPS = ("rbtc", "osimg")
-EFI_FLAGS = ("--kernel", "--entry", "main", "--define", "ADDR64", "--define", "RBT")
+EFI_FLAGS = ("--kernel", "--entry", "main", "--define", "ADDR64", "--define", "RBT", "--preempt-poll")
 
 
 def os_files_from(path):

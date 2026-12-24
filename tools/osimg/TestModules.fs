@@ -180,7 +180,7 @@ let hello () : AotModule =
 
 /// rbt's RuntimeContext size (rbt IR/RuntimeContextLayout.fs ContextSize) and
 /// the fields an entry-convention `<main>` loads (JitConvention.fs Context).
-let rbtContextSize = 1568
+let rbtContextSize = 1584
 let private ctxAllocPtr, ctxAllocEnd, ctxHeapBase = 0, 8, 48
 let minirtHeapBytes = 65536
 

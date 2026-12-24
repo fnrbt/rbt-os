@@ -1032,3 +1032,35 @@ let syncWrapStart () =
             let mutable i = 0
             while i < d do swStartPair i; i <- i + 1
             putS "[SYNCWRAP] pairs="; putd d; nl ()
+
+let private preemptTestSpinner (state: KPtr) =
+    let mutable n = 0L
+    while kRd64 state 8<bytes> = 0L do
+        n <- n + 1L
+        kWr64 state 0<bytes> n
+
+let private preemptTestWaiter (state: KPtr) =
+    let cpu = cpuIndex ()
+    syncUntil Never (deadlineInMs 50L<ms>) |> ignore
+    let spinner = kRd64 state 0<bytes>
+    let count = rtPreemptCount cpu
+    kWr64 state 8<bytes> 1L
+    if spinner > 0L && count > 0L then
+        putS "[PREEMPT-TEST] PASS preempted=1 spinner="; putd (int spinner)
+        putS " count="; putd (int count); putS " waiter_ok=1\n"
+    else
+        putS "[PREEMPT-TEST] FAIL spinner="; putd (int spinner)
+        putS " count="; putd (int count); nl ()
+        kernelPanic "[PREEMPT-TEST] preemption did not fire"
+
+let preemptTestStart () =
+    if fwcfgFind "opt/fsc/preempt-test" <> 0 then
+        let state = pageAllocK ()
+        if state = kptrNull then kernelPanic "[PREEMPT-TEST] alloc"
+        kZero state pageBytes
+        let hs = heapSize 1048576L<bytes>
+        let wp = Rt.spawnWith "preempt-wait" 0 hs 0L<bytes> state preemptTestWaiter
+        let sp = Rt.spawnWith "preempt-spin" 0 hs 0L<bytes> state preemptTestSpinner
+        if wp = 0<pid> || sp = 0<pid> then kernelPanic "[PREEMPT-TEST] spawn"
+        putS "[PREEMPT-TEST] spawned spinner pid="; putd (int sp)
+        putS " waiter pid="; putd (int wp); nl ()

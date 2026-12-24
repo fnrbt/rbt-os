@@ -92,14 +92,20 @@ let rtAreaGet () : KPtr = rtArea
 let internal rtGcPressureSignal epoch = kWr64 (rtAreaGet ()) 16<bytes> (int64 epoch)
 let private rtGcPressureEpoch () = kRd64 (rtAreaGet ()) 16<bytes>
 
+[<NoPreempt>]
 let rtLock (a: KPtr) =
+    spinDepthDelta 1L
     while kXchg64 a 0<bytes> 1L <> 0L do Raw.pause ()
-let rtUnlock (a: KPtr) = kWr64 a 0<bytes> 0L
+[<NoPreempt>]
+let rtUnlock (a: KPtr) =
+    kWr64 a 0<bytes> 0L
+    spinDepthDelta -1L
 
 /// LAPIC id of this CPU (xAPIC MMIO; proc.fs keeps the LAPIC in xAPIC mode).
 let rtLapicId () : int = (Raw.rd32 0xFEE00020L >>> 24) &&& 0xFF
 
 /// Register the BSP first, then reserve AP indices before sending their SIPIs.
+[<NoPreempt>]
 let cpuIndexFor (id: int) : int =
     if id < 0 || id > 255 then failwith "rt: invalid xAPIC id"
     let a = rtAreaGet ()
@@ -122,6 +128,7 @@ let cpuIndexFor (id: int) : int =
         rtUnlock a
         idx
 
+[<NoPreempt>]
 let cpuIndex () : int = cpuIndexFor (rtLapicId ())
 
 let perCpuBlock (cpu: int) : KPtr = kAdd (rtAreaGet ()) ((4096 + cpu * rtCpuBlockBytes) * 1<bytes>)
@@ -351,6 +358,7 @@ let rtStackCanary = 0x5AFEC0DE0B0075L
 /// Arm the canary at the stack floor (lowest address of the stack area).
 let rtStackCanarySet (floor: KPtr) = if int64 floor <> 0L then kWr64 floor 0<bytes> rtStackCanary
 /// Check it; on a broken canary panic naming the pid (no return).
+[<NoPreempt>]
 let rtStackCanaryCheck (floor: KPtr) (pid: Pid) =
     if not (Raw.scratchCanaryOk ()) then
         putS "[RT] Raw.scratch overrun (its canary is broken)"
@@ -383,7 +391,14 @@ let rtCtxAllocPtr = 0
 let rtCtxYoungFrom = 64
 let rtCtxYoungTo = 72
 let rtCtxYoungSize = 80
-let rtCtxBytes = 1568L                  // RuntimeContext size: heap base = ctx + rtCtxBytes
+let rtCtxBytes = 1584L                  // RuntimeContext size: heap base = ctx + rtCtxBytes
+let rtPreemptPendingOff = 1568L
+let rtPreemptHandlerOff = 1576L
+let rtPreemptSpinDepthOff = 160<bytes>
+let rtPreemptCurCtxOff = 168<bytes>
+let rtPreemptStubOff = 176<bytes>
+let rtPreemptCountOff = 224<bytes>
+let rtPreemptCount (cpu: int) : int64 = kRd64 (perCpuBlock cpu) rtPreemptCountOff
 
 // Per-heap rt state: one raw page wired into the embedder word (ctx-112)
 // when the heap is constructed. No process needs page-allocation authority.
@@ -901,8 +916,10 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
 // ============================================================================
 // processes
 // ============================================================================
+[<NoPreempt>]
 let selfPid () : Pid = int (Raw.rd64 (rtCurPidAddr (cpuIndex ()))) * 1<pid>
 /// From a proc to its CPU's idle context (the scheduler), checking the proc's stack canary.
+[<NoPreempt>]
 let switchToIdle () : unit =
     let cpu = cpuIndex ()
     let pid = int (Raw.rd64 (rtCurPidAddr cpu))
@@ -910,6 +927,7 @@ let switchToIdle () : unit =
     rtStackCanaryCheck (kptrOf (Raw.rd64 (r + 40L))) (pid * 1<pid>)
     let blk = int64 (perCpuBlock cpu)
     Raw.processSwitch (r + 16L) (blk + 8L) (Raw.rd64 blk)
+[<NoPreempt>]
 let yieldProc () : unit =
     let r = rtProcRec (int (selfPid ()))
     Raw.wr64 r rtProcYielding
@@ -924,6 +942,30 @@ let exitProc () : 'a =
 /// the new heap, with the parent's cleaner kinds; cleaner-owned objects in the copy are adopted
 /// (rtAdoptAll) before the child first runs. name is advisory; cpu is the affinity (rtProcCpu) the scheduler honours.
 /// Pid 0 when no pid slot, window, copy room or stack.
+/// Safe-point preemption handler invoked from rbt-compiler's __rbt_preempt_poll
+/// slow path via rt_closure_entry on the running managed process's own heap.
+/// Defers if a spinlock is held or local interrupts are disabled.
+[<NoPreempt>]
+let rtPreemptSafePoint () : unit =
+    let cpu = cpuIndex ()
+    let blk = perCpuBlock cpu
+    if kRd64 blk rtPreemptSpinDepthOff <> 0L then
+        // PreemptPending was cleared by the stub prefix before entering rt_closure_entry;
+        // restore it so the next safe point after the spinlock is released yields.
+        Raw.ctxWrite64 (int rtPreemptPendingOff) 1L
+    else
+        let enabled = irqSaveDisable ()
+        irqRestore enabled
+        if enabled then
+            kWr64 blk rtPreemptCountOff (kRd64 blk rtPreemptCountOff + 1L)
+            yieldProc ()
+        else
+            Raw.ctxWrite64 (int rtPreemptPendingOff) 1L
+
+let private rtInstallPreempt () : unit =
+    if Raw.ctxRead64 rtHostRootCount > 2L then
+        Raw.rootSet 2L (rtPreemptSafePoint : unit -> unit)
+
 let spawnProc (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>) ([<HeapEntry>] entry: ProcEntry) : Pid =
     let slots = Raw.heapEntrySlots entry
     let n = rtKindCount ()
@@ -932,6 +974,7 @@ let spawnProc (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>
     rtSpawn name (rtLegacyPlacement cpu) rtDefaultSlice hs stackBytes slots (fun _ ->
         Some (fun () ->
             rtInstallKinds rels adps n
+            rtInstallPreempt ()
             let block = ipcProcOf (int (selfPid ()))
             Raw.wr64 (rtHeapBlock () + 24L) (kRd64 block 96<bytes>)
             entry ()
@@ -951,6 +994,7 @@ let internal spawnPlacedWithWiring (name: string) (placement: CpuPlacement) (sli
         | Some root ->
             Some (fun () ->
                 rtInstallKinds rels adps n
+                rtInstallPreempt ()
                 let block = ipcProcOf (int (selfPid ()))
                 Raw.wr64 (rtHeapBlock () + 24L) (kRd64 block 96<bytes>)
                 entry root
@@ -978,6 +1022,36 @@ let spawnWith (name: string) (cpu: int) (hs: HeapSize) (stackBytes: int64<bytes>
 /// From this CPU's idle context (its scheduler loop, on the CPU's own heap) into pid, until
 /// it yields, blocks or exits. `wait` is the wait word before the scheduler claimed it.
 /// [<NoAlloc>] path: the switch changes the current heap.
+let rtPreemptStubFor (cpu: int) : int64 =
+    let blk = perCpuBlock cpu
+    let existing = kRd64 blk rtPreemptStubOff
+    if existing <> 0L then existing
+    elif stubIdt = 0L then 0L
+    else
+        let a = rtAreaGet ()
+        rtLock a
+        let again = kRd64 blk rtPreemptStubOff
+        let res =
+            if again <> 0L then again
+            else
+                let c = stubInstall "preempt" (Array.zeroCreate 64) []
+                let k = int64 c
+                // Clear RuntimeContext.PreemptPending (r14 - 16) before entering
+                // rt_closure_entry so compiler-synthesized closure thunks cannot recurse.
+                Raw.wr8 (k + 0L) 0x49
+                Raw.wr8 (k + 1L) 0xC7
+                Raw.wr8 (k + 2L) 0x46
+                Raw.wr8 (k + 3L) 0xF0
+                Raw.wr32 (k + 4L) 0
+                Raw.wr64 (k + 40L) 0L
+                Raw.wr64 (k + 48L) 2L
+                Raw.closureThunkWrite (k + 8L) (k + 40L)
+                kWr64 blk rtPreemptStubOff k
+                k
+        rtUnlock a
+        res
+
+[<NoPreempt>]
 let rtDispatch (cpu: int) (pid: Pid) (wait: int64) : bool =
     let p = int pid
     let r = rtProcRec p
@@ -1007,7 +1081,17 @@ let rtDispatch (cpu: int) (pid: Pid) (wait: int64) : bool =
     c.RunSince <- cycles ()
     Raw.wr64 pidAddr (int64 p)
     c.Seq <- seq + 2L
-    Raw.processSwitch (blk + 8L) (r + 16L) (Raw.rd64 (r + 8L))
+    let curCtx = Raw.rd64 (r + 8L)
+    if curCtx <> 0L then
+        let pstub = rtPreemptStubFor cpu
+        if pstub <> 0L && Raw.rd64 (curCtx + int64 rtHostRootCount) > 2L then
+            Raw.wr64 (pstub + 40L) curCtx
+            Raw.wr64 (pstub + 48L) 2L
+            Raw.wr64 (curCtx + rtPreemptPendingOff) 0L
+            Raw.wr64 (curCtx + rtPreemptHandlerOff) pstub
+        kWr64 cpuBlock rtPreemptCurCtxOff curCtx
+    Raw.processSwitch (blk + 8L) (r + 16L) curCtx
+    kWr64 cpuBlock rtPreemptCurCtxOff 0L
     let stop = cycles ()
     c.Seq <- seq + 3L
     let elapsed = max 0L<tsc> (stop - c.RunSince)
@@ -1229,6 +1313,7 @@ let rtMemoryInit (pool: PagePool) : unit =
     Raw.ctxWrite64 rtHostEmbedder (int64 meta)
     rtProcArea <- int64 area
     rtArea <- shared
+    spinDepthInit shared
     Raw.scratchInit (int64 scratch) (64L * pageSizeL)
 
 // ---- per-proc OS block ----
@@ -1371,11 +1456,11 @@ let rtHeapReport (pid: int) =
 // The heap's strong root table (HeapSize.Roots slots, at most 64); slot 0 holds the cleaner
 // kinds' release functions, slot 1 their adopt functions. One allocator for OS roots and
 // fsharpEntry.
-let rtRootBitmap () : int64 = Raw.rd64 (rtHeapBlock ()) ||| 3L
+let rtRootBitmap () : int64 = Raw.rd64 (rtHeapBlock ()) ||| 7L
 let rootAlloc<'a> () : RootSlot<'a> =
     let n = min 64 (int (Raw.ctxRead64 rtHostRootCount))
     let used = rtRootBitmap ()
-    let mutable i = 2
+    let mutable i = 3
     while i < n && (used &&& (1L <<< i)) <> 0L do i <- i + 1
     if i >= n then failwith "rootAlloc: root table full"
     Raw.wr64 (rtHeapBlock ()) (used ||| (1L <<< i))
@@ -1476,6 +1561,7 @@ let gcCollect () : unit = rtGcCollectMeasured false
 /// the last live set, so a large permanent live set does not collect on every
 /// wake. An explicit rtGcPolicy overrides the adaptive heap threshold; zero
 /// disables voluntary collection.
+[<NoPreempt>]
 let rtGcSafePoint () : unit =
     let b = rtHeapBlock ()
     // Automatic collections queue cleaners even when voluntary GC is off.

@@ -250,13 +250,31 @@ let isrWakeIoapicStub (vector: int<vector>) (counter: KPtr) (controller: MmioBas
     Raw.wr32 (int64 c + 52L) maskedValue
     idtSetEntry vector c
 
+// Preempt timer ISR prefix: looks up this CPU's curCtx at
+// rtArea + 4096 + (byte [rtArea + 256 + lapicId] - 1) * 256 + 168
+// and, if nonzero, sets qword [curCtx + 1568] = 1 (RuntimeContext.PreemptPending).
+// Runs in interrupt context with no heap/stack switch; falls through to stubWakeTemplate.
+[<Immutable>]
+let private stubPreemptTimerPrefix : byte[] =
+    [| 0x50uy; 0x51uy; 0x52uy; 0x48uy; 0xB8uy; 0x20uy; 0x00uy; 0xE0uy; 0xFEuy; 0x00uy; 0x00uy; 0x00uy; 0x00uy
+       0x8Buy; 0x00uy; 0xC1uy; 0xE8uy; 0x18uy; 0x48uy; 0xB9uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy
+       0x00uy; 0x00uy; 0x0Fuy; 0xB6uy; 0x84uy; 0x01uy; 0x00uy; 0x01uy; 0x00uy; 0x00uy; 0x85uy; 0xC0uy; 0x74uy
+       0x1Euy; 0xFFuy; 0xC8uy; 0x48uy; 0xC1uy; 0xE0uy; 0x08uy; 0x48uy; 0x8Buy; 0x94uy; 0x01uy; 0xA8uy; 0x10uy
+       0x00uy; 0x00uy; 0x48uy; 0x85uy; 0xD2uy; 0x74uy; 0x0Buy; 0x48uy; 0xC7uy; 0x82uy; 0x20uy; 0x06uy; 0x00uy
+       0x00uy; 0x01uy; 0x00uy; 0x00uy; 0x00uy; 0x5Auy; 0x59uy; 0x58uy |]
+
+let isrPreemptTimerStub (vector: int<vector>) (counter: KPtr) (rtArea: KPtr) : unit =
+    let c = isrWakePrefixed stubPreemptTimerPrefix counter
+    stubPatch64 c 20<bytes> (int64 rtArea)
+    idtSetEntry vector c
+
 // ---- shared: AP entry ----
 // cpuEnterCode: RDI = perCpuBlock {+0 ctx; +8 save area SP, +16 FP, +24 RBX} prepared by
 // rt.startCpu. Enters that heap (R14 = heap base, R12 = its allocation pointer) and stack, and
 // returns into the stack's first code.
 //   mov rax, [rdi]; mov r14, CTXTOBASE; add r14, rax; mov r12, [rax];
 //   mov rsp, [rdi+8]; mov rbp, [rdi+16]; mov rbx, [rdi+24]; ret
-let stubCtxToHeapBase = 1568L      // rbt: R14 = ctx + RuntimeContext size
+let stubCtxToHeapBase = 1584L      // rbt: R14 = ctx + RuntimeContext size
 let stubEnterTemplate : byte[] =
     [| 0x48uy; 0x8Buy; 0x07uy                                       // mov rax, [rdi]
        0x49uy; 0xBEuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy       // +5 mov r14, imm64

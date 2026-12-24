@@ -140,9 +140,26 @@ let kIsNull (k: KPtr) : bool = int64 k = 0L
 /// A spin lock is one zeroed 64-bit word in raw memory (kStaticBlock/kScratch/a page; never an object's
 /// slot). 0 = free, 1 = held. Not re-entrant; interrupts untouched.
 type SpinLock = KPtr
+let mutable private spinDepthArea = 0L
+let spinDepthInit (area: KPtr) = spinDepthArea <- int64 area
+[<NoPreempt>]
+let spinDepthDelta (delta: int64) =
+    let a = spinDepthArea
+    if a <> 0L then
+        let lapicId = (Raw.rd32 0xFEE00020L >>> 24) &&& 0xFF
+        let idx = Raw.rd8 (a + 256L + int64 lapicId) - 1
+        if idx >= 0 then
+            let p = a + 4096L + int64 idx * 256L + 160L
+            let v = Raw.rd64 p + delta
+            Raw.wr64 p (if v < 0L then 0L else v)
+[<NoPreempt>]
 let spinLockK (l: SpinLock) =
+    spinDepthDelta 1L
     while Raw.xchg64 (int64 l) 1L <> 0L do Raw.pause ()
-let spinUnlockK (l: SpinLock) = Raw.xchg64 (int64 l) 0L |> ignore
+[<NoPreempt>]
+let spinUnlockK (l: SpinLock) =
+    Raw.xchg64 (int64 l) 0L |> ignore
+    spinDepthDelta -1L
 /// Low and high 32 bits of a device address, for split descriptor fields.
 let dmaLo32 (d: DmaAddr) : int = int (dmaRaw d &&& 0xFFFFFFFFL)
 let dmaHi32 (d: DmaAddr) : int = int (dmaRaw d >>> 32)

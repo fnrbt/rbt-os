@@ -54,7 +54,7 @@ let procTimerInit () =
     kZero procTimerCounter pageBytes
     hwSetCf8Lock (kAdd procTimerCounter 128<bytes>)
     ipcInitLock <- kAdd procTimerCounter 192<bytes>
-    isrWakeStub 48<vector> procTimerCounter
+    isrPreemptTimerStub 48<vector> procTimerCounter (rtAreaGet ())
     regWr32 lapicMmio 0xF0<regoff> 0x1FF
     regWr32 lapicMmio 0x3E0<regoff> 0x0B
     regWr32 lapicMmio 0x320<regoff> (0x10000 ||| 48)
@@ -129,6 +129,23 @@ let procTimerRemove (cpu: int) (pid: int) =
     if next = 0 then kernelPanic "missing process timer"
     kWr32 link 0<bytes> (kRd32 (procTimerLink pid) 0<bytes>)
 
+// One-shot preemption while a guest is running or the CPU is halted.
+// Saturate before multiplying so a long deadline cannot wrap to 1 tick.
+let procTimerArm (delta: int64<tsc>) =
+    let ratio = int64 tscPerLapicX256
+    if ratio <= 0L then kernelPanic "uncalibrated LAPIC timer"
+    let ticks = int64 delta
+    let count =
+        if ticks <= 0L then 1
+        elif ticks >= 2147483647L * ratio / 256L then 2147483647
+        else
+            let n = int (ticks * 256L / ratio)
+            if n < 1 then 1 else n
+    regWr32 lapicMmio 0x320<regoff> 48
+    regWr32 lapicMmio 0x380<regoff> count
+
+let procTimerStop () = regWr32 lapicMmio 0x380<regoff> 0
+
 // Only the assigned CPU dispatches the process. Sleep is published before
 // arming events; checking again afterwards closes the lost-wakeup window.
 let private procDispatchResident (cpu: int) (pid: Pid) reclaim =
@@ -136,7 +153,10 @@ let private procDispatchResident (cpu: int) (pid: Pid) reclaim =
     let wait = kRd64 cell 0<bytes>
     if wait = 3L && not (deadlinePassed (rtWaitDeadline cell)) then false
     else
-        if rtDispatch cpu pid wait then
+        procTimerArm (usToCycles 4000L<us>)
+        let exited = rtDispatch cpu pid wait
+        procTimerStop ()
+        if exited then
             let serial = ipcSerialOfPid (int pid)
             let enforced = ipcCapStrictOf (int pid) <> 0
             endpointRetire (int pid) serial
@@ -158,23 +178,6 @@ let private procDispatchRange cpu residents start stop skip =
         if p < stop && p <> skip && procDispatchResident cpu (p * 1<pid>) true then ran <- p
         i <- p + 1
     ran
-
-// One-shot preemption while a guest is running or the CPU is halted.
-// Saturate before multiplying so a long deadline cannot wrap to 1 tick.
-let procTimerArm (delta: int64<tsc>) =
-    let ratio = int64 tscPerLapicX256
-    if ratio <= 0L then kernelPanic "uncalibrated LAPIC timer"
-    let ticks = int64 delta
-    let count =
-        if ticks <= 0L then 1
-        elif ticks >= 2147483647L * ratio / 256L then 2147483647
-        else
-            let n = int (ticks * 256L / ratio)
-            if n < 1 then 1 else n
-    regWr32 lapicMmio 0x320<regoff> 48
-    regWr32 lapicMmio 0x380<regoff> count
-
-let procTimerStop () = regWr32 lapicMmio 0x380<regoff> 0
 
 // Opt in before AP startup so every scheduler inherits the same entry.
 let mutable private idleHalt = codeOf 0L

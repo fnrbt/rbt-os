@@ -26,3 +26,8 @@ type HeapEntryAttribute() =
 [<System.AttributeUsage(System.AttributeTargets.Parameter)>]
 type NoAllocArgAttribute() =
     inherit System.Attribute()
+
+/// [<NoPreempt>] on a function or method: rbt-compiler omits safe-point preemption polls
+/// inside this function (for lock holders, scheduler/switch code, and preemption handlers).
+type NoPreemptAttribute() =
+    inherit System.Attribute()
