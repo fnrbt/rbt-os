@@ -45,6 +45,16 @@ typedef struct _RBT_ROOTLESS_WINDOW
     PSURFACE Surface;
     PVOID Bits;
     ULONG BitsBytes;
+    PVOID CommitSection;
+    PVOID CommittedBits;
+    ULONG CommittedBytes;
+    ULONG CommitSeq;
+    LONG CropLeft;
+    LONG CropTop;
+    LONG CropRight;
+    LONG CropBottom;
+    BOOLEAN HasSsd;
+    CHAR Title[32];
     BOOLEAN Visible;
     BOOLEAN Dirty;
     RECTL DirtyRect;
@@ -114,7 +124,7 @@ ULONG NTAPI RbtRootlessCompositeTo(PVOID DstBase,
                                    ULONG DstStride,
                                    ULONG BgColor);
 
-#define RBT_ROOTLESS_FRAME_MAGIC 0x524C4631U /* "RLF1" */
+#define RBT_ROOTLESS_FRAME_MAGIC 0x524C4632U /* "RLF2" */
 #define RBT_ROOTLESS_MAX_PACKED  16
 
 typedef struct _RBT_ROOTLESS_PACKED_WIN
@@ -129,8 +139,13 @@ typedef struct _RBT_ROOTLESS_PACKED_WIN
     ULONG Height;
     ULONG PixelOffset;
     ULONG Flags;
-    ULONG Pad0;
-    ULONG Pad1;
+    ULONG CommitSeq;
+    ULONG CropX;
+    ULONG CropY;
+    LONG  Win32X;
+    LONG  Win32Y;
+    ULONG Pad;
+    CHAR  Title[32];
 } RBT_ROOTLESS_PACKED_WIN;
 
 typedef struct _RBT_ROOTLESS_FRAME_HEADER

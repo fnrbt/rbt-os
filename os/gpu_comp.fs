@@ -233,6 +233,7 @@ type private ParentSurface =
 
 type private GpuSurfaceState = {
     Surfaces: KPtr
+    Titles: string[]
     Clients: GpuServerClient[]
     RenderSeam: RenderTable
     Renderer: GtSurfacePort option
@@ -282,6 +283,7 @@ type private GpuSurfaceState = {
 
 let private gpuSurfaceState surfaces clients console renderer applicationDesktop parent width height shell uiFonts =
     { Surfaces = surfaces
+      Titles = Array.create gpuSurfMax ""
       Clients = clients
       RenderSeam = renderTableCreate clients.Length
       Renderer = renderer
@@ -409,8 +411,11 @@ let private gpuDesktopBackground state x0 y0 x1 y1 =
     gpuSurfaceFill state x0 y0 (x1 - x0) (y1 - y0) color
 
 let private gpuTitle state s =
-    let owner = gpuSurfGet state s 7
-    if owner > 0 then state.Clients.[owner - 1].Port.AppTitle else ""
+    let custom = state.Titles.[s]
+    if custom <> "" then custom
+    else
+        let owner = gpuSurfGet state s 7
+        if owner > 0 then state.Clients.[owner - 1].Port.AppTitle else ""
 
 let private gpuMakeChrome state =
     match state.UiFonts with
@@ -621,6 +626,7 @@ let private gpuSurfCreate (state: GpuSurfaceState) (owner: int) (x: int) (y: int
         gpuSurfSet state sid 5 h
         gpuSurfSet state sid 6 (w * 4)
         gpuSurfSet state sid 7 owner
+        state.Titles.[sid] <- ""
         WM.map state.Desktop sid
         state.Graph <- None
         state.WindowsChanged <- true
@@ -727,6 +733,7 @@ let private gpuSurfDrop (state: GpuSurfaceState) (sid: int) =
     Option.iter (fun (chrome: DesktopHost.Chrome) -> chrome.Nodes.[sid] <- None) state.Chrome
     gpuSurfSet state sid 0 0
     gpuSurfSet state sid 1 0
+    state.Titles.[sid] <- ""
     gpuSurfComposeSlot state sid
     gpuSurfFlushDirty state
     gpuSurfRelease state old
@@ -1506,18 +1513,23 @@ let private gpuTypedHandle (state: GpuSurfaceState) (port: GpuServerPort) donor 
             let flags = q.Flags
             let w = q.W
             let h = q.H
-            // A launcher supplies an absolute origin. Undecorated (rootless)
-            // surfaces share desktop coordinates with COMP_SURF_MOVE.
+            // A launcher supplies an absolute origin. Rootless windows
+            // (q.Pad = -1 or undecorated) use exact desktop coords; popups
+            // pass ownerCompSid in q.Pad and offset from owner's origin.
             let x, y =
                 if state.Shell.IsSome then port.X, port.Y
-                elif (flags &&& COMP_F_DECORATED) = 0 then q.X, q.Y
+                elif (flags &&& COMP_F_NO_FOCUS) <> 0 && q.Pad > 0 then
+                    let ownerSid = gpuSurfResolve state owner q.Pad 1
+                    if ownerSid >= 0 then gpuSurfGet state ownerSid 2 + q.X, gpuSurfGet state ownerSid 3 + q.Y
+                    else q.X, q.Y
+                elif q.Pad = -1 || (flags &&& COMP_F_DECORATED) = 0 then q.X, q.Y
                 else q.X + port.X, q.Y + port.Y
             let x =
-                if state.Shell.IsNone && state.ApplicationDesktop && state.DesktopWideFirst && port.X > 0 &&
+                if q.Pad <> -1 && state.Shell.IsNone && state.ApplicationDesktop && state.DesktopWideFirst && port.X > 0 &&
                    gpuDesktopCompact flags w h then x + gpuDesktopWideOffset
                 else x
             let sid = gpuWindowCreate state owner flags x y w h
-            if sid >= 0 && state.Shell.IsNone && state.ApplicationDesktop && port.X = 0 && (flags &&& COMP_F_DECORATED) <> 0 then
+            if sid >= 0 && q.Pad <> -1 && state.Shell.IsNone && state.ApplicationDesktop && port.X = 0 && (flags &&& COMP_F_DECORATED) <> 0 then
                 state.DesktopWideFirst <- w >= gpuDesktopWideStartW
                 if state.DesktopWideFirst then
                     gpuPlaceDesktopSibling state
@@ -1549,6 +1561,24 @@ let private gpuTypedHandle (state: GpuSurfaceState) (port: GpuServerPort) donor 
         let q = kStruct<CompSurfDestroy> p
         let sid = gpuSurfResolve state owner q.Sid 1
         if sid >= 0 then gpuWindowDrop state sid else 0
+    elif gpuTypedMsg payload length COMP_SURF_SET_TITLE_SIZE COMP_SURF_SET_TITLE_HDR then
+        let q = kStruct<CompSurfSetTitle> p
+        let sid = gpuSurfResolve state owner q.Sid 1
+        if sid < 0 then 0
+        else
+            let len = max 0 (min 40 q.Len)
+            let chars = Array.zeroCreate<char> len
+            let mutable i = 0
+            while i < len do
+                let b = int (kRd8 payload ((16 + i) * 1<bytes>)) &&& 0xff
+                chars.[i] <- if b >= 32 && b < 127 then char b else ' '
+                i <- i + 1
+            state.Titles.[sid] <- System.String(chars)
+            if gpuDecorated state sid then
+                Server.request state.Frame true
+                gpuSurfComposeSlot state sid
+                gpuSurfFlushDirty state
+            1
     else 0
 
 let private gpuServe (state: GpuSurfaceState) owner length =

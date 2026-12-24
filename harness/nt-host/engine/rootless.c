@@ -3,6 +3,17 @@
 
 #define RBT_ROOTLESS_POOL_TAG 'ltbR'
 
+#define RbtHasDlgFrameStyle(Style, ExStyle) \
+    (((ExStyle) & WS_EX_DLGMODALFRAME) || \
+     (((Style) & WS_DLGFRAME) && (!((Style) & WS_THICKFRAME))))
+
+#define RbtHasThickFrameStyle(Style, ExStyle) \
+    (((Style) & WS_THICKFRAME) && \
+     (!(((Style) & (WS_DLGFRAME | WS_BORDER)) == WS_DLGFRAME)))
+
+#define RbtHasThinFrameStyle(Style, ExStyle) \
+    (((Style) & WS_BORDER) || (!((Style) & (WS_CHILD | WS_POPUP))))
+
 typedef struct _RBT_ROOTLESS_DC_REDIRECT
 {
     HDC hDC;
@@ -277,13 +288,128 @@ static VOID RbtRootlessDropDcRedirectsForSurfaceLocked(PWND TopLevel,
     }
 }
 
+static BOOLEAN RbtRootlessAllocCommit(ULONG Bytes, PVOID *OutSec, PVOID *OutBits)
+{
+    PVOID Sec = NULL;
+    PVOID Bits = EngAllocSectionMem(&Sec, FL_ZERO_MEMORY, Bytes, RBT_ROOTLESS_POOL_TAG);
+    if (!Bits)
+    {
+        Sec = NULL;
+        Bits = ExAllocatePoolWithTag(PagedPool, Bytes, RBT_ROOTLESS_POOL_TAG);
+        if (Bits)
+            RtlZeroMemory(Bits, Bytes);
+    }
+    if (!Bits)
+        return FALSE;
+    *OutSec = Sec;
+    *OutBits = Bits;
+    return TRUE;
+}
+
+static VOID RbtRootlessFreeCommit(PVOID Sec, PVOID Bits)
+{
+    if (!Bits && !Sec)
+        return;
+    if (Sec)
+        EngFreeSectionMem(Sec, Bits);
+    else
+        ExFreePoolWithTag(Bits, RBT_ROOTLESS_POOL_TAG);
+}
+
+static VOID RbtRootlessCopyTitle(PWND Wnd, CHAR OutTitle[32])
+{
+    ULONG i, Chars = 0;
+    RtlZeroMemory(OutTitle, 32);
+    if (!Wnd || g_TestDesktopOverride != NULL)
+        return;
+    if (!Wnd->strName.Buffer || Wnd->strName.Length == 0)
+        return;
+    Chars = Wnd->strName.Length / sizeof(WCHAR);
+    if (Chars > 31)
+        Chars = 31;
+    for (i = 0; i < Chars; i++)
+    {
+        WCHAR ch = Wnd->strName.Buffer[i];
+        if (ch == 0)
+            break;
+        OutTitle[i] = (ch >= 32 && ch < 127) ? (CHAR)ch : ' ';
+    }
+    OutTitle[31] = '\0';
+}
+
+static VOID RbtRootlessComputeCrop(PWND Wnd,
+                                   ULONG Role,
+                                   ULONG Width,
+                                   ULONG Height,
+                                   LONG *OutL,
+                                   LONG *OutT,
+                                   LONG *OutR,
+                                   LONG *OutB,
+                                   BOOLEAN *OutSsd)
+{
+    LONG bx = 0, by = 0, cap = 0;
+    LONG L, T, R, B;
+
+    *OutL = 0;
+    *OutT = 0;
+    *OutR = 0;
+    *OutB = 0;
+    *OutSsd = FALSE;
+
+    if (!Wnd || g_TestDesktopOverride != NULL ||
+        Role == RBT_ROOTLESS_ROLE_POPUP ||
+        (Wnd->style & WS_CAPTION) != WS_CAPTION)
+    {
+        return;
+    }
+
+    if (RbtHasThickFrameStyle(Wnd->style, Wnd->ExStyle))
+    {
+        bx = UserGetSystemMetrics(SM_CXFRAME);
+        by = UserGetSystemMetrics(SM_CYFRAME);
+    }
+    else if (RbtHasDlgFrameStyle(Wnd->style, Wnd->ExStyle))
+    {
+        bx = UserGetSystemMetrics(SM_CXDLGFRAME) +
+             ((Wnd->ExStyle & WS_EX_DLGMODALFRAME) ? 1 : 0);
+        by = UserGetSystemMetrics(SM_CYDLGFRAME);
+    }
+    else if (RbtHasThinFrameStyle(Wnd->style, Wnd->ExStyle))
+    {
+        bx = UserGetSystemMetrics(SM_CXBORDER);
+        by = UserGetSystemMetrics(SM_CYBORDER);
+    }
+
+    cap = UserGetSystemMetrics((Wnd->ExStyle & WS_EX_TOOLWINDOW)
+                               ? SM_CYSMCAPTION
+                               : SM_CYCAPTION);
+    L = bx;
+    T = by + cap;
+    R = bx;
+    B = by;
+
+    if (L >= 0 && T >= 0 && R >= 0 && B >= 0 &&
+        (LONG)Width - L - R >= 24 && (LONG)Height - T - B >= 24)
+    {
+        *OutL = L;
+        *OutT = T;
+        *OutR = R;
+        *OutB = B;
+        *OutSsd = TRUE;
+    }
+}
+
 static VOID RbtRootlessDestroySlotLocked(PRBT_ROOTLESS_WINDOW Entry,
                                          HBITMAP *OutBitmap,
-                                         PSURFACE *OutSurface)
+                                         PSURFACE *OutSurface,
+                                         PVOID *OutCommitSec,
+                                         PVOID *OutCommitBits)
 {
     DbgPrint("[ROOTLESS] DESTROY sid=%lu hwnd=%p\n", Entry->SurfaceId, Entry->Hwnd);
     *OutBitmap = Entry->Bitmap;
     *OutSurface = Entry->Surface;
+    *OutCommitSec = Entry->CommitSection;
+    *OutCommitBits = Entry->CommittedBits;
     RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_DESTROY, Entry);
     RtlZeroMemory(Entry, sizeof(*Entry));
 }
@@ -382,8 +508,15 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
     PVOID NewBits = NULL;
     ULONG NewStride = 0;
     ULONG NewBytes = 0;
+    PVOID NewCommitSec = NULL;
+    PVOID NewCommitBits = NULL;
     HBITMAP OldBitmap = NULL;
     PSURFACE OldSurface = NULL;
+    PVOID OldCommitSec = NULL;
+    PVOID OldCommitBits = NULL;
+    LONG CropL = 0, CropT = 0, CropR = 0, CropB = 0;
+    BOOLEAN HasSsd = FALSE;
+    CHAR Title[32];
     PRBT_ROOTLESS_WINDOW Entry;
     BOOLEAN NeedAlloc = FALSE;
     BOOLEAN Created = FALSE;
@@ -462,7 +595,15 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         {
             return FALSE;
         }
+        if (!RbtRootlessAllocCommit(NewBytes, &NewCommitSec, &NewCommitBits))
+        {
+            RbtRootlessReleaseBacking(NewBitmap, NewSurface);
+            return FALSE;
+        }
     }
+
+    RbtRootlessComputeCrop(Wnd, Role, Width, Height, &CropL, &CropT, &CropR, &CropB, &HasSsd);
+    RbtRootlessCopyTitle(Wnd, Title);
 
     RbtRootlessLock();
     if (OwnerHwnd)
@@ -504,6 +645,18 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         Entry->Surface = NewSurface;
         Entry->Bits = NewBits;
         Entry->BitsBytes = NewBytes;
+        Entry->CommitSection = NewCommitSec;
+        Entry->CommittedBits = NewCommitBits;
+        Entry->CommittedBytes = NewBytes;
+        Entry->CommitSeq = 1;
+        Entry->CropLeft = CropL;
+        Entry->CropTop = CropT;
+        Entry->CropRight = CropR;
+        Entry->CropBottom = CropB;
+        Entry->HasSsd = HasSsd;
+        RtlCopyMemory(Entry->Title, Title, 32);
+        if (NewBits && NewCommitBits && NewBytes)
+            RtlCopyMemory(NewCommitBits, NewBits, NewBytes);
         Entry->Visible = Visible;
         Entry->Dirty = TRUE;
         Entry->DirtyRect.left = 0;
@@ -513,6 +666,8 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         Entry->Active = TRUE;
         NewBitmap = NULL;
         NewSurface = NULL;
+        NewCommitSec = NULL;
+        NewCommitBits = NULL;
         Created = TRUE;
     }
     else
@@ -531,11 +686,19 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         Entry->RelX = RelX;
         Entry->RelY = RelY;
         Entry->Visible = Visible;
+        Entry->CropLeft = CropL;
+        Entry->CropTop = CropT;
+        Entry->CropRight = CropR;
+        Entry->CropBottom = CropB;
+        Entry->HasSsd = HasSsd;
+        RtlCopyMemory(Entry->Title, Title, 32);
 
         if (NewSurface)
         {
             OldBitmap = Entry->Bitmap;
             OldSurface = Entry->Surface;
+            OldCommitSec = Entry->CommitSection;
+            OldCommitBits = Entry->CommittedBits;
             RbtRootlessDropDcRedirectsForSurfaceLocked(Wnd, OldSurface);
             Entry->Width = Width;
             Entry->Height = Height;
@@ -544,6 +707,12 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
             Entry->Surface = NewSurface;
             Entry->Bits = NewBits;
             Entry->BitsBytes = NewBytes;
+            Entry->CommitSection = NewCommitSec;
+            Entry->CommittedBits = NewCommitBits;
+            Entry->CommittedBytes = NewBytes;
+            Entry->CommitSeq++;
+            if (NewBits && NewCommitBits && NewBytes)
+                RtlCopyMemory(NewCommitBits, NewBits, NewBytes);
             Entry->Dirty = TRUE;
             Entry->DirtyRect.left = 0;
             Entry->DirtyRect.top = 0;
@@ -551,6 +720,8 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
             Entry->DirtyRect.bottom = (LONG)Height;
             NewBitmap = NULL;
             NewSurface = NULL;
+            NewCommitSec = NULL;
+            NewCommitBits = NULL;
             Resized = TRUE;
         }
     }
@@ -616,8 +787,12 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
 
     if (OldBitmap || OldSurface)
         RbtRootlessReleaseBacking(OldBitmap, OldSurface);
+    if (OldCommitSec || OldCommitBits)
+        RbtRootlessFreeCommit(OldCommitSec, OldCommitBits);
     if (NewBitmap || NewSurface)
         RbtRootlessReleaseBacking(NewBitmap, NewSurface);
+    if (NewCommitSec || NewCommitBits)
+        RbtRootlessFreeCommit(NewCommitSec, NewCommitBits);
 
     return TRUE;
 }
@@ -628,6 +803,8 @@ VOID NTAPI RbtRootlessDestroyWindow(PWND Wnd)
     ULONG i;
     HBITMAP FreeBitmaps[RBT_ROOTLESS_MAX_WINDOWS];
     PSURFACE FreeSurfaces[RBT_ROOTLESS_MAX_WINDOWS];
+    PVOID FreeCommitSecs[RBT_ROOTLESS_MAX_WINDOWS];
+    PVOID FreeCommitBits[RBT_ROOTLESS_MAX_WINDOWS];
     ULONG FreeCount = 0;
 
     if (!Wnd)
@@ -647,12 +824,16 @@ VOID NTAPI RbtRootlessDestroyWindow(PWND Wnd)
         {
             HBITMAP Bmp = NULL;
             PSURFACE Surf = NULL;
+            PVOID CSec = NULL;
+            PVOID CBits = NULL;
             RbtRootlessDropDcRedirectsForSurfaceLocked(Entry->Wnd, Entry->Surface);
-            RbtRootlessDestroySlotLocked(Entry, &Bmp, &Surf);
-            if (Bmp || Surf)
+            RbtRootlessDestroySlotLocked(Entry, &Bmp, &Surf, &CSec, &CBits);
+            if (Bmp || Surf || CSec || CBits)
             {
                 FreeBitmaps[FreeCount] = Bmp;
                 FreeSurfaces[FreeCount] = Surf;
+                FreeCommitSecs[FreeCount] = CSec;
+                FreeCommitBits[FreeCount] = CBits;
                 FreeCount++;
             }
         }
@@ -662,6 +843,7 @@ VOID NTAPI RbtRootlessDestroyWindow(PWND Wnd)
     for (i = 0; i < FreeCount; i++)
     {
         RbtRootlessReleaseBacking(FreeBitmaps[i], FreeSurfaces[i]);
+        RbtRootlessFreeCommit(FreeCommitSecs[i], FreeCommitBits[i]);
     }
 }
 
@@ -723,6 +905,13 @@ VOID NTAPI RbtRootlessMarkDirty(PWND Wnd, const RECTL *Rect)
         if (Clamped.top < Entry->DirtyRect.top) Entry->DirtyRect.top = Clamped.top;
         if (Clamped.right > Entry->DirtyRect.right) Entry->DirtyRect.right = Clamped.right;
         if (Clamped.bottom > Entry->DirtyRect.bottom) Entry->DirtyRect.bottom = Clamped.bottom;
+    }
+
+    RbtRootlessCopyTitle(Top, Entry->Title);
+    if (Entry->Bits && Entry->CommittedBits && Entry->CommittedBytes == Entry->BitsBytes)
+    {
+        RtlCopyMemory(Entry->CommittedBits, Entry->Bits, Entry->CommittedBytes);
+        Entry->CommitSeq++;
     }
 
     RbtRootlessEmitEventLocked(RBT_ROOTLESS_EVENT_PRESENT, Entry);
@@ -1190,17 +1379,27 @@ ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
     for (i = 0; i < OrderCount && Packed < RBT_ROOTLESS_MAX_PACKED; i++)
     {
         RBT_ROOTLESS_WINDOW *Entry = &g_Windows[Order[i]];
-        ULONG RowBytes;
+        ULONG CropW, CropH, RowBytes;
         ULONGLONG Needed64;
         ULONG Needed, Row;
-        LONG X = Entry->ScreenRect.left;
-        LONG Y = Entry->ScreenRect.top;
+        LONG X = Entry->ScreenRect.left + Entry->CropLeft;
+        LONG Y = Entry->ScreenRect.top + Entry->CropTop;
+        const UCHAR *SrcBase = Entry->CommittedBits ? (const UCHAR *)Entry->CommittedBits : (const UCHAR *)Entry->Bits;
         RBT_ROOTLESS_PACKED_WIN *Out;
 
-        if (Entry->Width > MAXULONG / sizeof(ULONG))
+        if (!SrcBase)
             continue;
-        RowBytes = Entry->Width * sizeof(ULONG);
-        Needed64 = (ULONGLONG)RowBytes * Entry->Height;
+        if (Entry->Width <= (ULONG)(Entry->CropLeft + Entry->CropRight) ||
+            Entry->Height <= (ULONG)(Entry->CropTop + Entry->CropBottom))
+        {
+            continue;
+        }
+        CropW = Entry->Width - (ULONG)Entry->CropLeft - (ULONG)Entry->CropRight;
+        CropH = Entry->Height - (ULONG)Entry->CropTop - (ULONG)Entry->CropBottom;
+        if (CropW > MAXULONG / sizeof(ULONG))
+            continue;
+        RowBytes = CropW * sizeof(ULONG);
+        Needed64 = (ULONGLONG)RowBytes * CropH;
         if (Needed64 == 0 || Needed64 > (ULONGLONG)(DstBytes - Offset))
             continue;
         Needed = (ULONG)Needed64;
@@ -1210,8 +1409,8 @@ ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
             PRBT_ROOTLESS_WINDOW Owner = RbtRootlessFindByIdLocked(Entry->OwnerSurfaceId);
             if (Owner)
             {
-                X = Owner->ScreenRect.left + Entry->RelX;
-                Y = Owner->ScreenRect.top + Entry->RelY;
+                X = Entry->RelX - Owner->CropLeft;
+                Y = Entry->RelY - Owner->CropTop;
             }
         }
 
@@ -1222,14 +1421,23 @@ ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
         Out->ZOrder = Entry->ZOrder;
         Out->X = X;
         Out->Y = Y;
-        Out->Width = Entry->Width;
-        Out->Height = Entry->Height;
+        Out->Width = CropW;
+        Out->Height = CropH;
         Out->PixelOffset = Offset;
-        Out->Flags = Entry->Visible ? 1U : 0U;
+        Out->Flags = (Entry->Visible ? 1U : 0U) | (Entry->HasSsd ? 2U : 0U);
+        Out->CommitSeq = Entry->CommitSeq;
+        Out->CropX = (ULONG)Entry->CropLeft;
+        Out->CropY = (ULONG)Entry->CropTop;
+        Out->Win32X = Entry->ScreenRect.left;
+        Out->Win32Y = Entry->ScreenRect.top;
+        Out->Pad = 0;
+        RtlCopyMemory(Out->Title, Entry->Title, 32);
 
-        for (Row = 0; Row < Entry->Height; Row++)
+        for (Row = 0; Row < CropH; Row++)
         {
-            const UCHAR *SrcRow = (const UCHAR *)Entry->Bits + Row * Entry->Stride;
+            const UCHAR *SrcRow = SrcBase +
+                                  (ULONG)(Entry->CropTop + (LONG)Row) * Entry->Stride +
+                                  (ULONG)Entry->CropLeft * sizeof(ULONG);
             PUCHAR DstRow = (PUCHAR)DstBase + Offset + Row * RowBytes;
             RtlCopyMemory(DstRow, SrcRow, RowBytes);
         }

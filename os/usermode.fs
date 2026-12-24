@@ -2283,8 +2283,8 @@ let private runPageWorker gate image mode peer grants port disk =
     let rootless = fwcfgFind "opt/fsc/engine-rootless" <> 0
     let screen =
         if not (gpuPortAvailable port) then None
-        elif rootless && mode = 10 then RawSurface.openRootlessClient port 80 80 1024 768
-        elif rootless then RawSurface.openRootlessClient port 1040 80 800 600
+        elif rootless && mode = 10 then RawSurface.openRootlessClient port 100 80 1024 768
+        elif rootless then RawSurface.openRootlessClient port 1060 80 800 600
         elif mode = 10 then RawSurface.openClient port 1024 768
         else RawSurface.openClient port 800 600
     match screen with

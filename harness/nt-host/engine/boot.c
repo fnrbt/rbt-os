@@ -263,7 +263,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
                         if (!RbtInput(input, (ULONG)event)) exit_instance(101);
                         paint = 2;
                     }
-                    if (!event && (paint || ((now - lastPaint) & 0x3fffffff) >= 100)) {
+                    if (!event && (paint || ((now - lastPaint) & 0x3fffffff) >= (rootlessMode ? 33 : 100))) {
                         if (rootlessMode) rl_pack(surface, size, width, height);
                         if (!RbtPresentVideo(display)) exit_instance(77);
                         lastPaint = now;

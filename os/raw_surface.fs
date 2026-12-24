@@ -6,6 +6,11 @@ type private RootlessSlot = {
     mutable Serial: int
     mutable Configured: bool
     mutable Presented: bool
+    mutable LastCommitSeq: int
+    mutable Decorated: bool
+    mutable TitleHash: int
+    mutable CropX: int
+    mutable CropY: int
     mutable Win32X: int
     mutable Win32Y: int
     mutable CompX: int
@@ -44,12 +49,13 @@ type Client = private {
     mutable FocusedSlot: int
 }
 
-let private rootlessMagic = 0x524C4631
+let private rootlessMagic = 0x524C4632
 let private rootlessMaxSlots = 4
 let private rootlessHdrSize = 4096
 let private rootlessWinOff = 64
-let private rootlessWinStride = 48
+let private rootlessWinStride = 96
 let private rootlessRolePopup = 2
+let private rootlessFlagSsd = 2
 
 // Scalar input ABI (high byte is the tag, zero is idle, -1 means lost):
 // 01 key, 03 button: value in bits 16..17, evdev code in bits 0..15.
@@ -66,6 +72,7 @@ let private closeTag = 0x06000000
 
 let private newSlot () =
     { Win32Sid = 0; CompSid = -1; Serial = -1; Configured = false; Presented = false
+      LastCommitSeq = -1; Decorated = false; TitleHash = 0; CropX = 0; CropY = 0
       Win32X = 0; Win32Y = 0; CompX = 0; CompY = 0; Width = 0; Height = 0
       First = 0; Second = 0 }
 
@@ -80,6 +87,11 @@ let private clearSlot (slot: RootlessSlot) =
     slot.Serial <- -1
     slot.Configured <- false
     slot.Presented <- false
+    slot.LastCommitSeq <- -1
+    slot.Decorated <- false
+    slot.TitleHash <- 0
+    slot.CropX <- 0
+    slot.CropY <- 0
     slot.Win32X <- 0
     slot.Win32Y <- 0
     slot.CompX <- 0
@@ -173,6 +185,44 @@ let private allocSlot (s: Client) =
         i <- i + 1
     if i < s.Slots.Length then i else -1
 
+let private titleHashOf (hdr: KPtr) titleOff =
+    let mutable h = 0x811C9DC5
+    let mutable len = 0
+    let mutable stop = false
+    while not stop && len < 31 do
+        let b = int (kRd8 hdr ((titleOff + len) * 1<bytes>)) &&& 0xff
+        if b = 0 then stop <- true
+        else
+            h <- (h ^^^ b) * 0x01000193
+            len <- len + 1
+    if len = 0 then 0 else (h ||| 1)
+
+let private setSlotTitle (s: Client) compSid (hdr: KPtr) titleOff =
+    let mutable len = 0
+    let mutable stop = false
+    while not stop && len < 31 do
+        let b = int (kRd8 hdr ((titleOff + len) * 1<bytes>)) &&& 0xff
+        if b = 0 then stop <- true
+        else len <- len + 1
+    if len > 0 then
+        let m = message COMP_SURF_SET_TITLE_SIZE COMP_SURF_SET_TITLE_HDR
+        if m > 0 then
+            let payload = msgPayloadK m
+            let mutable q = kStruct<CompSurfSetTitle> payload
+            q.Sid <- compSid
+            q.Len <- len
+            q.T0 <- 0L
+            q.T1 <- 0L
+            q.T2 <- 0L
+            q.T3 <- 0L
+            q.T4 <- 0L
+            let mutable i = 0
+            while i < len do
+                let b = kRd8 hdr ((titleOff + i) * 1<bytes>)
+                kWr8 payload ((16 + i) * 1<bytes>) b
+                i <- i + 1
+            gpuCall s.Gpu m 0 |> ignore
+
 let private wheelBits (n: int64) = int (max (-2048L) (min 2047L n)) &&& 0xFFF
 
 // The host can distinguish chords even if the modifier was pressed before
@@ -250,8 +300,8 @@ let private decodeEvent (s: Client) p n =
                     let q = kStruct<CompEvPointer> p
                     let lx = q.X >>> 8
                     let ly = q.Y >>> 8
-                    let vx = max 0 (min (s.VirtualW - 1) (slot.Win32X + lx))
-                    let vy = max 0 (min (s.VirtualH - 1) (slot.Win32Y + ly))
+                    let vx = max 0 (min (s.VirtualW - 1) (slot.Win32X + slot.CropX + lx))
+                    let vy = max 0 (min (s.VirtualH - 1) (slot.Win32Y + slot.CropY + ly))
                     scalar (pointerTag ||| (vy <<< 12) ||| vx)
                 elif n = COMP_EV_BUTTON_SIZE && compMsgOk p COMP_EV_BUTTON_HDR = 1 then
                     let q = kStruct<CompEvButton> p
@@ -466,17 +516,19 @@ let private moveSlot (s: Client) (slot: RootlessSlot) dx dy =
             slot.CompY <- dy
         ok
 
-let private createSlot (s: Client) idx win32Sid role dx dy w h =
+let private createSlot (s: Client) idx win32Sid role flags ownerCompSid wx wy dx dy w h cropX cropY win32X win32Y =
     let m = message COMP_SURF_CREATE_SIZE COMP_SURF_CREATE_HDR
     if m <= 0 then false
     else
+        let isSsd = (flags &&& rootlessFlagSsd) <> 0
+        let isPopup = (role = rootlessRolePopup)
         let mutable q = kStruct<CompSurfCreate> (msgPayloadK m)
         q.W <- w
         q.H <- h
-        q.Flags <- COMP_F_OPAQUE ||| (if role = rootlessRolePopup then COMP_F_NO_FOCUS else 0)
-        q.X <- dx
-        q.Y <- dy
-        q.Pad <- 0
+        q.Flags <- COMP_F_OPAQUE ||| (if isSsd then COMP_F_DECORATED else 0) ||| (if isPopup then COMP_F_NO_FOCUS else 0)
+        q.X <- if isPopup && ownerCompSid > 0 then wx else dx
+        q.Y <- if isPopup && ownerCompSid > 0 then wy else dy
+        q.Pad <- if isPopup && ownerCompSid > 0 then ownerCompSid else -1
         let compSid = gpuCreateWindow s.Gpu m
         if compSid < 0 then false
         else
@@ -486,6 +538,13 @@ let private createSlot (s: Client) idx win32Sid role dx dy w h =
             slot.Serial <- -1
             slot.Configured <- false
             slot.Presented <- false
+            slot.LastCommitSeq <- -1
+            slot.Decorated <- isSsd
+            slot.TitleHash <- 0
+            slot.CropX <- cropX
+            slot.CropY <- cropY
+            slot.Win32X <- win32X
+            slot.Win32Y <- win32Y
             slot.CompX <- dx
             slot.CompY <- dy
             slot.Width <- w
@@ -519,36 +578,62 @@ let private presentRootless (s: Client) (section: UmSection.Section) =
                     if not alive then
                         ok <- destroySlot s si
                 si <- si + 1
-            // Create, move/resize, and present each visible Win32 surface as its own native window.
+            // Create, title, move/resize, and present each visible Win32 surface from its committed buffer.
             let mutable ei = 0
             while ok && ei < count do
                 let off = rootlessWinOff + ei * rootlessWinStride
                 let win32Sid = kRd32 s.HdrBuf (off * 1<bytes>)
+                let ownerWin32Sid = kRd32 s.HdrBuf ((off + 4) * 1<bytes>)
                 let role = kRd32 s.HdrBuf ((off + 8) * 1<bytes>)
                 let wx = kRd32 s.HdrBuf ((off + 16) * 1<bytes>)
                 let wy = kRd32 s.HdrBuf ((off + 20) * 1<bytes>)
                 let w = kRd32 s.HdrBuf ((off + 24) * 1<bytes>)
                 let h = kRd32 s.HdrBuf ((off + 28) * 1<bytes>)
                 let pixOff = kRd32 s.HdrBuf ((off + 32) * 1<bytes>)
+                let flags = kRd32 s.HdrBuf ((off + 36) * 1<bytes>)
+                let commitSeq = kRd32 s.HdrBuf ((off + 40) * 1<bytes>)
+                let cropX = kRd32 s.HdrBuf ((off + 44) * 1<bytes>)
+                let cropY = kRd32 s.HdrBuf ((off + 48) * 1<bytes>)
+                let win32X = kRd32 s.HdrBuf ((off + 52) * 1<bytes>)
+                let win32Y = kRd32 s.HdrBuf ((off + 56) * 1<bytes>)
+                let titleOff = off + 64
+                let isSsd = (flags &&& rootlessFlagSsd) <> 0
+                let isPopup = (role = rootlessRolePopup)
                 let dx = max 0 (s.BaseX + wx)
                 let dy = max 0 (s.BaseY + wy)
+                let ownerIdx = if ownerWin32Sid <> 0 then findSlotByWin32Sid s ownerWin32Sid else -1
+                let ownerCompSid = if ownerIdx >= 0 then s.Slots.[ownerIdx].CompSid else 0
                 if win32Sid <> 0 && w >= 24 && h >= 24 && w <= 4096 && h <= 4096 && pixOff >= rootlessHdrSize then
                     let mutable idx = findSlotByWin32Sid s win32Sid
-                    if idx >= 0 && (s.Slots.[idx].Width <> w || s.Slots.[idx].Height <> h) then
+                    if idx >= 0 && (s.Slots.[idx].Width <> w || s.Slots.[idx].Height <> h || s.Slots.[idx].Decorated <> isSsd) then
                         ok <- destroySlot s idx
                         idx <- -1
                     if ok && idx < 0 then
                         idx <- allocSlot s
                         if idx >= 0 then
-                            if not (createSlot s idx win32Sid role dx dy w h) then
+                            if not (createSlot s idx win32Sid role flags ownerCompSid wx wy dx dy w h cropX cropY win32X win32Y) then
                                 idx <- -1
-                    elif ok && (dx <> s.Slots.[idx].CompX || dy <> s.Slots.[idx].CompY) then
+                    elif ok && isSsd && (win32X <> s.Slots.[idx].Win32X || win32Y <> s.Slots.[idx].Win32Y) then
+                        // Only move SSD windows when Win32 itself moved them; never fight wm2 user drags.
+                        let slot = s.Slots.[idx]
+                        let deltaX = win32X - slot.Win32X
+                        let deltaY = win32Y - slot.Win32Y
+                        moveSlot s slot (max 0 (slot.CompX + deltaX)) (max 0 (slot.CompY + deltaY)) |> ignore
+                    elif ok && not isPopup && not isSsd && (dx <> s.Slots.[idx].CompX || dy <> s.Slots.[idx].CompY) then
                         moveSlot s s.Slots.[idx] dx dy |> ignore
                     if ok && idx >= 0 then
                         let slot = s.Slots.[idx]
-                        slot.Win32X <- wx
-                        slot.Win32Y <- wy
-                        if slot.Configured then
+                        slot.CropX <- cropX
+                        slot.CropY <- cropY
+                        slot.Win32X <- win32X
+                        slot.Win32Y <- win32Y
+                        if isSsd then
+                            let th = titleHashOf s.HdrBuf titleOff
+                            if th <> 0 && th <> slot.TitleHash then
+                                setSlotTitle s slot.CompSid s.HdrBuf titleOff
+                                slot.TitleHash <- th
+                        // Tear-free dirty-skip: only present when Win32 committed a new frame.
+                        if slot.Configured && (not slot.Presented || commitSeq <> slot.LastCommitSeq) then
                             let length = w * h * 4
                             let handle = slotBackBuffer slot length
                             if handle <> 0 then
@@ -569,7 +654,9 @@ let private presentRootless (s: Client) (section: UmSection.Section) =
                                         let reply =
                                             if slot.Presented then gpuCall s.Gpu m handle
                                             else gpuFirstPresent s.Gpu m handle
-                                        if reply = 1 then slot.Presented <- true
+                                        if reply = 1 then
+                                            slot.Presented <- true
+                                            slot.LastCommitSeq <- commitSeq
                                         if not (gpuClientAvailable s.Gpu) then
                                             disconnect s
                                             ok <- false

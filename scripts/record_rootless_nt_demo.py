@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot true zero-box rootless Win32 on rbt-composit and record a demo."""
+"""Boot tear-free rootless Win32 with native wm2 SSD titlebars and record a demo."""
 from contextlib import ExitStack
 from pathlib import Path
 import os
@@ -60,17 +60,17 @@ class Recorder(Drive):
         self.button(True, button)
         self.button(False, button)
 
-    def drag(self, start, end, steps=24):
+    def drag(self, start, end, steps=20):
         self.move(start)
         self.button(True)
-        self.pause(0.25)
+        self.pause(0.15)
         for i in range(1, steps + 1):
             x = start[0] + (end[0] - start[0]) * i // steps
             y = start[1] + (end[1] - start[1]) * i // steps
             self.move((x, y))
-            self.pause(0.06)
+            self.pause(0.03)
         self.button(False)
-        self.pause(0.5)
+        self.pause(0.4)
 
     def chord(self, modifier, key):
         def edge(down):
@@ -104,7 +104,7 @@ class Recorder(Drive):
             self.pause(0.06)
 
     def origin(self, i):
-        return (80, 80) if i == 0 else (1040, 80)
+        return (100, 80) if i == 0 else (1060, 80)
 
     def ready(self, i, gen=1):
         mark = f'word=0x000000000ce7000{"ab"[i]}'.encode()
@@ -114,7 +114,7 @@ class Recorder(Drive):
         mark = f'{10 + i}: Desktop: editor click'.encode()
         n = self.log.count(mark)
         x, y = self.origin(i)
-        self.click((x + 560, y + 420))
+        self.click((x + 560, y + 400))
         self.until(f'editor {i} click', lambda: self.log.count(mark) > n, 8)
 
     def launch(self, i, key, app):
@@ -123,6 +123,10 @@ class Recorder(Drive):
         start = len(self.log)
         self.key(key)
         self.until(f'desktop {i} {app}', lambda: pat.search(self.log, start), 20)
+
+    def find_tab_for_window(self, x_hint, y_hint):
+        # wm2 vertical left tab sits ~14-24px left of window content origin.
+        return (x_hint - 14, y_hint + 40)
 
     def encode(self):
         if len(self.stamps) < 2:
@@ -138,7 +142,7 @@ class Recorder(Drive):
                         '-f', 'concat', '-safe', '0', '-i', 'frames/clip.ffconcat',
                         '-fps_mode', 'passthrough', '-enc_time_base', '1:1000',
                         '-c:v', 'libx264', '-threads', '4', '-crf', '18', '-pix_fmt', 'yuv420p',
-                        '-movflags', '+faststart', 'true-rootless-nt-demo.mp4'], check=True, timeout=60)
+                        '-movflags', '+faststart', 'wm2-rootless-nt-demo.mp4'], check=True, timeout=60)
 
 
 def main():
@@ -164,7 +168,7 @@ def main():
         stream = qmp_session(proc, stack, deadline)
         d = Recorder(proc, stream, serial, deadline)
 
-        print('Waiting for both true rootless NT domains...', flush=True)
+        print('Waiting for both wm2 SSD rootless NT domains...', flush=True)
         d.ready(0)
         d.ready(1)
         d.until('CAP_PASS x2', lambda: d.log.count(CAP_PASS) >= 2, 10)
@@ -172,38 +176,46 @@ def main():
         d.pause(1.8)
 
         d.recording = True
-        d.save_shot('true-rootless-01-initial.png')
-        print('Saved true-rootless-01-initial.png', flush=True)
+        d.save_shot('wm2-rootless-01-initial.png')
+        print('Saved wm2-rootless-01-initial.png', flush=True)
 
-        # Beat 2: Focus Domain 0's floating ReactOS Editor and type
+        # Beat 2: Focus Domain 0's Editor and type
         d.focus_editor(0)
         d.pause(0.4)
-        d.type_text('True rootless Win32 on rbt-os!')
+        d.type_text('Native wm2 SSD rootless Win32!')
         d.pause(0.8)
-        d.save_shot('true-rootless-02-typed.png')
-        print('Saved true-rootless-02-typed.png', flush=True)
+        d.save_shot('wm2-rootless-02-typed.png')
+        print('Saved wm2-rootless-02-typed.png', flush=True)
 
-        # Beat 3: Launch Calculator in Domain 0, compute 7*6=, drag it cleanly into open rbt-os desktop!
+        # Beat 3: Launch Calculator, compute 7*6=, drag via wm2 SSD vertical tab to open gray desktop!
+        start_len = len(d.log)
         d.launch(0, 'f6', 'calc')
-        d.pause(1.8)
+        vp = re.compile(rb'\[GFX\] guest viewport (\d+) (\d+) 252 \d+|\[GFX\] guest viewport (\d+) (\d+) 2\d\d 2\d\d')
+        d.until('calc viewport', lambda: vp.search(d.log, start_len), 15)
+        m = vp.search(d.log, start_len)
+        cx = int(m.group(1) or m.group(3))
+        cy = int(m.group(2) or m.group(4))
+        print(f'Calc spawned at ({cx}, {cy})', flush=True)
+        d.pause(1.2)
         d.type_text('7*6=')
         d.pause(0.8)
-        d.drag((80 + 110, 80 + 12), (760, 480))
+        # Drag Calculator smoothly by its wm2 SSD vertical tab to wide-open gray desktop at (780, 620)!
+        d.drag(d.find_tab_for_window(cx, cy), (766, 660))
         d.pause(0.8)
-        d.save_shot('true-rootless-03-calc-dragged.png')
-        print('Saved true-rootless-03-calc-dragged.png', flush=True)
+        d.save_shot('wm2-rootless-03-calc-wm2-drag.png')
+        print('Saved wm2-rootless-03-calc-wm2-drag.png', flush=True)
 
-        # Beat 4: Focus Editor 0, launch Notepad, type, open File popup menu (Alt+F)
+        # Beat 4: Focus Editor 0, launch Notepad, type (updates title to *Untitled - Notepad), open File menu!
         d.focus_editor(0)
         d.pause(0.4)
         d.launch(0, 'f7', 'notepad')
         d.pause(1.8)
-        d.type_text('Isolated HWND SURFOBJ')
+        d.type_text('Tear-free wm2 SSD!')
         d.pause(0.8)
         d.chord('alt', 'f')
         d.pause(1.2)
-        d.save_shot('true-rootless-04-notepad-menu.png')
-        print('Saved true-rootless-04-notepad-menu.png', flush=True)
+        d.save_shot('wm2-rootless-04-notepad-menu.png')
+        print('Saved wm2-rootless-04-notepad-menu.png', flush=True)
         d.key('esc')
         d.pause(0.5)
 
@@ -216,22 +228,19 @@ def main():
         d.pause(1.6)
         d.type_text('1337+42=')
         d.pause(1.5)
-        d.save_shot('true-rootless-05-dual-domain.png')
-        print('Saved true-rootless-05-dual-domain.png', flush=True)
+        d.save_shot('wm2-rootless-05-dual-domain.png')
+        print('Saved wm2-rootless-05-dual-domain.png', flush=True)
 
         d.recording = False
         d.encode()
-        print(f'Encoded true-rootless-nt-demo.mp4 with {len(d.stamps)} frames', flush=True)
+        print(f'Encoded wm2-rootless-nt-demo.mp4 with {len(d.stamps)} frames', flush=True)
 
         cap_n = d.log.count(CAP_PASS)
         rl_n = d.log.count(RL_PASS)
         creates = re.findall(rb'\[COMP-LOG\] [^\n]*\[ROOTLESS\] CREATE[^\n]*', d.log)
-        resizes = re.findall(rb'\[COMP-LOG\] [^\n]*\[ROOTLESS\] RESIZE[^\n]*', d.log)
-        destroys = re.findall(rb'\[COMP-LOG\] [^\n]*\[ROOTLESS\] DESTROY[^\n]*', d.log)
-        print(f'SUMMARY: CAP_PASS={cap_n} RL_PASS={rl_n} CREATE={len(creates)} RESIZE={len(resizes)} DESTROY={len(destroys)}', flush=True)
-        for line in creates[:24]:
-            print(line.decode('ascii', 'replace'), flush=True)
-        for line in destroys[:16]:
+        viewports = re.findall(rb'\[GFX\] guest viewport[^\n]*', d.log)
+        print(f'SUMMARY: CAP_PASS={cap_n} RL_PASS={rl_n} CREATE={len(creates)} VIEWPORTS={len(viewports)}', flush=True)
+        for line in viewports[:20]:
             print(line.decode('ascii', 'replace'), flush=True)
 
 

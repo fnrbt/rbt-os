@@ -271,22 +271,23 @@ For the final published article, five short, reproducible visual beats will carr
 
 ---
 
-## 8. Live KVM Proof (True Zero-Box Rootless Win32)
+## 8. Live KVM Proof (Tear-Free Rootless Win32 with Native `wm2` SSD)
 
-Verified live on `vst` KVM (`3a2c5f7b287fd2d1bf33/BOOTX64.EFI` + rebuilt `engine.pages`, 13,377 pages, 39s, `scripts/record_rootless_nt_demo.py`, 159 frames, `-fw_cfg name=opt/fsc/engine-rootless,string=1`):
+Verified live on `vst` KVM (`257286074d1bcf1a2cd2/BOOTX64.EFI` + rebuilt `engine.pages`, 13,380 pages, 49s, `scripts/record_rootless_nt_demo.py`, 146 frames, `-fw_cfg name=opt/fsc/engine-rootless,string=1`):
 
 - **Both isolated ring-3 NT executives (`mode=10` and `mode=11`) passed:**
   - `RBT CapSymbiosis: PASS (RbtCap + Powerbox + LiveRevoke + DomainNS)`
   - `RBT Rootless: PASS (2 toplevels + popup + zero bleed + resize + destroy)`
-- **True per-`HWND` native `rbt-composit` windows (zero container boxes, zero dark backdrop, zero `explorer.exe`):**
-  - `win32k` packs each visible redirected `HWND` surface into an `RLF1` header + tightly packed pixel buffers inside a 6 MiB desktop section (`RbtRootlessPackFrame`), sorted back-to-front with owner-relative popup coordinates.
-  - `os/raw_surface.fs` (`openRootlessClient`) and `os/gpu_comp.fs` (up to 4 concurrent undecorated surfaces per NT domain, `gpuWindowMin = 24`) create, move, resize, and destroy an independent native `rbt-composit` surface for every Win32 `HWND` directly on the bare `rbt-os` desktop (`COMP_F_OPAQUE`, plus `COMP_F_NO_FOCUS` for popup menus so keyboard focus remains in the owner window).
-  - Pointer events translate from each surface's local coordinates back to Win32 virtual screen coordinates, so dragging `Calculator` by its own Win32 titlebar moves its native `rbt-composit` window live (`[GFX] guest viewport 80 80 260 253` -> moved across `Editor`).
-- **Key `win32k` discoveries:**
-  1. ReactOS's `DC_vPrepareDCsForBlit` (`dclife.c:558,589`) resets `pdc->dclevel.pSurface` back to `ppdev->pSurface` whenever `dctype == DCTYPE_DIRECT`; guarding both checks with `!RbtRootlessIsRedirectedSurface(hDC, pdc->dclevel.pSurface)` keeps GDI rendering locked onto each `HWND`'s isolated `SURFOBJ`.
-  2. Allocating backing surfaces with `BMF_TOPDOWN | BMF_KMSECTION` avoids exhausting the 4 MiB paged pool (`pool.c:9`), allowing `notepad.exe`'s `768x576` (1.77 MiB) main window (`sid=1538`) and its owner-relative **File** popup menu (`sid=1795`, `role=2`, `167x160 @(27,65)`, `owner=1538`) to run alongside `rbtlogon.exe` and `calc.exe`.
-- **Live capture (`true-rootless-nt-demo.mp4`, 159 frames, `CREATE=12 RESIZE=2 DESTROY=7`):**
-  - Domain 0: `ReactOS Editor` (`sid=1024`, `"True rootless Win32 on rbt-os!"`), `Calculator` (`sid=1281`, `42.`, dragged live), `*Untitled - Notepad` (`sid=1538`, `"Isolated HWND SURFOBJ"`), and its **File** popup menu (`sid=1795`, cleanly destroyed on `Esc`).
-  - Domain 1: independent `ReactOS Editor` (`sid=1024`) and `Calculator` (`sid=1281`, `1379.`) floating simultaneously side-by-side on the bare `rbt-os` desktop.
-- **Minor visual follow-ups observed in capture:**
-  - The bottom ~60px of Notepad's `167x160` popup menu backing and one segment of Notepad's status bar stayed black (initial zero-fill before full menu/status repaint).
+- **Native `wm2` Server-Side Decorations (zero Win32 titlebar chrome, zero container boxes):**
+  - `win32k` computes each top-level `WS_CAPTION` window's outer border + caption height from ReactOS's own `nonclient.c` metrics (`SM_CXFRAME`/`SM_CYFRAME`, `SM_CXDLGFRAME`/`SM_CYDLGFRAME`, `SM_CXBORDER`/`SM_CYBORDER`, `SM_CYCAPTION`/`SM_CYSMCAPTION`), cropping off the Win32 border and titlebar while keeping menu bars (`Edit View Help`) flush at the top of the native `wm2` SSD window (`652x492 -> 644x464`, `260x253 -> 254x227`).
+  - Live `Wnd->strName` titles propagate over `RLF2` and `COMP_SURF_SET_TITLE` so `wm2` SSD vertical tabs display real Win32 titles (`ReactOS Editor`, `Calculator`).
+  - Popup menus (`Role == POPUP`) stay undecorated (`COMP_F_OPAQUE | COMP_F_NO_FOCUS`) and track their owner surface via `q.Pad = ownerCompSid` in `os/gpu_comp.fs`.
+- **Tear-free double-buffered commits (`RLF2`):**
+  - Each `RBT_ROOTLESS_WINDOW` maintains a `CommittedBits` front buffer (`EngAllocSectionMem` with paged-pool fallback) updated atomically under `RbtRootlessLock()` at paint completion (`RbtRootlessMarkDirty`) and `CREATE`/`RESIZE`, incrementing `CommitSeq`.
+  - `RbtRootlessPackFrame` reads exclusively from `CommittedBits`, and `os/raw_surface.fs` skips `COMP_SURF_PRESENT` whenever `CommitSeq` is unchanged.
+  - Native `wm2` SSD drags execute entirely inside `rbt-composit` without Win32 round-trips (20 smooth viewport updates dragging `Calculator` `42.` from `(103, 103)` across bare desktop to `(678, 542)`).
+- **Live capture (`wm2-rootless-nt-demo.mp4`, 146 frames, `CREATE=11 VIEWPORTS=25`):**
+  - Domain 0: `ReactOS Editor` (`"Native wm2 SSD rootless Win32!"`), `Calculator` (`42.`, dragged via its `wm2` SSD vertical tab onto open gray desktop), and Notepad's `File` popup menu (`sid=1538`, cleanly destroyed on `Esc`).
+  - Domain 1: independent `ReactOS Editor` and `Calculator` (`1379.`) floating simultaneously with native `wm2` SSD tabs.
+- **Follow-ups observed in capture:**
+  - With double-buffered `CommittedBits` enabled alongside `Bits`, `notepad.exe`'s `768x576` main window (`2 × 1.77 MiB`) hit the session allocation budget before registering a slot (`RbtRootlessAllocCommit` returned `FALSE` cleanly without crashing), while its `File` popup menu still opened (`sid=1538`, bottom ~60px black before shrink/repaint).
