@@ -422,16 +422,24 @@ let kind value =
 let methodOf id name input output run =
     { Signature = { Id = id; Name = name; Input = input; Output = output }; Run = run }
 
+let private dropLocal (v: Value) =
+    match v with
+    | Capability call -> call 1 Empty |> ignore
+    | _ -> ()
+
 // 0: describe (-1 = interface name, then zero-based member ordinals).
-// 1: drop a remote reference. A local reference is owned by the GC.
-let service (name: string) (methods: Method[]) =
+// 1: drop a remote reference. A local reference is owned by the GC;
+// serviceWithDrop lets stateful services (e.g. Net/1, Vfs/1) release handles.
+let serviceWithDrop (name: string) (onDrop: unit -> unit) (methods: Method[]) =
     Capability (fun id arg ->
         if id = 0 then
             match arg with
             | Word -1L -> Text name
             | Word n when n >= 0L && n < int64 methods.Length -> Description methods.[int n].Signature
             | _ -> Error unknown
-        elif id = 1 then Empty
+        elif id = 1 then
+            onDrop ()
+            Empty
         else
             let mutable i = 0
             while i < methods.Length && methods.[i].Signature.Id <> id do i <- i + 1
@@ -443,6 +451,21 @@ let service (name: string) (methods: Method[]) =
                     let result = m.Run arg
                     if kind result = errorKind || kind result = m.Signature.Output then result
                     else Error badType)
+
+let service (name: string) (methods: Method[]) =
+    serviceWithDrop name (fun () -> ()) methods
+
+// Capability-scoped log sink ("Log/1"). Method 2 "write" accepts UTF-8 text
+// and returns Empty; callers hold no ambient console/serial authority.
+let logService (writeFn: string -> unit) : Value =
+    service "Log/1" [|
+        methodOf 2 "write" textKind emptyKind (fun arg ->
+            match arg with
+            | Text msg ->
+                writeFn msg
+                Empty
+            | _ -> Error badType)
+    |]
 
 // An overlay is itself an ordinary object. Give an allowlisting resolver
 // no parent at all, or explicitly delegate selected lookups to another one.
@@ -704,6 +727,7 @@ let serve channel bootstrap =
                 elif count <> 0 || op <> id then Error badType
                 elif target < 0 || slot = tickets.Count then Error unknown
                 elif id = 1 && target > 0 then
+                    dropLocal exports.[slot]
                     tickets.[slot] <- -1
                     exports.[slot] <- Empty
                     Empty
@@ -758,6 +782,11 @@ let serve channel bootstrap =
                 | _ -> ()
             // Moving a borrowed route onward invalidates our tickets.
             match arg with Remote r -> close r.Route | _ -> ()
+    for i = 0 to exports.Count - 1 do
+        if tickets.[i] >= 0 then
+            dropLocal exports.[i]
+            tickets.[i] <- -1
+            exports.[i] <- Empty
     close channel
 
 type Worker = private { Id: ProcIdentity; Client: Channel }
@@ -828,9 +857,10 @@ let stop worker =
 // Rich CapRpc over ChanTransport (serveChan / remoteChan)
 // ============================================================================
 
-let private freezeBytesExact (data: byte[]) : FrozenBuf =
-    let len = data.Length
-    let h = bufAllocPrivate (len * 1<bytes>)
+/// Copy a byte array into a freshly allocated immutable FrozenBuf (empty arrays supported).
+let freezeBytes (data: byte[]) : FrozenBuf =
+    let len = if isNull (box data) then 0 else data.Length
+    let h = bufAllocPrivate ((if len <= 0 then 1 else len) * 1<bytes>)
     if h = 0 then noFrozenBuf
     else
         let mutable off = 0
@@ -846,6 +876,18 @@ let private freezeBytesExact (data: byte[]) : FrozenBuf =
         let fb = bufFreeze h
         if fb = noFrozenBuf then bufRelease h
         fb
+
+/// Copy the full contents of a FrozenBuf into a managed byte[].
+let frozenToBytes (fb: FrozenBuf) : byte[] option =
+    if fb = noFrozenBuf then None
+    else
+        let len = bufFrozenLength fb
+        if len < 0 then None
+        elif len = 0 then Some [||]
+        else bufFrozenBytes fb len
+
+let private freezeBytesExact (data: byte[]) : FrozenBuf =
+    freezeBytes data
 
 let rec valueToRVal (v: Value) (exportCap: Value -> int64) : RVal =
     match v with
@@ -996,6 +1038,7 @@ let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
             let result =
                 if slot < 0 then Error unknown
                 elif methodId = 1 && target > 0L then
+                    dropLocal exports.[slot]
                     tickets.[slot] <- -1L
                     exports.[slot] <- Empty
                     Empty
@@ -1035,6 +1078,11 @@ let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
             running <- transport.SendFrame chanMsgReply replyFrame
             releaseValueBuffers result
         | Some _ -> ()
+    for i = 0 to exports.Count - 1 do
+        if tickets.[i] >= 0L then
+            dropLocal exports.[i]
+            tickets.[i] <- -1L
+            exports.[i] <- Empty
     transport.Close ()
 
 /// Return a rich CapRpc Capability proxy backed by a unified ChanTransport (RVal1 framing).

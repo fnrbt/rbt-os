@@ -169,6 +169,7 @@ os/gpu_comp.fs
 ../rbt-renderer/RectScene.fs
 user/boxes/Widget.fs
 os/cap_rpc.fs
+os/net_cap.fs
 os/box.fs
 os/app_canvas.fs
 os/app_state.fs
