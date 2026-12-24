@@ -11,7 +11,11 @@ public enum CapRpcKind
     Bytes = 3,
     Object = 4,
     Description = 5,
-    Error = 6
+    Error = 6,
+    Bool = 10,
+    Tuple = 11,
+    List = 12,
+    Record = 13
 }
 
 /// <summary>
@@ -31,6 +35,9 @@ public sealed class CapRpcValue
     public ulong HandleValue { get; }
     public CapRpcSignature? SignatureValue { get; }
     public int ErrorCode { get; }
+    public bool BoolValue { get; }
+    public IReadOnlyList<CapRpcValue>? ItemsValue { get; }
+    public IReadOnlyList<KeyValuePair<string, CapRpcValue>>? FieldsValue { get; }
 
     private CapRpcValue(
         CapRpcKind kind,
@@ -39,7 +46,10 @@ public sealed class CapRpcValue
         byte[]? bytesValue = null,
         ulong handleValue = 0,
         CapRpcSignature? signatureValue = null,
-        int errorCode = 0)
+        int errorCode = 0,
+        bool boolValue = false,
+        IReadOnlyList<CapRpcValue>? itemsValue = null,
+        IReadOnlyList<KeyValuePair<string, CapRpcValue>>? fieldsValue = null)
     {
         Kind = kind;
         WordValue = wordValue;
@@ -48,6 +58,9 @@ public sealed class CapRpcValue
         HandleValue = handleValue;
         SignatureValue = signatureValue;
         ErrorCode = errorCode;
+        BoolValue = boolValue;
+        ItemsValue = itemsValue;
+        FieldsValue = fieldsValue;
     }
 
     public static readonly CapRpcValue Empty = new(CapRpcKind.Empty);
@@ -57,6 +70,12 @@ public sealed class CapRpcValue
     public static CapRpcValue Object(ulong handle) => new(CapRpcKind.Object, handleValue: handle);
     public static CapRpcValue Description(CapRpcSignature sig) => new(CapRpcKind.Description, signatureValue: sig);
     public static CapRpcValue Error(int code) => new(CapRpcKind.Error, errorCode: code);
+    public static CapRpcValue Bool(bool value) => new(CapRpcKind.Bool, boolValue: value);
+    public static CapRpcValue Tuple(params CapRpcValue[] items) => new(CapRpcKind.Tuple, itemsValue: items);
+    public static CapRpcValue Tuple(IReadOnlyList<CapRpcValue> items) => new(CapRpcKind.Tuple, itemsValue: items);
+    public static CapRpcValue List(params CapRpcValue[] items) => new(CapRpcKind.List, itemsValue: items);
+    public static CapRpcValue List(IReadOnlyList<CapRpcValue> items) => new(CapRpcKind.List, itemsValue: items);
+    public static CapRpcValue Record(IReadOnlyList<KeyValuePair<string, CapRpcValue>> fields) => new(CapRpcKind.Record, fieldsValue: fields);
 
     public object? ToClrObject() => Kind switch
     {
@@ -67,21 +86,48 @@ public sealed class CapRpcValue
         CapRpcKind.Object => HandleValue,
         CapRpcKind.Description => SignatureValue,
         CapRpcKind.Error => throw new InvalidOperationException($"CapRpc returned error code {ErrorCode}."),
+        CapRpcKind.Bool => BoolValue,
+        CapRpcKind.Tuple => (ItemsValue ?? Array.Empty<CapRpcValue>()).Select(v => v.ToClrObject()).ToArray(),
+        CapRpcKind.List => (ItemsValue ?? Array.Empty<CapRpcValue>()).Select(v => v.ToClrObject()).ToArray(),
+        CapRpcKind.Record => BuildRecordDictionary(FieldsValue ?? Array.Empty<KeyValuePair<string, CapRpcValue>>()),
         _ => null
     };
+
+    private static Dictionary<string, object?> BuildRecordDictionary(IReadOnlyList<KeyValuePair<string, CapRpcValue>> fields)
+    {
+        var dict = new Dictionary<string, object?>(fields.Count, StringComparer.Ordinal);
+        foreach (var kv in fields)
+            dict[kv.Key] = kv.Value.ToClrObject();
+        return dict;
+    }
 
     public static CapRpcValue FromClrObject(object? value) => value switch
     {
         null => Empty,
         CapRpcValue v => v,
-        bool b => Word(b ? 1L : 0L),
+        bool b => Bool(b),
         byte b => Word(b),
         int i => Word(i),
         long l => Word(l),
         string s => Text(s),
         byte[] bytes => Bytes(bytes),
+        System.Runtime.CompilerServices.ITuple t => Tuple(Enumerable.Range(0, t.Length).Select(i => FromClrObject(t[i])).ToArray()),
+        IDictionary<string, object?> dict => Record(dict.Select(kv => new KeyValuePair<string, CapRpcValue>(kv.Key, FromClrObject(kv.Value))).ToArray()),
+        System.Collections.IDictionary dict => Record(FromNonGenericDict(dict)),
+        IEnumerable<object?> seq => List(seq.Select(FromClrObject).ToArray()),
         _ => Text(value.ToString() ?? string.Empty)
     };
+
+    private static KeyValuePair<string, CapRpcValue>[] FromNonGenericDict(System.Collections.IDictionary dict)
+    {
+        var list = new List<KeyValuePair<string, CapRpcValue>>(dict.Count);
+        foreach (System.Collections.DictionaryEntry entry in dict)
+        {
+            var key = entry.Key?.ToString() ?? string.Empty;
+            list.Add(new KeyValuePair<string, CapRpcValue>(key, FromClrObject(entry.Value)));
+        }
+        return list.ToArray();
+    }
 }
 
 /// <summary>

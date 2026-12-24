@@ -12,8 +12,9 @@ namespace RbtOs.PowerShell;
 public sealed class NativeMemPipeCapRpcClient : ICapRpcClient
 {
     private const string ShimLib = "rbt_avalonia_shim";
-    private const int MaxBodyBytes = 3900;
-    private const int MaxDescribeMembers = 64;
+    private const int InitialOutBufferBytes = 65536;
+    private const int MaxBodyBytes = RVal1Codec.MaxBytes;
+    private const int MaxDescribeMembers = 65536;
 
     [DllImport(ShimLib, EntryPoint = "rbt_caprpc_call", ExactSpelling = true)]
     private static extern unsafe int NativeCapRpcCall(
@@ -28,6 +29,12 @@ public sealed class NativeMemPipeCapRpcClient : ICapRpcClient
         byte* outBuf,
         uint outCap,
         out uint outLen);
+
+    [DllImport(ShimLib, EntryPoint = "rbt_caprpc_read_resp", ExactSpelling = true)]
+    private static extern unsafe int NativeCapRpcReadResp(
+        uint offset,
+        byte* outBuf,
+        uint outCap);
 
     /// <summary>
     /// Returns <see langword="true"/> when running inside rbt-os CoreCLR with a live
@@ -186,6 +193,14 @@ public sealed class NativeMemPipeCapRpcClient : ICapRpcClient
             case CapRpcKind.Bytes:
                 argBytes = argument.BytesValue ?? Array.Empty<byte>();
                 break;
+            case CapRpcKind.Bool:
+                argWord = argument.BoolValue ? 1L : 0L;
+                break;
+            case CapRpcKind.Tuple:
+            case CapRpcKind.List:
+            case CapRpcKind.Record:
+                argBytes = RVal1Codec.Encode(argument);
+                break;
             default:
                 throw new InvalidOperationException($"Unsupported CapRpc argument kind: {argument.Kind}");
         }
@@ -193,7 +208,7 @@ public sealed class NativeMemPipeCapRpcClient : ICapRpcClient
         if (argBytes.Length > MaxBodyBytes)
             throw new InvalidOperationException($"CapRpc argument exceeds {MaxBodyBytes} bytes.");
 
-        var outBuf = new byte[MaxBodyBytes];
+        var outBuf = new byte[InitialOutBufferBytes];
         uint resKind;
         long resWord;
         uint outLen;
@@ -219,20 +234,48 @@ public sealed class NativeMemPipeCapRpcClient : ICapRpcClient
         if (rc != 0)
             throw new InvalidOperationException($"rbt_caprpc_call failed (rc={rc}, handle={handle}, method={methodId}).");
 
-        var len = (int)Math.Min(outLen, (uint)outBuf.Length);
+        var fullLen = (int)Math.Min(outLen, (uint)MaxBodyBytes);
+        byte[] payload;
+        if (fullLen <= outBuf.Length)
+        {
+            payload = outBuf;
+        }
+        else
+        {
+            payload = new byte[fullLen];
+            Array.Copy(outBuf, 0, payload, 0, outBuf.Length);
+            var offset = outBuf.Length;
+            while (offset < fullLen)
+            {
+                var want = fullLen - offset;
+                int got;
+                fixed (byte* pDst = &payload[offset])
+                {
+                    got = NativeCapRpcReadResp((uint)offset, pDst, (uint)want);
+                }
+                if (got <= 0)
+                    break;
+                offset += got;
+            }
+            fullLen = offset;
+        }
+
         return (CapRpcKind)resKind switch
         {
             CapRpcKind.Empty => CapRpcValue.Empty,
             CapRpcKind.Word => CapRpcValue.Word(resWord),
-            CapRpcKind.Text => CapRpcValue.Text(Encoding.UTF8.GetString(outBuf, 0, len)),
-            CapRpcKind.Bytes => CapRpcValue.Bytes(outBuf.AsSpan(0, len).ToArray()),
+            CapRpcKind.Text => CapRpcValue.Text(Encoding.UTF8.GetString(payload, 0, fullLen)),
+            CapRpcKind.Bytes => CapRpcValue.Bytes(payload.AsSpan(0, fullLen).ToArray()),
             CapRpcKind.Object => CapRpcValue.Object((ulong)resWord),
             CapRpcKind.Description => CapRpcValue.Description(new CapRpcSignature(
                 (int)(resWord & 0xFFFFL),
-                Encoding.UTF8.GetString(outBuf, 0, len),
+                Encoding.UTF8.GetString(payload, 0, fullLen),
                 (CapRpcKind)((resWord >> 16) & 0xFFL),
                 (CapRpcKind)((resWord >> 24) & 0xFFL))),
             CapRpcKind.Error => CapRpcValue.Error((int)resWord),
+            CapRpcKind.Bool => CapRpcValue.Bool(resWord != 0),
+            CapRpcKind.Tuple or CapRpcKind.List or CapRpcKind.Record =>
+                RVal1Codec.Decode(payload.AsSpan(0, fullLen)),
             _ => CapRpcValue.Error(3)
         };
     }

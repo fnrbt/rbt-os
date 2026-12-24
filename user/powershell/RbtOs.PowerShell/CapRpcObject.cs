@@ -46,7 +46,7 @@ public sealed class CapRpcObject : IDynamicMetaObjectProvider
             var svcSig = ResolveMember("service");
             if (svcSig.HasValue)
             {
-                for (var i = 0; i < 64; i++)
+                for (var i = 0; i < 65536; i++)
                 {
                     var reply = _client.Invoke(_handle, svcSig.Value.Id, CapRpcValue.Word(i));
                     if (reply.Kind == CapRpcKind.Text && !string.IsNullOrEmpty(reply.TextValue))
