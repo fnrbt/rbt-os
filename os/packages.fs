@@ -1900,7 +1900,7 @@ let openAsset (view: PackageView) (path: string) : PackageResult<byte[]> =
                 if found < 0 then Err NotFound
                 else Ok decoded.Assets.[found].Data
 
-#if RBT || BLOB_HOST
+#if RBT || BLOB_HOST || CAPRPC_HOST
 let private mapPkgErrToBlob (e: PackageError) : Blob.BlobError =
     match e with
     | Revoked -> Blob.Revoked
@@ -1940,6 +1940,243 @@ let openAssetBlob (view: PackageView) (path: string) : PackageResult<Blob.Blob> 
                 match Blob.createWithHooks assetSize ct statFn None readAt with
                 | Blob.Ok b -> Ok b
                 | Blob.Err _ -> Err CorruptStore
+#endif
+
+#if RBT || CAPRPC_HOST
+let private mapPkgErrToCapRpc (e: PackageError) : int =
+    match e with
+    | Revoked | Denied | UntrustedForNative -> CapRpc.denied
+    | NotFound -> CapRpc.unknown
+    | InvalidName | InvalidAsset -> CapRpc.badType
+    | QuotaExceeded -> CapRpc.exhausted
+    | CorruptStore | Lease _ -> CapRpc.closed
+    | AlreadyExists -> CapRpc.denied
+
+#if CAPRPC_HOST && !RBT
+let private pkgInt64ToDec (v: int64) : string =
+    if v = 0L then "0"
+    else
+        let mutable n = if v < 0L then -v else v
+        let buf = Array.zeroCreate<byte> 24
+        let mutable i = 24
+        while n > 0L && i > 0 do
+            i <- i - 1
+            buf.[i] <- byte (48L + (n % 10L))
+            n <- n / 10L
+        if v < 0L && i > 0 then
+            i <- i - 1
+            buf.[i] <- 45uy
+        let mutable s = ""
+        let mutable j = i
+        while j < 24 do
+            s <- s + string (char (int buf.[j]))
+            j <- j + 1
+        s
+
+let private pkgParseOffsetLen (s: string) : (int64 * int64) option =
+    if isNull s || s.Length = 0 then None
+    else
+        let mutable colon = -1
+        let mutable i = 0
+        while i < s.Length && colon < 0 do
+            if s.[i] = ':' then colon <- i
+            i <- i + 1
+        if colon <= 0 || colon >= s.Length - 1 then None
+        else
+            let parsePart startIdx endIdx =
+                let mutable v = 0L
+                let mutable ok = endIdx > startIdx
+                let mutable k = startIdx
+                while ok && k < endIdx do
+                    let c = int s.[k]
+                    if c < 48 || c > 57 then ok <- false
+                    else
+                        let d = int64 (c - 48)
+                        if v > (0x7FFFFFFFFFFFFFFFL - d) / 10L then ok <- false
+                        else v <- v * 10L + d
+                    k <- k + 1
+                if ok then Some v else None
+            match parsePart 0 colon, parsePart (colon + 1) s.Length with
+            | Some off, Some len -> Some (off, len)
+            | _ -> None
+
+let private mapPkgBlobErrToCapRpc (e: Blob.BlobError) : int =
+    match e with
+    | Blob.Revoked | Blob.Denied -> CapRpc.denied
+    | Blob.InvalidArg | Blob.OutOfRange -> CapRpc.badType
+    | Blob.NotFound -> CapRpc.unknown
+    | Blob.BackendError | Blob.Corrupt -> CapRpc.closed
+
+let rec private pkgBlobToCapRpc (blob: Blob.Blob) : CapRpc.Value =
+    CapRpc.service "Blob/1" [|
+        CapRpc.methodOf 2 "size" CapRpc.emptyKind CapRpc.wordKind (fun _ ->
+            match Blob.size blob with
+            | Blob.Ok sz -> CapRpc.Word sz
+            | Blob.Err e -> CapRpc.Error (mapPkgBlobErrToCapRpc e))
+        CapRpc.methodOf 3 "stat" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+            match Blob.stat blob with
+            | Blob.Ok s ->
+                let ro = if s.ReadOnly then "1" else "0"
+                CapRpc.Text (pkgInt64ToDec s.Size + "|" + s.DigestHex + "|" + s.ContentType + "|" + ro)
+            | Blob.Err e -> CapRpc.Error (mapPkgBlobErrToCapRpc e))
+        CapRpc.methodOf 4 "digest" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+            match Blob.digest blob with
+            | Blob.Ok d -> CapRpc.Text (d.Algorithm + ":" + d.Hex)
+            | Blob.Err e -> CapRpc.Error (mapPkgBlobErrToCapRpc e))
+        CapRpc.methodOf 5 "read" CapRpc.textKind CapRpc.bytesKind (fun arg ->
+            match arg with
+            | CapRpc.Text spec ->
+                match pkgParseOffsetLen spec with
+                | None -> CapRpc.Error CapRpc.badType
+                | Some (off, len64) ->
+                    if len64 < 0L || len64 > int64 Blob.MaxRpcReadBytes then
+                        CapRpc.Error CapRpc.badType
+                    else
+                        match Blob.read blob off (int len64) with
+                        | Blob.Ok bytes ->
+                            let fb = CapRpc.freezeBytes bytes
+                            if fb = noFrozenBuf then CapRpc.Error CapRpc.exhausted
+                            else CapRpc.Bytes fb
+                        | Blob.Err e -> CapRpc.Error (mapPkgBlobErrToCapRpc e)
+            | _ -> CapRpc.Error CapRpc.badType)
+        CapRpc.methodOf 6 "slice" CapRpc.textKind CapRpc.objectKind (fun arg ->
+            match arg with
+            | CapRpc.Text spec ->
+                match pkgParseOffsetLen spec with
+                | None -> CapRpc.Error CapRpc.badType
+                | Some (off, len64) ->
+                    match Blob.slice blob off len64 with
+                    | Blob.Ok sub -> pkgBlobToCapRpc sub
+                    | Blob.Err e -> CapRpc.Error (mapPkgBlobErrToCapRpc e)
+            | _ -> CapRpc.Error CapRpc.badType)
+    |]
+#else
+let private pkgBlobToCapRpc (blob: Blob.Blob) : CapRpc.Value =
+    Blob.capRpcService blob
+#endif
+
+/// Expose a read-only Packages ClosureGrant as a "Packages/1" CapRpc service.
+/// Methods:
+///   2 "list"       (Text pkgName -> List[Record]):
+///       "" lists packages in the closure ({ name; version; digest; size=0; is_package=true });
+///       pkgName lists assets in that package ({ path; size; is_package=false }).
+///   3 "stat"       (Tuple[Text pkgName; Text assetPath] -> Record{ package; version; digest; path; size })
+///   4 "open_asset" (Tuple[Text pkgName; Text assetPath] -> Object "Blob/1")
+///   5 "read_asset" (Tuple[Text pkgName; Text assetPath; Word offset; Word len] -> Bytes)
+/// NOTE: Strictly read-only data capability; confers ZERO TrustedRbo / ring-0
+/// native execution authority. Native loading must continue using
+/// requireTrustedRbo / requireTrustedRboHandle.
+let capRpcService (grant: ClosureGrant) : CapRpc.Value =
+    CapRpc.service "Packages/1" [|
+        CapRpc.methodOf 2 "list" CapRpc.textKind CapRpc.listKind (fun arg ->
+            if not (isGrantLive grant) then CapRpc.Error CapRpc.denied
+            else
+                match arg with
+                | CapRpc.Text pkgName ->
+                    if pkgName = "" then
+                        let out = Array.zeroCreate<CapRpc.Value> grant.AllowedRefs.Length
+                        let mutable i = 0
+                        while i < grant.AllowedRefs.Length do
+                            let r = grant.AllowedRefs.[i]
+                            out.[i] <- CapRpc.Record [|
+                                ("name", CapRpc.Text r.Name)
+                                ("version", CapRpc.Text r.Version)
+                                ("digest", CapRpc.Text r.DigestHex)
+                                ("size", CapRpc.Word 0L)
+                                ("is_package", CapRpc.Bool true)
+                            |]
+                            i <- i + 1
+                        CapRpc.List out
+                    else
+                        match resolve grant pkgName with
+                        | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                        | Ok view ->
+                            match listAssets view with
+                            | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                            | Ok assets ->
+                                let out = Array.zeroCreate<CapRpc.Value> assets.Length
+                                let mutable i = 0
+                                while i < assets.Length do
+                                    let a = assets.[i]
+                                    out.[i] <- CapRpc.Record [|
+                                        ("path", CapRpc.Text a.Path)
+                                        ("size", CapRpc.Word (int64 a.Size))
+                                        ("is_package", CapRpc.Bool false)
+                                    |]
+                                    i <- i + 1
+                                CapRpc.List out
+                | _ -> CapRpc.Error CapRpc.badType)
+
+        CapRpc.methodOf 3 "stat" CapRpc.tupleKind CapRpc.recordKind (fun arg ->
+            if not (isGrantLive grant) then CapRpc.Error CapRpc.denied
+            else
+                match arg with
+                | CapRpc.Tuple items when items.Length = 2 ->
+                    match items.[0], items.[1] with
+                    | CapRpc.Text pkgName, CapRpc.Text assetPath ->
+                        match resolve grant pkgName with
+                        | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                        | Ok view ->
+                            match validateAssetPath assetPath with
+                            | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                            | Ok _ ->
+                                match locateAssetInVolume view assetPath with
+                                | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                                | Ok (struct (_, assetSize)) ->
+                                    CapRpc.Record [|
+                                        ("package", CapRpc.Text view.Ref.Name)
+                                        ("version", CapRpc.Text view.Ref.Version)
+                                        ("digest", CapRpc.Text view.Ref.DigestHex)
+                                        ("path", CapRpc.Text assetPath)
+                                        ("size", CapRpc.Word assetSize)
+                                    |]
+                    | _ -> CapRpc.Error CapRpc.badType
+                | _ -> CapRpc.Error CapRpc.badType)
+
+        CapRpc.methodOf 4 "open_asset" CapRpc.tupleKind CapRpc.objectKind (fun arg ->
+            if not (isGrantLive grant) then CapRpc.Error CapRpc.denied
+            else
+                match arg with
+                | CapRpc.Tuple items when items.Length = 2 ->
+                    match items.[0], items.[1] with
+                    | CapRpc.Text pkgName, CapRpc.Text assetPath ->
+                        match resolve grant pkgName with
+                        | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                        | Ok view ->
+                            match openAssetBlob view assetPath with
+                            | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                            | Ok blob -> pkgBlobToCapRpc blob
+                    | _ -> CapRpc.Error CapRpc.badType
+                | _ -> CapRpc.Error CapRpc.badType)
+
+        CapRpc.methodOf 5 "read_asset" CapRpc.tupleKind CapRpc.bytesKind (fun arg ->
+            if not (isGrantLive grant) then CapRpc.Error CapRpc.denied
+            else
+                match arg with
+                | CapRpc.Tuple items when items.Length = 4 ->
+                    match items.[0], items.[1], items.[2], items.[3] with
+                    | CapRpc.Text pkgName, CapRpc.Text assetPath, CapRpc.Word offset, CapRpc.Word len64 ->
+                        if offset < 0L || len64 < 0L || len64 > int64 Blob.MaxRpcReadBytes then
+                            CapRpc.Error CapRpc.badType
+                        else
+                            match resolve grant pkgName with
+                            | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                            | Ok view ->
+                                match openAssetBlob view assetPath with
+                                | Err e -> CapRpc.Error (mapPkgErrToCapRpc e)
+                                | Ok blob ->
+                                    match Blob.read blob offset (int len64) with
+                                    | Blob.Err Blob.Revoked | Blob.Err Blob.Denied -> CapRpc.Error CapRpc.denied
+                                    | Blob.Err Blob.InvalidArg | Blob.Err Blob.OutOfRange -> CapRpc.Error CapRpc.badType
+                                    | Blob.Err Blob.NotFound -> CapRpc.Error CapRpc.unknown
+                                    | Blob.Err Blob.BackendError | Blob.Err Blob.Corrupt -> CapRpc.Error CapRpc.closed
+                                    | Blob.Ok bytes ->
+                                        let fb = CapRpc.freezeBytes bytes
+                                        if fb = noFrozenBuf then CapRpc.Error CapRpc.exhausted
+                                        else CapRpc.Bytes fb
+                    | _ -> CapRpc.Error CapRpc.badType
+                | _ -> CapRpc.Error CapRpc.badType)
+    |]
 #endif
 
 /// Strict native ring-0 provenance gate: returns asset bytes ONLY when the
