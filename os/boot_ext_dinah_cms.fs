@@ -131,8 +131,8 @@ let startDesktopHome
 
 let bootForeignApp (_gate: Ring3Gate) (_withSurface: bool) (_client: GpuPort) : unit = ()
 let startPager (_gate: Ring3Gate) (_media: FrozenBuf) (_size: int<bytes>) (_profile: int) (_left: GpuPort) (_right: GpuPort) (_diskBoot: ((int * int * int) * RecvEndpoint) option) : unit = ()
-let startNt (_gate: Ring3Gate) (_media: FrozenBuf) (_size: int<bytes>) : unit = ()
-let startWin (_gate: Ring3Gate) (_left: GpuPort) (_right: GpuPort) : unit = ()
+let startNt (_gate: Ring3Gate) (_media: FrozenBuf) (_size: int<bytes>) (_client: FrozenBuf) (_clientSize: int<bytes>) : unit = ()
+let startWin (_gate: Ring3Gate) (_left: GpuPort) (_right: GpuPort) (_client: FrozenBuf) (_clientSize: int<bytes>) : unit = ()
 let startWinApp (_gate: Ring3Gate) (_port: GpuPort) (_media: FrozenBuf) (_size: int<bytes>) (_epoch: int64<ms>) (_identity: int) : unit = ()
 
 let startHomeOrRootEnv

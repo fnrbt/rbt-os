@@ -3726,11 +3726,19 @@ let private checkHostSections scratch =
     if secondRoot <> kptrNull then umFreeUserTable secondRoot 4
     pass
 
-let private ntComposer (gate, media, size) =
+let private ntComposer (gate, media, size, client, clientSize) =
     let scratch = umNewTable ()
     let sections = checkHostSections scratch
     if sections then putS "[NT] host section aliases and rundown PASS\n"
-    let image = prepareImage (NtImage.client ())
+    let loaded =
+        if clientSize = 0<bytes> then
+            putS "[NT] opt/fsc/nt-client missing\n"
+            None
+        elif not (bufFrozenTake client) then None
+        else
+            let res = ntLoadPages false false client clientSize scratch
+            bufFrozenRelease client
+            res
     let section = umNewTable ()
     let modules =
         if size = 0<bytes> then true
@@ -3741,29 +3749,44 @@ let private ntComposer (gate, media, size) =
             ok
     let records = ntRecordProbe scratch
     if records then putS "[NT] record bounds and waiting peer disconnect PASS\n"
-    let denied = ntRunCase gate image scratch 2
-    let fault = ntRunCase gate image scratch 3
-    let isolated = ntRunCase gate image scratch 5
-    if denied && fault && isolated then putS "[NT] denial fault isolated-wait PASS\n"
-    let memory = ntRunCase gate image scratch 6 && ntRunCase gate image scratch 7 && ntRunCase gate image scratch 8
-    if memory then putS "[NT] private pages protect release PASS\n"
-    let dispatch = ntRunCase gate image scratch 9
-    if dispatch then putS "[NT] native handles dispatcher RTL PASS\n"
-    let roots = ntIsolatedRoots gate image scratch
-    if roots then putS "[NT] isolated roots grants and rundown PASS\n"
-    let pair = ntHandoff gate image scratch section
-    if pair then putS "[NT] shared RX private data native Go section Done PASS\n"
-    releaseImage image
+    let mutable denied = false
+    let mutable fault = false
+    let mutable isolated = false
+    let mutable memory = false
+    let mutable dispatch = false
+    let mutable roots = false
+    let mutable pair = false
+    match loaded with
+    | Some (struct (image, _)) ->
+        denied <- ntRunCase gate image scratch 2
+        fault <- ntRunCase gate image scratch 3
+        isolated <- ntRunCase gate image scratch 5
+        if denied && fault && isolated then putS "[NT] denial fault isolated-wait PASS\n"
+        memory <- ntRunCase gate image scratch 6 && ntRunCase gate image scratch 7 && ntRunCase gate image scratch 8
+        if memory then putS "[NT] private pages protect release PASS\n"
+        dispatch <- ntRunCase gate image scratch 9
+        if dispatch then putS "[NT] native handles dispatcher RTL PASS\n"
+        roots <- ntIsolatedRoots gate image scratch
+        if roots then putS "[NT] isolated roots grants and rundown PASS\n"
+        pair <- ntHandoff gate image scratch section
+        if pair then putS "[NT] shared RX private data native Go section Done PASS\n"
+        releaseImage image
+    | None -> ()
     pageFreeK section
     pageFreeK scratch
-    if sections && modules && records && denied && fault && isolated && memory && dispatch && roots && pair then putS "[NT] executive PASS\n"
+    if Option.isSome loaded && sections && modules && records && denied && fault && isolated && memory && dispatch && roots && pair then putS "[NT] executive PASS\n"
     else putS "[NT] executive FAIL\n"
 
-let umNtStart gate media size =
+let umNtStart gate media size client clientSize =
     let wire child =
-        if bufFrozenShare media child then Some (gate, media, size) else None
+        if bufFrozenShare media child && bufFrozenShare client child then Some (gate, media, size, client, clientSize)
+        else
+            if media <> noFrozenBuf then bufFrozenReclaim media child
+            if client <> noFrozenBuf then bufFrozenReclaim client child
+            None
     let id = spawnWithEndpointWiring "nt-owner" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire ntComposer
     bufFrozenRelease media
+    bufFrozenRelease client
     if int64 id = 0L then kernelPanic "NT composer spawn failed"
 
 // Each owner receives only its own executable bundle and compositor port.
@@ -3815,30 +3838,55 @@ let umWinAppStart gate graphics media size epoch identity =
 
 // The application and USER32 share immutable pages across both instances.
 // No compositor ID, host address or transferable right enters either image.
-let private winComposer (gate, left, right) =
-    let image = prepareImage (WinImage.client ())
-    let mutable ok = false
-    match instantiate image, instantiate image with
-    | Some a, Some b ->
-        if checkPair image a b && WinSurface.checkOffscreen () then
-            putS "[WIN] offscreen and private mappings PASS\n"
-            let first = launchBound gate image a 0 false None None left None false
-            let second = launchBound gate image b 1 false None None right None false
-            let firstOk = joinInstance first 0
-            let secondOk = joinInstance second 0
-            ok <- firstOk && secondOk
+let private winComposer (gate, left, right, client, clientSize) =
+    let scratch = umNewTable ()
+    let loaded =
+        if clientSize = 0<bytes> then
+            putS "[WIN] opt/fsc/win-client missing\n"
+            None
+        elif not (bufFrozenTake client) then None
         else
-            umFreeUserTable a.Root 4
-            umFreeUserTable b.Root 4
-    | Some only, None | None, Some only -> umFreeUserTable only.Root 4
-    | _ -> ()
-    releaseImage image
+            let res = ntLoadPages false false client clientSize scratch
+            bufFrozenRelease client
+            res
+    pageFreeK scratch
+    let mutable ok = false
+    match loaded with
+    | Some (struct (image, _)) ->
+        match instantiate image, instantiate image with
+        | Some a, Some b ->
+            if checkPair image a b && WinSurface.checkOffscreen () then
+                putS "[WIN] offscreen and private mappings PASS\n"
+                let first = launchBound gate image a 0 false None None left None false
+                let second = launchBound gate image b 1 false None None right None false
+                let firstOk = joinInstance first 0
+                let secondOk = joinInstance second 0
+                ok <- firstOk && secondOk
+            else
+                umFreeUserTable a.Root 4
+                umFreeUserTable b.Root 4
+                gpuClosePort left
+                gpuClosePort right
+        | Some only, None | None, Some only ->
+            umFreeUserTable only.Root 4
+            gpuClosePort left
+            gpuClosePort right
+        | _ ->
+            gpuClosePort left
+            gpuClosePort right
+        releaseImage image
+    | None ->
+        gpuClosePort left
+        gpuClosePort right
     if ok then putS "[WIN] executive PASS\n" else putS "[WIN] executive FAIL\n"
 
-let umWinStart gate left right =
+let umWinStart gate left right client clientSize =
     let wire child =
-        let a = gpuMovePort left child
-        let b = gpuMovePort right child
-        if gpuPortAvailable a && gpuPortAvailable b then Some (gate, a, b) else None
+        if not (bufFrozenShare client child) then None
+        else
+            let a = gpuMovePort left child
+            let b = gpuMovePort right child
+            if gpuPortAvailable a && gpuPortAvailable b then Some (gate, a, b, client, clientSize) else None
     let owner = spawnWithEndpointWiring "win-owner" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire winComposer
+    bufFrozenRelease client
     if int64 owner = 0L then kernelPanic "Win32 composer spawn failed"

@@ -146,11 +146,11 @@ let bootForeignApp (gate: Ring3Gate) (withSurface: bool) (client: GpuPort) : uni
 let startPager (gate: Ring3Gate) (media: FrozenBuf) (size: int<bytes>) (profile: int) (left: GpuPort) (right: GpuPort) (diskBoot: ((int * int * int) * RecvEndpoint) option) : unit =
     umPagerStart gate media size profile left right diskBoot
 
-let startNt (gate: Ring3Gate) (media: FrozenBuf) (size: int<bytes>) : unit =
-    umNtStart gate media size
+let startNt (gate: Ring3Gate) (media: FrozenBuf) (size: int<bytes>) (client: FrozenBuf) (clientSize: int<bytes>) : unit =
+    umNtStart gate media size client clientSize
 
-let startWin (gate: Ring3Gate) (left: GpuPort) (right: GpuPort) : unit =
-    umWinStart gate left right
+let startWin (gate: Ring3Gate) (left: GpuPort) (right: GpuPort) (client: FrozenBuf) (clientSize: int<bytes>) : unit =
+    umWinStart gate left right client clientSize
 
 let startWinApp (gate: Ring3Gate) (port: GpuPort) (media: FrozenBuf) (size: int<bytes>) (epoch: int64<ms>) (identity: int) : unit =
     umWinAppStart gate port media size epoch identity

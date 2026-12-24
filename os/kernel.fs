@@ -1256,12 +1256,14 @@ if pagerProbe && not ntDisksRequested then startPager None
 if ntProbe then
     // RCS1 bundles three separately validated RBP images in one grant.
     let struct (media, size) = fwBootPages "opt/fsc/nt-pages" 8192<pages>
-    BootExt.startNt userBoot.Gate media size
+    let struct (client, clientSize) = fwBootPages "opt/fsc/nt-client" 4096<pages>
+    BootExt.startNt userBoot.Gate media size client clientSize
 if winProbe then
     let struct (left, leftSize) = fwBootPages "opt/fsc/win-left" 4094<pages>
     let struct (right, rightSize) = fwBootPages "opt/fsc/win-right" 4094<pages>
     if leftSize = 0<bytes> && rightSize = 0<bytes> then
-        BootExt.startWin userBoot.Gate graphics.Guest0 graphics.Guest1
+        let struct (client, clientSize) = fwBootPages "opt/fsc/win-client" 4096<pages>
+        BootExt.startWin userBoot.Gate graphics.Guest0 graphics.Guest1 client clientSize
     else
         // Epoch is an explicit launch input, never a clock-device handle.
         let key = fwcfgFind "opt/fsc/win-epoch"
