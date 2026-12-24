@@ -1444,8 +1444,16 @@ int64_t rbt_pal_vfs_list(
     pal_lock();
     uint32_t pos = pal_rpc_begin(vfs_cap, 9U /* list */, &req_id, &ok);
     pal_rv_text(&pos, rel_path != NULL ? rel_path : "", (uint32_t)path_len, &ok);
-    if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
-        !pal_rd_u8(g_pal_rx_buf, rx_len, &rpos, &tag) || tag != RBT_RV_LIST ||
+    if (!ok) {
+        rbt_set_errno(RBT_EINVAL);
+        pal_unlock();
+        return -1;
+    }
+    if (pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0) {
+        pal_unlock();
+        return -1;
+    }
+    if (!pal_rd_u8(g_pal_rx_buf, rx_len, &rpos, &tag) || tag != RBT_RV_LIST ||
         !pal_rd_u32(g_pal_rx_buf, rx_len, &rpos, &count)) {
         rbt_set_errno(RBT_EINVAL);
         pal_unlock();

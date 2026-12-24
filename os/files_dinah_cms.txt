@@ -1,5 +1,222 @@
-# Optional manifest extension for the native rbt-os Dinah HTTP server & CMS.
-# Do NOT edit os/files.txt directly in this branch; append/include this file
-# after user/dinah/DinahShell.fs when enabling the CMS service host.
-# Requires: os/net_cap.fs, user/dinah/DinahShell.fs (and os/vfs_scope.fs).
+# Standalone manifest for the pure-OS kernel + Dinah HTTP/CMS host.
+# Built with: tools/build/b path efi --files-from os/files_dinah_cms.txt
+# OS kernel source list, in compile order: the single source of truth.
+# Read by scripts/os_files.sh (bash consumers) and tools/build/b (efi_files).
+# One path per line, relative to the repo root; '#' starts a comment.
+os/rc_attrs.fs
+# OS layer v1 (track RC; docs/handoff/RBT/OS_TRACKS.txt): units, Raw (not AutoOpen; layer files only), typed addresses
+os/units.fs
+os/raw.fs
+# Typed addresses and handles (track RC, R0-addr): first, used by every file
+os/addr.fs
+os/time.fs
+os/hw.fs
+# Bulk memory, byte order, checksums (OS layer v1 mem.fs; track RB5): after addr.fs
+os/mem.fs
+# Native-entry contract (RB3, layer v1): machine-code stubs, IDT gates, wake ISRs, AP entry.
+os/stubs.fs
+# Runtime layer, strings: base.fs putS reads text through rt_str.fs.
+os/rt_str.fs
+os/base.fs
+os/cpuinfo.fs
+# Runtime layer, boot facts (RB7/RB8, layer v1): memory map + boot info, before pci/page
+os/rt_boot.fs
+os/pci.fs
+os/ioapic.fs
+os/page.fs
+# OS layer v1 (track RC): BARs, MSI-X, DMA memory (needs the page tables)
+os/dev.fs
+# Runtime layer (layer v1): the only runtime-aware file
+os/rt.fs
+os/pci_enum.fs
+os/virtio.fs
+os/scsi.fs
+os/ipc.fs
+os/rbo.fs
+os/rt_heap.fs
+os/proc.fs
+# Typed twins of the core address APIs (track RC): after page/ipc/proc
+os/addr_k.fs
+os/pci_slots.fs
+# Firmware protocol and client, used by drivers before the storage service.
+os/fwclient.fs
+# GPU BO + fence layer (track J3): device-agnostic, before every GPU driver
+os/gpu_bo.fs
+os/crypto.fs
+os/acpi_client.fs
+os/acpi_plat_os.fs
+os/acpi_obj.fs
+os/acpi_field.fs
+os/acpi_aml.fs
+os/acpi_res.fs
+os/acpi_init.fs
+os/acpi_dump.fs
+os/battery.fs
+os/acpi_thermal.fs
+os/backlight.fs
+os/acpi_power.fs
+os/ucsi.fs
+os/acpi_svc.fs
+os/input.fs
+# NIC <-> stack interface, ring messages only (track N2)
+os/netdev.fs
+os/usb_cdc_ncm.fs
+os/usb_r8152.fs
+os/gpu_out.fs
+os/intel_scanout.fs
+os/gpu_drv.fs
+models/gpu/regs/intel_regs.fs
+os/font.fs
+../rbt-renderer/PixelRaster.fs
+../rbt-renderer/Virgl.fs
+os/gpu_render_seam.fs
+os/gpu_virtio.fs
+os/intel_vbt.fs
+os/gpu_intel.fs
+os/intel_info.fs
+os/intel_platforms.fs
+os/intel_disp.fs
+os/intel_snps.fs
+os/intel_dpaux.fs
+os/intel_tc.fs
+os/intel_edid.fs
+os/intel_pll.fs
+os/intel_dp.fs
+os/pcm.fs
+os/intel_audio.fs
+os/intel_modeset.fs
+os/intel_hpd.fs
+# Intel GT: GT owner proc, client lib, compute, self-test (track J3)
+os/gt_intel.fs
+os/gt_fw.fs
+os/gt_guc.fs
+os/gt_proc.fs
+os/gt_client.fs
+os/gt_compute.fs
+os/gpu_amd.fs
+os/comp_proto.fs
+os/net.fs
+os/udp.fs
+os/ipv6.fs
+os/tcp.fs
+os/netsvc.fs
+# RTL8125B 2.5GbE driver + generic netdev test client (track N2)
+models/nic/regs/rtl8125_regs.fs
+os/rtl8125.fs
+os/e1000.fs
+os/vnet.fs
+os/gpu_disp.fs
+os/gfx.fs
+os/gpu_capture.fs
+os/managed_link.fs
+../rbt-compiler/stdlib/Collections.fs
+../rbt-compiler/stdlib/Math.fs
+../rbt-compiler/stdlib/Trig.fs
+../rbt-compiler/stdlib/Text.fs
+../rbt-compiler/stdlib/Calendar.fs
+os/gpu_comp_minimal.fs
+os/cap_rpc.fs
+os/net_cap.fs
+os/gpu_main_minimal.fs
+models/nic/regs/igc_regs.fs
+os/igc.fs
+os/hda.fs
+os/acpi_scan.fs
+os/lpss_i2c.fs
+os/pch_gpio.fs
+os/amd_fch.fs
+os/touchpad_gesture.fs
+os/i2c_hid.fs
+os/elan_i2c.fs
+os/touchpad.fs
+os/ec.fs
+os/acpi_buttons.fs
+os/xhci.fs
+os/uvc.fs
+os/uac.fs
+# block layer + NVMe/AHCI drivers (track V)
+os/bdev.fs
+os/vtd.fs
+os/amdvi.fs
+os/iommu.fs
+os/nvme.fs
+os/ahci.fs
+os/blk.fs
+os/sdhci.fs
+os/fat32.fs
+os/jfs.fs
+os/vfs.fs
+os/block_cache.fs
+# storage manager: GPT/FAT32 on NVMe/AHCI, self-test (track V)
+os/storage.fs
+os/root_volume.fs
+os/blob.fs
+os/vfs_scope.fs
+os/block_lease.fs
+os/block_pool.fs
+os/packages.fs
+# screen recording (track E): encoder protocol, H.264 backends, capture stub, encoder service, MP4, recorder
+# firmware service: ESP:/firmware/<path> to bufs (track V)
+os/fwsvc.fs
+os/bt_usb.fs
+os/vmx.fs
+# Hypervisor: authority protocol, platform, transports, guest workers and composition
+os/vm_words.fs
+os/operator_image_stub.fs
+os/um_section.fs
+os/raw_surface.fs
+../rbt-compiler/stdlib/BitConverter.fs
+os/hv_cow.fs
+os/hv_block.fs
+os/usermode_minimal.fs
+os/user_process.fs
+os/shm.fs
+os/chan.fs
+os/block_cap.fs
+user/libc/PalHost.fs
+os/hv_control.fs
+os/hv_dev.fs
+os/hv_viommu_dma.fs
+os/hv_msi.fs
+os/hv_pci.fs
+os/hv_virtio.fs
+os/hv_vsock.fs
+os/hv_wayland.fs
+os/virtio_vsock.fs
+os/hv_fs.fs
+os/hv_sound.fs
+os/hv_viommu.fs
+os/hv_vpci.fs
+os/hv_xhci.fs
+os/hv_acpi.fs
+os/hv_input.fs
+os/hv_gpu_virgl.fs
+os/hv_gpu.fs
+os/hv_assign.fs
+os/hv_fb.fs
+os/hv_boot.fs
+os/vsock_display.fs
+os/fonts.fs
+os/linux_compartments_stub.fs
+os/profile_services.fs
+os/pkg_app_host.fs
+os/hv_vmm.fs
+os/hv_manager.fs
+os/hv_compose.fs
+os/vega_native.fs
+os/navi22_native.fs
+os/user_cpu.fs
+os/ap.fs
+os/power.fs
+os/xhci_recovery.fs
+# Wi-Fi (track WF): class contract, 802.11 layer proc, AX211 driver, test client
+os/wifi.fs
+os/wlan.fs
+os/wpa.fs
+os/iwl.fs
+os/mt7922.fs
+os/rtw89.fs
+user/dinah/DinahShell.fs
 user/dinah/cms/DinahCmsHost.fs
+os/boot_ext_dinah_cms.fs
+os/kernel.fs
