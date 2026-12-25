@@ -242,9 +242,17 @@ let seal (cap: ShmCap) : ShmResult<unit> =
         Err Revoked
     elif not cap.Rights.CanSeal then
         Err Denied
+    elif cap.Core.Sealed then
+        Ok ()
+    elif not cap.Core.AllowDualExec && cap.Core.Region.RwMapCount > 0 then
+        Err Denied
     else
         cap.Core.Sealed <- true
         Ok ()
+
+/// Return the number of active ReadWrite mappings referencing this region.
+let activeRwMapCount (cap: ShmCap) : int =
+    cap.Core.Region.RwMapCount
 
 /// Return true if the backing region has been permanently sealed.
 let isSealed (cap: ShmCap) : bool =
@@ -299,7 +307,7 @@ let checkMapPerm (cap: ShmCap) (offsetPages: int) (mapPages: int) (perm: PagePer
         | UserProcess.ExecRead ->
             // Strict W^X across lifetime by default; AllowDualExec permits dual-VA JIT views.
             if not cap.Rights.CanRead then Err Denied
-            elif not cap.Core.Sealed && not cap.Core.AllowDualExec then Err Denied
+            elif not cap.Core.AllowDualExec && (not cap.Core.Sealed || cap.Core.Region.RwMapCount > 0) then Err Denied
             else Ok ()
 
 /// Map a subrange of this Shm/1 capability into ring-3 process `sb` at `userVa`,

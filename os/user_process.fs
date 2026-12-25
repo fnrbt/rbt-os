@@ -312,6 +312,7 @@ type SharedRegion = {
     Owner: Domain
     Pages: int
     mutable RefCount: int
+    mutable RwMapCount: int
     mutable HandleLive: bool
     mutable Freed: bool
     mutable FreeCount: int
@@ -673,6 +674,8 @@ let private reapProcessPages (sb: UserProc) : int =
                 pages.[p] <- [||]
             match r.Shared with
             | Some sr ->
+                if r.DefaultPerm = ReadWrite && sr.RwMapCount > 0 then
+                    sr.RwMapCount <- sr.RwMapCount - 1
                 r.Shared <- None
                 sharedRegionDecRef sr
             | None -> ()
@@ -686,6 +689,8 @@ let private reapProcessPages (sb: UserProc) : int =
                 let r = sb.Regions.[i]
                 match r.Shared with
                 | Some sr ->
+                    if r.DefaultPerm = ReadWrite && sr.RwMapCount > 0 then
+                        sr.RwMapCount <- sr.RwMapCount - 1
                     r.Shared <- None
                     sharedRegionDecRef sr
                 | None ->
@@ -1910,6 +1915,7 @@ let createSharedRegion (d: Domain) (pages: int) : Result<SharedRegion, UserProce
             Owner = d
             Pages = pages
             RefCount = 1
+            RwMapCount = 0
             HandleLive = true
             Freed = false
             FreeCount = 0
@@ -1938,6 +1944,7 @@ let createSharedRegion (d: Domain) (pages: int) : Result<SharedRegion, UserProce
                 Owner = d
                 Pages = pages
                 RefCount = 1
+                RwMapCount = 0
                 HandleLive = true
                 Freed = false
                 FreeCount = 0
@@ -2004,6 +2011,8 @@ let mapSharedRegion
             LazyHostPages = ResizeArray<struct (int * byte[])>()
         }
         sr.RefCount <- sr.RefCount + 1
+        if perm = ReadWrite then
+            sr.RwMapCount <- sr.RwMapCount + 1
         sb.Regions.Add region
         Ok (sb.Regions.Count - 1)
 #else
@@ -2043,6 +2052,8 @@ let mapSharedRegion
                     Frames = aliasFrames
                 }
                 sr.RefCount <- sr.RefCount + 1
+                if perm = ReadWrite then
+                    sr.RwMapCount <- sr.RwMapCount + 1
                 sb.Regions.Add region
                 Ok (sb.Regions.Count - 1)
 #endif
@@ -2079,6 +2090,8 @@ let unmapSharedRegion (sb: UserProc) (userVa: int64) : Result<unit, UserProcessE
 #endif
             match r.Shared with
             | Some sr ->
+                if r.DefaultPerm = ReadWrite && sr.RwMapCount > 0 then
+                    sr.RwMapCount <- sr.RwMapCount - 1
                 r.Shared <- None
                 sharedRegionDecRef sr
             | None -> ()

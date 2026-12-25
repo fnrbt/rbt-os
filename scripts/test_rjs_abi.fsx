@@ -98,6 +98,7 @@ let mkReq kind mods edges entryIdx = {
     TypedArrayFastCacheVa = 0x500122000000L
     NextSymbolId = 1
     EntryModuleIndex = entryIdx
+    SourceShmBytes = 0
     Modules = mods
     Edges = edges
     Builtins = builtins
@@ -114,7 +115,7 @@ let classicSrc =
     "var sum = 0;\n" +
     "for (var i = 0; i < 4; i++) { sum = add(sum, o.x + o.y); }\n" +
     "sum;\n"
-match runWorker (mkReq KindClassicScript [| { Url = "inline:test.js"; BaseUrl = "inline:"; SourceUtf8 = utf8Encode classicSrc; SourceId = 1 } |] [||] 0) with
+match runWorker (mkReq KindClassicScript [| { Url = "inline:test.js"; BaseUrl = "inline:"; SourceUtf8 = utf8Encode classicSrc; SourceId = 1; ShmSourceOffset = 0; ShmSourceLength = 0 } |] [||] 0) with
 | Error e ->
     failed <- failed + 1
     printfn "FAIL classic decode: %s" e
@@ -127,8 +128,8 @@ match runWorker (mkReq KindClassicScript [| { Url = "inline:test.js"; BaseUrl = 
 let depSrc = "export const base = 40; export function bump(n) { return n + base; }"
 let entrySrc = "import { bump } from './dep.js'; export const answer = bump(2);"
 let mods = [|
-    { Url = "https://example.test/dep.js"; BaseUrl = "https://example.test/dep.js"; SourceUtf8 = utf8Encode depSrc; SourceId = 1 }
-    { Url = "https://example.test/entry.js"; BaseUrl = "https://example.test/entry.js"; SourceUtf8 = utf8Encode entrySrc; SourceId = 2 }
+    { Url = "https://example.test/dep.js"; BaseUrl = "https://example.test/dep.js"; SourceUtf8 = utf8Encode depSrc; SourceId = 1; ShmSourceOffset = 0; ShmSourceLength = 0 }
+    { Url = "https://example.test/entry.js"; BaseUrl = "https://example.test/entry.js"; SourceUtf8 = utf8Encode entrySrc; SourceId = 2; ShmSourceOffset = 0; ShmSourceLength = 0 }
 |]
 let edges = [| { ImporterIdx = 1; TargetIdx = 0; Specifier = "./dep.js" } |]
 match runWorker (mkReq KindEsModuleGraph mods edges 1) with

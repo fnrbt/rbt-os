@@ -94,7 +94,7 @@ let private netCapDefault = 9L
 [<Literal>]
 let private surfaceFmtBgra8888 = 1u
 [<Literal>]
-let private maxShmPages = 16384 // 64 MiB cap per Shm/1 SharedRegion
+let private maxShmPages = 32768 // 128 MiB cap per Shm/1 SharedRegion
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]

@@ -59,6 +59,9 @@ let private rjsSeedMaxPages = 1024 // 4 MiB boot object cap
 [<Literal>]
 let private rjsChanRingBytes = 4194304 // 4 MiB unified OsChan ring per direction
 
+[<Literal>]
+let private rjszMagic = 0x5A534A52 // "RJSZ" 16-byte SHM envelope magic
+
 let private writeI32Le (dst: byte[]) (off: int) (v: int) : unit =
     dst.[off] <- byte (v &&& 0xFF)
     dst.[off + 1] <- byte ((v >>> 8) &&& 0xFF)
@@ -133,6 +136,7 @@ let openSession
     (media: FrozenBuf)
     (engineQuery: (byte[] -> (byte[] * byte[] option) option) option)
     (moduleFetch: (string -> Result<string, string>) option)
+    (tryGetCachedShm: (string -> (Shm.ShmCap * int) option) option)
     (timerHints: BrowserVmSlots.TimerHintState)
     (fetchAsync: (string -> string -> Result<int * string * byte[], string>) option)
     (logFn: string -> unit)
@@ -206,6 +210,112 @@ let openSession
                             workerOpt <- Some w
                             Ok w
                         | Error e -> Error e
+            let mutable pendingCodeShm : (Shm.ShmCap * int) option = None
+            let releasePendingCodeShm () =
+                match pendingCodeShm with
+                | Some (c, _) ->
+                    pendingCodeShm <- None
+                    Shm.release c
+                | None -> ()
+            let lookupCachedShm (url: string) : (Shm.ShmCap * int) option =
+                match tryGetCachedShm with
+                | Some f -> f url
+                | None -> None
+            let prepareSourceShm (req: RjsCompileRequest) : RjsCompileRequest * Shm.ShmCap option =
+                if req.Modules.Length = 0 then
+                    (req, None)
+                elif req.Modules.Length = 1 then
+                    let m0 = req.Modules.[0]
+                    match lookupCachedShm m0.Url with
+                    | Some (cachedCap, cachedLen) when cachedLen > 0 ->
+                        match Shm.clone cachedCap with
+                        | Shm.Ok roDup ->
+                            let patchedMods = [| { m0 with SourceUtf8 = [||]; ShmSourceOffset = 0; ShmSourceLength = cachedLen } |]
+                            ({ req with Flags = req.Flags ||| ReqFlagSourceInShm; SourceShmBytes = cachedLen; Modules = patchedMods }, Some roDup)
+                        | Shm.Err _ -> (req, None)
+                    | _ ->
+                        if m0.SourceUtf8.Length < pageSize then (req, None)
+                        else
+                            let pages = (m0.SourceUtf8.Length + pageSize - 1) / pageSize
+                            match Shm.create sess.UserProc.Owner pages Shm.fullRights with
+                            | Shm.Err _ -> (req, None)
+                            | Shm.Ok cap ->
+                                match Shm.writeBytes cap 0L m0.SourceUtf8 0 m0.SourceUtf8.Length with
+                                | Shm.Err _ ->
+                                    Shm.release cap
+                                    (req, None)
+                                | Shm.Ok () ->
+                                    match Shm.seal cap, Shm.attenuateReadOnly cap with
+                                    | Shm.Ok (), Shm.Ok roCap ->
+                                        Shm.release cap
+                                        let patchedMods = [| { m0 with SourceUtf8 = [||]; ShmSourceOffset = 0; ShmSourceLength = m0.SourceUtf8.Length } |]
+                                        ({ req with Flags = req.Flags ||| ReqFlagSourceInShm; SourceShmBytes = m0.SourceUtf8.Length; Modules = patchedMods }, Some roCap)
+                                    | _, Shm.Ok roCap ->
+                                        Shm.release roCap
+                                        Shm.release cap
+                                        (req, None)
+                                    | _, Shm.Err _ ->
+                                        Shm.release cap
+                                        (req, None)
+                else
+                    let mutable total = 0
+                    let lengths = Array.zeroCreate<int> req.Modules.Length
+                    for i = 0 to req.Modules.Length - 1 do
+                        let m = req.Modules.[i]
+                        let len =
+                            match lookupCachedShm m.Url with
+                            | Some (_, cLen) when cLen > 0 -> cLen
+                            | _ -> m.SourceUtf8.Length
+                        lengths.[i] <- len
+                        total <- total + len
+                    if total < pageSize then (req, None)
+                    else
+                        let pages = (total + pageSize - 1) / pageSize
+                        match Shm.create sess.UserProc.Owner pages Shm.fullRights with
+                        | Shm.Err _ -> (req, None)
+                        | Shm.Ok cap ->
+                            let patchedMods = Array.zeroCreate<RjsModuleEntry> req.Modules.Length
+                            let scratch = Array.zeroCreate<byte> pageSize
+                            let mutable off = 0
+                            let mutable writeOk = true
+                            let mutable i = 0
+                            while writeOk && i < req.Modules.Length do
+                                let m = req.Modules.[i]
+                                let len = lengths.[i]
+                                match lookupCachedShm m.Url with
+                                | Some (cCap, cLen) when cLen > 0 ->
+                                    let mutable copied = 0
+                                    while writeOk && copied < cLen do
+                                        let chunk = min pageSize (cLen - copied)
+                                        match Shm.readBytes cCap (int64 copied) scratch 0 chunk with
+                                        | Shm.Err _ -> writeOk <- false
+                                        | Shm.Ok () ->
+                                            match Shm.writeBytes cap (int64 (off + copied)) scratch 0 chunk with
+                                            | Shm.Err _ -> writeOk <- false
+                                            | Shm.Ok () -> copied <- copied + chunk
+                                | _ ->
+                                    if len > 0 then
+                                        match Shm.writeBytes cap (int64 off) m.SourceUtf8 0 len with
+                                        | Shm.Err _ -> writeOk <- false
+                                        | Shm.Ok () -> ()
+                                patchedMods.[i] <- { m with SourceUtf8 = [||]; ShmSourceOffset = off; ShmSourceLength = len }
+                                off <- off + len
+                                i <- i + 1
+                            if not writeOk then
+                                Shm.release cap
+                                (req, None)
+                            else
+                                match Shm.seal cap, Shm.attenuateReadOnly cap with
+                                | Shm.Ok (), Shm.Ok roCap ->
+                                    Shm.release cap
+                                    ({ req with Flags = req.Flags ||| ReqFlagSourceInShm; SourceShmBytes = total; Modules = patchedMods }, Some roCap)
+                                | _, Shm.Ok roCap ->
+                                    Shm.release roCap
+                                    Shm.release cap
+                                    (req, None)
+                                | _, Shm.Err _ ->
+                                    Shm.release cap
+                                    (req, None)
             let ops : RjsHostOps = {
                 ReadGuest = fun va dst dstOff len ->
                     match readGuest sess.UserProc va dst dstOff len with
@@ -216,31 +326,122 @@ let openSession
                     | Ok () -> true
                     | Error _ -> false
                 InstallCodeRx = fun codeVa codeBytes ->
-                    let codePages = (codeBytes.Length + pageSize - 1) / pageSize
-                    match allocDualRegion sess.UserProc codeVa codePages with
-                    | Error _ -> Error ("allocDualRegion failed at 0x" + string codeVa)
-                    | Ok regId ->
-                        match writeDualCode sess.UserProc regId 0 codeBytes with
-                        | Error _ -> Error "writeDualCode failed"
-                        | Ok () ->
-                            match sealRegionRx sess.UserProc regId with
-                            | Error _ -> Error "sealRegionRx failed"
-                            | Ok () -> Ok codeVa
+                    match pendingCodeShm with
+                    | Some (codeCap, codeLen) ->
+                        pendingCodeShm <- None
+                        let codePages = (codeLen + pageSize - 1) / pageSize
+                        match Shm.seal codeCap with
+                        | Shm.Err e ->
+                            Shm.release codeCap
+                            Error ("Shm.seal code failed (active RW mapping?): err=" + string (Shm.mapErrToCapRpc e))
+                        | Shm.Ok () ->
+                            match Shm.mapInto codeCap sess.UserProc codeVa 0 codePages UserProcess.ExecRead with
+                            | Shm.Err e ->
+                                Shm.release codeCap
+                                Error ("Shm.mapInto RX failed at 0x" + string codeVa + ": err=" + string (Shm.mapErrToCapRpc e))
+                            | Shm.Ok _ ->
+                                Shm.release codeCap
+                                Ok codeVa
+                    | None ->
+                        let codePages = (codeBytes.Length + pageSize - 1) / pageSize
+                        match allocDualRegion sess.UserProc codeVa codePages with
+                        | Error _ -> Error ("allocDualRegion failed at 0x" + string codeVa)
+                        | Ok regId ->
+                            match writeDualCode sess.UserProc regId 0 codeBytes with
+                            | Error _ -> Error "writeDualCode failed"
+                            | Ok () ->
+                                match sealRegionRx sess.UserProc regId with
+                                | Error _ -> Error "sealRegionRx failed"
+                                | Ok () -> Ok codeVa
                 ExchangeRequest = fun req ->
+                    releasePendingCodeShm ()
                     match ensureWorker () with
                     | Error e -> Error e
                     | Ok w ->
-                        let reqBytes = encodeRequest req
-                        match OsChan.sendFramed w.Channel 1u reqBytes with
+                        let (wireReq, srcCapOpt) = prepareSourceShm req
+                        let reqBytes = encodeRequest wireReq
+                        let sendRes =
+                            match srcCapOpt with
+                            | Some roCap ->
+                                match OsChan.sendFramedWithCap w.Channel 1u reqBytes (OsChan.ShmCap roCap) with
+                                | Ok n -> Ok n
+                                | Error e ->
+                                    Shm.release roCap
+                                    Error e
+                            | None ->
+                                OsChan.sendFramed w.Channel 1u reqBytes
+                        match sendRes with
                         | Error e -> Error ("chan write: " + e)
                         | Ok _ ->
-                            match w.PumpUntilPending 16000000 with
+                            match w.PumpUntilPending 64000000 with
                             | Error e -> Error ("chan pump: " + e)
                             | Ok () ->
-                                match OsChan.tryRecvFramed w.Channel with
+                                match OsChan.tryRecvFramedWithCap w.Channel with
                                 | Error e -> Error ("chan read: " + e)
                                 | Ok None -> Error "chan closed before reply"
-                                | Ok (Some (_k, respBytes)) -> decodeResponse respBytes
+                                | Ok (Some (_k, respBytes, sidecarCap)) ->
+                                    if respBytes.Length = 16 && readI32Le respBytes 0 = rjszMagic then
+                                        let codeLen = readI32Le respBytes 4
+                                        let metaOff = readI32Le respBytes 8
+                                        let metaLen = readI32Le respBytes 12
+                                        let expectedMetaOff = if codeLen > 0 then ((codeLen + pageSize - 1) / pageSize) * pageSize else 0
+                                        match sidecarCap with
+                                        | OsChan.NoCap ->
+                                            Error "RJSZ: envelope missing ShmCap sidecar"
+                                        | OsChan.ShmCap shmCap ->
+                                            if codeLen < 0 || metaOff <> expectedMetaOff || metaLen < ResponseHeaderSize || int64 metaOff + int64 metaLen > Shm.sizeBytes shmCap then
+                                                Shm.release shmCap
+                                                Error "RJSZ: envelope bounds invalid"
+                                            else
+                                                match Shm.seal shmCap with
+                                                | Shm.Err e ->
+                                                    Shm.release shmCap
+                                                    Error ("RJSZ: Shm.seal failed: err=" + string (Shm.mapErrToCapRpc e))
+                                                | Shm.Ok () ->
+                                                    let metaBytes = Array.zeroCreate<byte> metaLen
+                                                    match Shm.readBytes shmCap (int64 metaOff) metaBytes 0 metaLen with
+                                                    | Shm.Err e ->
+                                                        Shm.release shmCap
+                                                        Error ("RJSZ: Shm.readBytes meta failed: err=" + string (Shm.mapErrToCapRpc e))
+                                                    | Shm.Ok () ->
+                                                        match decodeResponse metaBytes with
+                                                        | Error e ->
+                                                            Shm.release shmCap
+                                                            Error e
+                                                        | Ok resp ->
+                                                            if resp.CodeInShm then
+                                                                if codeLen > 0 && codeLen = resp.CodeByteLength then
+                                                                    pendingCodeShm <- Some (shmCap, codeLen)
+                                                                    Ok resp
+                                                                else
+                                                                    Shm.release shmCap
+                                                                    Error "RJSZ: CodeInShm length mismatch"
+                                                            else
+                                                                Shm.release shmCap
+                                                                Ok resp
+                                    else
+                                        match decodeResponse respBytes with
+                                        | Error e ->
+                                            match sidecarCap with
+                                            | OsChan.ShmCap extra -> Shm.release extra
+                                            | OsChan.NoCap -> ()
+                                            Error e
+                                        | Ok resp ->
+                                            if resp.CodeInShm then
+                                                match sidecarCap with
+                                                | OsChan.ShmCap codeCap when Shm.sizeBytes codeCap >= int64 resp.CodeByteLength ->
+                                                    pendingCodeShm <- Some (codeCap, resp.CodeByteLength)
+                                                    Ok resp
+                                                | OsChan.ShmCap codeCap ->
+                                                    Shm.release codeCap
+                                                    Error "RJSP: CodeInShm ShmCap smaller than CodeByteLength"
+                                                | OsChan.NoCap ->
+                                                    Error "RJSP: CodeInShm set without ShmCap sidecar"
+                                            else
+                                                match sidecarCap with
+                                                | OsChan.ShmCap extra -> Shm.release extra
+                                                | OsChan.NoCap -> ()
+                                                Ok resp
                 Log = logFn
             }
             let rjsSess = createSession seedReq ops
@@ -262,6 +463,7 @@ let openSession
             BrowserVmSlots.attachFull sess.State None engineQuery (Some compileScript) resolverOpt timerHints fetchAsync
             sess.OnClose <-
                 Some (fun () ->
+                    releasePendingCodeShm ()
                     match workerOpt with
                     | Some w ->
                         workerOpt <- None

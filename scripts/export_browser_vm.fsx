@@ -143,6 +143,7 @@ match parseSnapshot bytes with
             TypedArrayFastCacheVa = 0x500122000000L
             NextSymbolId = rt.NameSymbols.Count
             EntryModuleIndex = 0
+            SourceShmBytes = 0
             Modules = [||]
             Edges = [||]
             Builtins = builtins

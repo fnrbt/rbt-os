@@ -142,8 +142,12 @@ ignore (expectShmOk "shm rw map RW ok" (Shm.mapInto shm1 procA mapVa1 0 2 UserPr
 ignore (expectShmOk "shm ro map RO ok" (Shm.mapInto shm1Ro procB mapVa2 0 2 UserProcess.ReadOnly))
 expectShmErr "shm map oob offset" Shm.OutOfBounds (Shm.mapInto shm1 procB mapVa3 2 2 UserProcess.ReadOnly)
 
-// Seal immutability across ALL caps sharing core.
+// Seal immutability across ALL caps sharing core (strict cross-process W^X: reject while RW mapped).
 let shm1Clone = expectShmOk "shm clone" (Shm.clone shm1)
+check "shm activeRwMapCount = 1 while RW mapped" (Shm.activeRwMapCount shm1 = 1)
+expectShmErr "shm seal rejected while RW mapped" Shm.Denied (Shm.seal shm1)
+check "unmap 1 before seal" (UserProcess.unmapSharedRegion procA mapVa1 = Ok ())
+check "shm activeRwMapCount = 0 after unmap" (Shm.activeRwMapCount shm1 = 0)
 expectShmOk "shm seal ok" (Shm.seal shm1)
 check "shm isSealed true" (Shm.isSealed shm1 && Shm.isSealed shm1Clone && Shm.isSealed shm1Ro)
 expectShmOk "shm seal idempotent" (Shm.seal shm1)
@@ -186,8 +190,7 @@ expectShmErr "shm attenuate after revoke" Shm.Revoked (Shm.attenuateReadOnly shm
 expectShmErr "shm map after revoke" Shm.Revoked (Shm.mapInto shm1Clone procA (UserProcess.userWindowBase + 0x20030000L) 0 1 UserProcess.ReadOnly)
 let (rpcRev, _) = Shm.dispatchRVal shm1Clone "size" CapRpc.REmpty
 check "shm rpc revoked" (rpcRev = CapRpc.RError 5)
-// Unmap all 3 mappings -> SharedRegion refcount hits 0 and returns 3 pages.
-check "unmap 1" (UserProcess.unmapSharedRegion procA mapVa1 = Ok ())
+// Unmap remaining 2 mappings -> SharedRegion refcount hits 0 and returns 3 pages.
 check "unmap 2" (UserProcess.unmapSharedRegion procB mapVa2 = Ok ())
 check "unmap 3" (UserProcess.unmapSharedRegion procB mapVa3 = Ok ())
 check "shm budget returned after revoke+unmap" (root.UsedPages = baseUsedAfterShm1 - 3)

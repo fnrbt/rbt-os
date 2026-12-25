@@ -413,7 +413,81 @@ let private bufContainsCI (buf: byte[]) (start: int) (len: int) (needle: string)
             i <- i + 1
         found
 
-let private fetchHttpOnceWith (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (url: string) : Result<int * string option * string * byte[], string> =
+[<Literal>]
+let private HttpShmThresholdBytes = 4096
+
+[<Literal>]
+let private HttpMaxHeaderBytes = 65536
+
+type private HttpBody =
+    | InlineBody of byte[]
+    | ShmBody of cap: Shm.ShmCap * len: int
+
+let private releaseHttpBody (b: HttpBody) : unit =
+    match b with
+    | InlineBody _ -> ()
+    | ShmBody (cap, _) -> Shm.release cap
+
+let private httpBodyLen (b: HttpBody) : int =
+    match b with
+    | InlineBody bytes -> bytes.Length
+    | ShmBody (_, len) -> len
+
+let private httpBodyToBytes (b: HttpBody) : byte[] =
+    match b with
+    | InlineBody bytes -> bytes
+    | ShmBody (cap, len) ->
+        if len <= 0 then [||]
+        else
+            let out = Array.zeroCreate<byte> len
+            match Shm.readBytes cap 0L out 0 len with
+            | Shm.Ok () -> out
+            | Shm.Err _ -> [||]
+
+let private sealBytesToHttpBody (shmDomainOpt: UserProcess.Domain option) (bytes: byte[]) : HttpBody =
+    if bytes.Length < HttpShmThresholdBytes then InlineBody bytes
+    else
+        match shmDomainOpt with
+        | None -> InlineBody bytes
+        | Some dom ->
+            let pages = (bytes.Length + 4095) / 4096
+            match Shm.create dom pages Shm.fullRights with
+            | Shm.Err _ -> InlineBody bytes
+            | Shm.Ok cap ->
+                match Shm.writeBytes cap 0L bytes 0 bytes.Length with
+                | Shm.Err _ ->
+                    Shm.release cap
+                    InlineBody bytes
+                | Shm.Ok () ->
+                    match Shm.seal cap, Shm.attenuateReadOnly cap with
+                    | Shm.Ok (), Shm.Ok roCap ->
+                        Shm.release cap
+                        ShmBody (roCap, bytes.Length)
+                    | _, Shm.Ok roCap ->
+                        Shm.release roCap
+                        Shm.release cap
+                        InlineBody bytes
+                    | _, Shm.Err _ ->
+                        Shm.release cap
+                        InlineBody bytes
+
+let private parseAsciiContentLength (buf: byte[]) (start: int) (len: int) : int =
+    let mutable v = 0L
+    let mutable hasDigit = false
+    let mutable ok = true
+    let mutable i = 0
+    while ok && i < len do
+        let b = int buf.[start + i]
+        if b >= 48 && b <= 57 then
+            hasDigit <- true
+            v <- v * 10L + int64 (b - 48)
+            if v > 2147483647L then ok <- false
+        elif b = 32 || b = 9 then ()
+        else ok <- false
+        i <- i + 1
+    if ok && hasDigit then int v else -1
+
+let private fetchHttpOnceWith (shmDomainOpt: UserProcess.Domain option) (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (url: string) : Result<int * string option * string * HttpBody, string> =
     match parseUrlParts url with
     | None -> Error ("bad url: " + url)
     | Some (isHttps, host, port, path, authority) ->
@@ -455,69 +529,142 @@ let private fetchHttpOnceWith (anchors: Fsssl.X509.Certificate list) (nowSec: un
                             | Some c -> WebTls.write c reqBytes sent (reqBytes.Length - sent)
                             | None -> WebNet.send sock reqBytes sent (reqBytes.Length - sent)
                         if n <= 0 then sendOk <- false else sent <- sent + n
-                    let raw = ResizeArray<byte>()
-                    if sendOk then
-                        let chunk = Array.zeroCreate<byte> 16384
-                        let mutable reading = true
-                        while reading && raw.Count < maxBytes do
-                            let n =
-                                match tlsOpt with
-                                | Some c -> WebTls.read true c chunk 0 chunk.Length
-                                | None -> WebNet.recv sock chunk 0 chunk.Length
-                            if n <= 0 then reading <- false
-                            else
-                                for i = 0 to n - 1 do raw.Add chunk.[i]
+                    let readChunk (dst: byte[]) =
+                        match tlsOpt with
+                        | Some c -> WebTls.read true c dst 0 dst.Length
+                        | None -> WebNet.recv sock dst 0 dst.Length
+                    let chunk = Array.zeroCreate<byte> 16384
+                    let hdrRaw = ResizeArray<byte>()
+                    let mutable hdrEnd = -1
+                    let mutable reading = sendOk
+                    let hdrCap = min maxBytes HttpMaxHeaderBytes
+                    while reading && hdrEnd < 0 && hdrRaw.Count < hdrCap do
+                        let n = readChunk chunk
+                        if n <= 0 then reading <- false
+                        else
+                            for i = 0 to n - 1 do hdrRaw.Add chunk.[i]
+                            let curLen = hdrRaw.Count
+                            // Search newly added tail (with 3-byte overlap) for \r\n\r\n.
+                            let mutable p = max 0 (curLen - n - 3)
+                            while hdrEnd < 0 && p + 3 < curLen do
+                                if hdrRaw.[p] = 13uy && hdrRaw.[p + 1] = 10uy && hdrRaw.[p + 2] = 13uy && hdrRaw.[p + 3] = 10uy then
+                                    hdrEnd <- p
+                                p <- p + 1
+                    let result =
+                        if hdrEnd < 0 then
+                            Error "truncated HTTP response"
+                        else
+                            let hdrData = Array.zeroCreate<byte> hdrRaw.Count
+                            for i = 0 to hdrRaw.Count - 1 do hdrData.[i] <- hdrRaw.[i]
+                            let mutable status = 0
+                            let mutable sp = 0
+                            while sp < hdrEnd && hdrData.[sp] <> 32uy do sp <- sp + 1
+                            if sp + 3 < hdrEnd then
+                                status <- (int hdrData.[sp + 1] - 48) * 100 + (int hdrData.[sp + 2] - 48) * 10 + (int hdrData.[sp + 3] - 48)
+                            let mutable isChunked = false
+                            let mutable contentLength = -1
+                            let mutable location : string option = None
+                            let mutable contentType = ""
+                            let mutable pos = 0
+                            while pos < hdrEnd && hdrData.[pos] <> 10uy do pos <- pos + 1
+                            if pos < hdrEnd then pos <- pos + 1
+                            while pos < hdrEnd do
+                                let mutable lineEnd = pos
+                                while lineEnd < hdrEnd && hdrData.[lineEnd] <> 10uy do lineEnd <- lineEnd + 1
+                                let trimEnd = if lineEnd > pos && hdrData.[lineEnd - 1] = 13uy then lineEnd - 1 else lineEnd
+                                let mutable colon = pos
+                                while colon < trimEnd && hdrData.[colon] <> 58uy do colon <- colon + 1
+                                if colon < trimEnd then
+                                    let nameLen = colon - pos
+                                    let mutable vStart = colon + 1
+                                    while vStart < trimEnd && (hdrData.[vStart] = 32uy || hdrData.[vStart] = 9uy) do vStart <- vStart + 1
+                                    let vLen = trimEnd - vStart
+                                    if matchAsciiCI hdrData pos nameLen "location" then
+                                        location <- Some (sliceStr hdrData vStart vLen)
+                                    elif matchAsciiCI hdrData pos nameLen "content-type" then
+                                        contentType <- sliceStr hdrData vStart vLen
+                                    elif matchAsciiCI hdrData pos nameLen "transfer-encoding" then
+                                        if bufContainsCI hdrData vStart vLen "chunked" then isChunked <- true
+                                    elif matchAsciiCI hdrData pos nameLen "content-length" then
+                                        contentLength <- parseAsciiContentLength hdrData vStart vLen
+                                pos <- lineEnd + 1
+                            let bodyStart = hdrEnd + 4
+                            let preLen = hdrData.Length - bodyStart
+                            // Zero-copy streaming path: Content-Length known and >= 4 KiB -> stream directly into ShmCap.
+                            let streamedBodyOpt : HttpBody option =
+                                if not isChunked && contentLength >= HttpShmThresholdBytes && contentLength <= maxBytes then
+                                    match shmDomainOpt with
+                                    | None -> None
+                                    | Some dom ->
+                                        let pages = (contentLength + 4095) / 4096
+                                        match Shm.create dom pages Shm.fullRights with
+                                        | Shm.Err _ -> None
+                                        | Shm.Ok cap ->
+                                            let mutable bodyPos = 0
+                                            let mutable writeOk = true
+                                            if preLen > 0 then
+                                                let take = min preLen contentLength
+                                                match Shm.writeBytes cap 0L hdrData bodyStart take with
+                                                | Shm.Ok () -> bodyPos <- take
+                                                | Shm.Err _ -> writeOk <- false
+                                            while writeOk && reading && bodyPos < contentLength do
+                                                let n = readChunk chunk
+                                                if n <= 0 then reading <- false
+                                                else
+                                                    let take = min n (contentLength - bodyPos)
+                                                    match Shm.writeBytes cap (int64 bodyPos) chunk 0 take with
+                                                    | Shm.Ok () -> bodyPos <- bodyPos + take
+                                                    | Shm.Err _ -> writeOk <- false
+                                            if not writeOk then
+                                                Shm.release cap
+                                                None
+                                            else
+                                                match Shm.seal cap, Shm.attenuateReadOnly cap with
+                                                | Shm.Ok (), Shm.Ok roCap ->
+                                                    Shm.release cap
+                                                    Some (ShmBody (roCap, bodyPos))
+                                                | _, Shm.Ok roCap ->
+                                                    Shm.release roCap
+                                                    Shm.release cap
+                                                    None
+                                                | _, Shm.Err _ ->
+                                                    Shm.release cap
+                                                    None
+                                else
+                                    None
+                            let httpBody =
+                                match streamedBodyOpt with
+                                | Some sb -> sb
+                                | None ->
+                                    let bodyRaw = ResizeArray<byte>()
+                                    for i = bodyStart to hdrData.Length - 1 do bodyRaw.Add hdrData.[i]
+                                    let bodyCap =
+                                        if not isChunked && contentLength >= 0 && contentLength <= maxBytes then contentLength
+                                        else maxBytes
+                                    while reading && bodyRaw.Count < bodyCap do
+                                        let n = readChunk chunk
+                                        if n <= 0 then reading <- false
+                                        else
+                                            let take = min n (bodyCap - bodyRaw.Count)
+                                            for i = 0 to take - 1 do bodyRaw.Add chunk.[i]
+                                    let bodyBytes =
+                                        if isChunked then
+                                            let rawArr = bodyRaw.ToArray()
+                                            decodeChunked rawArr 0 rawArr.Length
+                                        else
+                                            bodyRaw.ToArray()
+                                    sealBytesToHttpBody shmDomainOpt bodyBytes
+                            Ok (status, location, contentType, httpBody)
                     match tlsOpt with
                     | Some c -> WebTls.close c
                     | None -> ()
                     WebNet.close sock
-                    let data = raw.ToArray()
-                    let hdrEnd = findHeaderEnd data data.Length
-                    if hdrEnd < 0 then Error "truncated HTTP response"
-                    else
-                        let mutable status = 0
-                        let mutable sp = 0
-                        while sp < hdrEnd && data.[sp] <> 32uy do sp <- sp + 1
-                        if sp + 3 < hdrEnd then
-                            status <- (int data.[sp + 1] - 48) * 100 + (int data.[sp + 2] - 48) * 10 + (int data.[sp + 3] - 48)
-                        let mutable isChunked = false
-                        let mutable location : string option = None
-                        let mutable contentType = ""
-                        let mutable pos = 0
-                        while pos < hdrEnd && data.[pos] <> 10uy do pos <- pos + 1
-                        if pos < hdrEnd then pos <- pos + 1
-                        while pos < hdrEnd do
-                            let mutable lineEnd = pos
-                            while lineEnd < hdrEnd && data.[lineEnd] <> 10uy do lineEnd <- lineEnd + 1
-                            let trimEnd = if lineEnd > pos && data.[lineEnd - 1] = 13uy then lineEnd - 1 else lineEnd
-                            let mutable colon = pos
-                            while colon < trimEnd && data.[colon] <> 58uy do colon <- colon + 1
-                            if colon < trimEnd then
-                                let nameLen = colon - pos
-                                let mutable vStart = colon + 1
-                                while vStart < trimEnd && (data.[vStart] = 32uy || data.[vStart] = 9uy) do vStart <- vStart + 1
-                                let vLen = trimEnd - vStart
-                                if matchAsciiCI data pos nameLen "location" then
-                                    location <- Some (sliceStr data vStart vLen)
-                                elif matchAsciiCI data pos nameLen "content-type" then
-                                    contentType <- sliceStr data vStart vLen
-                                elif matchAsciiCI data pos nameLen "transfer-encoding" then
-                                    if bufContainsCI data vStart vLen "chunked" then isChunked <- true
-                            pos <- lineEnd + 1
-                        let bodyStart = hdrEnd + 4
-                        let bodyLen = data.Length - bodyStart
-                        let body =
-                            if isChunked then decodeChunked data bodyStart data.Length
-                            else
-                                let out = Array.zeroCreate<byte> bodyLen
-                                for i = 0 to bodyLen - 1 do out.[i] <- data.[bodyStart + i]
-                                out
-                        Ok (status, location, contentType, body)
+                    result
 
-let private fetchHttpFollowWith (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (originCheck: (string -> bool) option) (onBlocked: (string -> unit) option) (startUrl: string) : Result<string * int * string * byte[], string> =
+let private fetchHttpFollowWith (shmDomainOpt: UserProcess.Domain option) (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (originCheck: (string -> bool) option) (onBlocked: (string -> unit) option) (startUrl: string) : Result<string * int * string * HttpBody, string> =
     let mutable cur = startUrl
     let mutable hops = 0
-    let mutable result : Result<string * int * string * byte[], string> = Error "too many redirects"
+    let mutable result : Result<string * int * string * HttpBody, string> = Error "too many redirects"
     let mutable done_ = false
     while not done_ && hops < 6 do
         let allowed =
@@ -531,10 +678,11 @@ let private fetchHttpFollowWith (anchors: Fsssl.X509.Certificate list) (nowSec: 
             result <- Error ("blocked cross-origin url: " + cur)
             done_ <- true
         else
-            match fetchHttpOnceWith anchors nowSec maxAttempts maxBytes retryDelayMs cur with
+            match fetchHttpOnceWith shmDomainOpt anchors nowSec maxAttempts maxBytes retryDelayMs cur with
             | Error e -> result <- Error e; done_ <- true
             | Ok (status, locOpt, contentType, body) ->
                 if (status = 301 || status = 302 || status = 303 || status = 307 || status = 308) && locOpt.IsSome then
+                    releaseHttpBody body
                     let loc = locOpt.Value
                     cur <-
                         if loc.StartsWith("http://") || loc.StartsWith("https://") then loc
@@ -550,10 +698,17 @@ let private fetchHttpFollowWith (anchors: Fsssl.X509.Certificate list) (nowSec: 
     result
 
 let private fetchHttpFollow anchors nowSec originCheck onBlocked startUrl =
-    fetchHttpFollowWith anchors nowSec 12 (2 * 1024 * 1024) 500L originCheck onBlocked startUrl
+    match fetchHttpFollowWith None anchors nowSec 12 (2 * 1024 * 1024) 500L originCheck onBlocked startUrl with
+    | Ok (u, s, ct, body) -> Ok (u, s, ct, httpBodyToBytes body)
+    | Error e -> Error e
+
+let private fetchSubresourceFollowShm shmDomainOpt anchors nowSec originCheck onBlocked startUrl =
+    fetchHttpFollowWith shmDomainOpt anchors nowSec 2 (4 * 1024 * 1024) 250L originCheck onBlocked startUrl
 
 let private fetchSubresourceFollow anchors nowSec originCheck onBlocked startUrl =
-    fetchHttpFollowWith anchors nowSec 2 (4 * 1024 * 1024) 250L originCheck onBlocked startUrl
+    match fetchSubresourceFollowShm None anchors nowSec originCheck onBlocked startUrl with
+    | Ok (u, s, ct, body) -> Ok (u, s, ct, httpBodyToBytes body)
+    | Error e -> Error e
 
 let private presentPixels surface (bar: Rbt.Renderer.Types.Framebuffer) (fb: Rbt.Renderer.Types.Framebuffer) =
     RawSurface.presentWith surface (fun h length ->
@@ -3459,7 +3614,8 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             | Chromeless, _
             | _, _ -> ()
         let mutable subresourceChanged = false
-        let fetchedCache = ResizeArray<string * Result<string * int * string * byte[], string>>()
+        let httpShmDomain = UserProcess.createRoot 16384 0
+        let fetchedCache = ResizeArray<string * Result<string * int * string * HttpBody, string>>()
         let decodedImages = ResizeArray<int * int * Rbt.Renderer.Types.Framebuffer>()
         let imageCache = ResizeArray<string * (byte[] * byte[] option)>()
         let mutable activeSess : VmProbe.RvmSession option = None
@@ -3477,8 +3633,15 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                 VmProbe.closeSession sess
                 activeSess <- None
             | None -> ()
-        let resetPageState () =
+        let releaseFetchedCache () =
+            for i = 0 to fetchedCache.Count - 1 do
+                let (_, r) = fetchedCache.[i]
+                match r with
+                | Ok (_, _, _, body) -> releaseHttpBody body
+                | Error _ -> ()
             fetchedCache.Clear()
+        let resetPageState () =
+            releaseFetchedCache ()
             decodedImages.Clear()
             imageCache.Clear()
             subresourceChanged <- false
@@ -3490,12 +3653,12 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             pendingTurns <- false
             lastAnimMs <- 0
             lastTurnUs <- 0L
-        let cachedFetch (url: string) =
+        let cachedFetchEntry (url: string) : Result<string * int * string * HttpBody, string> =
             if not (cfg.Policy.AllowSubresource url) then
                 cfg.Policy.OnBlockedNavigation url
                 Error "blocked cross-origin url"
             else
-                let mutable found : Result<string * int * string * byte[], string> option = None
+                let mutable found : Result<string * int * string * HttpBody, string> option = None
                 for i = 0 to fetchedCache.Count - 1 do
                     let (u, r) = fetchedCache.[i]
                     if u = url then found <- Some r
@@ -3506,9 +3669,23 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     elif not (url.StartsWith("http://") || url.StartsWith("https://")) then Error "unsupported scheme"
                     else
                         putS "[WEB-LIVE] SUB "; putS url; nl ()
-                        let r = fetchSubresourceFollow anchors nowSec (Some cfg.Policy.AllowSubresource) (Some cfg.Policy.OnBlockedNavigation) url
+                        let r = fetchSubresourceFollowShm (Some httpShmDomain) anchors nowSec (Some cfg.Policy.AllowSubresource) (Some cfg.Policy.OnBlockedNavigation) url
                         fetchedCache.Add (url, r)
                         r
+        let cachedFetch (url: string) : Result<string * int * string * byte[], string> =
+            match cachedFetchEntry url with
+            | Ok (u, s, ct, body) -> Ok (u, s, ct, httpBodyToBytes body)
+            | Error e -> Error e
+        let tryGetCachedShm (url: string) : (Shm.ShmCap * int) option =
+            let mutable found : (Shm.ShmCap * int) option = None
+            for i = 0 to fetchedCache.Count - 1 do
+                let (u, r) = fetchedCache.[i]
+                if u = url then
+                    match r with
+                    | Ok (_, status, _, ShmBody (cap, len)) when status >= 200 && status < 400 && len > 0 ->
+                        found <- Some (cap, len)
+                    | _ -> ()
+            found
         let fillKernelRandom (dst: byte[]) (count: int) : bool =
             let scratch = pageAllocK ()
             if kIsNull scratch then false
@@ -3853,7 +4030,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                 putS " origin="; putS pwa.Origin; nl ()
                             | None -> ()
                         | _ -> ()
-                        match BrowserRjsHost.openSession gate vmImg (Some engineQuery) (Some moduleFetch) activeTimerHints (Some fetchAsync) logLine with
+                        match BrowserRjsHost.openSession gate vmImg (Some engineQuery) (Some moduleFetch) (Some tryGetCachedShm) activeTimerHints (Some fetchAsync) logLine with
                         | Error e ->
                             putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
                             setStatus "VM open failed"
@@ -4100,6 +4277,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     navVal <- trySync (Recv cfg.NavRing)
         putS "[WEB-LIVE] EXIT ok="; putd (if ok then 1 else 0); putS " running="; putd (if running then 1 else 0); nl ()
         closeActiveSession ()
+        releaseFetchedCache ()
         match chromeOpt with
         | Some c -> BrowserChrome.dispose c
         | None -> ()
