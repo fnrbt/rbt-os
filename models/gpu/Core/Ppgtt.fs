@@ -155,11 +155,12 @@ type GtMem(g: Gpu) =
     /// clears the valid bit (i915: rmw clearing RING_FAULT_VALID).  Type 0:
     /// page not present, 1: write to a read-only page.
     member private this.Latch(space: Space, va: uint64, faultType: uint32) =
-        if g.U32 0xCEC4 &&& 1u = 0u then
+        let faultReg, dataReg = if g.Desc.GraphicsVer = 900 then 0x4094, 0x4B10 else 0xCEC4, 0xCEB8
+        if g.U32 faultReg &&& 1u = 0u then
             let ggtt = match space with Ggtt -> 0x10u | _ -> 0u
-            g.Put(0xCEB8, uint32 ((va >>> 12) &&& 0xFFFFFFFFUL))
-            g.Put(0xCEBC, (uint32 (va >>> 44) &&& 0xFu) ||| ggtt)
-            g.Put(0xCEC4, ((this.EngineId &&& 0x1Fu) <<< 12) ||| ((faultType &&& 3u) <<< 1) ||| 1u)
+            g.Put(dataReg, uint32 ((va >>> 12) &&& 0xFFFFFFFFUL))
+            g.Put(dataReg + 4, (uint32 (va >>> 44) &&& 0xFu) ||| ggtt)
+            g.Put(faultReg, ((this.EngineId &&& 0x1Fu) <<< 12) ||| ((faultType &&& 3u) <<< 1) ||| 1u)
 
     member private this.Fault(space: Space, va: uint64, write: bool) =
         this.Latch(space, va, 0u)

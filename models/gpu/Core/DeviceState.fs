@@ -79,7 +79,7 @@ let write (g: Gpu) (reason: string) : string =
             w.WriteString("pipe", pipeName p)
             w.WriteBoolean("enabled", ps.Enabled)
             if ps.Enabled then
-                let ht = g.U32(I915_TRANS_HTOTAL p)
+                let ht = g.U32(I915_TRANS_HTOTAL (Timing.transcoder g p))
                 w.WriteNumber("htotal", int ((ht >>> 16) &&& 0xFFFFu) + 1)
                 w.WriteNumber("hactive", int (ht &&& 0xFFFFu) + 1)
                 w.WriteNumber("vtotal", ps.Vtotal)
@@ -306,6 +306,7 @@ let seedable (reg: int) =
         || (reg >= 0xC4000 && reg < 0xC4010)                  // SDE ISR/IMR/IIR/IER
         || (reg >= 0x16FE50 && reg < 0x16FE60)                // PICA ISR/IMR/IIR/IER
         || (reg >= 0x60800 && reg < 0x64000 && (reg &&& 0xFF0) = 0x810)   // TRANS_PSR_IMR/IIR
+        || reg = 0x64834 || reg = 0x64838                     // pre-TGL EDP_PSR_IMR/IIR
     let dsb = reg >= I915_DSB_BASE && reg < I915_DSB_BASE + 4 * I915_DSB_PIPE_STRIDE && (reg - I915_DSB_BASE) % I915_DSB_PIPE_STRIDE < I915_DSB_ID_COUNT * I915_DSB_ID_STRIDE
     display && not irq && not dsb
 
@@ -314,7 +315,9 @@ let apply (g: Gpu) (s: Seed) =
     let auxStatus = DP_AUX_CH_CTL_SEND_BUSY ||| DP_AUX_CH_CTL_DONE ||| DP_AUX_CH_CTL_TIME_OUT_ERROR ||| DP_AUX_CH_CTL_RECEIVE_ERROR
     let mutable n = 0
     for (reg, v) in s.Registers do
-        if seedable reg && int64 reg + 4L <= g.Bar0Len && not (g.Desc.DisplayVer = 14 && reg = SKL_DSSM) then
+        // This range is GT interrupts on KBL, but includes DBUF on ADL-P.
+        let gtIrq = g.Desc.GraphicsVer = 900 && reg >= 0x44300 && reg < 0x44340
+        if not gtIrq && seedable reg && int64 reg + 4L <= g.Bar0Len && not (g.Desc.DisplayVer = 14 && reg = SKL_DSSM) then
             let v = if Aux.isAuxCtl g reg then v &&& ~~~auxStatus else v
             g.Put(reg, v)
             n <- n + 1
@@ -387,7 +390,7 @@ let apply (g: Gpu) (s: Seed) =
             g.Planes.[key].[name] <- v
     // Running pipes: timing generators restart from the seeded timings and phase.
     for (reg, pipe) in I915_TRANSCONF_REGS do
-        if g.U32 reg &&& I915_TRANSCONF_ENABLE_BIT <> 0u then
+        if Timing.transcoder g pipe = I915_EDP_TRANS_BANK || g.U32 reg &&& I915_TRANSCONF_ENABLE_BIT <> 0u then
             Timing.enable g pipe g.CurNs
             g.ActivePipes.Add pipe |> ignore
             let ps = g.Pipes.[pipe]

@@ -1,6 +1,32 @@
 [<AutoOpen>]
 module GpuVirtio
 
+// Capsets are not ordered. Venus uses capset version zero, unlike VirGL.
+// Keep GET_CAPSET inside the dedicated 4 KiB response page.
+let vgpuCapsetVersion features id maxVersion size =
+    if features &&& 1 = 0 || maxVersion < 0 || size <= 0 || size > 4096 - 24 then -1
+    elif id = 1 && maxVersion >= 1 then 1
+    elif id = 2 && maxVersion >= 1 && features &&& 16 <> 0 then min 2 maxVersion
+    elif id = 4 && features &&& 24 = 24 && size >= 20 then 0
+    else -1
+
+let vgpuShmWindowValid (barSize: int64) (offset: int64) (length: int64) =
+    offset >= 0L && offset &&& 4095L = 0L && length >= 4096L &&
+    length <= barSize && offset <= barSize - length
+
+// Venus wire format 1: vkSetReplyCommandStreamMESA followed by
+// vkEnumerateInstanceVersion with GENERATE_REPLY. Simple pointers and
+// size_t are 64-bit on the wire, with no alignment padding between fields.
+let vgpuVenusVersionWords resource =
+    [| 178; 0; 1; 0; resource; 0; 0; 4096; 0
+       137; 1; 1; 0 |]
+
+let vgpuVenusReply command result presentLo presentHi version =
+    if command = 137 && result = 0 && presentLo = 1 && presentHi = 0 &&
+       version >= 0x400000 && version < 0x20000000 then version
+    else 0
+
+#if !HOST_TEST
 open Rbt.Renderer.Virgl
 
 // ============================================================================
@@ -19,6 +45,10 @@ let private vgpuLockOff = 69632<bytes>
 let mutable private vgpuCmdBuf : KPtr = kptrNull
 let mutable private vgpuControlLive = false
 let mutable private vgpuVirgl = false
+let mutable private vgpuVirglInit = 0
+let mutable private vgpuVenusVersion = 0
+// A successful version query is not a Vulkan queue or an ICD.
+let vgpuVenusInstanceVersion () = if vgpuControlLive then vgpuVenusVersion else 0
 let vgpuUsesVirgl () = vgpuVirgl
 let mutable private vgpuFenceId = 0L
 let mutable private vgpuPitch = 0<bytes>
@@ -159,7 +189,8 @@ let private vgpuFinish (respLen: int<bytes>) =
             // only return a header.
             let fenced =
                 kRd32 vgpuCmdBuf 4<bytes> &&& 1 = 0 ||
-                (kRd32 respAddr 4<bytes> &&& 1 = 1 && kRd64 respAddr 8<bytes> = vgpuFenceId)
+                (kRd32 respAddr 4<bytes> &&& 1 = 1 && kRd64 respAddr 8<bytes> = vgpuFenceId &&
+                 kRd32 respAddr 16<bytes> = kRd32 vgpuCmdBuf 16<bytes>)
             if (status >= 0x1200 && status <= 0x1205 && len = 24<bytes>) ||
                (status >= vgpuOk && status < 0x1200 && len = respLen && fenced) then status
             else
@@ -209,25 +240,35 @@ let private vgpuWriteTransfer (x: int) (y: int) (w: int) (h: int) =
     kWr32 cmd 48<bytes> vgpuResource
     kWr32 cmd 52<bytes> 0
 
-// Probe capset 0 only when VIRGL was negotiated.
-let private vgpuProbeCapset () =
+let private vgpuProbeCapsets features =
+    let count = regRd32 vgpuDevice 12<regoff>
     let cmd = vgpuCmdBuf
-    vgpuWriteHdr cmd 0x0108            // GET_CAPSET_INFO (0x0107 detaches backing)
-    kWr32 cmd 24<bytes> 0
-    kWr32 cmd 28<bytes> 0
-    let respType = vgpuCmd 32<bytes> 40<bytes>
     let resp = kAdd cmd vgpuCmdRespOff
-    if respType = 0x1102 then
-        putS "[GPU-V] Capset id="
-        putd (kRd32 resp 24<bytes>)
-        putS " maxVer="
-        putd (kRd32 resp 28<bytes>)
-        putS " maxSize="
-        putd (kRd32 resp 32<bytes>)
-    else
-        putS "[GPU-V] CapsetInfo[0] resp="
-        putx32 respType
-    nl ()
+    let mutable virgl = 0
+    let mutable venus = false
+    let mutable index = 0
+    // context_init reserves eight bits for the capset ID.
+    while vgpuControlLive && count <= 256 && index < count do
+        vgpuWriteHdr cmd 0x0108
+        kWr32 cmd 24<bytes> index
+        kWr32 cmd 28<bytes> 0
+        if vgpuCmd 32<bytes> 40<bytes> = 0x1102 then
+            let id = kRd32 resp 24<bytes>
+            let size = kRd32 resp 32<bytes>
+            let version = vgpuCapsetVersion features id (kRd32 resp 28<bytes>) size
+            if version >= 0 then
+                vgpuWriteHdr cmd 0x0109
+                kWr32 cmd 24<bytes> id
+                kWr32 cmd 28<bytes> version
+                if vgpuCmd 32<bytes> ((24 + size) * 1<bytes>) = 0x1103 then
+                    if id = 4 then
+                        // virgl_renderer_capset_venus: wire_format_version,
+                        // VK_MESA_venus_protocol spec version, supports_blob_id_0.
+                        venus <- kRd32 resp 24<bytes> = 1 && kRd32 resp 36<bytes> > 0 && kRd32 resp 40<bytes> = 1
+                    elif id > virgl then virgl <- id
+        index <- index + 1
+    vgpuVirglInit <- if features &&& 16 <> 0 then virgl else 0
+    struct (virgl <> 0, venus)
 
 let private vgpuWriteFlush (x: int) (y: int) (w: int) (h: int) =
     let cmd = vgpuCmdBuf
@@ -455,6 +496,14 @@ let private vgpu3dFence size =
     vgpuFence ()
     vgpu3dFinish size
 
+let private vgpu3dCreateContext context init =
+    let cmd = vgpu3dStart 0x200 context
+    kZero (kAdd cmd 24<bytes>) 72<bytes>
+    kWr32 cmd 24<bytes> 3
+    kWr32 cmd 28<bytes> init
+    kWr32 cmd 32<bytes> 0x544252
+    vgpu3dFinish 96<bytes>
+
 let private vgpu3dResource id target format bind width height =
     let cmd = vgpu3dStart 0x204 0
     kWr32 cmd 24<bytes> id
@@ -468,21 +517,88 @@ let private vgpu3dResource id target format bind width height =
     kZero (kAdd cmd 56<bytes>) 16<bytes>
     vgpu3dFinish 72<bytes>
 
-let private vgpu3dBind id =
-    let cmd = vgpu3dStart 0x202 1
+let private vgpu3dContextResource op context id =
+    let cmd = vgpu3dStart op context
     kWr32 cmd 24<bytes> id
     kWr32 cmd 28<bytes> 0
     vgpu3dFinish 32<bytes>
 
-let private vgpu3dSubmit (words: int[]) =
+let private vgpu3dBind id = vgpu3dContextResource 0x202 1 id
+
+let private vgpuSubmitContext context (words: int[]) =
     if words.Length = 0 || words.Length > RENDER_MAX_SUBMIT_BYTES / 4 then false
     else
-        let cmd = vgpu3dStart 0x207 1
+        let cmd = vgpu3dStart 0x207 context
         kWr32 cmd 24<bytes> (words.Length * 4)
         kWr32 cmd 28<bytes> 0
         for i = 0 to words.Length - 1 do
             kWr32 cmd (32<bytes> + i * 4<bytes>) words.[i]
-        vgpu3dFence (32<bytes> + words.Length * 4<bytes>)
+        vgpuFence ()
+        // Venus CPU timeline zero, not the unrelated default GL fence.
+        if context = 2 then kWr32 cmd 4<bytes> 3
+        vgpu3dFinish (32<bytes> + words.Length * 4<bytes>)
+
+let private vgpu3dSubmit words = vgpuSubmitContext 1 words
+
+// VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, VIRTIO_GPU_SHM_ID_HOST_VISIBLE.
+// Size BARs before enabling the queue. Map only the first page and only
+// access it between successful RESOURCE_MAP_BLOB and RESOURCE_UNMAP_BLOB.
+let private vgpuHostWindow bdf =
+    let mutable ptr = pciRd8 bdf 0x34<regoff> &&& 0xfc
+    let mutable remaining = 48
+    let mutable window = mmioOf 0L
+    while ptr >= 0x40 && remaining > 0 && window = mmioOf 0L do
+        let cap = ptr * 1<regoff>
+        if ptr <= 0xe8 && pciRd8 bdf cap = 9 && pciRd8 bdf (cap + 2<regoff>) >= 24 &&
+           pciRd8 bdf (cap + 3<regoff>) = 8 && pciRd8 bdf (cap + 5<regoff>) = 1 then
+            let index = pciRd8 bdf (cap + 4<regoff>)
+            let bar = pciBarOf bdf index
+            if index < 6 && barIsMem bar && (index < 5 || not (barIs64 bar)) then
+                let offset = u32ToI64 (pciRd32 bdf (cap + 8<regoff>)) ||| (int64 (pciRd32 bdf (cap + 16<regoff>)) <<< 32)
+                let length = u32ToI64 (pciRd32 bdf (cap + 12<regoff>)) ||| (int64 (pciRd32 bdf (cap + 20<regoff>)) <<< 32)
+                let baseAddr = int64 (barPhys bar)
+                if baseAddr > 0L && vgpuShmWindowValid (int64 (barBytes bar)) offset length &&
+                   baseAddr <= 0x7fffffffffffffffL - offset - 4095L then
+                    let start = paddrOf (baseAddr + offset)
+                    if pageMapIdentityRangeP start 4096 <> 0 then window <- mmioOf (int64 (kvaOfPaddr start))
+        ptr <- pciRd8 bdf (cap + 1<regoff>) &&& 0xfc
+        remaining <- remaining - 1
+    window
+
+// Boot owns the queue exclusively. A separate ID from scanout and VirGL
+// lets a rejected teardown leave its blob quarantined until device reset.
+let private vgpuProbeVenus window =
+    let id = 0x7ffffffe
+    let mutable version = 0
+    if vgpu3dCreateContext 2 4 then
+        let cmd = vgpu3dStart 0x10c 2
+        kWr32 cmd 24<bytes> id
+        kWr32 cmd 28<bytes> 2    // HOST3D
+        kWr32 cmd 32<bytes> 1    // USE_MAPPABLE
+        kWr32 cmd 36<bytes> 0
+        kWr64 cmd 40<bytes> 0L   // Venus shared memory blob
+        kWr64 cmd 48<bytes> 4096L
+        let created = vgpu3dFinish 56<bytes>
+        let attached = created && vgpu3dContextResource 0x202 2 id
+        let mutable closed = true
+        if attached then
+            vgpu3dStart 0x208 0 |> ignore
+            kWr32 cmd 24<bytes> id
+            kWr32 cmd 28<bytes> 0
+            kWr64 cmd 32<bytes> 0L
+            if vgpuCmd 40<bytes> 32<bytes> = 0x1106 then
+                for i = 0 to 4 do regWr32 window (i * 4<regoff>) 0
+                if vgpuSubmitContext 2 (vgpuVenusVersionWords id) then
+                    version <- vgpuVenusReply (regRd32 window 0<regoff>) (regRd32 window 4<regoff>)
+                                   (regRd32 window 8<regoff>) (regRd32 window 12<regoff>) (regRd32 window 16<regoff>)
+                if vgpuControlLive then closed <- vgpu3dContextResource 0x209 0 id
+            if vgpuControlLive && not (vgpu3dContextResource 0x203 2 id) then closed <- false
+        if vgpuControlLive then
+            vgpu3dStart 0x201 2 |> ignore
+            if not (vgpu3dFinish 24<bytes>) then closed <- false
+        if created && not (vgpuReleaseResource id kptrNull 0<pages>) then closed <- false
+        if not closed || not vgpuControlLive then version <- 0
+    version
 
 let private vgpu3dTransfer op id w h =
     let cmd = vgpu3dStart op 1
@@ -602,11 +718,7 @@ let private vgpuRenderSolidsLocked (seam: RenderTable) (client: int) buf clear (
                     // resources own disjoint slices of a single zeroed allocation.
                     let texHandles = Array.create commands.Length -1
                     let mutable texCount = 0
-                    let cmd = vgpu3dStart 0x200 1
-                    kZero (kAdd cmd 24<bytes>) 72<bytes>
-                    kWr32 cmd 24<bytes> 3
-                    kWr32 cmd 32<bytes> 0x544252
-                    let context = vgpu3dFinish 96<bytes>
+                    let context = vgpu3dCreateContext 1 vgpuVirglInit
                     let target = context && vgpu3dResource 3 2 (renderVirglFormat RENDER_FMT_BGRA8_UNORM) 0x40002 160 120
                     let vertices = target && vgpu3dResource 4 0 (renderVirglFormat RENDER_FMT_R8_UNORM) 16 vertBytes 1
                     let mutable ready = vertices && vgpuAttach 3 fb bytes && vgpu3dBind 3 && vgpu3dBind 4
@@ -742,7 +854,7 @@ let private vgpuSubmitUser3dForUnlocked
     let nRes = resources.Length
     if not vgpuVirgl || not (vgpuTakeControl ()) then RENDER_ERR_RETIRED
     elif nRes < 1 || nRes > RENDER_MAX_USER3D_RESOURCES then RENDER_ERR_BAD_ARG
-    elif words.Length < 1 || words.Length * 4 > RENDER_MAX_SUBMIT_BYTES then RENDER_ERR_BAD_BOUNDS
+    elif words.Length < 1 || words.Length > RENDER_MAX_SUBMIT_BYTES / 4 then RENDER_ERR_BAD_BOUNDS
     elif readbackResIdx < -1 || readbackResIdx >= nRes then RENDER_ERR_BAD_ARG
     else
         let mutable valid = true
@@ -759,7 +871,6 @@ let private vgpuSubmitUser3dForUnlocked
                 valid <- false; err <- RENDER_ERR_BAD_BOUNDS
         let mutable backingBytes = 0L
         let sliceOff = Array.create nRes -1
-        let sliceSize = Array.create nRes 0
         let mutable i = 0
         while valid && i < nRes do
             let r = resources.[i]
@@ -779,13 +890,13 @@ let private vgpuSubmitUser3dForUnlocked
                 elif r.UploadOffset < 0 || int64 r.UploadOffset + int64 r.UploadBytes > int64 uploadLen || r.UploadBytes > r.ByteSize then
                     valid <- false; err <- RENDER_ERR_BAD_BOUNDS
             if valid && (r.UploadBytes > 0 || i = readbackResIdx) then
-                let aligned = (r.ByteSize + 4095) &&& ~~~4095
-                if backingBytes + int64 aligned > 16L * 1024L * 1024L then
+                let aligned = (int64 r.ByteSize + 4095L) &&& ~~~4095L
+                if r.ByteSize <= 0 || (r.Target = RENDER_TARGET_BUFFER && r.UploadBytes > r.Width) ||
+                   backingBytes + aligned > 16L * 1024L * 1024L then
                     valid <- false; err <- RENDER_ERR_BAD_BOUNDS
                 else
                     sliceOff.[i] <- int backingBytes
-                    sliceSize.[i] <- aligned
-                    backingBytes <- backingBytes + int64 aligned
+                    backingBytes <- backingBytes + aligned
             i <- i + 1
         if not valid then err
         else
@@ -834,12 +945,7 @@ let private vgpuSubmitUser3dForUnlocked
                         destroyHandles ()
                         RENDER_ERR_TABLE_FULL
                     else
-                        let cmd = vgpu3dStart 0x200 1
-                        kZero (kAdd cmd 24<bytes>) 72<bytes>
-                        kWr32 cmd 24<bytes> 5
-                        kWr32 cmd 32<bytes> 0x525355
-                        kWr32 cmd 36<bytes> 0x4433
-                        let context = vgpu3dFinish 96<bytes>
+                        let context = vgpu3dCreateContext 1 vgpuVirglInit
                         let mutable ready = context
                         let createdDev = Array.create nRes 0
                         let mutable devCreated = 0
@@ -1148,7 +1254,7 @@ let private vgpuRouteCommands bus dev func =
                     vgpuCommandWake <- 0<irqwait>
     vgpuWake <> 0<irqwait>
 
-let private vgpuSetupDisplay (qSize: int) (virgl: bool) =
+let private vgpuSetupDisplay (qSize: int) features window =
     let struct (display, dispW, dispH) = vgpuGetDisplay ()
     if display <> vgpuDisplayInfo then
         vgpuReportFailure "GET_DISPLAY_INFO" display
@@ -1181,8 +1287,16 @@ let private vgpuSetupDisplay (qSize: int) (virgl: bool) =
         0
     else
     let ready = vgpuAttach vgpuResource backing fbBytes && vgpuSetScanout vgpuResource w h
-    if ready && virgl then vgpuProbeCapset ()
-    vgpuVirgl <- ready && virgl && vgpuControlLive
+    vgpuVirgl <- false
+    vgpuVenusVersion <- 0
+    if ready && features &&& 1 <> 0 then
+        let struct (virgl, venus) = vgpuProbeCapsets features
+        if venus && vgpuControlLive && window <> mmioOf 0L then
+            vgpuVenusVersion <- vgpuProbeVenus window
+            putS "[GPU-V] Venus instance version="
+            putx32 vgpuVenusVersion
+            nl ()
+        vgpuVirgl <- virgl && vgpuControlLive
     if not ready || not vgpuControlLive then
         pageFreeContiguousK fb fbPages
         vgpuReleaseFailedSetup qSize backing fbPages
@@ -1221,14 +1335,15 @@ let private vgpuBackendInit () : int =
     if vgpuCmdBuf = kptrNull then 0
     else
     kZero (kAdd vgpuCmdBuf vgpuLockOff) 64<bytes>
-    // VIRTIO_F_VERSION_1 (high word bit 0), optional VIRGL (low word bit 0).
+    // VERSION_1 plus optional VIRGL, RESOURCE_BLOB and CONTEXT_INIT.
     let mutable cfg = regStruct<VirtioCommonCfg> vgpuCommon
     cfg.deviceStatus <- 0uy
-    let struct (negotiated, features) = virtioModernNegotiateM vgpuCommon 1 1
+    let struct (negotiated, features) = virtioModernNegotiateM vgpuCommon 0x19 1
     let virgl = features &&& 1 <> 0
     if virgl then putS "[GPU-V] VIRGL accepted\n"
     else putS "[GPU-V] VIRGL not offered (2D-only)\n"
     let bdf = bdfOf bus dev func
+    let window = if negotiated && features &&& 0x19 = 0x19 then vgpuHostWindow bdf else mmioOf 0L
     if negotiated && msixCount bdf > 0 && msixOn bdf then
         // Both queue and config must have a route before queue_enable.
         cfg.queueSelect <- 0s
@@ -1249,7 +1364,7 @@ let private vgpuBackendInit () : int =
     else
         cfg.deviceStatus <- 15uy
         vgpuControlLive <- true
-        vgpuSetupDisplay qSize virgl
+        vgpuSetupDisplay qSize features window
 
 // CPUs and the timer may be stopped, and an interrupted proc can own the
 // lock or command page. Never wait on either. A finite spin budget is the
@@ -1500,4 +1615,5 @@ let swGpuBind () =
     putS " stride="
     putd gpuFbStride
     nl ()
+#endif
 

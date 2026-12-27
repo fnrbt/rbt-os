@@ -107,6 +107,8 @@ type PmState() =
     /// Memory subsystem QGV / PSF GV points currently masked by the display
     /// (pcode ICL_PCODE_SAGV_DE_MEM_SS_CONFIG).
     member val QgvMask = 0u with get, set
+    /// Gen9 PCODE freezes the system agent at high frequency on disable.
+    member val SagvDisabled = false with get, set
     /// Display 14 PM Demand requests acknowledged by the Punit.
     member val PmDemandCount = 0 with get, set
     /// Power-on (reset) values of the display registers, captured before
@@ -131,6 +133,7 @@ type PmState() =
         this.FbcCleanFrames.[0] <- 0
         this.FbcCleanFrames.[1] <- 0
         this.QgvMask <- 0u
+        this.SagvDisabled <- false
         this.PmDemandCount <- 0
         this.WellState <- 0u
         this.Reported.Clear()

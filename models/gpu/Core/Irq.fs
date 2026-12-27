@@ -17,12 +17,23 @@ let pipePending (g: Gpu) (pipe: int) =
 /// DISPLAY_INT_CTL status bits (23:16).
 let intCtlStatus (g: Gpu) =
     let mutable s = 0u
-    for p in 0..3 do
+    let gen9 = g.Desc.GraphicsVer = 900
+    for p = 0 to (if gen9 then 2 else 3) do
         if pipePending g p then s <- s ||| I915_GEN11_DE_PIPE_BIT p
     if pending g I915_DE_PORT_IIR I915_DE_PORT_IER then s <- s ||| (1u <<< 20)
-    if pending g I915_DE_HPD_IIR I915_DE_HPD_IER then s <- s ||| (1u <<< 21)
+    if not gen9 && pending g I915_DE_HPD_IIR I915_DE_HPD_IER then s <- s ||| (1u <<< 21)
     if pending g I915_DE_MISC_IIR I915_DE_MISC_IER then s <- s ||| (1u <<< 22)
     if pending g 0xC4008 0xC400C then s <- s ||| (1u <<< 23)       // SDE (PCH)
+    // Before Gen11 DISPLAY_INT_CTL is the master itself, not a child
+    // routed via GFX_MSTR_IRQ. Status remains visible with bit 31 clear.
+    if gen9 then
+        // GEN8_MASTER_IRQ: RCS/BCS, VCS0/1, PM/GuC and VECS. The
+        // upper half of GT3 is reserved for watchdog events, not VECS.
+        for bank = 0 to 3 do
+            let offset = bank * 16
+            let gt = g.U32 (I915_GEN8_GT_IIR + offset) &&& g.U32 (I915_GEN8_GT_IER + offset)
+            if gt &&& 0xFFFFu <> 0u then s <- s ||| (1u <<< (bank * 2))
+            if bank < 3 && gt >>> 16 <> 0u then s <- s ||| (2u <<< (bank * 2))
     s
 
 let intCtlRead (g: Gpu) =
@@ -56,7 +67,8 @@ let tileRead (g: Gpu) =
 /// Re-evaluate the interrupt output; fire an MSI on a rising edge.
 let updateLine (g: Gpu) =
     let enabled =
-        if masterUnit g then g.U32 DG1_MSTR_TILE_INTR &&& DG1_MSTR_IRQ <> 0u
+        if g.Desc.GraphicsVer = 900 then g.U32 I915_GEN11_DISPLAY_INT_CTL &&& I915_GEN11_DE_INT_CTL_ENABLE_BIT <> 0u
+        elif masterUnit g then g.U32 DG1_MSTR_TILE_INTR &&& DG1_MSTR_IRQ <> 0u
         else g.U32 I915_GEN11_GFX_MSTR_IRQ &&& I915_GEN11_MASTER_IRQ_BIT <> 0u
     let level = enabled && unitPending g
     if level && not g.IrqLine then

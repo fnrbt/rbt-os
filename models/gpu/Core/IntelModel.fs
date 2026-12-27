@@ -78,8 +78,9 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
             let b = opts.StolenBase
             let lo = uint32 b &&& 0xFFF00000u ||| 1u      // bit 0: lock (BIOS sets it)
             for i in 0..3 do
-                c.[I915_GEN11_BSM_DW0 + i] <- byte (lo >>> (8 * i))
-                c.[I915_GEN11_BSM_DW0 + 4 + i] <- byte (uint32 (b >>> 32) >>> (8 * i))
+                if g.Desc.GraphicsVer >= 1100 then
+                    c.[I915_GEN11_BSM_DW0 + i] <- byte (lo >>> (8 * i))
+                    c.[I915_GEN11_BSM_DW0 + 4 + i] <- byte (uint32 (b >>> 32) >>> (8 * i))
                 c.[I915_BDSM + i] <- byte (lo >>> (8 * i))
         if ModelOptions.hasOpRegion opts then
             // ASLS: physical address of the ACPI IGD OpRegion.
@@ -119,6 +120,13 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
             if int64 I915_GGC_MMIO + 4L <= b.Length then b.PutU32(I915_GGC_MMIO, I915_GGC_MMIO_VALUE)
             // SKL_FUSE_STATUS: xelpd also reports PG6..PG9 (PW_A..PW_D).
             if g.Desc.PowerWells = Platform.XelpdWells || g.Desc.PowerWells = Platform.XelpdpWells then b.PutU32(0x42000, I915_ADLP_FUSE_STATUS)
+            if g.Desc.GraphicsVer = 900 then
+                // gen9_sseu_info_init: one slice, SS3 disabled, 3 x 8 EUs.
+                b.PutU32(0x9120, (1u <<< 25) ||| (8u <<< 20))
+                b.PutU32(0x9138, 0u)
+                b.PutU32(0xA26C, 3u <<< 1) // CTC_MODE: undivided 24 MHz crystal
+                for bank = 0 to 3 do b.PutU32(I915_GEN8_GT_IMR + 16 * bank, 0xFFFFFFFFu)
+                Execlists.reset g 1u
             // gen12_sseu_info_init: one slice, one bit per enabled DSS,
             // GEN11_EU_DISABLE = 0 (all eight EU pairs enabled per DSS).
             // icl_wa_init_mcr steers to the first set bit in this mask.
@@ -146,12 +154,16 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
                 b.PutU32(gt + Guc.DMA_GUC_WOPCM_OFFSET, (baseK * 1024u) ||| agent ||| 1u)
                 b.PutU32(gt + Guc.GUC_WOPCM_SIZE, (sizeK * 1024u) ||| 1u)
             if g.Desc.Laptop then
-                // Laptop BIOS programs the panel PWM from the VBT (200 Hz on
-                // the 19.2 MHz PCH raw clock) at its default level, output off
-                // until the panel sequence runs.
-                let period = 19200000u / uint32 Vbt.PwmHz
-                b.PutU32(Panel.BLC_FREQ Vbt.BlcController, period)
-                b.PutU32(Panel.BLC_DUTY Vbt.BlcController, period / 100u * 80u)
+                // BIOS default: 80% duty, output off until panel power-up.
+                // SPT counts in steps of 16 clocks at 24 MHz (SOUTH_CHICKEN1
+                // alternate granularity clear); CNP+ counts 19.2 MHz clocks.
+                let spt = g.Desc.DisplayVer = 9
+                let period = (if spt then 24000000u / 16u else 19200000u) / uint32 Vbt.PwmHz
+                let duty = period * 80u / 100u
+                if spt then b.PutU32(Panel.BLC_FREQ 0, (period <<< 16) ||| duty)
+                else
+                    b.PutU32(Panel.BLC_FREQ Vbt.BlcController, period)
+                    b.PutU32(Panel.BLC_DUTY Vbt.BlcController, duty)
             if int64 I915_DSMBASE_MMIO + 8L <= b.Length then b.PutU64(I915_DSMBASE_MMIO, 0UL)
             // External DP sink on DDI TC3: hot-plug live status in SDEISR
             // (lpt_digital_port_connected: SDEISR & pch_hpd[HPD_PORT_TC3],
@@ -161,7 +173,8 @@ type IntelGpuModel(opts: ModelOptions, log: string -> unit) =
             if g.Ext.IsSome && g.ExtDeHpdBit <> 0u then b.PutU32(0x44470, g.ExtDeHpdBit)
             if opts.StolenMb > 0 then
                 let top = opts.StolenBase + uint64 opts.StolenMb * 0x100000UL
-                if int64 I915_DSMBASE_MMIO + 8L <= b.Length then b.PutU64(I915_DSMBASE_MMIO, opts.StolenBase ||| 1UL)
+                if g.Desc.GraphicsVer >= 1100 && int64 I915_DSMBASE_MMIO + 8L <= b.Length then
+                    b.PutU64(I915_DSMBASE_MMIO, opts.StolenBase ||| 1UL)
                 // Top 1 MiB of DSM reserved (WOPCM), as firmware programs it.
                 if int64 I915_STOLEN_RESERVED + 8L <= b.Length then
                     b.PutU64(I915_STOLEN_RESERVED, (top - 0x100000UL) ||| 1UL)

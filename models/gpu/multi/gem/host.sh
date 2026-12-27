@@ -8,6 +8,7 @@
 # still samples a scanout.
 # DEV_ARG: comma list of options and subtests, e.g. "adlp,store,blit":
 #   adlp      ADL-P (8086:46A6, 128 MiB stolen) instead of ADL-S
+#   kbl       Kaby Lake-U GT2, engine discovery and checked MI stores only
 #   guc=N     i915 enable_guc=N (default: 0 on ADL-S; i915's own default on ADL-P)
 #   other words select gemtest subtests (default: all).
 # shellcheck source=/dev/null
@@ -25,6 +26,9 @@ gem_guc() {
 eval "gpu_model_args_base() $(declare -f gpu_model_args | tail -n +2)"
 gpu_model_args() {
     local a; a=$(gpu_model_args_base)
+    if gem_opt kbl; then
+        a="${a/--device 0x4680/--device 0x5916} --platform kbl --stolen-mb 128 --stolen-base $(printf '0x%x' $(( (LOW_RAM_MB - 128) << 20 )))"
+    fi
     if gem_opt adlp; then
         a="$a --platform adl-p --stolen-mb 128 --stolen-base $(printf '0x%x' $(( (LOW_RAM_MB - 128) << 20 )))"
     fi
@@ -33,6 +37,10 @@ gpu_model_args() {
 
 dev_prepare() {
     [[ $MODE = linux ]] || return 77
+    if gem_opt kbl && [[ $DEV_ARG != kbl ]]; then
+        echo "use gem:kbl alone; other workloads include Gen12 commands"
+        return 1
+    fi
     gcc -O2 -Wall -static -o "$DEV_DIR/drm_kms_probe" "$ROOT/scripts/drm_kms_probe.c" || return 1
     gcc -O2 -Wall -Wextra -static -o "$DEV_DIR/gemtest" "$DEV_HOOK_DIR/gemtest.c"
 }
@@ -59,5 +67,12 @@ dev_linux_check() {
     tail -3 "$DEV_DIR/verdict.txt"
     grep -q 'GEMTEST-END' "$DEV_DIR/gemtest.txt" || { echo "gemtest did not finish (pass=$pass fail=$fail)"; return 1; }
     (( fail == 0 && vrc == 0 )) || { echo "gem FAIL: $pass pass, $fail fail, verdict rc=$vrc"; return 1; }
+    if gem_opt kbl; then
+        local engine
+        for engine in rcs0 bcs0 vcs0 vecs0; do
+            grep -q "GEMTEST exec-store@$engine PASS " "$DEV_DIR/gemtest.txt" ||
+                { echo "missing KBL MI store: $engine"; return 1; }
+        done
+    fi
     echo "gem PASS: $pass subtests, strict verdict PASS"
 }

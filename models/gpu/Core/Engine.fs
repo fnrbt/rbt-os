@@ -300,10 +300,13 @@ let transconfWrite (g: Gpu) (reg: int) (pipe: int) (v: uint32) =
             Dg2Display.onPipeEnable g pipe
             g.ActivePipes.Add pipe |> ignore
     else
-        if ps.Enabled then Lint.onPipeOff g pipe
-        if ps.Enabled && g.ActivePipes.Count = 1 then g.BeforeLastPipeOff()
+        // A disabled TRANSCONF_A/B/C may share its pipe with the running
+        // eDP transcoder. Only an enabled -> disabled edge stops scanout.
+        let stopping = ps.Enabled && g.U32 reg &&& I915_TRANSCONF_ENABLE_BIT <> 0u
+        if stopping then Lint.onPipeOff g pipe
+        if stopping && g.ActivePipes.Count = 1 then g.BeforeLastPipeOff()
         g.Put(reg, v &&& ~~~I915_TRANSCONF_STATE_BIT)
-        if ps.Enabled then
+        if stopping then
             for plane in Seq.toArray ps.PendingFlips do Planes.latch g pipe plane false
             Timing.disable g pipe
             Psr.onPipeOff g pipe

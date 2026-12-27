@@ -147,9 +147,15 @@ let dpcd (g: Gpu) (k: DpSink) (a: int) : byte option =
 // ------------------------------------------------------------ interrupts
 
 let private irq (g: Gpu) (t: int) (bits: uint32) =
-    let latched = bits &&& ~~~(g.U32(IMR t)) &&& 7u
+    // Before TGL, the eDP transcoder and A/B/C share a single bank
+    // in that order, with eight bits reserved for each transcoder.
+    let legacy = g.Desc.DisplayVer = 9
+    let imr = if legacy then 0x64834 else IMR t
+    let iir = if legacy then 0x64838 else IIR t
+    let shift = if legacy && t < 3 then (t + 1) * 8 else 0
+    let latched = ((bits &&& 7u) <<< shift) &&& ~~~(g.U32 imr)
     if latched <> 0u then
-        g.Put(IIR t, g.U32(IIR t) ||| latched)
+        g.Put(iir, g.U32 iir ||| latched)
         if g.U32 DE_MISC_IMR &&& DE_EDP_PSR = 0u then
             g.Put(DE_MISC_IIR, g.U32 DE_MISC_IIR ||| DE_EDP_PSR)
         Irq.updateLine g

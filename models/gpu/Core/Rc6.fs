@@ -111,12 +111,13 @@ let access (g: Gpu) (_reg: int) = update g
 /// Before a forcewake request write: remember whether the GT was in RC6.
 let mutable private wasRc6 = false
 let beforeWrite (g: Gpu) (reg: int) =
-    if reg = 0xA188 || reg = 0xA278 || reg = 0xA540 || reg = 0xA548 || reg = 0xA560 then
+    if reg = 0xA188 || reg = 0xA278 || reg = 0xA270 || reg = 0xA540 || reg = 0xA548 || reg = 0xA560 then
         wasRc6 <- g.Pm.Gt.InRc6
 
 /// After a write: forcewake requests leaving RC6 ack after the exit latency.
 let afterWrite (g: Gpu) (reg: int) (v: uint32) =
-    match List.tryFind (fun (r, _) -> r = reg) I915_FORCEWAKE_REQ_ACK with
+    let domains = if g.Desc.GraphicsVer = 900 then I915_FORCEWAKE_REQ_ACK_GEN9 else I915_FORCEWAKE_REQ_ACK
+    match List.tryFind (fun (r, _) -> r = reg) domains with
     | Some (_, ack) ->
         let s = g.Pm.Gt
         let raised = (v >>> 16) &&& v &&& 0xFFFFu

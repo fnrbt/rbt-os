@@ -87,6 +87,7 @@ int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : "/dev/dri/card0";
     int hold_seconds = argc > 2 ? atoi(argv[2]) : 60;
+    int sync_only = argc > 3 && strcmp(argv[3], "--sync") == 0;
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "[kms] open %s failed: errno=%d (%s)\n", path, errno, strerror(errno));
@@ -282,9 +283,13 @@ int main(int argc, char **argv)
     memset(&flip, 0, sizeof(flip));
     flip.crtc_id = crtc_id;
     flip.fb_id = fb2.fb_id;
-    flip.flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC;
+    flip.flags = DRM_MODE_PAGE_FLIP_EVENT | (sync_only ? 0 : DRM_MODE_PAGE_FLIP_ASYNC);
     flip.user_data = 0xfeedbeef;
     if (do_ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip, "PAGE_FLIP") < 0) {
+        if (sync_only) {
+            flip_status = "failed";
+            goto hold;
+        }
         /* ASYNC flag isn't always supported; fall back to non-async. */
         flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
         if (do_ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip, "PAGE_FLIP(sync)") < 0) {

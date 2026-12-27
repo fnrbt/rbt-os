@@ -7,8 +7,10 @@ module FakeGpu.Display
 open System.Collections.Generic
 open FakeGpu.Regs
 
+let private forcewakeGen9 = dict I915_FORCEWAKE_REQ_ACK_GEN9
 let private forcewakeGen12 = dict I915_FORCEWAKE_REQ_ACK
 let private forcewakeMtl = dict I915_FORCEWAKE_REQ_ACK_MTL
+let private resetGen9 = HashSet I915_RESET_CTL_REGS_GEN9
 let private resetGen12 = HashSet I915_RESET_CTL_REGS
 let private resetMtl = HashSet I915_RESET_CTL_REGS_MTL
 let private wellFamily =
@@ -58,7 +60,7 @@ let private dbuf (g: Gpu) (reg: int) (v: uint32) =
 
 let private pcu (g: Gpu) (v: uint32) =
     if v &&& I915_PCU_READY <> 0u then
-        // The memory/SAGV commands (0x06/0x0D/0x0E/0x23) are answered before this
+        // The memory/SAGV commands (0x06/0x0D/0x0E/0x21/0x23) are answered before this
         // by PowerMgmt.write; TGL_PCODE_TCCOLD blocks / unblocks TC-cold
         // (data 0 = block; the answer, data 0 with EXIT_FAILED clear, is
         // success); any other command just completes.
@@ -130,8 +132,14 @@ let mcrSemaphoreRead (g: Gpu) (reg: int) =
 /// Handle a write to one of the handshake registers.  Returns false if `reg`
 /// is not one of them.
 let write (g: Gpu) (reg: int) (v: uint32) : bool =
-    let fw = if g.Desc.GraphicsVer >= 1270 then forcewakeMtl else forcewakeGen12
-    let reset = if g.Desc.GraphicsVer >= 1270 then resetMtl else resetGen12
+    let fw =
+        if g.Desc.GraphicsVer = 900 then forcewakeGen9
+        elif g.Desc.GraphicsVer >= 1270 then forcewakeMtl
+        else forcewakeGen12
+    let reset =
+        if g.Desc.GraphicsVer = 900 then resetGen9
+        elif g.Desc.GraphicsVer >= 1270 then resetMtl
+        else resetGen12
     let found, ack = fw.TryGetValue reg
     if found then forcewake g reg ack v; true
     elif reset.Contains reg then resetCtl g reg v; true
@@ -154,5 +162,8 @@ let write (g: Gpu) (reg: int) (v: uint32) : bool =
         | Some i when g.Desc.Laptop -> Panel.controlWrite g i (g.U32 reg) v
         | _ -> ppsCtl g reg v
         true
+    elif g.Desc.DisplayVer = 9 then
+        if reg = Panel.BLC_CTL 0 || reg = Panel.BLC_FREQ 0 then Panel.blcWrite g 0 reg v; true
+        else false
     elif (Panel.blcController reg).IsSome then Panel.blcWrite g (Panel.blcController reg).Value reg v; true
     else comboPhyGroup g reg v

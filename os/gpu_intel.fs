@@ -717,7 +717,7 @@ let intelLogFbs () =
 let intelAllocShadow () =
     intelShadowStride <- intelAlignUp (intelModeW * 4) 64
     let pages = (intelShadowStride * intelModeH + 4095) / 4096
-    let h = if intelGen = 12 && intelIsDgfx = 0 then bufAlloc (pages * 4096) else 0
+    let h = if (intelGen = 9 || intelGen = 12) && intelIsDgfx = 0 then bufAlloc (pages * 4096) else 0
     if h <> 0 && bufIsContig h = 1 then
         intelShadowBuf <- h
         intelShadow <- bufAddrPtr h
@@ -1164,7 +1164,11 @@ let intelInstallIsr (extra: KPtr) (extraBytes: int<bytes>) =
     if n < 0 || n > 3800 then 0
     else
         // Headless cold starts still need HPD but cannot access a pipe IIR.
-        let buf : byte[] = Array.zeroCreate ((if intelPipe >= 0 then 110 else 100) + n)
+        // Gen9 combines GT and display in GEN8_MASTER_IRQ. It has neither
+        // the Gen11 graphics master nor the TC/TBT hotplug registers.
+        let master = if intelGen = 9 then regDisplayIntCtl else regGfxMstrIrq
+        let hpdBytes = if intelGen = 9 then 0 else 44
+        let buf : byte[] = Array.zeroCreate ((if intelPipe >= 0 then 66 else 56) + hpdBytes + n)
         let mutable at = 0
         let emit v =
             buf.[at] <- byte (v &&& 255)
@@ -1181,7 +1185,7 @@ let intelInstallIsr (extra: KPtr) (extraBytes: int<bytes>) =
                 i <- i + 1
         emit 0x50; emit 0x51; emit 0x52; emit 0x48; emit 0xB9
         imm64 (int64 intelMmio)
-        emit 0xC7; emit 0x81; imm32 regGfxMstrIrq; imm32 0
+        emit 0xC7; emit 0x81; imm32 master; imm32 0
         if intelPipe >= 0 then
             emit 0x8B; emit 0x81; imm32 (regDePipeIir intelPipe)
             emit 0x89; emit 0x81; imm32 (regDePipeIir intelPipe)
@@ -1198,13 +1202,14 @@ let intelInstallIsr (extra: KPtr) (extraBytes: int<bytes>) =
             emit 0x23; emit 0x81; imm32 ier             // and eax,[rcx+ier]
             emit 0x89; emit 0x81; imm32 iir             // mov [rcx+iir],eax
             emit 0xF0; emit 0x09; emit 0x42; emit off   // lock or [rdx+off],eax
-        capture 0xC4008 0xC400C 16
-        capture regDeHpdIir regDeHpdIer 24
+        if intelGen <> 9 then
+            capture 0xC4008 0xC400C 16
+            capture regDeHpdIir regDeHpdIer 24
         let mutable i = 0
         while i < n do
             emit (kRd8 extra (i * 1<bytes>))
             i <- i + 1
-        emit 0xC7; emit 0x81; imm32 regGfxMstrIrq; imm32 (1 <<< 31)
+        emit 0xC7; emit 0x81; imm32 master; imm32 (1 <<< 31)
         emit 0x5A; emit 0x59; emit 0x58
         let code = gpuIrqCode intelLegacyIrq buf (rtIrqCounter intelFlipWake)
         gpuIrqInstall intelLegacyIrq intelMsiVector code
@@ -1241,12 +1246,18 @@ let intelIrqQuiesce () =
     intelWr 0xC400C<regoff> 0
 
 let intelIrqEnableDevice () =
-    intelIrqQuiesce ()
+    if intelGen = 9 then
+        intelWr (regDisplayIntCtl * 1<regoff>) 0
+        intelIrqQuiesceUnit regDePortIir regDePortIer
+        intelIrqQuiesceUnit regDeMiscIir regDeMiscIer
+        intelWr 0xC400C<regoff> 0
+        // Do not propagate firmware engine interrupts before GT installs
+        // its own IIR acknowledgement fragment and arms the engines.
+        for i = 0 to 3 do intelWr ((0x4430C + 16 * i) * 1<regoff>) 0
+    else intelIrqQuiesce ()
     if intelPipe >= 0 then intelWr ((regDePipeIer intelPipe) * 1<regoff>) (intelFlipBit ())
-    let mutable dc = mmioStruct<DisplayIntCtl> (intelAt regDisplayIntCtl)
-    dc.enable <- 1
-    let mutable m = mmioStruct<GfxMstrIrq> (intelAt regGfxMstrIrq)
-    m.master <- 1
+    intelWr (regDisplayIntCtl * 1<regoff>) (1 <<< 31)
+    if intelGen <> 9 then intelWr (regGfxMstrIrq * 1<regoff>) (1 <<< 31)
 
 let intelIrqTryEnable () =
     if intelMsiCap = 0 then
@@ -2432,6 +2443,75 @@ let intelPublish () =
     putd intelFbStride
     intelPutHex " draw fb=" (int (int64 (gpuFbK ())))   // low 32 bits, as before
     nl ()
+
+// Only after readPlane matched the live, linear firmware plane. Preserve
+// the link, timings, stride, panel controls and original aperture mapping.
+let intelAdoptGen9 pipe surface =
+    let bdf = bdfOf gpuPciBus gpuPciDev gpuPciFunc
+    if barBytes (pciBarOf bdf 0) >= int64 intelBar0Bytes * 1L<bytes> &&
+       pageMapIdentityRangeP gpuPciBar0P intelBar0Bytes = 1 then
+        intelGen <- 9
+        intelDisplayVer <- 9
+        intelSetBar0P gpuPciBar0P
+        intelReadGgc ()
+        intelPipe <- pipe
+        intelPlane <- 0
+        intelModeW <- gpuFbWidth
+        intelModeH <- gpuFbHeight
+        intelOrigSurf <- surface
+        intelOrigStrideBytes <- gpuFbStride
+        intelFbStride <- gpuFbStride
+        intelFbRows <- gpuFbHeight
+        intelFbBytes <- gpuFbStride * gpuFbHeight
+        intelFbPages <- (intelFbBytes + 4095) / 4096
+        // Never overwrite another firmware allocation, even a disabled
+        // plane. Only claim invalid PTEs below the GT reservation.
+        let span = intelFbPages * 4096
+        let limit = min 0x7FFFF000L (int64 (intelGgttLimit ()))
+        let mutable baseAddr = intelPickGgttBase ()
+        let mutable free = 0
+        while intelGgttBytes > 0 && free < 2 * intelFbPages &&
+              int64 baseAddr + 2L * int64 span <= limit do
+            if intelPteRd (baseAddr + free * 4096) &&& 1L = 0L then free <- free + 1
+            else
+                baseAddr <- baseAddr + (free + 1) * 4096
+                free <- 0
+        if free = 2 * intelFbPages then
+            intelIrqTryEnable ()
+            if intelMsiOn = 1 then
+                let a = pageAllocContiguousK intelFbPages
+                let b = pageAllocContiguousK intelFbPages
+                if kIsNull a || kIsNull b || intelAllocShadow () = 0 then
+                    if not (kIsNull a) then pageFreeContiguousK a (intelFbPages * 1<pages>)
+                    if not (kIsNull b) then pageFreeContiguousK b (intelFbPages * 1<pages>)
+                else
+                    pciEnableMemoryBusMaster gpuPciBus gpuPciDev gpuPciFunc
+                    intelFbGgtt0 <- baseAddr
+                    intelFbGgtt1 <- baseAddr + span
+                    intelFbCpu0 <- a
+                    intelFbCpu1 <- b
+                    intelFbPhys0 <- int64 (paddrOfKva a)
+                    intelFbPhys1 <- int64 (paddrOfKva b)
+                    kCopyRows intelShadow (intelShadowStride * 1<bytes>) (gpuFbK ()) (gpuFbStride * 1<bytes>) (gpuFbWidth * 4 * 1<bytes>) gpuFbHeight
+                    for slot = 0 to 1 do
+                        let fb = intelBufCpuK slot
+                        intelTileBox fb 0 0 intelModeW intelModeH 1
+                        gpuIntelFlushRange fb intelFbBytes
+                    intelSetupGgtt ()
+                    intelArmIrq ()
+                    let st = intelFlipTo 0
+                    if st <> 0 then
+                        let brightness = gpuBrightnessPct
+                        intelPublish ()
+                        gpuBrightnessPct <- brightness
+                    else
+                        // A late flip may still latch: keep the DMA pages
+                        // pinned and re-arm the original surface.
+                        intelWr ((regPlaneSurf pipe 0) * 1<regoff>) surface
+                        intelFlipPending <- -1
+        if intelDispOn = 0 then
+            putS "[GPU-INTEL] Gen9 retained firmware scanout\n"
+            if intelMsiOn = 0 then intelMmio <- mmioOf 0L
 
 let intelTakeover () =
     if intelDisplayVer >= 13 then intelDisplay13Init ()

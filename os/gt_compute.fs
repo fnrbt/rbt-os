@@ -59,6 +59,7 @@ let gkpCheck (p: int64[]) =
     if n < 32 then 0
     elif gkpDw p 0 <> gkpMagic || gkpDw p 1 <> 1 || gkpDw p 2 <> 128 then 0
     elif gkpDw p 3 <> n * 4 then 0
+    elif gkpDw p 5 <> (if gtIsGen9Device gpuPciDid then 900 else 1200) then 0
     elif gkpFnv p n <> gkpDw p gkpHChecksum then 0
     elif gkpDw p gkpHIsaOff + gkpDw p gkpHIsaBytes > n * 4 then 0
     elif gkpDw p gkpHIddOff + 32 > n * 4 then 0
@@ -96,9 +97,9 @@ let gtcE64 (pos: int[]) (b: KPtr) (v: int64) =
     gtcE pos b (int (v &&& 4294967295L))
     gtcE pos b (int (v >>> 32))
 
-let gtcSba (pos: int[]) (b: KPtr) (stateVa: GpuVa) (isaVa: GpuVa) =
+let gtcSba (pos: int[]) (b: KPtr) (stateVa: GpuVa) (isaVa: GpuVa) gen9 =
     let size = (0xFFFFF <<< 12) ||| 1
-    gtcE pos b (0x61010000 ||| 20)
+    gtcE pos b (0x61010000 ||| (if gen9 then 17 else 20))
     gtcE64 pos b 1L                                    // general state base 0 (modify)
     gtcE pos b 0                                       // stateless data port MOCS
     gtcE64 pos b (int64 stateVa ||| 1L)                // surface state base
@@ -111,8 +112,9 @@ let gtcSba (pos: int[]) (b: KPtr) (stateVa: GpuVa) (isaVa: GpuVa) =
     gtcE pos b size
     gtcE64 pos b 0L                                    // bindless surface (unmodified)
     gtcE pos b 0
-    gtcE64 pos b 0L                                    // bindless sampler
-    gtcE pos b 0
+    if not gen9 then
+        gtcE64 pos b 0L                                // bindless sampler
+        gtcE pos b 0
 
 let gtcPipeControl (pos: int[]) (b: KPtr) (flags: int) =
     gtcE pos b PIPE_CONTROL6
@@ -125,16 +127,20 @@ let gtcPipeControl (pos: int[]) (b: KPtr) (flags: int) =
 // Build the dispatch batch; returns its length in bytes.
 let gtcBuildBatch (b: KPtr) (p: int64[]) (stateVa: GpuVa) (isaVa: GpuVa) (groupsX: int) (curbeBytes: int) =
     let pos = Array.zeroCreate<int> 1
+    let gen9 = gkpDw p 5 = 900
+    if gen9 then gtcPipeControl pos b ((1 <<< 20) ||| (1 <<< 12) ||| (1 <<< 5))
     gtcE pos b 0x69040302                              // PIPELINE_SELECT GPGPU
     // CS stall | instruction cache invalidate | state cache invalidate | texture invalidate
     gtcPipeControl pos b ((1 <<< 20) ||| (1 <<< 11) ||| (1 <<< 2) ||| (1 <<< 10))
-    gtcSba pos b stateVa isaVa
-    // MEDIA_VFE_STATE: scratch enc, max threads (96 EUs x 7 - 1), 2 URB
+    gtcSba pos b stateVa isaVa gen9
+    // Stay below the physical thread count even on fused-down GT2 parts.
+    let threads = if gen9 then 56 else 96 * 7
+    // MEDIA_VFE_STATE: scratch enc, max threads minus one, 2 URB
     // entries of 2, CURBE allocation in 256-bit units.
     gtcE pos b (0x70000000 ||| 7)
     gtcE pos b (gkpDw p gkpHScratchEnc)
     gtcE pos b 0
-    gtcE pos b (((96 * 7 - 1) <<< 16) ||| (2 <<< 8))
+    gtcE pos b (((threads - 1) <<< 16) ||| (2 <<< 8))
     gtcE pos b 0
     gtcE pos b ((2 <<< 16) ||| ((curbeBytes + 31) / 32))
     gtcE pos b 0

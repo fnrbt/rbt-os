@@ -122,6 +122,14 @@ static void t_basic(void) {
 static void t_store(void) {
     struct bo bb, data; bo_new(&bb, 4096, A_BATCH); bo_new(&data, 4096, A_DATA);
     for (int i = 0; i < NRINGS; i++) {
+        if (rings[i].flags == (I915_EXEC_BSD | I915_EXEC_BSD_RING2)) {
+            int available = 0;
+            struct drm_i915_getparam param = { .param = I915_PARAM_HAS_BSD2, .value = &available };
+            if (!ioctl(fd, DRM_IOCTL_I915_GETPARAM, &param) && !available) {
+                result("exec-store@vcs1", -1, "no second video engine");
+                continue;
+            }
+        }
         uint32_t *b = bb.map, k = 0, v = 0xC0DE0000u | i;
         uint64_t a = A_DATA + 4 * i;
         b[k++] = MI_SDI | 2; b[k++] = (uint32_t)a; b[k++] = a >> 32; b[k++] = v;

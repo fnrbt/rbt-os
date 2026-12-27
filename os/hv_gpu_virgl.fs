@@ -164,6 +164,7 @@ let defaultMaxHostBytes = 96L * 1024L * 1024L
 let defaultMaxCmdBufBytes = 256 * 1024
 let private maxMsaaSamples = 16u
 let private bytesPerPixel = 4
+let private elementBytes target = if target = PIPE_BUFFER then 1 else bytesPerPixel
 
 // ============================================================================
 // Pure little-endian codecs & buffer helpers
@@ -797,6 +798,7 @@ let private computeResourceBytes
     (lastLevel: int)
     : int64 =
     let isArr = isArrayTarget target
+    let unitBytes = int64 (elementBytes target)
     let mutable total = 0L
     let mutable lvl = 0
     let mutable ok = true
@@ -804,9 +806,9 @@ let private computeResourceBytes
         let lw = int64 (mipDim w lvl)
         let lh = int64 (mipDim h lvl)
         let lz = if isArr then int64 arraySize else int64 (mipDim d lvl)
-        if lw > limit / int64 bytesPerPixel then ok <- false
+        if lw > limit / unitBytes then ok <- false
         else
-            let rowBytes = lw * int64 bytesPerPixel
+            let rowBytes = lw * unitBytes
             if lh > limit / rowBytes then ok <- false
             else
                 let sliceBytes = rowBytes * lh
@@ -833,7 +835,7 @@ let private levelByteOffset (r: VirglResource) (level: int) : int64 =
 let private pixelByteOffset (r: VirglResource) (level: int) (x: int) (y: int) (z: int) : int =
     let lw, lh, _ = levelDims r level
     let baseOff = levelByteOffset r level
-    int (baseOff + (int64 z * int64 lh + int64 y) * int64 lw * int64 bytesPerPixel + int64 x * int64 bytesPerPixel)
+    int (baseOff + ((int64 z * int64 lh + int64 y) * int64 lw + int64 x) * int64 (elementBytes r.Target))
 
 // Overflow-safe box check against level dimensions (uint32 subtraction prevents wrap).
 let private isBoxInBounds (b: VirglBox) (lw: int) (lh: int) (lz: int) : bool =
@@ -846,6 +848,7 @@ let private isBoxInBounds (b: VirglBox) (lw: int) (lh: int) (lz: int) : bool =
 
 // Compute validated (rowBytes, rowStride, sliceStride, totalExtent) in uint64, overflow-safe.
 let private computeTransferLayout
+    (target: int)
     (b: VirglBox)
     (stride: uint32)
     (layerStride: uint32)
@@ -857,33 +860,19 @@ let private computeTransferLayout
         let backingU = uint64 backingLen
         if offset > backingU then None
         else
-            let rowBytesU = uint64 b.W * uint64 bytesPerPixel
+            let rowBytesU = uint64 b.W * uint64 (elementBytes target)
             let rowStrideU = if stride = 0u then rowBytesU else uint64 stride
-            if rowStrideU < rowBytesU || rowStrideU > backingU then None
+            // Padding after the final row/slice is not accessed. The products
+            // fit in uint64: stride is u32 or a resource row, height is u32.
+            let minSlice = rowStrideU * uint64 b.H
+            let sliceStrideU = if layerStride = 0u then minSlice else uint64 layerStride
+            let sliceExtent = minSlice - rowStrideU + rowBytesU
+            let available = backingU - offset
+            if rowStrideU < rowBytesU || sliceStrideU < sliceExtent || sliceExtent > available ||
+               uint64 (b.D - 1u) > (available - sliceExtent) / sliceStrideU then None
             else
-                let hU = uint64 b.H
-                let minSliceU = if hU = 0UL then 0UL else if rowStrideU > backingU / hU then backingU + 1UL else rowStrideU * hU
-                if minSliceU > backingU then None
-                else
-                    let sliceStrideU = if layerStride = 0u then minSliceU else uint64 layerStride
-                    if sliceStrideU < minSliceU || sliceStrideU > backingU then None
-                    else
-                        let dMinus1 = uint64 b.D - 1UL
-                        let hMinus1 = uint64 b.H - 1UL
-                        if dMinus1 > 0UL && sliceStrideU > backingU / dMinus1 then None
-                        else
-                            let zSpan = dMinus1 * sliceStrideU
-                            if hMinus1 > 0UL && rowStrideU > backingU / hMinus1 then None
-                            else
-                                let ySpan = hMinus1 * rowStrideU
-                                if zSpan > backingU - ySpan then None
-                                else
-                                    let yzSpan = zSpan + ySpan
-                                    if rowBytesU > backingU - yzSpan then None
-                                    else
-                                        let extent = yzSpan + rowBytesU
-                                        if extent > backingU - offset then None
-                                        else Some (int rowBytesU, int64 rowStrideU, int64 sliceStrideU, extent)
+                let extent = uint64 (b.D - 1u) * sliceStrideU + sliceExtent
+                Some (int rowBytesU, int64 rowStrideU, int64 sliceStrideU, extent)
 
 let private clearObjectRefsFromContext (c: VirglContext) (handle: uint32) (objType: int) : unit =
     if objType >= 0 && objType <= VIRGL_OBJECT_MAX && c.BoundObjects.[objType] = handle then
@@ -965,6 +954,8 @@ let private requireCtxAndAttachedRes (s: VirglState) (ctxId: uint32) (resId: uin
 
 let handleCtxCreate (s: VirglState) (ctxId: uint32) (contextInit: uint32) (debugName: string) : int =
     if ctxId = 0u || findCtxIdx s ctxId >= 0 then VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
+    // The emulated device negotiates VIRGL only, not CONTEXT_INIT.
+    elif contextInit <> 0u then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     elif debugName.Length > VIRTIO_GPU_MAX_DEBUG_NAME then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     else
         let slot = findFreeCtxIdx s
@@ -1031,9 +1022,10 @@ let handleResourceCreate3D
     : int =
     if resId = 0u || findResIdx s resId >= 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
     elif target > uint32 PIPE_TEXTURE_CUBE_ARRAY then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-    elif not (isFormatSupported (int format)) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+    elif target = uint32 PIPE_BUFFER && format <> 64u then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+    elif target <> uint32 PIPE_BUFFER && not (isFormatSupported (int format)) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     elif width = 0u || height = 0u || depth = 0u || arraySize = 0u then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-    elif width > uint32 s.Limits.MaxWidth
+    elif (target <> uint32 PIPE_BUFFER && width > uint32 s.Limits.MaxWidth) || width > 0x7fffffffu
          || height > uint32 s.Limits.MaxHeight
          || depth > uint32 s.Limits.MaxDepth
          || arraySize > uint32 s.Limits.MaxArraySize
@@ -1074,7 +1066,7 @@ let handleResourceCreate3D
                         (int depth)
                         (int arraySize)
                         (int lastLevel)
-                if totalBytes < 0L || totalBytes > s.Limits.MaxHostBytes - s.HostBytes then
+                if totalBytes < 0L || totalBytes > 0x7fffffffL || totalBytes > s.Limits.MaxHostBytes - s.HostBytes then
                     VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY
                 else
                     let r = s.Resources.[slot]
@@ -1150,7 +1142,7 @@ let private transfer3DImpl
             if not (isBoxInBounds box lw lh lz) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
             elif box.W = 0u || box.H = 0u || box.D = 0u then VIRTIO_GPU_RESP_OK_NODATA
             else
-                match computeTransferLayout box stride layerStride (int64 guestBuf.Length) offset with
+                match computeTransferLayout r.Target box stride layerStride (int64 guestBuf.Length) offset with
                 | None -> VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
                 | Some (rowBytes, rowStride, sliceStride, _) ->
                     let bx = int box.X
@@ -1242,6 +1234,8 @@ let private validateCommandFraming (words: uint32[]) : int =
                     len >= 11
                 elif ccmd = VIRGL_CCMD_BLIT then
                     len = 21
+                elif ccmd = VIRGL_CCMD_RESOURCE_COPY_REGION then
+                    len = 13 && objType = 0
                 elif ccmd = VIRGL_CCMD_END_TRANSFERS then
                     len = 0
                 else
@@ -1268,7 +1262,7 @@ let private execCreateObject (s: VirglState) (c: VirglContext) (objType: int) (w
                 let lastLayer = int ((layerWord >>> 16) &&& 0xFFFFu)
                 let ri = findResIdx s resId
                 if ri < 0 || findAttachSlot c resId < 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
-                elif not (isFormatSupported fmt) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+                elif s.Resources.[ri].Target = PIPE_BUFFER || not (isFormatSupported fmt) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
                 else
                     let r = s.Resources.[ri]
                     let maxLayer = if isArrayTarget r.Target then r.ArraySize else mipDim r.Depth (int level)
@@ -1495,7 +1489,7 @@ let private execInlineWrite (s: VirglState) (c: VirglContext) (words: uint32[]) 
             else
                 let dataWords = len - 11
                 let dataBytes = int64 dataWords * 4L
-                match computeTransferLayout box stride layerStride dataBytes 0UL with
+                match computeTransferLayout r.Target box stride layerStride dataBytes 0UL with
                 | None -> VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
                 | Some (rowBytes, rowStride, sliceStride, _) ->
                     let bx = int box.X
@@ -1518,6 +1512,47 @@ let private execInlineWrite (s: VirglState) (c: VirglContext) (words: uint32[]) 
                             y <- y + 1
                         z <- z + 1
                     VIRTIO_GPU_RESP_OK_NODATA
+
+// RESOURCE_COPY_REGION is a raw copy, not a format-converting BLIT. Reject
+// overlapping boxes in one subresource rather than partially overwriting it.
+let private execCopyRegion (s: VirglState) (c: VirglContext) (words: uint32[]) (p: int) =
+    let dstId = words.[p]
+    let srcId = words.[p + 5]
+    let di = findResIdx s dstId
+    let si = findResIdx s srcId
+    if di < 0 || si < 0 || findAttachSlot c dstId < 0 || findAttachSlot c srcId < 0 then
+        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+    else
+        let dst = s.Resources.[di]
+        let src = s.Resources.[si]
+        let dl = words.[p + 1]
+        let sl = words.[p + 6]
+        if dl > uint32 dst.LastLevel || sl > uint32 src.LastLevel || src.Format <> dst.Format ||
+           src.NrSamples <> dst.NrSamples then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+        else
+            let box i =
+                { X = words.[i]; Y = words.[i + 1]; Z = words.[i + 2]
+                  W = words.[p + 10]; H = words.[p + 11]; D = words.[p + 12] }
+            let a = box (p + 7)
+            let b = box (p + 2)
+            let sw, sh, sd = levelDims src (int sl)
+            let dw, dh, dd = levelDims dst (int dl)
+            if not (isBoxInBounds a sw sh sd && isBoxInBounds b dw dh dd) ||
+               a.W = 0u || a.H = 0u || a.D = 0u ||
+               (si = di && sl = dl && a.X < b.X + b.W && b.X < a.X + a.W &&
+                a.Y < b.Y + b.H && b.Y < a.Y + a.H && a.Z < b.Z + b.D && b.Z < a.Z + a.D) then
+                VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+            else
+                let row = int a.W * elementBytes src.Target
+                let srcStart = pixelByteOffset src (int sl) (int a.X) (int a.Y) (int a.Z)
+                let dstStart = pixelByteOffset dst (int dl) (int b.X) (int b.Y) (int b.Z)
+                let srcPitch = sw * elementBytes src.Target
+                let dstPitch = dw * elementBytes dst.Target
+                for z = 0 to int a.D - 1 do
+                    for y = 0 to int a.H - 1 do
+                        copyBytes src.Pixels (srcStart + (z * sh + y) * srcPitch)
+                                  dst.Pixels (dstStart + (z * dh + y) * dstPitch) row
+                VIRTIO_GPU_RESP_OK_NODATA
 
 let private execBlit (s: VirglState) (c: VirglContext) (words: uint32[]) (p: int) : int =
     let s0 = words.[p]
@@ -1552,7 +1587,8 @@ let private execBlit (s: VirglState) (c: VirglContext) (words: uint32[]) (p: int
     else
         let dstR = s.Resources.[dstRi]
         let srcR = s.Resources.[srcRi]
-        if dstLevel > uint32 dstR.LastLevel || srcLevel > uint32 srcR.LastLevel then
+        if dstR.Target = PIPE_BUFFER || srcR.Target = PIPE_BUFFER ||
+           dstLevel > uint32 dstR.LastLevel || srcLevel > uint32 srcR.LastLevel then
             VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
         else
             let dLvl = int dstLevel
@@ -1724,6 +1760,8 @@ let handleSubmit3D (s: VirglState) (ctxId: uint32) (words: uint32[]) : int =
                     rc <- execInlineWrite s c words p len
                 elif ccmd = VIRGL_CCMD_BLIT then
                     rc <- execBlit s c words p
+                elif ccmd = VIRGL_CCMD_RESOURCE_COPY_REGION then
+                    rc <- execCopyRegion s c words p
                 elif ccmd = VIRGL_CCMD_END_TRANSFERS then
                     c.EndTransfersCount <- c.EndTransfersCount + 1
                     rc <- VIRTIO_GPU_RESP_OK_NODATA
@@ -1907,7 +1945,7 @@ let readPixelRaw (s: VirglState) (resId: uint32) (level: int) (x: int) (y: int) 
     if ri < 0 then None
     else
         let r = s.Resources.[ri]
-        if level < 0 || level > r.LastLevel then None
+        if r.Target = PIPE_BUFFER || level < 0 || level > r.LastLevel then None
         else
             let lw, lh, lz = levelDims r level
             if x < 0 || y < 0 || z < 0 || x >= lw || y >= lh || z >= lz then None

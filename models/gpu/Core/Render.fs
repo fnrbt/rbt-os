@@ -1440,7 +1440,14 @@ let private draw (d: Draw) (c: uint32[]) (len: int) (readReg: int -> uint32) : i
     let sm = d.St.Pkt "3DSTATE_SAMPLE_MASK"
     if not (isNull sm) && sm.Length > 1 && sm.[1] &&& 1u = 0u then gap d "sample_mask" ($"0x{sm.[1]:x}")
     let vcp = d.St.Pkt "3DSTATE_VF_COMPONENT_PACKING"
-    if not (isNull vcp) && vcp |> Array.skip 1 |> Array.exists (fun v -> v <> 0u) then gap d "vf_component_packing" ""
+    // Each nibble enables XYZW for one vertex element. A full mask for
+    // every valid element (including i915's null state) keeps vec4 slots
+    // unchanged. Disabled trailing elements do not consume an attribute.
+    if not (isNull vcp) && vcp.Length = 5 && (vcp.[1] ||| vcp.[2] ||| vcp.[3] ||| vcp.[4]) <> 0u then
+        for e = 0 to min 32 (d.St.Ve.Length / 2) - 1 do
+            if bit d.St.Ve.[2 * e] 25 then
+                let mask = (vcp.[1 + e / 8] >>> (4 * (e % 8))) &&& 15u
+                if mask <> 15u then gap d "vf_component_packing" ($"element {e}, mask 0x{mask:x}")
     let wm1 = pkt d "3DSTATE_WM" 1
     if bit wm1 4 then gap d "polygon_stipple" ""
     if bit wm1 3 then gap d "line_stipple" ""

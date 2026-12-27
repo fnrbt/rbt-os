@@ -7,6 +7,7 @@
 # reference (fw_cfg opt/fsc/gttest -> "[GT-T] ..." lines), with HWLINT 0 and
 # the model's own GT log as a second witness.
 # DEV_ARG: comma list: adlp (ADL-P 8086:46A6 + 128 MiB stolen instead of ADL-S),
+# platform=kbl (Kaby Lake-U 8086:5916, ELSP, RCS + BCS, no VCS/LMEM),
 # display (scoped fill/copy/scanout, denial and recovery), xtiled or ytiled (scanout seed).
 # FAKEGPU_GUC_TRACE=1 additionally checks the GuC's BCS run/deregister trace.
 # Linux mode is SKIP: the i915 side of the GT is the "gem" hook (track G3).
@@ -27,10 +28,17 @@ eval "gpu_model_args_base() $(declare -f gpu_model_args | tail -n +2)"
 gpu_model_args() {
     local a; a=$(gpu_model_args_base)
     if gt_opt adlp && [[ $a != *"--platform"* ]]; then a="$a --platform adl-p"; fi
+    if gt_opt platform=kbl; then a="${a/--device 0x4680/--device 0x5916} --platform kbl"; fi
     echo "$a"
 }
 dev_check_available() {
     [[ $MODE = os ]] || { echo "linux side is the gem hook"; return 1; }
+    if gt_opt platform=kbl && { gt_opt adlp || gt_opt ytiled || gt_opt nofw; }; then
+        echo "KBL requires ELSP and linear or X-tiled firmware scanout"; return 1
+    fi
+    if [[ $DEV_ARG == *platform=* ]] && ! gt_opt platform=kbl; then
+        echo "unsupported gt platform: $DEV_ARG"; return 1
+    fi
     [[ -r "$GPU_MODEL_SO" ]] || { echo "no GPU model .so ($GPU_MODEL_SO)"; return 1; }
 }
 gt_fw_names() { if gt_opt adlp && ! gt_opt nofw; then echo i915/adlp_guc_70.bin i915/tgl_huc.bin; fi; }
@@ -49,6 +57,11 @@ gt_fw_disk() {
 }
 dev_os_qemu_args() {
     dev_qemu_args
+    # TCG's default qemu64 lacks instructions used by the desktop EFI.
+    # Explicit EXTRA_QEMU_ARGS (e.g. -cpu host for KVM) take precedence.
+    if [[ " ${EXTRA_QEMU_ARGS:-} " != *" -cpu "* ]]; then
+        printf '%s\n' -cpu max
+    fi
     if gt_opt display; then
         printf '%s\n' -fw_cfg name=opt/fsc/compblit-test,string=1
     else
@@ -60,13 +73,23 @@ dev_os_done() {
     if gt_opt display; then echo '\[GPU-INTEL-T\].* (PASS|FAIL)|GT\] init FAILED'
     else echo '\[GT-T\] done pass=|GT\] init FAILED'; fi
 }
-dev_os_env() { echo OS_TIMEOUT=300; echo POST_READY_MAX=240; }
+# The desktop scheduler stalls before driver dispatch under shift=1,sleep=off.
+dev_os_env() { echo ICOUNT=off; echo OS_TIMEOUT=300; echo POST_READY_MAX=240; }
 dev_linux_check() { echo "linux side: see the gem hook"; return 77; }
 
 dev_os_check() {
     grep -a '\[vfio-fakegpu\]\|fsc-intel-gpu' "$QEMU_STDERR" >"$DEV_DIR/backend.log"
     grep -a '\[GT' "$SERIAL_LOG" | tr -d '\r' >"$DEV_DIR/gt.txt"
-    local bad=0 pass fail
+    local bad=0 pass fail minimum=24
+    if gt_opt platform=kbl; then
+        # open + 4 blits + 3 batch checks + 2 isolation + 3 GKP + 4 recovery.
+        minimum=17
+        grep -aq '\[GT\] init: KBL execlists, .*fw_timeouts=0 .*pat=gen8 mocs=gen9' "$DEV_DIR/gt.txt" ||
+            { echo "no successful KBL GT initialization"; bad=1; }
+        if grep -aqE 'i915 gt vcs|i915 guc firmware running' "$DEV_DIR/backend.log"; then
+            echo "unexpected media/GuC submission on KBL"; bad=1
+        fi
+    fi
     if gt_opt display; then
         grep -aq '\[GT-D\] BCS context rearmed' "$DEV_DIR/gt.txt" || bad=1
         grep -aq '\[GPU-INTEL-T\] fill/copy, bounds, cancelled=2 bad=0 PASS' "$SERIAL_LOG" || bad=1
@@ -98,12 +121,17 @@ dev_os_check() {
     grep -a '\[GT-T\] .* FAIL' "$DEV_DIR/gt.txt" | head -10
     grep -q '\[GT-T\] done pass=' "$DEV_DIR/gt.txt" || { echo "GT self-test did not finish"; bad=1; }
     (( fail == 0 )) || bad=1
-    (( pass >= ${GT_MIN_PASS:-24} )) || { echo "only $pass checks passed (want >= ${GT_MIN_PASS:-24})"; bad=1; }
+    (( pass >= ${GT_MIN_PASS:-$minimum} )) || { echo "only $pass checks passed (want >= ${GT_MIN_PASS:-$minimum})"; bad=1; }
     # Require the OS to observe the VCS stores and the model to see the VCS0 submission.
     # ADL-P uses the existing render/copy-only configuration.
     local m
     local marks=('i915 gt bcs0 ELSP load' 'i915 gt rcs0 ELSP load' 'i915 gt page fault' 'i915 gt bcs0 reset')
-    if ! gt_opt adlp; then
+    if gt_opt platform=kbl; then
+        for m in 'bcs batch (PPGTT stores)' 'rcs batch (PPGTT stores)' \
+                 'compute gkp_fill_i32 (GPGPU_WALKER)' 'compute gkp_vadd_i32' 'compute gkp_saxpy_i32'; do
+            grep -aFq "[GT-T] $m PASS" "$DEV_DIR/gt.txt" || { echo "missing KBL diagnostic: $m"; bad=1; }
+        done
+    elif ! gt_opt adlp; then
         marks+=('i915 gt vcs0 ELSP load')
         grep -q '\[GT-T\] vcs batch (MFX_WAIT, PPGTT stores) PASS' "$DEV_DIR/gt.txt" || { echo "VCS batch did not complete"; bad=1; }
     fi

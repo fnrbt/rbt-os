@@ -54,7 +54,9 @@ let eligible (g: Gpu) =
     let en = g.U32 Dmc.DC_STATE_EN
     let allow = en &&& 3u
     allow <> 0u && en &&& Dmc.DC_STATE_EN_DC9 = 0u && Dmc.mainLoaded g
-    && (if xelpdLayout g then not (pwState g 1) else not (pwState g 2 || pwState g 3 || pwState g 4))
+    && (if g.Desc.PowerWells = Platform.SklWells then not (pwState g 15)
+        elif xelpdLayout g then not (pwState g 1)
+        else not (pwState g 2 || pwState g 3 || pwState g 4))
     && Seq.forall (fun p -> not g.Pipes.[p].Enabled || Psr.deep g p) [ 0..3 ]
 
 // ------------------------------------------------- context loss
@@ -150,7 +152,8 @@ let private losePipe (g: Gpu) (pipe: int) =
 /// PW_3/4/5 (idx 2..4) = pipes B..D; pipe A is in PW_1 (lost only in DC9).
 /// ADL-P (xelpd): PW_A..PW_D (idx 5..8) = pipes A..D.
 let private pipesOfWell (g: Gpu) (idx: int) =
-    if xelpdLayout g then (if idx >= 5 && idx <= 8 then [ idx - 5 ] else [])
+    if g.Desc.PowerWells = Platform.SklWells then (if idx = 15 then [ 1; 2 ] else [])
+    elif xelpdLayout g then (if idx >= 5 && idx <= 8 then [ idx - 5 ] else [])
     elif idx >= 2 && idx <= 4 then [ idx - 1 ]
     else []
 
@@ -283,6 +286,19 @@ let private pcode (g: Gpu) (v: uint32) : bool =
     let p2 = (v >>> 16) &&& 0xFFu
     if v &&& I915_PCU_READY = 0u then false
     elif cmd = 0x06u then readWmLatency g v; true
+    elif g.Desc.DisplayVer = 9 && cmd = 0x21u then
+        // GEN9_PCODE_SAGV_CONTROL: unlike ICL's QGV masks this is a
+        // binary request. DATA bit 0 reports completion of the freeze.
+        match g.U32 I915_PCU_DATA with
+        | (0u | 3u) as req ->
+            g.Pm.SagvDisabled <- (req = 0u)
+            g.Put(I915_PCU_DATA, if g.Pm.SagvDisabled then 1u else 0u)
+            pcodeDone g v 0u
+        | _ -> pcodeDone g v 3u // GEN7_PCODE_ILLEGAL_DATA
+        true
+    elif g.Desc.DisplayVer = 9 && (cmd = 0x0Du || cmd = 0x0Eu || cmd = 0x23u) then
+        pcodeDone g v 0xFFu // no ICL memory subsystem or Gen12 block-time query
+        true
     elif not (cmd = 0x0Du || cmd = 0x0Eu || cmd = 0x23u) then false
     else
         let pts = qgvPoints g
@@ -341,7 +357,14 @@ let MTL_MEM_SS_INFO_GLOBAL = 0x45700
 let MTL_MEM_SS_INFO_QGV_POINT = 0x45710
 
 let private memInfoRead (g: Gpu) (reg: int) : uint32 option =
-    if not g.Desc.MemInfoMmio then None
+    if g.Desc.DisplayVer = 9 then
+        // MCHBAR mirror: KBL ULT board geometry (bat-kbl-2), DDR4,
+        // one 4 GiB single-rank x16 DIMM per channel, S slots empty.
+        match reg with
+        | 0x145000 -> Some g.Desc.DramType
+        | 0x14500C | 0x145010 -> Some ((1u <<< 8) ||| 4u)
+        | _ -> None
+    elif not g.Desc.MemInfoMmio then None
     else
         let pts = g.Desc.QgvPoints
         if reg = MTL_MEM_SS_INFO_GLOBAL then
@@ -416,7 +439,7 @@ let write (g: Gpu) (reg: int) (old: uint32) (v: uint32) : bool =
     if reg = Dmc.DC_STATE_EN then dcStateWrite g old v; true
     elif reg = I915_PCU_MAILBOX && pcode g v then true
     elif reg = XELPDP_PMDEMAND_REQUEST1 && g.Desc.DisplayVer >= 14 then pmDemandWrite g v; true
-    elif g.Desc.MemInfoMmio && memInfoRead g reg |> Option.isSome then true    // read-only
+    elif (g.Desc.MemInfoMmio || g.Desc.DisplayVer = 9) && memInfoRead g reg |> Option.isSome then true    // read-only
     elif Freq.write g reg v then true
     elif Fbc.write g reg then true
     elif Dmc.write g reg old v then true

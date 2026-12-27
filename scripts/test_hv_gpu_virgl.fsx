@@ -678,5 +678,40 @@ checkEq "tear hostBytes=0" 0L (hostBytesUsed sTear)
 checkEq "reuse ctx1" VIRTIO_GPU_RESP_OK_NODATA (respCode (processControl sTear (encodeCtxCreate 1u 0u "again" 0UL) None))
 checkEq "reuse res1" VIRTIO_GPU_RESP_OK_NODATA (create2D sTear 1u 1 8 8)
 
+let sBuf = createState ()
+let control req = respCode (processControl sBuf req None)
+checkEq "unnegotiated Venus context rejected" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER (control (encodeCtxCreate 1u 4u "vk" 0UL))
+checkEq "failed creation did not reserve ctx" VIRTIO_GPU_RESP_OK_NODATA (control (encodeCtxCreate 1u 0u "buf" 0UL))
+for id in [1u; 2u] do
+    checkEq "R8 byte buffer" VIRTIO_GPU_RESP_OK_NODATA
+        (control (encodeResourceCreate3D id 0u 64u 16u 8192u 1u 1u 1u 0u 0u 0u 0UL))
+    checkEq "attach byte buffer" VIRTIO_GPU_RESP_OK_NODATA (control (encodeCtxAttachResource 1u id 0UL))
+checkEq "buffer quota measured in bytes" 16384L (hostBytesUsed sBuf)
+let putBytes = mkInlineWrite 1u 0u 0u 0u (mkBox 8187 0 0 5 1 1) [|0x44332211u; 0x88776655u|]
+let copyRegion id offset =
+    [| virglCmd0 13 0 VIRGL_CCMD_RESOURCE_COPY_REGION
+       id; 0u; offset; 0u; 0u; 1u; 0u; 8187u; 0u; 0u; 5u; 1u; 1u |]
+checkEq "copy last five buffer bytes" VIRTIO_GPU_RESP_OK_NODATA
+    (control (encodeSubmit3D 1u (Array.append putBytes (copyRegion 2u 1u)) 3UL))
+checkEq "overlapping copy rejected" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+    (control (encodeSubmit3D 1u (copyRegion 1u 8186u) 0UL))
+checkEq "wrapping destination rejected" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+    (control (encodeSubmit3D 1u (copyRegion 2u 0xfffffffeu) 0UL))
+let byteRead = Array.create 9 0xffuy
+let byteReq = encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 7 1 1) 2UL 2u 0u 0u 0u 0UL
+checkEq "byte transfer" VIRTIO_GPU_RESP_OK_NODATA (respCode (processControl sBuf byteReq (Some byteRead)))
+checkEq "byte exact, no dword padding" [|255uy;255uy;0uy;17uy;34uy;51uy;68uy;85uy;0uy|] byteRead
+checkEq "byte buffer cannot be a color surface" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+    (control (encodeSubmit3D 1u (mkCreateSurface 3u 1u 1 0u 0 0) 0UL))
+checkEq "detach source" VIRTIO_GPU_RESP_OK_NODATA (control (encodeCtxDetachResource 1u 1u 0UL))
+checkEq "detached copy rejected" VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+    (control (encodeSubmit3D 1u (copyRegion 2u 0u) 0UL))
+let shortRows = Array.create 88 0xffuy
+let rowReq = encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 4 4 1) 0UL 1u 0u 24u 0u 0UL
+checkEq "final row does not require trailing padding" VIRTIO_GPU_RESP_OK_NODATA
+    (respCode (processControl sXfer rowReq (Some shortRows)))
+checkEq "row padding retained" 0xffffffffu (readU32Le shortRows 16)
+checkEq "last texel exact" 0xff000033u (readU32Le shortRows 84)
+
 printfn "PASS: %d  FAIL: %d" passed failed
 if failed > 0 then exit 1

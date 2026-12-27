@@ -34,7 +34,9 @@ let private regWriteBuiltin (g: Gpu) (reg: int) (v: uint32) =
     let opts = g.Opts
     Lint.onWrite g reg old v
     if opts.I915AckForcewake then PowerMgmt.access g reg
-    if opts.I915AckForcewake && I915_W1C_IIRS.Contains reg then Irq.iirWrite g reg v
+    if opts.I915AckForcewake && g.Desc.GraphicsVer = 900 && reg >= 0x190000 && reg < 0x191000 then ()
+    elif opts.I915AckForcewake && (I915_W1C_IIRS.Contains reg || (g.Desc.DisplayVer = 9 && reg = 0x64838)) then
+        Irq.iirWrite g reg v
     elif opts.I915AckForcewake && reg = I915_GEN11_DISPLAY_INT_CTL then Irq.intCtlWrite g v
     elif opts.I915AckForcewake && reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrWrite g v
     elif opts.I915AckForcewake && reg = Irq.DG1_MSTR_TILE_INTR && Irq.masterUnit g then Irq.tileWrite g v
@@ -46,6 +48,10 @@ let private regWriteBuiltin (g: Gpu) (reg: int) (v: uint32) =
     elif opts.I915AckForcewake && Hpd.isHotplugCtl reg then Hpd.ctlWrite g reg v
     elif opts.I915AckForcewake && Hdcp.isHdcpReg reg then Hdcp.write g reg v
     elif opts.I915AckForcewake && Audio.isAudioReg reg then Audio.write g reg v
+    elif opts.I915AckForcewake && g.Desc.DisplayVer = 9 && reg = I915_EDP_TRANSCONF then
+        let pipe = Timing.edpInput g
+        if pipe >= 0 then Engine.transconfWrite g reg pipe v
+        else g.Put(reg, v &&& ~~~I915_TRANSCONF_STATE_BIT)
     elif opts.I915AckForcewake && transconf.ContainsKey reg then Engine.transconfWrite g reg transconf.[reg] v
     elif opts.I915AckForcewake && PowerMgmt.write g reg old v then ()
     elif opts.I915AckForcewake && Gt.write g reg v then ()
@@ -54,7 +60,8 @@ let private regWriteBuiltin (g: Gpu) (reg: int) (v: uint32) =
     elif opts.I915AckForcewake && Display.write g reg v then
         if g.Desc.IsDgfx then dg2LinkWrite g reg old v
     elif opts.I915ScanoutSniff && Planes.isPlaneReg reg then Planes.write g reg v
-    elif opts.I915ScanoutSniff && (Engine.dsbOf reg).IsSome then Engine.dsbWrite g reg old v
+    elif opts.I915ScanoutSniff && (Engine.dsbOf reg).IsSome then
+        if g.Desc.DisplayVer >= 12 then Engine.dsbWrite g reg old v
     elif opts.I915VirtualEdp && Aux.isAuxCtl g reg then Aux.write g reg old v
     elif opts.I915VirtualEdp && Gmbus.isGmbus reg then Gmbus.write g reg v
     else g.Put(reg, v)
@@ -67,7 +74,8 @@ let private regReadBuiltin (g: Gpu) (reg: int) : uint32 =
         match PowerMgmt.read g reg with
         | Some v -> v
         | None ->
-        if reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrRead g
+        if g.Desc.GraphicsVer = 900 && reg >= 0x190000 && reg < 0x191000 then 0u
+        elif reg = I915_GEN11_GFX_MSTR_IRQ then Irq.mstrRead g
         elif reg = Irq.DG1_MSTR_TILE_INTR && Irq.masterUnit g then Irq.tileRead g
         elif Display.isMcrSemaphore g reg then Display.mcrSemaphoreRead g reg
         elif reg = I915_GEN11_DISPLAY_INT_CTL then Irq.intCtlRead g

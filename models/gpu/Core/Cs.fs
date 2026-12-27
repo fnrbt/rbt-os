@@ -1,4 +1,4 @@
-/// Gen12 (Xe-LP, TGL/ADL) command streamer: per-engine state and the MI /
+/// Gen9 and Gen12 command streamer: per-engine state and the MI /
 /// PIPE_CONTROL / 2D command parser that executes a context's ring and
 /// batch buffers on guest memory through GGTT / PPGTT (Ppgtt.fs).
 ///
@@ -44,6 +44,20 @@ let adlEngines =
          EnableReg = 0x190034; EnableShift = 0; MaskReg = 0x1900D0; MaskShift = 16
          ResetBit = 1u <<< 13; CmdFlag = 4; AuxInv = 0x4238 } |]
 
+/// KBL GT2: RCS/BCS share GT0, VCS uses GT1 and VECS uses GT3.
+/// Media rings implement MI submission, not the Gen12 codec packets.
+let private gen9Engines =
+    let engine i mmio bank shift reset =
+        { adlEngines.[i] with
+            Base = mmio; Bank = bank; Bit = 2 * bank + shift / 16
+            EnableReg = Regs.I915_GEN8_GT_IER + bank * 16; EnableShift = shift
+            MaskReg = Regs.I915_GEN8_GT_IMR + bank * 16; MaskShift = shift
+            ResetBit = reset; AuxInv = -1 }
+    [| engine 0 0x2000  0 0  2u
+       engine 1 0x22000 0 16 8u
+       engine 2 0x12000 1 0  4u
+       engine 4 0x1A000 3 0  16u |]
+
 /// DG2 (Xe-HPG, IP 12.55) engines: rcs0, bcs0, vcs0, vcs2, vecs0, vecs1 and
 /// ccs0-3 (i915 v7.0 intel_engine_cs.c intel_engines[], intel_gt_regs.h).
 /// Every CCS shares GRDOM_RENDER with rcs0 (a render-domain reset takes all
@@ -77,7 +91,8 @@ let mediaEngine (d: EngineDef) = d.Class = 1 || d.Class = 2 || d.Class = 4
 /// The engine table of this device's platform (indices are engine slots:
 /// Execlists Eng.Idx, Gpu.GtPending).
 let enginesOf (g: Gpu) =
-    if g.Desc.IsDgfx then dg2Engines
+    if g.Desc.GraphicsVer = 900 then gen9Engines
+    elif g.Desc.IsDgfx then dg2Engines
     elif g.Desc.HasMediaGt then mtlEngines
     else adlEngines
 
@@ -138,7 +153,13 @@ let raise (g: Gpu) (idx: int) (bits: uint32) =
     let enabled = (g.U32 e.EnableReg >>> e.EnableShift) &&& 0xFFFFu
     let masked = (g.U32 e.MaskReg >>> e.MaskShift) &&& 0xFFFFu
     let b = bits &&& enabled &&& ~~~masked
-    if b <> 0u then
+    if g.Desc.GraphicsVer = 900 then
+        let event = (bits &&& ~~~masked) <<< e.MaskShift
+        if event <> 0u then
+            let iir = e.EnableReg - 4
+            g.Put(iir, g.U32 iir ||| event)
+            Irq.updateLine g
+    elif b <> 0u then
         g.GtPending.[idx] <- g.GtPending.[idx] ||| b
         let r = 0x190018 + 4 * e.Bank
         g.Put(r, g.U32 r ||| (1u <<< e.Bit))
@@ -170,6 +191,14 @@ type Eng(def: EngineDef, idx: int) =
     /// Command set of the engine's GT: Gen12 (gen120.xml) or, on Xe-HP
     /// and Xe-LPG (DG2/MTL), gen125.xml (CmdTableXeHp).
     member val XeHp = false with get, set
+    member val Gen9 = false with get, set
+    /// Before Gen11 four successive writes to a single ELSP latch a pair.
+    member val ElspDword = 0 with get, set
+    member val ElspPort1 = 0UL with get, set
+    member val ElspHigh = 0u with get, set
+    member val ElspSlot = 1 with get, set
+    member this.Timestamp(ns: int64) =
+        if this.Gen9 then uint64 ns * 3UL / 125UL else tsTicks ns
     // --- execlists ---
     /// Current element list (ELSP port descriptors) and the running port.
     member val Ports : uint64[] = [| 0UL; 0UL |] with get, set
@@ -369,8 +398,127 @@ let private miValid =
                0x27; 0x28; 0x29; 0x2A; 0x2B; 0x2C; 0x2D; 0x2E; 0x2F; 0x31; 0x36 ] do s.Add(uint32 o) |> ignore
     s
 
+/// Gen9 render state (gen90.xml and inherited packets). Use Gen9 lengths
+/// even for opcodes shared with Xe; the SO declaration list has a 9-bit
+/// length. The fixed-function path programs Render.RState and executes
+/// primitive assembly/statistics, including i915's initial null draw.
+let private gen9RenderCmd (h: uint32) =
+    let packet name = struct (int (h &&& 0xFFu) + 2, name)
+    match h with
+    | 0x61020001u -> packet "STATE_SIP"
+    | 0x680B0000u | 0x680B0001u -> struct (1, "3DSTATE_VF_STATISTICS")
+    | 0x78040001u -> packet "3DSTATE_CLEAR_PARAMS"
+    | 0x78050006u -> packet "3DSTATE_DEPTH_BUFFER"
+    | 0x78060003u -> packet "3DSTATE_STENCIL_BUFFER"
+    | 0x78070003u -> packet "3DSTATE_HIER_DEPTH_BUFFER"
+    | _ when h &&& 0xFFFFFF03u = 0x78080003u -> packet "3DSTATE_VERTEX_BUFFERS"
+    | _ when h &&& 0xFFFFFF01u = 0x78090001u -> packet "3DSTATE_VERTEX_ELEMENTS"
+    | 0x780A0003u -> packet "3DSTATE_INDEX_BUFFER"
+    | 0x780C0000u -> packet "3DSTATE_VF"
+    | 0x780D0000u -> packet "3DSTATE_MULTISAMPLE"
+    | 0x780E0000u -> packet "3DSTATE_CC_STATE_POINTERS"
+    | 0x780F0000u -> packet "3DSTATE_SCISSOR_STATE_POINTERS"
+    | 0x78100007u -> packet "3DSTATE_VS"
+    | 0x78110008u -> packet "3DSTATE_GS"
+    | 0x78120002u -> packet "3DSTATE_CLIP"
+    | 0x78130002u -> packet "3DSTATE_SF"
+    | 0x78140000u -> packet "3DSTATE_WM"
+    | 0x78150009u -> packet "3DSTATE_CONSTANT_VS"
+    | 0x78160009u -> packet "3DSTATE_CONSTANT_GS"
+    | 0x78170009u -> packet "3DSTATE_CONSTANT_PS"
+    | 0x78180000u -> packet "3DSTATE_SAMPLE_MASK"
+    | 0x78190009u -> packet "3DSTATE_CONSTANT_HS"
+    | 0x781A0009u -> packet "3DSTATE_CONSTANT_DS"
+    | 0x781B0007u -> packet "3DSTATE_HS"
+    | 0x781C0002u -> packet "3DSTATE_TE"
+    | 0x781D0009u -> packet "3DSTATE_DS"
+    | 0x781E0003u -> packet "3DSTATE_STREAMOUT"
+    | 0x781F0004u -> packet "3DSTATE_SBE"
+    | 0x7820000Au -> packet "3DSTATE_PS"
+    | 0x78210000u -> packet "3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP"
+    | 0x78230000u -> packet "3DSTATE_VIEWPORT_STATE_POINTERS_CC"
+    | 0x78240000u -> packet "3DSTATE_BLEND_STATE_POINTERS"
+    | 0x78260000u -> packet "3DSTATE_BINDING_TABLE_POINTERS_VS"
+    | 0x78270000u -> packet "3DSTATE_BINDING_TABLE_POINTERS_HS"
+    | 0x78280000u -> packet "3DSTATE_BINDING_TABLE_POINTERS_DS"
+    | 0x78290000u -> packet "3DSTATE_BINDING_TABLE_POINTERS_GS"
+    | 0x782A0000u -> packet "3DSTATE_BINDING_TABLE_POINTERS_PS"
+    | 0x782B0000u -> packet "3DSTATE_SAMPLER_STATE_POINTERS_VS"
+    | 0x782C0000u -> packet "3DSTATE_SAMPLER_STATE_POINTERS_HS"
+    | 0x782D0000u -> packet "3DSTATE_SAMPLER_STATE_POINTERS_DS"
+    | 0x782E0000u -> packet "3DSTATE_SAMPLER_STATE_POINTERS_GS"
+    | 0x782F0000u -> packet "3DSTATE_SAMPLER_STATE_POINTERS_PS"
+    | 0x78300000u -> packet "3DSTATE_URB_VS"
+    | 0x78310000u -> packet "3DSTATE_URB_HS"
+    | 0x78320000u -> packet "3DSTATE_URB_DS"
+    | 0x78330000u -> packet "3DSTATE_URB_GS"
+    | 0x78490001u -> packet "3DSTATE_VF_INSTANCING"
+    | 0x784A0000u -> packet "3DSTATE_VF_SGVS"
+    | 0x784B0000u -> packet "3DSTATE_VF_TOPOLOGY"
+    | 0x784D0000u -> packet "3DSTATE_PS_BLEND"
+    | 0x784E0002u -> packet "3DSTATE_WM_DEPTH_STENCIL"
+    | 0x784F0000u -> packet "3DSTATE_PS_EXTRA"
+    | 0x78500003u -> packet "3DSTATE_RASTER"
+    | 0x78510009u -> packet "3DSTATE_SBE_SWIZ"
+    | 0x78520003u -> packet "3DSTATE_WM_HZ_OP"
+    | 0x78550003u -> packet "3DSTATE_VF_COMPONENT_PACKING"
+    | 0x79000002u -> packet "3DSTATE_DRAWING_RECTANGLE"
+    | _ when h >>> 8 = 0x790200u -> packet "3DSTATE_SAMPLER_PALETTE_LOAD0"
+    | 0x79040002u -> packet "3DSTATE_CHROMA_KEY"
+    | 0x79060000u -> packet "3DSTATE_POLY_STIPPLE_OFFSET"
+    | 0x7907001Fu -> packet "3DSTATE_POLY_STIPPLE_PATTERN"
+    | 0x79080001u -> packet "3DSTATE_LINE_STIPPLE"
+    | 0x790A0001u -> packet "3DSTATE_AA_LINE_PARAMETERS"
+    | _ when h >>> 8 = 0x790C00u -> packet "3DSTATE_SAMPLER_PALETTE_LOAD1"
+    | 0x79110000u -> packet "3DSTATE_MONOFILTER_SIZE"
+    | 0x79120000u -> packet "3DSTATE_PUSH_CONSTANT_ALLOC_VS"
+    | 0x79130000u -> packet "3DSTATE_PUSH_CONSTANT_ALLOC_HS"
+    | 0x79140000u -> packet "3DSTATE_PUSH_CONSTANT_ALLOC_DS"
+    | 0x79150000u -> packet "3DSTATE_PUSH_CONSTANT_ALLOC_GS"
+    | 0x79160000u -> packet "3DSTATE_PUSH_CONSTANT_ALLOC_PS"
+    | _ when h &&& 0xFFFFFE01u = 0x79170001u ->
+        struct (int (h &&& 0x1FFu) + 2, "3DSTATE_SO_DECL_LIST")
+    | 0x79180006u -> packet "3DSTATE_SO_BUFFER"
+    | 0x79190002u -> packet "3DSTATE_BINDING_TABLE_POOL_ALLOC"
+    | 0x791A0002u -> packet "3DSTATE_GATHER_POOL_ALLOC"
+    | 0x791B0002u -> packet "3DSTATE_DX9_CONSTANT_BUFFER_POOL_ALLOC"
+    | 0x7B000005u -> packet "3DPRIMITIVE"
+    | _ -> struct (0, null)
+
+/// Mesa genxml gen90.xml + inherited gen80.xml. Only the implemented
+/// encodings are accepted: in particular no MMIO remap, semaphore token,
+/// XY_BLOCK_COPY, XY_FAST_COLOR, 22-DW SBA or Xe shader state.
+let private gen9Cmd (e: Eng) (h: uint32) =
+    let rcs = e.Def.Class = 0
+    let invalid = struct (0, null)
+    let mi n = struct (n, null)
+    match h with
+    | 0x01000000u | 0x02800000u | 0x04000000u | 0x04000001u | 0x05000000u -> mi 1
+    | _ when h >>> 23 = 0u -> mi 1
+    | _ when h &&& ~~~0x0040F000u = 0x0E000002u && (h >>> 12) &&& 7u <= 5u -> mi 4
+    | 0x10000002u | 0x10400002u | 0x12000002u | 0x12400002u | 0x14800002u | 0x14C00002u -> mi 4
+    | _ when h &&& ~~~0x000010FEu = 0x11000001u -> mi (int (h &&& 255u) + 2)
+    | _ when not rcs && h &&& ~~~0x0024C181u = 0x13000002u && h &&& 0xC000u <> 0x8000u
+             && (h &&& 0x80u = 0u || e.Def.Class = 1) -> // MI_INVALIDATE_BSD only on VCS
+        mi (int (h &&& 1u) + 4)
+    | _ when h &&& ~~~0x00400100u = 0x18800001u -> mi 3
+    | _ when e.Def.Class = 3 && h &&& ~~~0x00300800u = 0x54000005u -> mi 7
+    | _ when e.Def.Class = 3 && h &&& ~~~0x00308800u = 0x54C00008u -> mi 10
+    | _ when not rcs -> invalid
+    | 0x7A000004u -> struct (6, "PIPE_CONTROL")
+    | 0x69040300u | 0x69040302u -> struct (1, "PIPELINE_SELECT")
+    | 0x61010011u -> struct (19, "STATE_BASE_ADDRESS")
+    | 0x70000007u -> struct (9, "MEDIA_VFE_STATE")
+    | 0x70010002u -> struct (4, "MEDIA_CURBE_LOAD")
+    | 0x70020002u -> struct (4, "MEDIA_INTERFACE_DESCRIPTOR_LOAD")
+    | 0x70040000u -> struct (2, "MEDIA_STATE_FLUSH")
+    | 0x7105000Du -> struct (15, "GPGPU_WALKER")
+    | _ -> gen9RenderCmd h
+
 /// (length in dwords, CmdTable name) of a command; length 0 = invalid on this engine.
 let cmdLength (e: Eng) (dw0: uint32) : struct (int * string) =
+    if e.Gen9 then gen9Cmd e dw0
+    else
     match dw0 >>> 29 with
     | 0u ->
         let op = (dw0 >>> 23) &&& 0x3Fu
@@ -416,7 +564,14 @@ type private Act =
 
 /// Execute commands until `deadline` (engine time) or a stop condition.
 let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool) : Stop =
-    mem.EngineId <- uint32 ((e.Def.Class <<< 3) ||| e.Def.Inst)
+    mem.EngineId <-
+        if e.Gen9 then
+            match e.Def.Class with
+            | 1 -> 1u // VCS0
+            | 2 -> 3u // VECS
+            | 3 -> 4u // BCS
+            | _ -> 0u
+        else uint32 ((e.Def.Class <<< 3) ||| e.Def.Inst)
     let base' = e.Def.Base
     let buf = Array.zeroCreate<uint32> 256
     let mutable stop = Budget
@@ -441,7 +596,8 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
         g.Put(e.Reg RING_EIR, g.U32(e.Reg RING_EIR) ||| ERROR_INSTRUCTION)
         g.Put(e.Reg RING_ESR, g.U32(e.Reg RING_ESR) ||| ERROR_INSTRUCTION)
         e.Hung <- true
-        if ERROR_INSTRUCTION &&& ~~~(g.U32(e.Reg RING_EMR)) <> 0u then raise g e.Idx GT_CS_MASTER_ERROR_INTERRUPT
+        if ERROR_INSTRUCTION &&& ~~~(g.U32(e.Reg RING_EMR)) <> 0u then
+            raise g e.Idx (if e.Gen9 then 8u else GT_CS_MASTER_ERROR_INTERRUPT)
     // Malformed / desynced command stream.  Real hardware executes whatever
     // the dwords decode to (garbage, a hang or a CS error); the model does
     // the same but says so: a header whose DWord Length disagrees with the
@@ -488,7 +644,7 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
         else g.WriteReg r v
     let predResult () = g.U32(e.Reg MI_PREDICATE_RESULT) &&& 1u <> 0u
     let user () = raise g e.Idx GT_RENDER_USER_INTERRUPT
-    let ts () = tsTicks e.Time
+    let ts () = e.Timestamp e.Time
     while go do
         guard <- guard + 1
         if e.Hung then stop <- Halted; go <- false
@@ -520,10 +676,10 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
             else
             let struct (len, name3d) = cmdLength e dw0
             if len = 0 then
-                desync "cs_desync" dw0 "header does not decode to a Gen12 command on this engine"
+                desync "cs_desync" dw0 "header does not decode to a supported command on this engine"
                 invalid dw0 "unknown opcode"; stop <- Halted; go <- false
             else
-            if dw0 >>> 29 = 3u && not (isNull name3d) && e.Def.CmdFlag <> 4 then
+            if not e.Gen9 && dw0 >>> 29 = 3u && not (isNull name3d) && e.Def.CmdFlag <> 4 then
                 match CmdTable.specLength.TryGetValue name3d with
                 | true, struct (lmask, bias, specLen, variable) ->
                     let hdrLen = int (dw0 &&& lmask) + bias
@@ -571,6 +727,10 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                     | _ -> false)
             let act =
                 if predicated then Next
+                elif e.Gen9 && name3d = "PIPE_CONTROL" && c.[1] &&& 0xF2C20040u <> 0u then
+                    // gen90.xml plus i915 WaClearSlmSpaceAtContextSwitch
+                    // (FLUSH_L3, bit 27). No Xe HDC flush or LRI post-sync.
+                    invalid dw0 "unsupported Gen9 PIPE_CONTROL flags"; Halt
                 elif typ = 0u then
                     match miOp with
                     | 0x00u | 0x07u | 0x0Bu | 0x0Du | 0x0Eu | 0x06u | 0x0Fu | 0x09u -> Next
@@ -830,6 +990,10 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                         if flags &&& (1u <<< 8) <> 0u then user ()
                         Next
                     else
+                        // In Gen9 secure batches, state addresses are GGTT
+                        // relocations (intel_renderstate_emit). User batches
+                        // and their indirect state use the context's PPGTT.
+                        let stateSpace = if e.Gen9 && e.Frames.Count > 0 then e.Frames.Peek().Space else e.Space
                         let compute (o: Compute.Outcome) =
                             match o with
                             | Compute.Done ns -> e.Time <- e.Time + ns; Next
@@ -838,15 +1002,18 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                         match name3d with
                         | "STATE_BASE_ADDRESS" | "3DSTATE_BINDING_TABLE_POOL_ALLOC" | "MEDIA_VFE_STATE"
                         | "MEDIA_CURBE_LOAD" | "MEDIA_INTERFACE_DESCRIPTOR_LOAD" ->
-                            compute (Compute.state e.Compute mem e.Space name3d c len)
+                            compute (Compute.state e.Compute mem stateSpace name3d c len)
                         | "GPGPU_WALKER" ->
-                            if dw0 &&& (1u <<< 8) <> 0u && not (predResult ()) then Next
+                            if e.Gen9 && e.Render.Pipeline <> 2 then invalid dw0 "GPGPU pipeline not selected"; Halt
+                            elif dw0 &&& (1u <<< 8) <> 0u && not (predResult ()) then Next
                             else
                                 let dim (i: int) = g.U32(0x2500 + 4 * i)
-                                compute (Compute.walker e.Compute mem e.Space c len dim (fun m -> log g e m))
+                                compute (Compute.walker e.Gen9 e.Compute mem stateSpace c len dim (fun m -> log g e m))
+                        | "3DPRIMITIVE" when e.Gen9 && e.Render.Pipeline <> 0 ->
+                            invalid dw0 "3D pipeline not selected"; Halt
                         | n when n.StartsWith "3DSTATE_" || n = "3DPRIMITIVE" || n = "3DPRIMITIVE_EXTENDED"
                                  || n = "PIPELINE_SELECT" || n = "STATE_SIP" ->
-                            compute (Render.exec g e.Render e.Compute mem e.Space name3d c len readReg (predResult ()) (fun m -> log g e m))
+                            compute (Render.exec g e.Render e.Compute mem stateSpace name3d c len readReg (predResult ()) (fun m -> log g e m))
                         | "MEDIA_OBJECT" | "MEDIA_OBJECT_PRT"
                         | "MEDIA_OBJECT_WALKER" | "MEDIA_OBJECT_GRPID" ->
                             unsupported dw0 name3d; Halt

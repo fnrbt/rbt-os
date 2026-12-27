@@ -25,6 +25,8 @@ type PortPhy =
 
 /// Display power-well layout (intel_display_power_map.c).
 type PowerWellMap =
+    /// skl_power_wells: PW_1 (idx 14) and PW_2 (idx 15, pipes B and C).
+    | SklWells
     /// tgl_power_wells_main: PW_1 (pipe A), PW_2, PW_3..PW_5 = pipes B..D.
     | TglWells
     /// xelpd_power_wells_main: PW_1, PW_2, PW_A..PW_D (idx 5..8) = pipes A..D.
@@ -295,7 +297,20 @@ let mtl =
         TcVbt = [||]; TcPllRegs = []
         VbtSignature = "$VBT METEORLAKE     "; BiosName = "MTL fake BIOS" }
 
-let all = [ adlS; adlP; tgl; rplS; rplP; mtl; dg2 ]
+/// Kaby Lake-U GT2 (HD 620). Linux calls this graphics/display 9; the
+/// "9.5" refresh did not move to the Gen11 engine or IRQ interface.
+/// No combo/TC PHY or QGV capability. Memory timings from Intel CI
+/// CI_DRM_19073/bat-kbl-2, igt@i915_module_load@load (KBL ULT, DDR4).
+let kbl =
+    { adlS with
+        Name = "kbl"; DeviceId = 0x5916us; PciRevision = 0x02uy
+        GraphicsVer = 900; DisplayVer = 9; XeLpDssMask = 0u
+        Ports = Array.create 9 NoPort; PowerWells = SklWells; DbufSlices = 1; Laptop = true
+        Dc6LosesHrrHandler = false; MaxDc = 0; QgvPoints = [||]
+        WmLatencyUs = [| 0; 17; 26; 30; 61; 75; 81; 97 |]; SagvBlockUs = 30u
+        VbtSignature = "$VBT KABYLAKE       "; BiosName = "KBL fake BIOS" }
+
+let all = [ adlS; adlP; tgl; rplS; rplP; mtl; dg2; kbl ]
 
 /// Descriptor of an --platform value (adl-s for anything unknown, like the
 /// option parser's default).

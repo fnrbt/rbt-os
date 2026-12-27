@@ -97,6 +97,7 @@ os/gt_guc.fs
 os/gt_proc.fs
 os/gt_client.fs
 os/gkp_samples.fs
+os/gkp_gen9.fs
 os/gt_compute.fs
 os/gt_test.fs
 os/gpu_amd.fs

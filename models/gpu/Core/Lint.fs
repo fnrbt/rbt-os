@@ -54,11 +54,11 @@ let onWrite (g: Gpu) (reg: int) (old: uint32) (v: uint32) =
                 report g "mmio_power_well_off" reg
                     $"write {hreg reg}={h32 v} while PW_{pipeName pipe} is powered down"
         | Some pipe ->
-            let idx = pipe + 1
+            let idx, well = if g.Desc.PowerWells = Platform.SklWells then 15, 2 else pipe + 1, pipe + 2
             let state = g.U32 0x45404 &&& (1u <<< (2 * idx))
             if state = 0u then
                 report g "mmio_power_well_off" reg
-                    $"write {hreg reg}={h32 v} while PW_{idx + 1} (pipe {pipeName pipe}) is powered down"
+                    $"write {hreg reg}={h32 v} while PW_{well} (pipe {pipeName pipe}) is powered down"
         | None -> ()
         match planeOf reg with
         | Some(pipe, plane, off) when off = 0x180 && v &&& 0xECu <> 0u ->

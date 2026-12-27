@@ -34,7 +34,7 @@ Verified against hardware behaviour so far:
 | Patch lists, line/tri adjacency | Unsupported | topology error |
 | MSAA (NumSamples > 1) | Unsupported | `3DSTATE_MULTISAMPLE` count > 1. `SAMPLE_PATTERN` unread. |
 | `3DSTATE_SAMPLE_MASK` | **lint** `sample_mask` | treated as all-ones; a mask with bit 0 clear (single-sample `glSampleMaski`/coverage) is reported |
-| `3DSTATE_VF_COMPONENT_PACKING` | **lint** `vf_component_packing` | packing not applied; any nonzero enable dword is reported (iris emits all-zero) |
+| `3DSTATE_VF_COMPONENT_PACKING` | **lint** `vf_component_packing` | Unpacked and full XYZW masks preserve vec4 slots. Partial packing of valid elements is reported. |
 | `3DSTATE_POLY_STIPPLE_*`, line stipple | **lint** `polygon_stipple` / `line_stipple` | stipple not applied; reported when `3DSTATE_WM` enables it (GL compat only) |
 | `3DSTATE_PRIMITIVE_REPLICATION` | **lint** `primitive_replication` | multiview replication not done; reported when the replica count is nonzero |
 | `3DSTATE_CHROMA_KEY`, `WM_CHROMAKEY` | **silent** | (D3D9 only) |

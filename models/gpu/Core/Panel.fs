@@ -1,6 +1,6 @@
 /// Laptop panel hardware: the PCH panel power sequencer (PPS) with real
-/// T1..T12 timing (ADL-P), and the PCH backlight PWM (BXT_BLC_PWM_*, used by
-/// i915's cnp_* backlight functions on PCH_CNP and later).
+/// T1..T12 timing (ADL-P), and the PCH backlight PWM (SPT packed CTL2 or
+/// BXT_BLC_PWM_* on PCH_CNP and later).
 ///
 /// PPS (intel_pps_regs.h, PCH_PPS_BASE 0xC7200, two instances 0x100 apart):
 ///   PP_STATUS    31 PP_ON, 29:28 sequence (1 up, 2 down), 27 cycle delay
@@ -103,8 +103,11 @@ let blcController (reg: int) =
 let blcWrite (g: Gpu) (c: int) (reg: int) (v: uint32) =
     g.Put(reg, v)
     let ctl = g.U32(BLC_CTL c)
-    let freq = g.U32(BLC_FREQ c)
-    let duty = g.U32(BLC_DUTY c)
+    // Sunrise Point packs period and duty into BLC_PWM_PCH_CTL2.
+    let period = g.U32(BLC_FREQ c)
+    let freq, duty =
+        if g.Desc.DisplayVer = 9 then period >>> 16, period &&& 0xFFFFu
+        else period, g.U32(BLC_DUTY c)
     let enabled = ctl &&& BLC_PWM_ENABLE <> 0u
     if g.Opts.HwLint && enabled then
         if freq = 0u then

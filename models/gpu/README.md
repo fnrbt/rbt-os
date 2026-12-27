@@ -92,6 +92,28 @@ them, rebuild them first.
   (copied once into `runs/.kernel/` with `sudo -n`) with a busybox initrd.
 
 
+## Kaby Lake-U GT2 (`--platform kbl`)
+
+`8086:5916` revision 2 uses the Gen9 ELSP and GT0 interrupt interface,
+not ELSQ or GuC. The model covers the driver's RCS MI and SIMD16 compute
+path and BCS `XY_COLOR_BLT` / `XY_SRC_COPY_BLT` path. Use firmware
+scanout (the default linear GOP seed) in rbt-os. The Linux i915 oracle
+uses a virtual eDP mode, linear dumb-buffer flips and checked MI stores on
+RCS, BCS, VCS0 and VECS0. This does not implement video codecs, LMEM,
+external sinks, OpRegion, or the Xe command stream.
+
+```sh
+dotnet run --project models/gpu/Core/Tests -- --kbl-gt
+harness/multi/multi.sh --mode linux --require-all gem:kbl
+harness/multi/multi.sh --mode os --require-all gt:platform=kbl
+harness/multi/multi.sh --mode os --require-all gt:platform=kbl,display
+```
+
+The model tests use [i915 Gen9 context images](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_lrc.c#L141-L222),
+[Gen8–10 descriptor and status layouts](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gvt/execlist.h#L40-L125)
+and a Skylake IGA-assembled store kernel. The guest checks compare the
+render and copy results with CPU calculations and exercise fault recovery.
+
 ## Second GPU: Intel DG2 / Arc (`--platform dg2`)
 
 `--platform dg2` (launcher: `PLATFORM=dg2`) models a discrete Intel Arc

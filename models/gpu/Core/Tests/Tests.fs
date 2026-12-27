@@ -629,7 +629,11 @@ let testThreads () =
 ///   7 ctx C state, 8 ring A, 9 ring B, 10 ring C, 11 scratch,
 ///   12 PML4, 13 PDP, 14 PD, 15 PT, 32.. PPGTT pages (VA 0 = page 32).
 type GtRig(?platform: string) =
-    let h = Harness(fun o -> { o with Platform = defaultArg platform o.Platform })
+    let h =
+        Harness(fun o ->
+            match platform with
+            | Some name -> { ModelOptions.parse (Array.append canonicalArgv [| "--platform"; name |]) with DisableTimers = true }
+            | None -> o)
     let ramBase = 0x20000000UL
     let pages = 128
     let ram = h.Dma.Map(ramBase, pages * 4096)
@@ -644,10 +648,16 @@ type GtRig(?platform: string) =
         put64 13 0 (phys 14 ||| 3UL)
         put64 14 0 (phys 15 ||| 3UL)
         for n in 0 .. 63 do put64 15 (2 * n) (phys (32 + n) ||| (if n = 63 then 1UL else 3UL))
-        h.W32(0x190010, 1u <<< 31)
-        h.W32(0x190030, (0x8901u <<< 16) ||| 0x8901u)   // rcs | bcs: user, ctx switch, sem, error
-        h.W32(0x190090, ~~~(0x8901u <<< 16))
-        h.W32(0x1900A0, ~~~(0x8901u <<< 16))
+        if platform = Some "kbl" then
+            h.W32(0x44200, 1u <<< 31)
+            h.W32(0x4430C, 0x00090009u)
+            h.W32(0x44304, ~~~0x00090009u)
+            for b in [0x2000; 0x22000] do h.W32(b + 0x29C, 0x80008000u)
+        else
+            h.W32(0x190010, 1u <<< 31)
+            h.W32(0x190030, (0x8901u <<< 16) ||| 0x8901u)   // rcs | bcs: user, ctx switch, sem, error
+            h.W32(0x190090, ~~~(0x8901u <<< 16))
+            h.W32(0x1900A0, ~~~(0x8901u <<< 16))
         h.W32(0x2080, 0x100000u)
         h.W32(0x22080, 0x101000u)
         h.W32(0x20B4, 0xFFFFFFFEu)                       // EMR: instruction errors unmasked
@@ -694,6 +704,226 @@ let MI_USER_INT = 0x02u <<< 23
 let sdiGgtt (a: uint32) (v: uint32) = [| (0x20u <<< 23) ||| (1u <<< 22) ||| 2u; a; 0u; v |]
 let sdiPp (a: uint32) (v: uint32) = [| (0x20u <<< 23) ||| 2u; a; 0u; v |]
 let bbStart (ppgtt: bool) (a: uint32) = [| (0x31u <<< 23) ||| (if ppgtt then 1u <<< 8 else 0u) ||| 1u; a; 0u |]
+
+// Independent packet fixture: Linux v6.12 i915/gt/intel_lrc.c
+// gen9_{rcs,xcs}_offsets, and gvt/execlist.h status and descriptor layouts.
+let private kblImage (r: GtRig) (b: int) sp ring (words: uint32[]) =
+    r.Ring ring words
+    let put = r.Put sp
+    let lri i posted (offsets: int[]) =
+        put i (0x11000000u ||| (if posted then 4096u else 0u) ||| uint32 (2 * offsets.Length - 1))
+        offsets |> Array.iteri (fun k off -> put (i + 1 + 2*k) (uint32 (b + off)))
+    lri 1 true [| 0x244;0x34;0x30;0x38;0x3C;0x168;0x140;0x110;0x11C;0x114;0x118;0x1C0;0x1C4;0x1C8 |]
+    lri 33 true [| 0x3A8;0x28C;0x288;0x284;0x280;0x27C;0x278;0x274;0x270 |]
+    lri 65 (b <> 0x2000) [| if b = 0x2000 then 0xC8 else 0x200 |]
+    lri 81 true
+        (Array.concat [ [| 0x28;0x9C;0xC0;0x178;0x17C;0x358;0x170;0x150;0x154;0x158;0x41C |]
+                        [| 0x600 .. 4 .. 0x67C |]; [| 0x68 |] ])
+    put 3 0x000F0009u
+    put 7 (uint32 (4 * words.Length))
+    put 9 (r.Ga ring)
+    put 11 1u
+    put 51 0x2000C000u
+    put 170 MI_BBE
+
+let private kblSubmit (r: GtRig) b =
+    for v in [ 0u; 0u; 0x12345u; r.Ga 2 ||| 0x11Du ] do r.H.W32(b + 0x230, v)
+    r.Run 100_000L
+
+let testKblGt () =
+    let r = GtRig("kbl")
+    let h = r.H
+    checkEq "KBL-U HD620 PCI" (0x59168086u, 0x03000002u) (h.M.RawConfigRead(0,4), h.M.RawConfigRead(8,4))
+    checkEq "KBL 32-bit BDSM" (0x20000001u, 0u) (h.M.RawConfigRead(0x5C,4), h.M.RawConfigRead(0xC0,4))
+    h.W32(0x64838, 0xFFFFFFFFu)
+    checkEq "KBL shared eDP PSR interrupt reset is W1C" 0u (h.R32 0x64838)
+    checkEq "KBL GT2 fuses" (0x02800000u, 0u) (h.R32 0x9120, h.R32 0x9134)
+    h.W32(0xA270, 0x00010001u)
+    checkEq "KBL media forcewake" 1u (h.R32 0xD88)
+    h.W32(0x426C, 1u)
+    checkEq "KBL BTCR request" 1u (h.R32 0x426C)
+    r.Run 2000L
+    checkEq "KBL BTCR complete" 0u (h.R32 0x426C)
+    // XY_COLOR_BLT PATCOPY + XY_SRC_COPY_BLT SRCCOPY. Destination
+    // differs in stride and origin; untouched pixels must retain their value.
+    let color = 0xFFA03247u
+    let batch =
+        [| 0x54300005u; 0x03F00020u; 0x10001u; 0x30004u; 0x4000u; 0u; color
+           0x54F00008u; 0x03CC0040u; 2u; 0x20005u; 0x8000u; 0u; 0x10001u; 32u; 0x4000u; 0u; MI_BBE |]
+    batch |> Array.iteri (fun i v -> r.VaPut (0x1000 + 4*i) v)
+    let ring =
+        [| 0x0E40C002u; 1u; r.Ga 10; 0u // poll GGTT, equal
+           0x18800101u; 0x1000u; 0u; MI_NOOP
+           0x13004003u; r.Ga 11 ||| 4u; 0u; 0xABCDEFu; 0u; MI_USER_INT |]
+    kblImage r 0x22000 3 8 ring
+    h.W32(0x4430C, 0u)
+    let desc = r.Ga 2 ||| 0x11Du
+    r.Submit 0x22000 (uint64 desc) 0UL
+    for v in [0u;0u;0x12345u] do h.W32(0x22230,v)
+    r.Run 50_000L
+    checkEq "No Gen12 ELSQ or partial ELSP execution" (0x505u, 0u) (h.R32 0x223A0, r.Get 1 0x10)
+    h.W32(0x22230, desc)
+    r.Run 50_000L
+    checkEq "Gen9 wait blocks work and fence" (0x12345u, 0u, 0u) (h.R32 0x22238, r.VaGet 0x8008, r.Get 11 0)
+    r.Put 10 0 1u
+    r.Run 500_000L
+    for y in 0..1 do
+        for x in 0..6 do
+            checkEq "KBL blit subrectangle" (if x >= 2 && x < 5 then color else 0u) (r.VaGet (0x8000 + 64*y + 4*x))
+    checkEq "Gen9 GGTT fence + saved head" (0xABCDEFu, 56u) (r.Get 11 0, r.Get 3 5)
+    checkEq "Gen9 CSB outgoing ID" [struct (1u,0u); struct (0x18u,0x12345u)] (r.Csb 1 2)
+    checkEq "Gen9 CSB ptr in HWSP and MMIO" (1u, 0u, 0x501u) (r.Get 1 0x1F, r.Get 1 0x2F, h.R32 0x223A0)
+    checkEq "GEN8_GT_IIR pending with IER clear" (0x10000u, 0) (h.R32 0x44308, h.Irq.Count)
+    h.W32(0x4430C, 0x10000u)
+    checkEq "Gen8 BCS master and MSI" (0x80000002u, 1, 0u) (h.R32 0x44200, h.Irq.Count, h.R32 0x190018)
+    h.W32(0x44308,1u)
+    checkEq "W1C other engine" 0x10000u (h.R32 0x44308)
+    h.W32(0x44308,0x10000u)
+    checkEq "Gen8 BCS IRQ ack" 0x80000000u (h.R32 0x44200)
+    // Submit two contexts in one pair, then exercise the six-entry wrap
+    // and a PPGTT fault without confusing the faulting engine with RCS.
+    kblImage r 0x22000 5 9 [| 0x10000002u; 0x9000u; 0u; 0x55667788u |]
+    for v in [0x45678u; r.Ga 4 ||| 0x11Du; 0x12345u; desc] do h.W32(0x22230,v)
+    r.Run 100_000L
+    checkEq "KBL port 0 to port 1 element switch" (0x14u, 0x12345u, 0x18u, 0x45678u, 0x55667788u)
+        (h.R32 0x22388, h.R32 0x2238C, h.R32 0x22390, h.R32 0x22394, r.VaGet 0x9000)
+    r.Ring 8 [| 0x10000002u; 0x40000u; 0u; 0xBADC0DEu |]
+    r.Put 3 5 0u
+    r.Put 3 7 16u
+    kblSubmit r 0x22000
+    checkEq "KBL CSB wraps at six" (0u, 0x18u) (r.Get 1 0x1F, h.R32 0x22370)
+    checkEq "KBL invalid PTE reports BLT in GEN8_FAULT_REG" (0x4001u, 0x40u, 0u, 0u)
+        (h.R32 0x4094, h.R32 0x4B10, h.R32 0x4B14, h.R32 0xCEC4)
+
+    let bad = GtRig("kbl")
+    let bh = bad.H
+    let work = [| 0x51000009u; 0u; 0x13004003u; bad.Ga 11 ||| 4u; 0u; 1u; 0u; MI_USER_INT |]
+    kblImage bad 0x22000 3 8 work
+    kblSubmit bad 0x22000
+    checkEq "Xe fast color rejected before fence" (1u, 0x80000u, 0u) (bh.R32 0x220B0, bh.R32 0x44308, bad.Get 11 0)
+    bh.W32(0x941C,4u)
+    checkEq "Gen11 blitter reset bit ineffective" 1u (bh.R32 0x220B0)
+    bh.W32(0x941C,8u)
+    bh.W32(0x2229C,0x80008000u)
+    checkEq "Gen9 GRDOM_BLT recovers" 0u (bh.R32 0x220B0)
+    bad.Image 3 8 0 8
+    bad.Ring 8 [| MI_USER_INT; MI_NOOP |]
+    kblSubmit bad 0x22000
+    checkEq "Gen12 relative LRI image rejected" (1u, 0u) (bh.R32 0x220B0, bh.R32 0x44308 &&& 0x10000u)
+
+let private testKblLinuxRings () =
+    // Linux gen8_emit_flush_xcs + gen8_emit_fini_breadcrumb_xcs. VCS
+    // invalidates BSD as well as the TLB; VECS has no BSD cache.
+    for b, bank, domain, tlb, flush in
+        [ 0x12000, 1, 4u, 0x4264, 0x13244082u
+          0x1A000, 3, 16u, 0x4270, 0x13244002u ] do
+        let r = GtRig("kbl")
+        let h = r.H
+        let iir = 0x44308 + bank * 16
+        h.W32(b + 0xD0, 0x10001u)
+        checkEq "KBL media ready to reset" 2u (h.R32 (b + 0xD0))
+        h.W32(0x941C, domain)
+        h.W32(b + 0xD0, 0x10000u)
+        checkEq "KBL media reset release" (0u, 0x200u) (h.R32 (b + 0xD0), h.R32 (b + 0x9C))
+        h.W32(tlb, 1u)
+        r.Run 2000L
+        checkEq "KBL media TLB invalidation" 0u (h.R32 tlb)
+        h.W32(b + 0x80, r.Ga 1)
+        h.W32(b + 0x29C, 0x80008000u)
+        h.W32(iir - 4, ~~~0x101u)
+        h.W32(iir + 4, 0x101u)
+        r.Put 2 0x34 0xFFFFFFFFu
+        kblImage r b 3 8
+            [| flush; 0xD0u; 0u; 0u
+               0x13004002u; r.Ga 11 ||| 4u; 0u; 13u; MI_USER_INT; 0x04000001u |]
+        kblSubmit r b
+        checkEq "KBL media PPHWSP flush, fence and saved head" (0u, 13u, 40u)
+            (r.Get 2 0x34, r.Get 11 0, r.Get 3 5)
+        checkEq "KBL media CSB" [struct (1u,0u); struct (0x18u,0x12345u)] (r.Csb 1 2)
+        checkEq "KBL media GT bank" (0x101u, 0x80000000u ||| (1u <<< (2 * bank)))
+            (h.R32 iir, h.R32 0x44200)
+        h.W32(iir, 0x101u)
+        checkEq "KBL media W1C" 0x80000000u (h.R32 0x44200)
+        r.Put 3 5 0u
+        r.Put 11 0 0u
+        r.Put 8 0 0x54300005u
+        kblSubmit r b
+        checkEq "KBL media rejects blitter packet" (1u, 0u) (h.R32 (b + 0xB0), r.Get 11 0)
+        h.W32(0x941C, 8u)
+        checkEq "KBL BLT reset leaves media halted" 1u (h.R32 (b + 0xB0))
+        h.W32(0x941C, domain)
+        checkEq "KBL media reset clears error and CSB" (0u, 0x505u) (h.R32 (b + 0xB0), h.R32 (b + 0x3A0))
+
+    // EU priority is part of the render descriptor, not the LRCA.
+    // Exercise the 9-bit SO declaration length, Gen9 depth/stencil state
+    // and a one-vertex triangle list as in i915's gen9_renderstate.c.
+    let r = GtRig("kbl")
+    let h = r.H
+    let submit flags =
+        for v in [0u; 0u; 0x20u; r.Ga 2 ||| flags] do h.W32(0x2230, v)
+        r.Run 100_000L
+    r.Ring 7
+        [| 0x69040300u; 0x79170101u; 0u; 128u
+           for _ in 1..256 do 0xFFFFFFFFu
+           0x61010011u; 1u; 0u; 0u; 1u; 0u; r.Ga 7 ||| 1u; 0u; 1u; 0u; 1u; 0u
+           0x1001u; 0x1001u; 1u; 0x1001u; 0u; 0u; 0u
+           0x78240000u; 0xE41u // GGTT-relative blend state
+           0x78060003u; 0u; 0u; 0u; 0u
+           0x78090001u; 0x02000000u; 0x22220000u
+           0x78550003u; 15u; 0u; 0u; 0u
+           0x680B0001u; 0x784B0000u; 4u
+           0x7B000005u; 4u; 1u; 0u; 1u; 0u; 0u; MI_BBE |]
+    kblImage r 0x2000 3 8
+        [| 0x04000001u; 0x18800001u; r.Ga 7; 0u; 0x04000000u; MI_NOOP
+           0x7A000004u; 0x01104080u; r.Ga 11; 0u; 13u; 0u; MI_USER_INT; 0x04000001u |]
+    submit 0x71Du
+    checkEq "KBL reserved EU priority rejected" (0x505u, 0u) (h.R32 0x23A0, r.Get 11 0)
+    for flags in [0x31Du; 0x51Du] do
+        r.Put 3 5 0u
+        r.Put 11 0 0u
+        submit flags
+        checkEq "KBL EU priority render completion" (13u, 56u) (r.Get 11 0, r.Get 3 5)
+    checkEq "KBL null draws fetch vertices but form no triangles" (2u, 0u) (h.R32 0x2310, h.R32 0x2318)
+    checkEq "KBL secure batch state uses GGTT" 0u (h.R32 0x4094)
+
+let testKblCompute () =
+    let r = GtRig("kbl")
+    // Intel iga64 1.1.0 -p=9: SIMD16 SENDS untyped write BTI 0,
+    // byte offset 0, followed by TS EOT. One live lane.
+    let kernel =
+        [| 0x00600001u;0x2FE0020Cu;0x008D0000u;0u; 0x00800001u;0x20400608u;0u;0u
+           0x00800001u;0x20800608u;0u;0x12345678u; 0x0C800033u;0x00004010u;0x42u;0x04025E00u
+           0x07600031u;0x20000204u;0x06000FE0u;0x82000010u |]
+    let place a words = Array.iteri (fun i w -> r.VaPut (a + 4*i) w) words
+    place 0x4000 kernel
+    place 0x8000 [| 0x87FC0000u;0u;63u;0u;0u;0u;0u;0u;0x10000u;0u |]
+    place 0x8400 [| 0u |]
+    place 0x8800 [| 0u;0u;0u;0u;0x401u;0x10000u;1u;0u |]
+    place 0x1000
+        [| 0x69040302u
+           0x61010011u;1u;0u;0u;0x8001u;0u;0x8001u;0u;1u;0u;0x4001u;0u
+           0xFFFFF001u;0xFFFFF001u;0xFFFFF001u;0xFFFFF001u;1u;0u;0u
+           0x70000007u;0u;0u;0x00A70200u;0u;0x20001u;0u;0u;0u
+           0x70010002u;0u;32u;0xC00u; 0x70020002u;0u;32u;0x800u
+           0x7105000Du;0u;0u;0u;0x40000000u;0u;0u;1u;0u;0u;1u;0u;1u;1u;0xFFFFFFFFu
+           0x70040000u;0u;MI_BBE |]
+    kblImage r 0x2000 3 8
+        [| 0x18800101u;0x1000u;0u;MI_NOOP; 0x7A000004u;0x01104080u;r.Ga 11;0u;0x123u;0u;MI_USER_INT;MI_NOOP |]
+    // Size-delimited indirect context WA batch in GGTT: flush via
+    // PPHWSP index, masked LRI, resume ring without a BB_END.
+    r.Put 3 27 (r.Ga 7 ||| 1u)
+    r.Put 3 29 (0x26u <<< 6)
+    r.Ring 7 [| 0x04000000u;0x7A000004u;0x08304000u;0xD0u;0u;0x123456u;0u
+                0x11000001u;0x2088u;0x00020002u;MI_NOOP;0x04000001u |]
+    kblSubmit r 0x2000
+    checkEq "Gen9 indirect context flush and masked LRI" (0x123456u, 2u) (r.Get 2 0x34, r.H.R32 0x2088)
+    checkEq "KBL walker stores through RAW surface" 0x12345678u (r.VaGet 0x10000)
+    checkEq "KBL PIPE_CONTROL fence before RCS user IRQ" (0x123u, 1u, 0x80000001u) (r.Get 11 0, r.H.R32 0x44308, r.H.R32 0x44200)
+    r.Put 3 5 0u
+    r.Put 11 0 0u
+    r.VaPut 0x1004 0x61010014u
+    kblSubmit r 0x2000
+    checkEq "Gen12 SBA rejected before RCS fence" (1u, 0u) (r.H.R32 0x20B0, r.Get 11 0)
 
 let testSpinnerFastForward () =
     // An IGT-style spinner (ARB_CHECK, NOOPs, COND_BBE on a CPU-written dword,
@@ -3219,6 +3449,9 @@ let testAll () =
     testThreads ()
     testClock ()
     testGt ()
+    testKblGt ()
+    testKblLinuxRings ()
+    testKblCompute ()
     testSpinnerFastForward ()
     testBlt ()
     testTlbInv ()
@@ -3264,6 +3497,7 @@ let main args =
     match args with
     | [| "--i915-probe" |] -> testI915Probe (); testMtlPm ()
     | [| "--mtl-gt" |] -> testMtlGuC ()
+    | [| "--kbl-gt" |] -> testKblGt (); testKblLinuxRings (); testKblCompute ()
     | [| "--dg2-dp" |] -> testDg2Dp ()
     | _ -> testAll ()
     printfn "%d passed, %d failed" passes failures

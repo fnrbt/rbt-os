@@ -6,7 +6,8 @@
 #
 # Each DEV is a hook directory (see harness/multi/README.md), looked up as
 #   harness/multi/devices/DEV/host.sh   (stock QEMU devices, the GPU)
-#   <ROOT>/*/multi/DEV/host.sh          (device tracks: models/nic/multi/nic, ...)
+#   <ROOT>/models/*/multi/DEV/host.sh   (device tracks: models/nic/multi/nic, ...)
+#   <ROOT>/*/multi/DEV/host.sh          (top-level tracks)
 # The hooks are copied into the run dir first (runs never see a half-edited
 # hook).  For every device multi.sh asks its hook for QEMU args (at the
 # device's fixed PCI slot), guest kernel modules, initrd files and checks, then:
@@ -160,7 +161,9 @@ NAMES=()
 find_hook() {
     local d=$1 c found=()
     [[ -r "$ROOT/harness/multi/devices/$d/host.sh" ]] && found+=("$ROOT/harness/multi/devices/$d")
-    for c in "$ROOT"/*/multi/"$d"; do [[ -r "$c/host.sh" ]] && found+=("$c"); done
+    for c in "$ROOT"/models/*/multi/"$d" "$ROOT"/*/multi/"$d"; do
+        [[ -r "$c/host.sh" ]] && found+=("$c")
+    done
     (( ${#found[@]} == 1 )) && { echo "${found[0]}"; return 0; }
     (( ${#found[@]} > 1 )) && echo "AMBIGUOUS ${found[*]}"
     return 1
@@ -176,7 +179,7 @@ for spec in "${DEVS[@]}"; do
     else
         HOOK[$d]=""; RES[$d]=SKIP
         if [[ "$h" = AMBIGUOUS* ]]; then RES[$d]=FAIL; NOTE[$d]="hook ambiguous: ${h#AMBIGUOUS }"
-        else NOTE[$d]="no hook (harness/multi/devices/$d or */multi/$d)"; fi
+        else NOTE[$d]="no hook (harness/multi/devices/$d, models/*/multi/$d or */multi/$d)"; fi
     fi
 done
 

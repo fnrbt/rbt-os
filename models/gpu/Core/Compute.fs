@@ -1,4 +1,4 @@
-/// Gen12 (Xe-LP) GPGPU pipeline on the render engine: the state commands
+/// Gen9 / Gen12 GPGPU pipeline on the render engine: the state commands
 /// the media/GPGPU front end latches (STATE_BASE_ADDRESS,
 /// 3DSTATE_BINDING_TABLE_POOL_ALLOC, MEDIA_VFE_STATE, MEDIA_CURBE_LOAD,
 /// MEDIA_INTERFACE_DESCRIPTOR_LOAD) and GPGPU_WALKER, which dispatches
@@ -96,7 +96,7 @@ let MAX_STEPS_PER_GROUP = 200_000_000L
 let SLM_BYTES (enc: uint32) = if enc = 0u then 0 else 1024 <<< int (enc - 1u)
 
 /// GPGPU_WALKER. `dispatch` reads GPGPU_DISPATCHDIM{X,Y,Z} for indirect walkers.
-let walker (st: CsState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int)
+let walker (gen9: bool) (st: CsState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int)
            (dispatch: int -> uint32) (log: string -> unit) : Outcome =
     let dw i = if i < len then c.[i] else 0u
     let idx = int (dw 1 &&& 0x3Fu)
@@ -136,11 +136,18 @@ let walker (st: CsState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int)
     es.ScratchSpaceBasePointer <- st.ScratchSpaceBasePointer
     es.PerThreadScratchSpace <- st.PerThreadScratchSpace
     es.SimdWidth <- simd
+    let nThreads = tw * th * td
     if d 5 &&& 0xFFFFu <> 0u then Unsupported "Constant URB Entry Read Offset"
+    elif gen9 && (simd <> 16 || nThreads > 64 || nThreads <> es.NumberOfThreadsInGpgpuThreadGroup) then
+        Unsupported "Gen9 walker thread layout"
+    elif gen9 && (es.BarrierEnable || es.SharedLocalMemorySize <> 0 || es.PerThreadScratchSpace <> 0) then
+        Unsupported "Gen9 barriers, SLM or scratch"
+    elif gen9 && (es.CrossThreadConstantDataReadLength + es.ConstantUrbEntryReadLength * nThreads) * 32 > st.Curbe.Length then
+        Unsupported "Gen9 CURBE shorter than thread payloads"
     else
     // The guest may have rewritten kernels since the last walker.
-    invalidateICache ()
-    let nThreads = tw * th * td
+    if not gen9 then invalidateICache ()
+    let run = if gen9 then LegacyEu.runThreadGroup else runThreadGroup
     let eu = EuMem(mem, space)
     let mutable instrs = 0L
     let mutable outcome = None
@@ -158,13 +165,14 @@ let walker (st: CsState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int)
                         if w = tw - 1 then m <- m &&& right
                         if h = th - 1 then m <- m &&& bottom
                         { Grf = Gen12Payload.computeThreadGrf es gx gy gz t st.Curbe; ChannelMask = m })
-                match runThreadGroup eu es threads MAX_STEPS_PER_GROUP with
+                match run eu es threads MAX_STEPS_PER_GROUP with
                 | Completed n -> instrs <- instrs + n
                 | Fault f ->
                     // Unrecoverable EU page fault: the access is dropped and
                     // the thread group is abandoned; the CS continues.
                     let rw = if f.IsWrite then "write" else "read"
-                    log ($"EU fault: {rw} va 0x{f.Va:x} size {f.Size} ip 0x{f.Ip:x} thread {f.Thread}: {f.Message}")
+                    let reason = $"EU fault: {rw} va 0x{f.Va:x} size {f.Size} ip 0x{f.Ip:x} thread {f.Thread}: {f.Message}"
+                    if gen9 then outcome <- Some(Hang reason) else log reason
                 | EuResult.Unsupported(ip, m) -> outcome <- Some (Unsupported ($"EU 0x{ip:x}: {m}"))
                 | StepLimit n -> outcome <- Some (Hang ($"thread group ({gx},{gy},{gz}) still running after {n} instructions"))
                 st.Groups <- st.Groups + 1L
@@ -174,4 +182,4 @@ let walker (st: CsState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int)
     st.Walkers <- st.Walkers + 1L
     match outcome with
     | Some o -> o
-    | None -> Done (100L + instrs / EU_INSTR_PER_NS)
+    | None -> Done (100L + instrs / (if gen9 then 24L else EU_INSTR_PER_NS))

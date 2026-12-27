@@ -123,7 +123,7 @@ A hook is a directory named after the device. multi.sh finds `DEV` in one of
 two places:
 
 * `harness/multi/devices/DEV/` for the stock QEMU devices and the GPU
-* `<top-level dir>/multi/DEV/` for track-owned hooks, for example
+* `models/<track>/multi/DEV/` or `<top-level dir>/multi/DEV/` for track-owned hooks, for example
   `models/nic/multi/nic/` and `models/hid/multi/touchpad/`
 
 Exactly one match is allowed. The hook directory, plus any `_*.sh` helpers

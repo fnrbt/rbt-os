@@ -58,7 +58,7 @@ type ModelOptions =
       PsrSink: string
       TcLanes: int
       StolenBase: uint64
-      /// --platform adl-s|adl-p|tgl|rpl-s|rpl-p|dg2 (Platform.all): ADL-S desktop (8086:4680, default),
+      /// --platform kbl|adl-s|adl-p|tgl|rpl-s|rpl-p|dg2|mtl (Platform.all): ADL-S desktop (8086:4680, default),
       /// the ADL-P laptop part (8086:46A6, display version 13), TGL-UP3
       /// (8086:9A49, display 12 with six Type-C ports); dg2: Arc A380
       /// (8086:56A5, discrete; descriptor + hooks only so far, Platform.fs).
@@ -312,6 +312,16 @@ module ModelOptions =
         let d = Platform.ofName o.Platform
         if o.Device = 0x4680us then o <- { o with Device = d.DeviceId }
         if d.Laptop && o.StolenMb = 0 then o <- { o with StolenMb = 128 }
+        if o.Device = Platform.kbl.DeviceId && d.GraphicsVer <> 900 then
+            failwith "PCI 8086:5916 requires --platform kbl"
+        if d.GraphicsVer = 900 then
+            if o.Vendor <> 0x8086us || o.Device <> d.DeviceId then
+                failwith "--platform kbl requires PCI 8086:5916"
+            if o.StolenBase + uint64 o.StolenMb * 0x100000UL > 0x100000000UL then
+                failwith "--platform kbl requires stolen memory below 4 GiB (32-bit BDSM)"
+            if o.ExtSink.IsSome || o.OpRegion = Some true then
+                failwith "--platform kbl models firmware scanout only; no external sink or OpRegion"
+            o <- { o with OpRegion = Some false }
         if d.HasTypeC && o.ExtPort.StartsWith "tc" && int o.ExtPort.[2] - int '0' > Platform.tcCount d then
             failwith ("--ext-port " + o.ExtPort + ": " + d.Name + " has " + string (Platform.tcCount d) + " Type-C ports")
         o

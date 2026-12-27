@@ -770,7 +770,7 @@ let private mdSklStart surface read =
 
 // BAR2 is the CPU view of the GGTT. Keep the firmware mapping, pitch and
 // padding. Earlier generations must not run the Gen12 power/PHY sequence.
-let intelBindScanout gen =
+let intelBindScanout gen allowGen9 =
     intelResetScanout ()
     let bdf = bdfOf gpuPciBus gpuPciDev gpuPciFunc
     let gop = gpuFbK ()
@@ -821,6 +821,7 @@ let intelBindScanout gen =
                         while other < count do
                             intelLogExternalRoute other read
                             other <- other + 1
+                    if gen = 9 && allowGen9 then intelAdoptGen9 pipe surface
             | None -> ()
             pipe <- pipe + 1
     if gpuReady = 0 then

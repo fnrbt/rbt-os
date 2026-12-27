@@ -143,8 +143,11 @@ let gtCliMap (cid: int) (bo: int) =
     let bytes = boSize bo
     let pages = bytes / 4096
     let va = gtVmAllocVa vm bytes
+    let before = gtVmMapped.[vm]
     let ok = gtVmMapPhys vm va (boDmaAddr bo 0<bytes>) pages (boCache bo)
-    if ok = 0 then gpuVaOf 0L
+    if ok = 0 then
+        gtVmClearRange vm va (gtVmMapped.[vm] - before)
+        gpuVaOf 0L
     else
     boRetain bo                                 // the mapping holds a reference
     boPin bo                                    // and keeps it in place
@@ -191,6 +194,8 @@ let gtCliCanClose (cid: int) =
     idle
 
 let gtCtxFree (c: int) =
+    let e = gtCtxEng.[c]
+    if gtEngLast.[e] = c + 1 then gtEngLast.[e] <- 0
     gtGgttUnmap gtCtxLrcGgtt.[c] gtCtxLrcPages.[c]
     gtGgttUnmap gtCtxRingGgtt.[c] (gtRingBytes / 4096)
     bufRelease gtCtxLrcH.[c]
@@ -281,10 +286,23 @@ let gtStatsPrint () =
 let gtA (m: int) (i: int) = msgReadI32 m (4 + 4 * i)
 let gtA64 (m: int) (i: int) = (int64 (msgReadI32 m (4 + 4 * i)) &&& 4294967295L) ||| ((int64 (msgReadI32 m (8 + 4 * i)) &&& 4294967295L) <<< 32)
 
+// GT_EXEC is a trusted diagnostic, not a public raw-command interface.
+// Even here require the batch address to name the pinned BO in this VM.
+let private gtMappedBatch cid bo (va: GpuVa) =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < gtMapMax do
+        let k = cid * gtMapMax + i
+        if gtMapBo.[k] = bo then
+            let offset = int64 va - int64 gtMapVa.[k]
+            found <- offset >= 0L && offset <= int64 gtMapPages.[k] * 4096L - 4L
+        i <- i + 1
+    found
+
 let gtDoExec (m: int) =
     let cid = gtA m 0
     let eng = gtA m 1
-    if gtCliOk cid = 0 || eng < 0 || eng >= gtEngCount then -1
+    if gtCliOk cid = 0 || eng < 0 || eng >= gtEngCount || gtA m 5 < 0 || gtA m 5 > 5 then -1
     else
     let bos : int[] = Array.zeroCreate 6
     bos.[0] <- gtA m 2
@@ -298,17 +316,20 @@ let gtDoExec (m: int) =
     while k <= n && k < 6 do
         if boValid bos.[k] = 0 then ok <- 0
         k <- k + 1
-    if ok = 0 then -1
+    let va = gpuVaOf (gtA64 m 3)
+    if ok = 0 || (gtIsGen9 () && not (gtMappedBatch cid bos.[0] va)) then -1
     else
+        gtUnpark ()
         let slot = gtCliCtxSlot cid eng
         let c =
-            if gtCliCtx.[slot] >= 0 then gtCliCtx.[slot]
+            if gtUp = 0 then -1
+            elif gtCliCtx.[slot] >= 0 then gtCliCtx.[slot]
             else
                 let next = gtCtxNew eng gtCliVm.[cid] cid
                 gtCliCtx.[slot] <- next
                 next
         if c < 0 then -1
-        else gtSubmitBatch c (gpuVaOf (gtA64 m 3)) bos (if n + 1 > 6 then 6 else n + 1)
+        else gtSubmitBatch c va bos (n + 1)
 
 let gtDoFill (m: int) =
     let bo = gtA m 0
@@ -341,7 +362,11 @@ let gtHandle irq (m: int) =
         let va = gtCliMap (gtA m 0) (gtA m 1)
         r <- int (int64 va &&& 4294967295L)
         r2 <- int (int64 va >>> 32)
-    elif op = GT_BO_UNMAP then r <- gtCliUnmap (gtA m 0) (gtA m 1)
+    elif op = GT_BO_UNMAP then
+        let cid = gtA m 0
+        // A job can address any VA in its own PPGTT, not just the named
+        // BOs. Don't drop a mapping's pin while that VM still owns DMA.
+        if gtCliOk cid = 1 && gtCliCanClose cid = 1 then r <- gtCliUnmap cid (gtA m 1)
     elif op = GT_EXEC then r <- gtDoExec m
     elif op = GT_FILL then r <- gtDoFill m
     elif op = GT_COPY then r <- gtDoCopy m
@@ -500,21 +525,21 @@ let private gtSurfaceSubmit (d: GtSurfaceOwner) op a b sx sy x y w h =
         x + w <= 32767 && y + h <= 32767
     let validSource =
         op <> gtSurfaceCopyOp ||
-        (sx >= 0 && sy >= 0 && sp > 0 && sp <= 65535 && (sp &&& 3) = 0 &&
+        (sx >= 0 && sy >= 0 && sp > 0 && sp <= gtPitchMax () && (sp &&& 3) = 0 &&
          w <= sp / 4 - sx && sy <= 32767 - h)
     let scanoutPitch = if t.Tiling = 0 then int t.ScanoutPitch else int t.ScanoutPitch / 4
     if gtUp = 0 || d.Closed || d.Pending <> 0 || gtEngQuarantined.[GT_BCS] <> 0 ||
-       not validRect || not validSource || p <= 0 || p > 65535 ||
-       (op = gtSurfacePresentOp && (slot < 0 || slot > 1 || scanoutPitch > 65535)) then 0
+       not validRect || not validSource || p <= 0 || p > gtPitchMax () ||
+       (op = gtSurfacePresentOp && (slot < 0 || slot > 1 || scanoutPitch <= 0 || scanoutPitch > gtPitchMax ())) then 0
     else
         gtUnpark ()
-        if d.Ctx < 0 && d.Vm = 0 then
+        if gtUp = 1 && d.Ctx < 0 && d.Vm = 0 then
             if gtSurfaceMapTarget d then d.Ctx <- gtCtxNew GT_BCS d.Vm 0
             if d.Ctx < 0 && d.Vm <> 0 then
                 gtVmFree d.Vm
                 d.Vm <- 0
         let c = d.Ctx
-        if c < 0 || (gtCtxBanned.[c] = 1 && gtCtxIdle c = 0) then 0
+        if gtUp = 0 || c < 0 || (gtCtxBanned.[c] = 1 && gtCtxIdle c = 0) then 0
         else
             if gtCtxBanned.[c] = 1 then gtSurfaceRearm c
             let mapped =
@@ -531,9 +556,9 @@ let private gtSurfaceSubmit (d: GtSurfaceOwner) op a b sx sy x y w h =
                 if d.StallAt > 0 then
                     d.StallAt <- d.StallAt - 1
                     if d.StallAt = 0 then gtSurfaceStall c
-                if op = gtSurfaceFillOp then gtEmitFastColor c gtSurfaceShadowVa p x y w h a gtMocsWb
-                elif op = gtSurfaceCopyOp then gtEmitFastCopy c gtSurfaceSourceVa sp sx sy gtSurfaceShadowVa p x y w h 0
-                else gtEmitFastCopy c gtSurfaceShadowVa p x y (gtSurfaceScanoutVa slot) (int t.ScanoutPitch) x y w h t.Tiling
+                if op = gtSurfaceFillOp then gtEmitColor c gtSurfaceShadowVa p x y w h a gtMocsWb
+                elif op = gtSurfaceCopyOp then gtEmitCopy c gtSurfaceSourceVa sp sx sy gtSurfaceShadowVa p x y w h 0
+                else gtEmitCopy c gtSurfaceShadowVa p x y (gtSurfaceScanoutVa slot) (int t.ScanoutPitch) x y w h t.Tiling
                 gtJobClose j c
 
 let private gtSurfaceReceiveSource (d: GtSurfaceOwner) (request: KPtr) op =
@@ -661,7 +686,9 @@ let private gtProcMain (w: GtProcWiring) =
 // endpoints and a buffer recipient are returned to the compositor.
 let gtStart (firmware: FwPort) (diagnostics: bool) (stallAt: int) : GtSurfacePort option =
     let did = if int64 intelMmio <> 0L then gpuPciDid else 0
-    let eligible = intelDispOn = 1 && intelShadowBuf <> 0 && intelIsDgfx = 0
+    let eligible =
+        intelDispOn = 1 && intelShadowBuf <> 0 && intelIsDgfx = 0 &&
+        (not (gtIsGen9Device did) || intelTiling = planeTileLinear || intelTiling = planeTileX)
     if not (gtSupportsSurfaceCommands did) then
         if diagnostics && did <> 0 then putS "[GT] init FAILED: no supported GT record\n"
         None
@@ -702,7 +729,7 @@ let gtStart (firmware: FwPort) (diagnostics: bool) (stallAt: int) : GtSurfacePor
                 let irq = irqWaitAlloc ()
                 let useIrq =
                     let extra = bufAddrPtr h
-                    let extraBytes = gtBuildIsrExtra extra (rtIrqCounter irq)
+                    let extraBytes = gtBuildIsrExtra did extra (rtIrqCounter irq)
                     intelRebuildIsr extra extraBytes = 1
                 spawnWithEndpointWiring "gt" 0 (heapSize 1048576L<bytes>) 0L<bytes>
                     (fun child ->

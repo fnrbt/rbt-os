@@ -2,7 +2,7 @@
 module GtIntel
 
 // ============================================================================
-// Intel GT (render / copy / video engines) driver, Gen12 Xe-LP (TGL/ADL), track J3.
+// Intel GT (render / copy / video engines), Gen9 Core and Gen12 Xe-LP.
 // ============================================================================
 // Sequences follow Linux i915 (drivers/gpu/drm/i915/gt): intel_uncore.c
 // (forcewake), intel_reset.c (GDRST), intel_gtt.c (tgl_setup_private_ppat),
@@ -56,7 +56,20 @@ let gtInfoAdlP = { Name = "ADL-P"; DevIds = [| 0x46A6; 0x46A8; 0x46AA; 0x462A; 0
 let gtInfoDg2 = { Name = "DG2"; DevIds = [| 0x5690; 0x5691; 0x5692; 0x56A0; 0x56A1; 0x56A5; 0x56A6 |]
                   Engines = gtEngsGen12; NEngines = 0; Guc = 1; GucOnly = 1
                   PpgttLevels = 4; HasLmem = 1; HasLlc = 0; CmdVer = 1255; IdleBases = gtIdleGen12; Wa = gtWaNone }
-let gtInfos = [| gtInfoAdlS; gtInfoAdlP; gtInfoDg2 |]
+// Gen9 Core GT2 only. Gen9 LP has different coherency, power and WA rules.
+// A Gen9 RCS image is 22 pages; reserve one additional page for the
+// indirect context batch and its scratch. XCS has just PPHWSP + state.
+let private gtEngsGen9 =
+    [| 0; 0; 0x2000;  2; 0x4260; 23; 0; 0
+       3; 0; 0x22000; 8; 0x426C;  2; 0; 16 |]
+let private gtGen9Info name ids version =
+    { Name = name; DevIds = ids; Engines = gtEngsGen9; NEngines = 2
+      Guc = 0; GucOnly = 0; PpgttLevels = 4; HasLmem = 0; HasLlc = 1
+      CmdVer = version; IdleBases = [| |]; Wa = gtWaNone }
+let private gtInfoSkl = gtGen9Info "SKL" [| 0x1916 |] 900
+let private gtInfoKbl = gtGen9Info "KBL" [| 0x5916; 0x5917 |] 950
+let private gtInfoWhl = gtGen9Info "WHL" [| 0x3EA0 |] 950
+let gtInfos = [| gtInfoAdlS; gtInfoAdlP; gtInfoDg2; gtInfoSkl; gtInfoKbl; gtInfoWhl |]
 let mutable gtInfo = gtInfoAdlS
 let mutable gtEngCount = 2
 
@@ -72,6 +85,12 @@ let private gtInfoIndex (did: int) =
     let mutable k = 0
     while k < gtInfos.Length && gtInfoHas gtInfos.[k] did = 0 do k <- k + 1
     k
+
+let private gtGen9Version v = v = 900 || v = 950
+let gtIsGen9 () = gtGen9Version gtInfo.CmdVer
+let gtIsGen9Device did =
+    let i = gtInfoIndex did
+    i < gtInfos.Length && gtGen9Version gtInfos.[i].CmdVer
 
 let gtSupportsSurfaceCommands did =
     let i = gtInfoIndex did
@@ -208,29 +227,38 @@ let gtWaitReg (off: int) (mask: int) (want: int) (us: int) =
 let gtFwReq = [| 0xA188; 0xA278; 0xA540; 0xA548; 0xA560 |]   // GT, render, vdbox0, vdbox2, vebox0
 let gtFwAck = [| 0x130044; 0x0D84; 0x0D50; 0x0D58; 0x0D70 |]
 let gtFwDisable = [| 0; 0; 1; 1 <<< 2; 1 <<< 16 |]
+let private gtFw9Req = [| 0xA188; 0xA278; 0xA270 |] // GT, render, media
+let private gtFw9Ack = [| 0x130044; 0xD84; 0xD88 |]
 let mutable gtMediaDisable = -1
 let mutable gtFwTimeouts = 0
 
-let gtFwDomain (i: int) (on: int) =
-    if on = 1 then
-        // wait_ack_clear first (a previous release must have completed)
-        let _ = gtWaitReg gtFwAck.[i] 1 0 50000
-        gtWr gtFwReq.[i] (gtMasked 1)
-        let ok = gtWaitReg gtFwAck.[i] 1 1 50000
-        if ok = 0 then gtFwTimeouts <- gtFwTimeouts + 1
+let private gtFwDomain req ack on =
+    if on = 0 then gtWr req (gtMaskedOff 1)
+    elif gtWaitReg ack 1 0 50000 = 0 then gtFwTimeouts <- gtFwTimeouts + 1
     else
-        gtWr gtFwReq.[i] (gtMaskedOff 1)
+        gtWr req (gtMasked 1)
+        if gtWaitReg ack 1 1 50000 = 0 then gtFwTimeouts <- gtFwTimeouts + 1
 
 let gtForcewake (on: int) =
     if on <> gtFwHeld then
+        let gen9 = gtIsGen9 ()
+        let req = if gen9 then gtFw9Req else gtFwReq
+        let ack = if gen9 then gtFw9Ack else gtFwAck
+        let before = gtFwTimeouts
         let mutable i = 0
-        while i < Array.length gtFwReq do
-            if (gtMediaDisable &&& gtFwDisable.[i]) = 0 then gtFwDomain i on
-            // The fuse register itself needs GT forcewake. Gen12.0 bits are
-            // set for disabled engines, which cannot acknowledge forcewake.
-            if i = 0 && gtMediaDisable = -1 then gtMediaDisable <- gtRd regMediaDisable
+        while i < req.Length && gtFwTimeouts = before do
+            if gen9 || (gtMediaDisable &&& gtFwDisable.[i]) = 0 then gtFwDomain req.[i] ack.[i] on
+            // Gen11+ only. The fuse register itself requires GT forcewake.
+            if not gen9 && i = 0 && gtMediaDisable = -1 && gtFwTimeouts = before then
+                gtMediaDisable <- gtRd regMediaDisable
             i <- i + 1
-        gtFwHeld <- on
+        if gtFwTimeouts = before then gtFwHeld <- on
+        else
+            while i > 0 do
+                i <- i - 1
+                if gen9 || (gtMediaDisable &&& gtFwDisable.[i]) = 0 then gtWr req.[i] (gtMaskedOff 1)
+            gtUp <- 0
+            putS "[GT] forcewake failed; submission disabled\n"
 
 // ============================================================================
 // GGTT window for GT objects: the display driver's top reserve.
@@ -276,8 +304,12 @@ let gtGgttMark (gfx: int) (pages: int) (v: int) =
         i <- i + 1
 
 // Map `pages` physically contiguous pages; returns the GGTT address or 0.
+let private gtDmaValid (phys: DmaAddr) pages =
+    let a = dmaRaw phys
+    not (gtIsGen9 ()) || (a >= 0L && (a &&& 4095L) = 0L && a <= (1L <<< 39) - int64 pages * 4096L)
+
 let gtGgttMapPhys (phys: DmaAddr) (pages: int) =
-    let gfx = gtGgttFind pages
+    let gfx = if gtDmaValid phys pages then gtGgttFind pages else 0
     if gfx <> 0 then
         gtGgttMark gfx pages 1
         gtGgttUsed <- gtGgttUsed + pages
@@ -323,6 +355,8 @@ let gtVmPtMax = 1024
 let mutable gtVmTlbDirty = 0
 
 let gtPteBits (cache: int) =
+    // PPAT_CACHED is index 4 on Gen9; PDEs still use index 0.
+    let cache = if gtIsGen9 () && cache = BO_CACHE_WB then 4 else cache
     3 ||| ((cache &&& 1) <<< 3) ||| (((cache >>> 1) &&& 1) <<< 4) ||| (((cache >>> 2) &&& 1) <<< 7)
 
 let gtVmNew () =
@@ -332,6 +366,9 @@ let gtVmNew () =
     else
     let pml4 = bufAlloc 4096
     if pml4 = 0 then 0
+    elif not (gtDmaValid (dmaOfKva (bufAddrPtr pml4)) 1) then
+        bufRelease pml4
+        0
     else
     let pts = bufAlloc (gtVmPtMax * 4)
     if pts = 0 then
@@ -357,6 +394,9 @@ let gtVmTable (vm: int) (ent: KPtr) =
     else
     let h = bufAlloc 4096
     if h = 0 then kptrNull
+    elif not (gtDmaValid (dmaOfKva (bufAddrPtr h)) 1) then
+        bufRelease h
+        kptrNull
     else
     bufFill h 0 4096 0
     kWr32 (bufAddrPtr gtVmPts.[vm]) ((gtVmPtN.[vm] * 4) * 1<bytes>) h
@@ -386,7 +426,7 @@ let private gtVmMapPages (vm: int) (va: GpuVa) (dphys: DmaAddr) (pages: int) (ca
     let lm = if (raw &&& gpuAddrLm) <> 0L then gtPteLm else 0
     let phys = raw &&& (gpuAddrLm - 1L)
     let bits = int64 ((gtPteBits cache) ||| lm) &&& (if readOnly then ~~~2L else -1L)
-    let mutable ok = 1
+    let mutable ok = if gtDmaValid dphys pages then 1 else 0
     let mutable i = 0
     while ok = 1 && i < pages do
         let pte = gtVmPte vm (gpuVaAdd va ((i * 4096) * 1<bytes>))
@@ -428,7 +468,7 @@ let gtVmFree (vm: int) =
         bufRelease gtVmPml4.[vm]
         gtVmUsed.[vm] <- 0
 
-// GEN12 TLB invalidation (intel_engine_init_tlb_invalidation): GFX/BLT
+// GEN8 RTCR/BTCR and GEN12 TLB invalidation (intel_engine_init_tlb_invalidation): GFX/BLT
 // registers are plain; the VD register uses masked instance bits.
 let mutable gtTlbTimeouts = 0
 let gtEngTlbBit (e: int) = 1 <<< gtEngF e 1
@@ -444,6 +484,7 @@ let gtInvalidateEngineTlb (e: int) =
     ok = 1
 
 let gtTlbInvalidate () =
+    dmaWmb ()
     let mutable e = 0
     while e < gtEngCount do
         let bit = gtEngTlbBit e
@@ -459,12 +500,74 @@ let gtTlbInvalidate () =
 // Bring-up: GT reset, PAT, MOCS, RC6, interrupts (i915 order:
 // intel_gt_init_hw -> setup_private_pat, intel_mocs_init, engines resume).
 // ============================================================================
+// intel_reset.c gen8_engine_reset_prepare. Catastrophic error is cleared
+// by hardware instead of following the ordinary ready handshake.
+let private gtPrepareReset e =
+    let ctl = gtERd e rResetCtl
+    if (ctl &&& 4) <> 0 then
+        gtEWr e rResetCtl (gtMasked 4)
+        gtWaitReg (gtEngBase e + rResetCtl) 4 0 700
+    elif (ctl &&& 2) <> 0 then 1
+    else
+        gtEWr e rResetCtl (gtMasked 1)
+        gtWaitReg (gtEngBase e + rResetCtl) 2 2 700
+
 let gtFullReset () =
-    gtWr regGdrst 1                                  // GEN11_GRDOM_FULL
+    if gtIsGen9 () then
+        for e = 0 to gtEngCount - 1 do gtPrepareReset e |> ignore
+    gtWr regGdrst 1                                  // GEN6_GRDOM_FULL
     let ok = gtWaitReg regGdrst 1 0 500000
+    if gtIsGen9 () && ok = 1 then
+        for e = 0 to gtEngCount - 1 do gtEWr e rResetCtl (gtMaskedOff 1)
     gtResets <- gtResets + 1
     gpuFenceChanged ()
     ok
+
+// Linux i915 bdw_setup_private_ppat, skl_mocs_table. Unused MOCS entries
+// follow the page table (index 1); index 63 is L3 UC, LLC WB.
+let private gtGen9EngineMocs e =
+    let baseReg = if e = GT_RCS then 0xC800 else 0xCC00
+    for i = 0 to 63 do
+        let ctl = if i = 0 then 9 elif i = 2 then 0x3B elif i = 63 then 0x37 else 0x30
+        gtWr (baseReg + 4 * i) ctl
+
+let mutable private gtGen9Rpcs = 0
+let private gtGen9Setup () =
+    // These GT2 parts have one slice. Route MCR reads to a live subslice,
+    // derive the RPCS EU request from the fuses, not the PCI marketing name.
+    let fuse = gtRd 0x9120
+    let enabled = (~~~fuse >>> 20) &&& 15
+    let disabled = gtRd 0x9134
+    let mutable count = 0
+    let mutable total = 0
+    let mutable first = 0
+    for ss = 0 to 3 do
+        if (enabled &&& (1 <<< ss)) <> 0 then
+            if count = 0 then first <- ss
+            count <- count + 1
+            for eu = 0 to 7 do
+                if (disabled &&& (1 <<< (ss * 8 + eu))) = 0 then total <- total + 1
+    if ((fuse >>> 25) &&& 7) <> 1 || count = 0 || total <= count * 2 then false
+    else
+        let eus = (total + count - 1) / count
+        gtGen9Rpcs <- (1 <<< 31) ||| (eus <<< 4) ||| eus
+        gtWr 0xFDC ((gtRd 0xFDC &&& ~~~0x0F000000) ||| (first <<< 24))
+        // WaDisableHDCInvalidation, WaDisableKillLogic, WaDisableGafsUnitClkGating.
+        let whl = gtInfoHas gtInfoWhl gpuPciDid = 1
+        gtWr 0x4090 (gtRd 0x4090 ||| (1 <<< 25) ||| (if whl then 0 else 0x100))
+        gtWr 0x4DDC (gtRd 0x4DDC ||| (1 <<< 31) ||| (1 <<< 27))
+        if not whl then
+            gtWr 0x940C (gtRd 0x940C ||| (1 <<< 14))
+            if gtInfo.CmdVer = 950 || gpuPciRevision < 7 then
+                gtWr 0x4AB0 (gtRd 0x4AB0 ||| (1 <<< 18))
+            if gtInfo.CmdVer = 950 && gpuPciRevision < 2 then
+                gtWr 0x4AB8 (gtRd 0x4AB8 ||| (1 <<< 28))
+        gtWr 0x4DD4 0x67F1427F // WaIncreaseDefaultTLBEntries
+        gtWr 0x40E0 0x00030907
+        gtWr 0x40E4 0x3B2B1B0B
+        for i = 0 to 31 do
+            gtWr (regLncfMocs i) (if i = 0 then 0x300010 elif i = 31 then 0x100030 else 0x300030)
+        true
 
 let gtSetupPat () =
     gtWr (regPatIndex 0) 3                           // GEN8_PPAT_WB
@@ -512,14 +615,18 @@ let gtRc6Enable () =
 let gtUnpark () =
     if gtParked = 1 then
         gtForcewake 1
-        gtWr regRcControl gtRc6Ctl
-        gtParked <- 0
+        if gtFwHeld = 1 then
+            if not (gtIsGen9 ()) then gtWr regRcControl gtRc6Ctl
+            gtParked <- 0
 
 // GT park (intel_rc6_park): direct RC6 entry, forcewake released.
 let gtPark () =
     if gtParked = 0 then
-        gtWr regRcControl (1 <<< 18)
-        gtWr regRcState (4 <<< 16)
+        // No Gen11 PG domains or software RC6 entry on Gen9. Release the
+        // domains but leave RC6 disabled without a validated RC context.
+        if not (gtIsGen9 ()) then
+            gtWr regRcControl (1 <<< 18)
+            gtWr regRcState (4 <<< 16)
         gtForcewake 0
         gtParked <- 1
 
@@ -529,6 +636,16 @@ let gtPark () =
 // re-trigger the shared MSI.
 let gtIrqBits = gtUserIrq ||| gtCtxSwitchIrq ||| gtSemaphoreIrq ||| gtCsErrorIrq
 let gtIrqReset () =
+    if gtIsGen9 () then
+        for bank = 0 to 3 do
+            let reg = 0x44300 + bank * 16
+            gtWr (reg + 4) ones32
+            gtWr (reg + 12) 0
+            // Gen8 interrupt identity is double-buffered.
+            for i = 0 to 1 do
+                gtWr (reg + 8) ones32
+                gtRd (reg + 8) |> ignore
+    else
     gtWr regRenderCopyIntrEnable 0
     gtWr regVcsVecsIntrEnable 0
     gtWr regRcs0IntrMask ones32
@@ -538,7 +655,15 @@ let gtIrqReset () =
     gtWr regVecs01IntrMask ones32
 
 let mutable gtIrqOn = 0
+let private gtGen9IrqBits = gtUserIrq ||| gtCtxSwitchIrq ||| gtSemaphoreIrq ||| 8
 let gtIrqArm () =
+    if gtIsGen9 () then
+        let mask = gtGen9IrqBits ||| (gtGen9IrqBits <<< 16)
+        gtWr 0x4430C mask
+        gtWr 0x44304 (~~~mask)
+        gtRd 0x44304 |> ignore
+        gtIrqOn <- 1
+    else
     let irqs = if gtGuc = 1 then gtUserIrq else gtIrqBits
     let dmask = (irqs <<< 16) ||| irqs
     let smask = irqs <<< 16
@@ -552,9 +677,10 @@ let gtIrqArm () =
 
 // ============================================================================
 // Engines: status page (HWSP, GGTT), execlists mode (enable_execlists).
-// CSB: 12 entries at HWSP dword 0x10, write pointer at HWSP dword 0x2F.
+// CSB starts at HWSP dword 0x10. Gen9: six entries, WP dword 0x1f.
+// Gen11+: twelve entries, WP dword 0x2f.
 // ============================================================================
-let gtCsbEntries = 12
+let private gtCsbEntries () = if gtIsGen9 () then 6 else 12
 let gtEngHwsp : KPtr[] = Array.zeroCreate gtEngMax
 let gtEngHwspGgtt : int[] = Array.zeroCreate gtEngMax
 let gtEngCsbRead : int[] = Array.zeroCreate gtEngMax
@@ -563,17 +689,27 @@ let gtEngPending : int[] = Array.zeroCreate gtEngMax  // ctx index + 1 submitted
 let gtEngRr : int[] = Array.zeroCreate gtEngMax      // round-robin cursor
 let gtEngBusySince : int64<us>[] = Array.zeroCreate gtEngMax
 let gtEngLastSeq : int[] = Array.zeroCreate gtEngMax
+// A Gen9 ACTIVE_IDLE without the submitted breadcrumb is not successful
+// completion. Retain ownership until the write is visible or reset wins.
+let private gtGen9Submitted : int[] = Array.zeroCreate gtEngMax
+let private gtGen9SwitchedOut : int[] = Array.zeroCreate gtEngMax
 let gtEngResets : int[] = Array.zeroCreate gtEngMax
 let gtEngQuarantined : int[] = Array.zeroCreate gtEngMax  // reset did not prove DMA stopped
 let gtEngLast : int[] = Array.zeroCreate gtEngMax     // ctx index + 1 that ran last (fault attribution)
 let gtTmpH : int[] = Array.zeroCreate 1
 
 let gtCsbOff (i: int) = (64 + 8 * i) * 1<bytes>
-let gtCsbWriteOff = 188<bytes>
+let private gtCsbWriteOff () = if gtIsGen9 () then 124<bytes> else 188<bytes>
+let private gtCsbWrite hwsp =
+    kRd32 hwsp (gtCsbWriteOff ()) &&& (if gtIsGen9 () then 7 else 15)
 
 let gtEnableExeclists (e: int) =
     gtEWr e rHwstam gpuM32                                  // HWSTAM: all masked
-    gtEWr e rModeGen7 (gtMasked 8)                          // GEN11_GFX_DISABLE_LEGACY_MODE
+    if gtIsGen9 () then
+        gtGen9EngineMocs e
+        gtEWr e 0xA8 (~~~(gtGen9IrqBits <<< gtEngF e 7))    // RING_IMR
+        gtEWr e rModeGen7 (gtMasked (1 <<< 15))             // GFX_RUN_LIST_ENABLE
+    else gtEWr e rModeGen7 (gtMasked 8)                      // GEN11_GFX_DISABLE_LEGACY_MODE
     gtEWr e rMiMode (gtMaskedOff stopRing)
     gtEWr e rHwsPga gtEngHwspGgtt.[e]
     let _ = gtERd e rHwsPga                                 // posting read
@@ -585,17 +721,18 @@ let gtEnableExeclists (e: int) =
 
 // reset_csb_pointers: read pointer = write pointer = last entry.
 let gtResetCsb (e: int) =
-    let last = gtCsbEntries - 1
+    let last = gtCsbEntries () - 1
     let hwsp = gtEngHwsp.[e]
     let mutable i = 0
-    while i < gtCsbEntries do
+    while i <= last do
         kWr64 hwsp (gtCsbOff i) -1L
         i <- i + 1
-    kWr32 hwsp gtCsbWriteOff last
+    kWr32 hwsp (gtCsbWriteOff ()) last
     cpuSfence ()
     gtEWr e rCsPtr (gtMaskedOff 0xFFFF ||| (last <<< 8) ||| last)
     let _ = gtERd e rCsPtr
     gtEngCsbRead.[e] <- last
+    gtGen9SwitchedOut.[e] <- 0
     gtEngInflight.[e] <- 0
     gtEngPending.[e] <- 0
     gtEngLast.[e] <- 0
@@ -710,13 +847,73 @@ let gtCtxSlot (c: int) (off: int) =
         i <- i + 1
     found
 
+// intel_lrc.c gen9_rcs_offsets/gen9_xcs_offsets. Absolute MMIO LRIs;
+// unlike Gen12 there is no CS_MMIO bit and no bit 0 on the closing BBE.
+let private gtGen9FirstRegs =
+    [| 0x244; 0x34; 0x30; 0x38; 0x3C; 0x168; 0x140; 0x110; 0x11C; 0x114; 0x118; 0x1C0; 0x1C4; 0x1C8 |]
+let private gtGen9LastRegs =
+    [| 0x28; 0x9C; 0xC0; 0x178; 0x17C; 0x358; 0x170; 0x150; 0x154; 0x158; 0x41C |]
+
+let private gtGen9Offsets regs e =
+    let b = gtEngBase e
+    kWr32 regs 4<bytes> (gtMiLri ||| gtLriPosted ||| 27)
+    for i = 0 to 13 do kWr32 regs ((2 + 2 * i) * 4<bytes>) (b + gtGen9FirstRegs.[i])
+    kWr32 regs 132<bytes> (gtMiLri ||| gtLriPosted ||| 17)
+    kWr32 regs 136<bytes> (b + 0x3A8)
+    for i = 0 to 7 do kWr32 regs ((36 + 2 * i) * 4<bytes>) (b + 0x28C - 4 * i)
+    kWr32 regs 260<bytes> (gtMiLri ||| 1 ||| (if e = GT_RCS then 0 else gtLriPosted))
+    kWr32 regs 264<bytes> (b + (if e = GT_RCS then 0xC8 else 0x200))
+    kWr32 regs 268<bytes> (if e = GT_RCS then gtGen9Rpcs else gtMaskedOff 3)
+    kWr32 regs 324<bytes> (gtMiLri ||| gtLriPosted ||| 87)
+    for i = 0 to 10 do kWr32 regs ((82 + 2 * i) * 4<bytes>) (b + gtGen9LastRegs.[i])
+    for i = 0 to 31 do kWr32 regs ((104 + 2 * i) * 4<bytes>) (b + 0x600 + 4 * i)
+    kWr32 regs 672<bytes> (b + 0x68)
+    kWr32 regs 680<bytes> (0x0A <<< 23)
+
+// i915 gen9_init_indirectctx_bb: save/flush/restore coherent L3, clear
+// SLM through the PPHWSP scratch, then apply the render context WAs.
+// Indirect BB size is in cache lines, NOT terminated by MI_BATCH_BUFFER_END.
+let private gtGen9Indirect =
+    [| 0x04000000
+       0x12400002; 0xB118; 0; 0
+       0x11000001; 0xB118; 0x40600000
+       0x7A000004; 0x00100020; 0; 0; 0; 0
+       0x14C00002; 0xB118; 0; 0
+       0x7A000004; 0x08304000; 0xD0; 0; 0; 0
+       0x11000005; 0x7014; 0x10000000; 0x2088; 0x00020002; 0x2090; 0x10001000; 0
+       0x11000013; 0x7014; 0x20002000; 0xE194; 0x01140114; 0xE4F0; 0x81008100
+       0x7004; 0x00420042; 0xE188; 0x00080000; 0x7300; 0x80308030
+       0xE184; 0x00020002; 0xE180; 0x20002000; 0x2580; 0x00070004
+       0xE100; 0x00100010; 0; 0x04000001 |]
+
+let private gtGen9InitIndirect c regs =
+    let page = kAdd gtCtxLrc.[c] (22 * 4096<bytes>)
+    let wa = gtCtxLrcGgtt.[c] + 22 * 4096
+    for i = 0 to gtGen9Indirect.Length - 1 do
+        kWr32 page (i * 4<bytes>) gtGen9Indirect.[i]
+    kWr32 page 12<bytes> (wa + 256)
+    kWr32 page 64<bytes> (wa + 256)
+    if gtInfo.CmdVer = 900 then
+        kWr32 page 128<bytes> 0x11000011
+        kWr32 page 204<bytes> 0
+        kWr32 page 208<bytes> 0
+    elif gtInfoHas gtInfoWhl gpuPciDid = 1 || gpuPciRevision >= 2 then
+        kWr32 page 136<bytes> 0x21002100
+    kWr32 regs (27 * 4<bytes>) (wa ||| 4)
+    kWr32 regs (29 * 4<bytes>) (0x26 <<< 6)
+
 let gtCtxInitRegs (c: int) =
     let e = gtCtxEng.[c]
     let regs = gtCtxRegs c
     kZero regs 4096<bytes>
-    gtSetOffsets regs (if gtEngClass e = 0 then gtRcsOffsets else gtXcsOffsets) (gtEngBase e)
-    // init_common_regs (inhibit): INHIBIT_SYN_CTX_SWITCH on, RESTORE_INHIBIT on
-    kWr32 regs ((ctxContextControl * 4) * 1<bytes>) (gtMasked 8 ||| gtMasked 1)
+    if gtIsGen9 () then
+        gtGen9Offsets regs e
+        if e = GT_RCS then gtGen9InitIndirect c regs
+    else gtSetOffsets regs (if gtEngClass e = 0 then gtRcsOffsets else gtXcsOffsets) (gtEngBase e)
+    // Inhibit initial restore, not context saves. Pre-Gen11 must explicitly
+    // clear RS_CTX_ENABLE and ENGINE_CTX_SAVE_INHIBIT.
+    let ctl = gtMasked 9 ||| (if gtIsGen9 () then gtMaskedOff 6 else 0)
+    kWr32 regs ((ctxContextControl * 4) * 1<bytes>) ctl
     kWr32 regs ((ctxTimestamp * 4) * 1<bytes>) 0
     kWr32 regs ((ctxBbState * 4) * 1<bytes>) 0
     // init_ppgtt_regs (4-level): PML4 in PDP0
@@ -741,12 +938,11 @@ let gtCtxNew (e: int) (vm: int) (owner: int) =
     while c < gtCtxMax && gtCtxUsed.[c] = 1 do c <- c + 1
     if c >= gtCtxMax then -1
     else
-    // context_size: rcs 14 pages (GEN11_LR_CONTEXT_RENDER_SIZE), xcs 2, +1 wa_bb page
-    let pages = gtEngCtxPages e
-    let lg = gtAllocGgtt (pages * 4096) gtTmpH
+    let lg = gtAllocGgtt (gtEngCtxPages e * 4096) gtTmpH
     if lg = 0 then -1
     else
     let lh = gtTmpH.[0]
+    let pages = bufCap lh / 4096
     let rg = gtAllocGgtt gtRingBytes gtTmpH
     let bc = gtCtxBc c
     let tl = if rg = 0 then 0 else fenceTimelineNew gtDev (kAdd bc 8<bytes>)
@@ -776,10 +972,11 @@ let gtCtxNew (e: int) (vm: int) (owner: int) =
     c
 
 // lrc_descriptor: LRCA | legacy 64-bit (4-level PPGTT) | valid | privilege,
-// SW context id in 47:37 (never 0x7FF = idle).
+// Gen9 context id in 52:32, Gen11+ SW id in 47:37 (never 0x7FF = idle).
 let gtCtxDesc (c: int) =
     let force = if gtCtxForce.[c] = 1 then 4 else 0
-    (int64 gtCtxLrcGgtt.[c] &&& 4294967295L) ||| (3L <<< 3) ||| 1L ||| (1L <<< 8) ||| int64 force ||| (int64 (c + 1) <<< 37)
+    let shift = if gtIsGen9 () then 32 else 37
+    (int64 gtCtxLrcGgtt.[c] &&& 4294967295L) ||| (3L <<< 3) ||| 1L ||| (1L <<< 8) ||| int64 force ||| (int64 (c + 1) <<< shift)
 
 // ============================================================================
 // Ring emission
@@ -788,11 +985,17 @@ let gtEmit (c: int) (v: int) =
     kWr32 gtCtxRing.[c] (gtCtxTail.[c] * 1<bytes>) v
     gtCtxTail.[c] <- (gtCtxTail.[c] + 4) &&& (gtRingBytes - 1)
 
+// Reserve contiguous room for the whole request, including the largest
+// Gen9 invalidate + flush sequence. Never split a packet at RING_CTL wrap.
+let private gtRingWrapBytes c =
+    let left = gtRingBytes - gtCtxTail.[c]
+    if gtIsGen9 () && left < 256 then left else 0
+
 // Free ring space (bytes) using the HEAD the hardware saved in the image.
 let gtRingSpace (c: int) =
     let head = kRd32 (gtCtxRegs c) ((ctxRingHead * 4) * 1<bytes>) &&& (gtRingBytes - 4)
     let used = (gtCtxTail.[c] - head) &&& (gtRingBytes - 1)
-    gtRingBytes - used - 64
+    gtRingBytes - used - 64 - gtRingWrapBytes c
 
 let MI_NOOP = 0
 let MI_USER_INTERRUPT = 0x02 <<< 23
@@ -804,18 +1007,24 @@ let MI_FLUSH_DW = 0x26 <<< 23
 let MI_BB_START_PPGTT = (0x31 <<< 23) ||| (1 <<< 8) ||| 1
 let PIPE_CONTROL6 = (3 <<< 29) ||| (3 <<< 27) ||| (2 <<< 24) ||| 4
 
+let private gtPipeControl c flags addr value =
+    gtEmit c PIPE_CONTROL6
+    gtEmit c flags
+    gtEmit c addr
+    gtEmit c 0
+    gtEmit c value
+    gtEmit c 0
+
 // Breadcrumb: flush, post-sync store of the seqno to the context's GGTT slot,
 // user interrupt (emit_fini_breadcrumb).
 let gtEmitBreadcrumb (c: int) (seq: int) =
     if gtEngClass gtCtxEng.[c] = 0 then
-        // PIPE_CONTROL: CS stall | RT flush | DC flush | tile cache flush |
-        // post-sync write imm (14) to GGTT (24) | notify (8)
-        gtEmit c PIPE_CONTROL6
-        gtEmit c ((1 <<< 20) ||| (1 <<< 12) ||| (1 <<< 5) ||| (1 <<< 28) ||| (1 <<< 14) ||| (1 <<< 24))
-        gtEmit c (gtCtxBcGgtt c)
-        gtEmit c 0
-        gtEmit c seq
-        gtEmit c 0
+        if gtIsGen9 () then
+            // gen8_emit_fini_breadcrumb_rcs: KBL cannot combine the RT/DC
+            // flush and the post-sync write. Bit 28 is reserved on Gen9.
+            gtPipeControl c 0x00141021 0 0
+            gtPipeControl c 0x01104080 (gtCtxBcGgtt c) seq
+        else gtPipeControl c 0x11105020 (gtCtxBcGgtt c) seq
     elif gtCtxEng.[c] = GT_VCS then
         // Gen12 XCS: stalling flush before the separate post-sync seqno
         // store. The media writes must be visible before the fence signals.
@@ -834,7 +1043,7 @@ let gtEmitBreadcrumb (c: int) (seq: int) =
         gtEmit c 0
         gtEmit c seq
     gtEmit c MI_USER_INTERRUPT
-    gtEmit c MI_ARB_CHECK
+    gtEmit c (if gtIsGen9 () then 0x04000001 else MI_ARB_CHECK)
 
 let gtEmitPad (c: int) =
     if (gtCtxTail.[c] &&& 7) <> 0 then gtEmit c MI_NOOP
@@ -861,6 +1070,8 @@ let gtJobNew (c: int) =
     while j < gtJobMax && gtJobUsed.[j] = 1 do j <- j + 1
     if j >= gtJobMax then -1
     else
+    if gtRingWrapBytes c <> 0 then
+        while gtCtxTail.[c] <> 0 do gtEmit c MI_NOOP
     gtJobUsed.[j] <- 1
     gtJobCtx.[j] <- c
     gtJobFence.[j] <- 0
@@ -902,8 +1113,8 @@ let gtKmap (phys: DmaAddr) (bytes: int) (cache: int) =
     let baseVa = va &&& ~~~4095L
     let pages = int ((va + int64 bytes + 4095L) / 4096L - baseVa / 4096L)
     let baseDma = dmaOfDevice (raw &&& ~~~4095L)
-    let _ = gtVmMapPhys gtKvm (gpuVaOf baseVa) baseDma pages cache
-    gpuVaOf va
+    if gtVmMapPhys gtKvm (gpuVaOf baseVa) baseDma pages cache = 0 then gpuVaOf 0L
+    else gpuVaOf va
 
 // ============================================================================
 // Submission (execlists, one port per engine, lite restore on new tail)
@@ -921,11 +1132,20 @@ let gtElspWrite (e: int) (c: int) =
     // the new tail goes in the image; lite restore samples it from there
     kWr32 (gtCtxRegs c) ((ctxRingTail * 4) * 1<bytes>) gtCtxTail.[c]
     cpuSfence ()
-    gtEWr e rElsq (int (d &&& 4294967295L))
-    gtEWr e (rElsq + 4) (int (d >>> 32))
-    gtEWr e (rElsq + 8) 0
-    gtEWr e (rElsq + 12) 0
-    gtEWr e rElCtrl 1                                       // EL_CTRL_LOAD
+    if gtIsGen9 () then
+        // ELSP is a four-write FIFO, port 1 then port 0, upper dword first.
+        gtGen9Submitted.[e] <- fenceTlLast gtCtxTl.[c]
+        gtEngLastSeq.[e] <- fenceTlCurrent gtCtxTl.[c]
+        gtEWr e 0x230 0
+        gtEWr e 0x230 0
+        gtEWr e 0x230 (int (d >>> 32))
+        gtEWr e 0x230 (int (d &&& 4294967295L))
+    else
+        gtEWr e rElsq (int (d &&& 4294967295L))
+        gtEWr e (rElsq + 4) (int (d >>> 32))
+        gtEWr e (rElsq + 8) 0
+        gtEWr e (rElsq + 12) 0
+        gtEWr e rElCtrl 1                                   // EL_CTRL_LOAD
     gtEngPending.[e] <- c + 1
     gtSubmits <- gtSubmits + 1
 
@@ -935,7 +1155,9 @@ let gtEngKick (e: int) =
     if gtGuc = 0 && gtEngQuarantined.[e] = 0 && gtEngPending.[e] = 0 then
         let cur = gtEngInflight.[e] - 1
         if cur >= 0 then
-            if gtCtxHasWork cur = 1 then gtElspWrite e cur        // lite restore
+            // WaIdleLiteRestore: on Gen9 don't patch a live context. Wait
+            // for ACTIVE_IDLE before submitting the next accumulated tail.
+            if not (gtIsGen9 ()) && gtCtxHasWork cur = 1 then gtElspWrite e cur
         else
             let mutable k = 0
             let mutable pick = -1
@@ -952,20 +1174,22 @@ let gtEngKick (e: int) =
 // for a real entry; otherwise wait for the IRQ or ownership deadline.
 let gtCsbReady (e: int) =
     let hwsp = gtEngHwsp.[e]
-    let wp = kRd32 hwsp gtCsbWriteOff &&& 0xF
-    if wp >= gtCsbEntries || wp = gtEngCsbRead.[e] then false
+    let wp = gtCsbWrite hwsp
+    let size = gtCsbEntries ()
+    if wp >= size || wp = gtEngCsbRead.[e] then false
     else
         dmaRmb ()
-        kRd64 hwsp (gtCsbOff ((gtEngCsbRead.[e] + 1) % gtCsbEntries)) <> -1L
+        kRd64 hwsp (gtCsbOff ((gtEngCsbRead.[e] + 1) % size)) <> -1L
 
 // Process new CSB entries of engine e.
 let gtCsbProcess (e: int) =
     let hwsp = gtEngHwsp.[e]
-    let wp = kRd32 hwsp gtCsbWriteOff &&& 0xF
+    let wp = gtCsbWrite hwsp
+    let size = gtCsbEntries ()
     dmaRmb ()
-    let mutable ready = wp < gtCsbEntries
+    let mutable ready = wp < size
     while ready && gtEngCsbRead.[e] <> wp do
-        let i = (gtEngCsbRead.[e] + 1) % gtCsbEntries
+        let i = (gtEngCsbRead.[e] + 1) % size
         let off = gtCsbOff i
         let entry = kRd64 hwsp off
         // Gen12 can publish the pointer before the entry is visible.
@@ -973,11 +1197,27 @@ let gtCsbProcess (e: int) =
         else
             kWr64 hwsp off -1L
             gtEngCsbRead.[e] <- i
-            let toId = int ((entry >>> 15) &&& 0x7FFL)
             gtCsbEvents <- gtCsbEvents + 1
-            if (entry &&& 1L) <> 0L then gtEngPending.[e] <- 0
-            gtEngInflight.[e] <- (if toId = 0x7FF then 0 else toId)
-            if toId <> 0x7FF then gtEngLast.[e] <- toId
+            if gtIsGen9 () then
+                // Gen8 CSB low dword is status, not a "to" ID. There is
+                // exactly one ELSP element; never index arrays by DMA data.
+                if (entry &&& 3L) <> 0L && gtEngPending.[e] > 0 then
+                    gtEngInflight.[e] <- gtEngPending.[e]
+                    gtEngLast.[e] <- gtEngPending.[e]
+                    gtEngPending.[e] <- 0
+                elif (entry &&& 8L) <> 0L && gtEngInflight.[e] > 0 then
+                    gtGen9SwitchedOut.[e] <- 1
+            else
+                let toId = int ((entry >>> 15) &&& 0x7FFL)
+                if (entry &&& 1L) <> 0L then gtEngPending.[e] <- 0
+                gtEngInflight.[e] <- (if toId = 0x7FF then 0 else toId)
+                if toId <> 0x7FF then gtEngLast.[e] <- toId
+    if gtGen9SwitchedOut.[e] = 1 then
+        dmaRmb ()
+        let c = gtEngInflight.[e] - 1
+        if (kRd32 (gtCtxBc c) 0<bytes> &&& 0xFFFFFF) = gtGen9Submitted.[e] then
+            gtGen9SwitchedOut.[e] <- 0
+            gtEngInflight.[e] <- 0
 
 // ============================================================================
 // Retire, faults, hangs, engine reset
@@ -1035,8 +1275,7 @@ let gtEngReset (e: int) (why: string) =
     gtHex " IPEHR=" (gtERd e rIpehr)
     gtHex " EIR=" (gtERd e rEir)
     nl ()
-    gtEWr e rResetCtl (gtMasked 1)                           // RESET_CTL_REQUEST_RESET
-    let ready = gtWaitReg (gtEngBase e + rResetCtl) 2 2 700
+    let ready = gtPrepareReset e
     gtWr regGdrst (gtEngResetBit e)
     let fin = gtWaitReg regGdrst (gtEngResetBit e) 0 500000
     if fin = 0 then
@@ -1056,7 +1295,7 @@ let gtEngReset (e: int) (why: string) =
     while c < gtCtxMax do
         if gtCtxUsed.[c] = 1 && gtCtxEng.[c] = e then
             gtCtxForce.[c] <- 1
-            if gtCtxBanned.[c] = 0 then gtCtxSubTail.[c] <- -1
+            if gtCtxBanned.[c] = 0 && gtJobOldest c >= 0 then gtCtxSubTail.[c] <- -1
         c <- c + 1
     gtEngBusySince.[e] <- gtNow ()
 
@@ -1085,15 +1324,23 @@ let gtFaultCtxGuc (e: int) =
         best
 
 let gtCheckFaults () =
-    let v = gtRd regRingFault
+    let gen9 = gtIsGen9 ()
+    let fault = if gen9 then 0x4094 else regRingFault
+    let v = gtRd fault
     if (v &&& 1) <> 0 then
-        let d0 = gtRd regFaultData0
-        let d1 = gtRd regFaultData1
+        let d0 = gtRd (if gen9 then 0x4B10 else regFaultData0)
+        let d1 = gtRd (if gen9 then 0x4B14 else regFaultData1)
         let va = (u32ToI64 d0 <<< 12) ||| (int64 (d1 &&& 0xF) <<< 44)
         let faultType = (v >>> 1) &&& 3
-        let e = gtEngOfFaultId ((v >>> 12) &&& 0x1F)
+        let e =
+            if not gen9 then gtEngOfFaultId ((v >>> 12) &&& 0x1F)
+            else
+                let id = (v >>> 12) &&& 7
+                // FAULT_REG.Engine_ID (gen80.xml), not the engine class.
+                if id = 0 then GT_RCS elif id = 4 then GT_BCS else -1
         gtFaults <- gtFaults + 1
-        gtWr regRingFault (v &&& ~~~1)
+        gtWr fault (v &&& ~~~1)
+        gtRd fault |> ignore
         putS "[GT] page fault: engine="
         putS (if e >= 0 then gtEngName e else "?")
         putS " va="
@@ -1106,10 +1353,13 @@ let gtCheckFaults () =
             let c = gtFaultCtxGuc e
             if c >= 0 then gtCtxBan c "page fault"
         elif e >= 0 then
-            let c = if gtEngInflight.[e] > 0 then gtEngInflight.[e] - 1 else gtEngLast.[e] - 1
+            let c =
+                if gtEngInflight.[e] > 0 then gtEngInflight.[e] - 1
+                elif gtEngPending.[e] > 0 then gtEngPending.[e] - 1
+                else gtEngLast.[e] - 1
             if c >= 0 && gtEngQuarantined.[e] = 0 then
                 // Don't publish an error fence while the context may still DMA.
-                if gtEngInflight.[e] - 1 = c then gtEngReset e "faulting context"
+                if gtEngInflight.[e] - 1 = c || gtEngPending.[e] - 1 = c then gtEngReset e "faulting context"
                 else gtCtxBan c "page fault"
 
 // A breadcrumb can become visible while the proc is examining the fault
@@ -1149,7 +1399,12 @@ let gtHangCheck (e: int) =
 
 let gtCheckEir (e: int) =
     let eir = gtERd e rEir
-    if eir <> 0 && gtEngInflight.[e] > 0 then gtEngReset e "CS error"
+    if eir <> 0 then
+        if gtEngInflight.[e] > 0 || gtEngPending.[e] > 0 then gtEngReset e "CS error"
+        elif gtIsGen9 () && gtEngLast.[e] > 0 then
+            let c = gtEngLast.[e] - 1
+            gtEngReset e "CS error on switch-out"
+            if gtEngQuarantined.[e] = 0 then gtCtxBan c "CS error"
 
 let gtAnyBusy () =
     let mutable e = 0
@@ -1164,11 +1419,13 @@ let gtAnyBusy () =
 let gtService () =
     if gtUp = 1 then
         let sample = gtParked = 0 && gtJobsLive > 0
-        if sample then gtSampleBreadcrumbs ()
         let mutable e = 0
         while e < gtEngCount do
             if gtGuc = 0 && gtEngQuarantined.[e] = 0 then gtCsbProcess e
             e <- e + 1
+        // A switch-out can be the last IRQ. Sample after consuming the
+        // corresponding CSB entry, but before checking faults.
+        if sample then gtSampleBreadcrumbs ()
         // registers only while unparked (forcewake held)
         if gtParked = 0 then
             gtCheckFaults ()
@@ -1212,9 +1469,11 @@ let gtBannedFence (c: int) =
 // Run a batch buffer (in the context's PPGTT at `va`) holding `bos`.
 let gtSubmitBatch (c: int) (va: GpuVa) (bos: int[]) (nbos: int) =
     gtUnpark ()
-    if gtEngQuarantined.[gtCtxEng.[c]] = 1 then -1
+    if gtUp = 0 || gtEngQuarantined.[gtCtxEng.[c]] = 1 then -1
+    elif gtIsGen9 () && (int64 va &&& 7L) <> 0L then -1
     elif gtCtxBanned.[c] = 1 then gtBannedFence c
     elif gtRingSpace c < 256 then -1
+    elif gtIsGen9 () && not (gtInvalidateEngineTlb gtCtxEng.[c]) then -1
     else
     let j = gtJobNew c
     if j < 0 then -1
@@ -1224,6 +1483,14 @@ let gtSubmitBatch (c: int) (va: GpuVa) (bos: int[]) (nbos: int) =
         gtJobHold j bos.[k] 0 0
         k <- k + 1
     gtEmit c MI_ARB_CHECK
+    if gtIsGen9 () && gtCtxEng.[c] = GT_RCS then
+        // gen8_emit_flush_rcs: NULL before VF invalidation. Post-sync to
+        // a private scratch qword, never to the sequence number itself.
+        let early = gtInfoHas gtInfoKbl gpuPciDid = 1 && gpuPciRevision < 2
+        gtPipeControl c 0 0 0
+        if early then gtPipeControl c 0x20 0 0
+        gtPipeControl c 0x01144C1C (gtCtxBcGgtt c + 16) 0
+        if early then gtPipeControl c 0x00100000 0 0
     gtEmit c MI_BB_START_PPGTT
     gtEmit c (int (int64 va &&& 4294967295L))
     gtEmit c (int (int64 va >>> 32))
@@ -1234,7 +1501,8 @@ let gtSubmitBatch (c: int) (va: GpuVa) (bos: int[]) (nbos: int) =
 // page bounds, and raw Gen12 command framing (ZERO shader compiler).
 // Returns fence (> 0) on submit or negative HW_ERR_* on rejection.
 let gtSubmitClientBatch (vm: int) (owner: int) (c: int) (batchBo: int) (batchOff: int64) (batchBytes: int) (boundBos: int[]) (nBound: int) =
-    if vm <= 0 || owner <= 0 || c < 0 || c >= gtCtxMax || gtCtxUsed.[c] = 0 then HW_ERR_BAD_CLIENT
+    if gtInfo.CmdVer <> 1200 then HW_ERR_UNSUPPORTED
+    elif vm <= 0 || owner <= 0 || c < 0 || c >= gtCtxMax || gtCtxUsed.[c] = 0 then HW_ERR_BAD_CLIENT
     elif gtCtxVm.[c] <> vm || gtCtxOwner.[c] <> owner then HW_ERR_OWNERSHIP
     elif boCheckOwned batchBo owner vm = 0 then HW_ERR_OWNERSHIP
     elif nBound < 0 || nBound > HW_MAX_BATCH_BOS || nBound > boundBos.Length then HW_ERR_BAD_ARG
@@ -1273,7 +1541,17 @@ let gtSubmitClientBatch (vm: int) (owner: int) (c: int) (batchBo: int) (batchOff
 
 // Blitter commands straight into a kernel ring (addresses in the kernel VM).
 // XY_FAST_COLOR_BLT (gen120.xml): 32 bpp, linear, MOCS index << 1 in 27:21.
-let gtEmitFastColor (c: int) (dst: GpuVa) (pitch: int) (x: int) (y: int) (w: int) (h: int) (argb: int) (mocs: int) =
+let gtEmitColor (c: int) (dst: GpuVa) (pitch: int) (x: int) (y: int) (w: int) (h: int) (argb: int) (mocs: int) =
+    if gtIsGen9 () then
+        // XY_COLOR_BLT, write A+RGB, 32bpp, PATCOPY, byte pitch.
+        gtEmit c 0x54300005
+        gtEmit c (0x03F00000 ||| pitch)
+        gtEmit c ((y <<< 16) ||| x)
+        gtEmit c (((y + h) <<< 16) ||| (x + w))
+        gtEmit c (int (int64 dst &&& 4294967295L))
+        gtEmit c (int (int64 dst >>> 32))
+        gtEmit c (argb &&& gpuM32)
+    else
     gtEmit c ((2 <<< 29) ||| (0x44 <<< 22) ||| (2 <<< 19) ||| 9)
     gtEmit c ((pitch - 1) ||| ((mocs <<< 1) <<< 21))
     gtEmit c ((y <<< 16) ||| x)
@@ -1287,10 +1565,16 @@ let gtEmitFastColor (c: int) (dst: GpuVa) (pitch: int) (x: int) (y: int) (w: int
     gtEmit c 0
 
 // XY_FAST_COPY_BLT: linear source, 32 bpp. Tiled destination pitch is in dwords.
-let gtEmitFastCopy (c: int) (src: GpuVa) (spitch: int) (sx: int) (sy: int)
-                   (dst: GpuVa) (dpitch: int) (dx: int) (dy: int) (w: int) (h: int) (dt: int) =
-    gtEmit c ((2 <<< 29) ||| (0x42 <<< 22) ||| (dt <<< 13) ||| 8)
-    gtEmit c ((3 <<< 24) ||| (if dt = 0 then dpitch else dpitch / 4))
+let gtEmitCopy (c: int) (src: GpuVa) (spitch: int) (sx: int) (sy: int)
+               (dst: GpuVa) (dpitch: int) (dx: int) (dy: int) (w: int) (h: int) (dt: int) =
+    let pitch = if dt = 0 then dpitch else dpitch / 4
+    if gtIsGen9 () then
+        // XY_SRC_COPY_BLT. BCS_SWCTRL fixes tiled destinations to X.
+        gtEmit c (0x54F00008 ||| (dt <<< 11))
+        gtEmit c (0x03CC0000 ||| pitch)
+    else
+        gtEmit c ((2 <<< 29) ||| (0x42 <<< 22) ||| (dt <<< 13) ||| 8)
+        gtEmit c ((3 <<< 24) ||| pitch)
     gtEmit c ((dy <<< 16) ||| dx)
     gtEmit c (((dy + h) <<< 16) ||| (dx + w))
     gtEmit c (int (int64 dst &&& 4294967295L))
@@ -1302,39 +1586,49 @@ let gtEmitFastCopy (c: int) (src: GpuVa) (spitch: int) (sx: int) (sy: int)
 
 let mutable gtKbcs = -1          // kernel blitter context
 
+// Legacy XY pitches are signed 16-bit; negative pitches are not part
+// of this linear-surface API.
+let gtPitchMax () = if gtIsGen9 () then 32767 else 65535
+let private gtLinearRect bytes pitch x y w h =
+    pitch > 0 && pitch <= gtPitchMax () && (pitch &&& 3) = 0 &&
+    x >= 0 && y >= 0 && w > 0 && h > 0 && w <= pitch / 4 - x && h <= 32767 - y &&
+    int64 (y + h - 1) * int64 pitch + int64 (x + w) * 4L <= int64 bytes
+
 // Fill a rectangle of a 32 bpp linear surface at DMA address `dst` (the
 // surface is `bytes` long).  `bo` (optional, 0 = none) is held until done.
 let gtBlitFill (dst: DmaAddr) (bytes: int) (pitch: int) (x: int) (y: int) (w: int) (h: int) (argb: int) (cache: int) (bo: int) =
     let c = gtKbcs
     gtUnpark ()
-    if c < 0 || gtEngQuarantined.[GT_BCS] = 1 || gtCtxBanned.[c] = 1 || gtRingSpace c < 256 then -1
+    if gtUp = 0 || c < 0 || gtEngQuarantined.[GT_BCS] = 1 || gtCtxBanned.[c] = 1 || gtRingSpace c < 256 then -1
+    elif gtIsGen9 () && not (gtLinearRect bytes pitch x y w h) then -1
     else
-    let j = gtJobNew c
+    let va = gtKmap dst bytes cache
+    let j = if va = gpuVaOf 0L then -1 else gtJobNew c
     if j < 0 then -1
     else
     if bo <> 0 then gtJobHold j bo 0 0
-    let va = gtKmap dst bytes cache
     if gtVmTlbDirty = 1 then gtTlbInvalidate ()
     gtEmit c MI_ARB_CHECK
-    gtEmitFastColor c va pitch x y w h argb (if cache = BO_CACHE_UC then gtMocsUc else gtMocsWb)
+    gtEmitColor c va pitch x y w h argb (if cache = BO_CACHE_UC then gtMocsUc else gtMocsWb)
     gtJobClose j c
 
 let gtBlitCopy (src: DmaAddr) (sbytes: int) (spitch: int) (sx: int) (sy: int)
                (dst: DmaAddr) (dbytes: int) (dpitch: int) (dx: int) (dy: int) (w: int) (h: int) (sbo: int) (dbo: int) =
     let c = gtKbcs
     gtUnpark ()
-    if c < 0 || gtEngQuarantined.[GT_BCS] = 1 || gtCtxBanned.[c] = 1 || gtRingSpace c < 256 then -1
+    if gtUp = 0 || c < 0 || gtEngQuarantined.[GT_BCS] = 1 || gtCtxBanned.[c] = 1 || gtRingSpace c < 256 then -1
+    elif gtIsGen9 () && not (gtLinearRect sbytes spitch sx sy w h && gtLinearRect dbytes dpitch dx dy w h) then -1
     else
-    let j = gtJobNew c
+    let srcVa = gtKmap src sbytes BO_CACHE_WB
+    let dstVa = gtKmap dst dbytes BO_CACHE_WB
+    let j = if srcVa = gpuVaOf 0L || dstVa = gpuVaOf 0L then -1 else gtJobNew c
     if j < 0 then -1
     else
     if sbo <> 0 then gtJobHold j sbo 0 0
     if dbo <> 0 then gtJobHold j dbo 0 0
-    let srcVa = gtKmap src sbytes BO_CACHE_WB
-    let dstVa = gtKmap dst dbytes BO_CACHE_WB
     if gtVmTlbDirty = 1 then gtTlbInvalidate ()
     gtEmit c MI_ARB_CHECK
-    gtEmitFastCopy c srcVa spitch sx sy dstVa dpitch dx dy w h 0
+    gtEmitCopy c srcVa spitch sx sy dstVa dpitch dx dy w h 0
     gtJobClose j c
 
 // Copy-engine hooks of the generic BO layer (gpu_bo.fs) for every device whose
@@ -1356,7 +1650,22 @@ let gtDevClear (d: int) (dst: DmaAddr) (bytes: int) (v: int) =
 // identity. W1C the bank's DW, then wake once if either bank had pending work
 // (r9d), using the same atomic protocol as Stubs.stubWakeTemplate.
 // Build the GT interrupt fragment in caller-owned kernel memory.
-let gtBuildIsrExtra (dst: KPtr) (counter: KPtr) : int<bytes> =
+let gtBuildIsrExtra did (dst: KPtr) (counter: KPtr) : int<bytes> =
+    // The display proc installs this before the owner selects its GtInfo.
+    // Gen8 GT0 shares RCS and BCS; no identity selector or DW banks.
+    if gtIsGen9Device did then
+        let code : byte[] =
+            [| 0x8Buy; 0x81uy; 0x08uy; 0x43uy; 0x04uy; 0uy // mov eax,[rcx+44308h]
+               0x85uy; 0xC0uy; 0x74uy; 28uy                // test eax,eax; jz done
+               0x89uy; 0x81uy; 0x08uy; 0x43uy; 0x04uy; 0uy // W1C
+               0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+               0x48uy; 0xBAuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+               0xFFuy; 0xD2uy |]
+        for i = 0 to code.Length - 1 do kWr8 dst (i * 1<bytes>) (int code.[i])
+        kWrPtr dst 18<bytes> counter
+        kWr64 dst 28<bytes> (isrSignalEntry ())
+        code.Length * 1<bytes>
+    else
     let template : byte[] =
         [|
         0x53uy; 0x56uy; 0x57uy; 0x41uy; 0x50uy; 0x41uy; 0x51uy // save rbx, rsi, rdi, r8, r9
@@ -1397,7 +1706,7 @@ let gtLogInit () =
     putxL (u32ToI64 gtGgttBase)
     putS "+256MiB fw_timeouts="
     putd gtFwTimeouts
-    putS " rc6=on pat=tgl mocs=gen12(64/32)"
+    putS (if gtIsGen9 () then " rc6=off pat=gen8 mocs=gen9(64/32)" else " rc6=on pat=tgl mocs=gen12(64/32)")
     nl ()
 
 // Workarounds from the platform record: (reg, value, mask) triples; a mask
@@ -1414,20 +1723,33 @@ let gtApplyWa () =
         k <- k + 3
 
 let gtInitHw () =
+    // Firmware can leave the kernel request asserted. Drop our bit before
+    // the first wait-for-clear; don't disturb other forcewake requesters.
+    if gtIsGen9 () then
+        for i = 0 to gtFw9Req.Length - 1 do gtWr gtFw9Req.[i] (gtMaskedOff 1)
     gtForcewake 1
+    if gtFwHeld = 0 then putS "[GT] init FAILED: forcewake\n"
+    else
     if gtEngCount > GT_VCS && (gtMediaDisable &&& 1) <> 0 then gtEngCount <- GT_VCS
     gtParked <- 0
+    if gtIsGen9 () then gtWr regRcControl 0
     let rok = gtFullReset ()
-    gtIrqReset ()
-    gtSetupPat ()
-    gtSetupMocs ()
-    gtApplyWa ()
-    gtRc6Enable ()
-    gtGgttInit ()
-    let bc = gtAllocGgtt 4096 gtTmpH
-    gtBcPage <- bufAddrPtr gtTmpH.[0]
+    let configured =
+        if rok = 0 then false
+        else
+            gtIrqReset ()
+            if gtIsGen9 () then gtGen9Setup ()
+            else
+                gtSetupPat ()
+                gtSetupMocs ()
+                gtApplyWa ()
+                gtRc6Enable ()
+                true
+    if configured then gtGgttInit ()
+    let bc = if configured && not (kIsNull gtGgttBitmap) then gtAllocGgtt 4096 gtTmpH else 0
+    if bc <> 0 then gtBcPage <- bufAddrPtr gtTmpH.[0]
     gtBcGgtt <- bc
-    let mutable ok = rok = 1 && bc <> 0
+    let mutable ok = bc <> 0
     let mutable e = 0
     while ok && e < gtEngCount do
         ok <- gtEngInit e = 1
@@ -1449,6 +1771,8 @@ let gtInit (did: int) =
             putS "[GT] init FAILED: no GT record for device "
             putx did
             nl ()
+        elif gtIsGen9 () && (intelGgttSpace () <= intelGgttTopReserve || intelGgttSpace () > 0x100000000L<bytes>) then
+            putS "[GT] init FAILED: invalid Gen9 GGTT aperture\n"
         elif gtInfo.GucOnly = 1 then
             putS "[GT] init FAILED: "
             putS gtInfo.Name

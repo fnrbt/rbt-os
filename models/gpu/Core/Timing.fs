@@ -39,11 +39,26 @@ let pixelClockKHz (g: Gpu) (trans: int) : float option =
         Some(float (hdmiModeClockKHz g sink trans |> Option.defaultValue sink.Spec.Timing.ClockKHz))
     elif m > 0.0 && n > 0.0 && linkKHz > 0.0 then Some(linkKHz * m / n) else None
 
+/// SKL TRANS_DDI_FUNC_CTL_EDP[14:12]: A always on, or A/B/C on-off.
+/// Counters and DE interrupts belong to the selected pipe, not bank F.
+let edpInput (g: Gpu) =
+    match (g.U32(I915_TRANS_DDI_FUNC_CTL I915_EDP_TRANS_BANK) >>> 12) &&& 7u with
+    | 0u | 4u -> 0
+    | 5u -> 1
+    | 6u -> 2
+    | _ -> -1
+
+let transcoder (g: Gpu) pipe =
+    if g.Desc.DisplayVer = 9 && g.U32 I915_EDP_TRANSCONF &&& I915_TRANSCONF_ENABLE_BIT <> 0u
+       && edpInput g = pipe then I915_EDP_TRANS_BANK
+    else pipe
+
 /// (Re)compute the timing for `pipe` from its registers.
 let configure (g: Gpu) (pipe: int) =
     let ps = g.Pipes.[pipe]
-    let ht = g.U32(I915_TRANS_HTOTAL pipe)
-    let vt = g.U32(I915_TRANS_VTOTAL pipe)
+    let trans = transcoder g pipe
+    let ht = g.U32(I915_TRANS_HTOTAL trans)
+    let vt = g.U32(I915_TRANS_VTOTAL trans)
     let htotal = int ((ht >>> 16) &&& 0xFFFFu) + 1
     let vtotal = int ((vt >>> 16) &&& 0xFFFFu) + 1
     let vactive = int (vt &&& 0xFFFFu) + 1
@@ -52,12 +67,12 @@ let configure (g: Gpu) (pipe: int) =
     // (intel_set_transcoder_timings / intel_get_transcoder_timings).
     let vbs =
         if g.Desc.DisplayVer >= 13 then vactive + int (g.U32(0x6007C + 0x1000 * pipe) &&& 0xFFFFu)
-        else int (g.U32(I915_TRANS_VBLANK pipe) &&& 0xFFFFu) + 1
+        else int (g.U32(I915_TRANS_VBLANK trans) &&& 0xFFFFu) + 1
     let vtotal, vbs, htotal =
         if vtotal < 2 || htotal < 2 then 806, 768, 1344          // nothing programmed: XGA
         else vtotal, (if vbs > 0 && vbs < vtotal then vbs elif vactive < vtotal then vactive else vtotal - 1), htotal
     let refresh =
-        match pixelClockKHz g pipe with
+        match pixelClockKHz g trans with
         | Some khz ->
             let hz = khz * 1000.0 / (float htotal * float vtotal)
             if hz >= 10.0 && hz <= 360.0 then hz else I915_FALLBACK_REFRESH_HZ

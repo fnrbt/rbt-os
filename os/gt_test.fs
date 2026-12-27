@@ -450,9 +450,10 @@ let gttCompRun (rr: int) (cid: int) (name: string) (p: int64[]) (nb: int) (which
         i <- i + 1
 
 let gttCompute (rr: int) (cid: int) =
-    gttCompRun rr cid "compute gkp_fill_i32 (GPGPU_WALKER)" gkp_fill_i32 1 0
-    gttCompRun rr cid "compute gkp_vadd_i32" gkp_vadd_i32 3 1
-    gttCompRun rr cid "compute gkp_saxpy_i32" gkp_saxpy_i32 2 2
+    let legacy = gtIsGen9Device gpuPciDid
+    gttCompRun rr cid "compute gkp_fill_i32 (GPGPU_WALKER)" (if legacy then gen9_gkp_fill_i32 else gkp_fill_i32) 1 0
+    gttCompRun rr cid "compute gkp_vadd_i32" (if legacy then gen9_gkp_vadd_i32 else gkp_vadd_i32) 3 1
+    gttCompRun rr cid "compute gkp_saxpy_i32" (if legacy then gen9_gkp_saxpy_i32 else gkp_saxpy_i32) 2 2
 
 let gttMain () =
     putS "[GT-T] start\n"
@@ -467,7 +468,7 @@ let gttMain () =
     gttIsolation rr cid
     gttCompute rr cid
     gttHang rr cid
-    gttLmem rr cid
+    if not (gtIsGen9Device gpuPciDid) then gttLmem rr cid
     let _ = gttClose rr cid
     let gttArgs = Array.zeroCreate<int> 14
     let _ = gtcCall rr GT_STATS gttArgs 0
@@ -482,7 +483,7 @@ let gtBoot (firmware: FwPort) stallAt =
     let diagnostics = fwcfgFind "opt/fsc/gttest" <> 0
     let port = gtStart firmware diagnostics stallAt
     if diagnostics && gtProcPid >= 0 then
-        gttLmSetup ()
+        if not (gtIsGen9Device gpuPciDid) then gttLmSetup ()
         let p = Rt.spawnProc "gt-test" 0 (heapSize 1048576L<bytes>) 0L<bytes> gttMain
         putS "[GT-T] test pid="
         putd (int p)
