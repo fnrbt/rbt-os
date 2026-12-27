@@ -82,7 +82,7 @@ TMPDIR=$work cc -O2 -Wall -Wextra "$repo/harness/hv/desktop_capture.c" -o "$root
 TMPDIR=$work cc -O2 -Wall -Wextra "$repo/harness/hv/desktop_resize.c" -o "$root/usr/bin/desktop-resize" -lX11 -l:libXrandr.so.2
 binaries=("$root/usr/bin/desktop-capture" "$root/usr/bin/desktop-resize")
 if ((agent)); then
-    TMPDIR=$work cc -O2 -Wall -Wextra -Werror -DAGENT13_X11 "$repo/harness/hv/agent13/agent.c" -o "$root/agent13" -lX11
+    TMPDIR=$work cc -O2 -Wall -Wextra -Werror -DAGENT13_X11 "$repo/harness/hv/agent13/agent.c" -o "$root/agent13" -lX11 -l:libXfixes.so.3
     TMPDIR=$work cc -static -O2 -Wall -Wextra -Werror "$repo/harness/hv/agent13/app.c" -o "$root/agent13-app"
     binaries+=("$root/agent13")
 fi

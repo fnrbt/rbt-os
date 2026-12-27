@@ -67,8 +67,9 @@ type IgcState =
       mutable igcTxDrops: int
       mutable igcIrqs: int
       mutable igcLost: int
-      mutable igcWdSeen: int
-      mutable igcWdIrqs: int
+      mutable igcIntx: int
+      mutable igcLinkWait: Event option
+      mutable igcRearmDeadline: Deadline
       mutable igcFault: int
       mutable igcServices: int
       mutable igcTxPending: int
@@ -320,7 +321,8 @@ let igcCheckLink (s: IgcState) () =
     let st = igcR s regStatus
     let up = if not s.igcFailed && st <> -1 && st &&& statusLu <> 0 then 1 else 0
     let speed = if up = 1 then igcSpeedOf st else 0
-    if speed <> s.igcLinkMbps && ndDrvLink s.igcEvtRing up speed = 1 then
+    s.igcLinkWait <- if speed <> s.igcLinkMbps then ndLinkWait s.igcEvtRing up speed else None
+    if speed <> s.igcLinkMbps && s.igcLinkWait.IsNone then
         s.igcLinkUp <- up
         s.igcLinkMbps <- speed
         if up = 1 then
@@ -574,7 +576,9 @@ let igcTxPump (s: IgcState) () =
         s.igcTxPending <- 0
         n <- n + igcTxSendOrDrop s b
         if s.igcTxPending <> 0 then go <- 0
-    while go = 1 && s.igcTxPending = 0 do
+    let mutable budget = igcRingSize
+    while go = 1 && s.igcTxPending = 0 && budget > 0 do
+        budget <- budget - 1
         if igcTxFree s () < 2 then
             igcTxReclaim s ()
         if igcTxFree s () < 2 then
@@ -772,7 +776,7 @@ let igcStReport (s: IgcState) (segs: int) =
         putd s.igcStQBad
         nl ()
 
-// fw_cfg opt/fsc/igc_selftest=1: before interrupts are enabled, put the MAC
+// fw_cfg opt/fsc/igc_selftest=1: before serving the stack, put the MAC
 // in loopback, send one 40000-byte TSO super-frame and check the segments.
 let igcSelfTest (s: IgcState) () =
     let h = bufAlloc ndTsoBufBytes
@@ -793,11 +797,14 @@ let igcSelfTest (s: IgcState) () =
             dmaWmb ()
             igcW s (regTdt 0) s.igcTxTail
         else bufRelease h
-        let mutable w = 0
-        while w < 2000 && s.igcStGot < segs do
-            delayUs 100
+        let limit = deadlineInMs 200L<ms>
+        let queue = WaitIrq s.queueIrq
+        while s.igcStGot < segs && not (deadlinePassed limit) do
+            if syncUntil queue limit = 1 then
+                if s.igcIrqMode = 2 then igcW s regEims ((1 <<< s.igcNq) - 1)
+                else igcR s regIcr |> ignore
+                if s.igcIntx >= 0 then ioapicRearmIntx s.igcIntx s.queueIrq
             igcRxPoll s () |> ignore
-            w <- w + 1
         igcTxReclaim s ()
         s.igcStMode <- 0
         igcW s regRctl rctl
@@ -833,7 +840,7 @@ let igcSetupMsix (s: IgcState) =
     igcW s regEiam (igcQueueBits s () ||| igcOtherBit s ())
     s.igcIrqMode <- 2
 
-// fw_cfg opt/fsc/igc_irq: highest interrupt mode to use (0 = INTx/poll,
+// fw_cfg opt/fsc/igc_irq: highest interrupt mode to use (0 = INTx,
 // 1 = MSI, 2 = MSI-X, the default), like Linux pci=nomsi. A test knob.
 let igcCfgDigit (name: string) (dflt: int) =
     let key = fwcfgFind name
@@ -843,11 +850,24 @@ let igcCfgDigit (name: string) (dflt: int) =
         let c = fwcfgByte ()
         if c >= 48 && c <= 57 then c - 48 else dflt
 
-let igcSetupIrq (s: IgcState) irqMode =
+let igcSetupIrq acpi (s: IgcState) irqMode =
+    pciIntxDisable s.device
     if s.igcNq > 1 && msixOn s.device then igcSetupMsix s
     elif irqMode >= 1 && msiProgram s.device (irqWaitVector s.queueIrq) bspLapicId then
-        pciIntxDisable s.device
         s.igcIrqMode <- 1
+    else
+        let route = pciIntxRoute acpi s.device
+        if ioapicBindIntx route s.queueIrq then
+            s.igcIntx <- route
+            igcW s regGpie (igcR s regGpie ||| gpieNsicr)
+            pciWr16 s.device 4<regoff> (pciRd16 s.device 4<regoff> &&& ~~~0x400)
+            s.igcIrqMode <- 3
+            putS "[I226] irq intx pin="
+            putc (64 + pciRd8 s.device 0x3D<regoff>)
+            putS " gsi="
+            putd (route &&& 0xFFFFFF)
+            nl ()
+        else putS "[I226] no usable interrupt route\n"
 
 // Causes used with a single MSI / INTx vector
 let igcImsLegacy = icrRxt0 ||| icrTxdw ||| icrLsc ||| icrRxdmt0 ||| icrDrsta
@@ -872,8 +892,7 @@ let igcPutIrqMode (s: IgcState) () =
         putS " rxq="
         putd s.igcNq
     elif s.igcIrqMode = 1 then putS "msi"
-    elif s.igcIrqMode = 3 then putS "intx"
-    else putS "poll"
+    else putS "intx"
 
 // RSS needs a vector per queue: igcMaxQ RX queues with MSI-X (and the
 // igc_irq limit allowing it), else one.  Decided before registering.
@@ -890,7 +909,7 @@ let igcRegister port (s: IgcState) =
     let macHi = int ((s.igcMac >>> 32) &&& 0xFFFFL)
     ndDrvRegisterQ port ndKindIgc s.igcCaps 1500 bdf macLo macHi s.igcTxRing s.igcRxRing s.igcCtlRing s.igcEvtRing s.igcNq = 1
 
-let igcInit port (s: IgcState) limit selfTest =
+let igcInit port acpi (s: IgcState) limit selfTest =
     putS "[I226] probe "
     igcPutBdf s ()
     putS " 8086:"
@@ -907,7 +926,9 @@ let igcInit port (s: IgcState) limit selfTest =
         igcPutMac s ()
         nl ()
         igcPlanQueues s limit
-        let n = igcReserveRx s
+        igcSetupIrq acpi s limit
+        if s.igcIrqMode <> 2 then igcPlanQueues s 0
+        let n = if s.igcIrqMode = 0 then 0 else igcReserveRx s
         if n <> s.igcNq * igcRingSize || not (igcRegister port s) then
             for i in 0 .. n - 1 do bufRelease (igcMapGet (igcRxM s (i / igcRingSize) (i % igcRingSize)))
             putS "[I226] queue allocation or registration failed\n"
@@ -916,11 +937,10 @@ let igcInit port (s: IgcState) limit selfTest =
             igcW s regCtrlExt (igcR s regCtrlExt ||| ctrlExtDrvLoad)
             igcPhyReset s ()
             igcSetupLink s ()
-            igcSetupIrq s limit
             igcSetupTx s ()
             igcSetupRx s ()
-            if selfTest then igcSelfTest s ()
             igcEnableIrqs s ()
+            if selfTest then igcSelfTest s ()
             putS "[I226] irq "
             igcPutIrqMode s ()
             putS " rx/tx ring "
@@ -943,7 +963,7 @@ let private igcRecover (s: IgcState) =
                 s.igcTxDrops <- s.igcTxDrops + 1
             s.igcTxClean <- (s.igcTxClean + 1) % igcRingSize
         s.igcTxDeadline <- deadlineNever
-        s.igcWdSeen <- 0
+        s.igcRearmDeadline <- deadlineNever
         if s.igcFault = -2 then s.igcFault <- 0
         igcW s regCtrlExt (igcR s regCtrlExt ||| ctrlExtDrvLoad)
         igcW s (regRal 0) (int s.igcMac)
@@ -965,130 +985,38 @@ let igcHandleOther (s: IgcState) () =
         if icr &&& icrLsc <> 0 then igcCheckLink s ()
         if s.igcIrqMode = 2 then igcW s regEims (igcOtherBit s ())
 
-// Interrupt ordering (edge-triggered MSI/MSI-X: an event that races the ack
-// must not be lost). Every mode acks BEFORE it drains and unmasks AFTER:
-//   MSI-X  the vector fires with EIAC (EICR auto-cleared) and EIAM (vector
-//          auto-masked); drain; EIMS re-enables. A cause that arrives while
-//          masked stays latched in EICR and fires on the EIMS write.
-//   MSI    ICR read (ack, deasserts) first, then drain: a cause after the
-//          read is a new 0 -> 1 assertion and sends a new message.
-//   INTx   the ISR masks (IMC = all); ICR read; drain; IMS rewrite: a cause
-//          latched meanwhile asserts the line again.
-// The watchdog (igcWdTick) checks that nothing slips through anyway.
-let igcUnmask (s: IgcState) () =
-    s.igcServices <- s.igcServices + 1
-    if s.igcFault = 1 && s.igcServices = 20 && s.igcIrqMode >= 2 then
-        putS "[I226] fault: dropping one unmask (opt/fsc/igc_fault)\n"
-    else
-        if s.igcIrqMode = 2 then igcW s regEims (igcQueueBits s ())
-        if s.igcIrqMode = 3 then igcW s regIms igcImsLegacy     // the ISR masked everything
+// EIAM auto-masks the queue vectors. In INTx mode we mask in the
+// process while the IOAPIC holds the shared level. A failed rearm, unlike
+// an idle NIC, has an outstanding operation to time out.
+let private igcRearm (s: IgcState) =
+    if s.igcIrqMode <> 1 then
+        s.igcServices <- s.igcServices + 1
+        let msix = s.igcIrqMode = 2
+        let reg = if msix then regEims else regIms
+        let mask = if msix then igcQueueBits s () else igcImsLegacy
+        if s.igcFault = 1 && s.igcServices = 20 then
+            putS "[I226] fault: dropping one unmask (opt/fsc/igc_fault)\n"
+        else igcW s reg mask
+        if igcR s reg &&& mask = mask then s.igcRearmDeadline <- deadlineNever
+        elif deadlineIsNever s.igcRearmDeadline then s.igcRearmDeadline <- deadlineInMs 100L<ms>
 
-let igcService (s: IgcState) () =
-    if s.igcIrqMode <> 2 then igcHandleOther s ()
-    if not s.igcFailed then
-        igcRxPoll s () |> ignore
-        igcTxPump s ()
-        igcUnmask s ()
-
-// Lost-interrupt watchdog (interrupt modes). Only an interrupt drains RX
-// and unmasks; other wakes (TX buffers, client requests) just pump TX, so
-// a missing interrupt cannot hide behind unrelated traffic. Every 100 ms
-// the watchdog looks for work the hardware completed (RX DD at the next
-// slot, DD on the last TX descriptor not yet reclaimed). Work pending on
-// two ticks in a row with no interrupt in between was never signalled:
-// count it, warn, service it. (One tick is not proof: the interrupt may
-// be in flight or EITR-deferred.)
-let igcWorkPending (s: IgcState) () =
-    let mutable rx = 0
+let private igcWorkPending (s: IgcState) =
     let mutable q = 0
-    while q < s.igcNq do
-        rx <- rx ||| (kRd32 (igcRxD s q (igcRxNextGet s q)) 8<bytes> &&& rxdStatDd)
+    while q < s.igcNq && kRd32 (igcRxD s q (igcRxNextGet s q)) 8<bytes> &&& rxdStatDd = 0 do
         q <- q + 1
-    let last = (s.igcTxTail - 1 + igcRingSize) % igcRingSize
-    let tx = if s.igcTxClean <> s.igcTxTail then kRd32 (igcTxD s last) 12<bytes> &&& txdStatDd else 0
-    if rx <> 0 || tx <> 0 then 1 else 0
+    let e = igcTxPktEnd s s.igcTxClean
+    q < s.igcNq || (e <> s.igcTxTail && kRd32 (igcTxD s e) 12<bytes> &&& txdStatDd <> 0) ||
+    (s.igcTxPending <> 0 && igcTxFree s () >= igcTxNeed s.igcTxPending)
 
-let igcWdLost (s: IgcState) () =
-    s.igcLost <- s.igcLost + 1
-    putS "[I226] warn: lost interrupt (work pending, no interrupt for 100 ms) lost="
-    putd s.igcLost
-    nl ()
-    s.igcWdSeen <- 0
-    igcService s ()
-
-let igcWdTick (s: IgcState) () =
-    igcCheckLink s ()
-    if s.igcIrqMode = 0 || igcWorkPending s () = 0 then s.igcWdSeen <- 0
-    elif s.igcWdSeen = 1 && s.igcWdIrqs = s.igcIrqs then igcWdLost s ()
-    else
-        s.igcWdSeen <- 1
-        s.igcWdIrqs <- s.igcIrqs
-    // A queue that never wrote DD is a TX hang, not a lost interrupt.
-    // Do not reset while the link partner has paused transmission.
-    if s.igcTxClean = s.igcTxTail || igcR s regStatus &&& statusTxoff <> 0 then
-        s.igcTxDeadline <- deadlineNever
-    elif deadlineIsNever s.igcTxDeadline then
+let private igcTxWatchdog (s: IgcState) =
+    if s.igcTxClean = s.igcTxTail || s.igcLinkUp = 0 then s.igcTxDeadline <- deadlineNever
+    elif deadlineIsNever s.igcTxDeadline || (deadlinePassed s.igcTxDeadline && igcR s regStatus &&& statusTxoff <> 0) then
         s.igcTxDeadline <- deadlineInMs (if s.igcLinkMbps = 10 then 16000L<ms> else 1000L<ms>)
-    elif not s.igcFailed && deadlinePassed s.igcTxDeadline then
+    elif deadlinePassed s.igcTxDeadline then
         igcTxReclaim s ()
-        if not (deadlineIsNever s.igcTxDeadline) then
-            igcRecover s
-            if not s.igcFailed then igcTxPump s ()
-
-// No MSI/MSI-X: route INTx through the IOAPIC from the ACPI _PRT
-// (pciIrqRoute, track P's ACPI service; must run in a proc). Falls back to
-// polling when there is no pin, no route or no IOAPIC.
-let igcSetupIntx acpi (s: IgcState) =
-    let pin = pciRd8 s.device 0x3D<regoff>
-    let r = if pin >= 1 && pin <= 4 then pciIrqRoute acpi (bdfBus s.device) (bdfDev s.device) pin else -1
-    if r < 0 then putS "[I226] irq intx: no route, polling\n"
-    else
-        let gsi = r &&& 0xFFFFFF
-        let low = (r >>> 24) &&& 1
-        let level = (r >>> 25) &&& 1
-        irqWaitMask s.queueIrq s.igcBar (regImc * 1<regoff>) (-1)
-        if ioapicRouteGsi gsi (int (irqWaitVector s.queueIrq)) bspLapicId low level = 1 then
-            // ICR clears on read only while the interrupt is asserted, unless
-            // GPIE.NSICR: the ISR has masked it (IMC) by the time we read ICR.
-            igcW s regGpie (igcR s regGpie ||| gpieNsicr)
-            pciWr16 s.device 4<regoff> (pciRd16 s.device 4<regoff> &&& ~~~0x400)
-            s.igcIrqMode <- 3
-            igcEnableIrqs s ()
-            putS "[I226] irq intx pin="
-            putc (64 + pin)
-            putS " gsi="
-            putd gsi
-            if level = 1 then putS " level" else putS " edge"
-            if low = 1 then putS " active-low\n" else putS " active-high\n"
-        else putS "[I226] irq intx: gsi not on the IOAPIC, polling\n"
-
-// Wait for work. Interrupt modes block in an untimed sync (link changes
-// arrive as the LSC interrupt); polling mode never blocks, it yields.
-// Result: 1 = queue interrupt / poll pass, 2 = "other" interrupt (MSI-X),
-// <= igcCtlTag = a client request (word = igcCtlTag - r), else (> 2) a TX
-// buffer taken from the TX ring; NOT_READY (-1) = watchdog tick. Control
-// words are small and non-negative, so the negative encoding fits a 32-bit
-// int. The event is built once by the caller: the hot loop allocates
-// nothing, so the driver heap stays idle. The Wrap only tags (pure).
-let igcCtlTag = -16
-
-let igcWaitEvent (s: IgcState) (tx: bool) =
-    let ctl = Wrap(Recv s.igcCtlRing, fun v -> igcCtlTag - v)
-    let work = if tx then Choose(ctl, Recv s.igcTxRing) else ctl
-    let rest = if s.igcIrqMode = 2 then Choose(Wrap(WaitIrq s.otherIrq, fun _ -> 2), work) else work
-    Choose(WaitIrq s.queueIrq, rest)
-
-let igcWait (s: IgcState) (evt: Event) (limit: Deadline) =
-    if s.igcIrqMode > 0 then syncUntil evt limit
-    else
-        let c = ringTryRead s.igcCtlRing
-        if c >= 0 then igcCtlTag - c
-        else
-            let b = if s.igcTxPending = 0 then ringTryRead s.igcTxRing else 0
-            if b > 0 then b
-            else
-                yieldProc ()
-                1
+        if not (deadlineIsNever s.igcTxDeadline) then igcRecover s
+        if not s.igcFailed && s.igcTxClean <> s.igcTxTail then
+            s.igcTxDeadline <- deadlineInMs (if s.igcLinkMbps = 10 then 16000L<ms> else 1000L<ms>)
 
 // Control words from the stack: (op <<< 24) ||| arg
 let igcSetPromisc (s: IgcState) (on: int) =
@@ -1123,35 +1051,61 @@ let igcOnCtl (s: IgcState) (r: int) =
     if op = ndCtlMtu then igcSetMtu arg
     if op = ndCtlFeatures then igcSetFeatures s arg
 
-let igcLoop acpi (s: IgcState) =
-    if s.igcIrqMode = 0 then igcSetupIntx acpi s
-    let evt = igcWaitEvent s true
-    let busy = igcWaitEvent s false
+let igcLoop (s: IgcState) =
+    let ctl = RingReadable s.igcCtlRing
+    let tx = RingReadable s.igcTxRing
+    let queue = Wrap(WaitIrq s.queueIrq, fun _ -> 2)
+    let irqs = if s.igcIrqMode = 2 then Choose(queue, Wrap(WaitIrq s.otherIrq, fun _ -> 3)) else queue
+    let busy = Choose(irqs, ctl)
+    let work = Choose(busy, tx)
     igcCheckLink s ()
     putS "[I226] driver running\n"
-    let mutable nextWatchdog = deadlineInMs 100L<ms>
     if s.igcFault = 3 then
         putS "[I226] fault: asserting DRSTA\n"
         igcW s regIcs icrDrsta
+    let mutable wake = 0
     while not s.igcFailed do
-        let r = igcWait s (if s.igcTxPending = 0 then evt else busy) nextWatchdog
-        if s.igcIrqMode <> 0 && (r = 1 || r = 2) then s.igcIrqs <- s.igcIrqs + 1
-        if r = 2 then igcHandleOther s ()
-        if r <= igcCtlTag then igcOnCtl s (igcCtlTag - r)
-        if r > 2 && bufTake r = 1 then s.igcTxPending <- r
+        let queueIrq = wake = 2 || irqConsume s.queueIrq
+        let other = s.igcIrqMode = 2 && (wake = 3 || irqConsume s.otherIrq)
+        if queueIrq then s.igcIrqs <- s.igcIrqs + 1
+        if other then s.igcIrqs <- s.igcIrqs + 1
+        let missed = not queueIrq && deadlinePassed s.igcRearmDeadline
+        if missed then
+            s.igcLost <- s.igcLost + 1
+            putS "[I226] warn: lost interrupt (unmask timeout) lost="
+            putd s.igcLost
+            nl ()
+            s.igcRearmDeadline <- deadlineNever
+        if queueIrq && s.igcIrqMode = 3 then igcW s regImc -1
+        if queueIrq && s.igcIrqMode = 2 then igcW s regEimc (igcQueueBits s ())
+        if other || ((queueIrq || missed) && s.igcIrqMode <> 2) then igcHandleOther s ()
         if not s.igcFailed then
-            if r = 1 || s.igcIrqMode = 0 then igcService s () else igcTxPump s ()
-        if not s.igcFailed && deadlinePassed nextWatchdog then
-            igcWdTick s ()
-            nextWatchdog <- deadlineInMs 100L<ms>
+            if s.igcLinkWait.IsSome then igcCheckLink s ()
+            let word = ringTryRead s.igcCtlRing
+            if word > 0 then igcOnCtl s word
+            igcRxPoll s () |> ignore
+            igcTxPump s ()
+            if queueIrq || missed then igcRearm s
+            if queueIrq && s.igcIntx >= 0 then ioapicRearmIntx s.igcIntx s.queueIrq
+            igcTxWatchdog s
+        if not s.igcFailed then
+            wake <- 0
+            if igcWorkPending s then yieldProc ()
+            else
+                let wait = if s.igcTxPending <> 0 || igcTxFree s () < 2 then busy else work
+                let evt = match s.igcLinkWait with Some e -> Choose(e, wait) | None -> wait
+                wake <- syncUntil evt (deadlineEarliest s.igcTxDeadline s.igcRearmDeadline)
+    if s.igcIntx >= 0 then ioapicUnbindIntx s.igcIntx s.queueIrq
     // Failed quiescence: pin DMA references, but keep answering the stack.
     if s.igcTxPending <> 0 then bufRelease s.igcTxPending
-    let offline = Choose(Wrap(Recv s.igcCtlRing, fun v -> igcCtlTag - v), Recv s.igcTxRing)
+    let offline = Choose(ctl, tx)
     while true do
-        let r = syncUntil offline (deadlineInMs 100L<ms>)
+        let evt = match s.igcLinkWait with Some e -> Choose(e, offline) | None -> offline
+        sync evt 0 |> ignore
+        let r = ringTryRead s.igcTxRing
         if r > 0 && bufTake r = 1 then bufRelease r
-        if r <= igcCtlTag then igcSendStats s ()
-        if s.igcLinkUp <> 0 then igcCheckLink s ()
+        if ringTryRead s.igcCtlRing > 0 then igcSendStats s ()
+        if s.igcLinkWait.IsSome then igcCheckLink s ()
 
 let private igcProc (port, acpi, (b: Bdf, limit, selfTest, fault)) =
     bufCapStrict ()
@@ -1191,8 +1145,9 @@ let private igcProc (port, acpi, (b: Bdf, limit, selfTest, fault)) =
           igcTxDrops = 0
           igcIrqs = 0
           igcLost = 0
-          igcWdSeen = 0
-          igcWdIrqs = 0
+          igcIntx = -1
+          igcLinkWait = None
+          igcRearmDeadline = deadlineNever
           igcFault = fault
           igcServices = 0
           igcTxPending = 0
@@ -1208,8 +1163,11 @@ let private igcProc (port, acpi, (b: Bdf, limit, selfTest, fault)) =
     s.igcEvtRing <- ringCreate 16
     let rings = s.igcMaps <> kptrNull && dmaBufValid s.igcRxDesc && dmaBufValid s.igcTxDesc
     if s.igcTxRing <> 0 && s.igcRxRing <> 0 && s.igcCtlRing <> 0 && s.igcEvtRing <> 0 &&
-       rings && igcInit port s limit selfTest = 1 then igcLoop acpi s
+       rings && igcInit port acpi s limit selfTest = 1 then igcLoop s
     else
+        if s.igcIntx >= 0 then ioapicUnbindIntx s.igcIntx s.queueIrq
+        irqWaitFree s.queueIrq true |> ignore
+        irqWaitFree s.otherIrq true |> ignore
         ndDrvFreeRings s.igcTxRing s.igcRxRing s.igcCtlRing s.igcEvtRing
         dmaFree s.igcTxDesc
         dmaFree s.igcRxDesc

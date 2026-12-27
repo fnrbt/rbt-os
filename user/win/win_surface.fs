@@ -44,6 +44,7 @@ type private Surface =
     { OpenWindow: int -> int -> bool -> bool
       Present: PixelGrant -> int64
       ReadEvent: unit -> SurfaceEvent
+      Ready: Event
       DestroyWindow: unit -> bool
       Dispose: unit -> unit }
 
@@ -151,36 +152,21 @@ module private CompositorSurface =
         if not (gpuClientAvailable s.Client) then -1L
         else
             let started = nowUs ()
-            let m = message COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR
-            if m <= 0 then -1L
+            let stride = s.ViewW * 4<bytes>
+            let handle = viewBuffer s grant stride
+            if handle = 0 then -1L
             else
-                let stride = s.ViewW * 4<bytes>
-                let handle = viewBuffer s grant stride
-                if handle = 0 then
-                    msgRelease m
-                    -1L
+                let accepted = gpuQueueFrame s.Client s.Sid s.Serial handle (int stride) 0 0 0 0
+                let elapsed = nowUs () - started
+                bufRelease handle
+                if not accepted then -1L
                 else
-                    let mutable q = kStruct<CompSurfPresent> (msgPayloadK m)
-                    q.Sid <- s.Sid
-                    q.Stride <- int stride
-                    q.Buf <- int64 handle
-                    q.Fence <- 0L
-                    q.Fmt <- COMP_FMT_XRGB8888
-                    q.Serial <- s.Serial
-                    q.Dx <- 0
-                    q.Dy <- 0
-                    q.Dw <- 0
-                    q.Dh <- 0
-                    let reply = gpuCall s.Client m handle
-                    let elapsed = nowUs () - started
-                    bufRelease handle
-                    if reply = 1 then
-                        putS "[WIN] present accepted bytes="
-                        putd (int (stride * s.ViewH))
-                        putS " service_us="
-                        putd (int elapsed)
-                        nl ()
-                    if reply = 1 || reply = 2 then int64 reply else -1L
+                    putS "[WIN] present accepted bytes="
+                    putd (int (stride * s.ViewH))
+                    putS " service_us="
+                    putd (int elapsed)
+                    nl ()
+                    1L
 
     let private configure s (e: SurfaceEvent) =
         let w = e.X
@@ -198,6 +184,7 @@ module private CompositorSurface =
         else
             let n = trySync s.Events
             if n = NOT_READY then event SurfaceEventKind.Empty
+            elif n = GPU_FRAME_RELEASED then event SurfaceEventKind.Ignored
             elif n = ENDPOINT_CLOSED then event SurfaceEventKind.Disconnected
             else
                 let m = gpuClientReadEvent s.Client n
@@ -210,10 +197,11 @@ module private CompositorSurface =
     let create port =
         let client = gpuOpen port
         let s =
-            { Client = client; Events = gpuClientEvents client; Sid = -1; Serial = 0
+            { Client = client; Events = gpuFrameEvents client; Sid = -1; Serial = 0
               ViewW = 0; ViewH = 0 }
         { OpenWindow = openWindow s; Present = present s
           ReadEvent = (fun () -> readEvent s); DestroyWindow = (fun () -> destroyWindow s)
+          Ready = Readable s.Events
           Dispose = (fun () -> dispose s) }
 
 // US Windows virtual keys for the ordinary PC set-1 scan codes (the
@@ -417,8 +405,14 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
         if a <> state.Grant.Token || b <> 0 || c <> int (stride * state.Height) ||
            d <> int stride || e <> COMP_FMT_XRGB8888 then -1L
         else state.Surface.Present state.Grant
-    elif a <> 0 || b <> 0 || c <> 0 || d <> 0 || e <> 0 then -1L
-    elif op = 4 then poll state
+    elif b <> 0 || c <> 0 || d <> 0 || e <> 0 then -1L
+    elif op = 4 && a >= -1 then
+        let deadline = if a < 0 then deadlineNever else deadlineInMs (int64 a * 1L<ms>)
+        let mutable value = poll state
+        while value = 0L && a <> 0 && not (deadlinePassed deadline) && syncUntil state.Surface.Ready deadline <> NOT_READY do
+            value <- poll state
+        value
+    elif a <> 0 then -1L
     elif op = 6 then int64 (nowMs ())
     elif op = 5 then
         let closed = state.Surface.DestroyWindow ()
@@ -489,6 +483,7 @@ let checkOffscreen () =
                       display (struct (kRd32 page 0<bytes>, kRd32 page 4<bytes>, kRd32 page 8<bytes>))
                       1L)
                   ReadEvent = readEvent
+                  Ready = Never
                   DestroyWindow = (fun () -> true)
                   Dispose = (fun () -> disposed <- disposed + 1) }
             let a = withSurface (target (fun value -> displayedLeft <- value) read) 41 left ensure

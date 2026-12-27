@@ -38,7 +38,8 @@ let private ringSpareOff (cap: int) = ringSlotsEnd cap
 let private ringOwnerSerialOff (cap: int) = ringSlotsEnd cap + 8<bytes>
 let private ringReaderOff (cap: int) = ringSlotsEnd cap + 16<bytes>
 let private ringPostLockOff (cap: int) = ringSlotsEnd cap + 24<bytes>
-let private ringTailBytes = 32<bytes>
+let private ringTailBytes = 32<bytes> + rtWatchBytes
+let private ringWriters m cap = kAdd m (ringSlotsEnd cap + 32<bytes>)
 let private ringEndpointBytes = 48<bytes>
 
 let private ringTabCap = 4096
@@ -179,6 +180,7 @@ let private ringAlloc cap extra serial =
             kWr64 m (ringOwnerSerialOff cap) (int64 serial)
             kWr64 m (ringReaderOff cap) 0L
             kWr64 m (ringPostLockOff cap) 0L
+            kZero (ringWriters m cap) rtWatchBytes
         m
 
 let ringCreate (cap: int) : int =
@@ -227,7 +229,8 @@ let private ringReaderSerialRaw (rb: int) : int =
     let m = ringMem rb
     if int64 m = 0L then -1 else int (kRd64 m (ringReaderOff (ringCapOf m))) - 1
 
-// Waiter word (pid + 1 of a proc blocked on this ring; proc.fs).
+// Low 16 bits: PID. An indexed endpoint reader also supplies a one-based
+// source number above it. Only the owning receiver may install a tag.
 let ringWaiter (rb: int) : int =
     let m = ringMem rb
     if int64 m = 0L then 0 else (ringHdr m).Waiter
@@ -244,12 +247,22 @@ let private ringSetWriterRaw (rb: int) (pid: int) =
     let m = ringMem rb
     if not (kIsNull m) then kWr32 m (ringSpareOff (ringCapOf m)) pid
 
-let ringSignal (pid: int) =
-    if pid > 0 then rtSignalWaiter pid
+let internal sourceBits = 32<bytes>
+let ringSignal (waiter: int) =
+    if waiter > 0 then
+        let pid = waiter &&& 0xffff
+        let source = waiter >>> 16
+        if source <> 0 then
+            kAtomicOr64 (rtWaitCell (pid * 1<pid>)) sourceBits (1L <<< (source - 1))
+        rtSignalWaiter pid
 
 let private ringPublished (m: KPtr) =
     dmaRmb ()
     ringSignal (ringHdr m).Waiter
+
+let internal ringWatchWriters rb armed =
+    let m = ringMem rb
+    if not (kIsNull m) then rtWatchArm (ringWriters m (ringCapOf m)) armed
 
 let private ringSlotWrite (m: KPtr) (i: int) (v: int) = kWr32 m (ringHdrBytes + i * ringSlotBytes) v
 let private ringSlotRead (m: KPtr) (i: int) : int = kRd32 m (ringHdrBytes + i * ringSlotBytes)
@@ -292,6 +305,9 @@ let private ringTryReadMem (m: KPtr) : int =
         r.Tail <- (tail + 1) &&& (r.Cap - 1)
         dmaRmb ()
         ringSignal (kRd32 m (ringSpareOff r.Cap))
+        // A concurrent writer may fill the ring between head sampling
+        // and publication of tail. Always inspect the subscriber mask.
+        rtWatchWakePublished (ringWriters m r.Cap)
         value
 
 let private ringTryReadRaw (rb: int) : int =
@@ -487,6 +503,7 @@ let private epMove (token: int64) (dest: ProcIdentity) keepTransfer right holder
                     kWr32 ringTabLock epTicketOff ticket
                     kWr32 meta right ticket
                     kWr32 meta holder serial
+                    if holder = epReceiver then ringSignal (kRd32 m (ringSpareOff (ringCapOf m)))
                     if not keepTransfer then kWr32 meta epMoveRights (rights &&& ~~~mask)
                     epIdentity (int token) ticket
         spinUnlockK ringTabLock
@@ -725,6 +742,20 @@ let private epArm token right holder writer armed =
 
 let internal endpointArmSend (tx: SendEndpoint) armed = epArm (int64 tx) epSend epSender true armed
 let internal endpointArmRecv (rx: RecvEndpoint) armed = epArm (int64 rx) epRecv epReceiver false armed
+
+// A long-lived single-consumer wait set. Subscribe and check the current
+// level under the same lock as publication, including EOF before registration.
+let internal endpointWatch (rx: RecvEndpoint) index =
+    let pid = selfPid ()
+    let tag = int pid ||| ((index + 1) <<< 16)
+    spinLockK ringTabLock
+    let m = epAuthorized (int64 rx) epRecv epReceiver
+    if not (kIsNull m) then
+        let mutable r = ringHdr m
+        r.Waiter <- tag
+    if kIsNull m || ringUsedMem m <> 0 || kRd32 (epMeta m) epSend = 0 then
+        kAtomicOr64 (rtWaitCell pid) sourceBits (1L <<< index)
+    spinUnlockK ringTabLock
 
 // Fixed two-party rings use the same table and retirement lock as endpoints.
 // Their compatibility ABI carries a 32-bit handle (including signed words).
@@ -965,6 +996,7 @@ let private msgTabPut (idx: int) =
         kWr32 e msgEntNext msgTabFree
         msgTabFree <- idx + 1
     msgTabLive <- msgTabLive - 1
+    rtWatchChanged rtMaxPids
 
 // Table entry for a handle, kptrNull = out of range (gen not checked).
 let private msgEntOf (h: int) : KPtr =
@@ -1123,6 +1155,7 @@ let msgAlloc (payloadSize: int) : int =
     ipcLock msgAllocLock
     let h = msgAllocLocked payloadSize 0
     ipcUnlock msgAllocLock
+    if h = 0 && baseRaw <> kptrNull then logAnomaly (int (selfPid ())) 3 "[IPC] message allocation failed bytes=" (int64 (max 0 payloadSize))
     h
 
 // A scoped message is exclusive: it can be sent only on a scoped ring,
@@ -1134,6 +1167,7 @@ let msgAllocScoped payloadSize =
         ipcLock msgAllocLock
         let h = msgAllocLocked payloadSize serial
         ipcUnlock msgAllocLock
+        if h = 0 then logAnomaly (int (selfPid ())) 3 "[IPC] scoped message allocation failed bytes=" (int64 (max 0 payloadSize))
         h
 
 // Payload of a msg (unchecked range; hot paths).
@@ -1327,7 +1361,7 @@ let ringUsed rb = if ringBoundId rb then boundCount rb false else ringUsedRaw rb
 let ringCapacity rb = if ringBoundId rb then boundCount rb true else ringCapacityRaw rb
 
 let private boundArm rb off pid =
-    if not (kIsNull ringTab) && (pid = 0 || pid = int (selfPid ())) then
+    if not (kIsNull ringTab) && (pid = 0 || (pid &&& 0xffff) = int (selfPid ())) then
         spinLockK ringTabLock
         let m = boundAuthorized rb off
         if not (kIsNull m) then
@@ -1343,16 +1377,19 @@ let ringSetWriter rb pid =
 let ringSetWaiterWord rb pid =
     if ringBoundId rb then boundArm rb boundReaderOff pid else ringSetWaiterRaw rb pid
 
-let private boundReady rb off peer sending =
-    if kIsNull ringTab then true
+let private boundStatus rb off peer sending =
+    if kIsNull ringTab then RING_CLOSED
     else
         spinLockK ringTabLock
         let m = boundAuthorized rb off
         let ready =
-            kIsNull m || not (boundWriterOpen m) || not (ringIdentityLive (boundParty m peer)) ||
-            (if sending then ringUsedMem m < ringCapOf m - 1 else ringUsedMem m <> 0)
+            if kIsNull m || not (boundWriterOpen m) || not (ringIdentityLive (boundParty m peer)) then RING_CLOSED
+            elif (if sending then ringUsedMem m < ringCapOf m - 1 else ringUsedMem m <> 0) then 1
+            else -1
         spinUnlockK ringTabLock
         ready
+
+let private boundReady rb off peer sending = boundStatus rb off peer sending <> -1
 
 let private msgRetireScoped serial =
     if not (kIsNull msgMeta) then
@@ -2067,6 +2104,7 @@ let private bufAllocTryKind (bytes: int) (isPrivate: bool) exact : int =
                 bufPoolDrainLocked () |> ignore
             bufUnderPressure <- low
         ipcUnlock bufLock
+        if h <= 0 && baseRaw <> kptrNull then logAnomaly (int (selfPid ())) 4 "[IPC] buffer allocation failed bytes=" (int64 bytes)
         max 0 h
 
 let bufAllocTry (bytes: int) = bufAllocTryKind bytes false false
@@ -2119,6 +2157,7 @@ let private bufCheckFrozen (h: int) =
 let bufRcAdd (e: KPtr) (d: int) =
     let mutable b = bufEnt e
     b.Refs <- b.Refs + d
+    if d < 0 then rtWatchChanged (rtMaxPids + 1)
 
 let private bufAddHeld (e: KPtr) (ser: int) =
     let a = bufHGet e ser bufHeldKey
@@ -2154,6 +2193,7 @@ let bufFreeLocked (e: KPtr) =
     b.Mem <- kptrNull
     b.Refs <- 0
     b.SgN <- 0
+    rtWatchChanged (rtMaxPids + 1)
     bufHFreeAll e
     bufLive <- bufLive - 1
     bufPagesLive <- bufPagesLive - pages
@@ -2182,7 +2222,7 @@ let bufRcDec (e: KPtr) =
     let mutable b = bufEnt e
     let rc = b.Refs - 1
     if rc <= 0 then bufFreeLocked e
-    else b.Refs <- rc
+    else bufRcAdd e -1
 
 let private bufRefFor (e: KPtr) (h: int) (me: int) (op: int) =
     let a = bufHOwned e me
@@ -2804,10 +2844,29 @@ let internal endpointAbort (identity: ProcIdentity) =
 // CML event type (uses raw memory ring buffers)
 // ============================================================================
 
+let msgGeneration () = rtWatchGeneration rtMaxPids
+let bufGeneration () = rtWatchGeneration (rtMaxPids + 1)
+
 type Event =
     | Recv of int              // receive from ring handle
+    | RingReadable of int      // wake without removing the next word
     | Send of int * int        // send value to ring handle
     | EndpointRecv of RecvEndpoint
+    | EndpointReadable of RecvEndpoint // readiness only; leave the record for its protocol decoder
+    | EndpointWritable of SendEndpoint * int // room for a complete framed record, in words
+    | PendingSources // persistent endpoint subscriptions, one bitmap per actor
+    | ConsoleOutput
+    | LogChanged of int64
+    | WatchChanged of KPtr * int64
+    | MessagesChanged of int64
+    | BuffersChanged of int64
+    | Retired of ProcIdentity
+    | RingWritable of int
+    | MultiRingWritable of int
+    | EndpointReceiverInstalled of SendEndpoint
+    | ReceiverClosed of SendEndpoint
+    | Readable of Event
+    | Signaled of (unit -> bool)
     | EndpointSend of SendEndpoint * int
     | Always of int            // always succeeds with value
     | Never                    // never succeeds
@@ -2826,14 +2885,33 @@ let rec evtReady (evt: Event) : bool =
     match evt with
     | Always _ -> true
     | Never -> false
-    | Recv rb ->
+    | Recv rb | RingReadable rb ->
         if ringBoundId rb then boundReady rb boundReaderOff boundWriterOff false else ringUsedRaw rb > 0
     | Send(rb, value) ->
         if ringBoundId rb then value = -1 || value = RING_CLOSED || boundReady rb boundWriterOff boundReaderOff true
         else
             let cap = ringCapacityRaw rb
             cap > 0 && ringUsedRaw rb < cap - 1
-    | EndpointRecv rx -> epReady (int64 rx) epRecv epReceiver false
+    | EndpointRecv rx | EndpointReadable rx -> epReady (int64 rx) epRecv epReceiver false
+    | PendingSources -> kRd64 (rtWaitCell (selfPid ())) sourceBits <> 0L
+    | ConsoleOutput -> gpuLogTail <> logRingPos
+    | LogChanged pos -> logRingPos <> pos
+    | WatchChanged (row, epoch) -> kRd64 row 8<bytes> <> epoch
+    | MessagesChanged epoch -> msgGeneration () <> epoch
+    | BuffersChanged epoch -> bufGeneration () <> epoch
+    | Retired id -> rtProcRetired id
+    | RingWritable rb | MultiRingWritable rb ->
+        if ringBoundId rb then boundReady rb boundWriterOff boundReaderOff true
+        else
+            let cap = ringCapacityRaw rb
+            cap = 0 || ringUsedRaw rb < cap - 1
+    | ReceiverClosed tx -> endpointSendRoom tx = ENDPOINT_CLOSED
+    | EndpointReceiverInstalled tx -> endpointReceiverForSend tx <> 0 || endpointSendRoom tx = ENDPOINT_CLOSED
+    | Readable inner -> evtReady inner
+    | Signaled ready -> ready ()
+    | EndpointWritable(tx, words) ->
+        let room = endpointSendRoom tx
+        room = ENDPOINT_CLOSED || room >= words
     | EndpointSend(tx, value) -> value < 0 || epReady (int64 tx) epSend epSender true
     | Choose(a, b) -> evtReady a || evtReady b
     | Wrap(inner, _) -> evtReady inner
@@ -2849,6 +2927,20 @@ let rec trySync (evt: Event) : int =
         let sent = ringTryWrite rb v
         if sent = 1 then v elif sent = 0 then NOT_READY else sent
     | EndpointRecv rx -> endpointTryRecv rx
+    | LogChanged _ -> if evtReady evt then 3 else NOT_READY
+    | RingWritable rb | MultiRingWritable rb ->
+        if ringBoundId rb then boundStatus rb boundWriterOff boundReaderOff true
+        elif ringCapacity rb = 0 then RING_CLOSED
+        elif evtReady evt then 1 else NOT_READY
+    | ReceiverClosed tx -> if endpointSendRoom tx = ENDPOINT_CLOSED then ENDPOINT_CLOSED else NOT_READY
+    | EndpointReceiverInstalled tx ->
+        if endpointSendRoom tx = ENDPOINT_CLOSED then ENDPOINT_CLOSED
+        elif endpointReceiverForSend tx <> 0 then 1 else NOT_READY
+    | EndpointReadable _ | RingReadable _ | PendingSources | ConsoleOutput | Readable _
+    | Retired _ | BuffersChanged _ | MessagesChanged _ | WatchChanged _ | Signaled _ -> if evtReady evt then 1 else NOT_READY
+    | EndpointWritable(tx, words) ->
+        let room = endpointSendRoom tx
+        if room = ENDPOINT_CLOSED then ENDPOINT_CLOSED elif room >= words then 1 else NOT_READY
     | EndpointSend(tx, value) ->
         let sent = endpointTrySend tx value
         if sent = 1 then value elif sent = 0 then NOT_READY else sent

@@ -46,7 +46,8 @@ let private moveMachine (machine: Machine) child =
 
 let private runMachine (boot: HvBootInput, machine: Machine, port: VmServer) =
     let control = { Id = machine.Number; Port = port; State = vmCreated
-                    Starting = true; MaxBoots = boot.MaxBoots; Abandoned = false; Retired = true }
+                    Starting = true; MaxBoots = boot.MaxBoots; Abandoned = false; Retired = true
+                    Await = 0<vmop>; Target = 0 }
     let ok =
         if not (hvTakeBootMedia boot.Media) then false
         else
@@ -104,7 +105,7 @@ let private retireSlot (slot: Slot) =
 // A desktop owns one launch, not a management domain. Use the same
 // controlled worker and retirement fence, including for a private RAM
 // disk. In particular, never drain unrelated live applications' pools.
-let desktop boot machine cancel exchange =
+let desktop boot machine cancel (exchange: (VmLink * (unit -> unit)) option) =
     let slot = { Config = machine; State = vmCreated; Owner = None }
     slot.State <- startMachine boot slot
     let mutable healthy = slot.State = vmRunning
@@ -115,17 +116,27 @@ let desktop boot machine cancel exchange =
                           Wrap(endpointRecvEvent cancel, fun x -> closed <- true; x))
         let mutable running = true
         while running do
-            let result = syncUntil wait (deadlineInMs 1000L<ms>)
+            let events =
+                match exchange with
+                | Some (peer, _) when peer.Connected ->
+                    if endpointTrySend peer.Requests (int hvExchangeAwait) = 1 then
+                        Choose(wait, Wrap(endpointRecvEvent peer.Replies, fun x ->
+                            if x <> hvExchangeReady then vmLinkClose peer
+                            vmRunning))
+                    else
+                        vmLinkClose peer
+                        wait
+                | _ -> wait
+            let state = syncUntil events deadlineNever
             if closed then running <- false
+            elif state = vmRunning then
+                match exchange with
+                | Some (peer, refresh) when peer.Connected -> refresh ()
+                | _ -> ()
             else
-                // A crashed guest parks in the reset/destroy loop. There
-                // is no operator console in Home to resume such a guest.
-                let state = if result < 0 then vmRpc owner.Peer vmQuery 0 else result
-                if state = vmRunning then exchange ()
-                else
-                    running <- false
-                    healthy <- state = vmExited
-                    if state = vmExited || state = vmRetiredFailed then slot.State <- vmStopped
+                running <- false
+                healthy <- state = vmExited
+                if state = vmExited || state = vmRetiredFailed then slot.State <- vmStopped
     | _ -> ()
     retireSlot slot && healthy
 
@@ -147,7 +158,7 @@ let private manage (domain: Domain) (server: VmServer) =
             account.Reserved <- account.Reserved - ram
             account.CPUs <- account.CPUs - cpus
             vmStopped
-    let command (slot: Slot) op =
+    let command (slot: Slot) op count =
         if op = vmCreateSlot then
             if slot.State <> vmVacant then vmBadState
             elif ram <= 0L<bytes> || cpus <= 0 || ram > domain.Memory - account.Reserved || cpus > domain.CpuLimit - account.CPUs then vmNoCapacity
@@ -167,17 +178,17 @@ let private manage (domain: Domain) (server: VmServer) =
             match slot.Owner with
             | None -> if op = vmQuery then slot.State else vmBadState
             | Some owner ->
-                let telemetry = op = vmProgress || op = vmNetworkReady
+                let telemetry = op = vmProgress || op = vmNetworkReady || op = vmAwaitBeat || op = vmAwaitNetwork
                 if slot.State = vmFailed then vmFailed
                 elif slot.State = vmStopped then (if telemetry then vmExited else vmStopped)
-                elif op = vmProgress || op = vmNetworkReady || op = vmQuery || op = vmPause || op = vmResume || op = vmReset || op = vmShutdown ||
+                elif telemetry || op = vmAwaitChange || op = vmAwaitStopped || op = vmQuery || op = vmPause || op = vmResume || op = vmReset || op = vmShutdown ||
                      (op = vmLifecycleInput && domain.Boot.ManagedLifecycle && slot.Config.Number = 0) then
-                    let result = vmRpc owner.Peer op 0
+                    let result = vmRpc owner.Peer op count
                     if result = vmExited || result = vmRetiredFailed then
                         slot.State <- vmStopped
                         if result = vmRetiredFailed then vmFailed elif telemetry then vmExited else vmStopped
                     else
-                        if result = vmFailed || (op <> vmProgress && op <> vmNetworkReady && result < vmDenied) then slot.State <- result
+                        if result = vmFailed || (not telemetry && result < vmDenied) then slot.State <- result
                         result
                 else vmBadState
     let mutable serve = true
@@ -197,8 +208,11 @@ let private manage (domain: Domain) (server: VmServer) =
                     for slot in slots do
                         if slot.State <> vmStopped then answer <- answer ||| (1 <<< slot.Config.Number)
                 else
+                    let advancing = op = vmAwaitBeat || op = vmAwaitNetwork
+                    let number = if advancing then selector &&& 255 else selector
+                    let count = if advancing then selector >>> 8 else 0
                     for slot in slots do
-                        if selector = slot.Config.Number then answer <- command slot op
+                        if number = slot.Config.Number && (not advancing || count > 0) then answer <- command slot op count
                 if not (vmReply server answer) then serve <- false
     // A lost client has the same cleanup obligations as an explicit close.
     for slot in slots do
@@ -264,18 +278,13 @@ let private exercise (boot: HvBootInput) operator apps (left: VmLink) (right: Vm
                 ok <- false
     let advance op port number count =
         if ok then
-            let start = vmRpc port op number
-            let limit = deadlineInMs 90000L<ms>
-            let mutable sample = start
-            while sample < start + count && sample < vmDenied && not (deadlinePassed limit) do
-                syncUntil Never (deadlineInMs 100L<ms>) |> ignore
-                sample <- vmRpc port op number
-            if sample >= vmDenied || sample - start < count then
+            let sample = vmRpc port op ((count <<< 8) ||| number)
+            if sample >= vmDenied || sample < count then
                 putS "[MANAGER] progress failed guest="
                 putd number
                 nl ()
                 ok <- false
-    let progress port number count = advance vmProgress port number count
+    let progress port number count = advance vmAwaitBeat port number count
     let sample port number =
         if not ok then 0
         else
@@ -319,8 +328,8 @@ let private exercise (boot: HvBootInput) operator apps (left: VmLink) (right: Vm
     progress right 1 2
     // Discard any probe in flight when the slower guest first became live.
     // The next full attempt must run with both interfaces configured.
-    advance vmNetworkReady left 0 2
-    advance vmNetworkReady right 1 2
+    advance vmAwaitNetwork left 0 2
+    advance vmAwaitNetwork right 1 2
     appReadyBoth ()
     mark "[MANAGER] ready both\n"
     if boot.GpuMode > 0 then progress right 1 10
@@ -432,11 +441,7 @@ let private exercise (boot: HvBootInput) operator apps (left: VmLink) (right: Vm
             // Linux drains the entire panic backtrace over the ordered
             // virtual UART before requesting reset. Observe the hardware
             // transition, not a console string, within the boot budget.
-            let limit = deadlineInMs 90000L<ms>
-            let mutable state = vmRpc left vmQuery 0
-            while state = vmRunning && not (deadlinePassed limit) do
-                syncUntil Never (deadlineInMs 50L<ms>) |> ignore
-                state <- vmRpc left vmQuery 0
+            let state = vmRpc left vmAwaitChange 0
             if state <> vmCrashed then
                 putS "[MANAGER-LIFECYCLE] expected crash state, got "; putd state; nl ()
                 ok <- false
@@ -500,11 +505,7 @@ let private exercise (boot: HvBootInput) operator apps (left: VmLink) (right: Vm
     | _ -> ()
     if boot.PciProfile then
         expect right vmShutdown 1 vmStopping
-        let limit = deadlineInMs 20000L<ms>
-        let mutable state = vmStopping
-        while ok && state = vmStopping && not (deadlinePassed limit) do
-            syncUntil Never (deadlineInMs 100L<ms>) |> ignore
-            state <- vmRpc right vmQuery 1
+        let state = if ok then vmRpc right vmAwaitStopped 1 else vmFailed
         if ok && state <> vmStopped then
             putS "[MANAGER] power button not acknowledged\n"
             ok <- false

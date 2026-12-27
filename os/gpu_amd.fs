@@ -149,6 +149,7 @@ let amdGpuBind () =
         if kIsNull gop then putS "[GPU-AMD] No live linear primary or firmware framebuffer\n"
         else
             putS "[GPU-AMD] Using GOP framebuffer\n"
+            gpuBackend <- 0
             gpuReady <- 1
 
 // Pure read-only Navi 22 (1002:73df) aperture and VRAM discovery probe.

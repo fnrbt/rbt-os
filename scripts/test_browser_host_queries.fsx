@@ -723,9 +723,9 @@ check "canvas 1px stroke bottom edge alpha > 0" (stkAlpha 7 12 > 0uy)
 check "canvas 1px stroke left edge alpha > 0" (stkAlpha 2 7 > 0uy)
 check "canvas 1px stroke right edge alpha > 0" (stkAlpha 12 7 > 0uy)
 
-// Drawing.Text decodes glyphs and invokes ResolveCanvasFont(face, ppem)
-let mutable seenFont : (int * int) option = None
-stA.ResolveCanvasFont <- fun face ppem -> seenFont <- Some (face, ppem); None
+// Drawing.Text resolves by face; the run owns the fractional size.
+let mutable seenFont : int option = None
+stA.ResolveCanvasFont <- fun face -> seenFont <- Some face; None
 let (txtHdr, _) = call stA (fun b ->
     wrByte b 27; wrBool b true; wrInt b 1
     wrByte b 1; wrInt b 22; wrInt b 16; wrInt b 16
@@ -733,12 +733,12 @@ let (txtHdr, _) = call stA (fun b ->
     wrInt b 0
     wrByte b 4 // Drawing.Text
     wrInt b 1
-    wrFloat b 14.0; wrInt b 3; wrInt b 400; wrInt b 1
+    wrFloat b 14.5; wrInt b 3; wrInt b 400; wrInt b 1
     wrInt b 65; wrFloat b 2.0; wrFloat b 12.0
     wrByte b 0; wrByte b 0; wrByte b 0; wrByte b 255
     wrBool b false)
 checkEq "canvas text run reply tag 9" txtHdr.[0] 9uy
-checkEq "canvas text invokes ResolveCanvasFont(3, 14)" seenFont (Some (3, 14))
+checkEq "canvas text resolves the requested face" seenFont (Some 3)
 
 printfn "test_browser_host_queries: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

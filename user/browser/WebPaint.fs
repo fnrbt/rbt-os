@@ -237,7 +237,7 @@ let private initial display =
 
 let private style state = { state.Style with Paint = Solid (alpha state.Opacity state.Stroke) }
 
-let private glyphs r world =
+let private glyphs r =
     let count = length r 18 r.Glyphs
     r.Glyphs <- r.Glyphs - count
     let ids = reserve r (count * 2)
@@ -252,26 +252,25 @@ let private glyphs r world =
         if system then
             if face = WebPaintFonts.boldId then r.Display.Bold else r.Display.Regular
         else
-            match WebFont.face r.Display.Fonts face (max 1 (int (round size))) with
+            match WebFont.face r.Display.Fonts face with
             | Some data -> data
             | None -> r.Valid <- false; r.Display.Regular
-    let pcf = WebPaintFonts.strike font
-    let limit = if system then pcf.Metrics.Length + 1 else WebFont.glyphCount r.Display.Fonts face
+    let strike = if system then Some (WebPaintFonts.strike font) else None
+    let limit =
+        match strike with
+        | Some pcf -> pcf.Metrics.Length + 1
+        | None -> WebFont.glyphCount r.Display.Fonts face
     let glyphs = Array.zeroCreate<Text.PositionedGlyph> (if r.Valid then count else 0)
     if r.Valid then
         let finish = r.Pos
-        let snap = size >= 4.0 && size <= 48.0 && Raster.isPureTranslation world
         r.Pos <- positions
         for i = 0 to count-1 do
             let id = unitAt r.Data (ids + 2*i)
             if id >= limit then r.Valid <- false
-            let index = if system then WebPaintFonts.glyphId pcf id else id
+            let index = match strike with Some pcf -> WebPaintFonts.glyphId pcf id | None -> id
             let x = number r
             let y = number r
-            let baseline =
-                if snap then System.Math.Round(y + world.DY, System.MidpointRounding.AwayFromZero) - world.DY
-                else y
-            glyphs.[i] <- { GlyphId = index; X = x; Y = baseline; XAdv = 0.0 }
+            glyphs.[i] <- { GlyphId = index; X = x; Y = y; XAdv = 0.0 }
         r.Pos <- finish
     let run: Text.GlyphRun = { Font = font; FontSize = size; Glyphs = glyphs }
     [run]
@@ -286,7 +285,7 @@ let private drawText r tag state =
             if r.Glyphs < 0 then r.Valid <- false
             if r.Valid then Text.layout state.Font state.Size value else []
         else
-            let runs = glyphs r state.World
+            let runs = glyphs r
             if tag = 36 then skipText r
             runs
     if tag = 42 || tag = 43 then

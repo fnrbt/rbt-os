@@ -6,7 +6,7 @@
 # DISK=1 attaches a fresh persistent disk for the Linux reboot test.
 # DISK_IOMMU=vtd|amdvi adds host-side NVMe DMA translation, not passthrough.
 # ASSIGN_EDU=vtd|amdvi checks delegated DMA, fault recovery and retirement per Linux boot.
-# Its first boot measures L1 idle CPU and Linux wake lateness. HV_IDLE=0 selects polling.
+# Its first boot measures L1 idle CPU and Linux wake lateness.
 # DISK_REJECT=missing|malformed|ambiguous|overlap verifies rejection before guest execution.
 # QUEUE_RETIRE=1 (MODE=test) checks virtio-mmio per-queue retirement and reconfiguration.
 # DISK_BOUNDS=1 (MODE=test) sends raw virtio-blk requests across the partition end.
@@ -179,11 +179,6 @@ if [[ -n ${ASSIGN_EDU:-} ]]; then
     DRIVES+=(-net none -device "$unit" -device edu,bus=pcie.0,addr=06.0,dma_mask=0x400ffffff
              -trace "events=$W/events,file=$W/edu.trace")
     FW+=(-fw_cfg name=opt/fsc/hv/edu,string=1 -fw_cfg name=opt/fsc/hv/edu-test,string=1 -pidfile "$W/qemu.pid")
-    case ${HV_IDLE:-} in
-        '') ;;
-        0|1) FW+=(-fw_cfg "name=opt/fsc/hv/idle,string=$HV_IDLE") ;;
-        *) fail 'HV_IDLE must be 0 or 1' ;;
-    esac
     export HV_EDU_PROBE=$W/edu HV_WAKE_PROBE=$W/wake
     TMPDIR=$W cc -static -O2 -Wall -Werror "$ROOT/harness/hv/edu.c" -o "$HV_EDU_PROBE"
     TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror "$ROOT/harness/hv/wake.c" -o "$HV_WAKE_PROBE"
@@ -318,11 +313,7 @@ if [[ $RING_AUTH == 1 && $(grep -acFx '[HV] ring authority OK' "$W/serial.txt") 
 fi
 if [[ -n ${ASSIGN_EDU:-} ]]; then
     wait "$cost_pid" || rc=1
-    if [[ ${HV_IDLE:-1} == 1 ]]; then
-        grep -aF '[HV] bounded LAPIC idle enabled' "$LOG" || rc=1
-    elif grep -aF '[HV] bounded LAPIC idle enabled' "$LOG"; then
-        echo 'FAIL: HV_IDLE=0 did not disable bounded idle'; rc=1
-    fi
+    grep -aF '[HV] tickless LAPIC idle enabled' "$LOG" || rc=1
     python3 -I "$ROOT/harness/hv/edu_check.py" "$W" "$LASTBOOT" "$ASSIGN_EDU" || rc=1
 fi
 if [[ -n ${DISK_IOMMU:-} ]]; then

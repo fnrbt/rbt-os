@@ -3,13 +3,13 @@ module EncQemu
 
 // ============================================================================
 // Paravirtual QEMU->FFmpeg encoder backend (track E, ENC_BACKEND_QEMU = 4).
-// Shared ivshmem-plain BAR2 carrying magic "FSCQENC1" (write-back via
+// Shared ivshmem-doorbell BAR2 carrying magic "FSCQENC1" (write-back via
 // barMapMem) with host daemon harness/rec/qemuenc.py running ffmpeg/libx264.
 // Region layout (little-endian):
 //   0 magic "FSCQENC1"  8 version  12 header bytes  16 region bytes
 //   24 frame slots  28 slot bytes  32 frames offset  40 AU offset  48 AU bytes
 //   64 host state (1 up, 2 session ready, 3 session closed)  68 host error
-//   72 host session
+//   72 host session  76 host doorbell peer ID + 1 (zero = no notifications)
 //   128 os state (1 open, 2 closing)  132 session  136 w  140 h  144 stride
 //   148 fmt  152 fpsN  156 fpsD  160 rc (0=CQP)  164 qp  168 kbps  172 maxk
 //   176 gop  180 profile (1=baseline, 2=main, 4=high)
@@ -20,7 +20,9 @@ module EncQemu
 // ============================================================================
 
 let private qeMagic = 0x31434E4551435346L // "FSCQENC1" little-endian
-let private qePollUs = 2000L<us>
+let mutable private qeIrq = 0<irqwait>
+let mutable private qeDoorbell = mmioOf 0L
+let mutable private qePeer = 0
 let private qeOpenWaitUs = 10000000L<us>
 let private qeSubmitWaitUs = 20000L<us>
 
@@ -35,24 +37,42 @@ type private QeSession =
       mutable Bytes: int
       mutable Session: int }
 
-let private qeSleepUs (us: int64<us>) =
-    syncUntil Never (deadlineInUs us) |> ignore
+// Host vector 0: commands and frame submissions. Vector 1 wakes the
+// independent FFmpeg output thread when the guest frees AU ring space.
+let private qeNotify vector =
+    Raw.mfence ()
+    regWr32 qeDoorbell 12<regoff> ((qePeer <<< 16) ||| vector)
 
-// Find an ivshmem-plain device whose BAR2 carries "FSCQENC1" and map it write-back.
+let qeWake () = WaitIrq qeIrq
+
+// Never bind a plain shared region: it has no completion notification.
 let encQemuFind () : KPtr =
     let mutable found = kptrNull
     let mutable i = 0
     while i < pciCount () && kIsNull found do
         if pciVendorOf i = 0x1AF4 && pciDeviceOf i = 0x1110 then
             let bdf = pciEntBdf i
-            pciEnable bdf false true false
+            pciEnable bdf true false false
             let bar = pciBarOf bdf 2
             if barIsMem bar && barBytes bar >= 4096L<bytes> then
                 let mapped = barMapMem bar
                 if not (kIsNull mapped) && kRd64 mapped 0<bytes> = qeMagic then
                     let regSize = kRd64 mapped 16<bytes>
                     if regSize >= 4096L && regSize <= int64 (barBytes bar) then
-                        found <- mapped
+                        let peer = kRd32 mapped 76<bytes> - 1
+                        let bell = pciBarOf bdf 0
+                        if peer < 0 || peer >= 65535 || msixCount bdf < 2 || not (barIsMem bell) ||
+                           barBytes bell < 16L<bytes> then
+                            putS "[ENC] FSCQENC1 requires ivshmem-doorbell with two vectors\n"
+                        else
+                            let regs = barMap bell
+                            if regs <> mmioOf 0L && regRd32 regs 8<regoff> <> peer && msixOn bdf then
+                                pciIntxDisable bdf
+                                qeDoorbell <- regs
+                                qePeer <- peer
+                                qeIrq <- irqWaitAlloc ()
+                                msixSetVector bdf 0 (irqWaitVector qeIrq) (rtLapicId ())
+                                found <- mapped
         i <- i + 1
     found
 
@@ -96,13 +116,15 @@ let qeOpen (st: KPtr) (bar: KPtr) (w: int) (h: int) (fmt: int) (fpsN: int) (fpsD
             kWr32 bar 132<bytes> sess
             Raw.mfence ()
             kWr32 bar 128<bytes> 1
+            qeNotify 0
             let until = deadlineInUs qeOpenWaitUs
             let mutable hostState = kRd32 bar 64<bytes>
             while (hostState <> 2 || kRd32 bar 72<bytes> <> sess) && hostState <> 0 && not (deadlinePassed until) do
-                qeSleepUs qePollUs
+                syncUntil (qeWake ()) until |> ignore
                 hostState <- kRd32 bar 64<bytes>
             if hostState <> 2 || kRd32 bar 72<bytes> <> sess then
                 kWr32 bar 128<bytes> 0
+                qeNotify 0
                 putS "[ENC] qemu: host daemon did not open session\n"
                 -2
             else
@@ -124,10 +146,9 @@ let qeSubmit (st: KPtr) (buf: int) (stride: int) (pts: int64) (flags: int) : boo
     let slotBytes = int64 (kRd32 bar 28<bytes>)
     let foff = kRd64 bar 32<bytes>
     let until = deadlineInUs qeSubmitWaitUs
-    let mutable head = kRd64 bar 256<bytes>
+    let head = kRd64 bar 256<bytes>
     while head - kRd64 bar 264<bytes> >= slots && not (deadlinePassed until) do
-        qeSleepUs 1000L<us>
-        head <- kRd64 bar 256<bytes>
+        syncUntil (qeWake ()) until |> ignore
     if slots <= 0L || head - kRd64 bar 264<bytes> >= slots then false
     else
         let slotOff = int (foff + (head % slots) * slotBytes)
@@ -146,12 +167,13 @@ let qeSubmit (st: KPtr) (buf: int) (stride: int) (pts: int64) (flags: int) : boo
         kWr32 dst 20<bytes> (rowBytes * rows)
         Raw.mfence ()
         kWr64 bar 256<bytes> (head + 1L)
+        qeNotify 0
         q.Seq <- q.Seq + 1
         true
 
-let qeInFlight (st: KPtr) : bool =
+let qeOutputReady (st: KPtr) =
     let q = kStruct<QeSession> st
-    q.Done < q.Seq
+    kRd64 q.Bar 328<bytes> < kRd64 q.Bar 320<bytes>
 
 let qeNextAu (st: KPtr) : struct (int * int * int * int64 * int) =
     let mutable q = kStruct<QeSession> st
@@ -167,6 +189,7 @@ let qeNextAu (st: KPtr) : struct (int * int * int * int64 * int) =
         let len = kRd32 p 0<bytes>
         if len = -1 then
             kWr64 bar 328<bytes> (tail + (auSize - pos))
+            qeNotify 1
         else
             scanning <- false
             if len >= 0 then
@@ -176,18 +199,22 @@ let qeNextAu (st: KPtr) : struct (int * int * int * int64 * int) =
                 if ob <> 0 then
                     if len > 0 then qeCopyBufIn ob (kAdd p 32<bytes>) len
                     bufSetLen ob len
-                    Raw.mfence ()
-                    kWr64 bar 328<bytes> (tail + 32L + int64 (((len + 7) / 8) * 8))
-                    let seq = q.Done
-                    q.Done <- seq + 1
                     q.Bytes <- q.Bytes + len
-                    result <- struct (ob, len, typ, pts, seq)
+                // Return the credit even on allocation failure; the client
+                // receives an explicit failed frame instead of hanging.
+                Raw.mfence ()
+                kWr64 bar 328<bytes> (tail + 32L + int64 (((len + 7) / 8) * 8))
+                qeNotify 1
+                let seq = q.Done
+                q.Done <- seq + 1
+                result <- struct (ob, (if ob = 0 then -1 else len), typ, pts, seq)
     result
 
 let qeCloseStart (st: KPtr) =
     let q = kStruct<QeSession> st
     Raw.mfence ()
     kWr32 q.Bar 128<bytes> 2
+    qeNotify 0
 
 let qeCloseReady (st: KPtr) : bool =
     let q = kStruct<QeSession> st
@@ -196,4 +223,7 @@ let qeCloseReady (st: KPtr) : bool =
 
 let qeCloseFinish (st: KPtr) =
     let q = kStruct<QeSession> st
-    kWr32 q.Bar 128<bytes> 0
+    if not (kIsNull q.Bar) then
+        kWr32 q.Bar 128<bytes> 0
+        qeNotify 0
+        qeNotify 1

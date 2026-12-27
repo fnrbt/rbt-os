@@ -278,4 +278,77 @@ do
     check (c1Released.Count = 2 && t.PendingOps = 0 && t.LiveResources = 1) "client 1 released cleanly"
     printfn "PASS: 5. peer disconnect retires client 0 without affecting client 1"
 
+    // 6. DEPTH32F format (VIRGL_FORMAT_Z32_FLOAT = 18), buffer binds, and VirGL3D stream validator/rewriter.
+    do
+        let t = renderTableCreate 2
+        check (renderVirglFormat RENDER_FMT_DEPTH32F = 18) "DEPTH32F maps to VIRGL_FORMAT_Z32_FLOAT = 18"
+        check (renderFormatBpp RENDER_FMT_DEPTH32F = 4) "DEPTH32F bpp = 4"
+        check (RENDER_MAX_SUBMIT_BYTES = 65504) "multi-page SUBMIT_3D cap = 65504 bytes"
+
+        let depthReq =
+            { Target = RENDER_TARGET_TEX2D
+              Format = RENDER_FMT_DEPTH32F
+              Bind = RENDER_BIND_DEPTH_STENCIL
+              Width = 320
+              Height = 240
+              ByteSize = 320 * 240 * 4 }
+        let struct (drc, dh) = renderCreate t 0 depthReq 50
+        check (drc = RENDER_OK && dh >= 0) "create DEPTH32F texture"
+        check (renderAcquirePresent t 0 (presentReq dh 0 (320 * 240 * 4) (320 * 4) RENDER_FMT_DEPTH32F) = struct (RENDER_ERR_BAD_FORMAT, 0L)) "DEPTH32F cannot be presented"
+        check (renderCreate t 0 { depthReq with Bind = RENDER_BIND_DEPTH_STENCIL ||| RENDER_BIND_RENDER_TARGET } 51 = struct (RENDER_ERR_BAD_BIND, -1)) "DEPTH32F rejects RENDER_TARGET bind"
+        check (renderCreate t 0 { depthReq with Format = RENDER_FMT_BGRA8_UNORM } 52 = struct (RENDER_ERR_BAD_BIND, -1)) "BGRA8 rejects DEPTH_STENCIL bind"
+
+        let ibReq =
+            { Target = RENDER_TARGET_BUFFER
+              Format = RENDER_FMT_R8_UNORM
+              Bind = RENDER_BIND_INDEX_BUFFER
+              Width = 1024
+              Height = 1
+              ByteSize = 1024 }
+        let cbReq =
+            { Target = RENDER_TARGET_BUFFER
+              Format = RENDER_FMT_R8_UNORM
+              Bind = RENDER_BIND_CONSTANT_BUFFER
+              Width = 256
+              Height = 1
+              ByteSize = 256 }
+        let struct (irc, _) = renderCreate t 0 ibReq 53
+        let struct (crc, _) = renderCreate t 0 cbReq 54
+        check (irc = RENDER_OK && crc = RENDER_OK) "create INDEX_BUFFER and CONSTANT_BUFFER"
+
+        // Positive VirGL3D stream with VS/FS, Z32F surface, VBO, IBO, constbuf, UBO, scissor, draw.
+        let pkt cmd obj len = cmd ||| (obj <<< 8) ||| (len <<< 16)
+        let good =
+            [| pkt VIRGL_CCMD_CREATE_OBJECT VIRGL_OBJ_SURFACE 5; 1; 1; 1; 0; 0
+               pkt VIRGL_CCMD_CREATE_OBJECT VIRGL_OBJ_SURFACE 5; 2; 2; 18; 0; 0
+               pkt VIRGL_CCMD_SET_FRAMEBUFFER_STATE 0 3; 1; 2; 1
+               pkt VIRGL_CCMD_SET_VERTEX_BUFFERS 0 3; 32; 0; 3
+               pkt VIRGL_CCMD_SET_INDEX_BUFFER 0 3; 4; 2; 0
+               pkt VIRGL_CCMD_SET_CONSTANT_BUFFER 0 6; 1; 0; 0x3F800000; 0x3F000000; 0x3F800000; 0x3F800000
+               pkt VIRGL_CCMD_SET_UNIFORM_BUFFER 0 5; 0; 0; 0; 16; 5
+               pkt VIRGL_CCMD_CREATE_OBJECT VIRGL_OBJ_SHADER 6; 7; 0; 4; 10; 0; 0x54524556
+               pkt VIRGL_CCMD_BIND_SHADER 0 2; 7; 0
+               pkt VIRGL_CCMD_SET_SCISSOR_STATE 0 3; 0; 0; (320 ||| (240 <<< 16))
+               pkt VIRGL_CCMD_DRAW_VBO 0 12; 0; 6; 4; 1; 1; 0; 0; 0; 0; 0; 5; 0 |]
+        let clientIds = [| 1; 2; 3; 4; 5 |]
+        let devIds = [| 101; 102; 103; 104; 105 |]
+        let outWords = Array.zeroCreate<int> good.Length
+        check (renderValidateAndRewriteStream good clientIds devIds outWords = RENDER_OK) "valid VirGL3D stream accepted"
+        check (good.[2] = 1 && outWords.[2] = 101) "color surface resId rewritten without mutating input"
+        check (good.[8] = 2 && outWords.[8] = 102) "depth surface resId rewritten"
+        check (good.[19] = 3 && outWords.[19] = 103) "VBO resId rewritten"
+        check (good.[21] = 4 && outWords.[21] = 104) "IBO resId rewritten"
+        check (good.[36] = 5 && outWords.[36] = 105) "UBO resId rewritten"
+
+        // Negative VirGL3D stream checks.
+        let badOut = Array.zeroCreate<int> 64
+        check (renderValidateAndRewriteStream [| 0xFF |] clientIds devIds badOut = RENDER_ERR_BAD_OPCODE) "unknown opcode denied"
+        check (renderValidateAndRewriteStream [| pkt VIRGL_CCMD_CLEAR 0 8; 0 |] clientIds devIds badOut = RENDER_ERR_BAD_STREAM) "truncated packet denied"
+        check (renderValidateAndRewriteStream [| pkt VIRGL_CCMD_CREATE_OBJECT VIRGL_OBJ_SURFACE 5; 1; 999; 1; 0; 0 |] clientIds devIds badOut = RENDER_ERR_BAD_HANDLE) "unmapped resource ID denied"
+        check (renderValidateAndRewriteStream [| pkt VIRGL_CCMD_CREATE_OBJECT VIRGL_OBJ_SURFACE 5; 1; 1; 77; 0; 0 |] clientIds devIds badOut = RENDER_ERR_BAD_FORMAT) "disallowed surface format denied"
+        check (renderValidateAndRewriteStream [| pkt VIRGL_CCMD_CREATE_OBJECT VIRGL_OBJ_SHADER 6; 7; 4; 4; 10; 0; 0 |] clientIds devIds badOut = RENDER_ERR_BAD_ARG) "non-VS/FS shader stage denied"
+        check (renderValidateAndRewriteStream [| pkt VIRGL_CCMD_SET_SCISSOR_STATE 0 3; 0; 100; 50 |] clientIds devIds badOut = RENDER_ERR_BAD_BOUNDS) "inverted scissor denied"
+        check (renderValidateAndRewriteStream [| pkt VIRGL_CCMD_BIND_SHADER 0 2; 99; 0 |] clientIds devIds badOut = RENDER_ERR_BAD_OBJECT) "unbound shader handle denied"
+        printfn "PASS: 6. DEPTH32F (Z32F=18), buffer binds, and VirGL3D validator/rewriter"
+
 printfn "ALL GPU RENDER SEAM CHECKS PASS"

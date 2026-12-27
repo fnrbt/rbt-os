@@ -191,6 +191,15 @@ def main():
                 fails.append("model did not verify the AX200 DRAM image")
             if re.search(r"^\[scan\]\s+freq: (?:59[5-9]|6\d\d|71[0-2])\d", serial, re.M):
                 fails.append("AX200 reported a 6 GHz channel")
+        elif image == "7265D-29.ucode":
+            if "INIT DMA verified:" not in model:
+                fails.append("model did not verify the split INIT upload")
+            if set(a.tests.split()) - {"probe"}:
+                for marker in ("RT DMA verified:", "RT PHY DB verified"):
+                    if marker not in model:
+                        fails.append(f"split firmware: missing {marker}")
+            if re.search(r"^\[scan\]\s+freq: (?:59[5-9]|6\d\d|71[0-2])\d", serial, re.M):
+                fails.append("AC 7265D reported a 6 GHz channel")
         elif image in ("8000C-36.ucode", "8265-36.ucode"):
             if "INIT DMA verified:" not in model:
                 fails.append("model did not verify the split INIT upload")

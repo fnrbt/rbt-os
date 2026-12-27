@@ -204,6 +204,7 @@ fi
 if [ -n "${RBT_MUSL_SYSROOT:-}" ]; then
     append_line "$base_cflags_f" "-isystem"
     append_line "$base_cflags_f" "$RBT_MUSL_SYSROOT/include"
+    append_line "$base_cflags_f" "-I$SDK_DIR/include"
 else
     append_line "$base_cflags_f" "-I$SDK_DIR/include"
     append_line "$base_cflags_f" "-isystem"
@@ -317,6 +318,12 @@ set -- -static -z max-page-size=4096 -T "$LD_SCRIPT" -o "$out_path" "$CRT0"
 while IFS= read -r obj; do
     set -- "$@" "$obj"
 done < "$link_objs_f"
+if [ -d "$SDK_DIR/lib" ]; then
+    set -- "$@" "-L$SDK_DIR/lib"
+fi
+if [ -n "${RBT_MUSL_SYSROOT:-}" ] && [ -d "$RBT_MUSL_SYSROOT/lib" ]; then
+    set -- "$@" "-L$RBT_MUSL_SYSROOT/lib"
+fi
 set -- "$@" --start-group "$LIBPOSIX"
 skip_next_lib=0
 while IFS= read -r arg; do

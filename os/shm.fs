@@ -424,7 +424,6 @@ type private HandleEntry = {
 }
 
 let private handleTable = ResizeArray<HandleEntry>()
-let mutable private nextHandleId = 1L
 
 let private findEntry (handle: int64) : HandleEntry option =
     let idx = int (handle - 1L)
@@ -433,11 +432,11 @@ let private findEntry (handle: int64) : HandleEntry option =
 
 /// Register `cap` under `ownerId` and return a fresh positive per-owner handle.
 /// Takes ownership of the caller's `cap` reference.
+/// Derive the handle directly from `handleTable.Count` so each spawned process's
+/// isolated heap copy stays in sync with its own entry indices.
 let registerHandle (ownerId: int64) (cap: ShmCap) : int64 =
-    let h = nextHandleId
-    nextHandleId <- nextHandleId + 1L
     handleTable.Add { Cap = Some cap; OwnerId = ownerId }
-    h
+    int64 handleTable.Count
 
 /// Look up a handle strictly scoped to `ownerId`.
 let lookupHandle (ownerId: int64) (handle: int64) : ShmCap option =

@@ -75,8 +75,8 @@ let desktopRequests (display: DesktopScreen) requests =
 let desktopWatching (display: DesktopScreen) =
     display.Exit = Active && display.Count < display.Pending.Length
 
-let desktopPoll (display: DesktopScreen) =
-    if display.Count = 0 then desktopInput display (RawSurface.poll display.Client)
+let desktopWait (display: DesktopScreen) deadline =
+    if display.Count = 0 then desktopInput display (RawSurface.pollUntil display.Client deadline)
     else
         let word = display.Pending.[display.Head]
         display.Head <- (display.Head + 1) % display.Pending.Length

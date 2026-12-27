@@ -605,6 +605,7 @@ let mutable private intelPanelPeriod = 0
 let mutable private intelPanelGated = false
 let mutable private intelHpdStable = -1
 let mutable private intelHpdSample = -1
+let mutable intelScanoutDue = deadlineNever
 
 let intelResetScanout () =
     intelPanelValid <- 0
@@ -619,6 +620,7 @@ let intelResetScanout () =
     gpuBrightnessPct <- -1
     intelHpdStable <- -1
     intelHpdSample <- -1
+    intelScanoutDue <- deadlineNever
 
 let intelLogExternalRoute pipe read =
     match IntelScanout.externalRoute pipe read with
@@ -656,15 +658,16 @@ let intelAdoptDdi layout pipe read =
         putd intelHpdStable
         nl ()
 
-// Read only. Per-port 2-tick debounce over SDEISR bits 23:21 (DDI B/C/D);
-// never acknowledge hotplug interrupts which a firmware handler may still own.
+// The aperture-only backend does not own firmware HPD interrupts. Sample
+// on display requests and schedule one confirmation only for changed levels.
 let intelScanoutService () =
-    if intelHpdStable >= 0 then
+    if gpuBackend = 6 && intelHpdStable >= 0 && (deadlineIsNever intelScanoutDue || deadlinePassed intelScanoutDue) then
         let sample = IntelScanout.externalHpd (fun reg -> regRd32 (mmioOf (int64 gpuPciBar0P)) (reg * 1<regoff>))
         let struct (newStable, newPending, changed) =
             IntelScanout.debounceHpd intelHpdStable intelHpdSample sample
         intelHpdStable <- newStable
         intelHpdSample <- newPending
+        intelScanoutDue <- if newPending >= 0 && newPending <> newStable then deadlineInMs 20L<ms> else deadlineNever
         if changed <> 0 then
             for bit = 0 to 2 do
                 if changed &&& (1 <<< bit) <> 0 then
@@ -1016,10 +1019,12 @@ let intelTileBox (buf: KPtr) (x0: int) (y0: int) (x1: int) (y1: int) (toTiled: i
         gpuYieldPoint ()
         y <- y + 1
 
-// Tiled only: bring buf up to date with the shadow's dirty box.
+// Tiled only: bring buf up to date with the shadow's dirty regions.
 let intelTileDirty (buf: KPtr) =
-    if int64 intelShadow <> 0L && gpuDirtyAny = 1 then
-        intelTileBox buf gpuDirtyX0 gpuDirtyY0 gpuDirtyX1 gpuDirtyY1 1
+    if int64 intelShadow <> 0L then
+        for i = 0 to gpuDirtyCount () - 1 do
+            let struct (x0, y0, x1, y1) = gpuDirtyBox i
+            intelTileBox buf x0 y0 x1 y1 1
 
 // Firmware image: before the first flip, copy what GOP is scanning out into
 // our buffers by walking the old GGTT PTEs to their physical pages.  Our
@@ -1143,12 +1148,14 @@ let intelPreserveFirmware () =
 // ----------------------------------------------------------------------------
 // ISR stub (vector intelMsiVector): GEN11 sequence -- master off, read the
 // pipe IIR and write it back (W1C), OR the bits into intelIrqFlag[+0], bump
-// the count at [+8], master on, LAPIC EOI.  Waiters spin on the flag word.
+// the count at [+8], master on, then the scheduler's counted wake and EOI.
 let intelMsiVector = 53<vector>
 let mutable intelMsiOn = 0
 let mutable intelMsiCap = 0
+let mutable private intelLegacyIrq = false
 let mutable intelIrqFlag : KPtr = kptrNull
 let mutable intelIrqStub : CodePtr = codeOf 0L
+let mutable intelFlipWake = 0<irqwait>
 
 // Build the GEN11 display ISR plus the GT fragment. RCX remains BAR0 throughout
 // the fragment; it runs with RAX, RCX and RDX saved and the master IRQ masked.
@@ -1156,7 +1163,8 @@ let intelInstallIsr (extra: KPtr) (extraBytes: int<bytes>) =
     let n = int extraBytes
     if n < 0 || n > 3800 then 0
     else
-        let buf : byte[] = Array.zeroCreate (82 + n)
+        // Headless cold starts still need HPD but cannot access a pipe IIR.
+        let buf : byte[] = Array.zeroCreate ((if intelPipe >= 0 then 110 else 100) + n)
         let mutable at = 0
         let emit v =
             buf.[at] <- byte (v &&& 255)
@@ -1174,21 +1182,32 @@ let intelInstallIsr (extra: KPtr) (extraBytes: int<bytes>) =
         emit 0x50; emit 0x51; emit 0x52; emit 0x48; emit 0xB9
         imm64 (int64 intelMmio)
         emit 0xC7; emit 0x81; imm32 regGfxMstrIrq; imm32 0
-        emit 0x8B; emit 0x81; imm32 (regDePipeIir intelPipe)
-        emit 0x89; emit 0x81; imm32 (regDePipeIir intelPipe)
+        if intelPipe >= 0 then
+            emit 0x8B; emit 0x81; imm32 (regDePipeIir intelPipe)
+            emit 0x89; emit 0x81; imm32 (regDePipeIir intelPipe)
+        else
+            emit 0x31; emit 0xC0
         emit 0x48; emit 0xBA; imm64 (int64 intelIrqFlag)
         emit 0xF0; emit 0x09; emit 0x02
         emit 0xF0; emit 0x48; emit 0xFF; emit 0x42; emit 0x08
+        // Capture only enabled HPD sources. W1C before restoring the
+        // master; sticky long/short pulse status is decoded by the actor.
+        // Each mask has its own aligned word for atomic exchange.
+        let capture iir ier off =
+            emit 0x8B; emit 0x81; imm32 iir             // mov eax,[rcx+iir]
+            emit 0x23; emit 0x81; imm32 ier             // and eax,[rcx+ier]
+            emit 0x89; emit 0x81; imm32 iir             // mov [rcx+iir],eax
+            emit 0xF0; emit 0x09; emit 0x42; emit off   // lock or [rdx+off],eax
+        capture 0xC4008 0xC400C 16
+        capture regDeHpdIir regDeHpdIer 24
         let mutable i = 0
         while i < n do
             emit (kRd8 extra (i * 1<bytes>))
             i <- i + 1
         emit 0xC7; emit 0x81; imm32 regGfxMstrIrq; imm32 (1 <<< 31)
-        emit 0x48; emit 0xB9; imm64 stubEoi
-        emit 0x31; emit 0xC0; emit 0x89; emit 0x01
-        emit 0x5A; emit 0x59; emit 0x58; emit 0x48; emit 0xCF
-        let code = stubInstall "intelDisplayIrq" buf []
-        Stubs.idtSetEntry intelMsiVector code
+        emit 0x5A; emit 0x59; emit 0x58
+        let code = gpuIrqCode intelLegacyIrq buf (rtIrqCounter intelFlipWake)
+        gpuIrqInstall intelLegacyIrq intelMsiVector code
         intelIrqStub <- code
         1
 
@@ -1202,7 +1221,7 @@ let intelRebuildIsr (extra: KPtr) (extraBytes: int<bytes>) =
         irqRestore wasEnabled
         result
 
-// We own the display now: only plane flip-done on our pipe may interrupt.
+// Start with only plane flip-done. The display actor later arms HPD.
 let intelIrqQuiesceUnit (iirReg: int) (ierReg: int) =
     intelWr (ierReg * 1<regoff>) 0
     let v = intelRd (iirReg * 1<regoff>)
@@ -1215,34 +1234,56 @@ let intelIrqQuiesce () =
         p <- p + 1
     intelIrqQuiesceUnit regDePortIir regDePortIer
     intelIrqQuiesceUnit regDeMiscIir regDeMiscIer
-    intelIrqQuiesceUnit regDeHpdIir regDeHpdIer
+    // Keep any pulse latched between the initial sink probe and arming
+    // the compositor. The ISR clears the enabled bits on first delivery.
+    intelWr (regDeHpdIer * 1<regoff>) 0
     intelIrqQuiesceUnit regGuMiscIir regGuMiscIer
-    intelIrqQuiesceUnit 0xC4008 0xC400C                    // SDE (PCH) IIR/IER
+    intelWr 0xC400C<regoff> 0
 
 let intelIrqEnableDevice () =
     intelIrqQuiesce ()
-    intelWr ((regDePipeIer intelPipe) * 1<regoff>) (intelFlipBit ())
+    if intelPipe >= 0 then intelWr ((regDePipeIer intelPipe) * 1<regoff>) (intelFlipBit ())
     let mutable dc = mmioStruct<DisplayIntCtl> (intelAt regDisplayIntCtl)
     dc.enable <- 1
     let mutable m = mmioStruct<GfxMstrIrq> (intelAt regGfxMstrIrq)
     m.master <- 1
 
 let intelIrqTryEnable () =
-    if intelMsiOn = 0 && intelPipe >= 0 then
+    if intelMsiCap = 0 then
         let bdf = bdfOf gpuPciBus gpuPciDev gpuPciFunc
         let cap = pciCapFind bdf 0x05
-        if int cap <> 0 then
+        let route = if int cap = 0 then pciIntxRoute None bdf else -1
+        if int cap <> 0 || msixCount bdf > 0 || route >= 0 then
             let page = pageAllocK ()
             if int64 page <> 0L then
                 kZero page 4096<bytes>
                 intelIrqFlag <- page
-                intelMsiCap <- int cap
+                intelFlipWake <- irqWaitAlloc ()
+                pciIntxDisable bdf
+                let msix = int cap = 0 && msixCount bdf > 0 && msixOn bdf
+                intelLegacyIrq <- int cap = 0 && not msix
                 let _ = intelInstallIsr kptrNull 0<bytes>
-                if msiProgram bdf intelMsiVector (rtLapicId ()) then
-                    pciIntxDisable bdf
+                let enabled =
+                    if int cap <> 0 then msiProgram bdf intelMsiVector (rtLapicId ())
+                    elif msix then
+                        msixSetVector bdf 0 intelMsiVector (rtLapicId ())
+                        true
+                    elif route >= 0 && gpuIntxStart route then
+                        pciWr16 bdf 4<regoff> (pciRd16 bdf 4<regoff> &&& ~~~0x400)
+                        true
+                    else false
+                if enabled then
+                    intelMsiCap <- if int cap <> 0 then int cap else -1
                     intelIrqEnableDevice ()
                     intelMsiOn <- 1
-                    putS "[GPU-INTEL] MSI enabled\n"
+                    if intelLegacyIrq then putS "[GPU-INTEL] shared INTx enabled\n"
+                    elif msix then putS "[GPU-INTEL] MSI-X enabled\n"
+                    else putS "[GPU-INTEL] MSI enabled\n"
+                else
+                    intelIrqStub <- codeOf 0L
+                    irqWaitFree intelFlipWake true |> ignore
+                    intelFlipWake <- 0<irqwait>
+                    putS "[GPU-INTEL] no interrupt route\n"
 
 // ----------------------------------------------------------------------------
 // Step 4c: flips
@@ -1272,32 +1313,36 @@ let intelFlipStatusRegs (gfx: int) =
     elif (intelRd ((regDePipeIir intelPipe) * 1<regoff>) &&& intelFlipBit ()) <> 0 then 1
     else 2
 
-// regs = 0: only the ISR's flag (MSI path, within the grace period).
-let intelFlipStatus (gfx: int) (regs: int) =
+let intelFlipStatus (gfx: int) =
     if intelMsiOn = 1 && (kRd32 intelIrqFlag 0<bytes>) &&& (intelFlipBit ()) <> 0 && intelLiveSurf () = gfx then 4
-    elif regs = 1 then intelFlipStatusRegs gfx
-    else 0
+    else intelFlipStatusRegs gfx
 
 let mutable intelLastWaitUs = 0L<us>
 let mutable intelLastWaitFrames = 0
-// With MSI on, registers are only polled after this long (fallback if the
-// interrupt is lost): two frames once measured, 33 ms before that.
-let mutable intelMsiGraceUs = 33000L<us>
+let mutable private intelFlipStart = 0L<us>
+let mutable private intelFlipFrame = 0
+let mutable intelFlipDue = deadlineNever
+// A non-negative slot is the only writable scanout after an unacknowledged
+// GT upload. The other slot, request and snapshot stay quarantined.
+let mutable intelDirectSlot = -1
 
 let intelFrameCount () = intelRd ((regPipeFrmCount intelPipe) * 1<regoff>)
 
 let intelWaitFlip (gfx: int) (t0: int64<us>) =
-    let grace = if intelMsiOn = 1 then intelMsiGraceUs else 0L<us>
-    let mutable st = 0
-    while st = 0 && nowUs () - t0 < intelFlipTimeoutUs do
-        gpuYieldPoint ()
-        st <- intelFlipStatus gfx (if nowUs () - t0 >= grace then 1 else 0)
-        if st = 0 then intelDelay intelPollDelay
+    // Only takeover, explicit link training and hardware proofs need to
+    // block for a latch. A missed MSI must never hide an already live plane.
+    let limit = lyrDeadlineAt t0 intelFlipTimeoutUs
+    let mutable st = intelFlipStatus gfx
+    while st = 0 && not (deadlinePassed limit) do
+        if intelMsiOn = 1 && getMyPid () <> 0 then
+            syncUntil (WaitIrq intelFlipWake) limit |> ignore
+        else cpuPause ()
+        st <- intelFlipStatus gfx
     intelLastWaitUs <- nowUs () - t0
     if st = 0 then intelFlipStatusRegs gfx else st
 
 // Frame period from PIPE_FRMCOUNT (increments at every vblank start): sync
-// to one edge, time the next.  Flip timeouts / MSI grace then derive from it.
+// to one edge, time the next. Flip deadlines then derive from it.
 let intelWaitFrameEdge () =
     let f0 = intelFrameCount ()
     let t0 = nowUs ()
@@ -1313,8 +1358,7 @@ let intelMeasureFrame () =
     let c = t1 - t0
     if c > 0L<us> && c < intelFlipTimeoutUs / 2L then
         intelFrameUs <- c
-        intelMsiGraceUs <- 2L * c
-        intelFlipTimeoutUs <- 6L * c
+        intelFlipTimeoutUs <- max 20000L<us> (3L * c)
         intelPollDelay <- c / 64L
     putS "[GPU-INTEL] vblank period (PIPE_FRMCOUNT): "
     putd (int (c / 1000L<us>))
@@ -1361,32 +1405,68 @@ let intelLogFlip (idx: int) (st: int) =
     if intelMsiOn = 1 then intelLogIrqState ()
     nl ()
 
-// Write PLANE_SURF (arms the flip, latched at the next vblank) and wait.
-let intelFlipTo (idx: int) =
+// One outstanding flip. SURFLIVE, not the requested SURF value or an
+// interrupt for an older frame, transfers ownership of the old front.
+let intelQueueFlip (idx: int) =
     let gfx = intelBufGgtt idx
-    if intelMsiOn = 1 && not (idtHasEntry intelMsiVector intelIrqStub) then Stubs.idtSetEntry intelMsiVector intelIrqStub
+    if intelMsiOn = 1 && not intelLegacyIrq && not (idtHasEntry intelMsiVector intelIrqStub) then Stubs.idtSetEntry intelMsiVector intelIrqStub
     intelIirAck ()
     intelIrqFlagClear ()
     cpuMfence ()
-    let f0 = intelFrameCount ()
-    let t0 = nowUs ()
+    intelFlipFrame <- intelFrameCount ()
+    intelFlipStart <- nowUs ()
     intelWr ((regPlaneSurf intelPipe intelPlane) * 1<regoff>) gfx
-    let st = intelWaitFlip gfx t0
-    intelLastWaitFrames <- intelFrameCount () - f0
+    intelFlipPending <- idx
+    // Routed flips have just one hard ownership timeout. Without a route
+    // allow one expected latch at the measured vblank boundary.
+    intelFlipDue <- lyrDeadlineAt intelFlipStart (if intelMsiOn = 1 then intelFlipTimeoutUs elif intelFrameUs > 0L<us> then intelFrameUs else min intelFlipTimeoutUs 16667L<us>)
+    intelFlips <- intelFlips + 1
+
+let private intelCompleteFlip st =
+    intelLastWaitUs <- nowUs () - intelFlipStart
+    intelLastWaitFrames <- intelFrameCount () - intelFlipFrame
     intelIirAck ()
     if st <> 0 then
-        intelFront <- idx
+        intelFront <- intelFlipPending
         intelFlipPending <- -1
-    else intelFlipPending <- idx
-    intelFlips <- intelFlips + 1
+    intelFlipDue <- deadlineNever
     intelCountFlip st
+
+let intelFlipTo (idx: int) =
+    intelQueueFlip idx
+    let st = intelWaitFlip (intelBufGgtt idx) intelFlipStart
+    intelCompleteFlip st
     st
+
+let intelServiceFlip () =
+    if intelFlipPending >= 0 &&
+       (deadlineIsNever intelFlipDue || deadlinePassed intelFlipDue ||
+        (intelMsiOn = 1 && kRd32 intelIrqFlag 0<bytes> &&& intelFlipBit () <> 0)) then
+        let idx = intelFlipPending
+        let st = intelFlipStatus (intelBufGgtt idx)
+        if st <> 0 then
+            intelCompleteFlip st
+            if intelFlips <= 8 || intelFlips % 256 = 0 then intelLogFlip idx st
+        elif nowUs () - intelFlipStart >= intelFlipTimeoutUs then
+            // Reassert the last known front instead of waiting forever for
+            // the queued slot. Until a later modeset confirms ownership, do
+            // not write the abandoned buffer, even if the late flip latches.
+            intelCompleteFlip 0
+            intelLogFlip idx 0
+            intelFlipPending <- -1
+            intelDirectSlot <- intelFront
+            intelWr ((regPlaneSurf intelPipe intelPlane) * 1<regoff>) (intelBufGgtt intelFront)
+            gpuMarkDirty 0 0 intelModeW intelModeH
+            putS "[GPU-INTEL] flip timeout; CPU front updates\n"
+        else
+            // Leave newly arriving flags latched until the next submission.
+            intelFlipDue <- lyrDeadlineAt intelFlipStart intelFlipTimeoutUs
 
 // ----------------------------------------------------------------------------
 // Step 4d: present = flush + flip + dirty-rect resync of the new back buffer
 // ----------------------------------------------------------------------------
 // Drawing always goes to the shadow. Each present uploads current damage and
-// the stale box left in the back buffer by the preceding flip.
+// the stale regions left in the back buffer by the preceding flip.
 let mutable intelTileCycles = 0L
 let mutable intelMirrorCycles = 0L
 
@@ -1396,7 +1476,9 @@ let intelFlushDirtyCached (buf: KPtr) =
     if gpuDirtyAny = 1 then
         let t0 = intelTsc ()
         let l0 = intelFlushLines
-        intelFlushBox buf gpuDirtyX0 gpuDirtyY0 gpuDirtyX1 gpuDirtyY1
+        for i = 0 to gpuDirtyCount () - 1 do
+            let struct (x0, y0, x1, y1) = gpuDirtyBox i
+            intelFlushBox buf x0 y0 x1 y1
         cpuSfence ()
         intelFlushCycles <- intelTsc () - t0
         intelFlushLinesLast <- intelFlushLines - l0
@@ -1480,7 +1562,9 @@ let intelMirrorBox (src: KPtr) (srcStride: int) (x0: int) (y0: int) (x1: int) (y
 
 let intelMirrorDirty () =
     if gpuDirtyAny = 1 && intelSecMask <> 0 then
-        intelMirrorBox (intelDrawBuf ()) (intelDrawStride ()) gpuDirtyX0 gpuDirtyY0 gpuDirtyX1 gpuDirtyY1
+        for i = 0 to gpuDirtyCount () - 1 do
+            let struct (x0, y0, x1, y1) = gpuDirtyBox i
+            intelMirrorBox (intelDrawBuf ()) (intelDrawStride ()) x0 y0 x1 y1
 
 let intelSecAlloc (p: int) =
     let w = intelPlaneW p
@@ -1519,9 +1603,17 @@ let intelSecProgram (p: int) =
 // The new surface is live once PLANE_SURFLIVE reports it (next vblank).
 let intelSecWaitLive (p: int) =
     let t0 = nowUs ()
-    while ((intelRd ((regPlaneSurfLive p 0) * 1<regoff>)) &&& ~~~0xFFF) <> intelSecGgtt.[p] && nowUs () - t0 < intelFlipTimeoutUs do
-        gpuYieldPoint ()
-        intelDelay intelPollDelay
+    // Secondary planes have no flip vector. Allow the next vblank, then
+    // the hard link-training timeout, without a recurring sampling timer.
+    let live () = ((intelRd ((regPlaneSurfLive p 0) * 1<regoff>)) &&& ~~~0xFFF) = intelSecGgtt.[p]
+    if not (live ()) then
+        let limit = lyrDeadlineAt t0 intelFlipTimeoutUs
+        if getMyPid () <> 0 then
+            let frame = if intelFrameUs > 0L<us> then intelFrameUs else 16667L<us>
+            syncUntil Never (deadlineEarliest limit (lyrDeadlineAt t0 frame)) |> ignore
+            if not (live ()) then syncUntil Never limit |> ignore
+        else
+            while not (live ()) && not (deadlinePassed limit) do cpuPause ()
     intelLastWaitUs <- nowUs () - t0
     if ((intelRd ((regPlaneSurfLive p 0) * 1<regoff>)) &&& ~~~0xFFF) = intelSecGgtt.[p] then 1 else 0
 
@@ -2254,53 +2346,39 @@ let intelSecTakeoverAll () =
         if p <> intelPipe && intelPipeActiveAt intelActiveMask p = 1 then intelSecTakeover p
         p <- p + 1
 
-// The shadow always holds the whole image, so the new
-// back buffer is not re-tiled after the flip.  Its stale box (this frame's
-// dirty box) is remembered and tiled in together with the next frame's box
-// at the next present -- once per frame instead of twice, and the box is
-// written only once when consecutive frames touch the same area.
-let mutable intelPendAny = 0
-let mutable intelPendX0 = 0
-let mutable intelPendY0 = 0
-let mutable intelPendX1 = 0
-let mutable intelPendY1 = 0
-let mutable intelDrawnAny = 0
-let mutable intelDrawnX0 = 0
-let mutable intelDrawnY0 = 0
-let mutable intelDrawnX1 = 0
-let mutable intelDrawnY1 = 0
+// Only this frame's new damage becomes stale on the old front. Snapshot
+// it before including the previous flip's repair; do not feed the repair
+// back into the next frame, even if new drawing overlaps an async upload.
+let private intelPendingRegions () = kAdd gpuDirtyRegions gpuRegionBytes
+let private intelDrawnRegions () = kAdd gpuDirtyRegions (2 * gpuRegionBytes)
+let mutable private intelRepairAll = false
 
-// Before tiling: remember what was drawn, widen the dirty box by the stale box.
 let intelShadowPrepare () =
-    intelDrawnAny <- gpuDirtyAny
-    intelDrawnX0 <- gpuDirtyX0
-    intelDrawnY0 <- gpuDirtyY0
-    intelDrawnX1 <- gpuDirtyX1
-    intelDrawnY1 <- gpuDirtyY1
-    if intelPendAny = 1 then gpuDirtyUnion intelPendX0 intelPendY0 intelPendX1 intelPendY1
+    if kIsNull gpuDirtyRegions then gpuDirtyUnion 0 0 intelModeW intelModeH
+    else
+        gpuRegionCopy (intelDrawnRegions ()) gpuDirtyRegions
+        if intelRepairAll then gpuDirtyUnion 0 0 intelModeW intelModeH
+        else
+            let pending = intelPendingRegions ()
+            for i = 0 to gpuRegionCount pending - 1 do
+                let struct (x0, y0, x1, y1) = gpuRegionBox pending i
+                gpuDirtyUnion x0 y0 x1 y1
 
 let intelShadowPend () =
-    intelPendAny <- intelDrawnAny
-    intelPendX0 <- intelDrawnX0
-    intelPendY0 <- intelDrawnY0
-    intelPendX1 <- intelDrawnX1
-    intelPendY1 <- intelDrawnY1
+    intelRepairAll <- kIsNull gpuDirtyRegions
+    if not intelRepairAll then gpuRegionCopy (intelPendingRegions ()) (intelDrawnRegions ())
 
-// Resolve any late flip before letting either the CPU or GT write a buffer.
+// Damage drawn during a pending upload or flip stays on the canonical
+// shadow; it is not merged into the in-flight frame's repair snapshot.
 let intelPresentPrepare () =
-    intelIrqTryEnable ()
-    let live = intelLiveSurf ()
-    if intelFlipPending >= 0 && live = intelBufGgtt intelFlipPending then
-        intelFront <- intelFlipPending
-        intelFlipPending <- -1
-    if intelFlipPending >= 0 || live <> intelBufGgtt intelFront then -1
+    if intelFlipPending >= 0 then -1
+    elif intelDirectSlot >= 0 then intelDirectSlot
+    elif intelLiveSurf () <> intelBufGgtt intelFront then -1
     else
         intelShadowPrepare ()
         1 - intelFront
 
-// A successful GT breadcrumb includes a write flush. If submission did not
-// run or was safely cancelled, upload the same damage on the CPU instead.
-let intelPresentFinish (back: int) (uploaded: int) =
+let intelPresentUpload (back: int) (uploaded: int) =
     if uploaded = 0 then
         let bb = intelBufCpuK back
         let t0 = intelTsc ()
@@ -2314,15 +2392,21 @@ let intelPresentFinish (back: int) (uploaded: int) =
     let t1 = intelTsc ()
     intelMirrorDirty ()
     intelMirrorCycles <- intelTsc () - t1
-    let st = intelFlipTo back
-    if intelFlips <= 8 then
-        intelLogFlip back st
-        intelLogPresent ()
-    if st = 0 then 0
+    if intelFlips <= 8 then intelLogPresent ()
+    gpuDirtyClear ()
+
+let intelPresentArm back =
+    intelShadowPend ()
+    intelQueueFlip back
+
+let intelPresentFinish (back: int) (uploaded: int) =
+    intelPresentUpload back uploaded
+    if intelDirectSlot >= 0 then 1
     else
         intelShadowPend ()
-        gpuDirtyClear ()
-        1
+        let st = intelFlipTo back
+        if intelFlips <= 8 then intelLogFlip back st
+        if st = 0 then 0 else 1
 let intelDoSetMode (w: int) (h: int) (bpp: int) = 0   // no modeset (takeover only)
 
 // ----------------------------------------------------------------------------
@@ -2338,6 +2422,7 @@ let intelPublish () =
     intelDispOn <- 1          // gpu_disp.fs dispatches to intelDo* (no closures)
     gpuBrightnessPct <- if (intelBlc >= 0 && intelBlcFreq > 0) || intelAuxBlcReady = 1 then intelBlcPct else -1
     gpuDirtyClear ()
+    if not (kIsNull gpuDirtyRegions) then gpuRegionClear (intelPendingRegions ())
     gpuReady <- 1
     putS "[GPU-INTEL] takeover OK: "
     putd intelModeW

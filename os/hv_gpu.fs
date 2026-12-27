@@ -717,8 +717,8 @@ let private vgDisconnect (s: VgState) =
     s.Sid <- -1
     vgReleaseBuffers s
 
-let private vgCall (s: VgState) (m: int) (buf: BufH) =
-    let rc = gpuCall s.Compositor m (bufRaw buf)
+let private vgCall (s: VgState) (m: int) =
+    let rc = gpuCall s.Compositor m 0
     if not (gpuClientAvailable s.Compositor) then vgDisconnect s
     rc
 
@@ -737,7 +737,7 @@ let private vgDestroy (s: VgState) =
         if m > 0 then
             let mutable d = kStruct<CompSurfDestroy> (msgPayloadK m)
             d.Sid <- s.Sid
-            if vgCall s m (bufH 0) <> 1 then vgDisconnect s
+            if vgCall s m <> 1 then vgDisconnect s
         else vgDisconnect s
     s.Sid <- -1
     s.SurfaceW <- 0
@@ -750,7 +750,7 @@ let private vgDestroy (s: VgState) =
     vgReleaseBuffers s
 
 let private vgPresentDue (s: VgState) =
-    not (vgIsEmpty s.Damage) && not s.AwaitSerial &&
+    not (vgIsEmpty s.Damage) && not s.AwaitSerial && not (gpuFramePending s.Compositor) &&
     (if s.ScanId = 0 then s.Sid >= 0 && not s.AwaitScanout
      else
          let size = vgSize s
@@ -788,7 +788,7 @@ let private vgSurface (s: VgState) w h =
             // new geometry or a different scanout, not every frame tick.
             s.ResizeW <- w
             s.ResizeH <- h
-            s.AwaitSerial <- vgCall s m (bufH 0) = 1
+            s.AwaitSerial <- vgCall s m = 1
     s.Sid >= 0 && not s.AwaitSerial && w = s.SurfaceW && h = s.SurfaceH
 
 let private vgPresent (s: VgState) =
@@ -814,38 +814,25 @@ let private vgPresent (s: VgState) =
                     s.Buffers.[pick].Handle <- bufH handle
                     s.Buffers.[pick].Dirty <- size
             if pick >= 0 then
-                let m = vgCompMsg COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR
-                if m > 0 then
-                    let b = s.Buffers.[pick]
-                    if kIsNull p then
-                        bufFill (bufRaw b.Handle) 0 (w * h * 4) 0
-                        b.Cursor <- vgEmpty
-                    else
-                        // Restore only the source damage and this buffer's
-                        // old cursor, not the rectangle between old/new cursor
-                        // positions or between cursor and content damage.
-                        let cursor = vgCursorBox s
-                        if not (vgIsEmpty b.Dirty) then vgCopyBox s p b.Handle b.Dirty
-                        if not (vgIsEmpty b.Cursor) && not (vgContains b.Dirty b.Cursor) then
-                            vgCopyBox s p b.Handle b.Cursor
-                        vgDrawCursor s b.Handle cursor
-                        b.Cursor <- cursor
-                    b.Dirty <- vgEmpty
-                    let d = vgIntersect size s.Damage
-                    let mutable msg = kStruct<CompSurfPresent> (msgPayloadK m)
-                    msg.Sid <- s.Sid
-                    msg.Stride <- w * 4
-                    msg.Buf <- int64 (bufRaw b.Handle)
-                    msg.Fence <- 0L
-                    msg.Fmt <- COMP_FMT_XRGB8888
-                    msg.Serial <- s.Serial
-                    msg.Dx <- d.X0
-                    msg.Dy <- d.Y0
-                    msg.Dw <- d.X1 - d.X0
-                    msg.Dh <- d.Y1 - d.Y0
-                    if vgCall s m b.Handle = 1 then
-                        s.Front <- pick
-                        s.Damage <- vgEmpty
+                let b = s.Buffers.[pick]
+                if kIsNull p then
+                    bufFill (bufRaw b.Handle) 0 (w * h * 4) 0
+                    b.Cursor <- vgEmpty
+                else
+                    // Repair this slot's source damage and previous cursor.
+                    let cursor = vgCursorBox s
+                    if not (vgIsEmpty b.Dirty) then vgCopyBox s p b.Handle b.Dirty
+                    if not (vgIsEmpty b.Cursor) && not (vgContains b.Dirty b.Cursor) then
+                        vgCopyBox s p b.Handle b.Cursor
+                    vgDrawCursor s b.Handle cursor
+                    b.Cursor <- cursor
+                b.Dirty <- vgEmpty
+                let d = vgIntersect size s.Damage
+                if gpuQueueFrame s.Compositor s.Sid s.Serial (bufRaw b.Handle) (w * 4)
+                                 d.X0 d.Y0 (d.X1 - d.X0) (d.Y1 - d.Y0) then
+                    s.Front <- pick
+                    s.Damage <- vgEmpty
+                elif not (gpuClientAvailable s.Compositor) then vgDisconnect s
 
 let private vgQueueInput (s: VgState) destinations m =
     s.InputMsg <- m
@@ -965,26 +952,31 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
         else putS "[HV] guest compositor connection failed\n"
         let down = Recv r
         let mutable compositor = false
-        let source = Choose (down, Wrap(gpuClientEvents s.Compositor, fun x -> compositor <- true; x))
+        let source = Choose (down, Wrap(gpuFrameEvents s.Compositor, fun x -> compositor <- true; x))
         let mutable ctrl = false
         let mutable cursor = false
         let mutable paused = 0
         let mutable running = connected
+        let mutable resources = Never
         while running do
             compositor <- false
             let online = gpuClientAvailable s.Compositor
-            let events = if online && s.InputMsg = 0 then source else down
+            let mutable events = if online && s.InputMsg = 0 then source else down
+            if paused = 0 && s.InputMsg > 0 then
+                let words = 1 + msgSize s.InputMsg / 4
+                let ready tx = Wrap(EndpointWritable(tx, words), fun _ -> 0)
+                if s.InputTo &&& 1 <> 0 then events <- Choose(events, ready s.Keyboard)
+                if s.InputTo &&& 2 <> 0 then events <- Choose(events, ready s.Tablet)
             let x =
                 if paused <> 0 then syncUntil down deadlineNever
                 elif ctrl || cursor then trySync events
-                elif s.InputMsg > 0 then syncUntil down (deadlineInMs 2L<ms>)
-                elif online && vgPresentDue s then syncUntil events (deadlineInMs 16L<ms>)
+                elif online && vgPresentDue s then syncUntil (Choose(events, resources)) deadlineNever
                 else syncUntil events deadlineNever
             if compositor then
                 if x > 0 then
                     let m = gpuClientReadEvent s.Compositor x
                     if m > 0 then vgEvent s up slot acpiPower m
-                else vgDisconnect s
+                elif x <> GPU_FRAME_RELEASED then vgDisconnect s
             else
                 let m = hvRingUnpack x
                 if m <> 0 then
@@ -1031,7 +1023,11 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                     if vgDrain s s.Cursorq true > 0 then used <- used ||| 2
                     cursor <- bqHasWork s.Cursorq = 1
                 vioBackendQueuesUsed up slot used
-                vgPresent s
+                if gpuClientAvailable s.Compositor && vgPresentDue s then
+                    let buffers = bufGeneration ()
+                    let messages = msgGeneration ()
+                    vgPresent s
+                    if vgPresentDue s then resources <- Choose(BuffersChanged buffers, MessagesChanged messages)
                 if ctrl || cursor then yield_ ()
         vgDisconnect s
         vgReset s

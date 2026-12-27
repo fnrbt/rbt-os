@@ -133,8 +133,7 @@ let private handlePaint (st: State) (page: KPtr) : int64 =
             for y = 0 to copyH - 1 do
                 let rowPtr = kAdd dstBase (y * stride * 1<bytes>)
                 let rowOff = y * srcW
-                for x = 0 to copyW - 1 do
-                    kWr32 rowPtr (x * 4<bytes>) (int src.[rowOff + x])
+                kCopyPixels rowPtr src rowOff copyW
             1L
 
 let private handleClick (st: State) (p: int64) : int64 =

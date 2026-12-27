@@ -14,6 +14,7 @@ from PIL import Image
 KEY = b"[NEST] key delivered"
 COMMON = (
     b"[GPU-V] Bound",
+    b"[RENDER-PROBE] bounded frame queue PASS",
     b"[RENDER-PROBE] software reference PASS",
     b"[RENDER-PROBE] compositor rejected stale/wrong/undersized and released grants PASS",
     b"[NEST] parent surface configured",
@@ -35,6 +36,8 @@ BAD = re.compile(
     rb"\[(?:RENDER-PROBE|VIRGL|NEST|APPS|HOME)\].*\bFAIL\b|KERNEL PANIC|\[PANIC\]|"
     rb"\*\*\* system halted|#(?:GP|PF|UD|DF|TS|NP|SS|MC)[^+]*vector="
 )
+# Both the application desktop and hosted layer use Motif's DesktopColor.
+MOTIF_DESKTOP = "0f0f11"
 # Screen-space centers in the parent at (100,100), child at (112,128).
 # Check a 5x5 region at each center, away from triangle edges and window chrome.
 PATCHES = {
@@ -178,7 +181,7 @@ def screen_error(path, mode):
     with Image.open(path) as im:
         if im.format != "PPM" or im.mode != "RGB" or im.size != SIZE:
             return f"expected {SIZE} RGB PPM; got {im.size} {im.mode} {im.format}"
-        for x, y, hexrgb in (*PATCHES[mode], (380, 300, "1e2430")):
+        for x, y, hexrgb in (*PATCHES[mode], (380, 300, MOTIF_DESKTOP)):
             expected = tuple(bytes.fromhex(hexrgb))
             for py in range(y - 2, y + 3):
                 for px in range(x - 2, x + 3):
@@ -233,8 +236,8 @@ def exercise_nested_window(qmp, vm, proof, work, deadline):
             if (all(image.getpixel(p) == (85, 136, 204) for p in
                     ((130, 200), (200, 113), (421, 200), (200, 341))) and
                     image.getpixel((176, 184)) == (255, 0, 0) and
-                    image.getpixel((1, 200)) == (30, 36, 48) and
-                    all(abs(a - b) <= 1 for a, b in zip(old_edge, (29, 37, 50)))):
+                    image.getpixel((1, 200)) == tuple(bytes.fromhex(MOTIF_DESKTOP)) and
+                    all(abs(a - b) <= 1 for a, b in zip(old_edge, (16, 19, 24)))):
                 print("RENDER-PROBE: anchored top-left resize PASS", flush=True)
                 break
         if time.monotonic() >= end:

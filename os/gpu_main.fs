@@ -79,12 +79,20 @@ let private gfxCompTryWindow c =
 let private gfxProbe (stop, result) =
     let mutable maxDelay = 0L
     let mutable rounds = 0
-    while endpointTryRecv stop = NOT_READY do
-        let t0 = int64 (cycles ())
-        yield_ ()
-        let delta = int64 (cycles ()) - t0
-        if delta > maxDelay then maxDelay <- delta
-        rounds <- rounds + 1
+    // Measure scheduler round trips under console load, not an idle
+    // busy loop. Each committed burst triggers a sample.
+    let stopped = endpointRecvEvent stop
+    let mutable pos = logRingPos
+    let mutable running = true
+    while running do
+        if syncUntil (Choose(stopped, logChangeEvent pos)) deadlineNever = 3 then
+            pos <- logRingPos
+            let t0 = int64 (cycles ())
+            yield_ ()
+            let delta = int64 (cycles ()) - t0
+            if delta > maxDelay then maxDelay <- delta
+            rounds <- rounds + 1
+        else running <- false
     endpointTrySend result (int (maxDelay / int64 (gpuMax 1 tscPerUs))) |> ignore
     endpointTrySend result rounds |> ignore
 
@@ -146,16 +154,12 @@ let private gfxCompClient (aPort, bPort) =
                 if gpuPortAvailable port then Some (port, a) else None) gfxCompClientB
     if b = 0L<procidentity> then gpuClosePort bPort
     let timeout = deadlineInMs 5000L<ms>
-    let mutable reaped = gpuReq c GPU_DEMO_REAPED 0 0 0 0
-    while reaped = 0 && not (deadlinePassed timeout) do
-        syncUntil Never (deadlineInMs 20L<ms>) |> ignore
-        reaped <- gpuReq c GPU_DEMO_REAPED 0 0 0 0
+    let reaped = if b = 0L<procidentity> then 0 else gpuReq c GPU_DEMO_REAPED 0 0 0 0
     gfxCompLog "B reaped by the GPU proc" reaped
     gfxCompLog "A move to 160,180" (gpuReq c GPU_SURF_MOVE a 160 180 0)
     let mutable completed = 0
     for worker in workers do
-        while worker <> 0L<procidentity> && not (rtProcRetired worker) && not (deadlinePassed timeout) do yield_ ()
-        if rtProcRetired worker then completed <- completed + 1
+        if worker <> 0L<procidentity> && waitRetired worker timeout then completed <- completed + 1
     putS "[GFX] putc hammer: procs done="
     putd completed
     putS " of 3\n"
@@ -274,9 +278,9 @@ let gpuIntelTestBlit (port: GtSurfacePort option) =
             let bounds = gtcSurfaceCopy gt src 128<bytes> 31 3 expectedX expectedY 13 11 = 0
             let invalid = gtcSurfaceFill gt -1 expectedY 31 19 fg = 0
             let rogue = Rt.spawnWithIdentity "gt-denied" 0 (heapSize 1048576L<bytes>) 0L<bytes> gt gpuIntelForeignSurface
-            while int64 rogue <> 0L && not (rtProcRetired rogue) do yield_ ()
-            let outside = gttCountNot shadow pitch expectedX expectedY 31 4 bg
-            let inside = gttCountDiff source 128 2 3 shadow pitch (expectedX + 6) (expectedY + 4) 13 11
+            if int64 rogue <> 0L then waitRetired rogue deadlineNever |> ignore
+            let outside = if gtcProofLost then 1 else gttCountNot shadow pitch expectedX expectedY 31 4 bg
+            let inside = if gtcProofLost then 1 else gttCountDiff source 128 2 3 shadow pitch (expectedX + 6) (expectedY + 4) 13 11
             let first = gpuComposeFlush port expectedX expectedY 31 19
             let front1 = intelLiveSurf ()
             let firstBad =
@@ -285,7 +289,7 @@ let gpuIntelTestBlit (port: GtSurfacePort option) =
             // The next accepted command stalls before copying. Its error
             // response must wait for quiescence, with no scanout change.
             let stopped = gtcSurfaceCopy gt src 128<bytes> 2 3 expectedX expectedY 13 11
-            let unchanged = intelLiveSurf () = front1 && gttCountNot shadow pitch expectedX expectedY 31 4 bg = 0
+            let unchanged = not gtcProofLost && intelLiveSurf () = front1 && gttCountNot shadow pitch expectedX expectedY 31 4 bg = 0
             let releasedAgain = bufRefs src = 1
             bufRelease src
             let filledAgain = gpuComposeFill port expectedX expectedY 31 19 fg
@@ -310,6 +314,7 @@ type private GfxRenderProbeMode =
     | RenderProbeOff
     | RenderProbeSoftware
     | RenderProbeVirgl
+    | RenderProbeVirgl3d
 
 let private gfxRenderProbeMode () =
     let key = fwcfgFind "opt/fsc/render-probe"
@@ -318,9 +323,17 @@ let private gfxRenderProbeMode () =
         fwcfgSel key
         match fwcfgByte () with
         | 115 -> RenderProbeSoftware // software
-        | 118 -> RenderProbeVirgl    // virgl
+        | 118 ->
+            // "virgl" vs "virgl3d"
+            let b1 = fwcfgByte ()
+            let b2 = fwcfgByte ()
+            let b3 = fwcfgByte ()
+            let b4 = fwcfgByte ()
+            let b5 = fwcfgByte ()
+            if b1 = 105 && b2 = 114 && b3 = 103 && b4 = 108 && b5 = 51 then RenderProbeVirgl3d
+            else RenderProbeVirgl
         | _ ->
-            putS "[RENDER-PROBE] expected software or virgl FAIL\n"
+            putS "[RENDER-PROBE] expected software, virgl, or virgl3d FAIL\n"
             RenderProbeOff
 
 let private gfxProbeWidth = 160<px>
@@ -496,6 +509,49 @@ let private gfxProbeSoftwareFrame client sid serial buf reverse tint renderer =
             gfxProbeSoftwarePixels target tint && gfxProbePresent client sid serial buf true = 1 &&
             bufRefs buf = 2
 
+// Stall the reader deliberately. The sender must accept later paints without
+// waiting, coalesce only the matching surface and retain all queued grants.
+// Exercise the real inline-record endpoints, including closure mid-stream.
+let private gfxProbeFrameQueue () =
+    let struct (port, server) = gpuWirePort true false false "" 0 0 true
+    let reply = gpuServerResp server
+    let request = gpuServerReq server
+    let m = msgAlloc COMP_SURF_PRESENT_SIZE
+    let buffers = Array.init 4 (fun _ -> bufAllocTry 64)
+    let mutable ok = m > 0 && endpointTrySend reply 3 = 1
+    for buf in buffers do
+        if buf = 0 then ok <- false
+    if ok then
+        let client = gpuOpen port
+        let events = gpuFrameEvents client
+        let post sid i = gpuQueueFrame client sid 1 buffers.[i] 16 1 1 1 1
+        let receive sid i damage =
+            if endpointTryRecv request <> COMP_SURF_PRESENT_SIZE then false
+            else
+                let p = msgPayloadK m
+                let struct (status, grant) = endpointReadRecordBuf request p (COMP_SURF_PRESENT_SIZE * 1<bytes>)
+                let q = kStruct<CompSurfPresent> p
+                let matched =
+                    status = 1 && grant = buffers.[i] && q.Sid = sid && q.Buf = int64 grant &&
+                    q.Dx = damage && q.Dy = damage && q.Dw = damage && q.Dh = damage
+                if grant <> 0 then bufRelease grant
+                matched && endpointTrySend reply 3 = 1 && trySync events = GPU_FRAME_RELEASED
+        ok <- endpointTryRecv request = 0 && post 1 0 && post 1 1 && post 2 2 && post 1 3 &&
+              bufRefs buffers.[0] = 2 && bufRefs buffers.[1] = 1 &&
+              bufRefs buffers.[2] = 2 && bufRefs buffers.[3] = 2 &&
+              receive 1 0 1 && receive 1 3 0 && receive 2 2 1 &&
+              not (gpuFramePending client) && endpointTryRecv request = NOT_READY &&
+              post 1 0 && post 1 1
+        gpuClose client
+    else gpuClosePort port
+    gpuCloseServerPorts [| server |]
+    for buf in buffers do
+        if buf <> 0 then
+            if bufRefs buf <> 1 then ok <- false
+            bufRelease buf
+    if m > 0 then msgRelease m
+    ok
+
 let private gfxProbeRejections client wrong stale sid serial shown spare =
     let tiny = bufAllocTry (int pageBytes)
     if tiny = 0 then false
@@ -562,6 +618,7 @@ let private gfxLoadRenderer worker =
 let private gfxRenderProbeClient (port, rejectPort, renderPort, mode, renderEnv) =
     bufCapStrict ()
     gfxProbeReport "render seam" (vgpuCheckRenderSeam ())
+    gfxProbeReport "bounded frame queue" (gfxProbeFrameQueue ())
     let renderer = Option.map gfxLoadRenderer renderEnv
     let client = gpuOpen port
     let wrong = gpuOpen rejectPort
@@ -581,7 +638,11 @@ let private gfxRenderProbeClient (port, rejectPort, renderPort, mode, renderEnv)
             let first = bufAllocTry (int gfxProbeBytes)
             let second = bufAllocTry (int gfxProbeBytes)
             let drawn = first <> 0 && second <> 0 && gfxProbeSoftwareFrame client sid serial first false false renderer
-            let rejected = drawn && gfxProbeRejections client wrong stale sid serial first second
+            // The outstanding accepted frame's reply must not be mistaken
+            // for the following rejection on this same lane.
+            let rejected =
+                drawn && gpuQueueFrame client sid serial first (int gfxProbeStride) 0 0 0 0 &&
+                gfxProbeRejections client wrong stale sid serial first second
             gpuClose wrong
             // The present reply arrives after the nested compositor drops
             // its previous reference. Never repaint while it still has one.
@@ -613,10 +674,256 @@ let private gfxRenderProbeClient (port, rejectPort, renderPort, mode, renderEnv)
     gpuClose client
     Option.iter boxRelease renderer
 
-let private gfxRenderNested (outer, ports) =
-    gpuNestedProc outer ports 320 240
+let private gfxRenderNested (outer, ports, themeName) =
+    gpuNestedProc outer ports 320 240 themeName
 
-let private gfxRenderProofStart outer render mode renderEnv =
+// Build a standalone VirGL3D command stream with real TGSI vertex+fragment
+// shaders, Z32_FLOAT depth testing, U16 indexed draw, and fragment constant
+// buffer modulation. Runs strictly in the probe client (no compiler in driver).
+let private gfxPackTgsiWords (text: string) =
+    let dwords = (text.Length + 4) / 4
+    let out = Array.zeroCreate<int> dwords
+    for i = 0 to dwords - 1 do
+        let mutable w = 0
+        for j = 0 to 3 do
+            let idx = i * 4 + j
+            if idx < text.Length then w <- w ||| (int text.[idx] <<< (j * 8))
+        out.[i] <- w
+    out
+
+let private gfxProbeVirgl3dScene (w: int) (h: int) =
+    let vs =
+        "VERT\n" +
+        "DCL IN[0..1]\n" +
+        "DCL OUT[0], POSITION\n" +
+        "DCL OUT[1], GENERIC[0]\n" +
+        "0: MOV OUT[0], IN[0]\n" +
+        "1: MOV OUT[1], IN[1]\n" +
+        "2: END\n"
+    let fs =
+        "FRAG\n" +
+        "DCL IN[0], GENERIC[0], LINEAR\n" +
+        "DCL CONST[0]\n" +
+        "DCL OUT[0], COLOR\n" +
+        "0: MUL OUT[0], IN[0], CONST[0]\n" +
+        "1: END\n"
+    let vsWords = gfxPackTgsiWords vs
+    let fsWords = gfxPackTgsiWords fs
+    let verts =
+        [| // Near triangle (drawn FIRST, Z = 0.2, yellow -> * (1, 0.5, 1, 1) = orange 0xFF8000)
+           0xBF0CCCCD; 0xBF0CCCCD; 0x3E4CCCCD; 0x3F800000; 0x3F800000; 0x3F800000; 0x00000000; 0x3F800000 // (-0.55, -0.55, 0.2)
+           0x3F0CCCCD; 0xBF0CCCCD; 0x3E4CCCCD; 0x3F800000; 0x3F800000; 0x3F800000; 0x00000000; 0x3F800000 // ( 0.55, -0.55, 0.2)
+           0x00000000; 0x3F266666; 0x3E4CCCCD; 0x3F800000; 0x3F800000; 0x3F800000; 0x00000000; 0x3F800000 // ( 0.00,  0.65, 0.2)
+           // Far triangle (drawn SECOND, Z = 0.8, cyan -> * (1, 0.5, 1, 1) = azure 0x0080FF)
+           0xBF59999A; 0x3F400000; 0x3F4CCCCD; 0x3F800000; 0x00000000; 0x3F800000; 0x3F800000; 0x3F800000 // (-0.85,  0.75, 0.8)
+           0x3F59999A; 0x3F400000; 0x3F4CCCCD; 0x3F800000; 0x00000000; 0x3F800000; 0x3F800000; 0x3F800000 // ( 0.85,  0.75, 0.8)
+           0x00000000; 0xBF59999A; 0x3F4CCCCD; 0x3F800000; 0x00000000; 0x3F800000; 0x3F800000; 0x3F800000 // ( 0.00, -0.85, 0.8)
+        |]
+    let total = 256 + vsWords.Length + fsWords.Length + verts.Length
+    let buf = Array.zeroCreate<int> total
+    let mutable at = 0
+    let emit v =
+        buf.[at] <- v
+        at <- at + 1
+    let pkt cmd obj len = emit (cmd ||| (obj <<< 8) ||| (len <<< 16))
+    let create obj len = pkt VIRGL_CCMD_CREATE_OBJECT obj len
+    let bind obj handle = pkt VIRGL_CCMD_BIND_OBJECT obj 1; emit handle
+    // Color surface (handle 1 -> logical res 1, BGRA8=1) + Z32F depth surface (handle 2 -> logical res 2, Z32F=18)
+    create VIRGL_OBJ_SURFACE 5
+    emit 1; emit 1; emit 1; emit 0; emit 0
+    create VIRGL_OBJ_SURFACE 5
+    emit 2; emit 2; emit 18; emit 0; emit 0
+    pkt VIRGL_CCMD_SET_FRAMEBUFFER_STATE 0 3
+    emit 1; emit 2; emit 1
+    // Blend: opaque RGBA write mask 0xF
+    create VIRGL_OBJ_BLEND 11
+    emit 3; emit 0; emit 0; emit (15 <<< 27)
+    for _ = 1 to 7 do emit 0
+    bind VIRGL_OBJ_BLEND 3
+    // DSA: depth enable (bit 0) | depth writemask (bit 1) | PIPE_FUNC_LESS=1 (bits 2..4) = 0x07
+    create VIRGL_OBJ_DSA 5
+    emit 4; emit 0x07; emit 0; emit 0; emit 0
+    bind VIRGL_OBJ_DSA 4
+    // Rasterizer: fill, scissor on, half-pixel center, bottom-edge rule
+    create VIRGL_OBJ_RASTERIZER 9
+    emit 5; emit 0x60004002; emit 0x3F800000; emit 0; emit 0
+    emit 0x3F800000; emit 0; emit 0; emit 0
+    // Viewport for 320x240: scale (160, 120, 0.5), translate (160, 120, 0.5)
+    pkt VIRGL_CCMD_SET_VIEWPORT_STATE 0 7
+    emit 0
+    emit 0x43200000; emit 0x42F00000; emit 0x3F000000 // scale: 160.0, 120.0, 0.5
+    emit 0x43200000; emit 0x42F00000; emit 0x3F000000 // trans: 160.0, 120.0, 0.5
+    // Full-surface clear: color0 + depth (mask = 4 | 1 = 5), navy (0.08, 0.12, 0.22, 1.0), depth = 1.0
+    pkt VIRGL_CCMD_CLEAR 0 8
+    emit 5
+    emit 0x3DA3D70A; emit 0x3DF5C28F; emit 0x3E6147AE; emit 0x3F800000
+    emit 0; emit 0x3FF00000; emit 0
+    bind VIRGL_OBJ_RASTERIZER 5
+    // Upload vertices inline into logical res 3
+    pkt VIRGL_CCMD_RESOURCE_INLINE_WRITE 0 (11 + verts.Length)
+    emit 3; emit 0; emit 0; emit (verts.Length * 4); emit 0
+    emit 0; emit 0; emit 0; emit (verts.Length * 4); emit 1; emit 1
+    for i = 0 to verts.Length - 1 do emit verts.[i]
+    // Vertex elements: pos (off 0), color (off 16), R32G32B32A32_FLOAT (31)
+    create VIRGL_OBJ_VERTEX_ELEMENTS 9
+    emit 6
+    emit 0; emit 0; emit 0; emit 31
+    emit 16; emit 0; emit 0; emit 31
+    bind VIRGL_OBJ_VERTEX_ELEMENTS 6
+    pkt VIRGL_CCMD_SET_VERTEX_BUFFERS 0 3
+    emit 32; emit 0; emit 3
+    // Bind U16 index buffer (logical res 4, uploaded via TRANSFER_TO_HOST_3D)
+    pkt VIRGL_CCMD_SET_INDEX_BUFFER 0 3
+    emit 4; emit 2; emit 0
+    // TGSI vertex & fragment shaders
+    create VIRGL_OBJ_SHADER (5 + vsWords.Length)
+    emit 7; emit 0; emit (vs.Length + 1); emit 300; emit 0
+    for i = 0 to vsWords.Length - 1 do emit vsWords.[i]
+    pkt VIRGL_CCMD_BIND_SHADER 0 2
+    emit 7; emit 0
+    create VIRGL_OBJ_SHADER (5 + fsWords.Length)
+    emit 8; emit 1; emit (fs.Length + 1); emit 300; emit 0
+    for i = 0 to fsWords.Length - 1 do emit fsWords.[i]
+    pkt VIRGL_CCMD_BIND_SHADER 0 2
+    emit 8; emit 1
+    // Fragment constant buffer slot 0: tint = (1.0, 0.5, 1.0, 1.0)
+    pkt VIRGL_CCMD_SET_CONSTANT_BUFFER 0 6
+    emit 1; emit 0
+    emit 0x3F800000; emit 0x3F000000; emit 0x3F800000; emit 0x3F800000
+    // Full-target scissor
+    pkt VIRGL_CCMD_SET_SCISSOR_STATE 0 3
+    emit 0; emit 0; emit (w ||| (h <<< 16))
+    // Indexed DRAW_VBO: 6 indices (2 overlapping Z-tested triangles)
+    pkt VIRGL_CCMD_DRAW_VBO 0 12
+    emit 0; emit 6; emit 4; emit 1; emit 1; emit 0
+    emit 0; emit 0; emit 0; emit 0; emit 5; emit 0
+    Array.sub buf 0 at
+
+let private gfxChannelNear actual expected tol =
+    let d = if actual > expected then actual - expected else expected - actual
+    d <= tol
+
+let private gfxRgbNear px er eg eb tol =
+    let r = (px >>> 16) &&& 0xFF
+    let g = (px >>> 8) &&& 0xFF
+    let b = px &&& 0xFF
+    gfxChannelNear r er tol && gfxChannelNear g eg tol && gfxChannelNear b eb tol
+
+let private gfxLogPixel label x y px =
+    putS "[VIRGL3D] px "
+    putS label; putS " ("; putd x; putc 44; putd y; putS ")="
+    putx32 (px &&& 0xFFFFFF); nl ()
+
+let private gfxRunVirgl3dProbe () =
+    bufCapStrict ()
+    let w = 320
+    let h = 240
+    let colorBytes = w * h * 4
+    let vertBytes = 6 * 32
+    let idxBytes = 12
+    let cbBytes = 16
+    let seam = renderTableCreate 2
+    let seamOk = vgpuCheckRenderSeam ()
+    gfxProbeReport "render seam" seamOk
+    let uploadBuf = bufAllocTry 4096
+    let rbBuf = bufAllocTry colorBytes
+    if uploadBuf = 0 || rbBuf = 0 then
+        putS "[VIRGL3D] buffer alloc FAIL\n"
+        gfxProbeReport "virgl3d" false
+        if uploadBuf <> 0 then bufRelease uploadBuf
+        if rbBuf <> 0 then bufRelease rbBuf
+    else
+        // Upload buffer layout: U16 indices [0,1,2,3,4,5] at offset 0 (12 bytes),
+        // constant buffer floats (1.0, 0.5, 1.0, 1.0) at offset 16 (16 bytes).
+        let upPtr = bufAddrPtr uploadBuf
+        kZero upPtr 64<bytes>
+        kWr16 upPtr 0<bytes> 0
+        kWr16 upPtr 2<bytes> 1
+        kWr16 upPtr 4<bytes> 2
+        kWr16 upPtr 6<bytes> 3
+        kWr16 upPtr 8<bytes> 4
+        kWr16 upPtr 10<bytes> 5
+        kWr32 upPtr 16<bytes> 0x3F800000
+        kWr32 upPtr 20<bytes> 0x3F000000
+        kWr32 upPtr 24<bytes> 0x3F800000
+        kWr32 upPtr 28<bytes> 0x3F800000
+        let resources =
+            [| { ClientResId = 1; Target = RENDER_TARGET_TEX2D; Format = RENDER_FMT_BGRA8_UNORM
+                 Bind = RENDER_BIND_RENDER_TARGET ||| RENDER_BIND_SCANOUT
+                 Width = w; Height = h; ByteSize = colorBytes; UploadOffset = 0; UploadBytes = 0 }
+               { ClientResId = 2; Target = RENDER_TARGET_TEX2D; Format = RENDER_FMT_DEPTH32F
+                 Bind = RENDER_BIND_DEPTH_STENCIL
+                 Width = w; Height = h; ByteSize = colorBytes; UploadOffset = 0; UploadBytes = 0 }
+               { ClientResId = 3; Target = RENDER_TARGET_BUFFER; Format = RENDER_FMT_R8_UNORM
+                 Bind = RENDER_BIND_VERTEX_BUFFER
+                 Width = vertBytes; Height = 1; ByteSize = vertBytes; UploadOffset = 0; UploadBytes = 0 }
+               { ClientResId = 4; Target = RENDER_TARGET_BUFFER; Format = RENDER_FMT_R8_UNORM
+                 Bind = RENDER_BIND_INDEX_BUFFER
+                 Width = idxBytes; Height = 1; ByteSize = idxBytes; UploadOffset = 0; UploadBytes = idxBytes }
+               { ClientResId = 5; Target = RENDER_TARGET_BUFFER; Format = RENDER_FMT_R8_UNORM
+                 Bind = RENDER_BIND_CONSTANT_BUFFER
+                 Width = cbBytes; Height = 1; ByteSize = cbBytes; UploadOffset = 16; UploadBytes = cbBytes } |]
+        // Negative security checks: bad opcode and unmapped foreign resource ID must fail closed.
+        let badOpcode = [| 0x000000FF |]
+        let badRes = [| (VIRGL_CCMD_CREATE_OBJECT ||| (VIRGL_OBJ_SURFACE <<< 8) ||| (5 <<< 16)); 1; 99; 1; 0; 0 |]
+        let rejOp = vgpuSubmitUser3dFor seam 0 resources badOpcode uploadBuf rbBuf 0 = RENDER_ERR_BAD_OPCODE
+        let rejRes = vgpuSubmitUser3dFor seam 0 resources badRes uploadBuf rbBuf 0 = RENDER_ERR_BAD_HANDLE
+        let rejClean = seam.LiveResources = 0 && seam.PendingOps = 0
+        let rejOk = rejOp && rejRes && rejClean
+        putS (if rejOk then "[VIRGL3D] user3d rejection checks PASS\n" else "[VIRGL3D] user3d rejection checks FAIL\n")
+        // Positive submission: real TGSI VS+FS, Z32F depth test, indexed draw, constbuf tint.
+        kZero (bufAddrPtr rbBuf) (colorBytes * 1<bytes>)
+        let stream = gfxProbeVirgl3dScene w h
+        putS "[VIRGL3D] submitting words="; putd stream.Length; nl ()
+        let rc = vgpuSubmitUser3dFor seam 0 resources stream uploadBuf rbBuf 0
+        putS "[VIRGL3D] submit rc="; putd rc; nl ()
+        let rbPtr = bufAddrPtr rbBuf
+        let px x y = kRd32 rbPtr ((y * w + x) * 4<bytes>)
+        let pClear = px 10 10
+        let pCenter = px 160 120
+        let pNearTop = px 100 70
+        let pFarL = px 80 190
+        let pFarR = px 240 190
+        gfxLogPixel "clear" 10 10 pClear
+        gfxLogPixel "center" 160 120 pCenter
+        gfxLogPixel "nearTop" 100 70 pNearTop
+        gfxLogPixel "farL" 80 190 pFarL
+        gfxLogPixel "farR" 240 190 pFarR
+        let pixOk =
+            rc = RENDER_OK &&
+            seam.LiveResources = 0 && seam.PendingOps = 0 &&
+            gfxRgbNear pClear 20 31 56 4 &&
+            gfxRgbNear pCenter 255 128 0 4 &&
+            gfxRgbNear pNearTop 255 128 0 4 &&
+            gfxRgbNear pFarL 0 128 255 4 &&
+            gfxRgbNear pFarR 0 128 255 4
+        putS (if pixOk then "[VIRGL3D] user3d Z32F indexed constbuf readback PASS\n" else "[VIRGL3D] user3d Z32F indexed constbuf readback FAIL\n")
+        // Present the 320x240 rendered scene 2x scaled (640x480) centered on scanout for visual QMP inspection.
+        let fb = gpuFbK ()
+        let stride = gpuFbStride
+        if not (kIsNull fb) && gpuFbWidth >= 640 && gpuFbHeight >= 480 then
+            let ox = (gpuFbWidth - 640) / 2
+            let oy = (gpuFbHeight - 480) / 2
+            for y = 0 to gpuFbHeight - 1 do
+                let row = kAdd fb (y * stride * 1<bytes>)
+                for x = 0 to gpuFbWidth - 1 do
+                    kWr32 row (x * 4<bytes>) 0x0A0E17
+            for y = 0 to h - 1 do
+                let r0 = kAdd fb (((oy + y * 2) * stride) * 1<bytes>)
+                let r1 = kAdd fb (((oy + y * 2 + 1) * stride) * 1<bytes>)
+                for x = 0 to w - 1 do
+                    let c = px x y
+                    let dx = (ox + x * 2) * 4<bytes>
+                    kWr32 r0 dx c
+                    kWr32 r0 (dx + 4<bytes>) c
+                    kWr32 r1 dx c
+                    kWr32 r1 (dx + 4<bytes>) c
+            vgpuDoFlush 0 0 gpuFbWidth gpuFbHeight |> ignore
+        bufRelease uploadBuf
+        bufRelease rbBuf
+        gfxProbeReport "virgl3d" (seamOk && rejOk && pixOk)
+
+let private gfxRenderProofStart outer render mode renderEnv themeName =
     let struct (client, server) = gpuWirePort true false false "Depth triangles" 0 0 true
     let struct (wrong, wrongServer) = gpuWirePort false false false "" 0 0 true
     let servers = [| server; wrongServer |]
@@ -628,7 +935,7 @@ let private gfxRenderProofStart outer render mode renderEnv =
                     let child = gpuMoveServerPort server owner
                     let reject = gpuMoveServerPort wrongServer owner
                     if gpuPortAvailable parent && gpuServerPortMoved server child && gpuServerPortMoved wrongServer reject then
-                        Some (parent, [| child; reject |])
+                        Some (parent, [| child; reject |], themeName)
                     else None) gfxRenderNested
         else 0L<procidentity>
     if nested = 0L<procidentity> then
@@ -705,10 +1012,25 @@ let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) (wm2TitleBuf: F
     let wm2Opt = loadUiFontFace wm2TitleBuf
     let menuOpt = loadUiFontFace menuBuf
     match regOpt with
-    | None -> None
+    | None ->
+        putS "[GPU-P] UI fonts fallback=embedded Noto Sans PCF\n"
+        None
     | Some regFace ->
         let boldFace = boldOpt |> Option.defaultValue regFace
-        putS "[GPU-P] UI fonts loaded (Fonts/1) lucida="; putd (if wm2Opt.IsSome then 1 else 0); nl ()
+        let report role (face: Rbt.Renderer.Text.FontData option) fallback =
+            putS " "; putS role; putS "="
+            match face with
+            | Some f ->
+                match f.Face with
+                | Rbt.Renderer.Text.ScalableFace _ -> putS "TrueType"
+                | Rbt.Renderer.Text.BitmapFace _ -> putS "PCF"
+            | None -> putS fallback
+        putS "[GPU-P] UI fonts loaded (Fonts/1)"
+        report "regular" regOpt "embedded"
+        report "bold" boldOpt "regular"
+        report "title" wm2Opt "default"
+        report "menu" menuOpt "default"
+        nl ()
         Some { DesktopHost.Regular = regFace; DesktopHost.Bold = boldFace; DesktopHost.Wm2Title = wm2Opt; DesktopHost.Menu = menuOpt }
 
 let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render, proof, renderEnv, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName) =
@@ -718,6 +1040,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
     gpuYieldOff <- 1
     gpuDetectAndBind root audio
     if gpuReady = 1 then
+        gpuReportScanout root.Gop
         gpuScanAddr <- gpuFbK ()
         gpuScanStride <- gpuFbStride
         gpuScanW <- gpuFbWidth
@@ -733,9 +1056,14 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
             let renderer = gtBoot firmware 0
             fwClosePort firmware
             if not applications then gfxAfterBind demoA demoB
+            gpuPresentStart renderer
             gpuYieldOff <- 0
             gpuSliceT0 <- int64 (cycles ())
-            if proof <> RenderProbeOff then gfxRenderProofStart outer render proof renderEnv
+            if proof = RenderProbeVirgl3d then
+                gfxRunVirgl3dProbe ()
+                syncUntil Never deadlineNever |> ignore
+            elif proof <> RenderProbeOff then
+                gfxRenderProofStart outer render proof renderEnv themeName
             gpuProc capture ports inputs consoleOutput renderer audio applications uiFonts themeName
     else
         gpuYieldOff <- 0
@@ -749,28 +1077,6 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
         gpuClosePort render
         if proof <> RenderProbeOff then gfxProbeReport "no display" false
 
-// Enumerate once at composition, before APs and the display process start.
-let private gpuDisplayRoot () =
-    let gi = bootGopInfo ()
-    let gop =
-        if kIsNull gi then None
-        else Some { Base = paddrOf (kRd64 gi 0<bytes>); Width = kRd32 gi 16<bytes>
-                    Height = kRd32 gi 20<bytes>; Pitch = kRd32 gi 24<bytes> * 4<bytes> }
-    let mutable shared = []
-    let mutable displays = []
-    let mutable aperture = false
-    for i in 0 .. pciCount () - 1 do
-        let vendor = pciVendorOf i
-        let device = pciDeviceOf i
-        if vendor = 0x1AF4 && device = 0x1110 then shared <- pciEntBdf i :: shared
-        if (pciClassOf i >>> 16) = 3 then
-            let bdf = pciEntBdf i
-            if vendor = 0x8086 && not aperture && IntelScanout.generation device <> 0 then
-                intelAperInit bdf
-                aperture <- true
-            if vendor = 0x1002 then amdAperInit bdf device
-            displays <- { Bdf = bdf; Vendor = vendor; Device = device; Revision = pciRevOf i } :: displays
-    { Gop = gop; Shared = List.rev shared; Displays = List.rev displays }
 
 type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort }
 
@@ -790,7 +1096,7 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         else gpuWirePort true false false (if applications then "Application 2" else "") 448 72 guest1
     let struct (linux, linuxIn) = gpuWirePort true false false "Linux VM" 560 448 mixed
     let struct (console, consoleIn) = gpuWirePort false true false "" 0 0 (presentation <> GpuSurfaceProof)
-    let struct (outer, outerIn) = gpuWirePort true false false "Nested compositor" 100 100 (proof <> RenderProbeOff)
+    let struct (outer, outerIn) = gpuWirePort true false false "Nested compositor" 100 100 (proof = RenderProbeSoftware || proof = RenderProbeVirgl)
     let struct (render, ports) =
         if proof = RenderProbeVirgl then
             let struct (render, renderIn) = gpuWireRenderPort ()
@@ -870,5 +1176,4 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
 // show them (best effort: the GPU proc may have been mid-command).
 let gpuPanicFlush () =
     if gpuReady = 1 && gpuBackend = 1 then
-        let _ = vgpuDoFlush 0 0 gpuFbWidth gpuFbHeight
-        ()
+        vgpuPanicPresent ()

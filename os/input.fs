@@ -102,10 +102,12 @@ let inputMoveRecv rx owner =
     if moved = inputNoRecv then kernelPanic "input receiver wiring"
     moved
 
-let private inputHeader kind dev code =
+let internal inputHeader kind dev code =
     (kind <<< 24) ||| ((dev &&& 0xFF) <<< 16) ||| (code &&& 0xFFFF)
 
-let private inputTrySendAt tx header value (stamp: int64<tsc>) =
+// A controller that owns outstanding hardware reports must distinguish
+// a full channel (0, retry later) from a retired receiver (negative).
+let internal inputTrySendAt tx header value (stamp: int64<tsc>) =
     endpointTrySend4 tx header value (sx32 (int64 stamp)) (sx32 (int64 stamp >>> 32))
 
 let inputSendAt tx header value stamp =
@@ -137,18 +139,12 @@ let inputPublish (ports: InputOutputs) kind dev code value =
            inputTrySendAt ports.Desktop header value stamp = 0 then 1 else 0
     monitor + desktop
 
-// A pending burst can yield to the two consumers this driver is wired to.
-// Disconnected destinations report a negative room count and never delay it.
+// The diagnostic monitor is a dedicated consumer. Wait for a full burst
+// there, never for the desktop, which has its own frame admission policy.
 let inputBackoff (ports: InputOutputs) =
-    let tight tx =
-        if tx = inputNoSend then false
-        else
-            let room = endpointSendRoom tx
-            room >= 0 && room < 128
-    let mutable tries = 0
-    while tries < 32 && (tight ports.Monitor || tight ports.Desktop) do
-        yield_ ()
-        tries <- tries + 1
+    let room = endpointSendRoom ports.Monitor
+    if room >= 0 && room < 128 then
+        syncUntil (EndpointWritable (ports.Monitor, 128)) deadlineNever |> ignore
 
 let inputStamp lo hi =
     ((u32ToI64 hi <<< 32) ||| u32ToI64 lo) * 1L<tsc>

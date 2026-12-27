@@ -140,8 +140,7 @@ let private runPair source media expected target =
     payload true "copy"
     send tx (rounds + 1)
     let d = limit ()
-    while procSerialAlive serial <> 0 && not (deadlinePassed d) do yield_ ()
-    check (procSerialAlive serial = 0 && endpointRevoke replyCtl) "ipc bench peer retirement"
+    check (waitRetired child d && endpointRevoke replyCtl) "ipc bench peer retirement"
 
 let private run () =
     let source = pageAllocK ()

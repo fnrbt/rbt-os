@@ -88,10 +88,26 @@ let ptrRead16 (a: int64) : int = int (BitConverter.ToUInt16(ram, translate a 2))
 let ptrRead32 (a: int64) : int =
     if device a then (if a = lapic + 0x20L then cpu <<< 24 else 0)
     else BitConverter.ToInt32(ram, translate a 4)
-let ptrRead64 (a: int64) : int64 = BitConverter.ToInt64(ram, translate a 8)
+// A word move can span two noncontiguous frames. Resolve both halves
+// through the virtual addresses, not as a span in physical memory.
+let ptrRead64 (a: int64) : int64 =
+    if a &&& 0xFFFL <= 0xFF8L then BitConverter.ToInt64(ram, translate a 8)
+    else
+        let mutable word = 0L
+        for i in 0..7 do word <- word ||| (int64 (ptrRead8 (a + int64 i)) <<< (8 * i))
+        word
 let ptrWrite8 (a: int64) (v: int) : unit = ram.[translate a 1] <- byte v
 let ptrWrite16 (a: int64) (v: int) : unit = BitConverter.TryWriteBytes(Span<byte>(ram, translate a 2, 2), uint16 v) |> ignore
-let ptrWrite64 (a: int64) (v: int64) : unit = BitConverter.TryWriteBytes(Span<byte>(ram, translate a 8, 8), v) |> ignore
+let private writeSplit (a: int64) (v: int64) n =
+    // Resolve the entire store before changing the first page on a fault.
+    let first = int (4096L - (a &&& 0xFFFL))
+    let low = translate a first
+    let high = translate (a + int64 first) (n - first)
+    for i in 0..first-1 do ram.[low + i] <- byte (v >>> (8 * i))
+    for i in first..n-1 do ram.[high + i - first] <- byte (v >>> (8 * i))
+let ptrWrite64 (a: int64) (v: int64) : unit =
+    if a &&& 0xFFFL > 0xFF8L then writeSplit a v 8
+    else BitConverter.TryWriteBytes(Span<byte>(ram, translate a 8, 8), v) |> ignore
 let mutable shootdownCounter = 0L
 let ptrWrite32 (a: int64) (v: int) : unit =
     if a = lapic + 0x310L then icrTarget <- (v >>> 24) &&& 255
@@ -100,9 +116,17 @@ let ptrWrite32 (a: int64) (v: int) : unit =
         tlb.[icrTarget].Clear()
         shootdowns <- shootdowns + 1
         ptrWrite64 shootdownCounter (ptrRead64 shootdownCounter + 1L)
+    elif a &&& 0xFFFL > 0xFFCL then writeSplit a (int64 v) 4
     elif not (device a) then BitConverter.TryWriteBytes(Span<byte>(ram, translate a 4, 4), v) |> ignore
 let memCopyWords (dst: int64) (src: int64) (n: int) : unit =
     for i in 0 .. n - 1 do ptrWrite64 (dst + int64 i * 8L) (ptrRead64 (src + int64 i * 8L))
+let copyPackedBytes (src: byte[]) (offset: int64) (dst: int64) (count: int) =
+    for i in 0 .. count - 1 do ptrWrite8 (dst + int64 i) (int src.[int offset + i])
+let copyPackedPixels (src: uint32[]) (offset: int64) (dst: int64) (count: int) =
+    for i in 0 .. count / 4 - 1 do ptrWrite32 (dst + 4L * int64 i) (int src.[int (offset / 4L) + i])
+let memFill32 (dst: int64) (value: int) (count: int) =
+    for i in 0 .. count - 1 do ptrWrite32 (dst + 4L * int64 i) value
+let cpuOr64 (dst: int64) (mask: int64) = ptrWrite64 dst (ptrRead64 dst ||| mask)
 let cpuXchg64 (a: int64) (v: int64) : int64 =
     let old = ptrRead64 a
     if old <> 0L && v = 1L then failwithf "spin on a held lock at 0x%x" a
@@ -121,11 +145,16 @@ let cpuCli () : unit = interrupts <- false
 let cpuSti () : unit = interrupts <- true
 let mutable private ticks = 0L
 let cpuRdtsc () : int64 = ticks <- ticks + 100L; ticks
-let portIn8 (port: int) : int = 0x20 // transmitter empty
+let mutable uartBusy = false
+let portIn8 (port: int) : int =
+    if port = 0x3FD then (if uartBusy then 0 else 0x60)
+    else 0x20
 let portOut8 (port: int) (v: int) : unit = if port = 0x3F8 then console.Append(char v) |> ignore
 let cpuHlt () : unit = raise (Halt(console.ToString()))
 let strUtf8Length (s: string) : int64 = int64 s.Length
 let strCharUnchecked (s: string) (i: int) : int = int s.[i]
+let strFromUtf8 (src: int64) (len: int64) =
+    Text.Encoding.UTF8.GetString(Array.init (int len) (fun i -> byte (ptrRead8 (src + int64 i))))
 
 let ctxSelfAddr () : int64 = context
 let ctxRead64 (off: int) : int64 = ptrRead64 (context + int64 off)

@@ -29,6 +29,7 @@ module OsImg.UefiStub
 
 open System
 open System.IO
+open System.Text
 open Fsc.Asm.Encoding
 open Fsc.Asm.X64Codec
 
@@ -97,19 +98,155 @@ let generate (o: Options) : Stub =
     w (X64.movRegReg Reg.R13 Reg.RDX) // SystemTable
     w (X64.movRegReg Reg.R12 Reg.RCX) // ImageHandle
 
-    // --- Boot-info page: AllocatePages(AnyPages, LoaderData, 1, &addr) -> R15 ---
-    w (X64.subImm32 Reg.RSP 40)
-    w (X64.xorRegReg Reg.RAX Reg.RAX)
-    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
-    w (X64.xorRegReg Reg.RCX Reg.RCX)
-    w (X64.movImm32 Reg.RDX 2u)
-    w (X64.movImm32 Reg.R8 1u)
-    w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
-    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
-    w (callMemDisp32 Reg.RAX 0x28)
-    w (X64.movRegReg Reg.RCX Reg.RAX)
-    w (movRegMemDisp32 Reg.R15 Reg.RSP 32)
-    w (X64.addImm32 Reg.RSP 40)
+    // Inline UTF-16LE NUL-terminated string jumped over, address loaded into `dst`.
+    let loadUtf16 (dst: Reg) (text: string) =
+        let chars = Encoding.Unicode.GetBytes(text + "\000")
+        let jOver = pos ()
+        w (X64.jmpRel32 0)
+        let strAt = pos ()
+        w chars
+        patchHere jOver X64.jmpRel32
+        let leaAt = pos ()
+        let ins = leaRipRel32 dst 0
+        let disp = int32 (strAt - (leaAt + ins.Length))
+        w (leaRipRel32 dst disp)
+
+    // Print via SystemTable->ConOut->OutputString (best effort; no-op if null).
+    // Safe only before GetMemoryMap (or after ExitBootServices fails permanently).
+    let conOutPrint (text: string) =
+        w (movRegMemDisp8 Reg.RCX Reg.R13 0x40y) // ConOut
+        w (X64.testRegReg Reg.RCX Reg.RCX)
+        let jNoCon = pos ()
+        w (X64.jeRel32 0)
+        w (movRegMemDisp8 Reg.RAX Reg.RCX 0x08y) // OutputString
+        w (X64.testRegReg Reg.RAX Reg.RAX)
+        let jNoOut = pos ()
+        w (X64.jeRel32 0)
+        loadUtf16 Reg.RDX text
+        w (X64.subImm32 Reg.RSP 40) // 8 mod 16 -> 0 mod 16 at call
+        w (X64.callReg Reg.RAX)
+        w (X64.addImm32 Reg.RSP 40)
+        patchHere jNoCon X64.jeRel32
+        patchHere jNoOut X64.jeRel32
+
+    // Clear UEFI text console via ConOut->ClearScreen (offset 0x30).
+    let conOutClear () =
+        w (movRegMemDisp8 Reg.RCX Reg.R13 0x40y) // ConOut
+        w (X64.testRegReg Reg.RCX Reg.RCX)
+        let jNoCon = pos ()
+        w (X64.jeRel32 0)
+        w (movRegMemDisp8 Reg.RAX Reg.RCX 0x30y) // ClearScreen
+        w (X64.testRegReg Reg.RAX Reg.RAX)
+        let jNoClr = pos ()
+        w (X64.jeRel32 0)
+        w (X64.subImm32 Reg.RSP 40)
+        w (X64.callReg Reg.RAX)
+        w (X64.addImm32 Reg.RSP 40)
+        patchHere jNoCon X64.jeRel32
+        patchHere jNoClr X64.jeRel32
+
+    // Stall via BootServices->Stall(microseconds) (offset 0xF8).
+    let bsStall (microseconds: uint32) =
+        w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y) // BootServices
+        w (X64.testRegReg Reg.RAX Reg.RAX)
+        let jNoBs = pos ()
+        w (X64.jeRel32 0)
+        w (movRegMemDisp32 Reg.RAX Reg.RAX 0xF8) // Stall
+        w (X64.testRegReg Reg.RAX Reg.RAX)
+        let jNoSt = pos ()
+        w (X64.jeRel32 0)
+        w (X64.movImm32 Reg.RCX microseconds)
+        w (X64.subImm32 Reg.RSP 40)
+        w (X64.callReg Reg.RAX)
+        w (X64.addImm32 Reg.RSP 40)
+        patchHere jNoBs X64.jeRel32
+        patchHere jNoSt X64.jeRel32
+
+    // Paint a 160x16 solid 32-bit block at (x = slot*160, y = 0..15) in the GOP fb.
+    // Preserves RBX, R12, R13, R15; clobbers RAX, RCX, RDX, RSI, RDI, R8.
+    let drawGopBar (slot: int) (rgb: uint32) =
+        w (X64.testRegReg Reg.R15 Reg.R15)
+        let jNoBi = pos ()
+        w (X64.jeRel32 0)
+        w (movReg32MemDisp8 Reg.RAX Reg.R15 0x20y)
+        w (X64.cmpImm32 Reg.RAX 0x474F5021)
+        let jNoMagic = pos ()
+        w (X64.jneRel32 0)
+        w (movRegMem Reg.RSI Reg.R15) // fb base
+        w (X64.testRegReg Reg.RSI Reg.RSI)
+        let jNoFb = pos ()
+        w (X64.jeRel32 0)
+        w (movReg32MemDisp8 Reg.RAX Reg.R15 0x10y) // width
+        w (X64.cmpImm32 Reg.RAX ((slot + 1) * 160))
+        let jTooNarrow = pos ()
+        w [| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |] // jb rel32
+        w (movReg32MemDisp8 Reg.RAX Reg.R15 0x14y) // height
+        w (X64.cmpImm32 Reg.RAX 16)
+        let jTooShort = pos ()
+        w [| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |] // jb rel32
+        w (movReg32MemDisp8 Reg.R8 Reg.R15 0x18y) // pixels per scanline
+        w (X64.cmpImm32 Reg.R8 ((slot + 1) * 160))
+        let jBadStride = pos ()
+        w [| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |] // jb rel32
+        w (X64.shlImm Reg.R8 2) // stride bytes
+        if slot > 0 then
+            w (X64.addImm32 Reg.RSI (slot * 160 * 4))
+        w (X64.movImm32 Reg.RDX 16u) // 16 rows
+        w (X64.movImm32 Reg.RAX rgb)
+        let rowLoop = pos ()
+        w (X64.movRegReg Reg.RDI Reg.RSI)
+        w (X64.movImm32 Reg.RCX 160u)
+        w [| 0xF3uy; 0xABuy |] // rep stosd
+        w (X64.addRegReg Reg.RSI Reg.R8)
+        w (X64.subImm32 Reg.RDX 1)
+        w (X64.jneRel32 (int32 (rowLoop - (pos () + 6))))
+        patchHere jNoBi X64.jeRel32
+        patchHere jNoMagic X64.jneRel32
+        patchHere jNoFb X64.jeRel32
+        let jbRel32 d = Array.append [| 0x0Fuy; 0x82uy |] (BitConverter.GetBytes(d: int32))
+        patchHere jTooNarrow jbRel32
+        patchHere jTooShort jbRel32
+        patchHere jBadStride jbRel32
+
+    // Allocate `pages` of EfiLoaderData (2), preferring below 4 GiB
+    // (AllocateMaxAddress=1, addr=0xFFFFF000), falling back to AnyPages=0.
+    // Returns EFI_STATUS in RCX and allocated physical address in RDX.
+    let allocPagesBelow4G (pages: uint32) =
+        w (X64.subImm32 Reg.RSP 40)
+        // First try AllocateMaxAddress below 4 GiB
+        w (X64.movImm64 Reg.RAX 0xFFFFF000UL)
+        w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
+        w (X64.movImm32 Reg.RCX 1u) // AllocateMaxAddress
+        w (X64.movImm32 Reg.RDX 2u) // EfiLoaderData
+        w (X64.movImm32 Reg.R8 pages)
+        w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
+        w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
+        w (callMemDisp32 Reg.RAX 0x28)
+        w (X64.testRegReg Reg.RAX Reg.RAX)
+        let jAllocOk = pos ()
+        w (X64.jeRel32 0)
+        // Fallback: AllocateAnyPages
+        w (X64.xorRegReg Reg.RAX Reg.RAX)
+        w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
+        w (X64.xorRegReg Reg.RCX Reg.RCX) // AllocateAnyPages
+        w (X64.movImm32 Reg.RDX 2u) // EfiLoaderData
+        w (X64.movImm32 Reg.R8 pages)
+        w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
+        w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
+        w (callMemDisp32 Reg.RAX 0x28)
+        patchHere jAllocOk X64.jeRel32
+        w (X64.movRegReg Reg.RCX Reg.RAX)
+        w (movRegMemDisp32 Reg.RDX Reg.RSP 32)
+        w (X64.addImm32 Reg.RSP 40)
+
+    // Clear console, print visible UEFI banner, and pause 2s so it cannot silently flash past.
+    conOutClear ()
+    conOutPrint "[rbt-os] UEFI v3\r\n"
+    bsStall 2000000u
+
+    // --- Boot-info page: 1 page LoaderData (prefer < 4 GiB) -> R15 ---
+    allocPagesBelow4G 1u
+    w (X64.movRegReg Reg.R15 Reg.RDX)
     w (X64.testRegReg Reg.RCX Reg.RCX)
     let jOk = pos ()
     w (X64.jeRel32 0)
@@ -187,21 +324,14 @@ let generate (o: Options) : Stub =
     patchHere jNoGop X64.jneRel32
     w (X64.addImm32 Reg.RSP 56)
 
-    // --- Boot window: AllocatePages(AnyPages, LoaderData, n, &addr) -> +0x90/+0x98 ---
+    // Stage 1: Blue bar (UEFI GOP OK)
+    drawGopBar 0 0x000066FFu
+    conOutPrint "[rbt-os] GOP OK\r\n"
+
+    // --- Boot window: LoaderData (prefer < 4 GiB) -> +0x90/+0x98 ---
     if o.BootWindowBytes > 0L then
         if o.BootWindowBytes % 4096L <> 0L then failwith "boot window size must be a multiple of 4 KiB"
-        w (X64.subImm32 Reg.RSP 40)
-        w (X64.xorRegReg Reg.RAX Reg.RAX)
-        w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
-        w (X64.xorRegReg Reg.RCX Reg.RCX)
-        w (X64.movImm32 Reg.RDX 2u)
-        w (X64.movImm32 Reg.R8 (uint32 (o.BootWindowBytes / 4096L)))
-        w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
-        w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
-        w (callMemDisp32 Reg.RAX 0x28)
-        w (X64.movRegReg Reg.RCX Reg.RAX)          // EFI_STATUS
-        w (movRegMemDisp32 Reg.RDX Reg.RSP 32)     // base
-        w (X64.addImm32 Reg.RSP 40)
+        allocPagesBelow4G (uint32 (o.BootWindowBytes / 4096L))
         w (X64.testRegReg Reg.R15 Reg.R15)
         let jNoInfoW = pos ()
         w (X64.jeRel32 0)
@@ -214,24 +344,18 @@ let generate (o: Options) : Stub =
         patchHere jNoInfoW X64.jeRel32
         patchHere jFailW X64.jneRel32
 
-    // --- Memory map buffer: AllocatePages(AnyPages, LoaderData, 32, &addr) -> RBX ---
-    let mmapPages = 32
-    w (X64.subImm32 Reg.RSP 40)
-    w (X64.xorRegReg Reg.RAX Reg.RAX)
-    w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
-    w (X64.xorRegReg Reg.RCX Reg.RCX)
-    w (X64.movImm32 Reg.RDX 2u)
-    w (X64.movImm32 Reg.R8 (uint32 mmapPages))
-    w (leaRegMemDisp8 Reg.R9 Reg.RSP 32y)
-    w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
-    w (callMemDisp32 Reg.RAX 0x28)
-    w (movRegMemDisp32 Reg.RBX Reg.RSP 32)
-    w (X64.addImm32 Reg.RSP 40)
+    // --- Memory map buffer: 64 pages (256 KiB, prefer < 4 GiB) -> RBX ---
+    let mmapPages = 64
+    allocPagesBelow4G (uint32 mmapPages)
+    w (X64.movRegReg Reg.RBX Reg.RDX)
 
-    // GetMemoryMap(&size, map, &key, &descSize, &descVersion).
-    // Frame: shadow[0..31] arg5[32] size[40] key[48] descSize[56] descVer[64];
-    // 88 bytes keeps RSP = 0 mod 16 at the call.
+    // GetMemoryMap + ExitBootServices retry loop (up to 16 attempts; NO printing inside!).
+    // Frame: shadow[0..31] arg5[32] size[40] key[48] descSize[56] descVer[64] retries[72];
+    // 88 bytes keeps RSP = 0 mod 16 at the calls.
     w (X64.subImm32 Reg.RSP 88)
+    w (X64.movImm32 Reg.RAX 16u)
+    w (movMemDisp8Reg Reg.RSP 72y Reg.RAX)
+    let ebsLoop = pos ()
     w (X64.movImm64 Reg.RAX (uint64 (mmapPages * 4096)))
     w (movMemDisp32Reg Reg.RSP 40 Reg.RAX)
     w (X64.xorRegReg Reg.RAX Reg.RAX)
@@ -246,6 +370,14 @@ let generate (o: Options) : Stub =
     w (movMemDisp32Reg Reg.RSP 32 Reg.RAX)
     w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
     w (callMemDisp32 Reg.RAX 0x38)
+    w (X64.testRegReg Reg.RAX Reg.RAX)
+    let jGmmFail = pos ()
+    w (X64.jneRel32 0)
+    // Check descSize != 0 before dividing
+    w (movRegMemDisp8 Reg.RCX Reg.RSP 56y)
+    w (X64.testRegReg Reg.RCX Reg.RCX)
+    let jDescZero = pos ()
+    w (X64.jeRel32 0)
     // Memory map into the boot-info page (if any).
     w (X64.testRegReg Reg.R15 Reg.R15)
     let jNoInfo = pos ()
@@ -259,12 +391,35 @@ let generate (o: Options) : Stub =
     w (movRegMemDisp8 Reg.RAX Reg.RSP 56y)
     w (movMemDisp32Reg Reg.R15 (int32 Off.MmapDescSize) Reg.RAX)
     patchHere jNoInfo X64.jeRel32
-    // ExitBootServices(ImageHandle, MapKey). No boot services after this.
+    // ExitBootServices(ImageHandle, MapKey).
     w (X64.movRegReg Reg.RCX Reg.R12)
     w (movRegMemDisp8 Reg.RDX Reg.RSP 48y)
     w (movRegMemDisp8 Reg.RAX Reg.R13 0x60y)
     w (callMemDisp32 Reg.RAX 0xE8)
+    w (X64.testRegReg Reg.RAX Reg.RAX)
+    let jEbsOk = pos ()
+    w (X64.jeRel32 0)
+    patchHere jGmmFail X64.jneRel32
+    patchHere jDescZero X64.jeRel32
+    w (movRegMemDisp8 Reg.RAX Reg.RSP 72y)
+    w (X64.subImm32 Reg.RAX 1)
+    w (movMemDisp8Reg Reg.RSP 72y Reg.RAX)
+    w (X64.jneRel32 (int32 (ebsLoop - (pos () + 6))))
+    // All 16 attempts failed: paint red bar, print error, pause 8s, return EFI_ABORTED cleanly.
     w (X64.addImm32 Reg.RSP 88)
+    drawGopBar 1 0x00FF0000u
+    conOutPrint "[rbt-os] EBS FAIL\r\n"
+    bsStall 8000000u
+    for r in [ Reg.R15; Reg.R13; Reg.R12; Reg.RBX; Reg.RSI; Reg.RDI ] do
+        w (X64.pop r)
+    w (X64.movImm64 Reg.RAX 0x8000000000000015UL) // EFI_ABORTED
+    w (X64.ret ())
+
+    patchHere jEbsOk X64.jeRel32
+    w (X64.addImm32 Reg.RSP 88)
+
+    // Stage 2: Cyan bar (ExitBootServices OK)
+    drawGopBar 1 0x0000CCCCu
 
     // --- rt_kernel_start(bootInfo, entry) with RBP = 0 ---
     w (X64.movRegReg Reg.RDI Reg.R15)

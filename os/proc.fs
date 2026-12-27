@@ -182,19 +182,31 @@ let private procDispatchRange cpu residents start stop skip =
 // Opt in before AP startup so every scheduler inherits the same entry.
 let mutable private idleHalt = codeOf 0L
 let procEnableHaltIdle () =
-    idleHalt <- stubInstall "sched-idle" [| 0xFBuy; 0xF4uy; 0xFAuy; 0xC3uy |] []
+    if idleHalt = codeOf 0L then
+        rtEnableIdleWake ()
+        idleHalt <- stubInstall "sched-idle" [| 0xFBuy; 0xF4uy; 0xFAuy; 0xC3uy |] []
 
-let private procIdleWait (first: int) =
-    // Ring signals and remote spawns publish in memory, not via IPIs. Even
-    // without local timers, recheck them within one short LAPIC interval.
-    let delay = if first = 0 then 250L<us> else min 250L<us> (remainingUs (procDeadline first))
-    if delay < 10L<us> then cpuRelax ()
-    elif irqSaveDisable () then
-        procTimerArm (usToCycles delay)
-        // STI; HLT is indivisible with respect to maskable interrupts, so
-        // a one-shot that expires before HLT cannot strand this CPU.
-        callCode0 idleHalt |> ignore
-        procTimerStop ()
+// Every producer publishes the work before exchanging the doorbell to 1.
+// If it won the race with this exchange we must scan again; otherwise the
+// first notifier sees 2 and sends an IPI. CLI keeps that interrupt pending
+// through the timer setup and STI;HLT. Disarm with a full barrier before
+// looking for work, including after a spurious interrupt or aborted sleep.
+let private procIdleWait (doorbell: KPtr) (first: int) =
+    if irqSaveDisable () then
+        if kXchg64 doorbell 0<bytes> 2L = 0L then
+            if first = 0 then
+                // Dispatch stopped the previous one-shot. No periodic tick.
+                callCode0 idleHalt |> ignore
+            else
+                let delay = remainingUs (procDeadline first)
+                if delay > 0L<us> then
+                    // Saturate before converting even a near-half-range
+                    // deadline. procTimerArm chunks at the hardware limit.
+                    let limit = 9223372036854775807L / lyrTimeRate ()
+                    procTimerArm (usToCycles (min delay (limit * 1L<us>)))
+                    callCode0 idleHalt |> ignore
+                    procTimerStop ()
+        kXchg64 doorbell 0<bytes> 0L |> ignore
         irqRestore true
     else cpuRelax ()
 
@@ -206,8 +218,8 @@ let procScheduleWith (cpu: int) (atBoundary: unit -> unit) =
     rtHeapFaultCpu ()
     let head = procTimerHead cpu
     let residents = rtResidents cpu
+    let doorbell = rtIdleDoorbell cpu
     let mutable cursor = 1
-    let mutable polls = 0
     while true do
         atBoundary ()
         let first = kRd32 head 0<bytes>
@@ -216,13 +228,9 @@ let procScheduleWith (cpu: int) (atBoundary: unit -> unit) =
         let next = procDispatchRange cpu residents cursor maxProcs skip
         let ran = if next <> 0 then next else procDispatchRange cpu residents 1 cursor skip
         if ran <> 0 then cursor <- if ran + 1 = maxProcs then 1 else ran + 1
-        if ran <> 0 || urgent then polls <- 0
-        elif idleHalt = codeOf 0L then cpuRelax ()
-        elif polls < 32 then
-            // Keep a burst of short cross-CPU handoffs off the LAPIC path.
-            polls <- polls + 1
-            cpuRelax ()
-        else procIdleWait first
+        if ran = 0 && not urgent then
+            if idleHalt = codeOf 0L then cpuRelax ()
+            else procIdleWait doorbell first
 
 let procSchedule (cpu: int) = procScheduleWith cpu (fun () -> ())
 
@@ -248,10 +256,23 @@ let private syncCheckpoint () =
 
 let rec procArm (evt: Event) (pid: int) (state: KPtr) =
     match evt with
-    | Recv rb -> ringSetWaiterWord rb pid
-    | Send(rb, _) -> ringSetWriter rb pid
-    | EndpointRecv rx -> endpointArmRecv rx (pid <> 0)
-    | EndpointSend(tx, _) -> endpointArmSend tx (pid <> 0)
+    | Recv rb | RingReadable rb -> ringSetWaiterWord rb pid
+    | Send(rb, _) | RingWritable rb -> ringSetWriter rb pid
+    | MultiRingWritable rb -> ringWatchWriters rb (pid <> 0)
+    | LogChanged pos -> logWatch (rtWaitCell (selfPid ())) pos (pid <> 0)
+    | WatchChanged (row, _) -> rtWatchArm row (pid <> 0)
+    | MessagesChanged _ -> rtWatchArm (rtWatchSet rtMaxPids) (pid <> 0)
+    | BuffersChanged _ -> rtWatchArm (rtWatchSet (rtMaxPids + 1)) (pid <> 0)
+    | Retired id ->
+        let target = int (procIdentityPid id)
+        if target > 0 && target < rtMaxPids then rtWatchArm (rtWatchSet target) (pid <> 0)
+    | EndpointReceiverInstalled tx | ReceiverClosed tx -> endpointArmSend tx (pid <> 0)
+    | Readable inner -> procArm inner pid state
+    | Signaled _ -> ()
+    | EndpointRecv rx | EndpointReadable rx -> endpointArmRecv rx (pid <> 0)
+    | EndpointSend(tx, _) | EndpointWritable(tx, _) -> endpointArmSend tx (pid <> 0)
+    | PendingSources -> ()
+    | ConsoleOutput -> logArmReader state
     | Choose(a, b) -> procArm a pid state; procArm b pid state
     | Wrap(inner, _) -> procArm inner pid state
     | WaitIrq w -> irqSetWaiter w state
@@ -282,9 +303,106 @@ let syncUntil (evt: Event) (deadline: Deadline) : int =
             result <- trySync evt
             waiting <- result = NOT_READY && not (deadlinePassed deadline)
             if waiting then syncCheckpoint ()
-    // Even a ready event or an already expired poll must be cooperative.
-    syncCheckpoint ()
+        // A blocking receive already gave up its turn. Don't charge the
+        // wake itself as the first immediate success of the next budget.
+        procCheckpoint () |> ignore
+    else
+        // A ready event or an already expired poll must be cooperative.
+        syncCheckpoint ()
     result
+
+let logChangeEvent pos = LogChanged pos
+let waitRetired id deadline = syncUntil (Retired id) deadline = 1
+
+let waitBoxRefs image expected deadline =
+    let mutable epoch = bufGeneration ()
+    while boxRefs image <> expected && syncUntil (BuffersChanged epoch) deadline = 1 && not (deadlinePassed deadline) do
+        epoch <- bufGeneration ()
+    boxRefs image = expected
+// The owner publishes its waiter ID before calling this; the predicate
+// must be level-triggered, nonblocking and must not consume the signal.
+let waitUntil ready deadline = syncUntil (Signaled ready) deadline = 1
+
+// A long-lived actor owns one set. Producers post bits before waking the
+// wait cell; xchg claims a batch without losing concurrent notifications.
+// Re-probe a successful lane on its next turn (one bit may mean many records).
+// IRQ and composite sources keep their usual arm/disarm protocol.
+type SourceSet = private {
+    Events: Event[]
+    Cell: KPtr
+    mutable Cursor: int
+    mutable OtherFirst: bool
+    mutable IndexedFirst: Event
+    mutable FallbackFirst: Event
+}
+
+let rec private watchSource evt index =
+    match evt with
+    | Wrap(inner, _) -> watchSource inner index
+    | EndpointRecv rx | EndpointReadable rx when int64 rx <> 0L ->
+        if index < 0 then endpointArmRecv rx false else endpointWatch rx index
+        true
+    | Recv rb | RingReadable rb when rb <> 0 ->
+        if index < 0 then ringSetWaiterWord rb 0
+        else
+            let pid = selfPid ()
+            ringSetWaiterWord rb (int pid ||| ((index + 1) <<< 16))
+            cpuMfence ()
+            if evtReady evt then kAtomicOr64 (rtWaitCell pid) sourceBits (1L <<< index)
+        true
+    | _ -> false
+
+let private takeSource (set: SourceSet) =
+    let cell = set.Cell
+    let batch = kAdd cell 40<bytes>
+    let mutable bits = kXchg64 cell sourceBits 0L
+    let mutable result = NOT_READY
+    while bits <> 0L && result = NOT_READY do
+        kWr64 batch 0<bytes> bits
+        let next = bitmapNextSet batch set.Cursor 64
+        let i = if next < 64 then next else bitmapNextSet batch 0 set.Cursor
+        bits <- bits &&& ~~~(1L <<< i)
+        if i < set.Events.Length then
+            result <- trySync set.Events.[i]
+            if result <> NOT_READY then
+                set.Cursor <- (i + 1) &&& 63
+                if result <> ENDPOINT_CLOSED then bits <- bits ||| (1L <<< i)
+    if bits <> 0L then kAtomicOr64 cell sourceBits bits
+    result
+
+// Rebuild only when membership changes, not on each message. A stale bit
+// is only a hint, never authority to read a replaced endpoint.
+let sourcesRefresh (set: SourceSet) =
+    let mutable rest = Never
+    for i = set.Events.Length - 1 downto 0 do
+        let ev = set.Events.[i]
+        if i >= 64 || not (watchSource ev i) then
+            match ev with
+            | Never | Wrap(Never, _) -> ()
+            | _ -> rest <- Choose(ev, rest)
+    let indexed = Wrap(PendingSources, fun _ -> takeSource set)
+    set.IndexedFirst <- Choose(indexed, rest)
+    set.FallbackFirst <- Choose(rest, indexed)
+
+let sourcesCreate events =
+    let set = { Events = events; Cell = rtWaitCell (selfPid ()); Cursor = 0; OtherFirst = false
+                IndexedFirst = Never; FallbackFirst = Never }
+    kWr64 set.Cell sourceBits 0L
+    sourcesRefresh set
+    set
+
+let sourcesClose (set: SourceSet) =
+    for i = 0 to min 64 set.Events.Length - 1 do
+        watchSource set.Events.[i] -1 |> ignore
+
+let sourcesWait (set: SourceSet) extra deadline =
+    let next = if set.OtherFirst then set.FallbackFirst else set.IndexedFirst
+    set.OtherFirst <- not set.OtherFirst
+    match extra with
+    | Never -> syncUntil next deadline
+    | _ ->
+        let both = if set.OtherFirst then Choose(next, extra) else Choose(extra, next)
+        syncUntil both deadline
 
 let sync (evt: Event) (ticks: int) =
     let d =

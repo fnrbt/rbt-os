@@ -31,6 +31,8 @@ open FakeStorage
 [<Measure>] type us
 [<Measure>] type bytes
 [<Measure>] type procidentity
+[<Measure>] type irqwait
+type IrqWait = int<irqwait>
 
 let u32Mask : int = -1
 
@@ -225,6 +227,37 @@ let ioStopMaster (bdf: int) : unit =
         d.Ctrl.PciWrite16(PciCfg.COMMAND, cur &&& ~~~PciCfg.CMD_BUS_MASTER)
     | None -> ()
 
+// The modeled controller completes commands synchronously. Reflect its
+// actual PCI interrupt state and advance virtual time only for a timeout.
+let private pciDevice b = (simPciDevices |> Seq.find (fun d -> d.Bdf = b)).Ctrl
+let pciRd16 b (off: int<regoff>) = int ((pciDevice b).PciRead16(int off))
+let pciWr16 b (off: int<regoff>) (v: int) = (pciDevice b).PciWrite16(int off, uint16 v)
+let pciIntxDisable b = pciWr16 b 4<regoff> (pciRd16 b 4<regoff> ||| 0x400)
+let pciCapFind b id =
+    if pciRd8 b 0x90<regoff> = id then 0x90<regoff> else 0<regoff>
+let rtLapicId () = 0
+let private vectors = Dictionary<IrqWait, SdhciController>()
+let mutable private nextVector = 32<irqwait>
+let irqWaitAlloc () =
+    nextVector <- nextVector + 1<irqwait>
+    nextVector
+let irqWaitVector (w: IrqWait) = int w
+let irqWaitFree (w: IrqWait) stopped = stopped && vectors.Remove w
+let msiProgram b vector cpu =
+    let ctrl = pciDevice b
+    ctrl.PciWrite32(0x94, 0xFEE00000u ||| (uint32 cpu <<< 12))
+    pciWr16 b 0x9C<regoff> vector
+    pciWr16 b 0x92<regoff> 1
+    vectors.[vector * 1<irqwait>] <- ctrl
+    ctrl.IsMsiEnabled
+let pciIntxRoute _ b = b
+let ioapicBindIntx b w =
+    vectors.[w] <- pciDevice b
+    true
+let ioapicRearmIntx b w =
+    if vectors.[w] <> pciDevice b then failwith "invalid INTx subscriber"
+let ioapicUnbindIntx b w = ioapicRearmIntx b w
+
 // Simulated fw_cfg (for sdhci write authorization tests).
 let fwcfgFiles = Dictionary<string, byte[]>()
 let mutable private activeFwcfg = [||]
@@ -325,8 +358,22 @@ let ringTryWriteWake (id: int) (v: int) : bool =
         true
     | false, _ -> false
 
-type RecvOp = Recv of int
-let sync (Recv ringId) (_timeout: int) : int =
+type RecvOp =
+    | Recv of int
+    | Never
+    | WaitIrq of IrqWait
+    | Choose of RecvOp * RecvOp
+    | Wrap of RecvOp * (int -> int)
+
+let syncUntil op limit =
+    match op with
+    | WaitIrq w when vectors.[w].IsIrqAsserted -> 1
+    | Never | WaitIrq _ ->
+        simClockUs <- max simClockUs limit
+        -1
+    | _ -> failwith "unexpected timed event"
+
+let private receive ringId =
     match rings.TryGetValue ringId with
     | false, _ -> 0
     | true, r ->
@@ -340,6 +387,13 @@ let sync (Recv ringId) (_timeout: int) : int =
             if not got then
                 r.Wake.WaitOne() |> ignore
         msg
+
+let sync op (_timeout: int) =
+    match op with
+    | Recv ringId -> receive ringId
+    | Choose(Wrap(WaitIrq w, f), Recv ringId) ->
+        if vectors.[w].IsIrqAsserted then f 1 else receive ringId
+    | _ -> failwith "unexpected idle event"
 
 let msgPayloadK (m: int) : int64 = msgs.[m].PayloadPtr
 let bdevReqLba64 (m: int) : int64 = msgs.[m].Lba

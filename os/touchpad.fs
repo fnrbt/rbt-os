@@ -8,14 +8,52 @@ module Touchpad
 // gestures to the compositor; diagnostic boots log raw MT frames as [INPUT].
 // ============================================================================
 
-// Silence is normal for a touchpad. Report stable diagnostic counters after
-// a quiet interval, then sleep on the IRQ until the next interaction.
-let private tpdRun (d: TouchpadDevice) (drain: unit -> bool) (status: unit -> unit) =
+// A level source retriggers after rearm if more reports are queued. Edge
+// sources need explicit draining, but never an unbounded burst.
+let private tpdRun (d: TouchpadDevice) (outputs: InputOutputs) (readReport: unit -> int) (status: unit -> unit) =
+    let level = d.Config.IrqLevel = 1 && (d.Route &&& (1 <<< 15)) <> 0
     let mutable quiet = deadlineInMs 3000L<ms>
+    let mutable retry = 0L<ms>
+    let mutable backlog = false
     while true do
-        let until = if d.Irq = 0<irqwait> then deadlineInMs 10L<ms> else quiet
-        if tpdWaitUntil d until > 0 && drain () then quiet <- deadlineInMs 3000L<ms>
-        elif deadlinePassed quiet then
+        // The one-shot quiet deadline prints counters, never reads the bus.
+        let mutable ready = backlog
+        if backlog then
+            backlog <- false
+            yield_ ()
+        else
+            ready <- tpdWaitUntil d quiet <> 0
+            if ready && not level then tpdIrqDone d
+        let slice = deadlineInMs 3L<ms>
+        let mutable count = 0
+        let mutable more = ready
+        while more do
+            // Only the raw diagnostic monitor needs space for an entire MT
+            // frame. Desktop delivery already reserves room for button ups.
+            if outputs.Monitor <> inputNoSend then inputBackoff outputs
+            let result = readReport ()
+            count <- count + 1
+            if result = 1 then quiet <- deadlineInMs 3000L<ms>
+            if result < 0 then
+                d.InputErrors <- d.InputErrors + 1
+                // Pace a level line stuck asserted on a failing bus before
+                // unmasking it, without delaying normal interrupt delivery.
+                retry <- if retry = 0L<ms> then 8L<ms> else min 128L<ms> (retry * 2L)
+                syncUntil Never (deadlineInMs retry) |> ignore
+            else
+                retry <- 0L<ms>
+                if count = 1 && level && result = 0 then
+                    // An asserted line with no report must not spin on rearm.
+                    syncUntil Never (deadlineInMs 1L<ms>) |> ignore
+            more <- result = 1 && not level
+            // A failed transaction may have left an edge source asserted.
+            if result < 0 && not level && retry < 128L<ms> then backlog <- true
+            if more && (count >= 4 || deadlinePassed slice) then
+                d.BurstLimits <- d.BurstLimits + 1
+                backlog <- true
+                more <- false
+        if ready && level then tpdIrqDone d
+        if deadlinePassed quiet then
             status ()
             quiet <- deadlineNever
 
@@ -24,13 +62,17 @@ let private tpdProc outputs =
     | Some d when d.Config.DiscoveryKind = 3 ->
         match elanInit d outputs with
         | Some s ->
-            tpdRun d (fun () -> elanDrain s) (fun () -> elanStatus s)
-        | None -> putS "[ELAN] init failed; driver not started\n"
+            tpdRun d outputs (fun () -> elanReadReport s) (fun () -> elanStatus s)
+        | None ->
+            tpdClose d
+            putS "[ELAN] init failed; driver not started\n"
     | Some d ->
         match tpdInitHid d outputs with
         | Some s ->
-            tpdRun d (fun () -> tpdDrain s) (fun () -> tpdStatus s)
-        | None -> putS "[TPD] touchpad driver not started\n"
+            tpdRun d outputs (fun () -> tpdReadInput s) (fun () -> tpdStatus s)
+        | None ->
+            tpdClose d
+            putS "[TPD] touchpad driver not started\n"
     | None -> putS "[TPD] touchpad driver not started\n"
 
 let private tpdMonitor () =

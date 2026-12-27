@@ -111,3 +111,50 @@ module Ops =
         fw.On(Grp.LONG, 0x0e, fun c ->
             expect c 8
             if radio.AbortScan() then Mvm.status 0u else Mvm.status 2u)
+
+        // LMAC scan offload (7265D-29): SCAN_OFFLOAD_REQUEST_CMD (0x51) / ABORT (0x52)
+        // Layout verified against Linux 7.0: header(56) + direct_scan[20](680) +
+        // prio/iter/delay/chan_opt(28) + channels[40]*12(480) + probe_req_v1(528) = 1772.
+        if fw.Trans.Opts.Iwl7000 then
+            fw.On(Grp.LONG, 0x51, fun c ->
+                let capacity = fw.Ucode.NumScanChannels
+                let chBase = 764
+                let pp = chBase + 12 * capacity
+                let size = pp + 528
+                expect c size
+                if c.Data.Length < size then ok
+                else
+                let d = c.Data
+                let count = int d.[4]
+                let activeDwell = int d.[5]
+                let passiveDwell = int d.[6]
+                let prio = Le.u32 d 736
+                if count > capacity then fw.Error $"LMAC scan channel count {count} exceeds {capacity}"
+                let chans =
+                    [ for i in 0 .. count - 1 do
+                        let o = chBase + 12 * i
+                        let flags = Le.u32 d o
+                        let num = int (Le.u16 d (o + 4))
+                        let band = if num <= 14 then Band.B2G4 else Band.B5G
+                        yield Channel.make band num, flags ]
+                let seg o = int (Le.u16 d o), int (Le.u16 d (o + 2))
+                let hdr = seg pp
+                let bands = [| seg (pp + 4); seg (pp + 8); (0, 0) |]
+                let common = seg (pp + 12)
+                let buf = d.[pp + 16 .. pp + 527]
+                let ssids =
+                    [ for i in 0 .. 19 do
+                        let o = 56 + 34 * i
+                        if d.[o] = 0uy && d.[o + 1] > 0uy then yield d.[o + 2 .. o + 1 + int d.[o + 1]] ]
+                let job =
+                    { Uid = prio; Channels = chans; Ssids = ssids; Template = (buf, hdr, bands, common)
+                      ActiveDwellMs = (if activeDwell = 0 then 20 else activeDwell)
+                      PassiveDwellMs = (if passiveDwell = 0 then 110 else passiveDwell)
+                      ForcePassive = false
+                      MacId = 0 }
+                if fw.Trans.Opts.Verbose then
+                    fw.Log 0 ($"LMAC scan {count} channels, {ssids.Length} SSIDs, dwell {job.ActiveDwellMs}/{job.PassiveDwellMs} ms")
+                fw.Trans.Clock.Schedule(fw.Trans.Clock.NowNs() + 200_000L, fun () -> radio.StartScan job) |> ignore
+                ok)
+            fw.On(Grp.LONG, 0x52, fun _ ->
+                if radio.AbortScan() then Mvm.status 0u else Mvm.status 2u)

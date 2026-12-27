@@ -805,13 +805,19 @@ match HvVsock.nextTxPacket brMux with
 
 let brReplyJson = "{\"ok\":true,\"verb\":\"flatpak-search\",\"exit_code\":0,\"output\":\"org.gnome.Calculator\\tCalculator\\tMath app\\t46.1\\n\"}"
 let brReplyFrame = (HvVsock.rct1EncodeText HvVsock.RCT1_RESP_OK brReplyJson).Value
-let brGuestRw = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_COKERNEL HvVsock.OP_RW brReplyFrame
+// The guest may report progress while an unrelated request is in flight.
+let brProgress = (HvVsock.rct1EncodeText 0x0202us "{\"percent\":42,\"done\":0,\"exit_code\":0}").Value
+let brGuestRw = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_COKERNEL HvVsock.OP_RW (Array.append brProgress brReplyFrame)
 checkEq "bridge guest reply OP_RW accepted" (HvVsock.handleGuestFrame brMux brGuestRw 0 brGuestRw.Length) brSid
 let brRx = Array.zeroCreate<byte> 4096
 let brGot = HvVsock.hostRecv brMux brSid brRx 0 brRx.Length
 let hostBridgeDec = HvVsock.createRct1Decoder 327680
 match HvVsock.rct1Feed hostBridgeDec brRx 0 brGot with
-| Result.Ok [| fr |] ->
+| Result.Ok [| progress; fr |] ->
+    checkEq "bridge demultiplexed progress before reply" progress.MsgType HvVsock.RCT1_INSTALL_PROGRESS
+    match parseCoKernelInstallProgress (Encoding.ASCII.GetString(progress.Payload)) with
+    | Ok row -> checkEq "bridge install status" row "42\t0\t0\t"
+    | Err e -> check (sprintf "bridge progress failed: %s" e) false
     checkEq "bridge host decoded RCT1_RESP_OK" fr.MsgType HvVsock.RCT1_RESP_OK
     match extractCoKernelJsonOutput (Encoding.ASCII.GetString(fr.Payload)) with
     | Ok rawOut ->
@@ -832,17 +838,17 @@ match HvVsock.rct1Feed hostBridgeDec brRx 0 brErrGot with
     check "bridge err payload has exit_code" ((Encoding.ASCII.GetString(fr.Payload)).Contains("\"exit_code\":1"))
 | other -> check (sprintf "bridge host err decode failed: %A" other) false
 
-// parseCoKernelInstallPollJson tests
-match parseCoKernelInstallPollJson "{\"ok\":true,\"verb\":\"flatpak-install-poll\",\"app_id\":\"org.gimp.GIMP\",\"percent\":42,\"done\":0,\"exit_code\":0,\"detail\":\"42% 43.1 MB/102.6 MB 18.4 MB/s\"}" with
+// Install progress frames
+match parseCoKernelInstallProgress "{\"ok\":true,\"verb\":\"flatpak-install-progress\",\"app_id\":\"org.gimp.GIMP\",\"percent\":42,\"done\":0,\"exit_code\":0,\"detail\":\"42% 43.1 MB/102.6 MB 18.4 MB/s\"}" with
 | Ok row -> checkEq "poll 42%" row "42\t0\t0\t42% 43.1 MB/102.6 MB 18.4 MB/s"
 | Err e -> check (sprintf "poll 42%% failed: %s" e) false
-match parseCoKernelInstallPollJson "{\"ok\":true,\"percent\":100,\"done\":1,\"exit_code\":0,\"detail\":\"Installed\"}" with
+match parseCoKernelInstallProgress "{\"ok\":true,\"percent\":100,\"done\":1,\"exit_code\":0,\"detail\":\"Installed\"}" with
 | Ok row -> checkEq "poll 100% done" row "100\t1\t0\tInstalled"
 | Err e -> check (sprintf "poll 100%% failed: %s" e) false
-match parseCoKernelInstallPollJson "{\"ok\":true,\"percent\":12,\"done\":1,\"exit_code\":1,\"detail\":\"Network error\"}" with
+match parseCoKernelInstallProgress "{\"ok\":true,\"percent\":12,\"done\":1,\"exit_code\":1,\"detail\":\"Network error\"}" with
 | Ok row -> checkEq "poll failed rc=1" row "12\t1\t1\tNetwork error"
 | Err e -> check (sprintf "poll err failed: %s" e) false
-expectErr "poll rejects missing percent" (parseCoKernelInstallPollJson "{\"ok\":true,\"done\":0,\"exit_code\":0}")
+expectErr "progress rejects missing percent" (parseCoKernelInstallProgress "{\"ok\":true,\"done\":0,\"exit_code\":0}")
 
 printfn "test_linux_compartments: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

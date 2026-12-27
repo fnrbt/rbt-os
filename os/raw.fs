@@ -28,6 +28,10 @@ let wr32 (a: int64) (v: int) = ptrWrite32 (word a) v
 let wr64 (a: int64) (v: int64) = ptrWrite64 (word a) (word v)
 let xchg64 (a: int64) (v: int64) : int64 = int64 (cpuXchg64 (word a) (word v))
 let copyWords (dst: int64) (src: int64) (nWords: int) = memCopyWords (word dst) (word src) nWords
+let copyBytesFrom (src: byte[]) offset dst count = copyPackedBytes src offset (word dst) count
+let copyPixelsFrom (src: uint32[]) offset dst count = copyPackedPixels src offset (word dst) count
+let fill32 (dst: int64) (value: int) (count: int) = memFill32 (word dst) value count
+let atomicOr64 (dst: int64) (mask: int64) = cpuOr64 (word dst) mask
 
 // ---- address spaces ----
 // Identity today (no IOMMU, kernel identity map). The host build (RB6) puts kva,

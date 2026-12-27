@@ -712,8 +712,7 @@ let capRpcService (cap: BlockCap) : CapRpc.Value =
 let ofPartitionName (name: string) (waitMs: int64) : (BlockCap * (unit -> unit)) option =
     if waitMs > 0L then
         let scanLim = deadlineInMs (waitMs * 1L<ms>)
-        while partScanDone = 0 && not (deadlinePassed scanLim) do
-            syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+        partWaitScan scanLim |> ignore
     let pi = partFindName name
     if pi < 0 then None
     else

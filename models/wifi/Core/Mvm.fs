@@ -38,23 +38,52 @@ module Mvm =
             else ok)
         // Split INIT reads the extended NVM section cache in 2 KiB chunks.
         if opts.FhBoot then
-            let sw = LeWriter().U32(0xe39u).U16(0).U32(2u).ToArray()
+            let hw =
+                let b = Array.zeroCreate<byte> 512
+                if opts.Iwl7000 then
+                    // 7000-family HW_ADDR at word 0x15 (byte 0x2a), byte-swapped per 16-bit word
+                    for i = 0 to 2 do
+                        b.[0x2a + 2 * i] <- mac.[2 * i + 1]
+                        b.[0x2a + 2 * i + 1] <- mac.[2 * i]
+                b
+            let sw =
+                if opts.Iwl7000 then
+                    // Regular 7000 NVM, not SDP or extended NVM. The 39 channel
+                    // words start at word 0x20 of SW (iwl-nvm-parse.c).
+                    let b = Array.zeroCreate<byte> 144
+                    Le.put16 b 0 0x0c11         // NVM_VERSION (>= 0xc11 required by Linux)
+                    Le.put16 b 2 0              // legacy RADIO_CFG has no antenna mask
+                    Le.put16 b 4 0x000f         // SKU: 2.4 + 5.2 + 11n + 11ac
+                    Le.put16 b 6 2              // N_HW_ADDRS
+                    let profile = Regd.nvmDefault ()
+                    let mutable offset = 0x40
+                    for i = 0 to Regd.ch2g.Length + Regd.ch5g.Length - 1 do
+                        let _, ch = Regd.channels.[i]
+                        if ch <= 64 || (ch >= 100 && ch <= 165) then
+                            Le.put16 b offset (int profile.[i])
+                            offset <- offset + 2
+                    b
+                else LeWriter().U32(0xe39u).U16(0).U32(2u).ToArray()
             let regulatory = Array.zeroCreate<byte> (2 * 0x508)
             let profile = Regd.nvmDefault ()
             for i = 0 to Regd.ch2g.Length + Regd.ch5g.Length - 1 do
                 Le.put16 regulatory (2 * i) (int profile.[i])
             let addr = LeWriter().U16(0).Bytes(mac).ToArray()
             let phy = LeWriter().U32(0x33000000u).U32(15u).ToArray()
+            let calib = Array.zeroCreate<byte> 512
             fw.On(Grp.LEGACY, 0x88, fun c ->
                 expectLen c 8
                 if Le.u16 c.Data 0 <> 0 then fw.Error "only NVM cache reads are supported"
                 let section = Le.u16 c.Data 2
                 let offset = Le.u16 c.Data 4
                 let length = Le.u16 c.Data 6
+                if opts.Verbose then fw.Log 0 ($"NVM read sec={section} off=0x{offset:x} len={length}")
                 let b =
                     match section with
+                    | 0 when opts.Iwl7000 -> hw
                     | 1 -> sw
-                    | 3 -> regulatory
+                    | 3 when not opts.Iwl7000 -> regulatory
+                    | 4 when opts.Iwl7000 -> calib
                     | 11 -> addr
                     | 12 -> phy
                     | _ -> Array.empty
@@ -80,7 +109,7 @@ module Mvm =
                 else fw.Log 0 $"RT paging verified: CSS + {n} blocks"
                 ok)
             fw.On(Grp.LONG, 0x6c, fun c ->
-                if not paged || replay >= calibration.Length || calibration.[replay] <> c.Data then
+                if (not opts.Iwl7000 && not paged) || replay >= calibration.Length || calibration.[replay] <> c.Data then
                     fw.Error "PHY_DB: unexpected calibration section"
                 else replay <- replay + 1
                 ok)
@@ -109,7 +138,7 @@ module Mvm =
                 initComplete ()
                 ok
             elif opts.FhBoot then
-                if not paged || replay <> calibration.Length then fw.Error "RT missing paging or PHY DB"
+                if (not opts.Iwl7000 && not paged) || replay <> calibration.Length then fw.Error "RT missing paging or PHY DB"
                 else
                     calibrated <- true
                     fw.Log 0 "RT PHY DB verified"
@@ -231,6 +260,7 @@ module Mvm =
                 if not fw.Trans.Opts.FhBoot || g <> Grp.LONG then n
                 elif cmd = 0x0c then 36 + fw.Ucode.NumScanChannels
                 elif cmd = 0xd2 then 44
+                elif cmd = 0xf6 && fw.Trans.Opts.Iwl7000 then 80
                 else n
             fw.On(g, cmd, fun c -> expect c len; ok)
         if fw.Trans.Opts.FhBoot then

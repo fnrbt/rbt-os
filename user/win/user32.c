@@ -182,6 +182,7 @@ again:
     if (session.dirty) { msg->message = WM_PAINT; return TRUE; }
     int64_t response;
     for (;;) {
+        uint32_t timeout = UINT32_MAX;
 #ifdef APP_DESKTOP
         if (session.timer) {
             uint64_t now = AppMillis();
@@ -193,9 +194,11 @@ again:
                 msg->lParam = (LPARAM)session.callback;
                 return TRUE;
             }
+            uint64_t remaining = session.due - now;
+            timeout = remaining > INT32_MAX ? INT32_MAX : (uint32_t)remaining;
         }
 #endif
-        response = request(WinPoll, session.window, 0, 0, 0, 0, 0);
+        response = request(WinPoll, session.window, timeout, 0, 0, 0, 0);
         if (!response) continue;
         if (response == -1) return -1;
         msg->message = (UINT)response;

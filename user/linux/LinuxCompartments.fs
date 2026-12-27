@@ -1132,7 +1132,7 @@ let isCoKernelActionAllowed (action: string) : bool =
     || action = "store_search"
     || action = "store_install"
     || action = "store_install_start"
-    || action = "store_install_poll"
+    || action = "store_install_progress"
     || action = "store_uninstall"
     || action = "store_update"
     || action = "sync_nix_closures"
@@ -2146,7 +2146,7 @@ let dispatchArgs (store: Store) (op: string) (args: string[]) : LrResult<string>
                 | Ok app -> Ok ("started\t" + app.AppId)
                 | Err e -> Err e
 
-        | "store_install_poll" ->
+        | "store_install_progress" ->
             Ok "100\t1\t0\tInstalled"
 
         | "store_uninstall" ->
@@ -2943,7 +2943,7 @@ let extractCoKernelJsonInt (json: string) (keyName: string) : LrResult<int> =
 let extractCoKernelJsonOutput (json: string) : LrResult<string> =
     extractCoKernelJsonString json "output"
 
-let parseCoKernelInstallPollJson (json: string) : LrResult<string> =
+let parseCoKernelInstallProgress (json: string) : LrResult<string> =
     match extractCoKernelJsonInt json "percent" with
     | Err e -> Err e
     | Ok rawPct ->
@@ -3029,6 +3029,8 @@ let private runTextArg (store: Store) (allowMutate: bool) (op: string) (arg: Cap
 type CoKernelHook =
     { EnsureConnected: unit -> bool
       Transact: string -> int64 -> LrResult<string>
+      ArmInstall: unit -> bool
+      TakeInstall: unit -> string option
       CloseWindow: unit -> bool }
 
 let private jsonEscapeStr (s: string) : string =
@@ -3120,15 +3122,15 @@ let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : 
                 | Ok _ -> Ok ("installed\t" + runArg + "\t" + runArg)
         | "store_install_start" ->
             if runArg.Length = 0 || not (isValidAppId runArg) then Err "invalid appId"
+            elif not (hook.ArmInstall ()) then Err "co-kernel progress unavailable"
             else
                 let req = "{\"verb\":\"flatpak-install-start\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
                 match hook.Transact req 15000L with
                 | Err e -> Err e
-                | Ok _ -> Ok ("started\t" + runArg)
-        | "store_install_poll" ->
-            match hook.Transact "{\"verb\":\"flatpak-install-poll\"}" 5000L with
-            | Err e -> Err e
-            | Ok rawJson -> parseCoKernelInstallPollJson rawJson
+                | Ok json ->
+                    match extractCoKernelJsonInt json "progress_type" with
+                    | Ok 0x0202 -> Ok ("started\t" + runArg)
+                    | _ -> Err "co-kernel agent lacks progress events"
         | "store_uninstall" ->
             if runArg.Length = 0 then Err "expected appId"
             else
@@ -3166,7 +3168,14 @@ let private runTextArgHook (store: Store) (allowMutate: bool) (hookOpt: CoKernel
         match arg with
         | CapRpc.Text payload ->
             match hookOpt with
-            | Some hook when op = "store_search" || op = "store_install" || op = "store_install_start" || op = "store_install_poll" || op = "store_uninstall" || op = "store_update" || op = "flatpak_run" || op = "launch_flatpak" ->
+            | Some hook when op = "store_install_progress" ->
+                match hook.TakeInstall () with
+                | None -> CapRpc.Error CapRpc.closed
+                | Some json ->
+                    match parseCoKernelInstallProgress json with
+                    | Ok row -> CapRpc.Text row
+                    | Err e -> rpcErr e
+            | Some hook when op = "store_search" || op = "store_install" || op = "store_install_start" || op = "store_uninstall" || op = "store_update" || op = "flatpak_run" || op = "launch_flatpak" ->
                 match runCoKernelOp hook op payload with
                 | Ok raw -> CapRpc.Text (clampRpcText raw)
                 | Err e -> rpcErr e
@@ -3218,7 +3227,7 @@ let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKer
         CapRpc.methodOf 23 "store_update" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_update")
         CapRpc.methodOf 24 "flatpak_run" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "flatpak_run")
         CapRpc.methodOf 25 "store_install_start" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_install_start")
-        CapRpc.methodOf 26 "store_install_poll" CapRpc.emptyKind CapRpc.textKind (fun _ -> runTextArgHook store allowMutate hookOpt "store_install_poll" (CapRpc.Text ""))
+        CapRpc.methodOf 26 "store_install_progress" CapRpc.emptyKind CapRpc.textKind (fun _ -> runTextArgHook store allowMutate hookOpt "store_install_progress" (CapRpc.Text ""))
         CapRpc.methodOf 27 "co_kernel_health" CapRpc.emptyKind CapRpc.textKind (fun _ ->
             match hookOpt with
             | Some hook ->
@@ -3259,6 +3268,7 @@ type RpcServer =
       Store: Store
       AllowMutate: bool
       Service: CapRpc.Value
+      mutable Installer: RecvEndpoint
       Lanes: ResizeArray<RpcLane> }
 
 let emptyRpcClient : RpcClient =
@@ -3294,6 +3304,7 @@ let createRpcServerWithCoKernel (provider: ProcIdentity) (store: Store) (allowMu
       Store = store
       AllowMutate = allowMutate
       Service = createServiceWithCoKernel store allowMutate hookOpt
+      Installer = 0L<recvendpoint>
       Lanes = ResizeArray<RpcLane>() }
 
 let createRpcServer (provider: ProcIdentity) (store: Store) (allowMutate: bool) : RpcServer =
@@ -3386,7 +3397,18 @@ let private serveRpcLaneOnce (srv: RpcServer) (lane: RpcLane) : bool =
                     if shouldClose then CapRpc.Empty
                     elif target <> 0 || op <> id then CapRpc.Error CapRpc.unknown
                     elif CapRpc.kind arg = 6 then arg
-                    else CapRpc.invoke srv.Service id arg
+                    elif id = 25 && int64 srv.Installer <> 0L then CapRpc.Error CapRpc.exhausted
+                    elif id = 26 && srv.Installer <> lane.Channel.Receive then CapRpc.Error CapRpc.denied
+                    else
+                        let result = CapRpc.invoke srv.Service id arg
+                        match id, result with
+                        | 25, CapRpc.Text _ -> srv.Installer <- lane.Channel.Receive
+                        | 26, CapRpc.Text row ->
+                            let cols = splitOnChar row '\t'
+                            if cols.Length < 2 || cols.[1] <> "0" then srv.Installer <- 0L<recvendpoint>
+                        | 26, _ -> srv.Installer <- 0L<recvendpoint>
+                        | _ -> ()
+                        result
                 if heldBuf <> noFrozenBuf then bufFrozenRelease heldBuf
                 if shouldClose then
                     closeRpcLane lane
@@ -3394,10 +3416,12 @@ let private serveRpcLaneOnce (srv: RpcServer) (lane: RpcLane) : bool =
                     closeRpcLane lane
                 true
 
-let pollRpcOnce (srv: RpcServer) : bool =
-    let mutable handled = false
+let addRpcRequests (srv: RpcServer) (events: ResizeArray<Event>) =
     for i = 0 to srv.Lanes.Count - 1 do
-        if serveRpcLaneOnce srv srv.Lanes.[i] then
-            handled <- true
-    handled
+        let lane = srv.Lanes.[i]
+        if not lane.Closed then
+            events.Add(Wrap(EndpointReadable lane.Channel.Receive, fun _ ->
+                serveRpcLaneOnce srv lane |> ignore
+                if lane.Closed && srv.Installer = lane.Channel.Receive then srv.Installer <- 0L<recvendpoint>
+                if lane.Closed then 1 else 0))
 #endif

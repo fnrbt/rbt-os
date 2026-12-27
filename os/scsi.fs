@@ -25,8 +25,12 @@ let virtioScsiFind () =
             vscsiPci <- b
             vscsiFound <- 1
 
-// One DMA page holds the request, response and READ CAPACITY payload.
+// Keep all DMA private: even a device that ignores reset must never retain
+// access to a completed block request. Most blocks fit after the response.
 let mutable vscsiBuffers = 0<dmabuf>
+let mutable private vscsiLargeBlock = 0<dmabuf>
+let mutable private vscsiIrq = 0<irqwait>
+let mutable private vscsiRoute = -1
 let vscsiReqBytes = 51<bytes>
 let vscsiRespBytes = 108<bytes>
 let vscsiRespOff = 256L<bytes>
@@ -37,7 +41,8 @@ let virtioScsiInit () =
         let buffers = dmaPagesTry 1<pages>
         if dmaBufValid buffers then
             let io = ioPortOf vscsiBar0
-            pciEnable vscsiPci false true true
+            pciIntxDisable vscsiPci
+            pciEnable vscsiPci true true true
             ioWr8 io vscsiDeviceStatus 0       // reset
             ioWr8 io vscsiDeviceStatus 1       // ACKNOWLEDGE
             ioWr8 io vscsiDeviceStatus 3       // DRIVER
@@ -50,13 +55,63 @@ let virtioScsiInit () =
                 kWr8 req 0<bytes> 1
                 kWr8 req 2<bytes> 0x40
                 vscsiBuffers <- buffers
-                ioWr8 io vscsiDeviceStatus 7   // DRIVER_OK
+                // DRIVER_OK follows interrupt setup in the block proc, after
+                // the kernel has installed the IDT and started the scheduler.
                 putS "[SCSI] Q="
                 putd size
                 nl ()
             else
                 ioWr8 io vscsiDeviceStatus 0
                 dmaFree buffers
+
+let private vscsiStart io =
+    let irq = irqWaitAlloc ()
+    let b = vscsiPci
+    let mutable msix = false
+    if msixOn b then
+        msixSetVector b 0 (irqWaitVector irq) bspLapicId
+        ioWr16 io 0x0E<regoff> vscsiQueue
+        ioWr16 io 0x16<regoff> 0
+        msix <- ioRd16 io 0x16<regoff> = 0
+        if not msix then msixReset b |> ignore
+    if not msix then vscsiRoute <- pciIntxRoute None b
+    if msix || vscsiRoute >= 0 then
+        vscsiIrq <- irq
+        ioWr8 io vscsiDeviceStatus 7
+        true
+    else
+        irqWaitFree irq true |> ignore
+        false
+
+// Subscribe to a shared level line only while a command is outstanding.
+// Otherwise unrelated interrupts would wait on an idle block proc for ACK.
+let private vscsiArm io =
+    if vscsiIrq = 0<irqwait> && not (vscsiStart io) then false
+    elif vscsiRoute < 0 then true
+    elif ioapicBindIntx vscsiRoute vscsiIrq then
+        pciWr16 vscsiPci 4<regoff> (pciRd16 vscsiPci 4<regoff> &&& ~~~0x400)
+        true
+    else false
+
+let private vscsiStop io =
+    let b = vscsiPci
+    pciIntxDisable b
+    let msix = vscsiIrq <> 0<irqwait> && vscsiRoute < 0
+    if msix then msixMaskEntry b 0 true
+    ioWr8 io vscsiDeviceStatus 0
+    pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~4)
+    // Legacy reset has no completion interrupt. If readback does not
+    // confirm quiescence, quarantine both buffers along with the ring.
+    let stopped = ioRd8 io vscsiDeviceStatus = 0
+    if stopped then
+        if msix then msixReset b |> ignore
+        dmaFree vscsiLargeBlock
+        dmaFree vscsiBuffers
+    if vscsiIrq <> 0<irqwait> then
+        irqWaitFree vscsiIrq (stopped || not msix) |> ignore
+        vscsiIrq <- 0<irqwait>
+    vscsiLargeBlock <- 0<dmabuf>
+    vscsiBuffers <- 0<dmabuf>
 
 let vscsiCdb (op: int) : KPtr =
     let cdb = kAdd (dmaBufK vscsiBuffers) 19<bytes>
@@ -66,7 +121,7 @@ let vscsiCdb (op: int) : KPtr =
 
 // One synchronous request at a time. A live queue has at least three
 // descriptors, and none is reused before the device returns ownership.
-let vscsiSubmit (data: KPtr) (len: int<bytes>) (toDev: bool) =
+let private vscsiTransfer io (data: KPtr) (len: int<bytes>) (toDev: bool) =
     let qi = vscsiQI
     let buffers = vscsiBuffers
     let req = dmaBufDma buffers
@@ -89,26 +144,58 @@ let vscsiSubmit (data: KPtr) (len: int<bytes>) (toDev: bool) =
         vqSetDescD qi tail (dmaOfKva data) len 2
 
     vqPushAvail qi head
-    let io = ioPortOf vscsiBar0
-    ioWr16 io vscsiQueueNotify vscsiQueue
     let deadline = deadlineInMs 1000L<ms>
+    ioWr16 io vscsiQueueNotify vscsiQueue
+    let event = WaitIrq vscsiIrq
     let mutable used = vqPollUsed qi
     while used < 0 && not (deadlinePassed deadline) do
-        cpuRelax ()
+        syncUntil event deadline |> ignore
+        if vscsiRoute >= 0 then
+            ioRd8 io 0x13<regoff> |> ignore
+            ioapicRearmIntx vscsiRoute vscsiIrq
+        // One outstanding chain: drain at most one entry per wake, including
+        // the final check on expiry. A shared-line wake need not be ours.
         used <- vqPollUsed qi
-    if used < 0 then
-        // Stop DMA before the block layer releases the caller's buffer.
-        // The device is not usable again without a new queue initialization.
-        ioWr8 io vscsiDeviceStatus 0
-        while ioRd8 io vscsiDeviceStatus <> 0 do cpuRelax ()
-        vscsiBuffers <- 0<dmabuf>
-        dmaFree buffers
+    if vscsiRoute >= 0 then
+        pciIntxDisable vscsiPci
+        ioRd8 io 0x13<regoff> |> ignore
+        ioapicUnbindIntx vscsiRoute vscsiIrq
+    if used <> head then
+        putS "[SCSI] request timeout or invalid completion\n"
+        vscsiStop io
         0
     else
         if tail >= 0 then vqFreeDescQ qi tail
         vqFreeDescQ qi next
         vqFreeDescQ qi head
-        if kRd8 respK 11<bytes> = 0 && kRd8 respK 10<bytes> = 0 then 1 else 0
+        // These commands require the whole transfer. Never return stale
+        // bytes from the previous block when the target reports a residual.
+        if kRd8 respK 11<bytes> = 0 && kRd8 respK 10<bytes> = 0 && kRd32 respK 4<bytes> = 0 then 1 else 0
+
+let private vscsiPayload (len: int<bytes>) =
+    let size = bytesI64 len
+    if size <= dmaBufBytes vscsiBuffers - vscsiCapacityOff then
+        dmaBufKAt vscsiBuffers vscsiCapacityOff
+    else
+        if not (dmaBufValid vscsiLargeBlock) || dmaBufBytes vscsiLargeBlock < size then
+            dmaFree vscsiLargeBlock
+            vscsiLargeBlock <- dmaPagesTry (bytesToPagesCeil size)
+        if dmaBufValid vscsiLargeBlock then dmaBufK vscsiLargeBlock else kptrNull
+
+let vscsiSubmit (data: KPtr) (len: int<bytes>) (toDev: bool) =
+    let io = ioPortOf vscsiBar0
+    let payload = vscsiPayload len
+    if payload = kptrNull then 0
+    else
+        if toDev && len > 0<bytes> then kCopy payload data len
+        if not (vscsiArm io) then
+            putS "[SCSI] no usable interrupt route\n"
+            vscsiStop io
+            0
+        else
+            let result = vscsiTransfer io payload len toDev
+            if result = 1 && not toDev && len > 0<bytes> && data <> payload then kCopy data payload len
+            result
 
 let scsiTestUnitReady () =
     if not (dmaBufValid vscsiBuffers) then 0

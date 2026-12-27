@@ -20,7 +20,7 @@ let testIrq () =
     let c = irqWaitAlloc ()
     let mask = pageAllocK ()
     if mask = kptrNull then kernelPanic "no IRQ test page"
-    kWr32 mask 12<bytes> 0
+    kZero mask 32<bytes> // synthetic waiter, no scheduler doorbell
     irqWaitMask b (mmioOf (int64 mask)) 12<regoff> 0x12345678
     kWr64 mask 0<bytes> 3L
     irqSetWaiter a mask

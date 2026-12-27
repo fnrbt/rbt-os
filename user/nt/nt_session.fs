@@ -104,6 +104,13 @@ let private request peer scratch n =
             if op = 3 && code = success then peer.Sets <- peer.Sets + 1
             reply peer scratch code value
 
+let input peer = if peer.Closed then Never else EndpointReadable peer.Requests
+
+let nextWake peer limit =
+    let due = NtDispatchPort.pendingUntil peer.Dispatch peer.Pending
+    if peer.Closed || due = NtDispatcher.infiniteDeadline then limit
+    else deadlineEarliest limit (deadlineAtUs due)
+
 let pump peer scratch =
     if not peer.Closed then
         let n = endpointTryRecv peer.Requests

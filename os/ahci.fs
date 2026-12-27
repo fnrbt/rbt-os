@@ -7,7 +7,7 @@ module Ahci
 // Init (kernel context, polled): BIOS/OS handoff, GHC.AE, GHC.HR reset, per
 // implemented port: stop engines, command list + FIS area, clear SERR/IS,
 // FRE, spin-up, wait for link (SSTS.DET=3) and BSY/DRQ clear, ST; IDENTIFY
-// DEVICE -> bdevRegister. MSI (single message) when the HBA has it.
+// DEVICE -> bdevRegister. Single-message MSI or shared PCI INTx.
 // Runtime: one driver process per HBA; one non-queued command (slot 0) in
 // flight per port, ports run in parallel; requests queue per port.
 // Commands: READ/WRITE DMA EXT, FLUSH CACHE EXT.
@@ -26,9 +26,8 @@ let AH_DEV = 48
 let AH_FUNC = 56
 let AH_RING = 64
 let AH_IDX = 72
-let AH_LOST = 80       // lost interrupts detected by the watchdog
-let AH_WDPEND = 88     // watchdog: completion visible at the previous tick
-let AH_WDIRQ = 96      // watchdog: irq count at that tick
+let AH_LOST = 80       // completions recovered at command expiry
+let private AH_INTX = 88 // route, -1 for MSI
 let AH_FAULT = 104     // test knob: drop one interrupt (fw_cfg opt/fsc/stor_fault)
 let AH_IRQS = 112      // interrupt wakes seen
 let AH_IOMMU = 120
@@ -101,6 +100,13 @@ let ahciPortLog (ps: KPtr) (s: string) =
     putS "] "
     putS s
 
+// Engine stop, ownership and HBA reset have no completion interrupt. In
+// process context take a final sample at the hardware deadline. Only the
+// pre-scheduler probe can use a synchronous hardware handshake.
+let private ahciHandshake limit delay =
+    if getMyPid () = 0 then spinUs delay
+    else syncUntil Never limit |> ignore
+
 // Wait until (portR off &&& mask) = want, up to us. 1 = ok
 let ahciPortWait (ps: KPtr) (off: int<regoff>) (mask: int) (want: int) (timeout: int64<us>) =
     let dl = deadlineInUs timeout
@@ -111,7 +117,7 @@ let ahciPortWait (ps: KPtr) (off: int<regoff>) (mask: int) (want: int) (timeout:
         if isOnes32 value then gone <- 1
         elif (value &&& mask) = want then ok <- 1
         elif deadlinePassed dl then gone <- 1
-        else spinUs 10L<us>
+        else ahciHandshake dl 10L<us>
     ok
 
 // AHCI 1.3.1 §10.1.2: only clear PxCMD.FRE after PxCMD.CR clears and PxCMD remains readable.
@@ -274,7 +280,8 @@ let ahciRecover (ps: KPtr) =
         portW ps 0x18<regoff> (cmd ||| 0x10)
         let ctl = sctl &&& ~~~0xF
         portW ps 0x2C<regoff> (ctl ||| 1)
-        spinUs 1000L<us>
+        if getMyPid () = 0 then spinUs 1000L<us>
+        else syncUntil Never (deadlineInUs 1000L<us>) |> ignore
         portW ps 0x2C<regoff> ctl
         let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
         let ready = link = 1 && ahciPortWait ps 0x20<regoff> 0x88 0 1000000L<us> = 1 &&
@@ -284,6 +291,34 @@ let ahciRecover (ps: KPtr) =
         ahciAck ps
         if ready then ahciPortStart ps = 1 else false
 
+// PIO Setup can precede the final D2H FIS. Clear nonfatal intermediate
+// indications before checking CI again so the final message cannot be masked.
+let private ahciProgress ps =
+    let mutable st = ahciPoll ps
+    if st = -2 then
+        let status = portR ps 0x10<regoff>
+        if isOnes32 status then st <- 0x2FFFF
+        elif status &&& 0xF <> 0 then
+            portW ps 0x10<regoff> (status &&& 0xF)
+            let h = ahGetPtr ps AP_HBA
+            if not (isOnes32 (hbaR h 0x08<regoff>)) then
+                hbaW h 0x08<regoff> (1 <<< ahGet ps AP_NUM)
+            st <- ahciPoll ps
+    st
+
+let private ahciAwait ps limit =
+    let h = ahGetPtr ps AP_HBA
+    let irq = ahGet h AH_VEC * 1<irqwait>
+    let route = ahGet h AH_INTX
+    let mutable st = ahciProgress ps
+    while st = -2 && not (deadlinePassed limit) do
+        let delivered = syncUntil (WaitIrq irq) limit = 1
+        st <- ahciProgress ps
+        if delivered && route >= 0 then
+            if st <> -2 then ahciAck ps
+            ioapicRearmIntx route irq
+    st
+
 // Synchronous IDENTIFY (init and recovery). A faulting command is quiesced before
 // returning to the owner of the DMA mapping.
 let private ahciIdentifyCommand (ps: KPtr) (buf: DmaAddr) (timeout: int64<us>) =
@@ -291,10 +326,12 @@ let private ahciIdentifyCommand (ps: KPtr) (buf: DmaAddr) (timeout: int64<us>) =
     ahciIssue ps
     let dl = deadlineInUs timeout
     let mutable st = -2
-    while st = -2 do
-        st <- ahciPoll ps
-        if st = -2 && deadlinePassed dl then st <- -1
-        if st = -2 then spinUs 10L<us>
+    if getMyPid () = 0 then
+        while st = -2 && not (deadlinePassed dl) do
+            st <- ahciPoll ps
+            if st = -2 then spinUs 10L<us>
+    else st <- ahciAwait ps dl
+    if st = -2 then st <- -1
     ahciAck ps
     if st <> 0 then ahciRecover ps |> ignore
     else dmaRmb ()
@@ -520,6 +557,7 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
                             ahciPortLog ps "port failed to start\n"
                             false
                         else
+                            if not queued then portW ps 0x14<regoff> (ahciFatalIrqs ||| 0xF)
                             ahciIdentify ps test = 1
         let fifo = if identified && queued then ringCreate 64 else 0
         let ieCur = if identified && (not queued || fifo <> 0) then portR ps 0x14<regoff> else -1
@@ -547,7 +585,7 @@ let ahciHandoff (h: KPtr) =
             let dl = deadlineInUs 2000000L<us>
             let mutable cur = hbaR h 0x28<regoff>
             while not (isOnes32 cur) && (cur &&& 1) <> 0 && not (deadlinePassed dl) do
-                spinUs 100L<us>
+                ahciHandshake dl 100L<us>
                 cur <- hbaR h 0x28<regoff>
 
 // HBA reset; returns 1 ok
@@ -560,18 +598,17 @@ let ahciReset (h: KPtr) =
         let dl = deadlineInUs 1000000L<us>
         let mutable cur = hbaR h 0x04<regoff>
         while not (isOnes32 cur) && (cur &&& 1) <> 0 && not (deadlinePassed dl) do
-            spinUs 100L<us>
+            ahciHandshake dl 100L<us>
             cur <- hbaR h 0x04<regoff>
         if isOnes32 cur || (cur &&& 1) <> 0 then 0
         else
             hbaW h 0x04<regoff> (cur ||| bit31)
             1
 
-// 0 = no MSI, poll only (diagnostics)
-let ahciIrqEnable = 1
 let ahciSetupIrq (h: KPtr) =
-    let b = bdfOf (ahGet h AH_BUS) (ahGet h AH_DEV) (ahGet h AH_FUNC)
-    if pciCapFind b 0x05 <> 0<regoff> && ahciIrqEnable = 1 then
+    let b = ahciBdf h
+    ahSet h AH_INTX -1
+    if pciCapFind b 0x05 <> 0<regoff> then
         if isOnes32 (hbaR h 0x04<regoff>) then
             ahciLog h "controller disconnected during IRQ setup\n"
         else
@@ -588,7 +625,40 @@ let ahciSetupIrq (h: KPtr) =
                     hbaW h 0x04<regoff> (ghc ||| 2)
             else
                 irqWaitFree w true |> ignore
-                ahciLog h "MSI programming failed, using polling\n"
+    // The scoped S3 owner requires MSI; only ordinary HBAs have a ring.
+    if ahGet h AH_VEC = 0 && ahGet h AH_RING <> 0 then
+        let ghc = hbaR h 0x04<regoff>
+        let route = pciIntxRoute None b
+        if not (isOnes32 ghc) && route >= 0 then
+            pciIntxDisable b
+            let w = irqWaitAlloc ()
+            let cmd = pciRd16 b 4<regoff>
+            if cmd <> 0xFFFF && ioapicBindIntx route w then
+                ahSet h AH_INTX route
+                ahSet h AH_VEC (int w)
+                hbaW h 0x08<regoff> (-1)
+                hbaW h 0x04<regoff> (ghc ||| 2)
+                pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
+            else irqWaitFree w true |> ignore
+
+let private ahciReleaseIrq h =
+    let b = ahciBdf h
+    let route = ahGet h AH_INTX
+    let irq = ahGet h AH_VEC * 1<irqwait>
+    let stopped =
+        if route >= 0 then
+            pciIntxDisable b
+            ioapicUnbindIntx route irq
+            true
+        else
+            let cap = pciCapFind b 0x05
+            if cap = 0<regoff> then false
+            else
+                let off = cap + 2<regoff>
+                let ctl = pciRd16 b off
+                if ctl <> 0xFFFF then pciWr16 b off (ctl &&& ~~~1)
+                (pciRd16 b off &&& 1) = 0
+    irqWaitFree irq stopped |> ignore
 
 // Register every working port as a block device
 let ahciPorts (h: KPtr) (test: bool) =
@@ -601,6 +671,7 @@ let ahciPorts (h: KPtr) (test: bool) =
             if not (kIsNull ps) then
                 let d = bdevRegister64 BDEV_AHCI (ahGet h AH_RING) p (int ahciSectorBytes) (kRd64 ps (AP_NBLK * 1<bytes>)) ahciMaxSectors (ahGet h AH_IDX) 1
                 if d >= 0 then
+                    bdevBindPci d (ahciBdf h)
                     ahSetPtr h (AH_PORTS + p * 8) ps
                     ahSet ps AP_DEVIDX d
                     ahciPortLog ps "-> bdev"
@@ -661,12 +732,16 @@ let ahciInitHba (h: KPtr) (test: bool) =
         let translated = ioDomainPresent d
         if translated && ahGet h AH_S64 = 0 then kernelPanic "AHCI: IOMMU window requires 64-bit DMA"
         ahSet h AH_PI pi
-        let n = ahciPorts h test
-        if n > 0 then
-            ahciSetupIrq h
-            if translated then
+        ahciSetupIrq h
+        if ahGet h AH_VEC = 0 then
+            ahciLog h "no usable interrupt route\n"
+            0
+        else
+            let n = ahciPorts h test
+            if n = 0 then ahciReleaseIrq h
+            elif translated then
                 putS (if ioDomainAmd d then "[IOMMU] AMD-Vi translated AHCI\n" else "[IOMMU] VT-d translated AHCI\n")
-        n
+            n
 
 let ahciProbe (idx: int) (b: Bdf) (d: IoDomain) (test: bool) (fault: bool) =
     let mem = dmaPagesTry 1<pages>
@@ -792,12 +867,28 @@ let ahciOffline (ps: KPtr) =
         bdevComplete queued BDEV_ETIMEDOUT
         queued <- ringTryRead fifo
 
+// Recovery waits synchronously for IDENTIFY on the same vector as the
+// other ports. Mask their signals, not their latched PxIS or commands.
+let private ahciSiblingSignals h ps enable =
+    for p = 0 to 31 do
+        let other = ahGetPtr h (AH_PORTS + p * 8)
+        if not (kIsNull other) && other <> ps && ahGet other AP_PRESENT <> 0 &&
+           not (isOnes32 (portR other 0x14<regoff>)) then
+            portW other 0x14<regoff> (if enable then ahciFatalIrqs ||| 0xF else 0)
+            if not enable then hbaW h 0x08<regoff> (1 <<< p)
+
 // Check the in-flight command of a port; complete it when done
 let ahciCheck (ps: KPtr) =
     let m = ahGet ps AP_INFL
     if m <> 0 then
-        let st = ahciPoll ps
+        let st = ahciProgress ps
         let late = if deadlinePassed (kRdDeadline ps (AP_T0 * 1<bytes>)) then 1 else 0
+        if st <> -2 && late = 1 then
+            let h = ahGetPtr ps AP_HBA
+            ahSet h AH_LOST (ahGet h AH_LOST + 1)
+            ahciLog h "warn: lost interrupt, completion at command deadline lost="
+            putd (ahGet h AH_LOST)
+            nl ()
         if st <> -2 || late = 1 then
             ahciAck ps
             ahSet ps AP_INFL 0
@@ -806,6 +897,10 @@ let ahciCheck (ps: KPtr) =
                 ahciPortLog ps "command error st="
                 putx st
                 nl ()
+                let h = ahGetPtr ps AP_HBA
+                ahciSiblingSignals h ps false
+                let route = ahGet h AH_INTX
+                if route >= 0 then ioapicRearmIntx route (ahGet h AH_VEC * 1<irqwait>)
                 let ready = ahciRecover ps
                 // Revoke the old payload before mapping IDENTIFY into the
                 // same IOVA. The failed command is never reissued.
@@ -814,7 +909,9 @@ let ahciCheck (ps: KPtr) =
                 if ready && ahciIdentify ps false = 1 then ahciPortLog ps "port restored after COMRESET\n"
                 else
                     ahciPortLog ps "offline after COMRESET\n"
+                    if not (isOnes32 (portR ps 0x14<regoff>)) then portW ps 0x14<regoff> 0
                     ahciOffline ps
+                ahciSiblingSignals h ps true
             else
                 ahSet ps AP_DONE (ahGet ps AP_DONE + 1)
                 dmaRmb ()
@@ -838,7 +935,8 @@ let ahciPass (h: KPtr) =
     while p < 32 do
         let ps = ahGetPtr h (AH_PORTS + p * 8)
         if not (kIsNull ps) then
-            ahciCheck ps
+            if ahGet ps AP_INFL <> 0 then ahciCheck ps
+            else ahciAck ps
             ahciStartNext ps
             if ahGet ps AP_INFL <> 0 then busy <- busy + 1
         p <- p + 1
@@ -846,11 +944,13 @@ let ahciPass (h: KPtr) =
 
 let ahciDrain (h: KPtr) =
     let ring = ahGet h AH_RING
-    let mutable go = 1
-    while go = 1 do
+    let mutable budget = 64
+    while budget > 0 do
         let m = ringTryRead ring
-        if m <= 0 then go <- 0
-        else ahciAccept h m
+        if m <= 0 then budget <- 0
+        else
+            budget <- budget - 1
+            ahciAccept h m
 
 // Start queued commands on idle ports without retiring any (new-request
 // wakes in interrupt mode). Returns number of busy ports.
@@ -865,38 +965,17 @@ let ahciStartPass (h: KPtr) =
         p <- p + 1
     busy
 
-// Some port's in-flight command has finished (or failed) but is not retired
-let ahciWorkVisible (h: KPtr) =
-    let mutable v = 0
-    let mutable p = 0
-    while p < 32 do
+let private ahciDeadline h =
+    let mutable limit = deadlineNever
+    for p = 0 to 31 do
         let ps = ahGetPtr h (AH_PORTS + p * 8)
-        if not (kIsNull ps) && ahGet ps AP_INFL <> 0 && ahciPoll ps <> -2 then v <- 1
-        p <- p + 1
-    v
-
-// Lost-interrupt watchdog tick (see nvmeWdTick). 1 = caller must retire.
-let ahciWdTick (h: KPtr) (vec: int) =
-    let irq = irqWaitCount (vec * 1<irqwait>)
-    if ahciWorkVisible h = 0 then
-        ahSet h AH_WDPEND 0
-        0
-    elif ahGet h AH_WDPEND = 1 && ahGet h AH_WDIRQ = irq then
-        ahSet h AH_WDPEND 0
-        ahSet h AH_LOST (ahGet h AH_LOST + 1)
-        ahciLog h "warn: lost interrupt, completions found by watchdog lost="
-        putd (ahGet h AH_LOST)
-        nl ()
-        1
-    else
-        ahSet h AH_WDPEND 1
-        ahSet h AH_WDIRQ irq
-        0
+        if not (kIsNull ps) && ahGet ps AP_INFL <> 0 then
+            limit <- deadlineEarliest limit (kRdDeadline ps (AP_T0 * 1<bytes>))
+    limit
 
 // Interrupt wake: 1 = retire. The fault knob ignores the 20th one.
 let ahciIrqWake (h: KPtr) =
     ahSet h AH_IRQS (ahGet h AH_IRQS + 1)
-    ahSet h AH_WDPEND 0
     if ahGet h AH_FAULT = 1 && ahGet h AH_IRQS = 20 then
         ahSet h AH_FAULT 2
         ahciLog h "fault knob: dropping one interrupt\n"
@@ -921,19 +1000,15 @@ let private ahciPowerStop (h: KPtr) (ps: KPtr) =
     // The owner handles one FIFO request at a time: no new admission
     // until after restoring the hardware, no in-flight DMA at this point.
 
+    // Drain the disk's volatile cache while MSI is still enabled.
+    ahciBuild ps 0xEA 0L 0 0L<dma> 0<bytes> 0
+    ahciIssue ps
+    if ahciAwait ps (kRdDeadline ps (AP_T0 * 1<bytes>)) <> 0 then kernelPanic "AHCI S3 cache flush failed"
     let ghc = hbaR h 0x04<regoff>
     if isOnes32 ghc then kernelPanic "AHCI S3 controller disconnected"
     hbaW h 0x04<regoff> (ghc &&& ~~~2)
     if isOnes32 (portR ps 0x14<regoff>) then kernelPanic "AHCI S3 controller disconnected"
     portW ps 0x14<regoff> 0
-    // Drain the disk's volatile cache before stopping its DMA engines.
-    ahciBuild ps 0xEA 0L 0 0L<dma> 0<bytes> 0
-    ahciIssue ps
-    let mutable st = ahciPoll ps
-    while st = -2 && not (deadlinePassed (kRdDeadline ps (AP_T0 * 1<bytes>))) do
-        spinUs 10L<us>
-        st <- ahciPoll ps
-    if st <> 0 then kernelPanic "AHCI S3 cache flush failed"
     if ahciPortStop ps = 0 then kernelPanic "AHCI S3 port stop failed"
     ahciAck ps
     let regs = ahMmio ps AP_REGS
@@ -968,8 +1043,7 @@ let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
     portW ps 0x18<regoff> (pcmd ||| 0x6)
     let b = ahciBdf h
     pciEnable b true false true
-    if not (ahciRecover ps) || ahciIdentify ps false <> 1 then
-        kernelPanic "AHCI S3 ATA disk revalidation failed"
+    if not (ahciRecover ps) then kernelPanic "AHCI S3 link recovery failed"
     if isOnes32 (portR ps 0x14<regoff>) then kernelPanic "AHCI S3 controller disconnected"
     portW ps 0x14<regoff> (ahciFatalIrqs ||| 0xF)
 
@@ -981,43 +1055,29 @@ let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
     if isOnes32 ghc || isOnes32 (hbaR h 0x08<regoff>) then kernelPanic "AHCI S3 controller disconnected"
     hbaW h 0x08<regoff> (-1)
     hbaW h 0x04<regoff> (ghc ||| 2)
+    if ahciIdentify ps false <> 1 then kernelPanic "AHCI S3 ATA disk revalidation failed"
 
 let private ahciServe (h: KPtr) =
     let ring = ahGet h AH_RING
     let vec = ahGet h AH_VEC
     let irq = vec * 1<irqwait>
-    // Interrupt mode: only the interrupt path retires (new requests just
-    // start), and a 100 ms deadline runs the lost-interrupt watchdog.
-    // Polling mode: retire every 50 us.
-    let pollUs = if vec <> 0 then 100000L<us> else 50L<us>
-    let mutable nextTick = deadlineInUs pollUs
-    let mutable wake = 1
-    let request = Recv ring
-    let active =
-        if vec <> 0 then Choose(request, Wrap(WaitIrq irq, fun _ -> 0))
-        else request
-    let receive r =
-        if r > 0 then ahciAccept h r
-        elif r = 0 && vec <> 0 then wake <- ahciIrqWake h
+    let route = ahGet h AH_INTX
+    // Keep listening while idle: a shared level line needs every subscriber
+    // to acknowledge even when another PCI function raised the interrupt.
+    let active = Choose(Wrap(WaitIrq irq, fun _ -> 0), Recv ring)
     ahciLog h "driver running, irq vector="
     putd vec
     nl ()
     while 1 = 1 do
-        ahciDrain h
-        let busy = if vec = 0 || wake = 1 then ahciRetire h else ahciStartPass h
-        wake <- 0
-        if busy > 0 then
-            receive (syncUntil active nextTick)
-            if deadlinePassed nextTick then
-                nextTick <- deadlineInUs pollUs
-                if vec <> 0 && wake = 0 then
-                    wake <- ahciWdTick h vec
-                    // A wedged command has no completion and no interrupt.
-                    for p = 0 to 31 do
-                        let ps = ahGetPtr h (AH_PORTS + p * 8)
-                        if not (kIsNull ps) && ahGet ps AP_INFL <> 0 &&
-                           deadlinePassed (kRdDeadline ps (AP_T0 * 1<bytes>)) then wake <- 1
-        else receive (sync request 0)
+        let limit = ahciDeadline h
+        let wake = syncUntil active limit
+        if wake > 0 then
+            ahciAccept h wake
+            ahciDrain h
+        let retire = wake = 0 && ahciIrqWake h = 1
+        if retire || deadlinePassed limit then ahciRetire h |> ignore
+        else ahciStartPass h |> ignore
+        if wake = 0 && route >= 0 then ioapicRearmIntx route irq
 
 let AHCI_QUIESCE = 4
 let AHCI_RESUME = 5
@@ -1053,10 +1113,12 @@ let private ahciPowerIo (ps: KPtr) (irq: IrqWait) (grant: AhciPowerPort) op lba 
             let mutable st = -2
             // An MSI is required, even if the command had already completed
             // when the scheduler armed the counted interrupt wait.
-            while st = -2 && (syncUntil (WaitIrq irq) limit) = 1 do st <- ahciPoll ps
+            while st = -2 && (syncUntil (WaitIrq irq) limit) = 1 do
+                if irqWaitCount irq <> before then st <- ahciProgress ps
             ahciAck ps
-            if st <> 0 || irqWaitCount irq = before then
-                if not (ahciRecover ps) then kernelPanic "S3 AHCI command could not be retired"
+            if st <> 0 then
+                if not (ahciRecover ps) || ahciIdentify ps false <> 1 then
+                    kernelPanic "S3 AHCI command recovery failed"
                 if st = -2 then BDEV_ETIMEDOUT else st
             else st
     if held then
@@ -1091,12 +1153,12 @@ let ahciPowerStart (grant: AhciPowerPort, request: RecvEndpoint, reply: SendEndp
     ahSet h AH_PI pi
     if grant.Port < 0 || grant.Port >= 32 || pi &&& (1 <<< grant.Port) = 0 then
         kernelPanic "S3 AHCI port not implemented"
-    let ps = ahciPortInit h grant.Port false false
-    if ps = kptrNull || not (ahciGrantValid grant.Port pi grant.GrantedSectors (kRd64 ps (AP_NBLK * 1<bytes>))) then
-        kernelPanic "S3 AHCI port grant invalid or too small"
     ahciSetupIrq h
     let vec = ahGet h AH_VEC
     if vec = 0 then kernelPanic "S3 AHCI requires MSI"
+    let ps = ahciPortInit h grant.Port false false
+    if ps = kptrNull || not (ahciGrantValid grant.Port pi grant.GrantedSectors (kRd64 ps (AP_NBLK * 1<bytes>))) then
+        kernelPanic "S3 AHCI port grant invalid or too small"
     let irq = vec * 1<irqwait>
     let mutable parked = None
     let mutable running = endpointTrySend reply AHCI_STATUS_BIAS = 1
@@ -1121,13 +1183,7 @@ let ahciPowerStart (grant: AhciPowerPort, request: RecvEndpoint, reply: SendEndp
                     BDEV_EINVAL
             running <- endpointTrySend reply (status + AHCI_STATUS_BIAS) = 1
     if Option.isNone parked then ahciPowerStop h ps |> ignore
-    let msiCap = pciCapFind b 0x05
-    let msiStopped =
-        if msiCap = 0<regoff> then false
-        else
-            let ctl = pciRd16 b (msiCap + 2<regoff>)
-            ctl <> 0xFFFF && (ctl &&& 1) = 0
-    irqWaitFree irq msiStopped |> ignore
+    ahciReleaseIrq h
     dmaFree (ahGet ps AP_DESCRIPTORS * 1<dmabuf>)
     pageFreeK ps
     pageFreeK h

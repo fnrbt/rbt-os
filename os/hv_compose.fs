@@ -37,17 +37,12 @@ let private placement (boot: HvBootInput) offset =
 // Only diagnostics with a whole-graph baseline may reap and drain pools.
 let private settle ready =
     let limit = deadlineInMs 10000L<ms>
-    let mutable last = pageFreeCount ()
-    let mutable stable = 0
     if acpiAwaitReady ready limit then
-        while stable < 10 && not (deadlinePassed limit) do
-            syncUntil Never (deadlineInMs 10L<ms>) |> ignore
-            procReapDead ()
-            let now = pageFreeCount ()
-            if now <> last then stable <- 0 else stable <- stable + 1
-            last <- now
-    if stable < 10 then putS "[HV] stop: allocator did not settle after boot\n"
-    stable >= 10
+        procReapDead ()
+        true
+    else
+        putS "[HV] stop: ACPI not ready after boot\n"
+        false
 
 let private defaultLinuxVsockSpec (bridge: KPtr) (wlBridge: KPtr) : HvVsockSpec =
     { GuestCid = 3UL
@@ -116,7 +111,7 @@ let private single (plan: Plan) (lease: HvDiskLease option) =
         if shared <> 0L<procidentity> then hvReclaimBootMedia boot.Media shared
         putS "[HV] scoped VMM spawn failed\n"
     else
-        while not (rtProcRetired id) do syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+        Proc.waitRetired id deadlineNever |> ignore
 
 let private managed (plan: Plan) first second =
     let boot = plan.Boot
@@ -309,7 +304,7 @@ let private exchange (peer: VmLink) (b: Binding) =
         | CapRpc.Bytes bytes ->
             let n = bufFrozenLength bytes
             let allowed = n > 0 && n <= int hvExchangeLimit
-            let sent = allowed && bufFrozenSend4 peer.Requests (int hvExchangePoll) b.Slot bytes 0
+            let sent = allowed && bufFrozenSend4 peer.Requests (int hvExchangeSync) b.Slot bytes 0
             bufFrozenRelease bytes
             if sent then
                 let result = syncUntil (endpointRecvEvent peer.Replies) (deadlineInMs 6000L<ms>)
@@ -343,11 +338,13 @@ let private desktop (boot: HvBootInput, disk, network, graphics, environment, ca
                   Network = network; Graphics = graphics; Agent = agent }
             HvManager.desktop boot machine cancel tick
         let ok =
-            if not boot.Agent then run None ignore
+            if not boot.Agent then run None None
             else
                 let struct (peer, server) = vmLinkOpen ()
-                let ok = peer.Connected && run (Some (HvAgentDesktop, Some server)) (fun () ->
-                    for b in bindings do Option.iter (exchange peer) b)
+                let refresh () =
+                    for b in bindings do Option.iter (exchange peer) b
+                let changes = if Array.exists Option.isSome bindings then Some (peer, refresh) else None
+                let ok = peer.Connected && run (Some (HvAgentDesktop, Some server)) changes
                 vmLinkClose peer
                 ok
         for b in bindings do Option.iter (fun value -> CapRpc.release value.Target |> ignore) b

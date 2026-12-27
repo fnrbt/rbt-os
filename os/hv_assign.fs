@@ -89,8 +89,11 @@ let hvRevokeEdu (vm: KPtr) (grant: EduGrant option) =
     | Some device ->
         let eduRequester = device.Requester
         let eduRegs = device.Registers
-        if not (waitMatched (regWait32 eduRegs 0x98<regoff> 1 0 (deadlineInMs 1000L<ms>))) then
-            kernelPanic "EDU: DMA failed to drain"
+        // The guest owns the DMA command and need not request an IRQ.
+        // After PARK no new command can race the one final deadline check.
+        if regRd32 eduRegs 0x98<regoff> &&& 1 <> 0 then
+            syncUntil Never (deadlineInMs 1000L<ms>) |> ignore
+            if regRd32 eduRegs 0x98<regoff> &&& 1 <> 0 then kernelPanic "EDU: DMA failed to drain"
         pciWr16 eduRequester 4<regoff> 0x402
         if pciRd16 eduRequester 4<regoff> &&& 4 <> 0 then kernelPanic "EDU: bus mastering still enabled"
         ioDomainRevoke device.Domain ioBase 2<pages>

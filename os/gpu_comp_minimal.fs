@@ -23,7 +23,6 @@ let GPU_DEMO_REPORT = 19
 
 let gpuSurfMax = 8
 let gpuSurfBg = 0x1E2430
-let gpuOutPeriodUs = 20000
 
 let mutable gpuScanAddr : KPtr = kptrNull
 let mutable gpuScanStride = 0
@@ -154,18 +153,53 @@ let gpuDrawInk fb pitch bx0 by0 bx1 by1 x y endX (text: string) color =
                         kWr32 row ((px * 4) * 1<bytes>) color
             i <- i + 1
 
-// --- Minimal client ABI ---
-type GpuClient = private { mutable Port: GpuPort }
+// Control RPCs and asynchronous frames share an ordered reply lane.
+type GpuClient = private { mutable Port: GpuPort; Frames: GpuFrames.Queue }
 
 let gpuClientAvailable (client: GpuClient) = gpuPortAvailable client.Port
 let gpuClientEvents (client: GpuClient) = endpointRecvEvent client.Port.Events
 
 let gpuClose (client: GpuClient) =
+    GpuFrames.discard client.Frames
     gpuClosePort client.Port
     client.Port <- gpuNoPort
 
-let gpuOpen port =
-    let connection = { Port = port }
+let private gpuFrameResult client ok =
+    if not ok then gpuClose client
+    ok
+
+let gpuServiceFrames client =
+    gpuClientAvailable client && gpuFrameResult client (GpuFrames.pump client.Frames)
+
+let gpuFramePending (client: GpuClient) = GpuFrames.pending client.Frames
+let gpuFrameReplyReady (client: GpuClient) = EndpointReadable client.Port.Reply
+
+// Out of band: neither an event record length nor an endpoint status.
+let GPU_FRAME_RELEASED = -3
+let gpuFrameEvents (client: GpuClient) =
+    let ack = Wrap (GpuFrames.replies client.Frames, fun reply ->
+        if gpuFrameResult client (GpuFrames.complete client.Frames reply) then GPU_FRAME_RELEASED else ENDPOINT_CLOSED)
+    Choose (ack, gpuClientEvents client)
+
+let gpuQueueFrame (client: GpuClient) sid serial buf stride x y w h =
+    let m = GpuFrames.message sid serial buf stride x y w h
+    m > 0 && gpuFrameResult client (GpuFrames.submit client.Frames m buf)
+
+let gpuQueueLegacyPresent (client: GpuClient) sid buf stride =
+    if gpuFramePending client then false
+    else
+        let m = msgAlloc 32
+        if m <= 0 then false
+        else
+            msgWriteI32 m 0 GPU_SURF_PRESENT
+            msgWriteI32 m 4 sid
+            msgWriteI32 m 8 buf
+            msgWriteI32 m 12 stride
+            msgWriteI32 m 16 0
+            gpuFrameResult client (GpuFrames.submit client.Frames m buf)
+
+let gpuOpen (port: GpuPort) =
+    let connection = { Port = port; Frames = GpuFrames.create port.Send port.Reply }
     if gpuPortAvailable port then
         if endpointTrySend port.Send 0 <> 1 || syncUntil (endpointRecvEvent port.Reply) (deadlineInMs 4000L<ms>) <> 3 then
             gpuClose connection
@@ -195,9 +229,14 @@ let gpuClientReadEvent (client: GpuClient) length =
             0
 
 let private gpuCallWithin budget (client: GpuClient) msg buf =
-    if not (gpuEnqueue client msg buf) then -1
+    let deadline = deadlineInMs budget
+    if not (GpuFrames.finish client.Frames deadline) then
+        msgRelease msg
+        gpuClose client
+        -1
+    elif not (gpuEnqueue client msg buf) then -1
     else
-        let reply = syncUntil (endpointRecvEvent client.Port.Reply) (deadlineInMs budget)
+        let reply = syncUntil (GpuFrames.replies client.Frames) deadline
         if reply < 0 then
             if reply = NOT_READY then putS "[GPU-C] call timeout\n"
             gpuClose client
@@ -206,7 +245,7 @@ let private gpuCallWithin budget (client: GpuClient) msg buf =
 
 let gpuCall client msg buf = gpuCallWithin 4000L<ms> client msg buf
 let gpuCreateWindow client msg = gpuCallWithin 4000L<ms> client msg 0
-let gpuFirstPresent client msg buf = gpuCallWithin 4000L<ms> client msg buf
+
 
 let gpuDestroyWindow client sid =
     let m = msgAlloc COMP_SURF_DESTROY_SIZE
@@ -217,22 +256,6 @@ let gpuDestroyWindow client sid =
         q.Pad <- 0
         gpuCall client m 0 = 1
 
-let gpuPresentFrame client sid serial buf stride grant =
-    let m = msgAlloc COMP_SURF_PRESENT_SIZE
-    if m <= 0 then -1
-    else
-        let mutable q = kStruct<CompSurfPresent> (compMsgInit (msgPayloadK m) COMP_SURF_PRESENT_HDR)
-        q.Sid <- sid
-        q.Stride <- stride
-        q.Buf <- int64 buf
-        q.Fence <- 0L
-        q.Fmt <- COMP_FMT_XRGB8888
-        q.Serial <- serial
-        q.Dx <- 0
-        q.Dy <- 0
-        q.Dw <- 0
-        q.Dh <- 0
-        gpuCall client m (if grant then buf else 0)
 
 let gpuReq (client: GpuClient) op a b cc d =
     if not (gpuClientAvailable client) || (op = GPU_SURF_PRESENT && b = 0) then -1
@@ -261,18 +284,25 @@ type private MinSurface = {
     mutable Serial: int
 }
 
-let private gpuMinSendConfigure (port: GpuServerPort) (sender: int) (sid: int) (w: int) (h: int) (serial: int) =
-    if int64 port.Output <> 0L && sender > 0 then
-        let m = msgAlloc COMP_EV_CONFIGURE_SIZE
-        if m > 0 then
-            let mutable q = kStruct<CompEvConfigure> (compMsgInit (msgPayloadK m) COMP_EV_CONFIGURE_HDR)
-            q.Sid <- sid
-            q.W <- w
-            q.H <- h
-            q.Serial <- serial
-            q.States <- COMP_ST_FOCUSED
-            endpointTrySendRecordTo port.Output sender (msgPayloadK m) (COMP_EV_CONFIGURE_SIZE * 1<bytes>) |> ignore
-            msgRelease m
+type private MinPending =
+    { Scratch: KPtr
+      mutable ControlMask: int
+      mutable FenceMask: int
+      mutable FenceEpoch: int64 }
+
+let private gpuMinConfigure (pending: MinPending) (client: MinClient) sid (s: MinSurface) =
+    let payload = kAdd pending.Scratch 64<bytes>
+    let mutable q = kStruct<CompEvConfigure> (compMsgInit payload COMP_EV_CONFIGURE_HDR)
+    q.Sid <- sid
+    q.W <- s.W
+    q.H <- s.H
+    q.Serial <- s.Serial
+    q.States <- COMP_ST_FOCUSED
+    q.Pad <- 0
+    q.Tsc <- int64 (cycles ())
+    let sent = endpointTrySendRecordTo client.Port.Output client.Sender payload (COMP_EV_CONFIGURE_SIZE * 1<bytes>)
+    if sent = 0 then pending.ControlMask <- pending.ControlMask ||| (1 <<< sid)
+    else pending.ControlMask <- pending.ControlMask &&& ~~~(1 <<< sid)
 
 let private gpuMinBlit (surf: MinSurface) (renderer: GtSurfacePort option) =
     if surf.Buf <> 0 then
@@ -296,114 +326,118 @@ let private gpuMinBlit (surf: MinSurface) (renderer: GtSurfacePort option) =
             gpuDirtyUnion ix0 iy0 ix1 iy1
             gpuComposeFlush renderer ix0 iy0 (ix1 - ix0) (iy1 - iy0) |> ignore
 
-let private gpuMinServe (clients: MinClient[]) (surfs: MinSurface[]) (renderer: GtSurfacePort option) (idx: int) (length: int) =
+// One held replacement per surface, disjoint from the visible buffer.
+let private gpuMinFence (pending: MinPending) sid = kAdd pending.Scratch (128<bytes> + sid * 24<bytes>)
+
+let private gpuMinCancel (pending: MinPending) sid =
+    let bit = 1 <<< sid
+    if pending.FenceMask &&& bit <> 0 then
+        pending.FenceMask <- pending.FenceMask &&& ~~~bit
+        bufRelease (kRd32 (gpuMinFence pending sid) 0<bytes>)
+
+let private gpuMinDrop (pending: MinPending) sid (s: MinSurface) =
+    gpuMinCancel pending sid
+    pending.ControlMask <- pending.ControlMask &&& ~~~(1 <<< sid)
+    if s.Buf <> 0 then bufRelease s.Buf
+    s.Live <- false
+    s.Buf <- 0
+
+let private gpuMinShow renderer (s: MinSurface) buf stride =
+    let old = s.Buf
+    s.Buf <- buf
+    s.Stride <- stride
+    gpuMinBlit s renderer
+    if old <> 0 then bufRelease old
+
+let private gpuMinPromote pending (surfs: MinSurface[]) renderer =
+    pending.FenceEpoch <- gpuFenceEpoch ()
+    let mutable mask = pending.FenceMask
+    while mask <> 0 do
+        let sid = gpuFirstSlot mask
+        mask <- mask &&& (mask - 1)
+        let slot = gpuMinFence pending sid
+        if gpuFenceDone (kRd32 slot 8<bytes>) = 1 then
+            pending.FenceMask <- pending.FenceMask &&& ~~~(1 <<< sid)
+            gpuMinShow renderer surfs.[sid] (kRd32 slot 0<bytes>) (kRd32 slot 4<bytes>)
+        elif deadlinePassed (kRdDeadline slot 16<bytes>) then gpuMinCancel pending sid
+
+let private gpuMinServe pending (clients: MinClient[]) (surfs: MinSurface[]) (renderer: GtSurfacePort option) (idx: int) (length: int) =
     let c = clients.[idx]
     let owner = idx + 1
     let reply rc =
         if c.Sender > 0 then endpointTrySendTo c.Port.Response c.Sender (rc + 2) |> ignore
-    if length = ENDPOINT_CLOSED then
+    let present sid buf stride0 fence =
+        let mutable accepted = false
+        if sid >= 0 && sid < surfs.Length && surfs.[sid].Live && surfs.[sid].Owner = owner && buf <> 0 then
+            let s = surfs.[sid]
+            let stride = if stride0 > 0 then stride0 else s.W * 4
+            if stride >= s.W * 4 && stride <= bufCap buf / s.H && int64 (int fence) = fence then
+                accepted <- true
+                gpuMinCancel pending sid
+                if fence <> 0L && pending.FenceMask = 0 then pending.FenceEpoch <- gpuFenceEpoch ()
+                if gpuFenceDone (int fence) = 1 then gpuMinShow renderer s buf stride
+                else
+                    let slot = gpuMinFence pending sid
+                    kWr32 slot 0<bytes> buf
+                    kWr32 slot 4<bytes> stride
+                    kWr32 slot 8<bytes> (int fence)
+                    kWrDeadline slot 16<bytes> (deadlineInMs 250L<ms>)
+                    pending.FenceMask <- pending.FenceMask ||| (1 <<< sid)
+        if not accepted && buf <> 0 then bufRelease buf
+        reply (if accepted then 1 else 0)
+    if length = ENDPOINT_CLOSED || length < 0 || length > 64 || length &&& 3 <> 0 then
         c.Retired <- true
         for s = 0 to surfs.Length - 1 do
-            if surfs.[s].Live && surfs.[s].Owner = owner then
-                if surfs.[s].Buf <> 0 then bufRelease surfs.[s].Buf
-                surfs.[s].Live <- false
-                surfs.[s].Buf <- 0
+            if surfs.[s].Live && surfs.[s].Owner = owner then gpuMinDrop pending s surfs.[s]
         gpuCloseServerPort c.Port
     elif length = 0 then
         let sender = endpointSenderForRecv c.Port.Request
         if sender > 0 then
             c.Sender <- sender
             endpointTrySendTo c.Port.Response sender 3 |> ignore
-    elif length >= 4 && length <= 64 && (length &&& 3) = 0 then
-        let m = msgAlloc length
-        if m > 0 then
-            let struct (ok, buf) = endpointReadRecordBuf c.Port.Request (msgPayloadK m) (length * 1<bytes>)
-            let p = msgPayloadK m
-            if ok = 1 then
-                let op = kRd32 p 0<bytes>
-                if op = GPU_SET_BRIGHTNESS && c.Port.Brightness then
-                    let v = kRd32 p 4<bytes>
-                    if v >= 0 then reply (gpuSetBrightness v) else reply 0
-                elif op = GPU_SURF_CREATE && length >= 20 then
-                    let x = kRd32 p 4<bytes>
-                    let y = kRd32 p 8<bytes>
-                    let w = kRd32 p 12<bytes>
-                    let h = kRd32 p 16<bytes>
-                    let mutable sid = -1
-                    for s = 0 to surfs.Length - 1 do
-                        if sid < 0 && not surfs.[s].Live then sid <- s
-                    if sid >= 0 && w > 0 && h > 0 && w <= bufMaxBytes / 4 / h then
-                        surfs.[sid] <- { Live = true; Owner = owner; Buf = 0; X = x; Y = y; W = w; H = h; Stride = w * 4; Serial = 1 }
-                        reply sid
-                    else reply -1
-                elif op = GPU_SURF_PRESENT && length >= 16 then
-                    let sid = kRd32 p 4<bytes>
-                    let stride0 = kRd32 p 12<bytes>
-                    if sid >= 0 && sid < surfs.Length && surfs.[sid].Live && surfs.[sid].Owner = owner && buf <> 0 then
-                        let s = surfs.[sid]
-                        let stride = if stride0 > 0 then stride0 else s.W * 4
-                        if stride >= s.W * 4 && stride <= bufCap buf / s.H then
-                            let old = s.Buf
-                            s.Buf <- buf
-                            s.Stride <- stride
-                            gpuMinBlit s renderer
-                            if old <> 0 then bufRelease old
-                            reply 1
-                        else
-                            bufRelease buf
-                            reply 0
-                    else
-                        if buf <> 0 then bufRelease buf
-                        reply 0
-                elif op = GPU_SURF_DESTROY && length >= 8 then
-                    let sid = kRd32 p 4<bytes>
-                    if sid >= 0 && sid < surfs.Length && surfs.[sid].Live && surfs.[sid].Owner = owner then
-                        if surfs.[sid].Buf <> 0 then bufRelease surfs.[sid].Buf
-                        surfs.[sid].Live <- false
-                        surfs.[sid].Buf <- 0
-                        reply 1
-                    else reply 0
-                elif length = COMP_SURF_CREATE_SIZE && compMsgOk p COMP_SURF_CREATE_HDR = 1 && int64 c.Port.Output <> 0L then
-                    let q = kStruct<CompSurfCreate> p
-                    let mutable sid = -1
-                    for s = 0 to surfs.Length - 1 do
-                        if sid < 0 && not surfs.[s].Live then sid <- s
-                    if sid >= 0 && q.W > 0 && q.H > 0 && q.W <= bufMaxBytes / 4 / q.H then
-                        surfs.[sid] <- { Live = true; Owner = owner; Buf = 0; X = q.X; Y = q.Y; W = q.W; H = q.H; Stride = q.W * 4; Serial = 1 }
-                        gpuMinSendConfigure c.Port c.Sender sid q.W q.H 1
-                        reply sid
-                    else reply -1
-                elif length = COMP_SURF_PRESENT_SIZE && compMsgOk p COMP_SURF_PRESENT_HDR = 1 then
-                    let q = kStruct<CompSurfPresent> p
-                    if q.Sid >= 0 && q.Sid < surfs.Length && surfs.[q.Sid].Live && surfs.[q.Sid].Owner = owner && buf <> 0 then
-                        let s = surfs.[q.Sid]
-                        let stride = if q.Stride > 0 then q.Stride else s.W * 4
-                        if stride >= s.W * 4 && stride <= bufCap buf / s.H then
-                            let old = s.Buf
-                            s.Buf <- buf
-                            s.Stride <- stride
-                            gpuMinBlit s renderer
-                            if old <> 0 then bufRelease old
-                            reply 1
-                        else
-                            bufRelease buf
-                            reply 0
-                    else
-                        if buf <> 0 then bufRelease buf
-                        reply 0
-                elif length = COMP_SURF_DESTROY_SIZE && compMsgOk p COMP_SURF_DESTROY_HDR = 1 then
-                    let q = kStruct<CompSurfDestroy> p
-                    if q.Sid >= 0 && q.Sid < surfs.Length && surfs.[q.Sid].Live && surfs.[q.Sid].Owner = owner then
-                        if surfs.[q.Sid].Buf <> 0 then bufRelease surfs.[q.Sid].Buf
-                        surfs.[q.Sid].Live <- false
-                        surfs.[q.Sid].Buf <- 0
-                        reply 1
-                    else reply 0
-                else
-                    if buf <> 0 then bufRelease buf
-                    reply 0
-            elif buf <> 0 then bufRelease buf
-            msgRelease m
+    else
+        let p = pending.Scratch
+        let struct (ok, buf) = endpointReadRecordBuf c.Port.Request p (length * 1<bytes>)
+        if ok = 1 then
+            let op = kRd32 p 0<bytes>
+            let typed hdr size = length = size && compMsgOk p hdr = 1
+            let create x y w h configure =
+                let mutable sid = -1
+                for s = 0 to surfs.Length - 1 do
+                    if sid < 0 && not surfs.[s].Live then sid <- s
+                if sid >= 0 && w > 0 && h > 0 && w <= bufMaxBytes / 4 / h then
+                    let surface = { Live = true; Owner = owner; Buf = 0; X = x; Y = y; W = w; H = h; Stride = w * 4; Serial = 1 }
+                    surfs.[sid] <- surface
+                    if configure then gpuMinConfigure pending c sid surface
+                    reply sid
+                else reply -1
+            if op = GPU_SURF_PRESENT && length >= 16 then
+                let fence = if length >= 20 then kRd32 p 16<bytes> else 0
+                present (kRd32 p 4<bytes>) buf (kRd32 p 12<bytes>) (int64 fence)
+            elif typed COMP_SURF_PRESENT_HDR COMP_SURF_PRESENT_SIZE then
+                let q = kStruct<CompSurfPresent> p
+                present q.Sid buf q.Stride q.Fence
+            elif buf <> 0 then
+                bufRelease buf
+                reply 0
+            elif op = GPU_SET_BRIGHTNESS && c.Port.Brightness && length >= 8 then
+                let v = kRd32 p 4<bytes>
+                if v >= 0 then reply (gpuSetBrightness v) else reply 0
+            elif op = GPU_SURF_CREATE && length >= 20 then
+                create (kRd32 p 4<bytes>) (kRd32 p 8<bytes>) (kRd32 p 12<bytes>) (kRd32 p 16<bytes>) false
+            elif typed COMP_SURF_CREATE_HDR COMP_SURF_CREATE_SIZE && int64 c.Port.Output <> 0L then
+                let q = kStruct<CompSurfCreate> p
+                create q.X q.Y q.W q.H true
+            else
+                let sid =
+                    if op = GPU_SURF_DESTROY && length >= 8 then kRd32 p 4<bytes>
+                    elif typed COMP_SURF_DESTROY_HDR COMP_SURF_DESTROY_SIZE then (kStruct<CompSurfDestroy> p).Sid
+                    else -1
+                if sid >= 0 && sid < surfs.Length && surfs.[sid].Live && surfs.[sid].Owner = owner then
+                    gpuMinDrop pending sid surfs.[sid]
+                    reply 1
+                else reply 0
+        elif buf <> 0 then bufRelease buf
 
 let gpuProc (capturePorts: CaptureServerPorts option) (ports: GpuServerPort[]) (_inputs: RecvEndpoint list) (_console: SendEndpoint) (renderer: GtSurfacePort option) audio _applicationDesktop _uiFonts _themeName =
     putS "[GPU-P] started (minimal)\n"
@@ -411,48 +445,89 @@ let gpuProc (capturePorts: CaptureServerPorts option) (ports: GpuServerPort[]) (
     let clients = Array.map (fun port -> { Port = port; Sender = 0; Retired = int64 port.Request = 0L }) ports
     let surfs = Array.init gpuSurfMax (fun _ -> { Live = false; Owner = 0; Buf = 0; X = 0; Y = 0; W = 0; H = 0; Stride = 0; Serial = 0 })
     let capture = Option.map gpuCaptureCreate capturePorts
-    let mutable outTick = 0L
+    let pending = { Scratch = pageAllocK (); ControlMask = 0; FenceMask = 0; FenceEpoch = 0L }
+    if kIsNull pending.Scratch then failwith "GPU: no surface request page"
     let mutable selected = -1
+    let mutable startup = true
+    let displayIndex = clients.Length + 1
+    let audioIndex = displayIndex + 1
     let events =
-        Array.init (clients.Length + 1) (fun i ->
+        Array.init (audioIndex + 1) (fun i ->
             if i < clients.Length then
                 if clients.[i].Retired then Never
                 else Wrap(endpointRecvEvent clients.[i].Port.Request, fun m -> selected <- i; m)
+            elif i = displayIndex then Wrap(gpuPresentEvent renderer, fun m -> selected <- i; m)
+            elif i = audioIndex then Wrap(gpuAudioEvent (Some audio), fun m -> selected <- i; m)
             else
                 match capture with
                 | Some c -> Wrap(endpointRecvEvent c.Ports.CaptureCommand, fun m -> selected <- i; m)
                 | None -> Never)
-    let combine () =
-        let mutable w = Never
-        let mutable i = events.Length - 1
-        while i >= 0 do
-            w <- Choose(events.[i], w)
-            i <- i - 1
-        w
-    let mutable wait = combine ()
+    let ready = sourcesCreate events
     while true do
-        let due = deadlineInUs (int64 gpuOutPeriodUs * 1L<us>)
+        let due = match capture with Some c when c.Active -> c.Due | _ -> deadlineNever
+        let mutable fences = deadlineNever
+        let mutable extra = if gpuConBandH > 0 && not gpuPresentFullscreen then ConsoleOutput else Never
+        if pending.FenceMask <> 0 then
+            extra <- Choose(Wrap(gpuFenceEvent pending.FenceEpoch, fun m -> selected <- -10; m), extra)
+        let mutable mask = pending.ControlMask ||| pending.FenceMask
+        while mask <> 0 do
+            let sid = gpuFirstSlot mask
+            mask <- mask &&& (mask - 1)
+            if pending.ControlMask &&& (1 <<< sid) <> 0 then
+                let tx = clients.[surfs.[sid].Owner - 1].Port.Output
+                let writable = EndpointWritable(tx, 1 + COMP_EV_CONFIGURE_SIZE / 4)
+                extra <- Choose(Wrap(writable, fun m -> selected <- -2 - sid; m), extra)
+            if pending.FenceMask &&& (1 <<< sid) <> 0 then
+                fences <- deadlineEarliest fences (kRdDeadline (gpuMinFence pending sid) 16<bytes>)
         selected <- -1
-        let msg = syncUntil wait due
-        if msg <> NOT_READY && selected >= 0 then
-            if selected < clients.Length then
-                gpuMinServe clients surfs renderer selected msg
+        let wake = if startup then deadlineInUs 0L<us> else gpuPresentDeadline (deadlineEarliest due fences)
+        let msg = sourcesWait ready extra wake
+        let displayWake = selected = displayIndex
+        gpuPresentService renderer displayWake
+        if startup || displayWake then
+            startup <- false
+            gpuHotplugService (Some audio)
+            if vgpuBound = 1 then
+                let struct (w, h) = vgpuDisplayResize ()
+                if w > 0 && h > 0 && gpuSetMode w h 32 = 1 then
+                    gpuScanAddr <- gpuFbK ()
+                    gpuScanStride <- gpuFbStride
+                    gpuScanW <- w
+                    gpuScanH <- h
+                    if gpuConBandH > 0 then gfxLogMirrorOn ()
+                    for s in surfs do
+                        if s.Live then gpuMinBlit s renderer
+                    gpuMarkDirty 0 0 w h
+        if pending.FenceMask <> 0 && (selected = -10 || deadlinePassed fences) then gpuMinPromote pending surfs renderer
+        if msg <> NOT_READY && selected <= -2 && selected > -10 then
+            let sid = -2 - selected
+            let s = surfs.[sid]
+            gpuMinConfigure pending clients.[s.Owner - 1] sid s
+        elif msg <> NOT_READY && selected >= 0 then
+            if selected = displayIndex then
+                if msg = ENDPOINT_CLOSED then
+                    events.[selected] <- Wrap(gpuPresentEvent None, fun m -> selected <- displayIndex; m)
+                    sourcesRefresh ready
+            elif selected = audioIndex then
+                mdAudioService audio msg
+                if msg = ENDPOINT_CLOSED then
+                    events.[selected] <- Never
+                    sourcesRefresh ready
+            elif selected < clients.Length then
+                gpuMinServe pending clients surfs renderer selected msg
                 if clients.[selected].Retired then
                     events.[selected] <- Never
-                    wait <- combine ()
+                    sourcesRefresh ready
             else
                 match capture with
-                | Some c -> gpuCaptureRequest c gpuFbWidth gpuFbHeight msg
+                | Some c ->
+                    gpuCaptureRequest c gpuFbWidth gpuFbHeight msg
+                    if not c.Attached then
+                        events.[selected] <- Never
+                        sourcesRefresh ready
                 | None -> ()
-        let now = int64 (cycles ())
-        if now - outTick >= int64 gpuOutPeriodUs * int64 tscPerUs then
-            outTick <- now
-            if gpuBackend = 2 && mdCoreUp = 1 then mdHpdService audio
-            elif gpuBackend = 6 then intelScanoutService ()
-        if gpuLogAvail () > 0 && gpuConBandH > 0 then
-            conDrainQueued ()
-            if gpuDirtyAny = 1 then
-                gpuComposeFlush renderer gpuDirtyX0 gpuDirtyY0 (gpuDirtyX1 - gpuDirtyX0) (gpuDirtyY1 - gpuDirtyY0) |> ignore
+        if gpuLogAvail () > 0 && gpuConBandH > 0 then conDrainQueued ()
+        if gpuDirtyAny = 1 then gpuComposeFlushDirty renderer |> ignore
         match capture with
         | Some c when c.Attached ->
             let scanout = { CapturePixels = gpuFbK (); CaptureStride = gpuFbStride * 1<bytes>

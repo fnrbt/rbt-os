@@ -1,0 +1,3 @@
+#ifndef RBT_COMPAT_EGLEXT_H
+#define RBT_COMPAT_EGLEXT_H
+#endif

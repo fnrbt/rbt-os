@@ -445,6 +445,19 @@ let readFace (view: View) (handle: int) : byte[] option =
     | Some (bytes, _) -> Some bytes
     | None -> None
 
+// Report what was actually opened, not just the catalog's preferred match.
+let logSelection (role: string) (selected: FontInfo option) (fallback: string) =
+    putS "[FONT] "; putS role
+    match selected with
+    | Some info ->
+        putS " family="; putS info.Family
+        putS " weight="; putd info.Weight
+        if info.Italic then putS " italic"
+        putS " handle="; putd info.Handle
+    | None ->
+        putS " fallback="; putS fallback
+    nl ()
+
 let private formatInfo (info: FontInfo) : string =
     intToDec info.Handle + "|" + info.Family + "|" + intToDec info.Weight + "|" + (if info.Italic then "1" else "0")
 

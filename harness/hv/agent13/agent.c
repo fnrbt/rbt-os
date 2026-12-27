@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
@@ -25,7 +26,8 @@
 // high-water mark or modifying the clipboard or shared entries.
 // STATUS/STOP return u8 state, u32 completed ticks, u8 exit, u8 reaped.
 enum { MAX_BYTES = 1016, MAX_FRAME = 1029, HEADER = 4, REQUEST = 5, REPLY = 6 };
-enum { LAUNCH = 1, STATUS, STOP, GRANT, PUT, GET, REVOKE };
+// WATCH and WAIT_PROGRESS (u32 previous count) are deferred replies.
+enum { LAUNCH = 1, STATUS, STOP, GRANT, PUT, GET, REVOKE, WATCH, WAIT_PROGRESS };
 enum { OK, INVALID, DENIED, BUSY, NOT_RUNNING, IO };
 enum { CLIPBOARD = 1, EXCHANGE, README };
 enum { IN = 1, OUT };
@@ -56,6 +58,8 @@ struct agent {
     struct xclipboard x;
 #endif
     int shared[README - EXCHANGE + 1];
+    int changes;
+    int dirty;
     int null_fd;
     struct job job;
 };
@@ -268,9 +272,16 @@ static size_t command(struct agent *a, const unsigned char *request, size_t len,
         case LAUNCH:
             if (n == 1) code = p[0] == 1 ? launch(a) : DENIED;
             break;
+        case WATCH:
+            if (n == 0) {
+                a->dirty = 0;
+                code = OK;
+            }
+            break;
         case STOP:
         case STATUS:
-            if (n != 0) break;
+        case WAIT_PROGRESS:
+            if (n != (op == WAIT_PROGRESS ? 4U : 0U)) break;
             code = op == STOP ? stop(a) : OK;
             if (code == OK) {
                 struct job *j = &a->job;
@@ -304,17 +315,28 @@ static int serve(struct agent *a, int tty, int signals)
 {
     unsigned char in[HEADER + MAX_FRAME], out[HEADER + REPLY + MAX_BYTES + 1] = { REQUEST };
     size_t have = 0, need = HEADER, sent = 0, pending = HEADER + REQUEST;
+    int deferred = 0;
     for (;;) {
         if (collect_child(a, WNOHANG) < 0) return -1;
         int wait = -1;
 #ifdef AGENT13_X11
         clipboard_x11_dispatch(&a->x, a->clipboard, a->clipboard_size);
+        if (a->x.changed) {
+            a->dirty = 1;
+            a->x.changed = 0;
+        }
         if (XPending(a->x.display)) wait = 0;
 #endif
+        if ((deferred == WATCH && a->dirty) ||
+            (deferred == WAIT_PROGRESS && (!a->job.pid || a->job.progress > get32(in + HEADER + REQUEST)))) {
+            pending = command(a, in + HEADER, deferred == WATCH ? REQUEST : REQUEST + 4, out);
+            deferred = 0;
+        }
         struct pollfd fds[] = {
-            { .fd = tty, .events = pending ? POLLOUT : POLLIN },
+            { .fd = tty, .events = deferred ? 0 : pending ? POLLOUT : POLLIN },
             { .fd = signals, .events = POLLIN },
             { .fd = a->job.progress_fd, .events = POLLIN },
+            { .fd = a->changes, .events = POLLIN },
 #ifdef AGENT13_X11
             { .fd = ConnectionNumber(a->x.display), .events = POLLIN },
 #endif
@@ -329,6 +351,12 @@ static int serve(struct agent *a, int tty, int signals)
             if (s.ssi_signo != SIGCHLD) return 0;
             // Reap before honoring a request from the same poll wakeup.
             continue;
+        }
+        if (fds[3].revents & POLLIN) {
+            unsigned char events[4096];
+            ssize_t n = read(a->changes, events, sizeof events);
+            if (n < 0 && errno != EINTR && errno != EAGAIN) return -1;
+            if (n > 0) a->dirty = 1;
         }
         if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) return -1;
         if (fds[0].revents & POLLOUT) {
@@ -348,7 +376,11 @@ static int serve(struct agent *a, int tty, int signals)
                 if (payload < REQUEST || payload > MAX_FRAME) return -1;
                 need += payload;
             } else {
-                pending = command(a, in + HEADER, need - HEADER, out);
+                unsigned op = in[HEADER];
+                if (get32(in + HEADER + 1) &&
+                    ((op == WATCH && need == HEADER + REQUEST) ||
+                     (op == WAIT_PROGRESS && need == HEADER + REQUEST + 4))) deferred = op;
+                else pending = command(a, in + HEADER, need - HEADER, out);
                 have = 0;
                 need = HEADER;
             }
@@ -384,6 +416,10 @@ int main(int argc, char **argv)
     char seed[32];
     size_t len = snprintf(seed, sizeof seed, "agent13-guest-%s-clipboard\n", argv[1]);
     if (clipboard_put(&a, (const unsigned char *)seed, len) != OK) return 1;
+    a.changes = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (a.changes < 0 || inotify_add_watch(a.changes, "/run/fsc-share/exchange", IN_MODIFY | IN_CLOSE_WRITE) < 0)
+        return 1;
+    a.dirty = 1; // Initial synchronization after the host subscribes.
     int rc = serve(&a, tty, signals);
     if (a.job.pid && stop(&a) != OK) return 1;
     return rc != 0;

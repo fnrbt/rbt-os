@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot the fsc OS kernel via UEFI on QEMU with KVM (for VMX testing)
+# Boot the rbt-os kernel via UEFI on QEMU with KVM (for VMX testing)
 # Requires: host with VT-x/AMD-V, nested virt enabled
 set -e
 
@@ -26,7 +26,7 @@ if [ ! -f "$USB_DISK" ]; then
     dd if=/dev/zero of="$USB_DISK" bs=1M count=34 2>/dev/null
 fi
 
-echo "Booting fsc OS with KVM (VMX enabled)..."
+echo "Booting rbt-os with KVM (VMX enabled)..."
 echo "Press Ctrl-A X to exit QEMU"
 echo "---"
 

@@ -3,8 +3,8 @@ module SceneChecks
 // Exercise the same decoded scene and alternating backing buffers on rbtc and
 // .NET. The reference image comes from the tile's CSS, not the op decoder.
 let check startsRight (frames: byte[][]) =
-    let display = BrowserPaint.create ()
-    let slots = [| Array.zeroCreate<uint32> 64000; Array.zeroCreate<uint32> 64000 |]
+    let slots = Array.init 4 (fun _ -> Array.zeroCreate<uint32> 64000)
+    let display = BrowserPaint.create slots.Length
     let mutable front = 1
     let mutable failure = 0
     for i = 0 to 6 do
@@ -19,7 +19,9 @@ let check startsRight (frames: byte[][]) =
                 elif i = 4 || i = 6 then x = 80 && y = 80 && w = 160 && h = 40
                 else x = 40 && y = 60 && w = 240 && h = 80
             if not correct then failure <- 100 + i
-            front <- 1 - front
+            // Reuse the original pair, then paint two new slots while
+            // earlier grants are still held and return to a released slot.
+            front <- if i = 4 then 2 elif i = 5 then 3 elif i = 6 then 1 else 1 - front
             let pixels = slots.[front]
             paint front (fun l t dw dh color ->
                 writes <- writes + dw * dh
@@ -31,7 +33,7 @@ let check startsRight (frames: byte[][]) =
         if not (BrowserPaint.update display data data.Length persist present) then failure <- 200 + i
         elif saved <> 1 || presented <> (if i = 1 then 0 else 1) then failure <- 300 + i
         elif (i = 1 || i = 3) && writes <> 0 then failure <- 400 + i
-        elif i >= 4 && writes >= 64000 then failure <- 500 + i
+        elif i = 6 && writes >= 64000 then failure <- 500 + i
         let right = startsRight <> (i = 2 || i >= 5)
         let tileX = if right then 200 else 40
         let pixels = slots.[front]

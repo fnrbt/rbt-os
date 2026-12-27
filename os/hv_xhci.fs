@@ -366,6 +366,8 @@ let private command vm s t =
             | _ -> 5
         struct (cc, slot)
 
+// A bounded batch that ran to exhaustion needs another turn, unlike a
+// partial TD or a NAK, which must wait for a doorbell or report.
 let private runCommands vm s =
     let mutable budget = trbBudget
     while budget > 0 && eventSpace s > 0 && rd s sts &&& 0x1000 = 0 do
@@ -380,6 +382,7 @@ let private runCommands vm s =
             kWr64 s commandDeq t.Next
             event vm s 33 slot 0 0 t.Address cc 0
             budget <- budget - 1
+    budget = 0 && kRd32 s work &&& 1 <> 0
 
 // HID boot report: modifiers, reserved byte, six usages. Keep independent
 // desired state so a full queue cannot lose a key release permanently.
@@ -663,10 +666,13 @@ let private runEndpoint vm s ep =
             workOff s (1 <<< ep)
             budget <- 0
         elif (if ep = 1 then controlTd vm s t else interruptTd vm s t) then budget <- budget - 1
-        else budget <- 0
+        else budget <- -1
+    budget = 0 && kRd32 s work &&& (1 <<< ep) <> 0
 
-let xhciPoll vm =
+let xhciService vm =
     let s = state vm
+    let mutable more = false
+    let mutable due = 0L
     if running s && rd s sts &&& 0x1000 = 0 && pciBusMaster vm pciSlot then
         if kRd32 s eventCount = 0 && rd64 s erstba <> 0L then loadEventRing vm s
         if kRd32 s portPending <> 0 && eventSpace s > 0 then
@@ -677,15 +683,19 @@ let xhciPoll vm =
         if stopped <> 0 && eventSpace s > 0 then
             kWr32 s commandStop 0
             event vm s 33 0 0 0 (kRd64 s commandDeq &&& ~~~0xfL) stopped 0
-        if kRd32 s work &&& 1 <> 0 then runCommands vm s
+        if kRd32 s work &&& 1 <> 0 then more <- runCommands vm s
         if rd s portsc &&& 0x1e3 = 3 then
             let idle = kRd64 s hidDeadline
             if kRd8 s hidConfig <> 0 && idle <> 0L && kRd32 s reportCount = 0 && int64 (cycles ()) >= idle then
                 addReport s (kRd64 s reportLast)
-            if kRd32 s work &&& 2 <> 0 then runEndpoint vm s 1
+            if kRd32 s work &&& 2 <> 0 then more <- runEndpoint vm s 1 || more
             if kRd8 s hidConfig <> 0 && kRd32 s work &&& 8 <> 0 &&
-               (kRd32 s keyboardNak = 0 || kRd32 s reportCount > 0) then runEndpoint vm s 3
+               (kRd32 s keyboardNak = 0 || kRd32 s reportCount > 0) then more <- runEndpoint vm s 3 || more
+            if kRd8 s hidConfig <> 0 && kRd32 s reportCount = 0 then due <- kRd64 s hidDeadline
         raiseInterrupt vm s
+    if more && eventSpace s > 0 && rd s sts &&& 0x1000 = 0 then int64 (cycles ()) else due
+
+let private xhciPoll vm = xhciService vm |> ignore
 
 let private usage code =
     if code >= 2 && code <= 11 then code + 28

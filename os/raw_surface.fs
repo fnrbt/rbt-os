@@ -1,5 +1,9 @@
 module RawSurface
 
+// Front, in-flight, staged and (only when replacing a staged frame) paint.
+// The fourth keeps the last good snapshot intact if the painter fails.
+let slotCount = 4
+
 type private RootlessSlot = {
     mutable Win32Sid: int
     mutable CompSid: int
@@ -17,8 +21,7 @@ type private RootlessSlot = {
     mutable CompY: int
     mutable Width: int
     mutable Height: int
-    mutable First: int
-    mutable Second: int
+    Buffers: int[]
 }
 
 // One client is owned by a single worker. Only snapshots, never the source
@@ -26,18 +29,17 @@ type private RootlessSlot = {
 type Client = private {
     Gpu: GpuClient
     Events: Event
-    Width: int
-    Height: int
-    Stride: int
-    Length: int
+    Resizable: bool
+    mutable Width: int
+    mutable Height: int
+    mutable Stride: int
+    mutable Length: int
     mutable Sid: int
     mutable Serial: int
     mutable Configured: bool
-    mutable Presented: bool
     mutable InitialFocus: bool
     mutable CloseRequested: bool
-    mutable First: int
-    mutable Second: int
+    Buffers: int[]
     Rootless: bool
     BaseX: int
     BaseY: int
@@ -47,10 +49,11 @@ type Client = private {
     mutable HdrHandle: int
     HdrBuf: KPtr
     mutable FocusedSlot: int
+    mutable LastSlowInput: int64<tsc>
 }
 
 let private rootlessMagic = 0x524C4632
-let private rootlessMaxSlots = 4
+let private rootlessMaxSlots = GpuFrames.maxSurfaces
 let private rootlessHdrSize = 4096
 let private rootlessWinOff = 64
 let private rootlessWinStride = 96
@@ -63,23 +66,34 @@ let private rootlessFlagSsd = 2
 // 04 wheel: signed evdev vertical in bits 0..11, horizontal in bits 12..23.
 // 05 focus: bit 0 is in/out; on out the reader releases all held input.
 // 06 close: stop using this surface; reset or retire it.
+// 07 resize: only for opt-in resizable clients; read the new size and
+// invalidate the raster and all per-slot damage histories before painting.
 let private keyTag = 0x01000000
 let private pointerTag = 0x02000000
 let private buttonTag = 0x03000000
 let private wheelTag = 0x04000000
 let private focusTag = 0x05000000
 let private closeTag = 0x06000000
+let resizeTag = 0x07000000
+
+let size (s: Client) = struct (s.Width, s.Height)
 
 let private newSlot () =
     { Win32Sid = 0; CompSid = -1; Serial = -1; Configured = false; Presented = false
       LastCommitSeq = -1; Decorated = false; TitleHash = 0; CropX = 0; CropY = 0
       Win32X = 0; Win32Y = 0; CompX = 0; CompY = 0; Width = 0; Height = 0
-      First = 0; Second = 0 }
+      Buffers = Array.zeroCreate slotCount }
 
 let private message size header =
     let m = msgAlloc size
     if m > 0 then compMsgInit (msgPayloadK m) header |> ignore
     m
+
+let private releaseBuffers (buffers: int[]) =
+    for i = 0 to buffers.Length - 1 do
+        if buffers.[i] <> 0 then
+            bufRelease buffers.[i]
+            buffers.[i] <- 0
 
 let private clearSlot (slot: RootlessSlot) =
     slot.Win32Sid <- 0
@@ -98,22 +112,15 @@ let private clearSlot (slot: RootlessSlot) =
     slot.CompY <- 0
     slot.Width <- 0
     slot.Height <- 0
-    if slot.First <> 0 then bufRelease slot.First
-    if slot.Second <> 0 then bufRelease slot.Second
-    slot.First <- 0
-    slot.Second <- 0
+    releaseBuffers slot.Buffers
 
 let private clearSurface (s: Client) =
     s.Sid <- -1
     s.Serial <- -1
     s.Configured <- false
-    s.Presented <- false
     s.InitialFocus <- false
     s.CloseRequested <- false
-    if s.First <> 0 then bufRelease s.First
-    if s.Second <> 0 then bufRelease s.Second
-    s.First <- 0
-    s.Second <- 0
+    releaseBuffers s.Buffers
     for i = 0 to s.Slots.Length - 1 do
         clearSlot s.Slots.[i]
     s.FocusedSlot <- -1
@@ -232,6 +239,19 @@ type RawInput = { Scalar: int; Mods: int }
 
 let private scalar word = { Scalar = word; Mods = 0 }
 
+// The input timestamp survives both compositor hops. Rate-limit by client
+// so a backed-up pointer queue cannot itself flood the kernel log.
+let private noteInput (s: Client) stamp =
+    let now = cycles ()
+    let rate = int64 (max 1 tscPerUs)
+    let ticks = int64 now - stamp
+    if stamp > 0L && ticks >= 33000L * rate && int64 (now - s.LastSlowInput) >= 1000000L * rate then
+        s.LastSlowInput <- now
+        let stats = rtProcSchedSnapshot (selfPid ())
+        putS "[GFX] slow input pid="; putd (getMyPid ())
+        putS " us="; putd (int (ticks / rate))
+        putS " max-ready-us="; putd (int (int64 stats.MaxReadyTicks / rate)); nl ()
+
 let private decodeEvent (s: Client) p n =
     if n < 12 then scalar 0
     else
@@ -240,11 +260,23 @@ let private decodeEvent (s: Client) p n =
             if evSid <> s.Sid then scalar 0
             elif n = COMP_EV_CONFIGURE_SIZE && compMsgOk p COMP_EV_CONFIGURE_HDR = 1 then
                 let q = kStruct<CompEvConfigure> p
-                if q.Serial >= 0 && q.Serial >= s.Serial then
+                if q.Serial < 0 || q.Serial < s.Serial then scalar 0
+                else
                     if s.Serial < 0 then s.InitialFocus <- (q.States &&& COMP_ST_FOCUSED) <> 0
                     s.Serial <- q.Serial
                     s.Configured <- q.W = s.Width && q.H = s.Height
-                scalar 0
+                    if not s.Resizable || s.Configured then scalar 0
+                    elif q.W <= 0 || q.W > 4096 || q.H <= 0 || q.H > 4096 then scalar -1
+                    else
+                        // In-flight frames keep their own references. New slots
+                        // must be sized for this serial, not the former stride.
+                        releaseBuffers s.Buffers
+                        s.Width <- q.W
+                        s.Height <- q.H
+                        s.Stride <- q.W * 4
+                        s.Length <- s.Stride * q.H
+                        s.Configured <- true
+                        scalar resizeTag
             elif n = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then scalar closeTag
             elif n = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then
                 let q = kStruct<CompEvFocus> p
@@ -255,11 +287,13 @@ let private decodeEvent (s: Client) p n =
                 else { Scalar = keyTag ||| (q.Value <<< 16) ||| q.Code; Mods = q.Mods }
             elif n = COMP_EV_POINTER_SIZE && compMsgOk p COMP_EV_POINTER_HDR = 1 then
                 let q = kStruct<CompEvPointer> p
+                noteInput s q.Tsc
                 let x = max 0 (min (s.Width - 1) (q.X >>> 8))
                 let y = max 0 (min (s.Height - 1) (q.Y >>> 8))
                 scalar (pointerTag ||| (y <<< 12) ||| x)
             elif n = COMP_EV_BUTTON_SIZE && compMsgOk p COMP_EV_BUTTON_HDR = 1 then
                 let q = kStruct<CompEvButton> p
+                noteInput s q.Tsc
                 if q.Code < 0x110 || q.Code > 0x114 || (q.Value <> 0 && q.Value <> 1) then scalar 0
                 else scalar (buttonTag ||| (q.Value <<< 16) ||| q.Code)
             elif n = COMP_EV_AXIS_SIZE && compMsgOk p COMP_EV_AXIS_HDR = 1 then
@@ -298,6 +332,7 @@ let private decodeEvent (s: Client) p n =
                     else { Scalar = keyTag ||| (q.Value <<< 16) ||| q.Code; Mods = q.Mods }
                 elif n = COMP_EV_POINTER_SIZE && compMsgOk p COMP_EV_POINTER_HDR = 1 then
                     let q = kStruct<CompEvPointer> p
+                    noteInput s q.Tsc
                     let lx = q.X >>> 8
                     let ly = q.Y >>> 8
                     let vx = max 0 (min (s.VirtualW - 1) (slot.Win32X + slot.CropX + lx))
@@ -305,6 +340,7 @@ let private decodeEvent (s: Client) p n =
                     scalar (pointerTag ||| (vy <<< 12) ||| vx)
                 elif n = COMP_EV_BUTTON_SIZE && compMsgOk p COMP_EV_BUTTON_HDR = 1 then
                     let q = kStruct<CompEvButton> p
+                    noteInput s q.Tsc
                     if q.Code < 0x110 || q.Code > 0x114 || (q.Value <> 0 && q.Value <> 1) then scalar 0
                     else scalar (buttonTag ||| (q.Value <<< 16) ||| q.Code)
                 elif n = COMP_EV_AXIS_SIZE && compMsgOk p COMP_EV_AXIS_HDR = 1 then
@@ -315,7 +351,8 @@ let private decodeEvent (s: Client) p n =
 // Invalid record framing has no recoverable boundary. Likewise, if the
 // pool could not materialize a record, losing a key-up is not safe to hide.
 let private consumeEvent (s: Client) n =
-    if n < 4 || n > 64 || (n &&& 3) <> 0 then
+    if n = GPU_FRAME_RELEASED then scalar 0
+    elif n < 4 || n > 64 || (n &&& 3) <> 0 then
         disconnect s
         scalar -1
     else
@@ -361,17 +398,17 @@ let private awaitSlotConfigure (s: Client) idx =
         count <- count + 1
     slot.Configured && not s.CloseRequested
 
-let private createSurface (s: Client) =
+let private createSurfaceAt (s: Client) (x: int) (y: int) (pad: int) =
     let m = message COMP_SURF_CREATE_SIZE COMP_SURF_CREATE_HDR
     if m <= 0 then false
     else
         let mutable q = kStruct<CompSurfCreate> (msgPayloadK m)
         q.W <- s.Width
         q.H <- s.Height
-        q.Flags <- COMP_F_OPAQUE ||| COMP_F_DECORATED
-        q.X <- 96
-        q.Y <- 96
-        q.Pad <- 0
+        q.Flags <- COMP_F_OPAQUE ||| COMP_F_DECORATED ||| (if s.Resizable then COMP_F_RESIZABLE else 0)
+        q.X <- x
+        q.Y <- y
+        q.Pad <- pad
         s.Sid <- gpuCreateWindow s.Gpu m
         if s.Sid < 0 then false
         elif awaitConfigure s then true
@@ -379,10 +416,12 @@ let private createSurface (s: Client) =
             destroySurface s |> ignore
             false
 
+let private createSurface (s: Client) =
+    createSurfaceAt s 96 96 0
+
 // Takes ownership of the worker's bound, event-capable GPU port, including
-// on failure. The application desktop keeps this non-negotiating backing
-// size fixed even when the compositor changes its outer viewport.
-let openClient (port: GpuPort) (width: int) (height: int) : Client option =
+// on failure. Fixed clients keep their original backing size on resize.
+let private openWindow (port: GpuPort) x y pad resizable (width: int) (height: int) : Client option =
     if width <= 0 || width > 4096 || height <= 0 || height > 4096 ||
        width * height * 4<bytes> > UmSection.maxSize then
         gpuClosePort port
@@ -393,16 +432,49 @@ let openClient (port: GpuPort) (width: int) (height: int) : Client option =
         if not (gpuClientAvailable gpu) then None
         else
             let s =
-                { Gpu = gpu; Events = gpuClientEvents gpu; Width = width; Height = height
+                { Gpu = gpu; Events = gpuFrameEvents gpu; Width = width; Height = height
                   Stride = width * 4; Length = width * height * 4; Sid = -1; Serial = -1
-                  Configured = false; Presented = false; InitialFocus = false; CloseRequested = false
-                  First = 0; Second = 0
-                  Rootless = false; BaseX = 0; BaseY = 0; VirtualW = width; VirtualH = height
-                  Slots = [||]; HdrHandle = 0; HdrBuf = kptrNull; FocusedSlot = -1 }
-            if createSurface s then Some s
+                  Configured = false; InitialFocus = false; CloseRequested = false
+                  Buffers = Array.zeroCreate slotCount
+                  Resizable = resizable; Rootless = false; BaseX = 0; BaseY = 0; VirtualW = width; VirtualH = height
+                  Slots = [||]; HdrHandle = 0; HdrBuf = kptrNull; FocusedSlot = -1; LastSlowInput = 0L<tsc> }
+            if createSurfaceAt s x y pad then Some s
             else
                 disconnect s
                 None
+
+let openClientAt (port: GpuPort) (x: int) (y: int) (width: int) (height: int) : Client option =
+    openWindow port x y -1 false width height
+
+let openClient (port: GpuPort) (width: int) (height: int) : Client option =
+    openWindow port 96 96 0 false width height
+
+let openResizableClient (port: GpuPort) (width: int) (height: int) : Client option =
+    openWindow port 96 96 0 true width height
+
+let setTitle (s: Client) (title: string) : bool =
+    if s.Sid < 0 || not (gpuClientAvailable s.Gpu) then false
+    else
+        let len = max 0 (min 40 (int (strByteLen title)))
+        if len = 0 then false
+        else
+            let m = message COMP_SURF_SET_TITLE_SIZE COMP_SURF_SET_TITLE_HDR
+            if m <= 0 then false
+            else
+                let payload = msgPayloadK m
+                let mutable q = kStruct<CompSurfSetTitle> payload
+                q.Sid <- s.Sid
+                q.Len <- len
+                q.T0 <- 0L
+                q.T1 <- 0L
+                q.T2 <- 0L
+                q.T3 <- 0L
+                q.T4 <- 0L
+                let mutable i = 0
+                while i < len do
+                    kWr8 payload ((16 + i) * 1<bytes>) (strByteAt title i &&& 0xff)
+                    i <- i + 1
+                gpuCall s.Gpu m 0 = 1
 
 let openRootlessClient (port: GpuPort) (baseX: int) (baseY: int) (virtualW: int) (virtualH: int) : Client option =
     if virtualW <= 0 || virtualW > 4096 || virtualH <= 0 || virtualH > 4096 then
@@ -420,35 +492,24 @@ let openRootlessClient (port: GpuPort) (baseX: int) (baseY: int) (virtualW: int)
             else
                 let slots = Array.init rootlessMaxSlots (fun _ -> newSlot ())
                 let s =
-                    { Gpu = gpu; Events = gpuClientEvents gpu; Width = virtualW; Height = virtualH
+                    { Gpu = gpu; Events = gpuFrameEvents gpu; Width = virtualW; Height = virtualH
                       Stride = virtualW * 4; Length = virtualW * virtualH * 4; Sid = -1; Serial = -1
-                      Configured = true; Presented = false; InitialFocus = false; CloseRequested = false
-                      First = 0; Second = 0
-                      Rootless = true; BaseX = baseX; BaseY = baseY; VirtualW = virtualW; VirtualH = virtualH
-                      Slots = slots; HdrHandle = hdr; HdrBuf = bufAtPtr hdr 0 rootlessHdrSize; FocusedSlot = -1 }
+                      Configured = true; InitialFocus = false; CloseRequested = false
+                      Buffers = [||]
+                      Resizable = false; Rootless = true; BaseX = baseX; BaseY = baseY; VirtualW = virtualW; VirtualH = virtualH
+                      Slots = slots; HdrHandle = hdr; HdrBuf = bufAtPtr hdr 0 rootlessHdrSize; FocusedSlot = -1; LastSlowInput = 0L<tsc> }
                 Some s
 
-let private backBuffer (s: Client) =
-    if s.First = 0 then
-        s.First <- bufAllocTry s.Length
-        s.First
-    elif bufRefs s.First = 1 then s.First
-    elif s.Second = 0 then
-        s.Second <- bufAllocTry s.Length
-        s.Second
-    elif bufRefs s.Second = 1 then s.Second
-    else 0
-
-let private slotBackBuffer (slot: RootlessSlot) length =
-    if slot.First = 0 then
-        slot.First <- bufAllocTry length
-        slot.First
-    elif bufRefs slot.First = 1 then slot.First
-    elif slot.Second = 0 then
-        slot.Second <- bufAllocTry length
-        slot.Second
-    elif bufRefs slot.Second = 1 then slot.Second
-    else 0
+let private backBuffer (s: Client) (buffers: int[]) length =
+    if not (gpuServiceFrames s.Gpu) then -1
+    else
+        let mutable i = 0
+        while i < buffers.Length && buffers.[i] <> 0 && bufRefs buffers.[i] <> 1 do
+            i <- i + 1
+        if i = buffers.Length then -1
+        else
+            if buffers.[i] = 0 then buffers.[i] <- bufAllocTry length
+            if buffers.[i] = 0 then -1 else i
 
 let private snapshotOffset section baseOff handle length =
     let mutable offset = 0
@@ -463,43 +524,80 @@ let private snapshotOffset section baseOff handle length =
 let private snapshot section handle length =
     snapshotOffset section 0 handle length
 
-// Paint only into an unshared back buffer. Its slot (0 or 1) is stable until
-// reset; retain drawing state per slot, never the handle or a pointer. Damage
-// describes changes from the visible frame, not repairs to that older slot.
+// Slots remain stable until reset. Retain drawing state per slot, never a
+// handle or pointer. Damage is relative to the last accepted frame, not the
+// older backing slot. Success means submitted or staged, not yet displayed.
 let presentDamageWith (s: Client) (struct (x, y, w, h)) paint =
-    if not s.Configured || s.CloseRequested || not (gpuClientAvailable s.Gpu) then false
+    if not s.Configured || s.CloseRequested then false
     else
-        let handle = backBuffer s
-        if handle = 0 then false
+        let i = backBuffer s s.Buffers s.Length
+        if i < 0 then false
         else
-            let m = message COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR
-            if m <= 0 then false
-            elif not (paint (if handle = s.First then 0 else 1) handle s.Length) then
-                msgRelease m
-                false
-            else
-                let mutable q = kStruct<CompSurfPresent> (msgPayloadK m)
-                q.Sid <- s.Sid
-                q.Stride <- s.Stride
-                q.Buf <- int64 handle
-                q.Fence <- 0L
-                q.Fmt <- COMP_FMT_XRGB8888
-                q.Serial <- s.Serial
-                q.Dx <- x
-                q.Dy <- y
-                q.Dw <- w
-                q.Dh <- h
-                let reply =
-                    if s.Presented then gpuCall s.Gpu m handle
-                    else gpuFirstPresent s.Gpu m handle
-                if reply = 1 then s.Presented <- true
-                elif not s.Presented then
-                    putS "[GFX] first present sid="; putd s.Sid; putS " reply="; putd reply; nl ()
-                if not (gpuClientAvailable s.Gpu) then disconnect s
-                reply = 1
+            let handle = s.Buffers.[i]
+            paint i handle s.Length &&
+            gpuQueueFrame s.Gpu s.Sid s.Serial handle s.Stride x y w h
 
 let presentWith (s: Client) paint =
     presentDamageWith s (struct (0, 0, 0, 0)) (fun _ -> paint)
+
+let copyPixelRange handle (pixels: uint32[]) first count =
+    let mutable ok = first >= 0 && count >= 0 && first <= min pixels.Length 0x1fffffff - count
+    let mutable i = first
+    while ok && i < first + count do
+        let offset = i * 4
+        let n = min (first + count - i) (bufSpan handle offset / 4)
+        let dst = if n > 0 then bufAtPtr handle offset (n * 4) else kptrNull
+        ok <- not (kIsNull dst)
+        if ok then
+            kCopyPixels dst pixels i n
+            i <- i + n
+    ok
+
+let copyPixels handle pixels count = copyPixelRange handle pixels 0 count
+
+let presentBgra32 (s: Client) (pixels: byte[]) (w: int) (h: int) : bool =
+    if w < 1 || h < 1 || w > pixels.Length / 4 / h then false
+    else
+        presentWith s (fun handle length ->
+            if w = s.Width && h = s.Height && length >= w * h * 4 then
+                let mutable offset = 0
+                let mutable ok = true
+                while ok && offset < length do
+                    let count = min (length - offset) (bufSpan handle offset)
+                    if count <= 0 then ok <- false
+                    else
+                        let dst = bufAtPtr handle offset count
+                        ok <- not (kIsNull dst)
+                        if ok then kCopyArrayBytes dst pixels offset count
+                        offset <- offset + count
+                ok
+            else
+                let dstW = s.Width
+                let dstH = s.Height
+                let dstStride = s.Stride
+                let ox = (dstW - w) / 2
+                let oy = (dstH - h) / 2
+                let mutable y = 0
+                while y < dstH do
+                    let sy = y - oy
+                    let rowOff = y * dstStride
+                    let mutable x = 0
+                    while x < dstW do
+                        let sx = x - ox
+                        let c =
+                            if sx >= 0 && sx < w && sy >= 0 && sy < h then
+                                let p = (sy * w + sx) * 4
+                                int pixels.[p]
+                                ||| (int pixels.[p + 1] <<< 8)
+                                ||| (int pixels.[p + 2] <<< 16)
+                                ||| (int pixels.[p + 3] <<< 24)
+                            else 0xFF11151D
+                        let off = rowOff + x * 4
+                        let ptr = bufAtPtr handle off 4
+                        kWr32 ptr 0<bytes> c
+                        x <- x + 1
+                    y <- y + 1
+                true)
 
 let private moveSlot (s: Client) (slot: RootlessSlot) dx dy =
     let m = message COMP_SURF_MOVE_SIZE COMP_SURF_MOVE_HDR
@@ -635,33 +733,15 @@ let private presentRootless (s: Client) (section: UmSection.Section) =
                         // Tear-free dirty-skip: only present when Win32 committed a new frame.
                         if slot.Configured && (not slot.Presented || commitSeq <> slot.LastCommitSeq) then
                             let length = w * h * 4
-                            let handle = slotBackBuffer slot length
-                            if handle <> 0 then
-                                let m = message COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR
-                                if m > 0 then
-                                    if snapshotOffset section pixOff handle length then
-                                        let mutable q = kStruct<CompSurfPresent> (msgPayloadK m)
-                                        q.Sid <- slot.CompSid
-                                        q.Stride <- w * 4
-                                        q.Buf <- int64 handle
-                                        q.Fence <- 0L
-                                        q.Fmt <- COMP_FMT_XRGB8888
-                                        q.Serial <- slot.Serial
-                                        q.Dx <- 0
-                                        q.Dy <- 0
-                                        q.Dw <- 0
-                                        q.Dh <- 0
-                                        let reply =
-                                            if slot.Presented then gpuCall s.Gpu m handle
-                                            else gpuFirstPresent s.Gpu m handle
-                                        if reply = 1 then
-                                            slot.Presented <- true
-                                            slot.LastCommitSeq <- commitSeq
-                                        if not (gpuClientAvailable s.Gpu) then
-                                            disconnect s
-                                            ok <- false
-                                    else
-                                        msgRelease m
+                            let i = backBuffer s slot.Buffers length
+                            if i < 0 then ok <- false
+                            else
+                                let handle = slot.Buffers.[i]
+                                ok <- snapshotOffset section pixOff handle length &&
+                                      gpuQueueFrame s.Gpu slot.CompSid slot.Serial handle (w * 4) 0 0 0 0
+                                if ok then
+                                    slot.Presented <- true
+                                    slot.LastCommitSeq <- commitSeq
                 ei <- ei + 1
             ok && gpuClientAvailable s.Gpu
 
@@ -680,20 +760,19 @@ let internal takeInitialFocus (s: Client) =
     s.InitialFocus <- false
     focused
 
-let internal snapshotPages (s: Client) =
-    if not s.Rootless then
-        let count = (if s.First = 0 then 0 else 1) + (if s.Second = 0 then 0 else 1)
-        count * ((s.Length + int pageBytes - 1) / int pageBytes)
-    else
-        let mutable total = 0
-        for i = 0 to s.Slots.Length - 1 do
-            let slot = s.Slots.[i]
-            let pages = if slot.Width > 0 && slot.Height > 0 then (slot.Width * slot.Height * 4 + int pageBytes - 1) / int pageBytes else 0
-            if slot.First <> 0 then total <- total + pages
-            if slot.Second <> 0 then total <- total + pages
-        total
+let private pages (buffers: int[]) length =
+    let mutable total = 0
+    for handle in buffers do
+        if handle <> 0 then total <- total + (length + int pageBytes - 1) / int pageBytes
+    total
 
-let poll (s: Client) : RawInput =
+let internal snapshotPages (s: Client) =
+    let mutable total = pages s.Buffers s.Length
+    for slot in s.Slots do
+        total <- total + pages slot.Buffers (slot.Width * slot.Height * 4)
+    total
+
+let private pollInput (s: Client) wait deadline : RawInput =
     if (not s.Rootless && s.Sid < 0) || s.CloseRequested || not (gpuClientAvailable s.Gpu) then scalar -1
     elif takeInitialFocus s then scalar (focusTag ||| 1)
     else
@@ -701,11 +780,17 @@ let poll (s: Client) : RawInput =
         let mutable ready = true
         let mutable count = 0
         while result.Scalar = 0 && ready && count < 16 do
-            let n = if count = 0 then syncUntil s.Events (deadlineInMs 8L<ms>) else trySync s.Events
+            let n = if wait && count = 0 then syncUntil s.Events deadline else trySync s.Events
             if n = NOT_READY then ready <- false
             else result <- readInput s n
             count <- count + 1
         result
+
+let pollUntil (s: Client) deadline = pollInput s true deadline
+let inputReady (s: Client) =
+    if s.InitialFocus || s.CloseRequested || (not s.Rootless && s.Sid < 0) || not (gpuClientAvailable s.Gpu) then Always 1
+    else Readable s.Events
+let tryPoll (s: Client) = pollInput s false deadlineNever
 
 let reset (s: Client) : bool =
     if s.Rootless then destroyAllSlots s

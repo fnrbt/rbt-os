@@ -313,6 +313,9 @@ let mutable private simClockUs = 0L
 let deadlineInUs (u: int64<us>) : Deadline = simClockUs + int64 u
 let deadlineInMs (m: int64<ms>) : Deadline = simClockUs + int64 m * 1000L
 let deadlinePassed (d: Deadline) : bool = simClockUs >= d
+let deadlineNever : Deadline = System.Int64.MaxValue
+let deadlineEarliest (a: Deadline) (b: Deadline) = min a b
+let getMyPid () = 0 // direct boot probe, no process scheduler
 let spinUs (u: int64<us>) : unit = simClockUs <- simClockUs + int64 u
 
 // Logging & panic
@@ -336,6 +339,10 @@ let pciCapFind (_b: Bdf) (_capId: int) : int<regoff> = 0x50<regoff>
 let pciRd16 (_b: Bdf) (_off: int<regoff>) : int = 0
 let pciWr16 (_b: Bdf) (_off: int<regoff>) (_v: int) : unit = ()
 let pciIntxDisable (_b: Bdf) : unit = ()
+let pciIntxRoute _ (_b: Bdf) = -1 // MSI controller, no IOAPIC
+let ioapicBindIntx _ (_w: IrqWait) = false
+let ioapicRearmIntx _ (_w: IrqWait) = failwith "unexpected INTx rearm"
+let ioapicUnbindIntx _ (_w: IrqWait) = failwith "unexpected INTx release"
 let pciBarOf (_b: Bdf) (_idx: int) : int64 = 0L
 let barIsMem (_bar: int64) : bool = false
 let barMap (_bar: int64) : MmioBase = 0L
@@ -437,6 +444,7 @@ let bdevComplete (m: int) (st: int) : unit = msgCompletions.[m] <- st
 type RecvEndpoint = int
 type SendEndpoint = int
 type SyncEvent =
+    | Never
     | Recv of int
     | WaitIrq of IrqWait
     | Choose of SyncEvent * SyncEvent

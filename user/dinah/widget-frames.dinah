@@ -47,6 +47,7 @@ object {
     mask = 0; dirty = true
     scene.frame(320,144,place)
   }
+  animating() { moving }
   frame(now) {
     if !dirty && !moving { return }
     var i = 0

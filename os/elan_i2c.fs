@@ -114,7 +114,10 @@ let elanReset (s: ElanState) =
     putS " ack="
     if ack = 1 then putS "ok" else putS "MISSING"
     nl ()
-    ack
+    if w = 0 then
+        putS "[ELAN] No RESET completion IRQ; touchpad disabled\n"
+        0
+    else ack
 
 let elanDescriptors (s: ElanState) =
     let d = i2cReadRegister s.Device.Controller s.Device.Config.Address 0x0001 30<bytes>
@@ -185,7 +188,6 @@ let elanPrintIds (s: ElanState) =
 // Return the native protocol state once the pad is in absolute mode.
 let elanInit (d: TouchpadDevice) outputs =
     let s = elanState d outputs
-    tpdIrqSetup d
     if elanReset s = 0 then None
     elif elanDescriptors s = 0 then None
     else
@@ -275,10 +277,10 @@ let private elanTrackPoint (s: ElanState) rep =
                 inputSend tx INPUT_BTN 7 2 0
         if not full || edges &&& (~~~buttons) <> 0 then inputSend tx INPUT_SYN 7 0 0
 
-// one report: 1 = got one, 0 = nothing pending, -1 = I2C error
+// Same result codes as tpdReadInput.
 let elanReadReport (s: ElanState) =
     let ctl = s.Device.Controller
-    if i2cXfer ctl s.Device.Config.Address 0<bytes> 34<bytes> <> 0 then
+    if i2cReadInput ctl s.Device.Config.Address 34<bytes> <> 0 then
         s.Errors <- s.Errors + 1
         padDiscontinuity s.Gesture
         -1
@@ -298,18 +300,7 @@ let elanReadReport (s: ElanState) =
             0
         else
             s.OtherReports <- s.OtherReports + 1
-            1
-
-let elanDrain (s: ElanState) =
-    let before = s.Frames
-    let mutable more = 1
-    let mutable g = 0
-    while more = 1 && g < 16 do
-        inputBackoff s.Outputs
-        more <- elanReadReport s
-        g <- g + 1
-    tpdIrqDone s.Device
-    s.Frames <> before
+            2
 
 let elanStatus (s: ElanState) =
     putS "[ELAN] status: frames="
@@ -330,4 +321,4 @@ let elanStatus (s: ElanState) =
     putd s.Device.Controller.Timeouts
     putS " dropped="
     putd s.InputDrops
-    nl ()
+    tpdInputStats s.Device

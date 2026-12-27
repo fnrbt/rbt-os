@@ -34,6 +34,9 @@ let ptrWrite64 (addr: int64) (value: int64) : unit = hostPut addr (System.BitCon
 // Unused intrinsics still come from the real prelude.
 let memCopyWords (dst: int64) (src: int64) (nWords: int) : unit =
     for w in 0 .. nWords - 1 do ptrWrite64 (dst + int64 w * 8L) (ptrRead64 (src + int64 w * 8L))
+let memFill32 (dst: int64) (value: int) (count: int) =
+    for i in 0 .. count - 1 do ptrWrite32 (dst + 4L * int64 i) value
+let cpuOr64 (dst: int64) (mask: int64) = ptrWrite64 dst (ptrRead64 dst ||| mask)
 let cpuXchg64 (addr: int64) (value: int64) : int64 =
     let old = ptrRead64 addr
     ptrWrite64 addr value
@@ -211,7 +214,7 @@ let main () : int64 =
     let k = pageAllocK ()
     pageFreeK k
     pageFreeP p
-    int64 (pageMapIdentityRangeP p 8192 + logTailStartK logPersistBase 16384 3 4)
+    int64 (pageMapIdentityRangeP p 8192) + logTailStartK logPersistBase 16384 3L 4
 EOF
 printf '%s\n' "${layers[@]}" "${W#"$R"/}/main.fs" > "$W/files.txt"
 efi=$(B_ROOT="$R" B_EFI_COMPILER=rbt "$B" path efi --files-from "$W/files.txt")

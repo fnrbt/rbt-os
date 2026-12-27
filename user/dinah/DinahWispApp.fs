@@ -7,7 +7,7 @@ module DinahWispApp
 // - Renders crisp anti-aliased UI via Rbt.Renderer (Raster backend) +
 //   WebFont.scalableFace from FontsBuf with NotoSans fallback.
 // - Responsive layout targets both desktop (760x480) and mobile portrait (390x656).
-// - Polls Containers/1 (ps, logs, restart) strictly over its delegated
+// - Queries Containers/1 (ps, logs, restart) strictly over its delegated
 //   WebNet endpoint and triggers Browser focus via integer LaunchRing IPC.
 // - Zero ambient globals, zero ambient sockets or filesystem access.
 
@@ -70,7 +70,6 @@ type private UiState =
       mutable LogLines: string[]
       mutable StatusText: string
       mutable StatusOk: bool
-      mutable LastAutoRetryMs: int64
       mutable Dirty: bool }
 
 // ============================================================================
@@ -385,7 +384,7 @@ let private renderUi (st: UiState) : Framebuffer =
             else "Connecting to vmnet control agent..."
         let sub =
             if st.Connected then "Click Refresh to query Containers/1 again."
-            else "Waiting for 10.0.100.2:23750 (auto-retry every 2s)"
+            else "Click Refresh to reconnect to 10.0.100.2:23750."
         cmds <- cmds @ textCmd st.BoldFonts 12.5 (float (inX + 16)) (float (rowStartY + 32)) colInk headline
         cmds <- cmds @ textCmd st.RegFonts 11.0 (float (inX + 16)) (float (rowStartY + 52)) colMuted sub
     else
@@ -522,15 +521,8 @@ let private renderUi (st: UiState) : Framebuffer =
 let private presentUi (surface: RawSurface.Client) (st: UiState) : bool =
     let frame = renderUi st
     st.Dirty <- false
-    RawSurface.presentWith surface (fun h _len ->
-        let dst = bufAddrPtr h
-        if kIsNull dst then false
-        else
-            let px = frame.Px
-            let count = min (st.WinW * st.WinH) px.Length
-            for i = 0 to count - 1 do
-                kWr32 dst (i * 4<bytes>) (int px.[i])
-            true)
+    RawSurface.presentWith surface (fun h length ->
+        RawSurface.copyPixels h frame.Px (length / 4))
 
 let private hitTest (hits: ResizeArray<HitBox>) (x: int) (y: int) : HitBox option =
     let mutable found = None
@@ -646,7 +638,6 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
               LogLines = [||]
               StatusText = if netReady then "Syncing..." else "offline mode"
               StatusOk = netReady
-              LastAutoRetryMs = int64 (nowMs ())
               Dirty = true }
 
         refreshContainers activeNet cfg st
@@ -656,10 +647,14 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
         let mutable pointerX = 0
         let mutable pointerY = 0
         let mutable running = true
+        let mutable refocus = false
         while running do
-            let ev = RawSurface.poll surface
+            let ev = RawSurface.pollUntil surface deadlineNever
             match ev.Scalar with
             | -1 | 0x06000000 -> running <- false
+            | 0x05000001 ->
+                if refocus && not st.Connected && netReady then refreshContainers activeNet cfg st
+                refocus <- false
             | s when (s >>> 24) = 0x02 ->
                 pointerX <- s &&& 0xFFF
                 pointerY <- (s >>> 12) &&& 0xFFF
@@ -696,6 +691,7 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                     elif b.Id >= HitRestartBase then
                         restartContainer activeNet cfg b.Name st
             | BtnLeftUp | FocusOut ->
+                if ev.Scalar = FocusOut then refocus <- true
                 if st.PressedId <> HitNone then
                     st.PressedId <- HitNone
                     st.Dirty <- true
@@ -707,13 +703,6 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                     st.LogLines <- [||]
                     st.Dirty <- true
             | _ -> ()
-
-            // Auto-retry every ~2s if initially unreachable
-            if not st.Connected && netReady then
-                let now = int64 (nowMs ())
-                if now - st.LastAutoRetryMs >= 2000L then
-                    st.LastAutoRetryMs <- now
-                    refreshContainers activeNet cfg st
 
             if st.Dirty then
                 presentUi surface st |> ignore

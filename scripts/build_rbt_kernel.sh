@@ -34,6 +34,12 @@ while read -r path rest; do
                 *) continue ;;
             esac ;;
     esac
+    if [[ $path == os/kernel.fs ]]; then
+        case $profile in
+            net|webnet) files+=("$ROOT/os/ndtest.fs") ;;
+            firmware) files+=("$ROOT/os/wifitest.fs") ;;
+        esac
+    fi
     if [[ $profile == tcp && $path == os/kernel.fs ]]; then files+=("$ROOT/scripts/rbt_tcp6_probe.fs"); fi
     files+=("$ROOT/$path")
 done < "$ROOT/os/files.txt"

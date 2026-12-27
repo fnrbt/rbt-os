@@ -495,13 +495,17 @@ let pciFindCap (bus: int) (dev: int) (func: int) (capId: int) = int (pciCapFind 
 
 // Print one PCI function
 let pciPrintDev (bus: int) (dev: int) (func: int) (id: int) =
-    putS "  "
+    putS "[PCI] "
     putx16 (id &&& 0xFFFF); putc 58; putx16 ((id >>> 16) &&& 0xFFFF)  // vid:did
     let classCode = pciRead32 bus dev func 0x08
     putS " cl="
     putx8 ((classCode >>> 24) &&& 0xFF); putc 46; putx8 ((classCode >>> 16) &&& 0xFF)
     putS " dev="
     putd bus; putc 58; putd dev; putc 46; putd func
+    putS " rev="; putx8 (classCode &&& 255)
+    if pciRead32 bus dev func 0x0c &&& 0x007F0000 = 0 then
+        let sub = pciRead32 bus dev func 0x2c
+        putS " sub="; putx16 (sub &&& 0xFFFF); putc 58; putx16 ((sub >>> 16) &&& 0xFFFF)
     let bar0 = pciRead32 bus dev func 0x10 &&& ~~~3
     if bar0 <> 0 then
         putS " bar0="
@@ -636,6 +640,7 @@ let kbcReset () =
 let private acpiRebootRegisters supported space address value =
     cpuCli ()
     putS "[PWR] reboot\n"
+    serialFlushTerminal ()
     acpiResetViaReg supported space address value
     kbcReset ()
     ioWr8 (ioPortOf 0xCF9) 0<regoff> 0x02
@@ -678,6 +683,7 @@ let private acpiPoweroffRegisters pm1a pm1b smi enable ta tb =
     if ta >= 0 && pm1a <> ioPortOf 0 then
         acpiEnterModeRegisters pm1a smi enable
         cpuCli ()
+        serialFlushTerminal ()
         acpiSleepWrite pm1a ta
         acpiSleepWrite pm1b tb
         pwrSpin 1000000

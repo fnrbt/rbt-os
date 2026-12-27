@@ -68,6 +68,7 @@ let private encOpenReply (resp: int) (sid: int) (backend: int) =
             false
 
 let encFreeSession (s: KPtr) =
+    if esG s SS_BACKEND = ENC_BACKEND_QEMU then qeCloseFinish (esQe s)
     if esG s SS_BACKEND = ENC_BACKEND_VDENC then vdClose (esVd s)
     let b1 = esG s SS_CTXB
     let b2 = esG s SS_REC0B
@@ -138,11 +139,11 @@ let private encEmitBits (s: KPtr) (seq: int) (ob: int) (pts: int64) (len: int) (
     if len > 0 then esS s SS_BYTES (esG s SS_BYTES + len)
 
 let private encDrainQemu (s: KPtr) =
-    let mutable go = true
-    while go do
+    let mutable budget = 16
+    while budget > 0 && qeOutputReady (esQe s) do
         let struct (ob, len, typ, pts, seq) = qeNextAu (esQe s)
-        if ob = 0 then go <- false
-        else encEmitBits s seq ob pts len typ 0 0 0
+        if ob <> 0 || len < 0 then encEmitBits s seq ob pts len typ 0 0 0
+        budget <- budget - 1
 
 let encOpen (s: KPtr) (qemuBar: KPtr) (msg: int) =
     let mutable o = kStruct<EncOpen> (msgPayloadK msg)
@@ -300,9 +301,9 @@ let encClose (s: KPtr) (reason: int) =
         let until = deadlineInUs 30000000L<us>
         while not (qeCloseReady (esQe s)) && not (deadlinePassed until) do
             encDrainQemu s
-            syncUntil Never (deadlineInUs 2000L<us>) |> ignore
+            if not (qeOutputReady (esQe s)) && not (qeCloseReady (esQe s)) then
+                syncUntil (qeWake ()) until |> ignore
         encDrainQemu s
-        qeCloseFinish (esQe s)
     let m = encMsgNew ENC_EV_END_HDR
     if m > 0 then
         let mutable r = kStruct<EncEvEnd> (msgPayloadK m)
@@ -339,16 +340,21 @@ let encSvcProc (conn: int, qemuBar: KPtr) =
         let req = esG s SS_REQ
         let v =
             if esG s SS_USED = 1 then
-                let waitUs =
-                    if esG s SS_BACKEND = ENC_BACKEND_QEMU && qeInFlight (esQe s) then 2000L<us>
-                    else 1000000L<us>
-                syncUntil (Choose(Recv conn, Wrap(Recv req, fun m -> -m))) (deadlineInUs waitUs)
+                let owner = procIdentityForSerial (esG s SS_OWNER)
+                if int64 owner = 0L then 0
+                else
+                    let commands = Choose(Recv conn, Wrap(Recv req, fun m -> -m))
+                    let work =
+                        if esG s SS_BACKEND <> ENC_BACKEND_QEMU then commands
+                        else
+                            let completion = if qeOutputReady (esQe s) then Always 1 else qeWake ()
+                            Choose(commands, Wrap(completion, fun _ -> 0))
+                    syncUntil (Choose(Wrap(Retired owner, fun _ -> 0), work)) deadlineNever
             else sync (Recv conn) 0
-        if v = NOT_READY then
+        if v = 0 then
             if req <> 0 && procSerialAlive (esG s SS_OWNER) = 0 then encFreeSession s
+        elif v < 0 then encHandle s (-v)
         else
-            if v < 0 then encHandle s (-v)
-            elif v > 0 then
-                if encMsgOk v ENC_OPEN_HDR = 1 then encOpen s qemuBar v
-                msgRelease v
+            if encMsgOk v ENC_OPEN_HDR = 1 then encOpen s qemuBar v
+            msgRelease v
         if esG s SS_USED = 1 && esG s SS_BACKEND = ENC_BACKEND_QEMU then encDrainQemu s

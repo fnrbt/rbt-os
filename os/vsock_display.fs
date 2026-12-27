@@ -734,7 +734,7 @@ let vsockDisplayProc ((capture: CaptureClientPorts, inputTx: SendEndpoint), (hos
                                     else
                                         let _ = VirtioVsock.vsockPollRx s rxScratch hdrScratch
                                         if s.State = VirtioVsock.Connecting then
-                                            syncUntil Never (deadlineInUs 10000L<us>) |> ignore
+                                            VirtioVsock.vsockWait Never waitDl |> ignore
                                 connected <- (s.State = VirtioVsock.Connected)
                         | None -> ()
 
@@ -768,7 +768,7 @@ let vsockDisplayProc ((capture: CaptureClientPorts, inputTx: SendEndpoint), (hos
                                     if s.State = VirtioVsock.Connected then
                                         let _ = vdPumpHost s dec inputTx hostTmp rxScratch hdrScratch
                                         if s.State = VirtioVsock.Connected then
-                                            let fw = syncUntil (endpointRecvEvent capture.RecorderFrames) (deadlineInUs 5000L<us>)
+                                            let fw = trySync (endpointRecvEvent capture.RecorderFrames)
                                             if fw = ENDPOINT_CLOSED || fw = 0 then
                                                 stop <- true
                                             elif fw <> NOT_READY then
@@ -788,6 +788,8 @@ let vsockDisplayProc ((capture: CaptureClientPorts, inputTx: SendEndpoint), (hos
                                                     pingDue <- deadlineInUs 1000000L<us>
                                                 else
                                                     VirtioVsock.guestResetStream s
+                                            else
+                                                VirtioVsock.vsockWait (EndpointReadable capture.RecorderFrames) pingDue |> ignore
 
                             putS "[VSOCK-DISP] disconnected\n"
                     vdCaptureCall capture captureStop |> ignore

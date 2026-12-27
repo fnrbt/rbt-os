@@ -167,6 +167,12 @@ let private apInitLocal (tb: KPtr) =
     regWr32 lapicMmio 0x3E0<regoff> 0x0B
     regWr32 lapicMmio 0x320<regoff> (0x10000 ||| 48)
     regWr32 lapicMmio 0x380<regoff> 0
+    regWr32 lapicMmio 0x80<regoff> 0
+    regWr32 lapicMmio 0x350<regoff> 0x10000
+    regWr32 lapicMmio 0x370<regoff> 0x10000
+    let apMaxLvt = (regRd32 lapicMmio 0x30<regoff> >>> 16) &&& 0xFF
+    if apMaxLvt >= 4 then regWr32 lapicMmio 0x340<regoff> 0x10000
+    if apMaxLvt >= 5 then regWr32 lapicMmio 0x330<regoff> 0x10000
     let cpu = cpuIndex ()
     if hwReadMsr 0x277 <> kRd64 tb 0x2A8<bytes> then kernelPanic "AP PAT mismatch"
     kWr32 tb (apStartupSlot cpu) apArrived
@@ -194,9 +200,11 @@ let apIcrWait () =
     if (regRd32 lapicMmio 0x300<regoff> &&& 0x1000) <> 0 then kernelPanic "AP ICR timeout"
 
 let apSend (id: int) (cmd: int) =
+    let enabled = irqSaveDisable ()
     apIcrWait ()
     regWr32 lapicMmio 0x310<regoff> (id <<< 24)
     regWr32 lapicMmio 0x300<regoff> cmd
+    irqRestore enabled
 
 let apPrepareCpu (tb: KPtr) (id: int) =
     let cpu = cpuIndexFor id
@@ -263,11 +271,11 @@ let bootAPs () =
         elif acpiCpuCount = 0 then
             // All-excluding-self broadcast; excess APs stay parked in the
             // trampoline until a block is published for their APIC ID.
-            apIcrWait (); regWr32 lapicMmio 0x300<regoff> 0xC4500
+            apSend 0 0xC4500
             spinUs 10000L<us>
-            apIcrWait (); regWr32 lapicMmio 0x300<regoff> (0xC4600 ||| vector)
+            apSend 0 (0xC4600 ||| vector)
             spinUs 200L<us>
-            apIcrWait (); regWr32 lapicMmio 0x300<regoff> (0xC4600 ||| vector)
+            apSend 0 (0xC4600 ||| vector)
             let mutable limit = apStartupDeadline ()
             let mutable failed = false
             while not (deadlinePassed limit) && smpCpusOnline < rtMaxCpus && not failed do
@@ -283,6 +291,68 @@ let bootAPs () =
 
 let apSignalReady () =
     if apTramp <> kptrNull then kWr32 apTramp 0x300<bytes> 1
+
+// Isolated two-CPU boot diagnostic. BSP stays outside its scheduler so a
+// dead AP cannot evade the watchdog, nor can BSP timers hide a missing IPI.
+let private idleProbeWorker (requests: int, replies: int, irq: IrqWait) =
+    let reply n =
+        if ringTryWrite replies n <> 1 then kernelPanic "[IDLE] reply"
+    reply 0
+    for n in 1 .. 128 do
+        if syncUntil (Recv requests) deadlineNever <> n then kernelPanic "[IDLE] ring"
+        reply n
+    if syncUntil (WaitIrq irq) deadlineNever <> 1 then kernelPanic "[IDLE] IRQ"
+    let deadline = deadlineInMs 5L<ms>
+    syncUntil Never deadline |> ignore
+    if not (deadlinePassed deadline) then kernelPanic "[IDLE] early timeout"
+    reply 129
+
+let idleProbe () =
+    bootAPs ()
+    if smpCpusOnline <> 2 then kernelPanic "[IDLE] requires two CPUs"
+    let bell = rtIdleDoorbell 1
+    let awaitHalt () =
+        let until = deadlineInMs 1000L<ms>
+        while kRd64 bell 0<bytes> <> 2L do
+            if deadlinePassed until then kernelPanic "[IDLE] AP failed to arm"
+            cpuRelax ()
+    let requests = ringCreate 2
+    let replies = ringCreate 2
+    if requests = 0 || replies = 0 then kernelPanic "[IDLE] rings"
+    let expect n =
+        let until = deadlineInMs 1000L<ms>
+        let mutable result = ringTryRead replies
+        while result = NOT_READY && not (deadlinePassed until) do
+            cpuRelax ()
+            result <- ringTryRead replies
+        if result <> n then kernelPanic "[IDLE] lost wake"
+    let irq = irqWaitAlloc ()
+    let deliver = stubInstall "idle-irq" [| 0xCDuy; byte (int (irqWaitVector irq)); 0xC3uy |] []
+    apSignalReady ()
+    awaitHalt ()
+    let count = kRd64 procTimerCounter 0<bytes>
+    spinUs 5000L<us>
+    if kRd64 procTimerCounter 0<bytes> <> count then kernelPanic "[IDLE] timer without work"
+    let pid = Rt.spawnWith "idle-probe" 1 (heapSize 1048576L<bytes>) 0L<bytes> (requests, replies, irq) idleProbeWorker
+    if int pid = 0 then kernelPanic "[IDLE] spawn"
+    expect 0
+    for n in 1 .. 128 do
+        // Alternate waking a fully armed CPU and racing wait registration.
+        if n % 2 = 1 then awaitHalt ()
+        if ringTryWrite requests n <> 1 then kernelPanic "[IDLE] request"
+        expect n
+    awaitHalt ()
+    let enabled = irqSaveDisable ()
+    callCode0 deliver |> ignore
+    if irqSaveDisable () then kernelPanic "[IDLE] IF changed"
+    irqRestore enabled
+    expect 129
+    awaitHalt ()
+    stubFree deliver
+    if not (irqWaitFree irq true) then kernelPanic "[IDLE] release"
+    ringFree requests
+    ringFree replies
+    putS "[IDLE] PASS quiet spawn ring IRQ deadline\n"
 
 // Suspend from a scheduler boundary, with no process stack selected. Each
 // AP retains its scheduler heap, stack, IDT, GDT/TSS and all proc slots.
@@ -302,6 +372,9 @@ type CpuSleepRegisters = {
     Fs: int64
     Gs: int64
     KernelGs: int64
+    Star: int64
+    Lstar: int64
+    Fmask: int64
     Tsc: int64
 }
 
@@ -309,6 +382,7 @@ let cpuSleepSave () =
     { Apic = hwReadMsr 0x1B; Svr = regRd32 lapicMmio 0xF0<regoff>
       Lvt = regRd32 lapicMmio 0x320<regoff>; Divide = regRd32 lapicMmio 0x3E0<regoff>
       Fs = hwReadMsr 0xC0000100; Gs = hwReadMsr 0xC0000101; KernelGs = hwReadMsr 0xC0000102
+      Star = hwReadMsr 0xC0000081; Lstar = hwReadMsr 0xC0000082; Fmask = hwReadMsr 0xC0000084
       Tsc = hwReadMsr 0x10 }
 
 let cpuSleepRestore (saved: CpuSleepRegisters) (floor: int64) =
@@ -317,6 +391,11 @@ let cpuSleepRestore (saved: CpuSleepRegisters) (floor: int64) =
     hwWriteMsr 0xC0000100 saved.Fs
     hwWriteMsr 0xC0000101 saved.Gs
     hwWriteMsr 0xC0000102 saved.KernelGs
+    // The wake trampoline restores EFER.SCE, but reset clears the syscall
+    // gate. Restore each CPU's selectors, target and flag mask before STI.
+    hwWriteMsr 0xC0000081 saved.Star
+    hwWriteMsr 0xC0000082 saved.Lstar
+    hwWriteMsr 0xC0000084 saved.Fmask
     hwWriteMsr 0x1B saved.Apic
     regWr32 lapicMmio 0xF0<regoff> saved.Svr
     regWr32 lapicMmio 0x3E0<regoff> saved.Divide
@@ -429,7 +508,9 @@ let apSleepStart (phys: PAddr) (ids: int[]) =
 let apSleepCpus (group: ApSleepGroup) = Array.map (fun target -> target.Cpu) group.Targets
 
 let apSleepPark (group: ApSleepGroup) =
-    for target in group.Targets do kWr32 target.Context cpuSleepPhase cpuSleepRequest
+    for target in group.Targets do
+        kWr32 target.Context cpuSleepPhase cpuSleepRequest
+        rtWakeIdleCpu target.Cpu
     let until = deadlineInMs 1000L<ms>
     for target in group.Targets do apSleepAwait target.Context cpuSleepParked until
 
@@ -593,8 +674,8 @@ let panicNativeFrameOk (p: int64) (previous: int64) =
             p >= panicNativeStackLow && p <= panicNativeStackHigh - 16L
         else
             let rsp = panicA 168
-            panicA 152 &&& 3L = 0L && p >= rsp && p - rsp < 1048576L
-    p > previous && p &&& 7L = 0L && inStack &&
+            p >= rsp && p - rsp < 1048576L
+    panicA 152 &&& 3L = 0L && p > previous && p &&& 7L = 0L && inStack &&
     panicNativeMapped p && panicNativeMapped (p + 15L)
 
 let panicDrawBacktrace () =
@@ -664,38 +745,78 @@ let panicNativeSerialText (s: string) =
         panicPutByte (strByteAt s i)
         i <- i + 1
 
-let panicNativeSerialReg (name: string) (off: int) =
-    panicNativeSerialText name
-    panicPutByte 61
-    panicPutHex (panicA off)
-    panicPutByte 32
+let private panicReg (capture: bool) (name: string) (off: int) =
+    if capture then
+        LogCrash.text name
+        LogCrash.putByte 61
+        LogCrash.hex (panicA off)
+        LogCrash.putByte 32
+    else
+        panicNativeSerialText name
+        panicPutByte 61
+        panicPutHex (panicA off)
+        panicPutByte 32
 
-let panicNativeSerialReport () =
-    panicNativeSerialReg "RIP" 144; panicNativeSerialReg "CS" 152
-    panicNativeSerialReg "RFLAGS" 160; panicPutByte 10
-    panicNativeSerialReg "RSP" 168; panicNativeSerialReg "SS" 176
-    panicNativeSerialReg "CR2" 184; panicNativeSerialReg "CR3" 192; panicPutByte 10
-    panicNativeSerialReg "RAX" 0; panicNativeSerialReg "RBX" 24
-    panicNativeSerialReg "RCX" 8; panicNativeSerialReg "RDX" 16; panicPutByte 10
-    panicNativeSerialReg "RSI" 48; panicNativeSerialReg "RDI" 56
-    panicNativeSerialReg "RBP" 40; panicNativeSerialReg "R8" 64; panicPutByte 10
-    panicNativeSerialReg "R9" 72; panicNativeSerialReg "R10" 80
-    panicNativeSerialReg "R11" 88; panicNativeSerialReg "R12" 96; panicPutByte 10
-    panicNativeSerialReg "R13" 104; panicNativeSerialReg "R14" 112
-    panicNativeSerialReg "R15" 120; panicPutByte 10
-    panicNativeSerialText "backtrace: "
-    panicPutHex (panicA 144)
+let private panicEol capture =
+    if capture then LogCrash.line () else panicPutByte 10
+
+let private panicReport (capture: bool) =
+    panicReg capture "RIP" 144; panicReg capture "CS" 152
+    panicReg capture "RFLAGS" 160; panicEol capture
+    panicReg capture "RSP" 168; panicReg capture "SS" 176
+    panicReg capture "CR2" 184; panicReg capture "CR3" 192; panicEol capture
+    panicReg capture "RAX" 0; panicReg capture "RBX" 24
+    panicReg capture "RCX" 8; panicReg capture "RDX" 16; panicEol capture
+    panicReg capture "RSI" 48; panicReg capture "RDI" 56
+    panicReg capture "RBP" 40; panicReg capture "R8" 64; panicEol capture
+    panicReg capture "R9" 72; panicReg capture "R10" 80
+    panicReg capture "R11" 88; panicReg capture "R12" 96; panicEol capture
+    panicReg capture "R13" 104; panicReg capture "R14" 112
+    panicReg capture "R15" 120; panicEol capture
+    if not capture then
+        panicNativeSerialText "backtrace: "
+        panicPutHex (panicA 144)
     let mutable fp = panicA 40
     let mutable previous = 0L
     let mutable n = 1
     while n < 12 && panicNativeFrameOk fp previous do
         let p = kptrOf fp
-        panicPutByte 32
-        panicPutHex (kRd64 p 8<bytes>)
+        let pc = kRd64 p 8<bytes>
+        if capture then
+            LogCrash.text "return="; LogCrash.hex pc; LogCrash.line ()
+        else
+            panicPutByte 32
+            panicPutHex pc
         previous <- fp
         fp <- kRd64 p 0<bytes>
         n <- n + 1
-    panicPutByte 10
+    if not capture then panicPutByte 10
+
+let private panicCapture (cpu: int) (pid: int) =
+    if pid <> 0 then
+        let recp = kptrOf (rtProcRec pid)
+        panicNativeStackLow <- kRd64 recp 40<bytes>
+        panicNativeStackHigh <- panicNativeStackLow + (kRd64 recp 48<bytes> - 1L) * 4096L
+    else
+        panicNativeStackLow <- 0L
+        panicNativeStackHigh <- 0L
+    if logCrashBase <> kptrNull then
+        LogCrash.beginReport cpu pid
+        panicReg true "vector" 128; panicReg true "error" 136; LogCrash.line ()
+        if panicA 128 = 255L then
+            LogCrash.text "software panic: "
+            let mutable i = 0
+            while i < panicNativeMessageLen do
+                let b = kRd8 panicNativeMessage (i * 1<bytes>)
+                LogCrash.putByte (if b < 32 then 32 else b)
+                i <- i + 1
+            LogCrash.line ()
+        panicReport true
+        LogCrash.finish ()
+
+let private panicCurrentPid () =
+    let slot = putcSlot 0
+    if slot < processSlotCount then slot else 0
 
 let mutable private panicKeyboardGsi = 0
 let panicNativeWaitKey () =
@@ -717,6 +838,9 @@ let panicNativeWaitKey () =
 
 [<NoAlloc>]
 let panicNativeEntry (vector: int64) (saved: int64) : int64 =
+    // Other CPUs may have stopped while owning the console. Even the
+    // reboot/poweroff hotkeys must stay on the emergency path.
+    panicActive <- 1
     let sf = kptrOf saved
     // Copy the original registers before any report code may fault.
     let mutable i = 0
@@ -738,16 +862,11 @@ let panicNativeEntry (vector: int64) (saved: int64) : int64 =
     let ctx =
         if kRd64 sf 152<bytes> &&& 3L = 3L then 0L
         else rtCtxOfR14 (kRd64 sf 24<bytes>)
-    let pid = int (procOfContext ctx)
-    if pid <> 0 then
-        let recp = kptrOf (rtProcRec pid)
-        panicNativeStackLow <- kRd64 recp 40<bytes>
-        panicNativeStackHigh <- panicNativeStackLow + (kRd64 recp 48<bytes> - 1L) * 4096L
-    else
-        panicNativeStackLow <- 0L
-        panicNativeStackHigh <- 0L
-    panicNativeSerialReport ()
-    panicDrawAll (getLapicId ()) pid
+    let pid = if ctx = 0L then panicCurrentPid () else int (procOfContext ctx)
+    let cpu = getLapicId ()
+    panicCapture cpu pid
+    panicReport false
+    panicDrawAll cpu pid
     gpuPanicFlush ()
     panicNativeSerialText "press R to reboot, P to power off (PS/2 keyboard)\n"
     panicNativeWaitKey ()
@@ -755,22 +874,24 @@ let panicNativeEntry (vector: int64) (saved: int64) : int64 =
 
 [<NoAlloc>]
 let panicNativeSoftware (message: int64) (length: int64) : int64 =
+    panicActive <- 1
     // kernelPanic owns the same first-fault lock as the exception stubs.
     regWr32 lapicMmio 0x300<regoff> 0x000C4400
-    kZero panicArea 256<bytes>
     kWr64 panicArea 128<bytes> 255L
+    kWr64 panicArea 168<bytes> (panicA 32)
     panicNativeMessage <- kptrOf message
     panicNativeMessageLen <- int length
-    panicNativeStackLow <- 0L
-    panicNativeStackHigh <- 0L
+    let cpu = getLapicId ()
+    let pid = panicCurrentPid ()
+    panicCapture cpu pid
     panicNativeSerialText "\n*** KERNEL PANIC: "
     let mutable i = 0
     while i < panicNativeMessageLen do
         panicPutByte (kRd8 panicNativeMessage (i * 1<bytes>))
         i <- i + 1
     panicPutByte 10
-    let slot = putcSlot 0
-    panicDrawAll (getLapicId ()) (if slot < processSlotCount then slot else 0)
+    panicReport false
+    panicDrawAll cpu pid
     gpuPanicFlush ()
     panicNativeSerialText "press R to reboot, P to power off (PS/2 keyboard)\n"
     panicNativeWaitKey ()
@@ -785,17 +906,35 @@ let panicInit () =
     for i in 32 * 16 .. 127 * 16 - 1 do
         kWr8 panicArea ((2048 + i) * 1<bytes>) fontGlyphs.[i]
     panicKeyboardGsi <- acpiIsoGsi.[1]
-    rtInstallPanicReport (fsharpEntry2 "panicReport" (fun v p -> panicNativeEntry v p))
-    let softwareEntry = fsharpEntry2 "panicSoftware" (fun msg len -> panicNativeSoftware msg len)
-    // SysV arguments survive the switch to the same emergency stack used by
-    // exceptions; the F# entry runs on its registered kernel heap.
+    rtInstallPanicReport (fsharpEntry2 "panicReport" panicNativeEntry)
+    let softwareEntry = fsharpEntry2 "panicSoftware" panicNativeSoftware
+    // RDI = panicArea+512, RSI = length. Capture the SysV hook's actual
+    // register state before the thunk changes heap or stack. Only the return
+    // PC is read from the old stack. No instruction before PUSHFQ alters flags.
+    let template =
+        [| 0x48uy; 0x89uy; 0x87uy; 0uy; 0xFEuy; 0xFFuy; 0xFFuy    // save RAX at +0
+           0x48uy; 0x89uy; 0xE0uy                                 // RAX = original RSP
+           0x48uy; 0x8Duy; 0xA7uy; 0x80uy; 0xFEuy; 0xFFuy; 0xFFuy // RSP = area+128
+           0x41uy; 0x57uy; 0x41uy; 0x56uy; 0x41uy; 0x55uy; 0x41uy; 0x54uy
+           0x41uy; 0x53uy; 0x41uy; 0x52uy; 0x41uy; 0x51uy; 0x41uy; 0x50uy
+           0x57uy; 0x56uy; 0x55uy; 0x50uy; 0x53uy; 0x52uy; 0x51uy // GPRs 15..1
+           0x48uy; 0x8Buy; 0uy
+           0x48uy; 0x89uy; 0x87uy; 0x90uy; 0xFEuy; 0xFFuy; 0xFFuy // return RIP at +144
+           0x48uy; 0xBCuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy // emergency stack
+           0x9Cuy; 0x58uy
+           0x48uy; 0x89uy; 0x87uy; 0xA0uy; 0xFEuy; 0xFFuy; 0xFFuy // RFLAGS
+           0x8Cuy; 0x8Fuy; 0x98uy; 0xFEuy; 0xFFuy; 0xFFuy         // CS
+           0x8Cuy; 0x97uy; 0xB0uy; 0xFEuy; 0xFFuy; 0xFFuy         // SS
+           0x0Fuy; 0x20uy; 0xD0uy
+           0x48uy; 0x89uy; 0x87uy; 0xB8uy; 0xFEuy; 0xFFuy; 0xFFuy // CR2
+           0x0Fuy; 0x20uy; 0xD8uy
+           0x48uy; 0x89uy; 0x87uy; 0xC0uy; 0xFEuy; 0xFFuy; 0xFFuy // CR3
+           0x48uy; 0x83uy; 0xE4uy; 0xF0uy
+           0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+           0xFFuy; 0xD0uy; 0xFAuy; 0xF4uy; 0xEBuy; 0xFDuy |]
     let softwareStub =
-        stubInstall "panicSoftwareStack"
-            [| 0x48uy; 0xBCuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
-               0x48uy; 0x83uy; 0xE4uy; 0xF0uy
-               0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
-               0xFFuy; 0xD0uy; 0xFAuy; 0xF4uy; 0xEBuy; 0xFDuy |]
-            [ (2<bytes>, int64 (excEmergencyStackTop ())); (16<bytes>, int64 softwareEntry) ]
+        stubInstall "panicSoftwareStack" template
+            [ (52<bytes>, int64 (excEmergencyStackTop ())); (107<bytes>, int64 softwareEntry) ]
     panicHookMsg <- kAdd panicArea 512<bytes>
     panicHookCode <- kptrOfCode softwareStub
 

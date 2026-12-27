@@ -8,6 +8,16 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#if __STDC_HOSTED__
+#include <threads.h>
+#include <time.h>
+struct rbt_host_wait {
+    mtx_t lock;
+    cnd_t changed;
+};
+#else
+#include "../dotnet-pal/rbt_pal.h"
+#endif
 
 /* --------------------------------------------------------------------------
  * Internal helpers
@@ -49,6 +59,12 @@ static uint64_t get_now_ns(const rbt_posix_ctx_t *ctx) {
             return ns;
         }
     }
+#if __STDC_HOSTED__
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC)) return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#else
+    if (rbt_pal_clock_now_ns(&ns) == 0) return ns;
+#endif
     return 0;
 }
 
@@ -362,19 +378,102 @@ typedef struct rbt_pipe {
     size_t  len;
     uint32_t readers;
     uint32_t writers;
-    int     lock;
+#if __STDC_HOSTED__
+    mtx_t lock;
+#else
+    uint32_t lock;
+#endif
 } rbt_pipe_t;
 
-static void pipe_lock(rbt_pipe_t *p) {
-    while (__atomic_exchange_n(&p->lock, 1, __ATOMIC_ACQUIRE) != 0) {
-#if defined(__x86_64__)
-        __asm__ volatile ("pause");
+#if __STDC_HOSTED__
+static void pipe_lock(rbt_pipe_t *p) { mtx_lock(&p->lock); }
+static void pipe_unlock(rbt_pipe_t *p) { mtx_unlock(&p->lock); }
+#else
+static void pipe_lock(rbt_pipe_t *p) { rbt_pal_mutex_lock(&p->lock); }
+static void pipe_unlock(rbt_pipe_t *p) { rbt_pal_mutex_unlock(&p->lock); }
 #endif
-    }
+
+static void pipe_free(rbt_pipe_t *p) {
+#if __STDC_HOSTED__
+    mtx_destroy(&p->lock);
+#endif
+    free(p);
 }
 
-static void pipe_unlock(rbt_pipe_t *p) {
-    __atomic_store_n(&p->lock, 0, __ATOMIC_RELEASE);
+/* Snapshot before looking at descriptors. Register before comparing the
+ * generation again, so an intervening transition cannot strand a waiter. */
+static uint32_t io_snapshot(const rbt_posix_ctx_t *ctx) {
+    return __atomic_load_n(&ctx->io_generation, __ATOMIC_SEQ_CST);
+}
+
+static void io_changed(rbt_posix_ctx_t *ctx) {
+    __atomic_add_fetch(&ctx->io_generation, 1U, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&ctx->io_waiters, __ATOMIC_SEQ_CST)) return;
+#if __STDC_HOSTED__
+    mtx_lock(&ctx->host_wait->lock);
+    cnd_broadcast(&ctx->host_wait->changed);
+    mtx_unlock(&ctx->host_wait->lock);
+#else
+    (void)rbt_pal_futex_wake(&ctx->io_generation, UINT32_MAX);
+#endif
+}
+
+static int64_t net_snapshot(const rbt_posix_ctx_t *ctx, int timeout_ms) {
+#if __STDC_HOSTED__
+    (void)ctx;
+    (void)timeout_ms;
+    return -1;
+#else
+    return timeout_ms && ctx->cfg.socket_ops ? rbt_pal_net_generation() : -1;
+#endif
+}
+
+/* Return 1 to rescan, 0 for a stopped clock, -1 on interruption/error.
+ * UINT64_MAX means no descriptor timer or caller deadline. */
+static int io_wait(rbt_posix_ctx_t *ctx, uint32_t seen, int64_t net, uint64_t due) {
+    uint64_t ns = UINT64_MAX;
+    if (due != UINT64_MAX) {
+        uint64_t now = get_now_ns(ctx);
+        if (now >= due) return 1;
+        ns = due - now;
+    }
+    int result = 1;
+    __atomic_add_fetch(&ctx->io_waiters, 1U, __ATOMIC_SEQ_CST);
+#if __STDC_HOSTED__
+    (void)net;
+    struct rbt_host_wait *w = ctx->host_wait;
+    if (ns != UINT64_MAX && ctx->cfg.sleep_ns) {
+        /* An injected virtual clock advances directly to the next deadline. */
+        if (io_snapshot(ctx) == seen) {
+            uint64_t now = get_now_ns(ctx);
+            ctx->cfg.sleep_ns(ctx->cfg.sleep_user, ns);
+            if (io_snapshot(ctx) == seen && get_now_ns(ctx) == now) result = 0;
+        }
+    } else {
+        mtx_lock(&w->lock);
+        if (io_snapshot(ctx) == seen) {
+            int rc;
+            if (ns == UINT64_MAX) rc = cnd_wait(&w->changed, &w->lock);
+            else {
+                struct timespec ts;
+                timespec_get(&ts, TIME_UTC);
+                uint64_t total = (uint64_t)ts.tv_nsec + ns % 1000000000ULL;
+                ts.tv_sec += (time_t)(ns / 1000000000ULL + total / 1000000000ULL);
+                ts.tv_nsec = (long)(total % 1000000000ULL);
+                rc = cnd_timedwait(&w->changed, &w->lock, &ts);
+            }
+            if (rc != thrd_success && rc != thrd_timedout) result = set_err(ctx, EIO);
+        }
+        mtx_unlock(&w->lock);
+    }
+#else
+    uint64_t timeout = ns == UINT64_MAX ? 0 : ns;
+    int rc = net < 0 ? rbt_pal_futex_wait(&ctx->io_generation, seen, timeout)
+                     : rbt_pal_futex_wait_io(&ctx->io_generation, seen, timeout, net);
+    if (rc < 0 && errno != EAGAIN && errno != ETIMEDOUT) result = set_err(ctx, errno);
+#endif
+    __atomic_sub_fetch(&ctx->io_waiters, 1U, __ATOMIC_SEQ_CST);
+    return result;
 }
 
 typedef struct rbt_eventfd {
@@ -479,9 +578,7 @@ static void ofd_release(rbt_posix_ctx_t *ctx, rbt_ofd_t *ofd) {
                 if (p->readers > 0) p->readers--;
                 bool do_free = (p->readers == 0 && p->writers == 0);
                 pipe_unlock(p);
-                if (do_free) {
-                    free(p);
-                }
+                if (do_free) pipe_free(p);
             }
             break;
         case RBT_FD_PIPE_W:
@@ -491,9 +588,7 @@ static void ofd_release(rbt_posix_ctx_t *ctx, rbt_ofd_t *ofd) {
                 if (p->writers > 0) p->writers--;
                 bool do_free = (p->readers == 0 && p->writers == 0);
                 pipe_unlock(p);
-                if (do_free) {
-                    free(p);
-                }
+                if (do_free) pipe_free(p);
             }
             break;
         case RBT_FD_EVENTFD:
@@ -821,6 +916,20 @@ int rbt_posix_init(rbt_posix_ctx_t *ctx, const rbt_posix_cfg_t *cfg) {
     ctx->ns.cwd[0] = '/';
     ctx->ns.cwd[1] = '\0';
     ctx->fds.next_ofd_id = 1;
+#if __STDC_HOSTED__
+    struct rbt_host_wait *w = malloc(sizeof(*w));
+    if (!w) return set_err(ctx, ENOMEM);
+    if (mtx_init(&w->lock, mtx_plain) != thrd_success) {
+        free(w);
+        return set_err(ctx, ENOMEM);
+    }
+    if (cnd_init(&w->changed) != thrd_success) {
+        mtx_destroy(&w->lock);
+        free(w);
+        return set_err(ctx, ENOMEM);
+    }
+    ctx->host_wait = w;
+#endif
     ctx->initialized = true;
     clear_err(ctx);
     return 0;
@@ -849,6 +958,11 @@ void rbt_posix_destroy(rbt_posix_ctx_t *ctx) {
         memset(m, 0, sizeof(*m));
     }
     ctx->ns.mount_count = 0;
+#if __STDC_HOSTED__
+    cnd_destroy(&ctx->host_wait->changed);
+    mtx_destroy(&ctx->host_wait->lock);
+    free(ctx->host_wait);
+#endif
     ctx->initialized = false;
 }
 
@@ -1388,7 +1502,9 @@ int64_t rbt_posix_read(rbt_posix_ctx_t *ctx, int fd, void *buf, size_t count) {
         case RBT_FD_PIPE_R: {
             rbt_pipe_t *p = ofd->pipe;
             if (!p) return set_err64(ctx, EIO);
+            if (count == 0) return 0;
             for (;;) {
+                uint32_t seen = io_snapshot(ctx);
                 pipe_lock(p);
                 if (p->len > 0) {
                     size_t take = count < p->len ? count : p->len;
@@ -1402,6 +1518,7 @@ int64_t rbt_posix_read(rbt_posix_ctx_t *ctx, int fd, void *buf, size_t count) {
                     p->head = (p->head + take) % RBT_POSIX_PIPE_BUF_SIZE;
                     p->len -= take;
                     pipe_unlock(p);
+                    io_changed(ctx);
                     clear_err(ctx);
                     return (int64_t)take;
                 }
@@ -1411,10 +1528,8 @@ int64_t rbt_posix_read(rbt_posix_ctx_t *ctx, int fd, void *buf, size_t count) {
                     clear_err(ctx);
                     return 0; /* EOF */
                 }
-                if ((ofd->status_flags & RBT_O_NONBLOCK) != 0U || !ctx->cfg.sleep_ns) {
-                    return set_err64(ctx, EAGAIN);
-                }
-                ctx->cfg.sleep_ns(ctx->cfg.sleep_user, 1000000ULL);
+                if (ofd->status_flags & RBT_O_NONBLOCK) return set_err64(ctx, EAGAIN);
+                if (io_wait(ctx, seen, -1, UINT64_MAX) < 0) return -1;
             }
         }
         case RBT_FD_EVENTFD: {
@@ -1424,6 +1539,7 @@ int64_t rbt_posix_read(rbt_posix_ctx_t *ctx, int fd, void *buf, size_t count) {
             if (e->counter == 0) return set_err64(ctx, EAGAIN);
             uint64_t val = e->semaphore ? 1ULL : e->counter;
             e->counter -= val;
+            io_changed(ctx);
             memcpy(buf, &val, sizeof(val));
             clear_err(ctx);
             return (int64_t)sizeof(val);
@@ -1436,6 +1552,7 @@ int64_t rbt_posix_read(rbt_posix_ctx_t *ctx, int fd, void *buf, size_t count) {
             if (t->pending == 0) return set_err64(ctx, EAGAIN);
             uint64_t val = t->pending;
             t->pending = 0;
+            io_changed(ctx);
             memcpy(buf, &val, sizeof(val));
             clear_err(ctx);
             return (int64_t)sizeof(val);
@@ -1507,6 +1624,7 @@ int64_t rbt_posix_write(rbt_posix_ctx_t *ctx, int fd, const void *buf, size_t co
             }
             p->len += put;
             pipe_unlock(p);
+            io_changed(ctx);
             clear_err(ctx);
             return (int64_t)put;
         }
@@ -1520,6 +1638,7 @@ int64_t rbt_posix_write(rbt_posix_ctx_t *ctx, int fd, const void *buf, size_t co
             uint64_t max_val = UINT64_MAX - 1ULL;
             if (val > max_val - e->counter) return set_err64(ctx, EAGAIN);
             e->counter += val;
+            if (val != 0) io_changed(ctx);
             clear_err(ctx);
             return (int64_t)sizeof(val);
         }
@@ -2005,6 +2124,7 @@ int rbt_posix_close(rbt_posix_ctx_t *ctx, int fd) {
     ctx->fds.slots[fd].ofd = NULL;
     ctx->fds.slots[fd].fd_flags = 0;
     ofd_release(ctx, ofd);
+    io_changed(ctx);
     clear_err(ctx);
     return 0;
 }
@@ -2035,6 +2155,7 @@ int rbt_posix_dup2(rbt_posix_ctx_t *ctx, int oldfd, int newfd) {
     ofd->refcount++;
     ctx->fds.slots[newfd].ofd = ofd;
     ctx->fds.slots[newfd].fd_flags = 0; /* POSIX: dup2 clears FD_CLOEXEC */
+    io_changed(ctx);
     clear_err(ctx);
     return newfd;
 }
@@ -2092,6 +2213,12 @@ int rbt_posix_pipe2(rbt_posix_ctx_t *ctx, int fds[2], uint32_t flags) {
 
     rbt_pipe_t *p = (rbt_pipe_t *)calloc(1, sizeof(*p));
     if (!p) return set_err(ctx, ENOMEM);
+#if __STDC_HOSTED__
+    if (mtx_init(&p->lock, mtx_plain) != thrd_success) {
+        free(p);
+        return set_err(ctx, ENOMEM);
+    }
+#endif
     p->readers = 1;
     p->writers = 1;
 
@@ -2103,7 +2230,7 @@ int rbt_posix_pipe2(rbt_posix_ctx_t *ctx, int fds[2], uint32_t flags) {
     if (!r_ofd || !w_ofd) {
         free(r_ofd);
         free(w_ofd);
-        free(p);
+        pipe_free(p);
         return set_err(ctx, ENOMEM);
     }
     r_ofd->pipe = p;
@@ -2234,6 +2361,7 @@ int rbt_posix_timerfd_settime(rbt_posix_ctx_t *ctx, int fd, uint32_t flags,
         if (val_ns > UINT64_MAX - now) return set_err(ctx, EINVAL);
         t->next_expire_ns = now + val_ns;
     }
+    io_changed(ctx);
     clear_err(ctx);
     return 0;
 }
@@ -2247,17 +2375,21 @@ static int16_t check_ofd_readiness(const rbt_posix_ctx_t *ctx, rbt_ofd_t *ofd, i
     switch (ofd->kind) {
         case RBT_FD_PIPE_R:
             if (ofd->pipe) {
+                pipe_lock(ofd->pipe);
                 if ((req & RBT_POLLIN) && ofd->pipe->len > 0) rev |= RBT_POLLIN;
                 if (ofd->pipe->writers == 0) rev |= RBT_POLLHUP;
+                pipe_unlock(ofd->pipe);
             }
             break;
         case RBT_FD_PIPE_W:
             if (ofd->pipe) {
+                pipe_lock(ofd->pipe);
                 if (ofd->pipe->readers == 0) {
                     rev |= RBT_POLLERR;
                 } else if ((req & RBT_POLLOUT) && ofd->pipe->len < RBT_POSIX_PIPE_BUF_SIZE) {
                     rev |= RBT_POLLOUT;
                 }
+                pipe_unlock(ofd->pipe);
             }
             break;
         case RBT_FD_EVENTFD:
@@ -2301,36 +2433,34 @@ static int16_t check_ofd_readiness(const rbt_posix_ctx_t *ctx, rbt_ofd_t *ofd, i
     return rev;
 }
 
-static uint64_t next_timer_wait_ns(const rbt_ofd_t *ofd,
-                                   uint64_t now, uint64_t max_wait) {
-    if (ofd->kind == RBT_FD_TIMERFD && ofd->timerfd &&
-        ofd->timerfd->next_expire_ns > now) {
-        uint64_t delta = ofd->timerfd->next_expire_ns - now;
-        if (delta < max_wait) return delta;
+static uint64_t next_timer_deadline(const rbt_ofd_t *ofd, uint64_t due) {
+    if (ofd->kind == RBT_FD_TIMERFD && ofd->timerfd && !ofd->timerfd->pending) {
+        uint64_t expiry = ofd->timerfd->next_expire_ns;
+        if (expiry && expiry < due) return expiry;
     }
-    return max_wait;
+    return due;
+}
+
+static uint64_t poll_deadline(const rbt_posix_ctx_t *ctx, int timeout_ms) {
+    if (timeout_ms < 0) return UINT64_MAX;
+    if (timeout_ms == 0) return 0;
+    uint64_t start = get_now_ns(ctx);
+    uint64_t delay = (uint64_t)timeout_ms * 1000000ULL;
+    return delay < UINT64_MAX - start ? start + delay : UINT64_MAX - 1;
 }
 
 int rbt_posix_poll(rbt_posix_ctx_t *ctx, rbt_pollfd_t *fds, size_t nfds, int timeout_ms) {
     if (!ctx || !ctx->initialized) return set_err(ctx, EINVAL);
     if (nfds > 0 && !fds) return set_err(ctx, EINVAL);
 
-    uint64_t start_ns = get_now_ns(ctx);
-    uint64_t deadline_ns = 0;
-    bool has_deadline = false;
-    if (timeout_ms >= 0) {
-        uint64_t t_ns = (uint64_t)timeout_ms * 1000000ULL;
-        if (t_ns <= UINT64_MAX - start_ns) {
-            deadline_ns = start_ns + t_ns;
-            has_deadline = true;
-        }
-    }
+    uint64_t deadline_ns = poll_deadline(ctx, timeout_ms);
 
     for (;;) {
         int ready = 0;
-        uint64_t now = get_now_ns(ctx);
-        uint64_t sleep_step = has_deadline && deadline_ns > now ? (deadline_ns - now) : 1000000ULL;
-        if (sleep_step > 10000000ULL) sleep_step = 10000000ULL;
+        uint32_t seen = io_snapshot(ctx);
+        int64_t net = net_snapshot(ctx, timeout_ms);
+        uint64_t due = deadline_ns;
+        bool sockets = false;
 
         for (size_t i = 0; i < nfds; i++) {
             fds[i].revents = 0;
@@ -2341,30 +2471,25 @@ int rbt_posix_poll(rbt_posix_ctx_t *ctx, rbt_pollfd_t *fds, size_t nfds, int tim
                 ready++;
                 continue;
             }
+            if (ofd->kind == RBT_FD_SOCKET) sockets = true;
             fds[i].revents = check_ofd_readiness(ctx, ofd, fds[i].events);
             if (fds[i].revents != 0) {
                 ready++;
             } else if (fds[i].events & RBT_POLLIN) {
-                sleep_step = next_timer_wait_ns(ofd, now, sleep_step);
+                due = next_timer_deadline(ofd, due);
             }
         }
 
-        if (ready > 0 || timeout_ms == 0 || !ctx->cfg.sleep_ns) {
+        if (ready > 0 || timeout_ms == 0) {
             clear_err(ctx);
             return ready;
         }
-        if (has_deadline && now >= deadline_ns) {
+        if (deadline_ns != UINT64_MAX && get_now_ns(ctx) >= deadline_ns) {
             clear_err(ctx);
             return 0;
         }
-        if (sleep_step == 0) sleep_step = 1;
-        ctx->cfg.sleep_ns(ctx->cfg.sleep_user, sleep_step);
-        uint64_t after = get_now_ns(ctx);
-        if (after == now) {
-            /* Guard against a non-advancing clock callback. */
-            clear_err(ctx);
-            return 0;
-        }
+        int rc = io_wait(ctx, seen, sockets ? net : -1, due);
+        if (rc <= 0) return rc;
     }
 }
 
@@ -2425,6 +2550,7 @@ int rbt_posix_epoll_ctl(rbt_posix_ctx_t *ctx, int epfd, int op, int fd,
             ep->entries[free_slot].ofd_id = target->id;
             ep->entries[free_slot].events = event->events;
             ep->entries[free_slot].data = event->data;
+            io_changed(ctx);
             clear_err(ctx);
             return 0;
         case RBT_EPOLL_CTL_MOD:
@@ -2434,11 +2560,13 @@ int rbt_posix_epoll_ctl(rbt_posix_ctx_t *ctx, int epfd, int op, int fd,
             ep->entries[match].data = event->data;
             ep->entries[match].last_reported = 0;
             ep->entries[match].oneshot_disabled = false;
+            io_changed(ctx);
             clear_err(ctx);
             return 0;
         case RBT_EPOLL_CTL_DEL:
             if (match == RBT_POSIX_MAX_EPOLL_EV) return set_err(ctx, ENOENT);
             memset(&ep->entries[match], 0, sizeof(ep->entries[match]));
+            io_changed(ctx);
             clear_err(ctx);
             return 0;
         default:
@@ -2472,22 +2600,14 @@ int rbt_posix_epoll_wait(rbt_posix_ctx_t *ctx, int epfd,
     if (!events || maxevents <= 0) return set_err(ctx, EINVAL);
 
     rbt_epoll_t *ep = ep_ofd->epoll;
-    uint64_t start_ns = get_now_ns(ctx);
-    uint64_t deadline_ns = 0;
-    bool has_deadline = false;
-    if (timeout_ms >= 0) {
-        uint64_t t_ns = (uint64_t)timeout_ms * 1000000ULL;
-        if (t_ns <= UINT64_MAX - start_ns) {
-            deadline_ns = start_ns + t_ns;
-            has_deadline = true;
-        }
-    }
+    uint64_t deadline_ns = poll_deadline(ctx, timeout_ms);
 
     for (;;) {
         int out_n = 0;
-        uint64_t now = get_now_ns(ctx);
-        uint64_t sleep_step = has_deadline && deadline_ns > now ? (deadline_ns - now) : 1000000ULL;
-        if (sleep_step > 10000000ULL) sleep_step = 10000000ULL;
+        uint32_t seen = io_snapshot(ctx);
+        int64_t net = net_snapshot(ctx, timeout_ms);
+        uint64_t due = deadline_ns;
+        bool sockets = false;
 
         for (size_t i = 0; i < RBT_POSIX_MAX_EPOLL_EV && out_n < maxevents; i++) {
             rbt_epoll_entry_t *ent = &ep->entries[i];
@@ -2500,6 +2620,7 @@ int rbt_posix_epoll_wait(rbt_posix_ctx_t *ctx, int epfd,
                 continue;
             }
 
+            if (target->kind == RBT_FD_SOCKET) sockets = true;
             int16_t req = epoll_to_poll(ent->events);
             int16_t rev = check_ofd_readiness(ctx, target, req);
             uint32_t ev = poll_to_epoll(rev);
@@ -2518,25 +2639,20 @@ int rbt_posix_epoll_wait(rbt_posix_ctx_t *ctx, int epfd,
                     ent->oneshot_disabled = true;
                 }
             } else if (ent->events & RBT_EPOLLIN) {
-                sleep_step = next_timer_wait_ns(target, now, sleep_step);
+                due = next_timer_deadline(target, due);
             }
         }
 
-        if (out_n > 0 || timeout_ms == 0 || !ctx->cfg.sleep_ns) {
+        if (out_n > 0 || timeout_ms == 0) {
             clear_err(ctx);
             return out_n;
         }
-        if (has_deadline && now >= deadline_ns) {
+        if (deadline_ns != UINT64_MAX && get_now_ns(ctx) >= deadline_ns) {
             clear_err(ctx);
             return 0;
         }
-        if (sleep_step == 0) sleep_step = 1;
-        ctx->cfg.sleep_ns(ctx->cfg.sleep_user, sleep_step);
-        uint64_t after = get_now_ns(ctx);
-        if (after == now) {
-            clear_err(ctx);
-            return 0;
-        }
+        int rc = io_wait(ctx, seen, sockets ? net : -1, due);
+        if (rc <= 0) return rc;
     }
 }
 

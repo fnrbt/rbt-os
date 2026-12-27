@@ -384,7 +384,7 @@ let gpeScanWake () =
 // SCI pin: the ISO's flags; "conforming" means level/active-low for the SCI.
 let private sciRoute (isoGsi: int[]) (sci: AcpiSci) =
     let io = sci.Ioapic
-    if sciIrq >= 0 && io <> mmioOf 0L then
+    if sciIrq > 0 && io <> mmioOf 0L then
         let gsi = if sciIrq < 16 then isoGsi.[sciIrq] else sciIrq
         let flags = if sciIrq < 16 then sci.IsaFlags.[sciIrq] else 0
         let idx = gsi - sci.GsiBase
@@ -401,18 +401,20 @@ let private sciRoute (isoGsi: int[]) (sci: AcpiSci) =
             sciRedir <- redir
             ioapicWriteRegAt io reg (redir ||| 0x10000)
             ioapicWriteRegAt io (reg + 1<regoff>) (rtLapicId () <<< 24)
-            ioapicWriteRegAt io reg redir
 
 let private pm1EnOff () = int sciPm1Len / 2 * 1<regoff>
 let sciInit mode fadt isoGsi sci =
     sciReadFadt fadt
     acpiEnterMode mode
+    // Reserve the masked pin before enabling any event source.
+    sciRoute isoGsi sci
+    if sciIoIdx < 0 then putS "[acpi] No SCI route; fixed events and GPEs disabled, requests available\n"
     // fixed events: all off and clear, then the buttons ACPI owns
     if sciPm1a <> noPort && sciPm1Len >= 4<bytes> then
         ioWr16 sciPm1a (pm1EnOff ()) 0
         ioWr16 sciPm1a 0<regoff> 0xFFFF
         let en = (if sciFixedPwr <> 0 then 0x100 else 0) ||| (if sciFixedSlp <> 0 then 0x200 else 0)
-        ioWr16 sciPm1a (pm1EnOff ()) en
+        if sciIoIdx >= 0 then ioWr16 sciPm1a (pm1EnOff ()) en
     // GPEs: disable + clear all, then enable runtime ones (ACPICA
     // AcpiEvInitializeGpeBlock + AcpiUpdateAllGpes)
     let mutable g = 0
@@ -424,11 +426,10 @@ let sciInit mode fadt isoGsi sci =
     gpeScanWake ()
     g <- 0
     while g < sciGpeCount do
-        if (gpeKind.[g] = 1 || gpeKind.[g] = 2) && gpeWake.[g] = 0 then
+        if sciIoIdx >= 0 && (gpeKind.[g] = 1 || gpeKind.[g] = 2) && gpeWake.[g] = 0 then
             gpeOn.[g] <- 1
             gpeSetEnable g 1
         g <- g + 1
-    sciRoute isoGsi sci
     putS "[acpi] SCI irq="
     putd sciIrq
     putS " gsi="
@@ -540,7 +541,7 @@ let sciPoll (sci: AcpiSci) =
 
 let reqGpeRegister (tx: SendEndpoint) (m: AcpiPacket) =
     let g = acpiRead32 m 16
-    if g < 0 || g >= 256 || gpePort g false = noPort then acpiWrite32 m 4 -1
+    if sciIoIdx < 0 || g < 0 || g >= 256 || gpePort g false = noPort then acpiWrite32 m 4 -1
     else
         gpeKind.[g] <- 3
         gpePortTx.[g] <- tx
@@ -1031,7 +1032,11 @@ let quiesceSend (i: int) (target: int) =
         else qPend.[i] <- h
 let quiesceAck (i: int) (elapsed: int64<ms>) =
     let r = endpointTryRecv qReturn.[i]
-    if r > 0 && acpiAcceptPacket qReturn.[i] r then
+    if r = ENDPOINT_CLOSED then
+        qPend.[i] <- 0
+        putQName i
+        putS ": channel closed, skipped\n"
+    elif r > 0 && acpiAcceptPacket qReturn.[i] r then
         if r = qPend.[i] && acpiRead32 (acpiPacket r) 0 = 16 then
             qPend.[i] <- 0
             putQName i
@@ -1055,7 +1060,7 @@ let quiescePending () : int =
     let mutable n = 0
     let mutable i = 0
     while i < qN do
-        n <- n + qPend.[i]
+        if qPend.[i] <> 0 then n <- n + 1
         i <- i + 1
     n
 let quiesceGroup (order: int) (target: int) =
@@ -1071,7 +1076,14 @@ let quiesceGroup (order: int) (target: int) =
             if qPend.[j] <> 0 then quiesceAck j elapsed
             j <- j + 1
         quiesceExpire elapsed
-        if quiescePending () > 0 then syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+        if quiescePending () > 0 then
+            let mutable replies = Never
+            let mutable deadline = deadlineNever
+            for k = 0 to qN - 1 do
+                if qPend.[k] <> 0 then
+                    replies <- Choose (EndpointReadable qReturn.[k], replies)
+                    deadline <- deadlineEarliest deadline (deadlineAtUs (t0 + msToUs qTmo.[k]))
+            syncUntil replies deadline |> ignore
 let nextOrder (level: int) : int =
     let mutable next = -1
     let mutable i = 0
@@ -1366,9 +1378,21 @@ let setBacklightLevel (level: int) =
         | Backlight.BlErr _ -> -1
     | None -> -1
 
+// Snapshot-only clients must not call AML, open EC sessions, or follow
+// references into the ACPI owner's per-process thermal state.
+let mutable private hottestTenths = -10000
+let mutable private lastWake = 0
+let mutable private sleeping = false
+let powerSnapshot () = struct (hottestTenths, sleeping, lastWake)
+let internal enteringSleep () = sleeping <- true
+let internal recordRtcWake fromS3 =
+    lastWake <- if fromS3 then 3 else 1
+    sleeping <- false
+
 let private serviceThermal boot =
     if zones.Length > 0 then
         let now = int64 (nowMs ())
+        let mutable hottest = -10000
         for i = 0 to zones.Length - 1 do
             let z = zones.[i]
             let before = z.Crossed
@@ -1389,6 +1413,8 @@ let private serviceThermal boot =
                     outPath z.Node
                     putS (if event = 0xF0 then " critical\n" else " hot\n")
                     publishNotify z.Node event
+            if z.Temperature >= 0L then hottest <- max hottest (int (z.Temperature - z.Offset))
+        hottestTenths <- hottest
 
 let private bindThermal () =
     let mutable found = []
@@ -1482,8 +1508,7 @@ let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), 
             | None -> ()
         event
     let mutable evt = requestEvent ()
-    // Poll as well, in case an SCI is lost or the pin cannot be routed.
-    let poll = if sciIoIdx >= 0 then 100L<ms> else 20L<ms>
+    let mutable serviceSci = sciIoIdx >= 0
     while not (acpiGcTripped ()) do
         // One request per connection per slice, even if another client floods.
         yield_ ()
@@ -1503,10 +1528,17 @@ let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), 
             | None -> ()
             i <- i + 1
         if not (acpiGcTripped ()) && rebuild then evt <- requestEvent ()
-        if not (acpiGcTripped ()) && not work then
+        if not (acpiGcTripped ()) && not work && not serviceSci then
             selected.[0] <- -1
-            let h = syncUntil evt (deadlineInMs poll)
+            // _TZP is firmware's requested sampling period. A zero period
+            // means the zone relies solely on Notify.
+            let mutable next = deadlineNever
+            for z in zones do
+                if z.Check || z.Refresh then next <- deadlineInUs 0L<us>
+                elif z.PollMs > 0L then next <- deadlineEarliest next (deadlineAtUs (msToUs (z.DueMs * 1L<ms>)))
+            let h = syncUntil evt next
             let i = selected.[0]
+            if i < 0 && h <> NOT_READY then serviceSci <- true
             if i >= 0 then
                 if h = -2 then
                     ports.[i] <- None
@@ -1521,7 +1553,10 @@ let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), 
                 relistDevices ()
                 bindSupplies ()
                 for z in zones do z.Refresh <- true
-            sciPoll sci
+            // Consume a pending IRQ even when clients keep the service busy.
+            if serviceSci || trySync irq = 1 then
+                sciPoll sci
+                serviceSci <- false
             serviceThermal false
             if refreshSupplies then
                 refreshSupplies <- false

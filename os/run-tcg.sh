@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot fsc OS via UEFI on QEMU TCG (no KVM — full SVM emulation)
+# Boot rbt-os via UEFI on QEMU TCG (no KVM — full SVM emulation)
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -14,7 +14,7 @@ if [ ! -f "$DISK" ]; then
     dd if=/dev/zero of="$DISK" bs=1M count=32 2>/dev/null
 fi
 
-echo "Booting fsc OS (TCG mode — SVM emulated)..."
+echo "Booting rbt-os (TCG mode — SVM emulated)..."
 echo "---"
 
 "$SCRIPT_DIR/../tools/build/b" vm -- qemu-system-x86_64 \

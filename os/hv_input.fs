@@ -200,9 +200,11 @@ let hvInputProc (ring: int) (up: int) (slot: int) (ev: RecvEndpoint) =
         let mutable running = true
         let mutable paused = 0
         let mutable statusPending = false
+        let mutable more = false
         while running do
             st.FromEvent <- false
-            let x = syncUntil (if wired && paused = 0 then wait else control) deadlineNever
+            let events = if wired && paused = 0 then wait else control
+            let x = if more && paused = 0 then trySync events else syncUntil events deadlineNever
             let msg = if st.FromEvent then 0 else hvRingUnpack x
             if st.FromEvent then
                 if x >= 8 && x <= int vinMaxRecord && x &&& 3 = 0 &&
@@ -239,9 +241,11 @@ let hvInputProc (ring: int) (up: int) (slot: int) (ev: RecvEndpoint) =
             elif x = (VIO_CODE_NOTIFY ||| 1) then statusPending <- true
             if running && paused = 0 then
                 let status = if statusPending then vinStatus statusq else 0
-                statusPending <- false
+                statusPending <- statusPending && bqHasWork statusq = 1
                 let used = if vinFlush st > 0 then 1 else 0
+                more <- statusPending || (st.Count > 0 && bqHasWork page = 1)
                 vioBackendQueuesUsed up slot (used ||| (if status > 0 then 2 else 0))
+                if more then yield_ ()
         if int64 ev <> 0L then endpointCloseRecv ev |> ignore
         pageFreeK page
         vioBackendSend up slot VIO_CODE_GONE

@@ -32,6 +32,7 @@ WORKDIR /src
 
 COPY user/dotnet-pal/rbt_pal.h user/dotnet-pal/rbt_pal.c /src/user/dotnet-pal/
 COPY user/libc/ /src/user/libc/
+COPY user/gpu-c/ /src/user/gpu-c/
 COPY tools/rbt-posix-sdk/rbt-posix.ld tools/rbt-posix-sdk/rbt-cc /src/tools/rbt-posix-sdk/
 
 RUN set -eu; \
@@ -71,6 +72,9 @@ RUN set -eu; \
         "$BUILD/rbt_posix_sig.o" \
         "$BUILD/rbt_posix_global.o" \
         "$BUILD/rbt_musl_bridge.o"; \
+    sh /src/user/gpu-c/build.sh "$BUILD/gpu-c"; \
+    cp -r "$BUILD/gpu-c/include/." "$SDK/include/"; \
+    cp -a "$BUILD/gpu-c/lib/libEGL.so"* "$BUILD/gpu-c/lib/libGLESv2.so"* "$BUILD/gpu-c/lib/libvulkan.so"* "$SDK/lib/"; \
     rm -rf "$BUILD" /src
 
 # Optional musl 1.2.5 sysroot:

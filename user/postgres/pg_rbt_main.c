@@ -336,6 +336,15 @@ static int pg_net_listen(void *cap_ctx, int64_t handle, int backlog) {
     return 0;
 }
 
+/* The PAL session is shared by all sockets. A reply drained by another
+ * RPC between our read and our wait also advances this generation. */
+static int pg_wait_net(int64_t generation) {
+    uint32_t word = 0;
+    if (generation < 0) return -EIO;
+    if (rbt_pal_futex_wait_io(&word, 0, 0, generation) == 0) return 0;
+    return pal_neg_errno();
+}
+
 static int64_t pg_net_accept(void *cap_ctx, int64_t handle,
                              rbt_sockaddr_storage_t *out_addr, rbt_socklen_t *inout_addrlen,
                              bool nonblock) {
@@ -343,6 +352,7 @@ static int64_t pg_net_accept(void *cap_ctx, int64_t handle,
     uint32_t peer_ip = 0U;
     uint16_t peer_port = 0U;
     for (;;) {
+        int64_t generation = nonblock ? -1 : rbt_pal_net_generation();
         int64_t csock = rbt_pal_net_tcp_accept(RBT_PAL_NET_CAP_DEFAULT, handle, &peer_ip, &peer_port);
         if (csock >= 0) {
             pg_net_track_t *t = net_track_alloc(csock);
@@ -362,9 +372,8 @@ static int64_t pg_net_accept(void *cap_ctx, int64_t handle,
         if (err != -EAGAIN || nonblock) {
             return err;
         }
-#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
-        pg_sleep_ns(NULL, 2000000ULL);
-#endif
+        err = pg_wait_net(generation);
+        if (err < 0) return err;
     }
 }
 
@@ -378,6 +387,7 @@ static int64_t pg_net_send(void *cap_ctx, int64_t handle,
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0U;
     while (sent < len) {
+        int64_t generation = nonblock ? -1 : rbt_pal_net_generation();
         int64_t n = rbt_pal_net_tcp_send(RBT_PAL_NET_CAP_DEFAULT, handle, p + sent, len - sent);
         if (n > 0) {
             sent += (size_t)n;
@@ -388,10 +398,8 @@ static int64_t pg_net_send(void *cap_ctx, int64_t handle,
         }
         int err = pal_neg_errno();
         if (err == -EAGAIN && !nonblock) {
-#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
-            pg_sleep_ns(NULL, 1000000ULL);
-#endif
-            continue;
+            err = pg_wait_net(generation);
+            if (err == 0) continue;
         }
         return (sent > 0U) ? (int64_t)sent : (int64_t)err;
     }
@@ -406,6 +414,7 @@ static int64_t pg_net_recv(void *cap_ctx, int64_t handle,
         return 0;
     }
     for (;;) {
+        int64_t generation = nonblock ? -1 : rbt_pal_net_generation();
         int64_t n = rbt_pal_net_tcp_recv(RBT_PAL_NET_CAP_DEFAULT, handle, buf, len);
         if (n >= 0) {
             return n;
@@ -414,9 +423,8 @@ static int64_t pg_net_recv(void *cap_ctx, int64_t handle,
         if (err != -EAGAIN || nonblock) {
             return (int64_t)err;
         }
-#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
-        pg_sleep_ns(NULL, 1000000ULL);
-#endif
+        err = pg_wait_net(generation);
+        if (err < 0) return err;
     }
 }
 
@@ -968,14 +976,9 @@ static int mount_pgdata(bool *out_need_boot) {
 
 static int serve_tcp_5432(void) {
     uint32_t local_ip = 0U, gw_ip = 0U;
-    for (int tries = 0; tries < 200; ++tries) {
-        if (rbt_pal_net_status(RBT_PAL_NET_CAP_DEFAULT, &local_ip, &gw_ip) == 0 && local_ip != 0U) {
-            g_local_ip_host = local_ip;
-            break;
-        }
-#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
-        pg_sleep_ns(NULL, 50000000ULL);
-#endif
+    /* Listen on INADDR_ANY even if DHCP has not assigned an address yet. */
+    if (rbt_pal_net_status(RBT_PAL_NET_CAP_DEFAULT, &local_ip, &gw_ip) == 0) {
+        g_local_ip_host = local_ip;
     }
     printf("[PG17-RBT] Net/1 IP=%u.%u.%u.%u gw=%u.%u.%u.%u\n",
            (g_local_ip_host >> 24) & 0xFFU, (g_local_ip_host >> 16) & 0xFFU,
@@ -1016,7 +1019,10 @@ static int serve_tcp_5432(void) {
         rbt_socklen_t peer_len = (rbt_socklen_t)sizeof(peer);
         int client_fd = rbt_posix_net_accept(&g_net, listen_fd, &peer.sa, &peer_len, 0);
         if (client_fd < 0) {
-            continue;
+            int err = rbt_posix_net_errno(&g_net);
+            if (err == EINTR) continue;
+            printf("[PG17-RBT] FAIL accept (errno=%d)\n", err);
+            return 13;
         }
         uint32_t peer_ip_net = 0U;
         memcpy(&peer_ip_net, peer.sin.sin_addr.s_addr, 4);

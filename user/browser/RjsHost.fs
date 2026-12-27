@@ -130,8 +130,9 @@ let private tryReadFwBytes (fwName: string) (maxPages: int) : byte[] option =
         out
 
 /// Open a browser RVM1 session backed by the shared RjsInstaller and a lazily
-/// spawned ring-3 Js.CompilerWorker connected over unified OsChan (CHN1).
-let openSession
+/// spawned ring-3 Js.CompilerWorker connected over unified OsChan (CHN1),
+/// with optional WebGL2/WebGPU/WebAudio host backend and canvas presentation hook.
+let openSessionWithGpu
     (gate: Ring3Gate)
     (media: FrozenBuf)
     (engineQuery: (byte[] -> (byte[] * byte[] option) option) option)
@@ -139,6 +140,8 @@ let openSession
     (tryGetCachedShm: (string -> (Shm.ShmCap * int) option) option)
     (timerHints: BrowserVmSlots.TimerHintState)
     (fetchAsync: (string -> string -> Result<int * string * byte[], string>) option)
+    (gpuBackend: BrowserVmSlots.GpuHostBackend option)
+    (presentCanvas: (int -> int -> byte[] -> int) option)
     (logFn: string -> unit)
     : Result<VmProbe.RvmSession, string> =
     let rjsWorkerOpt = tryReadFwBytes "opt/fsc/rjs-worker" rjsWorkerMaxPages
@@ -175,7 +178,7 @@ let openSession
     | Ok sess ->
         match rjsSeedOpt with
         | None ->
-            BrowserVmSlots.attachFull sess.State None engineQuery None None timerHints fetchAsync
+            BrowserVmSlots.attachWithGpuAndPresent sess.State None engineQuery None None timerHints fetchAsync gpuBackend presentCanvas
             Ok sess
         | Some (workerElf, seedReq) ->
             // Initialize GlobalLexicalEpoch = 1L at rjsGlobalsBaseVa.
@@ -460,7 +463,7 @@ let openSession
                     (fun cacheEntry mods edges entryIdx -> compileModuleGraph rjsSess cacheEntry mods edges entryIdx)
                     (Platform.RjsInstaller.lookupSourceBase rjsSess)
                     logFn)
-            BrowserVmSlots.attachFull sess.State None engineQuery (Some compileScript) resolverOpt timerHints fetchAsync
+            BrowserVmSlots.attachWithGpuAndPresent sess.State None engineQuery (Some compileScript) resolverOpt timerHints fetchAsync gpuBackend presentCanvas
             sess.OnClose <-
                 Some (fun () ->
                     releasePendingCodeShm ()
@@ -470,6 +473,18 @@ let openSession
                         w.Close ()
                     | None -> ())
             Ok sess
+
+let openSession
+    (gate: Ring3Gate)
+    (media: FrozenBuf)
+    (engineQuery: (byte[] -> (byte[] * byte[] option) option) option)
+    (moduleFetch: (string -> Result<string, string>) option)
+    (tryGetCachedShm: (string -> (Shm.ShmCap * int) option) option)
+    (timerHints: BrowserVmSlots.TimerHintState)
+    (fetchAsync: (string -> string -> Result<int * string * byte[], string>) option)
+    (logFn: string -> unit)
+    : Result<VmProbe.RvmSession, string> =
+    openSessionWithGpu gate media engineQuery moduleFetch tryGetCachedShm timerHints fetchAsync None None logFn
 
 let private hexDigit (n: int) : char =
     if n < 10 then char (48 + n) else char (87 + n)

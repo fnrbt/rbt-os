@@ -215,7 +215,10 @@ let gttIsolation (rr: int) (cid1: int) =
 
 let gttWaitResets (r0: int) =
     let deadline = deadlineInUs 2000000L<us>
-    while gtResets <= r0 && not (deadlinePassed deadline) do yield_ ()
+    let mutable epoch = gpuFenceEpoch ()
+    while gtResets <= r0 && not (deadlinePassed deadline) do
+        syncUntil (gpuFenceEvent epoch) deadline |> ignore
+        epoch <- gpuFenceEpoch ()
     if gtResets > r0 then 1 else 0
 
 // A non-preemptible spinner: hangcheck, engine reset, the job (and the

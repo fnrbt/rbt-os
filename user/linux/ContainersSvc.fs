@@ -21,8 +21,6 @@ let defaultConfig : Config = { Host = "10.0.100.2"; Port = 23750 }
 let private maxResponseBytes = 16384
 let private maxRpcTextBytes = 4096
 let private readTimeoutMs = 5000L<ms>
-let private pollSliceMs = 10L<ms>
-let private errWouldBlock = -11
 
 let private emptyInfo : ContainerInfo =
     { Name = ""
@@ -210,20 +208,18 @@ let query (netEp: NetEndpoint) (cfg: Config) (cmd: string) : Result<string, stri
                 if sendOk then
                     let mutable reading = true
                     while reading && total < maxResponseBytes && not (deadlinePassed readDeadline) do
-                        let n = WebNet.tryRecv sock raw total (maxResponseBytes - total)
+                        let n = WebNet.recvUntil sock raw total (maxResponseBytes - total) readDeadline
                         if n > 0 then
                             total <- total + n
                         elif n = 0 then
                             reading <- false
-                        elif n = errWouldBlock then
-                            syncUntil Never (deadlineEarliest readDeadline (deadlineInMs pollSliceMs)) |> ignore
                         else
                             readErr <- true
                             reading <- false
                 WebNet.close sock
                 if not sendOk then Error "send failed"
-                elif readErr && total = 0 then Error "recv failed"
                 elif total = 0 && deadlinePassed readDeadline then Error "timeout"
+                elif readErr && total = 0 then Error "recv failed"
                 else Ok (stripTrailingCrLf (bytesToString raw total))
 
 let parsePs (raw: string) : ContainerInfo[] =

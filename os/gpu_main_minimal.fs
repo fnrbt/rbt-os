@@ -36,27 +36,6 @@ let private gpuDetectAndBind (root: DisplayRoot) audio =
         gpuDetect root.Displays
         gpuBindDetected audio
 
-let private gpuDisplayRoot () =
-    let gi = bootGopInfo ()
-    let gop =
-        if kIsNull gi then None
-        else Some { Base = paddrOf (kRd64 gi 0<bytes>); Width = kRd32 gi 16<bytes>
-                    Height = kRd32 gi 20<bytes>; Pitch = kRd32 gi 24<bytes> * 4<bytes> }
-    let mutable shared = []
-    let mutable displays = []
-    let mutable aperture = false
-    for i in 0 .. pciCount () - 1 do
-        let vendor = pciVendorOf i
-        let device = pciDeviceOf i
-        if vendor = 0x1AF4 && device = 0x1110 then shared <- pciEntBdf i :: shared
-        if (pciClassOf i >>> 16) = 3 then
-            let bdf = pciEntBdf i
-            if vendor = 0x8086 && not aperture && IntelScanout.generation device <> 0 then
-                intelAperInit bdf
-                aperture <- true
-            if vendor = 0x1002 then amdAperInit bdf device
-            displays <- { Bdf = bdf; Vendor = vendor; Device = device; Revision = pciRevOf i } :: displays
-    { Gop = gop; Shared = List.rev shared; Displays = List.rev displays }
 
 let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, presentation, themeName) =
     let audio = displayAudioState audioPort
@@ -64,6 +43,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
     gpuYieldOff <- 1
     gpuDetectAndBind root audio
     if gpuReady = 1 then
+        gpuReportScanout root.Gop
         gpuScanAddr <- gpuFbK ()
         gpuScanStride <- gpuFbStride
         gpuScanW <- gpuFbWidth
@@ -72,6 +52,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
         if not applications then gfxDemoScene ()
         let renderer = gtStart firmware false 0
         fwClosePort firmware
+        gpuPresentStart renderer
         gpuYieldOff <- 0
         gpuSliceT0 <- int64 (cycles ())
         gpuProc capture ports inputs consoleOutput renderer audio applications () themeName
@@ -125,5 +106,4 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
 
 let gpuPanicFlush () =
     if gpuReady = 1 && gpuBackend = 1 then
-        let _ = vgpuDoFlush 0 0 gpuFbWidth gpuFbHeight
-        ()
+        vgpuPanicPresent ()

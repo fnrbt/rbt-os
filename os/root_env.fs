@@ -461,11 +461,11 @@ let private pair (gate, left, right) =
     stop existing |> ignore
     if boxRefs renderer < 3 then failwith "module lifetime"
     putS "[ENV] shared renderer; accent "; putd old; putS " -> "; putd next; nl ()
-    while not (rtProcRetired child && rtProcRetired dinah) do delayUs 10000
+    waitRetired child deadlineNever |> ignore
+    waitRetired dinah deadlineNever |> ignore
     let limit = deadlineInMs 2000L<ms>
-    while (boxRefs renderer <> 1 || boxRefs accent <> 1 || boxRefs replacement <> 1) && not (deadlinePassed limit) do delayUs 1000
     for image in [| renderer; accent; replacement |] do
-        if boxRefs image <> 1 then failwith "retained module"
+        if not (waitBoxRefs image 1 limit) then failwith "retained module"
         boxRelease image
         if boxRefs image <> 0 then failwith "module unload"
     putS "[ENV] clients retired; modules unloaded\n"

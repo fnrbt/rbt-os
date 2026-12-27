@@ -251,7 +251,7 @@ let internal umInitState (state: KPtr) (root: PAddr) (entry: UserVa) (sp: int64)
 let private umStackTop = int64 umStackVa + int64 pageBytes - 8L
 
 // Call after procInit has installed the timer gate and before starting APs.
-let usermodeInit requireNx storm =
+let usermodeInit requireNx storm qualify =
     let probe = cpuIdOpen ()
     let nx = (cpuIdQuery probe 0x80000000u 0u).Eax >= 0x80000001u &&
              (cpuIdQuery probe 0x80000001u 0u).Edx &&& 0x100000u <> 0u
@@ -260,27 +260,31 @@ let usermodeInit requireNx storm =
     let enabled = nx && hwReadMsr 0xC0000080 &&& 0x800L <> 0L
     if requireNx && not enabled then kernelPanic "component images require NX"
     let dataFlags = if enabled then 7L ||| umNx else 7L
-    let state = umNewTable ()
-    let root = umCreateAddressSpace ()
-    let stack = umNewTable ()
-    let shared = umNewTable ()
-    let elf = umCopyImage helloElf
-    let entry = umLoadElf root elf (helloElfLen * 1<bytes>) dataFlags
-    umFreeImage elf helloElfLen
-    if entry = 0L<userva> then kernelPanic "ring-3 ELF load failed"
-    umMapUserPage root umStackVa (paddrOfKva stack) dataFlags
-    umMapUserPage root umSharedVa (paddrOfKva shared) dataFlags
-    kWr8 shared 0<bytes> 0x69
-    kWr8 shared 1<bytes> 0x70
-    kWr8 shared 2<bytes> 0x63
-    kWr8 shared 3<bytes> 0x21
-    kWr8 shared 4<bytes> 10
-    umInitState state (paddrOfKva root) entry umStackTop 0L
     let gateState = umNewTable ()
     let gate = ring3Install gateState procTimerCounter
     idtSetIst 8<vector> 1
-    { State = state; Root = root; Shared = shared; Gate = gate; OwnsRoot = false
-      WorkerImage = umCopyImage workerElf; Report = 0L<sendendpoint>; Slots = None; DataFlags = dataFlags; Storm = storm }
+    if not qualify then
+        { State = kptrNull; Root = kptrNull; Shared = kptrNull; Gate = gate; OwnsRoot = false
+          WorkerImage = kptrNull; Report = 0L<sendendpoint>; Slots = None; DataFlags = dataFlags; Storm = storm }
+    else
+        let state = umNewTable ()
+        let root = umCreateAddressSpace ()
+        let stack = umNewTable ()
+        let shared = umNewTable ()
+        let elf = umCopyImage helloElf
+        let entry = umLoadElf root elf (helloElfLen * 1<bytes>) dataFlags
+        umFreeImage elf helloElfLen
+        if entry = 0L<userva> then kernelPanic "ring-3 ELF load failed"
+        umMapUserPage root umStackVa (paddrOfKva stack) dataFlags
+        umMapUserPage root umSharedVa (paddrOfKva shared) dataFlags
+        kWr8 shared 0<bytes> 0x69
+        kWr8 shared 1<bytes> 0x70
+        kWr8 shared 2<bytes> 0x63
+        kWr8 shared 3<bytes> 0x21
+        kWr8 shared 4<bytes> 10
+        umInitState state (paddrOfKva root) entry umStackTop 0L
+        { State = state; Root = root; Shared = shared; Gate = gate; OwnsRoot = false
+          WorkerImage = umCopyImage workerElf; Report = 0L<sendendpoint>; Slots = None; DataFlags = dataFlags; Storm = storm }
 
 let private umNativeOutput (shared: KPtr) (arg: int64) =
     if arg = 0xFFL && shared <> kptrNull then
@@ -661,6 +665,13 @@ let private umResumeRing3 gate state hasTeb remaining =
 // Outside the guest exit range and the fault/invalid-exit statuses.
 let private pagerStopped = 513
 
+// Only the boot qualification host has an observer. Never use a slot in
+// the CPU save area for this: it also holds page-fault metadata.
+let mutable private latencyObserver = 0
+let private signalLatencyObserver () =
+    let pid = latencyObserver
+    if pid > 0 then rtSignalWaiter pid
+
 let rec umNativeHostLoop (h: UmHost) =
     let mutable child = 0<pid>
     let mutable completion = 0L<recvendpoint>
@@ -780,9 +791,6 @@ let rec umNativeHostLoop (h: UmHost) =
                         match window, h.Slots with
                         | Some session, Some slots when arg = 0L && kRd64 h.State 32<bytes> = 32L ->
                             result <- WinSurface.request session slots.Exchange 32<bytes>
-                            if result = 0L then
-                                syncUntil Never (deadlineInUs 2000L<us>) |> ignore
-                                doneTurn <- true
                         | _ -> result <- -1L
                     | 0x6aL ->
                         match native with
@@ -829,6 +837,7 @@ let rec umNativeHostLoop (h: UmHost) =
                 elif reason = 2 then
                     let n = kRd64 h.State umNativePreemptsOff + 1L
                     kWr64 h.State umNativePreemptsOff n
+                    if n = 3L && h.WorkerImage <> kptrNull then signalLatencyObserver ()
                     // Regular scheduler telemetry must not scroll user output off screen.
                     // Keep the periodic count for the interrupt-storm progress check.
                     if n < 4L || (h.Storm <> 0 && n &&& 63L = 0L) then
@@ -886,6 +895,7 @@ let rec umNativeHostLoop (h: UmHost) =
     else
         // The latency observer still holds this baseline host's pages.
         kWr64 h.State 1240<bytes> 2L
+        signalLatencyObserver ()
 
     if int64 completion <> 0L then endpointCloseRecv completion |> ignore
     if int64 h.Report <> 0L then endpointTrySend h.Report status |> ignore
@@ -983,8 +993,9 @@ let umNativeLatencyRun ((h, storm): UmHost * int) =
 let umNativeLatency ((h, storm): UmHost * int) =
     // A syscall or a voluntary yield is not evidence of user CPU load.
     // Let the busy loop start before sampling or releasing it via shared+120.
-    while kRd64 h.State umNativePreemptsOff < 3L && kRd64 h.State 1240<bytes> <> 2L do
-        syncUntil Never (deadlineInUs 1000L<us>) |> ignore
+    latencyObserver <- int (selfPid ())
+    waitUntil (fun () -> kRd64 h.State umNativePreemptsOff >= 3L || kRd64 h.State 1240<bytes> = 2L) deadlineNever |> ignore
+    latencyObserver <- 0
     if kRd64 h.State 1240<bytes> <> 2L then umNativeLatencyRun (h, storm)
     if kRd64 h.State 1240<bytes> = 2L then
         umFreeUserTable h.Root 4
@@ -1112,7 +1123,7 @@ let private joinInstance (instance: Running) expect =
     else
         // Completion can precede the final scheduler switch. Never release
         // a loan on a timeout or merely because a process sent its status.
-        while not (rtProcRetired instance.Host) do yield_ ()
+        waitRetired instance.Host deadlineNever |> ignore
         let serial = int (int64 instance.Host >>> 32)
         let mutable ok = endpointSenderForRecv instance.Result = serial
         let status = endpointTryRecv instance.Result
@@ -1462,6 +1473,15 @@ let private ntLaunch gate image instance role session frame =
         NtSession.retire peer
     struct (child, peer)
 
+// Process both sides of a state transition before parking: a request on
+// one lane can satisfy a pending wait on the other without another packet.
+let private ntAwaitPair (left: NtSession.Peer) (right: NtSession.Peer) scratch limit =
+    if left.Pending <> 0<NtStatus.handle> then NtSession.pump left scratch
+    if right.Pending <> 0<NtStatus.handle> then NtSession.pump right scratch
+    if not (left.Closed && right.Closed) then
+        let until = NtSession.nextWake left (NtSession.nextWake right limit)
+        syncUntil (Choose (NtSession.input left, NtSession.input right)) until |> ignore
+
 let private ntHandoff gate image scratch frame =
     let directory = NtObjects.newDirectory 4
     let local = NtObjects.newSession true directory 2 NtStatus.eventRights
@@ -1480,7 +1500,7 @@ let private ntHandoff gate image scratch frame =
             NtSession.pump right scratch
             if not released && left.Pending <> 0<NtStatus.handle> && right.Pending <> 0<NtStatus.handle> then
                 released <- NtObjects.setEvent local go.Handle = NtStatus.success
-            yield_ ()
+            ntAwaitPair left right scratch limit
         let complete = left.Closed && right.Closed
         NtSession.retire left
         NtSession.retire right
@@ -1526,7 +1546,7 @@ let private ntIsolatedRoots gate image scratch =
                             (NtObjects.openEvent a name NtStatus.synchronize).Status = NtStatus.nameNotFound &&
                             NtObjects.pollEvent b goB = NtStatus.timeout &&
                             NtObjects.setEvent b goB = NtStatus.success
-            yield_ ()
+            ntAwaitPair left right scratch limit
         let complete = left.Closed && right.Closed
         NtSession.retire left
         NtSession.retire right
@@ -1552,7 +1572,9 @@ let private ntRunCase gate image scratch role =
         while not peer.Closed && not (deadlinePassed limit) do
             NtSession.pump peer scratch
             if role = 5 && deadlinePassed expire then NtSession.expire peer scratch
-            yield_ ()
+            if not peer.Closed then
+                let until = if role = 5 && not (deadlinePassed expire) then expire else limit
+                syncUntil (NtSession.input peer) (NtSession.nextWake peer until) |> ignore
         let complete = peer.Closed
         NtSession.retire peer
         let ok = joinInstance child (if role = 3 || role = 7 || role = 8 then 270 else 0)
@@ -2067,7 +2089,8 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
             if endpointTrySend replies (allocate ()) <> 1 then
                 ok <- false
                 serving <- false
-        elif pending < 0 && expected = 0 && not complete && word >= 0x39000000 && word <= 0x39000003 then
+        elif pending < 0 && expected = 0 && not complete &&
+             ((word >= 0x39000000 && word <= 0x39000003) || (word >>> 8) = 0x390001) then
             let response =
                 if word = 0x39000003 then
                     if fwcfgFind "opt/fsc/engine-rootless" <> 0 then 1 else 0
@@ -2076,7 +2099,8 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
                     | Some display ->
                         if word = 0x39000001 then 1
                         elif word = 0x39000002 then int (nowMs () - epoch) &&& 0x3fffffff
-                        else desktopPoll display
+                        elif word = 0x39000000 then desktopWait display deadlineNever
+                        else desktopWait display (deadlineInMs (int64 (word &&& 255) * 1L<ms>))
                     | None -> if word = 0x39000001 then 0 else -1
             if interrupted screen then serving <- false
             elif response < 0 || endpointTrySend replies response <> 1 then
@@ -2401,7 +2425,7 @@ let private pagePair gate image profile grants displayA displayB (disks: HvBootD
         struct (ctl, recv, id)
     let join mode (struct (ctl, recv, id)) =
         if int64 id <> 0L then
-            while not (rtProcRetired id) do yield_ ()
+            waitRetired id deadlineNever |> ignore
         let ok = int64 id <> 0L && endpointTryRecv recv = mode
         endpointRevoke ctl |> ignore
         ok

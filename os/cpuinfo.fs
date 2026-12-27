@@ -56,12 +56,24 @@ let private putFlag label enabled =
     putS label
     putd (if enabled then 1 else 0)
 
+let mutable private bootSignature = 0
+let mutable private bootVendor = 0u
+let bootCpuIdentity () =
+    let vendor =
+        if bootVendor = 0x68747541u then Amd
+        elif bootVendor = 0x6F677948u then Hygon
+        elif bootVendor = 0x756E6547u then Intel
+        else Unknown
+    struct (vendorName vendor, bootSignature)
+
 let printBootInventory () =
     let probe = cpuIdOpen ()
     let basic = cpuIdQuery probe 0u 0u
     let vendor = decodeVendor basic
     let amd = vendor = Amd || vendor = Hygon
     let signature = cpuIdQuery probe 1u 0u
+    bootSignature <- int signature.Eax
+    if vendor <> Unknown then bootVendor <- basic.Ebx
     let baseFamily = int ((signature.Eax >>> 8) &&& 0xFu)
     let baseModel = int ((signature.Eax >>> 4) &&& 0xFu)
     let family = if baseFamily = 0xF then baseFamily + int ((signature.Eax >>> 20) &&& 0xFFu) else baseFamily

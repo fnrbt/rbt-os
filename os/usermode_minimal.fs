@@ -148,7 +148,7 @@ let internal umInitState (state: KPtr) (root: PAddr) (entry: UserVa) (sp: int64)
     kWr32 state 200<bytes> 0x1F80
     ring3SetCr3 state root
 
-let usermodeInit requireNx storm =
+let usermodeInit requireNx storm (_qualify: bool) =
     let probe = cpuIdOpen ()
     let nx = (cpuIdQuery probe 0x80000000u 0u).Eax >= 0x80000001u &&
              (cpuIdQuery probe 0x80000001u 0u).Edx &&& 0x100000u <> 0u

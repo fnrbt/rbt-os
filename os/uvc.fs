@@ -618,11 +618,12 @@ let private detach (cam: Camera) =
 let private classLoop (notices, output, consumer) =
     bufCapStrict ()
     let cameras: Camera option[] = Array.zeroCreate 128
-    let evt = endpointRecvEvent notices
+    let noticesOrClose = Choose (ReceiverClosed output, endpointRecvEvent notices)
+    let mutable evt = noticesOrClose
     let mutable live = true
     while live do
-        let word = syncUntil evt (deadlineInMs 250L<ms>)
-        if word >= 0 then
+        let word = syncUntil evt deadlineNever
+        if word > 0 then
             match usbClassNotice notices word with
             | None -> ()
             | Some notice ->
@@ -663,14 +664,16 @@ let private classLoop (notices, output, consumer) =
                             for i = 0 to ports.Length - 1 do
                                 if not (offer output consumer notice.Root streams.[i] ports.[i]) then revoke ports.[i]
                             cameras.[slot] <- Some { Worker = worker; Request = req; Lifetime = lifetime; Ports = ports }
+        evt <- noticesOrClose
         for i = 1 to cameras.Length - 1 do
             match cameras.[i] with
             | Some cam when rtProcRetired cam.Worker ->
                 // A surviving event receiver may still drain the last frames.
                 detach cam
                 cameras.[i] <- None
-            | _ -> ()
-        live <- word <> -2 && endpointReceiverForSend output > 0
+            | Some cam -> evt <- Choose (Wrap (Retired cam.Worker, fun _ -> 0), evt)
+            | None -> ()
+        live <- word <> ENDPOINT_CLOSED
     endpointCloseRecv notices |> ignore
     for entry in cameras do
         match entry with
@@ -797,7 +800,10 @@ let private testSubmit (c: TestClient) =
         kWr32 p 12<bytes> (f.Interval + 1)
         kWr32 p 16<bytes> c.CountLimit
         c.Sent <- sendBuffer c.Request h
-        if not c.Sent then release h
+        if not c.Sent then
+            release h
+            putS "[UVC] TEST FAIL request grant\n"
+            c.Phase <- c.Modes.Length
 
 let private testEvent (c: TestClient) h =
     let p = bufAtK (bufH h) 0 wireBytes
@@ -853,9 +859,12 @@ let private testLoop (offers, count, cutPort) =
     let mutable cuts = if cutPort > 0 then 2 else 0
     let mutable stale = 0L<sendendpoint>
     let mutable reconnecting = false
-    let offerEvent = endpointRecvEvent offers
+    let offerEvent = EndpointReadable offers
+    let mutable ready = offerEvent
     while live do
-        let m = if List.isEmpty clients then syncUntil offerEvent deadlineNever else endpointTryRecv offers
+        syncUntil ready deadlineNever |> ignore
+        let m = endpointTryRecv offers
+        let mutable rebuild = m > 0
         if m = -2 then live <- false
         elif m > 0 && bufTakeFrom m (endpointSenderForRecv offers) = 1 then
             let a = bufAtK (bufH m) 0 wireBytes
@@ -890,8 +899,8 @@ let private testLoop (offers, count, cutPort) =
                 endpointCloseRecv events |> ignore
             release (bufH m)
         let mutable closed = false
+        let mutable blocked = Never
         for c in clients do
-            if not c.Sent then testSubmit c
             if c.Sent then
                 let r = endpointTryRecv c.Events
                 if r > 0 then
@@ -902,6 +911,18 @@ let private testLoop (offers, count, cutPort) =
                 elif r = -2 then
                     putS "[UVC] TEST FAIL stream closed without terminal\n"
                     c.Phase <- c.Modes.Length
+            if c.Phase < c.Modes.Length && not c.Sent then
+                rebuild <- true
+                let room = endpointSendRoom c.Request
+                if room = 0 then blocked <- Choose (EndpointWritable (c.Request, 1), blocked)
+                elif room < 0 then
+                    putS "[UVC] TEST FAIL request closed\n"
+                    c.Phase <- c.Modes.Length
+                else
+                    let epoch = bufGeneration ()
+                    testSubmit c
+                    if not c.Sent && c.Phase < c.Modes.Length then
+                        blocked <- Choose (BuffersChanged epoch, blocked)
             if c.Phase = c.Modes.Length then
                 if c.Gone && c.Request = stale then
                     cuts <- cuts - 1
@@ -910,7 +931,10 @@ let private testLoop (offers, count, cutPort) =
                 endpointCloseRecv c.Events |> ignore
                 closed <- true
         if closed then clients <- List.filter (fun c -> c.Phase < c.Modes.Length) clients
-        if not (List.isEmpty clients) then yield_ ()
+        if closed || rebuild then
+            ready <- Choose (offerEvent, blocked)
+            for c in clients do
+                if c.Sent then ready <- Choose (EndpointReadable c.Events, ready)
 
 let startClass (notices: RecvEndpoint) (offers: SendEndpoint) (consumer: ProcIdentity) =
     if consumer = 0L<procidentity> || endpointReceiverForSend offers <> int (int64 consumer >>> 32) then false

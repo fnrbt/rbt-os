@@ -116,6 +116,7 @@ module Csr =
 module Prph =
     /// iwl_trans_pcie_prph_msk for AX210+
     let MASK = 0x00FFFFFF
+    let SCD_EN_CTRL = 0x2e54
     let UMAC = 0x300000
     let WFPM_CTRL_REG = 0xA03030 + UMAC
     let WFPM_OTP_CFG1_ADDR = 0xA03098 + UMAC

@@ -470,6 +470,7 @@ static int rbt_ck_parse_request(const uint8_t *payload, size_t len,
  * Returns:
  *   1  = built exec argv (argc elements in argv[0..argc-1], NULL-terminated)
  *   2  = internal "health" verb (no exec required)
+ *   3  = async install, 4 = latest installation snapshot
  *  -1  = rejected (sets *err_out)
  */
 int rbt_ck_build_argv(const rbt_ck_req_t *req, const char *argv_out[RBT_CK_MAX_ARGV],
@@ -662,7 +663,7 @@ int rbt_ck_build_argv(const rbt_ck_req_t *req, const char *argv_out[RBT_CK_MAX_A
         return 3;
     }
 
-    if (strcmp(req->verb, "flatpak-install-poll") == 0) {
+    if (strcmp(req->verb, "flatpak-install-progress") == 0) {
         if (req->seen_arg || req->seen_tail) {
             if (err_out) {
                 *err_out = "unexpected_argument";
@@ -1121,31 +1122,10 @@ int rbt_ck_parse_progress_chunk(const char *chunk, size_t len,
     return updated;
 }
 
-static void rbt_ck_drain_install_pty(void) {
-    char buf[4096];
-    if (g_install.pty_fd < 0) {
-        return;
-    }
-    for (;;) {
-        ssize_t n = read(g_install.pty_fd, buf, sizeof(buf));
-        if (n > 0) {
-            (void)rbt_ck_parse_progress_chunk(buf, (size_t)n,
-                                              &g_install.percent,
-                                              g_install.detail,
-                                              sizeof(g_install.detail));
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
 static int rbt_ck_start_async_install(const char *const argv_in[RBT_CK_MAX_ARGV],
                                       const char *app_id,
                                       pid_t *pid_out) {
-    int master_fd;
+    int master_fd, slave_fd;
     char *slave_name;
     pid_t pid;
     char *exec_argv[RBT_CK_MAX_ARGV];
@@ -1167,25 +1147,23 @@ static int rbt_ck_start_async_install(const char *const argv_in[RBT_CK_MAX_ARGV]
         close(master_fd);
         return -1;
     }
+    /* Open before fork: even an exec/setup failure must cause a hangup. */
     slave_name = ptsname(master_fd);
-    if (!slave_name) {
+    if (!slave_name || rbt_ck_set_nonblock(master_fd) != 0 ||
+        (slave_fd = open(slave_name, O_RDWR | O_NOCTTY)) < 0) {
         close(master_fd);
         return -1;
     }
 
     pid = fork();
     if (pid < 0) {
+        close(slave_fd);
         close(master_fd);
         return -1;
     }
     if (pid == 0) {
-        int slave_fd;
         (void)close(master_fd);
         if (setsid() < 0) {
-            _exit(126);
-        }
-        slave_fd = open(slave_name, O_RDWR);
-        if (slave_fd < 0) {
             _exit(126);
         }
         (void)ioctl(slave_fd, TIOCSCTTY, 0);
@@ -1205,7 +1183,7 @@ static int rbt_ck_start_async_install(const char *const argv_in[RBT_CK_MAX_ARGV]
         _exit(127);
     }
 
-    (void)rbt_ck_set_nonblock(master_fd);
+    close(slave_fd);
     memset(&g_install, 0, sizeof(g_install));
     g_install.active = true;
     g_install.done = false;
@@ -1221,9 +1199,8 @@ static int rbt_ck_start_async_install(const char *const argv_in[RBT_CK_MAX_ARGV]
     return 0;
 }
 
-static int rbt_ck_poll_async_install(char *resp_buf, size_t resp_cap,
-                                     uint16_t *resp_type_out) {
-    int status = 0;
+static int rbt_ck_install_snapshot(char *resp_buf, size_t resp_cap,
+                                   uint16_t *resp_type_out) {
     size_t pos = 0u;
     int n;
 
@@ -1232,36 +1209,8 @@ static int rbt_ck_poll_async_install(char *resp_buf, size_t resp_cap,
         return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"no_active_install\"}");
     }
 
-    rbt_ck_drain_install_pty();
-
-    if (!g_install.done && g_install.pid > 0) {
-        pid_t w = waitpid(g_install.pid, &status, WNOHANG);
-        if (w == g_install.pid) {
-            rbt_ck_drain_install_pty();
-            if (g_install.pty_fd >= 0) {
-                close(g_install.pty_fd);
-                g_install.pty_fd = -1;
-            }
-            g_install.done = true;
-            if (WIFEXITED(status)) {
-                g_install.exit_code = WEXITSTATUS(status);
-            } else if (WIFSIGNALED(status)) {
-                g_install.exit_code = 128 + WTERMSIG(status);
-            } else {
-                g_install.exit_code = -1;
-            }
-            if (g_install.exit_code == 0) {
-                g_install.percent = 100;
-                rbt_ck_copy_cstr(g_install.detail, sizeof(g_install.detail), "Installed");
-            } else if (g_install.detail[0] == '\0' ||
-                       strcmp(g_install.detail, "Connecting to Flathub...") == 0) {
-                rbt_ck_copy_cstr(g_install.detail, sizeof(g_install.detail), "Install failed");
-            }
-        }
-    }
-
     n = snprintf(resp_buf, resp_cap,
-                 "{\"ok\":true,\"verb\":\"flatpak-install-poll\",\"app_id\":\"");
+                 "{\"ok\":true,\"verb\":\"flatpak-install-progress\",\"app_id\":\"");
     if (n < 0 || (size_t)n >= resp_cap) {
         return -1;
     }
@@ -1289,6 +1238,69 @@ static int rbt_ck_poll_async_install(char *resp_buf, size_t resp_cap,
     resp_buf[pos] = '\0';
     *resp_type_out = RBT_CTL_RESP_OK;
     return (int)pos;
+}
+
+/* Service the installer alongside regular RPCs. A burst only publishes its
+ * most recent status; a still-readable PTY will wake the next turn. */
+static int rbt_ck_install_ready(int stream) {
+    char buf[4096];
+    int changed = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        ssize_t n = read(g_install.pty_fd, buf, sizeof(buf));
+        if (n > 0) {
+            changed |= rbt_ck_parse_progress_chunk(buf, (size_t)n, &g_install.percent,
+                                                    g_install.detail, sizeof(g_install.detail));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        /* Linux PTYs report EIO after the last slave closes. Reap here
+         * rather than racing exit with a single WNOHANG and losing EOF. */
+        close(g_install.pty_fd);
+        g_install.pty_fd = -1;
+        int status;
+        pid_t child;
+        do {
+            child = waitpid(g_install.pid, &status, 0);
+        } while (child < 0 && errno == EINTR);
+        g_install.done = true;
+        g_install.exit_code = -1;
+        if (child == g_install.pid) {
+            if (WIFEXITED(status)) g_install.exit_code = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status)) g_install.exit_code = 128 + WTERMSIG(status);
+        }
+        if (g_install.exit_code == 0) {
+            g_install.percent = 100;
+            rbt_ck_copy_cstr(g_install.detail, sizeof(g_install.detail), "Installed");
+        } else if (!g_install.detail[0] || strcmp(g_install.detail, "Connecting to Flathub...") == 0) {
+            rbt_ck_copy_cstr(g_install.detail, sizeof(g_install.detail), "Install failed");
+        }
+        changed = 1;
+        break;
+    }
+    if (changed && stream >= 0) {
+        uint16_t type;
+        int n = rbt_ck_install_snapshot(buf, sizeof(buf), &type);
+        if (n <= 0 || type != RBT_CTL_RESP_OK) return -1;
+        return rbt_ck_send_frame(stream, RBT_CTL_INSTALL_PROGRESS, buf, (uint32_t)n);
+    }
+    return 0;
+}
+
+/* Listener clients have one request per connection and can ask for a
+ * snapshot. Persistent host streams also receive unsolicited updates. */
+static int rbt_ck_wait_input(int fd, bool stream) {
+    while (g_install.pty_fd >= 0) {
+        struct pollfd fds[2] = {{fd, POLLIN, 0}, {g_install.pty_fd, POLLIN, 0}};
+        int rc = poll(fds, 2, -1);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (fds[1].revents && rbt_ck_install_ready(stream ? fd : -1) != 0) return -1;
+        if (fds[0].revents) break;
+    }
+    return 0;
 }
 
 /*
@@ -1459,7 +1471,7 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
             "\"health\",\"podman-ps\",\"podman-logs\",\"podman-restart\","
             "\"podman-nix-fetch\",\"flatpak-list\",\"flatpak-info\",\"flatpak-run\","
             "\"flatpak-search\",\"flatpak-install\",\"flatpak-install-start\","
-            "\"flatpak-install-poll\",\"flatpak-uninstall\",\"flatpak-update\"]}";
+            "\"flatpak-install-progress\",\"flatpak-uninstall\",\"flatpak-update\"]}";
         size_t hlen = sizeof(health_json) - 1u;
         if (hlen >= resp_cap) {
             return -1;
@@ -1473,9 +1485,9 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
         if (dry_run) {
             *resp_type_out = RBT_CTL_RESP_OK;
             return snprintf(resp_buf, resp_cap,
-                            "{\"ok\":true,\"dry_run\":true,\"verb\":\"flatpak-install-poll\"}");
+                            "{\"ok\":true,\"dry_run\":true,\"verb\":\"flatpak-install-progress\"}");
         }
-        return rbt_ck_poll_async_install(resp_buf, resp_cap, resp_type_out);
+        return rbt_ck_install_snapshot(resp_buf, resp_cap, resp_type_out);
     }
 
     if (dry_run) {
@@ -1501,7 +1513,8 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
             *resp_type_out = RBT_CTL_RESP_ERR;
             return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"install_start_failed\"}");
         }
-        n = snprintf(resp_buf, resp_cap, "{\"ok\":true,\"verb\":\"flatpak-install-start\",\"app_id\":\"");
+        n = snprintf(resp_buf, resp_cap, "{\"ok\":true,\"verb\":\"flatpak-install-start\",\"progress_type\":%u,\"app_id\":\"",
+                     RBT_CTL_INSTALL_PROGRESS);
         if (n < 0 || (size_t)n >= resp_cap) {
             return -1;
         }
@@ -1609,7 +1622,441 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
     }
 }
 
-int rbt_ck_serve_one_fd(int fd, bool dry_run) {
+/* ---------- VirGL / Gpu/1 3D forwarding & PCM audio state ---------- */
+
+typedef struct rbt_ck_gpu_slot {
+    bool     live;
+    uint32_t generation;
+    uint32_t device_id;
+    uint32_t target;
+    uint32_t format;
+    uint32_t bind;
+    uint32_t width;
+    uint32_t height;
+    uint32_t byte_size;
+    uint32_t acquire_fence;
+} rbt_ck_gpu_slot_t;
+
+typedef int (*rbt_ck_gpu_submit_cb)(const rbt_gpu_submit3d_hdr_t *hdr,
+                                    uint32_t target_dev_id,
+                                    uint32_t vertex_dev_id,
+                                    const uint32_t *rewritten_words,
+                                    size_t word_count,
+                                    void *ctx);
+
+typedef int (*rbt_ck_gpu_present_cb)(const rbt_gpu_present_req_t *req,
+                                     uint32_t dev_id,
+                                     uint32_t fence,
+                                     void *ctx);
+
+typedef void (*rbt_ck_gpu_destroy_cb)(uint32_t dev_id, void *ctx);
+
+typedef struct rbt_ck_gpu_state {
+    rbt_ck_gpu_slot_t     slots[RBT_GPU_SLOTS_PER_CLIENT];
+    uint32_t              next_device_id;
+    uint32_t              next_fence;
+    uint32_t              live_resources;
+    uint32_t              submit_count;
+    uint32_t              last_submit_words;
+    uint32_t              present_count;
+    uint32_t              last_present_handle;
+    uint32_t              last_fence;
+    rbt_ck_gpu_submit_cb  on_submit3d;
+    rbt_ck_gpu_present_cb on_present;
+    rbt_ck_gpu_destroy_cb on_destroy;
+    void                 *backend_ctx;
+} rbt_ck_gpu_state_t;
+
+typedef int (*rbt_ck_audio_sink_cb)(const rbt_audio_pcm_hdr_t *hdr,
+                                    const uint8_t *pcm,
+                                    void *ctx);
+
+typedef struct rbt_ck_audio_state {
+    uint32_t             last_stream_id;
+    uint32_t             last_sample_rate;
+    uint16_t             last_channels;
+    uint16_t             last_format;
+    uint32_t             total_frames;
+    uint32_t             total_bytes;
+    rbt_ck_audio_sink_cb sink_cb;
+    void                *sink_ctx;
+} rbt_ck_audio_state_t;
+
+void rbt_ck_gpu_init(rbt_ck_gpu_state_t *st,
+                     rbt_ck_gpu_submit_cb on_submit3d,
+                     rbt_ck_gpu_present_cb on_present,
+                     rbt_ck_gpu_destroy_cb on_destroy,
+                     void *backend_ctx) {
+    size_t i;
+    if (!st) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+    for (i = 0; i < RBT_GPU_SLOTS_PER_CLIENT; i++) {
+        /* Start generation at 1 so first allocated handle is 0x10+slot (always nonzero). */
+        st->slots[i].generation = 1u;
+    }
+    st->next_device_id = 3u;
+    st->on_submit3d = on_submit3d;
+    st->on_present = on_present;
+    st->on_destroy = on_destroy;
+    st->backend_ctx = backend_ctx;
+}
+
+static rbt_ck_gpu_slot_t *rbt_ck_gpu_resolve(rbt_ck_gpu_state_t *st, uint32_t handle) {
+    uint32_t idx;
+    rbt_ck_gpu_slot_t *slot;
+    if (!st || handle == 0u || (handle >> 28) != 0u) {
+        return NULL;
+    }
+    idx = handle & (RBT_GPU_SLOTS_PER_CLIENT - 1u);
+    slot = &st->slots[idx];
+    if (!slot->live || slot->generation == 0u) {
+        return NULL;
+    }
+    if (rbt_gpu_handle_of(idx, slot->generation) != handle) {
+        return NULL;
+    }
+    return slot;
+}
+
+static uint32_t rbt_ck_gpu_next_fence(rbt_ck_gpu_state_t *st) {
+    uint32_t next = (st->next_fence >= 0xFFFFFFFFu) ? 1u : (st->next_fence + 1u);
+    st->next_fence = next;
+    return next;
+}
+
+static int rbt_ck_gpu_handle_frame(rbt_ck_gpu_state_t *st,
+                                   uint16_t msg_type,
+                                   const uint8_t *payload, size_t len,
+                                   uint8_t out[RBT_GPU_RESP_SIZE],
+                                   const char **err_out) {
+    if (!st || !out) {
+        if (err_out) {
+            *err_out = "invalid_gpu_state";
+        }
+        return -1;
+    }
+
+    switch (msg_type) {
+    case RBT_CTL_GPU_RESOURCE_CREATE: {
+        rbt_gpu_create_req_t req;
+        size_t i;
+        size_t free_idx = RBT_GPU_SLOTS_PER_CLIENT;
+        size_t exhausted = 0u;
+        rbt_ck_gpu_slot_t *slot;
+        uint32_t gen;
+        uint32_t handle;
+
+        if (rbt_gpu_decode_create_req(payload, len, &req) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_gpu_create_req";
+            }
+            return -1;
+        }
+        if (st->next_device_id >= 0x7FFFFFFFu) {
+            if (err_out) {
+                *err_out = "gpu_gen_exhausted";
+            }
+            return -1;
+        }
+        for (i = 0; i < RBT_GPU_SLOTS_PER_CLIENT; i++) {
+            if (!st->slots[i].live) {
+                if (st->slots[i].generation >= RBT_GPU_MAX_GENERATION) {
+                    exhausted++;
+                } else if (free_idx == RBT_GPU_SLOTS_PER_CLIENT) {
+                    free_idx = i;
+                }
+            }
+        }
+        if (free_idx == RBT_GPU_SLOTS_PER_CLIENT) {
+            if (err_out) {
+                *err_out = (exhausted == RBT_GPU_SLOTS_PER_CLIENT)
+                               ? "gpu_gen_exhausted"
+                               : "gpu_table_full";
+            }
+            return -1;
+        }
+        slot = &st->slots[free_idx];
+        gen = slot->generation + 1u;
+        slot->live = true;
+        slot->generation = gen;
+        slot->device_id = st->next_device_id++;
+        slot->target = req.target;
+        slot->format = req.format;
+        slot->bind = req.bind;
+        slot->width = req.width;
+        slot->height = req.height;
+        slot->byte_size = req.byte_size;
+        slot->acquire_fence = 0u;
+        st->live_resources++;
+        handle = rbt_gpu_handle_of((uint32_t)free_idx, gen);
+        return (rbt_gpu_encode_resp(out, handle, 0u) == RBT_PROTO_OK) ? 0 : -1;
+    }
+
+    case RBT_CTL_GPU_RESOURCE_DESTROY: {
+        uint32_t handle = 0u;
+        rbt_ck_gpu_slot_t *slot;
+        uint32_t dev_id;
+        uint32_t next_gen;
+
+        if (rbt_gpu_decode_destroy_req(payload, len, &handle) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_gpu_handle";
+            }
+            return -1;
+        }
+        slot = rbt_ck_gpu_resolve(st, handle);
+        if (!slot) {
+            if (err_out) {
+                *err_out = "unknown_gpu_handle";
+            }
+            return -1;
+        }
+        dev_id = slot->device_id;
+        next_gen = (slot->generation < RBT_GPU_MAX_GENERATION)
+                       ? (slot->generation + 1u)
+                       : slot->generation;
+        slot->live = false;
+        slot->generation = next_gen;
+        slot->device_id = 0u;
+        slot->target = 0u;
+        slot->format = 0u;
+        slot->bind = 0u;
+        slot->width = 0u;
+        slot->height = 0u;
+        slot->byte_size = 0u;
+        slot->acquire_fence = 0u;
+        st->live_resources--;
+        if (st->on_destroy) {
+            st->on_destroy(dev_id, st->backend_ctx);
+        }
+        return (rbt_gpu_encode_resp(out, handle, 0u) == RBT_PROTO_OK) ? 0 : -1;
+    }
+
+    case RBT_CTL_GPU_SUBMIT_3D: {
+        rbt_gpu_submit3d_hdr_t hdr;
+        rbt_ck_gpu_slot_t *target;
+        rbt_ck_gpu_slot_t *verts;
+        size_t word_count;
+        uint32_t *in_words;
+        uint32_t *out_words;
+        uint32_t client_ids[RBT_GPU_SLOTS_PER_CLIENT];
+        uint32_t device_ids[RBT_GPU_SLOTS_PER_CLIENT];
+        size_t res_count = 0u;
+        size_t i;
+        int rc;
+
+        if (rbt_gpu_decode_submit3d_hdr(payload, len, &hdr) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_gpu_submit3d";
+            }
+            return -1;
+        }
+        target = rbt_ck_gpu_resolve(st, hdr.target_handle);
+        verts = rbt_ck_gpu_resolve(st, hdr.vertex_handle);
+        if (!target || !verts) {
+            if (err_out) {
+                *err_out = "unknown_gpu_handle";
+            }
+            return -1;
+        }
+        if (target->target != RBT_GPU_TARGET_TEX2D ||
+            (target->bind & RBT_GPU_BIND_RENDER_TARGET) == 0u ||
+            verts->target != RBT_GPU_TARGET_BUFFER ||
+            (verts->bind & RBT_GPU_BIND_VERTEX_BUFFER) == 0u) {
+            if (err_out) {
+                *err_out = "invalid_gpu_bind";
+            }
+            return -1;
+        }
+
+        word_count = (size_t)hdr.stream_bytes / 4u;
+        in_words = (uint32_t *)malloc(word_count * sizeof(uint32_t));
+        out_words = (uint32_t *)malloc(word_count * sizeof(uint32_t));
+        if (!in_words || !out_words) {
+            free(in_words);
+            free(out_words);
+            if (err_out) {
+                *err_out = "oom";
+            }
+            return -1;
+        }
+        for (i = 0; i < word_count; i++) {
+            in_words[i] = rbt_get_le32(payload + RBT_GPU_SUBMIT_3D_HDR_SIZE + i * 4u);
+        }
+        for (i = 0; i < RBT_GPU_SLOTS_PER_CLIENT; i++) {
+            if (st->slots[i].live) {
+                client_ids[res_count] = rbt_gpu_handle_of((uint32_t)i, st->slots[i].generation);
+                device_ids[res_count] = st->slots[i].device_id;
+                res_count++;
+            }
+        }
+        rc = rbt_gpu_validate_virgl_stream(in_words, word_count,
+                                           client_ids, device_ids, res_count,
+                                           out_words);
+        free(in_words);
+        if (rc != RBT_PROTO_OK) {
+            free(out_words);
+            if (err_out) {
+                *err_out = (rc == RBT_PROTO_ERR_BAD_OPCODE) ? "invalid_virgl_opcode" :
+                           (rc == RBT_PROTO_ERR_BAD_HANDLE) ? "unknown_gpu_handle" :
+                           (rc == RBT_PROTO_ERR_BAD_OBJECT) ? "invalid_virgl_object" :
+                           (rc == RBT_PROTO_ERR_BAD_BOUNDS) ? "invalid_virgl_bounds" :
+                           "invalid_virgl_stream";
+            }
+            return -1;
+        }
+        if (st->on_submit3d) {
+            if (st->on_submit3d(&hdr, target->device_id, verts->device_id,
+                                out_words, word_count, st->backend_ctx) != 0) {
+                free(out_words);
+                if (err_out) {
+                    *err_out = "gpu_backend_error";
+                }
+                return -1;
+            }
+        }
+        free(out_words);
+        st->submit_count++;
+        st->last_submit_words = (uint32_t)word_count;
+        return (rbt_gpu_encode_resp(out, hdr.target_handle, 0u) == RBT_PROTO_OK) ? 0 : -1;
+    }
+
+    case RBT_CTL_GPU_PRESENT: {
+        rbt_gpu_present_req_t req;
+        rbt_ck_gpu_slot_t *slot;
+        uint32_t fence;
+
+        if (rbt_gpu_decode_present_req(payload, len, &req) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_gpu_present_req";
+            }
+            return -1;
+        }
+        slot = rbt_ck_gpu_resolve(st, req.handle);
+        if (!slot) {
+            if (err_out) {
+                *err_out = "unknown_gpu_handle";
+            }
+            return -1;
+        }
+        if (slot->target != RBT_GPU_TARGET_TEX2D) {
+            if (err_out) {
+                *err_out = "invalid_gpu_bind";
+            }
+            return -1;
+        }
+        if (req.format != slot->format || slot->format == RBT_GPU_FMT_DEPTH32F) {
+            if (err_out) {
+                *err_out = "invalid_gpu_format";
+            }
+            return -1;
+        }
+        if ((uint64_t)req.offset + (uint64_t)req.length > (uint64_t)slot->byte_size ||
+            (uint64_t)req.stride < (uint64_t)slot->width * 4u ||
+            (uint64_t)req.stride * (uint64_t)slot->height > (uint64_t)req.length) {
+            if (err_out) {
+                *err_out = "invalid_gpu_bounds";
+            }
+            return -1;
+        }
+        fence = rbt_ck_gpu_next_fence(st);
+        if (st->on_present) {
+            if (st->on_present(&req, slot->device_id, fence, st->backend_ctx) != 0) {
+                if (err_out) {
+                    *err_out = "gpu_backend_error";
+                }
+                return -1;
+            }
+        }
+        slot->acquire_fence = fence;
+        st->present_count++;
+        st->last_present_handle = req.handle;
+        st->last_fence = fence;
+        return (rbt_gpu_encode_resp(out, req.handle, fence) == RBT_PROTO_OK) ? 0 : -1;
+    }
+
+    default:
+        if (err_out) {
+            *err_out = "unsupported_gpu_msg_type";
+        }
+        return -1;
+    }
+}
+
+void rbt_ck_audio_init(rbt_ck_audio_state_t *st,
+                       rbt_ck_audio_sink_cb sink_cb,
+                       void *sink_ctx) {
+    if (!st) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+    st->sink_cb = sink_cb;
+    st->sink_ctx = sink_ctx;
+}
+
+static int rbt_ck_audio_handle_frame(rbt_ck_audio_state_t *st,
+                                     uint16_t msg_type,
+                                     const uint8_t *payload, size_t len,
+                                     uint8_t out[RBT_AUDIO_STATUS_RESP_SIZE],
+                                     const char **err_out) {
+    rbt_audio_status_resp_t resp;
+    if (!st || !out) {
+        if (err_out) {
+            *err_out = "invalid_audio_state";
+        }
+        return -1;
+    }
+    if (msg_type == RBT_CTL_AUDIO_PCM_SUBMIT) {
+        rbt_audio_pcm_hdr_t hdr;
+        if (rbt_audio_decode_pcm_hdr(payload, len, &hdr) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_audio_pcm_submit";
+            }
+            return -1;
+        }
+        if (st->sink_cb) {
+            if (st->sink_cb(&hdr, payload + RBT_AUDIO_HDR_SIZE, st->sink_ctx) != 0) {
+                if (err_out) {
+                    *err_out = "audio_sink_error";
+                }
+                return -1;
+            }
+        }
+        st->last_stream_id = hdr.stream_id;
+        st->last_sample_rate = hdr.sample_rate;
+        st->last_channels = hdr.channels;
+        st->last_format = hdr.format;
+        st->total_frames += hdr.frame_count;
+        st->total_bytes += hdr.pcm_bytes;
+        resp.stream_id = hdr.stream_id;
+        resp.total_frames = st->total_frames;
+        resp.total_bytes = st->total_bytes;
+        return (rbt_audio_encode_status_resp(out, &resp) == RBT_PROTO_OK) ? 0 : -1;
+    }
+    if (msg_type == RBT_CTL_AUDIO_PCM_DRAIN) {
+        uint32_t stream_id = 0u;
+        if (rbt_audio_decode_drain_req(payload, len, &stream_id) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_audio_drain_request";
+            }
+            return -1;
+        }
+        resp.stream_id = stream_id;
+        resp.total_frames = st->total_frames;
+        resp.total_bytes = st->total_bytes;
+        return (rbt_audio_encode_status_resp(out, &resp) == RBT_PROTO_OK) ? 0 : -1;
+    }
+    if (err_out) {
+        *err_out = "unsupported_audio_msg_type";
+    }
+    return -1;
+}
+
+int rbt_ck_serve_one_fd_ctx(int fd, bool dry_run,
+                            rbt_ck_gpu_state_t *gpu,
+                            rbt_ck_audio_state_t *audio) {
     uint16_t req_type = 0u;
     uint8_t *req_payload = NULL;
     uint32_t req_len = 0u;
@@ -1621,6 +2068,41 @@ int rbt_ck_serve_one_fd(int fd, bool dry_run) {
     if (rbt_ck_recv_frame(fd, &req_type, &req_payload, &req_len) != 0) {
         return -1;
     }
+
+    if (req_type == RBT_CTL_GPU_RESOURCE_CREATE ||
+        req_type == RBT_CTL_GPU_RESOURCE_DESTROY ||
+        req_type == RBT_CTL_GPU_SUBMIT_3D ||
+        req_type == RBT_CTL_GPU_PRESENT) {
+        uint8_t gpu_resp[RBT_GPU_RESP_SIZE];
+        const char *err = NULL;
+        if (!gpu || rbt_ck_gpu_handle_frame(gpu, req_type, req_payload, req_len,
+                                            gpu_resp, &err) != 0) {
+            char err_buf[128];
+            int n = snprintf(err_buf, sizeof(err_buf), "{\"ok\":false,\"error\":\"%s\"}",
+                             err ? err : "gpu_unavailable");
+            free(req_payload);
+            return (n > 0) ? rbt_ck_send_frame(fd, RBT_CTL_RESP_ERR, err_buf, (uint32_t)n) : -1;
+        }
+        free(req_payload);
+        return rbt_ck_send_frame(fd, RBT_CTL_RESP_OK, gpu_resp, sizeof(gpu_resp));
+    }
+
+    if (req_type == RBT_CTL_AUDIO_PCM_SUBMIT ||
+        req_type == RBT_CTL_AUDIO_PCM_DRAIN) {
+        uint8_t audio_resp[RBT_AUDIO_STATUS_RESP_SIZE];
+        const char *err = NULL;
+        if (!audio || rbt_ck_audio_handle_frame(audio, req_type, req_payload, req_len,
+                                                audio_resp, &err) != 0) {
+            char err_buf[128];
+            int n = snprintf(err_buf, sizeof(err_buf), "{\"ok\":false,\"error\":\"%s\"}",
+                             err ? err : "audio_unavailable");
+            free(req_payload);
+            return (n > 0) ? rbt_ck_send_frame(fd, RBT_CTL_RESP_ERR, err_buf, (uint32_t)n) : -1;
+        }
+        free(req_payload);
+        return rbt_ck_send_frame(fd, RBT_CTL_RESP_OK, audio_resp, sizeof(audio_resp));
+    }
+
     resp_buf = (char *)malloc(RBT_CTL_MAX_PAYLOAD);
     if (!resp_buf) {
         free(req_payload);
@@ -1646,9 +2128,16 @@ int rbt_ck_serve_one_fd(int fd, bool dry_run) {
     return rc;
 }
 
-int rbt_ck_serve_stream_fd(int fd, bool dry_run, bool once) {
+int rbt_ck_serve_one_fd(int fd, bool dry_run) {
+    return rbt_ck_serve_one_fd_ctx(fd, dry_run, NULL, NULL);
+}
+
+int rbt_ck_serve_stream_fd_ctx(int fd, bool dry_run, bool once,
+                               rbt_ck_gpu_state_t *gpu,
+                               rbt_ck_audio_state_t *audio) {
     for (;;) {
-        int rc = rbt_ck_serve_one_fd(fd, dry_run);
+        if (rbt_ck_wait_input(fd, true) != 0) return -1;
+        int rc = rbt_ck_serve_one_fd_ctx(fd, dry_run, gpu, audio);
         if (rc != 0) {
             return rc;
         }
@@ -1656,6 +2145,14 @@ int rbt_ck_serve_stream_fd(int fd, bool dry_run, bool once) {
             return 0;
         }
     }
+}
+
+int rbt_ck_serve_stream_fd(int fd, bool dry_run, bool once) {
+    rbt_ck_gpu_state_t gpu;
+    rbt_ck_audio_state_t audio;
+    rbt_ck_gpu_init(&gpu, NULL, NULL, NULL, NULL);
+    rbt_ck_audio_init(&audio, NULL, NULL);
+    return rbt_ck_serve_stream_fd_ctx(fd, dry_run, once, &gpu, &audio);
 }
 
 /* ---------- CLI parser & listener/connector helpers ---------- */
@@ -1846,6 +2343,11 @@ int main(int argc, char **argv) {
     }
 
     for (;;) {
+        if (rbt_ck_wait_input(listen_fd, false) != 0) {
+            close(listen_fd);
+            if (opts.host_unix) (void)unlink(opts.host_unix);
+            return 1;
+        }
         int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
         int rc;
         if (client_fd < 0) {

@@ -1953,22 +1953,15 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, dispatch: UiAction -> u
             raster.Init safeW safeH
             raster.Submit cmds
             let frame = raster.Finish ()
-            RawSurface.presentWith surface (fun h _len ->
-                let dst = bufAddrPtr h
-                if kIsNull dst then false
-                else
-                    let px = frame.Px
-                    let count = min (safeW * safeH) px.Length
-                    for i = 0 to count - 1 do
-                        kWr32 dst (i * 4<bytes>) (int px.[i])
-                    true) |> ignore
+            RawSurface.presentWith surface (fun h length ->
+                RawSurface.copyPixels h frame.Px (length / 4)) |> ignore
             dirty <- false
 
         present ()
         putS "[LINUX-MGR] ready\n"
 
         while running do
-            let ev = RawSurface.poll surface
+            let ev = RawSurface.pollUntil surface deadlineNever
             let prevModel = model
             let mutable actions : UiAction list = []
             match ev.Scalar with

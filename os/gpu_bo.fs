@@ -68,6 +68,8 @@ let boOLmem = 56        // VRAM backing: byte offset in the device's LMEM (int64
 let boOCur = 64         // current backing: BO_SYS or BO_VRAM
 let boOPins = 68        // GPU bindings (PPGTT/GGTT); pinned BOs never move
 let boOExt = 72         // device-private word (e.g. virtio-gpu resource id)
+let boOOwner = 76       // owning client capability id (0 = kernel/unscoped)
+let boOVm = 80          // owning PPGTT/VMID domain id (0 = global/none)
 
 let mutable boTable = kptrNull
 let mutable boLock = kptrNull
@@ -147,10 +149,10 @@ let mutable gpuMigrations = 0
 // within the call; nothing is kept).  ops op dev a b c -> result:
 //   GPU_OP_COPY  dev srcDevAddr dstDevAddr bytes -> fence (0 done, < 0 failed)
 //   GPU_OP_CLEAR dev dstDevAddr unused bytes     -> fence (zero fill)
-//   GPU_OP_POLL  dev unused unused 0             -> 0 (service the engines)
+//   GPU_OP_WAIT  dev unused unused fence         -> 1 if retired within eviction budget
 let GPU_OP_COPY = 1
 let GPU_OP_CLEAR = 2
-let GPU_OP_POLL = 3
+let GPU_OP_WAIT = 3
 
 let gpuDevRegister (kind: int) (flags: int) : int =
     if gpuDevN >= gpuDevMax || kIsNull gdTable then 0
@@ -421,6 +423,16 @@ let boSetMeta (bo: int) (tiling: int) (stride: int) (format: int) =
     boSetField bo boOFormat format
 let boTiling (bo: int) = boField bo boOTiling
 let boStride (bo: int) = boField bo boOStride
+let boSetOwner (bo: int) (owner: int) (vm: int) =
+    boSetField bo boOOwner owner
+    boSetField bo boOVm vm
+let boOwner (bo: int) = boField bo boOOwner
+let boVm (bo: int) = boField bo boOVm
+let boCheckOwned (bo: int) (owner: int) (vm: int) =
+    if owner <= 0 || boValid bo = 0 then 0
+    elif boOwner bo <> owner then 0
+    elif vm > 0 && boVm bo <> vm then 0
+    else 1
 
 let boIsVram (bo: int) = if boField bo boOCur = BO_VRAM then 1 else 0
 let boLmemOff (bo: int) =
@@ -498,8 +510,22 @@ let mutable fenceTl = kptrNull
 let mutable fenceTlNext = 1
 let mutable fenceErrors = 0
 
+// Entry zero is not a timeline. Use it for a generation and waiter bitmap.
+// Only the GT owner publishes, after checking faults and making the CPU
+// breadcrumb visible. An MSI alone can precede this publication.
+let gpuFenceEpoch () =
+    if kIsNull fenceTl then 0L else kRd64 fenceTl 8<bytes>
+
+let gpuFenceEvent epoch = WatchChanged(fenceTl, epoch)
+
+let gpuFenceChanged () =
+    if not (kIsNull fenceTl) then
+        kWr64 fenceTl 8<bytes> (gpuFenceEpoch () + 1L)
+        rtWatchWake fenceTl
+
 let fenceInit () =
     if kIsNull fenceTl then
+        if rtWatchBytes > fenceTlEnt * 1<bytes> then failwith "GPU: fence watch exceeds timeline slot"
         let h = bufAlloc (fenceTlMax * fenceTlEnt)
         if h <> 0 then
             fenceTl <- bufAddrPtr h
@@ -565,6 +591,7 @@ let fenceTimelineBan (tl: int) (fromSeq: int) =
         kWr32 e 20<bytes> fromSeq
     fenceErrors <- fenceErrors + 1
     kWr32 (kRdPtr e 0<bytes>) 0<bytes> (kRd32 e 12<bytes>)
+    gpuFenceChanged ()
 
 // Only for a private timeline after its failed jobs and waiters have retired.
 let fenceTimelineResume (tl: int) =
@@ -575,7 +602,10 @@ let fenceTimelineResume (tl: int) =
 // write was lost.  Never moves backwards.
 let fenceTimelineSignalTo (tl: int) (seq: int) =
     let bc = kRdPtr (fenceTlE tl) 0<bytes>
-    if fenceSeqGe seq (kRd32 bc 0<bytes>) = 1 then kWr32 bc 0<bytes> seq
+    let previous = kRd32 bc 0<bytes>
+    if seq <> previous && fenceSeqGe seq previous = 1 then
+        kWr32 bc 0<bytes> seq
+        gpuFenceChanged ()
 
 // ============================================================================
 // Migration and eviction (fence-aware)
@@ -702,10 +732,8 @@ let boEvict (ops: int -> int -> DmaAddr -> DmaAddr -> int -> int) (dev: int) (by
             got <- got + n
             last <- kRd32 e (boOWFence * 1<bytes>)
         idx <- idx + 1
-    let deadline = deadlineInMs 50L<ms>
-    while gpuFenceDone last = 0 && not (deadlinePassed deadline) do
-        let _ = ops GPU_OP_POLL dev (dmaOfDevice 0L) (dmaOfDevice 0L) 0
-        ()
+    if gpuFenceDone last = 0 then
+        ops GPU_OP_WAIT dev (dmaOfDevice 0L) (dmaOfDevice 0L) last |> ignore
     gpuBoReap ()
     if got > 0 then gpuEvictions <- gpuEvictions + 1
     if gpuFenceDone last = 1 then got else 0

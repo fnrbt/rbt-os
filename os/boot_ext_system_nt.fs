@@ -1,5 +1,7 @@
 module BootExt
 
+let startLogExport () = ()
+
 // ============================================================================
 // Standalone boot extension stubs for pure-OS + System NT builds
 // (os/files_system_nt.txt).
@@ -25,19 +27,7 @@ let ndTestBoot (_app: NetEndpoint) (_dummy: NdPort) _restart : unit = ()
 let hvNetTestBoot (_vm0: NetEndpoint) (_vm1: NetEndpoint) : unit = ()
 let lineTestStart () : unit = ()
 
-let private wifiResource (i: int) =
-    let bus = pciBusOf i
-    let dev = pciDevOf i
-    let fn = pciFnOf i
-    let bdf = bdfOf bus dev fn
-    let bar = barMap (pciBarOf bdf 0)
-    let irq = irqWaitAlloc ()
-    pciEnableMemoryBusMaster bus dev fn
-    let msi = msiProgram bdf (irqWaitVector irq) 0
-    if msi then pciWrite16 bus dev fn 4 (pciRead16 bus dev fn 4 ||| 0x400)
-    { Bar = bar; Irq = irq; Msi = msi; Bdf = (bus <<< 8) ||| (dev <<< 3) ||| fn; DeviceId = pciDeviceOf i }
-
-let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: FwPort)
+let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: FwPort) route
                       ([<HeapEntry>] driver: WfDriverPorts -> unit) =
     let struct (cc, ct, cr) = endpointCreate 64
     let struct (ec, et, er) = endpointCreate 256
@@ -45,6 +35,7 @@ let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: 
     let struct (pc, pt, pr) = endpointCreate 64
     let close () =
         fwClosePort fw
+        acpiCloseClient route
         ndClosePort nd
         endpointRevoke cc |> ignore
         endpointRevoke ec |> ignore
@@ -75,20 +66,20 @@ let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: 
                     let tx = endpointMoveSend et child false
                     let network = ndMovePort nd child false
                     let firmware = fwMovePort fw child false
-                    match firmware with
-                    | Some f when int64 rx <> 0L && int64 tx <> 0L && ndPortValid network ->
-                        Some { Radio = radio; Commands = rx; Events = tx; Firmware = f; Network = network }
+                    match firmware, acpiBindClient route child with
+                    | Some f, Some routing when int64 rx <> 0L && int64 tx <> 0L && ndPortValid network ->
+                        Some { Radio = radio; Routing = routing; Commands = rx; Events = tx; Firmware = f; Network = network }
                     | _ -> None) driver
         if int64 hw = 0L then close ()
 
-let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) : unit =
+let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) iwlRoute mtRoute : unit =
     let iwl = pciFindIds [| 0x27238086; 0x27258086; 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086; 0x54F08086; 0x7F708086
                             0x24F38086; 0x24F48086; 0x24FD8086 |] 0
     let mt = pciFindId 0x14C3 0x0616 0
-    if iwl >= 0 && ndPortValid iwlNet then wifiStart "iwl" (wifiResource iwl) iwlNet iwlFw iwlMain
-    else fwClosePort iwlFw; ndClosePort iwlNet
-    if mt >= 0 && ndPortValid mtNet then wifiStart "mt7922" (wifiResource mt) mtNet mtFw mtMain
-    else fwClosePort mtFw; ndClosePort mtNet
+    if iwl >= 0 && ndPortValid iwlNet then wifiStart "iwl" (wifiResource iwl) iwlNet iwlFw iwlRoute iwlMain
+    else fwClosePort iwlFw; ndClosePort iwlNet; acpiCloseClient iwlRoute
+    if mt >= 0 && ndPortValid mtNet then wifiStart "mt7922" (wifiResource mt) mtNet mtFw mtRoute mtMain
+    else fwClosePort mtFw; ndClosePort mtNet; acpiCloseClient mtRoute
     netCloseEndpoint app
 
 let recPrepare () : RecPlan = ()
@@ -123,8 +114,11 @@ let startWebAndSsh
 let startDesktopHome
     (_displayLane: struct (GpuPort * GpuServerPort)) (_themeName: string) (_gate: Ring3Gate)
     (_wallClock: int64) (_netWeb: WebFactory) (_browserCa: FrozenBuf) (_fontPack: FrozenBuf)
+    (fontFwHome: FwPort) (fontFwApps: FwPort)
     (_vmLiveImage: FrozenBuf) (_minter: RboMinter) (_recPlan: RecPlan)
-    (_coKernelTriggerRing: int) (_vmLiveUrl: bool) : unit = ()
+    (_coKernelTriggerRing: int) (_vmLiveUrl: bool) : unit =
+    if fwPortValid fontFwHome then fwClosePort fontFwHome
+    if fwPortValid fontFwApps then fwClosePort fontFwApps
 
 let bootForeignApp (_gate: Ring3Gate) (_withSurface: bool) (_client: GpuPort) : unit = ()
 let startPager (_gate: Ring3Gate) (_media: FrozenBuf) (_size: int<bytes>) (_profile: int) (_left: GpuPort) (_right: GpuPort) (_diskBoot: ((int * int * int) * RecvEndpoint) option) : unit = ()

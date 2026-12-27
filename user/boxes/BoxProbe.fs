@@ -140,7 +140,7 @@ let private start image wasm restricted =
 let private stop worker =
     let id = CapRpc.stop worker
     let limit = deadlineInMs 2000L<ms>
-    while not (rtProcRetired id) && not (deadlinePassed limit) do yield_ ()
+    waitRetired id limit |> ignore
     check (rtProcRetired id) "box retirement"
 
 let private bind renderer =
@@ -175,7 +175,7 @@ let private checkGrantChannel () =
 
 let private waitForExit id =
     let d = deadlineInMs 2000L<ms>
-    while not (rtProcRetired id) && not (deadlinePassed d) do yield_ ()
+    waitRetired id d |> ignore
     check (rtProcRetired id && rtProcWindowPages id = 0) "pressure worker did not retire"
 
 let private pressureWriter tx =
@@ -187,6 +187,7 @@ let private pressureWriter tx =
               "pressure region enqueue"
     check (endpointSendRoom tx = 0 && bufRefs root = 4 && bufFrozenRefs data = 2)
           "pressure queue accounting"
+    rtNotifyOnPark ()
     check (syncUntil (endpointSendEvent tx 42) (deadlineInMs 2000L<ms>) = ENDPOINT_CLOSED)
           "revoked writer did not wake"
     check (bufRefs root = 1 && bufFrozenRefs data = 1) "unread grants survived close"
@@ -291,13 +292,12 @@ let private exerciseBackpressure () =
                          (fun id -> Some (endpointMoveSend tx id false)) pressureWriter
         check (worker <> 0L<procidentity> && rtProcWindowPages worker > 0) "pressure spawn"
         let d = deadlineInMs 2000L<ms>
-        let mutable blocked = false
-        while not blocked && not (deadlinePassed d) do
+        let parked () =
             let stats = rtProcScopedStats worker
-            blocked <- stats.Serial > 0 && stats.Dispatches > 0L && not stats.Runnable &&
-                       (rtCpuSchedSnapshot cpu).RunningPid <> procIdentityPid worker
-            if not blocked then yield_ ()
-        check blocked "pressure sender not blocked"
+            stats.Serial > 0 && stats.Dispatches > 0L && not stats.Runnable &&
+            (rtCpuSchedSnapshot cpu).RunningPid <> procIdentityPid worker
+        let observed = Choose(Signaled parked, Retired worker)
+        check (syncUntil observed d = 1 && parked ()) "pressure sender not blocked"
         if i % 2 = 0 then check (endpointCloseRecv rx) "pressure receive close"
         else check (endpointRevoke ctl) "pressure revoke"
         waitForExit worker
@@ -396,7 +396,7 @@ let private exerciseScope env image =
     expectWord (byName direct "blend" (Word 0x80004080FFFF0000L)) 0xFF7F4080L
     for cap in [| original; replacement; leaf; direct; modules; child; control |] do release cap |> ignore
     let limit = deadlineInMs 2000L<ms>
-    while boxRefs image <> 2 && not (deadlinePassed limit) do yield_ ()
+    waitBoxRefs image 2 limit |> ignore
     check (boxRefs image = 2) "nested renderer leak"
     putS "[CAP] PASS nested transitive override, pinned bindings, live revocation and direct delegation\n"
 
@@ -418,7 +418,7 @@ let private exerciseWasm modules limited sample =
     | _ -> failwith "Wasm remote high word"
     release target |> ignore
     let limit = deadlineInMs 2000L<ms>
-    while boxRefs sample <> 1 && not (deadlinePassed limit) do yield_ ()
+    waitBoxRefs sample 1 limit |> ignore
     check (boxRefs sample = 1) "Wasm instance release"
     putS "[WASM] PASS local and direct fold, restricted environment denied\n"
 
@@ -460,7 +460,7 @@ let private exerciseLifetime env modules sandbox image =
     check (old 0L = None) "RPC moved route retained"
     release preview |> ignore
     let limit = deadlineInMs 2000L<ms>
-    while boxRefs image <> 2 && not (deadlinePassed limit) do yield_ ()
+    waitBoxRefs image 2 limit |> ignore
     check (boxRefs image = 2) "borrowed route leaked"
     putS "[CAP] PASS moving GC, export quota, independent releases and third-party call\n"
 
@@ -497,7 +497,7 @@ let private exerciseCancellation sandbox modules image =
     cancel (ticket (enqueue p modules 0L 3 name))
     cancel (ticket (enqueue p modules 0L 2 name))
     let limit = deadlineInMs 2000L<ms>
-    while boxRefs image <> 2 && not (deadlinePassed limit) do yield_ ()
+    waitBoxRefs image 2 limit |> ignore
     check (boxRefs image = 2) "cancelled route leaked or image released"
     expectText (describe modules -1) "Modules/1"
     putS "[CAP] PASS pipeline cancellation, stale tickets, route reuse and handoff cleanup\n"
@@ -659,7 +659,7 @@ let private run (image, wasm) =
     check (boxRefs image = 1 && wrapped 0L = None && blend 0L = Some 0L) "wrapper lifetime"
     release direct |> ignore
     let limit = deadlineInMs 2000L<ms>
-    while boxRefs image <> 0 && not (deadlinePassed limit) do yield_ ()
+    waitBoxRefs image 0 limit |> ignore
     check (boxRefs image = 0 && blend 0L = None) "box final release"
     putS "[BOX] PASS local + IPC blend; scoped loader, direct handoff, wrapper and final release\n"
 

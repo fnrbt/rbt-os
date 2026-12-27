@@ -80,7 +80,7 @@ let ecSvcSend (s: EcState) (kind: int) (arg: int) =
     match s.Client with
     | Some c when s.Connected ->
         let h = bufAlloc 256
-        if h = 0 then 0
+        if h = 0 then -3
         else
             let m = acpiPacket h
             acpiWrite32 m 0 kind
@@ -90,19 +90,30 @@ let ecSvcSend (s: EcState) (kind: int) (arg: int) =
             sent
     | _ -> -2
 
-// fire-and-forget EC_QUERY, in order; 0 = the request ring is full
+// Leave a blocked query queued and continue serving reverse EC calls:
+// AML evaluation can depend on them before the request port drains.
 let ecFlushQueries (s: EcState) =
+    let mutable blocked = Never
     let mutable full = false
     while not full && s.Head <> s.Tail do
-        if ecSvcSend s 7 s.Pending.[s.Head &&& 63] = 1 then s.Head <- s.Head + 1
-        else full <- true
+        let epoch = bufGeneration ()
+        let sent = ecSvcSend s 7 s.Pending.[s.Head &&& 63]
+        if sent = 1 then s.Head <- s.Head + 1
+        else
+            full <- true
+            match s.Client with
+            | Some c when sent = 0 -> blocked <- EndpointWritable (c.Request, 1)
+            | _ when sent = -3 -> blocked <- BuffersChanged epoch
+            | _ ->
+                s.Dropped <- s.Dropped + s.Tail - s.Head
+                s.Head <- s.Tail
+    blocked
 
 let ecQueueQuery (s: EcState) (q: int) =
     if s.Tail - s.Head >= 64 then s.Dropped <- s.Dropped + 1
     else
         s.Pending.[s.Tail &&& 63] <- q
         s.Tail <- s.Tail + 1
-    ecFlushQueries s
 
 // --- discovery -----------------------------------------------------------
 // Name(_HID, EisaId("PNP0C09")): '_HID' DWordPrefix 41 D0 0C 09
@@ -247,13 +258,13 @@ let ecRouteSci (s: EcState) =
     s.SciGsi <- if sci < 16 then acpiIsoGsi.[irq] else sci
     let flags = if sci < 16 then acpiIsoFlags.[irq] else 0
     // MPS INTI flags: polarity bits 0-1 (3 = low), trigger bits 2-3 (1 = edge);
-    // the SCI defaults to level, active-high
-    let low = if (flags &&& 3) = 3 then 1 else 0
+    // Match the ACPI service's level/active-low defaults.
+    let low = if (flags &&& 3) = 1 then 0 else 1
     let level = if ((flags >>> 2) &&& 3) = 1 then 0 else 1
     ioapicInit ()
     let idx = s.SciGsi - acpiIoapicGsiBase
     let baseM = ioapicBaseM ()
-    if baseM <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
+    if sci > 0 && baseM <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
         let reg = 0x10<regoff> + idx * 2<regoff>
         let w = irqWaitAlloc ()
         let route =
@@ -280,17 +291,18 @@ let ecRouteSci (s: EcState) =
     putd (int ecGpeLen)
     putS " gpe="
     putx ecGpe
-    if s.Irq = 0<irqwait> then putS " (no IOAPIC route: polling)"
+    if s.Irq = 0<irqwait> then putS " (no IOAPIC route: events disabled)"
     nl ()
 
 // --- events --------------------------------------------------------------
 // Drain every pending event: QR_EC while SCI_EVT (bit 5) is set.
 let ecDrain (s: EcState) (fromIrq: int) =
     let mutable guard = 0
-    while (ecStatus () &&& 0x20) <> 0 && guard < 100 do
+    let mutable st = ecStatus ()
+    while st <> 0xFF && (st &&& 0x20) <> 0 && guard < 64 && s.Tail - s.Head < 64 do
         let q = ecQueryByte s
         guard <- guard + 1
-        if q <> 0 then
+        if q <> 0 && q <> 0xFF then
             s.Queries <- s.Queries + 1
             if fromIrq = 1 then s.IrqQueries <- s.IrqQueries + 1
             if s.Connected then ecQueueQuery s q
@@ -298,8 +310,10 @@ let ecDrain (s: EcState) (fromIrq: int) =
             putx8 q
             putS " n="
             putd s.Queries
-            if fromIrq = 1 then putS " (sci)" else putS " (poll)"
+            if fromIrq = 1 then putS " (sci)" else putS " (startup)"
             nl ()
+        st <- ecStatus ()
+    st <> 0xFF && st &&& 0x20 <> 0
 
 let ecPrintRam (s: EcState) =
     putS "[EC] ram "
@@ -328,7 +342,7 @@ let ecPrintStatus (s: EcState) =
     putS " rw_served="
     putd s.RwServed
     putS " gpe_via="
-    putS (if s.ServiceGpe = 1 then "acpi" elif s.Irq <> 0<irqwait> then "sci" else "poll")
+    putS (if s.ServiceGpe = 1 then "acpi" elif s.Irq <> 0<irqwait> then "sci" else "disabled")
     nl ()
     // Interrupt-path state at the end: both IOAPIC entries and LAPIC TPR.
     putS "[EC] irqstate: sci-redir="
@@ -351,11 +365,15 @@ let ecSetupGpe (s: EcState) (recv: Event) =
         putS "[EC] gpe "
         putx ecGpe
         putS ": handler registered with the ACPI service\n"
+    elif s.Connected then
+        // Never steal the SCI from a live firmware service.
+        putS "[EC] GPE registration unavailable; serving EC region requests only\n"
     elif ecGpeBlk <> ioPortOf 0 && ecGpe >= 0 && ecGpe < int ecGpeLen * 4 then
-        if s.Connected then putS "[EC] GPE_REGISTER refused or unanswered: routing the SCI here\n"
         ecRouteSci s
-        ecGpeEnable ()
-    else putS "[EC] no usable GPE0 block / _GPE: polling\n"
+        if s.Irq <> 0<irqwait> then
+            ecGpeEnable ()
+            ecUnmask s
+    else putS "[EC] No usable GPE0 block / _GPE; events disabled\n"
     if s.Irq = 0<irqwait> then recv
     else Choose (recv, Wrap (WaitIrq s.Irq, fun _ -> 0))
 
@@ -404,57 +422,81 @@ let ecProc (client: AcpiClient option) =
     let mutable ev = recv
     let mutable setup = 0
     let mutable fin = 0
-    let mutable doneAt = 0
-    let mutable polls = 0
+    let mutable statusAt = if ecTestRig = 0 then deadlineInMs 20000L<ms> else deadlineNever
     let mutable rigStarted = false
-    let mutable rigNextCheck = deadlineInMs 0L<ms>
+    let mutable finish = deadlineNever
+    let mutable backlog = false
+    let mutable pending = Never
     while fin = 0 do
         if setup = 0 && (s.GpeReplied = 1 || deadlinePassed regDeadline) then
             setup <- 1
             ev <- ecSetupGpe s (if s.Connected then recv else Never)
-        let w = syncUntil ev (deadlineInMs 50L<ms>)
+            // Registration may have cleared a pre-existing edge.
+            if s.ServiceGpe = 1 || s.Irq <> 0<irqwait> then
+                backlog <- ecDrain s 0
+                if s.Connected then pending <- ecFlushQueries s
+        let notifications = s.ServiceGpe = 1 || s.Irq <> 0<irqwait>
+        if setup = 1 && notifications && ecTestRig = 1 && not rigStarted then
+            ecWriteByte s 0xF0 0xA5
+            rigStarted <- true
+            if ecReadByte s 0xF2 = 0x5A then finish <- deadlineInMs 2100L<ms>
+            putS "[EC] test rig: script started\n"
+        let mutable next = deadlineEarliest statusAt finish
+        if setup = 0 then next <- deadlineEarliest next regDeadline
+        let ready =
+            match pending with
+            | Never -> ev
+            | _ -> Choose (ev, Wrap (pending, fun _ -> -3))
+        let w =
+            if setup = 1 && not notifications && not s.Connected then
+                fin <- 1
+                NOT_READY
+            elif backlog && s.Tail - s.Head < 64 then
+                yield_ ()
+                trySync ready
+            else syncUntil ready next
         if w = NOT_READY then
-            // lost-SCI safety net (Linux polls too when the GPE misbehaves)
-            if (ecStatus () &&& 0x20) <> 0 then ecDrain s 0
-            ecUnmask s
-            polls <- polls + 1
+            if notifications && backlog then backlog <- ecDrain s 1
+        elif w = -3 then ()
         elif w = -2 then
             s.Connected <- false
             s.GpeReplied <- 1
             s.Head <- s.Tail
-            if s.ServiceGpe = 1 then
+            if setup = 1 then
                 s.ServiceGpe <- 0
                 putS "[EC] ACPI service gone\n"
                 ev <- ecSetupGpe s Never
-            elif setup = 1 then
-                ev <- if s.Irq = 0<irqwait> then Never else Wrap (WaitIrq s.Irq, fun _ -> 0)
+                backlog <- s.Irq <> 0<irqwait> && ecDrain s 0
         elif w = 0 then
             s.Irqs <- s.Irqs + 1
             ecGpeAck ()
-            ecDrain s 1
+            backlog <- ecDrain s 1
             ecUnmask s
         elif w < 4096 then
             // the service already cleared the GPE status (edge)
             s.Irqs <- s.Irqs + 1
-            ecDrain s 1
+            backlog <- ecDrain s 1
         else
             match client with
             | Some c -> ecHandleMsg s c fromEvents.[0] w
             | None -> ()
-        if s.Connected then ecFlushQueries s
-        if setup = 1 && ecTestRig = 1 && doneAt = 0 && not rigStarted then
-            // fakehid harness: start the platform script (EC RAM 0xF0 = 0xA5)
-            ecWriteByte s 0xF0 0xA5
-            rigStarted <- true
-            putS "[EC] test rig: script started\n"
-        if rigStarted && doneAt = 0 && deadlinePassed rigNextCheck then
-            rigNextCheck <- deadlineInMs 500L<ms>
-            if ecReadByte s 0xF2 = 0x5A then doneAt <- polls + 1
-        if doneAt <> 0 && polls - doneAt > 40 then fin <- 1
-        // a real EC runs for good: status once after ~20 s
-        if ecTestRig = 0 && polls = 400 then ecPrintStatus s
-    ecPrintRam s
-    ecPrintStatus s
+        pending <- if s.Connected then ecFlushQueries s else Never
+        if deadlinePassed statusAt then
+            statusAt <- deadlineNever
+            ecPrintStatus s
+        // The test platform sets HDON alongside its final command. Check
+        // on delivered work, then give the resulting AML two seconds.
+        if rigStarted && deadlineIsNever finish && ecReadByte s 0xF2 = 0x5A then
+            finish <- deadlineInMs 2100L<ms>
+        if deadlinePassed finish then fin <- 1
+    if deadlinePassed finish then
+        ecPrintRam s
+        ecPrintStatus s
+    if s.Irq <> 0<irqwait> then
+        ioapicWriteReg (0x10<regoff> + s.IoapicIdx * 2<regoff>) (s.Redirection ||| 0x10000)
+        let off = ecGpeEnOff ()
+        ioWr8 ecGpeBlk off (ioRd8 ecGpeBlk off &&& ~~~(ecGpeBit ()))
+        irqWaitFree s.Irq true |> ignore
 
 
 let ecStart (client: AcpiClient option) =

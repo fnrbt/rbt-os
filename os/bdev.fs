@@ -123,8 +123,39 @@ let bdevMaxBlk (d: int) = int (kRd64 (bdevEnt d) 48<bytes>)
 let bdevKind (d: int) = int (kRd64 (bdevEnt d) 0<bytes>)
 let bdevUnit (d: int) = int (kRd64 (bdevEnt d) 24<bytes>)
 let bdevCtrl (d: int) = int (kRd64 (bdevEnt d) 56<bytes>)
+let bdevFlags (d: int) = int (kRd64 (bdevEnt d) 64<bytes>)
 
 let private bdevQueue (d: int) = int (kRd64 (bdevEnt d) 8<bytes>)
+let internal bdevBindPci d (bdf: Bdf) = kWr32 (bdevEnt d) 96<bytes> (1 + int bdf)
+let bdevPci d = kRd32 (bdevEnt d) 96<bytes> - 1
+
+// Counters live in the registry, not in a driver's heap. A unit has a
+// single completion owner. Do the reverse lookup only for failed I/O.
+let bdevDiagnostics d =
+    let e = bdevEnt d
+    let queue = bdevQueue d
+    struct (ringUsed queue, max 0 (ringCapacity queue - 1), kRd64 e 72<bytes>,
+            kRd64 e 80<bytes>, kRd32 e 88<bytes>, ringReaderSerial queue)
+
+let private bdevFault (request: KPtr) status =
+    let owner = bufMe ()
+    let unit = int (kRd64 request (REQ_UNIT * 1<bytes>))
+    let mutable d = 0
+    while d < bdevCount && (bdevUnit d <> unit || ringReaderSerial (bdevQueue d) <> owner) do
+        d <- d + 1
+    if d < bdevCount then
+        let e = bdevEnt d
+        let errors = kRd64 e 72<bytes> + 1L
+        if status = BDEV_ETIMEDOUT then kWr64 e 80<bytes> (kRd64 e 80<bytes> + 1L)
+        let changed = kRd32 e 88<bytes> <> status
+        kWr32 e 88<bytes> status
+        kWr64 e 72<bytes> errors
+        if changed || errors &&& (errors - 1L) = 0L then
+            putS "[BDEV] I/O failed dev="; putd d
+            putS " op="; putd (int (kRd64 request (REQ_OP * 1<bytes>)))
+            putS " status="; putd status
+            putS " errors="; putdU errors
+            putS " timeouts="; putdU (kRd64 e 80<bytes>); nl ()
 
 // Publish one command on absolute device LBAs. The returned token is either
 // a request message or a negative status; reply must be private to the caller.
@@ -149,9 +180,12 @@ let private bdevEnqueueRoute (queue: int) (unit: int) (rop: int) (lba: int64) (c
         kWr64 p (REQ_REPLY * 1<bytes>) (int64 reply)
         kWr64 p (REQ_STATUS * 1<bytes>) (int64 BDEV_ETIMEDOUT)
         let mutable posted = ringTryWriteSerialized queue m
-        while posted = 0 && procSerialAlive reader = 1 do
-            yield_ ()
-            posted <- ringTryWriteSerialized queue m
+        if posted = 0 then
+            let owner = procIdentityForSerial reader
+            let ready = Choose(Wrap(Retired owner, fun _ -> 0), MultiRingWritable queue)
+            while posted = 0 && int64 owner <> 0L && syncUntil ready deadlineNever = 1 do
+                if ringReaderSerial queue <> reader then posted <- -1
+                else posted <- ringTryWriteSerialized queue m
         if posted = 1 then m
         else
             if buf <> 0 then bufCancelGrant buf reader
@@ -208,6 +242,7 @@ let bdevReqLba64 (m: int) : int64 = kRd64 (msgPayloadK m) (REQ_LBA * 1<bytes>)
 // Driver side: finish a request (drop buffer ref, status, reply)
 let bdevComplete (m: int) (status: int) =
     let p = msgPayloadK m
+    if status <> 0 then bdevFault p status
     let held = int (kRd64 p REQ_HELD)
     if held <> 0 then
         kWr64 p REQ_HELD 0L
@@ -245,6 +280,40 @@ let rootEnvEnabled = fwcfgFind "opt/fsc/root-env" <> 0
 let mutable partNames = kptrNull
 // Set by the storage manager once every device's partitions are registered
 let mutable partScanDone = 0
+
+// Scan is a one-shot broadcast. A process that arrives between registration
+// and sleep observes the published flag on the scheduler's armed recheck.
+let mutable private scanWaiters = kptrNull
+
+let partWaitScan deadline =
+    if partScanDone <> 0 then true
+    else
+        let lk = rtAreaGet ()
+        rtLock lk
+        if kIsNull scanWaiters && partScanDone = 0 then
+            let page = pageAllocK ()
+            if not (kIsNull page) then
+                kZero page rtWatchBytes
+                scanWaiters <- page
+        let waiters = scanWaiters
+        rtUnlock lk
+        if kIsNull waiters then partScanDone <> 0
+        else
+            rtWatchArm waiters true
+            let ready = Proc.waitUntil (fun () -> partScanDone <> 0) deadline
+            rtWatchArm waiters false
+            ready
+
+let partPublishScan () =
+    let lk = rtAreaGet ()
+    rtLock lk
+    cpuMfence ()
+    partScanDone <- 1
+    let waiters = scanWaiters
+    rtUnlock lk
+    if not (kIsNull waiters) then
+        cpuMfence ()
+        rtWatchWake waiters
 
 let partEnt (i: int) : KPtr = kAdd partTab (i * partEntSize * 1<bytes>)
 let partDev (i: int) = int (kRd64 (partEnt i) 0<bytes>)
@@ -712,6 +781,11 @@ let bdevReadGrantsRecv (rx: RecvEndpoint) =
     endpointCloseRecv rx |> ignore
     BdevReadGrants (if granted then buf else 0)
 
+let bdevReadGrantsTake (rx: RecvEndpoint) (buf: int) =
+    let granted = buf > 0 && bufTakeFrom buf (endpointSenderForRecv rx) = 1
+    endpointCloseRecv rx |> ignore
+    BdevReadGrants (if granted then buf else 0)
+
 let bdevReadGrantsCount (BdevReadGrants buf) =
     if buf = 0 then 0 else bufLen buf / int bdevReadGrantSize
 
@@ -834,6 +908,22 @@ let bdevClose (h: int) =
 let bdevOpenDev (d: int) (wr: int) =
     let pi = partAdd64 d 0L (bdevNumBlocks64 d) PART_OTHER wr 99
     if pi < 0 then 0 else bdevOpen pi
+
+// Whole-device handle without adding an entry to partTab.
+// Enforces BDEV_READ_ONLY regardless of the requested `writable` flag.
+let bdevOpenRaw (d: int) (writable: bool) =
+    if d < 0 || d >= bdevCount then 0
+    else
+        let effWr = writable && ((bdevFlags d &&& BDEV_READ_ONLY) = 0)
+        let backing : BdevPartition =
+            { Queue = bdevQueue d
+              Unit = bdevUnit d
+              First = 0L
+              Blocks = bdevNumBlocks64 d
+              BlockBytes = bdevBlockSize d * 1<bytes>
+              MaxTransfer = bdevMaxBlk d
+              Writable = effWr }
+        bdevOpenRoute backing
 
 let hBlocks64 (h: int) = kRd64 (bdevHandlePtr h) 16<bytes>
 let hBlocks (h: int) = int (hBlocks64 h)

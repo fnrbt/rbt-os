@@ -29,35 +29,35 @@ let private hvNtSend client op nd ip port sock (n: int) (offset: int) =
             while i < n do
                 kWr8 dst (i * 1<bytes>) (strByteAt client.txPattern ((offset + i) &&& 15))
                 i <- i + 1
-        if netSend client.app h = 1 then true
+        if netSendUntil client.app h (deadlineInMs 2000L<ms>) = 1 then true
         else
             bufRelease h
             false
 
-let private hvNtRecv app (evt: Event) (until: Deadline) =
+let private hvNtRead app (evt: Event) (until: Deadline) =
     let h = syncUntil evt until
     if h > 0 && netTake app h = 1 then h else 0
+
+let private hvNtRecv app evt until =
+    let mutable h = hvNtRead app evt until
+    while h > 0 && netMsgOp h = nmWatch do
+        bufRelease h
+        h <- if deadlinePassed until then 0 else hvNtRead app evt until
+    h
 
 let private hvNtFindPeer client resp =
     let peer = client.peerIp
     let until = deadlineInMs 45000L<ms>
     let mutable nd = -1
-    while nd < 0 && not (deadlinePassed until) do
-        if hvNtSend client nmRoute 0 peer 0 0 0 0 then
-            let h = hvNtRecv client.app resp (deadlineEarliest until (deadlineInMs 250L<ms>))
-            if h > 0 then
-                let m = netMsgOf h
-                let route = int m.nd
-                let onLink = netMsgOp h = nmRoute && m.status = 0L && m.arg = int64 peer
-                bufRelease h
-                if onLink && hvNtSend client nmStatus route 0 0 0 0 0 then
-                    let status = hvNtRecv client.app resp (deadlineEarliest until (deadlineInMs 250L<ms>))
-                    if status > 0 then
-                        let r = netMsgOf status
-                        if netMsgOp status = nmStatus && r.arg2 = int64 ndKindVmNet &&
-                           r.ip = int64 (peer - 1) && r.arg = 0L && r.arg3 > 0L then nd <- route
-                        bufRelease status
-        if nd < 0 then syncUntil Never (deadlineEarliest until (deadlineInMs 100L<ms>)) |> ignore
+    let mutable watching = hvNtSend client nmWatch 0 0 0 0 0 0
+    while watching && nd < 0 && not (deadlinePassed until) do
+        let h = hvNtRead client.app resp until
+        if h = 0 then watching <- false
+        else
+            let r = netMsgOf h
+            if netMsgOp h = nmWatch && r.status = 1L && r.arg2 = int64 ndKindVmNet &&
+               r.ip = int64 (peer - 1) && r.arg = 0L && r.arg3 > 0L then nd <- int r.nd
+            bufRelease h
     nd
 
 let private hvNtConnect client resp =
@@ -91,10 +91,13 @@ let private hvNtTransfer id client resp sock =
             let n = min tcMss (hvNtBytes - sent)
             sending <- hvNtSend client nmTcpSend 0 0 0 sock n sent
             if sending then sent <- sent + n
+            else failed <- true
         if not closing && acked = hvNtBytes && received = hvNtBytes then
             closing <- hvNtSend client nmTcpClose 0 0 0 sock 0 0
-        let h = hvNtRecv client.app resp (deadlineEarliest until (deadlineInMs 100L<ms>))
-        if h > 0 then
+            if not closing then failed <- true
+        let h = if failed then 0 else hvNtRecv client.app resp until
+        if h <= 0 then failed <- true
+        else
             let m = netMsgOf h
             let op = netMsgOp h
             if int m.sock = sock then

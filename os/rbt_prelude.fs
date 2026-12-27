@@ -113,6 +113,14 @@ let reloadAllocPtr () : unit = ()
 /// Copy nWords pointer-width words from src to dst (rep movsq / movsd).
 [<CompilerIntrinsic("mem_copy_words")>]
 let memCopyWords (dst: int64) (src: int64) (nWords: int) : unit = ()
+[<CompilerIntrinsic("copy_packed")>]
+let copyPackedBytes (src: byte[]) (offset: int64) (dst: int64) (count: int) : unit = ()
+[<CompilerIntrinsic("copy_packed")>]
+let copyPackedPixels (src: uint32[]) (offset: int64) (dst: int64) (count: int) : unit = ()
+[<CompilerIntrinsic("mem_fill32")>]
+let memFill32 (dst: int64) (value: int) (count: int) : unit = ()
+[<CompilerIntrinsic("cpu_or64")>]
+let cpuOr64 (dst: int64) (mask: int64) : unit = ()
 // Raw-pointer calls. Contract (x64): closurePtr points at a closure-shaped
 // block whose word at +8 is the code address. On entry RDI = closurePtr and,
 // for the 1-arg forms, RSI = arg; R14 = context. All allocatable registers

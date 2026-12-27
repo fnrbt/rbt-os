@@ -138,10 +138,7 @@ let private hvDiskProvider (grant, request: RecvEndpoint, response: SendEndpoint
 let private hvDiskRetire reqCtl respCtl provider =
     endpointRevoke reqCtl |> ignore
     endpointRevoke respCtl |> ignore
-    let deadline = deadlineInMs 5000L<ms>
-    while not (rtProcRetired provider) && not (deadlinePassed deadline) do
-        syncUntil Never (deadlineEarliest deadline (deadlineInMs 1L<ms>)) |> ignore
-    rtProcRetired provider
+    Proc.waitRetired provider (deadlineInMs 5000L<ms>)
 
 let hvDiskOpen (grant: HvDiskGrant) =
     let struct (reqCtl, reqTx, reqRx) = endpointCreate 8

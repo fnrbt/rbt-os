@@ -20,8 +20,8 @@ esac
 irq=${VNET_IRQ:-msix}
 case "$irq" in
     msix) ;;
-    poll) device+=,vectors=0 ;;
-    *) echo "VNET_IRQ must be msix or poll" >&2; exit 2 ;;
+    intx) device+=,vectors=0 ;;
+    *) echo "VNET_IRQ must be msix or intx" >&2; exit 2 ;;
 esac
 accel=()
 if [[ ${B_KVM:-0} = 1 ]]; then accel=(-accel kvm -cpu host); fi
@@ -64,7 +64,7 @@ if ! awk -v mode="$transport" -v irq="$irq" '
         for (i = 1; i <= NF; i++) {
             if ($i ~ /^rx=/) rx[worker] = substr($i, 4) + 0
             if ($i ~ /^tx=/) tx[worker] = substr($i, 4) + 0
-            if ($i ~ /^irqs=/ && (substr($i, 6) + 0 > 0) != (irq == "msix")) bad = 1
+            if ($i ~ /^irqs=/ && substr($i, 6) + 0 > 0) irqs[worker] = 1
         }
     }
     /\[VNET\] retired rx=/ {
@@ -74,7 +74,7 @@ if ! awk -v mode="$transport" -v irq="$irq" '
     /\[GUARD\] PASS: ownership, reap, and live client after driver restart/ { done = restarted }
     END {
         for (i = 1; i <= 2; i++)
-            if (bulk[i] != 2 || !rxq[i] || !txq[i] || rx[i] <= rxq[i] || tx[i] <= txq[i]) bad = 1
+            if (bulk[i] != 2 || !irqs[i] || !rxq[i] || !txq[i] || rx[i] <= rxq[i] || tx[i] <= txq[i]) bad = 1
         exit (bad || !done || worker != 2)
     }
 ' "$serial" ||

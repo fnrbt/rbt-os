@@ -77,13 +77,18 @@ public static class TerminalApplication
         var goPath = Path.Combine(folder.FullName, "go");
         Process? child = null;
         Process? terminal = null;
+        FileStream? gate = null;
         try
         {
+            // Hold both ends until the wrapper has opened its reader and published its PID.
+            // Closing without sending the acknowledgement makes read fail on cancellation.
+            if (MakeFifo(goPath, UnixFileMode.UserRead | UnixFileMode.UserWrite) != 0)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not create the terminal startup pipe.");
+            gate = new FileStream(goPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 1);
             var command = string.Join(" ", new[] { executable }.Concat(arguments).Select(QuoteUnixArgument));
             await File.WriteAllTextAsync(script, $$"""
                 #!/bin/sh
-                printf '%s' "$$" > {{QuoteUnixArgument(pidPath + ".tmp")}}
-                mv {{QuoteUnixArgument(pidPath + ".tmp")}} {{QuoteUnixArgument(pidPath)}}
+                exec 3< {{QuoteUnixArgument(goPath)}} || exit 130
                 child=''
                 finish() {
                     code=$?
@@ -94,10 +99,11 @@ public static class TerminalApplication
                 }
                 trap finish EXIT
                 trap 'exit 130' HUP INT TERM
-                while [ ! -f {{QuoteUnixArgument(goPath)}} ]; do
-                    [ -f {{QuoteUnixArgument(script)}} ] || exit 130
-                    sleep 0.05
-                done
+                printf '%s' "$$" > {{QuoteUnixArgument(pidPath + ".tmp")}} || exit 125
+                mv {{QuoteUnixArgument(pidPath + ".tmp")}} {{QuoteUnixArgument(pidPath)}} || exit 125
+                IFS= read -r acknowledgement <&3 || { trap - EXIT; exit 130; }
+                exec 3<&-
+                [ "$acknowledgement" = go ] || exit 130
                 cd {{QuoteUnixArgument(directory)}} || exit 125
                 {{command}} < /dev/tty > /dev/tty 2>&1 &
                 child=$!
@@ -124,33 +130,57 @@ public static class TerminalApplication
                 start.ArgumentList.Add("/bin/sh");
                 start.ArgumentList.Add(script);
             }
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var watcher = new FileSystemWatcher(folder.FullName) { NotifyFilter = NotifyFilters.FileName };
+            void Published(object sender, FileSystemEventArgs args)
+            {
+                if (args.Name == "pid") ready.TrySetResult();
+                if (args.Name == "exit") exited.TrySetResult();
+            }
+            watcher.Created += Published;
+            watcher.Renamed += Published;
+            watcher.Error += (_, args) =>
+            {
+                ready.TrySetException(args.GetException());
+                exited.TrySetException(args.GetException());
+            };
+            watcher.EnableRaisingEvents = true;
             try { terminal = Process.Start(start) ?? throw new InvalidOperationException("The system terminal did not start."); }
             catch (Win32Exception exception)
             { throw new InvalidOperationException("Could not open a system terminal. Linux requires xterm and a graphical display; macOS requires Terminal.app.", exception); }
-            var deadline = Stopwatch.StartNew();
-            while (!File.Exists(exitPath))
+            const string startupFailure = "The terminal could not start the application. Check the graphical display and terminal installation.";
+            // macOS open exits after handing the script to Terminal.app, not when the wrapper exits.
+            var terminalExit = terminal.WaitForExitAsync();
+            var startup = OperatingSystem.IsLinux()
+                ? Task.WhenAny(ready.Task, exited.Task, terminalExit)
+                : Task.WhenAny(ready.Task, exited.Task);
+            Task first;
+            try { first = await startup.WaitAsync(TimeSpan.FromSeconds(20), cancellationToken); }
+            catch (TimeoutException exception) { throw new InvalidOperationException(startupFailure, exception); }
+            await first;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!File.Exists(exitPath))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (child is null && File.Exists(pidPath))
+                if (first != ready.Task) throw new InvalidOperationException(startupFailure);
+                var pid = await File.ReadAllTextAsync(pidPath, cancellationToken);
+                if (!int.TryParse(pid, out var id) || id <= 0) throw new InvalidOperationException(startupFailure);
+                try { child = Process.GetProcessById(id); }
+                catch (ArgumentException) when (File.Exists(exitPath)) { }
+                catch (ArgumentException exception) { throw new InvalidOperationException(startupFailure, exception); }
+                if (child is not null)
                 {
-                    var pid = await File.ReadAllTextAsync(pidPath, cancellationToken);
-                    if (int.TryParse(pid, out var id))
-                    {
-                        try
-                        {
-                            child = Process.GetProcessById(id);
-                            cancellationToken.ThrowIfCancellationRequested();
-                            await File.WriteAllTextAsync(goPath, "", cancellationToken);
-                        }
-                        catch (ArgumentException) when (File.Exists(exitPath)) { }
-                    }
+                    // On Linux the direct child is xterm; tracking an unrelated
+                    // PID via Process.WaitForExitAsync uses a polling fallback.
+                    var closed = OperatingSystem.IsLinux() ? terminalExit : child.WaitForExitAsync();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    gate.Write("go\n"u8);
+                    // Process exit can arrive before the notification for the preceding atomic rename.
+                    var completed = await Task.WhenAny(exited.Task, closed).WaitAsync(cancellationToken);
+                    await completed;
+                    if (!File.Exists(exitPath))
+                        throw new InvalidOperationException("The terminal was closed before its application reported an exit status.");
                 }
-                if (child?.HasExited == true && !File.Exists(exitPath))
-                    throw new InvalidOperationException("The terminal was closed before its application reported an exit status.");
-                if (child is null && (deadline.Elapsed > TimeSpan.FromSeconds(20) ||
-                    OperatingSystem.IsLinux() && terminal.HasExited))
-                    throw new InvalidOperationException("The terminal could not start the application. Check the graphical display and terminal installation.");
-                await Task.Delay(50, cancellationToken);
             }
             var status = await File.ReadAllTextAsync(exitPath, cancellationToken);
             if (!int.TryParse(status, out var exitCode))
@@ -159,6 +189,8 @@ public static class TerminalApplication
         }
         finally
         {
+            File.Delete(goPath);
+            gate?.Dispose();
             if (child is not null)
             {
                 if (!child.HasExited) child.Kill(entireProcessTree: true);
@@ -171,10 +203,13 @@ public static class TerminalApplication
                 if (OperatingSystem.IsLinux()) await terminal.WaitForExitAsync(CancellationToken.None);
                 terminal.Dispose();
             }
-            foreach (var path in new[] { script, pidPath, exitPath, goPath, pidPath + ".tmp", exitPath + ".tmp" }) File.Delete(path);
+            foreach (var path in new[] { script, pidPath, exitPath, pidPath + ".tmp", exitPath + ".tmp" }) File.Delete(path);
             folder.Delete();
         }
     }
+
+    [DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)]
+    private static extern int MakeFifo(string path, UnixFileMode mode);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct StartupInfo

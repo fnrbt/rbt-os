@@ -5,7 +5,7 @@
   sci       the EC SCI routed (FADT SCI_INT -> IOAPIC) and the GPE enabled,
             or the GPE handler registered with the ACPI service (owns the SCI)
   queries   the OS's query sequence equals the one the model delivered,
-            which equals the platform events' queries, mostly via the SCI
+            which equals the platform events' queries, all via the SCI
   ram       the OS's final EC RAM dump equals the model's
   driver    [EC] status: timeouts=0, msg_dropped=0
   keys      every lid / hotkey event came out of the OS input rings
@@ -58,7 +58,7 @@ def main():
     if g:
         check('sci', int(g.group(1), 16) == a.gpe, 'GPE %s handler via the ACPI service' % g.group(1))
     else:
-        check('sci', s and 'polling' not in s.group(1), s.group(1).strip() if s else 'no [EC] sci line (GPE not enabled)')
+        check('sci', s and 'no IOAPIC route' not in s.group(1), s.group(1).strip() if s else 'no [EC] sci line (GPE not enabled)')
 
     events = re.findall(r"ec: event n=\d+ t_ns=\d+ cmd='[^']*' q=(\S+)", mlog)
     raised = [q for e in events for q in e.split(',')]
@@ -66,9 +66,9 @@ def main():
     osq = ['0x' + q.lower() for q in re.findall(r'\[EC\] query 0x([0-9a-fA-F]{2}) n=\d+', ser)]
     st = re.search(r'\[EC\] status: queries=(\d+) sci_queries=(\d+) irqs=(\d+) tx=(\d+) bursts=(\d+) timeouts=(\d+) msg_dropped=(\d+)', ser)
     viasci = int(st.group(2)) if st else 0
-    qok = raised and raised == delivered == osq and viasci * 2 >= len(osq)
-    check('queries', qok, 'raised=%d delivered=%d os=%d (%d via SCI, %d by the poll net)' %
-          (len(raised), len(delivered), len(osq), viasci, len(osq) - viasci) +
+    qok = raised and raised == delivered == osq and viasci == len(osq)
+    check('queries', qok, 'raised=%d delivered=%d os=%d (%d via SCI)' %
+          (len(raised), len(delivered), len(osq), viasci) +
           ('' if raised == delivered == osq else ' raised=%s os=%s' % (raised, osq)))
 
     oram = re.findall(r'\[EC\] ram ([0-9a-fA-F]{512})', ser)

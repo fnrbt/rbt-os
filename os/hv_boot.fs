@@ -352,15 +352,8 @@ let hvBoot () =
             match fwMedia linux with
             | None -> None
             | Some media ->
-                // Install before AP heaps are copied. Managed and assigned
-                // Linux guests use bounded idle by default; an explicit zero
-                // keeps the polling scheduler available for comparisons.
-                let idle = "opt/fsc/hv/idle"
-                if linux && (managed <> 0 || hvFwcfgFile "opt/fsc/hv/edu" <> 0L) &&
-                   (hvFwcfgFile idle = 0L || fwSwitch idle = 1) then
-                    procEnableHaltIdle ()
-                    rtEnableIdleWake ()
-                    putS "[HV] bounded LAPIC idle enabled\n"
+                procEnableHaltIdle ()
+                putS "[HV] tickless LAPIC idle enabled\n"
                 Some { Mode = mode; RamMiB = mib
                        CpuCount = if sn >= 1 && sn <= 8 then sn else 1
                        MaxBoots = if bn >= 1 then bn else 4

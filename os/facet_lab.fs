@@ -126,10 +126,7 @@ let private exercise (env: Environment) =
     | _ -> kernelPanic "facet invalid write changed state"
 
 let private retired id =
-    let serial = int (int64 id >>> 32)
-    let deadline = deadlineInMs 2000L<ms>
-    while procSerialAlive serial <> 0 && not (deadlinePassed deadline) do yield_ ()
-    check (procSerialAlive serial = 0) "facet worker did not retire"
+    check (waitRetired id (deadlineInMs 2000L<ms>)) "facet worker did not retire"
 
 let private run () =
     let model = local 20<percent>

@@ -38,14 +38,18 @@ fun bind(name) {
     value
   }
 }
-var metrics = bind("metrics"), transition = bind("transition"), poll = bind("poll")
+var metrics = bind("metrics"), transition = bind("transition"), waitInput = bind("wait")
 var control = bind("control"), present = bind("present"), caption = method(widget,"caption",2 | (1 << 8))
 var reactive = load()({}), ui = load()({reactive}), timer = load()
 var surface = load()({control, present, transition, caption: text -> send(widget,caption,text)})
 var app = timer({reactive, ui, metrics, render: scene -> surface.render(scene)})
-surface.frame(0)
+var now = 0
+surface.frame(now)
 while true {
-  var packet = poll(0), event = packet & 0xfffffff, now = packet >> 28
+  var due = app.nextTick()
+  if surface.animating() && (due == 0 || due > now + 16) { due = now + 16 }
+  var packet = waitInput(due), event = packet & 0xfffffff
+  now = packet >> 28
   if packet == -1 || event == 0x06000000 || event == 0x01010001 { break }
   app.input(event, now)
   surface.frame(now)

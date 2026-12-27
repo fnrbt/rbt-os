@@ -29,6 +29,11 @@ public sealed class MainWindow : Window
     public RadioButton RadioBeta { get; }
     public TabControl MainTabs { get; }
     public VectorCanvasControl VectorCanvas { get; }
+    public RbtGl3DControl Gl3DViewport { get; }
+    public Slider RotationSpeedSlider { get; }
+    public ToggleSwitch ColorToggle { get; }
+    public ToggleSwitch WireframeToggle { get; }
+    public TextBlock GlStatsText { get; }
 
     public int ClickCount => _clickCount;
 
@@ -138,12 +143,75 @@ public sealed class MainWindow : Window
             MinHeight = 400
         };
 
+        Gl3DViewport = new RbtGl3DControl
+        {
+            Name = "Gl3DViewport",
+            Width = 480,
+            Height = 320,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        RotationSpeedSlider = new Slider
+        {
+            Name = "RotationSpeedSlider",
+            Minimum = 0.0,
+            Maximum = 5.0,
+            Value = 1.2,
+            Width = 240,
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
+
+        ColorToggle = new ToggleSwitch
+        {
+            Name = "ColorToggle",
+            OnContent = "Color",
+            OffContent = "Monochrome",
+            IsChecked = true
+        };
+
+        WireframeToggle = new ToggleSwitch
+        {
+            Name = "WireframeToggle",
+            OnContent = "Wireframe",
+            OffContent = "Solid",
+            IsChecked = false
+        };
+
+        GlStatsText = new TextBlock
+        {
+            Name = "GlStatsText",
+            Text = "Backend: initializing | Frames: 0 | FPS: 0.0",
+            VerticalAlignment = VerticalAlignment.Center,
+            FontWeight = FontWeight.SemiBold,
+            FontSize = 13
+        };
+
+        RotationSpeedSlider.ValueChanged += (_, e) =>
+        {
+            Gl3DViewport.RotationSpeed = e.NewValue;
+        };
+        ColorToggle.IsCheckedChanged += (_, _) =>
+        {
+            Gl3DViewport.ColorEnabled = ColorToggle.IsChecked == true;
+        };
+        WireframeToggle.IsCheckedChanged += (_, _) =>
+        {
+            Gl3DViewport.Wireframe = WireframeToggle.IsChecked == true;
+        };
+        Gl3DViewport.FrameRendered += (_, stats) =>
+        {
+            var mode = stats.Backend == RbtGl3DBackendKind.HardwareGles2 ? "GLESv2 (Gpu/1)" : "Software Fallback";
+            GlStatsText.Text = $"Backend: {mode} | Frames: {stats.FrameCount} | FPS: {stats.Fps:F1} | {stats.Width}×{stats.Height}";
+        };
+
         MainTabs = new TabControl
         {
             Items =
             {
                 BuildControlsTab(),
                 BuildVectorTab(),
+                BuildHardware3DTab(),
                 BuildRuntimeTab()
             }
         };
@@ -246,6 +314,57 @@ public sealed class MainWindow : Window
             Child = VectorCanvas
         };
         return new TabItem { Header = "Vector Canvas", Content = border };
+    }
+
+    private TabItem BuildHardware3DTab()
+    {
+        var controlsBar = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(8, 12, 8, 8),
+            Children =
+            {
+                new StackPanel
+                {
+                    Spacing = 4,
+                    Margin = new Thickness(0, 0, 24, 0),
+                    Children =
+                    {
+                        new TextBlock { Text = "Rotation Speed (rad/s):", FontWeight = FontWeight.SemiBold, FontSize = 12 },
+                        RotationSpeedSlider
+                    }
+                },
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 18,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 24, 0),
+                    Children = { ColorToggle, WireframeToggle }
+                },
+                GlStatsText
+            }
+        };
+
+        var viewportFrame = new Border
+        {
+            Margin = new Thickness(8, 4, 8, 8),
+            CornerRadius = new CornerRadius(12),
+            ClipToBounds = true,
+            Background = new SolidColorBrush(Color.FromRgb(14, 21, 38)),
+            Child = Gl3DViewport
+        };
+
+        var layout = new DockPanel
+        {
+            Children =
+            {
+                SetDock(controlsBar, Dock.Top),
+                viewportFrame
+            }
+        };
+
+        return new TabItem { Header = "Hardware 3D", Content = layout };
     }
 
     private TabItem BuildRuntimeTab()

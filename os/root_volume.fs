@@ -14,9 +14,7 @@ let mount () : Volume option =
     if not rootEnvEnabled || bdevCount = 0 then None
     else
         let limit = deadlineInMs 10000L<ms>
-        while partScanDone = 0 && not (deadlinePassed limit) do
-            syncUntil Never (deadlineInMs 1L<ms>) |> ignore
-        if partScanDone = 0 then None
+        if not (partWaitScan limit) then None
         else
             cpuMfence ()
             let pi = partFind PART_ROOT_JFS 0

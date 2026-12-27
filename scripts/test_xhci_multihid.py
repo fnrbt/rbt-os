@@ -133,7 +133,11 @@ def verify(guest, serial, command):
             await_log(lambda s: all(f'[EV] {node} ready\n' in s for node in
                       ('panel-key', 'tablet', 'dock-key-1', 'mouse-1')), 'four evdev nodes', 24)
         else:
-            await_log(lambda s: 'type help + Enter' in s and '[USB] Keyboard ready' in s, 'console', 24)
+            # The panel can enter console commands while the dock hub is
+            # still enumerating. Start the shared-hold trace with both seats.
+            await_log(lambda s: 'type help + Enter' in s and s.count('[USB] Keyboard ready') >= 2
+                      and '[USB] Mouse ready' in s and '[USB] Tablet ready' in s,
+                      'console and both USB seats', 24)
             for k in (*'keys', 'ret'):
                 send('panel', key(k, True))
                 send('panel', key(k, False))
@@ -185,11 +189,13 @@ def verify(guest, serial, command):
             send('dock', *shared(True), key('f6', True), button('right', True), *move('rel', dx, dy))
             check_state('dock', ['shift', 'f5', 'f6'], ['left', 'right'], dx, dy)
             if dock_keyboard == 2:
-                send('panel', *shared(True), *move('abs', 17911, 9031))
-                check_state('panel', ['shift', 'f5'], ['left'], 17911, 9031)
+                # Shared downs are silent in the merged stream. Tablet
+                # motion cannot prove the panel keyboard processed F5.
+                send('panel', *shared(True), key('f7', True), *move('abs', 17911, 9031))
+                check_state('panel', ['shift', 'f5', 'f7'], ['left'], 17911, 9031)
                 qmp('device_del', id='dock-hub')
                 check_state('dock', [], [], unplug='hub')
-        send('panel', *shared(False), *move('abs', 18103, 9119))
+        send('panel', *shared(False), key('f7', False), *move('abs', 18103, 9119))
         check_state('panel', [], [], 18103, 9119)
         # Remove just the mouse. The same-hub keyboard must stay live, and
         # the surviving tablet must continue to own left across replacement.

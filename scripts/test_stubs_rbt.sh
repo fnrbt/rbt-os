@@ -43,12 +43,12 @@ def tmpl(name):
     m=re.search(r'let (?:private )?'+name+r' : byte\[\] =\s*\[\|(.*?)\|\]',src,re.S)
     body=re.sub(r'//[^\n]*','',m.group(1))
     return [int(t[:-2],0) for t in re.findall(r'0x[0-9A-Fa-f]+uy|\b[0-9]+uy',body)]
-checks={'stubWakeTemplate':[3,24,66],'stubIsrTemplate':[37,53],'stubEnterTemplate':[5]}
+checks={'stubWakeTemplate':[3,24,35,48],'stubIsrTemplate':[37,53],'stubEnterTemplate':[5]}
 ok=True
 for n,offs in checks.items():
     b=tmpl(n)
     for o in offs:
-        if b[o-1] not in (0xB8,0xB9,0xBE) or b[o-2] not in (0x48,0x49):
+        if b[o-1] not in (0xB8,0xB9,0xBA,0xBE) or b[o-2] not in (0x48,0x49):
             print("FAIL: %s slot +%d is not a mov r64, imm64 (bytes %s)"%(n,o,[hex(x) for x in b[o-2:o]])); ok=False
 for prefix in ([], [0x6A, 0]):
     code=prefix+tmpl('stubExcNative')

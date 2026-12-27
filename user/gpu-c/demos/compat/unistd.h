@@ -1,0 +1,3 @@
+#ifndef RBT_COMPAT_UNISTD_H
+#define RBT_COMPAT_UNISTD_H
+#endif

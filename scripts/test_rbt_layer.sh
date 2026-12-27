@@ -23,6 +23,9 @@ if [[ -f "$ROOT/scripts/rbt_layer_$probe.files" ]]; then
 fi
 printf '%s\n' scripts/rbt_layer_test.fs "scripts/rbt_layer_$probe.fs" >> "$W/files.txt"
 efi=$(B_ROOT="$ROOT" B_EFI_COMPILER=rbt "$B" path efi --files-from "$W/files.txt" | tail -1) || fail 'EFI build failed'
+if [[ $probe == mem ]]; then
+    python3 -I "$ROOT/scripts/check_mem_codegen.py" "$efi"
+fi
 mkdir -p "$W/esp/EFI/BOOT"
 cp "$efi" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 

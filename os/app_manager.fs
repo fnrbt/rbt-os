@@ -32,15 +32,15 @@ let private opCreate = 4
 [<Literal>]
 let private opRegisterPwa = 5
 [<Literal>]
-let private opCatalogGen = 6
+let private opWatchCatalog = 6
 [<Literal>]
-let private opListCatalog = 7
+let private opQueueLaunch = 7
+[<Literal>]
+let private opQueueActivate = 8
 [<Literal>]
 let private launchRecSize = 40
 [<Literal>]
 let private activateRecSize = 8
-[<Literal>]
-let private catalogBufSize = 4096
 
 type ProfileInfo =
     { Id: string
@@ -61,6 +61,7 @@ type Lane =
       mutable AllowedIds: string[]
       CanRegisterPwa: bool
       DynamicCatalog: bool
+      mutable Watching: int
       mutable Closed: bool }
 
 let allowAll (_p: ProfileInfo) = true
@@ -92,12 +93,12 @@ let private wireLaneEx (provider: ProcIdentity) (allItems: ProfileInfo[]) (allow
         if allow info then
             itemsList.Add info
             idsList.Add info.Id
-    let struct (reqCtl, reqTx, reqRx) = endpointCreate 16
+    let struct (reqCtl, reqTx, reqRx) = endpointCreate (if dynamicCatalog then 128 else 16)
     let struct (respCtl, respTx, respRx) = endpointCreate 16
     if int64 reqTx = 0L || int64 respTx = 0L then
         if int64 reqCtl <> 0L then endpointRevoke reqCtl |> ignore
         if int64 respCtl <> 0L then endpointRevoke respCtl |> ignore
-        struct (emptyClient, { Req = 0L<recvendpoint>; Resp = 0L<sendendpoint>; AllowedIds = [||]; CanRegisterPwa = false; DynamicCatalog = false; Closed = true })
+        struct (emptyClient, { Req = 0L<recvendpoint>; Resp = 0L<sendendpoint>; AllowedIds = [||]; CanRegisterPwa = false; DynamicCatalog = false; Watching = -1; Closed = true })
     else
         let client =
             { Provider = provider
@@ -110,6 +111,7 @@ let private wireLaneEx (provider: ProcIdentity) (allItems: ProfileInfo[]) (allow
               AllowedIds = idsList.ToArray()
               CanRegisterPwa = canRegisterPwa
               DynamicCatalog = dynamicCatalog
+              Watching = -1
               Closed = false }
         struct (client, lane)
 
@@ -138,15 +140,15 @@ let delegateClient (c: Client) (dest: ProcIdentity) : Client =
 
 let moveLane (l: Lane) (dest: ProcIdentity) : Lane =
     if l.Closed || int64 l.Req = 0L || int64 l.Resp = 0L then
-        { Req = 0L<recvendpoint>; Resp = 0L<sendendpoint>; AllowedIds = l.AllowedIds; CanRegisterPwa = l.CanRegisterPwa; DynamicCatalog = l.DynamicCatalog; Closed = true }
+        { l with Req = 0L<recvendpoint>; Resp = 0L<sendendpoint>; Closed = true }
     else
         let req = endpointMoveRecv l.Req dest false
         let resp = endpointMoveSend l.Resp dest false
         if int64 req <> 0L && int64 resp <> 0L then
-            { Req = req; Resp = resp; AllowedIds = l.AllowedIds; CanRegisterPwa = l.CanRegisterPwa; DynamicCatalog = l.DynamicCatalog; Closed = false }
+            { l with Req = req; Resp = resp }
         else
             closeLane l
-            { Req = 0L<recvendpoint>; Resp = 0L<sendendpoint>; AllowedIds = l.AllowedIds; CanRegisterPwa = l.CanRegisterPwa; DynamicCatalog = l.DynamicCatalog; Closed = true }
+            { l with Req = 0L<recvendpoint>; Resp = 0L<sendendpoint>; Closed = true }
 
 let laneValid (l: Lane) : bool =
     not l.Closed && int64 l.Req <> 0L && int64 l.Resp <> 0L
@@ -161,30 +163,36 @@ let private findIndex (items: ProfileInfo[]) (profileId: string) : int =
         i <- i + 1
     found
 
-let launch (c: Client) (profileId: string) (handedWindow: GpuPort) (w: int) (h: int) : bool =
+// Keep the activation argument paired with its window, even when several
+// clients enqueue launches before the provider runs.
+let private submitLaunch queued (c: Client) (profileId: string) (handedWindow: GpuPort) (w: int) (h: int) (argCode: int) : bool =
     if not (clientAvailable c) || not (gpuPortAvailable handedWindow) then
         gpuClosePort handedWindow
         false
     else
         let idx = findIndex c.Items profileId
-        if idx < 0 then
+        // Check capacity before delegating the port. Reserve four words for
+        // the next catalog watch on the desktop's single-writer lane.
+        if idx < 0 || endpointSendRoom c.Req < (if queued then 15 else 11) then
             gpuClosePort handedWindow
             false
         else
-            let moved = gpuMovePort handedWindow c.Provider
-            if not (gpuPortAvailable moved) then false
+            let receiver = endpointReceiverForSend c.Req
+            let m = msgAlloc launchRecSize
+            if receiver <= 0 || m <= 0 then
+                if m > 0 then msgRelease m
+                gpuClosePort handedWindow
+                false
             else
-                let receiver = endpointReceiverForSend c.Req
-                let m = msgAlloc launchRecSize
-                if receiver <= 0 || m <= 0 then
-                    if m > 0 then msgRelease m
-                    gpuClosePort moved
+                let moved = gpuMovePort handedWindow c.Provider
+                if not (gpuPortAvailable moved) then
+                    msgRelease m
                     false
                 else
                     let struct (sendTok, replyTok, evTok) = gpuPortTokens moved
                     let p = msgPayloadK m
-                    kWr32 p 0<bytes> opLaunch
-                    kWr32 p 4<bytes> idx
+                    kWr32 p 0<bytes> (if queued then opQueueLaunch else opLaunch)
+                    kWr32 p 4<bytes> ((idx <<< 16) ||| (argCode &&& 0xFFFF))
                     kWr32 p 8<bytes> w
                     kWr32 p 12<bytes> h
                     kWr64 p 16<bytes> sendTok
@@ -195,58 +203,46 @@ let launch (c: Client) (profileId: string) (handedWindow: GpuPort) (w: int) (h: 
                     if sent <> 1 then
                         gpuClosePort moved
                         false
+                    elif queued then true
                     else
                         let reply = syncUntil (endpointRecvEvent c.Resp) (deadlineInMs 4000L<ms>)
                         reply > 0 && reply <> ENDPOINT_CLOSED
 
+let launch c profileId port w h = submitLaunch false c profileId port w h 0
+
+// A queued launch is acknowledged by the child opening its GPU port.
+// Failure closes the port and retires the compositor lane instead.
+let queueLaunch c profileId port w h argCode = submitLaunch true c profileId port w h argCode
+
+let queueActivate (c: Client) profileId argCode =
+    let idx = findIndex c.Items profileId
+    idx >= 0 && endpointSendRoom c.Req >= 8 &&
+    endpointTrySend4To c.Req (endpointReceiverForSend c.Req) 12 opQueueActivate
+        ((idx <<< 16) ||| (argCode &&& 0xffff)) 0 = 1
+
 type ServeHandlers =
-    { OnLaunch: string -> GpuPort -> int -> int -> ProcIdentity
+    { OnLaunch: string -> GpuPort -> int -> int -> int -> ProcIdentity
       OnActivate: string -> int -> bool
       OnReset: string -> bool
       OnCreate: string -> int
       OnRegisterPwa: string -> string -> string -> string -> bool
-      OnPoll: unit -> bool }
+      // Service wrappers return 1 on retirement; 0 keeps membership unchanged.
+      AddServices: ResizeArray<Event> -> unit }
 
 let private appendUtf8 (h: int) (pos: int) (cap: int) (s: string) : int =
     let n = int (strByteLen s)
     if pos + n > cap then -1
     else
-        let mutable i = 0
-        while i < n do
-            bufWr8 h (pos + i) (strByteAt s i)
-            i <- i + 1
-        pos + n
+        let dst = bufAtPtr h pos n
+        if n = 0 then pos
+        elif kIsNull dst || strCopyBytes s dst (n * 1<bytes>) <> n * 1<bytes> then -1
+        else pos + n
 
 let private appendByte (h: int) (pos: int) (cap: int) (b: int) : int =
     if pos + 1 > cap then -1
     else
         bufWr8 h pos b
         pos + 1
-
-let private appendDec (h: int) (pos: int) (cap: int) (v: int) : int =
-    if v = 0 then appendByte h pos cap 48
-    else
-        let mutable n = v
-        let digits = Array.zeroCreate<byte> 12
-        let mutable k = 0
-        while n > 0 && k < 12 do
-            digits.[k] <- byte (48 + (n % 10))
-            n <- n / 10
-            k <- k + 1
-        if pos + k > cap then -1
-        else
-            let mutable p = pos
-            for i = k - 1 downto 0 do
-                bufWr8 h p (int digits.[i])
-                p <- p + 1
-            p
-
-let private parseDec (s: string) : int =
-    let mutable v = 0
-    for i = 0 to s.Length - 1 do
-        let c = int s.[i]
-        if c >= 48 && c <= 57 then v <- v * 10 + (c - 48)
-    v
 
 let private splitTabs (s: string) : string[] =
     let parts = ResizeArray<string>()
@@ -329,83 +325,72 @@ let registerPwa (c: Client) (appId: string) (name: string) (startUrl: string) (o
                     bufRelease h
                     ok
 
-let catalogGen (c: Client) : int =
-    if not (clientAvailable c) then 0
-    else
-        let receiver = endpointReceiverForSend c.Req
-        let m = msgAlloc activateRecSize
-        if receiver <= 0 || m <= 0 then
-            if m > 0 then msgRelease m
-            0
-        else
-            let p = msgPayloadK m
-            kWr32 p 0<bytes> opCatalogGen
-            kWr32 p 4<bytes> 0
-            let sent = endpointTrySendRecordTo c.Req receiver p (activateRecSize * 1<bytes>)
-            msgRelease m
-            if sent <> 1 then 0
-            else
-                let reply = syncUntil (endpointRecvEvent c.Resp) (deadlineInMs 2000L<ms>)
-                if reply > 0 && reply <> ENDPOINT_CLOSED then reply else 0
+// One outstanding subscription. A change during delivery is included in
+// the next snapshot because the client echoes the generation it consumed.
+let watchCatalog (c: Client) generation =
+    endpointTrySend4To c.Req (endpointReceiverForSend c.Req) 12 opWatchCatalog generation 0 = 1
 
-let refresh (c: Client) : bool =
-    if not (clientAvailable c) then false
+// Length-delimited UTF-8 prevents tabs and newlines in a title from changing
+// the mapping from menu indices to provider IDs. Publish only complete snapshots.
+let private readCatalog h count =
+    let cap = bufLen h
+    if count < 0 || count > cap / 20 || bufIsContig h <> 1 then None
     else
-        let receiver = endpointReceiverForSend c.Req
-        let h = bufAlloc catalogBufSize
-        if receiver <= 0 || h = 0 then
-            if h <> 0 then bufRelease h
-            false
-        else
-            let m = msgAlloc activateRecSize
-            if m <= 0 then
-                bufRelease h
-                false
+        let data = bufAddrPtr h
+        let mutable pos = 0
+        let mutable valid = true
+        let text () =
+            if pos > cap - 4 then
+                valid <- false
+                ""
             else
-                let p = msgPayloadK m
-                kWr32 p 0<bytes> opListCatalog
-                kWr32 p 4<bytes> catalogBufSize
-                let sent = endpointTrySendRecordBufTo c.Req receiver p (activateRecSize * 1<bytes>) h
-                msgRelease m
-                let ok =
-                    if sent <> 1 then false
-                    else
-                        let n = syncUntil (endpointRecvEvent c.Resp) (deadlineInMs 2000L<ms>)
-                        if n <= 0 || n > catalogBufSize || n = ENDPOINT_CLOSED then false
-                        else
-                            let tmp = pageAllocK ()
-                            if kIsNull tmp then false
-                            else
-                                for i = 0 to n - 1 do
-                                    kWr8 tmp (i * 1<bytes>) (bufRd8 h i)
-                                let raw = strFromBytes tmp (n * 1<bytes>)
-                                pageFreeK tmp
-                                let parsed = ResizeArray<ProfileInfo>()
-                                let mutable start = 0
-                                for i = 0 to raw.Length - 1 do
-                                    if raw.[i] = '\n' then
-                                        let line = raw.Substring(start, i - start)
-                                        start <- i + 1
-                                        if line.Length > 0 then
-                                            let cols = splitTabs line
-                                            if cols.Length = 5 then
-                                                parsed.Add
-                                                    { Id = cols.[0]
-                                                      Label = cols.[1]
-                                                      Badge = cols.[2]
-                                                      DefaultW = parseDec cols.[3]
-                                                      DefaultH = parseDec cols.[4] }
-                                if parsed.Count > 0 then
-                                    c.Items <- parsed.ToArray()
-                                    true
-                                else false
-                bufRelease h
-                ok
+                let n = kRd32 data (pos * 1<bytes>)
+                pos <- pos + 4
+                if n < 0 || n > cap - pos then
+                    valid <- false
+                    ""
+                else
+                    let s = strFromBytes (kAdd data (pos * 1<bytes>)) (n * 1<bytes>)
+                    pos <- pos + n
+                    s
+        let items = Array.zeroCreate<ProfileInfo> count
+        let mutable i = 0
+        while i < count && valid do
+            let id = text ()
+            let label = text ()
+            let badge = text ()
+            if pos > cap - 8 then valid <- false
+            else
+                items.[i] <- { Id = id; Label = label; Badge = badge
+                               DefaultW = kRd32 data (pos * 1<bytes>); DefaultH = kRd32 data ((pos + 4) * 1<bytes>) }
+                pos <- pos + 8
+            i <- i + 1
+        if valid && pos = cap then Some items else None
+
+let receiveCatalog (c: Client) len =
+    if len <> 8 then false
+    else
+        let m = msgAlloc 8
+        let p = if m > 0 then msgPayloadK m else kptrNull
+        let struct (ok, h) = endpointReadRecordBuf c.Resp p 8<bytes>
+        let mutable generation = 0
+        if ok = 1 && h <> 0 && m > 0 then
+            match readCatalog h (kRd32 p 4<bytes>) with
+            | Some items ->
+                c.Items <- items
+                generation <- kRd32 p 0<bytes>
+            | None -> ()
+        if h <> 0 then bufRelease h
+        if m > 0 then msgRelease m
+        // Generation zero requests redelivery after local pool exhaustion.
+        if not (watchCatalog c generation) then putS "[APP-MGR] catalog subscription closed\n"
+        generation <> 0
 
 type Server =
     { Provider: ProcIdentity
       Catalog: ResizeArray<ProfileInfo>
       mutable CatalogGen: int
+      mutable RetryCatalog: Deadline
       Lanes: ResizeArray<Lane>
       mutable Dirty: bool }
 
@@ -420,8 +405,42 @@ let createServer (provider: ProcIdentity) (allItems: ProfileInfo[]) (initialLane
     { Provider = provider
       Catalog = cat
       CatalogGen = 1
+      RetryCatalog = deadlineNever
       Lanes = list
       Dirty = true }
+
+let private publishCatalog (srv: Server) (lane: Lane) =
+    if lane.Watching >= 0 && lane.Watching <> srv.CatalogGen && laneValid lane then
+        let mutable size = 0L
+        for i = 0 to srv.Catalog.Count - 1 do
+            let item = srv.Catalog.[i]
+            size <- size + 20L + int64 (strByteLen item.Id) + int64 (strByteLen item.Label) + int64 (strByteLen item.Badge)
+        let h = if size <= int64 bufMaxBytes then bufAllocTry (int size) else 0
+        let m = msgAlloc 8
+        let mutable sent = false
+        if h <> 0 && m > 0 && bufIsContig h = 1 then
+            let data = bufAddrPtr h
+            let mutable pos = 0<bytes>
+            let text s =
+                let n = strCopyBytes s (kAdd data (pos + 4<bytes>)) (int size * 1<bytes> - pos - 4<bytes>)
+                kWr32 data pos (int n)
+                pos <- pos + 4<bytes> + n
+            for i = 0 to srv.Catalog.Count - 1 do
+                let info = srv.Catalog.[i]
+                text info.Id
+                text info.Label
+                text info.Badge
+                kWr32 data pos info.DefaultW
+                kWr32 data (pos + 4<bytes>) info.DefaultH
+                pos <- pos + 8<bytes>
+            let p = msgPayloadK m
+            kWr32 p 0<bytes> srv.CatalogGen
+            kWr32 p 4<bytes> srv.Catalog.Count
+            sent <- endpointTrySendRecordBufTo lane.Resp (endpointSenderForRecv lane.Req) p 8<bytes> h = 1
+        if h <> 0 then bufRelease h
+        if m > 0 then msgRelease m
+        if sent then lane.Watching <- -1
+        elif deadlineIsNever srv.RetryCatalog then srv.RetryCatalog <- deadlineInMs 100L<ms>
 
 let addCatalogItem (srv: Server) (info: ProfileInfo) =
     let mutable found = -1
@@ -429,11 +448,12 @@ let addCatalogItem (srv: Server) (info: ProfileInfo) =
         if srv.Catalog.[i].Id = info.Id then found <- i
     if found >= 0 then srv.Catalog.[found] <- info
     else srv.Catalog.Add info
+    srv.CatalogGen <- srv.CatalogGen + 1
     let ids = Array.init srv.Catalog.Count (fun i -> srv.Catalog.[i].Id)
     for i = 0 to srv.Lanes.Count - 1 do
         if srv.Lanes.[i].DynamicCatalog then
             srv.Lanes.[i].AllowedIds <- ids
-    srv.CatalogGen <- srv.CatalogGen + 1
+            publishCatalog srv srv.Lanes.[i]
 
 let mintClient (srv: Server) (allow: ProfileInfo -> bool) : Client =
     let snapshot = srv.Catalog.ToArray()
@@ -466,9 +486,11 @@ let private serveLane (srv: Server) (lane: Lane) (scratch: KPtr) (len: int) (han
         let struct (ok, grant) = endpointReadRecordBuf lane.Req scratch (len * 1<bytes>)
         if ok = 1 && sender > 0 then
             let op = kRd32 scratch 0<bytes>
-            if op = opLaunch && len = launchRecSize then
+            if (op = opLaunch || op = opQueueLaunch) && len = launchRecSize then
                 if grant <> 0 then bufRelease grant
-                let idx = kRd32 scratch 4<bytes>
+                let packed = kRd32 scratch 4<bytes>
+                let idx = (packed >>> 16) &&& 0xFFFF
+                let argCode = packed &&& 0xFFFF
                 let w = kRd32 scratch 8<bytes>
                 let h = kRd32 scratch 12<bytes>
                 let sendTok = kRd64 scratch 16<bytes>
@@ -476,22 +498,22 @@ let private serveLane (srv: Server) (lane: Lane) (scratch: KPtr) (len: int) (han
                 let evTok = kRd64 scratch 32<bytes>
                 let port = gpuPortFromTokens sendTok replyTok evTok
                 if idx >= 0 && idx < lane.AllowedIds.Length then
-                    let id = handlers.OnLaunch lane.AllowedIds.[idx] port w h
+                    let id = handlers.OnLaunch lane.AllowedIds.[idx] port w h argCode
                     let pid = int (procIdentityPid id)
-                    endpointTrySendTo lane.Resp sender pid |> ignore
+                    if op = opLaunch then endpointTrySendTo lane.Resp sender pid |> ignore
+                    elif pid <= 0 then putS "[APP-MGR] queued launch failed\n"
                 else
                     gpuClosePort port
-                    endpointTrySendTo lane.Resp sender 0 |> ignore
-            elif op = opActivate && len = activateRecSize then
+                    if op = opLaunch then endpointTrySendTo lane.Resp sender 0 |> ignore
+            elif (op = opActivate && len = activateRecSize) || (op = opQueueActivate && len = 12) then
                 if grant <> 0 then bufRelease grant
                 let packed = kRd32 scratch 4<bytes>
                 let idx = (packed >>> 16) &&& 0xFFFF
                 let argCode = packed &&& 0xFFFF
                 if idx >= 0 && idx < lane.AllowedIds.Length then
                     let rc = if handlers.OnActivate lane.AllowedIds.[idx] argCode then 1 else 0
-                    endpointTrySendTo lane.Resp sender rc |> ignore
-                else
-                    endpointTrySendTo lane.Resp sender 0 |> ignore
+                    if op = opActivate then endpointTrySendTo lane.Resp sender rc |> ignore
+                elif op = opActivate then endpointTrySendTo lane.Resp sender 0 |> ignore
             elif op = opReset && len = activateRecSize then
                 if grant <> 0 then bufRelease grant
                 let packed = kRd32 scratch 4<bytes>
@@ -524,33 +546,10 @@ let private serveLane (srv: Server) (lane: Lane) (scratch: KPtr) (len: int) (han
                             rc <- 1
                 if grant <> 0 then bufRelease grant
                 endpointTrySendTo lane.Resp sender rc |> ignore
-            elif op = opCatalogGen && len = activateRecSize then
+            elif op = opWatchCatalog && len = 12 && lane.DynamicCatalog then
                 if grant <> 0 then bufRelease grant
-                endpointTrySendTo lane.Resp sender srv.CatalogGen |> ignore
-            elif op = opListCatalog && len = activateRecSize then
-                let cap = min (kRd32 scratch 4<bytes>) catalogBufSize
-                let mutable pos = 0
-                if grant <> 0 && cap > 0 then
-                    for i = 0 to srv.Catalog.Count - 1 do
-                        let info = srv.Catalog.[i]
-                        let mutable visible = false
-                        for j = 0 to lane.AllowedIds.Length - 1 do
-                            if lane.AllowedIds.[j] = info.Id then visible <- true
-                        if visible && pos >= 0 then
-                            let saved = pos
-                            let mutable p = appendUtf8 grant pos cap info.Id
-                            if p >= 0 then p <- appendByte grant p cap 9
-                            if p >= 0 then p <- appendUtf8 grant p cap info.Label
-                            if p >= 0 then p <- appendByte grant p cap 9
-                            if p >= 0 then p <- appendUtf8 grant p cap info.Badge
-                            if p >= 0 then p <- appendByte grant p cap 9
-                            if p >= 0 then p <- appendDec grant p cap info.DefaultW
-                            if p >= 0 then p <- appendByte grant p cap 9
-                            if p >= 0 then p <- appendDec grant p cap info.DefaultH
-                            if p >= 0 then p <- appendByte grant p cap 10
-                            pos <- if p >= 0 then p else saved
-                if grant <> 0 then bufRelease grant
-                endpointTrySendTo lane.Resp sender (max 0 pos) |> ignore
+                lane.Watching <- kRd32 scratch 4<bytes>
+                publishCatalog srv lane
             else
                 if grant <> 0 then bufRelease grant
                 endpointTrySendTo lane.Resp sender 0 |> ignore
@@ -560,39 +559,31 @@ let private serveLane (srv: Server) (lane: Lane) (scratch: KPtr) (len: int) (han
 let serveLoop (srv: Server) (handlers: ServeHandlers) =
     let scratch = pageAllocK ()
     if not (kIsNull scratch) then
-        let mutable events : Event[] = [||]
-        let mutable activeCount = 0
-        let rebuild () =
-            let n = srv.Lanes.Count
-            let nextEv = Array.create n Never
-            let mutActive = ref 0
-            for i = 0 to n - 1 do
-                if laneValid srv.Lanes.[i] then
-                    nextEv.[i] <- endpointRecvEvent srv.Lanes.[i].Req
-                    mutActive.Value <- mutActive.Value + 1
-            events <- nextEv
-            activeCount <- mutActive.Value
+        let mutable active = true
+        let build () =
+            let events = ResizeArray<Event>()
+            for i = 0 to srv.Lanes.Count - 1 do
+                let lane = srv.Lanes.[i]
+                if laneValid lane then
+                    events.Add(Wrap(EndpointRecv lane.Req, fun len ->
+                        serveLane srv lane scratch len handlers
+                        // Launch/reset can change either provider's lanes.
+                        1))
+            active <- events.Count > 0
+            handlers.AddServices events
             srv.Dirty <- false
-        rebuild ()
-        while activeCount > 0 do
-            if srv.Dirty then
-                rebuild ()
-            let mutable hit = false
-            let limit = min srv.Lanes.Count events.Length
-            for i = 0 to limit - 1 do
-                if laneValid srv.Lanes.[i] then
-                    let ev = trySync events.[i]
-                    if ev <> NOT_READY then
-                        hit <- true
-                        serveLane srv srv.Lanes.[i] scratch ev handlers
-                        if srv.Lanes.[i].Closed then
-                            srv.Dirty <- true
-            if handlers.OnPoll () then
-                hit <- true
-            if srv.Dirty then
-                rebuild ()
-            if not hit && activeCount > 0 then
-                syncUntil Never (deadlineInMs 4L<ms>) |> ignore
+            sourcesCreate (events.ToArray())
+        let mutable ready = build ()
+        while active do
+            let changed = sourcesWait ready Never srv.RetryCatalog
+            if changed = 1 || srv.Dirty then
+                sourcesClose ready
+                ready <- build ()
+            if deadlinePassed srv.RetryCatalog then
+                srv.RetryCatalog <- deadlineNever
+                for i = 0 to srv.Lanes.Count - 1 do
+                    publishCatalog srv srv.Lanes.[i]
+        sourcesClose ready
         pageFreeK scratch
     for i = 0 to srv.Lanes.Count - 1 do
         closeLane srv.Lanes.[i]

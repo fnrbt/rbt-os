@@ -95,6 +95,15 @@ let private status state rate isFull supplied =
     elif state = 0L && isFull then "Full"
     else "Not charging"
 
+// One scalar publication after the report's EC reads. Preserve unknown
+// readings and report the first present pack rather than adding mAh to mWh.
+let mutable private lastSupply = 0L
+
+let snapshot () =
+    let v = lastSupply
+    struct (int (v >>> 32), (int v &&& 255) - 1, (int (v >>> 8) &&& 255) - 1,
+            (int (v >>> 16) &&& 255) - 1)
+
 let private printReading (i: Info) (bst: AObj) supplied alarm =
     let mutable state = -1L
     let mutable rate = -1L
@@ -138,6 +147,7 @@ let private printReading (i: Info) (bst: AObj) supplied alarm =
     micro (if i.MilliAmps then "charge_now" else "energy_now") now
     micro "voltage_now" voltage
     property "capacity" percent
+    struct (percent, state)
 
 let private reportBattery (d: Supply) supplied =
     // _STA bit 0 describes the device; bit 4 describes a pack in the bay.
@@ -154,18 +164,21 @@ let private reportBattery (d: Supply) supplied =
     // Complete the possibly blocking EC reads before starting a serial line.
     aOutS "@BAT "
     outPath d.Node
+    let mutable reading = struct (-1L, -1L)
     if sta < 0L then aOutS " present=unknown"
     elif not present then aOutS " present=0"
     else
         aOutS " present=1"
         match d.Info with
-        | Some i -> printReading i bst supplied d.Alarm
+        | Some i -> reading <- printReading i bst supplied d.Alarm
         | None -> aOutS " status=Unknown"
     aOutC 10
+    struct (present, reading)
 
 let report (devices: Supply[]) =
     let mutable supplied = false
     let mutable acChanged = false
+    let mutable ac = -1L
     for d in devices do
         if d.Adapter then
             let sta = staOf d.Node
@@ -174,12 +187,19 @@ let report (devices: Supply[]) =
             if d.Online <> online then acChanged <- true
             d.Online <- online
             if online = 1L then supplied <- true
+            ac <- max ac online
             aOutS "@AC "
             outPath d.Node
             if online < 0L then aOutS " online=unknown" else property "online" online
             aOutC 10
+    let mutable packs = 0
+    let mutable sample = 0L
     for d in devices do
         if not d.Adapter then
             // Firmware can switch between mWh and mAh when AC changes.
             if acChanged then d.Info <- None
-            reportBattery d supplied
+            let struct (present, struct (percent, state)) = reportBattery d supplied
+            if present then
+                if packs = 0 then sample <- (percent + 1L) ||| (((state + 1L) &&& 255L) <<< 8)
+                packs <- packs + 1
+    lastSupply <- (int64 packs <<< 32) ||| ((ac + 1L) <<< 16) ||| sample

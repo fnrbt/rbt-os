@@ -166,7 +166,7 @@ if [[ $mode != linux ]]; then
     mkdir -p "$work/esp/EFI/BOOT"
     cp "$B_PIN_EFI" "$work/esp/EFI/BOOT/BOOTX64.EFI"
     if [[ $mode == native || $mode == all ]]; then
-        run native -smp 1 -drive "format=raw,file=fat:rw:$work/esp" -fw_cfg name=opt/fsc/rtc-s3,string=1
+        run native -smp 1 -drive "format=raw,file=fat:rw:$work/esp" -fw_cfg name=opt/fsc/rtc-s3,string=1 -fw_cfg name=opt/fsc/boot-tests,string=1
     fi
     if [[ $mode == live || $mode == all ]]; then
         run live -smp 4 -drive "format=raw,file=fat:rw:$work/esp" -fw_cfg name=opt/fsc/rtc-s3-live,string=1

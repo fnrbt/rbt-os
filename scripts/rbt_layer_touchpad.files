@@ -1,4 +1,5 @@
 os/addr_k.fs
+os/acpi_client.fs
 os/input.fs
 os/acpi_scan.fs
 os/lpss_i2c.fs

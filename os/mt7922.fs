@@ -15,6 +15,10 @@ module Mt7922
 
 
 // registers (BAR0 offsets)
+let private mtMcuCmd = 0xd41f0
+let private mtMcuSwEna = 0xd41f4
+let private mtMcuInterrupt = 1 <<< 29
+let private mtIntMask = 1 ||| 4 ||| (1 <<< 22) ||| (1 <<< 4) ||| (1 <<< 26) ||| (1 <<< 27) ||| mtMcuInterrupt
 let mtIntSta = 0xd4200
 let mtIntEna = 0xd4204
 let mtGloCfg = 0xd4208
@@ -46,6 +50,7 @@ let mtUni = 3
 // ---------------------------------------------------------------- state
 type MtState = {
     Ports: WfDriverPorts
+    Notices: WfNotices
     mutable StationAttached: bool
     mutable ScanToken: int
     mutable MacLo: int
@@ -94,6 +99,7 @@ type MtState = {
     mutable RocToken: int
     mutable RocRequested: bool
     mutable Rfkill: int
+    mutable RefreshRadio: bool
     mutable Assoc: bool
     mutable PowerSave: bool
     mutable LinkUp: int
@@ -122,6 +128,7 @@ type MtState = {
 let private newMtState (ports: WfDriverPorts) =
     {
       Ports = ports
+      Notices = wfNotices ()
       StationAttached = true
       ScanToken = 0
       MacLo = 0
@@ -170,6 +177,7 @@ let private newMtState (ports: WfDriverPorts) =
       RocToken = 0
       RocRequested = false
       Rfkill = 0
+      RefreshRadio = false
       Assoc = false
       PowerSave = false
       LinkUp = 0
@@ -223,23 +231,19 @@ let mtWChip (state0: MtState) (a: int) (v: int) =
     mtW state0 mtRemapL1 ((a >>> 16) &&& 0xFFFF)
     mtW state0 (0x40000 + (a &&& 0xFFFF)) v
 
-let mtPoll (state0: MtState) (off: int) (mask: int) (want: int) (us: int) =
-    let mutable t = 0
-    while (mtR state0 off &&& mask) <> want && t < us do
-        if us > 20000 then
-            wfSleepMs 1
-            t <- t + 1000
-        else
-            delayUs 50
-            t <- t + 50
-    if (mtR state0 off &&& mask) = want then 1 else 0
+// Ownership, WFSYS reset and N9 start have no completion interrupt. Check
+// once immediately and once at the hardware deadline, never on a timer tick.
+let private mtSettle (state0: MtState) (off: int) (mask: int) (want: int) (ms: int) =
+    if mtR state0 off &&& mask = want then 1
+    else
+        wfSleepMs ms
+        if mtR state0 off &&& mask = want then 1 else 0
 
-let mtPollChip (state0: MtState) (a: int) (mask: int) (want: int) (us: int) =
-    let mutable t = 0
-    while (mtRChip state0 a &&& mask) <> want && t < us do
-        delayUs 50
-        t <- t + 50
-    if (mtRChip state0 a &&& mask) = want then 1 else 0
+let private mtResetL0 (state0: MtState) =
+    mtWChip state0 0x18060010 2
+    if mtRChip state0 0x18060010 &&& 1 <> 0 then
+        wfSleepMs 50
+        if mtRChip state0 0x18060010 &&& 1 <> 0 then mtFail state0 "L0 reset timeout"
 
 
 let mtRd32be (p: KPtr) =
@@ -248,18 +252,18 @@ let mtRd32be (p: KPtr) =
 // ---------------------------------------------------------------- power / reset
 let mtFwOwn (state0: MtState) =
     mtW state0 mtLpctl 1
-    mtPoll state0 mtLpctl 4 4 50000
+    mtSettle state0 mtLpctl 4 4 50
 
 let mtDrvOwn (state0: MtState) =
     mtW state0 mtLpctl 2
-    mtPoll state0 mtLpctl 4 0 50000
+    mtSettle state0 mtLpctl 4 0 50
 
 let mtWfsysReset (state0: MtState) =
     let v = mtR state0 mtWfsysRst
     mtW state0 mtWfsysRst (v &&& ~~~1)
     wfSleepMs 50
     mtW state0 mtWfsysRst (v ||| 1)
-    mtPoll state0 mtWfsysRst 0x10 0x10 500000
+    mtSettle state0 mtWfsysRst 0x10 0x10 500
 
 // ---------------------------------------------------------------- WFDMA
 let mtDescSet (d: KPtr) (buf: DmaAddr) (ctrl: int) =
@@ -330,7 +334,8 @@ let mtDmaInit (state0: MtState) =
     mtW state0 mtGloCfg cfg
     mtW state0 mtGloCfg (cfg ||| 5)
     mtW state0 mtIntSta -1
-    mtW state0 mtIntEna (1 ||| 4 ||| (1 <<< 22) ||| (1 <<< 4) ||| (1 <<< 26) ||| (1 <<< 27))
+    mtW state0 mtMcuSwEna 1
+    mtW state0 mtIntEna mtIntMask
 
 // Queue one packet (single segment) on a TX ring; returns the slot used
 let mtTxPut (state0: MtState) (ring: int) (rb: KPtr) (n: int) (idx: int) (buf: DmaAddr) (len: int) =
@@ -399,7 +404,8 @@ let mtOnUnsolicited (state0: MtState) (eid: int) (p: KPtr) (len: int) =
             if kRd8 p 10<bytes> = 0 && kRd8 p 11<bytes> = state0.Chan &&
                kRd8 p 13<bytes> = state0.Band + 1 then 1 else -1
     elif eid = 0x13 && len >= 4 && kRd8 p 0<bytes> = 0 then
-        if state0.Port = 1 && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkBeaconLoss 0 0
+        state0.RefreshRadio <- true
+        if state0.Port = 1 && state0.StationAttached then state0.Notices.Lost <- true
 
 let mtOnEvent (state0: MtState) (b: KPtr) (len: int) =
     let eid = kRd8 b 28<bytes>
@@ -551,6 +557,12 @@ let mtService (state0: MtState) =
     if not (state0.Serving && not state0.Activated) then
         let st = mtR state0 mtIntSta
         if st <> 0 && not ((int64 st &&& 0xFFFFFFFFL) = 0xFFFFFFFFL) then
+            // Clear the nested wake source before its parent W1C. A pin
+            // query is a command, so defer it until any waiter has unwound.
+            if st &&& mtMcuInterrupt <> 0 then
+                let sw = mtR state0 mtMcuCmd
+                mtW state0 mtMcuCmd sw
+                if sw &&& 1 <> 0 then state0.RefreshRadio <- true
             mtW state0 mtIntSta st
             state0.Irqs <- state0.Irqs + 1
         state0.Rx0Idx <- mtRxReap state0 0 state0.Rx0 state0.Rx0Buf mtRx0N state0.Rx0Idx
@@ -563,13 +575,27 @@ let mtService (state0: MtState) =
             state0.Scanning <- 0
             if state0.StationAttached then wfDrvDone state0.Ports.Events state0.ScanCookie wfkScan 0 0
 
-let mtWaitUntil (state0: MtState) (ms: int) (cond: unit -> bool) =
-    let deadline = deadlineInMs (int64 ms * 1L<ms>)
+let private mtRxReady (ring: KPtr) (index: int) =
+    kRd32 ring ((index * 16 + 4) * 1<bytes>) &&& (1 <<< 31) <> 0
+
+let private mtPending (s: MtState) =
+    if s.Serving && not s.Activated then false
+    else
+        let st = mtR s mtIntSta
+        ((int64 st &&& 0xFFFFFFFFL) <> 0xFFFFFFFFL && st &&& mtIntMask <> 0) || mtRxReady s.Rx0 s.Rx0Idx ||
+        mtRxReady s.Rx4 s.Rx4Idx || mtRxReady s.Rx2 s.Rx2Idx
+
+let private mtWaitFor (state0: MtState) (deadline: Deadline) (cond: unit -> bool) =
+    let irq = WaitIrq state0.Ports.Radio.Irq
     mtService state0
     while not (cond ()) && not (deadlinePassed deadline) do
-        let _ = syncUntil (WaitIrq state0.Ports.Radio.Irq) (deadlineEarliest deadline (deadlineInMs 2L<ms>))
+        let delivered = not (mtPending state0) && syncUntil irq deadline = 1
         mtService state0
+        if delivered then wfRearm state0.Ports.Radio
     if cond () then 1 else 0
+
+let mtWaitUntil (state0: MtState) (ms: int) (cond: unit -> bool) =
+    mtWaitFor state0 (deadlineInMs (int64 ms * 1L<ms>)) cond
 
 // Command + wait for its response event; 1 = got it (payload at mtEvt + 36)
 let mtCmd (state0: MtState) (cls: int) (cid: int) (setq: int) (len: int) =
@@ -793,8 +819,7 @@ let mtBoot (state0: MtState) =
     mtW state0 mtIntEna 0
     mtW state0 mtPcieIntEna 0xff
     mtDmaInit state0
-    mtWChip state0 0x18060010 2
-    mtPollChip state0 0x18060010 1 0 50000 |> ignore
+    mtResetL0 state0
     let firmware = fwClientOpen state0.Ports.Firmware
     let ph = fwLoad firmware "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin" 120000000
     let rh = fwLoad firmware "mediatek/WIFI_RAM_CODE_MT7922_1.bin" 120000000
@@ -809,7 +834,7 @@ let mtBoot (state0: MtState) =
         elif mtLoadRam state0 rh = 0 then
             mtFail state0 "RAM download"
             false
-        elif mtPoll state0 mtConnMisc 3 3 1500000 = 0 then
+        elif mtSettle state0 mtConnMisc 3 3 1500 = 0 then
             mtFail state0 "firmware not ready (CONN_ON_MISC)"
             false
         else true
@@ -818,8 +843,7 @@ let mtBoot (state0: MtState) =
     if not ready && mtR state0 (mtTxRing 16 + 12) <> state0.FwdlIdx then
         mtTag ()
         putS "waiting for firmware DMA retirement\n"
-        while mtR state0 (mtTxRing 16 + 12) <> state0.FwdlIdx do
-            syncUntil (WaitIrq state0.Ports.Radio.Irq) (deadlineInMs 100L<ms>) |> ignore
+        mtWaitFor state0 deadlineNever (fun () -> mtR state0 (mtTxRing 16 + 12) = state0.FwdlIdx) |> ignore
     if not ready then
         if ph > 0 then bufRelease ph
         if rh > 0 then bufRelease rh
@@ -1028,7 +1052,7 @@ let mtLeaveNow (state0: MtState) (keepLink: int) =
         state0.BssidHi <- 0
         state0.LinkUp <- 0
         mtBssInfo state0 0 0 |> ignore
-    if state0.NdEvt <> 0 && keepLink = 0 then ndDrvLink state0.NdEvt 0 0 |> ignore
+    if state0.NdEvt <> 0 && keepLink = 0 then wfLinkChange state0.Notices 0
 
 let mtJoin (state0: MtState) (band: int) (chan: int) (bi: int) (dtim: int) (lo: int) (hi: int) =
     mtLeaveNow state0 1
@@ -1116,11 +1140,10 @@ let private mtRestartFw (state0: MtState) =
             // reaps ROM download replies (RX0) during mtLoadPatch/mtLoadRam and
             // mtPowerDown disables DMA/IRQs if reload fails.
             state0.Activated <- true
-            mtWChip state0 0x18060010 2
-            mtPollChip state0 0x18060010 1 0 50000 |> ignore
+            mtResetL0 state0
             ok <- mtLoadPatch state0 state0.PatchBuf = 1 &&
                   mtLoadRam state0 state0.RamBuf = 1 &&
-                  mtPoll state0 mtConnMisc 3 3 1500000 = 1
+                  mtSettle state0 mtConnMisc 3 3 1500 = 1
         if ok then
             state0.Running <- 1
             mtNicCapab state0
@@ -1142,17 +1165,16 @@ let private mtRestartFw (state0: MtState) =
             state0.ResumeFailed <- false
             mtTag ()
             putS "controller recovered\n"
-            if prevRf = 1 && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 0 0
+            if prevRf = 1 && state0.StationAttached then wfRadioChange state0.Notices 0
             true
         elif ok && state0.Rfkill = 1 then
-            // Firmware restarted cleanly but RF switch is asserted; keep Activated
-            // true (and McuQuarantined false) so mtPollRfkill keeps polling the pin.
+            // Keep the MCU active to receive platform wake notifications.
             state0.ResumeFailed <- false
             if prevRf = 0 then
                 state0.McuRecoveryAttempts <- 0
                 mtTag ()
                 putS "rfkill ON\n"
-                if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 1 0
+                if state0.StationAttached then wfRadioChange state0.Notices 1
             false
         else
             state0.MacLo <- macLo
@@ -1362,7 +1384,7 @@ let mtOnCmd (state0: MtState) (h: int) =
         let ready = c.arg = 0 || (not state0.McuQuarantined && state0.Assoc && (not state0.PowerSave || mtMacPower state0 true = 1))
         if ready then
             state0.Port <- c.arg
-            if state0.NdEvt <> 0 then ndDrvLink state0.NdEvt c.arg 1200 |> ignore
+            if state0.NdEvt <> 0 then wfLinkChange state0.Notices c.arg
         wfDrvDone state0.Ports.Events c.cookie k (if ready then 0 else 5) 0
         bufRelease h
     elif k = wfkLeave then
@@ -1393,30 +1415,26 @@ let mtOnNdTx (state0: MtState) (h: int) =
 let private mtEvent (state0: MtState) =
     let network = Choose(Wrap(Recv state0.NdTx, fun h -> state0.PendH <- h; 4),
                          Wrap(Recv state0.NdCtl, fun _ -> 0))
-    let requests = if state0.StationAttached then
-                       Choose(Wrap(endpointRecvEvent state0.Ports.Commands, fun h -> state0.PendH <- h; 3), network)
-                   else network
-    if state0.Ports.Radio.Msi then Choose(Wrap(WaitIrq state0.Ports.Radio.Irq, fun _ -> 2), requests)
-    else requests
+    if state0.StationAttached then
+        Choose(Wrap(endpointRecvEvent state0.Ports.Commands, fun h -> state0.PendH <- h; 3), network)
+    else network
 
-let private mtDispatch (state0: MtState) (r: int) =
-    if r = 2 then state0.Irqs <- state0.Irqs + 1
-    elif r = 3 then
-        if state0.PendH = -2 then
-            state0.StationAttached <- false
-            mtLeaveNow state0 0
-        elif wfTake state0.Ports.Commands state0.PendH then
-            if wfValid state0.PendH then mtOnCmd state0 state0.PendH
-            else bufRelease state0.PendH
-    elif r = 4 && state0.PendH > 0 && bufTake state0.PendH = 1 then mtOnNdTx state0 state0.PendH
-
-// rfkill has no event on this chip: poll the RF pin once a second
-let mtPollRfkill (state0: MtState) =
+// WF_RF_PIN_CTRL is request/reply only. Sample on a wake or a control
+// transition, not on every packet (or on our own MCU reply interrupt).
+let private mtRefreshRadio (state0: MtState) =
+    state0.RefreshRadio <- false
     if state0.McuQuarantined && state0.Rfkill = 1 && state0.Activated && not state0.ResumeFailed then
         mtRecoverMcu state0 |> ignore
     elif not state0.McuQuarantined && state0.Activated then
         let rk = mtRfPin state0 1
-        if rk <> state0.Rfkill then
+        if state0.McuQuarantined then
+            // The pin change may have been the last possible wake. Don't
+            // strand a blocked station waiting for an unrelated request.
+            if state0.Port = 1 then
+                wfLinkChange state0.Notices 0
+                state0.Notices.Lost <- true
+            mtRecoverMcu state0 |> ignore
+        elif rk <> state0.Rfkill then
             state0.Rfkill <- rk
             state0.McuRecoveryAttempts <- 0
             state0.ResumeFailed <- false
@@ -1425,7 +1443,21 @@ let mtPollRfkill (state0: MtState) =
             if rk = 1 then
                 mtCancelScan state0
                 mtLeaveNow state0 0
-            if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill rk 0
+            if state0.StationAttached then wfRadioChange state0.Notices rk
+
+let private mtDispatch (state0: MtState) (r: int) =
+    if r = 3 then
+        if state0.PendH = ENDPOINT_CLOSED then
+            state0.StationAttached <- false
+            mtLeaveNow state0 0
+        elif wfTake state0.Ports.Commands state0.PendH then
+            let h = state0.PendH
+            if wfValid h then
+                let k = wfKind h
+                if k = wfkRefreshRadio || k = wfkScan || k = wfkJoin || k = wfkPs then mtRefreshRadio state0
+                if k = wfkRefreshRadio then bufRelease h else mtOnCmd state0 h
+            else bufRelease h
+    elif r = 4 && state0.PendH > 0 && bufTake state0.PendH = 1 then mtOnNdTx state0 state0.PendH
 
 let private mtServe (state0: MtState) =
     state0.NdTx <- ringCreate 256
@@ -1440,17 +1472,22 @@ let private mtServe (state0: MtState) =
         state0.StationAttached <- wfDrvRegister state0.Ports.Events wfChipMt caps state0.MacLo state0.MacHi state0.Rfkill = 1
         mtTag ()
         putS "serving wlan + netdev\n"
-        let mutable evt = mtEvent state0
-        let mutable nextRf = deadlineInMs 1000L<ms>
+        let irq = Wrap(WaitIrq state0.Ports.Radio.Irq, fun _ -> 2)
+        let mutable requests = mtEvent state0
+        let mutable evt = Choose(irq, requests)
+        let mutable selected = NOT_READY
         while true do
-            let r = syncUntil evt (deadlineInMs 10L<ms>)
-            let attached = state0.StationAttached
-            mtDispatch state0 r
-            if attached && not state0.StationAttached then evt <- mtEvent state0
             mtService state0
-            if deadlinePassed nextRf then
-                nextRf <- deadlineInMs 1000L<ms>
-                mtPollRfkill state0
+            if selected = 2 then wfRearm state0.Ports.Radio
+            if state0.RefreshRadio then mtRefreshRadio state0
+            let attached = state0.StationAttached
+            let r = if selected = 2 || selected = NOT_READY then trySync requests else selected
+            mtDispatch state0 r
+            if attached && not state0.StationAttached then
+                requests <- mtEvent state0
+                evt <- Choose(irq, requests)
+            let wait = wfNoticeEvent state0.Notices state0.NdEvt state0.Ports.Events state0.StationAttached evt
+            selected <- if state0.RefreshRadio || mtPending state0 then NOT_READY else syncUntil wait deadlineNever
     else
         ringFree state0.NdTx
         ringFree state0.NdRx
@@ -1461,10 +1498,13 @@ let private mtServe (state0: MtState) =
 
 let mtMain (ports: WfDriverPorts) =
     bufCapStrict ()
-    let state0 = newMtState ports
-    mtTag ()
-    putS "dev 14c3:0616\n"
-    if mtBoot state0 = 0 then
+    if wfBindIrq ports then
+        let state0 = newMtState ports
         mtTag ()
-        putS "bring-up FAILED\n"
-    else mtServe state0
+        putS "dev 14c3:0616\n"
+        if mtBoot state0 = 0 then
+            mtTag ()
+            putS "bring-up FAILED\n"
+        else mtServe state0
+        mtPowerDown state0
+        wfUnbind ports.Radio

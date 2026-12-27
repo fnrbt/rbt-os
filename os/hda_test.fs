@@ -437,11 +437,13 @@ let private atJack t (st: string) (want: int) =
     putS st
     nl ()
     let mutable got = -1
-    let mutable i = 0
-    while i < 10 && got <> want do
-        let e = atWait (endpointRecvEvent t.Audio.Events) 500L<ms>
-        if e >= audEvJack then got <- e &&& 1
-        i <- i + 1
+    let deadline = deadlineInMs 5000L<ms>
+    let events = endpointRecvEvent t.Audio.Events
+    let mutable waiting = true
+    while waiting && got <> want do
+        let e = syncUntil events deadline
+        if e < 0 then waiting <- false
+        elif (e &&& ~~~1) = audEvJack then got <- e &&& 1
     putS "[HDA] jack "
     putS st
     putS ": event hp "
@@ -490,12 +492,14 @@ let private atGcLines t =
 // Display sink: wait (5 s) for the display driver's ELD to reach the driver,
 // then play the pattern to it; the iDisp codec model checks every frame.
 let private atDisplay t =
-    let mutable port = -1
-    let mutable i = 0
-    while i < 50 && port < 0 do
-        port <- atGet t 0 AS_DISP_PORT
-        if port < 0 then atSleep 100L<ms>
-        i <- i + 1
+    let deadline = deadlineInMs 5000L<ms>
+    let events = endpointRecvEvent t.Audio.Events
+    let mutable port = atGet t 0 AS_DISP_PORT
+    let mutable waiting = true
+    while waiting && port < 0 do
+        let e = syncUntil events deadline
+        if e < 0 then waiting <- false
+        elif e = audEvDisplay then port <- atGet t 0 AS_DISP_PORT
     if port < 0 then
         putS "[HDA] display: no sink with audio\n"
         0

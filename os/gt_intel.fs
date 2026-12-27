@@ -194,8 +194,11 @@ let gtWaitReg (off: int) (mask: int) (want: int) (us: int) =
         if ((gtRd off) &&& mask) = want then
             ok <- 1
             go <- 0
-        elif gtNow () - t0 > lim then go <- 0
-        else cpuPause ()
+        else
+            let elapsed = gtNow () - t0
+            if elapsed >= lim then go <- 0
+            elif elapsed < 50L<us> then cpuPause ()
+            else delayUs (int (min 250L<us> (lim - elapsed)))
     ok
 
 // ============================================================================
@@ -460,6 +463,7 @@ let gtFullReset () =
     gtWr regGdrst 1                                  // GEN11_GRDOM_FULL
     let ok = gtWaitReg regGdrst 1 0 500000
     gtResets <- gtResets + 1
+    gpuFenceChanged ()
     ok
 
 let gtSetupPat () =
@@ -521,8 +525,8 @@ let gtPark () =
 
 // gen11_gt_irq_reset + postinstall (execlists: user, ctx switch, semaphore,
 // CS error).  The enables are only written once an ISR is installed
-// (gtIrqArm); until then the GT is polled and the engine interrupts stay
-// disabled so they cannot re-trigger the shared MSI.
+// (gtIrqArm); until then engine interrupts stay disabled so they cannot
+// re-trigger the shared MSI.
 let gtIrqBits = gtUserIrq ||| gtCtxSwitchIrq ||| gtSemaphoreIrq ||| gtCsErrorIrq
 let gtIrqReset () =
     gtWr regRenderCopyIntrEnable 0
@@ -944,6 +948,16 @@ let gtEngKick (e: int) =
                 gtEngBusySince.[e] <- gtNow ()
                 gtElspWrite e pick
 
+// The pointer may precede entry visibility. A recheck is actionable only
+// for a real entry; otherwise wait for the IRQ or ownership deadline.
+let gtCsbReady (e: int) =
+    let hwsp = gtEngHwsp.[e]
+    let wp = kRd32 hwsp gtCsbWriteOff &&& 0xF
+    if wp >= gtCsbEntries || wp = gtEngCsbRead.[e] then false
+    else
+        dmaRmb ()
+        kRd64 hwsp (gtCsbOff ((gtEngCsbRead.[e] + 1) % gtCsbEntries)) <> -1L
+
 // Process new CSB entries of engine e.
 let gtCsbProcess (e: int) =
     let hwsp = gtEngHwsp.[e]
@@ -1034,6 +1048,7 @@ let gtEngReset (e: int) (why: string) =
     gtResetCsb e
     gtEngResets.[e] <- gtEngResets.[e] + 1
     gtResets <- gtResets + 1
+    gpuFenceChanged ()
     if ready = 0 then putS "[GT] reset completed without READY_TO_RESET\n"
     if guilty >= 0 then gtCtxBan guilty why
     // innocent contexts that were queued: resubmit with a full restore
@@ -1125,9 +1140,11 @@ let gtHangCheck (e: int) =
         if seq <> gtEngLastSeq.[e] then
             gtEngLastSeq.[e] <- seq
             gtEngBusySince.[e] <- gtNow ()
-        elif gtJobOldest c >= 0 && gtNow () - gtEngBusySince.[e] > gtUs gtHangUs then
-            gtEngReset e "hang (no progress)"
-    elif gtEngPending.[e] > 0 && gtNow () - gtEngBusySince.[e] > gtUs gtHangUs then
+        elif gtNow () - gtEngBusySince.[e] >= gtUs gtHangUs then
+            // Even after the breadcrumb, context teardown needs the final
+            // CSB switch-out to return ownership of the context image.
+            gtEngReset e (if gtJobOldest c >= 0 then "hang (no progress)" else "hang (no CSB switch-out)")
+    elif gtEngPending.[e] > 0 && gtNow () - gtEngBusySince.[e] >= gtUs gtHangUs then
         gtEngReset e "hang (no CSB promotion)"
 
 let gtCheckEir (e: int) =
@@ -1161,12 +1178,16 @@ let gtService () =
                 e <- e + 1
         if sample then gtPublishBreadcrumbs ()
         gtRetire ()
-        gpuBoReap ()
+        let beforeReset = gtResets
         e <- 0
         while e < gtEngCount do
             if gtGuc = 0 && gtEngQuarantined.[e] = 0 then gtHangCheck e
             gtEngKick e
             e <- e + 1
+        // A reset can publish error fences after the first retirement pass.
+        // No further interrupt is required for those grants to become idle.
+        if gtResets <> beforeReset then gtRetire ()
+        gpuBoReap ()
         if gtAnyBusy () = 0 then gtPark ()
 
 // ============================================================================
@@ -1207,6 +1228,48 @@ let gtSubmitBatch (c: int) (va: GpuVa) (bos: int[]) (nbos: int) =
     gtEmit c (int (int64 va &&& 4294967295L))
     gtEmit c (int (int64 va >>> 32))
     gtJobClose j c
+
+// Track 2: capability-validated per-client PPGTT raw batch submission.
+// Strictly verifies client ownership & VM domain for batch + bound BOs,
+// page bounds, and raw Gen12 command framing (ZERO shader compiler).
+// Returns fence (> 0) on submit or negative HW_ERR_* on rejection.
+let gtSubmitClientBatch (vm: int) (owner: int) (c: int) (batchBo: int) (batchOff: int64) (batchBytes: int) (boundBos: int[]) (nBound: int) =
+    if vm <= 0 || owner <= 0 || c < 0 || c >= gtCtxMax || gtCtxUsed.[c] = 0 then HW_ERR_BAD_CLIENT
+    elif gtCtxVm.[c] <> vm || gtCtxOwner.[c] <> owner then HW_ERR_OWNERSHIP
+    elif boCheckOwned batchBo owner vm = 0 then HW_ERR_OWNERSHIP
+    elif nBound < 0 || nBound > HW_MAX_BATCH_BOS || nBound > boundBos.Length then HW_ERR_BAD_ARG
+    elif batchOff < 0L || (batchOff &&& 3L) <> 0L || batchBytes < 4 || (batchBytes &&& 3) <> 0 || batchBytes > HW_MAX_BATCH_BYTES then HW_ERR_BAD_BOUNDS
+    elif batchOff > int64 (boSize batchBo) || int64 batchBytes > int64 (boSize batchBo) - batchOff then HW_ERR_BAD_BOUNDS
+    else
+        let mutable ok = 1
+        let mutable i = 0
+        while ok = 1 && i < nBound do
+            if boCheckOwned boundBos.[i] owner vm = 0 then ok <- 0
+            i <- i + 1
+        if ok = 0 then HW_ERR_OWNERSHIP
+        else
+            let cpu = boCpuMap batchBo
+            if kIsNull cpu then HW_ERR_BAD_HANDLE
+            else
+                let nWords = batchBytes / 4
+                let words = Array.zeroCreate<int> nWords
+                let mutable wi = 0
+                while wi < nWords do
+                    words.[wi] <- kRd32 cpu ((int batchOff + wi * 4) * 1<bytes>)
+                    wi <- wi + 1
+                boCpuUnmap batchBo
+                let vrc = hwValidateIntelBatch words batchBytes
+                if vrc <> HW_OK then vrc
+                else
+                    let allBos = Array.zeroCreate<int> (nBound + 1)
+                    allBos.[0] <- batchBo
+                    let mutable bi = 0
+                    while bi < nBound do
+                        allBos.[bi + 1] <- boundBos.[bi]
+                        bi <- bi + 1
+                    let va = gpuVaAdd (boDmaAddr batchBo (int batchOff * 1<bytes>) |> dmaRaw |> gpuVaOf) 0<bytes>
+                    let f = gtSubmitBatch c va allBos (nBound + 1)
+                    if f < 0 then HW_ERR_TABLE_FULL else f
 
 // Blitter commands straight into a kernel ring (addresses in the kernel VM).
 // XY_FAST_COLOR_BLT (gen120.xml): 32 bpp, linear, MOCS index << 1 in 27:21.
@@ -1309,10 +1372,10 @@ let gtBuildIsrExtra (dst: KPtr) (counter: KPtr) : int<bytes> =
         0x31uy; 0xD0uy; 0x75uy; 0xCDuy                          // remove bit, continue
         0x42uy; 0x89uy; 0xBCuy; 0x01uy; 0x18uy; 0x00uy; 0x19uy; 0x00uy // W1C GT_INTR_DW
         0x41uy; 0x83uy; 0xC0uy; 0x04uy; 0x41uy; 0x83uy; 0xF8uy; 0x08uy; 0x75uy; 0xAAuy // next bank
-        0x45uy; 0x85uy; 0xC9uy; 0x74uy; 0x26uy                  // skip wake if no GT interrupt
-        0x48uy; 0xBAuy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy // counter
-        0xF0uy; 0x48uy; 0xFFuy; 0x02uy; 0x48uy; 0x8Buy; 0x72uy; 0x08uy; 0x48uy; 0x85uy; 0xF6uy; 0x74uy; 0x0Fuy
-        0xB8uy; 0x03uy; 0x00uy; 0x00uy; 0x00uy; 0xBBuy; 0x01uy; 0x00uy; 0x00uy; 0x00uy; 0xF0uy; 0x48uy; 0x0Fuy; 0xB1uy; 0x1Euy
+        0x45uy; 0x85uy; 0xC9uy; 0x74uy; 22uy                   // skip wake if no GT interrupt
+        0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy // rax = counter
+        0x48uy; 0xBAuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy // rdx = shared signal entry
+        0xFFuy; 0xD2uy                                          // call rdx
         0x41uy; 0x59uy; 0x41uy; 0x58uy; 0x5Fuy; 0x5Euy; 0x5Buy
         |]
     let mutable i = 0
@@ -1320,6 +1383,7 @@ let gtBuildIsrExtra (dst: KPtr) (counter: KPtr) : int<bytes> =
         kWr8 dst (i * 1<bytes>) (int template.[i])
         i <- i + 1
     kWrPtr dst 106<bytes> counter
+    kWr64 dst 116<bytes> (isrSignalEntry ())
     template.Length * 1<bytes>
 
 // ============================================================================

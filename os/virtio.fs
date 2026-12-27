@@ -2,27 +2,11 @@
 module Virtio
 
 // ============================================================================
-// Virtio-blk PCI discovery + initialization
+// Virtio split rings
 // ============================================================================
 // int32 port (track V, RC.md 9.1): every address here is typed (os/addr.fs).
 // Ring memory and the per-queue context table are KPtr raw pages; descriptor
 // addresses are DmaAddr; modern-transport registers are MmioBase.
-
-// Virtio PCI vendor ID = 0x1AF4, block device ID = 0x1001
-let mutable vblkBar0 = 0          // legacy I/O port base
-let mutable vblkBus = 0
-let mutable vblkDev = 0
-let mutable vblkFunc = 0
-let mutable vblkFound = 0
-
-let virtioBlkFind () =
-    let i = pciFindId 0x1AF4 0x1001 0
-    if vblkFound = 0 && i >= 0 then
-        vblkBar0 <- pciEntRead32 i 0x10 &&& ~~~3
-        vblkBus <- pciBusOf i
-        vblkDev <- pciDevOf i
-        vblkFunc <- pciFnOf i
-        vblkFound <- 1
 
 // Contiguous zeroed queue pages (kptrNull when out of memory).
 let vqAllocPages (count: int<pages>) : KPtr =
@@ -32,16 +16,6 @@ let vqAllocPages (count: int<pages>) : KPtr =
 
 // Page frame number of a ring page, for the legacy QUEUE_PFN register.
 let vqPfn (k: KPtr) : int = int (dmaRaw (dmaOfKva k) >>> 12)
-
-// Virtqueue layout for a single queue (queue 0, size 128)
-// We allocate contiguous pages for descriptors + avail + used rings.
-let mutable vqDescBase : KPtr = kptrNull     // descriptor table base address
-let mutable vqAvailBase : KPtr = kptrNull    // available ring base
-let mutable vqUsedBase : KPtr = kptrNull     // used ring base
-let mutable vqSize = 0         // queue size
-let mutable vqFreeHead = 0     // head of free descriptor list
-let mutable vqAvailIdx = 0     // next available ring index
-let mutable vqLastUsed = 0     // last processed used ring index
 
 // Descriptor: 16 bytes each: addr(8) + len(4) + flags(2) + next(2)
 // Available ring: flags(2) + idx(2) + ring[size](2 each) + used_event(2)
@@ -60,53 +34,6 @@ let vqPages (size: int) (usedOff: int<bytes>) =
     let n = (int usedOff + int (vqUsedElemOff size) + 2) * 1<bytes>
     bytesToPagesCeil (bytesI64 n)
 
-let virtioBlkInitQueue () =
-    let io = ioPortOf vblkBar0
-    // Select queue 0
-    ioWr16 io 0x0E<regoff> 0
-    vqSize <- ioRd16 io 0x0C<regoff> &&& 0xFFFF
-    if vqSize = 0 then ()
-    else
-        let usedOff = vqUsedOff vqSize
-        let mem = vqAllocPages (vqPages vqSize usedOff)
-        if mem <> kptrNull then
-            vqDescBase <- mem
-            vqAvailBase <- kAdd mem (vqDescOff vqSize)
-            vqUsedBase <- kAdd mem usedOff
-
-            // Initialize free list: each descriptor's next points to i+1
-            let mutable i = 0
-            while i < vqSize - 1 do
-                kWr16 vqDescBase (vqDescNextOff i) (i + 1)
-                i <- i + 1
-            kWr16 vqDescBase (vqDescNextOff (vqSize - 1)) 0xFFFF
-            vqFreeHead <- 0
-            vqAvailIdx <- 0
-            vqLastUsed <- 0
-
-            // Tell device the queue address (page-aligned PFN)
-            ioWr32 io 0x08<regoff> (vqPfn mem)
-
-// ============================================================================
-// Virtio-blk I/O
-// ============================================================================
-
-// Virtio block request header: type(4) + reserved(4) + sector(8) = 16 bytes
-// We need 3 descriptors chained: header → data → status
-
-// Allocate a descriptor from free list
-let vqAllocDesc () =
-    if vqFreeHead = 0xFFFF then -1
-    else
-        let idx = vqFreeHead
-        vqFreeHead <- kRd16 vqDescBase (vqDescNextOff idx) &&& 0xFFFF
-        idx
-
-// Free a descriptor back to free list
-let vqFreeDesc (idx: int) =
-    kWr16 vqDescBase (vqDescNextOff idx) vqFreeHead
-    vqFreeHead <- idx
-
 // One 16-byte descriptor in table `tbl`.
 let vqWriteDesc (tbl: KPtr) (idx: int) (a: DmaAddr) (len: int<bytes>) (flags: int) (next: int) =
     let d = kAdd tbl (vqDescOff idx)
@@ -114,73 +41,6 @@ let vqWriteDesc (tbl: KPtr) (idx: int) (a: DmaAddr) (len: int<bytes>) (flags: in
     kWr32 d 8<bytes> (int len)
     kWr16 d 12<bytes> flags
     kWr16 d 14<bytes> next
-
-// Submit a read request for one 512-byte sector
-// Returns 1 on success, 0 on failure
-let mutable blkReqBuf : KPtr = kptrNull   // 16 bytes for request header
-let mutable blkStatusBuf : KPtr = kptrNull // 1 byte for status
-
-let virtioBlkReadK (sector: int64) (dataBuf: KPtr) =
-    if blkReqBuf = kptrNull then
-        blkReqBuf <- pageAllocK ()
-        blkStatusBuf <- kAdd blkReqBuf sectorBytes  // reuse same page
-    // Write request header: type=0 (read), reserved=0, sector
-    kWr32 blkReqBuf 0<bytes> 0          // type = VIRTIO_BLK_T_IN (read)
-    kWr32 blkReqBuf 4<bytes> 0          // reserved
-    kWr64 blkReqBuf 8<bytes> sector     // sector number
-
-    // Write status byte = 0xFF (will be overwritten by device)
-    kWr8 blkStatusBuf 0<bytes> 0xFF
-
-    // Allocate 3 descriptors
-    let d0 = vqAllocDesc ()
-    let d1 = vqAllocDesc ()
-    let d2 = vqAllocDesc ()
-    if d0 < 0 || d1 < 0 || d2 < 0 then 0
-    else
-        // header (device-readable) -> data (NEXT | WRITE) -> status (WRITE)
-        vqWriteDesc vqDescBase d0 (dmaOfKva blkReqBuf) 16<bytes> 1 d1
-        vqWriteDesc vqDescBase d1 (dmaOfKva dataBuf) sectorBytes 3 d2
-        vqWriteDesc vqDescBase d2 (dmaOfKva blkStatusBuf) 1<bytes> 2 0
-
-        // Add to available ring
-        kWr16 vqAvailBase (vqAvailOff (vqAvailIdx &&& (vqSize - 1))) d0
-        dmaWmb ()
-        vqAvailIdx <- vqAvailIdx + 1
-        kWr16 vqAvailBase 2<bytes> vqAvailIdx
-        dmaWmb ()
-
-        // Notify device (queue 0)
-        ioWr16 (ioPortOf vblkBar0) 0x10<regoff> 0
-
-        // Poll for completion
-        let mutable done_ = 0
-        let mutable timeout = 1000000
-        while done_ = 0 && timeout > 0 do
-            let usedIdx = kRd16 vqUsedBase 2<bytes> &&& 0xFFFF
-            if usedIdx <> vqLastUsed then
-                done_ <- 1
-            else
-                timeout <- timeout - 1
-                cpuRelax ()
-
-        if done_ = 1 then
-            dmaRmb ()
-            vqLastUsed <- vqLastUsed + 1
-            // Free descriptors
-            vqFreeDesc d2
-            vqFreeDesc d1
-            vqFreeDesc d0
-            // Check status
-            let status = kRd8 blkStatusBuf 0<bytes>
-            if status = 0 then 1 else 0
-        else
-            vqFreeDesc d2
-            vqFreeDesc d1
-            vqFreeDesc d0
-            0
-
-
 
 // ============================================================================
 // Generalized virtqueue (multi-queue support)

@@ -125,7 +125,7 @@ let link (opts: Options) (modules: (string * AotModule) list) : Image =
             defOff.[n] <- r
             r <- align16 (r + bytes.Length)
     let gcBlob =
-        GcTable.merge [ for name, m in modules -> m.GcTable, modTextOff.[name] - textBaseOff ]
+        GcTable.merge [ for name, m in modules -> m.GcTable, modTextOff.[name] - textBaseOff, m.Text.Length ]
     let gcOff = r
     r <- align16 (r + gcBlob.Length)
     let rdataSize = max 16 r

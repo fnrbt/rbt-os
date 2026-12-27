@@ -146,7 +146,7 @@ printf 'RENDER-PROBE: %s (%s, %s, %s)\n' "$mode" "$QEMU" "$display" "$work"
     -drive "format=raw,file=fat:rw:$work/esp" \
     -name render-probe -vga none -device "$device,id=render-gpu,xres=1024,yres=768" \
     -display "$display" -monitor none -nic none -no-reboot \
-    -fw_cfg "$probe" \
+    -fw_cfg name=opt/fsc/theme,string=motif -fw_cfg "$probe" \
     -serial "file:$work/serial.log" "${extra[@]}" \
     -qmp "unix:$sock,server=on,wait=off"
 if [[ -n ${RENDER_BOX:-} ]]; then

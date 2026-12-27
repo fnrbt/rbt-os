@@ -9,7 +9,7 @@ module DinahReplApp
 // - Responsive layout targets both desktop (760x480) and mobile portrait (390x656).
 // - Holds only explicit grants: delegated WebNet endpoint (for Containers/1
 //   and SshFs/1 control-agent RPC over vmnet), optional MonoBuf font buffer,
-//   and an integer LaunchRing for asking the compositor to open/focus apps.
+//   AppManager client and optional read-only log access.
 // - Zero ambient globals, zero ambient filesystem or socket access.
 
 open Units
@@ -22,6 +22,8 @@ open RawSurface
 open Rbt.Renderer
 open Rbt.Renderer.Types
 
+let readOnlyLogs = DinahLogs.readOnly
+
 type Env =
     { NetFactory: WebFactory option
       ContainersCfg: ContainersSvc.Config
@@ -30,6 +32,7 @@ type Env =
       SshUser: string
       SshPass: string
       AppMgr: AppManager.Client
+      Logs: DinahLogs.Access option
       MonoBuf: FrozenBuf
       InitialCommands: string[] }
 
@@ -40,7 +43,7 @@ let private EntryBarH = 34
 [<Literal>]
 let private StatusH = 24
 [<Literal>]
-let private MaxLines = 180
+let private MaxLines = 220
 [<Literal>]
 let private MaxHistory = 32
 [<Literal>]
@@ -108,6 +111,10 @@ type private UiState =
       mutable Input: string
       mutable StatusText: string
       mutable StatusOk: bool
+      Logs: DinahLogs.Access option
+      mutable PendingLogs: DinahLogs.Cursor option
+      mutable ScrollRows: int
+      mutable PageRows: int
       mutable NetReady: bool
       mutable NegCount: int
       mutable HasMono: bool
@@ -672,16 +679,20 @@ let private renderUi (st: UiState) (lines: ResizeArray<ReplLine>) : Framebuffer 
     let innerH = max 16 (paneH - 8)
     let visibleRows = max 1 (innerH / lineH)
 
-    // Wrap stored output lines to fit pane inner width and auto-scroll to newest
+    // Every transcript line occupies at least one row. Avoid measuring old
+    // scrollback on each live update.
+    st.PageRows <- max 1 (visibleRows - 1)
     let wrapped = ResizeArray<ReplLine>()
-    for i = 0 to lines.Count - 1 do
+    for i = max 0 (lines.Count - visibleRows - st.ScrollRows) to lines.Count - 1 do
         let ln = lines.[i]
         wrapLineToWidth st.TextRegFonts st.TextBoldFonts textFontSize (float (innerW - 2)) ln.Text ln.Tone wrapped
 
-    let startRow = max 0 (wrapped.Count - visibleRows)
+    st.ScrollRows <- min st.ScrollRows (max 0 (wrapped.Count - visibleRows))
+    let endRow = wrapped.Count - st.ScrollRows
+    let startRow = max 0 (endRow - visibleRows)
     let mutable paneCmds : Cmd list = []
     let mutable drawY = innerY
-    for r = startRow to wrapped.Count - 1 do
+    for r = startRow to endRow - 1 do
         let wl = wrapped.[r]
         if wl.Text.Length > 0 then
             let (fg, isBold) = toneStyle wl.Tone
@@ -745,7 +756,8 @@ let private renderUi (st: UiState) (lines: ResizeArray<ReplLine>) : Framebuffer 
 
     cmds <- addTkStatusCell cmds leftX cellY leftW cellH
     let leftText =
-        if compact then "Dinah REPL · CapRpc · Ctrs/1 + SshFs/1"
+        if st.PendingLogs.IsSome then st.StatusText
+        elif compact then "Dinah REPL · CapRpc · Ctrs/1 + SshFs/1"
         else "Dinah REPL · shape-cached CapRpc · Containers/1 + SshFs/1"
     let leftClip = clipRectPath (float (leftX + 3)) (float (cellY + 1)) (float (leftW - 6)) (float (cellH - 2))
     let leftTextCmd = addText [] st.UiRegFonts 10.5 (float (leftX + 6)) (float (cellY + 13)) colMuted leftText
@@ -766,15 +778,8 @@ let private renderUi (st: UiState) (lines: ResizeArray<ReplLine>) : Framebuffer 
 let private presentUi (surface: RawSurface.Client) (st: UiState) (lines: ResizeArray<ReplLine>) : bool =
     let frame = renderUi st lines
     st.Dirty <- false
-    RawSurface.presentWith surface (fun h _len ->
-        let dst = bufAddrPtr h
-        if kIsNull dst then false
-        else
-            let px = frame.Px
-            let count = min (st.WinW * st.WinH) px.Length
-            for i = 0 to count - 1 do
-                kWr32 dst (i * 4<bytes>) (int px.[i])
-            true)
+    RawSurface.presentWith surface (fun h length ->
+        RawSurface.copyPixels h frame.Px (length / 4))
 
 let private hitTest (hits: ResizeArray<HitBox>) (x: int) (y: int) : int =
     let mutable found = HitNone
@@ -834,6 +839,7 @@ let private launchCodeOf (name: string) : (string * string) option =
     | "store" | "app-store" | "apps" | "flathub" -> Some ("app-store", "App Store")
     | "mobile" | "home" | "mobile-home" -> Some ("mobile-home", "mobile-home")
     | "notes" | "pkg-notes" -> Some ("pkg-notes", "Notes (.rbo)")
+    | "logs" -> Some ("logs", "Logs")
     | _ -> None
 
 let private setVar (vars: ResizeArray<string * string>) (name: string) (value: string) =
@@ -846,7 +852,25 @@ let private setVar (vars: ResizeArray<string * string>) (name: string) (value: s
     if not updated then
         vars.Add(name, value)
 
+let private logCommand (cmd: string) =
+    match cmd with
+    | "logs.follow()" -> Some DinahLogs.Follow
+    | "logs.errors()" -> Some DinahLogs.Errors
+    | "logs.previous()" -> Some DinahLogs.Previous
+    | "logs.crash()" -> Some DinahLogs.Crash
+    | _ ->
+        match extractArg cmd "logs.tail(" with
+        | Some arg when arg.Length <= 3 ->
+            match tryParseInt arg with
+            | Some n when n > 0 && n <= DinahLogs.maxRows -> Some (DinahLogs.Tail n)
+            | _ -> None
+        | _ ->
+            match extractArg cmd "logs.filter(" with
+            | Some s when (strTrim s).Length > 0 -> Some (DinahLogs.Filter (strTrim s))
+            | _ -> None
+
 let private evalCommand
+    (st: UiState)
     (cfg: ContainersSvc.Config)
     (sshHost: string)
     (sshPort: int)
@@ -871,6 +895,7 @@ let private evalCommand
             addLine lines ("  ctrs:  Containers/1  (" + cfg.Host + ":" + string cfg.Port + ")") ToneOutput
             addLine lines ("  sshfs: SshFs/1       (" + sshUser + "@" + sshHost + ":" + string sshPort + ")") ToneOutput
             addLine lines "  apps:  AppManager/1  (app manager capability)" ToneOutput
+            if st.Logs.IsSome then addLine lines "  logs:  read-only system logs" ToneOutput
             addLine lines "Commands:" ToneInfo
             addLine lines "  help | vars | clear" ToneOutput
             addLine lines "  ctrs.ps() | ctrs.count()" ToneOutput
@@ -882,17 +907,37 @@ let private evalCommand
             addLine lines "  store  (open App Store — Flathub & Packages/1)" ToneOutput
             addLine lines "  apps.reset(\"name\") | apps.create(\"name\")" ToneOutput
             addLine lines "  let x = 2 + 3  (simple bindings & arith)" ToneOutput
+            if st.Logs.IsSome then
+                addLine lines "  logs.tail(n) | logs.errors() | logs.filter(\"iwl\")" ToneOutput
+                addLine lines "  logs.previous() | logs.crash() | apps.open(\"logs\")" ToneOutput
+                addLine lines "  Snapshots: up to 200 records. PgUp/PgDn to scroll." ToneOutput
+                addLine lines "  logs.follow()  (Esc or Ctrl+C to stop)" ToneOutput
             "help", true
 
         elif lo = "vars" then
             addLine lines "ctrs   : shape<Containers/1>  [ps, count, inspect, logs, restart]" ToneOk
             addLine lines "sshfs  : shape<SshFs/1>       [ls, cat]" ToneOk
             addLine lines "apps   : shape<AppManager/1>  [list, launch, activate, reset, createProfile]" ToneOk
+            if st.Logs.IsSome then addLine lines "logs   : read-only [tail, follow, errors, filter, previous, crash]" ToneOk
             if vars.Count > 0 then
                 for i = 0 to vars.Count - 1 do
                     let (k, v) = vars.[i]
                     addLine lines (k + " : value = " + v) ToneOutput
             "vars", true
+
+        elif strStartsWith lo "logs." then
+            match st.Logs, logCommand lo with
+            | None, _ ->
+                addLine lines "System log access not granted." ToneErr
+                "access denied", false
+            | Some _, None ->
+                addLine lines "Use logs.tail(1-200), logs.filter(\"iwl\"), logs.errors(), logs.previous(), logs.crash() or logs.follow()." ToneErr
+                "syntax error", false
+            | Some logs, Some query ->
+                let cursor = logs.Start query
+                st.PendingLogs <- Some cursor
+                if cursor.Live then "Live logs (Esc or Ctrl+C to stop)", true
+                else "Reading logs (Esc to stop)", true
 
         elif lo = "clear" then
             lines.Clear()
@@ -1188,7 +1233,7 @@ let private evalCommand
 // Worker loop & spawn wiring
 // ============================================================================
 
-let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint option, cfg: ContainersSvc.Config, sshHost: string, sshPort: int, sshUser: string, appMgr: AppManager.Client, monoBuf: FrozenBuf, initCmds: string[]) =
+let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint option, cfg: ContainersSvc.Config, sshHost: string, sshPort: int, sshUser: string, appMgr: AppManager.Client, monoBuf: FrozenBuf, initCmds: string[], logs: DinahLogs.Access option) =
     bufCapStrict ()
     let (uiRegFonts, uiBoldFonts, textRegFonts, textBoldFonts, hasMono) = loadFonts monoBuf
     let safeW = max 240 winW
@@ -1226,6 +1271,10 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
               Hits = ResizeArray<HitBox>()
               HoverId = HitNone
               Input = ""
+              Logs = logs
+              PendingLogs = None
+              ScrollRows = 0
+              PageRows = 1
               StatusText = if netReady then "vmnet online" else "offline mode"
               StatusOk = netReady
               NetReady = netReady
@@ -1238,7 +1287,9 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                 if history.Count >= MaxHistory then history.RemoveAt 0
                 history.Add rawCmd
             histIdx <- history.Count
-            let (statusMsg, ok) = evalCommand cfg sshHost sshPort sshUser appMgr activeNet lines vars rawCmd negCount
+            st.PendingLogs <- None
+            st.ScrollRows <- 0
+            let (statusMsg, ok) = evalCommand st cfg sshHost sshPort sshUser appMgr activeNet lines vars rawCmd negCount
             st.StatusText <- statusMsg
             st.StatusOk <- ok
             st.NegCount <- negCount.Count
@@ -1263,7 +1314,18 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
         let mutable pointerY = 0
         let mutable running = true
         while running do
-            let ev = RawSurface.poll surface
+            let ev =
+                match st.Logs, st.PendingLogs with
+                | Some access, Some cursor ->
+                    let ready = Choose(Wrap(RawSurface.inputReady surface, fun _ -> 0), access.Ready cursor)
+                    if syncUntil ready deadlineNever <> 0 && access.Step cursor then
+                        DinahLogs.emit cursor (fun level text ->
+                            let tone = if level >= 4 then ToneErr elif level = 3 then ToneWarn elif level < 2 then ToneMuted else ToneOutput
+                            addLine lines text tone)
+                        if not cursor.Live then st.PendingLogs <- None
+                        st.Dirty <- true
+                    RawSurface.tryPoll surface
+                | _ -> RawSurface.pollUntil surface deadlineNever
             match ev.Scalar with
             | -1 | 0x06000000 -> running <- false
             | s when (s >>> 24) = 0x02 ->
@@ -1280,6 +1342,8 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                 | HitSshfsCat -> runAndRecord "sshfs.cat(\"/README.txt\")" true
                 | HitInspectPg -> runAndRecord "ctrs.inspect(\"postgres\")" true
                 | HitClear ->
+                    st.PendingLogs <- None
+                    st.ScrollRows <- 0
                     lines.Clear()
                     st.StatusText <- "cleared"
                     st.StatusOk <- true
@@ -1293,6 +1357,16 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                 let code = key &&& 0xFFFF
                 let shift = (ev.Mods &&& 0x22) <> 0
                 match code with
+                | 1 | 46 when st.PendingLogs.IsSome && (code = 1 || ev.Mods &&& 0x11 <> 0) ->
+                    st.PendingLogs <- None
+                    addLine lines "(stopped)" ToneMuted
+                    st.Dirty <- true
+                | 104 | 109 -> // Page Up / Down
+                    if code = 104 then
+                        st.PendingLogs <- None
+                        st.ScrollRows <- st.ScrollRows + st.PageRows
+                    else st.ScrollRows <- max 0 (st.ScrollRows - st.PageRows)
+                    st.Dirty <- true
                 | 28 -> // Enter
                     let submitted = st.Input
                     st.Input <- ""
@@ -1351,7 +1425,7 @@ let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
                         match env.NetFactory with
                         | Some f -> Some (netWebDelegate f child)
                         | None -> None
-                    Some (boundGpu, winW, winH, boundNet, env.ContainersCfg, env.SshHost, env.SshPort, env.SshUser, movedAppMgr, env.MonoBuf, env.InitialCommands))
+                    Some (boundGpu, winW, winH, boundNet, env.ContainersCfg, env.SshHost, env.SshPort, env.SshUser, movedAppMgr, env.MonoBuf, env.InitialCommands, env.Logs))
             run abort
     if int64 id = 0L then
         gpuClosePort gpuPort

@@ -40,7 +40,7 @@ let private run (port, index, pages, environment) =
         match environment with
         | Some env when sid >= 0 -> AppState.attach app index env
         | _ -> CapRpc.Empty
-    let events = gpuClientEvents client
+    let events = gpuFrameEvents client
     let mutable running = sid >= 0
     let mutable w = 0
     let mutable h = 0
@@ -51,14 +51,27 @@ let private run (port, index, pages, environment) =
     let mutable x = 0
     let mutable y = 0
     let mutable failed = not running
+    let mutable dirty = false
+    let mutable configured = false
+    let mutable submitted = -1
     while running do
         let n = syncUntil events deadlineNever
-        let m = gpuClientReadEvent client n
-        if m <= 0 then running <- false
+        let m = if n > 0 then gpuClientReadEvent client n else 0
+        if n = GPU_FRAME_RELEASED then
+            // Superseded geometry releases the submission, not the front.
+            if bufRefs spare <> 1 then
+                let old = shown
+                shown <- spare
+                spare <- old
+                if configured && submitted = serial then
+                    putS "[APPS] ready "; putd index; putc 32; putd w; putc 32; putd h; nl ()
+                    configured <- false
+        elif m <= 0 then
+            failed <- not (gpuClientAvailable client)
+            running <- false
         else
             let p = msgPayloadK m
             let mutable redraw = false
-            let mutable configured = false
             if n = COMP_EV_CONFIGURE_SIZE && compMsgOk p COMP_EV_CONFIGURE_HDR = 1 then
                 let q = kStruct<CompEvConfigure> p
                 if q.Sid = sid && q.Serial > serial then
@@ -85,24 +98,22 @@ let private run (port, index, pages, environment) =
             elif n = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then
                 if (kStruct<CompEvClose> p).Sid = sid then running <- false
             msgRelease m
-            if redraw && serial >= 0 then
-                let bytes = w * h * 4
-                if spare <> 0 && bufLen spare <> bytes then
-                    bufRelease spare
-                    spare <- 0
-                if spare = 0 then spare <- bufAlloc bytes
-                let result =
-                    if spare = 0 || not (paint app spare w h) then 0
-                    else gpuPresentFrame client sid serial spare (w * 4) true
-                if result = 1 then
-                    let old = shown
-                    shown <- spare
-                    spare <- old
-                    if configured then
-                        putS "[APPS] ready "; putd index; putc 32; putd w; putc 32; putd h; nl ()
-                elif result <> 2 then
-                    failed <- true
-                    running <- false
+            dirty <- dirty || redraw
+        // Keep handling input while the compositor reads the submitted
+        // buffer. Coalesce changes in the model and paint once on release.
+        if running && dirty && serial >= 0 && not (gpuFramePending client) then
+            let bytes = w * h * 4
+            if spare <> 0 && bufLen spare <> bytes then
+                bufRelease spare
+                spare <- 0
+            if spare = 0 then spare <- bufAlloc bytes
+            if spare <> 0 && paint app spare w h &&
+               gpuQueueFrame client sid serial spare (w * 4) 0 0 0 0 then
+                submitted <- serial
+                dirty <- false
+            else
+                failed <- true
+                running <- false
     if sid >= 0 && gpuClientAvailable client then gpuDestroyWindow client sid |> ignore
     gpuClose client
     AppState.close store

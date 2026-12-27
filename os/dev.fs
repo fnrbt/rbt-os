@@ -191,9 +191,38 @@ let private lyrMsixRoute (e: MmioBase) (lo: int) (data: int) =
     regWr32 e 12<regoff> 0
     regRd32 e 12<regoff> |> ignore
 
+// Boot-long scalar shadow, never a reference to a driver heap or an MSI
+// table. One atomic route word per vector and a separate burst counter.
+let mutable private irqRoutes = kptrNull
+
+let internal irqRoutesInit () =
+    let p = pageAllocK ()
+    if not (kIsNull p) then
+        kZero p pageBytes
+        irqRoutes <- p
+
+let internal irqRouteSet (vector: int) (route: int64) =
+    if not (kIsNull irqRoutes) && vector >= 0 && vector < 256 then
+        kWr64 irqRoutes (vector * 16<bytes>) route
+
+let internal irqRouteGet (vector: int) =
+    if kIsNull irqRoutes then 0L else kRd64 irqRoutes (vector * 16<bytes>)
+
+let internal irqBurst (vector: int) =
+    if kIsNull irqRoutes then 0L
+    else
+        let off = vector * 16<bytes> + 8<bytes>
+        let n = kRd64 irqRoutes off + 1L
+        kWr64 irqRoutes off n
+        n
+
+let private noteMsi (b: Bdf) vector apicId kind =
+    irqRouteSet vector ((int64 kind <<< 32) ||| (int64 (apicId &&& 255) <<< 16) ||| int64 b)
+
 /// Route entry -> vector on the CPU whose LAPIC id is apicId, and unmask it.
 let msixSetVector (b: Bdf) (entry: int) (vector: int<vector>) (apicId: int) =
     lyrMsixRoute (lyrMsixEntry b entry) (sx32 (0xFEE00000L ||| (int64 (apicId &&& 255) <<< 12))) (int vector &&& 255)
+    noteMsi b (int vector) apicId 2
 
 [<Measure>] type vtdir
 type VtdIrIndex = int<vtdir>
@@ -405,6 +434,7 @@ let msiProgram (b: Bdf) (vector: int<vector>) (apicId: int) : bool =
         let dataOff = if is64 then c + 12 else c + 8
         pciWr16 b (dataOff * 1<regoff>) (int vector &&& 255)
         pciWr16 b ((c + 2) * 1<regoff>) ((ctl &&& ~~~0x70) ||| 1)   // one message + MSI enable
+        noteMsi b (int vector) apicId 1
         true
 
 let dmaBufKAt (d: DmaBuf) (off: int64<bytes>) : KPtr = kAddL (dmaBufK d) off

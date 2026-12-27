@@ -135,7 +135,12 @@ let private multiple port session data count waitAll now deadline =
         port.Targets.[i] <- target
         i <- i + 1
     if code <> success then statusOnly code
-    else withPending (beginWaitCount port.State port.PeerId waitAll port.Targets count now deadline) multipleWait
+    else
+        port.DelayUntil <- deadline
+        withPending (beginWaitCount port.State port.PeerId waitAll port.Targets count now deadline) multipleWait
+
+let pendingUntil port marker =
+    if marker = multipleWait || marker = delayWait then port.DelayUntil else infiniteDeadline
 
 // The endpoint serializes dispatch and completion. The record carries neither
 // a session selector nor a peer ID, and bytes past length are never read.

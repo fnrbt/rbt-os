@@ -117,10 +117,33 @@ let fvSet (v: KPtr) (off: int) (x: int) = kWr64 v (off * 1<bytes>) (int64 x)
 let fvGet64 (v: KPtr) (off: int) = kRd64 v (off * 1<bytes>)
 let fvSet64 (v: KPtr) (off: int) (x: int64) = kWr64 v (off * 1<bytes>) x
 
+// I/O can sleep while holding the volume. Protect only the FIFO links
+// with the spin lock, handing ownership straight to the next process.
+let private fvHead = 104<bytes>
+let private fvTail = 108<bytes>
+let private fvNext pid = 112<bytes> + pid * 4<bytes>
+
 let fvLock (v: KPtr) =
-    while kXchg64 v (FV_LOCK * 1<bytes>) 1L <> 0L do
-        yield_ ()
-let fvUnlock (v: KPtr) = spinUnlockK (kAdd v (FV_LOCK * 1<bytes>))
+    let pid = getMyPid ()
+    let lock = kAdd v (FV_LOCK * 1<bytes>)
+    spinLockK lock
+    let tail = kRd32 v fvTail
+    kWr32 v (fvNext pid) 0
+    kWr32 v fvTail pid
+    if tail = 0 then kWr32 v fvHead pid
+    else kWr32 v (fvNext tail) pid
+    spinUnlockK lock
+    if tail <> 0 then
+        Proc.waitUntil (fun () -> kRd32 v fvHead = pid) deadlineNever |> ignore
+
+let fvUnlock (v: KPtr) =
+    let lock = kAdd v (FV_LOCK * 1<bytes>)
+    spinLockK lock
+    let next = kRd32 v (fvNext (kRd32 v fvHead))
+    kWr32 v fvHead next
+    if next = 0 then kWr32 v fvTail 0
+    spinUnlockK lock
+    if next <> 0 then rtSignalWaiter next
 
 let fatEoc = 0x0FFFFFF8
 let fatMask = 0x0FFFFFFF
@@ -751,8 +774,8 @@ let private durableConnect backing lines links =
 
 let private durableStop (links: BlockLink[]) (struct (cache, driver, native)) =
     for link in links do blockCloseClient (blockLinkClient link)
-    while not (rtProcRetired cache) do yield_ ()
-    while not (rtProcRetired driver) do yield_ ()
+    Proc.waitRetired cache deadlineNever |> ignore
+    Proc.waitRetired driver deadlineNever |> ignore
     for link in links do blockRevoke link
     blockRevoke native
 
@@ -795,7 +818,7 @@ let private durableStartWorker link foreign bs worker =
 
 let private durableJoin (struct (ctl, rx, p)) =
     let result = sync (endpointRecvEvent rx) 0
-    while not (rtProcRetired p) do yield_ ()
+    Proc.waitRetired p deadlineNever |> ignore
     endpointRevoke ctl |> ignore
     result
 
@@ -1199,16 +1222,13 @@ let private storagePublishFirmware (tx: SendEndpoint) =
 
 let storageMain (out: int, nvmes: DmaBuf[], ahcis: DmaBuf[], isolation: bool, triple: bool, durable: bool, scan: SendEndpoint, firmware: SendEndpoint) =
     storageScanAll ()
-    cpuMfence ()
-    partScanDone <- 1
+    partPublishScan ()
     if firmware <> 0L<sendendpoint> then storagePublishFirmware firmware
     if scan <> 0L<sendendpoint> then
         // The boot composer owns the receive right. Do not publish before
         // it is installed, since endpoints with pending words cannot move.
         let limit = deadlineInMs 10000L<ms>
-        while endpointReceiverForSend scan = 0 && endpointSendChannel scan <> 0L && not (deadlinePassed limit) do
-            syncUntil Never (deadlineInMs 1L<ms>) |> ignore
-        if endpointReceiverForSend scan > 0 then endpointTrySend scan 1 |> ignore
+        if syncUntil (EndpointReceiverInstalled scan) limit > 0 then endpointTrySend scan 1 |> ignore
         endpointCloseSend scan |> ignore
     storageVmCheck ()
     storageEspAll ()

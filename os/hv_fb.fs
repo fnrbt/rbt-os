@@ -6,6 +6,7 @@ module HvFb
 let HV_FB_GPA = 0xC0000000L
 let private backingSlot = 0x2BE0<bytes>
 let private modeSlot = 0x2BE8<bytes>
+let private writableSlot = 0x2BEC<bytes>
 let private fbWidth (mode: int) = mode &&& 0xFFFF
 let private fbHeight (mode: int) = mode >>> 16
 let private fbStride mode = fbWidth mode * 4<bytes>
@@ -13,6 +14,10 @@ let private fbLength mode = fbStride mode * fbHeight mode
 let private fbPages mode = (fbLength mode + pageBytes - 1<bytes>) / pageBytes
 let hvFbReservedBytes mode = fbPages mode * pageBytes
 let hvFbMode (vm: KPtr) = kRd32 vm modeSlot
+let hvFbSetMode (vm: KPtr) mode = kWr32 vm modeSlot mode
+let hvFbContains vm gpa =
+    gpa >= HV_FB_GPA && gpa - HV_FB_GPA < int64 (int (hvFbReservedBytes (hvFbMode vm)))
+let hvFbDirty vm = kRd32 vm writableSlot <> 0
 let private fbBacking (vm: KPtr) = kRdPtr vm backingSlot
 
 // 0 = absent, -1 = malformed, otherwise width | height << 16.
@@ -91,7 +96,8 @@ let hvFbMap (vm: KPtr) mode =
         if kIsNull backing then false
         else
             kWrPtr vm backingSlot backing
-            kWr32 vm modeSlot mode
+            hvFbSetMode vm mode
+            kWr32 vm writableSlot 1
             kZero backing (hvFbReservedBytes mode)
             let root = kvaOfPaddr (paddrOf (kRd64 vm (VM_NPTROOT * 1<bytes>)))
             let vendor = kRd32 vm (VM_VENDOR * 1<bytes>)
@@ -103,9 +109,31 @@ let hvFbMap (vm: KPtr) mode =
                 i <- i + 1
             ok
 
+// Only the owner edits permissions. The aperture starts at a 2 MiB
+// boundary and occupies dedicated 4 KiB page tables in the MMIO hole.
+// Toggle W in their parent entries, preserving every leaf and all other
+// permission/cache bits. Revocation requires the unloaded-vCPU barrier.
+let private fbWritable vm writable =
+    let root = kvaOfPaddr (paddrOf (kRd64 vm (VM_NPTROOT * 1<bytes>)))
+    let pdpt = hvNptAddr (kRd64 root 0<bytes>)
+    let pd = hvNptAddr (kRd64 pdpt (int (HV_FB_GPA >>> 30) * 8<bytes>))
+    let count = (fbPages (hvFbMode vm) + 511) / 512
+    for i = 0 to count - 1 do
+        let off = i * 8<bytes>
+        let entry = kRd64 pd off
+        if entry &&& 0x81L <> 1L then kernelPanic "HV: framebuffer page table missing"
+        kWr64 pd off (if writable then entry ||| 2L else entry &&& ~~~2L)
+    cpuMfence ()
+    kWr32 vm writableSlot (if writable then 1 else 0)
+
+let hvFbAllowWrites vm =
+    if not (hvFbDirty vm) then fbWritable vm true
+
 let hvFbReset (vm: KPtr) =
     let mode = hvFbMode vm
-    if mode <> 0 then kZero (fbBacking vm) (hvFbReservedBytes mode)
+    if mode <> 0 then
+        hvFbAllowWrites vm
+        kZero (fbBacking vm) (hvFbReservedBytes mode)
 
 // Call after the NPT and every vCPU that used it are gone. Also handles a
 // partial mapping failure (the backing is recorded before the first leaf).
@@ -122,6 +150,7 @@ type HvFbDisplay = {
     B: int
     mutable Front: int
     mutable Next: Deadline
+    mutable Blocked: Event
 }
 
 // Snapshot into two compositor bufs. A displayed buf remains immutable
@@ -138,7 +167,7 @@ let hvFbOpen port mode =
             if b <> 0 && bufIsContig b = 1 then gpuReq conn GPU_SURF_CREATE 0 0 (fbWidth mode) (fbHeight mode)
             else -1
         if sid >= 0 then
-            Some { Next = deadlineInMs 0L<ms>
+            Some { Next = deadlineNever; Blocked = Never
                    Conn = conn; Sid = sid; A = a; B = b; Front = 0 }
         else
             if a <> 0 then bufRelease a
@@ -147,21 +176,41 @@ let hvFbOpen port mode =
             putS "[HV-FB] no compositor surface; guest aperture remains usable\n"
             None
 
-let hvFbRefresh (vm: KPtr) display =
-    match display with
-    | None -> ()
-    | Some d ->
-        if deadlinePassed d.Next then
-            d.Next <- deadlineInMs 66L<ms>
-            let mode = hvFbMode vm
-            let src = fbBacking vm
-            let length = fbLength mode
-            if d.Front = 0 || not (kEq src (bufAddrK (bufH d.Front)) length) then
-                let next = if d.Front = d.A then d.B else d.A
-                if bufRefs next = 1 then
-                    kCopy (bufAddrK (bufH next)) src length
-                    if gpuReq d.Conn GPU_SURF_PRESENT d.Sid next (int (fbStride mode)) 0 = 1 then
-                        d.Front <- next
+// Pace only a dirty frame. When clean, the next write causes a nested
+// page fault; when congested, only the outstanding resource can unblock it.
+let hvFbSchedule vm (d: HvFbDisplay) =
+    if not (hvFbDirty vm) || not (gpuClientAvailable d.Conn) then struct (deadlineNever, Never)
+    else
+        if deadlineIsNever d.Next then d.Next <- deadlineInMs 66L<ms>
+        if not (deadlinePassed d.Next) then struct (d.Next, Never)
+        elif not (gpuServiceFrames d.Conn) then struct (deadlineNever, Never)
+        elif gpuFramePending d.Conn then struct (deadlineNever, gpuFrameReplyReady d.Conn)
+        else
+            match d.Blocked with
+            | Never -> struct (d.Next, Never)
+            | event when evtReady event ->
+                d.Blocked <- Never
+                struct (d.Next, Never)
+            | event -> struct (deadlineNever, event)
+
+// No vCPU can modify the backing between the snapshot and write protection.
+let hvFbRefresh vm (d: HvFbDisplay) =
+    let src = fbBacking vm
+    let length = fbLength (hvFbMode vm)
+    if d.Front = 0 || not (kEq src (bufAddrK (bufH d.Front)) length) then
+        let next = if d.Front = d.A then d.B else d.A
+        let generation = bufGeneration ()
+        if bufRefs next <> 1 then d.Blocked <- BuffersChanged generation
+        else
+            kCopy (bufAddrK (bufH next)) src length
+            let messages = msgGeneration ()
+            if gpuQueueLegacyPresent d.Conn d.Sid next (int (fbStride (hvFbMode vm))) then d.Front <- next
+            elif gpuClientAvailable d.Conn then d.Blocked <- MessagesChanged messages
+    match d.Blocked with
+    | Never ->
+        fbWritable vm false
+        d.Next <- deadlineNever
+    | _ -> ()
 
 let hvFbClose display =
     match display with

@@ -58,7 +58,7 @@ class Lifecycle(Windows):
         snapshot = SNAPSHOTS.search(self.log, reaped[0].end())
         w, h = SIZES[i]
         pages = (w * h * 4 + 4095) // 4096
-        if (not snapshot or int(snapshot[1]) != mode or int(snapshot[2]) not in (pages, 2 * pages)
+        if (not snapshot or int(snapshot[1]) != mode or int(snapshot[2]) not in range(pages, 5 * pages, pages)
                 or int(snapshot[3]) != 0):
             raise RuntimeError(f'bad snapshot accounting for {mode}: {snapshot}')
         print(f'NT {mode} host {host}: {"killed" if forced else "closed"}; '

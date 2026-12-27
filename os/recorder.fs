@@ -315,13 +315,22 @@ let recorderProc ((capture: CaptureClientPorts, encConn, vfsOut),
         if not started then rc <- -7
         recSay "started rc=" rc
     let encEv = rsG s RS_ENCEV
-    let events = Choose(Wrap(Recv encEv, fun m -> -m), endpointRecvEvent capture.RecorderFrames)
+    let output = Wrap(Recv encEv, fun m -> -m)
+    let events = Choose(output, endpointRecvEvent capture.RecorderFrames)
+    // Capture tokens are not evidence of encoder progress. Once the final
+    // frame is submitted only its completion can advance the recording.
+    let mutable progress = deadlineInUs 30000000L<us>
     while rc = 0 && rsG s RS_FRAMES < frames && rsG s RS_ERR = 0 do
-        let v = syncUntil events (deadlineInUs 30000000L<us>)
+        let next = if rsG s RS_SENT = frames then output else events
+        let v = syncUntil next progress
         if v = NOT_READY then rc <- -9
         elif v = ENDPOINT_CLOSED || v = 0 then rc <- -16
-        elif v < 0 then recBits s (-v)
-        else recFrame s capture header v frames
+        elif v < 0 then
+            recBits s (-v)
+            progress <- deadlineInUs 30000000L<us>
+        else
+            recFrame s capture header v frames
+            if deadlinePassed progress then rc <- -9
     if started && recCaptureCall capture captureStop <> 1 && rc = 0 then rc <- -7
     endpointCloseRecv capture.RecorderFrames |> ignore
     endpointCloseRecv capture.RecorderReply |> ignore

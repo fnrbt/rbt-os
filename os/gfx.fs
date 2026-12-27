@@ -183,13 +183,9 @@ let gfxNum (x: int) (y: int) (v: int) (fg: int) (bg: int) =
     x + n * 8
 
 // --- Present ---
-// Pushes the dirty box to the screen (flip / flush, backend-specific).
+// Pushes dirty regions to the screen (flip / flush, backend-specific).
 let gfxPresent () =
-    if gpuDirtyAny = 1 then
-        let x = gpuDirtyX0
-        let y = gpuDirtyY0
-        let _ = gpuFlush x y (gpuDirtyX1 - x) (gpuDirtyY1 - y)
-        ()
+    if gpuDirtyAny = 1 then gpuComposeFlushDirty None |> ignore
 
 // ============================================================================
 // Text console: a character grid in a pixel region; scrolls by copying the
@@ -308,13 +304,13 @@ let conSimByte (c: int) =
         if conSimCol >= conCols then conSimNewline ()
         conSimCol <- conSimCol + 1
 
-let conSimScrolls (t0: int) (n: int) =
+let conSimScrolls (t0: int64) (n: int) =
     conSimCol <- conCol
     conSimRow <- conRow
     conSimK <- 0
     let mutable i = 0
     while i < n do
-        conSimByte (gpuLogByte (t0 + i))
+        conSimByte (gpuLogByte (t0 + int64 i))
         i <- i + 1
         // The prepass can cover 16 KiB before drawing the first row.
         if (i &&& 63) = 0 then gpuYieldPoint ()
@@ -329,10 +325,10 @@ let conScrollBy (k: int) =
     conScrolls <- conScrolls + k
     conRow <- conRow - k
 
-let conDrainBytes (t0: int) (n: int) =
+let conDrainBytes (t0: int64) (n: int) =
     let mutable i = 0
     while i < n do
-        conPutc (gpuLogByte (t0 + i))
+        conPutc (gpuLogByte (t0 + int64 i))
         gpuYieldPoint ()
         i <- i + 1
 
@@ -344,7 +340,7 @@ let conDrainQueued () =
     conBatch <- 1
     conDrainBytes t0 n
     conBatch <- 0
-    gpuLogTail <- t0 + n
+    gpuLogTail <- t0 + int64 n
     gpuConBytes <- gpuConBytes + n
 
 // ============================================================================
@@ -365,7 +361,7 @@ let gfxDemoSubtitle (x: int) =
 let gfxDemoTitle (w: int) =
     gfxFill 0 0 w 32 0x101828
     gfxFill 0 32 w 2 0x40A0FF
-    let x = gfxText 12 8 "fsc OS" 0xFFFFFF 0x101828
+    let x = gfxText 12 8 "rbt-os" 0xFFFFFF 0x101828
     gfxDemoSubtitle (x + 8)
 
 // Layout from the mode (gfxLayout): the 1024x768 golden is the reference
@@ -435,7 +431,7 @@ let gfxDemoFan (cx: int) (cy: int) (r: int) =
 let gfxDemoConsole (x: int) (y: int) =
     gfxRectOutline (x - 3) (y - 3) (48 * 8 + 6) (8 * 16 + 6) 0x40A0FF
     conInit x y 48 8 0x80FF80 0x000000
-    conPutS "fsc console: 48x8 cells, scrolls by region copy\n"
+    conPutS "rbt-os console: 48x8 cells, scrolls by region copy\n"
     let mutable i = 1
     while i <= 12 do
         conPutS "line "

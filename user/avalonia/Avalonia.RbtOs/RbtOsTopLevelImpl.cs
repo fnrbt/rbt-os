@@ -120,10 +120,12 @@ public sealed class RbtOsTopLevelImpl : IWindowImpl
     /// Drains all currently queued <c>MSG_INPUT</c> words from the transport
     /// and dispatches them through Avalonia's raw input pipeline.
     /// </summary>
-    public int DrainInput()
+    public int DrainInput() => DrainInput(int.MaxValue);
+
+    internal int DrainInput(int limit)
     {
         var count = 0;
-        while (_transport.PollInput(out var raw))
+        while (count < limit && !_closed && _transport.PollInput(out var raw))
         {
             DispatchRawInput(raw);
             count++;

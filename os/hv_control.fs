@@ -17,6 +17,10 @@ let vmCrashed = 6
 // Kernel acceptance client only: inject the guest fixture's one-byte
 // UART stimulus. This operation is not on the ring-3 operator allowlist.
 let vmLifecycleInput = 19<vmop>
+let vmAwaitBeat = 21<vmop>
+let vmAwaitNetwork = 22<vmop>
+let vmAwaitChange = 23<vmop>
+let vmAwaitStopped = 24<vmop>
 
 let vmLinkOpen () =
     let struct (qc, q, commands) = endpointCreate 8
@@ -46,7 +50,12 @@ let vmRpc (peer: VmLink) (op: int<vmop>) (selector: int) =
         let word = (selector <<< 8) ||| int op
         let answer =
             if endpointTrySend peer.Requests word <> 1 then endpointTryRecv peer.Replies
-            else syncUntil (endpointRecvEvent peer.Replies) (deadlineInMs 30000L<ms>)
+            else
+                let timeout =
+                    if op = vmAwaitBeat || op = vmAwaitNetwork || op = vmAwaitChange then 90000L<ms>
+                    elif op = vmAwaitStopped then 20000L<ms>
+                    else 30000L<ms>
+                syncUntil (endpointRecvEvent peer.Replies) (deadlineInMs timeout)
         if answer >= 0 then answer
         else
             vmLinkClose peer
@@ -54,9 +63,7 @@ let vmRpc (peer: VmLink) (op: int<vmop>) (selector: int) =
 
 let vmOwnerClose (owner: VmOwner) =
     vmLinkClose owner.Peer
-    let limit = deadlineInMs 10000L<ms>
-    while not (rtProcRetired owner.Worker) && not (deadlinePassed limit) do yield_ ()
-    rtProcRetired owner.Worker
+    Proc.waitRetired owner.Worker (deadlineInMs 10000L<ms>)
 
 // Count complete guest liveness records for the kernel test client only.
 // A record is telemetry; it is never interpreted as a lifecycle request.

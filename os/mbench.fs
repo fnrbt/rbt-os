@@ -2,10 +2,10 @@ module MBench
 
 // Native process-model benchmark: small GC heaps, rings and off-heap buffers.
 let private send ring value =
-    while ringTryWriteWake ring value = 0 do yield_ ()
+    while ringTryWriteWake ring value = 0 do syncUntil (RingWritable ring) deadlineNever |> ignore
 
 let private sendBuf ring h =
-    while ringSendBuf ring h = 0 do yield_ ()
+    while ringSendBuf ring h = 0 do syncUntil (RingWritable ring) deadlineNever |> ignore
 
 let private recv ring = sync (Recv ring) 0
 
@@ -25,7 +25,9 @@ let private spawn name window root ([<HeapEntry>] entry: 'T -> unit) =
     procSerialOf (int pid)
 
 let private join serial =
-    while procSerialAlive serial = 1 do yield_ ()
+    let mutable pid = 1
+    while pid < maxProcs && procSerialOf pid <> serial do pid <- pid + 1
+    if pid < maxProcs then waitRetired (procIdentityOf (pid * 1<pid>) serial) deadlineNever |> ignore
     procReapDead ()
 
 // 1–3. Structure vs bulk data, many concurrent small heaps, and GC at idle.
@@ -454,8 +456,7 @@ let private epPop rx = epWait (endpointRecvEvent rx)
 
 let private epJoin id =
     let deadline = deadlineInUs 2000000L<us>
-    while not (rtProcRetired id) && not (deadlinePassed deadline) do yield_ ()
-    epCheck (rtProcRetired id) "endpoint peer did not retire"
+    epCheck (waitRetired id deadline) "endpoint peer did not retire"
 
 let private epRawDenied rb =
     ringSetReaderSerial rb 0
@@ -506,6 +507,21 @@ let private endpointStart inbox reply foreignRx foreignTx foreignCtl =
     id
 
 let private endpointRun () =
+    let struct (ctl, tx, rx) = epNew 4
+    let struct (other, tx2, rx2) = epNew 4
+    epPush tx 41
+    let events = Array.create 64 Never
+    events.[0] <- EndpointRecv rx
+    events.[63] <- EndpointRecv rx2
+    let ready = sourcesCreate events
+    epPush tx 42
+    epPush tx2 43
+    let next () = sourcesWait ready Never (deadlineInMs 100L<ms>)
+    epCheck (next () = 41 && next () = 43 && next () = 42) "indexed batch or fairness"
+    epCheck (endpointCloseSend tx2 && next () = ENDPOINT_CLOSED) "indexed EOF"
+    sourcesClose ready
+    endpointRevoke ctl |> ignore
+    endpointRevoke other |> ignore
     let struct (probeCtl, probeTx, probeRx) = epNew 4
     let struct (aIn, aTx, aRxOld) = epNew 4
     let struct (aOut, aTxOld, aRx) = epNew 4
@@ -576,6 +592,26 @@ let private endpointRun () =
              endpointCloseRecv freshRx && endpointTrySend freshTx 73 = ENDPOINT_CLOSED) "endpoint slot reuse or receiver close"
     let raw = makeRing 4
     epCheck (ringTryWrite raw 41 = 1 && ringTryRead raw = 41) "endpoint changed legacy ring"
+    events.[0] <- Never
+    events.[63] <- Recv raw
+    let indexed = sourcesCreate events
+    epCheck (ringTryWriteWake raw 65 = 1 && sourcesWait indexed Never (deadlineInMs 100L<ms>) = 65) "indexed raw ring"
+    sourcesClose indexed
+    for i = 1 to 3 do epCheck (ringTryWrite raw i = 1) "fill raw ring"
+    epCheck (trySync (MultiRingWritable raw) = NOT_READY && trySync (RingWritable raw) = NOT_READY) "full writer"
+    epCheck (trySync (Readable (Recv raw)) = 1 && ringTryRead raw = 1 && trySync (MultiRingWritable raw) = 1) "readiness consumed word"
+    epCheck (trySync (RingWritable raw) = 1 && ringTryRead raw = 2 && ringTryRead raw = 3) "writer not released"
+    let msg = msgAlloc 16
+    let released = MessagesChanged (msgGeneration ())
+    epCheck (msg > 0 && trySync released = NOT_READY) "message generation"
+    msgRelease msg
+    epCheck (trySync released = 1) "lost message release"
+    let buf = bufAllocTry 4096
+    let returned = BuffersChanged (bufGeneration ())
+    epCheck (buf > 0 && trySync returned = NOT_READY) "buffer generation"
+    bufRelease buf
+    epCheck (trySync returned = 1) "lost buffer return"
+    epCheck (trySync (ReceiverClosed freshTx) = ENDPOINT_CLOSED) "closed receiver"
     ringFree raw
     putS "[MB] endpoints OK\n"
 

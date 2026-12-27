@@ -30,11 +30,11 @@ os/dev.fs
 os/rt.fs
 os/pci_enum.fs
 os/virtio.fs
-os/scsi.fs
 os/ipc.fs
 os/rbo.fs
 os/rt_heap.fs
 os/proc.fs
+os/log_crash.fs
 # Typed twins of the core address APIs (track RC): after page/ipc/proc
 os/addr_k.fs
 os/pci_slots.fs
@@ -44,6 +44,7 @@ os/fwclient.fs
 os/gpu_bo.fs
 os/crypto.fs
 os/acpi_client.fs
+os/scsi.fs
 os/acpi_plat_os.fs
 os/acpi_obj.fs
 os/acpi_field.fs
@@ -95,6 +96,7 @@ os/gt_client.fs
 os/gt_compute.fs
 os/gpu_amd.fs
 os/comp_proto.fs
+os/gpu_frames.fs
 os/net.fs
 os/udp.fs
 os/ipv6.fs

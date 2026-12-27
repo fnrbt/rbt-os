@@ -270,6 +270,57 @@ public sealed class HostingTests
     }
 
     [AvaloniaFact]
+    public async Task BackgroundEngineDrainsMultipleBatchesAndRestoresPromptWithoutSelectingIt()
+    {
+        var control = new WorkbenchControl(new() { EnableCommandsPane = false });
+        var host = new Window { Content = control };
+        try
+        {
+            host.Show();
+            await control.InitializeAsync();
+            var background = control.Workbench.SelectedSession!;
+            var foreground = await control.CreateSessionAsync();
+            var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            background.ConsoleDocument.TextChanged += (_, _) =>
+            {
+                if (background.ConsoleDocument.Text.Contains("last-2101", StringComparison.Ordinal))
+                    delivered.TrySetResult();
+            };
+            await background.Engine.ExecuteAsync("foreach ($i in 1..2100) { Write-Host $i }; Write-Host ('last-' + ($i + 1))");
+            await delivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Dispatcher.UIThread.RunJobs();
+            Assert.EndsWith(background.Engine.Prompt, background.ConsoleDocument.Text);
+            Assert.Same(foreground, control.Workbench.SelectedSession);
+            Assert.DoesNotContain("last-2101", foreground.ConsoleDocument.Text);
+        }
+        finally { await control.DisposeAsync(); host.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task AtomicReplacementOfSavedDocumentOffersReloadWithoutRefocusingHost()
+    {
+        var directory = TempDirectory();
+        var path = Path.Combine(directory, "watched.ps1");
+        var control = new WorkbenchControl(new() { EnableCommandsPane = false });
+        var host = new Window { Content = control };
+        try
+        {
+            host.Show();
+            host.Activate();
+            await control.InitializeAsync();
+            var document = control.CreateDocument("original");
+            Assert.True(await control.SaveDocumentAsync(document, path));
+            await File.WriteAllTextAsync(path + ".tmp", "replacement");
+            File.Move(path + ".tmp", path, overwrite: true);
+            await WaitFor(() => host.OwnedWindows.Any());
+            ClickChoice(host, UiText.Get("ReloadFile"));
+            await WaitFor(() => document.Document.Text == "replacement");
+            Assert.False(document.File.IsDirty);
+        }
+        finally { await control.DisposeAsync(); host.Close(); Directory.Delete(directory, true); }
+    }
+
+    [AvaloniaFact]
     public async Task DisposalStopsExecutionAndCanBeAwaitedRepeatedly()
     {
         var control = new WorkbenchControl(new() { EnableCommandsPane = false });

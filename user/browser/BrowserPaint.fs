@@ -2,7 +2,7 @@ module BrowserPaint
 
 // Browser.VmWire.writeDrawOps: little-endian list count, then tagged ops.
 // Only solid fills in integer device pixels are accepted. Decode the entire
-// list into a staging scene before touching either buffer or the profile.
+// list into a staging scene before touching any buffer or the profile.
 let width = 320
 let height = 200
 
@@ -17,8 +17,8 @@ type Display = private {
     mutable Staging: RectScene.Scene
 }
 
-let create () =
-    { Buffers = [| RectScene.create maxOps; RectScene.create maxOps |]
+let create slotCount =
+    { Buffers = Array.init slotCount (fun _ -> RectScene.create maxOps)
       Visible = 0; Staging = RectScene.create maxOps }
 
 
@@ -76,7 +76,7 @@ let private decode scene (data: byte[]) size =
         i <- i + 1
     valid && pos = size
 
-// Each scene follows its pixels through the two-buffer rotation. A display
+// Each scene follows its pixels through the buffer rotation. A display
 // list matching the visible frame needs no grant; a list matching only the
 // older back buffer needs a present but no pixel writes.
 let private commit display persist present =

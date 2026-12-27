@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot the fsc OS kernel via UEFI on QEMU
+# Boot the rbt-os kernel via UEFI on QEMU
 # Uses QEMU's built-in virtual FAT filesystem for UEFI boot
 set -e
 
@@ -35,7 +35,7 @@ if [ ! -f "$USB_DISK" ]; then
     dd if=/dev/zero of="$USB_DISK" bs=1M count=34 2>/dev/null
 fi
 
-echo "Booting fsc OS (serial output below)..."
+echo "Booting rbt-os (serial output below)..."
 echo "Press Ctrl-A X to exit QEMU"
 echo "---"
 

@@ -1643,17 +1643,15 @@ typedef struct rbt_thread_slot {
 } rbt_thread_slot_t;
 
 static rbt_thread_slot_t g_thread_slots[RBT_MAX_THREAD_SLOTS];
-static volatile int g_thread_slot_lock = 0;
+static uint32_t g_thread_slot_lock;
 static volatile int g_fs_base_ready = 0;
 
 static void bridge_slot_lock(void) {
-    while (__atomic_exchange_n(&g_thread_slot_lock, 1, __ATOMIC_ACQUIRE) != 0) {
-        __asm__ volatile ("pause");
-    }
+    rbt_pal_mutex_lock(&g_thread_slot_lock);
 }
 
 static void bridge_slot_unlock(void) {
-    __atomic_store_n(&g_thread_slot_lock, 0, __ATOMIC_RELEASE);
+    rbt_pal_mutex_unlock(&g_thread_slot_lock);
 }
 
 static uint64_t bridge_cur_fs_base(void) {
@@ -3425,6 +3423,8 @@ static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, lo
                         return -EINVAL;
                     }
                     tmo_ns = (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+                    /* PAL reserves zero for an unbounded wait. */
+                    if (tmo_ns == 0) tmo_ns = 1;
                 }
                 int rc;
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)

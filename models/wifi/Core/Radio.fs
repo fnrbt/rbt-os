@@ -332,10 +332,16 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
             if not (isNull scanTimer) then scanTimer.Dispose(); scanTimer <- null
             scan <- None
             port.Tune homeChannel
-            // SCAN_COMPLETE_UMAC: uid, last_schedule, last_iter, status, ebs_status, time_from_last_iter, reserved
-            let w = LeWriter()
-            w.U32(job.Uid).U8(0).U8(0).U8(status).U8(3).U32(0u).U32(0u) |> ignore
-            fw.Notify(Grp.LEGACY, 0x0f, w.ToArray())
+            if fw.Trans.Opts.Iwl7000 then
+                // SCAN_OFFLOAD_COMPLETE (0x6d): last_schedule_line, last_schedule_iter, status, ebs_status, time_after_last_iter, reserved (12 B)
+                let w = LeWriter()
+                w.U8(0).U8(0).U8(status).U8(3).U32(0u).U32(0u) |> ignore
+                fw.Notify(Grp.LEGACY, 0x6d, w.ToArray())
+            else
+                // SCAN_COMPLETE_UMAC: uid, last_schedule, last_iter, status, ebs_status, time_from_last_iter, reserved
+                let w = LeWriter()
+                w.U32(job.Uid).U8(0).U8(0).U8(status).U8(3).U32(0u).U32(0u) |> ignore
+                fw.Notify(Grp.LEGACY, 0x0f, w.ToArray())
 
     /// Firmware stopped / restarted: contexts are gone, receiver off.
     member _.Reset() =

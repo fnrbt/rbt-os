@@ -219,10 +219,30 @@ let irqPending (w: IrqWait) =
 let irqConsume (w: IrqWait) =
     let p = rtIrqCounter w
     let n = kRd64 p 0<bytes>
-    if n = kRd64 p 16<bytes> then false
+    let previous = kRd64 p 16<bytes>
+    if n = previous then false
     else
         kWr64 p 16<bytes> n
+        // Consumer context, never the ISR. Report coalescing rather than
+        // inferring an IRQ rate from a consumer that could have stalled.
+        if n - previous >= 1024L then
+            let bursts = irqBurst (int w)
+            if bursts > 0L && bursts &&& (bursts - 1L) = 0L then
+                putS "[IRQ] warning: vector="; putd (int w)
+                putS " deliveries before drain="; putdU (n - previous)
+                putS " large bursts="; putdU bursts; nl ()
         true
+
+let internal irqSnapshot (w: IrqWait) =
+    let index = rtIrqVecIndex (int w)
+    let owned = index >= 0 && rtIrqBitGet (rtAreaGet ()) rtIrqOwnedMapOff index
+    let p = rtIrqCounter w
+    // Compare only: another CPU may have disarmed this waiter already.
+    let cell = kRdPtr p 8<bytes>
+    let pid =
+        if kIsNull cell then 0
+        else int ((int64 cell - int64 (procBlockOf 0<pid>)) / int64 procBlockBytes)
+    struct (owned, kRd64 p 0<bytes>, pid)
 let irqSetWaiter (w: IrqWait) (state: KPtr) =
     let p = rtIrqCounter w
     kWrPtr p 8<bytes> state
@@ -289,6 +309,7 @@ let irqWaitFree (w: IrqWait) (quiesced: bool) : bool =
                 false
             else
                 rtIrqBitSet a rtIrqOwnedMapOff idx false
+                irqRouteSet v 0L
                 rtUnlock a
                 let p = rtIrqCounter w
                 kXchg64 p 8<bytes> 0L |> ignore
@@ -319,6 +340,7 @@ let vectorFree (v: int<vector>) (quiesced: bool) : bool =
                 false
             else
                 rtUnlock a
+                irqRouteSet raw 0L
                 let p = rtIrqCounter (raw * 1<irqwait>)
                 kXchg64 p 8<bytes> 0L |> ignore
                 dmaRmb ()
@@ -348,6 +370,96 @@ let irqWaitMaskIoapic (w: IrqWait) (controller: MmioBase) (lock: SpinLock) (reg:
         rtIrqBitSet a rtIrqPlainStubOff idx false
         rtUnlock a
     isrWakeIoapicStub (irqWaitVector w) (rtIrqCounter w) controller lock reg value
+
+// One permanent IDT gate per PCI line, not per function. The native table
+// contains 256 line heads (next, redirection) and one subscriber record per
+// allocatable vector (next, counter, pending). No managed pointers in the ISR.
+let mutable private intxTable = kptrNull
+let private intxMember (w: IrqWait) = kAdd intxTable (4096<bytes> + rtIrqVecIndex (int w) * 24<bytes>)
+let private intxWrite reg value =
+    let io = ioapicBaseM ()
+    regWr32 io 0<regoff> reg
+    regWr32 io 0x10<regoff> value
+
+// Call while the function is masked. Keep edge inputs enabled; a level
+// input stays masked after delivery until every subscriber has acknowledged.
+let ioapicBindIntx (route: int) (w: IrqWait) =
+    ioapicInit ()
+    let idx = (route &&& 0xFFFFFF) - acpiIoapicGsiBase
+    if route < 0 || idx < 0 || idx > ioapicMaxRedir || ioapicBaseM () = mmioOf 0L || rtIrqVecIndex (int w) < 0 then false
+    else
+        let flags = (((route >>> 24) &&& 1) <<< 13) ||| (((route >>> 25) &&& 1) <<< 15)
+        let reg = 0x10 + 2 * idx
+        let enabled = irqSaveDisable ()
+        let lock = ioapicLock ()
+        spinLockK lock
+        if intxTable = kptrNull then
+            let table = pageAllocContiguousK 2
+            if table <> kptrNull then
+                kZero table 8192<bytes>
+                intxTable <- table
+        let mutable bound = false
+        if intxTable <> kptrNull then
+            let head = kAdd intxTable (idx * 16<bytes>)
+            let slot = intxMember w
+            let mutable redir = kRd32 head 8<bytes>
+            if redir = 0 then
+                let io = ioapicBaseM ()
+                regWr32 io 0<regoff> reg
+                // Do not replace an ISA/SCI owner of this input.
+                if regRd32 io 0x10<regoff> &&& 0x1FFFF = 0x10000 then
+                    let v = vectorAlloc ()
+                    redir <- int v ||| flags
+                    let mask = if flags &&& 0x8000 <> 0 then 0x10000 else 0
+                    isrIntxStub v head io reg (redir ||| mask)
+                    kWr32 head 8<bytes> redir
+                    let target = rtLapicId ()
+                    kWr32 head 12<bytes> target
+                    intxWrite (reg + 1) (target <<< 24)
+            if redir <> 0 && redir &&& 0xA000 = flags && kRdPtr slot 8<bytes> = kptrNull then
+                let first = kRdPtr head 0<bytes>
+                kWrPtr slot 0<bytes> first
+                kWrPtr slot 8<bytes> (rtIrqCounter w)
+                kWr8 slot 16<bytes> 0
+                kWrPtr head 0<bytes> slot
+                if first = kptrNull then intxWrite reg redir
+                let target = kRd32 head 12<bytes>
+                irqRouteSet (int w) ((int64 target <<< 40) ||| (3L <<< 32) ||| (int64 (redir &&& 255) <<< 24) ||| int64 (route &&& 0xFFFFFF))
+                bound <- true
+        spinUnlockK lock
+        irqRestore enabled
+        bound
+
+let private intxAck (route: int) (w: IrqWait) remove =
+    let idx = (route &&& 0xFFFFFF) - acpiIoapicGsiBase
+    let enabled = irqSaveDisable ()
+    let lock = ioapicLock ()
+    spinLockK lock
+    let head = kAdd intxTable (idx * 16<bytes>)
+    let slot = intxMember w
+    let mutable link = head
+    let mutable p = kRdPtr link 0<bytes>
+    let mutable pending = false
+    while p <> kptrNull do
+        if p = slot then
+            kWr8 p 16<bytes> 0
+            if remove then
+                kWrPtr link 0<bytes> (kRdPtr p 0<bytes>)
+                kWrPtr p 8<bytes> kptrNull
+                irqRouteSet (int w) 0L
+            else link <- p
+        else
+            pending <- pending || kRd8 p 16<bytes> <> 0
+            link <- p
+        p <- kRdPtr link 0<bytes>
+    let redir = kRd32 head 8<bytes>
+    if kRdPtr head 0<bytes> = kptrNull then intxWrite (0x10 + 2 * idx) (redir ||| 0x10000)
+    elif not pending && redir &&& 0x8000 <> 0 then intxWrite (0x10 + 2 * idx) redir
+    spinUnlockK lock
+    irqRestore enabled
+
+let ioapicRearmIntx route w = intxAck route w false
+let ioapicUnbindIntx route w = intxAck route w true
 
 // ---- shared: proc stacks (RB2's S2 finding: an overflow silently corrupted what lay below) ----
 // Default 1 MiB (spawnProc's stackBytes; 0 = this default). Native process stacks
@@ -486,6 +598,8 @@ let rtProcRecBytes = 96L
 let mutable rtProcArea = 0L
 let rtProcAreaGet () : int64 = rtProcArea
 let private rtPagePool area = pagePoolLoad (kAdd area 16<bytes>)
+// The emergency stack must not close over the managed PagePool module value.
+let rtFreePageSnapshot () = pagePoolFreeCount (rtPagePool (kptrOf (rtProcAreaGet ())))
 let rtProcRec (pid: int) : int64 = rtProcAreaGet () + 256L + int64 pid * rtProcRecBytes
 let rtCurPidAddr (cpu: int) : int64 = rtProcAreaGet () + 64L + int64 cpu * 8L
 let rtConsoleInit () =
@@ -555,26 +669,26 @@ let private rtSetResident cpu pid live =
     let old = kRd64 map off
     kWr64 map off (if live then old ||| mask else old &&& ~~~mask)
 
-// Opt in with bounded idle before starting the APs. Vector F0 is reserved
-// for this wake; the ISR only counts and acknowledges, never dispatches.
-let private rtWakeVector = 0xF0<vector>
+// Per CPU: +232 doorbell (0 active, 1 work published, 2 armed),
+// +240 xAPIC destination. Wait-cell +24 points here for the whole lifetime
+// of a published slot. These CPU blocks never move or get reclaimed.
+let internal rtIdleDoorbell cpu = kAdd (perCpuBlock cpu) 232<bytes>
+
+// Install before starting APs. F0 is outside the allocatable range and
+// matches the fixed IPI in stubSignalTemplate. No dispatch in the ISR.
 let internal rtEnableIdleWake () =
     let area = rtAreaGet ()
-    isrWakeStub rtWakeVector (kAdd area 64<bytes>)
+    isrWakeStub 0xF0<vector> (kAdd area 64<bytes>)
+    // Boot may already have composed workers. There is still just one CPU
+    // here, and no scheduler can retire a slot while we bind it.
+    for p in 1 .. rtMaxPids - 1 do
+        let pid = p * 1<pid>
+        if rtProcRunnable pid then
+            kWrPtr (rtWaitCell pid) 24<bytes> (rtIdleDoorbell (rtProcCpu pid))
     kWr8 area 24<bytes> 1
 
-// The waiter word is authoritative. A busy ICR or a race with the transition
-// to idle costs at most the scheduler's bounded LAPIC recheck. Don't interrupt
-// a CPU executing a process, or spin with a ring lock held for ICR delivery.
-let private rtWakeIdleCpu (area: KPtr) (cpu: int) =
-    if Raw.rd64 (rtCurPidAddr cpu) = 0L then
-        let id = kRd8 area ((512 + cpu) * 1<bytes>)
-        if id <> rtLapicId () then
-            let enabled = irqSaveDisable ()
-            if regRd32 lapicMmio 0x300<regoff> &&& 0x1000 = 0 then
-                regWr32 lapicMmio 0x310<regoff> (id <<< 24)
-                regWr32 lapicMmio 0x300<regoff> (0x4000 ||| int rtWakeVector)
-            irqRestore enabled
+let internal rtWakeIdleCpu cpu =
+    if kRd8 (rtAreaGet ()) 24<bytes> <> 0 then notifyIdleCpu (rtIdleDoorbell cpu)
 
 // The ISR still uses 3 -> 1. Ring wakes publish the timestamp and the
 // signal in one aligned store so the scheduler never pairs a new wake with
@@ -583,8 +697,53 @@ let internal rtSignalWaiter (pid: int) =
     let cell = rtWaitCell (pid * 1<pid>)
     if kRd64 cell 0<bytes> = 3L then
         kWr64 cell 0<bytes> (int64 (cycles ()) ||| 4L)
-        let area = rtAreaGet ()
-        if kRd8 area 24<bytes> <> 0 then rtWakeIdleCpu area (rtProcCpu (pid * 1<pid>))
+        wakeWaiterCpu cell
+
+[<NoPreempt>]
+let selfPid () : Pid = int (Raw.rd64 (rtCurPidAddr (cpuIndex ()))) * 1<pid>
+
+// Single-shot subscriber sets live outside the reusable process slots.
+// The producer serializes generation increments; a waiter always rechecks
+// the condition after arming. No subscriber scan on an uncontended release.
+let internal rtWatchBytes = 16<bytes> + ((rtMaxPids + 63) / 64) * 8<bytes>
+let internal rtWatchSet index =
+    kAdd (rtAreaGet ()) (procBlocksOffset + rtMaxPids * procBlockBytes + index * rtWatchBytes)
+let internal rtWatchArm watchers armed =
+    let pid = int (selfPid ())
+    let off = 16<bytes> + (pid >>> 6) * 8<bytes>
+    let bit = 1L <<< (pid &&& 63)
+    spinLockK watchers
+    let old = kRd64 watchers off
+    kWr64 watchers off (if armed then old ||| bit else old &&& ~~~bit)
+    spinUnlockK watchers
+
+let internal rtWatchWakePublished watchers =
+    let map = kAdd watchers 16<bytes>
+    if bitmapNextSet map 0 rtMaxPids < rtMaxPids then
+        spinLockK watchers
+        let mutable p = bitmapNextSet map 1 rtMaxPids
+        while p < rtMaxPids do
+            rtSignalWaiter p
+            p <- bitmapNextSet map (p + 1) rtMaxPids
+        kZero map (rtWatchBytes - 16<bytes>)
+        spinUnlockK watchers
+
+let internal rtWatchWake watchers =
+    // Pair publication with the arm-side lock before the empty fast path.
+    cpuMfence ()
+    rtWatchWakePublished watchers
+
+let internal rtWatchGeneration index = kRd64 (rtWatchSet index) 8<bytes>
+let internal rtWatchChanged index =
+    let row = rtWatchSet index
+    kWr64 row 8<bytes> (kRd64 row 8<bytes> + 1L)
+    rtWatchWake row
+
+// A diagnostic can request a one-shot notification on its next park.
+// Use the retirement row: its epoch otherwise has no producer. The wait
+// state alone isn't proof of blocking until the scheduler owns the stack.
+let internal rtNotifyOnPark () =
+    kWr64 (rtWatchSet (int (selfPid ()))) 8<bytes> -1L
 
 let private rtReadyAge block wait since at =
     if wait = 0L || wait = 2L then max 0L<tsc> (at - since)
@@ -611,6 +770,7 @@ let rtCheckpointDue (readySync: bool) =
 
 /// Begin measuring capacity even if no proc is runnable yet.
 let rtSchedStart (cpu: int) =
+    kWr32 (rtIdleDoorbell cpu) 8<bytes> (rtLapicId () <<< 24)
     let mutable c = schedCpuState (perCpuBlock cpu)
     if c.Since = 0L<tsc> then c.Since <- cycles ()
 
@@ -870,7 +1030,11 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
             Raw.wr64 r rtProcReserved
         i <- i + 1
     rtUnlock a
-    if pid = 0 then 0L<procidentity>
+    if pid = 0 then
+        if baseRaw <> kptrNull then
+            logEvent 4 101
+            putS "[PROC] admission failed name="; putS name; putS " target="; putd target; nl ()
+        0L<procidentity>
     else
         let r = rtProcRec pid
         let struct (ctx, win, stack) = rtWindowNew a pool hs hpages spages
@@ -879,6 +1043,8 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
             if stack = 0L then 0L
             else
                 rtProcBlockReset (pid * 1<pid>)
+                if kRd8 (rtAreaGet ()) 24<bytes> <> 0 then
+                    kWrPtr (rtWaitCell (pid * 1<pid>)) 24<bytes> (rtIdleDoorbell target)
                 ipcSetProcSerial pid serial
                 match makeRun identity with
                 | Some run -> rtCopyRoot pool run (kptrOf win) ctx slots
@@ -892,6 +1058,11 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
             rtLock a
             rtReleaseAdmission a r rtProcFree
             rtUnlock a
+            if baseRaw <> kptrNull then
+                logEvent 4 102
+                putS "[PROC] start failed name="; putS name
+                putS (if stack = 0L then " memory" elif cref = 0L then " wiring/root copy" else " stack guard")
+                putS " free-pages="; putd (pagePoolFreeCount pool); nl ()
             0L<procidentity>
         else
             Raw.wr64 (r + 8L) ctx
@@ -905,19 +1076,21 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
             rtAdoptAll ctx (pid * 1<pid>)
             let mutable stats = schedProcState (procBlockOf (pid * 1<pid>))
             stats.SliceUs <- slice
+            if baseRaw <> kptrNull then
+                logEvent 2 103
+                putS "[PROC] start pid="; putd pid; putS " name="; putS name; putS " cpu="; putd target; nl ()
             rtLock a
             stats.ReadySince <- cycles ()
             Raw.wr64 r rtProcReady
             rtSetResident target pid true
             rtUnlock a
+            rtWakeIdleCpu target
             // A remote child may already have exited when the caller resumes.
             identity
 
 // ============================================================================
 // processes
 // ============================================================================
-[<NoPreempt>]
-let selfPid () : Pid = int (Raw.rd64 (rtCurPidAddr (cpuIndex ()))) * 1<pid>
 /// From a proc to its CPU's idle context (the scheduler), checking the proc's stack canary.
 [<NoPreempt>]
 let switchToIdle () : unit =
@@ -1107,6 +1280,13 @@ let rtDispatch (cpu: int) (pid: Pid) (wait: int64) : bool =
         s.ReadySince <- stop
         Raw.wr64 r rtProcReady
     c.Seq <- seq + 4L
+    if lyrTimeTscPerUs > 0L && max ready elapsed > 33000L<tsc> * lyrTimeTscPerUs then
+        if ready > 33000L<tsc> * lyrTimeTscPerUs then
+            logAnomaly p 0 "[SCHED] slow ready us=" (int64 ready / lyrTimeTscPerUs)
+        if elapsed > 33000L<tsc> * lyrTimeTscPerUs then
+            logAnomaly p 1 "[SCHED] long dispatch us=" (int64 elapsed / lyrTimeTscPerUs)
+    if state = rtProcYielding && kRd64 (waitCellOf block) 0<bytes> = 3L && rtWatchGeneration p = -1L then
+        rtWatchChanged p
     state = rtProcExiting
 
 // The scheduler owns the EXITING slot. Restore the stack guard and unmap the
@@ -1115,6 +1295,9 @@ let rtDispatch (cpu: int) (pid: Pid) (wait: int64) : bool =
 // Publish retirement only after returning both extents, not on the next
 // spawn (which might never happen after a desktop subtree is closed).
 let internal rtFinishExit (pid: Pid) reclaim =
+    if baseRaw <> kptrNull then
+        logEvent 2 104
+        putS "[PROC] exit pid="; putd (int pid); nl ()
     ipcClearProc (int pid)
     let a = kptrOf (rtProcAreaGet ())
     let r = rtProcRec (int pid)
@@ -1129,6 +1312,7 @@ let internal rtFinishExit (pid: Pid) reclaim =
     rtReleaseAdmission a r rtProcDead
     if reclaim then rtFreeWindow (rtPagePool a) r
     rtUnlock a
+    rtWatchWake (rtWatchSet (int pid))
 
 let rtRetire (pid: Pid) = rtFinishExit pid false
 
@@ -1301,7 +1485,8 @@ let rtMemoryInit (pool: PagePool) : unit =
     let tableBytes = 256<bytes> + rtMaxPids * int rtProcRecBytes * 1<bytes>
     let area = pagePoolAllocK pool (bytesToPagesCeil (bytesI64 tableBytes)) 1<pages>
     let meta = pagePoolAllocK pool 1<pages> 1<pages>
-    let bytes = procBlocksOffset + rtMaxPids * procBlockBytes
+    // Retirement sets, two allocator sets, and the persistent display mailbox.
+    let bytes = procBlocksOffset + rtMaxPids * procBlockBytes + (rtMaxPids + 5) * rtWatchBytes
     let shared = pagePoolAllocK pool (bytesToPagesCeil (bytesI64 bytes)) 1<pages>
     if scratch = kptrNull || area = kptrNull || meta = kptrNull || shared = kptrNull then
         kernelPanic "[RT] out of boot memory"
@@ -1540,6 +1725,8 @@ let rtGcCollectMeasured (idle: bool) : unit =
     let start = Raw.rdtsc ()
     Raw.gcCollect () |> ignore
     let elapsed = max 0L (Raw.rdtsc () - start)
+    if lyrTimeTscPerUs > 0L && elapsed >= 16000L * lyrTimeTscPerUs then
+        logAnomaly (int (selfPid ())) 2 "[GC] slow collection us=" (elapsed / lyrTimeTscPerUs)
     let n = Raw.rd64 (b + 64L)
     Raw.wr64 (b + 128L + (n &&& 127L) * 8L) elapsed
     Raw.wr64 (b + 64L) (n + 1L)

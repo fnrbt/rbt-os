@@ -81,9 +81,11 @@ dev_os_check() {
     grep -aqF "$WF_UCODE" "$DEV_DIR/wifi.log" || { echo "wrong firmware family for $WF_MODEL"; return 1; }
     grep -aqF "$WF_VERIFY" "$DEV_DIR/model.log" || { echo "missing $WF_VERIFY"; return 1; }
     grep -aq '\[IWL\] ALIVE' "$s" || { echo "firmware never reported ALIVE"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
-    if [[ $WF_PLATFORM = 826? ]]; then
+    if [[ $WF_PLATFORM = 826? || $WF_PLATFORM = 7265d ]]; then
         grep -aiqF "[IWL] NVM MAC $WF_MAC" "$s" || { echo "wrong split INIT MAC"; return 1; }
-        for marker in "$WF_MODEL INIT DMA verified:" 'RT paging verified:' 'RT PHY DB verified'; do
+        local markers=("$WF_MODEL INIT DMA verified:" 'RT PHY DB verified')
+        if [[ $WF_PLATFORM = 826? ]]; then markers+=('RT paging verified:'); fi
+        for marker in "${markers[@]}"; do
             grep -aqF "$marker" "$DEV_DIR/model.log" || { echo "missing $marker"; return 1; }
         done
         grep -aqF '[IWL] ALIVE split RT v3' "$s" || { echo "no runtime ALIVE"; return 1; }

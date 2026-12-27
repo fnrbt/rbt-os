@@ -79,7 +79,10 @@ let private text machine va length =
 
 type private Tab =
     { Id: int; Machine: Machine; View: WebPaint.Display
-      Pump: unit -> bool; Active: bool -> unit; Close: unit -> unit
+      Pump: unit -> bool; MediaWake: unit -> Deadline; Readable: unit -> bool
+      Progress: unit -> Event
+      Active: bool -> unit; Close: unit -> unit
+      mutable MediaDue: Deadline
       Save: CapRpc.Value -> bool
       mutable Due: Deadline; mutable Waiting: bool; mutable Ready: bool
       Dispatch: int64 -> int64 -> int64 -> int64 -> int64 }
@@ -230,7 +233,14 @@ let private makeTab gate (ports: Ports) anchors nowSec chrome machine id url can
         for i = 0 to sockets.Length-1 do closeSocket i
         WebMedia.close media
         machine.Dispose ()
+    let readable () =
+        let mutable ready = false
+        for sock in sockets do
+            if sock > 0 && WebNet.takeReadable sock then ready <- true
+        ready
     { Id = id; Machine = machine; View = display; Save = save; Pump = fun () -> WebMedia.pump media
+      MediaWake = (fun () -> WebMedia.nextWake media); MediaDue = deadlineNever; Readable = readable
+      Progress = (fun () -> WebMedia.progressEvent media)
       Active = WebMedia.setActive media; Close = close; Due = deadlineNever; Waiting = false; Ready = false; Dispatch = dispatch }
 
 let private drive tab scalar mods =
@@ -255,7 +265,7 @@ let private drive tab scalar mods =
     let deadline = deadlineInMs 60000L<ms>
     while ok && not tab.Waiting && not (deadlinePassed deadline) do
         match m.Resume () with
-        | 2 -> yield_ ()
+        | 2 -> procCheckpoint () |> ignore // preempted with guest work still runnable
         | 1 ->
             let nr = kRd64 state 0<bytes>
             let a = kRd64 state 40<bytes>
@@ -322,6 +332,39 @@ let private remember store url =
                 bufFrozenRelease b
     | _ -> ()
 
+// Wait once on all live sources. Choose is left-biased: accept at most
+// one item from each other source too, so a hot pointer cannot starve a
+// completion or navigation (or vice versa). Retire closed endpoints.
+let windowWait surface endpoint navRing =
+    let empty : RawSurface.RawInput = { Scalar = 0; Mods = 0 }
+    let mutable input = empty
+    let mutable nav = NOT_READY
+    let mutable network = NOT_READY
+    let window = RawSurface.inputEvent surface (fun value -> input <- value; 1)
+    let mutable commands =
+        if navRing = 0 then Never
+        else Wrap(Recv navRing, fun value -> nav <- value; 1)
+    let mutable responses = Wrap(WebNet.completionEvent endpoint, fun value -> network <- value; 1)
+    let mutable sources = Choose(window, Choose(commands, responses))
+    let mutable first = true
+    fun deadline progress ->
+        input <- empty
+        nav <- NOT_READY
+        network <- NOT_READY
+        if first then
+            first <- false
+            input <- RawSurface.tryPoll surface
+        if input.Scalar = 0 then
+            let events = match progress with Never -> sources | _ -> Choose(sources, progress)
+            syncUntil events deadline |> ignore
+        if nav = NOT_READY then trySync commands |> ignore
+        if network = NOT_READY then trySync responses |> ignore
+        if nav = RING_CLOSED || network = ENDPOINT_CLOSED then
+            if nav = RING_CLOSED then commands <- Never
+            if network = ENDPOINT_CLOSED then responses <- Never
+            sources <- Choose(window, Choose(commands, responses))
+        struct (input, nav)
+
 let run gate (epoch: int64) (ports: Ports) surface store download start =
     let anchors = WebTls.loadAnchors ports.TrustAnchors
     let nowSec () = (int64 (nowUs ()) + epoch * 1000L) / 1000000L
@@ -359,6 +402,7 @@ let run gate (epoch: int64) (ports: Ports) surface store download start =
             if count = deferred.Length then interrupted <- true
         if interrupted || not running then 1 else 0)
     if ok then WebNet.interruptOn interrupt
+    let wait = windowWait surface ports.Connection 0
     let cancel () = not running || interrupted || change.IsSome
     let step tab scalar mods =
         interrupted <- false
@@ -366,6 +410,9 @@ let run gate (epoch: int64) (ports: Ports) surface store download start =
             remove tab.Id
             BrowserChrome.commit chrome tab.Id "" "Load failed"
             putS "[WEB] load failed\n"
+        else
+            tab.MediaDue <- tab.MediaWake ()
+    let mutable held : RawSurface.RawInput option = None
     while ok && running do
         let mutable dirty = false
         match change with
@@ -376,7 +423,9 @@ let run gate (epoch: int64) (ports: Ports) surface store download start =
             if load then remove action.TabId
             for slot in tabs do
                 match slot with
-                | Some tab -> tab.Active (tab.Id = action.TabId)
+                | Some tab ->
+                    tab.Active (tab.Id = action.TabId)
+                    tab.MediaDue <- tab.MediaWake ()
                 | _ -> ()
             dirty <- true
             if load && validAddress action.Url then
@@ -392,28 +441,58 @@ let run gate (epoch: int64) (ports: Ports) surface store download start =
                         step tab 0 0
                         if tab.Ready && not interrupted && running then remember store action.Url
         | None ->
+            let active = current ()
+            let mutable readable = false
+            let deadline =
+                match active with
+                | Some tab when held.IsNone ->
+                    readable <- tab.Readable ()
+                    if readable then deadlineInUs 0L<us>
+                    else deadlineEarliest tab.Due tab.MediaDue
+                | _ -> deadlineNever
+            let replay = held.IsSome
+            let progress = match active with Some tab -> tab.Progress () | None -> Never
             let input =
-                if count = 0 then RawSurface.poll surface
-                else
+                match held with
+                | Some next -> held <- None; next
+                | None when count > 0 ->
                     let next = deferred.[head]
                     head <- (head + 1) % deferred.Length
                     count <- count - 1
                     next
+                | None ->
+                    let struct (next, _) = wait deadline progress
+                    next
             let scalar = input.Scalar
+            let mutable wake = readable
             if scalar < 0 || scalar = 0x06000000 then running <- false
-            elif scalar = 0x0101001F && input.Mods &&& 0x11 <> 0 then
-                match current (), download with
+            elif not replay then
+                match active with
+                | Some tab ->
+                    if deadlinePassed tab.MediaDue || evtReady progress then
+                        tab.MediaDue <- deadlineNever
+                        wake <- tab.Pump () || wake
+                    if tab.Readable () || deadlinePassed tab.Due then wake <- true
+                    // A guest timeout is a distinct zero-input return. Keep
+                    // simultaneous input ahead of any deferred RPC input.
+                    if wake then
+                        if scalar <> 0 then held <- Some input
+                        step tab 0 0
+                        dirty <- true
+                | None -> ()
+            if running && not wake && scalar = 0x0101001F && input.Mods &&& 0x11 <> 0 then
+                match active, download with
                 | Some tab, Some target when tab.Save target -> putS "[WEB] download saved\n"
                 | _ -> putS "[WEB] download unavailable\n"
-            elif scalar <> 0 && BrowserChrome.input chrome scalar input.Mods then dirty <- BrowserChrome.dirty chrome
-            else
-                match current () with
-                | Some tab ->
-                    if scalar <> 0 || tab.Pump () || deadlinePassed tab.Due then
+            elif running && not wake && scalar <> 0 then
+                if BrowserChrome.input chrome scalar input.Mods then dirty <- BrowserChrome.dirty chrome
+                else
+                    match active with
+                    | Some tab ->
                         let event = if scalar >>> 24 = 2 then scalar - (BrowserChrome.height chrome <<< 12) else scalar
                         step tab event input.Mods
                         dirty <- true
-                | _ -> ()
+                    | _ -> ()
         change <- BrowserChrome.take chrome
         if running && ok && (dirty || BrowserChrome.dirty chrome) then ok <- present surface chrome (current ())
     for slot in tabs do Option.iter (fun tab -> tab.Close ()) slot

@@ -79,6 +79,10 @@ let private logCycle (cycle: int) =
     putS "[PWR] rtc cycle="
     putd cycle
 
+// Early boot has no scheduler yet. STI/HLT/CLI makes the final check
+// atomic with sleeping, and returns with the caller's IRQ lock held.
+let private bootHalt () = stubInstall "power-idle" [| 0xFBuy; 0xF4uy; 0xFAuy; 0xC3uy |] []
+
 let private wakeCycle (halt: CodePtr) (wait: IrqWait) (pin: int<regoff>) (redir: int)
                       (cmos: IoPort) (pm: IoPort) (enOff: int<regoff>) (cycle: int) (delay: int64<ms>) =
     let saved = saveAlarm cmos pm enOff
@@ -115,6 +119,7 @@ let private wakeCycle (halt: CodePtr) (wait: IrqWait) (pin: int<regoff>) (redir:
         let cleared = restoreAlarm cmos pm enOff saved
 
         let woke = irqs = 1 && not watchdogFired && pmAlarm && cmosAlarm
+        if woke then AcpiSvc.recordRtcWake false
         logCycle cycle; putS (if woke then " wake" else " failed wake")
         putS " sci="; putd irqs
         putS " pm1_rtc="; putd (if pmAlarm then 1 else 0)
@@ -136,7 +141,7 @@ let private runWake (cmos: IoPort) (pm: IoPort) (enOff: int<regoff>) (sci: int) 
             putS "[PWR] rtc unsupported: ACPI mode unavailable\n"
         else
             let wait = irqWaitAlloc ()
-            let halt = stubInstall "rtc-idle" [| 0xFBuy; 0xF4uy; 0xFAuy; 0xC3uy |] []
+            let halt = bootHalt ()
             let pin = 0x10<regoff> + idx * 2<regoff>
             // ACPI SCI uses active-low, level unless the MADT says otherwise.
             let polarity = if iso &&& 3 = 1 then 0 else 1 <<< 13
@@ -153,6 +158,7 @@ let private runWake (cmos: IoPort) (pm: IoPort) (enOff: int<regoff>) (sci: int) 
             ioapicWriteReg (pin + 1<regoff>) dest
             ioapicWriteReg pin before
             irqRestore enableIrqs
+            irqWaitFree wait true |> ignore
             stubFree halt
 
 let private fixedRtcPm1 (fadt: PAddr) (pm1a: int) (bootArch: int) =
@@ -302,6 +308,7 @@ let prepareS3Session (session: S3Session) = runSleepMethod session.Transition 3L
 
 let suspendS3Session (session: S3Session) (aps: ApSleepGroup option) =
     runSleepMethod session.Prepare 3L
+    AcpiSvc.enteringSleep ()
     // ACPICA hwxfsleep.c/hwsleep.c: _SST is advisory; failures must
     // not abort a transition after driver owners have quiesced.
     AcpiSvc.evalPathInt "\\_SI_._SST" 3 |> ignore
@@ -360,8 +367,27 @@ let suspendS3Session (session: S3Session) (aps: ApSleepGroup option) =
     ioWr16 pm 0<regoff> s3WakeStatus
     AcpiSvc.evalPathInt "\\_SI_._SST" 1 |> ignore
     runSleepMethod session.Transition 0L
+    AcpiSvc.recordRtcWake true
 
-let private s3UartNonce (serial: IoPort) =
+// Both S3 qualification modes own COM1 exclusively. The boot probe runs
+// before dispatch, the live probe on the coordinator process. Reinstall the
+// ISA route after each resume because firmware can reset the IOAPIC.
+let private s3UartNonce (serial: IoPort) (irq: IrqWait) (halt: CodePtr) =
+    let idx = acpiIsoGsi.[4] - acpiIoapicGsiBase
+    if ioapicBaseM () = mmioOf 0L || idx < 0 || idx > ioapicMaxRedir then
+        kernelPanic "S3 requires a COM1 IRQ route"
+    let pin = 0x10<regoff> + idx * 2<regoff>
+    let before = ioapicReadReg pin
+    let dest = ioapicReadReg (pin + 1<regoff>)
+    let early = halt <> codeOf 0L
+    let enabled = early && irqSaveDisable ()
+    let lvt = if early then regRd32 lapicMmio 0x320<regoff> else 0
+    if ioapicRouteIsa 4 (int (irqWaitVector irq)) (rtLapicId ()) <> 1 then
+        kernelPanic "S3 COM1 IRQ routing failed"
+    let modem = ioRd8 serial uartMcr
+    ioWr8 serial uartMcr (modem ||| 8)
+    ioWr8 serial uartIer 1
+    let receive = WaitIrq irq
     let limit = deadlineInMs 5000L<ms>
     let mutable value = 0
     let mutable digits = 0
@@ -374,7 +400,20 @@ let private s3UartNonce (serial: IoPort) =
             else
                 value <- value * 10 + c - 48
                 digits <- digits + 1
-        else cpuRelax ()
+        elif early then
+            while not (irqConsume irq) && not (deadlinePassed limit) do
+                procTimerArm (int64 (remainingUs limit) * int64 tscPerUs * 1L<tsc>)
+                callCode0 halt |> ignore
+        else syncUntil receive limit |> ignore
+    ioWr8 serial uartIer 0
+    ioWr8 serial uartMcr modem
+    ioapicWriteReg pin masked
+    ioapicWriteReg (pin + 1<regoff>) dest
+    ioapicWriteReg pin before
+    if early then
+        procTimerStop ()
+        regWr32 lapicMmio 0x320<regoff> lvt
+        irqRestore enabled
     if not doneLine || digits <> 8 || value < 10000000 then kernelPanic "S3 UART challenge missing"
     value
 
@@ -396,13 +435,14 @@ let private s3Expect (port: RecvEndpoint) (value: int) =
 
 let private s3KeyboardOwner (wiring: Ps2Wiring, control: RecvEndpoint, reply: SendEndpoint, events: SendEndpoint) =
     let keyboard = ps2Init wiring
-    if not (ps2Ready keyboard && ps2InterruptReady keyboard) then
+    if not (ps2Ready keyboard) then
         kernelPanic "S3 requires an IRQ-driven PS/2 keyboard"
     let mutable active = endpointTrySend reply 1 = 1
     if not active then ps2PowerQuiesce keyboard
+    let wake = Choose (endpointRecvEvent control, Wrap (ps2Interrupts keyboard, fun _ -> 0))
     while active do
         ps2Service keyboard events
-        let cmd = syncUntil (endpointRecvEvent control) (deadlineInMs 1L<ms>)
+        let cmd = syncUntil wake deadlineNever
         if cmd = 1 then
             ps2PowerQuiesce keyboard
             if endpointTrySend reply 1 <> 1 then active <- false
@@ -417,7 +457,7 @@ let private s3KeyboardOwner (wiring: Ps2Wiring, control: RecvEndpoint, reply: Se
         elif cmd = ENDPOINT_CLOSED then
             ps2PowerQuiesce keyboard
             active <- false
-        elif cmd <> NOT_READY then kernelPanic "S3 keyboard expected quiesce"
+        elif cmd <> 0 then kernelPanic "S3 keyboard expected quiesce"
 
 let private s3ReadKey (events: RecvEndpoint) (until: Deadline) =
     let event = endpointRecvEvent events
@@ -661,9 +701,11 @@ let private runS3 (boot: S3Boot) (workload: (int[] * AhciPowerPort * Ps2Wiring) 
             let group = apSleepStart boot.Trampoline apIds
             let cpus = apSleepCpus group
             Some group, Some (s3LiveStart cpus.[0] disk keyboard, s3ApStart cpus)
+    let uart = irqWaitAlloc ()
+    let halt = if Option.isNone workload then bootHalt () else codeOf 0L
     for cycle in 1 .. 2 do
         s3Cycle cycle; putS " ready\n"
-        let identity = s3UartNonce boot.Firmware.Serial
+        let identity = s3UartNonce boot.Firmware.Serial uart halt
         match live with
         | Some (drivers, workers) ->
             s3LiveIo drivers cycle true identity
@@ -682,8 +724,10 @@ let private runS3 (boot: S3Boot) (workload: (int[] * AhciPowerPort * Ps2Wiring) 
             s3ApWork workers cycle false identity
         | None -> ()
         s3Cycle cycle; putS " resume identity="; putd identity; nl ()
-        let challenge = s3UartNonce boot.Firmware.Serial
+        let challenge = s3UartNonce boot.Firmware.Serial uart halt
         s3Cycle cycle; putS " uart="; putd challenge; nl ()
+    if halt <> codeOf 0L then stubFree halt
+    irqWaitFree uart true |> ignore
     closeS3Session session
     match live with
     | Some (drivers, _) ->

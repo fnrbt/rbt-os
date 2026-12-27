@@ -27,7 +27,10 @@ let pagePdSpanL = 0x40000000L
 let pagePdptSpanL = pagePdSpanL * 512L
 // Persistent boot log window (see the end of this file); the bitmap avoids it.
 let logPersistPhys = 0x0F000000L     // 240 MiB
-let logPersistPages = 9
+let logPersistSlotSize = 2 * 1024 * 1024
+let logPersistRecords = 32768
+let private logSlotBytes = logPersistSlotSize + logPersistRecords * 32
+let logPersistPages = 1 + 2 * (logSlotBytes / 4096) + 16
 
 // A PagePool is a kernel allocation authority, not a process message. Its
 // metadata is outside any GC heap. All mutable fields are under its own lock.
@@ -197,6 +200,12 @@ let private pageMetadataPick (mapCount: int) (rsp: int64) (need: int64) : int64 
             a <- pageSkipWindow a need sLo sHi
             a <- pageSkipWindow a need lLo lHi
             a <- pageSkipWindow a need sLo sHi
+            if logEarly <> kptrNull then
+                let early = int64 (paddrOfKva logEarly)
+                a <- pageSkipWindow a need early (early + 65536L)
+                a <- pageSkipWindow a need sLo sHi
+                a <- pageSkipWindow a need lLo lHi
+                a <- pageSkipWindow a need sLo sHi
             if a + need <= endPhys && a + need <= limit then found <- a
         di <- di + 1
     found
@@ -204,6 +213,12 @@ let private pageMetadataPick (mapCount: int) (rsp: int64) (need: int64) : int64 
 // RtBoot returns zero descriptors for a missing map. A zero stride is also unusable.
 let pageMapCount () =
     if bootMemDescBytes () = 0<bytes> then 0 else bootMemDescCount ()
+
+// There is no allocator (or runtime scratch arena) at UART bring-up. Use
+// exactly the allocator's UEFI/stack exclusions for the early journal too.
+let logEarlyInit () =
+    logStartTicks <- int64 (cycles ())
+    logEarly <- kvaOfPaddr (paddrOf (pageMetadataPick (pageMapCount ()) (int64 (cpuReadRsp ())) 65536L))
 
 // Initialize the allocator from the boot runtime's UEFI memory map.
 // Only EfiConventionalMemory descriptors are added. The UEFI stub allocates
@@ -238,6 +253,9 @@ let private pageInitLow () =
     poolSetCeiling state maxPages
     pageReserveLocked state (pageIdxClamp (rsp - pageStackReserveBytes)) (pageIdxClamp (pageAlignUp (rsp + pageStackReserveBytes))) |> ignore
     pageReserveLocked state (pageIdxClamp physical) (pageIdxClamp (physical + need)) |> ignore
+    if logEarly <> kptrNull then
+        let early = int64 (paddrOfKva logEarly)
+        pageReserveLocked state (pageIdxClamp early) (pageIdxClamp (early + 65536L)) |> ignore
     pageReserveLocked state (pageIdxClamp logPersistPhys) (pageIdxClamp (logPersistPhys + int64 logPersistPages * pageSizeL)) |> ignore
     kernelPool <- PagePool state
 
@@ -442,9 +460,13 @@ let private pageGuardShootdown (state: KPtr) =
     while id < 256 do
         if id <> self && kRd8 state ((256 + id) * 1<bytes>) <> 0 then
             let target = kRd64 state 8<bytes> + 1L
+            // An IRQ can send a scheduler wake on this same local ICR.
+            // Serialize the register pair, never the remote acknowledgement.
+            let enabled = irqSaveDisable ()
             pageGuardIcrWait ()
             regWr32 lapicMmio 0x310<regoff> (id <<< 24)
             regWr32 lapicMmio 0x300<regoff> (kRd32 state 16<bytes>)
+            irqRestore enabled
             let mutable spins = 0
             while kRd64 state 8<bytes> < target && spins < 50000000 do
                 cpuRelax ()
@@ -1032,21 +1054,19 @@ let pageHeapRelease (PagePool state) (window: KPtr) : bool =
 // ============================================================================
 // Persistent boot log (survives warm resets)
 // ============================================================================
-// A fixed physical region (firmware doesn't clear RAM on a warm reset) holds
-// two 16 KiB log slots used alternately, so the previous boot's log stays
-// intact for the whole of this boot. Used only if every page of it is
-// EfiConventionalMemory in this boot's UEFI map; it is then withdrawn from
-// the page allocator.
-//   +0 magic  +8 boot count  +16 current slot  +24 pos[0]  +32 pos[1]
-//   +4096 slot 0, +4096+16384 slot 1
-// (logPersistPhys and logPersistPages are defined with the bitmap, above.)
+// Two byte rings with separate 32-byte record indexes. Firmware can erase
+// this RAM on any reset; it is not an on-disk journal. Reject a torn cursor
+// or a mismatched layout rather than following stale offsets. No persistent
+// data contains machine pointers.
 let logPersistBase = kvaOfPaddr (paddrOf logPersistPhys)
-let logPersistSlotSize = 16384
-let logPersistMagic = 0x4C4F4752494E4731L   // "LOGRING1"
+let private logPersistMagic = 0x5242544C4F470003L
 let mutable logPersistOn = 0
-let mutable logPrevSlot = -1         // slot holding the previous boot's log
-let mutable logPrevPos = 0
+let mutable logPrevSlot = -1
+let mutable logPrevPos = 0L
+let mutable logPrevCount = 0L
+let mutable logPrevRate = 0L
 let mutable logBootCount = 0
+let mutable logCrashBase = kptrNull
 
 /// UEFI memory type of the descriptor holding the whole page at `a` (-1: none).
 let pageUefiTypeAt (a: PAddr) =
@@ -1062,62 +1082,93 @@ let pageUefiTypeAt (a: PAddr) =
     typ
 
 let logPersistUsable () =
-    let mutable ok = 1
-    let mutable i = 0
-    while i < logPersistPages do
-        if pageUefiTypeAt (paddrOf (logPersistPhys + int64 (i * 4096))) <> 7 then ok <- 0
-        i <- i + 1
+    // The firmware stack can itself be described as conventional memory.
+    let rsp = int64 (cpuReadRsp ())
+    let finish = logPersistPhys + int64 logPersistPages * pageSizeL
+    let mutable ok = finish <= rsp - pageStackReserveBytes || logPersistPhys >= rsp + pageStackReserveBytes
+    let mutable p = logPersistPhys
+    let n = pageMapCount ()
+    while p < finish && ok do
+        let mutable i = 0
+        let mutable next = p
+        while i < n && next = p do
+            let first = int64 (bootMemDescPhys i)
+            let last = first + bootMemDescPages i * pageSizeL
+            if first <= p && p < last && bootMemDescType i = 7 then next <- last
+            i <- i + 1
+        ok <- next > p
+        p <- next
     ok
 
-let logSlotAddr (slot: int) : KPtr = kAdd logPersistBase ((4096 + slot * logPersistSlotSize) * 1<bytes>)
+let logSlotAddr slot = kAdd logPersistBase ((4096 + slot * logSlotBytes) * 1<bytes>)
+let private logCursor slot = kAdd logPersistBase ((64 + slot * 64) * 1<bytes>)
+let private headerCheck boot slot = logPersistMagic ^^^ (int64 boot <<< 1) ^^^ int64 slot
 
-// Move the live ring (bytes so far) into the new slot and keep writing there
-let logPersistAdopt (slot: int) =
-    let dst = logSlotAddr slot
-    // The live ring: base.fs's static ring (set on the first logged byte; if
-    // nothing was logged yet, n = 0 and it is not read).
-    let oldBase = logRingBase
-    let n = if logRingPos < logRingSize then logRingPos else logRingSize
-    let mutable k = logRingPos - n
-    while k < logRingPos do
-        kWr8 dst ((k &&& (logPersistSlotSize - 1)) * 1<bytes>) (kRd8 oldBase ((k &&& (logRingSize - 1)) * 1<bytes>))
-        k <- k + 1
-    kWr64 logPersistBase ((24 + slot * 8) * 1<bytes>) (int64 logRingPos)
-    logRingBase <- dst
-    logRingSize <- logPersistSlotSize
-    logRingPosSlot <- kAdd logPersistBase ((24 + slot * 8) * 1<bytes>)
+let private logRecover (h: KPtr) =
+    let boot = kRd32 h 8<bytes>
+    let slot = kRd32 h 12<bytes>
+    if kRd64 h 0<bytes> = logPersistMagic && boot > 0 && boot < 2147483647 &&
+       (slot = 0 || slot = 1) && kRd64 h 16<bytes> = headerCheck boot slot then
+        logBootCount <- boot + 1
+        let c = logCursor slot
+        let pos = kRd64 c 0<bytes>
+        let count = kRd64 c 8<bytes>
+        let rate = kRd64 c 24<bytes>
+        if count > 0L && pos >= count && pos < 0x4000000000000000L &&
+           kRd64 c 16<bytes> = logCursorCheck pos count && rate > 0L && rate < 1000000L then
+            logPrevSlot <- slot
+            logPrevPos <- pos
+            logPrevCount <- count
+            logPrevRate <- rate
+        1 - slot
+    else
+        kWr64 logCrashBase 0<bytes> 0L
+        0
 
 let logPersistInit () =
-    if logPersistUsable () = 1 then
+    logBootCount <- 1
+    if logPersistUsable () then
         let h = logPersistBase
-        let valid = if kRd64 h 0<bytes> = logPersistMagic then 1 else 0
-        let cur = int (kRd64 h 16<bytes> &&& 1L)
-        if valid = 1 then
-            logPrevSlot <- cur
-            logPrevPos <- int (kRd64 h ((24 + cur * 8) * 1<bytes>))
-            logBootCount <- int (kRd64 h 8<bytes>) + 1
-        else
-            logBootCount <- 1
-        let slot = if valid = 1 then 1 - cur else 0
-        kWr64 h 8<bytes> (int64 logBootCount)
-        kWr64 h 16<bytes> (int64 slot)
-        logPersistAdopt slot
+        logCrashBase <- logSlotAddr 2
+        let slot = logRecover h
+        kWr64 h 0<bytes> 0L
+        logRingBase <- logSlotAddr slot
+        logRingPosSlot <- logCursor slot
+        kZero logRingPosSlot 32<bytes>
+        kWr32 h 8<bytes> logBootCount
+        kWr32 h 12<bytes> slot
+        kWr64 h 16<bytes> (headerCheck logBootCount slot)
         kWr64 h 0<bytes> logPersistMagic
         logPersistOn <- 1
+    else
+        // No usable reserved window: keep the same live capacity when
+        // possible. A fragmented system can still use a small live journal.
+        logRingBase <- pageAllocContiguousK (logSlotBytes / 4096)
+    if logRingBase <> kptrNull then
+        logRingSize <- logPersistSlotSize
+        logRecordCount <- logPersistRecords
+    else
+        logRingBase <- kScratch 98304<bytes>
+        logRecordCount <- 1024
+    if logRingBase <> kptrNull then
+        logRecordBase <- kAdd logRingBase (logRingSize * 1<bytes>)
+        logAdoptEarly ()
+    if logCrashBase = kptrNull then
+        logCrashBase <- pageAllocContiguousK 16
+        if logCrashBase <> kptrNull then kWr64 logCrashBase 0<bytes> 0L
 
-// Start offset (absolute position) of the last `lines` lines ending at pos
-let logTailStartK (rb: KPtr) (size: int) (pos: int) (lines: int) =
-    let lowest = if pos > size then pos - size else 0
-    let mutable k = pos - 1
+// Start offset (absolute position) of the last `lines` lines ending at pos.
+let logTailStartK (rb: KPtr) (size: int) (pos: int64) (lines: int) =
+    let lowest = max 0L (pos - int64 size)
+    let mutable k = pos - 1L
     let mutable seen = 0
     while k > lowest && seen <= lines do
-        if kRd8 rb ((k &&& (size - 1)) * 1<bytes>) = 10 then seen <- seen + 1
-        k <- k - 1
-    if seen > lines then k + 2 else lowest
+        if kRd8 rb ((int k &&& (size - 1)) * 1<bytes>) = 10 then seen <- seen + 1
+        k <- k - 1L
+    if seen > lines then k + 2L else lowest
 
-// Print the previous boot's last lines (e.g. the panic that caused a reset)
 let logPrintPrevious (lines: int) =
-    if logPrevSlot >= 0 && logPrevPos > 0 then
+    if logPrevSlot >= 0 && logPrevPos > 0L then
         let rb = logSlotAddr logPrevSlot
         let start = logTailStartK rb logPersistSlotSize logPrevPos lines
         putS "[LOG] ---- previous boot (#"
@@ -1125,9 +1176,9 @@ let logPrintPrevious (lines: int) =
         putS "), last lines ----\n"
         let mutable k = start
         while k < logPrevPos do
-            let c = kRd8 rb ((k &&& (logPersistSlotSize - 1)) * 1<bytes>)
+            let c = kRd8 rb ((int k &&& (logPersistSlotSize - 1)) * 1<bytes>)
             if c <> 13 then putc c
-            k <- k + 1
+            k <- k + 1L
         putS "[LOG] ---- end of previous boot ----\n"
 
 
@@ -1145,7 +1196,7 @@ let pageInitPatWc () =
             pageTlbFlushAll ()
             Raw.wbinvd ()
             Raw.writeCr0 cr0
-        pageWcPatReady <- true
+        pageWcPatReady <- (Raw.rdmsr 0x277 >>> 32) &&& 0xFFL = 1L
 
 // Split existing large pages while preserving their physical addresses and flags.
 let private pageSplit1G (entry: KPtr) (pd: KPtr) =
@@ -1347,8 +1398,47 @@ let private pageWcMapLarge (phys: int64) =
                     kWr64 e2 0<bytes> ((old &&& ~~~0x1018L) ||| 0x1000L)
                     1
 
+// Walk the *installed* supervisor identity mapping, including firmware huge
+// pages. PAT lives at bit 12 on a huge leaf and bit 7 on a 4 KiB leaf.
+// -1 = absent, not writable or aliased; -2 = mixed page cache types.
+let private pageIdentityPatLocked (start: int64) (finish: int64) =
+    let pat = if cpuLeaf1Edx () &&& (1 <<< 16) <> 0 then Raw.rdmsr 0x277 else 0x00070406L
+    let root = pageMappingRoot ()
+    let mutable a = start
+    let mutable cache = -1
+    let mutable ok = true
+    while ok && a < finish do
+        let mutable table = root
+        let mutable shift = 39
+        let mutable leaf = false
+        while ok && not leaf do
+            let entry = kRd64 table (int ((a >>> shift) &&& 511L) * 8<bytes>)
+            if entry &&& 3L <> 3L then ok <- false
+            elif shift = 12 || (shift < 39 && entry &&& 128L <> 0L) then
+                let span = 1L <<< shift
+                let mask = 0x000FFFFFFFFFF000L &&& ~~~(span - 1L)
+                ok <- (entry &&& mask) = (a &&& mask)
+                let bit = if shift = 12 then 128L else 4096L
+                let idx = int ((entry >>> 3) &&& 3L) + (if entry &&& bit <> 0L then 4 else 0)
+                let kind = int ((pat >>> (idx * 8)) &&& 255L)
+                if cache = -1 then cache <- kind
+                elif kind <> cache then cache <- -2
+                a <- (a &&& ~~~(span - 1L)) + span
+                leaf <- true
+            else
+                table <- kptrOf (entry &&& 0x000FFFFFFFFFF000L)
+                shift <- shift - 9
+    if ok then cache else -1
+
+let pageIdentityPat (addr: KPtr) (size: int64<bytes>) =
+    let state = pageMappingLock ()
+    let result = pageIdentityPatLocked (int64 addr) (int64 addr + int64 size)
+    if state <> kptrNull then pageGuardUnlock state
+    result
+
 let pageMapWcEarly (baseAddr: PAddr) (size: int64<bytes>) : KPtr =
-    if not pageWcPatReady || int64 size <= 0L then kptrNull
+    if not pageWcPatReady || int64 baseAddr <= 0L || int64 size <= 0L ||
+       int64 size > 0x800000000000L - int64 baseAddr then kptrNull
     else
         let start = int64 baseAddr &&& ~~~0xFFFL
         let finish = (int64 baseAddr + int64 size + 4095L) &&& ~~~0xFFFL
@@ -1369,7 +1459,9 @@ let pageMapWcEarly (baseAddr: PAddr) (size: int64<bytes>) : KPtr =
             else
                 ok <- pageWcMapPage a
                 a <- a + 4096L
-        if ok then pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+        // A failed suffix may still have split or changed earlier leaves.
+        if a > start then pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+        if ok then ok <- pageIdentityPatLocked start finish = 1
         pageWpRestore wp
         pageMappingUnlock state
         if ok then kvaOfPaddr baseAddr else kptrNull

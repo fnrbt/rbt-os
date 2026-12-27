@@ -58,6 +58,11 @@ let ioapicInit () =
             let ver = regRd32 m 0x10<regoff>
             if not (ioapicAbsent ver) then
                 ioapicMaxRedir <- (ver >>> 16) &&& 0xFF
+                let mutable pin = 0
+                while pin <= ioapicMaxRedir do
+                    regWr32 m 0<regoff> (0x10 + pin * 2)
+                    regWr32 m 0x10<regoff> 0x10000
+                    pin <- pin + 1
                 ioapicBase <- int (int64 m)
                 ioapicMmio <- m
         spinUnlockK l

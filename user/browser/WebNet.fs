@@ -6,7 +6,8 @@ module WebNet
 type private Stream =
     { Sock: int; Inbox: int[]
       mutable Head: int; mutable Count: int; mutable Offset: int
-      mutable Outstanding: int; mutable Eof: bool; mutable Error: int }
+      mutable Outstanding: int; mutable Eof: bool; mutable Error: int
+      mutable AwaitingRead: bool }
 
 // Keep the sequence number on the worker heap alongside its endpoint.
 // A module-level machine integer would be shared between simultaneous apps.
@@ -35,11 +36,7 @@ let private lookup sock =
 let private post h =
     if h <= 0 then false
     else
-        if netRequestRoom client.App = 0 then
-            let deadline = deadlineInMs 1000L<ms>
-            while netRequestRoom client.App = 0 && not (deadlinePassed deadline) do
-                syncUntil Never (deadlineInMs 1L<ms>) |> ignore
-        if netSend client.App h = 1 then true
+        if netSendUntil client.App h (deadlineInMs 1000L<ms>) = 1 then true
         else
             bufRelease h
             false
@@ -75,10 +72,37 @@ let private event h =
     if not held then bufRelease h
 
 let private drain () =
-    let mutable h = netTryRecv client.App
-    while h > 0 do
-        event h
-        h <- netTryRecv client.App
+    let mutable budget = 128
+    while budget > 0 do
+        let h = netTryRecv client.App
+        if h <= 0 then budget <- 0
+        else
+            event h
+            budget <- budget - 1
+
+// Outside synchronous calls there is no outstanding control RPC. Keep
+// packets on their stream even if the owning tab is in the background.
+let completionEvent endpoint =
+    Wrap(netRecvEvent endpoint, fun h ->
+        if netTake endpoint h = 1 then
+            event h
+            1
+        elif h = ENDPOINT_CLOSED then
+            for slot in client.Streams do
+                match slot with
+                | Some s -> s.Error <- -1
+                | None -> ()
+            ENDPOINT_CLOSED
+        else 0)
+
+// Edge-triggered: an unread packet alone must not spin a document that
+// isn't interested in further reads. Re-arm on each nonblocking read.
+let takeReadable sock =
+    match lookup sock with
+    | Some s when s.AwaitingRead && (s.Count > 0 || s.Eof || s.Error <> 0) ->
+        s.AwaitingRead <- false
+        true
+    | _ -> false
 
 // A surface event can stop a blocked DNS, connect, send or receive. Do not
 // restart its deadline when ordinary input is queued for the next VM turn.
@@ -169,29 +193,26 @@ let connect (ip: int) (port: int) =
     if slot < 0 then -2
     elif ip = 0 || port <= 0 || port > 65535 then -5
     else
-        // A numeric URL can arrive before the NIC has a DHCP address.
+        // netsvc holds the request while DHCP is pending.
         let deadline = deadlineInMs 6000L<ms>
-        let mutable result = -3
-        while result = -3 && not (deadlinePassed deadline) do
-            client.Request <- client.Request + 1L
-            let h = netMsgAllocWithReq nmWebConnect client.Request
-            if h > 0 then
-                let mutable m = netMsgOf h
-                m.ip <- int64 ip
-                m.port <- int64 port
-            if not (post h) then result <- -2
+        client.Request <- client.Request + 1L
+        let h = netMsgAllocWithReq nmWebConnect client.Request
+        if h > 0 then
+            let mutable m = netMsgOf h
+            m.ip <- int64 ip
+            m.port <- int64 port
+        let mutable result = -2
+        if post h then
+            let answer = reply nmWebConnect deadline
+            if answer <= 0 then result <- -1
             else
-                let answer = reply nmWebConnect deadline
-                if answer <= 0 then result <- -1
-                else
-                    let m = netMsgOf answer
-                    result <- if m.status = 0L then int m.sock else int m.status
-                    bufRelease answer
-                    if result = -3 then syncUntil Never (deadlineInMs 50L<ms>) |> ignore
+                let m = netMsgOf answer
+                result <- if m.status = 0L then int m.sock else int m.status
+                bufRelease answer
         if result > 0 then
             client.Streams.[slot] <-
                 Some { Sock = result; Inbox = Array.zeroCreate netWebWindow; Head = 0; Count = 0
-                       Offset = 0; Outstanding = 0; Eof = false; Error = 0 }
+                       Offset = 0; Outstanding = 0; Eof = false; Error = 0; AwaitingRead = false }
         result
 
 let private valid (buf: byte[]) off len = off >= 0 && len >= 0 && off <= buf.Length - len
@@ -226,14 +247,13 @@ let send sock (buf: byte[]) off len =
                     n
     | _ -> -5
 
-let private read wait sock (buf: byte[]) off len =
+let private read wait deadline sock (buf: byte[]) off len =
     match lookup sock with
     | Some s when valid buf off len ->
         if len = 0 then 0
         else
             if not wait then drain ()
             elif s.Count = 0 && not s.Eof && s.Error = 0 then
-                let deadline = deadlineInMs 15000L<ms>
                 while s.Count = 0 && not s.Eof && s.Error = 0 && not (deadlinePassed deadline) do
                     let h = waitOne deadline
                     if h > 0 then event h else s.Error <- -1
@@ -255,6 +275,7 @@ let private read wait sock (buf: byte[]) off len =
                     s.Count <- s.Count - 1
                     consumed <- consumed + 1
             if consumed > 0 && not s.Eof && s.Error = 0 && not (control nmWebRead sock consumed) then s.Error <- -2
+            s.AwaitingRead <- not wait && (copied > 0 || (s.Error = 0 && not s.Eof))
             if copied > 0 then copied
             elif s.Error < 0 then s.Error
             elif s.Eof then 0
@@ -262,8 +283,9 @@ let private read wait sock (buf: byte[]) off len =
             else -11
     | _ -> -5
 
-let recv sock buf off len = read true sock buf off len
-let tryRecv sock buf off len = read false sock buf off len
+let recvUntil sock buf off len deadline = read true deadline sock buf off len
+let recv sock buf off len = recvUntil sock buf off len (deadlineInMs 15000L<ms>)
+let tryRecv sock buf off len = read false deadlineNever sock buf off len
 
 let close sock =
     let i = index sock

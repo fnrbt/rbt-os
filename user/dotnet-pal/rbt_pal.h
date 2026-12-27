@@ -47,6 +47,7 @@ extern "C" {
 #define RBT_SYS_SHM_CLOSE             0x1038L
 #define RBT_SYS_CHAN_SEND_CAP         0x1039L
 #define RBT_SYS_CHAN_RECV_CAP         0x103AL
+#define RBT_SYS_FUTEX_WAIT_IO         0x103BL
 
 /* Default initial capability handles passed to the guest user process. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
@@ -59,6 +60,7 @@ extern "C" {
 #define RBT_PAL_BLK_CAP_DEFAULT       8ULL
 #define RBT_PAL_NET_CAP_DEFAULT       9ULL
 #define RBT_PAL_CHAN_CAP_DEFAULT      10ULL
+#define RBT_PAL_GPU_CAP_DEFAULT       11ULL
 #define RBT_PAL_VFS_GEN_DEFAULT       1ULL
 
 /* Shm/1 rights bitmask values matching os/shm.fs. */
@@ -251,6 +253,12 @@ int64_t rbt_pal_spawn_thread(rbt_pal_thread_entry_t entry, void *stack_top, uint
 _Noreturn void rbt_pal_exit_thread(int64_t code);
 int rbt_pal_futex_wait(uint32_t *word, uint32_t expected, uint64_t timeout_ns);
 int64_t rbt_pal_futex_wake(uint32_t *word, uint32_t max_wake);
+/* Snapshot before scanning socket readiness. Park only while both the local
+ * futex and the delegated Net/1 session remain unchanged. */
+int64_t rbt_pal_net_generation(void);
+int rbt_pal_futex_wait_io(uint32_t *word, uint32_t expected, uint64_t timeout_ns, int64_t generation);
+void rbt_pal_mutex_lock(uint32_t *word);
+void rbt_pal_mutex_unlock(uint32_t *word);
 
 /* Ring-3 #PF fault upcall registration (for GC write barriers / guard pages). */
 int rbt_pal_register_fault_upcall(rbt_pal_fault_upcall_t handler);
@@ -442,6 +450,69 @@ int64_t rbt_pal_shm_create(size_t page_count, uint32_t rights_mask);
 int rbt_pal_shm_map(int64_t shm_handle, uint64_t hint_va, size_t offset_pages, size_t page_count, uint32_t prot, uint64_t *out_va);
 int rbt_pal_shm_unmap(void *addr);
 int rbt_pal_shm_close(int64_t shm_handle);
+
+/* Capability-scoped Gpu/1 VirGL3D submission ABI (no shader compiler in OS driver). */
+typedef struct rbt_pal_gpu_res {
+    int32_t client_res_id;
+    int32_t target;        /* 0 = BUFFER, 2 = TEX2D */
+    int32_t format;        /* 1 = BGRA8, 2 = RGBA8, 3 = R8, 4 = DEPTH32F */
+    int32_t bind;          /* PIPE_BIND_* allowlisted bits */
+    int32_t width;
+    int32_t height;
+    int32_t byte_size;
+    int32_t upload_offset; /* offset relative to upload_offset arg passed to submit3d */
+    int32_t upload_bytes;
+} rbt_pal_gpu_res_t;
+
+typedef struct rbt_pal_gpu_caps {
+    uint32_t ready;
+    uint32_t max_resources;
+    uint32_t max_submit_bytes;
+    uint32_t width;
+    uint32_t height;
+} rbt_pal_gpu_caps_t;
+
+/* Interactive window input event kinds returned by Gpu/1 method 5 (poll_event). */
+#define RBT_GPU_EV_NONE            0U
+#define RBT_GPU_EV_KEY             1U
+#define RBT_GPU_EV_POINTER_MOVE    2U
+#define RBT_GPU_EV_POINTER_BTN     3U
+#define RBT_GPU_EV_CLOSE_REQUESTED 4U
+#define RBT_GPU_EV_FOCUS           5U
+#define RBT_GPU_EV_WHEEL           6U
+
+typedef struct rbt_pal_gpu_event {
+    uint32_t kind;   /* RBT_GPU_EV_* */
+    uint32_t mods;   /* modifier bitmask when kind == RBT_GPU_EV_KEY */
+    int32_t  code;   /* keycode / button code / pointer x / signed wheel v */
+    int32_t  value;  /* key/btn state / pointer y / focus in-out / signed wheel h */
+} rbt_pal_gpu_event_t;
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(rbt_pal_gpu_res_t) == 36U, "rbt_pal_gpu_res_t size mismatch");
+_Static_assert(sizeof(rbt_pal_gpu_event_t) == 16U, "rbt_pal_gpu_event_t size mismatch");
+#endif
+
+int rbt_pal_gpu_caps(uint64_t gpu_cap, rbt_pal_gpu_caps_t *out_caps);
+int rbt_pal_gpu_submit3d(
+    uint64_t gpu_cap,
+    const rbt_pal_gpu_res_t *resources,
+    size_t res_count,
+    const uint32_t *stream_words,
+    size_t word_count,
+    int64_t shm_handle,
+    uint64_t upload_offset,
+    uint32_t upload_len,
+    int32_t readback_res_idx,
+    uint64_t readback_offset,
+    uint32_t readback_len);
+int rbt_pal_gpu_present(
+    uint64_t gpu_cap,
+    int64_t shm_handle,
+    uint64_t offset,
+    uint32_t width,
+    uint32_t height);
+int rbt_pal_gpu_poll_event(uint64_t gpu_cap, rbt_pal_gpu_event_t *out_ev);
 
 /* Terminate the current user process. */
 _Noreturn void rbt_pal_exit(int64_t code);

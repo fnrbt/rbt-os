@@ -216,6 +216,24 @@ let private fwMountAll (vt: KPtr) grants =
         i <- i + 1
     kWr64 vt 0<bytes> (int64 mounted)
 
+let private fwMountMore (vt: KPtr) grants : int =
+    let start = int (kRd64 vt 0<bytes>)
+    let count = bdevReadGrantsCount grants
+    let mutable i = 0
+    let mutable mounted = start
+    while i < count && mounted < FW_VOL_MAX do
+        let fc = fcOpenReadGrant grants i
+        if not (kIsNull fc) then
+            let v = fatMountReadOnly fc
+            if kIsNull v then fcClose fc
+            else
+                kWrPtr vt ((16 + mounted * 16) * 1<bytes>) v
+                kWrPtr vt ((24 + mounted * 16) * 1<bytes>) fc
+                mounted <- mounted + 1
+        i <- i + 1
+    kWr64 vt 0<bytes> (int64 mounted)
+    mounted - start
+
 // Has the volume a firmware/ directory?
 let fwVolHasDir (v: KPtr) (fc: KPtr) (s: KPtr) deadline =
     fwWantFirmware s
@@ -228,22 +246,55 @@ let fwReadFile (v: KPtr) (fc: KPtr) =
     if size64 > int64 FW_MAX_BYTES then FW_ETOOBIG
     else
         let size = int size64
-        let buf = bufAlloc (if size > 0 then size else 1)
-        if buf = 0 then FW_ENOMEM
-        elif bufIsContig buf <> 1 then
-            // Above 2 MiB the allocator can fall back to scatter storage.
-            // The stream copy and firmware clients require a linear mapping.
-            bufRelease buf
+        let req = if size > 0 then size else 1
+        let buf0 = bufAllocFrameTry req
+        let buf = if buf0 <> 0 then buf0 else bufAlloc req
+        if buf = 0 then
+            putS "[FW] alloc failed size="
+            putd size
+            nl ()
             FW_ENOMEM
         else
-            let dst = bufAddrK (bufH buf)
+            let contig = bufIsContig buf = 1
+            let dstContig = if contig then bufAddrK (bufH buf) else kptrNull
             let mutable off = 0
+            let mutable copyFail = false
             let st =
                 if size = 0 then 0
                 else fatReadStream v fc clus size64 (fun a n ->
-                        kCopy (kAdd dst (off * 1<bytes>)) a (n * 1<bytes>)
-                        off <- off + n)
-            if st <> 0 then
+                        if not copyFail then
+                            if contig then
+                                kCopy (kAdd dstContig (off * 1<bytes>)) a (n * 1<bytes>)
+                                off <- off + n
+                            else
+                                let mutable rem = n
+                                let mutable srcOff = 0
+                                while rem > 0 && not copyFail do
+                                    let span = bufSpan buf off
+                                    let take = if span < rem then span else rem
+                                    if take <= 0 then
+                                        copyFail <- true
+                                    else
+                                        let dst = bufAtPtr buf off take
+                                        if kIsNull dst then
+                                            copyFail <- true
+                                        else
+                                            kCopy dst (kAdd a (srcOff * 1<bytes>)) (take * 1<bytes>)
+                                            off <- off + take
+                                            srcOff <- srcOff + take
+                                            rem <- rem - take)
+            if st <> 0 || copyFail then
+                putS "[FW] read failed st="
+                putd st
+                putS " copyFail="
+                putd (if copyFail then 1 else 0)
+                putS " off="
+                putd off
+                putS "/"
+                putd size
+                putS " contig="
+                putd (if contig then 1 else 0)
+                nl ()
                 bufRelease buf
                 FW_EIO
             else
@@ -284,8 +335,11 @@ let private fwAllowed (allowed: string[]) (name: KPtr) n =
         i <- i + 1
     found
 
-let private fwServeOne (vt: KPtr) (s: KPtr) port sender allowed q =
-    if bufTakeFrom q sender <> 1 then fwRespond port sender FW_EINVAL
+// A negative entry retains the original query until enumeration changes or
+// its deadline expires; a positive one is an outstanding response grant.
+let private fwServeOne (vt: KPtr) (s: KPtr) port sender allowed query (usbPending: bool) =
+    let q = abs query
+    if query >= 0 && bufTakeFrom q sender <> 1 then fwRespond port sender FW_EINVAL
     else
         let n = bufLen q - int FWQ_NAME
         let result =
@@ -302,7 +356,9 @@ let private fwServeOne (vt: KPtr) (s: KPtr) port sender allowed q =
                     if deadlinePassed deadline then
                         if r > 0 then bufRelease r
                         FW_ETIMEDOUT
+                    elif usbPending && (r = FW_ENOENT || r = FW_ENOESP) then FW_ENOESP
                     else
+                        logEvent (if r > 0 then 2 else 4) 401
                         putS "[FW] "
                         fwPutName name n
                         if r > 0 then
@@ -312,12 +368,19 @@ let private fwServeOne (vt: KPtr) (s: KPtr) port sender allowed q =
                         else
                             putS " -> status "
                             putd r
+                            if r = FW_ENOENT then putS " file not found"
+                            elif r = FW_ENOESP then putS " no firmware volume"
+                            elif r = FW_EIO then putS " read failure"
+                            elif r = FW_ENOMEM then putS " out of memory"
+                            elif r = FW_ETOOBIG then putS " image too large"
                             nl ()
                         r
-        bufRelease q
-        fwRespond port sender result
+        if usbPending && result = FW_ENOESP then -q
+        else
+            bufRelease q
+            fwRespond port sender result
 
-let private fwsvcProc (scan: RecvEndpoint, clients: (FwServicePort * string[])[]) =
+let private fwsvcProc (scan: RecvEndpoint, usbScans: RecvEndpoint[], clients: (FwServicePort * string[])[]) =
     bufCapStrict ()
     let vt = pageAllocK ()
     let s = pageAllocK ()
@@ -331,39 +394,84 @@ let private fwsvcProc (scan: RecvEndpoint, clients: (FwServicePort * string[])[]
 
     let mutable selected = 0
     let mutable first = 0
-    let events = Array.zeroCreate<Event> clients.Length
+    let usbBase = clients.Length
+    let usbCount = usbScans.Length
+    let mutable usbPending = usbCount
+    let events = Array.zeroCreate<Event> (usbBase + usbCount)
     let pending = Array.zeroCreate<struct (int * int)> clients.Length
     for i in 0 .. clients.Length - 1 do
         let port, _ = clients.[i]
         events.[i] <- Wrap(fwRequestEvent port, fun q -> selected <- i; q)
+    for u in 0 .. usbCount - 1 do
+        let idx = usbBase + u
+        events.[idx] <- Wrap(endpointRecvEvent usbScans.[u], fun q -> selected <- idx; q)
     let combine () =
         let mutable result = Never
-        for i in clients.Length - 1 .. -1 .. 0 do
+        for i in events.Length - 1 .. -1 .. 0 do
             result <- Choose(events.[i], result)
         result
     let mutable wait = combine ()
     let mutable live = clients.Length
+    let mutable due = deadlineNever
+    let serve i reader query =
+        let port, allowed = clients.[i]
+        let grant = fwServeOne vt s port reader allowed query (usbPending > 0)
+        pending.[i] <- struct (grant, reader)
+        if grant < 0 then
+            due <- deadlineEarliest due (kRdDeadline (bufAddrPtr (-grant)) 0<bytes>)
     while live > 0 do
         let mutable q = NOT_READY
         let mutable i = 0
-        // Poll round-robin. Choose is only used when all live clients are idle.
-        while q = NOT_READY && i < clients.Length do
-            q <- trySync events.[(first + i) % clients.Length]
+        // Fair ready pass before blocking on all live clients and scans.
+        while q = NOT_READY && i < events.Length do
+            q <- trySync events.[(first + i) % events.Length]
             i <- i + 1
-        if q = NOT_READY then q <- syncUntil wait deadlineNever
-        let port, allowed = clients.[selected]
-        let struct (lastBuf, lastReader) = pending.[selected]
-        if lastBuf > 0 then bufCancelGrant lastBuf lastReader
-        first <- (selected + 1) % clients.Length
-        if q = ENDPOINT_CLOSED then
-            fwCloseService port
-            events.[selected] <- Never
-            wait <- combine ()
-            live <- live - 1
-        elif q >= 0 then
-            let reader = fwRequestSender port
-            let granted = fwServeOne vt s port reader allowed q
-            pending.[selected] <- struct (granted, reader)
+        if q = NOT_READY then q <- syncUntil wait due
+        let mutable changed = false
+        if q <> NOT_READY then first <- (selected + 1) % events.Length
+        if q = NOT_READY then ()
+        elif selected >= usbBase then
+            let u = selected - usbBase
+            if q = ENDPOINT_CLOSED then
+                endpointCloseRecv usbScans.[u] |> ignore
+                events.[selected] <- Never
+                usbPending <- usbPending - 1
+                changed <- usbPending = 0
+                wait <- combine ()
+            elif q > 0 then
+                let usbGrants = bdevReadGrantsTake usbScans.[u] q
+                let added = fwMountMore vt usbGrants
+                bdevReadGrantsRelease usbGrants
+                putS "[FW] mounted USB firmware volume(s)="
+                putd added
+                putS " total="
+                putd (int (kRd64 vt 0<bytes>))
+                nl ()
+                events.[selected] <- Never
+                usbPending <- usbPending - 1
+                changed <- added > 0 || usbPending = 0
+                wait <- combine ()
+        else
+            let port, _ = clients.[selected]
+            let struct (lastBuf, lastReader) = pending.[selected]
+            if lastBuf > 0 then bufCancelGrant lastBuf lastReader
+            elif lastBuf < 0 then bufRelease (-lastBuf)
+            pending.[selected] <- struct (0, 0)
+            if q = ENDPOINT_CLOSED then
+                fwCloseService port
+                events.[selected] <- Never
+                wait <- combine ()
+                live <- live - 1
+            elif q >= 0 then
+                serve selected (fwRequestSender port) q
+        if changed || deadlinePassed due then
+            due <- deadlineNever
+            for j in 0 .. clients.Length - 1 do
+                let struct (grant, reader) = pending.[j]
+                if grant < 0 then
+                    let expires = kRdDeadline (bufAddrPtr (-grant)) 0<bytes>
+                    if changed || deadlinePassed expires then serve j reader grant
+                    else due <- deadlineEarliest due expires
 
     let count = int (kRd64 vt 0<bytes>)
     for i in 0 .. count - 1 do
@@ -374,15 +482,29 @@ let private fwsvcProc (scan: RecvEndpoint, clients: (FwServicePort * string[])[]
 
 // Install the provider before storage starts. Requests can queue on each
 // connection independently while storage enumerates and publishes its grants.
-let fwsvcStart (clients: (FwServicePort * string[])[]) =
+let fwsvcStart (clients: (FwServicePort * string[])[]) (usbCount: int) =
     let struct (ctl, tx, rx) = endpointCreate 2
     if ctl = 0L<endpointctl> then kernelPanic "firmware storage link"
+    let utxs = Array.zeroCreate<SendEndpoint> usbCount
+    let urxs = Array.zeroCreate<RecvEndpoint> usbCount
+    for u in 0 .. usbCount - 1 do
+        let struct (uctl, utx, urx) = endpointCreate 2
+        if uctl = 0L<endpointctl> then kernelPanic "firmware usb storage link"
+        utxs.[u] <- utx
+        urxs.[u] <- urx
     let identity =
         spawnWithEndpointWiring "fwsvc" 0 (heapSize 1048576L<bytes>) 0L<bytes>
             (fun child ->
                 let scan = endpointMoveRecv rx child false
+                let usbScans = Array.zeroCreate<RecvEndpoint> usbCount
                 let service = Array.zeroCreate<FwServicePort * string[]> clients.Length
                 let mutable ok = scan <> 0L<recvendpoint>
+                let mutable u = 0
+                while ok && u < usbCount do
+                    let movedU = endpointMoveRecv urxs.[u] child false
+                    if movedU = 0L<recvendpoint> then ok <- false
+                    else usbScans.[u] <- movedU
+                    u <- u + 1
                 let mutable i = 0
                 while ok && i < clients.Length do
                     let port, names = clients.[i]
@@ -390,9 +512,9 @@ let fwsvcStart (clients: (FwServicePort * string[])[]) =
                     | Some moved -> service.[i] <- (moved, names)
                     | None -> ok <- false
                     i <- i + 1
-                if ok then Some (scan, service) else None) fwsvcProc
+                if ok then Some (scan, usbScans, service) else None) fwsvcProc
     if identity = 0L<procidentity> then kernelPanic "firmware service spawn"
-    tx
+    struct (tx, utxs)
 
 let private fwFixture = "fsc-test/known-firmware_long.name.bin"
 let private fwAbsentFixture = "fsc-test/absent.bin"

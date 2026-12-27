@@ -16,12 +16,7 @@ public sealed partial class WorkbenchControl
 
     private void AttachDebugger(SessionModel session)
     {
-        Action<SessionState> stateChanged = _ => Dispatcher.UIThread.Post(async () =>
-        {
-            if (windowClosed || !Workbench.Sessions.Contains(session)) return;
-            RefreshState();
-            await RefreshChangedRunspaceAsync(session);
-        });
+        Action<SessionState> stateChanged = _ => RequestUiRefresh(StateChanged | OutputChanged);
         Action<DebugLocation?> stopped = location =>
         {
             var revision = Interlocked.Increment(ref session.DebugRevisionCounter);

@@ -44,6 +44,7 @@ let private VX_FREEZE_REQ = 0x240<bytes>
 let private HVM_FREEZE = 0xF0001
 let private HVM_FROZEN = 0xF0002
 let private HVM_THAWED = 0xF0003
+let private HVM_FB_RESUME = 0xF0004
 let private HV_THAW_BYTES = 8
 let private VM_PCI_PROFILE = 16L
 let private vmSetPciProfile (vm: KPtr) =
@@ -922,12 +923,15 @@ let hvVcpuRequest (vs: KPtr) (v: KPtr) (kind: int) (addr: int64) (size: int) (is
     if m = 0 && (kind = HVR_MMIO || kind = HVR_UART_CONFIG ||
                  (kind = HVR_PIO && hvVcpuPciProfile vs && pciPioPort (int addr))) then
         hvVcpuPut v
+        let command = RingReadable ring
         while m = 0 && kRd64 vs (VM_STOPPING * 1<bytes>) = 0L do
-            let x = ringTryRead ring
-            if x = RING_CLOSED then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
-            elif x <> NOT_READY then hvVcpuOnMsg vs v x
-            else yield_ ()
-            if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then m <- msgAllocScoped 64
+            let generation = msgGeneration ()
+            m <- msgAllocScoped 64
+            if m = 0 then
+                syncUntil (Choose(command, MessagesChanged generation)) deadlineNever |> ignore
+                let x = ringTryRead ring
+                if x = RING_CLOSED then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
+                elif x <> NOT_READY then hvVcpuOnMsg vs v x
         hvVcpuReload v
     if m = 0 then hvSizeMask size
     else
@@ -1137,7 +1141,8 @@ let hvMmioRead (vm: KPtr) (gpa: int64) (size: int) (rip: int64) : int64 =
 
 let hvMmioWrite (vm: KPtr) (gpa: int64) (size: int) (x: int64) (rip: int64) =
     let page = gpa &&& ~~~0xFFFL
-    if page = IOAPIC_GPA then vIoapicWrite vm (int (gpa &&& 0xFFL)) x
+    if hvFbContains vm gpa then hvFbAllowWrites vm
+    elif page = IOAPIC_GPA then vIoapicWrite vm (int (gpa &&& 0xFFL)) x
     elif pciEnabled vm && pciEcamAddress gpa then
         let struct (slot, off) = pciEcamTarget vm gpa size
         hvPciConfigWrite vm slot off size x
@@ -1645,9 +1650,18 @@ let private CKB_GUEST_SID = 56<bytes>  // int32: active guest stream ID or -1
 let private CKB_LOCK = 64<bytes>       // int64: spinlock word
 let private CKB_REQ_PA = 72<bytes>     // int64: physical address of ReqBounce
 let private CKB_RESP_PA = 80<bytes>    // int64: physical address of RespBounce
+let private CKB_PROGRESS_RING = 88<bytes>
+let private CKB_PROGRESS_LEN = 92<bytes>
+let private CKB_PROGRESS = 96<bytes>   // latest install frame, independent of the RPC reply
 
 // Module-level scalar ONLY (physical address of kernel control page; zero GC pointer).
 let mutable private ckBridgeActiveCtlPa = 0L
+// AppManager is the single owner of lazy co-kernel startup.
+let mutable private ckConnectWaiter = 0
+let private ckSignalConnected () =
+    cpuMfence ()
+    let pid = ckConnectWaiter
+    if pid > 0 then rtSignalWaiter pid
 
 let private ckBridgeLock (ctl: KPtr) =
     while kXchg64 ctl CKB_LOCK 1L <> 0L do ()
@@ -1717,6 +1731,7 @@ let hvCoKernelBridgeCreate () : KPtr =
 let hvCoKernelBridgePublish (ctl: KPtr) : unit =
     if not (kIsNull ctl) && kRd32 ctl CKB_MAGIC = ckBridgeMagic then
         ckBridgeActiveCtlPa <- int64 (paddrOfKva ctl)
+        ckSignalConnected ()
 
 let hvCoKernelBridgeUnpublish (ctl: KPtr) : unit =
     if not (kIsNull ctl) then
@@ -1732,6 +1747,52 @@ let hvCoKernelBridgeGetActive () : KPtr =
         if kIsNull ctl || kRd32 ctl CKB_MAGIC <> ckBridgeMagic || kRd32 ctl CKB_CLOSED <> 0 then kptrNull
         else ctl
 
+// The provider owns the notification ring. Arm before sending the start
+// command: its reply and the first PTY update may share one vsock packet.
+let hvCoKernelInstallSubscribe (ctl: KPtr) ring =
+    if not (kIsNull ctl) then
+        ckBridgeLock ctl
+        if ring <> 0 then ringTryRead ring |> ignore
+        kWr32 ctl CKB_PROGRESS_RING ring
+        // Discard late frames from a previously closed installer until
+        // this start has been acknowledged on the ordered guest stream.
+        kWr32 ctl CKB_PROGRESS_LEN (-1)
+        ckBridgeUnlock ctl
+
+let private ckInstallDisconnected ctl =
+    let ring = kRd32 ctl CKB_PROGRESS_RING
+    if ring <> 0 then
+        kWr32 ctl CKB_PROGRESS_RING 0
+        kWr32 ctl CKB_PROGRESS_LEN 0
+        ringTryWriteWake ring 1 |> ignore
+
+let private ckInstallProgress ctl sid (payload: byte[]) =
+    if not (kIsNull ctl) then
+        ckBridgeLock ctl
+        let ring = kRd32 ctl CKB_PROGRESS_RING
+        if ring <> 0 && sid = kRd32 ctl CKB_GUEST_SID && kRd32 ctl CKB_PROGRESS_LEN >= 0 then
+            let n = if payload.Length <= 4000 then payload.Length else 0
+            ckBridgeCopyFromBytes (kAdd ctl CKB_PROGRESS) payload n
+            kWr32 ctl CKB_PROGRESS_LEN n
+            ringTryWriteWake ring 1 |> ignore
+        ckBridgeUnlock ctl
+
+let hvCoKernelInstallTake ring =
+    let ctl = hvCoKernelBridgeGetActive ()
+    if kIsNull ctl then
+        ringTryRead ring |> ignore
+        None
+    else
+        ckBridgeLock ctl
+        // Consume the one-bit notification and snapshot under one lock.
+        ringTryRead ring |> ignore
+        let n = kRd32 ctl CKB_PROGRESS_LEN
+        let frame =
+            if n <= 0 || ring <> kRd32 ctl CKB_PROGRESS_RING then None
+            else Some (ckBridgeCopyToBytes (kAdd ctl CKB_PROGRESS) n)
+        ckBridgeUnlock ctl
+        Option.map ckBridgeBytesToSafeAscii frame
+
 let hvCoKernelBridgeDestroy (ctl: KPtr) : unit =
     if not (kIsNull ctl) then
         hvCoKernelBridgeUnpublish ctl
@@ -1741,6 +1802,7 @@ let hvCoKernelBridgeDestroy (ctl: KPtr) : unit =
         let respRing = if valid then kRd32 ctl CKB_RESP_RING else 0
         let reqPa = if valid then kRd64 ctl CKB_REQ_PA else 0L
         let respPa = if valid then kRd64 ctl CKB_RESP_PA else 0L
+        if valid then ckInstallDisconnected ctl
         kWr32 ctl CKB_CLOSED 1
         kWr32 ctl CKB_CONNECTED 0
         kWr32 ctl CKB_MAGIC 0
@@ -1763,14 +1825,24 @@ let hvCoKernelBridgeConnected (ctl: KPtr) : bool =
     && kRd32 ctl CKB_CLOSED = 0
     && kRd32 ctl CKB_CONNECTED <> 0
 
+let hvCoKernelWaitConnected (deadline: Deadline) : bool =
+    ckConnectWaiter <- int (selfPid ())
+    cpuMfence ()
+    let ready = Proc.waitUntil (fun () -> hvCoKernelBridgeConnected (hvCoKernelBridgeGetActive ())) deadline
+    ckConnectWaiter <- 0
+    ready
+
 let private hvCoKernelBridgeSetConnected (ctl: KPtr) (streamId: int) (connected: int) : unit =
     if not (kIsNull ctl) then
         ckBridgeLock ctl
-        if kRd32 ctl CKB_MAGIC = ckBridgeMagic && kRd32 ctl CKB_CLOSED = 0 then
+        let changed = kRd32 ctl CKB_CONNECTED <> connected || kRd32 ctl CKB_GUEST_SID <> streamId
+        if changed && kRd32 ctl CKB_MAGIC = ckBridgeMagic && kRd32 ctl CKB_CLOSED = 0 then
+            if kRd32 ctl CKB_CONNECTED <> 0 then ckInstallDisconnected ctl
             kWr32 ctl CKB_GUEST_SID streamId
             kWr32 ctl CKB_CONNECTED connected
             cpuMfence ()
         ckBridgeUnlock ctl
+        if changed && connected <> 0 then ckSignalConnected ()
 
 let private hvCoKernelBridgeComplete (ctl: KPtr) (seq: int) (msgType: uint16) (payload: byte[]) : unit =
     if not (kIsNull ctl) && seq > 0 then
@@ -1790,6 +1862,9 @@ let private hvCoKernelBridgeComplete (ctl: KPtr) (seq: int) (msgType: uint16) (p
                     ckBridgeCopyFromBytes respB errBytes errBytes.Length
                     kWr32 ctl CKB_RESP_TYPE (int HvVsock.RCT1_RESP_ERR)
                     kWr32 ctl CKB_RESP_LEN errBytes.Length
+                if kRd32 ctl CKB_PROGRESS_LEN = -1 then
+                    if msgType <> HvVsock.RCT1_RESP_OK then kWr32 ctl CKB_PROGRESS_RING 0
+                    kWr32 ctl CKB_PROGRESS_LEN 0
                 kWr32 ctl CKB_RESP_SEQ seq
                 kWr32 ctl CKB_STATUS 3
                 cpuMfence ()
@@ -1912,237 +1987,217 @@ let private wlBridgeMagic = 0x52574C42 // "RWLB"
 let wlBridgeMaxW = 1280
 let wlBridgeMaxH = 800
 let private wlBridgePixelPages = 1000  // 1280 * 800 * 4 = 4,096,000 bytes
-let private wlBridgePixelCap = wlBridgePixelPages * 4096
 let private wlBridgeMaxTitle = 120
 
 // Control page (1 page = 4 KiB) field offsets:
 let private WLB_MAGIC = 0<bytes>
-let private WLB_CLOSED = 4<bytes>
-let private WLB_OPEN_RING = 8<bytes>
-let private WLB_FRAME_RING = 12<bytes>
 let private WLB_INPUT_RING = 16<bytes>
 let private WLB_WIDTH = 20<bytes>
 let private WLB_HEIGHT = 24<bytes>
-let private WLB_STRIDE = 28<bytes>
-let private WLB_FORMAT = 32<bytes>
-let private WLB_FRAME_SEQ = 36<bytes>
 let private WLB_WINDOW_OPENED = 40<bytes>
-let private WLB_WINDOW_CLOSED = 44<bytes>
-let private WLB_SURFACE_ID = 48<bytes>
+let private WLB_OPEN_PENDING = 44<bytes>
 let private WLB_TITLE_LEN = 52<bytes>
-let private WLB_LOCK = 64<bytes>
+let private WLB_SPARE = 64<bytes>
 let private WLB_PIXELS_PA = 72<bytes>
 let private WLB_TITLE_OFF = 128<bytes>
 
-let mutable private wlBridgeActiveCtlPa = 0L
+// The lock, window generation and wake sets outlive every guest. A desktop
+// wait never arms against memory owned by a guest, even during teardown.
+let private wlFrames = rtMaxPids + 2
+let private wlWindows = rtMaxPids + 3
+let private wlGate () = rtWatchSet (rtMaxPids + 4)
+let mutable private wlActive = kptrNull
+let mutable private wlDesktopWake = 0
 
-let private wlBridgeLock (ctl: KPtr) =
-    while kXchg64 ctl WLB_LOCK 1L <> 0L do ()
+let private wlNotifyOpen () =
+    if wlDesktopWake <> 0 then ringTryWriteWake wlDesktopWake 1 |> ignore
 
-let private wlBridgeUnlock (ctl: KPtr) =
-    kXchg64 ctl WLB_LOCK 0L |> ignore
+let hvWaylandBridgeWatch ring =
+    spinLockK (wlGate ())
+    wlDesktopWake <- ring
+    if wlActive <> kptrNull && kRd32 wlActive WLB_OPEN_PENDING <> 0 then wlNotifyOpen ()
+    spinUnlockK (wlGate ())
+
+let private wlFree pa =
+    if pa <> 0L then pageFreeContiguousK (kvaOfPaddr (paddrOf pa)) (wlBridgePixelPages * 1<pages>)
 
 let hvWaylandBridgeCreate () : KPtr =
     let ctl = pageAllocK ()
-    let pxB = pageAllocContiguousK wlBridgePixelPages
-    let openRing = ringCreate 4
-    let frameRing = ringCreate 8
-    let inputRing = ringCreate 64
-    if kIsNull ctl || kIsNull pxB || openRing = 0 || frameRing = 0 || inputRing = 0 then
-        if inputRing <> 0 then ringFree inputRing
-        if frameRing <> 0 then ringFree frameRing
-        if openRing <> 0 then ringFree openRing
-        if not (kIsNull pxB) then pageFreeContiguousK pxB (wlBridgePixelPages * 1<pages>)
+    let input = ringCreate 64
+    if kIsNull ctl || input = 0 then
+        if input <> 0 then ringFree input
         if not (kIsNull ctl) then pageFreeK ctl
         kptrNull
     else
         kZero ctl 4096<bytes>
         kWr32 ctl WLB_MAGIC wlBridgeMagic
-        kWr32 ctl WLB_CLOSED 0
-        kWr32 ctl WLB_OPEN_RING openRing
-        kWr32 ctl WLB_FRAME_RING frameRing
-        kWr32 ctl WLB_INPUT_RING inputRing
-        kWr64 ctl WLB_LOCK 0L
-        kWr64 ctl WLB_PIXELS_PA (int64 (paddrOfKva pxB))
-        cpuMfence ()
+        kWr32 ctl WLB_INPUT_RING input
         ctl
 
-let hvWaylandBridgePublish (ctl: KPtr) : unit =
-    if not (kIsNull ctl) && kRd32 ctl WLB_MAGIC = wlBridgeMagic then
-        wlBridgeActiveCtlPa <- int64 (paddrOfKva ctl)
+let hvWaylandBridgePublish ctl =
+    spinLockK (wlGate ())
+    wlActive <- ctl
+    rtWatchChanged wlWindows
+    spinUnlockK (wlGate ())
 
-let hvWaylandBridgeUnpublish (ctl: KPtr) : unit =
+let private wlReset ctl =
+    kWr32 ctl WLB_WINDOW_OPENED 0
+    kWr32 ctl WLB_OPEN_PENDING 0
+    rtWatchChanged wlWindows
+
+let hvWaylandBridgeResetWindow ctl =
+    spinLockK (wlGate ())
+    if ctl <> kptrNull && ctl = wlActive then wlReset ctl
+    spinUnlockK (wlGate ())
+
+let hvWaylandBridgeDestroy (ctl: KPtr) =
     if not (kIsNull ctl) then
-        if wlBridgeActiveCtlPa = int64 (paddrOfKva ctl) then
-            wlBridgeActiveCtlPa <- 0L
-
-let hvWaylandBridgeGetActive () : KPtr =
-    let pa = wlBridgeActiveCtlPa
-    if pa = 0L then kptrNull
-    else
-        let ctl = kvaOfPaddr (paddrOf pa)
-        if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic || kRd32 ctl WLB_CLOSED <> 0 then kptrNull
-        else ctl
-
-let hvWaylandBridgeDestroy (ctl: KPtr) : unit =
-    if not (kIsNull ctl) then
-        hvWaylandBridgeUnpublish ctl
-        wlBridgeLock ctl
-        let valid = kRd32 ctl WLB_MAGIC = wlBridgeMagic
-        let openRing = if valid then kRd32 ctl WLB_OPEN_RING else 0
-        let frameRing = if valid then kRd32 ctl WLB_FRAME_RING else 0
-        let inputRing = if valid then kRd32 ctl WLB_INPUT_RING else 0
-        let pxPa = if valid then kRd64 ctl WLB_PIXELS_PA else 0L
-        kWr32 ctl WLB_CLOSED 1
-        kWr32 ctl WLB_MAGIC 0
-        cpuMfence ()
-        wlBridgeUnlock ctl
-        if frameRing <> 0 then ringTryWriteWake frameRing (-1) |> ignore
-        if openRing <> 0 then ringFree openRing
-        if frameRing <> 0 then ringFree frameRing
-        if inputRing <> 0 then ringFree inputRing
-        if pxPa <> 0L then pageFreeContiguousK (kvaOfPaddr (paddrOf pxPa)) (wlBridgePixelPages * 1<pages>)
+        spinLockK (wlGate ())
+        if ctl = wlActive then
+            wlActive <- kptrNull
+            rtWatchChanged wlWindows
+        spinUnlockK (wlGate ())
+        ringFree (kRd32 ctl WLB_INPUT_RING)
+        wlFree (kRd64 ctl WLB_PIXELS_PA)
+        wlFree (kRd64 ctl WLB_SPARE)
         pageFreeK ctl
 
-let hvWaylandBridgeInputRing (ctl: KPtr) : int =
-    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0
-    else kRd32 ctl WLB_INPUT_RING
+let hvWaylandBridgeInputRing (ctl: KPtr) =
+    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0 else kRd32 ctl WLB_INPUT_RING
 
-let hvWaylandBridgeFrameRing (ctl: KPtr) : int =
-    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0
-    else kRd32 ctl WLB_FRAME_RING
+let private wlMatches id =
+    wlActive <> kptrNull && rtWatchGeneration wlWindows = id && kRd32 wlActive WLB_WINDOW_OPENED <> 0
 
-let hvWaylandBridgeOpenRing (ctl: KPtr) : int =
-    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0
-    else kRd32 ctl WLB_OPEN_RING
+let hvWaylandBridgeWindow () =
+    spinLockK (wlGate ())
+    let id = rtWatchGeneration wlWindows
+    let openNow = wlMatches id
+    spinUnlockK (wlGate ())
+    if openNow then id else 0L
 
-let hvWaylandBridgeResetWindow (ctl: KPtr) : unit =
-    if not (kIsNull ctl) then
-        let mutable frameRing = 0
-        wlBridgeLock ctl
-        if kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 then
-            kWr32 ctl WLB_WINDOW_OPENED 0
-            kWr32 ctl WLB_WINDOW_CLOSED 1
-            frameRing <- kRd32 ctl WLB_FRAME_RING
-            cpuMfence ()
-        wlBridgeUnlock ctl
-        if frameRing <> 0 then ringTryWriteWake frameRing (-1) |> ignore
+let hvWaylandBridgePushInput id scalar =
+    spinLockK (wlGate ())
+    if wlMatches id then ringTryWriteWake (kRd32 wlActive WLB_INPUT_RING) scalar |> ignore
+    spinUnlockK (wlGate ())
 
-let hvWaylandBridgePublishFrame (ctl: KPtr) (fr: HvWayland.CommittedFrame) : unit =
-    if not (kIsNull ctl) && fr.Width > 0 && fr.Height > 0 then
-        let w = min fr.Width wlBridgeMaxW
-        let h = min fr.Height wlBridgeMaxH
-        let rowBytes = w * 4
-        if rowBytes * h <= wlBridgePixelCap then
-            let mutable openRing = 0
-            let mutable frameRing = 0
-            let mutable seq = 0
-            let mutable needOpen = false
-            wlBridgeLock ctl
-            if kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 then
-                let pxPa = kRd64 ctl WLB_PIXELS_PA
-                if pxPa <> 0L then
-                    let dst = kvaOfPaddr (paddrOf pxPa)
-                    let srcStride = fr.Stride
-                    let srcOff = fr.Offset
-                    let isArgb = fr.Format = HvWayland.WL_SHM_FORMAT_ARGB8888
-                    let mutable y = 0
-                    while y < h do
-                        let sRow = srcOff + y * srcStride
-                        let dRow = y * rowBytes
-                        let mutable x = 0
-                        while x < w do
-                            let sp = sRow + x * 4
-                            if sp >= 0 && sp + 3 < fr.Pixels.Length then
-                                let b = int fr.Pixels.[sp] &&& 0xFF
-                                let g = int fr.Pixels.[sp + 1] &&& 0xFF
-                                let r = int fr.Pixels.[sp + 2] &&& 0xFF
-                                let a = if isArgb then int fr.Pixels.[sp + 3] &&& 0xFF else 255
-                                // Alpha-composite over neutral light gray #ECECEC for clean display
-                                let bg = 0xEC
-                                let outR = (r + (bg * (255 - a) + 127) / 255) |> min 255
-                                let outG = (g + (bg * (255 - a) + 127) / 255) |> min 255
-                                let outB = (b + (bg * (255 - a) + 127) / 255) |> min 255
-                                kWr32 dst ((dRow + x * 4) * 1<bytes>) (outB ||| (outG <<< 8) ||| (outR <<< 16) ||| 0xFF000000)
-                            x <- x + 1
-                        y <- y + 1
-                    let titleStr = if fr.Title.Length > 0 then fr.Title else "Linux App"
-                    let tlen = min titleStr.Length wlBridgeMaxTitle
-                    for ti = 0 to tlen - 1 do
-                        let ch = int titleStr.[ti]
-                        kWr8 ctl (WLB_TITLE_OFF + ti * 1<bytes>) (if ch >= 0x20 && ch < 0x7F then ch else 0x3F)
-                    kWr32 ctl WLB_TITLE_LEN tlen
-                    kWr32 ctl WLB_WIDTH w
-                    kWr32 ctl WLB_HEIGHT h
-                    kWr32 ctl WLB_STRIDE rowBytes
-                    kWr32 ctl WLB_FORMAT (int fr.Format)
-                    kWr32 ctl WLB_SURFACE_ID (int fr.SurfaceId)
-                    seq <- kRd32 ctl WLB_FRAME_SEQ + 1
-                    kWr32 ctl WLB_FRAME_SEQ seq
-                    if kRd32 ctl WLB_WINDOW_OPENED = 0 then
-                        kWr32 ctl WLB_WINDOW_OPENED 1
-                        kWr32 ctl WLB_WINDOW_CLOSED 0
-                        needOpen <- true
-                    openRing <- kRd32 ctl WLB_OPEN_RING
-                    frameRing <- kRd32 ctl WLB_FRAME_RING
-                    cpuMfence ()
-            wlBridgeUnlock ctl
-            if needOpen && openRing <> 0 then
-                ringTryWriteWake openRing seq |> ignore
-            if frameRing <> 0 then
-                ringTryWriteWake frameRing seq |> ignore
+let hvWaylandBridgeClosed id = WatchChanged (rtWatchSet wlWindows, id)
+let hvWaylandBridgeFrame epoch = WatchChanged (rtWatchSet wlFrames, epoch)
+let hvWaylandBridgeEpoch () = rtWatchGeneration wlFrames
 
-let hvWaylandBridgeTryPopOpen (ctl: KPtr) : (int * int * string) option =
-    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic || kRd32 ctl WLB_CLOSED <> 0 then None
+let hvWaylandBridgeWaitClose id deadline =
+    if syncUntil (hvWaylandBridgeClosed id) deadline = NOT_READY then
+        spinLockK (wlGate ())
+        if wlMatches id then wlReset wlActive
+        spinUnlockK (wlGate ())
+
+// One producer. Conversion and the desktop copy both run on exclusively
+// owned pixel pages, never under the mailbox lock. A fast producer replaces
+// the unread frame; there is no queue of obsolete frames to drain.
+let hvWaylandBridgePublishFrame (ctl: KPtr) (fr: HvWayland.CommittedFrame) =
+    let w = min fr.Width wlBridgeMaxW
+    let h = min fr.Height wlBridgeMaxH
+    if not (kIsNull ctl) && w > 0 && h > 0 && fr.Offset >= 0 && fr.Stride >= w * 4 &&
+       int64 fr.Offset + int64 (h - 1) * int64 fr.Stride + int64 w * 4L <= int64 fr.Pixels.Length then
+        spinLockK (wlGate ())
+        let spare = kRd64 ctl WLB_SPARE
+        kWr64 ctl WLB_SPARE 0L
+        spinUnlockK (wlGate ())
+        let dst = if spare <> 0L then kvaOfPaddr (paddrOf spare) else pageAllocContiguousK wlBridgePixelPages
+        if not (kIsNull dst) then
+            let rowBytes = w * 4
+            let isArgb = fr.Format = HvWayland.WL_SHM_FORMAT_ARGB8888
+            for y = 0 to h - 1 do
+                let row = fr.Offset + y * fr.Stride
+                for x = 0 to w - 1 do
+                    let sp = row + x * 4
+                    let alpha = if isArgb then int fr.Pixels.[sp + 3] else 255
+                    let bg = (236 * (255 - alpha) + 127) / 255
+                    let b = min 255 (int fr.Pixels.[sp] + bg)
+                    let g = min 255 (int fr.Pixels.[sp + 1] + bg)
+                    let r = min 255 (int fr.Pixels.[sp + 2] + bg)
+                    kWr32 dst ((y * rowBytes + x * 4) * 1<bytes>) (b ||| (g <<< 8) ||| (r <<< 16) ||| 0xFF000000)
+            let title = if fr.Title.Length > 0 then fr.Title else "Linux App"
+            let mutable release = 0L
+            spinLockK (wlGate ())
+            let prev = kRd64 ctl WLB_PIXELS_PA
+            if prev <> 0L then
+                release <- kRd64 ctl WLB_SPARE
+                kWr64 ctl WLB_SPARE prev
+            kWr64 ctl WLB_PIXELS_PA (int64 (paddrOfKva dst))
+            kWr32 ctl WLB_WIDTH w
+            kWr32 ctl WLB_HEIGHT h
+            if kRd32 ctl WLB_WINDOW_OPENED = 0 then
+                let n = min title.Length wlBridgeMaxTitle
+                for i = 0 to n - 1 do
+                    let ch = int title.[i]
+                    kWr8 ctl (WLB_TITLE_OFF + i * 1<bytes>) (if ch >= 32 && ch < 127 then ch else 63)
+                kWr32 ctl WLB_TITLE_LEN n
+                kWr32 ctl WLB_WINDOW_OPENED 1
+                kWr32 ctl WLB_OPEN_PENDING 1
+                rtWatchChanged wlWindows
+                wlNotifyOpen ()
+            rtWatchChanged wlFrames
+            spinUnlockK (wlGate ())
+            wlFree release
+
+let hvWaylandBridgeTryPopOpen () =
+    let chars = Array.zeroCreate<char> wlBridgeMaxTitle
+    spinLockK (wlGate ())
+    let ctl = wlActive
+    if kIsNull ctl || kRd32 ctl WLB_OPEN_PENDING = 0 then
+        spinUnlockK (wlGate ())
+        None
     else
-        let openRing = kRd32 ctl WLB_OPEN_RING
-        if openRing = 0 then None
-        else
-            let tok = ringTryRead openRing
-            if tok <= 0 then None
-            else
-                let mutable w = 0
-                let mutable h = 0
-                let mutable title = "Linux App"
-                wlBridgeLock ctl
-                if kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 then
-                    w <- kRd32 ctl WLB_WIDTH
-                    h <- kRd32 ctl WLB_HEIGHT
-                    let tlen = min (max 0 (kRd32 ctl WLB_TITLE_LEN)) wlBridgeMaxTitle
-                    if tlen > 0 then
-                        let chars = Array.zeroCreate<char> tlen
-                        for i = 0 to tlen - 1 do
-                            chars.[i] <- char (kRd8 ctl (WLB_TITLE_OFF + i * 1<bytes>))
-                        title <- System.String(chars)
-                wlBridgeUnlock ctl
-                if w > 0 && h > 0 then Some (w, h, title) else None
+        kWr32 ctl WLB_OPEN_PENDING 0
+        let id = rtWatchGeneration wlWindows
+        let w = kRd32 ctl WLB_WIDTH
+        let h = kRd32 ctl WLB_HEIGHT
+        let n = kRd32 ctl WLB_TITLE_LEN
+        for i = 0 to n - 1 do chars.[i] <- char (kRd8 ctl (WLB_TITLE_OFF + i * 1<bytes>))
+        spinUnlockK (wlGate ())
+        Some (id, w, h, System.String(chars.[0 .. n - 1]))
 
-let hvWaylandBridgeBlitToBuf (ctl: KPtr) (dst: KPtr) (dstW: int) (dstH: int) : int =
-    if kIsNull ctl || kIsNull dst || dstW <= 0 || dstH <= 0 then -1
+let hvWaylandBridgeBlitToBuf id previous buf dstW dstH =
+    spinLockK (wlGate ())
+    let epoch = hvWaylandBridgeEpoch ()
+    if not (wlMatches id) || epoch = previous then
+        spinUnlockK (wlGate ())
+        previous
     else
-        let mutable outSeq = -1
-        wlBridgeLock ctl
-        if kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 && kRd32 ctl WLB_WINDOW_CLOSED = 0 then
-            let pxPa = kRd64 ctl WLB_PIXELS_PA
-            let srcW = kRd32 ctl WLB_WIDTH
-            let srcH = kRd32 ctl WLB_HEIGHT
-            let srcStride = kRd32 ctl WLB_STRIDE
-            if pxPa <> 0L && srcW > 0 && srcH > 0 then
-                let src = kvaOfPaddr (paddrOf pxPa)
-                let copyW = min srcW dstW
-                let copyH = min srcH dstH
-                kCopyRows dst (dstW * 4<bytes>) src (srcStride * 1<bytes>) (copyW * 4<bytes>) copyH
-                outSeq <- kRd32 ctl WLB_FRAME_SEQ
-        wlBridgeUnlock ctl
-        outSeq
-
-let hvWaylandBridgeIsClosed (ctl: KPtr) : bool =
-    kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic || kRd32 ctl WLB_CLOSED <> 0 || kRd32 ctl WLB_WINDOW_CLOSED <> 0
-
-let hvWaylandBridgePushInput (ctl: KPtr) (scalar: int) : unit =
-    if not (kIsNull ctl) && kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 then
-        let r = kRd32 ctl WLB_INPUT_RING
-        if r <> 0 then ringTryWriteWake r scalar |> ignore
+        let ctl = wlActive
+        let pa = kRd64 ctl WLB_PIXELS_PA
+        let srcW = kRd32 ctl WLB_WIDTH
+        let srcH = kRd32 ctl WLB_HEIGHT
+        kWr64 ctl WLB_PIXELS_PA 0L
+        spinUnlockK (wlGate ())
+        let src = kvaOfPaddr (paddrOf pa)
+        let mutable ok = pa <> 0L
+        let mutable y = 0
+        while ok && y < dstH do
+            let mutable x = 0
+            while ok && x < dstW do
+                let off = (y * dstW + x) * 4
+                let pixels = min (dstW - x) (bufSpan buf off / 4)
+                let dst = bufAtPtr buf off (pixels * 4)
+                ok <- pixels > 0 && not (kIsNull dst)
+                if ok then
+                    let n = if y >= srcH then 0 else max 0 (min pixels (srcW - x))
+                    if n > 0 then kCopy dst (kAdd src ((y * srcW + x) * 4<bytes>)) (n * 4<bytes>)
+                    if n < pixels then kFill32 (kAdd dst (n * 4<bytes>)) (pixels - n) 0xFFECECEC
+                    x <- x + pixels
+            y <- y + 1
+        spinLockK (wlGate ())
+        let mutable release = pa
+        if wlMatches id then
+            if epoch = hvWaylandBridgeEpoch () then
+                kWr64 wlActive WLB_PIXELS_PA pa
+                release <- 0L
+            elif kRd64 wlActive WLB_SPARE = 0L then
+                kWr64 wlActive WLB_SPARE pa
+                release <- 0L
+        spinUnlockK (wlGate ())
+        wlFree release
+        if ok then epoch else previous
 
 type HvFsSpec =
     { Tag: string
@@ -2202,15 +2257,18 @@ let private hvVsockQueueReply (svc: HvVsockService) (streamId: int) (data: byte[
 
 let private hvVsockFlushStreamOut (mux: HvVsock.VsockMux) (svc: HvVsockService) (streamId: int) : unit =
     let st = svc.OutBufs.[streamId]
-    let rem = st.Len - st.Off
-    if rem > 0 then
-        let sent = HvVsock.hostSend mux streamId st.Buf st.Off rem
-        if sent > 0 then
+    // Each successful send consumes one of the bounded mux packet slots.
+    let mutable sending = st.Off < st.Len
+    while sending do
+        let sent = HvVsock.hostSend mux streamId st.Buf st.Off (st.Len - st.Off)
+        if sent <= 0 then sending <- false
+        else
             st.Off <- st.Off + sent
             if st.Off >= st.Len then
                 st.Buf <- Array.zeroCreate<byte> 0
                 st.Off <- 0
                 st.Len <- 0
+                sending <- false
 
 let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
     let store = LinuxCompartments.createStore ()
@@ -2647,6 +2705,8 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                                     putS " bytes="; putd fr.Payload.Length
                                     nl ()
                                     putcLineRelease ()
+                            elif fr.MsgType = HvVsock.RCT1_INSTALL_PROGRESS then
+                                ckInstallProgress svc.Bridge sid fr.Payload
                             elif fr.MsgType = HvVsock.RCT1_COKERNEL_REQUEST then
                                 let replyOpt =
                                     match HvVsock.rct1ParseFlatStringJson fr.Payload false with
@@ -2683,8 +2743,8 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
             hvVsockFlushStreamOut mux svc sid
     hvVsockRefreshCoKernelStream mux svc
 
-let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (scratch: byte[]) =
-    HvVsock.pollCreditUpdate mux |> ignore
+let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (svc: HvVsockService) (scratch: byte[]) =
+    let full = HvVsock.txQueueCount mux = HvVsock.maxTxQueue
     let mutable used = false
     let mutable go = true
     let mutable left = 64
@@ -2705,6 +2765,9 @@ let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (s
                 else
                     used <- bqPush rxq head 0 || used
             left <- left - 1
+    if full && HvVsock.txQueueCount mux < HvVsock.maxTxQueue then
+        HvVsock.pollCreditUpdate mux |> ignore
+        for sid = 0 to HvVsock.maxStreams - 1 do hvVsockFlushStreamOut mux svc sid
     used
 
 let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpec) =
@@ -2761,7 +2824,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                             HvVsock.pollCreditUpdate mux |> ignore
                             let mutable used = 0
                             if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
-                                if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
+                                if hvVsockFlushRx rxq bounce mux svc scratch then used <- used ||| 1
                                 rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
                             else
                                 rxPending <- HvVsock.txQueueCount mux > 0
@@ -2771,7 +2834,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                         HvVsock.pollCreditUpdate mux |> ignore
                         let mutable used = 0
                         if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
-                            if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
+                            if hvVsockFlushRx rxq bounce mux svc scratch then used <- used ||| 1
                             rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
                         else
                             rxPending <- HvVsock.txQueueCount mux > 0
@@ -2809,16 +2872,11 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                         if txPending then
                             if hvVsockDrainTx txq bounce mux scratch then used <- used ||| 2
                             txPending <- bqHasWork txq = 1
-                        if wlInputRing <> 0 then
-                            let mutable inEv = ringTryRead wlInputRing
-                            while inEv >= 0 do
-                                hvVsockPumpWaylandInput mux svc inEv
-                                inEv <- ringTryRead wlInputRing
                         hvVsockPumpServices mux svc svcBuf
                         hvVsockPumpBridge mux svc
                         HvVsock.pollCreditUpdate mux |> ignore
                         if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
-                            if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
+                            if hvVsockFlushRx rxq bounce mux svc scratch then used <- used ||| 1
                             rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
                         else
                             rxPending <- false
@@ -3153,7 +3211,14 @@ let vmHandleExit (vm: KPtr) (v: KPtr) (code: int) : int =
         hvSkip v
         0
     elif code = HX_NPF then
-        if hvHandleNpf vm v = 1 then 0
+        let gpa = kRd64 v (VC_Q1 * 1<bytes>)
+        if kRd64 v (VC_Q2 * 1<bytes>) &&& 1L <> 0L && hvFbContains vm gpa then
+            // Fence permission expansion through the owner, unloading this
+            // vCPU to invalidate any stale translation. Retry the actual
+            // instruction (including string and vector stores) unchanged.
+            hvVcpuRequest vm v HVR_MMIO gpa 1 HV_WRITE_FENCED 0L |> ignore
+            0
+        elif hvHandleNpf vm v = 1 then 0
         else
             vmDump vm v "mmio"
             1
@@ -3237,17 +3302,17 @@ let vcEnter (vs: KPtr) (v: KPtr) (la: KPtr) (sliceEnd: int64<tsc>) =
             if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then kWr64 vs (VM_STOPPING * 1<bytes>) 1L
             hvVcpuSend vs v (HVM_CRASH ||| ((int (kRd64 v (VC_ID * 1<bytes>))) <<< 12))
 
-// Wait time (TSC ticks, at most 100 ms) until a deadline; 0 = due
-let hvWaitTicks (hz: int64) (dl: int64) (now: int64) : int64 =
-    if dl = 0L then hz / 10L elif dl <= now then 0L elif dl - now > hz / 10L then hz / 10L else dl - now
+let private hvTimerDeadline (dl: int64) (now: int64) =
+    if dl = 0L then deadlineNever
+    elif dl <= now then deadlineInUs 0L<us>
+    else deadlineInUs (((dl - now - 1L) / int64 tscPerUs + 1L) * 1L<us>)
 
 // Sleep until a message or this vCPU's LAPIC deadline (unloaded meanwhile)
 let private vcSleep (vs: KPtr) (v: KPtr) (la: KPtr) (command: Event) =
     hvVcpuPut v
-    let t = hvWaitTicks (vmHz vs) (kRd64 la (LA_DEADLINE * 1<bytes>)) (vmClockNow vs)
-    if t > 0L then
-        let us = max 1L (t * 1000000L / vmHz vs)
-        let r = syncUntil command (deadlineInUs (us * 1L<us>))
+    let deadline = hvTimerDeadline (kRd64 la (LA_DEADLINE * 1<bytes>)) (vmClockNow vs)
+    if not (deadlinePassed deadline) then
+        let r = syncUntil command deadline
         if r = RING_CLOSED then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
         elif r <> NOT_READY then hvVcpuOnMsg vs v r
     hvVcpuReload v
@@ -3288,6 +3353,9 @@ let private vcFreeze (vs: KPtr) (v: KPtr) (command: Event) =
         let x = syncUntil command deadlineNever
         let m = hvRingUnpack x
         if m <> 0 then frozen <- not (vcAcceptThaw vs m)
+        elif x = HVM_FB_RESUME then
+            frozen <- false
+            if not (hvSendBound up HVM_THAWED) then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
         else hvVcpuOnMsg vs v x
     kWr32 v VX_FREEZE_REQ 0
     if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then hvVcpuReload v
@@ -3347,6 +3415,7 @@ let private vcLoop (vs: KPtr) (v: KPtr) shared (command: Event) =
                             sliceEnd <- cycles () + quantum
                     else
                         vcSleep vs v la command
+                        prevTop <- int64 (cycles ())
                         sliceEnd <- cycles () + quantum
     hvUartTxFlush vs v
     hvVcpuPut v
@@ -3359,12 +3428,13 @@ let private vcLoop (vs: KPtr) (v: KPtr) shared (command: Event) =
 
 type private VcpuBoot =
     { Index: int; Vendor: int64; HostCpu: int; Access: GuestDmaView; Count: int; Hz: int64; Boot: int64
-      Up: int; Down: int; VmId: int64; Flags: int64; Shared: bool }
+      Up: int; Down: int; VmId: int64; Flags: int64; Shared: bool; FbMode: int }
 
 let private hvVcpuInitVs (vs: KPtr) (pm: VcpuBoot) =
     kZero vs (VM_PAGES * pageBytes)
     kWr64 vs (VM_VENDOR * 1<bytes>) pm.Vendor
     hvGuestMemSetCpuView vs pm.Access
+    hvFbSetMode vs pm.FbMode
     kWr64 vs (VM_NVCPU * 1<bytes>) (int64 pm.Count)
     kWr64 vs (VM_TSCHZ * 1<bytes>) pm.Hz
     kWr64 vs (VM_BOOTTSC * 1<bytes>) pm.Boot
@@ -3601,32 +3671,30 @@ let vmDrainUp (vm: KPtr) : int =
 // Workers are fixed within each startup, pause or run loop. Keep the event
 // tree in the owner's heap across sleeps, rebuilding only on ring closure
 // (a closed ring is permanently ready and would starve the remaining ones).
-let private vmMakeWaitUp (vm: KPtr) =
+let private vmMakeWaitUp (vm: KPtr) (control: Event) =
     let n = int (kRd64 vm (VM_NUP * 1<bytes>))
-    let mutable source = 0
-    let fromRing i = Wrap (Recv (vmUp vm i), fun x -> source <- i; x)
     let mutable closed = -1
     let mutable events = Never
-    fun (t: int64) ->
+    fun blocked extra deadline ->
         let mask = kRd32 vm VM_UP_CLOSED
         if mask <> closed then
             closed <- mask
-            events <- Never
-            let mutable k = 0
-            while k < n do
-                if mask &&& (1 <<< k) = 0 then events <- Choose (fromRing k, events)
-                k <- k + 1
-        let delayUs = (t + int64 tscPerUs - 1L) / int64 tscPerUs
-        let r = syncUntil events (deadlineInUs (delayUs * 1L<us>))
-        if r <> NOT_READY then vmOnUp vm source r
+            events <- control
+            for k = 0 to n - 1 do
+                if mask &&& (1 <<< k) = 0 then events <- Choose(RingReadable (vmUp vm k), events)
+        let mutable wait = match extra with Never -> events | _ -> Choose(events, extra)
+        if blocked <> 0 then
+            for k = 0 to n - 1 do
+                if blocked &&& (1 <<< k) <> 0 then
+                    wait <- Choose(wait, RingWritable (kRd32 (vmWorker vm k) 8<bytes>))
+        syncUntil wait deadline |> ignore
 
 let private vmWaitVcpus (vm: KPtr) (all: int64) =
-    let hz = vmHz vm
-    let waitUp = vmMakeWaitUp vm
+    let waitUp = vmMakeWaitUp vm Never
     let deadline = deadlineInMs 5000L<ms>
     while kRd64 vm (VM_PARKED * 1<bytes>) <> all && kRd64 vm (VM_STATE * 1<bytes>) = 0L &&
           not (deadlinePassed deadline) do
-        if vmDrainUp vm = 0 then waitUp (hz / 100L)
+        if vmDrainUp vm = 0 then waitUp 0 Never deadline
     kRd64 vm (VM_PARKED * 1<bytes>) = all && kRd64 vm (VM_STATE * 1<bytes>) = 0L
 
 let private vpMessageOffset i = VP_THAW_MSG + i * 4<bytes>
@@ -3638,7 +3706,7 @@ let private vmPauseBarrier (vm: KPtr) (targets: int) (thaw: bool) (deadline: Dea
     let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
     let workers = int (kRd64 vm (VM_NUP * 1<bytes>))
     let mutable unsent = targets
-    let waitUp = vmMakeWaitUp vm
+    let waitUp = vmMakeWaitUp vm Never
     while kRd32 vm VP_ACK &&& targets <> targets && kRd64 vm (VM_STATE * 1<bytes>) = 0L &&
           not (deadlinePassed deadline) do
         let mutable i = n
@@ -3649,7 +3717,9 @@ let private vmPauseBarrier (vm: KPtr) (targets: int) (thaw: bool) (deadline: Dea
             if unsent &&& bit <> 0 then
                 let cmd =
                     if i >= n then (if thaw then VIO_CODE_THAW else VIO_CODE_FREEZE) ||| VIO_PAUSE_VM
-                    elif thaw then hvRingPack (kRd32 vm (vpMessageOffset i))
+                    elif thaw then
+                        let offset = kRd32 vm (vpMessageOffset i)
+                        if offset = 0 then HVM_FB_RESUME else hvRingPack offset
                     else HVM_FREEZE
                 let down = kRd32 (vmWorker vm i) 8<bytes>
                 let sent = ringTryWriteWake down cmd
@@ -3659,7 +3729,8 @@ let private vmPauseBarrier (vm: KPtr) (targets: int) (thaw: bool) (deadline: Dea
                     if i < n && thaw then kWr32 vm (vpMessageOffset i) 0
             i <- i + 1
             count <- count + 1
-        if vmDrainUp vm = 0 && kRd32 vm VP_ACK &&& targets <> targets then waitUp (vmHz vm / 1000L)
+        if vmDrainUp vm = 0 && kRd32 vm VP_ACK &&& targets <> targets && kRd64 vm (VM_STATE * 1<bytes>) = 0L then
+            waitUp unsent Never deadline
     kRd32 vm VP_ACK &&& targets = targets && kRd64 vm (VM_STATE * 1<bytes>) = 0L
 
 let private vmPauseFailed (vm: KPtr) (why: string) =
@@ -3739,14 +3810,25 @@ let vmThaw (vm: KPtr) : bool =
         true
     else false
 
-// START once, then keep polling management in the VM-owner proc, including
-// while quiescent. A stop request can PARK a frozen vCPU without thawing it.
-let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) (poll: (KPtr -> unit) option) =
+// Freeze only CPUs. Every participant calls hvVcpuPut before its ACK
+// (INVEPT on VMX, flush on the next SVM entry). Backends cannot DMA to
+// this aperture and the virtual clock keeps running throughout scanout.
+let private vmFbSnapshot vm cpus display =
+    kWr32 vm VP_PHASE vpFreezing
+    kWr32 vm VP_ACK 0
+    if vmPauseBarrier vm cpus false (deadlineInMs 5000L<ms>) then
+        hvFbRefresh vm display
+        kWr32 vm VP_PHASE vpThawing
+        kWr32 vm VP_ACK 0
+        if vmPauseBarrier vm cpus true (deadlineInMs 5000L<ms>) then kWr32 vm VP_PHASE vpRunning
+        else vmPauseFailed vm "framebuffer resume" |> ignore
+    elif kRd64 vm (VM_STATE * 1<bytes>) = 0L then vmPauseFailed vm "framebuffer freeze" |> ignore
+
+// Keep management live even while frozen: a stop can PARK without thawing.
+let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) control (step: KPtr -> Deadline) =
     let mode = boot.Mode
     let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
     let all = int64 ((1 <<< n) - 1)
-    let hz = kRd64 vm (VM_TSCHZ * 1<bytes>)
-    let waitCap = if Option.isSome poll then hz / 100L elif Option.isSome display then hz / 16L else hz / 10L
     kWr64 vm (VM_POWEROFF * 1<bytes>) 0L
     vmResetExitStats vm
     // A reset may leave the clock frozen and vCPUs parked. RESET already
@@ -3755,20 +3837,18 @@ let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay optio
         kWr64 vm (VM_PARKED * 1<bytes>) 0L
         kWr32 vm VP_PHASE vpRunning
         vmDownAll vm (HVM_START ||| mode)
-        let waitUp = vmMakeWaitUp vm
+        let waitUp = vmMakeWaitUp vm control
+        let waitPark = vmMakeWaitUp vm Never
         let mutable stopping = false
         let mutable parkDeadline = deadlineNever
         let mutable parkPending = int all
         let mutable finished = false
         while not finished do
             let served = vmDrainUp vm
-            if kRd64 vm (VM_STATE * 1<bytes>) = 0L then
-                match poll with
-                | Some step -> step vm
-                | None -> ()
+            let mutable deadline = if kRd64 vm (VM_STATE * 1<bytes>) = 0L then step vm else deadlineNever
             let running = kRd32 vm VP_PHASE = vpRunning && kRd64 vm (VM_STATE * 1<bytes>) = 0L
-            let retryVirtio = running && vioFlush vm
-            let retryMsi = running && pciEnabled vm && hvMsiRetry vm
+            let mutable retryVirtio = if running then vioFlush vm else Never
+            let mutable blocked = 0
             if running then
                 vmTick vm boot.Media
                 if pciEnabled vm then
@@ -3777,8 +3857,10 @@ let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay optio
                         kWr64 vm (VM_FLAGS * 1<bytes>) (flags &&& ~~~(VM_XHCI_TEST_ARM ||| VM_XHCI_TEST_READY))
                         HvXhci.xhciKey vm 30 1
                         HvXhci.xhciKey vm 30 0
-                    HvXhci.xhciPoll vm
-                vIoapicRetry vm
+                    let idle = HvXhci.xhciService vm
+                    deadline <- deadlineEarliest deadline (hvTimerDeadline idle (int64 (cycles ())))
+                    blocked <- hvMsiRetry vm
+                blocked <- blocked ||| vIoapicRetry vm
                 if kRd64 vm (VM_POWEROFF * 1<bytes>) = all then
                     hvConsoleLineFlush vm
                     putS "[HV] guest halted with interrupts off (power off)\n"
@@ -3790,8 +3872,10 @@ let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay optio
                 let mutable i = 0
                 while i < n && parkPending <> 0 do
                     let bit = 1 <<< i
-                    if parkPending &&& bit <> 0 && ringTryWriteWake (vmVcpu vm i) HVM_PARK = 1 then
-                        parkPending <- parkPending &&& ~~~bit
+                    if parkPending &&& bit <> 0 then
+                        let rc = ringTryWriteWake (vmVcpu vm i) HVM_PARK
+                        if rc <> 0 then parkPending <- parkPending &&& ~~~bit
+                        if rc = RING_CLOSED then kWr64 vm (VM_STATE * 1<bytes>) 3L
                     i <- i + 1
                 if kRd64 vm (VM_PARKED * 1<bytes>) = all then finished <- true
                 elif deadlinePassed parkDeadline then
@@ -3799,24 +3883,33 @@ let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay optio
                     vmPauseFailed vm "park" |> ignore
                     finished <- true
             if not finished then
-                if running && not stopping then hvFbRefresh vm display
-                let dl = if running && not stopping then vmNextDeadline vm else 0L
-                let cap =
-                    if stopping || retryVirtio || retryMsi || (running && vIoapicPending vm <> 0) then hz / 1000L
-                    else waitCap
-                let t = if dl = 0L then cap else min cap (hvWaitTicks hz dl (vmClockNow vm))
-                if served = 0 && t > 0L then waitUp t else yield_ ()
+                let mutable snapshot = false
+                if running && not stopping then
+                    match display with
+                    | Some d ->
+                        let struct (due, ready) = hvFbSchedule vm d
+                        if deadlinePassed due then
+                            vmFbSnapshot vm (int all) d
+                            snapshot <- true
+                        else
+                            deadline <- deadlineEarliest deadline due
+                            match ready with
+                            | Never -> ()
+                            | _ -> retryVirtio <- Choose(retryVirtio, ready)
+                    | None -> ()
+                    deadline <- deadlineEarliest deadline (hvTimerDeadline (vmNextDeadline vm) (vmClockNow vm))
+                if served <> 0 || snapshot then yield_ ()
+                elif stopping then waitPark parkPending Never parkDeadline
+                elif deadlinePassed deadline then yield_ ()
+                else waitUp blocked retryVirtio deadline
     else
         kWr64 vm (VM_STATE * 1<bytes>) 3L
     kWr32 vm VP_PHASE vpIdle
     // Exit reports precede PARKED on each up ring.
     hvConsoleLineFlush vm
 
-let vmRunWithControl (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) (poll: KPtr -> unit) =
-    vmRunCore vm boot display (Some poll)
-
 let vmRun (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) =
-    vmRunCore vm boot display None
+    vmRunCore vm boot display Never (fun _ -> deadlineNever)
 
 // Standalone Linux claim: pause with the real console/block/net drivers
 // configured, check the clock while held, then let their I/O checks run.
@@ -3825,7 +3918,7 @@ let vmRunPauseTest (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) 
     let mutable until = deadlineNever
     let mutable pausedAt = 0L
     let driverReady vm slot = kRd64 (vioSlot vm slot) (VIO_STATUS * 1<bytes>) &&& 4L <> 0L
-    vmRunWithControl vm boot display (fun owner ->
+    vmRunCore vm boot display Never (fun owner ->
         if stage = 0 && driverReady owner 0 && driverReady owner 1 && driverReady owner 2 then
             if vmFreeze owner then
                 pausedAt <- vmClockNow owner
@@ -3840,7 +3933,8 @@ let vmRunPauseTest (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay option) 
                     putS "[HV] pause-test thawed\n"
                     stage <- 2
                 else kWr64 owner (VM_STATE * 1<bytes>) 3L
-            else kWr64 owner (VM_STATE * 1<bytes>) 3L)
+            else kWr64 owner (VM_STATE * 1<bytes>) 3L
+        if stage = 1 then until else deadlineNever)
 
 // Guest execution has stopped. Consume a snapshot without issuing new I/O.
 let private vmDiscardWorkerMessages (r: int) =
@@ -3864,6 +3958,7 @@ let private vmRetireWorkers (vm: KPtr) (count: int) =
         // Take a final retirement sample after the last sleep, even if the
         // deadline passed. Do not send any further commands after it.
         timeLeft <- not (deadlinePassed deadline)
+        let mutable events = Never
         let mutable i = 0
         while i < count do
             let bit = 1 <<< i
@@ -3872,14 +3967,22 @@ let private vmRetireWorkers (vm: KPtr) (count: int) =
                 let identity = kRd64 w 0<bytes> * 1L<procidentity>
                 if rtProcRetired identity then pending <- pending &&& ~~~bit
                 elif timeLeft then
-                    vmDiscardWorkerMessages (vmUp vm i)
-                    if sent &&& bit = 0 then
-                        let down = kRd32 w 8<bytes>
-                        let cmd = if i < vcpus then HVM_EXIT else VIO_CODE_EXIT
-                        if ringTryWriteWake down cmd = 1 then sent <- sent ||| bit
+                    let up = vmUp vm i
+                    vmDiscardWorkerMessages up
+                    events <- Choose(events, Retired identity)
+                    let x = ringTryRead up
+                    if x <> RING_CLOSED then
+                        let m = hvRingUnpack x
+                        if m <> 0 then msgRelease m
+                        events <- Choose(events, RingReadable up)
+                        if sent &&& bit = 0 then
+                            let down = kRd32 w 8<bytes>
+                            let cmd = if i < vcpus then HVM_EXIT else VIO_CODE_EXIT
+                            let rc = ringTryWriteWake down cmd
+                            if rc = 1 then sent <- sent ||| bit
+                            elif rc = 0 then events <- Choose(events, RingWritable down)
             i <- i + 1
-        if pending <> 0 && timeLeft then
-            syncUntil Never (deadlineEarliest deadline (deadlineInMs 1L<ms>)) |> ignore
+        if pending <> 0 && timeLeft then syncUntil events deadline |> ignore
     if pending <> 0 then
         putS "[HV] teardown: procs not gone (worker mask "
         putxL (int64 pending)
@@ -4033,9 +4136,7 @@ let private vmProbeRetire (worker: ProcIdentity) (cmd: EndpointCtl) (result: End
     endpointRevoke result |> ignore
     if worker = 0L<procidentity> then false
     else
-        let deadline = deadlineInMs 5000L<ms>
-        while not (rtProcRetired worker) && not (deadlinePassed deadline) do yield_ ()
-        rtProcRetired worker
+        Proc.waitRetired worker (deadlineInMs 5000L<ms>)
 
 // Two live independent VM roots exercise the same GPA concurrently. Retire
 // one while its worker is still live, then replace the other worker and try a
@@ -4112,6 +4213,7 @@ let private vmSpawnVcpu (vm: KPtr) (i: int) (cpu: int) shared : int =
                 Some { Index = i; Vendor = kRd64 vm (VM_VENDOR * 1<bytes>)
                        HostCpu = cpu; Access = int64 worker * 1L<guestdmaview>; Count = count; Hz = kRd64 vm (VM_TSCHZ * 1<bytes>)
                        Boot = kRd64 vm (VM_BOOTTSC * 1<bytes>); Up = up; Down = down; Shared = shared
+                       FbMode = hvFbMode vm
                        VmId = kRd64 vm (VM_ID * 1<bytes>); Flags = kRd64 vm (VM_FLAGS * 1<bytes>) }) hvVcpuProc
     if identity <> 0L<procidentity> then
         kWr64 vm ((VM_VCPUS + i * 8) * 1<bytes>) (int64 down)
@@ -4201,10 +4303,10 @@ let private vmRingProbe () =
     // Closing the gate cancels early failures. On success the target exits
     // with work pending, and its exact old identity may no longer be wired.
     if not carried then ringFree gate
-    while target <> 0L<procidentity> && not (rtProcRetired target) && not (deadlinePassed deadline) do yield_ ()
-    while peer <> 0L<procidentity> && not (rtProcRetired peer) && not (deadlinePassed deadline) do yield_ ()
+    let targetGone = target <> 0L<procidentity> && Proc.waitRetired target deadline
+    let peerGone = peer <> 0L<procidentity> && Proc.waitRetired peer deadline
     let stale =
-        if carried && rtProcRetired target then
+        if carried && targetGone then
             ringTryWriteWake down 11 = RING_CLOSED && ringTryRead up = RING_CLOSED &&
             ringCreateBound 2 owner target = 0 && ringUsed down = 0
         else false
@@ -4214,7 +4316,7 @@ let private vmRingProbe () =
     ringFree closing
     ringFree verdict
     procReapDead ()
-    let ok = stale && rtProcRetired peer
+    let ok = stale && peerGone
     putS (if ok then "[HV] ring authority OK\n" else "[HV] ring authority FAIL\n")
     ok
 
@@ -4250,22 +4352,37 @@ let vmReport (vm: KPtr) =
 // receives a VM pointer or touches the exit or I/O rings.
 type VmControl =
     { Id: int; Port: VmServer; mutable State: int; mutable Starting: bool
-      MaxBoots: int; mutable Abandoned: bool; mutable Retired: bool }
+      MaxBoots: int; mutable Abandoned: bool; mutable Retired: bool
+      mutable Await: int<vmop>; mutable Target: int }
 
-let private vmServiceControl (control: VmControl) lifeInput crashed (vm: KPtr) =
+let private vmServiceControl (control: VmControl) lifeInput (vm: KPtr) =
     let answer value =
         if not (vmReply control.Port value) then control.Abandoned <- true
     if control.Starting then
         control.State <- vmRunning
         control.Starting <- false
         answer vmRunning
-    let cmd =
-        if crashed then syncUntil (endpointRecvEvent control.Port.Commands) (deadlineInMs 10L<ms>)
-        else endpointTryRecv control.Port.Commands
+    let sample op = kRd32 vm (if op = vmAwaitBeat then vmBeatOffset else vmProbeOffset)
+    if control.Await <> 0<vmop> then
+        if control.State = vmCrashed then
+            answer (if control.Await = vmAwaitChange then vmCrashed else vmBadState)
+            control.Await <- 0<vmop>
+        elif control.Await = vmAwaitBeat || control.Await = vmAwaitNetwork then
+            let value = sample control.Await
+            if value >= control.Target then
+                control.Await <- 0<vmop>
+                answer value
+    let cmd = endpointTryRecv control.Port.Commands
     if cmd = ENDPOINT_CLOSED then control.Abandoned <- true
     elif cmd >= 0 then
-        let op = cmd * 1<vmop>
+        let op = (cmd &&& 255) * 1<vmop>
         if op = vmQuery then answer control.State
+        elif (op = vmAwaitBeat || op = vmAwaitNetwork) && control.State = vmRunning then
+            control.Target <- sample op + (cmd >>> 8)
+            control.Await <- op
+        elif op = vmAwaitChange then
+            if control.State = vmRunning then control.Await <- op else answer control.State
+        elif op = vmAwaitStopped && control.State = vmStopping then control.Await <- op
         elif op = vmProgress then answer (kRd32 vm vmBeatOffset)
         elif op = vmNetworkReady then answer (kRd32 vm vmProbeOffset)
         elif op = vmPause && control.State = vmRunning then
@@ -4295,6 +4412,7 @@ let private vmServiceControl (control: VmControl) lifeInput crashed (vm: KPtr) =
             answer vmStopping
         else answer vmBadState
     if control.Abandoned then kWr64 vm (VM_STATE * 1<bytes>) 1L
+    deadlineNever
 
 // mode: 1 = test guest, 2 = Linux
 let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort option) (record: int)
@@ -4407,22 +4525,25 @@ let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort opt
                                 kWr64 vm (VM_STATE * 1<bytes>) 1L
                             else
                                 let lifeInput = boot.ManagedLifecycle && id = 0
-                                vmRunWithControl vm boot display (vmServiceControl c lifeInput false)
+                                vmRunCore vm boot display (EndpointReadable c.Port.Commands) (vmServiceControl c lifeInput)
                         | None ->
                             if boot.PauseTest then vmRunPauseTest vm boot display
                             else vmRun vm boot display
                         if mode = 2 then hvRevokeEdu vm edu
                         vmReport vm
                         match control with
-                        | Some c when kRd64 vm (VM_STATE * 1<bytes>) = vmGuestFaulted && not c.Starting ->
+                        | Some c when boot.Managed <> 0 && kRd64 vm (VM_STATE * 1<bytes>) = vmGuestFaulted && not c.Starting ->
                             // Core only leaves this fault intact after all
                             // vCPUs park. Backends may finish issued work, but
                             // only a successful platform reset permits START.
                             c.State <- vmCrashed
+                            let waitUp = vmMakeWaitUp vm (EndpointReadable c.Port.Commands)
                             while kRd64 vm (VM_STATE * 1<bytes>) = vmGuestFaulted do
-                                vmDrainUp vm |> ignore
+                                let served = vmDrainUp vm
                                 if kRd64 vm (VM_STATE * 1<bytes>) = vmGuestFaulted then
-                                    vmServiceControl c false true vm
+                                    vmServiceControl c false vm |> ignore
+                                    if served = 0 && kRd64 vm (VM_STATE * 1<bytes>) = vmGuestFaulted then
+                                        waitUp 0 Never deadlineNever
                         | _ -> ()
                         // reboot: reset the platform and boot again (bounded)
                         if kRd64 vm (VM_STATE * 1<bytes>) = 2L && mode = 2 && kRd64 vm (VM_BOOTS * 1<bytes>) < int64 maxBoots then

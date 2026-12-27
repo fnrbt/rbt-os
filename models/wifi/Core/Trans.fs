@@ -143,6 +143,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             elif opts.Discrete then 0x0010D000u else 0x2010D000u
         fhIndex <- 0; fhPos <- 0; fhMaskLoaded <- 0u; fhReleased <- false
         if opts.FhBoot then
+            prph.[Prph.SCD_EN_CTRL] <- 0u
             csr.[0x1c44] <- 0x01000000u
             csr.[0x1eb0] <- 0xffff0000u
         csr.[Csr.GP_CNTRL] <- (if rfkillHw then 0u else Csr.GP_HW_RF_KILL_SW)
@@ -447,6 +448,9 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                 errors.Add($"FH section {fhIndex}+{fhPos} DMA mismatch, dst=0x{dst:x} len={n}")
             else
                 fhPos <- fhPos + n
+                if opts.Iwl7000 && fhPos = sec.Data.Length then
+                    fhIndex <- fhIndex + 1
+                    fhPos <- 0
                 raiseFh Csr.FH_D2S_CH0
 
     member private this.FhStatus(value: uint32) =
@@ -572,6 +576,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     member this.ProcessCmdQueue() =
         match cmdQ with
         | None -> ()
+        | Some _ when opts.FhBoot && this.Prph Prph.SCD_EN_CTRL &&& 1u = 0u -> ()
         | Some q ->
             let mutable guard = 0
             while q.Read <> q.Write && guard < 512 do
@@ -590,6 +595,17 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                     let payload = Le.sub data 8 (min length (data.Length - 8))
                     this.OnHostCommand group cmd ver seq payload
 
+    // A write pointer publishes descriptors, but only an enabled FH scheduler
+    // can fetch them. Preserve pending work across a disable/enable cycle.
+    member private this.ScheduleCommands(q: TxQueue) =
+        if q.Read <> q.Write && isNull txTimer then
+            if opts.FhBoot && this.Prph Prph.SCD_EN_CTRL &&& 1u = 0u then
+                if opts.TraceRegs then log 0 "TX q0 pending: SCD_EN_CTRL bit 0 clear"
+            else
+                txTimer <- clock.Schedule(clock.NowNs() + opts.CmdLatencyNs, fun () ->
+                    txTimer <- null
+                    this.ProcessCmdQueue())
+
     member this.Doorbell(v: uint32) =
         let qid = if opts.FhBoot then int (v >>> 8) &&& 31 else int (v >>> 16) &&& 0x1FF
         let ptr = int v &&& opts.TxPtrMask
@@ -597,10 +613,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             match cmdQ with
             | Some q ->
                 q.Write <- ptr
-                if isNull txTimer then
-                    txTimer <- clock.Schedule(clock.NowNs() + opts.CmdLatencyNs, fun () ->
-                        txTimer <- null
-                        this.ProcessCmdQueue())
+                this.ScheduleCommands q
             | None -> warns.Add($"command doorbell 0x{v:x} before the firmware runs")
         else
             match txq.TryGetValue qid with
@@ -634,8 +647,13 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     member this.WritePrph(addr: int, v: uint32) =
         let a = addr &&& Prph.MASK
         if opts.TraceRegs then log 0 ($"prph wr 0x{a:x6} = 0x{v:x8} @{clock.NowNs() / 1000L}")
-        if opts.FhBoot && a = 0x300c && v = 0x01000000u then
+        if opts.FhBoot && a = 0x300c && v = (if opts.Iwl7000 then 0x00400000u else 0x01000000u) then
             fhReleased <- true
+        elif opts.FhBoot && a = Prph.SCD_EN_CTRL then
+            prph.[a] <- v
+            match cmdQ with
+            | Some q when v &&& 1u <> 0u -> this.ScheduleCommands q
+            | _ -> ()
         elif opts.Cc && a = 0x5C44 && v = 1u then this.StartBoot()
         elif a = Prph.UREG_CPU_INIT_RUN then
             if v = 1u then
@@ -733,6 +751,14 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             elif v &&& Csr.RST_FORCE_NMI <> 0u then
                 warns.Add("host forced an NMI (CSR_RESET_REG_FLAG_FORCE_NMI)")
                 csr.[o] <- v &&& ~~~Csr.RST_FORCE_NMI
+            elif opts.Iwl7000 && v = 0u && fhReleased && fhIndex < fhBanks.Length &&
+                 fhBanks.[fhIndex].Offset = 0xffffccccu && fhPos = 0 && rxq.[0].Enabled then
+                csr.[o] <- 0u
+                fhReleased <- false
+                fwRunning <- true
+                let image = if this.FhInit then "INIT" else "RT"
+                log 0 ($"{opts.Model} {image} DMA verified: {fhIndex} sections, ALIVE v3")
+                this.OnFwStart()
             else
                 // STOP_MASTER -> MASTER_DISABLED once the bus master has drained
                 if v &&& Csr.RST_STOP_MASTER <> 0u && rd o &&& Csr.RST_STOP_MASTER = 0u then

@@ -172,25 +172,26 @@ let ip6Route (s: Ip6Stack) scope (dst: StackIp) =
     if best < 0 then None
     else Some { Link = best; Source = source; Destination = dst; Hop = hop; Mtu = 1280 }
 
-let ip6RouteAlive (s: Ip6Stack) (route: StackRoute) =
-    if not (ip6Owns s route.Link route.Source) then false
-    elif ip6IsLocal route.Destination then true
+// Both a local address and a next hop must remain valid. Independent
+// advertisements can cover the same route, so the last matching one wins.
+let ip6RouteUntil (s: Ip6Stack) (route: StackRoute) =
+    let link = s.Links.[route.Link]
+    if link.Mtu < 1280 then deadlineAtUs 0L<us>
+    elif ip6IsLocal route.Destination then
+        if route.Source = link.Local then deadlineNever else deadlineAtUs 0L<us>
     else
-        let link = s.Links.[route.Link]
-        let now = s.Now ()
-        let mutable found = false
-        let mutable i = 0
-        if route.Hop = route.Destination then
-            while not found && i < link.Prefixes.Length do
-                let p = link.Prefixes.[i]
-                found <- p.OnLinkUntil > now && ip6PrefixMatch route.Destination p.Network p.Bits
-                i <- i + 1
-        else
-            while not found && i < link.Routers.Length do
+        let mutable address = 0L<us>
+        let mutable hop = 0L<us>
+        for i = 0 to link.Prefixes.Length - 1 do
+            let p = link.Prefixes.[i]
+            if p.AddrUntil > address && route.Source = ip6LinkAddress link p then address <- p.AddrUntil
+            if route.Hop = route.Destination && p.OnLinkUntil > hop &&
+               ip6PrefixMatch route.Destination p.Network p.Bits then hop <- p.OnLinkUntil
+        if route.Hop <> route.Destination then
+            for i = 0 to link.Routers.Length - 1 do
                 let r = link.Routers.[i]
-                found <- r.Until > now && r.Address = route.Hop
-                i <- i + 1
-        found
+                if r.Address = route.Hop then hop <- max hop r.Until
+        deadlineAtUs (min address hop)
 
 let private ip6SendNd (s: Ip6Stack) nd src dst mac kind target flags =
     let isRs = kind = 133
@@ -215,7 +216,7 @@ let private ip6SendNd (s: Ip6Stack) nd src dst mac kind target flags =
         writeBE16 (kAdd icmp 2<bytes>) (ip6Checksum f icmp 58 len)
         s.Tx nd h (54 + len) |> ignore
 
-let ip6Tick (s: Ip6Stack) nd =
+let ip6Advance (s: Ip6Stack) nd =
     let link = s.Links.[nd]
     if link.Solicit > 0 then
         let now = s.Now ()
@@ -223,6 +224,7 @@ let ip6Tick (s: Ip6Stack) nd =
             ip6SendNd s nd link.Local ip6AllRouters (ip6GroupMac ip6AllRouters) 133 ip6None 0
             link.Solicit <- link.Solicit - 1
             link.SolicitAt <- now + 4000000L<us>
+    if link.Solicit > 0 then deadlineAtUs link.SolicitAt else deadlineNever
 
 let private ip6FindNeighbor (link: Ip6Link) dst =
     let mutable i = 0
@@ -251,6 +253,11 @@ let ip6Resolve (s: Ip6Stack) (route: StackRoute) =
             let src = if ip6IsLocal route.Hop then link.Local else route.Source
             ip6SendNd s nd src group (ip6GroupMac group) 135 route.Hop 0
         -1L
+
+let ip6ResolveRetry (s: Ip6Stack) (route: StackRoute) =
+    let link = s.Links.[route.Link]
+    let i = ip6FindNeighbor link route.Hop
+    deadlineAtUs link.Neighbors.[i].Retry
 
 let private ip6Learn (s: Ip6Stack) nd addr mac =
     let link = s.Links.[nd]

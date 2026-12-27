@@ -52,6 +52,107 @@ extern int rbt_portal_validate_response(uint16_t req_type, uint16_t resp_type,
                                         const char **err_out);
 extern int rbt_portal_serve_one_fd(int client_fd, int host_fd);
 
+typedef struct rbt_portal_clip_state {
+    bool   has_value;
+    char   mime[129];
+    char  *data;
+    size_t data_len;
+} rbt_portal_clip_state_t;
+
+typedef int (*rbt_portal_audio_sink_cb)(const rbt_audio_pcm_hdr_t *hdr,
+                                        const uint8_t *pcm,
+                                        void *ctx);
+
+typedef struct rbt_portal_audio_state {
+    uint32_t                 last_stream_id;
+    uint32_t                 last_sample_rate;
+    uint16_t                 last_channels;
+    uint16_t                 last_format;
+    uint32_t                 total_frames;
+    uint32_t                 total_bytes;
+    rbt_portal_audio_sink_cb sink_cb;
+    void                    *sink_ctx;
+} rbt_portal_audio_state_t;
+
+extern int rbt_portal_clip_init(rbt_portal_clip_state_t *st);
+extern void rbt_portal_clip_destroy(rbt_portal_clip_state_t *st);
+extern void rbt_portal_audio_init(rbt_portal_audio_state_t *st,
+                                  rbt_portal_audio_sink_cb sink_cb,
+                                  void *sink_ctx);
+extern int rbt_portal_serve_one_local(int client_fd,
+                                      rbt_portal_clip_state_t *clip,
+                                      rbt_portal_audio_state_t *audio);
+
+typedef struct rbt_ck_gpu_slot {
+    bool     live;
+    uint32_t generation;
+    uint32_t device_id;
+    uint32_t target;
+    uint32_t format;
+    uint32_t bind;
+    uint32_t width;
+    uint32_t height;
+    uint32_t byte_size;
+    uint32_t acquire_fence;
+} rbt_ck_gpu_slot_t;
+
+typedef int (*rbt_ck_gpu_submit_cb)(const rbt_gpu_submit3d_hdr_t *hdr,
+                                    uint32_t target_dev_id,
+                                    uint32_t vertex_dev_id,
+                                    const uint32_t *rewritten_words,
+                                    size_t word_count,
+                                    void *ctx);
+
+typedef int (*rbt_ck_gpu_present_cb)(const rbt_gpu_present_req_t *req,
+                                     uint32_t dev_id,
+                                     uint32_t fence,
+                                     void *ctx);
+
+typedef void (*rbt_ck_gpu_destroy_cb)(uint32_t dev_id, void *ctx);
+
+typedef struct rbt_ck_gpu_state {
+    rbt_ck_gpu_slot_t     slots[RBT_GPU_SLOTS_PER_CLIENT];
+    uint32_t              next_device_id;
+    uint32_t              next_fence;
+    uint32_t              live_resources;
+    uint32_t              submit_count;
+    uint32_t              last_submit_words;
+    uint32_t              present_count;
+    uint32_t              last_present_handle;
+    uint32_t              last_fence;
+    rbt_ck_gpu_submit_cb  on_submit3d;
+    rbt_ck_gpu_present_cb on_present;
+    rbt_ck_gpu_destroy_cb on_destroy;
+    void                 *backend_ctx;
+} rbt_ck_gpu_state_t;
+
+typedef int (*rbt_ck_audio_sink_cb)(const rbt_audio_pcm_hdr_t *hdr,
+                                    const uint8_t *pcm,
+                                    void *ctx);
+
+typedef struct rbt_ck_audio_state {
+    uint32_t             last_stream_id;
+    uint32_t             last_sample_rate;
+    uint16_t             last_channels;
+    uint16_t             last_format;
+    uint32_t             total_frames;
+    uint32_t             total_bytes;
+    rbt_ck_audio_sink_cb sink_cb;
+    void                *sink_ctx;
+} rbt_ck_audio_state_t;
+
+extern void rbt_ck_gpu_init(rbt_ck_gpu_state_t *st,
+                            rbt_ck_gpu_submit_cb on_submit3d,
+                            rbt_ck_gpu_present_cb on_present,
+                            rbt_ck_gpu_destroy_cb on_destroy,
+                            void *backend_ctx);
+extern void rbt_ck_audio_init(rbt_ck_audio_state_t *st,
+                              rbt_ck_audio_sink_cb sink_cb,
+                              void *sink_ctx);
+extern int rbt_ck_serve_one_fd_ctx(int fd, bool dry_run,
+                                   rbt_ck_gpu_state_t *gpu,
+                                   rbt_ck_audio_state_t *audio);
+
 typedef enum rbt_ck_mode {
     RBT_CK_MODE_VSOCK_LISTEN = 0,
     RBT_CK_MODE_HOST_UNIX = 1,
@@ -312,7 +413,7 @@ static void wl_build_pool_resize(uint8_t out[12], uint32_t pool_id,
 static void test_proto_headers(void) {
     uint8_t raw[12];
     rbt_wl_header_t in, out;
-    rbt_ctl_header_t cin, cout;
+    rbt_ctl_header_t cin, cout = {0};
     uint8_t p8[8], p12[12], p4[4];
     uint32_t pid = 0u, sz = 0u, off = 0u, len = 0u;
 
@@ -411,6 +512,11 @@ static void test_proto_headers(void) {
     CHECK(rbt_ctl_decode_header(raw, &cout) == RBT_PROTO_OK);
     CHECK(cout.magic == RBT_CTL_MAGIC && cout.msg_type == RBT_CTL_PORTAL_OPEN_URI);
     CHECK(cout.payload_len == 42u);
+    cin.msg_type = RBT_CTL_INSTALL_PROGRESS;
+    CHECK(rbt_ctl_encode_header(raw, &cin) == RBT_PROTO_OK);
+    CHECK(raw[4] == 2u && raw[5] == 2u);
+    CHECK(rbt_ctl_decode_header(raw, &cout) == RBT_PROTO_OK);
+    CHECK(cout.msg_type == RBT_CTL_INSTALL_PROGRESS);
 
     cin.magic = 0xDEADBEEFu;
     CHECK(rbt_ctl_encode_header(raw, &cin) == RBT_PROTO_ERR_BAD_MAGIC);
@@ -1018,8 +1124,8 @@ static void test_cokernel_agent(void) {
                      "{\"verb\":\"flatpak-install-start\",\"arg\":\"--bad\"}",
                      RBT_CTL_RESP_ERR, "invalid_flatpak_app_id");
     check_ck_dry_run(pair[0], pair[1],
-                     "{\"verb\":\"flatpak-install-poll\"}",
-                     RBT_CTL_RESP_OK, "\"verb\":\"flatpak-install-poll\"");
+                     "{\"verb\":\"flatpak-install-progress\"}",
+                     RBT_CTL_RESP_OK, "\"verb\":\"flatpak-install-progress\"");
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"flatpak-uninstall\",\"arg\":\"org.gnome.Calculator\"}",
                      RBT_CTL_RESP_OK, "[\"flatpak\",\"uninstall\",\"-y\",\"--noninteractive\",\"org.gnome.Calculator\"]");
@@ -1256,8 +1362,8 @@ static void test_cokernel_cli_and_live_exec(void) {
         CHECK(rlen > 0 && rtype == RBT_CTL_RESP_OK);
         CHECK(strstr(resp_buf, "Calc \\\"Pro\\\"\\\\1") != NULL);
 
-        /* flatpak-install-poll with no active install returns no_active_install */
-        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-install-poll\"}", 31u,
+        /* A snapshot before an install is an error. */
+        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-install-progress\"}", 35u,
                                           false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
         CHECK(rlen > 0 && rtype == RBT_CTL_RESP_ERR);
         CHECK(strstr(resp_buf, "no_active_install") != NULL);
@@ -1284,6 +1390,43 @@ static void test_cokernel_cli_and_live_exec(void) {
         CHECK(rlen > 0 && rtype == RBT_CTL_RESP_ERR);
         CHECK(strstr(resp_buf, "\"exit_code\":3") != NULL);
         CHECK(strstr(resp_buf, "install-err-detail") != NULL);
+
+        /* No request after start: a short-lived PTY must still publish
+         * its terminal status, including when the hangup races waitpid. */
+        {
+            const char *req = "{\"verb\":\"flatpak-install-start\",\"arg\":\"org.gnome.Calculator\"}";
+            int sp[2], status;
+            rbt_ctl_header_t hdr;
+            char *frame = NULL;
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+            pid_t agent = fork();
+            CHECK(agent >= 0);
+            if (agent == 0) {
+                close(sp[0]);
+                alarm(5);
+                (void)rbt_ck_serve_stream_fd(sp[1], false, false);
+                _exit(0);
+            }
+            close(sp[1]);
+            CHECK(t_send_ctl_frame(sp[0], RBT_CTL_COKERNEL_REQUEST, req, strlen(req)) == 0);
+            CHECK(t_recv_ctl_frame(sp[0], &hdr, &frame) == 0);
+            CHECK(frame && hdr.msg_type == RBT_CTL_RESP_OK && strstr(frame, "\"progress_type\":514"));
+            free(frame);
+            bool done = false;
+            while (!done) {
+                frame = NULL;
+                int rc = t_recv_ctl_frame(sp[0], &hdr, &frame);
+                CHECK(rc == 0);
+                if (rc != 0) break;
+                CHECK(hdr.msg_type == RBT_CTL_INSTALL_PROGRESS);
+                done = strstr(frame, "\"done\":1") != NULL;
+                if (done) CHECK(strstr(frame, "\"exit_code\":3") != NULL);
+                free(frame);
+            }
+            close(sp[0]);
+            CHECK(waitpid(agent, &status, 0) == agent);
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        }
 
         /* flatpak-update > 256 KiB stdout: bounded without deadlock */
         rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-update\"}", 25u,
@@ -1339,6 +1482,616 @@ static void test_cokernel_cli_and_live_exec(void) {
     }
 }
 
+/* ---------- Test 5: VirGL / Gpu/1 3D submit & present forwarding ---------- */
+
+static int t_send_ctl_bytes(int fd, uint16_t msg_type, const uint8_t *data, size_t len) {
+    uint8_t raw[RBT_CTL_HEADER_SIZE];
+    rbt_ctl_header_t hdr;
+    hdr.magic = RBT_CTL_MAGIC;
+    hdr.msg_type = msg_type;
+    hdr.flags = RBT_CTL_FLAG_NONE;
+    hdr.payload_len = (uint32_t)len;
+    if (rbt_ctl_encode_header(raw, &hdr) != RBT_PROTO_OK) {
+        return -1;
+    }
+    if (t_write_all(fd, raw, sizeof(raw)) != 0) {
+        return -1;
+    }
+    if (len > 0u && data != NULL) {
+        return t_write_all(fd, data, len);
+    }
+    return 0;
+}
+
+static int t_recv_ctl_bytes(int fd, rbt_ctl_header_t *hdr_out, uint8_t **payload_out) {
+    uint8_t raw[RBT_CTL_HEADER_SIZE];
+    uint8_t *buf = NULL;
+    if (t_read_exact(fd, raw, sizeof(raw)) != 0) {
+        return -1;
+    }
+    if (rbt_ctl_decode_header(raw, hdr_out) != RBT_PROTO_OK) {
+        return -1;
+    }
+    if (hdr_out->payload_len > 0u) {
+        buf = (uint8_t *)malloc(hdr_out->payload_len + 1u);
+        if (!buf) {
+            return -1;
+        }
+        if (t_read_exact(fd, buf, hdr_out->payload_len) != 0) {
+            free(buf);
+            return -1;
+        }
+        buf[hdr_out->payload_len] = '\0';
+    }
+    *payload_out = buf;
+    return 0;
+}
+
+typedef struct t_gpu_capture {
+    uint32_t submit_calls;
+    uint32_t target_dev_id;
+    uint32_t vertex_dev_id;
+    uint32_t rewritten_surf_dev_id;
+    uint32_t rewritten_vb_dev_id;
+    uint32_t present_calls;
+    uint32_t present_dev_id;
+    uint32_t present_fence;
+    uint32_t destroy_calls;
+    uint32_t last_destroyed_dev_id;
+} t_gpu_capture_t;
+
+static int t_gpu_on_submit(const rbt_gpu_submit3d_hdr_t *hdr,
+                           uint32_t target_dev_id,
+                           uint32_t vertex_dev_id,
+                           const uint32_t *rewritten_words,
+                           size_t word_count,
+                           void *ctx) {
+    t_gpu_capture_t *cap = (t_gpu_capture_t *)ctx;
+    (void)hdr;
+    cap->submit_calls++;
+    cap->target_dev_id = target_dev_id;
+    cap->vertex_dev_id = vertex_dev_id;
+    /* word[0]=CREATE_OBJECT(SURFACE,5), word[1]=objHandle, word[2]=rewritten devId */
+    if (word_count >= 16u) {
+        cap->rewritten_surf_dev_id = rewritten_words[2];
+        /* After CREATE_OBJECT(6 words) + SET_FB_STATE(4 words) = offset 10:
+         * word[10]=SET_VERTEX_BUFFERS(3), word[11]=stride, word[12]=offset, word[13]=devId */
+        cap->rewritten_vb_dev_id = rewritten_words[13];
+    }
+    return 0;
+}
+
+static int t_gpu_on_present(const rbt_gpu_present_req_t *req,
+                            uint32_t dev_id,
+                            uint32_t fence,
+                            void *ctx) {
+    t_gpu_capture_t *cap = (t_gpu_capture_t *)ctx;
+    (void)req;
+    cap->present_calls++;
+    cap->present_dev_id = dev_id;
+    cap->present_fence = fence;
+    return 0;
+}
+
+static void t_gpu_on_destroy(uint32_t dev_id, void *ctx) {
+    t_gpu_capture_t *cap = (t_gpu_capture_t *)ctx;
+    cap->destroy_calls++;
+    cap->last_destroyed_dev_id = dev_id;
+}
+
+static void test_virgl_gpu_forwarding(void) {
+    int sp[2];
+    rbt_ck_gpu_state_t gpu;
+    t_gpu_capture_t cap;
+    rbt_ctl_header_t rhdr;
+    uint8_t *rpay = NULL;
+    rbt_gpu_create_req_t creq;
+    uint8_t cbuf[RBT_GPU_RESOURCE_CREATE_SIZE];
+    rbt_gpu_resp_t gresp;
+    uint32_t tex_handle = 0u;
+    uint32_t vb_handle = 0u;
+    uint32_t depth_handle = 0u;
+    uint32_t i;
+
+    memset(&cap, 0, sizeof(cap));
+    rbt_ck_gpu_init(&gpu, t_gpu_on_submit, t_gpu_on_present, t_gpu_on_destroy, &cap);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+
+    /* 1. Protocol-level create bounds rejections */
+    creq.target = RBT_GPU_TARGET_TEX2D;
+    creq.format = RBT_GPU_FMT_BGRA8_UNORM;
+    creq.bind = RBT_GPU_BIND_RENDER_TARGET | RBT_GPU_BIND_SCANOUT;
+    creq.width = RBT_GPU_MAX_WIDTH + 1u;
+    creq.height = 64u;
+    creq.byte_size = (RBT_GPU_MAX_WIDTH + 1u) * 64u * 4u;
+    CHECK(rbt_gpu_validate_create_req(&creq) == RBT_PROTO_ERR_BAD_DIMS);
+
+    creq.width = 1024u;
+    creq.height = 1024u;
+    creq.byte_size = 1024u * 1024u * 4u - 1u;
+    CHECK(rbt_gpu_validate_create_req(&creq) == RBT_PROTO_ERR_BAD_BOUNDS);
+
+    creq.byte_size = RBT_GPU_MAX_BYTES + 4u;
+    CHECK(rbt_gpu_validate_create_req(&creq) == RBT_PROTO_ERR_BAD_BOUNDS);
+
+    creq.format = 99u;
+    creq.byte_size = 1024u * 1024u * 4u;
+    CHECK(rbt_gpu_validate_create_req(&creq) == RBT_PROTO_ERR_BAD_FORMAT);
+
+    creq.format = RBT_GPU_FMT_DEPTH32F;
+    creq.bind = RBT_GPU_BIND_RENDER_TARGET;
+    CHECK(rbt_gpu_validate_create_req(&creq) == RBT_PROTO_ERR_BAD_BIND);
+
+    creq.format = RBT_GPU_FMT_BGRA8_UNORM;
+    creq.bind = 0x80000u; /* disallowed bind bit */
+    CHECK(rbt_gpu_validate_create_req(&creq) == RBT_PROTO_ERR_BAD_BIND);
+
+    /* 2. Create valid TEX2D render target (64x64 BGRA8) */
+    creq.target = RBT_GPU_TARGET_TEX2D;
+    creq.format = RBT_GPU_FMT_BGRA8_UNORM;
+    creq.bind = RBT_GPU_BIND_RENDER_TARGET | RBT_GPU_BIND_SCANOUT;
+    creq.width = 64u;
+    creq.height = 64u;
+    creq.byte_size = 64u * 64u * 4u;
+    CHECK(rbt_gpu_encode_create_req(cbuf, &creq) == RBT_PROTO_OK);
+    CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_RESOURCE_CREATE, cbuf, sizeof(cbuf)) == 0);
+    CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+    CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+    CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+    CHECK(rbt_gpu_decode_resp(rpay, rhdr.payload_len, &gresp) == RBT_PROTO_OK);
+    CHECK(gresp.handle == 0x10u && gresp.fence == 0u);
+    tex_handle = gresp.handle;
+    free(rpay);
+
+    /* 3. Create valid vertex buffer (4096 bytes) */
+    creq.target = RBT_GPU_TARGET_BUFFER;
+    creq.format = RBT_GPU_FMT_R8_UNORM;
+    creq.bind = RBT_GPU_BIND_VERTEX_BUFFER;
+    creq.width = 4096u;
+    creq.height = 1u;
+    creq.byte_size = 4096u;
+    CHECK(rbt_gpu_encode_create_req(cbuf, &creq) == RBT_PROTO_OK);
+    CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_RESOURCE_CREATE, cbuf, sizeof(cbuf)) == 0);
+    CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+    CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+    CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+    CHECK(rbt_gpu_decode_resp(rpay, rhdr.payload_len, &gresp) == RBT_PROTO_OK);
+    CHECK(gresp.handle == 0x11u);
+    vb_handle = gresp.handle;
+    free(rpay);
+
+    /* 4. Create valid depth texture (to test present rejects DEPTH32F) */
+    creq.target = RBT_GPU_TARGET_TEX2D;
+    creq.format = RBT_GPU_FMT_DEPTH32F;
+    creq.bind = RBT_GPU_BIND_DEPTH_STENCIL;
+    creq.width = 64u;
+    creq.height = 64u;
+    creq.byte_size = 64u * 64u * 4u;
+    CHECK(rbt_gpu_encode_create_req(cbuf, &creq) == RBT_PROTO_OK);
+    CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_RESOURCE_CREATE, cbuf, sizeof(cbuf)) == 0);
+    CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+    CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+    CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+    CHECK(rbt_gpu_decode_resp(rpay, rhdr.payload_len, &gresp) == RBT_PROTO_OK);
+    depth_handle = gresp.handle;
+    free(rpay);
+
+    /* 5. Submit valid VirGL3D command stream and verify resource handle rewriting */
+    {
+        uint32_t words[41];
+        uint8_t payload[RBT_GPU_SUBMIT_3D_HDR_SIZE + sizeof(words)];
+        rbt_gpu_submit3d_hdr_t shdr;
+        size_t w = 0u;
+
+        /* CREATE_OBJECT SURFACE (len=5): objHandle=7, res=tex_handle, fmt=BGRA8(1) */
+        words[w++] = (5u << 16) | (RBT_VIRGL_OBJ_SURFACE << 8) | RBT_VIRGL_CCMD_CREATE_OBJECT;
+        words[w++] = 7u;
+        words[w++] = tex_handle;
+        words[w++] = 1u;
+        words[w++] = 0u;
+        words[w++] = 0u;
+        /* SET_FRAMEBUFFER_STATE (len=3): nr_cbufs=1, zsurf=0, cbuf0=7 */
+        words[w++] = (3u << 16) | RBT_VIRGL_CCMD_SET_FRAMEBUFFER_STATE;
+        words[w++] = 1u;
+        words[w++] = 0u;
+        words[w++] = 7u;
+        /* SET_VERTEX_BUFFERS (len=3): stride=16, offset=0, res=vb_handle */
+        words[w++] = (3u << 16) | RBT_VIRGL_CCMD_SET_VERTEX_BUFFERS;
+        words[w++] = 16u;
+        words[w++] = 0u;
+        words[w++] = vb_handle;
+        /* SET_SCISSOR_STATE (len=3): start=0, min=(0,0), max=(64,64) */
+        words[w++] = (3u << 16) | RBT_VIRGL_CCMD_SET_SCISSOR_STATE;
+        words[w++] = 0u;
+        words[w++] = 0u;
+        words[w++] = (64u << 16) | 64u;
+        /* CLEAR (len=8) */
+        words[w++] = (8u << 16) | RBT_VIRGL_CCMD_CLEAR;
+        for (i = 0; i < 8u; i++) {
+            words[w++] = 0u;
+        }
+        /* DRAW_VBO (len=12) */
+        words[w++] = (12u << 16) | RBT_VIRGL_CCMD_DRAW_VBO;
+        for (i = 0; i < 12u; i++) {
+            words[w++] = (i == 1u) ? 3u : 0u; /* count=3 */
+        }
+        /* END_TRANSFERS (len=0) */
+        words[w++] = RBT_VIRGL_CCMD_END_TRANSFERS;
+        CHECK(w == 41u);
+
+        shdr.target_handle = tex_handle;
+        shdr.vertex_handle = vb_handle;
+        shdr.clear_rgb = 0x00112233u;
+        shdr.stream_bytes = (uint32_t)(w * 4u);
+        CHECK(rbt_gpu_encode_submit3d_hdr(payload, &shdr) == RBT_PROTO_OK);
+        for (i = 0; i < w; i++) {
+            rbt_put_le32(payload + RBT_GPU_SUBMIT_3D_HDR_SIZE + i * 4u, words[i]);
+        }
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_SUBMIT_3D, payload, sizeof(payload)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        CHECK(rbt_gpu_decode_resp(rpay, rhdr.payload_len, &gresp) == RBT_PROTO_OK);
+        CHECK(gresp.handle == tex_handle);
+        CHECK(cap.submit_calls == 1u);
+        CHECK(cap.target_dev_id == 3u && cap.vertex_dev_id == 4u);
+        CHECK(cap.rewritten_surf_dev_id == 3u && cap.rewritten_vb_dev_id == 4u);
+        free(rpay);
+
+        /* Bad opcode rejected without calling backend */
+        words[w - 1u] = 99u; /* invalid opcode */
+        rbt_put_le32(payload + RBT_GPU_SUBMIT_3D_HDR_SIZE + (w - 1u) * 4u, words[w - 1u]);
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_SUBMIT_3D, payload, sizeof(payload)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+        CHECK(strstr((const char *)rpay, "invalid_virgl_opcode") != NULL);
+        CHECK(cap.submit_calls == 1u);
+        free(rpay);
+
+        /* Unowned resource handle inside VirGL stream rejected */
+        words[w - 1u] = RBT_VIRGL_CCMD_END_TRANSFERS;
+        words[2] = 0x99u; /* bogus client handle */
+        rbt_put_le32(payload + RBT_GPU_SUBMIT_3D_HDR_SIZE + (w - 1u) * 4u, words[w - 1u]);
+        rbt_put_le32(payload + RBT_GPU_SUBMIT_3D_HDR_SIZE + 2u * 4u, words[2]);
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_SUBMIT_3D, payload, sizeof(payload)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+        CHECK(strstr((const char *)rpay, "unknown_gpu_handle") != NULL);
+        CHECK(cap.submit_calls == 1u);
+        free(rpay);
+
+        /* Inverted scissor box rejected */
+        words[2] = tex_handle;
+        words[16] = 100u; /* minX=100 > maxX=64 */
+        rbt_put_le32(payload + RBT_GPU_SUBMIT_3D_HDR_SIZE + 2u * 4u, words[2]);
+        rbt_put_le32(payload + RBT_GPU_SUBMIT_3D_HDR_SIZE + 16u * 4u, words[16]);
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_SUBMIT_3D, payload, sizeof(payload)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+        CHECK(cap.submit_calls == 1u);
+        free(rpay);
+
+        /* Wrong bind flags (swapped target/vertex handles) rejected */
+        shdr.target_handle = vb_handle;
+        shdr.vertex_handle = tex_handle;
+        CHECK(rbt_gpu_encode_submit3d_hdr(payload, &shdr) == RBT_PROTO_OK);
+        words[16] = 0u;
+        rbt_put_le32(payload + RBT_GPU_SUBMIT_3D_HDR_SIZE + 16u * 4u, 0u);
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_SUBMIT_3D, payload, sizeof(payload)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+        CHECK(strstr((const char *)rpay, "invalid_gpu_bind") != NULL);
+        free(rpay);
+
+        /* Oversized & unaligned submit3d header rejections */
+        shdr.target_handle = tex_handle;
+        shdr.vertex_handle = vb_handle;
+        shdr.stream_bytes = RBT_GPU_MAX_SUBMIT_BYTES + 4u;
+        CHECK(rbt_gpu_encode_submit3d_hdr(payload, &shdr) == RBT_PROTO_ERR_BAD_BOUNDS);
+        shdr.stream_bytes = 5u;
+        CHECK(rbt_gpu_encode_submit3d_hdr(payload, &shdr) == RBT_PROTO_ERR_BAD_BOUNDS);
+        shdr.stream_bytes = 4u;
+        shdr.clear_rgb = 0xFF000000u;
+        CHECK(rbt_gpu_encode_submit3d_hdr(payload, &shdr) == RBT_PROTO_ERR_BAD_ARG);
+    }
+
+    /* 6. Present valid tex2d returns monotonic nonzero 32-bit fence cookies */
+    {
+        rbt_gpu_present_req_t preq;
+        uint8_t pbuf[RBT_GPU_PRESENT_SIZE];
+        preq.handle = tex_handle;
+        preq.offset = 0u;
+        preq.length = 64u * 64u * 4u;
+        preq.stride = 64u * 4u;
+        preq.format = RBT_GPU_FMT_BGRA8_UNORM;
+        preq.flags = 0u;
+        CHECK(rbt_gpu_encode_present_req(pbuf, &preq) == RBT_PROTO_OK);
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_PRESENT, pbuf, sizeof(pbuf)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        CHECK(rbt_gpu_decode_resp(rpay, rhdr.payload_len, &gresp) == RBT_PROTO_OK);
+        CHECK(gresp.handle == tex_handle && gresp.fence == 1u);
+        CHECK(cap.present_calls == 1u && cap.present_dev_id == 3u && cap.present_fence == 1u);
+        free(rpay);
+
+        /* Second present gets fence 2 */
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_PRESENT, pbuf, sizeof(pbuf)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rbt_gpu_decode_resp(rpay, rhdr.payload_len, &gresp) == RBT_PROTO_OK);
+        CHECK(gresp.fence == 2u);
+        free(rpay);
+
+        /* Out-of-bounds present rejected */
+        preq.offset = 4u;
+        CHECK(rbt_gpu_encode_present_req(pbuf, &preq) == RBT_PROTO_OK);
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_PRESENT, pbuf, sizeof(pbuf)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+        CHECK(strstr((const char *)rpay, "invalid_gpu_bounds") != NULL);
+        free(rpay);
+
+        /* Depth format present rejected */
+        preq.handle = depth_handle;
+        preq.offset = 0u;
+        preq.format = RBT_GPU_FMT_BGRA8_UNORM;
+        CHECK(rbt_gpu_encode_present_req(pbuf, &preq) == RBT_PROTO_OK);
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_PRESENT, pbuf, sizeof(pbuf)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+        CHECK(strstr((const char *)rpay, "invalid_gpu_format") != NULL);
+        free(rpay);
+    }
+
+    /* 7. Fill remaining 13 slots -> 17th create hits table_full */
+    creq.target = RBT_GPU_TARGET_BUFFER;
+    creq.format = RBT_GPU_FMT_R8_UNORM;
+    creq.bind = RBT_GPU_BIND_VERTEX_BUFFER;
+    creq.width = 64u;
+    creq.height = 1u;
+    creq.byte_size = 64u;
+    CHECK(rbt_gpu_encode_create_req(cbuf, &creq) == RBT_PROTO_OK);
+    for (i = 0; i < RBT_GPU_SLOTS_PER_CLIENT - 3u; i++) {
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_RESOURCE_CREATE, cbuf, sizeof(cbuf)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        free(rpay);
+    }
+    CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_RESOURCE_CREATE, cbuf, sizeof(cbuf)) == 0);
+    CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+    CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+    CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+    CHECK(strstr((const char *)rpay, "gpu_table_full") != NULL);
+    free(rpay);
+
+    /* 8. Destroy handle advances generation; double-destroy rejected */
+    {
+        uint8_t dbuf[RBT_GPU_RESOURCE_DESTROY_SIZE];
+        CHECK(rbt_gpu_encode_destroy_req(dbuf, tex_handle) == RBT_PROTO_OK);
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_RESOURCE_DESTROY, dbuf, sizeof(dbuf)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        CHECK(cap.destroy_calls == 1u && cap.last_destroyed_dev_id == 3u);
+        free(rpay);
+
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_RESOURCE_DESTROY, dbuf, sizeof(dbuf)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+        CHECK(strstr((const char *)rpay, "unknown_gpu_handle") != NULL);
+        free(rpay);
+
+        /* Re-creating in freed slot yields new generation handle (0x30: destroy 2->3, create 3->4) */
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_GPU_RESOURCE_CREATE, cbuf, sizeof(cbuf)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, &gpu, NULL) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        CHECK(rbt_gpu_decode_resp(rpay, rhdr.payload_len, &gresp) == RBT_PROTO_OK);
+        CHECK(gresp.handle == 0x30u);
+        free(rpay);
+    }
+
+    close(sp[0]);
+    close(sp[1]);
+}
+
+/* ---------- Test 6: Clipboard roundtrip & PCM audio forwarding ---------- */
+
+typedef struct t_audio_capture {
+    uint32_t calls;
+    uint32_t frames;
+    uint32_t bytes;
+    uint8_t  last_sample0;
+    uint8_t  last_sample_end;
+} t_audio_capture_t;
+
+static int t_audio_sink_portal(const rbt_audio_pcm_hdr_t *hdr,
+                               const uint8_t *pcm, void *ctx) {
+    t_audio_capture_t *cap = (t_audio_capture_t *)ctx;
+    cap->calls++;
+    cap->frames += hdr->frame_count;
+    cap->bytes += hdr->pcm_bytes;
+    if (hdr->pcm_bytes > 0u) {
+        cap->last_sample0 = pcm[0];
+        cap->last_sample_end = pcm[hdr->pcm_bytes - 1u];
+    }
+    return 0;
+}
+
+static int t_audio_sink_ck(const rbt_audio_pcm_hdr_t *hdr,
+                           const uint8_t *pcm, void *ctx) {
+    return t_audio_sink_portal(hdr, pcm, ctx);
+}
+
+static void test_clipboard_and_audio_forwarding(void) {
+    int sp[2];
+    rbt_portal_clip_state_t clip;
+    rbt_portal_audio_state_t paudio;
+    rbt_ck_audio_state_t ckaudio;
+    t_audio_capture_t pcap;
+    t_audio_capture_t ckcap;
+    rbt_ctl_header_t rhdr;
+    uint8_t *rpay = NULL;
+    rbt_audio_pcm_hdr_t ahdr;
+    rbt_audio_status_resp_t astat;
+
+    memset(&pcap, 0, sizeof(pcap));
+    memset(&ckcap, 0, sizeof(ckcap));
+    CHECK(rbt_portal_clip_init(&clip) == 0);
+    rbt_portal_audio_init(&paudio, t_audio_sink_portal, &pcap);
+    rbt_ck_audio_init(&ckaudio, t_audio_sink_ck, &ckcap);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+
+    /* 1. Clipboard local set -> get roundtrip with escapes */
+    {
+        const char *set_req = "{\"mime\":\"text/plain;charset=utf-8\",\"data\":\"hi \\\"rbt\\\"\\nline2\\t\\\\end\"}";
+        const char *expect_get = "{\"mime\":\"text/plain;charset=utf-8\",\"data\":\"hi \\\"rbt\\\"\\nline2\\t\\\\end\"}";
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_PORTAL_CLIPBOARD_SET, set_req, strlen(set_req)) == 0);
+        CHECK(rbt_portal_serve_one_local(sp[1], &clip, &paudio) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        free(rpay);
+
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_PORTAL_CLIPBOARD_GET, "{}", 2u) == 0);
+        CHECK(rbt_portal_serve_one_local(sp[1], &clip, &paudio) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        CHECK(strcmp((const char *)rpay, expect_get) == 0);
+        free(rpay);
+
+        /* Oversized clipboard (>256 KiB) rejected without clobbering prior value
+         * (write from a forked child so the 256 KiB frame cannot fill AF_UNIX send buffer). */
+        {
+            char *oversize = (char *)malloc(RBT_CLIPBOARD_MAX_BYTES + 32u);
+            CHECK(oversize != NULL);
+            if (oversize != NULL) {
+                size_t olen;
+                pid_t wpid;
+                int wstatus = 0;
+                memcpy(oversize, "{\"data\":\"", 9u);
+                memset(oversize + 9u, 'Z', RBT_CLIPBOARD_MAX_BYTES + 1u);
+                memcpy(oversize + 9u + RBT_CLIPBOARD_MAX_BYTES + 1u, "\"}", 3u);
+                olen = strlen(oversize);
+                wpid = fork();
+                CHECK(wpid >= 0);
+                if (wpid == 0) {
+                    int rc = t_send_ctl_frame(sp[0], RBT_CTL_PORTAL_CLIPBOARD_SET, oversize, olen);
+                    free(oversize);
+                    _exit(rc == 0 ? 0 : 1);
+                }
+                CHECK(rbt_portal_serve_one_local(sp[1], &clip, &paudio) == 0);
+                CHECK(waitpid(wpid, &wstatus, 0) == wpid);
+                CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+                CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+                CHECK(rhdr.msg_type == RBT_CTL_RESP_ERR);
+                free(rpay);
+                free(oversize);
+            }
+        }
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_PORTAL_CLIPBOARD_GET, "", 0u) == 0);
+        CHECK(rbt_portal_serve_one_local(sp[1], &clip, &paudio) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        CHECK(strcmp((const char *)rpay, expect_get) == 0);
+        free(rpay);
+    }
+
+    /* 2. PCM audio submit + drain on portal local endpoint */
+    {
+        uint8_t frame[RBT_AUDIO_HDR_SIZE + 256u * 2u * 2u]; /* 256 frames, stereo S16LE */
+        uint32_t i;
+        ahdr.stream_id = 42u;
+        ahdr.sample_rate = 48000u;
+        ahdr.channels = 2u;
+        ahdr.format = RBT_AUDIO_FMT_S16LE;
+        ahdr.frame_count = 256u;
+        ahdr.pcm_bytes = 256u * 2u * 2u;
+        CHECK(rbt_audio_encode_pcm_hdr(frame, &ahdr) == RBT_PROTO_OK);
+        for (i = 0; i < ahdr.pcm_bytes; i++) {
+            frame[RBT_AUDIO_HDR_SIZE + i] = (uint8_t)((i * 17u + 5u) & 0xFFu);
+        }
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_AUDIO_PCM_SUBMIT, frame, sizeof(frame)) == 0);
+        CHECK(rbt_portal_serve_one_local(sp[1], &clip, &paudio) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        CHECK(rbt_audio_decode_status_resp(rpay, rhdr.payload_len, &astat) == RBT_PROTO_OK);
+        CHECK(astat.stream_id == 42u && astat.total_frames == 256u && astat.total_bytes == 1024u);
+        CHECK(pcap.calls == 1u && pcap.last_sample0 == 5u);
+        CHECK(pcap.last_sample_end == frame[sizeof(frame) - 1u]);
+        free(rpay);
+
+        /* Drain query */
+        {
+            uint8_t dbuf[RBT_AUDIO_DRAIN_REQ_SIZE];
+            CHECK(rbt_audio_encode_drain_req(dbuf, 42u) == RBT_PROTO_OK);
+            CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_AUDIO_PCM_DRAIN, dbuf, sizeof(dbuf)) == 0);
+            CHECK(rbt_portal_serve_one_local(sp[1], &clip, &paudio) == 0);
+            CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+            CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+            CHECK(rbt_audio_decode_status_resp(rpay, rhdr.payload_len, &astat) == RBT_PROTO_OK);
+            CHECK(astat.stream_id == 42u && astat.total_frames == 256u && astat.total_bytes == 1024u);
+            free(rpay);
+        }
+    }
+
+    /* 3. PCM audio submit + drain on cokernel endpoint (F32LE mono 44.1 kHz) */
+    {
+        uint8_t frame[RBT_AUDIO_HDR_SIZE + 64u * 1u * 4u];
+        uint32_t i;
+        ahdr.stream_id = 7u;
+        ahdr.sample_rate = 44100u;
+        ahdr.channels = 1u;
+        ahdr.format = RBT_AUDIO_FMT_F32LE;
+        ahdr.frame_count = 64u;
+        ahdr.pcm_bytes = 64u * 4u;
+        CHECK(rbt_audio_encode_pcm_hdr(frame, &ahdr) == RBT_PROTO_OK);
+        for (i = 0; i < ahdr.pcm_bytes; i++) {
+            frame[RBT_AUDIO_HDR_SIZE + i] = (uint8_t)(i & 0xFFu);
+        }
+        CHECK(t_send_ctl_bytes(sp[0], RBT_CTL_AUDIO_PCM_SUBMIT, frame, sizeof(frame)) == 0);
+        CHECK(rbt_ck_serve_one_fd_ctx(sp[1], false, NULL, &ckaudio) == 0);
+        CHECK(t_recv_ctl_bytes(sp[0], &rhdr, &rpay) == 0);
+        CHECK(rhdr.msg_type == RBT_CTL_RESP_OK);
+        CHECK(rbt_audio_decode_status_resp(rpay, rhdr.payload_len, &astat) == RBT_PROTO_OK);
+        CHECK(astat.stream_id == 7u && astat.total_frames == 64u && astat.total_bytes == 256u);
+        CHECK(ckcap.calls == 1u && ckcap.last_sample0 == 0u && ckcap.last_sample_end == 255u);
+        free(rpay);
+    }
+
+    /* 4. Audio header bounds & overflow rejections */
+    ahdr.stream_id = 0u;
+    CHECK(rbt_audio_validate_pcm_hdr(&ahdr) == RBT_PROTO_ERR_BAD_HANDLE);
+    ahdr.stream_id = 1u;
+    ahdr.sample_rate = 4000u;
+    CHECK(rbt_audio_validate_pcm_hdr(&ahdr) == RBT_PROTO_ERR_BAD_ARG);
+    ahdr.sample_rate = 48000u;
+    ahdr.channels = 9u;
+    CHECK(rbt_audio_validate_pcm_hdr(&ahdr) == RBT_PROTO_ERR_BAD_ARG);
+    ahdr.channels = 2u;
+    ahdr.format = 99u;
+    CHECK(rbt_audio_validate_pcm_hdr(&ahdr) == RBT_PROTO_ERR_BAD_FORMAT);
+    ahdr.format = RBT_AUDIO_FMT_F32LE;
+    ahdr.frame_count = 0x40000000u; /* overflows 32-bit byte count */
+    ahdr.pcm_bytes = 0u;
+    CHECK(rbt_audio_validate_pcm_hdr(&ahdr) == RBT_PROTO_ERR_TOO_LARGE);
+    ahdr.frame_count = 64u;
+    ahdr.pcm_bytes = 64u; /* mismatched byte length */
+    CHECK(rbt_audio_validate_pcm_hdr(&ahdr) == RBT_PROTO_ERR_BAD_BOUNDS);
+
+    rbt_portal_clip_destroy(&clip);
+    close(sp[0]);
+    close(sp[1]);
+}
+
 int main(void) {
     test_proto_headers();
     test_wl_shim_memfd_and_lifecycle();
@@ -1346,6 +2099,8 @@ int main(void) {
     test_portal_shim();
     test_cokernel_agent();
     test_cokernel_cli_and_live_exec();
+    test_virgl_gpu_forwarding();
+    test_clipboard_and_audio_forwarding();
 
     printf("test_linux_guest: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

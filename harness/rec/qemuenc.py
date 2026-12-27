@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # qemuenc.py: host side of the "qemu" paravirtual H.264 encoder (track E;
 # OS side os/enc_qemu.fs).  Creates the shared region file that QEMU maps as
-# an ivshmem-plain BAR (memory-backend-file share=on), then serves sessions:
+# an ivshmem-doorbell BAR, then serves sessions:
 # for each OS session (os state 1) it starts ffmpeg/libx264 with the session's
 # size / rate control, feeds it the frames from the frame ring, splits its
 # Annex-B output into access units (x264 AUD delimiters) and writes them into
@@ -11,7 +11,8 @@
 #
 # usage: qemuenc.py create REGION [--mb 64] [--slots 4]
 #        qemuenc.py serve REGION [--keep DIR] [--log FILE] [--until-pid PID]
-import argparse, mmap, os, select, struct, subprocess, sys, threading, time
+# QEMU: -chardev socket,id=qenc,path=REGION.sock -device ivshmem-doorbell,chardev=qenc,vectors=2
+import argparse, contextlib, mmap, os, select, socket, struct, subprocess, threading, time
 
 MAGIC = b'FSCQENC1'
 HDR = 4096
@@ -37,8 +38,40 @@ def create(path, mb, slots):
         m.flush(); m.close()
     print(f'{path}: {mb} MiB, {slots} slots x {slot} B, AU ring {au_size} B')
 
+class Doorbells:
+    """QEMU ivshmem protocol v0: peer 0 is the host and peer 1 is QEMU."""
+    def __init__(self, stack, conn, region, stop):
+        self.stop = [conn, *stop]
+        def send(value, fd=None):
+            rights = [] if fd is None else [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack('i', fd))]
+            if conn.sendmsg([struct.pack('<q', value)], rights) != 8:
+                raise ConnectionError('short ivshmem handshake')
+        def vector(peer):
+            fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+            stack.callback(os.close, fd)
+            send(peer, fd)
+            return fd
+        send(0)
+        send(1)
+        send(-1, region)
+        self.command = vector(0)
+        self.space = vector(0)
+        self.guest = vector(1)
+        vector(1)
+
+    def wait(self, fd):
+        ready, _, _ = select.select([fd, *self.stop], [], [])
+        if ready != [fd]:
+            return False
+        os.eventfd_read(fd)
+        return True
+
+    def notify(self):
+        os.eventfd_write(self.guest, 1)
+
 class Session:
-    def __init__(s, m, keep, log):
+    def __init__(s, m, keep, log, bells):
+        s.bells = bells
         s.m, s.keep, s.log = m, keep, log
         g = lambda o: u32(m, o)
         s.sess, s.w, s.h, s.stride, s.fmt = g(132), g(136), g(140), g(144), g(148)
@@ -92,19 +125,28 @@ class Session:
             i = j + 3
         m = s.m
         rec = 32 + (len(au) + 7) // 8 * 8
+        if rec > s.au_size:
+            raise ValueError('access unit exceeds ring capacity')
         while True:
+            if u32(m, 128) == 0 or u32(m, 132) != s.sess:
+                return
             head, tail = u64(m, 320), u64(m, 328)
-            if s.au_size - (head - tail) >= rec + 32: break
-            time.sleep(0.001)
-        pos = head % s.au_size
-        if pos + rec > s.au_size:      # wrap marker, restart at 0
-            w32(m, s.au_off + pos, 0xffffffff)
-            head += s.au_size - pos; pos = 0
-            w64(m, 320, head)
+            pos = head % s.au_size
+            free = s.au_size - (head - tail)
+            if pos + rec > s.au_size and free >= s.au_size - pos:
+                w32(m, s.au_off + pos, 0xffffffff)
+                w64(m, 320, head + s.au_size - pos)
+                s.bells.notify()
+                continue
+            if free >= rec:
+                break
+            if not s.bells.wait(s.bells.space):
+                return
         o = s.au_off + pos
         m[o + 32:o + 32 + len(au)] = au
         w32(m, o, len(au)); w32(m, o + 4, typ); w64(m, o + 8, seq); w64(m, o + 16, pts); w32(m, o + 24, s.qp if s.rc == RC_CQP else 0)
         w64(m, 320, head + rec)
+        s.bells.notify()
         s.aus += 1
     def read_aus(s):
         # An AU ends at the next AUD, or when ffmpeg goes quiet with a
@@ -113,10 +155,11 @@ class Session:
         buf = b''
         fd = s.p.stdout.fileno()
         while True:
-            r, _, _ = select.select([fd], [], [], 0.02)
-            if not r:
-                if buf and s.has_pic(buf): s.put_au(buf); buf = b''
-                continue
+            if buf and s.has_pic(buf):
+                r, _, _ = select.select([fd], [], [], 0.02)
+                if not r:
+                    s.put_au(buf); buf = b''
+                    continue
             d = os.read(fd, 1 << 20)
             if not d: break
             buf += d
@@ -142,36 +185,65 @@ class Session:
         s.say(f'session {s.sess}: {s.frames} frames, {s.aus} AUs')
 
 def serve(path, keep, logp, until_pid):
-    log = open(logp, 'a') if logp else None
-    f = open(path, 'r+b'); m = mmap.mmap(f.fileno(), 0)
-    assert m[0:8] == MAGIC, 'not a qemuenc region'
-    w32(m, 64, 1)
-    slots, slot, foff = u32(m, 24), u32(m, 28), u64(m, 32)
-    sess = None
-    while True:
-        if until_pid and not os.path.exists(f'/proc/{until_pid}'):
-            break
-        st = u32(m, 128)
-        if sess is None and st == 1:
-            sess = Session(m, keep, log)
-            w32(m, 72, sess.sess); w32(m, 64, 2)
-        if sess is not None:
-            busy = False
-            while u64(m, 264) < u64(m, 256):
-                t = u64(m, 264); o = foff + (t % slots) * slot
-                seq, pts = u64(m, o), u64(m, o + 8); n = u32(m, o + 20)
-                sess.feed(bytes(m[o + 64:o + 64 + n]), seq, pts)
-                w64(m, 264, t + 1); busy = True
-            if u32(m, 128) == 2:
-                sess.close(); sess = None
-                w32(m, 64, 3)
-                while u32(m, 128) != 0 and not (until_pid and not os.path.exists(f'/proc/{until_pid}')): time.sleep(0.01)
-                w32(m, 64, 1)
-                continue
-            if not busy: time.sleep(0.001)
-        else:
-            time.sleep(0.005)
-    if sess: sess.close()
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context(open(logp, 'a')) if logp else None
+        f = stack.enter_context(open(path, 'r+b'))
+        m = stack.enter_context(mmap.mmap(f.fileno(), 0))
+        assert m[0:8] == MAGIC, 'not a qemuenc region'
+        stop = []
+        if until_pid:
+            pidfd = os.pidfd_open(until_pid)
+            stack.callback(os.close, pidfd)
+            stop.append(pidfd)
+        server = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        addr = path + '.sock'
+        server.bind(addr)
+        stack.callback(os.unlink, addr)
+        os.chmod(addr, 0o600)
+        server.listen(1)
+        print('qemuenc ready:', addr, flush=True)
+        if select.select([server, *stop], [], [])[0] != [server]:
+            return
+        conn, _ = server.accept()
+        stack.enter_context(conn)
+        w32(m, 76, 1)
+        w32(m, 64, 1)
+        bells = Doorbells(stack, conn, f.fileno(), stop)
+        slots, slot, foff = u32(m, 24), u32(m, 28), u64(m, 32)
+        sess = None
+        try:
+            while bells.wait(bells.command):
+                st, session_id = u32(m, 128), u32(m, 132)
+                if sess and (st == 0 or session_id != sess.sess):
+                    sess.close()
+                    sess = None
+                if st == 0:
+                    w32(m, 64, 1)
+                    continue
+                if sess is None and st == 1:
+                    sess = Session(m, keep, log, bells)
+                    w32(m, 72, sess.sess); w32(m, 64, 2)
+                    bells.notify()
+                if sess is None:
+                    continue
+                # Capture the producer index after reading the close flag.
+                # Later submissions leave another pending doorbell.
+                head = u64(m, 256)
+                while u64(m, 264) < head:
+                    t = u64(m, 264); o = foff + (t % slots) * slot
+                    seq, pts = u64(m, o), u64(m, o + 8); n = u32(m, o + 20)
+                    sess.feed(m[o + 64:o + 64 + n], seq, pts)
+                    w64(m, 264, t + 1)
+                    bells.notify()
+                if st == 2:
+                    sess.close(); sess = None
+                    w32(m, 64, 3)
+                    bells.notify()
+        finally:
+            w32(m, 64, 0)
+            w32(m, 76, 0)
+            bells.notify()
+            if sess: sess.close()
 
 if __name__ == '__main__':
     a = argparse.ArgumentParser()

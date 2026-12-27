@@ -18,77 +18,10 @@ open Raw
 
 // ---- copy / zero / fill ----
 
-/// Forward copy of n bytes: 8-byte words (Raw.copyWords), then the byte tail. Safe when dst <= src.
-let private memCopyFwd (dst: KPtr) (src: KPtr) (n: int64) =   // RC-HOT
-    let d = int64 dst
-    let s = int64 src
-    // Raw.copyWords takes an int. Keep both its word count and its byte span
-    // representable on int32, even when the entire range is larger.
-    let mutable i = 0L
-    while n - i >= 1073741824L do
-        copyWords (d + i) (s + i) 134217728
-        i <- i + 1073741824L
-    let words = (n - i) >>> 3
-    if words > 0L then
-        copyWords (d + i) (s + i) (int words)
-        i <- i + (words <<< 3)
-    while i < n do
-        wr8 (d + i) (rd8 (s + i))
-        i <- i + 1L
-
-/// Backward copy of n bytes: the byte tail first, then 8-byte words from the end. Safe when dst > src.
-let private memCopyBack (dst: KPtr) (src: KPtr) (n: int64) =   // RC-HOT
-    let d = int64 dst
-    let s = int64 src
-    let words = n >>> 3
-    let mutable i = n
-    while i > (words <<< 3) do
-        i <- i - 1L
-        wr8 (d + i) (rd8 (s + i))
-    while i > 0L do
-        i <- i - 8L
-        wr64 (d + i) (rd64 (s + i))
-
-/// Copy len bytes from src to dst. Overlapping ranges are copied as if through a temporary (memmove).
-let kCopyL (dst: KPtr) (src: KPtr) (len: int64<bytes>) =
-    let d = int64 dst
-    let s = int64 src
-    let n = int64 len
-    if n > 0L && d <> s then
-        if d > s && d - s < n then memCopyBack dst src n else memCopyFwd dst src n
-
-/// Zero len bytes at k (8-byte words, byte tail).
-let kZeroL (k: KPtr) (len: int64<bytes>) =   // RC-HOT
-    let a = int64 k
-    let n = int64 len
-    let n8 = (n >>> 3) <<< 3
-    let mutable i = 0L
-    while i < n8 do
-        wr64 (a + i) 0L
-        i <- i + 8L
-    while i < n do
-        wr8 (a + i) 0
-        i <- i + 1L
-
-/// Store the 32-bit value count times from k (count 32-bit words).
-let kFill32 (k: KPtr) (count: int) (value: int) =   // RC-HOT
-    let a = int64 k
-    let n = int64 count * 4L
-    let mutable i = 0L
-    while i < n do
-        wr32 (a + i) value
-        i <- i + 4L
-
-/// One row of kCopyRows: rowBytes (a multiple of 4) as 8-byte words and a 4-byte tail.
-let private memCopyRow (dst: KPtr) (src: KPtr) (rowBytes: int64) =   // RC-HOT
-    let d = int64 dst
-    let s = int64 src
-    let n8 = (rowBytes >>> 3) <<< 3
-    let mutable i = 0L
-    while i < n8 do
-        wr64 (d + i) (rd64 (s + i))
-        i <- i + 8L
-    if i < rowBytes then wr32 (d + i) (rd32 (s + i))
+/// Wide forms for ranges larger than 2 GiB.
+let kCopyL (dst: KPtr) (src: KPtr) (len: int64<bytes>) = kMoveBytes dst src (int64 len)
+let kZeroL (k: KPtr) (len: int64<bytes>) = kClearBytes k (int64 len)
+let kFill32 (k: KPtr) (count: int) (value: int) = kFillDwords k (int64 count) value
 
 /// Strided 2-D copy: rows of rowBytes (any multiple of 4, 4-byte alignment) from src (srcStride apart) to dst
 /// (dstStride apart). Either stride may be the larger one (tiled <-> linear both ways). Rows must not overlap.
@@ -96,12 +29,15 @@ let kCopyRows (dst: KPtr) (dstStride: int<bytes>) (src: KPtr) (srcStride: int<by
     let rb = int64 (int rowBytes)
     let mutable d = dst
     let mutable s = src
-    let mutable r = 0
-    while r < rows do
-        memCopyRow d s rb
-        d <- kAdd d dstStride
-        s <- kAdd s srcStride
-        r <- r + 1
+    if dstStride = rowBytes && srcStride = rowBytes && rows > 0 then
+        kForwardBytes d s (rb * int64 rows)
+    else
+        let mutable r = 0
+        while r < rows do
+            kForwardBytes d s rb
+            d <- kAdd d dstStride
+            s <- kAdd s srcStride
+            r <- r + 1
 
 // ---- cache flush ----
 

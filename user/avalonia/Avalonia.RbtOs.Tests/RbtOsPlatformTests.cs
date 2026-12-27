@@ -5,6 +5,7 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.RbtOs;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using AvaloniaRbtDemo;
 using Xunit;
@@ -84,7 +85,7 @@ public sealed class RbtOsPlatformTests
         public IRbtOsBlob? OpenFace(int handle) => null;
     }
 
-    private static (InMemoryRbtOsSurfaceTransport Transport, MainWindow Window, RbtOsPlatformRuntime Runtime) EnsureDemoInitialized()
+    internal static (InMemoryRbtOsSurfaceTransport Transport, MainWindow Window, RbtOsPlatformRuntime Runtime) EnsureDemoInitialized()
     {
         lock (InitLock)
         {
@@ -280,6 +281,23 @@ public sealed class RbtOsPlatformTests
             runtime.PumpFrame();
         var afterDark = transport.SnapshotPixels();
         Assert.True(CountDiffPixels(beforeDark, afterDark) > 100_000, "Expected Dark Fluent theme toggle to repaint window.");
+
+        // A timer must restart rendering without input, including a frame
+        // requested from inside the previous frame's callback.
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var frames = 0;
+        void OnFrame(TimeSpan _)
+        {
+            if (++frames == 2)
+                stop.Cancel();
+            else
+                window.RequestAnimationFrame(OnFrame);
+        }
+
+        using var timer = DispatcherTimer.RunOnce(
+            () => window.RequestAnimationFrame(OnFrame), TimeSpan.FromMilliseconds(25));
+        RbtOsPlatform.RunMainLoop(stop.Token);
+        Assert.Equal(2, frames);
     }
 
     [Fact]

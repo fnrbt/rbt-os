@@ -63,6 +63,20 @@ let buildRelocBlocks (rvas: int seq) : byte[] =
         for e in entries do out.AddRange(BitConverter.GetBytes e)
     out.ToArray()
 
+let internal checksumOffset = 128 + 4 + 20 + 64
+
+// Standard PE32+ CheckSum (16-bit fold-with-carry + file length).
+let internal updateChecksum (pe: byte[]) =
+    w32 pe checksumOffset 0u
+    let mutable sum = 0UL
+    let mutable i = 0
+    while i + 1 < pe.Length do
+        sum <- sum + uint64 (BitConverter.ToUInt16(pe, i))
+        i <- i + 2
+    if pe.Length % 2 = 1 then sum <- sum + uint64 pe.[pe.Length - 1]
+    while sum > 0xFFFFUL do sum <- (sum &&& 0xFFFFUL) + (sum >>> 16)
+    w32 pe checksumOffset (uint32 sum + uint32 pe.Length)
+
 /// Build the image. `sections` must not include .reloc: pass `relocRvas` and
 /// a .reloc section is appended (and data directory 5 set) when non-empty.
 let build (imageBase: uint64) (entryRva: int) (subsystem: uint16) (sections: Section list) (relocRvas: int list) : byte[] =
@@ -153,4 +167,5 @@ let build (imageBase: uint64) (entryRva: int) (subsystem: uint16) (sections: Sec
         w32 pe (p + 36) s.Characteristics
         Array.Copy(s.Bytes, 0, pe, fileOff, s.Bytes.Length)
         p <- p + 40
+    updateChecksum pe
     pe

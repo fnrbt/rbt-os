@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot the fsc OS as a desktop on stock QEMU (q35 + OVMF) in a window.
+# Boot rbt-os as a desktop on stock QEMU (q35 + OVMF) in a window.
 # No fake devices: the display is virtio-gpu (2D), or with DISPLAY_DEV=bochs
 # the plain UEFI GOP framebuffer (bochs-display) as the fallback.  Keyboard:
 # PS/2 (i8042) always; USB keyboard + mouse on qemu-xhci with USB=1.
@@ -37,7 +37,7 @@ esac
 INPUT=(-device qemu-xhci,id=xhci)
 [[ "${USB:-0}" == 1 ]] && INPUT+=(-device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
 
-echo "fsc OS desktop: $DISPLAY_DEV display, UI=$UI, serial on stdio (Ctrl-A X quits)"
+echo "rbt-os desktop: $DISPLAY_DEV display, UI=$UI, serial on stdio (Ctrl-A X quits)"
 # shellcheck disable=SC2086
 "$ROOT/tools/build/b" vm -- "$QEMU" -machine q35 -smp "$SMP" -m "$MEM" \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \

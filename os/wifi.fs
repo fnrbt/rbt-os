@@ -41,6 +41,7 @@ let wfkPort = 0x0E07
 let wfkLeave = 0x0E08
 let wfkPs = 0x0E09
 let wfkTxEapol = 0x0E0A
+let wfkRefreshRadio = 0x0E0B
 // driver -> its station (on the wired event endpoint)
 let wfkRegister = 0x0E40
 let wfkDone = 0x0E41
@@ -69,6 +70,7 @@ let wukDisconnect = 0x0EC5
 let wukStatus = 0x0EC6
 let wukPs = 0x0EC7             // 0/1 while authorized; restore policy on reconnect
 let wukEvent = 0x0EC8
+let wukWatch = 0x0EC9          // subscribe to wukStatus changes on the bound reply endpoint
 
 // chip kinds
 let wfChipIwl = 1
@@ -271,6 +273,8 @@ type WuMsg = {
     mutable bssidHi: int
     mutable arg: int
     mutable arg2: int
+    mutable requestId: int       // scan id; watched status/events carry latest command epoch
+    mutable surveyId: int        // wukStatus: active control peer scan, zero when retired
 }
 
 // ---------------------------------------------------------------- buf helpers
@@ -389,17 +393,62 @@ type WfRadioResource = {
     Bar: MmioBase
     Irq: IrqWait
     Msi: bool
+    mutable Intx: int
     Bdf: int
     DeviceId: int
 }
 
 type WfDriverPorts = {
     Radio: WfRadioResource
+    Routing: AcpiClient option
     Commands: RecvEndpoint
     Events: SendEndpoint
     Firmware: FwPort
     Network: NdPort
 }
+
+let mutable private radioPci = -1
+let wifiRadioPci () = radioPci
+
+let wifiResource (i: int) =
+    let bus = pciBusOf i
+    let dev = pciDevOf i
+    let fn = pciFnOf i
+    let b = bdfOf bus dev fn
+    let bar = barMap (pciBarOf b 0)
+    let irq = irqWaitAlloc ()
+    pciIntxDisable b
+    pciEnableMemoryBusMaster bus dev fn
+    let msi = msiProgram b (irqWaitVector irq) bspLapicId
+    radioPci <- int b
+    { Bar = bar; Irq = irq; Msi = msi; Intx = -1; Bdf = int b; DeviceId = pciDeviceOf i }
+
+// ACPI RPC must run in the driver proc. These radios use legacy causes
+// with MSI or INTx, not the separate MSI-X cause/IVAR programming model.
+let wfBindIrq (ports: WfDriverPorts) =
+    let radio = ports.Radio
+    if not radio.Msi then
+        let b = radio.Bdf * 1<bdf>
+        let route = pciIntxRoute ports.Routing b
+        if route >= 0 && ioapicBindIntx route radio.Irq then
+            radio.Intx <- route
+            pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
+    acpiCloseClient ports.Routing
+    if radio.Msi || radio.Intx >= 0 then true
+    else
+        putS "[WIFI] no MSI or routable INTx\n"
+        fwClosePort ports.Firmware
+        ndClosePort ports.Network
+        irqWaitFree radio.Irq true |> ignore
+        false
+
+let wfRearm (radio: WfRadioResource) =
+    if radio.Intx >= 0 then ioapicRearmIntx radio.Intx radio.Irq
+
+let wfUnbind (radio: WfRadioResource) =
+    if radio.Intx >= 0 then
+        pciIntxDisable (radio.Bdf * 1<bdf>)
+        ioapicUnbindIntx radio.Intx radio.Irq
 
 let wfDrvRegister (events: SendEndpoint) (chip: int) (caps: int) (macLo: int) (macHi: int) (rfkill: int) =
     let mhi = macHi &&& 0xFFFF
@@ -435,6 +484,74 @@ let wfDrvEvent (evtRing: SendEndpoint) (kind: int) (code: int) (arg: int) =
             m.code <- code
             m.arg <- arg
             wfSend evtRing h |> ignore
+
+// Retain state transitions across congestion. A release must never erase
+// an unsent loss: the stack has to invalidate the lease and the station
+// has to retire the old keys before either sees the link return.
+type WfNotices = {
+    mutable LinkDown: bool
+    mutable LinkUp: bool
+    mutable Blocked: bool
+    mutable Released: bool
+    mutable Lost: bool
+}
+
+let wfNotices () =
+    { LinkDown = false; LinkUp = false; Blocked = false; Released = false; Lost = false }
+
+let wfLinkChange (n: WfNotices) (up: int) =
+    if up = 0 then n.LinkDown <- true
+    n.LinkUp <- up <> 0
+
+let wfRadioChange (n: WfNotices) (blocked: int) =
+    if blocked <> 0 then
+        n.Blocked <- true
+        n.Lost <- false
+    n.Released <- blocked = 0
+
+let private wfNotifyStation (n: WfNotices) (tx: SendEndpoint) =
+    let room = endpointSendRoom tx
+    if room = ENDPOINT_CLOSED then
+        n.Blocked <- false
+        n.Released <- false
+        n.Lost <- false
+        None
+    elif room = 0 then Some (EndpointWritable(tx, 1))
+    else
+        let epoch = bufGeneration ()
+        let h = wfMsgAlloc (if n.Blocked || n.Released then wfkRfkill else wfkBeaconLoss) 0
+        if h <= 0 then Some (BuffersChanged epoch)
+        else
+            let mutable m = kStruct<WfEvent> (wfBody h)
+            m.code <- if n.Blocked then 1 else 0
+            if wfSend tx h = 1 then
+                if n.Blocked then n.Blocked <- false
+                elif n.Released then n.Released <- false
+                else n.Lost <- false
+            else
+                n.Blocked <- false
+                n.Released <- false
+                n.Lost <- false
+            None
+
+let wfNoticeEvent (n: WfNotices) (net: int) (tx: SendEndpoint) (attached: bool) (work: Event) =
+    let mutable evt = work
+    if n.LinkDown then
+        match ndLinkWait net 0 0 with
+        | Some wait -> evt <- Choose(Wrap(wait, fun _ -> 0), evt)
+        | None -> n.LinkDown <- false
+    if n.LinkUp && not n.LinkDown then
+        match ndLinkWait net 1 1200 with
+        | Some wait -> evt <- Choose(Wrap(wait, fun _ -> 0), evt)
+        | None -> n.LinkUp <- false
+    let mutable sending = attached
+    while sending && (n.Blocked || n.Released || n.Lost) do
+        match wfNotifyStation n tx with
+        | Some wait ->
+            evt <- Choose(Wrap(wait, fun _ -> 0), evt)
+            sending <- false
+        | None -> ()
+    evt
 
 // ---------------------------------------------------------------- 802.11 bits
 let fcProbeReq = 0x40

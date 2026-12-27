@@ -24,6 +24,7 @@ type WlanState = {
     mutable MacLo: int
     mutable MacHi: int
     mutable Rfkill: bool
+    mutable MediaTek: bool
     mutable Attempt: int
     mutable HoldLink: bool
     mutable Managed: bool
@@ -53,6 +54,9 @@ type WlanState = {
     mutable Tries: int
     mutable ScanReq: int
     mutable ScanClient: bool
+    mutable ScanClientId: int
+    mutable WatchId: int
+    mutable WatchDirty: bool
     mutable WaitCookie: int
     mutable Roams: int
     mutable Connects: int
@@ -75,6 +79,7 @@ let private newWlanState ports =
       MacLo = 0
       MacHi = 0
       Rfkill = false
+      MediaTek = false
       Attempt = 0
       HoldLink = false
       Managed = false
@@ -104,6 +109,9 @@ let private newWlanState ports =
       Tries = 0
       ScanReq = 0
       ScanClient = false
+      ScanClientId = 0
+      WatchId = 0
+      WatchDirty = false
       WaitCookie = 0
       Roams = 0
       Connects = 0
@@ -210,7 +218,11 @@ let wlOnBeacon (state0: WlanState) (f: KPtr) (len: int) (band: int) (chan: int) 
                 wlBSet state0 i 16 band
                 let ds = ieFind ies ilen 3
                 let dsChan = if ds <> kptrNull && kRd8 ds 1<bytes> = 1 && band = wfBand2 then kRd8 ds 2<bytes> else 0
-                wlBSet state0 i 24 (if dsChan >= 1 && dsChan <= 14 then dsChan else chan)
+                let channel = if dsChan >= 1 && dsChan <= 14 then dsChan else chan
+                if i = state0.Cur && state0.WatchId <> 0 &&
+                   (wlB state0 i 24 <> channel || wlB state0 i 32 <> rssi) then
+                    state0.WatchDirty <- true
+                wlBSet state0 i 24 channel
                 wlBSet state0 i 32 rssi
                 wlBSet state0 i 48 (kRd16 f 32<bytes>)
                 wlBSet state0 i 64 (kRd16 f 34<bytes>)
@@ -237,12 +249,14 @@ let wlOnBeacon (state0: WlanState) (f: KPtr) (len: int) (band: int) (chan: int) 
 
 // Events and responses can only go to the bound control peer.
 let private wlEvent (state0: WlanState) (code: int) (arg: int) (state: int) =
+    state0.WatchDirty <- true
     let h = wfMsgAlloc wukEvent 0
     if h > 0 then
         let mutable m = kStruct<WuMsg> (wfBody h)
         m.op <- code
         m.arg <- arg
         m.state <- state
+        m.requestId <- state0.WatchId
         wfSend state0.Ports.Replies h |> ignore
 
 // states inside wfStAuth / wfStAssoc etc. are kept in wlState directly:
@@ -481,7 +495,9 @@ let rec wlStartJoin (state0: WlanState) (i: int) =
             m.mfp <- (if state0.Mfp > 0 then 1 else 0)
             if wlCmdOk state0 h then
                 state0.WaitCookie <- c
-                wlSetStep state0 wlSJoin 2000
+                // MediaTek may perform a bounded MCU recovery in this
+                // command: timeout, WFSYS reset, N9 start and ROC grant.
+                wlSetStep state0 wlSJoin (if state0.MediaTek then 6000 else 2000)
             else wlFailBss state0
 
 and wlConnectScan (state0: WlanState) =
@@ -738,15 +754,20 @@ let wlConnected (state0: WlanState) =
 let wlScanReport (state0: WlanState) (scan: int) (status: int) =
     if state0.ScanClient then
         state0.ScanClient <- false
+        // The following status follows ScanEnd in the same FIFO, even
+        // during an associated survey where wlUserState stays connected.
+        state0.WatchDirty <- true
         let r = state0.Ports.Replies
         let mutable count = 0
+        let mutable result = status
         let mutable i = 0
-        while status = 0 && i < state0.BssN do
+        while result = 0 && i < state0.BssN do
             let len = wlB state0 i 104
             if len > 0 && len <= 32 && wlB state0 i 248 = scan then
                 let h = wfMsgAlloc wukBss len
                 if h > 0 then
                     let mutable m = kStruct<WuMsg> (wfBody h)
+                    m.requestId <- state0.ScanClientId
                     m.sec <- wlB state0 i 40
                     m.ssidLen <- len
                     m.chan <- wlB state0 i 24
@@ -757,14 +778,21 @@ let wlScanReport (state0: WlanState) (scan: int) (status: int) =
                     m.arg <- wlB state0 i 80
                     m.arg2 <- wlB state0 i 88
                     kCopy (wfTailAddr h) (wlBssSsid state0 i) (len * 1<bytes>)
-                    count <- count + wfSend r h
+                    if wfSend r h = 1 then count <- count + 1
+                    else result <- 11
+                else result <- 12
             i <- i + 1
         let h = wfMsgAlloc wukScanEnd 0
+        let mutable sent = 0
         if h > 0 then
             let mutable m = kStruct<WuMsg> (wfBody h)
-            m.status <- status
+            m.requestId <- state0.ScanClientId
+            m.status <- result
             m.arg <- count
-            wfSend r h |> ignore
+            sent <- wfSend r h
+        wlTag (); putS "scan report id="; putd state0.ScanClientId
+        putS " cookie="; putd scan; putS " status="; putd result
+        putS " bss="; putd count; putS " delivered="; putd sent; nl ()
 
 let wlOnScanDone (state0: WlanState) (scan: int) (status: int) =
     state0.ScanReq <- 0
@@ -929,6 +957,7 @@ let private wlOnRegister (state0: WlanState) (h: int) =
         state0.MacLo <- m.macLo
         state0.MacHi <- macHi
         state0.Rfkill <- m.rfkill <> 0
+        state0.MediaTek <- m.chip = wfChipMt
         state0.Ready <- true
         wlTag ()
         putS (if m.chip = wfChipIwl then "device Intel AX2xx " else "device MT7922 ")
@@ -1069,10 +1098,13 @@ let wlOnSupp (state0: WlanState) (h: int) =
     bufRelease h
 
 // ---------------------------------------------------------------- control peer
-let wlStatusReply (state0: WlanState) =
+let private wlStatusReply (state0: WlanState) (requestId: int) =
     let h = wfMsgAlloc wukStatus 0
-    if h > 0 then
+    if h <= 0 then false
+    else
         let mutable m = kStruct<WuMsg> (wfBody h)
+        m.requestId <- requestId
+        m.surveyId <- if state0.ScanClient then state0.ScanClientId else 0
         m.state <- wlUserState state0
         m.bssidLo <- state0.CurLo
         m.bssidHi <- state0.CurHi
@@ -1083,18 +1115,43 @@ let wlStatusReply (state0: WlanState) =
             m.chan <- wlB state0 state0.Cur 24
             m.band <- wlB state0 state0.Cur 16
             m.rssi <- wlB state0 state0.Cur 32
-        wfSend state0.Ports.Replies h |> ignore
+        wfSend state0.Ports.Replies h = 1
 
 let wlOnClient (state0: WlanState) (h: int) =
     if wfValid h then
         let k = wfKind h
         let m = kStruct<WuMsg> (wfBody h)
-        if k = wukStatus then wlStatusReply state0
+        // A blocked station normally sends no requests to the driver.
+        // Give query-only RF pins a fresh sample on explicit user actions.
+        if state0.MediaTek && (k = wukStatus || k = wukWatch ||
+           (state0.Rfkill && (k = wukScan || k = wukConnect || k = wukPs))) then
+            wlSendCookie state0 wfkRefreshRadio 0 |> ignore
+        // A command advances the watched epoch before any event it causes.
+        // Always send the resulting image (also for a rejected command).
+        if k = wukWatch || (state0.WatchId <> 0 && (k = wukScan || k = wukConnect || k = wukDisconnect)) then
+            state0.WatchId <- m.requestId
+            state0.WatchDirty <- true
+        if k = wukStatus then wlStatusReply state0 m.requestId |> ignore
         elif k = wukScan then
-            state0.ScanClient <- true
-            if not state0.Ready then wlScanReport state0 0 19
-            elif state0.Rfkill then wlScanReport state0 0 132
-            elif not (wlSendScan state0 kptrNull 0) then wlScanReport state0 0 11
+            if state0.ScanReq <> 0 then
+                // Never relabel a previous survey or directed connect scan
+                // with the retry's id. Leave the original owner intact.
+                let reply = wfMsgAlloc wukScanEnd 0
+                if reply > 0 then
+                    let mutable busy = kStruct<WuMsg> (wfBody reply)
+                    busy.requestId <- m.requestId
+                    busy.status <- 16
+                    wfSend state0.Ports.Replies reply |> ignore
+                wlTag (); putS "scan busy id="; putd m.requestId; nl ()
+            else
+                state0.ScanClientId <- m.requestId
+                state0.ScanClient <- true
+                if not state0.Ready then wlScanReport state0 0 19
+                elif state0.Rfkill then wlScanReport state0 0 132
+                elif not (wlSendScan state0 kptrNull 0) then wlScanReport state0 0 11
+                else
+                    wlTag (); putS "scan start id="; putd m.requestId
+                    putS " cookie="; putd state0.ScanReq; nl ()
         elif k = wukConnect then
             let sl = m.ssidLen
             let pl = m.pwLen
@@ -1130,6 +1187,7 @@ let wlTick (state0: WlanState) =
     if state0.PsCookie <> 0 && deadlinePassed state0.PsDeadline then wlPsFinish state0 110
     if state0.ScanReq <> 0 && deadlinePassed state0.ScanDeadline then
         let c = state0.ScanReq
+        wlTag (); putS "scan timeout cookie="; putd c; nl ()
         wlSendCookie state0 wfkScanAbort c |> ignore
         wlOnScanDone state0 c 110
     if state0.State = wlSRetry then
@@ -1166,10 +1224,20 @@ let wlanMain (ports: WlanPorts) =
         let mutable req = if int64 ports.Requests = 0L then Never else client
         let mutable evt = Choose(driver, Choose(supp, req))
         let mutable running = true
+        let writable = Wrap(EndpointWritable(ports.Replies, 1), fun _ -> 5)
+        let mutable retry = Never
         while running do
-            let selected = syncUntil evt (deadlineInMs 50L<ms>)
+            let step =
+                if state0.State = wlSConnected || (state0.State = wlSScan && state0.ScanReq <> 0) ||
+                   (state0.State = wlSRetry && state0.Rfkill) then deadlineNever
+                else state0.StepMs
+            let due = deadlineEarliest step (deadlineEarliest state0.ScanDeadline state0.PsDeadline)
+            let selected = syncUntil (if state0.WatchDirty && state0.WatchId <> 0 then Choose(retry, evt) else evt) due
             let h = state0.PendH
-            if selected >= 2 && h = -2 then
+            let before = wlUserState state0
+            let ready = state0.Ready
+            let current = state0.Cur
+            if selected >= 2 && selected <= 4 && h = ENDPOINT_CLOSED then
                 if selected = 2 then running <- false
                 elif selected = 3 then
                     supp <- Never
@@ -1177,12 +1245,33 @@ let wlanMain (ports: WlanPorts) =
                     if state0.SuppActive = 1 then wlGiveUp state0 19
                 else
                     req <- Never
+                    state0.WatchId <- 0
+                    retry <- Never
                     evt <- Choose(driver, Choose(supp, req))
                     if state0.Ready && state0.Want = 1 then wlGiveUp state0 19
             elif selected = 2 && wfTake ports.Events h then wlOnDevEvent state0 h
             elif selected = 3 && wfTake ports.SupplicantEvents h then wlOnSupp state0 h
             elif selected = 4 && wfTake ports.Requests h then wlOnClient state0 h
-            if running then wlTick state0
+            if running then
+                wlTick state0
+                if state0.WatchId <> 0 then
+                    if before <> wlUserState state0 || ready <> state0.Ready || current <> state0.Cur then
+                        state0.WatchDirty <- true
+                    if state0.WatchDirty then
+                        let room = endpointSendRoom ports.Replies
+                        if room = ENDPOINT_CLOSED then
+                            state0.WatchId <- 0
+                            retry <- Never
+                        elif room = 0 then retry <- writable
+                        elif endpointReceiverForSend ports.Replies <= 0 then
+                            retry <- Wrap(EndpointReceiverInstalled ports.Replies, fun _ -> 5)
+                        else
+                            let generation = bufGeneration ()
+                            if wlStatusReply state0 state0.WatchId then
+                                state0.WatchDirty <- false
+                                retry <- Never
+                            elif endpointSendRoom ports.Replies <= 0 then retry <- writable
+                            else retry <- Wrap(BuffersChanged generation, fun _ -> 5)
         wlSuppStop state0
     if not (kIsNull state0.PmfBuf) then
         kZero state0.PmfBuf 4096<bytes>

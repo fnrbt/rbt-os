@@ -48,9 +48,7 @@ module Netdev
 // flags the device's caps announce; ndSwCsum is the software fallback.
 // RX frames come without FCS; a VLAN tag is inline or stripped (ndfRxVlan).
 //
-// Waiting: the stack waits on the registration, RX and EVT rings, rebuilding
-// its event as devices change. Drivers keep their own wait strategy
-// (MSI-X / MSI / INTx-IOAPIC / polling).
+// The stack subscribes to each registration, RX and EVT lane until detach.
 // ============================================================================
 
 let ndMax = 8
@@ -240,10 +238,11 @@ let ndPortCreate kind subnet =
     struct ({ send = tx; subnet = subnet; device = None },
             { receive = rx; kind = kind; subnet = subnet; device = None; routing = NdLocal })
 
+let private ndVmDataSlots = 128
 let ndVmPortCreate subnet =
     let struct (port, registration) = ndPortCreate ndKindVmNet subnet
-    let struct (_, toGuest, tx) = endpointCreate 128
-    let struct (_, rx, fromGuest) = endpointCreate 128
+    let struct (_, toGuest, tx) = endpointCreate ndVmDataSlots
+    let struct (_, rx, fromGuest) = endpointCreate ndVmDataSlots
     let struct (_, control, ctl) = endpointCreate 16
     let struct (_, evt, events) = endpointCreate 16
     let driver: NdVmDriver = { tx = tx; rx = rx; ctl = ctl; evt = evt }
@@ -402,6 +401,16 @@ let private ndPost evt h =
 
 // Link state change: a LINK message on the device's EVT queue. 1 = sent.
 let ndDrvLink evtRing up mbps = ndPostLegacy evtRing (ndLinkMsg up mbps)
+let ndLinkWait evt up mbps =
+    if ndRingSpace evt = 0 then Some (RingWritable evt)
+    else
+        let epoch = bufGeneration ()
+        let h = ndLinkMsg up mbps
+        if h <= 0 then Some (BuffersChanged epoch)
+        elif ndPostLegacy evt h = 1 then None
+        // The grant was returned; don't wake on our own release.
+        else Some (BuffersChanged (bufGeneration ()))
+
 let ndVmLinkChange (device: NdVmDriver) up mbps = ndPost device.evt (ndLinkMsg up mbps)
 
 let private ndStatsMsg rxFrames txFrames rxDrops txDrops irqs lost tsoSegs rxHashed rxCsumOk features =
@@ -443,37 +452,41 @@ let ndVmUnregister (device: NdVmDriver) = ndPost device.evt (ndMsgAlloc ndMsgUnr
 
 let ndDrainEndpoint rx =
     let sender = endpointSenderForRecv rx
-    let mutable h = endpointTryRecv rx
-    while h > 0 do
-        if bufTakeFrom h sender = 1 then bufRelease h
+    let mutable h = 0
+    let mutable n = 0
+    while h >= 0 && n < ndVmDataSlots do
         h <- endpointTryRecv rx
+        if h > 0 && bufTakeFrom h sender = 1 then bufRelease h
+        n <- n + 1
 
 let ndVmAwaitUnregAck (device: NdVmDriver) =
     let deadline = deadlineInMs 2000L<ms>
-    let recv = endpointRecvEvent device.ctl
-    let mutable acked = false
-    while not acked && not (deadlinePassed deadline) do
-        let w = syncUntil recv (deadlineEarliest deadline (deadlineInMs 1L<ms>))
-        acked <- w > 0 && (w >>> 24) = ndCtlUnregAck
-        ndDrainEndpoint device.tx
-    acked
+    let recv = Choose(endpointRecvEvent device.ctl, Wrap(endpointRecvEvent device.tx, fun h ->
+        if h > 0 && bufTakeFrom h (endpointSenderForRecv device.tx) = 1 then bufRelease h
+        if h = ENDPOINT_CLOSED then ENDPOINT_CLOSED else 0))
+    let mutable w = 0
+    while w >= 0 && (w >>> 24) <> ndCtlUnregAck && not (deadlinePassed deadline) do
+        w <- syncUntil recv deadline
+    // Once acknowledged no more frames can arrive.
+    ndDrainEndpoint device.tx
+    w > 0 && (w >>> 24) = ndCtlUnregAck
 
 // Driver side: wait (ms) for the ack on CTL; other control words and TX
 // frames still arriving are released.  1 = acked.
 let ndDrvAwaitUnregAck (ctlRing: int) (txRing: int) (ms: int) =
     let deadline = deadlineInMs (int64 ms * 1L<ms>)
-    let recv = Recv ctlRing
-    let mutable acked = 0
-    while acked = 0 && not (deadlinePassed deadline) do
-        let w = syncUntil recv (deadlineEarliest deadline (deadlineInMs 1L<ms>))
-        if w > 0 && (w >>> 24) = ndCtlUnregAck then acked <- 1
-        let mutable more = 1
-        while more = 1 do
-            let t = ringTryRead txRing
-            if t > 0 then
-                if bufTake t = 1 then bufRelease t
-            else more <- 0
-    acked
+    let recv = Choose(Recv ctlRing, Wrap(Recv txRing, fun h ->
+        if h > 0 && bufTake h = 1 then bufRelease h
+        0))
+    let mutable w = 0
+    while w >= 0 && (w >>> 24) <> ndCtlUnregAck && not (deadlinePassed deadline) do
+        w <- syncUntil recv deadline
+    if w > 0 && (w >>> 24) = ndCtlUnregAck then
+        for i = 1 to ringUsed txRing do
+            let h = ringTryRead txRing
+            if h > 0 && bufTake h = 1 then bufRelease h
+        1
+    else 0
 
 // Free a ring made by ringCreate (its pages); bufs still on it are released
 // when release = 1 (TX/RX/EVT carry bufs, CTL carries plain words).
@@ -541,6 +554,11 @@ let ndSwCsum (h: int) =
 // ============================================================================
 [<PerProc>]
 let mutable ndCount = 0
+// Only netsvc mutates these slots. Collapse changes within one dispatch
+// batch, including detach/reuse, before publishing the final slot image.
+[<PerProc>]
+let mutable ndStatusDirty = 0
+let ndStatusChanged nd = ndStatusDirty <- ndStatusDirty ||| (1 <<< nd)
 [<PerProc>]
 let ndKind : int[] = Array.zeroCreate ndMax
 [<PerProc>]
@@ -670,8 +688,8 @@ let private ndStackRegister (port: NdRegistration) h (m: NdRegisterMsg) =
                 ringOwnerSerial evt = serial && ringReaderSerial evt = bufMe ()
     let register = queues && m.kind = port.kind
     let accepted = register && not used && (free >= 0 || ndCount < ndMax)
+    let nd = if free >= 0 then free else ndCount
     if accepted then
-        let nd = if free >= 0 then free else ndCount
         ndKind.[nd] <- m.kind
         ndDriverSerial.[nd] <- serial
         ndSubnet.[nd] <- port.subnet
@@ -701,6 +719,7 @@ let private ndStackRegister (port: NdRegistration) h (m: NdRegisterMsg) =
         ndLinkFlaps.[nd] <- 0
         ndTxDrops.[nd] <- 0
         ndSlotGen.[nd] <- ndSlotGen.[nd] + 1
+        ndStatusChanged nd
         putS "[ND] register nd"
         putd nd
         putS " kind="
@@ -715,17 +734,21 @@ let private ndStackRegister (port: NdRegistration) h (m: NdRegisterMsg) =
         match port.device with
         | Some d -> endpointTrySend d.ctl reply |> ignore
         | None -> ringTryWriteWake ctl reply |> ignore
+    if accepted then nd else -1
 
 let ndStackOnRegister port h =
     let m = bufAtPtr h ndHeadroom (int ndRegisterBytes)
     if not (kIsNull m) && ndLen h = int ndRegisterBytes &&
        ndFlags h &&& ndfMsg <> 0 && ndAux h = ndMsgRegister then
         ndStackRegister port h (overlay<NdRegisterMsg> m)
-    else bufRelease h
+    else
+        bufRelease h
+        -1
 
 let ndStackOnLink (nd: int) (h: int) =
     let m = overlay<NdLinkMsg> (ndFrameK h)
     let up = m.up
+    if up <> ndLinkUp.[nd] || m.mbps <> ndLinkMbps.[nd] then ndStatusChanged nd
     if up = 0 && ndLinkUp.[nd] = 1 then ndLinkFlaps.[nd] <- ndLinkFlaps.[nd] + 1
     ndLinkUp.[nd] <- up
     ndLinkMbps.[nd] <- m.mbps
@@ -745,22 +768,24 @@ let ndStackOnStats (nd: int) (h: int) =
     ndStatsGen.[nd] <- ndStatsGen.[nd] + 1
 
 let ndDrainRelease (rb: int) sender =
-    let mutable more = 1
-    while more = 1 do
+    for i = 1 to ringUsed rb do
         let x = ringTryRead rb
-        if x > 0 then
-            if bufTakeFrom x sender = 1 then bufRelease x
-        else more <- 0
+        if x > 0 && bufTakeFrom x sender = 1 then bufRelease x
 
-let ndStackRxEvent nd =
+let ndStackInput nd events =
     match ndVmPorts.[nd] with
-    | Some d -> endpointRecvEvent d.rx
-    | None -> Recv ndRx.[nd]
+    | Some d -> EndpointReadable (if events then d.evt else d.rx)
+    | None -> RingReadable (if events then ndEvt.[nd] else ndRx.[nd])
 
-let ndStackEvtEvent nd =
+let ndStackRead nd events =
     match ndVmPorts.[nd] with
-    | Some d -> endpointRecvEvent d.evt
-    | None -> Recv ndEvt.[nd]
+    | Some d -> endpointTryRecv (if events then d.evt else d.rx)
+    | None -> ringTryRead (if events then ndEvt.[nd] else ndRx.[nd])
+
+let ndStackWritable nd =
+    match ndVmPorts.[nd] with
+    | Some d -> EndpointWritable(d.tx, 1)
+    | None -> RingWritable ndTx.[nd]
 
 let private ndStackCtlWrite nd value =
     match ndVmPorts.[nd] with
@@ -771,9 +796,14 @@ let private ndStackCtlWrite nd value =
 let ndStackOnUnregister (nd: int) ack =
     match ndVmPorts.[nd] with
     | Some d ->
+        endpointArmRecv d.rx false
+        endpointArmRecv d.evt false
         ndDrainEndpoint d.rx
         ndDrainEndpoint d.evt
     | None ->
+        // Disarm before the ACK releases the driver's ring storage.
+        ringSetWaiterWord ndRx.[nd] 0
+        ringSetWaiterWord ndEvt.[nd] 0
         ndDrainRelease ndRx.[nd] ndDriverSerial.[nd]
         ndDrainRelease ndEvt.[nd] ndDriverSerial.[nd]
         if not ack then
@@ -807,11 +837,12 @@ let ndStackOnUnregister (nd: int) ack =
     ndCtl.[nd] <- 0
     ndEvt.[nd] <- 0
     ndSlotGen.[nd] <- ndSlotGen.[nd] + 1
+    ndStatusChanged nd
     putS "[ND] unregister nd"
     putd nd
     nl ()
 
-// One message from device nd's EVT ring.  Always 0 (handled).
+// One message from device nd's EVT ring.
 let ndStackEvt (nd: int) (h: int) =
     if h > 0 then
         let valid = not (kIsNull (bufAtPtr h 0 ndHeadroom)) && ndFlags h &&& ndfMsg <> 0
@@ -822,7 +853,6 @@ let ndStackEvt (nd: int) (h: int) =
            not (kIsNull (bufAtPtr h ndHeadroom (int ndStatsBytes))) then ndStackOnStats nd h
         bufRelease h
         if op = ndMsgUnregister && ndGone.[nd] = 0 then ndStackOnUnregister nd true
-    0
 
 // One frame from device nd's RX ring: nd stamped, returned.
 let ndStackRx (nd: int) (h: int) =
@@ -833,41 +863,6 @@ let ndStackRx (nd: int) (h: int) =
     else
         ndSetDev h nd
         h
-
-// Non-blocking: one frame from any device.
-// Returns a frame handle or 0.
-[<PerProc>]
-let mutable ndRxNext = 0
-
-// Drain device nd's EVT ring, then take one frame from its RX ring
-let ndStackRxOne (nd: int) =
-    let mutable go = ndLive nd
-    while go = 1 do
-        let e =
-            match ndVmPorts.[nd] with
-            | Some d -> endpointTryRecv d.evt
-            | None -> ringTryRead ndEvt.[nd]
-        if e > 0 then
-            if bufTakeFrom e ndDriverSerial.[nd] = 1 then ndStackEvt nd e |> ignore
-        else go <- 0
-        if ndGone.[nd] = 1 then go <- 0
-    if ndLive nd = 0 then 0
-    else
-        let h =
-            match ndVmPorts.[nd] with
-            | Some d -> endpointTryRecv d.rx
-            | None -> ringTryRead ndRx.[nd]
-        if h > 0 && bufTakeFrom h ndDriverSerial.[nd] = 1 then ndStackRx nd h else 0
-
-let ndStackPoll () =
-    let mutable r = 0
-    let mutable k = 0
-    while r = 0 && k < ndCount do
-        let nd = (ndRxNext + k) % ndCount
-        r <- ndStackRxOne nd
-        k <- k + 1
-    if ndCount > 0 then ndRxNext <- (ndRxNext + 1) % ndCount
-    r
 
 // Queue a frame for transmission on nd.  1 = queued; 0 = dropped (released).
 let ndSend (nd: int) (h: int) =
@@ -889,7 +884,7 @@ let ndSend (nd: int) (h: int) =
 // Back-pressure: free slots on nd's TX queue.
 let ndTxSpace (nd: int) =
     match ndVmPorts.[nd] with
-    | Some d -> max 0 (endpointSendRoom d.tx)
+    | Some d -> endpointSendRoom d.tx
     | None -> ndRingSpace ndTx.[nd]
 
 // Filter / MTU / stats request. Reserve one slot for the final unregister
@@ -915,6 +910,7 @@ let ndSetAddr (nd: int) (ip: int) (prefix: int) (gw: int) (how: int) =
     ndPrefix.[nd] <- prefix
     ndGw.[nd] <- gw
     ndConfigured.[nd] <- how
+    ndStatusChanged nd
     if gw <> 0 && (ndDefault < 0 || ndLinkUp.[ndDefault] = 0) then ndDefault <- nd
 
 // On-link device first (longest prefix), else the default route.

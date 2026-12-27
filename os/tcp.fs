@@ -5,7 +5,8 @@ module Tcp
 let tcMss = netMaxData
 
 let private tcMax = 16
-let private tcQMax = 64
+// A sender may enqueue this many grants before waiting for nmTcpSent.
+let tcQMax = 64
 let private tcRxMax = 16
 let private tcWindow = 16384
 let private tcRto = 300000L<us>
@@ -30,7 +31,7 @@ type TcpConn = {
     Queue: TcpQueued[]
     Pending: TcpReceived[]
     mutable PendingCount: int
-    mutable State: int // 1 SYN-SENT, 2 ESTABLISHED (incl. half-close), 3 TIME-WAIT, 4 LISTEN, 5 SYN-RCVD
+    mutable State: int // 1 SYN-SENT, 2 ESTABLISHED, 3 TIME-WAIT, 4 LISTEN, 5 SYN-RCVD, negative = undelivered error
     mutable Irs: int64
     mutable PeerMss: int
     mutable Una: int64
@@ -80,18 +81,34 @@ type TcpStack = {
     mutable NextId: int
     mutable NextPort: int
     mutable NextIss: int64
+    mutable Blocked: Event
 }
 
 let tcCreate resolve alive route4 tx tso tsoQueued reply now =
     { Connections = Array.zeroCreate tcMax; Resolve = resolve; RouteAlive = alive; Route4 = route4; Tx = tx; Tso = tso
-      TsoQueued = tsoQueued; Reply = reply; Now = now; NextId = 0; NextPort = 49152; NextIss = int64 (now ()) }
+      TsoQueued = tsoQueued; Reply = reply; Now = now; NextId = 0; NextPort = 49152; NextIss = int64 (now ())
+      Blocked = Never }
 
 let private tcDiff left right =
     let w = (left - right) &&& tcSeqMask
     if w >= 0x80000000L then w - 0x100000000L else w
 
+// Don't allocate and discard grants while a consumer is stalled. The
+// service retries retained data and notifications when that queue drains.
+let private tcMessage (s: TcpStack) session op req =
+    let port = netReplyPort session
+    let room = endpointSendRoom port
+    if room <= 0 then
+        if room = 0 then s.Blocked <- Choose(EndpointWritable(port, 1), s.Blocked)
+        0
+    else
+        let generation = bufGeneration ()
+        let h = netMsgAllocWithReq op req
+        if h <= 0 then s.Blocked <- Choose(BuffersChanged generation, s.Blocked)
+        h
+
 let private tcReply (s: TcpStack) (c: TcpConn) op req status =
-    let h = netMsgAllocWithReq op req
+    let h = tcMessage s c.Session op req
     if h > 0 then
         let mutable m = netMsgOf h
         m.sock <- int64 (if op = nmTcpAccept then c.ParentSock else c.Socket)
@@ -148,11 +165,17 @@ let private tcHeader (c: TcpConn) f mac flags off len tso =
 
 let private tcSeg (s: TcpStack) (c: TcpConn) flags off data len =
     let r = c.Route
-    let mac = s.Resolve r
-    if mac < 0L then false
+    let mac = if ndLinkUp.[r.Link] = 0 then -1L else s.Resolve r
+    let room = if mac < 0L then -1 else ndTxSpace r.Link
+    if room <= 0 then
+        if room = 0 then s.Blocked <- Choose(ndStackWritable r.Link, s.Blocked)
+        false
     else
+        let generation = bufGeneration ()
         let h = ndBufAlloc ()
-        if h <= 0 then false
+        if h <= 0 then
+            s.Blocked <- Choose(BuffersChanged generation, s.Blocked)
+            false
         else
             let f = ndFrameK h
             let head = tcHeader c f mac flags off len false
@@ -171,21 +194,36 @@ let private tcAckNow s (c: TcpConn) =
     c.AckDue <- true
     tcSeg s c 0x10 c.Nxt kptrNull 0 |> ignore
 
-let private tcRelease (s: TcpStack) slot (c: TcpConn) =
+let private tcDiscardPayload (c: TcpConn) =
     for i = c.Head to c.Tail - 1 do bufRelease c.Queue.[i % tcQMax].Buf
+    c.Head <- c.Tail
     if c.PendingCount <> 0 then
         for i = 0 to tcRxMax - 1 do
             let h = c.Pending.[i].Buf
             if h > 0 then bufRelease h
+        c.PendingCount <- 0
+
+let private tcRelease (s: TcpStack) slot (c: TcpConn) =
+    tcDiscardPayload c
     s.Connections.[slot] <- None
 
+// A reader waiting for send credits also needs a terminal error to wake
+// it. Keep the slot until the error is published or its reader is gone.
+let private tcReportFailure s slot (c: TcpConn) =
+    let sent =
+        if c.ConnectDue then tcReply s c c.ConnectOp c.ConnectReq c.State
+        else tcReply s c nmTcpClosed c.CloseReq c.State
+    if sent || endpointSendRoom (netReplyPort c.Session) = ENDPOINT_CLOSED then tcRelease s slot c
+
 let private tcFail s slot (c: TcpConn) status =
-    if c.State = 5 || c.State = 4 then ()
-    elif c.State = 1 || (c.State = 2 && c.ConnectDue && c.ParentSock < 0) then
-        tcReply s c c.ConnectOp c.ConnectReq status |> ignore
-    elif c.State = 2 then
-        tcReply s c nmTcpClosed c.CloseReq status |> ignore
-    tcRelease s slot c
+    if c.State = 1 || c.State = 2 then
+        c.ConnectDue <- c.State = 1 || (c.ConnectDue && c.ParentSock < 0)
+        c.State <- status
+        c.Closing <- false
+        // Free discarded grants before attempting to allocate the error.
+        tcDiscardPayload c
+        tcReportFailure s slot c
+    elif c.State > 0 then tcRelease s slot c
 
 let tcOpen (s: TcpStack) session op req port (route: StackRoute option) =
     match route with
@@ -299,7 +337,7 @@ let private tcTso (s: TcpStack) (c: TcpConn) winEnd =
             stop <- stop + 1
             bytes <- bytes + q.Len
             go <- q.Len = mss
-    if stop <= c.Next + 1 then false
+    if stop <= c.Next + 1 || ndLinkUp.[c.Route.Link] = 0 || ndTxSpace c.Route.Link <= 0 then false
     else
         let mac = s.Resolve c.Route
         if mac < 0L then false
@@ -405,7 +443,7 @@ let private tcDeliver (s: TcpStack) (c: TcpConn) h start len =
     if c.Closing && c.ReadSlots >= 0 then true  // full close, not a half-close
     elif c.ReadSlots = 0 then false
     else
-        let out = netMsgAllocWithReq nmTcpData 0L
+        let out = tcMessage s c.Session nmTcpData 0L
         if out <= 0 then false
         else
             let mutable m = netMsgOf out
@@ -573,7 +611,7 @@ let tcOnIp (s: TcpStack) nd h src dst start bytes =
             let mutable matched = false
             while not matched && slot < tcMax do
                 match s.Connections.[slot] with
-                | Some c when c.State <> 4 && c.Route.Link = nd && c.LocalPort = lp && c.RemotePort = rp &&
+                | Some c when c.State > 0 && c.State <> 4 && c.Route.Link = nd && c.LocalPort = lp && c.RemotePort = rp &&
                               c.Route.Destination = src && c.Route.Source = dst ->
                     tcOnSegment s slot c h start hl (bytes - hl)
                     matched <- true
@@ -645,9 +683,11 @@ let tcAbort (s: TcpStack) session sock req =
 
 let private tcNotify (s: TcpStack) (c: TcpConn) =
     if c.ConnectDue then c.ConnectDue <- not (tcReply s c c.ConnectOp c.ConnectReq 0)
+    // Flushing after a credit or reply-space wake can itself make EOF due.
+    tcFlushReceive s c
     if c.EofDue then c.EofDue <- not (tcReply s c nmTcpEof 0L 0)
     if c.Credit > 0L then
-        let h = netMsgAllocWithReq nmTcpSent 0L
+        let h = tcMessage s c.Session nmTcpSent 0L
         if h > 0 then
             let mutable m = netMsgOf h
             m.sock <- int64 c.Socket
@@ -663,13 +703,16 @@ let private tcProbeWindow (s: TcpStack) (c: TcpConn) =
         c.Nxt <- c.Nxt + 1L
         if c.Nxt = q.At + int64 q.Len then c.Next <- c.Next + 1
 
-let tcTick (s: TcpStack) =
+let tcAdvance (s: TcpStack) =
     let now = s.Now ()
+    let mutable due = deadlineNever
+    s.Blocked <- Never
     for slot = 0 to tcMax - 1 do
         match s.Connections.[slot] with
         | None -> ()
         | Some c ->
-            if c.State = 4 then ()
+            if c.State < 0 then tcReportFailure s slot c
+            elif c.State = 4 then ()
             elif not (s.RouteAlive c.Route) then tcFail s slot c -7
             elif c.State = 1 then
                 if now >= c.Deadline then
@@ -689,14 +732,15 @@ let tcTick (s: TcpStack) =
                 if now >= c.CloseAt then tcRelease s slot c
                 elif c.AckDue then tcAckNow s c
             else
-                tcNotify s c
-                tcFlushReceive s c
-                tcPush s c
+                if c.ConnectDue || c.PendingCount > 0 || c.EofDue || c.Credit > 0L || (not c.PeerFin && c.RemoteFin = c.Rcv) then
+                    tcNotify s c
+                if c.Nxt < c.End || (c.Closing && not c.FinSent) then tcPush s c
                 if c.AckDue then tcAckNow s c
                 if c.Closing && c.FinSent && c.Una = c.Nxt && c.PeerFin && not c.EofDue && c.Credit = 0L then
                     if tcReply s c nmTcpClosed c.CloseReq 0 then
                         c.State <- 3
                         c.CloseAt <- now + 2000000L<us>
+                    elif now >= c.CloseAt then tcRelease s slot c
                 elif c.Closing && now >= c.CloseAt then tcFail s slot c -6
                 elif now >= c.Deadline then
                     if c.Una < c.Nxt then
@@ -717,6 +761,15 @@ let tcTick (s: TcpStack) =
                         // Zero-window probe while closing so the peer re-opens its window and we can send FIN.
                         tcSeg s c 0x10 (c.Nxt - 1L) kptrNull 0 |> ignore
                         c.Deadline <- now + tcRto
+            // An idle established socket (or a listener) has no clock.
+            // A persist probe needs a zero window AND queued data or FIN.
+            if Option.isSome s.Connections.[slot] then
+                if c.State = 3 || c.Closing then due <- deadlineEarliest due (deadlineAtUs c.CloseAt)
+                if c.State = 1 || c.State = 5 ||
+                   (c.State = 2 && (c.Una < c.Nxt ||
+                    (c.WindowEnd <= c.Nxt && (c.Nxt < c.End || (c.Closing && not c.FinSent))))) then
+                    due <- deadlineEarliest due (deadlineAtUs c.Deadline)
+    due
 
 let tcDropNd (s: TcpStack) nd onlyV4 =
     for slot = 0 to tcMax - 1 do

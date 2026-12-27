@@ -5,6 +5,7 @@
     <Nullable>disable</Nullable>
     <WarningLevel>3</WarningLevel>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
     <DefaultItemExcludes>$(DefaultItemExcludes);Tests/**;Replay/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
@@ -85,6 +86,6 @@
   </ItemGroup>
   <ItemGroup>
     <!-- Gen12 EU emulator (GPGPU_WALKER, Compute.fs) -->
-    <ProjectReference Include="../../../gpu/src/Intel/Gpu.Intel.fsproj" />
+    <ProjectReference Include="../../../../rbt-gpu/src/Intel/Rbt.Gpu.Intel.fsproj" />
   </ItemGroup>
 </Project>

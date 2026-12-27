@@ -11,6 +11,7 @@ set -u
 ROOT=${ROOT:-$(pwd)}   # run from the repo root
 W="$ROOT/models/gpu/runs/test-os-ring3-latency-$$"
 rm -rf "$W"; mkdir -p "$W"
+QEMU_EXTRA="${QEMU_EXTRA:-} -fw_cfg name=opt/fsc/boot-tests,string=1" \
 WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${TIMEOUT:-150} SMP=1 MEMORY=2048 \
   DONE_RE='\[LAT\] wake|KERNEL PANIC' \
   SEED_STATE=$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json \

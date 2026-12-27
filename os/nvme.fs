@@ -9,8 +9,8 @@ module Nvme
 // RDY=1, Identify Controller, Set Features #Queues, create one I/O CQ+SQ pair,
 // Identify active namespace list + each namespace -> bdevRegister.
 // Runtime: one driver process per controller (nvmeServe) owns the I/O queue;
-// requests arrive as msgs on its ring; completions by MSI-X (vector 0 of the
-// table, shared with the admin CQ) with a timed polling fallback.
+// requests arrive on its ring. The admin and I/O CQs share interrupt 0
+// (MSI-X, MSI or INTx). Only outstanding commands arm a deadline.
 // ============================================================================
 
 let nvmeMaxCtrl = 8
@@ -34,7 +34,7 @@ let NC_QD = 112
 let NC_MAXB = 120      // max transfer bytes
 let NC_NN = 128
 let NC_VWC = 136
-let NC_VEC = 144       // 0 = polling only
+let NC_VEC = 144
 let NC_BUS = 152
 let NC_DEV = 160
 let NC_FUNC = 168
@@ -45,11 +45,10 @@ let NC_PRP = 200       // qd pages of PRP lists (one per CID)
 let NC_CID = 208       // 32 bytes per CID: msg, deadline, mapping and bounce buffer
 let NC_INFL = 216
 let NC_DONE = 224
-let NC_POLLS = 232
+let private NC_RUNTIME = 232
 let NC_NSCOUNT = 248
-let NC_LOST = 256      // lost interrupts detected by the watchdog
-let NC_WDPEND = 264    // watchdog: completion visible at the previous tick
-let NC_WDIRQ = 272     // watchdog: irq count at that tick
+let NC_LOST = 256      // completions recovered at a command deadline
+let private NC_ROUTE = 264 // -1 MSI-X, -2 MSI, otherwise shared INTx
 let NC_FAULT = 280     // test knob: drop one interrupt (fw_cfg opt/fsc/stor_fault)
 let NC_IRQS = 288      // interrupt wakes seen
 let NC_ASQ_DMA = 296
@@ -180,6 +179,13 @@ let nvmeRdy (c: KPtr) =
 let nvmeCfs (c: KPtr) =
     if nvmeCstsFatal (nvmeR32 c 0x1C) then 1 else 0
 
+let private nvmeRearm c =
+    let route = ncGet c NC_ROUTE
+    if route >= 0 then ioapicRearmIntx route (ncGet c NC_WAIT * 1<irqwait>)
+
+let private nvmeWaitIrq c dl =
+    syncUntil (WaitIrq (ncGet c NC_WAIT * 1<irqwait>)) dl >= 0
+
 // Wait for CSTS.RDY = want within CAP.TO. 1 = ok.
 let nvmeWaitRdy (c: KPtr) (want: int) =
     let dl = deadlineInUs (int64 (ncGet c NC_TOUS) * 1L<us>)
@@ -190,7 +196,10 @@ let nvmeWaitRdy (c: KPtr) (want: int) =
         if s < 0 then gone <- 1              // device fell off the bus
         elif s = 1 then ok <- 1
         elif deadlinePassed dl then gone <- 1
-        else spinUs 100L<us>
+        elif ncGet c NC_RUNTIME = 0 then spinUs 100L<us>
+        // RDY has no dedicated interrupt. Sleep to CAP.TO unless the
+        // shared line needs servicing first. Our INTx source is masked.
+        elif nvmeWaitIrq c dl then nvmeRearm c
     ok
 
 let nvmeLog (c: KPtr) (s: string) =
@@ -199,7 +208,7 @@ let nvmeLog (c: KPtr) (s: string) =
     putS "] "
     putS s
 
-// --- admin queue (polled during bring-up and recovery) ---
+// --- admin queue (synchronous boot handshake, IRQ-driven reset) ---
 
 // Build the common SQE fields at sqe (64 bytes)
 let nvmeSqeFill (sqe: KPtr) (opc: int) (cid: int) (nsid: int) (prp1: DmaAddr) (prp2: DmaAddr) =
@@ -216,23 +225,28 @@ let nvmeAdminWait (c: KPtr) =
     let phase = ncGet c NC_ACQP
     let dl = deadlineInUs (int64 nvmeAdminTimeoutUs * 1L<us>)
     let mutable st = -2
+    let mutable delivered = false
     while st = -2 do
         let dw3 = kRd32 cqe 12<bytes>
         if ((dw3 >>> 16) &&& 1) = phase then
             dmaRmb ()
-            // Only one polled command is outstanding. A stale completion
+            // Only one admin command is outstanding. A stale completion
             // must never authorize reading stale Identify data.
             let expected = (ncGet c NC_ASQT + nvmeAqDepth - 1) % nvmeAqDepth
             if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 0 (kRd16 cqe 8<bytes>) nvmeAqDepth ((dw3 &&& 0xFFFF) = expected)) then st <- -1
             else st <- (dw3 >>> 17) &&& 0x7FFF
         elif deadlinePassed dl || nvmeCfs c <> 0 then st <- -1
-        else cpuRelax ()
+        elif ncGet c NC_RUNTIME = 0 then cpuRelax ()
+        else
+            if delivered then nvmeRearm c
+            delivered <- nvmeWaitIrq c dl
     if st >= 0 then
         let struct (nh, np) = nvmeNextCq head phase nvmeAqDepth
         ncSet c NC_ACQH nh
         ncSet c NC_ACQP np
         if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 0) nh
     else ncSet c NC_ADMIN_BAD 1
+    if delivered then nvmeRearm c
     st
 
 // Submit one admin command and wait. cdw10..12 given; returns status.
@@ -310,9 +324,14 @@ let nvmeDisable (c: KPtr) =
         let mutable alive = true
         if action = 1 then
             // A controller mid-enable must reach RDY=1 before EN may be cleared.
-            let _ = nvmeWaitRdy c 1
+            let ready = nvmeWaitRdy c 1
             if isOnes32 (nvmeR32 c 0x1C) || isOnes32 (nvmeR32 c 0x14) then
                 nvmeLog c "controller disconnected during disable\n"
+                alive <- false
+            elif ready = 0 then
+                // An unfinished enable already reads RDY=0; it cannot
+                // prove that the controller has stopped accessing memory.
+                nvmeLog c "controller never became ready for disable\n"
                 alive <- false
             else
                 nvmeW32 c 0x14 (cc &&& ~~~1)
@@ -419,7 +438,6 @@ let nvmeCreateIoQueues (c: KPtr) =
         nvmeLog c "Set Features #queues st="
         putx st0
         nl ()
-    let ien = if ncGet c NC_VEC <> 0 then 2 else 0
     if not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOCQ_DMA))) ||
        not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOSQ_DMA))) then
         nvmeLog c "invalid I/O queue DMA base\n"
@@ -429,7 +447,7 @@ let nvmeCreateIoQueues (c: KPtr) =
         0
     else
     // Create I/O CQ: QID 1, size qd, PC | IEN, IV 0
-    let st1 = if st0 < 0 then -1 else nvmeAdmin c 0x05 0 (ncDma c NC_IOCQ_DMA) (((qd - 1) <<< 16) ||| 1) (1 ||| ien)
+    let st1 = if st0 < 0 then -1 else nvmeAdmin c 0x05 0 (ncDma c NC_IOCQ_DMA) (((qd - 1) <<< 16) ||| 1) 3
     if st1 <> 0 then
         nvmeLog c "Create I/O CQ st="
         putx st1
@@ -523,6 +541,7 @@ let nvmeAddNs (c: KPtr) (nsid: int) =
             else
             let d = bdevRegister64 BDEV_NVME (ncGet c NC_RING) nsid bs nsze maxBlk (ncGet c NC_IDX) (ncGet c NC_VWC)
             if d >= 0 then
+                bdevBindPci d (bdfOf (ncGet c NC_BUS) (ncGet c NC_DEV) (ncGet c NC_FUNC))
                 let count = ncGet c NC_NSCOUNT
                 let entry = nvmeNsOffset count
                 kWr32 c entry nsid
@@ -636,17 +655,41 @@ let nvmeSetupIrq (c: KPtr) (test: bool) =
     let bdf = bdfOf bus dev fn
     let d = nvmeDmaDomain c
     let ir = ioDomainIr d
+    let w = irqWaitAlloc ()
+    let mutable routed = true
+    ncSet c NC_ROUTE (-1)
     if msixOn bdf then
-        let w = irqWaitAlloc ()
         if ir then
             ioInterruptStart d (irqWaitVector w) bspLapicId test
             if ioDomainAmd d then amdViMsixRoute bdf amdViNvmeIr
             else vtdMsixRoute bdf vtdNvmeIr
         else msixSetVector bdf 0 (irqWaitVector w) bspLapicId
-        pciIntxDisable bdf
+    elif ir then kernelPanic "IOMMU: NVMe interrupt remapping requires MSI-X"
+    elif msiProgram bdf (irqWaitVector w) bspLapicId then ncSet c NC_ROUTE (-2)
+    else
+        let route = pciIntxRoute None bdf
+        if ioapicBindIntx route w then ncSet c NC_ROUTE route
+        else
+            irqWaitFree w true |> ignore
+            nvmeLog c "no usable interrupt route\n"
+            routed <- false
+    if routed then
         ncSet c NC_WAIT (int w)
         ncSet c NC_VEC (int (irqWaitVector w))
-    elif ir then kernelPanic "IOMMU: NVMe interrupt remapping requires MSI-X"
+
+let private nvmeUnmask c =
+    let route = ncGet c NC_ROUTE
+    if route <> -1 then
+        nvmeW32 c 0x10 1 // INTMC: clear vector 0 mask, not valid for MSI-X
+        if route >= 0 then
+            let b = nvmeBdf c
+            let cmd = pciRd16 b 4<regoff>
+            if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
+
+let private nvmeMaskIntx c =
+    if ncGet c NC_ROUTE >= 0 then
+        pciIntxDisable (nvmeBdf c)
+        nvmeRearm c
 
 // Keep queue mappings for the controller lifetime. PRP lists and SQs are
 // device-readable only; CQs and the identify buffer are device-writable only.
@@ -666,17 +709,28 @@ let nvmeTranslate (c: KPtr) =
     ncSet c NC_MAPPED (ncGet c NC_MAPPED ||| 0x20)
     ioDomainFlush d
 
-// Teardown queue resources on init failure after nvmeAllocQueues.
+// Teardown queue resources on init failure or permanent retirement.
 // Only free DMA-visible queue pages when quiesced, never exposed to hardware,
 // or fully isolated by revoked IOMMU mappings.
-let private nvmeTeardownQueues (c: KPtr) =
-    let stopped = nvmeDisable c
+let private nvmeTeardownQueues (c: KPtr) stopped =
     let b = nvmeBdf c
-    ioStopMaster b
+    let command = pciRd16 b 4<regoff>
+    if command <> 0xFFFF then pciWr16 b 4<regoff> ((command &&& ~~~4) ||| 0x400)
     if ncGet c NC_VEC <> 0 || ncGet c NC_WAIT <> 0 then
         let mutable irqQuiesced = false
         let cmd = pciRd16 b 4<regoff>
-        if cmd <> 0xFFFF && (cmd &&& 2) <> 0 then
+        let route = ncGet c NC_ROUTE
+        if route >= 0 then
+            ioapicUnbindIntx route (ncGet c NC_WAIT * 1<irqwait>)
+            irqQuiesced <- true
+        elif route = -2 then
+            let cap = if cmd = 0xFFFF then 0<regoff> else pciCapFind b 0x05
+            if cap <> 0<regoff> then
+                let ctrl = pciRd16 b (cap + 2<regoff>)
+                if ctrl <> 0xFFFF then
+                    pciWr16 b (cap + 2<regoff>) (ctrl &&& ~~~1)
+                    irqQuiesced <- stopped = 1 && pciRd16 b (cap + 2<regoff>) &&& 1 = 0
+        elif cmd <> 0xFFFF && (cmd &&& 2) <> 0 then
             let cap = pciCapFind b 0x11
             if cap <> 0<regoff> then
                 let ctrl = pciRd16 b (cap + 2<regoff>)
@@ -838,12 +892,12 @@ let nvmeInitCtrl (c: KPtr) (test: bool) =
         nvmeLog c "out of memory\n"
         0
     elif nvmeStart c test = 0 then
-        nvmeTeardownQueues c
+        nvmeTeardownQueues c (nvmeDisable c)
         0
     else
         nvmeSetupIrq c test
-        if nvmeCreateIoQueues c = 0 then
-            nvmeTeardownQueues c
+        if ncGet c NC_WAIT = 0 || nvmeCreateIoQueues c = 0 then
+            nvmeTeardownQueues c (nvmeDisable c)
             0
         else
             nvmeScanNs c
@@ -867,7 +921,10 @@ let nvmeInitCtrl (c: KPtr) (test: bool) =
                     ioRemoveTestIrte d
                 nvmeIrTestCommand c w d Deliver
                 putS "[IOMMU] remapped interrupt delivered\n"
-            1
+            if ncGet c NC_NSCOUNT = 0 then
+                nvmeTeardownQueues c (nvmeDisable c)
+                0
+            else 1
 
 let nvmeProbe (idx: int) (bdf: Bdf) (d: IoDomain) (test: bool) (fault: bool) =
     let mem = dmaPagesTry 1<pages>
@@ -880,6 +937,7 @@ let nvmeProbe (idx: int) (bdf: Bdf) (d: IoDomain) (test: bool) (fault: bool) =
         ncSet c NC_FUNC (bdfFn bdf)
         ioBindDomain c (NC_IOMMU * 1<bytes>) bdf d
         let translated = ioDomainPresent d
+        pciIntxDisable bdf
         pciEnable bdf true false (not translated)
         let resource = pciBarOf bdf 0
         let bar = if barIsMem resource then barMap resource else mmioOf 0L
@@ -897,7 +955,8 @@ let nvmeProbe (idx: int) (bdf: Bdf) (d: IoDomain) (test: bool) (fault: bool) =
             ncSet c NC_FAULT (if ncGet c NC_VEC <> 0 && fault then 1 else 0)
             mem
         else
-            ioStopMaster bdf
+            let cmd = pciRd16 bdf 4<regoff>
+            if cmd <> 0xFFFF then pciWr16 bdf 4<regoff> (cmd &&& ~~~4)
             if req <> 0 then ringFree req
             dmaFree mem
             0<dmabuf>
@@ -909,30 +968,36 @@ let nvmeProbe (idx: int) (bdf: Bdf) (d: IoDomain) (test: bool) (fault: bool) =
 let nvmeCidEnt (c: KPtr) (cid: int) = kAdd (ncPtr c NC_CID) ((cid * 32) * 1<bytes>)
 
 // 128 KiB per CID. Don't grant access to unrelated bytes sharing the
-// first/last page of a partial-page request. Full pages map in place.
+// first/last page of a partial-page request. Full pages map in place with
+// an IOMMU. Without revocation, only expose driver-owned bounce pages:
+// a stuck or removed controller must never pin or overwrite a returned grant.
 let nvmeWindow (cid: int) = ioSlot (512<pages> + cid * 32<pages>)
 
 let nvmeMapData (c: KPtr) (cid: int) (buf: KPtr) (size: int<bytes>) (read: bool) =
     let e = nvmeCidEnt c cid
     let pages = bytesToPagesCeil (bytesI64 size)
-    let partial = (int64 buf &&& 4095L) <> 0L || (int size &&& 4095) <> 0
-    let bounce = if partial then dmaPagesTry pages else 0<dmabuf>
-    if partial && not (dmaBufValid bounce) then dmaOfDevice 0L
+    let translated = nvmeTranslated c
+    let copy = not translated || (int64 buf &&& 4095L) <> 0L || (int size &&& 4095) <> 0
+    let bounce = if copy then dmaPagesTry pages else 0<dmabuf>
+    if copy && not (dmaBufValid bounce) then dmaOfDevice 0L
     else
-        let backing = if partial then dmaBufK bounce else buf
-        if partial && not read then kCopy backing buf size
+        let backing = if copy then dmaBufK bounce else buf
+        if copy && not read then kCopy backing buf size
         kWr32 e 16<bytes> (int size)
         kWr32 e 20<bytes> (int bounce)
-        let d = nvmeDmaDomain c
-        let addr = ioDomainMap d (nvmeWindow cid) backing pages read
-        ioDomainFlush d
-        addr
+        if not translated then dmaBufDma bounce
+        else
+            let d = nvmeDmaDomain c
+            let addr = ioDomainMap d (nvmeWindow cid) backing pages read
+            ioDomainFlush d
+            addr
 
 let nvmeReleaseData (c: KPtr) (cid: int) (m: int) (success: bool) =
     let e = nvmeCidEnt c cid
     let size = kRd32 e 16<bytes> * 1<bytes>
     if size > 0<bytes> then
-        ioDomainRevoke (nvmeDmaDomain c) (nvmeWindow cid) (bytesToPagesCeil (bytesI64 size))
+        if nvmeTranslated c then
+            ioDomainRevoke (nvmeDmaDomain c) (nvmeWindow cid) (bytesToPagesCeil (bytesI64 size))
         let bounce = kRd32 e 20<bytes> * 1<dmabuf>
         if dmaBufValid bounce then
             if success && int (kRd64 (msgPayloadK m) (REQ_OP * 1<bytes>)) = BDEV_READ then
@@ -940,7 +1005,7 @@ let nvmeReleaseData (c: KPtr) (cid: int) (m: int) (success: bool) =
             dmaFree bounce
         kWr32 e 16<bytes> 0
         kWr32 e 20<bytes> 0
-        if ncGet c NC_UNMAPPED = 0 then
+        if nvmeTranslated c && ncGet c NC_UNMAPPED = 0 then
             ncSet c NC_UNMAPPED 1
             putS "[IOMMU] payload unmapped\n"
 
@@ -998,15 +1063,17 @@ let nvmeSubmit (c: KPtr) (m: int) (cid: int) =
         if bs <= 0L || bs > 2147483647L || not (nvmeIoCountValid cnt (ncGet c NC_MAXB) (int bs)) then ok <- 0
         else
             let size = int (cnt * bs)
-            let addr = if nvmeTranslated c then nvmeMapData c cid buf (size * 1<bytes>) (rop = BDEV_READ) else dmaOfKva buf
-            if dmaRaw addr = 0L then ok <- -1
-            elif nvmeBuildPrp c sqe cid addr size = 0 then ok <- 0
+            if not (nvmeTranslated c) && (int64 buf &&& 3L) <> 0L then ok <- 0
+            else
+                let addr = nvmeMapData c cid buf (size * 1<bytes>) (rop = BDEV_READ)
+                if dmaRaw addr = 0L then ok <- -1
+                elif nvmeBuildPrp c sqe cid addr size = 0 then ok <- 0
         kWr32 sqe 40<bytes> (sx32 lba)
         kWr32 sqe 44<bytes> (sx32 (lba >>> 32))
         kWr32 sqe 48<bytes> (int (cnt - 1L))
     if ok < 0 then bdevComplete m BDEV_ENOMEM
     elif ok = 0 then
-        if nvmeTranslated c then nvmeReleaseData c cid m false
+        nvmeReleaseData c cid m false
         bdevComplete m BDEV_EINVAL
     else
         let e = nvmeCidEnt c cid
@@ -1064,7 +1131,7 @@ let nvmeReap (c: KPtr) =
     let qd = ncGet c NC_QD
     let mutable n = 0
     let mutable more = ncGet c NC_IO_BAD = 0
-    while more do
+    while more && n < qd do
         let head = ncGet c NC_IOCQH
         let cqe = kAdd (ncPtr c NC_IOCQ) ((head * 16) * 1<bytes>)
         let dw3 = kRd32 cqe 12<bytes>
@@ -1087,7 +1154,7 @@ let nvmeReap (c: KPtr) =
                 kWr64 e 0<bytes> 0L
                 ncSet c NC_INFL (ncGet c NC_INFL - 1)
                 if ncGet c NC_FENCE = -1 then ncSet c NC_FENCE 0
-                if nvmeTranslated c then nvmeReleaseData c cid m (st = 0)
+                nvmeReleaseData c cid m (st = 0)
                 bdevComplete m (if st = 0 then 0 else 0x10000 ||| st)
                 n <- n + 1
     if n > 0 then
@@ -1095,17 +1162,21 @@ let nvmeReap (c: KPtr) =
         ncSet c NC_DONE (ncGet c NC_DONE + n)
     n
 
-let nvmeExpiredCid (c: KPtr) =
-    let qd = ncGet c NC_QD
-    let now = deadlineInUs 0L<us>
-    let mutable cid = 0
-    let mutable expired = -1
-    while cid < qd && expired < 0 do
-        let e = nvmeCidEnt c cid
-        if kRd64 e 0<bytes> <> 0L && deadlineBeforeOrEqual (kRdDeadline e 8<bytes>) now then
-            expired <- cid
-        cid <- cid + 1
-    expired
+// CQEs can arrive out of order. Never extend an older command's budget
+// because a newer request or an unrelated interrupt woke the owner.
+let private nvmeOldest (c: KPtr) =
+    let mutable oldest = deadlineNever
+    let mutable selected = -1
+    if ncGet c NC_INFL > 0 then
+        let qd = ncGet c NC_QD
+        for cid = 0 to qd - 2 do
+            let e = nvmeCidEnt c cid
+            if kRd64 e 0<bytes> <> 0L then
+                let dl = kRdDeadline e 8<bytes>
+                if deadlineBeforeOrEqual dl oldest then
+                    oldest <- dl
+                    selected <- cid
+    struct (selected, oldest)
 
 let nvmeRecover (c: KPtr) (cid: int) =
     if ncGet c NC_IO_BAD <> 0 then nvmeLog c "invalid I/O completion\n"
@@ -1114,21 +1185,21 @@ let nvmeRecover (c: KPtr) (cid: int) =
         nvmeLog c "I/O timeout cid="
         putd cid
         nl ()
-    if nvmeDisable c = 0 then
-        // Returning these buffers without quiescing DMA could corrupt memory.
-        kernelPanic "NVMe controller failed to quiesce after I/O timeout"
+    nvmeMaskIntx c
+    let stopped = nvmeDisable c
     // Invalidate the old data windows while the controller is stopped.
     // A new queue must not see even temporarily valid PRPs from the old one.
     let qd = ncGet c NC_QD
-    if nvmeTranslated c then
+    if stopped = 1 || nvmeTranslated c then
         let mutable old = 0
         while old < qd do
             let msg = int (kRd64 (nvmeCidEnt c old) 0<bytes>)
             if msg <> 0 then nvmeReleaseData c old msg false
             old <- old + 1
-    ncSet c NC_WDPEND 0
-    let online = nvmeEnable c = 1 && nvmeRevalidate c && nvmeCreateIoQueues c = 1
-    if not online then nvmeDisable c |> ignore
+    else nvmeLog c "retaining exposed request DMA pages\n"
+    let enabled = stopped = 1 && nvmeEnable c = 1
+    if enabled then nvmeUnmask c
+    let online = enabled && nvmeRevalidate c && nvmeCreateIoQueues c = 1
     nvmeLog c (if online then "I/O queues restored after reset\n" else "offline after reset\n")
     // Reset aborted the entire queue. Never replay writes whose outcome is unknown.
     let mutable i = 0
@@ -1145,6 +1216,9 @@ let nvmeRecover (c: KPtr) (cid: int) =
     // A parked fence was waiting on work aborted by this reset. It cannot
     // turn that failure into a durable success by flushing a new queue.
     if fence > 0 then bdevComplete fence BDEV_ETIMEDOUT
+    if not online then
+        nvmeMaskIntx c
+        nvmeTeardownQueues c (if stopped = 1 then nvmeDisable c else 0)
     online
 
 let private nvmeCanReceive (c: KPtr) =
@@ -1157,51 +1231,28 @@ let nvmeDrain (c: KPtr) =
         ncSet c NC_FENCE 0
         nvmeAccept c fence
     let ring = ncGet c NC_RING
-    let mutable go = true
-    while go && nvmeCanReceive c do
+    // Invalid requests consume no CIDs; bound these too.
+    let mutable budget = 64
+    while budget > 0 && nvmeCanReceive c do
         let m = ringTryRead ring
-        if m <= 0 then go <- false
-        else nvmeDispatch c m
+        if m <= 0 then budget <- 0
+        else
+            budget <- budget - 1
+            nvmeDispatch c m
 
 // Reap until the CQ is empty. Edge-triggered MSI-X: an entry posted while
 // we reap (before the CQ head doorbell write) raises no new message, so the
 // phase bit is re-checked after every doorbell write.
 let nvmeReapAll (c: KPtr) =
-    let mutable more = nvmeReap c
-    while more > 0 do
-        more <- nvmeReap c
+    // Each successful pass consumes at least one CID. No submissions
+    // during the drain; allow one final phase check after the last write.
+    let mutable budget = ncGet c NC_INFL + 1
+    while budget > 0 do
+        let n = nvmeReap c
+        if n = 0 then budget <- 0 else budget <- budget - n
 
-// A completion is visible at the CQ head (phase bit matches)
-let nvmeCqVisible (c: KPtr) =
-    let cqe = kAdd (ncPtr c NC_IOCQ) ((ncGet c NC_IOCQH * 16) * 1<bytes>)
-    if ((kRd32 cqe 12<bytes> >>> 16) &&& 1) = ncGet c NC_IOCQP then 1 else 0
-
-// Lost-interrupt watchdog tick (interrupt mode only; runs on the sync
-// timeout). A completion visible on two ticks in a row with no interrupt
-// in between was lost: count it, warn, and have the caller reap it.
-// Returns 1 when the caller must reap.
-let nvmeWdTick (c: KPtr) (irqWait: IrqWait) =
-    let irq = irqWaitCount irqWait
-    if nvmeCqVisible c = 0 then
-        ncSet c NC_WDPEND 0
-        0
-    elif ncGet c NC_WDPEND = 1 && ncGet c NC_WDIRQ = irq then
-        ncSet c NC_WDPEND 0
-        ncSet c NC_LOST (ncGet c NC_LOST + 1)
-        nvmeLog c "warn: lost interrupt, completions found by watchdog lost="
-        putd (ncGet c NC_LOST)
-        nl ()
-        1
-    else
-        ncSet c NC_WDPEND 1
-        ncSet c NC_WDIRQ irq
-        0
-
-// Interrupt wake: 1 = reap. The fault knob ignores the 20th one, as if
-// the MSI-X message had been lost (the watchdog must catch it).
 let nvmeIrqWake (c: KPtr) =
     ncSet c NC_IRQS (ncGet c NC_IRQS + 1)
-    ncSet c NC_WDPEND 0
     if ncGet c NC_FAULT = 1 && ncGet c NC_IRQS = 20 then
         ncSet c NC_FAULT 2
         nvmeLog c "fault knob: dropping one interrupt\n"
@@ -1210,52 +1261,41 @@ let nvmeIrqWake (c: KPtr) =
 
 let nvmeServe (c: KPtr) (irqWait: IrqWait) =
     let ring = ncGet c NC_RING
-    let vec = ncGet c NC_VEC
-    // With MSI-X only the interrupt path reaps (new requests just submit, so
-    // a lost interrupt can't hide behind other traffic); the 100 ms sync
-    // timeout is the lost-interrupt watchdog. Without, poll every 50 us.
-    let pollUs = if vec <> 0 then 100000 else 50
+    let irq = Wrap(WaitIrq irqWait, fun _ -> 0)
+    let work = Choose(irq, RingReadable ring)
     nvmeLog c "driver running, irq vector="
-    putd vec
+    putd (ncGet c NC_VEC)
     nl ()
-    let tick = int64 pollUs * 1L<us>
-    let mutable nextTick = deadlineInUs tick
-    let mutable wake = 1
+    ncSet c NC_RUNTIME 1
+    nvmeUnmask c
     let mutable online = true
+    let mutable armed = deadlineNever
     while online do
-        if vec = 0 || wake = 1 then nvmeReapAll c
-        wake <- 0
-        let bad = ncGet c NC_IO_BAD <> 0
-        if not bad then nvmeDrain c
-        let expired = if ncGet c NC_INFL > 0 then nvmeExpiredCid c else -1
-        if bad || (ncGet c NC_INFL > 0 && nvmeCfs c <> 0) then
+        if ncGet c NC_ADMIN_BAD <> 0 || ncGet c NC_IO_BAD <> 0 || nvmeCfs c <> 0 then
             online <- nvmeRecover c (-1)
-            nextTick <- deadlineInUs tick
-        elif expired >= 0 then
-            // A command already posted at the deadline does not need a reset.
+            armed <- deadlineNever
+        elif deadlinePassed armed then
+            // Check the CQ before admitting younger requests. A lost IRQ
+            // must not turn a completed write into an ambiguous failure.
+            let before = ncGet c NC_INFL
             nvmeReapAll c
-            let stillExpired = nvmeExpiredCid c
-            if stillExpired >= 0 then
-                online <- nvmeRecover c stillExpired
-                nextTick <- deadlineInUs tick
-        elif ncGet c NC_INFL > 0 then
-            let blocked = not (nvmeCanReceive c)
-            // the watchdog runs on a fixed deadline, so steady request
-            // traffic can't keep postponing it
-            let r =
-                if vec = 0 && blocked then syncUntil Never nextTick
-                elif vec = 0 then syncUntil (Recv ring) nextTick
-                elif blocked then syncUntil (Wrap(WaitIrq irqWait, fun _ -> 0)) nextTick
-                else syncUntil (Choose(Wrap(Recv ring, fun x -> x), Wrap(WaitIrq irqWait, fun _ -> 0))) nextTick
-            ncSet c NC_POLLS (ncGet c NC_POLLS + 1)
-            if r > 0 then nvmeDispatch c r
-            elif r = 0 then wake <- nvmeIrqWake c
-            if deadlinePassed nextTick then
-                nextTick <- deadlineInUs tick
-                if vec <> 0 && wake = 0 then wake <- nvmeWdTick c irqWait
+            if ncGet c NC_INFL < before then
+                ncSet c NC_LOST (ncGet c NC_LOST + 1)
+                nvmeLog c "warn: lost interrupt, completions found by watchdog lost="
+                putd (ncGet c NC_LOST)
+                nl ()
+            let struct (cid, next) = nvmeOldest c
+            if deadlinePassed next then online <- nvmeRecover c cid
+            armed <- deadlineNever
         else
-            let r = sync (Recv ring) 0
-            if r > 0 then nvmeDispatch c r
+            nvmeDrain c
+            let struct (_, dl) = nvmeOldest c
+            armed <- dl
+            if ncGet c NC_INFL = 0 || nvmeCfs c = 0 then
+                let r = syncUntil (if nvmeCanReceive c then work else irq) dl
+                if r = 0 then
+                    if nvmeIrqWake c = 1 then nvmeReapAll c
+                    nvmeRearm c
     // Keep draining the registered endpoint and release each caller's grant.
     while true do
         let r = sync (Recv ring) 0

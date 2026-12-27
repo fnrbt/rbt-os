@@ -240,9 +240,10 @@ let netOnFrame egress ip6 tcp (h: int) =
 
 // ---------------------------------------------------------------- app requests
 
-let netReqStatus (s: int) (nd: int) =
-    let h = netMsgAlloc nmStatus
-    if h > 0 then
+let private sendStatus op (s: int) (nd: int) =
+    let h = netMsgAlloc op
+    if h <= 0 then false
+    else
         let mutable m = netMsgOf h
         m.nd <- int64 nd
         m.len <- int64 ndCount
@@ -253,9 +254,70 @@ let netReqStatus (s: int) (nd: int) =
             m.arg <- int64 ndGw.[nd]
             m.arg2 <- int64 ndKind.[nd]
             m.arg3 <- int64 (if ndLinkUp.[nd] = 1 then ndLinkMbps.[nd] else 0)
-            m.status <- int64 ndConfigured.[nd]
+            let pending = ndConfigured.[nd] = 2 && netDhcp.[nd] <> 3
+            m.status <- if op = nmWatch && (ndLinkUp.[nd] = 0 || pending) then 0L else int64 ndConfigured.[nd]
         else m.status <- -1L
-        netReply s h |> ignore
+        netReply s h = 1
+
+// -1 means unsubscribed. Retain dirty bits on congestion or allocation
+// failure: the next dispatch retries the latest image, never a stale grant.
+[<PerProc>]
+let mutable private watchSlots : int[] = [||]
+[<PerProc>]
+let mutable private watchPending = false
+
+// Publish on the same edge as nmWatch. One aligned store per changed
+// interface; no IP/MAC addresses or cross-heap references.
+let mutable private interfaceState = kptrNull
+
+let netInterfaceStatus nd =
+    let row = if kIsNull interfaceState then 0L else kRd64 interfaceState (nd * 8<bytes>)
+    struct (int row &&& 255, row &&& 256L <> 0L, int (row >>> 9) &&& 7,
+            int (row >>> 32), int (row >>> 16) &&& 65535)
+
+let private publishInterfaces () =
+    if not (kIsNull interfaceState) then
+        for nd = 0 to ndCount - 1 do
+            if ndStatusDirty &&& (1 <<< nd) <> 0 then
+                let row =
+                    if ndLive nd <> 1 then 0L
+                    else int64 ndKind.[nd] ||| (int64 ndLinkUp.[nd] <<< 8) |||
+                         (int64 netDhcp.[nd] <<< 9) ||| (int64 (ndBdf.[nd] &&& 65535) <<< 16) |||
+                         (int64 ndLinkMbps.[nd] <<< 32)
+                kWr64 interfaceState (nd * 8<bytes>) row
+
+let private publishStatus (sessions: NetSession[]) blocked =
+    let mutable wait = blocked
+    if ndStatusDirty <> 0 || watchPending then
+        if ndStatusDirty <> 0 then publishInterfaces ()
+        watchPending <- false
+        for s = 0 to watchSlots.Length - 1 do
+            if watchSlots.[s] >= 0 then
+                let mutable mask = watchSlots.[s] ||| ndStatusDirty
+                let mutable nd = 0
+                while mask > 0 && nd < ndMax do
+                    let bit = 1 <<< nd
+                    if mask &&& bit <> 0 then
+                        let session = sessions.[s]
+                        if session.subnet >= 0 && (nd >= ndCount || ndSubnet.[nd] <> session.subnet) then
+                            mask <- mask ^^^ bit
+                        else
+                            let room = endpointSendRoom session.reply
+                            if room = ENDPOINT_CLOSED then mask <- -1
+                            elif room = 0 then
+                                wait <- Choose(EndpointWritable(session.reply, 1), wait)
+                                nd <- ndMax
+                            else
+                                let generation = bufGeneration ()
+                                if sendStatus nmWatch s nd then mask <- mask ^^^ bit
+                                else
+                                    wait <- Choose(BuffersChanged generation, wait)
+                                    nd <- ndMax
+                    nd <- nd + 1
+                watchSlots.[s] <- mask
+                if mask > 0 then watchPending <- true
+        ndStatusDirty <- 0
+    wait
 
 let netStatsReply (nd: int) (status: int) =
     let s = netStatsSess.[nd] - 1
@@ -365,6 +427,38 @@ let private netTcpRoute4 ip =
         else Some { Link = nd; Source = ip4Address (netIp nd); Destination = ip4Address ip
                     Hop = ip4Address (int (r &&& 0xFFFFFFFFL)); Mtu = ndMtu.[nd] }
 
+// A browser can start before DHCP, even with a numeric destination (no
+// resolver request). Hold bounded requests until a route appears or expires.
+type private WebOpen = { Session: int; Ip: int; Port: int64; Req: int64; Until: Deadline }
+[<PerProc>]
+let private webOpens : WebOpen option[] = Array.zeroCreate (netWebSlots * netWebStreams)
+[<PerProc>]
+let mutable private webOpenCount = 0
+
+let private deferWebOpen s ip port req =
+    let start = (s % netWebSlots) * netWebStreams
+    let mutable i = start
+    while i < start + netWebStreams && Option.isSome webOpens.[i] do i <- i + 1
+    if i = start + netWebStreams then netReplyMsg s nmWebConnect -1 -1 ip 0 -2
+    else
+        webOpens.[i] <- Some { Session = s; Ip = ip; Port = port; Req = req; Until = deadlineInMs 5000L<ms> }
+        webOpenCount <- webOpenCount + 1
+
+let private advanceWebOpens tcp changed =
+    let mutable due = deadlineNever
+    if webOpenCount > 0 then
+        for i = 0 to webOpens.Length - 1 do
+            match webOpens.[i] with
+            | Some q ->
+                let route = if changed then netTcpRoute4 q.Ip else None
+                if Option.isSome route || deadlinePassed q.Until then
+                    webOpens.[i] <- None
+                    webOpenCount <- webOpenCount - 1
+                    tcOpen tcp q.Session nmWebConnect q.Req q.Port route
+                else due <- deadlineEarliest due q.Until
+            | None -> ()
+    due
+
 let netReq ip6 tcp (session: NetSession) (s: int) (h: int) (op: int) =
     let m = netMsgOf h
     netCurReq <- m.req
@@ -382,7 +476,12 @@ let netReq ip6 tcp (session: NetSession) (s: int) (h: int) (op: int) =
          (op = nmTcpConnect6 && session.subnet >= 0) then
         netReplyMsg s op -1 -1 ip port -1
     else
-        if op = nmStatus then netReqStatus s nd
+        if op = nmStatus then sendStatus nmStatus s nd |> ignore
+        if op = nmWatch then
+            // Slot zero also conveys an empty initial inventory. Restricted
+            // sessions are filtered at publication, including after slot reuse.
+            watchSlots.[s] <- (1 <<< (max 1 ndCount)) - 1
+            watchPending <- true
         if op = nmStats then netReqStats s nd op -1
         if op = nmFeatures then netReqStats s nd op (int m.arg)
         if op = nmPing then netPingStart s ip (int m.arg) m.req
@@ -391,7 +490,8 @@ let netReq ip6 tcp (session: NetSession) (s: int) (h: int) (op: int) =
         if op = nmTcpConnect || op = nmWebConnect then
             let route = netTcpRoute4 ip
             let route = match route with Some r when netSessionDevice session r.Link -> route | _ -> None
-            tcOpen tcp s op m.req m.port route
+            if op = nmWebConnect && Option.isNone route then deferWebOpen s ip m.port m.req
+            else tcOpen tcp s op m.req m.port route
         if op = nmTcpConnect6 then
             let route =
                 if m.nd < -1L || m.nd >= int64 ndMax then None
@@ -422,8 +522,16 @@ let netOnReq ip6 tcp (sessions: NetSession[]) (opened: bool[]) (s: int) (h: int)
 
 let private netCloseSession tcp (opened: bool[]) s =
     opened.[s] <- false
+    watchSlots.[s] <- -1
     tcDropSession tcp s
     netDnsDrop s
+    if webOpenCount > 0 then
+        for i = 0 to webOpens.Length - 1 do
+            match webOpens.[i] with
+            | Some q when q.Session = s ->
+                webOpens.[i] <- None
+                webOpenCount <- webOpenCount - 1
+            | _ -> ()
     for i = 0 to netPingMax - 1 do
         if netPingSess.[i] = s + 1 then netPingSess.[i] <- 0
     for i = 0 to ndCount - 1 do
@@ -436,6 +544,7 @@ let netSlotReset egress ip6 tcp (nd: int) =
     netDhcp.[nd] <- 0
     netDhcpTries.[nd] <- 0
     netLinkSeen.[nd] <- 0
+    netFlapsSeen.[nd] <- 0
     netAddrChanged.[nd] <- 0
     netOfferMask.[nd] <- 0
     netOfferGw.[nd] <- 0
@@ -447,9 +556,12 @@ let netSlotReset egress ip6 tcp (nd: int) =
     ip6SetLink ip6 nd 0L 0
     tcDropNd tcp nd false
 
-let netDevTick egress ip6 tcp (nd: int) =
-    if ndLinkUp.[nd] <> netLinkSeen.[nd] then
+let private netDevAdvance egress ip6 tcp (nd: int) =
+    // Down and up can both be drained in one dispatch. Even if the final
+    // carrier is unchanged, do not publish a lease from the previous link.
+    if ndLinkUp.[nd] <> netLinkSeen.[nd] || ndLinkFlaps.[nd] <> netFlapsSeen.[nd] then
         netLinkSeen.[nd] <- ndLinkUp.[nd]
+        netFlapsSeen.[nd] <- ndLinkFlaps.[nd]
         netTag nd
         if ndLinkUp.[nd] = 1 then
             putS "link up mbps="
@@ -469,168 +581,219 @@ let netDevTick egress ip6 tcp (nd: int) =
             if egress then natFlush nd
             putS "link down\n"
             ip6SetLink ip6 nd 0L 0
-    ip6Tick ip6 nd
+    let solicit = ip6Advance ip6 nd
     if netDhcp.[nd] = 0 then
         if ndKind.[nd] = ndKindVmNet then netVmLink nd
         elif ndLinkUp.[nd] = 1 then netDhcpStart nd
-    netDhcpTick nd
+    let dhcp = netDhcpAdvance nd
     if netAddrChanged.[nd] = 1 then
         netAddrChanged.[nd] <- 0
         if egress then natFlush nd
         tcDropNd tcp nd true
+    deadlineEarliest solicit dhcp
+
+let private netStatsDeadline nd =
+    let expires = netStatsAt.[nd] + 200000L<us>
     if netStatsSess.[nd] <> 0 then
         let want = netStatsMask.[nd]
         if ndStatsGen.[nd] <> netStatsGen0.[nd] && (want < 0 || want = ndFeatures.[nd]) then netStatsReply nd 0
-        elif nowUs () - netStatsAt.[nd] > 200000L<us> then
+        elif nowUs () >= expires then
             // Ordinary stats retain the cached counters on drivers without STATS.
             netStatsReply nd (if netStatsOp.[nd] = nmFeatures then -3 else 0)
-
-let netTick egress ip6 tcp =
-    let mutable nd = 0
-    while nd < ndCount do
-        if ndLive nd = 1 && procSerialAlive ndDriverSerial.[nd] = 0 then ndStackOnUnregister nd false
-        if ndSlotGen.[nd] <> netSlotSeen.[nd] then netSlotReset egress ip6 tcp nd
-        if ndGone.[nd] = 0 then netDevTick egress ip6 tcp nd
-        nd <- nd + 1
-    netPingTick ()
-    netDnsTick ()
-    tcTick tcp
+    if netStatsSess.[nd] <> 0 then deadlineAtUs expires else deadlineNever
 
 // ---------------------------------------------------------------- the proc
-let private netTagReg = 1
-let private netTagEvt = 2
-let private netTagRx = 3
-let private netTagReq = 4
+// 0/1 and negative results are reserved for wake-only events and timeout.
+// The array is owned by this actor; only topology changes refresh watches.
+let private netLane i source = Wrap(source, fun _ -> i + 2)
+let private factoryLane = 0
+let private eventBase = 1
+let private frameBase = eventBase + ndMax
+let private requestBase = frameBase + ndMax
 
 // Idle browser slots have no channels. Each introduction transfers the
 // lifetime of a fresh pair to netsvc. Only the factory can introduce pairs.
 let private vacantWeb () =
     { receive = 0L<recvendpoint>; reply = 0L<sendendpoint>; subnet = -1; web = true }
 
-let private acceptWeb factory (sessions: NetSession[]) (opened: bool[]) =
+let private acceptWeb factory (sessions: NetSession[]) (opened: bool[]) (lanes: Event[]) =
     let mutable i = sessions.Length - netWebSlots
-    while i < sessions.Length do
+    let mutable go = true
+    let mutable left = netWebSlots
+    while go && left > 0 && i < sessions.Length do
         if int64 sessions.[i].receive = 0L then
             let struct (tag, _, tx, rx) = endpointTryRecv4 factory
-            if tag < 0 then i <- sessions.Length
+            left <- left - 1
+            if tag < 0 then
+                go <- false
+                if tag = ENDPOINT_CLOSED then lanes.[factoryLane] <- Never
             else
                 let struct (reply, receive) = endpointAccept factory tx rx
                 if int64 receive <> 0L then
                     sessions.[i] <- { receive = receive; reply = reply; subnet = -1; web = true }
-                    // The introduction itself opens the session. Until this
-                    // acknowledgement the client must not send buffer grants:
-                    // a pending introduction can still be revoked as a pair.
+                    let k = requestBase + i
+                    lanes.[k] <- netLane k (EndpointReadable receive)
+                    // Acknowledge before the client can post buffer grants.
                     opened.[i] <- true
                     netReplyMsg i nmOpen i 0 0 0 0
+                else i <- i - 1
         i <- i + 1
+    // Suspend introductions while all slots are occupied. Re-arm on EOF.
+    let full = go && i = sessions.Length
+    if full then
+        endpointArmRecv factory false
+        lanes.[factoryLane] <- Never
+    full
 
-let private netEvent (registrations: NdRegistration[]) (sessions: NetSession[]) select =
-    let mutable e = Never
-    for i = 0 to registrations.Length - 1 do
-        let port = registrations.[i].receive
-        if procSerialAlive (endpointSenderForRecv port) = 1 then
-            let k = i
-            e <- Choose(Wrap(endpointRecvEvent port, fun h -> select netTagReg k h), e)
-    for i = 0 to ndCount - 1 do
-        let k = i
-        if ndGone.[k] = 0 then
-            e <- Choose(Wrap(ndStackEvtEvent k, fun h -> select netTagEvt k h),
-                        Choose(Wrap(ndStackRxEvent k, fun h -> select netTagRx k h), e))
-    for i = 0 to sessions.Length - 1 do
-        let port = sessions.[i].receive
-        if int64 port <> 0L && procSerialAlive (endpointSenderForRecv port) = 1 then
-            let k = i
-            e <- Choose(Wrap(endpointRecvEvent port, fun h -> select netTagReq k h), e)
-    e
-
-// Drain without blocking or letting a busy port starve other clients.
-let private netDrain egress ip6 tcp (registrations: NdRegistration[]) (sessions: NetSession[]) (opened: bool[]) =
-    for i = 0 to registrations.Length - 1 do
-        let port = registrations.[i]
-        let mutable n = 0
-        let mutable go = true
-        while go && n < 8 do
-            let h = endpointTryRecv port.receive
-            if h > 0 then
-                if bufTakeFrom h (endpointSenderForRecv port.receive) = 1 then ndStackOnRegister port h
-                n <- n + 1
-            else go <- false
+let private serviceClient ip6 tcp (sessions: NetSession[]) (opened: bool[]) s =
+    let session = sessions.[s]
+    let sender = endpointSenderForRecv session.receive
+    let alive = procSerialAlive sender = 1
     let mutable n = 0
-    let mutable go = true
-    while go && n < 256 do
-        let b = ndStackPoll ()
-        if b > 0 then
-            netOnFrame egress ip6 tcp b
-            n <- n + 1
-        else go <- false
-    for s = 0 to sessions.Length - 1 do
-        let session = sessions.[s]
-        let port = session.receive
-        if int64 port <> 0L then
-            let sender = endpointSenderForRecv port
-            let alive = procSerialAlive sender = 1
-            if not alive && opened.[s] then netCloseSession tcp opened s
-            let mutable n = 0
-            let mutable more = true
-            while more && n < 32 do
-                let h = endpointTryRecv port
-                if h > 0 then
-                    if bufTakeFrom h sender = 1 then
-                        if alive then netOnReq ip6 tcp sessions opened s h else bufRelease h
-                    n <- n + 1
-                else
-                    more <- false
-                    if h = ENDPOINT_CLOSED && session.web then
-                        if opened.[s] then netCloseSession tcp opened s
-                        endpointCloseSend session.reply |> ignore
-                        sessions.[s] <- vacantWeb ()
+    let mutable h = 0
+    while h >= 0 && n < 32 do
+        h <- endpointTryRecv session.receive
+        if h > 0 && bufTakeFrom h sender = 1 then
+            if alive then netOnReq ip6 tcp sessions opened s h else bufRelease h
+        n <- n + 1
+    if h = ENDPOINT_CLOSED then
+        if opened.[s] then netCloseSession tcp opened s
+        endpointCloseSend session.reply |> ignore
+        if session.web then sessions.[s] <- vacantWeb ()
+    h = ENDPOINT_CLOSED
+
+let private serviceDevice egress ip6 tcp nd events =
+    let mutable n = 0
+    let mutable h = 0
+    let limit = if events then 16 else 64
+    while h >= 0 && n < limit && ndGone.[nd] = 0 do
+        h <- ndStackRead nd events
+        if h = ENDPOINT_CLOSED then ndStackOnUnregister nd false
+        elif h > 0 && bufTakeFrom h ndDriverSerial.[nd] = 1 then
+            if events then ndStackEvt nd h
+            else
+                let frame = ndStackRx nd h
+                if frame > 0 then netOnFrame egress ip6 tcp frame
+        n <- n + 1
 
 let private netProc (egress, registrations: NdRegistration[], fixedSessions: NetSession[], factory) =
     bufCapStrict ()
+    let status = pageAllocK ()
+    if not (kIsNull status) then
+        kZero status pageBytes
+        interfaceState <- status
     let sessions = Array.init (fixedSessions.Length + netWebSlots) (fun i ->
         if i < fixedSessions.Length then fixedSessions.[i] else vacantWeb ())
     netInstallReplies sessions
+    watchSlots <- Array.create sessions.Length -1
     let opened = Array.zeroCreate<bool> sessions.Length
     let ip6 = ip6Create ndMax (fun nd h len -> netTxFrame nd h len 0) (fun nd hash -> ndControl nd ndCtlMcAdd hash |> ignore) nowUs
+    let mutable routeDue = deadlineNever
     let tcp =
         tcCreate
             (fun r ->
-                if r.Source.V6 then ip6Resolve ip6 r
+                if r.Source.V6 then
+                    let mac = ip6Resolve ip6 r
+                    if mac < 0L then routeDue <- deadlineEarliest routeDue (ip6ResolveRetry ip6 r)
+                    mac
                 else
                     let ai = netNextHopMac r.Link (int r.Hop.Lo)
-                    if ai < 0 then -1L
+                    if ai < 0 then
+                        routeDue <- deadlineEarliest routeDue (deadlineAtUs (netArpRetry r.Link))
+                        -1L
                     else (int64 ndArpMacHi.[ai] <<< 32) ||| u32ToI64 ndArpMacLo.[ai])
             (fun r ->
-                ndLive r.Link = 1 && netSlotSeen.[r.Link] = ndSlotGen.[r.Link] &&
-                (if r.Source.V6 then ip6RouteAlive ip6 r else int r.Source.Lo = netIp r.Link))
+                if ndLive r.Link = 0 || netSlotSeen.[r.Link] <> ndSlotGen.[r.Link] then false
+                elif not r.Source.V6 then int r.Source.Lo = netIp r.Link
+                else
+                    let expires = ip6RouteUntil ip6 r
+                    if deadlinePassed expires then false
+                    else
+                        routeDue <- deadlineEarliest routeDue expires
+                        true)
             netTcpRoute4
             netTxFrame netTsoOk (fun nd -> netTsoFrames.[nd] <- netTsoFrames.[nd] + 1) netReply nowUs
     putS "[NET] stack up\n"
-    let mutable eventKind = 0
-    let mutable eventIndex = 0
-    let select kind index h =
-        eventKind <- kind
-        eventIndex <- index
-        h
+    let registrationBase = requestBase + sessions.Length
+    let lanes = Array.create (registrationBase + registrations.Length) Never
+    let factoryReady = netLane factoryLane (EndpointReadable factory)
+    lanes.[factoryLane] <- factoryReady
+    for i = 0 to fixedSessions.Length - 1 do
+        lanes.[requestBase + i] <- netLane (requestBase + i) (EndpointReadable sessions.[i].receive)
+    for i = 0 to registrations.Length - 1 do
+        lanes.[registrationBase + i] <- netLane (registrationBase + i) (EndpointReadable registrations.[i].receive)
+    let origin = Array.create ndMax -1
+    let deviceDue = Array.create ndMax deadlineNever
+    let ready = sourcesCreate lanes
+    let mutable full = false
+    let mutable due = deadlineNever
+    let mutable blocked = Never
     while true do
-        let r = syncUntil (netEvent registrations sessions select) (deadlineInMs 10L<ms>)
-        if r > 0 then
-            if eventKind = netTagReq then
-                let sender = endpointSenderForRecv sessions.[eventIndex].receive
-                if bufTakeFrom r sender = 1 then
-                    if procSerialAlive sender = 1 then netOnReq ip6 tcp sessions opened eventIndex r
-                    else bufRelease r
-            elif eventKind = netTagReg then
-                let port = registrations.[eventIndex]
-                if bufTakeFrom r (endpointSenderForRecv port.receive) = 1 then ndStackOnRegister port r
-            elif bufTakeFrom r ndDriverSerial.[eventIndex] = 1 then
-                if eventKind = netTagEvt then ndStackEvt eventIndex r |> ignore
-                elif eventKind = netTagRx then
-                    let frame = ndStackRx eventIndex r
-                    if frame > 0 then netOnFrame egress ip6 tcp frame
-        acceptWeb factory sessions opened
-        netDrain egress ip6 tcp registrations sessions opened
-        netTick egress ip6 tcp
+        let lane = sourcesWait ready blocked due - 2
+        let mutable refresh = false
+        let mutable device = -1
+        if lane >= registrationBase then
+            let index = lane - registrationBase
+            let port = registrations.[index]
+            let sender = endpointSenderForRecv port.receive
+            let mutable h = 0
+            let mutable n = 0
+            while h >= 0 && n < 8 do
+                h <- endpointTryRecv port.receive
+                if h > 0 && bufTakeFrom h sender = 1 then
+                    let nd = ndStackOnRegister port h
+                    if nd >= 0 then origin.[nd] <- index
+                elif h = ENDPOINT_CLOSED then
+                    // The registration endpoint is the lifetime notification
+                    // even for a physical driver whose data queues are raw.
+                    lanes.[lane] <- Never
+                    for nd = 0 to ndCount - 1 do
+                        if origin.[nd] = index && ndLive nd = 1 then ndStackOnUnregister nd false
+                n <- n + 1
+            refresh <- true
+        elif lane >= requestBase then
+            let s = lane - requestBase
+            if serviceClient ip6 tcp sessions opened s then
+                lanes.[lane] <- Never
+                if full && s >= fixedSessions.Length then
+                    lanes.[factoryLane] <- factoryReady
+                    full <- false
+                refresh <- true
+        elif lane >= eventBase then
+            let events = lane < frameBase
+            device <- lane - (if events then eventBase else frameBase)
+            serviceDevice egress ip6 tcp device events
+        elif lane = factoryLane then
+            full <- acceptWeb factory sessions opened lanes
+            refresh <- true
+
+        due <- deadlineNever
+        for nd = 0 to ndCount - 1 do
+            let changed = ndSlotGen.[nd] <> netSlotSeen.[nd]
+            if changed then
+                netSlotReset egress ip6 tcp nd
+                if ndGone.[nd] = 0 then
+                    lanes.[eventBase + nd] <- netLane (eventBase + nd) (ndStackInput nd true)
+                    lanes.[frameBase + nd] <- netLane (frameBase + nd) (ndStackInput nd false)
+                else
+                    lanes.[eventBase + nd] <- Never
+                    lanes.[frameBase + nd] <- Never
+                    origin.[nd] <- -1
+                refresh <- true
+            if ndGone.[nd] = 0 then
+                if changed || nd = device || deadlinePassed deviceDue.[nd] then
+                    deviceDue.[nd] <- netDevAdvance egress ip6 tcp nd
+                due <- deadlineEarliest due deviceDue.[nd]
+                if netStatsSess.[nd] <> 0 then due <- deadlineEarliest due (netStatsDeadline nd)
+        if refresh then sourcesRefresh ready
+        let now = nowUs ()
+        due <- deadlineEarliest due (netPingAdvance now)
+        due <- deadlineEarliest due (netDnsAdvance now)
+        due <- deadlineEarliest due (advanceWebOpens tcp (ndStatusDirty <> 0))
+        routeDue <- deadlineNever
+        due <- deadlineEarliest due (tcAdvance tcp)
+        due <- deadlineEarliest due routeDue
+        blocked <- publishStatus sessions tcp.Blocked
 
 type NetWiring = {
     vnet: NdPort
@@ -649,6 +812,7 @@ type NetWiring = {
     probe: NetEndpoint
     probeWitness: NetEndpoint
     palNet: NetEndpoint
+    sshd: NetEndpoint
     web: WebFactory
 }
 
@@ -673,6 +837,7 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
     let struct (_, _, probe, probeSession) = netEndpointCreate 32 64 -1
     let struct (_, _, probeWitness, probeWitnessSession) = netEndpointCreate 32 64 -1
     let struct (_, _, palNet, palNetSession) = netEndpointCreate 64 256 -1
+    let struct (_, _, sshd, sshdSession) = netEndpointCreate 64 256 -1
     let fixedPorts = [| uplink; vnetReplacementReg; rtlReg; igcReg; e1000Reg; iwlReg; mtReg; dummyReg |]
     let registrations = Array.init (fixedPorts.Length + guestCount) (fun i ->
         if i < fixedPorts.Length then fixedPorts.[i]
@@ -683,7 +848,7 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
             match forward with
             | Some (launch, grant) when index = launch -> { registration with routing = NdForwardGuest grant }
             | _ -> registration)
-    let sessions = [| testSession; wifiSession; hvSession0; hvSession1; probeSession; probeWitnessSession; palNetSession |]
+    let sessions = [| testSession; wifiSession; hvSession0; hvSession1; probeSession; probeWitnessSession; palNetSession; sshdSession |]
     let struct (web, accept) = netWebFactoryCreate ()
     let p = spawnWithEndpointWiring "netsvc" 0 (heapSize 1048576L<bytes>) 0L<bytes> (fun child ->
         let rs = Array.map (fun port -> ndMoveRegistration port child) registrations
@@ -698,4 +863,4 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
     putS "[NET] stack pid="; putd (int (procIdentityPid p)); nl ()
     { vnet = vnet; vnetReplacement = vnetReplacement; rtl = rtl; igc = igc; e1000 = e1000; iwl = iwl; mt = mt
       guests = guests; dummy = dummy; test = test; wifi = wifi; hvTest0 = hvTest0; hvTest1 = hvTest1
-      probe = probe; probeWitness = probeWitness; palNet = palNet; web = web }
+      probe = probe; probeWitness = probeWitness; palNet = palNet; sshd = sshd; web = web }

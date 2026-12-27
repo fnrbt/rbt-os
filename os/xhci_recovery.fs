@@ -190,7 +190,7 @@ let private recoveryClient (firmware, pci, trampoline, msc: UsbMscPort, control:
 
 let startXhciRecovery firmware devices trampoline bdf bar =
     let struct (input, inputRx) = inputOpen ()
-    let struct (msc, control) = xhciStart bdf bar [||] input 3 4 true
+    let struct (msc, control) = xhciStart bdf bar [||] input 3 4 true (pciIntxRoute None bdf)
     let client = spawnWithEndpointWiring "xhci-recovery" 0 (heapSize AcpiSvc.acpiHeapBytes) 65536L<bytes>
                     (fun id ->
                         // Recovery owns the transport until it hands it to the block driver.

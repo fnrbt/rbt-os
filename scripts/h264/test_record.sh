@@ -3,6 +3,7 @@
 # independent display scanout. SOURCE=stub uses the deterministic fixture.
 # The intel device defaults to VDEnc and requires video-engine model evidence.
 # On virtio/std, BACKEND=2 checks explicit rejection without fallback.
+# BACKEND=4 exercises both ivshmem doorbells and host FFmpeg encoding.
 # usage: scripts/h264/test_record.sh [virtio|std|intel] [--native EFI]
 # With --native, the supplied EFI must boot the RBT kernel.
 # Without it: EFI / OS_EFI / B_PIN_EFI, else tools/build/b path efi.
@@ -50,7 +51,7 @@ case "$SOURCE" in
   stub) KEY=opt/fsc/record-stub ;;
   *) fail "unknown capture source: $SOURCE" ;;
 esac
-[[ $BACKEND == 1 || $BACKEND == 2 ]] || fail "test BACKEND must be 1 (CPU) or 2 (VDEnc)"
+[[ $BACKEND == 1 || $BACKEND == 2 || $BACKEND == 4 ]] || fail "test BACKEND must be 1 (CPU), 2 (VDEnc) or 4 (QEMU)"
 [[ $FRAMES =~ ^[1-9][0-9]{0,2}$ && $FRAMES -ge 2 && $FRAMES -le 120 ]] || fail "FRAMES must be 2–120"
 MEM=1024
 IMAGE="$W/run/screen.ppm"
@@ -66,7 +67,7 @@ if [[ $DEV == intel ]]; then
   GPU+=(-icount shift=1,sleep=off)
   export FAKEGPU_MEDIA_TRACE="$W/media.trace"
   IMAGE="$W/scanout.png"
-elif [[ $SOURCE == live && $BACKEND == 1 ]]; then
+elif [[ $SOURCE == live && $BACKEND != 2 ]]; then
   DUMP=1
 fi
 DISK=
@@ -74,6 +75,16 @@ EXPECT=cpu-reference
 MARKER=file=screen.h264
 if [[ $BACKEND == 2 ]]; then
   if [[ $DEV == intel ]]; then EXPECT=intel-vdenc; else EXPECT=none; MARKER=file=none; fi
+elif [[ $BACKEND == 4 ]]; then
+  EXPECT=qemu-ffmpeg
+  QENC="$ROOT/harness/rec/qemuenc.py"
+  REGION="$W/qenc.mem"
+  python3 -I "$QENC" create "$REGION"
+  coproc ENCODER { exec python3 -I "$QENC" serve "$REGION" --log "$W/qemuenc.log" --until-pid "$$"; }
+  encoder_pid=$ENCODER_PID
+  IFS= read -r ready <&"${ENCODER[0]}" && [[ $ready == "qemuenc ready: $REGION.sock" ]] \
+    || fail "encoder doorbell server failed to start"
+  GPU+=(-chardev "socket,id=qenc,path=$REGION.sock" -device ivshmem-doorbell,chardev=qenc,vectors=2)
 fi
 if [[ $EXPECT != none ]]; then
   # The ESP boot is separate from this data disk.
@@ -86,6 +97,11 @@ STOP="[REC] DONE|$MARKER" BOOT=esp SMP=${SMP:-1} MEM=$MEM NVME="$DISK" STORAGE_S
   "${GPU[@]}" -fw_cfg name=opt/fsc/buf-regions,string=1 \
   -fw_cfg "name=$KEY,string=$BACKEND:$FRAMES" > "$W/run.log" 2>&1 \
   || fail "QEMU run failed (see $W/run.log and $W/run/qemu.out)"
+if [[ $BACKEND == 4 ]]; then
+  wait "$encoder_pid" || fail "encoder doorbell server failed"
+  grep -Eq "^session [0-9]+: $FRAMES frames, $FRAMES AUs$" "$W/qemuenc.log" \
+    || fail "host frame and access unit counts did not match"
+fi
 cmp "$EFI" "$W/run/esp/EFI/BOOT/BOOTX64.EFI"
 sha256sum "$W/run/esp/EFI/BOOT/BOOTX64.EFI"
 SER="$W/run/serial.txt"

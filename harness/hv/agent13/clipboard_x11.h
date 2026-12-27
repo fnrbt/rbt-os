@@ -5,10 +5,15 @@
 #include <X11/Xproto.h>
 #include <time.h>
 
+// The guest image includes the XFixes runtime, not the development headers.
+extern Bool XFixesQueryExtension(Display *, int *, int *);
+extern void XFixesSelectSelectionInput(Display *, Window, Atom, unsigned long);
+
 struct xclipboard {
     Display *display;
     Window owner;
     Atom selection, utf8, targets, result;
+    int selection_event, changed;
 };
 
 static int utf8_valid(const unsigned char *s, size_t n)
@@ -60,6 +65,9 @@ static int clipboard_x11_open(struct xclipboard *x)
         .targets = XInternAtom(d, "TARGETS", False),
         .result = XInternAtom(d, "_FSC_AGENT_CLIPBOARD", False),
     };
+    int error;
+    if (!XFixesQueryExtension(d, &x->selection_event, &error)) return 0;
+    XFixesSelectSelectionInput(d, x->owner, x->selection, 1UL); // SetSelectionOwner
     return 1;
 }
 
@@ -90,11 +98,12 @@ static void clipboard_x11_reply(const struct xclipboard *x, const XSelectionRequ
     XFlush(d);
 }
 
-static void clipboard_x11_dispatch(const struct xclipboard *x, const unsigned char *data, size_t n)
+static void clipboard_x11_dispatch(struct xclipboard *x, const unsigned char *data, size_t n)
 {
     for (int left = 16; left && XPending(x->display); --left) {
         XEvent event;
         XNextEvent(x->display, &event);
+        if (event.type == x->selection_event) x->changed = 1;
         if (event.type == SelectionRequest) clipboard_x11_reply(x, &event.xselectionrequest, data, n);
     }
 }
@@ -106,7 +115,7 @@ static int64_t clipboard_ms(void)
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-static int clipboard_x11_get(const struct xclipboard *x, const unsigned char *data, size_t n,
+static int clipboard_x11_get(struct xclipboard *x, const unsigned char *data, size_t n,
                              unsigned char *out, size_t bound, size_t *size)
 {
     Display *d = x->display;
@@ -136,6 +145,7 @@ static int clipboard_x11_get(const struct xclipboard *x, const unsigned char *da
         }
         XEvent event;
         XNextEvent(d, &event);
+        if (event.type == x->selection_event) x->changed = 1;
         if (event.type == SelectionRequest) clipboard_x11_reply(x, &event.xselectionrequest, data, n);
         if (event.type != SelectionNotify || event.xselection.requestor != w ||
             event.xselection.selection != x->selection || event.xselection.target != x->utf8) continue;

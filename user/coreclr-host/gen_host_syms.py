@@ -16,6 +16,8 @@ EXTRA_SYMS = [
     "rbt_surface_present",
     "rbt_surface_set_title",
     "rbt_surface_poll_input",
+    "rbt_surface_wait",
+    "rbt_surface_wake",
     "rbt_surface_shutdown",
     "rbt_caprpc_call",
     "rbt_caprpc_read_resp",

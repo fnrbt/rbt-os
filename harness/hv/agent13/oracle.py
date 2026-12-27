@@ -8,7 +8,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-LAUNCH, STATUS, STOP, GRANT, PUT, GET, REVOKE = range(1, 8)
+LAUNCH, STATUS, STOP, GRANT, PUT, GET, REVOKE, WATCH, WAIT_PROGRESS = range(1, 10)
 OK, INVALID, DENIED, BUSY, NOT_RUNNING = range(5)
 CLIPBOARD, EXCHANGE, README = 1, 2, 3
 IN, OUT = 1, 2
@@ -75,13 +75,11 @@ class Port:
         return struct.unpack("<BIBB", self.rpc(op, want=None))
 
     def await_progress(self, previous):
-        while True:
-            state, count, exit_code, reaped = self.status()
-            require((state, exit_code, reaped) == (1, 0, 0), f"guest {self.guest}: app not running")
-            if count > previous:
-                return count
-            require(time.monotonic() < self.deadline, f"guest {self.guest}: no app progress")
-            time.sleep(0.025)
+        reply = self.rpc(WAIT_PROGRESS, struct.pack("<I", previous), want=None)
+        state, count, exit_code, reaped = struct.unpack("<BIBB", reply)
+        require((state, exit_code, reaped) == (1, 0, 0), f"guest {self.guest}: app not running")
+        require(count > previous, f"guest {self.guest}: no app progress")
+        return count
 
 
 def exercise(ports):

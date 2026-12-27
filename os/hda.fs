@@ -70,7 +70,9 @@ let audCmdDrain = 0x200
 let audCmdStop = 0x300
 let audCmdStatus = 0x400
 let audCmdSink = 0x500          // ||| 0 analog, ||| 1 display (the sink with audio)
+let audCmdProgress = 0x700      // one status after the next playback period or stop
 let audEvJack = 0x1000
+let audEvDisplay = 0x2000
 // status record fields (8 bytes each)
 let AS_OUT = 0
 let AS_IN = 1
@@ -139,6 +141,13 @@ type private HdaState =
       mutable CorbWpos: int
       mutable RirbRpos: int
       mutable Irqs: int
+      Irq: Event
+      Route: int
+      mutable Rearm: bool
+      mutable DisplayOpen: bool
+      mutable Progress: bool
+      mutable PlayEpoch: int64<us>
+      mutable CaptureEpoch: int64<us>
       mutable VerbTimeouts: int
       mutable CodecMask: int
       mutable UnsolN: int
@@ -149,7 +158,6 @@ type private HdaState =
       mutable AnHp: int
       mutable HpSense: bool
       mutable HpUnsol: bool
-      mutable HpPoll: Deadline
       mutable AnMic: int
       mutable AnDacSpk: int
       mutable AnDacHp: int
@@ -161,7 +169,7 @@ type private HdaState =
       Connections: int[]
       AdcInputs: int[] }
 
-let private hdaState (ports: AudioServer) display bar =
+let private hdaState (ports: AudioServer) (display: DisplayAudioPort) bar irq route =
     { Client = ports
       Display = display
       Play = pcmPlayback (pcmQueue ports.Play)
@@ -194,6 +202,13 @@ let private hdaState (ports: AudioServer) display bar =
       CorbWpos = 0
       RirbRpos = 0
       Irqs = 0
+      Irq = irq
+      Route = route
+      Rearm = false
+      DisplayOpen = display.Receive <> 0L<recvendpoint>
+      Progress = false
+      PlayEpoch = 0L<us>
+      CaptureEpoch = 0L<us>
       VerbTimeouts = 0
       CodecMask = 0
       UnsolN = 0
@@ -204,7 +219,6 @@ let private hdaState (ports: AudioServer) display bar =
       AnHp = 0
       HpSense = false
       HpUnsol = false
-      HpPoll = deadlineInMs 0L<ms>
       AnMic = 0
       AnDacSpk = 0
       AnDacHp = 0
@@ -445,6 +459,23 @@ let private hdaQueueUnsol (d: HdaState) (v: int) (ex: int) =
         tsL d (528 + d.UnsolN) (u32ToI64 v ||| (int64 (ex &&& 0xF) <<< 32))
         d.UnsolN <- d.UnsolN + 1
 
+let private hdaInterrupt (d: HdaState) =
+    d.Irqs <- d.Irqs + 1
+    d.Rearm <- d.Route >= 0
+
+let private hdaRearm (d: HdaState) =
+    if d.Rearm then
+        d.Rearm <- false
+        match d.Irq with
+        | WaitIrq w -> ioapicRearmIntx d.Route w
+        | _ -> ()
+
+let private hdaAckRirb (d: HdaState) =
+    // W1C before looking at the producer index. A later DMA publication
+    // must either be visible to the drain or generate another interrupt.
+    let rsts = hdaRirbStsClear (regRd8 d.Bar hdaRirbSts)
+    if rsts <> 0 then hdaW8 d hdaRirbSts rsts
+
 // Send one verb, wait for its (solicited) response; unsolicited ones met on
 // the way are queued for the jack handler.  -1 on timeout.
 let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: int) =
@@ -455,6 +486,11 @@ let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: in
         let cmd =
             if verb < 16 then (cad <<< 28) ||| (nid <<< 20) ||| (verb <<< 16) ||| (payload &&& 0xFFFF)
             else (cad <<< 28) ||| (nid <<< 20) ||| ((verb &&& 0xFFF) <<< 8) ||| (payload &&& 0xFF)
+        // While synchronously awaiting a codec response, a stream IOC
+        // must not hold the shared interrupt asserted. Its latched status
+        // is serviced after the verb, when stream interrupts are restored.
+        let mask = hdaR32 d hdaIntctl
+        if mask <> 0xC0000000 then hdaW32 d hdaIntctl 0xC0000000
         d.CorbWpos <- hdaCorbNext d.CorbWpos
         kWr32 (dmaBufK d.Corb) (d.CorbWpos * 4<bytes>) cmd
         dmaWmb ()
@@ -463,18 +499,33 @@ let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: in
         let mutable pending = true
         let mutable gone = false
         let mutable result = -1
-        while pending && not gone && not (deadlinePassed timeout) do
-            if hdaR16 d hdaRirbWp = 0xFFFF then gone <- true
+        let mutable finished = false
+        while pending && not finished do
+            hdaAckRirb d
+            hdaRearm d
+            if hdaR16 d hdaRirbWp = 0xFFFF then
+                gone <- true
+                finished <- true
             elif hdaRirbTake d () = 1 then
                 if (d.RespEx &&& 0x10) <> 0 then hdaQueueUnsol d d.RespVal d.RespEx
                 elif d.RespEx &&& 15 = cad then
                     result <- d.RespVal
                     pending <- false
-            else spinUs 1L<us>
+                finished <- deadlinePassed timeout
+            elif deadlinePassed timeout then finished <- true
+            else
+                match d.Irq with
+                | Never ->
+                    // An unrouted link can complete a verb synchronously
+                    // in two 48 kHz link frames. Allow the full response
+                    // timeout if the codec needs longer.
+                    syncUntil Never (deadlineEarliest timeout (deadlineInUs 50L<us>)) |> ignore
+                    if hdaRirbNext (hdaR16 d hdaRirbWp) d.RirbRpos = -1 then
+                        syncUntil Never timeout |> ignore
+                | _ ->
+                    if syncUntil d.Irq timeout = 1 then hdaInterrupt d
         if pending then d.VerbTimeouts <- d.VerbTimeouts + 1
-        if not gone then
-            let rsts = hdaRirbStsClear (regRd8 d.Bar hdaRirbSts)
-            if rsts <> 0 then hdaW8 d hdaRirbSts rsts
+        if not gone && mask <> 0xC0000000 then hdaW32 d hdaIntctl mask
         result
 
 let private hdaParam (d: HdaState) (cad: int) (nid: int) (p: int) = hdaVerb d cad nid 0xF00 p
@@ -841,6 +892,7 @@ let private diOnEld (d: HdaState) (p: KPtr) (size: int<bytes>) =
         d.DiSads <- (kRd8 e 5<bytes> &&& 0xFF) >>> 4
         d.DiDp <- if (kRd8 e 5<bytes> &&& 0x0C) = 4 then 1 else 0
         if fresh = 1 then
+            endpointTrySend d.Client.Events audEvDisplay |> ignore
             putS "[HDA] display port "
             putd port
             putS " (pin 0x"
@@ -867,9 +919,10 @@ let private diOnEld (d: HdaState) (p: KPtr) (size: int<bytes>) =
         putS ": audio off\n"
 
 let private diService (d: HdaState) () =
-    if d.Display.Receive <> 0L<recvendpoint> then
+    if d.DisplayOpen then
+        let mutable remaining = 16
         let mutable m = endpointTryRecv d.Display.Receive
-        while m > 0 do
+        while m > 0 && remaining > 0 do
             if m < 4096 && (m &&& 255) = adEvNotify then
                 let port = m >>> 8
                 if hdaDisplayPortValid port then diSend d adGetEld port 0
@@ -879,8 +932,10 @@ let private diService (d: HdaState) () =
                     let p = bufAtK (bufH m) 0 (int size)
                     if p <> kptrNull then diOnEld d p size
                 bufRelease m
-            m <- endpointTryRecv d.Display.Receive
+            remaining <- remaining - 1
+            if remaining > 0 then m <- endpointTryRecv d.Display.Receive
         if m = -2 then
+            d.DisplayOpen <- false
             d.DiPort <- -1
             d.DiEldLen <- 0
             d.DiSads <- 0
@@ -1109,6 +1164,10 @@ let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
             -19
         else
             regWr8 b sdCtl 0x1E                   // RUN | IOCE | FEIE | DEIE
+            match d.Irq with
+            | Never ->
+                if s = 0 then d.PlayEpoch <- nowUs () else d.CaptureEpoch <- nowUs ()
+            | _ -> ()
             if Option.isSome epoch then pcmReportStart "[HDA] clock-start us="
             ts d (564 + s) 1
             0
@@ -1202,13 +1261,15 @@ let private stService (d: HdaState) (s: int) =
                 pcmAck d.Client.Ack (if stopped = 0 then audCmdDrain else stopped)
 
 // ---------------------------------------------------------------- jack
-let private hdaService (d: HdaState) () =
-    // RIRB: unsolicited responses outside a verb
-    while hdaRirbTake d () = 1 do
+let private hdaService (d: HdaState) (sense: bool) =
+    hdaAckRirb d
+    let mutable remaining = 255
+    while remaining > 0 && hdaRirbTake d () = 1 do
+        remaining <- remaining - 1
         if (d.RespEx &&& 0x10) <> 0 then hdaQueueUnsol d d.RespVal d.RespEx
-    let rsts = hdaRirbStsClear (regRd8 d.Bar hdaRirbSts)
-    if rsts <> 0 then hdaW8 d hdaRirbSts rsts
-    let mutable checkJack = d.HpSense && not d.HpUnsol && deadlinePassed d.HpPoll
+    // Pins lacking unsolicited notification can be sampled on an explicit
+    // status or start request, never by a background jack timer.
+    let mutable checkJack = d.HpSense && not d.HpUnsol && sense
     for i = 0 to d.UnsolN - 1 do
         let u = tgL d (528 + i)
         let cad = int ((u >>> 32) &&& 0xFL)
@@ -1216,7 +1277,6 @@ let private hdaService (d: HdaState) () =
         if cad = d.AnCad && tag = anHpTag then checkJack <- true
     d.UnsolN <- 0
     if checkJack then
-        d.HpPoll <- deadlineInMs 500L<ms>
         let old = d.HpPlugged
         hdaApplyJack d ()
         if d.HpPlugged <> old then
@@ -1268,7 +1328,14 @@ let private hdaStatus (d: HdaState) (s: int) =
         put AS_DISP_SADS d.DiSads
         put AS_SINK d.Sink
         bufSetLen h (AS_FIELDS * 8)
-        if pcmSendBuf d.Client.Status h <> 1 then bufRelease h
+        if pcmSendBuf d.Client.Status h <> 1 then
+            bufRelease h
+            endpointTrySend d.Client.Status 0 |> ignore
+    else endpointTrySend d.Client.Status 0 |> ignore
+
+let private hdaProgress (d: HdaState) =
+    d.Progress <- false
+    hdaStatus d 0
 
 let private hdaCommand (d: HdaState) (c: int) =
     let s = c &&& 0xFF
@@ -1309,6 +1376,9 @@ let private hdaCommand (d: HdaState) (c: int) =
                 if started = 0 then c else started
         ack status
     elif op = audCmdStatus then hdaStatus d s
+    elif c = audCmdProgress then
+        if tg d 564 = 1 then d.Progress <- true
+        else hdaStatus d 0
     elif op = audCmdSink then
         if tg d 564 = 0 then d.Sink <- (if s = 1 && d.DiPort >= 0 then 1 else 0)
         ack (audCmdSink ||| d.Sink)
@@ -1322,6 +1392,7 @@ let private hdaCommand (d: HdaState) (c: int) =
                 if s = 0 && tg d 566 = 1 then ack -125
                 stTrack d s
             let stopped = stStop d s
+            if s = 0 && d.Progress then hdaProgress d
             ack (if stopped = 0 then c else stopped)
         else
             stFlushFill d s
@@ -1329,16 +1400,24 @@ let private hdaCommand (d: HdaState) (c: int) =
     else ack -22
 
 // ---------------------------------------------------------------- bring-up
-let private hdaWireInterrupt (b: Bdf) =
-    if pciCapFind b 0x05 = 0<regoff> then Never
+let private hdaWireInterrupt (b: Bdf) acpi =
+    let w = irqWaitAlloc ()
+    if msiProgram b (irqWaitVector w) bspLapicId then
+        pciIntxDisable b
+        struct (WaitIrq w, -1)
+    elif msixOn b then
+        msixSetVector b 0 (irqWaitVector w) bspLapicId
+        pciIntxDisable b
+        struct (WaitIrq w, -1)
     else
-        let w = irqWaitAlloc ()
-        if msiProgram b (irqWaitVector w) bspLapicId then
-            pciIntxDisable b
-            WaitIrq w
+        let route = pciIntxRoute acpi b
+        if route >= 0 && ioapicBindIntx route w then
+            pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
+            struct (WaitIrq w, route)
         else
+            pciIntxDisable b
             irqWaitFree w true |> ignore
-            Never
+            struct (Never, -1)
 
 let private hdaInit (d: HdaState) () =
     let gcap = hdaR16 d hdaGcap
@@ -1391,9 +1470,11 @@ let private hdaInit (d: HdaState) () =
     else
     d.Mem <- mem
     kZero d.Mem 8192<bytes>
+    hdaW32 d hdaIntctl 0xC0000000
     hdaSetupCodecs d ()
     if not (stSetup d 0) || not (stSetup d 1) then
         putS "[HDA] FAIL: stream DMA buffer allocation failed\n"
+        hdaW32 d hdaIntctl 0
         hdaStopEngines d ()
         dmaFree d.Bdl0
         dmaFree d.Ring0
@@ -1410,55 +1491,82 @@ let private hdaInit (d: HdaState) () =
         0
     else 1
 
-// The controller-owner proc: counted MSI delivery, a client command, or a
-// 5 ms tick (covers a lost interrupt; position is read from posbuf anyway)
-let private hdaTick = 5L<ms>
+// Only an unroutable controller needs a software media clock. The next
+// buffer becomes due when DMA crosses a period boundary at 48 kHz.
+let private hdaMediaDue (d: HdaState) =
+    match d.Irq with
+    | Never ->
+        let mutable due = deadlineNever
+        let now = nowUs ()
+        let period = int64 pcmPeriodFrames * 1000000L
+        let rate = int64 pcmNativeRate
+        for s = 0 to 1 do
+            if tg d (564 + s) = 1 then
+                let epoch = if s = 0 then d.PlayEpoch else d.CaptureEpoch
+                let next = int64 (now - epoch) * rate / period + 1L
+                let us = (next * period + rate - 1L) / rate
+                due <- deadlineEarliest due (deadlineAtUs (epoch + us * 1L<us>))
+        due
+    | _ -> deadlineNever
 
 // The driver proc probes and initialises the controller itself and owns all
 // hda*/an*/st* state; without a controller it exits (clients' status
 // requests then time out).
-let private hdaProc (ports, display, bar, irq) =
+let private hdaProc (ports, display, bar, bdf, acpi) =
     bufCapStrict ()
     putS "[HDA] driver pid="
     putd (int (selfPid ()))
     nl ()
-    let d = hdaState ports display bar
+    let struct (irq, route) = hdaWireInterrupt bdf acpi
+    let d = hdaState ports display bar irq route
     if hdaInit d () = 0 then putS "[HDA] FAIL: invalid controller\n"
     else
         match irq with
+        | WaitIrq _ when route >= 0 -> putS "[HDA] driver running, irq intx\n"
         | WaitIrq _ -> putS "[HDA] driver running, irq msi\n"
-        | _ -> putS "[HDA] driver running, irq poll\n"
-        let evt = Choose(irq, endpointRecvEvent d.Client.Control)
-        if not (isOnes32 (hdaR32 d hdaIntctl)) then
-            hdaW32 d hdaIntctl 0xC0000000
+        | _ -> putS "[HDA] driver running, no IRQ route, DMA period deadlines\n"
         diProbe d ()
+        let control = EndpointReadable ports.Control
+        let interrupt = Wrap(irq, fun _ -> 0)
+        let displayWake = Choose(interrupt, EndpointReadable d.Display.Receive)
+        let displayControl = Choose(displayWake, control)
+        let plainControl = Choose(interrupt, control)
         let mutable connected = true
         while connected do
-            let ackRoom = endpointSendRoom ports.Ack
-            let statusRoom = endpointSendRoom ports.Status
-            let canReply = ackRoom >= 2 && statusRoom > 0
-            let r =
-                if ackRoom < 0 || statusRoom < 0 then -2
-                else syncUntil (if canReply then evt else irq) (deadlineInMs hdaTick)
-            if r = -2 then
+            let slots = if d.Progress then 2 else 1
+            let r = pcmTryCommand ports 2 slots
+            if r = ENDPOINT_CLOSED then
                 connected <- false
-                let mutable s = 0
-                while s < 2 do
+                for s = 0 to 1 do
                     if tg d (564 + s) <> 0 then stStop d s |> ignore
                     else stFlushFill d s
-                    s <- s + 1
                 if not (isOnes32 (hdaR32 d hdaIntctl)) then hdaW32 d hdaIntctl 0
                 hdaStopEngines d ()
             else
-                if r = 1 then d.Irqs <- d.Irqs + 1
+                let period = tgL d 574
+                let sense = r >= pcmTimedStart || r = audCmdStart || r = audCmdStatus
+                hdaService d sense
+                if d.Progress && (tg d 564 <> 1 || tgL d 574 <> period) then hdaProgress d
                 if (r >= audCmdStart && r < 0x1000) || r >= pcmTimedStart then hdaCommand d r
+                hdaRearm d
                 let sts = hdaR32 d hdaIntsts
-                if not (isOnes32 sts) && sts <> 0 then
-                    let rsts = hdaRirbStsClear (regRd8 d.Bar hdaRirbSts)
-                    if rsts <> 0 then hdaW8 d hdaRirbSts rsts
-                hdaService d ()
+                if d.UnsolN > 0 || hdaRirbNext (hdaR16 d hdaRirbWp) d.RirbRpos >= 0
+                   || (not (isOnes32 sts) && sts &&& 0x80000000 <> 0) then
+                    procCheckpoint () |> ignore
+                else
+                    let hardware = if d.DisplayOpen then displayWake else interrupt
+                    let normal = if d.DisplayOpen then displayControl else plainControl
+                    let demand = pcmControlWait ports normal hardware 2 (if d.Progress then 2 else 1)
+                    let events = pcmWait d.Play.Queue d.Mix.Queue d.Capture demand
+                    if syncUntil events (hdaMediaDue d) = 0 then hdaInterrupt d
+    match irq with
+    | WaitIrq w when route >= 0 ->
+        pciIntxDisable bdf
+        ioapicUnbindIntx route w
+        irqWaitFree w true |> ignore
+    | _ -> ()
 
-let hdaBoot ports display bdf device =
+let hdaBoot ports display bdf device acpi =
     let bar = pciBarOf bdf 0
     if not (barIsMem bar) then 0L<procidentity>
     else
@@ -1481,5 +1589,7 @@ let hdaBoot ports display bdf device =
                 putS " bar0="
                 putxL (int64 (barPhys bar))
                 nl ()
-                Some (server, peer, mapped, hdaWireInterrupt bdf)
+                match acpiBindClient acpi who with
+                | Some client -> Some (server, peer, mapped, bdf, client)
+                | None -> None
         spawnWithEndpointWiring "hda" 0 (heapSize 0L<bytes>) 0L<bytes> wire hdaProc

@@ -13,9 +13,8 @@ let FW_ETIMEDOUT = -110
 let FW_ENOTCONN = -107
 
 let FW_NAME_MAX = 128<bytes>
-// AC 8260/8265 signed split firmware carries INIT, runtime and WoWLAN
-// sections in a single file (~2.4 MB).
-let FW_MAX_BYTES = 3145728<bytes>
+// AC 8260/8265 signed split firmware and bare-metal TrueType font pack.
+let FW_MAX_BYTES = 8388608<bytes>
 let FW_MAX_DEPTH = 8
 let FW_COMP_MAX = 100
 let FWQ_NAME = 8<bytes> // absolute deadline, then name bytes (length from bufLen)
@@ -27,6 +26,7 @@ type FwPort = private { Request: SendEndpoint; Reply: RecvEndpoint }
 type FwServicePort = private { Requests: RecvEndpoint; Replies: SendEndpoint }
 
 let fwNoPort : FwPort = { Request = 0L<sendendpoint>; Reply = 0L<recvendpoint> }
+let fwPortValid (port: FwPort) = port.Request <> 0L<sendendpoint>
 
 // Exactly one in-flight request and one response per connection. No message
 // contains a return address; the two directions are wired as a unit.

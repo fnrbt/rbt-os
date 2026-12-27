@@ -167,7 +167,7 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, img: Image, digestPrefi
                         let mutable py = 0
                         let mutable running = true
                         while running do
-                            let ev = RawSurface.poll surface
+                            let ev = RawSurface.pollUntil surface deadlineNever
                             match ev.Scalar with
                             | -1 | 0x06000000 -> running <- false
                             | s when (s >>> 24) = 0x02 ->

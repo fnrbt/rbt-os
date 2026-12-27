@@ -46,6 +46,8 @@ let netDhcpSend (nd: int) (msgType: int) =
 
 // Start (or restart) DHCP on nd
 let netDhcpStart (nd: int) =
+    // A retained address is not a confirmed lease on the new link.
+    if netDhcp.[nd] = 3 then ndStatusChanged nd
     netDhcp.[nd] <- 1
     netOfferDns.[nd] <- 0
     netXid.[nd] <- (0x4E320001 + nd * 256 + (netDhcpTries.[nd] &&& 0xFF)) &&& netMask32
@@ -109,8 +111,8 @@ let netOnDhcp (nd: int) (f: KPtr) =
         if t = 5 && netDhcp.[nd] = 2 then netDhcpBound nd
         if t = 6 && netDhcp.[nd] = 2 then netDhcpStart nd     // NAK: start over
 
-// Tick: (re)send DISCOVER / REQUEST once a second while unbound
-let netDhcpTick (nd: int) =
+// (Re)send DISCOVER / REQUEST once a second only while unbound.
+let netDhcpAdvance (nd: int) =
     let st = netDhcp.[nd]
     if (st = 1 || st = 2) && ndLinkUp.[nd] = 1 && nowUs () >= netDhcpAt.[nd] then
         netDhcpTries.[nd] <- netDhcpTries.[nd] + 1
@@ -118,6 +120,8 @@ let netDhcpTick (nd: int) =
         else
             netDhcpSend nd (if st = 1 then 1 else 3)
             netDhcpAt.[nd] <- nowUs () + 1000000L<us>
+    if (netDhcp.[nd] = 1 || netDhcp.[nd] = 2) && ndLinkUp.[nd] = 1 then deadlineAtUs netDhcpAt.[nd]
+    else deadlineNever
 
 // The registration grant fixes the subnet across detach and reset.
 let netVmLink (nd: int) =
@@ -291,12 +295,12 @@ let private dnsSend (q: DnsQuery) ai =
         writeBE16 (kAdd f 40<bytes>) (netPseudo q.Local q.Server 17 (8 + size))
         netTx q.Link h (42 + size) (ndfTxIpCsum ||| ndfTxL4Csum)
 
-let netDnsTick () =
+let netDnsAdvance now =
+    let mutable due = deadlineNever
     for i = 0 to queries.Length - 1 do
         match queries.[i] with
         | None -> ()
         | Some q ->
-            let now = nowUs ()
             if now >= q.Until then dnsFinish i q 0 -1
             elif q.Link >= 0 && not (dnsAlive q) then dnsFinish i q 0 -3
             elif now >= q.Next then
@@ -319,6 +323,12 @@ let netDnsTick () =
                         if ai >= 0 then
                             dnsSend q ai
                             q.Next <- now + 1000000L<us>
+                        else due <- deadlineEarliest due (deadlineAtUs (netArpRetry q.Link))
+            // No link yet: DHCP binding wakes us, not an expired send date.
+            if Option.isSome queries.[i] then
+                due <- deadlineEarliest due (deadlineAtUs q.Until)
+                if q.Next > now then due <- deadlineEarliest due (deadlineAtUs q.Next)
+    due
 
 // Decode labels into a length-prefixed name. Keep the wire cursor separate
 // from the expansion cursor and bound both compression jumps and output.

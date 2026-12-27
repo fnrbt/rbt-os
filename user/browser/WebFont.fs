@@ -1,5 +1,5 @@
 // The VM shapes the original sfnt and sends glyph indices, not codepoints.
-// RBT's Text.FontData is bitmap-only. Decode just the indexed TrueType
+// Both VM and host text use the same scalable face. Decode indexed TrueType
 // outlines here: no hint interpreter, file access or native font library.
 module WebFont
 
@@ -28,11 +28,11 @@ let mutable private nextId = -1
 
 type Registry = private {
     Faces: ResizeArray<Face>
+    Fonts: Text.FontData option[]
     mutable Bytes: int
-    Strikes: (int * int * Text.FontData) option[]
 }
 
-let create () = { Faces = ResizeArray<Face>(); Bytes = 0; Strikes = Array.create 64 None }
+let create () = { Faces = ResizeArray<Face>(); Fonts = Array.create 32 None; Bytes = 0 }
 
 let private u16 (data: byte[]) pos = (int data.[pos] <<< 8) ||| int data.[pos+1]
 let private word data pos = (u16 data pos <<< 16) ||| u16 data (pos+2)
@@ -95,7 +95,7 @@ let private readFace (data: byte[]) =
 // Handles 1 and 2 are the built-in bitmap faces; never alias a live VM ID.
 let register registry (data: byte[]) =
     if data.Length < 12 || data.Length > 2097152 || registry.Bytes + data.Length > 8388608
-       || registry.Faces.Count >= 32 then -1
+       || registry.Faces.Count >= registry.Fonts.Length then -1
     else
         match readFace data with
         | None -> -1
@@ -228,12 +228,13 @@ let private decode (face: Face) glyphId =
     read glyphId 0
     if valid && points.Count > 0 then Some points else None
 
-let private rasterize (points: ResizeArray<Point>) scale advance : Pcf.GlyphBitmap option =
+let private rasterize (points: ResizeArray<Point>) scale advance ppem subX subY samples : Pcf.GlyphBitmap option =
+    let dx, dy = float subX * 0.25, float subY * 0.25
     let mutable left, right, top, bottom = 4096.0, -4096.0, 4096.0, -4096.0
     for i = 0 to points.Count-1 do
         let p = points.[i]
-        let x = p.X * scale
-        let y = -p.Y * scale
+        let x = p.X * scale + dx
+        let y = -p.Y * scale + dy
         left <- min x left
         right <- max x right
         top <- min y top
@@ -241,13 +242,14 @@ let private rasterize (points: ResizeArray<Point>) scale advance : Pcf.GlyphBitm
     if left < -4096.0 || right > 4096.0 || top < -4096.0 || bottom > 4096.0 ||
        right-left > 512.0 || bottom-top > 512.0 || right <= left || bottom <= top then None
     else
-        let bx = int (floor left)
-        let by = int (floor top)
-        let w = int (ceil right) - bx
-        let h = int (ceil bottom) - by
+        // Allow small-size outline expansion on either side of the bounds.
+        let bx = int (floor left) - 1
+        let by = int (floor top) - 1
+        let w = int (ceil right) - bx + 1
+        let h = int (ceil bottom) - by + 1
         let point i =
             let p = points.[i]
-            vec2 (p.X * scale - float bx) (-p.Y * scale - float by)
+            vec2 (p.X * scale + dx) (-p.Y * scale + dy)
         let midpoint (a: Vec2) (b: Vec2) : Vec2 =
             { X = (a.X+b.X)*0.5; Y = (a.Y+b.Y)*0.5 }
         let mutable path = []
@@ -283,27 +285,15 @@ let private rasterize (points: ResizeArray<Point>) scale advance : Pcf.GlyphBitm
         for contour in contours do edges <- edges + List.length contour
         if edges = 0 || edges > 8192 || edges*h > 524288 || w*h > 65536 then None
         else
-            let alpha = Raster.buildClipMaskAA w h contours 4 NonZero
+            let local =
+                Raster.darkenGlyph ppem contours
+                |> List.map (List.map (fun (x, y) -> x - float bx, y - float by))
+            let alpha =
+                if samples > 0 then Raster.buildClipMaskAA w h local samples NonZero
+                else Raster.buildClipMask w h local NonZero
             Some { Alpha = alpha; W = w; H = h; BearingX = bx; BearingY = by
                    Advance = advance; ByteSize = alpha.Length }
 
-// This is a pre-shaped strike: the VM owns cmap and positioning. No local
-// codepoint lookup or per-size array of thousands of glyph metrics is needed.
-let private strike (font: Face) ppem : Text.FontData =
-    let scale = float ppem / float font.Em
-    let pixels value = int (round (float value * scale))
-    let signed pos = (u16 font.Bytes pos ^^^ 32768) - 32768
-    let advance id = pixels (u16 font.Bytes (font.Hmtx + 4 * min id (font.Metrics-1)))
-    let readGlyph id =
-        match decode font id with
-        | None -> None
-        | Some points -> rasterize points scale (advance id)
-    let pcf: Pcf.Font =
-        { Metrics = [||]; ReadGlyph = readGlyph; Lookup = fun _ -> None
-          DefaultGlyph = Some 0; PixelSize = ppem
-          Ascender = pixels (signed (font.Hhea+4)); Descender = pixels (-signed (font.Hhea+6))
-          DefaultAdvance = advance 0; Properties = Map.empty; Name = None }
-    { Face = Text.BitmapFace pcf; Id = font.RasterId }
 
 let private findCmapFormat4 (data: byte[]) cmap cmapLen =
     if cmap <= 0 || cmapLen < 4 || cmap + cmapLen > data.Length then -1
@@ -366,25 +356,17 @@ let glyphCount (registry: Registry) handle =
     if handle < 3 || handle-3 >= registry.Faces.Count then 0
     else registry.Faces.[handle-3].Count
 
-let face (registry: Registry) handle ppem =
-    if glyphCount registry handle = 0 || ppem < 1 || ppem > 512 then None
-    else
-        let slot = (handle*31 + ppem) &&& (registry.Strikes.Length-1)
-        match registry.Strikes.[slot] with
-        | Some (id, size, font) when id = handle && size = ppem -> Some font
-        | _ ->
-            let font = strike registry.Faces.[handle-3] ppem
-            registry.Strikes.[slot] <- Some (handle, ppem, font)
-            Some font
-
-/// Multi-size 4x-AA TrueType face with BMP cmap format 4 lookup and exact
-/// proportional advances for host UI rendering (Wisp BrowserChrome, wm2 titles).
-let scalableFace (registry: Registry) handle : Text.FontData option =
+// VM glyph indices require no local cmap. Host layout requires a supported
+// lookup table; never substitute a different face for a shaped glyph index.
+let private resolve (registry: Registry) handle requireLookup : Text.FontData option =
     if glyphCount registry handle = 0 then None
     else
-        let f = registry.Faces.[handle - 3]
-        let sub = findCmapFormat4 f.Bytes f.Cmap f.CmapLen
-        if sub < 0 then None
+        let index = handle - 3
+        let f = registry.Faces.[index]
+        let cached = registry.Fonts.[index]
+        let sub = if requireLookup || cached.IsNone then findCmapFormat4 f.Bytes f.Cmap f.CmapLen else -1
+        if requireLookup && sub < 0 then None
+        elif cached.IsSome then cached
         else
             let em = float f.Em
             let signed pos = (u16 f.Bytes pos ^^^ 32768) - 32768
@@ -395,23 +377,23 @@ let scalableFace (registry: Registry) handle : Text.FontData option =
             let sf: Text.ScalableFont =
                 { Lookup = fun cp -> cmapLookup4 f.Bytes sub cp
                   DefaultGlyph = Some 0
-                  Rasterize = fun id ppem ->
-                      if ppem < 1 || ppem > 256 then None
+                  Rasterize = fun id ppem subX subY samples ->
+                      if ppem <= 0.0 || ppem > 512.0 then None
                       else
-                          let scale = float ppem / em
-                          let advPx = int (round (rawAdvance id * scale))
                           match decode f id with
                           | None -> None
-                          | Some points -> rasterize points scale advPx
+                          | Some points ->
+                              let scale = ppem / em
+                              rasterize points scale (int (round (rawAdvance id * scale))) ppem subX subY samples
                   Advance = fun id fontSize -> rawAdvance id * fontSize / em
                   Ascender = fun fontSize -> asc * fontSize / em
                   Descender = fun fontSize -> desc * fontSize / em
                   LineHeight = fun fontSize -> (asc + desc + max 0.0 lineGap) * fontSize / em
                   UnitsPerEm = em }
-            Some { Face = Text.ScalableFace sf; Id = f.RasterId - 200000 }
+            let font: Text.FontData = { Face = Text.ScalableFace sf; Id = f.RasterId }
+            let result = Some font
+            registry.Fonts.[index] <- result
+            result
 
-/// TrueType 4x-AA strike with BMP cmap format 4 lookup + scaled metrics for
-/// direct host UI rendering (e.g. BrowserChrome) without a separate shaper.
-let faceWithLookup (registry: Registry) handle ppem : Text.FontData option =
-    if ppem < 1 || ppem > 512 then None
-    else scalableFace registry handle
+let face registry handle = resolve registry handle false
+let scalableFace registry handle = resolve registry handle true

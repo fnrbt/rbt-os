@@ -193,7 +193,8 @@ def exercise(work, boot, linux, mode):
         else:
             ident = {'bare': 0, 'imps': 3, 'exps': 4, 'raw': 4}[mode]
             mouse = f'[PS2] mouse ready packet-bytes={4 if ident else 3} id={ident}\n'.encode()
-            until(lambda log: mouse in log and b'type help + Enter' in log, mouse, 20)
+            keyboard_ready = f'[PS2] keyboard ready xlat={int(mode != "raw")} irq=1 '.encode()
+            until(lambda log: keyboard_ready in log and mouse in log and b'type help + Enter' in log, mouse, 20)
             for key in (*'keys', 'ret'):
                 for down in (True, False):
                     qmp('input-send-event', events=[key_event(key, down)])

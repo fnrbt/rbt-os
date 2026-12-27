@@ -131,15 +131,16 @@ let acpiRecvPacket (rx: RecvEndpoint) (deadline: Deadline) =
 
 // Successful enqueue transfers the sole reference. After enqueue a timeout
 // must never dereference it; late replies are dropped by the next wait or
-// by the polling power client when the console is idle.
+// by the console's reply readiness event.
 let acpiRequest (c: AcpiClient option) (h: int) (deadline: Deadline) =
     let mutable sent = -2
     match c with
     | Some port ->
         sent <- acpiSendPacket port.Request h
         while sent = 0 && not (deadlinePassed deadline) do
-            yieldProc ()
-            sent <- acpiSendPacket port.Request h
+            if syncUntil (EndpointWritable (port.Request, 1)) deadline = 1 then
+                sent <- acpiSendPacket port.Request h
+            else sent <- -2
     | None -> ()
     if sent <> 1 then
         acpiWrite32 (acpiPacket h) 4 -1
@@ -187,6 +188,26 @@ let pciIrqRoute (c: AcpiClient option) (bus: int) (dev: int) (pin: int) =
             bufRelease r
             route
 
+// Firmware may have populated Interrupt Line even when there is no
+// namespace service (notably early boot). INTx is active-low, level.
+let pciIntxRoute (acpi: AcpiClient option) (b: Bdf) =
+    let config = pciRd32 b 0x3C<regoff>
+    let pin = (config >>> 8) &&& 255
+    if pin < 1 || pin > 4 then -1
+    else
+        let route = pciIrqRoute acpi (bdfBus b) (bdfDev b) pin
+        let line = config &&& 255
+        if route >= 0 then route
+        // QEMU Q35 root add-in slots use PIRQ E-H (ich9_cc_init).
+        // Interrupt Line can instead name the legacy PIC input. Check the
+        // emulated host subsystem too: physical ICH9 boards differ.
+        elif bdfBus b = 0 && bdfDev b < 25 &&
+             pciRd32 (bdfOf 0 0 0) 0<regoff> = 0x29C08086 &&
+             pciRd32 (bdfOf 0 0 0) 0x2C<regoff> = 0x11001AF4 then
+            (20 + ((bdfDev b + pin - 1) &&& 3)) ||| 0x3000000
+        elif line > 0 && line < 255 then line ||| 0x3000000
+        else -1
+
 // EC region traffic uses its separately bound reverse RPC pair, so _REG
 // can access EC registers while the EC is waiting for its normal reply.
 let acpiEcRw (tx: SendEndpoint) (rx: RecvEndpoint) (addr: int<regoff>) bits write (v: int64) (st: int[]) =
@@ -202,8 +223,8 @@ let acpiEcRw (tx: SendEndpoint) (rx: RecvEndpoint) (addr: int<regoff>) bits writ
         kWr64 m.AcpiPayload 32<bytes> v
         let mutable sent = acpiSendPacket tx h
         while sent = 0 do
-            yieldProc ()
-            sent <- acpiSendPacket tx h
+            if syncUntil (EndpointWritable (tx, 1)) deadlineNever = 1 then sent <- acpiSendPacket tx h
+            else sent <- -2
         if sent <> 1 then
             bufRelease h
             0L

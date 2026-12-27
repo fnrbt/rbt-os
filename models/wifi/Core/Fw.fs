@@ -51,8 +51,9 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     let pnvm = opts.Pnvm |> Option.map (Ucode.pnvmPayloads opts)
     do
         if opts.FhBoot then
-            if ucode.Major <> 36u || ucode.InitSections.IsEmpty || ucode.Sections.IsEmpty || ucode.Iml.Length <> 0 then
-                failwith $"firmware {ucode.Path} lacks API 36 split INIT/RT images"
+            let wantMajor = if opts.Iwl7000 then 29u else 36u
+            if ucode.Major <> wantMajor || ucode.InitSections.IsEmpty || ucode.Sections.IsEmpty || ucode.Iml.Length <> 0 then
+                failwith $"firmware {ucode.Path} lacks API {wantMajor} split INIT/RT images"
         elif ucode.HwType.Length < 4 || Le.u16 ucode.HwType 0 <> opts.MacType ||
              Le.u16 ucode.HwType 2 <> (if opts.Cc then 0x10A else 0x10D) then
             failwith $"firmware {ucode.Path} has wrong MAC/RF for {opts.Model}"

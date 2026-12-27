@@ -12,6 +12,7 @@ let uacDrainCmd = 0x200
 let uacStopCmd = 0x300
 let uacStatusCmd = 0x400
 let uacJackEvent = 0x1000
+let uacReadyEvent = 0x2000
 let uacOutField = 0
 let uacInField = 1
 let uacHeadphoneField = 4
@@ -769,28 +770,32 @@ let private attach (d: UacState) (notice: UsbClassNotice) =
                         putd (if d.StreamReady.[1] then 1 else 0)
                         nl ()
                         armJack d ()
+                        endpointTrySend d.Wiring.Audio.Events uacReadyEvent |> ignore
                 else d.Online <- false
         dropBuf cfg
+
+// A stopping stream or a draining playback stream owes an asynchronous
+// acknowledgement. Reserve those slots even if other commands arrive first.
+let private ackSlots (d: UacState) =
+    let play = if d.StreamState.[0] >= 2 then 1 else 0
+    let capture = if d.StreamState.[1] = 3 then 1 else 0
+    1 + play + capture
 
 let private driver (wiring: UacWiring) =
     bufCapStrict ()
     let d = uacState wiring
     let notice = endpointRecvEvent wiring.Notices
+    let control = EndpointReadable wiring.Audio.Control
     let mutable usb = notice
+    let mutable wake = EndpointReadable wiring.Notices
+    let mutable normal = Choose(wake, control)
     let mutable classConnected = true
     let mutable replies = 0<ringh>
     let mutable queuedAttach: UsbClassNotice option = None
     let mutable connected = true
     while true do
         // Keep client words separate from transport message references.
-        let c =
-            if not connected then -1
-            else
-                let ackRoom = endpointSendRoom wiring.Audio.Ack
-                let statusRoom = endpointSendRoom wiring.Audio.Status
-                if ackRoom < 0 || statusRoom < 0 then -2
-                elif ackRoom >= 2 && statusRoom > 0 then endpointTryRecv wiring.Audio.Control
-                else -1
+        let c = if connected then pcmTryCommand wiring.Audio (ackSlots d) 1 else NOT_READY
         if c = -2 then
             connected <- false
             let mutable s = 0
@@ -805,7 +810,14 @@ let private driver (wiring: UacWiring) =
             usb <-
                 if replies = 0<ringh> then baseEvent
                 else Choose(Recv (int replies), Choose(Recv (int d.SyncReplies), baseEvent))
-        let r = syncUntil usb (deadlineInMs 1L<ms>)
+            let baseWake = if classConnected then EndpointReadable wiring.Notices else Never
+            wake <-
+                if replies = 0<ringh> then baseWake
+                else Choose(RingReadable (int replies), Choose(RingReadable (int d.SyncReplies), baseWake))
+            normal <- Choose(wake, control)
+        // Service at most one command and one completion per turn. Readiness
+        // events never consume or alias a USB message with a client word.
+        let r = trySync usb
         if r >= 0 then
             match usbClassNotice wiring.Notices r with
             | Some n when n.Kind = 1 ->
@@ -833,6 +845,10 @@ let private driver (wiring: UacWiring) =
                     queuedAttach <- None
                 | None -> ()
                 if d.Slot <> 0 then detach d ()
+            elif d.Host <> 0L<procidentity> then
+                // Reply rings are owned here. Their producer can be gone
+                // before the scheduler has left its stack and retired it.
+                waitRetired d.Host deadlineNever |> ignore
             if d.Host <> 0L<procidentity> && rtProcRetired d.Host then
                 // No xHCI worker can copy into these buffers after retirement.
                 // Its scoped request capsules were retired with it.
@@ -863,6 +879,12 @@ let private driver (wiring: UacWiring) =
         pcmServiceQueue d.Play.Queue
         pcmServiceQueue d.Mix.Queue
         pcmServiceQueue d.Capture
+        if c = NOT_READY && r = NOT_READY && replies = d.Replies then
+            let events =
+                if connected then pcmControlWait wiring.Audio normal wake (ackSlots d) 1
+                else wake
+            syncUntil (pcmWait d.Play.Queue d.Mix.Queue d.Capture events) deadlineNever |> ignore
+        else procCheckpoint () |> ignore
 
 // The composer delegates the duplex PCM service and the one class notice
 // reader. The attached USB function supplies only its bound request port.

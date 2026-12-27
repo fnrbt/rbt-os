@@ -20,6 +20,7 @@ type private Notice = { Name: string; Ready: int; Network: int; Error: int }
 
 type private Player = {
     Events: Notice[]; mutable First: int; mutable Count: int
+    mutable Notify: bool
     mutable Video: Track option; mutable Audio: Track option
     mutable Picture: Picture option; mutable Streaming: bool
     mutable Seek: int64; mutable Buffering: bool
@@ -40,7 +41,7 @@ let create gate decoder audio =
       Active = true; Last = int64 (nowUs ()); Output = None }
 
 let private player () =
-    { Events = Array.zeroCreate 32; First = 0; Count = 0
+    { Events = Array.zeroCreate 32; First = 0; Count = 0; Notify = false
       Video = None; Audio = None; Picture = None; Streaming = false
       Seek = -1L; Buffering = false
       Network = 0; Playing = false; Ended = false; Loop = false
@@ -54,6 +55,7 @@ let private enqueue p name ready error =
     p.Events.[(p.First + p.Count) % p.Events.Length] <-
         { Name = name; Ready = ready; Network = p.Network; Error = error }
     p.Count <- p.Count + 1
+    p.Notify <- true
 
 let private track session =
     { Session = session; Pending = None; Eof = false; LastUs = -1L; EndUs = 0L }
@@ -85,6 +87,7 @@ let private reset ctx p =
     p.Pcm <- 0
     p.Written <- 0L
     p.Picture <- None
+    p.Notify <- false
     p.Network <- 0
     p.Playing <- false
     p.Ended <- false
@@ -357,6 +360,7 @@ let setActive ctx active =
         stop ctx
         ctx.Last <- int64 (nowUs ())
         ctx.Active <- active
+        if active then each ctx (fun p -> if running p then p.Notify <- true)
 
 let private mix ctx output =
     let first = WebAudio.sent output
@@ -464,7 +468,37 @@ let private pumpFor ctx resource =
             | None -> ()
     work
 
-let pump ctx = pumpFor ctx 0
+let pump ctx =
+    let work = pumpFor ctx 0
+    each ctx (fun p -> p.Notify <- false)
+    work
+
+let progressEvent ctx =
+    match ctx.Output with
+    | Some output -> WebAudio.progressEvent output
+    | None -> Never
+
+// DMA advances the audio master clock. Without it, schedule actual video
+// presentation, timeupdate and end times. Downloads wake via WebNet; an
+// empty stream or an ignored notification must not keep a tab running.
+let nextWake ctx =
+    let mutable due =
+        match ctx.Output with
+        | Some output -> WebAudio.progressDeadline output
+        | None -> deadlineNever
+    if ctx.Active then
+        each ctx (fun p ->
+            if p.Notify then due <- deadlineInUs 0L<us>
+            elif running p && ctx.Output.IsNone then
+                let mutable at = p.LastUpdate + 250000L
+                if p.Duration >= 0L && p.Duration > p.Position then at <- min at p.Duration
+                match p.Video with
+                | Some t when not t.Eof && not (Media.needsInput t.Session) ->
+                    let pts = match t.Pending with Some f -> f.PtsUs | None -> t.EndUs
+                    if pts > p.Position then at <- min at pts
+                | _ -> ()
+                due <- deadlineEarliest due (deadlineAtUs ((ctx.Last + max 0L (at - p.Position)) * 1L<us>)))
+    due
 
 let private append ctx p chunk final =
     let feed = function
@@ -478,6 +512,7 @@ let private append ctx p chunk final =
             if Media.promote t.Session then Some t
             else dispose t; None
     if p.Streaming then
+        if p.Buffering then p.Notify <- true
         if not (feed p.Audio && feed p.Video) then error ctx p 2
         elif final then
             // The immutable pages are now complete, including any trailing
@@ -528,6 +563,7 @@ let private notice p (data: byte[]) =
         else
             p.First <- (p.First + 1) % p.Events.Length
             p.Count <- p.Count - 1
+            if p.Count > 0 then p.Notify <- true
             data.[0] <- 13uy
             let pos = putText data 1 event.Name
             putInt data pos event.Ready

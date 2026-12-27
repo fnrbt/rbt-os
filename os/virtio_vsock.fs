@@ -337,6 +337,9 @@ let private vsockEvtStride = 64<bytes>
 // Module-level mutables: scalars, KPtr raw pages, and MmioBase ONLY.
 let mutable vsockFound = 0
 let mutable vsockReady = 0
+let mutable private vsockIrq = 0<irqwait>
+let mutable private vsockIsr = mmioOf 0L
+let mutable private vsockPin = 0<regoff>
 let mutable vsockBus = 0
 let mutable vsockDev = 0
 let mutable vsockFunc = 0
@@ -459,6 +462,46 @@ let private vsockPrefillEvt () : unit =
     if posted > 0 then
         regWr16 vsockEvtNotify 0<regoff> Q_EVENT
 
+// The queues share one consumer. For legacy PCI delivery the level ISR
+// masks before EOI; acknowledge the device before unmasking the line.
+let private vsockRoute (b: Bdf) msix =
+    let w = irqWaitAlloc ()
+    let vector = irqWaitVector w
+    if msix then
+        msixSetVector b 0 vector (rtLapicId ())
+        vsockIrq <- w
+    else
+        let route = pciIntxRoute None b
+        let pin = (route &&& 0xFFFFFF) - acpiIoapicGsiBase
+        let isr = virtioPciFindCfgM vsockBus vsockDev vsockFunc 3
+        ioapicInit ()
+        if route >= 0 && pin >= 0 && pin <= ioapicMaxRedir && ioapicBaseM () <> mmioOf 0L &&
+           isr <> mmioOf 0L && ioapicRead (0x10 + pin * 2) &&& 0x10000 <> 0 then
+            vsockPin <- 0x10<regoff> + pin * 2<regoff>
+            vsockIsr <- isr
+            irqWaitMaskIoapic w (ioapicBaseM ()) (ioapicLock ()) vsockPin (int vector ||| 0x1A000)
+            ioapicWriteReg (vsockPin + 1<regoff>) (rtLapicId () <<< 24)
+            ioapicWriteReg vsockPin (int vector ||| 0xA000)
+            pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
+            vsockIrq <- w
+        else irqWaitFree w true |> ignore
+    vsockIrq <> 0<irqwait>
+
+let private vsockInterrupt () =
+    Wrap(WaitIrq vsockIrq, fun _ ->
+        if vsockPin <> 0<regoff> then
+            regRd8 vsockIsr 0<regoff> |> ignore
+            ioapicWriteReg vsockPin (int (irqWaitVector vsockIrq) ||| 0xA000)
+        1)
+
+// A nested TX-space wait may have consumed a shared IRQ for RX or reset.
+// Always inspect those used indices before parking the outer consumer.
+let vsockWait extra deadline =
+    if vqUsedPending VQ_RX_SLOT <> 0 || vqUsedPending VQ_EVENT_SLOT <> 0 then
+        procCheckpoint () |> ignore
+        1
+    else syncUntil (Choose(extra, vsockInterrupt ())) deadline
+
 let vsockInit () : bool =
     if vsockReady <> 0 then true
     elif not (vsockFind ()) then false
@@ -485,13 +528,16 @@ let vsockInit () : bool =
                 kZero (vqCtxK VQ_RX_SLOT) vqCtxStride
                 kZero (vqCtxK VQ_TX_SLOT) vqCtxStride
                 kZero (vqCtxK VQ_EVENT_SLOT) vqCtxStride
-                vsockRxQSize <- vqInitQueueModernM VQ_RX_SLOT vsockCommon Q_RX
+                let b = bdfOf vsockBus vsockDev vsockFunc
+                let msix = msixCount b > 0 && msixOn b
+                let vector = if msix then 0 else -1
+                vsockRxQSize <- vqInitQueueModernVectorM VQ_RX_SLOT vsockCommon Q_RX vector
                 if vsockRxQSize > 0 then
                     vsockRxNotify <- vqSelectedNotifyM vsockCommon vsockNotify vsockNotifyMul
-                vsockTxQSize <- vqInitQueueModernM VQ_TX_SLOT vsockCommon Q_TX
+                vsockTxQSize <- vqInitQueueModernVectorM VQ_TX_SLOT vsockCommon Q_TX vector
                 if vsockTxQSize > 0 then
                     vsockTxNotify <- vqSelectedNotifyM vsockCommon vsockNotify vsockNotifyMul
-                vsockEvtQSize <- vqInitQueueModernM VQ_EVENT_SLOT vsockCommon Q_EVENT
+                vsockEvtQSize <- vqInitQueueModernVectorM VQ_EVENT_SLOT vsockCommon Q_EVENT vector
                 if vsockEvtQSize > 0 then
                     vsockEvtNotify <- vqSelectedNotifyM vsockCommon vsockNotify vsockNotifyMul
                 if vsockRxQSize <= 0 || vsockTxQSize <= 0 || vsockEvtQSize <= 0 then
@@ -514,6 +560,10 @@ let vsockInit () : bool =
                         let cid = uint64 (cidLo ||| (cidHi <<< 32))
                         if not (guestIsValidCid cid) then
                             putS "[VSOCK] invalid guest_cid\n"
+                            cfg.deviceStatus <- 0x83uy
+                            false
+                        elif not (vsockRoute b msix) then
+                            putS "[VSOCK] no usable interrupt route\n"
                             cfg.deviceStatus <- 0x83uy
                             false
                         else
@@ -558,7 +608,7 @@ let private vsockAcquireTxSlot (dl: Deadline) : int =
             s <- s + 1
         if found < 0 then
             if deadlinePassed dl then stopped <- true
-            else cpuRelax ()
+            else syncUntil (vsockInterrupt ()) dl |> ignore
     found
 
 let vsockSendPacketK (hdr: HvVsock.VsockHdr) (payloadK: KPtr) (payloadLen: int) (scratch44: byte[]) (dl: Deadline) : bool =
@@ -628,6 +678,7 @@ let vsockPollEvent () : bool =
     else
         let mutable resetSeen = false
         let mutable reposted = 0
+        let mutable budget = vsockEvtSlots
         let mutable di = vqPollUsed VQ_EVENT_SLOT
         while di >= 0 do
             let slot = if di < 256 then kRd32 vsockMetaPage (metaEvtDescOff + (di * 4<bytes>)) else -1
@@ -641,7 +692,8 @@ let vsockPollEvent () : bool =
                 reposted <- reposted + 1
             else
                 vqFreeDescQ VQ_EVENT_SLOT di
-            di <- vqPollUsed VQ_EVENT_SLOT
+            budget <- budget - 1
+            di <- if budget > 0 then vqPollUsed VQ_EVENT_SLOT else -1
         if reposted > 0 then
             regWr16 vsockEvtNotify 0<regoff> Q_EVENT
         resetSeen
@@ -657,6 +709,7 @@ let vsockPollRx (s: GuestStream) (rxScratch: byte[]) (hdrScratch: byte[]) : int 
         let mutable reposted = 0
         let mutable sendCreditUpdate = false
         let mutable sendReset = false
+        let mutable budget = vsockRxSlots
         let mutable di = vqPollUsed VQ_RX_SLOT
         while di >= 0 do
             let slot = if di < 256 then kRd32 vsockMetaPage (metaRxDescOff + (di * 4<bytes>)) else -1
@@ -677,7 +730,8 @@ let vsockPollRx (s: GuestStream) (rxScratch: byte[]) (hdrScratch: byte[]) : int 
                 reposted <- reposted + 1
             else
                 vqFreeDescQ VQ_RX_SLOT di
-            di <- vqPollUsed VQ_RX_SLOT
+            budget <- budget - 1
+            di <- if budget > 0 then vqPollUsed VQ_RX_SLOT else -1
         if reposted > 0 then
             regWr16 vsockRxNotify 0<regoff> Q_RX
         if sendReset then
@@ -721,7 +775,7 @@ let vsockSendStreamK (s: GuestStream) (src: KPtr) (len: int) (rxScratch: byte[])
                                     vsockSendCtrl ch hdrScratch (deadlineInUs 100000L<us>) |> ignore
                                     creditReqSent <- true
                                 | None -> ()
-                            cpuRelax ()
+                            vsockWait Never dl |> ignore
         ok
 
 let vsockSendStreamBytes (s: GuestStream) (data: byte[]) (dataOff: int) (len: int) (rxScratch: byte[]) (hdrScratch: byte[]) (dl: Deadline) : bool =
@@ -757,7 +811,7 @@ let vsockSendStreamBytes (s: GuestStream) (data: byte[]) (dataOff: int) (len: in
                                     vsockSendCtrl ch hdrScratch (deadlineInUs 100000L<us>) |> ignore
                                     creditReqSent <- true
                                 | None -> ()
-                            cpuRelax ()
+                            vsockWait Never dl |> ignore
         ok
 
 #endif

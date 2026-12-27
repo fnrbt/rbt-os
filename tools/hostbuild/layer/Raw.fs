@@ -112,6 +112,13 @@ let wbinvd () = ()
 /// `count` 8-byte words from src to dst (forward; overlapping callers choose the direction).
 let copyWords (dst: int64) (src: int64) (count: int) =
     for i in 0 .. count - 1 do wr64 (dst + 8L * int64 i) (rd64 (src + 8L * int64 i))
+let copyBytesFrom (src: byte[]) (offset: int64) (dst: int64) (count: int) =
+    for i in 0 .. count - 1 do wr8 (dst + int64 i) (int src.[int offset + i])
+let copyPixelsFrom (src: uint32[]) (offset: int64) (dst: int64) (count: int) =
+    for i in 0 .. count / 4 - 1 do wr32 (dst + 4L * int64 i) (int src.[int (offset / 4L) + i])
+let fill32 (dst: int64) (value: int) (count: int) =
+    for i in 0 .. count - 1 do wr32 (dst + 4L * int64 i) value
+let atomicOr64 (dst: int64) (mask: int64) = wr64 dst (rd64 dst ||| mask)
 
 /// An overlay view at a raw address: on the host, an instance of the generated class (tools/hostbuild/gen).
 let structAt<'T> (address: int64) : 'T =

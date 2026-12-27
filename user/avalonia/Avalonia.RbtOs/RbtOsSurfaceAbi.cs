@@ -109,6 +109,10 @@ public interface IRbtOsSurfaceTransport : IDisposable
     void Present(int x, int y, int width, int height);
     void SetTitle(string title);
     bool PollInput(out RbtOsRawInput input);
+    /// <summary>Wait for input, a retained Wake, or a deadline; false on disconnect.</summary>
+    bool WaitForWork(int timeoutMs);
+    /// <summary>Release a wait, retaining the notification if the loop hasn't parked yet.</summary>
+    void Wake();
 }
 
 /// <summary>
@@ -131,6 +135,12 @@ public sealed class NativeRbtOsSurfaceTransport : IRbtOsSurfaceTransport
 
     [DllImport(ShimLib, EntryPoint = "rbt_surface_poll_input")]
     private static extern int NativePollInput(out int scalar, out int mods);
+
+    [DllImport(ShimLib, EntryPoint = "rbt_surface_wait")]
+    private static extern int NativeWait(int timeoutMs);
+
+    [DllImport(ShimLib, EntryPoint = "rbt_surface_wake")]
+    private static extern void NativeWake();
 
     [DllImport(ShimLib, EntryPoint = "rbt_surface_shutdown")]
     private static extern void NativeShutdown();
@@ -188,7 +198,7 @@ public sealed class NativeRbtOsSurfaceTransport : IRbtOsSurfaceTransport
         }
 
         var rc = NativePollInput(out var scalar, out var mods);
-        if (rc > 0 && scalar != 0)
+        if (rc > 0)
         {
             input = new RbtOsRawInput(scalar, mods);
             return true;
@@ -197,6 +207,16 @@ public sealed class NativeRbtOsSurfaceTransport : IRbtOsSurfaceTransport
         input = default;
         return false;
     }
+
+    public bool WaitForWork(int timeoutMs)
+    {
+        var rc = NativeWait(timeoutMs);
+        if (rc < 0)
+            throw new IOException($"Surface input wait failed ({rc}).");
+        return rc != 0;
+    }
+
+    public void Wake() => NativeWake();
 
     public void Dispose()
     {
@@ -218,6 +238,7 @@ public sealed class InMemoryRbtOsSurfaceTransport : IRbtOsSurfaceTransport
     private GCHandle _pin;
     private RbtOsSurfaceInfo _info;
     private readonly ConcurrentQueue<RbtOsRawInput> _inputQueue = new();
+    private readonly AutoResetEvent _wake = new(false);
     private readonly List<RbtOsDirtyRect> _presentHistory = new();
     private readonly object _lock = new();
     private bool _disposed;
@@ -285,8 +306,19 @@ public sealed class InMemoryRbtOsSurfaceTransport : IRbtOsSurfaceTransport
 
     public bool PollInput(out RbtOsRawInput input) => _inputQueue.TryDequeue(out input);
 
-    public void EnqueueInput(int scalar, int mods = 0) =>
+    public bool WaitForWork(int timeoutMs)
+    {
+        _wake.WaitOne(timeoutMs);
+        return true;
+    }
+
+    public void Wake() => _wake.Set();
+
+    public void EnqueueInput(int scalar, int mods = 0)
+    {
         _inputQueue.Enqueue(new RbtOsRawInput(scalar, mods));
+        Wake();
+    }
 
     public void EnqueueKey(int evdevCode, int value, int mods = 0) =>
         EnqueueInput(RbtOsSurfaceAbi.PackKey(evdevCode, value), mods);
@@ -337,6 +369,7 @@ public sealed class InMemoryRbtOsSurfaceTransport : IRbtOsSurfaceTransport
         if (!_disposed)
         {
             _disposed = true;
+            _wake.Dispose();
             if (_pin.IsAllocated)
                 _pin.Free();
             _info.FbVa = 0;

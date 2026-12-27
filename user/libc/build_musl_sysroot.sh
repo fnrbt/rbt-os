@@ -782,6 +782,14 @@ if [ "$dyn_sc" -ne 0 ]; then
 fi
 echo "PASS: smoke_dyn_app.so is strict W^X, zero DT_TEXTREL, DT_NEEDED libc.musl-x86_64.so.1, zero raw syscalls"
 
+if [ -x "$here/../gpu-c/build.sh" ]; then
+    echo "==> Building & staging C-env GPU shared libraries (libEGL.so.1, libGLESv2.so.2, libvulkan.so.1)"
+    gpu_tmp="$tmp/gpu-c"
+    sh "$here/../gpu-c/build.sh" "$gpu_tmp"
+    cp -r "$gpu_tmp/include/." "$OUT_DIR/include/"
+    cp -a "$gpu_tmp/lib/libEGL.so"* "$gpu_tmp/lib/libGLESv2.so"* "$gpu_tmp/lib/libvulkan.so"* "$OUT_DIR/lib/"
+fi
+
 echo "==> Done! musl sysroot staged at $OUT_DIR"
 ls -lh "$OUT_DIR/lib/libc.a" "$OUT_DIR/lib/librbt_musl.a" "$OUT_DIR/lib/crt0.o" \
     "$OUT_DIR/lib/libc.musl-x86_64.so.1" "$OUT_DIR/lib/libc.so" "$OUT_DIR/lib/ld-musl-x86_64.so.1" \

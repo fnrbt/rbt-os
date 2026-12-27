@@ -3,7 +3,7 @@ module LpssI2c
 
 // ============================================================================
 // Intel LPSS I2C controller (Synopsys DesignWare I2C core behind the LPSS
-// PCI function, e.g. ADL-P 8086:51E8). Master mode, polled transfers:
+// PCI function, e.g. ADL-P 8086:51E8). Master mode, interrupt-driven FIFO:
 //   PCI: D0, memory decode + bus master, BAR0 (4 KiB) identity-mapped
 //   LPSS private (BAR0 + 0x200): RESETS 0x204 (bits 0-1 function, bit 2
 //   iDMA), REMAP_ADDR 0x240/0x244, CAPS 0x2fc
@@ -49,6 +49,8 @@ type I2cController =
       WriteBuffer: int[]
       ReadBuffer: KPtr
       Fifo: int
+      Wake: IrqWait
+      Route: int
       mutable Transfers: int
       mutable Aborts: int
       mutable Timeouts: int }
@@ -63,7 +65,22 @@ let lpssI2cIds : int[] = [|
     0x51E8; 0x51E9; 0x51EA; 0x51EB; 0x51C5; 0x51C6; 0x51D8; 0x51D9    // Alder Lake-P
     0xA0E8; 0xA0E9; 0xA0EA; 0xA0EB; 0xA0C5; 0xA0C6; 0xA0D8; 0xA0D9    // Tiger Lake-LP
     0x7E50; 0x7E51; 0x7E78; 0x7E79; 0x7E7A; 0x7E7B                    // Meteor Lake-P
-    0x7ACC; 0x7ACD; 0x7ACE; 0x7ACF; 0x7AFC; 0x7AFD |]                  // Alder Lake-S
+    0x7ACC; 0x7ACD; 0x7ACE; 0x7ACF; 0x7AFC; 0x7AFD                    // Alder Lake-S
+    0x9D60; 0x9D61; 0x9D62; 0x9D63; 0x9D64; 0x9D65                    // Sunrise Point-LP (KBL-R)
+    0x9DE8; 0x9DE9; 0x9DEA; 0x9DEB; 0x9DC5; 0x9DC6 |]                 // Cannon Point-LP (WHL-U)
+
+let lpssIsSptLpId (did: int) = did >= 0x9D60 && did <= 0x9D65
+let lpssIsCnpLpId (did: int) = (did >= 0x9DE8 && did <= 0x9DEB) || did = 0x9DC5 || did = 0x9DC6
+
+// Fast-mode (400 kHz) DesignWare timing counts (hcnt, lcnt, sda_hold) per PCH
+// LPSS input clock (Linux intel-lpss-pci.c, i2c-sda-hold-time-ns = 230 ns):
+//   SPT-LP: 120 MHz -> (105, 192, 28)
+//   CNP-LP: 216 MHz -> (191, 345, 50)
+//   ADL-P / TGL-LP / MTL-P / ADL-S: 133 MHz -> (117, 212, 28) (existing default)
+let lpssTimingFor (did: int) =
+    if lpssIsSptLpId did then struct (105, 192, 28)
+    elif lpssIsCnpLpId did then struct (191, 345, 50)
+    else struct (117, 212, 28)
 
 let lpssIsI2cId (did: int) =
     let mutable hit = 0
@@ -106,22 +123,25 @@ let private lpssBringUp (b: Bdf) =
         regWr64Halves m LPSS_REMAP_LO (int64 phys)
     m
 
-let private i2cDisable (m: MmioBase) =
+let private i2cDisable (m: MmioBase) deadline =
     regWr32 m DW_ENABLE 0
     let mutable g = 0
-    while (regRd32 m DW_ENABLE_STATUS &&& 1) <> 0 && g < 1000 do
+    let mutable enabled = regRd32 m DW_ENABLE_STATUS &&& 1
+    while enabled <> 0 && g < 1000 && not (deadlinePassed deadline) do
         spinUs 25L<us>
         g <- g + 1
+        enabled <- regRd32 m DW_ENABLE_STATUS &&& 1
+    enabled = 0
 
 let private i2cReadPages = 2
 let private i2cWriteBytes = 64
 
 // Master, fast mode (400 kHz), restart enabled, slave disabled.
-let i2cInit (m: MmioBase) (hcnt: int) (lcnt: int) (hold: int) =
-    let buf = pageAllocContiguousK i2cReadPages
+let i2cInit (m: MmioBase) (hcnt: int) (lcnt: int) (hold: int) route =
+    let buf = if route < 0 then kptrNull else pageAllocContiguousK i2cReadPages
     if kIsNull buf then None
     else
-        i2cDisable m
+        i2cDisable m deadlineNever |> ignore
         let fifo = ((regRd32 m DW_COMP_PARAM_1 >>> 16) &&& 0xFF) + 1
         regWr32 m DW_CON 0x65
         regWr32 m DW_FS_HCNT hcnt
@@ -132,7 +152,13 @@ let i2cInit (m: MmioBase) (hcnt: int) (lcnt: int) (hold: int) =
         regWr32 m DW_INTR_MASK 0
         regRd32 m DW_CLR_INTR |> ignore
         Some { Registers = m; WriteBuffer = Array.zeroCreate i2cWriteBytes; ReadBuffer = buf
-               Fifo = fifo; Transfers = 0; Aborts = 0; Timeouts = 0 }
+               Fifo = fifo; Wake = irqWaitAlloc (); Route = route
+               Transfers = 0; Aborts = 0; Timeouts = 0 }
+
+let i2cClose (ctl: I2cController) =
+    irqWaitFree ctl.Wake true |> ignore
+    i2cDisable ctl.Registers deadlineNever |> ignore
+    pageFreeContiguousK ctl.ReadBuffer (i2cReadPages * 1<pages>)
 
 let private i2cAbortStatus (m: MmioBase) =
     if (regRd32 m DW_RAW_INTR_STAT &&& 0x40) = 0 then 0
@@ -143,12 +169,18 @@ let private i2cAbortStatus (m: MmioBase) =
 
 // 0 = OK; -1 = timeout; -2 = invalid hardware transfer length;
 // 0x40000000 | TX_ABRT_SOURCE = aborted (bit 0 = address NACK).
-let i2cXfer (ctl: I2cController) (addr: int) (wlen: int<bytes>) (rlen: int<bytes>) =
+let private i2cTransfer (ctl: I2cController) (addr: int) (wlen: int<bytes>) (rlen: int<bytes>) deadline =
+    let m = ctl.Registers
     if wlen > i2cWriteBytes * 1<bytes> || rlen > i2cReadPages * pageBytes then -2
+    elif not (i2cDisable m deadline) then
+        // TAR must not be programmed while a previous STOP is still pending.
+        ctl.Timeouts <- ctl.Timeouts + 1
+        -1
+    elif not (ioapicBindIntx ctl.Route ctl.Wake) then -1
     else
+        // Subscribe only for the transfer. A dormant controller must not
+        // hold a shared level line masked when another function fires.
         ctl.Transfers <- ctl.Transfers + 1
-        let m = ctl.Registers
-        i2cDisable m
         regWr32 m DW_TAR (addr &&& 0x3FF)
         regWr32 m DW_ENABLE 1
         regRd32 m DW_CLR_INTR |> ignore
@@ -158,9 +190,9 @@ let i2cXfer (ctl: I2cController) (addr: int) (wlen: int<bytes>) (rlen: int<bytes
         let mutable got = 0<bytes>
         let mutable abort = 0
         let mutable timedOut = false
-        // 1 s, like the Linux DesignWare adapter timeout, plus 100 us per byte.
-        let deadline = deadlineInUs (1000000L<us> + int64 (int total) * 100L<us>)
-        while abort = 0 && not timedOut && (sent < total || got < rlen) do
+        let wake = WaitIrq ctl.Wake
+        let mutable stopped = false
+        while abort = 0 && not timedOut && not stopped do
             let mutable room = ctl.Fifo - regRd32 m DW_TXFLR
             while sent < total && room > 0 && reads - int got < ctl.Fifo - 1 do
                 let isRead = sent >= wlen
@@ -178,13 +210,34 @@ let i2cXfer (ctl: I2cController) (addr: int) (wlen: int<bytes>) (rlen: int<bytes
                 got <- got + 1<bytes>
                 n <- n - 1
             abort <- i2cAbortStatus m
-            timedOut <- deadlinePassed deadline
-        while abort = 0 && not timedOut && (regRd32 m DW_RAW_INTR_STAT &&& 0x200) = 0 do
-            abort <- i2cAbortStatus m
-            timedOut <- deadlinePassed deadline
+            let stop = regRd32 m DW_RAW_INTR_STAT &&& 0x200 <> 0
+            stopped <- stop && sent = total && got = rlen
+            timedOut <- not stopped && deadlinePassed deadline
+            if abort = 0 && not stopped && not timedOut then
+                // TX_EMPTY is level-sensitive: never arm it when only RX
+                // or STOP can make progress. Batch reads up to the number
+                // already in flight and recheck RAW after unmasking.
+                let outstanding = reads - int got
+                let mutable mask = 0x240
+                if outstanding > 0 then
+                    regWr32 m DW_RX_TL (outstanding - 1)
+                    mask <- mask ||| 4
+                if sent < total && outstanding < ctl.Fifo - 1 then mask <- mask ||| 16
+                regWr32 m DW_INTR_MASK mask
+                if regRd32 m DW_RAW_INTR_STAT &&& mask = 0 then syncUntil wake deadline |> ignore
+                regWr32 m DW_INTR_MASK 0
+                regRd32 m DW_INTR_MASK |> ignore
+                ioapicRearmIntx ctl.Route ctl.Wake
+        ioapicUnbindIntx ctl.Route ctl.Wake
+        if timedOut && abort = 0 && (regRd32 m DW_STATUS &&& 0x20) <> 0 then
+            // A partially queued read may never reach its STOP. Request a
+            // master abort while enabled, then leave the core disabled.
+            regWr32 m DW_ENABLE 3
+            let limit = deadlineInUs 500L<us>
+            while (regRd32 m DW_ENABLE &&& 2) <> 0 && not (deadlinePassed limit) do cpuRelax ()
         regRd32 m DW_CLR_STOP_DET |> ignore
         regRd32 m DW_CLR_INTR |> ignore
-        i2cDisable m
+        if not (i2cDisable m deadline) then timedOut <- true
         if abort <> 0 then
             ctl.Aborts <- ctl.Aborts + 1
             abort
@@ -192,6 +245,17 @@ let i2cXfer (ctl: I2cController) (addr: int) (wlen: int<bytes>) (rlen: int<bytes
             ctl.Timeouts <- ctl.Timeouts + 1
             -1
         else 0
+
+// Probe, reset and feature/descriptor transactions can involve firmware startup.
+let i2cXfer (ctl: I2cController) (addr: int) (wlen: int<bytes>) (rlen: int<bytes>) =
+    let deadline = deadlineInUs (1000000L<us> + int64 (int (wlen + rlen)) * 100L<us>)
+    i2cTransfer ctl addr wlen rlen deadline
+
+// A 34-byte report takes ~0.8 ms at 400 kHz. Allow clock stretching and
+// scheduling slack, but bound the entire read (including disable and STOP).
+let i2cReadInput (ctl: I2cController) addr (len: int<bytes>) =
+    let budget = min 16000L<us> (4000L<us> + int64 (int len) * 100L<us>)
+    i2cTransfer ctl addr 0<bytes> len (deadlineInUs budget)
 
 // Read a controller register using a repeated START. The result is in ReadBuffer.
 let i2cReadRegister (ctl: I2cController) (addr: int) (reg: int) (len: int<bytes>) =
@@ -233,9 +297,12 @@ let lpssI2cStart (wantDevfn: int) =
             putS "[I2C] LPSS function does not answer (COMP_TYPE)\n"
             None
         else
-            // Fast-mode counts for the LPSS 133 MHz input clock (ADL-P).
-            let ctl = i2cInit m 117 212 28
+            let did = pciDeviceOf i
+            let struct (hcnt, lcnt, hold) = lpssTimingFor did
+            let ctl = i2cInit m hcnt lcnt hold (pciIntxRoute None b)
             match ctl with
-            | Some c -> lpssReport b (pciDeviceOf i) c
-            | None -> putS "[I2C] no memory for the controller read buffer\n"
+            | Some c ->
+                pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
+                lpssReport b did c
+            | None -> putS "[I2C] controller IRQ or read buffer unavailable\n"
             ctl

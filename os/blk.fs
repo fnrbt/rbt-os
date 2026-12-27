@@ -7,7 +7,7 @@ module Blk
 // Both serve the generic bdev request protocol (os/bdev.fs): each driver
 // proc owns its device, registers it with bdevRegister64 (BDEV_SCSI /
 // BDEV_USB), and serves REQ msgs from its request ring: the data travels in
-// an out-of-heap buf (DMA target, never copied by the driver), the driver
+// an out-of-heap buf (virtio-scsi stages DMA in private memory), the driver
 // takes a reference while the I/O runs, and completes by writing STATUS and
 // pushing the request back to the client's reply ring. Clients (fat32Proc,
 // jfsProc) use partition handles: bdevOpen / bdevIo / bdevRead512 ...
@@ -168,11 +168,38 @@ let private usbBlkStatus (msc: UsbMscPort) generation nblocks bs m =
             bufRelease handle
             status
 
+// Optional boot-time subscriber. A bit identifies one immutable bdev route,
+// not a port: a replug receives a different bit and a different media token.
+// Publish removal even if the adapter is about to enter its error-only loop.
+let mutable private usbMediaWatch = kptrNull
+
+let usbBlkWatchMedia (watch: KPtr) =
+    usbMediaWatch <- watch
+    cpuMfence ()
+
+let usbMediaPresent (d: int) =
+    let watch = usbMediaWatch
+    d >= 0 && d < bdevMax && not (kIsNull watch) && kRd64 watch rtWatchBytes &&& (1L <<< d) <> 0L
+
+let private usbBlkPublishMedia oldPart newPart =
+    let watch = usbMediaWatch
+    if not (kIsNull watch) then
+        let mask pi = if pi < 0 then 0L else 1L <<< partDev pi
+        let oldBit = mask oldPart
+        let newBit = mask newPart
+        let bits = rtWatchBytes
+        spinLockK watch
+        kWr64 watch bits ((kRd64 watch bits &&& ~~~oldBit) ||| newBit)
+        kWr64 watch 8<bytes> (kRd64 watch 8<bytes> + 1L)
+        spinUnlockK watch
+        rtWatchWake watch
+
 let private usbBlkServe req boot (observer: SendEndpoint) (msc: UsbMscPort) initial =
     ringSetReader req
     let requests = Wrap (Recv req, fun h -> ~~~h)
     let endpoints = Choose (endpointRecvEvent msc.Changes, requests)
     let mutable bootPending = boot <> 0
+    let mutable currentPart = -1
     let mutable media = None
     let mutable value = if initial > 0 then initial else sync endpoints 0
     while true do
@@ -181,6 +208,8 @@ let private usbBlkServe req boot (observer: SendEndpoint) (msc: UsbMscPort) init
                 if value > 0 then usbBlkRegister req msc value
                 else struct (-1, 0L<blk>, 0<bytes/blk>)
             media <- if part >= 0 then Some (struct (value, count, size)) else None
+            usbBlkPublishMedia currentPart part
+            currentPart <- part
             if bootPending then
                 ringTryWriteWake boot (part + 1) |> ignore
                 bootPending <- false

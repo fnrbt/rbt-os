@@ -84,9 +84,11 @@ let gucMsg : int[] = Array.zeroCreate 16
 let gucFwG : int[] = Array.zeroCreate 5
 let gucFwH : int[] = Array.zeroCreate 5
 // per context: 0 not at GuC, 1 registered+enabled, 2 disable sent,
-// 3 deregister sent, 4 disabled and waiting to send deregister
+// 3 deregister sent, 4/5 waiting for CTB space for deregister/disable
 let gucCtxSt : int[] = Array.zeroCreate 64
 let gucCtxSince : int64<us>[] = Array.zeroCreate 64
+let mutable gucHangDue = deadlineNever
+let private gucControlLimit : Deadline[] = Array.zeroCreate 64
 let gucCtxSeq : int[] = Array.zeroCreate 64
 let gucCtxSubSeq : int[] = Array.zeroCreate 64             // last seqno handed to the GuC
 
@@ -208,7 +210,7 @@ let gucWaitBoot () =
         if uk = 0xF0 then r <- 1
         elif br = 0x50 || br = 0x48 || uk = 0x60 then r <- -1
         elif gtNow () - t0 > gtUs 1000000 then r <- -2
-        else cpuPause ()
+        else delayUs 250
     if r <> 1 then gtHex "[GT-GUC] load failed: GUC_STATUS=" st
     if r <> 1 then nl ()
     r
@@ -352,17 +354,22 @@ let gucKick (e: int) =
 
 // Take a context off the GuC (ban or close): disable, then deregister on
 // MODE_DONE.
+let private gucControlStage c stage =
+    gucCtxSt.[c] <- stage
+    let limit = deadlineInUs (gtUs gtHangUs)
+    gucControlLimit.[c] <- limit
+    gucHangDue <- deadlineEarliest gucHangDue limit
+
 let gucRetire (c: int) =
     if gucCtxSt.[c] = 1 then
-        if gucSend2 gucAcModeSet (gucCtxId c) 0 = 1 then gucCtxSt.[c] <- 2
+        gucControlStage c (if gucSend2 gucAcModeSet (gucCtxId c) 0 = 1 then 2 else 5)
 
 
 // ---- G2H (ct_handle_event / ct_handle_response) ----
 let gucOnModeDone (id: int) (en: int) =
     let c = id - 1
     if c >= 0 && c < gtCtxMax && en = 0 && gucCtxSt.[c] = 2 then
-        if gucSend1 gucAcDeregister id = 1 then gucCtxSt.[c] <- 3
-        else gucCtxSt.[c] <- 4
+        gucControlStage c (if gucSend1 gucAcDeregister id = 1 then 3 else 4)
 
 let gucOnDeregDone (id: int) =
     let c = id - 1
@@ -375,6 +382,7 @@ let gucOnCtxReset (id: int) =
     let c = id - 1
     gucCtxResets <- gucCtxResets + 1
     gtResets <- gtResets + 1
+    gpuFenceChanged ()
     putS "[GT-GUC] GuC reset the engine of ctx "
     putd c
     nl ()
@@ -402,6 +410,7 @@ let gucG2hPoll () =
     let cmds = kAdd gucBlob (gucG2hCmds * 1<bytes>)
     let size = gucG2hBytes / 4
     let tail = kRd32 desc 4<bytes>
+    dmaRmb ()
     let mutable head = kRd32 desc 0<bytes>
     let mutable guard = 0
     while head <> tail && guard < 256 do
@@ -415,20 +424,34 @@ let gucG2hPoll () =
 // ---- hang check per context (the GuC owns the engines) ----
 let gucHangOne (c: int) =
     let seq = fenceTlCurrent gtCtxTl.[c]
-    if seq <> gucCtxSeq.[c] || gtJobOldest c < 0 || gucCtxSince.[c] = 0L<us> then
-        gucCtxSeq.[c] <- seq
-        gucCtxSince.[c] <- gtNow ()
-    elif gtNow () - gucCtxSince.[c] > gtUs gtHangUs then
-        gtCtxBan c "hang (no progress)"
+    if gtJobOldest c < 0 then gucCtxSince.[c] <- 0L<us>
+    else
+        if seq <> gucCtxSeq.[c] || gucCtxSince.[c] = 0L<us> then
+            gucCtxSeq.[c] <- seq
+            gucCtxSince.[c] <- gtNow ()
+        let limit = lyrDeadlineAt gucCtxSince.[c] (gtUs gtHangUs)
+        if deadlinePassed limit then
+            gtCtxBan c "hang (no progress)"
+            gucRetire c
+        else gucHangDue <- deadlineEarliest gucHangDue limit
 
 // A banned context still enabled at the GuC: take it off.
 let gucCtxCheck (c: int) =
-    if gucCtxSt.[c] = 4 then
-        if gucSend1 gucAcDeregister (gucCtxId c) = 1 then gucCtxSt.[c] <- 3
+    if gucCtxSt.[c] >= 2 then
+        // Only a transition starts a timeout. On loss of the completion
+        // keep the DMA hold until a real late response, never resubmit it.
+        if gucCtxSt.[c] = 4 && gucSend1 gucAcDeregister (gucCtxId c) = 1 then gucControlStage c 3
+        elif gucCtxSt.[c] = 5 && gucSend2 gucAcModeSet (gucCtxId c) 0 = 1 then gucControlStage c 2
+        let due = gucControlLimit.[c]
+        if deadlinePassed due then
+            gucControlLimit.[c] <- deadlineNever
+            gucLog "context retirement timed out; retaining DMA\n"
+        else gucHangDue <- deadlineEarliest gucHangDue due
     elif gtCtxBanned.[c] = 0 then gucHangOne c
     elif gucCtxSt.[c] = 1 then gucRetire c
 
 let gucService () =
+    gucHangDue <- deadlineNever
     gucG2hPoll ()
     let mutable e = 0
     while e < gtEngCount do
@@ -442,17 +465,22 @@ let gucService () =
 // The GT proc's service pass: gt_intel.fs gtService, plus the GuC side.
 let gtSvc () =
     gtService ()
-    if gtGuc = 1 then gucService ()
+    if gtGuc = 1 then
+        let before = gpuFenceEpoch ()
+        gucService ()
+        // DEREGISTER_DONE may have just released the last DMA hold.
+        if before <> gpuFenceEpoch () then
+            gtRetire ()
+            gpuBoReap ()
+            if gtAnyBusy () = 0 then gtPark ()
 
-// A context on its way off the GuC (disable / deregister sent): the GT proc
-// keeps polling for the G2H that finishes it.
-let gucPending () =
-    let mutable r = 0
-    let mutable c = 0
-    while c < gtCtxMax do
-        if gucCtxSt.[c] >= 2 then r <- 1
-        c <- c + 1
-    r
+// A G2H interrupt can cover more than one bounded drain. Recheck the
+// producer index after publishing head and before sleeping on that IRQ.
+let gucHasEvents () =
+    if gtGuc = 0 then false
+    else
+        let desc = kAdd gucBlob (gucG2hDesc * 1<bytes>)
+        kRd32 desc 0<bytes> <> kRd32 desc 4<bytes>
 
 // gt_proc close path: a context is reusable once the GuC has let it go.
 let gtGucCtxIdle (c: int) =
@@ -501,7 +529,7 @@ let gucHucAuth () =
         gucLog (if ok = 1 then "HuC authenticated\n" else "HuC authentication failed\n")
 
 // Called in the GT proc after gtInit (engines idle, nothing submitted yet).
-let gtGucBringUp did rev (client: FwClient) (gucName: string) (hucName: string) =
+let gtGucBringUp useIrq did rev (client: FwClient) (gucName: string) (hucName: string) =
     gtUnpark ()
     let loadedG = gucFwLoad client gucName gucFwG
     let okG = if loadedG = 1 && gucFwG.[4] = 256 then 1 else 0
@@ -534,8 +562,9 @@ let gtGucBringUp did rev (client: FwClient) (gucName: string) (hucName: string) 
             // gen11_enable_guc_interrupts: GUC2HOST (bit 15 of the GuC's
             // half) raises GT_INTR_DW0 bit 25; the GT ISR acks it through the
             // identity register like an engine bit and wakes this proc.
-            gtWr gucRegSgEnable (1 <<< 31)
-            gtWr gucRegSgMask 0x7FFFFFFF
+            if useIrq then
+                gtWr gucRegSgEnable (1 <<< 31)
+                gtWr gucRegSgMask 0x7FFFFFFF
             gucHucAuth ()
             gtGuc <- 1
             gucUp <- 1

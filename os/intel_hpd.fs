@@ -11,8 +11,8 @@ module IntelHpd
 // takes the lit pipes over exactly as after a firmware (GOP) handoff.
 //
 // Hotplug (ICP+ SDE): SHOTPLUG_CTL_DDI/TC enables + sticky long/short pulse
-// bits, SDEIIR latched through SDEIMR.  A driver process polls SDEIIR
-// (SDEIER stays 0: the MSI handler in gpu_intel.fs serves flips only).
+// bits, SDEIIR latched through SDEIMR. The display ISR acknowledges and
+// accumulates enabled sources; the GPU process handles the pulses.
 // Long pulse: re-detect, modeset on plug, disable on unplug.  Short pulse
 // (DP): read the link status, retrain (full output re-enable) when lost.
 // ============================================================================
@@ -473,6 +473,9 @@ let mdOutModeAt (o: int) (m: int) (f: int) =
 
 let mdOutModeCount (o: int) = if o < 0 || o >= moSlots () then 0 else mdModeCount.[o]
 
+let mutable private primaryRefresh = 0
+let displayRefreshMilliHz () = primaryRefresh
+
 // Publish slot s's state into gpuOut* (boot, or from the GPU proc).
 let mdOutPublish (s: int) =
     gpuOutConn.[s] <- moKind.[s]
@@ -491,6 +494,9 @@ let mdOutPublish (s: int) =
         gpuOutH.[s] <- 0
         gpuOutHz.[s] <- 0
         gpuOutMode.[s] <- -1
+    let mutable primary = 0
+    while primary < gpuOutMax && gpuOutState.[primary] <> 2 do primary <- primary + 1
+    primaryRefresh <- if primary = gpuOutMax then 0 else gpuOutHz.[primary]
 
 let mdOutPublishAll () =
     let mutable s = 0
@@ -656,48 +662,40 @@ let mdHpdSlotAt audio (s: int) (r: int) (sh: int) =
 let mdHpdSlot audio (s: int) = mdHpdSlotAt audio s (mdPulseReg s) (mdPulseShift s)
 
 // Type-C DP-alt / TBT pulses (gen11_hpd_irq_handler).
-let mdHpdPollDe audio =
-    let raw = intelRd (regDeHpdIir * 1<regoff>)
-    if raw <> -1 then
-        let iir = raw &&& mdDeHpdMask
-        if iir <> 0 then
-            intelWr (regDeHpdIir * 1<regoff>) iir
-            mdHpdEvents <- mdHpdEvents + 1
-            let mutable s = 2
-            while s < moSlots () do
-                let tc = moTc s
-                if tc >= 0 && tc < 6 then
-                    if (iir >>> (16 + tc)) &&& 1 = 1 then mdHpdSlotAt audio s regTcHotplug (4 * tc)
-                    elif (iir >>> tc) &&& 1 = 1 then mdHpdSlotAt audio s regTbtHotplug (4 * tc)
-                s <- s + 1
-
-let mdHpdPoll audio =
-    if mdDeHpdMask <> 0 then mdHpdPollDe audio
-    let raw = intelRd (regSdeIir * 1<regoff>)
-    if raw <> -1 then
-        let iir = raw &&& mdHpdMask
-        if iir <> 0 then
-            intelWr (regSdeIir * 1<regoff>) iir
-            mdHpdEvents <- mdHpdEvents + 1
-            let mutable s = 0
-            while s < moSlots () do
-                if (iir >>> (moHpdBit s)) &&& 1 = 1 then mdHpdSlot audio s
-                s <- s + 1
+let private mdHpdDispatch audio de sde =
+    if de <> 0 then
+        mdHpdEvents <- mdHpdEvents + 1
+        for s = 2 to moSlots () - 1 do
+            let tc = moTc s
+            if tc >= 0 && tc < 6 then
+                if (de >>> (16 + tc)) &&& 1 = 1 then mdHpdSlotAt audio s regTcHotplug (4 * tc)
+                if (de >>> tc) &&& 1 = 1 then mdHpdSlotAt audio s regTbtHotplug (4 * tc)
+    if sde <> 0 then
+        mdHpdEvents <- mdHpdEvents + 1
+        for s = 0 to moSlots () - 1 do
+            if (sde >>> (moHpdBit s)) &&& 1 = 1 then mdHpdSlot audio s
 
 // One hotplug service pass, run by the GPU proc (never by another proc).
 let mdHpdService audio =
-    if mdHpdOn = 1 then
+    if mdHpdOn = 1 && intelMsiOn = 1 then
         if mdHpdStarted = 0 then
             mdHpdStarted <- 1
+            intelWr (regSdeIer * 1<regoff>) mdHpdMask
+            if mdHas featNorthTcHpd = 1 then intelWr (regDeHpdIer * 1<regoff>) mdDeHpdMask
             putS "[HPD] hotplug service started (GPU proc)\n"
-        mdHpdPoll audio
-    mdAudioService audio
+        let de = int (kXchg64 intelIrqFlag 24<bytes> 0L) &&& mdDeHpdMask
+        let sde = int (kXchg64 intelIrqFlag 16<bytes> 0L) &&& mdHpdMask
+        mdHpdDispatch audio de sde
 
 // ----------------------------------------------------------------------------
 // Orderly shutdown (all outputs off, PLLs off) so a later driver (Linux)
 // starts from a clean, consistent state.
 // ----------------------------------------------------------------------------
 let mdShutdown audio =
+    if mdHpdStarted = 1 then
+        intelWr (regSdeIer * 1<regoff>) 0
+        if mdHas featNorthTcHpd = 1 then intelWr (regDeHpdIer * 1<regoff>) 0
+        mdHpdStarted <- 0
     mdHpdOn <- 0
     let mutable s = moSlots () - 1
     while s >= 0 do
@@ -851,5 +849,6 @@ let mdBind audio =
     if intelBound = 0 && mdCoreUp = 1 then
         mdOutPublishAll ()
     intelGpuBind ()
-    // Hotplug + shutdown run in the GPU proc, called directly from its loop
-    // (gpu_comp.fs gpuOutServiceMaybe -> mdHpdService; mdShutdown on QUIESCE).
+    // No active pipe or failed scanout allocation: retain hotplug delivery
+    // for the output manager even though no flip was submitted.
+    if mdCoreUp = 1 && mdHpdOn = 1 && kIsNull intelIrqFlag then intelIrqTryEnable ()

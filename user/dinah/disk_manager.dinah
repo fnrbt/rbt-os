@@ -1,0 +1,535 @@
+require machine
+
+# ============================================================================
+# Declarative Wisp Disk Manager (disk_manager.dinah)
+#
+# Binds strictly to DiskAdmin/1 via shape(...) auto-slot-caching over the
+# rbt-os CapRpc machine ABI:
+#   - Zero ambient disk or filesystem access.
+#   - Interface slots are discovered once per spelling and cached in Dinah
+#     hidden-class shapes; repeated refreshes incur 0 re-negotiations.
+#   - Lexical ticket hygiene ensures temporary capabilities release on exit.
+#   - Every destructive operation (Init GPT, New EFI 64M, New Root, Format FAT32,
+#     Delete) requires a two-step confirm state before invoking DiskAdmin/1,
+#     and all mutating controls are disabled on ROOT or RO disks.
+#
+# Renders cleanly onto existing DinahWispApp.fs Rbt.Renderer primitives
+# (FillRect, DrawGlyphs, bevelFrame, sunkenPane, sunkenCell, statusPill,
+# drawTkBtn) — no new low-level Wisp widget primitives required.
+# ============================================================================
+
+var KIND_EMPTY  = 0
+var KIND_WORD   = 1
+var KIND_TEXT   = 2
+var KIND_BYTES  = 3
+var KIND_OBJECT = 4
+
+var ERR_UNKNOWN = 2
+
+var FLAG_TEXT         = 65536       # 1 << 16: inline 1..64B Text in scratch[0..63]
+var OP_STAGE_RESET    = 2097152     # 1 << 21: clear host staging buffer
+var OP_STAGE_APPEND   = 4194304     # 1 << 22: append 1..64B chunk to staging
+var FLAG_STAGED_TEXT  = 8388608     # 1 << 23: invoke with staged Text payload
+var OP_READ_RESULT    = 33554432    # 1 << 25: read <=64B slice of staged response
+
+var SCRATCH_BYTES  = 64
+var MAX_TEXT_BYTES = 4096
+var MAX_BLOB_BYTES = 65536
+
+fun check(ok, reason) { if !ok { throw reason } }
+fun status() = machine.readByte(64)
+
+fun spelling() {
+  var buf = "".utf8(), i = 0
+  while i < SCRATCH_BYTES {
+    var c = machine.readByte(i)
+    if c == 0 { return buf.utf8() }
+    buf.u8(c)
+    i = i + 1
+  }
+  throw "unterminated interface spelling"
+}
+
+fun stageText(raw) {
+  var total = raw.size()
+  check(total <= MAX_TEXT_BYTES, "text exceeds shell limit")
+  check(machine(0, OP_STAGE_RESET, 0) == 0 && status() == 0, "stage reset failed")
+  var offset = 0, chunk = 0
+  for c in raw {
+    machine.writeByte(chunk, c)
+    chunk = chunk + 1
+    if chunk == SCRATCH_BYTES {
+      var stored = machine(0, OP_STAGE_APPEND, chunk)
+      check(status() == 0 && stored == offset + chunk, "stage append failed")
+      offset = offset + chunk
+      chunk = 0
+    }
+  }
+  if chunk > 0 {
+    var stored = machine(0, OP_STAGE_APPEND, chunk)
+    check(status() == 0 && stored == offset + chunk, "stage tail append failed")
+  }
+  total
+}
+
+fun readStagedText(total) {
+  check(total >= 0 && total <= MAX_BLOB_BYTES, "bad staged result length")
+  var out = "".utf8(), offset = 0
+  while offset < total {
+    var got = machine(0, OP_READ_RESULT, offset)
+    check(status() == 0 && got > 0 && got <= SCRATCH_BYTES, "result chunk read failed")
+    var i = 0
+    while i < got {
+      out.u8(machine.readByte(i))
+      i = i + 1
+    }
+    offset = offset + got
+  }
+  out.utf8()
+}
+
+fun send(target, method, input, arg) {
+  if input == KIND_EMPTY {
+    return machine(target, method, 0)
+  }
+  if input == KIND_WORD {
+    return machine(target, method, arg)
+  }
+  if input == KIND_TEXT {
+    var raw = arg.utf8()
+    var n = raw.size()
+    if n > 0 && n <= SCRATCH_BYTES {
+      var i = 0
+      for c in raw { machine.writeByte(i, c); i = i + 1 }
+      return machine(target, method | FLAG_TEXT, n)
+    }
+    stageText(raw)
+    return machine(target, method | FLAG_STAGED_TEXT, n)
+  }
+  throw "unsupported DiskAdmin wire input"
+}
+
+fun signature(entry) {
+  var method = entry & 65535
+  var input = (entry >> 16) & 255
+  var output = (entry >> 24) & 255
+  check(method > 1, "unexpected RPC method")
+  {method, input, output}
+}
+
+# Shape-cached interface table keyed by interface spelling.
+var interfaces = {=>}, negotiations = 0
+var makeEndpoint = null
+
+fun wrapOutput(output, result) {
+  if output == KIND_EMPTY { return null }
+  if output == KIND_WORD { return result }
+  if output == KIND_TEXT { return readStagedText(result) }
+  makeEndpoint(result)
+}
+
+fun endpoint(handle) {
+  machine(handle, 0, -1)
+  check(status() == 0, "unknown endpoint")
+  var key = spelling()
+  if !interfaces.has(key) {
+    var slots = {=>}, ordinal = 0
+    while true {
+      var entry = machine(handle, 0, ordinal)
+      if status() == ERR_UNKNOWN { break }
+      check(status() == 0, "discovery failed")
+      slots[spelling()] = entry
+      ordinal = ordinal + 1
+    }
+    var direct = shape((name, setter) -> do {
+      if setter { throw "RPC setters are unsupported" }
+      if name == "release" { return target -> machine(target, 1, 0) }
+      if !slots.has(name) { throw "unknown RPC: " + name }
+      negotiations = negotiations + 1
+      var {method, input, output} = signature(slots[name])
+      if input == KIND_EMPTY {
+        return target -> do {
+          var result = send(target, method, input, null)
+          if status() != 0 { return null }
+          wrapOutput(output, result)
+        }
+      }
+      (target, arg) -> do {
+        var result = send(target, method, input, arg)
+        if status() != 0 { return null }
+        wrapOutput(output, result)
+      }
+    })
+    interfaces[key] = {direct, slots}
+  }
+  interfaces[key].direct.create(handle)
+}
+
+makeEndpoint = endpoint
+
+fun using(cap, fn) {
+  if cap eq null { throw "cannot use null capability" }
+  defer { cap.release() }
+  fn(cap)
+}
+
+# ============================================================================
+# Parsing DiskAdmin/1 wire payloads
+# ============================================================================
+
+fun splitLines(text) {
+  var rows = [], cur = "".utf8()
+  for b in text.utf8() {
+    if b == 10 {
+      if cur.size() > 0 { rows.push(cur.utf8()); cur = "".utf8() }
+    } else if b != 13 {
+      cur.u8(b)
+    }
+  }
+  if cur.size() > 0 { rows.push(cur.utf8()) }
+  rows
+}
+
+fun splitFields(line, sep) {
+  var fields = [], cur = "".utf8()
+  for b in line.utf8() {
+    if b == sep {
+      fields.push(cur.utf8())
+      cur = "".utf8()
+    } else {
+      cur.u8(b)
+    }
+  }
+  fields.push(cur.utf8())
+  fields
+}
+
+fun parseInt(s) {
+  var n = 0, neg = false, i = 0
+  for b in s.utf8() {
+    if i == 0 && b == 45 {
+      neg = true
+    } else if b >= 48 && b <= 57 {
+      n = n * 10 + (b - 48)
+    }
+    i = i + 1
+  }
+  if neg { -n } else { n }
+}
+
+fun parseDisks(raw) {
+  if raw eq null { return [] }
+  var items = []
+  for line in splitLines(raw) {
+    var parts = splitFields(line, 124) # '|'
+    if parts.size() >= 8 {
+      items.push({
+        id: parseInt(parts[0]),
+        kind: parts[1],
+        mib: parseInt(parts[2]),
+        blkSize: parseInt(parts[3]),
+        readOnly: parts[4] == "1",
+        isRoot: parts[5] == "1",
+        hasGpt: parts[6] == "1",
+        partCount: parseInt(parts[7])
+      })
+    }
+  }
+  items
+}
+
+fun parseInspect(raw) {
+  var info = { hasGpt: false, firstUsable: 0, lastUsable: 0, parts: [], frees: [] }
+  if raw eq null { return info }
+  for line in splitLines(raw) {
+    var p = splitFields(line, 124)
+    if p.size() >= 10 && p[0] == "DISK" {
+      info.hasGpt = p[7] == "1"
+      info.firstUsable = parseInt(p[8])
+      info.lastUsable = parseInt(p[9])
+    } else if p.size() >= 7 && p[0] == "PART" {
+      info.parts.push({
+        index: parseInt(p[1]),
+        name: p[2],
+        partType: p[3],
+        firstLba: parseInt(p[4]),
+        lastLba: parseInt(p[5]),
+        mib: parseInt(p[6])
+      })
+    } else if p.size() >= 4 && p[0] == "FREE" {
+      info.frees.push({
+        firstLba: parseInt(p[1]),
+        lastLba: parseInt(p[2]),
+        mib: parseInt(p[3])
+      })
+    }
+  }
+  info
+}
+
+# ============================================================================
+# Declarative Wisp view primitives
+# ============================================================================
+
+fun button(label, variant, disabled, action) = {
+  kind: :button,
+  label: label,
+  variant: variant,
+  disabled: disabled,
+  onClick: action
+}
+
+fun pill(label, tone) = {
+  kind: :pill,
+  label: label,
+  tone: tone
+}
+
+fun isProtected(disk) = disk eq null || disk.isRoot || disk.readOnly
+
+fun toneForType(partType) {
+  if partType == "EFI" { return :accent }
+  if partType == "RbtOsRoot" { return :ok }
+  if partType == "Linux" { return :info }
+  if partType == "FREE" { return :muted }
+  :secondary
+}
+
+fun diskCard(disk, selectedId, onSelect) {
+  var badges = []
+  if disk.isRoot { badges.push(pill("ROOT (protected)", :danger)) }
+  if disk.readOnly { badges.push(pill("RO", :warn)) }
+  badges.push(pill(if disk.hasGpt then "GPT" else "RAW", if disk.hasGpt then :ok else :muted))
+
+  {
+    kind: :card,
+    selected: disk.id == selectedId,
+    title: disk.kind + " #" + disk.id,
+    subtitle: disk.mib + " MiB  ·  " + disk.blkSize + " B/blk  ·  " + disk.partCount + " part(s)",
+    badges: badges,
+    onClick: () -> onSelect(disk.id)
+  }
+}
+
+fun partitionBar(inspect, widthPx) {
+  var span = inspect.lastUsable - inspect.firstUsable + 1
+  if !inspect.hasGpt || span <= 0 {
+    return { kind: :partitionBar, width: widthPx, segments: [] }
+  }
+  var segs = []
+  for p in inspect.parts {
+    var len = p.lastLba - p.firstLba + 1
+    segs.push({
+      kind: :segment,
+      label: if p.name == "" then p.partType else p.name,
+      partType: p.partType,
+      tone: toneForType(p.partType),
+      fraction: len / span,
+      mib: p.mib,
+      index: p.index
+    })
+  }
+  for f in inspect.frees {
+    var len = f.lastLba - f.firstLba + 1
+    segs.push({
+      kind: :segment,
+      label: "Free " + f.mib + "M",
+      partType: "FREE",
+      tone: :muted,
+      fraction: len / span,
+      mib: f.mib,
+      index: -1
+    })
+  }
+  {
+    kind: :partitionBar,
+    width: widthPx,
+    segments: segs
+  }
+}
+
+fun findDisk(disks, diskId) {
+  for d in disks {
+    if d.id == diskId { return d }
+  }
+  null
+}
+
+fun diskManagerView(env, state) {
+  var compact = state.width < 520
+  var admin = env.resolve("disk_admin")
+  defer {
+    if admin neq null { admin.release() }
+  }
+
+  var loadAll = () -> do {
+    state.disks = parseDisks(admin.list_disks())
+    if state.selectedDiskId < 0 && state.disks.size() > 0 {
+      state.selectedDiskId = state.disks[0].id
+    }
+    if state.selectedDiskId >= 0 {
+      state.inspect = parseInspect(admin.inspect_disk(state.selectedDiskId))
+    }
+    state.status = "Synced " + state.disks.size() + " disk(s)"
+  }
+
+  var selectDisk = id -> do {
+    state.selectedDiskId = id
+    state.selectedPart = -1
+    state.confirmAction = ""
+    state.confirmLabel = ""
+    state.inspect = parseInspect(admin.inspect_disk(id))
+    state.status = "Selected disk #" + id
+  }
+
+  var stageConfirm = (actionKey, label) -> do {
+    state.confirmAction = actionKey
+    state.confirmLabel = label
+    state.status = "Confirm: " + label
+  }
+
+  var cancelConfirm = () -> do {
+    state.confirmAction = ""
+    state.confirmLabel = ""
+    state.status = "Cancelled"
+  }
+
+  var commitConfirm = () -> do {
+    var disk = findDisk(state.disks, state.selectedDiskId)
+    if isProtected(disk) {
+      state.confirmAction = ""
+      state.confirmLabel = ""
+      state.status = "Denied: disk is protected (ROOT or RO)"
+      return null
+    }
+    var rc = -1
+    if state.confirmAction == "init_gpt" {
+      rc = admin.init_gpt(disk.id)
+    } else if state.confirmAction == "new_efi" {
+      rc = admin.create_partition(disk.id + "|0|64|EFI|ESP")
+    } else if state.confirmAction == "new_root" {
+      var freeMiB = 64
+      if state.inspect.frees.size() > 0 { freeMiB = state.inspect.frees[0].mib }
+      rc = admin.create_partition(disk.id + "|0|" + freeMiB + "|ROOT|RBTOS-ROOT")
+    } else if state.confirmAction == "format_fat32" {
+      rc = admin.format_fat32(disk.id + "|" + state.selectedPart + "|RBTOS")
+    } else if state.confirmAction == "delete" {
+      rc = admin.delete_partition(disk.id + "|" + state.selectedPart)
+    }
+    state.confirmAction = ""
+    state.confirmLabel = ""
+    if rc >= 0 {
+      state.status = "OK (rc=" + rc + ")"
+      loadAll()
+    } else {
+      state.status = "Error (rc=" + rc + ")"
+    }
+  }
+
+  var activeDisk = findDisk(state.disks, state.selectedDiskId)
+  var locked = isProtected(activeDisk)
+  var hasPart = state.selectedPart >= 0
+
+  var diskCards = []
+  for d in state.disks {
+    diskCards.push(diskCard(d, state.selectedDiskId, selectDisk))
+  }
+
+  var partRows = []
+  for p in state.inspect.parts {
+    partRows.push({
+      kind: :row,
+      selected: p.index == state.selectedPart,
+      cells: [
+        "" + p.index,
+        p.name,
+        p.partType,
+        "" + p.firstLba,
+        "" + p.lastLba,
+        p.mib + " MiB"
+      ],
+      onClick: () -> do {
+        state.selectedPart = p.index
+        state.confirmAction = ""
+      }
+    })
+  }
+
+  var toolbar = [
+    button("Refresh", :secondary, false, loadAll),
+    button("Init GPT", :danger, locked, () -> stageConfirm("init_gpt", "Initialize GPT on disk #" + state.selectedDiskId)),
+    button("New EFI 64M", :primary, locked || !state.inspect.hasGpt, () -> stageConfirm("new_efi", "Create 64 MiB EFI partition")),
+    button("New Root", :primary, locked || !state.inspect.hasGpt, () -> stageConfirm("new_root", "Create RbtOsRoot partition")),
+    button("Format FAT32", :warn, locked || !hasPart, () -> stageConfirm("format_fat32", "Format partition #" + state.selectedPart + " as FAT32")),
+    button("Delete", :danger, locked || !hasPart, () -> stageConfirm("delete", "Delete partition #" + state.selectedPart))
+  ]
+
+  var confirmBar = if state.confirmAction == "" then null else {
+    kind: :confirmBar,
+    message: state.confirmLabel,
+    actions: [
+      button("Confirm", :danger, locked, commitConfirm),
+      button("Cancel", :secondary, false, cancelConfirm)
+    ]
+  }
+
+  {
+    kind: :window,
+    width: state.width,
+    height: state.height,
+    header: {
+      title: "Disk Manager",
+      badge: "DiskAdmin/1 · Dinah + Wisp",
+      actions: toolbar
+    },
+    sidebar: {
+      kind: :list,
+      title: "Disks",
+      layout: if compact then :stacked else :column,
+      emptyText: "No disks exported by DiskAdmin/1",
+      items: diskCards
+    },
+    body: {
+      kind: :panel,
+      bar: partitionBar(state.inspect, state.width - (if compact then 24 else 230)),
+      table: {
+        kind: :table,
+        columns: ["#", "Name", "Type", "Start LBA", "End LBA", "Size"],
+        emptyText: if state.inspect.hasGpt then "No partitions on disk" else "Unpartitioned disk (click Init GPT)",
+        rows: partRows
+      }
+    },
+    drawer: confirmBar,
+    footer: {
+      text: "shape-cached CapRpc · 0 ambient disk access · ROOT/RO write-locked",
+      status: state.status
+    }
+  }
+}
+
+# ============================================================================
+# Entry: verify initial shape-cached view construction
+# ============================================================================
+
+var root = endpoint(0)
+var viewState = {
+  width: 760,
+  height: 480,
+  disks: [],
+  selectedDiskId: -1,
+  selectedPart: -1,
+  inspect: { hasGpt: false, firstUsable: 0, lastUsable: 0, parts: [], frees: [] },
+  confirmAction: "",
+  confirmLabel: "",
+  status: "Ready"
+}
+using(root.resolve("disk_admin"), admin -> do {
+  viewState.disks = parseDisks(admin.list_disks())
+  if viewState.disks.size() > 0 {
+    viewState.selectedDiskId = viewState.disks[0].id
+    viewState.inspect = parseInspect(admin.inspect_disk(viewState.selectedDiskId))
+  }
+  viewState.status = "Synced " + viewState.disks.size() + " disk(s)"
+})
+var tree = diskManagerView(root, viewState)
+tree.sidebar.items.size()

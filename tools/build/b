@@ -4701,7 +4701,14 @@ def trim(older_h=2.0, dry=False):
     return freed
 
 
-GPU_DIR = Path(os.environ.get("B_GPU_DIR") or (ROOT / "gpu" if (ROOT / "gpu/src").is_dir() else ROOT.parent / "gpu"))
+GPU_DIR = Path(
+    os.environ.get("B_GPU_DIR")
+    or (
+        ROOT.parent / "rbt-gpu"
+        if (ROOT.parent / "rbt-gpu/src").is_dir()
+        else (ROOT / "gpu" if (ROOT / "gpu/src").is_dir() else ROOT.parent / "gpu")
+    )
+)
 
 
 def gpu_pin(gdir=None):

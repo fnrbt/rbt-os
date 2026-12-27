@@ -28,11 +28,13 @@ os/dev.fs
 os/rt.fs
 os/pci_enum.fs
 os/virtio.fs
-os/scsi.fs
 os/ipc.fs
 os/rbo.fs
 os/rt_heap.fs
 os/proc.fs
+os/log_crash.fs
+os/log_reader.fs
+os/dinah_logs.fs
 os/buf_region_test.fs
 os/facet_lab.fs
 os/app_probe.fs
@@ -45,6 +47,7 @@ os/fwclient.fs
 os/gpu_bo.fs
 os/crypto.fs
 os/acpi_client.fs
+os/scsi.fs
 os/acpi_plat_os.fs
 os/acpi_obj.fs
 os/acpi_field.fs
@@ -98,6 +101,7 @@ os/gt_compute.fs
 os/gt_test.fs
 os/gpu_amd.fs
 os/comp_proto.fs
+os/gpu_frames.fs
 os/net.fs
 os/udp.fs
 os/ipv6.fs
@@ -293,6 +297,8 @@ os/user_process.fs
 os/shm.fs
 os/chan.fs
 os/block_cap.fs
+os/disk_part.fs
+os/disk_admin.fs
 user/nt/nt_cap_bridge.fs
 os/user_process_probe.fs
 user/libc/PalHost.fs
@@ -376,6 +382,13 @@ os/app_caps.fs
 os/hv_vmm.fs
 os/hv_manager.fs
 os/hv_compose.fs
+os/wifi.fs
+os/network_state.fs
+os/wifi_mgr.fs
+os/log_diagnostics.fs
+os/log_export.fs
+user/apps/LogsApp.fs
+user/apps/NetworkApp.fs
 user/home/OsPanel.fs
 user/home/DesktopHome.fs
 user/home/Home.fs
@@ -387,8 +400,7 @@ os/ap.fs
 os/linetest.fs
 os/power.fs
 os/xhci_recovery.fs
-# Wi-Fi (track WF): class contract, 802.11 layer proc, AX211 driver, test client
-os/wifi.fs
+# Wi-Fi (track WF): 802.11 layer proc, AX211/7265D driver, test client
 os/wlan.fs
 os/wpa.fs
 os/iwl.fs
@@ -402,4 +414,10 @@ user/boxes/BoxProbe.fs
 user/dinah/Ring0Dinah.fs
 user/dinah/Ring0DinahProbe.fs
 os/boot_ext_desktop.fs
+# SSH-2 server (rbt-ssh + Root Dinah REPL, TCP port 22)
+../rbt-ssh/Types.fs
+../rbt-ssh/Crypto.fs
+../rbt-ssh/Packet.fs
+../rbt-ssh/RbtServer.fs
+os/sshd.fs
 os/kernel.fs

@@ -19,7 +19,7 @@ public sealed partial class WorkbenchControl
     private Window? hostWindow;
     private Task? initializationTask;
     private Task? disposalTask;
-    private readonly Dictionary<SessionModel, (Action Clear, Action<ProgressUpdate> Progress)> sessionUiHandlers = [];
+    private readonly Dictionary<SessionModel, Action<ProgressUpdate>> progressHandlers = [];
 
     private Window HostWindow => hostWindow ?? TopLevel.GetTopLevel(this) as Window
         ?? throw new InvalidOperationException("Attach the workbench to an Avalonia Window before using dialog or platform operations.");
@@ -192,7 +192,13 @@ public sealed partial class WorkbenchControl
         finally
         {
             closingInProgress = false;
-            if (!windowClosed) RefreshState();
+            if (!windowClosed)
+            {
+                if (persistencePending) SchedulePersistence();
+                ArmAutoSave();
+                ResumeExternalChecks();
+                RefreshState();
+            }
         }
     }
 
@@ -213,7 +219,8 @@ public sealed partial class WorkbenchControl
         IsEnabled = false;
         ++commandRequestVersion;
         windowCancellation.Cancel();
-        outputTimer.Stop(); autoSaveTimer.Stop(); completionTimer.Stop(); persistenceTimer.Stop();
+        autoSaveTimer.Stop(); completionTimer.Stop(); persistenceTimer.Stop();
+        foreach (var tab in trackedDocuments.Keys) UntrackDocument(tab);
         Completion?.Close();
         commandFormCancellation?.Cancel();
         commandFormCancellation?.Dispose();
@@ -283,14 +290,18 @@ public sealed partial class WorkbenchControl
 
     private void RemoveRecovery(Guid id)
     {
-        if (hostingOptions.EnablePersistence) recovery.Remove(id);
+        if (!hostingOptions.EnablePersistence) return;
+        recovery.Remove(id);
+        pendingRecovery.RemoveWhere(tab => tab.RecoveryId == id && !tab.File.IsDirty);
+        if (pendingRecovery.Count == 0) autoSaveTimer.Stop();
     }
 
     private void DetachSessionUi(SessionModel session)
     {
-        if (!sessionUiHandlers.Remove(session, out var handlers)) return;
-        session.Engine.ConsoleCleared -= handlers.Clear;
-        session.Engine.ProgressChanged -= handlers.Progress;
+        session.OutputAvailable -= OnOutput;
+        session.PropertyChanged -= OnSessionPropertyChanged;
+        session.Files.CollectionChanged -= OnFilesChanged;
+        if (progressHandlers.Remove(session, out var handler)) session.Engine.ProgressChanged -= handler;
     }
 
     internal void HandleHostKeyDown(KeyEventArgs args) => OnWindowKeyDown(this, args);
@@ -302,6 +313,7 @@ public sealed partial class WorkbenchControl
         DetachHostWindow();
         hostWindow = window;
         window.Activated += OnHostActivated;
+        UpdateFileWatchers();
         if (managesWindow)
         {
             window.PropertyChanged += OnHostPropertyChanged;
@@ -313,6 +325,7 @@ public sealed partial class WorkbenchControl
     private void DetachHostWindow()
     {
         if (hostWindow is null) return;
+        StopFileWatchers();
         hostWindow.Activated -= OnHostActivated;
         hostWindow.PropertyChanged -= OnHostPropertyChanged;
         hostWindow.PositionChanged -= OnHostPositionChanged;
@@ -321,7 +334,9 @@ public sealed partial class WorkbenchControl
 
     private async void OnHostActivated(object? sender, EventArgs args)
     {
-        if (initialized && !windowClosed) await GuardAsync(CheckExternalFilesAsync);
+        if (!initialized || windowClosed) return;
+        UpdateFileWatchers();
+        await GuardAsync(CheckExternalFilesAsync);
     }
 
     private void OnHostPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs args)

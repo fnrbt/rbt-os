@@ -334,7 +334,7 @@ if [[ $mode = linux ]]; then
     grep -aqF "Linux $driver PASS" "$log"
 else
     grep -aE '\[E1000\]|\[ND|\[NET nd0\]' "$log"
-    grep -aqF "[E1000] $chip polling" "$log"
+    grep -aqE "\\[E1000\\] $chip irq (intx|msi)" "$log"
     grep -aiqF "mac $mac" "$log"
     for marker in 'link up mbps=1000' 'dhcp lease 10.0.2.15 router 10.0.2.2' 'arp gateway ' \
                   'ping summary 4/4' "tcp connect 10.0.2.2:$port" 'tcp bulk sent=262144 recv=262144 errors=0 ' 'TEST PASS'; do

@@ -1,7 +1,7 @@
 [<AutoOpen>]
 module E1000
 
-// Intel copper, queue zero, legacy descriptors. The poller owns both
+// Intel copper, queue zero, legacy descriptors. The driver owns both
 // rings and their references. PCH LAN shares its PHY with the Intel ME.
 type private Adapter = PciCopper of IoPort | I82544GC of IoPort | I82574L | I219
 
@@ -51,6 +51,12 @@ type private E1000State = {
     multicast: int[]
     mutable rxMode: int
     mutable stalledAt: Deadline
+    irq: IrqWait
+    mutable route: int
+    mutable irqs: int
+    mutable linkWait: Event option
+    mutable phyRetry: Deadline
+    mutable phyAttempts: int
     mutable fault: int
 }
 
@@ -396,6 +402,10 @@ let private start b s =
     regWr32 regs 0x400<regoff> txControl
     regWr32 regs 0x100<regoff> s.rxMode
     regWr32 regs 0x2818<regoff> (count - 1) // RDT: one slot stays empty
+    if s.route >= 0 then pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
+    // TXDW, LSC, RXDMT0, RXO and RXT0. Every TX packet requests RS.
+    regWr32 regs 0xD0<regoff> 0xD5
+    regRd32 regs 8<regoff> |> ignore
 
 let private setRx s i h =
     s.rxBuf.[i] <- h
@@ -404,7 +414,9 @@ let private setRx s i h =
 let private receive s =
     let mutable more = true
     let mutable last = -1
-    while more do
+    let mutable budget = count
+    while more && budget > 0 do
+        budget <- budget - 1
         let i = s.rxNext
         let d = rxDesc s i
         if kRd8 d 12<bytes> &&& 1 = 0 then more <- false
@@ -432,7 +444,6 @@ let private receive s =
     if last >= 0 then
         dmaWmb ()
         regWr32 s.regs 0x2818<regoff> last
-    last >= 0
 
 let private transmit s =
     // Reclaim only after DD, not just TDH advancement: the latter does not
@@ -448,7 +459,9 @@ let private transmit s =
         s.stalledAt <- deadlineNever
     let first = s.txNext
     let mutable more = true
-    while more && next s.txNext <> s.txClean do
+    let mutable budget = count
+    while more && budget > 0 && next s.txNext <> s.txClean do
+        budget <- budget - 1
         let frame = ringTryRead s.tx
         if frame <= 0 then more <- false
         elif bufTake frame = 1 then
@@ -472,7 +485,6 @@ let private transmit s =
             s.fault <- 1
             putS "[E1000] fault: withholding TX tail after wrap\n"
         if s.fault <> 1 then regWr32 s.regs 0x3818<regoff> s.txNext
-    first <> s.txNext
 
 let private control s word =
     let op = word >>> 24
@@ -480,7 +492,7 @@ let private control s word =
     if op = ndCtlStats || op = ndCtlFeatures then
         let mpc = regRd32 s.regs 0x4010<regoff>
         if mpc > 0 then s.rxDrops <- s.rxDrops + mpc
-        ndDrvStatsX s.evt s.received s.sent s.rxDrops s.txDrops 0 0 0 0 0 ndCapMulticastHash |> ignore
+        ndDrvStatsX s.evt s.received s.sent s.rxDrops s.txDrops s.irqs 0 0 0 0 ndCapMulticastHash |> ignore
     elif op = ndCtlMcAdd then
         // MO=0 uses the top ten destination bits on the 32-word PCH MTA.
         let hash = if isPch s.adapter then (arg &&& 4095) >>> 2 else arg &&& 4095
@@ -516,26 +528,36 @@ let private pchLink regs speed full =
         releaseMdio regs
         configured
 
-let private checkLink s =
-    let st = regRd32 s.regs 8<regoff>
+let private checkLink s online =
+    let st = if online then regRd32 s.regs 8<regoff> else 0
     let speed =
         if st = -1 || st &&& 2 = 0 then 0
         elif st &&& 0x80 <> 0 then 1000
         elif st &&& 0x40 <> 0 then 100
         else 10
-    if speed <> s.speed &&
-       (speed = 0 || not (isPch s.adapter) || pchLink s.regs speed (st &&& 1 <> 0)) &&
-       ndDrvLink s.evt (if speed = 0 then 0 else 1) speed = 1 then
-        s.speed <- speed
+    let publishing = s.linkWait.IsSome
+    s.linkWait <- None
+    s.phyRetry <- deadlineNever
+    if speed <> s.speed then
+        let configured = speed = 0 || not (isPch s.adapter) || publishing || pchLink s.regs speed (st &&& 1 <> 0)
+        if configured then
+            s.linkWait <- ndLinkWait s.evt (if speed = 0 then 0 else 1) speed
+            if s.linkWait.IsNone then s.speed <- speed
+        elif s.phyAttempts < 3 then
+            // ME can hold SWFLAG across LSC. Retry this negotiation only;
+            // an idle, unplugged port has no link deadline.
+            s.phyAttempts <- s.phyAttempts + 1
+            s.phyRetry <- deadlineInMs 100L<ms>
+        else putS "[E1000] PHY link configuration failed\n"
 
 // Linux e1000_clean_tx_irq / e1000e: require outstanding work, lack of
 // progress and no flow-control pause. New posts cannot extend the deadline.
 let private txHung s =
     let st = regRd32 s.regs 8<regoff>
-    if s.speed <= 0 || s.txClean = s.txNext || st = -1 || st &&& 2 = 0 || st &&& 0x10 <> 0 then
+    if s.speed <= 0 || s.txClean = s.txNext || st = -1 || st &&& 2 = 0 then
         s.stalledAt <- deadlineNever
         false
-    elif deadlineIsNever s.stalledAt then
+    elif deadlineIsNever s.stalledAt || (deadlinePassed s.stalledAt && st &&& 0x10 <> 0) then
         let timeout = if s.speed = 10 then 16000L<ms> elif s.speed = 100 then 10000L<ms> else 1000L<ms>
         s.stalledAt <- deadlineInMs timeout
         false
@@ -594,45 +616,71 @@ let private recover b lo hi s =
         else
             start b s
             if isPch s.adapter then s.speed <- -1
-            checkLink s
+            s.linkWait <- None
+            s.phyAttempts <- 0
+            checkLink s true
             putS "[E1000] TX watchdog recovered\n"
             true
 
-let private poll b lo hi s =
-    let ctl = Recv s.ctl
-    let mutable linkAt = deadlineInMs 0L<ms>
+let private run b lo hi s =
+    let ctl = RingReadable s.ctl
+    let busy = Choose(Wrap(WaitIrq s.irq, fun _ -> 2), ctl)
+    let tx = RingReadable s.tx
+    let work = Choose(busy, tx)
+    let offline = Choose(ctl, tx)
     let mutable online = true
+    let mutable initial = true
+    let mutable delivered = false
     while true do
-        let tick = deadlinePassed linkAt
-        if tick then
-            if online then checkLink s
-            elif s.speed <> 0 && ndDrvLink s.evt 0 0 = 1 then s.speed <- 0
-            linkAt <- deadlineInMs 100L<ms>
-        if not online then
+        // Acknowledge before draining. The NIC stays enabled; any later
+        // assertion increments the counted wait, even before we block.
+        let irq = online && (delivered || irqConsume s.irq)
+        delivered <- false
+        if irq then s.irqs <- s.irqs + 1
+        let cause = if irq then regRd32 s.regs 0xC0<regoff> else 0
+        if irq && s.route >= 0 then ioapicRearmIntx s.route s.irq
+        if initial || cause &&& 4 <> 0 then
+            s.phyAttempts <- 0
+            s.linkWait <- None
+            checkLink s online
+        elif s.linkWait.IsSome || deadlinePassed s.phyRetry then checkLink s online
+        initial <- false
+        let word = ringTryRead s.ctl
+        if word > 0 && (online || word >>> 24 = ndCtlStats) then control s word
+        if online then
+            receive s
+            transmit s
+            if txHung s then
+                online <- recover b lo hi s
+                if not online then
+                    if s.route >= 0 then ioapicUnbindIntx s.route s.irq
+                    s.stalledAt <- deadlineNever
+                    checkLink s false
+                    putS "[E1000] reset failed, DMA stopped\n"
+        else
             let h = ringTryRead s.tx
             if h > 0 && bufTake h = 1 then
                 bufRelease h
                 s.txDrops <- s.txDrops + 1
-        let received = online && receive s
-        let posted = online && transmit s
-        if tick && online && txHung s then
-            online <- recover b lo hi s
-            if not online then putS "[E1000] reset failed, DMA stopped\n"
-        // Bound latency without keeping a core runnable on an idle link.
-        let word =
-            if received || posted then
-                yieldProc ()
-                ringTryRead s.ctl
-            else syncUntil ctl (deadlineInMs 1L<ms>)
-        if word > 0 && (online || word >>> 24 = ndCtlStats) then control s word
+        let more = online && (kRd8 (rxDesc s s.rxNext) 12<bytes> &&& 1 <> 0 ||
+                              (s.txClean <> s.txNext && kRd8 (txDesc s s.txClean) 12<bytes> &&& 1 <> 0))
+        if more then yieldProc ()
+        else
+            let wait = if not online then offline elif next s.txNext = s.txClean then busy else work
+            let evt = match s.linkWait with Some e -> Choose(e, wait) | None -> wait
+            // WaitIrq consumes the delivery. Handle it at the next pass,
+            // including the INTx acknowledgement owed to the shared line.
+            delivered <- syncUntil evt (deadlineEarliest s.stalledAt s.phyRetry) = 2
 
-let private attach port b regs adapter lo hi multicast fault =
+let private attach port acpi b regs adapter lo hi multicast fault =
     let s =
         { adapter = adapter; regs = regs; desc = dmaPagesTry 1<pages>
           tx = ringCreate 256; rx = ringCreate 256; ctl = ringCreate 16; evt = ringCreate 16
           rxBuf = Array.zeroCreate count; txBuf = Array.zeroCreate count
           rxNext = 0; discarding = false; txNext = 0; txClean = 0; speed = -1
           multicast = multicast; rxMode = rxControl; stalledAt = deadlineNever; fault = fault
+          irq = irqWaitAlloc (); route = -1; irqs = 0; linkWait = None
+          phyRetry = deadlineNever; phyAttempts = 0
           received = 0; sent = 0; rxDrops = 0; txDrops = 0 }
     let mutable ready = dmaBufValid s.desc && s.tx <> 0 && s.rx <> 0 && s.ctl <> 0 && s.evt <> 0
     let mutable i = 0
@@ -642,17 +690,26 @@ let private attach port b regs adapter lo hi multicast fault =
         else
             setRx s i frame
             i <- i + 1
+    if ready && not (msiProgram b (irqWaitVector s.irq) bspLapicId) then
+        let route = pciIntxRoute acpi b
+        if ioapicBindIntx route s.irq then s.route <- route
+        else
+            ready <- false
+            putS "[E1000] no usable interrupt route\n"
     if ready && ndDrvRegister port ndKindE1000 ndCapMulticastHash 1500 (int b) lo hi s.tx s.rx s.ctl s.evt = 1 then
         start b s
-        if isPch adapter then putS "[E1000] I219 polling\n"
-        elif isPcie adapter then putS "[E1000] 82574L polling\n"
-        elif is82544 adapter then putS "[E1000] 82544GC polling\n"
-        elif pciRd16 b 2<regoff> = 0x100F then putS "[E1000] 82545EM polling\n"
-        else putS "[E1000] 82540EM polling\n"
+        if isPch adapter then putS "[E1000] I219"
+        elif isPcie adapter then putS "[E1000] 82574L"
+        elif is82544 adapter then putS "[E1000] 82544GC"
+        elif pciRd16 b 2<regoff> = 0x100F then putS "[E1000] 82545EM"
+        else putS "[E1000] 82540EM"
+        putS (if s.route >= 0 then " irq intx\n" else " irq msi\n")
         if fault = 1 then putS "[E1000] fault: withholding TX tail\n"
-        poll b lo hi s
+        run b lo hi s
     else
         // The NIC has never owned a descriptor on this path.
+        if s.route >= 0 then ioapicUnbindIntx s.route s.irq
+        irqWaitFree s.irq true |> ignore
         for j in 0 .. i - 1 do bufRelease s.rxBuf.[j]
         dmaFree s.desc
         ndDrvFreeRings s.tx s.rx s.ctl s.evt
@@ -669,7 +726,7 @@ let private powerUp b =
             delayUs 10000
         pciRd16 b off &&& 3 = 0
 
-let private e1000Proc (port, _, (b: Bdf, adapter, fault)) =
+let private e1000Proc (port, acpi, (b: Bdf, adapter, fault)) =
     bufCapStrict ()
     if not (powerUp b) then putS "[E1000] D0 failed\n"
     else
@@ -685,7 +742,7 @@ let private e1000Proc (port, _, (b: Bdf, adapter, fault)) =
             else
                 let multicast = Array.zeroCreate<int> (if isPch adapter then 32 else 128)
                 if not (configureLink regs adapter lo hi multicast true) then putS "[E1000] PHY setup failed\n"
-                else attach port b regs adapter lo hi multicast fault
+                else attach port acpi b regs adapter lo hi multicast fault
 
 let private findAdapter () =
     // One service port. Preserve mixed-system priority, and only bind
@@ -722,12 +779,12 @@ let private findAdapter () =
         i <- pciFindClass 2 0 0 (i + 1)
     device
 
-let e1000Boot port =
+let e1000Boot port acpi =
     let device = findAdapter ()
     let entry = device |> Option.map (fun (b, adapter) ->
         let key = fwcfgFind "opt/fsc/e1000_fault"
         if key <> 0 then fwcfgSel key
         let fault = if key <> 0 then fwcfgByte () - 48 else 0
         b, adapter, fault)
-    let p = ndSpawnRouted "e1000" port None entry e1000Proc
+    let p = ndSpawnRouted "e1000" port acpi entry e1000Proc
     if device.IsSome && p = 0<pid> then kernelPanic "e1000 wiring"

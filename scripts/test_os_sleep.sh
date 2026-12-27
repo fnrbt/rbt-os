@@ -6,6 +6,7 @@ set -u
 ROOT=${ROOT:-$(pwd)}   # run from the repo root
 W="$ROOT/models/gpu/runs/test-os-sleep-$$"
 rm -rf "$W"; mkdir -p "$W"
+QEMU_EXTRA="${QEMU_EXTRA:-} -fw_cfg name=opt/fsc/boot-tests,string=1" \
 WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${TIMEOUT:-120} \
   SEED_STATE=$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json \
   bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1

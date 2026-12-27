@@ -285,13 +285,18 @@ module Sta =
                 else links.[id] <- (mac, phy, true)
                 updateHome ()
                 ok)
-            fw.On(Grp.LONG, 0x2c, fun c -> expect c 64; ok)
+            fw.On(Grp.LONG, 0x2c, fun c -> expect c (if trans.Opts.Iwl7000 then 48 else 64); ok)
             fw.On(Grp.LONG, 0x18, fun c ->
-                expect c 48
+                expect c (if trans.Opts.Iwl7000 then 44 else 48)
                 let d = c.Data
                 let id = Le.u8 d 16
                 if d.[0] = 0uy then
-                    let sta = { Id = id; LinkId = Le.u8 d 4; Addr = d.[8..13]; Type = Le.u8 d 35
+                    let addr = d.[8..13]
+                    let staType =
+                        if trans.Opts.Iwl7000 then
+                            if Le.u8 d 4 = 4 || Mac.isGroup addr || Array.forall ((=) 0uy) addr then 4 else 0
+                        else Le.u8 d 35
+                    let sta = { Id = id; LinkId = Le.u8 d 4; Addr = addr; Type = staType
                                 Mfp = false; Aid = Le.u16 d 36; TxDisabled = false }
                     stas.[id] <- sta
                     if sta.Type = 0 && not (Mac.isGroup sta.Addr) then
@@ -540,10 +545,11 @@ module Sta =
             for s in 0 .. 15 do
                 oper.U32(match stas.TryGetValue s with | true, st when st.Type = 0 -> beaconEnergy | _ -> 0u) |> ignore
         if fh then
-            // STATISTICS_NTFY_API_S_VER_13
+            // STATISTICS_NTFY_API_S_VER_10 (7265D: 684 B) / VER_13 (826x: 564 B)
             fw.On(Grp.LONG, 0x9c, fun c ->
                 expect c 4
-                let snapshot = Array.zeroCreate<byte> 564
+                let size = if trans.Opts.Iwl7000 then (if fw.Ucode.HasCapa 68 then 760 else 684) else 564
+                let snapshot = Array.zeroCreate<byte> size
                 Le.put32 snapshot 0 (Le.u32 c.Data 0 &&& 1u)
                 Le.put32 snapshot 476 beacons
                 snapshot.[492] <- byte beaconEnergy

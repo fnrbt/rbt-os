@@ -6,6 +6,7 @@
  *   - FileChooser (open / save -> returns granted virtio-fs relative path)
  *   - OpenURI (http:// / https:// only, rejects shell/control chars)
  *   - Clipboard (get / set, bounded <= 256 KiB)
+ *   - Audio PCM (submit / drain, bounded <= 256 KiB per frame)
  */
 
 #define _GNU_SOURCE
@@ -517,6 +518,11 @@ static int rbt_portal_uri_req_cb(const char *key, const char *val,
 typedef struct rbt_portal_clip_ctx {
     bool seen_mime;
     bool seen_data;
+    char *mime_out;
+    size_t mime_cap;
+    char *data_out;
+    size_t data_cap;
+    size_t *data_len_out;
 } rbt_portal_clip_ctx_t;
 
 static int rbt_portal_clip_cb(const char *key, const char *val,
@@ -527,6 +533,10 @@ static int rbt_portal_clip_cb(const char *key, const char *val,
             rbt_portal_has_ctl_chars(val, val_len, false)) {
             return -1;
         }
+        if (ctx->mime_out && val_len + 1u <= ctx->mime_cap) {
+            memcpy(ctx->mime_out, val, val_len);
+            ctx->mime_out[val_len] = '\0';
+        }
         ctx->seen_mime = true;
         return 0;
     }
@@ -536,6 +546,13 @@ static int rbt_portal_clip_cb(const char *key, const char *val,
         }
         if (rbt_portal_has_ctl_chars(val, val_len, true)) {
             return -1;
+        }
+        if (ctx->data_out && val_len + 1u <= ctx->data_cap) {
+            memcpy(ctx->data_out, val, val_len);
+            ctx->data_out[val_len] = '\0';
+        }
+        if (ctx->data_len_out) {
+            *ctx->data_len_out = val_len;
         }
         ctx->seen_data = true;
         return 0;
@@ -601,12 +618,32 @@ int rbt_portal_validate_request(uint16_t msg_type, const uint8_t *payload,
         return -1;
     }
     case RBT_CTL_PORTAL_CLIPBOARD_SET: {
-        rbt_portal_clip_ctx_t ctx = {false, false};
+        rbt_portal_clip_ctx_t ctx = {false, false, NULL, 0u, NULL, 0u, NULL};
         if (rbt_portal_parse_json_obj(payload, len, RBT_CLIPBOARD_MAX_BYTES,
                                       true, rbt_portal_clip_cb, &ctx) != 0 ||
             !ctx.seen_data) {
             if (err_out) {
                 *err_out = "invalid_clipboard_set_request";
+            }
+            return -1;
+        }
+        return 0;
+    }
+    case RBT_CTL_AUDIO_PCM_SUBMIT: {
+        rbt_audio_pcm_hdr_t ahdr;
+        if (rbt_audio_decode_pcm_hdr(payload, len, &ahdr) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_audio_pcm_submit";
+            }
+            return -1;
+        }
+        return 0;
+    }
+    case RBT_CTL_AUDIO_PCM_DRAIN: {
+        uint32_t stream_id = 0u;
+        if (rbt_audio_decode_drain_req(payload, len, &stream_id) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_audio_drain_request";
             }
             return -1;
         }
@@ -647,12 +684,23 @@ int rbt_portal_validate_response(uint16_t req_type, uint16_t resp_type,
         return 0;
     }
     case RBT_CTL_PORTAL_CLIPBOARD_GET: {
-        rbt_portal_clip_ctx_t ctx = {false, false};
+        rbt_portal_clip_ctx_t ctx = {false, false, NULL, 0u, NULL, 0u, NULL};
         if (rbt_portal_parse_json_obj(payload, len, RBT_CLIPBOARD_MAX_BYTES,
                                       true, rbt_portal_clip_cb, &ctx) != 0 ||
             !ctx.seen_data) {
             if (err_out) {
                 *err_out = "invalid_clipboard_response";
+            }
+            return -1;
+        }
+        return 0;
+    }
+    case RBT_CTL_AUDIO_PCM_SUBMIT:
+    case RBT_CTL_AUDIO_PCM_DRAIN: {
+        rbt_audio_status_resp_t st;
+        if (rbt_audio_decode_status_resp(payload, len, &st) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_audio_response";
             }
             return -1;
         }
@@ -711,6 +759,288 @@ int rbt_portal_serve_one_fd(int client_fd, int host_fd) {
 
     rc = rbt_portal_send_frame(client_fd, resp_type, resp_payload, resp_len);
     free(resp_payload);
+    return rc;
+}
+
+/* ---------- Bounded local clipboard & PCM audio forwarding state ---------- */
+
+typedef struct rbt_portal_clip_state {
+    bool   has_value;
+    char   mime[RBT_PORTAL_MAX_MIME_LEN + 1u];
+    char  *data;
+    size_t data_len;
+} rbt_portal_clip_state_t;
+
+typedef int (*rbt_portal_audio_sink_cb)(const rbt_audio_pcm_hdr_t *hdr,
+                                        const uint8_t *pcm,
+                                        void *ctx);
+
+typedef struct rbt_portal_audio_state {
+    uint32_t                 last_stream_id;
+    uint32_t                 last_sample_rate;
+    uint16_t                 last_channels;
+    uint16_t                 last_format;
+    uint32_t                 total_frames;
+    uint32_t                 total_bytes;
+    rbt_portal_audio_sink_cb sink_cb;
+    void                    *sink_ctx;
+} rbt_portal_audio_state_t;
+
+int rbt_portal_clip_init(rbt_portal_clip_state_t *st) {
+    if (!st) {
+        return -1;
+    }
+    memset(st, 0, sizeof(*st));
+    st->data = (char *)malloc(RBT_CLIPBOARD_MAX_BYTES + 1u);
+    if (!st->data) {
+        return -1;
+    }
+    memcpy(st->mime, "text/plain", 11u);
+    st->data[0] = '\0';
+    return 0;
+}
+
+void rbt_portal_clip_destroy(rbt_portal_clip_state_t *st) {
+    if (!st) {
+        return;
+    }
+    free(st->data);
+    st->data = NULL;
+    st->data_len = 0u;
+    st->has_value = false;
+}
+
+static int rbt_portal_json_escape_append(char *out, size_t cap, size_t *pos,
+                                         const char *src, size_t src_len) {
+    size_t i;
+    for (i = 0; i < src_len; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        const char *rep = NULL;
+        size_t rlen = 0u;
+        switch (ch) {
+        case '"':  rep = "\\\""; rlen = 2u; break;
+        case '\\': rep = "\\\\"; rlen = 2u; break;
+        case '\n': rep = "\\n";  rlen = 2u; break;
+        case '\r': rep = "\\r";  rlen = 2u; break;
+        case '\t': rep = "\\t";  rlen = 2u; break;
+        default: break;
+        }
+        if (rep) {
+            if (*pos + rlen >= cap) {
+                return -1;
+            }
+            memcpy(out + *pos, rep, rlen);
+            *pos += rlen;
+        } else {
+            if (*pos + 1u >= cap) {
+                return -1;
+            }
+            out[(*pos)++] = (char)ch;
+        }
+    }
+    out[*pos] = '\0';
+    return 0;
+}
+
+int rbt_portal_clip_set_from_json(rbt_portal_clip_state_t *st,
+                                  const uint8_t *payload, size_t len) {
+    char mime_buf[RBT_PORTAL_MAX_MIME_LEN + 1u];
+    size_t data_len = 0u;
+    rbt_portal_clip_ctx_t ctx;
+    char *tmp;
+
+    if (!st || !st->data || !payload) {
+        return -1;
+    }
+    tmp = (char *)malloc(RBT_CLIPBOARD_MAX_BYTES + 1u);
+    if (!tmp) {
+        return -1;
+    }
+    memcpy(mime_buf, "text/plain", 11u);
+    tmp[0] = '\0';
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mime_out = mime_buf;
+    ctx.mime_cap = sizeof(mime_buf);
+    ctx.data_out = tmp;
+    ctx.data_cap = RBT_CLIPBOARD_MAX_BYTES + 1u;
+    ctx.data_len_out = &data_len;
+
+    if (rbt_portal_parse_json_obj(payload, len, RBT_CLIPBOARD_MAX_BYTES,
+                                  true, rbt_portal_clip_cb, &ctx) != 0 ||
+        !ctx.seen_data) {
+        free(tmp);
+        return -1;
+    }
+    memcpy(st->mime, mime_buf, strlen(mime_buf) + 1u);
+    memcpy(st->data, tmp, data_len + 1u);
+    st->data_len = data_len;
+    st->has_value = true;
+    free(tmp);
+    return 0;
+}
+
+int rbt_portal_clip_get_json(const rbt_portal_clip_state_t *st,
+                             char *out, size_t cap) {
+    size_t pos = 0u;
+    int n;
+    if (!st || !st->data || !out || cap < 32u) {
+        return -1;
+    }
+    n = snprintf(out, cap, "{\"mime\":\"");
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    pos = (size_t)n;
+    if (rbt_portal_json_escape_append(out, cap, &pos, st->mime, strlen(st->mime)) != 0) {
+        return -1;
+    }
+    n = snprintf(out + pos, cap - pos, "\",\"data\":\"");
+    if (n < 0 || pos + (size_t)n >= cap) {
+        return -1;
+    }
+    pos += (size_t)n;
+    if (rbt_portal_json_escape_append(out, cap, &pos, st->data, st->data_len) != 0) {
+        return -1;
+    }
+    if (pos + 2u >= cap) {
+        return -1;
+    }
+    out[pos++] = '"';
+    out[pos++] = '}';
+    out[pos] = '\0';
+    return (int)pos;
+}
+
+void rbt_portal_audio_init(rbt_portal_audio_state_t *st,
+                           rbt_portal_audio_sink_cb sink_cb,
+                           void *sink_ctx) {
+    if (!st) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+    st->sink_cb = sink_cb;
+    st->sink_ctx = sink_ctx;
+}
+
+int rbt_portal_audio_handle_frame(rbt_portal_audio_state_t *st,
+                                  uint16_t msg_type,
+                                  const uint8_t *payload, size_t len,
+                                  uint8_t out[RBT_AUDIO_STATUS_RESP_SIZE],
+                                  const char **err_out) {
+    rbt_audio_status_resp_t resp;
+    if (!st || !out) {
+        if (err_out) {
+            *err_out = "invalid_audio_state";
+        }
+        return -1;
+    }
+    if (msg_type == RBT_CTL_AUDIO_PCM_SUBMIT) {
+        rbt_audio_pcm_hdr_t hdr;
+        if (rbt_audio_decode_pcm_hdr(payload, len, &hdr) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_audio_pcm_submit";
+            }
+            return -1;
+        }
+        if (st->sink_cb) {
+            if (st->sink_cb(&hdr, payload + RBT_AUDIO_HDR_SIZE, st->sink_ctx) != 0) {
+                if (err_out) {
+                    *err_out = "audio_sink_error";
+                }
+                return -1;
+            }
+        }
+        st->last_stream_id = hdr.stream_id;
+        st->last_sample_rate = hdr.sample_rate;
+        st->last_channels = hdr.channels;
+        st->last_format = hdr.format;
+        st->total_frames += hdr.frame_count;
+        st->total_bytes += hdr.pcm_bytes;
+        resp.stream_id = hdr.stream_id;
+        resp.total_frames = st->total_frames;
+        resp.total_bytes = st->total_bytes;
+        return (rbt_audio_encode_status_resp(out, &resp) == RBT_PROTO_OK) ? 0 : -1;
+    }
+    if (msg_type == RBT_CTL_AUDIO_PCM_DRAIN) {
+        uint32_t stream_id = 0u;
+        if (rbt_audio_decode_drain_req(payload, len, &stream_id) != RBT_PROTO_OK) {
+            if (err_out) {
+                *err_out = "invalid_audio_drain_request";
+            }
+            return -1;
+        }
+        resp.stream_id = stream_id;
+        resp.total_frames = st->total_frames;
+        resp.total_bytes = st->total_bytes;
+        return (rbt_audio_encode_status_resp(out, &resp) == RBT_PROTO_OK) ? 0 : -1;
+    }
+    if (err_out) {
+        *err_out = "unsupported_audio_msg_type";
+    }
+    return -1;
+}
+
+/* Serve clipboard get/set and PCM audio submit/drain directly on client_fd. */
+int rbt_portal_serve_one_local(int client_fd,
+                               rbt_portal_clip_state_t *clip,
+                               rbt_portal_audio_state_t *audio) {
+    uint16_t req_type = 0u;
+    uint8_t *req_payload = NULL;
+    uint32_t req_len = 0u;
+    const char *err = NULL;
+    int rc = 0;
+
+    if (rbt_portal_recv_frame(client_fd, &req_type, &req_payload, &req_len) != 0) {
+        return -1;
+    }
+
+    switch (req_type) {
+    case RBT_CTL_PORTAL_CLIPBOARD_SET:
+        if (!clip || rbt_portal_clip_set_from_json(clip, req_payload, req_len) != 0) {
+            rc = rbt_portal_send_err(client_fd, "invalid_clipboard_set_request");
+        } else {
+            const char *ok = "{\"ok\":true}";
+            rc = rbt_portal_send_frame(client_fd, RBT_CTL_RESP_OK, ok, (uint32_t)strlen(ok));
+        }
+        break;
+    case RBT_CTL_PORTAL_CLIPBOARD_GET:
+        if (!clip || rbt_portal_validate_request(req_type, req_payload, req_len, &err) != 0) {
+            rc = rbt_portal_send_err(client_fd, err ? err : "invalid_clipboard_get_request");
+        } else {
+            char *buf = (char *)malloc(RBT_CTL_MAX_PAYLOAD);
+            int n;
+            if (!buf) {
+                free(req_payload);
+                return -1;
+            }
+            n = rbt_portal_clip_get_json(clip, buf, RBT_CTL_MAX_PAYLOAD);
+            if (n < 0) {
+                rc = rbt_portal_send_err(client_fd, "clipboard_encode_failed");
+            } else {
+                rc = rbt_portal_send_frame(client_fd, RBT_CTL_RESP_OK, buf, (uint32_t)n);
+            }
+            free(buf);
+        }
+        break;
+    case RBT_CTL_AUDIO_PCM_SUBMIT:
+    case RBT_CTL_AUDIO_PCM_DRAIN: {
+        uint8_t status_raw[RBT_AUDIO_STATUS_RESP_SIZE];
+        if (!audio ||
+            rbt_portal_audio_handle_frame(audio, req_type, req_payload, req_len,
+                                          status_raw, &err) != 0) {
+            rc = rbt_portal_send_err(client_fd, err ? err : "invalid_audio_request");
+        } else {
+            rc = rbt_portal_send_frame(client_fd, RBT_CTL_RESP_OK,
+                                       status_raw, sizeof(status_raw));
+        }
+        break;
+    }
+    default:
+        rc = rbt_portal_send_err(client_fd, "unsupported_local_msg_type");
+        break;
+    }
+
+    free(req_payload);
     return rc;
 }
 

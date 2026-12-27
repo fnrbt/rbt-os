@@ -73,6 +73,8 @@ let private sysChanSendCap = 0x1039L
 [<Literal>]
 let private sysChanRecvCap = 0x103AL
 [<Literal>]
+let private sysFutexWaitIo = 0x103BL
+[<Literal>]
 let private shmSendFlagMove = 1L
 let mutable private nextChanOwnerId = 1L
 [<Literal>]
@@ -91,6 +93,8 @@ let private surfaceCapDefault = 7L
 let private blkCapDefault = 8L
 [<Literal>]
 let private netCapDefault = 9L
+[<Literal>]
+let private gpuCapDefault = 11L
 [<Literal>]
 let private surfaceFmtBgra8888 = 1u
 [<Literal>]
@@ -504,10 +508,37 @@ type SurfaceWorkerSession = {
     Width: int
     Height: int
     Stride: int
-    PumpSlice: int -> Result<bool, string>
-    CopySurfaceRect: KPtr -> int -> int -> int -> int -> bool
+    // None = exited; otherwise the next guest deadline, interruptible by input.
+    PumpSlice: int -> Result<Deadline option, string>
+    CopySurfaceRect: int -> int -> int -> int -> int -> bool
     Close: unit -> unit
 }
+
+// A snapshot may be scatter-backed. Each grant chunk is page aligned, so
+// the source page split is also a safe bound on each destination access.
+let private copySurfaceRect (pages: KPtr[]) width height handle x y w h =
+    let stride = width * 4
+    if x < 0 || y < 0 || w <= 0 || h <= 0 || w > width - x || h > height - y ||
+       bufLen handle < stride * height then false
+    else
+        let contiguous = bufIsContig handle = 1
+        let dst = if contiguous then bufAddrPtr handle else kptrNull
+        let rows = if w = width then 1 else h
+        let count = if w = width then stride * h else w * 4
+        let mutable ok = true
+        let mutable row = 0
+        while ok && row < rows do
+            let mutable off = (y + row) * stride + x * 4
+            let stop = off + count
+            while ok && off < stop do
+                let within = off % int pageBytes
+                let n = min (int pageBytes - within) (stop - off)
+                let target = if contiguous then kAdd dst (off * 1<bytes>) else bufAtPtr handle off n
+                if kIsNull target then ok <- false
+                else kCopy target (kAdd pages.[off / int pageBytes] (within * 1<bytes>)) (n * 1<bytes>)
+                off <- off + n
+            row <- row + 1
+        ok
 
 /// Reusable ring-3 ELF worker session backed by a capability-scoped VfsScope request/response channel.
 type VfsWorkerSession = {
@@ -937,6 +968,9 @@ let private runWithPkgCore
     (surfaceCfg: (int * int) option)
     (netEpOpt: NetEndpoint option)
     (blkCapOpt: BlockCap.BlockCap option)
+    (presentCallbackOpt: (byte[] -> int -> int -> bool) option)
+    (pollEventCallbackOpt: (unit -> struct (int64 * int64 * int64 * int64)) option)
+    (customMaxStepsOpt: int option)
     : Result<WorkerResult option, string> =
             let isWorker = vfsChannel.IsSome || chanRingBytes > 0 || surfaceCfg.IsSome
             let surfW, surfH, surfStride, surfBytes, surfPages =
@@ -1036,7 +1070,10 @@ let private runWithPkgCore
                     let vfsRes = provisionTestVfs runtimeMode
                     let vfsFdsLimit = if runtimeMode then runtimeMaxOpenVfsFds else maxOpenVfsFds
                     let vfsFileBytesLimit = if runtimeMode then runtimeMaxVfsByteQuota else maxVfsFileBytes
-                    let maxSteps = if runtimeMode then runtimeMaxSchedulerSteps else maxSchedulerSteps
+                    let maxSteps =
+                        match customMaxStepsOpt with
+                        | Some m when m > 0 -> m
+                        | _ -> if runtimeMode then runtimeMaxSchedulerSteps else maxSchedulerSteps
                     match pkgRes, vfsRes with
                     | Error msg, _ ->
                         if not isWorker then fail msg
@@ -1242,6 +1279,8 @@ let private runWithPkgCore
                                         let mutable workerRespReady = false
                                         let threads = ResizeArray<UserThread>()
                                         let threadFutexDeadlines = ResizeArray<int64>()
+                                        let ioGenerations = ResizeArray<int64>()
+                                        ioGenerations.Add -1L
                                         let chanWaitHandles = ResizeArray<int64>()
                                         let chanWaitMasks = ResizeArray<int>()
                                         threads.Add mainThread
@@ -1339,6 +1378,7 @@ let private runWithPkgCore
                                         let palExports = ResizeArray<CapRpc.Value>(32)
                                         let palTickets = ResizeArray<int64>(32)
                                         let mutable nextPalTicket = 100L
+                                        let mutable incomingSidecarShm : Shm.ShmCap option = None
                                         let mutable pendingSidecarShm : Shm.ShmCap option = None
                                         let mutable netRevokeOpt : (unit -> unit) option = None
                                         let registerPalFixed (ticket: int64) (v: CapRpc.Value) : unit =
@@ -1444,6 +1484,17 @@ let private runWithPkgCore
                                                                                 Blob.capRpcService (Blob.ofBytes data "application/octet-stream")
                                                         | _ -> CapRpc.Error CapRpc.badType
                                                     | _ -> CapRpc.Error CapRpc.badType)
+                                                CapRpc.methodOf 5 "poll_event" CapRpc.emptyKind CapRpc.recordKind (fun _ ->
+                                                    let struct (evKind, evCode, evValue, evMods) =
+                                                        match pollEventCallbackOpt with
+                                                        | Some fn -> fn ()
+                                                        | None -> struct (0L, 0L, 0L, 0L)
+                                                    CapRpc.Record [|
+                                                        ("kind", CapRpc.Word evKind)
+                                                        ("code", CapRpc.Word evCode)
+                                                        ("value", CapRpc.Word evValue)
+                                                        ("mods", CapRpc.Word evMods)
+                                                    |])
                                             |]
 
                                         let logSvc =
@@ -1522,13 +1573,292 @@ let private runWithPkgCore
                                         let blkSvcOpt : CapRpc.Value option =
                                             blkCapOpt |> Option.map (BlockCap.capRpcServiceForOwner chanOwnerId)
 
-                                        let netSvcOpt : CapRpc.Value option =
+                                        let netSvcOpt, netGeneration, netWake =
                                             match netEpOpt with
-                                            | None -> None
+                                            | None -> None, (fun () -> -1L), Never
                                             | Some ep ->
-                                                let (svc, rev) = NetCap.ofNetEndpointWithRevoke ep
+                                                let svc, rev, generation = NetCap.ofNetEndpointWithProgress ep
                                                 netRevokeOpt <- Some rev
-                                                Some svc
+                                                Some svc, generation, netReadableEvent ep
+
+                                        let gpuSeam = renderTableCreate 1
+                                        let hwBackendKind =
+                                            if gpuBackend = 2 then GPU_HW_INTEL_GEN12
+                                            elif gpuBackend = 3 then GPU_HW_AMD_GCN3
+                                            elif gpuBackend = 1 || vgpuIsVirglReady () then GPU_HW_VIRTIO
+                                            else GPU_HW_NONE
+                                        let hwCapFlags = hwDefaultCapsForBackend hwBackendKind ||| GPU_HW_CAP_BO_ALLOC
+                                        let hwCapTable = hwCapTableCreate 1 hwBackendKind hwCapFlags
+                                        let readI32LE (b: byte[]) (off: int) : int =
+                                            int (uint32 b.[off]
+                                                 ||| (uint32 b.[off + 1] <<< 8)
+                                                 ||| (uint32 b.[off + 2] <<< 16)
+                                                 ||| (uint32 b.[off + 3] <<< 24))
+                                        let frozenToBytes (fb: FrozenBuf) : byte[] option =
+                                            let n = bufFrozenLength fb
+                                            if n = 0 then Some [||]
+                                            else bufFrozenBytes fb n
+                                        let gpuSvc =
+                                            CapRpc.service "Gpu/1" [|
+                                                CapRpc.methodOf 2 "caps" CapRpc.emptyKind CapRpc.recordKind (fun _ ->
+                                                    let ready = vgpuIsVirglReady ()
+                                                    CapRpc.Record [|
+                                                        ("ready", CapRpc.Word (if ready then 1L else 0L))
+                                                        ("max_resources", CapRpc.Word (int64 RENDER_MAX_USER3D_RESOURCES))
+                                                        ("max_submit_bytes", CapRpc.Word (int64 RENDER_MAX_SUBMIT_BYTES))
+                                                        ("width", CapRpc.Word (int64 gpuFbWidth))
+                                                        ("height", CapRpc.Word (int64 gpuFbHeight))
+                                                        ("hw_backend", CapRpc.Word (int64 hwBackendKind))
+                                                        ("hw_caps", CapRpc.Word (int64 hwCapFlags))
+                                                    |])
+                                                CapRpc.methodOf 3 "submit3d" CapRpc.tupleKind CapRpc.wordKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Tuple items when items.Length = 7 ->
+                                                        match items.[0], items.[1], items.[2], items.[3], items.[4], items.[5], items.[6] with
+                                                        | CapRpc.Bytes resFb, CapRpc.Bytes streamFb, CapRpc.Word upOffW, CapRpc.Word upLenW, CapRpc.Word rbIdxW, CapRpc.Word rbOffW, CapRpc.Word rbLenW ->
+                                                            if not (vgpuIsVirglReady ()) then
+                                                                CapRpc.Word (int64 RENDER_ERR_RETIRED)
+                                                            else
+                                                                match frozenToBytes resFb, frozenToBytes streamFb with
+                                                                | Some resBytes, Some streamBytes ->
+                                                                    if resBytes.Length < 36 || (resBytes.Length % 36) <> 0 || resBytes.Length / 36 > RENDER_MAX_USER3D_RESOURCES then
+                                                                        CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
+                                                                    elif streamBytes.Length < 4 || (streamBytes.Length &&& 3) <> 0 || streamBytes.Length > RENDER_MAX_SUBMIT_BYTES then
+                                                                        CapRpc.Word (int64 RENDER_ERR_BAD_BOUNDS)
+                                                                    else
+                                                                        let nRes = resBytes.Length / 36
+                                                                        let resources =
+                                                                            Array.init nRes (fun i ->
+                                                                                let o = i * 36
+                                                                                { ClientResId = readI32LE resBytes o
+                                                                                  Target = readI32LE resBytes (o + 4)
+                                                                                  Format = readI32LE resBytes (o + 8)
+                                                                                  Bind = readI32LE resBytes (o + 12)
+                                                                                  Width = readI32LE resBytes (o + 16)
+                                                                                  Height = readI32LE resBytes (o + 20)
+                                                                                  ByteSize = readI32LE resBytes (o + 24)
+                                                                                  UploadOffset = readI32LE resBytes (o + 28)
+                                                                                  UploadBytes = readI32LE resBytes (o + 32) })
+                                                                        let nWords = streamBytes.Length / 4
+                                                                        let words = Array.init nWords (fun i -> readI32LE streamBytes (i * 4))
+                                                                        let upOff = upOffW
+                                                                        let upLen = int upLenW
+                                                                        let rbIdx = int rbIdxW
+                                                                        let rbOff = rbOffW
+                                                                        let rbLen = int rbLenW
+                                                                        if upLen < 0 || rbLen < 0 || upOff < 0L || rbOff < 0L ||
+                                                                           rbIdx < -1 || rbIdx >= nRes ||
+                                                                           ((upLen > 0 || rbIdx >= 0) && incomingSidecarShm.IsNone) then
+                                                                            CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
+                                                                        else
+                                                                            let mutable prepOk = true
+                                                                            let mutable uploadBuf = 0
+                                                                            let mutable rbBuf = 0
+                                                                            if upLen > 0 then
+                                                                                uploadBuf <- bufAllocTry (if upLen < 4096 then 4096 else upLen)
+                                                                                if uploadBuf = 0 then prepOk <- false
+                                                                                else
+                                                                                    let tmp = Array.zeroCreate<byte> upLen
+                                                                                    match incomingSidecarShm with
+                                                                                    | Some sc ->
+                                                                                        match Shm.readBytes sc upOff tmp 0 upLen with
+                                                                                        | Shm.Ok () ->
+                                                                                            let dst = bufAddrPtr uploadBuf
+                                                                                            for bi = 0 to upLen - 1 do
+                                                                                                kWr8 dst (bi * 1<bytes>) (int tmp.[bi])
+                                                                                        | Shm.Err _ -> prepOk <- false
+                                                                                    | None -> prepOk <- false
+                                                                            if prepOk && rbIdx >= 0 then
+                                                                                let needRb = resources.[rbIdx].ByteSize
+                                                                                if rbLen < needRb then prepOk <- false
+                                                                                else
+                                                                                    rbBuf <- bufAllocTry needRb
+                                                                                    if rbBuf = 0 then prepOk <- false
+                                                                                    else kZero (bufAddrPtr rbBuf) (needRb * 1<bytes>)
+                                                                            let rc =
+                                                                                if not prepOk then RENDER_ERR_BAD_BOUNDS
+                                                                                else vgpuSubmitUser3dFor gpuSeam 0 resources words uploadBuf rbBuf rbIdx
+                                                                            let mutable finalRc = rc
+                                                                            if rc = RENDER_OK && rbIdx >= 0 then
+                                                                                let needRb = resources.[rbIdx].ByteSize
+                                                                                let tmp = Array.zeroCreate<byte> needRb
+                                                                                let src = bufAddrPtr rbBuf
+                                                                                for bi = 0 to needRb - 1 do
+                                                                                    tmp.[bi] <- byte (kRd8 src (bi * 1<bytes>))
+                                                                                match incomingSidecarShm with
+                                                                                | Some sc ->
+                                                                                    match Shm.writeBytes sc rbOff tmp 0 needRb with
+                                                                                    | Shm.Ok () -> ()
+                                                                                    | Shm.Err _ -> finalRc <- RENDER_ERR_BAD_BOUNDS
+                                                                                | None -> finalRc <- RENDER_ERR_BAD_ARG
+                                                                            if uploadBuf <> 0 then bufRelease uploadBuf
+                                                                            if rbBuf <> 0 then bufRelease rbBuf
+                                                                            CapRpc.Word (int64 finalRc)
+                                                                | _ -> CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
+                                                        | _ -> CapRpc.Error CapRpc.badType
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                                CapRpc.methodOf 4 "present" CapRpc.tupleKind CapRpc.wordKind (fun arg ->
+                                                    match arg, incomingSidecarShm with
+                                                    | CapRpc.Tuple items, Some sc when items.Length = 3 ->
+                                                        match items.[0], items.[1], items.[2] with
+                                                        | CapRpc.Word offW, CapRpc.Word wW, CapRpc.Word hW ->
+                                                            let w = int wW
+                                                            let h = int hW
+                                                            if offW < 0L || w < 1 || w > RENDER_MAX_WIDTH || h < 1 || h > RENDER_MAX_HEIGHT then
+                                                                CapRpc.Error CapRpc.badType
+                                                            else
+                                                                let total = w * h * 4
+                                                                let px = Array.zeroCreate<byte> total
+                                                                match Shm.readBytes sc offW px 0 total with
+                                                                | Shm.Err e -> CapRpc.Error (Shm.mapErrToCapRpc e)
+                                                                | Shm.Ok () ->
+                                                                    let presented =
+                                                                        match presentCallbackOpt with
+                                                                        | Some fn -> fn px w h
+                                                                        | None -> vgpuPresentBgra32 px w h
+                                                                    if presented then CapRpc.Word 0L
+                                                                    else CapRpc.Word -1L
+                                                        | _ -> CapRpc.Error CapRpc.badType
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                                CapRpc.methodOf 5 "poll_event" CapRpc.emptyKind CapRpc.recordKind (fun _ ->
+                                                    let struct (evKind, evCode, evValue, evMods) =
+                                                        match pollEventCallbackOpt with
+                                                        | Some fn -> fn ()
+                                                        | None -> struct (0L, 0L, 0L, 0L)
+                                                    CapRpc.Record [|
+                                                        ("kind", CapRpc.Word evKind)
+                                                        ("code", CapRpc.Word evCode)
+                                                        ("value", CapRpc.Word evValue)
+                                                        ("mods", CapRpc.Word evMods)
+                                                    |])
+                                                // Track 2: per-client PPGTT/VMID BO allocation & raw batch/PM4 seam (ZERO shader compiler).
+                                                CapRpc.methodOf 6 "alloc_bo" CapRpc.tupleKind CapRpc.recordKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Tuple items when items.Length = 3 ->
+                                                        match items.[0], items.[1], items.[2] with
+                                                        | CapRpc.Word sizeW, CapRpc.Word alignW, CapRpc.Word flagsW ->
+                                                            let req : HwBoAllocReq = { SizeBytes = sizeW; Alignment = alignW; Flags = int flagsW }
+                                                            let struct (rc, info) = hwAllocBo hwCapTable 0 req
+                                                            CapRpc.Record [|
+                                                                ("status", CapRpc.Word (int64 rc))
+                                                                ("handle", CapRpc.Word (int64 info.Handle))
+                                                                ("vm_id", CapRpc.Word (int64 info.VmId))
+                                                                ("gpu_va", CapRpc.Word info.GpuVaBase)
+                                                                ("size_bytes", CapRpc.Word info.SizeBytes)
+                                                            |]
+                                                        | _ -> CapRpc.Error CapRpc.badType
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                                CapRpc.methodOf 7 "free_bo" CapRpc.wordKind CapRpc.wordKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Word handleW ->
+                                                        CapRpc.Word (int64 (hwFreeBo hwCapTable 0 (int handleW)))
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                                CapRpc.methodOf 8 "submit_batch" CapRpc.tupleKind CapRpc.recordKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Tuple items when items.Length = 5 ->
+                                                        match items.[0], items.[1], items.[2], items.[3], items.[4] with
+                                                        | CapRpc.Word batchBoW, CapRpc.Word batchOffW, CapRpc.Word streamKindW, CapRpc.Bytes streamFb, CapRpc.Bytes boundFb ->
+                                                            match frozenToBytes streamFb, frozenToBytes boundFb with
+                                                            | Some streamBytes, Some boundBytes ->
+                                                                if streamBytes.Length < 4 || (streamBytes.Length &&& 3) <> 0 || streamBytes.Length > HW_MAX_BATCH_BYTES then
+                                                                    CapRpc.Record [| ("status", CapRpc.Word (int64 HW_ERR_BAD_BOUNDS)); ("fence", CapRpc.Word 0L) |]
+                                                                elif (boundBytes.Length &&& 3) <> 0 || boundBytes.Length / 4 > HW_MAX_BATCH_BOS then
+                                                                    CapRpc.Record [| ("status", CapRpc.Word (int64 HW_ERR_BAD_ARG)); ("fence", CapRpc.Word 0L) |]
+                                                                else
+                                                                    let words = Array.init (streamBytes.Length / 4) (fun i -> readI32LE streamBytes (i * 4))
+                                                                    let boundCount = boundBytes.Length / 4
+                                                                    let boundBos = Array.init boundCount (fun i -> readI32LE boundBytes (i * 4))
+                                                                    let req : HwBatchSubmitReq =
+                                                                        { BatchBo = int batchBoW
+                                                                          BatchOffset = batchOffW
+                                                                          BatchBytes = streamBytes.Length
+                                                                          StreamKind = int streamKindW
+                                                                          BoundBos = boundBos
+                                                                          BoundCount = boundCount }
+                                                                    let res = hwSubmitBatch hwCapTable 0 req words
+                                                                    CapRpc.Record [| ("status", CapRpc.Word (int64 res.Status)); ("fence", CapRpc.Word res.FenceCookie) |]
+                                                            | _ -> CapRpc.Record [| ("status", CapRpc.Word (int64 HW_ERR_BAD_ARG)); ("fence", CapRpc.Word 0L) |]
+                                                        | _ -> CapRpc.Error CapRpc.badType
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                                CapRpc.methodOf 9 "wait_fence" CapRpc.tupleKind CapRpc.wordKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Tuple items when items.Length = 2 ->
+                                                        match items.[0], items.[1] with
+                                                        | CapRpc.Word boW, CapRpc.Word fenceW ->
+                                                            CapRpc.Word (int64 (hwReleaseFence hwCapTable 0 (int boW) fenceW))
+                                                        | _ -> CapRpc.Error CapRpc.badType
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                                CapRpc.methodOf 10 "present_bo" CapRpc.tupleKind CapRpc.recordKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Tuple items when items.Length = 7 ->
+                                                        match items.[0], items.[1], items.[2], items.[3], items.[4], items.[5], items.[6] with
+                                                        | CapRpc.Word boW, CapRpc.Word resIdW, CapRpc.Word wW, CapRpc.Word hW, CapRpc.Word strideW, CapRpc.Word fmtW, CapRpc.Word shmOffW ->
+                                                            let zcKind =
+                                                                if vgpuIsVirglReady () then HW_ZC_VIRTIO_VIRGL
+                                                                elif gpuBackend = 2 then HW_ZC_INTEL_SCANOUT
+                                                                elif gpuBackend = 3 then HW_ZC_AMD_DCN
+                                                                else HW_ZC_NONE
+                                                            let hasShm = incomingSidecarShm.IsSome && shmOffW >= 0L
+                                                            let req : HwZeroCopyPresentReq =
+                                                                { BoHandle = int boW
+                                                                  ResourceId = int resIdW
+                                                                  Width = int wW
+                                                                  Height = int hW
+                                                                  Stride = int strideW
+                                                                  Format = int fmtW
+                                                                  BackendKind = zcKind
+                                                                  HasShmFallback = hasShm }
+                                                            let plan = hwPlanZeroCopyPresent hwCapTable 0 req
+                                                            if plan.Status <> HW_OK then
+                                                                CapRpc.Record [|
+                                                                    ("status", CapRpc.Word (int64 plan.Status))
+                                                                    ("zero_copy", CapRpc.Word 0L)
+                                                                    ("fallback", CapRpc.Word 0L)
+                                                                |]
+                                                            elif plan.UseZeroCopy && zcKind = HW_ZC_VIRTIO_VIRGL &&
+                                                                 vgpuTrySetScanoutResource plan.ResourceId plan.Width plan.Height then
+                                                                CapRpc.Record [|
+                                                                    ("status", CapRpc.Word 0L)
+                                                                    ("zero_copy", CapRpc.Word 1L)
+                                                                    ("fallback", CapRpc.Word 0L)
+                                                                |]
+                                                            elif hasShm then
+                                                                match incomingSidecarShm with
+                                                                | Some sc ->
+                                                                    let total = plan.Width * plan.Height * 4
+                                                                    let px = Array.zeroCreate<byte> total
+                                                                    match Shm.readBytes sc shmOffW px 0 total with
+                                                                    | Shm.Ok () ->
+                                                                        let ok =
+                                                                            match presentCallbackOpt with
+                                                                            | Some fn -> fn px plan.Width plan.Height
+                                                                            | None -> vgpuPresentBgra32 px plan.Width plan.Height
+                                                                        CapRpc.Record [|
+                                                                            ("status", CapRpc.Word (if ok then 0L else -1L))
+                                                                            ("zero_copy", CapRpc.Word 0L)
+                                                                            ("fallback", CapRpc.Word 1L)
+                                                                        |]
+                                                                    | Shm.Err _ ->
+                                                                        CapRpc.Record [|
+                                                                            ("status", CapRpc.Word (int64 HW_ERR_BAD_BOUNDS))
+                                                                            ("zero_copy", CapRpc.Word 0L)
+                                                                            ("fallback", CapRpc.Word 0L)
+                                                                        |]
+                                                                | None ->
+                                                                    CapRpc.Record [|
+                                                                        ("status", CapRpc.Word (int64 HW_ERR_UNSUPPORTED))
+                                                                        ("zero_copy", CapRpc.Word 0L)
+                                                                        ("fallback", CapRpc.Word 0L)
+                                                                    |]
+                                                            else
+                                                                CapRpc.Record [|
+                                                                    ("status", CapRpc.Word (int64 HW_ERR_UNSUPPORTED))
+                                                                    ("zero_copy", CapRpc.Word 0L)
+                                                                    ("fallback", CapRpc.Word 0L)
+                                                                |]
+                                                        | _ -> CapRpc.Error CapRpc.badType
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                            |]
 
                                         let palEnvSvc =
                                             CapRpc.service "PalEnv/1" [|
@@ -1546,6 +1876,7 @@ let private runWithPkgCore
                                                             match blkSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
                                                         elif name = "net" then
                                                             match netSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
+                                                        elif name = "gpu" then gpuSvc
                                                         else CapRpc.Error CapRpc.unknown
                                                     | _ -> CapRpc.Error CapRpc.badType)
                                             |]
@@ -1559,6 +1890,7 @@ let private runWithPkgCore
                                         match surfSvcOpt with Some s -> registerPalFixed surfaceCapDefault s | None -> ()
                                         match blkSvcOpt with Some s -> registerPalFixed blkCapDefault s | None -> ()
                                         match netSvcOpt with Some s -> registerPalFixed netCapDefault s | None -> ()
+                                        registerPalFixed gpuCapDefault gpuSvc
 
                                         let dispatchPalChan () : unit =
                                             let mutable go = true
@@ -1567,16 +1899,20 @@ let private runWithPkgCore
                                                 | Error _ -> go <- false
                                                 | Ok None -> go <- false
                                                 | Ok (Some (tag, frame, inCap)) ->
-                                                    match inCap with
-                                                    | OsChan.ShmCap sc -> Shm.release sc
-                                                    | OsChan.FrozenBufCap fb when fb <> noFrozenBuf -> bufFrozenRelease fb
-                                                    | _ -> ()
+                                                    let inShmOpt =
+                                                        match inCap with
+                                                        | OsChan.ShmCap sc -> Some sc
+                                                        | OsChan.FrozenBufCap fb when fb <> noFrozenBuf ->
+                                                            bufFrozenRelease fb
+                                                            None
+                                                        | _ -> None
                                                     if int tag = CapRpc.chanMsgCall && frame.Length >= 20 then
                                                         let reqId = getU32LE frame 0
                                                         let target = getI64LE frame 4
                                                         let methodId = int (getU32LE frame 12)
                                                         let argSlice = Array.zeroCreate<byte> (frame.Length - 20)
                                                         if argSlice.Length > 0 then Array.blit frame 20 argSlice 0 argSlice.Length
+                                                        incomingSidecarShm <- inShmOpt
                                                         pendingSidecarShm <- None
                                                         let slot = findPalSlot target
                                                         let result =
@@ -1597,6 +1933,7 @@ let private runWithPkgCore
                                                                     let res = CapRpc.invoke palExports.[slot] methodId argVal
                                                                     releasePalRpcBuffers argVal
                                                                     res
+                                                        incomingSidecarShm <- None
                                                         let outSidecar = pendingSidecarShm
                                                         pendingSidecarShm <- None
                                                         let outFlags =
@@ -1620,6 +1957,9 @@ let private runWithPkgCore
                                                         | None ->
                                                             OsChan.sendFramed palHostChan (uint32 CapRpc.chanMsgReply) replyFrame |> ignore
                                                         releasePalRpcBuffers result
+                                                    match inShmOpt with
+                                                    | Some sc -> Shm.release sc
+                                                    | None -> ()
 
                                         let markSeen (nr: int64) =
                                             let idx = int (nr - sysAllocPages)
@@ -2419,6 +2759,7 @@ let private runWithPkgCore
                                                     | Error e -> mapUserProcessErr e
                                                     | Ok childTh ->
                                                         threads.Add childTh
+                                                        ioGenerations.Add -1L
                                                         threadFutexDeadlines.Add 0L
                                                         chanWaitHandles.Add 0L
                                                         chanWaitMasks.Add 0
@@ -2429,7 +2770,9 @@ let private runWithPkgCore
                                                         completeFaultUpcall sb
                                                     exitThread th rdi
                                                     0L
-                                                elif rax = sysFutexWait then
+                                                elif rax = sysFutexWaitIo && rdi = 0L then netGeneration ()
+                                                elif rax = sysFutexWaitIo && (r10 < 0L || netEpOpt.IsNone) then errAcces
+                                                elif rax = sysFutexWait || rax = sysFutexWaitIo then
                                                     if not th.InSignalFrame && (th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask) <> 0L then
                                                         errIntr
                                                     else
@@ -2438,9 +2781,10 @@ let private runWithPkgCore
                                                         | Ok true ->
                                                             let idx = findThreadIndex th
                                                             if idx >= 0 then
+                                                                ioGenerations.[idx] <- if rax = sysFutexWaitIo then r10 else -1L
+                                                                chanWaitHandles.[idx] <- 0L
                                                                 if rdx <> 0L then
-                                                                    let u = uint64 rdx / 1000UL
-                                                                    let tmoUs = if u = 0UL then 1L elif u > 3600000000UL then 3600000000L else int64 u
+                                                                    let tmoUs = int64 ((uint64 rdx - 1UL) / 1000UL + 1UL)
                                                                     threadFutexDeadlines.[idx] <- int64 (nowUs ()) + tmoUs
                                                                 else
                                                                     threadFutexDeadlines.[idx] <- 0L
@@ -2524,20 +2868,29 @@ let private runWithPkgCore
                                                     | Some ch ->
                                                         let evMask = if rsi = 0L then 0xF else int (rsi &&& 0xFL)
                                                         let ready = OsChan.poll ch &&& evMask
-                                                        if ready <> 0 || rdx <= 0L then
+                                                        if ready <> 0 || rdx = 0L then
                                                             int64 ready
                                                         elif not th.InSignalFrame && (th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask) <> 0L then
                                                             errIntr
                                                         else
-                                                            let idx = findThreadIndex th
-                                                            if idx >= 0 then
-                                                                let u = uint64 rdx / 1000UL
-                                                                let tmoUs = if u = 0UL then 1L elif u > 3600000000UL then 3600000000L else int64 u
+                                                            // Bit 4 opts into a simultaneous futex wait. Do not
+                                                            // inspect r10 for legacy three-argument CHAN_POLL.
+                                                            let park =
+                                                                if (rsi &&& 0x10L) <> 0L then futexWait sb th r10 0
+                                                                else
+                                                                    th.State <- ThreadState.BlockedOnFutex chanWaitSentinelVa
+                                                                    Ok true
+                                                            match park with
+                                                            | Error e -> mapUserProcessErr e
+                                                            | Ok false -> 0L // pending wake already posted
+                                                            | Ok true ->
+                                                                let idx = findThreadIndex th
+                                                                let tmoUs = int64 ((uint64 rdx - 1UL) / 1000UL + 1UL)
+                                                                ioGenerations.[idx] <- -1L
                                                                 chanWaitHandles.[idx] <- rdi
                                                                 chanWaitMasks.[idx] <- evMask
-                                                                threadFutexDeadlines.[idx] <- int64 (nowUs ()) + tmoUs
-                                                                th.State <- ThreadState.BlockedOnFutex chanWaitSentinelVa
-                                                            0L
+                                                                threadFutexDeadlines.[idx] <- if rdx = -1L then 0L else int64 (nowUs ()) + tmoUs
+                                                                0L
                                                 elif rax = sysShmCreate then
                                                     // RBT_SYS_SHM_CREATE (0x1035): rdi=pages, rsi=rightsMask (0 -> Read|Write|Seal; optional bit 16 = RightDualExec) -> shmHandle
                                                     let allowedMask = int64 (Shm.RightMaskAll ||| Shm.RightDualExec)
@@ -2903,26 +3256,32 @@ let private runWithPkgCore
 
                                         let mutable nextIdx = 0
                                         let mutable steps = 0
+                                        let mutable surfaceDue = deadlineNever
                                         let stepLoop (stopOnResp: bool) (stepLimit: int) : unit =
                                             let mutable batchSteps = 0
-                                            let mutable idleSleep = false
+                                            let mutable parked = false
                                             let hasChanPending () =
                                                 match workerHostChanOpt with
                                                 | Some ch -> (OsChan.poll ch &&& OsChan.PollReadable) <> 0
                                                 | None -> false
-                                            while (not stopOnResp || (not workerRespReady && not (hasChanPending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && not idleSleep && batchSteps < stepLimit && steps < maxSteps do
+                                            while (not stopOnResp || (not workerRespReady && not (hasChanPending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && not parked && batchSteps < stepLimit && steps < maxSteps do
                                                 let nowT = int64 (nowUs ())
+                                                let mutable idleEvent = Never
                                                 let mutable ti = 0
                                                 while ti < threads.Count do
                                                     match threads.[ti].State with
-                                                    | ThreadState.BlockedOnFutex va ->
+                                                    | ThreadState.BlockedOnFutex _ ->
                                                         let wth = threads.[ti]
                                                         if not wth.InSignalFrame && (wth.PendingSignals &&& ~~~wth.SignalMask &&& supportedSignalMask) <> 0L then
                                                             wth.State <- ThreadState.Ready
                                                             threadFutexDeadlines.[ti] <- 0L
                                                             if wth.HwState <> kptrNull then
                                                                 kWr64 wth.HwState 0<bytes> errIntr
-                                                        elif va = chanWaitSentinelVa then
+                                                        elif ioGenerations.[ti] >= 0L && (ioGenerations.[ti] <> netGeneration () || evtReady netWake) then
+                                                            wth.State <- ThreadState.Ready
+                                                            threadFutexDeadlines.[ti] <- 0L
+                                                            if wth.HwState <> kptrNull then kWr64 wth.HwState 0<bytes> 0L
+                                                        elif chanWaitHandles.[ti] <> 0L then
                                                             match lookupGuestChan chanWaitHandles.[ti] with
                                                             | None ->
                                                                 wth.State <- ThreadState.Ready
@@ -2946,6 +3305,7 @@ let private runWithPkgCore
                                                             threadFutexDeadlines.[ti] <- 0L
                                                             if wth.HwState <> kptrNull then
                                                                 kWr64 wth.HwState 0<bytes> errTimedOut
+                                                        elif ioGenerations.[ti] >= 0L then idleEvent <- netWake
                                                     | _ -> ()
                                                     ti <- ti + 1
                                                 let count = threads.Count
@@ -2958,47 +3318,21 @@ let private runWithPkgCore
                                                     | _ -> ()
                                                     probe <- probe + 1
                                                 if picked < 0 then
-                                                    let mutable minIdx = -1
-                                                    let mutable minDl = 0L
-                                                    let mutable di = 0
-                                                    while di < count do
+                                                    let mutable due = deadlineNever
+                                                    for di = 0 to count - 1 do
                                                         match threads.[di].State with
                                                         | ThreadState.BlockedOnFutex _ when threadFutexDeadlines.[di] > 0L ->
-                                                            let dl = threadFutexDeadlines.[di]
-                                                            if minIdx < 0 || dl < minDl then
-                                                                minIdx <- di
-                                                                minDl <- dl
+                                                            due <- deadlineEarliest due (deadlineAtUs (threadFutexDeadlines.[di] * 1L<us>))
                                                         | _ -> ()
-                                                        di <- di + 1
+                                                    // Only the host can deliver new surface input. Return
+                                                    // to its wait set rather than sleeping inside the VM.
                                                     if surfPages > 0 && stopOnResp then
-                                                        if minIdx >= 0 && minDl > nowT then
-                                                            if batchSteps = 0 then
-                                                                let waitMs = min 4L (max 1L ((minDl - nowT + 999L) / 1000L))
-                                                                syncUntil Never (deadlineInMs (waitMs * 1L<ms>)) |> ignore
-                                                            idleSleep <- true
-                                                        elif minIdx < 0 then
-                                                            if batchSteps = 0 then
-                                                                syncUntil Never (deadlineInMs 4L<ms>) |> ignore
-                                                            idleSleep <- true
-                                                        else
-                                                            let wth = threads.[minIdx]
-                                                            let isChanWait = match wth.State with ThreadState.BlockedOnFutex v -> v = chanWaitSentinelVa | _ -> false
-                                                            wth.State <- ThreadState.Ready
-                                                            threadFutexDeadlines.[minIdx] <- 0L
-                                                            if wth.HwState <> kptrNull then
-                                                                kWr64 wth.HwState 0<bytes> (if isChanWait then 0L else errTimedOut)
-                                                            picked <- minIdx
-                                                    elif minIdx >= 0 then
-                                                        let wth = threads.[minIdx]
-                                                        let isChanWait = match wth.State with ThreadState.BlockedOnFutex v -> v = chanWaitSentinelVa | _ -> false
-                                                        wth.State <- ThreadState.Ready
-                                                        threadFutexDeadlines.[minIdx] <- 0L
-                                                        if wth.HwState <> kptrNull then
-                                                            kWr64 wth.HwState 0<bytes> (if isChanWait then 0L else errTimedOut)
-                                                        picked <- minIdx
-                                                if picked < 0 then
-                                                    if not idleSleep then
-                                                        deadlocked <- true
+                                                        surfaceDue <- due
+                                                        parked <- true
+                                                    elif deadlineIsNever due && (match idleEvent with Never -> true | _ -> false) then deadlocked <- true
+                                                    elif not stopOnResp && (workerHostChanOpt.IsSome || vfsChannel.IsSome) then
+                                                        parked <- true // shutdown drain: don't wait for new work
+                                                    else syncUntil idleEvent due |> ignore
                                                 else
                                                     let th = threads.[picked]
                                                     nextIdx <- (picked + 1) % count
@@ -3112,44 +3446,9 @@ let private runWithPkgCore
                                                     cleanupAll ()
                                                     Error "surface backing pages unavailable"
                                                 | Some surfBackingPages ->
-                                                    let copySurfaceRect (dst: KPtr) (rx: int) (ry: int) (rw: int) (rh: int) : bool =
-                                                        if kIsNull dst then false
-                                                        else
-                                                            let cx0 = if rx < 0 then 0 else min surfW rx
-                                                            let cy0 = if ry < 0 then 0 else min surfH ry
-                                                            let cw = if rw <= 0 then surfW else min (surfW - cx0) rw
-                                                            let ch = if rh <= 0 then surfH else min (surfH - cy0) rh
-                                                            if cw <= 0 || ch <= 0 then false
-                                                            else
-                                                                let full = (cx0 = 0 && cy0 = 0 && cw = surfW && ch = surfH)
-                                                                if full then
-                                                                    let mutable off = 0
-                                                                    while off < surfBytes do
-                                                                        let pg = surfBackingPages.[off >>> 12]
-                                                                        let pgOff = off &&& 4095
-                                                                        let n = min (4096 - pgOff) (surfBytes - off)
-                                                                        kCopy (kAdd dst (off * 1<bytes>)) (kAdd pg (pgOff * 1<bytes>)) (n * 1<bytes>)
-                                                                        off <- off + n
-                                                                else
-                                                                    let rowBytes = cw * 4
-                                                                    let mutable yy = cy0
-                                                                    let endY = cy0 + ch
-                                                                    while yy < endY do
-                                                                        let rowStart = yy * surfStride + cx0 * 4
-                                                                        let mutable rem = rowBytes
-                                                                        let mutable cur = rowStart
-                                                                        while rem > 0 do
-                                                                            let pg = surfBackingPages.[cur >>> 12]
-                                                                            let pgOff = cur &&& 4095
-                                                                            let n = min (4096 - pgOff) rem
-                                                                            kCopy (kAdd dst (cur * 1<bytes>)) (kAdd pg (pgOff * 1<bytes>)) (n * 1<bytes>)
-                                                                            cur <- cur + n
-                                                                            rem <- rem - n
-                                                                        yy <- yy + 1
-                                                                true
-                                                    let pumpSlice (maxSteps: int) : Result<bool, string> =
-                                                        if closed then Ok false
-                                                        elif guestExited then Ok false
+                                                    let copySurfaceRect = copySurfaceRect surfBackingPages surfW surfH
+                                                    let pumpSlice (maxSteps: int) : Result<Deadline option, string> =
+                                                        if closed || guestExited then Ok None
                                                         elif killedInfo then Error "surface worker killed"
                                                         else
                                                             match faultInfo with
@@ -3159,14 +3458,15 @@ let private runWithPkgCore
                                                                 deadlocked <- false
                                                                 steps <- 0
                                                                 let slice = if maxSteps <= 0 then 16384 else maxSteps
+                                                                surfaceDue <- deadlineInUs 0L<us>
                                                                 stepLoop true slice
-                                                                if guestExited then Ok false
+                                                                if guestExited then Ok None
                                                                 elif killedInfo then Error "surface worker killed"
                                                                 else
                                                                     match faultInfo with
                                                                     | Some (vec, err, cr2) ->
                                                                         Error ("surface worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
-                                                                    | None -> Ok true
+                                                                    | None -> Ok (Some surfaceDue)
                                                     Ok (Some (SurfaceWorker { Channel = hostCh; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
                                             else
                                                 Ok (Some (ChanWorker { Channel = hostCh; PumpUntilPending = pumpUntilPending; Close = closeFn }))
@@ -3283,7 +3583,7 @@ let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] 
     elif width <= 0 || width > 4096 || height <= 0 || height > 4096 then
         Error "invalid surface dimensions"
     else
-        match runWithPkgCore gate elfBytes rpkBytesOpt true None ringBytes (Some (width, height)) None None with
+        match runWithPkgCore gate elfBytes rpkBytesOpt true None ringBytes (Some (width, height)) None None None None None with
         | Ok (Some (SurfaceWorker sess)) -> Ok sess
         | Ok _ -> Error "surface worker did not return session"
         | Error msg -> Error msg
@@ -3292,16 +3592,75 @@ let openChanWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Resul
     if ringBytes < OsChan.MinRingBytes || ringBytes > OsChan.MaxRingBytes then
         Error "invalid channel ring size"
     else
-        match runWithPkgCore gate elfBytes None true None ringBytes None None None with
+        match runWithPkgCore gate elfBytes None true None ringBytes None None None None None None with
         | Ok (Some (ChanWorker sess)) -> Ok sess
         | Ok _ -> Error "chan worker did not return session"
         | Error msg -> Error msg
 
 let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
-    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) 0 None None None with
+    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) 0 None None None None None None with
     | Ok (Some (VfsWorker sess)) -> Ok sess
     | Ok _ -> Error "vfs worker did not return session"
     | Error msg -> Error msg
+
+// Decode a RawSurface.RawInput scalar into the Gpu/1 poll_event ABI tuple:
+//   (kind, code, value, mods)
+//   kind: 0=none, 1=key, 2=pointer_move, 3=pointer_btn, 4=close_requested, 5=focus, 6=wheel
+let decodeRawInputForGpu (ri: RawSurface.RawInput) : struct (int64 * int64 * int64 * int64) =
+    let s = ri.Scalar
+    if s = 0 then struct (0L, 0L, 0L, 0L)
+    elif s < 0 then struct (4L, 0L, 0L, 0L)
+    else
+        let tag = (s >>> 24) &&& 0xFF
+        if tag = 1 then
+            // key: value in bits 16..17, evdev code in bits 0..15
+            struct (1L, int64 (s &&& 0xFFFF), int64 ((s >>> 16) &&& 0x3), int64 ri.Mods)
+        elif tag = 2 then
+            // pointer_move: x in bits 0..11, y in bits 12..23
+            struct (2L, int64 (s &&& 0xFFF), int64 ((s >>> 12) &&& 0xFFF), 0L)
+        elif tag = 3 then
+            // pointer_btn: value in bits 16..17, evdev code in bits 0..15
+            struct (3L, int64 (s &&& 0xFFFF), int64 ((s >>> 16) &&& 0x3), 0L)
+        elif tag = 4 then
+            // wheel: signed 12-bit vertical (bits 0..11), horizontal (bits 12..23)
+            let rv = s &&& 0xFFF
+            let rh = (s >>> 12) &&& 0xFFF
+            let sv = if rv >= 0x800 then rv - 0x1000 else rv
+            let sh = if rh >= 0x800 then rh - 0x1000 else rh
+            struct (6L, int64 sv, int64 sh, 0L)
+        elif tag = 5 then
+            // focus: bit 0 is in/out
+            struct (5L, 0L, int64 (s &&& 1), 0L)
+        elif tag = 6 then
+            // close_requested
+            struct (4L, 0L, 0L, 0L)
+        else
+            struct (0L, 0L, 0L, 0L)
+
+let runWithGpuWindowEvents
+    (gate: Ring3Gate)
+    (elfGrant: FrozenBuf)
+    (elfSize: int<bytes>)
+    (presentFn: byte[] -> int -> int -> bool)
+    (pollEventFnOpt: (unit -> struct (int64 * int64 * int64 * int64)) option)
+    (stepLimit: int)
+    : unit =
+    let grantLen = bufFrozenLength elfGrant
+    if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize then
+        if elfGrant <> noFrozenBuf then bufFrozenRelease elfGrant
+        fail "missing or truncated GPU window ELF"
+    else
+        let elfBytesOpt = bufFrozenBytes elfGrant (int elfSize)
+        bufFrozenRelease elfGrant
+        match elfBytesOpt with
+        | None -> fail "failed to copy GPU window ELF from FrozenBuf"
+        | Some elfBytes ->
+            match runWithPkgCore gate elfBytes None true None 0 None None None (Some presentFn) pollEventFnOpt (Some stepLimit) with
+            | Ok _ -> ()
+            | Error _ -> ()
+
+let runWithGpuWindow (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (presentFn: byte[] -> int -> int -> bool) (stepLimit: int) : unit =
+    runWithGpuWindowEvents gate elfGrant elfSize presentFn None stepLimit
 
 let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) (netEpOpt: NetEndpoint option) (blkCapOpt: BlockCap.BlockCap option) : unit =
     let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
@@ -3331,7 +3690,7 @@ let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes
             | None -> ()
             fail "failed to copy pal-guest ELF from FrozenBuf"
         | Some elfBytes ->
-            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None 0 None netEpOpt blkCapOpt with
+            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None 0 None netEpOpt blkCapOpt None None None with
             | Ok _ -> ()
             | Error _ -> ()
 

@@ -28,6 +28,44 @@ let mutable gpuReady    = 0
 let gpuFbK () : KPtr = gpuFbAddr
 let gpuSetFb (k: KPtr) = gpuFbAddr <- k
 
+// Legacy PCI lines can be shared. Their common ISR masks the line and
+// signals each subscriber. Run the same device-specific acknowledge prefix
+// as MSI in a dedicated actor (also while the display waits on a GT RPC).
+// The native prefix restores its registers. Tail-call the counted signal
+// with caller-saved RAX/RDX, returning normally, not via EOI/IRET.
+let mutable private gpuIntxCode = codeOf 0L
+
+let gpuIrqCode legacy (prefix: byte[]) (counter: KPtr) =
+    if not legacy then isrWakePrefixed prefix counter
+    else
+        let tail =
+            [| 0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+               0x48uy; 0xBAuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+               0xFFuy; 0xE2uy |]
+        let off = prefix.Length * 1<bytes>
+        stubInstall "gpuIntx" (Array.append prefix tail)
+            [ (off + 2<bytes>, int64 counter); (off + 12<bytes>, isrSignalEntry ()) ]
+
+let gpuIrqInstall legacy vector code =
+    if legacy then gpuIntxCode <- code
+    else Stubs.idtSetEntry vector code
+
+let private gpuIntxRelay (route, irq) =
+    let event = WaitIrq irq
+    while true do
+        syncUntil event deadlineNever |> ignore
+        callCode0 gpuIntxCode |> ignore
+        ioapicRearmIntx route irq
+
+let gpuIntxStart route =
+    let irq = irqWaitAlloc ()
+    let bound = ioapicBindIntx route irq
+    if bound && int64 (Rt.spawnWithIdentity "gpu-intx" 0 (heapSize 1048576L<bytes>) 0L<bytes> (route, irq) gpuIntxRelay) <> 0L then true
+    else
+        if bound then ioapicUnbindIntx route irq
+        irqWaitFree irq true |> ignore
+        false
+
 // --- Backend dispatch ---
 // No closures: gpu_disp.fs (after every backend) calls the bound backend
 // directly by gpuBackend.  (A closure the GPU proc stored in a global would
@@ -47,6 +85,13 @@ let mutable gpuSliceT0 = 0L                   // TSC (int64)
 let mutable gpuYields = 0
 let gpuSliceTsc () = 1000L * int64 (gpuMax 1 tscPerUs)
 
+// Both compositors use one bit per slot in their eight-surface tables.
+let gpuFirstSlot mask =
+    let low = mask &&& -mask
+    (if low &&& 0xAA <> 0 then 1 else 0) +
+    (if low &&& 0xCC <> 0 then 2 else 0) +
+    (if low &&& 0xF0 <> 0 then 4 else 0)
+
 // 1 while the GPU proc binds and draws the boot demo (as at boot before it
 // moved into the proc: one-off init, no yields), 0 once it serves.
 let mutable gpuYieldOff = 0
@@ -59,17 +104,117 @@ let gpuYieldPoint () =
         gpuSliceT0 <- int64 (cycles ())
 
 
-// --- Dirty-rectangle tracking ---
-// One bounding box [x0,x1) x [y0,y1) of pixels changed since the last
-// present.  Backends that double buffer (gpu_intel.fs) copy only this box
-// into the new back buffer after a flip.
+// Bounded damage in untraced storage: a count and half-open pixel boxes.
+// A seventeenth scratch slot lets overflow choose the cheapest pair across
+// the whole set rather than forcing a distant new box into an old one.
+let private gpuRegionMax = 16
+let gpuRegionBytes = 4<bytes> + (gpuRegionMax + 1) * 16<bytes>
+let gpuRegionCount (r: KPtr) = kRd32 r 0<bytes>
+let gpuRegionClear (r: KPtr) = kWr32 r 0<bytes> 0
+let gpuRegionCopy dst src = kCopy dst src (4<bytes> + gpuRegionCount src * 16<bytes>)
+
+let gpuRegionBox (r: KPtr) i =
+    let off = i * 16<bytes>
+    struct (kRd32 r (off + 4<bytes>), kRd32 r (off + 8<bytes>),
+            kRd32 r (off + 12<bytes>), kRd32 r (off + 16<bytes>))
+
+let private gpuRegionSet r i x0 y0 x1 y1 =
+    let off = i * 16<bytes>
+    kWr32 r (off + 4<bytes>) x0
+    kWr32 r (off + 8<bytes>) y0
+    kWr32 r (off + 12<bytes>) x1
+    kWr32 r (off + 16<bytes>) y1
+
+let private gpuRegionRemove r i last =
+    if i <> last then
+        let struct (x0, y0, x1, y1) = gpuRegionBox r last
+        gpuRegionSet r i x0 y0 x1 y1
+
+let private gpuRegionArea x0 y0 x1 y1 = int64 (x1 - x0) * int64 (y1 - y0)
+
+// Also used when reducing to the smaller inline nested-present budget.
+let gpuRegionLimit r limit =
+    let mutable n = gpuRegionCount r
+    while n > limit do
+        let mutable best = 0x7FFFFFFFFFFFFFFFL
+        let mutable first = 0
+        let mutable second = 1
+        for i = 0 to n - 2 do
+            let struct (x0, y0, x1, y1) = gpuRegionBox r i
+            let area = gpuRegionArea x0 y0 x1 y1
+            for j = i + 1 to n - 1 do
+                let struct (a, b, c, d) = gpuRegionBox r j
+                let cost = gpuRegionArea (gpuMin x0 a) (gpuMin y0 b) (gpuMax x1 c) (gpuMax y1 d) - area - gpuRegionArea a b c d
+                if cost < best then
+                    best <- cost
+                    first <- i
+                    second <- j
+        let struct (x0, y0, x1, y1) = gpuRegionBox r first
+        let struct (a, b, c, d) = gpuRegionBox r second
+        gpuRegionSet r first (gpuMin x0 a) (gpuMin y0 b) (gpuMax x1 c) (gpuMax y1 d)
+        n <- n - 1
+        gpuRegionRemove r second n
+    kWr32 r 0<bytes> n
+
+let gpuRegionAdd r x0 y0 x1 y1 =
+    if x1 > x0 && y1 > y0 then
+        let mutable left = x0
+        let mutable top = y0
+        let mutable right = x1
+        let mutable bottom = y1
+        let mutable n = gpuRegionCount r
+        let mutable i = 0
+        while i < n do
+            let struct (a, b, c, d) = gpuRegionBox r i
+            if left >= a && top >= b && right <= c && bottom <= d then
+                i <- n + 1
+            elif left > c || right < a || top > d || bottom < b then i <- i + 1
+            else
+                let l = gpuMin left a
+                let t = gpuMin top b
+                let u = gpuMax right c
+                let v = gpuMax bottom d
+                // Merge adjacent runs and overlapping boxes only if the
+                // union costs no more pixel work than drawing both.
+                if gpuRegionArea l t u v <= gpuRegionArea left top right bottom + gpuRegionArea a b c d then
+                    left <- l
+                    top <- t
+                    right <- u
+                    bottom <- v
+                    n <- n - 1
+                    gpuRegionRemove r i n
+                    i <- 0
+                else i <- i + 1
+        if i = n then
+            gpuRegionSet r n left top right bottom
+            n <- n + 1
+        kWr32 r 0<bytes> n
+        if n > gpuRegionMax then gpuRegionLimit r gpuRegionMax
+
+let gpuRegionUnion dst src =
+    for i = 0 to gpuRegionCount src - 1 do
+        let struct (x0, y0, x1, y1) = gpuRegionBox src i
+        gpuRegionAdd dst x0 y0 x1 y1
+
+// The physical GPU proc owns one page for the active target and the Intel
+// repair snapshots. Keep bounds for single-rectangle hardware and as a
+// conservative fallback if the initial page allocation fails.
+let mutable gpuDirtyRegions = kptrNull
 let mutable gpuDirtyAny = 0
 let mutable gpuDirtyX0 = 0
 let mutable gpuDirtyY0 = 0
 let mutable gpuDirtyX1 = 0
 let mutable gpuDirtyY1 = 0
 
+let gpuDirtyCount () =
+    if kIsNull gpuDirtyRegions then gpuDirtyAny else gpuRegionCount gpuDirtyRegions
+
+let gpuDirtyBox i =
+    if kIsNull gpuDirtyRegions then struct (gpuDirtyX0, gpuDirtyY0, gpuDirtyX1, gpuDirtyY1)
+    else gpuRegionBox gpuDirtyRegions i
+
 let gpuDirtyClear () =
+    if not (kIsNull gpuDirtyRegions) then gpuRegionClear gpuDirtyRegions
     gpuDirtyAny <- 0
     gpuDirtyX0 <- 0
     gpuDirtyY0 <- 0
@@ -77,6 +222,10 @@ let gpuDirtyClear () =
     gpuDirtyY1 <- 0
 
 let gpuDirtyUnion (x0: int) (y0: int) (x1: int) (y1: int) =
+    if gpuDirtyAny = 0 && kIsNull gpuDirtyRegions then
+        gpuDirtyRegions <- pageAllocK ()
+        if not (kIsNull gpuDirtyRegions) then kZero gpuDirtyRegions pageBytes
+    if not (kIsNull gpuDirtyRegions) then gpuRegionAdd gpuDirtyRegions x0 y0 x1 y1
     if gpuDirtyAny = 0 then
         gpuDirtyX0 <- x0
         gpuDirtyY0 <- y0
@@ -465,19 +614,29 @@ let gpuDetect (displays: DisplayFunction list) =
 // band; gfx.fs renders, gpu_comp.fs drives).  Here so gfx.fs can use them.
 let mutable gpuConBandY = 0
 let mutable gpuConBandH = 0                             // 0: no console band (gfx sets it)
+let mutable gpuPresentFullscreen = false                // true once Gpu/1 present owns scanout (suppress console band overlap)
 let mutable gpuConBytes = 0
-let mutable gpuLogTail = 0                              // consumer (GPU proc): next logRingPos to draw
-let mutable gpuLogDrops = 0
+let mutable gpuLogDrops = 0L
 
 // Bytes ready to draw, after skipping what the ring has overwritten (keep a
 // 1 KiB margin: the writer may be filling the slot just behind the tail).
 let gpuLogAvail () =
     let head = logRingPos
-    let keep = logRingSize - 1024
+    let keep = int64 (logRingSize - 1024)
     if head - gpuLogTail > keep then
         gpuLogDrops <- gpuLogDrops + (head - keep - gpuLogTail)
         gpuLogTail <- head - keep
-    head - gpuLogTail
+    int (head - gpuLogTail)
 
-let gpuLogByte (i: int) =
-    if logRingBase = kptrNull then 32 else kRd8 logRingBase ((i &&& (logRingSize - 1)) * 1<bytes>)
+let gpuLogByte (i: int64) =
+    if logRingBase = kptrNull then 32 else kRd8 logRingBase ((int i &&& (logRingSize - 1)) * 1<bytes>)
+
+// Track 2: validate whether a GPU BO/texture geometry is compatible with
+// direct zero-copy scanout (no CPU TRANSFER_FROM_HOST_3D readback).
+// fmt: 1 = BGRA8_UNORM, 2 = RGBA8_UNORM (matching GpuRenderSeam / Comp).
+let gpuCanDirectScanout (w: int) (h: int) (stride: int) (fmt: int) : bool =
+    if w < 1 || h < 1 || w > 4096 || h > 4096 then false
+    elif fmt <> 1 && fmt <> 2 then false
+    elif stride < w * 4 || (stride &&& 3) <> 0 then false
+    elif gpuFbWidth > 0 && gpuFbHeight > 0 && (w > gpuFbWidth || h > gpuFbHeight) then false
+    else true

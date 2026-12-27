@@ -11,7 +11,7 @@ extern int rbt_musl_bridge_mempipe_fd(void);
 #define RBT_WORKER_POLL_WRITABLE 2U
 #define RBT_WORKER_POLL_CLOSED   4U
 #define RBT_WORKER_CHAN_DEFAULT  6ULL
-#define RBT_WORKER_POLL_NS       100000000ULL /* 100 ms */
+#define RBT_WORKER_POLL_NS       UINT64_MAX /* until ready or closed */
 
 static inline uint64_t worker_save_fs8(void) {
     uint64_t v = 0ULL;

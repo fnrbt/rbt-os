@@ -1002,19 +1002,16 @@ static uint64_t mdl_current_thread_key(void) {
 #endif
 }
 
-static int g_tls_lock = 0;
-
-static void mdl_tls_lock(void) {
-    while (__atomic_exchange_n(&g_tls_lock, 1, __ATOMIC_ACQUIRE) != 0) {
-#if defined(__x86_64__)
-        __asm__ volatile ("pause");
+#ifdef RBT_PAL_HOST_MOCK
+#include <pthread.h>
+static pthread_mutex_t g_tls_lock = PTHREAD_MUTEX_INITIALIZER;
+static void mdl_tls_lock(void) { pthread_mutex_lock(&g_tls_lock); }
+static void mdl_tls_unlock(void) { pthread_mutex_unlock(&g_tls_lock); }
+#else
+static uint32_t g_tls_lock;
+static void mdl_tls_lock(void) { rbt_pal_mutex_lock(&g_tls_lock); }
+static void mdl_tls_unlock(void) { rbt_pal_mutex_unlock(&g_tls_lock); }
 #endif
-    }
-}
-
-static void mdl_tls_unlock(void) {
-    __atomic_store_n(&g_tls_lock, 0, __ATOMIC_RELEASE);
-}
 
 void rbt_musl_tls_cleanup_thread(uint64_t key) {
     if (key == 0ULL) {

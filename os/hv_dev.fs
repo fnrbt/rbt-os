@@ -330,6 +330,7 @@ let vIoapicDeliver (vm: KPtr) (pin: int) =
 // Full down rings do not block the VMM's other devices. Retry a latched
 // edge, or a level that is still asserted, after draining up messages.
 let vIoapicRetry (vm: KPtr) =
+    let mutable blocked = 0
     let pending = vIoapicPending vm
     if pending <> 0 then
         let mutable pin = 0
@@ -339,8 +340,11 @@ let vIoapicRetry (vm: KPtr) =
                 let rte = kRd64 (vIoapicRte vm pin) 0<bytes>
                 if rte &&& 0x10000L <> 0L || (rte &&& 0x8000L <> 0L && vIoapicLevels vm &&& bit = 0) then
                     vIoapicSetPending vm (vIoapicPending vm &&& ~~~bit)
-                else vIoapicDeliver vm pin
+                else
+                    vIoapicDeliver vm pin
+                    if vIoapicPending vm &&& bit <> 0 then blocked <- blocked ||| (1 <<< vIoapicDest vm rte)
             pin <- pin + 1
+    blocked
 
 // Set a pin's input level. Edge pins fire on 0 -> 1.
 let vIoapicSetIrq (vm: KPtr) (pin: int) (lvl: int) =

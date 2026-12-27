@@ -49,18 +49,15 @@ static BOOLEAN waitForClose(ULONG window)
         return FALSE;
     for (;;)
     {
-        /* The native syscall yields on an empty poll. Other events don't
-         * change these pixels or extend the deadline. */
-        LONGLONG event = request(WinPoll, window, 0, 0, 0, 0, 0);
-        if (event == -1)
+        LONGLONG now = request(WinTicks, window, 0, 0, 0, 0, 0);
+        if (now == -1 || now - start >= DisplayWaitMs)
+            return FALSE;
+        ULONG remaining = (ULONG)(DisplayWaitMs - (now - start));
+        LONGLONG event = request(WinPoll, window, remaining, 0, 0, 0, 0);
+        if (event == -1 || !event)
             return FALSE;
         if ((USHORT)event == WM_CLOSE)
             return TRUE;
-        LONGLONG now = request(WinTicks, window, 0, 0, 0, 0, 0);
-        if (now == -1)
-            return FALSE;
-        if (now - start >= DisplayWaitMs)
-            return FALSE;
     }
 }
 

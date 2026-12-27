@@ -86,7 +86,7 @@ OVMF="$OVMF_CODE"
 mkdir -p "$WORKDIR/esp/EFI/BOOT"; install -m 0644 "$EFI" "$WORKDIR/esp/EFI/BOOT/BOOTX64.EFI"
 LOG="$WORKDIR/serial.log"; : >"$LOG"
 echo "os-kvm: host $(hostname) smp=$SMP mem=$MEMORY timeout=${TIMEOUT}s qemu=$("$QEMU" --version | head -1)"
-extra=()
+extra=(-fw_cfg name=opt/fsc/boot-tests,string=1)
 if [[ ${OS_KVM_USER_DIVIDE:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/user-divide,string=1); fi
 if [[ ${OS_KVM_COMPONENTS:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/components,string=1); fi
 if [[ -n ${OS_KVM_DINAH:-} ]]; then

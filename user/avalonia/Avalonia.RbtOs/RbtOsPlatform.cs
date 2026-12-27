@@ -150,6 +150,9 @@ public static class RbtOsPlatform
                 "Failed to initialize rbt-os Surface/1 transport (RBT_SYS_SURFACE_MAP / RBT_SYS_CHAN_POLL).");
         }
 
+        var threading = new RbtOsPlatformThreading(transport);
+        Dispatcher.InitializeUIThreadDispatcher(threading);
+
         // Ensure Skia software renderer is registered before creating Compositor.
         if (AvaloniaLocator.Current.GetService<IPlatformRenderInterface>() == null)
         {
@@ -158,14 +161,12 @@ public static class RbtOsPlatform
 
         var skiaFontManager = InstallZeroFontconfigFonts(opts.FontProvider ?? DefaultFontProvider);
 
-        var threading = new RbtOsPlatformThreading();
-        var renderTimer = new RbtOsRenderTimer();
+        var renderTimer = new RbtOsRenderTimer(transport, opts.TargetFps);
         var renderLoop = RenderLoop.FromTimer(renderTimer);
         var settings = new RbtOsPlatformSettings();
         var keyboard = new KeyboardDevice();
 
         AvaloniaLocator.CurrentMutable
-            .Bind<IPlatformThreadingInterface>().ToConstant(threading)
             .Bind<IRenderTimer>().ToConstant(renderTimer)
             .Bind<IRenderLoop>().ToConstant(renderLoop)
             .Bind<ICursorFactory>().ToConstant(RbtOsCursorFactory.Instance)
@@ -217,16 +218,20 @@ public static class RbtOsPlatform
     public static int RunMainLoop(CancellationToken cancellationToken = default)
     {
         var runtime = Current ?? throw new InvalidOperationException("RbtOsPlatform is not initialized.");
-        var frameDelayMs = Math.Max(1, 1000 / 60);
-
-        while (!cancellationToken.IsCancellationRequested)
+        using var cancellation = cancellationToken.Register(runtime.Transport.Wake);
+        const int inputBatch = 128;
+        while (!cancellationToken.IsCancellationRequested && runtime.PrimaryWindow is not { IsClosed: true })
         {
-            var win = runtime.PrimaryWindow;
-            if (win is { IsClosed: true })
-                break;
+            var moreInput = runtime.PrimaryWindow?.DrainInput(inputBatch) == inputBatch;
+            runtime.Threading.PumpPending();
+            if (runtime.RenderTimer.DelayMs <= 0)
+                runtime.RenderTimer.TriggerTick();
 
-            runtime.PumpFrame();
-            runtime.Threading.WaitForSignal(frameDelayMs);
+            if (runtime.PrimaryWindow is { IsClosed: true } || cancellationToken.IsCancellationRequested)
+                break;
+            // A full batch may leave messages in the shim even when OsChan is empty.
+            if (!moreInput && !runtime.Threading.WaitForWork(runtime.RenderTimer.DelayMs))
+                break;
         }
 
         return 0;

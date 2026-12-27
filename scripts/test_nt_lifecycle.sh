@@ -36,4 +36,5 @@ exec python3 -IB "$root/scripts/nt_lifecycle.py" "$mode" "$work" "$seconds" \
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE//,/,,}" \
     -drive format=raw,file=fat:rw:esp -display none -vga none \
     -device "virtio-gpu-pci,xres=$w,yres=$h" -nic none -monitor none \
+    -fw_cfg name=opt/fsc/theme,string=motif \
     -serial file:serial.log -no-reboot -qmp unix:qmp.sock,server=on,wait=off "${args[@]}"

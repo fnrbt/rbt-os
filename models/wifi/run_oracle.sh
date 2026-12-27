@@ -67,10 +67,11 @@ case "$CHIP" in
             adl-s) PCI_ID=8086:7af0; SLOT=14.3 ;;
             ax210) PCI_ID=8086:2725 ;;
             ax200) PCI_ID=8086:2723 ;;
+            7265d) PCI_ID=8086:095a; WANT_IRQ=msi ;;
             8260)  PCI_ID=8086:24f3; WANT_IRQ=msi ;;
             8265)  PCI_ID=8086:24fd; WANT_IRQ=msi ;;
         esac
-        [[ "$PLATFORM" = 826? ]] || STD="${STD/wpa3 /wpa3 he }"
+        [[ "$PLATFORM" = 7265d || "$PLATFORM" = 826? ]] || STD="${STD/wpa3 /wpa3 he }"
         [[ -n $WF_PNVM ]] && { STD="${STD/he /he h2e }"; SCAN_EXPECT+=" fsc-6g"; }
         TESTS="${TESTS:-$STD}"
         ARGS="--platform $PLATFORM"

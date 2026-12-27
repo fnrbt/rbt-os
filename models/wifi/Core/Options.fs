@@ -28,12 +28,14 @@ type WifiOptions =
       /// Firmware host-command latency (ns).
       CmdLatencyNs: int64
       Verbose: bool }
-    member o.FhBoot = o.DeviceId = 0x24F3 || o.DeviceId = 0x24F4 || o.DeviceId = 0x24FD
+    member o.Iwl7000 = o.DeviceId = 0x095A
+    member o.FhBoot = o.Iwl7000 || o.DeviceId = 0x24F3 || o.DeviceId = 0x24F4 || o.DeviceId = 0x24FD
     member o.Cc = o.DeviceId = 0x2723
     member o.Discrete = o.FhBoot || o.Cc || o.DeviceId = 0x2725
     member o.TxPtrMask = if o.FhBoot || o.Cc then 255 else 0xFFFF
     member o.MacType =
         match o.DeviceId with
+        | 0x095A -> 0x21
         | 0x24F3 | 0x24F4 -> 0x20
         | 0x24FD -> 0x23
         | 0x2723 -> 0x34
@@ -41,6 +43,7 @@ type WifiOptions =
         | _ -> 0x37
     member o.Model =
         match o.DeviceId with
+        | 0x095A -> "7265D"
         | 0x24F3 | 0x24F4 -> "8260"
         | 0x24FD -> "8265"
         | 0x2723 -> "AX200"
@@ -86,6 +89,7 @@ module WifiOptions =
                 match (v ()).ToLowerInvariant() with
                 | "adl-p" -> o <- { o with DeviceId = 0x51F0 }
                 | "adl-s" -> o <- { o with DeviceId = 0x7AF0 }
+                | "7265d" -> o <- { o with DeviceId = 0x095A; SubsysDevice = 0x5010; Revision = 0x59 }
                 | "8260" -> o <- { o with DeviceId = 0x24F3; SubsysDevice = 0x0010; Revision = 0x3A }
                 | "8265" -> o <- { o with DeviceId = 0x24FD; SubsysDevice = 0x0010; Revision = 0x78 }
                 | "ax200" -> o <- { o with DeviceId = 0x2723; SubsysDevice = 0x0084; Revision = 0x1A }

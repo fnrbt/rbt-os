@@ -21,7 +21,7 @@ module IntelAudio
 // i915's audio component becomes two rings.  The kernel creates them
 // Mode changes and ELD requests travel over the explicitly wired duplex port.
 // Requests and notifications are words; ELD replies use an owned bounded
-// buffer. The GPU proc serves the request endpoint from its output tick.
+// buffer. The GPU proc waits directly on the request endpoint.
 // ============================================================================
 
 [<Struct>]
@@ -520,12 +520,8 @@ let private adRequest (a: DisplayAudio) (m: int) =
                 adConfigUpdate a a.Slots.[t] t
     elif kind = adGetEld then adReply a port (adTrOfPort a port)
 
-let mdAudioService (a: DisplayAudio) =
-    if a.Wire.Receive <> 0L<recvendpoint> then
-        let mutable m = endpointTryRecv a.Wire.Receive
-        while m >= 0 do
-            adRequest a m
-            m <- endpointTryRecv a.Wire.Receive
-        if m = -2 then
-            a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs 0
-            adMaybeReleaseWell a
+let mdAudioService (a: DisplayAudio) m =
+    if m >= 0 then adRequest a m
+    elif m = ENDPOINT_CLOSED then
+        a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs 0
+        adMaybeReleaseWell a

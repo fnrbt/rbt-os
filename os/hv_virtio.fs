@@ -204,16 +204,15 @@ let vioControl (s: KPtr) (slot: int) (command: int) (expected: int) =
     kWr32 s (VIO_PENDING * 1<bytes>) 0
     let mutable sent = false
     let mutable failed = false
+    let either = Choose(Send(down, command), Wrap(Recv up, fun x ->
+        let m = hvRingUnpack x
+        if m <> 0 then msgRelease m
+        failed <- x = RING_CLOSED || x = (VIO_CODE_FAILED ||| slot)
+        0))
     while not sent && not failed && not (deadlinePassed deadline) do
-        let rc = ringTryWriteWake down command
-        sent <- rc = 1
-        failed <- rc = RING_CLOSED
-        if not sent && not failed then
-            let x = ringTryRead up
-            let m = hvRingUnpack x
-            if m <> 0 then msgRelease m
-            failed <- x = RING_CLOSED || x = (VIO_CODE_FAILED ||| slot)
-            if not failed then yield_ ()
+        let rc = syncUntil either deadline
+        sent <- rc = command
+        if rc = RING_CLOSED || rc = NOT_READY then failed <- true
     if sent then vioAwaitBackend up slot expected deadline
     elif failed then VIO_CODE_FAILED
     else 0
@@ -241,7 +240,7 @@ let vioQueueSetup (vm: KPtr) (slot: int) (s: KPtr) (q: int) (ring: int) =
 // Publish geometry before any kick for its queue. A kick is only a hint to
 // examine the avail index, so several unsent kicks coalesce into one.
 let vioFlush (vm: KPtr) =
-    let mutable retry = false
+    let mutable retry = Never
     let mutable slot = 0
     while slot < VIRTIO_NSLOTS do
         let s = vioSlot vm slot
@@ -249,16 +248,21 @@ let vioFlush (vm: KPtr) =
         if pending <> 0 && kRd32 s (VIO_DMA_BLOCKED * 1<bytes>) = 0 then
             let ring = int (kRd64 s (VIO_RING * 1<bytes>))
             let mutable q = 0
+            let generation = msgGeneration ()
+            let mutable noMessage = false
             while q < 4 && pending <> 0 do
                 let setup = 1 <<< q
                 let notify = setup <<< 4
                 if pending &&& setup <> 0 && ringUsed ring < ringCapacity ring - 1 then
                     if vioQueueSetup vm slot s q ring then pending <- pending &&& ~~~setup
+                    else noMessage <- true
                 if pending &&& (setup ||| notify) = notify then
                     if ringTryWriteWake ring (VIO_CODE_NOTIFY ||| q) = 1 then pending <- pending &&& ~~~notify
                 q <- q + 1
             kWr32 s (VIO_PENDING * 1<bytes>) pending
-            retry <- retry || pending <> 0
+            if pending <> 0 then
+                let ready = if noMessage then MessagesChanged generation else RingWritable ring
+                retry <- Choose(retry, ready)
         slot <- slot + 1
     retry
 
@@ -427,6 +431,7 @@ let vioFence (vm: KPtr) (slot: int) (command: int) (expected: int) (onEvent: KPt
     let up = int (kRd64 s (VIO_UPRING * 1<bytes>))
     let deadline = deadlineInMs 5000L<ms>
     let ack = Recv up
+    let room = Choose(RingWritable down, RingReadable up)
     let mutable sent = false
     let mutable done_ = false
     let mutable failed = false
@@ -435,13 +440,13 @@ let vioFence (vm: KPtr) (slot: int) (command: int) (expected: int) (onEvent: KPt
             let rc = ringTryWriteWake down command
             sent <- rc = 1
             failed <- rc = RING_CLOSED
+        if not sent && not failed then syncUntil room deadline |> ignore
         let x = if sent then syncUntil ack deadline elif failed then RING_CLOSED else ringTryRead up
         let m = hvRingUnpack x
         if m <> 0 then msgRelease m
         elif sent && x = (expected ||| slot) then done_ <- true
         elif x = RING_CLOSED || x = (VIO_CODE_FAILED ||| slot) || x = (VIO_CODE_GONE ||| slot) then failed <- true
         elif x &&& 15 = slot && (x &&& 0xF000 = VIO_CODE_IRQ || x &&& 0xF000 = VIO_CODE_CFG) then onEvent vm x
-        elif not sent && x = NOT_READY then yield_ ()
     if not done_ then
         putS "[HV] backend fence failed slot="
         putd slot
@@ -685,7 +690,9 @@ let bqSetup (bq: KPtr) (m: int) =
                 hvGuestDmaWriteView bq 40<bytes> view
                 kWr64 bq 48<bytes> 1L
 
-let bqPop (bq: KPtr) : int =
+// A published index alone does not make a queue runnable. The next slot
+// may be unmapped, in which case the worker must await a new guest kick.
+let private bqNext (bq: KPtr) consume : int =
     if bqReady bq = 0 then -1
     else
         let dma = bqEnter (bqTicket bq) dmaRead
@@ -702,11 +709,16 @@ let bqPop (bq: KPtr) : int =
                     let at = avail + int64 (4 + (last &&& (num - 1)) * 2) * 1L<guestiova>
                     let entry = bqLeaf dma dmaRead at 2L<bytes>
                     if not (kIsNull entry) then
-                        let head = kRd16 entry 0<bytes>
-                        kWr64 bq 32<bytes> (int64 ((last + 1) &&& 0xFFFF))
-                        if head < num then result <- head
+                        if not consume then result <- 1
+                        else
+                            let head = kRd16 entry 0<bytes>
+                            kWr64 bq 32<bytes> (int64 ((last + 1) &&& 0xFFFF))
+                            if head < num then result <- head
             bqLeave dma
             result
+
+let bqPop bq = bqNext bq true
+let bqHasWork bq = if bqNext bq false = 1 then 1 else 0
 
 // Snapshot one split-ring descriptor while its translation is pinned.
 let bqDesc (bq: KPtr) (i: int) =
@@ -753,13 +765,6 @@ let bqPush (bq: KPtr) (head: int) (len: int) =
 // VRING_USED_F_NO_NOTIFY on/off
 let bqNoNotify (bq: KPtr) (on: int) =
     if bqReady bq = 1 && bqWrite bq (guestIOVA (kRd64 bq 24<bytes>)) 2 (int64 on) then cpuMfence ()
-
-let bqHasWork (bq: KPtr) : int =
-    if bqReady bq = 0 then 0
-    else
-        let struct (ok, idx) = bqRead bq (guestIOVA (kRd64 bq 16<bytes> + 2L)) 2
-        let pending = (int idx - int (kRd64 bq 32<bytes>)) &&& 0xFFFF
-        if ok && pending > 0 && pending <= bqNum bq then 1 else 0
 
 // Bounded descriptor-chain byte gather/scatter helpers using a caller-owned
 // DMA bounce buffer (no host pointers retained, strict direction ordering,
@@ -1048,7 +1053,9 @@ type HvAgentTest = {
 type HvAgentGrant = HvAgentProof of HvAgentTest | HvAgentDesktop
 
 let hvExchangeLimit = 1016<bytes>
-let hvExchangePoll = 20<vmop>
+let hvExchangeSync = 20<vmop>
+let hvExchangeAwait = 25<vmop>
+let hvExchangeReady = 5
 let hvExchangeImported = 1
 let hvExchangeSame = 2
 let hvExchangeChanged = 3
@@ -1074,6 +1081,7 @@ type private HvAgentSession = {
     mutable ExchangeSlot: int
     mutable ImportSize: int<bytes>
     mutable Unconfirmed: int
+    mutable Verify: bool
     Incoming: KPtr
     Outgoing: KPtr
     mutable Step: int
@@ -1195,6 +1203,9 @@ let private hvAgentReadme s (test: HvAgentTest) =
 
 let private hvAgentSchedule s test =
     if s.Step = 2 then hvAgentApp s vmAppStart
+    elif s.Step = 3 then
+        kWr32 s.Outgoing 9<bytes> 0
+        hvAgentRequest s 9 4 0 "" // WAIT_PROGRESS after zero
     elif s.Step = 4 then hvAgentApp s vmAppStop
     elif s.Step <= 5 then hvAgentApp s vmAppStatus
     elif s.Step > 35 then hvAgentReadme s test
@@ -1223,12 +1234,12 @@ let private hvExchangeBegin s (server: VmServer) word =
     let n = bufFrozenLength input * 1<bytes>
     let p = s.Outgoing
     let staging = kAdd s.Shadow 2048<bytes>
-    if word <> int hvExchangePoll || (slot <> 1 && slot <> 2) ||
+    if word <> int hvExchangeSync || (slot <> 1 && slot <> 2) ||
        n <= 0<bytes> || n > hvExchangeLimit || not (bufFrozenCopyOut input 0<bytes> staging n) then
         vmReply server vmDenied |> ignore
     elif s.Step <> agentDone then vmReply server (if s.Step = agentFailed then vmFailed else vmBadState) |> ignore
     else
-        s.Client <- hvExchangePoll
+        s.Client <- hvExchangeSync
         s.ExchangeSlot <- slot
         let prev = hvExchangeShadow s
         let changed = kRd32 prev 0<bytes> <> int n || not (kEq (kAdd prev 4<bytes>) staging n)
@@ -1287,6 +1298,7 @@ let private hvExchangeFrame s port op code n =
         if sent then
             snapshot data n
             s.Unconfirmed <- s.Unconfirmed ||| bit
+            s.Verify <- true
             hvAgentComplete s
         else hvAgentFail s port
 
@@ -1302,6 +1314,7 @@ let private hvAgentFrame s port =
             | HvAgentDesktop ->
                 s.Step <- agentDone
                 s.Expiry <- deadlineNever
+                if s.Client = hvExchangeAwait then hvAgentRequest s 8 0 0 ""
             | HvAgentProof _ ->
                 s.Step <- 1
                 s.Expiry <- deadlineInMs 15000L<ms>
@@ -1314,11 +1327,14 @@ let private hvAgentFrame s port =
         let code = kRd8 p 9<bytes>
         let n = s.FrameSize - 10<bytes>
         s.OutSize <- 0<bytes>
-        if s.Client = hvExchangePoll then hvExchangeFrame s port op code n
+        if s.Client = hvExchangeSync then hvExchangeFrame s port op code n
+        elif s.Client = hvExchangeAwait then
+            if op = 136 && code = 0 && n = 0<bytes> then hvAgentAbort s port hvExchangeReady
+            else hvAgentFail s port
         elif s.Client <> 0<vmop> && code >= 1 && code <= 5 && n = 0<bytes> then
             hvAgentAbort s port (if code = 2 then vmDenied elif code = 3 || code = 4 then vmBadState else vmFailed)
         elif code <> s.ExpectCode then hvAgentFail s port
-        elif op = 130 || op = 131 then
+        elif op = 130 || op = 131 || op = 137 then
             if n <> 7<bytes> then hvAgentFail s port
             else
                 let state = kRd8 p 10<bytes>
@@ -1336,9 +1352,9 @@ let private hvAgentFrame s port =
                 elif s.Step = 1 && idle then
                     s.Step <- 2
                     s.Due <- deadlineInMs 0L<ms>
-                elif s.Step = 3 && running then
-                    if progress <> 0L then s.Step <- 4
-                    s.Due <- deadlineInMs (if progress = 0L then 25L<ms> else 0L<ms>)
+                elif s.Step = 3 && running && progress > 0L then
+                    s.Step <- 4
+                    s.Due <- deadlineInMs 0L<ms>
                 elif (s.Step = 4 || s.Step = 5) && exited && progress > 0L then
                     s.Step <- s.Step + 1
                     s.Due <- deadlineInMs 0L<ms>
@@ -1420,7 +1436,7 @@ let hvAgentConProc ring vmmRing slot grant port =
         let scratch = kAdd page 512<bytes>
         let tx = { head = -1; desc = 0; walked = 0; offset = 0<bytes> }
         let s = { Grant = grant; Incoming = kAdd page 1024<bytes>; Outgoing = kAdd page 2112<bytes>
-                  Shadow = shadow; ExchangeSlot = 0; ImportSize = 0<bytes>; Unconfirmed = 0
+                  Shadow = shadow; ExchangeSlot = 0; ImportSize = 0<bytes>; Unconfirmed = 0; Verify = false
                   Step = 0; Serial = 0; InCount = 0<bytes>; FrameSize = 4<bytes>; OutSize = 0<bytes>
                   Sent = 0<bytes>
                   Expiry = deadlineNever
@@ -1452,6 +1468,16 @@ let hvAgentConProc ring vmmRing slot grant port =
             let x = syncUntil wait limit
             if source then
                 if x = ENDPOINT_CLOSED then connected <- false
+                elif x = int hvExchangeAwait && not (kIsNull shadow) then
+                    if s.Step = agentFailed then hvAgentReply port vmFailed
+                    elif s.Verify then
+                        s.Verify <- false
+                        hvAgentReply port hvExchangeReady
+                    else
+                        s.Client <- hvExchangeAwait
+                        if s.Step = agentDone then
+                            hvAgentRequest s 8 0 0 ""
+                            rxPending <- true
                 elif x >= 0 && not (kIsNull shadow) then
                     match port with
                     | Some server ->
@@ -1489,9 +1515,12 @@ let hvAgentConProc ring vmmRing slot grant port =
                         s.Expiry <- deadlineNext s.Expiry elapsed
                         s.Due <- deadlineNext s.Due elapsed
                 elif x &&& 0xF000 = VIO_CODE_RESET then
-                    hvAgentAbort s port vmBadState
+                    let watching = s.Client = hvExchangeAwait
+                    if watching then hvAgentComplete s else hvAgentAbort s port vmBadState
+                    if watching then s.Client <- hvExchangeAwait
                     s.Step <- 0
                     s.Unconfirmed <- 0
+                    s.Verify <- false
                     if not (kIsNull shadow) then kZero shadow pageBytes
                     kZero page 4096<bytes>
                     tx.head <- -1
@@ -1959,10 +1988,14 @@ let private vnetFromGuest (s: HvNetQueues) device subnet =
 // 2 unregister sent. An expired submission leaves the state attached.
 let private vnetUnregister (device: NdVmDriver) =
     let until = deadlineInMs 1000L<ms>
-    let mutable sent = ndVmUnregister device
+    let writable = EndpointWritable(device.evt, 1)
+    let mutable sent = 0
     while sent = 0 && not (deadlinePassed until) && endpointReceiverForSend device.evt > 0 do
-        syncUntil Never (deadlineEarliest until (deadlineInMs 1L<ms>)) |> ignore
-        sent <- ndVmUnregister device
+        if syncUntil writable until > 0 then
+            let generation = bufGeneration ()
+            sent <- ndVmUnregister device
+            if sent = 0 && endpointReceiverForSend device.evt > 0 then
+                syncUntil (BuffersChanged generation) until |> ignore
     if sent = 0 then 1
     elif ndVmAwaitUnregAck device then -1
     else 2
@@ -1997,7 +2030,7 @@ let private hvNetWorker (ring: int) (vmmRing: int) (slot: int) (port: NdPort) (d
         let mutable linked = false
         let mutable resetPending = false
         let mutable txPending = false
-        let mutable retryLink = false
+        let mutable linkReady = Never
         let mutable paused = 0
         let mutable running = true
         while running do
@@ -2008,7 +2041,7 @@ let private hvNetWorker (ring: int) (vmmRing: int) (slot: int) (port: NdPort) (d
                     if resetPending then pausedControl else vmm
                 elif txPending && linked then networkKick
                 else network
-            let x = syncUntil wait (if paused = 0 && retryLink then deadlineInMs 1L<ms> else deadlineNever)
+            let x = syncUntil (if paused = 0 && registration = 1 then Choose(wait, linkReady) else wait) deadlineNever
             let mutable txUsed = false
             if (source = 1 || source = 2) && x = ENDPOINT_CLOSED then running <- false
             elif source = 1 then
@@ -2075,12 +2108,17 @@ let private hvNetWorker (ring: int) (vmmRing: int) (slot: int) (port: NdPort) (d
                         if txPending then yield_ ()
                     else txPending <- true
             if running && paused = 0 then
-                retryLink <- false
+                linkReady <- Never
                 // Bring the link up once both queues are configured. Individual
                 // queue retirement must not close the link for the other queue.
                 if registration = 1 && not resetPending && not linked && bqReady s.guestRx = 1 && bqReady s.guestTx = 1 then
-                    if ndVmLinkChange device 1 10000 = 1 then linked <- true
-                    else retryLink <- true
+                    let room = endpointSendRoom device.evt
+                    if room = ENDPOINT_CLOSED then running <- false
+                    elif room = 0 then linkReady <- EndpointWritable(device.evt, 1)
+                    else
+                        let generation = bufGeneration ()
+                        if ndVmLinkChange device 1 10000 = 1 then linked <- true
+                        else linkReady <- BuffersChanged generation
                 let rxUsed = linked && vnetFlushRx s
                 vioBackendQueuesUsed vmmRing slot ((if rxUsed then 1 else 0) ||| (if txUsed then 2 else 0))
         while s.count > 0 do bufRelease (vnetPop s)

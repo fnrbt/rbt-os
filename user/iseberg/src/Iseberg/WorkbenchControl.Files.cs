@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Text;
 using Avalonia.Controls;
+using Avalonia.Threading;
 using Iseberg.Core;
 
 namespace Iseberg;
@@ -8,6 +10,116 @@ public sealed partial class WorkbenchControl
 {
     private readonly Dictionary<Guid, string?> notifiedFileVersions = [];
     private bool checkingExternalFiles;
+    private static readonly StringComparer LocalPaths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private readonly Dictionary<string, FileSystemWatcher> fileWatchers = new(LocalPaths);
+    private readonly ConcurrentDictionary<string, byte> changedPaths = new(LocalPaths);
+    private readonly HashSet<ScriptTab> pendingExternalChecks = [];
+    private readonly DispatcherTimer externalChangeTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+
+    private void UpdateFileWatchers()
+    {
+        if (!initialized || windowClosed || hostWindow is null || restoringWorkbench) return;
+        var files = trackedDocuments.Values.Select(item => item.File)
+            .Where(file => !file.IsRemote && file.Path is not null)
+            .ToLookup(file => Path.GetDirectoryName(file.Path!)!, file => Path.GetFileName(file.Path!), LocalPaths);
+        foreach (var (directory, watcher) in fileWatchers)
+        {
+            if (files.Contains(directory) && watcher.EnableRaisingEvents) continue;
+            watcher.Dispose();
+            fileWatchers.Remove(directory);
+        }
+        foreach (var group in files)
+        {
+            if (fileWatchers.TryGetValue(group.Key, out var current))
+            {
+                foreach (var name in group)
+                    if (!current.Filters.Contains(name)) current.Filters.Add(name);
+                for (var i = current.Filters.Count - 1; i >= 0; i--)
+                    if (!group.Contains(current.Filters[i], LocalPaths)) current.Filters.RemoveAt(i);
+                continue;
+            }
+            FileSystemWatcher? watcher = null;
+            try
+            {
+                watcher = new FileSystemWatcher(group.Key);
+                foreach (var name in group.Distinct(LocalPaths)) watcher.Filters.Add(name);
+                watcher.Changed += OnWatchedFileChanged;
+                watcher.Created += OnWatchedFileChanged;
+                watcher.Deleted += OnWatchedFileChanged;
+                watcher.Renamed += OnWatchedFileChanged;
+                watcher.Error += OnWatcherError;
+                watcher.EnableRaisingEvents = true;
+                fileWatchers.Add(group.Key, watcher);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException
+                or System.ComponentModel.Win32Exception)
+            {
+                watcher?.Dispose();
+                // Hosts without filesystem notifications still check on activation and before saving.
+                System.Diagnostics.Trace.TraceWarning("Cannot watch {0}: {1}", group.Key, ex.Message);
+            }
+        }
+    }
+
+    private void StopFileWatchers()
+    {
+        externalChangeTimer.Stop();
+        foreach (var watcher in fileWatchers.Values) watcher.Dispose();
+        fileWatchers.Clear();
+        changedPaths.Clear();
+        pendingExternalChecks.Clear();
+    }
+
+    private void OnWatchedFileChanged(object sender, FileSystemEventArgs e)
+    {
+        changedPaths.TryAdd(e.FullPath, 0);
+        if (e is RenamedEventArgs renamed) changedPaths.TryAdd(renamed.OldFullPath, 0);
+        RequestUiRefresh(ExternalChanged);
+    }
+
+    private void OnWatcherError(object sender, ErrorEventArgs e)
+    {
+        // An overflow loses filenames. Check all open local documents once.
+        changedPaths.TryAdd(string.Empty, 0);
+        RequestUiRefresh(ExternalChanged);
+    }
+
+    private void ScheduleExternalCheck()
+    {
+        var all = changedPaths.TryRemove(string.Empty, out _);
+        foreach (var path in changedPaths.Keys)
+        {
+            if (path.Length == 0 || !changedPaths.TryRemove(path, out _)) continue;
+            foreach (var (tab, tracked) in trackedDocuments)
+                if (!tracked.File.IsRemote && LocalPaths.Equals(tracked.File.Path, path)) pendingExternalChecks.Add(tab);
+        }
+        if (all)
+            foreach (var (tab, tracked) in trackedDocuments)
+                if (!tracked.File.IsRemote && tracked.File.Path is not null) pendingExternalChecks.Add(tab);
+        ResumeExternalChecks();
+    }
+
+    private static bool CanCheckExternalFile(SessionModel session, ScriptTab tab) =>
+        tab.File.IsRemote ? session.Engine.State == SessionState.Ready && FileInCurrentRunspace(session, tab) :
+            session.Engine.State is SessionState.Ready or SessionState.Starting;
+
+    private void ResumeExternalChecks()
+    {
+        if (windowClosed || closingInProgress || restoringWorkbench || checkingExternalFiles || hostWindow?.IsActive != true ||
+            externalChangeTimer.IsEnabled) return;
+        foreach (var tab in pendingExternalChecks)
+            if (CanCheckExternalFile(trackedDocuments[tab].Owner, tab))
+            {
+                externalChangeTimer.Start();
+                break;
+            }
+    }
+
+    private async void OnExternalChangeDeadline(object? sender, EventArgs e)
+    {
+        externalChangeTimer.Stop();
+        if (!windowClosed && hostWindow?.IsActive == true) await GuardAsync(CheckPendingFilesAsync);
+    }
 
     private async Task<ScriptFile?> ReadFileAsync(SessionModel owner, string path, bool remote, ScriptEncoding? encoding = null)
     {
@@ -72,29 +184,43 @@ public sealed partial class WorkbenchControl
     /// <summary>Checks open files for external content changes and offers reload/keep-edits prompts.</summary>
     public async Task CheckExternalFilesAsync()
     {
+        if (windowClosed || closingInProgress || restoringWorkbench) return;
+        foreach (var tab in trackedDocuments.Keys)
+            if (tab.File.Path is not null) pendingExternalChecks.Add(tab);
+        await CheckPendingFilesAsync();
+    }
+
+    private async Task CheckPendingFilesAsync()
+    {
         if (checkingExternalFiles || closingInProgress || restoringWorkbench) return;
         checkingExternalFiles = true;
         try
         {
-            foreach (var session in Workbench.Sessions.ToArray())
+            foreach (var tab in pendingExternalChecks.ToArray())
             {
-                if (session.Engine.State is not (SessionState.Ready or SessionState.Starting)) continue;
-                foreach (var tab in session.Files.ToArray())
-                {
-                    if (tab.File.Path is not { } path ||
-                        tab.File.IsRemote && (!FileInCurrentRunspace(session, tab) || session.Engine.State != SessionState.Ready)) continue;
-                    var version = tab.File.IsRemote ? await session.Engine.GetRemoteFileVersionAsync(path) :
-                        await ScriptFile.ReadVersionAsync(path);
-                    if (version == tab.File.SavedVersion || notifiedFileVersions.TryGetValue(tab.RecoveryId, out var notified) && notified == version)
-                        continue;
-                    notifiedFileVersions[tab.RecoveryId] = version;
-                    var choice = await Dialogs.ChooseAsync(HostWindow, UiText.Get("ExternalChange"),
-                        string.Format(UiText.Get("ExternalChangeHint"), path), UiText.Get("ReloadFile"), UiText.Get("KeepEdits"));
-                    if (choice == UiText.Get("ReloadFile")) await ReloadFileAsync(tab, confirm: false);
-                }
+                if (windowClosed || closingInProgress) return;
+                if (!trackedDocuments.TryGetValue(tab, out var tracked) || !CanCheckExternalFile(tracked.Owner, tab)) continue;
+                pendingExternalChecks.Remove(tab);
+                if (tab.File.Path is not { } path) continue;
+                var version = tab.File.IsRemote ? await tracked.Owner.Engine.GetRemoteFileVersionAsync(path) :
+                    await ScriptFile.ReadVersionAsync(path);
+                if (windowClosed || closingInProgress || !trackedDocuments.ContainsKey(tab) ||
+                    tab.File != tracked.File || tab.File.Path != path) continue;
+                if (version == tab.File.SavedVersion || notifiedFileVersions.TryGetValue(tab.RecoveryId, out var notified) && notified == version)
+                    continue;
+                notifiedFileVersions[tab.RecoveryId] = version;
+                var choice = await Dialogs.ChooseAsync(HostWindow, UiText.Get("ExternalChange"),
+                    string.Format(UiText.Get("ExternalChangeHint"), path), UiText.Get("ReloadFile"), UiText.Get("KeepEdits"));
+                if (!windowClosed && !closingInProgress && choice == UiText.Get("ReloadFile") &&
+                    trackedDocuments.ContainsKey(tab) && tab.File == tracked.File && tab.File.Path == path)
+                    await ReloadFileAsync(tab, confirm: false);
             }
         }
-        finally { checkingExternalFiles = false; }
+        finally
+        {
+            checkingExternalFiles = false;
+            ResumeExternalChecks();
+        }
     }
 
     private async Task<bool> SaveWithConflictCheckAsync(SessionModel owner, ScriptTab tab, string path, bool remote)

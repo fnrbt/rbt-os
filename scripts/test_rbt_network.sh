@@ -17,6 +17,7 @@ if [[ -n ${B_PIN_DIR:-} ]]; then
     export FAKENIC_SO FAKENIC_RTL_SO
 fi
 export OS_READY_RE='\[RBT\] dispatch'
+export EXTRA_QEMU_ARGS="${EXTRA_QEMU_ARGS:-} -fw_cfg name=opt/fsc/boot-tests,string=1"
 export STOP_NOW_RE='KERNEL PANIC|\[PANIC\]|\[ND\] FAIL'
 run_network() {
     local dir=$1 mode=$2

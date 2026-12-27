@@ -384,8 +384,14 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
     member this.Control(cmd: string) : int =
         let parts = cmd.Trim().Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
         match parts with
-        | [| "rfkill"; "on" |] -> fw.RfSwitchOn <- true; 0
-        | [| "rfkill"; "off" |] -> fw.RfSwitchOn <- false; 0
+        | [| "rfkill"; ("on" | "off") as setting |] ->
+            let enabled = setting = "on"
+            if enabled <> fw.RfSwitchOn then
+                fw.RfSwitchOn <- enabled
+                // Platform wake carries no pin value: the host must still
+                // query WF_RF_PIN_CTRL to sample the hardware switch.
+                if fw.Running then wfdma.RaiseMcuSw Regs.mcuCmdWakeRxPcie
+            0
         | [| "fail-mcu-cmd" |] | [| "fail-mcu-cmd"; "on" |] ->
             fw.FailMcuCmdCount <- 1
             log 0 "fault-inject: armed one-shot MCU command failure"

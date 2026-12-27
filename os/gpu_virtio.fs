@@ -13,13 +13,70 @@ let mutable private vgpuDevice : MmioBase = mmioOf 0L
 let mutable private vgpuNotify : MmioBase = mmioOf 0L
 let mutable private vgpuNotifyMul = 0
 let private vgpuQI = 4
+let private vgpuCmdBufPages = 18<pages>   // 64 KiB request buffer + 4 KiB dedicated response page + 4 KiB lock page
+let private vgpuCmdRespOff = 65536<bytes>
+let private vgpuLockOff = 69632<bytes>
 let mutable private vgpuCmdBuf : KPtr = kptrNull
 let mutable private vgpuControlLive = false
 let mutable private vgpuVirgl = false
+let vgpuUsesVirgl () = vgpuVirgl
 let mutable private vgpuFenceId = 0L
 let mutable private vgpuPitch = 0<bytes>
 let mutable private vgpuResource = 1
 let mutable private vgpuSpare = 2
+let mutable private vgpuBacking = kptrNull
+let mutable private vgpuWake = 0<irqwait>
+let mutable private vgpuCommandWake = 0<irqwait>
+let mutable private vgpuResume = 0
+let mutable private vgpuDisplayPid = 0
+let mutable private vgpuHead = -1
+let mutable private vgpuTail = -1
+let mutable private vgpuExpires = deadlineNever
+let mutable private vgpuPresenting = false
+let mutable private vgpuDue = deadlineNever
+let mutable private vgpuIndex = 0
+let mutable private vgpuFlushing = false
+let mutable private vgpuRetries = 0
+let mutable private vgpuAsync = false
+let mutable private vgpuBlocked = false
+
+// The GPU proc owns the queue. Keep the immutable batch and the next batch
+// in the unused part of the lock page, outside both DMA descriptors.
+let private vgpuActive () = kAdd vgpuCmdBuf (vgpuLockOff + 64<bytes>)
+let private vgpuPending () = kAdd (vgpuActive ()) gpuRegionBytes
+
+// Explicit VirGL/PalHost clients can enter from another proc. Never hold a
+// spinlock across a frame copy, DMA wait or yield, and never make the display
+// event loop wait for the control client. Only synchronous callers queue here.
+let private vgpuTryLock () =
+    not (kIsNull vgpuCmdBuf) && kXchg64 vgpuCmdBuf vgpuLockOff 1L = 0L
+
+// Sample before trying the lock. Publish the new generation only after
+// releasing the command page, serializing with the next owner and armers.
+let private vgpuLockWatch () = kAdd vgpuCmdBuf (vgpuLockOff + 8<bytes>)
+
+let private vgpuLock () =
+    if not (kIsNull vgpuCmdBuf) then
+        let watch = vgpuLockWatch ()
+        let mutable epoch = kRd64 watch 8<bytes>
+        while not (vgpuTryLock ()) do
+            syncUntil (WatchChanged(watch, epoch)) deadlineNever |> ignore
+            epoch <- kRd64 watch 8<bytes>
+
+let private vgpuUnlock () =
+    if not (kIsNull vgpuCmdBuf) then
+        let watch = vgpuLockWatch ()
+        spinLockK watch
+        kXchg64 vgpuCmdBuf vgpuLockOff 0L |> ignore
+        kWr64 watch 8<bytes> (kRd64 watch 8<bytes> + 1L)
+        spinUnlockK watch
+        rtWatchWake watch
+        // A synchronous client may have consumed a presentation completion,
+        // or held the page while a resize/damage enqueue was blocked.
+        if vgpuAsync && getMyPid () <> vgpuDisplayPid then
+            ringTryWriteSerialized vgpuResume 1 |> ignore
+
+let vgpuIsVirglReady () = vgpuControlLive && vgpuVirgl
 
 let private vgpuOk = 0x1100                 // RESP_OK_NODATA
 let private vgpuDisplayInfo = 0x1101        // RESP_OK_DISPLAY_INFO
@@ -35,42 +92,60 @@ let private vgpuWriteHdr (buf: KPtr) (cmdType: int) =
     kWr32 buf 16<bytes> 0
     kWr32 buf 20<bytes> 0
 
-let private vgpuCmd (reqLen: int<bytes>) (respLen: int<bytes>) =
+// A used descriptor by itself only returns the command buffers. Ask for
+// execution completion before reusing the resource's backing. VirGL's
+// context-zero fence cookie is 32-bit even though VirtIO's field is 64-bit.
+let private vgpuFence () =
+    vgpuFenceId <- if vgpuFenceId = 0xffffffffL then 1L else vgpuFenceId + 1L
+    kWr32 vgpuCmdBuf 4<bytes> 1
+    kWr64 vgpuCmdBuf 8<bytes> vgpuFenceId
+
+let private vgpuPublish (reqLen: int<bytes>) (respLen: int<bytes>) =
+    if not vgpuControlLive || vgpuHead >= 0 || reqLen <= 0<bytes> || reqLen > vgpuCmdRespOff ||
+       respLen < 24<bytes> || respLen > 4096<bytes> then false
+    else
     let qi = vgpuQI
     let reqAddr = vgpuCmdBuf
-    // Long SUBMIT_3D streams and the response must never overlap.
-    let respAddr = kAdd vgpuCmdBuf (if reqLen > 512<bytes> then 3584<bytes> else 512<bytes>)
+    // Dedicated response page keeps multi-page SUBMIT_3D streams strictly disjoint.
+    let respAddr = kAdd vgpuCmdBuf vgpuCmdRespOff
     let d0 = vqAllocDescQ qi
-    if d0 < 0 then 0
+    if d0 < 0 then false
     else
     let d1 = vqAllocDescQ qi
     if d1 < 0 then
         vqFreeDescQ qi d0
-        0
+        false
     else
+    kWr32 respAddr 0<bytes> 0
     vqSetDescChainD qi d0 (dmaOfKva reqAddr) reqLen 0 d1
     vqSetDescD qi d1 (dmaOfKva respAddr) respLen 2
+    vgpuHead <- d0
+    vgpuTail <- d1
     vqPushAvail qi d0
     vqNotifyModernM vgpuCommon vgpuNotify vgpuNotifyMul 0
-    let mutable used = vqPollUsed qi
-    // The display thread may still be setting up the GL scanout or waiting
-    // on a render fence. Bound ownership by time, not host CPU spin speed.
-    // Also used by the no-allocation panic path, where nowUs is unavailable.
-    let start = cycles ()
-    let budget = 2000L<tsc> * gpuSliceTsc ()
-    while used < 0 && cycles () - start < budget do
-        cpuPause ()
-        used <- vqPollUsed qi
-    if used <> d0 then
+    true
+
+let private vgpuPost reqLen respLen =
+    if not (vgpuPublish reqLen respLen) then false
+    else
+        vgpuExpires <- deadlineInMs 2000L<ms>
+        true
+
+// Don't recycle a descriptor on timeout or on a mismatched completion.
+let private vgpuFinish (respLen: int<bytes>) =
+    let qi = vgpuQI
+    let respAddr = kAdd vgpuCmdBuf vgpuCmdRespOff
+    if vqPollUsed qi <> vgpuHead then
         // Until reset the device may still own both descriptors and buffers.
         putS "[GPU-V] control timeout or unexpected descriptor, command="
-        putx32 (kRd32 reqAddr 0<bytes>)
+        putx32 (kRd32 vgpuCmdBuf 0<bytes>)
         nl ()
         vgpuControlLive <- false
         0
     else
-        vqFreeDescQ qi d1
-        vqFreeDescQ qi d0
+        vqFreeDescQ qi vgpuTail
+        vqFreeDescQ qi vgpuHead
+        vgpuHead <- -1
         let len = vqUsedLenQ qi * 1<bytes>
         if len <> respLen then
             putS "[GPU-V] response length="
@@ -82,8 +157,11 @@ let private vgpuCmd (reqLen: int<bytes>) (respLen: int<bytes>) =
             let status = kRd32 respAddr 0<bytes>
             // Successful replies must include the requested payload; errors
             // only return a header.
+            let fenced =
+                kRd32 vgpuCmdBuf 4<bytes> &&& 1 = 0 ||
+                (kRd32 respAddr 4<bytes> &&& 1 = 1 && kRd64 respAddr 8<bytes> = vgpuFenceId)
             if (status >= 0x1200 && status <= 0x1205 && len = 24<bytes>) ||
-               (status >= vgpuOk && status < 0x1200 && len = respLen) then status
+               (status >= vgpuOk && status < 0x1200 && len = respLen && fenced) then status
             else
                 vgpuControlLive <- false
                 0
@@ -91,9 +169,35 @@ let private vgpuCmd (reqLen: int<bytes>) (respLen: int<bytes>) =
             vgpuControlLive <- false
             0
 
-let private vgpuTransfer (x: int) (y: int) (w: int) (h: int) =
+// -1 means the descriptor is still owned by the device.
+let private vgpuPoll respLen =
+    if vqUsedPending vgpuQI = 0 && not (deadlinePassed vgpuExpires) then -1
+    else vgpuFinish respLen
+
+// Initial discovery may precede interrupt installation.
+let private vgpuWaitBoot respLen =
+    let mutable status = vgpuPoll respLen
+    while status < 0 do
+        cpuPause ()
+        status <- vgpuPoll respLen
+    status
+
+let private vgpuWait respLen =
+    if vgpuCommandWake = 0<irqwait> || getMyPid () = 0 then vgpuWaitBoot respLen
+    else
+        let mutable status = vgpuPoll respLen
+        while status < 0 do
+            syncUntil (WaitIrq vgpuCommandWake) vgpuExpires |> ignore
+            status <- vgpuPoll respLen
+        status
+
+let private vgpuCmd reqLen respLen =
+    if vgpuPost reqLen respLen then vgpuWait respLen else 0
+
+let private vgpuWriteTransfer (x: int) (y: int) (w: int) (h: int) =
     let cmd = vgpuCmdBuf
     vgpuWriteHdr cmd 0x0105
+    vgpuFence ()
     kWr32 cmd 24<bytes> x
     kWr32 cmd 28<bytes> y
     kWr32 cmd 32<bytes> w
@@ -104,7 +208,6 @@ let private vgpuTransfer (x: int) (y: int) (w: int) (h: int) =
     kWr64 cmd 40<bytes> (int64 offset)
     kWr32 cmd 48<bytes> vgpuResource
     kWr32 cmd 52<bytes> 0
-    vgpuCmd 56<bytes> 24<bytes>
 
 // Probe capset 0 only when VIRGL was negotiated.
 let private vgpuProbeCapset () =
@@ -113,7 +216,7 @@ let private vgpuProbeCapset () =
     kWr32 cmd 24<bytes> 0
     kWr32 cmd 28<bytes> 0
     let respType = vgpuCmd 32<bytes> 40<bytes>
-    let resp = kAdd cmd 512<bytes>
+    let resp = kAdd cmd vgpuCmdRespOff
     if respType = 0x1102 then
         putS "[GPU-V] Capset id="
         putd (kRd32 resp 24<bytes>)
@@ -126,7 +229,7 @@ let private vgpuProbeCapset () =
         putx32 respType
     nl ()
 
-let private vgpuFlushRect (x: int) (y: int) (w: int) (h: int) =
+let private vgpuWriteFlush (x: int) (y: int) (w: int) (h: int) =
     let cmd = vgpuCmdBuf
     vgpuWriteHdr cmd 0x0104
     kWr32 cmd 24<bytes> x
@@ -135,7 +238,6 @@ let private vgpuFlushRect (x: int) (y: int) (w: int) (h: int) =
     kWr32 cmd 36<bytes> h
     kWr32 cmd 40<bytes> vgpuResource
     kWr32 cmd 44<bytes> 0
-    vgpuCmd 48<bytes> 24<bytes>
 
 let private vgpuReportFailure (command: string) (response: int) =
     putS "[GPU-V] "
@@ -143,6 +245,134 @@ let private vgpuReportFailure (command: string) (response: int) =
     putS " failed, resp="
     putx32 response
     nl ()
+
+let private vgpuResetBatch () =
+    gpuRegionClear (vgpuActive ())
+    gpuRegionClear (vgpuPending ())
+    vgpuIndex <- 0
+    vgpuFlushing <- false
+    vgpuRetries <- 0
+    vgpuDue <- deadlineNever
+
+let private vgpuSnapshot dst src (pitch: int<bytes>) x y w h =
+    let off = y * pitch + x * 4<bytes>
+    kCopyRows (kAdd dst off) pitch (kAdd src off) pitch (w * 4<bytes>) h
+
+let private vgpuBeginBatch active pending dst src pitch =
+    if gpuRegionCount active = 0 && gpuRegionCount pending <> 0 then
+        gpuRegionCopy active pending
+        gpuRegionClear pending
+        for i = 0 to gpuRegionCount active - 1 do
+            let struct (x, y, x1, y1) = gpuRegionBox active i
+            vgpuSnapshot dst src pitch x y (x1 - x) (y1 - y)
+
+let private vgpuAdvance active index flushing =
+    if index + 1 < gpuRegionCount active then struct (index + 1, flushing)
+    else
+        if flushing then gpuRegionClear active
+        struct (0, not flushing)
+
+let private vgpuCompletePresent status =
+    vgpuPresenting <- false
+    if status = vgpuOk then
+        // Finish every transfer from the same snapshot before flushing.
+        vgpuRetries <- 0
+        let struct (index, flushing) = vgpuAdvance (vgpuActive ()) vgpuIndex vgpuFlushing
+        vgpuIndex <- index
+        vgpuFlushing <- flushing
+        vgpuDue <- deadlineInUs 0L<us>
+    elif vgpuControlLive && vgpuRetries < 3 then
+        // An explicit rejection hands back both descriptors. Retry the same
+        // operation, not a fresh snapshot that would lose intervening draws.
+        vgpuRetries <- vgpuRetries + 1
+        vgpuDue <- deadlineInMs 16L<ms>
+    else
+        vgpuReportFailure "presentation stopped; retaining DMA" status
+        vgpuControlLive <- false
+        vgpuDue <- deadlineNever
+
+// A resize or an explicit VirGL transaction can arrive between interrupts.
+// Reap the posted request before touching the shared command page; leave
+// the next step for the normal event loop, including on resize rollback.
+let private vgpuTakeControl () =
+    if vgpuControlLive && vgpuPresenting then vgpuCompletePresent (vgpuWait 24<bytes>)
+    vgpuControlLive && vgpuHead < 0
+
+// The display and the one command-page owner can be different processes.
+// Give each its own counted wake; neither can steal the other's completion.
+// With INTx the read of ISR_STATUS deasserts the line before rearm.
+let private vgpuInstallWake legacy (isr: MmioBase) =
+    vgpuCommandWake <- irqWaitAlloc ()
+    let prefix =
+        [| 0x50uy; 0x52uy
+           0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+           0x48uy; 0x85uy; 0xC0uy; 0x74uy; 2uy; 0x8Auy; 0x00uy
+           0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+           0x48uy; 0xBAuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+           0xFFuy; 0xD2uy; 0x5Auy; 0x58uy |]
+    let code = gpuIrqCode legacy prefix (rtIrqCounter vgpuWake)
+    stubPatch64 code 4<bytes> (int64 isr)
+    stubPatch64 code 21<bytes> (int64 (rtIrqCounter vgpuCommandWake))
+    stubPatch64 code 31<bytes> (isrSignalEntry ())
+    gpuIrqInstall legacy (irqWaitVector vgpuWake) code
+
+let vgpuPresentStart () =
+    vgpuResume <- ringCreate 2
+    if vgpuResume = 0 then failwith "virtio GPU: no control wake ring"
+    vgpuDisplayPid <- getMyPid ()
+    vgpuAsync <- true
+
+let vgpuPresentEvent () =
+    let resumed = Recv vgpuResume
+    Choose(WaitIrq vgpuWake, resumed)
+
+let vgpuPresentDeadline () =
+    if not vgpuControlLive || vgpuBlocked then deadlineNever else vgpuDue
+
+let private vgpuStep () =
+    if vgpuControlLive && vgpuPresenting then
+        let status = vgpuPoll 24<bytes>
+        if status >= 0 then vgpuCompletePresent status
+    if vgpuControlLive && not vgpuPresenting && (vgpuRetries = 0 || deadlinePassed vgpuDue) then
+        let active = vgpuActive ()
+        vgpuBeginBatch active (vgpuPending ()) vgpuBacking (gpuFbK ()) vgpuPitch
+        if gpuRegionCount active = 0 then vgpuDue <- deadlineNever
+        else
+            let struct (x, y, x1, y1) = gpuRegionBox active vgpuIndex
+            let length =
+                if vgpuFlushing then
+                    vgpuWriteFlush x y (x1 - x) (y1 - y)
+                    48<bytes>
+                else
+                    vgpuWriteTransfer x y (x1 - x) (y1 - y)
+                    56<bytes>
+            if vgpuPost length 24<bytes> then
+                vgpuPresenting <- true
+                vgpuDue <- vgpuExpires
+            else vgpuCompletePresent 0
+
+let vgpuPresentService wake =
+    if vgpuControlLive && (wake || (not vgpuBlocked && deadlinePassed vgpuDue)) then
+        vgpuBlocked <- not (vgpuTryLock ())
+        if not vgpuBlocked then
+            vgpuStep ()
+            vgpuUnlock ()
+
+let vgpuQueueDirty () =
+    if not vgpuControlLive then 0
+    elif not (vgpuTryLock ()) then
+        // Leave the compositor's regions intact for its next flush.
+        vgpuBlocked <- true
+        0
+    else
+        vgpuBlocked <- false
+        let pending = vgpuPending ()
+        for i = 0 to gpuDirtyCount () - 1 do
+            let struct (x, y, x1, y1) = gpuDirtyBox i
+            gpuRegionAdd pending x y x1 y1
+        if not vgpuPresenting then vgpuStep ()
+        vgpuUnlock ()
+        1
 
 let private vgpuValidMode w h = w >= 32 && w <= 8192 && h >= 32 && h <= 8192
 
@@ -152,7 +382,7 @@ let private vgpuGetDisplay () =
     let status = vgpuCmd 24<bytes> 408<bytes>
     if status <> vgpuDisplayInfo then struct (status, 0, 0)
     else
-        let resp = kAdd cmd 512<bytes>
+        let resp = kAdd cmd vgpuCmdRespOff
         let w = kRd32 resp 32<bytes>
         let h = kRd32 resp 36<bytes>
         let enabled = kRd32 resp 40<bytes>
@@ -197,6 +427,7 @@ let private vgpuReleaseResource resource (fb: KPtr) (pages: int<pages>) =
     if not vgpuControlLive then false
     else
         vgpuWriteHdr vgpuCmdBuf 0x0102   // RESOURCE_UNREF also releases backing
+        vgpuFence ()
         kWr32 vgpuCmdBuf 24<bytes> resource
         kWr32 vgpuCmdBuf 28<bytes> 0
         let status = vgpuCmd 32<bytes> 24<bytes>
@@ -221,14 +452,8 @@ let private vgpu3dFinish size =
     status = vgpuOk
 
 let private vgpu3dFence size =
-    // VirGL context-zero completions carry a 32-bit fence cookie, even
-    // though VirtIO's field is 64 bits. Only one descriptor is outstanding.
-    vgpuFenceId <- if vgpuFenceId = 0xffffffffL then 1L else vgpuFenceId + 1L
-    let stamp = vgpuFenceId
-    kWr32 vgpuCmdBuf 4<bytes> 1
-    kWr64 vgpuCmdBuf 8<bytes> stamp
-    let reply = kAdd vgpuCmdBuf (if size > 512<bytes> then 3584<bytes> else 512<bytes>)
-    vgpu3dFinish size && kRd32 reply 4<bytes> &&& 1 = 1 && kRd64 reply 8<bytes> = stamp
+    vgpuFence ()
+    vgpu3dFinish size
 
 let private vgpu3dResource id target format bind width height =
     let cmd = vgpu3dStart 0x204 0
@@ -250,7 +475,7 @@ let private vgpu3dBind id =
     vgpu3dFinish 32<bytes>
 
 let private vgpu3dSubmit (words: int[]) =
-    if words.Length = 0 || words.Length > (3584 - 32) / 4 then false
+    if words.Length = 0 || words.Length > RENDER_MAX_SUBMIT_BYTES / 4 then false
     else
         let cmd = vgpu3dStart 0x207 1
         kWr32 cmd 24<bytes> (words.Length * 4)
@@ -268,6 +493,20 @@ let private vgpu3dTransfer op id w h =
     kWr32 cmd 56<bytes> id
     kWr32 cmd 64<bytes> (w * 4)
     kWr32 cmd 68<bytes> (w * h * 4)
+    vgpu3dFence 72<bytes>
+
+let private vgpu3dTransferBox op id target w h (byteSize: int) =
+    let cmd = vgpu3dStart op 1
+    kZero (kAdd cmd 24<bytes>) 48<bytes>
+    let boxW = if target = RENDER_TARGET_BUFFER then byteSize else w
+    let boxH = if target = RENDER_TARGET_BUFFER then 1 else h
+    let stride = if target = RENDER_TARGET_BUFFER then byteSize else w * 4
+    kWr32 cmd 36<bytes> boxW
+    kWr32 cmd 40<bytes> boxH
+    kWr32 cmd 44<bytes> 1
+    kWr32 cmd 56<bytes> id
+    kWr32 cmd 64<bytes> stride
+    kWr32 cmd 68<bytes> byteSize
     vgpu3dFence 72<bytes>
 
 // The grant starts with tightly packed images in draw order. Validate the
@@ -321,11 +560,11 @@ let vgpuRetireRenderClient (seam: RenderTable) (client: int) =
         nl ()
     count
 
-let vgpuRenderSolidsFor (seam: RenderTable) (client: int) buf clear (commands: Solid[]) =
+let private vgpuRenderSolidsLocked (seam: RenderTable) (client: int) buf clear (commands: Solid[]) =
     let bytes = 160 * 120 * 4<bytes>
     let sources = vgpuTextureBytes commands
-    if not vgpuControlLive || not vgpuVirgl || sources < 0<bytes> ||
-       bufLen buf < int bytes || bufRefs buf <> 2 then false
+    if not vgpuVirgl || sources < 0<bytes> || bufLen buf < int bytes ||
+       bufRefs buf <> 2 || not (vgpuTakeControl ()) then false
     else
         let streamWords = solidWords clear commands
         let streamBytes = streamWords.Length * 4
@@ -475,9 +714,258 @@ let vgpuRenderSolidsFor (seam: RenderTable) (client: int) buf clear (commands: S
                     if ok && closed then putS "[VIRGL] draw fenced readback PASS\n"
                     ok && closed
 
+let vgpuRenderSolidsFor seam client buf clear commands =
+    vgpuLock ()
+    let ok = vgpuRenderSolidsLocked seam client buf clear commands
+    vgpuUnlock ()
+    ok
+
 let vgpuRenderSolids buf clear (commands: Solid[]) =
     let seam = renderTableCreate 1
     vgpuRenderSolidsFor seam 0 buf clear commands
+
+// Generic, capability-bounded VirGL3D userland submission seam (NO shader compiler in driver).
+// Client supplies resource descriptors using logical ClientResId values, a compiled VirGL3D
+// command stream, optional upload/readback client buf grants, and optional readbackResIdx.
+// Every resource handle, packet header, opcode, object handle, shader stage, and resource ID
+// is validated fail-closed before touching the device. ClientResIds are rewritten in a private
+// buffer to per-client driver-owned device IDs. Returns RENDER_OK (0) or negative RENDER_ERR_*.
+let private vgpuSubmitUser3dForUnlocked
+    (seam: RenderTable)
+    (client: int)
+    (resources: RenderUser3dResource[])
+    (words: int[])
+    (uploadBuf: int)
+    (readbackBuf: int)
+    (readbackResIdx: int)
+    : int =
+    let nRes = resources.Length
+    if not vgpuVirgl || not (vgpuTakeControl ()) then RENDER_ERR_RETIRED
+    elif nRes < 1 || nRes > RENDER_MAX_USER3D_RESOURCES then RENDER_ERR_BAD_ARG
+    elif words.Length < 1 || words.Length * 4 > RENDER_MAX_SUBMIT_BYTES then RENDER_ERR_BAD_BOUNDS
+    elif readbackResIdx < -1 || readbackResIdx >= nRes then RENDER_ERR_BAD_ARG
+    else
+        let mutable valid = true
+        let mutable err = RENDER_OK
+        let uploadLen = if uploadBuf <> 0 then bufLen uploadBuf else 0
+        let rbLen = if readbackBuf <> 0 then bufLen readbackBuf else 0
+        if readbackResIdx >= 0 then
+            let rb = resources.[readbackResIdx]
+            if readbackBuf = 0 || bufRefs readbackBuf < 1 then
+                valid <- false; err <- RENDER_ERR_BAD_ARG
+            elif rb.Target <> RENDER_TARGET_TEX2D || rb.Format = RENDER_FMT_DEPTH32F then
+                valid <- false; err <- RENDER_ERR_BAD_FORMAT
+            elif rbLen < rb.ByteSize then
+                valid <- false; err <- RENDER_ERR_BAD_BOUNDS
+        let mutable backingBytes = 0L
+        let sliceOff = Array.create nRes -1
+        let sliceSize = Array.create nRes 0
+        let mutable i = 0
+        while valid && i < nRes do
+            let r = resources.[i]
+            if r.ClientResId <= 0 then
+                valid <- false; err <- RENDER_ERR_BAD_HANDLE
+            else
+                let mutable j = 0
+                while valid && j < i do
+                    if resources.[j].ClientResId = r.ClientResId then
+                        valid <- false; err <- RENDER_ERR_BAD_HANDLE
+                    j <- j + 1
+            if valid && r.UploadBytes < 0 then
+                valid <- false; err <- RENDER_ERR_BAD_BOUNDS
+            elif valid && r.UploadBytes > 0 then
+                if uploadBuf = 0 || bufRefs uploadBuf < 1 then
+                    valid <- false; err <- RENDER_ERR_BAD_ARG
+                elif r.UploadOffset < 0 || int64 r.UploadOffset + int64 r.UploadBytes > int64 uploadLen || r.UploadBytes > r.ByteSize then
+                    valid <- false; err <- RENDER_ERR_BAD_BOUNDS
+            if valid && (r.UploadBytes > 0 || i = readbackResIdx) then
+                let aligned = (r.ByteSize + 4095) &&& ~~~4095
+                if backingBytes + int64 aligned > 16L * 1024L * 1024L then
+                    valid <- false; err <- RENDER_ERR_BAD_BOUNDS
+                else
+                    sliceOff.[i] <- int backingBytes
+                    sliceSize.[i] <- aligned
+                    backingBytes <- backingBytes + int64 aligned
+            i <- i + 1
+        if not valid then err
+        else
+            let handles = Array.create nRes -1
+            let clientIds = Array.create nRes 0
+            let deviceIds = Array.create nRes 0
+            let mutable createdCount = 0
+            let mutable k = 0
+            while valid && k < nRes do
+                let r = resources.[k]
+                let req =
+                    { Target = r.Target
+                      Format = r.Format
+                      Bind = r.Bind
+                      Width = r.Width
+                      Height = r.Height
+                      ByteSize = r.ByteSize }
+                let struct (rc, h) = renderCreate seam client req 0
+                if rc <> RENDER_OK then
+                    valid <- false; err <- rc
+                else
+                    handles.[k] <- h
+                    clientIds.[k] <- r.ClientResId
+                    deviceIds.[k] <- renderDeviceId seam client h
+                    createdCount <- createdCount + 1
+                k <- k + 1
+            let destroyHandles () =
+                for idx = createdCount - 1 downto 0 do
+                    if handles.[idx] >= 0 then
+                        renderDestroy seam client handles.[idx] (fun _ -> ()) |> ignore
+            if not valid then
+                destroyHandles ()
+                err
+            else
+                let rewritten = Array.zeroCreate<int> words.Length
+                let vrc = renderValidateAndRewriteStream words clientIds deviceIds rewritten
+                if vrc <> RENDER_OK then
+                    destroyHandles ()
+                    vrc
+                else
+                    let pages =
+                        if backingBytes > 0L then bytesToPagesCeil (backingBytes * 1L<bytes>)
+                        else 0<pages>
+                    let backing = if pages > 0<pages> then vqAllocPages pages else kptrNull
+                    if pages > 0<pages> && kIsNull backing then
+                        destroyHandles ()
+                        RENDER_ERR_TABLE_FULL
+                    else
+                        let cmd = vgpu3dStart 0x200 1
+                        kZero (kAdd cmd 24<bytes>) 72<bytes>
+                        kWr32 cmd 24<bytes> 5
+                        kWr32 cmd 32<bytes> 0x525355
+                        kWr32 cmd 36<bytes> 0x4433
+                        let context = vgpu3dFinish 96<bytes>
+                        let mutable ready = context
+                        let createdDev = Array.create nRes 0
+                        let mutable devCreated = 0
+                        let mutable idx = 0
+                        while ready && idx < nRes do
+                            let r = resources.[idx]
+                            let devId = deviceIds.[idx]
+                            ready <- vgpu3dResource devId r.Target (renderVirglFormat r.Format) r.Bind r.Width r.Height
+                            if ready then
+                                createdDev.[devCreated] <- devId
+                                devCreated <- devCreated + 1
+                                if sliceOff.[idx] >= 0 then
+                                    let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
+                                    ready <- vgpuAttach devId ptr (r.ByteSize * 1<bytes>)
+                                ready <- ready && vgpu3dBind devId
+                                if ready && r.UploadBytes > 0 then
+                                    let upReq =
+                                        { Handle = handles.[idx]
+                                          Offset = 0
+                                          Length = r.UploadBytes
+                                          SrcBytes = uploadLen - r.UploadOffset
+                                          RowStride = if r.Target = RENDER_TARGET_BUFFER then r.UploadBytes else r.Width * 4
+                                          Width = if r.Target = RENDER_TARGET_BUFFER then r.UploadBytes else r.Width
+                                          Height = if r.Target = RENDER_TARGET_BUFFER then 1 else r.Height }
+                                    if renderBeginUpload seam client upReq <> RENDER_OK then
+                                        ready <- false
+                                    else
+                                        let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
+                                        vgpuCopyGrant true uploadBuf r.UploadOffset ptr (r.UploadBytes * 1<bytes>)
+                                        ready <- vgpu3dTransferBox 0x205 devId r.Target r.Width r.Height r.UploadBytes
+                                        renderEndUpload seam client handles.[idx] |> ignore
+                            idx <- idx + 1
+                        let submitOk = ready && vgpu3dSubmit rewritten
+                        let mutable ok = submitOk
+                        let mutable activeFence = 0L
+                        let mutable activeHandle = -1
+                        if submitOk && readbackResIdx >= 0 then
+                            let rb = resources.[readbackResIdx]
+                            let rbHandle = handles.[readbackResIdx]
+                            let rbDev = deviceIds.[readbackResIdx]
+                            let rbPtr = kAdd backing (sliceOff.[readbackResIdx] * 1<bytes>)
+                            let presentReq =
+                                { Handle = rbHandle
+                                  Offset = 0
+                                  Length = rb.ByteSize
+                                  Stride = rb.Width * 4
+                                  Format = rb.Format }
+                            let struct (prc, fence) = renderAcquirePresent seam client presentReq
+                            if prc <> RENDER_OK then ok <- false
+                            else
+                                activeFence <- fence
+                                activeHandle <- rbHandle
+                                if vgpu3dTransferBox 0x206 rbDev rb.Target rb.Width rb.Height rb.ByteSize then
+                                    vgpuCopyGrant false readbackBuf 0 rbPtr (rb.ByteSize * 1<bytes>)
+                                    ok <- renderReleaseFence seam client rbHandle fence = RENDER_OK
+                                    if ok then activeFence <- 0L
+                                else
+                                    ok <- false
+                        let mutable closed = not context
+                        if context && vgpuControlLive then
+                            vgpu3dStart 0x201 1 |> ignore
+                            closed <- vgpu3dFinish 24<bytes>
+                        let mutable detached = true
+                        for d = devCreated - 1 downto 0 do
+                            if not (vgpuReleaseResource createdDev.[d] kptrNull 0<pages>) then
+                                detached <- false
+                                closed <- false
+                        if detached then
+                            if pages > 0<pages> then pageFreeContiguousK backing pages
+                            if activeFence <> 0L && activeHandle >= 0 then
+                                renderReleaseFence seam client activeHandle activeFence |> ignore
+                            destroyHandles ()
+                        else
+                            vgpuRetireRenderClient seam client |> ignore
+                        if not closed then vgpuVirgl <- false
+                        if ok && closed then RENDER_OK else RENDER_ERR_BAD_STREAM
+
+let vgpuSubmitUser3dFor
+    (seam: RenderTable)
+    (client: int)
+    (resources: RenderUser3dResource[])
+    (words: int[])
+    (uploadBuf: int)
+    (readbackBuf: int)
+    (readbackResIdx: int)
+    : int =
+    vgpuLock ()
+    let rc = vgpuSubmitUser3dForUnlocked seam client resources words uploadBuf readbackBuf readbackResIdx
+    vgpuUnlock ()
+    rc
+
+let vgpuSubmitUser3d (resources: RenderUser3dResource[]) (words: int[]) uploadBuf readbackBuf readbackResIdx =
+    let seam = renderTableCreate 1
+    vgpuSubmitUser3dFor seam 0 resources words uploadBuf readbackBuf readbackResIdx
+
+// Two sparse updates separated by delayed TRANSFER and FLUSH replies.
+// Exercise the actual snapshot and retirement code without a live device.
+let private vgpuCheckBatches () =
+    let page = vqAllocPages 1<pages>
+    if kIsNull page then false
+    else
+        let active = page
+        let pending = kAdd active gpuRegionBytes
+        let src = kAdd pending gpuRegionBytes
+        let dst = kAdd src 128<bytes>
+        let snapshot () = vgpuBeginBatch active pending dst src 32<bytes>
+        kWr32 src 36<bytes> 11
+        kWr32 src 40<bytes> 22
+        kWr32 src 92<bytes> 33
+        gpuRegionAdd pending 1 1 2 2
+        gpuRegionAdd pending 7 2 8 3
+        snapshot ()
+        let sparse = kRd32 dst 36<bytes> = 11 && kRd32 dst 40<bytes> = 0 && kRd32 dst 92<bytes> = 33
+        kWr32 src 36<bytes> 44
+        gpuRegionAdd pending 1 1 3 2
+        let struct (i1, f1) = vgpuAdvance active 0 false
+        let struct (i2, f2) = vgpuAdvance active i1 f1
+        let struct (i3, f3) = vgpuAdvance active i2 f2
+        snapshot ()
+        let held = not f1 && f2 && f3 && kRd32 dst 36<bytes> = 11 && kRd32 dst 40<bytes> = 0
+        let struct (i4, f4) = vgpuAdvance active i3 f3
+        snapshot ()
+        let released = i4 = 0 && not f4 && kRd32 dst 36<bytes> = 44 &&
+                       kRd32 dst 40<bytes> = 22 && kRd32 dst 92<bytes> = 33
+        pageFreeContiguousK page 1<pages>
+        sparse && held && released
 
 // Exercise the render-grant seam in-guest (works in both software and VirGL runs).
 let vgpuCheckRenderSeam () =
@@ -541,7 +1029,7 @@ let vgpuCheckRenderSeam () =
         releases = 3 &&
         seam.LiveResources = 0 &&
         seam.PendingOps = 0
-    crossDenied && staleDenied && badFormat && badDims && oobUpload && fenceOk && retiredOk
+    crossDenied && staleDenied && badFormat && badDims && oobUpload && fenceOk && retiredOk && vgpuCheckBatches ()
 
 // Compare the entire readback with the CPU pixel rules, including clipped
 // texture coordinates and transparent glyph holes. The second frame reuses
@@ -600,7 +1088,9 @@ let vgpuCheckTextures draw buf =
     else putS "[VIRGL] texture glyph pixels and reuse FAIL\n"
     passed
 
-let private vgpuPublishMode fb w h =
+let private vgpuPublishMode fb backing w h =
+    vgpuResetBatch ()
+    vgpuBacking <- backing
     gpuFbWidth <- w
     gpuFbHeight <- h
     vgpuPitch <- w * 4<bytes>
@@ -618,16 +1108,45 @@ let private vgpuReleaseFailedSetup (qSize: int) (fb: KPtr) (fbPages: int<pages>)
         cpuPause ()
     // Do not recycle DMA memory until the device acknowledges reset.
     if cfg.deviceStatus = 0uy then
+        if vgpuWake <> 0<irqwait> then
+            msixMaskEntry (bdfOf gpuPciBus gpuPciDev gpuPciFunc) 0 true
+            isrWakeStub (irqWaitVector vgpuWake) (rtIrqCounter vgpuWake)
+            irqWaitFree vgpuWake true |> ignore
+            irqWaitFree vgpuCommandWake true |> ignore
+            vgpuWake <- 0<irqwait>
+            vgpuCommandWake <- 0<irqwait>
         if fbPages > 0<pages> then pageFreeContiguousK fb fbPages
         if qSize > 0 then
             let ring = vqGetK vgpuQI vqfDescBase
             kZero (vqCtxK vgpuQI) vqCtxStride
             pageFreeContiguousK ring (vqPages qSize (vqUsedOff qSize))
         if vgpuCmdBuf <> kptrNull then
-            pageFreeK vgpuCmdBuf
+            pageFreeContiguousK vgpuCmdBuf vgpuCmdBufPages
             vgpuCmdBuf <- kptrNull
     else
         putS "[GPU-V] Reset did not complete; retaining DMA memory\n"
+
+let private vgpuRouteCommands bus dev func =
+    let bdf = bdfOf bus dev func
+    if vgpuWake = 0<irqwait> then
+        let isr = virtioPciFindCfgM bus dev func 3
+        let route = pciIntxRoute None bdf
+        if isr <> mmioOf 0L && (pciCapFind bdf 0x05 <> 0<regoff> || route >= 0) then
+            pciIntxDisable bdf
+            vgpuWake <- irqWaitAlloc ()
+            let legacy = pciCapFind bdf 0x05 = 0<regoff>
+            vgpuInstallWake legacy isr
+            let vector = irqWaitVector vgpuWake
+            if not (msiProgram bdf vector bspLapicId) then
+                if route >= 0 && gpuIntxStart route then
+                    pciWr16 bdf 4<regoff> (pciRd16 bdf 4<regoff> &&& ~~~0x400)
+                else
+                    isrWakeStub vector (rtIrqCounter vgpuWake)
+                    irqWaitFree vgpuWake true |> ignore
+                    irqWaitFree vgpuCommandWake true |> ignore
+                    vgpuWake <- 0<irqwait>
+                    vgpuCommandWake <- 0<irqwait>
+    vgpuWake <> 0<irqwait>
 
 let private vgpuSetupDisplay (qSize: int) (virgl: bool) =
     let struct (display, dispW, dispH) = vgpuGetDisplay ()
@@ -653,20 +1172,30 @@ let private vgpuSetupDisplay (qSize: int) (virgl: bool) =
     else
     let fbBytes = w * h * 4<bytes>
     let fbPages = bytesToPagesCeil (bytesI64 fbBytes)
-    let fb = vqAllocPages fbPages
+    let backing = vqAllocPages fbPages
+    let fb = if backing = kptrNull then kptrNull else vqAllocPages fbPages
     if fb = kptrNull then
         putS "[GPU-V] No framebuffer memory\n"
+        if backing <> kptrNull then pageFreeContiguousK backing fbPages
         vgpuReleaseFailedSetup qSize kptrNull 0<pages>
         0
     else
-    let ready = vgpuAttach vgpuResource fb fbBytes && vgpuSetScanout vgpuResource w h
+    let ready = vgpuAttach vgpuResource backing fbBytes && vgpuSetScanout vgpuResource w h
     if ready && virgl then vgpuProbeCapset ()
     vgpuVirgl <- ready && virgl && vgpuControlLive
     if not ready || not vgpuControlLive then
-        vgpuReleaseFailedSetup qSize fb fbPages
+        pageFreeContiguousK fb fbPages
+        vgpuReleaseFailedSetup qSize backing fbPages
         0
     else
-    vgpuPublishMode fb w h
+    if not (vgpuRouteCommands gpuPciBus gpuPciDev gpuPciFunc) then
+        putS "[GPU-V] no interrupt route for control queue\n"
+        vgpuVirgl <- false
+        pageFreeContiguousK fb fbPages
+        vgpuReleaseFailedSetup qSize backing fbPages
+        0
+    else
+    vgpuPublishMode fb backing w h
     gpuReady <- 1
     putS "[GPU-V] Disp "
     putd w
@@ -688,14 +1217,29 @@ let private vgpuBackendInit () : int =
         putS "[GPU-V] No caps\n"
         0
     else
-    vgpuCmdBuf <- pageAllocK ()
+    vgpuCmdBuf <- vqAllocPages vgpuCmdBufPages
     if vgpuCmdBuf = kptrNull then 0
     else
+    kZero (kAdd vgpuCmdBuf vgpuLockOff) 64<bytes>
     // VIRTIO_F_VERSION_1 (high word bit 0), optional VIRGL (low word bit 0).
-    let virgl = virtioModernInitWithFeaturesM vgpuCommon 0x1 0x1 &&& 0x1 <> 0
+    let mutable cfg = regStruct<VirtioCommonCfg> vgpuCommon
+    cfg.deviceStatus <- 0uy
+    let struct (negotiated, features) = virtioModernNegotiateM vgpuCommon 1 1
+    let virgl = features &&& 1 <> 0
     if virgl then putS "[GPU-V] VIRGL accepted\n"
     else putS "[GPU-V] VIRGL not offered (2D-only)\n"
-    let qSize = vqInitQueueModernM vgpuQI vgpuCommon 0
+    let bdf = bdfOf bus dev func
+    if negotiated && msixCount bdf > 0 && msixOn bdf then
+        // Both queue and config must have a route before queue_enable.
+        cfg.queueSelect <- 0s
+        cfg.queueMsixVector <- 0s
+        cfg.msixConfig <- 0s
+        if cfg.queueMsixVector = 0s && cfg.msixConfig = 0s then
+            vgpuWake <- irqWaitAlloc ()
+            vgpuInstallWake false (mmioOf 0L)
+            msixSetVector bdf 0 (irqWaitVector vgpuWake) bspLapicId
+        else msixReset bdf |> ignore
+    let qSize = if negotiated then vqInitQueueModernM vgpuQI vgpuCommon 0 else 0
     putS "[GPU-V] Q="
     putd qSize
     nl ()
@@ -703,31 +1247,181 @@ let private vgpuBackendInit () : int =
         vgpuReleaseFailedSetup qSize kptrNull 0<pages>
         0
     else
+        cfg.deviceStatus <- 15uy
         vgpuControlLive <- true
         vgpuSetupDisplay qSize virgl
 
-// Virtio-GPU flush: transfer + flush for a region.
-let vgpuDoFlush (x: int) (y: int) (w: int) (h: int) : int =
-    if not vgpuControlLive || vgpuTransfer x y w h <> vgpuOk then 0
-    elif vgpuFlushRect x y w h = vgpuOk then 1
-    else 0
+// CPUs and the timer may be stopped, and an interrupted proc can own the
+// lock or command page. Never wait on either. A finite spin budget is the
+// only completion mechanism available on the emergency stack.
+[<NoAlloc>]
+let private vgpuPanicCmd length =
+    if not (vgpuPublish length 24<bytes>) then false
+    else
+        let mutable budget = 1000000
+        while budget > 0 && vqUsedPending vgpuQI = 0 do
+            cpuPause ()
+            budget <- budget - 1
+        vgpuFinish 24<bytes> = vgpuOk
+
+[<NoAlloc>]
+let vgpuPanicPresent () =
+    if vgpuControlLive && vgpuHead < 0 then
+        let w = gpuFbWidth
+        let h = gpuFbHeight
+        vgpuSnapshot vgpuBacking (gpuFbK ()) vgpuPitch 0 0 w h
+        vgpuWriteTransfer 0 0 w h
+        if vgpuPanicCmd 56<bytes> then
+            vgpuWriteFlush 0 0 w h
+            vgpuPanicCmd 48<bytes> |> ignore
+
+let private vgpuDoFlushUnlocked x y w h =
+    if not (vgpuTakeControl ()) then 0
+    else
+        vgpuSnapshot vgpuBacking (gpuFbK ()) vgpuPitch x y w h
+        vgpuWriteTransfer x y w h
+        if vgpuCmd 56<bytes> 24<bytes> <> vgpuOk then 0
+        else
+            vgpuWriteFlush x y w h
+            if vgpuCmd 48<bytes> 24<bytes> = vgpuOk then 1 else 0
+
+let vgpuDoFlush x y w h =
+    if not (vgpuTryLock ()) then 0
+    else
+        let rc = vgpuDoFlushUnlocked x y w h
+        vgpuUnlock ()
+        rc
+
+// Zero-copy GPU resource scanout/present (NO TRANSFER_FROM_HOST_3D CPU readback).
+// Points VirtIO-GPU scanout 0 directly at an existing GPU-resident resource
+// and flushes the region when VirGL is live. Returns true on direct scanout.
+let vgpuTrySetScanoutResource (resourceId: int) (w: int) (h: int) : bool =
+    if resourceId <= 0 || not (vgpuValidMode w h) then false
+    else
+        vgpuLock ()
+        let ok =
+            if not vgpuVirgl || not (vgpuTakeControl ()) then false
+            elif vgpuSetScanout resourceId w h then
+                let cmd = vgpuCmdBuf
+                vgpuWriteHdr cmd 0x0104
+                kWr32 cmd 24<bytes> 0
+                kWr32 cmd 28<bytes> 0
+                kWr32 cmd 32<bytes> w
+                kWr32 cmd 36<bytes> h
+                kWr32 cmd 40<bytes> resourceId
+                kWr32 cmd 44<bytes> 0
+                vgpuCmd 48<bytes> 24<bytes> = vgpuOk
+            else false
+        if ok then gpuPresentFullscreen <- true
+        vgpuUnlock ()
+        ok
+
+// Zero-copy present of a validated RenderTable texture handle directly to
+// VirtIO-GPU scanout without any CPU TRANSFER_FROM_HOST_3D readback.
+let vgpuPresentResourceZeroCopy (seam: RenderTable) (client: int) (texHandle: int) (w: int) (h: int) (stride: int) (fmt: int) : int =
+    if not vgpuControlLive || not vgpuVirgl then RENDER_ERR_RETIRED
+    elif not (gpuCanDirectScanout w h stride fmt) then RENDER_ERR_BAD_BOUNDS
+    else
+        let req =
+            { Handle = texHandle
+              Offset = 0
+              Length = stride * h
+              Stride = stride
+              Format = fmt }
+        let struct (prc, fence) = renderAcquirePresent seam client req
+        if prc <> RENDER_OK then prc
+        else
+            let devId = renderDeviceId seam client texHandle
+            let ok = devId > 0 && vgpuTrySetScanoutResource devId w h
+            renderReleaseFence seam client texHandle fence |> ignore
+            if ok then RENDER_OK else RENDER_ERR_BAD_ARG
+
+// Present a BGRA8888 pixel buffer centered on the scanout (2x upscale when it fits).
+let private vgpuDrawBgra32 (pixels: byte[]) (w: int) (h: int) : bool =
+    let fb = gpuFbK ()
+    let stride = gpuFbStride
+    if kIsNull fb || gpuFbWidth < 1 || gpuFbHeight < 1 || w < 1 || h < 1 || w > pixels.Length / 4 / h then
+        false
+    else
+        gpuPresentFullscreen <- true
+        let scale = if w * 2 <= gpuFbWidth && h * 2 <= gpuFbHeight then 2 else 1
+        let dw = if w * scale <= gpuFbWidth then w * scale else gpuFbWidth
+        let dh = if h * scale <= gpuFbHeight then h * scale else gpuFbHeight
+        let ox = (gpuFbWidth - dw) / 2
+        let oy = (gpuFbHeight - dh) / 2
+        for y = 0 to gpuFbHeight - 1 do
+            let row = kAdd fb (y * stride * 1<bytes>)
+            if y < oy || y >= oy + dh then kFill32 row gpuFbWidth 0x0A0E17
+            else
+                if ox > 0 then kFill32 row ox 0x0A0E17
+                let right = ox + dw
+                if right < gpuFbWidth then kFill32 (kAdd row (right * 4<bytes>)) (gpuFbWidth - right) 0x0A0E17
+        let srcW = dw / scale
+        let srcH = dh / scale
+        for y = 0 to srcH - 1 do
+            let sy = y * w
+            if scale = 2 then
+                let r0 = kAdd fb (((oy + y * 2) * stride) * 1<bytes>)
+                let r1 = kAdd fb (((oy + y * 2 + 1) * stride) * 1<bytes>)
+                for x = 0 to srcW - 1 do
+                    let off = (sy + x) * 4
+                    let c =
+                        (int pixels.[off]) |||
+                        (int pixels.[off + 1] <<< 8) |||
+                        (int pixels.[off + 2] <<< 16) |||
+                        (int pixels.[off + 3] <<< 24)
+                    let dx = (ox + x * 2) * 4<bytes>
+                    let pair = (int64 c <<< 32) ||| (int64 c &&& 0xFFFFFFFFL)
+                    kWr64 r0 dx pair
+                    kWr64 r1 dx pair
+            else
+                let r0 = kAdd fb (((oy + y) * stride + ox * 4) * 1<bytes>)
+                kCopyArrayBytes r0 pixels (sy * 4) (srcW * 4)
+        if vgpuAsync then
+            gpuRegionAdd (vgpuPending ()) 0 0 gpuFbWidth gpuFbHeight
+            if not vgpuPresenting then vgpuStep ()
+            vgpuControlLive
+        else vgpuDoFlushUnlocked 0 0 gpuFbWidth gpuFbHeight <> 0
+
+let vgpuPresentBgra32 pixels w h =
+    if not vgpuControlLive || not (vgpuTryLock ()) then false
+    else
+        let ok = vgpuDrawBgra32 pixels w h
+        vgpuUnlock ()
+        ok
+
+// Attempt zero-copy GPU resource scanout first; fall back safely to BGRA32 present.
+// Returns struct (presented, usedZeroCopy).
+let vgpuPresentZeroCopyOrBgra32 (seam: RenderTable) (client: int) (texHandle: int) (fallbackPixels: byte[]) (w: int) (h: int) (stride: int) (fmt: int) =
+    if texHandle >= 0 && vgpuPresentResourceZeroCopy seam client texHandle w h stride fmt = RENDER_OK then
+        struct (true, true)
+    elif fallbackPixels.Length >= w * h * 4 && vgpuPresentBgra32 fallbackPixels w h then
+        struct (true, false)
+    else
+        struct (false, false)
 
 // The display event is a hint, not a mode change. Acknowledge it before
 // querying so a new hint arriving during the request stays pending.
 let vgpuDisplayResize () =
-    if not vgpuControlLive || regRd32 vgpuDevice 0<regoff> &&& vgpuEventDisplay = 0 then struct (0, 0)
+    if not vgpuControlLive || regRd32 vgpuDevice 0<regoff> &&& vgpuEventDisplay = 0 ||
+       not (vgpuTryLock ()) then struct (0, 0)
     else
-        regWr32 vgpuDevice 4<regoff> vgpuEventDisplay
-        let struct (status, w, h) = vgpuGetDisplay ()
-        if status <> vgpuDisplayInfo then vgpuReportFailure "GET_DISPLAY_INFO" status
-        if w = gpuFbWidth && h = gpuFbHeight then struct (0, 0) else struct (w, h)
+        let result =
+            if not (vgpuTakeControl ()) then struct (0, 0)
+            else
+                regWr32 vgpuDevice 4<regoff> vgpuEventDisplay
+                let struct (status, w, h) = vgpuGetDisplay ()
+                if status <> vgpuDisplayInfo then vgpuReportFailure "GET_DISPLAY_INFO" status
+                if w = gpuFbWidth && h = gpuFbHeight then struct (0, 0) else struct (w, h)
+        vgpuUnlock ()
+        result
 
 // Keep the current resource (and CPU drawing target) until QEMU accepts the
 // new scanout. Never release DMA backing or reuse its ID without UNREF's ack.
-let vgpuDoSetMode (w: int) (h: int) (bpp: int) : int =
+let private vgpuSetModeLocked (w: int) (h: int) (bpp: int) : int =
     if not vgpuControlLive || bpp <> 32 || not (vgpuValidMode w h) then 0
     elif w = gpuFbWidth && h = gpuFbHeight then 1
-    elif vgpuSpare = 0 then 0
+    elif vgpuSpare = 0 || not (vgpuTakeControl ()) then 0
     else
         let resource = vgpuSpare
         let created = vgpuCreate resource w h
@@ -738,30 +1432,41 @@ let vgpuDoSetMode (w: int) (h: int) (bpp: int) : int =
             let fbBytes = w * h * 4<bytes>
             let pages = bytesToPagesCeil (bytesI64 fbBytes)
             let fb = pageAllocContiguousK (int pages)
-            if fb = kptrNull then putS "[GPU-V] No resize framebuffer memory\n"
+            let backing = if fb = kptrNull then kptrNull else pageAllocContiguousK (int pages)
+            if backing = kptrNull then putS "[GPU-V] No resize framebuffer memory\n"
             else
                 // Never place stale kernel pixels in the device's backing.
                 let mutable off = 0<bytes>
                 while off < fbBytes do
                     let n = min (256 * 1024<bytes>) (fbBytes - off)
                     kZero (kAdd fb off) n
+                    kZero (kAdd backing off) n
                     off <- off + n
                     gpuYieldPoint ()
-            if fb = kptrNull || not (vgpuAttach resource fb fbBytes && vgpuSetScanout resource w h) then
-                if not (vgpuReleaseResource resource fb pages) then vgpuSpare <- 0
+            if backing = kptrNull || not (vgpuAttach resource backing fbBytes && vgpuSetScanout resource w h) then
+                if fb <> kptrNull then pageFreeContiguousK fb pages
+                if not (vgpuReleaseResource resource backing pages) then vgpuSpare <- 0
                 0
             else
                 let previous = vgpuResource
                 let oldFb = gpuFbK ()
+                let oldBacking = vgpuBacking
                 let oldPages = bytesToPagesCeil (int64 gpuFbWidth * int64 gpuFbHeight * 4L<bytes>)
                 // Panic rendering may inspect the target after stopping this CPU.
                 // A null target is safer than mixed old/new address and dimensions.
                 gpuSetFb kptrNull
                 vgpuResource <- resource
-                vgpuPublishMode fb w h
+                vgpuPublishMode fb backing w h
                 gpuDirtyClear ()
-                vgpuSpare <- if vgpuReleaseResource previous oldFb oldPages then previous else 0
+                pageFreeContiguousK oldFb oldPages
+                vgpuSpare <- if vgpuReleaseResource previous oldBacking oldPages then previous else 0
                 1
+
+let vgpuDoSetMode w h bpp =
+    vgpuLock ()
+    let rc = vgpuSetModeLocked w h bpp
+    vgpuUnlock ()
+    rc
 
 // Bind virtio-GPU backend (gpu_disp.fs dispatches on vgpuBound)
 let mutable vgpuBound = 0

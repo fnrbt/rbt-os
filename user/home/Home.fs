@@ -141,7 +141,7 @@ let private version image =
 let private direct (client, vault) =
     let id = launchApp client 2 [||] vault 0 AppHost.launch
     if int64 id = 0L then kernelPanic "direct launch failed"
-    while not (rtProcRetired id) do syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+    Proc.waitRetired id deadlineNever |> ignore
     Option.iter (fun route -> release route |> ignore) vault
 
 let rec private run (session: Session) =
@@ -398,7 +398,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
     CompositImage.close instance
     Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
     for i = 1 to children.Length - 1 do
-        while live i do syncUntil Never (deadlineInMs 1L<ms>) |> ignore
+        if int64 children.[i] <> 0L then Proc.waitRetired children.[i] deadlineNever |> ignore
     Option.iter awaitRetirement exchange
     boxRelease image
     if session.Vault.IsSome then release target |> ignore

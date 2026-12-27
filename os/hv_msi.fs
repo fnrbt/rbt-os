@@ -95,7 +95,8 @@ let private emit (vm: KPtr) (slot: int) (s: KPtr) (cpu: int) (vector: int) =
         kWr8 s DirtyCpus (kRd8 s DirtyCpus ||| (1 <<< cpu))
         kWr32 vm DirtySlots (kRd32 vm DirtySlots ||| (1 <<< slot))
 
-let hvMsiRetry (vm: KPtr) : bool =
+let hvMsiRetry (vm: KPtr) =
+    let mutable blocked = 0
     let dirty = kRd32 vm DirtySlots
     if dirty <> 0 then
         let mutable slot = 0
@@ -114,9 +115,10 @@ let hvMsiRetry (vm: KPtr) : bool =
                         if vector < 0 then cpus <- cpus &&& ~~~(1 <<< cpu)
                     cpu <- cpu + 1
                 kWr8 s DirtyCpus cpus
+                blocked <- blocked ||| cpus
                 if cpus = 0 then clearSlotDirty vm slot
             slot <- slot + 1
-    kRd32 vm DirtySlots <> 0
+    blocked
 
 let private route (vm: KPtr) (slot: int) (s: KPtr) (addr: int64) (data: int) =
     let vector = data &&& 0xFF

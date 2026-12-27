@@ -104,6 +104,10 @@ let nmWebConnect = 19  // like nmTcpConnect with bounded, consumer-paced receive
 let nmWebRead = 20     // {sock arg=number of consumed nmTcpData buffers}
 let nmTcpListen = 21   // {port} -> {sock status}: bind IPv4 TCP listener
 let nmTcpAccept = 22   // stack -> app {sock=listenSock arg=clientSock ip port}
+// Opt-in stream (only the assigned subnet for guest sessions). Initial image then changed slots
+// in nmStatus format, with status=0 for carrier down or DHCP revalidation.
+// Removed slots have status=-1. The subscription lasts until endpoint close.
+let nmWatch = 23
 let netWebWindow = 16  // max outstanding nmTcpData grants per browser socket
 let netWebStreams = 5  // four media feeds plus a foreground request
 let netWebSlots = 8    // contiguous browser sessions; one outstanding lookup each
@@ -180,7 +184,18 @@ let netSpawn name heap stack app ([<HeapEntry>] entry: NetEndpoint -> unit) =
 
 let netSend (app: NetEndpoint) h = ndSendBuf app.request h
 let netRequestRoom (app: NetEndpoint) = endpointSendRoom app.request
+let netRequestWritable (app: NetEndpoint) = EndpointWritable(app.request, 1)
+
+// Only a successful publication transfers the grant. A single writer owns
+// this endpoint, so a failed send with space is not queue back-pressure.
+let netSendUntil (app: NetEndpoint) h deadline =
+    let room = netRequestRoom app
+    if room > 0 then netSend app h
+    elif room = 0 && syncUntil (netRequestWritable app) deadline = 1 then netSend app h
+    else 0
+
 let netRecvEvent (app: NetEndpoint) = endpointRecvEvent app.response
+let netReadableEvent (app: NetEndpoint) = EndpointReadable app.response
 let netTake (app: NetEndpoint) h =
     if h <= 0 then 0 else bufTakeFrom h (endpointSenderForRecv app.response)
 
@@ -218,6 +233,8 @@ let netDhcpAt : int64<us>[] = Array.zeroCreate ndMax // time of the next (re)sen
 let netDhcpTries : int[] = Array.zeroCreate ndMax
 [<PerProc>]
 let netLinkSeen : int[] = Array.zeroCreate ndMax
+[<PerProc>]
+let netFlapsSeen : int[] = Array.zeroCreate ndMax
 [<PerProc>]
 let netArpAt : int64<us>[] = Array.zeroCreate ndMax // last ARP request time
 [<PerProc>]
@@ -339,9 +356,10 @@ let netArpSend (nd: int) (op: int) (dstMacAddr: KPtr) (tip: int) =
         netTx nd h 60 0
 
 // Ask for ip's MAC on nd (at most every 100 ms per device)
+let netArpRetry nd = netArpAt.[nd] + 100000L<us>
 let netArpResolve (nd: int) (ip: int) =
     let now = nowUs ()
-    if now - netArpAt.[nd] > 100000L<us> then
+    if now >= netArpRetry nd then
         netArpAt.[nd] <- now
         netArpSend nd 1 kptrNull ip
 
@@ -414,6 +432,7 @@ let netIcmpEcho (nd: int) (ai: int) (dst: int) (typ: int) (ident: int) (seq: int
 let mutable private netReplies : NetSession[] = [||]
 
 let netInstallReplies (sessions: NetSession[]) = netReplies <- sessions
+let netReplyPort s = netReplies.[s].reply
 
 // Reply buf h to session s (released if the app's ring is full).  1 = sent.
 let netReply (s: int) (h: int) =
@@ -482,14 +501,21 @@ let netPingStart (s: int) (ip: int) (seq: int) (req: int64) =
             netPingGen.[slot] <- ndSlotGen.[int (route >>> 32)]
             netPingTry slot
 
-// Tick: unsent pings retry (ARP pending), old ones time out (1 s)
-let netPingTick () =
-    let mutable i = 0
-    while i < netPingMax do
+// ARP arrivals can unblock a ping before its next ARP retransmission.
+let netPingAdvance now =
+    let mutable due = deadlineNever
+    for i = 0 to netPingMax - 1 do
         if netPingSess.[i] <> 0 then
-            if nowUs () - netPingT0.[i] > 1000000L<us> then netPingFinish i -1
-            elif not netPingSent.[i] then netPingTry i
-        i <- i + 1
+            let expires = netPingT0.[i] + 1000000L<us>
+            if now >= expires then netPingFinish i -1
+            else
+                if not netPingSent.[i] then netPingTry i
+                if netPingSess.[i] <> 0 then
+                    due <- deadlineEarliest due (deadlineAtUs expires)
+                    if not netPingSent.[i] then
+                        let nd = int (netPingRoute.[i] >>> 32)
+                        due <- deadlineEarliest due (deadlineAtUs (netArpRetry nd))
+    due
 
 let netOnIcmp (nd: int) (f: KPtr) =
     let ihl = (kRd8 f 14<bytes> &&& 15) * 4

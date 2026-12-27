@@ -273,13 +273,10 @@ let private serveLane (srv: Server) (lane: Lane) (scratch: KPtr) (len: int) =
             else
                 endpointTrySendTo lane.Resp sender 0 |> ignore
 
-let pollOnce (srv: Server) (scratch: KPtr) : bool =
-    let mutable hit = false
+let addRequests (srv: Server) scratch (events: ResizeArray<Event>) =
     for i = 0 to srv.Lanes.Count - 1 do
         let lane = srv.Lanes.[i]
         if laneValid lane then
-            let ev = trySync (endpointRecvEvent lane.Req)
-            if ev <> NOT_READY then
-                hit <- true
-                serveLane srv lane scratch ev
-    hit
+            events.Add(Wrap(EndpointRecv lane.Req, fun len ->
+                serveLane srv lane scratch len
+                if lane.Closed then 1 else 0))

@@ -1,0 +1,3 @@
+#ifndef RBT_COMPAT_SYSTIME_H
+#define RBT_COMPAT_SYSTIME_H
+#endif

@@ -220,8 +220,7 @@ let private start sample view =
 
 let private retired id =
     let deadline = deadlineInMs 2000L<ms>
-    while not (rtProcRetired id) && not (deadlinePassed deadline) do yield_ ()
-    check (rtProcRetired id) "app probe retirement"
+    check (waitRetired id deadline) "app probe retirement"
 
 let private ready session (width: int<columns>) (height: int<rows>) =
     let code = receive session.Call.Receive

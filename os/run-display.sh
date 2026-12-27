@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot the fsc OS kernel with a visible GTK window for the framebuffer.
+# Boot the rbt-os kernel with a visible GTK window for the framebuffer.
 # Pure 2D — no virgl, no GL, no DRM. The kernel draws pixels via the
 # virtio-gpu 2D protocol (RESOURCE_CREATE_2D + TRANSFER + FLUSH) and QEMU
 # scans them out into the GTK window.
@@ -13,7 +13,7 @@ OVMF="$OVMF_CODE"
 
 stage_interactive_efi "$SCRIPT_DIR/.."
 
-echo "Booting fsc OS with GTK display (serial on stdio)..."
+echo "Booting rbt-os with GTK display (serial on stdio)..."
 echo "Press Ctrl-A X to exit QEMU (terminal), or close the window."
 echo "---"
 

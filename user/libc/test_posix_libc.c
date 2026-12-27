@@ -785,6 +785,56 @@ static void test_poll_and_epoll(void) {
     assert(sock.closed == 1);
 }
 
+/* Reproduce a descriptor becoming ready after its slot was sampled but
+ * before the final descriptor has returned from its readiness callback. */
+typedef struct scan_change {
+    rbt_posix_ctx_t *ctx;
+    int event;
+    bool pending;
+} scan_change_t;
+
+static int16_t signal_during_scan(void *user, int64_t handle, int16_t events) {
+    (void)handle;
+    (void)events;
+    scan_change_t *change = user;
+    if (change->pending) {
+        uint64_t one = 1;
+        change->pending = false;
+        assert(rbt_posix_write(change->ctx, change->event, &one, sizeof(one)) == 8);
+    }
+    return 0;
+}
+
+static void test_readiness_during_scan(void) {
+    rbt_posix_ctx_t ctx;
+    scan_change_t change = { &ctx, -1, true };
+    mock_clock_t clk = { 0, 0 };
+    const rbt_socket_ops_t ops = { .poll = signal_during_scan };
+    rbt_posix_cfg_t cfg = {
+        .socket_ops = &ops, .socket_user = &change,
+        .clock_now_ns = mock_clock_now, .clock_user = &clk,
+        .sleep_ns = mock_clock_sleep, .sleep_user = &clk,
+    };
+    assert(rbt_posix_init(&ctx, &cfg) == 0);
+    change.event = rbt_posix_eventfd(&ctx, 0, RBT_EFD_NONBLOCK);
+    int sock = rbt_posix_register_socket(&ctx, 42, RBT_O_NONBLOCK, 0);
+    assert(change.event >= 0 && sock >= 0);
+    rbt_pollfd_t fds[] = { { change.event, RBT_POLLIN, 0 }, { sock, RBT_POLLIN, 0 } };
+    assert(rbt_posix_poll(&ctx, fds, 2, 100) == 1);
+    assert(fds[0].revents == RBT_POLLIN && clk.now_ns == 0);
+    uint64_t count;
+    assert(rbt_posix_read(&ctx, change.event, &count, sizeof(count)) == 8 && count == 1);
+    int ep = rbt_posix_epoll_create1(&ctx, 0);
+    rbt_epoll_event_t ev = { .events = RBT_EPOLLIN, .data.fd = change.event };
+    assert(rbt_posix_epoll_ctl(&ctx, ep, RBT_EPOLL_CTL_ADD, change.event, &ev) == 0);
+    ev.data.fd = sock;
+    assert(rbt_posix_epoll_ctl(&ctx, ep, RBT_EPOLL_CTL_ADD, sock, &ev) == 0);
+    change.pending = true;
+    assert(rbt_posix_epoll_wait(&ctx, ep, &ev, 1, 100) == 1);
+    assert(ev.data.fd == change.event && ev.events == RBT_EPOLLIN && clk.now_ns == 0);
+    rbt_posix_destroy(&ctx);
+}
+
 static void test_spawn_vfork_and_no_fork(void) {
     mock_spawn_rec_t rec;
     memset(&rec, 0, sizeof(rec));
@@ -879,6 +929,7 @@ int main(void) {
     RUN_TEST(test_pipe_semantics);
     RUN_TEST(test_eventfd_and_timerfd);
     RUN_TEST(test_poll_and_epoll);
+    RUN_TEST(test_readiness_during_scan);
     RUN_TEST(test_spawn_vfork_and_no_fork);
     printf("All %d tests passed.\n", g_passed);
     return 0;

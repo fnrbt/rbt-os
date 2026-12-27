@@ -43,6 +43,21 @@ let writeMap (path: string) (img: Link.Image) (imageBase: uint64) =
     for p in img.Symbols do
         fprintfn w "%08x %8x %-8s %s %s" p.Rva p.Size (if p.Section = "" then "-" else p.Section) p.Module p.Name
 
+// The loader may relocate code and data. Bind the original image and the
+// exact symbol map before loading, in the unused DOS stub (see LogCrash).
+let private stampBuild (pe: byte[]) (map: string option) =
+    use hash = Security.Cryptography.IncrementalHash.CreateHash(Security.Cryptography.HashAlgorithmName.SHA256)
+    Array.Clear(pe, Pe.checksumOffset, 4)
+    hash.AppendData pe
+    match map with
+    | Some path ->
+        use input = File.OpenRead path
+        hash.AppendData(Security.Cryptography.SHA256.HashData input)
+    | None -> ()
+    let digest = hash.GetHashAndReset()
+    Array.Copy(digest, 0, pe, 64, digest.Length)
+    Pe.updateChecksum pe
+
 let linkCmd (args: string list) =
     let mutable opts = Link.defaultOptions
     let mutable out = None
@@ -68,8 +83,9 @@ let linkCmd (args: string list) =
     | Some out ->
         let mods = [ for f in inputs -> Path.GetFileName f, read (File.ReadAllBytes f) ]
         let img = Link.link opts mods
-        File.WriteAllBytes(out, img.Pe)
         map |> Option.iter (fun m -> writeMap m img opts.ImageBase)
+        stampBuild img.Pe map
+        File.WriteAllBytes(out, img.Pe)
         printfn "osimg: %s: %d bytes, %d module(s), entry %s @rva 0x%x, start %s, %d absolute relocation(s)"
             out img.Pe.Length mods.Length opts.Entry img.EntryRva opts.Start img.AbsRelocs
         0
@@ -85,6 +101,26 @@ let selftest () =
     check "RBTAOTM1 write/read/write byte-identical" (write m2 = b1)
     check "round trip keeps symbols and relocations"
         (m2.Symbols = m.Symbols && m2.Relocations = m.Relocations && m2.DataRelocations = m.DataRelocations)
+    // One 8-byte function and one bitmap word per object. A return PC
+    // at offset 8 must not be rescued by the following object's extent.
+    let gc pc =
+        Array.concat [
+            System.Text.Encoding.ASCII.GetBytes "RBTGCTB1"
+            [| 1; 1; 1; 1; 1
+               0; 8; 16; 0; 1; 0; 1
+               pc; 16; -8; 1; 0; 0; 1 |] |> Array.collect (fun (x: int) -> BitConverter.GetBytes x)
+            BitConverter.GetBytes 1UL
+            [| byte 'f' |] ]
+    let merged = GcTable.merge [ gc 4, 0, 8; gc 5, 16, 8 ]
+    check "GC merge rebases return PCs and shares bitmap slices across modules"
+        (GcTable.functions merged = [ "f", 0, 8; "f", 16, 24 ] &&
+         BitConverter.ToInt32(merged, 20) = 1 && BitConverter.ToInt32(merged, 112) = 21)
+    let rejectsGc tables =
+        try GcTable.merge tables |> ignore; false
+        with Failure _ -> true
+    check "GC merge rejects invalid local ownership, out-of-text extents and overlapping modules"
+        (rejectsGc [ gc 8, 0, 8; gc 4, 8, 8 ] && rejectsGc [ gc 4, 0, 7 ] &&
+         rejectsGc [ gc 4, 0, 8; gc 4, 7, 8 ])
     let opts = { Link.defaultOptions with Entry = TestModules.helloEntry }
     let img = Link.link opts [ "hello", m ]
     let pe = img.Pe

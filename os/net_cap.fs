@@ -330,20 +330,21 @@ type private EpSock = {
     mutable IsListen: bool
     mutable Eof: bool
     mutable Closed: bool
+    mutable InFlight: int
     mutable RxOff: int
     RxChunks: ResizeArray<byte[]>
 }
 
 type private EpState = {
     Ep: NetEndpoint
+    Responses: Event
     Socks: EpSock[]
-    AcceptQueue: ResizeArray<struct (int64 * uint32 * int)>
+    AcceptQueue: ResizeArray<struct (int64 * int64 * uint32 * int)>
+    mutable Generation: int64
     mutable Opened: bool
     mutable OpenAck: bool
-    mutable LocalIp: uint32
-    mutable GwIp: uint32
-    mutable LinkMbps: int
-    mutable HasLease: bool
+    mutable Watching: bool
+    Links: NetStatus option[]
     mutable ListenReplyReady: bool
     mutable ListenReplySock: int64
     mutable ListenReplyStatus: int64
@@ -364,6 +365,7 @@ let private epAllocSock (st: EpState) (sockId: int64) (isListen: bool) : EpSock 
         s.IsListen <- isListen
         s.Eof <- false
         s.Closed <- false
+        s.InFlight <- 0
         s.RxOff <- 0
         s.RxChunks.Clear()
         Some s
@@ -377,6 +379,7 @@ let private epAllocSock (st: EpState) (sockId: int64) (isListen: bool) : EpSock 
                 s.IsListen <- isListen
                 s.Eof <- false
                 s.Closed <- false
+                s.InFlight <- 0
                 s.RxOff <- 0
                 s.RxChunks.Clear()
                 found <- Some s
@@ -384,16 +387,16 @@ let private epAllocSock (st: EpState) (sockId: int64) (isListen: bool) : EpSock 
         found
 
 let private epHandleMsg (st: EpState) (h: int) : unit =
+    st.Generation <- st.Generation + 1L
     let m = netMsgOf h
     let op = int m.op
     if op = nmOpen then
         st.OpenAck <- true
-    elif op = nmStatus then
-        if m.status > 0L && m.ip <> 0L then
-            st.LocalIp <- uint32 m.ip
-            st.GwIp <- uint32 m.arg
-            st.LinkMbps <- int m.arg3
-            st.HasLease <- true
+    elif op = nmWatch && m.nd >= 0L && m.nd < int64 ndMax then
+        st.Links.[int m.nd] <-
+            if m.status > 0L && m.ip <> 0L then
+                Some { LocalIp = uint32 m.ip; GatewayIp = uint32 m.arg; LinkMbps = int m.arg3; Configured = true }
+            else None
     elif op = nmTcpListen then
         st.ListenReplySock <- m.sock
         st.ListenReplyStatus <- m.status
@@ -403,7 +406,11 @@ let private epHandleMsg (st: EpState) (h: int) : unit =
     elif op = nmTcpAccept then
         if m.status = 0L && m.arg >= 0L then
             epAllocSock st m.arg false |> ignore
-            st.AcceptQueue.Add (struct (m.arg, uint32 m.ip, int (m.port &&& 0xFFFFL)))
+            st.AcceptQueue.Add (struct (m.sock, m.arg, uint32 m.ip, int (m.port &&& 0xFFFFL)))
+    elif op = nmTcpSent then
+        match epFindSock st m.sock with
+        | Some s -> s.InFlight <- max 0 (s.InFlight - int m.arg)
+        | None -> ()
     elif op = nmTcpData then
         let len = int m.len
         if len > 0 && len <= netMaxData then
@@ -429,70 +436,81 @@ let private epHandleMsg (st: EpState) (h: int) : unit =
         | None -> ()
     bufRelease h
 
-let private epDrain (st: EpState) : unit =
-    let mutable go = true
-    while go && not st.EndpointClosed do
-        let h = netTryRecv st.Ep
-        if h <= 0 then go <- false
-        else epHandleMsg st h
+let private epReceive (st: EpState) h =
+    if h = ENDPOINT_CLOSED then
+        st.EndpointClosed <- true
+        netCloseEndpoint st.Ep
+    elif h > 0 && netTake st.Ep h = 1 then epHandleMsg st h
 
-let private epWaitAndDrain (st: EpState) (ms: int64<ms>) : unit =
-    if not st.EndpointClosed then
-        let h = syncUntil (netRecvEvent st.Ep) (deadlineInMs ms)
-        if h > 0 && netTake st.Ep h = 1 then
-            epHandleMsg st h
-        epDrain st
+// Leave the endpoint readable when the budget runs out. PAL compares
+// Generation across a multi-fd scan in case another socket consumed a wake.
+let private epDrain (st: EpState) =
+    let mutable n = 0
+    let mutable h = 0
+    while h >= 0 && not st.EndpointClosed && n < 64 do
+        h <- trySync st.Responses
+        epReceive st h
+        n <- n + 1
 
-let private epEnsureOpen (st: EpState) : bool =
+let private epWait (st: EpState) deadline =
+    epReceive st (syncUntil st.Responses deadline)
+
+let private epEnsureOpen (st: EpState) =
     if st.EndpointClosed then false
     elif st.OpenAck then true
     else
-        if not st.Opened then
-            if netOpen st.Ep = 1 then
-                st.Opened <- true
-        if not st.Opened then false
-        else
-            let lim = deadlineInMs 3000L<ms>
-            while not st.OpenAck && not (deadlinePassed lim) do
-                epDrain st
-                if not st.OpenAck then
-                    epWaitAndDrain st 20L<ms>
-            st.OpenAck
+        if not st.Opened then st.Opened <- netOpen st.Ep = 1
+        let lim = deadlineInMs 3000L<ms>
+        while st.Opened && not st.OpenAck && not st.EndpointClosed && not (deadlinePassed lim) do
+            epWait st lim
+        st.OpenAck
 
-let private epQueryStatus (st: EpState) : bool =
-    if not (epEnsureOpen st) then false
+let private epLease (st: EpState) =
+    let mutable i = 0
+    while i < ndMax && Option.isNone st.Links.[i] do i <- i + 1
+    if i < ndMax then st.Links.[i] else None
+
+let private epQueryStatus (st: EpState) =
+    if not (epEnsureOpen st) then Err CapRpc.closed
     else
+        let initial = not st.Watching
+        let lim = deadlineInMs 200L<ms>
+        if initial then
+            let h = netMsgAlloc nmWatch
+            if h > 0 then
+                st.Watching <- netSendUntil st.Ep h lim = 1
+                if not st.Watching then bufRelease h
         epDrain st
-        if st.HasLease then true
+        while initial && st.Watching && not st.EndpointClosed && Option.isNone (epLease st) && not (deadlinePassed lim) do
+            epWait st lim
+        if st.EndpointClosed then Err CapRpc.closed
+        elif not st.Watching then Err CapRpc.exhausted
         else
-            for nd = 0 to 3 do
-                if not st.HasLease then
-                    let h = netMsgAlloc nmStatus
-                    if h > 0 then
-                        let mutable m = netMsgOf h
-                        m.nd <- int64 nd
-                        if netSend st.Ep h = 1 then
-                            let lim = deadlineInMs 50L<ms>
-                            while not st.HasLease && not (deadlinePassed lim) do
-                                epDrain st
-                                if not st.HasLease then
-                                    epWaitAndDrain st 5L<ms>
-                        else
-                            bufRelease h
-            st.HasLease
+            match epLease st with
+            | Some link -> Ok link
+            | None -> Ok { LocalIp = 0u; GatewayIp = 0u; Configured = false; LinkMbps = 0 }
 
-let private epBackend (ep: NetEndpoint) : NetBackend =
-    let socks = Array.init 16 (fun _ -> { SockId = -1L; IsListen = false; Eof = false; Closed = false; RxOff = 0; RxChunks = ResizeArray<byte[]>() })
+let private epAcceptIndex (st: EpState) listener =
+    let mutable i = 0
+    let mutable found = -1
+    while i < st.AcceptQueue.Count && found < 0 do
+        let struct (parent, _, _, _) = st.AcceptQueue.[i]
+        if parent = listener then found <- i
+        i <- i + 1
+    found
+
+let private epBackend (ep: NetEndpoint) =
+    let socks = Array.init 16 (fun _ -> { SockId = -1L; IsListen = false; Eof = false; Closed = false; InFlight = 0; RxOff = 0; RxChunks = ResizeArray<byte[]>() })
     let st = {
         Ep = ep
+        Responses = netRecvEvent ep
         Socks = socks
-        AcceptQueue = ResizeArray<struct (int64 * uint32 * int)>()
+        AcceptQueue = ResizeArray<struct (int64 * int64 * uint32 * int)>()
+        Generation = 0L
         Opened = false
         OpenAck = false
-        LocalIp = 0u
-        GwIp = 0u
-        LinkMbps = 0
-        HasLease = false
+        Watching = false
+        Links = Array.zeroCreate ndMax
         ListenReplyReady = false
         ListenReplySock = -1L
         ListenReplyStatus = -1L
@@ -510,40 +528,35 @@ let private epBackend (ep: NetEndpoint) : NetBackend =
             else
                 let mutable m = netMsgOf h
                 m.port <- int64 port
-                if netSend st.Ep h <> 1 then
+                let lim = deadlineInMs 3000L<ms>
+                if netSendUntil st.Ep h lim <> 1 then
                     bufRelease h
                     Err CapRpc.closed
                 else
-                    let lim = deadlineInMs 3000L<ms>
-                    while not st.ListenReplyReady && not (deadlinePassed lim) do
-                        epDrain st
-                        if not st.ListenReplyReady then
-                            epWaitAndDrain st 10L<ms>
+                    while not st.ListenReplyReady && not st.EndpointClosed && not (deadlinePassed lim) do
+                        epWait st lim
                     if not st.ListenReplyReady then Err CapRpc.closed
                     elif st.ListenReplyStatus <> 0L then Err CapRpc.denied
                     else Ok st.ListenReplySock
 
-    let tcpAccept (_listenId: int64) : NetCapResult<NetAcceptResult option> =
+    let tcpAccept (listenId: int64) : NetCapResult<NetAcceptResult option> =
+        epDrain st
         if st.EndpointClosed then Err CapRpc.closed
         else
-            epDrain st
-            if st.AcceptQueue.Count = 0 then
-                epWaitAndDrain st 5L<ms>
-            if st.AcceptQueue.Count = 0 then Ok None
+            let index = epAcceptIndex st listenId
+            if index < 0 then Ok None
             else
-                let struct (csock, cip, cport) = st.AcceptQueue.[0]
-                st.AcceptQueue.RemoveAt 0
+                let struct (_, csock, cip, cport) = st.AcceptQueue.[index]
+                st.AcceptQueue.RemoveAt index
                 Ok (Some { Handle = csock; RemoteIp = cip; RemotePort = cport })
 
     let tcpRecv (sockId: int64) (maxLen: int) : NetCapResult<byte[] option> =
+        epDrain st
         if st.EndpointClosed then Err CapRpc.closed
         else
-            epDrain st
             match epFindSock st sockId with
             | None -> Err CapRpc.unknown
             | Some s ->
-                if s.RxChunks.Count = 0 && not s.Eof && not s.Closed then
-                    epWaitAndDrain st 2L<ms>
                 if s.RxChunks.Count > 0 then
                     let want = if maxLen < maxRecvBytes then maxLen else maxRecvBytes
                     let tmp = Array.zeroCreate<byte> want
@@ -573,13 +586,14 @@ let private epBackend (ep: NetEndpoint) : NetBackend =
                 else Ok None
 
     let tcpSend (sockId: int64) (data: byte[]) : NetCapResult<int> =
+        epDrain st
         if st.EndpointClosed then Err CapRpc.closed
         else
-            epDrain st
             match epFindSock st sockId with
             | None -> Err CapRpc.unknown
             | Some s when s.Closed -> Err CapRpc.closed
-            | Some _ ->
+            | Some s when s.InFlight >= tcQMax -> Ok 0
+            | Some s ->
                 if data.Length = 0 then Ok 0
                 else
                     let chunk = if data.Length < netMaxData then data.Length else netMaxData
@@ -594,7 +608,9 @@ let private epBackend (ep: NetEndpoint) : NetBackend =
                         while k < chunk do
                             kWr8 dst (k * 1<bytes>) (int data.[k])
                             k <- k + 1
-                        if netSend st.Ep h = 1 then Ok chunk
+                        if netSendUntil st.Ep h (deadlineInMs 3000L<ms>) = 1 then
+                            s.InFlight <- s.InFlight + 1
+                            Ok chunk
                         else
                             bufRelease h
                             Err CapRpc.closed
@@ -608,7 +624,7 @@ let private epBackend (ep: NetEndpoint) : NetBackend =
                 if h > 0 then
                     let mutable m = netMsgOf h
                     m.sock <- sockId
-                    if netSend st.Ep h <> 1 then bufRelease h
+                    if netSendUntil st.Ep h (deadlineInMs 3000L<ms>) <> 1 then bufRelease h
                 s.SockId <- -1L
                 s.IsListen <- false
                 s.Eof <- true
@@ -617,37 +633,20 @@ let private epBackend (ep: NetEndpoint) : NetBackend =
                 s.RxChunks.Clear()
 
     let tcpPoll (sockId: int64) (mask: int) : int =
+        epDrain st
         if st.EndpointClosed then pollNval
         else
-            epDrain st
             match epFindSock st sockId with
             | None -> pollNval
             | Some s ->
-                let checkReady () =
-                    let mutable rev = 0
-                    if s.IsListen then
-                        if st.AcceptQueue.Count > 0 then rev <- rev ||| pollIn
-                    else
-                        if s.RxChunks.Count > 0 || s.Eof || s.Closed then rev <- rev ||| pollIn
-                        if not s.Closed && (mask &&& pollOut) <> 0 then rev <- rev ||| pollOut
-                        if s.Closed then rev <- rev ||| pollHup
-                    rev
-                let mutable rev = checkReady ()
-                if rev = 0 then
-                    epWaitAndDrain st 1L<ms>
-                    rev <- checkReady ()
+                let mutable rev = 0
+                if s.IsListen then
+                    if mask &&& pollIn <> 0 && epAcceptIndex st sockId >= 0 then rev <- pollIn
+                else
+                    if mask &&& pollIn <> 0 && (s.RxChunks.Count > 0 || s.Eof || s.Closed) then rev <- pollIn
+                    if not s.Closed && s.InFlight < tcQMax && mask &&& pollOut <> 0 then rev <- rev ||| pollOut
+                    if s.Closed then rev <- rev ||| pollHup
                 rev
-
-    let status () : NetCapResult<NetStatus> =
-        if st.EndpointClosed then Err CapRpc.closed
-        else
-            let configured = epQueryStatus st
-            Ok {
-                LocalIp = st.LocalIp
-                GatewayIp = st.GwIp
-                Configured = configured
-                LinkMbps = st.LinkMbps
-            }
 
     let closeAll () : unit =
         if not st.EndpointClosed then
@@ -664,22 +663,27 @@ let private epBackend (ep: NetEndpoint) : NetBackend =
             st.EndpointClosed <- true
             netCloseEndpoint st.Ep
 
-    { TcpListen = tcpListen
-      TcpAccept = tcpAccept
-      TcpRecv = tcpRecv
-      TcpSend = tcpSend
-      TcpClose = tcpClose
-      TcpPoll = tcpPoll
-      Status = status
-      CloseAll = closeAll }
+    let backend =
+        { TcpListen = tcpListen
+          TcpAccept = tcpAccept
+          TcpRecv = tcpRecv
+          TcpSend = tcpSend
+          TcpClose = tcpClose
+          TcpPoll = tcpPoll
+          Status = fun () -> epQueryStatus st
+          CloseAll = closeAll }
+    backend, (fun () -> if st.EndpointClosed then -1L else st.Generation)
 
 /// Wrap a ring-0 NetSvc NetEndpoint as a "Net/1" CapRpc capability paired with
 /// an explicit revoke callback.
-let ofNetEndpointWithRevoke (ep: NetEndpoint) : CapRpc.Value * (unit -> unit) =
-    ofBackendWithRevoke (epBackend ep)
+let ofNetEndpointWithProgress (ep: NetEndpoint) =
+    let backend, progress = epBackend ep
+    let service, revoke = ofBackendWithRevoke backend
+    service, revoke, progress
 
 /// Wrap a ring-0 NetSvc NetEndpoint as a "Net/1" CapRpc capability.
 let ofNetEndpoint (ep: NetEndpoint) : CapRpc.Value =
-    ofBackend (epBackend ep)
+    let backend, _ = epBackend ep
+    ofBackend backend
 
 #endif

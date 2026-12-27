@@ -108,7 +108,7 @@ def measure(work, deadline, pair=None, assigned=False):
             idle, active = [report[name]['guests'][guest] for name in windows]
             require(all(a > i for i, a in zip(idle['cpu_busy'], active['cpu_busy'])),
                     f'guest {guest}: workload failed to occupy both vCPUs')
-    if not pair and os.environ.get('HV_IDLE') != '0':
+    if not pair:
         require(report['idle']['qemu_cpu_cores'] < 1, 'a full host core or more was busy during guest idle')
 
 

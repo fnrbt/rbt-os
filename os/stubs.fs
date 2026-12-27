@@ -96,6 +96,52 @@ let mutable stubIdt = 0L
 let mutable stubCs = 0
 let mutable stubEoi = 0L
 let mutable private stubIrqSave = 0L
+let mutable private stubSignal = 0L
+
+// Shared by all wake interrupts, including the GT fragment. RAX = counter;
+// clobbers RAX and RDX only. The second entry is also called from process
+// context (SysV RDI = scheduler doorbell). No managed calls or heap access.
+[<Immutable>]
+let private stubSignalTemplate : byte[] =
+    [| 0xF0uy; 0x48uy; 0xFFuy; 0x00uy                  // lock inc qword [rax]
+       0x48uy; 0x8Buy; 0x50uy; 8uy                     // mov rdx,[rax+8]
+       0x48uy; 0x85uy; 0xD2uy; 0x74uy; 30uy            // no waiter
+       0x51uy
+       0xB8uy; 3uy; 0uy; 0uy; 0uy                     // SLEEPING
+       0xB9uy; 1uy; 0uy; 0uy; 0uy                     // READY
+       0xF0uy; 0x48uy; 0x0Fuy; 0xB1uy; 0x0Auy         // lock cmpxchg [rdx],rcx
+       0x75uy; 11uy                                   // someone else won
+       0x57uy; 0x48uy; 0x8Buy; 0x7Auy; 24uy           // push rdi; mov rdi,[rdx+24]
+       0xE8uy; 3uy; 0uy; 0uy; 0uy                     // call notify
+       0x5Fuy; 0x59uy; 0xC3uy
+       // +44 notify. XCHG orders publication against the scheduler's
+       // final check. Only the first notifier of an armed CPU owes an IPI.
+       0x48uy; 0x85uy; 0xFFuy; 0x74uy; 0xFAuy         // null (polling)
+       0x9Cuy; 0xFAuy                                 // pushfq; cli
+       0xB8uy; 1uy; 0uy; 0uy; 0uy
+       0x48uy; 0x87uy; 7uy                            // xchg [rdi],rax
+       0x83uy; 0xF8uy; 2uy; 0x75uy; 38uy              // was it armed?
+       0xBAuy; 0uy; 3uy; 0xE0uy; 0xFEuy               // edx = xAPIC ICR
+       0xB9uy; 0x80uy; 0xF0uy; 0xFAuy; 2uy            // same budget as TLB shootdown
+       0xEBuy; 6uy
+       0xF3uy; 0x90uy; 0xFFuy; 0xC9uy; 0x74uy; 22uy   // pause; dec ecx; jz stuck
+       0xF7uy; 2uy; 0uy; 16uy; 0uy; 0uy               // test dword [rdx],1000h
+       0x75uy; 0xF2uy
+       0x8Buy; 0x47uy; 8uy; 0x89uy; 0x42uy; 16uy      // destination -> ICR high
+       0xC7uy; 2uy; 0xF0uy; 0x40uy; 0uy; 0uy          // fixed vector F0, assert
+       0x9Duy; 0xC3uy                                 // popfq; ret
+       0x0Fuy; 0x0Buy |]                              // stuck ICR: fatal, never drop
+let isrSignalEntry () = stubSignal
+
+[<NoAlloc; NoPreempt>]
+let notifyIdleCpu (doorbell: KPtr) =
+    Raw.callRaw1 (stubSignal + 44L) (int64 doorbell) |> ignore
+
+[<NoAlloc; NoPreempt>]
+let wakeWaiterCpu (cell: KPtr) =
+    let doorbell = kRdPtr cell 24<bytes>
+    if doorbell <> kptrNull then notifyIdleCpu doorbell
+
 let private stubIoapicLockOff = 512L
 let ioapicLock () : SpinLock = kptrOf (stubArena + stubIoapicLockOff)
 
@@ -113,6 +159,7 @@ let stubsInit (idtBase: KPtr) (cs: int) (lapicEoi: MmioBase) (arena: KPtr) (aren
     stubArenaEnd <- a + int64 arenaBytes
     // PUSHFQ; POP RAX; CLI; RET. Enter through the runtime's native call ABI.
     stubIrqSave <- int64 (stubInstall "irqSave" [| 0x9Cuy; 0x58uy; 0xFAuy; 0xC3uy |] [])
+    stubSignal <- int64 (stubInstall "irqSignal" stubSignalTemplate [])
 
 /// Disable local IRQs before acquiring a lock shared with an ISR. Return the
 /// previous interrupt-enable state; the release restores it, including nesting.
@@ -169,21 +216,16 @@ let stubWakeTemplate : byte[] =
        0x48uy; 0x85uy; 0xC0uy; 0x74uy; 6uy                       // test rax,rax; jz count
        0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy                        // +18 mask value
        0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +24 counter
-       0xF0uy; 0x48uy; 0xFFuy; 0x00uy                             // lock inc qword [rax]
-       0x51uy; 0x52uy
-       0x48uy; 0x8Buy; 0x50uy; 8uy                                // mov rdx,[rax+8]
-       0x48uy; 0x85uy; 0xD2uy; 0x74uy; 15uy
-       0xB8uy; 3uy; 0uy; 0uy; 0uy                                // PROC_SLEEPING
-       0xB9uy; 1uy; 0uy; 0uy; 0uy                                // PROC_READY
-       0xF0uy; 0x48uy; 0x0Fuy; 0xB1uy; 0x0Auy                    // lock cmpxchg [rdx],rcx
-       0x5Auy; 0x59uy
-       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +66 EOI
+       0x52uy; 0x48uy; 0xBAuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy // +35 shared signal entry
+       0xFFuy; 0xD2uy; 0x5Auy                                    // call rdx; pop rdx
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +48 EOI
        0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy
        0x58uy; 0x48uy; 0xCFuy |]
 
 let isrWakeMaskStub (vector: int<vector>) (counter: KPtr) (reg: MmioBase) (off: int<regoff>) (value: int) : unit =
     let c = stubInstall "isrWake" stubWakeTemplate
-                [ (3<bytes>, int64 reg + int64 off); (24<bytes>, int64 counter); (66<bytes>, stubEoi) ]
+                [ (3<bytes>, int64 reg + int64 off); (24<bytes>, int64 counter)
+                  (35<bytes>, stubSignal); (48<bytes>, stubEoi) ]
     Raw.wr32 (int64 c + 18L) value
     idtSetEntry vector c
 
@@ -239,7 +281,8 @@ let isrWakePrefixed (code: byte[]) (counter: KPtr) =
     stubCopy c 0<bytes> code
     stubCopy c prefix stubWakeTemplate
     stubPatch64 c (prefix + 24<bytes>) (int64 counter)
-    stubPatch64 c (prefix + 66<bytes>) stubEoi
+    stubPatch64 c (prefix + 35<bytes>) stubSignal
+    stubPatch64 c (prefix + 48<bytes>) stubEoi
     c
 
 let isrWakeIoapicStub (vector: int<vector>) (counter: KPtr) (controller: MmioBase) (lock: SpinLock) (reg: int<regoff>) (maskedValue: int) =
@@ -248,6 +291,40 @@ let isrWakeIoapicStub (vector: int<vector>) (counter: KPtr) (controller: MmioBas
     stubPatch64 c 33<bytes> (int64 controller)
     Raw.wr32 (int64 c + 45L) (int reg)
     Raw.wr32 (int64 c + 52L) maskedValue
+    idtSetEntry vector c
+
+// A PCI pin can feed several independent processes. Walk the native list
+// under the indexed-window lock (also serializes removal and rearm). Each
+// member has its own counted wake and owes one device acknowledgement.
+[<Immutable>]
+let private stubIntxFanout : byte[] =
+    [| 0x52uy                                                    // save lock address
+       0x48uy; 0xBEuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +3 list head
+       0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +13 signal entry
+       0x48uy; 0x8Buy; 0x36uy                                    // next: mov rsi,[rsi]
+       0x48uy; 0x85uy; 0xF6uy; 0x74uy; 12uy                       // test rsi,rsi; jz done
+       0xC6uy; 0x46uy; 16uy; 1uy                                 // member.pending = 1
+       0x48uy; 0x8Buy; 0x46uy; 8uy                               // mov rax,[rsi+8]
+       0xFFuy; 0xD1uy; 0xEBuy; 0xECuy                            // call rcx; jmp next
+       0x5Auy                                                    // done: pop rdx
+       0x48uy; 0xC7uy; 0x02uy; 0uy; 0uy; 0uy; 0uy               // release lock
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +51 EOI
+       0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy
+       0x5Euy; 0x5Auy; 0x59uy; 0x58uy; 0x48uy; 0xCFuy |]
+
+let isrIntxStub (vector: int<vector>) (head: KPtr) (controller: MmioBase) (reg: int) (masked: int) =
+    // Replace the unlock/restore suffix of the single-source prefix.
+    let off = (stubIoapicMask.Length - 11) * 1<bytes>
+    let c = stubReserve (off + stubIntxFanout.Length * 1<bytes>)
+    stubCopy c 0<bytes> stubIoapicMask
+    stubCopy c off stubIntxFanout
+    stubPatch64 c 6<bytes> (int64 (ioapicLock ()))
+    stubPatch64 c 33<bytes> (int64 controller)
+    Raw.wr32 (int64 c + 45L) reg
+    Raw.wr32 (int64 c + 52L) masked
+    stubPatch64 c (off + 3<bytes>) (int64 head)
+    stubPatch64 c (off + 13<bytes>) stubSignal
+    stubPatch64 c (off + 51<bytes>) stubEoi
     idtSetEntry vector c
 
 // Preempt timer ISR prefix: looks up this CPU's curCtx at

@@ -174,8 +174,41 @@ let mtN2 k =
     mtPut k 1000 7 5
     crc32c k 1000<bytes>
 
+let private checkBulk k =
+    let src = kAdd k 1<bytes>
+    let dst = kAdd k 40003<bytes>
+    mtPut src 32785 11 7
+    kFill32 (kAdd dst -4<bytes>) 8200 0x89abcdef
+    kCopyRows dst 16388<bytes> src 16388<bytes> 16388<bytes> 2
+    if not (kEq dst src 32776<bytes>) || kRd32 dst 32776<bytes> <> 0x89abcdef then
+        kernelPanic "row copy crossed guard or missed chunk"
+    kCopyL dst src 32783L<bytes>
+    if not (kEq dst src 32783<bytes>) || kRd8 dst 32783<bytes> <> 0x89 then
+        kernelPanic "bulk copy tail"
+    kZero dst 32783<bytes>
+    kFill32 dst 0 1
+    kCopy dst src 0<bytes>
+    if kRd32 dst -4<bytes> <> 0x89abcdef || kRd64 dst 0<bytes> <> 0L ||
+       kRd64 dst 32775<bytes> <> 0L || kRd8 dst 32783<bytes> <> 0x89 then
+        kernelPanic "bulk zero or guard"
+    let pixels = Array.init 8196 (fun i -> uint32 i ||| 0x81000000u)
+    kCopyPixels dst pixels 2 8194
+    if kRd32 dst 0<bytes> <> 0x81000002 || kRd32 dst 32772<bytes> <> 0x81002003 ||
+       kRd32 dst 32776<bytes> <> 0 || kRd32 dst -4<bytes> <> 0x89abcdef then kernelPanic "packed pixels"
+    let bytes = Array.init 32786 (fun i -> byte (i &&& 255))
+    kCopyArrayBytes dst bytes 3 32783
+    kCopyArrayBytes dst bytes bytes.Length 0
+    for i = 0 to 32782 do
+        if kRd8 dst (i * 1<bytes>) <> ((i + 3) &&& 255) then kernelPanic "packed byte slice"
+    if kRd8 dst 32783<bytes> <> 0x89 then kernelPanic "packed byte guard"
+    kCopy (kAdd src 3<bytes>) src 32780<bytes>
+    kCopy src (kAdd src 3<bytes>) 32780<bytes>
+    for i = 0 to 32779 do
+        if kRd8 src (i * 1<bytes>) <> ((i * 11 + 7) &&& 255) then kernelPanic "overlap"
+
 let check () =
-    let k = layerScratch 8800<bytes>
+    let k = layerScratch 73728<bytes>
+    checkBulk k
     testInt64 "A1" (mtA1 k)
     testInt64 "A2" (mtA2 k)
     testInt64 "B1" (mtB1 k)

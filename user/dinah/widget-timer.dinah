@@ -139,6 +139,10 @@ fun dispatch(event) {
   } else if (event >> 16) == 0x101 { key(event & 65535) }
 }
 object {
+  nextTick() {
+    if !running.peek() { return 0 }
+    deadline - (seconds.peek() - 1) * 1000
+  }
   input(event, millis) {
     now = millis
     if event != 0 || running.peek() { reactive.batch(() -> dispatch(event)) }

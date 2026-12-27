@@ -25,6 +25,10 @@ let private menuW = 204
 [<Literal>]
 let private menuItemH = 26
 [<Literal>]
+let private netBtnW = 124
+[<Literal>]
+let private crashBtnW = 164
+[<Literal>]
 let private recBtnW = 84
 [<Literal>]
 let private rightInfoW = 152
@@ -36,6 +40,8 @@ type Action =
     | FocusWindow of int
     | LaunchApp of int
     | ToggleRecord
+    | OpenNetwork
+    | ViewCrash
 
 type State =
     { mutable Width: int
@@ -47,13 +53,15 @@ type State =
       RecTrigger: int
       mutable Items: (string * string)[]
       mutable MenuOpen: bool
-      mutable HoverId: int     // 0=none, 1=Apps, 2=Rec, 10..=menu items, 100+sid=tab
+      mutable HoverId: int     // 0=none, 1=Apps, 2=Rec, 3=Network, 4=Crash, 10..=menu items, 100+sid=tab
+      mutable CrashNotice: bool
       mutable Recording: bool
       mutable RecFramesHint: int
       mutable Windows: WindowTab[]
       mutable ClockMinute: int
       mutable FreeMb: int
       mutable LastSampleMs: int64
+      mutable LastWifiGen: int
       mutable Dirty: bool
       mutable BarFrame: Framebuffer option
       mutable MenuFrame: Framebuffer option
@@ -93,22 +101,30 @@ let create width height (clockOffsetMs: int64) (uiFonts: DesktopHost.UiFonts opt
       Items = items
       MenuOpen = false
       HoverId = 0
+      CrashNotice = false
       Recording = false
       RecFramesHint = 0
       Windows = [||]
       ClockMinute = minute
       FreeMb = (pageFreeCount () * 4) / 1024
       LastSampleMs = now
+      LastWifiGen = WifiMgr.getGen ()
       Dirty = true
       BarFrame = None
       MenuFrame = None
       Raster = Raster.create () }
 
 let private recBtnX (s: State) = s.Width - rightInfoW - recBtnW - 8
+let private netBtnX (s: State) = recBtnX s - netBtnW - 6
 let private tabsX0 = appsBtnX + appsBtnW + 10
-let private tabsX1 (s: State) = recBtnX s - 10
+let private crashBtnX (s: State) = netBtnX s - crashBtnW - 6
+let private tabsX1 (s: State) = (if s.CrashNotice then crashBtnX s else netBtnX s) - 10
 let private menuItemCount (s: State) = s.Items.Length + (if s.RecTrigger <> 0 then 1 else 0)
 let private menuH (s: State) = menuItemCount s * menuItemH + 6
+
+let popupBounds (s: State) =
+    if s.MenuOpen then struct (menuX + menuW, menuY + menuH s)
+    else struct (0, 0)
 
 let private tabWidth (s: State) =
     let n = s.Windows.Length
@@ -189,6 +205,30 @@ let private renderBar (s: State) : Framebuffer =
                 let f = if tab.Focused then s.BoldFonts else s.Fonts
                 cmds <- cmds @ emitText f s.FontSize (float (tx + 8)) 18.0 colText label
 
+    if s.CrashNotice then
+        let bg = if s.HoverId = 4 then Color.rgb 255uy 232uy 176uy else Color.rgb 250uy 209uy 132uy
+        cmds <- drawButton cmds (crashBtnX s) 3 crashBtnW (h - 7) bg colBorder colText s.BoldFonts s.FontSize "Previous crash: View logs"
+
+    // 2.5. Wi-Fi / Network pill button
+    let nx = netBtnX s
+    let netBg = if s.HoverId = 3 then colBtnHover else colBtn
+    let wfState = WifiMgr.getState ()
+    let wfIp = WifiMgr.getIp ()
+    let netDotCol =
+        if wfState = WifiMgr.StateOnline || wfState = WifiMgr.StateConnected || wfIp <> 0 then
+            Color.rgb 36uy 156uy 68uy
+        elif wfState = WifiMgr.StateScanning || wfState = WifiMgr.StateConnecting then
+            Color.rgb 210uy 138uy 20uy
+        else
+            Color.rgb 130uy 130uy 124uy
+    let netLabel = truncateTitle (WifiMgr.formatTopBarLabel ()) 15
+    cmds <-
+        cmds
+        @ [ FillRect(rect (float nx) 3.0 (float netBtnW) (float (h - 7)), colBorder)
+            FillRect(rect (float (nx + 1)) 4.0 (float (netBtnW - 2)) (float (h - 9)), netBg)
+            FillRect(rect (float (nx + 7)) 10.0 7.0 7.0, netDotCol) ]
+        @ emitText s.Fonts s.FontSize (float (nx + 18)) 18.0 colText netLabel
+
     // 3. Record Screen button
     let rx = recBtnX s
     let recArmed = s.RecTrigger <> 0
@@ -268,6 +308,12 @@ let updateWindows (s: State) (windows: WindowTab[]) =
         s.Dirty <- true
 
 let tick (s: State) : bool =
+    let mutable changed = false
+    let wg = WifiMgr.getGen ()
+    if wg <> s.LastWifiGen then
+        s.LastWifiGen <- wg
+        s.Dirty <- true
+        changed <- true
     let now = int64 (nowMs ())
     if now - s.LastSampleMs >= 1000L then
         s.LastSampleMs <- now
@@ -277,9 +323,8 @@ let tick (s: State) : bool =
             s.ClockMinute <- minute
             s.FreeMb <- freeMb
             s.Dirty <- true
-            true
-        else false
-    else false
+            changed <- true
+    changed
 
 let setRecording (s: State) recording =
     if s.Recording <> recording then
@@ -301,7 +346,10 @@ let private hitTest (s: State) x y =
         if x >= appsBtnX && x < appsBtnX + appsBtnW && y >= 3 && y < height - 4 then 1
         else
             let rx = recBtnX s
+            let nx = netBtnX s
             if x >= rx && x < rx + recBtnW && y >= 3 && y < height - 4 then 2
+            elif x >= nx && x < nx + netBtnW && y >= 3 && y < height - 4 then 3
+            elif s.CrashNotice && x >= crashBtnX s && x < crashBtnX s + crashBtnW && y >= 3 && y < height - 4 then 4
             else
                 let tw = tabWidth s
                 let mutable found = 0
@@ -342,6 +390,14 @@ let button (s: State) x y down : Action =
             s.MenuOpen <- false
             s.Dirty <- true
             ToggleRecord
+        | 3 ->
+            s.MenuOpen <- false
+            s.Dirty <- true
+            OpenNetwork
+        | 4 ->
+            s.MenuOpen <- false
+            s.Dirty <- true
+            ViewCrash
         | h when h >= 10 && h < 10 + s.Items.Length ->
             s.MenuOpen <- false
             s.Dirty <- true

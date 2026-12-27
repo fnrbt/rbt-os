@@ -170,17 +170,41 @@ let private serviceErrors slot state =
                 | _ -> reset slot station
             | _ -> state
 
-let private run slot =
+// Program the parent port, never the newly attached endpoint. PCIe and
+// AER may select different MSI-X entries; a single owner drains both.
+let private route slot =
+    let b = slot.Port
+    let cfg = slot.Root
+    let ctrl = configRead16 cfg (slotControl slot)
+    configWrite16 cfg (slotControl slot) (ctrl &&& ~~~0x103F)
+    if slot.Aer <> 0<regoff> then configWrite32 cfg (slot.Aer + 0x2C<regoff>) 0
+    configWrite16 cfg 4<regoff> (configRead16 cfg 4<regoff> ||| 0x402)
+    let w = irqWaitAlloc ()
+    let vector = irqWaitVector w
+    let dest = rtLapicId ()
+    let count = msixCount b
+    let hp = (configRead16 cfg (slot.Express + 2<regoff>) >>> 9) &&& 31
+    let err = if slot.Aer = 0<regoff> then hp else (configRead32 cfg (slot.Aer + 0x30<regoff>) >>> 27) &&& 31
+    if hp < count && err < count && msixOn b then
+        msixSetVector b hp vector dest
+        if err <> hp then msixSetVector b err vector dest
+        w
+    elif msiProgram b vector dest then w
+    else
+        irqWaitFree w true |> ignore
+        0<irqwait>
+
+let private run (slot, irq) =
+    let wake = WaitIrq irq
     let ctrl = configRead16 slot.Root (slotControl slot)
-    // Use polled, W1C slot and root-error status; don't route any interrupt
-    // until there is an IRQ consumer in the port's wiring.
-    configWrite16 slot.Root (slotControl slot) (ctrl &&& ~~~0x103F)
     if slot.Aer <> 0<regoff> then
         configWrite32 slot.Root (slot.Aer + 0x2C<regoff>) 0
         clearErrors slot.Root slot.Aer
         let statusOff = slot.Aer + 0x30<regoff>
         configWrite32 slot.Root statusOff (configRead32 slot.Root statusOff &&& 0x7F)
         configWrite16 slot.Root (slot.Express + 8<regoff>) (configRead16 slot.Root (slot.Express + 8<regoff>) ||| 0xF)
+        configWrite32 slot.Root (slot.Aer + 0x2C<regoff>) 7
+    configWrite16 slot.Root (slotControl slot) (ctrl ||| 0x1029)
     log slot; putS " ready bus="; putd (bdfBus slot.EndpointBdf); nl ()
     let mutable state = Empty
     let mutable generation = 0
@@ -227,7 +251,11 @@ let private run slot =
                 logStation slot " detach" station
             | _ -> ()
         state <- serviceErrors slot state
-        pause 20L<ms>
+        let until =
+            match state with
+            | Training limit -> limit
+            | _ -> deadlineNever
+        syncUntil wake until |> ignore
 
 let private discover ecam port =
     match pciEcamFunction ecam port with
@@ -293,10 +321,14 @@ let boot ecam selector =
                         log slot; putS " overlapping grant denied\n"
                     elif paddrMapRange slot.MemoryStart (int (slot.MemoryEnd - slot.MemoryStart)) = 0 then
                         log slot; putS " window mapping failed\n"
-                    elif spawnWith "pcie-slot" 0 (heapSize 0L<bytes>) 0L<bytes> slot run = 0<pid> then
-                        log slot; putS " spawn failed\n"
                     else
-                        grants.[i] <- Some slot
+                        let irq = route slot
+                        if irq = 0<irqwait> then
+                            log slot; putS " no port interrupt route\n"
+                        elif spawnWith "pcie-slot" 0 (heapSize 0L<bytes>) 0L<bytes> (slot, irq) run = 0<pid> then
+                            log slot; putS " spawn failed\n"
+                        else
+                            grants.[i] <- Some slot
                 | None ->
                     putS "[PCIE SLOT] root port grant unavailable devfn="; putx8 ports.[i]; nl ()
     | _ -> ()

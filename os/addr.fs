@@ -135,6 +135,7 @@ let mmioStruct<'T> (m: MmioBase) : 'T = Raw.structAt<'T> (int64 m)
 let kRaw (k: KPtr) = Raw.word (int64 k)
 /// Atomic exchange of the 64-bit word at k+off; returns the old value.
 let kXchg64 (k: KPtr) (off: int<bytes>) (v: int64) : int64 = Raw.xchg64 (lyrKAt k off) v
+let internal kAtomicOr64 (k: KPtr) (off: int<bytes>) (mask: int64) = Raw.atomicOr64 (lyrKAt k off) mask
 /// True for kptrNull. (RC.30)
 let kIsNull (k: KPtr) : bool = int64 k = 0L
 /// A spin lock is one zeroed 64-bit word in raw memory (kStaticBlock/kScratch/a page; never an object's
@@ -175,34 +176,67 @@ let kptrOfObj (x: 'a) : KPtr = kptrOf (Raw.objAddr x)
 /// page-aligned when n >= 4096 else 16-byte aligned, never freed. kptrNull when the 256 KiB scratch block is
 /// exhausted or the compiler has none. Never derive raw memory from an object's address. (RC.28)
 let kScratch (n: int<bytes>) : KPtr = kptrOf (Raw.scratch (int n))
-/// Copy n bytes from src to dst; overlapping ranges are copied as if through a temporary (memmove).
-/// Kernel buffers over 2 GB: mem.fs kCopyL. (RC.30: was not overlap-safe)
-let kCopy (dst: KPtr) (src: KPtr) (n: int<bytes>) =
-    let nb = int n
+// Bound the distance between compiler-inserted preemption checks to 32 KiB.
+// A normal framebuffer row needs just one bulk instruction and a possible tail.
+let internal kForwardBytes (dst: KPtr) (src: KPtr) (n: int64) =
+    let mutable i = 0L
+    while n - i >= 8L do
+        let words = min 4096L ((n - i) >>> 3)
+        Raw.copyWords (int64 dst + i) (int64 src + i) (int words)
+        i <- i + (words <<< 3)
+    if n - i >= 4L then
+        Raw.wr32 (int64 dst + i) (Raw.rd32 (int64 src + i))
+        i <- i + 4L
+    while i < n do
+        Raw.wr8 (int64 dst + i) (Raw.rd8 (int64 src + i))
+        i <- i + 1L
+
+// Reopen the rooted array inside each non-collecting chunk. Do not turn
+// the source into a KPtr: the next iteration may follow a collection.
+let kCopyArrayBytes (dst: KPtr) (src: byte[]) first count =
+    if first < 0 || count < 0 || first > src.Length - count then failwith "invalid byte slice"
+    let mutable i = 0
+    while i < count do
+        let n = min 32768 (count - i)
+        Raw.copyBytesFrom src (int64 (first + i)) (int64 dst + int64 i) n
+        i <- i + n
+
+let kCopyPixels (dst: KPtr) (src: uint32[]) first count =
+    if first < 0 || count < 0 || first > src.Length - count then failwith "invalid pixel slice"
+    let mutable i = 0
+    while i < count do
+        let n = min 8192 (count - i)
+        Raw.copyPixelsFrom src (int64 (first + i) * 4L) (int64 dst + int64 i * 4L) (n * 4)
+        i <- i + n
+
+let internal kMoveBytes (dst: KPtr) (src: KPtr) (n: int64) =
     let d = int64 dst
     let s = int64 src
-    if d > s && d < s + int64 nb then
-        let mutable i = nb - 1
-        while i >= 0 do
-            Raw.wr8 (d + int64 i) (Raw.rd8 (s + int64 i))
-            i <- i - 1
-    else
-        let n8 = nb &&& ~~~7
-        let mutable i = 0
-        while i < n8 do
-            Raw.wr64 (d + int64 i) (Raw.rd64 (s + int64 i))
-            i <- i + 8
-        while i < nb do
-            Raw.wr8 (d + int64 i) (Raw.rd8 (s + int64 i))
-            i <- i + 1
-/// Zero exactly n bytes at k (8 bytes at a time, byte tail).
-let kZero (k: KPtr) (n: int<bytes>) =
-    let nb = int n
-    let n8 = nb &&& ~~~7
-    let mutable i = 0
-    while i < n8 do
-        Raw.wr64 (int64 k + int64 i) 0L
-        i <- i + 8
-    while i < nb do
-        Raw.wr8 (int64 k + int64 i) 0
-        i <- i + 1
+    if d > s && d - s < n then
+        // Copy backwards without setting DF: interrupts may arrive at any point.
+        let mutable i = n
+        while i >= 8L do
+            i <- i - 8L
+            Raw.wr64 (d + i) (Raw.rd64 (s + i))
+        while i > 0L do
+            i <- i - 1L
+            Raw.wr8 (d + i) (Raw.rd8 (s + i))
+    elif d <> s && n > 0L then kForwardBytes dst src n
+
+let internal kFillDwords (k: KPtr) (count: int64) (value: int) =
+    let mutable i = 0L
+    while i < count do
+        let chunk = min (count - i) 8192L
+        Raw.fill32 (int64 k + (i <<< 2)) value (int chunk)
+        i <- i + chunk
+
+let internal kClearBytes (k: KPtr) (n: int64) =
+    kFillDwords k (n >>> 2) 0
+    let mutable i = max 0L (n &&& ~~~3L)
+    while i < n do
+        Raw.wr8 (int64 k + i) 0
+        i <- i + 1L
+
+/// Overlap-safe, including when the distance is less than one word.
+let kCopy (dst: KPtr) (src: KPtr) (n: int<bytes>) = kMoveBytes dst src (int64 n)
+let kZero (k: KPtr) (n: int<bytes>) = kClearBytes k (int64 n)

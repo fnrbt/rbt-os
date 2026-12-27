@@ -62,10 +62,9 @@ let private ramIdx (p: KPtr) : int =
 
 let private allocRamPages (nPages: int) : KPtr =
     let sz = nPages * 4096
-    let off = nextRamOff
+    let off = Interlocked.Add(&nextRamOff, sz) - sz
     if off + sz > simRamSize then 0L
     else
-        nextRamOff <- off + sz
         Array.Clear(simRam, off, sz)
         simRamBase + int64 off
 
@@ -179,6 +178,7 @@ let nowUs () : int64 =
     if simUseVirtualClock then simVirtualUs
     else (sw.ElapsedTicks * 1_000_000L) / Stopwatch.Frequency
 
+let deadlineNever = Int64.MaxValue
 let deadlineInUs (d: int64<us>) : int64 = nowUs () + int64 d
 let deadlineInMs (d: int64<ms>) : int64 = nowUs () + int64 d * 1000L
 let deadlinePassed (dl: int64) : bool = nowUs () >= dl
@@ -221,13 +221,13 @@ let irqWaitCount (w: IrqWait) : int =
     match irqStates.TryGetValue(int w) with
     | true, s -> Volatile.Read(&s.Count)
     | false, _ -> 0
-let irqWaitFree (w: IrqWait) (_canFree: bool) : bool =
+let irqWaitFree (w: IrqWait) (canFree: bool) : bool =
     match irqStates.TryGetValue(int w) with
-    | true, s ->
+    | true, s when canFree ->
         s.Event.Dispose()
         irqStates.Remove(int w) |> ignore
         true
-    | false, _ -> false
+    | _ -> false
 
 let simRaiseIrqWait (w: IrqWait) =
     match irqStates.TryGetValue(int w) with
@@ -244,6 +244,9 @@ type SimNvmeHost(irqModeInit: int) =
     let mutable onIrqRaise : (int -> unit) = fun _ -> ()
 
     member _.IntxLevel = intxLevel
+    member _.Mode = irqMode
+    member val HoldIo = false with get, set
+    member val IntxMasked = false with get, set
     member _.RaisedVectors = raisedVectors
     member _.Logs = logs
     member _.SetIrqMode(m: int) = irqMode <- m
@@ -307,6 +310,7 @@ let regRd32 (bar: MmioBase) (off: int<regoff>) : int =
 
 let regWr32 (bar: MmioBase) (off: int<regoff>) (v: int) : unit =
     match findByBar bar with
+    | Some d when d.Host.HoldIo && int off = 0x1008 -> ()
     | Some d when not d.Disconnected ->
         let b = Array.zeroCreate<byte> 4
         writeU32 b 0 (uint32 v)
@@ -370,7 +374,8 @@ let pciEnable (bdf: Bdf) (mem: bool) (io: bool) (busMaster: bool) : unit =
     match findByBdf bdf with
     | Some d when not d.Disconnected ->
         let cmd =
-            (if mem then uint32 PciCommandMem else 0u)
+            (uint32 (pciRd16 bdf 4<regoff>) &&& uint32 PciCommandIntxDisable)
+            ||| (if mem then uint32 PciCommandMem else 0u)
             ||| (if busMaster then uint32 PciCommandBusMaster else 0u)
         d.Ctrl.ConfigWrite(0x04, 2, cmd)
         d.Ctrl.ConfigWrite(0x10, 4, uint32 d.BarPhys)
@@ -392,6 +397,39 @@ let pciIntxDisable (bdf: Bdf) : unit =
         | ValueSome cur -> d.Ctrl.ConfigWrite(0x04, 2, cur ||| uint32 PciCommandIntxDisable)
         | ValueNone -> ()
     | _ -> ()
+
+let msiProgram bdf vec (_lapic: int) =
+    match findByBdf bdf with
+    | Some d when d.Host.Mode = IrqModeMsi && not d.Disconnected ->
+        let ctl = (PciCapMsiOff + 2) * 1<regoff>
+        pciWr16 bdf ctl (pciRd16 bdf ctl ||| 1)
+        d.Host.SetOnIrqRaise (fun v -> if v = 0 then simRaiseIrqWait ((vec - 0x40) * 1<irqwait>))
+        true
+    | _ -> false
+
+let pciIntxRoute (_acpi: unit option) bdf =
+    match findByBdf bdf with
+    | Some d when d.Host.Mode = IrqModeIntx && not d.Disconnected -> bdf
+    | _ -> -1
+
+let ioapicBindIntx route w =
+    match findByBdf route with
+    | None -> false
+    | Some d ->
+        d.Host.SetOnIrqRaise (fun _ ->
+            if d.Host.IntxLevel && not d.Host.IntxMasked then
+                d.Host.IntxMasked <- true
+                simRaiseIrqWait w)
+        true
+
+let ioapicRearmIntx route w =
+    let d = findByBdf route |> Option.get
+    d.Host.IntxMasked <- d.Host.IntxLevel
+    if d.Host.IntxLevel then simRaiseIrqWait w
+
+let ioapicUnbindIntx route (_w: IrqWait) =
+    let d = findByBdf route |> Option.get
+    d.Host.SetOnIrqRaise ignore
 
 let msixOn (bdf: Bdf) : bool =
     match findByBdf bdf with
@@ -520,6 +558,7 @@ let ringTryRead (id: int) : int =
 
 type SyncOp<'a> =
     | Recv of int
+    | RingReadable of int
     | WaitIrq of IrqWait
     | Never
     | Wrap of SyncOp<int> * (int -> 'a)
@@ -541,7 +580,7 @@ let private tryPollIrq (w: IrqWait) (lastSeen: Dictionary<int, int>) =
         | false, _ -> 0
     if cur <> prev then
         lastSeen.[int w] <- cur
-        Some 0
+        Some 1
     else None
 
 let private lastIrqSeen = Dictionary<int, int>()
@@ -550,6 +589,10 @@ let rec private tryPollOp (op: SyncOp<int>) : int option =
     match op with
     | Never -> None
     | Recv rid -> tryPollRing rid
+    | RingReadable rid ->
+        let r = rings.[rid]
+        if r.Stop then raise SimStopDriver
+        lock r.Gate (fun () -> if r.Queue.Count > 0 then Some 1 else None)
     | WaitIrq w -> tryPollIrq w lastIrqSeen
     | Wrap (inner, fn) -> tryPollOp inner |> Option.map fn
     | Choose (a, b) ->
@@ -560,7 +603,7 @@ let rec private tryPollOp (op: SyncOp<int>) : int option =
 let rec private collectHandles (op: SyncOp<int>) (acc: ResizeArray<WaitHandle>) =
     match op with
     | Never -> ()
-    | Recv rid ->
+    | Recv rid | RingReadable rid ->
         match rings.TryGetValue(rid) with
         | true, r -> acc.Add(r.Wake)
         | false, _ -> ()
@@ -585,29 +628,13 @@ let syncUntil (op: SyncOp<int>) (dl: int64) : int =
             let remUs = dl - nowUs ()
             if remUs <= 0L then
                 doneWait <- true
-            elif handles.Count > 0 then
-                let waitMs = max 1 (min 20 (int ((remUs + 999L) / 1000L)))
-                WaitHandle.WaitAny(handles.ToArray(), waitMs) |> ignore
+            elif simUseVirtualClock && dl <> deadlineNever then simVirtualUs <- dl
             else
-                Thread.Sleep(1)
+                let waitMs = if dl = deadlineNever then Timeout.Infinite else int ((remUs + 999L) / 1000L)
+                WaitHandle.WaitAny(handles.ToArray(), waitMs) |> ignore
     res
 
-let sync (op: SyncOp<int>) (_timeout: int) : int =
-    let handles = ResizeArray<WaitHandle>()
-    collectHandles op handles
-    let mutable res = -1
-    let mutable doneWait = false
-    while not doneWait do
-        match tryPollOp op with
-        | Some v ->
-            res <- v
-            doneWait <- true
-        | None ->
-            if handles.Count > 0 then
-                WaitHandle.WaitAny(handles.ToArray(), 20) |> ignore
-            else
-                Thread.Sleep(1)
-    res
+let sync (op: SyncOp<int>) (_timeout: int) : int = syncUntil op deadlineNever
 
 type SimMsg =
     { PayloadPtr: KPtr
@@ -956,31 +983,61 @@ checkEq "InvalidLba read -> 0x10080" (0x10000 ||| StatusLbaOutOfRange) (submitBd
 devMsix.Ctrl.InjectFault(DmaError, IoRead)
 checkEq "DmaError read -> 0x10004" (0x10000 ||| StatusDataTransferError) (submitBdev ns1 BDEV_READ 0L 1L rdBuf 0L)
 
-// --------------------------------------------------------------------- 3. Polling mode + INTx assert/mask/clear + 4 KiB blocks
-section "Real os/nvme.fs <-> NvmeController (Polling Mode, INTx & 4 KiB Blocks)"
+// --------------------------------------------------------------------- 3. INTx assert/mask/clear + 4 KiB blocks
+section "Real os/nvme.fs <-> NvmeController (INTx & 4 KiB Blocks)"
 resetSim ()
-let optsPoll =
+let optsIntx =
     { NvmeOptions.Default with
         NamespaceCount = 1
         NamespaceSizeBytes = 1024UL * 4096UL
         BlockSize = 4096
         QueueDepth = 32 }
-let devPoll = addDevice (bdfOf 0 5 0) 0xFE010000L optsPoll false IrqModeIntx
-let memPoll = nvmeProbe 1 devPoll.Bdf ioNoDomain false false
-check "nvmeProbe succeeded (polling / 4KiB)" (dmaBufValid memPoll)
-let cPoll = dmaBufK memPoll
-checkEq "Polling mode NC_VEC = 0" 0 (ncGet cPoll NC_VEC)
+let devIntx = addDevice (bdfOf 0 5 0) 0xFE010000L optsIntx false IrqModeIntx
+let memIntx = nvmeProbe 1 devIntx.Bdf ioNoDomain false false
+check "nvmeProbe succeeded (INTx / 4KiB)" (dmaBufValid memIntx)
+let cIntx = dmaBufK memIntx
+check "INTx wait allocated" (ncGet cIntx NC_VEC <> 0)
 checkEq "4KiB NS blocks = 1024" 1024L registeredBdevs.[0].Blocks
 checkEq "4KiB NS sectorSize = 4096" 4096 registeredBdevs.[0].SectorSize
 checkEq "4KiB NS maxBlocks = 32" 32 registeredBdevs.[0].MaxBlocks
 
-nvmeStartDriver memPoll false
+nvmeStartDriver memIntx false
 let wr4k = dmaBufK (dmaPages 16<pages>)
 let rd4k = dmaBufK (dmaPages 16<pages>)
 roundTripTest "4KiB single block" registeredBdevs.[0] wr4k rd4k 10L 1 0x71uy
 roundTripTest "4KiB 16 blocks (64KiB PRP list)" registeredBdevs.[0] wr4k rd4k 100L 16 0x72uy
 checkEq "4KiB tail block write/read ok" 0 (submitBdev registeredBdevs.[0] BDEV_WRITE 1023L 1L wr4k 0L)
 checkEq "4KiB OOB rejected" BDEV_EBOUNDS (submitBdev registeredBdevs.[0] BDEV_READ 1023L 2L rd4k 0L)
+
+check "INTx rearmed for successive commands" (ncGet cIntx NC_IRQS >= 5 && not devIntx.Host.IntxLevel)
+
+section "MSI, lost IRQ deadline, stuck queue reset and unplug"
+resetSim ()
+simUseVirtualClock <- true
+let devMsi = addDevice (bdfOf 0 5 0) 0xFE010000L optsIntx false IrqModeMsi
+let memMsi = nvmeProbe 1 devMsi.Bdf ioNoDomain false true
+check "nvmeProbe succeeded (MSI)" (dmaBufValid memMsi)
+let cMsi = dmaBufK memMsi
+let nsMsi = registeredBdevs.[0]
+let bufMsi = dmaBufK (dmaPages 1<pages>)
+// Consume boot admin notifications before dropping exactly one I/O IRQ.
+syncUntil (WaitIrq (ncGet cMsi NC_WAIT * 1<irqwait>)) simVirtualUs |> ignore
+ncSet cMsi NC_IRQS 19
+let beforeLost = simVirtualUs
+let initialResets = devMsi.Ctrl.ResetCount
+nvmeStartDriver memMsi false
+checkEq "Lost MSI completes from CQ at deadline" 0 (submitBdev nsMsi BDEV_WRITE 1L 1L bufMsi 0L)
+checkEq "Lost MSI waited for actual command deadline" (int64 nvmeIoTimeoutUs) (simVirtualUs - beforeLost)
+checkEq "Lost MSI did not reset controller" initialResets devMsi.Ctrl.ResetCount
+devMsi.Host.HoldIo <- true
+checkEq "Stuck command aborted" BDEV_ETIMEDOUT (submitBdev nsMsi BDEV_READ 1L 1L bufMsi 0L)
+checkEq "Recovered completion counted" 1 (nvmeLost memMsi)
+checkEq "Stuck command reset controller once" (initialResets + 1UL) devMsi.Ctrl.ResetCount
+devMsi.Host.HoldIo <- false
+checkEq "MSI works after reset" 0 (submitBdev nsMsi BDEV_READ 1L 1L bufMsi 0L)
+devMsi.Disconnected <- true
+checkEq "Unplug fails caller" BDEV_ETIMEDOUT (submitBdev nsMsi BDEV_READ 1L 1L bufMsi 0L)
+checkEq "Retired endpoint rejects later request" BDEV_ETIMEDOUT (submitBdev nsMsi BDEV_FLUSH 0L 0L 0L 0L)
 
 // --------------------------------------------------------------------- 4. Watchdog + fault knob + Reset & Recovery (nvmeRecover)
 section "Real os/nvme.fs Reset, Recovery (CC.EN 1->0->1), Watchdog & Fault Knob"
@@ -997,16 +1054,6 @@ check "nvmeProbe succeeded (recovery)" (dmaBufValid memRec)
 let cRec = dmaBufK memRec
 let nsRec = registeredBdevs.[0]
 
-// Verify lost-interrupt watchdog (nvmeWdTick) and fault knob (nvmeIrqWake)
-let wRec = ncGet cRec NC_WAIT * 1<irqwait>
-checkEq "nvmeWdTick idle returns 0" 0 (nvmeWdTick cRec wRec)
-// Fake a visible CQE at head (flip phase bit to match NC_IOCQP)
-let cqeHead = kAdd (ncPtr cRec NC_IOCQ) ((ncGet cRec NC_IOCQH * 16) * 1<bytes>)
-kWr32 cqeHead 12<bytes> (ncGet cRec NC_IOCQP <<< 16)
-checkEq "nvmeWdTick first tick arms (0)" 0 (nvmeWdTick cRec wRec)
-checkEq "nvmeWdTick second tick without IRQ triggers reap (1)" 1 (nvmeWdTick cRec wRec)
-checkEq "NC_LOST incremented" 1 (ncGet cRec NC_LOST)
-kWr32 cqeHead 12<bytes> 0
 
 // Fault knob drops 20th IRQ wake
 ncSet cRec NC_IRQS 19
@@ -1050,10 +1097,29 @@ nvmeReapAll cRec
 checkEq "Post-reset read status" 0 (awaitBdev mPost ePost)
 check "Pre-reset 8KiB intact after nvmeRecover" (readRam recRd 8192 = prePat)
 
+// No RDY=0 acknowledgement on disconnect. Late DMA must target quarantined
+// driver pages, not the caller's now reusable grant.
+devRec.Host.HoldIo <- true
+let (mGone, eGone) = createMsg nsRec.Nsid BDEV_READ 32L 1L recRd 0L
+kWr64 (msgPayloadK mGone) (REQ_AUX * 1<bytes>) (int64 nsRec.SectorSize)
+let oldTail = ncGet cRec NC_IOSQT
+nvmeSubmit cRec mGone 0
+let oldPrp = kRd64 (ncPtr cRec NC_IOSQ) ((oldTail * 64 + 24) * 1<bytes>)
+let oldBounce = kRd32 (nvmeCidEnt cRec 0) 20<bytes> * 1<dmabuf>
+devRec.Disconnected <- true
+check "Removed controller retired" (not (nvmeRecover cRec 0))
+checkEq "Outstanding read aborted on removal" BDEV_ETIMEDOUT (awaitBdev mGone eGone)
+check "Exposed payload is retained" (dmaBufValid oldBounce && dmaBufDma oldBounce = oldPrp)
+let grantBefore = readRam recRd 512
+kZero oldPrp 512<bytes>
+check "Late write cannot touch returned grant" (readRam recRd 512 = grantBefore)
+
 // --------------------------------------------------------------------- 5. Negative probe paths
 section "Real os/nvme.fs Negative Probe Paths"
 resetSim ()
 simUseVirtualClock <- true
+let noIrq = addDevice (bdfOf 0 12 0) 0xFE080000L NvmeOptions.Default false (-1)
+check "No IRQ route fails probe before registering namespaces" (not (dmaBufValid (nvmeProbe 8 noIrq.Bdf ioNoDomain false false)) && registeredBdevs.Count = 0)
 let devGone = addDevice (bdfOf 0 7 0) 0xFE030000L NvmeOptions.Default false IrqModeIntx
 devGone.Disconnected <- true
 check "Disconnected controller probe fails" (not (dmaBufValid (nvmeProbe 3 devGone.Bdf ioNoDomain false false)))

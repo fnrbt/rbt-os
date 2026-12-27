@@ -469,7 +469,9 @@ let testScanout () =
         check "scanout fmt" (l.StartsWith(sprintf "[vfio-fakegpu] i915 scanout dma-unmap pipe=A plane=1 ggtt=0x302000 size=1024x768 stride=4096 tile=linear fmt=0x4000000 checksum=0x%08x samples=%d" (fst expected) (snd expected)))
     | None -> ()
     check "passed" h.M.Passed
-    let proof = Path.Combine("/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB", "proof.txt")
+    let proofDir = Path.Combine(Path.GetTempPath(), "rbt-fakegpu-trackB")
+    Directory.CreateDirectory(proofDir) |> ignore
+    let proof = Path.Combine(proofDir, "proof.txt")
     let h2 = Harness(fun o -> { o with Proof = Some proof })
     h2.M.Stop()
     check "fail line" (h2.Logs |> Seq.exists (fun l -> l = "[vfio-fakegpu] FAIL saw_flush=False saw_pixels=False checksum=0x00000000 samples=0"))
@@ -1137,7 +1139,8 @@ let testBlt () =
     check "no hang" (not (h.Logs |> Seq.exists (fun l -> l.Contains "engine hangs" || l.Contains "invalid instruction")))
 
 let testDumpSeed () =
-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB"
+    let dir = Path.Combine(Path.GetTempPath(), "rbt-fakegpu-trackB")
+    Directory.CreateDirectory(dir) |> ignore
     let path = Path.Combine(dir, "state_test.json")
     let h = Harness(fun o -> { o with DumpState = Some path })
     h.W32(0x45404, 0x2u)                         // driver requests PW1
@@ -1625,7 +1628,8 @@ let testLint () =
     checkEq "lint off by default" [] (lintLines d)
 
 let testFrameDump () =
-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/frames_test"
+    let dir = Path.Combine(Path.GetTempPath(), "rbt-fakegpu-trackB", "frames_test")
+    Directory.CreateDirectory(dir) |> ignore
     if Directory.Exists dir then Directory.Delete(dir, true)
     let h = Harness(fun o -> { o with FrameDumpDir = Some dir; FrameDumpMax = 2 })
     let ram = h.Dma.Map(0x40000000UL, 768 * 4096)
@@ -1732,7 +1736,8 @@ let testSinks () =
     checkEq "gmbus stop idle" 0u (hd.R32 0xC5108)
     // HDMI port: AUX on USBC3 times out
     // dump/seed carries the external sink's link state and the sink config
-    let path = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/state_ext_test.json"
+    let path = Path.Combine(Path.GetTempPath(), "rbt-fakegpu-trackB", "state_ext_test.json")
+    Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
     let ext = Harness(fun o -> { o with ExtSink = Some "dp:1920x1080" })
     let x = ext.Model.State.Ext.Value
     Aux.responseFromG ext.Model.State x [| 0x80uy; 0x01uy; 0x00uy; 0uy; 0x14uy |] |> ignore
@@ -1745,7 +1750,8 @@ let testSinks () =
     checkEq "seed ext link bw" 0x14uy seeded.Model.State.Ext.Value.Dpcd.[0x100]
     check "seed ext trained" seeded.Model.State.Ext.Value.Trained
     // HDMI 2.0 sink state survives dump -> seed (the monitor keeps it)
-    let hpath = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackG1/state_hdmi_test.json"
+    let hpath = Path.Combine(Path.GetTempPath(), "rbt-fakegpu-trackG1", "state_hdmi_test.json")
+    Directory.CreateDirectory(Path.GetDirectoryName(hpath)) |> ignore
     let hx = Harness(fun o -> { o with ExtSink = Some "hdmi:3840x2160" })
     hx.Model.State.Ext.Value.Scdc.[0x20] <- 3uy
     hx.Model.State.Ext.Value.Scdc.[0x21] <- 1uy
@@ -3112,7 +3118,8 @@ let testEventsSnapshot () =
     let evs = sink.Events |> Seq.map fst |> List.ofSeq
     check "sample ev" (List.contains "sample" evs)
     checkEq "finish last" "finish" (List.last evs)
-    let dir = "/home/dave/.cache/tmp/claude-1000/s/403727433924/scratchpad/trackB/snap_test"
+    let dir = Path.Combine(Path.GetTempPath(), "rbt-fakegpu-trackB", "snap_test")
+    Directory.CreateDirectory(dir) |> ignore
     h.M.DumpSnapshot dir
     check "snapshot json" (File.Exists(Path.Combine(dir, "snapshot.json")))
     checkEq "scanout len" (4096L * 16L) (FileInfo(Path.Combine(dir, "scanout_A1.bin")).Length)

@@ -7,7 +7,6 @@
 # live net queues and the disk PCI function on each boot (oracle or nested).
 # DISK_IOMMU=vtd|amdvi runs the nested headless pair on disjoint partitions
 # of one translated NVMe, with an Identify revoke/fault/remap before boot.
-# HV_IDLE=0 requests polling instead of the default bounded L1 idle.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -116,14 +115,6 @@ case $MANAGED_STRESS in
             exit 2
         fi ;;
     *) echo 'MANAGED_STRESS must be 0 or 1' >&2; exit 2 ;;
-esac
-idle=()
-case ${HV_IDLE:-} in
-    '') ;;
-    0|1)
-        [[ $mode == nested ]] || { echo 'HV_IDLE requires nested mode' >&2; exit 2; }
-        idle=(-fw_cfg "name=opt/fsc/hv/idle,string=$HV_IDLE") ;;
-    *) echo 'HV_IDLE must be 0 or 1' >&2; exit 2 ;;
 esac
 iommu=${DISK_IOMMU:-}
 if [[ -n $iommu ]]; then
@@ -316,7 +307,7 @@ runner=("$ROOT/tools/build/b" vm --kvm --max "${TIMEOUT:-$nested_seconds}" --tag
 command=("$qemu" -machine q35,accel=kvm -cpu host -m "$memory" -smp "${HOST_SMP:-4}" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "format=raw,file=fat:rw:$W/esp" \
-    "${disks[@]}" "${cow_drive[@]}" "${cow_flags[@]}" "${idle[@]}" \
+    "${disks[@]}" "${cow_drive[@]}" "${cow_flags[@]}" \
     -display none "${display[@]}" -net none -monitor none -no-reboot \
     -fw_cfg name=opt/fsc/hv,string=linux \
     -fw_cfg "name=opt/fsc/hv/managed,string=${MANAGERS:-2}" \
@@ -364,11 +355,7 @@ if ((${#budget[@]})); then
     if grep -aF '[HV] guest start' "$log"; then exit 1; fi
 else
     disk0=$W/disk0.img disk1=$W/disk1.img
-    if [[ ${HV_IDLE:-1} == 1 ]]; then
-        grep -aF '[HV] bounded LAPIC idle enabled' "$log"
-    elif grep -aF '[HV] bounded LAPIC idle enabled' "$log"; then
-        echo 'HV_IDLE=0 did not disable bounded idle' >&2; exit 1
-    fi
+    grep -aF '[HV] tickless LAPIC idle enabled' "$log"
     if [[ -n $iommu ]]; then
         for marker in "$label translated NVMe" 'revoked write blocked' 'remap verified' 'payload unmapped'; do
             grep -aF "[IOMMU] $marker" "$log"

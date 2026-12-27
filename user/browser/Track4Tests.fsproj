@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <DefineConstants>HOST_TEST</DefineConstants>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" Version="10.1.402" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../rbt-gpu/src/Core/Rbt.Gpu.Core.fsproj" />
+    <ProjectReference Include="../../../rbt-gpu/src/Frontends/Rbt.Gpu.Frontends.fsproj" />
+    <ProjectReference Include="../../../rbt-gpu/src/Backends/Rbt.Gpu.Backends.fsproj" />
+    <ProjectReference Include="../../../rbt-gpu/src/Gles3/Rbt.Gpu.Gles3.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../os/user_process.fs" />
+    <Compile Include="VmProbe.fs" />
+    <Compile Include="../../../browser/platform/src/RjsAbi.fs" />
+    <Compile Include="../../../browser/platform/src/RjsInstaller.fs" />
+    <Compile Include="../../../browser/platform/src/VmDocumentSession.fs" />
+    <Compile Include="WebAudio.fs" />
+    <Compile Include="BrowserVmSlots.fs" />
+    <Compile Include="HostGpuBackend.fs" />
+    <Compile Include="Track4Tests.fs" />
+  </ItemGroup>
+</Project>

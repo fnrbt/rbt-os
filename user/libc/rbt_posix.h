@@ -438,6 +438,9 @@ typedef struct rbt_posix_ctx {
     rbt_posix_cfg_t cfg;
     int             last_errno;
     bool            initialized;
+    uint32_t        io_generation;
+    uint32_t        io_waiters;
+    struct rbt_host_wait *host_wait;
 } rbt_posix_ctx_t;
 
 /* --------------------------------------------------------------------------

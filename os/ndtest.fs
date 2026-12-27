@@ -111,10 +111,19 @@ let ntOnTcpMsg (op: int) (h: int) =
         ntOoo <- int m.arg2
         ntTcpState <- (if m.status = 0L then 4 else 9)
 
+[<PerProc>]
+let mutable private ntChange = 0
+[<PerProc>]
+let mutable private ntLive = true
+
 let ntOnMsg (h: int) =
     if h > 0 then
         let op = netMsgOp h
         if op >= nmTcpConnect && op <= nmTcpClosed && op <> nmTcpSend then ntOnTcpMsg op h
+        elif op = nmWatch then
+            let m = netMsgOf h
+            ntDevices <- int m.len
+            ntChange <- ntChange + 1
         elif op >= 0 && op <= nmFeatures then
             let m = netMsgOf h
             // Probe traffic is asynchronous; its late replies must not
@@ -134,19 +143,21 @@ let ntOnMsg (h: int) =
                 ntGot.[op] <- ntGot.[op] + 1
         bufRelease h
 
-// Wait up to ms for replies (handles everything that arrives)
-let ntPump (ms: int) =
-    let r = syncUntil (netRecvEvent ntApp) (ntDeadline ms)
+// Bound each drain and keep the original operation's absolute deadline.
+let ntPump deadline =
+    let r = syncUntil (netRecvEvent ntApp) deadline
+    if r = ENDPOINT_CLOSED then ntLive <- false
     if netTake ntApp r = 1 then ntOnMsg r
-    let mutable more = 1
-    while more = 1 do
+    let mutable more = 63
+    while more > 0 do
+        more <- more - 1
         let h = netTryRecv ntApp
         if h > 0 then ntOnMsg h else more <- 0
 
 let ntRunFor (ms: int) =
     let deadline = ntDeadline ms
-    while not (deadlinePassed deadline) do
-        ntPump 5
+    while ntLive && not (deadlinePassed deadline) do
+        ntPump deadline
 
 // Post a request (op nd ip port arg).  1 = posted.
 let ntPost (op: int) (nd: int) (ip: int) (port: int) (arg: int) =
@@ -174,12 +185,12 @@ let ntCall (op: int) (nd: int) (ip: int) (port: int) (arg: int) (ms: int) =
         let deadline = ntDeadline ms
         if op = nmStats || op = nmFeatures then
             let id = ntReqId
-            while ntF.[op * 10 + 9] <> id && not (deadlinePassed deadline) do
-                ntPump 10
+            while ntF.[op * 10 + 9] <> id && ntLive && not (deadlinePassed deadline) do
+                ntPump deadline
             if ntF.[op * 10 + 9] = id then 1 else 0
         else
-            while ntGot.[op] = g && not (deadlinePassed deadline) do
-                ntPump 10
+            while ntGot.[op] = g && ntLive && not (deadlinePassed deadline) do
+                ntPump deadline
             if ntGot.[op] <> g then 1 else 0
 
 let ntField (op: int) (i: int) = ntF.[op * 10 + i]
@@ -195,8 +206,8 @@ let ntStatusUntil (nd: int) (deadline: Deadline) =
     else
         let id = ntReqId
         // A late reply to an earlier call cannot satisfy this request.
-        while ntField nmStatus 9 <> id && not (deadlinePassed deadline) do
-            ntPump 10
+        while ntField nmStatus 9 <> id && ntLive && not (deadlinePassed deadline) do
+            ntPump deadline
         if ntField nmStatus 9 = id then
             ntDevices <- ntField nmStatus 7
             1
@@ -206,24 +217,20 @@ let ntStatus (nd: int) = ntStatusUntil nd (deadlineInMs 500L<ms>)
 
 let ntLinkMbps () = ntField nmStatus 6
 
+let private ntWaitStatus deadline condition =
+    let mutable done_ = false
+    while ntLive && not done_ && not (deadlinePassed deadline) do
+        let before = ntChange
+        done_ <- ntStatusUntil ntNd deadline = 1 && condition ()
+        while ntLive && not done_ && before = ntChange && not (deadlinePassed deadline) do ntPump deadline
+    done_
+
 let ntWaitLink () =
-    // On a loaded SMP guest, the driver can report link well after boot.
-    let deadline = deadlineInMs 60000L<ms>
-    let mutable mbps = 0
-    while mbps = 0 && not (deadlinePassed deadline) do
-        if ntStatus ntNd = 1 then mbps <- ntLinkMbps ()
-        if mbps = 0 then ntRunFor 100
-    mbps
+    if ntWaitStatus (ntDeadline 60000) (fun () -> ntLinkMbps () > 0) then ntLinkMbps () else 0
 
 let ntDhcp () =
     ntTag (); putS "dhcp discover\n"
-    let mutable i = 0
-    let mutable how = 0
-    while how <> 2 && i < 150 do
-        if ntStatus ntNd = 1 then how <- ntField nmStatus 8
-        if how <> 2 then ntRunFor 100
-        i <- i + 1
-    if how = 2 then
+    if ntWaitStatus (ntDeadline 15000) (fun () -> ntField nmStatus 8 = 2) then
         ntIp <- ntField nmStatus 2
         ntGw <- ntField nmStatus 4
         ntTag (); putS "dhcp lease "
@@ -354,8 +361,8 @@ let ntTcpTest (required: bool) =
     ntSock <- -1
     ntPost nmTcpConnect 0 ntGw port 0 |> ignore
     let cdl = deadlineInMs 6000L<ms>
-    while ntTcpState = 1 && not (deadlinePassed cdl) do
-        ntPump 20
+    while ntLive && ntTcpState = 1 && not (deadlinePassed cdl) do
+        ntPump cdl
     if ntTcpState <> 2 then
         ntTag (); putS "FAIL tcp: no SYN-ACK\n"
         0
@@ -364,20 +371,25 @@ let ntTcpTest (required: bool) =
     let mutable sent = 0
     let limit = deadlineInMs 60000L<ms>
     ntDataAt <- nowUs ()
-    while (ntAcked < ntStreamLen || ntRcvd < ntBulk) && (ntTcpState = 2 || ntTcpState = 3) && not (deadlinePassed limit) do
+    while ntLive && (ntAcked < ntStreamLen || ntRcvd < ntBulk) && (ntTcpState = 2 || ntTcpState = 3) && not (deadlinePassed limit) do
+        let buffers = bufGeneration ()
         let mutable go = 1
         while go = 1 && sent < ntStreamLen && sent - ntAcked < 48 * tcMss do
             let n0 = ntStreamLen - sent
             let n = if n0 > tcMss then tcMss else n0
             if ntSendChunk sent n = 1 then sent <- sent + n else go <- 0
-        ntPump 10
+        if go = 0 then
+            let room = if netRequestRoom ntApp = 0 then netRequestWritable ntApp else BuffersChanged buffers
+            syncUntil (Choose (netReadableEvent ntApp, room)) limit |> ignore
+            if evtReady (netReadableEvent ntApp) then ntPump limit
+        else ntPump limit
         if ntTxUs = 0L<us> && ntAcked >= ntStreamLen then ntTxUs <- nowUs () - ntDataAt
         if ntRxUs = 0L<us> && ntRcvd >= ntBulk then ntRxUs <- nowUs () - ntDataAt
     // close: the stack sends our FIN once everything is acked, waits for the peer's
     ntPost nmTcpClose 0 0 0 0 |> ignore
     let edl = deadlineInMs 7000L<ms>
-    while ntTcpState <> 4 && ntTcpState <> 9 && not (deadlinePassed edl) do
-        ntPump 20
+    while ntLive && ntTcpState <> 4 && ntTcpState <> 9 && not (deadlinePassed edl) do
+        ntPump edl
     let us = int (nowUs () - t0)
     ntTag (); putS "tcp bulk sent="
     let data = ntAcked - 16
@@ -534,10 +546,7 @@ let private ntRecovery rounds =
         if ok then
             ntTag (); putS "recovery ready "; putd round; nl ()
             let deadline = deadlineInMs 10000L<ms>
-            let mutable down = false
-            while not down && not (deadlinePassed deadline) do
-                ntRunFor 20
-                down <- ntStatus ntNd = 1 && ntLinkMbps () = 0
+            let down = ntWaitStatus deadline (fun () -> ntLinkMbps () = 0)
             ok <- down && ntRouteMatches ntNd ntIp false
         if ok then
             ntTag (); putS "recovery offline "; putd round; nl ()
@@ -618,11 +627,7 @@ let ntTestNic () =
 
 // A VMM's vmnet link: the stack configures it statically; report the address
 let ntVmLink () =
-    let mutable i = 0
-    while ntField nmStatus 8 = 0 && i < 20 do
-        ntRunFor 50
-        ntStatus ntNd |> ignore
-        i <- i + 1
+    ntWaitStatus (ntDeadline 1000) (fun () -> ntField nmStatus 8 <> 0) |> ignore
     ntTag ()
     putS "vm link: static "
     netPutIp (ntField nmStatus 2)
@@ -712,17 +717,14 @@ let ntRouteCheck () =
 // Devices register asynchronously: wait until at least one has, and no new
 // one arrived for a second (at most 10 s).
 let ntAwaitDevices () =
-    let mutable quiet = 0
-    let mutable waited = 0
-    let mutable last = 0
-    while waited < 100 && (ntDevices = 0 || quiet < 10) do
-        ntRunFor 100
-        ntStatus 0 |> ignore
-        if ntDevices <> last then
-            last <- ntDevices
-            quiet <- 0
-        else quiet <- quiet + 1
-        waited <- waited + 1
+    let limit = ntDeadline 10000
+    let mutable quiet = limit
+    if ntPost nmWatch 0 0 0 0 = 1 then
+        while ntLive && not (deadlinePassed quiet) do
+            let previous = ntDevices
+            ntPump quiet
+            if ntDevices <> previous then
+                quiet <- if ntDevices = 0 then limit else deadlineEarliest limit (ntDeadline 1000)
     ntDevices
 
 // ---------------------------------------------------------------- unregister
@@ -735,14 +737,14 @@ let ntAwaitDevices () =
 let ntDumDrain (tx: int) (ms: int) =
     let deadline = ntDeadline ms
     while not (deadlinePassed deadline) do
-        let t = syncUntil (Recv tx) (deadlineInMs 50L<ms>)
+        let t = syncUntil (Recv tx) deadline
         if t > 0 && bufTake t = 1 then bufRelease t
 
 let ntDumWait (ring: int) =
     let deadline = deadlineInMs 60000L<ms>
     let mutable token = 0
     while token = 0 && not (deadlinePassed deadline) do
-        let r = syncUntil (Recv ring) (deadlineInMs 1000L<ms>)
+        let r = syncUntil (Recv ring) deadline
         if r > 0 then token <- r
     token
 
@@ -775,54 +777,57 @@ let ntDummyDrv port (rep: int) (goRing: int) =
 
 let ntDummyEntry (port, rep, goRing) = ntDummyDrv port rep goRing
 
-// Find a live vmnet slot: with address ip, or (ip = 0) a new one at
-// nd >= ntVmFrom (an existing vmnet link, e.g. a VM's, is not ours).  -1 = none
-[<PerProc>]
-let mutable ntVmFrom = 0
-let ntFindVm (ip: int) =
-    let mutable r = -1
-    let mutable nd = 0
-    while nd < ntDevices do
-        if ntStatus nd = 1 && ntField nmStatus 8 > 0 && ntField nmStatus 5 = ndKindVmNet then
-            if (ip = 0 && nd >= ntVmFrom) || (ip <> 0 && ntField nmStatus 2 = ip) then r <- nd
-        nd <- nd + 1
-    r
-
-let ntWaitVm (ip: int) (ms: int) =
-    let mutable r = -1
-    let mutable w = 0
-    while r < 0 && w < ms / 100 do
-        ntRunFor 100
-        ntStatus 0 |> ignore
-        r <- ntFindVm ip
-        w <- w + 1
-    r
+// Exercise the same opt-in stream as the desktop. Wait on a notification,
+// not a timer-driven status query. The driver gates each transition on the
+// observer so detach and reattach cannot legitimately be coalesced.
+let private ntWatchSlot nd count removed ms =
+    let deadline = ntDeadline ms
+    let mutable observed = false
+    let mutable live = true
+    while live && not observed && not (deadlinePassed deadline) do
+        let h = syncUntil (netRecvEvent ntApp) deadline
+        if h < 0 then live <- false
+        elif netTake ntApp h = 1 then
+            let m = netMsgOf h
+            if int m.op = nmWatch && int m.nd = nd && int m.len = count then
+                observed <-
+                    if removed then m.status < 0L
+                    elif nd = 0 then true // initial inventory, before the dummy exists
+                    else m.status = 1L && m.ip <> 0L && int m.arg2 = ndKindVmNet && m.arg3 = 10000L
+            ntOnMsg h
+    observed
 
 let ntUnregTest port =
     let before = ntDevices
-    ntVmFrom <- before
+    let subscribed = ntPost nmWatch 0 0 0 0 = 1 && ntWatchSlot 0 before false 5000
     let rep = ringCreate 16
     let goRing = ringCreate 16
     let p = spawnWithEndpointWiring "nd-dummy" 0 (heapSize 1048576L<bytes>) 0L<bytes> (fun child ->
         let moved = ndMovePort port child false
         if ndPortValid moved then Some (moved, rep, goRing) else None) ntDummyEntry
     if int64 p = 0L then kernelPanic "nd dummy port wiring"
-    let nd1 = ntWaitVm 0 30000
+    let nd1 =
+        if subscribed && ntWatchSlot before (before + 1) false 30000 &&
+           ntStatus before = 1 && ntField nmStatus 5 = ndKindVmNet && ntField nmStatus 8 > 0 then before
+        else -1
     let ip1 = if nd1 >= 0 then ntField nmStatus 2 else 0
     let ack =
         if nd1 < 0 then 0
         else
             ringTryWriteWake goRing 1 |> ignore
             ntDumWait rep >>> 8
-    // After the ACK the slot must be gone. Wait for one reply rather than
-    // starting a new request every time the stack is slow to answer.
+    // Also check the one-shot status contract independently after removal.
     let gone =
-        if ack = 1 && ntStatusUntil nd1 (deadlineInMs 30000L<ms>) = 1 && ntField nmStatus 8 < 0 then 1
+        if ack = 1 && ntWatchSlot nd1 (before + 1) true 30000 &&
+           ntStatusUntil nd1 (deadlineInMs 30000L<ms>) = 1 && ntField nmStatus 8 < 0 then 1
         else 0
     let nd2 =
         if gone = 1 && ip1 <> 0 then
             ringTryWriteWake goRing 1 |> ignore
-            if ntDumWait rep = 3 then ntWaitVm ip1 5000 else -1
+            if ntDumWait rep = 3 && ntWatchSlot nd1 (before + 1) false 5000 &&
+               ntStatus nd1 = 1 && ntField nmStatus 5 = ndKindVmNet &&
+               ntField nmStatus 8 > 0 && ntField nmStatus 2 = ip1 then nd1
+            else -1
         else -1
     ntStatus 0 |> ignore
     putS "[ND] unregister test nd="
@@ -889,11 +894,8 @@ let private ntCapUnowned (h, dest, result) =
     ringTryWriteWake result (if read = 0 && meta = 0 && taken = 0 && denied = 7 then privateBuf else 0) |> ignore
     // Intentionally leave privateBuf and any incoming grants to process reap.
 
-let private ntWaitRetirement serial =
-    let deadline = ntDeadline 1000
-    while procSerialAlive serial = 1 && not (deadlinePassed deadline) do yield_ ()
-    procReapDead ()
-    procSerialAlive serial = 0
+let private ntWaitRetirement pid serial =
+    waitRetired (procIdentityOf pid serial) (ntDeadline 1000)
 
 let private ntCapabilityTest () =
     let result = ringCreate 8
@@ -918,13 +920,13 @@ let private ntCapabilityTest () =
     let drained = ringTryRead inbox = 1 && ringTryRead inbox = 2 && ringTryRead inbox = 3
     let privateBuf = syncUntil (Recv result) (ntDeadline 1000)
     let isolated =
-        ntWaitRetirement gone && privateBuf > 0 && bufValid privateBuf = 0 && bufValid pending = 0 &&
+        ntWaitRetirement unowned gone && privateBuf > 0 && bufValid privateBuf = 0 && bufValid pending = 0 &&
         bufShareTo h gone = 0 && bufRefs h = 2 && bufRd64 h 0 = 4242 && bufMetaGet h 0 = 77
     // The legitimate grant must still be consumable after the rejected calls
     // and after the other proc has retired.
     ringTryWriteWake inbox h |> ignore
     let peerOK = syncUntil (Recv result) (ntDeadline 1000) = 1
-    let finished = ntWaitRetirement dest
+    let finished = ntWaitRetirement peer dest
     let refsOK = bufRefs h = 1
     bufRelease h
     if finished then ringFree inbox
@@ -988,10 +990,8 @@ let ndTestProc (app, dummy, restart) =
     if not (ntCheckPort app) then putS "[ND] FAIL: foreign network endpoint\n"
     elif netOpen app = 0 then putS "[ND] FAIL: stack session\n"
     else
-        let mutable w = 0
-        while ntGot.[nmOpen] = 0 && w < 200 do
-            ntPump 10
-            w <- w + 1
+        let openDeadline = ntDeadline 2000
+        while ntLive && ntGot.[nmOpen] = 0 && not (deadlinePassed openDeadline) do ntPump openDeadline
         if ntGot.[nmOpen] = 0 then putS "[ND] FAIL: stack session\n"
         else
             putS "[ND] foreign network endpoint denied\n"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot the fsc OS kernel via UEFI on QEMU with virtio-gpu-gl + virgl.
+# Boot the rbt-os kernel via UEFI on QEMU with virtio-gpu-gl + virgl.
 # Requires libvirglrenderer and a GL-capable display backend.
 # We use egl-headless so the kernel still talks on the serial console while
 # the host has a real GL context for VIRGL commands.
@@ -23,7 +23,7 @@ for img in "$DISK" "$SCSI_DISK" "$USB_DISK"; do
     fi
 done
 
-echo "Booting fsc OS with virgl (egl-headless, serial mon:stdio)..."
+echo "Booting rbt-os with virgl (egl-headless, serial mon:stdio)..."
 echo "Press Ctrl-A X to exit QEMU"
 echo "---"
 

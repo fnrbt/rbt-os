@@ -110,14 +110,14 @@ let private lockCell (cell: WaitCell) : unit =
 #if HOST_TEST
     System.Threading.Monitor.Enter cell.LockObj
 #else
-    if not (kIsNull cell.LockPage) then spinLockK cell.LockPage
+    spinLockK cell.LockPage
 #endif
 
 let private unlockCell (cell: WaitCell) : unit =
 #if HOST_TEST
     System.Threading.Monitor.Exit cell.LockObj
 #else
-    if not (kIsNull cell.LockPage) then spinUnlockK cell.LockPage
+    spinUnlockK cell.LockPage
 #endif
 
 let createWaitCell () : WaitCell =
@@ -131,7 +131,8 @@ let createWaitCell () : WaitCell =
       WakeHook = fun _ -> () }
 #else
     let lp = pageAllocK ()
-    if not (kIsNull lp) then kZero lp pageBytes
+    if kIsNull lp then failwith "channel: no wait-cell lock"
+    kZero lp pageBytes
     { Armed = false
       Signaled = false
       WaiterPid = 0
@@ -144,7 +145,7 @@ let freeWaitCell (cell: WaitCell) : unit =
 #if HOST_TEST
     ()
 #else
-    if not (kIsNull cell.LockPage) then pageFreeK cell.LockPage
+    pageFreeK cell.LockPage
 #endif
 
 /// Arm a waiter on the cell.
@@ -191,6 +192,9 @@ let waitCellSignal (cell: WaitCell) : bool =
         cell.Armed <- false
         cell.WaiterPid <- 0
         cell.WakeCount <- cell.WakeCount + 1L
+#if HOST_TEST
+    System.Threading.Monitor.PulseAll cell.LockObj
+#endif
     unlockCell cell
     if shouldWake && pid > 0 then
 #if HOST_TEST
@@ -227,6 +231,35 @@ let signalTryWait (s: Signal) : bool = waitCellConsume s
 let signalArm (s: Signal) (waiterPid: int) : bool = waitCellArm s waiterPid
 let signalDisarm (s: Signal) : unit = waitCellDisarm s
 let signalPeek (s: Signal) : bool = waitCellPeek s
+
+// A signal is sticky until consumed, including between a failed transfer
+// and registration. One reader and one writer own distinct cells per end.
+#if HOST_TEST
+let private channelDeadline (us: int) =
+    if us < 0 then System.Int64.MaxValue
+    else System.Environment.TickCount64 + (int64 us + 999L) / 1000L
+
+let private awaitSignal (cell: WaitCell) (deadline: int64) =
+    lockCell cell
+    try
+        let mutable waiting = true
+        while waiting && not cell.Signaled do
+            let remaining = deadline - System.Environment.TickCount64
+            waiting <- remaining > 0L && System.Threading.Monitor.Wait(cell.LockObj, int (min 2147483647L remaining))
+        let ready = cell.Signaled
+        cell.Signaled <- false
+        ready
+    finally
+        unlockCell cell
+#else
+let private channelDeadline (us: int) =
+    if us < 0 then deadlineNever else deadlineInUs (int64 us * 1L<us>)
+
+let private awaitSignal (cell: WaitCell) deadline =
+    if waitCellArm cell (getMyPid ()) then
+        Proc.waitUntil (fun () -> waitCellPeek cell) deadline |> ignore
+    waitCellConsume cell
+#endif
 
 // ============================================================================
 // 2. Power-of-two ByteRing (streaming bytes + lock safety)
@@ -641,6 +674,8 @@ let closeEnd (ch: ChanEnd) : unit =
             releaseSidecarCap cap
             i <- i + 1
         ch.ReadyFrames.Clear()
+        waitCellSignal (myRxSig ch) |> ignore
+        waitCellSignal (mySpaceSig ch) |> ignore
         waitCellSignal (peerRxSig ch) |> ignore
         waitCellSignal (peerSpaceSig ch) |> ignore
         if ch.Core.ClosedA && ch.Core.ClosedB then
@@ -710,7 +745,7 @@ let sendFramedWithCap (ch: ChanEnd) (tag: uint32) (payload: byte[]) (cap: Sideca
                 if isLast then flags <- flags ||| FlagLast else flags <- flags ||| FlagMore
                 if first && hasCap then flags <- flags ||| FlagHasCap
                 let mutable pushed = false
-                let mutable spins = 0
+                let deadline = channelDeadline 30000000
                 while not pushed && err = "" do
                     if ch.Closed || isPeerClosed ch then
                         err <- "channel closed"
@@ -719,16 +754,8 @@ let sendFramedWithCap (ch: ChanEnd) (tag: uint32) (payload: byte[]) (cap: Sideca
                         | Error e -> err <- e
                         | Ok true -> pushed <- true
                         | Ok false ->
-                            spins <- spins + 1
-                            if spins > 200000 then
+                            if not (awaitSignal (mySpaceSig ch) deadline) then
                                 err <- "channel send backpressure timeout"
-                            else
-                                waitCellConsume (mySpaceSig ch) |> ignore
-#if !HOST_TEST
-                                yieldProc ()
-#else
-                                System.Threading.Thread.Yield () |> ignore
-#endif
                 if err = "" then
                     off <- off + chunkLen
                     first <- false
@@ -842,7 +869,7 @@ let tryRecvFramedWithCap (ch: ChanEnd) : Result<(uint32 * byte[] * SidecarCap) o
                 let item = ch.ReadyFrames.[0]
                 ch.ReadyFrames.RemoveAt 0
                 Ok (Some item)
-            elif isPeerClosed ch && ringUsed (rxRing ch) = 0 then
+            elif ch.Closed || (isPeerClosed ch && ringUsed (rxRing ch) = 0) then
                 Error "channel closed"
             else
                 Ok None
@@ -869,9 +896,8 @@ let tryPeekFramedLen (ch: ChanEnd) : Result<(uint32 * int) option, string> =
                 Ok (Some (tag, data.Length))
             else Ok None
 
-let recvFramedWithCap (ch: ChanEnd) (maxSpins: int) : Result<(uint32 * byte[] * SidecarCap) option, string> =
-    let limit = if maxSpins <= 0 then 200000 else maxSpins
-    let mutable spins = 0
+let recvFramedWithCap (ch: ChanEnd) (timeoutUs: int) : Result<(uint32 * byte[] * SidecarCap) option, string> =
+    let deadline = channelDeadline (if timeoutUs = 0 then 200000 else timeoutUs)
     let mutable result : Result<(uint32 * byte[] * SidecarCap) option, string> = Ok None
     let mutable doneLoop = false
     while not doneLoop do
@@ -883,16 +909,7 @@ let recvFramedWithCap (ch: ChanEnd) (maxSpins: int) : Result<(uint32 * byte[] * 
             result <- Ok (Some item)
             doneLoop <- true
         | Ok None ->
-            spins <- spins + 1
-            if spins >= limit then
-                doneLoop <- true
-            else
-                waitCellConsume (myRxSig ch) |> ignore
-#if !HOST_TEST
-                yieldProc ()
-#else
-                System.Threading.Thread.Yield () |> ignore
-#endif
+            doneLoop <- not (awaitSignal (myRxSig ch) deadline)
     result
 
 let poll (ch: ChanEnd) : int =
@@ -917,13 +934,10 @@ type private HandleEntry = {
 }
 
 let private handleTable = ResizeArray<HandleEntry>()
-let mutable private nextHandleId = 1L
 
 let registerHandle (ownerId: int64) (ch: ChanEnd) : int64 =
-    let h = nextHandleId
-    nextHandleId <- nextHandleId + 1L
     handleTable.Add { End = Some ch; OwnerId = ownerId }
-    h
+    int64 handleTable.Count
 
 let private findEntry (handle: int64) : HandleEntry option =
     let idx = int (handle - 1L)
@@ -966,7 +980,7 @@ let capRpcTransport (ch: ChanEnd) : CapRpc.ChanTransport =
           | Ok _ -> true
           | Error _ -> false
       RecvFrame = fun () ->
-          match recvFramedWithCap ch 200000 with
+          match recvFramedWithCap ch (-1) with
           | Ok (Some (tag, payload, cap)) ->
               lastCap <- cap
               Some (int tag, payload)

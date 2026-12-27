@@ -63,11 +63,12 @@ let private format2 (n: int) =
     let v = if n < 0 then 0 elif n > 99 then 99 else n
     string (char (48 + v / 10)) + string (char (48 + v % 10))
 
-let private clockStr (offsetMs: int64) =
+let private clockMinute (offsetMs: int64) =
     let ms = offsetMs + int64 (nowMs ())
-    let sec = if ms < 0L then 0L else ms / 1000L
-    let sod = int (sec % 86400L)
-    format2 (sod / 3600) + ":" + format2 ((sod % 3600) / 60)
+    let minute = max 0L ms / 60000L
+    let next = (minute + 1L) * 60000L - ms
+    let text = format2 (int ((minute / 60L) % 24L)) + ":" + format2 (int (minute % 60L))
+    struct (text, deadlineInMs (next * 1L<ms>))
 
 let private loadFonts (fontPack: FrozenBuf) : (Text.FontData list * Text.FontData list) =
     let fallback () =
@@ -347,36 +348,31 @@ let private serveChild (c: ChildState) (scratch: KPtr) (length: int) : bool =
                 endpointTrySendTo (gpuServerResp port) sender (rc + 2) |> ignore
                 dirty
 
-let private blitChild (target: KPtr) (targetLen: int) (c: ChildState) =
+let private blitChild (target: int) (targetLen: int) (c: ChildState) =
     if c.Buf <> 0 && c.Stride > 0 then
         let copyH = min appH c.H
         let copyW = min appW c.W
-        let dstBase = kAdd target ((statusH * winW * 4) * 1<bytes>)
         for row = 0 to copyH - 1 do
-            let dstOff = row * winW * 4
+            let dstOff = (statusH + row) * winW * 4
             if dstOff + copyW * 4 <= targetLen then
                 let srcOff = row * c.Stride
                 let mutable col = 0
                 while col < copyW do
-                    let spanBytes = bufSpan c.Buf (srcOff + col * 4)
+                    let spanBytes = min (bufSpan c.Buf (srcOff + col * 4)) (bufSpan target (dstOff + col * 4))
                     let n = min (copyW - col) (spanBytes / 4)
                     if n <= 0 then col <- copyW
                     else
                         let src = bufAtPtr c.Buf (srcOff + col * 4) (n * 4)
-                        let dst = kAdd dstBase ((dstOff + col * 4) * 1<bytes>)
+                        let dst = bufAtPtr target (dstOff + col * 4) (n * 4)
                         kCopy dst src (n * 4<bytes>)
                         col <- col + n
 
 let private presentPhone (surface: RawSurface.Client) (chromeFb: Framebuffer) (childOpt: ChildState option) =
     RawSurface.presentWith surface (fun handle length ->
-        let dst = bufAddrPtr handle
-        if kIsNull dst then false
+        if not (RawSurface.copyPixels handle chromeFb.Px (length / 4)) then false
         else
-            let pxCount = min (length / 4) chromeFb.Px.Length
-            for i = 0 to pxCount - 1 do
-                kWr32 dst (i * 4<bytes>) (int chromeFb.Px.[i])
             match childOpt with
-            | Some c when c.Buf <> 0 -> blitChild dst length c
+            | Some c when c.Buf <> 0 -> blitChild handle length c
             | _ -> ()
             true)
 
@@ -415,7 +411,9 @@ let private run (outerPort, env: Env) =
         let mutable hoverSlot = -1
         let mutable lastPy = 0
         let mutable lastPx = 0
-        let mutable lastClock = clockStr env.ClockOffsetMs
+        let struct (initialClock, firstTick) = clockMinute env.ClockOffsetMs
+        let mutable lastClock = initialClock
+        let mutable tick = firstTick
         let mutable chromeFb = renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
         let mutable dirty = true
         let mutable running = true
@@ -423,8 +421,21 @@ let private run (outerPort, env: Env) =
         presentPhone surface chromeFb None |> ignore
         dirty <- false
 
+        let mutable childMask = 0
+        let mutable childReady = Never
         while running do
-            // Poll incoming IPC from any launched child app (drain up to 8 per frame)
+            // Keep records on each endpoint until serveChild can decode them.
+            let mutable mask = 0
+            for i = 0 to slotCount - 1 do
+                let c = children.[i]
+                if not c.Retired && int64 (gpuServerReq c.Port) <> 0L then mask <- mask ||| (1 <<< i)
+            if mask <> childMask then
+                childMask <- mask
+                childReady <- Never
+                for i = 0 to slotCount - 1 do
+                    if mask &&& (1 <<< i) <> 0 then
+                        childReady <- Choose(childReady, EndpointReadable (gpuServerReq children.[i].Port))
+            syncUntil (Choose(RawSurface.inputReady surface, childReady)) tick |> ignore
             for i = 0 to slotCount - 1 do
                 let c = children.[i]
                 if not c.Retired && int64 (gpuServerReq c.Port) <> 0L then
@@ -436,8 +447,7 @@ let private run (outerPort, env: Env) =
                             if serveChild c scratch req && i = activeSlot then dirty <- true
                             more <- more - 1
 
-            // Poll outer input from Desktop Home
-            let input = RawSurface.poll surface
+            let input = RawSurface.tryPoll surface
             let scalar = input.Scalar
             if scalar < 0 || scalar = 0x06000000 then
                 running <- false
@@ -533,9 +543,10 @@ let private run (outerPort, env: Env) =
                         e.Tsc <- int64 (cycles ())
                         e.Pad <- 0)
 
-            let nowClock = clockStr env.ClockOffsetMs
-            if nowClock <> lastClock then
+            if deadlinePassed tick then
+                let struct (nowClock, nextTick) = clockMinute env.ClockOffsetMs
                 lastClock <- nowClock
+                tick <- nextTick
                 chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
                 dirty <- true
 
@@ -543,8 +554,6 @@ let private run (outerPort, env: Env) =
                 let childOpt = if activeSlot >= 0 then Some children.[activeSlot] else None
                 presentPhone surface chromeFb childOpt |> ignore
                 dirty <- false
-            else
-                syncUntil Never (deadlineInMs 16L<ms>) |> ignore
 
         for c in children do
             if c.Buf <> 0 then bufRelease c.Buf

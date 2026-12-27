@@ -17,9 +17,9 @@ module I2cHid
 // SET_REPORT(feature Input Mode = 3: PTP), then input reports on interrupt.
 //
 // Interrupt: level / active low (from _CRS) on the IOAPIC. The ISR masks the
-// redirection entry, sets a flag and EOIs; the driver process drains input
-// reports until the device returns an empty one (line deasserted), then
-// unmasks. Reports become input events (input.fs inputPost, evdev-style
+// redirection entry, sets a flag and EOIs; the driver process services
+// the device in bounded slices and rearms the line (touchpad.fs).
+// Reports become input events (input.fs inputPost, evdev-style
 // multitouch protocol B like Linux hid-multitouch: contact id -> MT slot,
 // MT_TRACKING_ID -1 on lift, MT_TOOL_TYPE palm for confidence 0, BTN,
 // MSC_TIMESTAMP, SYN); a monitor proc subscribed to them logs [INPUT] lines.
@@ -65,7 +65,9 @@ type TouchpadDevice =
       mutable AwaitIrq: Event
       mutable RouteReg: int<regoff>
       mutable Route: int
-      mutable IrqCount: int }
+      mutable IrqCount: int
+      mutable InputErrors: int
+      mutable BurstLimits: int }
 
 // I2cSerialBus (large item 0x0E -> 0x8E, serial bus type 1)
 let tpdParseI2c (s: TouchpadDiscovery) (r: KPtr) =
@@ -690,28 +692,35 @@ let private tpdRouteGsi (d: TouchpadDevice) (gsi: int) (level: int) (low: int) =
     if low = 1 then putS " active-low" else putS " active-high"
     if d.Config.IrqKind = 2 && agOn = 1 then putS " (AMD GPIO controller, touchpad on its pin)"
     if d.Config.IrqKind = 2 && agOn = 0 then putS " (PCH GPIO controller, touchpad on its pad)"
-    if d.Irq <> 0<irqwait> then putS " routed\n" else putS " NOT routed (polling)\n"
+    if d.Irq <> 0<irqwait> then putS " routed\n" else putS " NOT routed\n"
 
 let tpdIrqSetup (d: TouchpadDevice) =
     if d.Config.IrqKind = 1 then tpdRouteGsi d d.Config.Gsi d.Config.IrqLevel d.Config.IrqLow
     if d.Config.IrqKind = 2 then
         if agSetup d.Config.GpioPin d.Config.IrqLevel d.Config.IrqLow = 1 then tpdRouteGsi d agGsi agLevel agLow
         elif gpioSetup d.Config.GpioPin d.Config.IrqLevel d.Config.IrqLow = 1 then tpdRouteGsi d gpioGsi gpioIrqLevel gpioIrqLow
-        else putS "[TPD] irq: GpioInt pin unusable, polling\n"
+        else putS "[TPD] irq: GpioInt pin unusable\n"
 
-// After the device was drained: GPIO mode acks the pad (level: re-latches if
-// the device still asserts), then the IOAPIC entry is unmasked.
+let tpdClose (d: TouchpadDevice) =
+    if d.Irq <> 0<irqwait> then
+        ioapicWriteReg d.RouteReg 0x10000
+        if d.Config.IrqKind = 2 then
+            if agOn = 1 then agMaskPin () else gpioMaskPad ()
+        tpdActiveReg <- 0<regoff>
+        irqWaitFree d.Irq true |> ignore
+    i2cClose d.Controller
+
+// Clear the GPIO latch and unmask. Levels re-latch if still asserted;
+// edge sources must be armed before draining the last report.
 let tpdIrqDone (d: TouchpadDevice) =
-    if d.Config.IrqKind = 2 then
+    if d.Irq <> 0<irqwait> && d.Config.IrqKind = 2 then
         if agOn = 1 then agAck () else gpioAck ()
         gpEvents <- gpEvents + 1
     tpdUnmask d
 
-// Wait for a routed IRQ, or poll at the same cadence when no route is available.
 let tpdWaitUntil (d: TouchpadDevice) deadline =
     let r = syncUntil d.AwaitIrq deadline
-    if d.Irq = 0<irqwait> then 1
-    elif r = NOT_READY then 0
+    if r = NOT_READY then 0
     else
         d.IrqCount <- d.IrqCount + 1
         1
@@ -792,10 +801,10 @@ let tpdTouchReport (s: HidState) (rep: KPtr) =
             s.Expected <- 0
             s.Frames <- s.Frames + 1
 
-// read one input report; 0 = empty (device idle), 1 = got one, -1 = I2C error
-let tpdReadInput (s: HidState) =
+// 0 = idle, 1 = touch report (possibly one part of a hybrid frame),
+// 2 = other or malformed report, -1 = transport error.
+let private tpdConsumeInput (s: HidState) r =
     let ctl = s.Device.Controller
-    let r = i2cXfer ctl s.Device.Config.Address 0<bytes> s.InputLength
     if r <> 0 then
         s.Expected <- 0
         padDiscontinuity s.Gesture
@@ -807,24 +816,21 @@ let tpdReadInput (s: HidState) =
             0
         elif len < 3 || len > int s.InputLength then
             tpdDiscardScan s
-            1
+            2
         else
             let id = kRd8 ctl.ReadBuffer 2<bytes>
-            if id <> s.TouchId then s.BadReports <- s.BadReports + 1
-            elif len < 3 + (s.InputBits.[id] + 7) / 8 then tpdDiscardScan s
-            else tpdTouchReport s (kAdd ctl.ReadBuffer 3<bytes>)
-            1
+            if id <> s.TouchId then
+                s.BadReports <- s.BadReports + 1
+                2
+            elif len < 3 + (s.InputBits.[id] + 7) / 8 then
+                tpdDiscardScan s
+                2
+            else
+                tpdTouchReport s (kAdd ctl.ReadBuffer 3<bytes>)
+                1
 
-let tpdDrain (s: HidState) =
-    let before = s.Frames
-    let mutable more = 1
-    let mutable g = 0
-    while more = 1 && g < 64 do
-        inputBackoff s.Outputs
-        more <- tpdReadInput s
-        g <- g + 1
-    tpdIrqDone s.Device
-    s.Frames <> before
+let tpdReadInput (s: HidState) =
+    tpdConsumeInput s (i2cReadInput s.Device.Controller s.Device.Config.Address s.InputLength)
 
 // --- bring-up -----------------------------------------------------------------
 let private tpdAxisRes (s: HidState) logical physical =
@@ -884,10 +890,11 @@ let tpdHidReport (s: HidState) =
 let tpdResetHandshake (s: HidState) =
     let _ = hidSetPower s 1
     spinUs 1000L<us>
-    let r = hidReset s
+    // An edge signalling RESET completion can arrive during the write.
     tpdUnmask s.Device
+    let r = hidReset s
     let w = tpdWaitIrq s.Device 1000L<ms>
-    let e = tpdReadInput s
+    let e = tpdConsumeInput s (i2cXfer s.Device.Controller s.Device.Config.Address 0<bytes> s.InputLength)
     tpdIrqDone s.Device
     putS "[TPD] reset: cmd="
     putd r
@@ -896,6 +903,7 @@ let tpdResetHandshake (s: HidState) =
     putS " sentinel="
     if e = 0 then putS "ok" else putS "MISSING"
     nl ()
+    w <> 0
 
 let tpdLoadRdesc (s: HidState) =
     let ctl = s.Device.Controller
@@ -920,16 +928,27 @@ let tpdSetPtpMode (s: HidState) =
 
 let tpdInit () =
     let config = tpdDiscover ()
-    // An AMDI0010 controller named by the resource source, else PCI LPSS.
-    let ctl =
-        match amdI2cStart config.ControllerSourceEnd with
-        | Some c -> Some c
-        | None -> lpssI2cStart config.ControllerDevfn
-    match ctl with
-    | Some c ->
-        Some { Controller = c; Config = config; Irq = 0<irqwait>; AwaitIrq = Never
-               RouteReg = 0<regoff>; Route = 0; IrqCount = 0 }
-    | None -> None
+    if config.IrqKind = 0 || (config.IrqKind = 1 && not (gpioRoutable config.Gsi)) then
+        putS "[TPD] No usable interrupt resource; touchpad disabled\n"
+        None
+    else
+        // An AMDI0010 controller named by the resource source, else PCI LPSS.
+        let ctl =
+            match amdI2cStart config.ControllerSourceEnd with
+            | Some c -> Some c
+            | None -> lpssI2cStart config.ControllerDevfn
+        match ctl with
+        | Some c ->
+            let d = { Controller = c; Config = config; Irq = 0<irqwait>; AwaitIrq = Never
+                      RouteReg = 0<regoff>; Route = 0; IrqCount = 0
+                      InputErrors = 0; BurstLimits = 0 }
+            tpdIrqSetup d
+            if d.Irq <> 0<irqwait> then Some d
+            else
+                putS "[TPD] No IRQ route; touchpad disabled\n"
+                tpdClose d
+                None
+        | None -> None
 
 let tpdInitHid (d: TouchpadDevice) outputs =
     let s = hidState d outputs
@@ -938,10 +957,11 @@ let tpdInitHid (d: TouchpadDevice) outputs =
         None
     else
         tpdHidReport s
-        tpdIrqSetup d
-        tpdResetHandshake s
-        if not (tpdLoadRdesc s) || s.TouchId < 0 || s.Fingers < 1 || s.Fingers > maxFingers ||
-           s.MaxX <= 0 || s.MaxY <= 0 then
+        if not (tpdResetHandshake s) then
+            putS "[TPD] No RESET completion IRQ; touchpad disabled\n"
+            None
+        elif not (tpdLoadRdesc s) || s.TouchId < 0 || s.Fingers < 1 || s.Fingers > maxFingers ||
+             s.MaxX <= 0 || s.MaxY <= 0 then
             putS "[TPD] report descriptor read failed\n"
             None
         else
@@ -954,6 +974,11 @@ let tpdInitHid (d: TouchpadDevice) outputs =
             nl ()
             tpdSetPtpMode s
             Some s
+
+let tpdInputStats (d: TouchpadDevice) =
+    putS " input-errors="; putd d.InputErrors
+    putS " burst-limits="; putd d.BurstLimits
+    nl ()
 
 let tpdStatus (s: HidState) =
     putS "[TPD] status: frames="
@@ -972,7 +997,7 @@ let tpdStatus (s: HidState) =
     putd s.Device.Controller.Timeouts
     putS " dropped="
     putd s.InputDrops
-    nl ()
+    tpdInputStats s.Device
 // --- input monitor: the pointer queue as [INPUT] log lines ---------------------
 type InputMonitor =
     { X: int[]

@@ -252,7 +252,14 @@ VOID NTAPI RbtPhaseOne(PVOID context)
                 ULONG paint = 0;
                 ULONG now = (ULONG)RbtCall(0x39000002), lastPaint = now;
                 for (;;) {
-                    LONG64 event = RbtCall(0x39000000);
+                    /* The transport-only guest waits indefinitely. This guest
+                     * also owns a video refresh deadline and two post-input
+                     * frames; time spent dispatching input counts toward it. */
+                    ULONG elapsed = (now - lastPaint) & 0x3fffffff;
+                    ULONG interval = rootlessMode ? 33 : 100;
+                    ULONG delay = elapsed < interval ? interval - elapsed : 0;
+                    if (paint && delay > 8) delay = 8;
+                    LONG64 event = RbtCall(0x39000100 | delay);
                     now = desktop_ticks(now);
                     if (event < 0) exit_instance(76);
                     if (event == 0x06000000) {
@@ -263,7 +270,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
                         if (!RbtInput(input, (ULONG)event)) exit_instance(101);
                         paint = 2;
                     }
-                    if (!event && (paint || ((now - lastPaint) & 0x3fffffff) >= (rootlessMode ? 33 : 100))) {
+                    if ((!event && paint) || ((now - lastPaint) & 0x3fffffff) >= interval) {
                         if (rootlessMode) rl_pack(surface, size, width, height);
                         if (!RbtPresentVideo(display)) exit_instance(77);
                         lastPaint = now;

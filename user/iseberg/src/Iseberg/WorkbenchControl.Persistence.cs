@@ -1,3 +1,5 @@
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
 using Avalonia;
@@ -15,10 +17,92 @@ public sealed partial class WorkbenchControl
     private readonly List<string> printPreviews = [];
     private bool restoringWorkbench;
     private string? appliedPaneLayout;
+    private readonly Dictionary<ScriptTab, (SessionModel Owner, ScriptFile File)> trackedDocuments = [];
+    private readonly HashSet<ScriptTab> pendingRecovery = [];
+    private bool persistencePending;
+
+    private void SchedulePersistence()
+    {
+        if (!hostingOptions.EnablePersistence || !initialized || windowClosed || restoringWorkbench) return;
+        persistencePending = true;
+        // A deadline from the first change bounds latency even while the user keeps editing.
+        if (!closingInProgress && !persistenceTimer.IsEnabled) persistenceTimer.Start();
+    }
+
+    private void ArmAutoSave()
+    {
+        if (!startupComplete || windowClosed || closingInProgress || autoSaving || autoSaveTimer.IsEnabled ||
+            settings.AutoSaveMinutes <= 0 || pendingRecovery.Count == 0) return;
+        autoSaveTimer.Interval = TimeSpan.FromMinutes(settings.AutoSaveMinutes);
+        autoSaveTimer.Start();
+    }
+
+    private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(SessionModel.SelectedFile) or nameof(SessionModel.DebuggerPaneVisible))
+            SchedulePersistence();
+    }
+
+    private void OnFilesChanged(object? sender, NotifyCollectionChangedEventArgs e) => TrackDocuments();
+
+    private void OnTabChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(ScriptTab.File)) TrackDocuments();
+    }
+
+    private void OnFilePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (windowClosed) return;
+        if (e.PropertyName == nameof(ScriptFile.Path))
+        {
+            UpdateFileWatchers();
+            SchedulePersistence();
+        }
+        if (e.PropertyName == nameof(ScriptFile.EncodingChoice)) SchedulePersistence();
+        // Text, save and encoding changes all notify IsDirty, including undo back to clean.
+        if (e.PropertyName != nameof(ScriptFile.IsDirty)) return;
+        RequestUiRefresh(EditChanged);
+        if (!hostingOptions.EnablePersistence) return;
+        foreach (var (tab, tracked) in trackedDocuments)
+            if (tracked.File == sender) pendingRecovery.Add(tab);
+        ArmAutoSave();
+    }
+
+    private void UntrackDocument(ScriptTab tab)
+    {
+        tab.PropertyChanged -= OnTabChanged;
+        trackedDocuments[tab].File.PropertyChanged -= OnFilePropertyChanged;
+        trackedDocuments.Remove(tab);
+        pendingRecovery.Remove(tab);
+        pendingExternalChecks.Remove(tab);
+        notifiedFileVersions.Remove(tab.RecoveryId);
+    }
+
+    private void TrackDocuments()
+    {
+        if (windowClosed) return;
+        foreach (var (tab, tracked) in trackedDocuments)
+            if (tab.File != tracked.File || !Workbench.Sessions.Contains(tracked.Owner) || !tracked.Owner.Files.Contains(tab))
+                UntrackDocument(tab);
+        foreach (var session in Workbench.Sessions)
+            foreach (var tab in session.Files)
+            {
+                if (!trackedDocuments.TryAdd(tab, (session, tab.File))) continue;
+                tab.PropertyChanged += OnTabChanged;
+                tab.File.PropertyChanged += OnFilePropertyChanged;
+                if (hostingOptions.EnablePersistence && tab.File.IsDirty) pendingRecovery.Add(tab);
+            }
+        if (pendingRecovery.Count == 0) autoSaveTimer.Stop();
+        else ArmAutoSave();
+        SchedulePersistence();
+        UpdateFileWatchers();
+    }
 
     public async Task SaveWorkbenchAsync(bool released = false)
     {
         if (!hostingOptions.EnablePersistence || restoringWorkbench) return;
+        persistenceTimer.Stop();
+        persistencePending = false;
         if (displayedFile is not null) displayedFile.File.CaretOffset = ScriptEditor.CaretOffset;
         DateTime startedUtc;
         try

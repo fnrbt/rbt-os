@@ -38,7 +38,7 @@ if Array.exists2 (fun (a: byte[]) (b: byte[]) -> a.[4..] <> b.[4..]) legacy left
     failwith "legacy and profiled left produced different draw ops"
 
 // Never persist or publish even a valid prefix of an invalid frame.
-let display = BrowserPaint.create ()
+let display = BrowserPaint.create 4
 let reject data size =
     if BrowserPaint.update display data size (fun () -> failwith "saved") (fun _ _ -> failwith "presented") then
         failwith "invalid frame accepted"

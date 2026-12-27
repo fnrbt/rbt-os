@@ -45,13 +45,13 @@ let private saveProfile profile side =
                 | _ -> false
 
 // Legacy test transport: host-side engine VM over COM2.
-let private read port (buffer: byte[]) start count =
+let private read port wake (buffer: byte[]) start count =
     let limit = deadlineInMs 15000L<ms>
     let mutable i = start
     while i < count && not (deadlinePassed limit) do
         let status = ioRd8 port uartLsr
         if status &&& 0x1E <> 0 then i <- count + 1
-        elif status &&& 1 = 0 then yield_ ()
+        elif status &&& 1 = 0 then syncUntil wake limit |> ignore
         else
             buffer.[i] <- byte (ioRd8 port 0<regoff>)
             i <- i + 1
@@ -97,15 +97,14 @@ let private present surface damage paint =
                             let rgb = Rbt.Renderer.PixelRaster.blend color bg
                             kWr32 dst off (int rgb &&& 0xFFFFFF)))
 
-let private inputLoop surface initial due send =
+let private inputLoop surface initial send =
     let mutable ok = initial
     if ok then putS "[WEB] ready\n"
     let mutable running = true
     while running && ok do
-        let input = RawSurface.poll surface
+        let input = RawSurface.pollUntil surface deadlineNever
         match input.Scalar with
         | -1 | 0x06000000 | 0x01010001 -> running <- false
-        | 0 when deadlinePassed (due ()) -> ok <- send 0 false
         | key when key >>> 16 = 0x101 && input.Mods &&& 0xDD = 0 ->
             // Browser shell keycodes are evdev + 8. Both engines receive
             // printable ASCII key pairs, not arbitrary text or shortcuts.
@@ -119,20 +118,36 @@ let private inputLoop surface initial due send =
     ok
 
 let private display surface profile image =
-    let scene = BrowserPaint.create ()
+    let scene = BrowserPaint.create RawSurface.slotCount
     let buffer = Array.zeroCreate<byte> 4100
     let greeting = match profile with None -> 63 | Some p -> 128 + p.Side
     if image = noFrozenBuf then
         let serial = ioPortOf 0x2F8
         uartInitOn serial
-        let send request =
-            ioWr8 serial uartThr request
-            if not (read serial buffer 0 4) then false
-            else
-                let size = BrowserPaint.frameSize buffer
-                size >= 8 && size <= buffer.Length && read serial buffer 4 size &&
-                frame scene buffer size profile (present surface) (request = greeting && greeting >= 128)
-        inputLoop surface (send greeting) (fun () -> deadlineNever) (fun c _ -> send c)
+        ioapicInit ()
+        let irq = irqWaitAlloc ()
+        if ioapicRouteIsa 3 (int (irqWaitVector irq)) bspLapicId = 0 then
+            irqWaitFree irq true |> ignore
+            putS "[WEB] COM2 IRQ unavailable\n"
+            false
+        else
+            let wake = WaitIrq irq
+            ioWr8 serial uartFcr 0x07 // RX trigger at one byte, including short headers
+            ioWr8 serial uartMcr 0x0B // OUT2 gates the PC UART interrupt
+            ioWr8 serial uartIer 0x05 // RX and line status
+            let send request =
+                ioWr8 serial uartThr request
+                if not (read serial wake buffer 0 4) then false
+                else
+                    let size = BrowserPaint.frameSize buffer
+                    size >= 8 && size <= buffer.Length && read serial wake buffer 4 size &&
+                    frame scene buffer size profile (present surface) (request = greeting && greeting >= 128)
+            let ok = inputLoop surface (send greeting) (fun c _ -> send c)
+            ioWr8 serial uartIer 0
+            ioWr8 serial uartMcr 0x03
+            ioapicWrite (0x10 + (acpiIsoGsi.[3] - acpiIoapicGsiBase) * 2) 0x10000
+            irqWaitFree irq true |> ignore
+            ok
     else
         putS "[WEB] engine image loader moved to browser app (.rbo)\n"
         false
@@ -487,22 +502,14 @@ let private parseAsciiContentLength (buf: byte[]) (start: int) (len: int) : int 
         i <- i + 1
     if ok && hasDigit then int v else -1
 
-let private fetchHttpOnceWith (shmDomainOpt: UserProcess.Domain option) (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (url: string) : Result<int * string option * string * HttpBody, string> =
+let private fetchHttpOnceWith (shmDomainOpt: UserProcess.Domain option) (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxBytes: int) (url: string) : Result<int * string option * string * HttpBody, string> =
     match parseUrlParts url with
     | None -> Error ("bad url: " + url)
     | Some (isHttps, host, port, path, authority) ->
         if isHttps && anchors.IsEmpty then Error "https requires CA trust anchors"
         else
-            // Retry resolve + connect briefly while e1000 DHCP completes.
-            let mutable sock = -1
-            let mutable attempts = 0
-            while sock <= 0 && attempts < maxAttempts do
-                let ip = WebNet.resolve host
-                if ip <> 0 then
-                    sock <- WebNet.connect ip port
-                if sock <= 0 && attempts + 1 < maxAttempts then
-                    syncUntil Never (deadlineInMs (retryDelayMs * 1L<ms>)) |> ignore
-                attempts <- attempts + 1
+            let ip = WebNet.resolve host
+            let sock = if ip = 0 then -1 else WebNet.connect ip port
             if sock <= 0 then Error ("connect failed: " + host)
             else
                 let tlsOpt =
@@ -661,7 +668,7 @@ let private fetchHttpOnceWith (shmDomainOpt: UserProcess.Domain option) (anchors
                     WebNet.close sock
                     result
 
-let private fetchHttpFollowWith (shmDomainOpt: UserProcess.Domain option) (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (originCheck: (string -> bool) option) (onBlocked: (string -> unit) option) (startUrl: string) : Result<string * int * string * HttpBody, string> =
+let private fetchHttpFollowWith (shmDomainOpt: UserProcess.Domain option) (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxBytes: int) (originCheck: (string -> bool) option) (onBlocked: (string -> unit) option) (startUrl: string) : Result<string * int * string * HttpBody, string> =
     let mutable cur = startUrl
     let mutable hops = 0
     let mutable result : Result<string * int * string * HttpBody, string> = Error "too many redirects"
@@ -678,7 +685,7 @@ let private fetchHttpFollowWith (shmDomainOpt: UserProcess.Domain option) (ancho
             result <- Error ("blocked cross-origin url: " + cur)
             done_ <- true
         else
-            match fetchHttpOnceWith shmDomainOpt anchors nowSec maxAttempts maxBytes retryDelayMs cur with
+            match fetchHttpOnceWith shmDomainOpt anchors nowSec maxBytes cur with
             | Error e -> result <- Error e; done_ <- true
             | Ok (status, locOpt, contentType, body) ->
                 if (status = 301 || status = 302 || status = 303 || status = 307 || status = 308) && locOpt.IsSome then
@@ -698,12 +705,12 @@ let private fetchHttpFollowWith (shmDomainOpt: UserProcess.Domain option) (ancho
     result
 
 let private fetchHttpFollow anchors nowSec originCheck onBlocked startUrl =
-    match fetchHttpFollowWith None anchors nowSec 12 (2 * 1024 * 1024) 500L originCheck onBlocked startUrl with
+    match fetchHttpFollowWith None anchors nowSec (2 * 1024 * 1024) originCheck onBlocked startUrl with
     | Ok (u, s, ct, body) -> Ok (u, s, ct, httpBodyToBytes body)
     | Error e -> Error e
 
 let private fetchSubresourceFollowShm shmDomainOpt anchors nowSec originCheck onBlocked startUrl =
-    fetchHttpFollowWith shmDomainOpt anchors nowSec 2 (4 * 1024 * 1024) 250L originCheck onBlocked startUrl
+    fetchHttpFollowWith shmDomainOpt anchors nowSec (4 * 1024 * 1024) originCheck onBlocked startUrl
 
 let private fetchSubresourceFollow anchors nowSec originCheck onBlocked startUrl =
     match fetchSubresourceFollowShm None anchors nowSec originCheck onBlocked startUrl with
@@ -1995,7 +2002,7 @@ type HostQueryState =
       FetchUrl: string -> Result<string * int * string * byte[], string>
       FillRandom: byte[] -> int -> bool
       ResolveExternalImage: int -> (int * int * Rbt.Renderer.Types.Framebuffer) option
-      mutable ResolveCanvasFont: int -> int -> Rbt.Renderer.Text.FontData option }
+      mutable ResolveCanvasFont: int -> Rbt.Renderer.Text.FontData option }
 
 let createHostQueryState
     (storageNamespace: string)
@@ -2017,7 +2024,7 @@ let createHostQueryState
       FetchUrl = fetchUrl
       FillRandom = fillRandom
       ResolveExternalImage = resolveExternalImage
-      ResolveCanvasFont = fun _ _ -> None }
+      ResolveCanvasFont = fun _ -> None }
 
 let private hAllocId (st: HostQueryState) : int =
     st.NextIdbId <- st.NextIdbId + 1
@@ -3298,9 +3305,8 @@ let private hExecCanvasOps (st: HostQueryState) (r: WireReader) : Result<unit, s
                                                 let runs = List.rev runsRev
                                                 let mutable glyphRunsRev : Rbt.Renderer.Text.GlyphRun list = []
                                                 for (fontSize, face, glyphs) in runs do
-                                                    if glyphs.Length > 0 then
-                                                        let ppem = max 1 (int (round fontSize))
-                                                        match st.ResolveCanvasFont face ppem with
+                                                    if glyphs.Length > 0 && fontSize > 0.0 && fontSize <= 512.0 then
+                                                        match st.ResolveCanvasFont face with
                                                         | Some font ->
 #if RBT
                                                             glyphRunsRev <- { Font = font; FontSize = fontSize; Glyphs = glyphs } :: glyphRunsRev
@@ -3544,6 +3550,19 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             putS " handle="; putd defaultWebHandle; nl ()
         let regOpt = if defaultWebHandle >= 3 then WebFont.scalableFace d0.Fonts defaultWebHandle else None
         let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.scalableFace d0.Fonts defaultBoldWebHandle else None
+        let logFace role handle loaded fallback =
+            let mutable selected = None
+            if loaded then
+                for i = 0 to osToWeb.Count - 1 do
+                    let struct (_, wh, info) = osToWeb.[i]
+                    if wh = handle then selected <- Some info
+            Fonts.logSelection role selected fallback
+        match cfg.Chrome with
+        | Chromeless -> ()
+        | _ ->
+            logFace "browser regular" defaultWebHandle regOpt.IsSome "embedded Noto Sans PCF"
+            logFace "browser bold" defaultBoldWebHandle (boldOpt.IsSome && (regOpt.IsSome || cfg.Chrome <> FullChrome))
+                (if regOpt.IsSome then "regular" else "embedded Noto Sans Bold PCF")
         let chromeOpt =
             match cfg.Chrome with
             | FullChrome ->
@@ -3625,8 +3644,12 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
         let mutable lastOpsOff = 0
         let mutable lastOpsLen = 0
         let mutable pendingTurns = false
-        let mutable lastAnimMs = 0
-        let mutable lastTurnUs = 0L
+        let mutable scrollDirty = false
+        let mutable frameDueUs = -1L
+        let scheduleFrame remainingMs =
+            frameDueUs <-
+                if remainingMs > 0 then int64 (nowUs ()) + int64 (min 16 remainingMs) * 1000L
+                else -1L
         let closeActiveSession () =
             match activeSess with
             | Some sess ->
@@ -3651,8 +3674,8 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             lastOpsOff <- 0
             lastOpsLen <- 0
             pendingTurns <- false
-            lastAnimMs <- 0
-            lastTurnUs <- 0L
+            scrollDirty <- false
+            frameDueUs <- -1L
         let cachedFetchEntry (url: string) : Result<string * int * string * HttpBody, string> =
             if not (cfg.Policy.AllowSubresource url) then
                 cfg.Policy.OnBlockedNavigation url
@@ -3706,13 +3729,10 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
         let hostState = createHostQueryState cfg.StorageVfsRoot cachedFetch fillKernelRandom resolveDecodedImg
         hostState.RngState <- (uint64 (nowUs ()) ^^^ (uint64 epoch * 0x9E3779B97F4A7C15UL)) ||| 1UL
         hostState.ResolveCanvasFont <-
-            fun face ppem ->
+            fun face ->
                 if face = WebPaintFonts.regularId then Some display.Regular
                 elif face = WebPaintFonts.boldId then Some display.Bold
-                else
-                    match WebFont.face display.Fonts face ppem with
-                    | Some f -> Some f
-                    | None -> Some display.Regular
+                else WebFont.face display.Fonts face
         let resolveAnyImage (id: int) =
             if id < 0 then tryGetCanvasFramebuffer hostState (-id)
             else resolveDecodedImg id
@@ -3874,7 +3894,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     | Error e ->
                         putS "[WEB-LIVE] SCROLL DECODE FAIL: "; putS e; nl ()
                     | Ok f ->
-                        lastAnimMs <- f.FiniteAnimRemainingMs
+                        scheduleFrame f.FiniteAnimRemainingMs
                         display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
                         let resolveImage id = resolveAnyImage id
                         if not f.OpsUnchanged && f.OpsLength > 0 then
@@ -3898,7 +3918,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     | Error e ->
                         putS "[WEB-LIVE] FRAME DECODE FAIL: "; putS e; nl ()
                     | Ok f ->
-                        lastAnimMs <- f.FiniteAnimRemainingMs
+                        scheduleFrame f.FiniteAnimRemainingMs
                         display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
                         let resolveImage id = resolveAnyImage id
                         if not f.OpsUnchanged && f.OpsLength > 0 then
@@ -3910,7 +3930,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                             if logChange && f.OpsLength <> prevOpsLen then
                                 putS "[WEB-LIVE] FRAME ops_bytes="; putd f.OpsLength
                                 putS " imgs="; putd decodedImages.Count
-                                putS " anim_ms="; putd lastAnimMs
+                                putS " anim_ms="; putd f.FiniteAnimRemainingMs
                                 putS " timers="; putd activeTimerHints.Count
                                 putS " present_ok="; putd (if presentOk then 1 else 0)
                                 nl ()
@@ -3940,25 +3960,22 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             | Some sess ->
                 let mutable count = 0
                 let mutable more = pendingTurns
-                let hasWork () =
-                    more
-                    || activeTimerHints.PendingAsyncCount > 0
-                    || BrowserVmSlots.hasOverdueTimer sess.State activeTimerHints
-                while hasWork () && count < maxBatch do
+                let mutable valid = true
+                while valid && count < maxBatch && BrowserVmSlots.turnReady sess.State activeTimerHints more do
                     match VmProbe.callSession sess (Platform.VmDocumentSession.encodeTurn ()) 500000 with
                     | Ok (tr, _) ->
                         match Platform.VmDocumentSession.decodeTurnReply tr with
                         | Ok m -> more <- m
-                        | Error _ -> more <- false
-                    | Error _ -> more <- false
+                        | Error e -> putS "[WEB-LIVE] TURN DECODE FAIL: "; putS e; nl (); valid <- false
+                    | Error e -> putS "[WEB-LIVE] TURN FAIL: "; putS e; nl (); valid <- false
                     count <- count + 1
                 if count > 0 then
                     vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "pump" vmConsolePos logLine
                     pendingTurns <- more
-                    lastTurnUs <- int64 (nowUs ())
-                    true
-                else
-                    false
+                // A failed VM cannot consume a ready hint. Don't keep
+                // scheduling the same failing call at an expired deadline.
+                if not valid then closeActiveSession ()
+                valid && count > 0
         let mutable pendingNavUrl : string option = None
         let dispatchViewportInput (ev: Platform.VmDocumentSession.VmInputEvent) =
             match activeSess with
@@ -3980,14 +3997,8 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         | Some sy ->
                             scrollY <- max 0.0 (min 1048576.0 sy)
                         | None -> ()
-                        if ir.ScrollY.IsSome then
-                            pendingTurns <- true
-                            pumpPendingTurns 4 |> ignore
-                            renderAtScroll scrollY
-                        elif ir.LayoutDirty || ir.PaintDirty then
-                            pendingTurns <- true
-                            pumpPendingTurns 4 |> ignore
-                            renderCurrentFrame false
+                        if ir.ScrollY.IsSome then scrollDirty <- true
+                        if ir.ScrollY.IsSome || ir.LayoutDirty || ir.PaintDirty then pendingTurns <- true
         let navigateLive (url: string) =
             if not (cfg.Policy.AllowNavigation url) then
                 cfg.Policy.OnBlockedNavigation url
@@ -4030,7 +4041,32 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                 putS " origin="; putS pwa.Origin; nl ()
                             | None -> ()
                         | _ -> ()
-                        match BrowserRjsHost.openSession gate vmImg (Some engineQuery) (Some moduleFetch) (Some tryGetCachedShm) activeTimerHints (Some fetchAsync) logLine with
+                        let audioGraph = WebAudio.createGraph 48000
+                        WebAudio.attachRing audioGraph (WebAudio.createPcmRing 48000)
+                        let gpuBackend =
+                            let swBackend = BrowserVmSlots.createSoftwareGpuBackendWithAudio (Some (WebAudio.dispatchAudioOp audioGraph))
+                            if vgpuIsVirglReady () then
+                                putS "[WEB-LIVE] GPU backend: VirGL3D + software fallback\n"
+                            swBackend
+                        let presentGpuCanvas (w: int) (h: int) (rgba: byte[]) : int =
+                            if w <= 0 || h <= 0 || rgba.Length < w * h * 4 then -1
+                            else
+                                let nodeId = 0x40000001
+                                match hEnsureCanvas hostState nodeId w h with
+                                | None -> -1
+                                | Some surf ->
+#if RBT
+                                    let dst = surf.Fb.Px
+#else
+                                    let dst = surf.Fb.Px.Span
+#endif
+                                    for i = 0 to (w * h) - 1 do
+                                        let o = i * 4
+                                        let c = Rbt.Renderer.Types.Color.rgba rgba.[o] rgba.[o + 1] rgba.[o + 2] rgba.[o + 3]
+                                        dst.[i] <- Rbt.Renderer.Types.Pixel.fromColorPremul c
+                                    subresourceChanged <- true
+                                    0
+                        match BrowserRjsHost.openSessionWithGpu gate vmImg (Some engineQuery) (Some moduleFetch) (Some tryGetCachedShm) activeTimerHints (Some fetchAsync) (Some gpuBackend) (Some presentGpuCanvas) logLine with
                         | Error e ->
                             putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
                             setStatus "VM open failed"
@@ -4060,7 +4096,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                         putS "[WEB-LIVE] INSTALLED more="; putd (if instMore then 1 else 0); putS " syscalls="; putd instSys; nl ()
                                     vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "install" vmConsolePos logLine
                                     let mutable turns = 0
-                                    while (instMore || activeTimerHints.PendingAsyncCount > 0 || BrowserVmSlots.hasOverdueTimer sess.State activeTimerHints) && turns < MaxVmTurns do
+                                    while turns < MaxVmTurns && BrowserVmSlots.turnReady sess.State activeTimerHints instMore do
                                         match VmProbe.callSession sess (Platform.VmDocumentSession.encodeTurn ()) 500000 with
                                         | Ok (tr, _) ->
                                             match Platform.VmDocumentSession.decodeTurnReply tr with
@@ -4083,7 +4119,6 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                     nl ()
                                     vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "turns" vmConsolePos logLine
                                     pendingTurns <- instMore
-                                    lastTurnUs <- int64 (nowUs ())
                                     let mutable frameResult : Result<byte[] * int, string> = Error "not rendered"
                                     let mutable renderPass = 0
                                     let mutable settleMore = true
@@ -4101,7 +4136,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                         | Error e ->
                                             putS "[WEB-LIVE] DECODE FAIL: "; putS e; nl ()
                                         | Ok f ->
-                                            lastAnimMs <- f.FiniteAnimRemainingMs
+                                            scheduleFrame f.FiniteAnimRemainingMs
                                             display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
                                             let resolveImage id = resolveAnyImage id
                                             if not f.OpsUnchanged && f.OpsLength > 0 then
@@ -4133,9 +4168,17 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                 VmProbe.closeSession sess
         if ok && cfg.InitialUrl <> "" then
             navigateLive cfg.InitialUrl
+        let wait = WebHost.windowWait surface netEp cfg.NavRing
         let mutable running = true
         while ok && running do
-            let input = RawSurface.poll surface
+            let deadline =
+                match activeSess with
+                | None -> deadlineNever
+                | Some _ ->
+                    let now = nowUs ()
+                    let delay = BrowserVmSlots.nextWakeDelayUs activeTimerHints pendingTurns frameDueUs (int64 now)
+                    if delay < 0L then deadlineNever else deadlineAtUs (now + delay * 1L<us>)
+            let struct (input, navVal) = wait deadline Never
             let scalar = input.Scalar
             if scalar < 0 || scalar = 0x06000000 then
                 running <- false
@@ -4230,20 +4273,6 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     | Some text when text.Length > 0 ->
                         dispatchViewportInput (Platform.VmDocumentSession.KeyUp (text, shift, ctrl))
                     | _ -> ()
-            elif activeSess.IsSome then
-                let timerDue =
-                    match activeSess with
-                    | Some sess -> BrowserVmSlots.hasOverdueTimer sess.State activeTimerHints
-                    | None -> false
-                let asyncReady = activeTimerHints.PendingAsyncCount > 0
-                if pendingTurns || asyncReady || timerDue then
-                    if pumpPendingTurns 8 then
-                        renderCurrentFrame true
-                elif lastAnimMs > 0 then
-                    let now = int64 (nowUs ())
-                    if now - lastTurnUs >= 16000L then
-                        pumpPendingTurns 4 |> ignore
-                        renderCurrentFrame true
             match pendingNavUrl with
             | Some nextUrl ->
                 pendingNavUrl <- None
@@ -4266,15 +4295,23 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     | _ -> ()
                 | _ -> ()
             | None -> ()
-            if cfg.NavRing <> 0 && running then
-                let mutable navVal = trySync (Recv cfg.NavRing)
-                while navVal <> NOT_READY && navVal <> RING_CLOSED && navVal > 0 && running do
-                    match navVal with
-                    | 1 -> navigateLive "http://10.0.100.20:8080/"
-                    | 2 -> navigateLive "https://www.sqlite.org/"
-                    | 3 -> navigateLive "https://xkcd.com/"
-                    | _ -> ()
-                    navVal <- trySync (Recv cfg.NavRing)
+            if ok && running then
+                match navVal with
+                | 1 -> navigateLive "http://10.0.100.20:8080/"
+                | 2 -> navigateLive "https://www.sqlite.org/"
+                | 3 -> navigateLive "https://xkcd.com/"
+                | _ -> ()
+                // Run one bounded batch after *every* wake, including
+                // chrome-only input. Navigation may have replaced the VM.
+                if activeSess.IsSome then
+                    let inputDirty = pendingTurns && scalar <> 0
+                    let ran = pumpPendingTurns 8
+                    if scrollDirty then
+                        scrollDirty <- false
+                        renderAtScroll scrollY
+                    elif ran || (frameDueUs >= 0L && int64 (nowUs ()) >= frameDueUs) then
+                        frameDueUs <- -1L
+                        renderCurrentFrame (not inputDirty)
         putS "[WEB-LIVE] EXIT ok="; putd (if ok then 1 else 0); putS " running="; putd (if running then 1 else 0); nl ()
         closeActiveSession ()
         releaseFetchedCache ()

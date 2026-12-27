@@ -181,6 +181,37 @@ let pcmServiceQueue (q: PcmQueue) =
         if h <> 0<bufh> then pcmReturn q h 0<bytes>
         n <- n + 1
 
+// Commands may produce both a cancelled drain and a stop acknowledgement.
+// Wait for the missing capacity instead of waking on an unserviceable command.
+// A deferred status (playback progress) also reserves one response slot.
+let pcmTryCommand (server: AudioServer) ackSlots statusSlots =
+    let ack = endpointSendRoom server.Ack
+    let status = endpointSendRoom server.Status
+    if ack < 0 || status < 0 then ENDPOINT_CLOSED
+    elif ack >= ackSlots && status >= statusSlots then endpointTryRecv server.Control
+    else NOT_READY
+
+// Reuse the normal, combined event tree on the hot path. Only construct an
+// alternate wait when a response queue is actually blocked.
+let pcmControlWait (server: AudioServer) normal hardware ackSlots statusSlots =
+    let ack = endpointSendRoom server.Ack
+    let status = endpointSendRoom server.Status
+    if ack < 0 || status < 0 then Always ENDPOINT_CLOSED
+    elif ack < ackSlots then Choose(hardware, EndpointWritable(server.Ack, ackSlots))
+    elif status < statusSlots then Choose(hardware, EndpointWritable(server.Status, statusSlots))
+    else normal
+
+// Fill is demand-driven by the hardware: a pre-filled stopped stream must
+// not keep the owner awake. Cancellation may have exhausted a batch without
+// blocking, in which case continue draining before sleeping.
+let private pcmReturnWait (q: PcmQueue) other =
+    if q.Returned <> 0<bufh> then Choose(EndpointWritable(q.Pipe.Done, 1), other)
+    elif q.Cancel then Always 1
+    else other
+
+let pcmWait play mix capture other =
+    pcmReturnWait play (pcmReturnWait mix (pcmReturnWait capture other))
+
 let pcmCancel (q: PcmQueue) =
     q.Cancel <- true
     pcmServiceQueue q

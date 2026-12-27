@@ -324,8 +324,15 @@ let private testIwlSplitInitRtAndRfkill (tmp: string) =
     setupFhRx ()
     fhUploadImage trans dma dev.Fw.Ucode.InitSections
     let initAliveOk = trans.FwRunning && trans.FhInit
-    // Capture PHY_DB records from INIT PHY_CONFIGURATION
+    // ALIVE is independent of the scheduler. Neither the doorbell nor
+    // enabling another queue may cause a command DMA before q0 is enabled.
+    let afterAlive = trans.RxQueue(0).Closed
+    trans.WritePrph(Prph.SCD_EN_CTRL, 2u)
     iwlSendCmd trans dma cmdBufs cmdTfd 0 Grp.LONG 0x6a 0 (Array.zeroCreate 12)
+    clock.Advance(5_000_000L)
+    check "iwl-fh-command-disabled" (trans.RxQueue(0).Closed = afterAlive) "PHY response while q0 disabled"
+    // No second doorbell: the pending command must now deliver PHY_DB.
+    trans.WritePrph(Prph.SCD_EN_CTRL, 1u)
     clock.Advance(5_000_000L)
     let calibs = List<byte[]>()
     let mutable initDone = false
@@ -347,6 +354,7 @@ let private testIwlSplitInitRtAndRfkill (tmp: string) =
     setupFhRx ()
     fhUploadImage trans dma dev.Fw.Ucode.Sections
     let rtAliveOk = trans.FwRunning && not trans.FhInit
+    trans.WritePrph(Prph.SCD_EN_CTRL, 1u)
     // 3. Load paging + replay PHY_DB + PHY_CONFIG + DQA
     let _, _, pages = Ucode.dramLayout dev.Fw.Ucode
     let css, pdata = pages.[0].Data, pages.[1].Data
@@ -375,6 +383,9 @@ let private testIwlSplitInitRtAndRfkill (tmp: string) =
     setupFhRx ()
     fhUploadImage trans dma dev.Fw.Ucode.Sections
     iwlSendCmd trans dma cmdBufs cmdTfd 0 Grp.DATA_PATH 0x00 0 (Array.zeroCreate 4)
+    clock.Advance(100_000L)
+    check "iwl-fh-reset-disables-command" dev.Errors.IsEmpty $"DQA dispatched before re-enable: {dev.Errors}"
+    trans.WritePrph(Prph.SCD_EN_CTRL, 1u)
     clock.Advance(100_000L)
     let dqaGatedAfterRfkill = dev.Errors |> List.exists (fun e -> e.Contains "DQA")
     check "iwl-split-init-rt-rfkill" (initAliveOk && rtAliveOk && cleanRt && dqaGatedAfterRfkill)

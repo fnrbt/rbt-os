@@ -123,7 +123,10 @@ public sealed class ScriptTab : ObservableModel
 public sealed class SessionModel : ObservableModel
 {
     private ScriptTab? selectedFile;
-    private readonly ConcurrentQueue<OutputEntry> output = new();
+    // A null marker orders Clear-Host with writes in the same pipeline.
+    private readonly ConcurrentQueue<OutputEntry?> output = new();
+    internal event Action? OutputAvailable;
+    internal ProgressUpdate? PendingProgress;
     public string Name { get; }
     public string DisplayName => Engine.IsRemote ? $"{Name} [{Engine.RemoteComputerName}]" : Name;
     internal void RefreshRunspaceIdentity() => Changed(nameof(DisplayName));
@@ -147,7 +150,17 @@ public sealed class SessionModel : ObservableModel
     public int SelectedDebugFrame { get; set; }
     public bool EditingBreakpoints { get; set; }
     public IReadOnlyList<DebugBreakpoint> Breakpoints { get; set; } = [];
-    public bool DebuggerPaneVisible { get; set; }
+    private bool debuggerPaneVisible;
+    public bool DebuggerPaneVisible
+    {
+        get => debuggerPaneVisible;
+        set
+        {
+            if (debuggerPaneVisible == value) return;
+            debuggerPaneVisible = value;
+            Changed();
+        }
+    }
     internal int DebugRevisionCounter;
     internal SemaphoreSlim DebugRefreshGate { get; } = new(1, 1);
     public bool Evaluating { get; set; }
@@ -164,15 +177,39 @@ public sealed class SessionModel : ObservableModel
     {
         Name = name;
         Engine = new(snippetDirectory);
-        Engine.Output += output.Enqueue;
+        Engine.Output += QueueOutput;
+        Engine.ConsoleCleared += () => QueueOutput(null);
     }
+
+    private void QueueOutput(OutputEntry? entry)
+    {
+        output.Enqueue(entry);
+        OutputAvailable?.Invoke();
+    }
+
+    internal bool HasPendingOutput => !output.IsEmpty;
 
     public bool FlushOutput()
     {
-        var changed = !output.IsEmpty;
-        var batch = new List<OutputEntry>();
-        while (batch.Count < 2000 && output.TryDequeue(out var entry)) batch.Add(entry);
-        if (batch.Count > 0) Console.AppendBatch(batch);
+        List<OutputEntry>? batch = null;
+        var clear = false;
+        for (var count = 0; count < 2000 && output.TryDequeue(out var entry); count++)
+        {
+            if (entry is null)
+            {
+                clear = true;
+                batch?.Clear();
+            }
+            else (batch ??= []).Add(entry);
+        }
+        if (clear) Console.Clear();
+        if (batch is { Count: > 0 }) Console.AppendBatch(batch);
+        return RefreshPrompt() || clear || batch is not null;
+    }
+
+    internal bool RefreshPrompt()
+    {
+        var changed = false;
         if ((Engine.State == SessionState.Ready || Engine.IsDebuggerPaused || Engine.IsNestedPromptActive) && !Evaluating && output.IsEmpty)
         {
             changed |= Console.CompleteOutput();
@@ -185,7 +222,7 @@ public sealed class SessionModel : ObservableModel
 
     public void ClearOutput()
     {
-        while (output.TryDequeue(out _)) { }
+        output.Clear();
         Console.Clear();
     }
 }

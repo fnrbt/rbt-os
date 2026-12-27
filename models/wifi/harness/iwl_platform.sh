@@ -3,6 +3,7 @@
 iwl_platform() {
     WF_PNVM=
     case $1 in
+        7265d) WF_MODEL=7265D; WF_UCODE=iwlwifi-7265D-29.ucode; WF_VERIFY='7265D RT DMA verified:' ;;
         8260) WF_MODEL=8260; WF_UCODE=iwlwifi-8000C-36.ucode; WF_VERIFY='8260 RT DMA verified:' ;;
         8265) WF_MODEL=8265; WF_UCODE=iwlwifi-8265-36.ucode; WF_VERIFY='8265 RT DMA verified:' ;;
         ax200) WF_MODEL=AX200; WF_UCODE=iwlwifi-cc-a0-77.ucode; WF_VERIFY='AX200 context v1 verified:' ;;

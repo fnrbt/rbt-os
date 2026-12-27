@@ -17,10 +17,7 @@ let private movedTx tx id =
     v
 
 let private retired identity =
-    let serial = int (int64 identity >>> 32)
-    let d = deadlineInUs 2000000L<us>
-    while procSerialAlive serial <> 0 && not (deadlinePassed d) do yield_ ()
-    check (procSerialAlive serial = 0) "region test retirement"
+    check (waitRetired identity (deadlineInUs 2000000L<us>)) "region test retirement"
 
 let private reader (rx, ack, go, rawRoot) =
     let localBuf = bufAlloc 8

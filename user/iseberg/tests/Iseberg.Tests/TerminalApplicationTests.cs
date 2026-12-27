@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Text;
 using Iseberg.Core;
 using Xunit;
@@ -98,32 +99,34 @@ public sealed class TerminalApplicationTests
     {
         if (!OperatingSystem.IsWindows()) return;
         var executable = FindPowerShell();
-        var pidPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".pid");
-        try
-        {
-            await using var session = new PowerShellSession();
-            await session.InitializeAsync();
-            var script = $"[IO.File]::WriteAllText('{pidPath.Replace("'", "''")}', [string]$PID); Start-Sleep -Seconds 60";
-            var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-            var execution = session.ExecuteAsync($"Start-IsebergTerminal '{executable.Replace("'", "''")}' " +
-                $"-ArgumentList @('-NoProfile', '-EncodedCommand', '{encoded}')");
-            var deadline = Stopwatch.StartNew();
-            while (!File.Exists(pidPath))
-            {
-                if (deadline.Elapsed > TimeSpan.FromSeconds(20)) throw new TimeoutException("Native terminal did not start.");
-                await Task.Delay(30);
-            }
-            var pid = int.Parse(await File.ReadAllTextAsync(pidPath));
-            using var process = Process.GetProcessById(pid);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => session.ExecuteAsync("'overlap'"));
-            await session.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            await execution.WaitAsync(TimeSpan.FromSeconds(10));
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.True(process.HasExited);
-            Assert.Equal(SessionState.Ready, session.State);
-            await session.ExecuteAsync("'after-terminal'");
-        }
-        finally { File.Delete(pidPath); }
+        var pipeName = Guid.NewGuid().ToString();
+        using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.In, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await using var session = new PowerShellSession();
+        await session.InitializeAsync();
+        var script = $$"""
+            $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', '{{pipeName}}', [IO.Pipes.PipeDirection]::Out)
+            $pipe.Connect(20000)
+            $writer = [IO.BinaryWriter]::new($pipe)
+            $writer.Write([int]$PID)
+            $writer.Dispose()
+            Start-Sleep -Seconds 60
+            """;
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        var execution = session.ExecuteAsync($"Start-IsebergTerminal '{executable.Replace("'", "''")}' " +
+            $"-ArgumentList @('-NoProfile', '-EncodedCommand', '{encoded}')");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await pipe.WaitForConnectionAsync(deadline.Token);
+        var pid = new byte[sizeof(int)];
+        await pipe.ReadExactlyAsync(pid, deadline.Token);
+        using var process = Process.GetProcessById(BitConverter.ToInt32(pid));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.ExecuteAsync("'overlap'"));
+        await session.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        await execution.WaitAsync(TimeSpan.FromSeconds(10));
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(process.HasExited);
+        Assert.Equal(SessionState.Ready, session.State);
+        await session.ExecuteAsync("'after-terminal'");
     }
 
     private static string FindPowerShell() =>

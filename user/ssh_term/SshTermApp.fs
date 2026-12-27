@@ -616,29 +616,30 @@ let private run (gpuPort, netOpt: NetEndpoint option, monoBuf: FrozenBuf, cfg: S
         presentDoc surface winW winH doc effCfg monoFace statusText statusOk activeTransport.Kind |> ignore
         putS "[SSH-TERM] ready\n"
 
+        let mutable network =
+            match netOpt, transport with
+            | Some endpoint, Some _ -> WebNet.completionEvent endpoint
+            | _ -> Never
         let mutable running = true
         while running do
-            let mutable gotData = false
             let mutable rxChunks = 0
-            while running && rxChunks < 16 do
+            let mutable drained = false
+            while running && not drained && rxChunks < 16 do
                 match activeTransport.TryReceive() with
                 | Some (Data bytes) ->
-                    gotData <- true
                     rxChunks <- rxChunks + 1
                     feedBytes doc bytes 0 bytes.Length
                 | Some (Close _) ->
-                    gotData <- true
                     statusText <- "remote closed"
                     statusOk <- false
                     running <- false
                 | _ ->
-                    rxChunks <- 16
+                    drained <- true
 
-            let mutable gotInput = false
+            let mutable idle = false
             if running then
-                let input = RawSurface.poll surface
-                if input.Scalar <> 0 then
-                    gotInput <- true
+                let input = RawSurface.tryPoll surface
+                idle <- drained && input.Scalar = 0
                 match input.Scalar with
                 | -1 | 0x06000000 -> running <- false
                 | key when key >>> 16 = 0x101 || key >>> 16 = 0x102 ->
@@ -654,13 +655,18 @@ let private run (gpuPort, netOpt: NetEndpoint option, monoBuf: FrozenBuf, cfg: S
                             | Error e ->
                                 statusText <- e
                                 statusOk <- false
+                                activeTransport.Close()
+                                network <- Never
+                                presentDoc surface winW winH doc effCfg monoFace statusText statusOk activeTransport.Kind |> ignore
                 | _ -> ()
 
             if hasDirty doc then
                 presentDoc surface winW winH doc effCfg monoFace statusText statusOk activeTransport.Kind |> ignore
 
-            if running && not gotData && not gotInput then
-                syncUntil Never (deadlineInMs 12L<ms>) |> ignore
+            // A send can have queued incoming data. Drain again before
+            // sleeping after input, or after exhausting the receive budget.
+            if idle then
+                syncUntil (Choose(RawSurface.inputReady surface, network)) deadlineNever |> ignore
 
         activeTransport.Close()
         RawSurface.retire surface

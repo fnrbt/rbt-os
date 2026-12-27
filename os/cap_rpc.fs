@@ -809,8 +809,7 @@ let retired worker = rtProcRetired worker.Id
 // Moving the client endpoints does not transfer their creator's teardown
 // authority. The composer must stay alive while the delegate uses the route.
 let awaitRetirement worker =
-    while not (rtProcRetired worker.Id) do
-        syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+    Proc.waitRetired worker.Id deadlineNever |> ignore
 
 // Bootstrap wiring only: the compositor may pass this idle connection
 // down one more level. The creator retains teardown authority.

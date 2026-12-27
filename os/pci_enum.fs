@@ -256,6 +256,25 @@ let pciUnconfigRoot () =
     putd n
     putS " root bridges\n"
 
+// Capture config-space values during enumeration, after the sort. Never
+// size a BAR, change decoding, or touch PCI hardware from the diagnostics UI.
+let mutable private bootBars = kptrNull
+let private pciBarSlot i bar = (i * 6 + bar) * 4<bytes>
+let pciBootBar i bar = if kIsNull bootBars then 0 else kRd32 bootBars (pciBarSlot i bar)
+
+let private pciCaptureBars () =
+    if pciTabCount > 0 then
+        let rows = pageAllocContiguousK ((pciTabCount * 24 + pageSize - 1) / pageSize)
+        if not (kIsNull rows) then
+            for i = 0 to pciTabCount - 1 do
+                let bars = if pciHdrOf i = 0 then 6 elif pciHdrOf i = 1 then 2 else 0
+                for bar = 0 to 5 do
+                    let value =
+                        if bar >= bars then 0
+                        else pciRd32 (pciEntBdf i) ((0x10 + bar * 4) * 1<regoff>)
+                    kWr32 rows (pciBarSlot i bar) value
+            bootBars <- rows
+
 let pciEnumInit () =
     if kIsNull pciTab then
         pciTab <- pageAllocContiguousK (PCIE_MAX * PCIE_SZ / (pageSize * 1<bytes>))
@@ -263,6 +282,7 @@ let pciEnumInit () =
         pciBusSeen <- pageAllocK ()
         if kIsNull pciBusSeen then failwith "PCI: no page for the bus map"
         kZero pciBusSeen 256<bytes>
+        irqRoutesInit ()
         pciLastBus <- if pciHasEcam () then pciEcamBusEnd else 255
         pciTabCount <- 0
         pciMaxBus <- 0
@@ -274,6 +294,7 @@ let pciEnumInit () =
         pciParentsToBdf ()
         pciSortByBdf ()
         pciParentsToIndex ()
+        pciCaptureBars ()
     putS "[PCI] table: "
     putd pciTabCount
     putS " functions, buses 0-"

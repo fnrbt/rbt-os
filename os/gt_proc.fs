@@ -56,14 +56,47 @@ let gtWaitFence : int[] = Array.zeroCreate 64
 let gtWaitRing : int[] = Array.zeroCreate 64
 let mutable gtWaitN = 0
 
-// Device operations of the GT, handed to the BO layer per call (runs here,
-// in the GT proc; nothing is stored).
-let gtDevOps (op: int) (d: int) (a: DmaAddr) (b: DmaAddr) (c: int) =
+// A diagnostic GT may have no display IRQ route. In that case a submitted
+// transaction must wait directly on its DMA completion, never on an idle
+// timer. Only inspect engines with pending ownership, and stop at the same
+// no-progress deadline used by the interrupt path.
+let private gtDmaReady () =
+    let mutable ready = gucHasEvents ()
+    let mutable e = 0
+    while not ready && gtGuc = 0 && e < gtEngCount do
+        if gtEngQuarantined.[e] = 0 && (gtEngPending.[e] > 0 || gtEngInflight.[e] > 0) then
+            ready <- gtCsbReady e
+        e <- e + 1
+    let mutable c = 0
+    while not ready && gtJobsLive <> 0 && c < gtCtxMax do
+        if gtCtxUsed.[c] = 1 && gtCtxBanned.[c] = 0 then
+            let bc = gtCtxBc c
+            ready <- kRd32 bc 0<bytes> &&& 0xFFFFFF <> kRd32 bc 12<bytes>
+        c <- c + 1
+    ready
+
+let private gtAwait events limit =
+    if gtIrqOn = 1 || deadlineIsNever limit then syncUntil events limit
+    else
+        while not (deadlinePassed limit) && not (gtDmaReady ()) do
+            cpuPause ()
+            procCheckpoint () |> ignore
+        trySync events
+
+// Device operations handed to the BO layer per call (nothing is stored).
+let gtDevOps irq (op: int) (d: int) (a: DmaAddr) (b: DmaAddr) (c: int) =
     if op = GPU_OP_COPY then gtDevCopy d a b c
     elif op = GPU_OP_CLEAR then gtDevClear d a c 0
-    else
+    elif op = GPU_OP_WAIT then
+        // The owner itself issues eviction copies. It must submit GuC
+        // tails and service the IRQ before its CPU fence can advance.
+        let limit = deadlineInMs 50L<ms>
         gtSvc ()
-        0
+        while gpuFenceDone c = 0 && not (deadlinePassed limit) do
+            if not (gucHasEvents ()) then gtAwait irq limit |> ignore
+            gtSvc ()
+        gpuFenceDone c
+    else 0
 
 let gtReply (ring: int) (v: int) (v2: int) =
     let r = msgAlloc 16
@@ -293,7 +326,7 @@ let gtDoCopy (m: int) =
     let d = boDmaAddr dbo (gtA m 6 * 1<bytes>)
     gtBlitCopy s (boSize sbo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) d (boSize dbo - gtA m 6) (gtA m 7) (gtA m 8) (gtA m 9) (gtA m 10) (gtA m 11) sbo dbo
 
-let gtHandle (m: int) =
+let gtHandle irq (m: int) =
     let op = msgReadI32 m 0
     let ring = msgReadI32 m 56
     let mutable r = 0
@@ -303,7 +336,7 @@ let gtHandle (m: int) =
     elif op = GT_OPEN then r <- gtCliOpen ()
     elif op = GT_BO_NEW then
         let dev = if gtA m 3 > 0 then gtA m 3 else gtDev
-        r <- if gtCliOk (gtA m 0) = 1 && (gdCopyKind (dev)) = 1 then boCreate gtDevOps dev (gtA m 1) (gtA m 2) else 0
+        r <- if gtCliOk (gtA m 0) = 1 && (gdCopyKind (dev)) = 1 then boCreate (gtDevOps irq) dev (gtA m 1) (gtA m 2) else 0
     elif op = GT_BO_MAP then
         let va = gtCliMap (gtA m 0) (gtA m 1)
         r <- int (int64 va &&& 4294967295L)
@@ -329,7 +362,7 @@ let gtHandle (m: int) =
     elif op = GT_STATS then
         gtStatsPrint ()
         r <- 1
-    elif op = GT_BO_MIGRATE then r <- boMigrate gtDevOps (gtA m 0) (gtA m 1)
+    elif op = GT_BO_MIGRATE then r <- boMigrate (gtDevOps irq) (gtA m 0) (gtA m 1)
     elif op = GT_BO_INFO then
         let b = gtA m 0
         r <- boField b boOCur ||| (boRefs b <<< 8) ||| (boField b boOPins <<< 16)
@@ -357,6 +390,8 @@ type GtSurfacePort =
     private
         { Commands: SendEndpoint
           Completions: RecvEndpoint
+          Worker: int
+          Snapshot: int
           Request: int }
 
 [<Struct>]
@@ -555,10 +590,23 @@ type private GtProcWiring =
       Firmware: FwPort
       Display: GtSurfaceOwner option }
 
+// A job has an absolute no-progress deadline. Requests, unrelated IRQs
+// and diagnostic waiters never restart it or create a new periodic wake.
+let private gtServiceDeadline () =
+    if gtGuc = 1 then
+        if gucHasEvents () then deadlineInUs 0L<us> else gucHangDue
+    else
+        let mutable due = deadlineNever
+        for e = 0 to gtEngCount - 1 do
+            if gtEngQuarantined.[e] = 0 && (gtEngInflight.[e] > 0 || gtEngPending.[e] > 0) then
+                if gtCsbReady e then due <- deadlineInUs 0L<us>
+                else due <- deadlineEarliest due (lyrDeadlineAt gtEngBusySince.[e] (gtUs gtHangUs))
+        due
+
 let private gtProcMain (w: GtProcWiring) =
     gpuDevSetOwner gtDev (int (selfPid ()))
     gtInit w.DeviceId
-    if gtUp = 1 && gtInfo.Guc = 1 then gtGucBringUp w.DeviceId w.Revision (fwClientOpen w.Firmware) "i915/adlp_guc_70.bin" "i915/tgl_huc.bin"
+    if gtUp = 1 && gtInfo.Guc = 1 then gtGucBringUp w.UseIrq w.DeviceId w.Revision (fwClientOpen w.Firmware) "i915/adlp_guc_70.bin" "i915/tgl_huc.bin"
     if w.UseIrq && gtUp = 1 then gtIrqArm ()
     putS "[GT-P] started irq="
     putd gtIrqOn
@@ -568,6 +616,11 @@ let private gtProcMain (w: GtProcWiring) =
         match w.Display with
         | Some d when bufTakeFrom d.Target.Shadow d.DisplaySerial = 1 -> w.Display
         | _ -> None
+    // Start in CPU mode; firmware startup never holds up first paint.
+    match display with
+    | Some d when d.StallAt = 0 ->
+        endpointTrySendTo d.Completions d.DisplaySerial (if gtUp = 1 then 3 else 0) |> ignore
+    | _ -> ()
     let mutable surfaceEvent = false
     let irq = Wrap(WaitIrq w.Irq, fun _ -> 1)
     let diagnostic = if w.DiagnosticRequests <> 0 then Choose(Recv w.DiagnosticRequests, irq) else irq
@@ -584,23 +637,17 @@ let private gtProcMain (w: GtProcWiring) =
     // interrupt and GuC allocations are not display-owned and must remain
     // pinned until the device itself is shut down.
     while true do
-        let busy = gtAnyBusy () ||| (if gtGuc = 1 then gucPending () else 0)
-        let draining = match display with Some d -> d.Pending <> 0 || d.Closed | None -> false
-        let deadline =
-            if busy = 1 || gtWaitN > 0 || draining then
-                deadlineInUs ((if gtIrqOn = 1 then 2000L else 100L) * 1L<us>)
-            elif display.IsSome then deadlineInMs 20L<ms>
-            else deadlineNever
+        let deadline = gtServiceDeadline ()
         surfaceEvent <- false
         let events = match display with Some d when not d.Closed -> displayEvents | _ -> diagnostic
-        let m = syncUntil events deadline
+        let m = gtAwait events deadline
         if surfaceEvent then
             match display with
             | Some d ->
                 if m = ENDPOINT_CLOSED || procSerialAlive d.DisplaySerial = 0 then d.Closed <- true
                 elif m = 1 then gtSurfaceRequest d
             | None -> ()
-        elif m > 1 then gtHandle m
+        elif m > 1 then gtHandle irq m
         elif m = 1 then gtIrqs <- gtIrqs + 1
         gtSvc ()
         if w.DiagnosticRequests <> 0 then gtWaitersPoll ()
@@ -614,17 +661,27 @@ let private gtProcMain (w: GtProcWiring) =
 // endpoints and a buffer recipient are returned to the compositor.
 let gtStart (firmware: FwPort) (diagnostics: bool) (stallAt: int) : GtSurfacePort option =
     let did = if int64 intelMmio <> 0L then gpuPciDid else 0
-    let surface = intelDispOn = 1 && intelShadowBuf <> 0 && intelIsDgfx = 0
+    let eligible = intelDispOn = 1 && intelShadowBuf <> 0 && intelIsDgfx = 0
     if not (gtSupportsSurfaceCommands did) then
         if diagnostics && did <> 0 then putS "[GT] init FAILED: no supported GT record\n"
         None
-    elif not surface && not diagnostics then None
+    elif not eligible && not diagnostics then None
     else
+        // The desktop keeps drawing during a blit. Only the opt-in, ordered
+        // hardware proof maps the canonical shadow directly into the GT.
+        let snapshot =
+            if not eligible then 0
+            elif stallAt <> 0 then intelShadowBuf
+            else bufAlloc (intelShadowStride * intelModeH)
+        // Serial zero is the kernel. Keep the fixed DMA backing pinned even
+        // if both endpoint owners die before the device retires a command.
+        let surface = snapshot <> 0 && bufIsContig snapshot = 1 && bufShareTo snapshot 0 = 1
+        if not surface && snapshot <> 0 && snapshot <> intelShadowBuf then bufRelease snapshot
         let target =
             if not surface then None
             else
                 Some
-                    { Shadow = intelShadowBuf; Pitch = intelShadowStride * 1<bytes>; Width = intelModeW; Height = intelModeH
+                    { Shadow = snapshot; Pitch = intelShadowStride * 1<bytes>; Width = intelModeW; Height = intelModeH
                       Scanout0 = dmaOfPaddr (paddrOf (intelBufPhys 0)); Scanout1 = dmaOfPaddr (paddrOf (intelBufPhys 1))
                       ScanoutPitch = intelFbStride * 1<bytes>; ScanoutPages = intelFbPages
                       Tiling = if intelTiling = planeTileX then 1 elif intelTiling = planeTileY then 2 else 0 }
@@ -637,7 +694,7 @@ let gtStart (firmware: FwPort) (diagnostics: bool) (stallAt: int) : GtSurfacePor
         let request = if surface then bufAlloc gtSurfaceRequestBytes else 0
         let serial = bufMe ()
         let identity =
-            if h = 0 || (diagnostics && req = 0) || (surface && (request = 0 || int64 cmdTx = 0L || int64 doneRx = 0L)) then 0L<procidentity>
+            if not (surface || diagnostics) || h = 0 || (diagnostics && req = 0) || (surface && (request = 0 || int64 cmdTx = 0L || int64 doneRx = 0L)) then 0L<procidentity>
             else
                 gpuBoInit ()
                 gtDev <- gpuDevRegister GPU_DEV_IGPU_INTEL GPU_DF_SYS_COHERENT
@@ -670,6 +727,9 @@ let gtStart (firmware: FwPort) (diagnostics: bool) (stallAt: int) : GtSurfacePor
                     gtProcMain
         if h <> 0 then bufRelease h
         if int64 identity = 0L then
+            if surface then
+                bufCancelGrant snapshot 0
+                if snapshot <> intelShadowBuf then bufRelease snapshot
             let _ = endpointRevoke cmdCtl
             let _ = endpointRevoke doneCtl
             if request <> 0 then bufRelease request
@@ -679,13 +739,16 @@ let gtStart (firmware: FwPort) (diagnostics: bool) (stallAt: int) : GtSurfacePor
             if diagnostics then
                 gtReqRing <- req
                 gtProcPid <- int (procIdentityPid identity)
-            if surface then Some { Commands = cmdTx; Completions = doneRx; Request = request } else None
+            if surface then
+                Some { Commands = cmdTx; Completions = doneRx; Worker = int (int64 identity >>> 32)
+                       Snapshot = snapshot; Request = request }
+            else None
 
 // Move the reusable request buffer to the worker, which moves it back after
 // retirement. Endpoint closure is not evidence that dispatched DMA stopped.
-let private gtcSurfaceCall (port: GtSurfacePort) op a b sx sy x y w h =
+let private gtcSurfaceSend (port: GtSurfacePort) op a b sx sy x y w h =
     let worker = endpointReceiverForSend port.Commands
-    if worker <= 0 then 0
+    if worker <= 0 || worker <> port.Worker then 0
     elif op = gtSurfaceCopyOp && bufShareTo a worker <> 1 then 0
     else
         let request = bufAddrPtr port.Request
@@ -706,13 +769,42 @@ let private gtcSurfaceCall (port: GtSurfacePort) op a b sx sy x y w h =
             bufReclaim port.Request worker
             if op = gtSurfaceCopyOp then bufCancelGrant a worker
             0
-        else
-            let doneStatus = syncUntil (endpointRecvEvent port.Completions) deadlineNever
-            if doneStatus = ENDPOINT_CLOSED || bufTakeFrom port.Request worker <> 1 then
-                // Keep the scanout and backing pinned if the owner vanished
-                // without publishing that this operation's DMA had stopped.
-                syncUntil Never deadlineNever
-            else doneStatus
+        else 1
+
+let gtcPresentEvent (port: GtSurfacePort) = endpointRecvEvent port.Completions
+
+// A completion without the returned grant cannot certify quiescence.
+let gtcSurfaceComplete (port: GtSurfacePort) status =
+    if status < 0 || bufTakeFrom port.Request port.Worker <> 1 then ENDPOINT_CLOSED
+    else status
+
+let gtcQueuePresent (port: GtSurfacePort) slot x y w h =
+    let stride = intelShadowStride * 1<bytes>
+    let off = (y * intelShadowStride + x * 4) * 1<bytes>
+    let dst = kAdd (bufAddrPtr port.Snapshot) off
+    kCopyRows dst stride (kAdd intelShadow off) stride (w * 4<bytes>) h
+    gtcSurfaceSend port gtSurfacePresentOp slot 0 0 0 x y w h
+
+// Synchronous operations are confined to the hardware proof, including
+// its injected 200ms hang. No timeout or endpoint death returns a buffer
+// to the allocator, nor permits a second use of that request or shadow.
+[<PerProc>]
+let mutable gtcProofLost = false
+
+let private gtcSurfaceCall (port: GtSurfacePort) op a b sx sy x y w h =
+    let copy = op = gtSurfaceCopyOp
+    if gtcProofLost || port.Snapshot <> intelShadowBuf || (copy && bufShareTo a 0 <> 1) then 0
+    else
+        let status =
+            if gtcSurfaceSend port op a b sx sy x y w h <> 1 then 0
+            else
+                let reply = syncUntil (gtcPresentEvent port) (deadlineInMs 1000L<ms>)
+                gtcSurfaceComplete port reply
+        if status = ENDPOINT_CLOSED then
+            gtcProofLost <- true
+            putS "[GT-D] proof lost completion; DMA backing quarantined\n"
+        elif copy then bufCancelGrant a 0
+        status
 
 let gtcSurfaceFill port x y w h color =
     gtcSurfaceCall port gtSurfaceFillOp color 0 0 0 x y w h

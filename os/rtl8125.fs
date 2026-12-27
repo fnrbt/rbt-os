@@ -58,11 +58,10 @@ type RtlState =
       rtlFeatures: int[]
       rtlTsoSegs: int[]
       rtlRxCsumOk: int[]
-      rtlIrqPend: int[]
-      rtlWdPend: int[]
-      rtlWdIrq: int[]
+      rtlIntx: int[]
+      rtlRearmDeadline: Deadline[]
+      rtlLinkWait: Event option[]
       rtlLost: int[]
-      rtlEvVal: int[]
       rtlBar: MmioBase[]
       rtlIrq: IrqWait[]
       rtlTxDesc: KPtr[]
@@ -313,7 +312,9 @@ let rtlCheckLink (s: RtlState) (d: int) =
     let st = if s.rtlGigabit.[d] then rtlR8 s d rtlPhyStatus else rtlR16 s d rtlPhyStatus
     let up = if st <> 0xFF && st <> 0xFFFF && not s.rtlFailed.[d] && st &&& phyStsLink <> 0 then 1 else 0
     let mbps = if up = 1 then rtlSpeedOf s st else 0
-    if (up <> s.rtlLink.[d] || mbps <> s.rtlMbps.[d]) && ndDrvLink s.rtlEvtRing.[d] up mbps = 1 then
+    let changed = up <> s.rtlLink.[d] || mbps <> s.rtlMbps.[d]
+    s.rtlLinkWait.[d] <- if changed then ndLinkWait s.rtlEvtRing.[d] up mbps else None
+    if changed && s.rtlLinkWait.[d].IsNone then
         rtlTag s d
         if up = 1 then
             putS "link up "
@@ -590,7 +591,9 @@ let rtlTxPump (s: RtlState) (d: int) =
         s.rtlTxPending.[d] <- 0
         n <- n + rtlTxSendOrDrop s d h
         if s.rtlTxPending.[d] <> 0 then go <- 0
-    while go = 1 do
+    let mutable budget = rtlRingSize
+    while go = 1 && budget > 0 do
+        budget <- budget - 1
         let h = ringTryRead ring
         if h <= 0 then go <- 0
         elif bufTake h = 1 then
@@ -663,7 +666,7 @@ let rtlRxPoll (s: RtlState) (d: int) =
 // ============================================================================
 // irqWaitAlloc installs the shared counted wake stub.
 
-// fw_cfg opt/fsc/rtl_irq: highest interrupt mode (0 INTx/poll, 1 MSI, 2 MSI-X)
+// fw_cfg opt/fsc/rtl_irq: highest interrupt mode (0 INTx, 1 MSI, 2 MSI-X)
 let private rtlIrqLimit () =
     let key = fwcfgFind "opt/fsc/rtl_irq"
     if key = 0 then 2
@@ -672,7 +675,7 @@ let private rtlIrqLimit () =
         let c = fwcfgByte ()
         if c >= 48 && c <= 50 then c - 48 else 2
 
-let rtlSetupIrq lim (s: RtlState) (d: int) =
+let rtlSetupIrq acpi lim (s: RtlState) (d: int) =
     s.rtlIrq.[d] <- irqWaitAlloc ()
     let b = bdfOf s.rtlBus.[d] s.rtlDevN.[d] s.rtlFn.[d]
     if lim >= 2 && msixOn b then
@@ -681,49 +684,30 @@ let rtlSetupIrq lim (s: RtlState) (d: int) =
     elif lim >= 1 && msiProgram b (irqWaitVector s.rtlIrq.[d]) bspLapicId then
         pciIntxDisable b
         s.rtlIrqMode.[d] <- 1
-    else s.rtlIrqMode.[d] <- 0
-
-// No MSI: INTx through the IOAPIC (ACPI _PRT route); runs in the proc.
-let rtlSetupIntx acpi (s: RtlState) (d: int) =
-    let b = s.rtlBus.[d]
-    let dv = s.rtlDevN.[d]
-    let fn = s.rtlFn.[d]
-    let device = bdfOf b dv fn
-    let pin = pciRd8 device 0x3D<regoff>
-    let r = if pin >= 1 && pin <= 4 then pciIrqRoute acpi b dv pin else -1
-    let vec = int (irqWaitVector s.rtlIrq.[d])
-    if r < 0 then
-        rtlTag s d
-        putS "irq intx: no route, polling\n"
     else
-        let gsi = r &&& 0xFFFFFF
-        // The ISR writes a DWORD. On 8168 the high word is ISR (W1C):
-        // zero leaves all causes latched while clearing the 16-bit IMR.
-        let imr = if s.rtlGigabit.[d] then rtlIntrMask8168 else rtlIntrMask
-        irqWaitMask s.rtlIrq.[d] s.rtlBar.[d] (imr * 1<regoff>) 0
-        if ioapicRouteGsi gsi vec bspLapicId ((r >>> 24) &&& 1) ((r >>> 25) &&& 1) = 1 then
-            pciWr16 device 4<regoff> (pciRd16 device 4<regoff> &&& ~~~0x400)
+        let route = pciIntxRoute acpi b
+        if ioapicBindIntx route s.rtlIrq.[d] then
+            s.rtlIntx.[d] <- route
             s.rtlIrqMode.[d] <- 3
-            rtlEnableIrqs s d
+            pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
             rtlTag s d
             putS "irq intx gsi="
-            putd gsi
+            putd (route &&& 0xFFFFFF)
             nl ()
         else
             rtlTag s d
-            putS "irq intx: gsi not on the IOAPIC, polling\n"
+            putS "no usable interrupt route\n"
 
 let rtlPutIrqMode (s: RtlState) (d: int) =
     let m = s.rtlIrqMode.[d]
     if m = 2 then putS "msix"
     elif m = 1 then putS "msi"
-    elif m = 3 then putS "intx"
-    else putS "poll"
+    else putS "intx"
 
 // ============================================================================
 // Bring-up of driver slot d (BDF from the scan)
 // ============================================================================
-let rtlInitOne port limit (s: RtlState) (d: int) (bdf: Bdf) =
+let rtlInitOne port acpi limit (s: RtlState) (d: int) (bdf: Bdf) =
     s.rtlBus.[d] <- bdfBus bdf
     s.rtlDevN.[d] <- bdfDev bdf
     s.rtlFn.[d] <- bdfFn bdf
@@ -736,6 +720,9 @@ let rtlInitOne port limit (s: RtlState) (d: int) (bdf: Bdf) =
     s.rtlGigabit.[d] <- gigabit
     s.rtlFailed.[d] <- false
     s.rtlTxDeadline.[d] <- deadlineNever
+    s.rtlRearmDeadline.[d] <- deadlineNever
+    s.rtlIntx.[d] <- -1
+    s.rtlIrqMode.[d] <- 0
     rtlTag s d
     putS "probe "
     putx8 s.rtlBus.[d]; putc 58; putx8 s.rtlDevN.[d]; putc 46; putd s.rtlFn.[d]
@@ -775,13 +762,13 @@ let rtlInitOne port limit (s: RtlState) (d: int) (bdf: Bdf) =
             let ctl = ringCreate 16
             let evt = ringCreate 16
             let maps = if tx <> 0 && rx <> 0 && ctl <> 0 && evt <> 0 then rtlSetupRings s d else 0<dmabuf>
-            if dmaBufValid maps && ndDrvRegister port ndKindRtl8125 rtlCaps 1500 (int bdf) (rtlMacLo s d) (rtlMacHi s d) tx rx ctl evt = 1 then
+            if dmaBufValid maps then rtlSetupIrq acpi limit s d
+            if s.rtlIrqMode.[d] <> 0 && ndDrvRegister port ndKindRtl8125 rtlCaps 1500 (int bdf) (rtlMacLo s d) (rtlMacHi s d) tx rx ctl evt = 1 then
                 s.rtlTxRing.[d] <- tx
                 s.rtlRxRing.[d] <- rx
                 s.rtlCtlRing.[d] <- ctl
                 s.rtlEvtRing.[d] <- evt
                 s.rtlFeatures.[d] <- rtlCaps
-                rtlSetupIrq limit s d
                 pciEnable bdf true false true
                 rtlHwStart s d
                 rtlEnableIrqs s d
@@ -794,6 +781,8 @@ let rtlInitOne port limit (s: RtlState) (d: int) (bdf: Bdf) =
                 1
             else
                 if dmaBufValid maps then
+                    if s.rtlIntx.[d] >= 0 then ioapicUnbindIntx s.rtlIntx.[d] s.rtlIrq.[d]
+                    irqWaitFree s.rtlIrq.[d] true |> ignore
                     for i in 0 .. rtlRingSize - 1 do bufRelease (rtlMapGet s s.rtlRxMap.[d] i)
                     dmaFree s.rtlTxDma.[d]
                     dmaFree s.rtlRxDma.[d]
@@ -801,10 +790,10 @@ let rtlInitOne port limit (s: RtlState) (d: int) (bdf: Bdf) =
                 ndDrvFreeRings tx rx ctl evt
                 0
 
-let private rtlInit port limit (s: RtlState) (devices: Bdf[]) count =
+let private rtlInit port acpi limit (s: RtlState) (devices: Bdf[]) count =
     let mutable i = 0
     while i < count do
-        if rtlInitOne port limit s s.rtlCount devices.[i] = 1 then s.rtlCount <- s.rtlCount + 1
+        if rtlInitOne port acpi limit s s.rtlCount devices.[i] = 1 then s.rtlCount <- s.rtlCount + 1
         i <- i + 1
     s.rtlCount
 
@@ -853,9 +842,7 @@ let private rtlRecover (s: RtlState) d =
         s.rtlTxHead.[d] <- 0
         s.rtlTxClean.[d] <- 0
         s.rtlRxNext.[d] <- 0
-        s.rtlIrqPend.[d] <- 0
-        s.rtlWdPend.[d] <- 0
-        s.rtlWdIrq.[d] <- s.rtlIrqs.[d]
+        s.rtlRearmDeadline.[d] <- deadlineNever
         if s.rtlFaultArm = -1 - d then s.rtlFaultArm <- 0
         s.rtlTxDeadline.[d] <- deadlineNever
         rtlHwStart s d
@@ -864,118 +851,64 @@ let private rtlRecover (s: RtlState) d =
         putS "MAC recovered\n"
     else
         let b = bdfOf s.rtlBus.[d] s.rtlDevN.[d] s.rtlFn.[d]
-        pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~4)
+        pciWr16 b 4<regoff> ((pciRd16 b 4<regoff> &&& ~~~4) ||| 0x400)
+        if s.rtlIntx.[d] >= 0 then ioapicUnbindIntx s.rtlIntx.[d] s.rtlIrq.[d]
+        s.rtlRearmDeadline.[d] <- deadlineNever
+        s.rtlTxDeadline.[d] <- deadlineNever
     rtlCheckLink s d
-    rtlTxPump s d
+    if s.rtlTxPending.[d] <> 0 then rtlTxPump s d
 
 // MSI/MSI-X fire on a rising edge of (IntrStatus & IntrMask): an event that
 // lands between our read and the W1C ack would stay pending with no new
 // message.  Like r8169 (rtl_irq_disable ... rtl_irq_enable), mask on entry and
 // unmask at the end, so anything still pending re-fires.
-let rtlService (s: RtlState) (d: int) =
-    if s.rtlIrqMode.[d] = 1 || s.rtlIrqMode.[d] = 2 then rtlMask s d 0
+let private rtlService (s: RtlState) d =
+    rtlMask s d 0
     let st = rtlIsr s d
     if st <> 0 then rtlAck s d st
     if st &&& intSysErr <> 0 then rtlRecover s d
     else
-        if st &&& intLinkChg <> 0 || s.rtlIrqMode.[d] = 0 then rtlCheckLink s d
-        let c = ringTryRead s.rtlCtlRing.[d]
-        if c > 0 then rtlControl s d c
+        if st &&& intLinkChg <> 0 then rtlCheckLink s d
         rtlRxPoll s d |> ignore
         rtlTxPump s d
-        if s.rtlIrqMode.[d] <> 0 then
-            // fault injection: once traffic flows, "forget" one unmask
-            if s.rtlFaultArm = 1 && s.rtlRxCount.[d] >= 16 then
-                s.rtlFaultArm <- 0
-                rtlTag s d
-                putS "fault: IMR re-enable dropped\n"
-            else rtlMask s d rtlIrqBits
+        if s.rtlFaultArm = 1 && s.rtlRxCount.[d] >= 16 then
+            s.rtlFaultArm <- 0
+            rtlTag s d
+            putS "fault: IMR re-enable dropped\n"
+        else rtlMask s d rtlIrqBits
+        // Flush the posted mask write before returning the shared line.
+        // Only a missing mask has an outstanding rearm deadline.
+        let imr = if s.rtlGigabit.[d] then rtlR16 s d rtlIntrMask8168 else rtlR32 s d rtlIntrMask
+        if imr &&& rtlIrqBits = rtlIrqBits then s.rtlRearmDeadline.[d] <- deadlineNever
+        elif deadlineIsNever s.rtlRearmDeadline.[d] then s.rtlRearmDeadline.[d] <- deadlineInMs 100L<ms>
 
-// Completed work the driver has not looked at: an RX descriptor handed back
-// (OWN clear), a sent TX descriptor not yet reclaimed, or a latched cause.
-let rtlWorkPending (s: RtlState) (d: int) =
+// OWN may change just as we unmask even if the interrupt was coalesced.
+let private rtlWorkPending (s: RtlState) d =
     let i = s.rtlRxNext.[d]
-    let rxo = kRd32 (rtlDesc s s.rtlRxDesc.[d] i) 0<bytes>
-    let rx = if rtlMapGet s s.rtlRxMap.[d] i <> 0 && rxo &&& rtlOwn = 0 then 1 else 0
     let c = s.rtlTxClean.[d]
-    let tx = if c <> s.rtlTxHead.[d] && (kRd32 (rtlDesc s s.rtlTxDesc.[d] c) 0<bytes> &&& rtlOwn) = 0 then 1 else 0
-    // a latched cause (link change, error) with no interrupt delivered is
-    // pending work too: the watchdog must catch a lost link interrupt
-    let st = if (rtlIsr s d &&& rtlIrqBits) <> 0 then 1 else 0
-    if rx = 1 || tx = 1 || st = 1 then 1 else 0
+    kRd32 (rtlDesc s s.rtlRxDesc.[d] i) 0<bytes> &&& rtlOwn = 0 ||
+    (c <> s.rtlTxHead.[d] && kRd32 (rtlDesc s s.rtlTxDesc.[d] c) 0<bytes> &&& rtlOwn = 0) ||
+    (s.rtlTxPending.[d] <> 0 && rtlTxFree s d > 0) || rtlIsr s d &&& rtlIrqBits <> 0
 
-// 100 ms tick: work that was already pending at the previous tick, with no
-// interrupt since, means an interrupt was lost.  Count it, say so, serve it.
-let rtlWatchdog (s: RtlState) (d: int) =
-    let p = rtlWorkPending s d
-    if p = 1 && s.rtlWdPend.[d] = 1 && s.rtlIrqs.[d] = s.rtlWdIrq.[d] then
-        s.rtlLost.[d] <- s.rtlLost.[d] + 1
-        rtlTag s d
-        putS "warn: lost interrupt (work pending 100 ms, no irq) lost="
-        putd s.rtlLost.[d]
-        nl ()
-        rtlService s d
-    s.rtlWdPend.[d] <- rtlWorkPending s d
-    s.rtlWdIrq.[d] <- s.rtlIrqs.[d]
-
-// An OWN bit that never clears is not a missed interrupt. Track progress
-// independently of IRQ traffic so busy RX cannot conceal a stalled TX queue.
 let private rtlTxWatchdog (s: RtlState) d =
-    rtlCheckLink s d
-    if s.rtlLink.[d] = 0 || s.rtlTxClean.[d] = s.rtlTxHead.[d] then s.rtlTxDeadline.[d] <- deadlineNever
-    elif deadlineIsNever s.rtlTxDeadline.[d] then s.rtlTxDeadline.[d] <- deadlineInMs 5000L<ms>
-    elif deadlinePassed s.rtlTxDeadline.[d] then
+    if deadlinePassed s.rtlTxDeadline.[d] then
         rtlTxReclaim s d
-        if not (deadlineIsNever s.rtlTxDeadline.[d]) then rtlRecover s d
+        if not (deadlineIsNever s.rtlTxDeadline.[d]) && s.rtlLink.[d] <> 0 then rtlRecover s d
+    if s.rtlFailed.[d] || s.rtlLink.[d] = 0 || s.rtlTxClean.[d] = s.rtlTxHead.[d] then
+        s.rtlTxDeadline.[d] <- deadlineNever
+    elif deadlineIsNever s.rtlTxDeadline.[d] then s.rtlTxDeadline.[d] <- deadlineInMs 5000L<ms>
 
-// A TX buf taken by the event: queue it (the pump sends it)
-let rtlTxAccept (s: RtlState) (d: int) (h: int) =
-    if s.rtlTxPending.[d] = 0 then s.rtlTxPending.[d] <- h
-    else
-        s.rtlTxDrops.[d] <- s.rtlTxDrops.[d] + 1
-        bufRelease h
-    1
-
-// Wrap functions must be PURE (tag the value only): syncBlock re-runs the
-// event's Wraps while holding schedLock, so a Wrap that wakes a proc (any
-// ringTryWriteWake) deadlocks the CPU on schedLock.  Handlers run after sync.
-let rtlEv (s: RtlState) (kind: int) (d: int) (v: int) =
-    s.rtlEvVal.[d * 4 + kind] <- v
-    (kind <<< 8) ||| d
-
-let rtlDevEvent (s: RtlState) (d: int) =
-    let work = Choose(Wrap(Recv s.rtlTxRing.[d], fun h -> rtlEv s 2 d h),
-                      Wrap(Recv s.rtlCtlRing.[d], fun c -> rtlEv s 3 d c))
-    if s.rtlIrqMode.[d] = 0 then work
-    else Choose(Wrap(WaitIrq s.rtlIrq.[d], fun _ -> rtlEv s 1 d 0), work)
-
-// What the event delivered, handled outside the scheduler lock
-let rtlDispatch (s: RtlState) (r: int) =
-    let kind = (r >>> 8) &&& 0xFF
-    let d = r &&& 0xFF
-    let v = s.rtlEvVal.[d * 4 + kind]
-    if kind = 1 then
-        s.rtlIrqs.[d] <- s.rtlIrqs.[d] + 1
-        s.rtlIrqPend.[d] <- 1
-    if kind = 2 && bufTake v = 1 then rtlTxAccept s d v |> ignore
-    if kind = 3 then rtlControl s d v
-
-// All devices' interrupts, TX rings and control rings
-let rtlEvent (s: RtlState) () =
-    let mutable e = rtlDevEvent s 0
-    let mutable d = 1
-    while d < s.rtlCount do
-        e <- Choose(rtlDevEvent s d, e)
-        d <- d + 1
-    e
-
-let rtlAnyPolled (s: RtlState) () =
-    let mutable r = 0
-    let mutable d = 0
-    while d < s.rtlCount do
-        if s.rtlIrqMode.[d] = 0 then r <- 1
-        d <- d + 1
-    r
+// A full hardware queue may already own a pending grant. Don't dequeue or
+// subscribe to more TX until a completion frees space. Cache the four
+// possible wait sets (at most two controllers).
+let private rtlEvent (s: RtlState) blocked =
+    let mutable evt = Never
+    for d in 0 .. s.rtlCount - 1 do
+        let tag = 2 + d
+        let ctl = RingReadable s.rtlCtlRing.[d]
+        let rings = if blocked &&& (1 <<< d) <> 0 then ctl else Choose(ctl, RingReadable s.rtlTxRing.[d])
+        evt <- Choose(Choose(Wrap(WaitIrq s.rtlIrq.[d], fun _ -> tag), rings), evt)
+    evt
 
 let private rtlProc (port, acpi, (devices, count, limit, fault)) =
     bufCapStrict ()
@@ -1009,11 +942,10 @@ let private rtlProc (port, acpi, (devices, count, limit, fault)) =
           rtlFeatures = Array.zeroCreate rtlMaxDevs
           rtlTsoSegs = Array.zeroCreate rtlMaxDevs
           rtlRxCsumOk = Array.zeroCreate rtlMaxDevs
-          rtlIrqPend = Array.zeroCreate rtlMaxDevs
-          rtlWdPend = Array.zeroCreate rtlMaxDevs
-          rtlWdIrq = Array.zeroCreate rtlMaxDevs
+          rtlIntx = Array.zeroCreate rtlMaxDevs
+          rtlRearmDeadline = Array.zeroCreate rtlMaxDevs
+          rtlLinkWait = Array.create rtlMaxDevs None
           rtlLost = Array.zeroCreate rtlMaxDevs
-          rtlEvVal = Array.zeroCreate (rtlMaxDevs * 4)
           rtlBar = Array.zeroCreate rtlMaxDevs
           rtlIrq = Array.zeroCreate rtlMaxDevs
           rtlTxDesc = Array.zeroCreate rtlMaxDevs
@@ -1023,47 +955,55 @@ let private rtlProc (port, acpi, (devices, count, limit, fault)) =
           rtlTxDma = Array.zeroCreate rtlMaxDevs
           rtlRxDma = Array.zeroCreate rtlMaxDevs
         }
-    let n = rtlInit port limit s devices count
+    let n = rtlInit port acpi limit s devices count
     if fault = 1 then putS "[RTL8125] fault injection armed: one IMR re-enable will be dropped\n"
-    let mutable d = 0
-    while d < n do
-        if s.rtlIrqMode.[d] = 0 then rtlSetupIntx acpi s d
-        rtlCheckLink s d
-        d <- d + 1
     if n > 0 then
+        for d in 0 .. n - 1 do rtlCheckLink s d
         putS "[RTL8125] driver running devices="
         putd n
         nl ()
-        let evt = rtlEvent s ()
-        // Polling and the interrupt watchdog have independent deadlines.
-        let polled = rtlAnyPolled s ()
-        let mutable nextPoll = if polled = 1 then deadlineInMs 2L<ms> else deadlineNever
-        let mutable nextWatchdog = deadlineInMs 100L<ms>
-        let mutable running = 1
-        while running = 1 do
-            let next = deadlineEarliest nextPoll nextWatchdog
-            let r = Proc.syncUntil evt next
-            if r > 0 then rtlDispatch s r
-            let pollTick = deadlinePassed nextPoll
-            let watchdogTick = deadlinePassed nextWatchdog
-            if pollTick then nextPoll <- deadlineInMs 2L<ms>
-            if watchdogTick then nextWatchdog <- deadlineInMs 100L<ms>
-            let mutable k = 0
-            while k < n do
-                if s.rtlFailed.[k] then
-                    if watchdogTick then rtlCheckLink s k
-                    if s.rtlTxPending.[k] <> 0 then rtlTxPump s k
-                elif s.rtlIrqMode.[k] = 0 then
-                    if pollTick || r <> NOT_READY then rtlService s k
-                elif s.rtlIrqPend.[k] = 1 then
-                    s.rtlIrqPend.[k] <- 0
-                    rtlService s k
+        let waits = Array.init (1 <<< n) (fun mask -> rtlEvent s mask)
+        let mutable wake = 0
+        while true do
+            let mutable next = deadlineNever
+            let mutable blocked = 0
+            let mutable more = false
+            for d in 0 .. n - 1 do
+                let irq = wake = 2 + d || irqConsume s.rtlIrq.[d]
+                if irq then s.rtlIrqs.[d] <- s.rtlIrqs.[d] + 1
+                if s.rtlLinkWait.[d].IsSome then rtlCheckLink s d
+                let c = ringTryRead s.rtlCtlRing.[d]
+                if c > 0 && not s.rtlFailed.[d] then rtlControl s d c
+                elif c > 0 then rtlSendStats s d
+                if s.rtlFailed.[d] then rtlTxPump s d
                 else
-                    // TX/control wake: only push TX; RX is the interrupt's job
-                    if r <> NOT_READY then rtlTxPump s k
-                    if watchdogTick then rtlWatchdog s k
-                if watchdogTick && not s.rtlFailed.[k] then rtlTxWatchdog s k
-                k <- k + 1
+                    let missed = not irq && deadlinePassed s.rtlRearmDeadline.[d]
+                    if missed then
+                        s.rtlLost.[d] <- s.rtlLost.[d] + 1
+                        rtlTag s d
+                        putS "warn: lost interrupt (unmask timeout) lost="
+                        putd s.rtlLost.[d]
+                        nl ()
+                        s.rtlRearmDeadline.[d] <- deadlineNever
+                    if irq || missed || (deadlineIsNever s.rtlRearmDeadline.[d] && rtlWorkPending s d) then
+                        rtlService s d
+                    else rtlTxPump s d
+                    if not s.rtlFailed.[d] then
+                        if irq && s.rtlIntx.[d] >= 0 then ioapicRearmIntx s.rtlIntx.[d] s.rtlIrq.[d]
+                        rtlTxWatchdog s d
+                    if not s.rtlFailed.[d] && deadlineIsNever s.rtlRearmDeadline.[d] && rtlWorkPending s d then more <- true
+                if s.rtlTxPending.[d] <> 0 then blocked <- blocked ||| (1 <<< d)
+                next <- deadlineEarliest next (deadlineEarliest s.rtlTxDeadline.[d] s.rtlRearmDeadline.[d])
+            if more then
+                wake <- 0
+                yieldProc ()
+            else
+                let mutable evt = waits.[blocked]
+                for d in 0 .. n - 1 do
+                    match s.rtlLinkWait.[d] with
+                    | Some e -> evt <- Choose(e, evt)
+                    | None -> ()
+                wake <- syncUntil evt next
 
 let rtlBoot port acpi =
     let entry = rtlFind () |> Option.map (fun (devices, count) ->

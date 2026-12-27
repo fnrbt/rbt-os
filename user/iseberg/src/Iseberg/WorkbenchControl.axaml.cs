@@ -24,7 +24,8 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
 {
     private readonly string[] startupFiles;
     private readonly string? settingsFilePath;
-    private readonly DispatcherTimer outputTimer;
+    private const int OutputChanged = 1, StateChanged = 2, EditChanged = 4, ExternalChanged = 8, ProgressChanged = 16;
+    private int pendingUiRefresh;
     private readonly DispatcherTimer autoSaveTimer;
     private readonly DispatcherTimer completionTimer;
     private readonly DispatcherTimer persistenceTimer;
@@ -108,9 +109,16 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
         ScriptEditorControl.CompletionProvider = new WorkbenchCompletionProvider(this);
         ScriptEditorControl.ErrorOccurred += async (_, error) => await ReportErrorAsync(error.Operation, error.Exception);
         CommandForm.CommandChanged += RefreshState;
+        Workbench.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(WorkbenchModel.SelectedSession)) SchedulePersistence();
+        };
         Workbench.Sessions.CollectionChanged += (_, e) =>
         {
-            foreach (var session in e.OldItems?.OfType<SessionModel>() ?? [])
+            if (windowClosed) return;
+            var removed = e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset
+                ? debuggerHandlers.Keys.ToArray() : e.OldItems?.OfType<SessionModel>() ?? [];
+            foreach (var session in removed)
             {
                 Scripting.Remove(session);
                 DetachDebugger(session);
@@ -126,6 +134,16 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
             {
                 session.Engine.ConfigureIseObjectModel(Scripting);
                 AttachDebugger(session);
+                session.OutputAvailable += OnOutput;
+                Action<ProgressUpdate> progressChanged = progress =>
+                {
+                    Interlocked.Exchange(ref session.PendingProgress, progress);
+                    RequestUiRefresh(ProgressChanged);
+                };
+                progressHandlers.Add(session, progressChanged);
+                session.Engine.ProgressChanged += progressChanged;
+                session.PropertyChanged += OnSessionPropertyChanged;
+                session.Files.CollectionChanged += OnFilesChanged;
                 Action<ShowCommandRequest> handler = request =>
                     Dispatcher.UIThread.Post(() => ShowConsoleCommand(session, request));
                 showCommandHandlers.Add(session, handler);
@@ -137,6 +155,8 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
                 commandErrorHandlers.Add(session, errorHandler);
                 session.Engine.CommandErrorRequested += errorHandler;
             }
+            TrackDocuments();
+            RequestUiRefresh(StateChanged | OutputChanged);
             RefreshIseMenus();
         };
         ScriptEditor.Options.IndentationSize = 4;
@@ -176,24 +196,19 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
             if (folding is not null) FoldingManager.Uninstall(folding);
             folding = null;
         };
-        outputTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
-        outputTimer.Tick += (_, _) => FlushOutput();
         autoSaveTimer = new DispatcherTimer();
         autoSaveTimer.Tick += (_, _) =>
         {
-            if (autoSaving || closingInProgress) return;
-            autoSaveTask = AutoSaveAsync();
+            autoSaveTimer.Stop();
+            if (!windowClosed && !closingInProgress && !autoSaving) autoSaveTask = AutoSaveAsync();
         };
         persistenceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         persistenceTimer.Tick += async (_, _) =>
         {
-            if (!initialized || closingInProgress || restoringWorkbench) return;
-            await GuardAsync(async () =>
-            {
-                await SaveWorkbenchAsync();
-                if (TopLevel.GetTopLevel(this) is Window { IsActive: true }) await CheckExternalFilesAsync();
-            });
+            persistenceTimer.Stop();
+            if (!windowClosed && !closingInProgress) await GuardAsync(() => SaveWorkbenchAsync());
         };
+        externalChangeTimer.Tick += OnExternalChangeDeadline;
         AttachedToVisualTree += (_, _) => AttachHostWindow();
         DetachedFromVisualTree += (_, _) => DetachHostWindow();
         ScriptEditor.TextArea.AddHandler(KeyDownEvent, (_, e) =>
@@ -212,7 +227,15 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
             if (windowClosed) return;
             RefreshCaret();
         };
-        ScriptEditor.TextArea.Caret.PositionChanged += (_, _) => { completionTimer.Stop(); RefreshCaret(); };
+        ScriptEditor.TextArea.Caret.PositionChanged += (_, _) =>
+        {
+            completionTimer.Stop();
+            RefreshCaret();
+            SchedulePersistence();
+        };
+        ScriptEditor.TextArea.SelectionChanged += (_, _) => RequestUiRefresh(EditChanged);
+        ConsoleEditor.TextArea.SelectionChanged += (_, _) => RequestUiRefresh(EditChanged);
+        ConsoleEditor.TextChanged += (_, _) => RequestUiRefresh(EditChanged);
         ScriptEditor.TextArea.TextEntered += (_, e) => ScheduleCompletion(ScriptEditor, e.Text);
         ConsoleEditor.TextArea.TextEntered += (_, e) => ScheduleCompletion(ConsoleEditor, e.Text);
         ConsoleEditor.TextArea.Caret.PositionChanged += (_, _) => { completionTimer.Stop(); RefreshCaret(); };
@@ -270,13 +293,13 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
             if (!path.StartsWith("--", StringComparison.Ordinal))
                 await OpenFileAsync(path);
         ObjectDisposedException.ThrowIf(windowClosed, this);
-        outputTimer.Start();
-        if (hostingOptions.EnablePersistence) persistenceTimer.Start();
+        UpdateFileWatchers();
         await SaveWorkbenchAsync();
         IsEnabled = true;
         if (hostingOptions.ShowScriptPane) ScriptEditor.TextArea.Focus();
         else FocusConsoleInput();
         startupComplete = true;
+        ArmAutoSave();
         await OpenActivatedFilesAsync();
         if (hostingOptions.EnableUpdateChecks && settings.CheckForUpdates)
             Dispatcher.UIThread.Post(async () => await CheckForUpdatesAsync(automatic: true));
@@ -291,21 +314,6 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
     {
         var session = new SessionModel(name ?? $"PowerShell {++sessionNumber}", hostingOptions.SnippetDirectory);
         if (name is not null) sessionNumber = Math.Max(sessionNumber, int.Parse(name["PowerShell ".Length..]));
-        Action clear = () => Dispatcher.UIThread.Post(() =>
-        {
-            if (!windowClosed) session.ClearOutput();
-        });
-        Action<ProgressUpdate> progressChanged = progress => Dispatcher.UIThread.Post(() =>
-        {
-            if (windowClosed || session != displayedSession) return;
-            ProgressPanel.IsVisible = !progress.Completed;
-            ProgressText.Text = progress.Activity + " - " + progress.Status;
-            ScriptProgress.IsIndeterminate = progress.Percent < 0;
-            ScriptProgress.Value = Math.Max(0, progress.Percent);
-        });
-        sessionUiHandlers.Add(session, (clear, progressChanged));
-        session.Engine.ConsoleCleared += clear;
-        session.Engine.ProgressChanged += progressChanged;
         Workbench.Sessions.Add(session);
         Workbench.SelectedSession = session;
         if (createDocument) NewFile();
@@ -371,7 +379,12 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
         RenderDebugger();
         completionNotice = null;
         SetCommandModules();
-        if (next is null) return;
+        if (next is null)
+        {
+            DisplayFile();
+            RefreshState();
+            return;
+        }
         ConsoleEditor.Document = next.ConsoleDocument;
         ConsoleEditor.TextArea.ReadOnlySectionProvider = next.Console;
         ConsoleEditor.CaretOffset = Math.Min(next.ConsoleCaretOffset, next.ConsoleDocument.TextLength);
@@ -398,7 +411,52 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
         RefreshState();
     }
 
+    private void OnOutput() => RequestUiRefresh(OutputChanged);
+
+    private void RequestUiRefresh(int changes)
+    {
+        if (Interlocked.Or(ref pendingUiRefresh, changes) == 0)
+            Dispatcher.UIThread.Post(ProcessUiRefresh, DispatcherPriority.Background);
+    }
+
+    private void ProcessUiRefresh()
+    {
+        // Clear before draining: a concurrent producer must be able to schedule the next batch.
+        var changes = Interlocked.Exchange(ref pendingUiRefresh, 0);
+        if (windowClosed) return;
+        if ((changes & OutputChanged) != 0) DrainOutput();
+        if ((changes & ProgressChanged) != 0)
+            foreach (var session in Workbench.Sessions)
+            {
+                var progress = Interlocked.Exchange(ref session.PendingProgress, null);
+                if (progress is null || session != displayedSession) continue;
+                ProgressPanel.IsVisible = !progress.Completed;
+                ProgressText.Text = progress.Activity + " - " + progress.Status;
+                ScriptProgress.IsIndeterminate = progress.Percent < 0;
+                ScriptProgress.Value = Math.Max(0, progress.Percent);
+            }
+        if ((changes & StateChanged) != 0)
+        {
+            RefreshState();
+            foreach (var session in Workbench.Sessions)
+                if (session.PendingRunspaceRefresh) _ = RefreshChangedRunspaceAsync(session);
+            ResumeExternalChecks();
+        }
+        else if ((changes & EditChanged) != 0)
+        {
+            UpdateMenuState();
+            RefreshCaret();
+        }
+        if ((changes & ExternalChanged) != 0) ScheduleExternalCheck();
+    }
+
     private void FlushOutput()
+    {
+        DrainOutput();
+        RefreshState();
+    }
+
+    private void DrainOutput()
     {
         foreach (var session in Workbench.Sessions)
         {
@@ -407,10 +465,13 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
                 if (Completion?.TextArea == ConsoleEditor.TextArea) Completion.Close();
                 ConsoleEditor.TextArea.TextView.Redraw();
                 ConsoleEditor.ScrollToEnd();
-                Dispatcher.UIThread.Post(() => ConsoleEditor.ScrollToEnd(), DispatcherPriority.Render);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!windowClosed && displayedSession == session) ConsoleEditor.ScrollToEnd();
+                }, DispatcherPriority.Render);
             }
+            if (session.HasPendingOutput) RequestUiRefresh(OutputChanged);
         }
-        RefreshState();
     }
 
     private async void AnalyzeScript()
@@ -473,7 +534,7 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
             if (Completion?.TextArea == ConsoleEditor.TextArea) Completion.Close();
             displayedSession?.Console.HidePrompt();
         }
-        else displayedSession?.FlushOutput();
+        else displayedSession?.RefreshPrompt();
         StatusText.Text = state switch
         {
             SessionState.Ready => completionNotice ?? updateNotice ?? UiText.Get("Ready"),
@@ -662,7 +723,6 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
                 break;
         }
         if (action is "Copy" or "Cut" or "Paste" or "Undo" or "Redo" or "SelectAll") FocusInput(editTarget);
-        if (initialized && !closingInProgress && !windowClosed) await SaveWorkbenchAsync();
     }
 
     private async Task PickFilesAsync()
@@ -1216,14 +1276,13 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
         autoSaving = true;
         try
         {
-            await GuardAsync(async () =>
-            {
-                foreach (var session in Workbench.Sessions.ToArray())
-                    foreach (var tab in session.Files.ToArray())
-                        await recovery.SaveAsync(tab.RecoveryId, tab.File, session.Name);
-            });
+            var batch = pendingRecovery.ToArray();
+            pendingRecovery.Clear();
+            foreach (var tab in batch)
+                if (trackedDocuments.TryGetValue(tab, out var tracked))
+                    await GuardAsync(() => recovery.SaveAsync(tab.RecoveryId, tab.File, tracked.Owner.Name));
         }
-        finally { autoSaving = false; }
+        finally { autoSaving = false; ArmAutoSave(); }
     }
 
     private Task ShowCompletionAsync() => RequestCompletionAsync(editTarget == ConsoleEditor ? ConsoleEditor : ScriptEditor);
@@ -1245,7 +1304,11 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
 
     private async Task<CompletionSet?> GetCompletionAsync(SessionModel session, string text, int caret, CancellationToken cancellationToken = default)
     {
-        completionNotice = null;
+        if (completionNotice is not null)
+        {
+            completionNotice = null;
+            RequestUiRefresh(StateChanged);
+        }
         completionPending = true;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(settings.IntelliSenseTimeoutSeconds));
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellationToken);
@@ -1311,11 +1374,7 @@ public sealed partial class WorkbenchControl : UserControl, IAsyncDisposable
         WorkbenchStatusBar.IsVisible = hostingOptions.ShowStatusBar;
         SessionTabs.IsVisible = hostingOptions.ShowSessionTabs && Workbench.ShowSessionTabs;
         autoSaveTimer.Stop();
-        if (hostingOptions.EnablePersistence && settings.AutoSaveMinutes > 0 && initialized)
-        {
-            autoSaveTimer.Interval = TimeSpan.FromMinutes(settings.AutoSaveMinutes);
-            autoSaveTimer.Start();
-        }
+        ArmAutoSave();
         AnalyzeScript();
         ApplyAppearance();
         ZoomSlider.Value = settings.Zoom;

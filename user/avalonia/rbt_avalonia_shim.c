@@ -7,30 +7,20 @@
  *   - rbt_surface_present(x, y, w, h)
  *   - rbt_surface_set_title(utf8, len)
  *   - rbt_surface_poll_input(out_scalar, out_mods)
+ *   - rbt_surface_wait(timeout_ms), rbt_surface_wake()
  *   - rbt_caprpc_call(...)
  *   - rbt_caprpc_read_resp(offset, out_buf, out_cap)
  *   - rbt_surface_shutdown()
  *
  * Wire ABI matches os/raw_surface.fs and os/chan.fs (RBT_SYS_CHAN_* syscalls).
  */
-#include <stddef.h>
-#include <stdint.h>
-
-/* Ring-3 capability syscall numbers (rbt-os UserProcess ABI). */
-#define RBT_SYS_CHAN_SEND     0x1032L
-#define RBT_SYS_CHAN_RECV     0x1033L
-#define RBT_SYS_CHAN_POLL     0x1034L
+#include "../dotnet-pal/rbt_pal.h"
 
 /* OsChan poll readiness bits (matches os/chan.fs). */
 #define RBT_CHAN_POLL_READABLE 1L
-#define RBT_CHAN_POLL_WRITABLE 2L
 #define RBT_CHAN_POLL_CLOSED   4L
-
-/* Error codes matching user/libc/PalHost.fs. */
-#define RBT_EPERM             (-1L)
-#define RBT_EAGAIN            (-11L)
-#define RBT_ENOMEM            (-12L)
-#define RBT_EINVAL            (-22L)
+#define RBT_CHAN_POLL_FUTEX   16L
+#define RBT_EINTR              4
 
 /* Channel message tags (Guest <-> Host). */
 #define RBT_MSG_PRESENT       1U
@@ -44,21 +34,6 @@
 #define RBT_CAPRPC_BUF_CAP    (1024U * 1024U)
 #define RBT_CAPRPC_RX_CAP     (RBT_CAPRPC_BUF_CAP + 64U)
 #define RBT_CAPRPC_TX_CAP     (RBT_CAPRPC_BUF_CAP + 64U)
-
-/* Exact 32-byte little-endian rbt_pal_surface_info_t ABI structure. */
-typedef struct rbt_pal_surface_info {
-    uint64_t fb_va;
-    uint32_t width;
-    uint32_t height;
-    uint32_t stride;
-    uint32_t format;
-    uint32_t size_bytes;
-    uint32_t flags;
-} rbt_pal_surface_info_t;
-
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(rbt_pal_surface_info_t) == 32U, "rbt_pal_surface_info_t must be 32 bytes");
-#endif
 
 typedef struct rbt_input_evt {
     int32_t scalar;
@@ -84,20 +59,12 @@ static rbt_surface_state_t g_state;
 static uint8_t g_rpc_resp_buf[RBT_CAPRPC_BUF_CAP];
 static uint8_t g_rpc_rx_tmp[RBT_CAPRPC_RX_CAP];
 static uint8_t g_rpc_tx_buf[RBT_CAPRPC_TX_CAP];
-static volatile int g_tx_lock;
-static volatile int g_rx_lock;
-static volatile int g_rpc_call_lock;
+static uint32_t g_tx_lock;
+static uint32_t g_rx_lock;
+static uint32_t g_rpc_call_lock;
 static uint32_t g_rpc_next_id = 1U;
-
-static inline void spin_lock(volatile int *lock) {
-    while (__sync_lock_test_and_set(lock, 1)) {
-        __asm__ volatile("" ::: "memory");
-    }
-}
-
-static inline void spin_unlock(volatile int *lock) {
-    __sync_lock_release(lock);
-}
+static uint32_t g_ui_wake;
+static uint32_t g_rpc_wake;
 
 static inline int64_t rbt_syscall4(int64_t num, int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
     int64_t ret;
@@ -108,6 +75,33 @@ static inline int64_t rbt_syscall4(int64_t num, int64_t a0, int64_t a1, int64_t 
         : "a"(num), "D"(a0), "S"(a1), "d"(a2), "r"(r10)
         : "rcx", "r11", "memory");
     return ret;
+}
+
+/* Each consumer has one sticky notification. CHAN_POLL checks the word
+ * before parking on its address, including when the channel is empty. */
+static void notify(uint32_t *word) {
+    if (!__atomic_exchange_n(word, 1U, __ATOMIC_RELEASE))
+        (void)rbt_pal_futex_wake(word, 1);
+}
+
+static int64_t wait_rx(uint32_t *word, int64_t timeout_ns) {
+    return rbt_syscall4(RBT_SYS_CHAN_POLL, (int64_t)g_state.chan_handle,
+        RBT_CHAN_POLL_READABLE | RBT_CHAN_POLL_CLOSED | RBT_CHAN_POLL_FUTEX,
+        timeout_ns, (int64_t)(uintptr_t)word);
+}
+
+void rbt_surface_wake(void) {
+    notify(&g_ui_wake);
+}
+
+/* Return 1 for work/deadline, 0 for disconnect, negative for errors. */
+int rbt_surface_wait(int32_t timeout_ms) {
+    if (__atomic_exchange_n(&g_ui_wake, 0U, __ATOMIC_ACQUIRE))
+        return 1;
+    int64_t rc = wait_rx(&g_ui_wake, timeout_ms < 0 ? -1LL : (int64_t)timeout_ms * 1000000LL);
+    if (rc < 0)
+        return rc == -RBT_EINTR ? 1 : (int)rc;
+    return rc != RBT_CHAN_POLL_CLOSED;
 }
 
 static inline void wr_u32_le(uint8_t *dst, uint32_t val) {
@@ -152,7 +146,7 @@ static int send_chan_msg_vec(
         return -22;
 
     uint32_t total = hdr_len + body_len;
-    spin_lock(&g_tx_lock);
+    rbt_pal_mutex_lock(&g_tx_lock);
     for (uint32_t i = 0; i < hdr_len; i++)
         g_rpc_tx_buf[i] = hdr[i];
     for (uint32_t i = 0; i < body_len; i++)
@@ -164,7 +158,7 @@ static int send_chan_msg_vec(
         (int64_t)tag,
         (int64_t)(uintptr_t)g_rpc_tx_buf,
         (int64_t)total);
-    spin_unlock(&g_tx_lock);
+    rbt_pal_mutex_unlock(&g_tx_lock);
     return (rc >= 0L) ? 0 : -1;
 }
 
@@ -173,7 +167,7 @@ static int send_chan_msg(uint32_t tag, const void *data, uint32_t len) {
 }
 
 /* Caller holds g_rx_lock. Returns 0 on idle/ok, <0 on closed/error. */
-static int drain_rx_locked(void) {
+static int drain_rx_locked(int for_rpc) {
     if (!g_state.initialized)
         return -1;
 
@@ -185,11 +179,11 @@ static int drain_rx_locked(void) {
             (int64_t)(uintptr_t)&tag,
             (int64_t)(uintptr_t)g_rpc_rx_tmp,
             (int64_t)sizeof(g_rpc_rx_tmp));
-        if (rc == RBT_EAGAIN) {
+        if (rc == -RBT_EAGAIN) {
             return 0;
         }
         if (rc < 0L) {
-            if (rc == RBT_ENOMEM) {
+            if (rc == -RBT_ENOMEM) {
                 return -12;
             }
             return -1;
@@ -202,6 +196,8 @@ static int drain_rx_locked(void) {
                 g_state.input_q[qi].scalar = (int32_t)rd_u32_le(g_rpc_rx_tmp + 0);
                 g_state.input_q[qi].mods = (int32_t)rd_u32_le(g_rpc_rx_tmp + 4);
                 g_state.input_head = next;
+                if (for_rpc)
+                    notify(&g_ui_wake);
             }
         } else if (tag == RBT_MSG_CAPRPC_RESP && len >= 20U) {
             uint32_t req_id = rd_u32_le(g_rpc_rx_tmp + 0);
@@ -222,12 +218,12 @@ static int drain_rx_locked(void) {
             g_state.resp_len = plen;
             g_state.resp_avail = avail;
             g_state.resp_ready = 1;
+            if (!for_rpc)
+                notify(&g_rpc_wake);
         }
     }
     return 0;
 }
-
-extern int rbt_pal_surface_map(uint64_t surface_cap, rbt_pal_surface_info_t *out_info);
 
 int rbt_surface_init(uint64_t surface_cap, uint64_t chan_cap, rbt_pal_surface_info_t *out_info) {
     if (!out_info)
@@ -272,17 +268,17 @@ int rbt_surface_poll_input(int32_t *out_scalar, int32_t *out_mods) {
     *out_scalar = 0;
     *out_mods = 0;
 
-    spin_lock(&g_rx_lock);
-    int rc = drain_rx_locked();
+    rbt_pal_mutex_lock(&g_rx_lock);
+    int rc = g_state.input_head == g_state.input_tail ? drain_rx_locked(0) : 0;
     if (g_state.input_head != g_state.input_tail) {
         uint32_t qi = g_state.input_tail & (RBT_INPUT_QUEUE_CAP - 1U);
         *out_scalar = g_state.input_q[qi].scalar;
         *out_mods = g_state.input_q[qi].mods;
         g_state.input_tail++;
-        spin_unlock(&g_rx_lock);
+        rbt_pal_mutex_unlock(&g_rx_lock);
         return 1;
     }
-    spin_unlock(&g_rx_lock);
+    rbt_pal_mutex_unlock(&g_rx_lock);
     return rc;
 }
 
@@ -310,15 +306,15 @@ int rbt_caprpc_call(
     if (!g_state.initialized)
         return -1;
 
-    spin_lock(&g_rpc_call_lock);
+    rbt_pal_mutex_lock(&g_rpc_call_lock);
     uint32_t req_id = g_rpc_next_id++;
     if (req_id == 0U)
         req_id = g_rpc_next_id++;
 
-    spin_lock(&g_rx_lock);
+    rbt_pal_mutex_lock(&g_rx_lock);
     g_state.resp_ready = 0;
     g_state.resp_avail = 0U;
-    spin_unlock(&g_rx_lock);
+    rbt_pal_mutex_unlock(&g_rx_lock);
 
     uint8_t req_hdr[24];
     wr_u32_le(req_hdr + 0, req_id);
@@ -329,13 +325,20 @@ int rbt_caprpc_call(
 
     int send_rc = send_chan_msg_vec(RBT_MSG_CAPRPC_REQ, req_hdr, 24U, arg_buf, arg_len);
     if (send_rc != 0) {
-        spin_unlock(&g_rpc_call_lock);
+        rbt_pal_mutex_unlock(&g_rpc_call_lock);
         return send_rc;
     }
 
-    for (int attempt = 0; attempt < 9000; attempt++) {
-        spin_lock(&g_rx_lock);
-        int drain_rc = drain_rx_locked();
+    uint64_t start, now;
+    if (rbt_pal_clock_now_ns(&start) != 0) {
+        rbt_pal_mutex_unlock(&g_rpc_call_lock);
+        return -1;
+    }
+    const uint64_t deadline = start + 45000000000ULL;
+    for (;;) {
+        rbt_pal_mutex_lock(&g_rx_lock);
+        __atomic_store_n(&g_rpc_wake, 0U, __ATOMIC_RELAXED);
+        int drain_rc = drain_rx_locked(1);
         if (g_state.resp_ready && g_state.resp_req_id == req_id) {
             uint32_t plen = g_state.resp_len;
             uint32_t avail = g_state.resp_avail;
@@ -347,39 +350,35 @@ int rbt_caprpc_call(
                 out_buf[i] = g_rpc_resp_buf[i];
             }
             g_state.resp_ready = 0;
-            spin_unlock(&g_rx_lock);
-            spin_unlock(&g_rpc_call_lock);
+            rbt_pal_mutex_unlock(&g_rx_lock);
+            rbt_pal_mutex_unlock(&g_rpc_call_lock);
             return 0;
         }
-        spin_unlock(&g_rx_lock);
-        if (drain_rc < 0) {
-            spin_unlock(&g_rpc_call_lock);
-            return drain_rc;
+        rbt_pal_mutex_unlock(&g_rx_lock);
+        if (drain_rc < 0 || rbt_pal_clock_now_ns(&now) != 0) {
+            rbt_pal_mutex_unlock(&g_rpc_call_lock);
+            return drain_rc < 0 ? drain_rc : -1;
         }
-        int64_t ready = rbt_syscall4(
-            RBT_SYS_CHAN_POLL,
-            (int64_t)g_state.chan_handle,
-            RBT_CHAN_POLL_READABLE | RBT_CHAN_POLL_CLOSED,
-            5000000LL, /* 5 ms blocking wait in kernel scheduler */
-            0);
-        if (ready < 0L) {
-            spin_unlock(&g_rpc_call_lock);
+        if (now >= deadline) {
+            rbt_pal_mutex_unlock(&g_rpc_call_lock);
+            return -110;
+        }
+        int64_t ready = wait_rx(&g_rpc_wake, (int64_t)(deadline - now));
+        if ((ready < 0 && ready != -RBT_EINTR) || ready == RBT_CHAN_POLL_CLOSED) {
+            rbt_pal_mutex_unlock(&g_rpc_call_lock);
             return -1;
         }
     }
-
-    spin_unlock(&g_rpc_call_lock);
-    return -110;
 }
 
 /* Read bytes from the last completed CapRpc response buffer starting at offset. */
 int rbt_caprpc_read_resp(uint32_t offset, uint8_t *out_buf, uint32_t out_cap) {
     if (!out_buf && out_cap > 0U)
         return -22;
-    spin_lock(&g_rx_lock);
+    rbt_pal_mutex_lock(&g_rx_lock);
     uint32_t avail = g_state.resp_avail;
     if (offset >= avail) {
-        spin_unlock(&g_rx_lock);
+        rbt_pal_mutex_unlock(&g_rx_lock);
         return 0;
     }
     uint32_t copy_n = avail - offset;
@@ -388,7 +387,7 @@ int rbt_caprpc_read_resp(uint32_t offset, uint8_t *out_buf, uint32_t out_cap) {
     for (uint32_t i = 0; i < copy_n; i++) {
         out_buf[i] = g_rpc_resp_buf[offset + i];
     }
-    spin_unlock(&g_rx_lock);
+    rbt_pal_mutex_unlock(&g_rx_lock);
     return (int)copy_n;
 }
 

@@ -56,12 +56,15 @@ let private packedSamples (p: KPtr) =
 let private testProc (q: AudioClient, gate) =
     bufCapStrict ()
     let mutable st = status q 0
-    let mutable n = 0
-    while n < 100 && st <> 0<bufh> && (uacStatusField st uacOutField = 0 || uacStatusField st uacInField = 0) do
-        bufRelease (bufRaw st)
-        syncUntil Never (deadlineInMs 100L<ms>) |> ignore
-        n <- n + 1
-        st <- status q 0
+    let deadline = deadlineInMs 10000L<ms>
+    let events = endpointRecvEvent q.Events
+    let mutable waiting = true
+    while waiting && st <> 0<bufh> && (uacStatusField st uacOutField = 0 || uacStatusField st uacInField = 0) do
+        let e = syncUntil events deadline
+        if e < 0 then waiting <- false
+        elif e = uacReadyEvent then
+            bufRelease (bufRaw st)
+            st <- status q 0
     let ready = st <> 0<bufh> && uacStatusField st uacOutField = 1 && uacStatusField st uacInField = 1
                 && uacStatusField st uacHeadphoneField = 1 && uacStatusField st uacMicField = 1
                 && uacStatusField st uacRateField = 48000

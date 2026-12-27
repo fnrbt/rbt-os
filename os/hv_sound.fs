@@ -383,9 +383,10 @@ let private soundControl controller page chain scratch (streams: SoundStream[]) 
                                 s.Phase <- 1
                                 let drained = s.Input || soundAwaitDrain controller
                                 let limit = deadlineInMs 250L<ms>
+                                let complete = EndpointReadable s.Pipe.Complete
                                 while s.Count > 0 && not (deadlinePassed limit) do
                                     if soundFinish bq chain scratch s true then queues <- queues ||| (1 <<< q)
-                                    if s.Count > 0 then syncUntil Never (deadlineInMs 2L<ms>) |> ignore
+                                    if s.Count > 0 then syncUntil complete limit |> ignore
                                 if s.Count <> 0 then
                                     putS "[HV-SND] outstanding periods after release: "
                                     putd s.Count
@@ -420,6 +421,7 @@ let hvSoundProc ring up slot (port: HvSoundPort) =
         let mutable paused = 0
         let mutable live = true
         let mutable deadline = deadlineNever
+        let mutable events = command
         let stop input forget =
             let mutable active = false
             for s in streams do
@@ -435,7 +437,8 @@ let hvSoundProc ring up slot (port: HvSoundPort) =
             drained && playback && capture
         vioBackendSend up slot VIO_CODE_READY
         while live do
-            let x = syncUntil command deadline
+            let x = syncUntil events deadline
+            events <- command
             let m = hvRingUnpack x
             if m <> 0 then
                 let q = msgReadI64 m 0
@@ -484,10 +487,11 @@ let hvSoundProc ring up slot (port: HvSoundPort) =
                     if paused = 0 then
                         if soundFinish (soundQueue page q) chain scratch s true then irqs <- irqs ||| (1 <<< q)
                         if s.Count > 0 && (s.Pending.[s.First].Sent || s.Pending.[s.First].Handle = 0) then
-                            let next =
-                                if s.Phase = running && not s.Input && not (deadlinePassed s.ReturnAt) then s.ReturnAt
-                                else deadlineInMs 2L<ms>
-                            deadline <- deadlineEarliest deadline next
+                            if s.Phase = running && not s.Input && not (deadlinePassed s.ReturnAt) then
+                                deadline <- deadlineEarliest deadline s.ReturnAt
+                            elif s.Pending.[s.First].Sent then
+                                events <- Choose(events, EndpointReadable s.Pipe.Complete)
+                            else deadline <- deadlineInUs 0L<us>
                 if paused = 0 then
                     for q = 0 to captureQueue do
                         if q <> 1 && bqHasWork (soundQueue page q) = 1 then deadline <- deadlineInUs 0L<us>

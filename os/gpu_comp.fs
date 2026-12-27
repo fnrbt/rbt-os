@@ -12,7 +12,7 @@ module Graph = Composit.Desktop.Scene
 // Compositor (track J). A present shares one explicit buffer reference with
 // the provider; the client still owns its own reference. The GPU proc composes every
 // surface, back to front, over the desktop colour
-// into the draw buffer and presents the damaged box (a flip on Intel).  It
+// into the draw buffer and presents damaged regions (a flip on Intel). It
 // keeps each surface's current buf until the next present replaces it or
 // the surface is destroyed, so moves and overlaps recompose without the
 // client; the replaced buf is released right after the compose that stops
@@ -29,6 +29,7 @@ let GPU_SURF_CREATE  = 12
 let GPU_SURF_PRESENT = 13
 let GPU_SURF_MOVE    = 14
 let GPU_SURF_DESTROY = 15
+let GPU_SURF_PRESENT_ZC = 21
 let private drawSolids = 20
 let gpuSurfMax = 8
 let gpuSurfBg = 0x1E2430
@@ -57,8 +58,8 @@ let private frameInsets () =
     let theme = Composit.Shell.Theme.currentUiTheme ()
     let left, top = Composit.WindowDecorations.clientOffsetForTheme theme
     struct (left, top, theme.BorderWidth)
-let private gpuDesktopMaxW = 1600
-let private gpuDesktopMaxH = 900
+let private gpuDesktopMaxW = 3840
+let private gpuDesktopMaxH = 2160
 let private gpuDesktopStartX = 96
 let private gpuDesktopStartY = 96
 let private gpuDesktopWideStartW = 800
@@ -69,11 +70,6 @@ let private gpuWindowMin = 24
 // lock-free read of the timeline breadcrumb).  GT work itself goes by
 // message to gtReqRing.
 let gpuFenceSignaled (f: int) = gpuFenceDone f
-// Output service (J2: hotplug detect/report, a library run in this proc):
-// the GPU proc loop runs gpuOutServiceMaybe at least every gpuOutPeriodUs.
-// J2's code is called directly from here (no hooks): mdHpdService
-// (intel_hpd.fs) is a no-op unless the Intel hotplug service is on.
-let gpuOutPeriodUs = 20000
 // Graphics lanes are provisioned by the composer, not opened by handle
 // lookup. The client gets one transmit ticket and only its own receive
 // tickets, never the controller or the provider side of any lane.
@@ -172,6 +168,7 @@ type HostedOverlayAction =
 
 type HostedOverlay =
     { TopInset: int
+      PopupBounds: unit -> struct (int * int)
       Blit: int64 -> int -> int -> int -> int -> int -> unit
       Captures: int -> int -> bool
       Move: int -> int -> bool
@@ -180,8 +177,8 @@ type HostedOverlay =
       Resize: int -> int -> unit
       UpdateWindows: (int * string * bool)[] -> unit
       Tick: bool -> bool
-      OnBoot: unit -> GpuServerPort option
-      OnPoll: unit -> GpuServerPort option }
+      OnBoot: unit -> GpuServerPort option[]
+      Wakes: (Event * (int -> GpuServerPort option))[] }
 
 let gpuServerPortMoved (old: GpuServerPort) (port: GpuServerPort) =
     int64 old.Request = 0L ||
@@ -226,10 +223,22 @@ type private ParentSurface =
       Events: RecvEndpoint
       Sid: int
       mutable Serial: int
-      mutable Dirty: bool
+      mutable Dirty: KPtr
+      mutable Rejections: int
       mutable Open: bool
       mutable Focused: bool
-      Present: int -> bool }
+      Reply: RecvEndpoint
+      mutable InFlight: bool
+      mutable SentAt: int64<us>
+      mutable Blocked: Event
+      Present: int -> KPtr -> Event option }
+
+// The surface page holds eight 256-byte slots and a 64-byte request.
+// Its tail stores outgoing damage and each spare's outstanding repair;
+// a physical compositor uses the outgoing slot for the console instead.
+let private gpuDamageStorage surfaces = kAdd surfaces 2112<bytes>
+let private parentMarkDirty (p: ParentSurface) x0 y0 x1 y1 =
+    gpuRegionAdd p.Dirty x0 y0 x1 y1
 
 type private GpuSurfaceState = {
     Surfaces: KPtr
@@ -243,17 +252,27 @@ type private GpuSurfaceState = {
     ApplicationDesktop: bool
     Shell: DesktopShell option
     mutable DesktopWideFirst: bool
-    mutable RenderFailed: bool
+    mutable FrameMargin: int
+    mutable PopupRight: int
+    mutable PopupBottom: int
+    mutable MaxInputUs: int64
+    mutable MaxWorkUs: int64
+    mutable MaxPresentUs: int64
+    mutable NextReport: Deadline
     Frame: Server.Frame
     Cursor: Rbt.Renderer.Types.Framebuffer
     mutable Graph: Graph.Graph<int, SceneNode> option
     Desktop: CompositImage.Instance
+    FocusFollowsMouse: bool
     UiFonts: DesktopHost.UiFonts option
     mutable Chrome: DesktopHost.Chrome option
     mutable Layer: Shell.Layer option
     Overlay: HostedOverlay option
     mutable PendingAttach: GpuServerPort option
     mutable Hidden: int
+    mutable ControlMask: int
+    mutable FenceMask: int
+    mutable FenceEpoch: int64
     mutable WindowsChanged: bool
     mutable PointerX: int
     mutable PointerY: int
@@ -261,7 +280,6 @@ type private GpuSurfaceState = {
     mutable PointerHidden: bool
     mutable NextSerial: int
     mutable Composes: int
-    mutable OutputTick: int64
     mutable Released: int
     mutable Buttons: int
     mutable GrabSid: int
@@ -276,12 +294,19 @@ type private GpuSurfaceState = {
     mutable ConsoleMods: int
     mutable Connected: int
     mutable Reaped: int
+    mutable ReapWaiter: int
     mutable ConStore: KPtr
     mutable ConSid: int
     ConsoleOutput: SendEndpoint
 }
 
-let private gpuSurfaceState surfaces clients console renderer applicationDesktop parent width height shell uiFonts =
+let private gpuSurfaceState surfaces clients console renderer applicationDesktop (parent: ParentSurface option) width height shell uiFonts =
+    match parent with
+    | Some p ->
+        p.Dirty <- gpuDamageStorage surfaces
+        for i = 1 to 2 do
+            gpuRegionAdd (kAdd p.Dirty (i * gpuRegionBytes)) 0 0 width height
+    | None -> ()
     { Surfaces = surfaces
       Titles = Array.create gpuSurfMax ""
       Clients = clients
@@ -293,17 +318,27 @@ let private gpuSurfaceState surfaces clients console renderer applicationDesktop
       ApplicationDesktop = applicationDesktop
       Shell = shell
       DesktopWideFirst = false
-      RenderFailed = false
+      FrameMargin = 1
+      PopupRight = 0
+      PopupBottom = 0
+      MaxInputUs = 0L
+      MaxWorkUs = 0L
+      MaxPresentUs = 0L
+      NextReport = deadlineInMs 1000L<ms>
       Frame = Server.createFrame ()
       Cursor = Graph.cursor ()
       Graph = None
       Desktop = (match shell with Some app -> app.Server | None -> WM.builtin gpuSurfMax)
+      FocusFollowsMouse = (Composit.Shell.Theme.currentUiTheme ()).TabStyle = Composit.Shell.Theme.Wm2
       UiFonts = uiFonts
       Chrome = None
       Layer = None
       Overlay = None
       PendingAttach = None
       Hidden = 0
+      ControlMask = 0
+      FenceMask = 0
+      FenceEpoch = 0L
       WindowsChanged = true
       PointerX = 0
       PointerY = 0
@@ -311,7 +346,6 @@ let private gpuSurfaceState surfaces clients console renderer applicationDesktop
       PointerHidden = false
       NextSerial = 0
       Composes = 0
-      OutputTick = 0L
       Released = 0
       Buttons = 0
       GrabSid = -1
@@ -326,18 +360,11 @@ let private gpuSurfaceState surfaces clients console renderer applicationDesktop
       ConsoleMods = 0
       Connected = 0
       Reaped = 0
+      ReapWaiter = 0
       ConStore = kptrNull
       ConSid = -1
       ConsoleOutput = console }
 
-let private gpuOutServiceMaybe (state: GpuSurfaceState) audio =
-    let now = int64 (cycles ())
-    if now - state.OutputTick < int64 gpuOutPeriodUs * int64 tscPerUs then false
-    else
-        state.OutputTick <- now
-        if gpuBackend = 2 && mdCoreUp = 1 then mdHpdService audio
-        elif gpuBackend = 6 then intelScanoutService ()
-        true
 
 // Surface fields are 64-bit slots; int fields go through gpuSurfGet/Set,
 // field 8 (raw pixels, the console store) through gpuSurfGetK/SetK.
@@ -370,13 +397,12 @@ let private gpuBufferSize (state: GpuSurfaceState) s =
     else struct (gpuSurfGet state s 4, gpuSurfGet state s 5)
 
 let private gpuSurfaceFill (state: GpuSurfaceState) x y w h color =
-    if not state.RenderFailed then
-        match state.Parent with
-        | None -> state.RenderFailed <- not (gpuComposeFill state.Renderer x y w h color)
-        | Some parent ->
-            for row = y to y + h - 1 do
-                gpuFillSpanK (kAdd parent.Pixels ((row * state.Width + x) * 4<bytes>)) w color
-            parent.Dirty <- true
+    match state.Parent with
+    | None -> gpuFillRect x y w h color |> ignore
+    | Some parent ->
+        for row = y to y + h - 1 do
+            gpuFillSpanK (kAdd parent.Pixels ((row * state.Width + x) * 4<bytes>)) w color
+            if row &&& 63 = 63 then procCheckpoint () |> ignore
 
 let private gpuFillClipped state bx0 by0 bx1 by1 x y w h color =
     let struct (x0, y0, width, height) = Composit.ScenePolicy.clip bx0 by0 bx1 by1 x y w h
@@ -460,10 +486,9 @@ let private gpuBlitScatter (state: GpuSurfaceState) b stride x y ix0 iy0 ix1 iy1
             gpuCopySpanK dst src n
             col <- col + n
         if state.Parent.IsNone then gpuYieldPoint ()
+        elif row &&& 63 = 63 then procCheckpoint () |> ignore
         row <- row + 1
-    match state.Parent with
-    | Some p -> p.Dirty <- true
-    | None -> gpuDirtyUnion ix0 iy0 ix1 iy1
+    if state.Parent.IsNone then gpuDirtyUnion ix0 iy0 ix1 iy1
 
 let private gpuSurfBlitBox (state: GpuSurfaceState) s bx0 by0 bx1 by1 =
     let x = gpuSurfGet state s 2
@@ -482,20 +507,22 @@ let private gpuSurfBlitBox (state: GpuSurfaceState) s bx0 by0 bx1 by1 =
     let iy0 = gpuMax by0 y
     let ix1 = gpuMin bx1 (x + pw)
     let iy1 = gpuMin by1 (y + ph)
-    if not state.RenderFailed && ix1 > ix0 && iy1 > iy0 then
+    if ix1 > ix0 && iy1 > iy0 then
         let stride = gpuSurfGet state s 6
-        match state.Renderer with
-        | Some _ when b <> 0 ->
-            state.RenderFailed <- not (gpuComposeCopy state.Renderer b (stride * 1<bytes>) (ix0 - x) (iy0 - y) ix0 iy0 (ix1 - ix0) (iy1 - iy0))
-        | _ ->
-            if b <> 0 && (state.Parent.IsSome || bufChunks b > 1) then gpuBlitScatter state b stride x y ix0 iy0 ix1 iy1
-            else
-                let pix = if b = 0 then raw else bufAddrK (bufH b)
-                let _ = gpuBlitK pix (ix0 - x) (iy0 - y) ix0 iy0 (ix1 - ix0) (iy1 - iy0) stride
-                ()
+        if b <> 0 && bufChunks b > 1 then gpuBlitScatter state b stride x y ix0 iy0 ix1 iy1
+        else
+            let pix = if b = 0 then raw else bufAddrK (bufH b)
+            match state.Parent with
+            | Some parent ->
+                let src = kAdd pix (((iy0 - y) * stride + (ix0 - x) * 4) * 1<bytes>)
+                let dst = kAdd parent.Pixels ((iy0 * state.Width + ix0) * 4<bytes>)
+                kCopyRows dst (state.Width * 4<bytes>) src (stride * 1<bytes>) ((ix1 - ix0) * 4<bytes>) (iy1 - iy0)
+            | None -> gpuBlitK pix (ix0 - x) (iy0 - y) ix0 iy0 (ix1 - ix0) (iy1 - iy0) stride |> ignore
 
-    if not state.RenderFailed && gpuDecorated state s then
-        Window.raster (gpuNode state s) (fun x y pixels ->
+    if gpuDecorated state s then
+        let node = gpuNode state s
+        state.FrameMargin <- max state.FrameMargin (Window.paintMargin node)
+        Window.raster node (fun x y pixels ->
             gpuLayerBlit state bx0 by0 bx1 by1 x y pixels)
 
 let private gpuScene state =
@@ -509,7 +536,6 @@ let private gpuScene state =
 
 let private gpuSurfOverlayBox (state: GpuSurfaceState) cx0 cy0 cx1 cy1 =
     Graph.render (gpuScene state) (fun node ->
-        if not state.RenderFailed then
             match node with
             | Surface sid -> gpuSurfBlitBox state sid cx0 cy0 cx1 cy1
             | PanelLayer ->
@@ -557,35 +583,55 @@ let private gpuSurfComposeBox (state: GpuSurfaceState) (x0: int) (y0: int) (x1: 
     let cy0 = gpuClamp y0 0 state.Height
     let cx1 = gpuClamp x1 0 state.Width
     let cy1 = gpuClamp y1 0 state.Height
-    if not state.Frame.Pending && not state.RenderFailed && cx1 > cx0 && cy1 > cy0 then
+    if not state.Frame.Pending && cx1 > cx0 && cy1 > cy0 then
         if not (gpuBoxCoveredByOpaque state cx0 cy0 cx1 cy1) then
             gpuDesktopBackground state cx0 cy0 cx1 cy1
         gpuSurfOverlayBox state cx0 cy0 cx1 cy1
+        match state.Parent with
+        | Some p -> parentMarkDirty p cx0 cy0 cx1 cy1
+        | None -> ()
 
 let private gpuSurfComposeFrame (state: GpuSurfaceState) decorated x y w h =
     let struct (left, top, border) = if decorated then frameInsets () else struct (0, 0, 0)
-    gpuSurfComposeBox state (x - left) (y - top) (x + w + border) (y + h + border)
+    // Include the old active shadow even after focus or geometry changes.
+    let rim = if decorated then state.FrameMargin else 0
+    gpuSurfComposeBox state (x - left - rim) (y - top - rim) (x + w + border + rim) (y + h + border + rim)
 
 let private gpuSurfComposeSlot (state: GpuSurfaceState) (s: int) =
+    if gpuDecorated state s && gpuSurfGet state s 0 = 1 && gpuVisible state s then
+        state.FrameMargin <- max state.FrameMargin (Window.paintMargin (gpuNode state s))
     gpuSurfComposeFrame state (gpuDecorated state s) (gpuSurfGet state s 2) (gpuSurfGet state s 3) (gpuSurfGet state s 4) (gpuSurfGet state s 5)
 
+let mutable private displaySubmissions = 0L
+let mutable private displayLastUs = 0L
+let mutable private displayMaxUs = 0L
+let displaySubmissionStats () = struct (displaySubmissions, displayLastUs, displayMaxUs)
+
 let private gpuSurfFlushDirty (state: GpuSurfaceState) =
-    if state.Frame.Pending && not state.RenderFailed then
+    if state.Frame.Pending then
         Server.beginFrame state.Frame
         gpuSurfComposeBox state 0 0 state.Width state.Height
-    if state.RenderFailed then
-        // Keep the last scanout until the retained surfaces can be redrawn.
-        state.RenderFailed <- false
-        state.Frame.Pending <- true
-    elif state.Parent.IsSome then
+    if state.Parent.IsSome then
         match state.Parent with
-        | Some p when p.Dirty && p.Open -> p.Dirty <- not (p.Present p.Serial)
+        | Some p when gpuRegionCount p.Dirty > 0 && p.Open && not p.InFlight &&
+                      (p.Rejections = 0 || nowUs () >= p.SentAt + 16000L<us>) ->
+            match p.Blocked with
+            | Never ->
+                p.SentAt <- nowUs ()
+                match p.Present p.Serial p.Dirty with
+                | None ->
+                    p.InFlight <- true
+                    gpuRegionClear p.Dirty
+                | Some event -> p.Blocked <- event
+            | _ -> ()
         | _ -> ()
     elif gpuDirtyAny = 1 then
-        let x = gpuDirtyX0
-        let y = gpuDirtyY0
-        let presented = gpuComposeFlush state.Renderer x y (gpuDirtyX1 - x) (gpuDirtyY1 - y)
-        if state.Renderer.IsSome && presented <> 1 then state.Frame.Pending <- true
+        let start = nowUs ()
+        if gpuComposeFlushDirty state.Renderer = 1 then
+            let elapsed = int64 (nowUs () - start)
+            displayLastUs <- elapsed
+            displayMaxUs <- max displayMaxUs elapsed
+            displaySubmissions <- displaySubmissions + 1L
     Server.finishFrame state.Frame
 
 let private gpuSurfOk (state: GpuSurfaceState) (sid: int) = if sid >= 0 && sid < gpuSurfMax && gpuSurfGet state sid 0 = 1 then 1 else 0
@@ -634,15 +680,16 @@ let private gpuSurfCreate (state: GpuSurfaceState) (owner: int) (x: int) (y: int
     else -1
 
 let private gpuSurfCancelPending (state: GpuSurfaceState) sid =
+    state.FenceMask <- state.FenceMask &&& ~~~(1 <<< sid)
     let b = gpuSurfGet state sid 9
     gpuSurfSet state sid 9 0
     gpuSurfRelease state b
 
 // Full damage is needed for the first frame at a new size, or after an
 // intermediate asynchronous frame was skipped. Otherwise compose only damage.
-let private gpuSurfShow (state: GpuSurfaceState) sid buf stride dx dy dw dh =
+let private gpuSurfShow (state: GpuSurfaceState) sid buf stride dx dy dw dh regions =
     let old = gpuSurfGet state sid 1
-    let full = old = 0 || dw = 0 || gpuSurfGet state sid gpuSurfAwaitFrame = 1
+    let full = old = 0 || (dw = 0 && kIsNull regions) || gpuSurfGet state sid gpuSurfAwaitFrame = 1
     gpuSurfSet state sid gpuSurfAwaitFrame 0
     gpuSurfSet state sid 1 buf
     gpuSurfSet state sid 6 stride
@@ -652,6 +699,13 @@ let private gpuSurfShow (state: GpuSurfaceState) sid buf stride dx dy dw dh =
         gpuSurfSet state sid gpuSurfBufW w
         gpuSurfSet state sid gpuSurfBufH h
     if full then gpuSurfComposeSlot state sid
+    elif not (kIsNull regions) then
+        let x = gpuSurfGet state sid 2
+        let y = gpuSurfGet state sid 3
+        for i = 0 to gpuRegionCount regions - 1 do
+            let struct (x0, y0, x1, y1) = gpuRegionBox regions i
+            if x0 < w && y0 < h then
+                gpuSurfComposeBox state (x + x0) (y + y0) (x + gpuMin w x1) (y + gpuMin h y1)
     elif dx < w && dy < h then
         let x = gpuSurfGet state sid 2 + dx
         let y = gpuSurfGet state sid 3 + dy
@@ -663,7 +717,9 @@ let private gpuSurfSubmit (state: GpuSurfaceState) sid buf stride fence dx dy dw
     let skipped = gpuSurfGet state sid 9 <> 0
     gpuSurfCancelPending state sid
     let dw = if skipped then 0 else dw
+    if fence <> 0 && state.FenceMask = 0 then state.FenceEpoch <- gpuFenceEpoch ()
     if fence <> 0 && gpuFenceSignaled fence = 0 then
+        state.FenceMask <- state.FenceMask ||| (1 <<< sid)
         gpuSurfSet state sid 9 buf
         gpuSurfSet state sid 10 fence
         gpuSurfSet state sid 11 stride
@@ -672,25 +728,28 @@ let private gpuSurfSubmit (state: GpuSurfaceState) sid buf stride fence dx dy dw
         gpuSurfSet state sid gpuSurfDamageW dw
         gpuSurfSet state sid gpuSurfDamageH dh
         kWrDeadline state.Surfaces (gpuSurfOff sid gpuSurfFenceDeadline) (deadlineInMs 250L<ms>)
-    else gpuSurfShow state sid buf stride dx dy dw dh
+    else gpuSurfShow state sid buf stride dx dy dw dh kptrNull
 
-let private gpuSurfPromote (state: GpuSurfaceState) () =
-    let mutable s = 0
-    while s < gpuSurfMax do
-        let pend = gpuSurfGet state s 9
-        if pend <> 0 then
-            if gpuFenceSignaled (gpuSurfGet state s 10) = 1 then
-                gpuSurfSet state s 9 0
-                gpuSurfShow state s pend (gpuSurfGet state s 11) (gpuSurfGet state s gpuSurfDamageX) (gpuSurfGet state s gpuSurfDamageY)
-                    (gpuSurfGet state s gpuSurfDamageW) (gpuSurfGet state s gpuSurfDamageH)
-            elif deadlinePassed (kRdDeadline state.Surfaces (gpuSurfOff s gpuSurfFenceDeadline)) then
-                gpuSurfCancelPending state s
-                gpuSurfSet state s gpuSurfAwaitFrame 1
-        s <- s + 1
+// Snapshot before reading any breadcrumb so concurrent publications remain
+// observable when the compositor rearms its wait.
+let private gpuSurfPromote (state: GpuSurfaceState) =
+    state.FenceEpoch <- gpuFenceEpoch ()
+    let mutable mask = state.FenceMask
+    while mask <> 0 do
+        let s = gpuFirstSlot mask
+        mask <- mask &&& (mask - 1)
+        if gpuFenceSignaled (gpuSurfGet state s 10) = 1 then
+            let pend = gpuSurfGet state s 9
+            state.FenceMask <- state.FenceMask &&& ~~~(1 <<< s)
+            gpuSurfSet state s 9 0
+            gpuSurfShow state s pend (gpuSurfGet state s 11) (gpuSurfGet state s gpuSurfDamageX) (gpuSurfGet state s gpuSurfDamageY)
+                (gpuSurfGet state s gpuSurfDamageW) (gpuSurfGet state s gpuSurfDamageH) kptrNull
+        elif deadlinePassed (kRdDeadline state.Surfaces (gpuSurfOff s gpuSurfFenceDeadline)) then
+            gpuSurfCancelPending state s
+            gpuSurfSet state s gpuSurfAwaitFrame 1
 
-let private gpuSurfFits (state: GpuSurfaceState) buf stride w h =
-    buf <> 0 && stride >= w * 4 && (stride &&& 3) = 0 && stride <= bufCap buf / h &&
-    (state.Renderer.IsNone || (stride <= 65535 && h <= 32767))
+let private gpuSurfFits buf stride w h =
+    buf <> 0 && stride >= w * 4 && (stride &&& 3) = 0 && stride <= bufCap buf / h
 
 let private gpuSurfPresent (state: GpuSurfaceState) (owner: int) (sid: int) (buf: int) (stride0: int) (fence: int) =
     if gpuSurfMine state sid owner = 0 || (state.Parent.IsSome && fence <> 0) then
@@ -700,12 +759,35 @@ let private gpuSurfPresent (state: GpuSurfaceState) (owner: int) (sid: int) (buf
         let w = gpuSurfGet state sid 4
         let h = gpuSurfGet state sid 5
         let stride = if stride0 > 0 then stride0 else w * 4
-        if not (gpuSurfFits state buf stride w h) then
+        if not (gpuSurfFits buf stride w h) then
             gpuSurfRelease state buf
             0
         else
             gpuSurfSubmit state sid buf stride fence 0 0 0 0
             1
+
+// Track 2: Zero-copy GPU texture/BO -> compositor presentation path.
+// Attempts direct GPU resource scanout without CPU TRANSFER_FROM_HOST_3D
+// readback when supported; falls back safely to BGRA32 buf present otherwise.
+// Returns struct (status, usedZeroCopy, usedFallback).
+let private gpuSurfPresentZeroCopy (state: GpuSurfaceState) (owner: int) (sid: int) (texHandle: int) (fallbackBuf: int) (stride0: int) (fmt: int) (fence: int) =
+    if gpuSurfMine state sid owner = 0 || state.Parent.IsSome then
+        if fallbackBuf <> 0 then gpuSurfRelease state fallbackBuf
+        struct (0, false, false)
+    else
+        let w = gpuSurfGet state sid 4
+        let h = gpuSurfGet state sid 5
+        let stride = if stride0 > 0 then stride0 else w * 4
+        let client = owner - 1
+        if texHandle >= 0 && vgpuIsVirglReady () &&
+           vgpuPresentResourceZeroCopy state.RenderSeam client texHandle w h stride fmt = RENDER_OK then
+            if fallbackBuf <> 0 then gpuSurfRelease state fallbackBuf
+            struct (1, true, false)
+        elif fallbackBuf <> 0 && gpuSurfPresent state owner sid fallbackBuf stride fence = 1 then
+            struct (1, false, true)
+        else
+            if fallbackBuf <> 0 then gpuSurfRelease state fallbackBuf
+            struct (0, false, false)
 
 let private gpuSurfMove (state: GpuSurfaceState) (owner: int) (sid: int) (nx: int) (ny: int) =
     if gpuSurfMine state sid owner = 0 then 0
@@ -723,11 +805,11 @@ let private gpuSurfMove (state: GpuSurfaceState) (owner: int) (sid: int) (nx: in
 
 // Remove a surface whoever owns it (destroy request, client reaping).
 let private gpuSurfDrop (state: GpuSurfaceState) (sid: int) =
+    state.ControlMask <- state.ControlMask &&& ~~~(1 <<< sid)
     gpuSurfCancelPending state sid
     let old = gpuSurfGet state sid 1
     WM.remove state.Desktop sid
     state.Graph <- None
-    if gpuDecorated state sid then Server.request state.Frame true
     state.Hidden <- state.Hidden &&& ~~~(1 <<< sid)
     state.WindowsChanged <- true
     Option.iter (fun (chrome: DesktopHost.Chrome) -> chrome.Nodes.[sid] <- None) state.Chrome
@@ -820,23 +902,24 @@ let private gpuEventSend (output: SendEndpoint) msg =
     msgRelease msg
     sent = 1
 
-let private gpuEventFocus (state: GpuSurfaceState) sid focused =
-    let ring = gpuEventRing state sid
-    let msg = gpuEventAlloc ring COMP_EV_FOCUS_SIZE true
-    if msg = 0 then false
-    else
-        let mutable e = kStruct<CompEvFocus> (compMsgInit (msgPayloadK msg) COMP_EV_FOCUS_HDR)
+// The endpoint copies the complete record before returning. Use dedicated
+// scratch, not a message allocation or the still-live request payload.
+let private gpuControlSend state sid size hdr fill =
+    let tx = gpuEventRing state sid
+    let payload = kAdd state.Surfaces 4032<bytes>
+    fill (compMsgInit payload hdr)
+    endpointTrySendRecordTo tx (endpointReceiverForSend tx) payload (size * 1<bytes>) = 1
+
+let private gpuEventFocus state sid focused =
+    gpuControlSend state sid COMP_EV_FOCUS_SIZE COMP_EV_FOCUS_HDR (fun p ->
+        let mutable e = kStruct<CompEvFocus> p
         e.Sid <- gpuSurfToken state sid
         e.In <- focused
-        e.Tsc <- int64 (cycles ())
-        gpuEventSend ring msg
+        e.Tsc <- int64 (cycles ()))
 
-let private gpuEventConfigure (state: GpuSurfaceState) sid =
-    let ring = gpuEventRing state sid
-    let msg = gpuEventAlloc ring COMP_EV_CONFIGURE_SIZE true
-    if msg = 0 then false
-    else
-        let mutable e = kStruct<CompEvConfigure> (compMsgInit (msgPayloadK msg) COMP_EV_CONFIGURE_HDR)
+let private gpuEventConfigure state sid =
+    gpuControlSend state sid COMP_EV_CONFIGURE_SIZE COMP_EV_CONFIGURE_HDR (fun p ->
+        let mutable e = kStruct<CompEvConfigure> p
         let struct (w, h) = gpuBufferSize state sid
         e.Sid <- gpuSurfToken state sid
         e.W <- w
@@ -845,19 +928,14 @@ let private gpuEventConfigure (state: GpuSurfaceState) sid =
         e.States <- (if sid = (WM.focused state.Desktop) then COMP_ST_FOCUSED else 0) |||
                     (if gpuSurfGet state sid gpuSurfFull <> 0 then COMP_ST_MAXIMIZED else 0)
         e.Pad <- 0
-        e.Tsc <- int64 (cycles ())
-        gpuEventSend ring msg
+        e.Tsc <- int64 (cycles ()))
 
-let private gpuEventClose (state: GpuSurfaceState) sid =
-    let ring = gpuEventRing state sid
-    let msg = gpuEventAlloc ring COMP_EV_CLOSE_SIZE true
-    if msg = 0 then false
-    else
-        let mutable e = kStruct<CompEvClose> (compMsgInit (msgPayloadK msg) COMP_EV_CLOSE_HDR)
+let private gpuEventClose state sid =
+    gpuControlSend state sid COMP_EV_CLOSE_SIZE COMP_EV_CLOSE_HDR (fun p ->
+        let mutable e = kStruct<CompEvClose> p
         e.Sid <- gpuSurfToken state sid
         e.Pad <- 0
-        e.Tsc <- int64 (cycles ())
-        gpuEventSend ring msg
+        e.Tsc <- int64 (cycles ()))
 
 // Control events are retried even when no input is arriving. Geometry
 // requests coalesce to the newest serial; a focus-out must not be coalesced
@@ -872,19 +950,16 @@ let private gpuEventControl (state: GpuSurfaceState) sid =
         gpuSurfSet state sid gpuSurfConfigPending 0
     if gpuSurfGet state sid gpuSurfClosePending = 1 && gpuEventClose state sid then
         gpuSurfSet state sid gpuSurfClosePending 0
+    let bit = 1 <<< sid
+    if focus <> 0 || gpuSurfGet state sid gpuSurfConfigPending <> 0 || gpuSurfGet state sid gpuSurfClosePending <> 0 then
+        state.ControlMask <- state.ControlMask ||| bit
+    else state.ControlMask <- state.ControlMask &&& ~~~bit
 
-let private gpuEventControls (state: GpuSurfaceState) () =
-    let mutable s = 0
-    while s < gpuSurfMax do
-        if gpuSurfGet state s 0 = 1 && gpuSurfGet state s gpuSurfWindow = 1 then gpuEventControl state s
-        s <- s + 1
 
-let private gpuWindowFocus (state: GpuSurfaceState) sid =
+let private gpuSetWindowFocus (state: GpuSurfaceState) sid raiseToFront =
     let old = (WM.focused state.Desktop)
     if sid <> old then
         WM.focus state.Desktop sid |> ignore
-        if (old >= 0 && gpuDecorated state old) || (sid >= 0 && gpuDecorated state sid) then
-            Server.request state.Frame true
         state.WindowsChanged <- true
         state.GrabSid <- -1
         state.DragSid <- -1
@@ -899,12 +974,19 @@ let private gpuWindowFocus (state: GpuSurfaceState) sid =
                 if (state.ConsoleMods &&& (1 <<< (usage - 0xE0))) <> 0 then
                     inputSendKey state.ConsoleOutput 0 usage 0
             state.ConsoleMods <- 0
-        if sid >= 0 then
-            WM.raiseWindow state.Desktop sid
-            state.Graph <- None
-            gpuSurfSet state sid gpuSurfFocusPending (gpuSurfGet state sid gpuSurfFocusPending ||| 2)
-            gpuEventControl state sid
-            gpuSurfComposeSlot state sid
+    // A click or panel activation can raise an already hover-focused window.
+    let raiseNow = raiseToFront && sid >= 0 &&
+                   (sid <> old || (state.FocusFollowsMouse && WM.item state.Desktop 0 <> sid))
+    if raiseNow then
+        WM.raiseWindow state.Desktop sid
+        state.WindowsChanged <- true
+        state.Graph <- None
+    if sid >= 0 && sid <> old then
+        gpuSurfSet state sid gpuSurfFocusPending (gpuSurfGet state sid gpuSurfFocusPending ||| 2)
+        gpuEventControl state sid
+    if sid >= 0 && (sid <> old || raiseNow) then gpuSurfComposeSlot state sid
+
+let private gpuWindowFocus state sid = gpuSetWindowFocus state sid true
 
 let private shellCaptures (state: GpuSurfaceState) y =
     match state.Shell with
@@ -979,7 +1061,6 @@ let private gpuWindowMoveLocked (state: GpuSurfaceState) sid nx ny =
         gpuSurfSet state sid 2 nx
         gpuSurfSet state sid 3 ny
         gpuCursorRefresh state ()
-        if gpuDecorated state sid then Server.request state.Frame true
         gpuSurfComposeFrame state (gpuDecorated state sid) x y w h
         gpuSurfComposeSlot state sid
         gpuViewport state sid
@@ -1007,7 +1088,6 @@ let private gpuWindowGeometry (state: GpuSurfaceState) sid full x y w h =
         gpuSurfSet state sid gpuSurfFull full
         gpuSurfSet state sid gpuSurfConfigPending 1
         gpuCursorRefresh state ()
-        if decorated || gpuDecorated state sid then Server.request state.Frame true
         gpuSurfComposeFrame state decorated ox oy ow oh
         gpuSurfComposeSlot state sid
         if sid <> state.DragSid || state.DragEdges = 0u then gpuViewport state sid
@@ -1120,9 +1200,9 @@ let private gpuEventKey (state: GpuSurfaceState) sid code value stamp mods =
         e.Mods <- mods
         gpuEventSend ring msg
 
-let private gpuEventPointer (state: GpuSurfaceState) sid stamp =
+let private gpuEventPointer (state: GpuSurfaceState) sid stamp priority =
     let ring = gpuEventRing state sid
-    let msg = gpuEventAlloc ring COMP_EV_POINTER_SIZE false
+    let msg = gpuEventAlloc ring COMP_EV_POINTER_SIZE priority
     if msg > 0 then
         let mutable e = kStruct<CompEvPointer> (compMsgInit (msgPayloadK msg) COMP_EV_POINTER_HDR)
         e.Sid <- gpuSurfToken state sid
@@ -1135,7 +1215,7 @@ let private gpuEventPointer (state: GpuSurfaceState) sid stamp =
 
 let private gpuEventButton (state: GpuSurfaceState) sid button value stamp =
     let ring = gpuEventRing state sid
-    let msg = gpuEventAlloc ring COMP_EV_BUTTON_SIZE false
+    let msg = gpuEventAlloc ring COMP_EV_BUTTON_SIZE true
     if msg = 0 then false
     else
         let mutable e = kStruct<CompEvButton> (compMsgInit (msgPayloadK msg) COMP_EV_BUTTON_HDR)
@@ -1194,10 +1274,22 @@ let private gpuPointerReady state sid =
         gpuSurfGet state sid gpuSurfConfigPending = 0
     else true
 
-let private gpuPointerDeliver (state: GpuSurfaceState) stamp =
+// Hit the whole frame, but only forward pointer coordinates inside the client.
+// Keep the last focus on the background and during panel/menu interaction.
+let private gpuPointerFocus (state: GpuSurfaceState) sid =
+    if state.FocusFollowsMouse && sid >= 0 && state.GrabSid < 0 && state.DragSid < 0 &&
+       state.PopupBottom = 0 && (gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0 then
+        gpuSetWindowFocus state sid false
+        true
+    else false
+
+let private gpuPointerDeliver (state: GpuSurfaceState) stamp moved =
     let sid = if state.GrabSid >= 0 then state.GrabSid else gpuWindowHit state state.PointerX state.PointerY
-    if sid >= 0 && sid = (WM.focused state.Desktop) && gpuSurfGet state sid gpuSurfFocusPending = 0 &&
-       (state.GrabSid >= 0 || gpuWindowContent state sid) && gpuPointerReady state sid then gpuEventPointer state sid stamp
+    if sid >= 0 then
+        let focused = sid = WM.focused state.Desktop || (moved && gpuPointerFocus state sid)
+        if focused && gpuSurfGet state sid gpuSurfFocusPending = 0 &&
+           (state.GrabSid >= 0 || gpuWindowContent state sid) && gpuPointerReady state sid then
+            gpuEventPointer state sid stamp false
 
 let private gpuPointerPending (source: GpuInputSource) =
     source.Dx <> 0 || source.Dy <> 0 || source.AbsX >= 0 || source.AbsY >= 0
@@ -1206,10 +1298,25 @@ let private gpuPointerCoordinate limit previous relative absolute =
     if absolute < 0 then gpuClamp (previous + relative) 0 (limit - 1)
     else int ((int64 absolute * int64 (limit - 1) + 16383L) / 32767L)
 
+let private gpuComposeOverlay (state: GpuSurfaceState) (ov: HostedOverlay) =
+    gpuSurfComposeBox state 0 0 state.Width ov.TopInset
+    let struct (right, bottom) = ov.PopupBounds ()
+    gpuSurfComposeBox state 0 ov.TopInset (max right state.PopupRight) (max bottom state.PopupBottom)
+    state.PopupRight <- right
+    state.PopupBottom <- bottom
+
+let private gpuNoteInput (state: GpuSurfaceState) stamp =
+    if stamp > 0L then
+        let elapsed = int64 (cycles ()) - stamp
+        if elapsed > state.MaxInputUs * int64 tscPerUs then
+            state.MaxInputUs <- elapsed / int64 (max 1 tscPerUs)
+
 let private gpuPointerApply (state: GpuSurfaceState) (source: GpuInputSource) stamp =
     if gpuPointerPending source || not state.PointerOn then
+        gpuNoteInput state stamp
         let ox = state.PointerX
         let oy = state.PointerY
+        let first = not state.PointerOn
         let redrawOld = state.PointerOn && not state.PointerHidden
         state.PointerX <- gpuPointerCoordinate state.Width ox source.Dx source.AbsX
         state.PointerY <- gpuPointerCoordinate state.Height oy source.Dy source.AbsY
@@ -1241,10 +1348,10 @@ let private gpuPointerApply (state: GpuSurfaceState) (source: GpuInputSource) st
             match state.Overlay with
             | Some ov ->
                 if ov.Move state.PointerX state.PointerY then
-                    Server.request state.Frame true
+                    gpuComposeOverlay state ov
             | None -> ()
         | _ -> ()
-        if s < 0 then gpuPointerDeliver state stamp
+        if s < 0 then gpuPointerDeliver state stamp (first || ox <> state.PointerX || oy <> state.PointerY)
 
 let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction) =
     match act with
@@ -1254,7 +1361,6 @@ let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction)
             state.Hidden <- state.Hidden &&& ~~~(1 <<< sid)
             state.Graph <- None
             gpuWindowFocus state sid
-            Server.request state.Frame true
     | OverlayFocusOrOpen (title, onExisting, onOpen) ->
         let mutable existing = -1
         if title <> "" then
@@ -1272,6 +1378,7 @@ let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction)
             | None -> ()
 
 let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
+    gpuNoteInput state stamp
     if state.GrabSid < 0 && state.DragSid < 0 && shellCaptures state state.PointerY then
         match state.Layer with
         | Some layer when button = 0 ->
@@ -1282,13 +1389,13 @@ let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
             | Some ov ->
                 let act = ov.Button state.PointerX state.PointerY (down = 1)
                 gpuOverlayAction state act
-                Server.request state.Frame true
+                if down = 1 then gpuComposeOverlay state ov
                 gpuCursorRefresh state ()
             | None -> ()
         | _ -> ()
     elif button >= 0 && button < 5 then
         match state.Overlay with
-        | Some ov when down = 1 && ov.Dismiss () -> Server.request state.Frame true
+        | Some ov when down = 1 && ov.Dismiss () -> gpuComposeOverlay state ov
         | _ -> ()
         let mask = 1 <<< button
         let sid = if state.GrabSid >= 0 then state.GrabSid else gpuWindowHit state state.PointerX state.PointerY
@@ -1299,13 +1406,16 @@ let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
             if resized && gpuSurfGet state s gpuSurfConfigPending = 1 then
                 gpuViewport state s
                 gpuEventControl state s
+            gpuPointerFocus state sid |> ignore
         elif state.DragSid < 0 then
             let mutable decoration = false
             if down = 1 && button = 0 && state.GrabSid < 0 then
                 if sid < 0 then gpuWindowFocus state -1
                 elif (gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0 then
                     gpuWindowFocus state sid
-                    if gpuDecorated state sid && not (gpuWindowContent state sid) then
+                    // wm2's resize child overlaps the client. Hit-test chrome
+                    // before forwarding an otherwise ordinary content press.
+                    if gpuDecorated state sid then
                         decoration <- true
                         let x = gpuSurfGet state sid 2
                         let y = gpuSurfGet state sid 3
@@ -1318,7 +1428,6 @@ let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
                             state.Hidden <- state.Hidden ||| (1 <<< sid)
                             state.Graph <- None
                             gpuWindowFocus state (WM.top state.Desktop (gpuEligible state))
-                            Server.request state.Frame true
                         | Scene.Resize edges when gpuWindowResizable state sid ->
                             state.DragSid <- sid
                             state.DragEdges <- edges
@@ -1337,7 +1446,7 @@ let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
                             state.DragEdges <- 0u
                             state.DragX <- px - x
                             state.DragY <- py - y
-                        | _ -> ()
+                        | _ -> decoration <- false
             if not decoration && sid >= 0 && sid = (WM.focused state.Desktop) && state.DragSid < 0 &&
                gpuSurfGet state sid gpuSurfFocusPending = 0 &&
                (state.GrabSid >= 0 || gpuWindowContent state sid) &&
@@ -1345,12 +1454,15 @@ let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
                 if gpuPointerReady state sid then
                     state.Buttons <- if down = 1 then state.Buttons ||| mask else state.Buttons &&& (~~~mask)
                     state.GrabSid <- if state.Buttons <> 0 then sid else -1
-                    gpuEventPointer state sid stamp
+                    gpuEventPointer state sid stamp true
                     if not (gpuEventButton state sid button down stamp) then gpuWindowFocus state -1
+                    elif state.FocusFollowsMouse && state.GrabSid < 0 then
+                        // Finish the grab owner's release before entering the window underneath.
+                        gpuPointerFocus state (gpuWindowHit state state.PointerX state.PointerY) |> ignore
                 elif down = 0 then gpuWindowFocus state -1
         gpuCursorRefresh state ()
 
-let private gpuDesktopInput (state: GpuSurfaceState) (source: GpuInputSource) header value stamp =
+let private gpuDesktopInput (state: GpuSurfaceState) (source: GpuInputSource) header value stamp deferSyn =
     let kind = inputKind header
     let code = inputCode header
     if kind = INPUT_REL && code = 0 then source.Dx <- source.Dx + value
@@ -1359,9 +1471,11 @@ let private gpuDesktopInput (state: GpuSurfaceState) (source: GpuInputSource) he
     elif kind = INPUT_ABS && code = ABS_Y then source.AbsY <- gpuClamp value 0 32767
     elif kind <> INPUT_SYN || gpuPointerPending source then
         if kind = INPUT_KEY then
+            if gpuPointerPending source then gpuPointerApply state source stamp
             gpuWindowKey state source header code value stamp
             gpuCursorRefresh state ()
-        elif kind = INPUT_SYN then gpuPointerApply state source stamp
+        elif kind = INPUT_SYN then
+            if not deferSyn then gpuPointerApply state source stamp
         elif kind = INPUT_BTN then
             gpuPointerApply state source stamp
             gpuWindowButton state code (if value = 0 then 0 else 1) stamp
@@ -1373,7 +1487,6 @@ let private gpuDesktopInput (state: GpuSurfaceState) (source: GpuInputSource) he
                 // Compositor Wheel counts toward the viewer; native REL_WHEEL
                 // uses evdev direction, as does the guest after conversion.
                 gpuEventAxis state s (if code = 8 then -value else 0) (if code = 6 then value else 0) stamp
-        gpuSurfFlushDirty state
 
 let private gpuCliDropSurfaces (state: GpuSurfaceState) (owner: int) =
     let mutable s = 0
@@ -1390,17 +1503,29 @@ let private gpuRecv (input: GpuReceive) source event =
         input.Source <- source
         value)
 
-let private gpuNextEvent (events: Event[]) wait first (captureDue: Deadline) =
-    let count = events.Length
-    let mutable msg = NOT_READY
-    let mutable i = 0
-    while msg = NOT_READY && i < count do
-        msg <- trySync events.[(first + i) % count]
-        i <- i + 1
-    if msg = NOT_READY then
-        let wake = deadlineEarliest (deadlineInUs (int64 gpuOutPeriodUs * 1L<us>)) captureDue
-        syncUntil wait wake
-    else msg
+// Control records must be retried when the receiving app makes room, even
+// when neither the pointer nor the clock causes another compositor wake.
+let private gpuControlWait (state: GpuSurfaceState) (input: GpuReceive) =
+    let mutable extra = if state.FenceMask = 0 then Never else gpuRecv input -11 (gpuFenceEvent state.FenceEpoch)
+    let mutable due = deadlineNever
+    let mutable mask = state.FenceMask
+    while mask <> 0 do
+        let sid = gpuFirstSlot mask
+        mask <- mask &&& (mask - 1)
+        due <- deadlineEarliest due (kRdDeadline state.Surfaces (gpuSurfOff sid gpuSurfFenceDeadline))
+    mask <- state.ControlMask
+    while mask <> 0 do
+        let sid = gpuFirstSlot mask
+        mask <- mask &&& (mask - 1)
+        let size =
+            if gpuSurfGet state sid gpuSurfFocusPending <> 0 then COMP_EV_FOCUS_SIZE
+            elif gpuSurfGet state sid gpuSurfClosePending <> 0 then COMP_EV_CLOSE_SIZE
+            elif sid <> state.DragSid || state.DragEdges = 0u then COMP_EV_CONFIGURE_SIZE
+            else 0
+        if size > 0 then
+            let tx = gpuEventRing state sid
+            extra <- Choose(gpuRecv input (-2 - sid) (EndpointWritable(tx, 1 + size / 4)), extra)
+    struct (extra, due)
 
 let private gpuSingleSurface (state: GpuSurfaceState) owner =
     let mutable i = 0
@@ -1439,9 +1564,9 @@ let private gpuLegacyRequest (state: GpuSurfaceState) (port: GpuServerPort) owne
         putS "[GFX] console: rendered by the GPU proc bytes="
         putd gpuConBytes
         putS " queued="
-        putd (logRingPos - gpuLogTail)
+        putdU (logRingPos - gpuLogTail)
         putS " drops="
-        putd gpuLogDrops
+        putdU gpuLogDrops
         nl ()
         1
     else 0
@@ -1449,6 +1574,48 @@ let private gpuLegacyRequest (state: GpuSurfaceState) (port: GpuServerPort) owne
 let private gpuDamageFits w h x y dw dh =
     (x = 0 && y = 0 && dw = 0 && dh = 0) ||
     (x >= 0 && y >= 0 && dw > 0 && dh > 0 && dw <= w - x && dh <= h - y)
+
+// Internal hosted-desktop present: [op,sid,grant,serial] followed by up to
+// six pairs of packed u16 corners. One record and one retained reference
+// describe an atomic transition. RawSurface keeps the typed v1 protocol.
+let private gpuNestedPresentOp = 22
+let private gpuNestedMaxBoxes = 6
+
+let private gpuDecodeDamage payload length w h boxes =
+    gpuRegionClear boxes
+    let mutable valid = length >= 24 && length <= 16 + 8 * gpuNestedMaxBoxes && length % 8 = 0
+    let mutable off = 16
+    while valid && off < length do
+        let start = kRd32 payload (off * 1<bytes>)
+        let finish = kRd32 payload ((off + 4) * 1<bytes>)
+        let x0 = start &&& 65535
+        let y0 = (start >>> 16) &&& 65535
+        let x1 = finish &&& 65535
+        let y1 = (finish >>> 16) &&& 65535
+        valid <- x0 < x1 && y0 < y1 && x1 <= w && y1 <= h
+        if valid then gpuRegionAdd boxes x0 y0 x1 y1
+        off <- off + 8
+    valid
+
+let private gpuNestedPresent (state: GpuSurfaceState) buf owner payload length =
+    let sid = if length < 24 then -1 else gpuSurfResolve state owner (kRd32 payload 4<bytes>) 1
+    let accepted =
+        if sid < 0 || buf = 0 || kRd32 payload 8<bytes> <> buf ||
+           kRd32 payload 12<bytes> <> gpuSurfGet state sid gpuSurfSerial then false
+        else
+            let struct (w, h) = gpuBufferSize state sid
+            let boxes = kAdd (gpuDamageStorage state.Surfaces) (3 * gpuRegionBytes)
+            if not (gpuSurfFits buf (w * 4) w h && gpuDecodeDamage payload length w h boxes) then false
+            else
+                if gpuSurfGet state sid 9 <> 0 then
+                    gpuSurfCancelPending state sid
+                    gpuSurfSet state sid gpuSurfAwaitFrame 1
+                gpuSurfShow state sid buf (w * 4) 0 0 0 0 boxes
+                true
+    if accepted then 1
+    else
+        gpuSurfRelease state buf
+        0
 
 let private gpuTypedPresent (state: GpuSurfaceState) buf owner (payload: KPtr) =
     let q = kStruct<CompSurfPresent> payload
@@ -1466,13 +1633,13 @@ let private gpuTypedPresent (state: GpuSurfaceState) buf owner (payload: KPtr) =
             let dh = q.Dh
             if q.Serial = serial then
                 let struct (w, h) = gpuBufferSize state sid
-                if not (gpuDamageFits w h x y dw dh) || not (gpuSurfFits state buf stride w h) then 0
+                if not (gpuDamageFits w h x y dw dh) || not (gpuSurfFits buf stride w h) then 0
                 else
                     gpuSurfSubmit state sid buf stride fence x y dw dh
                     1
             elif q.Serial >= 0 && q.Serial < serial &&
                  gpuDesktopNegotiatesSize state (gpuSurfGet state sid gpuSurfFlags) &&
-                 stride > 0 && (stride &&& 3) = 0 && (state.Renderer.IsNone || stride <= 65535) then
+                 stride > 0 && (stride &&& 3) = 0 then
                 // This frame is for superseded geometry. Check that the
                 // rectangle could fit its grant, not the new window size.
                 let w = gpuMin gpuDesktopMaxW (stride / 4)
@@ -1574,8 +1741,8 @@ let private gpuTypedHandle (state: GpuSurfaceState) (port: GpuServerPort) donor 
                 chars.[i] <- if b >= 32 && b < 127 then char b else ' '
                 i <- i + 1
             state.Titles.[sid] <- System.String(chars)
+            state.WindowsChanged <- true
             if gpuDecorated state sid then
-                Server.request state.Frame true
                 gpuSurfComposeSlot state sid
                 gpuSurfFlushDirty state
             1
@@ -1590,7 +1757,12 @@ let private gpuServe (state: GpuSurfaceState) owner length =
         gpuCliDropSurfaces state owner
         gpuCloseServerPort port
         if client.Sender > 0 then
-            if port.Demo then state.Reaped <- state.Reaped + 1
+            if port.Demo then
+                state.Reaped <- state.Reaped + 1
+                if state.ReapWaiter <> 0 then
+                    let waiter = state.Clients.[state.ReapWaiter - 1]
+                    state.ReapWaiter <- 0
+                    if not waiter.Retired then endpointTrySendTo waiter.Port.Response waiter.Sender (state.Reaped + 2) |> ignore
             putS "[GPU-P] client "
             putd (owner - 1)
             putS " gone: surfaces destroyed, bufs released\n"
@@ -1632,25 +1804,38 @@ let private gpuServe (state: GpuSurfaceState) owner length =
                             else
                                 let v = kRd32 payload 4<bytes>
                                 if v < 0 then gpuBrightnessPct else gpuSetBrightness v
+                        elif op = gpuNestedPresentOp then gpuNestedPresent state grant owner payload length
                         elif gpuTypedMsg payload length COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR then
                             gpuTypedPresent state grant owner payload
                         elif op = GPU_SURF_PRESENT && length >= 20 && kRd32 payload 8<bytes> = grant then
                             let sid = gpuSurfResolve state owner (kRd32 payload 4<bytes>) 0
                             gpuSurfPresent state owner sid grant (kRd32 payload 12<bytes>) (kRd32 payload 16<bytes>)
+                        elif op = GPU_SURF_PRESENT_ZC && length >= 24 && (grant = 0 || kRd32 payload 12<bytes> = grant) then
+                            let sid = gpuSurfResolve state owner (kRd32 payload 4<bytes>) 0
+                            let texHandle = kRd32 payload 8<bytes>
+                            let fallbackBuf = if grant <> 0 then grant else 0
+                            let stride = kRd32 payload 16<bytes>
+                            let fmt = kRd32 payload 20<bytes>
+                            let struct (rc, _, _) = gpuSurfPresentZeroCopy state owner sid texHandle fallbackBuf stride fmt 0
+                            rc
                         elif grant <> 0 then
                             gpuSurfRelease state grant
                             0
                         elif (op &&& 0xFF00) = 0x0400 then gpuTypedHandle state port sender owner length payload
                         else gpuLegacyRequest state port owner length payload
-                    endpointTrySendTo port.Response sender (rc + 2) |> ignore
+                    // Demo A needs a barrier after B's final queued grant,
+                    // not just the death of the client process.
+                    if port.Demo && op = GPU_DEMO_REAPED && rc = 0 && grant = 0 && state.ReapWaiter = 0 then
+                        state.ReapWaiter <- owner
+                    else endpointTrySendTo port.Response sender (rc + 2) |> ignore
 
 // ============================================================================
 // Kernel console as a surface (track J).  putc only appends to base.fs's
 // log ring (logRingPos counts every byte ever written); nothing draws on the
 // printing CPU.  The GPU proc owns the console: gpuConAdopt (at its start,
 // after the bind) allocates a kernel store for the band (it can exceed a
-// buf's 2 MiB) and registers it as the bottom surface.  At every wake
-// (requests, or every gpuOutPeriodUs) the GPU proc tails the ring from
+// buf's 2 MiB) and registers it as the bottom surface. A committed line
+// wakes the GPU proc, which tails the ring from
 // gpuLogTail to logRingPos, renders the new bytes into the store with gfx's
 // console renderer (drawing target temporarily switched to the store) and
 // composes the damaged box.  When the ring has lapped the tail, the lost
@@ -1658,16 +1843,18 @@ let private gpuServe (state: GpuSurfaceState) owner length =
 // ============================================================================
 
 // Drawing target switch is local to one console drain.
-let private gpuTargetPush (addr: KPtr) stride w h =
-    let previous = struct (gpuFbK (), gpuFbStride, gpuFbWidth, gpuFbHeight, gpuDirtyAny, gpuDirtyX0, gpuDirtyY0, gpuDirtyX1, gpuDirtyY1)
+let private gpuTargetPush (state: GpuSurfaceState) (addr: KPtr) stride w h =
+    let previous = struct (gpuFbK (), gpuFbStride, gpuFbWidth, gpuFbHeight, gpuDirtyAny, gpuDirtyX0, gpuDirtyY0, gpuDirtyX1, gpuDirtyY1, gpuDirtyRegions)
     gpuSetFb addr
     gpuFbStride <- stride
     gpuFbWidth <- w
     gpuFbHeight <- h
-    gpuDirtyAny <- 0
+    gpuDirtyRegions <- gpuDamageStorage state.Surfaces
+    gpuDirtyClear ()
     previous
 
-let private gpuTargetPop (struct (addr, stride, w, h, dirty, x0, y0, x1, y1)) =
+let private gpuTargetPop (struct (addr, stride, w, h, dirty, x0, y0, x1, y1, regions)) =
+    gpuDirtyRegions <- regions
     gpuSetFb addr
     gpuFbStride <- stride
     gpuFbWidth <- w
@@ -1679,17 +1866,15 @@ let private gpuTargetPop (struct (addr, stride, w, h, dirty, x0, y0, x1, y1)) =
     gpuDirtyY1 <- y1
 
 let private gpuConDrain (state: GpuSurfaceState) () =
-    if state.ConSid >= 0 && gpuLogAvail () > 0 then
+    if not gpuPresentFullscreen && state.ConSid >= 0 && gpuLogAvail () > 0 then
         let w = gpuSurfGet state state.ConSid 4
-        let previous = gpuTargetPush state.ConStore (w * 4) w gpuConBandH
+        let previous = gpuTargetPush state state.ConStore (w * 4) w gpuConBandH
         conDrainQueued ()
-        let any = gpuDirtyAny
-        let x0 = gpuDirtyX0
-        let y0 = gpuDirtyY0 + gpuConBandY
-        let x1 = gpuDirtyX1
-        let y1 = gpuDirtyY1 + gpuConBandY
+        let regions = gpuDirtyRegions
         gpuTargetPop previous
-        if any = 1 then gpuSurfComposeBox state x0 y0 x1 y1
+        for i = 0 to gpuRegionCount regions - 1 do
+            let struct (x0, y0, x1, y1) = gpuRegionBox regions i
+            gpuSurfComposeBox state x0 (y0 + gpuConBandY) x1 (y1 + gpuConBandY)
         gpuSurfFlushDirty state
 
 let gpuConCopyBand (store: KPtr) (w: int) (h: int) =
@@ -1708,12 +1893,12 @@ let gpuConCopyBand (store: KPtr) (w: int) (h: int) =
 // Start of the last n lines the ring still holds (only those can show).
 let gpuConLastLines (n: int) =
     let head = logRingPos
-    let lo = gpuMax 0 (head - (logRingSize - 1024))
-    let mutable i = head - 1
+    let lo = max 0L (head - int64 (logRingSize - 1024))
+    let mutable i = max lo (head - 1L)
     let mutable k = 0
     while i > lo && k <= n do
-        if gpuLogByte (i - 1) = 10 then k <- k + 1
-        if k <= n then i <- i - 1
+        if gpuLogByte (i - 1L) = 10 then k <- k + 1
+        if k <= n then i <- i - 1L
     i
 
 let private gpuConAdoptAt (state: GpuSurfaceState) (store: KPtr) (w: int) (h: int) =
@@ -1771,7 +1956,7 @@ let private gpuResizeWindows (state: GpuSurfaceState) w h =
 let private gpuConReflow (state: GpuSurfaceState) store w top bandH =
     let sid = state.ConSid
     let stride = w * 4<bytes>
-    let previous = gpuTargetPush store (int stride) w bandH
+    let previous = gpuTargetPush state store (int stride) w bandH
     let rows = (bandH - 2) / 16
     gfxFill 0 0 w 2 0x40A0FF
     conInit 0 2 (w / 8) rows 0xC0C0C0 0
@@ -1901,19 +2086,25 @@ let private gpuShortcut state (source: GpuInputSource) code value mods =
             handled
 
 // Parent events already carry surface-local coordinates and evdev codes.
-let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) source length =
+let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) source length deferPointer (lastPtrStamp: int64) : struct (bool * int64) =
     let data = kAdd state.Surfaces 2048<bytes>
+    let mutable isPointer = false
+    let mutable ptrStamp = lastPtrStamp
     if length < 12 || length > 64 || length &&& 3 <> 0 ||
-       endpointReadRecord p.Events data (length * 1<bytes>) <> 1 then p.Open <- false
+       endpointReadRecord p.Events data (length * 1<bytes>) <> 1 then
+        if gpuPointerPending source then gpuPointerApply state source ptrStamp
+        p.Open <- false
     elif kRd32 data 8<bytes> = p.Sid then
-        let sid = (WM.focused state.Desktop)
-        if gpuTypedMsg data length COMP_EV_CLOSE_SIZE COMP_EV_CLOSE_HDR then p.Open <- false
+        if gpuTypedMsg data length COMP_EV_CLOSE_SIZE COMP_EV_CLOSE_HDR then
+            p.Open <- false
         elif gpuTypedMsg data length COMP_EV_CONFIGURE_SIZE COMP_EV_CONFIGURE_HDR then
             let q = kStruct<CompEvConfigure> data
             if q.Serial >= p.Serial then
                 p.Serial <- q.Serial
-                p.Dirty <- true
+                parentMarkDirty p 0 0 state.Width state.Height
         elif gpuTypedMsg data length COMP_EV_FOCUS_SIZE COMP_EV_FOCUS_HDR then
+            if gpuPointerPending source then gpuPointerApply state source ptrStamp
+            let sid = WM.focused state.Desktop
             let q = kStruct<CompEvFocus> data
             p.Focused <- q.In = 1
             if not p.Focused then
@@ -1923,29 +2114,39 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) source le
                 state.DragSid <- -1
                 state.GrabSid <- -1
             if sid >= 0 then
-                gpuSurfSet state sid gpuSurfFocusPending (if p.Focused then 2 else 1)
+                gpuSurfSet state sid gpuSurfFocusPending (if p.Focused then gpuSurfGet state sid gpuSurfFocusPending ||| 2 else 1)
                 gpuEventControl state sid
         elif p.Focused then
             if gpuTypedMsg data length COMP_EV_KEY_SIZE COMP_EV_KEY_HDR then
+                if gpuPointerPending source then gpuPointerApply state source ptrStamp
                 let q = kStruct<CompEvKey> data
-                if not (gpuShortcut state source q.Code q.Value q.Mods) && sid >= 0 then
-                    if not (gpuEventKey state sid q.Code q.Value q.Tsc q.Mods) then gpuWindowFocus state -1
+                if not (gpuShortcut state source q.Code q.Value q.Mods) then
+                    // Applying a coalesced move may have changed keyboard focus.
+                    let sid = WM.focused state.Desktop
+                    if sid >= 0 && gpuSurfGet state sid gpuSurfFocusPending = 0 &&
+                       not (gpuEventKey state sid q.Code q.Value q.Tsc q.Mods) then gpuWindowFocus state -1
             elif gpuTypedMsg data length COMP_EV_POINTER_SIZE COMP_EV_POINTER_HDR then
                 let q = kStruct<CompEvPointer> data
                 source.Dx <- gpuClamp (q.X >>> 8) 0 (state.Width - 1) - state.PointerX
                 source.Dy <- gpuClamp (q.Y >>> 8) 0 (state.Height - 1) - state.PointerY
-                gpuPointerApply state source q.Tsc
+                ptrStamp <- q.Tsc
+                if not deferPointer then gpuPointerApply state source q.Tsc
+                isPointer <- true
             elif gpuTypedMsg data length COMP_EV_BUTTON_SIZE COMP_EV_BUTTON_HDR then
                 let q = kStruct<CompEvButton> data
+                if gpuPointerPending source then gpuPointerApply state source q.Tsc
                 gpuWindowButton state (q.Code - 0x110) q.Value q.Tsc
             elif gpuTypedMsg data length COMP_EV_AXIS_SIZE COMP_EV_AXIS_HDR then
                 let q = kStruct<CompEvAxis> data
+                if gpuPointerPending source then gpuPointerApply state source q.Tsc
+                let sid = WM.focused state.Desktop
                 match state.Layer with
                 | Some layer when shellCaptures state state.PointerY ->
                     Shell.panelScroll layer state.PointerX state.PointerY (-q.Wheel) |> ignore
-                | _ when sid >= 0 -> gpuEventAxis state sid q.Wheel q.HWheel q.Tsc
+                | _ when sid >= 0 && gpuSurfGet state sid gpuSurfFocusPending = 0 ->
+                    gpuEventAxis state sid q.Wheel q.HWheel q.Tsc
                 | _ -> ()
-        gpuSurfFlushDirty state
+    struct (isPointer, ptrStamp)
 
 let private gpuStartShell state (desktop: DesktopShell) (parent: ParentSurface) =
     state.Chrome <- Some (gpuMakeChrome state)
@@ -1996,10 +2197,9 @@ let private gpuTickShell state capture =
                         let isFocused = sid = focused
                         tabs.Add (sid, gpuTitle state sid, isFocused)
                 ov.UpdateWindows (tabs.ToArray())
-                Server.request state.Frame true
             let recording = match capture with Some (c: GpuCapture) -> c.Active | None -> false
             if ov.Tick recording then
-                Server.request state.Frame true
+                gpuComposeOverlay state ov
         | None -> ()
     | Some layer ->
         if state.WindowsChanged then
@@ -2048,12 +2248,14 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
         match shell, parent, overlay with
         | Some desktop, Some output, _ -> gpuStartShell state desktop output
         | None, _, Some ov ->
-            match ov.OnBoot () with
-            | Some bootPort when clients.Length > 0 && clients.[0].Retired ->
-                renderResetClient state.RenderSeam 0 |> ignore
-                clients.[0] <- { Port = bootPort; Sender = 0; Retired = false }
-            | Some bootPort -> gpuCloseServerPort bootPort
-            | None -> ()
+            let initial = ov.OnBoot ()
+            for slot = 0 to initial.Length - 1 do
+                match initial.[slot] with
+                | Some bootPort when slot < clients.Length && clients.[slot].Retired ->
+                    renderResetClient state.RenderSeam slot |> ignore
+                    clients.[slot] <- { Port = bootPort; Sender = 0; Retired = false }
+                | Some bootPort -> gpuCloseServerPort bootPort
+                | None -> ()
         | _ -> ()
         if applicationDesktop then gpuSurfFlushDirty state
         else
@@ -2066,68 +2268,178 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
         List.iteri (fun i rx -> sources.[i] <- { Rx = rx; Dx = 0; Dy = 0; AbsX = -1; AbsY = -1; Mods = 0; EatKey = 0 }) inputs
         let clientCount = clients.Length
         let captureIndex = clientCount + sources.Length
+        let displayIndex = captureIndex + 1
+        let replyIndex = displayIndex + 1
+        let audioIndex = replyIndex + 1
+        let overlayIndex = audioIndex + 1
+        let wakes = match overlay with Some ov -> ov.Wakes | None -> [||]
         let events =
-            Array.init (captureIndex + 1) (fun i ->
+            Array.init (overlayIndex + wakes.Length) (fun i ->
                 if i < clientCount then
                     let client = clients.[i]
                     if client.Retired then Never else gpuRecv input i (endpointRecvEvent client.Port.Request)
                 elif i < captureIndex then gpuRecv input i (endpointRecvEvent sources.[i - clientCount].Rx)
+                elif i >= overlayIndex then gpuRecv input i (fst wakes.[i - overlayIndex])
+                elif i = audioIndex then gpuRecv input i (gpuAudioEvent audio)
+                elif i = replyIndex then
+                    match parent with
+                    | Some p -> gpuRecv input i (endpointRecvEvent p.Reply)
+                    | None -> Never
+                elif i = displayIndex then
+                    if parent.IsNone then gpuRecv input i (gpuPresentEvent state.Renderer) else Never
                 else
                     match capture with
                     | Some c -> gpuRecv input i (endpointRecvEvent c.Ports.CaptureCommand)
                     | None -> Never)
-        let combine () =
-            let mutable combined = Never
-            let mutable index = events.Length - 1
-            while index >= 0 do
-                combined <- Choose(events.[index], combined)
-                index <- index - 1
-            combined
-        let mutable wait = combine ()
+        let ready = sourcesCreate events
         if state.Layer.IsSome then
             putS "[HOME] ready "; putd width; putc 32; putd height; nl ()
-        let mutable first = 0
         let mutable running = shell.IsNone || state.Layer.IsSome
+        let consoleReady = gpuRecv input -1 ConsoleOutput
+        let mutable clockDue =
+            if shell.IsSome || overlay.IsSome then deadlineInMs 1000L<ms> else deadlineNever
+        let mutable displayDue = parent.IsNone
         while running do
             let captureDue =
                 match capture with
                 | Some c when c.Active -> c.Due
                 | _ -> deadlineNever
-            let msg = gpuNextEvent events wait first captureDue
+            let wake =
+                match parent with
+                | None -> if displayDue then deadlineInUs 0L<us> else gpuPresentDeadline captureDue
+                | Some p when p.InFlight -> deadlineAtUs (p.SentAt + 12000000L<us>)
+                | Some p when gpuRegionCount p.Dirty > 0 ->
+                    match p.Blocked with
+                    | Never -> if p.Rejections = 0 then deadlineInUs 0L<us> else deadlineAtUs (p.SentAt + 16000L<us>)
+                    | _ -> deadlineNever
+                | Some _ -> deadlineNever
+            let struct (control, fences) = gpuControlWait state input
+            let extra =
+                match parent with
+                | Some p ->
+                    match p.Blocked with
+                    | Never -> control
+                    | ev -> Choose(gpuRecv input -10 ev, control)
+                | None when gpuPresentFullscreen || state.ConSid < 0 -> control
+                | None -> match control with Never -> consoleReady | _ -> Choose(control, consoleReady)
+            let due = if state.Frame.Pending then deadlineInUs 0L<us> else deadlineEarliest clockDue wake
+            let msg = sourcesWait ready extra (deadlineEarliest fences due)
+            let started = nowUs ()
+            let displayWake = msg <> NOT_READY && input.Source = displayIndex
+            if parent.IsNone then
+                gpuPresentService state.Renderer displayWake
+                if displayDue || displayWake then
+                    displayDue <- false
+                    gpuHotplugService audio
+                    if vgpuBound = 1 then gpuDisplayResizeMaybe state
+            if state.FenceMask <> 0 && ((msg <> NOT_READY && input.Source = -11) || deadlinePassed fences) then gpuSurfPromote state
+            if msg <> NOT_READY && input.Source = -10 then
+                match parent with
+                | Some p ->
+                    p.Blocked <- Never
+                    if msg = ENDPOINT_CLOSED then p.Open <- false
+                | None -> ()
+            elif msg <> NOT_READY && input.Source <= -2 && input.Source > -10 then
+                let sid = -2 - input.Source
+                if msg = ENDPOINT_CLOSED then state.ControlMask <- state.ControlMask &&& ~~~(1 <<< sid)
+                else gpuEventControl state sid
             if parent.IsNone then gpuSliceT0 <- int64 (cycles ())
             let mutable retired = false
-            if msg <> NOT_READY then
+            if msg <> NOT_READY && input.Source >= 0 then
                 let i = input.Source
-                first <- (i + 1) % events.Length
                 if i < clientCount then
                     gpuServe state (i + 1) msg
                     retired <- clients.[i].Retired
                 elif i < captureIndex then
                     let source = sources.[i - clientCount]
+                    let mutable curMsg = msg
+                    let mutable drained = 0
+                    let mutable keepDraining = true
+                    let mutable hasDeferredPtr = false
+                    let mutable deferredPtrStamp = 0L
+                    while keepDraining do
+                        match parent with
+                        | Some p ->
+                            let struct (isPtr, nextStamp) = gpuParentEvent state p source curMsg true deferredPtrStamp
+                            if isPtr then
+                                hasDeferredPtr <- true
+                                deferredPtrStamp <- nextStamp
+                            keepDraining <- p.Open && isPtr && drained < 128
+                        | None ->
+                            if curMsg = ENDPOINT_CLOSED then
+                                retired <- true
+                                keepDraining <- false
+                            else
+                                let struct (status, value, lo, hi) = endpointTryRead3 source.Rx
+                                if status = 1 then
+                                    let kind = inputKind curMsg
+                                    let stamp = int64 (inputStamp lo hi)
+                                    let isPtr = kind = INPUT_REL || kind = INPUT_ABS || kind = INPUT_SYN
+                                    if kind = INPUT_SYN then
+                                        hasDeferredPtr <- true
+                                        deferredPtrStamp <- stamp
+                                    elif kind = INPUT_REL || kind = INPUT_ABS then
+                                        deferredPtrStamp <- stamp
+                                    gpuDesktopInput state source curMsg value stamp true
+                                    keepDraining <- isPtr && drained < 128
+                                else
+                                    keepDraining <- false
+                        if keepDraining then
+                            let next = trySync events.[i]
+                            if next = NOT_READY then keepDraining <- false
+                            else
+                                curMsg <- next
+                                drained <- drained + 1
+                    if hasDeferredPtr || gpuPointerPending source then
+                        gpuPointerApply state source deferredPtrStamp
+                elif i >= overlayIndex then
+                    if msg = ENDPOINT_CLOSED then retired <- true
+                    else
+                        let handle = snd wakes.[i - overlayIndex]
+                        state.PendingAttach <- handle msg
+                elif i = audioIndex then
+                    match audio with
+                    | Some a -> mdAudioService a msg
+                    | None -> ()
+                    retired <- msg = ENDPOINT_CLOSED
+                elif i = displayIndex then
+                    if msg = ENDPOINT_CLOSED then
+                        events.[i] <- gpuRecv input i (gpuPresentEvent None)
+                        sourcesRefresh ready
+                elif i = replyIndex then
                     match parent with
-                    | Some p -> gpuParentEvent state p source msg
-                    | None ->
-                        if msg = ENDPOINT_CLOSED then retired <- true
+                    | Some p ->
+                        state.MaxPresentUs <- max state.MaxPresentUs (int64 (started - p.SentAt))
+                        p.InFlight <- false
+                        if msg = 3 then p.Rejections <- 0
+                        elif msg = ENDPOINT_CLOSED then p.Open <- false
                         else
-                            let struct (status, value, lo, hi) = endpointTryRead3 source.Rx
-                            if status = 1 then gpuDesktopInput state source msg value (int64 (inputStamp lo hi))
+                            p.Rejections <- p.Rejections + 1
+                            if p.Rejections >= 3 then
+                                putS "[NEST] repeated frame rejection; retiring surface\n"
+                                p.Open <- false
+                            else
+                                p.SentAt <- started
+                                parentMarkDirty p 0 0 state.Width state.Height
+                    | None -> ()
                 else
                     match capture with
                     | Some c -> gpuCaptureRequest c gpuFbWidth gpuFbHeight msg
                     | None -> ()
                 if retired then events.[i] <- Never
-            match audio with
-            | Some device when gpuOutServiceMaybe state device -> gpuDisplayResizeMaybe state
-            | _ -> ()
-            gpuSurfPromote state ()
-            gpuEventControls state ()
+            // The visible clock and statistics have a real one-second cadence;
+            // unrelated traffic must not postpone their next update.
+            if deadlinePassed clockDue then clockDue <- deadlineInMs 1000L<ms>
             gpuTickShell state capture
             match parent with
             | Some p ->
+                if p.InFlight && started - p.SentAt >= 12000000L<us> then
+                    putS "[NEST] parent stopped acknowledging frames\n"
+                    p.Open <- false
                 running <- p.Open
-                if p.Dirty then gpuSurfFlushDirty state
+                if gpuRegionCount p.Dirty > 0 && not p.InFlight then gpuSurfFlushDirty state
             | None -> gpuConDrain state ()
-            if state.Frame.Pending then gpuSurfFlushDirty state
+            if state.Frame.Pending || (parent.IsNone && gpuDirtyAny = 1) then gpuSurfFlushDirty state
             match capture with
             | Some c when c.Attached && not state.Frame.Pending ->
                 let scanout = { CapturePixels = gpuFbK (); CaptureStride = gpuFbStride * 1<bytes>
@@ -2159,14 +2471,8 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
                         renderResetClient state.RenderSeam slot |> ignore
                         clients.[slot] <- { Port = port; Sender = 0; Retired = false }
                         events.[slot] <- gpuRecv input slot (endpointRecvEvent port.Request)
-                        wait <- combine ()
+                        sourcesRefresh ready
                     | None -> ()
-            | _ -> ()
-            match state.Overlay, state.PendingAttach with
-            | Some ov, None ->
-                match ov.OnPoll () with
-                | Some port -> state.PendingAttach <- Some port
-                | None -> ()
             | _ -> ()
             match state.PendingAttach with
             | Some port ->
@@ -2177,13 +2483,28 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
                     renderResetClient state.RenderSeam slot |> ignore
                     clients.[slot] <- { Port = port; Sender = 0; Retired = false }
                     events.[slot] <- gpuRecv input slot (endpointRecvEvent port.Request)
-                    wait <- combine ()
+                    sourcesRefresh ready
                 else
                     gpuCloseServerPort port
             | None -> ()
-            if retired then wait <- combine ()
+            if retired then sourcesRefresh ready
+            state.MaxWorkUs <- max state.MaxWorkUs (int64 (nowUs () - started))
+            if deadlinePassed state.NextReport then
+                if max state.MaxInputUs (max state.MaxWorkUs state.MaxPresentUs) >= 33000L then
+                    let sched = rtProcSchedSnapshot (selfPid ())
+                    logEvent 3 301
+                    putS (if parent.IsSome then "[NEST]" else "[GPU-P]")
+                    putS " slow us input="; putd (int state.MaxInputUs)
+                    putS " loop="; putd (int state.MaxWorkUs)
+                    putS " present="; putd (int state.MaxPresentUs)
+                    putS " max-ready="; putd (int (int64 sched.MaxReadyTicks / int64 (max 1 tscPerUs))); nl ()
+                state.MaxInputUs <- 0L
+                state.MaxWorkUs <- 0L
+                state.MaxPresentUs <- 0L
+                state.NextReport <- deadlineInMs 1000L<ms>
             // A perpetually ready input queue never enters syncUntil.
             procCheckpoint () |> ignore
+        sourcesClose ready
         for i = 0 to clients.Length - 1 do
             if not clients.[i].Retired then
                 vgpuRetireRenderClient state.RenderSeam i |> ignore
@@ -2198,19 +2519,53 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
 let gpuProc capture ports inputs console renderer audio applicationDesktop uiFonts themeName =
     gpuRun capture ports inputs console renderer (Some audio) applicationDesktop None gpuFbWidth gpuFbHeight None uiFonts themeName None
 
-// --- Client side: one outstanding request per lane. The sending ticket
-// is closed on timeout, so a late reply cannot satisfy a subsequent call.
-type GpuClient = private { mutable Port: GpuPort }
+// Control RPCs and asynchronous frames share an ordered reply lane.
+type GpuClient = private { mutable Port: GpuPort; Frames: GpuFrames.Queue }
 
 let gpuClientAvailable (client: GpuClient) = gpuPortAvailable client.Port
 let gpuClientEvents (client: GpuClient) = endpointRecvEvent client.Port.Events
 
 let gpuClose (client: GpuClient) =
+    GpuFrames.discard client.Frames
     gpuClosePort client.Port
     client.Port <- gpuNoPort
 
-let gpuOpen port =
-    let connection = { Port = port }
+let private gpuFrameResult client ok =
+    if not ok then gpuClose client
+    ok
+
+let gpuServiceFrames client =
+    gpuClientAvailable client && gpuFrameResult client (GpuFrames.pump client.Frames)
+
+let gpuFramePending (client: GpuClient) = GpuFrames.pending client.Frames
+let gpuFrameReplyReady (client: GpuClient) = EndpointReadable client.Port.Reply
+
+// Out of band: neither an event record length nor an endpoint status.
+let GPU_FRAME_RELEASED = -3
+let gpuFrameEvents (client: GpuClient) =
+    let ack = Wrap (GpuFrames.replies client.Frames, fun reply ->
+        if gpuFrameResult client (GpuFrames.complete client.Frames reply) then GPU_FRAME_RELEASED else ENDPOINT_CLOSED)
+    Choose (ack, gpuClientEvents client)
+
+let gpuQueueFrame (client: GpuClient) sid serial buf stride x y w h =
+    let m = GpuFrames.message sid serial buf stride x y w h
+    m > 0 && gpuFrameResult client (GpuFrames.submit client.Frames m buf)
+
+let gpuQueueLegacyPresent (client: GpuClient) sid buf stride =
+    if gpuFramePending client then false
+    else
+        let m = msgAlloc 32
+        if m <= 0 then false
+        else
+            msgWriteI32 m 0 GPU_SURF_PRESENT
+            msgWriteI32 m 4 sid
+            msgWriteI32 m 8 buf
+            msgWriteI32 m 12 stride
+            msgWriteI32 m 16 0
+            gpuFrameResult client (GpuFrames.submit client.Frames m buf)
+
+let gpuOpen (port: GpuPort) =
+    let connection = { Port = port; Frames = GpuFrames.create port.Send port.Reply }
     if gpuPortAvailable port then
         if endpointTrySend port.Send 0 <> 1 || syncUntil (endpointRecvEvent port.Reply) (deadlineInMs 12000L<ms>) <> 3 then
             gpuClose connection
@@ -2242,9 +2597,14 @@ let gpuClientReadEvent (client: GpuClient) length =
             0
 
 let private gpuCallWithin budget (client: GpuClient) msg buf =
-    if not (gpuEnqueue client msg buf) then -1
+    let deadline = deadlineInMs budget
+    if not (GpuFrames.finish client.Frames deadline) then
+        msgRelease msg
+        gpuClose client
+        -1
+    elif not (gpuEnqueue client msg buf) then -1
     else
-        let reply = syncUntil (endpointRecvEvent client.Port.Reply) (deadlineInMs budget)
+        let reply = syncUntil (GpuFrames.replies client.Frames) deadline
         if reply < 0 then
             if reply = NOT_READY then putS "[GPU-C] call timeout\n"
             gpuClose client
@@ -2256,7 +2616,7 @@ let gpuCall client msg buf = gpuCallWithin 12000L<ms> client msg buf
 // Creating the initial window is part of connecting. The GPU can still be
 // rendering the console's boot backlog after acknowledging the open.
 let gpuCreateWindow client msg = gpuCallWithin 12000L<ms> client msg 0
-let gpuFirstPresent client msg buf = gpuCallWithin 12000L<ms> client msg buf
+
 
 let gpuDestroyWindow client sid =
     let m = msgAlloc COMP_SURF_DESTROY_SIZE
@@ -2267,33 +2627,12 @@ let gpuDestroyWindow client sid =
         q.Pad <- 0
         gpuCall client m 0 = 1
 
+// Protocol probes need the actual rejection code, unlike app producers.
 let gpuPresentFrame client sid serial buf stride grant =
-    let m = msgAlloc COMP_SURF_PRESENT_SIZE
-    if m <= 0 then -1
-    else
-        let mutable q = kStruct<CompSurfPresent> (compMsgInit (msgPayloadK m) COMP_SURF_PRESENT_HDR)
-        q.Sid <- sid
-        q.Stride <- stride
-        q.Buf <- int64 buf
-        q.Fence <- 0L
-        q.Fmt <- COMP_FMT_XRGB8888
-        q.Serial <- serial
-        q.Dx <- 0
-        q.Dy <- 0
-        q.Dw <- 0
-        q.Dh <- 0
-        gpuCall client m (if grant then buf else 0)
+    let m = GpuFrames.message sid serial buf stride 0 0 0 0
+    if m <= 0 then -1 else gpuCall client m (if grant then buf else 0)
 
-let gpuQueueDemoPresent (client: GpuClient) sid buf =
-    let m = msgAlloc 32
-    if m <= 0 then false
-    else
-        msgWriteI32 m 0 GPU_SURF_PRESENT
-        msgWriteI32 m 4 sid
-        msgWriteI32 m 8 buf
-        msgWriteI32 m 12 0
-        msgWriteI32 m 16 0
-        gpuEnqueue client m buf
+let gpuQueueDemoPresent client sid buf = gpuQueueLegacyPresent client sid buf 0
 
 let gpuReq (client: GpuClient) op a b cc d =
     if not (gpuClientAvailable client) || (op = GPU_SURF_PRESENT && b = 0) then -1
@@ -2353,30 +2692,53 @@ let gpuDrawSolids client buf clear (commands: Rbt.Renderer.Virgl.Solid[]) =
             msgRelease msg
             false
 
-let private gpuParentPresent client sid w h pixels first second serial =
-    // Only reuse a snapshot after the parent releases its frame reference.
-    let buf = if bufRefs first = 1 then first elif bufRefs second = 1 then second else 0
-    let m = if buf = 0 then 0 else msgAlloc COMP_SURF_PRESENT_SIZE
-    if m <= 0 then false
-    else
-        let mutable offset = 0
-        let length = w * h * 4
-        while offset < length do
-            let count = min (length - offset) (bufSpan buf offset)
-            kCopy (bufAtPtr buf offset count) (kAdd pixels (offset * 1<bytes>)) (count * 1<bytes>)
-            offset <- offset + count
-        let mutable q = kStruct<CompSurfPresent> (compMsgInit (msgPayloadK m) COMP_SURF_PRESENT_HDR)
-        q.Sid <- sid
-        q.Stride <- w * 4
-        q.Buf <- int64 buf
-        q.Fence <- 0L
-        q.Fmt <- COMP_FMT_XRGB8888
-        q.Serial <- serial
-        q.Dx <- 0
-        q.Dy <- 0
-        q.Dw <- 0
-        q.Dh <- 0
-        gpuCall client m buf = 1
+let private copyParentBox (buf: int) (pixels: KPtr) (w: int) (x0: int) (y0: int) (x1: int) (y1: int) =
+    let stride = w * 4
+    let rowBytes = (x1 - x0) * 4
+    if rowBytes > 0 && y1 > y0 then
+        if bufIsContig buf = 1 then
+            let dstBase = bufAddrPtr buf
+            let off = (y0 * stride + x0 * 4) * 1<bytes>
+            kCopyRows (kAdd dstBase off) (stride * 1<bytes>) (kAdd pixels off) (stride * 1<bytes>) (rowBytes * 1<bytes>) (y1 - y0)
+        else
+            for row = y0 to y1 - 1 do
+                let mutable off = row * stride + x0 * 4
+                let rowEnd = off + rowBytes
+                while off < rowEnd do
+                    let count = min (rowEnd - off) (bufSpan buf off)
+                    kCopy (bufAtPtr buf off count) (kAdd pixels (off * 1<bytes>)) (count * 1<bytes>)
+                    off <- off + count
+
+// The active spare needs its own backlog plus the new pixels. The other
+// spare is still read-only at the parent, so remember these changes there
+// without touching its pixels. Either spare may be chosen after a rejection.
+let private gpuParentRepair dirty useFirst =
+    let a = kAdd dirty gpuRegionBytes
+    let b = kAdd a gpuRegionBytes
+    gpuRegionUnion a dirty
+    gpuRegionUnion b dirty
+    if useFirst then a else b
+
+let private gpuEncodeDamage payload boxes =
+    for i = 0 to gpuRegionCount boxes - 1 do
+        let struct (x0, y0, x1, y1) = gpuRegionBox boxes i
+        kWr32 payload ((16 + 8 * i) * 1<bytes>) (x0 ||| (y0 <<< 16))
+        kWr32 payload ((20 + 8 * i) * 1<bytes>) (x1 ||| (y1 <<< 16))
+
+let private gpuParentPresent (client: GpuClient) sid buf serial boxes =
+    gpuRegionLimit boxes gpuNestedMaxBoxes
+    let payload = kAdd boxes (4 * gpuRegionBytes)
+    kWr32 payload 0<bytes> gpuNestedPresentOp
+    kWr32 payload 4<bytes> sid
+    kWr32 payload 8<bytes> buf
+    kWr32 payload 12<bytes> serial
+    gpuEncodeDamage payload boxes
+    let tx = client.Port.Send
+    let size = (16 + 8 * gpuRegionCount boxes) * 1<bytes>
+    let rc = endpointTrySendRecordBufTo tx (endpointReceiverForSend tx) payload size buf
+    if rc = 1 then None
+    elif rc = ENDPOINT_CLOSED then Some (Always ENDPOINT_CLOSED)
+    else Some (EndpointWritable(tx, 31)) // grant records need an empty 32-word request lane
 
 let private gpuParentCreate client w h decorated =
     let m = msgAlloc COMP_SURF_CREATE_SIZE
@@ -2395,7 +2757,7 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorate
     bufCapStrict ()
     // Per-desktop backing and protected lanes only. Borrowed client frames
     // remain charged to their allocators, not the rest of the desktop tree.
-    ipcLimitCurrent 16384 128 128
+    ipcLimitCurrent 24576 128 128
     let client = gpuOpen outer
     let sid =
         if w < gpuWindowMin || h < gpuWindowMin || w > gpuDesktopMaxW || h > gpuDesktopMaxH ||
@@ -2427,10 +2789,23 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorate
         let first = if kIsNull pixels then 0 else bufAllocFrameTry size
         let second = if first = 0 then 0 else bufAllocFrameTry size
         if second <> 0 then
+            let presentFn s dirty =
+                let generation = bufGeneration ()
+                let buf = if bufRefs first = 1 then first elif bufRefs second = 1 then second else 0
+                if buf = 0 then Some (BuffersChanged generation)
+                else
+                    // Never send spare initialization/repair as visible damage.
+                    let repair = gpuParentRepair dirty (buf = first)
+                    for i = 0 to gpuRegionCount repair - 1 do
+                        let struct (x0, y0, x1, y1) = gpuRegionBox repair i
+                        copyParentBox buf pixels w x0 y0 x1 y1
+                    gpuRegionClear repair
+                    gpuParentPresent client sid buf s dirty
             let p =
                 { Pixels = pixels; Events = outer.Events; Sid = sid; Serial = serial; Open = true
-                  Dirty = false; Focused = focused
-                  Present = fun s -> gpuParentPresent client sid w h pixels first second s }
+                  Dirty = kptrNull; Rejections = 0; Focused = focused
+                  Reply = outer.Reply; InFlight = false; SentAt = 0L<us>
+                  Blocked = Never; Present = presentFn }
             putS "[NEST] parent surface configured\n"
             gpuRun None ports [outer.Events] 0L<sendendpoint> None None true (Some p) w h shell uiFonts themeName overlay
         else gpuCloseServerPorts ports
@@ -2439,7 +2814,7 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorate
         if scratch <> 0 then bufRelease scratch
     gpuClose client
 
-let gpuNestedProc outer ports w h = gpuHostedProc outer ports w h true None None "" None
+let gpuNestedProc outer ports w h themeName = gpuHostedProc outer ports w h true None None themeName None
 
 let gpuDesktopProc outer w h shell =
     gpuHostedProc outer (Array.create gpuSurfMax gpuNoServerPort) w h true (Some shell) None "" None

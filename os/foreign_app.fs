@@ -4,7 +4,7 @@ open UmSection
 open CapRpc
 
 // show/next serve the fixed-layout settings clients. The immediate client
-// instead polls raw events and owns its placement, hit testing and clock.
+// instead waits on raw events and owns its placement, hit testing and clock.
 let checkbox title surface =
     let mutable over = false
     let epoch = nowMs ()
@@ -52,7 +52,7 @@ let checkbox title surface =
                 present 24 60 1 (int n * Wisp.Checkbox.full) n
             | _ -> Error badType)
         methodOf 3 "next" wordKind wordKind (fun _ ->
-            match (RawSurface.poll surface).Scalar with
+            match (RawSurface.pollUntil surface deadlineNever).Scalar with
             | -1 | 0x06000000 | 0x01010001 -> Word -1L
             | 0x01010039 -> Word 1L
             | 0x03010110 when over -> Word 1L
@@ -84,10 +84,18 @@ let checkbox title surface =
                 if x + side > 320 || y + side > 144 || level > Wisp.Checkbox.full then Error badType
                 else present x y scale level (int64 level)
             | _ -> Error badType)
-        methodOf 7 "poll" wordKind wordKind (fun _ ->
-            let event = (RawSurface.poll surface).Scalar
-            if event < 0 then Word -1L
-            else Word ((int64 (nowMs () - epoch) <<< 28) ||| int64 event))
+        // Absolute time in the same epoch as the returned packet. Zero
+        // disables the clock when no transition or countdown is running.
+        methodOf 7 "wait" wordKind wordKind (fun arg ->
+            match arg with
+            | Word due when due >= 0L && due < (1L <<< 35) ->
+                let deadline =
+                    if due = 0L then deadlineNever
+                    else deadlineInMs (due * 1L<ms> - (nowMs () - epoch))
+                let event = (RawSurface.pollUntil surface deadline).Scalar
+                if event < 0 then Word -1L
+                else Word ((int64 (nowMs () - epoch) <<< 28) ||| int64 event)
+            | _ -> Error badType)
         methodOf 8 "metrics" wordKind wordKind (fun arg ->
             match arg with
             | Word n ->

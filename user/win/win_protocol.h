@@ -6,6 +6,7 @@
 enum {
     WinCompactWidth = 320, WinCompactHeight = 200,
     WinXrgb8888 = 1,
+    // WinPoll word 2: wait in ms, 0 = try once, UINT32_MAX = indefinite.
     WinOpen = 1, WinPresent = 3, WinPoll = 4, WinDestroy = 5, WinTicks = 6
 };
 

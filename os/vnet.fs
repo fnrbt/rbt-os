@@ -37,12 +37,11 @@ type VnetState =
       mutable rxDrops: int
       mutable txDrops: int
       mutable irqs: int
-      mutable irqPend: int
-      mutable lost: int
-      mutable wdPend: int
-      mutable wdIrq: int
-      mutable txPending: int
-      evVal: int[] }
+      mutable route: int
+      mutable isr: MmioBase
+      mutable linkWait: Event option
+      mutable rxWait: Event option
+      mutable txPending: int }
 
 let vnTag () = putS "[VNET] "
 let vnMapGet (map: KPtr) (i: int) = kRd32 map (i * 4<bytes>)
@@ -70,8 +69,10 @@ let vnRxPost (s: VnetState) =
     let di = vqAllocDescQ vnQRx
     if di < 0 then 0
     else
+        let epoch = bufGeneration ()
         let h = ndBufAlloc ()
         if h <= 0 then
+            s.rxWait <- Some (BuffersChanged epoch)
             vqFreeDescQ vnQRx di
             0
         else
@@ -83,7 +84,8 @@ let vnRxPost (s: VnetState) =
 
 let vnRxFill (s: VnetState) =
     let mutable n = 0
-    while vnRxPost s = 1 do n <- n + 1
+    s.rxWait <- None
+    while n < s.rxQ && vnRxPost s = 1 do n <- n + 1
     if n > 0 then vnKick s 0
     n
 
@@ -104,21 +106,27 @@ let vnRxOne (s: VnetState) (di: int) =
 
 let vnRxPoll (s: VnetState) =
     let mutable n = 0
-    let mutable di = vqPollUsed vnQRx
-    while di >= 0 do
-        vnRxOne s di
-        n <- n + 1
-        di <- vqPollUsed vnQRx
-    if n > 0 then vnRxFill s |> ignore
+    let mutable more = true
+    while n < 128 && more do
+        let di = vqPollUsed vnQRx
+        if di < 0 then more <- false
+        else
+            vnRxOne s di
+            n <- n + 1
+    if n > 0 || s.rxWait.IsSome then vnRxFill s |> ignore
 
 let vnTxReclaim (s: VnetState) =
-    let mutable di = vqPollUsed vnQTx
-    while di >= 0 do
-        let h = vnMapGet s.txMap di
-        vnMapSet s.txMap di 0
-        vqFreeDescQ vnQTx di
-        if h > 0 then bufRelease h
-        di <- vqPollUsed vnQTx
+    let mutable n = 0
+    let mutable more = true
+    while n < 128 && more do
+        let di = vqPollUsed vnQTx
+        if di < 0 then more <- false
+        else
+            let h = vnMapGet s.txMap di
+            vnMapSet s.txMap di 0
+            vqFreeDescQ vnQTx di
+            if h > 0 then bufRelease h
+            n <- n + 1
 
 let vnTxOne (s: VnetState) (h: int) =
     let di = vqAllocDescQ vnQTx
@@ -142,7 +150,9 @@ let vnTxPump (s: VnetState) =
             s.txPending <- 0
             sent <- sent + 1
         else go <- 0
-    while go = 1 do
+    let mutable budget = 128
+    while go = 1 && budget > 0 do
+        budget <- budget - 1
         let h = ringTryRead s.txRing
         if h <= 0 then go <- 0
         elif bufTake h <> 1 then s.txDrops <- s.txDrops + 1
@@ -178,10 +188,15 @@ let private vnFreeQueue qi size map =
             for i in 0 .. pages - 1 do pageFreeK (kAdd map (i * pageBytes))
 
 let private vnStop (s: VnetState) registered =
+    if s.route >= 0 then
+        pciIntxDisable s.bdf
+        ioapicUnbindIntx s.route s.irq
+        s.route <- -1
     if not (vnReset s) then
         // DMA may still be active. Do not retire the proc or release its buffers.
         putS "[VNET] reset failed; DMA retained\n"
         sync Never 0 |> ignore
+    if not registered && s.irq <> 0<irqwait> then irqWaitFree s.irq true |> ignore
     vnFreeQueue vnQRx s.rxQ s.rxMap
     vnFreeQueue vnQTx s.txQ s.txMap
     if not registered ||
@@ -209,10 +224,7 @@ let private vnNegotiate (s: VnetState) =
 
 let private vnInitQueue (s: VnetState) qi q =
     match s.transport with
-    | VnLegacy bar ->
-        let size = vqInitQueue qi (int bar) q
-        if s.msix = 1 then ioWr16 bar 0x16<regoff> 0
-        size
+    | VnLegacy bar -> vqInitQueue qi (int bar) q
     | VnModern (common, _, notify, mul) ->
         let size = vqInitQueueModernVectorM qi common q (if s.msix = 1 then 0 else -1)
         if size > 0 then
@@ -220,24 +232,66 @@ let private vnInitQueue (s: VnetState) qi q =
             if q = 0 then s.rxNotify <- doorbell else s.txNotify <- doorbell
         size
 
-let vnInitDevice (s: VnetState) =
-    let legacy = match s.transport with VnLegacy _ -> true | VnModern _ -> false
-    pciEnable s.bdf true legacy true
-    if not (vnReset s && vnNegotiate s) then 0
+// Use one counted vector for both queues AND config changes. Check all
+// three assignments before activating queues so refusal can fall back to
+// INTx without abandoning DMA memory or changing the legacy layout live.
+let private vnMsix (s: VnetState) =
+    if not (msixOn s.bdf) then false
     else
-    if msixCount s.bdf > 0 then
-        if s.irq = 0<irqwait> then s.irq <- irqWaitAlloc ()
-        irqConsume s.irq |> ignore
-        if msixOn s.bdf then
-            msixSetVector s.bdf 0 (irqWaitVector s.irq) bspLapicId
-            s.msix <- 1
+        msixSetVector s.bdf 0 (irqWaitVector s.irq) bspLapicId
+        let mutable ok = true
+        match s.transport with
+        | VnLegacy bar ->
+            ioWr16 bar 0x14<regoff> 0
+            ok <- ioRd16 bar 0x14<regoff> = 0
+            for q in 0 .. 1 do
+                ioWr16 bar 0x0E<regoff> q
+                ioWr16 bar 0x16<regoff> 0
+                ok <- ok && ioRd16 bar 0x16<regoff> = 0
+            if ok then s.cfg <- 0x18<regoff>
+        | VnModern (common, _, _, _) ->
+            regWr16 common 16<regoff> 0
+            ok <- regRd16 common 16<regoff> = 0
+            for q in 0 .. 1 do
+                regWr16 common 22<regoff> q
+                regWr16 common 26<regoff> 0
+                ok <- ok && regRd16 common 26<regoff> = 0
+        if not ok then
+            msixMaskEntry s.bdf 0 true
+            let ctrl = pciCapFind s.bdf 0x11 + 2<regoff>
+            pciWr16 s.bdf ctrl (pciRd16 s.bdf ctrl &&& ~~~0x8000)
+        ok
+
+let private vnRoute (s: VnetState) acpi route =
+    if s.irq = 0<irqwait> then s.irq <- irqWaitAlloc ()
+    irqConsume s.irq |> ignore
+    if vnMsix s then
+        s.msix <- 1
+        true
+    else
+        let b = s.bdf
+        let r = if route >= 0 then route else pciIntxRoute acpi b
+        let readable =
             match s.transport with
-            | VnLegacy bar ->
-                s.cfg <- 0x18<regoff>
-                ioWr16 bar 0x14<regoff> 0xFFFF
-            | VnModern (common, _, _, _) -> regWr16 common 16<regoff> 0
-    s.rxQ <- vnInitQueue s vnQRx 0
-    s.txQ <- vnInitQueue s vnQTx 1
+            | VnLegacy _ -> true
+            | VnModern _ ->
+                s.isr <- virtioPciFindCfgM (bdfBus b) (bdfDev b) (bdfFn b) 3
+                s.isr <> mmioOf 0L
+        if readable && ioapicBindIntx r s.irq then
+            s.route <- r
+            pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
+            true
+        else
+            putS "[VNET] no usable interrupt route\n"
+            false
+
+let vnInitDevice (s: VnetState) acpi route =
+    let legacy = match s.transport with VnLegacy _ -> true | VnModern _ -> false
+    pciIntxDisable s.bdf
+    pciEnable s.bdf true legacy true
+    if vnReset s && vnNegotiate s && vnRoute s acpi route then
+        s.rxQ <- vnInitQueue s vnQRx 0
+        s.txQ <- vnInitQueue s vnQTx 1
     if s.rxQ <= 0 || s.txQ <= 0 then 0
     else
         let rxPages = bytesToPagesCeil (int64 (s.rxQ * 4) * 1L<bytes>)
@@ -255,92 +309,57 @@ let vnInitDevice (s: VnetState) =
 
 let vnCheckLink (s: VnetState) =
     let up = vnLinkNow s
-    if up <> s.link then
+    s.linkWait <- if up <> s.link then ndLinkWait s.evtRing up (if up = 1 then 10000 else 0) else None
+    if up <> s.link && s.linkWait.IsNone then
         s.link <- up
         vnTag ()
         if up = 1 then putS "link up\n" else putS "link down\n"
-        ndDrvLink s.evtRing up (if up = 1 then 10000 else 0) |> ignore
 
 let vnControl (s: VnetState) (c: int) =
     let op = (c >>> 24) &&& 0xFF
     if op = ndCtlStats then
-        ndDrvStats s.evtRing s.rxCount s.txCount s.rxDrops s.txDrops s.irqs s.lost |> ignore
+        ndDrvStats s.evtRing s.rxCount s.txCount s.rxDrops s.txDrops s.irqs 0 |> ignore
 
-let vnService (s: VnetState) =
-    vnRxPoll s
-    vnTxPump s
-    vnCheckLink s
-
-let vnWorkPending () =
-    if vqUsedPending vnQRx = 1 || vqUsedPending vnQTx = 1 then 1 else 0
-
-let vnWatchdog (s: VnetState) =
-    let p = vnWorkPending ()
-    if p = 1 && s.wdPend = 1 && s.irqs = s.wdIrq then
-        s.lost <- s.lost + 1
-        vnTag ()
-        putS "warn: lost interrupt (work pending 100 ms, no irq) lost="
-        putd s.lost
-        nl ()
-        vnService s
-    s.wdPend <- vnWorkPending ()
-    s.wdIrq <- s.irqs
-
-// Wraps only stash values; dispatch performs all waking operations after sync.
-let vnEv (s: VnetState) (kind: int) (v: int) =
-    s.evVal.[kind] <- v
-    kind
-let private vnEvents (s: VnetState) (fault: RecvEndpoint) =
-    let ctl = Wrap(Recv s.ctlRing, fun c -> vnEv s 3 c)
-    let service = if s.msix = 1 then Choose(Wrap(WaitIrq s.irq, fun _ -> vnEv s 1 0), ctl) else ctl
+let private vnLoop (s: VnetState) (fault: RecvEndpoint) =
+    let service = Choose(Wrap(WaitIrq s.irq, fun _ -> 2), RingReadable s.ctlRing)
     let stalled =
         if int64 fault = 0L then service
         else Choose(Wrap(endpointRecvEvent fault, fun _ -> 4), service)
-    let work = Choose(stalled, Wrap(Recv s.txRing, fun h -> vnEv s 2 h))
-    struct (work, stalled)
-
-let vnDispatch (s: VnetState) (kind: int) =
-    let v = s.evVal.[kind]
-    if kind = 1 then
-        s.irqs <- s.irqs + 1
-        s.irqPend <- 1
-    if kind = 2 then
-        if bufTake v = 1 then s.txPending <- v
-        else s.txDrops <- s.txDrops + 1
-    if kind = 3 then vnControl s v
-
-let private vnLoop (s: VnetState) (fault: RecvEndpoint) =
-    let struct (work, stalled) = vnEvents s fault
-    let polled = s.msix = 0
-    let period = if polled then 2000L<us> else 100000L<us>
-    let mutable nextTick = deadlineInUs period
-    let mutable live = true
-    while live do
-        // A full TX queue already left us holding one frame. Leave subsequent
-        // grants on the ring until a completion makes room for that frame.
-        let evt = if s.txPending = 0 then work else stalled
-        let r = if not (deadlinePassed nextTick) then Proc.syncUntil evt nextTick else NOT_READY
-        if r = 4 then live <- false
+    let work = Choose(stalled, RingReadable s.txRing)
+    let rx = vqGetK vnQRx vqfAvailBase
+    let tx = vqGetK vnQTx vqfAvailBase
+    let mutable wake = 0
+    while wake <> 4 do
+        // No EVENT_IDX negotiated: bit zero suppresses used notifications.
+        // A config interrupt can still arrive while the queues are masked.
+        kWr16 rx 0<bytes> 1
+        kWr16 tx 0<bytes> 1
+        let irq = wake = 2 || irqConsume s.irq
+        if irq then
+            s.irqs <- s.irqs + 1
+            if s.route >= 0 then
+                match s.transport with
+                | VnLegacy bar -> ioRd8 bar 0x13<regoff> |> ignore
+                | VnModern _ -> regRd8 s.isr 0<regoff> |> ignore
+                ioapicRearmIntx s.route s.irq
+        if irq || s.linkWait.IsSome then vnCheckLink s
+        let c = ringTryRead s.ctlRing
+        if c > 0 then vnControl s c
+        vnRxPoll s
+        vnTxPump s
+        kWr16 rx 0<bytes> 0
+        kWr16 tx 0<bytes> 0
+        dmaRmb ()
+        if vqUsedPending vnQRx = 1 || vqUsedPending vnQTx = 1 then
+            yieldProc ()
+            wake <- trySync stalled
         else
-            if r > 0 then vnDispatch s r
-            let tick = deadlinePassed nextTick
-            if tick then
-                nextTick <- deadlineInUs period
-                // An empty RX queue cannot interrupt us when buffers become
-                // available again. A full queue costs just a free-head check.
-                vnRxFill s |> ignore
-            if polled then
-                if tick || r <> NOT_READY then vnService s
-            elif s.irqPend = 1 then
-                s.irqPend <- 0
-                vnService s
-            else
-                if r <> NOT_READY then vnTxPump s
-                if tick then
-                    vnCheckLink s
-                    vnWatchdog s
+            let wait = if s.txPending = 0 then work else stalled
+            let refill = match s.rxWait with Some e -> Choose(e, wait) | None -> wait
+            let evt = match s.linkWait with Some e -> Choose(e, refill) | None -> refill
+            wake <- sync evt 0
 
-let private vnProc ((bdf, transport), port, fault: RecvEndpoint, report: SendEndpoint, irq: IrqWait) =
+let private vnProc ((bdf, transport), port, acpi, route, fault: RecvEndpoint, report: SendEndpoint, irq: IrqWait) =
     bufCapStrict ()
     let hdr = match transport with VnLegacy _ -> 10<bytes> | VnModern _ -> 12<bytes>
     let s =
@@ -350,12 +369,11 @@ let private vnProc ((bdf, transport), port, fault: RecvEndpoint, report: SendEnd
           txRing = ringCreate 256; rxRing = ringCreate 256
           ctlRing = ringCreate 16; evtRing = ringCreate 16; link = -1
           rxCount = 0; txCount = 0; rxDrops = 0; txDrops = 0; irqs = 0
-          irqPend = 0; lost = 0; wdPend = 0; wdIrq = 0; txPending = 0
-          evVal = Array.zeroCreate 4 }
+          route = -1; isr = mmioOf 0L; linkWait = None; rxWait = None; txPending = 0 }
     if s.txRing = 0 || s.rxRing = 0 || s.ctlRing = 0 || s.evtRing = 0 then
         ndDrvFreeRings s.txRing s.rxRing s.ctlRing s.evtRing
         putS "[VNET] ring allocation failed\n"
-    elif vnInitDevice s = 0 then
+    elif vnInitDevice s acpi route = 0 then
         vnStop s false |> ignore
         putS "[VNET] init failed\n"
     else
@@ -363,7 +381,7 @@ let private vnProc ((bdf, transport), port, fault: RecvEndpoint, report: SendEnd
         putS "virtio-net "
         putx8 (bdfBus bdf); putc 58; putx8 (bdfDev bdf); putc 46; putd (bdfFn bdf)
         putS " rxq="; putd s.rxQ; putS " txq="; putd s.txQ
-        putS (if s.msix = 1 then " irq msix" else " irq poll")
+        putS (if s.msix = 1 then " irq msix" else " irq intx")
         putS (if s.feat &&& vnFeatStatus <> 0 then " status" else "")
         match transport with
         | VnLegacy _ -> putS " legacy"
@@ -387,14 +405,17 @@ let private vnProc ((bdf, transport), port, fault: RecvEndpoint, report: SendEnd
             vnStop s false |> ignore
             putS "[VNET] netdev register failed\n"
 
-let private vnSpawn device port fault report irq =
+let private vnSpawn device port acpi route fault report irq =
     spawnWithEndpointWiring "vnet" 0 (heapSize 1048576L<bytes>) 0L<bytes> (fun child ->
         let moved = ndMovePort port child false
         let f = if int64 fault = 0L then fault else endpointMoveRecv fault child false
         let r = if int64 report = 0L then report else endpointMoveSend report child false
         if not (ndPortValid moved) || (int64 fault <> 0L && int64 f = 0L) ||
            (int64 report <> 0L && int64 r = 0L) then None
-        else Some (device, moved, f, r, irq)) vnProc
+        else
+            match acpiBindClient acpi child with
+            | Some client -> Some (device, moved, client, route, f, r, irq)
+            | None -> None) vnProc
 
 // The restart test has one request to retire and one completion reply.
 // The supervisor owns the replacement network port, not the test client.
@@ -424,11 +445,15 @@ let private vnRetired report count =
         putS "[VNET] retired rx="; putd reaped; putS " rings=4 queues=2\n"
         irq
 
-let private vnSupervise (device, port, replacement, fault, ready) =
+let private vnSupervise (device, port, replacement, acpi, fault, ready) =
     // Power-of-two ring for up to bufMax-1 posted handles plus the depth,
     // four ring identities and IRQ. No shared pointers or buffer grants.
     let struct (reportCtl, toSupervisor, report) = endpointCreate (2 * bufMax)
-    let p = vnSpawn device port fault toSupervisor 0<irqwait>
+    // The supervisor keeps the non-transferable ACPI capability. Both
+    // workers receive only the resolved PCI route, never a shared client.
+    let bdf, _ = device
+    let route = pciIntxRoute acpi bdf
+    let p = vnSpawn device port None route fault toSupervisor 0<irqwait>
     if int64 p = 0L then kernelPanic "vnet initial worker"
     let serial = int (int64 p >>> 32)
     let ev = endpointRecvEvent report
@@ -437,15 +462,14 @@ let private vnSupervise (device, port, replacement, fault, ready) =
     else
         // The report starts before reset and the 3 s unregister handshake.
         let deadline = deadlineInMs 4000L<ms>
-        while procSerialAlive serial = 1 && not (deadlinePassed deadline) do
-            yield_ ()
+        let retired = Proc.waitRetired p deadline
         procReapDead ()
-        let irq = if procSerialAlive serial = 0 then vnRetired report count else -1
+        let irq = if retired then vnRetired report count else -1
         if irq < 0 then
             putS "[VNET] restart FAIL: worker or resources not retired\n"
         else
             let struct (nextCtl, toSupervisor, nextReport) = endpointCreate 4
-            let next = vnSpawn device replacement 0L<recvendpoint> toSupervisor (irq * 1<irqwait>)
+            let next = vnSpawn device replacement None route 0L<recvendpoint> toSupervisor (irq * 1<irqwait>)
             if int64 next <> 0L && int (int64 next >>> 32) <> serial &&
                syncUntil (endpointRecvEvent nextReport) (deadlineInMs 3000L<ms>) = 1 then
                 putS "[VNET] restart OK: old worker buffer reaped, fresh serial\n"
@@ -474,9 +498,10 @@ let private vnFind () =
             if common = mmioOf 0L || notify = mmioOf 0L || device = mmioOf 0L then None
             else Some (bdf, VnModern (common, device, notify, virtioNotifyMul bus dev fn))
 
-let vnetBoot port replacement =
+let vnetBoot port replacement acpi =
     match vnFind () with
     | None ->
+        acpiCloseClient acpi
         ndClosePort port
         ndClosePort replacement
         putS "[VNET] no supported virtio-net device\n"
@@ -485,7 +510,7 @@ let vnetBoot port replacement =
         let p, client =
             if fwcfgFind "opt/fsc/vnet-restart" = 0 then
                 ndClosePort replacement
-                vnSpawn device port 0L<recvendpoint> 0L<sendendpoint> 0<irqwait>, None
+                vnSpawn device port acpi -1 0L<recvendpoint> 0L<sendendpoint> 0<irqwait>, None
             else
                 let struct (_, fault, fromTest) = endpointCreate 4
                 let struct (_, toTest, ready) = endpointCreate 4
@@ -495,7 +520,10 @@ let vnetBoot port replacement =
                     let f = endpointMoveRecv fromTest child true
                     let r = endpointMoveSend toTest child false
                     if not (ndPortValid first && ndPortValid next) || int64 f = 0L || int64 r = 0L then None
-                    else Some (device, first, next, f, r)) vnSupervise
+                    else
+                        match acpiBindClient acpi child with
+                        | Some client -> Some (device, first, next, client, f, r)
+                        | None -> None) vnSupervise
                 pid, Some { fault = fault; ready = ready }
         if int64 p = 0L then kernelPanic "vnet wiring"
         putS "[VNET] driver pid="

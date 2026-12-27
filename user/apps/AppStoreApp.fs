@@ -620,7 +620,7 @@ let beginInstallProgress (m: Model) (appId: string) : Model =
         StatusText = "Downloading & installing " + appId + "..."
         StatusOk = true }
 
-let applyInstallPollReply (m: Model) (raw: string) : Model * bool * int =
+let applyInstallProgress (m: Model) (raw: string) : Model * bool * int =
     let cols = splitOnChar raw '\t'
     let rawPct = if cols.Length >= 1 then parseIntSafe cols.[0] else m.InstallPercent
     let pct = if rawPct < 0 then 0 elif rawPct > 100 then 100 else rawPct
@@ -1138,6 +1138,7 @@ open Rbt.Renderer.Types
 
 type Env =
     { RpcClient: CapRpc.Channel option
+      InstallRing: int
       AppMgr: AppManager.Client
       FontsBuf: FrozenBuf }
 
@@ -1294,7 +1295,7 @@ let private putRect (label: string) (rOpt: UiRect option) =
         putd r.X; putS ","; putd r.Y; putS ","; putd r.W; putS ","; putd r.H; putS ")"
     | None -> ()
 
-let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: CapRpc.Channel option, appMgr: AppManager.Client, fontsBuf: FrozenBuf) =
+let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: CapRpc.Channel option, installRing: int, appMgr: AppManager.Client, fontsBuf: FrozenBuf) =
     bufCapStrict ()
     let safeW = max 480 winW
     let safeH = max 360 winH
@@ -1339,15 +1340,8 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
             raster.Init safeW safeH
             raster.Submit rcmds
             let frame = raster.Finish ()
-            RawSurface.presentWith surface (fun h _len ->
-                let dst = bufAddrPtr h
-                if kIsNull dst then false
-                else
-                    let px = frame.Px
-                    let count = min (safeW * safeH) px.Length
-                    for i = 0 to count - 1 do
-                        kWr32 dst (i * 4<bytes>) (int px.[i])
-                    true) |> ignore
+            RawSurface.presentWith surface (fun h length ->
+                RawSurface.copyPixels h frame.Px (length / 4)) |> ignore
 
         present ()
         putS "[APP-STORE] ready"
@@ -1358,18 +1352,30 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
         let mutable pointerX = 0
         let mutable pointerY = 0
         let mutable running = true
-        let mutable nextInstallPoll = deadlineInMs 0L<ms>
+        // The provider consumes the coalesced token under the same lock as
+        // the snapshot. The local (no guest) install completes synchronously.
+        let progress =
+            if installRing = 0 then Always 2
+            else
+                match rpcChannelOpt with
+                | Some ch -> Wrap(Choose(RingReadable installRing, EndpointReadable ch.Receive), fun _ -> 2)
+                | None -> Never
+        let mutable progressMethod = 0
         while running do
-            let ev = RawSurface.poll surface
+            let changed =
+                model.InstallActive.IsSome &&
+                syncUntil (Choose(progress, RawSurface.inputReady surface)) deadlineNever = 2
+            let ev =
+                if model.InstallActive.IsSome then RawSurface.tryPoll surface
+                else RawSurface.pollUntil surface deadlineNever
             let mutable actions : UiAction list = []
             let mutable dirty = false
             let mutable submitSearch = false
             match model.InstallActive, rpcOpt with
-            | Some activeId, Some rpc when deadlinePassed nextInstallPoll ->
-                nextInstallPoll <- deadlineInMs 250L<ms>
-                match CapRpc.byName rpc "store_install_poll" CapRpc.Empty with
+            | Some activeId, Some rpc when changed ->
+                match CapRpc.invoke rpc progressMethod CapRpc.Empty with
                 | CapRpc.Text raw ->
-                    let m1, isDone, exitCode = applyInstallPollReply model raw
+                    let m1, isDone, exitCode = applyInstallProgress model raw
                     model <- m1
                     dirty <- true
                     if isDone then
@@ -1384,10 +1390,12 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                             putS "[APP-STORE] install ERR "; putS activeId; putS " exit="; putd exitCode; nl ()
                             model <- applyRpcError model "store_install" exitCode
                 | CapRpc.Error code ->
-                    putS "[APP-STORE] install-poll ERR code="; putd code; nl ()
-                    model <- finishInstallProgress (applyRpcError model "store_install_poll" code)
+                    putS "[APP-STORE] install-progress ERR code="; putd code; nl ()
+                    model <- finishInstallProgress (applyRpcError model "store_install_progress" code)
                     dirty <- true
-                | _ -> ()
+                | _ ->
+                    model <- finishInstallProgress (applyRpcError model "store_install_progress" CapRpc.badType)
+                    dirty <- true
             | _ -> ()
             match ev.Scalar with
             | -1 | 0x06000000 -> running <- false
@@ -1447,9 +1455,15 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                         if model.InstallActive.IsNone then
                             model <- beginInstallProgress model appId
                             present ()
-                            match CapRpc.byName rpc "store_install_start" (CapRpc.Text appId) with
+                            if progressMethod = 0 then
+                                match CapRpc.lookup rpc "store_install_progress" with
+                                | Some methodInfo -> progressMethod <- methodInfo.Id
+                                | None -> ()
+                            let started =
+                                if progressMethod = 0 then CapRpc.Error CapRpc.unknown
+                                else CapRpc.byName rpc "store_install_start" (CapRpc.Text appId)
+                            match started with
                             | CapRpc.Text _ ->
-                                nextInstallPoll <- deadlineInMs 250L<ms>
                                 putS "[APP-STORE] install-start "; putS appId; nl ()
                             | CapRpc.Error code ->
                                 putS "[APP-STORE] install-start ERR "; putS appId; putS " code="; putd code; nl ()
@@ -1548,7 +1562,7 @@ let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
                 if not (gpuPortAvailable boundGpu) then None
                 elif movedRpc.IsNone then None
                 elif env.FontsBuf <> noFrozenBuf && not (bufFrozenShare env.FontsBuf child) then None
-                else Some (boundGpu, winW, winH, movedRpc.Value, movedAppMgr, env.FontsBuf))
+                else Some (boundGpu, winW, winH, movedRpc.Value, env.InstallRing, movedAppMgr, env.FontsBuf))
             runStore abort
     if int64 id = 0L then
         gpuClosePort gpuPort

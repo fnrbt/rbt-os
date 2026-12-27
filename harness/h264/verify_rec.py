@@ -1,7 +1,7 @@
 # Verify a recording made by the OS (track E): usage
 #   verify_rec.py FILE.h264 SERIAL.txt W H FPS MIN_FRAMES [PSNR_MIN [SCREEN]] [--backend NAME]
 # - ffmpeg decodes it cleanly (-xerror, explode on any error, no messages);
-# - stream properties: H.264 Constrained Baseline (CPU) or Main (VDEnc),
+# - stream properties: H.264 Constrained Baseline (CPU), Main (VDEnc) or High (QEMU),
 #   W x H, BT.709 tv range;
 # - decoded frame count == frames the recorder reported (serial "[REC] F")
 #   == "[REC] DONE frames=", and >= MIN_FRAMES;
@@ -20,7 +20,8 @@ p.add_argument('fps', type=int)
 p.add_argument('min_frames', type=int)
 p.add_argument('psnr_min', nargs='?', type=float, default=32.0)
 p.add_argument('screen', nargs='?')
-p.add_argument('--backend', choices=('cpu-reference', 'intel-vdenc'), default='cpu-reference')
+profiles = {'cpu-reference': 'Constrained Baseline', 'intel-vdenc': 'Main', 'qemu-ffmpeg': 'High'}
+p.add_argument('--backend', choices=profiles, default='cpu-reference')
 args = p.parse_args()
 fn, serial, W, H, FPS, MINF = args.file, args.serial, args.width, args.height, args.fps, args.min_frames
 PSNR_MIN = args.psnr_min
@@ -43,7 +44,7 @@ types = [f['pict_type'] for f in probe['frames']]
 if types != ['I' if f[3] == 1 else 'P' for f in frames] or types[:1] != ['I'] or 'P' not in types:
     fails.append(f'decoder picture types do not match recorder IDR/P claims: {types}')
 print('stream:', {k: st.get(k) for k in ('codec_name', 'profile', 'width', 'height', 'pix_fmt', 'color_range', 'color_space', 'color_primaries', 'color_transfer')})
-profile = 'Main' if args.backend == 'intel-vdenc' else 'Constrained Baseline'
+profile = profiles[args.backend]
 want = {'codec_name': 'h264', 'profile': profile, 'width': W, 'height': H, 'pix_fmt': 'yuv420p',
         'color_range': 'tv', 'color_space': 'bt709', 'color_primaries': 'bt709', 'color_transfer': 'bt709'}
 for k, v in want.items():
