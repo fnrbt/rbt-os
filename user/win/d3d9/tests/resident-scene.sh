@@ -4,13 +4,19 @@
 # blit-submit.c in place of rbt_submit_desktop.c; resident-scene-replay.fsx executes its
 # frames on the software renderer and checks each presented image against the reference.
 #   WINE=/absolute/wine WINEPREFIX=/absolute/private/directory \
-#       xvfb-run -a bash resident-scene.sh /absolute/new/directory
+#       xvfb-run -a bash resident-scene.sh /absolute/new/directory [--timing /absolute/guest.exe]
+# --timing checks the 9 unkeyed frames instead. Ours then runs an exact copy of guest.exe, an
+# already built SCENE_TIMING guest. As that reads back only its first frame, the reference is
+# the same source linked with scripts/d3d_apps/reference.c, which saves every presented image.
 # WINEPREFIX must exist and be dedicated to tests. The caller supplies DISPLAY, with OpenGL
 # for the builtin DLL, and stops the Wine server.
 #
 # The output directory must not exist. It keeps the programs, logs and captures:
 #   reference/  0.bgra 1.bgra 2.bgra, the same as PNG, wine.log, evidence.txt
-#   engine/     0.bgra 1.bgra 2.bgra, d3d9.dll, replay.log
+#   engine/     0.bgra 1.bgra 2.bgra, d3d9.dll, replay.log, present-0.bgra to present-2.bgra
+# With --timing, reference/ has 0.bgra to 8.bgra and index.tsv, and engine/ has only the
+# present-0.bgra to present-8.bgra of the replay. RESIDENT_TRACE=1 adds
+# engine/resident-trace.tsv, which resident-scene-replay.fsx describes.
 #
 # RBTC overrides the F# compiler: a command name or a path. RBT_GPU, an absolute path,
 # overrides the rbt-gpu checkout beside this repository. D3D9_SOURCE, an absolute path,
@@ -21,8 +27,13 @@
 set -euo pipefail
 usage() { echo "resident-scene.sh: $*" >&2; exit 2; }
 fail() { echo "resident-scene.sh: $*" >&2; exit 1; }
-[[ $# == 1 && $1 == /* ]] || usage 'takes one argument, the absolute path of a new output directory'
+[[ ${1:-} == /* && ( $# == 1 || ( $# == 3 && $2 == --timing && $3 == /* ) ) ]] ||
+    usage 'takes the absolute path of a new output directory, then optionally --timing ABSOLUTE_GUEST_EXE'
 out=$1
+guest=${3:-}
+frames=3
+[[ -z $guest ]] || frames=9
+[[ -z $guest || -f $guest ]] || usage "$guest is not a file"
 [[ ! -e $out && ! -L $out ]] || usage "$out already exists"
 [[ ${WINE:-} == /* && -f $WINE && -x $WINE ]] || usage 'WINE must be the absolute path of an executable'
 [[ ${WINEPREFIX:-} == /* && -d $WINEPREFIX ]] || usage 'WINEPREFIX must be an existing absolute directory'
@@ -40,8 +51,10 @@ for tool in "$rbtc" clang lld-link dotnet python3 x86_64-w64-mingw32-gcc; do
     command -v "$tool" >/dev/null || usage "$tool is not available"
 done
 python3 -c 'from PIL import Image' || usage 'python3 has no PIL'
+wrapper=$root/scripts/d3d_apps/reference.c
+[[ -z $guest || -f $wrapper ]] || usage "$wrapper is missing"
 declare -A library
-for dll in d3d9 kernel32 user32 ntdll; do
+for dll in d3d9 kernel32 user32 ntdll ${guest:+msvcrt}; do
     library[$dll]=$(x86_64-w64-mingw32-gcc -print-file-name="lib$dll.a")
     [[ -f ${library[$dll]} ]] || usage "MinGW-w64 has no lib$dll.a"
 done
@@ -64,11 +77,17 @@ cc=(clang --target=x86_64-w64-windows-gnu -std=gnu2x -Wall -Wextra -Werror -O2 -
     -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 -DWINVER=0x0601)
 link=(lld-link /machine:x64 /nodefaultlib /dynamicbase /nxcompat /timestamp:0)
 
-"${cc[@]}" -DFIXTURE_GUEST -include "$here/guest.h" -DSCENE_CAPTURE \
+scene=(-DSCENE_CAPTURE)
+inputs=("$work/resident-scene.obj" "${library[d3d9]}" "${library[kernel32]}" "${library[user32]}")
+if [[ -n $guest ]]; then
+    scene=(-DSCENE_TIMING -DDirect3DCreate9=ReferenceCreate9)
+    "${cc[@]}" -c "$wrapper" -o "$work/reference.obj"
+    inputs+=("$work/reference.obj" "${library[msvcrt]}")
+fi
+"${cc[@]}" -DFIXTURE_GUEST -include "$here/guest.h" "${scene[@]}" \
     -c "$here/resident-scene.c" -o "$work/resident-scene.obj"
-"${link[@]}" /subsystem:console /entry:PipelineMain /out:"$out/reference/resident-scene.exe" \
-    "$work/resident-scene.obj" "${library[d3d9]}" "${library[kernel32]}" "${library[user32]}"
-cp "$out/reference/resident-scene.exe" "$out/engine/"
+"${link[@]}" /subsystem:console /entry:PipelineMain /out:"$out/reference/resident-scene.exe" "${inputs[@]}"
+cp "${guest:-$out/reference/resident-scene.exe}" "$out/engine/resident-scene.exe"
 
 dotnet fsi --quiet --nologo "$stage/win/d3d9/texture-commands.fsx" "$work/texture-commands.inc"
 # The test transport comes from the DLL's tree, as a baseline snapshot has its own frozen copy.
@@ -127,14 +146,19 @@ renderer=$(grep -aE 'trace:d3d:[[:alnum:]_]+ GL_(VENDOR|RENDERER|VERSION): ' "$l
 [[ $renderer == *GL_RENDERER* && $renderer == *Mesa* ]] || fail "no Mesa OpenGL renderer in $log"
 echo "$renderer" >>"$evidence"
 
-python3 - "$out/reference" <<'EOF'
+if [[ -n $guest ]]; then
+    # One line for each successful Present: frame, width, height, D3DFMT_X8R8G8B8.
+    for ((index = 0; index < frames; ++index)); do printf '%d\t320\t200\t22\n' "$index"; done |
+        cmp - "$out/reference/index.tsv" || fail "the reference did not present exactly $frames frames"
+fi
+python3 - "$out/reference" "$frames" <<'EOF'
 import pathlib, sys
 from PIL import Image
 
-directory = pathlib.Path(sys.argv[1])
+directory, frames = pathlib.Path(sys.argv[1]), int(sys.argv[2])
 size = (320, 200)
 images = set()
-for index in range(3):
+for index in range(frames):
     path = directory / f"{index}.bgra"
     data = path.read_bytes() if path.is_file() else sys.exit(f"resident-scene.sh: {path} is missing")
     if len(data) != size[0] * size[1] * 4:
@@ -142,18 +166,21 @@ for index in range(3):
     image = Image.frombytes("RGB", size, data, "raw", "BGRX")
     image.save(path.with_suffix(".png"))
     images.add(image.tobytes())
-if len(images) != 3:
+if len(images) != frames:
     sys.exit("resident-scene.sh: the reference frames are not all different")
 EOF
 echo 'PASS: resident-scene.c with builtin d3d9.dll'
 
 run engine replay.log env "WINEDLLOVERRIDES=d3d9,*d3d9=n;mscoree,mshtml=" WINEDEBUG=-all \
     dotnet fsi --quiet --nologo "$stage/win/d3d9/tests/resident-scene-replay.fsx" \
-    "$WINE" ./resident-scene.exe "$out/reference"
+    "$WINE" ./resident-scene.exe "$out/reference" ${guest:+--timing}
 cat "$out/engine/replay.log"
-different=
-for index in 0 1 2; do
-    cmp "$out/reference/$index.bgra" "$out/engine/$index.bgra" || different+=" $index"
-done
-[[ -z $different ]] || fail "readback differs from the reference in frames:$different"
+# The timing guest saves no readbacks. The replay has compared every image it presented.
+if [[ -z $guest ]]; then
+    different=
+    for index in 0 1 2; do
+        cmp "$out/reference/$index.bgra" "$out/engine/$index.bgra" || different+=" $index"
+    done
+    [[ -z $different ]] || fail "readback differs from the reference in frames:$different"
+fi
 echo "PASS: resident-scene.c with our d3d9.dll; evidence in $out"

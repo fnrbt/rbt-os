@@ -1,10 +1,12 @@
-// dotnet fsi --quiet --nologo resident-scene-replay.fsx <wine> <program> <reference directory>
+// dotnet fsi --quiet --nologo resident-scene-replay.fsx <wine> <program> <reference directory> [--timing]
 //
 // Runs the program under Wine and executes the frames that blit-submit.c sends, as they
 // arrive, in the real Render session on the software device. The program must present
 // exactly three 320x200 images, each after at least one readback, and their RGB must equal
 // 0.bgra, 1.bgra and 2.bgra of the reference directory, which stock Wine produced. The
 // images are saved as present-0.bgra to present-2.bgra in the current directory.
+// With --timing, for a SCENE_TIMING program, there must be exactly nine images, 0 to 8, with
+// at least one readback before the first and none between the others.
 //
 // Prints what the accepted requests cost, one line for each present and one for the
 // teardown after the last. A present's line covers the requests since the previous present,
@@ -22,6 +24,12 @@
 //   passes, submits, wait_idles BeginRenderPass, Submit and WaitIdle commands
 //   software_replay_us          time in Session.SubmitWithExtent on the software device,
 //                               including JIT compilation. Not GPU or IPC time.
+//
+// RESIDENT_TRACE=1 also writes resident-trace.tsv in the current directory, one line for each
+// accepted request: its serial, the index of the present it leads up to (the number of
+// presents for the teardown), its route, wire bytes, present ID (0 unless the request itself
+// presents), grant and readback bytes, and its commands in order. "Name*3" is a run of three, and "WriteBuffer(96)" writes a grant of 96 bytes. It holds
+// no contents, and is written outside the time that software_replay_us measures.
 #load "../../../../../rbt-gpu/src/Core/Ir.fs" "../../../../../rbt-gpu/src/Core/IrBinary.fs" "../../../../../rbt-gpu/src/Core/Device.fs"
 #load "../../../../../rbt-gpu/src/Frontends/DxbcFormat.fs" "../../../../../rbt-gpu/src/Frontends/DxbcAlu.fs" "../../../../../rbt-gpu/src/Frontends/DxbcReader.fs"
 #load "../../../../../rbt-gpu/src/Frontends/D3D9Format.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Alu.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Reader.fs"
@@ -32,9 +40,11 @@
 open System
 open System.Diagnostics
 open System.IO
+open Microsoft.FSharp.Reflection
 open Rbt.Gpu.Render
 
 let Presents = 3
+let TimingPresents = 9
 let Width = 320
 let Height = 200
 let ImageBytes = Width * Height * 4
@@ -94,6 +104,32 @@ type Cost() =
             name cost.Requests cost.AsyncRequests (cost.Requests - cost.AsyncRequests) cost.WireBytes cost.GrantBytes cost.Reads cost.ReadBytes cost.DrawRequests cost.Draws
             cost.Passes cost.Submits cost.WaitIdles (cost.ReplayTicks * 1000000L / Stopwatch.Frequency)
 
+// --- trace ----------------------------------------------------------------------
+
+/// The commands' names in order, with equal neighbors joined.
+let describe (batch: Protocol.Batch) (commands: Protocol.Command[]) =
+    let names =
+        commands |> Array.map (fun command ->
+            let case, _ = FSharpValue.GetUnionFields(command, typeof<Protocol.Command>)
+            match command with
+            | Protocol.Command.WriteBuffer(_, _, grant) -> sprintf "%s(%d)" case.Name batch.Grants[grant].Length
+            | _ -> case.Name)
+    let runs = ResizeArray<string>()
+    let mutable start = 0
+    for i in 1 .. names.Length do
+        if i = names.Length || names[i] <> names[start] then
+            runs.Add(if i - start = 1 then names[start] else sprintf "%s*%d" names[start] (i - start))
+            start <- i
+    String.Join(" ", runs)
+
+/// The trace file, or null unless RESIDENT_TRACE is 1.
+let openTrace () : StreamWriter =
+    if Environment.GetEnvironmentVariable "RESIDENT_TRACE" = "1" then
+        let trace = new StreamWriter("resident-trace.tsv")
+        trace.WriteLine "serial\tpresent\troute\twire_bytes\tpresent_id\tgrant_bytes\tread_bytes\tcommands"
+        trace
+    else null
+
 // --- pixels ---------------------------------------------------------------------
 
 let readReference (directory: string) index : byte[] =
@@ -122,7 +158,9 @@ let matches index (expected: byte[]) (actual: byte[]) =
 
 /// Executes every request until the program closes its output, and calls present with the
 /// index and pixels of each image. Returns the number of presents.
-let serve (session: Service.Session) (requests: Stream) (replies: Stream) (present: int -> byte[] -> unit) : int =
+let serve (timing: bool) (session: Service.Session) (requests: Stream) (replies: Stream) (present: int -> byte[] -> unit) : int =
+    let expected = if timing then TimingPresents else Presents
+    use trace = openTrace ()
     let mutable serial = 0UL
     let mutable presents = 0
     let mutable cost = Cost()
@@ -154,13 +192,19 @@ let serve (session: Service.Session) (requests: Stream) (replies: Stream) (prese
         let ticks = Stopwatch.GetTimestamp() - started
         let struct (output, width, height) = unwrap label result
         cost.Add(frame, batch, commands, isAsync, int wanted, ticks)
+        if not (isNull trace) then
+            let grantBytes = batch.Grants |> Array.sumBy (fun grant -> int64 grant.Length)
+            trace.WriteLine(sprintf "%d\t%d\t%s\t%d\t%d\t%d\t%d\t%s" serial presents (if isAsync then "async" else "sync")
+                                frame.Length presentId grantBytes wanted (describe batch commands))
 
         match output with
         | Service.Bytes pixels when presentId <> 0UL ->
             if int width <> Width || int height <> Height || pixels.Length <> ImageBytes then
                 failwithf "%s: presented %ux%u in %d bytes, expected %dx%d" label width height pixels.Length Width Height
-            if presents = Presents then failwithf "%s: more than %d presents" label Presents
-            if cost.Reads = 0 then failwithf "%s: nothing was read back before present %d" label presents
+            if presents = expected then failwithf "%s: more than %d presents" label expected
+            if timing && presents > 0 then
+                if cost.Reads <> 0 then failwithf "%s: %d readbacks before present %d, expected none" label cost.Reads presents
+            elif cost.Reads = 0 then failwithf "%s: nothing was read back before present %d" label presents
             cost.Print(sprintf "present=%d" presents)
             present presents pixels
             presents <- presents + 1
@@ -175,11 +219,12 @@ let serve (session: Service.Session) (requests: Stream) (replies: Stream) (prese
         | Service.Image _ -> failwithf "%s: unexpected exported image" label
         header <- read requests 8
     // Without every present, these requests were not a teardown.
-    cost.Print(if presents = Presents then "teardown" else "incomplete")
+    cost.Print(if presents = expected then "teardown" else "incomplete")
     presents
 
-let run (wine: string) (program: string) (referenceDirectory: string) =
-    let references = Array.init Presents (readReference referenceDirectory)
+let run (timing: bool) (wine: string) (program: string) (referenceDirectory: string) =
+    let expected = if timing then TimingPresents else Presents
+    let references = Array.init expected (readReference referenceDirectory)
     let mismatches = ResizeArray<int>()
     // Differences fail the run only at its end, so that the teardown is still executed.
     let present index (pixels: byte[]) =
@@ -193,10 +238,10 @@ let run (wine: string) (program: string) (referenceDirectory: string) =
         start.ArgumentList.Add program
         use child = Process.Start start
         try
-            let presents = serve session child.StandardOutput.BaseStream child.StandardInput.BaseStream present
+            let presents = serve timing session child.StandardOutput.BaseStream child.StandardInput.BaseStream present
             child.WaitForExit()
             if child.ExitCode <> 0 then failwithf "%s exited with status %d" program child.ExitCode
-            if presents <> Presents then failwithf "Expected %d presents, got %d" Presents presents
+            if presents <> expected then failwithf "Expected %d presents, got %d" expected presents
         finally
             if not child.HasExited then child.Kill true
     finally
@@ -204,14 +249,17 @@ let run (wine: string) (program: string) (referenceDirectory: string) =
     if session.CleanupFailed then failwith "The session's cleanup failed"
     if mismatches.Count > 0 then
         failwithf "Presents that differ from the reference: %s" (String.Join(", ", mismatches))
-    printfn "PASS: %d presents have exactly the reference's RGB" Presents
+    printfn "PASS: %d presents have exactly the reference's RGB" expected
 
-match fsi.CommandLineArgs with
-| [| _; wine; program; referenceDirectory |] ->
-    try run wine program referenceDirectory
+let start timing wine program referenceDirectory =
+    try run timing wine program referenceDirectory
     with e ->
         eprintfn "resident-scene-replay.fsx: %s" e.Message
         exit 1
+
+match fsi.CommandLineArgs with
+| [| _; wine; program; referenceDirectory |] -> start false wine program referenceDirectory
+| [| _; wine; program; referenceDirectory; "--timing" |] -> start true wine program referenceDirectory
 | _ ->
-    eprintfn "usage: dotnet fsi resident-scene-replay.fsx <wine> <program> <reference directory>"
+    eprintfn "usage: dotnet fsi resident-scene-replay.fsx <wine> <program> <reference directory> [--timing]"
     exit 2
