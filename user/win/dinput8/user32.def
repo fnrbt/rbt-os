@@ -1,0 +1,16 @@
+; All that dinput8.dll may use of USER32. Nothing here reads global input state, moves or
+; clips the cursor, or reaches another thread's input.
+LIBRARY user32.dll
+EXPORTS
+    CallNextHookEx
+    GetAncestor
+    GetCapture
+    GetFocus
+    GetForegroundWindow
+    GetWindowThreadProcessId
+    IsWindow
+    PostThreadMessageW
+    ReleaseCapture
+    SetCapture
+    SetWindowsHookExW
+    UnhookWindowsHookEx

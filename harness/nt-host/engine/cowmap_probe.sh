@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Build the desktop split's CowFs mapping and DLL proof:
+#   REACTOS_MODULE_CACHE=CACHE cowmap_probe.sh ABSOLUTE_OUT
+# Leaves only cowmap.exe in ABSOLUTE_OUT. Run it in the guest with one argument:
+# deny, or allow if the launcher grants execute on W:. cowmap_probe.c says what
+# each one proves. Its DLL is embedded as bytes and never left as a file here, so
+# a package cannot pick it up. Uses the cache's pinned MinGW. The cache, such as
+# .cache/ntapps.MzM2qSqN, is only read.
+set -euo pipefail
+if [[ $# != 1 || $1 != /* ]]; then
+    echo 'usage: REACTOS_MODULE_CACHE=CACHE cowmap_probe.sh ABSOLUTE_OUT' >&2
+    exit 2
+fi
+if [[ -z ${REACTOS_MODULE_CACHE:-} ]]; then
+    echo 'cowmap_probe.sh: REACTOS_MODULE_CACHE must name the pinned module cache' >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+cache=$(realpath "$REACTOS_MODULE_CACHE")
+tools=$cache/tools/usr/bin
+lib=$cache/tools/usr/x86_64-w64-mingw32/lib
+
+die() {
+    echo "cowmap_probe.sh: $1" >&2
+    exit 1
+}
+
+for tool in gcc objdump; do
+    [[ -x $tools/x86_64-w64-mingw32-$tool ]] || die "no pinned x86_64-w64-mingw32-$tool in $tools"
+done
+export PATH="$tools:$PATH"
+mkdir -p "$1"
+out=$(realpath "$1")
+rm -f -- "$out/cowmap.exe"
+stage=$(mktemp -d "$out/.cowmap-XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+# No CRT, so loops must not become memset or memcpy calls. Both images keep the
+# default base, so the guest has to relocate them. The DLL and the program share
+# the key that its export mixes in.
+compile=(x86_64-w64-mingw32-gcc -std=gnu11 -ffreestanding -fno-stack-protector -fno-tree-loop-distribute-patterns
+    -O2 -Wall -Wextra -Werror -DCOWMAP_KEY=0x9d3c51e7a842f06bULL)
+link=(x86_64-w64-mingw32-gcc -nostdlib -s -Wl,--subsystem,windows:5.2
+    -Wl,--dynamicbase,--enable-reloc-section,--nxcompat,--disable-auto-import,--no-insert-timestamp)
+
+# check_image FILE FIXUPS: a relocatable image with at least that many fixups.
+check_image() {
+    local headers=$1.headers fixups
+    x86_64-w64-mingw32-objdump -p "$1" > "$headers"
+    fixups=$(grep -c 'DIR64' "$headers" || true)
+    if ((fixups < $2)) || grep -q 'relocations stripped' "$headers"; then
+        die "${1##*/}: $fixups DIR64 relocations, need at least $2 in a relocatable image"
+    fi
+    grep -q 'DYNAMIC_BASE' "$headers" || die "${1##*/}: not marked relocatable"
+}
+
+"${compile[@]}" -c "$here/cowmap_dll.c" -o "$stage/dll.o"
+"${link[@]}" -shared -Wl,--entry,DllMain -o "$stage/cowmap.dll" "$stage/dll.o"
+check_image "$stage/cowmap.dll" 1
+if grep -q 'DLL Name:' "$stage/cowmap.dll.headers"; then die 'cowmap.dll must not import anything'; fi
+grep -Eq '[[:space:]]CowMapExport$' "$stage/cowmap.dll.headers" || die 'cowmap.dll does not export CowMapExport'
+od -An -v -tx1 "$stage/cowmap.dll" | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > "$stage/cowmap_dll.inc"
+
+"${compile[@]}" -I "$stage" -c "$here/cowmap_probe.c" -o "$stage/cowmap.o"
+"${link[@]}" -Wl,--entry,CowMapEntry -o "$stage/cowmap.exe" "$stage/cowmap.o" "$lib/libntdll.a" "$lib/libkernel32.a"
+# At least the two probes' five pointers each.
+check_image "$stage/cowmap.exe" 10
+headers=$stage/cowmap.exe.headers
+grep -Eq '^Subsystem[[:space:]].*\(Windows GUI\)' "$headers" || die 'not a Windows GUI image'
+dlls=$(awk '/DLL Name:/ { print tolower($3) }' "$headers" | sort | tr '\n' ' ')
+[[ $dlls == 'kernel32.dll ntdll.dll ' ]] || die "unexpected imports: $dlls"
+for symbol in CreateFileW ReadFile WriteFile CloseHandle FlushFileBuffers GetFileSizeEx CreateFileMappingW \
+              MapViewOfFile FlushViewOfFile UnmapViewOfFile VirtualProtect VirtualQuery LoadLibraryW \
+              GetProcAddress GetModuleFileNameW FreeLibrary NtCreateSection NtSetInformationFile DbgPrint; do
+    grep -Eq "[[:space:]]$symbol\$" "$headers" || die "does not import $symbol"
+done
+mv "$stage/cowmap.exe" "$out/"

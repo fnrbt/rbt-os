@@ -40,11 +40,30 @@ NTSTATUS NTAPI RbtPowerboxGrant(PEPROCESS owner,
                                 PULONG outGrantId);
 NTSTATUS NTAPI RbtPowerboxRevoke(ULONG grantId);
 
+#ifdef RBT_CAPDLLS
+/* Section creation copies a readable grant once. Both calls revalidate the
+ * grant, its owner and the open's rights; Size returns
+ * STATUS_INVALID_FILE_FOR_SECTION for files on any other device. */
+NTSTATUS NTAPI RbtPowerboxSize(PFILE_OBJECT file, PULONG length);
+NTSTATUS NTAPI RbtPowerboxRead(PFILE_OBJECT file, PVOID buffer, ULONG length,
+                               PIO_STATUS_BLOCK iosb);
+#endif
+
 NTSTATUS NTAPI RbtCreateDomainNamespace(PEPROCESS process, PHANDLE outDir);
 NTSTATUS NTAPI RbtFormatDomainObjectPath(PEPROCESS process,
                                          PCWSTR leaf,
                                          PUNICODE_STRING outPath,
                                          WCHAR *buf,
                                          ULONG bufChars);
+
+#if RBT_NT_EXTERNAL
+/* Render one command buffer into the calling process's own top-level window.
+ * The split dispatcher has already checked that cmd..cmd+bytes is client
+ * memory, and ticket is that client's current stopped-syscall ticket. */
+NTSTATUS NTAPI RbtDesktopRender(ULONG_PTR hwnd,
+                                const VOID *cmd,
+                                ULONG bytes,
+                                ULONG64 ticket);
+#endif
 
 BOOLEAN NTAPI RbtProveCapSymbiosis(VOID);

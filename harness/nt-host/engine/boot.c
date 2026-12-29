@@ -27,6 +27,9 @@ extern BOOLEAN NTAPI RbtCreateChild(HANDLE, PHANDLE, BOOLEAN);
 #include "disk.h"
 #include "documents.h"
 #include "rbtcap.h"
+#ifdef RBT_NT_SPLIT
+#include "split.h"
+#endif
 extern BOOLEAN NTAPI RbtFontSettings(VOID);
 extern BOOLEAN NTAPI RbtServerRan(HANDLE, BOOLEAN);
 extern BOOLEAN NTAPI RbtCheckServer(HANDLE);
@@ -67,6 +70,31 @@ static DECLSPEC_NORETURN void exit_instance(ULONG status)
     __builtin_unreachable();
 }
 
+static ULONG counter_half(ULONG word)
+{
+    LONG64 value = RbtCall(word);
+    if (value < 0 || value > 0x3fffffff) exit_instance(109);
+    return (ULONG)value;
+}
+
+/* The kernel's KeQueryPerformanceCounter import. The host supplies its
+ * monotonic microsecond count as two 30-bit halves, before any display joins.
+ * Reread the high half so that a carry cannot tear the count. */
+LARGE_INTEGER NTAPI RbtQueryPerformanceCounter(PLARGE_INTEGER frequency)
+{
+    LARGE_INTEGER count;
+    ULONG high = counter_half(0x39000005), low, again;
+    for (;;) {
+        low = counter_half(0x39000004);
+        again = counter_half(0x39000005);
+        if (again == high) break;
+        high = again;
+    }
+    if (frequency) frequency->QuadPart = 1000000;
+    count.QuadPart = ((LONG64)high << 30) | low;
+    return count;
+}
+
 static VOID reap_client(HANDLE child, HANDLE thread, const CLIENT_ID *id, NTSTATUS expected)
 {
     if (ZwWaitForSingleObject(child, FALSE, NULL) != STATUS_SUCCESS) exit_instance(61);
@@ -93,25 +121,315 @@ static BOOLEAN client_ids_retired(const CLIENT_ID *id)
     return status == STATUS_INVALID_PARAMETER;
 }
 
+typedef ULONG (NTAPI *RL_PACK)(PVOID, ULONG, ULONG, ULONG);
+
+/* Published only while the connected rootless pump runs. The boot thread's
+ * device reference outlives publication; the lock covers every use of it. */
+static struct {
+    KGUARDED_MUTEX Lock;
+    PDEVICE_OBJECT Display; /* NULL when inactive. */
+    RL_PACK Pack;
+    ULONG Width, Height;
+} rootless;
+
+static VOID publish_rootless(PDEVICE_OBJECT display, RL_PACK pack, ULONG width, ULONG height)
+{
+    KeAcquireGuardedMutex(&rootless.Lock);
+    rootless.Display = display;
+    rootless.Pack = pack;
+    rootless.Width = width;
+    rootless.Height = height;
+    KeReleaseGuardedMutex(&rootless.Lock);
+}
+
+/* Waits out a refresh in progress. Later ones return FALSE. */
+static VOID retire_rootless(VOID)
+{
+    publish_rootless(NULL, NULL, 0, 0);
+}
+
+/* Pack and present the rootless windows now. FALSE when there is no active
+ * rootless pump, or when presentation fails. Call at PASSIVE_LEVEL, outside
+ * any guarded region and without the rootless or video lock. */
+BOOLEAN NTAPI RbtRefreshRootless(VOID)
+{
+    BOOLEAN ok = FALSE;
+    PVOID surface;
+    ULONG size;
+    KAPC_STATE apc;
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    /* Present from the pump's own root, whichever process asks. Detach only
+     * after leaving the mutex's guarded region, so pending APCs can drain. */
+    KeStackAttachProcess(&PsInitialSystemProcess->Pcb, &apc);
+    KeAcquireGuardedMutex(&rootless.Lock);
+    /* Look the surface up each time instead of keeping its address. */
+    if (rootless.Display && RbtVideoSurface(rootless.Display, &surface, &size) &&
+        size >= rootless.Width * rootless.Height * sizeof(ULONG)) {
+        rootless.Pack(surface, size, rootless.Width, rootless.Height);
+        ok = RbtPresentVideo(rootless.Display);
+    }
+    KeReleaseGuardedMutex(&rootless.Lock);
+    KeUnstackDetachProcess(&apc);
+    return ok;
+}
+
 extern VOID FASTCALL KeUpdateSystemTime(PKTRAP_FRAME, ULONG, KIRQL);
 
-/* One hosted CPU. Deliver clock interrupts at the desktop pump's safe
- * point, not inside a page grant transaction or another NT interrupt. */
-static ULONG desktop_ticks(ULONG previous)
+#define DESKTOP_CLOCK      0x39000002u
+#define DESKTOP_CLOCK_MASK 0x3fffffffu
+#define DESKTOP_POLL       0x39000100u /* | milliseconds to wait */
+#define DESKTOP_CLOSE      0x06000000
+#define DESKTOP_CADENCE    8u /* Least time between a client's pumps, in ms. */
+#define DESKTOP_BURST      8u /* Most input events in one of them. */
+
+enum { DESKTOP_IDLE, DESKTOP_OPEN, DESKTOP_CLOSING };
+
+/* The connected desktop's clock, input and refresh state. The boot thread's
+ * pump runs only when nothing else is ready, so a client that never waits also
+ * pumps, from RbtDesktopSafePoint. There is one hosted CPU, and threads switch
+ * only where NT dispatches: plain code between two such points is atomic.
+ * Commit each change here before anything that can dispatch. A pump that is
+ * switched out then leaves nothing that the next one cannot finish. */
+static struct {
+    volatile ULONG State;
+    ULONG Clock;    /* Host time already accounted for, in ms. */
+    ULONG Owed;     /* Clock interrupts up to then, not yet delivered. */
+    LONG64 Event;   /* Polled but not yet delivered, or zero. */
+    ULONG Painted;  /* Clock at the last refresh. */
+    ULONG Interval; /* Longest time between refreshes. */
+    ULONG Frames;   /* Refreshes still due after input. */
+    BOOLEAN Rootless;
+    PDEVICE_OBJECT Display;
+    PVOID Input;
+    KEVENT Parked;  /* Never signaled. */
+#if RBT_NT_ASYNC
+    ULONG Pumped;     /* Clock when a pump last polled; a collect only ticks. */
+    ULONG FirstClock; /* Clock and NT's interrupt time at desktop_open, for */
+    ULONG64 FirstInterrupt; /* desktop_audit only. */
+    BOOLEAN Audited;  /* The evidence is in the log. */
+#endif
+} desktop;
+
+static ULONG desktop_clock(VOID)
 {
-    LONG64 now = RbtCall(0x39000002);
+    LONG64 now = RbtCall(DESKTOP_CLOCK);
     if (now < 0) exit_instance(102);
-    ULONG elapsed = ((ULONG)now - previous) & 0x3fffffff;
+    return (ULONG)now;
+}
+
+static VOID desktop_open(PVOID input, PDEVICE_OBJECT display, BOOLEAN rootlessMode)
+{
+    KeInitializeEvent(&desktop.Parked, NotificationEvent, FALSE);
+    desktop.Input = input;
+    desktop.Display = display;
+    desktop.Rootless = rootlessMode;
+    desktop.Interval = rootlessMode ? 33 : 100;
+    desktop.Clock = desktop.Painted = desktop_clock();
+#if RBT_NT_ASYNC
+    desktop.Pumped = desktop.FirstClock = desktop.Clock;
+    desktop.FirstInterrupt = KeQueryInterruptTime();
+#endif
+    desktop.State = DESKTOP_OPEN;
+}
+
+#if RBT_NT_ASYNC
+#define DESKTOP_TICK 10000u /* One clock interrupt, 1 ms, in units of 100 ns. */
+
+/* NT's own interrupt time since desktop_open, plus the ticks still owed, must be
+ * exactly the host time accounted for, modulo the host's 30-bit clock. Each tick
+ * leaves Owed and enters interrupt time without a dispatch between, so this
+ * holds wherever a thread can be switched out or in. A lost or repeated tick
+ * ends the instance. Call at PASSIVE_LEVEL. */
+static VOID desktop_audit(VOID)
+{
+    ULONG64 interrupt = KeQueryInterruptTime() - desktop.FirstInterrupt;
+    ULONG64 ticks = interrupt / DESKTOP_TICK;
+    ULONG host = (desktop.Clock - desktop.FirstClock) & DESKTOP_CLOCK_MASK, owed = desktop.Owed;
+    BOOLEAN exact = !(interrupt % DESKTOP_TICK) && ((ticks + owed) & DESKTOP_CLOCK_MASK) == host;
+    if (exact && (desktop.Audited || !ticks)) return;
+    desktop.Audited = TRUE;
+    DbgPrint("[NT-ASYNC] clock %s: host=%lu ms interrupt=%I64u ms (%I64u x 100ns) owed=%lu ms\n",
+             exact ? "exact" : "MISMATCH", host, ticks, interrupt, owed);
+    if (!exact) exit_instance(115);
+}
+#else
+#define desktop_audit() ((VOID)0)
+#endif
+
+/* Deliver clock interrupts at a pump's safe point, not inside a page grant
+ * transaction or another NT interrupt. Each can switch threads. Whoever pumps
+ * next delivers what is still owed, so no tick is lost or repeated. */
+static VOID desktop_ticks(VOID)
+{
     KTRAP_FRAME frame = {0};
     frame.PreviousMode = KernelMode;
-    while (elapsed--) {
+    ULONG now = desktop_clock();
+    desktop.Owed += (now - desktop.Clock) & DESKTOP_CLOCK_MASK;
+    desktop.Clock = now;
+    desktop_audit();
+    while (desktop.Owed) {
         KIRQL old;
+        --desktop.Owed;
         KeRaiseIrql(CLOCK_LEVEL, &old);
         KeUpdateSystemTime(&frame, KeMaximumIncrement, old);
         KeLowerIrql(old);
+        /* Other threads may have run here, and pumped. */
+        desktop_audit();
     }
-    return (ULONG)now;
 }
+
+/* Poll, advance time and deliver at most one event. TRUE if there was one. Call
+ * at PASSIVE_LEVEL in the System process's root. The single event slot keeps
+ * input in order: nobody polls again until the event in it is delivered. */
+static BOOLEAN desktop_step(ULONG delay)
+{
+    if (desktop.State != DESKTOP_OPEN) return FALSE;
+    if (!desktop.Event) desktop.Event = RbtCall(DESKTOP_POLL | delay);
+    if (desktop.Event < 0) exit_instance(76);
+    desktop_ticks();
+#if RBT_NT_ASYNC
+    desktop.Pumped = desktop.Clock;
+#endif
+
+    /* Another pump may have delivered it, and even polled a later one. */
+    LONG64 event = desktop.Event;
+    if (!event) return FALSE;
+    desktop.Event = 0;
+    BOOLEAN closing = event == DESKTOP_CLOSE;
+    if (closing) desktop.State = DESKTOP_CLOSING;
+    else desktop.Frames = 2;
+
+    /* RbtInput can take both ports' reads before completing either. Do not
+     * switch between the two: a preempted boot thread may not run again. */
+    KIRQL old;
+    KeRaiseIrql(DISPATCH_LEVEL, &old);
+    BOOLEAN ok = RbtInput(desktop.Input, closing ? 0x05000000 : (ULONG)event);
+    KeLowerIrql(old);
+    if (!ok) exit_instance(101);
+    return TRUE;
+}
+
+/* Refresh if it is due now, or if the deadline has passed. The claim comes
+ * first, because presenting can switch threads. */
+static VOID desktop_refresh(BOOLEAN due)
+{
+    if (desktop.State != DESKTOP_OPEN) return;
+    if (!due && ((desktop.Clock - desktop.Painted) & DESKTOP_CLOCK_MASK) < desktop.Interval) return;
+    desktop.Painted = desktop.Clock;
+    if (desktop.Frames) --desktop.Frames;
+    BOOLEAN ok = desktop.Rootless ? RbtRefreshRootless() : RbtPresentVideo(desktop.Display);
+    /* Closing retires the rootless display, perhaps while this one waited. */
+    if (!ok && desktop.State == DESKTOP_OPEN) exit_instance(77);
+}
+
+#ifdef RBT_NT_EXTERNAL
+/* The external program's end, signaled by logon.c. Only the boot thread uses
+ * these pointers. Both are NULL in an instance that launches nothing. */
+static struct {
+    PKEVENT Closed; /* The program exited. */
+    PKEVENT Failed; /* It never started. */
+} application;
+
+/* Returns the handle that keeps the name alive, and a reference in *event that
+ * outlives it. */
+static HANDLE application_event(PCWSTR path, PKEVENT *event)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attrs;
+    HANDLE handle;
+    RtlInitUnicodeString(&name, path);
+    InitializeObjectAttributes(&attrs, &name, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateEvent(&handle, SYNCHRONIZE, &attrs, NotificationEvent, FALSE)) ||
+        !NT_SUCCESS(ObReferenceObjectByHandle(handle, SYNCHRONIZE, ExEventObjectType, KernelMode,
+                                              (PVOID *)event, NULL))) exit_instance(113);
+    return handle;
+}
+
+/* Turn the program's exit into the desktop's own close event, for desktop_step
+ * to deliver. An event already in the slot goes first; the signal stays set
+ * for the next look. Nothing here can dispatch. */
+static VOID application_poll(VOID)
+{
+    if (!application.Closed) return;
+    if (KeReadStateEvent(application.Failed)) exit_instance(114);
+    if (!desktop.Event && KeReadStateEvent(application.Closed)) desktop.Event = DESKTOP_CLOSE;
+}
+
+/* Call once the pump has returned. logon.c's own handles stay valid. */
+static VOID application_release(VOID)
+{
+    if (!application.Closed) return;
+    ObDereferenceObject(application.Closed);
+    ObDereferenceObject(application.Failed);
+    application.Closed = application.Failed = NULL;
+}
+#endif
+
+/* The boot thread's pump. Returns once the desktop is closing, whichever thread
+ * received that event, or once the external program has exited. */
+static VOID desktop_run(VOID)
+{
+    while (desktop.State == DESKTOP_OPEN) {
+#ifdef RBT_NT_EXTERNAL
+        application_poll();
+#endif
+        /* The transport-only guest waits indefinitely. This guest also owns a
+         * video refresh deadline and two post-input frames; time spent
+         * dispatching input counts toward it. */
+        ULONG elapsed = (desktop.Clock - desktop.Painted) & DESKTOP_CLOCK_MASK;
+        ULONG delay = elapsed < desktop.Interval ? desktop.Interval - elapsed : 0;
+        if (desktop.Frames && delay > 8) delay = 8;
+        BOOLEAN idle = !desktop_step(delay);
+        desktop_refresh(idle && desktop.Frames);
+    }
+}
+
+#ifdef RBT_NT_EXTERNAL
+/* Called by a client's thread after the host accepted its work, with no lock
+ * held. A client that always has more work would otherwise keep the boot thread
+ * from ever running, and with it the clock, input and refreshes. This never
+ * waits for the host. The ticks also end the thread's quantum, so its peers
+ * run too. */
+VOID NTAPI RbtDesktopSafePoint(VOID)
+{
+    KAPC_STATE apc;
+    if (desktop.State == DESKTOP_IDLE || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        KeAreApcsDisabled() || KeIsAttachedProcess()) return;
+    if (desktop.State == DESKTOP_OPEN) {
+#if RBT_NT_ASYNC
+        /* Collects keep Clock fresh without polling, so it cannot tell. */
+        ULONG pumped = desktop.Pumped;
+#else
+        ULONG pumped = desktop.Clock;
+#endif
+        if (((desktop_clock() - pumped) & DESKTOP_CLOCK_MASK) < DESKTOP_CADENCE) return;
+        /* The boot thread's own root, for the input driver and the display. */
+        KeStackAttachProcess(&PsInitialSystemProcess->Pcb, &apc);
+        for (ULONG i = 0; i < DESKTOP_BURST && desktop_step(0); ++i) {}
+        desktop_refresh(FALSE);
+        KeUnstackDetachProcess(&apc);
+    }
+    /* Only the boot thread can save the hives and end the instance, and it needs
+     * the CPU for that. This thread has nothing left to do. */
+    if (desktop.State == DESKTOP_CLOSING)
+        KeWaitForSingleObject(&desktop.Parked, Executive, KernelMode, FALSE, NULL);
+}
+#endif
+
+#if RBT_NT_ASYNC
+/* Called by a client's own thread once the host has collected or cancelled its
+ * run, so that no client is running. Delivers the time that passed meanwhile,
+ * from the pump's clock and debt, and nothing else: no input and no refresh.
+ * Can switch threads. As in the pump, time stops once the desktop is closing. */
+VOID NTAPI RbtDesktopCollected(VOID)
+{
+    /* Byte 0xc0 of the PCR is the hosted interrupt mask (interrupts.c). */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || __readgsbyte(0xc0) || KeIsAttachedProcess())
+        exit_instance(116);
+    if (desktop.State == DESKTOP_OPEN) desktop_ticks();
+}
+#endif
 
 VOID NTAPI RbtPhaseOne(PVOID context)
 {
@@ -120,6 +438,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
         current->ThreadsProcess != PsInitialSystemProcess || !current->Cid.UniqueThread ||
         !current->Tcb.ContextSwitches || KeGetCurrentIrql() != PASSIVE_LEVEL) exit_instance(31);
     ExpInitializationPhase = 1;
+    KeInitializeGuardedMutex(&rootless.Lock);
     if (!ObInitSystem() || !LpcInitSystem() || !ExpInitializeEventImplementation()) exit_instance(32);
     if (!ExpInitializeMutantImplementation() || !ExpInitializeSemaphoreImplementation() ||
         !ExpInitializeTimerImplementation() || !ExpInitializeKeyedEventImplementation() ||
@@ -186,6 +505,10 @@ VOID NTAPI RbtPhaseOne(PVOID context)
                        L"ServerDll=winsrv:UserServerDllInitialization,3 "
                        L"ServerDll=winsrv:ConServerDllInitialization,2 ProfileControl=Off MaxRequestThreads=16";
     HANDLE ready = NULL, desktop = NULL;
+#ifdef RBT_NT_EXTERNAL
+    HANDLE pump = NULL; /* Only identity 10 launches the external program. */
+    HANDLE closedName = NULL, failedName = NULL; /* Set whenever pump is. */
+#endif
     PVOID input = NULL;
     if (RBT_SESSION_BOOT) {
         UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\RbtSessionReady");
@@ -198,6 +521,17 @@ VOID NTAPI RbtPhaseOne(PVOID context)
             if (!RbtFontSettings() || !RbtStartInput(width, height, &input)) exit_instance(95);
             RtlInitUnicodeString(&name, L"\\RbtDesktopReady");
             if (!NT_SUCCESS(ZwCreateEvent(&desktop, SYNCHRONIZE, &attrs, NotificationEvent, FALSE))) exit_instance(96);
+#ifdef RBT_NT_EXTERNAL
+            /* logon.c holds the external program until the pump is presenting.
+             * Without this event it launches nothing. */
+            if (identity == 10) {
+                RtlInitUnicodeString(&name, L"\\RbtDesktopPumpReady");
+                if (!NT_SUCCESS(ZwCreateEvent(&pump, SYNCHRONIZE | EVENT_MODIFY_STATE, &attrs,
+                                              NotificationEvent, FALSE))) exit_instance(112);
+                closedName = application_event(L"\\RbtApplicationClosed", &application.Closed);
+                failedName = application_event(L"\\RbtApplicationFailed", &application.Failed);
+            }
+#endif
             command = L"C:\\ReactOS\\System32\\smss.exe desktop";
         }
     }
@@ -232,51 +566,47 @@ VOID NTAPI RbtPhaseOne(PVOID context)
             handles[0] = desktop;
             if (ZwWaitForMultipleObjects(2, handles, WaitAny, FALSE, NULL) != STATUS_WAIT_0) exit_instance(97);
             ZwClose(desktop);
-            PVOID surface;
-            ULONG size;
-            if (!RbtVideoSurface(display, &surface, &size) || size < width * height * sizeof(ULONG))
+            PVOID surface = NULL;
+            ULONG size = 0;
+            if (!RbtVideoSurface(display, &surface, &size) || size < width * height * sizeof(ULONG)) {
+                DbgPrint("RBT desktop: display surface %p size %lu, expected %lux%lu at 32 bits\n",
+                         surface, size, width, height);
                 exit_instance(99);
+            }
             if (RbtCall(0x0ce60000 | identity)) exit_instance(98);
             if (RbtCall(0x0d000000)) exit_instance(94);
             LONG64 connected = RbtCall(0x39000001);
             if (connected < 0 || connected > 1) exit_instance(74);
+#ifdef RBT_NT_EXTERNAL
+            /* The program would wait forever for a pump that never starts. */
+            if (pump && !connected) {
+                DbgPrint("RBT desktop: the external program requires a connected display\n");
+                exit_instance(110);
+            }
+#endif
             if (connected) {
-                typedef ULONG (NTAPI *RL_PACK)(PVOID, ULONG, ULONG, ULONG);
                 RL_PACK rl_pack = *(RL_PACK const *)0x8000e00220ULL;
                 if (rootlessMode && !rl_pack) exit_instance(106);
                 /* The input and graphics threads run ahead of this pump. */
                 KeSetPriorityThread(KeGetCurrentThread(), LOW_PRIORITY + 1);
-                if (rootlessMode) rl_pack(surface, size, width, height);
-                if (!RbtPresentVideo(display)) exit_instance(75);
+                if (rootlessMode) publish_rootless(display, rl_pack, width, height);
+                if (!(rootlessMode ? RbtRefreshRootless() : RbtPresentVideo(display))) exit_instance(75);
                 if (RbtCall(0x0ce70000 | identity)) exit_instance(98);
-                ULONG paint = 0;
-                ULONG now = (ULONG)RbtCall(0x39000002), lastPaint = now;
-                for (;;) {
-                    /* The transport-only guest waits indefinitely. This guest
-                     * also owns a video refresh deadline and two post-input
-                     * frames; time spent dispatching input counts toward it. */
-                    ULONG elapsed = (now - lastPaint) & 0x3fffffff;
-                    ULONG interval = rootlessMode ? 33 : 100;
-                    ULONG delay = elapsed < interval ? interval - elapsed : 0;
-                    if (paint && delay > 8) delay = 8;
-                    LONG64 event = RbtCall(0x39000100 | delay);
-                    now = desktop_ticks(now);
-                    if (event < 0) exit_instance(76);
-                    if (event == 0x06000000) {
-                        if (!RbtInput(input, 0x05000000)) exit_instance(101);
-                        break;
-                    }
-                    if (event) {
-                        if (!RbtInput(input, (ULONG)event)) exit_instance(101);
-                        paint = 2;
-                    }
-                    if ((!event && paint) || ((now - lastPaint) & 0x3fffffff) >= interval) {
-                        if (rootlessMode) rl_pack(surface, size, width, height);
-                        if (!RbtPresentVideo(display)) exit_instance(77);
-                        lastPaint = now;
-                        if (paint) --paint;
-                    }
-                }
+                /* Before the external program can start: it may never let this
+                 * thread run again. */
+                desktop_open(input, display, rootlessMode);
+#ifdef RBT_NT_EXTERNAL
+                /* logon.c opened all three events before it signaled
+                 * RbtDesktopReady, so these handles are no longer needed. */
+                if (pump && (!NT_SUCCESS(ZwSetEvent(pump, NULL)) || !NT_SUCCESS(ZwClose(pump)) ||
+                             !NT_SUCCESS(ZwClose(closedName)) ||
+                             !NT_SUCCESS(ZwClose(failedName)))) exit_instance(111);
+#endif
+                desktop_run();
+#ifdef RBT_NT_EXTERNAL
+                application_release();
+#endif
+                if (rootlessMode) retire_rootless();
             }
             ObDereferenceObject(display);
             if (!RbtSaveHives()) exit_instance(103);
@@ -294,8 +624,14 @@ VOID NTAPI RbtPhaseOne(PVOID context)
         exit_instance(0);
     }
     NTSTATUS expected = based ? STATUS_TOO_MANY_NAMES : csr ? STATUS_INVALID_PARAMETER : (NTSTATUS)(identity & 1);
-    reap_client(child[0], userThread[0], &id[0], expected);
-    if (!csr) reap_client(child[1], userThread[1], &id[1], expected ^ 1);
+#ifdef RBT_NT_SPLIT
+    /* The probe ignores its command line: both twins must succeed. */
+    const NTSTATUS status[2] = {STATUS_SUCCESS, STATUS_SUCCESS};
+#else
+    const NTSTATUS status[2] = {expected, expected ^ 1};
+#endif
+    reap_client(child[0], userThread[0], &id[0], status[0]);
+    if (!csr) reap_client(child[1], userThread[1], &id[1], status[1]);
     if (!RbtDrainWorkers()) exit_instance(65);
     if (!client_ids_retired(&id[0]) || (!csr && !client_ids_retired(&id[1]))) exit_instance(66);
     if (csr) {
@@ -306,8 +642,13 @@ VOID NTAPI RbtPhaseOne(PVOID context)
             RbtCall(0x0f000000 | identity)) exit_instance(80);
         exit_instance(0);
     }
+    /* Without CSR, expected is identity & 1 in either profile. */
     if (RbtCall(0x0cb00000 | expected)) exit_instance(64);
     if (RbtCall(0x0ce40000 | identity)) exit_instance(90);
+#ifdef RBT_NT_SPLIT
+    if (!RbtSplitProved(&id[0]) || !RbtSplitProved(&id[1])) exit_instance(107);
+    if (RbtCall(0x0ce80000 | identity)) exit_instance(108);
+#endif
     if (!RbtStartVideo(width, height, NULL)) exit_instance(67);
     if (!RbtVideoSettings(width, height)) exit_instance(68);
     typedef BOOLEAN (NTAPI *PAINT)(PVOID, ULONG);
@@ -406,9 +747,15 @@ unsigned NTAPI RbtBoot(unsigned instance)
     InitializePool(PagedPool, 0);
     ExpInitializeHandleTables();
     if (!ObInitSystem()) return 14;
-    MmHighestUserAddress = (PVOID)0x803fffffffULL;
-    MmUserProbeAddress = 0x8040000000ULL;
+    /* Includes the sparse VM window above the fixed client images, and the
+     * 64 KiB guard above that window. */
+    MmHighestUserAddress = (PVOID)0x830000ffffULL;
+    MmUserProbeAddress = 0x8300010000ULL;
     MiHighestUserPte = MiAddressToPte(MmHighestUserAddress);
+    /* This bootstrap bypasses mminit.c phase zero. PEB creation copies this
+     * relative timeout to RTL; zero would report any contended critical
+     * section as a deadlock. */
+    MmCriticalSectionTimeout.QuadPart = MmCritsectTimeoutSeconds * (-10000000LL);
     if (!NT_SUCCESS(MmInitSectionImplementation())) return 18;
     pcr->Prcb.IdleThread = thread;
     pcr->Prcb.ParentNode = KeNodeBlock[0];

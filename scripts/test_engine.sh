@@ -11,7 +11,7 @@ for n in 1 4; do
     export WORKDIR=$base/smp$n SMP=$n
     log=$WORKDIR/serial.log
     bash scripts/os_kvm.sh || { tail -45 "$log"; exit 1; }
-    awk '/^\[PAGER\]/{print}
+    awk -v isolated="${RBT_NT_SPLIT:-0}" '/^\[PAGER\]/{print}
          /^\[PAGER\] report mode=10 word=0x000000000c200102\r?$/{blocked++; next}
          /^\[PAGER\] report mode=11 word=0x000000000c200000\r?$/{signalled++; next}
          /^\[PAGER\] report mode=10 word=0x000000000c30000a\r?$/{hiveA++; next}
@@ -34,10 +34,19 @@ for n in 1 4; do
          /^\[PAGER\] report mode=11 word=0x000000000cb00001\r?$/{usage++; next}
          /^\[PAGER\] report mode=10 word=0x000000000ce4000a\r?$/{twinsA++; next}
          /^\[PAGER\] report mode=11 word=0x000000000ce4000b\r?$/{twinsB++; next}
+         isolated==1 && /^\[PAGER\] report mode=10 word=0x000000000ce8000a\r?$/{isolatedA++; next}
+         isolated==1 && /^\[PAGER\] report mode=11 word=0x000000000ce8000b\r?$/{isolatedB++; next}
          /^\[PAGER\] report mode=10 word=0x000000000cc00400\r?$/{videoA++; next}
          /^\[PAGER\] report mode=11 word=0x000000000cc00320\r?$/{videoB++; next}
          /^\[PAGER\] report mode=10 word=0x000000000c703512\r?$/{surfaceA++; next}
          /^\[PAGER\] report mode=11 word=0x000000000c3261c2\r?$/{surfaceB++; next}
+         # reapEngine: page counts vary, but released must equal private+backing.
+         /^\[PAGER\] reap mode=1[01] host=[0-9]+ forced=0 roots=1 private=[0-9]+ sections=[0-9]+ views=[0-9]+ backing=[0-9]+ released=[0-9]+ host-pages=[0-9]+\r?$/{
+             for(i=3; i<=NF; i++){split($i, kv, "="); reap[kv[1]]=kv[2]+0}
+             if(reap["host"]>0 && reap["released"]==reap["private"]+reap["backing"]){
+                 reaps[reap["mode"]]++; reapHost[reap["mode"]]=reap["host"]; next
+             }
+         }
          /^\[PAGER\] concurrent executive namespaces PASS/{ok++; next}
          /^\[PAGER\]/{bad=1}
          END{exit !(ok==1 && !bad && blocked==1 && signalled==1 && hiveA==1 && hiveB==1 &&
@@ -46,5 +55,7 @@ for n in 1 4; do
                     workA==1 && workB==1 && childA==1 && childB==1 &&
                     threadA==1 && threadB==1 && clean==1 && usage==1 &&
                     twinsA==1 && twinsB==1 &&
+                    reaps[10]==1 && reaps[11]==1 && reapHost[10]!=reapHost[11] &&
+                    (isolated!=1 || (isolatedA==1 && isolatedB==1)) &&
                     videoA==1 && videoB==1 && surfaceA==1 && surfaceB==1)}' "$log" || { tail -35 "$log"; exit 1; }
 done

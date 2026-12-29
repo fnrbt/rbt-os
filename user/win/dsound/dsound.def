@@ -1,0 +1,7 @@
+; Ordinals as in Windows; some applications import by them.
+LIBRARY dsound.dll
+EXPORTS
+    DirectSoundCreate @1
+    DirectSoundEnumerateA @2
+    DirectSoundEnumerateW @3
+    DirectSoundCreate8 @11

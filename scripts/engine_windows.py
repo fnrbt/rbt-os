@@ -47,6 +47,11 @@ def overlay(before, after, box):
             bounds[3] - bounds[1] >= 35 and sum(delta.histogram()[16:]) >= 1000)
 
 
+# rbtlogon starts captest.exe itself at every desktop startup.
+CAP_FAIL = re.compile(rb'\[COMP-LOG\] 1[01]: (?:RBT captest FAIL\b|Desktop: [^\n]*captest\.exe launch failed\b)[^\n]*\n',
+                      re.IGNORECASE)
+
+
 class PowerCut(Exception):
     """The QEMU process was intentionally killed with a hive flush outstanding."""
 
@@ -55,6 +60,7 @@ class Windows(Drive):
     recording = False
     right = 544
     linux = os.getenv('LINUX_DESKTOP') == '1'
+    capdlls = os.getenv('NT_CAPDLLS') == '1'
 
     def __init__(self, *args, phase=None):
         super().__init__(*args)
@@ -63,6 +69,8 @@ class Windows(Drive):
 
     def update(self):
         super().update()
+        if self.capdlls and (bad := CAP_FAIL.search(self.log)):
+            raise RuntimeError(bad.group().decode('ascii', 'replace').strip())
         if self.recording and time.monotonic() >= self.next_frame:
             image = self.capture()
             stamp = time.monotonic_ns()
@@ -95,6 +103,35 @@ class Windows(Drive):
     def ready(self, i, generation):
         mark = f'word=0x000000000ce7000{"ab"[i]}'.encode()
         self.until(f'desktop {i} generation {generation}', lambda: self.log.count(mark) == generation, 45)
+        if self.capdlls:
+            self.captest(i, generation)
+
+    def captest(self, i, generation):
+        mode = 10 + i
+        marker = re.compile(rb'\[COMP-LOG\] %d: RBT captest PASS(?: [^\n]*)?\n' % mode)
+        # The reap line follows the old instance's join and precedes its
+        # replacement's launch, so it separates their output exactly. PASS
+        # may come before or after the desktop-ready report.
+        reap = re.compile(rb'\[PAGER\] reap mode=%d [^\n]*\n' % mode)
+
+        def passed():
+            starts = [0, *(m.end() for m in reap.finditer(self.log))]
+            if len(starts) > generation:
+                raise RuntimeError(f'desktop {mode} generation {generation}: retired before captest PASS')
+            if len(starts) < generation:
+                return None
+            runs = [list(marker.finditer(self.log, start, end))
+                    for start, end in zip(starts, [*starts[1:], len(self.log)])]
+            for number, found in enumerate(runs, 1):
+                if len(found) > 1 or (number < generation and not found):
+                    raise RuntimeError(f'desktop {mode} generation {number}: '
+                                       f'expected one captest PASS, found {len(found)}')
+            return runs[-1] and runs[-1][0]
+
+        proof = self.until(f'desktop {mode} generation {generation} captest PASS', passed, 30)
+        line = self.log.count(b'\n', 0, proof.start()) + 1
+        print(f'NT capability DLLs: engine {mode} generation {generation}: '
+              f'{proof.group().decode("ascii", "replace").strip()} (serial line {line})', flush=True)
 
     def click(self, point, button='left'):
         self.move(point)
@@ -524,28 +561,25 @@ class Windows(Drive):
         self.witness(name, matches, 8)
 
     def writing_restart(self, i, peer, text, cut=False):
-        from engine_nt_disks import FLUSH, TRACE, active_hives, check_pending
-        # The first flush in HvWriteHive follows the in-progress SYSTEM
-        # image and precedes its final header, the other hives and manifest.
+        from engine_nt_disks import IMAGE, capture, check_pending, check_unpublished, pending_writes, trace_mark
+        # Every CowFs commit flushes its new pages before it writes the root
+        # that publishes them. Hold that flush of the checkpoint's first commit.
         loaded = re.findall(rb'(?m)^\[COMP-LOG\] %d: RBT hive loaded generation=(\d+) identity=%d$'
                             % (10 + i, 10 + i), self.log)
         if not loaded:
             raise RuntimeError(f'desktop {i}: missing active hive generation')
-        generation = int(loaded[-1]) + 1
-        prior = active_hives()
+        generation = int(loaded[-1])
+        name = f'{"cut" if cut else "pending"}-{i}'
+        before = capture(name + '-before.raw')
+        mark = trace_mark()
         io_break(self.stream, 'break flush_to_disk')
         # wait_break occupies QEMU's monitor thread. Don't block delivery of
         # the writes needed to reach it; first observe the controller flush.
-        with open(TRACE, 'rb') as trace:
-            start = trace.seek(0, os.SEEK_END)
-            self.key('f12')
-            def flushing():
-                trace.seek(start)
-                return FLUSH.encode() in trace.read()
-            self.until('NVMe hive flush', flushing, 5)
+        self.key('f12')
+        pending = self.until('NVMe checkpoint flush', lambda: pending_writes(i, mark), 5)
         io_break(self.stream, 'wait_break')
-        name = f'{"cut" if cut else "pending"}-{i}'
-        check_pending(i, generation, prior, active_hives())
+        held = capture(name + '-held.raw')
+        check_pending(i, pending, before, held)
         if peer:
             # The live peer has a hidden value: an old or frozen frame
             # cannot show both this transition and the subsequent clear.
@@ -554,15 +588,23 @@ class Windows(Drive):
         else:
             self.focus(1 - i)
             self.clipboard_line(1 - i, text.point(INK), name + '-paste', seed=False)
-        check_pending(i, generation, prior, active_hives())
+        check_pending(i, pending, before, IMAGE)
         if cut:
             self.proc.kill()
             if self.proc.wait(timeout=5) != -signal.SIGKILL:
                 raise RuntimeError('QEMU did not stop by SIGKILL')
-            print('QEMU killed with the left SYSTEM flush held; rebooting both desktops', flush=True)
+        else:
+            io_break(self.stream, 'resume')
+        # Reading CowFs takes too long to do within the guest's NVMe timeout.
+        check_unpublished(i, generation, before, held)
+        for image in (before, held):
+            image.unlink()
+        print(f'Desktop {i} F12: {len(pending)} CowFs writes awaited the held flush, '
+              f'with generation {generation} still the newest', flush=True)
+        if cut:
+            print('QEMU killed with the left checkpoint flush held; rebooting both desktops', flush=True)
             raise PowerCut
-        io_break(self.stream, 'resume')
-        print(f'Desktop {1-i} took input during desktop {i} F12 SYSTEM flush', flush=True)
+        print(f'Desktop {1-i} took input during desktop {i} F12 checkpoint flush', flush=True)
 
     def client_release(self, label, start):
         released = re.compile(rb'\[GPU-P\] client (\d+) gone: surfaces destroyed, bufs released\n')
@@ -619,7 +661,7 @@ class Windows(Drive):
             from engine_nt_hotkeys import check_hotkeys
             check_hotkeys(self, messages, texts)
         files = None
-        if os.getenv('NT_DOCUMENTS') == '1' or os.getenv('NT_PUZZLES') == '1':
+        if any(os.getenv(flag) == '1' for flag in ('NT_DOCUMENTS', 'NT_PUZZLES', 'NT_REGEDIT')):
             from engine_documents import Documents
             files = Documents(self)
             for i in (0, 1):

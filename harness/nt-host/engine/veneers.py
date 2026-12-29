@@ -116,9 +116,11 @@ def bind_services(cache, name, pe, image, base, gui_entry):
 
     # Keep mov eax, service and the caller's Win64 stack frame intact. The
     # local KiSystemCallEntry64 supplies r10 and the synthetic return frame.
+    # In a desktop split gui_entry is the shared trampoline page instead, which
+    # jumps there in a trusted root and issues the syscall in an isolated one.
     displacement = gui_entry - (base + first + 10)
     last = displacement - (entries[-1][0] - first)
     if displacement >= 1 << 31 or last < -(1 << 31):
-        raise ValueError(f'{name}: KiSystemCallEntry64 is out of rel32 range')
+        raise ValueError(f'{name}: service entry is out of rel32 range')
     for rva, _ in entries:
         struct.pack_into('<BiB', image, rva + 5, 0xe9, displacement - (rva - first), 0xcc)

@@ -1,0 +1,9 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DeleteCriticalSection
+    DisableThreadLibraryCalls
+    EnterCriticalSection
+    GetLastError
+    InitializeCriticalSection
+    LeaveCriticalSection
+    SetLastError

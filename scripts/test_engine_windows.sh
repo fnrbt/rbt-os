@@ -8,6 +8,8 @@
 # WINAPPS=1 plays WinMine and exercises independent live Calculators across both F12s.
 # With NT_DISKS=1, also reopen each desktop's distinct WinMine difficulty after F12.
 # Add NOTEPAD=1 for fast Alt+Tab round trips and peer clipboard isolation.
+# NT_REGEDIT=1 NT_DISKS=1 opens stock Registry Editor (F3) and checks
+# distinct HKCR and HKCC selections in each desktop's committed DEFAULT hive.
 # NT_PUZZLES=1 builds Simon Tatham's Fifteen (F8) with the pinned MinGW
 # compiler and downloads verified headers/source, or use matching ENGINE_PAGES.
 # NT_DOCUMENTS=1 exercises Clipboard Viewer (F4), Notepad Save As/Open (F7)
@@ -36,8 +38,8 @@ if [[ ${BROWSER_LIVE:-0} == 1 && ( ${HOME_DESKTOP:-0} != 1 || -z ${BROWSER_IMAGE
     echo 'BROWSER_LIVE requires HOME_DESKTOP=1 and a live BROWSER_IMAGE' >&2
     exit 2
 fi
-if [[ ${NT_PUZZLES:-0} == 1 || ${NT_DOCUMENTS:-0} == 1 ]] && [[ ${NT_DISKS:-0} != 1 ]]; then
-    echo 'NT_PUZZLES and NT_DOCUMENTS require NT_DISKS=1' >&2
+if [[ ${NT_PUZZLES:-0} == 1 || ${NT_DOCUMENTS:-0} == 1 || ${NT_REGEDIT:-0} == 1 ]] && [[ ${NT_DISKS:-0} != 1 ]]; then
+    echo 'NT_PUZZLES, NT_DOCUMENTS and NT_REGEDIT require NT_DISKS=1' >&2
     exit 2
 fi
 if [[ ${HOME_DESKTOP:-0} == 1 ]]; then
@@ -149,6 +151,7 @@ if [[ ${BROWSER_LIVE:-0} == 1 ]]; then
 fi
 
 # q35's built-in relative PS/2 mouse and keyboard; no USB tablet or host window.
+# The driver grabs the horizontal Motif title and clicks its close button.
 exec "${isolate[@]}" python3 -IB "${driver[@]}" "$WORKDIR" "$seconds" \
     "$qemu" -machine q35,accel=kvm -cpu host -m "$memory" -smp "$cpus" "${extra[@]}" \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=${OVMF_CODE//,/,,}" \
@@ -156,6 +159,7 @@ exec "${isolate[@]}" python3 -IB "${driver[@]}" "$WORKDIR" "$seconds" \
     -display none -vga none -device virtio-gpu-pci,xres=1920,yres=1080 \
     "${network[@]}" -monitor none -serial file:serial.log "${browser[@]}" -no-reboot \
     -qmp unix:qmp.sock,server=on,wait=off \
+    -fw_cfg name=opt/fsc/theme,string=motif \
     -fw_cfg "name=opt/fsc/pager,file=${pages//,/,,}" \
     -fw_cfg name=opt/fsc/engine,string=1 \
     -fw_cfg name=opt/fsc/engine-screen,string=1

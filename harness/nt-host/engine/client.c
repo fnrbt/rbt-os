@@ -24,6 +24,44 @@ __asm__(".text\n"
         "pop %rbx\n"
         "ret\n");
 
+/* An isolated profile binds NTDLL to its SPSC thunk, which has no ring until
+ * a child runs. These engine-only entries stand in for the bound veneers:
+ * EAX=service number, call frame intact, then the same local dispatcher. */
+#define ISOLATED_ENTRY 0x80017ff000ULL
+extern VOID KiSystemCallEntry64(VOID);
+extern __typeof__(NtCreateEvent) RbtClientCreate;
+extern __typeof__(NtWaitForSingleObject) RbtClientWait;
+extern __typeof__(NtClose) RbtClientClose;
+static ULONG RbtClientServices[3] __attribute__((used));
+__asm__(".text\n"
+        "RbtClientCreate:\n"
+        "mov RbtClientServices(%rip), %eax\n"
+        "jmp KiSystemCallEntry64\n"
+        "RbtClientWait:\n"
+        "mov RbtClientServices+4(%rip), %eax\n"
+        "jmp KiSystemCallEntry64\n"
+        "RbtClientClose:\n"
+        "mov RbtClientServices+8(%rip), %eax\n"
+        "jmp KiSystemCallEntry64\n");
+
+/* Decode the packer's mov eax, service; jmp rel32; int3. */
+static ULONG64 veneer_target(PVOID export, PULONG service)
+{
+    PUCHAR code = export;
+    if (code[0] != 0xb8 || code[5] != 0xe9 || code[10] != 0xcc) return 0;
+    *service = *(UNALIGNED ULONG *)(code + 1);
+    return (ULONG64)(code + 10) + *(UNALIGNED LONG *)(code + 6);
+}
+
+/* A desktop split's trusted roots have two jumps into this executive here, not
+ * the ring code, so the bound veneers themselves can be exercised. */
+extern NTSTATUS NTAPI RbtDebugService(ULONG, PUCHAR, ULONG, PVOID, PVOID);
+static BOOLEAN trusted_jump(ULONG offset, ULONG64 target)
+{
+    PUCHAR code = (PUCHAR)ISOLATED_ENTRY + offset;
+    return code[0] == 0xe9 && (ULONG64)(code + 5) + *(UNALIGNED LONG *)(code + 1) == target;
+}
+
 static BOOLEAN NTAPI exercise(VOID)
 {
     PVOID dll = (PVOID)0x8001400000ULL;
@@ -35,6 +73,21 @@ static BOOLEAN NTAPI exercise(VOID)
     PVOID self;
     __asm__ volatile("movq %%gs:0, %0" : "=r"(self));
     if (!create || !wait || !close || self != dll) return FALSE;
+    ULONG64 target = veneer_target(create, &RbtClientServices[0]);
+    if (veneer_target(wait, &RbtClientServices[1]) != target ||
+        veneer_target(close, &RbtClientServices[2]) != target) return FALSE;
+    if (target == ISOLATED_ENTRY) {
+        if (PsGetCurrentProcess() != PsInitialSystemProcess) return FALSE;
+        if (*(PUCHAR)ISOLATED_ENTRY == 0xe9) {
+            /* Call through the veneers and trampoline, but only if it is ours. */
+            if (!trusted_jump(0, (ULONG64)KiSystemCallEntry64) ||
+                !trusted_jump(32, (ULONG64)RbtDebugService)) return FALSE;
+        } else {
+            create = RbtClientCreate;
+            wait = RbtClientWait;
+            close = RbtClientClose;
+        }
+    } else if (target != (ULONG64)KiSystemCallEntry64) return FALSE;
     if (create(&event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, TRUE) != STATUS_SUCCESS ||
         KeGetPreviousMode() != UserMode) return FALSE;
     return wait(event, FALSE, &poll) == STATUS_SUCCESS && wait(event, FALSE, &poll) == STATUS_TIMEOUT &&

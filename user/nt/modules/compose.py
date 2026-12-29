@@ -14,6 +14,9 @@ RAW_FILE_START = 0x3000000
 RAW_FILE_LIMIT = 0x4000000
 ENGINE_FILES = 0xc000000  # Beyond private VAD and session grants.
 ENGINE_FILES_END = 0x10000000
+ENGINE_IMAGE_START = 0x10200000  # Extended engine images, half-open; RBP7 only.
+ENGINE_IMAGE_END = 0x3fc00000
+RBP7_MAX_PAGES = 131068  # Host decoder limit, even where one grant leaves room for 131069 tags.
 MODULES = ('dll/ntdll/ntdll.dll', 'dll/win32/kernel32/kernel32.dll',
            'win32ss/win32k.sys', 'win32ss/user/user32/user32.dll',
            'win32ss/gdi/gdi32/gdi32.dll', 'win32ss/drivers/displays/framebuf/framebuf.dll',
@@ -225,14 +228,23 @@ def emit(path, pages, entry, *, grants=(), engine=False):
     # executable aperture, leaving all 14 bits for the relative page.
     if engine and not grants:
         raise ValueError('engine requires explicit grants')
-    capacity = (8 if engine else 2) * PAGE
-    if not 64 < len(bridge) <= PAGE or 0x20000 in pages or count > (capacity - tag_start) // 2:
+    # RBP7 is RBP6 with aligned u32 tags holding whole byte offsets, used only
+    # when an image page lies beyond what a 14-bit page number can name.
+    wide = engine and any(ENGINE_IMAGE_START <= offset < ENGINE_IMAGE_END for offset in pages)
+    if wide:
+        tag_start = (tag_start + 3) & ~3
+    tag_format, tag_size = ('<I', 4) if wide else ('<H', 2)
+    capacity = (128 if wide else 8 if engine else 2) * PAGE
+    room = (capacity - tag_start) // tag_size
+    if wide:
+        room = min(room, RBP7_MAX_PAGES)
+    if not 64 < len(bridge) <= PAGE or 0x20000 in pages or count > room:
         raise ValueError('invalid bridge or image too large')
     # The same page map can be emitted before and after binding Kernel32.
     records = sorted([*pages.items(), (0x20000, (2, bridge.ljust(PAGE, b'\0')))])
     extended = grant_count or count > (PAGE - 8) // 2
     header = bytearray(capacity if extended else PAGE)
-    magic = b'RBP6' if engine else b'RBP4' if grant_count else b'RBP3' if extended else b'RBP2'
+    magic = b'RBP7' if wide else b'RBP6' if engine else b'RBP4' if grant_count else b'RBP3' if extended else b'RBP2'
     struct.pack_into('<4sI', header, 0, magic, entry)
     if grant_count:
         remaining = GRANT_APERTURE_BYTES
@@ -247,11 +259,15 @@ def emit(path, pages, entry, *, grants=(), engine=False):
     for i, (offset, (kind, data)) in enumerate(records):
         raw = engine and kind == 1 and ENGINE_FILES <= offset < ENGINE_FILES_END
         in_window = (raw or 0 <= offset <= 0x20000 or 0xe00000 <= offset < (0x4000000 if engine else 0x2000000) or
+                     (wide and ENGINE_IMAGE_START <= offset < ENGINE_IMAGE_END) or
                      (grant_count and kind == 1 and RAW_FILE_START <= offset < RAW_FILE_LIMIT))
         if offset % PAGE or not in_window or kind not in (1, 2, 3) or len(data) != PAGE:
             raise ValueError('invalid image page')
-        tag = (offset - ENGINE_FILES) >> 10 if raw else (offset >> 10) | kind
-        struct.pack_into('<H', header, tag_start + 2 * i, tag)
+        if wide:
+            tag = offset if raw else offset | kind
+        else:
+            tag = (offset - ENGINE_FILES) >> 10 if raw else (offset >> 10) | kind
+        struct.pack_into(tag_format, header, tag_start + tag_size * i, tag)
     with open(path, 'wb') as output:
         output.write(header)
         for _, (_, data) in records:

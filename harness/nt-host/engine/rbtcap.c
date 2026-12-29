@@ -6,9 +6,24 @@
  * Deny-by-default on open and re-validated on every IOCTL/read/write so live
  * revocation immediately fails already-open HANDLEs with STATUS_ACCESS_DENIED.
  * FileObject->FsContext2 stores only a generation-tagged GrantId, never a raw
- * unvalidated pointer. */
+ * unvalidated pointer.
+ *
+ * RBT_CAPDLLS adds the desktop picker: admitted executables receive private
+ * grants when their process is created, P: names the Powerbox, and Powerbox
+ * files answer the Win32 file calls. The picker selects an existing grant; no
+ * request path ever creates one. In that build FsContext2 also carries the
+ * open's rights in its upper half, and FsContext is a real FCB header. */
 #include <ntoskrnl.h>
 #include "rbtcap.h"
+#ifdef RBT_CAPDLLS
+#include "volume.h"
+#include "picker.h"
+
+C_ASSERT(RBTCAP_BIT_PICK == (1u << 3));
+C_ASSERT(sizeof(RBTCAP_PICK) == sizeof(ULONG) + RBTCAP_ALIAS_MAX * sizeof(WCHAR));
+C_ASSERT(sizeof(RBTCAP_ENUM_PICK) == RBTCAP_ALIAS_MAX * sizeof(WCHAR));
+C_ASSERT(sizeof(ULONG_PTR) == 8);
+#endif
 
 #define RBTCAP_TAG          'paCR'
 #define RBTCAP_MAX_FILE_CAP (1u << 20)
@@ -26,6 +41,10 @@ typedef struct _RBTCAP_GRANT {
 } RBTCAP_GRANT;
 
 typedef struct _RBTCAP_FILE {
+#ifdef RBT_CAPDLLS
+    FSRTL_COMMON_FCB_HEADER Header; /* First: FsContext points here. */
+    SHARE_ACCESS Shares;
+#endif
     ULONG GrantId;
     PEPROCESS Owner;
     WCHAR Alias[RBTCAP_ALIAS_MAX];
@@ -143,6 +162,31 @@ static VOID release_powerbox_slot_locked(RBTCAP_FILE *slot)
     RtlZeroMemory(slot, sizeof(*slot));
 }
 
+static VOID pb_set_size(RBTCAP_FILE *slot, ULONG size)
+{
+    slot->Size = size;
+#ifdef RBT_CAPDLLS
+    slot->Header.FileSize.QuadPart = slot->Header.ValidDataLength.QuadPart = size;
+#endif
+}
+
+static VOID revoke_cap_locked(RBTCAP_GRANT *slot)
+{
+    slot->Revoked = TRUE;
+    slot->Active = FALSE;
+    slot->Owner = NULL;
+    slot->AllowedIoctlMask = 0;
+    slot->Service[0] = L'\0';
+}
+
+/* Open handles keep the slot, but not the authority, until they close. */
+static VOID revoke_powerbox_locked(RBTCAP_FILE *slot)
+{
+    slot->Revoked = TRUE;
+    slot->Owner = NULL;
+    if (!slot->OpenCount) release_powerbox_slot_locked(slot);
+}
+
 NTSTATUS NTAPI RbtCapGrant(PEPROCESS owner,
                            PCWSTR service,
                            ULONG allowedIoctlMask,
@@ -180,11 +224,7 @@ NTSTATUS NTAPI RbtCapRevoke(ULONG grantId)
     cap_acquire();
     RBTCAP_GRANT *slot = lookup_cap_grant_active(grantId);
     if (slot) {
-        slot->Revoked = TRUE;
-        slot->Active = FALSE;
-        slot->Owner = NULL;
-        slot->AllowedIoctlMask = 0;
-        slot->Service[0] = L'\0';
+        revoke_cap_locked(slot);
         status = STATUS_SUCCESS;
     }
     cap_release();
@@ -224,7 +264,13 @@ NTSTATUS NTAPI RbtPowerboxGrant(PEPROCESS owner,
         RtlCopyMemory(slot->Alias, name.Buffer, name.Length);
         slot->Alias[name.Length / sizeof(WCHAR)] = L'\0';
         slot->Data = buf;
-        slot->Size = size;
+#ifdef RBT_CAPDLLS
+        slot->Header.NodeByteSize = sizeof(*slot);
+        slot->Header.Resource = &capLock;
+        slot->Header.IsFastIoPossible = FastIoIsNotPossible;
+        slot->Header.AllocationSize.QuadPart = capacity;
+#endif
+        pb_set_size(slot, size);
         slot->Capacity = capacity;
         slot->OpenCount = 0;
         slot->Writable = writable;
@@ -248,9 +294,7 @@ NTSTATUS NTAPI RbtPowerboxRevoke(ULONG grantId)
     cap_acquire();
     RBTCAP_FILE *slot = lookup_powerbox_active(grantId);
     if (slot) {
-        slot->Revoked = TRUE;
-        slot->Owner = NULL;
-        if (!slot->OpenCount) release_powerbox_slot_locked(slot);
+        revoke_powerbox_locked(slot);
         status = STATUS_SUCCESS;
     }
     cap_release();
@@ -268,6 +312,65 @@ static ACCESS_MASK map_file_access(ACCESS_MASK desired)
     RtlMapGenericMask(&desired, &mapping);
     return desired;
 }
+
+#ifdef RBT_CAPDLLS
+static RBTCAP_FILE *find_powerbox_locked(PEPROCESS owner, PCUNICODE_STRING alias)
+{
+    for (ULONG i = 0; i < RBTCAP_MAX_FILES; ++i) {
+        RBTCAP_FILE *slot = &powerboxFiles[i];
+        if (!slot->Active || slot->Revoked || slot->Owner != owner) continue;
+        UNICODE_STRING name;
+        RtlInitUnicodeString(&name, slot->Alias);
+        if (RtlEqualUnicodeString(alias, &name, TRUE)) return slot;
+    }
+    return NULL;
+}
+
+/* The user chose a name in a trusted dialog. Confirm that it is one of the
+ * caller's own live grants, with write authority for a save. A missing and
+ * an insufficient grant look the same to the caller. */
+static NTSTATUS cap_pick(PIRP irp, ULONG inLen, ULONG outLen)
+{
+    PVOID buf = irp->AssociatedIrp.SystemBuffer;
+    if (!buf || inLen != sizeof(RBTCAP_PICK)) return STATUS_INVALID_PARAMETER;
+    if (outLen < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
+
+    RBTCAP_PICK pick;
+    UNICODE_STRING alias;
+    RtlCopyMemory(&pick, buf, sizeof(pick)); /* The reply shares this buffer. */
+    if (pick.Save > 1) return STATUS_INVALID_PARAMETER;
+    if (!valid_flat_cstr(pick.Alias, RTL_NUMBER_OF(pick.Alias), &alias))
+        return STATUS_OBJECT_NAME_INVALID;
+
+    RBTCAP_FILE *slot = find_powerbox_locked(PsGetCurrentProcess(), &alias);
+    if (!slot || (pick.Save && !slot->Writable)) return STATUS_ACCESS_DENIED;
+    *(PULONG)buf = slot->GrantId;
+    irp->IoStatus.Information = sizeof(ULONG);
+    return STATUS_SUCCESS;
+}
+
+/* Name the caller's own live grants, one per call. The ordinal counts only
+ * those, so it says nothing about other processes' grants or slot numbers. */
+static NTSTATUS cap_enum_pick(PIRP irp, ULONG inLen, ULONG outLen)
+{
+    PVOID buf = irp->AssociatedIrp.SystemBuffer;
+    if (!buf || inLen != sizeof(ULONG)) return STATUS_INVALID_PARAMETER;
+    if (outLen < sizeof(RBTCAP_ENUM_PICK)) return STATUS_BUFFER_TOO_SMALL;
+
+    ULONG remaining = *(PULONG)buf; /* The reply shares this buffer. */
+    PEPROCESS caller = PsGetCurrentProcess();
+    for (ULONG i = 0; i < RBTCAP_MAX_FILES; ++i) {
+        RBTCAP_FILE *slot = &powerboxFiles[i];
+        if (!slot->Active || slot->Revoked || slot->Owner != caller) continue;
+        if (remaining--) continue;
+        /* Grant creation zeroed the slot, so the alias is already padded. */
+        RtlCopyMemory(buf, slot->Alias, sizeof(RBTCAP_ENUM_PICK));
+        irp->IoStatus.Information = sizeof(RBTCAP_ENUM_PICK);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_NO_MORE_ENTRIES;
+}
+#endif
 
 static NTSTATUS cap_create(PIO_STACK_LOCATION stack, PULONG_PTR info)
 {
@@ -350,11 +453,199 @@ static NTSTATUS cap_ioctl(PIRP irp, PIO_STACK_LOCATION stack)
         irp->IoStatus.Information = len;
         return STATUS_SUCCESS;
     }
+#ifdef RBT_CAPDLLS
+    case IOCTL_RBTCAP_PICK:
+        if (!(slot->AllowedIoctlMask & RBTCAP_BIT_PICK)) return STATUS_ACCESS_DENIED;
+        return cap_pick(irp, inLen, outLen);
+    case IOCTL_RBTCAP_ENUM_PICK:
+        if (!(slot->AllowedIoctlMask & RBTCAP_BIT_PICK)) return STATUS_ACCESS_DENIED;
+        return cap_enum_pick(irp, inLen, outLen);
+#endif
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 }
 
+#ifdef RBT_CAPDLLS
+static ACCESS_MASK pb_access(PFILE_OBJECT file)
+{
+    return (ACCESS_MASK)((ULONG_PTR)file->FsContext2 >> 32);
+}
+
+/* The one gate for every operation after create. A handle duplicated into
+ * another process, or outliving its grant, resolves to nothing here. */
+static RBTCAP_FILE *pb_slot(PFILE_OBJECT file, ACCESS_MASK required)
+{
+    RBTCAP_FILE *slot = lookup_powerbox_active((ULONG)(ULONG_PTR)file->FsContext2);
+    if (!slot || slot->Owner != PsGetCurrentProcess() ||
+        (file->Flags & FO_CLEANUP_COMPLETE) || (pb_access(file) & required) != required)
+        return NULL;
+    return slot;
+}
+
+static NTSTATUS pb_create(PIO_STACK_LOCATION stack, PULONG_PTR info)
+{
+    PFILE_OBJECT file = stack->FileObject;
+    ULONG options = stack->Parameters.Create.Options;
+    ULONG disposition = options >> 24;
+    if (file->RelatedFileObject) return STATUS_INVALID_HANDLE;
+    if ((options & (FILE_DELETE_ON_CLOSE | FILE_OPEN_BY_FILE_ID | FILE_NO_INTERMEDIATE_BUFFERING)) ||
+        stack->Parameters.Create.EaLength || (stack->Flags & SL_OPEN_TARGET_DIRECTORY))
+        return STATUS_NOT_SUPPORTED;
+    if (options & FILE_DIRECTORY_FILE) return STATUS_NOT_A_DIRECTORY;
+
+    UNICODE_STRING alias;
+    strip_leading_slash(&file->FileName, &alias);
+    if (!valid_flat_name(&alias, RBTCAP_ALIAS_MAX)) return STATUS_OBJECT_NAME_INVALID;
+    RBTCAP_FILE *slot = find_powerbox_locked(PsGetCurrentProcess(), &alias);
+    if (!slot) return STATUS_ACCESS_DENIED;
+
+    /* Allow-list the rights: no delete, execute, security or MAXIMUM_ALLOWED. */
+    ACCESS_MASK access = map_file_access(
+        stack->Parameters.Create.SecurityContext->AccessState->OriginalDesiredAccess);
+    ACCESS_MASK allowed = FILE_GENERIC_READ;
+    if (slot->Writable) allowed |= FILE_GENERIC_WRITE;
+    if (access & ~allowed) return STATUS_ACCESS_DENIED;
+
+    BOOLEAN overwrite = disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF;
+    if (disposition == FILE_SUPERSEDE || disposition > FILE_OVERWRITE_IF) return STATUS_NOT_SUPPORTED;
+    if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
+    if (overwrite && !(access & FILE_WRITE_DATA)) return STATUS_ACCESS_DENIED;
+    NTSTATUS status = IoCheckShareAccess(access, stack->Parameters.Create.ShareAccess,
+                                         file, &slot->Shares, TRUE);
+    if (!NT_SUCCESS(status)) return status;
+    if (overwrite) pb_set_size(slot, 0);
+
+    ++slot->OpenCount;
+    file->FsContext = &slot->Header;
+    file->FsContext2 = (PVOID)(((ULONG_PTR)access << 32) | slot->GrantId);
+    *info = overwrite ? FILE_OVERWRITTEN : FILE_OPENED;
+    return STATUS_SUCCESS;
+}
+
+static VOID pb_cleanup(PFILE_OBJECT file)
+{
+    RBTCAP_FILE *slot = lookup_powerbox_any((ULONG)(ULONG_PTR)file->FsContext2);
+    if (slot && !(file->Flags & FO_CLEANUP_COMPLETE)) IoRemoveShareAccess(file, &slot->Shares);
+    file->Flags |= FO_CLEANUP_COMPLETE;
+}
+
+static NTSTATUS pb_query(PIRP irp, PIO_STACK_LOCATION stack)
+{
+    PFILE_OBJECT file = stack->FileObject;
+    FILE_INFORMATION_CLASS kind = stack->Parameters.QueryFile.FileInformationClass;
+    PVOID buffer = irp->AssociatedIrp.SystemBuffer;
+    ULONG size = stack->Parameters.QueryFile.Length;
+    /* As in NT, size and position need only the handle; attributes need a right. */
+    BOOLEAN sizeOnly = kind == FileStandardInformation || kind == FilePositionInformation;
+    RBTCAP_FILE *slot = pb_slot(file, sizeOnly ? 0 : FILE_READ_ATTRIBUTES);
+    if (!slot) return STATUS_ACCESS_DENIED;
+    ULONG attributes = slot->Writable ? FILE_ATTRIBUTE_ARCHIVE : FILE_ATTRIBUTE_READONLY;
+
+    switch (kind) {
+    case FileBasicInformation: {
+        PFILE_BASIC_INFORMATION info = buffer;
+        if (size < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        RtlZeroMemory(info, sizeof(*info));
+        info->FileAttributes = attributes;
+        irp->IoStatus.Information = sizeof(*info);
+        return STATUS_SUCCESS;
+    }
+    case FileAttributeTagInformation: {
+        PFILE_ATTRIBUTE_TAG_INFORMATION info = buffer;
+        if (size < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        info->FileAttributes = attributes;
+        info->ReparseTag = 0;
+        irp->IoStatus.Information = sizeof(*info);
+        return STATUS_SUCCESS;
+    }
+    case FileNetworkOpenInformation: {
+        PFILE_NETWORK_OPEN_INFORMATION info = buffer;
+        if (size < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        RtlZeroMemory(info, sizeof(*info));
+        info->FileAttributes = attributes;
+        info->EndOfFile = slot->Header.FileSize;
+        info->AllocationSize = slot->Header.AllocationSize;
+        irp->IoStatus.Information = sizeof(*info);
+        return STATUS_SUCCESS;
+    }
+    case FileStandardInformation: {
+        PFILE_STANDARD_INFORMATION info = buffer;
+        if (size < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        RtlZeroMemory(info, sizeof(*info));
+        info->NumberOfLinks = 1;
+        info->EndOfFile = slot->Header.FileSize;
+        info->AllocationSize = slot->Header.AllocationSize;
+        irp->IoStatus.Information = sizeof(*info);
+        return STATUS_SUCCESS;
+    }
+    case FilePositionInformation: {
+        PFILE_POSITION_INFORMATION info = buffer;
+        if (size < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        info->CurrentByteOffset = file->CurrentByteOffset;
+        irp->IoStatus.Information = sizeof(*info);
+        return STATUS_SUCCESS;
+    }
+    default:
+        return STATUS_INVALID_INFO_CLASS;
+    }
+}
+
+static NTSTATUS pb_set(PIRP irp, PIO_STACK_LOCATION stack)
+{
+    PFILE_OBJECT file = stack->FileObject;
+    FILE_INFORMATION_CLASS kind = stack->Parameters.SetFile.FileInformationClass;
+    BOOLEAN position = kind == FilePositionInformation;
+    RBTCAP_FILE *slot = pb_slot(file, position ? 0 : FILE_WRITE_DATA);
+    if (!slot || (!position && !slot->Writable)) return STATUS_ACCESS_DENIED;
+    if (!position && kind != FileEndOfFileInformation && kind != FileAllocationInformation)
+        return STATUS_INVALID_INFO_CLASS;
+
+    /* All three classes are a single LARGE_INTEGER. */
+    if (stack->Parameters.SetFile.Length < sizeof(LARGE_INTEGER)) return STATUS_INFO_LENGTH_MISMATCH;
+    LONGLONG value = ((PLARGE_INTEGER)irp->AssociatedIrp.SystemBuffer)->QuadPart;
+    if (value < 0) return STATUS_INVALID_PARAMETER;
+    if (position) {
+        file->CurrentByteOffset.QuadPart = value;
+        return STATUS_SUCCESS;
+    }
+    if (value > slot->Capacity) return STATUS_DISK_FULL;
+    ULONG size = (ULONG)value;
+    /* Allocation can truncate a file but never extends it. */
+    if (kind == FileAllocationInformation && size >= slot->Size) return STATUS_SUCCESS;
+    if (size > slot->Size) RtlZeroMemory(slot->Data + slot->Size, size - slot->Size);
+    pb_set_size(slot, size);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RbtPowerboxSize(PFILE_OBJECT file, PULONG length)
+{
+    if (!powerboxDevice || !file || file->DeviceObject != powerboxDevice)
+        return STATUS_INVALID_FILE_FOR_SECTION;
+    cap_acquire();
+    RBTCAP_FILE *slot = pb_slot(file, FILE_READ_DATA);
+    if (slot) *length = slot->Size;
+    cap_release();
+    return slot ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
+NTSTATUS NTAPI RbtPowerboxRead(PFILE_OBJECT file, PVOID buffer, ULONG length,
+                               PIO_STATUS_BLOCK iosb)
+{
+    iosb->Information = 0;
+    if (!powerboxDevice || !file || file->DeviceObject != powerboxDevice)
+        return iosb->Status = STATUS_INVALID_FILE_FOR_SECTION;
+    cap_acquire();
+    RBTCAP_FILE *slot = pb_slot(file, FILE_READ_DATA);
+    if (slot) {
+        length = min(length, slot->Size);
+        if (length) RtlCopyMemory(buffer, slot->Data, length);
+        iosb->Information = length;
+    }
+    cap_release();
+    return iosb->Status = slot ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+#else
 static NTSTATUS pb_create(PIO_STACK_LOCATION stack, PULONG_PTR info)
 {
     PFILE_OBJECT file = stack->FileObject;
@@ -385,7 +676,7 @@ static NTSTATUS pb_create(PIO_STACK_LOCATION stack, PULONG_PTR info)
         BOOLEAN wantsWrite = (access & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) != 0;
         BOOLEAN overwrite = (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF);
         if (!slot->Writable && (wantsWrite || overwrite)) return STATUS_ACCESS_DENIED;
-        if (overwrite) slot->Size = 0;
+        if (overwrite) pb_set_size(slot, 0);
 
         ++slot->OpenCount;
         file->FsContext = (PVOID)(ULONG_PTR)access;
@@ -395,15 +686,22 @@ static NTSTATUS pb_create(PIO_STACK_LOCATION stack, PULONG_PTR info)
     }
     return STATUS_ACCESS_DENIED;
 }
+#endif
 
 static NTSTATUS pb_transfer(PIRP irp, PIO_STACK_LOCATION stack, BOOLEAN write)
 {
     PFILE_OBJECT file = stack->FileObject;
+#ifdef RBT_CAPDLLS
+    ACCESS_MASK access = pb_access(file);
+    RBTCAP_FILE *slot = pb_slot(file, 0); /* Data rights are checked below. */
+    if (!slot) return STATUS_ACCESS_DENIED;
+#else
     ULONG grantId = (ULONG)(ULONG_PTR)file->FsContext2;
     ACCESS_MASK access = (ACCESS_MASK)(ULONG_PTR)file->FsContext;
     RBTCAP_FILE *slot = lookup_powerbox_active(grantId);
     if (!slot || slot->Owner != PsGetCurrentProcess())
         return STATUS_ACCESS_DENIED;
+#endif
 
     PVOID buf = irp->AssociatedIrp.SystemBuffer;
     LONGLONG offset = write ? stack->Parameters.Write.ByteOffset.QuadPart
@@ -438,7 +736,7 @@ static NTSTATUS pb_transfer(PIRP irp, PIO_STACK_LOCATION stack, BOOLEAN write)
     if ((ULONG)offset > slot->Size)
         RtlZeroMemory(slot->Data + slot->Size, (ULONG)offset - slot->Size);
     RtlCopyMemory(slot->Data + (ULONG)offset, buf, length);
-    if ((ULONG)offset + length > slot->Size) slot->Size = (ULONG)offset + length;
+    if ((ULONG)offset + length > slot->Size) pb_set_size(slot, (ULONG)offset + length);
     irp->IoStatus.Information = length;
     if (file->Flags & FO_SYNCHRONOUS_IO)
         file->CurrentByteOffset.QuadPart = offset + length;
@@ -475,8 +773,19 @@ static NTSTATUS NTAPI cap_dispatch(PDEVICE_OBJECT device, PIRP irp)
             status = pb_create(stack, &irp->IoStatus.Information);
             break;
         case IRP_MJ_CLEANUP:
+#ifdef RBT_CAPDLLS
+            pb_cleanup(file);
+#endif
             status = STATUS_SUCCESS;
             break;
+#ifdef RBT_CAPDLLS
+        case IRP_MJ_QUERY_INFORMATION:
+            status = pb_query(irp, stack);
+            break;
+        case IRP_MJ_SET_INFORMATION:
+            status = pb_set(irp, stack);
+            break;
+#endif
         case IRP_MJ_CLOSE: {
             ULONG grantId = (ULONG)(ULONG_PTR)file->FsContext2;
             RBTCAP_FILE *slot = lookup_powerbox_any(grantId);
@@ -611,6 +920,147 @@ NTSTATUS NTAPI RbtCreateDomainNamespace(PEPROCESS process, PHANDLE outDir)
     return create_domain_dir_pid((ULONG_PTR)PsGetProcessId(process), outDir);
 }
 
+#ifdef RBT_CAPDLLS
+#define FILES_PER_LAUNCH 2
+
+/* Each entry holds a process reference, so a grant's owner address cannot be
+ * reused by another process while the grant is live. */
+static PEPROCESS launches[RBTCAP_MAX_FILES / FILES_PER_LAUNCH];
+
+static VOID revoke_owner_locked(PEPROCESS owner)
+{
+    for (ULONG i = 0; i < RBTCAP_MAX_GRANTS; ++i)
+        if (capGrants[i].Active && capGrants[i].Owner == owner) revoke_cap_locked(&capGrants[i]);
+    for (ULONG i = 0; i < RBTCAP_MAX_FILES; ++i)
+        if (powerboxFiles[i].Active && powerboxFiles[i].Owner == owner)
+            revoke_powerbox_locked(&powerboxFiles[i]);
+}
+
+/* The caller holds its own reference. Safe to repeat. */
+static VOID retire_launch(PEPROCESS process)
+{
+    BOOLEAN listed = FALSE;
+    cap_acquire();
+    revoke_owner_locked(process);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(launches); ++i) {
+        if (launches[i] != process) continue;
+        launches[i] = NULL;
+        listed = TRUE;
+    }
+    cap_release();
+    if (listed) ObDereferenceObject(process);
+}
+
+/* NT reports exit from a process's last thread. One that was created but never
+ * given a thread has no exit notice, so drop it once no handle can start it. */
+static VOID sweep_launches(VOID)
+{
+    for (ULONG i = 0; i < RTL_NUMBER_OF(launches); ++i) {
+        cap_acquire();
+        PEPROCESS process = launches[i];
+        if (process && !process->ActiveThreads && !OBJECT_TO_OBJECT_HEADER(process)->HandleCount) {
+            revoke_owner_locked(process);
+            launches[i] = NULL;
+        } else {
+            process = NULL;
+        }
+        cap_release();
+        /* This may delete the process, so never under the lock. */
+        if (process) ObDereferenceObject(process);
+    }
+}
+
+/* Identity is the image section's file in the immutable boot catalog, not the
+ * command line, the PEB or the truncated EPROCESS name. */
+static BOOLEAN is_picker_client(PEPROCESS process)
+{
+    static const UNICODE_STRING clients[] = {
+        RTL_CONSTANT_STRING(L"captest.exe"),
+        RTL_CONSTANT_STRING(L"notepad.exe"),
+    };
+    BOOLEAN admitted = FALSE;
+    if (!ExAcquireRundownProtection(&process->RundownProtect)) return FALSE;
+    PSECTION section = process->SectionObject;
+    if (section && section->u.Flags.Image) {
+        const RBT_FILE *image =
+            RbtImageFile(((PMM_IMAGE_SECTION_OBJECT)section->Segment)->FileObject);
+        if (image) {
+            UNICODE_STRING name;
+            RtlInitUnicodeString(&name, image->Name);
+            for (ULONG i = 0; i < RTL_NUMBER_OF(clients); ++i)
+                if (RtlEqualUnicodeString(&name, &clients[i], TRUE)) admitted = TRUE;
+        }
+    }
+    ExReleaseRundownProtection(&process->RundownProtect);
+    return admitted;
+}
+
+static VOID grant_launch(PEPROCESS process)
+{
+    static const CHAR notes[] = "hello", public[] = "read";
+    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    ULONG id;
+
+    ObReferenceObject(process);
+    cap_acquire();
+    for (ULONG i = 0; i < RTL_NUMBER_OF(launches); ++i) {
+        if (launches[i]) continue;
+        launches[i] = process;
+        status = STATUS_SUCCESS;
+        break;
+    }
+    cap_release();
+    if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(process);
+    } else {
+        status = RbtCapGrant(process, L"Picker", RBTCAP_BIT_PICK, &id);
+        if (NT_SUCCESS(status))
+            status = RbtCapGrant(process, L"Clock", RBTCAP_BIT_INFO | RBTCAP_BIT_CLOCK, &id);
+        if (NT_SUCCESS(status))
+            status = RbtPowerboxGrant(process, L"notes.txt", notes, sizeof(notes) - 1,
+                                      8192, TRUE, &id);
+        if (NT_SUCCESS(status))
+            status = RbtPowerboxGrant(process, L"public.txt", public, sizeof(public) - 1,
+                                      sizeof(public) - 1, FALSE, &id);
+        /* The process handle is already visible to its creator, which could
+         * have run and ended the process before this point. */
+        if (NT_SUCCESS(status) && PspIsProcessExiting(process)) status = STATUS_PROCESS_IS_TERMINATING;
+        /* All or nothing: the client still runs, without any authority. */
+        if (!NT_SUCCESS(status)) retire_launch(process);
+    }
+    DbgPrint("RBT CapDlls: pid %p grants: 0x%08lx\n", PsGetProcessId(process), (ULONG)status);
+}
+
+/* PspCreateProcess calls this before returning the process to its creator, so
+ * grants precede the first user instruction. Exit arrives from the last thread,
+ * before NT closes the process's handles. */
+static VOID NTAPI launch_notify(HANDLE parent, HANDLE id, BOOLEAN create)
+{
+    PEPROCESS process;
+    UNREFERENCED_PARAMETER(parent);
+    if (!NT_SUCCESS(PsLookupProcessByProcessId(id, &process))) return;
+    if (!create) {
+        retire_launch(process);
+    } else {
+        sweep_launches();
+        if (is_picker_client(process)) grant_launch(process);
+    }
+    ObDereferenceObject(process);
+}
+
+/* The last step of driver startup; undoes itself on failure. */
+static NTSTATUS start_picker(PUNICODE_STRING powerbox)
+{
+    UNICODE_STRING drive = RTL_CONSTANT_STRING(L"\\??\\P:");
+    if (!RBT_DESKTOP_BOOT) return STATUS_SUCCESS;
+    NTSTATUS status = IoCreateSymbolicLink(&drive, powerbox);
+    if (!NT_SUCCESS(status)) return status;
+    status = PsSetCreateProcessNotifyRoutine(launch_notify, FALSE);
+    if (!NT_SUCCESS(status)) IoDeleteSymbolicLink(&drive);
+    return status;
+}
+#endif
+
 static NTSTATUS NTAPI cap_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING registryPath)
 {
     UNICODE_STRING capName = RTL_CONSTANT_STRING(L"\\Device\\RbtCap");
@@ -619,8 +1069,17 @@ static NTSTATUS NTAPI cap_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING reg
     UNICODE_STRING pbLink = RTL_CONSTANT_STRING(L"\\??\\RbtPowerbox");
     static const UCHAR requests[] = {
         IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
-        IRP_MJ_READ, IRP_MJ_WRITE, IRP_MJ_DEVICE_CONTROL
+        IRP_MJ_READ, IRP_MJ_WRITE, IRP_MJ_DEVICE_CONTROL,
+#ifdef RBT_CAPDLLS
+        IRP_MJ_QUERY_INFORMATION, IRP_MJ_SET_INFORMATION,
+#endif
     };
+#ifdef RBT_CAPDLLS
+    /* The I/O manager reports this type itself; Win32 maps it to a disk file. */
+    const DEVICE_TYPE powerboxType = FILE_DEVICE_DISK_FILE_SYSTEM;
+#else
+    const DEVICE_TYPE powerboxType = FILE_DEVICE_UNKNOWN;
+#endif
     UNREFERENCED_PARAMETER(registryPath);
 
     driver->Flags |= DRVO_LEGACY_DRIVER;
@@ -639,13 +1098,21 @@ static NTSTATUS NTAPI cap_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING reg
     status = IoCreateSymbolicLink(&capLink, &capName);
     if (!NT_SUCCESS(status)) goto fail_cap;
 
-    status = IoCreateDevice(driver, 0, &pbName, FILE_DEVICE_UNKNOWN,
+    status = IoCreateDevice(driver, 0, &pbName, powerboxType,
                             FILE_DEVICE_SECURE_OPEN, FALSE, &powerboxDevice);
     if (!NT_SUCCESS(status)) goto fail_cap_link;
     powerboxDevice->Flags |= DO_BUFFERED_IO;
 
     status = IoCreateSymbolicLink(&pbLink, &pbName);
     if (!NT_SUCCESS(status)) goto fail_pb;
+
+#ifdef RBT_CAPDLLS
+    status = start_picker(&pbName);
+    if (!NT_SUCCESS(status)) {
+        IoDeleteSymbolicLink(&pbLink);
+        goto fail_pb;
+    }
+#endif
 
     IopReadyDeviceObjects(driver);
     return STATUS_SUCCESS;
@@ -664,10 +1131,89 @@ fail_lock:
     return status;
 }
 
+#if RBT_NT_EXTERNAL
+extern NTSTATUS NTAPI RbtWatchRenderExit(VOID);
+#endif
+
+#if RBT_NT_EXTERNAL
+#define RENDER_MIN_BYTES 28u
+#define RENDER_MAX_BYTES (4u << 20)
+#define RENDER_MAX_ROOT  4095u
+
+typedef BOOLEAN (NTAPI *RL_RESOLVE_GPU)(ULONG_PTR, PEPROCESS, ULONG, PULONG, PULONG, PULONG, PBOOLEAN);
+
+/* boot.c: pack and present a frame now, so the host learns a new binding. */
+extern BOOLEAN NTAPI RbtRefreshRootless(VOID);
+
+/* Synchronous. As with split.c's trap_exec, do not rely on the kernel to
+ * preserve floating-point state. */
+static LONG64 render_exec(ULONG64 ticket, ULONG64 surface, ULONG64 width, ULONG64 height,
+                          ULONG64 hwnd)
+{
+    register ULONG64 r8 __asm__("r8") = height;
+    register ULONG64 r9 __asm__("r9") = hwnd;
+    ULONG mxcsr;
+    LONG64 result;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    __asm__ volatile("syscall\n\tcld"
+                     : "=a"(result), "+D"(ticket), "+S"(surface), "+d"(width), "+r"(r8), "+r"(r9)
+                     : "0"(0x71ULL)
+                     : "rcx", "r10", "r11", "memory", "cc",
+                       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+                       "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
+    return result;
+}
+
+/* The current process is the only authority here. The host reads the command
+ * range from the stopped client's own saved syscall and the root from the packed
+ * frame, so neither is forwarded. The full HWND is forwarded only so the host
+ * can authenticate it against the stopped client's original R10. */
+NTSTATUS NTAPI RbtDesktopRender(ULONG_PTR hwnd, const VOID *cmd, ULONG bytes, ULONG64 ticket)
+{
+    PEPROCESS process = PsGetCurrentProcess();
+    ULONG_PTR root = process->Pcb.DirectoryTableBase[0];
+    ULONG surface, width, height;
+    BOOLEAN refresh;
+
+    if (!hwnd || !cmd || !ticket || (bytes & 3) ||
+        bytes < RENDER_MIN_BYTES || bytes > RENDER_MAX_BYTES) return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeIsAttachedProcess())
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!root || root > RENDER_MAX_ROOT) return STATUS_ACCESS_DENIED;
+    if (PspIsProcessExiting(process)) return STATUS_PROCESS_IS_TERMINATING;
+
+    RL_RESOLVE_GPU resolve = *(RL_RESOLVE_GPU const *)0x8000e00228ULL;
+    if (!resolve) return STATUS_DEVICE_NOT_READY;
+    if (!resolve(hwnd, process, (ULONG)root, &surface, &width, &height, &refresh))
+        return STATUS_ACCESS_DENIED;
+    if (refresh) {
+        ULONG bound = surface, boundWidth = width, boundHeight = height;
+        if (!RbtRefreshRootless()) return STATUS_UNSUCCESSFUL;
+        /* The refresh can yield, so the window or process may have changed. */
+        if (PspIsProcessExiting(process)) return STATUS_PROCESS_IS_TERMINATING;
+        if (!resolve(hwnd, process, (ULONG)root, &surface, &width, &height, &refresh))
+            return STATUS_ACCESS_DENIED;
+        if (refresh || surface != bound || width != boundWidth || height != boundHeight)
+            return STATUS_RETRY;
+    }
+    return render_exec(ticket, surface, width, height, hwnd) ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+}
+#endif
+
 BOOLEAN NTAPI RbtStartCapDevices(VOID)
 {
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Driver\\RbtCap");
-    NTSTATUS status = IoCreateDriver(&name, cap_driver_init);
+    NTSTATUS status;
+#if RBT_NT_EXTERNAL
+    /* Without exit notification a dead client could keep its renderer. */
+    status = RbtWatchRenderExit();
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("RBT CapSymbiosis: render exit watch failed: 0x%08lx\n", (ULONG)status);
+        return FALSE;
+    }
+#endif
+    status = IoCreateDriver(&name, cap_driver_init);
     if (!NT_SUCCESS(status))
         DbgPrint("RBT CapSymbiosis: driver init failed: 0x%08lx\n", (ULONG)status);
     return NT_SUCCESS(status);
@@ -691,6 +1237,63 @@ static NTSTATUS open_dev_path(PCWSTR path, ACCESS_MASK access, PHANDLE outHandle
     return ZwOpenFile(outHandle, access, &attrs, &iosb,
                       FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
 }
+
+#ifdef RBT_CAPDLLS
+static NTSTATUS pick(HANDLE picker, ULONG save, PCWSTR alias, ULONG length, PULONG id)
+{
+    RBTCAP_PICK request = {0};
+    IO_STATUS_BLOCK iosb;
+    request.Save = save;
+    if (alias) RtlCopyMemory(request.Alias, alias, (wcslen(alias) + 1) * sizeof(WCHAR));
+    else for (ULONG i = 0; i < RTL_NUMBER_OF(request.Alias); ++i) request.Alias[i] = L'a';
+    *id = 0;
+    return ZwDeviceIoControlFile(picker, NULL, NULL, NULL, &iosb, IOCTL_RBTCAP_PICK,
+                                 &request, length, id, sizeof(*id));
+}
+
+static BOOLEAN prove_picker(PEPROCESS self)
+{
+    ULONG picker = 0, grant = 0, id;
+    HANDLE dialog = NULL, file = NULL;
+    IO_STATUS_BLOCK iosb;
+    FILE_STANDARD_INFORMATION info;
+    LARGE_INTEGER end = {0};
+    const ULONG full = sizeof(RBTCAP_PICK);
+
+    BOOLEAN ok = cap_expect("grant Picker", RbtCapGrant(self, L"Picker", RBTCAP_BIT_PICK, &picker),
+                            STATUS_SUCCESS) &&
+        cap_expect("grant public.txt", RbtPowerboxGrant(self, L"public.txt", "read", 4, 4, FALSE, &grant),
+                   STATUS_SUCCESS) &&
+        cap_expect("open Picker", open_dev_path(L"\\Device\\RbtCap\\Picker", GENERIC_READ | SYNCHRONIZE,
+                                                &dialog), STATUS_SUCCESS) &&
+        cap_expect("pick granted", pick(dialog, 0, L"public.txt", full, &id), STATUS_SUCCESS) &&
+        id == grant &&
+        cap_expect("pick read-only for save", pick(dialog, 1, L"public.txt", full, &id), STATUS_ACCESS_DENIED) &&
+        cap_expect("pick ungranted", pick(dialog, 0, L"sibling.txt", full, &id), STATUS_ACCESS_DENIED) &&
+        cap_expect("pick path", pick(dialog, 0, L"P:\\public.txt", full, &id), STATUS_OBJECT_NAME_INVALID) &&
+        cap_expect("pick unterminated", pick(dialog, 0, NULL, full, &id), STATUS_OBJECT_NAME_INVALID) &&
+        cap_expect("pick bad mode", pick(dialog, 2, L"public.txt", full, &id), STATUS_INVALID_PARAMETER) &&
+        cap_expect("pick short", pick(dialog, 0, L"public.txt", full - 1, &id), STATUS_INVALID_PARAMETER) &&
+        cap_expect("open public.txt", open_dev_path(L"\\Device\\RbtPowerbox\\public.txt",
+                                                    GENERIC_READ | SYNCHRONIZE, &file), STATUS_SUCCESS) &&
+        cap_expect("query size", ZwQueryInformationFile(file, &iosb, &info, sizeof(info),
+                                                        FileStandardInformation), STATUS_SUCCESS) &&
+        info.EndOfFile.QuadPart == 4 &&
+        cap_expect("truncate read-only", ZwSetInformationFile(file, &iosb, &end, sizeof(end),
+                                                              FileEndOfFileInformation), STATUS_ACCESS_DENIED) &&
+        cap_expect("revoke public.txt", RbtPowerboxRevoke(grant), STATUS_SUCCESS) &&
+        cap_expect("query revoked", ZwQueryInformationFile(file, &iosb, &info, sizeof(info),
+                                                           FileStandardInformation), STATUS_ACCESS_DENIED) &&
+        cap_expect("pick revoked", pick(dialog, 0, L"public.txt", full, &id), STATUS_ACCESS_DENIED);
+
+    if (file) ZwClose(file);
+    if (dialog) ZwClose(dialog);
+    if (grant) RbtPowerboxRevoke(grant); /* Harmless when already revoked. */
+    if (picker) RbtCapRevoke(picker);
+    if (!ok) DbgPrint("RBT CapDlls: picker proof failed\n");
+    return ok;
+}
+#endif
 
 BOOLEAN NTAPI RbtProveCapSymbiosis(VOID)
 {
@@ -857,6 +1460,9 @@ BOOLEAN NTAPI RbtProveCapSymbiosis(VOID)
     ZwClose(dirB);
     ZwClose(dirA);
     if (!ok) return FALSE;
+#ifdef RBT_CAPDLLS
+    if (!prove_picker(self)) return FALSE;
+#endif
 
     DbgPrint("RBT CapSymbiosis: PASS (RbtCap + Powerbox + LiveRevoke + DomainNS)\n");
     return TRUE;

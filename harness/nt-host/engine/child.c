@@ -25,9 +25,49 @@ PMMPTE RbtLeaf(PMMVAD vad, ULONG_PTR va)
 }
 
 extern NTSTATUS NTAPI RbtResolvePrivate(PVOID, PMMPTE, BOOLEAN);
+extern BOOLEAN RbtExternalProcess(PEPROCESS process);
+
+/* The largest private VAD that a section can back. */
+#define PRIVATE_PAGES 4096
+
+/* A reservation this small may become a thread stack: BaseCreateStack asks for
+ * one exactly as VirtualAlloc does. It uses the image's default reserve, or
+ * rounds a larger commit up to a multiple of 1 MiB. */
+static SIZE_T stack_reserve(PEPROCESS process)
+{
+    SIZE_T reserve = 0;
+    PSECTION section = process->SectionObject;
+    if (section && section->u.Flags.Image)
+        reserve = ((PMM_IMAGE_SECTION_OBJECT)section->Segment)->ImageInformation.MaximumStackSize;
+    if (reserve < 1 << 20) reserve = 1 << 20;
+    if (reserve > PRIVATE_PAGES * PAGE_SIZE) reserve = PRIVATE_PAGES * PAGE_SIZE;
+    return ALIGN_UP_BY(reserve, MM_VIRTMEM_GRANULARITY);
+}
+
+/* The PEB and TEBs are NoChange VADs and always stay in the aperture. Likely
+ * stacks prefer it, because the executive itself writes to user stacks and
+ * only the aperture lets it grow one. Other external data prefers the sparse
+ * range, which consumes no section grant. */
+ULONG RbtPlacePrivate(PMMVAD vad, ULONG_PTR base, SIZE_T size, ULONG_PTR highest, ULONG_PTR alignment)
+{
+    if (!vad->u.VadFlags.PrivateMemory || vad->u.VadFlags.VadType != VadNone || vad->u.VadFlags.NoChange ||
+        !size || size > RBT_SPARSE_SIZE || !RbtSparseProtection(vad->u.VadFlags.Protection)) return 0;
+    PEPROCESS process = PsGetCurrentProcess();
+    if (base) {
+        base = ALIGN_DOWN_BY(base, alignment);
+        return RbtSparseAddress(base) && size <= RBT_SPARSE_END - base &&
+               RbtExternalProcess(process) ? RBT_PLACE_SPARSE : 0;
+    }
+    if (highest < RBT_SPARSE_BASE || size - 1 > highest - RBT_SPARSE_BASE ||
+        !RbtExternalProcess(process)) return 0;
+    if (vad->u.VadFlags.Protection != MM_READWRITE || size > PRIVATE_PAGES * PAGE_SIZE) return RBT_PLACE_SPARSE;
+    if (!vad->u.VadFlags.MemCommit && size <= stack_reserve(process)) return RBT_PLACE_FALLBACK;
+    return RBT_PLACE_SPARSE | RBT_PLACE_FALLBACK;
+}
 
 NTSTATUS NTAPI RbtFault(PVOID address, BOOLEAN write)
 {
+    if (RbtSparseAddress((ULONG_PTR)address)) return RbtSparseFault((ULONG_PTR)address, write);
     ULONG_PTR vpn = (ULONG_PTR)address >> PAGE_SHIFT;
     for (ULONG i = 0; i < RTL_NUMBER_OF(privateViews); i++) {
         PMMVAD vad = privateViews[i].vad;
@@ -49,7 +89,7 @@ NTSTATUS RbtPrivate(PMMVAD vad)
     for (i = 0; i < RTL_NUMBER_OF(privateViews); i++) if (!privateViews[i].vad) break;
     if (i == RTL_NUMBER_OF(privateViews)) return STATUS_NO_MEMORY;
     SIZE_T count = vad->EndingVpn - vad->StartingVpn + 1;
-    if (vad->u.VadFlags.Protection != MM_READWRITE || count > 4096)
+    if (vad->u.VadFlags.Protection != MM_READWRITE || count > PRIVATE_PAGES)
         return STATUS_INVALID_PAGE_PROTECTION;
     LARGE_INTEGER size;
     size.QuadPart = count * PAGE_SIZE;
@@ -75,6 +115,12 @@ static VOID drop_image(PMMVAD vad);
 
 VOID RbtDropPrivate(PMMVAD vad)
 {
+    if (RbtSparse(vad)) {
+        /* Process teardown. The VAD has left the tree, so a refusal means the
+         * host and executive disagree about who owns these pages. */
+        if (!NT_SUCCESS(RbtSparseRelease(vad))) __builtin_trap();
+        return;
+    }
     PEPROCESS process = PsGetCurrentProcess();
     for (ULONG i = 0; i < RTL_NUMBER_OF(privateViews); i++) {
         if (privateViews[i].vad != vad || privateViews[i].process != process) continue;
@@ -92,6 +138,12 @@ VOID RbtDropPrivate(PMMVAD vad)
 }
 
 #define RBT_CLIENT_BASE 0x8000000000ULL
+/* Image windows, matching volume.c. Nothing may be admitted between them. */
+#define RBT_IMAGE_END       0x4000000u
+#define RBT_EXTERNAL_START 0x10200000u
+#define RBT_EXTERNAL_END   0x3fc00000u
+/* The host takes an image's page count, less one, in 18 bits. */
+C_ASSERT(((RBT_EXTERNAL_END - RBT_EXTERNAL_START) >> PAGE_SHIFT) <= (1u << 18));
 
 /* Boot images already have fixed W^X views. File-backed images instead
  * activate their fixed views from referenced sections, not pathname input. */
@@ -147,6 +199,16 @@ static CLIENT_IMAGES *client_images(PEPROCESS process, BOOLEAN reserveView)
     }
     KeReleaseSpinLock(&clientsLock, irql);
     return images;
+}
+
+/* NT sets the kernel-only SectionBaseAddress once, after RbtMapImage succeeds,
+ * and unmapping never clears it. The answer therefore outlives every image
+ * view. Compare the address only: the image may already be gone. */
+BOOLEAN RbtExternalProcess(PEPROCESS process)
+{
+    ULONG_PTR base = (ULONG_PTR)process->SectionBaseAddress;
+    return base >= RBT_CLIENT_BASE + RBT_EXTERNAL_START &&
+           base < RBT_CLIENT_BASE + RBT_EXTERNAL_END;
 }
 
 static IMAGE_VIEW *mapped_image(CLIENT_IMAGES *images, PMMVAD vad)
@@ -223,12 +285,13 @@ NTSTATUS RbtProtectImage(PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG acces
                 (VOID)*(const volatile UCHAR *)at;
         ULONG firstPage = (start - RBT_CLIENT_BASE) >> PAGE_SHIFT;
         ULONG lastPage = (end - RBT_CLIENT_BASE) >> PAGE_SHIFT;
-        ULONG op = 0x3c000000u | (next ? 0x8000 : 0);
+        /* Bit 23: writable; bit 22: two pages; bits 0-17: first page. */
+        ULONG op = 0x3c000000u | (next ? 0x800000 : 0);
         for (ULONG page = firstPage; page <= lastPage; page += 2) {
-            if (RbtCall(op | page | (page < lastPage ? 0x4000 : 0))) {
+            if (RbtCall(op | page | (page < lastPage ? 0x400000 : 0))) {
                 while (page > firstPage) {
                     page -= 2;
-                    if (RbtCall((op ^ 0x8000) | page | 0x4000)) __builtin_trap();
+                    if (RbtCall((op ^ 0x800000) | page | 0x400000)) __builtin_trap();
                 }
                 return STATUS_ACCESS_DENIED;
             }
@@ -327,14 +390,18 @@ static NTSTATUS admit_file_image(PSECTION section, const RBT_FILE *file, BOOLEAN
     const SECTION_IMAGE_INFORMATION *info = &image->ImageInformation;
     ULONG rva = file->ImageRva;
     SIZE_T length = info->ImageFileSize;
-    if (length < sizeof(IMAGE_NT_HEADERS) || length > 0x4000u * PAGE_SIZE ||
-        (rva & (MM_VIRTMEM_GRANULARITY - 1)) || (rva >> 16) >= 0x400 ||
+    ULONG limit = rva >= RBT_EXTERNAL_START ? RBT_EXTERNAL_END : RBT_IMAGE_END;
+    /* The window bounds the length: the low one is itself 0x4000 pages. */
+    if (length < sizeof(IMAGE_NT_HEADERS) ||
+        (rva & (MM_VIRTMEM_GRANULARITY - 1)) || rva >= limit ||
+        PAGE_ROUND_UP(length) > limit - rva ||
         !!(info->ImageCharacteristics & IMAGE_FILE_DLL) != dllImage)
         return STATUS_INVALID_IMAGE_FORMAT;
     if (*size && *size != length) return STATUS_INVALID_VIEW_SIZE;
 
     ULONG pages = BYTES_TO_PAGES(length);
-    if (RbtCall(0x3e000000u | ((rva >> 16) << 14) | (pages - 1)))
+    /* Select the image, then admit its full extent. */
+    if (RbtCall(0x35000000u | (rva >> 16)) || RbtCall(0x36000000u | (pages - 1)))
         return STATUS_ACCESS_DENIED;
 
     PUCHAR base = (PUCHAR)(RBT_CLIENT_BASE + rva);
@@ -396,6 +463,8 @@ NTSTATUS NTAPI RbtMapImage(PEPROCESS process, PVOID section, PVOID *out,
     PMMVAD vad;
     KeStackAttachProcess(&process->Pcb, &apc);
     SIZE_T length = 0;
+    BOOLEAN external = file && file->ImageRva >= RBT_EXTERNAL_START;
+    BOOLEAN gpuDenied = FALSE;
     if (file) {
         status = admit_file_image(section, file, FALSE, &length);
     } else {
@@ -404,6 +473,14 @@ NTSTATUS NTAPI RbtMapImage(PEPROCESS process, PVOID section, PVOID *out,
         if (nt) length = nt->OptionalHeader.SizeOfImage;
     }
     if (NT_SUCCESS(status)) {
+        /* admit_file_image has already authorized the executable. This only
+         * asks the host to let the attached root use the GPU and the network.
+         * Ask once for each, independently; a denied root runs without that
+         * service. A later map failure discards the root. */
+        if (external) {
+            gpuDenied = RbtCall(0x34000000u) != 0;
+            (void)RbtCall(0x34000002u);
+        }
         status = map_image(process, image->base, length, &vad);
         if (!NT_SUCCESS(status) && file) release_file_image(section, file->ImageRva);
     }
@@ -419,6 +496,11 @@ NTSTATUS NTAPI RbtMapImage(PEPROCESS process, PVOID section, PVOID *out,
     }
     KeUnstackDetachProcess(&apc);
     if (!NT_SUCCESS(status)) goto fail;
+    if (external) {
+        ULONG root = (ULONG)process->Pcb.DirectoryTableBase[0];
+        DbgPrint("Desktop: admitted %S root %lu\n", file->Name, root);
+        if (gpuDenied) DbgPrint("Desktop: GPU unavailable for %S root %lu\n", file->Name, root);
+    }
 
     if (audit) *audit = name;
     if (path) *path = image->path;
@@ -707,6 +789,7 @@ BOOLEAN NTAPI RbtCreateChild(HANDLE executable, PHANDLE child, BOOLEAN csr)
              process->Peb && process->Peb->ImageBaseAddress == app.base &&
              process->Peb->ImageSubsystem == IMAGE_SUBSYSTEM_NATIVE &&
              process->Peb->SessionId == MmSessionSpace->SessionId &&
+             process->Peb->CriticalSectionTimeout.QuadPart < 0 &&
              RtlCompareMemory(process->Peb->AnsiCodePageData, (PVOID)0x8000e10000ULL, 66082) == 66082 &&
              strcmp((PCSTR)process->ImageFileName, RBT_SESSION_BOOT ? "smss.exe" : csr ? "csrss.exe" : "autochk.exe") == 0;
         KeUnstackDetachProcess(&apc);

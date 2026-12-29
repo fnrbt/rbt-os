@@ -1,0 +1,15 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateFileW
+    DeleteCriticalSection
+    DeviceIoControl
+    EnterCriticalSection
+    GetCurrentThreadId
+    GetProcessHeap
+    GetTickCount
+    HeapAlloc
+    HeapFree
+    InitializeCriticalSection
+    LeaveCriticalSection
+    SetEvent

@@ -1,0 +1,8 @@
+; By name, as most games import them. probe.c looks up the ordinals at run time.
+LIBRARY xinput1_3.dll
+EXPORTS
+    XInputEnable
+    XInputGetCapabilities
+    XInputGetKeystroke
+    XInputGetState
+    XInputSetState

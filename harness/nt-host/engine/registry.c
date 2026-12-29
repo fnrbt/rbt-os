@@ -1,6 +1,8 @@
 #include <ntoskrnl.h>
 #include "hive.h"
-#include "documents.h"
+#if RBT_NT_XAUDIO2_7
+#include "volume.h"
+#endif
 
 extern BOOLEAN NTAPI CmpLinkKeyToHive(PCWSTR, PCWSTR);
 
@@ -11,6 +13,9 @@ extern BOOLEAN NTAPI CmpLinkKeyToHive(PCWSTR, PCWSTR);
 #define NT_CURRENT_VERSION WINDOWS_NT_KEY L"\\CurrentVersion"
 #define CONTROL_SET SYSTEM_KEY L"\\ControlSet001"
 #define CURRENT_SET SYSTEM_KEY L"\\CurrentControlSet"
+#define PROFILES_KEY CONTROL_SET L"\\Hardware Profiles"
+#define PROFILE_KEY PROFILES_KEY L"\\0001"
+#define CLASSES_KEY SOFTWARE_KEY L"\\Classes"
 #define DEFAULT_USER L"\\Registry\\User\\.Default"
 #define SYSTEM_USER L"\\Registry\\User\\S-1-5-18"
 #define PROBE_SUBKEY L"\\Control\\Rbt"
@@ -168,6 +173,10 @@ static NTSTATUS update_probe(ULONG options)
     return close_key(key, status);
 }
 
+#if RBT_NT_TCP
+#include "catalog.h" /* Staged from user/win/winsock. Uses the helpers above. */
+#endif
+
 BOOLEAN NTAPI RbtInitRegistry(ULONG identity)
 {
     boot_identity = identity;
@@ -180,6 +189,18 @@ BOOLEAN NTAPI RbtInitRegistry(ULONG identity)
         for (ULONG i = 0; i < RTL_NUMBER_OF(keys); ++i)
             if (!registry_status(keys[i], make_key(keys[i], options))) return FALSE;
     }
+    /* Advapi opens these backing keys for HKCR and HKCC. Populate missing
+     * branches on older disks too, without replacing existing class data.
+     * Only the current-profile alias is volatile, like CurrentControlSet. */
+    static const PCWSTR branches[] = {
+        CLASSES_KEY, CLASSES_KEY L"\\CLSID",
+        PROFILES_KEY, PROFILE_KEY, PROFILE_KEY L"\\Software",
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(branches); ++i) {
+        NTSTATUS status = make_key(branches[i], options);
+        if (status != STATUS_OBJECT_NAME_COLLISION && !registry_status(branches[i], status)) return FALSE;
+    }
+    if (!CmpLinkKeyToHive(PROFILES_KEY L"\\Current", PROFILE_KEY)) return FALSE;
     if (!CmpLinkKeyToHive(CURRENT_SET, CONTROL_SET)) return FALSE;
     CmpNoVolatileCreates = FALSE;
     BOOLEAN linked = CmpLinkKeyToHive(SYSTEM_USER, DEFAULT_USER);
@@ -195,6 +216,9 @@ BOOLEAN NTAPI RbtInitRegistry(ULONG identity)
                      loaded_generation, identity, (ULONG)status);
         return FALSE;
     }
+#if RBT_NT_TCP
+    if (!publish_winsock_catalog()) return FALSE;
+#endif
 
     if (hive_granted) {
         if (!loaded_generation && !seed_fonts(options)) return FALSE;
@@ -248,8 +272,60 @@ static BOOLEAN seed_fonts(ULONG options)
                                                           RTL_NUMBER_OF(substitutes)));
 }
 
+#if RBT_NT_XAUDIO2_7
+#define XAUDIO2_7_CLASS_KEY CLASSES_KEY L"\\CLSID\\{5A508685-A254-4FBA-9B82-9A24B00306AF}"
+#define XAUDIO2_7_SERVER_KEY XAUDIO2_7_CLASS_KEY L"\\InprocServer32"
+
+/* RbtStartVolume has already validated every record: names are terminated and
+ * unique, and offsets, lengths and image RVAs lie in their windows. */
+static BOOLEAN xaudio2_7_staged(VOID)
+{
+    static const UNICODE_STRING expected = RTL_CONSTANT_STRING(L"xaudio2_7.dll");
+    const RBT_MEDIA *media = RBT_BOOT_MEDIA;
+    if (media->Count > RBT_FILE_MAX || media->Reserved) return FALSE;
+    for (ULONG i = 0; i < media->Count; ++i) {
+        const RBT_FILE *file = &media->Files[i];
+        ULONG length = 0;
+        while (length < RTL_NUMBER_OF(file->Name) && file->Name[length]) ++length;
+        if (length == RTL_NUMBER_OF(file->Name)) return FALSE;
+
+        UNICODE_STRING name = { length * sizeof(WCHAR), (length + 1) * sizeof(WCHAR), (PWSTR)file->Name };
+        /* A data file has no image RVA. */
+        if (RtlEqualUnicodeString(&name, &expected, TRUE))
+            return file->ImageRva && file->Length && !file->Reserved;
+    }
+    return FALSE;
+}
+
+/* Register the staged DLL for this boot only, without running its own
+ * registration code. The keys are volatile, so no checkpoint keeps a server
+ * that a later boot may not carry. A missing DLL or an existing class key
+ * returns FALSE, which ends boot.
+ *
+ * CmpNoVolatileCreates stays TRUE: like the Winsock catalog, these keys are in
+ * a mounted hive. Only the SYSTEM_USER link in the master hive needs it clear. */
+static BOOLEAN publish_xaudio2_7(VOID)
+{
+    static const RBT_FONT_VALUE server[] = {
+        { L"", L"C:\\ReactOS\\System32\\xaudio2_7.dll" }, /* The default value. */
+        { L"ThreadingModel", L"Both" },
+    };
+    if (!RBT_DESKTOP_BOOT) return TRUE;
+    if (!xaudio2_7_staged())
+        return registry_status(XAUDIO2_7_SERVER_KEY, STATUS_DLL_NOT_FOUND);
+    return registry_status(XAUDIO2_7_CLASS_KEY, make_key(XAUDIO2_7_CLASS_KEY, REG_OPTION_VOLATILE)) &&
+           registry_status(XAUDIO2_7_SERVER_KEY,
+                           set_font_values(XAUDIO2_7_SERVER_KEY, REG_OPTION_VOLATILE,
+                                           server, RTL_NUMBER_OF(server)));
+}
+#endif
+
+/* boot.c calls this only for a desktop boot, after RbtStartVolume. */
 BOOLEAN NTAPI RbtFontSettings(VOID)
 {
+#if RBT_NT_XAUDIO2_7
+    if (!publish_xaudio2_7()) return FALSE;
+#endif
     return hive_granted || seed_fonts(REG_OPTION_VOLATILE);
 }
 
@@ -271,10 +347,8 @@ BOOLEAN NTAPI RbtSaveHives(VOID)
 {
     if (!hive_granted) return TRUE;
     ULONG generation = loaded_generation + 1;
-    NTSTATUS status = RbtSaveDocuments();
-    if (NT_SUCCESS(status))
-        status = RbtCheckRegistry(boot_identity) ?
-            RbtWriteHiveSet(boot_identity, generation, persistent_hives) : STATUS_DATA_ERROR;
+    NTSTATUS status = RbtCheckRegistry(boot_identity) ?
+        RbtWriteHiveSet(boot_identity, generation, persistent_hives) : STATUS_DATA_ERROR;
     if (!NT_SUCCESS(status)) {
         DbgPrint("RBT hive save failed generation=%lu identity=%lu: 0x%08lx\n",
                  generation, boot_identity, (ULONG)status);

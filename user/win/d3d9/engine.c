@@ -1,0 +1,232 @@
+// Storage, layouts and ABI thunks for Engine.fs, which implements everything.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "engine.h"
+#include "programs.h"
+#include "textures.h"
+
+enum { ShaderSlots = 64, PipelineSlots = 64, FrameCapacity = 131072 };
+
+static _Alignas(16) BYTE frame[FrameCapacity];
+static struct Shader { int64_t handle, bytes, hashA, hashB; } shaders[ShaderSlots];
+static struct EnginePipeline { int64_t handle, layout, vertex, pixel, state, inputs; } pipelines[PipelineSlots];
+
+// Everything Engine.fs keeps between calls. Its field literals are these offsets.
+static struct Engine {
+    BYTE *frame;
+    struct Shader *shaders;
+    struct EnginePipeline *pipelines;
+    int64_t used, commands, first, failed, status;
+    int64_t width, height, color, colorView, depth, depthView;
+    int64_t fixedVertex, fixedPixel, nullTexture, nullView, nullSampler;
+    int64_t nextShader, nextPipeline;
+    int64_t targetColor, targetDepth, targetWidth, targetHeight, depthMismatch;
+    uint32_t extent[2];
+    int64_t pipeline, layout;
+    uint32_t view[6];
+    uint64_t views[16], samplers[16];
+    struct ProgramPacket packet;
+    uint32_t quad[6][8];
+    uint32_t stages[8][33]; // By D3DTEXTURESTAGESTATETYPE
+    int64_t combine;
+    uint32_t locations[4];
+    uint32_t vertexCode[29], pixelCode[23];
+    uint32_t depthFormat;
+    int32_t scissor[4]; // RECT
+    uint32_t clip[4];
+    uint32_t plainCode[8];
+    uint32_t transformCode[34], plainTransformCode[25];
+    uint32_t colorFormat;
+} engine = {
+    .frame = frame, .shaders = shaders, .pipelines = pipelines,
+    // Shader model 3 for textured fixed-function draws. Opcodes carry their operand
+    // count in bits 24-27.
+    .locations = {0, 1, 2},
+    .vertexCode = {
+        0xfffe0300,                         // vs_3_0
+        0x0200001f, 0x80000000, 0x900f0000, // dcl_position v0
+        0x0200001f, 0x8000000a, 0x900f0001, // dcl_color v1
+        0x0200001f, 0x80000005, 0x900f0002, // dcl_texcoord v2
+        0x0200001f, 0x80000000, 0xe00f0000, // dcl_position o0
+        0x0200001f, 0x8000000a, 0xe00f0001, // dcl_color o1
+        0x0200001f, 0x80000005, 0xe00f0002, // dcl_texcoord o2
+        0x02000001, 0xe00f0000, 0x90e40000, // mov o0, v0
+        0x02000001, 0xe00f0001, 0x90e40001, // mov o1, v1
+        0x02000001, 0xe00f0002, 0x90e40002, // mov o2, v2
+        0x0000ffff
+    },
+    // Engine.fs appends the instructions that combine r0 and v0 into oC0.
+    .pixelCode = {
+        0xffff0300,                                    // ps_3_0
+        0x0200001f, 0x8000000a, 0x900f0000,            // dcl_color v0
+        0x0200001f, 0x80000005, 0x900f0001,            // dcl_texcoord v1
+        0x0200001f, 0x90000000, 0xa00f0800,            // dcl_2d s0
+        0x03000042, 0x800f0000, 0x90e40001, 0xa0e40800 // texld r0, v1, s0
+    },
+    // For untextured draws that the GPU transforms or that have an alpha test. The worker links
+    // stages by location, and the passthrough vertex shader has its color at 0. That is
+    // TEXCOORD0; COLOR0 would be 8.
+    .plainCode = {
+        0xffff0300,                         // ps_3_0
+        0x0200001f, 0x80000005, 0x900f0000, // dcl_texcoord v0
+        0x02000001, 0x800f0800, 0x90e40000, // mov oC0, v0
+        0x0000ffff
+    },
+    // Untransformed vertices. c0-c3 are the columns of world * view, and c4-c7 those of the
+    // projection with the half-pixel offset.
+    .transformCode = {
+        0xfffe0300,                                     // vs_3_0
+        0x0200001f, 0x80000000, 0x900f0000,             // dcl_position v0
+        0x0200001f, 0x8000000a, 0x900f0001,             // dcl_color v1
+        0x0200001f, 0x80000005, 0x900f0002,             // dcl_texcoord v2
+        0x0200001f, 0x80000000, 0xe00f0000,             // dcl_position o0
+        0x0200001f, 0x8000000a, 0xe00f0001,             // dcl_color o1
+        0x0200001f, 0x80000005, 0xe00f0002,             // dcl_texcoord o2
+        0x03000014, 0x800f0000, 0x90e40000, 0xa0e40000, // m4x4 r0, v0, c0
+        0x03000014, 0xe00f0000, 0x80e40000, 0xa0e40004, // m4x4 o0, r0, c4
+        0x02000001, 0xe00f0001, 0x90e40001,             // mov o1, v1
+        0x02000001, 0xe00f0002, 0x90e40002,             // mov o2, v2
+        0x0000ffff
+    },
+    // The same for plainCode, which takes the color as TEXCOORD0.
+    .plainTransformCode = {
+        0xfffe0300,                                     // vs_3_0
+        0x0200001f, 0x80000000, 0x900f0000,             // dcl_position v0
+        0x0200001f, 0x8000000a, 0x900f0001,             // dcl_color v1
+        0x0200001f, 0x80000000, 0xe00f0000,             // dcl_position o0
+        0x0200001f, 0x80000005, 0xe00f0001,             // dcl_texcoord o1
+        0x03000014, 0x800f0000, 0x90e40000, 0xa0e40000, // m4x4 r0, v0, c0
+        0x03000014, 0xe00f0000, 0x80e40000, 0xa0e40004, // m4x4 o0, r0, c4
+        0x02000001, 0xe00f0001, 0x90e40001,             // mov o1, v1
+        0x0000ffff
+    }
+};
+
+#define AT(type, field, at) _Static_assert(offsetof(type, field) == (at), #type "." #field)
+_Static_assert(sizeof(struct Shader) == 32 && sizeof(struct EnginePipeline) == 48, "tables");
+AT(struct Engine, used, 24);
+AT(struct Engine, status, 56);
+AT(struct Engine, colorView, 88);
+AT(struct Engine, depthView, 104);
+AT(struct Engine, fixedPixel, 120);
+AT(struct Engine, nullSampler, 144);
+AT(struct Engine, nextPipeline, 160);
+AT(struct Engine, targetColor, 168);
+AT(struct Engine, depthMismatch, 200);
+AT(struct Engine, extent, 208);
+AT(struct Engine, pipeline, 216);
+AT(struct Engine, layout, 224);
+AT(struct Engine, view, 232);
+AT(struct Engine, views, 256);
+AT(struct Engine, samplers, 384);
+AT(struct Engine, packet, 512);
+AT(struct Engine, quad, 624);
+AT(struct Engine, stages, 816);
+AT(struct Engine, combine, 1872);
+AT(struct Engine, locations, 1880);
+AT(struct Engine, vertexCode, 1896);
+AT(struct Engine, pixelCode, 2012);
+AT(struct Engine, depthFormat, 2104);
+AT(struct Engine, scissor, 2108);
+AT(struct Engine, clip, 2124);
+AT(struct Engine, plainCode, 2140);
+AT(struct Engine, transformCode, 2172);
+AT(struct Engine, plainTransformCode, 2308);
+AT(struct Engine, colorFormat, 2408);
+_Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_D24S8 == 75 &&
+               D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");
+_Static_assert(sizeof(RECT) == sizeof engine.scissor && offsetof(RECT, top) == 4 && offsetof(RECT, right) == 8 &&
+               offsetof(RECT, bottom) == 12, "RECT");
+_Static_assert(D3DCLEAR_TARGET == 1 && D3DCLEAR_ZBUFFER == 2 && D3DCLEAR_STENCIL == 4, "clear flags");
+_Static_assert(sizeof engine.vertexCode == 116 && sizeof engine.pixelCode == 92 && sizeof engine.plainCode == 32 &&
+               sizeof engine.transformCode == 136 && sizeof engine.plainTransformCode == 100,
+               "fixed-function shaders");
+_Static_assert(D3DRS_ALPHAREF == 24 && D3DRS_ALPHAFUNC == 25 && D3DCMP_NEVER == 1 && D3DCMP_ALWAYS == 8, "alpha test");
+_Static_assert(D3DTSS_CONSTANT == 32 && D3DTSS_TEXCOORDINDEX == 11 && D3DTSS_TEXTURETRANSFORMFLAGS == 24 &&
+               D3DTSS_RESULTARG == 28, "texture stage states");
+AT(struct ProgramPacket, vs, 0);
+AT(struct ProgramPacket, vsBytes, 8);
+AT(struct ProgramPacket, ps, 16);
+AT(struct ProgramPacket, psBytes, 24);
+AT(struct ProgramPacket, vsConstants, 32);
+AT(struct ProgramPacket, psConstants, 40);
+AT(struct ProgramPacket, vertices, 48);
+AT(struct ProgramPacket, vertexBytes, 56);
+AT(struct ProgramPacket, vertexCount, 64);
+AT(struct ProgramPacket, inputCount, 72);
+AT(struct ProgramPacket, inputLocations, 80);
+AT(struct ProgramPacket, samplerMask, 88);
+AT(struct ProgramPacket, vsConstantUsed, 96);
+AT(struct ProgramPacket, psConstantUsed, 104);
+_Static_assert(sizeof(struct ProgramPacket) == 112, "struct ProgramPacket");
+
+#define E ((int64_t)(uintptr_t)&engine)
+
+// Engine.fs exports.
+int32_t EngineCoreReset(int64_t, int64_t, int64_t, int64_t);
+int32_t EngineCoreShutdown(int64_t);
+int32_t EngineCoreClear(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t EngineCoreDraw(int64_t, int64_t, int64_t);
+int32_t EngineCorePresent(int64_t);
+int32_t EngineCoreSetStage(int64_t, int64_t, int64_t, int64_t);
+int32_t EngineCoreGetStage(int64_t, int64_t, int64_t, int64_t);
+int32_t EngineCorePrepareFixed(int64_t, int64_t, int64_t);
+int32_t EngineCoreDrawFixed(int64_t, int64_t, int64_t);
+
+// Imported by Engine.fs as win64:NAME. HRESULTs are sign-extended.
+int64_t EngineSend(int64_t data, int64_t bytes)
+{
+    return D3d9Send((const UINT *)(uintptr_t)data, (UINT)bytes);
+}
+
+int64_t EngineNextHandle(int64_t unused)
+{
+    (void)unused;
+    return (int64_t)D3d9NextHandle();
+}
+
+int64_t EngineTargets(int64_t color, int64_t depth, int64_t width, int64_t height)
+{
+    return TexTargets((UINT64 *)(uintptr_t)color, (UINT64 *)(uintptr_t)depth,
+                      (UINT *)(uintptr_t)width, (UINT *)(uintptr_t)height);
+}
+
+int64_t EnginePrepare(int64_t stage, int64_t view, int64_t sampler)
+{
+    return TexPrepare((UINT)stage, (UINT64 *)(uintptr_t)view, (UINT64 *)(uintptr_t)sampler);
+}
+
+int64_t EngineDepthFormat(int64_t format) { return TexDepthFormat((D3DFORMAT *)(uintptr_t)format); }
+int64_t EngineColorFormat(int64_t format) { return TexColorFormat((D3DFORMAT *)(uintptr_t)format); }
+int64_t EngineScissor(int64_t rect) { return D3d9Scissor((RECT *)(uintptr_t)rect) != FALSE; }
+
+HRESULT EngineReset(UINT width, UINT height, D3DFORMAT depthFormat)
+{
+    return EngineCoreReset(E, width, height, (uint32_t)depthFormat);
+}
+void EngineShutdown(void) { EngineCoreShutdown(E); }
+HRESULT EnginePresent(void) { return EngineCorePresent(E); }
+
+HRESULT EngineClear(DWORD flags, D3DCOLOR fill, float z, DWORD stencil)
+{
+    const union { float f; uint32_t u; } depth = {.f = z};
+    return EngineCoreClear(E, D3d9State(), flags, fill, depth.u, stencil);
+}
+
+HRESULT EngineDraw(const struct ProgramPacket *packet)
+{
+    return EngineCoreDraw(E, D3d9State(), (int64_t)(uintptr_t)packet);
+}
+
+HRESULT EngineSetStage(DWORD stage, DWORD type, DWORD value) { return EngineCoreSetStage(E, stage, type, value); }
+
+HRESULT EngineGetStage(DWORD stage, DWORD type, DWORD *out)
+{
+    return EngineCoreGetStage(E, stage, type, (int64_t)(uintptr_t)out);
+}
+
+HRESULT EnginePrepareFixed(BOOL bound) { return EngineCorePrepareFixed(E, D3d9State(), bound != 0); }
+HRESULT EngineDrawFixed(BOOL clearing) { return EngineCoreDrawFixed(E, D3d9State(), clearing != 0); }

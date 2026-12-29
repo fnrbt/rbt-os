@@ -7,6 +7,17 @@
 #define RBT_DISK_SECTOR_SIZE 512u
 #define RBT_DISK_GRANT ((PUCHAR)(ULONG_PTR)0x8000035000ULL)
 
+/* Private game media, which is only ever read. The profile is where P: used to
+ * be, and is now just the source of game_volume.h's import. Every LBA or count is
+ * validated before it is ORed in. */
+#define RBT_INSTALL_READ 0x3d500000u /* | (count - 1), LBA in the grant */
+#define RBT_PROFILE_READ 0x3d600000u
+#define RBT_INSTALL_CAPACITY 0x3d900000u
+#define RBT_PROFILE_CAPACITY 0x3d900001u
+#define RBT_INSTALL_MAX_SECTORS 0x7fffffffu
+#define RBT_PROFILE_MAX_SECTORS 262144u
+#define RBT_INSTALL_BATCH 8u /* One grant page. */
+
 extern LONG64 RbtCall(ULONG);
 
 typedef struct {
@@ -14,7 +25,11 @@ typedef struct {
     KMUTEX ProofLock;
     ULONG Sectors; /* Visible sectors; the next LBA is reserved. */
     ULONG Read, Write, Flush;
+    ULONG InstallSectors, ProfileSectors; /* Zero if absent. */
 } RBT_DISK;
+
+/* Set once at driver init. Game media shares this disk's grant and IoLock. */
+static RBT_DISK *game_disk;
 
 static LONGLONG disk_length(const RBT_DISK *disk)
 {
@@ -73,6 +88,63 @@ static NTSTATUS disk_flush(RBT_DISK *disk)
     LONG64 result = RbtCall(disk->Flush);
     KeReleaseGuardedMutex(&disk->IoLock);
     return result ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+}
+
+/* Zero means absent. An error or an impossible size does not. */
+static BOOLEAN media_capacity(ULONG query, ULONG limit, PULONG capacity)
+{
+    LONG64 sectors = RbtCall(query);
+    if (sectors < 0 || sectors > limit) {
+        DbgPrint("RBT disk: invalid game media capacity\n");
+        return FALSE;
+    }
+    *capacity = (ULONG)sectors;
+    return TRUE;
+}
+
+/* Capacity in 512-byte sectors, or zero if absent. FALSE is installation. */
+ULONG RbtGameCapacity(BOOLEAN profile)
+{
+    if (!game_disk) return 0;
+    return profile ? game_disk->ProfileSectors : game_disk->InstallSectors;
+}
+
+/* Any write is refused. bytes must be resident kernel memory: it is copied under
+ * IoLock, where a page fault serviced by RbtDisk would deadlock. Call at
+ * IRQL <= APC_LEVEL. */
+NTSTATUS RbtGameTransfer(BOOLEAN profile, BOOLEAN write, ULONG lba, ULONG count, PVOID bytes)
+{
+    ULONG capacity = RbtGameCapacity(profile);
+    if (!capacity) return STATUS_NO_MEDIA_IN_DEVICE;
+    if (write) return STATUS_MEDIA_WRITE_PROTECTED;
+    if (lba > capacity || count > capacity - lba) return STATUS_INVALID_PARAMETER;
+    if (!count) return STATUS_SUCCESS;
+    if (!bytes) return STATUS_INVALID_PARAMETER;
+
+    PUCHAR buffer = bytes;
+    NTSTATUS status = STATUS_SUCCESS;
+    KeAcquireGuardedMutex(&game_disk->IoLock);
+    while (count) {
+        ULONG batch = profile ? 1 : min(count, RBT_INSTALL_BATCH);
+        ULONG length = batch * RBT_DISK_SECTOR_SIZE;
+        ULONG command;
+        if (profile) {
+            command = RBT_PROFILE_READ | lba;
+        } else {
+            command = RBT_INSTALL_READ | (batch - 1);
+            *(volatile ULONG *)RBT_DISK_GRANT = lba;
+        }
+        if (RbtCall(command)) {
+            status = STATUS_IO_DEVICE_ERROR;
+            break;
+        }
+        RtlCopyMemory(buffer, RBT_DISK_GRANT, length);
+        buffer += length;
+        lba += batch;
+        count -= batch;
+    }
+    KeReleaseGuardedMutex(&game_disk->IoLock);
+    return status;
 }
 
 static NTSTATUS disk_control(const RBT_DISK *disk, PIRP irp, PIO_STACK_LOCATION stack,
@@ -200,6 +272,9 @@ static NTSTATUS NTAPI disk_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING re
     LONG64 sectors = RbtCall(selector[0]);
     if (sectors != RbtCall(RBT_DISK_DESCRIBE | 2)) return STATUS_INVALID_PARAMETER;
     if (sectors < 2 || sectors > RBT_DISK_MAX_SECTORS) return STATUS_INVALID_PARAMETER;
+    ULONG install, profile;
+    if (!media_capacity(RBT_INSTALL_CAPACITY, RBT_INSTALL_MAX_SECTORS, &install) ||
+        !media_capacity(RBT_PROFILE_CAPACITY, RBT_PROFILE_MAX_SECTORS, &profile)) return STATUS_INVALID_PARAMETER;
 
     driver->Flags |= DRVO_LEGACY_DRIVER;
     driver->MajorFunction[IRP_MJ_CREATE] = disk_dispatch;
@@ -222,6 +297,9 @@ static NTSTATUS NTAPI disk_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING re
     disk->Read = selector[1];
     disk->Write = selector[2];
     disk->Flush = selector[3];
+    disk->InstallSectors = install;
+    disk->ProfileSectors = profile;
+    game_disk = disk;
     device->SectorSize = RBT_DISK_SECTOR_SIZE;
     device->Flags |= DO_BUFFERED_IO;
     IopReadyDeviceObjects(driver);

@@ -6,7 +6,6 @@ EXPORTS
     DispatchMessageW
     DefWindowProcW
     BeginPaint=NtUserBeginPaint
-    FillRect
     EndPaint=NtUserEndPaint
     InvalidateRect=NtUserInvalidateRect
     DestroyWindow=NtUserDestroyWindow

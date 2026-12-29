@@ -11,7 +11,7 @@ import pefile
 PAGE = 0x1000
 IMAGE_ALIGNMENT = 0x10000
 _EXPORT, _IMPORT, _RELOC, _TLS, _DELAY = 0, 1, 5, 9, 13
-_MODULE = re.compile(r'[a-z0-9_][a-z0-9_.-]*', re.ASCII)
+_MODULE = re.compile(r'[a-z0-9_][a-z0-9_.+-]*', re.ASCII)
 
 KERNEL32_ARTIFACTS = (
     'dll/win32/kernel32/kernel32.dll',
@@ -44,7 +44,12 @@ def _import_tables(record, bind_delay):
 
 
 def _imports(pe, directory, attr, *, delay=False):
+    """Return the import records and the RVAs of their IAT terminator slots."""
     result = []
+    terminators = set()
+    # Eager slots are bound before any code runs, so a DWORD boundary is enough.
+    # Delay slots are replaced atomically at run time and need natural alignment.
+    iat_alignment = 8 if delay else 4
     entries = getattr(pe, attr, ())
     rva = directory.VirtualAddress
     desc_size = 32 if delay else 20
@@ -64,9 +69,9 @@ def _imports(pe, directory, attr, *, delay=False):
         provider = _module(entry.dll.decode('ascii'))
         size = pe.OPTIONAL_HEADER.SizeOfImage
         count = len(entry.imports)
-        # GNU import archives can put the read-only lookup records on a
-        # DWORD boundary even when the PE32+ destination slots are aligned.
-        if not (count and iat and iat % 8 == 0 and iat + 8 * (count + 1) <= size
+        # GNU import archives can put both the lookup records and the eager
+        # PE32+ destination slots on a DWORD boundary, e.g. when linked by LLD.
+        if not (count and iat and iat % iat_alignment == 0 and iat + 8 * (count + 1) <= size
                 and lookup and lookup % 4 == 0 and lookup + 8 * (count + 1) <= size):
             raise ValueError('invalid import thunk range')
         for i, symbol in enumerate(entry.imports):
@@ -78,14 +83,16 @@ def _imports(pe, directory, attr, *, delay=False):
             result.append({'provider': provider, 'symbol': key, 'iat_rva': iat_rva})
         if pe.get_data(lookup + count * 8, 8) != bytes(8):
             raise ValueError('missing import thunk terminator')
+        terminators.add(iat + count * 8)
     # GNU PE delay descriptors report their size without the terminating record.
     end = directory.VirtualAddress + directory.Size
     if rva and ((rva if delay else rva + desc_size) > end
                 or pe.get_data(rva, desc_size) != bytes(desc_size)):
         raise ValueError('missing import descriptor terminator')
-    if len({entry['iat_rva'] for entry in result}) != len(result):
+    slots = {entry['iat_rva'] for entry in result}
+    if len(slots) != len(result) or (not delay and slots & terminators):
         raise ValueError('overlapping import thunks')
-    return result
+    return result, terminators
 
 
 @dataclass
@@ -112,12 +119,18 @@ def _read_image(path, relative):
             if (bool(rva) != bool(size) or (rva and rva + size > opt.SizeOfImage)):
                 raise ValueError(f'invalid PE data directory {index}')
         pe.parse_data_directories(directories=[_EXPORT, _IMPORT, _RELOC, _DELAY])
-        imports = _imports(pe, directories[_IMPORT], 'DIRECTORY_ENTRY_IMPORT')
-        delay_imports = _imports(pe, directories[_DELAY], 'DIRECTORY_ENTRY_DELAY_IMPORT',
-                                 delay=True)
-        if delay_imports and ({patch['iat_rva'] for patch in imports}
-                              & {patch['iat_rva'] for patch in delay_imports}):
+        imports, eager_ends = _imports(pe, directories[_IMPORT], 'DIRECTORY_ENTRY_IMPORT')
+        delay_imports, delay_ends = _imports(pe, directories[_DELAY],
+                                             'DIRECTORY_ENTRY_DELAY_IMPORT', delay=True)
+        eager_slots = {patch['iat_rva'] for patch in imports}
+        delay_slots = {patch['iat_rva'] for patch in delay_imports}
+        if eager_slots & delay_slots or eager_ends & delay_slots:
             raise ValueError('overlapping eager and delay IATs')
+        # Slots can start on any DWORD, so distinct RVAs may still share bytes.
+        # Once sorted, only neighbors need checking, terminators included.
+        starts = sorted(eager_slots | eager_ends | delay_slots | delay_ends)
+        if any(after - before < 8 for before, after in zip(starts, starts[1:])):
+            raise ValueError('partially overlapping import thunks')
 
         exports = {}
         forwarders = []

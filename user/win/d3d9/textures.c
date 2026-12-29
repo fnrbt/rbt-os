@@ -1,0 +1,1186 @@
+// Direct3D 9 textures and surfaces: COM objects, lifetime, locks and bindings.
+//
+// F# computes every layout, region and copy; texture-upload.inc talks to the
+// renderer. Each subresource (one level of one face) is a D2 texture of its own.
+#define CONST_VTABLE
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "textures.h"
+#include "texture-upload.h"
+
+// F# exports.
+int64_t TexUnit(int64_t format);
+int64_t TexLayout(int64_t format, int64_t width, int64_t height, int64_t desc);
+int64_t TexRegion(int64_t format, int64_t width, int64_t height, int64_t pitch, int64_t rect);
+void TexCopyRows(int64_t dst, int64_t dstPitch, int64_t src, int64_t srcPitch, int64_t rowBytes, int64_t rows);
+
+#define TEX_PTR(pointer) ((int64_t)(uintptr_t)(pointer))
+
+enum {
+    TexMaxSide = 4096,
+    TexMaxBytes = 16 << 20, // CPU storage of one subresource
+    TexMaxHdrBytes = 64 << 20, // one HDR target: the transport cap of VirGL's GPU/1
+    TexHdrUnit = 8,         // bytes per HDR pixel
+    TexStages = 16,
+    TexSamplerStates = D3DSAMP_DMAPOFFSET + 1,
+    TexSamplers = 3 * 3 * 3 * 2 * 2, // address u, v, w; magnification, minification
+    TexMaxRetained = 1024
+};
+#define TEX_TARGET (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)
+
+struct TexResource;
+
+struct TexSurface {
+    IDirect3DSurface9 com; // first: this is the COM object
+    struct TexResource *parent;
+    BYTE *data;            // allocated by the first lock or update
+    int64_t pitch, bytes;
+    UINT64 texture, view;  // renderer handles, or 0
+    UINT64 srgbView;       // of the same texture, created when first sampled as sRGB
+    UINT64 frame;          // the last frame that used these handles
+    RECT dirty;            // for UpdateTexture; right is 0 if clean
+    UINT width, height;
+    DWORD lockFlags;
+    BOOL locked;
+    BOOL stale;            // data is newer than texture
+};
+
+// A texture, cube texture or standalone surface. Standalone surfaces only expose
+// surfaces[0]; all surfaces share their parent's reference count.
+struct TexResource {
+    union {
+        IDirect3DBaseTexture9 base;
+        IDirect3DTexture9 texture;
+        IDirect3DCubeTexture9 cube;
+    } com; // first: this is the COM object
+    struct TexResource *next, *previous;
+    ULONG refs;  // external references, which together hold one device reference
+    ULONG bound; // references by the device, which hold none
+    D3DRESOURCETYPE type;
+    D3DFORMAT format;
+    DWORD usage;
+    D3DPOOL pool;
+    UINT levels, faces;
+    int64_t unit; // bytes per pixel or block; 0 for targets, which have no CPU data
+    BOOL implicit;
+    DWORD lod, priority;
+    struct TexSurface surfaces[];
+};
+
+_Static_assert(offsetof(struct TexSurface, com) == 0 && offsetof(struct TexResource, com) == 0,
+               "COM objects come first");
+
+static const IDirect3DTexture9Vtbl texTextureMethods;
+static const IDirect3DCubeTexture9Vtbl texCubeMethods;
+static const IDirect3DSurface9Vtbl texSurfaceMethods;
+
+static struct {
+    IDirect3DDevice9 *device;
+    struct TexResource *all;
+    struct TexResource *implicitColor, *implicitDepth;
+    struct TexSurface *color, *depth;
+    struct TexResource *textures[TexStages];
+    DWORD states[TexStages][TexSamplerStates];
+    UINT64 samplers[TexSamplers];
+    // Replaced or released handles that the queued frame still uses.
+    struct { UINT64 texture, view, srgbView; } deferred[TexMaxRetained];
+    UINT deferredCount;
+    // Handles the queued frame uses, deferred ones included. Reserving the room when
+    // a handle is first used means that deferring it later cannot fail.
+    UINT retained;
+} tex;
+static UINT64 texFrame = 1;
+
+_Static_assert(sizeof tex < 64 * 1024, "zero-filled storage stays small");
+
+// --- formats --------------------------------------------------------------------
+
+static BOOL texIsBlock(D3DFORMAT format)
+{
+    return format == D3DFMT_DXT1 || format == D3DFMT_DXT3 || format == D3DFMT_DXT5;
+}
+
+static BOOL texIsBackBuffer(D3DFORMAT format)
+{
+    return format == D3DFMT_X8R8G8B8 || format == D3DFMT_A8R8G8B8;
+}
+
+// RGBA16Float in the renderer. It is only a render target: TexUnit is 0, so it has no CPU
+// storage, and there is no sRGB view of it.
+static BOOL texIsHdr(D3DFORMAT format)
+{
+    return format == D3DFMT_A16B16G16R16F;
+}
+
+static BOOL texIsColorTarget(D3DFORMAT format)
+{
+    return texIsBackBuffer(format) || texIsHdr(format);
+}
+
+// D32F_LOCKABLE names the renderer's real depth format, but cannot be locked here.
+// It can be created, and TexFormat does not advertise it.
+//
+// D24S8 is backed by Depth24PlusStencil8. Its stencil can be cleared; the device must
+// reject stencil testing.
+static BOOL texIsDepthTarget(D3DFORMAT format)
+{
+    return format == D3DFMT_D16 || format == D3DFMT_D24X8 || format == D3DFMT_D24S8 ||
+           format == D3DFMT_D32F_LOCKABLE;
+}
+
+// Formats with CPU storage. TexUnit is 0 for all others, depth formats included.
+static BOOL texIsPlain(D3DFORMAT format)
+{
+    return TexUnit((int64_t)(DWORD)format) > 0;
+}
+
+// Signed normals can be stored and locked, but the renderer cannot sample them.
+static BOOL texIsSampled(D3DFORMAT format)
+{
+    return format != D3DFMT_V8U8 && format != D3DFMT_V16U16 && format != D3DFMT_Q8W8V8U8 && texIsPlain(format);
+}
+
+BOOL TexFormat(D3DRESOURCETYPE type, D3DFORMAT format, DWORD usage)
+{
+    if (type == D3DRTYPE_SURFACE) {
+        if (usage == D3DUSAGE_RENDERTARGET) return texIsColorTarget(format);
+        if (usage == D3DUSAGE_DEPTHSTENCIL)
+            return format == D3DFMT_D16 || format == D3DFMT_D24X8 || format == D3DFMT_D24S8;
+        return usage == 0 && texIsPlain(format);
+    }
+    // Cube textures can be created, but not sampled by a cube lookup.
+    if (type != D3DRTYPE_TEXTURE) return FALSE;
+    const DWORD known = D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC | D3DUSAGE_QUERY_FILTER |
+                        D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING | D3DUSAGE_QUERY_SRGBREAD;
+    if (usage & ~known) return FALSE;
+    if ((usage & D3DUSAGE_RENDERTARGET) && (usage & D3DUSAGE_DYNAMIC)) return FALSE;
+    // Filtering and blending can be queried alone: they describe the format, of which only
+    // targets can be created. Without either, only a target is supported.
+    if (texIsHdr(format))
+        return !(usage & (D3DUSAGE_DYNAMIC | D3DUSAGE_QUERY_SRGBREAD)) &&
+               (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING));
+    if ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING)) && !texIsColorTarget(format))
+        return FALSE;
+    return texIsSampled(format);
+}
+
+// --- renderer handles -------------------------------------------------------------
+
+static void texRetire(struct TexSurface *s)
+{
+    if (!s->texture && !s->view && !s->srgbView) return;
+    if (s->frame == texFrame) {
+        tex.deferred[tex.deferredCount].texture = s->texture;
+        tex.deferred[tex.deferredCount].view = s->view;
+        tex.deferred[tex.deferredCount].srgbView = s->srgbView;
+        ++tex.deferredCount;
+    } else {
+        TxDestroy(s->texture, s->view, s->srgbView, 0);
+    }
+    s->texture = s->view = s->srgbView = s->frame = 0;
+}
+
+// Make the renderer's copy current. Changed data goes to a new texture, so that
+// draws already queued keep what they were issued with.
+static HRESULT texRefresh(struct TexSurface *s)
+{
+    const struct TexResource *r = s->parent;
+    if (s->view && (!s->stale || (r->usage & TEX_TARGET))) return S_OK;
+    UINT64 texture = 0, view = 0;
+    const HRESULT hr = TxUpload(&texture, &view, s->width, s->height, r->format, s->data, (UINT)s->pitch, r->usage);
+    if (FAILED(hr)) return hr;
+    texRetire(s);
+    s->texture = texture;
+    s->view = view;
+    s->stale = FALSE;
+    return S_OK;
+}
+
+// Keep the current handles until TexFrameDone.
+static HRESULT texUse(struct TexSurface *s)
+{
+    if (s->frame == texFrame) return S_OK;
+    if (tex.retained >= TexMaxRetained) return D3DERR_OUTOFVIDEOMEMORY;
+    ++tex.retained;
+    s->frame = texFrame;
+    return S_OK;
+}
+
+void TexFrameDone(void)
+{
+    const UINT count = tex.deferredCount;
+    tex.deferredCount = 0;
+    tex.retained = 0;
+    ++texFrame;
+    for (UINT i = 0; i < count; ++i)
+        TxDestroy(tex.deferred[i].texture, tex.deferred[i].view, tex.deferred[i].srgbView, 0);
+}
+
+// --- creation and lifetime ----------------------------------------------------------
+
+static BOOL texAllocate(struct TexSurface *s)
+{
+    if (!s->data) s->data = VirtualAlloc(NULL, (SIZE_T)s->bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    return s->data != NULL;
+}
+
+static void texDestroy(struct TexResource *r)
+{
+    if (r->previous) r->previous->next = r->next;
+    else tex.all = r->next;
+    if (r->next) r->next->previous = r->previous;
+    for (UINT i = 0; i < r->faces * r->levels; ++i) {
+        struct TexSurface *s = &r->surfaces[i];
+        texRetire(s);
+        if (s->data) VirtualFree(s->data, 0, MEM_RELEASE);
+    }
+    VirtualFree(r, 0, MEM_RELEASE);
+}
+
+static ULONG texAddRef(struct TexResource *r)
+{
+    const ULONG refs = ++r->refs;
+    if (refs == 1) D3d9DeviceRef(TRUE);
+    return refs;
+}
+
+static ULONG texRelease(struct TexResource *r)
+{
+    if (!r->refs) return 0;
+    const ULONG refs = --r->refs;
+    if (!refs) {
+        if (!r->bound) texDestroy(r);
+        // This may shut the device down, which frees bound resources. r is dead.
+        D3d9DeviceRef(FALSE);
+    }
+    return refs;
+}
+
+static void texUnbind(struct TexResource *r)
+{
+    if (r && --r->bound == 0 && !r->refs) texDestroy(r);
+}
+
+static void texBindSurface(struct TexSurface **slot, struct TexSurface *s)
+{
+    struct TexSurface *old = *slot;
+    if (s) ++s->parent->bound;
+    *slot = s;
+    if (old) texUnbind(old->parent);
+}
+
+static void texBindTexture(UINT stage, struct TexResource *r)
+{
+    struct TexResource *old = tex.textures[stage];
+    if (r) ++r->bound;
+    tex.textures[stage] = r;
+    texUnbind(old);
+}
+
+// Record a change to a level and the levels below it, for UpdateTexture. The
+// rectangle, if any, is within the level.
+static void texMark(struct TexResource *r, UINT face, UINT level, const RECT *rect)
+{
+    for (UINT l = level; l < r->levels; ++l) {
+        struct TexSurface *s = &r->surfaces[face * r->levels + l];
+        const LONG width = (LONG)s->width, height = (LONG)s->height;
+        LONG left = 0, top = 0, right = width, bottom = height;
+        if (rect && !texIsBlock(r->format)) {
+            const UINT shift = l - level;
+            left = rect->left >> shift;
+            top = rect->top >> shift;
+            right = ((rect->right - 1) >> shift) + 1;
+            bottom = ((rect->bottom - 1) >> shift) + 1;
+            // Halving an odd size drops its last column or row.
+            if (left >= width) left = width - 1;
+            if (top >= height) top = height - 1;
+            if (right > width) right = width;
+            if (bottom > height) bottom = height;
+        }
+        RECT *dirty = &s->dirty;
+        if (dirty->right == 0) {
+            dirty->left = left;
+            dirty->top = top;
+            dirty->right = right;
+            dirty->bottom = bottom;
+        } else {
+            if (left < dirty->left) dirty->left = left;
+            if (top < dirty->top) dirty->top = top;
+            if (right > dirty->right) dirty->right = right;
+            if (bottom > dirty->bottom) dirty->bottom = bottom;
+        }
+    }
+}
+
+// The arguments are valid. The result has no references yet.
+static HRESULT texCreate(D3DRESOURCETYPE type, UINT width, UINT height, UINT levels, D3DFORMAT format,
+                         DWORD usage, D3DPOOL pool, BOOL implicit, struct TexResource **out)
+{
+    const UINT faces = type == D3DRTYPE_CUBETEXTURE ? 6 : 1;
+    const SIZE_T size = sizeof(struct TexResource) + (SIZE_T)(faces * levels) * sizeof(struct TexSurface);
+    struct TexResource *r = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!r) return E_OUTOFMEMORY;
+    if (type == D3DRTYPE_CUBETEXTURE) r->com.cube.lpVtbl = &texCubeMethods;
+    else if (type == D3DRTYPE_TEXTURE) r->com.texture.lpVtbl = &texTextureMethods;
+    r->type = type;
+    r->format = format;
+    r->usage = usage;
+    r->pool = pool;
+    r->levels = levels;
+    r->faces = faces;
+    r->implicit = implicit;
+    r->unit = (usage & TEX_TARGET) ? 0 : TexUnit((int64_t)(DWORD)format);
+    r->next = tex.all;
+    if (tex.all) tex.all->previous = r;
+    tex.all = r;
+
+    HRESULT hr = S_OK;
+    for (UINT i = 0; i < faces * levels && SUCCEEDED(hr); ++i) {
+        struct TexSurface *s = &r->surfaces[i];
+        const UINT level = i % levels;
+        s->com.lpVtbl = &texSurfaceMethods;
+        s->parent = r;
+        s->width = width >> level ? width >> level : 1;
+        s->height = height >> level ? height >> level : 1;
+        if (!(usage & TEX_TARGET)) {
+            int64_t desc[3];
+            const int64_t bytes = TexLayout((int64_t)(DWORD)format, s->width, s->height, TEX_PTR(desc));
+            if (bytes <= 0 || bytes > TexMaxBytes) {
+                hr = D3DERR_OUTOFVIDEOMEMORY;
+            } else {
+                s->pitch = desc[0];
+                s->bytes = bytes;
+            }
+        } else if (texIsHdr(format) && (UINT64)s->width * s->height * TexHdrUnit > TexMaxHdrBytes) {
+            // Each level is a renderer texture of its own, and the first is the largest.
+            hr = D3DERR_OUTOFVIDEOMEMORY;
+        } else if (!implicit) {
+            hr = texRefresh(s);
+        }
+    }
+    if (FAILED(hr)) {
+        texDestroy(r);
+        return hr;
+    }
+    // A new texture is dirty everywhere.
+    for (UINT face = 0; face < faces; ++face) texMark(r, face, 0, NULL);
+    *out = r;
+    return S_OK;
+}
+
+static BOOL texSizeValid(UINT width, UINT height)
+{
+    return width - 1 < TexMaxSide && height - 1 < TexMaxSide;
+}
+
+static BOOL texPoolValid(D3DPOOL pool)
+{
+    return pool == D3DPOOL_DEFAULT || pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH;
+}
+
+static HRESULT texCreateTexture(D3DRESOURCETYPE type, UINT width, UINT height, UINT levels, DWORD usage,
+                                D3DFORMAT format, D3DPOOL pool, const HANDLE *shared, struct TexResource **out)
+{
+    if (!texSizeValid(width, height) || !texPoolValid(pool)) return D3DERR_INVALIDCALL;
+    if (shared || (usage & ~(DWORD)(D3DUSAGE_DYNAMIC | D3DUSAGE_RENDERTARGET))) return D3DERR_NOTAVAILABLE;
+    if ((usage & D3DUSAGE_DYNAMIC) && pool != D3DPOOL_DEFAULT && pool != D3DPOOL_SYSTEMMEM) return D3DERR_INVALIDCALL;
+    if (usage & D3DUSAGE_RENDERTARGET) {
+        if (pool != D3DPOOL_DEFAULT || (usage & D3DUSAGE_DYNAMIC)) return D3DERR_INVALIDCALL;
+        if (!texIsColorTarget(format)) return D3DERR_NOTAVAILABLE;
+        if (texIsHdr(format) && type != D3DRTYPE_TEXTURE) return D3DERR_NOTAVAILABLE;
+    } else if (pool == D3DPOOL_DEFAULT || pool == D3DPOOL_MANAGED) {
+        if (!texIsSampled(format)) return D3DERR_NOTAVAILABLE;
+    } else if (!texIsPlain(format)) {
+        return D3DERR_NOTAVAILABLE;
+    }
+    if (texIsBlock(format) && ((width | height) & 3)) return D3DERR_INVALIDCALL;
+    UINT most = 1;
+    for (UINT side = width > height ? width : height; side > 1; side >>= 1) ++most;
+    if (levels > most) return D3DERR_INVALIDCALL;
+    return texCreate(type, width, height, levels ? levels : most, format, usage, pool, FALSE, out);
+}
+
+static HRESULT texCreateSurface(UINT width, UINT height, D3DFORMAT format, DWORD usage, D3DPOOL pool,
+                                const HANDLE *shared, IDirect3DSurface9 **out)
+{
+    if (!texSizeValid(width, height)) return D3DERR_INVALIDCALL;
+    if (shared) return D3DERR_NOTAVAILABLE;
+    struct TexResource *r = NULL;
+    const HRESULT hr = texCreate(D3DRTYPE_SURFACE, width, height, 1, format, usage, pool, FALSE, &r);
+    if (FAILED(hr)) return hr;
+    texAddRef(r);
+    *out = &r->surfaces[0].com;
+    return S_OK;
+}
+
+// --- methods shared by all resources ------------------------------------------------
+
+static BOOL texSameIid(const IID *a, const IID *b)
+{
+    if (a->Data1 != b->Data1 || a->Data2 != b->Data2 || a->Data3 != b->Data3) return FALSE;
+    for (int i = 0; i < 8; ++i)
+        if (a->Data4[i] != b->Data4[i]) return FALSE;
+    return TRUE;
+}
+
+static HRESULT texQuery(struct TexResource *r, void *self, const IID *iid, void **out,
+                        const IID *own, const IID *base)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!iid) return E_POINTER;
+    if (!texSameIid(iid, &IID_IUnknown) && !texSameIid(iid, &IID_IDirect3DResource9) &&
+        !texSameIid(iid, own) && !texSameIid(iid, base)) return E_NOINTERFACE;
+    texAddRef(r);
+    *out = self;
+    return S_OK;
+}
+
+static HRESULT texGetDevice(IDirect3DDevice9 **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = tex.device;
+    if (!tex.device) return D3DERR_INVALIDCALL;
+    D3d9DeviceRef(TRUE);
+    return S_OK;
+}
+
+// Priorities only exist in the managed pool.
+static DWORD texSetPriority(struct TexResource *r, DWORD priority)
+{
+    const DWORD old = r->priority;
+    if (r->pool == D3DPOOL_MANAGED) r->priority = priority;
+    return old;
+}
+
+static BOOL texIsBeingWritten(const struct TexSurface *s)
+{
+    return s->locked && !(s->lockFlags & D3DLOCK_READONLY);
+}
+
+// PreLoad cannot report a failure; the draw will try again and does.
+static void texPreLoad(struct TexSurface *s)
+{
+    const struct TexResource *r = s->parent;
+    if (r->type != D3DRTYPE_SURFACE && (r->pool == D3DPOOL_DEFAULT || r->pool == D3DPOOL_MANAGED) &&
+        !texIsBeingWritten(s)) texRefresh(s);
+}
+
+static void texPreLoadAll(struct TexResource *r)
+{
+    for (UINT i = 0; i < r->faces * r->levels; ++i) texPreLoad(&r->surfaces[i]);
+}
+
+static struct TexSurface *texAt(struct TexResource *r, UINT face, UINT level)
+{
+    return face < r->faces && level < r->levels ? &r->surfaces[face * r->levels + level] : NULL;
+}
+
+static HRESULT texDesc(const struct TexSurface *s, D3DSURFACE_DESC *out)
+{
+    if (!s || !out) return D3DERR_INVALIDCALL;
+    out->Format = s->parent->format;
+    out->Type = D3DRTYPE_SURFACE;
+    out->Usage = s->parent->usage;
+    out->Pool = s->parent->pool;
+    out->MultiSampleType = D3DMULTISAMPLE_NONE;
+    out->MultiSampleQuality = 0;
+    out->Width = s->width;
+    out->Height = s->height;
+    return S_OK;
+}
+
+static HRESULT texGetSurface(struct TexSurface *s, IDirect3DSurface9 **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (!s) return D3DERR_INVALIDCALL;
+    texAddRef(s->parent);
+    *out = &s->com;
+    return S_OK;
+}
+
+static int64_t texRegion(const struct TexSurface *s, const RECT *rect)
+{
+    return TexRegion((int64_t)(DWORD)s->parent->format, s->width, s->height, s->pitch, TEX_PTR(rect));
+}
+
+static HRESULT texLock(struct TexSurface *s, D3DLOCKED_RECT *out, const RECT *rect, DWORD flags)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    out->Pitch = 0;
+    out->pBits = NULL;
+    if (!s || s->locked) return D3DERR_INVALIDCALL;
+    struct TexResource *r = s->parent;
+    const DWORD known = D3DLOCK_READONLY | D3DLOCK_DISCARD | D3DLOCK_NOSYSLOCK | D3DLOCK_DONOTWAIT |
+                        D3DLOCK_NO_DIRTY_UPDATE;
+    if (flags & ~known) return D3DERR_INVALIDCALL;
+    // Discarding applies to the whole level, so it excludes a rectangle.
+    if ((flags & D3DLOCK_DISCARD) && (rect || (flags & D3DLOCK_READONLY) || !(r->usage & D3DUSAGE_DYNAMIC)))
+        return D3DERR_INVALIDCALL;
+    // Targets live in the renderer only. Textures in the default pool must be dynamic.
+    if ((r->usage & TEX_TARGET) ||
+        (r->type != D3DRTYPE_SURFACE && r->pool == D3DPOOL_DEFAULT && !(r->usage & D3DUSAGE_DYNAMIC)))
+        return D3DERR_INVALIDCALL;
+    const int64_t offset = texRegion(s, rect);
+    if (offset < 0) return D3DERR_INVALIDCALL;
+    if (!texAllocate(s)) return E_OUTOFMEMORY;
+    if (!(flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE))) {
+        const UINT index = (UINT)(s - r->surfaces);
+        texMark(r, index / r->levels, index % r->levels, rect);
+    }
+    s->locked = TRUE;
+    s->lockFlags = flags;
+    out->Pitch = (INT)s->pitch;
+    out->pBits = s->data + offset;
+    return S_OK;
+}
+
+static HRESULT texUnlock(struct TexSurface *s)
+{
+    if (!s || !s->locked) return D3DERR_INVALIDCALL;
+    // With NO_DIRTY_UPDATE a managed texture is only updated after AddDirtyRect. In
+    // the default pool the application has written to the texture itself.
+    if (texIsBeingWritten(s) &&
+        !((s->lockFlags & D3DLOCK_NO_DIRTY_UPDATE) && s->parent->pool == D3DPOOL_MANAGED)) s->stale = TRUE;
+    s->locked = FALSE;
+    s->lockFlags = 0;
+    return S_OK;
+}
+
+static HRESULT texAddDirty(struct TexResource *r, UINT face, const RECT *rect)
+{
+    const struct TexSurface *top = texAt(r, face, 0);
+    if (!top) return D3DERR_INVALIDCALL;
+    if (rect && (rect->left < 0 || rect->top < 0 || rect->right <= rect->left || rect->bottom <= rect->top ||
+                 rect->right > (LONG)top->width || rect->bottom > (LONG)top->height)) return D3DERR_INVALIDCALL;
+    texMark(r, face, 0, rect);
+    for (UINT level = 0; level < r->levels; ++level) r->surfaces[face * r->levels + level].stale = TRUE;
+    return S_OK;
+}
+
+static DWORD texSetLod(struct TexResource *r, DWORD lod)
+{
+    const DWORD old = r->lod;
+    if (r->pool == D3DPOOL_MANAGED) r->lod = lod < r->levels ? lod : r->levels - 1;
+    return old;
+}
+
+// --- IDirect3DTexture9 and IDirect3DCubeTexture9 --------------------------------------
+
+// There is no private data and no mipmap generation: textures with
+// D3DUSAGE_AUTOGENMIPMAP cannot be created, so GenerateMipSubLevels has no work.
+#define TEX_BASE(prefix, type, iid, kind) \
+    static struct TexResource *prefix##Of(type *self) { return (struct TexResource *)self; } \
+    static HRESULT WINAPI prefix##Query(type *self, REFIID wanted, void **out) \
+    { return texQuery(prefix##Of(self), self, wanted, out, &iid, &IID_IDirect3DBaseTexture9); } \
+    static ULONG WINAPI prefix##AddRef(type *self) { return texAddRef(prefix##Of(self)); } \
+    static ULONG WINAPI prefix##Release(type *self) { return texRelease(prefix##Of(self)); } \
+    static HRESULT WINAPI prefix##Device(type *, IDirect3DDevice9 **out) { return texGetDevice(out); } \
+    static HRESULT WINAPI prefix##SetData(type *, REFGUID, const void *, DWORD, DWORD) { return D3DERR_NOTAVAILABLE; } \
+    static HRESULT WINAPI prefix##GetData(type *, REFGUID, void *, DWORD *) { return D3DERR_NOTFOUND; } \
+    static HRESULT WINAPI prefix##FreeData(type *, REFGUID) { return D3DERR_NOTFOUND; } \
+    static DWORD WINAPI prefix##SetPriority(type *self, DWORD value) { return texSetPriority(prefix##Of(self), value); } \
+    static DWORD WINAPI prefix##GetPriority(type *self) { return prefix##Of(self)->priority; } \
+    static void WINAPI prefix##PreLoad(type *self) { texPreLoadAll(prefix##Of(self)); } \
+    static D3DRESOURCETYPE WINAPI prefix##Type(type *) { return kind; } \
+    static DWORD WINAPI prefix##SetLod(type *self, DWORD lod) { return texSetLod(prefix##Of(self), lod); } \
+    static DWORD WINAPI prefix##GetLod(type *self) { return prefix##Of(self)->lod; } \
+    static DWORD WINAPI prefix##Levels(type *self) { return prefix##Of(self)->levels; } \
+    static HRESULT WINAPI prefix##SetFilter(type *, D3DTEXTUREFILTERTYPE) { return D3DERR_NOTAVAILABLE; } \
+    static D3DTEXTUREFILTERTYPE WINAPI prefix##GetFilter(type *) { return D3DTEXF_NONE; } \
+    static void WINAPI prefix##Generate(type *) {} \
+    static HRESULT WINAPI prefix##Desc(type *self, UINT level, D3DSURFACE_DESC *out) \
+    { return texDesc(texAt(prefix##Of(self), 0, level), out); }
+#define TEX_BASE_SLOTS(prefix) \
+    .QueryInterface = prefix##Query, .AddRef = prefix##AddRef, .Release = prefix##Release, \
+    .GetDevice = prefix##Device, .SetPrivateData = prefix##SetData, .GetPrivateData = prefix##GetData, \
+    .FreePrivateData = prefix##FreeData, .SetPriority = prefix##SetPriority, .GetPriority = prefix##GetPriority, \
+    .PreLoad = prefix##PreLoad, .GetType = prefix##Type, .SetLOD = prefix##SetLod, .GetLOD = prefix##GetLod, \
+    .GetLevelCount = prefix##Levels, .SetAutoGenFilterType = prefix##SetFilter, \
+    .GetAutoGenFilterType = prefix##GetFilter, .GenerateMipSubLevels = prefix##Generate, \
+    .GetLevelDesc = prefix##Desc
+
+TEX_BASE(texFlat, IDirect3DTexture9, IID_IDirect3DTexture9, D3DRTYPE_TEXTURE)
+TEX_BASE(texCube, IDirect3DCubeTexture9, IID_IDirect3DCubeTexture9, D3DRTYPE_CUBETEXTURE)
+
+static HRESULT WINAPI texFlatSurface(IDirect3DTexture9 *self, UINT level, IDirect3DSurface9 **out)
+{
+    return texGetSurface(texAt(texFlatOf(self), 0, level), out);
+}
+
+static HRESULT WINAPI texFlatLock(IDirect3DTexture9 *self, UINT level, D3DLOCKED_RECT *out,
+                                  const RECT *rect, DWORD flags)
+{
+    return texLock(texAt(texFlatOf(self), 0, level), out, rect, flags);
+}
+
+static HRESULT WINAPI texFlatUnlock(IDirect3DTexture9 *self, UINT level)
+{
+    return texUnlock(texAt(texFlatOf(self), 0, level));
+}
+
+static HRESULT WINAPI texFlatDirty(IDirect3DTexture9 *self, const RECT *rect)
+{
+    return texAddDirty(texFlatOf(self), 0, rect);
+}
+
+static HRESULT WINAPI texCubeSurface(IDirect3DCubeTexture9 *self, D3DCUBEMAP_FACES face, UINT level,
+                                     IDirect3DSurface9 **out)
+{
+    return texGetSurface(texAt(texCubeOf(self), (UINT)face, level), out);
+}
+
+static HRESULT WINAPI texCubeLock(IDirect3DCubeTexture9 *self, D3DCUBEMAP_FACES face, UINT level,
+                                  D3DLOCKED_RECT *out, const RECT *rect, DWORD flags)
+{
+    return texLock(texAt(texCubeOf(self), (UINT)face, level), out, rect, flags);
+}
+
+static HRESULT WINAPI texCubeUnlock(IDirect3DCubeTexture9 *self, D3DCUBEMAP_FACES face, UINT level)
+{
+    return texUnlock(texAt(texCubeOf(self), (UINT)face, level));
+}
+
+static HRESULT WINAPI texCubeDirty(IDirect3DCubeTexture9 *self, D3DCUBEMAP_FACES face, const RECT *rect)
+{
+    return texAddDirty(texCubeOf(self), (UINT)face, rect);
+}
+
+static const IDirect3DTexture9Vtbl texTextureMethods = {
+    TEX_BASE_SLOTS(texFlat), .GetSurfaceLevel = texFlatSurface,
+    .LockRect = texFlatLock, .UnlockRect = texFlatUnlock, .AddDirtyRect = texFlatDirty
+};
+static const IDirect3DCubeTexture9Vtbl texCubeMethods = {
+    TEX_BASE_SLOTS(texCube), .GetCubeMapSurface = texCubeSurface,
+    .LockRect = texCubeLock, .UnlockRect = texCubeUnlock, .AddDirtyRect = texCubeDirty
+};
+
+// --- IDirect3DSurface9 ------------------------------------------------------------------
+
+static struct TexSurface *texSurfaceOf(IDirect3DSurface9 *self) { return (struct TexSurface *)self; }
+
+static HRESULT WINAPI texSurfaceQuery(IDirect3DSurface9 *self, REFIID iid, void **out)
+{
+    return texQuery(texSurfaceOf(self)->parent, self, iid, out, &IID_IDirect3DSurface9, &IID_IDirect3DSurface9);
+}
+
+static ULONG WINAPI texSurfaceAddRef(IDirect3DSurface9 *self) { return texAddRef(texSurfaceOf(self)->parent); }
+static ULONG WINAPI texSurfaceRelease(IDirect3DSurface9 *self) { return texRelease(texSurfaceOf(self)->parent); }
+static HRESULT WINAPI texSurfaceDevice(IDirect3DSurface9 *, IDirect3DDevice9 **out) { return texGetDevice(out); }
+static HRESULT WINAPI texSurfaceSetData(IDirect3DSurface9 *, REFGUID, const void *, DWORD, DWORD) { return D3DERR_NOTAVAILABLE; }
+static HRESULT WINAPI texSurfaceGetData(IDirect3DSurface9 *, REFGUID, void *, DWORD *) { return D3DERR_NOTFOUND; }
+static HRESULT WINAPI texSurfaceFreeData(IDirect3DSurface9 *, REFGUID) { return D3DERR_NOTFOUND; }
+
+static DWORD WINAPI texSurfaceSetPriority(IDirect3DSurface9 *self, DWORD value)
+{
+    return texSetPriority(texSurfaceOf(self)->parent, value);
+}
+
+static DWORD WINAPI texSurfaceGetPriority(IDirect3DSurface9 *self) { return texSurfaceOf(self)->parent->priority; }
+static void WINAPI texSurfacePreLoad(IDirect3DSurface9 *self) { texPreLoad(texSurfaceOf(self)); }
+static D3DRESOURCETYPE WINAPI texSurfaceType(IDirect3DSurface9 *) { return D3DRTYPE_SURFACE; }
+
+// The container of a level is its texture; that of any other surface is the device.
+static HRESULT WINAPI texSurfaceContainer(IDirect3DSurface9 *self, REFIID iid, void **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    struct TexResource *r = texSurfaceOf(self)->parent;
+    if (r->type == D3DRTYPE_TEXTURE) return texFlatQuery(&r->com.texture, iid, out);
+    if (r->type == D3DRTYPE_CUBETEXTURE) return texCubeQuery(&r->com.cube, iid, out);
+    return tex.device ? tex.device->lpVtbl->QueryInterface(tex.device, iid, out) : D3DERR_INVALIDCALL;
+}
+
+static HRESULT WINAPI texSurfaceDesc(IDirect3DSurface9 *self, D3DSURFACE_DESC *out)
+{
+    return texDesc(texSurfaceOf(self), out);
+}
+
+static HRESULT WINAPI texSurfaceLock(IDirect3DSurface9 *self, D3DLOCKED_RECT *out, const RECT *rect, DWORD flags)
+{
+    return texLock(texSurfaceOf(self), out, rect, flags);
+}
+
+static HRESULT WINAPI texSurfaceUnlock(IDirect3DSurface9 *self) { return texUnlock(texSurfaceOf(self)); }
+
+static HRESULT WINAPI texSurfaceGetDC(IDirect3DSurface9 *, HDC *out)
+{
+    if (out) *out = NULL;
+    return D3DERR_NOTAVAILABLE;
+}
+
+static HRESULT WINAPI texSurfaceReleaseDC(IDirect3DSurface9 *, HDC) { return D3DERR_NOTAVAILABLE; }
+
+static const IDirect3DSurface9Vtbl texSurfaceMethods = {
+    .QueryInterface = texSurfaceQuery, .AddRef = texSurfaceAddRef, .Release = texSurfaceRelease,
+    .GetDevice = texSurfaceDevice, .SetPrivateData = texSurfaceSetData, .GetPrivateData = texSurfaceGetData,
+    .FreePrivateData = texSurfaceFreeData, .SetPriority = texSurfaceSetPriority,
+    .GetPriority = texSurfaceGetPriority, .PreLoad = texSurfacePreLoad, .GetType = texSurfaceType,
+    .GetContainer = texSurfaceContainer, .GetDesc = texSurfaceDesc,
+    .LockRect = texSurfaceLock, .UnlockRect = texSurfaceUnlock,
+    .GetDC = texSurfaceGetDC, .ReleaseDC = texSurfaceReleaseDC
+};
+
+// --- creation methods ---------------------------------------------------------------------
+
+HRESULT WINAPI TexDeviceCreateTexture(IDirect3DDevice9 *, UINT width, UINT height, UINT levels, DWORD usage,
+                                      D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9 **out, HANDLE *shared)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    struct TexResource *r = NULL;
+    const HRESULT hr = texCreateTexture(D3DRTYPE_TEXTURE, width, height, levels, usage, format, pool, shared, &r);
+    if (FAILED(hr)) return hr;
+    texAddRef(r);
+    *out = &r->com.texture;
+    return S_OK;
+}
+
+HRESULT WINAPI TexDeviceCreateCubeTexture(IDirect3DDevice9 *, UINT edge, UINT levels, DWORD usage,
+                                          D3DFORMAT format, D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    struct TexResource *r = NULL;
+    const HRESULT hr = texCreateTexture(D3DRTYPE_CUBETEXTURE, edge, edge, levels, usage, format, pool, shared, &r);
+    if (FAILED(hr)) return hr;
+    texAddRef(r);
+    *out = &r->com.cube;
+    return S_OK;
+}
+
+HRESULT WINAPI TexDeviceCreateRenderTarget(IDirect3DDevice9 *, UINT width, UINT height, D3DFORMAT format,
+                                           D3DMULTISAMPLE_TYPE samples, DWORD quality, BOOL lockable,
+                                           IDirect3DSurface9 **out, HANDLE *shared)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (samples != D3DMULTISAMPLE_NONE || quality || lockable || !texIsColorTarget(format)) return D3DERR_NOTAVAILABLE;
+    return texCreateSurface(width, height, format, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, shared, out);
+}
+
+// Discard is a permission, which is not used.
+HRESULT WINAPI TexDeviceCreateDepthStencilSurface(IDirect3DDevice9 *, UINT width, UINT height, D3DFORMAT format,
+                                                  D3DMULTISAMPLE_TYPE samples, DWORD quality, BOOL,
+                                                  IDirect3DSurface9 **out, HANDLE *shared)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (samples != D3DMULTISAMPLE_NONE || quality || !texIsDepthTarget(format)) return D3DERR_NOTAVAILABLE;
+    return texCreateSurface(width, height, format, D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT, shared, out);
+}
+
+HRESULT WINAPI TexDeviceCreateOffscreenPlainSurface(IDirect3DDevice9 *, UINT width, UINT height, D3DFORMAT format,
+                                                    D3DPOOL pool, IDirect3DSurface9 **out, HANDLE *shared)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (!texPoolValid(pool) || pool == D3DPOOL_MANAGED) return D3DERR_INVALIDCALL;
+    if (!texIsPlain(format)) return D3DERR_NOTAVAILABLE;
+    return texCreateSurface(width, height, format, 0, pool, shared, out);
+}
+
+HRESULT WINAPI TexDeviceEvictManagedResources(IDirect3DDevice9 *)
+{
+    for (struct TexResource *r = tex.all; r; r = r->next)
+        if (r->pool == D3DPOOL_MANAGED)
+            for (UINT i = 0; i < r->faces * r->levels; ++i) texRetire(&r->surfaces[i]);
+    return S_OK;
+}
+
+// --- render targets -------------------------------------------------------------------------
+
+HRESULT WINAPI TexDeviceGetBackBuffer(IDirect3DDevice9 *, UINT chain, UINT index, D3DBACKBUFFER_TYPE type,
+                                      IDirect3DSurface9 **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (chain || index || type != D3DBACKBUFFER_TYPE_MONO || !tex.implicitColor) return D3DERR_INVALIDCALL;
+    return texGetSurface(&tex.implicitColor->surfaces[0], out);
+}
+
+static struct TexSurface *texCheckSurface(IDirect3DSurface9 *surface, DWORD usage)
+{
+    if (!surface || surface->lpVtbl != &texSurfaceMethods) return NULL;
+    struct TexSurface *s = texSurfaceOf(surface);
+    return (s->parent->usage & usage) == usage ? s : NULL;
+}
+
+HRESULT WINAPI TexDeviceSetRenderTarget(IDirect3DDevice9 *, DWORD index, IDirect3DSurface9 *surface)
+{
+    struct TexSurface *s = texCheckSurface(surface, D3DUSAGE_RENDERTARGET);
+    if (index || !s) return D3DERR_INVALIDCALL;
+    texBindSurface(&tex.color, s);
+    D3d9TargetChanged(s->width, s->height);
+    return S_OK;
+}
+
+HRESULT WINAPI TexDeviceGetRenderTarget(IDirect3DDevice9 *, DWORD index, IDirect3DSurface9 **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (index) return D3DERR_INVALIDCALL;
+    return tex.color ? texGetSurface(tex.color, out) : D3DERR_NOTFOUND;
+}
+
+HRESULT WINAPI TexDeviceSetDepthStencilSurface(IDirect3DDevice9 *, IDirect3DSurface9 *surface)
+{
+    struct TexSurface *s = texCheckSurface(surface, D3DUSAGE_DEPTHSTENCIL);
+    if (surface && !s) return D3DERR_INVALIDCALL;
+    texBindSurface(&tex.depth, s);
+    return S_OK;
+}
+
+HRESULT WINAPI TexDeviceGetDepthStencilSurface(IDirect3DDevice9 *, IDirect3DSurface9 **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    return tex.depth ? texGetSurface(tex.depth, out) : D3DERR_NOTFOUND;
+}
+
+HRESULT TexDepthFormat(D3DFORMAT *format)
+{
+    if (!format) return D3DERR_INVALIDCALL;
+    *format = tex.depth ? tex.depth->parent->format : D3DFMT_UNKNOWN;
+    return S_OK;
+}
+
+HRESULT TexColorFormat(D3DFORMAT *format)
+{
+    if (!format) return D3DERR_INVALIDCALL;
+    *format = tex.color ? tex.color->parent->format : D3DFMT_UNKNOWN;
+    return S_OK;
+}
+
+HRESULT TexTargets(UINT64 *colorView,UINT64 *depthView, UINT *width, UINT *height)
+{
+    if (!colorView || !depthView || !width || !height) return D3DERR_INVALIDCALL;
+    *colorView = 0;
+    *depthView = UINT64_MAX;
+    *width = *height = 0;
+    struct TexSurface *color = tex.color, *depth = tex.depth;
+    // RGCS requires both targets to have exactly the same size.
+    if (!color || (depth && (depth->width != color->width || depth->height != color->height))) return D3DERR_INVALIDCALL;
+    HRESULT hr = color->parent->implicit ? S_OK : texUse(color);
+    if (SUCCEEDED(hr) && depth && !depth->parent->implicit) hr = texUse(depth);
+    if (FAILED(hr)) return hr;
+    *colorView = color->view; // 0 for implicit surfaces
+    if (depth) *depthView = depth->view;
+    *width = color->width;
+    *height = color->height;
+    return S_OK;
+}
+
+// --- updates ----------------------------------------------------------------------------------
+
+static void texCopy(struct TexSurface *dst, int64_t dstOffset, const struct TexSurface *src, int64_t srcOffset,
+                    LONG width, LONG height)
+{
+    const struct TexResource *r = dst->parent;
+    const BOOL block = texIsBlock(r->format);
+    const int64_t columns = block ? (width + 3) / 4 : width;
+    const int64_t rows = block ? (height + 3) / 4 : height;
+    TexCopyRows(TEX_PTR(dst->data + dstOffset), dst->pitch, TEX_PTR(src->data + srcOffset), src->pitch,
+                columns * r->unit, rows);
+    dst->stale = TRUE;
+}
+
+HRESULT WINAPI TexDeviceUpdateSurface(IDirect3DDevice9 *, IDirect3DSurface9 *source, const RECT *rect,
+                                      IDirect3DSurface9 *destination, const POINT *point)
+{
+    struct TexSurface *src = texCheckSurface(source, 0), *dst = texCheckSurface(destination, 0);
+    if (!src || !dst || src->parent->pool != D3DPOOL_SYSTEMMEM || dst->parent->pool != D3DPOOL_DEFAULT ||
+        src->parent->format != dst->parent->format || src->locked || dst->locked ||
+        (dst->parent->usage & D3DUSAGE_DEPTHSTENCIL)) return D3DERR_INVALIDCALL;
+    if (dst->parent->usage & D3DUSAGE_RENDERTARGET) return D3DERR_NOTAVAILABLE;
+    const int64_t srcOffset = texRegion(src, rect);
+    if (srcOffset < 0) return D3DERR_INVALIDCALL;
+    const LONG width = rect ? rect->right - rect->left : (LONG)src->width;
+    const LONG height = rect ? rect->bottom - rect->top : (LONG)src->height;
+    const LONG x = point ? point->x : 0, y = point ? point->y : 0;
+    if (x < 0 || y < 0 || x > TexMaxSide || y > TexMaxSide) return D3DERR_INVALIDCALL;
+    const RECT target = {x, y, x + width, y + height};
+    const BOOL whole = !x && !y && width == (LONG)dst->width && height == (LONG)dst->height;
+    const int64_t dstOffset = texRegion(dst, whole ? NULL : &target);
+    if (dstOffset < 0) return D3DERR_INVALIDCALL;
+    if (!texAllocate(src) || !texAllocate(dst)) return E_OUTOFMEMORY;
+    texCopy(dst, dstOffset, src, srcOffset, width, height);
+    return S_OK;
+}
+
+static struct TexResource *texCheckTexture(IDirect3DBaseTexture9 *texture)
+{
+    struct TexResource *r = (struct TexResource *)texture;
+    if (!r || (r->com.texture.lpVtbl != &texTextureMethods && r->com.cube.lpVtbl != &texCubeMethods)) return NULL;
+    return r;
+}
+
+HRESULT WINAPI TexDeviceUpdateTexture(IDirect3DDevice9 *, IDirect3DBaseTexture9 *source,
+                                      IDirect3DBaseTexture9 *destination)
+{
+    struct TexResource *src = texCheckTexture(source), *dst = texCheckTexture(destination);
+    if (!src || !dst || src->type != dst->type || src->format != dst->format ||
+        src->pool != D3DPOOL_SYSTEMMEM || dst->pool != D3DPOOL_DEFAULT) return D3DERR_INVALIDCALL;
+    if (dst->usage & TEX_TARGET) return D3DERR_NOTAVAILABLE;
+    // The destination may start at a smaller level of the source.
+    UINT skip = 0;
+    while (skip < src->levels && (src->surfaces[skip].width != dst->surfaces[0].width ||
+                                  src->surfaces[skip].height != dst->surfaces[0].height)) ++skip;
+    if (src->levels - skip < dst->levels) return D3DERR_INVALIDCALL;
+    // Check and allocate everything first, so that a failure changes nothing.
+    for (UINT i = 0; i < src->faces * src->levels; ++i)
+        if (src->surfaces[i].locked) return D3DERR_INVALIDCALL;
+    for (UINT i = 0; i < dst->faces * dst->levels; ++i)
+        if (dst->surfaces[i].locked) return D3DERR_INVALIDCALL;
+    for (UINT face = 0; face < dst->faces; ++face)
+        for (UINT level = 0; level < dst->levels; ++level) {
+            const struct TexSurface *from = texAt(src, face, level + skip);
+            if (from->data && from->dirty.right && !texAllocate(texAt(dst, face, level))) return E_OUTOFMEMORY;
+        }
+    for (UINT face = 0; face < dst->faces; ++face)
+        for (UINT level = 0; level < dst->levels; ++level) {
+            const struct TexSurface *from = texAt(src, face, level + skip);
+            struct TexSurface *to = texAt(dst, face, level);
+            // A level that was never written has undefined contents: leave the destination.
+            if (!from->data || !from->dirty.right) continue;
+            const RECT *dirty = &from->dirty;
+            const BOOL whole = !dirty->left && !dirty->top && dirty->right == (LONG)from->width &&
+                               dirty->bottom == (LONG)from->height;
+            const int64_t offset = whole ? -1 : texRegion(from, dirty);
+            // Both have the same layout. A scaled rectangle that the format cannot
+            // address (packed pixel pairs) becomes the whole level.
+            if (offset < 0) texCopy(to, 0, from, 0, (LONG)from->width, (LONG)from->height);
+            else texCopy(to, offset, from, offset, dirty->right - dirty->left, dirty->bottom - dirty->top);
+        }
+    for (UINT i = 0; i < src->faces * src->levels; ++i) src->surfaces[i].dirty.right = 0;
+    return S_OK;
+}
+
+// --- textures and samplers of the device --------------------------------------------------------
+
+// Displacement and vertex samplers exist in the API, but not here.
+static HRESULT texCheckStage(DWORD stage)
+{
+    if (stage < TexStages) return S_OK;
+    return stage >= D3DDMAPSAMPLER && stage <= D3DVERTEXTEXTURESAMPLER3 ? D3DERR_NOTAVAILABLE : D3DERR_INVALIDCALL;
+}
+
+HRESULT WINAPI TexDeviceSetTexture(IDirect3DDevice9 *, DWORD stage, IDirect3DBaseTexture9 *texture)
+{
+    const HRESULT hr = texCheckStage(stage);
+    if (FAILED(hr)) return hr;
+    struct TexResource *r = texCheckTexture(texture);
+    if (texture && (!r || r->pool == D3DPOOL_SYSTEMMEM || r->pool == D3DPOOL_SCRATCH)) return D3DERR_INVALIDCALL;
+    texBindTexture(stage, r);
+    return S_OK;
+}
+
+// Unlike GetSamplerState, this works on a pure device too: it returns a COM interface,
+// with a reference for the caller as usual.
+HRESULT WINAPI TexDeviceGetTexture(IDirect3DDevice9 *, DWORD stage, IDirect3DBaseTexture9 **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    const HRESULT hr = texCheckStage(stage);
+    if (FAILED(hr)) return hr;
+    struct TexResource *r = tex.textures[stage];
+    if (r) {
+        texAddRef(r);
+        *out = &r->com.base;
+    }
+    return S_OK;
+}
+
+static HRESULT texCheckState(D3DSAMPLERSTATETYPE type, DWORD value)
+{
+    switch (type) {
+    case D3DSAMP_ADDRESSU: case D3DSAMP_ADDRESSV: case D3DSAMP_ADDRESSW:
+        if (value == D3DTADDRESS_WRAP || value == D3DTADDRESS_MIRROR || value == D3DTADDRESS_CLAMP) return S_OK;
+        return value == D3DTADDRESS_BORDER || value == D3DTADDRESS_MIRRORONCE ? D3DERR_NOTAVAILABLE : D3DERR_INVALIDCALL;
+    case D3DSAMP_MAGFILTER: case D3DSAMP_MINFILTER:
+        if (value == D3DTEXF_POINT || value == D3DTEXF_LINEAR) return S_OK;
+        return value == D3DTEXF_NONE || value > D3DTEXF_GAUSSIANQUAD ? D3DERR_INVALIDCALL : D3DERR_NOTAVAILABLE;
+    case D3DSAMP_MIPFILTER:
+        // Each level is a texture of its own, so a draw samples exactly one.
+        if (value == D3DTEXF_NONE) return S_OK;
+        return value > D3DTEXF_GAUSSIANQUAD ? D3DERR_INVALIDCALL : D3DERR_NOTAVAILABLE;
+    // Stored only. The first two have no effect without border addressing or
+    // anisotropic filtering, nor the third with D3DTEXF_NONE as the MIPFILTER.
+    case D3DSAMP_BORDERCOLOR: case D3DSAMP_MAXANISOTROPY: case D3DSAMP_MAXMIPLEVEL:
+        return S_OK;
+    case D3DSAMP_SRGBTEXTURE: // a boolean: any nonzero value selects the sRGB view
+        return S_OK;
+    case D3DSAMP_MIPMAPLODBIAS: case D3DSAMP_ELEMENTINDEX: case D3DSAMP_DMAPOFFSET:
+        return value ? D3DERR_NOTAVAILABLE : S_OK;
+    default:
+        return D3DERR_INVALIDCALL;
+    }
+}
+
+HRESULT WINAPI TexDeviceSetSamplerState(IDirect3DDevice9 *, DWORD stage, D3DSAMPLERSTATETYPE type, DWORD value)
+{
+    HRESULT hr = texCheckStage(stage);
+    if (SUCCEEDED(hr)) hr = texCheckState(type, value);
+    if (FAILED(hr)) return hr;
+    // While a state block is being recorded, the change belongs to it alone.
+    if (!D3d9RecordSampler(stage, type, value)) tex.states[stage][type] = value;
+    return S_OK;
+}
+
+HRESULT TexReadSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD *out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    const HRESULT hr = texCheckStage(stage);
+    if (FAILED(hr)) return hr;
+    if (key < D3DSAMP_ADDRESSU || key > D3DSAMP_DMAPOFFSET) return D3DERR_INVALIDCALL;
+    *out = tex.states[stage][key];
+    return S_OK;
+}
+
+HRESULT WINAPI TexDeviceGetSamplerState(IDirect3DDevice9 *, DWORD stage, D3DSAMPLERSTATETYPE type, DWORD *out)
+{
+    return D3d9Pure() ? D3DERR_INVALIDCALL : TexReadSampler(stage, type, out);
+}
+
+// There are few enough distinct samplers to keep each until shutdown.
+static HRESULT texSampler(UINT stage, UINT64 *out)
+{
+    const DWORD *state = tex.states[stage];
+    const DWORD u = state[D3DSAMP_ADDRESSU], v = state[D3DSAMP_ADDRESSV], w = state[D3DSAMP_ADDRESSW];
+    const DWORD mag = state[D3DSAMP_MAGFILTER], min = state[D3DSAMP_MINFILTER];
+    _Static_assert(D3DTADDRESS_WRAP == 1 && D3DTADDRESS_MIRROR == 2 && D3DTADDRESS_CLAMP == 3 &&
+                   D3DTEXF_POINT == 1 && D3DTEXF_LINEAR == 2, "sampler index");
+    const DWORD index = (u - 1) + 3 * (v - 1) + 9 * (w - 1) + 27 * (mag - 1) + 54 * (min - 1);
+    if (index >= TexSamplers) return D3DERR_INVALIDCALL; // no device yet
+    if (!tex.samplers[index]) {
+        UINT64 sampler = 0;
+        const HRESULT hr = TxSampler(&sampler, u, v, w, mag, min, D3DTEXF_NONE);
+        if (FAILED(hr)) return hr;
+        tex.samplers[index] = sampler;
+    }
+    *out = tex.samplers[index];
+    return S_OK;
+}
+
+HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UINT64 *sampler)
+{
+    if (!view || !sampler) return D3DERR_INVALIDCALL;
+    *view = *sampler = 0;
+    if (stage >= TexStages) return D3DERR_INVALIDCALL;
+    struct TexResource *r = tex.textures[stage];
+    if (!r) return S_OK;
+    struct TexSurface *s = texAt(r, face, mip);
+    // Neither half-written data nor any level of the current target's texture can be sampled.
+    if (!s || texIsBeingWritten(s) || (tex.color && tex.color->parent == r)) return D3DERR_INVALIDCALL;
+    const BOOL srgb = tex.states[stage][D3DSAMP_SRGBTEXTURE] != 0;
+    // The renderer would refuse such a view, and close the connection.
+    if (srgb && texIsHdr(r->format)) return D3DERR_NOTAVAILABLE;
+    UINT64 handle = 0;
+    HRESULT hr = texSampler(stage, &handle);
+    if (SUCCEEDED(hr)) hr = texRefresh(s);
+    if (SUCCEEDED(hr)) hr = texUse(s);
+    if (SUCCEEDED(hr) && srgb && !s->srgbView)
+        hr = TxSrgbView(s->texture, (r->usage & D3DUSAGE_RENDERTARGET) != 0, &s->srgbView);
+    if (FAILED(hr)) return hr;
+    *view = srgb ? s->srgbView : s->view;
+    *sampler = handle;
+    return S_OK;
+}
+
+HRESULT TexPrepare(UINT stage, UINT64 *view, UINT64 *sampler)
+{
+    if (!view || !sampler) return D3DERR_INVALIDCALL;
+    *view = *sampler = 0;
+    if (stage >= TexStages) return D3DERR_INVALIDCALL;
+    const struct TexResource *r = tex.textures[stage];
+    if (!r) return S_OK;
+    if (r->type != D3DRTYPE_TEXTURE) return D3DERR_NOTAVAILABLE;
+    // MIPFILTER is always D3DTEXF_NONE, with which Direct3D ignores MAXMIPLEVEL. Only
+    // the LOD of a managed texture selects a level; texSetLod has clamped it.
+    return TexPrepareSubresource(stage, 0, r->lod, view, sampler);
+}
+
+// --- device lifetime -------------------------------------------------------------------------------
+
+// Drop every device reference. Resources that only the device kept alive go too.
+static void texUnbindAll(void)
+{
+    for (UINT stage = 0; stage < TexStages; ++stage) texBindTexture(stage, NULL);
+    texBindSurface(&tex.color, NULL);
+    texBindSurface(&tex.depth, NULL);
+    struct TexResource *color = tex.implicitColor, *depth = tex.implicitDepth;
+    tex.implicitColor = tex.implicitDepth = NULL;
+    texUnbind(color);
+    texUnbind(depth);
+}
+
+HRESULT TexReset(IDirect3DDevice9 *device, UINT width, UINT height, D3DFORMAT color, D3DFORMAT depth)
+{
+    if (!device || !texSizeValid(width, height)) return D3DERR_INVALIDCALL;
+    if (!texIsBackBuffer(color) || (depth != D3DFMT_UNKNOWN && !texIsDepthTarget(depth))) return D3DERR_NOTAVAILABLE;
+    for (const struct TexResource *r = tex.all; r; r = r->next)
+        if (r->pool == D3DPOOL_DEFAULT && r->refs) return D3DERR_INVALIDCALL;
+
+    struct TexResource *newColor = NULL, *newDepth = NULL;
+    HRESULT hr = texCreate(D3DRTYPE_SURFACE, width, height, 1, color, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT,
+                           TRUE, &newColor);
+    if (FAILED(hr)) return hr;
+    if (depth != D3DFMT_UNKNOWN) {
+        hr = texCreate(D3DRTYPE_SURFACE, width, height, 1, depth, D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT,
+                       TRUE, &newDepth);
+        if (FAILED(hr)) {
+            texDestroy(newColor);
+            return hr;
+        }
+    }
+
+    texUnbindAll();
+    tex.device = device;
+    newColor->bound = 1;
+    tex.implicitColor = newColor;
+    texBindSurface(&tex.color, &newColor->surfaces[0]);
+    if (newDepth) {
+        newDepth->bound = 1;
+        tex.implicitDepth = newDepth;
+        texBindSurface(&tex.depth, &newDepth->surfaces[0]);
+    }
+    for (UINT stage = 0; stage < TexStages; ++stage) {
+        DWORD *state = tex.states[stage];
+        state[D3DSAMP_ADDRESSU] = state[D3DSAMP_ADDRESSV] = state[D3DSAMP_ADDRESSW] = D3DTADDRESS_WRAP;
+        state[D3DSAMP_BORDERCOLOR] = 0;
+        state[D3DSAMP_MAGFILTER] = state[D3DSAMP_MINFILTER] = D3DTEXF_POINT;
+        state[D3DSAMP_MIPFILTER] = D3DTEXF_NONE;
+        state[D3DSAMP_MIPMAPLODBIAS] = 0;
+        state[D3DSAMP_MAXMIPLEVEL] = 0;
+        state[D3DSAMP_MAXANISOTROPY] = 1;
+        state[D3DSAMP_SRGBTEXTURE] = 0;
+        state[D3DSAMP_ELEMENTINDEX] = 0;
+        state[D3DSAMP_DMAPOFFSET] = 0;
+    }
+    return S_OK;
+}
+
+// Nothing here changes a device reference, so this cannot re-enter itself, and a
+// second call finds nothing to do.
+void TexShutdown(void)
+{
+    texUnbindAll();
+    TexFrameDone();
+    for (UINT i = 0; i < TexSamplers; ++i) {
+        const UINT64 sampler = tex.samplers[i];
+        tex.samplers[i] = 0;
+        if (sampler) TxDestroy(0, 0, 0, sampler);
+    }
+    tex.device = NULL;
+}
+
+#undef TEX_BASE
+#undef TEX_BASE_SLOTS
+#undef TEX_TARGET
+#undef TEX_PTR
+
+#include "texture-upload.inc"

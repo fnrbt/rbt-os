@@ -1,0 +1,14 @@
+LIBRARY winspool.drv
+EXPORTS
+    AbortPrinter
+    ClosePrinter
+    EndDocPrinter
+    EndPagePrinter
+    EnumPrintersA
+    EnumPrintersW
+    OpenPrinterA
+    OpenPrinterW
+    StartDocPrinterA
+    StartDocPrinterW
+    StartPagePrinter
+    WritePrinter

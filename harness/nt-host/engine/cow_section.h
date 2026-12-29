@@ -1,0 +1,884 @@
+#pragma once
+/* Sections of CowFs files. Included only by cow_volume.h, after cow_buffer.
+ *
+ * All sections and shared views of a file use one set of pages, the master, so
+ * they are coherent with each other. The host reports no dirty pages. A file that
+ * can be written through a view therefore has a second set, the shadow, holding
+ * what the authority last had. Bytes that differ are dirty: they are written back
+ * by a flush and by the last release, and file reads see them at once. File
+ * writes change the authority, the master and the shadow together.
+ *
+ * A PAGE_WRITECOPY view is a private copy, made when it is mapped. It is not
+ * connected to the master and never written back.
+ *
+ * The section object that a client holds owns one unused page. Its record leads
+ * to the file. RbtMapCowSection maps the master in its place.
+ *
+ * Lock order: a process's address creation lock, COW_FILE.Lock, then the locks
+ * inside MmMapViewInSystemSpaceEx, or a lease of the shared window. No kernel view
+ * is opened or closed during a lease. Nothing touches user or pageable client
+ * memory, or drops a file or section reference that could come back here, while it
+ * holds COW_FILE.Lock. */
+
+#ifndef NDEBUG
+#define NDEBUG
+#endif
+#include <debug.h>
+#ifndef MODULE_INVOLVED_IN_ARM3
+#define MODULE_INVOLVED_IN_ARM3
+#endif
+#include <mm/ARM3/miarm.h>
+
+#define COW_MAP_LIMIT (4096u * PAGE_SIZE) /* The largest backing that RbtBack reserves. */
+#define COW_MAP_WINDOW 65536u             /* The kernel's own views are temporary and this small. */
+#define COW_PIN_WRITE 1u
+#define COW_PIN_IMAGE 2u
+
+/* One per open file, shared by its file objects through COW_OPEN.Mapping.
+ * cow_map_guard covers Link and References, Lock the rest. A master implies a
+ * Reader or a Writer, whose reference keeps a file object open and so this too. */
+typedef struct {
+    LIST_ENTRY Link;
+    ULONG64 Id;
+    ULONG Volume;
+    ULONG References;
+    KGUARDED_MUTEX Lock;
+    PVOID Master, Shadow;  /* Section objects. */
+    PCONTROL_AREA Area;    /* The master's. */
+    ULONG Capacity;        /* Of either, in bytes. */
+    ULONG Sections;        /* Records that lead here. */
+    PFILE_OBJECT Reader, Writer; /* Pinned at the authority, for the pager's own use. */
+    COW_PACKET *Packet;    /* So that the last write back can't run out of memory. */
+} COW_FILE;
+
+/* Without a file, the section holds a private copy. */
+typedef struct {
+    LIST_ENTRY Link;
+    PSECTION Section;
+    PCONTROL_AREA Area;
+    COW_FILE *File;
+    ULONG Protection;
+    ULONG Size; /* The section's maximum. */
+} COW_SECTION;
+
+typedef struct {
+    PVOID Base;
+    PUCHAR Bytes;
+} COW_SPAN;
+
+BOOLEAN RbtIsCowSection(PVOID section);
+BOOLEAN RbtCowCopyArea(PCONTROL_AREA area);
+NTSTATUS RbtCreateCowSection(PVOID *result, ACCESS_MASK access, POBJECT_ATTRIBUTES attrs, PLARGE_INTEGER maximum,
+                             ULONG protection, ULONG allocation, PFILE_OBJECT file);
+NTSTATUS RbtCowImageSection(PFILE_OBJECT file);
+NTSTATUS RbtMapCowSection(PVOID object, PEPROCESS process, PVOID *base, ULONG_PTR zeroBits, SIZE_T commitSize,
+                          PLARGE_INTEGER offset, PSIZE_T viewSize, SECTION_INHERIT inherit, ULONG allocationType,
+                          ULONG protect);
+VOID RbtReleaseCowSection(PCONTROL_AREA area);
+VOID RbtCowUnmapped(PCONTROL_AREA area);
+BOOLEAN RbtFlushCowView(PEPROCESS process, PVOID *base, PSIZE_T size, PIO_STATUS_BLOCK iosb, NTSTATUS *status);
+BOOLEAN RbtProtectCowView(PMMVAD vad, ULONG protection, PULONG old, NTSTATUS *status);
+BOOLEAN RbtCowDataSize(PFILE_OBJECT file, PULONG length);
+NTSTATUS RbtReadCowFile(PFILE_OBJECT file, PVOID buffer, ULONG length, PIO_STATUS_BLOCK iosb);
+
+/* Zero is an unowned spin lock, so views can be released before W: is mounted. */
+static KSPIN_LOCK cow_map_guard;
+static LIST_ENTRY cow_map_files = {&cow_map_files, &cow_map_files};
+static LIST_ENTRY cow_map_sections = {&cow_map_sections, &cow_map_sections};
+
+/* ---- Files and records ---- */
+
+static VOID cow_map_drop(COW_FILE *node)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&cow_map_guard, &irql);
+    BOOLEAN last = !--node->References;
+    if (last) RemoveEntryList(&node->Link);
+    KeReleaseSpinLock(&cow_map_guard, irql);
+    if (last) ExFreePoolWithTag(node, COW_TAG);
+}
+
+/* The file whose master this is, with a reference. */
+static COW_FILE *cow_map_owner(PCONTROL_AREA area)
+{
+    COW_FILE *found = NULL;
+    KIRQL irql;
+    if (!area) return NULL;
+    KeAcquireSpinLock(&cow_map_guard, &irql);
+    for (PLIST_ENTRY link = cow_map_files.Flink; !found && link != &cow_map_files; link = link->Flink) {
+        COW_FILE *node = CONTAINING_RECORD(link, COW_FILE, Link);
+        if (node->Area == area) found = node;
+    }
+    if (found) ++found->References;
+    KeReleaseSpinLock(&cow_map_guard, irql);
+    return found;
+}
+
+/* Compares keys only: neither argument need be one of ours. */
+static BOOLEAN cow_map_record(PVOID section, PCONTROL_AREA area, COW_SECTION *copy)
+{
+    BOOLEAN found = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&cow_map_guard, &irql);
+    for (PLIST_ENTRY link = cow_map_sections.Flink; !found && link != &cow_map_sections; link = link->Flink) {
+        const COW_SECTION *record = CONTAINING_RECORD(link, COW_SECTION, Link);
+        found = section ? record->Section == section : record->Area == area;
+        if (found) *copy = *record;
+    }
+    KeReleaseSpinLock(&cow_map_guard, irql);
+    return found;
+}
+
+static VOID cow_map_publish(COW_SECTION *record, PVOID object, COW_FILE *node, ULONG protection, ULONG size)
+{
+    KIRQL irql;
+    record->Section = object;
+    record->Area = record->Section->Segment->ControlArea;
+    record->File = node;
+    record->Protection = protection;
+    record->Size = size;
+    KeAcquireSpinLock(&cow_map_guard, &irql);
+    if (node) ++node->References;
+    InsertTailList(&cow_map_sections, &record->Link);
+    KeReleaseSpinLock(&cow_map_guard, irql);
+}
+
+BOOLEAN RbtIsCowSection(PVOID section)
+{
+    COW_SECTION record;
+    return section && cow_map_record(section, NULL, &record) && record.File;
+}
+
+/* Only these areas may have writable views with copy-on-write protection. */
+BOOLEAN RbtCowCopyArea(PCONTROL_AREA area)
+{
+    COW_SECTION record;
+    return area && cow_map_record(NULL, area, &record) && !record.File;
+}
+
+/* ---- The authority ---- */
+
+/* The caller's reference to the file object keeps its context. */
+static VOID cow_map_begin(COW_HEAD *head, ULONG op, PFILE_OBJECT file)
+{
+    const COW_OPEN *open = file->FsContext2;
+    cow_begin(head, op, open->Handle);
+    head->Request.Volume = open->Volume;
+}
+
+static NTSTATUS cow_map_call(PFILE_OBJECT file, ULONG op, ULONG access, ULONG64 offset)
+{
+    COW_HEAD head;
+    cow_map_begin(&head, op, file);
+    head.Request.Access = access;
+    head.Request.Offset = offset;
+    return cow_exchange(&head, NULL);
+}
+
+/* For a handle that has not been cleaned up. */
+static NTSTATUS cow_map_query(PFILE_OBJECT file, PLONGLONG size)
+{
+    COW_HEAD head;
+    cow_map_begin(&head, CowQuery, file);
+    NTSTATUS status = cow_exchange(&head, NULL);
+    if (status == STATUS_BUFFER_OVERFLOW) status = STATUS_SUCCESS; /* Only the path didn't fit. */
+    if (NT_SUCCESS(status) && head.Reply.Size > MAXLONGLONG) status = STATUS_DRIVER_INTERNAL_ERROR;
+    if (NT_SUCCESS(status)) *size = head.Reply.Size;
+    return status;
+}
+
+/* For a pinned handle, also after its cleanup. Every read reports the size. */
+static NTSTATUS cow_map_size(PFILE_OBJECT file, PLONGLONG size)
+{
+    COW_HEAD head;
+    cow_map_begin(&head, CowPagingRead, file);
+    head.Request.Length = 1;
+    NTSTATUS status = cow_exchange(&head, NULL);
+    *size = 0;
+    if (status == STATUS_END_OF_FILE) return STATUS_SUCCESS;
+    if (!NT_SUCCESS(status)) return status;
+    if (!head.Reply.Size || head.Reply.Size > MAXLONGLONG) return STATUS_DRIVER_INTERNAL_ERROR;
+    *size = head.Reply.Size;
+    return STATUS_SUCCESS;
+}
+
+/* One read or write of 1 to COW_MAP_WINDOW bytes of resident memory, which even the
+ * smallest shared window can carry. On success some bytes have moved, and `at` is
+ * where in the file they are. */
+static NTSTATUS cow_map_move(PFILE_OBJECT file, ULONG op, BOOLEAN append, LONGLONG offset, PUCHAR data,
+                             ULONG length, PULONG moved, PLONGLONG at)
+{
+    BOOLEAN write = op == CowWrite;
+    COW_HEAD head;
+    COW_LEASE lease;
+    cow_map_begin(&head, op, file);
+    if (!append) head.Request.Offset = offset;
+    if (write) {
+        head.Request.DataBytes = length;
+        head.Request.Flag = append;
+    } else {
+        head.Request.Length = length;
+    }
+
+    cow_lease(&lease, BYTES_TO_PAGES(length));
+    if (write) RtlCopyMemory(cow_bulk(&lease), data, length);
+    NTSTATUS status = cow_call(&lease, &head, length);
+    ULONG count = write ? head.Reply.Information : head.Reply.DataBytes;
+    if (NT_SUCCESS(status)) {
+        *at = append ? (LONGLONG)head.Reply.Size - count : offset;
+        if (count > length || head.Reply.NameBytes || *at < 0) status = STATUS_DRIVER_INTERNAL_ERROR;
+        else if (!count) status = write ? STATUS_DRIVER_INTERNAL_ERROR : STATUS_END_OF_FILE;
+        else if (!write) RtlCopyMemory(data, cow_bulk(&lease), count);
+    }
+    cow_return(&lease);
+    *moved = NT_SUCCESS(status) ? count : 0;
+    return status;
+}
+
+/* ---- Kernel views ---- */
+
+static NTSTATUS cow_window_open(COW_SPAN *window, PVOID section, ULONG offset, ULONG length)
+{
+    ULONG skew = offset & (PAGE_SIZE - 1);
+    LARGE_INTEGER start;
+    SIZE_T size = ROUND_TO_PAGES(skew + length);
+    PVOID base = NULL;
+    start.QuadPart = offset - skew;
+    window->Base = NULL;
+    NTSTATUS status = MmMapViewInSystemSpaceEx(section, &base, &size, &start, 0);
+    if (!NT_SUCCESS(status)) return status;
+    window->Base = base;
+    window->Bytes = (PUCHAR)base + skew;
+    return status;
+}
+
+static VOID cow_window_close(COW_SPAN *window)
+{
+    if (window->Base) MmUnmapViewInSystemSpace(window->Base);
+    window->Base = NULL;
+}
+
+/* Both sets of pages of one range. */
+static NTSTATUS cow_window_pair(const COW_FILE *node, ULONG offset, ULONG length, COW_SPAN *live, COW_SPAN *sent)
+{
+    sent->Base = NULL;
+    NTSTATUS status = cow_window_open(live, node->Master, offset, length);
+    if (NT_SUCCESS(status) && node->Shadow) {
+        status = cow_window_open(sent, node->Shadow, offset, length);
+        if (!NT_SUCCESS(status)) cow_window_close(live);
+    }
+    return status;
+}
+
+static NTSTATUS cow_map_copy(PVOID target, PVOID source, ULONG sourceOffset, ULONG length)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG done = 0; NT_SUCCESS(status) && done < length;) {
+        ULONG part = min(length - done, COW_MAP_WINDOW);
+        COW_SPAN from, to;
+        status = cow_window_open(&from, source, sourceOffset + done, part);
+        if (!NT_SUCCESS(status)) break;
+        status = cow_window_open(&to, target, done, part);
+        if (NT_SUCCESS(status)) RtlCopyMemory(to.Bytes, from.Bytes, part);
+        cow_window_close(&to);
+        cow_window_close(&from);
+        done += part;
+    }
+    return status;
+}
+
+/* How much of a transfer lies in the master. */
+static ULONG cow_map_overlap(const COW_FILE *node, LONGLONG offset, ULONG length)
+{
+    if (!node->Master || offset < 0 || offset >= node->Capacity) return 0;
+    return (ULONG)min((LONGLONG)length, node->Capacity - offset);
+}
+
+/* Put dirty bytes over what the authority returned. */
+static NTSTATUS cow_map_overlay(const COW_FILE *node, LONGLONG offset, PUCHAR bytes, ULONG length)
+{
+    COW_SPAN live, sent;
+    length = cow_map_overlap(node, offset, length);
+    if (!length || !node->Shadow) return STATUS_SUCCESS;
+    NTSTATUS status = cow_window_pair(node, (ULONG)offset, length, &live, &sent);
+    if (!NT_SUCCESS(status)) return status;
+    for (ULONG i = 0; i < length; ++i) {
+        const UCHAR value = ((const volatile UCHAR *)live.Bytes)[i];
+        if (value != sent.Bytes[i]) bytes[i] = value;
+    }
+    cow_window_close(&sent);
+    cow_window_close(&live);
+    return status;
+}
+
+/* The authority has taken these bytes from a file write. */
+static NTSTATUS cow_map_apply(const COW_FILE *node, LONGLONG offset, const UCHAR *bytes, ULONG length)
+{
+    COW_SPAN live, sent;
+    length = cow_map_overlap(node, offset, length);
+    if (!length) return STATUS_SUCCESS;
+    NTSTATUS status = cow_window_pair(node, (ULONG)offset, length, &live, &sent);
+    if (!NT_SUCCESS(status)) return status;
+    RtlCopyMemory(live.Bytes, bytes, length);
+    if (sent.Base) RtlCopyMemory(sent.Bytes, bytes, length);
+    cow_window_close(&sent);
+    cow_window_close(&live);
+    return status;
+}
+
+/* ---- The pager. The caller holds the file's lock. ---- */
+
+/* Fill the new master. Bytes past the end of the file are zero. */
+static NTSTATUS cow_map_fill(COW_FILE *node, PFILE_OBJECT holder, ULONG size)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG at = 0; NT_SUCCESS(status) && at < node->Capacity;) {
+        ULONG span = min(node->Capacity - at, COW_MAP_WINDOW);
+        ULONG data = at < size ? min(size - at, span) : 0;
+        COW_SPAN live;
+        status = cow_window_open(&live, node->Master, at, span);
+        for (ULONG done = 0; NT_SUCCESS(status) && done < data;) {
+            ULONG moved;
+            LONGLONG from;
+            status = cow_map_move(holder, CowPagingRead, FALSE, (LONGLONG)at + done, live.Bytes + done, data - done,
+                                  &moved, &from);
+            done += moved;
+        }
+        if (NT_SUCCESS(status)) RtlZeroMemory(live.Bytes + data, span - data);
+        cow_window_close(&live);
+        at += span;
+    }
+    return status;
+}
+
+/* Send the dirty bytes of a range, but none past the end of the file. Clients may
+ * go on writing: the shadow gets exactly what was sent, so later changes stay
+ * dirty. After a failure everything not yet sent stays dirty too. */
+static NTSTATUS cow_map_write_back(COW_FILE *node, ULONG from, ULONG to)
+{
+    LONGLONG size;
+    if (!node->Shadow) return STATUS_SUCCESS;
+    NTSTATUS status = cow_map_size(node->Writer, &size);
+    if (!NT_SUCCESS(status)) return status;
+    if (to > size) to = (ULONG)size;
+
+    COW_PACKET *packet = node->Packet;
+    const COW_REPLY *reply = &packet->Head.Reply;
+    for (ULONG at = from, span; NT_SUCCESS(status) && at < to; at += span) {
+        COW_SPAN live, sent;
+        span = min(to - at, COW_MAP_WINDOW);
+        status = cow_window_pair(node, at, span, &live, &sent);
+        if (!NT_SUCCESS(status)) break;
+        for (ULONG i = 0, part; NT_SUCCESS(status) && i < span; i += part) {
+            part = min(span - i, COW_PAYLOAD);
+            const UCHAR *bytes = live.Bytes + i;
+            PUCHAR known = sent.Bytes + i;
+            ULONG first = (ULONG)RtlCompareMemory(bytes, known, part), last = part;
+            if (first >= part) continue;
+            while (last > first + 1 && bytes[last - 1] == known[last - 1]) --last;
+
+            cow_map_begin(&packet->Head, CowPagingWrite, node->Writer);
+            packet->Head.Request.Offset = (ULONG64)at + i + first;
+            packet->Head.Request.DataBytes = last - first;
+            RtlCopyMemory(packet->Payload, bytes + first, last - first);
+            status = cow_exchange(&packet->Head, packet->Payload);
+            if (NT_SUCCESS(status) && (reply->Information != last - first || reply->NameBytes || reply->DataBytes))
+                status = STATUS_DRIVER_INTERNAL_ERROR;
+            if (NT_SUCCESS(status)) RtlCopyMemory(known + first, packet->Payload, last - first);
+        }
+        cow_window_close(&sent);
+        cow_window_close(&live);
+    }
+    return status;
+}
+
+static NTSTATUS cow_map_hold(COW_FILE *node, PFILE_OBJECT file, BOOLEAN writable, ULONG64 size)
+{
+    NTSTATUS status = cow_map_call(file, CowPinMapping, writable ? COW_PIN_WRITE : 0, size);
+    if (!NT_SUCCESS(status)) return status;
+    ObReferenceObject(file);
+    if (writable) node->Writer = file;
+    else node->Reader = file;
+    return status;
+}
+
+static NTSTATUS cow_map_pages(ULONG size, ULONG protection, PVOID *section)
+{
+    LARGE_INTEGER length;
+    length.QuadPart = size;
+    return MmCreateSection(section, SECTION_ALL_ACCESS, NULL, &length, protection, SEC_COMMIT | SEC_NO_CHANGE,
+                           NULL, NULL);
+}
+
+/* Give a new section of this file its pages. On failure, cow_map_settle removes
+ * whatever no other section uses. */
+static NTSTATUS cow_map_prepare(COW_FILE *node, PFILE_OBJECT file, LONGLONG maximum, BOOLEAN writable, PULONG result)
+{
+    LONGLONG size;
+    NTSTATUS status = cow_map_query(file, &size);
+    if (!NT_SUCCESS(status)) return status;
+    LONGLONG want = maximum ? maximum : size;
+    if (!want) return STATUS_MAPPED_FILE_SIZE_ZERO;
+    if (want > COW_MAP_LIMIT) return STATUS_SECTION_TOO_BIG;
+    /* Views that are already mapped can't grow with the file. */
+    if (node->Master && want > node->Capacity) return STATUS_SECTION_NOT_EXTENDED;
+    if (want > size) {
+        if (!writable) return STATUS_SECTION_NOT_EXTENDED;
+        status = cow_map_call(file, CowSetEnd, 0, want);
+        if (!NT_SUCCESS(status)) return status;
+        size = want;
+    }
+    if (!node->Packet && !(node->Packet = cow_packet())) return STATUS_INSUFFICIENT_RESOURCES;
+
+    if (writable ? !node->Writer : !node->Master) {
+        status = cow_map_hold(node, file, writable, size);
+        if (!NT_SUCCESS(status)) return status;
+    }
+    if (!node->Master) {
+        /* Now that it is pinned, the file can't shrink. */
+        status = cow_map_size(file, &size);
+        if (!NT_SUCCESS(status)) return status;
+        if (want > size) return STATUS_SECTION_NOT_EXTENDED;
+        ULONG capacity = ROUND_TO_PAGES((ULONG)min(size, COW_MAP_LIMIT));
+        PVOID master;
+        status = cow_map_pages(capacity, PAGE_READWRITE, &master);
+        if (!NT_SUCCESS(status)) return status;
+        node->Master = master;
+        node->Capacity = capacity;
+        node->Area = ((PSECTION)master)->Segment->ControlArea;
+        status = cow_map_fill(node, file, (ULONG)min(size, capacity));
+        if (!NT_SUCCESS(status)) return status;
+    }
+    if (writable && !node->Shadow) {
+        /* No view could write until now, so the master is clean. */
+        PVOID shadow;
+        status = cow_map_pages(node->Capacity, PAGE_READWRITE, &shadow);
+        if (!NT_SUCCESS(status)) return status;
+        status = cow_map_copy(shadow, node->Master, 0, node->Capacity);
+        if (!NT_SUCCESS(status)) {
+            ObDereferenceObject(shadow);
+            return status;
+        }
+        node->Shadow = shadow;
+    }
+    *result = (ULONG)want;
+    return STATUS_SUCCESS;
+}
+
+/* Once no section or view is left, write back and let go of the file. The caller
+ * has its own reference to the node, and holds neither its lock nor the guard. */
+static VOID cow_map_settle(COW_FILE *node)
+{
+    PVOID master = NULL, shadow = NULL;
+    PFILE_OBJECT reader = NULL, writer = NULL;
+    COW_PACKET *packet = NULL;
+
+    KeAcquireGuardedMutex(&node->Lock);
+    /* Every kernel view is closed before the lock is released. */
+    if (!node->Sections && !(node->Area && node->Area->NumberOfMappedViews)) {
+        NTSTATUS status = cow_map_write_back(node, 0, node->Capacity);
+        if (!NT_SUCCESS(status))
+            DbgPrint("RBT CowFs: mapped data lost in the last write back: 0x%08lx\n", (ULONG)status);
+        if (node->Writer) cow_map_call(node->Writer, CowUnpinMapping, COW_PIN_WRITE, 0);
+        if (node->Reader) cow_map_call(node->Reader, CowUnpinMapping, 0, 0);
+        master = node->Master;
+        shadow = node->Shadow;
+        reader = node->Reader;
+        writer = node->Writer;
+        packet = node->Packet;
+        node->Master = node->Shadow = NULL;
+        node->Reader = node->Writer = NULL;
+        node->Area = NULL;
+        node->Capacity = 0;
+        node->Packet = NULL;
+    }
+    KeReleaseGuardedMutex(&node->Lock);
+
+    /* The last reference to a file closes it, which calls cow_detach. */
+    if (shadow) ObDereferenceObject(shadow);
+    if (master) ObDereferenceObject(master);
+    if (writer) ObDereferenceObject(writer);
+    if (reader) ObDereferenceObject(reader);
+    if (packet) ExFreePoolWithTag(packet, COW_TAG);
+}
+
+/* ---- Hooks of cow_volume.h ---- */
+
+/* The authority's file id does not tell the streams of a file apart. Only the
+ * unnamed stream, "file" or "file::$DATA", is tracked and can be mapped. */
+static BOOLEAN cow_map_unnamed(PCUNICODE_STRING name)
+{
+    ULONG count = name->Length / sizeof(WCHAR), start = count;
+    while (start && name->Buffer[start - 1] != L'\\') --start;
+    while (start < count && name->Buffer[start] != L':') ++start;
+    return start == count || start + 1 == count || name->Buffer[start + 1] == L':';
+}
+
+static NTSTATUS cow_attach(PFILE_OBJECT file, COW_OPEN *open, const COW_REPLY *reply)
+{
+    COW_FILE *found = NULL;
+    KIRQL irql;
+    open->Mapping = NULL;
+    if ((reply->Attributes & FILE_ATTRIBUTE_DIRECTORY) || !cow_map_unnamed(&file->FileName)) return STATUS_SUCCESS;
+
+    COW_FILE *fresh = ExAllocatePoolZero(NonPagedPool, sizeof(*fresh), COW_TAG);
+    if (!fresh) return STATUS_INSUFFICIENT_RESOURCES;
+    fresh->Id = reply->Id;
+    fresh->Volume = open->Volume;
+    KeInitializeGuardedMutex(&fresh->Lock);
+
+    KeAcquireSpinLock(&cow_map_guard, &irql);
+    for (PLIST_ENTRY link = cow_map_files.Flink; !found && link != &cow_map_files; link = link->Flink) {
+        COW_FILE *node = CONTAINING_RECORD(link, COW_FILE, Link);
+        if (node->Id == fresh->Id && node->Volume == fresh->Volume) found = node;
+    }
+    if (!found) {
+        found = fresh;
+        fresh = NULL;
+        InsertTailList(&cow_map_files, &found->Link);
+    }
+    ++found->References;
+    KeReleaseSpinLock(&cow_map_guard, irql);
+    if (fresh) ExFreePoolWithTag(fresh, COW_TAG);
+    open->Mapping = found;
+    return STATUS_SUCCESS;
+}
+
+/* A mapping references its file objects, so this one has no part in any. */
+static VOID cow_detach(PFILE_OBJECT file, COW_OPEN *open)
+{
+    COW_FILE *node = open->Mapping;
+    UNREFERENCED_PARAMETER(file);
+    open->Mapping = NULL;
+    if (node) cow_map_drop(node);
+}
+
+/* In cow_volume.h, after this file is included. */
+static NTSTATUS cow_transfer(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack);
+
+/* Does what cow_transfer does, in step with the file's views. All writes to a
+ * tracked file hold its lock, so none can slip past a master that is being filled.
+ * Without a master cow_transfer itself does them. Reads come here only while there
+ * may be dirty bytes. */
+static BOOLEAN cow_mapped_io(PIRP irp, PIO_STACK_LOCATION stack, COW_OPEN *open, NTSTATUS *result)
+{
+    COW_FILE *node = open->Mapping;
+    PFILE_OBJECT file = stack->FileObject;
+    BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
+    LONGLONG offset = write ? stack->Parameters.Write.ByteOffset.QuadPart : stack->Parameters.Read.ByteOffset.QuadPart;
+    ULONG length = write ? stack->Parameters.Write.Length : stack->Parameters.Read.Length, done = 0;
+    PUCHAR buffer;
+
+    if (!node || !length || !(open->Access & (write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA)))
+        return FALSE;
+    BOOLEAN append = write && (offset == -1 || !(open->Access & FILE_WRITE_DATA));
+    if (append) offset = 0;
+    if (offset < 0 || offset > MAXLONGLONG - length) return FALSE;
+
+    NTSTATUS status = cow_buffer(irp, length, &buffer);
+    if (!NT_SUCCESS(status)) {
+        *result = status;
+        return TRUE;
+    }
+
+    KeAcquireGuardedMutex(&node->Lock);
+    if (write ? !node->Master : !node->Shadow) {
+        if (write) *result = cow_transfer(open, irp, stack);
+        KeReleaseGuardedMutex(&node->Lock);
+        return write;
+    }
+    LONGLONG end = offset;
+    while (done < length) {
+        ULONG part = min(length - done, COW_MAP_WINDOW), moved;
+        LONGLONG at;
+        status = cow_map_move(file, write ? CowWrite : CowRead, append, offset + done, buffer + done, part,
+                              &moved, &at);
+        if (!NT_SUCCESS(status)) break;
+        /* If a write can't reach the pages, stop there although the file has the
+         * bytes: its views would otherwise be stale in silence. */
+        status = write ? cow_map_apply(node, at, buffer + done, moved)
+                       : cow_map_overlay(node, at, buffer + done, moved);
+        if (!NT_SUCCESS(status)) break;
+        done += moved;
+        end = at + moved;
+        if (moved < part) break;
+    }
+    KeReleaseGuardedMutex(&node->Lock);
+
+    if (!done) {
+        *result = NT_SUCCESS(status) ? STATUS_END_OF_FILE : status;
+        return TRUE;
+    }
+    if ((file->Flags & FO_SYNCHRONOUS_IO) && !(irp->Flags & IRP_PAGING_IO)) file->CurrentByteOffset.QuadPart = end;
+    irp->IoStatus.Information = done;
+    *result = STATUS_SUCCESS;
+    return TRUE;
+}
+
+static NTSTATUS cow_mapped_flush(PFILE_OBJECT file, COW_OPEN *open)
+{
+    COW_FILE *node = open->Mapping;
+    UNREFERENCED_PARAMETER(file);
+    if (!node) return STATUS_SUCCESS;
+    KeAcquireGuardedMutex(&node->Lock);
+    NTSTATUS status = cow_map_write_back(node, 0, node->Capacity);
+    KeReleaseGuardedMutex(&node->Lock);
+    return status;
+}
+
+/* ---- Hooks of the memory manager ---- */
+
+/* For NtCreateSection, which has checked the handle's own rights for this
+ * protection. The rights of the open bound those of every handle to it. */
+NTSTATUS RbtCreateCowSection(PVOID *result, ACCESS_MASK access, POBJECT_ATTRIBUTES attrs, PLARGE_INTEGER maximum,
+                             ULONG protection, ULONG allocation, PFILE_OBJECT file)
+{
+    COW_OPEN *open = cow_opened(file);
+    COW_FILE *node = open ? open->Mapping : NULL;
+    BOOLEAN writable = protection == PAGE_READWRITE;
+    LONGLONG limit = maximum ? maximum->QuadPart : 0;
+    LARGE_INTEGER ownerSize;
+    PVOID object;
+    ULONG size;
+
+    if (!node) return STATUS_INVALID_FILE_FOR_SECTION;
+    if ((allocation & ~SEC_NO_CHANGE) != SEC_COMMIT) return STATUS_INVALID_PARAMETER_6;
+    if (!writable && protection != PAGE_READONLY && protection != PAGE_WRITECOPY) return STATUS_INVALID_PAGE_PROTECTION;
+    if (limit < 0) return STATUS_INVALID_PARAMETER_4;
+    if (!(open->Access & FILE_READ_DATA) || (writable && !(open->Access & FILE_WRITE_DATA))) return STATUS_ACCESS_DENIED;
+
+    /* This reads the client's object attributes, so it comes before the lock. */
+    ownerSize.QuadPart = PAGE_SIZE;
+    NTSTATUS status = MmCreateSection(&object, access, attrs, &ownerSize, protection, SEC_COMMIT | SEC_NO_CHANGE,
+                                      NULL, NULL);
+    if (!NT_SUCCESS(status)) return status;
+    COW_SECTION *record = ExAllocatePoolZero(NonPagedPool, sizeof(*record), COW_TAG);
+    if (!record) {
+        ObDereferenceObject(object);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    KeAcquireGuardedMutex(&node->Lock);
+    status = cow_map_prepare(node, file, limit, writable, &size);
+    if (NT_SUCCESS(status)) {
+        ++node->Sections;
+        cow_map_publish(record, object, node, protection, size);
+        ((PSECTION)object)->SizeOfSection.QuadPart = size; /* For queries. */
+    }
+    KeReleaseGuardedMutex(&node->Lock);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(record, COW_TAG);
+        ObDereferenceObject(object);
+        cow_map_settle(node); /* The caller's file object keeps the node. */
+        return status;
+    }
+    *result = object;
+    return STATUS_SUCCESS;
+}
+
+/* The authority decides if this file may be run at all. If so, that is still not
+ * enough: the host makes only pages of the images packaged with this instance
+ * executable, so there is nothing here that could map the file. Say so, rather
+ * than run anything on the strength of its name or map it as data. */
+NTSTATUS RbtCowImageSection(PFILE_OBJECT file)
+{
+    COW_OPEN *open = cow_opened(file);
+    COW_FILE *node = open ? open->Mapping : NULL;
+    LONGLONG size;
+    if (!node) return STATUS_INVALID_FILE_FOR_SECTION;
+    if ((open->Access & (FILE_READ_DATA | FILE_EXECUTE)) != (FILE_READ_DATA | FILE_EXECUTE)) return STATUS_ACCESS_DENIED;
+
+    KeAcquireGuardedMutex(&node->Lock);
+    NTSTATUS status = cow_map_query(file, &size);
+    if (NT_SUCCESS(status)) status = cow_map_call(file, CowPinMapping, COW_PIN_IMAGE, size);
+    if (NT_SUCCESS(status)) {
+        cow_map_call(file, CowUnpinMapping, COW_PIN_IMAGE, 0);
+        status = STATUS_NOT_SUPPORTED;
+    }
+    KeReleaseGuardedMutex(&node->Lock);
+    if (status == STATUS_NOT_SUPPORTED)
+        DbgPrint("RBT CowFs: image authorized, but the host has no way to map it\n");
+    return status;
+}
+
+/* The caller's reference to the section keeps its record, and so the file's
+ * pages. A view then counts in the master's control area. */
+NTSTATUS RbtMapCowSection(PVOID object, PEPROCESS process, PVOID *base, ULONG_PTR zeroBits, SIZE_T commitSize,
+                          PLARGE_INTEGER offset, PSIZE_T viewSize, SECTION_INHERIT inherit, ULONG allocationType,
+                          ULONG protect)
+{
+    COW_SECTION section;
+    LONGLONG start = offset ? offset->QuadPart : 0;
+    if (!cow_map_record(object, NULL, &section) || !section.File) return STATUS_INVALID_PARAMETER_1;
+    if (allocationType & ~(MEM_TOP_DOWN | SEC_NO_CHANGE)) return STATUS_INVALID_PARAMETER_9;
+    if (protect != PAGE_READONLY && protect != PAGE_WRITECOPY &&
+        (protect != PAGE_READWRITE || section.Protection != PAGE_READWRITE)) return STATUS_SECTION_PROTECTION;
+    if (start & (MM_VIRTMEM_GRANULARITY - 1)) return STATUS_MAPPED_ALIGNMENT;
+    if (start < 0 || start >= section.Size || *viewSize > (SIZE_T)(section.Size - start)) return STATUS_INVALID_VIEW_SIZE;
+    ULONG length = *viewSize ? (ULONG)*viewSize : section.Size - (ULONG)start;
+    if (commitSize > length) return STATUS_INVALID_PARAMETER_5;
+
+    PVOID target = section.File->Master, copy = NULL;
+    LARGE_INTEGER at;
+    at.QuadPart = start;
+    if (protect == PAGE_WRITECOPY) {
+        COW_SECTION *record = ExAllocatePoolZero(NonPagedPool, sizeof(*record), COW_TAG);
+        if (!record) return STATUS_INSUFFICIENT_RESOURCES;
+        NTSTATUS status = cow_map_pages(length, PAGE_WRITECOPY, &copy);
+        if (NT_SUCCESS(status)) {
+            KeAcquireGuardedMutex(&section.File->Lock);
+            status = cow_map_copy(copy, target, (ULONG)start, ROUND_TO_PAGES(length));
+            KeReleaseGuardedMutex(&section.File->Lock);
+            if (!NT_SUCCESS(status)) ObDereferenceObject(copy);
+        }
+        if (!NT_SUCCESS(status)) {
+            ExFreePoolWithTag(record, COW_TAG);
+            return status;
+        }
+        cow_map_publish(record, copy, NULL, PAGE_WRITECOPY, length);
+        target = copy;
+        at.QuadPart = 0;
+    }
+
+    PVOID address = *base;
+    SIZE_T size = ROUND_TO_PAGES(length);
+    NTSTATUS status = MmMapViewOfSection(target, process, &address, zeroBits, 0, &at, &size, inherit,
+                                         allocationType, protect);
+    if (copy) ObDereferenceObject(copy); /* The view keeps its pages. */
+    if (!NT_SUCCESS(status)) return status;
+    *base = address;
+    *viewSize = size;
+    return status;
+}
+
+/* Called for every backing that the projection port releases. */
+VOID RbtReleaseCowSection(PCONTROL_AREA area)
+{
+    COW_SECTION *record = NULL;
+    KIRQL irql;
+    KeAcquireSpinLock(&cow_map_guard, &irql);
+    for (PLIST_ENTRY link = cow_map_sections.Flink; !record && link != &cow_map_sections; link = link->Flink) {
+        COW_SECTION *each = CONTAINING_RECORD(link, COW_SECTION, Link);
+        if (each->Area == area) record = each;
+    }
+    if (record) RemoveEntryList(&record->Link);
+    KeReleaseSpinLock(&cow_map_guard, irql);
+    if (!record) return;
+
+    COW_FILE *node = record->File;
+    ExFreePoolWithTag(record, COW_TAG);
+    if (!node) return;
+    KeAcquireGuardedMutex(&node->Lock);
+    --node->Sections;
+    KeReleaseGuardedMutex(&node->Lock);
+    cow_map_settle(node);
+    cow_map_drop(node);
+}
+
+/* Called after every user view of a section is gone, also at process exit. The
+ * area may no longer exist unless it is a master, which is kept by its file. */
+VOID RbtCowUnmapped(PCONTROL_AREA area)
+{
+    COW_FILE *node = cow_map_owner(area);
+    if (!node) return;
+    cow_map_settle(node);
+    cow_map_drop(node);
+}
+
+/* NtFlushVirtualMemory. FALSE if the address is not in a view of a CowFs file.
+ * No size means the rest of the view. The bytes reach the authority; making them
+ * durable is left to NtFlushBuffersFile, as on other NT volumes. */
+BOOLEAN RbtFlushCowView(PEPROCESS process, PVOID *base, PSIZE_T size, PIO_STATUS_BLOCK iosb, NTSTATUS *status)
+{
+    KAPC_STATE state;
+    COW_FILE *node = NULL;
+    BOOLEAN copy = FALSE, attached = process != PsGetCurrentProcess();
+    ULONG_PTR first = (ULONG_PTR)PAGE_ALIGN(*base), limit = 0;
+    ULONG_PTR last = *size ? (ULONG_PTR)*base + *size - 1 : first;
+    ULONG from = 0;
+
+    if (attached) KeStackAttachProcess(&process->Pcb, &state);
+    MmLockAddressSpace(&process->Vm);
+    PMMVAD vad = process->VmDeleted ? NULL : MiLocateAddress((PVOID)first);
+    if (vad && !MI_IS_MEMORY_AREA_VAD(vad) && !vad->u.VadFlags.PrivateMemory && vad->u.VadFlags.VadType == VadNone &&
+        vad->ControlArea && (first >> PAGE_SHIFT) >= vad->StartingVpn && (first >> PAGE_SHIFT) <= vad->EndingVpn) {
+        node = cow_map_owner(vad->ControlArea);
+        copy = !node && RbtCowCopyArea(vad->ControlArea);
+        limit = ((ULONG_PTR)vad->EndingVpn << PAGE_SHIFT) | (PAGE_SIZE - 1);
+        if (node) from = (ULONG)((vad->FirstPrototypePte - vad->ControlArea->Segment->PrototypePte) << PAGE_SHIFT) +
+                         (ULONG)(first - ((ULONG_PTR)vad->StartingVpn << PAGE_SHIFT));
+    }
+    MmUnlockAddressSpace(&process->Vm);
+    if (attached) KeUnstackDetachProcess(&state);
+    if (!node && !copy) return FALSE;
+
+    /* The node's reference is enough now. If the view goes away meanwhile, its
+     * release has written everything back. */
+    if (!*size) last = limit;
+    *status = last < first || last > limit ? STATUS_NOT_MAPPED_VIEW : STATUS_SUCCESS;
+    if (node) {
+        if (NT_SUCCESS(*status)) {
+            KeAcquireGuardedMutex(&node->Lock);
+            ULONG to = from + (ULONG)ROUND_TO_PAGES(last - first + 1);
+            *status = cow_map_write_back(node, from, min(to, node->Capacity));
+            KeReleaseGuardedMutex(&node->Lock);
+        }
+        cow_map_drop(node);
+    }
+    iosb->Status = *status;
+    iosb->Information = NT_SUCCESS(*status) ? last - first + 1 : 0;
+    *base = (PVOID)first;
+    return TRUE;
+}
+
+/* The caller holds the address creation lock. A view keeps the protection that
+ * it was mapped with: anything else could add a right that was never checked,
+ * and the host can't change the pages of a mapped view. */
+BOOLEAN RbtProtectCowView(PMMVAD vad, ULONG protection, PULONG old, NTSTATUS *status)
+{
+    if (vad->u.VadFlags.PrivateMemory || vad->u.VadFlags.VadType != VadNone || !vad->ControlArea) return FALSE;
+    COW_FILE *node = cow_map_owner(vad->ControlArea);
+    if (node) cow_map_drop(node);
+    else if (!RbtCowCopyArea(vad->ControlArea)) return FALSE;
+    *old = MmProtectToValue[vad->u.VadFlags.Protection];
+    *status = protection == *old ? STATUS_SUCCESS : STATUS_INVALID_PAGE_PROTECTION;
+    return TRUE;
+}
+
+/* ---- Snapshots for the kernel's own sections, such as win32k's fonts ---- */
+
+/* FALSE unless this is a mappable file opened for reading, below 4 GiB. */
+BOOLEAN RbtCowDataSize(PFILE_OBJECT file, PULONG length)
+{
+    const COW_OPEN *open = cow_opened(file);
+    LONGLONG size;
+    if (!open || !open->Mapping || !(open->Access & FILE_READ_DATA) ||
+        !NT_SUCCESS(cow_map_query(file, &size)) || size > MAXULONG) return FALSE;
+    *length = (ULONG)size;
+    return TRUE;
+}
+
+/* The buffer is resident kernel memory. */
+NTSTATUS RbtReadCowFile(PFILE_OBJECT file, PVOID buffer, ULONG length, PIO_STATUS_BLOCK iosb)
+{
+    const COW_OPEN *open = cow_opened(file);
+    COW_FILE *node = open ? open->Mapping : NULL;
+    NTSTATUS status = node ? STATUS_SUCCESS : STATUS_FILE_CLOSED;
+    ULONG done = 0;
+    if (node) {
+        KeAcquireGuardedMutex(&node->Lock);
+        while (done < length) {
+            PUCHAR bytes = (PUCHAR)buffer + done;
+            ULONG moved;
+            LONGLONG at;
+            status = cow_map_move(file, CowRead, FALSE, done, bytes, min(length - done, COW_MAP_WINDOW), &moved, &at);
+            if (NT_SUCCESS(status)) status = cow_map_overlay(node, at, bytes, moved);
+            if (!NT_SUCCESS(status)) break;
+            done += moved;
+        }
+        KeReleaseGuardedMutex(&node->Lock);
+    }
+    iosb->Status = status;
+    iosb->Information = done;
+    return status;
+}

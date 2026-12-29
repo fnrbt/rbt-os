@@ -1,0 +1,4 @@
+LIBRARY rbtshell.dll
+EXPORTS
+    ShellExecuteExW
+    ShellExecuteW

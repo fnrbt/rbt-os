@@ -1,0 +1,22 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateEventW
+    CreateFileW
+    CreateThread
+    DeleteCriticalSection
+    DeviceIoControl
+    DisableThreadLibraryCalls
+    EnterCriticalSection
+    FreeLibrary
+    FreeLibraryAndExitThread
+    GetCurrentThreadId
+    GetLastError
+    GetModuleHandleExW
+    GetTickCount
+    InitializeCriticalSection
+    LeaveCriticalSection
+    SetEvent
+    SetThreadPriority
+    Sleep
+    WaitForSingleObject

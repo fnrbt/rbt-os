@@ -1,0 +1,1204 @@
+// Storage, layouts, COM vtables and ABI thunks for D3d9.fs, which implements
+// everything. A thunk only widens its arguments to int64, adds &state, and makes
+// the user32 calls that the F# code asks for.
+//
+// By default this is all of the compact DLL. With D3D9_ENGINE it is the center of
+// the desktop DLL: textures.c, programs.c and engine.c add shaders, textures and
+// a renderer that executes every clear and draw at once.
+#define CONST_VTABLE
+#define INITGUID
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <stddef.h>
+#include "../win_protocol.h"
+#include "unsupported.h"
+
+int _fltused;
+#ifdef D3D9_ENGINE
+#include "textures.h"
+#include "programs.h"
+#include "engine.h"
+// Linked into this DLL: rbt_submit_desktop.c.
+BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
+#else
+__declspec(dllimport) BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
+#endif
+
+typedef IDirect3D9 Factory;
+typedef IDirect3DDevice9 Device;
+typedef IDirect3DVertexBuffer9 VertexBuffer;
+typedef IDirect3DIndexBuffer9 IndexBuffer;
+static const IDirect3D9Vtbl factoryMethods;
+static const IDirect3DDevice9Vtbl deviceMethods;
+static const IDirect3DVertexBuffer9Vtbl vertexMethods;
+static const IDirect3DIndexBuffer9Vtbl indexMethods;
+
+#define COUNT(a) (sizeof(a) / sizeof *(a))
+// D3d9.fs relies on this size. A transport may take more.
+enum { FrameBytes = 32768 };
+_Static_assert(FrameBytes <= WinGpuMaxBytes, "the transport takes a whole frame");
+
+#ifndef D3D9_ENGINE
+// Command templates encoded by the renderer's own codec at build time.
+struct Patch { USHORT offset; BYTE argument, size; };
+#include "d3d9-commands.inc"
+
+struct Template {
+    const BYTE *bytes;
+    const struct Patch *patches;
+    uint32_t size, patchCount, commands, reserved;
+};
+#define TEMPLATE(name) {name##Bytes, name##Patches, sizeof name##Bytes, COUNT(name##Patches), name##Commands, 0}
+static const struct Template templates[] = {
+    TEMPLATE(Header), TEMPLATE(Setup), TEMPLATE(Upload), TEMPLATE(FirstPass), TEMPLATE(NextPass),
+    TEMPLATE(Pipeline), TEMPLATE(Draw), TEMPLATE(Flush), TEMPLATE(CreateVertices), TEMPLATE(DestroyVertices),
+    TEMPLATE(CreateDepth), TEMPLATE(PlainFirstPass), TEMPLATE(PlainNextPass), TEMPLATE(PlainPipeline)
+};
+
+// Storage for vertex and index buffers, part of the zero-filled image.
+#ifndef D3D9_BUFFER_BYTES
+#define D3D9_BUFFER_BYTES 262144
+#endif
+
+enum { MaxRecords = 512, MaxPipelines = 128, MaxBuffers = 64 };
+
+// The compact PE has one thread, one window and no allocator. All storage is
+// static and never in the pixel grant. Vertices not uploaded yet grow down from
+// the end of frame; encoding writes commands from its start. The records of a
+// whole frame stay here until Present.
+static uint32_t frame[FrameBytes / 4];
+static _Alignas(16) BYTE arena[D3D9_BUFFER_BYTES];
+static struct Record { uint32_t words[12]; } records[MaxRecords];
+static struct Pipeline { int64_t key, handle, counted; } pipelines[MaxPipelines];
+#else
+// Vertex and index buffers live in one allocation that lasts as long as the
+// device. frame holds the vertices of one fixed-function packet.
+enum { MaxBuffers = 1024, ArenaBytes = 16 << 20 };
+static _Alignas(16) uint32_t frame[FrameBytes / 4];
+#endif
+
+static struct Buffer {
+    const void *vtable;
+    int64_t refs, bound, kind, offset, length, usage, format, pool, locks, live, reserved;
+} buffers[MaxBuffers];
+
+#ifdef D3D9_ENGINE
+// The states a block contains, one cell each, in a page of its own. D3d9.fs owns all but the
+// texture stage and sampler states, which exchange() moves to and from their owners.
+enum {
+    RenderStates = 210, StageCount = 8, StageStates = D3DTSS_CONSTANT + 1,
+    SamplerCount = 16, SamplerStates = D3DSAMP_DMAPOFFSET + 1,
+    CellStages = RenderStates,
+    CellSamplers = CellStages + StageCount * StageStates,
+    CellViewport = CellSamplers + SamplerCount * SamplerStates,
+    CellScissor = CellViewport + 6,
+    CellTransforms = CellScissor + 4,
+    CellFvf = CellTransforms + 3 * 16,
+    CellCount
+};
+struct StateBlock {
+    const void *vtable;
+    int64_t refs;
+    _Alignas(8) BYTE marks[CellCount];
+    _Alignas(8) DWORD values[CellCount];
+};
+#endif
+static Factory factory = {&factoryMethods};
+static Device device = {&deviceMethods};
+
+static const IID *const iids[] = {
+    &IID_IUnknown, &IID_IDirect3D9, &IID_IDirect3DDevice9,
+    &IID_IDirect3DResource9, &IID_IDirect3DVertexBuffer9, &IID_IDirect3DIndexBuffer9,
+#ifdef D3D9_ENGINE
+    &IID_IDirect3DStateBlock9
+#endif
+};
+enum { KindFactory = 1, KindDevice = 2, KindVertex = 4, KindIndex = 5, KindBlock = 6 };
+
+static const D3DCAPS9 caps = {
+    .DeviceType = D3DDEVTYPE_HAL,
+    .PresentationIntervals = D3DPRESENT_INTERVAL_IMMEDIATE,
+#ifdef D3D9_ENGINE
+    // No shader version is claimed. Shader model 3 objects can be created, but parts of
+    // the model are missing: vertex textures, integer constants, multiple targets.
+    // Neither are cube maps, mipmaps or lighting. The fixed-function pipeline has one
+    // texture stage, which can use any of a vertex's eight coordinate sets.
+    .VertexShaderVersion = D3DVS_VERSION(0, 0), .PixelShaderVersion = D3DPS_VERSION(0, 0),
+    .MaxVertexShaderConst = 256,
+    .DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX |
+               D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_HWRASTERIZATION | D3DDEVCAPS_PUREDEVICE,
+    .RasterCaps = D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SCISSORTEST,
+    .AlphaCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL | D3DPCMPCAPS_LESSEQUAL |
+                    D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL | D3DPCMPCAPS_GREATEREQUAL | D3DPCMPCAPS_ALWAYS,
+    .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA,
+    .TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+                         D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR,
+    .TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR | D3DPTADDRESSCAPS_CLAMP |
+                          D3DPTADDRESSCAPS_INDEPENDENTUV,
+    .MaxTextureWidth = 4096, .MaxTextureHeight = 4096, .MaxTextureAspectRatio = 4096,
+    .MaxTextureRepeat = 8192, .MaxAnisotropy = 1, .MaxVertexW = 1e10f,
+    .FVFCaps = 8, .MaxTextureBlendStages = 1, .MaxSimultaneousTextures = 1,
+    .TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
+                     D3DTEXOPCAPS_MODULATE,
+    .DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N |
+                 D3DDTCAPS_USHORT2N | D3DDTCAPS_USHORT4N | D3DDTCAPS_UDEC3 | D3DDTCAPS_DEC3N |
+                 D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4,
+    .MaxPrimitiveCount = 0xfffff, .MaxStreams = 16,
+    .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET,
+#else
+    .DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX,
+    .MaxPrimitiveCount = GpuVertexBytes / 96, .MaxStreams = 1,
+    .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET,
+    .RasterCaps = D3DPRASTERCAPS_ZTEST,
+#endif
+    .PrimitiveMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW |
+                         D3DPMISCCAPS_COLORWRITEENABLE | D3DPMISCCAPS_BLENDOP,
+    .ZCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL | D3DPCMPCAPS_LESSEQUAL |
+                D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL | D3DPCMPCAPS_GREATEREQUAL | D3DPCMPCAPS_ALWAYS,
+    .SrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR |
+                    D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
+                    D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR | D3DPBLENDCAPS_INVDESTCOLOR,
+    .DestBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR |
+                     D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
+                     D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR | D3DPBLENDCAPS_INVDESTCOLOR,
+    .ShadeCaps = D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_ALPHAGOURAUDBLEND,
+    .MaxVertexIndex = 0xfffff, .MaxStreamStride = 2048,
+    .NumberOfAdaptersInGroup = 1, .NumSimultaneousRTs = 1
+};
+
+// Everything D3d9.fs keeps between calls. Its field literals are these offsets.
+static struct State {
+    const struct Template *templates;
+    const BYTE *loadTags, *cullTags, *compareTags, *writeTags, *maskTags, *factorTags, *opTags;
+    uint32_t *frame;
+    BYTE *arena;
+    struct Buffer *buffers;
+    struct Record *records;
+    struct Pipeline *pipelines;
+    const D3DCAPS9 *caps;
+    Factory *factory;
+    Device *device;
+    const void *vtables[2];
+    const IID *const *iids;
+    int64_t factoryRefs, deviceRefs;
+    HWND window;
+    int64_t creationFlags, inScene, hasDepth, depthValid;
+    int64_t fvf, vertexSize, diffuseOffset, transformed;
+    int64_t recordCount, top, used, end, commands;
+    int64_t lastHandle, resources, confirmed;
+    int64_t arenaBytes;
+    int64_t stream, streamOffset, streamStride, indices;
+    int64_t viewX, viewY, viewW, viewH, minZ, maxZ;
+    int64_t cull, zEnable, zWrite, zFunc, lighting, blendEnable, srcBlend, destBlend, blendOp, colorWrite;
+    int64_t drawType, drawCount, drawNext, drawVertices, drawStride, drawIndices, drawIndexSize, drawBase;
+    int64_t args[16];
+    double composite[16];
+    uint32_t scratch[8];
+    uint32_t transforms[3][16];
+    int64_t pipelineCount, uploadEnd, vertexBuffer, vertexBufferSize, depthTexture, depthDefined;
+    int64_t full, backWidth, backHeight, targetWidth, targetHeight, alphaTest, targetDepth;
+    int64_t bufferLimit, packetVertices, clientWidth, clientHeight;
+    HWND focus;
+    int64_t lost;
+    int64_t saved[16];
+    uint32_t inertStates[210];
+    int64_t textured, texOffset, texChannels, packetStride;
+    // From here on for the desktop DLL only
+    int64_t scissorTest;
+    struct StateBlock *recording;
+    int64_t recordFailed; // A setter failed since BeginStateBlock.
+    int64_t targetStencil;
+    RECT scissor;
+} state = {
+#ifdef D3D9_ENGINE
+    .full = 1,
+#else
+    .templates = templates,
+    .loadTags = LoadTags, .cullTags = CullTags, .compareTags = CompareTags, .writeTags = WriteTags,
+    .maskTags = MaskTags, .factorTags = FactorTags, .opTags = OpTags,
+    .records = records, .pipelines = pipelines, .arena = arena, .arenaBytes = sizeof arena,
+    .backWidth = WinCompactWidth, .backHeight = WinCompactHeight,
+#endif
+    .frame = frame, .buffers = buffers, .bufferLimit = MaxBuffers,
+    .caps = &caps, .factory = &factory, .device = &device,
+    .vtables = {&vertexMethods, &indexMethods}, .iids = iids
+};
+
+// The layouts D3d9.fs relies on.
+#define AT(type, field, at) _Static_assert(offsetof(type, field) == (at), #type "." #field)
+_Static_assert(sizeof(struct Buffer) == 96, "buffers");
+AT(struct Buffer, offset, 32);
+AT(struct Buffer, live, 80);
+AT(struct State, frame, 64);
+AT(struct State, arena, 72);
+AT(struct State, buffers, 80);
+AT(struct State, pipelines, 96);
+AT(struct State, vtables, 128);
+AT(struct State, iids, 144);
+AT(struct State, window, 168);
+AT(struct State, depthValid, 200);
+AT(struct State, transformed, 232);
+AT(struct State, commands, 272);
+AT(struct State, arenaBytes, 304);
+AT(struct State, indices, 336);
+AT(struct State, viewX, 344);
+AT(struct State, maxZ, 384);
+AT(struct State, colorWrite, 464);
+_Static_assert(offsetof(struct State, drawType) - offsetof(struct State, viewX) == sizeof state.saved,
+               "saved states");
+AT(struct State, drawBase, 528);
+AT(struct State, args, 536);
+AT(struct State, composite, 664);
+AT(struct State, scratch, 792);
+AT(struct State, transforms, 824);
+AT(struct State, pipelineCount, 1016);
+AT(struct State, uploadEnd, 1024);
+AT(struct State, vertexBuffer, 1032);
+AT(struct State, vertexBufferSize, 1040);
+AT(struct State, depthTexture, 1048);
+AT(struct State, depthDefined, 1056);
+AT(struct State, full, 1064);
+AT(struct State, backHeight, 1080);
+AT(struct State, targetWidth, 1088);
+AT(struct State, alphaTest, 1104);
+AT(struct State, targetDepth, 1112);
+AT(struct State, bufferLimit, 1120);
+AT(struct State, packetVertices, 1128);
+AT(struct State, clientHeight, 1144);
+AT(struct State, focus, 1152);
+AT(struct State, lost, 1160);
+AT(struct State, saved, 1168);
+AT(struct State, inertStates, 1296);
+AT(struct State, textured, 2136);
+AT(struct State, packetStride, 2160);
+AT(struct State, scissorTest, 2168);
+AT(struct State, recording, 2176);
+AT(struct State, targetStencil, 2192);
+AT(struct State, scissor, 2200);
+_Static_assert(sizeof(RECT) == 16, "RECT");
+#ifdef D3D9_ENGINE
+AT(struct StateBlock, refs, 8);
+AT(struct StateBlock, marks, 16);
+AT(struct StateBlock, values, 776);
+_Static_assert(RenderStates == COUNT(state.inertStates) && CellViewport == 698 && CellScissor == 704 &&
+               CellTransforms == 708 && CellFvf == 756, "state block cells");
+#endif
+AT(D3DPRESENT_PARAMETERS, SwapEffect, 24);
+AT(D3DPRESENT_PARAMETERS, hDeviceWindow, 32);
+AT(D3DPRESENT_PARAMETERS, Windowed, 40);
+AT(D3DPRESENT_PARAMETERS, AutoDepthStencilFormat, 48);
+AT(D3DPRESENT_PARAMETERS, Flags, 52);
+AT(D3DPRESENT_PARAMETERS, PresentationInterval, 60);
+AT(D3DDEVICE_CREATION_PARAMETERS, hFocusWindow, 8);
+AT(D3DDEVICE_CREATION_PARAMETERS, BehaviorFlags, 16);
+AT(D3DVERTEXBUFFER_DESC, Size, 16);
+AT(D3DVERTEXBUFFER_DESC, FVF, 20);
+AT(D3DINDEXBUFFER_DESC, Size, 16);
+AT(D3DVIEWPORT9, MinZ, 16);
+_Static_assert(sizeof(D3DMATRIX) == 64 && sizeof(D3DRECT) == 16, "Direct3D layouts");
+
+#ifndef D3D9_ENGINE
+AT(struct Template, patches, 8);
+AT(struct Template, size, 16);
+AT(struct Template, commands, 24);
+_Static_assert(sizeof(struct Template) == 32 && COUNT(templates) == 14, "templates");
+_Static_assert(sizeof(struct Patch) == 4 && offsetof(struct Patch, size) == 3, "patches");
+_Static_assert(sizeof(struct Record) == 48 && sizeof(struct Pipeline) == 24, "tables");
+_Static_assert(GpuWidth == WinCompactWidth && GpuHeight == WinCompactHeight &&
+               GpuVertexBytes == 65536 && WinCompactWidth == 320 && WinCompactHeight == 200,
+               "generated target matches the window");
+_Static_assert(GpuColor == 0 && GpuColorView == 1 && GpuVertexShader == 2 && GpuFragmentShader == 3 &&
+               GpuHandles == 4, "setup handles");
+// Space is counted for passes with depth, whether or not they use it.
+_Static_assert(sizeof PlainFirstPassBytes <= sizeof FirstPassBytes &&
+               sizeof PlainNextPassBytes <= sizeof NextPassBytes &&
+               sizeof PlainPipelineBytes <= sizeof PipelineBytes, "templates without depth are no larger");
+// The largest draw, split into uploads, must fit an empty frame: its records in
+// the table, and its commands in the one batch that renders the frame.
+enum {
+    UploadOverhead = 20 + sizeof HeaderBytes + sizeof SetupBytes + sizeof DestroyVerticesBytes +
+                     sizeof CreateVerticesBytes + sizeof UploadBytes
+};
+_Static_assert(UploadOverhead + 96 <= FrameBytes, "an upload holds a triangle");
+enum {
+    UploadTriangles = (FrameBytes - UploadOverhead) / 96,
+    LargestDrawRecords = (GpuVertexBytes / 96 + UploadTriangles - 1) / UploadTriangles
+};
+_Static_assert(1 + LargestDrawRecords <= MaxRecords &&
+               UploadOverhead + sizeof CreateDepthBytes + sizeof FirstPassBytes + sizeof FlushBytes +
+               sizeof PipelineBytes + LargestDrawRecords * sizeof DrawBytes <= FrameBytes,
+               "a frame holds the largest draw");
+#endif
+
+#define P(pointer) ((int64_t)(uintptr_t)(pointer))
+#define U(value) ((int64_t)(uint32_t)(value))
+#define I(value) ((int64_t)(int32_t)(value))
+#define S P(&state)
+
+// D3d9.fs exports.
+int32_t D3d9Encode(int64_t, int64_t);
+int32_t D3d9Submitted(int64_t, int64_t, int64_t);
+int32_t D3d9DrawStep(int64_t);
+int32_t D3d9CreateBuffer(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9Lock(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9Unlock(int64_t);
+int32_t D3d9BufferDesc(int64_t, int64_t);
+int32_t D3d9SetStream(int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9GetStream(int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9SetIndices(int64_t, int64_t);
+int32_t D3d9GetIndices(int64_t, int64_t);
+int32_t D3d9DrawUP(int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9DrawIndexedUP(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9DrawPrimitive(int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9DrawIndexed(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9Clear(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ClearStep(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void D3d9RestorePass(int64_t);
+void D3d9SetTarget(int64_t, int64_t, int64_t);
+int32_t D3d9CopyOut(int64_t, int64_t, int64_t);
+int32_t D3d9SetRenderState(int64_t, int64_t, int64_t);
+int32_t D3d9GetRenderState(int64_t, int64_t, int64_t);
+int32_t D3d9SetFVF(int64_t, int64_t);
+int32_t D3d9GetFVF(int64_t, int64_t);
+int32_t D3d9SetViewport(int64_t, int64_t);
+int32_t D3d9GetViewport(int64_t, int64_t);
+int32_t D3d9SetTransform(int64_t, int64_t, int64_t);
+int32_t D3d9GetTransform(int64_t, int64_t, int64_t);
+int32_t D3d9MultiplyTransform(int64_t, int64_t, int64_t);
+int32_t D3d9BindNothing(int64_t, int64_t);
+int32_t D3d9GetNothing(int64_t, int64_t);
+int32_t D3d9SetSoftwareVP(int64_t, int64_t);
+int32_t D3d9BeginScene(int64_t);
+int32_t D3d9EndScene(int64_t);
+int32_t D3d9CheckPresent(int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9CooperativeLevel(int64_t, int64_t);
+int64_t D3d9AddRef(int64_t, int64_t, int64_t);
+int64_t D3d9Release(int64_t, int64_t, int64_t);
+int32_t D3d9Query(int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9GetParent(int64_t, int64_t, int64_t);
+int64_t D3d9CreateFactory(int64_t, int64_t);
+int32_t D3d9CheckType(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9CheckFormat(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9CheckSamples(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9CheckDepth(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9GetCaps(int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9CreateDevice(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9Reset(int64_t, int64_t);
+int32_t D3d9GetCreation(int64_t, int64_t);
+int32_t D3d9SetScissor(int64_t, int64_t);
+int32_t D3d9GetScissor(int64_t, int64_t);
+void D3d9RecordCell(int64_t, int64_t, int64_t);
+int32_t D3d9RecordRenderState(int64_t, int64_t, int64_t);
+int32_t D3d9RecordFVF(int64_t, int64_t);
+int32_t D3d9RecordViewport(int64_t, int64_t);
+int32_t D3d9RecordScissor(int64_t, int64_t);
+int32_t D3d9RecordTransform(int64_t, int64_t, int64_t);
+int32_t D3d9ApplyBlock(int64_t, int64_t);
+int32_t D3d9CaptureBlock(int64_t, int64_t);
+
+// --- submission ---------------------------------------------------------------
+
+enum { NeedFlush = 1 };
+
+#ifdef D3D9_ENGINE
+// The window that receives GPU work, kept until the final release has cleaned up,
+// and whether there is anything to clean up.
+static HWND submitWindow;
+static BOOL live;
+
+UINT64 D3d9NextHandle(void) { return (UINT64)++state.lastHandle; }
+IDirect3DDevice9 *D3d9Device(void) { return &device; }
+int64_t D3d9State(void) { return S; }
+
+// For the engine: the scissor rectangle as the application set it, or FALSE if the test is off.
+BOOL D3d9Scissor(RECT *out)
+{
+    if (!out || !state.scissorTest) return FALSE;
+    *out = state.scissor;
+    return TRUE;
+}
+
+// A pure device refuses to return most state, but not interfaces.
+BOOL D3d9Pure(void) { return (state.creationFlags & D3DCREATE_PUREDEVICE) != 0; }
+
+// While a state block is being recorded, setters change only the block. One that fails, or
+// that sets what blocks cannot hold, makes EndStateBlock fail: applications rarely check
+// setters, and must not get a block that silently lacks something.
+static HRESULT recorded(HRESULT hr)
+{
+    if (FAILED(hr)) state.recordFailed = TRUE;
+    return hr;
+}
+#define RECORD(call) do { if (state.recording) return recorded(call); } while (0)
+
+BOOL D3d9RefuseRecording(void)
+{
+    if (!state.recording) return FALSE;
+    state.recordFailed = TRUE;
+    return TRUE;
+}
+#define NOT_RECORDED() do { if (D3d9RefuseRecording()) return D3DERR_NOTAVAILABLE; } while (0)
+
+static int64_t stageCell(DWORD stage, DWORD type) { return CellStages + (int64_t)stage * StageStates + type; }
+static int64_t samplerCell(DWORD stage, DWORD type) { return CellSamplers + (int64_t)stage * SamplerStates + type; }
+
+BOOL D3d9RecordSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD value)
+{
+    if (!state.recording) return FALSE;
+    D3d9RecordCell(S, samplerCell(stage, (DWORD)key), U(value));
+    return TRUE;
+}
+
+static void discardRecording(void)
+{
+    if (state.recording) VirtualFree(state.recording, 0, MEM_RELEASE);
+    state.recording = NULL;
+}
+
+HRESULT D3d9Send(const UINT *data, UINT byteCount)
+{
+    return submitWindow && RbtSubmitGpu(submitWindow, data, byteCount) ? D3D_OK : D3DERR_DEVICELOST;
+}
+
+// Call after anything that may have dropped the last device reference. That can
+// be the release of any object, since each holds one.
+static void retire(void)
+{
+    if (!live || state.deviceRefs) return;
+    live = FALSE; // What this calls may release references again.
+    discardRecording();
+    ProgramReset();
+    TexShutdown();
+    EngineShutdown();
+    if (state.arena) VirtualFree(state.arena, 0, MEM_RELEASE);
+    state.arena = NULL;
+    state.arenaBytes = 0;
+    submitWindow = NULL;
+}
+
+ULONG D3d9DeviceRef(BOOL add)
+{
+    if (add) return (ULONG)D3d9AddRef(S, P(&device), KindDevice);
+    const ULONG refs = (ULONG)D3d9Release(S, P(&device), KindDevice);
+    retire();
+    return refs;
+}
+
+// Rendering is synchronous: whatever became of it, the renderer is done with the
+// textures it used.
+static HRESULT rendered(HRESULT hr)
+{
+    TexFrameDone();
+    return hr;
+}
+
+// Every successful SetRenderTarget resets the viewport and scissor rectangle, even for the
+// same target.
+void D3d9TargetChanged(UINT width, UINT height) { D3d9SetTarget(S, U(width), U(height)); }
+
+// A clear asks what depth surface there is, if any. Draws need not: Engine.fs resolves the
+// targets of each one itself.
+static HRESULT syncDepth(void)
+{
+    UINT64 color = 0, depth = UINT64_MAX;
+    UINT width = 0, height = 0;
+    if (state.lost) return D3DERR_DEVICELOST;
+    D3DFORMAT format = D3DFMT_UNKNOWN;
+    HRESULT hr = TexTargets(&color, &depth, &width, &height);
+    if (SUCCEEDED(hr)) hr = TexDepthFormat(&format);
+    if (FAILED(hr)) return hr;
+    state.targetDepth = depth != UINT64_MAX;
+    state.targetStencil = format == D3DFMT_D24S8;
+    return D3D_OK;
+}
+
+// Draw the fixed-function vertices that D3d9.fs has left in frame. Clears have their own call.
+static HRESULT submit(BOOL) { return rendered(EngineDrawFixed(FALSE)); }
+
+// Engine.fs evaluates the texture stages. It fails for what it cannot draw.
+static HRESULT prepareFixed(void)
+{
+    IDirect3DBaseTexture9 *texture = NULL;
+    const HRESULT hr = TexDeviceGetTexture(&device, 0, &texture);
+    if (FAILED(hr)) return hr;
+    if (texture) texture->lpVtbl->Release(texture); // Still bound
+    return EnginePrepareFixed(texture != NULL);
+}
+
+// ProgramDraw also unbinds what a UP draw must leave unset.
+static HRESULT drawProgram(D3DPRIMITIVETYPE type, INT base, UINT low, UINT vertices, UINT start, UINT count,
+                           BOOL indexed, const void *up, UINT stride, const void *indices, D3DFORMAT format)
+{
+    static struct ProgramPacket packet;
+    if (!state.inScene) return D3DERR_INVALIDCALL;
+    const HRESULT hr = ProgramDraw(type, base, low, vertices, start, count, indexed, up, stride, indices, format,
+                                   &packet);
+    return SUCCEEDED(hr) ? rendered(EngineDraw(&packet)) : hr;
+}
+#define DRAW_PROGRAM(...) do { \
+        if (ProgramActive()) return drawProgram(__VA_ARGS__); \
+        const HRESULT ready = prepareFixed(); \
+        if (FAILED(ready)) return ready; \
+    } while (0)
+#else
+static void retire(void) {}
+#define DRAW_PROGRAM(...) ((void)0)
+#define RECORD(call) ((void)0)
+#define NOT_RECORDED() ((void)0)
+
+// Render and present the whole frame, or only upload its pending vertices.
+static HRESULT submit(BOOL present)
+{
+    const UINT size = (UINT)D3d9Encode(S, present);
+    return D3d9Submitted(S, RbtSubmitGpu(state.window, frame, size), present);
+}
+#endif
+
+// Continue a draw whose vertices need more than one upload, or packet. Each step
+// takes at least one more triangle, so this ends.
+static HRESULT finishDraw(HRESULT hr)
+{
+    while (hr == NeedFlush) {
+        hr = submit(FALSE);
+        if (SUCCEEDED(hr)) hr = D3d9DrawStep(S);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI clear(Device *, DWORD count, const D3DRECT *rects, DWORD flags,
+                            D3DCOLOR fill, float z, [[maybe_unused]] DWORD stencil)
+{
+    const union { float f; uint32_t u; } depth = {.f = z};
+#ifdef D3D9_ENGINE
+    HRESULT hr = syncDepth();
+    if (FAILED(hr)) return hr;
+    hr = D3d9Clear(S, U(count), P(rects), U(flags), U(fill), U(depth.u));
+    if (hr == D3D_OK) return rendered(EngineClear(flags, fill, z, stencil));
+    while (hr == NeedFlush) {
+        hr = D3d9ClearStep(S, U(count), P(rects), U(flags), U(fill), U(depth.u));
+        if (hr != NeedFlush) break;
+        hr = rendered(EngineDrawFixed(TRUE));
+        D3d9RestorePass(S);
+        if (SUCCEEDED(hr)) hr = NeedFlush;
+    }
+    return hr;
+#else
+    for (;;) {
+        HRESULT hr = D3d9Clear(S, U(count), P(rects), U(flags), U(fill), U(depth.u));
+        if (hr != NeedFlush) return hr;
+        hr = submit(FALSE);
+        if (FAILED(hr)) return hr;
+    }
+#endif
+}
+
+static HRESULT WINAPI present(Device *, const RECT *src, const RECT *dst, HWND override, const RGNDATA *dirty)
+{
+    const HRESULT hr = D3d9CheckPresent(S, P(src), P(dst), P(override), P(dirty));
+    if (FAILED(hr)) return hr;
+#ifdef D3D9_ENGINE
+    return rendered(EnginePresent());
+#else
+    // A failed upload fails the Present, and loses the frame in the same way.
+    if (hr == NeedFlush && FAILED(submit(FALSE))) return D3d9Submitted(S, FALSE, TRUE);
+    return submit(TRUE);
+#endif
+}
+
+static HRESULT WINAPI drawUP(Device *, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride)
+{
+    DRAW_PROGRAM(type, 0, 0, 0, 0, count, FALSE, data, stride, NULL, D3DFMT_UNKNOWN);
+    return finishDraw(D3d9DrawUP(S, U(type), U(count), P(data), U(stride)));
+}
+
+static HRESULT WINAPI drawIndexedUP(Device *, D3DPRIMITIVETYPE type, UINT low, UINT vertices, UINT count,
+                                    const void *indices, D3DFORMAT format, const void *data, UINT stride)
+{
+    DRAW_PROGRAM(type, 0, low, vertices, 0, count, TRUE, data, stride, indices, format);
+    return finishDraw(D3d9DrawIndexedUP(S, U(type), U(low), U(vertices), U(count), P(indices), U(format),
+                                        P(data), U(stride)));
+}
+
+static HRESULT WINAPI drawPrimitive(Device *, D3DPRIMITIVETYPE type, UINT start, UINT count)
+{
+    DRAW_PROGRAM(type, 0, 0, 0, start, count, FALSE, NULL, 0, NULL, D3DFMT_UNKNOWN);
+    return finishDraw(D3d9DrawPrimitive(S, U(type), U(start), U(count)));
+}
+
+static HRESULT WINAPI drawIndexed(Device *, D3DPRIMITIVETYPE type, INT base, UINT low, UINT vertices,
+                                  UINT start, UINT count)
+{
+    DRAW_PROGRAM(type, base, low, vertices, start, count, TRUE, NULL, 0, NULL, D3DFMT_UNKNOWN);
+    return finishDraw(D3d9DrawIndexed(S, U(type), I(base), U(low), U(vertices), U(start), U(count)));
+}
+
+// --- IDirect3D9 ---------------------------------------------------------------
+
+IDirect3D9 *WINAPI Direct3DCreate9(UINT version)
+{
+    return (IDirect3D9 *)(uintptr_t)D3d9CreateFactory(S, U(version));
+}
+
+#define UNKNOWN(prefix, type, kind) \
+    static HRESULT WINAPI prefix##Query(type *self, REFIID iid, void **out) \
+    { return D3d9Query(S, P(self), kind, P(iid), P(out)); } \
+    static ULONG WINAPI prefix##AddRef(type *self) { return (ULONG)D3d9AddRef(S, P(self), kind); } \
+    static ULONG WINAPI prefix##Release(type *self) \
+    { \
+        const ULONG refs = (ULONG)D3d9Release(S, P(self), kind); \
+        retire(); \
+        return refs; \
+    }
+UNKNOWN(factory, Factory, KindFactory)
+UNKNOWN(device, Device, KindDevice)
+UNKNOWN(vertex, VertexBuffer, KindVertex)
+UNKNOWN(index, IndexBuffer, KindIndex)
+
+static HRESULT WINAPI checkType(Factory *, UINT adapter, D3DDEVTYPE type, D3DFORMAT display,
+                                D3DFORMAT buffer, BOOL windowed)
+{
+    return D3d9CheckType(S, U(adapter), U(type), U(display), U(buffer), U(windowed));
+}
+
+static HRESULT WINAPI checkFormat(Factory *, UINT adapter, D3DDEVTYPE type, D3DFORMAT display,
+                                  DWORD usage, D3DRESOURCETYPE resource, D3DFORMAT format)
+{
+    const HRESULT hr = D3d9CheckFormat(S, U(adapter), U(type), U(display), U(usage), U(resource), U(format));
+#ifdef D3D9_ENGINE
+    // That covers the swap chain. textures.c knows the rest, for the same adapter.
+    if (FAILED(hr) && SUCCEEDED(D3d9CheckType(S, U(adapter), U(type), U(display), U(display), TRUE)) &&
+        TexFormat(resource, format, usage)) return D3D_OK;
+#endif
+    return hr;
+}
+
+static HRESULT WINAPI checkSamples(Factory *, UINT adapter, D3DDEVTYPE type, D3DFORMAT format,
+                                   BOOL windowed, D3DMULTISAMPLE_TYPE samples, DWORD *levels)
+{
+    return D3d9CheckSamples(S, U(adapter), U(type), U(format), U(windowed), U(samples), P(levels));
+}
+
+static HRESULT WINAPI checkDepth(Factory *, UINT adapter, D3DDEVTYPE type,
+                                 D3DFORMAT display, D3DFORMAT buffer, D3DFORMAT z)
+{
+    return D3d9CheckDepth(S, U(adapter), U(type), U(display), U(buffer), U(z));
+}
+
+static HRESULT WINAPI getCaps(Factory *, UINT adapter, D3DDEVTYPE type, D3DCAPS9 *out)
+{
+    return D3d9GetCaps(S, U(adapter), U(type), P(out), sizeof *out);
+}
+
+static UINT WINAPI adapterCount(Factory *) { return 1; }
+static HRESULT WINAPI registerSoftware(Factory *, void *) { return D3DERR_NOTAVAILABLE; }
+
+#ifdef D3D9_ENGINE
+// A back buffer without a size takes that of the client area.
+static void measure(HWND window)
+{
+    RECT client = {0, 0, 0, 0};
+    if (!window || !GetClientRect(window, &client)) client.right = client.bottom = 0;
+    state.clientWidth = client.right;
+    state.clientHeight = client.bottom;
+}
+
+// Create the back buffer that D3d9.fs has accepted. Until this succeeds, only
+// another Reset is possible.
+static HRESULT startTargets(const D3DPRESENT_PARAMETERS *pp)
+{
+    const UINT width = pp->BackBufferWidth, height = pp->BackBufferHeight;
+    const D3DFORMAT depth = pp->EnableAutoDepthStencil ? pp->AutoDepthStencilFormat : D3DFMT_UNKNOWN;
+    ProgramReset();
+    HRESULT hr = TexReset(&device, width, height, pp->BackBufferFormat, depth);
+    if (SUCCEEDED(hr)) hr = EngineReset(width, height, depth);
+    state.lost = FAILED(hr);
+    return hr;
+}
+
+static HRESULT WINAPI createDevice(Factory *, UINT adapter, D3DDEVTYPE type, HWND focus,
+                                   DWORD flags, D3DPRESENT_PARAMETERS *pp, Device **out)
+{
+    const HWND window = pp && pp->hDeviceWindow ? pp->hDeviceWindow : focus;
+    measure(window);
+    HRESULT hr = D3d9CreateDevice(S, U(adapter), U(type), P(window), IsWindow(window), U(flags), P(pp), P(out));
+    if (FAILED(hr)) return hr;
+    live = TRUE;
+    submitWindow = window;
+    state.focus = focus;
+    state.arena = VirtualAlloc(NULL, ArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    state.arenaBytes = state.arena ? ArenaBytes : 0;
+    hr = state.arena ? startTargets(pp) : E_OUTOFMEMORY;
+    if (FAILED(hr)) {
+        *out = NULL;
+        deviceRelease(&device);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI reset(Device *, D3DPRESENT_PARAMETERS *pp)
+{
+    measure(state.window);
+    const HRESULT hr = D3d9Reset(S, P(pp));
+    if (SUCCEEDED(hr)) {
+        // Finished state blocks hold no resources, so they survive.
+        discardRecording();
+        return startTargets(pp);
+    }
+    // Even a refused Reset loses the device, and ends any scene, until one succeeds.
+    state.lost = TRUE;
+    state.inScene = FALSE;
+    return hr;
+}
+
+// What is not known, such as the PCI identity, is zero.
+static const D3DADAPTER_IDENTIFIER9 adapterIdentity = {
+    .Driver = "d3d9.dll", .Description = "RBT Direct3D 9", .DeviceName = "\\\\.\\DISPLAY1"
+};
+
+static HRESULT WINAPI identifier(Factory *, UINT adapter, DWORD flags, D3DADAPTER_IDENTIFIER9 *out)
+{
+    if (adapter || (flags & ~(DWORD)D3DENUM_WHQL_LEVEL)) return D3DERR_INVALIDCALL;
+    return D3d9CopyOut(P(out), P(&adapterIdentity), sizeof adapterIdentity);
+}
+
+// Only the current mode: there is no full screen. Refresh rate 0 is the default one.
+static HRESULT WINAPI displayMode(Factory *, UINT adapter, D3DDISPLAYMODE *out)
+{
+    if (adapter || !out) return D3DERR_INVALIDCALL;
+    const int width = GetSystemMetrics(SM_CXSCREEN), height = GetSystemMetrics(SM_CYSCREEN);
+    if (width <= 0 || height <= 0) return D3DERR_NOTAVAILABLE;
+    out->Width = (UINT)width;
+    out->Height = (UINT)height;
+    out->RefreshRate = 0;
+    out->Format = D3DFMT_X8R8G8B8;
+    return D3D_OK;
+}
+
+static UINT WINAPI modeCount(Factory *, UINT adapter, D3DFORMAT format)
+{
+    return adapter == 0 && format == D3DFMT_X8R8G8B8;
+}
+
+static HRESULT WINAPI enumModes(Factory *self, UINT adapter, D3DFORMAT format, UINT mode, D3DDISPLAYMODE *out)
+{
+    return mode < modeCount(self, adapter, format) ? displayMode(self, adapter, out) : D3DERR_INVALIDCALL;
+}
+
+static HMONITOR WINAPI monitor(Factory *, UINT adapter)
+{
+    return adapter ? NULL : MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+
+// Presenting ignores alpha.
+static HRESULT WINAPI conversion(Factory *, UINT adapter, D3DDEVTYPE type, D3DFORMAT from, D3DFORMAT to)
+{
+    if (adapter) return D3DERR_INVALIDCALL;
+    return type == D3DDEVTYPE_HAL && to == D3DFMT_X8R8G8B8 && (from == to || from == D3DFMT_A8R8G8B8)
+        ? D3D_OK : D3DERR_NOTAVAILABLE;
+}
+#else
+static HRESULT WINAPI createDevice(Factory *, UINT adapter, D3DDEVTYPE type, HWND focus,
+                                   DWORD flags, D3DPRESENT_PARAMETERS *pp, Device **out)
+{
+    return D3d9CreateDevice(S, U(adapter), U(type), P(focus), IsWindow(focus), U(flags), P(pp), P(out));
+}
+
+static HRESULT WINAPI reset(Device *, D3DPRESENT_PARAMETERS *pp) { return D3d9Reset(S, P(pp)); }
+static UINT WINAPI modeCount(Factory *, UINT, D3DFORMAT) { return 0; }
+static HMONITOR WINAPI monitor(Factory *, UINT) { return NULL; }
+static HRESULT WINAPI identifier(Factory *, UINT, DWORD, D3DADAPTER_IDENTIFIER9 *) { return D3DERR_NOTAVAILABLE; }
+static HRESULT WINAPI enumModes(Factory *, UINT, D3DFORMAT, UINT, D3DDISPLAYMODE *) { return D3DERR_INVALIDCALL; }
+static HRESULT WINAPI displayMode(Factory *, UINT, D3DDISPLAYMODE *) { return D3DERR_NOTAVAILABLE; }
+static HRESULT WINAPI conversion(Factory *, UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT) { return D3DERR_NOTAVAILABLE; }
+#endif
+
+static const IDirect3D9Vtbl factoryMethods = {
+    .QueryInterface = factoryQuery, .AddRef = factoryAddRef, .Release = factoryRelease,
+    .RegisterSoftwareDevice = registerSoftware, .GetAdapterCount = adapterCount,
+    .GetAdapterIdentifier = identifier, .GetAdapterModeCount = modeCount,
+    .EnumAdapterModes = enumModes, .GetAdapterDisplayMode = displayMode,
+    .CheckDeviceType = checkType, .CheckDeviceFormat = checkFormat,
+    .CheckDeviceMultiSampleType = checkSamples, .CheckDepthStencilMatch = checkDepth,
+    .CheckDeviceFormatConversion = conversion, .GetDeviceCaps = getCaps,
+    .GetAdapterMonitor = monitor, .CreateDevice = createDevice,
+};
+
+// --- vertex and index buffers ---------------------------------------------------
+
+// Buffers have no private data. Priorities apply to managed video memory, of
+// which there is none, so SetPriority reports the previous priority of zero.
+#define BUFFER(prefix, type, descType) \
+    static HRESULT WINAPI prefix##Device(type *, Device **out) \
+    { return D3d9GetParent(S, KindDevice, P(out)); } \
+    static HRESULT WINAPI prefix##SetData(type *, REFGUID, const void *, DWORD, DWORD) { return D3DERR_NOTAVAILABLE; } \
+    static HRESULT WINAPI prefix##GetData(type *, REFGUID, void *, DWORD *) { return D3DERR_NOTFOUND; } \
+    static HRESULT WINAPI prefix##FreeData(type *, REFGUID) { return D3DERR_NOTFOUND; } \
+    static DWORD WINAPI prefix##SetPriority(type *, DWORD) { return 0; } \
+    static DWORD WINAPI prefix##GetPriority(type *) { return 0; } \
+    static void WINAPI prefix##PreLoad(type *) {} \
+    static HRESULT WINAPI prefix##Lock(type *self, UINT offset, UINT size, void **out, DWORD flags) \
+    { return D3d9Lock(S, P(self), U(offset), U(size), P(out), U(flags)); } \
+    static HRESULT WINAPI prefix##Unlock(type *self) { return D3d9Unlock(P(self)); } \
+    static HRESULT WINAPI prefix##Desc(type *self, descType *out) { return D3d9BufferDesc(P(self), P(out)); }
+#define BUFFER_SLOTS(prefix) \
+    .QueryInterface = prefix##Query, .AddRef = prefix##AddRef, .Release = prefix##Release, \
+    .GetDevice = prefix##Device, .SetPrivateData = prefix##SetData, .GetPrivateData = prefix##GetData, \
+    .FreePrivateData = prefix##FreeData, .SetPriority = prefix##SetPriority, .GetPriority = prefix##GetPriority, \
+    .PreLoad = prefix##PreLoad, .Lock = prefix##Lock, .Unlock = prefix##Unlock, .GetDesc = prefix##Desc
+
+BUFFER(vertex, VertexBuffer, D3DVERTEXBUFFER_DESC)
+BUFFER(index, IndexBuffer, D3DINDEXBUFFER_DESC)
+static D3DRESOURCETYPE WINAPI vertexType(VertexBuffer *) { return D3DRTYPE_VERTEXBUFFER; }
+static D3DRESOURCETYPE WINAPI indexType(IndexBuffer *) { return D3DRTYPE_INDEXBUFFER; }
+static const IDirect3DVertexBuffer9Vtbl vertexMethods = {BUFFER_SLOTS(vertex), .GetType = vertexType};
+static const IDirect3DIndexBuffer9Vtbl indexMethods = {BUFFER_SLOTS(index), .GetType = indexType};
+
+// --- IDirect3DDevice9 -------------------------------------------------------------
+
+static HRESULT WINAPI createVertexBuffer(Device *, UINT length, DWORD usage, DWORD fvf, D3DPOOL pool,
+                                         VertexBuffer **out, HANDLE *shared)
+{
+    return D3d9CreateBuffer(S, KindVertex, U(length), U(usage), U(fvf), U(pool), P(out), P(shared));
+}
+
+static HRESULT WINAPI createIndexBuffer(Device *, UINT length, DWORD usage, D3DFORMAT format, D3DPOOL pool,
+                                        IndexBuffer **out, HANDLE *shared)
+{
+    return D3d9CreateBuffer(S, KindIndex, U(length), U(usage), U(format), U(pool), P(out), P(shared));
+}
+
+static HRESULT WINAPI setIndices(Device *, IndexBuffer *buffer)
+{
+    NOT_RECORDED();
+    return D3d9SetIndices(S, P(buffer));
+}
+
+static HRESULT WINAPI getIndices(Device *, IndexBuffer **out) { return D3d9GetIndices(S, P(out)); }
+
+static HRESULT WINAPI setTransform(Device *, D3DTRANSFORMSTATETYPE key, const D3DMATRIX *matrix)
+{
+    RECORD(D3d9RecordTransform(S, U(key), P(matrix)));
+    return D3d9SetTransform(S, U(key), P(matrix));
+}
+
+static HRESULT WINAPI getTransform(Device *, D3DTRANSFORMSTATETYPE key, D3DMATRIX *out)
+{
+    return D3d9GetTransform(S, U(key), P(out));
+}
+
+static HRESULT WINAPI multiplyTransform(Device *, D3DTRANSFORMSTATETYPE key, const D3DMATRIX *matrix)
+{
+    NOT_RECORDED(); // The product would depend on the matrix at the time of Apply.
+    return D3d9MultiplyTransform(S, U(key), P(matrix));
+}
+
+static HRESULT WINAPI setViewport(Device *, const D3DVIEWPORT9 *viewport)
+{
+    RECORD(D3d9RecordViewport(S, P(viewport)));
+    return D3d9SetViewport(S, P(viewport));
+}
+
+static HRESULT WINAPI getViewport(Device *, D3DVIEWPORT9 *out)
+{
+    return D3d9GetViewport(S, P(out));
+}
+
+static HRESULT WINAPI setFVF(Device *, DWORD value)
+{
+    RECORD(D3d9RecordFVF(S, U(value)));
+    const HRESULT hr = D3d9SetFVF(S, U(value));
+#ifdef D3D9_ENGINE
+    if (SUCCEEDED(hr)) ProgramClearDecl();
+#endif
+    return hr;
+}
+
+static HRESULT WINAPI getFVF(Device *, DWORD *out) { return D3d9GetFVF(S, P(out)); }
+
+static HRESULT WINAPI setState(Device *, D3DRENDERSTATETYPE key, DWORD value)
+{
+    RECORD(D3d9RecordRenderState(S, U(key), U(value)));
+    return D3d9SetRenderState(S, U(key), U(value));
+}
+
+static HRESULT WINAPI getState(Device *, D3DRENDERSTATETYPE key, DWORD *out)
+{
+    return D3d9GetRenderState(S, U(key), P(out));
+}
+
+#ifdef D3D9_ENGINE
+// Only the engine knows which values are valid, so set the state and restore it at once.
+static HRESULT recordStage(DWORD stage, DWORD type, DWORD value)
+{
+    DWORD current = 0;
+    HRESULT hr = EngineGetStage(stage, type, &current);
+    if (SUCCEEDED(hr)) hr = EngineSetStage(stage, type, value);
+    if (FAILED(hr)) return hr;
+    D3d9RecordCell(S, stageCell(stage, type), U(value));
+    return EngineSetStage(stage, type, current);
+}
+
+static HRESULT WINAPI setStageState(Device *, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value)
+{
+    RECORD(recordStage(stage, (DWORD)type, value));
+    return EngineSetStage(stage, (DWORD)type, value);
+}
+
+static HRESULT WINAPI getStageState(Device *, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD *out)
+{
+    return D3d9Pure() ? D3DERR_INVALIDCALL : EngineGetStage(stage, (DWORD)type, out);
+}
+
+// textures.c hands valid values to D3d9RecordSampler.
+static HRESULT WINAPI setSamplerState(Device *self, DWORD stage, D3DSAMPLERSTATETYPE type, DWORD value)
+{
+    RECORD(TexDeviceSetSamplerState(self, stage, type, value));
+    return TexDeviceSetSamplerState(self, stage, type, value);
+}
+
+static HRESULT WINAPI setTexture(Device *self, DWORD stage, IDirect3DBaseTexture9 *texture)
+{
+    NOT_RECORDED();
+    return TexDeviceSetTexture(self, stage, texture);
+}
+
+static HRESULT WINAPI setScissorRect(Device *, const RECT *rect)
+{
+    RECORD(D3d9RecordScissor(S, P(rect)));
+    return D3d9SetScissor(S, P(rect));
+}
+
+static HRESULT WINAPI getScissorRect(Device *, RECT *out) { return D3d9GetScissor(S, P(out)); }
+
+// --- IDirect3DStateBlock9 ---------------------------------------------------------
+
+typedef IDirect3DStateBlock9 StateBlock;
+
+// Each block holds one device reference until its last release.
+static HRESULT WINAPI blockQuery(StateBlock *self, REFIID iid, void **out)
+{
+    return D3d9Query(S, P(self), KindBlock, P(iid), P(out));
+}
+
+static ULONG WINAPI blockAddRef(StateBlock *self) { return (ULONG)D3d9AddRef(S, P(self), KindBlock); }
+
+static ULONG WINAPI blockRelease(StateBlock *self)
+{
+    const ULONG refs = (ULONG)D3d9Release(S, P(self), KindBlock);
+    if (!refs) {
+        VirtualFree(self, 0, MEM_RELEASE);
+        D3d9DeviceRef(FALSE);
+    }
+    return refs;
+}
+
+static HRESULT WINAPI blockDevice(StateBlock *, Device **out) { return D3d9GetParent(S, KindDevice, P(out)); }
+
+// Move the block's texture stage and sampler states to their owners, or from them.
+static HRESULT exchange(struct StateBlock *block, BOOL capture)
+{
+    HRESULT hr = D3D_OK;
+    for (DWORD stage = 0; stage < StageCount; ++stage)
+        for (DWORD type = 0; type < StageStates && SUCCEEDED(hr); ++type) {
+            const int64_t cell = stageCell(stage, type);
+            if (!block->marks[cell]) continue;
+            hr = capture ? EngineGetStage(stage, type, &block->values[cell])
+                         : EngineSetStage(stage, type, block->values[cell]);
+        }
+    for (DWORD stage = 0; stage < SamplerCount; ++stage)
+        for (DWORD type = 0; type < SamplerStates && SUCCEEDED(hr); ++type) {
+            const int64_t cell = samplerCell(stage, type);
+            const D3DSAMPLERSTATETYPE key = (D3DSAMPLERSTATETYPE)type;
+            if (!block->marks[cell]) continue;
+            hr = capture ? TexReadSampler(stage, key, &block->values[cell])
+                         : TexDeviceSetSamplerState(&device, stage, key, block->values[cell]);
+        }
+    return hr;
+}
+
+static HRESULT WINAPI blockCapture(StateBlock *self)
+{
+    struct StateBlock *block = (struct StateBlock *)self;
+    if (block->marks[CellFvf] && !state.fvf) {
+        // A vertex declaration has replaced the FVF, and blocks cannot hold one.
+        IDirect3DVertexDeclaration9 *declaration = NULL;
+        const HRESULT hr = ProgramGetVertexDeclaration(&device, &declaration);
+        if (FAILED(hr)) return hr;
+        if (declaration) {
+            declaration->lpVtbl->Release(declaration);
+            return D3DERR_NOTAVAILABLE;
+        }
+    }
+    const HRESULT hr = D3d9CaptureBlock(S, P(block));
+    return SUCCEEDED(hr) ? exchange(block, TRUE) : hr;
+}
+
+static HRESULT WINAPI blockApply(StateBlock *self)
+{
+    struct StateBlock *block = (struct StateBlock *)self;
+    const HRESULT hr = D3d9ApplyBlock(S, P(block));
+    if (FAILED(hr)) return hr;
+    if (block->marks[CellFvf]) ProgramClearDecl();
+    return exchange(block, FALSE);
+}
+
+static const IDirect3DStateBlock9Vtbl blockMethods = {
+    .QueryInterface = blockQuery, .AddRef = blockAddRef, .Release = blockRelease,
+    .GetDevice = blockDevice, .Capture = blockCapture, .Apply = blockApply
+};
+
+static HRESULT WINAPI beginStateBlock(Device *)
+{
+    if (state.recording) return D3DERR_INVALIDCALL;
+    state.recordFailed = FALSE;
+    state.recording = VirtualAlloc(NULL, sizeof *state.recording, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    return state.recording ? D3D_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT WINAPI endStateBlock(Device *, StateBlock **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (!state.recording) return D3DERR_INVALIDCALL;
+    if (state.recordFailed) {
+        discardRecording();
+        return D3DERR_NOTAVAILABLE;
+    }
+    struct StateBlock *block = state.recording;
+    state.recording = NULL;
+    block->vtable = &blockMethods;
+    block->refs = 1;
+    D3d9DeviceRef(TRUE);
+    *out = (StateBlock *)block;
+    return D3D_OK;
+}
+#else
+static HRESULT WINAPI setStream(Device *, UINT stream, VertexBuffer *buffer, UINT offset, UINT stride)
+{
+    return D3d9SetStream(S, U(stream), P(buffer), U(offset), U(stride));
+}
+
+static HRESULT WINAPI getStream(Device *, UINT stream, VertexBuffer **out, UINT *offset, UINT *stride)
+{
+    return D3d9GetStream(S, U(stream), P(out), P(offset), P(stride));
+}
+
+static HRESULT WINAPI setTexture(Device *, DWORD stage, IDirect3DBaseTexture9 *texture)
+{
+    return D3d9BindNothing(U(stage), P(texture));
+}
+
+static HRESULT WINAPI getTexture(Device *, DWORD stage, IDirect3DBaseTexture9 **out)
+{
+    return D3d9GetNothing(U(stage), P(out));
+}
+
+static HRESULT WINAPI setVertexShader(Device *, IDirect3DVertexShader9 *shader) { return D3d9BindNothing(0, P(shader)); }
+static HRESULT WINAPI getVertexShader(Device *, IDirect3DVertexShader9 **out) { return D3d9GetNothing(0, P(out)); }
+static HRESULT WINAPI setPixelShader(Device *, IDirect3DPixelShader9 *shader) { return D3d9BindNothing(0, P(shader)); }
+static HRESULT WINAPI getPixelShader(Device *, IDirect3DPixelShader9 **out) { return D3d9GetNothing(0, P(out)); }
+#endif
+
+static HRESULT WINAPI beginScene(Device *) { return D3d9BeginScene(S); }
+static HRESULT WINAPI endScene(Device *) { return D3d9EndScene(S); }
+static HRESULT WINAPI cooperativeLevel(Device *) { return D3d9CooperativeLevel(S, IsWindow(state.window)); }
+static HRESULT WINAPI getDirect3D(Device *, Factory **out) { return D3d9GetParent(S, KindFactory, P(out)); }
+static HRESULT WINAPI setSoftwareVP(Device *, BOOL software) { return D3d9SetSoftwareVP(S, U(software)); }
+
+static HRESULT WINAPI deviceCaps(Device *, D3DCAPS9 *out)
+{
+    return D3d9GetCaps(S, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, P(out), sizeof *out);
+}
+
+static HRESULT WINAPI getCreationParameters(Device *, D3DDEVICE_CREATION_PARAMETERS *out)
+{
+    return D3d9GetCreation(S, P(out));
+}
+
+// These slots have no HRESULT. The device owns neither cursor nor display gamma,
+// and has no higher-order primitives. The renderer does not report its memory, so
+// none is claimed; the compact device has no textures anyway.
+static UINT WINAPI textureMemory(Device *) { return 0; }
+#ifdef D3D9_ENGINE
+static BOOL WINAPI softwareVP(Device *) { return (state.creationFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING) != 0; }
+
+static HRESULT WINAPI deviceDisplayMode(Device *, UINT chain, D3DDISPLAYMODE *out)
+{
+    return chain ? D3DERR_INVALIDCALL : displayMode(&factory, 0, out);
+}
+#else
+static BOOL WINAPI softwareVP(Device *) { return TRUE; }
+#endif
+static UINT WINAPI chainCount(Device *) { return 1; }
+static float WINAPI nPatchMode(Device *) { return 0.f; }
+static BOOL WINAPI showCursor(Device *, BOOL) { return FALSE; }
+static void WINAPI cursorPosition(Device *, INT, INT, DWORD) {}
+static void WINAPI setGamma(Device *, UINT, DWORD, const D3DGAMMARAMP *) {}
+static void WINAPI getGamma(Device *, UINT, D3DGAMMARAMP *) {}
+
+#define REJECT(name, ...) \
+    static HRESULT WINAPI reject##name(Device * __VA_OPT__(,) __VA_ARGS__) { return D3DERR_NOTAVAILABLE; }
+UNSUPPORTED_DEVICE_METHODS(REJECT)
+#ifdef D3D9_ENGINE
+#define REJECT_SETTER(name, ...) \
+    static HRESULT WINAPI reject##name(Device * __VA_OPT__(,) __VA_ARGS__) \
+    { NOT_RECORDED(); return D3DERR_NOTAVAILABLE; }
+#define REJECT_GETTER(name, ...) \
+    static HRESULT WINAPI reject##name(Device * __VA_OPT__(,) __VA_ARGS__) \
+    { return D3d9Pure() ? D3DERR_INVALIDCALL : D3DERR_NOTAVAILABLE; }
+UNSUPPORTED_STATE_SETTERS(REJECT_SETTER)
+UNSUPPORTED_STATE_GETTERS(REJECT_GETTER)
+#undef REJECT_SETTER
+#undef REJECT_GETTER
+#else
+UNSUPPORTED_STATE_SETTERS(REJECT)
+UNSUPPORTED_STATE_GETTERS(REJECT)
+#endif
+#undef REJECT
+
+static const IDirect3DDevice9Vtbl deviceMethods = {
+    .QueryInterface = deviceQuery, .AddRef = deviceAddRef, .Release = deviceRelease,
+    .TestCooperativeLevel = cooperativeLevel, .GetAvailableTextureMem = textureMemory,
+    .GetDirect3D = getDirect3D, .GetDeviceCaps = deviceCaps, .GetCreationParameters = getCreationParameters,
+    .SetCursorPosition = cursorPosition, .ShowCursor = showCursor, .GetNumberOfSwapChains = chainCount,
+    .Reset = reset, .Present = present, .SetGammaRamp = setGamma, .GetGammaRamp = getGamma,
+    .CreateVertexBuffer = createVertexBuffer, .CreateIndexBuffer = createIndexBuffer,
+    .BeginScene = beginScene, .EndScene = endScene, .Clear = clear,
+    .SetTransform = setTransform, .GetTransform = getTransform, .MultiplyTransform = multiplyTransform,
+    .SetViewport = setViewport, .GetViewport = getViewport,
+    .SetRenderState = setState, .GetRenderState = getState,
+    .SetSoftwareVertexProcessing = setSoftwareVP, .GetSoftwareVertexProcessing = softwareVP,
+    .GetNPatchMode = nPatchMode, .DrawPrimitive = drawPrimitive, .DrawIndexedPrimitive = drawIndexed,
+    .DrawPrimitiveUP = drawUP, .DrawIndexedPrimitiveUP = drawIndexedUP, .SetFVF = setFVF, .GetFVF = getFVF,
+    .SetIndices = setIndices, .GetIndices = getIndices,
+#ifdef D3D9_ENGINE
+    .GetDisplayMode = deviceDisplayMode,
+    .SetTextureStageState = setStageState, .GetTextureStageState = getStageState,
+    .CreateTexture = TexDeviceCreateTexture, .CreateCubeTexture = TexDeviceCreateCubeTexture,
+    .GetBackBuffer = TexDeviceGetBackBuffer, .CreateRenderTarget = TexDeviceCreateRenderTarget,
+    .CreateDepthStencilSurface = TexDeviceCreateDepthStencilSurface,
+    .CreateOffscreenPlainSurface = TexDeviceCreateOffscreenPlainSurface,
+    .SetRenderTarget = TexDeviceSetRenderTarget, .GetRenderTarget = TexDeviceGetRenderTarget,
+    .SetDepthStencilSurface = TexDeviceSetDepthStencilSurface,
+    .GetDepthStencilSurface = TexDeviceGetDepthStencilSurface,
+    .UpdateTexture = TexDeviceUpdateTexture, .UpdateSurface = TexDeviceUpdateSurface,
+    .EvictManagedResources = TexDeviceEvictManagedResources,
+    // These two setters go through d3d9.c for the sake of state blocks.
+    .SetTexture = setTexture, .GetTexture = TexDeviceGetTexture,
+    .SetSamplerState = setSamplerState, .GetSamplerState = TexDeviceGetSamplerState,
+    D3D9_PROGRAM_METHODS // Ends with a comma.
+    .SetScissorRect = setScissorRect, .GetScissorRect = getScissorRect,
+    .BeginStateBlock = beginStateBlock, .EndStateBlock = endStateBlock,
+#else
+    .SetTexture = setTexture, .GetTexture = getTexture,
+    .SetVertexShader = setVertexShader, .GetVertexShader = getVertexShader,
+    .SetStreamSource = setStream, .GetStreamSource = getStream,
+    .SetPixelShader = setPixelShader, .GetPixelShader = getPixelShader,
+#endif
+#define SLOT(name, ...) .name = reject##name,
+    UNSUPPORTED_DEVICE_METHODS(SLOT)
+    UNSUPPORTED_STATE_SETTERS(SLOT)
+    UNSUPPORTED_STATE_GETTERS(SLOT)
+#undef SLOT
+};

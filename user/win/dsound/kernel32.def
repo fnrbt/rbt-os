@@ -1,0 +1,17 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateEventW
+    CreateThread
+    DeleteCriticalSection
+    EnterCriticalSection
+    FreeLibrary
+    FreeLibraryAndExitThread
+    GetModuleHandleExW
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    InitializeCriticalSection
+    LeaveCriticalSection
+    SetEvent
+    WaitForSingleObject

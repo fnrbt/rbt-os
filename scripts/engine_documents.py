@@ -6,7 +6,7 @@ from pathlib import Path
 from PIL import Image, ImageChops
 
 from engine_windows import INK, blank_ink, overlay, same_ink
-from engine_nt_disks import active_hives, checkpoints
+from engine_nt_disks import capture_documents
 
 
 NOTES = ('left account', 'right account')
@@ -56,6 +56,7 @@ class Documents:
         self.ui = ui
         self.notes = os.getenv('NT_DOCUMENTS') == '1'
         self.puzzles = os.getenv('NT_PUZZLES') == '1'
+        self.registry = os.getenv('NT_REGEDIT') == '1'
         self.path = Path('interrupt' if ui.recovering else '.')
 
     def exercise(self, i, editor, restored):
@@ -69,30 +70,56 @@ class Documents:
         x, y = ui.origin(i)
         self.park = (x + (765 if i else 880), y + 380)
         ui.move(self.park)
-        if restored:
-            # The disk verifier also checks each entire manifest, CRC and
-            # write sequence. Require the application data in DEFAULT itself.
-            raw = active_hives()[i]
-            banks = checkpoints(raw, 0, 10 + i, read_documents=True)
-            files = banks[max(banks)].documents
+        if restored and (self.notes or self.puzzles):
+            # Require the application data on the D: volume itself. The disk
+            # verifier later compares the stopped media with this same copy.
+            files = capture_documents(10 + i)
             if self.notes:
                 draft = b'\xff\xfe' + ((DRAFTS[i] + '\r\n') * 256 + 'finish').encode('utf-16le')
                 if files.get('notes.txt') != NOTES[i].encode() or files.get('draft.txt') != draft:
-                    raise RuntimeError(f'desktop {i}: incorrect note length or UTF-16 draft in DEFAULT')
+                    raise RuntimeError(f'desktop {i}: incorrect note length or UTF-16 draft on D:')
                 expected = ('left desktop', 'right desktop')[i] + '\0'
                 if clipboard_text(files['snapshot.clp']) != expected.encode('utf-16le'):
-                    raise RuntimeError(f'desktop {i}: incorrect clipboard text in committed DEFAULT')
+                    raise RuntimeError(f'desktop {i}: incorrect clipboard text on D:')
             if self.puzzles:
                 data = bytes(files['puzzle'])
                 if (b"SAVEFILE:41:Simon Tatham's Portable Puzzle Collection" not in data or
                         b'GAME    :7:Fifteen' not in data or b'\nMOVE    :4:M' not in data):
-                    raise RuntimeError(f'desktop {i}: saved puzzle or move absent from committed DEFAULT')
+                    raise RuntimeError(f'desktop {i}: saved puzzle or move absent from D:')
+        if self.registry:
+            self.regedit(i, editor, f'regedit-{action}-{i}', verify)
         if self.puzzles:
             self.fifteen(i, editor, f'fifteen-{action}-{i}', verify)
         if self.notes:
             self.notepad(i, editor, f'notes-{action}-{i}', verify)
             self.draft(i, editor, f'draft-{action}-{i}', verify)
-            self.clipboard(i, editor, f'clip-{action}-{i}', verify, restored)
+            # D: is durable at once, unlike the registry. The left deletion made
+            # before a power cut therefore survives it, so save that file again.
+            deleted = action == 'cold' and i == 0
+            self.clipboard(i, editor, f'clip-{action}-{i}', verify and not deleted, restored)
+
+    def regedit(self, i, editor, name, verify):
+        ui = self.ui
+        old, _ = self.open_window(i, name, 'f3', 'regedit')
+        if not verify:
+            # Navigate the tree rather than racing Alt+D with the initial
+            # focus transition. PS/2 drain does not acknowledge USER input.
+            x, y = ui.origin(i)
+            def selection(label, left, row):
+                def selected(image):
+                    area = image.crop((x + left, y + row - 5, x + left + 32, y + row + 5))
+                    return sum(1 for r, g, b in area.getdata() if b > r + 60 and b > g + 30) > 60
+                ui.witness(name + label, selected)
+            selection('-root', 44, 78)
+            # First and last root hives: HKCR and HKCC.
+            ui.key('down' if i == 0 else 'end')
+            row = 94 if i == 0 else 158
+            selection('-hive', 62, row)
+            ui.key('right')
+            ui.key('right')
+            selection('-selected', 80, row + 16)
+        # The committed LastKey in DEFAULT, not a repaint, proves selection.
+        self.close_window(i, editor, name, old)
 
     def open_window(self, i, name, key, app):
         ui = self.ui

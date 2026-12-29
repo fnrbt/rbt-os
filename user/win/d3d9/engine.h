@@ -1,0 +1,56 @@
+// Synchronous Direct3D 9 rendering. Include after windows.h and d3d9.h.
+#ifndef ENGINE_H
+#define ENGINE_H
+
+#include <stdint.h>
+
+// Defined in programs.h.
+struct ProgramPacket;
+
+// Create the default targets, destroying the previous ones: BGRA8Unorm color, cleared to
+// opaque black, and depth, cleared to 1. D3DFMT_UNKNOWN is no depth, D3DFMT_D24S8 is
+// Depth24PlusStencil8 with stencil cleared to 0, and any other format is Depth32Float.
+// After a failure there are none.
+HRESULT EngineReset(UINT width, UINT height, D3DFORMAT depthFormat);
+
+// Destroy everything, including cached shaders and pipelines. EngineReset starts again.
+void EngineShutdown(void);
+
+// Clear the viewport of the current targets, within the scissor if its test is on. Flags:
+// D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DCLEAR_STENCIL. Stencil needs a D24S8 surface and a
+// viewport that covers the target; otherwise nothing is cleared. Its low 8 bits count.
+HRESULT EngineClear(DWORD flags, D3DCOLOR fill, float z, DWORD stencil);
+
+// Draw a triangle list with the render states and scissor of d3d9.c. With neither shader, the vertices
+// are the 32-byte clip-space position and color that D3d9.fs produces. The alpha test is part
+// of the pixel shader module that the engine creates.
+HRESULT EngineDraw(const struct ProgramPacket *packet);
+
+// Texture stage states of the fixed-function pipeline. EngineReset restores the defaults.
+// Every valid state is stored; EnginePrepareFixed rejects what cannot be drawn.
+HRESULT EngineSetStage(DWORD stage, DWORD type, DWORD value);
+HRESULT EngineGetStage(DWORD stage, DWORD type, DWORD *out);
+
+// Before a fixed-function draw: decide from the stage states whether its vertices need
+// texture coordinates. `bound` tells whether stage 0 has a texture.
+HRESULT EnginePrepareFixed(BOOL bound);
+
+// Draw the fixed-function packet that D3d9.fs has left in its frame. `clearing` tells that it
+// belongs to a clear, which the alpha test does not affect.
+HRESULT EngineDrawFixed(BOOL clearing);
+
+// Show the default color target.
+HRESULT EnginePresent(void);
+
+// Provided by d3d9.c.
+
+// Submit one Render/1 envelope and wait for it. A failure may lose the objects it creates.
+HRESULT D3d9Send(const UINT *data, UINT byteCount);
+// Handles increase, across all users of the provider connection.
+UINT64 D3d9NextHandle(void);
+// Address of struct State.
+int64_t D3d9State(void);
+// Whether the scissor test is on, and if so its rectangle, exactly as the application set it.
+BOOL D3d9Scissor(RECT *out);
+
+#endif

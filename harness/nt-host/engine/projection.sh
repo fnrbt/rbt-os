@@ -40,6 +40,9 @@ static ULONG MiRemoveFromSystemSpace(PMMSESSION, PVOID, PCONTROL_AREA *);
     }
 793,795c\
     RbtUnproject(ControlArea, (PVOID)(Vad->StartingVpn << PAGE_SHIFT));
+808a\
+    /* Only compares the address, unless a CowFs file keeps the area alive. */\
+    RbtCowUnmapped(ControlArea);
 1130,1151c\
     Status = RbtProject(ControlArea, Base, SectionOffset->QuadPart >> PAGE_SHIFT,\
                         BYTES_TO_PAGES(*ViewSize), MM_READWRITE);\
@@ -78,6 +81,9 @@ extern NTSTATUS RbtProtectImage(PMMVAD, ULONG_PTR, ULONG_PTR, ULONG, PULONG);
 1303,1319c\
     /* No hardware MDL walk. Keep the native probes, rundown, process\
        attaches and bounded pool transfer for all copy sizes. */
+1349i\
+    NTSTATUS FlushStatus;\
+    if (RbtFlushCowView(Process, BaseAddress, RegionSize, IoStatusBlock, &FlushStatus)) return FlushStatus;
 1483,1616c\
     /* VirtualQuery must inspect the same section prototypes and private\
        leaves as commit and fault; RBT owns the hardware page tables. */\
@@ -91,6 +97,7 @@ extern NTSTATUS RbtProtectImage(PMMVAD, ULONG_PTR, ULONG_PTR, ULONG, PULONG);
         *ReturnedProtect = RbtImageProtection(Vad, (ULONG_PTR)Va);\
         return *ReturnedProtect ? MEM_COMMIT : MEM_RESERVE;\
     }\
+    if (RbtSparse(Vad)) return RbtSparseQuery(Vad, (ULONG_PTR)Va, ReturnedProtect, NextVa);\
     if (Vad->u.VadFlags.PrivateMemory) {\
         PMMPTE leaf = RbtLeaf(Vad, (ULONG_PTR)Va);\
         if (leaf) {\
@@ -106,13 +113,19 @@ extern NTSTATUS RbtProtectImage(PMMVAD, ULONG_PTR, ULONG_PTR, ULONG, PULONG);
         Status = RbtProtectImage(Vad, StartingAddress, EndingAddress, NewAccessProtection, &OldProtect);\
         if (!NT_SUCCESS(Status)) goto FailPath;\
         goto ImageProtected;\
+    }\
+    if (RbtProtectCowView(Vad, NewAccessProtection, &OldProtect, &Status)) {\
+        if (!NT_SUCCESS(Status)) goto FailPath;\
+        goto ImageProtected;\
     }
 2429i\
 ImageProtected:
 2312,2423c\
         PointerPte = RbtLeaf(Vad, StartingAddress);\
         LastPte = RbtLeaf(Vad, EndingAddress);\
-        if (!PointerPte || !LastPte || (ProtectionMask & ~MM_GUARDPAGE) != MM_READWRITE) {\
+        if (RbtSparse(Vad)) {\
+            Status = RbtSparseProtect(Vad, StartingAddress, EndingAddress, ProtectionMask, &OldProtect);\
+        } else if (!PointerPte || !LastPte || (ProtectionMask & ~MM_GUARDPAGE) != MM_READWRITE) {\
             Status = STATUS_INVALID_PAGE_PROTECTION;\
         } else {\
             OldProtect = MmProtectToValue[PointerPte->u.Soft.Protection];\
@@ -130,12 +143,35 @@ ImageProtected:
        locally without invalidating the entire machine's cache. */\
     ULONG leaf = 0;\
     __asm__ volatile ("cpuid" : "+a"(leaf) : : "rbx", "rcx", "rdx", "memory");
+3383i\
+    /* Sparse pages have no PTE or PFN here in which to record a lock. */\
+    if (RbtSparseOverlap(*BaseAddress, EndAddress)) {\
+        Status = STATUS_NOT_SUPPORTED;\
+        goto Cleanup;\
+    }
+3706i\
+    if (RbtSparseOverlap(*BaseAddress, EndAddress)) {\
+        Status = STATUS_NOT_LOCKED;\
+        goto Cleanup;\
+    }
+5687i\
+    /* The host never discloses the frames behind sparse memory. */\
+    if (RbtSparseAddress((ULONG_PTR)Address)) {\
+        PhysicalAddress.QuadPart = 0;\
+        return PhysicalAddress;\
+    }
 4479d
 4989a\
         if (QuotaCharge) RbtCommit(FoundVad->ControlArea,\
             MI_GET_PROTOTYPE_PTE_FOR_VPN(FoundVad, StartingAddress >> PAGE_SHIFT),\
             ((EndingAddress - StartingAddress) >> PAGE_SHIFT) + 1);
 5029,5031c\
+    if (RbtSparse(FoundVad)) {\
+        MiLockProcessWorkingSetUnsafe(Process, CurrentThread);\
+        Status = RbtSparseCommit(FoundVad, StartingAddress, EndingAddress, ProtectionMask);\
+        MiUnlockProcessWorkingSetUnsafe(Process, CurrentThread);\
+        goto FailPath;\
+    }\
     PointerPte = RbtLeaf(FoundVad, StartingAddress);\
     LastPte = RbtLeaf(FoundVad, EndingAddress);\
     if (!PointerPte || !LastPte || (ProtectionMask & ~MM_GUARDPAGE) != MM_READWRITE) {\
@@ -148,6 +184,34 @@ ImageProtected:
 5092c\
         else if (!ChangeProtection && Protect != (PointerPte->u.Hard.Valid ? PAGE_READWRITE : MmProtectToValue[PointerPte->u.Soft.Protection]))
 5362i\
+    /* The host acts first: if it refuses, the VAD and its charge remain. */\
+    if (RbtSparse(Vad)) {\
+        if (!PRegionSize) {\
+            if (((ULONG_PTR)PBaseAddress >> PAGE_SHIFT) != Vad->StartingVpn) {\
+                Status = STATUS_FREE_VM_NOT_AT_BASE; goto FailPath;\
+            }\
+            EndingAddress = (Vad->EndingVpn << PAGE_SHIFT) | (PAGE_SIZE - 1);\
+        }\
+        if ((FreeType & MEM_RELEASE) && ((StartingAddress >> PAGE_SHIFT) != Vad->StartingVpn ||\
+                                         (EndingAddress >> PAGE_SHIFT) != Vad->EndingVpn)) {\
+            Status = STATUS_NOT_SUPPORTED; goto FailPath;\
+        }\
+        MiLockProcessWorkingSetUnsafe(Process, CurrentThread);\
+        if (FreeType & MEM_RELEASE) {\
+            Status = RbtSparseRelease(Vad);\
+            if (NT_SUCCESS(Status)) {\
+                MiRemoveNode((PMMADDRESS_NODE)Vad, &Process->VadRoot);\
+                PsReturnProcessNonPagedPoolQuota(Process, sizeof(MMVAD_LONG));\
+            }\
+        } else {\
+            Status = RbtSparseDecommit(Vad, StartingAddress, EndingAddress);\
+        }\
+        MiUnlockProcessWorkingSetUnsafe(Process, CurrentThread);\
+        if (!NT_SUCCESS(Status)) goto FailPath;\
+        /* A decommitted VAD lives on. The charges are already settled. */\
+        if (!(FreeType & MEM_RELEASE)) Vad = NULL;\
+        goto SparseFreed;\
+    }\
     if (!(FreeType & MEM_RELEASE) || (PRegionSize &&\
         ((StartingAddress >> PAGE_SHIFT) != Vad->StartingVpn || (EndingAddress >> PAGE_SHIFT) != Vad->EndingVpn))) {\
         Status = STATUS_NOT_SUPPORTED; goto FailPath;\
@@ -155,6 +219,8 @@ ImageProtected:
 5572c\
         extern VOID RbtDropPrivate(PMMVAD);\
         RbtDropPrivate(Vad);
+5630i\
+SparseFreed:
 SED
 # RBT already holds a zeroed page for every reserved slot. Only the physical
 # acquisition and PFN database operations differ for these resident leaves.
@@ -183,19 +249,50 @@ NTSTATUS NTAPI RbtResolvePrivate(PVOID address, PMMPTE pte, BOOLEAN write)
     if (protection != MM_READWRITE) return STATUS_ACCESS_VIOLATION;
     return MiResolveDemandZeroFault(address, pte, protection, PsGetCurrentProcess(), MM_NOIRQL);
 }
+
+/* For a sparse stack, whose guard page has no PTE. */
+NTSTATUS NTAPI RbtGrowUserStack(PVOID address)
+{
+    return MiCheckForUserStackOverflow(address, NULL);
+}
 EOF
-# Confine automatic allocation to the user grant window. Publish the view
-# only after address selection, still under the address creation lock.
+# Confine automatic allocation to the user grant window or, for an external
+# process's private data, the sparse range. Search the latter top-down: the
+# highest gap below its end is either inside it or proves that it is full.
+# Publish the view only after address selection, still under the address
+# creation lock. If one range is refused, nothing was published: try the other.
 sed -f - "$mm/vadnode.c" > vadnode.c.new <<'SED'
 17a\
 #include "projection.h"
 20c\
 #include <mm/ARM3/miavl.h>
-278s/(ULONG_PTR)MM_HIGHEST_VAD_ADDRESS/0x800bffffffULL/
+273i\
+    const ULONG_PTR Ceiling = HighestAddress;\
+    ULONG Place = RbtPlacePrivate(Vad, *BaseAddress, ViewSize, HighestAddress, Alignment);\
+    BOOLEAN Sparse = (Place & RBT_PLACE_SPARSE) != 0;\
+    BOOLEAN Fallback = (Place & RBT_PLACE_FALLBACK) != 0;\
+Search:
+278c\
+        HighestAddress = min(Ceiling, Sparse ? RBT_SPARSE_END - 1 : 0x800bffffffULL);
+281s/if (/if (Sparse || /
+305c\
+        if ((Result == TableFoundNode) || (EndingAddress > HighestAddress) ||\
+            (Sparse && StartingAddress < RBT_SPARSE_BASE))
+306a\
+            if (Fallback) {\
+                Fallback = FALSE;\
+                Sparse = !Sparse;\
+                goto Search;\
+            }
 359i\
     if (Vad->u.VadFlags.PrivateMemory && StartingAddress != MM_SHARED_USER_DATA_VA) {\
         extern NTSTATUS RbtPrivate(PMMVAD);\
-        NTSTATUS status = RbtPrivate(Vad);\
+        NTSTATUS status = Sparse ? RbtSparseReserve(Vad) : RbtPrivate(Vad);\
+        if (!NT_SUCCESS(status) && Fallback) {\
+            Fallback = FALSE;\
+            Sparse = !Sparse;\
+            goto Search;\
+        }\
         if (!NT_SUCCESS(status)) {\
             KeReleaseGuardedMutex(&CurrentProcess->AddressCreationLock);\
             return status;\

@@ -31,7 +31,21 @@ CLOSE_RIDGES = {
     (111, 111, 111): bytes(v for v in (154, 140, 143, 146, 147, 146, 143, 145, 148) for _ in range(3)),
 }
 PASS = b'[WIN] executive PASS'
-BAD = re.compile(rb'\[WIN\][^\n]*\bFAIL\b|KERNEL PANIC|\[PANIC\]|\*\*\* system halted')
+BAD = re.compile(rb'\[WIN(?:-GPU)?\][^\n]*\bFAIL\b|KERNEL PANIC|\[PANIC\]|\*\*\* system halted')
+
+PROFILES = {'--d3d9': 'Direct3D 9 cube', '--d3d11': 'Direct3D 11 triangle',
+            '--vertices': 'Microsoft Tut02_Vertices'}
+# Per backend: the per-frame present marker, the other markers that must appear,
+# and those that must not. A backend name counts only once its line is complete,
+# since serial reads can split it.
+GPU_PATHS = {
+    'virgl': (b'[WIN] image queued', (b'[WIN-GPU] backend=virgl', b'[GPU-IMAGE] composed'),
+              re.compile(rb'\[WIN\] present accepted bytes=|\[GPU-IMAGE\] failed:[^\n]*|'
+                         rb'\[WIN-GPU\] backend=(?!virgl\s)\S+\s')),
+    'software': (b'[WIN] present accepted bytes=', (b'[WIN-GPU] backend=software',),
+                 re.compile(rb'\[WIN\] image queued|\[GPU-IMAGE\] composed|'
+                            rb'\[WIN-GPU\] backend=(?!software\s)\S+\s')),
+}
 
 
 def client_pattern(color):
@@ -104,6 +118,8 @@ def titlebar_close(shot, box):
 
 
 class Proof:
+    rejected = None  # Serial markers of the wrong presentation path, if any.
+
     def __init__(self, proc, qmp_stream, serial, deadline):
         self.proc = proc
         self.qmp = qmp_stream
@@ -113,11 +129,17 @@ class Proof:
         # gpuProc initializes the native pointer to the scanout center.
         self.pointer = (SCREEN[0] // 2, SCREEN[1] // 2)
 
-    def update(self):
+    def read_serial(self):
         self.log += self.serial.read()
         bad = BAD.search(self.log)
         if bad:
             raise RuntimeError(bad.group().decode('ascii', 'replace'))
+        wrong = self.rejected and self.rejected.search(self.log)
+        if wrong:
+            raise RuntimeError(f'wrong presentation path: {wrong.group().decode("ascii", "replace").strip()}')
+
+    def update(self):
+        self.read_serial()
         if self.proc.poll() is not None:
             raise RuntimeError(f'QEMU exited before the proof completed (rc={self.proc.returncode})')
 
@@ -216,6 +238,14 @@ class Proof:
 
 def main():
     work, seconds, *command = sys.argv[1:]
+    profile = backend = None
+    if command[0] in PROFILES:
+        profile = command.pop(0)
+        backend = command.pop(0)
+        presented, markers, rejected = GPU_PATHS[backend]
+        name = f'{PROFILES[profile]} ({backend})'
+    else:
+        name = 'Win32 DIB'
     os.chdir(work)
     Path('presentation.tsv').unlink(missing_ok=True)
     deadline = time.monotonic() + int(seconds)
@@ -225,14 +255,34 @@ def main():
         stack.callback(socket.unlink, missing_ok=True)
         out = stack.enter_context(open('qemu.out', 'wb'))
         serial = stack.enter_context(open('serial.log', 'w+b'))
+        if backend == 'virgl':
+            stack.callback(Path('scanout.sock').unlink, missing_ok=True)
         proc = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT)
         stack.callback(stop_process, proc)
         stream = qmp_session(proc, stack, deadline)
-        Proof(proc, stream, serial, deadline).run()
+        proof = Proof(proc, stream, serial, deadline)
+        if profile:
+            import d3d9_check
+            proof.rejected = rejected
+            capture = d3d9_check.egl_scanout if backend == 'virgl' else (
+                lambda path: qmp(stream, 'screendump', filename=path))
+            if profile == '--d3d9':
+                d3d9_check.run(proof, capture, center, titlebar_close, PASS)
+            else:
+                d3d9_check.run_triangles(proof, capture, center, titlebar_close, PASS, profile, presented)
+        else:
+            proof.run()
         qmp(stream, 'quit')
         if proc.wait(timeout=5) != 0:
             raise RuntimeError(f'QEMU shutdown failed (rc={proc.returncode})')
-    print(f'PASS: Win32 DIB pixels reached scanout; both sessions repainted and closed independently ({work})')
+        if profile:
+            # Include anything logged after the last screenshot.
+            proof.read_serial()
+            missing = [marker.decode() for marker in (presented, *markers) if marker not in proof.log]
+            if missing:
+                raise RuntimeError(f'{backend} path not proven, missing serial markers: {missing}')
+    action = 'presented' if profile == '--vertices' else 'repainted'
+    print(f'PASS: {name} pixels reached scanout; both sessions {action} and closed independently ({work})')
 
 
 if __name__ == '__main__':

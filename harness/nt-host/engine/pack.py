@@ -1,6 +1,7 @@
 """Pack one private ReactOS engine component from the repository root."""
 
 from contextlib import chdir
+import os
 from pathlib import Path
 import struct
 import re
@@ -10,8 +11,9 @@ import sys
 from tempfile import TemporaryDirectory
 
 from closure import plan_closure
-from native import pack_native
-from compose import BASE, PAGE, NLS_INPUTS, emit, link, layout
+from native import MEDIA_FILE_MAX, ntdll_path, pack_native
+from compose import (BASE, ENGINE_FILES, ENGINE_FILES_END, ENGINE_IMAGE_END, ENGINE_IMAGE_START, PAGE,
+                     NLS_INPUTS, emit, link, layout)
 
 ARTIFACTS = (
     'ntoskrnl/ntoskrnl.exe',
@@ -29,6 +31,10 @@ ENTRY = 0x1000
 INVENTORY = 0xe00000
 CLOCK = 0xe01000
 POOL_GRANTS = (4 << 20, 4 << 20)
+CLIENT_LIMIT = 0x1800000
+FAST = 0x17ff000  # The isolated NTDLL's ring entry, in that window's last page.
+RING_ARGUMENTS = 5
+LAUNCHES = 'launches'  # In WORK, only after a successful RBT_NT_DOMAIN_PROOF pack.
 
 
 def code_symbol(symbols, name, record, pages):
@@ -54,22 +60,115 @@ def bind_debug(pages, base, target):
     struct.pack_into('<Bi', data, index, 0xe9, target - (base + 5))
 
 
-def bind_client(cache, symbols, record, pages):
-    # Preserve the stock service numbers and Win64 ABI. All calls jump to
-    # the same in-component ReactOS entry, never an RBT service or proxy.
+def map_fast(stage, pages):
+    # A desktop split stores this code one page below FAST. Only an isolated
+    # root maps it at FAST; bind_client puts the trusted trampoline there and
+    # must run later, since it also fills in the ring service's number.
+    desktop = os.getenv('RBT_NT_DESKTOP_SPLIT') == '1'
+    slot = FAST - PAGE if desktop else FAST
+    source = Path(__file__).resolve().with_name('probe_fast.S')
+    obj, code = stage / 'probe_fast.o', stage / 'probe_fast.bin'
+    flags = ['-DRBT_NT_DESKTOP_SPLIT=1'] if desktop else []
+    if os.getenv('RBT_NT_ASYNC', '') not in ('', '0', '1'):
+        raise ValueError(f'RBT_NT_ASYNC must be 0 or 1, not {os.environ["RBT_NT_ASYNC"]!r}')
+    asynchronous = os.getenv('RBT_NT_ASYNC') == '1'
+    if asynchronous:
+        if not desktop:
+            raise ValueError('RBT_NT_ASYNC=1 requires RBT_NT_DESKTOP_SPLIT=1')
+        flags.append('-DRBT_NT_ASYNC=1')
+    subprocess.run(['clang', '-target', 'x86_64-linux-gnu', *flags, '-c', source, '-o', obj], check=True)
+    subprocess.run(['llvm-objcopy', '-O', 'binary', '-j', '.text', obj, code], check=True)
+    data = code.read_bytes()
+    if not 0 < len(data) <= PAGE or slot in pages or FAST in pages:
+        raise ValueError('invalid NTDLL ring entry')
+    if desktop:
+        # +0:  cmp eax, placeholder; je +43; mov r10, rcx; syscall; ret
+        # +32: mov r10, rcx; mov eax, 0x71000001; syscall; ret
+        valid = (data[:13] == bytes.fromhex('3d ff ff ff 7f 74 24 49 89 ca 0f 05 c3')
+                 and data[32:43] == bytes.fromhex('49 89 ca b8 01 00 00 71 0f 05 c3'))
+        doorbell = bytes.fromhex('b8 00 00 00 71')
+        release = bytes.fromhex('41 c7 82 00 01 00 00 00 00 00 00')
+        if asynchronous:
+            # +43:  jump to +7 unless rcx names eight bytes in one page of a
+            #       client window: 2 MiB units 10..31, 52..95 and 129..509 from
+            #       0x8000000000, and the 8 GiB from 0x8100000000
+            # +127: mov r10, ring; lock bts dword [r10+256], 0; jc +7
+            # Then no doorbell but one wait, mov edi, 1; mov esi, 1;
+            # mov eax, 0x71000005; syscall, and one release, mov dword [r10+256], 0;
+            # test eax, eax; jns +0x300; ret. Only these three syscalls exist.
+            # +0x300: mov [r8], rcx; ret
+            # +0x310: mov eax, 0xc0000005; ret
+            tail = release + bytes.fromhex('85 c0 0f 89')
+            end = data.find(tail) + len(tail) + 4
+            valid = (valid
+                     and data[43:153] == bytes.fromhex(
+                         '41 89 cb 41 81 e3 ff 0f 00 00 41 81 fb f8 0f 00 00 77 c9'
+                         '49 89 ca 49 c1 ea 15'
+                         '4d 8d 9a f6 ff fb ff 49 83 fb 16 72 2d'
+                         '4d 8d 9a cc ff fb ff 49 83 fb 2c 72 20'
+                         '4d 8d 9a 7f ff fb ff 49 81 fb 7d 01 00 00 72 10'
+                         '4d 8d 9a 00 f8 fb ff 49 81 fb 00 10 00 00 73 88'
+                         '49 ba 00 00 00 0c 80 00 00 00'
+                         'f0 41 0f ba aa 00 01 00 00 00 0f 82 6e ff ff ff')
+                     and doorbell not in data
+                     and data.count(b'\x0f\x05') == 3
+                     and data.count(bytes.fromhex('bf 01 00 00 00 be 01 00 00 00 b8 05 00 00 71 0f 05')) == 1
+                     and data.count(release) == data.count(tail) == 1
+                     and data[end - 4:end + 1] == struct.pack('<i', 0x300 - end) + b'\xc3'
+                     and data[0x300:0x304] == bytes.fromhex('49 89 08 c3')
+                     and data[0x310:] == bytes.fromhex('b8 05 00 00 c0 c3'))
+        else:
+            # +43: mov r10, ring; lock bts dword [r10+256], 0; jc +7
+            # Then one doorbell, mov eax, 0x71000000; syscall, and one release,
+            # mov dword [r10+256], 0; ret.
+            valid = (valid
+                     and data[43:65] == bytes.fromhex('49 ba 00 00 00 0c 80 00 00 00'
+                                                      'f0 41 0f ba aa 00 01 00 00 00 72 c6')
+                     and data.count(doorbell + b'\x0f\x05') == 1
+                     and data.count(release + b'\xc3') == 1)
+        if not valid:
+            raise ValueError('unexpected isolated NTDLL entry layout')
+        data = bytearray(data)
+    pages[slot] = (2, data.ljust(PAGE, b'\xcc'))
+
+
+def bind_client(cache, symbols, record, pages, split=False):
+    # Preserve the stock service numbers and Win64 ABI. Normally all calls
+    # jump to the same in-component ReactOS entry, never an RBT service or
+    # proxy. An isolated NTDLL has no executive in its address space: its
+    # veneers enter the ring code, and nothing in it binds to the executive.
+    # A desktop split shares one NTDLL between both kinds of root. Every veneer
+    # enters FAST, where a trusted root has jumps to the executive and an
+    # isolated root has map_fast's page instead. The returned entry is the one
+    # the GUI veneers must use too.
+    desktop = os.getenv('RBT_NT_DESKTOP_SPLIT') == '1'
+    if desktop and (not split or FAST in pages or pages.get(FAST - PAGE, (0,))[0] != 2):
+        raise ValueError('a desktop split requires RBT_NT_SPLIT=1 and map_fast before bind_client')
+    # An unsplit build never runs map_fast, which checks this otherwise.
+    if not desktop and os.getenv('RBT_NT_ASYNC', '') not in ('', '0'):
+        raise ValueError('RBT_NT_ASYNC=1 requires RBT_NT_DESKTOP_SPLIT=1')
     entry = code_symbol(symbols, 'KiSystemCallEntry64', record, pages)
     base = BASE + 0x1400000
-    with pefile.PE(str(cache / 'out/dll/ntdll/ntdll.dll'), fast_load=True) as dll:
+    ntdll = ntdll_path(cache)
+    with pefile.PE(str(ntdll), fast_load=True) as dll:
         dll.parse_data_directories(directories=[0, 1])
         if getattr(dll, 'DIRECTORY_ENTRY_IMPORT', None) or dll.OPTIONAL_HEADER.AddressOfEntryPoint:
             raise ValueError('unexpected NTDLL dependencies')
-        image = layout(dll, base, BASE + 0x1800000 - base, pages)
+        limit = FAST - PAGE if desktop else FAST if split else CLIENT_LIMIT
+        image = layout(dll, base, BASE + limit - base, pages)
         struct.pack_into('<Q', image, dll.OPTIONAL_HEADER.get_field_absolute_offset('ImageBase'), base)
         output = code_symbol(symbols, 'RbtDebugService', record, pages)
         bind_debug(pages, code_symbol(symbols, 'DebugService', record, pages), output)
-        client_symbols = subprocess.check_output(['llvm-nm', '--defined-only', cache / 'out/dll/ntdll/ntdll.dll'], text=True)
+        client_symbols = subprocess.check_output(['llvm-nm', '--defined-only', ntdll], text=True)
         client = {'base': base, 'preferred_base': dll.OPTIONAL_HEADER.ImageBase, 'size': len(image)}
-        bind_debug(pages, code_symbol(client_symbols, 'DebugService', client, pages), output)
+        if desktop:
+            trusted = bytearray(b'\xcc' * PAGE)
+            for offset, destination in ((0, entry), (32, output)):
+                struct.pack_into('<Bi', trusted, offset, 0xe9, destination - (BASE + FAST + offset + 5))
+            pages[FAST] = (2, trusted)
+        if desktop or not split:
+            bind_debug(pages, code_symbol(client_symbols, 'DebugService', client, pages),
+                       BASE + FAST + 32 if desktop else output)
         # FS holds this instance's PCR. Restoring a legacy segment selector
         # on an AMD64 unwind would clear its MSR base before the next call.
         restore = code_symbol(client_symbols, 'RtlpRestoreContextInternal', client, pages) - base
@@ -85,7 +184,8 @@ def bind_client(cache, symbols, record, pages):
                 for match in body.finditer(image, start, start + section.SizeOfRawData):
                     entries[match.start()] = int.from_bytes(match[1], 'little')
         table = (cache / 'src/ntoskrnl/include/sysfuncs.h').read_text()
-        names = re.findall(r'^\s*SVC_\((\w+),\s*\d+\)', table, re.MULTILINE)
+        services = re.findall(r'^\s*SVC_\((\w+),\s*(\d+)\)', table, re.MULTILINE)
+        names = [name for name, _ in services]
         if sorted(entries.values()) != list(range(len(names))):
             raise ValueError('NTDLL and ntoskrnl service inventories differ')
         for export in dll.DIRECTORY_ENTRY_EXPORT.symbols:
@@ -93,16 +193,27 @@ def bind_client(cache, symbols, record, pages):
                 index = entries.get(export.address)
                 if index is None or names[index] != export.name.decode('ascii')[2:]:
                     raise ValueError(f'NTDLL service number mismatch: {export.name}')
-        for rva in entries:
-            struct.pack_into('<BiB', image, rva + 5, 0xe9, entry - (base + rva + 10), 0xcc)
-    return entry
+        if desktop:
+            # The only service which may use the ring, in either mode.
+            service, = [i for i, item in enumerate(services) if item == ('QuerySystemTime', '1')]
+            struct.pack_into('<I', pages[FAST - PAGE][1], 1, service)
+        target = BASE + FAST if split else entry
+        for rva, index in entries.items():
+            # A ring request holds five arguments. Leave wider services as
+            # stock syscalls instead of silently dropping their stack tail.
+            # A desktop split's FAST page keeps the whole frame for any width.
+            if split and not desktop and int(services[index][1]) > RING_ARGUMENTS:
+                continue
+            struct.pack_into('<BiB', image, rva + 5, 0xe9, target - (base + rva + 10), 0xcc)
+    return target if desktop else entry
 
 
-def boot_trampoline(kernel, record, pages, cache):
+def boot_trampoline(kernel, record, pages, cache, split=False):
     symbols = subprocess.check_output(['llvm-nm', '--defined-only', kernel], text=True)
     target = code_symbol(symbols, 'RbtBoot', record, pages)
     for name, local in [('HalRequestSoftwareInterrupt', 'RbtRequestInterrupt'),
-                        ('HalClearSoftwareInterrupt', 'RbtClearInterrupt')]:
+                        ('HalClearSoftwareInterrupt', 'RbtClearInterrupt'),
+                        ('KeQueryPerformanceCounter', 'RbtQueryPerformanceCounter')]:
         slot, = [patch['iat_rva'] for patch in record['imports']
                  if patch['provider'] == 'hal.dll' and patch['symbol'] == name]
         offset = record['base'] - BASE + slot
@@ -110,7 +221,7 @@ def boot_trampoline(kernel, record, pages, cache):
         if kind != 1 or offset & 7:
             raise ValueError(f'invalid kernel HAL import: {name}')
         struct.pack_into('<Q', data, offset % PAGE, code_symbol(symbols, local, record, pages))
-    service_entry = bind_client(cache, symbols, record, pages)
+    service_entry = bind_client(cache, symbols, record, pages, split)
 
     # Tail-jump so the bridge's Win64 arguments, return address and shadow space
     # reach the private kernel entry unchanged.
@@ -135,9 +246,15 @@ def launch_inputs(cache, images, pages, stage, media, session):
     rl_selftest = code_symbol(symbols, 'RbtRootlessSelfTest', images['win32k.sys'], pages)
     rl_composite = code_symbol(symbols, 'RbtRootlessCompositeTo', images['win32k.sys'], pages)
     rl_pack = code_symbol(symbols, 'RbtRootlessPackFrame', images['win32k.sys'], pages)
-    struct.pack_into('<IQQQQQ', inventory, 0x1fc, int(session), probe, rl_enable, rl_selftest, rl_composite, rl_pack)
-    if len(media) > 8 + 64 * 112:
-        raise ValueError('volume directory exceeds the file grant count')
+    rl_resolve = code_symbol(symbols, 'RbtRootlessResolveGpu', images['win32k.sys'], pages)
+    # Only a desktop split has the external input.c; otherwise grant no caller.
+    rl_input = (code_symbol(symbols, 'RbtRootlessResolveInput', images['win32k.sys'], pages)
+                if os.getenv('RBT_NT_DESKTOP_SPLIT') == '1' else 0)
+    struct.pack_into('<IQQQQQQQ', inventory, 0x1fc, int(session), probe, rl_enable, rl_selftest, rl_composite,
+                     rl_pack, rl_resolve, rl_input)  # rl_resolve is at 0x228, rl_input at 0x230.
+    # RBT_MEDIA in volume.h: an 8-byte header and 112-byte records, in two pages.
+    if len(media) > min(8 + MEDIA_FILE_MAX * 112, 2 * PAGE):
+        raise ValueError(f'volume directory of {len(media)} bytes exceeds {MEDIA_FILE_MAX} files or two pages')
     for offset in (0, PAGE):
         pages[INVENTORY + 2 * PAGE + offset] = (1, media[offset:offset + PAGE].ljust(PAGE, b'\0'))
     pages[INVENTORY] = (1, inventory)
@@ -151,10 +268,78 @@ def launch_inputs(cache, images, pages, stage, media, session):
             pages[offset + start] = (1, data[start:start + PAGE].ljust(PAGE, b'\0'))
 
 
+def launch_units(media, pages):
+    """Return the contents of LAUNCHES for a domain proof's volume directory.
+
+    These are the two programs' image RVAs in 64 KiB units, as u16s in directory
+    order. native.py writes that in source order, RBT_NT_PACKAGE's program first.
+    Programs are found by placement and checked against their mapped boot files,
+    never by name.
+    """
+    if len(media) < 8:
+        raise ValueError('domain proof: malformed volume directory')
+    count, reserved = struct.unpack_from('<II', media)
+    if reserved or len(media) != 8 + 112 * count:
+        raise ValueError('domain proof: malformed volume directory')
+    programs = []
+    for offset, size, rva, reserved, _ in struct.iter_unpack('<IIII96s', memoryview(media)[8:]):
+        if rva < ENGINE_IMAGE_START:
+            continue  # A system image, or zero for a file that is not an image.
+        if (rva >= ENGINE_IMAGE_END or rva % 0x10000 or reserved or offset % PAGE
+                or not ENGINE_FILES <= offset < ENGINE_FILES_END or not 0 < size <= ENGINE_FILES_END - offset):
+            raise ValueError(f'domain proof: invalid external image record at RVA {rva:#x}')
+        chunks = [pages.get(at, (0, b'')) for at in range(offset, offset + size, PAGE)]
+        if any(kind != 1 or len(data) != PAGE for kind, data in chunks):
+            raise ValueError(f'domain proof: the boot file for RVA {rva:#x} is not mapped read-only')
+        try:
+            with pefile.PE(data=b''.join(data for _, data in chunks)[:size], fast_load=True) as pe:
+                program, opt = pe.is_exe(), pe.OPTIONAL_HEADER
+                base, end, entry = opt.ImageBase, rva + opt.SizeOfImage, rva + opt.AddressOfEntryPoint
+        except pefile.PEFormatError as error:
+            raise ValueError(f'domain proof: the boot file for RVA {rva:#x} is not a PE: {error}') from None
+        if (not program or base != BASE + rva or not rva < entry < end <= ENGINE_IMAGE_END
+                or pages.get(entry & -PAGE, (0,))[0] != 2):
+            raise ValueError(f'domain proof: RVA {rva:#x} does not hold its boot file as a mapped executable')
+        programs.append((rva, end))
+    if len(programs) != 2:
+        raise ValueError(f'domain proof: need two external programs, not {len(programs)}')
+    (first, first_end), (second, second_end) = programs
+    if first < second_end and second < first_end:
+        raise ValueError('domain proof: the external programs overlap')
+    return struct.pack('<HH', first >> 16, second >> 16)
+
+
 def pack(cache, out, work, profile):
+    # build.sh checks these too, but this file can also be run directly.
+    for name in ('RBT_NT_SPLIT', 'RBT_NT_DESKTOP_SPLIT'):
+        if os.getenv(name, '') not in ('', '0', '1'):
+            raise ValueError(f'{name} must be 0 or 1, not {os.environ[name]!r}')
+    split = os.getenv('RBT_NT_SPLIT') == '1'
+    desktop_split = os.getenv('RBT_NT_DESKTOP_SPLIT') == '1'
+    # app.py rejects both together. One engine.pages holds one program, or two
+    # with the test-only RBT_NT_DOMAIN_PROOF.
+    external = bool(os.getenv('RBT_NT_APP') or os.getenv('RBT_NT_PACKAGE'))
+    if desktop_split and not (split and profile == '--desktop'):
+        raise ValueError('RBT_NT_DESKTOP_SPLIT=1 requires RBT_NT_SPLIT=1 and --desktop')
+    if split and profile and not desktop_split:
+        raise ValueError(f'RBT_NT_SPLIT=1 with {profile} requires --desktop and RBT_NT_DESKTOP_SPLIT=1')
+    # An external program never runs unsplit, and a desktop split runs only that.
+    if external and not desktop_split:
+        raise ValueError('RBT_NT_APP and RBT_NT_PACKAGE require --desktop, RBT_NT_SPLIT=1 and '
+                         'RBT_NT_DESKTOP_SPLIT=1')
+    if desktop_split and not external:
+        raise ValueError('RBT_NT_DESKTOP_SPLIT=1 requires RBT_NT_APP or RBT_NT_PACKAGE')
+    proof = bool(os.getenv('RBT_NT_DOMAIN_PROOF'))
+    if proof and not (desktop_split and os.getenv('RBT_NT_PACKAGE')):
+        raise ValueError('RBT_NT_DOMAIN_PROOF requires RBT_NT_PACKAGE, --desktop, RBT_NT_SPLIT=1 and '
+                         'RBT_NT_DESKTOP_SPLIT=1')
+    # The desktop split runs the external program, not the probe.
+    probe = Path(os.environ['RBT_NT_PROBE']).resolve(strict=True) if split and not desktop_split else None
     bridge = Path('user/components/bridge.S').resolve()
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
+    # An earlier proof's file must not describe this build, even if it fails.
+    (work / LAUNCHES).unlink(missing_ok=True)
     with TemporaryDirectory(prefix='.pack-', dir=work) as directory:
         stage = Path(directory)
         # Strip DWARF without changing the build tree or dropping INIT and COFF symbols.
@@ -165,13 +350,16 @@ def pack(cache, out, work, profile):
         pages = {}
         link(stage, plan, pages, keep_init=True, bind_delay=True)
         images = plan['images']
-        fault, entry = boot_trampoline(stage / KERNEL, images[KERNEL], pages, cache)
+        if split:
+            map_fast(stage, pages)
+        fault, entry = boot_trampoline(stage / KERNEL, images[KERNEL], pages, cache, split)
         session = 2 if profile == '--desktop' else 1 if profile == '--session' else 0
         gui = session or profile == '--gui'
         media = pack_native(cache, pages, csr=bool(profile), gui_entry=entry if gui else None,
                             session_image=out / 'base/system/smss/smss.exe' if session else None,
-                            desktop_out=out if session == 2 else None)
+                            desktop_out=out if session == 2 else None, probe=probe)
         launch_inputs(cache, images, pages, stage, media, session)
+        launches = launch_units(media, pages) if proof else None
 
         obj = stage / 'bridge.o'
         adapter = stage / 'bridge.S'
@@ -195,6 +383,9 @@ def pack(cache, out, work, profile):
         # The composer takes bridge.bin from its current directory.
         with chdir(work):
             emit(work / 'engine.pages', pages, ENTRY, grants=POOL_GRANTS, engine=True)
+        if launches is not None:
+            (stage / LAUNCHES).write_bytes(launches)
+            os.replace(stage / LAUNCHES, work / LAUNCHES)
 
 
 if __name__ == '__main__':

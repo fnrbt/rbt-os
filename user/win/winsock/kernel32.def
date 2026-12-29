@@ -1,0 +1,12 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateEventW
+    DeleteCriticalSection
+    DisableThreadLibraryCalls
+    EnterCriticalSection
+    GetTickCount
+    InitializeCriticalSection
+    LeaveCriticalSection
+    SetEvent
+    WaitForSingleObject

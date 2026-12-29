@@ -35,7 +35,7 @@ static struct {
     char title[TextCapacity];
 } dialog;
 
-// Printable ASCII rows from the compositor's os/font.fs (one MSB-first byte per row).
+// Printable ASCII rows from the compositor's lib/graphics/font.fs (one MSB-first byte per row).
 static const unsigned char font[][16] = {
 #include "clock-font.inc"
 };

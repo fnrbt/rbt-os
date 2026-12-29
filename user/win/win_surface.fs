@@ -3,7 +3,8 @@ module WinSurface
 let private maxWidth = 1600
 let private maxHeight = 900
 let private validSize w h = w > 0 && w <= maxWidth && h > 0 && h <= maxHeight
-let private pagesFor w h = (w * h * 4<bytes> + pageBytes - 1<bytes>) / pageBytes
+let private pagesOf (length: int<bytes>) = (length + pageBytes - 1<bytes>) / pageBytes
+let private pagesFor w h = pagesOf (w * h * 4<bytes>)
 
 // Matches user/win/win_protocol.h. The launcher maps a fresh RW/NX grant
 // at this VA in each GUI root; neither its VA nor its frames are wire fields.
@@ -43,6 +44,7 @@ type private SurfaceEvent =
 type private Surface =
     { OpenWindow: int -> int -> bool -> bool
       Present: PixelGrant -> int64
+      Render: PixelGrant -> int -> int64
       ReadEvent: unit -> SurfaceEvent
       Ready: Event
       DestroyWindow: unit -> bool
@@ -98,36 +100,18 @@ module private CompositorSurface =
     let private openWindow s w h resizable =
         if not (gpuClientAvailable s.Client) then false
         else
-            let m = message COMP_SURF_CREATE_SIZE COMP_SURF_CREATE_HDR
-            if m <= 0 then false
+            let flags = COMP_F_OPAQUE ||| COMP_F_DECORATED ||| (if resizable then COMP_F_RESIZABLE else 0)
+            let sid = createWindow s.Client w h flags 96 96 false
+            if sid < 0 then false
             else
-                let mutable q = kStruct<CompSurfCreate> (msgPayloadK m)
-                q.W <- w
-                q.H <- h
-                let resize = if resizable then COMP_F_RESIZABLE else 0
-                q.Flags <- COMP_F_OPAQUE ||| COMP_F_DECORATED ||| resize
-                // Coordinates are the content origin, inside the native frame.
-                q.X <- 96
-                q.Y <- 96
-                q.Pad <- 0
-                let sid = gpuCreateWindow s.Client m
-                if sid < 0 then false
-                else
-                    s.Sid <- sid
-                    s.Serial <- 0
-                    s.ViewW <- w
-                    s.ViewH <- h
-                    true
+                s.Sid <- sid
+                s.Serial <- 0
+                s.ViewW <- w
+                s.ViewH <- h
+                true
 
     let private destroyWindow s =
-        let m = message COMP_SURF_DESTROY_SIZE COMP_SURF_DESTROY_HDR
-        let ok =
-            if m <= 0 then false
-            else
-                let mutable q = kStruct<CompSurfDestroy> (msgPayloadK m)
-                q.Sid <- s.Sid
-                q.Pad <- 0
-                gpuCall s.Client m 0 = 1
+        let ok = gpuDestroyWindow s.Client s.Sid
         // If the RPC failed, closure of the lane reaps any surviving surface.
         if ok then s.Sid <- -1 else dispose s
         ok
@@ -148,25 +132,84 @@ module private CompositorSurface =
         if handle <> 0 then copyPixels grant handle 0<bytes> 0<bytes> length
         handle
 
+    let private queue s started handle =
+        if handle = 0 then -1L
+        else
+            let stride = s.ViewW * 4
+            let accepted = gpuQueueFrame s.Client s.Sid s.Serial handle stride 0 0 0 0
+            let elapsed = nowUs () - started
+            bufRelease handle
+            if not accepted then -1L
+            else
+                putS "[WIN] present accepted bytes="
+                putd (stride * s.ViewH)
+                putS " service_us="
+                putd (int elapsed)
+                nl ()
+                1L
+
     let private present s grant =
         if not (gpuClientAvailable s.Client) then -1L
         else
             let started = nowUs ()
-            let stride = s.ViewW * 4<bytes>
-            let handle = viewBuffer s grant stride
-            if handle = 0 then -1L
+            queue s started (viewBuffer s grant (s.ViewW * 4<bytes>))
+
+    // An image buffer is four bytes of transferred authority, not pixels: it
+    // is never read or copied here, only checked and passed on.
+    // Queueing alone may only stage the frame, so hold the guest's Present until
+    // the compositor has taken it: one image in flight per surface. The reply
+    // follows its flush attempt but does not prove that the flush reached the
+    // display. Only the reply lane is drained; input events stay queued.
+    let private queueImage s started image =
+        let queued =
+            vgpuImageFits image s.ViewW s.ViewH &&
+            gpuQueueFrame s.Client s.Sid s.Serial image (s.ViewW * 4) 0 0 0 0
+        bufRelease image
+        // A timeout or closed lane retires the client; a superseded frame
+        // completes the wait but is not accepted.
+        let accepted =
+            queued && gpuFinishFrames s.Client (deadlineInMs 12000L<ms>) && gpuFrameAccepted s.Client
+        let elapsed = nowUs () - started
+        if not accepted then -1L
+        else
+            putS "[WIN] image queued w="
+            putd s.ViewW
+            putS " h="
+            putd s.ViewH
+            putS " service_us="
+            putd (int elapsed)
+            nl ()
+            1L
+
+    // One synchronous submission in flight per lane. Only opaque command
+    // bytes cross to the renderer; submit borrows them, and every buffer
+    // that wait returns is ours to release.
+    let private render s (port: Render.Port option) grant length =
+        match port with
+        | Some lane when gpuClientAvailable s.Client ->
+            let started = nowUs ()
+            let h = bufAllocTry length
+            if h = 0 then -1L
             else
-                let accepted = gpuQueueFrame s.Client s.Sid s.Serial handle (int stride) 0 0 0 0
-                let elapsed = nowUs () - started
-                bufRelease handle
-                if not accepted then -1L
+                copyPixels grant h 0<bytes> 0<bytes> (length * 1<bytes>)
+                let commands = bufFreeze h
+                if commands = noFrozenBuf then
+                    bufRelease h
+                    -1L
                 else
-                    putS "[WIN] present accepted bytes="
-                    putd (int (stride * s.ViewH))
-                    putS " service_us="
-                    putd (int elapsed)
-                    nl ()
-                    1L
+                    let serial = Render.submit lane commands
+                    bufFrozenRelease commands
+                    if serial <= 0 then -1L
+                    else
+                        let struct (kind, result) = Render.wait lane serial
+                        // A readback must be a present of exactly the negotiated view.
+                        if kind = 1 && result > 0 && Render.readbackFits result s.ViewW s.ViewH then queue s started result
+                        elif kind = 2 && result > 0 then queueImage s started result
+                        else
+                            if result > 0 then bufRelease result
+                            // Completed without a frame: nothing to present.
+                            if kind = 3 && result = 0 then 1L else -1L
+        | _ -> -1L
 
     let private configure s (e: SurfaceEvent) =
         let w = e.X
@@ -194,12 +237,12 @@ module private CompositorSurface =
                     msgRelease m
                     if e.Kind = SurfaceEventKind.Configure then configure s e else e
 
-    let create port =
+    let create port renderer =
         let client = gpuOpen port
         let s =
             { Client = client; Events = gpuFrameEvents client; Sid = -1; Serial = 0
               ViewW = 0; ViewH = 0 }
-        { OpenWindow = openWindow s; Present = present s
+        { OpenWindow = openWindow s; Present = present s; Render = render s renderer
           ReadEvent = (fun () -> readEvent s); DestroyWindow = (fun () -> destroyWindow s)
           Ready = Readable s.Events
           Dispose = (fun () -> dispose s) }
@@ -254,19 +297,21 @@ let private winKey code =
 type State = private {
     Surface: Surface; Grant: PixelGrant; mutable Open: bool; mutable Retired: bool; mutable Paint: bool
     EnsurePages: int -> bool; mutable Width: int; mutable Height: int
+    // Command bytes granted by WinReserveGpu since this window opened.
+    mutable Reserved: int
     Keys: int[]; mutable Focused: bool; mutable AltMenuTap: bool
     mutable MouseX: int; mutable MouseY: int; mutable Buttons: int
     mutable ClickButton: int; mutable ClickX: int; mutable ClickY: int; mutable ClickAt: int64<tsc> }
 
 let private withSurface surface token frames ensure =
     { Surface = surface; Grant = { Token = token; Frames = frames }
-      EnsurePages = ensure; Width = 0; Height = 0
+      EnsurePages = ensure; Width = 0; Height = 0; Reserved = 0
       Open = false; Retired = false; Paint = false
       Keys = Array.zeroCreate (194 / 32 + 1); Focused = false; AltMenuTap = false
       MouseX = -1; MouseY = -1; Buttons = 0
       ClickButton = 0; ClickX = 0; ClickY = 0; ClickAt = 0L<tsc> }
 
-let create (port: GpuPort) token frames ensure = withSurface (CompositorSurface.create port) token frames ensure
+let create (port: GpuPort) renderer token frames ensure = withSurface (CompositorSurface.create port renderer) token frames ensure
 
 let retire state =
     if not state.Retired then
@@ -393,12 +438,23 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
         else
             state.Width <- a
             state.Height <- b
+            state.Reserved <- 0
             state.Open <- true
             state.Paint <- true
             resetInput state
             putS "[WIN] created hwnd=1\n"
             (int64 state.Grant.Token <<< 32) ||| 1L
     elif not state.Open || hwnd <> 1 then -1L
+    elif op = 7 || op = 8 then
+        if a <> state.Grant.Token || not (Render.validEnvelopeLength b) || c <> 0 || d <> 0 || e <> 0 then -1L
+        elif op = 7 then
+            // Read only the current view or what the guest explicitly reserved.
+            if b > max (state.Width * state.Height * 4) state.Reserved then -1L
+            else state.Surface.Render state.Grant b
+        elif not (state.EnsurePages (pagesOf (b * 1<bytes>))) then -1L
+        else
+            state.Reserved <- max state.Reserved b
+            1L
     elif op = 3 then
         // Only the current negotiated extent is readable, even after a shrink.
         let stride = state.Width * 4<bytes>
@@ -417,6 +473,7 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
     elif op = 5 then
         let closed = state.Surface.DestroyWindow ()
         state.Open <- false
+        state.Reserved <- 0
         if closed then
             putS "[WIN] closed hwnd=1\n"
             1L
@@ -467,6 +524,8 @@ let checkOffscreen () =
             let mutable displayedLeft = empty
             let mutable displayedRight = empty
             let mutable disposed = 0
+            let mutable rendered = 0
+            let mutable renderedTail = 0
             let payload = kAdd page 32<bytes>
             let sid = 17
             let mutable eventBytes = 0
@@ -475,19 +534,31 @@ let checkOffscreen () =
                 eventBytes <- 0
                 if n = 0 then event SurfaceEventKind.Empty
                 else decodeEvent sid payload n
-            let target display readEvent =
-                { OpenWindow = (fun w h _ -> w = width && h = height)
+            let target viewW viewH display readEvent =
+                { OpenWindow = (fun w h _ -> w = viewW && h = viewH)
                   Present = (fun grant ->
                       copyGrant grant across page 8<bytes>
                       copyGrant grant (grantSize - 4<bytes>) (kAdd page 8<bytes>) 4<bytes>
                       display (struct (kRd32 page 0<bytes>, kRd32 page 4<bytes>, kRd32 page 8<bytes>))
                       1L)
+                  Render = (fun grant length ->
+                      copyGrant grant ((length - 4) * 1<bytes>) page 4<bytes>
+                      rendered <- length
+                      renderedTail <- kRd32 page 0<bytes>
+                      1L)
                   ReadEvent = readEvent
                   Ready = Never
                   DestroyWindow = (fun () -> true)
                   Dispose = (fun () -> disposed <- disposed + 1) }
-            let a = withSurface (target (fun value -> displayedLeft <- value) read) 41 left ensure
-            let b = withSurface (target (fun value -> displayedRight <- value) (fun () -> event SurfaceEventKind.Empty)) 42 right ensure
+            let a = withSurface (target width height (fun value -> displayedLeft <- value) read) 41 left ensure
+            let b = withSurface (target width height (fun value -> displayedRight <- value) (fun () -> event SurfaceEventKind.Empty)) 42 right ensure
+            // A 5120-byte view whose page supply the checks control.
+            let mutable available = 2
+            let mutable asked = 0
+            let supply n =
+                asked <- n
+                n <= available
+            let small = withSurface (target 40 32 (fun _ -> ()) read) 43 left supply
             let p = kAdd page (pageBytes - 32<bytes>)
             kZero p 32<bytes>
             kWr32 p 0<bytes> 1
@@ -509,13 +580,67 @@ let checkOffscreen () =
                 kWr32 p 24<bytes> fmt
                 request s p 32<bytes>
             let submit s token = present s token 0 (int grantSize) (int strideBytes) COMP_FMT_XRGB8888
-            let shrink () =
+            let resize s w h =
                 let mutable q = kStruct<CompEvConfigure> (compMsgInit payload COMP_EV_CONFIGURE_HDR)
                 q.Sid <- sid
-                q.W <- 240
-                q.H <- 160
+                q.W <- w
+                q.H <- h
                 eventBytes <- COMP_EV_CONFIGURE_SIZE
-                send a 4 = 0x00A000F000000005L && submit a 41 = -1L
+                send s 4
+            let shrink () = resize a 240 160 = 0x00A000F000000005L && submit a 41 = -1L
+            let gpu s op token length = dispatch s op 1 token length 0 0 0 0
+            let refused s op token length =
+                rendered <- 0
+                gpu s op token length = -1L && rendered = 0
+            let accepted s token length = gpu s 7 token length = 1L && rendered = length
+            let openSmall () = dispatch small 1 0 40 32 0 0 0 0 = ((43L <<< 32) ||| 1L)
+            // Grants are per window: neither client can name the other's token.
+            let gpuGrantsOk () =
+                accepted a 41 (int grantSize) && renderedTail = 0x0043a1c9 &&
+                accepted b 42 (int grantSize) && renderedTail = 0x00e94327 &&
+                refused a 7 42 28 && refused b 7 41 28 && refused a 8 42 28 && refused b 8 41 28 &&
+                refused a 7 41 (int grantSize + 4)
+            let gpuBoundsOk () =
+                refused small 7 43 28 && refused small 8 43 28 && openSmall () &&
+                refused small 7 43 24 && refused small 7 43 30 && refused small 7 43 (-4) &&
+                accepted small 43 28 && accepted small 43 5120 && refused small 7 43 5124 &&
+                // Malformed reservations never reach the page supply.
+                asked = 2 && refused small 8 41 8192 && refused small 8 43 24 && refused small 8 43 8190 &&
+                refused small 8 43 4194308 && dispatch small 8 2 43 8192 0 0 0 0 = -1L &&
+                dispatch small 8 1 43 8192 1 0 0 0 = -1L && dispatch small 8 1 43 8192 0 1 0 0 = -1L &&
+                dispatch small 8 1 43 8192 0 0 1 0 = -1L && dispatch small 8 1 43 8192 0 0 0 1 = -1L &&
+                refused small 7 43 8192 &&
+                // A failed grant adds no authority and leaves the window usable.
+                refused small 8 43 8196 && asked = 3 && refused small 7 43 8196 && accepted small 43 5120 &&
+                gpu small 8 43 8192 = 1L && accepted small 43 8192 && refused small 7 43 8196 &&
+                refused small 8 43 8196 && accepted small 43 8192
+            let gpuGrowthOk () =
+                available <- 3
+                gpu small 8 43 8196 = 1L && accepted small 43 8196 && refused small 7 43 8200 &&
+                gpu small 8 43 28 = 1L && accepted small 43 8196 && // a smaller request keeps the rest
+                send small 5 = 1L && refused small 7 43 28 && refused small 8 43 28 &&
+                // Closing drops the reservation; the view then follows each resize.
+                openSmall () && refused small 7 43 8192 && accepted small 43 5120 && send small 4 = 15L &&
+                resize small 64 48 = 0x0030004000000005L && accepted small 43 12288 && refused small 7 43 12292 &&
+                resize small 8 8 = 0x0008000800000005L && accepted small 43 256 && refused small 7 43 260
+            let gpuMaximumOk () =
+                available <- 1024
+                gpu small 8 43 4194304 = 1L && asked = 1024 && refused small 7 43 4194308
+            // Real buffer metadata decides whether a readback is a 40x32 frame.
+            let readbackOk () =
+                let h = bufAllocTry 5120
+                if h = 0 then false
+                else
+                    let fits w h1 = Render.readbackFits h w h1
+                    let generic = fits 40 32 || fits 0 0 // same length, no extent
+                    bufMetaSet h 0 40
+                    bufMetaSet h 1 32
+                    let exact = fits 40 32
+                    let reshaped = fits 32 40 || fits 80 16 || fits 40 31 // the first two have the same area
+                    bufMetaSet h 1 33
+                    let wrongLength = fits 40 33 // the metadata matches but the bytes do not
+                    bufRelease h
+                    exact && not generic && not reshaped && not wrongLength
             let focus surface value =
                 let mutable q = kStruct<CompEvFocus> (compMsgInit payload COMP_EV_FOCUS_HDR)
                 q.Sid <- surface
@@ -603,11 +728,14 @@ let checkOffscreen () =
                 present a 41 0 (int grantSize) (int strideBytes) 0 = -1L &&
                 displayedLeft = empty && displayedRight = empty &&
                 submit a 41 = 1L && displayedLeft = struct (0x00123456, 0x00765432, 0x0043a1c9) &&
-                displayedRight = empty && inputOk () && shrink () && close () = 16L && send a 5 = 1L && submit a 41 = -1L &&
+                displayedRight = empty && gpuGrantsOk () && gpuBoundsOk () && gpuGrowthOk () && gpuMaximumOk () &&
+                readbackOk () &&
+                inputOk () && shrink () && close () = 16L && send a 5 = 1L && submit a 41 = -1L &&
                 submit b 42 = 1L && displayedRight = struct (0x00df6932, 0x004dc27a, 0x00e94327)
             retire a
             retire b
-            ok && disposed = 2
+            retire small
+            ok && disposed = 3
     if not (kIsNull page) then pageFreeK page
     for frame in left do if not (kIsNull frame) then pageFreeK frame
     for frame in right do if not (kIsNull frame) then pageFreeK frame

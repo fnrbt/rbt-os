@@ -1,6 +1,6 @@
 #pragma once
 
-#define RBT_FILE_MAX 64
+#define RBT_FILE_MAX 65
 
 typedef struct {
     ULONG Offset, Length, ImageRva, Reserved;

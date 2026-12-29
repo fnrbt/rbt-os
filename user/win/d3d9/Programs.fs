@@ -1,0 +1,1050 @@
+/// Programmable Direct3D 9 for the compact Win64 client: shader model 3 objects, vertex
+/// declarations, shader constants, streams and event queries, without a heap.
+///
+/// programs.c owns the storage. `p` is the address of its struct State, `s` that of d3d9.c's.
+/// Arguments are widened as described in D3d9.fs. An entry that changes how many objects the
+/// application holds leaves the device references it owes in POwed for its thunk to settle.
+module Programs
+
+open D3d9
+
+// --- struct State (programs.c asserts every offset) ----------------------------
+
+/// By object kind - 1
+[<Literal>]
+let PVtables = 0L
+/// IUnknown, then by object kind
+[<Literal>]
+let PIids = 32L
+[<Literal>]
+let PObjects = 40L
+[<Literal>]
+let PArena = 48L
+[<Literal>]
+let PVertices = 56L
+[<Literal>]
+let PVertexCapacity = 64L
+[<Literal>]
+let PVertexShader = 72L
+[<Literal>]
+let PPixelShader = 80L
+[<Literal>]
+let PDeclaration = 88L
+[<Literal>]
+let POwed = 96L
+/// Shader validation: an instruction other than a definition or declaration was seen.
+[<Literal>]
+let PStarted = 104L
+/// Shader validation: open flow control blocks, and their kinds in two bits each.
+[<Literal>]
+let PDepth = 112L
+[<Literal>]
+let PStack = 120L
+/// Shader validation: bit sets of the registers that the shader defines itself.
+[<Literal>]
+let PDefinedFloats = 128L
+[<Literal>]
+let PDefinedInts = 160L
+[<Literal>]
+let PDefinedBools = 168L
+[<Literal>]
+let PInputCount = 176L
+[<Literal>]
+let PElementCount = 184L
+[<Literal>]
+let PIndexData = 192L
+/// 2, 4, or 0 for a draw without indices
+[<Literal>]
+let PIndexSize = 200L
+/// The arguments of ProgramDraw
+[<Literal>]
+let PDrawType = 208L
+[<Literal>]
+let PDrawBase = 216L
+[<Literal>]
+let PDrawLow = 224L
+[<Literal>]
+let PDrawVertices = 232L
+[<Literal>]
+let PDrawStart = 240L
+[<Literal>]
+let PDrawCount = 248L
+[<Literal>]
+let PDrawIndexed = 256L
+[<Literal>]
+let PDrawData = 264L
+[<Literal>]
+let PDrawStride = 272L
+[<Literal>]
+let PDrawIndices = 280L
+[<Literal>]
+let PDrawFormat = 288L
+[<Literal>]
+let PDrawOut = 296L
+/// 16 x { buffer, offset, stride }. Entry 0 is unused: D3d9.fs has stream 0.
+[<Literal>]
+let PStreams = 304L
+/// 16 x { address, stride, room, type }
+[<Literal>]
+let PSources = 688L
+[<Literal>]
+let PLocations = 1200L
+/// D3DVERTEXELEMENT9[14], the elements of the current FVF
+[<Literal>]
+let PFvfElements = 1264L
+/// Shader constants, up to the end of the struct
+[<Literal>]
+let PConstantsVF = 1376L
+[<Literal>]
+let PConstantsPF = 5472L
+[<Literal>]
+let PStateBytes = 9696L
+
+[<Literal>]
+let SlotBytes = 24L
+[<Literal>]
+let SlotOffset = 8L
+[<Literal>]
+let SlotStride = 16L
+[<Literal>]
+let SourceBytes = 32L
+[<Literal>]
+let SourceStride = 8L
+/// The largest offset from the source's address at which an element can still start
+[<Literal>]
+let SourceRoom = 16L
+[<Literal>]
+let SourceType = 24L
+
+// --- struct Object -------------------------------------------------------------
+
+[<Literal>]
+let ObjectStride = 160L
+[<Literal>]
+let ORefs = 8L
+/// Device bindings. They keep the object alive but hold no device reference.
+[<Literal>]
+let OBound = 16L
+/// 0 is a free entry.
+[<Literal>]
+let OKind = 24L
+/// Arena block of the shader code, or of the declaration with its end marker
+[<Literal>]
+let OOffset = 32L
+[<Literal>]
+let OLength = 40L
+/// Shader: declared v registers. Declaration: has pretransformed positions.
+[<Literal>]
+let OInputs = 48L
+/// Vertex shader: declared o registers. Pixel shader: declared vPos and vFace.
+[<Literal>]
+let OOutputs = 56L
+[<Literal>]
+let OSamplers = 64L
+/// The shader may read a c register that it does not define.
+[<Literal>]
+let OConstants = 72L
+/// Shader: number of v registers. Declaration: number of elements. Query: issued.
+[<Literal>]
+let OCount = 80L
+/// u32[16]: usage | usage index << 8 of each v register of a vertex shader
+[<Literal>]
+let OSemantics = 96L
+
+[<Literal>]
+let KindVertexShader = 1L
+[<Literal>]
+let KindPixelShader = 2L
+[<Literal>]
+let KindDeclaration = 3L
+[<Literal>]
+let KindQuery = 4L
+
+[<Literal>]
+let MaxObjects = 512L
+[<Literal>]
+let ProgramArenaBytes = 262144L
+[<Literal>]
+let MaxShaderBytes = 65536L
+[<Literal>]
+let MaxStreams = 16L
+[<Literal>]
+let MaxElements = 64L
+[<Literal>]
+let ElementBytes = 8L
+
+let accept (condition: bool) : int = if condition then Ok else InvalidCall
+
+// --- objects and lifetime --------------------------------------------------------
+
+let objectAt (p: int64) (index: int64) : int64 = get p PObjects + index * ObjectStride
+
+let isObject (p: int64) (o: int64) (kind: int64) : bool =
+    let offset = o - get p PObjects
+    offset >= 0L && offset < MaxObjects * ObjectStride && offset % ObjectStride = 0L && get o OKind = kind
+
+/// A cleared table entry, still free, or 0.
+let findObject (p: int64) : int64 =
+    let mutable i = 0L
+    while i < MaxObjects && get (objectAt p i) OKind <> 0L do
+        i <- i + 1L
+    if i = MaxObjects then 0L
+    else
+        let o = objectAt p i
+        let mutable field = 0L
+        while field < ObjectStride do
+            put o field 0L
+            field <- field + 8L
+        o
+
+/// Arena space (first fit), or -1.
+let placeObject (p: int64) (size: int64) : int64 =
+    let needed = (size + 15L) &&& -16L
+    let mutable offset = 0L
+    let mutable i = 0L
+    while i < MaxObjects do
+        let o = objectAt p i
+        let start = get o OOffset
+        let finish = start + ((get o OLength + 15L) &&& -16L)
+        if get o OKind <> 0L && start < offset + needed && offset < finish then
+            offset <- finish
+            i <- 0L
+        else i <- i + 1L
+    if offset + needed > ProgramArenaBytes then -1L else offset
+
+/// References the application holds on an object, taken together, hold one on the device.
+let addObjectRef (p: int64) (o: int64) : int64 =
+    let refs = get o ORefs + 1L
+    if refs = 1L then put p POwed (get p POwed + 1L)
+    put o ORefs refs
+    refs
+
+let freeIfUnused (o: int64) : unit =
+    if get o ORefs = 0L && get o OBound = 0L then put o OKind 0L
+
+/// Give a completed entry to the application.
+let publish (p: int64) (o: int64) (kind: int64) (out: int64) : unit =
+    ptrWrite64 o (get p (PVtables + (kind - 1L) * 8L))
+    put o OKind kind
+    addObjectRef p o |> ignore
+    ptrWrite64 out o
+
+let bindObject (p: int64) (field: int64) (o: int64) : unit =
+    let old = get p field
+    if o <> 0L then put o OBound (get o OBound + 1L)
+    put p field o
+    if old <> 0L then
+        put old OBound (get old OBound - 1L)
+        freeIfUnused old
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramAddRef")>]
+let programAddRef (p: int64) (o: int64) : int64 = addObjectRef p o
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramRelease")>]
+let programRelease (p: int64) (o: int64) : int64 =
+    let refs = get o ORefs
+    if refs = 0L then 0L // Over-released, but still bound.
+    else
+        put o ORefs (refs - 1L)
+        if refs = 1L then
+            freeIfUnused o
+            put p POwed (get p POwed - 1L)
+        refs - 1L
+
+let sameGuid (a: int64) (b: int64) : bool =
+    ptrRead64 a = ptrRead64 b && ptrRead64 (a + 8L) = ptrRead64 (b + 8L)
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramQuery")>]
+let programQuery (p: int64) (o: int64) (iid: int64) (out: int64) : int =
+    if out = 0L then BadPointer
+    else
+        ptrWrite64 out 0L
+        let iids = get p PIids
+        if iid = 0L then BadPointer
+        elif sameGuid iid (ptrRead64 iids) || sameGuid iid (ptrRead64 (iids + get o OKind * 8L)) then
+            addObjectRef p o |> ignore
+            ptrWrite64 out o
+            Ok
+        else NoInterface
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetDevice")>]
+let programGetDevice (p: int64) (device: int64) (out: int64) : int =
+    if out = 0L then InvalidCall
+    else
+        ptrWrite64 out device
+        put p POwed (get p POwed + 1L)
+        Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramSetShader")>]
+let programSetShader (p: int64) (kind: int64) (o: int64) : int =
+    if o <> 0L && not (isObject p o kind) then InvalidCall
+    else
+        bindObject p (if kind = KindVertexShader then PVertexShader else PPixelShader) o
+        Ok
+
+/// The binding of an object kind: a shader or the declaration.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetBinding")>]
+let programGetBinding (p: int64) (kind: int64) (out: int64) : int =
+    if out = 0L then InvalidCall
+    else
+        let field =
+            if kind = KindVertexShader then PVertexShader
+            elif kind = KindPixelShader then PPixelShader
+            else PDeclaration
+        let o = get p field
+        if o <> 0L then addObjectRef p o |> ignore
+        ptrWrite64 out o
+        Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramActive")>]
+let programActive (p: int64) : int =
+    if get p PVertexShader <> 0L || get p PPixelShader <> 0L then 1 else 0
+
+// --- shader validation -----------------------------------------------------------
+// The tokens are checked for structure, register use and nesting, so that whoever
+// translates them can walk them safely. Which arithmetic is supported is up to them.
+
+let registerType (token: int64) : int64 = ((token >>> 28) &&& 7L) ||| ((token >>> 8) &&& 0x18L)
+let registerNumber (token: int64) : int64 = token &&& 0x7FFL
+let isParameter (token: int64) : bool = (token &&& 0x80000000L) <> 0L
+let isRelative (token: int64) : bool = (token &&& 0x2000L) <> 0L
+
+let hasBit (set: int64) (n: int64) : bool = ((get (set + (n >>> 6) * 8L) 0L >>> int (n &&& 63L)) &&& 1L) <> 0L
+let setBit (set: int64) (n: int64) : unit =
+    let word = set + (n >>> 6) * 8L
+    ptrWrite64 word (ptrRead64 word ||| (1L <<< int (n &&& 63L)))
+
+let floatLimit (pixel: bool) : int64 = if pixel then 224L else 256L
+let inputLimit (pixel: bool) : int64 = if pixel then 10L else 16L
+
+/// Destinations * 8 + sources of an instruction, -1 if this stage of shader model 3 does not
+/// have it, or -2 for subroutines.
+let operandShape (pixel: bool) (op: int64) (length: int64) : int64 =
+    if op = 0L || op = 29L || op = 39L || (op >= 42L && op <= 44L) then 0L // NOP, ENDLOOP, ENDREP, ELSE, ENDIF, BREAK
+    elif op = 25L || op = 26L || op = 28L || op = 30L then -2L      // CALL, CALLNZ, RET, LABEL
+    elif op = 38L || op = 40L || op = 96L then 1L                   // REP, IF, BREAKP
+    elif op = 27L || op = 41L || op = 45L then 2L                   // LOOP, IFC, BREAKC
+    elif op = 1L || op = 6L || op = 7L || op = 14L || op = 15L || op = 19L ||
+         (op >= 35L && op <= 37L) then 9L // MOV, RCP, RSQ, EXP, LOG, FRC, ABS, NRM, SINCOS
+    elif op = 2L || op = 3L || op = 5L || (op >= 8L && op <= 11L) || (op >= 20L && op <= 24L) ||
+         op = 32L || op = 33L || op = 94L then 10L // ADD, SUB, MUL, DP3, DP4, MIN, MAX, M4x4 .. M3x2, POW, CRS, SETP
+    elif op = 4L || op = 18L then 11L // MAD, LRP
+    elif pixel then
+        if op = 65L then 8L                         // TEXKILL
+        elif op = 91L || op = 92L then 9L           // DSX, DSY
+        elif op = 66L || op = 95L then 10L          // TEXLD, TEXLDL
+        elif op = 88L || op = 90L then 11L          // CMP, DP2ADD
+        elif op = 93L then 12L                      // TEXLDD
+        else -1L
+    elif op = 16L || op = 46L || op = 78L || op = 79L then 9L // LIT, MOVA, EXPP, LOGP
+    elif op = 12L || op = 13L || op = 17L || op = 95L then 10L // SLT, SGE, DST, TEXLDL
+    // SGN: assemblers differ in whether they keep its two unused shader model 2 temporaries.
+    elif op = 34L then (if length >= 4L then 11L else 9L)
+    else -1L
+
+/// Are the instruction's control bits valid? Only comparisons and TEXLD have any.
+let validControls (op: int64) (controls: int64) : bool =
+    if op = 41L || op = 45L || op = 94L then controls >= 1L && controls <= 6L
+    elif op = 66L then controls <= 2L
+    else controls = 0L
+
+/// Consecutive registers read by a source: matrix macros read one per row.
+let sourceRows (op: int64) (index: int64) : int64 =
+    if index <> 1L || op < 20L || op > 24L then 1L
+    elif op = 20L || op = 22L then 4L
+    elif op = 24L then 2L
+    else 3L
+
+let checkFloatConstant (p: int64) (o: int64) (pixel: bool) (n: int64) (rows: int64) (relative: bool) : int =
+    if n + rows > floatLimit pixel || (relative && pixel) then InvalidCall
+    else
+        let mutable i = n
+        while i < n + rows do
+            if relative || not (hasBit (p + PDefinedFloats) i) then put o OConstants 1L
+            i <- i + 1L
+        Ok
+
+/// ProgramPacket carries no integer or boolean constants, so the shader must define these.
+let checkDefined (set: int64) (n: int64) : int =
+    if n >= 16L then InvalidCall elif hasBit set n then Ok else NotAvailable
+
+let checkSource (p: int64) (o: int64) (pixel: bool) (op: int64) (index: int64) (token: int64) : int =
+    let kind = registerType token
+    let n = registerNumber token
+    let relative = isRelative token
+    let rows = sourceRows op index
+    if index = 1L && (op = 66L || op = 93L || op = 95L) then
+        accept (kind = 10L && not relative && n < 16L && hasBit (o + OSamplers) n)
+    elif op = 38L || (op = 27L && index = 1L) then
+        if kind = 7L && not relative then checkDefined (p + PDefinedInts) n else InvalidCall
+    elif op = 27L then accept (kind = 15L && n = 0L && not relative)
+    elif op = 96L || (op = 40L && kind = 19L) then accept (kind = 19L && n = 0L && not relative)
+    elif op = 40L then
+        if kind = 14L && not relative then checkDefined (p + PDefinedBools) n else InvalidCall
+    elif kind = 0L then accept (not relative && n + rows <= 32L)
+    elif kind = 1L then
+        let wanted = (1L <<< int rows) - 1L
+        accept (n + rows <= inputLimit pixel && ((get o OInputs >>> int n) &&& wanted) = wanted)
+    elif kind = 2L then checkFloatConstant p o pixel n rows relative
+    elif kind = 15L then accept (n = 0L && not relative)
+    elif kind = 17L then accept (pixel && n < 2L && not relative && hasBit (o + OOutputs) n)
+    else InvalidCall
+
+let checkDestination (o: int64) (pixel: bool) (op: int64) (token: int64) : int =
+    let kind = registerType token
+    let n = registerNumber token
+    let relative = isRelative token
+    if (token &&& 0xF0000L) = 0L then InvalidCall
+    elif op = 94L then accept (kind = 19L && n = 0L && not relative) // SETP writes p0.
+    elif op = 46L then accept (kind = 3L && n = 0L && not relative)  // MOVA writes a0.
+    elif kind = 0L then accept (n < 32L && not relative)
+    elif op = 65L then accept (kind = 1L && n < 10L && not relative && hasBit (o + OInputs) n)
+    elif pixel then
+        if relative then InvalidCall
+        elif kind = 8L && n < 4L then (if n = 0L then Ok else NotAvailable) // There is one render target.
+        else accept (kind = 9L && n = 0L)
+    else accept (kind = 6L && n < 12L && hasBit (o + OOutputs) n)
+
+/// The token after a relative parameter: aL, or a0 in a vertex shader.
+let validAddress (pixel: bool) (token: int64) : bool =
+    let kind = registerType token
+    isParameter token && not (isRelative token) && registerNumber token = 0L &&
+    (kind = 15L || (kind = 3L && not pixel))
+
+/// Track flow control blocks: 0 REP, 1 IF, 2 ELSE, 3 LOOP.
+let checkNesting (p: int64) (op: int64) : int =
+    let depth = get p PDepth
+    let stack = get p PStack
+    let top = if depth = 0L then -1L else stack &&& 3L
+    if op = 27L || op = 38L || op = 40L || op = 41L then
+        if depth = 24L then InvalidCall
+        else
+            put p PStack ((stack <<< 2) ||| (if op = 27L then 3L elif op = 38L then 0L else 1L))
+            put p PDepth (depth + 1L)
+            Ok
+    elif op = 42L then
+        put p PStack (stack + 1L)
+        accept (top = 1L)
+    elif op = 29L || op = 39L || op = 43L then
+        put p PStack (stack >>> 2)
+        put p PDepth (depth - 1L)
+        accept (if op = 29L then top = 3L elif op = 39L then top = 0L else top = 1L || top = 2L)
+    elif op = 44L || op = 45L || op = 96L then
+        let mutable inLoop = false
+        let mutable i = 0L
+        while i < depth do
+            let block = (stack >>> int (i * 2L)) &&& 3L
+            if block = 0L || block = 3L then inLoop <- true
+            i <- i + 1L
+        accept inLoop
+    else Ok
+
+let checkOperands (p: int64) (o: int64) (pixel: bool) (at: int64) (op: int64) (length: int64)
+                  (predicated: bool) (shape: int64) : int =
+    let destinations = shape >>> 3
+    let finish = at + 4L + length * 4L
+    // The predicate follows the destination.
+    let first = destinations + (if predicated then 1L else 0L)
+    let operands = first + (shape &&& 7L)
+    let mutable cursor = at + 4L
+    let mutable result = if predicated && destinations = 0L then InvalidCall else Ok
+    let mutable i = 0L
+    while result = Ok && i < operands do
+        if cursor >= finish then result <- InvalidCall
+        else
+            let token = read32 cursor
+            let relative = isRelative token
+            if not (isParameter token) || (relative && cursor + 8L > finish) then result <- InvalidCall
+            elif relative && not (validAddress pixel (read32 (cursor + 4L))) then result <- InvalidCall
+            elif i < destinations then result <- checkDestination o pixel op token
+            elif i < first then
+                result <- accept (registerType token = 19L && registerNumber token = 0L && not relative)
+            else result <- checkSource p o pixel op (i - first) token
+            cursor <- cursor + (if relative then 8L else 4L)
+            i <- i + 1L
+    if result = Ok && cursor <> finish then InvalidCall else result
+
+/// DEF, DEFI and DEFB
+let checkDefinition (p: int64) (pixel: bool) (at: int64) (op: int64) (length: int64) : int =
+    if length <> (if op = 47L then 2L else 5L) then InvalidCall
+    else
+        let token = read32 (at + 4L)
+        let n = registerNumber token
+        let kind = if op = 81L then 2L elif op = 48L then 7L else 14L
+        let limit = if op = 81L then floatLimit pixel else 16L
+        if not (isParameter token) || isRelative token || registerType token <> kind || n >= limit then InvalidCall
+        else
+            setBit (p + (if op = 81L then PDefinedFloats elif op = 48L then PDefinedInts else PDefinedBools)) n
+            Ok
+
+let checkDeclaration (o: int64) (pixel: bool) (at: int64) (length: int64) : int =
+    if length <> 2L then InvalidCall
+    else
+        let info = read32 (at + 4L)
+        let token = read32 (at + 8L)
+        let kind = registerType token
+        let n = registerNumber token
+        let usage = info &&& 31L
+        if not (isParameter info) || not (isParameter token) || isRelative token then InvalidCall
+        elif kind = 1L then
+            if n >= inputLimit pixel || usage > 13L then InvalidCall
+            elif pixel then
+                // Several semantics may share a register.
+                setBit (o + OInputs) n
+                Ok
+            elif hasBit (o + OInputs) n then InvalidCall
+            else
+                setBit (o + OInputs) n
+                put o OCount (get o OCount + 1L)
+                write32 (o + OSemantics + n * 4L) (usage ||| (((info >>> 16) &&& 15L) <<< 8))
+                Ok
+        elif kind = 6L && not pixel then
+            if n >= 12L || usage > 13L then InvalidCall
+            else
+                setBit (o + OOutputs) n
+                Ok
+        elif kind = 10L then
+            let texture = (info >>> 27) &&& 15L // 2D, CUBE or VOLUME
+            if n >= 16L || texture < 2L || texture > 4L then InvalidCall
+            elif not pixel then NotAvailable // There is no vertex texture fetch.
+            else
+                setBit (o + OSamplers) n
+                Ok
+        elif kind = 17L && pixel && n < 2L then
+            setBit (o + OOutputs) n
+            Ok
+        else InvalidCall
+
+/// One instruction whose tokens are within bounds.
+let checkInstruction (p: int64) (o: int64) (pixel: bool) (at: int64) : int =
+    let token = read32 at
+    let op = token &&& 0xFFFFL
+    let length = (token >>> 24) &&& 15L
+    let predicated = (token &&& 0x10000000L) <> 0L
+    // Bits 29 to 31 are reserved, or belong to older shader models.
+    if (token &&& 0xE0000000L) <> 0L || not (validControls op ((token >>> 16) &&& 255L)) then InvalidCall
+    elif op = 31L || op = 47L || op = 48L || op = 81L then
+        if predicated || get p PStarted <> 0L then InvalidCall
+        elif op = 31L then checkDeclaration o pixel at length
+        else checkDefinition p pixel at op length
+    else
+        put p PStarted 1L
+        let shape = operandShape pixel op length
+        if shape = -1L then InvalidCall
+        elif shape = -2L then NotAvailable
+        else
+            let nesting = checkNesting p op
+            if nesting <> Ok then nesting else checkOperands p o pixel at op length predicated shape
+
+/// Validate a shader and describe it in the free entry `o`. The application gives no length:
+/// nothing past the END token, or past MaxShaderBytes, is read.
+let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
+    let pixel = kind = KindPixelShader
+    let version = read32 code
+    if (version >>> 16) <> (if pixel then 0xFFFFL else 0xFFFEL) then InvalidCall
+    elif (version &&& 0xFFFFL) <> 0x300L then NotAvailable
+    else
+        let mutable field = PStarted
+        while field <= PDefinedBools do
+            put p field 0L
+            field <- field + 8L
+        let mutable at = 4L
+        let mutable finished = false
+        let mutable result = Ok
+        while result = Ok && not finished do
+            if at + 4L > MaxShaderBytes then result <- OutOfVideoMemory
+            else
+                let token = read32 (code + at)
+                let op = token &&& 0xFFFFL
+                if op = 0xFFFFL then
+                    finished <- true
+                    at <- at + 4L
+                    if token <> 0xFFFFL || get p PDepth <> 0L then result <- InvalidCall
+                elif op = 0xFFFEL then
+                    // A comment, with a longer length field than instructions have
+                    if (token &&& 0x80000000L) <> 0L then result <- InvalidCall
+                    at <- at + 4L + ((token >>> 16) &&& 0x7FFFL) * 4L
+                else
+                    let size = 4L + ((token >>> 24) &&& 15L) * 4L
+                    if at + size > MaxShaderBytes then result <- OutOfVideoMemory
+                    else
+                        result <- checkInstruction p o pixel (code + at)
+                        at <- at + size
+        put o OLength at
+        // Without inputs there would be no vertices to submit.
+        if result = Ok && not pixel && get o OCount = 0L then NotAvailable else result
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramCreateShader")>]
+let programCreateShader (p: int64) (kind: int64) (code: int64) (out: int64) : int =
+    if out = 0L then InvalidCall
+    else
+        ptrWrite64 out 0L
+        if code = 0L then InvalidCall
+        else
+            let o = findObject p
+            if o = 0L then OutOfVideoMemory
+            else
+                let result = checkShader p o kind code
+                if result <> Ok then result
+                else
+                    let size = get o OLength
+                    let offset = placeObject p size
+                    if offset < 0L then OutOfVideoMemory
+                    else
+                        put o OOffset offset
+                        move (get p PArena + offset) code size
+                        publish p o kind out
+                        Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetFunction")>]
+let programGetFunction (p: int64) (o: int64) (data: int64) (size: int64) : int =
+    if size = 0L then InvalidCall
+    else
+        let length = get o OLength
+        if data <> 0L && read32 size < length then InvalidCall
+        else
+            if data <> 0L then move data (get p PArena + get o OOffset) length
+            write32 size length
+            Ok
+
+// --- constants ---------------------------------------------------------------------
+
+/// `registers` is the constant array, of `limit` registers of `bytes` bytes.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramSetConstants")>]
+let programSetConstants (registers: int64) (limit: int64) (bytes: int64) (start: int64) (data: int64) (count: int64) : int =
+    if data = 0L || start >= limit || start + count > limit then InvalidCall
+    else
+        move (registers + start * bytes) data (count * bytes)
+        Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetConstants")>]
+let programGetConstants (registers: int64) (limit: int64) (bytes: int64) (start: int64) (out: int64) (count: int64) : int =
+    if out = 0L || start >= limit || start + count > limit then InvalidCall
+    else
+        move out (registers + start * bytes) (count * bytes)
+        Ok
+
+// --- vertex declarations -------------------------------------------------------------
+
+/// Bytes of a D3DDECLTYPE up to FLOAT16_4.
+let typeBytes (kind: int64) : int64 =
+    if kind <= 3L then (kind + 1L) * 4L                                       // FLOAT1 to FLOAT4
+    elif kind = 7L || kind = 10L || kind = 12L || kind = 16L then 8L          // four 16-bit channels
+    else 4L
+
+// D3DVERTEXELEMENT9: u16 stream, offset; u8 type, method, usage, usage index
+let elementStream (element: int64) : int64 = int64 (ptrRead16 element)
+let elementOffset (element: int64) : int64 = int64 (ptrRead16 (element + 2L))
+let elementType (element: int64) : int64 = int64 (ptrRead8 (element + 4L))
+/// usage | usage index << 8, as in OSemantics
+let elementSemantic (element: int64) : int64 = int64 (ptrRead16 (element + 6L))
+
+/// The first element with a semantic, or 0.
+let findElement (elements: int64) (count: int64) (semantic: int64) : int64 =
+    let mutable i = 0L
+    while i < count && elementSemantic (elements + i * ElementBytes) <> semantic do
+        i <- i + 1L
+    if i = count then 0L else elements + i * ElementBytes
+
+let checkElement (elements: int64) (index: int64) : int =
+    let element = elements + index * ElementBytes
+    let offset = elementOffset element
+    let kind = elementType element
+    let tessellation = ptrRead8 (element + 5L)
+    let semantic = elementSemantic element
+    if elementStream element >= MaxStreams || kind > 16L || (offset &&& 3L) <> 0L ||
+       offset + typeBytes kind > MaxStride || tessellation > 6 ||
+       (semantic &&& 255L) > 13L || (semantic >>> 8) > 15L ||
+       findElement elements index semantic <> 0L then InvalidCall
+    elif tessellation <> 0 then NotAvailable
+    else Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramCreateDeclaration")>]
+let programCreateDeclaration (p: int64) (elements: int64) (out: int64) : int =
+    if out = 0L then InvalidCall
+    else
+        ptrWrite64 out 0L
+        if elements = 0L then InvalidCall
+        else
+            let mutable count = 0L
+            let mutable result = Ok
+            // D3DDECL_END has stream 0xFF.
+            while result = Ok && elementStream (elements + count * ElementBytes) <> 0xFFL do
+                if count = MaxElements then result <- InvalidCall
+                else
+                    result <- checkElement elements count
+                    count <- count + 1L
+            if result = Ok && (count = 0L || elementType (elements + count * ElementBytes) <> 17L) then
+                result <- InvalidCall
+            if result <> Ok then result
+            else
+                let size = (count + 1L) * ElementBytes
+                let o = findObject p
+                let offset = placeObject p size
+                if o = 0L || offset < 0L then OutOfVideoMemory
+                else
+                    put o OOffset offset
+                    put o OLength size
+                    put o OCount count
+                    put o OInputs (flag (findElement elements count 9L <> 0L)) // POSITIONT
+                    move (get p PArena + offset) elements size
+                    publish p o KindDeclaration out
+                    Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetDeclaration")>]
+let programGetDeclaration (p: int64) (o: int64) (out: int64) (count: int64) : int =
+    if count = 0L then InvalidCall
+    else
+        // The count includes the end marker.
+        write32 count (get o OCount + 1L)
+        if out <> 0L then move out (get p PArena + get o OOffset) (get o OLength)
+        Ok
+
+/// A declaration replaces the FVF.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramSetDeclaration")>]
+let programSetDeclaration (p: int64) (s: int64) (o: int64) : int =
+    if o <> 0L && not (isObject p o KindDeclaration) then InvalidCall
+    else
+        bindObject p PDeclaration o
+        put s Fvf 0L
+        Ok
+
+/// An FVF replaces the declaration.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramClearDecl")>]
+let programClearDecl (p: int64) : unit = bindObject p PDeclaration 0L
+
+/// Append an element to PFvfElements and return the offset after it.
+let addFvfElement (p: int64) (offset: int64) (kind: int64) (usage: int64) (index: int64) : int64 =
+    let count = get p PElementCount
+    let element = p + PFvfElements + count * ElementBytes
+    write32 element (offset <<< 16)
+    write32 (element + 4L) (kind ||| (usage <<< 16) ||| (index <<< 24))
+    put p PElementCount (count + 1L)
+    offset + typeBytes kind
+
+/// The declaration that an FVF with untransformed positions stands for.
+let expandFvf (p: int64) (fvf: int64) : unit =
+    put p PElementCount 0L
+    let mutable offset = addFvfElement p 0L 2L 0L 0L
+    if (fvf &&& 0x10L) <> 0L then offset <- addFvfElement p offset 2L 3L 0L  // NORMAL
+    if (fvf &&& 0x20L) <> 0L then offset <- addFvfElement p offset 0L 4L 0L  // PSIZE
+    if (fvf &&& 0x40L) <> 0L then offset <- addFvfElement p offset 4L 10L 0L // diffuse
+    if (fvf &&& 0x80L) <> 0L then offset <- addFvfElement p offset 4L 10L 1L // specular
+    let sets = (fvf >>> 8) &&& 15L
+    let mutable i = 0L
+    while i < sets do
+        // D3DFVF_TEXTUREFORMAT2, 3, 4, 1 to FLOAT2, FLOAT3, FLOAT4, FLOAT1
+        let format = (fvf >>> int (16L + 2L * i)) &&& 3L
+        offset <- addFvfElement p offset ((format + 1L) &&& 3L) 5L i
+        i <- i + 1L
+
+// --- streams ---------------------------------------------------------------------------
+
+let streamSlot (p: int64) (stream: int64) : int64 = p + PStreams + stream * SlotBytes
+
+let assignSlot (slot: int64) (buffer: int64) (offset: int64) (stride: int64) : unit =
+    // D3d9.bind keeps the binding count of any field that holds a buffer.
+    bind slot 0L buffer
+    put slot SlotOffset offset
+    put slot SlotStride stride
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramSetStream")>]
+let programSetStream (p: int64) (s: int64) (stream: int64) (buffer: int64) (offset: int64) (stride: int64) : int =
+    if stream = 0L then setStream s stream buffer offset stride
+    elif stream >= MaxStreams then InvalidCall
+    elif buffer = 0L then
+        assignSlot (streamSlot p stream) 0L 0L 0L
+        Ok
+    elif not (isBuffer s buffer KindVertex) || (offset &&& 3L) <> 0L ||
+         offset >= get buffer BufferLength || stride > MaxStride then InvalidCall
+    else
+        assignSlot (streamSlot p stream) buffer offset stride
+        Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetStream")>]
+let programGetStream (p: int64) (s: int64) (stream: int64) (out: int64) (offset: int64) (stride: int64) : int =
+    if stream = 0L then getStream s stream out offset stride
+    elif stream >= MaxStreams || out = 0L || offset = 0L || stride = 0L then InvalidCall
+    else
+        let slot = streamSlot p stream
+        let buffer = get slot 0L
+        if buffer <> 0L then addBufferRef s buffer |> ignore
+        ptrWrite64 out buffer
+        write32 offset (get slot SlotOffset)
+        write32 stride (get slot SlotStride)
+        Ok
+
+/// Unbind everything but stream 0 and the indices, which D3d9.fs unbinds, and clear the constants.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramReset")>]
+let programReset (p: int64) : unit =
+    bindObject p PVertexShader 0L
+    bindObject p PPixelShader 0L
+    bindObject p PDeclaration 0L
+    let mutable stream = 1L
+    while stream < MaxStreams do
+        assignSlot (streamSlot p stream) 0L 0L 0L
+        stream <- stream + 1L
+    let mutable field = PConstantsVF
+    while field < PStateBytes do
+        put p field 0L
+        field <- field + 8L
+
+// --- queries -----------------------------------------------------------------------------
+
+/// Only D3DQUERYTYPE_EVENT exists. A null `out` asks whether the type is supported.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramCreateQuery")>]
+let programCreateQuery (p: int64) (kind: int64) (out: int64) : int =
+    if out <> 0L then ptrWrite64 out 0L
+    if kind <> 8L then NotAvailable
+    elif out = 0L then Ok
+    else
+        let o = findObject p
+        if o = 0L then OutOfVideoMemory
+        else
+            publish p o KindQuery out
+            Ok
+
+/// An event has no beginning, only D3DISSUE_END.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramIssue")>]
+let programIssue (o: int64) (flags: int64) : int =
+    if flags <> 1L then InvalidCall
+    else
+        put o OCount 1L
+        Ok
+
+/// Submissions are synchronous, so nothing is ever in flight once the event has been issued.
+/// Before that there is no result to wait for: S_FALSE would make a polling loop spin forever.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetData")>]
+let programGetData (o: int64) (data: int64) (size: int64) (flags: int64) : int =
+    // D3DGETDATA_FLUSH
+    if flags > 1L || (data = 0L && size <> 0L) || get o OCount = 0L then InvalidCall
+    else
+        // BOOL TRUE, truncated to the application's buffer
+        let mutable i = 0L
+        while i < least size 4L do
+            ptrWrite8 (data + i) (if i = 0L then 1 else 0)
+            i <- i + 1L
+        Ok
+
+// --- vertex fetch ----------------------------------------------------------------------------
+
+let halfToSingle (half: int64) : int64 =
+    let sign = (half &&& 0x8000L) <<< 16
+    let exponent = (half >>> 10) &&& 31L
+    let fraction = half &&& 0x3FFL
+    if exponent = 0L then sign ||| toSingle (float fraction * 5.9604644775390625e-8) // 2^-24
+    elif exponent = 31L then sign ||| 0x7F800000L ||| (fraction <<< 13)
+    else sign ||| ((exponent + 112L) <<< 23) ||| (fraction <<< 13)
+
+/// Channels that a D3DDECLTYPE stores.
+let typeChannels (kind: int64) : int64 =
+    if kind <= 3L then kind + 1L
+    elif kind = 6L || kind = 9L || kind = 11L || kind = 15L then 2L
+    elif kind = 13L || kind = 14L then 3L
+    else 4L
+
+/// One stored channel as binary32.
+let fetchChannel (kind: int64) (src: int64) (i: int64) : int64 =
+    if kind <= 3L then read32 (src + i * 4L)
+    elif kind = 4L then
+        // D3DCOLOR is ARGB; the shader sees RGBA.
+        channel (read32 src) (if i = 3L then 24 else int (16L - i * 8L))
+    elif kind = 5L then toSingle (float (int64 (ptrRead8 (src + i))))
+    elif kind = 8L then toSingle (float (int64 (ptrRead8 (src + i))) / 255.0)
+    elif kind = 13L || kind = 14L then
+        let bits = (read32 src >>> int (i * 10L)) &&& 1023L
+        if kind = 13L then toSingle (float bits) else toSingle (float ((bits <<< 54) >>> 54) / 511.0)
+    else
+        let bits = int64 (ptrRead16 (src + i * 2L))
+        let signed = (bits <<< 48) >>> 48
+        if kind = 6L || kind = 7L then toSingle (float signed)
+        elif kind = 9L || kind = 10L then toSingle (float signed / 32767.0)
+        elif kind = 11L || kind = 12L then toSingle (float bits / 65535.0)
+        else halfToSingle bits
+
+/// Expand an element to float4. Channels it does not store are 0, 0, 0, 1.
+let fetchElement (kind: int64) (src: int64) (dst: int64) : unit =
+    let channels = typeChannels kind
+    let mutable i = 0L
+    while i < 4L do
+        write32 (dst + i * 4L)
+            (if i < channels then fetchChannel kind src i elif i = 3L then One32 else 0L)
+        i <- i + 1L
+
+/// Locate the element's data. `extent` is the readable size of application memory.
+let resolveElement (p: int64) (s: int64) (element: int64) (source: int64) (extent: int64) : int =
+    let stream = elementStream element
+    let offset = elementOffset element
+    let kind = elementType element
+    let size = typeBytes kind
+    let data = get p PDrawData
+    let slot = streamSlot p stream
+    let buffer =
+        if data <> 0L then 0L elif stream = 0L then get s Stream else get slot 0L
+    if data <> 0L && stream <> 0L then InvalidCall
+    elif data = 0L && (buffer = 0L || get buffer BufferLocks <> 0L) then InvalidCall
+    else
+        let start =
+            if data <> 0L then 0L elif stream = 0L then get s StreamOffset else get slot SlotOffset
+        let stride =
+            if data <> 0L then get p PDrawStride elif stream = 0L then get s StreamStride else get slot SlotStride
+        let address = if data <> 0L then data else bufferData s buffer
+        let room = (if data <> 0L then extent else get buffer BufferLength) - start - offset - size
+        // With a stride of zero, all vertices share the element.
+        if room < 0L || (stride <> 0L && offset + size > stride) then InvalidCall
+        else
+            put source 0L (address + start + offset)
+            put source SourceStride stride
+            put source SourceRoom room
+            put source SourceType kind
+            Ok
+
+/// Find the source of every input of the vertex shader, in register order.
+let resolveInputs (p: int64) (s: int64) (shader: int64) (extent: int64) : int =
+    let declaration = get p PDeclaration
+    let elements = if declaration <> 0L then get p PArena + get declaration OOffset else p + PFvfElements
+    let count = if declaration <> 0L then get declaration OCount else get p PElementCount
+    let mutable result = Ok
+    let mutable inputs = 0L
+    let mutable n = 0L
+    while result = Ok && n < 16L do
+        if hasBit (shader + OInputs) n then
+            let element = findElement elements count (read32 (shader + OSemantics + n * 4L))
+            if element = 0L then result <- InvalidCall
+            else
+                result <- resolveElement p s element (p + PSources + inputs * SourceBytes) extent
+                write32 (p + PLocations + inputs * 4L) n
+                inputs <- inputs + 1L
+        n <- n + 1L
+    put p PInputCount inputs
+    result
+
+/// Locate the indices of the draw, if it has any.
+let resolveIndices (p: int64) (s: int64) (elements: int64) : int =
+    put p PIndexData 0L
+    put p PIndexSize 0L
+    if get p PDrawIndexed = 0L then Ok
+    else
+        let buffer = get s Indices
+        let application = get p PDrawData <> 0L
+        if not application && (buffer = 0L || get buffer BufferLocks <> 0L) then InvalidCall
+        else
+            let format = if application then get p PDrawFormat else get buffer BufferFormat
+            let size = if format = 101L then 2L else 4L
+            let start = get p PDrawStart * size
+            let finish = start + elements * size
+            let data = if application then get p PDrawIndices else bufferData s buffer
+            let valid =
+                if application then
+                    (format = 101L || format = 102L) && addressable data finish && (data &&& (size - 1L)) = 0L
+                else finish <= get buffer BufferLength
+            if not valid then InvalidCall
+            else
+                put p PIndexData (data + start)
+                put p PIndexSize size
+                Ok
+
+/// The vertex number of an element, or -1 if its index is outside the promised range.
+let elementVertex (p: int64) (element: int64) : int64 =
+    let size = get p PIndexSize
+    if size = 0L then get p PDrawStart + element
+    else
+        let at = get p PIndexData + element * size
+        let index = if size = 2L then int64 (ptrRead16 at) else read32 at
+        let low = get p PDrawLow
+        if index < low || index >= low + get p PDrawVertices then -1L
+        else most -1L (get p PDrawBase + index)
+
+/// Write one vertex, a float4 for each input. False if any source lacks it.
+let fetchVertex (p: int64) (vertex: int64) (dst: int64) : bool =
+    let inputs = get p PInputCount
+    let mutable valid = vertex >= 0L
+    let mutable i = 0L
+    while valid && i < inputs do
+        let source = p + PSources + i * SourceBytes
+        let offset = vertex * get source SourceStride
+        if offset > get source SourceRoom then valid <- false
+        else fetchElement (get source SourceType) (get source 0L + offset) (dst + i * 16L)
+        i <- i + 1L
+    valid
+
+/// Write the draw to PVertices as a triangle list.
+let packTriangles (p: int64) : int =
+    let kind = get p PDrawType
+    let triangles = get p PDrawCount
+    let bytes = get p PInputCount * 16L
+    let mutable dst = get p PVertices
+    let mutable valid = true
+    let mutable t = 0L
+    while valid && t < triangles do
+        let mutable corner = 0L
+        while valid && corner < 3L do
+            valid <- fetchVertex p (elementVertex p (cornerElement kind t corner)) dst
+            dst <- dst + bytes
+            corner <- corner + 1L
+        t <- t + 1L
+    accept valid
+
+/// struct ProgramPacket
+let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int64) : unit =
+    let arena = get p PArena
+    let vertices = get p PDrawCount * 3L
+    let inputs = get p PInputCount
+    put out 0L (arena + get vertexShader OOffset)
+    put out 8L (get vertexShader OLength)
+    put out 16L (arena + get pixelShader OOffset)
+    put out 24L (get pixelShader OLength)
+    put out 32L (p + PConstantsVF)
+    put out 40L (p + PConstantsPF)
+    put out 48L (get p PVertices)
+    put out 56L (vertices * inputs * 16L)
+    put out 64L vertices
+    put out 72L inputs
+    put out 80L (p + PLocations)
+    put out 88L (get pixelShader OSamplers)
+    put out 96L (get vertexShader OConstants)
+    put out 104L (get pixelShader OConstants)
+
+/// Validate the draw in PDrawType .. PDrawOut and pack it. A rejected draw leaves the packet
+/// and all bindings as they were.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramDraw")>]
+let programDraw (p: int64) (s: int64) : int =
+    let kind = get p PDrawType
+    let primitives = get p PDrawCount
+    let data = get p PDrawData
+    let stride = get p PDrawStride
+    let out = get p PDrawOut
+    let indexed = get p PDrawIndexed <> 0L
+    let vertexShader = get p PVertexShader
+    let pixelShader = get p PPixelShader
+    let declaration = get p PDeclaration
+    let fvf = get s Fvf
+    if out = 0L || get s InScene = 0L || kind < 1L || kind > 6L || primitives < 1L ||
+       (declaration = 0L && fvf = 0L) || (indexed && get p PDrawVertices = 0L) ||
+       (data <> 0L && (stride = 0L || stride > MaxStride)) then InvalidCall
+    // Points and lines have no pipeline. The fixed-function half of a mixed pipeline does not
+    // exist either, and pretransformed vertices would have to bypass the vertex shader.
+    elif kind < 4L || vertexShader = 0L || pixelShader = 0L ||
+         (declaration <> 0L && get declaration OInputs <> 0L) ||
+         (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
+    elif primitives * 48L * get vertexShader OCount > get p PVertexCapacity then OutOfVideoMemory
+    else
+        if declaration = 0L then expandFvf p fvf
+        let elements = elementCount kind primitives
+        // Application memory has no size: trust the vertex range that the call names.
+        let readable =
+            (if indexed then get p PDrawLow + get p PDrawVertices else get p PDrawStart + elements) * stride
+        let indices = resolveIndices p s elements
+        if indices <> Ok then indices
+        elif data <> 0L && not (addressable data readable) then InvalidCall
+        else
+            let inputs = resolveInputs p s vertexShader readable
+            let packed = if inputs <> Ok then inputs else packTriangles p
+            if packed <> Ok then packed
+            else
+                writePacket p out vertexShader pixelShader
+                // Direct3D leaves stream 0, and the indices if used, unset after a UP draw.
+                if data <> 0L then
+                    setStream s 0L 0L 0L 0L |> ignore
+                    if indexed then setIndices s 0L |> ignore
+                Ok

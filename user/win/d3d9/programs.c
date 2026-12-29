@@ -1,0 +1,282 @@
+// Storage, layouts, COM vtables and ABI thunks for Programs.fs, which implements
+// everything. A thunk only widens its arguments to int64 and settles the device
+// reference that the F# code reports.
+#define CONST_VTABLE
+#define INITGUID
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <stddef.h>
+#include "programs.h"
+
+typedef IDirect3DDevice9 Device;
+typedef IDirect3DVertexShader9 VertexShader;
+typedef IDirect3DPixelShader9 PixelShader;
+typedef IDirect3DVertexDeclaration9 Declaration;
+typedef IDirect3DQuery9 Query;
+static const IDirect3DVertexShader9Vtbl vertexMethods;
+static const IDirect3DPixelShader9Vtbl pixelMethods;
+static const IDirect3DVertexDeclaration9Vtbl declarationMethods;
+static const IDirect3DQuery9Vtbl queryMethods;
+
+enum { MaxObjects = 512, ArenaBytes = 262144, VertexCapacity = 1048576, MaxStreams = 16 };
+enum { KindVertexShader = 1, KindPixelShader = 2, KindDeclaration = 3, KindQuery = 4 };
+
+static struct Object {
+    const void *vtable;
+    int64_t refs, bound, kind, offset, length, inputs, outputs, samplers, constants, count, reserved;
+    uint32_t semantics[16];
+} objects[MaxObjects];
+static _Alignas(16) BYTE arena[ArenaBytes]; // Shader code and declarations
+static _Alignas(16) BYTE vertices[VertexCapacity]; // The last draw
+
+static const IID *const iids[] = {
+    &IID_IUnknown, &IID_IDirect3DVertexShader9, &IID_IDirect3DPixelShader9,
+    &IID_IDirect3DVertexDeclaration9, &IID_IDirect3DQuery9
+};
+
+// Everything Programs.fs keeps between calls. Its field literals are these offsets.
+static struct State {
+    const void *vtables[4];
+    const IID *const *iids;
+    struct Object *objects;
+    BYTE *arena, *vertices;
+    int64_t vertexCapacity;
+    int64_t vertexShader, pixelShader, declaration;
+    int64_t owed;
+    int64_t started, depth, stack, defined[6];
+    int64_t inputCount, elementCount, indexData, indexSize;
+    int64_t drawType, drawBase, drawLow, drawVertices, drawStart, drawCount, drawIndexed;
+    int64_t drawData, drawStride, drawIndices, drawFormat, drawOut;
+    struct { int64_t buffer, offset, stride; } streams[MaxStreams];
+    struct { int64_t address, stride, room, type; } sources[16];
+    uint32_t locations[16];
+    D3DVERTEXELEMENT9 fvfElements[14];
+    float vertexF[256][4], pixelF[224][4];
+    int vertexI[16][4], pixelI[16][4];
+    BOOL vertexB[16], pixelB[16];
+} state = {
+    .vtables = {&vertexMethods, &pixelMethods, &declarationMethods, &queryMethods}, .iids = iids,
+    .objects = objects, .arena = arena, .vertices = vertices, .vertexCapacity = sizeof vertices
+};
+
+// The layouts Programs.fs relies on.
+#define AT(type, field, at) _Static_assert(offsetof(type, field) == (at), #type "." #field)
+AT(struct Object, kind, 24);
+AT(struct Object, inputs, 48);
+AT(struct Object, count, 80);
+AT(struct Object, semantics, 96);
+_Static_assert(sizeof(struct Object) == 160, "objects");
+AT(struct State, iids, 32);
+AT(struct State, objects, 40);
+AT(struct State, vertices, 56);
+AT(struct State, vertexShader, 72);
+AT(struct State, declaration, 88);
+AT(struct State, owed, 96);
+AT(struct State, started, 104);
+AT(struct State, defined, 128);
+AT(struct State, inputCount, 176);
+AT(struct State, indexSize, 200);
+AT(struct State, drawType, 208);
+AT(struct State, drawIndexed, 256);
+AT(struct State, drawOut, 296);
+AT(struct State, streams, 304);
+AT(struct State, sources, 688);
+AT(struct State, locations, 1200);
+AT(struct State, fvfElements, 1264);
+AT(struct State, vertexF, 1376);
+AT(struct State, pixelF, 5472);
+AT(struct State, vertexI, 9056);
+_Static_assert(sizeof(struct State) == 9696, "state");
+AT(D3DVERTEXELEMENT9, Offset, 2);
+AT(D3DVERTEXELEMENT9, Type, 4);
+AT(D3DVERTEXELEMENT9, Usage, 6);
+_Static_assert(sizeof(D3DVERTEXELEMENT9) == 8, "vertex elements");
+AT(struct ProgramPacket, vertices, 48);
+AT(struct ProgramPacket, inputLocations, 80);
+_Static_assert(sizeof(struct ProgramPacket) == 112, "packet");
+
+#define P(pointer) ((int64_t)(uintptr_t)(pointer))
+#define U(value) ((int64_t)(uint32_t)(value))
+#define I(value) ((int64_t)(int32_t)(value))
+#define S P(&state)
+
+// Programs.fs exports.
+int64_t D3d9ProgramAddRef(int64_t, int64_t);
+int64_t D3d9ProgramRelease(int64_t, int64_t);
+int32_t D3d9ProgramQuery(int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ProgramGetDevice(int64_t, int64_t, int64_t);
+int32_t D3d9ProgramSetShader(int64_t, int64_t, int64_t);
+int32_t D3d9ProgramGetBinding(int64_t, int64_t, int64_t);
+int32_t D3d9ProgramActive(int64_t);
+int32_t D3d9ProgramCreateShader(int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ProgramGetFunction(int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ProgramSetConstants(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ProgramGetConstants(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ProgramCreateDeclaration(int64_t, int64_t, int64_t);
+int32_t D3d9ProgramGetDeclaration(int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ProgramSetDeclaration(int64_t, int64_t, int64_t);
+void D3d9ProgramClearDecl(int64_t);
+int32_t D3d9ProgramSetStream(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ProgramGetStream(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void D3d9ProgramReset(int64_t);
+int32_t D3d9ProgramCreateQuery(int64_t, int64_t, int64_t);
+int32_t D3d9ProgramIssue(int64_t, int64_t);
+int32_t D3d9ProgramGetData(int64_t, int64_t, int64_t, int64_t);
+int32_t D3d9ProgramDraw(int64_t, int64_t);
+
+// --- called by d3d9.c -----------------------------------------------------------
+
+void ProgramReset(void) { D3d9ProgramReset(S); }
+int ProgramActive(void) { return D3d9ProgramActive(S); }
+void ProgramClearDecl(void) { D3d9ProgramClearDecl(S); }
+
+HRESULT ProgramDraw(D3DPRIMITIVETYPE type, INT base, UINT min, UINT num, UINT start, UINT primitiveCount,
+                    BOOL indexed, const void *up, UINT stride, const void *indices, D3DFORMAT format,
+                    struct ProgramPacket *out)
+{
+    state.drawType = U(type);
+    state.drawBase = I(base);
+    state.drawLow = U(min);
+    state.drawVertices = U(num);
+    state.drawStart = U(start);
+    state.drawCount = U(primitiveCount);
+    state.drawIndexed = U(indexed);
+    state.drawData = P(up);
+    state.drawStride = U(stride);
+    state.drawIndices = P(indices);
+    state.drawFormat = U(format);
+    state.drawOut = P(out);
+    return D3d9ProgramDraw(S, D3d9State());
+}
+
+// --- objects --------------------------------------------------------------------
+
+// Pass on the device reference that a call gained or gave up; there is at most
+// one. Bindings can outlive the last device reference, so they end with it.
+static int64_t settle(int64_t result)
+{
+    const int64_t owed = state.owed;
+    state.owed = 0;
+    if (owed > 0) D3d9DeviceRef(TRUE);
+    else if (owed < 0 && D3d9DeviceRef(FALSE) == 0) ProgramReset();
+    return result;
+}
+
+#define OBJECT(prefix, type) \
+    static HRESULT WINAPI prefix##Query(type *self, REFIID iid, void **out) \
+    { return (HRESULT)settle(D3d9ProgramQuery(S, P(self), P(iid), P(out))); } \
+    static ULONG WINAPI prefix##AddRef(type *self) { return (ULONG)settle(D3d9ProgramAddRef(S, P(self))); } \
+    static ULONG WINAPI prefix##Release(type *self) { return (ULONG)settle(D3d9ProgramRelease(S, P(self))); } \
+    static HRESULT WINAPI prefix##Device(type *, Device **out) \
+    { return (HRESULT)settle(D3d9ProgramGetDevice(S, P(D3d9Device()), P(out))); }
+#define OBJECT_SLOTS(prefix) \
+    .QueryInterface = prefix##Query, .AddRef = prefix##AddRef, .Release = prefix##Release, .GetDevice = prefix##Device
+
+OBJECT(vertex, VertexShader)
+OBJECT(pixel, PixelShader)
+OBJECT(declaration, Declaration)
+OBJECT(query, Query)
+
+static HRESULT WINAPI vertexFunction(VertexShader *self, void *data, UINT *size)
+{
+    return D3d9ProgramGetFunction(S, P(self), P(data), P(size));
+}
+
+static HRESULT WINAPI pixelFunction(PixelShader *self, void *data, UINT *size)
+{
+    return D3d9ProgramGetFunction(S, P(self), P(data), P(size));
+}
+
+static HRESULT WINAPI declarationElements(Declaration *self, D3DVERTEXELEMENT9 *out, UINT *count)
+{
+    return D3d9ProgramGetDeclaration(S, P(self), P(out), P(count));
+}
+
+static D3DQUERYTYPE WINAPI queryType(Query *) { return D3DQUERYTYPE_EVENT; }
+static DWORD WINAPI queryDataSize(Query *) { return sizeof(BOOL); }
+static HRESULT WINAPI queryIssue(Query *self, DWORD flags) { return D3d9ProgramIssue(P(self), U(flags)); }
+static HRESULT WINAPI queryData(Query *self, void *data, DWORD size, DWORD flags)
+{
+    return D3d9ProgramGetData(P(self), P(data), U(size), U(flags));
+}
+
+static const IDirect3DVertexShader9Vtbl vertexMethods = {OBJECT_SLOTS(vertex), .GetFunction = vertexFunction};
+static const IDirect3DPixelShader9Vtbl pixelMethods = {OBJECT_SLOTS(pixel), .GetFunction = pixelFunction};
+static const IDirect3DVertexDeclaration9Vtbl declarationMethods = {
+    OBJECT_SLOTS(declaration), .GetDeclaration = declarationElements
+};
+static const IDirect3DQuery9Vtbl queryMethods = {
+    OBJECT_SLOTS(query), .GetType = queryType, .GetDataSize = queryDataSize, .Issue = queryIssue, .GetData = queryData
+};
+
+// --- device methods ---------------------------------------------------------------
+
+// Supplied by d3d9.c. State blocks cannot hold what is set here: the first is TRUE while
+// one is being recorded, and makes EndStateBlock fail. A pure device keeps its constants
+// to itself, but returns interfaces.
+BOOL D3d9RefuseRecording(void);
+BOOL D3d9Pure(void);
+#define NOT_RECORDED() do { if (D3d9RefuseRecording()) return D3DERR_NOTAVAILABLE; } while (0)
+
+HRESULT WINAPI ProgramSetStreamSource(Device *, UINT stream, IDirect3DVertexBuffer9 *buffer, UINT offset, UINT stride)
+{
+    NOT_RECORDED();
+    return D3d9ProgramSetStream(S, D3d9State(), U(stream), P(buffer), U(offset), U(stride));
+}
+
+HRESULT WINAPI ProgramGetStreamSource(Device *, UINT stream, IDirect3DVertexBuffer9 **out, UINT *offset, UINT *stride)
+{
+    return D3d9ProgramGetStream(S, D3d9State(), U(stream), P(out), P(offset), P(stride));
+}
+
+HRESULT WINAPI ProgramCreateVertexDeclaration(Device *, const D3DVERTEXELEMENT9 *elements, Declaration **out)
+{
+    return (HRESULT)settle(D3d9ProgramCreateDeclaration(S, P(elements), P(out)));
+}
+
+HRESULT WINAPI ProgramSetVertexDeclaration(Device *, Declaration *declaration)
+{
+    NOT_RECORDED();
+    return D3d9ProgramSetDeclaration(S, D3d9State(), P(declaration));
+}
+
+HRESULT WINAPI ProgramGetVertexDeclaration(Device *, Declaration **out)
+{
+    return (HRESULT)settle(D3d9ProgramGetBinding(S, KindDeclaration, P(out)));
+}
+
+HRESULT WINAPI ProgramCreateQuery(Device *, D3DQUERYTYPE type, Query **out)
+{
+    return (HRESULT)settle(D3d9ProgramCreateQuery(S, U(type), P(out)));
+}
+
+#define CONSTANTS(stage, suffix, type, registers) \
+    HRESULT WINAPI ProgramSet##stage##ShaderConstant##suffix(Device *, UINT start, const type *data, UINT count) \
+    { \
+        NOT_RECORDED(); \
+        return D3d9ProgramSetConstants(P(registers), sizeof registers / sizeof *registers, sizeof *registers, \
+                                       U(start), P(data), U(count)); \
+    } \
+    HRESULT WINAPI ProgramGet##stage##ShaderConstant##suffix(Device *, UINT start, type *out, UINT count) \
+    { \
+        if (D3d9Pure()) return D3DERR_INVALIDCALL; \
+        return D3d9ProgramGetConstants(P(registers), sizeof registers / sizeof *registers, sizeof *registers, \
+                                       U(start), P(out), U(count)); \
+    }
+#define STAGE(stage, type, floats, ints, bools) \
+    HRESULT WINAPI ProgramCreate##stage##Shader(Device *, const DWORD *code, type **out) \
+    { return (HRESULT)settle(D3d9ProgramCreateShader(S, Kind##stage##Shader, P(code), P(out))); } \
+    HRESULT WINAPI ProgramSet##stage##Shader(Device *, type *shader) \
+    { \
+        NOT_RECORDED(); \
+        return D3d9ProgramSetShader(S, Kind##stage##Shader, P(shader)); \
+    } \
+    HRESULT WINAPI ProgramGet##stage##Shader(Device *, type **out) \
+    { return (HRESULT)settle(D3d9ProgramGetBinding(S, Kind##stage##Shader, P(out))); } \
+    CONSTANTS(stage, F, float, floats) \
+    CONSTANTS(stage, I, int, ints) \
+    CONSTANTS(stage, B, BOOL, bools)
+
+STAGE(Vertex, VertexShader, state.vertexF, state.vertexI, state.vertexB)
+STAGE(Pixel, PixelShader, state.pixelF, state.pixelI, state.pixelB)

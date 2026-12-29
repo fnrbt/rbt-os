@@ -1,0 +1,12 @@
+LIBRARY d3dx9_43.dll
+EXPORTS
+    D3DXCreateTextureFromFileA
+    D3DXCreateTextureFromFileInMemory
+    D3DXCreateTextureFromFileW
+    D3DXGetImageInfoFromFileInMemory
+    D3DXMatrixLookAtLH
+    D3DXMatrixMultiply
+    D3DXMatrixPerspectiveFovLH
+    D3DXMatrixRotationX
+    D3DXVec3Normalize
+    D3DXVec3TransformCoord

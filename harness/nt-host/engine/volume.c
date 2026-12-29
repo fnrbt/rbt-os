@@ -5,6 +5,9 @@
 #define RBT_MEDIA_START 0xc000000UL
 #define RBT_MEDIA_END   0x10000000UL
 #define RBT_IMAGE_START 0x1900000UL
+#define RBT_IMAGE_END   0x4000000UL
+#define RBT_EXTERNAL_START 0x10200000UL
+#define RBT_EXTERNAL_END   0x3fc00000UL
 #define RBT_IMAGE_ALIGN 0x10000UL
 #define RBT_REACTOS_PATH L"\\ReactOS"
 #define RBT_GLOBALIZATION_PATH RBT_REACTOS_PATH L"\\Globalization"
@@ -90,6 +93,14 @@ static BOOLEAN volume_is_font(const UNICODE_STRING *name)
     return FALSE;
 }
 
+/* Image admission checks the full mapped size against the same windows. */
+static BOOLEAN volume_image_rva(ULONG rva)
+{
+    return !(rva & (RBT_IMAGE_ALIGN - 1)) &&
+           ((rva >= RBT_IMAGE_START && rva < RBT_IMAGE_END) ||
+            (rva >= RBT_EXTERNAL_START && rva < RBT_EXTERNAL_END));
+}
+
 static BOOLEAN volume_init_files(RBT_VOLUME *volume, const RBT_MEDIA *media)
 {
     static const UNICODE_STRING sortName = RTL_CONSTANT_STRING(L"sortdefault.nls");
@@ -99,8 +110,7 @@ static BOOLEAN volume_init_files(RBT_VOLUME *volume, const RBT_MEDIA *media)
         const RBT_FILE *file = &media->Files[i];
         if (file->Reserved || file->Offset < RBT_MEDIA_START || file->Offset >= RBT_MEDIA_END ||
             (file->Offset & (PAGE_SIZE - 1)) || !file->Length || file->Length > RBT_MEDIA_END - file->Offset ||
-            (file->ImageRva && (file->ImageRva < RBT_IMAGE_START || file->ImageRva >= 0x4000000UL ||
-                               (file->ImageRva & (RBT_IMAGE_ALIGN - 1)))) ||
+            (file->ImageRva && !volume_image_rva(file->ImageRva)) ||
             !volume_file_name(file, &nodes[i].Name))
             return FALSE;
 

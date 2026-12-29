@@ -13,6 +13,7 @@ base/applications/charmap/charmap.exe
 base/applications/games/winmine/winmine.exe
 base/applications/mspaint/mspaint.exe
 base/applications/notepad/notepad.exe
+base/applications/regedit/regedit.exe
 base/services/dhcpcsvc/dhcpcsvc.dll
 base/shell/explorer/explorer.exe
 base/system/winlogon/winlogon.exe

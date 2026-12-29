@@ -13,6 +13,13 @@ _STARTUP = BRIDGE + PAGE
 # Leave the exchange and NT environment windows clear; the NT arena starts at 1 MiB.
 _EXTRA_DLL = 0x60000
 _EXTRA_END = 0x100000
+# The compact RBP2 decoder admits additional image pages from 14 MiB on.
+# Each private D3D DLL owns one fixed slot. The exclusive size limit applies to
+# both its file and its mapped image; every other PE keeps LIMIT.
+D3D_LIMIT = 0x80000
+_D3D = 0xe00000  # d3d9.dll or d3d11.dll, never both
+_DXGI = _D3D + D3D_LIMIT
+_KERNEL32 = _DXGI + D3D_LIMIT
 IMPORTS = frozenset((
     'NtCreateEvent', 'NtOpenEvent', 'NtSetEvent', 'NtResetEvent', 'NtClearEvent',
     'NtDuplicateObject', 'NtQueryObject', 'NtCreateMutant', 'NtReleaseMutant',
@@ -32,6 +39,37 @@ _USER32 = frozenset((
     'InvalidateRect', 'PostQuitMessage', 'RegisterClassW',
 ))
 
+_D3D_CLIENT = _USER32 - {'FillRect'}
+_D3D_PRESENT = frozenset(('IsWindow', 'RbtSubmitGpu'))
+# USER32 names imported by the pinned Direct3D 9 SDK sample, and those among
+# them that only its profile exports.
+_SAMPLE_EXTRA = frozenset((
+    'PeekMessageW', 'RegisterClassExW', 'ShowWindow', 'TranslateMessage',
+    'UnregisterClassW', 'UpdateWindow',
+))
+_SAMPLE_CLIENT = _SAMPLE_EXTRA | {
+    'CreateWindowExW', 'DefWindowProcW', 'DispatchMessageW', 'PostQuitMessage',
+}
+
+
+@dataclass(frozen=True)
+class _Runtime:
+    offset: int
+    exports: frozenset          # Importable by the EXE.
+    imports: dict               # Exactly what the runtime itself imports.
+    private: frozenset = frozenset()  # Exported, but only for another runtime.
+    limit: int = D3D_LIMIT
+
+
+_RUNTIMES = {
+    'd3d9.dll': _Runtime(_D3D, frozenset(('Direct3DCreate9',)), {'user32.dll': _D3D_PRESENT}),
+    'd3d11.dll': _Runtime(_D3D, frozenset(('D3D11CreateDevice', 'D3D11CreateDeviceAndSwapChain')),
+                          {'user32.dll': _D3D_PRESENT},
+                          private=frozenset(('RbtD3D11CreateSwapChain', 'RbtD3D11RegisterDxgi'))),
+    'dxgi.dll': _Runtime(_DXGI, frozenset(('CreateDXGIFactory', 'CreateDXGIFactory1')),
+                         {'d3d11.dll': frozenset(('RbtD3D11CreateSwapChain', 'RbtD3D11RegisterDxgi'))}),
+    'kernel32.dll': _Runtime(_KERNEL32, frozenset(('GetModuleHandleW',)), {}, limit=LIMIT),
+}
 _NATIVE, _WINDOWS_GUI = 1, 2
 _EXPORT, _IMPORT, _RELOC, _TLS, _IAT = 0, 1, 5, 9, 12
 
@@ -70,9 +108,10 @@ def _dll_name(name):
 
 
 class _Image:
-    def __init__(self, data: bytes, *, dll: bool, expected_subsystem: int, allow_attach=False):
+    def __init__(self, data: bytes, *, dll: bool, expected_subsystem: int, allow_attach=False, limit=LIMIT):
         self.data = data
-        if not 64 <= len(data) < LIMIT or data[:2] != b'MZ':
+        self.limit = limit
+        if not 64 <= len(data) < limit or data[:2] != b'MZ':
             raise ValueError('invalid PE file size or DOS header')
         pe, = unpack_from('<I', data, 0x3c)
         if not 64 <= pe <= len(data) - 24 or not data.startswith(b'PE\0\0', pe):
@@ -98,7 +137,7 @@ class _Image:
         if dll and self.entry and not allow_attach:
             raise ValueError('expected no DLL entry point for the fixed runtime DLL')
         if (section_align != PAGE or not 512 <= file_align <= PAGE or file_align & (file_align - 1)
-                or not PAGE < image_size < LIMIT or image_size % PAGE
+                or not PAGE < image_size < limit or image_size % PAGE
                 or not table + count * 40 <= headers <= len(data) or headers % file_align
                 or not LIMIT <= self.preferred <= (1 << 47) - image_size or self.preferred % LIMIT):
             raise ValueError('invalid PE image, base or header bounds')
@@ -276,7 +315,7 @@ class _Image:
                     if named:
                         raise ValueError('unterminated PE import table (invalid IAT extent)')
                     break
-                if not 0 < named < LIMIT:
+                if not 0 < named < self.limit:
                     raise ValueError('unsupported ordinal or invalid PE import')
                 symbol = import_name(named, 2)  # Skip the hint.
                 if symbol in imports:
@@ -306,7 +345,7 @@ class _Image:
             if end - pos < 8:
                 raise ValueError('truncated PE relocation block')
             page, block = unpack_from('<II', self.data, pos)
-            if (page % PAGE or not previous < page < LIMIT or block < 12 or block % 4
+            if (page % PAGE or not previous < page < self.limit or block < 12 or block % 4
                     or block > end - pos):
                 raise ValueError('invalid PE relocation block')
             previous = page
@@ -494,19 +533,54 @@ def load(exe: bytes, dll: bytes, bridge: bytes, *, dependencies=()):
     return entry, pages
 
 
-def load_win(exe: bytes, dll: bytes, bridge: bytes):
-    """Map the fixed Win32 GUI pair, returning the relative entry and image pages."""
-    bridge_page = _bridge_page(bridge)
-    client = _Image(exe, dll=False, expected_subsystem=_WINDOWS_GUI)
-    dependency = _Image(dll, dll=True, expected_subsystem=_WINDOWS_GUI)
-    imports = client.imports()
-    if imports.keys() != {'user32.dll'} or dependency.imports():
+def _win_pages(image, offset, allowed, exports, *, exact=True):
+    imports = image.imports()
+    if not imports.keys() <= allowed.keys() or (exact and len(imports) != len(allowed)):
         raise ValueError('unknown PE import DLL')
-    exports = {'user32.dll': dependency.exports(BASE + DLL, 'user32.dll', _USER32)}
-    patches = _bind(imports, exports)
-    if imports['user32.dll'].keys() != _USER32:
+    if any(not symbols.keys() <= allowed[name] or (exact and len(symbols) != len(allowed[name]))
+           for name, symbols in imports.items()):
         raise ValueError('unexpected PE import name set')
-    pages = [*client.pages(0, patches + client.relocate(BASE)),
-             *dependency.pages(DLL, dependency.relocate(BASE + DLL)), bridge_page]
+    patches = _bind(imports, exports) + image.relocate(BASE + offset)
+    return image.pages(offset, patches)
+
+
+def load_win(exe: bytes, dll: bytes, bridge: bytes, *, d3d9=None, d3d11=None, dxgi=None, kernel32=None):
+    """Bind the compact GUI client, optionally granting one private D3D runtime.
+
+    The runtime is either d3d9, or d3d11 with an optional dxgi. A D3D client may
+    import any subset of its grants, but never an entry private to the runtimes.
+    Adding kernel32 to d3d9 selects the pinned SDK sample, whose imports are exact.
+    """
+    if d3d9 is not None and d3d11 is not None:
+        raise ValueError('D3D9 and D3D11 runtimes are mutually exclusive')
+    if dxgi is not None and d3d11 is None:
+        raise ValueError('a DXGI runtime requires D3D11')
+    if kernel32 is not None and d3d9 is None:
+        raise ValueError('the KERNEL32 projection requires D3D9')
+    supplied = {'d3d9.dll': d3d9, 'd3d11.dll': d3d11, 'dxgi.dll': dxgi, 'kernel32.dll': kernel32}
+    runtimes = {name: _Image(data, dll=True, expected_subsystem=_WINDOWS_GUI, limit=_RUNTIMES[name].limit)
+                for name, data in supplied.items() if data is not None}
+    if kernel32 is not None:
+        user_client, user_names = _SAMPLE_CLIENT, _D3D_CLIENT | _D3D_PRESENT | _SAMPLE_EXTRA
+    elif runtimes:
+        user_client, user_names = _D3D_CLIENT, _D3D_CLIENT | _D3D_PRESENT
+    else:
+        user_client = user_names = _USER32
+
+    pages = [_bridge_page(bridge)]
+    client = _Image(exe, dll=False, expected_subsystem=_WINDOWS_GUI)
+    user = _Image(dll, dll=True, expected_subsystem=_WINDOWS_GUI)
+    exports = {'user32.dll': user.exports(BASE + DLL, 'user32.dll', user_names)}
+    allowed = {'user32.dll': user_client}
+    for name, image in runtimes.items():
+        runtime = _RUNTIMES[name]
+        exports[name] = image.exports(BASE + runtime.offset, name, runtime.exports | runtime.private)
+        allowed[name] = runtime.exports
+
+    pages.extend(_win_pages(user, DLL, {}, exports))
+    for name, image in runtimes.items():
+        runtime = _RUNTIMES[name]
+        pages.extend(_win_pages(image, runtime.offset, runtime.imports, exports))
+    pages.extend(_win_pages(client, 0, allowed, exports, exact=not runtimes or kernel32 is not None))
     pages.sort()
     return client.entry, pages

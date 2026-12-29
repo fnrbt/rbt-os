@@ -1,0 +1,21 @@
+LIBRARY crypt32.dll
+EXPORTS
+    CertAddCertificateContextToStore
+    CertAddEncodedCertificateToStore
+    CertCloseStore
+    CertCompareCertificate
+    CertCompareCertificateName
+    CertCreateCertificateContext
+    CertDeleteCertificateFromStore
+    CertDuplicateCertificateChain
+    CertDuplicateCertificateContext
+    CertDuplicateStore
+    CertEnumCertificatesInStore
+    CertFindCertificateInStore
+    CertFreeCertificateChain
+    CertFreeCertificateContext
+    CertGetCertificateChain
+    CertOpenStore
+    CertOpenSystemStoreA
+    CertOpenSystemStoreW
+    CertVerifyCertificateChainPolicy

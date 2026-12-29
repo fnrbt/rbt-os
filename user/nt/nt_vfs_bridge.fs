@@ -16,7 +16,7 @@ module NtVfsBridge
 let maxHandles = 64
 
 [<Literal>]
-let maxFileSize = 67108864 // 64 MiB safety cap per file buffer
+let maxFileSize = 67108864 // 64 MiB safety cap on writable operations (reads are uncapped)
 
 [<Literal>]
 let ntSectorBytes = 512
@@ -85,7 +85,7 @@ let private isUncPrefix (s: string) (start: int) =
 ///     separators (`foo/`, `foo\`).
 ///   - Rejects `..` traversal segments and segments ending in space or `.`
 ///     (other than the standalone `.` normalization segment).
-///   - Enforces VfsScope.maxSegmentLen (56) and VfsScope.maxPathDepth (32).
+///   - Enforces VfsScope.maxSegmentLen and VfsScope.maxPathDepth.
 ///   - Normalizes standalone `.` segments strictly inside the granted subtree.
 let normalizeNtPath (raw: string) : VfsScope.ScopeResult<string> =
     let rawLen = raw.Length
@@ -171,13 +171,155 @@ let private copyBytes (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (l
     for i = 0 to len - 1 do
         dst.[dstOff + i] <- src.[srcOff + i]
 
+// ----------------------------------------------------------------------------
+// Case-insensitive (ASCII) path resolution over VfsScope.list.
+//
+// Every component is matched against a fresh listing of its parent, so the
+// path handed to VfsScope always carries the stored spelling. More than one
+// match fails closed, even when one of them is an exact match.
+// ----------------------------------------------------------------------------
+
+type private ResolvedPath =
+    | Existing of string
+    | NewLeaf of string
+
+let private foldAscii (c: int) =
+    if c >= 65 && c <= 90 then c + 32 else c
+
+let private sameNtName (a: string) (b: string) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable same = true
+        let mutable i = 0
+        while same && i < a.Length do
+            if foldAscii (int a.[i]) <> foldAscii (int b.[i]) then
+                same <- false
+            i <- i + 1
+        same
+
+/// A listing name must be exactly one valid VfsScope path component.
+let private isValidListingName (name: string) : bool =
+    if name.Length = 0 || name.Length > VfsScope.maxSegmentLen then false
+    elif name = "." || name = ".." then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < name.Length do
+            let c = int name.[i]
+            if c < 32 || c >= 127 || isSeparator c then
+                ok <- false
+            i <- i + 1
+        ok
+
+let private listChecked (grant: VfsScope.Grant) (path: string) : NtResult<VfsScope.DirEntry[]> =
+    match VfsScope.list grant path with
+    | VfsScope.Err e -> NtErr (Scope e)
+    | VfsScope.Ok entries ->
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < entries.Length do
+            if not (isValidListingName entries.[i].Name) then
+                ok <- false
+            i <- i + 1
+        if ok then NtOk entries
+        else NtErr (Scope VfsScope.BackendError)
+
+/// Resolve an already normalized path to its stored spelling. A missing final
+/// component yields NewLeaf (requested spelling) only when allowNew is set.
+let private resolvePath (grant: VfsScope.Grant) (path: string) (allowNew: bool) : NtResult<ResolvedPath> =
+    let mutable resolved = ""
+    let mutable pos = 0
+    let mutable result = NtOk (Existing "")
+    let mutable finished = path.Length = 0
+    while not finished do
+        let start = pos
+        while pos < path.Length && int path.[pos] <> 47 do
+            pos <- pos + 1
+        let name = path.Substring(start, pos - start)
+        let isLast = pos >= path.Length
+        match listChecked grant resolved with
+        | NtErr e ->
+            result <- NtErr e
+            finished <- true
+        | NtOk entries ->
+            let mutable hit = -1
+            let mutable hits = 0
+            for i = 0 to entries.Length - 1 do
+                if sameNtName entries.[i].Name name then
+                    hit <- i
+                    hits <- hits + 1
+            let prefix = if resolved.Length = 0 then "" else resolved + "/"
+            if hits > 1 then
+                result <- NtErr (Scope VfsScope.InvalidPath)
+                finished <- true
+            elif hits = 0 then
+                result <-
+                    if isLast && allowNew then NtOk (NewLeaf (prefix + name))
+                    else NtErr (Scope VfsScope.NotFound)
+                finished <- true
+            elif not isLast && entries.[hit].Kind <> VfsScope.Dir then
+                result <- NtErr (Scope VfsScope.NotDirectory)
+                finished <- true
+            else
+                resolved <- prefix + entries.[hit].Name
+                if isLast then
+                    result <- NtOk (Existing resolved)
+                    finished <- true
+                else
+                    pos <- pos + 1
+    result
+
+let private resolveExisting (grant: VfsScope.Grant) (path: string) : NtResult<string> =
+    match resolvePath grant path false with
+    | NtErr e -> NtErr e
+    | NtOk (Existing p) -> NtOk p
+    | NtOk (NewLeaf _) -> NtErr (Scope VfsScope.NotFound)
+
+/// Resolve for a mutation. Rights come first so a read-only grant is always
+/// denied, whatever the tree looks like.
+let private resolveForWrite (grant: VfsScope.Grant) (path: string) (allowNew: bool) : NtResult<ResolvedPath> =
+    if not (VfsScope.isLive grant) then NtErr (Scope VfsScope.Revoked)
+    elif VfsScope.grantRights grant <> VfsScope.ReadWrite then NtErr (Scope VfsScope.Denied)
+    else resolvePath grant path allowNew
+
+/// After creating a leaf, check that no case-variant sibling raced in. Nothing
+/// is rolled back on failure: the name may already belong to another writer.
+let private confirmCreated (grant: VfsScope.Grant) (path: string) : NtResult<unit> =
+    match resolveExisting grant path with
+    | NtErr e -> NtErr e
+    | NtOk p when p = path -> NtOk ()
+    | NtOk _ -> NtErr (Scope VfsScope.InvalidPath)
+
+/// Create or replace a whole file, returning its stored path.
+let private replaceFile (grant: VfsScope.Grant) (path: string) (data: byte[]) : NtResult<string> =
+    match resolveForWrite grant path true with
+    | NtErr e -> NtErr e
+    | NtOk (Existing p) ->
+        match VfsScope.write grant p data with
+        | VfsScope.Ok () -> NtOk p
+        | VfsScope.Err e -> NtErr (Scope e)
+    | NtOk (NewLeaf p) ->
+        match VfsScope.write grant p data with
+        | VfsScope.Err e -> NtErr (Scope e)
+        | VfsScope.Ok () ->
+            match confirmCreated grant p with
+            | NtOk () -> NtOk p
+            | NtErr e -> NtErr e
+
+let private statFile (grant: VfsScope.Grant) (path: string) : NtResult<int64> =
+    match VfsScope.stat grant path with
+    | VfsScope.Err e -> NtErr (Scope e)
+    | VfsScope.Ok s ->
+        if s.Kind = VfsScope.Dir then NtErr (Scope VfsScope.IsDirectory)
+        elif s.Size < 0L then NtErr (Scope VfsScope.BackendError)
+        else NtOk s.Size
+
+// Handles hold no file contents: every operation goes to the current file.
 type private HandleEntry = {
     mutable Active: bool
     mutable Gen: int
     mutable Path: string
     mutable Mode: NtOpenMode
-    mutable Data: byte[]
-    mutable Dirty: bool
 }
 
 type NtVfsSession = private {
@@ -211,8 +353,6 @@ let createSessionWithLimit (grant: VfsScope.Grant) (limit: int) : NtResult<NtVfs
                 Gen = 0
                 Path = ""
                 Mode = OpenRead
-                Data = [||]
-                Dirty = false
             }
         NtOk { Grant = grant; Handles = handles; NextGen = 1; Closed = false }
 
@@ -273,9 +413,12 @@ let stat (session: NtVfsSession) (rawPath: string) : NtResult<VfsScope.Stat> =
         match normalizeNtPath rawPath with
         | VfsScope.Err _ -> NtErr InvalidNtPath
         | VfsScope.Ok path ->
-            match VfsScope.stat session.Grant path with
-            | VfsScope.Ok s -> NtOk s
-            | VfsScope.Err e -> NtErr (Scope e)
+            match resolveExisting session.Grant path with
+            | NtErr e -> NtErr e
+            | NtOk p ->
+                match VfsScope.stat session.Grant p with
+                | VfsScope.Ok s -> NtOk s
+                | VfsScope.Err e -> NtErr (Scope e)
 
 let listDir (session: NtVfsSession) (rawPath: string) : NtResult<VfsScope.DirEntry[]> =
     match checkSessionLive session with
@@ -284,9 +427,9 @@ let listDir (session: NtVfsSession) (rawPath: string) : NtResult<VfsScope.DirEnt
         match normalizeNtPath rawPath with
         | VfsScope.Err _ -> NtErr InvalidNtPath
         | VfsScope.Ok path ->
-            match VfsScope.list session.Grant path with
-            | VfsScope.Ok entries -> NtOk entries
-            | VfsScope.Err e -> NtErr (Scope e)
+            match resolveExisting session.Grant path with
+            | NtErr e -> NtErr e
+            | NtOk p -> listChecked session.Grant p
 
 let mkdir (session: NtVfsSession) (rawPath: string) : NtResult<unit> =
     match checkSessionLive session with
@@ -295,9 +438,13 @@ let mkdir (session: NtVfsSession) (rawPath: string) : NtResult<unit> =
         match normalizeFilePath rawPath with
         | NtErr e -> NtErr e
         | NtOk path ->
-            match VfsScope.mkdir session.Grant path with
-            | VfsScope.Ok () -> NtOk ()
-            | VfsScope.Err e -> NtErr (Scope e)
+            match resolveForWrite session.Grant path true with
+            | NtErr e -> NtErr e
+            | NtOk (Existing _) -> NtErr (Scope VfsScope.AlreadyExists)
+            | NtOk (NewLeaf p) ->
+                match VfsScope.mkdir session.Grant p with
+                | VfsScope.Ok () -> confirmCreated session.Grant p
+                | VfsScope.Err e -> NtErr (Scope e)
 
 let deletePath (session: NtVfsSession) (rawPath: string) : NtResult<unit> =
     match checkSessionLive session with
@@ -306,9 +453,13 @@ let deletePath (session: NtVfsSession) (rawPath: string) : NtResult<unit> =
         match normalizeFilePath rawPath with
         | NtErr e -> NtErr e
         | NtOk path ->
-            match VfsScope.delete session.Grant path with
-            | VfsScope.Ok () -> NtOk ()
-            | VfsScope.Err e -> NtErr (Scope e)
+            match resolveForWrite session.Grant path false with
+            | NtErr e -> NtErr e
+            | NtOk (NewLeaf _) -> NtErr (Scope VfsScope.NotFound)
+            | NtOk (Existing p) ->
+                match VfsScope.delete session.Grant p with
+                | VfsScope.Ok () -> NtOk ()
+                | VfsScope.Err e -> NtErr (Scope e)
 
 let readFile (session: NtVfsSession) (rawPath: string) : NtResult<byte[]> =
     match checkSessionLive session with
@@ -317,9 +468,12 @@ let readFile (session: NtVfsSession) (rawPath: string) : NtResult<byte[]> =
         match normalizeFilePath rawPath with
         | NtErr e -> NtErr e
         | NtOk path ->
-            match VfsScope.read session.Grant path with
-            | VfsScope.Ok data -> NtOk data
-            | VfsScope.Err e -> NtErr (Scope e)
+            match resolveExisting session.Grant path with
+            | NtErr e -> NtErr e
+            | NtOk p ->
+                match VfsScope.read session.Grant p with
+                | VfsScope.Ok data -> NtOk data
+                | VfsScope.Err e -> NtErr (Scope e)
 
 let writeFile (session: NtVfsSession) (rawPath: string) (data: byte[]) : NtResult<unit> =
     match checkSessionLive session with
@@ -331,9 +485,34 @@ let writeFile (session: NtVfsSession) (rawPath: string) (data: byte[]) : NtResul
             match normalizeFilePath rawPath with
             | NtErr e -> NtErr e
             | NtOk path ->
-                match VfsScope.write session.Grant path data with
-                | VfsScope.Ok () -> NtOk ()
-                | VfsScope.Err e -> NtErr (Scope e)
+                match replaceFile session.Grant path data with
+                | NtOk _ -> NtOk ()
+                | NtErr e -> NtErr e
+
+/// Open an existing file for read/write, or create it empty.
+let private openOrCreate (grant: VfsScope.Grant) (path: string) : NtResult<string> =
+    let existing (p: string) : NtResult<string> =
+        match statFile grant p with
+        | NtOk _ -> NtOk p
+        | NtErr e -> NtErr e
+    match resolveForWrite grant path true with
+    | NtErr e -> NtErr e
+    | NtOk (Existing p) -> existing p
+    | NtOk (NewLeaf p) ->
+        // Recheck right before creating: never empty a file that raced in.
+        match VfsScope.stat grant p with
+        | VfsScope.Ok _ ->
+            match confirmCreated grant p with
+            | NtOk () -> existing p
+            | NtErr e -> NtErr e
+        | VfsScope.Err VfsScope.NotFound ->
+            match VfsScope.write grant p [||] with
+            | VfsScope.Err e -> NtErr (Scope e)
+            | VfsScope.Ok () ->
+                match confirmCreated grant p with
+                | NtOk () -> NtOk p
+                | NtErr e -> NtErr e
+        | VfsScope.Err e -> NtErr (Scope e)
 
 let openFile (session: NtVfsSession) (rawPath: string) (mode: NtOpenMode) : NtResult<int> =
     match checkSessionLive session with
@@ -342,43 +521,39 @@ let openFile (session: NtVfsSession) (rawPath: string) (mode: NtOpenMode) : NtRe
         match normalizeFilePath rawPath with
         | NtErr e -> NtErr e
         | NtOk path ->
-            let slot = findFreeSlot session
-            if slot < 0 then
+            // Refuse before touching the store when no handle is available.
+            if findFreeSlot session < 0 then
                 NtErr TooManyHandles
             else
-                let loaded =
+                let opened =
                     match mode with
                     | OpenRead ->
-                        match VfsScope.read session.Grant path with
-                        | VfsScope.Ok data -> NtOk data
-                        | VfsScope.Err e -> NtErr (Scope e)
-                    | OpenWriteTruncate ->
-                        match VfsScope.write session.Grant path [||] with
-                        | VfsScope.Ok () -> NtOk [||]
-                        | VfsScope.Err e -> NtErr (Scope e)
-                    | OpenReadWrite ->
-                        if VfsScope.grantRights session.Grant <> VfsScope.ReadWrite then
-                            NtErr (Scope VfsScope.Denied)
-                        else
-                            match VfsScope.read session.Grant path with
-                            | VfsScope.Ok data -> NtOk data
-                            | VfsScope.Err VfsScope.NotFound ->
-                                match VfsScope.write session.Grant path [||] with
-                                | VfsScope.Ok () -> NtOk [||]
-                                | VfsScope.Err e -> NtErr (Scope e)
-                            | VfsScope.Err e -> NtErr (Scope e)
-                match loaded with
+                        match resolveExisting session.Grant path with
+                        | NtErr e -> NtErr e
+                        | NtOk p ->
+                            match statFile session.Grant p with
+                            | NtOk _ -> NtOk p
+                            | NtErr e -> NtErr e
+                    | OpenWriteTruncate -> replaceFile session.Grant path [||]
+                    | OpenReadWrite -> openOrCreate session.Grant path
+                match opened with
                 | NtErr e -> NtErr e
-                | NtOk data ->
-                    let gen = nextHandleGen session
-                    let entry = session.Handles.[slot]
-                    entry.Active <- true
-                    entry.Gen <- gen
-                    entry.Path <- path
-                    entry.Mode <- mode
-                    entry.Data <- data
-                    entry.Dirty <- false
-                    NtOk ((gen <<< handleSlotShift) ||| (slot + 1))
+                | NtOk p ->
+                    // Store calls may yield, so recheck the session and slot.
+                    match checkSessionLive session with
+                    | NtErr e -> NtErr e
+                    | NtOk () ->
+                        let slot = findFreeSlot session
+                        if slot < 0 then
+                            NtErr TooManyHandles
+                        else
+                            let gen = nextHandleGen session
+                            let entry = session.Handles.[slot]
+                            entry.Active <- true
+                            entry.Gen <- gen
+                            entry.Path <- p
+                            entry.Mode <- mode
+                            NtOk ((gen <<< handleSlotShift) ||| (slot + 1))
 
 let readAt (session: NtVfsSession) (handle: int) (offset: int64) (len: int) : NtResult<byte[]> =
     match lookupHandle session handle with
@@ -386,17 +561,23 @@ let readAt (session: NtVfsSession) (handle: int) (offset: int64) (len: int) : Nt
     | NtOk entry ->
         if entry.Mode = OpenWriteTruncate then
             NtErr (Scope VfsScope.Denied)
-        elif offset < 0L || len < 0 || offset > int64 entry.Data.Length then
+        elif offset < 0L || len < 0 then
             NtErr OffsetOutOfRange
         else
-            let off = int offset
-            let avail = min len (entry.Data.Length - off)
-            if avail = 0 then
-                NtOk [||]
-            else
-                let out = Array.zeroCreate<byte> avail
-                copyBytes entry.Data off out 0 avail
-                NtOk out
+            let path = entry.Path
+            match statFile session.Grant path with
+            | NtErr e -> NtErr e
+            | NtOk size ->
+                if offset > size then
+                    NtErr OffsetOutOfRange
+                elif len = 0 || offset = size then
+                    NtOk [||]
+                else
+                    match VfsScope.readRange session.Grant path offset len with
+                    | VfsScope.Err e -> NtErr (Scope e)
+                    | VfsScope.Ok data ->
+                        if data.Length > len then NtErr (Scope VfsScope.BackendError)
+                        else NtOk data
 
 let writeAt (session: NtVfsSession) (handle: int) (offset: int64) (data: byte[]) : NtResult<int> =
     match lookupHandle session handle with
@@ -407,21 +588,44 @@ let writeAt (session: NtVfsSession) (handle: int) (offset: int64) (data: byte[])
         elif offset < 0L || offset > int64 maxFileSize || int64 data.Length > int64 maxFileSize - offset then
             NtErr OffsetOutOfRange
         else
-            let off = int offset
-            let endPos = off + data.Length
-            let oldLen = entry.Data.Length
-            let newLen = if endPos > oldLen then endPos else oldLen
-            let next = Array.zeroCreate<byte> newLen
-            if oldLen > 0 then
-                copyBytes entry.Data 0 next 0 oldLen
-            if data.Length > 0 then
-                copyBytes data 0 next off data.Length
-            match VfsScope.write session.Grant entry.Path next with
-            | VfsScope.Err e -> NtErr (Scope e)
-            | VfsScope.Ok () ->
-                entry.Data <- next
-                entry.Dirty <- false
-                NtOk data.Length
+            let path = entry.Path
+            match statFile session.Grant path with
+            | NtErr e -> NtErr e
+            | NtOk size ->
+                // VfsScope.writeRange needs a native range-write hook and never
+                // rewrites the whole file. Without the hook, report files over
+                // the cap as out of range here; smaller ones get its error.
+                if size > int64 maxFileSize && not (VfsScope.supportsRangeWrites session.Grant) then
+                    NtErr OffsetOutOfRange
+                else
+                    match VfsScope.writeRange session.Grant path offset data with
+                    | VfsScope.Err e -> NtErr (Scope e)
+                    | VfsScope.Ok written ->
+                        if written < 0 || written > data.Length then NtErr (Scope VfsScope.BackendError)
+                        else NtOk written
+
+/// Resize through a whole-file replace, for stores without a truncate hook.
+/// Reads only the bytes that are kept.
+let private truncateByRewrite (grant: VfsScope.Grant) (path: string) (newSize: int) : NtResult<unit> =
+    match statFile grant path with
+    | NtErr e -> NtErr e
+    | NtOk size ->
+        let keep = if size < int64 newSize then int size else newSize
+        match VfsScope.readRange grant path 0L keep with
+        | VfsScope.Err e -> NtErr (Scope e)
+        | VfsScope.Ok kept ->
+            match statFile grant path with
+            | NtErr e -> NtErr e
+            | NtOk sizeNow ->
+                // A short read or a concurrent resize must not lose data.
+                if kept.Length <> keep || sizeNow <> size then
+                    NtErr (Scope VfsScope.BackendError)
+                else
+                    let next = Array.zeroCreate<byte> newSize
+                    copyBytes kept 0 next 0 keep
+                    match VfsScope.write grant path next with
+                    | VfsScope.Ok () -> NtOk ()
+                    | VfsScope.Err e -> NtErr (Scope e)
 
 let truncate (session: NtVfsSession) (handle: int) (newSize: int64) : NtResult<unit> =
     match lookupHandle session handle with
@@ -432,30 +636,26 @@ let truncate (session: NtVfsSession) (handle: int) (newSize: int64) : NtResult<u
         elif newSize < 0L || newSize > int64 maxFileSize then
             NtErr OffsetOutOfRange
         else
-            let targetLen = int newSize
-            let next = Array.zeroCreate<byte> targetLen
-            let keep = min targetLen entry.Data.Length
-            if keep > 0 then
-                copyBytes entry.Data 0 next 0 keep
-            match VfsScope.write session.Grant entry.Path next with
+            let path = entry.Path
+            match VfsScope.truncate session.Grant path newSize with
+            | VfsScope.Ok () -> NtOk ()
+            | VfsScope.Err VfsScope.BackendError when not (VfsScope.supportsRangeWrites session.Grant) ->
+                // VfsScope reports a missing truncate hook as BackendError.
+                // Range-write (durable) providers always have the hook, so
+                // there the error is real and must not trigger a rewrite.
+                truncateByRewrite session.Grant path (int newSize)
             | VfsScope.Err e -> NtErr (Scope e)
-            | VfsScope.Ok () ->
-                entry.Data <- next
-                entry.Dirty <- false
-                NtOk ()
 
 let flush (session: NtVfsSession) (handle: int) : NtResult<unit> =
     match lookupHandle session handle with
     | NtErr e -> NtErr e
     | NtOk entry ->
-        if entry.Dirty && entry.Mode <> OpenRead then
-            match VfsScope.write session.Grant entry.Path entry.Data with
-            | VfsScope.Err e -> NtErr (Scope e)
-            | VfsScope.Ok () ->
-                entry.Dirty <- false
-                NtOk ()
-        else
+        if entry.Mode = OpenRead then
             NtOk ()
+        else
+            match VfsScope.flush session.Grant with
+            | VfsScope.Ok () -> NtOk ()
+            | VfsScope.Err e -> NtErr (Scope e)
 
 let closeFile (session: NtVfsSession) (handle: int) : NtResult<unit> =
     match lookupHandle session handle with
@@ -463,8 +663,6 @@ let closeFile (session: NtVfsSession) (handle: int) : NtResult<unit> =
     | NtOk entry ->
         entry.Active <- false
         entry.Path <- ""
-        entry.Data <- [||]
-        entry.Dirty <- false
         NtOk ()
 
 let closeSession (session: NtVfsSession) : unit =
@@ -474,8 +672,6 @@ let closeSession (session: NtVfsSession) : unit =
             let e = session.Handles.[i]
             e.Active <- false
             e.Path <- ""
-            e.Data <- [||]
-            e.Dirty <- false
 
 // ============================================================================
 // 512-byte NT sector adapter over 4 KiB block callbacks.
@@ -529,3 +725,44 @@ let diskFromBlockOps
       ReadSector = readSector
       WriteSector = writeSector
       Flush = flushDisk }
+
+// ============================================================================
+// Pure validation for the NT disk/media request words handled by NtServices.
+// A word is (namespace << 24) | (selector << 20) | payload. Each accepted word
+// belongs to exactly one of disk, hive and media; all others have no provider.
+// ============================================================================
+
+/// Host disk: namespace 0x3d, selectors 0..4.
+let isDiskWord (word: int) : bool =
+    word >>> 24 = 0x3d && ((word >>> 20) &&& 15) <= 4
+
+/// Host hive: namespace 0x37, selectors 0..4.
+let isHiveWord (word: int) : bool =
+    word >>> 24 = 0x37 && ((word >>> 20) &&& 15) <= 4
+
+/// Private media: namespace 0x3d, selectors 5..9, whatever the payload.
+let isMediaWord (word: int) : bool =
+    let selector = (word >>> 20) &&& 15
+    word >>> 24 = 0x3d && selector >= 5 && selector <= 9
+
+/// Installation capacity in sectors: 1..0x7fffffff.
+let installCapacityOk (capacity: int64) : bool =
+    capacity > 0L && capacity <= 0x7fffffffL
+
+/// Profile capacity in sectors: 1..262144 (128 MiB).
+let profileCapacityOk (capacity: int64) : bool =
+    capacity > 0L && capacity <= 262144L
+
+/// Decode an installation read payload (count - 1) to 1..8, or 0 if invalid.
+let installCount (payload: int) : int =
+    if payload >= 0 && payload < 8 then payload + 1 else 0
+
+/// The whole read [first, first + count) lies inside the installation.
+/// Subtracting from the bounded capacity cannot overflow; adding could.
+let installRangeOk (capacity: int64) (first: int64) (count: int) : bool =
+    installCapacityOk capacity && count >= 1 && count <= 8 &&
+    first >= 0L && first <= capacity - int64 count
+
+/// The single sector lba lies inside the profile.
+let profileLbaOk (capacity: int64) (lba: int) : bool =
+    profileCapacityOk capacity && lba >= 0 && int64 lba < capacity

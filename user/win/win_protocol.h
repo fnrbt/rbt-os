@@ -7,7 +7,12 @@ enum {
     WinCompactWidth = 320, WinCompactHeight = 200,
     WinXrgb8888 = 1,
     // WinPoll word 2: wait in ms, 0 = try once, UINT32_MAX = indefinite.
-    WinOpen = 1, WinPresent = 3, WinPoll = 4, WinDestroy = 5, WinTicks = 6
+    WinOpen = 1, WinPresent = 3, WinPoll = 4, WinDestroy = 5, WinTicks = 6,
+    WinSubmitGpu = 7,
+    // Words 2-3: token, byte count. Maps that much of the grant for commands
+    // larger than the view; it lasts until WinDestroy.
+    WinReserveGpu = 8,
+    WinGpuMinBytes = 28, WinGpuMaxBytes = 4 * 1024 * 1024
 };
 
 #ifdef APP_DESKTOP

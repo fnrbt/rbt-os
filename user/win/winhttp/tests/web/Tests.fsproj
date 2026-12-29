@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- The rbt sources are compiled in, so that the tests run the same files as the OS. -->
+    <NoWarn>$(NoWarn);3391;3370;9;51</NoWarn>
+    <DefineConstants>$(DefineConstants);HOST_TEST</DefineConstants>
+    <Siblings>../../../../../../</Siblings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(Siblings)rbt-tls/src/Bytes.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Der.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Constants.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Crypto.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/X509.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Alert.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Extensions.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Messages.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Record.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Transcript.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/KeySchedule.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/RecordProtection.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Tls12KeySchedule.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Dtls/Dtls12Messages.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Tls12.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Negotiation.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Connection.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Dtls/DtlsRecord.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Dtls/DtlsFlight.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Dtls/DtlsFingerprint.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Dtls/Dtls12Protection.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/Dtls/Dtls12.fs" />
+    <Compile Include="$(Siblings)rbt-tls/src/BclCrypto.fs" />
+    <Compile Include="$(Siblings)rbt-http/src/BufferPipe.fs" />
+    <Compile Include="$(Siblings)rbt-http/src/Encoding.fs" />
+    <Compile Include="$(Siblings)rbt-http/src/Headers.fs" />
+    <Compile Include="$(Siblings)rbt-http/src/Http1Core.fs" />
+    <Compile Include="../../../winsock/TcpGrant.fs" />
+    <Compile Include="../../../crypt32/NtTrust.fs" />
+    <Compile Include="../../WebGrant.fs" />
+    <Compile Include="Fixtures.fs" />
+    <Compile Include="ProviderTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>

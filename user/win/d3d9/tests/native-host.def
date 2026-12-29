@@ -1,0 +1,13 @@
+LIBRARY host.dll
+EXPORTS
+    PipelineMain
+    VirtualAlloc
+    VirtualFree
+    IsWindow
+    GetClientRect
+    GetSystemMetrics
+    MonitorFromPoint
+    memcpy
+    memmove
+    memset
+    memcmp

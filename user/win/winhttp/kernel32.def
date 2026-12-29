@@ -1,0 +1,10 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DeleteCriticalSection
+    DisableThreadLibraryCalls
+    EnterCriticalSection
+    GetTickCount
+    InitializeCriticalSection
+    LeaveCriticalSection
+    SetLastError
+    Sleep

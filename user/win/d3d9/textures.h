@@ -1,0 +1,85 @@
+// Textures, surfaces, render targets and samplers of the full-runtime device.
+// Include after windows.h and d3d9.h.
+#pragma once
+
+// --- provided by the device ---------------------------------------------------
+
+UINT64 D3d9NextHandle(void);
+HRESULT D3d9Send(const UINT *data, UINT byteCount);
+// Called when a resource gains its first external reference (TRUE) or loses its
+// last (FALSE). Dropping the last device reference may call TexShutdown.
+ULONG D3d9DeviceRef(BOOL add);
+// Called after a successful SetRenderTarget with the size of the bound surface, to
+// reset the viewport. Not called by TexReset or TexShutdown.
+void D3d9TargetChanged(UINT width, UINT height);
+// Whether the device was created with D3DCREATE_PUREDEVICE. GetSamplerState then
+// fails; GetTexture, which returns a COM interface, setters and draws are unaffected.
+BOOL D3d9Pure(void);
+// Called by SetSamplerState with a valid change. TRUE means that a state block being
+// recorded took it, so it is not applied; FALSE means to apply it.
+BOOL D3d9RecordSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD value);
+
+// --- called by the device -------------------------------------------------------
+
+// Create the implicit surfaces, for a new device as well as for Reset. depth is
+// D3DFMT_UNKNOWN for none. Fails without side effects while the application holds
+// an implicit surface or anything else in D3DPOOL_DEFAULT.
+// D3DFMT_D24S8 has real stencil storage, which can be cleared. Stencil testing is not
+// supported, so the device must reject it.
+HRESULT TexReset(IDirect3DDevice9 *device, UINT width, UINT height, D3DFORMAT color, D3DFORMAT depth);
+void TexShutdown(void);
+
+// Current targets. View 0 is the device's own target; depth UINT64_MAX is none.
+// The size is that of both targets: RGCS requires exact equality, so a depth
+// surface that is larger or smaller than the color target is D3DERR_INVALIDCALL.
+HRESULT TexTargets(UINT64 *colorView, UINT64 *depthView, UINT *width, UINT *height);
+// Format of the bound depth surface, implicit or not; D3DFMT_UNKNOWN if there is none.
+HRESULT TexDepthFormat(D3DFORMAT *format);
+// Format of the bound color target, implicit or not; D3DFMT_UNKNOWN if there is none.
+HRESULT TexColorFormat(D3DFORMAT *format);
+
+// GetSamplerState for the device's own use, such as state blocks: works when pure too.
+HRESULT TexReadSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD *out);
+
+// What a draw samples at a stage, uploading it first if it changed. Both outputs
+// are 0 if nothing is bound. The handles stay valid until TexFrameDone. Returns
+// D3DERR_OUTOFVIDEOMEMORY when a frame uses too many: finish it and try again.
+HRESULT TexPrepare(UINT stage, UINT64 *view, UINT64 *sampler);
+HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UINT64 *sampler);
+
+// The queued frame has been consumed (or dropped): destroy what only it still used.
+void TexFrameDone(void);
+
+// For CheckDeviceFormat. Reports D3DFMT_D24S8 as a depth-stencil surface: stencil can be
+// cleared, but not tested. D3DFMT_A16B16G16R16F is only a render target: a surface, or a 2D
+// texture that can be blended and filtered, but has neither CPU data nor sRGB reads.
+BOOL TexFormat(D3DRESOURCETYPE type, D3DFORMAT format, DWORD usage);
+
+// --- IDirect3DDevice9 methods ---------------------------------------------------
+
+HRESULT WINAPI TexDeviceCreateTexture(IDirect3DDevice9 *, UINT width, UINT height, UINT levels, DWORD usage,
+                                      D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9 **out, HANDLE *shared);
+HRESULT WINAPI TexDeviceCreateCubeTexture(IDirect3DDevice9 *, UINT edge, UINT levels, DWORD usage,
+                                          D3DFORMAT format, D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared);
+HRESULT WINAPI TexDeviceGetBackBuffer(IDirect3DDevice9 *, UINT chain, UINT index, D3DBACKBUFFER_TYPE type,
+                                      IDirect3DSurface9 **out);
+HRESULT WINAPI TexDeviceCreateRenderTarget(IDirect3DDevice9 *, UINT width, UINT height, D3DFORMAT format,
+                                           D3DMULTISAMPLE_TYPE samples, DWORD quality, BOOL lockable,
+                                           IDirect3DSurface9 **out, HANDLE *shared);
+HRESULT WINAPI TexDeviceCreateDepthStencilSurface(IDirect3DDevice9 *, UINT width, UINT height, D3DFORMAT format,
+                                                  D3DMULTISAMPLE_TYPE samples, DWORD quality, BOOL discard,
+                                                  IDirect3DSurface9 **out, HANDLE *shared);
+HRESULT WINAPI TexDeviceCreateOffscreenPlainSurface(IDirect3DDevice9 *, UINT width, UINT height, D3DFORMAT format,
+                                                    D3DPOOL pool, IDirect3DSurface9 **out, HANDLE *shared);
+HRESULT WINAPI TexDeviceSetRenderTarget(IDirect3DDevice9 *, DWORD index, IDirect3DSurface9 *surface);
+HRESULT WINAPI TexDeviceGetRenderTarget(IDirect3DDevice9 *, DWORD index, IDirect3DSurface9 **out);
+HRESULT WINAPI TexDeviceSetDepthStencilSurface(IDirect3DDevice9 *, IDirect3DSurface9 *surface);
+HRESULT WINAPI TexDeviceGetDepthStencilSurface(IDirect3DDevice9 *, IDirect3DSurface9 **out);
+HRESULT WINAPI TexDeviceUpdateTexture(IDirect3DDevice9 *, IDirect3DBaseTexture9 *src, IDirect3DBaseTexture9 *dst);
+HRESULT WINAPI TexDeviceUpdateSurface(IDirect3DDevice9 *, IDirect3DSurface9 *src, const RECT *rect,
+                                      IDirect3DSurface9 *dst, const POINT *point);
+HRESULT WINAPI TexDeviceSetTexture(IDirect3DDevice9 *, DWORD stage, IDirect3DBaseTexture9 *texture);
+HRESULT WINAPI TexDeviceGetTexture(IDirect3DDevice9 *, DWORD stage, IDirect3DBaseTexture9 **out);
+HRESULT WINAPI TexDeviceSetSamplerState(IDirect3DDevice9 *, DWORD stage, D3DSAMPLERSTATETYPE type, DWORD value);
+HRESULT WINAPI TexDeviceGetSamplerState(IDirect3DDevice9 *, DWORD stage, D3DSAMPLERSTATETYPE type, DWORD *out);
+HRESULT WINAPI TexDeviceEvictManagedResources(IDirect3DDevice9 *);

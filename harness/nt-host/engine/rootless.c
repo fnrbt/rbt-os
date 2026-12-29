@@ -78,15 +78,20 @@ static PWND RbtRootlessDesktop(VOID)
     return UserGetDesktopWindow();
 }
 
+/* Normal and GPU identities share one generation counter. It never wraps, so
+ * no identity is ever reused. Returns zero once the counter is exhausted. */
 static ULONG RbtRootlessNextSurfaceId(ULONG SlotIndex)
 {
-    ULONG Gen;
-    do
-    {
-        g_RootlessGeneration = (g_RootlessGeneration + 1) & 0x00FFFFFFU;
-        Gen = g_RootlessGeneration;
-    } while (Gen == 0);
-    return (Gen << 8) | (SlotIndex & 0xFFU);
+    ULONG Id = RbtRootlessNextIdentity(g_RootlessGeneration, SlotIndex);
+    if (Id != 0)
+        g_RootlessGeneration++;
+    return Id;
+}
+
+static VOID RbtRootlessRevokeGpuLocked(PRBT_ROOTLESS_WINDOW Entry)
+{
+    Entry->GpuSurfaceId = 0;
+    Entry->GpuRoot = 0;
 }
 
 static PRBT_ROOTLESS_WINDOW RbtRootlessFindByHwndLocked(HWND Hwnd)
@@ -166,13 +171,22 @@ static PEPROCESS RbtRootlessOwnerProcess(PWND Wnd)
 {
     if (Wnd && Wnd->head.pti && Wnd->head.pti->ppi)
         return Wnd->head.pti->ppi->peProcess;
-    return PsGetCurrentProcess();
+    /* No owner matches no caller. Never credit the current process instead. */
+    return NULL;
 }
 
+/* The compositor never focuses a POPUP. A standalone WS_POPUP window is an
+ * application's main window, so it must not be one. Menus, tooltips and combo
+ * lists are tool windows or owned, and stay popups. */
 static ULONG RbtRootlessClassifyRole(PWND Wnd)
 {
-    if ((Wnd->style & WS_POPUP) || (Wnd->ExStyle & WS_EX_TOOLWINDOW))
+    if (Wnd->ExStyle & WS_EX_TOOLWINDOW)
         return RBT_ROOTLESS_ROLE_POPUP;
+    if ((Wnd->style & WS_POPUP) &&
+        (Wnd->spwndOwner != NULL || (Wnd->ExStyle & WS_EX_NOACTIVATE)))
+    {
+        return RBT_ROOTLESS_ROLE_POPUP;
+    }
     if (Wnd->spwndOwner != NULL)
         return RBT_ROOTLESS_ROLE_DIALOG;
     return RBT_ROOTLESS_ROLE_TOPLEVEL;
@@ -552,6 +566,246 @@ BOOLEAN NTAPI RbtRootlessLookupSurface(PWND Wnd,
     return Found;
 }
 
+/* The part of GPU eligibility that needs USER's window structures. */
+static BOOLEAN RbtRootlessGpuIntactLocked(const RBT_ROOTLESS_WINDOW *Entry, PWND Wnd)
+{
+    const RECT *Screen = &Wnd->rcWindow;
+    const RECT *Client = &Wnd->rcClient;
+
+    if (!Entry->Active || Entry->Wnd != Wnd)
+        return FALSE;
+    if ((Wnd->state & WNDS_DESTROYED) || (Wnd->state2 & WNDS2_INDESTROY))
+        return FALSE;
+    if (RbtRootlessTopLevel(Wnd) != Wnd ||
+        Entry->Role != RBT_ROOTLESS_ROLE_TOPLEVEL ||
+        RbtRootlessClassifyRole(Wnd) != RBT_ROOTLESS_ROLE_TOPLEVEL)
+    {
+        return FALSE;
+    }
+
+    /* The packed crop must be exactly the client area: no menu, border or
+     * scroll bar may lie under a client's pixels. */
+    return Client->left - Screen->left == Entry->CropLeft &&
+           Client->top - Screen->top == Entry->CropTop &&
+           Screen->right - Client->right == Entry->CropRight &&
+           Screen->bottom - Client->bottom == Entry->CropBottom;
+}
+
+/* Collect what the policy in rootless.h judges: the live window against its
+ * entry. The caller holds USER and the rootless lock. */
+static VOID RbtRootlessGpuViewLocked(const RBT_ROOTLESS_WINDOW *Entry,
+                                     PWND Wnd,
+                                     RBT_ROOTLESS_GPU_VIEW *View)
+{
+    View->EntryHwnd = Entry->Hwnd;
+    View->EntryOwner = Entry->OwnerProcess;
+    View->EntryVisible = Entry->Visible;
+    View->EntryWidth = (LONG)Entry->Width;
+    View->EntryHeight = (LONG)Entry->Height;
+    View->LiveHwnd = UserHMGetHandle(Wnd);
+    View->LiveOwner = RbtRootlessOwnerProcess(Wnd);
+    View->LiveVisible = (Wnd->style & WS_VISIBLE) != 0;
+    View->WindowWidth = Wnd->rcWindow.right - Wnd->rcWindow.left;
+    View->WindowHeight = Wnd->rcWindow.bottom - Wnd->rcWindow.top;
+    View->ClientWidth = Wnd->rcClient.right - Wnd->rcClient.left;
+    View->ClientHeight = Wnd->rcClient.bottom - Wnd->rcClient.top;
+    View->Intact = RbtRootlessGpuIntactLocked(Entry, Wnd);
+    View->Settled = Entry->ScreenRect.left == Wnd->rcWindow.left &&
+                    Entry->ScreenRect.top == Wnd->rcWindow.top;
+    View->GrantId = Entry->GpuSurfaceId;
+    View->GrantRoot = Entry->GpuRoot;
+}
+
+/* Apply the policy's decision. The caller holds USER and the rootless lock. */
+static BOOLEAN RbtRootlessBindGpuLocked(PWND Wnd,
+                                        HWND Hwnd,
+                                        PEPROCESS Owner,
+                                        ULONG Root,
+                                        PULONG Surface,
+                                        PULONG Width,
+                                        PULONG Height,
+                                        PBOOLEAN Refresh)
+{
+    PRBT_ROOTLESS_WINDOW Entry;
+    RBT_ROOTLESS_GPU_VIEW View;
+    RBT_ROOTLESS_GPU_ACTION Action;
+
+    if (!g_RootlessEnabled || !Wnd)
+        return FALSE;
+    Entry = RbtRootlessFindByHwndLocked(Hwnd);
+    if (!Entry)
+        return FALSE;
+
+    RbtRootlessGpuViewLocked(Entry, Wnd, &View);
+    Action = RbtRootlessGpuDecide(&View, Hwnd, Owner, Root);
+    if (Action == RbtRootlessGpuRevoke)
+        RbtRootlessRevokeGpuLocked(Entry);
+    if (Action == RbtRootlessGpuRevoke || Action == RbtRootlessGpuDeny)
+        return FALSE;
+
+    if (Action == RbtRootlessGpuRefresh)
+    {
+        ULONG Id = RbtRootlessNextSurfaceId((ULONG)(Entry - g_Windows));
+        RbtRootlessRevokeGpuLocked(Entry);
+        if (Id == 0)
+            return FALSE;
+        Entry->GpuSurfaceId = Id;
+        Entry->GpuRoot = Root;
+    }
+
+    *Surface = Entry->GpuSurfaceId;
+    *Width = (ULONG)View.ClientWidth;
+    *Height = (ULONG)View.ClientHeight;
+    *Refresh = Action == RbtRootlessGpuRefresh;
+    return TRUE;
+}
+
+/* A visible window goes to the binder. A hidden one may only be authorized for
+ * private setup before it is first shown: success with every output zero means
+ * no surface, no grant and nothing to publish. The host must refuse export and
+ * Present for that result. The caller holds USER and the rootless lock. */
+static BOOLEAN RbtRootlessResolveGpuLocked(PWND Wnd,
+                                           HWND Hwnd,
+                                           PEPROCESS Owner,
+                                           ULONG Root,
+                                           PULONG Surface,
+                                           PULONG Width,
+                                           PULONG Height,
+                                           PBOOLEAN Refresh)
+{
+    PRBT_ROOTLESS_WINDOW Entry;
+
+    if (!Wnd || (Wnd->style & WS_VISIBLE))
+    {
+        return RbtRootlessBindGpuLocked(Wnd, Hwnd, Owner, Root,
+                                        Surface, Width, Height, Refresh);
+    }
+
+    *Surface = 0;
+    *Width = 0;
+    *Height = 0;
+    *Refresh = FALSE;
+
+    /* USER also accepts a handle without its uniqueness bits. We do not. */
+    if (!g_RootlessEnabled || !Hwnd || UserHMGetHandle(Wnd) != Hwnd ||
+        !Owner || RbtRootlessOwnerProcess(Wnd) != Owner ||
+        !RbtRootlessRootValid(Root) ||
+        (Wnd->state & WNDS_DESTROYED) || (Wnd->state2 & WNDS2_INDESTROY) ||
+        RbtRootlessTopLevel(Wnd) != Wnd ||
+        RbtRootlessClassifyRole(Wnd) != RBT_ROOTLESS_ROLE_TOPLEVEL)
+    {
+        return FALSE;
+    }
+
+    /* There is no entry until the window is first synced. */
+    Entry = RbtRootlessFindByHwndLocked(Hwnd);
+    if (Entry)
+    {
+        if (Entry->Wnd != Wnd || Entry->OwnerProcess != Owner ||
+            (Entry->GpuSurfaceId != 0 && Entry->GpuRoot != Root))
+        {
+            return FALSE;
+        }
+        /* Only the grant's own process and root get here. Its presentation
+         * grant ended when the window was hidden. */
+        RbtRootlessRevokeGpuLocked(Entry);
+    }
+    return TRUE;
+}
+
+BOOLEAN NTAPI RbtRootlessResolveGpu(ULONG_PTR hwnd,
+                                    PEPROCESS owner,
+                                    ULONG root,
+                                    PULONG surface,
+                                    PULONG width,
+                                    PULONG height,
+                                    PBOOLEAN refresh)
+{
+    PWND Wnd;
+    BOOLEAN Bound = FALSE;
+
+    if (!surface || !width || !height || !refresh)
+        return FALSE;
+    *surface = 0;
+    *width = 0;
+    *height = 0;
+    *refresh = FALSE;
+    if (!hwnd || !owner || !RbtRootlessRootValid(root))
+        return FALSE;
+
+    /* The window hooks enter with USER held and then take the rootless lock.
+     * Keep that order. Windows change only under exclusive USER ownership, so
+     * a shared hold is enough to keep this one alive and unchanged. */
+    UserEnterShared();
+    Wnd = UserGetWindowObject((HWND)hwnd);
+    if (Wnd)
+    {
+        RbtRootlessLock();
+        Bound = RbtRootlessResolveGpuLocked(Wnd, (HWND)hwnd, owner, root,
+                                            surface, width, height, refresh);
+        RbtRootlessUnlock();
+    }
+    UserLeave();
+    return Bound;
+}
+
+/* UserGetForegroundWindow's rule, plus the keyboard focus. The caller holds
+ * USER. A foreground queue can be shared, so its owner alone proves nothing. */
+static BOOLEAN RbtRootlessHasFocus(PWND Wnd)
+{
+    PUSER_MESSAGE_QUEUE Queue = IntGetFocusMessageQueue();
+
+    return Queue && Queue == gpqForeground &&
+           Wnd->head.pti && Wnd->head.pti->MessageQueue == Queue &&
+           Queue->spwndActive == Wnd && Queue->spwndFocus == Wnd;
+}
+
+BOOLEAN NTAPI RbtRootlessResolveInput(ULONG_PTR hwnd,
+                                      PEPROCESS owner,
+                                      ULONG root,
+                                      PULONG surface)
+{
+    PWND Wnd;
+    PRBT_ROOTLESS_WINDOW Entry;
+    RBT_ROOTLESS_GPU_VIEW View;
+
+    if (!surface)
+        return FALSE;
+    *surface = 0;
+    if (!hwnd || !owner || !RbtRootlessRootValid(root))
+        return FALSE;
+
+    /* The lock order of RbtRootlessResolveGpu. */
+    UserEnterShared();
+    Wnd = ValidateHwndNoErr((HWND)hwnd);
+    if (Wnd && RbtRootlessHasFocus(Wnd))
+    {
+        RbtRootlessLock();
+        Entry = g_RootlessEnabled ? RbtRootlessFindByHwndLocked((HWND)hwnd) : NULL;
+        if (Entry)
+        {
+            /* Only judge. Granting and revoking belong to the GPU path. */
+            RbtRootlessGpuViewLocked(Entry, Wnd, &View);
+            if (RbtRootlessGpuDecide(&View, (HWND)hwnd, owner, root) == RbtRootlessGpuKeep)
+                *surface = Entry->GpuSurfaceId;
+        }
+        RbtRootlessUnlock();
+    }
+    UserLeave();
+    return *surface != 0;
+}
+
+static VOID RbtRootlessRevokeGpu(PWND Wnd)
+{
+    PRBT_ROOTLESS_WINDOW Entry;
+
+    RbtRootlessLock();
+    Entry = RbtRootlessFindByHwndLocked(UserHMGetHandle(Wnd));
+    if (Entry)
+        RbtRootlessRevokeGpuLocked(Entry);
+    RbtRootlessUnlock();
+}
+
 BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
 {
     PWND Top;
@@ -581,6 +835,7 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
     BOOLEAN HasSsd = FALSE;
     CHAR Title[32];
     PRBT_ROOTLESS_WINDOW Entry;
+    RBT_ROOTLESS_GPU_VIEW View;
     BOOLEAN NeedAlloc = FALSE;
     BOOLEAN Created = FALSE;
     BOOLEAN Resized = FALSE;
@@ -595,7 +850,11 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
 
     Top = RbtRootlessTopLevel(Wnd);
     if (!Top || Top != Wnd)
+    {
+        /* SetParent can turn a tracked top-level window into a child. */
+        RbtRootlessRevokeGpu(Wnd);
         return FALSE;
+    }
 
     Hwnd = UserHMGetHandle(Wnd);
     if (!Hwnd)
@@ -656,6 +915,8 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
                                       &NewStride,
                                       &NewBytes))
         {
+            /* The entry keeps its old size, which the window no longer has. */
+            RbtRootlessRevokeGpu(Wnd);
             return FALSE;
         }
         RbtRootlessAllocCommit(NewBytes, &NewCommitKind, &NewCommitSec, &NewCommitBits);
@@ -681,14 +942,15 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
             return FALSE;
         }
         Entry = RbtRootlessAllocSlotLocked(&SlotIndex);
-        if (!Entry)
+        if (Entry)
+            Entry->SurfaceId = RbtRootlessNextSurfaceId(SlotIndex);
+        if (!Entry || Entry->SurfaceId == 0)
         {
             RbtRootlessUnlock();
             RbtRootlessReleaseBacking(NewBitmap, NewSurface);
             RbtRootlessFreeCommit(NewCommitKind, NewCommitSec, NewCommitBits);
             return FALSE;
         }
-        Entry->SurfaceId = RbtRootlessNextSurfaceId(SlotIndex);
         Entry->Hwnd = Hwnd;
         Entry->Wnd = Wnd;
         Entry->OwnerProcess = RbtRootlessOwnerProcess(Wnd);
@@ -738,6 +1000,17 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
         PrevRelX = Entry->RelX;
         PrevRelY = Entry->RelY;
         PrevOwnerSurfaceId = Entry->OwnerSurfaceId;
+
+        /* Compare before the update. An entry that already matches its window
+         * again must still lose a grant made for the previous state. */
+        if (NewSurface ||
+            Entry->Wnd != Wnd ||
+            Entry->OwnerProcess != RbtRootlessOwnerProcess(Wnd) ||
+            Entry->CropLeft != CropL || Entry->CropTop != CropT ||
+            Entry->CropRight != CropR || Entry->CropBottom != CropB)
+        {
+            RbtRootlessRevokeGpuLocked(Entry);
+        }
 
         Entry->Wnd = Wnd;
         Entry->OwnerProcess = RbtRootlessOwnerProcess(Wnd);
@@ -789,6 +1062,10 @@ BOOLEAN NTAPI RbtRootlessSyncWindow(PWND Wnd)
             NewCommitBits = NULL;
             Resized = TRUE;
         }
+        /* Hidden, newly owned, minimized, or a client area off the crop. */
+        RbtRootlessGpuViewLocked(Entry, Wnd, &View);
+        if (!RbtRootlessGpuEligible(&View))
+            RbtRootlessRevokeGpuLocked(Entry);
     }
 
     if (Created)
@@ -1450,6 +1727,7 @@ ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
         ULONG CropW, CropH, RowBytes;
         ULONGLONG Needed64;
         ULONG Needed, Row;
+        ULONG OwnerId = Entry->OwnerSurfaceId;
         LONG X = Entry->ScreenRect.left + Entry->CropLeft;
         LONG Y = Entry->ScreenRect.top + Entry->CropTop;
         const UCHAR *SrcBase = Entry->CommittedBits ? (const UCHAR *)Entry->CommittedBits : (const UCHAR *)Entry->Bits;
@@ -1479,12 +1757,14 @@ ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
             {
                 X = Entry->RelX - Owner->CropLeft;
                 Y = Entry->RelY - Owner->CropTop;
+                if (Owner->GpuSurfaceId != 0)
+                    OwnerId = Owner->GpuSurfaceId;
             }
         }
 
         Out = &Hdr->Windows[Packed];
-        Out->SurfaceId = Entry->SurfaceId;
-        Out->OwnerSurfaceId = Entry->OwnerSurfaceId;
+        Out->SurfaceId = Entry->GpuSurfaceId != 0 ? Entry->GpuSurfaceId : Entry->SurfaceId;
+        Out->OwnerSurfaceId = OwnerId;
         Out->Role = Entry->Role;
         Out->ZOrder = Entry->ZOrder;
         Out->X = X;
@@ -1498,7 +1778,7 @@ ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
         Out->CropY = (ULONG)Entry->CropTop;
         Out->Win32X = Entry->ScreenRect.left;
         Out->Win32Y = Entry->ScreenRect.top;
-        Out->Pad = 0;
+        Out->Pad = Entry->GpuRoot;
         RtlCopyMemory(Out->Title, Entry->Title, 32);
 
         for (Row = 0; Row < CropH; Row++)
@@ -1522,6 +1802,366 @@ ULONG NTAPI RbtRootlessPackFrame(PVOID DstBase,
     return Packed;
 }
 
+/* The GPU tests call the production binding, sync and pack code on simulated
+ * windows. Those have no USER handle table entry, so they enter just below
+ * RbtRootlessResolveGpu's handle lookup. */
+#define RBT_TEST_ROOT        7U
+#define RBT_TEST_FRAME_BYTES (64U * 1024U)
+
+/* Returns the granted identity, or zero if it was denied or if Refresh or the
+ * client size is wrong. */
+static ULONG RbtRootlessTestGrant(PWND Wnd, PEPROCESS Owner, ULONG Root, BOOLEAN NewBinding)
+{
+    ULONG Surface = 0, Width = 0, Height = 0;
+    BOOLEAN Refresh = FALSE, Bound;
+
+    RbtRootlessLock();
+    Bound = RbtRootlessBindGpuLocked(Wnd, UserHMGetHandle(Wnd), Owner, Root,
+                                     &Surface, &Width, &Height, &Refresh);
+    RbtRootlessUnlock();
+    if (!Bound || Refresh != NewBinding ||
+        Width != (ULONG)(Wnd->rcClient.right - Wnd->rcClient.left) ||
+        Height != (ULONG)(Wnd->rcClient.bottom - Wnd->rcClient.top))
+    {
+        return 0;
+    }
+    return Surface;
+}
+
+static BOOLEAN RbtRootlessTestDenied(PWND Wnd, HWND Hwnd, PEPROCESS Owner, ULONG Root)
+{
+    ULONG Surface = 0, Width = 0, Height = 0;
+    BOOLEAN Refresh = FALSE, Bound;
+
+    RbtRootlessLock();
+    Bound = RbtRootlessBindGpuLocked(Wnd, Hwnd, Owner, Root,
+                                     &Surface, &Width, &Height, &Refresh);
+    RbtRootlessUnlock();
+    return !Bound && Surface == 0 && !Refresh;
+}
+
+static BOOLEAN RbtRootlessTestSnapshot(PWND Wnd, RBT_ROOTLESS_WINDOW *Out)
+{
+    PRBT_ROOTLESS_WINDOW Entry;
+
+    RbtRootlessLock();
+    Entry = RbtRootlessFindByHwndLocked(UserHMGetHandle(Wnd));
+    if (Entry)
+        *Out = *Entry;
+    RbtRootlessUnlock();
+    return Entry != NULL;
+}
+
+/* Sync the window's new state, which must drop any grant. */
+static BOOLEAN RbtRootlessTestSyncRevokes(PWND Wnd)
+{
+    RBT_ROOTLESS_WINDOW Snap;
+
+    return RbtRootlessSyncWindow(Wnd) && RbtRootlessTestSnapshot(Wnd, &Snap) &&
+           Snap.GpuSurfaceId == 0 && Snap.GpuRoot == 0;
+}
+
+static const RBT_ROOTLESS_PACKED_WIN *RbtRootlessTestPacked(const RBT_ROOTLESS_FRAME_HEADER *Hdr,
+                                                            ULONG SurfaceId)
+{
+    ULONG i;
+    for (i = 0; i < Hdr->Count; i++)
+    {
+        if (Hdr->Windows[i].SurfaceId == SurfaceId)
+            return &Hdr->Windows[i];
+    }
+    return NULL;
+}
+
+/* Resolve a hidden window. Every output must be zero, allowed or not. */
+static BOOLEAN RbtRootlessTestHidden(PWND Wnd,
+                                     HWND Hwnd,
+                                     PEPROCESS Owner,
+                                     ULONG Root,
+                                     BOOLEAN Allowed)
+{
+    ULONG Surface = ~0U, Width = ~0U, Height = ~0U;
+    BOOLEAN Refresh = TRUE, Bound;
+
+    RbtRootlessLock();
+    Bound = RbtRootlessResolveGpuLocked(Wnd, Hwnd, Owner, Root,
+                                        &Surface, &Width, &Height, &Refresh);
+    RbtRootlessUnlock();
+    return Bound == Allowed && Surface == 0 && Width == 0 && Height == 0 && !Refresh;
+}
+
+/* The identity currently granted on the window, or zero. */
+static ULONG RbtRootlessTestGrantId(PWND Wnd)
+{
+    PRBT_ROOTLESS_WINDOW Entry;
+    ULONG Id;
+
+    RbtRootlessLock();
+    Entry = RbtRootlessFindByHwndLocked(UserHMGetHandle(Wnd));
+    Id = Entry ? Entry->GpuSurfaceId : 0;
+    RbtRootlessUnlock();
+    return Id;
+}
+
+/* Private setup on a hidden window. Solo enters and leaves visible, synced and
+ * without a grant. Kept out of line, with no window copies, because the
+ * caller's frame is already large. */
+static DECLSPEC_NOINLINE BOOLEAN RbtRootlessTestGpuHidden(PWND Top,
+                                                          PWND Solo,
+                                                          PTHREADINFO Stranger)
+{
+    PTHREADINFO Thread = Solo->head.pti;
+    PWND Parent = Solo->spwndParent;
+    PEPROCESS Owner = Thread->ppi->peProcess;
+    PEPROCESS Other = Stranger->ppi->peProcess;
+    HWND Hwnd = UserHMGetHandle(Solo);
+    HWND Untracked = (HWND)(ULONG_PTR)0xF0010005ULL;
+    ULONG Id, Surface = 0, Width = 0, Height = 0;
+    BOOLEAN Refresh = TRUE, Ok;
+
+    /* The wrapper leaves a visible window to the binder. */
+    Id = RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, TRUE);
+    RbtRootlessLock();
+    Ok = RbtRootlessResolveGpuLocked(Solo, Hwnd, Owner, RBT_TEST_ROOT,
+                                     &Surface, &Width, &Height, &Refresh);
+    RbtRootlessUnlock();
+    if (!Id || !Ok || Surface != Id || !Width || !Height || Refresh)
+        return FALSE;
+
+    /* Denied requests leave even a hidden window's old grant alone. */
+    Solo->style &= ~WS_VISIBLE;
+    Ok = RbtRootlessTestHidden(Solo, (HWND)((ULONG_PTR)Hwnd ^ 0x10000), Owner, RBT_TEST_ROOT, FALSE) &&
+         RbtRootlessTestHidden(Solo, (HWND)((ULONG_PTR)Hwnd & 0xFFFF), Owner, RBT_TEST_ROOT, FALSE) &&
+         RbtRootlessTestHidden(Solo, NULL, Owner, RBT_TEST_ROOT, FALSE) &&
+         RbtRootlessTestHidden(Solo, Hwnd, Other, RBT_TEST_ROOT, FALSE) &&
+         RbtRootlessTestHidden(Solo, Hwnd, NULL, RBT_TEST_ROOT, FALSE) &&
+         RbtRootlessTestHidden(Solo, Hwnd, Owner, 0, FALSE) &&
+         RbtRootlessTestHidden(Solo, Hwnd, Owner, RBT_ROOTLESS_MAX_ROOT + 1, FALSE) &&
+         RbtRootlessTestHidden(Solo, Hwnd, Owner, RBT_TEST_ROOT + 1, FALSE);
+
+    Solo->state |= WNDS_DESTROYED;
+    Ok = Ok && RbtRootlessTestHidden(Solo, Hwnd, Owner, RBT_TEST_ROOT, FALSE);
+    Solo->state &= ~WNDS_DESTROYED;
+    Solo->state2 |= WNDS2_INDESTROY;
+    Ok = Ok && RbtRootlessTestHidden(Solo, Hwnd, Owner, RBT_TEST_ROOT, FALSE);
+    Solo->state2 &= ~WNDS2_INDESTROY;
+    Solo->spwndParent = Top;
+    Ok = Ok && RbtRootlessTestHidden(Solo, Hwnd, Owner, RBT_TEST_ROOT, FALSE);
+    Solo->spwndParent = Parent;
+    Solo->spwndOwner = Top;
+    Ok = Ok && RbtRootlessTestHidden(Solo, Hwnd, Owner, RBT_TEST_ROOT, FALSE);
+    Solo->spwndOwner = NULL;
+    /* The live owner asks, but the entry records another. */
+    Solo->head.pti = Stranger;
+    Ok = Ok && RbtRootlessTestHidden(Solo, Hwnd, Other, RBT_TEST_ROOT, FALSE);
+    Solo->head.pti = Thread;
+    Ok = Ok && RbtRootlessTestGrantId(Solo) == Id;
+
+    /* The owner's own request drops the old grant and makes no new one. */
+    Ok = Ok && RbtRootlessTestHidden(Solo, Hwnd, Owner, RBT_TEST_ROOT, TRUE) &&
+         RbtRootlessTestGrantId(Solo) == 0 &&
+         RbtRootlessTestHidden(Solo, Hwnd, Owner, RBT_TEST_ROOT, TRUE) &&
+         RbtRootlessTestGrantId(Solo) == 0;
+
+    /* Before the first ShowWindow there is no entry, and none is made. Restore
+     * the handle even on failure: cleanup finds the entry by it. */
+    UserHMSetHandle(Solo, Untracked);
+    Ok = Ok && RbtRootlessTestHidden(Solo, Untracked, Owner, RBT_TEST_ROOT, TRUE);
+    RbtRootlessLock();
+    Ok = Ok && RbtRootlessFindByHwndLocked(Untracked) == NULL;
+    RbtRootlessUnlock();
+    UserHMSetHandle(Solo, Hwnd);
+
+    /* Once shown, the window needs a new binding. */
+    Solo->style |= WS_VISIBLE;
+    if (!Ok)
+        return FALSE;
+    Surface = RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, TRUE);
+    RbtRootlessRevokeGpu(Solo);
+    return Surface != 0 && Surface != Id;
+}
+
+/* Top owns Owned. Solo is an unowned borderless popup of the same process. */
+static BOOLEAN RbtRootlessTestGpu(PWND Top,
+                                  PWND Owned,
+                                  PWND Solo,
+                                  PTHREADINFO Stranger,
+                                  RBT_ROOTLESS_FRAME_HEADER *Frame)
+{
+    PEPROCESS Owner = Solo->head.pti->ppi->peProcess;
+    PEPROCESS Other = Stranger->ppi->peProcess;
+    HWND SoloHwnd = UserHMGetHandle(Solo);
+    const RBT_ROOTLESS_PACKED_WIN *Win;
+    RBT_ROOTLESS_WINDOW Snap, TopSnap;
+    RBT_ROOTLESS_INPUT Input;
+    WND Saved = *Solo;
+    ULONG Id, Next, TopId, Case, Generation;
+
+    /* A standalone popup can take focus. An owned one still cannot. */
+    if (!RbtRootlessTestSnapshot(Solo, &Snap) || Snap.Role != RBT_ROOTLESS_ROLE_TOPLEVEL ||
+        RbtRootlessClassifyRole(Owned) != RBT_ROOTLESS_ROLE_POPUP)
+    {
+        return FALSE;
+    }
+
+    /* One stable identity per binding, apart from the input identity. */
+    Id = RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, TRUE);
+    if (!Id || Id == Snap.SurfaceId ||
+        RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, FALSE) != Id)
+    {
+        return FALSE;
+    }
+    RtlZeroMemory(&Input, sizeof(Input));
+    Input.Type = RBT_ROOTLESS_INPUT_MOUSE_MOVE;
+    if (RbtRootlessInjectInput(Id, Owner, &Input) ||
+        !RbtRootlessInjectInput(Snap.SurfaceId, Owner, &Input) ||
+        !RbtRootlessDequeueInput(&Input) || Input.SurfaceId != Snap.SurfaceId)
+    {
+        return FALSE;
+    }
+
+    /* Bad requests are denied without disturbing the owner's grant. */
+    if (!RbtRootlessTestDenied(Solo, SoloHwnd, Other, RBT_TEST_ROOT) ||
+        !RbtRootlessTestDenied(Solo, SoloHwnd, PsGetCurrentProcess(), RBT_TEST_ROOT) ||
+        !RbtRootlessTestDenied(Solo, SoloHwnd, NULL, RBT_TEST_ROOT) ||
+        !RbtRootlessTestDenied(Solo, SoloHwnd, Owner, 0) ||
+        !RbtRootlessTestDenied(Solo, SoloHwnd, Owner, RBT_ROOTLESS_MAX_ROOT + 1) ||
+        !RbtRootlessTestDenied(Solo, UserHMGetHandle(Top), Owner, RBT_TEST_ROOT) ||
+        !RbtRootlessTestDenied(Solo, (HWND)((ULONG_PTR)SoloHwnd & 0xFFFF), Owner, RBT_TEST_ROOT) ||
+        !RbtRootlessTestDenied(Owned, UserHMGetHandle(Owned), Owner, RBT_TEST_ROOT) ||
+        RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, FALSE) != Id)
+    {
+        return FALSE;
+    }
+
+    /* A move that is not synced yet is denied, but keeps the grant. */
+    Solo->rcWindow.left++;
+    Solo->rcWindow.right++;
+    Solo->rcClient.left++;
+    Solo->rcClient.right++;
+    if (!RbtRootlessTestDenied(Solo, SoloHwnd, Owner, RBT_TEST_ROOT))
+        return FALSE;
+    *Solo = Saved;
+    if (RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, FALSE) != Id)
+        return FALSE;
+
+    /* Every stale live state revokes, even before the entry is synced. */
+    for (Case = 0; Case < 9; Case++)
+    {
+        switch (Case)
+        {
+            case 0: Solo->style &= ~WS_VISIBLE; break;
+            case 1: Solo->state |= WNDS_DESTROYED; break;
+            case 2: Solo->state2 |= WNDS2_INDESTROY; break;
+            case 3: Solo->head.pti = NULL; break;
+            case 4: Solo->head.pti = Stranger; break;
+            case 5: Solo->spwndParent = Top; break;
+            case 6: Solo->spwndOwner = Top; break;
+            case 7: Solo->rcClient.top++; break;
+            case 8: Solo->rcWindow.right++; Solo->rcClient.right++; break;
+        }
+        /* With no live owner, the current process must not stand in for it. */
+        if (!RbtRootlessTestDenied(Solo, SoloHwnd,
+                                   Case == 3 ? PsGetCurrentProcess() : Owner, RBT_TEST_ROOT))
+        {
+            return FALSE;
+        }
+        *Solo = Saved;
+        Next = RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, TRUE);
+        if (!Next || Next == Id)
+            return FALSE;
+        Id = Next;
+    }
+
+    /* Another root generation cannot take over or disturb a live grant. */
+    if (!RbtRootlessTestDenied(Solo, SoloHwnd, Owner, RBT_TEST_ROOT + 1) ||
+        RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, FALSE) != Id)
+    {
+        return FALSE;
+    }
+
+    /* Hide, reparent and ownership change, as the window hooks report them.
+     * Once the grant is revoked, another root generation may bind. */
+    Solo->style &= ~WS_VISIBLE;
+    if (!RbtRootlessTestSyncRevokes(Solo))
+        return FALSE;
+    *Solo = Saved;
+    if (!RbtRootlessSyncWindow(Solo) || !RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT + 1, TRUE))
+        return FALSE;
+    Solo->spwndParent = Top;
+    if (RbtRootlessSyncWindow(Solo) || !RbtRootlessTestSnapshot(Solo, &Snap) || Snap.GpuSurfaceId)
+        return FALSE;
+    *Solo = Saved;
+    if (!RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, TRUE))
+        return FALSE;
+    Solo->head.pti = Stranger;
+    if (!RbtRootlessTestSyncRevokes(Solo) ||
+        !RbtRootlessTestDenied(Solo, SoloHwnd, Owner, RBT_TEST_ROOT) ||
+        !RbtRootlessTestGrant(Solo, Other, RBT_TEST_ROOT + 1, TRUE))
+    {
+        return FALSE;
+    }
+    *Solo = Saved;
+    if (!RbtRootlessTestSyncRevokes(Solo) || !RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, TRUE))
+        return FALSE;
+
+    /* A resize revokes. The largest client is allowed; one pixel more is not. */
+    for (Case = 0; Case < 4; Case++)
+    {
+        BOOLEAN Wide = Case < 2;
+        BOOLEAN Allowed = !(Case & 1);
+        Solo->rcWindow.right = Solo->rcWindow.left +
+                               (Wide ? RBT_ROOTLESS_GPU_MAX_WIDTH + (LONG)(Case & 1) : 32);
+        Solo->rcWindow.bottom = Solo->rcWindow.top +
+                                (Wide ? 32 : RBT_ROOTLESS_GPU_MAX_HEIGHT + (LONG)(Case & 1));
+        Solo->rcClient = Solo->rcWindow;
+        if (!RbtRootlessTestSyncRevokes(Solo))
+            return FALSE;
+        if (Allowed ? !RbtRootlessTestGrant(Solo, Owner, RBT_TEST_ROOT, TRUE)
+                    : !RbtRootlessTestDenied(Solo, SoloHwnd, Owner, RBT_TEST_ROOT))
+        {
+            return FALSE;
+        }
+    }
+    *Solo = Saved;
+    if (!RbtRootlessTestSyncRevokes(Solo))
+        return FALSE;
+
+    if (!RbtRootlessTestGpuHidden(Top, Solo, Stranger))
+        return FALSE;
+
+    /* An exhausted generation denies instead of reusing an identity. */
+    RbtRootlessLock();
+    Generation = g_RootlessGeneration;
+    g_RootlessGeneration = RBT_ROOTLESS_MAX_GENERATION;
+    RbtRootlessUnlock();
+    Next = !RbtRootlessTestDenied(Solo, SoloHwnd, Owner, RBT_TEST_ROOT);
+    RbtRootlessLock();
+    g_RootlessGeneration = Generation;
+    RbtRootlessUnlock();
+    if (Next || !RbtRootlessTestSnapshot(Solo, &Snap) || Snap.GpuSurfaceId)
+        return FALSE;
+
+    /* The frame carries the GPU identity and root, and children follow it. */
+    TopId = RbtRootlessTestGrant(Top, Owner, RBT_TEST_ROOT, TRUE);
+    if (!TopId || !RbtRootlessTestSnapshot(Top, &TopSnap) ||
+        !RbtRootlessTestSnapshot(Owned, &Snap) ||
+        !RbtRootlessPackFrame(Frame, RBT_TEST_FRAME_BYTES, 1024, 768) ||
+        RbtRootlessTestPacked(Frame, TopSnap.SurfaceId) ||
+        !(Win = RbtRootlessTestPacked(Frame, TopId)) || Win->Pad != RBT_TEST_ROOT ||
+        !(Win = RbtRootlessTestPacked(Frame, Snap.SurfaceId)) ||
+        Win->OwnerSurfaceId != TopId || Win->Pad != 0)
+    {
+        return FALSE;
+    }
+    RbtRootlessRevokeGpu(Top);
+    return RbtRootlessPackFrame(Frame, RBT_TEST_FRAME_BYTES, 1024, 768) &&
+           !RbtRootlessTestPacked(Frame, TopId) &&
+           (Win = RbtRootlessTestPacked(Frame, TopSnap.SurfaceId)) && Win->Pad == 0 &&
+           (Win = RbtRootlessTestPacked(Frame, Snap.SurfaceId)) &&
+           Win->OwnerSurfaceId == TopSnap.SurfaceId;
+}
+
 BOOLEAN NTAPI RbtRootlessSelfTest(VOID)
 {
     typedef struct _RBT_TEST_CTX
@@ -1530,6 +2170,7 @@ BOOLEAN NTAPI RbtRootlessSelfTest(VOID)
         WND TopA;
         WND TopB;
         WND Popup;
+        WND Solo;
         THREADINFO TiA;
         THREADINFO TiB;
         PROCESSINFO PiA;
@@ -1599,6 +2240,16 @@ BOOLEAN NTAPI RbtRootlessSelfTest(VOID)
     Ctx->Popup.rcWindow.right = 157;
     Ctx->Popup.rcWindow.bottom = 175;
     Ctx->Popup.rcClient = Ctx->Popup.rcWindow;
+
+    UserHMSetHandle(&Ctx->Solo, (HWND)(ULONG_PTR)0xF0010004ULL);
+    Ctx->Solo.head.pti = &Ctx->TiA;
+    Ctx->Solo.spwndParent = &Ctx->Desk;
+    Ctx->Solo.style = WS_VISIBLE | WS_POPUP;
+    Ctx->Solo.rcWindow.left = 200;
+    Ctx->Solo.rcWindow.top = 220;
+    Ctx->Solo.rcWindow.right = 264;
+    Ctx->Solo.rcWindow.bottom = 268;
+    Ctx->Solo.rcClient = Ctx->Solo.rcWindow;
 
     g_TestDesktopOverride = &Ctx->Desk;
     g_RootlessEnabled = TRUE;
@@ -1698,6 +2349,32 @@ BOOLEAN NTAPI RbtRootlessSelfTest(VOID)
         goto cleanup;
     }
 
+    /* GPU grants: ownership, liveness, geometry, revocation and packing. */
+    {
+        RBT_ROOTLESS_FRAME_HEADER *Frame;
+        BOOLEAN Granted;
+
+        Ctx->TopA.rcClient = Ctx->TopA.rcWindow;
+        if (!RbtRootlessSyncWindow(&Ctx->Solo))
+            goto cleanup;
+        Frame = ExAllocatePoolWithTag(PagedPool, RBT_TEST_FRAME_BYTES, RBT_ROOTLESS_POOL_TAG);
+        if (!Frame)
+            goto cleanup;
+        Granted = RbtRootlessTestGpu(&Ctx->TopA, &Ctx->Popup, &Ctx->Solo, &Ctx->TiB, Frame);
+        ExFreePoolWithTag(Frame, RBT_ROOTLESS_POOL_TAG);
+        if (!Granted || !RbtRootlessTestGrant(&Ctx->Solo, Ctx->PiA.peProcess, RBT_TEST_ROOT, TRUE))
+        {
+            DbgPrint("RBT Rootless: GPU grant proof failed\n");
+            goto cleanup;
+        }
+        RbtRootlessDestroyWindow(&Ctx->Solo);
+        if (!RbtRootlessTestDenied(&Ctx->Solo, UserHMGetHandle(&Ctx->Solo),
+                                   Ctx->PiA.peProcess, RBT_TEST_ROOT))
+        {
+            goto cleanup;
+        }
+    }
+
     /* Destroy A (must also clean up owned Popup) and B. */
     RbtRootlessDestroyWindow(&Ctx->TopA);
     RbtRootlessDestroyWindow(&Ctx->TopB);
@@ -1727,6 +2404,7 @@ BOOLEAN NTAPI RbtRootlessSelfTest(VOID)
     RbtRootlessUnlock();
 
 cleanup:
+    RbtRootlessDestroyWindow(&Ctx->Solo);
     RbtRootlessDestroyWindow(&Ctx->Popup);
     RbtRootlessDestroyWindow(&Ctx->TopA);
     RbtRootlessDestroyWindow(&Ctx->TopB);
@@ -1736,6 +2414,6 @@ cleanup:
     g_RootlessEnabled = PrevEnabled;
     ExFreePoolWithTag(Ctx, RBT_ROOTLESS_POOL_TAG);
     if (Ok)
-        DbgPrint("RBT Rootless: PASS (2 toplevels + popup + zero bleed + resize + destroy)\n");
+        DbgPrint("RBT Rootless: PASS (2 toplevels + popup + zero bleed + resize + destroy + GPU grants)\n");
     return Ok;
 }

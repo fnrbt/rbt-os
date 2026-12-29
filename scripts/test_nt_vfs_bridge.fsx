@@ -1,4 +1,4 @@
-#load "../os/vfs_scope.fs"
+#load "../lib/storage/VfsScope.fs"
 #load "../user/nt/nt_vfs_bridge.fs"
 
 open System
@@ -127,6 +127,62 @@ type MemFs() =
                     cs.Value <- (name, MemDir (ref [])) :: cs.Value
                     VfsScope.Ok () }
 
+    // Native range hooks. Mutations share WriteFile's counter and one-shot fault.
+    member _.ReadRange (segs: string[]) (offset: int64) (len: int) : ScopeResult<byte[]> =
+        match lookup segs with
+        | None -> VfsScope.Err NotFound
+        | Some (MemDir _) -> VfsScope.Err IsDirectory
+        | Some (MemFile d) ->
+            let size = int64 d.Value.Length
+            if offset < 0L || len < 0 || offset > size then VfsScope.Err BackendError
+            else VfsScope.Ok (Array.sub d.Value (int offset) (int (min (int64 len) (size - offset))))
+
+    member _.WriteRange (segs: string[]) (offset: int64) (data: byte[]) : ScopeResult<int> =
+        writeCalls <- writeCalls + 1
+        if failNextWrite then
+            failNextWrite <- false
+            VfsScope.Err BackendError
+        else
+            match lookup segs with
+            | None -> VfsScope.Err NotFound
+            | Some (MemDir _) -> VfsScope.Err IsDirectory
+            | Some (MemFile d) ->
+                if offset < 0L || offset > int64 (Int32.MaxValue - data.Length) then
+                    VfsScope.Err BackendError
+                else
+                    let finish = int offset + data.Length
+                    if data.Length > 0 && finish > d.Value.Length then
+                        let grown = Array.zeroCreate<byte> finish
+                        Array.blit d.Value 0 grown 0 d.Value.Length
+                        d.Value <- grown
+                    if data.Length > 0 then
+                        Array.blit data 0 d.Value (int offset) data.Length
+                    VfsScope.Ok data.Length
+
+    member _.Truncate (segs: string[]) (newSize: int64) : ScopeResult<unit> =
+        writeCalls <- writeCalls + 1
+        if failNextWrite then
+            failNextWrite <- false
+            VfsScope.Err BackendError
+        else
+            match lookup segs with
+            | None -> VfsScope.Err NotFound
+            | Some (MemDir _) -> VfsScope.Err IsDirectory
+            | Some (MemFile d) ->
+                if newSize < 0L || newSize > int64 Int32.MaxValue then VfsScope.Err BackendError
+                else
+                    let next = Array.zeroCreate<byte> (int newSize)
+                    Array.blit d.Value 0 next 0 (min d.Value.Length next.Length)
+                    d.Value <- next
+                    VfsScope.Ok ()
+
+    member this.RangeProvider : Provider =
+        VfsScope.createRangeProvider
+            this.Store
+            (fun segs offset len -> this.ReadRange segs offset len)
+            (fun segs offset data -> this.WriteRange segs offset data)
+            (fun segs size -> this.Truncate segs size)
+
 // ============================================================================
 // Assertion helpers
 // ============================================================================
@@ -189,8 +245,8 @@ assertEq "nt prefix stripped" "Users/hive.dat"
 assertEq "nt prefix with dot" "Users/hive.dat"
     (expectScopeOk "nt prefix dot" (normalizeNtPath @"\??\.\Users\.\hive.dat"))
 
-let seg56 = String.replicate 56 "a"
-assertEq "56-byte seg ok" seg56 (expectScopeOk "seg56" (normalizeNtPath seg56))
+let longSeg = String.replicate 255 "a"
+assertEq "255-byte seg ok" longSeg (expectScopeOk "long segment" (normalizeNtPath longSeg))
 let depth32 = Array.create 32 "d" |> String.concat @"\"
 assertEq "depth 32 ok" (Array.create 32 "d" |> String.concat "/")
     (expectScopeOk "depth32" (normalizeNtPath depth32))
@@ -258,7 +314,7 @@ let rejectedNtPaths = [
     @"a\bar \baz"
     "..."
     // Limits
-    String.replicate 57 "x"
+    String.replicate 256 "x"
     Array.create 33 "d" |> String.concat @"\"
     // Non-NT slash prefix
     "/??/foo"
@@ -302,7 +358,7 @@ assertEq "other untouched" "TOP-SECRET" (text (expectScopeOk "verify other" (Vfs
 // mkdir, writeAt, flush, readAt with offsets & sparse gap
 let memFs2 = MemFs()
 memFs2.SeedDir [| "nt" |]
-let prov2 = VfsScope.createProvider memFs2.Store
+let prov2 = memFs2.RangeProvider
 let g2 = expectScopeOk "issue g2" (VfsScope.issueRootGrant prov2 201L "nt" ReadWrite 4096L 128)
 let s = expectNtOk "create s" (createSession g2)
 
@@ -399,12 +455,32 @@ assertEq "open count 0 after closeSession" 0 (openHandleCount s)
 expectNtErr "read after closeSession" HandleClosed (readAt s hLive 0L 1)
 expectNtErr "stat after closeSession" (Scope Revoked) (stat s "")
 
+// Without a truncate hook, truncate falls back to a whole-file replace.
+let rewriteFs = MemFs()
+let rewriteProv =
+    VfsScope.createProviderWithReadRange rewriteFs.Store
+        (fun segs offset len -> rewriteFs.ReadRange segs offset len)
+let rewriteGrant = expectScopeOk "issue rewriteGrant" (VfsScope.issueRootGrant rewriteProv 202L "" ReadWrite 64L 4)
+expectScopeOk "seed rewrite file" (VfsScope.write rewriteGrant "a.txt" (ascii "abcdef"))
+let rewriteSess = expectNtOk "create rewriteSess" (createSession rewriteGrant)
+let hRewrite = expectNtOk "open rewrite file" (openFile rewriteSess "a.txt" OpenReadWrite)
+rewriteFs.ResetCounters()
+expectNtOk "rewrite shrink" (truncate rewriteSess hRewrite 3L)
+expectNtOk "rewrite grow" (truncate rewriteSess hRewrite 5L)
+assertEq "rewrite uses whole-file writes" 2 rewriteFs.WriteCalls
+expectNtErr "rewrite over quota" (Scope QuotaExceeded) (truncate rewriteSess hRewrite 65L)
+rewriteFs.SetFailNextWrite true
+expectNtErr "rewrite backend err" (Scope BackendError) (truncate rewriteSess hRewrite 1L)
+assertEq "rewrite contents" [| byte 'a'; byte 'b'; byte 'c'; 0uy; 0uy |]
+    (expectNtOk "read rewrite file" (readAt rewriteSess hRewrite 0L 64))
+closeSession rewriteSess
+
 // ============================================================================
 // 3. Capability enforcement: RO grant, quota exceeded, immediate revocation
 // ============================================================================
 let memFs3 = MemFs()
 memFs3.SeedDir [| "cap" |]
-let prov3 = VfsScope.createProvider memFs3.Store
+let prov3 = memFs3.RangeProvider
 let capRw = expectScopeOk "issue capRw" (VfsScope.issueRootGrant prov3 301L "cap" ReadWrite 64L 2)
 let capRo = expectScopeOk "narrow capRo" (VfsScope.narrow capRw 302L "" ReadOnly 64L 2)
 expectScopeOk "seed cap file" (VfsScope.write capRw "base.txt" (fill 40 0x41uy))
@@ -461,6 +537,247 @@ expectNtErr "cascaded revoked child readFile" (Scope Revoked) (readFile sRo "bas
 assertEq "revoked zero backend writes" 0 memFs3.WriteCalls
 assertEq "revoked zero backend mkdirs" 0 memFs3.MkdirCalls
 assertEq "revoked zero backend deletes" 0 memFs3.DeleteCalls
+
+// ============================================================================
+// 3b. Case-insensitive resolution, ambiguity, invalid listings, creation races
+// ============================================================================
+let caseFs = MemFs()
+caseFs.SeedDir [| "game"; "Content"; "Paks"; "Win64" |]
+caseFs.SeedDir [| "outside" |]
+let caseProv = caseFs.RangeProvider
+let caseGrant = expectScopeOk "issue caseGrant" (VfsScope.issueRootGrant caseProv 401L "game" ReadWrite 4096L 64)
+let caseRo = expectScopeOk "narrow caseRo" (VfsScope.narrow caseGrant 402L "" ReadOnly 4096L 64)
+expectScopeOk "seed Base.Pak" (VfsScope.write caseGrant "Content/Paks/Win64/Base.Pak" (ascii "pakdata"))
+let cs = expectNtOk "create cs" (createSession caseGrant)
+
+assertEq "nested case readFile" "pakdata"
+    (text (expectNtOk "nested case readFile" (readFile cs @"\??\CONTENT\paks\WIN64\base.PAK")))
+assertEq "nested case stat" 7L (expectNtOk "nested case stat" (stat cs @"content\PAKS\win64\BASE.pak")).Size
+let caseList = expectNtOk "nested case list" (listDir cs @"content\paks\win64")
+assertEq "listing keeps stored spelling" "Base.Pak" caseList.[0].Name
+let hCase = expectNtOk "nested case open" (openFile cs @"cOnTeNt\pAkS\wIn64\bAsE.pAk" OpenReadWrite)
+assertEq "case handle write" 3 (expectNtOk "case handle write" (writeAt cs hCase 0L (ascii "PAK")))
+assertEq "case handle hit stored file" "PAKdata"
+    (text (expectScopeOk "stored after case write" (VfsScope.read caseGrant "Content/Paks/Win64/Base.Pak")))
+expectNtOk "close hCase" (closeFile cs hCase)
+
+// Replacing through another spelling keeps the stored one and adds no sibling.
+expectNtOk "case writeFile" (writeFile cs @"CONTENT\PAKS\WIN64\BASE.PAK" (ascii "v2"))
+let caseList2 = expectNtOk "list after case writeFile" (listDir cs @"Content\Paks\Win64")
+assertEq "no case-variant sibling" [| "Base.Pak" |] (caseList2 |> Array.map (fun e -> e.Name))
+expectNtErr "mkdir case-variant" (Scope AlreadyExists) (mkdir cs "CONTENT")
+
+// A new leaf keeps its requested spelling under the stored parent spelling.
+expectNtOk "create new leaf" (writeFile cs @"content\paks\NewSave.Dat" (ascii "s"))
+assertEq "new leaf spelling" "s"
+    (text (expectScopeOk "stored new leaf" (VfsScope.read caseGrant "Content/Paks/NewSave.Dat")))
+expectNtOk "mkdir under case parent" (mkdir cs @"CONTENT\Movies")
+assertEq "stored mkdir" Dir (expectScopeOk "stat Movies" (VfsScope.stat caseGrant "Content/Movies")).Kind
+let hNew = expectNtOk "rw creates leaf" (openFile cs @"content\movies\Intro.bik" OpenReadWrite)
+expectNtOk "close hNew" (closeFile cs hNew)
+expectNtOk "case delete" (deletePath cs @"CONTENT\MOVIES\INTRO.BIK")
+expectScopeErr "deleted by stored name" NotFound (VfsScope.stat caseGrant "Content/Movies/Intro.bik")
+
+// Only the leaf may be new, only for creating operations, and never outside.
+caseFs.ResetCounters()
+expectNtErr "missing parent write" (Scope NotFound) (writeFile cs @"nodir\a.txt" (ascii "x"))
+expectNtErr "missing parent open" (Scope NotFound) (openFile cs @"nodir\a.txt" OpenWriteTruncate)
+expectNtErr "missing leaf read" (Scope NotFound) (openFile cs @"content\nope.bin" OpenRead)
+expectNtErr "missing leaf delete" (Scope NotFound) (deletePath cs @"content\nope.bin")
+expectNtErr "file as parent" (Scope NotDirectory) (writeFile cs @"content\paks\newsave.dat\x" (ascii "x"))
+expectNtErr "sibling of root unreachable" (Scope NotFound) (listDir cs "outside")
+expectNtErr "traversal rejected" InvalidNtPath (readFile cs @"content\..\..\outside")
+let csRo = expectNtOk "create csRo" (createSession caseRo)
+assertEq "ro case read" "v2" (text (expectNtOk "ro case read" (readFile csRo @"content\paks\win64\base.pak")))
+expectNtErr "ro case write" (Scope Denied) (writeFile csRo @"content\paks\win64\base.pak" (ascii "x"))
+expectNtErr "ro denied before lookup" (Scope Denied) (writeFile csRo @"nodir\a.txt" (ascii "x"))
+expectNtErr "ro case delete" (Scope Denied) (deletePath csRo @"content\paks\win64\base.pak")
+assertEq "rejected ops never write" 0 caseFs.WriteCalls
+assertEq "rejected ops never delete" 0 caseFs.DeleteCalls
+
+// Ambiguity fails closed for leaves and parents, even for an exact spelling.
+caseFs.SeedDir [| "game"; "Mods" |]
+caseFs.SeedDir [| "game"; "mods" |]
+expectScopeOk "seed Mods/a" (VfsScope.write caseGrant "Mods/a.txt" (ascii "a"))
+expectScopeOk "seed cfg" (VfsScope.write caseGrant "Content/Cfg.ini" (ascii "1"))
+expectScopeOk "seed CFG" (VfsScope.write caseGrant "Content/CFG.INI" (ascii "2"))
+caseFs.ResetCounters()
+for p in [ @"content\cfg.ini"; @"Content\Cfg.ini"; @"Mods\a.txt" ] do
+    expectNtErr ("ambiguous read " + p) (Scope InvalidPath) (readFile cs p)
+    expectNtErr ("ambiguous stat " + p) (Scope InvalidPath) (stat cs p)
+    expectNtErr ("ambiguous open " + p) (Scope InvalidPath) (openFile cs p OpenRead)
+    expectNtErr ("ambiguous trunc " + p) (Scope InvalidPath) (openFile cs p OpenWriteTruncate)
+    expectNtErr ("ambiguous write " + p) (Scope InvalidPath) (writeFile cs p (ascii "x"))
+    expectNtErr ("ambiguous delete " + p) (Scope InvalidPath) (deletePath cs p)
+expectNtErr "ambiguous mkdir" (Scope InvalidPath) (mkdir cs "MODS")
+assertEq "ambiguity never writes" 0 caseFs.WriteCalls
+assertEq "ambiguity never deletes" 0 caseFs.DeleteCalls
+assertEq "no handles leaked" 0 (openHandleCount cs)
+
+// A listing name that is not a single valid component poisons its directory.
+for bad in [ ""; "."; ".."; "../outside"; @"a\b"; "a\000b"; "a\x7f"; String.replicate 256 "n" ] do
+    let badFs = MemFs()
+    badFs.SeedDir [| "g" |]
+    let inner = badFs.Store
+    let badStore : BackingStore =
+        { inner with
+            List = fun segs ->
+                match inner.List segs with
+                | VfsScope.Ok entries ->
+                    let extra : DirEntry = { Name = bad; Kind = File; Size = 0L }
+                    VfsScope.Ok (Array.append entries [| extra |])
+                | VfsScope.Err e -> VfsScope.Err e }
+    let badGrant =
+        expectScopeOk "issue badGrant"
+            (VfsScope.issueRootGrant (VfsScope.createProvider badStore) 403L "g" ReadWrite 4096L 64)
+    expectScopeOk "seed ok.txt" (VfsScope.write badGrant "ok.txt" (ascii "ok"))
+    badFs.ResetCounters()
+    let badSess = expectNtOk "create badSess" (createSession badGrant)
+    let label = sprintf "invalid listing name %A" bad
+    expectNtErr (label + " read") (Scope BackendError) (readFile badSess "ok.txt")
+    expectNtErr (label + " list") (Scope BackendError) (listDir badSess "")
+    expectNtErr (label + " create") (Scope BackendError) (writeFile badSess "new.txt" (ascii "x"))
+    assertEq (label + " no writes") 0 badFs.WriteCalls
+
+// A case variant that appears while a leaf is being created is detected.
+let raceFs = MemFs()
+raceFs.SeedDir [| "g" |]
+let raceInner = raceFs.Store
+let raceStore : BackingStore =
+    { raceInner with
+        WriteFile = fun segs data ->
+            match raceInner.WriteFile segs data with
+            | VfsScope.Ok () -> raceInner.WriteFile [| "g"; "SAVE.DAT" |] (ascii "other")
+            | VfsScope.Err e -> VfsScope.Err e }
+let raceGrant =
+    expectScopeOk "issue raceGrant"
+        (VfsScope.issueRootGrant (VfsScope.createProvider raceStore) 404L "g" ReadWrite 4096L 64)
+let raceSess = expectNtOk "create raceSess" (createSession raceGrant)
+expectNtErr "raced create" (Scope InvalidPath) (openFile raceSess "save.dat" OpenReadWrite)
+assertEq "raced create leaks no handle" 0 (openHandleCount raceSess)
+assertEq "racing file untouched" "other"
+    (text (expectScopeOk "read racing file" (VfsScope.read raceGrant "SAVE.DAT")))
+
+// ============================================================================
+// 3c. Files over 4 GiB: whole-file reads always fail, range reads work
+// ============================================================================
+let bigInitial = 5L * 1024L * 1024L * 1024L + 123L
+let mutable bigSize = bigInitial
+let mutable bigSalt = 0L
+let mutable wholeReads = 0
+let mutable rangeReads = 0
+let mutable bigWrites = 0
+let bigBytes (offset: int64) (len: int) =
+    Array.init len (fun i -> byte ((offset + int64 i + bigSalt) % 251L))
+let bigStore : BackingStore =
+    { Stat = fun segs ->
+        match segs with
+        | [||] | [| "Data" |] -> VfsScope.Ok { Kind = Dir; Size = 0L }
+        | [| "Data"; "Huge.pak" |] -> VfsScope.Ok { Kind = File; Size = bigSize }
+        | _ -> VfsScope.Err NotFound
+      List = fun segs ->
+        match segs with
+        | [||] -> VfsScope.Ok [| { Name = "Data"; Kind = Dir; Size = 0L } |]
+        | [| "Data" |] -> VfsScope.Ok [| { Name = "Huge.pak"; Kind = File; Size = bigSize } |]
+        | _ -> VfsScope.Err NotFound
+      ReadFile = fun _ ->
+        wholeReads <- wholeReads + 1
+        VfsScope.Err BackendError
+      WriteFile = fun _ _ ->
+        bigWrites <- bigWrites + 1
+        VfsScope.Err BackendError
+      Delete = fun _ -> VfsScope.Err BackendError
+      Mkdir = fun _ -> VfsScope.Err BackendError }
+let bigRange (_: string[]) (offset: int64) (len: int) : ScopeResult<byte[]> =
+    rangeReads <- rangeReads + 1
+    if offset < 0L || offset > bigSize then VfsScope.Err BackendError
+    else VfsScope.Ok (bigBytes offset (int (min (int64 len) (bigSize - offset))))
+let bigGrant =
+    expectScopeOk "issue bigGrant"
+        (VfsScope.issueRootGrant (VfsScope.createProviderWithReadRange bigStore bigRange) 501L "" ReadWrite 0x7FFFFFFFFFFFL 64)
+let bigSess = expectNtOk "create bigSess" (createSession bigGrant)
+let hBig = expectNtOk "open huge" (openFile bigSess @"DATA\huge.PAK" OpenRead)
+assertEq "open reads no contents" 0 (wholeReads + rangeReads)
+assertEq "huge stat" bigInitial (expectNtOk "huge stat" (stat bigSess @"data\HUGE.pak")).Size
+for off in [ 0L; 0x7FFFFFF8L; 0xFFFFFFF8L; 0x100000001L ] do
+    assertEq (sprintf "huge read at %d" off) (bigBytes off 16)
+        (expectNtOk (sprintf "huge read at %d" off) (readAt bigSess hBig off 16))
+assertEq "huge tail clamped" (bigBytes (bigInitial - 5L) 5)
+    (expectNtOk "huge tail" (readAt bigSess hBig (bigInitial - 5L) 64))
+assertEq "huge at EOF" 0 (expectNtOk "huge at EOF" (readAt bigSess hBig bigInitial 16)).Length
+expectNtErr "huge past EOF" OffsetOutOfRange (readAt bigSess hBig (bigInitial + 1L) 1)
+// The open handle follows the current contents and size.
+bigSalt <- 7L
+assertEq "huge sees new contents" (bigBytes 0x100000001L 8)
+    (expectNtOk "huge new contents" (readAt bigSess hBig 0x100000001L 8))
+bigSize <- 100L
+expectNtErr "huge after shrink" OffsetOutOfRange (readAt bigSess hBig 101L 1)
+bigSize <- bigInitial
+expectNtOk "close huge" (closeFile bigSess hBig)
+// Without a range-write hook, writes to files over the size cap are refused.
+let hBigRw = expectNtOk "open huge rw" (openFile bigSess @"data\huge.pak" OpenReadWrite)
+expectNtErr "huge write needs range hook" OffsetOutOfRange (writeAt bigSess hBigRw 0L (ascii "x"))
+expectNtErr "write past cap" OffsetOutOfRange (writeAt bigSess hBigRw (int64 maxFileSize) (ascii "x"))
+expectNtErr "truncate past cap" OffsetOutOfRange (truncate bigSess hBigRw (int64 maxFileSize + 1L))
+assertEq "huge file never read whole" 0 wholeReads
+assertEq "huge file never written" 0 bigWrites
+
+// ============================================================================
+// 3d. Range-write provider: no whole-file I/O, real flush, short writes
+// ============================================================================
+let struct (durInner, durRename, durTruncate, durRange) = VfsScope.memStoreWithHooks ()
+let mutable durWholeReads = 0
+let mutable durWholeWrites = 0
+let mutable durFlushes = 0
+let mutable durFlushOk = true
+let mutable durTruncateOk = true
+let mutable durMaxWrite = Int32.MaxValue
+let durStore : BackingStore =
+    { durInner with
+        ReadFile = fun _ ->
+            durWholeReads <- durWholeReads + 1
+            VfsScope.Err BackendError
+        WriteFile = fun segs data ->
+            if data.Length > 0 then durWholeWrites <- durWholeWrites + 1
+            durInner.WriteFile segs data }
+let durTruncateHook (segs: string[]) (size: int64) : ScopeResult<unit> =
+    if durTruncateOk then durTruncate segs size else VfsScope.Err BackendError
+let durWriteRange (segs: string[]) (offset: int64) (data: byte[]) : ScopeResult<int> =
+    match durInner.ReadFile segs with
+    | VfsScope.Err e -> VfsScope.Err e
+    | VfsScope.Ok old ->
+        let take = min data.Length durMaxWrite
+        let next = Array.zeroCreate<byte> (max old.Length (int offset + take))
+        Array.blit old 0 next 0 old.Length
+        Array.blit data 0 next (int offset) take
+        match durInner.WriteFile segs next with
+        | VfsScope.Ok () -> VfsScope.Ok take
+        | VfsScope.Err e -> VfsScope.Err e
+let durFlush () =
+    durFlushes <- durFlushes + 1
+    durFlushOk
+let durProv = VfsScope.createDurableProvider durStore durRename durTruncateHook durRange durWriteRange durRename durFlush
+let durGrant = expectScopeOk "issue durGrant" (VfsScope.issueRootGrant durProv 601L "" ReadWrite 4096L 64)
+let durSess = expectNtOk "create durSess" (createSession durGrant)
+let hDur = expectNtOk "open durable" (openFile durSess "Save.dat" OpenReadWrite)
+assertEq "durable write" 6 (expectNtOk "durable write" (writeAt durSess hDur 0L (ascii "abcdef")))
+let hDurR = expectNtOk "open second handle" (openFile durSess "SAVE.DAT" OpenRead)
+assertEq "durable overwrite" 2 (expectNtOk "durable overwrite" (writeAt durSess hDur 2L (ascii "XY")))
+assertEq "second handle sees write" "abXYef" (text (expectNtOk "second handle read" (readAt durSess hDurR 0L 64)))
+expectNtOk "durable truncate" (truncate durSess hDur 3L)
+assertEq "second handle sees truncate" "abX" (text (expectNtOk "read truncated" (readAt durSess hDurR 0L 64)))
+durTruncateOk <- false
+expectNtErr "durable truncate failure is final" (Scope BackendError) (truncate durSess hDur 1L)
+durMaxWrite <- 2
+assertEq "short write count" 2 (expectNtOk "short write" (writeAt durSess hDur 0L (ascii "1234")))
+expectNtOk "flush durable" (flush durSess hDur)
+assertEq "flush reached provider" 1 durFlushes
+expectNtOk "flush read handle" (flush durSess hDurR)
+assertEq "read handle needs no flush" 1 durFlushes
+durFlushOk <- false
+expectNtErr "flush failure reported" (Scope BackendError) (flush durSess hDur)
+assertEq "durable no whole reads" 0 durWholeReads
+assertEq "durable no whole writes" 0 durWholeWrites
 
 // ============================================================================
 // 4. 512-byte sector adapter over 4 KiB block backend
@@ -559,5 +876,103 @@ assertEq "empty disk sectors" 0L emptyDisk.SectorCount
 assertTrue "empty disk read false" (not (emptyDisk.ReadSector 0L exact 0))
 assertTrue "empty disk write false" (not (emptyDisk.WriteSector 0L exact 0))
 assertTrue "empty disk flush false" (not (emptyDisk.Flush()))
+
+// ============================================================================
+// 5. Disk/media request validation (the predicates NtServices dispatches on)
+// ============================================================================
+let maxInstall = 0x7fffffffL
+
+for (capacity, expected) in
+    [ Int64.MinValue, false; -1L, false; 0L, false; 1L, true
+      maxInstall - 1L, true; maxInstall, true; maxInstall + 1L, false
+      0x100000001L, false; Int64.MaxValue, false ] do
+    assertEq (sprintf "install capacity %d" capacity) expected (installCapacityOk capacity)
+
+for (capacity, expected) in
+    [ Int64.MinValue, false; -1L, false; 0L, false; 1L, true
+      262143L, true; 262144L, true; 262145L, false
+      0x100000001L, false; Int64.MaxValue, false ] do
+    assertEq (sprintf "profile capacity %d" capacity) expected (profileCapacityOk capacity)
+
+for (payload, expected) in
+    [ Int32.MinValue, 0; -1, 0; 0, 1; 1, 2; 7, 8; 8, 0; 0x100, 0; 0xfffff, 0; Int32.MaxValue, 0 ] do
+    assertEq (sprintf "install count %d" payload) expected (installCount payload)
+
+for (capacity, first, count, expected) in
+    [ // Count bounds
+      100L, 0L, Int32.MinValue, false
+      100L, 0L, -1, false
+      100L, 0L, 0, false
+      100L, 0L, 1, true
+      100L, 0L, 8, true
+      100L, 0L, 9, false
+      100L, 0L, Int32.MaxValue, false
+      // First sector and end of media
+      100L, -1L, 1, false
+      100L, -8L, 8, false
+      100L, 99L, 1, true
+      100L, 100L, 1, false
+      100L, 92L, 8, true
+      100L, 93L, 8, false
+      // Media shorter than the read
+      1L, 0L, 1, true
+      1L, 0L, 2, false
+      7L, 0L, 8, false
+      8L, 0L, 8, true
+      // Largest media, u32 LBAs read as negative or wide, and overflow
+      maxInstall, maxInstall - 1L, 1, true
+      maxInstall, maxInstall, 1, false
+      maxInstall, maxInstall - 8L, 8, true
+      maxInstall, maxInstall - 7L, 8, false
+      maxInstall, 0x80000000L, 1, false
+      maxInstall, 0xffffffffL, 8, false
+      maxInstall, int64 Int32.MinValue, 1, false
+      maxInstall, Int64.MaxValue, 8, false
+      maxInstall, Int64.MinValue, 8, false
+      // Invalid capacity is never readable
+      0L, 0L, 1, false; -1L, 0L, 1, false
+      maxInstall + 1L, 0L, 1, false
+      Int64.MaxValue, 0L, 1, false
+      Int64.MinValue, 0L, 8, false ] do
+    assertEq (sprintf "install range cap=%d first=%d count=%d" capacity first count)
+        expected (installRangeOk capacity first count)
+
+for (capacity, lba, expected) in
+    [ 1L, 0, true
+      1L, 1, false
+      100L, -1, false
+      100L, Int32.MinValue, false
+      100L, 99, true
+      100L, 100, false
+      262144L, 262143, true
+      262144L, 262144, false
+      262144L, 0xfffff, false
+      262144L, Int32.MaxValue, false
+      262145L, 0, false
+      0L, 0, false; -1L, 0, false
+      Int64.MaxValue, 0, false ] do
+    assertEq (sprintf "profile lba cap=%d lba=%d" capacity lba) expected (profileLbaOk capacity lba)
+
+// Every namespace and selector, including words with the sign bit set, has at
+// most one owner, and the payload never changes it.
+for ns in 0 .. 255 do
+    for selector in 0 .. 15 do
+        let expected =
+            (ns = 0x3d && selector <= 4,
+             ns = 0x37 && selector <= 4,
+             ns = 0x3d && selector >= 5 && selector <= 9)
+        for payload in [ 0; 1; 7; 8; 0x3ffff; 0x40000; 0xfffff ] do
+            let word = (ns <<< 24) ||| (selector <<< 20) ||| payload
+            assertEq (sprintf "owner of word 0x%08x" word) expected
+                (isDiskWord word, isHiveWord word, isMediaWord word)
+
+// Malformed media payloads stay media requests, so cannot reach disk or hive.
+for word in [ 0x3d500008; 0x3d5fffff; 0x3d640000; 0x3d7fffff; 0x3d800001; 0x3d900002; 0x3d9fffff ] do
+    assertTrue (sprintf "malformed media 0x%08x" word)
+        (isMediaWord word && not (isDiskWord word) && not (isHiveWord word))
+// Selector 2 (write) outside the two host namespaces has no owner.
+for word in [ 0x00200000; 0x36200000; 0x38200000; 0x3c200000; 0x3e200000; 0x7f200000; 0xbd200000; 0xb7200000; -1 ] do
+    assertTrue (sprintf "unowned word 0x%08x" word)
+        (not (isDiskWord word || isHiveWord word || isMediaWord word))
 
 printfn "PASS: NtVfsBridge (%d assertions)" passed

@@ -1,0 +1,11 @@
+LIBRARY winmm.dll
+EXPORTS
+    waveOutClose
+    waveOutGetDevCapsA
+    waveOutGetDevCapsW
+    waveOutGetPosition
+    waveOutOpen
+    waveOutPrepareHeader
+    waveOutReset
+    waveOutUnprepareHeader
+    waveOutWrite

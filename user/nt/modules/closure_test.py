@@ -8,7 +8,8 @@ import unittest
 
 import pefile
 
-from closure import PAGE, KERNEL32_ARTIFACTS, WIN32K_ARTIFACTS, bind_iat, plan_closure
+from closure import (IMAGE_ALIGNMENT, PAGE, KERNEL32_ARTIFACTS, WIN32K_ARTIFACTS, bind_iat,
+                     plan_closure)
 from compose import BASE, layout, link
 
 
@@ -116,9 +117,15 @@ class ClosureTest(unittest.TestCase):
     def test_kernel_desktop_maps_init_and_relocates_past_reserved_ranges(self):
         first = BASE + 0xe00000
         kernel_base = BASE + 0xf00000
-        reserved = [(first, kernel_base), (BASE + 0x1900000, BASE + 0x4001000)]
+        kernel_path = next(path for path in WIN32K_ARTIFACTS if Path(path).name == NTOSKRNL)
+        with pefile.PE(self.out / kernel_path, fast_load=True) as pe:
+            kernel_end = kernel_base + pe.OPTIONAL_HEADER.SizeOfImage
+        # Leave no usable gap after the kernel, whatever its size. The reservation's
+        # end is only page-aligned, and the window above it holds the other modules.
+        second = (kernel_end + IMAGE_ALIGNMENT - 1) & -IMAGE_ALIGNMENT
+        reserved = [(first, kernel_base), (second, second + 0x2701000)]
         plan = plan_closure(self.out, ['framebuf.dll'], WIN32K_ARTIFACTS + (FRAMEBUF,),
-                            base=first, limit=BASE + 0x6000000, reserved=reserved,
+                            base=first, limit=reserved[1][1] + 0x1fff000, reserved=reserved,
                             placements={NTOSKRNL: kernel_base})
         self.assertEqual(plan['blockers'], [])
         self.assertTrue(any(record['base'] >= reserved[1][1]
@@ -232,6 +239,52 @@ class ClosureTest(unittest.TestCase):
         self.assertEqual({row['kind'] for row in plan['blockers']}, {'address-space-exhausted'})
         plan = self.plan(KERNEL32, KERNEL32_ARTIFACTS, placements={NTDLL: USER_BASE, VISTA: USER_BASE})
         self.assertTrue(any(row['kind'] == 'requested-base-unavailable' for row in plan['blockers']))
+
+    def test_dword_aligned_iat_is_valid_but_partial_overlap_is_not(self):
+        normal = self.plan(KERNEL32, KERNEL32_ARTIFACTS)
+        self.assertEqual(normal['blockers'], [])
+        with TemporaryDirectory(dir=self.scratch) as scratch:
+            out = Path(scratch)
+            for artifact in KERNEL32_ARTIFACTS:
+                dest = out / artifact
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.out / artifact, dest)
+            path = out / KERNEL32_ARTIFACTS[0]
+            with _pe(path, [1]) as pe:
+                entries = pe.DIRECTORY_ENTRY_IMPORT
+                self.assertGreaterEqual(len(entries), 2)
+                # Lookup tables must be separate, so moving an IAT keeps its symbols.
+                self.assertTrue(all(entry.struct.OriginalFirstThunk not in
+                                    (0, entry.struct.FirstThunk) for entry in entries))
+                first, second = entries[:2]
+                overlap_at = second.struct.get_field_absolute_offset('FirstThunk')
+                overlap_iat = first.struct.FirstThunk + 4
+                # Shift the last IAT up, away from the others, to a DWORD-only boundary.
+                last = max(entries, key=lambda entry: entry.struct.FirstThunk)
+                last_at = last.struct.get_field_absolute_offset('FirstThunk')
+                last_iat = last.struct.FirstThunk
+                shift = 4 if last_iat % 8 == 0 else 8
+                moved = {symbol.address - pe.OPTIONAL_HEADER.ImageBase for symbol in last.imports}
+            original = path.read_bytes()
+
+            def plan_with(offset, iat):
+                data = bytearray(original)
+                data[offset:offset + 4] = pack('<I', iat)
+                path.write_bytes(data)
+                return self.plan(KERNEL32, KERNEL32_ARTIFACTS, out=out)
+
+            valid = plan_with(last_at, last_iat + shift)
+            self.assertEqual((last_iat + shift) % 8, 4)
+            self.assertEqual(valid['blockers'], [])
+            self.assertEqual(valid['images'][KERNEL32]['imports'], [
+                {**row, 'iat_rva': row['iat_rva'] + shift * (row['iat_rva'] in moved)}
+                for row in normal['images'][KERNEL32]['imports']])
+
+            malformed = plan_with(overlap_at, overlap_iat)
+            self.assertNotIn(KERNEL32, malformed['images'])
+            self.assertEqual(malformed['blockers'], [
+                {'kind': 'invalid-image', 'module': KERNEL32,
+                 'reason': 'partially overlapping import thunks'}])
 
     def test_ordinal_lookup_and_forwarder_cycle(self):
         with TemporaryDirectory(dir=self.scratch) as scratch:

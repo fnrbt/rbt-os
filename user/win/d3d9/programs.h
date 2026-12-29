@@ -1,0 +1,76 @@
+// Shader model 3, vertex declarations, streams and event queries for d3d9.c.
+// Programs.fs implements them; programs.c holds their storage and COM ABI.
+#pragma once
+#include <windows.h>
+#include <d3d9.h>
+#include <stdint.h>
+
+// --- supplied by d3d9.c -------------------------------------------------------
+
+// Add or release one device reference and return the new count.
+ULONG D3d9DeviceRef(BOOL add);
+IDirect3DDevice9 *D3d9Device(void);
+int64_t D3d9State(void);
+
+// --- device methods -----------------------------------------------------------
+
+// Expanded for the prototypes here and for the vtable entries below.
+#define D3D9_PROGRAM_DEVICE_METHODS(X) \
+    X(SetStreamSource, UINT, IDirect3DVertexBuffer9 *, UINT, UINT) \
+    X(GetStreamSource, UINT, IDirect3DVertexBuffer9 **, UINT *, UINT *) \
+    X(CreateVertexDeclaration, const D3DVERTEXELEMENT9 *, IDirect3DVertexDeclaration9 **) \
+    X(SetVertexDeclaration, IDirect3DVertexDeclaration9 *) \
+    X(GetVertexDeclaration, IDirect3DVertexDeclaration9 **) \
+    X(CreateVertexShader, const DWORD *, IDirect3DVertexShader9 **) \
+    X(SetVertexShader, IDirect3DVertexShader9 *) \
+    X(GetVertexShader, IDirect3DVertexShader9 **) \
+    X(SetVertexShaderConstantF, UINT, const float *, UINT) \
+    X(GetVertexShaderConstantF, UINT, float *, UINT) \
+    X(SetVertexShaderConstantI, UINT, const int *, UINT) \
+    X(GetVertexShaderConstantI, UINT, int *, UINT) \
+    X(SetVertexShaderConstantB, UINT, const BOOL *, UINT) \
+    X(GetVertexShaderConstantB, UINT, BOOL *, UINT) \
+    X(CreatePixelShader, const DWORD *, IDirect3DPixelShader9 **) \
+    X(SetPixelShader, IDirect3DPixelShader9 *) \
+    X(GetPixelShader, IDirect3DPixelShader9 **) \
+    X(SetPixelShaderConstantF, UINT, const float *, UINT) \
+    X(GetPixelShaderConstantF, UINT, float *, UINT) \
+    X(SetPixelShaderConstantI, UINT, const int *, UINT) \
+    X(GetPixelShaderConstantI, UINT, int *, UINT) \
+    X(SetPixelShaderConstantB, UINT, const BOOL *, UINT) \
+    X(GetPixelShaderConstantB, UINT, BOOL *, UINT) \
+    X(CreateQuery, D3DQUERYTYPE, IDirect3DQuery9 **)
+
+#define D3D9_PROGRAM_PROTOTYPE(name, ...) HRESULT WINAPI Program##name(IDirect3DDevice9 *, __VA_ARGS__);
+D3D9_PROGRAM_DEVICE_METHODS(D3D9_PROGRAM_PROTOTYPE)
+#undef D3D9_PROGRAM_PROTOTYPE
+
+// Designated initializers for IDirect3DDevice9Vtbl. Ends with a comma.
+#define D3D9_PROGRAM_SLOT(name, ...) .name = Program##name,
+#define D3D9_PROGRAM_METHODS D3D9_PROGRAM_DEVICE_METHODS(D3D9_PROGRAM_SLOT)
+
+// --- draws ----------------------------------------------------------------------
+
+// Pointers are widened. They stay valid, and what they point at unchanged, until
+// the next call into the device or one of its objects.
+struct ProgramPacket {
+    uint64_t vs, vsBytes, ps, psBytes; // Whole token streams, from version to END
+    uint64_t vsConstants, psConstants; // float[256][4] and float[224][4]
+    uint64_t vertices, vertexBytes, vertexCount; // A triangle list of float4[inputCount]
+    uint64_t inputCount, inputLocations; // uint32_t[inputCount]: ascending v registers
+    uint64_t samplerMask; // Samplers that the pixel shader declares
+    uint64_t vsConstantUsed, psConstantUsed; // Reads a c register that it does not define
+};
+
+// Unbind shaders, declaration and streams 1 to 15, and zero the constants.
+void ProgramReset(void);
+// Is a shader of either stage bound?
+int ProgramActive(void);
+// For a successful SetFVF.
+void ProgramClearDecl(void);
+
+// `up` is null to use the bound streams and indices. `start` is the first vertex,
+// or the first index of an indexed draw. `out` is only written on success.
+HRESULT ProgramDraw(D3DPRIMITIVETYPE type, INT base, UINT min, UINT num, UINT start, UINT primitiveCount,
+                    BOOL indexed, const void *up, UINT stride, const void *indices, D3DFORMAT format,
+                    struct ProgramPacket *out);
