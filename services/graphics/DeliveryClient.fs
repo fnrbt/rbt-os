@@ -115,6 +115,32 @@ let button target button value stamp =
         e.Pad <- 0
         send target COMP_EV_BUTTON_SIZE
 
+/// One contact of a nested desktop, which knows it as `contact`. False if nothing
+/// was sent. The surface must still have the lease which captured the contact.
+let touch target token contact phase x y stamp =
+    if token < 0 || LeaseClient.token target.Desktop target.Slot <> token ||
+       not (allowed target (if phase = TouchSeat.Move then Motion else Button)) then false
+    else
+        let mutable e = kStruct<CompEvTouch> (compMsgInit target.Scratch COMP_EV_TOUCH_HDR)
+        e.Sid <- token
+        e.X <- x <<< 8
+        e.Y <- y <<< 8
+        e.Tsc <- stamp
+        e.Contact <- TouchSeat.pack contact phase
+        send target COMP_EV_TOUCH_SIZE
+
+// Each record has a length word.
+let private primaryWords = 2 + (COMP_EV_POINTER_SIZE + COMP_EV_BUTTON_SIZE) / 4
+
+/// Press or release the primary button at a position. Room for both records is
+/// checked first, so false means that the window saw neither.
+let primary target token x y value stamp =
+    if token < 0 || LeaseClient.token target.Desktop target.Slot <> token ||
+       endpointSendRoom target.Output < primaryWords then false
+    else
+        pointer target x y value stamp true
+        button target 0 value stamp
+
 let axis target wheel hwheel stamp =
     if allowed target Axis then
         let mutable e = kStruct<CompEvAxis> (compMsgInit target.Scratch COMP_EV_AXIS_HDR)

@@ -17,6 +17,7 @@ msgs=[
  ('CompEvButton',0x0445,'evdev BTN_*',[('Sid','int'),('Code','int'),('Tsc','int64'),('Value','int'),('Pad','int')]),
  ('CompEvAxis',0x0446,'',[('Sid','int'),('Wheel','int'),('Tsc','int64'),('HWheel','int'),('Pad','int')]),
  ('CompEvFrameDone',0x0447,'the present with this Serial is on screen',[('Sid','int'),('Serial','int'),('Tsc','int64')]),
+ ('CompEvTouch',0x0448,'COMP_F_NESTED_SEAT only; surface coords, 24.8 fixed point; Contact = phase << 8 | local id, see TouchSeat',[('Sid','int'),('X','int'),('Tsc','int64'),('Y','int'),('Contact','int')]),
 ]
 out=[]
 for name,kind,cmt,fields in msgs:

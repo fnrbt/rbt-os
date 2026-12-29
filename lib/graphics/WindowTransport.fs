@@ -797,6 +797,7 @@ let internal windowEventSize (header: int64) : int =
     elif header = COMP_EV_BUTTON_HDR then COMP_EV_BUTTON_SIZE
     elif header = COMP_EV_AXIS_HDR then COMP_EV_AXIS_SIZE
     elif header = COMP_EV_FRAME_DONE_HDR then COMP_EV_FRAME_DONE_SIZE
+    elif header = COMP_EV_TOUCH_HDR then COMP_EV_TOUCH_SIZE
     else 0
 
 // The hosted presenter uses its own nonblocking queue. No ordinary client

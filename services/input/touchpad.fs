@@ -6,17 +6,18 @@ module Touchpad
 // tpdInit), then the protocol the device speaks: HID over I2C (i2c_hid.fs)
 // or ELAN's native protocol (elan_i2c.fs). Desktop boots send pointer
 // gestures to the compositor; diagnostic boots log raw MT frames as [INPUT].
+// A HID over I2C touchscreen runs here too, but sends its contacts as direct
+// touch (INPUT_TOUCH), logged as [TOUCH] on diagnostic boots.
 // ============================================================================
 
 // A level source retriggers after rearm if more reports are queued. Edge
 // sources need explicit draining, but never an unbounded burst.
-let private tpdRun (d: TouchpadDevice) (policy: TouchpadHost.Device) (readReport: unit -> int) (status: unit -> unit) =
-    let outputs = policy.Outputs
+let private tpdRun (d: TouchpadDevice) (outputs: InputOutputs) (running: unit -> bool) (readReport: unit -> int) (status: unit -> unit) =
     let level = d.Config.IrqLevel = 1 && (d.Route &&& (1 <<< 15)) <> 0
     let mutable quiet = deadlineInMs 3000L<ms>
     let mutable retry = 0L<ms>
     let mutable backlog = false
-    while TouchpadHost.running policy do
+    while running () do
         // The one-shot quiet deadline prints counters, never reads the bus.
         let mutable ready = backlog
         if backlog then
@@ -46,18 +47,21 @@ let private tpdRun (d: TouchpadDevice) (policy: TouchpadHost.Device) (readReport
                 if count = 1 && level && result = 0 then
                     // An asserted line with no report must not spin on rearm.
                     syncUntil Never (deadlineInMs 1L<ms>) |> ignore
-            more <- result = 1 && not level && TouchpadHost.running policy
+            more <- result = 1 && not level && running ()
             // A failed transaction may have left an edge source asserted.
             if result < 0 && not level && retry < 128L<ms> then backlog <- true
             if more && (count >= 4 || deadlinePassed slice) then
                 d.BurstLimits <- d.BurstLimits + 1
                 backlog <- true
                 more <- false
-        if ready && level && TouchpadHost.running policy then tpdIrqDone d
+        if ready && level && running () then tpdIrqDone d
         if deadlinePassed quiet then
             status ()
             quiet <- deadlineNever
     tpdClose d
+
+let private tpdRunPad d (policy: TouchpadHost.Device) readReport status =
+    tpdRun d policy.Outputs (fun () -> TouchpadHost.running policy) readReport status
     putS "[TPD] input actor stopped; touchpad disabled\n"
 
 let private tpdProc outputs =
@@ -65,14 +69,17 @@ let private tpdProc outputs =
     | Some d when d.Config.DiscoveryKind = 3 ->
         match elanInit d outputs with
         | Some s ->
-            tpdRun d s.Policy (fun () -> elanReadReport s) (fun () -> elanStatus s)
+            tpdRunPad d s.Policy (fun () -> elanReadReport s) (fun () -> elanStatus s)
         | None ->
             tpdClose d
             putS "[ELAN] init failed; driver not started\n"
     | Some d ->
         match tpdInitHid d outputs with
-        | Some s ->
-            tpdRun d s.Policy (fun () -> tpdReadInput s) (fun () -> tpdStatus s)
+        | Some (HidTouchpad s) ->
+            tpdRunPad d s.Policy (fun () -> tpdReadInput s) (fun () -> tpdStatus s)
+        | Some (HidTouchscreen s) ->
+            tpdRun d s.ScreenOutputs (fun () -> tpdScreenRunning s) (fun () -> tpdReadScreen s) (fun () -> tpdScreenStatus s)
+            putS "[TPD] input receiver closed; touchscreen stopped\n"
         | None ->
             tpdClose d
             putS "[TPD] touchpad driver not started\n"

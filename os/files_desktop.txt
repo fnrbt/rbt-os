@@ -67,6 +67,7 @@ services/power/battery.fs
 services/power/acpi_panel.fs
 drivers/usb/ucsi.fs
 services/power/acpi_svc.fs
+drivers/input/touchscreen.fs
 services/input/input.fs
 # NIC <-> stack interface, ring messages only (track N2)
 services/network/netdev.fs
@@ -114,6 +115,7 @@ lib/protocols/comp_proto.fs
 lib/protocols/InputSession.fs
 lib/graphics/gpu_frames.fs
 lib/graphics/RelativePointer.fs
+lib/graphics/TouchSeat.fs
 user/render.fs
 lib/graphics/WindowTransport.fs
 services/network/net.fs

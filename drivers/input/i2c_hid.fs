@@ -2,7 +2,9 @@
 module I2cHid
 
 // ============================================================================
-// HID over I2C touchpad (Precision Touchpad) on the LPSS I2C controller.
+// HID over I2C touchpad (Precision Touchpad) or direct touchscreen on the LPSS
+// I2C controller. The report descriptor alone tells the two apart, and a
+// touchscreen uses none of the touchpad's mode, actor or gesture code.
 //
 // Discovery (tpdDiscover): no AML interpreter yet, so scan the DSDT and the
 // SSDTs for a device whose _HID/_CID is PNP0C50 (string or EISAID) and read
@@ -718,6 +720,96 @@ let private tpdConsumeInput (s: HidState) r =
 let tpdReadInput (s: HidState) =
     tpdConsumeInput s (i2cReadInput s.Device.Controller s.Device.Config.Address s.InputLength)
 
+// --- direct touchscreen -------------------------------------------------------
+// This process is the only writer of its lanes, and never waits for the desktop.
+type HidScreen =
+    { ScreenHid: HidState
+      ScreenOutputs: InputOutputs
+      mutable ScreenTouch: Touchscreen.Device option
+      mutable ScreenStamp: int64<tsc>
+      /// An edge source is being read until it runs empty
+      mutable ScreenDraining: bool
+      mutable ScreenDrops: int }
+
+let private screenDevice = 8
+
+// Words for the largest report plus a cancel of every contact. A report is only
+// accepted with this much room, so a cancel always fits afterwards. inputBackoff
+// waits for at least as much on the diagnostic monitor.
+let private screenReserve = 3 * Touchscreen.maxContacts * 4
+
+let private screenSend (s: HidScreen) tx header value =
+    if tx <> inputNoSend && inputTrySendAt tx header value s.ScreenStamp = 0 then
+        s.ScreenDrops <- s.ScreenDrops + 1
+
+let private screenEmit (s: HidScreen) code value =
+    let header = inputHeader INPUT_TOUCH screenDevice code
+    screenSend s s.ScreenOutputs.Monitor header value
+    screenSend s s.ScreenOutputs.Desktop header value
+
+let private screenFull tx =
+    if tx = inputNoSend then false
+    else
+        let room = endpointSendRoom tx
+        room >= 0 && room < screenReserve
+
+let private screenOpen tx = tx <> inputNoSend && endpointSendRoom tx >= 0
+
+// Without a touchpad actor, the driver lives as long as someone is listening.
+let tpdScreenRunning (s: HidScreen) =
+    screenOpen s.ScreenOutputs.Desktop || screenOpen s.ScreenOutputs.Monitor
+
+let private screenReset (s: HidScreen) =
+    match s.ScreenTouch with
+    | Some touch -> Touchscreen.reset touch
+    | None -> ()
+
+let private hidScreen (hid: HidState) outputs layout =
+    let s = { ScreenHid = hid; ScreenOutputs = outputs; ScreenTouch = None; ScreenStamp = 0L<tsc>
+              ScreenDraining = false; ScreenDrops = 0 }
+    let buffer = hid.Device.Controller.ReadBuffer
+    // Only the two length bytes are the bus's; a report ID belongs to the report.
+    s.ScreenTouch <- Some (Touchscreen.create layout (fun i -> kRd8 buffer ((i + 2) * 1<bytes>)) (screenEmit s))
+    s
+
+// Same result codes as tpdReadInput, except that every well-framed report is 1:
+// a touch report may be queued behind one that is not ours.
+let tpdReadScreen (s: HidScreen) =
+    let hid = s.ScreenHid
+    let d = hid.Device
+    let r = i2cReadInput d.Controller d.Config.Address hid.InputLength
+    s.ScreenStamp <- cycles ()
+    let draining = s.ScreenDraining
+    s.ScreenDraining <- false
+    if r <> 0 then
+        // Whatever this report said is lost.
+        screenReset s
+        -1
+    else
+        let len = rd16 d.Controller.ReadBuffer 0
+        if len = 0 || len = 0xFFFF then
+            hid.Empty <- hid.Empty + 1
+            // Zero is the device's RESET sentinel, which ends all contacts,
+            // unless it only marks the end of an edge source's queue.
+            if len = 0 && not draining then screenReset s
+            0
+        elif len < 3 || len > int hid.InputLength then
+            hid.BadReports <- hid.BadReports + 1
+            screenReset s
+            2
+        else
+            if screenFull s.ScreenOutputs.Desktop || screenFull s.ScreenOutputs.Monitor then
+                // Use the reserve to end the contacts instead of leaving them
+                // stuck. They go down again with the next accepted report.
+                s.ScreenDrops <- s.ScreenDrops + 1
+                screenReset s
+            else
+                match s.ScreenTouch with
+                | Some touch when Touchscreen.report touch (len - 2) (int64 (nowMs ())) -> hid.Frames <- hid.Frames + 1
+                | _ -> hid.BadReports <- hid.BadReports + 1
+            s.ScreenDraining <- d.Config.IrqLevel <> 1 || (d.Route &&& (1 <<< 15)) = 0
+            1
+
 // --- bring-up -----------------------------------------------------------------
 let private tpdAxisRes (s: HidState) logical physical =
     // HID SI linear uses centimetres, English linear inches. Work in tenths
@@ -791,11 +883,19 @@ let tpdResetHandshake (s: HidState) =
     nl ()
     w <> 0
 
+// None if the descriptor can't be read. Only a device that is no touchscreen at
+// all is parsed as a touchpad.
 let tpdLoadRdesc (s: HidState) =
     let ctl = s.Device.Controller
     let r = i2cReadRegister ctl s.Device.Config.Address s.ReportReg s.ReportLength
-    if r = 0 then hidParse s ctl.ReadBuffer (int s.ReportLength)
-    r = 0
+    if r <> 0 then None
+    else
+        let length = int s.ReportLength
+        let found = Touchscreen.probe (fun i -> kRd8 ctl.ReadBuffer (i * 1<bytes>)) length (int s.InputLength - 2)
+        match found with
+        | Touchscreen.NotScreen -> hidParse s ctl.ReadBuffer length
+        | _ -> ()
+        Some found
 
 let tpdContactMax (s: HidState) =
     if s.ContactMaxId >= 0 then
@@ -855,6 +955,24 @@ let private tpdConfigure (s: HidState) =
             install (f + 4) s.YOff.[i] s.YSize.[i]
         TouchpadHost.configure policy (tpdAxisRes s s.MaxX s.PhysicalX) (tpdAxisRes s s.MaxY s.PhysicalY)
 
+type HidInput =
+    | HidTouchpad of HidState
+    | HidTouchscreen of HidScreen
+
+let private tpdStartPad (s: HidState) =
+    if s.TouchId < 0 || s.Fingers < 1 || s.Fingers > maxFingers || not (tpdConfigure s) then
+        putS "[TPD] report descriptor read failed\n"
+        None
+    else
+        tpdReportLayout s
+        let cmax = tpdContactMax s
+        putS "[TPD] touchpad registered as input device 5"
+        putS " max-contacts="
+        putd cmax
+        nl ()
+        tpdSetPtpMode s
+        Some (HidTouchpad s)
+
 let tpdInitHid (d: TouchpadDevice) outputs =
     let s = hidState d outputs
     if hidFindDesc s = 0 then
@@ -865,26 +983,29 @@ let tpdInitHid (d: TouchpadDevice) outputs =
         if not (tpdResetHandshake s) then
             putS "[TPD] No RESET completion IRQ; touchpad disabled\n"
             None
-        elif not (tpdLoadRdesc s) || s.TouchId < 0 || s.Fingers < 1 || s.Fingers > maxFingers ||
-             not (tpdConfigure s) then
-            putS "[TPD] report descriptor read failed\n"
-            None
         else
-            tpdReportLayout s
-            let cmax = tpdContactMax s
-            putS "[TPD] touchpad registered as input device 5"
-            putS " max-contacts="
-            putd cmax
-            nl ()
-            tpdSetPtpMode s
-            Some s
+            match tpdLoadRdesc s with
+            | Some (Touchscreen.Screen layout) ->
+                putS "[TPD] touchscreen registered as input device "
+                putd screenDevice
+                putS " report-bytes="
+                putd layout.Bytes
+                nl ()
+                Some (HidTouchscreen (hidScreen s outputs layout))
+            | Some Touchscreen.NotScreen -> tpdStartPad s
+            | Some Touchscreen.Invalid ->
+                putS "[TPD] report descriptor malformed or unsupported\n"
+                None
+            | None ->
+                putS "[TPD] report descriptor read failed\n"
+                None
 
 let tpdInputStats (d: TouchpadDevice) =
     putS " input-errors="; putd d.InputErrors
     putS " burst-limits="; putd d.BurstLimits
     nl ()
 
-let tpdStatus (s: HidState) =
+let private tpdCounters (s: HidState) drops =
     putS "[TPD] status: frames="
     putd s.Frames
     putS " irqs="
@@ -900,8 +1021,12 @@ let tpdStatus (s: HidState) =
     putS " timeouts="
     putd s.Device.Controller.Timeouts
     putS " dropped="
-    putd s.Policy.Drops
+    putd drops
     tpdInputStats s.Device
+
+let tpdStatus (s: HidState) = tpdCounters s s.Policy.Drops
+let tpdScreenStatus (s: HidScreen) = tpdCounters s.ScreenHid s.ScreenDrops
+
 // --- input monitor: the pointer queue as [INPUT] log lines ---------------------
 type InputMonitor =
     { X: int[]
@@ -972,10 +1097,19 @@ let monAbs (s: InputMonitor) (code: int) (v: int) =
         elif code = ABS_MT_POSITION_X then s.X.[s.Current] <- v
         elif code = ABS_MT_POSITION_Y then s.Y.[s.Current] <- v
 
+// A touchscreen contact is complete in one event; there is no frame to collect.
+let private monTouch dev code value =
+    putS "[TOUCH] dev="; putd dev
+    putS " slot="; putd (inputTouchSlot code)
+    putS " phase="; putd (inputTouchPhase code)
+    putS " x="; putd (inputTouchX value)
+    putS " y="; putd (inputTouchY value); nl ()
+
 let monEvent (s: InputMonitor) (ev: InputEvent) =
     let w0 = ev.Header
     let kind = inputKind w0
-    if inputDev w0 = 7 then
+    if kind = INPUT_TOUCH then monTouch (inputDev w0) (inputCode w0) ev.Value
+    elif inputDev w0 = 7 then
         if kind = INPUT_BTN || kind = INPUT_REL then
             putS (if kind = INPUT_BTN then "[PTR] btn dev=7 code=" else "[PTR] rel dev=7 code=")
             putd (inputCode w0); putS " value="; putd ev.Value; nl ()

@@ -26,6 +26,14 @@ module Input
 //   8 CAP  code 1 = REL_XY, value 1 while this producer lane has at least one
 //          attached relative X/Y device, 0 once the last detaches. Idempotent
 //          state, sent before the first movement; a closed lane has none.
+//   9 TOUCH one direct touchscreen contact, complete in itself: no SYN follows.
+//          code = phase <<< 8 ||| slot, phase 1 down, 2 move, 3 up, 4 cancel,
+//          slot 0..9; value = x ||| y <<< 16, each 0..32767 over the screen.
+//          A contact is identified by lane + dev + slot from its DOWN up to and
+//          including its UP or CANCEL; the slot may be reused at once after that.
+//          Dev is 8 for HID over I2C and 32 + xHCI slot (33..96) for USB.
+//          Contacts changed by one report share one timestamp. CANCEL means the
+//          contact was lost, not lifted; a closed lane cancels all of its own.
 // Device ids are informational and are assigned by composition, not authority.
 // inputRead fills one event and returns 1, -1 on timeout or -2 on disconnect.
 // ============================================================================
@@ -38,6 +46,7 @@ let INPUT_SYN = 5
 let INPUT_MSC = 6
 let INPUT_SW = 7
 let INPUT_CAP = 8
+let INPUT_TOUCH = 9
 let SW_LID = 0
 let INPUT_CAP_REL_XY = 1
 
@@ -55,6 +64,18 @@ let MSC_TIMESTAMP = 5
 let inputKind (w0: int) = (w0 >>> 24) &&& 0xFF
 let inputDev (w0: int) = (w0 >>> 16) &&& 0xFF
 let inputCode (w0: int) = w0 &&& 0xFFFF
+
+let TOUCH_DOWN = Touchscreen.down
+let TOUCH_MOVE = Touchscreen.move
+let TOUCH_UP = Touchscreen.up
+let TOUCH_CANCEL = Touchscreen.cancel
+let TOUCH_MAX_CONTACTS = Touchscreen.maxContacts
+
+// Phase and slot of an event's code, position from its value.
+let inputTouchPhase (code: int) = Touchscreen.phase code
+let inputTouchSlot (code: int) = Touchscreen.slot code
+let inputTouchX (value: int) = Touchscreen.x value
+let inputTouchY (value: int) = Touchscreen.y value
 
 // USB HID keyboard-page usage -> Linux evdev KEY_*; zero means unmapped.
 [<Immutable>]
@@ -157,8 +178,9 @@ type InputOutputs ={ Monitor: SendEndpoint; Desktop: SendEndpoint }
 let inputMoveOutputs (ports: InputOutputs) owner =
     { Monitor = inputMoveSend ports.Monitor owner; Desktop = inputMoveSend ports.Desktop owner }
 
-// The desktop receives the native desktop protocol, not multitouch slots or
-// lid-switch notifications. The owning driver chooses whether to wire it.
+// The desktop receives the native desktop protocol, including direct touch, but
+// not touchpad multitouch slots or lid-switch notifications. The owning driver
+// chooses whether to wire it.
 let inputPublish (ports: InputOutputs) kind dev code value =
     let header = inputHeader kind dev code
     let stamp = cycles ()
@@ -166,7 +188,8 @@ let inputPublish (ports: InputOutputs) kind dev code value =
         if ports.Monitor <> inputNoSend && inputTrySendAt ports.Monitor header value stamp = 0 then 1 else 0
     let desktop =
         if ports.Desktop <> inputNoSend &&
-           (kind = INPUT_KEY || kind = INPUT_REL || kind = INPUT_BTN || kind = INPUT_SYN || kind = INPUT_CAP) &&
+           (kind = INPUT_KEY || kind = INPUT_REL || kind = INPUT_BTN || kind = INPUT_SYN || kind = INPUT_CAP ||
+            kind = INPUT_TOUCH) &&
            inputTrySendAt ports.Desktop header value stamp = 0 then 1 else 0
     monitor + desktop
 

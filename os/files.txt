@@ -62,6 +62,7 @@ services/power/battery.fs
 services/power/acpi_panel.fs
 drivers/usb/ucsi.fs
 services/power/acpi_svc.fs
+drivers/input/touchscreen.fs
 services/input/input.fs
 # NIC <-> stack interface, ring messages only (track N2)
 services/network/netdev.fs

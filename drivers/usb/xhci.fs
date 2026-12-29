@@ -224,12 +224,19 @@ type private UsbPointerField = { Bit: int; Width: int; Min: int; Max: int }
 
 type private UsbTabletReport = { Bytes: int<bytes>; Id: int; Fields: UsbPointerField[] }
 
+// What a report-protocol interface's descriptor describes. A touchscreen also
+// carries the length of its transfers (see xhciTouchTransfer).
+type private UsbReportLayout =
+    | TabletLayout of UsbTabletReport
+    | TouchLayout of Touchscreen.Layout * int<bytes>
+
 // One interrupt-IN endpoint and one boot driver instance per HID slot.
 // A gamepad is not HID, but polls the same way: its player and generation.
 type private UsbHidKind =
     | HidKeyboard of UsbHidHost.Keyboard
     | HidMouse of ActorInstance
     | HidTablet of UsbTabletReport
+    | HidTouch of Touchscreen.Device
     | HidGamepad of int * int
 
 type private UsbHid = {
@@ -744,7 +751,9 @@ let private xhciAckEvent (hc: Controller) () =
 // leave subsequent reports in their single DMA buffers until the FIFO drains.
 // The only other possible output is teardown: one release and SYN per held
 // usage/button, regardless of the number of keyboards or mice holding it,
-// and one relative-axes attachment record (see usbRelativePost).
+// one relative-axes attachment record (see usbRelativePost), and one cancel per
+// touchscreen contact. No report is delivered until the queue is empty, so a
+// contact can't be cancelled, replaced and cancelled again behind it.
 let private usbHidPost (hc: Controller) kind dev code value =
     if hc.input <> inputNoSend then
         let header = inputHeader kind dev code
@@ -753,8 +762,10 @@ let private usbHidPost (hc: Controller) kind dev code value =
                 hc.hidPressure <- hc.hidPressure + 1
                 if hc.hidQueue.Length = 0 then
                     // 8 modifiers, 6 old + 6 new keys, each followed by SYN;
-                    // one more for the attachment record.
-                    hc.hidQueue <- Array.zeroCreate (2 * (20 + hc.keyHolders.Length + hc.buttonHolders.Length) + 1)
+                    // one more for the attachment record. Then one touch
+                    // report, and every contact of every slot cancelled.
+                    let touch = Touchscreen.maxContacts * (2 + xhciSlotLimit)
+                    hc.hidQueue <- Array.zeroCreate (2 * (20 + hc.keyHolders.Length + hc.buttonHolders.Length) + 1 + touch)
             hc.hidQueue.[hc.hidTail] <- struct (header, value, hc.hidStamp)
             hc.hidTail <- hc.hidTail + 1
 
@@ -827,21 +838,29 @@ let private xhciHidArm (hc: Controller) slot (hid: UsbHid) =
         xhciTrPut hc slot hid.Dci (dmaLo32 address) (dmaHi32 address) (int hid.Bytes) control
         xhciRingDoorbell hc slot hid.Dci
 
-// The consumer must not keep a pad that stopped delivering, even while its slot
-// is pinned: release every gamepad at or below this slot.
-let private xhciDetachGamepads (hc: Controller) slot =
-    if Gamepad.enabled hc.gamepads then
-        for candidate = 1 to hc.xhciMaxSlots do
-            match hc.hid.[candidate] with
-            | Some hid ->
-                match hid.Kind with
-                | HidGamepad (player, generation) ->
-                    let mutable ancestor = candidate
-                    while ancestor <> 0 && ancestor <> slot do
-                        ancestor <- (xhciDevice hc ancestor).parent
-                    if ancestor = slot then Gamepad.detach hc.gamepads player generation
-                | _ -> ()
-            | None -> ()
+let private xhciAtOrBelow (hc: Controller) slot candidate =
+    let mutable ancestor = candidate
+    while ancestor <> 0 && ancestor <> slot do
+        ancestor <- (xhciDevice hc ancestor).parent
+    ancestor = slot
+
+// Cancel the active contacts, if any. Repeating this is harmless.
+let private usbTouchCancel (hc: Controller) device =
+    hc.hidStamp <- cycles ()
+    Touchscreen.reset device
+
+// The consumer must not keep a pad or a contact that stopped delivering, even
+// while its slot is pinned: release every one at or below this slot.
+let private xhciDetachControls (hc: Controller) slot =
+    for candidate = 1 to hc.xhciMaxSlots do
+        match hc.hid.[candidate] with
+        | Some hid ->
+            match hid.Kind with
+            | HidGamepad (player, generation) when xhciAtOrBelow hc slot candidate ->
+                Gamepad.detach hc.gamepads player generation
+            | HidTouch device when xhciAtOrBelow hc slot candidate -> usbTouchCancel hc device
+            | _ -> ()
+        | None -> ()
 
 // No nested event-ring reads, commands, class calls or topology changes here.
 // The synchronous waiter still owns its matching event and the xEvt* snapshot.
@@ -862,11 +881,12 @@ let private xhciDeliver (hc: Controller) slot (hid: UsbHid) =
         | HidMouse instance ->
             if length >= 3 then usbMouseReportToInput hc hid instance length
         | HidTablet report -> usbTabletReportToInput hc hid report hid.Buffer length
+        | HidTouch device -> Touchscreen.report device length (int64 (nowMs ())) |> ignore
         | HidGamepad (player, generation) -> Gamepad.report hc.gamepads player generation hid.Buffer length
         xhciHidArm hc slot hid
         let elapsed = cyclesToNs (cycles () - hid.Received)
         hc.hidPeakUs <- max hc.hidPeakUs (int (elapsed / 1000L<ns>))
-    else xhciDetachGamepads hc slot
+    else xhciDetachControls hc slot
 
 let private xhciFlushInput (hc: Controller) =
     let struct (_, _, oldest) = hc.hidQueue.[hc.hidHead]
@@ -906,7 +926,7 @@ let private xhciFailSlot (hc: Controller) (slot: int) =
         let mutable dev = xhciDevice hc slot
         if dev.failed = 0 then
             dev.failed <- 1
-            xhciDetachGamepads hc slot
+            xhciDetachControls hc slot
             usbDriver hc slot 10
             if not (kIsNull hc.inventory) then
                 let failures = kRd32 hc.inventory 20<bytes> + 1
@@ -1300,8 +1320,16 @@ let xhciBiosHandoff (bar: MmioBase) =
                 nl ()
 
 let private xhciStop (hc: Controller) =
-    // Neither a reset nor a suspend may leave buttons held.
+    // Neither a reset nor a suspend may leave buttons or contacts held, and
+    // a controller that fails to stop keeps its slots pinned from here on.
     Gamepad.detachAll hc.gamepads
+    for slot = 1 to hc.xhciMaxSlots do
+        match hc.hid.[slot] with
+        | Some hid ->
+            match hid.Kind with
+            | HidTouch device -> usbTouchCancel hc device
+            | _ -> ()
+        | None -> ()
     let op = hc.xhciOpBase
     let cmd = regRd32 op 0<regoff>
     if not (isOnes32 cmd) then regWr32 op 0<regoff> (cmd &&& ~~~5)
@@ -2793,7 +2821,28 @@ let private usbTabletLayout (desc: KPtr) length packet =
         Some { Bytes = ((bits + 7) / 8) * 1<bytes>; Id = id; Fields = fields }
     else None
 
-let private xhciTabletReport (hc: Controller) slot intf length packet =
+// Built-in TRs occupy the first 64 * 16 bytes of a private DMA page; the
+// remainder holds one report.
+let private usbReportSpace = 4096 - TR_RING_SIZE * 16
+
+// bytes is the longest input report under any ID, so one transfer retires any
+// report: HID ends every shorter multi-packet report with a short packet. Whole
+// packets keep an oversized last packet from halting the endpoint.
+let private xhciTouchTransfer bytes packet = (bytes + packet - 1) / packet * packet * 1<bytes>
+
+// An invalid touchscreen stays unbound rather than becoming some other pointer.
+let private usbReportLayout (desc: KPtr) length packet =
+    match Touchscreen.probe (fun i -> kRd8 desc (i * 1<bytes>)) length (usbReportSpace / packet * packet) with
+    | Touchscreen.Screen layout -> Some (TouchLayout (layout, xhciTouchTransfer layout.InputBytes packet))
+    | Touchscreen.Invalid ->
+        putS "[USB] HID report descriptor malformed or unsupported\n"
+        None
+    | Touchscreen.NotScreen ->
+        match usbTabletLayout desc length packet with
+        | Some report -> Some (TabletLayout report)
+        | None -> None
+
+let private xhciReportLayout (hc: Controller) slot intf length packet =
     let buf = hc.hidDescBuf
     if length <= 0 || length > 4096 then struct (None, false)
     else
@@ -2804,7 +2853,7 @@ let private xhciTabletReport (hc: Controller) slot intf length packet =
             xhciFailSlot hc slot
             struct (None, true)
         elif action = 1 then
-            struct (usbTabletLayout buf length packet, false)
+            struct (usbReportLayout buf length packet, false)
         elif action = 2 then
             struct (None, usbEp0CtrlResult hc slot cc = XHCI_CC_GONE)
         else
@@ -2856,10 +2905,10 @@ let private usbMouseDetached (hc: Controller) slot =
 let private usbRelativeStopped (hc: Controller) =
     if hc.mode = Unavailable && usbHasMouse hc false then usbRelativePost hc 0
 
-let private xhciBindHid (hc: Controller) slot dci keyboard tablet =
-    // Built-in TRs occupy the first 64 * 16 bytes of a private DMA page.
-    // The remainder fits one report (bounded by 11-bit wMaxPacketSize)
-    // and is reclaimed with the ring, only after the slot has stopped.
+let private xhciBindHid (hc: Controller) slot dci keyboard layout =
+    // The report follows the ring in its page (bounded by the 11-bit
+    // wMaxPacketSize, or usbReportSpace for a touchscreen) and is reclaimed
+    // with it, only after the slot has stopped.
     let ring = xhciTrGet hc (slot * 32 + dci) 0 * 1<dmabuf>
     let buf = kAdd (dmaBufK ring) (TR_RING_SIZE * 16<bytes>)
     let bind kind size =
@@ -2867,10 +2916,16 @@ let private xhciBindHid (hc: Controller) slot dci keyboard tablet =
                     Trb = dmaOfDevice 0L; Ready = 0; Received = 0L<tsc>; Buttons = 0 }
         hc.hid.[slot] <- Some hid
         xhciHidArm hc slot hid
-    match tablet with
-    | Some (report: UsbTabletReport) ->
+    match layout with
+    | Some (TabletLayout report) ->
         bind (HidTablet report) report.Bytes
         putS "[USB] Tablet ready\n"
+    | Some (TouchLayout (screen, transfer)) ->
+        let device =
+            Touchscreen.create screen (fun i -> kRd8 buf (i * 1<bytes>))
+                (fun code value -> usbHidPost hc INPUT_TOUCH (32 + slot) code value)
+        bind (HidTouch device) transfer
+        putS "[USB] Touchscreen ready\n"
     | None ->
         match rtActorOpen 6 with
         | None -> putS "[USB] Boot HID driver unavailable\n"
@@ -2999,7 +3054,7 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
                 let mutable kind = 0
                 let mutable ifNum = 0
                 let mutable hidReportLength = 0
-                let mutable tablet = None
+                let mutable reportLayout = None
                 let mutable inDesc = kptrNull
                 let mutable outDesc = kptrNull
                 let mutable configured = false
@@ -3053,14 +3108,14 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
                                         else configured <- cfgCc = CC_SUCCESS
                                     if gone || not configured then pos <- cfgLen
                                     else
-                                        let struct (rep, repGone) = xhciTabletReport hc slot ifNum hidReportLength packet
-                                        tablet <- rep
+                                        let struct (rep, repGone) = xhciReportLayout hc slot ifNum hidReportLength packet
+                                        reportLayout <- rep
                                         if repGone then
                                             gone <- true
                                             kind <- 0
                                             pos <- cfgLen
                                         else
-                                            match tablet with
+                                            match reportLayout with
                                             | Some _ -> selected <- true
                                             | None -> kind <- 0
                                 elif kind <> 5 then selected <- kind <> 3 || not (kIsNull outDesc)
@@ -3126,7 +3181,7 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
                                 xhciFailSlot hc slot
                                 XHCI_CC_GONE
                             elif xhciHidBindAllowed kind protoCc idleCc disconnected then
-                                xhciBindHid hc slot (xhciDci inDesc) (kind = 1) tablet
+                                xhciBindHid hc slot (xhciDci inDesc) (kind = 1) reportLayout
                                 CC_SUCCESS
                             else 0
                 else
@@ -3171,6 +3226,7 @@ let private xhciProbePort (hc: Controller) parent port speed =
                     | HidMouse _ -> 2
                     | HidTablet _ -> 5
                     | HidGamepad _ -> 11
+                    | HidTouch _ -> 12
                 | None -> 0
         let deviceClass = if kind = 6 then usbClsGet hc slot 2 &&& 255 else cls
         if not (kIsNull hc.inventory) then
@@ -3205,6 +3261,7 @@ let private xhciRetireSlot (hc: Controller) slot =
             usbPointerFinish hc hid 0 0 false
             rtActorClose instance
         | HidTablet _ -> usbPointerFinish hc hid 0 0 false
+        | HidTouch device -> Touchscreen.reset device
         | HidGamepad (player, generation) -> Gamepad.detach hc.gamepads player generation
         hc.hid.[slot] <- None
         match hid.Kind with
@@ -3231,7 +3288,7 @@ let rec private xhciRemoveTree (hc: Controller) slot =
     // attempt. Only successful teardown lets us free or reuse the slot.
     let mutable dev = xhciDevice hc slot
     dev.failed <- 1
-    xhciDetachGamepads hc slot
+    xhciDetachControls hc slot
     hc.watchDirty <- true
     let mutable ok = true
     let mutable child = 1
@@ -4286,6 +4343,10 @@ let private conEvent (con: ConsoleState) power header value =
         elif kind = INPUT_ABS then putS "[PTR] abs dev="
         else putS "[PTR] btn dev="
         putd (inputDev header); putS " code="; putd code; putS " value="; putd value; nl ()
+    elif con.Trace && kind = INPUT_TOUCH then
+        putS "[TOUCH] dev="; putd (inputDev header); putS " slot="; putd (inputTouchSlot code)
+        putS " phase="; putd (inputTouchPhase code)
+        putS " x="; putd (inputTouchX value); putS " y="; putd (inputTouchY value); nl ()
 
 let private conProc (wiring, ps2Output, inputs, graphics, client, ready, hw) =
     bufCapStrict ()

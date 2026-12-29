@@ -32,7 +32,7 @@ check "its source and lease" (struct (3, 77L)) (session ())
 
 // Relays and apps know only the window events, and this is none of them.
 for event in [ COMP_EV_CONFIGURE_HDR; COMP_EV_CLOSE_HDR; COMP_EV_FOCUS_HDR; COMP_EV_KEY_HDR; COMP_EV_POINTER_HDR
-               COMP_EV_BUTTON_HDR; COMP_EV_AXIS_HDR; COMP_EV_FRAME_DONE_HDR ] do
+               COMP_EV_BUTTON_HDR; COMP_EV_AXIS_HDR; COMP_EV_FRAME_DONE_HDR; COMP_EV_TOUCH_HDR ] do
     check "not a window event" true (event <> header && (event &&& 0xFFFFL) <> (header &&& 0xFFFFL))
 
 // A record for another window, or a malformed one, leaves the session as it was.

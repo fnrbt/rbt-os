@@ -584,6 +584,10 @@ type private GpuSurfaceState = {
     mutable Buttons: int
     // Raw motion capture. Never available on a nested output.
     mutable Relative: RelativePointer.State
+    // Direct contacts, which never move this desktop's pointer.
+    Touch: TouchSeat.State
+    // The lane whose pointer holds its primary button down on the panel, or -1.
+    mutable PanelLane: int
     mutable GrabSid: int
     mutable DragSid: int
     mutable DragEdges: uint32
@@ -670,6 +674,8 @@ let private gpuSurfaceState surfaces clients console drawing applicationDesktop 
       Released = 0
       Buttons = 0
       Relative = RelativePointer.create 0
+      Touch = TouchSeat.create ()
+      PanelLane = -1
       GrabSid = -1
       DragSid = -1
       DragEdges = 0u
@@ -1668,7 +1674,98 @@ let private gpuQueueFocus state sid focused =
     gpuDeliverControl state sid (if active then DeliveryWire.FocusIn else DeliveryWire.FocusOut) 0
 let private gpuQueueConfigure state sid =
     gpuDeliverControl state sid DeliveryWire.Configure (gpuSurfGet state sid gpuSurfSerial)
+
+// ---- Touch: ending a contact ----
+
+let private gpuTouchSend (state: GpuSurfaceState) index phase stamp =
+    let c = TouchSeat.contact state.Touch index
+    DeliveryClient.touch (gpuEventTarget state c.Surface) c.Token c.Id phase c.X c.Y stamp
+
+// Clients let go of everything when they lose the focus. Both records are
+// retried until the window has room for them.
+let private gpuTouchResetFocus (state: GpuSurfaceState) sid =
+    if sid = WM.focused state.Desktop then
+        gpuQueueFocus state sid false
+        if (match state.Parent with None -> true | Some p -> p.Focused) then gpuQueueFocus state sid true
+
+// The panel lets go of its press without an action.
+let private gpuPanelLetGo (state: GpuSurfaceState) =
+    match state.Layer, state.Overlay with
+    | Some layer, _ -> Shell.dismiss layer
+    | None, Some ov ->
+        // Leaving a popup gives up its held button. The next tick repaints.
+        ov.Move (-1) (-1) |> ignore
+        ov.Button (-1) (-1) false |> ignore
+    | None, None -> ()
+
+// End a contact at its last position. The entry is given up before anyone is
+// told, so that nothing which follows can end it twice.
+let private gpuTouchFinish (state: GpuSurfaceState) index phase stamp =
+    let c = TouchSeat.contact state.Touch index
+    if c.Kind = TouchSeat.Native then
+        // Focus means nothing to a nested desktop's contacts, so retry instead.
+        if gpuTouchSend state index phase stamp then TouchSeat.release state.Touch index
+        else TouchSeat.owe state.Touch index phase stamp
+    elif c.Kind = TouchSeat.Primary then
+        let sid = c.Surface
+        let token = c.Token
+        let x = c.X
+        let y = c.Y
+        TouchSeat.release state.Touch index
+        // An unsent focus-out is still ahead and lets go of the button by itself.
+        // A window knows no cancel, and a release anywhere could act, so a cancel
+        // only resets the focus. So does an UP without room for its release: a
+        // release after a reset would be a second one.
+        let leaving = (gpuSurfGet state sid gpuSurfDelivery &&& DeliveryWire.FocusOut) <> 0
+        if not leaving &&
+           (phase = TouchSeat.Cancel ||
+            not (DeliveryClient.primary (gpuEventTarget state sid) token x y 0 stamp)) then
+            gpuTouchResetFocus state sid
+    elif c.Kind = TouchSeat.Panel then
+        // Only a cancel comes here.
+        TouchSeat.release state.Touch index
+        gpuPanelLetGo state
+
+// Nobody will release what is held on the panel, by a contact or the pointer.
+let private gpuPanelCancel (state: GpuSurfaceState) =
+    let index = TouchSeat.primary state.Touch
+    if index >= 0 && (TouchSeat.contact state.Touch index).Kind = TouchSeat.Panel then
+        gpuTouchFinish state index TouchSeat.Cancel (int64 (cycles ()))
+    elif state.PanelLane >= 0 then gpuPanelLetGo state
+    state.PanelLane <- -1
+
+let private gpuTouchCancelSurface (state: GpuSurfaceState) sid =
+    for i = 0 to TouchSeat.Capacity - 1 do
+        if TouchSeat.onSurface state.Touch i sid then
+            gpuTouchFinish state i TouchSeat.Cancel (int64 (cycles ()))
+
+// The lane is gone. It will neither lift its contacts nor release the panel.
+let private gpuTouchCancelLane (state: GpuSurfaceState) lane =
+    for i = 0 to TouchSeat.Capacity - 1 do
+        if TouchSeat.onLane state.Touch i lane then
+            gpuTouchFinish state i TouchSeat.Cancel (int64 (cycles ()))
+    if state.PanelLane = lane then
+        state.PanelLane <- -1
+        gpuPanelLetGo state
+
+// After hiding windows or changing the workspace.
+let private gpuTouchCancelHidden (state: GpuSurfaceState) =
+    for sid = 0 to gpuSurfMax - 1 do
+        if not (gpuVisible state sid) then gpuTouchCancelSurface state sid
+
+// Send the ends which a nested desktop had no room for. One whose lease has ended
+// can never be sent, and would keep the wait for room ready forever.
+let private gpuTouchRetry (state: GpuSurfaceState) sid =
+    if (TouchSeat.owed state.Touch &&& (1 <<< sid)) <> 0 then
+        let token = gpuSurfToken state sid
+        for i = 0 to TouchSeat.Capacity - 1 do
+            let c = TouchSeat.contact state.Touch i
+            if c.Kind = TouchSeat.Owed && c.Surface = sid &&
+               (c.Token <> token || gpuTouchSend state i c.Phase c.Stamp) then
+                TouchSeat.release state.Touch i
+
 let private gpuQueueClose state sid =
+    gpuTouchCancelSurface state sid
     state.Relative <- RelativePointer.revokeSlot sid state.Relative
     // A candidate already queued must not bring the panel back. The session is the
     // focused window's, so closing another one leaves it alone.
@@ -1688,6 +1785,8 @@ let private gpuSetWindowFocus (state: GpuSurfaceState) sid raiseToFront =
         state.Buttons <- 0
         if old >= 0 then
             gpuQueueFocus state old false
+            // The focus-out also ends what a contact pressed there.
+            TouchSeat.blur state.Touch old
             gpuSurfComposeSlot state old
         elif not state.ApplicationDesktop then
             // The console saw the modifiers pressed before this focus change.
@@ -1708,13 +1807,14 @@ let private gpuSetWindowFocus (state: GpuSurfaceState) sid raiseToFront =
 
 let private gpuWindowFocus state sid = gpuSetWindowFocus state sid true
 
-let private shellCaptures (state: GpuSurfaceState) y =
+let private shellCapturesAt (state: GpuSurfaceState) x y =
     match state.Shell with
-    | Some _ -> match state.Layer with Some layer -> Shell.captures layer state.PointerX y | None -> false
-    | None -> match state.Overlay with Some ov -> ov.Captures state.PointerX y | None -> false
+    | Some _ -> match state.Layer with Some layer -> Shell.captures layer x y | None -> false
+    | None -> match state.Overlay with Some ov -> ov.Captures x y | None -> false
+let private shellCaptures (state: GpuSurfaceState) y = shellCapturesAt state state.PointerX y
 
 let private gpuWindowHit (state: GpuSurfaceState) px py =
-    if shellCaptures state py then -1
+    if shellCapturesAt state px py then -1
     else
         let mutable hits = 0
         for s = 0 to gpuSurfMax - 1 do
@@ -1729,7 +1829,7 @@ let private gpuWindowHit (state: GpuSurfaceState) px py =
         if s >= 0 && s < gpuSurfMax && hits &&& (1 <<< s) <> 0 && gpuSurfGet state s gpuSurfWindow = 1 then s
         else -1
 
-let private gpuWindowContent (state: GpuSurfaceState) sid =
+let private gpuContentAt (state: GpuSurfaceState) sid px py =
     if sid < 0 then false
     else
         let x = gpuShownX state sid
@@ -1738,7 +1838,8 @@ let private gpuWindowContent (state: GpuSurfaceState) sid =
         let struct (grantW, grantH) = gpuBufferSize state sid
         let struct (w, h) = gpuShownSize state sid
         Composit.ScenePolicy.contains x y (PrismLayout.viewportExtent w grantW)
-            (PrismLayout.viewportExtent h grantH) state.PointerX state.PointerY
+            (PrismLayout.viewportExtent h grantH) px py
+let private gpuWindowContent (state: GpuSurfaceState) sid = gpuContentAt state sid state.PointerX state.PointerY
 
 let private gpuCursorRefresh (state: GpuSurfaceState) () =
     if state.PointerOn then
@@ -2309,6 +2410,8 @@ let private gpuWindowDrop (state: GpuSurfaceState) sid =
         state.GrabSid <- -1
         state.Buttons <- 0
     if state.DragSid = sid then state.DragSid <- -1
+    // Only windows are touched, and each of them ends here.
+    TouchSeat.drop state.Touch sid
     let rc = gpuSurfDrop state sid
     gpuCursorRefresh state ()
     gpuSurfFlushDirty state
@@ -2317,13 +2420,16 @@ let private gpuWindowDrop (state: GpuSurfaceState) sid =
 let private gpuEventKey (state: GpuSurfaceState) sid code value stamp mods =
     DeliveryClient.key (gpuEventTarget state sid) code value stamp mods
 
-let private gpuEventPointer (state: GpuSurfaceState) sid stamp priority =
+let private gpuContentPoint (state: GpuSurfaceState) sid px py : struct (int * int) =
     // A grab may leave the viewport, but never points into hidden content.
     // While a frame is retained, stay inside both its size and the new one.
     let struct (grantW, grantH) = gpuBufferSize state sid
     let struct (w, h) = gpuShownSize state sid
-    let x = PrismLayout.viewportPoint (gpuShownX state sid) w grantW state.PointerX
-    let y = PrismLayout.viewportPoint (gpuShownY state sid) h grantH state.PointerY
+    struct (PrismLayout.viewportPoint (gpuShownX state sid) w grantW px,
+            PrismLayout.viewportPoint (gpuShownY state sid) h grantH py)
+
+let private gpuEventPointer (state: GpuSurfaceState) sid stamp priority =
+    let struct (x, y) = gpuContentPoint state sid state.PointerX state.PointerY
     DeliveryClient.pointer (gpuEventTarget state sid) x y state.Buttons stamp priority
 
 let private gpuEventButton (state: GpuSurfaceState) sid button value stamp =
@@ -2366,14 +2472,18 @@ let private gpuPointerReady state sid =
 // Keep the last focus on the background and during panel/menu interaction.
 let private gpuPointerFocus (state: GpuSurfaceState) sid =
     if state.FocusFollowsMouse && sid >= 0 && state.GrabSid < 0 && state.DragSid < 0 &&
-       state.PopupBottom = 0 && (gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0 then
+       state.PopupBottom = 0 && (gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0 &&
+       TouchSeat.mayFocus state.Touch (WM.focused state.Desktop) sid then
         gpuSetWindowFocus state sid false
         true
     else false
 
+let private gpuTouchHeld (state: GpuSurfaceState) = TouchSeat.primary state.Touch >= 0
+
+// While a contact holds the primary button, hovering would drag what it holds.
 let private gpuPointerDeliver (state: GpuSurfaceState) stamp moved =
     let sid = if state.GrabSid >= 0 then state.GrabSid else gpuWindowHit state state.PointerX state.PointerY
-    if sid >= 0 then
+    if sid >= 0 && not (gpuTouchHeld state) then
         let focused = sid = WM.focused state.Desktop || (moved && gpuPointerFocus state sid)
         if focused && gpuFocusReady state sid &&
            (state.GrabSid >= 0 || gpuWindowContent state sid) && gpuPointerReady state sid then
@@ -2544,9 +2654,10 @@ let private gpuPointerApply (state: GpuSurfaceState) (source: GpuInputSource) st
         if redrawOld then gpuSurfComposeBox state ox oy (ox + state.Cursor.W) (oy + state.Cursor.H)
         if not state.PointerHidden then
             gpuSurfComposeBox state state.PointerX state.PointerY (state.PointerX + state.Cursor.W) (state.PointerY + state.Cursor.H)
+        let hovers = s < 0 && state.GrabSid < 0 && not (gpuTouchHeld state)
         match state.Layer with
-        | Some layer when s < 0 && state.GrabSid < 0 -> Shell.panelMove layer state.PointerX state.PointerY
-        | None when s < 0 && state.GrabSid < 0 ->
+        | Some layer when hovers -> Shell.panelMove layer state.PointerX state.PointerY
+        | None when hovers ->
             match state.Overlay with
             | Some ov ->
                 if ov.Move state.PointerX state.PointerY then
@@ -2564,6 +2675,7 @@ let private gpuSwitch state ws move =
 
         let next = if move && current >= 0 then current else WM.top state.Desktop (gpuEligible state)
         gpuWindowFocus state next
+        gpuTouchCancelHidden state
         state.WindowsChanged <- true
         Server.request state.Desktop
 
@@ -2576,6 +2688,7 @@ let private gpuShowWindow (state: GpuSurfaceState) sid =
         state.WindowsChanged <- true
         Server.request state.Desktop
     gpuWindowFocus state sid
+    gpuTouchCancelHidden state
 
 let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction) =
     match act with
@@ -2602,6 +2715,7 @@ let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction)
 let private gpuWindowMinimize (state: GpuSurfaceState) sid =
     state.Hidden <- state.Hidden ||| (1 <<< sid)
     gpuWindowFocus state (WM.top state.Desktop (gpuEligible state))
+    gpuTouchCancelHidden state
 
 // Spine's tab has no maximize or minimize buttons: the right and middle pointer
 // buttons do that. True if the press was one of them on such a tab.
@@ -2619,22 +2733,32 @@ let private gpuSpineTabButton (state: GpuSurfaceState) sid button =
         | _ -> false
     else false
 
-let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
-    gpuNoteInput state stamp
-    if state.GrabSid < 0 && state.DragSid < 0 && shellCaptures state state.PointerY then
-        match state.Layer with
-        | Some layer when button = 0 ->
-            Shell.panelButton layer state.PointerX state.PointerY (down = 1) |> ignore
+// The primary button on the panel, from the pointer or a contact.
+let private gpuPanelButton (state: GpuSurfaceState) x y pressed =
+    match state.Layer with
+    | Some layer ->
+        Shell.panelButton layer x y pressed |> ignore
+        gpuCursorRefresh state ()
+    | None ->
+        match state.Overlay with
+        | Some ov ->
+            let act = ov.Button x y pressed
+            gpuOverlayAction state act
+            if pressed then gpuComposeOverlay state ov
             gpuCursorRefresh state ()
-        | None when button = 0 ->
-            match state.Overlay with
-            | Some ov ->
-                let act = ov.Button state.PointerX state.PointerY (down = 1)
-                gpuOverlayAction state act
-                if down = 1 then gpuComposeOverlay state ov
-                gpuCursorRefresh state ()
-            | None -> ()
-        | _ -> ()
+        | None -> ()
+
+let private gpuWindowButton (state: GpuSurfaceState) lane button down stamp =
+    gpuNoteInput state stamp
+    // A real press takes over from a contact which holds the primary button.
+    if down = 1 && gpuTouchHeld state then
+        gpuTouchFinish state (TouchSeat.primary state.Touch) TouchSeat.Cancel stamp
+    let onPanel = state.GrabSid < 0 && state.DragSid < 0 && shellCaptures state state.PointerY
+    if button = 0 then
+        if down = 1 && onPanel then state.PanelLane <- lane
+        elif state.PanelLane = lane then state.PanelLane <- -1
+    if onPanel then
+        if button = 0 then gpuPanelButton state state.PointerX state.PointerY (down = 1)
     elif button >= 0 && button < 5 then
         match state.Overlay with
         | Some ov when down = 1 && ov.Dismiss () -> gpuComposeOverlay state ov
@@ -2708,6 +2832,7 @@ let private gpuScroll (state: GpuSurfaceState) wheel horizontal stamp =
 let private gpuRelativeButton (state: GpuSurfaceState) button down stamp =
     gpuNoteInput state stamp
     let sid = state.Relative.Slot
+    if button = 0 then state.PanelLane <- -1
     if button >= 0 && button < 5 then
         let mask = 1 <<< button
         if down = 1 || (state.Buttons &&& mask) <> 0 then
@@ -2750,6 +2875,130 @@ let private gpuRelativeInput (state: GpuSurfaceState) (source: GpuInputSource) k
         true
     else false
 
+// ---- Touch: contacts of this desktop ----
+
+// The pointer is pressing, dragging or captured, or another contact is primary.
+// A new contact must then leave the focus, the panel and all chrome alone.
+let private gpuTouchBusy (state: GpuSurfaceState) =
+    state.GrabSid >= 0 || state.DragSid >= 0 || state.Buttons <> 0 || state.PanelLane >= 0 ||
+    gpuTouchHeld state || gpuRelativeCaptured state
+
+// True if the frame owns this point, even if the contact may not act on it. A
+// frame only takes taps: moving and resizing follow the pointer.
+let private gpuTouchChrome (state: GpuSurfaceState) sid px py acts =
+    if not (gpuDecorated state sid) then false
+    else
+        match Window.hit (gpuNode state sid) px py with
+        | Scene.Minimize when state.Layer.IsSome || state.Overlay.IsSome ->
+            if acts then gpuWindowMinimize state sid
+            true
+        | Scene.Close ->
+            if acts then gpuQueueClose state sid
+            true
+        | Scene.Maximize ->
+            if acts then gpuWindowFullscreen state sid
+            true
+        | Scene.Resize _ when gpuWindowResizable state sid -> true
+        | Scene.Move when gpuSurfGet state sid gpuSurfFull = 0 -> true
+        | _ -> false
+
+let private gpuTouchLocal (state: GpuSurfaceState) sid px py = gpuContentPoint state sid px py
+
+let private gpuTouchPress (state: GpuSurfaceState) lane device slot sid native px py stamp =
+    // The focus-in goes first. A nested desktop may do without the focus.
+    if gpuContentAt state sid px py && gpuFocusReady state sid && gpuPointerReady state sid &&
+       (native || sid = WM.focused state.Desktop) then
+        let kind = if native then TouchSeat.Native else TouchSeat.Primary
+        let token = gpuSurfToken state sid
+        let index = TouchSeat.start state.Touch kind lane device slot sid token
+        if index >= 0 then
+            let struct (x, y) = gpuTouchLocal state sid px py
+            TouchSeat.place state.Touch index x y
+            let sent =
+                if native then gpuTouchSend state index TouchSeat.Down stamp
+                else DeliveryClient.primary (gpuEventTarget state sid) token x y 1 stamp
+            // The destination saw nothing, so there is nothing to end.
+            if not sent then TouchSeat.release state.Touch index
+
+let private gpuTouchDown (state: GpuSurfaceState) lane device slot px py stamp =
+    let busy = gpuTouchBusy state
+    if shellCapturesAt state px py then
+        if not busy then
+            let index = TouchSeat.start state.Touch TouchSeat.Panel lane device slot (-1) (-1)
+            if index >= 0 then
+                TouchSeat.place state.Touch index px py
+                gpuPanelButton state px py true
+    else
+        if not busy then
+            match state.Overlay with
+            | Some ov when ov.Dismiss () -> gpuComposeOverlay state ov
+            | _ -> ()
+        let sid = gpuWindowHit state px py
+        // A nested desktop gets its contact even if the focus must stay elsewhere.
+        // An ordinary window is only pressed with the focus.
+        let acts = not busy && TouchSeat.mayFocus state.Touch (WM.focused state.Desktop) sid
+        if sid < 0 then
+            if acts then gpuWindowFocus state -1
+        else
+            let flags = gpuSurfGet state sid gpuSurfFlags
+            let focusable = (flags &&& COMP_F_NO_FOCUS) = 0
+            let native = (flags &&& COMP_F_NESTED_SEAT) <> 0
+            if focusable && acts then gpuWindowFocus state sid
+            if not (focusable && gpuTouchChrome state sid px py acts) && (native || not busy) then
+                gpuTouchPress state lane device slot sid native px py stamp
+        gpuCursorRefresh state ()
+
+// The destination is fixed. Only the position within it changes, and outside the
+// content that is the nearest visible pixel.
+let private gpuTouchMove (state: GpuSurfaceState) index px py stamp =
+    let c = TouchSeat.contact state.Touch index
+    if c.Kind = TouchSeat.Panel then
+        TouchSeat.place state.Touch index px py
+        match state.Layer, state.Overlay with
+        | Some layer, _ -> Shell.panelMove layer px py
+        | None, Some ov -> if ov.Move px py then gpuComposeOverlay state ov
+        | None, None -> ()
+    elif gpuPointerReady state c.Surface then
+        let struct (x, y) = gpuTouchLocal state c.Surface px py
+        TouchSeat.place state.Touch index x y
+        // A full queue loses this position, but the end carries the last one.
+        if c.Kind = TouchSeat.Native then gpuTouchSend state index TouchSeat.Move stamp |> ignore
+        elif gpuFocusReady state c.Surface then
+            DeliveryClient.pointer (gpuEventTarget state c.Surface) x y 1 stamp false
+
+let private gpuTouchEnd (state: GpuSurfaceState) index px py phase stamp =
+    let c = TouchSeat.contact state.Touch index
+    let held = c.Kind <> TouchSeat.Native
+    if c.Kind = TouchSeat.Panel && phase = TouchSeat.Up then
+        TouchSeat.release state.Touch index
+        gpuPanelButton state px py false
+    else
+        if phase = TouchSeat.Up && gpuPointerReady state c.Surface then
+            let struct (x, y) = gpuTouchLocal state c.Surface px py
+            TouchSeat.place state.Touch index x y
+        gpuTouchFinish state index phase stamp
+    // Put the hover back where the pointer is.
+    if held && state.PointerOn && state.GrabSid < 0 && state.DragSid < 0 then
+        match state.Layer, state.Overlay with
+        | Some layer, _ -> Shell.panelMove layer state.PointerX state.PointerY
+        | None, Some ov -> if ov.Move state.PointerX state.PointerY then gpuComposeOverlay state ov
+        | None, None -> ()
+        gpuPointerDeliver state stamp false
+    gpuCursorRefresh state ()
+
+// One contact event in pixels of this desktop, from a device or its parent.
+let private gpuTouchInput (state: GpuSurfaceState) lane device slot phase px py stamp =
+    gpuNoteInput state stamp
+    let index = TouchSeat.find state.Touch lane device slot
+    let x = gpuClamp px 0 (state.Width - 1)
+    let y = gpuClamp py 0 (state.Height - 1)
+    if phase = TouchSeat.Down then
+        // A second DOWN without an UP neither retargets nor presses again.
+        if index < 0 && x = px && y = py then gpuTouchDown state lane device slot x y stamp
+    elif index >= 0 then
+        if phase = TouchSeat.Move then gpuTouchMove state index x y stamp
+        elif TouchSeat.ends phase then gpuTouchEnd state index x y phase stamp
+
 let private gpuCliDropSurfaces (state: GpuSurfaceState) (owner: int) =
     let mutable s = 0
     while s < gpuSurfMax do
@@ -2785,7 +3034,8 @@ let private gpuControlWait (state: GpuSurfaceState) (input: GpuReceive) controls
         let sid = gpuFirstSlot mask
         mask <- mask &&& (mask - 1)
         due <- deadlineEarliest due (kRdDeadline state.Surfaces (gpuSurfOff sid gpuSurfFenceDeadline))
-    mask <- controls &&& 255
+    let owed = TouchSeat.owed state.Touch
+    mask <- (controls &&& 255) ||| owed
     while mask <> 0 do
         let sid = gpuFirstSlot mask
         mask <- mask &&& (mask - 1)
@@ -2794,6 +3044,7 @@ let private gpuControlWait (state: GpuSurfaceState) (input: GpuReceive) controls
             if pending &&& (DeliveryWire.FocusOut ||| DeliveryWire.FocusIn) = DeliveryWire.FocusIn && gpuHasAdapter state sid then
                 DeliveryClient.focusWords
             else DeliveryWire.waitWords pending (gpuConfigDeferred state sid)
+        let words = if owed &&& (1 <<< sid) <> 0 then max words (1 + COMP_EV_TOUCH_SIZE / 4) else words
         if words > 0 && gpuSurfGet state sid 0 = 1 && gpuSurfGet state sid 7 > 0 then
             let tx = gpuEventRing state sid
             extra <- Choose(gpuRecv input (Loop.ControlBase - sid) (EndpointWritable(tx, words)), extra)
@@ -3297,7 +3548,7 @@ let private gpuRelativePointer (state: GpuSurfaceState) owner token serial opera
                 (gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0
             if operation = RelativePointer.Acquire then
                 let allowed =
-                    eligible && not (gpuConfigPending state sid) && state.DragSid < 0 &&
+                    eligible && not (gpuConfigPending state sid) && state.DragSid < 0 && not (gpuTouchHeld state) &&
                     (state.GrabSid < 0 || state.GrabSid = sid) &&
                     state.PopupBottom = 0 && not (shellCaptures state state.PointerY)
                 let struct (next, rc) =
@@ -3826,6 +4077,15 @@ let private gpuDesktopInput (state: GpuSurfaceState) (source: GpuInputSource) he
         // The lane is the authority here, never the device id in the header.
         state.Relative <- RelativePointer.announce source.Index code value state.Relative
         gpuCursorRefresh state ()
+    // Contacts have positions of their own. They bypass the seat, its pointer and
+    // any relative capture.
+    elif kind = INPUT_TOUCH then
+        let phase = inputTouchPhase code
+        let slot = inputTouchSlot code
+        if slot >= 0 && slot < TOUCH_MAX_CONTACTS then
+            if phase = TouchSeat.Down && source.Pending then gpuPointerApply state source stamp
+            gpuTouchInput state source.Index (inputDev header) slot phase
+                (TouchSeat.pixel state.Width (inputTouchX value)) (TouchSeat.pixel state.Height (inputTouchY value)) stamp
     elif gpuRelativeInput state source kind code value stamp then ()
     elif kind = INPUT_REL && code = 0 then source.Pending <- SeatClient.motion state.Desktop source.Index SeatWire.RelativeX value
     elif kind = INPUT_REL && code = 1 then source.Pending <- SeatClient.motion state.Desktop source.Index SeatWire.RelativeY value
@@ -3837,16 +4097,18 @@ let private gpuDesktopInput (state: GpuSurfaceState) (source: GpuInputSource) he
         gpuCursorRefresh state ()
     elif kind = INPUT_BTN then
         gpuPointerApply state source stamp
-        gpuWindowButton state code (if value = 0 then 0 else 1) stamp
+        gpuWindowButton state source.Index code (if value = 0 then 0 else 1) stamp
     elif kind = INPUT_REL && (code = 6 || code = 8) then
         gpuPointerApply state source stamp
         // Native REL_WHEEL is opposite to the compositor convention.
         gpuScroll state (if code = 8 then -value else 0) (if code = 6 then value else 0) stamp
 
-// Parent events already carry surface-local coordinates and evdev codes.
-let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: GpuInputSource) length (lastPtrStamp: int64) : struct (bool * int64) =
+// Parent events already carry surface-local coordinates and evdev codes. The
+// result says whether this was pointer motion, then whether a contact moved.
+let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: GpuInputSource) length (lastPtrStamp: int64) : struct (bool * bool * int64) =
     let data = kAdd state.Surfaces 2048<bytes>
     let mutable isPointer = false
+    let mutable isTouchMove = false
     let mutable ptrStamp = lastPtrStamp
     if length < 12 || length > 64 || length &&& 3 <> 0 ||
        endpointReadRecord p.Events data (length * 1<bytes>) <> 1 then
@@ -3870,6 +4132,7 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
             if not p.Focused then
                 SeatClient.blur state.Desktop
                 SourceSeat.blur state.InputSeat
+                gpuPanelCancel state
                 Option.iter (fun (layer: Shell.Layer) -> Shell.dismiss layer) state.Layer
                 match state.Overlay with
                 | Some ov when state.OverlayKeys ->
@@ -3880,7 +4143,18 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
                 state.Buttons <- 0
                 state.DragSid <- -1
                 state.GrabSid <- -1
-            if sid >= 0 then gpuQueueFocus state sid p.Focused
+            if sid >= 0 then
+                gpuQueueFocus state sid p.Focused
+                // The focus-out also ends what a contact pressed there.
+                if not p.Focused then TouchSeat.blur state.Touch sid
+        // The parent ends every contact which it began, with or without the focus.
+        elif gpuTypedMsg data length COMP_EV_TOUCH_SIZE COMP_EV_TOUCH_HDR then
+            let q = kStruct<CompEvTouch> data
+            if TouchSeat.packedValid q.Contact then
+                let phase = TouchSeat.packedPhase q.Contact
+                if phase = TouchSeat.Down && source.Pending then gpuPointerApply state source ptrStamp
+                isTouchMove <- phase = TouchSeat.Move
+                gpuTouchInput state source.Index 0 (TouchSeat.packedId q.Contact) phase (q.X >>> 8) (q.Y >>> 8) q.Tsc
         elif p.Focused then
             if gpuTypedMsg data length COMP_EV_KEY_SIZE COMP_EV_KEY_HDR then
                 if source.Pending then gpuPointerApply state source ptrStamp
@@ -3894,12 +4168,12 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
             elif gpuTypedMsg data length COMP_EV_BUTTON_SIZE COMP_EV_BUTTON_HDR then
                 let q = kStruct<CompEvButton> data
                 if source.Pending then gpuPointerApply state source q.Tsc
-                gpuWindowButton state (q.Code - 0x110) q.Value q.Tsc
+                gpuWindowButton state source.Index (q.Code - 0x110) q.Value q.Tsc
             elif gpuTypedMsg data length COMP_EV_AXIS_SIZE COMP_EV_AXIS_HDR then
                 let q = kStruct<CompEvAxis> data
                 if source.Pending then gpuPointerApply state source q.Tsc
                 gpuScroll state q.Wheel q.HWheel q.Tsc
-    struct (isPointer, ptrStamp)
+    struct (isPointer, isTouchMove, ptrStamp)
 
 let private gpuStartShell state (desktop: DesktopShell) (parent: ParentSurface) =
     state.Chrome <- Some (gpuMakeChrome state)
@@ -3981,11 +4255,11 @@ let private gpuDrainInput (state: GpuSurfaceState) (source: GpuInputSource) even
         let mutable motion = false
         match state.Parent with
         | Some p ->
-            let struct (pointer, nextStamp) = gpuParentEvent state p source current stamp
+            let struct (pointer, touchMove, nextStamp) = gpuParentEvent state p source current stamp
             if pointer then
                 deferred <- true
                 stamp <- nextStamp
-                motion <- p.Open
+            if pointer || touchMove then motion <- p.Open
         | None when current = ENDPOINT_CLOSED -> ended <- true
         | None ->
             let struct (status, value, t) = (Option.get source.Device).Read()
@@ -3995,6 +4269,7 @@ let private gpuDrainInput (state: GpuSurfaceState) (source: GpuInputSource) even
                 if motion then stamp <- t
                 if kind = INPUT_SYN then deferred <- true
                 gpuDesktopInput state source current value t
+                if kind = INPUT_TOUCH && inputTouchPhase (inputCode current) = TouchSeat.Move then motion <- true
         // Route the next event by the new geometry.
         if state.LookChanged then gpuAdoptLook state
         if motion && remaining > 0 then
@@ -4339,7 +4614,11 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 if action = Loop.ResetControl then
                     DeliveryClient.reset desktop sid
                     gpuSurfSet state sid gpuSurfDelivery 0
-                else gpuEventControl state sid
+                    // Nobody reads this lane any more.
+                    TouchSeat.drop state.Touch sid
+                else
+                    gpuEventControl state sid
+                    gpuTouchRetry state sid
             | Loop.Serve when i >= 0 && i < clientCount && not clients.[i].Retired ->
                 let retained = state.Prism.Retained
                 gpuServe state (i + 1) msg
@@ -4356,6 +4635,7 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 ended <- gpuDrainInput state sources.[i - clientCount] events.[i] msg budget
                 if ended && parent.IsNone then
                     state.Relative <- RelativePointer.sourceClosed sources.[i - clientCount].Index state.Relative
+                    gpuTouchCancelLane state sources.[i - clientCount].Index
                     gpuCursorRefresh state ()
             | Loop.Callback when i >= overlayIndex && i < events.Length && msg <> ENDPOINT_CLOSED ->
                 if i < serviceIndex then
@@ -4375,6 +4655,7 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 // A lane which closes while idle is retired without a drain.
                 if i < captureIndex && parent.IsNone then
                     state.Relative <- RelativePointer.sourceClosed sources.[i - clientCount].Index state.Relative
+                    gpuTouchCancelLane state sources.[i - clientCount].Index
                     gpuCursorRefresh state ()
             | Loop.Tick -> gpuTickShell state capture
             | Loop.DrainConsole when parent.IsNone -> gpuConDrain state ()

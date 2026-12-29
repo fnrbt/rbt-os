@@ -140,3 +140,17 @@ type CompEvFrameDone = {
 let COMP_EV_FRAME_DONE_KIND = 0x0447
 let COMP_EV_FRAME_DONE_SIZE = 24
 let COMP_EV_FRAME_DONE_HDR = compHdr 0x0447 24 0xF637E575
+
+// CompEvTouch: COMP_F_NESTED_SEAT only; surface coords, 24.8 fixed point; Contact = phase << 8 | local id, see TouchSeat
+[<Struct; RawOverlay>]
+type CompEvTouch = {
+    mutable Hdr: int64
+    mutable Sid: int
+    mutable X: int
+    mutable Tsc: int64
+    mutable Y: int
+    mutable Contact: int
+}
+let COMP_EV_TOUCH_KIND = 0x0448
+let COMP_EV_TOUCH_SIZE = 32
+let COMP_EV_TOUCH_HDR = compHdr 0x0448 32 0x14420C05

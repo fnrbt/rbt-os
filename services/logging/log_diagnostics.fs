@@ -197,6 +197,7 @@ let private usbKind kind cls =
     | 9 -> "RTL815x detected"
     | 10 -> "failed or removed"
     | 11 -> "wired Xbox 360 gamepad"
+    | 12 -> "HID touchscreen"
     | _ -> "unbound"
 
 let private devices (rows: ResizeArray<string>) =

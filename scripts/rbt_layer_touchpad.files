@@ -1,5 +1,6 @@
 os/addr_k.fs
 lib/protocols/acpi_client.fs
+drivers/input/touchscreen.fs
 services/input/input.fs
 drivers/acpi/acpi_scan.fs
 drivers/input/lpss_i2c.fs

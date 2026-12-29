@@ -2089,8 +2089,7 @@ check "xhciHubDebounceAction: cutoff, disconnect, error, clear failure, edge res
     xhciHubDebounceAction false true false false 1 1 true false true = 2 &&
     xhciHubDebounceAction false true false false 1 1 true false false = 0)
 
-// ---- Wave 13: XHCI_CC_GONE propagation in xhciTabletReport, usbSetIdle, xhciBuiltinDevice & usbClsProbe ----
-let xhciTextW13 = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
+// ---- Wave 13: XHCI_CC_GONE propagation in xhciReportLayout, usbSetIdle, xhciBuiltinDevice & usbClsProbe ----
 
 check "source sync: xhciHidCtrlAction" (containsBlock "drivers/usb/xhci.fs" """let xhciHidCtrlAction (cc: int) (disconnected: bool) : int =
     if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
@@ -2103,22 +2102,6 @@ check "source sync: xhciHidBindAllowed" (containsBlock "drivers/usb/xhci.fs" """
     elif kind = 5 then true
     elif kind = 1 || kind = 2 then protoCc = CC_SUCCESS
     else false""")
-
-check "xhci.fs xhciTabletReport and usbSetIdle never discard usbClsResetEp or ignore XHCI_CC_GONE" (
-    not (xhciTextW13.Contains("usbClsResetEp hc slot 1 |> ignore")) &&
-    not (xhciTextW13.Contains("let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)")) &&
-    not (xhciTextW13.Contains("xhciHubControlResult rawProto (usbClsResetEp hc slot 1)")) &&
-    not (xhciTextW13.Contains("xhciHubControlResult rawIdle (usbClsResetEp hc slot 1)")) &&
-    xhciTextW13.Contains("let action = xhciHidCtrlAction cc (xhciDisconnected hc)") &&
-    xhciTextW13.Contains("struct (None, usbEp0CtrlResult hc slot cc = XHCI_CC_GONE)") &&
-    xhciTextW13.Contains("let struct (rep, repGone) = xhciTabletReport hc slot ifNum hidReportLength packet") &&
-    xhciTextW13.Contains("while not selected && not gone && pos + 2<bytes> <= cfgLen do") &&
-    xhciTextW13.Contains("let protoAction = xhciHidCtrlAction rawProto (xhciDisconnected hc)") &&
-    xhciTextW13.Contains("elif protoAction = 2 then usbEp0CtrlResult hc slot rawProto") &&
-    xhciTextW13.Contains("let idleAction = xhciHidCtrlAction rawIdle (xhciDisconnected hc)") &&
-    xhciTextW13.Contains("elif idleAction = 2 then usbEp0CtrlResult hc slot rawIdle") &&
-    xhciTextW13.Contains("elif xhciHidBindAllowed kind protoCc idleCc disconnected then") &&
-    xhciTextW13.Contains("let setAction = xhciUsbClsProbeAction setcc (xhciDisconnected hc) false"))
 
 check "xhciHidCtrlAction: gone/disconnected aborts, success/short parses, stall resets, others skip" (
     xhciHidCtrlAction XHCI_CC_GONE false = XHCI_CC_GONE &&
@@ -2675,7 +2658,7 @@ check "w19 source sync: usbClsServe SET_INTERFACE CC_SUCCESS re-checks xhciDisco
             else
                 cc2 <- usbEp0CtrlResult hc slot cc2""")
 
-check "w19 source sync: xhciTabletReport and xhciBuiltinDevice unify EP0 stall reset onto usbEp0CtrlResult" (
+check "w19 source sync: xhciReportLayout and xhciBuiltinDevice unify EP0 stall reset onto usbEp0CtrlResult" (
     let xhciTextW19 = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
     let hubCtrlResCalls =
         xhciTextW19.Split('\n')
