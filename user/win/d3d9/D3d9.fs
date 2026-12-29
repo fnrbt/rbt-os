@@ -1788,8 +1788,8 @@ let fixedState (key: int64) : int64 =
 /// The default of a render state that is only stored here, or -1. Apart from ALPHAREF and
 /// ALPHAFUNC, which the engine uses, these only refine features whose enabling state is fixed to
 /// off, or lighting, which no draw can use. The desktop DLL stores them, since applications set
-/// them regardless. SPECULARENABLE does not affect pixel shaders; Engine.fs refuses all other draws
-/// while it is on.
+/// them regardless. SPECULARENABLE is another exception: while it is on, Engine.fs adds the specular
+/// RGB after the fixed-function pixel stage's combine. It does not affect application pixel shaders.
 let inertDefault (key: int64) : int64 =
     if key = 24L             // ALPHAREF
        || key = 29L          // SPECULARENABLE
