@@ -71,8 +71,8 @@ NESTED = r'^\[G\d+\] .*'
 # Any sign that a VM guest failed or ended. The host's own [RBT-NATIVE] lines, unlike the guest's, only
 # report a refusal, a failure or the end of a guest.
 GUEST_ENDED = (rf'{RETIRED}|^(?!\[G\d+\]).*\[RBT-NATIVE\] .*$|{NESTED}(?:\[RBT-NATIVE\] FAILED|'
-               r'\[(?:NATIVE-DESKTOP|GUEST-NOTES|PKG-APP)\] FAIL|'
-               r'\[GUEST-DESKTOP\] (?:FAIL|unavailable|no applications|closed)|\[NEST\] stopped).*$')
+               r'\[(?:NATIVE-DESKTOP|GUEST-APPS|PKG-APP)\] FAIL|'
+               r'\[GUEST-DESKTOP\] (?:FAIL|unavailable|no applications|closed$)|\[NEST\] stopped).*$')
 SNAPSHOT = r'\[machines\] snapshot$'
 SELECT = {1: ('end',), 2: ('end', 'up')}  # The current OS is last, below the retained candidate.
 ACTION = {'process': ('1', 'tab'), 'VM': ('1', 'tab', 'tab')}  # Overview, then its launch actions.
