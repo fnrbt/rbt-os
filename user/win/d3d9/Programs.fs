@@ -40,7 +40,8 @@ let PStarted = 104L
 let PDepth = 112L
 [<Literal>]
 let PStack = 120L
-/// Shader validation: bit sets of the registers that the shader defines itself.
+/// Shader validation: bit sets of the registers that the shader defines itself. PDefinedBools also
+/// has, from bit PredicateComponents, the components of p0 that a SETP so far has written.
 [<Literal>]
 let PDefinedFloats = 128L
 [<Literal>]
@@ -228,6 +229,9 @@ let ODefinitions = 168L
 let ColorVaryings = 8L
 [<Literal>]
 let PositionComponents = 16L
+/// In PDefinedBools, above the 16 b registers
+[<Literal>]
+let PredicateComponents = 16L
 [<Literal>]
 let ExternalBools = 16L
 [<Literal>]
@@ -507,7 +511,7 @@ let checkInteger (p: int64) (o: int64) (op: int64) (token: int64) : int =
             if op = 27L then setBit (o + OExternals) (ExternalLoops + n)
         Ok
 
-/// The condition of an IF, which only NOT can modify
+/// The condition of an IF or CALLNZ, which only NOT can modify
 let checkBoolean (p: int64) (o: int64) (token: int64) : int =
     let n = registerNumber token
     let modifier = sourceModifier token
@@ -525,6 +529,49 @@ let isScalarSource (op: int64) (index: int64) : bool =
 
 let isReplicate (token: int64) : bool =
     ((token >>> 16) &&& 255L) = ((token >>> 16) &&& 3L) * 0x55L
+
+// PDefinedBools while a shader is validated:
+//   0..15   b registers with a DEFB
+//   16..19  PredicateComponents: components of p0 that a SETP so far has written
+//   20..23  DeferredComponents: those read after a CALL that no SETP had written yet
+//   24      SeenCall: an unconditional CALL came earlier in the token stream
+//   25..28  InheritedLoops: the loop context (see loopContext) of the function being walked
+[<Literal>]
+let DeferredComponents = 20L
+[<Literal>]
+let SeenCall = 24L
+[<Literal>]
+let InheritedLoops = 25L
+/// The bits below InheritedLoops
+[<Literal>]
+let BelowInheritedLoops = 0x1FFFFFFL
+
+/// Is this p0, plain or with NOT, reading only components that an earlier SETP in the token stream
+/// wrote? That is not flow analysis: the SETP may be in a branch. After a CALL, the SETP may also
+/// come later, as functions follow their calls: this then records the components for checkShader
+/// to require at the END. `mask` has the components that the instruction writes, which are those
+/// that an identity swizzle reads. If it is 0, the predicate must be a scalar.
+let validPredicate (p: int64) (token: int64) (mask: int64) : bool =
+    let modifier = sourceModifier token
+    let swizzle = (token >>> 16) &&& 255L
+    let needed =
+        if isReplicate token then 1L <<< int (swizzle &&& 3L) elif swizzle = 0xE4L then mask else 0L
+    if registerType token <> 19L || registerNumber token <> 0L || isRelative token || hasReserved token ||
+       (modifier <> 0L && modifier <> 13L) || needed = 0L then false
+    else
+        let state = get p PDefinedBools
+        let unwritten = needed - ((state >>> int PredicateComponents) &&& needed)
+        if unwritten = 0L then true
+        elif hasBit (p + PDefinedBools) SeenCall then
+            put p PDefinedBools (state ||| (unwritten <<< int DeferredComponents))
+            true
+        else false
+
+/// Did the whole shader write the components of p0 that validPredicate deferred?
+let writesDeferred (p: int64) : bool =
+    let state = get p PDefinedBools
+    let deferred = (state >>> int DeferredComponents) &&& 15L
+    ((state >>> int PredicateComponents) &&& deferred) = deferred
 
 /// Does shader model 2 allow the instruction to write these components?
 let validWriteMask2 (op: int64) (mask: int64) : bool =
@@ -558,7 +605,7 @@ let checkSource (p: int64) (o: int64) (version: int64) (op: int64) (index: int64
     elif op = 38L || (op = 27L && index = 1L) then checkInteger p o op token
     elif op = 27L then
         accept (kind = 15L && n = 0L && not relative && not (hasReserved token) && sourceModifier token = 0L)
-    elif op = 96L || (op = 40L && kind = 19L) then accept (not model2 && kind = 19L && n = 0L && not relative)
+    elif op = 96L || (op = 40L && kind = 19L) then accept (not model2 && validPredicate p token 0L)
     elif op = 40L then checkBoolean p o token
     elif kind = 0L then accept (not relative && n + rows <= tempLimit version)
     elif kind = 1L || kind = 3L then accept (declaresInputs o version kind n rows)
@@ -581,7 +628,7 @@ let checkVertexOutput2 (o: int64) (kind: int64) (n: int64) (mask: int64) : int =
         Ok
     else InvalidCall
 
-let checkDestination (o: int64) (version: int64) (op: int64) (token: int64) : int =
+let checkDestination (p: int64) (o: int64) (version: int64) (op: int64) (token: int64) : int =
     let pixel = isPixel version
     let model2 = isModel2 version
     let kind = registerType token
@@ -597,7 +644,12 @@ let checkDestination (o: int64) (version: int64) (op: int64) (token: int64) : in
                     (pixel && kind = 9L && (mask &&& 1L) = 0L)) then InvalidCall
     // A vertex texture fetch can saturate, but has no shift, partial precision or centroid.
     elif op = 95L && not pixel && (hasReserved token || (token &&& 0xF600000L) <> 0L) then InvalidCall
-    elif op = 94L then accept (kind = 19L && n = 0L && not relative) // SETP writes p0.
+    elif op = 94L then
+        // SETP writes p0, without a shift, modifiers or reserved bits.
+        if kind <> 19L || n <> 0L || relative || hasReserved token || (token &&& 0xFF00000L) <> 0L then InvalidCall
+        else
+            put p PDefinedBools (get p PDefinedBools ||| (mask <<< int PredicateComponents))
+            Ok
     elif op = 46L then accept (kind = 3L && n = 0L && not relative)  // MOVA writes a0.
     elif kind = 0L then accept (n < tempLimit version && not relative)
     elif op = 65L then accept (not relative && declaresInputs o version kind n 1L)
@@ -612,28 +664,46 @@ let checkDestination (o: int64) (version: int64) (op: int64) (token: int64) : in
         else accept (kind = 9L && n = 0L)
     else accept (kind = 6L && n < 12L && hasBit (o + OOutputs) n)
 
-/// Is a LOOP open, or a REP if those count too?
-let insideLoop (p: int64) (orRep: bool) : bool =
+/// How many LOOPs, and REPs if those count too, are open in the function being walked?
+let openLoops (p: int64) (orRep: bool) : int64 =
     let depth = get p PDepth
     let stack = get p PStack
-    let mutable found = false
+    let mutable count = 0L
     let mutable i = 0L
     while i < depth do
         let block = (stack >>> int (i * 2L)) &&& 3L
-        if block = 3L || (block = 0L && orRep) then found <- true
+        if block = 3L || (block = 0L && orRep) then count <- count + 1L
         i <- i + 1L
-    found
+    count
 
-/// The token after a relative parameter: aL, or a0 in a vertex shader.
+/// LOOPs and REPs that can be open at once, over all active functions
+let loopLimit (version: int64) : int64 = if isModel2 version then 1L else 4L
+
+/// In a loop context: every path has a LOOP, so that aL exists.
+[<Literal>]
+let LoopCounter = 8L
+
+/// The loops around an instruction, including those around the calls of its function: LoopCounter,
+/// and in the low three bits the most LOOPs and REPs on any path to it
+let loopContext (p: int64) : int64 =
+    let inherited = get p PDefinedBools >>> int InheritedLoops
+    ((inherited &&& 7L) + openLoops p true) |||
+    (if openLoops p false > 0L then LoopCounter else inherited &&& LoopCounter)
+
+/// The context of a function with calls in both of these
+let joinLoopContexts (a: int64) (b: int64) : int64 =
+    most (a &&& 7L) (b &&& 7L) ||| (a &&& b &&& LoopCounter)
+
+/// The token after a relative parameter: aL inside a LOOP, or a0 in a vertex shader.
 let validAddress (p: int64) (version: int64) (token: int64) : bool =
     let kind = registerType token
     let swizzle = (token >>> 16) &&& 255L
     isParameter token && not (isRelative token) && registerNumber token = 0L &&
-    (kind = 15L || (kind = 3L && not (isPixel version))) &&
-    // Shader model 2: one component of a0, or aL while it exists
+    (if kind = 15L then (loopContext p &&& LoopCounter) <> 0L else kind = 3L && not (isPixel version)) &&
+    // Shader model 2: aL, or one component of a0
     (not (isModel2 version) ||
      (not (hasReserved token) && sourceModifier token = 0L &&
-      (if kind = 15L then insideLoop p false else swizzle = (swizzle &&& 3L) * 0x55L)))
+      (kind = 15L || swizzle = (swizzle &&& 3L) * 0x55L)))
 
 /// Track flow control blocks: 0 REP, 1 IF, 2 ELSE, 3 LOOP.
 let checkNesting (p: int64) (version: int64) (op: int64) : int =
@@ -641,8 +711,8 @@ let checkNesting (p: int64) (version: int64) (op: int64) : int =
     let stack = get p PStack
     let top = if depth = 0L then -1L else stack &&& 3L
     if op = 27L || op = 38L || op = 40L || op = 41L then
-        // Loops of vs_2_0 do not nest.
-        if depth = 24L || (isModel2 version && op <= 38L && insideLoop p true) then InvalidCall
+        // All calls of a function precede it, so the loops around them are known here.
+        if depth = 24L || (op <= 38L && (loopContext p &&& 7L) >= loopLimit version) then InvalidCall
         else
             put p PStack ((stack <<< 2) ||| (if op = 27L then 3L elif op = 38L then 0L else 1L))
             put p PDepth (depth + 1L)
@@ -654,7 +724,8 @@ let checkNesting (p: int64) (version: int64) (op: int64) : int =
         put p PStack (stack >>> 2)
         put p PDepth (depth - 1L)
         accept (if op = 29L then top = 3L elif op = 39L then top = 0L else top = 1L || top = 2L)
-    elif op = 44L || op = 45L || op = 96L then accept (insideLoop p true)
+    // A function cannot break its caller's loop.
+    elif op = 44L || op = 45L || op = 96L then accept (openLoops p true > 0L)
     else Ok
 
 let checkOperands (p: int64) (o: int64) (version: int64) (at: int64) (op: int64) (length: int64)
@@ -665,7 +736,7 @@ let checkOperands (p: int64) (o: int64) (version: int64) (at: int64) (op: int64)
     let first = destinations + (if predicated then 1L else 0L)
     let operands = first + (shape &&& 7L)
     let mutable cursor = at + 4L
-    let mutable result = if predicated && destinations = 0L then InvalidCall else Ok
+    let mutable result = Ok
     let mutable i = 0L
     while result = Ok && i < operands do
         if cursor >= finish then result <- InvalidCall
@@ -674,9 +745,9 @@ let checkOperands (p: int64) (o: int64) (version: int64) (at: int64) (op: int64)
             let relative = isRelative token
             if not (isParameter token) || (relative && cursor + 8L > finish) then result <- InvalidCall
             elif relative && not (validAddress p version (read32 (cursor + 4L))) then result <- InvalidCall
-            elif i < destinations then result <- checkDestination o version op token
+            elif i < destinations then result <- checkDestination p o version op token
             elif i < first then
-                result <- accept (registerType token = 19L && registerNumber token = 0L && not relative)
+                result <- accept (validPredicate p token ((read32 (at + 4L) >>> 16) &&& 15L))
             else result <- checkSource p o version op (i - first) token
             cursor <- cursor + (if relative then 8L else 4L)
             i <- i + 1L
@@ -764,6 +835,42 @@ let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : i
             Ok
         else InvalidCall
 
+/// The instructions of a shader with every call expanded in place, without its labels. A
+/// renderer may expand them like that.
+[<Literal>]
+let MaxExpandedInstructions = 32768L
+
+/// l registers
+let labelLimit (version: int64) : int64 = if isModel2 version then 16L else 2048L
+/// Calls that can be active at once
+let callLimit (version: int64) : int64 = if isModel2 version then 1L else 4L
+
+/// The definitions that `specialize` will add to the shader
+let externalCount (o: int64) : int64 =
+    let mutable rest = get o OExternals &&& 0xFFFFFFFFL
+    let mutable count = 0L
+    while rest <> 0L do
+        rest <- rest &&& (rest - 1L)
+        count <- count + 1L
+    count
+
+/// The form of a CALL, CALLNZ, RET or LABEL. checkShader matches calls with labels.
+let checkSubroutine (p: int64) (o: int64) (version: int64) (at: int64) (op: int64) (length: int64) : int =
+    if length <> (if op = 28L then 0L elif op = 26L then 2L else 1L) then InvalidCall
+    elif op = 28L then accept (get p PDepth = 0L)
+    else
+        let label = read32 (at + 4L)
+        let n = registerNumber label
+        // An l register without modifiers, reserved bits or a swizzle
+        if label <> (0xA0E41000L ||| n) || n >= labelLimit version then InvalidCall
+        elif op <> 26L then Ok
+        else
+            let condition = read32 (at + 8L)
+            if not (isParameter condition) then InvalidCall
+            elif registerType condition = 19L then
+                accept (not (isModel2 version) && validPredicate p condition 0L)
+            else checkBoolean p o condition
+
 /// One instruction whose tokens are within bounds.
 let checkInstruction (p: int64) (o: int64) (version: int64) (at: int64) : int =
     let token = read32 at
@@ -779,9 +886,10 @@ let checkInstruction (p: int64) (o: int64) (version: int64) (at: int64) : int =
         else checkDefinition p version at op length
     else
         put p PStarted 1L
-        let shape = operandShape version op length
-        if shape = -1L then InvalidCall
-        elif shape = -2L then NotAvailable
+        let shape = operandShape version op (if predicated then length - 1L else length)
+        // Only an instruction with a destination can be predicated, but not TEXKILL or SETP.
+        if shape = -1L || (predicated && (shape < 8L || op = 65L || op = 94L)) then InvalidCall
+        elif shape = -2L then checkSubroutine p o version at op length
         else
             let nesting = checkNesting p version op
             let operands =
@@ -808,6 +916,19 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
         while field <= PDefinedBools do
             put p field 0L
             field <- field + 8L
+        // Calls only go forward, so one walk sees all calls of a function before its label. Until
+        // then the label's slot has the invocations of the function in bits 0..31, the greatest
+        // depth of the calls in bits 32..39, and their joined loopContext in bits 40..43. It is 0 if
+        // there are none, and -1 after the label. The slots borrow the packing buffer, which is only
+        // live during a draw. They are cleared by the first call, and not read before.
+        let labels = get p PVertices
+        let mutable called = false
+        let mutable missing = 0L // Labels that were called but not yet seen
+        // The function being walked, and whether its RET was the last instruction
+        let mutable invocations = 1L
+        let mutable callDepth = 0L
+        let mutable returned = false
+        let mutable expanded = 0L
         let mutable at = 4L
         let mutable finished = false
         let mutable result = Ok
@@ -819,7 +940,12 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
                 if op = 0xFFFFL then
                     finished <- true
                     at <- at + 4L
-                    if token <> 0xFFFFL || get p PDepth <> 0L then result <- InvalidCall
+                    // Only the main function can do without a RET. It then has no labels, and so no
+                    // calls, and is too short for its END to matter to MaxExpandedInstructions.
+                    if token <> 0xFFFFL || get p PDepth <> 0L || missing <> 0L ||
+                       (callDepth > 0L && not returned) || not (writesDeferred p) then result <- InvalidCall
+                    elif called && expanded + externalCount o > MaxExpandedInstructions then
+                        result <- NotAvailable
                 elif op = 0xFFFEL then
                     // A comment, with a longer length field than instructions have
                     if (token &&& 0x80000000L) <> 0L then result <- InvalidCall
@@ -829,6 +955,46 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
                     if at + size > MaxShaderBytes then result <- OutOfVideoMemory
                     else
                         result <- checkInstruction p o version (code + at)
+                        if result = Ok then
+                            // A LABEL follows a RET, and nothing else does.
+                            if returned <> (op = 30L) then result <- InvalidCall
+                            elif op = 30L then
+                                let slot = labels + registerNumber (read32 (code + at + 4L)) * 8L
+                                let calls = if missing = 0L then 0L else get slot 0L
+                                if calls <= 0L then result <- InvalidCall // Never called, or a duplicate
+                                else
+                                    put slot 0L (-1L)
+                                    missing <- missing - 1L
+                                    invocations <- calls &&& 0xFFFFFFFFL
+                                    callDepth <- (calls >>> 32) &&& 255L
+                                    put p PDefinedBools
+                                        ((get p PDefinedBools &&& BelowInheritedLoops) |||
+                                         ((calls >>> 40) <<< int InheritedLoops))
+                                    returned <- false
+                            else
+                                // This also bounds the invocations in a slot, as each counts its call.
+                                expanded <- expanded + invocations
+                                if expanded > MaxExpandedInstructions then result <- NotAvailable
+                                elif op = 28L then returned <- true
+                                elif op = 25L || op = 26L then
+                                    if not called then
+                                        let mutable n = 0L
+                                        while n < labelLimit version do
+                                            put labels (n * 8L) 0L
+                                            n <- n + 1L
+                                        called <- true
+                                    let slot = labels + registerNumber (read32 (code + at + 4L)) * 8L
+                                    let calls = get slot 0L
+                                    // A call to a label already seen would go backward.
+                                    if calls < 0L || callDepth >= callLimit version then result <- InvalidCall
+                                    else
+                                        if calls = 0L then missing <- missing + 1L
+                                        if op = 25L then setBit (p + PDefinedBools) SeenCall
+                                        let depth = most ((calls >>> 32) &&& 255L) (callDepth + 1L)
+                                        let here = loopContext p
+                                        let loops = if calls = 0L then here else joinLoopContexts (calls >>> 40) here
+                                        put slot 0L ((loops <<< 40) ||| (depth <<< 32) |||
+                                                     ((calls &&& 0xFFFFFFFFL) + invocations))
                         at <- at + size
         put o OLength at
         if result = Ok && not (writesOutputs o version) then InvalidCall

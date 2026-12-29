@@ -4,7 +4,7 @@
 # rbt_submit_desktop.c is replaced, by blit-submit.c, and blit-replay.fsx executes its frames on
 # the software renderer.
 #   WINE=/absolute/wine WINEPREFIX=/absolute/private/directory \
-#       xvfb-run -a bash blit.sh [caps|sm2|vertex-texture]
+#       xvfb-run -a bash blit.sh [caps|instance-streams|sm2|sm3-flow|stage-pairs|vertex-texture]
 # WINEPREFIX must exist and be dedicated to tests. The caller supplies DISPLAY, with OpenGL
 # for the builtin DLL, and stops the Wine server.
 #
@@ -13,8 +13,9 @@
 # Also needs clang, lld-link, dotnet and x86_64-w64-mingw32-gcc with its d3d9 import library.
 set -euo pipefail
 usage() { echo "blit.sh: $*" >&2; exit 2; }
-[[ $# == 0 || ( $# == 1 && ( $1 == caps || $1 == sm2 || $1 == vertex-texture ) ) ]] ||
-    usage 'the only argument is caps, sm2 or vertex-texture, which is optional'
+[[ $# == 0 || ( $# == 1 && ( $1 == caps || $1 == instance-streams || $1 == sm2 || $1 == sm3-flow ||
+    $1 == stage-pairs || $1 == vertex-texture ) ) ]] ||
+    usage 'the only argument is caps, instance-streams, sm2, sm3-flow, stage-pairs or vertex-texture, which is optional'
 program=${1:-blit}
 [[ ${WINE:-} == /* && -f $WINE && -x $WINE ]] || usage 'WINE must be the absolute path of an executable'
 [[ ${WINEPREFIX:-} == /* && -d $WINEPREFIX ]] || usage 'WINEPREFIX must be an existing absolute directory'
