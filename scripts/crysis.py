@@ -88,6 +88,14 @@ sound:
   dsound.dll plays through winmm.dll. Granting them does not show that the game
   uses them; only the audio check does.
 
+common controls:
+  By default an embedded manifest that requests Microsoft.Windows.Common-Controls
+  blocks the launch. --common-controls builds the image with the desktop's own
+  comctl32.dll as side-by-side versions 5.82 and 6.0, and accepts requests for
+  exactly 5.82.0.0 or 6.0.0.0 (amd64, language-neutral), one version per image.
+  The DLL and both manifests in NT_CACHE must be the pinned ones, or the static
+  check fails. This grants no private DLL, and no environment variable selects it.
+
 diagnostics:
   CRYSIS_NT_METRICS=1 in the environment (default off) makes the guest print
   cumulative [NT-METRIC] counters. result.json then has "nt_metrics": trap and
@@ -356,7 +364,8 @@ def static_preflight(args, ci, install, bin64, exe):
     engine = engine_cache(args.cache)
     system, room, limit = ci.launch_profile(args.cache, engine)
     report = ci.launch_gate(install, bin64, exe, args.dll, args.manifest, system, room,
-                            (args.cache / 'out', engine.resolve()))
+                            (args.cache / 'out', engine.resolve()),
+                            common_controls=(args.cache, engine) if args.common_controls else None)
     report['boot_volume_files']['media_file_max'] = limit
     return report
 
@@ -445,6 +454,8 @@ def execute(args, ci, install, bin64, exe, work, result, save):
     stage('build')
     image = work / 'image'
     data = {'RBT_NT_DATA': preflight['manifest']} if preflight['manifest'] else {}
+    if args.common_controls:
+        data['RBT_NT_SXS_COMMON_CONTROLS'] = '1'
     code = run(['bash', str(ROOT / 'harness/nt-host/engine/build.sh'), str(args.cache), str(image), '--desktop'],
                work / 'build.log', PYTHONPATH=str(args.cache / 'pefile.whl'),
                RBT_ENGINE_CACHE=str(engine_cache(args.cache)), RBT_NT_SPLIT='1', RBT_NT_APP=str(exe),
@@ -537,6 +548,9 @@ def parse_args(argv):
     parser.add_argument('--manifest', type=Path, metavar='/ABS/Microsoft.VC80.CRT.manifest',
                         help='grant the private VC80 CRT manifest, read-only; the static check always '
                              'requires it')
+    parser.add_argument('--common-controls', action='store_true',
+                        help='opt in to the side-by-side common controls 5.82 and 6.0 of the split desktop '
+                             '(default: off; see below)')
     parser.add_argument('--input', type=absolute, metavar='FILE', help='timed guest input (JSON)')
     parser.add_argument('--reference', type=absolute, metavar='FILE', help='visual reference crops (JSON)')
     parser.add_argument('--require-audio', action='store_true',

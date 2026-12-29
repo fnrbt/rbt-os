@@ -92,6 +92,17 @@ ACTIVATION_EXPORTS = {
                   'RtlFindActivationContextSectionString'),
     'kernel32.dll': ('CreateActCtxW',),
 }
+# The opt-in side-by-side common controls: the installed version for each requested
+# one, and a reference's only attributes, spelled as the loader needs them, with
+# their lowercase values.
+COMMON_CONTROLS_IMAGE = 'comctl32.dll'
+COMMON_CONTROLS_NAME = 'microsoft.windows.common-controls'
+COMMON_CONTROLS_VERSIONS = {'5.82.0.0': '5.82.2600.2982', '6.0.0.0': '6.0.2600.2982'}
+COMMON_CONTROLS_REFERENCE = {
+    'type': ('win32',), 'name': (COMMON_CONTROLS_NAME,), 'version': tuple(COMMON_CONTROLS_VERSIONS),
+    'processorArchitecture': ('*', 'amd64'), 'publicKeyToken': ('6595b64144ccf1df',), 'language': ('*', 'neutral'),
+}
+COMMON_CONTROLS_UNVERIFIED = 'whether the guest loader activates the common-controls assemblies'
 GATE_UNVERIFIED = [
     *UNVERIFIED,
     'image placement and mapping, which only the image build checks',
@@ -371,12 +382,12 @@ def _environment(**settings):
         apply(saved)
 
 
-def launch_profile(cache, engine_cache):
-    """Return (system DLL paths, files left for one external program, boot volume file limit).
+@contextmanager
+def _split_native(engine_cache):
+    """Provide native.py as build.sh runs it for an external program.
 
-    This is what build.sh projects for an external program: always the split
-    client tree, whatever the caller's own environment selects. The files left
-    are for the EXE, its DLLs and data; native.py already deducted all others.
+    That is always with the split client tree, whatever the caller's own
+    environment selects.
     """
     _engine_path()
     with _environment(RBT_NT_DESKTOP_SPLIT='1', RBT_ENGINE_CACHE=str(engine_cache),
@@ -384,7 +395,27 @@ def launch_profile(cache, engine_cache):
         import native
         if native.CAPDLLS:
             raise ValueError('native.py was already loaded with NT_CAPDLLS=1')
+        yield native
+
+
+def launch_profile(cache, engine_cache):
+    """Return (system DLL paths, files left for one external program, boot volume file limit).
+
+    This is what build.sh projects for an external program. The files left are
+    for the EXE, its DLLs and data; native.py already deducted all others.
+    """
+    with _split_native(engine_cache) as native:
         return native.desktop_providers(_real(cache)), native.desktop_external_capacity(), native.MEDIA_FILE_MAX
+
+
+def _common_controls_profile(cache, engine_cache, provided):
+    """Return native.py's verified common-controls profile, which must describe the projected DLL."""
+    with _split_native(engine_cache) as native:
+        profile = native.common_controls_profile(_real(cache))
+    image = provided.get(COMMON_CONTROLS_IMAGE)
+    if image is None or profile['image'] != str(image):
+        raise ValueError(f'the common-controls profile is for {profile["image"]}, but the desktop projects {image}')
+    return profile
 
 
 class _ManifestTree(ElementTree.TreeBuilder):
@@ -452,8 +483,28 @@ def read_crt_manifest(path):
     return files
 
 
-def _assembly_requests(path):
-    """Return the identities that an image's own embedded manifest depends on."""
+def _common_controls_version(dependency, assemblies):
+    """Return the installed common-controls version for a supported dependentAssembly element, or None."""
+    # Only a sole, empty identity is supported: no redirects, policy or other content.
+    if len(dependency) != 1 or dependency.attrib or len(dependency[0]):
+        return None
+    identity = dependency[0]
+    if any((text or '').strip() for text in (dependency.text, identity.text, identity.tail)):
+        return None
+    fields = {'language': '*', **identity.attrib}
+    # The loader compares attribute names, and the value of type, case-sensitively.
+    if (fields.keys() != COMMON_CONTROLS_REFERENCE.keys() or fields['type'] != 'win32'
+            or any(value.lower() not in COMMON_CONTROLS_REFERENCE[name] for name, value in fields.items())):
+        return None
+    version = COMMON_CONTROLS_VERSIONS[fields['version']]
+    return version if version in assemblies else None
+
+
+def _assembly_requests(path, assemblies=None):
+    """Return (identity, common-controls version or None) for each request in an image's own manifest.
+
+    Only a request that the loader would find has a version, which is one of assemblies.
+    """
     resource = 1 if path.suffix.lower() == '.exe' else 2  # The IDs the loader uses.
     with pefile.PE(str(path), fast_load=True) as pe:
         pe.parse_data_directories(directories=[2])
@@ -473,12 +524,16 @@ def _assembly_requests(path):
         data = pe.get_data(found[0].OffsetToData, found[0].Size)
         if len(data) != found[0].Size:
             raise ValueError('truncated manifest resource')
-    requests = []
-    for dependency in _parse_manifest(data).iter(f'{ASM}dependentAssembly'):
+    requests, root = [], _parse_manifest(data)
+    direct = set(root.findall(f'{ASM}dependency/{ASM}dependentAssembly')) if assemblies else ()
+    for dependency in root.iter(f'{ASM}dependentAssembly'):
         identities = dependency.findall(f'{ASM}assemblyIdentity')
         if len(identities) != 1:
             raise ValueError('a dependent assembly needs exactly one identity')
-        requests.append(_identity(identities[0]))
+        request, version = _identity(identities[0]), None
+        if dependency in direct and request.get('name') == COMMON_CONTROLS_NAME:
+            version = _common_controls_version(dependency, assemblies)
+        requests.append((request, version))
     return requests
 
 
@@ -529,13 +584,15 @@ def _digest_evidence(path, element):
     return ('no match', '; '.join(wrong)) if wrong else ('match', None)
 
 
-def _activation(images, private, manifest, main):
+def _activation(images, private, manifest, main, common_controls=None):
     """Check the CRT manifest against its consumers. Return (report, findings).
 
     The DX9 client always needs the manifest, and main's own request for it,
-    even if no selected image imports the CRT.
+    even if no selected image imports the CRT. Only with a verified
+    common_controls profile are references to its assemblies supported.
     """
-    findings, consumers, needed = [], {}, set()
+    findings, consumers, needed, bindings = [], {}, set(), {}
+    assemblies = common_controls['assemblies'] if common_controls else None
     for name, path in private.items():
         if name not in images:
             continue  # Unreadable, which is a finding of its own.
@@ -543,12 +600,18 @@ def _activation(images, private, manifest, main):
                  for row in images[name][table] if CRT_DLL.fullmatch(row['provider'])}
         needed |= needs
         try:
-            requests = _assembly_requests(path)
+            requests = _assembly_requests(path, assemblies)
         except (AttributeError, ValueError, pefile.PEFormatError) as error:
             findings.append({'kind': 'invalid-embedded-manifest', 'module': name, 'reason': str(error)})
             requests = None
+        if assemblies and requests:
+            bound = {version for _, version in requests if version}
+            if len(bound) == 1:  # One image cannot use both versions.
+                bindings[name], = bound
         asked = False
-        for request in requests or ():
+        for request, version in requests or ():
+            if version and name in bindings:
+                continue
             if request.get('name') != CRT_IDENTITY['name']:
                 findings.append({'kind': 'unsupported-assembly-request', 'module': name, 'request': request})
                 continue
@@ -566,6 +629,8 @@ def _activation(images, private, manifest, main):
             consumers[name] = {'files': sorted(needs), 'own_request': asked}
 
     report = {'manifest': str(manifest) if manifest else None, 'consumers': consumers, 'files': {}}
+    if common_controls:
+        report['common_controls'] = {**common_controls, 'bindings': bindings}
     if manifest is None:
         findings.append({'kind': 'missing-crt-manifest', 'module': CRT_MANIFEST})
         return report, findings
@@ -682,7 +747,8 @@ def _closure_findings(plan, private, local):
         module = blocker['module']
         if blocker['kind'] in PLACEMENT_KINDS:
             continue
-        if index not in needed and (module not in private or module in plan['images']):
+        # The roots are the private images and, if opted in, the common controls.
+        if index not in needed and (module not in plan['roots'] or module in plan['images']):
             optional.add(module)
             continue
         finding = {**blocker, 'required_by': needed.get(index, [])}
@@ -737,14 +803,16 @@ def _image_type_findings(images, private, main):
     return findings
 
 
-def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=()):
+def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=(), *, common_controls=None):
     """Statically check everything a DX9 launch would be given. This runs nothing.
 
     explicit and manifest are the --dll and --manifest grants. system lists the
     DLLs the desktop projects, and room is how many more files its boot volume
-    holds. reactos lists trees that must not supply d3d9.dll. Invalid grants
-    raise ValueError; anything wrong with valid ones is in 'findings', and
-    'passed' means only that there are none.
+    holds. reactos lists trees that must not supply d3d9.dll. common_controls
+    opts in to the side-by-side common controls: it holds launch_profile's
+    arguments, from which this obtains the verified profile itself. Invalid
+    grants or an unverified profile raise an error; anything wrong with valid
+    ones is in 'findings', and 'passed' means only that there are none.
     """
     validate_exe(exe)
     if manifest:
@@ -768,6 +836,7 @@ def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=(
             provided[name] = _real(path)
         else:
             findings.append({'kind': 'missing-system-provider', 'module': name, 'path': str(path)})
+    profile = _common_controls_profile(*common_controls, provided) if common_controls else None
 
     def plan(images, roots, full):
         paths = images.values()
@@ -784,7 +853,10 @@ def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=(
     private = {name: path for name, path in sorted(granted.items()) if name in reached}
     dlls = [path for name, path in private.items() if name != main]
     _check_launch_files(exe, dlls, manifest)  # Before anything opens the manifest.
-    full = plan(provided | private, list(private), True)
+    roots = list(private)
+    if profile:  # A manifest can request the common controls for a DLL that is only loaded at run time.
+        roots.append(COMMON_CONTROLS_IMAGE)
+    full = plan(provided | private, roots, True)
     images = full['images']
 
     findings += [{'kind': 'missing-client-image', 'module': name,
@@ -794,7 +866,7 @@ def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=(
     findings += closure_findings
     findings += _image_type_findings(images, private, main)
     findings += _substitutions(dlls, local, extra, install, reactos, images)
-    activation, activation_findings = _activation(images, private, manifest, main)
+    activation, activation_findings = _activation(images, private, manifest, main, profile)
     findings += activation_findings
     findings += _missing_activation_exports(full, provided, private)
 
@@ -824,7 +896,7 @@ def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=(
         'fixed_base_images': {name: hex(images[name]['preferred_base']) for name in private
                               if name in images and images[name]['relocations_stripped']},
         'system_optional_gaps': optional,
-        'unverified': GATE_UNVERIFIED,
+        'unverified': [*GATE_UNVERIFIED, COMMON_CONTROLS_UNVERIFIED] if profile else GATE_UNVERIFIED,
     }
 
 
