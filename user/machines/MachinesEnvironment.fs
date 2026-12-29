@@ -353,7 +353,8 @@ let private tick (state: State) (run: Running) =
         let retired = retire state run
         retired || openRoot
 
-// How long the owner may sleep. A process only executes inside its owner.
+// The longest the owner may wait without a pending source. A process only executes
+// inside its owner.
 let private pause (state: State) =
     let mutable us = 10000
     for run in state.Runs do
@@ -368,12 +369,17 @@ let private services (state: State) (events: ResizeArray<Event>) =
                 BlockProvider.addRequests run.Blocks events
                 GenerationRead.addRequests run.Packages events
         // One tick for all runs, after every run's service sources, so replies and
-        // new management requests take priority. It advances each run and sleeps
+        // new management requests take priority. It advances each run and waits
         // once: a tick per run would let the first always win.
         events.Add(Wrap(Always 0, fun _ ->
             if sweep state.Runs (tick state) then 1
             else
-                delayUs (pause state)
+                // serveLoop's persistent sources are already armed on this proc, so
+                // a guest present or reply ends this wait early. It consumes nothing:
+                // the outer sourcesWait alternates its order, and drains the pending
+                // bits within two turns. The limit still bounds guest progress and
+                // sources without a bit.
+                syncUntil PendingSources (deadlineInUs (int64 (pause state) * 1L<us>)) |> ignore
                 0))
 
 let private roles (ports: Launch.Port[]) = Array.map (fun (p: Launch.Port) -> p.Role) ports
