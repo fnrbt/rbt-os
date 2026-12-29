@@ -1,0 +1,4 @@
+LIBRARY d3dx9_34.dll
+EXPORTS
+    D3DXFloat32To16Array
+    D3DXGetShaderInputSemantics
