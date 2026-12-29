@@ -30,6 +30,10 @@ let MaxFrameBytes = 16777216
 let MaxLane = 8
 [<Literal>]
 let CloseFlag = 0x200u
+/// Added by worker_recv, never by a peer: this close came from the trusted
+/// multiplexing host, so the lane can be opened again.
+[<Literal>]
+let RecycleFlag = 0x400u
 [<Literal>]
 let MaxReadbackBytes = 67108864
 [<Literal>]
@@ -57,34 +61,66 @@ let logError (message: string) =
 /// not permission to render in software, so it ends the worker.
 exception CapsFailed
 
-/// Closed is final: a failed or closed lane never gets another session.
+type OpenLane =
+    { Session: Session
+#if RBT_GPU_QA
+      Device: VirglDevice option
+      mutable DrawReported: bool
+#endif
+    }
+
+/// A failed or closed lane refuses requests. Only the trusted host can make a Closed
+/// lane Unopened again. Leaked is final: the lane's device may still hold resources.
 type Lane =
     | Unopened
-    | Open of Session
+    | Open of OpenLane
     | Closed
+    | Leaked
 
 /// Each session owns its own device, so lanes share no GPU objects. cap is positive,
 /// or 0 if there is no GPU.
-let openSession (cap: int64) : Session =
+let openSession (cap: int64) : OpenLane =
     if cap > 0L then
         let device = new VirglDevice(Gpu1Transport(uint64 cap, true))
         let exportImage (texture: GpuTexture) (_: TextureDescriptor) (_: uint64) : Result<uint64, string> =
             try Ok(uint64 (device.ExportImage texture))
             with e -> Error e.Message
-        new Session(device, Some exportImage, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
+        { Session = new Session(device, Some exportImage, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
+#if RBT_GPU_QA
+          Device = Some device
+          DrawReported = false
+#endif
+        }
     else
         match Software.SoftwareDevice.create () with
-        | Ok device -> new Session(device, Option.None, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
+        | Ok device ->
+            { Session = new Session(device, Option.None, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
+#if RBT_GPU_QA
+              Device = Option.None
+              DrawReported = false
+#endif
+            }
         | Error message -> invalidOp message
 
-let closeLane (lanes: Lane[]) index =
-    let previous = lanes.[index]
-    lanes.[index] <- Closed
-    match previous with
-    | Open session ->
-        try (session :> IDisposable).Dispose()
-        with e -> logError ("lane " + string index + " dispose: " + e.Message)
-    | Unopened | Closed -> ()
+/// Ends the lane's session, if it has one. An Error is reported once, by the call that
+/// ended the lane, and leaves it Leaked. Otherwise the lane is Closed, unless it was
+/// Leaked already. A session that failed has cleaned up after itself, so disposing it
+/// raises nothing; its CleanupFailed still tells whether that worked.
+let closeLane (lanes: Lane[]) index : Result<unit, string> =
+    match lanes.[index] with
+    | Open lane ->
+        lanes.[index] <- Leaked // Until the cleanup is known to have succeeded.
+        try
+            (lane.Session :> IDisposable).Dispose()
+            if lane.Session.CleanupFailed then Error "lane cleanup failed"
+            else
+                lanes.[index] <- Closed
+                Ok()
+        with e -> Error("lane cleanup failed: " + e.Message)
+    | Unopened ->
+        lanes.[index] <- Closed
+        Ok()
+    | Closed | Leaked -> Ok()
 
 /// A completion's kind, ticket, readback, width and height. The extent is 0, 0 unless
 /// the readback is presented pixels.
@@ -95,8 +131,9 @@ type Completion = (struct (uint32 * uint32 * byte[] * uint32 * uint32))
 let execute (cap: Lazy<int64>) (lanes: Lane[]) index (serial: uint32) (frame: byte[]) length
     : Result<Completion, string> =
     let fail message : Result<Completion, string> =
-        closeLane lanes index
-        Error message
+        match closeLane lanes index with
+        | Ok() -> Error message
+        | Error cleanup -> Error(message + "; " + cleanup)
     let submit (session: Session) : Result<Completion, string> =
         match session.SubmitWithExtent(uint64 serial, frame, length) with
         | Ok(struct (Done, _, _)) -> Ok(struct (KindSuccess, 0u, Array.empty<byte>, 0u, 0u))
@@ -111,30 +148,62 @@ let execute (cap: Lazy<int64>) (lanes: Lane[]) index (serial: uint32) (frame: by
     // Outside the try, so that a bad capability is never just this lane's failure.
     match lanes.[index] with
     | Unopened -> if cap.Value < 0L then raise CapsFailed
-    | Open _ | Closed -> ()
+    | Open _ | Closed | Leaked -> ()
     try
         match lanes.[index] with
-        | Open session -> submit session
+        | Open lane -> submit lane.Session
         | Unopened ->
-            let session = openSession cap.Value
-            lanes.[index] <- Open session
-            submit session
+            let lane = openSession cap.Value
+            lanes.[index] <- Open lane
+            submit lane.Session
         // Not an Error, so a client cannot flood the log through a dead lane.
-        | Closed -> Ok(struct (KindFailure, 0u, Array.empty<byte>, 0u, 0u))
+        | Closed | Leaked -> Ok(struct (KindFailure, 0u, Array.empty<byte>, 0u, 0u))
     with e -> fail e.Message
 
 /// Runs one ring message: a request, or the end of a lane, which never needs the GPU.
+/// A dedicated client's close is final and always succeeds. The trusted host's close
+/// succeeds only if everything was released; the lane then starts over, with a new
+/// session whose serials and handles start at 1. Otherwise the lane stays dead.
 let dispatch (cap: Lazy<int64>) (lanes: Lane[]) (tag: uint32) (serial: uint32) (frame: byte[]) length
     : Result<Completion, string> =
-    let index = int (tag &&& ~~~CloseFlag)
-    if tag &&& CloseFlag <> 0u then
-        closeLane lanes index
-        Ok(struct (KindSuccess, 0u, Array.empty<byte>, 0u, 0u))
-    else execute cap lanes index serial frame length
+    let index = int (tag &&& ~~~(CloseFlag ||| RecycleFlag))
+    if tag &&& CloseFlag = 0u then execute cap lanes index serial frame length
+    else
+        let result = closeLane lanes index
+        let success: Completion = struct (KindSuccess, 0u, Array.empty<byte>, 0u, 0u)
+        if tag &&& RecycleFlag = 0u then
+            match result with
+            | Ok() -> ()
+            | Error message -> logError ("lane " + string index + ": " + message)
+            Ok success
+        else
+            match result, lanes.[index] with
+            | Ok(), Closed ->
+                lanes.[index] <- Unopened
+                Ok success
+            | Ok(), _ -> Error "lane cannot be reused: an earlier cleanup failed"
+            | Error message, _ -> Error message
 
 /// 2 for VirGL, 1 for software. Before the first session there is no backend, which
 /// also reports 1 because a completion has no third value.
 let backendOf (cap: Lazy<int64>) = if cap.IsValueCreated && cap.Value > 0L then 2u else 1u
+
+#if RBT_GPU_QA
+/// Logs the first image of each session that contains depth-tested indexed draws. Call
+/// it once the image's completion has been sent. The peer sees none of this.
+let reportDraws (lanes: Lane[]) (lane: uint32) (serial: uint32) (ticket: uint32) =
+    match lanes.[int lane] with
+    | Open({ Device = Some device; DrawReported = false } as state) ->
+        let struct (draws, indices) = device.LastExportDraws
+        if draws > 0 then
+            state.DrawReported <- true
+            let text =
+                "[GPU-DRAW] lane=" + string lane + " serial=" + string serial + " ticket=" + string ticket
+                + " indexed=" + string draws + " indices=" + string indices + " depth=1"
+            let bytes = Text.Encoding.UTF8.GetBytes text
+            rbt_pal_write_log(2UL, bytes, unativeint bytes.Length) |> ignore
+    | _ -> ()
+#endif
 
 /// Serves until the ring ends and returns its negative status. The lane comes
 /// only from the tag worker_recv has checked, never from the payload.
@@ -149,7 +218,7 @@ let serve (cap: Lazy<int64>) (lanes: Lane[]) =
         let length = worker_recv(&tag, &serial, frame, frame.Length)
         if length < 0 then status <- length
         else
-            let lane = tag &&& ~~~CloseFlag
+            let lane = tag &&& ~~~(CloseFlag ||| RecycleFlag)
             let struct (kind, ticket, data, width, height) =
                 match dispatch cap lanes tag serial frame length with
                 | Ok completion -> completion
@@ -157,6 +226,9 @@ let serve (cap: Lazy<int64>) (lanes: Lane[]) =
                     logError ("lane " + string lane + ": " + message)
                     struct (KindFailure, 0u, Array.empty<byte>, 0u, 0u)
             status <- worker_reply(lane, serial, kind, backendOf cap, ticket, data, data.Length, width, height)
+#if RBT_GPU_QA
+            if status >= 0 && kind = KindImage then reportDraws lanes lane serial ticket
+#endif
     status
 
 // test_worker.fsx loads this file as a script, which has no entry point.
@@ -184,5 +256,8 @@ let main _ =
             logError e.Message
             1
     finally
-        for index in 1 .. MaxLane do closeLane lanes index
+        for index in 1 .. MaxLane do
+            match closeLane lanes index with
+            | Ok() -> ()
+            | Error message -> logError ("lane " + string index + ": " + message)
         worker_close()

@@ -4,6 +4,12 @@ if [[ $# != 1 || $1 != /* ]]; then
     echo "usage: $0 /absolute/output.elf" >&2
     exit 2
 fi
+# Opt-in draw telemetry for QA images. GpuWorker.fsproj reads it from the environment.
+case ${RBT_GPU_QA:-0} in
+    0|1) ;;
+    *) echo "RBT_GPU_QA must be 0 or 1" >&2; exit 2 ;;
+esac
+export RBT_GPU_QA=${RBT_GPU_QA:-0}
 cd "$(dirname "$0")"
 root=$(cd ../.. && pwd)
 sysroot=${RBT_MUSL_SYSROOT:-"$root/.cache/rbt-musl-sysroot"}

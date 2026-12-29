@@ -11,6 +11,13 @@
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <GpuSrc>../../../rbt-gpu/src</GpuSrc>
   </PropertyGroup>
+  <!-- RBT_GPU_QA=1 in the environment logs a [GPU-DRAW] line for the first depth-tested image of each
+       session. It has its own directories, so its objects never end up in a default build. -->
+  <PropertyGroup Condition="'$(RBT_GPU_QA)' == '1'">
+    <DefineConstants>$(DefineConstants);RBT_GPU_QA</DefineConstants>
+    <IntermediateOutputPath>obj/qa/</IntermediateOutputPath>
+    <OutputPath>bin/qa/</OutputPath>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Update="FSharp.Core" Version="10.1.402" />
     <ProjectReference Include="$(GpuSrc)/Software/Rbt.Gpu.Software.fsproj" />

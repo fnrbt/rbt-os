@@ -25,7 +25,9 @@ let ensure label condition = if not condition then failwith label
 /// What worker_gpu_cap returns when there is no GPU.
 let noGpu () : Lazy<int64> = lazy 0L
 let newLanes () = Array.create (GpuWorker.MaxLane + 1) GpuWorker.Unopened
-let closeAll lanes = for index in 1 .. GpuWorker.MaxLane do GpuWorker.closeLane lanes index
+let closeAll lanes = for index in 1 .. GpuWorker.MaxLane do GpuWorker.closeLane lanes index |> ignore
+/// The tag that worker_recv returns for a close from the trusted multiplexing host.
+let recycle lane = lane ||| GpuWorker.CloseFlag ||| GpuWorker.RecycleFlag
 
 /// The one frame that all lanes share, as in GpuWorker.serve.
 let shared = Array.zeroCreate<byte> GpuWorker.MaxFrameBytes
@@ -241,6 +243,52 @@ let testDrawAndIsolation () =
     finally closeAll lanes
     printfn "PASS: RGIR draws sample a >4 MiB upload, handles live across frames, and lanes are isolated"
 
+let testRecycling () =
+    let cap, lanes = noGpu (), newLanes ()
+    try
+        let extent = uint32 size
+        let colors, others = [| red; green; blue; yellow |], [| yellow; blue; magenta; red |]
+        let expected, other = quadrants size size colors, quadrants size size others
+        let recycled label lane =
+            send cap lanes (recycle lane) 0u [||] |> succeeds label
+            ensure (label + ": lane was not reset") (lanes[int lane].IsUnopened)
+
+        recycled "unopened lane" 1u
+        ensure "Recycling an unopened lane asked for the GPU" (not cap.IsValueCreated)
+        send cap lanes 1u 1u (setup 2 2 (quadrants 2 2 colors)) |> succeeds "first session"
+        send cap lanes 2u 1u (setup 2 2 (quadrants 2 2 others)) |> succeeds "neighbour"
+        let first = match lanes[1] with GpuWorker.Open lane -> lane.Session | other -> failwithf "Not open: %A" other
+
+        // The new session accepts serial 1 and handle 1 again, and draws its own image.
+        recycled "after success" 1u
+        match first.SubmitWithExtent(2UL, presentOnly, presentOnly.Length) with
+        | Error message when message.Contains "Disposed" -> ()
+        | other -> failwithf "The first session is still open: %A" other
+        send cap lanes 1u 1u (setup 2 2 (quadrants 2 2 others)) |> succeeds "second session"
+        send cap lanes 1u 2u (presentDraw 20UL) |> returns "second session draws" other extent extent
+
+        // The old session's next serial, then its handles, are refused.
+        recycled "before stale serial" 1u
+        send cap lanes 1u 3u (frame [| Cmd.WaitIdle |] [||] 0UL)
+        |> fails "stale serial" "Unexpected frame serial" cap lanes 1u 1u
+        recycled "after failed submission" 1u
+        send cap lanes 1u 1u presentOnly |> fails "stale handle" "handle" cap lanes 1u 2u
+        recycled "after stale handle" 1u
+        send cap lanes 1u 1u (setup 2 2 (quadrants 2 2 colors)) |> succeeds "session after failures"
+        send cap lanes 1u 2u (presentDraw 20UL) |> returns "draw after failures" expected extent extent
+
+        // None of that touched the neighbour.
+        send cap lanes 2u 2u (presentDraw 20UL) |> returns "neighbour survives" other extent extent
+
+        // A dedicated client's close stays final.
+        send cap lanes (1u ||| GpuWorker.CloseFlag) 0u [||] |> succeeds "untrusted close"
+        ensure "An untrusted close reset the lane" (lanes[1].IsClosed)
+        match send cap lanes 1u 1u (frame [| Cmd.WaitIdle |] [||] 0UL) with
+        | Ok(struct (kind, _, _, _, _)) when kind = GpuWorker.KindFailure -> ()
+        | other -> failwithf "Lane reopened after an untrusted close: %A" other
+    finally closeAll lanes
+    printfn "PASS: a trusted close resets its own lane after success or failure; an untrusted close is final"
+
 let testLimits () =
     let cap, lanes = noGpu (), newLanes ()
     try
@@ -302,5 +350,6 @@ let testCapability () =
     printfn "PASS: the capability is read by the first request, and a failed one is fatal"
 
 testDrawAndIsolation ()
+testRecycling ()
 testLimits ()
 testCapability ()
