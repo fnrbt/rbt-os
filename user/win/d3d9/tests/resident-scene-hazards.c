@@ -23,16 +23,33 @@
 // -DFIXTURE_GUEST -include guest.h -DSCENE_CAPTURE reads each frame back before its Present,
 // writes it to a new file in the current directory, 0.bgra to 2.bgra (from the top down, with
 // an alpha of 255), and checks it.
+//
+// -DSCENE_RESET, with either build, is another scene: retained geometry across a Reset. Each frame
+// has its own background, from a clear, and only the first two mesh panels. After frame 0, the
+// mesh's unbound vertex and index buffers alone make Reset fail; once they are released, it
+// succeeds. Frame 1 draws new buffers of the same sizes and other contents, and frame 2 draws
+// those again, unchanged.
 #define COBJMACROS
 #include <windows.h>
 #include <d3d9.h>
 
 int PipelineTest(HWND hwnd);
 
+// A constant, not #ifdefs, so that both scenes always compile.
+#ifdef SCENE_RESET
+enum { SceneReset = 1 };
+#else
+enum { SceneReset = 0 };
+#endif
+
 enum {
     Width = 320, Height = 200, Frames = 3,
     MeshColumns = 20, MeshRows = 15, MeshQuads = MeshColumns * MeshRows, Cell = 4,
-    MeshWidth = MeshColumns * Cell, MeshHeight = MeshRows * Cell, MeshTop = 10, MeshPanels = 3,
+    MeshWidth = MeshColumns * Cell, MeshHeight = MeshRows * Cell, MeshTop = 10,
+    MeshPanels = SceneReset ? 2 : 3,
+    // For Reset, the vertices have a second set of quads, in the same places but with other colors.
+    // The indices name the first set before the Reset and the second after it.
+    MeshCopies = SceneReset ? 2 : 1,
     // Strip buffers have a second row of quads, in the same places but with other colors.
     Strips = 4, StripQuads = 2 * Strips, StripWidth = 16, PanelWidth = Strips * StripWidth, PanelHeight = 32,
     EditedTop = 84, EditedPanels = 4, RecreatedTop = 134, RecreatedPanels = 2,
@@ -165,20 +182,33 @@ static void freeGeometry(Geometry *g)
     FREE(IDirect3DVertexBuffer9, g->vertices);
 }
 
+// Release buffers that are not bound, and check that this was the last reference to each.
+static int destroyGeometry(Geometry *g)
+{
+    IDirect3DIndexBuffer9 *const indices = g->indices;
+    IDirect3DVertexBuffer9 *const vertices = g->vertices;
+    g->indices = NULL;
+    g->vertices = NULL;
+    const ULONG indexRefs = IDirect3DIndexBuffer9_Release(indices);
+    const ULONG vertexRefs = IDirect3DVertexBuffer9_Release(vertices);
+    CHECK(indexRefs == 0 && vertexRefs == 0);
+    return 0;
+}
+
+// Generation 1 is for after a Reset. As in recreate, using either buffer of generation 0, or
+// both, gives other colors in every quad.
+static int createMesh(int generation)
+{
+    return createGeometry(&mesh, MeshCopies * MeshQuads, MeshColumns, MeshRows, generation, generation * MeshQuads,
+                          MeshQuads);
+}
+
 // Destroy the previous frame's buffers, which are not bound, and create new ones of the same
 // sizes. Both the vertices and the quads that the indices name differ. Using either old buffer,
 // or both, gives other colors in every strip.
 static int recreate(int frame)
 {
-    if (frame) {
-        IDirect3DIndexBuffer9 *const indices = recreated.indices;
-        IDirect3DVertexBuffer9 *const vertices = recreated.vertices;
-        recreated.indices = NULL;
-        recreated.vertices = NULL;
-        const ULONG indexRefs = IDirect3DIndexBuffer9_Release(indices);
-        const ULONG vertexRefs = IDirect3DVertexBuffer9_Release(vertices);
-        CHECK(indexRefs == 0 && vertexRefs == 0);
-    }
+    if (frame) RUN(destroyGeometry(&recreated));
     return createGeometry(&recreated, StripQuads, Strips, 1, 2 * frame, frame * Strips, Strips);
 }
 
@@ -207,40 +237,77 @@ static int editIndices(int frame)
 
 // --- device ---------------------------------------------------------------------------------
 
-static int createScene(HWND hwnd)
-{
-    d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    CHECK(d3d);
-    // Static, as initializing a local one could compile to a call to memset or memcpy.
-    static D3DPRESENT_PARAMETERS pp = {
-        .BackBufferWidth = Width, .BackBufferHeight = Height, .BackBufferFormat = D3DFMT_X8R8G8B8,
-        .BackBufferCount = 1, .SwapEffect = D3DSWAPEFFECT_DISCARD, .Windowed = TRUE
-    };
-    pp.hDeviceWindow = hwnd;
-    OK(IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
-                               &pp, &device));
-    CHECK(device);
+// CreateDevice and Reset may write to their parameters, so each call has its own, all the same.
+enum { Creation, RefusedReset, AcceptedReset, ParameterUses };
 
-    RUN(createGeometry(&mesh, MeshQuads, MeshColumns, MeshRows, 0, 0, MeshQuads));
-    RUN(createGeometry(&edited, StripQuads, Strips, 1, 0, 0, Strips));
-    for (int set = 0; set < 2; ++set)
-        OK(IDirect3DDevice9_CreateVertexDeclaration(device, elements[set], &declarations[set]));
-    OK(IDirect3DDevice9_CreateVertexShader(device, vertexCode, &vertexShader));
-    OK(IDirect3DDevice9_CreatePixelShader(device, pixelCode, &pixelShader));
-    OK(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer));
-    // The size and format of the back buffer, so that StretchRect is a plain copy.
-    OK(IDirect3DDevice9_CreateRenderTarget(device, Width, Height, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE,
-                                           &sideTarget, NULL));
-#ifdef SCENE_CAPTURE
-    OK(IDirect3DDevice9_CreateOffscreenPlainSurface(device, Width, Height, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM,
-                                                    &readback, NULL));
-#endif
+static D3DPRESENT_PARAMETERS *parameters(HWND hwnd, int use)
+{
+#define PARAMETERS { \
+        .BackBufferWidth = Width, .BackBufferHeight = Height, .BackBufferFormat = D3DFMT_X8R8G8B8, \
+        .BackBufferCount = 1, .SwapEffect = D3DSWAPEFFECT_DISCARD, .Windowed = TRUE \
+    }
+    // Static, as initializing a local one could compile to a call to memset or memcpy.
+    static D3DPRESENT_PARAMETERS pp[ParameterUses] = {PARAMETERS, PARAMETERS, PARAMETERS};
+#undef PARAMETERS
+    pp[use].hDeviceWindow = hwnd;
+    return &pp[use];
+}
+
+// The state that all draws share. Reset clears it.
+static int setState(void)
+{
     OK(IDirect3DDevice9_SetVertexShader(device, vertexShader));
     OK(IDirect3DDevice9_SetPixelShader(device, pixelShader));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_CCW));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHABLENDENABLE, FALSE));
     return 0;
+}
+
+static int createScene(HWND hwnd)
+{
+    d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    CHECK(d3d);
+    OK(IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                               parameters(hwnd, Creation), &device));
+    CHECK(device);
+
+    RUN(createMesh(0));
+    if (!SceneReset) RUN(createGeometry(&edited, StripQuads, Strips, 1, 0, 0, Strips));
+    for (int set = 0; set < 2; ++set)
+        OK(IDirect3DDevice9_CreateVertexDeclaration(device, elements[set], &declarations[set]));
+    OK(IDirect3DDevice9_CreateVertexShader(device, vertexCode, &vertexShader));
+    OK(IDirect3DDevice9_CreatePixelShader(device, pixelCode, &pixelShader));
+    OK(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer));
+    // The size and format of the back buffer, so that StretchRect is a plain copy.
+    if (!SceneReset)
+        OK(IDirect3DDevice9_CreateRenderTarget(device, Width, Height, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE,
+                                               &sideTarget, NULL));
+#ifdef SCENE_CAPTURE
+    OK(IDirect3DDevice9_CreateOffscreenPlainSurface(device, Width, Height, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM,
+                                                    &readback, NULL));
+#endif
+    return setState();
+}
+
+// Only the mesh's buffers are in the way of the first Reset: the back buffer is released here, and
+// the shaders, the declarations and the readback surface, in system memory, may outlive a Reset.
+static int resetScene(HWND hwnd)
+{
+    FREE(IDirect3DSurface9, backBuffer);
+    CHECK(IDirect3DDevice9_TestCooperativeLevel(device) == D3D_OK);
+    CHECK(IDirect3DDevice9_Reset(device, parameters(hwnd, RefusedReset)) == D3DERR_INVALIDCALL);
+    CHECK(IDirect3DDevice9_TestCooperativeLevel(device) == D3DERR_DEVICENOTRESET);
+
+    // Releasing them does not restore the device. Only a Reset does.
+    RUN(destroyGeometry(&mesh));
+    CHECK(IDirect3DDevice9_TestCooperativeLevel(device) == D3DERR_DEVICENOTRESET);
+    CHECK(IDirect3DDevice9_Reset(device, parameters(hwnd, AcceptedReset)) == D3D_OK);
+    CHECK(IDirect3DDevice9_TestCooperativeLevel(device) == D3D_OK);
+
+    OK(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer));
+    RUN(createMesh(1));
+    return setState();
 }
 
 // Release everything, in any state of completion. Nothing may be left holding the device.
@@ -297,7 +364,7 @@ static int drawMesh(int panel, int set, int skippedRows)
 {
     const int skipped = skippedRows * MeshColumns, quads = MeshQuads - skipped;
     RUN(bind_geometry(&mesh, set, (UINT)skipped * 4 * sizeof(Vertex)));
-    return draw(meshLeft(panel), MeshTop, MeshWidth, MeshHeight, quads * 4, quads);
+    return draw(meshLeft(panel), MeshTop, MeshWidth, MeshHeight, (MeshCopies * MeshQuads - skipped) * 4, quads);
 }
 
 static int drawStrips(int panel, int top)
@@ -328,17 +395,8 @@ static int drawBackground(int frame)
     return 0;
 }
 
-static int drawFrame(int frame)
+static int drawStripPanels(int frame)
 {
-    if (frame == Frames - 1) return clear(backgrounds[frame]);
-
-    RUN(recreate(frame));
-    RUN(drawBackground(frame));
-    OK(IDirect3DDevice9_BeginScene(device));
-    RUN(drawMesh(0, 0, 0));
-    RUN(drawMesh(1, 1, 0));
-    RUN(drawMesh(2, 0, 1));
-
     // Each panel must keep the buffer contents it was drawn with. The buffers are not bound
     // again after the edits.
     RUN(bind_geometry(&edited, 0, 0));
@@ -353,6 +411,25 @@ static int drawFrame(int frame)
     for (int set = 0; set < RecreatedPanels; ++set) {
         RUN(bind_geometry(&recreated, set, 0));
         RUN(drawStrips(set, RecreatedTop));
+    }
+    return 0;
+}
+
+static int drawFrame(int frame)
+{
+    if (SceneReset) {
+        RUN(clear(backgrounds[frame]));
+    } else {
+        if (frame == Frames - 1) return clear(backgrounds[frame]);
+        RUN(recreate(frame));
+        RUN(drawBackground(frame));
+    }
+    OK(IDirect3DDevice9_BeginScene(device));
+    RUN(drawMesh(0, 0, 0));
+    RUN(drawMesh(1, 1, 0));
+    if (!SceneReset) {
+        RUN(drawMesh(2, 0, 1));
+        RUN(drawStripPanels(frame));
     }
     OK(IDirect3DDevice9_EndScene(device));
     // So that releasing these buffers destroys them.
@@ -399,12 +476,13 @@ static int checkOutside(const D3DLOCKED_RECT *image, int left, int top, int widt
     return 0;
 }
 
-static int checkMesh(const D3DLOCKED_RECT *image, int panel, DWORD background)
+static int checkMesh(const D3DLOCKED_RECT *image, int panel, int generation, DWORD background)
 {
-    const int left = meshLeft(panel);
+    const int left = meshLeft(panel), firstQuad = generation * MeshQuads;
     for (int quad = 0; quad < MeshQuads; ++quad) {
         const int column = quad % MeshColumns, row = quad / MeshColumns;
-        const DWORD color = panel == 2 && row == 0 ? background : rgb(quadColor(quad, MeshColumns, panel == 1, 0));
+        const DWORD color = panel == 2 && row == 0 ? background :
+                            rgb(quadColor(firstQuad + quad, MeshColumns, panel == 1, generation));
         PIXEL(left + column * Cell + Cell / 2, MeshTop + row * Cell + Cell / 2, color);
     }
     return checkOutside(image, left, MeshTop, MeshWidth, MeshHeight, background);
@@ -422,7 +500,7 @@ static int checkStrip(const D3DLOCKED_RECT *image, int panel, int top, int strip
 static int checkImage(const D3DLOCKED_RECT *image, int frame)
 {
     const DWORD background = backgrounds[frame];
-    if (frame == Frames - 1) {
+    if (!SceneReset && frame == Frames - 1) {
         for (int y = 0; y < Height; ++y)
             for (int x = 0; x < Width; ++x) PIXEL(x, y, background);
         return 0;
@@ -431,7 +509,9 @@ static int checkImage(const D3DLOCKED_RECT *image, int frame)
     PIXEL(Width - 1, 0, background);
     PIXEL(0, Height - 1, background);
     PIXEL(Width - 1, Height - 1, background);
-    for (int panel = 0; panel < MeshPanels; ++panel) RUN(checkMesh(image, panel, background));
+    for (int panel = 0; panel < MeshPanels; ++panel)
+        RUN(checkMesh(image, panel, SceneReset && frame > 0, background));
+    if (SceneReset) return 0;
     for (int panel = 0; panel < EditedPanels; ++panel) {
         for (int strip = 0; strip < Strips; ++strip)
             RUN(checkStrip(image, panel, EditedTop, strip, editedColor(frame, panel, strip)));
@@ -491,6 +571,7 @@ static int runScene(HWND hwnd)
         RUN(captureFrame(frame));
 #endif
         OK(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL));
+        if (SceneReset && frame == 0) RUN(resetScene(hwnd));
     }
     return 0;
 }

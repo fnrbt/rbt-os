@@ -5,8 +5,12 @@
 # frames on the software renderer and checks each presented image against the reference.
 #   WINE=/absolute/wine WINEPREFIX=/absolute/private/directory \
 #       xvfb-run -a bash resident-scene.sh /absolute/new/directory \
-#           [--hazards | --timing /absolute/guest.exe]
-# --hazards runs resident-scene-hazards.c instead, with the same checks as the default.
+#           [--hazards | --clears | --reset | --timing /absolute/guest.exe]
+# --hazards runs resident-scene-hazards.c instead, and --clears resident-scene-clears.c, with
+# the same checks as the default. --reset, also with those checks, runs the SCENE_RESET build
+# of resident-scene-hazards.c: a Reset is refused while DEFAULT geometry is held, then succeeds
+# once it is released, and the same device draws a fresh mesh cold and then warm. Its three
+# different images are read back before each Present.
 # --timing checks the 9 unkeyed frames instead. Ours then runs an exact copy of guest.exe, an
 # already built SCENE_TIMING guest. As that reads back only its first frame, the reference is
 # the same source linked with scripts/d3d_apps/reference.c, which saves every presented image.
@@ -29,11 +33,13 @@
 set -euo pipefail
 usage() { echo "resident-scene.sh: $*" >&2; exit 2; }
 fail() { echo "resident-scene.sh: $*" >&2; exit 1; }
-[[ ${1:-} == /* && ( $# == 1 || ( $# == 2 && $2 == --hazards ) || ( $# == 3 && $2 == --timing && $3 == /* ) ) ]] ||
-    usage 'takes the absolute path of a new output directory, then optionally --hazards or --timing ABSOLUTE_GUEST_EXE'
+[[ ${1:-} == /* && ( $# == 1 || ( $# == 2 && ( $2 == --hazards || $2 == --clears || $2 == --reset ) ) ||
+    ( $# == 3 && $2 == --timing && $3 == /* ) ) ]] ||
+    usage 'takes the absolute path of a new output directory, then optionally --hazards, --clears, --reset or --timing ABSOLUTE_GUEST_EXE'
 out=$1
 fixture=resident-scene.c
-[[ ${2:-} != --hazards ]] || fixture=resident-scene-hazards.c
+[[ ${2:-} != --hazards && ${2:-} != --reset ]] || fixture=resident-scene-hazards.c
+[[ ${2:-} != --clears ]] || fixture=resident-scene-clears.c
 guest=${3:-}
 frames=3
 [[ -z $guest ]] || frames=9
@@ -83,6 +89,7 @@ cc=(clang --target=x86_64-w64-windows-gnu -std=gnu2x -Wall -Wextra -Werror -O2 -
 link=(lld-link /machine:x64 /nodefaultlib /dynamicbase /nxcompat /timestamp:0)
 
 scene=(-DSCENE_CAPTURE)
+[[ ${2:-} != --reset ]] || scene+=(-DSCENE_RESET)
 inputs=("$work/resident-scene.obj" "${library[d3d9]}" "${library[kernel32]}" "${library[user32]}")
 if [[ -n $guest ]]; then
     scene=(-DSCENE_TIMING -DDirect3DCreate9=ReferenceCreate9)
