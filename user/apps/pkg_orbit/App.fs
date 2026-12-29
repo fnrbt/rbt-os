@@ -5,8 +5,10 @@
 /// The guest has no window and paints no pixels. Paint encodes a Render/1 envelope into a
 /// buffer lent by the host, which submits it through its own endpoint.
 ///
-///   Init  (1)  +0 width, +4 height: exactly 960 x 620. Resets the scene.
+///   Init  (1)  +0 width, +4 height: 240 .. 960 x 180 .. 620, as fitted to the desktop at
+///              launch. Resets the scene. If refused, nothing changes.
 ///   Paint (2)  +12 width, +16 height, +24 buffer address (i64), +32 its capacity, +40 serial.
+///              The size must be that of the last successful Init: there is no live resize.
 ///              The guest writes the envelope's length to +36, or 0 if it replies 0.
 ///   Input (6)  +0 RawSurface scalar, +4 x, +8 y, +12 modifiers, +16 printable character.
 ///   Tick  (7)  +0 milliseconds since Init. Keep sending it while paused or unfocused.
@@ -27,10 +29,16 @@ let private opInput = 6
 [<Literal>]
 let private opTick = 7
 
+/// Least size, as PkgAppHost's.
 [<Literal>]
-let private Width = 960
+let private MinWidth = 240
 [<Literal>]
-let private Height = 620
+let private MinHeight = 180
+/// Preferred size, which a launch may only reduce.
+[<Literal>]
+let private MaxWidth = 960
+[<Literal>]
+let private MaxHeight = 620
 /// Least capacity of the command buffer. The largest envelope, the first, is below 64 KiB.
 [<Literal>]
 let private MinCapacity = 262144
@@ -54,6 +62,9 @@ let private MaxPitch = 35
 
 type private State =
     { mutable Ready: bool
+      /// Size at the last successful Init.
+      mutable Width: int
+      mutable Height: int
       mutable Paused: bool
       /// Clock at the last tick, whether or not paused.
       mutable Clock: int
@@ -68,9 +79,13 @@ type private State =
 let private rotation (st: State) : int = st.Turn * 45 / 1000
 
 let private handleInit (st: State) (page: KPtr) : int64 =
-    if kRd32 page 0<bytes> <> Width || kRd32 page 4<bytes> <> Height then 0L
+    let width = kRd32 page 0<bytes>
+    let height = kRd32 page 4<bytes>
+    if width < MinWidth || width > MaxWidth || height < MinHeight || height > MaxHeight then 0L
     else
         st.Ready <- true
+        st.Width <- width
+        st.Height <- height
         st.Paused <- false
         st.Clock <- 0
         st.Turn <- 0
@@ -86,7 +101,7 @@ let private handlePaint (st: State) (page: KPtr) : int64 =
     let capacity = kRd32 page 32<bytes>
     let serial = kRd32 page 40<bytes>
     kWr32 page 36<bytes> 0
-    if not st.Ready || width <> Width || height <> Height || kIsNull target || capacity < MinCapacity || serial < 1 then 0L
+    if not st.Ready || width <> st.Width || height <> st.Height || kIsNull target || capacity < MinCapacity || serial < 1 then 0L
     else
         let envelope = OrbitScene.frame serial width height (rotation st) st.Yaw st.Pitch
         if envelope.Length = 0 || envelope.Length > MinCapacity then 0L
@@ -144,6 +159,8 @@ let private handleInput (st: State) (page: KPtr) : int64 =
 let main (slot: int64) =
     let st =
         { Ready = false
+          Width = 0
+          Height = 0
           Paused = false
           Clock = 0
           Turn = 0

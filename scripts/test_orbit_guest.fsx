@@ -3,8 +3,8 @@
 //   bash scripts/test_orbit_guest.sh SCRATCH/host SCRATCH/Orbit.rbo SCRATCH/frames
 // The launcher runs F# Interactive with the FSharp.Core that the host was built against.
 //
-// Writes the envelopes copied out of guest-written memory as orbit-GUEST-SERIAL.bin. Each
-// guest's files are one Render/1 lane, with serials from 1 without gaps. To draw them:
+// Writes the envelopes copied out of guest-written memory as orbit-GUEST-SERIAL.bin, for
+// guests a and b at 960x620; those of other sizes are only checked here. Each guest's files are one Render/1 lane, with serials from 1 without gaps. To draw them:
 //   EGL_PLATFORM=surfaceless dotnet fsi --exec scripts/test_orbit.fsx SCRATCH/pictures SCRATCH/frames
 // That script lists the view of every frame: keep `guestLanes` there in step with run below.
 #r "Asm.dll"
@@ -56,8 +56,8 @@ let space, spaceRepeat, spaceUp = 0x01010039, 0x01020039, 0x01000039
 let leftDown, leftUp = 0x03010110, 0x03000110
 let focusOut, focusIn = 0x05000000, 0x05000001
 
-/// The view that a guest should show: rotation, yaw, pitch.
-let reference serial (rotation, yaw, pitch) = OrbitScene.frame serial width height rotation yaw pitch
+/// The view that a guest of some size should show: rotation, yaw, pitch.
+let reference (w, h) serial (rotation, yaw, pitch) = OrbitScene.frame serial w h rotation yaw pitch
 
 /// The RND1 envelope must account for every byte.
 let checkEnvelope what (bytes: byte[]) =
@@ -69,12 +69,13 @@ let checkEnvelope what (bytes: byte[]) =
     let size = 16 + 4 * grants.Length + word 4 + Array.sum grants
     expect (what + ": length") ((size + 3) / 4 * 4) bytes.Length
 
-type Guest(name: string) =
+type Guest(name: string, saved: bool) =
     let heap = new NativeHeap(semispace, permBytes = plan.Layout.LiteralSize)
     let page = Marshal.AllocHGlobal 4096
     let grant = Marshal.AllocHGlobal(capacity + guardBytes)
     let blank = Array.create (capacity + guardBytes) filler
     let mutable serial = 0
+    let mutable size = 0, 0 // At the last successful Init
     let put values = values |> List.iter (fun (offset, value: int) -> Marshal.WriteInt32(page, offset, value))
     let call word =
         let result = image.Run(heap, word)
@@ -93,7 +94,7 @@ type Guest(name: string) =
         result, Marshal.ReadInt32(page, 36)
     /// Paint, check that only the reported bytes were written, and return them.
     let envelope serial =
-        let result, length = paint serial width height grant capacity
+        let result, length = paint serial (fst size) (snd size) grant capacity
         expect (name + ": paint") 1L result
         ensure (sprintf "%s: length %d" name length) (length > 0 && length <= capacity)
         let written = memory ()
@@ -110,9 +111,14 @@ type Guest(name: string) =
         ensure (name + ": missing package entry") (heap.Root 0 <> 0L)
     member _.GcCount = heap.GcCount
     member _.Compact() = compact ()
+    /// A successful Init starts a new lane at its size.
     member _.Init(w, h) =
         put [ 0, w; 4, h ]
-        send 1
+        let result = send 1
+        if result = 1L then
+            size <- (w, h)
+            serial <- 0
+        result
     member _.Face() =
         put [ 0, 0; 4, 1; 8, 0; 12, 1 ]
         send 5
@@ -123,21 +129,21 @@ type Guest(name: string) =
         put [ 0, scalar; 4, x; 8, y; 12, 0; 16, (if scalar = space then 32 else 0) ]
         send 6
     member g.Move(x, y) = g.Input(0x02000000 ||| (y <<< 12) ||| x, x, y)
-    /// The next frame of this guest's lane. It must show `view`, and is saved.
+    /// The next frame of this guest's lane. It must show `view`, and is saved if `saved`.
     member _.Frame view =
         serial <- serial + 1
         let what = sprintf "%s frame %d" name serial
         let bytes = envelope serial
         checkEnvelope what bytes
-        ensure (sprintf "%s does not show %A" what view) (bytes = reference serial view)
+        ensure (sprintf "%s does not show %A" what view) (bytes = reference size serial view)
         // The grant is outside the heap: a collection must not affect it.
         compact ()
         ensure (what + " changed in a collection") ((memory ()).[.. bytes.Length - 1] = bytes)
-        File.WriteAllBytes(Path.Combine(output, sprintf "orbit-%s-%d.bin" name serial), bytes)
+        if saved then File.WriteAllBytes(Path.Combine(output, sprintf "orbit-%s-%d.bin" name serial), bytes)
         bytes
     /// Encode the large first frame until the heap has collected by itself twice.
     member _.Churn view =
-        let expected = reference 1 view
+        let expected = reference size 1 view
         let start = heap.GcCount
         let mutable n = 0
         while heap.GcCount < start + 2L do
@@ -156,9 +162,75 @@ type Guest(name: string) =
             Marshal.FreeHGlobal page
             (heap :> IDisposable).Dispose()
 
+/// Sizes just outside each limit, and far outside.
+let badSizes =
+    [ 239, 180; 240, 179; 961, 620; 960, 621; 0, 0; -760, -504
+      Int32.MinValue, 504; 760, Int32.MinValue; Int32.MaxValue, 504; 760, Int32.MaxValue ]
+
+/// Launch sizes below the preferred one, while `sibling` runs at 960x620.
+let runFitted (sibling: Guest) =
+    use fitted = new Guest("fitted", false)
+    use least = new Guest("least", false)
+    let fittedSize = 760, 504 // GuestDesktop's fit on an 800x600 desktop
+    let leastSize = 240, 180
+    let refuseSize (g: Guest) (w, h) = g.Refuse(sprintf "paint at %dx%d" w h, 99, w, h, false, capacity)
+    let refuseInits (g: Guest) =
+        for size in badSizes do
+            expect (sprintf "init at %A" size) 0L (g.Init size)
+            refuseSize g size
+
+    for g, size in [ fitted, fittedSize; least, leastSize ] do
+        refuseInits g
+        refuseSize g size // Still before init
+        expect "fitted init" 1L (g.Init size)
+    let first = fitted.Frame(0, 0, 0)
+    ensure "The size does not affect the first frame" (first <> least.Frame(0, 0, 0))
+
+    // Different views, with the button still held in one guest and the other paused.
+    expect "fitted tick" 1L (fitted.Tick 1000)
+    expect "fitted press" 0L (fitted.Input(leftDown, 400, 300))
+    expect "fitted drag" 1L (fitted.Move(430, 280))
+    expect "least tick" 1L (least.Tick 3000)
+    expect "least pause" 0L (least.Input(space, 0, 0))
+    fitted.Frame(45, 30, -20) |> ignore
+    least.Frame(135, 0, 0) |> ignore
+    printfn "PASS: guests of 760x504 and 240x180 encode their own first and later frames"
+
+    // Every guest refuses the sizes of the others, and sizes one pixel off.
+    for g, others in
+        [ fitted, [ leastSize; (width, height); (759, 504); (760, 505); (240, 504); (760, 180) ]
+          least, [ fittedSize; (width, height); (241, 180); (240, 181) ]
+          sibling, [ fittedSize; leastSize ] ] do
+        List.iter (refuseSize g) others
+    printfn "PASS: a paint must have the size of its own guest"
+
+    // Rejected Inits keep the size, clock, view, drag and pause.
+    refuseInits fitted
+    refuseInits least
+    fitted.Frame(45, 30, -20) |> ignore
+    least.Frame(135, 0, 0) |> ignore
+    expect "same time after rejected inits" 0L (fitted.Tick 1000)
+    expect "drag goes on after rejected inits" 1L (fitted.Move(440, 280))
+    expect "still paused after rejected inits" 0L (least.Tick 4000)
+    fitted.Frame(45, 40, -20) |> ignore
+    least.Frame(135, 0, 0) |> ignore
+    printfn "PASS: rejected inits change nothing"
+
+    // The limits of each axis are independent, and a new Init replaces the size.
+    let mutable previous = fittedSize
+    for size in [ 240, 620; 960, 180 ] do
+        expect (sprintf "init again at %A" size) 1L (fitted.Init size)
+        refuseSize fitted previous
+        fitted.Frame(0, 0, 0) |> ignore
+        expect "tick after init again" 1L (fitted.Tick 1000)
+        fitted.Frame(45, 0, 0) |> ignore
+        previous <- size
+    least.Frame(135, 0, 0) |> ignore
+    printfn "PASS: a new init binds paints to its size, and leaves the sibling alone"
+
 let run () =
-    use a = new Guest("a")
-    use b = new Guest("b")
+    use a = new Guest("a", true)
+    use b = new Guest("b", true)
 
     // --- before and during Init -------------------------------------------------
     for g in [ a; b ] do
@@ -234,6 +306,9 @@ let run () =
     a.Refuse("other height", 99, width, height + 1, false, capacity)
     a.Refuse("serial 0", 0, width, height, false, capacity)
     printfn "PASS: refused paints report zero bytes and write none"
+
+    // --- fitted sizes, before the last frames of a and b ------------------------
+    runFitted a
 
     // --- collections during encoding --------------------------------------------
     let n = a.Churn(45, 340, 35)
