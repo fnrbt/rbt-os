@@ -3,6 +3,10 @@
 //
 // TestMain returns 0 or the failing line. When a table of cases is involved, the line alone does
 // not name the case. All expected values were worked out by hand from the token and number formats.
+//
+// The Direct3D objects here are fakes that record calls. The slots of methods that D3DX has no reason
+// to call are null, so that calling one is a memory fault.
+#define CONST_VTABLE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3dx9.h>
@@ -338,12 +342,533 @@ static int testHalves(void)
     return 0;
 }
 
+// --- a fake device --------------------------------------------------------------------
+
+// Methods that are counted and can be made to fail
+enum Step { GetCaps, GetFactory, GetCreation, GetMode, CheckFormat, Create, GetDesc, Lock, Unlock, Steps, Never = Steps };
+
+struct Request {
+    UINT width, height, depth, levels;
+    DWORD usage, format;
+};
+
+static struct {
+    // Set by the tests
+    enum Step failing;
+    HRESULT failure;
+    DWORD caps;
+    UINT maxWidth, maxHeight, maxVolume;
+    // Recorded
+    UINT calls[Steps];
+    int parentRefs;
+    BOOL misused; // an argument that is wrong in every test
+    D3DRESOURCETYPE checkedType, createdType;
+    DWORD checkedUsage, checkedFormat;
+    struct Request created;
+    D3DPOOL pool;
+} fake;
+
+static IDirect3DDevice9 device;
+static IDirect3D9 parent;
+static IDirect3DTexture9 flat;
+static IDirect3DCubeTexture9 cube;
+static IDirect3DVolumeTexture9 volume;
+
+static void reset(DWORD caps)
+{
+    fake.failing = Never;
+    fake.failure = E_FAIL;
+    fake.caps = caps;
+    fake.maxWidth = 4096;
+    fake.maxHeight = 2048;
+    fake.maxVolume = 256;
+    for (UINT i = 0; i < Steps; ++i) fake.calls[i] = 0;
+    fake.parentRefs = 0;
+    fake.misused = FALSE;
+}
+
+static HRESULT step(enum Step which)
+{
+    ++fake.calls[which];
+    return fake.failing == which ? fake.failure : D3D_OK;
+}
+
+static HRESULT WINAPI fakeCaps(IDirect3DDevice9 *, D3DCAPS9 *out)
+{
+    out->TextureCaps = fake.caps;
+    out->MaxTextureWidth = fake.maxWidth;
+    out->MaxTextureHeight = fake.maxHeight;
+    out->MaxVolumeExtent = fake.maxVolume;
+    return step(GetCaps);
+}
+
+static HRESULT WINAPI fakeParent(IDirect3DDevice9 *, IDirect3D9 **out)
+{
+    const HRESULT hr = step(GetFactory);
+    if (FAILED(hr)) return hr;
+    ++fake.parentRefs;
+    *out = &parent;
+    return hr;
+}
+
+static HRESULT WINAPI fakeCreation(IDirect3DDevice9 *, D3DDEVICE_CREATION_PARAMETERS *out)
+{
+    out->AdapterOrdinal = 3;
+    out->DeviceType = D3DDEVTYPE_REF;
+    return step(GetCreation);
+}
+
+static HRESULT WINAPI fakeMode(IDirect3DDevice9 *, UINT chain, D3DDISPLAYMODE *out)
+{
+    if (chain) fake.misused = TRUE;
+    out->Format = D3DFMT_R5G6B5;
+    return step(GetMode);
+}
+
+static ULONG WINAPI fakeRelease(IDirect3D9 *) { return (ULONG)--fake.parentRefs; }
+
+static HRESULT WINAPI fakeCheck(IDirect3D9 *self, UINT adapter, D3DDEVTYPE type, D3DFORMAT display, DWORD usage,
+                                D3DRESOURCETYPE resource, D3DFORMAT format)
+{
+    if (self != &parent || fake.parentRefs != 1 || adapter != 3 || type != D3DDEVTYPE_REF || display != D3DFMT_R5G6B5)
+        fake.misused = TRUE;
+    fake.checkedType = resource;
+    fake.checkedUsage = usage;
+    fake.checkedFormat = (DWORD)format;
+    return step(CheckFormat);
+}
+
+static HRESULT created(D3DRESOURCETYPE type, UINT width, UINT height, UINT depth, UINT levels, DWORD usage,
+                       D3DFORMAT format, D3DPOOL pool, const HANDLE *shared)
+{
+    if (shared) fake.misused = TRUE;
+    fake.createdType = type;
+    fake.created.width = width;
+    fake.created.height = height;
+    fake.created.depth = depth;
+    fake.created.levels = levels;
+    fake.created.usage = usage;
+    fake.created.format = (DWORD)format;
+    fake.pool = pool;
+    return step(Create);
+}
+
+static HRESULT WINAPI fakeTexture(IDirect3DDevice9 *, UINT width, UINT height, UINT levels, DWORD usage,
+                                  D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9 **out, HANDLE *shared)
+{
+    const HRESULT hr = created(D3DRTYPE_TEXTURE, width, height, 1, levels, usage, format, pool, shared);
+    if (SUCCEEDED(hr)) *out = &flat;
+    return hr;
+}
+
+static HRESULT WINAPI fakeCube(IDirect3DDevice9 *, UINT edge, UINT levels, DWORD usage, D3DFORMAT format,
+                               D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared)
+{
+    const HRESULT hr = created(D3DRTYPE_CUBETEXTURE, edge, edge, 1, levels, usage, format, pool, shared);
+    if (SUCCEEDED(hr)) *out = &cube;
+    return hr;
+}
+
+static HRESULT WINAPI fakeVolume(IDirect3DDevice9 *, UINT width, UINT height, UINT depth, UINT levels, DWORD usage,
+                                 D3DFORMAT format, D3DPOOL pool, IDirect3DVolumeTexture9 **out, HANDLE *shared)
+{
+    const HRESULT hr = created(D3DRTYPE_VOLUMETEXTURE, width, height, depth, levels, usage, format, pool, shared);
+    if (SUCCEEDED(hr)) *out = &volume;
+    return hr;
+}
+
+static const IDirect3DDevice9Vtbl deviceMethods = {
+    .GetDirect3D = fakeParent, .GetDeviceCaps = fakeCaps, .GetDisplayMode = fakeMode,
+    .GetCreationParameters = fakeCreation, .CreateTexture = fakeTexture, .CreateVolumeTexture = fakeVolume,
+    .CreateCubeTexture = fakeCube
+};
+static const IDirect3D9Vtbl parentMethods = {.Release = fakeRelease, .CheckDeviceFormat = fakeCheck};
+
+// --- texture creation -------------------------------------------------------------------
+
+#define HUGE_SIZE (D3DX_DEFAULT - 1)
+#define ANY ((DWORD)D3DFMT_A8R8G8B8)
+#define FLAT D3DRTYPE_TEXTURE
+#define CUBE D3DRTYPE_CUBETEXTURE
+#define VOLUME D3DRTYPE_VOLUMETEXTURE
+#define CUBE_CAPS (D3DPTEXTURECAPS_CUBEMAP | D3DPTEXTURECAPS_MIPCUBEMAP)
+#define VOLUME_CAPS (D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP)
+
+// `*out` starts as garbage. `*result` is set if it became the fake texture, or null after a failure.
+static HRESULT create(D3DRESOURCETYPE type, const struct Request *r, D3DPOOL pool, BOOL *result)
+{
+    const D3DFORMAT format = (D3DFORMAT)r->format;
+    HRESULT hr;
+    if (type == CUBE) {
+        IDirect3DCubeTexture9 *out = (void *)&fake;
+        hr = D3DXCreateCubeTexture(&device, r->width, r->levels, r->usage, format, pool, &out);
+        *result = out == (SUCCEEDED(hr) ? &cube : NULL);
+    } else if (type == VOLUME) {
+        IDirect3DVolumeTexture9 *out = (void *)&fake;
+        hr = D3DXCreateVolumeTexture(&device, r->width, r->height, r->depth, r->levels, r->usage, format, pool, &out);
+        *result = out == (SUCCEEDED(hr) ? &volume : NULL);
+    } else {
+        IDirect3DTexture9 *out = (void *)&fake;
+        hr = D3DXCreateTexture(&device, r->width, r->height, r->levels, r->usage, format, pool, &out);
+        *result = out == (SUCCEEDED(hr) ? &flat : NULL);
+    }
+    return hr;
+}
+
+// Sizes are width, height, depth and levels. The device allows 4096x2048, and 256 for volumes.
+static const struct {
+    D3DRESOURCETYPE type;
+    DWORD caps;
+    struct Request in;
+    UINT width, height, depth, levels;
+    DWORD format;
+} shapes[] = {
+    {FLAT, 0, {100, 50, 0, 0, 0, ANY}, 100, 50, 1, 7, ANY},
+    {FLAT, 0, {100, 50, 0, 3, D3DUSAGE_DYNAMIC, D3DFMT_R16F}, 100, 50, 1, 3, D3DFMT_R16F},
+    {FLAT, 0, {100, 50, 0, 7, 0, ANY}, 100, 50, 1, 7, ANY},
+    {FLAT, 0, {100, 50, 0, 8, 0, ANY}, 100, 50, 1, 7, ANY},
+    {FLAT, 0, {3, 64, 0, D3DX_DEFAULT, 0, ANY}, 3, 64, 1, 7, ANY},
+    // Formats
+    {FLAT, 0, {4, 4, 0, 1, 0, D3DFMT_UNKNOWN}, 4, 4, 1, 1, ANY},
+    {FLAT, 0, {4, 4, 0, 1, 0, D3DX_DEFAULT}, 4, 4, 1, 1, ANY},
+    // Zero and default
+    {FLAT, 0, {0, 0, 0, 0, 0, ANY}, 1, 1, 1, 1, ANY},
+    {FLAT, 0, {D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, 0, ANY}, 256, 256, 1, 9, ANY},
+    {FLAT, 0, {D3DX_DEFAULT, 64, 0, 0, 0, ANY}, 64, 64, 1, 7, ANY},
+    {FLAT, 0, {32, D3DX_DEFAULT, 0, 0, 0, ANY}, 32, 32, 1, 6, ANY},
+    {FLAT, 0, {D3DX_DEFAULT, 0, 0, 0, 0, ANY}, 1, 1, 1, 1, ANY},
+    // Limits, powers of two and squares
+    {FLAT, 0, {HUGE_SIZE, HUGE_SIZE, 0, 0, 0, ANY}, 4096, 2048, 1, 13, ANY},
+    {FLAT, D3DPTEXTURECAPS_POW2, {100, 50, 0, 0, 0, ANY}, 128, 64, 1, 8, ANY},
+    {FLAT, D3DPTEXTURECAPS_POW2, {HUGE_SIZE, 3, 0, 0, 0, ANY}, 4096, 4, 1, 13, ANY},
+    {FLAT, D3DPTEXTURECAPS_SQUAREONLY, {100, 50, 0, 0, 0, ANY}, 100, 100, 1, 7, ANY},
+    {FLAT, D3DPTEXTURECAPS_SQUAREONLY, {4000, 50, 0, 0, 0, ANY}, 2048, 2048, 1, 12, ANY},
+    {FLAT, D3DPTEXTURECAPS_SQUAREONLY | D3DPTEXTURECAPS_POW2, {100, 300, 0, 0, 0, ANY}, 512, 512, 1, 10, ANY},
+    {FLAT, D3DPTEXTURECAPS_CUBEMAP_POW2 | D3DPTEXTURECAPS_VOLUMEMAP_POW2, {5, 6, 0, 1, 0, ANY}, 5, 6, 1, 1, ANY},
+    // Blocks
+    {FLAT, 0, {5, 1, 0, 0, 0, D3DFMT_DXT1}, 8, 4, 1, 4, D3DFMT_DXT1},
+    {FLAT, 0, {HUGE_SIZE, 13, 0, 1, 0, D3DFMT_DXT5}, 4096, 16, 1, 1, D3DFMT_DXT5},
+    {FLAT, D3DPTEXTURECAPS_POW2, {1, 9, 0, 0, 0, D3DFMT_DXT3}, 4, 16, 1, 5, D3DFMT_DXT3},
+    // Generated levels
+    {FLAT, 0, {64, 64, 0, 0, D3DUSAGE_AUTOGENMIPMAP, ANY}, 64, 64, 1, 0, ANY},
+    {FLAT, 0, {64, 64, 0, 1, D3DUSAGE_AUTOGENMIPMAP, ANY}, 64, 64, 1, 1, ANY},
+    {FLAT, 0, {64, 64, 0, 2, D3DUSAGE_AUTOGENMIPMAP, ANY}, 64, 64, 1, 0, ANY},
+    {FLAT, 0, {64, 64, 0, D3DX_DEFAULT, D3DUSAGE_AUTOGENMIPMAP, ANY}, 64, 64, 1, 0, ANY},
+
+    {CUBE, CUBE_CAPS, {0, 0, 0, 0, 0, ANY}, 256, 256, 1, 9, ANY},
+    {CUBE, CUBE_CAPS, {D3DX_DEFAULT, 0, 0, 2, 0, ANY}, 256, 256, 1, 2, ANY},
+    {CUBE, CUBE_CAPS | D3DPTEXTURECAPS_POW2, {100, 0, 0, 0, 0, ANY}, 100, 100, 1, 7, ANY},
+    {CUBE, CUBE_CAPS | D3DPTEXTURECAPS_CUBEMAP_POW2, {100, 0, 0, 0, 0, ANY}, 128, 128, 1, 8, ANY},
+    {CUBE, CUBE_CAPS, {HUGE_SIZE, 0, 0, 0, 0, ANY}, 4096, 4096, 1, 13, ANY},
+    {CUBE, CUBE_CAPS, {5, 0, 0, 0, 0, D3DFMT_DXT1}, 8, 8, 1, 4, D3DFMT_DXT1},
+    {CUBE, D3DPTEXTURECAPS_CUBEMAP, {100, 0, 0, 0, 0, ANY}, 100, 100, 1, 1, ANY},
+
+    {VOLUME, VOLUME_CAPS, {0, 0, 0, 0, 0, ANY}, 1, 1, 1, 1, ANY},
+    {VOLUME, VOLUME_CAPS, {D3DX_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, ANY}, 256, 256, 1, 9, ANY},
+    {VOLUME, VOLUME_CAPS, {10, 20, 40, 0, 0, ANY}, 10, 20, 40, 6, ANY},
+    {VOLUME, VOLUME_CAPS | D3DPTEXTURECAPS_VOLUMEMAP_POW2, {10, 20, 40, 0, 0, ANY}, 16, 32, 64, 7, ANY},
+    {VOLUME, VOLUME_CAPS, {HUGE_SIZE, 1, HUGE_SIZE, 0, 0, ANY}, 256, 1, 256, 9, ANY},
+    {VOLUME, VOLUME_CAPS, {5, 5, 5, 0, 0, D3DFMT_DXT5}, 8, 8, 5, 4, D3DFMT_DXT5},
+    {VOLUME, D3DPTEXTURECAPS_VOLUMEMAP, {8, 8, 8, 0, 0, ANY}, 8, 8, 8, 1, ANY}
+};
+
+static int testShapes(void)
+{
+    static const D3DPOOL pools[] = {D3DPOOL_DEFAULT, D3DPOOL_MANAGED, D3DPOOL_SYSTEMMEM, D3DPOOL_SCRATCH};
+    for (UINT i = 0; i < COUNT(shapes); ++i) {
+        const D3DPOOL pool = pools[i % COUNT(pools)];
+        BOOL result;
+        reset(shapes[i].caps);
+        CHECK(create(shapes[i].type, &shapes[i].in, pool, &result) == D3D_OK && result);
+        for (enum Step s = GetCaps; s <= Create; ++s) CHECK(fake.calls[s] == 1);
+        CHECK(!fake.misused && fake.parentRefs == 0);
+        CHECK(fake.checkedType == shapes[i].type && fake.createdType == shapes[i].type);
+        CHECK(fake.checkedUsage == shapes[i].in.usage && fake.created.usage == shapes[i].in.usage);
+        CHECK(fake.checkedFormat == shapes[i].format && fake.created.format == shapes[i].format);
+        CHECK(fake.created.width == shapes[i].width && fake.created.height == shapes[i].height);
+        CHECK(fake.created.depth == shapes[i].depth && fake.created.levels == shapes[i].levels);
+        CHECK(fake.pool == pool);
+    }
+
+    // Limits that are not themselves valid sizes
+    static const struct Request large = {5000, 5000, 1, 1, 0, D3DFMT_DXT1};
+    BOOL result;
+    reset(D3DPTEXTURECAPS_POW2);
+    fake.maxWidth = 3000;
+    CHECK(create(FLAT, &large, D3DPOOL_MANAGED, &result) == D3D_OK && fake.created.width == 2048);
+    reset(0);
+    fake.maxWidth = 3002;
+    CHECK(create(FLAT, &large, D3DPOOL_MANAGED, &result) == D3D_OK && fake.created.width == 3000);
+    // No texture at all
+    reset(0);
+    fake.maxWidth = 0;
+    CHECK(create(FLAT, &large, D3DPOOL_MANAGED, &result) == D3DERR_NOTAVAILABLE && result && !fake.calls[Create]);
+    return 0;
+}
+
+static int testCreationFailures(void)
+{
+    static const D3DRESOURCETYPE types[] = {FLAT, CUBE, VOLUME};
+    static const DWORD badUsages[] = {
+        D3DUSAGE_WRITEONLY, D3DUSAGE_DONOTCLIP, D3DUSAGE_POINTS, D3DUSAGE_RTPATCHES, D3DUSAGE_NPATCHES, 0xffffffff
+    };
+    static const HRESULT failures[] = {D3DERR_DEVICELOST, E_OUTOFMEMORY, D3DERR_NOTAVAILABLE};
+    struct Request request = {16, 16, 16, 1, 0, ANY};
+    BOOL result;
+    for (UINT i = 0; i < COUNT(types); ++i) {
+        // Every step passes its error on, ends the call and leaks nothing.
+        for (enum Step s = GetCaps; s <= Create; ++s) {
+            reset(CUBE_CAPS | VOLUME_CAPS);
+            fake.failing = s;
+            fake.failure = failures[(i + s) % COUNT(failures)];
+            CHECK(create(types[i], &request, D3DPOOL_MANAGED, &result) == fake.failure && result);
+            for (enum Step t = GetCaps; t <= Create; ++t) CHECK(fake.calls[t] == (t <= s));
+            CHECK(!fake.misused && fake.parentRefs == 0);
+        }
+        // Invalid arguments never reach the device.
+        reset(CUBE_CAPS | VOLUME_CAPS);
+        for (UINT j = 0; j < COUNT(badUsages); ++j) {
+            request.usage = badUsages[j];
+            CHECK(create(types[i], &request, D3DPOOL_MANAGED, &result) == D3DERR_INVALIDCALL && result);
+        }
+        request.usage = 0;
+        CHECK(create(types[i], &request, (D3DPOOL)4, &result) == D3DERR_INVALIDCALL && result);
+        CHECK(create(types[i], &request, (D3DPOOL)0x7fffffff, &result) == D3DERR_INVALIDCALL && result);
+        CHECK(!fake.calls[GetCaps]);
+    }
+
+    // Each kind needs its own cap.
+    reset(VOLUME_CAPS | D3DPTEXTURECAPS_MIPCUBEMAP);
+    CHECK(create(CUBE, &request, D3DPOOL_MANAGED, &result) == D3DERR_NOTAVAILABLE && result);
+    CHECK(fake.calls[GetCaps] == 1 && !fake.calls[GetFactory] && !fake.calls[Create]);
+    reset(CUBE_CAPS | D3DPTEXTURECAPS_MIPVOLUMEMAP);
+    CHECK(create(VOLUME, &request, D3DPOOL_MANAGED, &result) == D3DERR_NOTAVAILABLE && result);
+    CHECK(fake.calls[GetCaps] == 1 && !fake.calls[GetFactory] && !fake.calls[Create]);
+
+    IDirect3DTexture9 *noTexture = &flat;
+    IDirect3DCubeTexture9 *noCube = &cube;
+    IDirect3DVolumeTexture9 *noVolume = &volume;
+    reset(CUBE_CAPS | VOLUME_CAPS);
+    CHECK(D3DXCreateTexture(NULL, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &noTexture) == D3DERR_INVALIDCALL);
+    CHECK(D3DXCreateCubeTexture(NULL, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &noCube) == D3DERR_INVALIDCALL);
+    CHECK(D3DXCreateVolumeTexture(NULL, 1, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &noVolume) ==
+          D3DERR_INVALIDCALL);
+    CHECK(!noTexture && !noCube && !noVolume);
+    CHECK(D3DXCreateTexture(&device, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, NULL) == D3DERR_INVALIDCALL);
+    CHECK(D3DXCreateCubeTexture(&device, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, NULL) == D3DERR_INVALIDCALL);
+    CHECK(D3DXCreateVolumeTexture(&device, 1, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, NULL) ==
+          D3DERR_INVALIDCALL);
+    CHECK(!fake.calls[GetCaps]);
+    return 0;
+}
+
+// --- texture contents ---------------------------------------------------------------------
+
+// The fake texture is 5x3 with all of its levels: 5x3, 2x1 and 1x1.
+enum { FillLevels = 3, FillTexels = 5 * 3 + 2 * 1 + 1, Padding = 12, LevelBytes = 512, Fresh = 0xa5 };
+static const struct { UINT width, height; } sizes[FillLevels] = {{5, 3}, {2, 1}, {1, 1}};
+
+static struct {
+    D3DFORMAT format;
+    UINT unit;        // bytes per texel
+    UINT failingLevel;
+    BOOL locked[FillLevels];
+    BYTE bytes[FillLevels][LevelBytes];
+} image;
+
+static HRESULT levelStep(enum Step which, UINT level)
+{
+    const HRESULT hr = step(which);
+    return level == image.failingLevel ? hr : D3D_OK;
+}
+
+static DWORD WINAPI fakeLevels(IDirect3DTexture9 *) { return FillLevels; }
+
+static HRESULT WINAPI fakeDesc(IDirect3DTexture9 *, UINT level, D3DSURFACE_DESC *out)
+{
+    out->Format = image.format;
+    out->Width = sizes[level].width;
+    out->Height = sizes[level].height;
+    return levelStep(GetDesc, level);
+}
+
+static HRESULT WINAPI fakeLock(IDirect3DTexture9 *, UINT level, D3DLOCKED_RECT *out, const RECT *rect, DWORD flags)
+{
+    const HRESULT hr = levelStep(Lock, level);
+    if (FAILED(hr)) return hr;
+    if (rect || flags || image.locked[level]) fake.misused = TRUE;
+    image.locked[level] = TRUE;
+    out->Pitch = (INT)(sizes[level].width * image.unit + Padding);
+    out->pBits = image.bytes[level];
+    return hr;
+}
+
+static HRESULT WINAPI fakeUnlock(IDirect3DTexture9 *, UINT level)
+{
+    if (!image.locked[level]) fake.misused = TRUE;
+    image.locked[level] = FALSE;
+    return levelStep(Unlock, level);
+}
+
+static const IDirect3DTexture9Vtbl flatMethods = {
+    .GetLevelCount = fakeLevels, .GetLevelDesc = fakeDesc, .LockRect = fakeLock, .UnlockRect = fakeUnlock
+};
+
+static struct Paint {
+    const union Single *color; // of every texel, or null for one that depends on the call
+    UINT calls;
+    D3DXVECTOR2 centers[FillTexels], texels[FillTexels];
+} paint;
+
+static void WINAPI painter(D3DXVECTOR4 *out, const D3DXVECTOR2 *center, const D3DXVECTOR2 *texel, void *data)
+{
+    struct Paint *const p = data;
+    if (p != &paint || p->calls >= FillTexels) {
+        fake.misused = TRUE;
+        return;
+    }
+    const UINT call = p->calls++;
+    p->centers[call] = *center;
+    p->texels[call] = *texel;
+    out->x = p->color ? p->color[0].value : (FLOAT)call / 255.f;
+    out->y = p->color ? p->color[1].value : (FLOAT)(call + 50) / 255.f;
+    out->z = p->color ? p->color[2].value : (FLOAT)(call + 100) / 255.f;
+    out->w = p->color ? p->color[3].value : (FLOAT)(call + 150) / 255.f;
+}
+
+static void prepare(DWORD format, UINT unit, const union Single *color)
+{
+    reset(0);
+    image.format = (D3DFORMAT)format;
+    image.unit = unit;
+    image.failingLevel = 0;
+    for (UINT level = 0; level < FillLevels; ++level) {
+        image.locked[level] = FALSE;
+        for (UINT i = 0; i < LevelBytes; ++i) image.bytes[level][i] = Fresh;
+    }
+    paint.color = color;
+    paint.calls = 0;
+}
+
+static int testFill(void)
+{
+    static const struct { FLOAT x, y, width, height; } expected[FillTexels] = {
+        {.1f, 1.f / 6, .2f, 1.f / 3}, {.3f, 1.f / 6, .2f, 1.f / 3}, {.5f, 1.f / 6, .2f, 1.f / 3},
+        {.7f, 1.f / 6, .2f, 1.f / 3}, {.9f, 1.f / 6, .2f, 1.f / 3},
+        {.1f, .5f, .2f, 1.f / 3}, {.3f, .5f, .2f, 1.f / 3}, {.5f, .5f, .2f, 1.f / 3},
+        {.7f, .5f, .2f, 1.f / 3}, {.9f, .5f, .2f, 1.f / 3},
+        {.1f, 5.f / 6, .2f, 1.f / 3}, {.3f, 5.f / 6, .2f, 1.f / 3}, {.5f, 5.f / 6, .2f, 1.f / 3},
+        {.7f, 5.f / 6, .2f, 1.f / 3}, {.9f, 5.f / 6, .2f, 1.f / 3},
+        {.25f, .5f, .5f, 1.f}, {.75f, .5f, .5f, 1.f},
+        {.5f, .5f, 1.f, 1.f}
+    };
+    prepare(D3DFMT_A8R8G8B8, 4, NULL);
+    CHECK(D3DXFillTexture(&flat, painter, &paint) == D3D_OK);
+    CHECK(!fake.misused && paint.calls == FillTexels);
+    CHECK(fake.calls[GetDesc] == FillLevels && fake.calls[Lock] == FillLevels && fake.calls[Unlock] == FillLevels);
+    for (UINT i = 0; i < FillTexels; ++i) {
+        CHECK(paint.centers[i].x == expected[i].x && paint.centers[i].y == expected[i].y);
+        CHECK(paint.texels[i].x == expected[i].width && paint.texels[i].y == expected[i].height);
+    }
+    // Blue, green, red and alpha bytes in the order of the calls. Everything else is as it was.
+    UINT call = 0;
+    for (UINT level = 0; level < FillLevels; ++level) {
+        const UINT row = sizes[level].width * 4, pitch = row + Padding;
+        for (UINT i = 0; i < LevelBytes; ++i) {
+            BYTE value = Fresh;
+            if (i / pitch < sizes[level].height && i % pitch < row) {
+                static const BYTE first[] = {100, 50, 0, 150};
+                value = (BYTE)(first[i % pitch % 4] + call);
+                if (i % pitch % 4 == 3) ++call;
+            }
+            CHECK(image.bytes[level][i] == value);
+        }
+    }
+    return 0;
+}
+
+static int testFormats(void)
+{
+    // Red, green, blue, alpha
+    static const union Single colors[][4] = {
+        {{0x3f800000}, {0x3f000000}, {0x00000000}, {0x3e800000}}, // 1, 0.5, 0, 0.25
+        {{0xbf800000}, {0x40000000}, {0x7fc00000}, {0x3f000000}}, // -1, 2, NaN, 0.5
+        {{0x7f800000}, {0xff800000}, {0x3effffff}, {0x3f800000}}  // infinity, -infinity, almost 0.5, 1
+    };
+    static const struct { DWORD format; UINT unit, color; DWORD texel[4]; } cases[] = {
+        {D3DFMT_A8R8G8B8, 4, 0, {0x40ff8000}}, {D3DFMT_X8R8G8B8, 4, 0, {0x00ff8000}},
+        {D3DFMT_A8B8G8R8, 4, 0, {0x400080ff}}, {D3DFMT_X8B8G8R8, 4, 0, {0x000080ff}},
+        {D3DFMT_R5G6B5, 2, 0, {0xfc00}}, {D3DFMT_X1R5G5B5, 2, 0, {0x7e00}}, {D3DFMT_A1R5G5B5, 2, 0, {0x7e00}},
+        {D3DFMT_A4R4G4B4, 2, 0, {0x4f80}}, {D3DFMT_X4R4G4B4, 2, 0, {0x0f80}},
+        {D3DFMT_R16F, 2, 0, {0x3c00}}, {D3DFMT_G16R16F, 4, 0, {0x38003c00}},
+        {D3DFMT_A16B16G16R16F, 8, 0, {0x38003c00, 0x34000000}},
+        {D3DFMT_R32F, 4, 0, {0x3f800000}}, {D3DFMT_G32R32F, 8, 0, {0x3f800000, 0x3f000000}},
+        {D3DFMT_A32B32G32R32F, 16, 0, {0x3f800000, 0x3f000000, 0, 0x3e800000}},
+        {D3DFMT_A8R8G8B8, 4, 1, {0x8000ff00}}, {D3DFMT_A1R5G5B5, 2, 1, {0x83e0}}, {D3DFMT_R5G6B5, 2, 1, {0x07e0}},
+        {D3DFMT_A16B16G16R16F, 8, 1, {0x4000bc00, 0x38007fff}},
+        {D3DFMT_A32B32G32R32F, 16, 1, {0xbf800000, 0x40000000, 0x7fc00000, 0x3f000000}},
+        {D3DFMT_A8R8G8B8, 4, 2, {0xffff007f}}, {D3DFMT_A8B8G8R8, 4, 2, {0xff7f00ff}},
+        {D3DFMT_A4R4G4B4, 2, 2, {0xff07}}
+    };
+    static const DWORD unsupported[] = {
+        D3DFMT_UNKNOWN, D3DFMT_R8G8B8, D3DFMT_L8, D3DFMT_V8U8, D3DFMT_D16, D3DFMT_DXT1, D3DFMT_DXT5
+    };
+    for (UINT i = 0; i < COUNT(cases); ++i) {
+        const UINT unit = cases[i].unit;
+        prepare(cases[i].format, unit, colors[cases[i].color]);
+        CHECK(D3DXFillTexture(&flat, painter, &paint) == D3D_OK && !fake.misused && paint.calls == FillTexels);
+        // The last level is a single texel. The first one ends with another.
+        const UINT last = 2 * (5 * unit + Padding) + 4 * unit;
+        for (UINT j = 0; j < unit; ++j) {
+            const BYTE value = (BYTE)(cases[i].texel[j / 4] >> j % 4 * 8);
+            CHECK(image.bytes[2][j] == value && image.bytes[0][last + j] == value);
+        }
+        CHECK(image.bytes[2][unit] == Fresh && image.bytes[0][last + unit] == Fresh);
+    }
+    for (UINT i = 0; i < COUNT(unsupported); ++i) {
+        prepare(unsupported[i], 4, NULL);
+        CHECK(D3DXFillTexture(&flat, painter, &paint) == D3DERR_INVALIDCALL && !paint.calls && !fake.calls[Lock]);
+    }
+    return 0;
+}
+
+static int testFillFailures(void)
+{
+    // How many texels are filled, and levels locked and unlocked, if a method fails for level 1
+    static const struct { enum Step failing; UINT texels, locks, unlocks; } cases[] = {
+        {GetDesc, 15, 1, 1}, {Lock, 15, 2, 1}, {Unlock, 17, 2, 2}
+    };
+    for (UINT i = 0; i < COUNT(cases); ++i) {
+        prepare(D3DFMT_A8R8G8B8, 4, NULL);
+        fake.failing = cases[i].failing;
+        fake.failure = D3DERR_DRIVERINTERNALERROR;
+        image.failingLevel = 1;
+        CHECK(D3DXFillTexture(&flat, painter, &paint) == D3DERR_DRIVERINTERNALERROR);
+        CHECK(!fake.misused && paint.calls == cases[i].texels);
+        CHECK(fake.calls[Lock] == cases[i].locks && fake.calls[Unlock] == cases[i].unlocks);
+        for (UINT level = 0; level < FillLevels; ++level) CHECK(!image.locked[level]);
+    }
+    prepare(D3DFMT_A8R8G8B8, 4, NULL);
+    CHECK(D3DXFillTexture(NULL, painter, &paint) == D3DERR_INVALIDCALL);
+    CHECK(D3DXFillTexture(&flat, NULL, &paint) == D3DERR_INVALIDCALL);
+    CHECK(!paint.calls && !fake.calls[GetDesc]);
+    return 0;
+}
+
 int WINAPI TestMain(const void *callbacks)
 {
     (void)callbacks;
+    device.lpVtbl = &deviceMethods;
+    parent.lpVtbl = &parentMethods;
+    flat.lpVtbl = &flatMethods;
     RUN(testShaders());
     RUN(testMalformed());
     RUN(testBounds());
     RUN(testHalves());
+    RUN(testShapes());
+    RUN(testCreationFailures());
+    RUN(testFill());
+    RUN(testFormats());
+    RUN(testFillFailures());
     return 0;
 }

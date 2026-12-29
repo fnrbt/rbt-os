@@ -36,7 +36,8 @@ sed 's/^texture-consumer\.c:/consumer.c:/' "$work/errors" >&2
 "${link[@]}" /out:"$work/linked.exe" "$work/consumer.obj" "$work/d3dx9_34.lib"
 objdump -p "$work/d3dx9_34.dll" >"$work/dll.txt"
 objdump -p "$work/linked.exe" >"$work/exe.txt"
-expected='D3DXFloat32To16Array D3DXGetShaderInputSemantics'
+expected='D3DXCreateCubeTexture D3DXCreateTexture D3DXCreateVolumeTexture D3DXFillTexture'
+expected+=' D3DXFloat32To16Array D3DXGetShaderInputSemantics'
 
 # Rows of the export tables start with an ordinal in brackets. The number of addresses comes
 # first, as an export without a name is only in that table.
@@ -50,7 +51,7 @@ exports=$(awk '
     }
     END { print addresses + 0 names }
 ' "$work/dll.txt")
-[[ $exports == "2 $expected" ]] || fail "unexpected exports: $exports"
+[[ $exports == "6 $expected" ]] || fail "unexpected exports: $exports"
 grep -Eq '^Entry 1 0+ 0+ Import Directory' "$work/dll.txt" || fail 'the DLL has imports'
 
 # Rows of an import table start with the address of the name.

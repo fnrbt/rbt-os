@@ -1,7 +1,14 @@
 // Compare this project's d3dx9_34 with Wine's builtin one, on valid synthetic input only. wine.sh
 // builds and runs this. Wine's DLL is a static import; ours is rbt_d3dx9_34.dll beside this program.
 //
-// Exits with 0 if they agree, 1 if they differ, or 2 if either is not the DLL it should be.
+// Exits with 0 if they agree except for the known bug below, 1 if anything else is wrong, or 2 if either
+// is not the DLL it should be or there is no device to test with.
+//
+// Known bug, reported but no failure: D3DXFillTexture of Wine 9 corrupts float formats. expectFloats
+// computes both the right texels, which ours must equal, and exactly what that bug makes of them.
+//
+// With -DTEXTURES=1 it also compares textures, on a real device of Wine's builtin d3d9. Otherwise that
+// code is still compiled, but optimized out together with its imports.
 //
 // Known difference, not compared: Wine reports `dcl_2d s0` of a ps_2_0 shader as an input. A sampler
 // is none, and consumer.c checks that we leave it out.
@@ -11,6 +18,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef TEXTURES
+#define TEXTURES 0
+#endif
+
 #define COUNT(array) (sizeof(array) / sizeof *(array))
 
 typedef __typeof__(&D3DXGetShaderInputSemantics) InputSemantics;
@@ -19,11 +30,18 @@ typedef __typeof__(&D3DXFloat32To16Array) ToHalves;
 // The import table's entries. The plain names may be thunks in this program.
 extern InputSemantics __imp_D3DXGetShaderInputSemantics;
 extern ToHalves __imp_D3DXFloat32To16Array;
+extern __typeof__(&Direct3DCreate9) __imp_Direct3DCreate9;
 
 enum { Wine, Ours, Providers };
 static const char *const names[Providers] = {"wine", "ours"};
 static InputSemantics inputSemantics[Providers];
 static ToHalves toHalves[Providers];
+static struct TextureApi {
+    __typeof__(&D3DXCreateTexture) create;
+    __typeof__(&D3DXCreateCubeTexture) createCube;
+    __typeof__(&D3DXCreateVolumeTexture) createVolume;
+    __typeof__(&D3DXFillTexture) fill;
+} textureApi[Providers];
 
 // --- provenance ---------------------------------------------------------------------
 
@@ -50,6 +68,15 @@ static void *exported(HMODULE module, const char *name)
     return address;
 }
 
+static BOOL findTextureApi(HMODULE module, struct TextureApi *api)
+{
+    api->create = (__typeof__(api->create))exported(module, "D3DXCreateTexture");
+    api->createCube = (__typeof__(api->createCube))exported(module, "D3DXCreateCubeTexture");
+    api->createVolume = (__typeof__(api->createVolume))exported(module, "D3DXCreateVolumeTexture");
+    api->fill = (__typeof__(api->fill))exported(module, "D3DXFillTexture");
+    return api->create && api->createCube && api->createVolume && api->fill;
+}
+
 static int findProviders(void)
 {
     static const char file[] = "rbt_d3dx9_34.dll";
@@ -74,6 +101,10 @@ static int findProviders(void)
         inputSemantics[i] = (InputSemantics)exported(modules[i], "D3DXGetShaderInputSemantics");
         toHalves[i] = (ToHalves)exported(modules[i], "D3DXFloat32To16Array");
         if (!inputSemantics[i] || !toHalves[i]) return refuse("an export is missing or forwarded");
+        if (TEXTURES && !findTextureApi(modules[i], &textureApi[i])) {
+            printf("%s: ", names[i]);
+            return refuse("a texture export is missing or forwarded");
+        }
         if (!GetModuleFileNameA(modules[i], path, MAX_PATH)) return refuse("a module has no path");
         printf("%s: %s at %p\n", names[i], path, (void *)modules[i]);
     }
@@ -308,13 +339,414 @@ static UINT compareHalves(void)
     return differentHalves;
 }
 
+// --- textures ---------------------------------------------------------------------------
+
+static HWND window;
+
+// A windowed device of Wine's builtin d3d9 on a hidden window, or null
+static IDirect3DDevice9 *createDevice(void)
+{
+    const HMODULE module = GetModuleHandleA("d3d9.dll");
+    if (!module || !isBuiltin(module) || exported(module, "Direct3DCreate9") != (void *)__imp_Direct3DCreate9) {
+        refuse("d3d9.dll is not Wine's builtin");
+        return NULL;
+    }
+    window = CreateWindowExA(0, "STATIC", NULL, WS_POPUP, 0, 0, 16, 16, NULL, NULL, NULL, NULL);
+    if (!window) {
+        printf("device: cannot create a window (error %lu)\n", GetLastError());
+        return NULL;
+    }
+    D3DPRESENT_PARAMETERS parameters = {
+        .BackBufferWidth = 16, .BackBufferHeight = 16, .BackBufferFormat = D3DFMT_UNKNOWN,
+        .SwapEffect = D3DSWAPEFFECT_DISCARD, .hDeviceWindow = window, .Windowed = TRUE
+    };
+    IDirect3DDevice9 *device = NULL;
+    HRESULT result = E_FAIL;
+    IDirect3D9 *const d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (d3d) {
+        result = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                         D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES,
+                                         &parameters, &device);
+        IDirect3D9_Release(d3d); // The device keeps its own reference.
+    }
+    if (result == D3D_OK && device) return device;
+    printf("device: %s failed, result %08lx\n", d3d ? "CreateDevice" : "Direct3DCreate9", (unsigned long)result);
+    DestroyWindow(window);
+    return NULL;
+}
+
+union Texture {
+    IDirect3DBaseTexture9 *base;
+    IDirect3DTexture9 *flat;
+    IDirect3DCubeTexture9 *cube;
+    IDirect3DVolumeTexture9 *volume;
+};
+
+struct Size { UINT width, height, depth, levels; };
+
+// `expected` keeps two equally wrong answers from passing.
+struct Request { D3DRESOURCETYPE type; D3DFORMAT format; struct Size asked, expected; };
+
+#define DEFAULT D3DX_DEFAULT
+// Only 2D has sizes that are not powers of 2: for the others a device may round them up.
+static const struct Request requests[] = {
+    {D3DRTYPE_TEXTURE, D3DFMT_A8R8G8B8, {64, 16, 1, 0}, {64, 16, 1, 7}},
+    {D3DRTYPE_TEXTURE, D3DFMT_R5G6B5, {100, 37, 1, 3}, {100, 37, 1, 3}},
+    {D3DRTYPE_TEXTURE, D3DFMT_A4R4G4B4, {16, 64, 1, 20}, {16, 64, 1, 7}},
+    {D3DRTYPE_TEXTURE, D3DFMT_A8R8G8B8, {DEFAULT, DEFAULT, 1, DEFAULT}, {256, 256, 1, 9}},
+    {D3DRTYPE_TEXTURE, D3DFMT_A8R8G8B8, {DEFAULT, 64, 1, 0}, {64, 64, 1, 7}},
+    {D3DRTYPE_TEXTURE, D3DFMT_A8R8G8B8, {32, DEFAULT, 1, 2}, {32, 32, 1, 2}},
+    {D3DRTYPE_TEXTURE, D3DFMT_A8R8G8B8, {0, 0, 1, 0}, {1, 1, 1, 1}},
+    {D3DRTYPE_TEXTURE, D3DFMT_A8R8G8B8, {0, 8, 1, DEFAULT}, {1, 8, 1, 4}},
+    // Both formats become A8R8G8B8, see expect.
+    {D3DRTYPE_TEXTURE, D3DFMT_UNKNOWN, {32, 16, 1, 0}, {32, 16, 1, 6}},
+    {D3DRTYPE_TEXTURE, (D3DFORMAT)D3DX_DEFAULT, {32, 16, 1, 0}, {32, 16, 1, 6}},
+    // Rounded up to whole blocks of 4x4
+    {D3DRTYPE_TEXTURE, D3DFMT_DXT1, {7, 5, 1, 0}, {8, 8, 1, 4}},
+    // The height and depth of a cube are not passed.
+    {D3DRTYPE_CUBETEXTURE, D3DFMT_A8R8G8B8, {32, 0, 0, 0}, {32, 32, 1, 6}},
+    {D3DRTYPE_CUBETEXTURE, D3DFMT_R5G6B5, {64, 0, 0, 3}, {64, 64, 1, 3}},
+    {D3DRTYPE_CUBETEXTURE, D3DFMT_A8R8G8B8, {16, 0, 0, 20}, {16, 16, 1, 5}},
+    {D3DRTYPE_CUBETEXTURE, D3DFMT_A8R8G8B8, {DEFAULT, 0, 0, DEFAULT}, {256, 256, 1, 9}},
+    // Unlike for the other types, an edge of 0 means the same as D3DX_DEFAULT: 256, not 1.
+    {D3DRTYPE_CUBETEXTURE, D3DFMT_A8R8G8B8, {0, 0, 0, 0}, {256, 256, 1, 9}},
+    {D3DRTYPE_VOLUMETEXTURE, D3DFMT_A8R8G8B8, {64, 16, 8, 0}, {64, 16, 8, 7}},
+    {D3DRTYPE_VOLUMETEXTURE, D3DFMT_R5G6B5, {16, 32, 4, 2}, {16, 32, 4, 2}},
+    {D3DRTYPE_VOLUMETEXTURE, D3DFMT_A8R8G8B8, {8, 4, 32, 20}, {8, 4, 32, 6}}, // deepest
+    {D3DRTYPE_VOLUMETEXTURE, D3DFMT_A8R8G8B8, {DEFAULT, DEFAULT, DEFAULT, DEFAULT}, {256, 256, 1, 9}},
+    {D3DRTYPE_VOLUMETEXTURE, D3DFMT_A8R8G8B8, {0, 0, 0, 0}, {1, 1, 1, 1}}
+};
+#undef DEFAULT
+
+enum { MaxLevels = 16 };
+
+// What a texture says of itself. It has no padding, so memcmp compares it.
+struct Description {
+    HRESULT result; // the first failure
+    D3DRESOURCETYPE type;
+    UINT levels;
+    struct Level { UINT width, height, depth; D3DFORMAT format; DWORD usage; D3DPOOL pool; } level[MaxLevels];
+};
+
+static UINT mip(UINT size, UINT level)
+{
+    return size >> level ? size >> level : 1;
+}
+
+static void expect(const struct Request *request, struct Description *out)
+{
+    const struct Size *const size = &request->expected;
+    const BOOL anyFormat = request->format == D3DFMT_UNKNOWN || request->format == (D3DFORMAT)D3DX_DEFAULT;
+    const D3DFORMAT format = anyFormat ? D3DFMT_A8R8G8B8 : request->format;
+    memset(out, 0, sizeof *out);
+    out->result = D3D_OK;
+    out->type = request->type;
+    out->levels = size->levels;
+    for (UINT i = 0; i < size->levels; ++i)
+        out->level[i] = (struct Level){mip(size->width, i), mip(size->height, i), mip(size->depth, i),
+                                       format, 0, D3DPOOL_MANAGED};
+}
+
+static HRESULT create(const struct TextureApi *api, IDirect3DDevice9 *device, const struct Request *request,
+                      union Texture *out)
+{
+    const struct Size *const size = &request->asked;
+    if (request->type == D3DRTYPE_CUBETEXTURE)
+        return api->createCube(device, size->width, size->levels, 0, request->format, D3DPOOL_MANAGED, &out->cube);
+    if (request->type == D3DRTYPE_VOLUMETEXTURE)
+        return api->createVolume(device, size->width, size->height, size->depth, size->levels, 0, request->format,
+                                 D3DPOOL_MANAGED, &out->volume);
+    return api->create(device, size->width, size->height, size->levels, 0, request->format, D3DPOOL_MANAGED,
+                       &out->flat);
+}
+
+static HRESULT describeLevel(union Texture texture, D3DRESOURCETYPE type, UINT level, struct Level *out)
+{
+    HRESULT result;
+    if (type == D3DRTYPE_VOLUMETEXTURE) {
+        D3DVOLUME_DESC volume;
+        result = IDirect3DVolumeTexture9_GetLevelDesc(texture.volume, level, &volume);
+        if (result == D3D_OK)
+            *out = (struct Level){volume.Width, volume.Height, volume.Depth, volume.Format, volume.Usage, volume.Pool};
+    } else {
+        D3DSURFACE_DESC surface;
+        result = type == D3DRTYPE_CUBETEXTURE ? IDirect3DCubeTexture9_GetLevelDesc(texture.cube, level, &surface)
+                                              : IDirect3DTexture9_GetLevelDesc(texture.flat, level, &surface);
+        if (result == D3D_OK)
+            *out = (struct Level){surface.Width, surface.Height, 1, surface.Format, surface.Usage, surface.Pool};
+    }
+    return result;
+}
+
+static void describe(union Texture texture, D3DRESOURCETYPE requested, struct Description *out)
+{
+    out->type = IDirect3DBaseTexture9_GetType(texture.base);
+    out->levels = IDirect3DBaseTexture9_GetLevelCount(texture.base);
+    if (out->type != requested) return; // Its methods are not those of `requested`.
+    for (UINT i = 0; i < out->levels && i < MaxLevels && out->result == D3D_OK; ++i)
+        out->result = describeLevel(texture, requested, i, &out->level[i]);
+}
+
+static void printDescription(const char *name, const struct Description *description)
+{
+    printf("  %s: result %08lx, type %u, %u levels\n", name, (unsigned long)description->result,
+           (UINT)description->type, description->levels);
+    for (UINT i = 0; i < description->levels && i < MaxLevels; ++i) {
+        const struct Level *const level = &description->level[i];
+        printf("    %u: %ux%ux%u, format %u, usage %lx, pool %u\n", i, level->width, level->height, level->depth,
+               (UINT)level->format, (unsigned long)level->usage, (UINT)level->pool);
+    }
+}
+
+// Create the texture with both providers. Returns whether both are as expected, and so alike. The
+// caller releases them in either case.
+static BOOL createBoth(IDirect3DDevice9 *device, const struct Request *request, union Texture textures[Providers])
+{
+    struct Description expected, found[Providers];
+    BOOL same = TRUE;
+    expect(request, &expected);
+    memset(found, 0, sizeof found);
+    for (int i = 0; i < Providers; ++i) {
+        textures[i].base = NULL;
+        found[i].result = create(&textureApi[i], device, request, &textures[i]);
+        if (found[i].result == D3D_OK) {
+            if (textures[i].base) describe(textures[i], request->type, &found[i]);
+            else found[i].result = E_POINTER;
+        }
+        if (memcmp(&found[i], &expected, sizeof expected)) same = FALSE;
+    }
+    if (!same) {
+        const struct Size *const asked = &request->asked;
+        printf("create type %u, format %u, asked for %dx%dx%d, %d levels\n", (UINT)request->type,
+               (UINT)request->format, (int)asked->width, (int)asked->height, (int)asked->depth, (int)asked->levels);
+        printDescription("expected", &expected);
+        for (int i = 0; i < Providers; ++i) printDescription(names[i], &found[i]);
+    }
+    return same;
+}
+
+static void releaseBoth(union Texture textures[Providers])
+{
+    for (int i = 0; i < Providers; ++i)
+        if (textures[i].base) IDirect3DBaseTexture9_Release(textures[i].base);
+}
+
+static UINT compareCreation(IDirect3DDevice9 *device)
+{
+    UINT different = 0;
+    for (UINT i = 0; i < COUNT(requests); ++i) {
+        union Texture textures[Providers];
+        different += !createBoth(device, &requests[i], textures);
+        releaseBoth(textures);
+    }
+    printf("texture creation: %u requests, %u different\n", (UINT)COUNT(requests), different);
+    return different;
+}
+
+static const struct { const char *name; D3DFORMAT format; UINT bytes; } formats[] = {
+    {"A8R8G8B8", D3DFMT_A8R8G8B8, 4}, {"A8B8G8R8", D3DFMT_A8B8G8R8, 4}, {"R5G6B5", D3DFMT_R5G6B5, 2},
+    {"A1R5G5B5", D3DFMT_A1R5G5B5, 2}, {"A4R4G4B4", D3DFMT_A4R4G4B4, 2},
+    {"A16B16G16R16F", D3DFMT_A16B16G16R16F, 8}, {"A32B32G32R32F", D3DFMT_A32B32G32R32F, 16}
+};
+static const struct Size fillSizes[] = {{32, 8, 1, 6}, {13, 5, 1, 4}};
+
+// Enough for all levels of any of fillSizes in any of the formats
+enum { MaxTexels = 512, MaxTexelBytes = 16, MaxTexelReports = 4 };
+
+struct Gradient { FLOAT red; UINT calls; };
+
+// Every component is within [0, 1] if `red` is within [0, 0.25].
+static void WINAPI gradient(D3DXVECTOR4 *color, const D3DXVECTOR2 *center, const D3DXVECTOR2 *size, void *context)
+{
+    struct Gradient *const state = context;
+    ++state->calls;
+    color->x = state->red + 0.75f * center->x;
+    color->y = 0.9f - 0.75f * center->y;
+    color->z = (center->x + center->y + size->x) / 3;
+    color->w = (center->x + size->y) / 2;
+}
+
+// Copy the texels of all levels to `copy`, without the padding of rows. If it is null, set every byte
+// to `preset` instead.
+static HRESULT accessTexels(IDirect3DTexture9 *texture, const struct Size *size, UINT bytes, BYTE *copy, int preset)
+{
+    for (UINT level = 0; level < size->levels; ++level) {
+        const UINT rowBytes = mip(size->width, level) * bytes;
+        D3DLOCKED_RECT locked;
+        HRESULT result = IDirect3DTexture9_LockRect(texture, level, &locked, NULL, copy ? D3DLOCK_READONLY : 0);
+        if (result != D3D_OK) return result;
+        for (UINT y = 0; y < mip(size->height, level); ++y) {
+            BYTE *const row = (BYTE *)locked.pBits + (SIZE_T)y * locked.Pitch;
+            if (copy) {
+                memcpy(copy, row, rowBytes);
+                copy += rowBytes;
+            } else memset(row, preset, rowBytes);
+        }
+        result = IDirect3DTexture9_UnlockRect(texture, level);
+        if (result != D3D_OK) return result;
+    }
+    return D3D_OK;
+}
+
+static void printTexel(const char *name, const BYTE *texel, UINT bytes)
+{
+    printf(" %s ", name);
+    for (UINT i = 0; i < bytes; ++i) printf("%02x", texel[i]);
+}
+
+// Print the first texels that differ and how many do. Returns that number.
+static UINT compareTexels(const struct Size *size, UINT format, const char *nameA, const BYTE *a,
+                          const char *nameB, const BYTE *b)
+{
+    const UINT bytes = formats[format].bytes;
+    UINT total = 0, different = 0;
+    for (UINT level = 0; level < size->levels; ++level)
+        for (UINT y = 0; y < mip(size->height, level); ++y)
+            for (UINT x = 0; x < mip(size->width, level); ++x, ++total, a += bytes, b += bytes) {
+                if (!memcmp(a, b, bytes) || different++ >= MaxTexelReports) continue;
+                printf("fill %s %ux%u, level %u, x %u, y %u, bytes in memory:", formats[format].name, size->width,
+                       size->height, level, x, y);
+                printTexel(nameA, a, bytes);
+                printTexel(nameB, b, bytes);
+                printf("\n");
+            }
+    if (different) printf("fill %s %ux%u, %s and %s: %u of %u texels differ\n", formats[format].name, size->width,
+                          size->height, nameA, nameB, different, total);
+    return different;
+}
+
+// Compute the texels of a float format without the providers' D3DXFillTexture: `right`, and `broken` as
+// Wine 9 stores them. For every channel it visits all lower bytes of the texel too, and shifts a DWORD
+// by their distance in bits. x86 takes that modulo 32, so the channel's low byte is also ORed into the
+// bytes 4, 8 and 12 below it.
+static void expectFloats(const struct Size *size, UINT bytes, FLOAT red, BYTE *right, BYTE *broken)
+{
+    struct Gradient state = {.red = red};
+    const UINT channelBytes = bytes / 4;
+    for (UINT level = 0; level < size->levels; ++level) {
+        const UINT width = mip(size->width, level), height = mip(size->height, level);
+        const D3DXVECTOR2 texelSize = {1.0f / (FLOAT)width, 1.0f / (FLOAT)height};
+        for (UINT y = 0; y < height; ++y)
+            for (UINT x = 0; x < width; ++x, right += bytes, broken += bytes) {
+                const D3DXVECTOR2 center = {((FLOAT)x + 0.5f) / (FLOAT)width, ((FLOAT)y + 0.5f) / (FLOAT)height};
+                D3DXVECTOR4 color;
+                gradient(&color, &center, &texelSize, &state);
+                if (channelBytes == sizeof(FLOAT)) memcpy(right, &color, sizeof color);
+                else {
+                    // Wine's conversion, which compareHalves checks against ours
+                    D3DXFLOAT16 halves[4];
+                    toHalves[Wine](halves, (const FLOAT *)&color, 4);
+                    memcpy(right, halves, sizeof halves);
+                }
+                memcpy(broken, right, bytes);
+                for (UINT low = channelBytes; low < bytes; low += channelBytes)
+                    for (UINT i = low; i >= 4; i -= 4) broken[i - 4] |= right[low];
+            }
+    }
+}
+
+enum Outcome { Different, Alike, KnownBug };
+static UINT knownBugs; // fills that differ by exactly Wine 9's bug, see expectFloats
+
+// Fill both textures and compare them. For float formats ours must also be as computed here, and Wine's
+// either that or, in all texels, what its known bug makes of it.
+static enum Outcome fillBoth(union Texture textures[Providers], const struct Size *size, UINT format, UINT *texels)
+{
+    static BYTE copies[Providers][MaxTexels * MaxTexelBytes];
+    static BYTE right[MaxTexels * MaxTexelBytes], broken[MaxTexels * MaxTexelBytes];
+    // They differ, so that a texel neither provider writes is not alike.
+    static const BYTE presets[Providers] = {0x5a, 0xa5};
+    const UINT bytes = formats[format].bytes;
+    const FLOAT red = 0.04f * (FLOAT)format;
+    UINT total = 0;
+    BOOL valid = TRUE;
+
+    for (UINT level = 0; level < size->levels; ++level) total += mip(size->width, level) * mip(size->height, level);
+    for (int i = 0; i < Providers; ++i) {
+        struct Gradient state = {.red = red};
+        const char *step = "preset";
+        HRESULT result = accessTexels(textures[i].flat, size, bytes, NULL, presets[i]);
+        if (result == D3D_OK) {
+            step = "D3DXFillTexture";
+            result = textureApi[i].fill(textures[i].flat, gradient, &state);
+        }
+        if (result == D3D_OK) {
+            step = "read";
+            result = accessTexels(textures[i].flat, size, bytes, copies[i], 0);
+        }
+        if (result == D3D_OK && state.calls == total) continue;
+        valid = FALSE;
+        printf("fill %s %ux%u, %s: %s result %08lx, %u callbacks, expected %u\n", formats[format].name, size->width,
+               size->height, names[i], step, (unsigned long)result, state.calls, total);
+    }
+    if (!valid) return Different;
+
+    *texels += total;
+    const UINT different = compareTexels(size, format, names[Wine], copies[Wine], names[Ours], copies[Ours]);
+    if (bytes <= 4) return different ? Different : Alike; // not a float format
+
+    expectFloats(size, bytes, red, right, broken);
+    if (compareTexels(size, format, "expected", right, names[Ours], copies[Ours])) return Different;
+    if (!different) return Alike;
+    if (compareTexels(size, format, "Wine 9's bug", broken, names[Wine], copies[Wine])) return Different;
+    printf("fill %s %ux%u: ours is as expected, all of wine's texels are as its known bug makes them\n",
+           formats[format].name, size->width, size->height);
+    return KnownBug;
+}
+
+static UINT compareFills(IDirect3DDevice9 *device)
+{
+    UINT fills = 0, texels = 0, different = 0;
+    enum Outcome previous[COUNT(formats)] = {Different}; // `Different` where there is none to compare with
+    for (UINT i = 0; i < COUNT(fillSizes); ++i)
+        for (UINT format = 0; format < COUNT(formats); ++format) {
+            const struct Request request = {D3DRTYPE_TEXTURE, formats[format].format, fillSizes[i], fillSizes[i]};
+            union Texture textures[Providers];
+            ++fills;
+            enum Outcome outcome = Different;
+            if (createBoth(device, &request, textures)) outcome = fillBoth(textures, &fillSizes[i], format, &texels);
+            releaseBoth(textures);
+            if (outcome != Different && previous[format] != Different && outcome != previous[format]) {
+                printf("fill %s: wine has its known bug for some sizes only\n", formats[format].name);
+                outcome = Different;
+            }
+            if (outcome != Different) previous[format] = outcome;
+            different += outcome == Different;
+            knownBugs += outcome == KnownBug;
+        }
+    printf("texture fills: %u fills, %u texels compared, %u fills with Wine's known bug, %u otherwise different\n",
+           fills, texels, knownBugs, different);
+    return different;
+}
+
+// Releases the device.
+static UINT compareTextures(IDirect3DDevice9 *device)
+{
+    UINT different = compareCreation(device) + compareFills(device);
+    const ULONG references = IDirect3DDevice9_Release(device);
+    if (references) {
+        printf("device: %lu references are left, a provider leaks\n", references);
+        ++different;
+    }
+    DestroyWindow(window);
+    return different;
+}
+
 int main(void)
 {
     // Keep the diagnostics if a provider crashes.
     setvbuf(stdout, NULL, _IONBF, 0);
     const int refused = findProviders();
     if (refused) return refused;
-    const UINT different = compareShaders() + compareHalves();
-    printf("%s\n", different ? "FAIL: the providers differ" : "PASS: the providers agree");
+    UINT different = compareShaders() + compareHalves();
+    if (TEXTURES) {
+        IDirect3DDevice9 *const device = createDevice();
+        if (!device) return 2;
+        different += compareTextures(device);
+    }
+    if (different) printf("FAIL: unexpected results, see above\n");
+    else if (knownBugs) printf("PASS: ours is as expected, but the providers differ by Wine's known bug in %u fills\n",
+                               knownBugs);
+    else printf("PASS: the providers agree\n");
     return different != 0;
 }

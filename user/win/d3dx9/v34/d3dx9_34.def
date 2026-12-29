@@ -1,4 +1,8 @@
 LIBRARY d3dx9_34.dll
 EXPORTS
+    D3DXCreateCubeTexture
+    D3DXCreateTexture
+    D3DXCreateVolumeTexture
+    D3DXFillTexture
     D3DXFloat32To16Array
     D3DXGetShaderInputSemantics
