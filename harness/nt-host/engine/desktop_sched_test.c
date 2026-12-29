@@ -1,8 +1,10 @@
 /* Host regression test of the connected desktop's scheduler. desktop_sched_test.sh
  * extracts it from boot.c into scheduler.inc, and NT's clock interrupt from the pinned
- * ke/time.c into nt_clock.inc. Only what lies around them is imitated: the host's clock
- * and poll, the display and input drivers, and NT's dispatcher. A thread switched to
- * runs on the stack of the one it preempts, until it waits. */
+ * ke/time.c into nt_clock.inc. nt_priority.inc holds the pinned KiComputeNewPriority,
+ * KeSetBasePriorityThread and KeSetPriorityThread. Only what lies around them is
+ * imitated: the host's clock and poll, the display and input drivers, and NT's
+ * dispatcher and its locks. A thread switched to runs on the stack of the one it
+ * preempts, until it waits. */
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +17,7 @@ typedef uint8_t BOOLEAN, UCHAR, KIRQL;
 typedef int8_t SCHAR;
 typedef uint16_t USHORT;
 typedef int32_t LONG, *PLONG;
+typedef LONG KPRIORITY;
 typedef uint32_t ULONG, *PULONG;
 typedef int64_t LONG64, LONGLONG;
 typedef uint64_t ULONG64, ULONGLONG, ULONG_PTR;
@@ -23,9 +26,12 @@ typedef union { struct { ULONG LowPart; LONG HighPart; }; LONGLONG QuadPart; } L
 typedef union { struct { ULONG LowPart, HighPart; }; ULONGLONG QuadPart; } ULARGE_INTEGER;
 typedef union { struct { ULONG LowPart; LONG High1Time, High2Time; }; ULONGLONG QuadPart; } KSYSTEM_TIME;
 typedef struct { USHORT SegCs; UCHAR PreviousMode; ULONG EFlags; } KTRAP_FRAME, *PKTRAP_FRAME;
+typedef struct { SCHAR BasePriority; } KPROCESS, *PKPROCESS;
+typedef struct { PKPROCESS Process; } KAPC_STATE;
 typedef struct {
     ULONG UserTime, KernelTime, ContextSwitches;
-    SCHAR Quantum, QuantumReset, Priority, BasePriority, PriorityDecrement;
+    SCHAR Quantum, QuantumReset, Priority, BasePriority, PriorityDecrement, Saturation;
+    KAPC_STATE ApcState;
     PKTRAP_FRAME TrapFrame;
 } KTHREAD, *PKTHREAD;
 typedef struct { ULONG DpcCount, DpcQueueDepth; } KDPC_DATA;
@@ -41,8 +47,7 @@ typedef struct {
 typedef struct { KSYSTEM_TIME InterruptTime, SystemTime, TickCount; } KUSER_SHARED_DATA;
 typedef struct { ULARGE_INTEGER Time; } KTIMER_TABLE_ENTRY;
 typedef struct { int Type; BOOLEAN State; } KEVENT, *PKEVENT;
-typedef struct { int Pcb; } EPROCESS, *PEPROCESS;
-typedef struct { int Unused; } KAPC_STATE;
+typedef struct { KPROCESS Pcb; } EPROCESS, *PEPROCESS;
 
 #define NTAPI
 #define FASTCALL
@@ -59,7 +64,9 @@ typedef struct { int Unused; } KAPC_STATE;
 #define EFLAGS_V86_MASK 0x20000
 #define CLOCK_QUANTUM_DECREMENT 3
 #define TIMER_TABLE_SIZE 512
+#define LOW_PRIORITY 0
 #define LOW_REALTIME_PRIORITY 16
+#define HIGH_PRIORITY 31
 #define C_ASSERT(e) _Static_assert(e, #e)
 #define UNREFERENCED_PARAMETER(p) (void)(p)
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -79,6 +86,8 @@ enum { NotificationEvent, Executive = 0, KernelMode = 0 };
         } \
     } while (0)
 #define ASSERT CHECK
+#define ASSERT_THREAD(thread) CHECK((thread) == KeGetCurrentThread()) /* All that is needed here. */
+#define ASSERT_IRQL_LESS_OR_EQUAL(level) CHECK(KeGetCurrentIrql() <= (level))
 
 /* ---- NT's state and dispatcher ---- */
 
@@ -88,6 +97,8 @@ typedef struct {
     KTHREAD Tcb;
     BOOLEAN Ready, Attached;
     BOOLEAN Preempted; /* Ready too, but it can only go on once those above it return. */
+    BOOLEAN Again;     /* It does not wait after Run, but is ready for another turn. */
+    unsigned Queued;   /* When it became ready, in the order of all threads. */
     unsigned Runs;
     void (*Run)(void); /* From here until the thread waits again. */
 } THREAD;
@@ -107,8 +118,11 @@ static ULONG64 waiterDue; /* The one NT timer, in interrupt time. Zero when not 
 static ULONG64 expiredAt; /* The tick count when it last expired. */
 static void (*onExpire)(void); /* What else happens in that expiration. */
 static unsigned expirations, quantumEnds, yields;
+static unsigned queued; /* The last place given out in the ready queues. */
 static BOOLEAN apcsDisabled, interruptsMasked;
-static EPROCESS systemProcess;
+static BOOLEAN dispatcherLocked;
+static PKTHREAD lockedThread;
+static EPROCESS systemProcess = { .Pcb = { .BasePriority = 8 } };
 static PEPROCESS PsInitialSystemProcess = &systemProcess;
 static KTRAP_FRAME userTrap = { .SegCs = 0x33, .PreviousMode = 1, .EFlags = 0x202 };
 
@@ -138,7 +152,7 @@ VOID DbgBreakPointWithStatus(ULONG status)
 
 void KeInitializeEvent(PKEVENT event, int type, BOOLEAN state) { *event = (KEVENT){ type, state }; }
 
-void KeStackAttachProcess(int *process, KAPC_STATE *apc)
+void KeStackAttachProcess(PKPROCESS process, KAPC_STATE *apc)
 {
     (void)apc;
     CHECK(process == &systemProcess.Pcb && !current->Attached);
@@ -171,8 +185,55 @@ static void make_ready(THREAD *thread)
 {
     CHECK(thread != current && !thread->Preempted);
     thread->Ready = TRUE;
+    thread->Queued = ++queued;
     update_summary();
 }
+
+/* The locks that NT's priority calls take, and the change they make under them. */
+static THREAD *next_thread(unsigned tail);
+void KeRaiseIrql(KIRQL to, KIRQL *old);
+void KeLowerIrql(KIRQL to);
+
+BOOLEAN KeIsExecutingDpc(void) { return FALSE; }
+
+KIRQL KiAcquireDispatcherLock(void)
+{
+    KIRQL old;
+    CHECK(!dispatcherLocked && !lockedThread && irql <= DISPATCH_LEVEL);
+    KeRaiseIrql(DISPATCH_LEVEL, &old);
+    dispatcherLocked = TRUE;
+    return old;
+}
+
+void KiReleaseDispatcherLock(KIRQL old)
+{
+    CHECK(dispatcherLocked && !lockedThread && irql == DISPATCH_LEVEL);
+    dispatcherLocked = FALSE;
+    KeLowerIrql(old);
+}
+
+void KiAcquireThreadLock(PKTHREAD thread)
+{
+    CHECK(dispatcherLocked && !lockedThread);
+    lockedThread = thread;
+}
+
+void KiReleaseThreadLock(PKTHREAD thread)
+{
+    CHECK(dispatcherLocked && lockedThread == thread);
+    lockedThread = NULL;
+}
+
+/* Only for the running thread. One that is now above it preempts as the lock goes. */
+void FASTCALL KiSetPriorityThread(PKTHREAD thread, KPRIORITY priority)
+{
+    CHECK(dispatcherLocked && lockedThread == thread && thread == KeGetCurrentThread());
+    CHECK(priority >= LOW_PRIORITY && priority <= HIGH_PRIORITY);
+    thread->Priority = (SCHAR)priority;
+    if (next_thread(0)) dispatchRequested = TRUE;
+}
+
+#include "nt_priority.inc"
 
 /* As in KiTimerExpiration: from the requested hand to the current one. */
 static void expire_timers(void)
@@ -192,13 +253,15 @@ static void expire_timers(void)
     }
 }
 
-/* A higher priority preempts at once, an equal one only at the quantum's end. */
-static THREAD *next_thread(BOOLEAN quantumEnd)
+/* A higher priority preempts at once. An equal one only gets a turn that the current
+ * thread gave up, by its quantum's end or a yield, and only if it was ready before the
+ * current thread took its place at the tail. Zero if it gave up none. */
+static THREAD *next_thread(unsigned tail)
 {
     THREAD *best = NULL;
     for (unsigned i = 0; i < sizeof(threads) / sizeof(threads[0]); ++i) {
         THREAD *t = threads[i];
-        if (t != current && t->Ready && t->Tcb.Priority + quantumEnd > current->Tcb.Priority &&
+        if (t != current && t->Ready && t->Tcb.Priority + (t->Queued < tail) > current->Tcb.Priority &&
             (!best || t->Tcb.Priority > best->Tcb.Priority)) best = t;
     }
     return best;
@@ -218,23 +281,28 @@ static void run_thread(THREAD *next)
     CHECK(current == next && irql == PASSIVE_LEVEL);
     current = preempted;
     preempted->Preempted = FALSE;
+    if (next->Again) make_ready(next);
     update_summary();
     ++preempted->Tcb.ContextSwitches;
 }
 
-/* As NT's: whoever is ready runs, even at a lower priority, and the caller gets a new
- * quantum behind its peers. It does not judge whether the caller should have called. */
+/* As NT's: whoever is ready above priority zero runs, even at a lower priority than the
+ * caller's. That one loses a level of any boost, and gets a new quantum behind its peers.
+ * It does not judge whether the caller should have called. */
 LONG NtYieldExecution(void)
 {
     CHECK(irql == PASSIVE_LEVEL && !dispatchRequested);
     ++yields;
     THREAD *next = NULL;
     for (unsigned i = 0; i < sizeof(threads) / sizeof(threads[0]); ++i)
-        if (threads[i]->Ready && (!next || threads[i]->Tcb.Priority > next->Tcb.Priority)) next = threads[i];
+        if (threads[i]->Ready && threads[i]->Tcb.Priority > LOW_PRIORITY &&
+            (!next || threads[i]->Tcb.Priority > next->Tcb.Priority)) next = threads[i];
     if (!next) return 0x40000024; /* STATUS_NO_YIELD_PERFORMED */
     current->Tcb.Quantum = current->Tcb.QuantumReset;
+    current->Tcb.Priority = KiComputeNewPriority(&current->Tcb, 1);
+    const unsigned tail = ++queued;
     do run_thread(next);
-    while ((next = next_thread(TRUE)));
+    while ((next = next_thread(tail)));
     return 0;
 }
 
@@ -253,13 +321,15 @@ void KeLowerIrql(KIRQL to)
         dispatchRequested = FALSE;
         irql = DISPATCH_LEVEL;
         if (prcb.TimerRequest) expire_timers();
-        BOOLEAN quantumEnd = prcb.QuantumEnd;
-        prcb.QuantumEnd = FALSE;
-        if (quantumEnd) {
+        unsigned tail = 0;
+        if (prcb.QuantumEnd) { /* As in KiQuantumEnd. */
+            prcb.QuantumEnd = FALSE;
             ++quantumEnds;
             current->Tcb.Quantum = current->Tcb.QuantumReset;
+            current->Tcb.Priority = KiComputeNewPriority(&current->Tcb, 1);
+            tail = ++queued;
         }
-        for (THREAD *next; (next = next_thread(quantumEnd));) run_thread(next);
+        for (THREAD *next; (next = next_thread(tail));) run_thread(next);
         irql = to;
     }
 }
@@ -268,10 +338,10 @@ void KeLowerIrql(KIRQL to)
 
 enum { MOST = 64 };
 static LONG64 origin, micros; /* The host's clock at reset, and now. */
-static struct { LONG64 At, Word; } script[2]; /* Input to come. */
+static struct { LONG64 At, Word; } script[MOST]; /* Input to come. */
 static unsigned scripted, taken;
 static unsigned reads, polls, presents, inputs, parks;
-static ULONG delays[MOST], presentedAt[MOST], input[MOST];
+static ULONG delays[MOST], polledAt[MOST], presentedAt[MOST], input[MOST];
 static BOOLEAN programExited;
 
 static ULONG host_elapsed(void) { return (ULONG)((micros - origin) / 1000); }
@@ -289,6 +359,7 @@ LONG64 RbtCall(ULONG word)
 {
     ULONG delay = word & 0xff;
     CHECK(word - delay == 0x39000100u && irql == PASSIVE_LEVEL && polls < MOST);
+    polledAt[polls] = host_elapsed();
     delays[polls++] = delay;
     LONG64 until = micros + delay * 1000ll;
     if (taken < scripted && script[taken].At <= until) {
@@ -362,7 +433,8 @@ static PKTRAP_FRAME stopTrap; /* What stop passes. */
 static THREAD new_thread(SCHAR priority)
 {
     return (THREAD){ .Tcb = { .Quantum = QUANTUM, .QuantumReset = QUANTUM, .Priority = priority,
-                              .BasePriority = priority, .TrapFrame = &userTrap } };
+                              .BasePriority = priority, .ApcState = { &systemProcess.Pcb },
+                              .TrapFrame = &userTrap } };
 }
 
 /* Open a rootless desktop, refreshed every 33 ms, between two of the host's ms. */
@@ -385,7 +457,8 @@ static void reset(ULONG hostMs, ULONG hand, THREAD *running)
     apcsDisabled = interruptsMasked = FALSE;
     onExpire = NULL;
     expiredAt = 0;
-    yields = 0;
+    yields = queued = 0;
+    CHECK(!dispatcherLocked && !lockedThread);
     irql = PASSIVE_LEVEL;
     dispatchRequested = programExited = FALSE;
     waiterDue = 0;
@@ -405,6 +478,7 @@ static ULONG at(ULONG ms)
 
 static void script_input(ULONG ms, LONG64 word)
 {
+    CHECK(scripted < MOST);
     script[scripted].At = origin + ms * 1000ll;
     script[scripted++].Word = word;
 }
@@ -845,6 +919,196 @@ static void test_closing(void)
     CHECK(polls == 1);
 }
 
+/* What the pump did before desktop_lower: only its dynamic priority. */
+static void lower_dynamic(void) { KeSetPriorityThread(KeGetCurrentThread(), LOW_PRIORITY + 1); }
+
+/* The pump's thread starts with the System process's base priority and the given dynamic
+ * one, is lowered, and takes six ticks, three quanta. A normal client's timer expires on
+ * the fifth, inside the last quantum. Returns how many ticks later the client runs. */
+static ULONG pump_wake(void (*lower)(void), SCHAR initial, SCHAR base)
+{
+    enum { WAKE = 5, TICKS = 6 };
+    reset(5000, 100, &boot);
+    boot.Tcb.BasePriority = systemProcess.Pcb.BasePriority;
+    boot.Tcb.Priority = initial;
+    waiter.Tcb.Priority = waiter.Tcb.BasePriority = 8;
+    waiter.Run = note_wake;
+    wokeAt = 0;
+    lower();
+    CHECK(boot.Tcb.Priority == 1 && boot.Tcb.BasePriority == base && irql == PASSIVE_LEVEL);
+    set_timer(WAKE * 10000ull - 5000);
+    for (ULONG ms = 1; ms <= TICKS; ++ms) {
+        desktop_advance(at(ms));
+        desktop_ticks(&kernelTrap);
+        CHECK(boot.Tcb.Priority == (ms < 2 ? 1 : base) && boot.Tcb.BasePriority == base);
+    }
+    check_ticks(TICKS);
+    CHECK(quantumEnds == 3 && expirations == 1 && expiredAt == startTick + WAKE && waiter.Runs == 1);
+    CHECK(!yields && !polls);
+    return (ULONG)(wokeAt - WAKE);
+}
+
+static void test_pump_priority(void)
+{
+    static const SCHAR initial[] = { 1, 8, 10 }; /* Lowered before, normal and boosted. */
+    ULONG dynamic = 0, based = 0;
+    for (unsigned i = 0; i < sizeof(initial) / sizeof(initial[0]); ++i) {
+        const ULONG before = pump_wake(lower_dynamic, initial[i], 8), after = pump_wake(desktop_lower, initial[i], 1);
+        CHECK(before == 1 && !after);
+        dynamic += before;
+        based += after;
+    }
+    printf("wake over the pump (%s): %u ticks late in all over 3 with the dynamic priority alone, %u with the base\n",
+           RBT_NT_ASYNC ? "async" : "sync", dynamic, based);
+
+    /* A later boost wears off, one level each quantum, down to the pump's own base. */
+    reset(5000, 100, &boot);
+    boot.Tcb.Priority = 3;
+    for (ULONG ms = 1; ms <= 8; ++ms) {
+        desktop_advance(at(ms));
+        desktop_ticks(&kernelTrap);
+        CHECK(boot.Tcb.Priority == (ms < 2 ? 3 : ms < 4 ? 2 : 1));
+    }
+
+    /* A client that was ready below the pump runs as soon as the pump is lowered. */
+    reset(5000, 100, &boot);
+    boot.Tcb.Priority = 10;
+    boot.Tcb.BasePriority = 8;
+    make_ready(&client);
+    CHECK(!client.Runs);
+    desktop_lower();
+    CHECK(client.Runs == 1 && boot.Tcb.Priority == 1 && boot.Tcb.BasePriority == 1 && !yields);
+}
+
+static unsigned pollsAtWake;
+static void note_ready(void)
+{
+    note_wake();
+    pollsAtWake = polls;
+}
+
+static void exit_after_input(void)
+{
+    CHECK(inputs == 1 && input[0] == 0x01000041 && !polls);
+    exit_program();
+}
+
+/* A turn of one ms. The program exits at the end of the 40th. */
+static void compute(void)
+{
+    micros += 1000;
+    if (host_elapsed() >= 40) exit_program();
+}
+
+/* The host never waits while a thread is ready that the pump can let run. */
+static void test_ready_pump(void)
+{
+    /* A client of the pump's own priority, ready from the start. Nothing is due. */
+    reset(5000, 100, &boot);
+    worker.Tcb.Priority = worker.Tcb.BasePriority = 1;
+    worker.Run = note_ready;
+    make_ready(&worker);
+    script_input(20, DESKTOP_CLOSE);
+    desktop_run();
+    check_ticks(20);
+    CHECK(worker.Runs == 1 && yields == 1 && !wokeAt && !pollsAtWake);
+    CHECK(polls == 1 && delays[0] == 33 && !presents);
+
+    /* A timer wakes a client under a boosted pump: first by the ticks that the pump finds
+     * owed as it starts, then by those of its own timed wait. */
+    for (unsigned waited = 0; waited < 2; ++waited) {
+        reset(5000, 100, &boot);
+        boot.Tcb.Priority = 10;
+        waiter.Tcb.Priority = waiter.Tcb.BasePriority = 8;
+        waiter.Run = note_ready;
+        set_timer(25000);
+        if (!waited) at(3);
+        script_input(20, DESKTOP_CLOSE);
+        desktop_run();
+        check_ticks(20);
+        CHECK(waiter.Runs == 1 && yields == 1 && wokeAt == 3 && pollsAtWake == waited);
+        CHECK(polls == waited + 1 && delays[waited] == 30 && polledAt[waited] == 3);
+        CHECK((!waited || delays[0] == 3) && !presents);
+    }
+
+    /* If that client is the program and exits, the pump closes without any poll. */
+    reset(5000, 100, &boot);
+    worker.Run = exit_program;
+    boot.Tcb.Priority = 9;
+    make_ready(&worker);
+    desktop_run();
+    check_ticks(0);
+    CHECK(worker.Runs == 1 && yields == 1 && !polls);
+    CHECK(desktop.State == DESKTOP_CLOSING && inputs == 1 && input[0] == 0x05000000);
+
+    /* An exit already signaled is delivered first, and then nobody else needs a turn. */
+    reset(5000, 100, &boot);
+    worker.Tcb.Priority = worker.Tcb.BasePriority = 1;
+    make_ready(&worker);
+    programExited = TRUE;
+    desktop_run();
+    CHECK(!worker.Runs && !yields && !polls && inputs == 1 && input[0] == 0x05000000);
+
+    /* So is input already taken from the host. */
+    reset(5000, 100, &boot);
+    worker.Tcb.Priority = worker.Tcb.BasePriority = 1;
+    worker.Run = exit_after_input;
+    make_ready(&worker);
+    desktop.Event = 0x01000041;
+    desktop_run();
+    CHECK(worker.Runs == 1 && yields == 1 && !polls && inputs == 2 && input[1] == 0x05000000);
+
+    /* A client that is always ready takes turns with the pump, which keeps its cadence and
+     * its refreshes, without and with input, and never waits. All input comes at 10 ms and
+     * is taken in order from 16 ms on. Each pump polls until the first empty answer, or
+     * until its burst is full, and then does not look again before the next one. */
+    static const struct { unsigned Words, Polls[4], Presents; ULONG At[2]; } loads[] = {
+        { 0, { 1, 1, 1, 1 }, 1, { 33 } },
+        { 1, { 1, 2, 1, 1 }, 2, { 24, 32 } },
+        { 2, { 1, 3, 1, 1 }, 2, { 24, 32 } }, /* A key's press and release. */
+        { DESKTOP_BURST, { 1, DESKTOP_BURST, 1, 1 }, 2, { 24, 32 } },
+        /* Later input puts the frame after it off, until the usual refresh. */
+        { 2 * DESKTOP_BURST + 1, { 1, DESKTOP_BURST, DESKTOP_BURST, 2 }, 1, { 33 } },
+    };
+    for (unsigned n = 0; n < sizeof(loads) / sizeof(loads[0]); ++n) {
+        const unsigned typed = loads[n].Words;
+        ULONG words[MOST] = { 0 };
+        for (unsigned i = 0; i < typed; ++i) words[i] = 0x02000000 + i; /* Pointer motion. */
+        if (typed == 1) words[0] = 0x01000041;
+        if (typed == 2) words[0] = 0x01010041, words[1] = 0x01000041;
+        reset(5000, 100, &boot);
+        worker.Tcb.Priority = worker.Tcb.BasePriority = 1;
+        worker.Run = compute;
+        worker.Again = TRUE;
+        make_ready(&worker);
+        for (unsigned i = 0; i < typed; ++i) script_input(10, words[i]);
+        desktop_run();
+        check_ticks(40);
+        CHECK(worker.Runs == 40 && yields == 40 && !quantumEnds);
+        unsigned polled = 0;
+        for (unsigned pump = 0; pump < 4; ++pump)
+            for (unsigned i = 0; i < loads[n].Polls[pump]; ++i, ++polled)
+                CHECK(polled < polls && !delays[polled] && polledAt[polled] == (pump + 1) * DESKTOP_CADENCE);
+        CHECK(polls == polled && taken == typed);
+        CHECK(inputs == typed + 1 && input[typed] == 0x05000000);
+        for (unsigned i = 0; i < typed; ++i) CHECK(input[i] == words[i]);
+        CHECK(presents == loads[n].Presents);
+        for (unsigned i = 0; i < presents; ++i) CHECK(presentedAt[i] == loads[n].At[i]);
+    }
+
+    /* Alone, or with only idle work ready, it waits in the host and never yields. */
+    for (unsigned idleWork = 0; idleWork < 2; ++idleWork) {
+        reset(5000, 100, &boot);
+        worker.Tcb.Priority = worker.Tcb.BasePriority = 0;
+        if (idleWork) make_ready(&worker);
+        script_input(40, DESKTOP_CLOSE);
+        desktop_run();
+        check_ticks(40);
+        CHECK(!worker.Runs && !yields && polls == 2 && delays[0] == 33 && delays[1] == 33);
+        CHECK(reads == 4 && presents == 1 && presentedAt[0] == 33);
+    }
+}
+
 int main(void)
 {
     test_quantum();
@@ -858,6 +1122,8 @@ int main(void)
     test_idle();
     test_input();
     test_closing();
+    test_pump_priority();
+    test_ready_pump();
     printf("PASS: desktop scheduler over NT's clock interrupt (%s)\n", RBT_NT_ASYNC ? "async" : "sync");
     return 0;
 }

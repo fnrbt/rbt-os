@@ -169,17 +169,17 @@ extern VOID FASTCALL KeUpdateSystemTime(PKTRAP_FRAME, ULONG, KIRQL);
 #define DESKTOP_TICK       10000u      /* One clock interrupt, 1 ms, in units of 100 ns. */
 #define DESKTOP_POLL       0x39000100u /* | milliseconds to wait */
 #define DESKTOP_CLOSE      0x06000000
-#define DESKTOP_CADENCE    8u /* Least time between a client's pumps, in ms. */
+#define DESKTOP_CADENCE    8u /* Time between pumps while a thread is ready, in ms. */
 #define DESKTOP_BURST      8u /* Most input events in one of them. */
 #define DESKTOP_FRAME      8u /* From input, or a frame, to a post-input frame, in ms. */
 
 enum { DESKTOP_IDLE, DESKTOP_OPEN, DESKTOP_CLOSING };
 
 /* The connected desktop's clock, input and refresh state. The boot thread's
- * pump runs only when nothing else is ready, so a client that never waits also
- * pumps, from RbtDesktopSafePoint. There is one hosted CPU, and threads switch
- * only where NT dispatches: plain code between two such points is atomic.
- * Commit each change here before anything that can dispatch. A pump that is
+ * pump runs below every normal thread, so a client that never waits also pumps,
+ * from RbtDesktopCollected and RbtDesktopSafePoint. There is one hosted CPU, and
+ * threads switch only where NT dispatches: plain code between two such points is
+ * atomic. Commit each change here before anything that can dispatch. A pump that is
  * switched out then leaves nothing that the next one cannot finish. */
 static struct {
     volatile ULONG State;
@@ -321,6 +321,13 @@ static BOOLEAN desktop_step(ULONG delay)
     return TRUE;
 }
 
+/* Take queued input without waiting, until a poll finds none, the desktop closes
+ * or the burst is full. With no input this is a single poll. */
+static VOID desktop_burst(VOID)
+{
+    for (ULONG i = 0; i < DESKTOP_BURST && desktop_step(0); ++i) {}
+}
+
 static BOOLEAN desktop_frame_due(VOID)
 {
     return desktop.Frames && desktop_since(desktop.Moved) >= DESKTOP_FRAME;
@@ -408,19 +415,49 @@ static ULONG desktop_delay(VOID)
     return wait;
 }
 
+/* The ready priorities from this one up. Bit zero is this one. */
+static ULONG desktop_peers(ULONG priority)
+{
+    return *(volatile ULONG *)&KeGetCurrentPrcb()->ReadySummary >> priority;
+}
+
+/* Put the calling System thread below every normal thread, for good. The dynamic
+ * priority alone would not last: at the end of each quantum NT raises it back to
+ * at least the base priority. The base is set relative to the process's. A boost
+ * outlasts that, so drop it too. */
+static VOID desktop_lower(VOID)
+{
+    PKTHREAD thread = KeGetCurrentThread();
+    KeSetBasePriorityThread(thread, LOW_PRIORITY + 1 - PsInitialSystemProcess->Pcb.BasePriority);
+    if (thread->Priority > LOW_PRIORITY + 1) KeSetPriorityThread(thread, LOW_PRIORITY + 1);
+}
+
 /* The boot thread's pump. Returns once the desktop is closing, whichever thread
  * received that event, or once the external program has exited. */
 static VOID desktop_run(VOID)
 {
     while (desktop.State == DESKTOP_OPEN) {
+        desktop_advance(desktop_clock());
+        BOOLEAN ticked = desktop_ticks(&kernelTrap);
 #ifdef RBT_NT_EXTERNAL
         application_poll();
 #endif
+        /* A wait in the host stops every NT thread. While one is ready, at this
+         * thread's priority or below a boost of it, only do what is due, without
+         * waiting, and let NT choose who runs. Then start over with a current
+         * clock. Priority zero is left out: it is for idle work. */
+        if (desktop_peers(LOW_PRIORITY + 1)) {
+            /* An event already taken from the host goes alone, without a poll. */
+            if (desktop.Event) desktop_step(0);
+            else if (desktop_since(desktop.Pumped) >= DESKTOP_CADENCE || desktop_frame_due()) desktop_burst();
+            desktop_refresh();
+            if (desktop.State == DESKTOP_OPEN && desktop_peers(LOW_PRIORITY + 1)) NtYieldExecution();
+            continue;
+        }
         /* Any tick may have let other threads run, for any length of time. Then
          * only look for input, and come back with a current clock. Wait only if
          * nothing can have changed since the clock was read. */
-        desktop_advance(desktop_clock());
-        desktop_step(desktop_ticks(&kernelTrap) ? 0 : desktop_delay());
+        desktop_step(ticked ? 0 : desktop_delay());
         desktop_refresh();
     }
 }
@@ -443,7 +480,7 @@ static VOID desktop_safe_point(BOOLEAN fresh)
         KeStackAttachProcess(&PsInitialSystemProcess->Pcb, &apc);
         /* A frame already due goes first: more input would put it off again. */
         desktop_refresh();
-        for (ULONG i = 0; i < DESKTOP_BURST && desktop_step(0); ++i) {}
+        desktop_burst();
         desktop_refresh();
         KeUnstackDetachProcess(&apc);
     }
@@ -479,12 +516,6 @@ static ULONG desktop_turn(PKTRAP_FRAME trap)
     if (priority <= 0 || priority >= LOW_REALTIME_PRIORITY || priority != thread->BasePriority ||
         thread->PriorityDecrement || KeGetCurrentPrcb()->NextThread) return 0;
     return (ULONG)priority;
-}
-
-/* The ready priorities from this one up. Bit zero is this one. */
-static ULONG desktop_peers(ULONG priority)
-{
-    return *(volatile ULONG *)&KeGetCurrentPrcb()->ReadySummary >> priority;
 }
 
 /* Called once by a client's own thread for each run that has ended, so that no
@@ -679,7 +710,7 @@ VOID NTAPI RbtPhaseOne(PVOID context)
                 RL_PACK rl_pack = *(RL_PACK const *)0x8000e00220ULL;
                 if (rootlessMode && !rl_pack) exit_instance(106);
                 /* The input and graphics threads run ahead of this pump. */
-                KeSetPriorityThread(KeGetCurrentThread(), LOW_PRIORITY + 1);
+                desktop_lower();
                 if (rootlessMode) publish_rootless(display, rl_pack, width, height);
                 if (!(rootlessMode ? RbtRefreshRootless() : RbtPresentVideo(display))) exit_instance(75);
                 if (RbtCall(0x0ce70000 | identity)) exit_instance(98);
