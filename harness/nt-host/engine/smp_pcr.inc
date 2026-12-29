@@ -4,8 +4,9 @@
  *
  * The includer opens <ntoskrnl.h> and <debug.h>, with CONFIG_SMP, and declares
  *   static DECLSPEC_NORETURN VOID smp_stop(PCSTR file, ULONG line, PCSTR what);
- * smp_pcr_test.sh extracts, unmodified, smp_pcr_upstream.inc from the pinned sources and
- * smp_pcr_drain.inc from interrupts.c.
+ * smp_pcr_test.sh extracts smp_pcr_upstream.inc and smp_pcr_switch.inc from the pinned
+ * sources, and smp_pcr_drain.inc from interrupts.c. It drops one DECLSPEC_NORETURN and makes
+ * one inline function static; the bodies are unmodified.
  *
  * One host thread plays every processor in turn. The "current" processor is an explicit
  * pointer, so neither GS nor FS is ever read or changed. What is replaced is only what
@@ -15,7 +16,8 @@
  * processor runs out of threads, and never clears them. smp_refresh_idle recomputes both
  * from the PRCBs, before every choice of a processor and after every scheduling step.
  *
- * It stops where NT would switch threads: a standby thread stays in NextThread, and a
+ * It stops at the hardware. The pinned idle loop makes a standby thread Running, and the
+ * pinned KiSwapContextResume does its bookkeeping, but no stack, root or TEB is loaded. A
  * delivered interrupt reaches a checked boundary, not KiDpcInterruptHandler or KiDeliverApc. */
 #ifndef CONFIG_SMP
 #error "smp_pcr.inc requires CONFIG_SMP for every pinned function"
@@ -74,7 +76,6 @@ SMP_FORBID(KiThreadStartup);
 SMP_FORBID(KiInvalidSystemThreadStartupExit);
 SMP_FORBID(KiUserThreadStartupExit);
 SMP_FORBID(KiServiceExit3);
-SMP_FORBID(KeContextToTrapFrame);
 SMP_FORBID(KiSuspendNop);
 SMP_FORBID(KiSuspendRundown);
 SMP_FORBID(KiSuspendThread);
@@ -218,6 +219,9 @@ static VOID smp_hal_send(KAFFINITY targets, KIRQL level);
 #define KiInsertDeferredReadyList SmpInsertDeferredReadyList
 
 static ULONG smp_select_next_processor(PKTHREAD thread);
+
+/* What the thread constructors read as SharedUserData. Zero: no XState features. */
+static KUSER_SHARED_DATA smp_shared_data;
 
 #include "smp_pcr_upstream.inc"
 
@@ -429,6 +433,198 @@ static VOID smp_drain(VOID)
     smp_delivered.Count = 0;
     drain();
     SMP_REQUIRE(smp_unlocked() && smp_current()->Irql == irql);
+}
+
+/* ---- From standby to running ---- */
+
+/* The switch under way on the selected processor, and what the pinned code asked of the
+ * hardware. The requests are checked and counted, never carried out. */
+static struct {
+    PKTHREAD Old, New;
+    BOOLEAN Reached, Bypass;
+    ULONG Roots, Tebs;
+} smp_switch;
+
+static VOID smp_enable(VOID)
+{
+    /* Really enabling interrupts would deliver these. */
+    SMP_REQUIRE(!SMP_IRR(smp_current()));
+    SMP_MASKED(smp_current()) = 0;
+}
+
+static KIRQL smp_raise(KIRQL level)
+{
+    PKIPCR pcr = smp_current();
+    const KIRQL old = pcr->Irql;
+    SMP_REQUIRE(level >= old);
+    pcr->Irql = level;
+    return old;
+}
+
+/* Stands where the idle loop calls KiSwapContext. */
+static VOID smp_reach_switch(KIRQL bypass, PKTHREAD old)
+{
+    PKIPCR pcr = smp_current();
+    SMP_REQUIRE(!smp_switch.Reached && bypass == APC_LEVEL && old == smp_switch.Old);
+    SMP_REQUIRE(pcr->Prcb.CurrentThread == smp_switch.New && !pcr->Prcb.NextThread);
+    SMP_REQUIRE(smp_switch.New->State == Running && pcr->Irql == SYNCH_LEVEL && !SMP_MASKED(pcr));
+    smp_switch.Bypass = bypass;
+    smp_switch.Reached = TRUE;
+}
+
+static VOID smp_observe_root(ULONG_PTR root)
+{
+    SMP_REQUIRE(smp_switch.Reached && root == smp_switch.New->ApcState.Process->DirectoryTableBase[0]);
+    ++smp_switch.Roots;
+}
+
+static VOID smp_observe_teb(ULONG msr, ULONG64 teb)
+{
+    SMP_REQUIRE(smp_switch.Reached && msr == MSR_GS_SWAP && teb == (ULONG_PTR)smp_switch.New->Teb);
+    ++smp_switch.Tebs;
+}
+
+#define SMP_OUT_OF_SCOPE(name) smp_stop(__FILE__, __LINE__, name " is out of scope")
+#undef _enable
+#undef KfRaiseIrql
+#undef KeLowerIrql
+#undef KiSwapContext
+#undef KiRetireDpcList
+#undef HalClearSoftwareInterrupt
+#undef HalRequestSoftwareInterrupt
+#undef KiSaveXState
+#undef KiRestoreXState
+#undef __writecr3
+#undef __writemsr
+#define _enable() smp_enable()
+#define KfRaiseIrql(level) smp_raise(level)
+#define KeLowerIrql(level) SMP_OUT_OF_SCOPE("KeLowerIrql")
+#define KiSwapContext(bypass, old) do { smp_reach_switch((bypass), (old)); return; } while (0)
+#define KiRetireDpcList(prcb) SMP_OUT_OF_SCOPE("KiRetireDpcList")
+#define HalClearSoftwareInterrupt(level) SMP_OUT_OF_SCOPE("HalClearSoftwareInterrupt")
+#define HalRequestSoftwareInterrupt(level) SMP_OUT_OF_SCOPE("HalRequestSoftwareInterrupt")
+#define KiSaveXState(area, mask) SMP_OUT_OF_SCOPE("KiSaveXState")
+#define KiRestoreXState(area, mask) SMP_OUT_OF_SCOPE("KiRestoreXState")
+#define __writecr3(root) smp_observe_root(root)
+#define __writemsr(msr, value) smp_observe_teb((msr), (value))
+#include "smp_pcr_switch.inc"
+#undef KiSwapContext
+#undef __writecr3
+#undef __writemsr
+
+/* The selected idle processor takes its standby thread, which belongs to another process.
+ * It is left at SYNCH_LEVEL, as after KiSwapContextResume. */
+static VOID smp_run_standby(VOID)
+{
+    PKIPCR pcr = smp_current();
+    PKPRCB prcb = &pcr->Prcb;
+    PKTHREAD old = prcb->IdleThread, next = prcb->NextThread;
+    SMP_REQUIRE(smp_unlocked() && pcr->Irql == PASSIVE_LEVEL && !SMP_IRR(pcr));
+    SMP_REQUIRE(prcb->CurrentThread == old && next && next->State == Standby && next->Teb);
+    SMP_REQUIRE(old->ApcState.Process != next->ApcState.Process);
+    const ULONG switches = next->ContextSwitches;
+
+    memset(&smp_switch, 0, sizeof(smp_switch));
+    smp_switch.Old = old;
+    smp_switch.New = next;
+    pcr->Irql = DISPATCH_LEVEL; /* Where the idle loop runs. */
+    smp_idle_until_switch();
+    SMP_REQUIRE(smp_switch.Reached);
+    SMP_REQUIRE(!KiSwapContextResume(smp_switch.Bypass, old, next));
+
+    SMP_REQUIRE(smp_switch.Roots == 1 && smp_switch.Tebs == 1);
+    SMP_REQUIRE(next->ContextSwitches == switches + 1 && !old->SwapBusy);
+    SMP_REQUIRE(pcr->TssBase->Rsp0 == (ULONG_PTR)next->InitialStack);
+    SMP_REQUIRE(prcb->RspBase == (ULONG_PTR)next->InitialStack && (PVOID)pcr->NtTib.Self == next->Teb);
+    SMP_REQUIRE(smp_unlocked() && pcr->Irql == SYNCH_LEVEL);
+}
+
+/* What the pinned switch omits: move this processor from one process's ActiveProcessors to
+ * the other's. For a thread switch only. Attaching updates the masks itself. */
+static VOID smp_transfer_membership(PKPROCESS old, PKPROCESS next)
+{
+    const KAFFINITY self = KeGetCurrentPrcb()->SetMember;
+    SMP_REQUIRE(smp_unlocked() && old != next);
+    SMP_REQUIRE((old->ActiveProcessors & self) && !(next->ActiveProcessors & self));
+    old->ActiveProcessors &= ~self;
+    next->ActiveProcessors |= self;
+}
+
+/* ---- May this pair return together? ---- */
+
+/* Two threads of one process, thread n on processor n, as they were when prepared. The
+ * caller keeps all three objects alive. This carries no authority: it is no gate ticket
+ * and issues no job. */
+typedef struct {
+    PEPROCESS Process;
+    PETHREAD Thread[SMP_PROCESSORS];
+    ULONG Switches[SMP_PROCESSORS];
+    BOOLEAN Cancelled; /* Final. Prepare another. */
+} SMP_PAIR;
+
+static BOOLEAN smp_member_eligible(const SMP_PAIR *pair, ULONG n)
+{
+    PKPROCESS process = &pair->Process->Pcb;
+    PETHREAD owner = pair->Thread[n];
+    PKTHREAD thread = &owner->Tcb;
+    PKPRCB prcb = KiProcessorBlock[n];
+    PKIPCR pcr = smp_pcr(n);
+    const KAFFINITY self = prcb->SetMember;
+    const ULONG_PTR stack = (ULONG_PTR)thread->InitialStack;
+
+    /* Still the same run of the same thread, here. */
+    if (pcr->CurrentPrcb != prcb || prcb->Number != n || prcb->CurrentThread != thread ||
+        thread->State != Running || thread->NextProcessor != n || thread->SwapBusy ||
+        thread->Preempted || thread->ContextSwitches != pair->Switches[n]) return FALSE;
+    /* In its own process, not attached. */
+    if (owner->ThreadsProcess != pair->Process || thread->ApcState.Process != process ||
+        thread->Process != process || thread->ApcStateIndex != OriginalApcEnvironment) return FALSE;
+    if (!(self & KeActiveProcessors & process->ActiveProcessors & process->Affinity &
+          thread->Affinity & thread->UserAffinity) || thread->SystemAffinityActive) return FALSE;
+    /* The processor has this thread's stack and TEB selected. */
+    if (pcr->TssBase->Rsp0 != stack || prcb->RspBase != stack ||
+        stack <= (ULONG_PTR)thread->StackLimit || stack > (ULONG_PTR)thread->StackBase ||
+        !thread->Teb || (PVOID)pcr->NtTib.Self != thread->Teb) return FALSE;
+    /* Nothing is waiting for the processor. */
+    if (pcr->Irql != PASSIVE_LEVEL || SMP_MASKED(pcr) || SMP_IRR(pcr) || prcb->NextThread ||
+        prcb->DeferredReadyListHead.Next || (ULONG64)prcb->ReadySummary >> (thread->Priority + 1) ||
+        prcb->QuantumEnd || prcb->TimerRequest || prcb->DpcRoutineActive || prcb->DpcThreadActive ||
+        prcb->DpcInterruptRequested || prcb->DpcThreadRequested ||
+        prcb->DpcData[0].DpcQueueDepth || prcb->DpcData[1].DpcQueueDepth) return FALSE;
+    /* Nor for the thread. The lists count even if no flag announces them. */
+    if (thread->ThreadLock || thread->ApcQueueLock || thread->CombinedApcDisable ||
+        thread->ApcState.KernelApcInProgress || thread->ApcState.KernelApcPending ||
+        thread->ApcState.UserApcPending || !thread->ApcQueueable ||
+        !IsListEmpty(&thread->ApcState.ApcListHead[KernelMode]) ||
+        !IsListEmpty(&thread->ApcState.ApcListHead[UserMode])) return FALSE;
+    /* A live user thread, outside any service or callback. */
+    return thread->PreviousMode == UserMode && !thread->TrapFrame && !thread->CallbackStack &&
+           !thread->SuspendCount && !thread->FreezeCount &&
+           !owner->Terminated && !owner->DeadThread && !owner->SystemThread;
+}
+
+/* Does the scheduler, as it stands, allow both threads to return to user mode? The answer
+ * holds only until something else runs, so ask again at the commit point. Necessary and not
+ * sufficient: whether the processors can enter together is for the gate to prove. */
+static BOOLEAN smp_pair_eligible(const SMP_PAIR *pair)
+{
+    if (pair->Cancelled || !pair->Process || !pair->Thread[0] || !pair->Thread[1] ||
+        pair->Thread[0] == pair->Thread[1]) return FALSE;
+    if (!smp_unlocked() || pair->Process->Pcb.ProcessLock ||
+        pair->Process->ProcessExiting || pair->Process->ProcessDelete) return FALSE;
+    return smp_member_eligible(pair, 0) && smp_member_eligible(pair, 1);
+}
+
+static BOOLEAN smp_pair_prepare(SMP_PAIR *pair, PEPROCESS process, PETHREAD first, PETHREAD second)
+{
+    SMP_REQUIRE(process && first && second);
+    pair->Process = process;
+    pair->Thread[0] = first;
+    pair->Thread[1] = second;
+    pair->Switches[0] = first->Tcb.ContextSwitches;
+    pair->Switches[1] = second->Tcb.ContextSwitches;
+    pair->Cancelled = FALSE;
+    return smp_pair_eligible(pair);
 }
 
 /* ---- Startup ---- */
