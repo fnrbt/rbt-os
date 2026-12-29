@@ -235,7 +235,10 @@ def load_engine(cache):
               *(cache / path for _, path, _ in native.NLS_INPUTS),
               *(cache / 'src/media/fonts' / font for font in native.FONTS)]
     missing = [str(path) for path in inputs if not path.is_file()]
-    missing += [tool for tool in ('llvm-objcopy', 'objcopy') if not shutil.which(tool)]
+    missing += [tool for tool in ('llvm-objcopy',) if not shutil.which(tool)]
+    objcopy = native.desktop_objcopy(cache)
+    if not (objcopy.is_file() and os.access(objcopy, os.X_OK)):
+        missing.append(str(objcopy))
     if missing:
         raise ValueError(f"incomplete cache or tools: {', '.join(missing)}")
     return app, native, pack, layout, desktop_out

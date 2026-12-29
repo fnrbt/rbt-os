@@ -702,6 +702,16 @@ def _stage_cap_dll(source, target):
             raise ValueError(f'{CAP_DLL}: linked at {base:#x}, not {CAP_DLL_BASE:#x}')
 
 
+def desktop_objcopy(cache: Path) -> Path:
+    """Return the cache's PE objcopy, the only one that may strip a stock desktop DLL."""
+    return cache / 'tools/usr/bin/x86_64-w64-mingw32-objcopy'
+
+
+def _strip_desktop_extra(cache, source, target):
+    """Strip a stock DLL with the cache's PE objcopy; a host one can make .idata writable."""
+    subprocess.run([desktop_objcopy(cache), '--strip-debug', source, target], check=True)
+
+
 def _check_independent(external, records):
     """Require that no external program links to another."""
     for name in external:
@@ -767,7 +777,7 @@ def _stage_gui(out, stage, session_image, desktop_out, sources, reserved=()):
             if name == CAP_DLL:
                 _stage_cap_dll(source, stage / name)
             else:
-                subprocess.run(['objcopy', '--strip-debug', source, stage / name], check=True)
+                _strip_desktop_extra(cache, source, stage / name)
             placements[name] = address
             files.append(name)
             roots += (name,)
