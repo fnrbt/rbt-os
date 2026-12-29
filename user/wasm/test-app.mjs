@@ -118,7 +118,7 @@ ${load('../boxes/WasmHistory.fs')}
 ${load('../boxes/WasmLamp.fs')}
 ${load('../boxes/WasmProgram.fs')}
 ${load('../boxes/WasmQr.fs')}
-${load('../../os/app_canvas.fs')}
+${load('../../lib/graphics/app_canvas.fs')}
 ${load('../apps/WasmApp.fs')}
 ${load('AppTests.fs')}
 let check input expected =

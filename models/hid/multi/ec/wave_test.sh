@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claimed wave test (track T): the ACPI EC model + hook (models/hid/Core/Ec.fs,
 # models/hid/NativeEc, models/hid/harness/ec*, models/hid/multi/ec) and the OS EC
-# driver os/ec.fs.  Test Linux and the OS on q35 and pc.  Set OS_EFI to
+# driver drivers/platform/ec.fs.  Test Linux and the OS on q35 and pc.  Set OS_EFI to
 # exercise a prebuilt image, and WORKDIR to select the run directory.
 set -uo pipefail
 if [[ -n ${B_PIN_DIR:-} ]]; then

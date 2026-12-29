@@ -685,7 +685,7 @@ let testFaultAndResetRecovery () =
     checkEq "recovery: loopback RX exact frame" rxFrame txFrame
 
 // ---------------------------------------------------------------------------
-// Driver-vs-model runtime interop helpers (os/rtw89.fs <-> Rtw89Device)
+// Driver-vs-model runtime interop helpers (drivers/network/rtw89.fs <-> Rtw89Device)
 // ---------------------------------------------------------------------------
 let private makeDrvBus (dev: Rtw89Device) : Rtw89.Rtw89Bus =
     { Read32 = fun off ->

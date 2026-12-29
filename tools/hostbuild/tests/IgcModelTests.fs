@@ -1,5 +1,5 @@
 /// fakenic's I226 model on the host bus, driven through the layer (hw/dev/time): the harness a ported
-/// os/igc.fs will run in.
+/// drivers/network/igc.fs will run in.
 module IgcModelTests
 open HostLayer
 open Check

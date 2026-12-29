@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# gt (track J3): our OS drives the emulated Intel GT at 00:02.0 (os/gt_*.fs):
+# gt (track J3): our OS drives the emulated Intel GT at 00:02.0 (drivers/graphics/intel/gt_*.fs):
 # GT bring-up (forcewake, GDRST, PAT, MOCS, RC6), execlists on rcs0/bcs0 and ADL-S vcs0,
 # per-client PPGTTs, blitter fills/copies, PPGTT batches, compute dispatch of
 # GKP kernel packages, isolation (foreign VA -> page fault -> job fails) and
@@ -9,6 +9,7 @@
 # DEV_ARG: comma list: adlp (ADL-P 8086:46A6 + 128 MiB stolen instead of ADL-S),
 # platform=kbl (Kaby Lake-U 8086:5916, ELSP, RCS + BCS, no VCS/LMEM),
 # display (scoped fill/copy/scanout, denial and recovery), xtiled or ytiled (scanout seed).
+# software client -> physical RCS/BCS compositor), xtiled or ytiled (scanout seed).
 # FAKEGPU_GUC_TRACE=1 additionally checks the GuC's BCS run/deregister trace.
 # Linux mode is SKIP: the i915 side of the GT is the "gem" hook (track G3).
 # shellcheck source=/dev/null
@@ -63,6 +64,9 @@ dev_os_qemu_args() {
         printf '%s\n' -cpu max
     fi
     if gt_opt display; then
+        if gt_opt platform=kbl; then
+            printf '%s\n' -fw_cfg name=opt/fsc/gt-slow-model,string=1
+        fi
         printf '%s\n' -fw_cfg name=opt/fsc/compblit-test,string=1
     else
         printf '%s\n' -fw_cfg name=opt/fsc/gttest,string=1
@@ -84,12 +88,19 @@ dev_os_check() {
     if gt_opt platform=kbl; then
         # open + 4 blits + 3 batch checks + 2 isolation + 3 GKP + 4 recovery.
         minimum=17
+        # open + 4 blits + 3 batch checks + triangle + 3 RCS recovery + desktop + 2 isolation + 4 GKP + 4 BCS recovery.
+        minimum=23
         grep -aq '\[GT\] init: KBL execlists, .*fw_timeouts=0 .*pat=gen8 mocs=gen9' "$DEV_DIR/gt.txt" ||
             { echo "no successful KBL GT initialization"; bad=1; }
         if grep -aqE 'i915 gt vcs|i915 guc firmware running' "$DEV_DIR/backend.log"; then
             echo "unexpected media/GuC submission on KBL"; bad=1
         fi
     fi
+        if gt_opt platform=kbl; then
+            grep -aq 'i915 gt rcs0 ELSP load' "$DEV_DIR/backend.log" || bad=1
+            grep -aq 'Gen9 3DPRIMITIVE vertices=4' "$DEV_DIR/backend.log" || bad=1
+            grep -aq '\[GPU\] RCS compositions=' "$SERIAL_LOG" || bad=1
+        fi
     if gt_opt display; then
         grep -aq '\[GT-D\] BCS context rearmed' "$DEV_DIR/gt.txt" || bad=1
         grep -aq '\[GPU-INTEL-T\] fill/copy, bounds, cancelled=2 bad=0 PASS' "$SERIAL_LOG" || bad=1
@@ -121,16 +132,29 @@ dev_os_check() {
     grep -a '\[GT-T\] .* FAIL' "$DEV_DIR/gt.txt" | head -10
     grep -q '\[GT-T\] done pass=' "$DEV_DIR/gt.txt" || { echo "GT self-test did not finish"; bad=1; }
     (( fail == 0 )) || bad=1
+    grep -aFq '[GT-T] indexed texture, interpolation, blend and depth (GPGPU_WALKER) PASS' "$DEV_DIR/gt.txt" ||
+        { echo "indexed programmable draw did not complete"; bad=1; }
     (( pass >= ${GT_MIN_PASS:-$minimum} )) || { echo "only $pass checks passed (want >= ${GT_MIN_PASS:-$minimum})"; bad=1; }
     # Require the OS to observe the VCS stores and the model to see the VCS0 submission.
     # ADL-P uses the existing render/copy-only configuration.
     local m
     local marks=('i915 gt bcs0 ELSP load' 'i915 gt rcs0 ELSP load' 'i915 gt page fault' 'i915 gt bcs0 reset')
     if gt_opt platform=kbl; then
+        marks+=('Gen9 3DPRIMITIVE vertices=3' 'i915 gt rcs0 reset')
         for m in 'bcs batch (PPGTT stores)' 'rcs batch (PPGTT stores)' \
-                 'compute gkp_fill_i32 (GPGPU_WALKER)' 'compute gkp_vadd_i32' 'compute gkp_saxpy_i32'; do
+                 'rcs hang -> engine reset, guilty fences error' \
+                 'rcs hang: job references released' \
+                 'rcs banned ctx: new job errors, seqno monotonic' \
+                 'Gen9 textured desktop quads (premultiplied source-over)' \
+                 'compute gkp_fill_i32 (GPGPU_WALKER)' 'compute gkp_vadd_i32' 'compute gkp_saxpy_i32' \
+                 'final close' 'final stats'; do
             grep -aFq "[GT-T] $m PASS" "$DEV_DIR/gt.txt" || { echo "missing KBL diagnostic: $m"; bad=1; }
         done
+        # Desktop uploads share BCS with the injected hang and must survive it.
+        # Whether one spans the reset is scheduling-dependent, so not required.
+        if grep -aE 'GT DMA quarantined|GT rejected/cancelled|BCS frame rejected' "$SERIAL_LOG"; then
+            echo "desktop upload lost during KBL GT diagnostics"; bad=1
+        fi
     elif ! gt_opt adlp; then
         marks+=('i915 gt vcs0 ELSP load')
         grep -q '\[GT-T\] vcs batch (MFX_WAIT, PPGTT stores) PASS' "$DEV_DIR/gt.txt" || { echo "VCS batch did not complete"; bad=1; }

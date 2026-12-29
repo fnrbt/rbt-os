@@ -1,7 +1,7 @@
 /// SD / SDHC / eMMC card state machine and backing byte storage.
 ///
 /// Implements the SD Physical Layer Simplified Specification v3.01 and JEDEC
-/// eMMC (JESD84-B51) command subset used by Linux mmc/sd and rbt-os `os/sdhci.fs`:
+/// eMMC (JESD84-B51) command subset used by Linux mmc/sd and rbt-os `drivers/storage/sdhci.fs`:
 ///   CMD0, CMD1 (eMMC), CMD2, CMD3, CMD7, CMD8 (SD SEND_IF_COND / eMMC SEND_EXT_CSD),
 ///   CMD9, CMD12, CMD13, CMD16, CMD17, CMD18, CMD24, CMD25, CMD55 + ACMD41 (SD).
 ///
@@ -166,7 +166,7 @@ type SdCard(cfg: SdCardConfig, ?backing: byte[]) =
     // Build 120-bit CID in SDHCI R2 format (spec bit b -> response bit b - 8).
     //   SD:   MID=r3[23:16], OID=r3[15:0], PNM="RBTSD", PRV=0x10, PSN=r1[15:0]<<16|r0[31:16]
     //   eMMC: MID=r3[23:16], CBX=01, OID=r3[7:0], PNM="RBTEMC", PRV=0x10, PSN=r1[7:0]<<24|r0[31:8]
-    //         (matches os/sdhci.fs `sdParseCid` byte-for-byte)
+    //         (matches drivers/storage/sdhci.fs `sdParseCid` byte-for-byte)
     let cidR3 =
         if cfg.IsMmc then
             (uint32 cfg.ManufacturerId <<< 16) ||| (0x01u <<< 8) ||| (uint32 cfg.OemId &&& 0xFFu)
@@ -192,7 +192,7 @@ type SdCard(cfg: SdCardConfig, ?backing: byte[]) =
         let wpBits = if writeProtected then 0x00000010u else 0u // TMP_WRITE_PROTECT (spec[12] -> r0[4])
         if cfg.IsMmc then
             // eMMC CSD v4.x+: CSD_STRUCTURE=3 (use EXT_CSD), SPEC_VERS=4 in r3[21:18]
-            // Matches os/sdhci.fs `(regRd32 host 0x1C >>> 18) &&& 15 = 4`.
+            // Matches drivers/storage/sdhci.fs `(regRd32 host 0x1C >>> 18) &&& 15 = 4`.
             let r3 = (3u <<< 22) ||| (4u <<< 18) ||| 0x00000027u
             let r2 = (0x32u <<< 24) ||| (0x5B5u <<< 12) ||| (9u <<< 8) ||| 0x00000003u
             let r1 = (0x3FFu <<< 22) ||| (7u <<< 7) ||| 0x0000007Fu
@@ -432,7 +432,7 @@ type SdCard(cfg: SdCardConfig, ?backing: byte[]) =
             | 8 ->
                 if cfg.IsMmc then
                     // eMMC CMD8: SEND_EXT_CSD in Tran; no response to SD SEND_IF_COND in Idle
-                    // (which allows removable-slot hosts like os/sdhci.fs to fall back to eMMC).
+                    // (which allows removable-slot hosts like drivers/storage/sdhci.fs to fall back to eMMC).
                     if state = SdCardState.Tran then
                         state <- SdCardState.Data
                         let op = DataReadBuffer extCsd

@@ -53,8 +53,8 @@ typedef struct vk_img {
 
 typedef struct vk_sampler {
     int      used;
-    int      linear;
-    int      clamp;
+    int      min_linear, mag_linear;
+    int      clamp_s, clamp_t;
 } vk_sampler_t;
 
 typedef struct vk_dset {
@@ -91,6 +91,7 @@ typedef struct vk_pipe {
     VkShaderModule                    fs;
     VkPrimitiveTopology               topology;
     VkCullModeFlags                   cull_mode;
+    VkFrontFace                       front_face;
     int                               depth_test;
     int                               depth_write;
     VkCompareOp                       depth_op;
@@ -117,6 +118,9 @@ typedef struct vk_draw {
     VkDescriptorSet dset;
     uint32_t   count;
     uint32_t   first;
+    uint32_t   instances;
+    uint32_t   first_instance;
+    int32_t    bias;
     VkViewport vp;
     VkRect2D   sc;
 } vk_draw_t;
@@ -495,6 +499,7 @@ VkResult vkCreateGraphicsPipelines(VkDevice dev, uint64_t cache, uint32_t count,
         }
         p->topology = ci->pInputAssemblyState ? ci->pInputAssemblyState->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         p->cull_mode = ci->pRasterizationState ? ci->pRasterizationState->cullMode : VK_CULL_MODE_NONE;
+        p->front_face = ci->pRasterizationState ? ci->pRasterizationState->frontFace : VK_FRONT_FACE_COUNTER_CLOCKWISE;
         if (ci->pDepthStencilState) {
             p->depth_test = ci->pDepthStencilState->depthTestEnable ? 1 : 0;
             p->depth_write = ci->pDepthStencilState->depthWriteEnable ? 1 : 0;
@@ -642,20 +647,19 @@ void vkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, Vk
 }
 
 void vkCmdDraw(VkCommandBuffer cb, uint32_t vcount, uint32_t icount, uint32_t firstv, uint32_t firsti) {
-    (void)icount; (void)firsti;
-    if (!cb || cb->num_draws >= VK_MAX_DRAWS) return;
+    if (!cb || !icount || !vcount || cb->num_draws >= VK_MAX_DRAWS) return;
     vk_draw_t *d = &cb->draws[cb->num_draws++];
     rbt_gpu_memset(d, 0, sizeof(*d));
     d->indexed = 0; d->pipe = cb->cur_pipe;
     d->vbo = cb->cur_vbo; d->vbo_off = cb->cur_vbo_off;
     d->dset = cb->cur_dset;
     d->count = vcount; d->first = firstv;
+    d->instances = icount; d->first_instance = firsti;
     d->vp = cb->cur_vp; d->sc = cb->cur_sc;
 }
 
 void vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t icount, uint32_t inst, uint32_t firsti, int32_t voff, uint32_t firstinst) {
-    (void)inst; (void)voff; (void)firstinst;
-    if (!cb || cb->num_draws >= VK_MAX_DRAWS) return;
+    if (!cb || !inst || !icount || cb->num_draws >= VK_MAX_DRAWS) return;
     vk_draw_t *d = &cb->draws[cb->num_draws++];
     rbt_gpu_memset(d, 0, sizeof(*d));
     d->indexed = 1; d->pipe = cb->cur_pipe;
@@ -664,6 +668,7 @@ void vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t icount, uint32_t inst, uint32
     d->index_type = cb->cur_itype;
     d->dset = cb->cur_dset;
     d->count = icount; d->first = firsti;
+    d->instances = inst; d->first_instance = firstinst; d->bias = voff;
     d->vp = cb->cur_vp; d->sc = cb->cur_sc;
 }
 
@@ -702,8 +707,10 @@ VkResult vkCreateSampler(VkDevice dev, const VkSamplerCreateInfo *ci, const VkAl
     for (uint32_t i = 1; i < VK_MAX_SAMPLERS; i++) {
         if (!g_samplers[i].used) {
             g_samplers[i].used = 1;
-            g_samplers[i].linear = (ci && ci->magFilter == VK_FILTER_LINEAR) ? 1 : 0;
-            g_samplers[i].clamp = (ci && ci->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) ? 1 : 0;
+            g_samplers[i].min_linear = ci && ci->minFilter == VK_FILTER_LINEAR;
+            g_samplers[i].mag_linear = ci && ci->magFilter == VK_FILTER_LINEAR;
+            g_samplers[i].clamp_s = ci && ci->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            g_samplers[i].clamp_t = ci && ci->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             *out = (VkSampler)i;
             return VK_SUCCESS;
         }
@@ -914,8 +921,8 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t scount, const VkSubmitInfo *subs, VkF
             uint32_t init_dsa = next_obj++;
             rbt_vb_dsa(&vb, init_dsa, 1, 1, 1U);
             uint32_t init_rast = next_obj++;
-            rbt_vb_rasterizer(&vb, init_rast, 0);
-            rbt_vb_viewport(&vb, 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f);
+            rbt_vb_rasterizer(&vb, init_rast, 0, 1, 1);
+            rbt_vb_viewport(&vb, 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f, 1);
             rbt_vb_scissor(&vb, 0U, 0U, w, h);
             rbt_vb_clear(&vb, RBT_PIPE_CLEAR_COLOR0 | RBT_PIPE_CLEAR_DEPTH,
                          cb->clear_r, cb->clear_g, cb->clear_b, cb->clear_a, (double)cb->clear_depth);
@@ -964,12 +971,11 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t scount, const VkSubmitInfo *subs, VkF
                 vk_pipe_t *p = &g_pipes[dr->pipe];
                 uint32_t dsa_h = next_obj++;
                 rbt_vb_dsa(&vb, dsa_h, p->depth_test, p->depth_write, vk_to_pipe_func(p->depth_op));
-                int cm = (p->cull_mode & VK_CULL_MODE_BACK_BIT) ? 2 : (p->cull_mode & VK_CULL_MODE_FRONT_BIT) ? 1 : 0;
                 uint32_t rast_h = next_obj++;
-                rbt_vb_rasterizer(&vb, rast_h, cm);
+                rbt_vb_rasterizer(&vb, rast_h, p->cull_mode, p->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE, 1);
                 if (dr->vp.width > 0.0f && dr->vp.height > 0.0f) {
                     rbt_vb_viewport(&vb, dr->vp.x, dr->vp.y, dr->vp.width, dr->vp.height,
-                                    dr->vp.minDepth, dr->vp.maxDepth);
+                                    dr->vp.minDepth, dr->vp.maxDepth, 1);
                 }
                 if (dr->sc.extent.width > 0U && dr->sc.extent.height > 0U) {
                     rbt_vb_scissor(&vb, (uint32_t)dr->sc.offset.x, (uint32_t)dr->sc.offset.y,
@@ -981,6 +987,9 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t scount, const VkSubmitInfo *subs, VkF
                     pipe_fs[dr->pipe] = next_obj++;
                     rbt_vb_shader_tgsi(&vb, pipe_vs[dr->pipe], 0U, g_shaders[p->vs].tgsi);
                     rbt_vb_shader_tgsi(&vb, pipe_fs[dr->pipe], 1U, g_shaders[p->fs].tgsi);
+                } else if (di > 0 && cb->draws[di-1].pipe != dr->pipe) {
+                    rbt_vb_bind_shader(&vb, pipe_vs[dr->pipe], 0U);
+                    rbt_vb_bind_shader(&vb, pipe_fs[dr->pipe], 1U);
                 }
                 if (dr->dset > 0 && dr->dset < VK_MAX_DSETS) {
                     vk_dset_t *ds = &g_dsets[dr->dset];
@@ -995,10 +1004,11 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t scount, const VkSubmitInfo *subs, VkF
                     if (ds->tex_img > 0 && ds->tex_img < VK_MAX_IMGS && img_res[ds->tex_img]) {
                         uint32_t sv_h = next_obj++;
                         uint32_t ss_h = next_obj++;
-                        int lin = (ds->sampler > 0 && ds->sampler < VK_MAX_SAMPLERS) ? g_samplers[ds->sampler].linear : 1;
-                        int clp = (ds->sampler > 0 && ds->sampler < VK_MAX_SAMPLERS) ? g_samplers[ds->sampler].clamp : 1;
+                        if (!ds->sampler || ds->sampler >= VK_MAX_SAMPLERS || !g_samplers[ds->sampler].used)
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        const vk_sampler_t *samp = &g_samplers[ds->sampler];
                         rbt_vb_sampler_view_2d(&vb, sv_h, img_res[ds->tex_img], RBT_VIRGL_FMT_R8G8B8A8_UNORM);
-                        rbt_vb_sampler_state(&vb, ss_h, lin, clp);
+                        rbt_vb_sampler_state(&vb, ss_h, samp->min_linear, samp->mag_linear, samp->clamp_s, samp->clamp_t);
                         rbt_vb_set_sampler_views(&vb, 1U, 0U, 1U, &sv_h);
                         rbt_vb_bind_sampler_states(&vb, 1U, 0U, 1U, &ss_h);
                     }
@@ -1019,18 +1029,14 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t scount, const VkSubmitInfo *subs, VkF
                     rbt_vb_emit(&vb, (uint32_t)dr->vbo_off);
                     rbt_vb_emit(&vb, buf_res[dr->vbo]);
                 }
-                if (dr->indexed && buf_res[dr->ibo]) {
+                if (dr->indexed) {
                     uint32_t isz = (dr->index_type == VK_INDEX_TYPE_UINT32) ? 4U : 2U;
-                    rbt_vb_pkt(&vb, RBT_VIRGL_CCMD_SET_INDEX_BUFFER, 0U, 3U);
-                    rbt_vb_emit(&vb, buf_res[dr->ibo]);
-                    rbt_vb_emit(&vb, isz);
-                    rbt_vb_emit(&vb, (uint32_t)dr->ibo_off);
-                    rbt_vb_draw_vbo(&vb, dr->first, dr->count, vk_to_pipe_prim(p->topology), 1U,
-                                    dr->count ? dr->count - 1U : 0U);
-                } else {
-                    rbt_vb_draw_vbo(&vb, dr->first, dr->count, vk_to_pipe_prim(p->topology), 0U,
-                                    dr->count ? dr->first + dr->count - 1U : 0U);
+                    if (dr->ibo >= VK_MAX_BUFS || rbt_vb_index_buffer(&vb, buf_res[dr->ibo], g_bufs[dr->ibo].size,
+                                                                       isz, dr->ibo_off, dr->first, dr->count) != 0)
+                        return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                rbt_vb_draw_vbo(&vb, dr->indexed ? 0U : dr->first, dr->count, vk_to_pipe_prim(p->topology),
+                                dr->indexed, dr->instances, dr->bias, dr->first_instance);
             }
 
             if (vb.overflow) return VK_ERROR_OUT_OF_DEVICE_MEMORY;

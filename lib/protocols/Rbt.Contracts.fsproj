@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <NuGetAudit>false</NuGetAudit>
+    <Generator>../../tools/protocol/ProtocolGen.fsproj</Generator>
+  </PropertyGroup>
+  <!-- The native build consumes these same ordered source items. No IPC adapters. -->
+  <ItemGroup>
+    <Compile Include="Wire.fs" />
+    <Compile Include="../driver/Device.fs" />
+    <Compile Include="ButtonWire.fs" />
+    <Compile Include="EcWire.fs" />
+    <Compile Include="Ps2Wire.fs" />
+    <Compile Include="TouchpadWire.fs" />
+    <Compile Include="UsbHidWire.fs" />
+    <Compile Include="HdaWire.fs" />
+    <Compile Include="NvmeWire.fs" />
+    <Compile Include="VnetWire.fs" />
+    <Compile Include="VirtioGpuWire.fs" />
+    <Compile Include="IntelDisplayWire.fs" />
+    <Compile Include="AmdDisplayWire.fs" />
+    <Compile Include="Presentation.fs" />
+    <Compile Include="GraphicsCaps.fs" />
+    <Compile Include="composit_wire.fs" />
+    <Compile Include="LoopWire.fs" />
+    <Compile Include="LeaseWire.fs" />
+    <Compile Include="FrameWire.fs" />
+    <Compile Include="SeatWire.fs" />
+    <Compile Include="DeliveryWire.fs" />
+    <Compile Include="DrawWire.fs" />
+    <Compile Include="WindowWire.fs" />
+    <Compile Include="shell_wire.fs" />
+    <Compile Include="vm_words.fs" />
+    <Protocol Include="Firmware.protocol.fs" />
+    <Protocol Include="Graphics.protocol.fs" />
+    <Protocol Include="EnvWindow.protocol.fs" />
+    <Protocol Include="Environment.protocol.fs" />
+    <Protocol Include="PackageRead.protocol.fs" />
+    <Protocol Include="Device.protocol.fs" />
+    <Protocol Include="ScopedBlock.protocol.fs" />
+    <Protocol Include="Cpu.protocol.fs" />
+    <ProjectReference Include="$(Generator)" ReferenceOutputAssembly="false" Private="false" />
+  </ItemGroup>
+  <Target Name="GenerateContracts" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences">
+    <MSBuild Projects="$(Generator)" Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="ProtocolGen" />
+    </MSBuild>
+    <Exec WorkingDirectory="$(MSBuildProjectDirectory)/../.."
+          Command="dotnet &quot;@(ProtocolGen)&quot; --out &quot;$(MSBuildProjectDirectory)/$(IntermediateOutputPath)&quot; @(Protocol->'&quot;%(FullPath)&quot;', ' ')" />
+    <ItemGroup>
+      <Compile Include="@(Protocol->'$(IntermediateOutputPath)%(Filename).g.fs')" />
+    </ItemGroup>
+  </Target>
+</Project>

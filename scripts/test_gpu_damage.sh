@@ -27,9 +27,9 @@ let intelModeH = 1080
 let gpuFbWidth = intelModeW
 let gpuFbHeight = intelModeH
 FS
-sed -n '/^let gpuMin /p; /^let gpuMax /p; /^let gpuClamp /p; /^let private gpuRegionMax /,/^\/\/ XRGB8888/p' os/gpu_drv.fs
-sed -n '/^let private gpuNestedMaxBoxes /,/^let private gpuNestedPresent /{ /^let private gpuNestedPresent /!p; }; /^let private gpuParentRepair /,/^let private gpuParentPresent /{ /^let private gpuParentPresent /!p; }' os/gpu_comp.fs
-sed -n '/^let private intelPendingRegions /,/^\/\/ Damage drawn during/p' os/gpu_intel.fs
+sed -n '/^let gpuMin /p; /^let gpuMax /p; /^let gpuClamp /p; /^let private gpuRegionMax /,/^\/\/ XRGB8888/p' drivers/graphics/gpu_drv.fs
+sed -n '/^let private gpuNestedMaxBoxes /,/^let private gpuNestedPresent /{ /^let private gpuNestedPresent /!p; }; /^let private gpuParentRepair /,/^let private gpuParentPresent /{ /^let private gpuParentPresent /!p; }' services/graphics/gpu_comp.fs
+sed -n '/^let private intelPendingRegions /,/^\/\/ Damage drawn during/p' drivers/graphics/intel/gpu_intel.fs
 cat <<'FS'
 let check condition msg = if not condition then failwith msg
 let boxes r = [for i in 0 .. gpuRegionCount r - 1 -> gpuRegionBox r i]

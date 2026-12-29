@@ -1,5 +1,6 @@
-#load "../os/units.fs"
-#load "../os/touchpad_gesture.fs"
+#load "../lib/protocols/TouchpadWire.fs"
+#load "../services/input/touchpad_gesture.fs"
+#load "../services/input/TouchpadActor.fs"
 #load "../models/hid/Core/Gesture.fs"
 
 open FakeHid
@@ -15,7 +16,7 @@ let pad res =
 
 let scan p ms button fingers =
     for (id,x,y) in fingers do padFinger p id x y
-    padFinish p (ms * 1L<ms>) button
+    padFinish p ms button
 
 let motion tap edge wheel horizontal =
     { X = 0; Y = 0; Wheel = wheel; HWheel = horizontal; TapButton = tap; ButtonEdge = edge }
@@ -32,7 +33,7 @@ let run res (script: Script) =
         let mutable x, y, h, w = 0, 0, 0, 0
         for frame in frames do
             for c in frame.Contacts do if c.Tip then padFinger p c.Id c.X c.Y
-            let m = padFinish p (int64 frame.T * 1L<ms>) (if frame.Button then 1 else 0)
+            let m = padFinish p (int64 frame.T) (if frame.Button then 1 else 0)
             if m.TapButton >= 0 then events.Add ("tap",m.TapButton)
             if m.ButtonEdge >= 0 then events.Add ("button",m.ButtonEdge)
             x <- x + m.X
@@ -44,7 +45,22 @@ let run res (script: Script) =
 
 let laptop name res dx dy =
     let trace = Gesture.load (__SOURCE_DIRECTORY__ + "/../models/hid/harness/gestures/" + name + ".gesture")
-    check name [ (0,0,0,0,["tap",0]); (0,0,0,-8,[]); (dx,dy,0,0,[]); (0,0,0,0,["button",1;"button",0]) ] (run res trace)
+    // Forwarded TrackPoint packets share the bus, not the touch scan clock.
+    let touch, stick = trace.Frames |> List.partition (fun f -> f.Stick.IsNone)
+    check name [ (0,0,0,0,["tap",0]); (0,0,0,-8,[]); (dx,dy,0,0,[]); (0,0,0,0,["button",1;"button",0]) ] (run res { trace with Frames = touch })
+    let state = pad res
+    let actual =
+        stick |> List.map (fun f ->
+            let packet = Option.get f.Stick
+            stickFrame state packet.Buttons packet.Dx packet.Dy)
+    let still = struct (0,0,0,0,0,false)
+    let expected =
+        if name = "elan" then
+            [ struct (0,21,-17,0,0,false); struct (1,0,0,0,0,false); struct (0,-140,135,0,0,false)
+              struct (3,0,0,0,0,false); struct (2,0,0,0,0,false); still
+              struct (0,0,0,0,2,false); struct (0,0,0,1,0,false); still ]
+        else []
+    check (name + " forwarded stick") expected actual
 
 laptop "basic" 12 933 -266
 laptop "elan" 35 868 -320
@@ -156,6 +172,64 @@ let stickCases =
       "stick-click", [40,4,0,0; 12,0,0,0]
       "stick-vertical", scroll 0 -18
       "stick-horizontal", scroll 17 0 ]
+
+// The production actor receives untrusted bytes, not pre-decoded contacts.
+// Exercise a non-byte-aligned Y field split across protocol words.
+module W = TouchpadWire
+
+let send (step: int64 -> int64) bytes clock =
+    for chunk in Array.chunkBySize 7 bytes do
+        let mutable data = 0L
+        for i in 0 .. chunk.Length - 1 do data <- data ||| (int64 chunk.[i] <<< (8 * i))
+        check "report chunk" W.ack (step (W.chunk chunk.Length data))
+    step clock
+
+let hidStep = Actor.create ()
+check "HID geometry" W.ack (hidStep (W.geometry 1 1216 680))
+for index,offset,size in [0,0,8; 1,8,8; 2,16,1; 3,17,1; 4,18,1; 5,19,8; 6,27,16; 7,51,13] do
+    check "HID layout" W.ack (hidStep (W.field index offset size))
+check "HID configured" 12L (hidStep (W.resolution 12 12))
+let packet now n stamp id x y flags =
+    let data = int64 n ||| (int64 stamp <<< 8) ||| (int64 flags <<< 16) |||
+               (int64 id <<< 19) ||| (int64 x <<< 27) ||| (int64 y <<< 51)
+    send hidStep (Array.init 8 (fun i -> int (data >>> (8 * i)) &&& 255)) (W.hid now)
+
+check "partial scan" W.partial (packet 0L 2 1 3 300 400 6)
+let landed = packet 1L 0 1 5 600 400 6
+check "hybrid landing" -1 (W.tap landed)
+check "monitor first" (W.rawContact 3 1 1 300 400) (hidStep (W.contact 0))
+check "monitor continuation" (W.rawContact 5 1 1 600 400) (hidStep (W.contact 1))
+check "next scan" W.partial (packet 8L 2 2 5 564 472 6)
+let scrolled = packet 9L 0 2 3 264 472 6
+check "hybrid wheel" (true,-1,-2) (W.scrolling scrolled,W.motionX scrolled,W.motionY scrolled)
+check "no tap after scroll" -1 (W.tap (packet 16L 0 3 0 0 0 0))
+check "tap candidate" -1 (W.tap (packet 20L 1 4 1 120 220 6))
+check "untrusted lift" -1 (W.tap (packet 24L 1 5 1 120 220 0))
+check "new candidate" -1 (W.tap (packet 32L 1 6 3 120 220 6))
+check "missing continuation" W.partial (packet 40L 2 7 3 120 220 6)
+let dropped = packet 48L 0 8 0 0 0 0
+check "changed scan discards tap" (W.droppedScan,-1) (dropped &&& W.droppedScan,W.tap dropped)
+check "impossible count" W.badReport (packet 56L 11 9 0 0 0 0)
+check "short payload cannot replay stale bytes" W.badReport (send hidStep [|1;0|] (W.hid 64L))
+
+let native = Actor.create ()
+check "ELAN geometry" W.ack (native (W.geometry 0 4095 2047))
+check "ELAN resolution" 35L (native (W.resolution 35 35))
+let elanData = Array.zeroCreate<int> 26
+elanData.[0] <- 0x80
+elanData.[1] <- 0x42
+elanData.[2] <- 0x30
+elanData.[3] <- 0x55
+check "sparse ELAN slot" -1 (W.tap (send native elanData (W.elan 0L)))
+check "ELAN axes" (W.rawContact 4 1 1 0x430 0x5aa) (native (W.contact 0))
+let stickReply = native (W.stick 0xed1506ff8083L)
+check "stick buttons and motion" (3,21,17) (W.bits stickReply 10 3L,W.signed stickReply 35 1024,W.signed stickReply 46 1024)
+elanData.[0] <- 0
+check "stick inhibits tap" -1 (W.tap (send native elanData (W.elan 8L)))
+check "ELAN lift position" (W.rawContact 4 0 1 0x430 0x5aa) (native (W.contact 0))
+check "ELAN lift emitted once" 0 (W.bits (send native elanData (W.elan 16L)) 4 15L)
+check "stick releases" 3 (W.bits (native (W.stick 0L)) 10 3L)
+check "short ELAN" W.badReport (send native [|0|] (W.elan 24L))
 
 printfn "PASS: touchpad gestures"
 

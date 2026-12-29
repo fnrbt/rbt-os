@@ -1,4 +1,4 @@
-// Track WF: exercise the real os/crypto.fs KPtr wrappers in a booted RBT kernel.
+// Track WF: exercise the real lib/crypto/crypto.fs KPtr wrappers in a booted RBT kernel.
 module CryptoKMain
 
 let private writeString (dst: KPtr) (text: string) =

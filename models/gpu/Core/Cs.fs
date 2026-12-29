@@ -178,6 +178,19 @@ type Frame(va: uint64, space: Space, priv: bool, limit: uint64) =
 /// (the hardware keeps it in the context image's BB state).
 type SavedExec = { Head: uint32; Frames: Frame list; Arb: bool }
 
+/// Render / compute front-end state. On the Gen9 RCS each instance belongs to
+/// one context and moves by reference between Eng.Frontend (loaded) and
+/// Eng.Frontends (switched out). The hardware keeps it in the engine part of
+/// the context image, whose layout is not modelled. Stamp (the CTX_TIMESTAMP
+/// written to the image by the last save) and Space (its PPGTT) tie it to
+/// that image.
+[<AllowNullLiteral>]
+type Frontend(diag: Render.RDiag) =
+    member val Render = Render.RState(diag)
+    member val Compute = Compute.CsState()
+    member val Stamp = 0u with get, set
+    member val Space = Ggtt with get, set
+
 type Stop =
     | Budget
     | Tail
@@ -186,6 +199,7 @@ type Stop =
     | Halted
 
 type Eng(def: EngineDef, idx: int) =
+    let renderDiag = Render.RDiag()
     member _.Def = def
     member _.Idx = idx
     /// Command set of the engine's GT: Gen12 (gen120.xml) or, on Xe-HP
@@ -214,6 +228,10 @@ type Eng(def: EngineDef, idx: int) =
     member val Pending : uint64[] = null with get, set
     member val CsbWrite = 11 with get, set
     member val Saved = Dictionary<uint64, SavedExec>()
+    /// Gen9 RCS only: front-end state of the switched-out contexts by LRCA;
+    /// the loaded context has no entry. Null until the first save, and
+    /// always on other engines.
+    member val Frontends : Dictionary<uint64, Frontend> = null with get, set
     // --- command streamer ---
     member val RingStart = 0UL with get, set
     member val RingSize = 4096 with get, set
@@ -239,11 +257,17 @@ type Eng(def: EngineDef, idx: int) =
     member val Submits = 0L with get, set
     /// Scheduled by the GuC firmware (GuC submission) instead of ELSP.
     member val GucOwned = false with get, set
-    /// GPGPU front-end state (render engine).
-    member val Compute = Compute.CsState()
     /// VDBox (MFX + VDEnc) state (video engines).
     member val Media = FakeGpu.Media.Vdbox.VState()
-    member val Render = Render.RState()
+    /// Live GPGPU and 3D front-end state (render engine). On the Gen9 RCS
+    /// it is owned by the loaded context, and null after a save or reset
+    /// until the next restore.
+    member val Frontend : Frontend = Frontend(renderDiag) with get, set
+    /// Default front-end state, for a context without a saved one.
+    member _.NewFrontend() = Frontend(renderDiag)
+    member this.Compute = this.Frontend.Compute
+    member this.Render = this.Frontend.Render
+    member val LoggedPrimitive = false with get, set
     member this.Reg(off: int) = def.Base + off
     member this.Idle = not this.Active
 
@@ -414,7 +438,7 @@ let private gen9RenderCmd (h: uint32) =
     | _ when h &&& 0xFFFFFF03u = 0x78080003u -> packet "3DSTATE_VERTEX_BUFFERS"
     | _ when h &&& 0xFFFFFF01u = 0x78090001u -> packet "3DSTATE_VERTEX_ELEMENTS"
     | 0x780A0003u -> packet "3DSTATE_INDEX_BUFFER"
-    | 0x780C0000u -> packet "3DSTATE_VF"
+    | _ when h &&& 0xFFFFF8FFu = 0x780C0000u -> packet "3DSTATE_VF"
     | 0x780D0000u -> packet "3DSTATE_MULTISAMPLE"
     | 0x780E0000u -> packet "3DSTATE_CC_STATE_POINTERS"
     | 0x780F0000u -> packet "3DSTATE_SCISSOR_STATE_POINTERS"
@@ -423,12 +447,13 @@ let private gen9RenderCmd (h: uint32) =
     | 0x78120002u -> packet "3DSTATE_CLIP"
     | 0x78130002u -> packet "3DSTATE_SF"
     | 0x78140000u -> packet "3DSTATE_WM"
-    | 0x78150009u -> packet "3DSTATE_CONSTANT_VS"
-    | 0x78160009u -> packet "3DSTATE_CONSTANT_GS"
-    | 0x78170009u -> packet "3DSTATE_CONSTANT_PS"
+    // Gen9 embeds MOCS in DW0[14:8] on all five constant packets.
+    | _ when h &&& 0xFFFF80FFu = 0x78150009u -> packet "3DSTATE_CONSTANT_VS"
+    | _ when h &&& 0xFFFF80FFu = 0x78160009u -> packet "3DSTATE_CONSTANT_GS"
+    | _ when h &&& 0xFFFF80FFu = 0x78170009u -> packet "3DSTATE_CONSTANT_PS"
     | 0x78180000u -> packet "3DSTATE_SAMPLE_MASK"
-    | 0x78190009u -> packet "3DSTATE_CONSTANT_HS"
-    | 0x781A0009u -> packet "3DSTATE_CONSTANT_DS"
+    | _ when h &&& 0xFFFF80FFu = 0x78190009u -> packet "3DSTATE_CONSTANT_HS"
+    | _ when h &&& 0xFFFF80FFu = 0x781A0009u -> packet "3DSTATE_CONSTANT_DS"
     | 0x781B0007u -> packet "3DSTATE_HS"
     | 0x781C0002u -> packet "3DSTATE_TE"
     | 0x781D0009u -> packet "3DSTATE_DS"
@@ -455,6 +480,7 @@ let private gen9RenderCmd (h: uint32) =
     | 0x78490001u -> packet "3DSTATE_VF_INSTANCING"
     | 0x784A0000u -> packet "3DSTATE_VF_SGVS"
     | 0x784B0000u -> packet "3DSTATE_VF_TOPOLOGY"
+    | 0x784C0000u -> packet "3DSTATE_WM_CHROMAKEY"
     | 0x784D0000u -> packet "3DSTATE_PS_BLEND"
     | 0x784E0002u -> packet "3DSTATE_WM_DEPTH_STENCIL"
     | 0x784F0000u -> packet "3DSTATE_PS_EXTRA"
@@ -482,7 +508,8 @@ let private gen9RenderCmd (h: uint32) =
     | 0x79190002u -> packet "3DSTATE_BINDING_TABLE_POOL_ALLOC"
     | 0x791A0002u -> packet "3DSTATE_GATHER_POOL_ALLOC"
     | 0x791B0002u -> packet "3DSTATE_DX9_CONSTANT_BUFFER_POOL_ALLOC"
-    | 0x7B000005u -> packet "3DPRIMITIVE"
+    | 0x791C0007u -> packet "3DSTATE_SAMPLE_PATTERN"
+    | _ when h &&& 0xFFFFF8FFu = 0x7B000005u -> packet "3DPRIMITIVE"
     | _ -> struct (0, null)
 
 /// Mesa genxml gen90.xml + inherited gen80.xml. Only the implemented
@@ -727,6 +754,8 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                     | _ -> false)
             let act =
                 if predicated then Next
+                elif e.Gen9 && name3d = "3DSTATE_WM_CHROMAKEY" && c.[1] &&& 0x80000000u <> 0u then
+                    unsupported dw0 "chroma key kill"; Halt
                 elif e.Gen9 && name3d = "PIPE_CONTROL" && c.[1] &&& 0xF2C20040u <> 0u then
                     // gen90.xml plus i915 WaClearSlmSpaceAtContextSwitch
                     // (FLUSH_L3, bit 27). No Xe HDC flush or LRI post-sync.
@@ -1013,7 +1042,14 @@ let run (g: Gpu) (mem: GtMem) (e: Eng) (deadline: int64) (pending: unit -> bool)
                             invalid dw0 "3D pipeline not selected"; Halt
                         | n when n.StartsWith "3DSTATE_" || n = "3DPRIMITIVE" || n = "3DPRIMITIVE_EXTENDED"
                                  || n = "PIPELINE_SELECT" || n = "STATE_SIP" ->
-                            compute (Render.exec g e.Render e.Compute mem stateSpace name3d c len readReg (predResult ()) (fun m -> log g e m))
+                            let result = Render.exec g e.Render e.Compute mem stateSpace name3d c len readReg (predResult ()) (fun m -> log g e m)
+                            if e.Gen9 && not e.LoggedPrimitive && n = "3DPRIMITIVE" && c.[2] >= 3u && c.[4] > 0u then
+                                match result with
+                                | Compute.Done _ ->
+                                    log g e ($"Gen9 3DPRIMITIVE vertices={c.[2]} instances={c.[4]}")
+                                    e.LoggedPrimitive <- true
+                                | _ -> ()
+                            compute result
                         | "MEDIA_OBJECT" | "MEDIA_OBJECT_PRT"
                         | "MEDIA_OBJECT_WALKER" | "MEDIA_OBJECT_GRPID" ->
                             unsupported dw0 name3d; Halt

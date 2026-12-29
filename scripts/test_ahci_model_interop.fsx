@@ -1,4 +1,4 @@
-// End-to-end interop test between the REAL unmodified kernel driver `os/ahci.fs`
+// End-to-end interop test between the REAL unmodified kernel driver `drivers/storage/ahci.fs`
 // and the `models/ahci/Core/AhciController.fs` AHCI 1.3.1 hardware model.
 //
 // Run:
@@ -10,7 +10,7 @@ open System.IO
 
 let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
 let private coreDir = Path.Combine(repoRoot, "models", "ahci", "Core")
-let private osAhciPath = Path.Combine(repoRoot, "os", "ahci.fs")
+let private osAhciPath = Path.Combine(repoRoot, "drivers", "storage", "ahci.fs")
 
 let private hostShimCode = """
 [<AutoOpen>]
@@ -440,7 +440,7 @@ let bdevReqAddrK (m: int) : KPtr =
     bufAddrPtr bufId + boff
 let bdevComplete (m: int) (st: int) : unit = msgCompletions.[m] <- st
 
-// Unused power/process stubs required for os/ahci.fs compilation
+// Unused power/process stubs required for drivers/storage/ahci.fs compilation
 type RecvEndpoint = int
 type SendEndpoint = int
 type SyncEvent =
@@ -517,7 +517,7 @@ let private makeHba (ctrl: AhciController) (ioDom: IoDomain) =
 let private runNonTranslatedInterop () =
     let cfg = { AhciConfig.Default with PortCount = 3; DefaultDiskSectors = 4096UL; DefaultSerialPrefix = "INTRP" }
     let ctrl = AhciController(makeSimHost (), cfg)
-    // Detach port 2 to ensure os/ahci.fs skips empty ports cleanly.
+    // Detach port 2 to ensure drivers/storage/ahci.fs skips empty ports cleanly.
     check "Detach empty port 2" (ctrl.DetachDisk 2)
 
     let h = makeHba ctrl 0L
@@ -664,7 +664,7 @@ let private runIommuTranslatedInterop () =
     let dom = createIoDomain ()
     let h = makeHba ctrl dom
 
-    // test=true executes os/ahci.fs's real ahciIsolationTest against fakeahci!
+    // test=true executes drivers/storage/ahci.fs's real ahciIsolationTest against fakeahci!
     let nPorts = ahciInitHba h true
     checkEq "IOMMU ahciInitHba succeeded" nPorts 1
     let p0 = ahGetPtr h AH_PORTS

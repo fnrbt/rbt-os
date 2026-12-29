@@ -28,13 +28,16 @@ Two interrupt wirings (--irq):
         fsc-pci-model aux line.
   gpio  GpioInt(Level, ActiveLow, ExclusiveAndWake, ...,"\\_SB.GPI0"){pin}
         on pad GPP_E7 of the PCH GPIO controller, as most ADL-P laptops do.
-        Adds Device(\_SB.GPI0) _HID "INTC1055" (Tiger Lake-LP / Alder Lake-P,
-        Linux pinctrl-tigerlake) with its 4 community windows
+        Adds Device(\_SB.GPI0) with the family's _HID and community windows
         (Memory32Fixed, --gpio-base + i*64K) and its shared interrupt
         Interrupt(Level, ActiveLow, Shared){GSI} (the aux line).
 
-Usage: gen_ssdt.py --addr 15.0 --gsi 20 --out DIR [--i2c-addr 0x2c]
-       [--hid DLL075B] [--desc-reg 0x20] [--speed 400000] [--clk-mhz 133]
+--family spt|cnp|adl (default adl) selects the PCH: GPIO _HID, window count and
+pin, I2C input clock and SDA hold (FAMILIES below, also used by the verdicts).
+
+Usage: gen_ssdt.py --addr 15.0 --gsi 20 --out DIR [--family adl]
+       [--i2c-addr 0x2c] [--hid DLL075B] [--desc-reg 0x20] [--speed 400000]
+       [--clk-mhz MHZ] [--gpio-pin PIN]
 Writes DIR/fakehid-ssdt.asl and DIR/fakehid-ssdt.aml (with iasl).
 """
 import argparse
@@ -42,6 +45,17 @@ import os
 import shutil
 import subprocess
 import sys
+
+
+# pci: I2C0 device ID; clk (MHz): Linux intel-lpss-pci; hold_ns: SDA hold, for
+# spt/cnp from Linux intel-lpss-pci, but for adl a legacy BIOS fixture value
+# delivered through SSCN/FMCN/FPCN, not Linux's bxt_i2c_info (42 ns); gpio: ACPI
+# _HID of the PCH GPIO controller; pin: ACPI GpioInt number of GPP_E7.
+FAMILIES = {
+    "spt": dict(pci=0x9D60, clk=120.0, hold_ns=230, gpio="INT344B", windows=3, pin=103),
+    "cnp": dict(pci=0x9DE8, clk=216.0, hold_ns=230, gpio="INT34BB", windows=3, pin=295),
+    "adl": dict(pci=0x51E8, clk=133.0, hold_ns=207, gpio="INTC1055", windows=4, pin=327),
+}
 
 
 def devfn_name(addr: str) -> str:
@@ -55,6 +69,11 @@ def cnt(clk_mhz: float, t_us: float, tf_us: float, offset: int) -> int:
     return int(round(clk_mhz * (t_us + tf_us))) - offset
 
 
+def fast_counts(clk_mhz: float, hold_ns: int) -> tuple:
+    """Fast-mode (HCNT, LCNT, SDA hold) as Linux i2c-designware computes them."""
+    return cnt(clk_mhz, 0.6, 0.3, 3), cnt(clk_mhz, 1.3, 0.3, 1), int(round(clk_mhz * hold_ns / 1000))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--addr", default="15.0", help="PCI slot.fn of the LPSS controller on bus 0")
@@ -63,17 +82,21 @@ def main() -> int:
     ap.add_argument("--hid", default="DLL075B")
     ap.add_argument("--desc-reg", default="0x20")
     ap.add_argument("--speed", type=int, default=400000)
-    ap.add_argument("--clk-mhz", type=float, default=133.0)
+    ap.add_argument("--family", choices=sorted(FAMILIES), default="adl")
+    ap.add_argument("--clk-mhz", type=float, help="I2C input clock (default: the family's)")
     ap.add_argument("--scope", default="\\_SB.PCI0", help="ACPI path of the PCI root bus")
     ap.add_argument("--no-timings", action="store_true", help="omit SSCN/FMCN/FPCN")
     ap.add_argument("--irq", choices=("apic", "gpio"), default="apic")
     ap.add_argument("--pad", choices=("ptp", "elan"), default="ptp")
     ap.add_argument("--trackpoint", action="store_true", help="ELAN forwards TrackPoint packets")
     ap.add_argument("--gpio-base", default="0xfed50000")
-    ap.add_argument("--gpio-pin", default="0x147", help="ACPI GPIO number of the touchpad pad (GPP_E7)")
+    ap.add_argument("--gpio-pin", help="ACPI GPIO number of the touchpad pad (default: the family's GPP_E7)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--iasl", default=os.environ.get("IASL", ""))
     a = ap.parse_args()
+    fam = FAMILIES[a.family]
+    clk = a.clk_mhz or fam["clk"]
+    pin = fam["pin"] if a.gpio_pin is None else int(a.gpio_pin, 0)
 
     elan = a.pad == "elan"
     if a.trackpoint and not elan:
@@ -93,10 +116,9 @@ def main() -> int:
     node = "%s.%s" % (a.scope, devfn_name(a.addr))
     i2c = int(a.i2c_addr, 0)
     desc = int(a.desc_reg, 0)
-    hold = int(round(a.clk_mhz * 0.207))  # bxt i2c-sda-hold-time-ns = 207
-    ss = (cnt(a.clk_mhz, 4.0, 0.3, 3), cnt(a.clk_mhz, 4.7, 0.3, 1))
-    fs = (cnt(a.clk_mhz, 0.6, 0.3, 3), cnt(a.clk_mhz, 1.3, 0.3, 1))
-    fp = (cnt(a.clk_mhz, 0.26, 0.12, 3), cnt(a.clk_mhz, 0.5, 0.12, 1))
+    *fs, hold = fast_counts(clk, fam["hold_ns"])
+    ss = (cnt(clk, 4.0, 0.3, 3), cnt(clk, 4.7, 0.3, 1))
+    fp = (cnt(clk, 0.26, 0.12, 3), cnt(clk, 0.5, 0.12, 1))
     timings = "" if a.no_timings else f"""
         Method (SSCN, 0, NotSerialized) {{ Return (Package (0x03) {{ {ss[0]:#06x}, {ss[1]:#06x}, {hold:#06x} }}) }}
         Method (FMCN, 0, NotSerialized) {{ Return (Package (0x03) {{ {fs[0]:#06x}, {fs[1]:#06x}, {hold:#06x} }}) }}
@@ -105,13 +127,13 @@ def main() -> int:
     if a.irq == "gpio":
         base = int(a.gpio_base, 0)
         mems = "\n".join("                    Memory32Fixed (ReadWrite, %#010x, 0x00010000, )" % (base + i * 0x10000)
-                          for i in range(4))
+                          for i in range(fam["windows"]))
         gpio_dev = f"""
     Scope (\\_SB)
     {{
         Device (GPI0)
         {{
-            Name (_HID, "INTC1055")
+            Name (_HID, "{fam['gpio']}")
             Name (_UID, Zero)
             Name (_DDN, "GPIO Controller")
             Method (_STA, 0, NotSerialized)
@@ -137,7 +159,7 @@ def main() -> int:
         irq_res = f"""GpioInt ({trig}, ActiveLow, ExclusiveAndWake, PullDefault, 0x0000,
                         "{chr(92) * 2}_SB.GPI0", 0x00, ResourceConsumer, , )
                     {{
-                        {int(a.gpio_pin, 0):#06x}
+                        {pin:#06x}
                     }}"""
     else:
         gpio_dev = ""
@@ -170,7 +192,7 @@ def main() -> int:
 """
     asl = f"""/*
  * fakehid: {"ELAN" if elan else "I2C-HID"} touchpad on the LPSS I2C controller at {a.addr}
- * (generated by models/hid/harness/gen_ssdt.py; irq {a.irq}, GSI {a.gsi})
+ * (generated by models/hid/harness/gen_ssdt.py; family {a.family}, irq {a.irq}, GSI {a.gsi})
  */
 DefinitionBlock ("", "SSDT", 2, "FSC", "FAKEHID", 0x00000001)
 {{

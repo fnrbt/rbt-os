@@ -21,7 +21,7 @@ case ${1:-} in
     --check)
         python3 test_elf.py "$work/client.so"
         python3 test_pe.py "$work/client.dll"
-        cmp "$work/images.fs" ../../os/component_images.fs ;;
-    '') mv "$work/images.fs" ../../os/component_images.fs ;;
+        cmp "$work/images.fs" ../../harness/probes/component_images.fs ;;
+    '') mv "$work/images.fs" ../../harness/probes/component_images.fs ;;
     *) echo 'usage: build.sh [--check]' >&2; exit 2 ;;
 esac

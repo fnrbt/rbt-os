@@ -1,7 +1,11 @@
-#load "../os/hv_vsock.fs"
-#load "../os/hv_wayland.fs"
+#load "../lib/wayland/wire.fs"
+#load "../lib/wayland/wayland.fs"
+#load "../services/virtualization/hv_vsock.fs"
+#load "../services/virtualization/hv_wayland.fs"
 
 open HvVsock
+open WaylandWire
+open Wayland
 open HvWayland
 
 let mutable passed = 0
@@ -98,10 +102,10 @@ let unwrapRwl1Wire (frame: byte[]) : uint32 * uint16 * byte[] =
     checkEq "wl event size matches payload" plen sz
     objId, op, payload
 
-let decodeAllOutEvents (srv: WaylandServer) : (uint32 * uint16 * byte[])[] =
+let decodeAllOutEvents (srv: HvWayland.Session) : (uint32 * uint16 * byte[])[] =
     drainOutFrames srv |> Array.map unwrapRwl1Wire
 
-let sendWire (srv: WaylandServer) (msg: byte[]) : Result<unit, string> =
+let sendWire (srv: HvWayland.Session) (msg: byte[]) : Result<unit, string> =
     match encodeRwl1Wire msg with
     | None -> Error "encode_failed"
     | Some f -> feedRwl1Bytes srv f 0 f.Length
@@ -181,7 +185,7 @@ checkEq "sync delete_id value" syncCbId (rdU32 sPay1 8)
 let regId = 2u
 expectOk "get_registry" (sendWire srv (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| regId |])))
 let globals = decodeAllOutEvents srv
-checkEq "8 globals advertised" 8 globals.Length
+checkEq "9 globals advertised" 9 globals.Length
 let checkGlobal idx expectedName expectedIface expectedVer =
     let (oid, op, pay) = globals.[idx]
     checkEq (sprintf "global[%d] obj" idx) regId oid
@@ -201,8 +205,9 @@ checkGlobal 4 GLOBAL_SEAT "wl_seat" 5u
 checkGlobal 5 GLOBAL_OUTPUT "wl_output" 2u
 checkGlobal 6 GLOBAL_DATA_DEVICE_MANAGER "wl_data_device_manager" 3u
 checkGlobal 7 GLOBAL_XDG_DECORATION_MANAGER "zxdg_decoration_manager_v1" 1u
+checkGlobal 8 GLOBAL_VIEWPORTER "wp_viewporter" 1u
 
-// 2c. Bind all 6 globals
+// 2c. Bind core globals
 let compId = 3u
 let shmId = 4u
 let subcompId = 5u
@@ -224,6 +229,13 @@ checkEq "bind subcompositor silent" 0 (drainOutFrames srv).Length
 
 expectOk "bind xdg_wm_base" (sendWire srv (mkBindMsg regId GLOBAL_XDG_WM_BASE "xdg_wm_base" 2u wmBaseId))
 checkEq "bind xdg_wm_base silent" 0 (drainOutFrames srv).Length
+
+// A real v1 libwayland client need not install handlers for any later events.
+expectOk "bind v1 seat" (sendWire srv (mkBindMsg regId GLOBAL_SEAT "wl_seat" 1u 901u))
+expectOk "bind v1 output" (sendWire srv (mkBindMsg regId GLOBAL_OUTPUT "wl_output" 1u 902u))
+checkEq "v1 seat and output event set"
+    [| (901u, WL_SEAT_EV_CAPABILITIES); (902u, WL_OUTPUT_EV_GEOMETRY); (902u, WL_OUTPUT_EV_MODE) |]
+    (decodeAllOutEvents srv |> Array.map (fun (id, op, _) -> id, op))
 
 expectOk "bind wl_seat" (sendWire srv (mkBindMsg regId GLOBAL_SEAT "wl_seat" 5u seatId))
 let seatEvs = decodeAllOutEvents srv
@@ -255,7 +267,7 @@ let (o3, op3, _) = outEvs.[3]
 checkEq "output done" (outputId, WL_OUTPUT_EV_DONE) (o3, op3)
 
 // 2d. xdg_wm_base ping/pong
-match queuePing srv wmBaseId with
+match queuePing srv.Protocol wmBaseId with
 | None ->
     failed <- failed + 1
     printfn "FAIL: queuePing returned None"
@@ -265,7 +277,7 @@ match queuePing srv wmBaseId with
     let (po, pop, pd) = pingEvs.[0]
     checkEq "ping event" (wmBaseId, XDG_WM_BASE_EV_PING, pingSerial) (po, pop, rdU32 pd 8)
     expectOk "pong" (sendWire srv (mkMsg wmBaseId XDG_WM_BASE_OP_PONG (mkU32Args [| pingSerial |])))
-    checkEq "last pong serial" pingSerial srv.LastPongSerial
+    checkEq "last pong serial" pingSerial srv.Protocol.LastPongSerial
 
 // 2e. Create SHM pool (normal order: SHM_CREATE -> SHM_DATA -> wl_shm.create_pool)
 let poolId = 10u
@@ -361,7 +373,7 @@ checkEq "wl_buffer.release" (bufId, WL_BUFFER_EV_RELEASE) (let o, p, _ = commitE
 checkEq "wl_callback.done" (frameCbId, WL_CALLBACK_EV_DONE) (let o, p, _ = commitEvs.[1] in o, p)
 checkEq "delete_id for frame cb" (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, frameCbId) (let o, p, d = commitEvs.[2] in o, p, rdU32 d 8)
 
-match takeCommittedFrame srv with
+match takeCommittedFrame srv.Protocol with
 | None ->
     failed <- failed + 1
     printfn "FAIL: expected CommittedFrame"
@@ -397,7 +409,7 @@ expectOk "late RWL1 SHM_DATA" (feedRwl1Frame srv (Rwl1ShmData (pool2Id, 0u, pixe
 expectOk "attach buf2" (sendWire srv (mkMsg surfId WL_SURFACE_OP_ATTACH (mkU32Args [| buf2Id; 0u; 0u |])))
 expectOk "commit buf2" (sendWire srv (mkMsg surfId WL_SURFACE_OP_COMMIT [||]))
 drainOutFrames srv |> ignore
-match takeCommittedFrame srv with
+match takeCommittedFrame srv.Protocol with
 | None ->
     failed <- failed + 1
     printfn "FAIL: expected CommittedFrame for reverse SHM order"
@@ -473,8 +485,8 @@ checkEq "kbd repeat rate" 25 (rdI32 kr 8)
 checkEq "kbd repeat delay" 600 (rdI32 kr 12)
 
 // Queue pointer/keyboard events into server outbound RWL1 stream
-check "queuePointerEvent" (queuePointerEvent srv pm)
-check "queueKeyboardEvent" (queueKeyboardEvent srv kk)
+check "queuePointerEvent" (srv.Protocol.TrySendEvent pm)
+check "queueKeyboardEvent" (srv.Protocol.TrySendEvent kk)
 let inputEvs = decodeAllOutEvents srv
 checkEq "queued input events count" 2 inputEvs.Length
 checkEq "queued ptr motion" (ptrId, WL_POINTER_EV_MOTION) (let o, p, _ = inputEvs.[0] in o, p)
@@ -631,6 +643,108 @@ drainOutFrames srv |> ignore
 expectOk "pos destroy" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_DESTROY [||]))
 expectOk "pos2 destroy" (sendWire srv (mkMsg popupPos2Id XDG_POSITIONER_OP_DESTROY [||]))
 drainOutFrames srv |> ignore
+
+// ============================================================================
+// Viewporter v1: delayed crop/scale, snapshot lifetime and protocol errors.
+// ============================================================================
+let vpMgr = 100u
+let vp = 101u
+let vpSurf = 102u
+let vpSend id op args = sendWire srv (mkMsg id op (mkU32Args args))
+let vpOk name id op args = expectOk name (vpSend id op args)
+let vpError name id op args offender code =
+    expectErr name (vpSend id op args)
+    let events = decodeAllOutEvents srv
+    checkEq name [| (WL_DISPLAY_ID, WL_DISPLAY_EV_ERROR, offender, code) |]
+        (events |> Array.map (fun (o,p,d) -> o,p,rdU32 d 8,rdU32 d 12))
+let vpCommit () = vpOk "commit viewport state" vpSurf WL_SURFACE_OP_COMMIT [||]
+let vpFrame name w h indices =
+    let f = takeCommittedFrame srv.Protocol |> Option.get
+    checkEq name (vpSurf, w, h, 4 * w, WL_SHM_FORMAT_ARGB8888) (f.SurfaceId, f.Width, f.Height, f.Stride, f.Format)
+    checkEq name (indices |> Array.collect (fun i -> Array.sub pixels (4 * i) 4)) f.Pixels
+let vpDestroy id =
+    vpOk "destroy viewport object" id 0us [||]
+    checkEq "viewport delete_id" [| (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, id) |]
+        (decodeAllOutEvents srv |> Array.map (fun (o,p,d) -> o,p,rdU32 d 8))
+let vpBind () = expectOk "bind viewporter" (sendWire srv (mkBindMsg regId GLOBAL_VIEWPORTER "wp_viewporter" 1u vpMgr))
+let vpGet () = vpOk "get viewport" vpMgr WP_VIEWPORTER_OP_GET_VIEWPORT [|vp; vpSurf|]
+let src = WP_VIEWPORT_OP_SET_SOURCE
+let dst = WP_VIEWPORT_OP_SET_DESTINATION
+let unsetSrc = Array.create 4 (uint32 -256)
+let unsetDst = Array.create 2 (uint32 -1)
+drainCommittedFrames srv.Protocol |> ignore
+vpBind ()
+vpOk "create viewport surface" compId WL_COMPOSITOR_OP_CREATE_SURFACE [|vpSurf|]
+vpError "wrong surface kind" vpMgr WP_VIEWPORTER_OP_GET_VIEWPORT [|vp; compId|] vpMgr 0u
+vpError "reused id" vpMgr WP_VIEWPORTER_OP_GET_VIEWPORT [|compId; vpSurf|] vpMgr 0u
+vpGet ()
+vpError "duplicate viewport" vpMgr WP_VIEWPORTER_OP_GET_VIEWPORT [|103u; vpSurf|] vpMgr 0u
+vpDestroy vpMgr
+vpError "truncated source" vp src [|1u; 2u|] vp 1u
+vpError "negative source" vp src [|uint32 -1; 0u; 256u; 256u|] vp 0u
+vpError "empty source" vp src [|0u; 0u; 0u; 256u|] vp 0u
+vpError "incomplete unset" vp dst [|uint32 -1; 1u|] vp 0u
+vpError "oversized destination" vp dst [|uint32 MAX_DIMENSION + 1u; 1u|] vp 0u
+vpOk "fractional extent" vp src [|256u; 256u; 384u; 512u|]
+vpError "noninteger crop without destination" vpSurf WL_SURFACE_OP_COMMIT [||] vp 1u
+vpOk "scale fractional crop" vp dst [|3u; 2u|]
+vpCommit ()
+checkEq "null content has no size" None (takeCommittedFrame srv.Protocol)
+expectOk "restore SHM" (feedRwl1Frame srv (Rwl1ShmData (poolId, 0u, pixels)))
+vpOk "attach viewport buffer" vpSurf WL_SURFACE_OP_ATTACH [|bufId; 0u; 0u|]
+vpCommit ()
+vpFrame "fractional crop scaled" 3 2 [|5;5;6;9;9;10|]
+checkEq "single release" [|bufId, WL_BUFFER_EV_RELEASE|] (decodeAllOutEvents srv |> Array.map (fun (o,p,_) -> o,p))
+expectOk "reuse released SHM" (feedRwl1Frame srv (Rwl1ShmData (poolId, 0u, Array.zeroCreate 64)))
+vpOk "overflowing right edge" vp src [|0x7fffffffu; 0u; 256u; 256u|]
+vpError "bounds checked at commit" vpSurf WL_SURFACE_OP_COMMIT [||] vp 2u
+vpOk "crop" vp src [|256u;256u;512u;512u|]
+vpOk "unset destination" vp dst unsetDst
+checkEq "viewport requests are pending" None (takeCommittedFrame srv.Protocol)
+vpCommit ()
+vpFrame "crop released snapshot" 2 2 [|5;6;9;10|]
+vpOk "unset source" vp src unsetSrc
+vpOk "downscale" vp dst [|2u;2u|]
+vpCommit ()
+vpFrame "sample pixel centers" 2 2 [|5;7;13;15|]
+vpOk "set buffer scale" vpSurf WL_SURFACE_OP_SET_BUFFER_SCALE [|2u|]
+vpOk "crop after scale" vp src [|256u;0u;256u;256u|]
+vpCommit ()
+vpFrame "source units after buffer scale" 2 2 [|2;3;6;7|]
+vpOk "reset buffer scale" vpSurf WL_SURFACE_OP_SET_BUFFER_SCALE [|1u|]
+vpOk "rotate" vpSurf WL_SURFACE_OP_SET_BUFFER_TRANSFORM [|1u|]
+vpCommit ()
+vpFrame "source units after rotation" 2 2 [|8;8;8;8|]
+vpOk "reset transform" vpSurf WL_SURFACE_OP_SET_BUFFER_TRANSFORM [|0u|]
+checkEq "mapping-only commits do not release again" 0 (drainOutFrames srv).Length
+vpDestroy vp
+checkEq "viewport destroy is pending" None (takeCommittedFrame srv.Protocol)
+vpCommit ()
+vpFrame "destroy restores full frame" 4 4 [|0..15|]
+vpBind ()
+vpGet ()
+let vpXdg = 104u
+vpOk "xdg viewport surface" wmBaseId XDG_WM_BASE_OP_GET_XDG_SURFACE [|vpXdg;vpSurf|]
+vpOk "enlarge full buffer" vp dst [|8u;8u|]
+vpOk "geometry in destination units" vpXdg XDG_SURFACE_OP_SET_WINDOW_GEOMETRY [|2u;2u;4u;4u|]
+vpCommit ()
+vpFrame "geometry clips after scaling" 4 4 [|5;5;6;6;5;5;6;6;9;9;10;10;9;9;10;10|]
+vpOk "change only geometry" vpXdg XDG_SURFACE_OP_SET_WINDOW_GEOMETRY [|0u;0u;2u;2u|]
+vpCommit ()
+vpFrame "geometry remaps snapshot" 2 2 [|0;0;0;0|]
+vpDestroy vpXdg
+vpOk "source outside detached content" vp src [|4096u;0u;256u;256u|]
+vpOk "detach" vpSurf WL_SURFACE_OP_ATTACH [|0u;0u;0u|]
+vpCommit ()
+checkEq "detach clears content" None (takeCommittedFrame srv.Protocol)
+vpDestroy vpSurf
+vpOk "reuse surface id" compId WL_COMPOSITOR_OP_CREATE_SURFACE [|vpSurf|]
+vpError "orphaned viewport" vp dst [|2u;2u|] vp 3u
+vpDestroy vp
+vpGet ()
+vpDestroy vp
+vpDestroy vpSurf
+vpDestroy vpMgr
 
 // ============================================================================
 // 3. Negative / fail-closed validation tests

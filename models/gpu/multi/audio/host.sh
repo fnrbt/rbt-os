@@ -200,7 +200,7 @@ dev_linux_check() {
     echo "audio OK: $(grep -c '^MULTI-AUDIO OK' "$DEV_DIR/results.txt") checks ($(grep -a '^MULTI-AUDIO OK eld' "$DEV_GUEST_LOG" | head -1 | cut -c17-80))"
 }
 
-# OS mode: os/hda.fs (controller-owner proc) + os/hda_test.fs (test client).
+# OS mode: drivers/audio/hda.fs (controller-owner proc) + harness/probes/hda_test.fs (test client).
 # Needs analog=alc256 and/or display=1: the client plays/records the pattern on the analog
 # codec, the codec model judges what arrived.  The client finishes after
 # "[fsc] Ready."

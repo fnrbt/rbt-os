@@ -1,4 +1,8 @@
 #load "Aml.fsx"
+#load "acpi_thermal.fs"
+#load "backlight.fs"
+#load "acpi_power.fs"
+#load "AcpiPanel.fs"
 #load "Battery.fs"
 open Aml
 open System
@@ -9,13 +13,16 @@ let node name =
     if n < 0 then failwithf "missing %s" name
     n
 
-let snapshot supplies =
+let report supplies =
     use writer = new StringWriter()
     let saved = Console.Out
     Console.SetOut writer
-    try Battery.report supplies
-    finally Console.SetOut saved
-    writer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+    let reading =
+        try Battery.report supplies
+        finally Console.SetOut saved
+    reading, writer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+
+let snapshot supplies = report supplies |> snd
 
 let equal expected actual =
     if expected <> actual then failwithf "expected %A, observed %A" expected actual
@@ -37,7 +44,11 @@ let linux =
     |> Array.filter (fun s -> s.StartsWith "APS ") |> Array.map properties |> Array.sort
 let devices = [| for name in ["AC00"; "BAT1"; "BAT2"; "BAT3"; "BAT4"; "BAT5"; "BAT6"; "BAT7"] do
                     Battery.supply (node name) (name = "AC00") |]
-let lines = snapshot devices
+let struct (source, primary), lines = report devices
+equal AcpiPower.AcOnline source
+equal AcpiPower.MilliAmpHours primary.Unit
+equal (Some 450L) (AcpiPower.computeTimeToEmptySec primary source)
+equal (struct (6, 3, 5, 1)) (Battery.snapshot ())
 let compareSupplies (reports: string[]) =
     // A bay with no pack has no Linux sysfs entry. The OS reports its removal.
     equal [|"@BAT \\_SB_.BAT4 present=0"|] (reports |> Array.filter (fun s -> s.Contains "BAT4"))
@@ -55,8 +66,35 @@ match Environment.GetEnvironmentVariable "OS_SERIAL" with
     |> Seq.groupBy (fun line -> line.Split(' ').[1])
     |> Seq.map (snd >> Seq.last) |> Seq.toArray |> compareSupplies
     printfn "PASS: native ACPI service vs Linux"
+    // Only firmware that saw the coalesced up/up and subsequent down writes
+    // emits the final 0x80. The notifications originate in a background poll.
+    let panelEvents =
+        File.ReadLines path
+        |> Seq.filter (fun line -> line.Contains "[acpi] Notify \\_SB_.LCD0 ")
+        |> Seq.map (fun line -> line.Substring(line.LastIndexOf "0x"))
+        |> Seq.toArray
+    equal [|"0x86"; "0x86"; "0x87"; "0x80"|] panelEvents
+    printfn "PASS: native thermal poll -> panel hotkeys and AML readback"
 
 let readInt n = match evalNode n [||] with OInt x -> x | _ -> failwith "not an integer"
+let lcd = node "LCD0"
+let panel = AcpiPanel.tryBind lcd false |> Option.get
+equal 40 (AcpiPanel.level panel)
+AcpiPanel.notify panel (node "BAT1") 0x86
+equal false (AcpiPanel.flush panel)
+AcpiPanel.notify panel lcd 0x86
+AcpiPanel.notify panel lcd 0x86
+equal 0L (readInt (node "LCD0.SETS"))
+equal true (AcpiPanel.flush panel)
+equal 1L (readInt (node "LCD0.SETS"))
+equal 70 (AcpiPanel.level panel)
+AcpiPanel.notify panel lcd 0x87
+equal true (AcpiPanel.flush panel)
+equal 40L (readInt (node "LCD0.BVAL"))
+equal true (AcpiPanel.setLevel panel -5)
+equal 10L (readInt (node "LCD0.BVAL"))
+printfn "PASS: AML panel detection, sparse stepping, deferred _BCM, clamping and _BQC readback"
+
 let bat7 = node "BAT7"
 equal 4000L (readInt (node "BAT7.TRIP"))
 equal true (Battery.notify devices bat7 0x80)
@@ -138,10 +176,12 @@ write 5L 0x0100L
 let unplug = query "_Q12"
 check "online=0" unplug
 check "status=Discharging" unplug
+equal (struct (1, 50, 1, 0)) (Battery.snapshot ())
 write 0x18L 25000L
 query "_Q13" |> check "capacity=80"
 write 5L 1L
 equal [|"@AC \\_SB_.ADP1 online=1"; "@BAT \\_SB_.BAT0 present=0"|] (query "_Q11")
+equal (struct (0, -1, -1, 1)) (Battery.snapshot ())
 write 5L 0x0101L
 write 0x18L 32000L
 write 0x14L 34000L
@@ -156,9 +196,20 @@ nsObj.[node "BAT0.PBIX"] <- OPkg [|OInt 0L|]
 let legacy = query "_Q13"
 check "unit=mAh" legacy
 check "charge_full=32000000" legacy
-nsObj.[node "BAT0._BST"] <- OPkg [|ONone; OInt 0xFFFFFFFFL; OInt 0xFFFFFFFFL; OInt 0xFFFFFFFFL|]
-let missing = query "_Q12"
+// BAT1._BST is a named package; BAT0._BST is an executable EC method.
+let chargePack = [|devices.[1]|]
+nsObj.[node "BAT1._BST"] <- OPkg [|ONone; OInt 0xFFFFFFFFL; OInt 0xFFFFFFFFL; OInt 0xFFFFFFFFL|]
+let missing = snapshot chargePack
 check "status=Unknown" missing
 if missing |> Array.exists (fun s -> s.Contains "capacity=" || s.Contains "_now=") then
     failwithf "invented unknown readings: %A" missing
+nsObj.[node "BAT1._BST"] <- OPkg [|OInt 1L; OInt 0x18000L; OInt 1600L; OInt 11000L|]
+snapshot chargePack |> check "current_now=98304000"
+nsObj.[node "AC00._PSR"] <- OInt 2L
+write 5L 0x0100L
+let struct (unknown, _), _ = report [| pair.[0]; devices.[0] |]
+equal AcpiPower.SupplyUnknown unknown
+write 5L 0x0101L
+let struct (online, _), _ = report [| pair.[0]; devices.[0] |]
+equal AcpiPower.AcOnline online
 printfn "PASS: Linux power_supply properties, EC notify, unplug, replacement and invalid AML"

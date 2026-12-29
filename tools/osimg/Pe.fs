@@ -45,10 +45,16 @@ let private w16 (b: byte[]) o (v: uint16) = BitConverter.TryWriteBytes(Span<byte
 let private w32 (b: byte[]) o (v: uint32) = BitConverter.TryWriteBytes(Span<byte>(b, o, 4), v) |> ignore
 let private w64 (b: byte[]) o (v: uint64) = BitConverter.TryWriteBytes(Span<byte>(b, o, 8), v) |> ignore
 
-/// Size of all headers for `nSections` (+1 for .reloc), file-aligned. The
-/// first section RVA is SectionAlignment (headers fit in one page).
+/// Zero-filled bytes guaranteed between the section table and SizeOfHeaders.
+/// The linker stores its native guest metadata in the last 64 header bytes.
+[<Literal>]
+let HeaderTrailerSize = 64
+
+/// SizeOfHeaders for `nSections` (the final count, including .reloc if
+/// present): headers, section table and trailer slack, file-aligned. Must not
+/// exceed SectionAlignment, the lowest section RVA; `build` checks this.
 let headerSize (nSections: int) =
-    alignTo FileAlignment (128 + 4 + 20 + 240 + 40 * nSections)
+    alignTo FileAlignment (128 + 4 + 20 + 240 + 40 * nSections + HeaderTrailerSize)
 
 /// Encode DIR64 base relocations (IMAGE_REL_BASED_DIR64 = 10) for the given
 /// RVAs as a .reloc section body (blocks per 4 KiB page, each 4-aligned).
@@ -91,7 +97,8 @@ let build (imageBase: uint64) (entryRva: int) (subsystem: uint16) (sections: Sec
                   Characteristics = Scn.reloc } ]
     let n = sections.Length
     let hdr = headerSize n
-    if 128 + 4 + 20 + 240 + 40 * n > SectionAlignment then failwith "PE: too many sections"
+    if hdr > SectionAlignment then
+        failwithf "PE: too many sections (%d): headers 0x%x exceed 0x%x" n hdr SectionAlignment
     // file layout
     let mutable filePos = hdr
     let placed =

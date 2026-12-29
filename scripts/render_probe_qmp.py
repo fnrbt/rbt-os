@@ -15,6 +15,7 @@ KEY = b"[NEST] key delivered"
 COMMON = (
     b"[GPU-V] Bound",
     b"[RENDER-PROBE] bounded frame queue PASS",
+    b"[RENDER-PROBE] window and factory authority PASS",
     b"[RENDER-PROBE] software reference PASS",
     b"[RENDER-PROBE] compositor rejected stale/wrong/undersized and released grants PASS",
     b"[NEST] parent surface configured",
@@ -26,7 +27,8 @@ MODE = {
     ),
     "virgl": (
         b"[GPU-V] VIRGL accepted",
-        b"[VIRGL] draw fenced readback PASS",
+        b"[WIN-GPU] backend=virgl",
+        b"[RENDER-PROBE] fenced image export and credit reuse PASS",
         b"[VIRGL] texture glyph pixels and reuse PASS",
         b"[RENDER-PROBE] VirGL scissor pixels PASS",
         b"[RENDER-PROBE] nested VirGL PASS",
@@ -67,6 +69,8 @@ PATCHES = {
         (218, 230, "102040"),
     ),
 }
+# The second hosted desktop adds another (60,60) before the leaf's (12,28).
+PATCHES["recursive"] = tuple((x + 60, y + 60, rgb) for x, y, rgb in PATCHES["software"])
 SIZE = (1024, 768)
 
 
@@ -118,8 +122,12 @@ class SerialProof:
             elif mode in ("apps-save", "apps-memory"):
                 self.opposite += (b"[APPS] restored",)
         else:
-            self.required = COMMON + MODE[mode]
+            self.required = COMMON + MODE["software" if mode == "recursive" else mode]
             self.opposite = MODE["software" if mode == "virgl" else "virgl"]
+            if mode == "virgl":
+                self.opposite += (b"[WIN-GPU] backend=software",)
+            if mode == "recursive":
+                self.opposite += (b"[NEST] repeated frame rejection", b"[NEST] parent stopped acknowledging")
         self.seen = set()
 
     def read(self):
@@ -181,7 +189,10 @@ def screen_error(path, mode):
     with Image.open(path) as im:
         if im.format != "PPM" or im.mode != "RGB" or im.size != SIZE:
             return f"expected {SIZE} RGB PPM; got {im.size} {im.mode} {im.format}"
-        for x, y, hexrgb in (*PATCHES[mode], (380, 300, MOTIF_DESKTOP)):
+        # Keep the desktop witness in leaf-local coordinates, clear of the
+        # decorated window's shadow at either hosting depth.
+        offset = 60 if mode == "recursive" else 0
+        for x, y, hexrgb in (*PATCHES[mode], (380 + offset, 300 + offset, MOTIF_DESKTOP)):
             expected = tuple(bytes.fromhex(hexrgb))
             for py in range(y - 2, y + 3):
                 for px in range(x - 2, x + 3):
@@ -203,6 +214,17 @@ def x11_capture(path):
     subprocess.run(["import", "-silent", "-screen", "-window", window[1].decode(), "-depth", "8", str(path)],
                    check=True, timeout=5)
     return True
+
+
+# Leaf-local samples of each triangle, the checkbox mark and its background.
+def checkbox_pixels(im, x, y):
+    return tuple(bytes(im.getpixel((x + dx, y + dy))).hex() for dx, dy in
+                 ((32, 32), (100, 48), (12, 113), (9, 105)))
+
+
+def checkbox_colors(enabled):
+    return ("7f4080", "00bf80", "f8fafd", "5c9ae8") if enabled else (
+        "ff0000", "00ff00", "2c2e34", "2c2e34")
 
 
 def exercise_nested_window(qmp, vm, proof, work, deadline):
@@ -255,15 +277,13 @@ def exercise_nested_window(qmp, vm, proof, work, deadline):
             send({"type": "btn", "data": {"button": "left", "down": down}})
         move(50, 0)
         shot = work / ("tinted.ppm" if enabled else "restored.ppm")
-        expected = ("7f4080", "00bf80", "f8fafd", "5c9ae8") if enabled else (
-            "ff0000", "00ff00", "2c2e34", "2c2e34")
+        expected = checkbox_colors(enabled)
         end = min(deadline, time.monotonic() + 5)
         while True:
             check_guest(vm, proof)
             qmp.command("screendump", filename=str(shot), device="render-gpu", head=0, format="ppm")
             with Image.open(shot) as image:
-                actual = tuple(bytes(image.getpixel(p)).hex() for p in
-                               ((176, 184), (244, 200), (156, 265), (153, 257)))
+                actual = checkbox_pixels(image, 144, 152)
             if actual == expected:
                 break
             if time.monotonic() >= end:
@@ -275,11 +295,12 @@ def exercise_nested_window(qmp, vm, proof, work, deadline):
 
 
 def lights(im, enabled, x=669, y=560):
-    # The center and its upper neighbor toggle; the diagonal stays lit.
+    # The center and its upper neighbor toggle. Sample the upper-right
+    # diagonal away from the neighboring editor's focus shadow.
     lit = (255, 209, 102)
     color = lit if enabled else (37, 52, 74)
     return (im.getpixel((x, y)) == color and im.getpixel((x, y - 50)) == color
-            and im.getpixel((x - 50, y - 50)) == lit)
+            and im.getpixel((x + 50, y - 50)) == lit)
 
 
 def exercise_home(ui, logged):
@@ -357,6 +378,50 @@ def exercise_home(ui, logged):
     print("HOME: search, dismissal, nested Lights, parent undo and editor relaunch PASS", flush=True)
 
 
+def exercise_recursive(witness, drag, go, logged, work):
+    logged(b"[NEST] parent surface configured", count=2)
+    active = (85, 136, 204)
+    desktop = tuple(bytes.fromhex(MOTIF_DESKTOP))
+    # Outer client (100,100) 480x360; inner client (160,160) 320x240.
+    # Sample each decorated desktop's left and right bevel independently.
+    def frames(im, x):
+        return all(im.getpixel(p) == active for p in
+                   ((98, 200), (581, 200), (x - 2, 265), (x + 321, 265)))
+
+    witness("recursive", lambda im: frames(im, 160))
+    # Drag only the inner title, through the outer desktop's input lane.
+    # The leaf must move with it, while the outer frame stays fixed.
+    dx, dy = 72, 32
+    drag(365, 149, dx, dy)
+    go(440, 300)
+    witness("inner-moved", lambda im: frames(im, 160 + dx)
+            # The shadow tail can round one channel down at the old bevel.
+            and all(abs(a - b) <= 1 for a, b in zip(im.getpixel((158, 265)), desktop))
+            and all(im.getpixel((x + dx, y + dy)) == tuple(bytes.fromhex(rgb))
+                    for x, y, rgb in PATCHES["recursive"]))
+
+    # A stale transform at either boundary misses the leaf's checkbox.
+    x, y = 172 + dx, 188 + dy
+    for enabled in (True, False):
+        drag(x + 14, y + 111)
+        go(440, 300)
+        expected = checkbox_colors(enabled)
+        witness("inner-tinted" if enabled else "inner-restored",
+                lambda im: frames(im, 160 + dx) and checkbox_pixels(im, x, y) == expected)
+
+    # One click on the enclosing Motif close button must retire both hosted
+    # compositors, including the still-live subtree. Check the whole footprint.
+    stopped = b"[NEST] stopped"
+    if stopped in (work / "serial.log").read_bytes():
+        raise RuntimeError("hosted compositor stopped before close")
+    drag(109, 89)
+    go(700, 500)
+    witness("recursive-closed", lambda im: im.crop((95, 77, 585, 465)).getextrema()
+            == tuple((v, v) for v in desktop))
+    logged(stopped, count=2)
+    print("RENDER-PROBE: recursive drag, leaf checkbox, blend, restore and subtree close PASS", flush=True)
+
+
 def exercise_apps(qmp, vm, proof, work, deadline, mode):
     def witness(name, check):
         end = min(deadline, time.monotonic() + 4)
@@ -416,6 +481,10 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"expected {count} occurrence(s) of {markers}")
             time.sleep(.05)
+
+    if mode == "recursive":
+        exercise_recursive(witness, drag, go, logged, work)
+        return
 
     if mode in ("direct-editor", "home-recovery"):
         caret = (122, 172, 250)
@@ -675,6 +744,8 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
     first = witness("desktop", lambda im: im.getpixel((170, 162)) == sky and
                     im.getpixel(paper) == (82, 97, 116) and im.getpixel((764, 82)) == (255, 255, 255))
     drag(120, 142, 80, 40)
+    # The cursor at the drag endpoint covers the duplicate's bottom edge.
+    go(260, 142)
     painted = witness("paint", lambda im: im.getpixel((170, 162)) == red)
     key("d")
     witness("duplicate", lambda im: im.getpixel((207, 189)) == red and im.getpixel((207, 189)) != painted.getpixel((207, 189)))
@@ -804,6 +875,8 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
         time.sleep(0.1)
     if mode == "software":
         exercise_nested_window(qmp, vm, proof, work, deadline)
+    elif mode == "recursive":
+        exercise_apps(qmp, vm, proof, work, deadline, mode)
     qmp.command("quit")
     if vm.wait(timeout=5) != 0:
         raise RuntimeError(f"QEMU exited with status {vm.returncode} after quit")

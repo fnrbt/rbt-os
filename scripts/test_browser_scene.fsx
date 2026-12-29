@@ -2,7 +2,7 @@
 #load "../../rbt-composit/src/ScenePolicy.fs"
 #load "../../rbt-renderer/PixelRaster.fs"
 #load "../../rbt-renderer/RectScene.fs"
-#load "../os/app_canvas.fs"
+#load "../lib/graphics/app_canvas.fs"
 #load "../user/apps/PdfScene.fs"
 #load "RetainedSceneChecks.fs"
 #load "../user/browser/BrowserPaint.fs"

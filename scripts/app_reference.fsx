@@ -1,4 +1,4 @@
-#load "../os/app_probe.fs"
+#load "../harness/probes/app_probe.fs"
 
 open System.IO
 

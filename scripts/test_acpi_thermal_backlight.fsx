@@ -1,5 +1,5 @@
-#load "../os/acpi_thermal.fs"
-#load "../os/backlight.fs"
+#load "../services/power/acpi_thermal.fs"
+#load "../services/power/backlight.fs"
 
 open AcpiThermal
 open Backlight

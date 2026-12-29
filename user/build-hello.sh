@@ -22,4 +22,4 @@ done
 
 python3 emit-blob.py "$work/hello.elf" "$work/worker.elf" > "$work/user_blobs.fs"
 mv "$work/hello.elf" hello.elf
-mv "$work/user_blobs.fs" ../os/user_blobs.fs
+mv "$work/user_blobs.fs" ../harness/probes/user_blobs.fs

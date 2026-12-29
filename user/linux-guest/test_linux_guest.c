@@ -9,7 +9,7 @@
  *      pool bounds checks, maxPools=64 cap, malformed host frame rejection
  *   3. rbt_portal_shim AF_UNIX loopback: FileChooser, OpenURI, Clipboard +
  *      scheme/traversal/control-char/oversized/spoofed-host rejections
- *   4. rbt_cokernel_agent AF_UNIX loopback (dry-run argv capture): all 8
+ *   4. rbt_system_linux_agent AF_UNIX loopback (dry-run argv capture): all 8
  *      allowlisted verbs + injection/traversal/dash/unknown-verb rejections
  */
 
@@ -19,6 +19,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
+#include <limits.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -169,6 +172,7 @@ typedef struct rbt_ck_opts {
 
 extern int rbt_ck_valid_container_name(const char *s);
 extern int rbt_ck_valid_flatpak_app_id(const char *s);
+extern int rbt_ck_valid_profile(const char *s);
 extern int rbt_ck_valid_search_query(const char *s);
 extern int rbt_ck_valid_nix_hash(const char *s);
 extern int rbt_ck_valid_tail_count(const char *s);
@@ -523,7 +527,7 @@ static void test_proto_headers(void) {
     cin.magic = RBT_CTL_MAGIC;
     cin.msg_type = 0x1234u;
     CHECK(rbt_ctl_encode_header(raw, &cin) == RBT_PROTO_ERR_BAD_TYPE);
-    cin.msg_type = RBT_CTL_COKERNEL_REQUEST;
+    cin.msg_type = RBT_CTL_SYSTEM_LINUX_REQUEST;
     cin.payload_len = RBT_CTL_MAX_PAYLOAD + 1u;
     CHECK(rbt_ctl_encode_header(raw, &cin) == RBT_PROTO_ERR_TOO_LARGE);
 }
@@ -541,7 +545,7 @@ static void test_wl_shim_memfd_and_lifecycle(void) {
     const uint32_t pool_size = 100u * 1024u; /* spans 2 chunks: 64 KiB + 36 KiB */
     const uint32_t resized_size = 128u * 1024u;
     uint8_t *src;
-    uint32_t i, pid, sz, off, dlen;
+    uint32_t i, pid = 0, sz = 0, off = 0, dlen = 0;
 
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cpair) == 0);
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hpair) == 0);
@@ -665,12 +669,32 @@ static void test_wl_shim_memfd_and_lifecycle(void) {
         CHECK(memcmp(ev, ev_rx, sizeof(ev)) == 0);
     }
 
-    /* 7. Destroy pool -> WIRE + SHM_CLOSE */
+    /* 7. Xwayland drops the pool before committing its buffers. Keep the
+     * mapping (and its ID) until both wl_buffers have been destroyed. */
+    for (i = 20u; i <= 21u; i++) {
+        wl_build_create_buffer(msg, 10u, i, 0, 10, 4, 40, 0u);
+        CHECK(t_write_all(cpair[0], msg, 32u) == 0);
+        CHECK(rbt_wl_handle_client_readable(conn) == 0);
+        CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+        CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == 32u);
+        free(payload);
+    }
     wl_build_pool_destroy(msg, 10u);
     CHECK(t_write_all(cpair[0], msg, 8u) == 0);
     CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    for (i = 20u; i <= 21u; i++) {
+        rbt_put_le32(msg, i);
+        rbt_put_le32(msg + 4, 8u << 16); /* wl_buffer.destroy */
+        CHECK(t_write_all(cpair[0], msg, 8u) == 0);
+        CHECK(rbt_wl_handle_client_readable(conn) == 0);
+        CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+        CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == 8u);
+        CHECK(rbt_get_le32(payload) == i);
+        free(payload);
+    }
     CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
     CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == 8u);
+    CHECK(rbt_get_le32(payload) == 10u);
     free(payload);
     CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
     CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_CLOSE);
@@ -735,7 +759,7 @@ static void test_wl_shim_pipe_and_limits(void) {
     const uint8_t pattern[16] = "RBT-PIPE-SHM-01";
     rbt_wl_header_t hdr;
     uint8_t *payload = NULL;
-    uint32_t pid, sz, off, dlen;
+    uint32_t pid = 0, sz = 0, off = 0, dlen = 0;
     uint32_t i;
 
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cpair) == 0);
@@ -999,13 +1023,13 @@ static void test_portal_shim(void) {
     close(hpair[1]);
 }
 
-/* ---------- Test 4: rbt_cokernel_agent ---------- */
+/* ---------- Test 4: rbt_system_linux_agent ---------- */
 
 static void check_ck_dry_run(int client_fd, int agent_fd, const char *req_json,
                              uint16_t expect_type, const char *expect_substr) {
     rbt_ctl_header_t hdr;
     char *resp = NULL;
-    CHECK(t_send_ctl_frame(client_fd, RBT_CTL_COKERNEL_REQUEST,
+    CHECK(t_send_ctl_frame(client_fd, RBT_CTL_SYSTEM_LINUX_REQUEST,
                            req_json, strlen(req_json)) == 0);
     CHECK(rbt_ck_serve_one_fd(agent_fd, true) == 0);
     CHECK(t_recv_ctl_frame(client_fd, &hdr, &resp) == 0);
@@ -1016,7 +1040,7 @@ static void check_ck_dry_run(int client_fd, int agent_fd, const char *req_json,
     free(resp);
 }
 
-static void test_cokernel_agent(void) {
+static void test_system_linux_agent(void) {
     int pair[2];
     char long_name[66];
     char long_hash[130];
@@ -1083,10 +1107,18 @@ static void test_cokernel_agent(void) {
     /* End-to-end AF_UNIX loopback (dry-run argv capture) */
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
 
-    /* All 8 allowlisted verbs */
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-build\",\"arg\":\"run\"}",
+                     RBT_CTL_RESP_OK, "\"--pull=never\",\"--network=none\"");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-build\",\"arg\":\"--privileged\"}",
+                     RBT_CTL_RESP_ERR, "invalid_build_operation");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-build\",\"arg\":\"run\",\"tail\":\"id\"}",
+                     RBT_CTL_RESP_ERR, "invalid_build_operation");
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"health\"}",
-                     RBT_CTL_RESP_OK, "\"agent\":\"rbt-cokernel-agent\"");
+                     RBT_CTL_RESP_OK, "\"agent\":\"rbt-system-linux-agent\"");
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"podman-ps\"}",
                      RBT_CTL_RESP_OK, "[\"podman\",\"ps\",\"--format\",\"json\"]");
@@ -1216,21 +1248,338 @@ static void test_cokernel_agent(void) {
     close(pair[1]);
 }
 
-static void test_cokernel_cli_and_live_exec(void) {
+static int t_rm_entry(const char *path, const struct stat *st, int type, struct FTW *ftw) {
+    (void)st;
+    (void)type;
+    (void)ftw;
+    return remove(path);
+}
+
+static char *t_save_env(const char *name) {
+    const char *v = getenv(name);
+    return v ? strdup(v) : NULL;
+}
+
+static void t_restore_env(const char *name, char *saved) {
+    if (saved) {
+        (void)setenv(name, saved, 1);
+        free(saved);
+    } else {
+        (void)unsetenv(name);
+    }
+}
+
+/* Send a live request; returns the response type and leaves JSON in resp. */
+static uint16_t t_ck_live(const char *req, char *resp, size_t cap) {
+    uint16_t type = 0u;
+    int n = rbt_ck_handle_request_json((const uint8_t *)req, strlen(req), false,
+                                       &type, resp, cap);
+    CHECK(n > 0);
+    return type;
+}
+
+/* The fake flatpak renames its dump into place, so a visible file is complete. */
+static bool t_take_dump(const char *path, char *out, size_t cap) {
+    out[0] = '\0';
+    for (int tries = 0; tries < 250; tries++) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            size_t used = 0u;
+            ssize_t n;
+            while (used + 1u < cap && (n = read(fd, out + used, cap - 1u - used)) > 0) {
+                used += (size_t)n;
+            }
+            out[used] = '\0';
+            close(fd);
+            (void)unlink(path);
+            return used > 0u;
+        }
+        usleep(20000);
+    }
+    return false;
+}
+
+static void test_system_linux_profiles(void) {
+    static const char *const bad_values[] = {
+        "\"\"", "\"default\"", "\"Default\"", "\"DEFAULT\"", "\"-work\"", "\"_work\"",
+        "\".\"", "\"..\"", "\"../work\"", "\"a/b\"", "\"a.b\"", "\"a b\"", "\"work \"",
+        "\"a;id\"", "\"$(id)\"", "\"a=b\"",
+        "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", /* 33 */
+        "\"w\\u006frk\"", "\"w\xC3\xB6rk\"", "null", "1", "true", "[\"work\"]", "{}"
+    };
+    static const char *const bad_requests[] = {
+        "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":\"a\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":\"\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\"}",
+        "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"Profile\":\"a\"}",
+        "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile_id\":\"a\"}",
+        "{\"verb\":\"flatpak-run\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"tail\":\"1\",\"profile\":\"a\"}",
+        "{\"verb\":\"health\",\"profile\":\"a\"}",
+        "{\"verb\":\"podman-ps\",\"profile\":\"a\"}",
+        "{\"verb\":\"podman-logs\",\"arg\":\"api\",\"profile\":\"a\"}",
+        "{\"verb\":\"podman-build\",\"arg\":\"begin\",\"profile\":\"a\"}",
+        "{\"verb\":\"podman-build\",\"arg\":\"run\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-list\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-info\",\"arg\":\"org.a.App\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-install\",\"arg\":\"org.a.App\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-install-start\",\"arg\":\"org.a.App\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-install-progress\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-uninstall\",\"arg\":\"org.a.App\",\"profile\":\"a\"}",
+        "{\"verb\":\"flatpak-update\",\"profile\":\"a\"}"
+    };
+    static const char script[] =
+        "#!/bin/sh\n"
+        "{\n"
+        "  printf 'host-home %s\\nuser-dir %s\\nhost-xdg %s\\nhost-bus %s\\n' "
+        "\"$HOME\" \"$FLATPAK_USER_DIR\" \"${XDG_CONFIG_HOME-unset}\" "
+        "\"${DBUS_SESSION_BUS_ADDRESS-unset}\"\n"
+        "  for a in \"$@\"; do\n"
+        "    printf '%s\\n' \"$a\"\n"
+        "    case \"$a\" in --env=HOME=*|--env=XDG_*_HOME=*)\n"
+        "      d=\"${a#--env=*=}\"\n"
+        "      [ ! -e \"$d/marker\" ] || echo STALE\n"
+        "      echo x > \"$d/marker\" || echo UNWRITABLE ;;\n"
+        "    esac\n"
+        "  done\n"
+        "} > \"$0.tmp\"\n"
+        "mv \"$0.tmp\" \"$0.out\"\n";
+    static const char fixed_x11[] =
+        "run\n--share=ipc\n--filesystem=/run/rbt:rw\n--socket=wayland\n--socket=x11\n"
+        "--env=XDG_RUNTIME_DIR=/run/rbt\n--env=WAYLAND_DISPLAY=wayland-0\n"
+        "--env=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/rbt/bus\n"
+        "--env=GDK_BACKEND=wayland,x11\n--env=GSK_RENDERER=cairo\n"
+        "--env=LIBGL_ALWAYS_SOFTWARE=1\n--env=GSETTINGS_BACKEND=memory\n"
+        "--env=LANG=C.UTF-8\n--env=LC_ALL=C.UTF-8\n"
+        "--env=GTK_USE_PORTAL=0\n--env=ADW_DISABLE_PORTAL=1\n";
+    /* Named: inherited grants reset first, one socket granted, no session bus. */
+    static const char named_x11[] =
+        "run\n--share=ipc\n--nofilesystem=host:reset\n--filesystem=/run/rbt/wayland-0\n"
+        "--socket=wayland\n--socket=x11\n--nosocket=session-bus\n--no-session-bus\n"
+        "--env=XDG_RUNTIME_DIR=/run/rbt\n--env=WAYLAND_DISPLAY=wayland-0\n"
+        "--env=DBUS_SESSION_BUS_ADDRESS=disabled:\n"
+        "--env=GDK_BACKEND=wayland,x11\n--env=GSK_RENDERER=cairo\n"
+        "--env=LIBGL_ALWAYS_SOFTWARE=1\n--env=GSETTINGS_BACKEND=memory\n"
+        "--env=LANG=C.UTF-8\n--env=LC_ALL=C.UTF-8\n"
+        "--env=GTK_USE_PORTAL=0\n--env=ADW_DISABLE_PORTAL=1\n";
+    static const char *const names[] = {
+        "HOME", "PATH", "DISPLAY", "FLATPAK_USER_DIR",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME"
+    };
+    enum { NAMES = sizeof(names) / sizeof(names[0]), CAP = 65536 };
+    char *saved[NAMES];
+    char tmpl[] = "/tmp/rbt_ck_profile_XXXXXX";
+    char root[PATH_MAX];
+    char path[PATH_MAX + 64];
+    char script_path[PATH_MAX + 64];
+    char out_path[PATH_MAX + 64];
+    char req[256];
+    char *resp = (char *)malloc(CAP);
+    char *dump = (char *)malloc(CAP);
+    char *want = (char *)malloc(CAP);
+    char *search = (char *)malloc(CAP);
+    struct stat st;
+    int fd;
+
+    CHECK(rbt_ck_valid_profile("a") == 1);
+    CHECK(rbt_ck_valid_profile("0Work_two-3") == 1);
+    CHECK(rbt_ck_valid_profile("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == 1); /* 32 */
+
+    for (int i = 0; i < NAMES; i++) {
+        saved[i] = t_save_env(names[i]);
+    }
+    if (!resp || !dump || !want || !search || !mkdtemp(tmpl) || !realpath(tmpl, root)) {
+        CHECK(false);
+        goto done;
+    }
+    CHECK(snprintf(script_path, sizeof(script_path), "%s/flatpak", root) < (int)sizeof(script_path));
+    CHECK(snprintf(out_path, sizeof(out_path), "%s/flatpak.out", root) < (int)sizeof(out_path));
+    CHECK(snprintf(search, CAP, "%s:%s", root, saved[1] ? saved[1] : "/usr/bin:/bin") < CAP);
+    fd = open(script_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
+    CHECK(fd >= 0 && t_write_all(fd, script, sizeof(script) - 1u) == 0);
+    if (fd >= 0) {
+        close(fd);
+    }
+    CHECK(setenv("HOME", root, 1) == 0);
+    CHECK(setenv("PATH", search, 1) == 0);
+    CHECK(setenv("DISPLAY", ":0", 1) == 0);
+    CHECK(setenv("XDG_CONFIG_HOME", "/shared-config", 1) == 0);
+    (void)unsetenv("FLATPAK_USER_DIR");
+    (void)unsetenv("XDG_DATA_HOME");
+
+    /* Rejected requests answer with an error and never touch profile state. */
+    for (size_t i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++) {
+        CHECK(snprintf(req, sizeof(req),
+                       "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":%s}",
+                       bad_values[i]) < (int)sizeof(req));
+        CHECK(t_ck_live(req, resp, CAP) == RBT_CTL_RESP_ERR);
+        CHECK(strstr(resp, "invalid_profile") || strstr(resp, "malformed_request"));
+    }
+    for (size_t i = 0; i < sizeof(bad_requests) / sizeof(bad_requests[0]); i++) {
+        CHECK(t_ck_live(bad_requests[i], resp, CAP) == RBT_CTL_RESP_ERR);
+        CHECK(strstr(resp, "\"ok\":false") != NULL);
+    }
+    CHECK(snprintf(path, sizeof(path), "%s/.var", root) < (int)sizeof(path));
+    CHECK(lstat(path, &st) != 0 && errno == ENOENT);
+
+    /* Dry run shows the real launch arguments without creating state. */
+    {
+        int sp[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+        CHECK(snprintf(want, CAP, "\"--env=XDG_DATA_HOME=%s/.var/rbt-profiles/org.a.App/work"
+                       "/.var/app/org.a.App/data\"", root) < CAP);
+        check_ck_dry_run(sp[0], sp[1],
+                         "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":\"work\"}",
+                         RBT_CTL_RESP_OK, want);
+        close(sp[0]);
+        close(sp[1]);
+        CHECK(lstat(path, &st) != 0 && errno == ENOENT);
+    }
+
+    /* Without X11 a named launch has no X socket, and still no shared bus or
+     * broad filesystem grant. */
+    {
+        static const char named[] =
+            "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":\"work\"}";
+        uint16_t type = 0u;
+        CHECK(setenv("DISPLAY", "", 1) == 0);
+        CHECK(rbt_ck_handle_request_json((const uint8_t *)named, sizeof(named) - 1u, true,
+                                         &type, resp, CAP) > 0);
+        CHECK(type == RBT_CTL_RESP_OK);
+        CHECK(strstr(resp, "\"--nofilesystem=host:reset\",\"--filesystem=/run/rbt/wayland-0\","
+                     "\"--socket=wayland\",\"--nosocket=session-bus\",\"--no-session-bus\"") != NULL);
+        CHECK(strstr(resp, "--socket=x11") == NULL);
+        CHECK(strstr(resp, "\"--env=GDK_BACKEND=wayland\"") != NULL);
+        CHECK(strstr(resp, "/run/rbt/bus") == NULL && strstr(resp, "/run/rbt:rw") == NULL);
+        CHECK(setenv("DISPLAY", ":0", 1) == 0);
+    }
+
+    /* HOME unset or empty (minimal init): use this user's /etc/passwd home.
+     * Dry run only, so the real home directory is never written. */
+    for (int empty = 0; empty < 2; empty++) {
+        static const char named[] =
+            "{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":\"work\"}";
+        char home[PATH_MAX] = "";
+        const struct passwd *pw = NULL;
+        FILE *f = fopen("/etc/passwd", "re");
+        uint16_t type = 0u;
+        bool found;
+
+        while (f && (pw = fgetpwent(f)) != NULL && pw->pw_uid != geteuid()) {
+        }
+        found = pw && pw->pw_dir[0] == '/' && realpath(pw->pw_dir, home);
+        if (f) {
+            (void)fclose(f);
+        }
+        CHECK((empty ? setenv("HOME", "", 1) : unsetenv("HOME")) == 0);
+        CHECK(rbt_ck_handle_request_json((const uint8_t *)named, sizeof(named) - 1u, true,
+                                         &type, resp, CAP) > 0);
+        if (found) {
+            CHECK(snprintf(want, CAP, "\"--env=HOME=%s/.var/rbt-profiles/org.a.App/work"
+                           "/.var/app/org.a.App\"", strcmp(home, "/") == 0 ? "" : home) < CAP);
+            CHECK(type == RBT_CTL_RESP_OK && strstr(resp, want) != NULL);
+        } else {
+            CHECK(type == RBT_CTL_RESP_ERR && strstr(resp, "profile_state_unavailable") != NULL);
+        }
+        CHECK(setenv("HOME", root, 1) == 0);
+    }
+
+    /* Longest argv is X11 + GIMP + profile. Case-distinct profiles and distinct
+     * apps must each get fresh, writable directories (no STALE/UNWRITABLE). */
+    {
+        static const char *const runs[][2] = {
+            { "org.gimp.GIMP", "work" }, { "org.gimp.GIMP", "Work" },
+            { "org.gimp.GIMP", "home-2" }, { "org.a.App", "work" }
+        };
+        for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+            const char *app = runs[i][0];
+            char home[PATH_MAX + 256];
+            char state[PATH_MAX + 512];
+            CHECK(snprintf(home, sizeof(home), "%s/.var/rbt-profiles/%s/%s",
+                           root, app, runs[i][1]) < (int)sizeof(home));
+            CHECK(snprintf(state, sizeof(state), "%s/.var/app/%s", home, app) < (int)sizeof(state));
+            CHECK(snprintf(want, CAP,
+                           "host-home %s\nuser-dir %s/.local/share/flatpak\nhost-xdg unset\n"
+                           "host-bus disabled:\n%s"
+                           "--env=HOME=%s\n--env=XDG_CONFIG_HOME=%s/config\n"
+                           "--env=XDG_CACHE_HOME=%s/cache\n--env=XDG_DATA_HOME=%s/data\n"
+                           "--env=XDG_STATE_HOME=%s/.local/state\n%s\n%s",
+                           home, root, named_x11, state, state, state, state, state, app,
+                           strcmp(app, "org.gimp.GIMP") == 0 ? "--no-splash\n" : "") < CAP);
+            CHECK(snprintf(req, sizeof(req),
+                           "{\"verb\":\"flatpak-run\",\"arg\":\"%s\",\"profile\":\"%s\"}",
+                           app, runs[i][1]) < (int)sizeof(req));
+            CHECK(t_ck_live(req, resp, CAP) == RBT_CTL_RESP_OK);
+            CHECK(snprintf(req, sizeof(req), "\"profile\":\"%s\"}", runs[i][1]) < (int)sizeof(req));
+            CHECK(strstr(resp, "\"pid\":") != NULL && strstr(resp, req) != NULL);
+            CHECK(t_take_dump(out_path, dump, CAP));
+            CHECK(strcmp(dump, want) == 0);
+            CHECK(stat(home, &st) == 0 && (st.st_mode & 0777) == 0700);
+        }
+    }
+
+    /* Relaunching a profile returns to its existing state. */
+    CHECK(t_ck_live("{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":\"work\"}",
+                    resp, CAP) == RBT_CTL_RESP_OK);
+    CHECK(t_take_dump(out_path, dump, CAP));
+    CHECK(strstr(dump, "STALE\n") != NULL);
+
+    /* No profile: the launcher environment and arguments are unchanged. */
+    CHECK(t_ck_live("{\"verb\":\"flatpak-run\",\"arg\":\"org.gimp.GIMP\"}",
+                    resp, CAP) == RBT_CTL_RESP_OK);
+    CHECK(strstr(resp, "profile") == NULL);
+    CHECK(t_take_dump(out_path, dump, CAP));
+    CHECK(snprintf(want, CAP, "host-home %s\nuser-dir \nhost-xdg /shared-config\n"
+                   "host-bus unix:path=/run/rbt/bus\n%s"
+                   "org.gimp.GIMP\n--no-splash\n", root, fixed_x11) < CAP);
+    CHECK(strcmp(dump, want) == 0);
+
+    /* A symlinked profile would alias another profile's state. */
+    CHECK(snprintf(path, sizeof(path), "%s/.var/rbt-profiles/org.a.App/alias", root) < (int)sizeof(path));
+    CHECK(symlink("work", path) == 0);
+    CHECK(t_ck_live("{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":\"alias\"}",
+                    resp, CAP) == RBT_CTL_RESP_ERR);
+    CHECK(strstr(resp, "profile_state_unavailable") != NULL);
+
+    /* execvp failure is an error, never a PID: not executable, then missing. */
+    CHECK(setenv("PATH", root, 1) == 0);
+    for (int missing = 0; missing < 2; missing++) {
+        CHECK((missing ? unlink(script_path) : chmod(script_path, 0644)) == 0);
+        CHECK(t_ck_live("{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\"}",
+                        resp, CAP) == RBT_CTL_RESP_ERR);
+        CHECK(strstr(resp, "spawn_failed") != NULL && strstr(resp, "\"pid\"") == NULL);
+        CHECK(t_ck_live("{\"verb\":\"flatpak-run\",\"arg\":\"org.a.App\",\"profile\":\"work\"}",
+                        resp, CAP) == RBT_CTL_RESP_ERR);
+        CHECK(strstr(resp, "spawn_failed") != NULL && strstr(resp, "\"pid\"") == NULL);
+    }
+    CHECK(access(out_path, F_OK) != 0);
+    CHECK(nftw(root, t_rm_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+
+done:
+    for (int i = 0; i < NAMES; i++) {
+        t_restore_env(names[i], saved[i]);
+    }
+    free(resp);
+    free(dump);
+    free(want);
+    free(search);
+}
+
+static void test_system_linux_cli_and_live_exec(void) {
     rbt_ck_opts_t opts;
-    char *av_ok[] = { "rbt_cokernel_agent", "--vsock-connect-host", "5002", "--dry-run", "--once" };
-    char *av_def[] = { "rbt_cokernel_agent" };
-    char *av_zero[] = { "rbt_cokernel_agent", "--vsock-connect-host", "0" };
-    char *av_neg[] = { "rbt_cokernel_agent", "--vsock-connect-host", "-5" };
-    char *av_bad[] = { "rbt_cokernel_agent", "--vsock-connect-host", "abc" };
-    char *av_miss[] = { "rbt_cokernel_agent", "--vsock-connect-host" };
-    char *av_conflict1[] = { "rbt_cokernel_agent", "--host-unix", "/tmp/x", "--vsock-connect-host", "5002" };
-    char *av_conflict2[] = { "rbt_cokernel_agent", "--vsock-listen", "5002", "--vsock-connect-host", "5002" };
-    char *av_unknown[] = { "rbt_cokernel_agent", "--bogus" };
+    char *av_ok[] = { "rbt_system_linux_agent", "--vsock-connect-host", "5002", "--dry-run", "--once" };
+    char *av_def[] = { "rbt_system_linux_agent" };
+    char *av_zero[] = { "rbt_system_linux_agent", "--vsock-connect-host", "0" };
+    char *av_neg[] = { "rbt_system_linux_agent", "--vsock-connect-host", "-5" };
+    char *av_bad[] = { "rbt_system_linux_agent", "--vsock-connect-host", "abc" };
+    char *av_miss[] = { "rbt_system_linux_agent", "--vsock-connect-host" };
+    char *av_conflict1[] = { "rbt_system_linux_agent", "--host-unix", "/tmp/x", "--vsock-connect-host", "5002" };
+    char *av_conflict2[] = { "rbt_system_linux_agent", "--vsock-listen", "5002", "--vsock-connect-host", "5002" };
+    char *av_unknown[] = { "rbt_system_linux_agent", "--bogus" };
 
     /* 1. CLI parsing checks including --vsock-connect-host */
     CHECK(rbt_ck_parse_args(1, av_def, &opts) == 0);
-    CHECK(opts.mode == RBT_CK_MODE_VSOCK_LISTEN && opts.vsock_port == RBT_COKERNEL_VSOCK_PORT);
+    CHECK(opts.mode == RBT_CK_MODE_VSOCK_LISTEN && opts.vsock_port == RBT_SYSTEM_LINUX_VSOCK_PORT);
     CHECK(rbt_ck_parse_args(5, av_ok, &opts) == 0);
     CHECK(opts.mode == RBT_CK_MODE_VSOCK_CONNECT_HOST);
     CHECK(opts.vsock_port == 5002u && opts.dry_run && opts.once);
@@ -1260,20 +1609,20 @@ static void test_cokernel_cli_and_live_exec(void) {
             _exit(0);
         }
         close(sp[1]);
-        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_COKERNEL_REQUEST,
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_SYSTEM_LINUX_REQUEST,
                                "{\"verb\":\"health\"}", 17u) == 0);
         CHECK(t_recv_ctl_frame(sp[0], &hdr, &resp) == 0);
-        CHECK(hdr.msg_type == RBT_CTL_RESP_OK && strstr(resp, "rbt-cokernel-agent") != NULL);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_OK && strstr(resp, "rbt-system-linux-agent") != NULL);
         free(resp);
 
-        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_COKERNEL_REQUEST,
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_SYSTEM_LINUX_REQUEST,
                                "{\"verb\":\"flatpak-search\",\"arg\":\"calc\"}", 38u) == 0);
         CHECK(t_recv_ctl_frame(sp[0], &hdr, &resp) == 0);
         CHECK(hdr.msg_type == RBT_CTL_RESP_OK &&
               strstr(resp, "--columns=application,name,description,version") != NULL);
         free(resp);
 
-        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_COKERNEL_REQUEST,
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_SYSTEM_LINUX_REQUEST,
                                "{\"verb\":\"shell\"}", 16u) == 0);
         CHECK(t_recv_ctl_frame(sp[0], &hdr, &resp) == 0);
         CHECK(hdr.msg_type == RBT_CTL_RESP_ERR && strstr(resp, "verb_not_allowed") != NULL);
@@ -1314,9 +1663,9 @@ static void test_cokernel_cli_and_live_exec(void) {
             "  awk 'BEGIN{for(i=0;i<300000;i++) printf \"A\"}'\n"
             "  exit 0\n"
             "elif [ \"$cmd\" = \"run\" ]; then\n"
-            "  app=''\n"
-            "  for a in \"$@\"; do app=\"$a\"; done\n"
-            "  printf '%%s|%%s|%%s|%%s|%%s|%%s' "
+            "  x11=off\n"
+            "  for a in \"$@\"; do [ \"$a\" != --socket=x11 ] || x11=on; app=\"$a\"; done\n"
+            "  printf '%%s|%%s|%%s|%%s|%%s|%%s|%%s' \"$x11\" "
             "\"$app\" \"$WAYLAND_DISPLAY\" \"$XDG_RUNTIME_DIR\" "
             "\"$GDK_BACKEND\" \"$GSK_RENDERER\" \"$LIBGL_ALWAYS_SOFTWARE\" > '%s'\n"
             "  sleep 1\n"
@@ -1408,7 +1757,7 @@ static void test_cokernel_cli_and_live_exec(void) {
                 _exit(0);
             }
             close(sp[1]);
-            CHECK(t_send_ctl_frame(sp[0], RBT_CTL_COKERNEL_REQUEST, req, strlen(req)) == 0);
+            CHECK(t_send_ctl_frame(sp[0], RBT_CTL_SYSTEM_LINUX_REQUEST, req, strlen(req)) == 0);
             CHECK(t_recv_ctl_frame(sp[0], &hdr, &frame) == 0);
             CHECK(frame && hdr.msg_type == RBT_CTL_RESP_OK && strstr(frame, "\"progress_type\":514"));
             free(frame);
@@ -1435,12 +1784,16 @@ static void test_cokernel_cli_and_live_exec(void) {
         CHECK(rlen < 270000);
 
         /* flatpak-run: detached non-blocking with required env vars + real pid */
-        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-run\",\"arg\":\"org.gnome.Calculator\"}", 51u,
-                                          false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
-        CHECK(rlen > 0 && rtype == RBT_CTL_RESP_OK);
-        CHECK(strstr(resp_buf, "\"ok\":true,\"verb\":\"flatpak-run\",\"app_id\":\"org.gnome.Calculator\",\"pid\":") != NULL);
-        {
-            char env_buf[256];
+        const char *saved_display = getenv("DISPLAY");
+        char *old_display = saved_display ? strdup(saved_display) : NULL;
+        for (int x11 = 0; x11 < 2; x11++) {
+            CHECK(setenv("DISPLAY", x11 ? ":0" : "", 1) == 0);
+            (void)unlink(env_dump_path);
+            rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-run\",\"arg\":\"org.gnome.Calculator\"}", 51u,
+                                              false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
+            CHECK(rlen > 0 && rtype == RBT_CTL_RESP_OK);
+            CHECK(strstr(resp_buf, "\"ok\":true,\"verb\":\"flatpak-run\",\"app_id\":\"org.gnome.Calculator\",\"pid\":") != NULL);
+            char env_buf[256] = {0};
             ssize_t n = 0;
             int tries;
             for (tries = 0; tries < 50; tries++) {
@@ -1465,8 +1818,15 @@ static void test_cokernel_cli_and_live_exec(void) {
                 }
             }
             CHECK(n > 0);
-            CHECK(strcmp(env_buf,
-                         "org.gnome.Calculator|wayland-0|/run/rbt|wayland|cairo|1") == 0);
+            CHECK(strcmp(env_buf, x11
+                         ? "on|org.gnome.Calculator|wayland-0|/run/rbt|wayland,x11|cairo|1"
+                         : "off|org.gnome.Calculator|wayland-0|/run/rbt|wayland|cairo|1") == 0);
+        }
+        if (old_display) {
+            (void)setenv("DISPLAY", old_display, 1);
+            free(old_display);
+        } else {
+            (void)unsetenv("DISPLAY");
         }
 
         if (orig_path_dup) {
@@ -1587,7 +1947,7 @@ static void test_virgl_gpu_forwarding(void) {
     uint8_t *rpay = NULL;
     rbt_gpu_create_req_t creq;
     uint8_t cbuf[RBT_GPU_RESOURCE_CREATE_SIZE];
-    rbt_gpu_resp_t gresp;
+    rbt_gpu_resp_t gresp = {0};
     uint32_t tex_handle = 0u;
     uint32_t vb_handle = 0u;
     uint32_t depth_handle = 0u;
@@ -1942,7 +2302,7 @@ static void test_clipboard_and_audio_forwarding(void) {
     rbt_ctl_header_t rhdr;
     uint8_t *rpay = NULL;
     rbt_audio_pcm_hdr_t ahdr;
-    rbt_audio_status_resp_t astat;
+    rbt_audio_status_resp_t astat = {0};
 
     memset(&pcap, 0, sizeof(pcap));
     memset(&ckcap, 0, sizeof(ckcap));
@@ -2043,7 +2403,7 @@ static void test_clipboard_and_audio_forwarding(void) {
         }
     }
 
-    /* 3. PCM audio submit + drain on cokernel endpoint (F32LE mono 44.1 kHz) */
+    /* 3. PCM audio submit + drain on system-linux endpoint (F32LE mono 44.1 kHz) */
     {
         uint8_t frame[RBT_AUDIO_HDR_SIZE + 64u * 1u * 4u];
         uint32_t i;
@@ -2097,8 +2457,9 @@ int main(void) {
     test_wl_shim_memfd_and_lifecycle();
     test_wl_shim_pipe_and_limits();
     test_portal_shim();
-    test_cokernel_agent();
-    test_cokernel_cli_and_live_exec();
+    test_system_linux_agent();
+    test_system_linux_profiles();
+    test_system_linux_cli_and_live_exec();
     test_virgl_gpu_forwarding();
     test_clipboard_and_audio_forwarding();
 

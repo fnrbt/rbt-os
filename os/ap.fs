@@ -157,7 +157,7 @@ let private apArrived = 1
 let private apAdmitted = 2
 
 let private apInitLocal (tb: KPtr) =
-    umApCpuSetup ()
+    let tss = umApCpuSetup ()
     // x2APIC must first be disabled before selecting xAPIC MMIO mode.
     let apic = hwReadMsr 0x1B
     let keep = apic &&& 0x100L
@@ -174,7 +174,11 @@ let private apInitLocal (tb: KPtr) =
     if apMaxLvt >= 4 then regWr32 lapicMmio 0x340<regoff> 0x10000
     if apMaxLvt >= 5 then regWr32 lapicMmio 0x330<regoff> 0x10000
     let cpu = cpuIndex ()
+    // The trampoline loaded the shared IDT; the TSS and xAPIC are now live too.
+    rtPanicPeerSet cpu true
     if hwReadMsr 0x277 <> kRd64 tb 0x2A8<bytes> then kernelPanic "AP PAT mismatch"
+    // Interrupts are still masked, and this CPU has not run a process.
+    supervisionApPrepare cpu tss
     kWr32 tb (apStartupSlot cpu) apArrived
     while kRd32 tb 0x300<bytes> = 0 do cpuRelax ()
     cpu
@@ -223,8 +227,10 @@ let apAwaitCpu (tb: KPtr) (id: int) (cpu: int) =
     if kRd32 tb slot = apArrived then
         smpCpusOnline <- smpCpusOnline + 1
         rtOnlineCpus <- smpCpusOnline
+        let supervises = supervisionApAdmit cpu
         kWr32 tb slot apAdmitted
-        putS "[AP] CPU "; putd id; putS " online pat=bsp\n"
+        putS "[AP] CPU "; putd id; putS " online pat=bsp"
+        putS (if supervises then " ring3=private\n" else "\n")
         true
     else
         putS "[SMP] AP did not start: "; putd id; nl ()
@@ -452,11 +458,15 @@ let private apSleepAtBoundary (ctx: KPtr) (park: CodePtr) =
         let enabled = irqSaveDisable ()
         let saved = cpuSleepSave ()
         procTimerStop ()
+        // Until restored, this CPU may be reset or held by firmware: no panic NMI.
+        let cpu = cpuIndex ()
+        rtPanicPeerSet cpu false
         // The stub publishes Parked only after saving the continuation.
         // With IF clear it cannot continue without an INIT/SIPI.
         if callCode2 park (int64 ctx) (int64 (kAdd ctx cpuSleepPhase)) <> 1L then
             kernelPanic "S3 AP returned without restart"
         cpuSleepRestore saved (kRd64 ctx cpuSleepFloor)
+        rtPanicPeerSet cpu true
         kWr32 ctx cpuSleepPhase cpuSleepRestored
         // No dispatch until all CPUs have acknowledged restart.
         while kRd32 ctx cpuSleepPhase <> cpuSleepRunning do cpuRelax ()
@@ -876,7 +886,7 @@ let panicNativeEntry (vector: int64) (saved: int64) : int64 =
 let panicNativeSoftware (message: int64) (length: int64) : int64 =
     panicActive <- 1
     // kernelPanic owns the same first-fault lock as the exception stubs.
-    regWr32 lapicMmio 0x300<regoff> 0x000C4400
+    rtPanicStopPeers ()
     kWr64 panicArea 128<bytes> 255L
     kWr64 panicArea 168<bytes> (panicA 32)
     panicNativeMessage <- kptrOf message

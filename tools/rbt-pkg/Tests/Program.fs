@@ -180,7 +180,7 @@ let private testRpkiHashParityWithPalProbe () =
     assertEq (int64 payload.Length) (BinaryPrimitives.ReadInt64LittleEndian(rpki.AsSpan(37, 8))) "RPKI wire size LE"
 
 let private testPackageDigestParityWithOsPackages () =
-    // Independently compute RBTPKG1 SHA-256 exactly as os/packages.fs:computePackageDigest
+    // Independently compute RBTPKG1 SHA-256 exactly as user/packages/packages.fs:computePackageDigest
     let assets = [|
         { Path = "b.txt"; Data = Encoding.ASCII.GetBytes("world") }
         { Path = "a.txt"; Data = Encoding.ASCII.GetBytes("hello") }
@@ -205,7 +205,7 @@ let private testPackageDigestParityWithOsPackages () =
     writeStr "a.txt"; writeU32 5u; ms.Write(Encoding.ASCII.GetBytes("hello"), 0, 5)
     writeStr "b.txt"; writeU32 5u; ms.Write(Encoding.ASCII.GetBytes("world"), 0, 5)
     let expected = Convert.ToHexStringLower(SHA256.HashData(ms.ToArray()))
-    assertEq expected got "Packages/1 digest must match os/packages.fs byte-for-byte"
+    assertEq expected got "Packages/1 digest must match user/packages/packages.fs byte-for-byte"
 
 let private testWheelPackingWithNativeSoOverlay () =
     withTempDir (fun tmp ->
@@ -357,7 +357,7 @@ let private testBitFlipCorruptionDetection () =
     assertTrue (trErr.Contains("trailing")) (sprintf "expected trailing error, got: %s" trErr)
 
     // Path traversal / invalid path rejections
-    for badPath in [ "../escape"; "/abs/path"; "a//b"; "a\\b"; "dir/"; String('a', 57) ] do
+    for badPath in [ "../escape"; "/abs/path"; "a//b"; "a\\b"; "dir/"; String('a', 256) ] do
         let _ = assertErr (validateAssetPath badPath) (sprintf "bad path '%s' must be rejected" badPath)
         ()
 
@@ -460,7 +460,7 @@ let main _ =
     printfn "Running rbt-pkg test suite..."
     runTest "pack-dir determinism & canonical sorting" testPackDirDeterminism
     runTest "RPKI hashHi/hashLo parity with os/pal_probe.fs" testRpkiHashParityWithPalProbe
-    runTest "Packages/1 RBTPKG1 digest parity with os/packages.fs" testPackageDigestParityWithOsPackages
+    runTest "Packages/1 RBTPKG1 digest parity with user/packages/packages.fs" testPackageDigestParityWithOsPackages
     runTest "wheel (.whl) packing + native .so overlay + metadata filtering" testWheelPackingWithNativeSoOverlay
     runTest ".NET (.nupkg) packing + metadata filtering" testNupkgPacking
     runTest "ElfAudit rejects RWE, PT_INTERP, exec PT_GNU_STACK, ET_EXEC-as-so" testElfAuditRejectsViolations

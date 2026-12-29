@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -I
+"""Build a streamed System Linux project in the container's private tmpfs."""
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+
+def build():
+    os.chdir('/tmp')
+    os.mkdir('project')
+    os.chdir('project')
+    # Alternating relative names and hex contents. No archive metadata,
+    # symlinks, permissions or caller-controlled command lines cross the VM.
+    stream = sys.stdin.buffer
+    for header in stream:
+        name = header.rstrip(b'\n').decode('ascii')
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*', name) or '..' in name:
+            raise ValueError('invalid project member')
+        path = Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = stream.readline()
+        if not data.endswith(b'\n') or name == 'app.elf':
+            raise ValueError('invalid project data')
+        with path.open('xb') as out:
+            out.write(bytes.fromhex(data.decode('ascii')))
+    if Path('Makefile').is_file() or Path('makefile').is_file() or Path('GNUmakefile').is_file():
+        cmd = ['make', 'CC=rbt-cc', 'app.elf']
+    else:
+        cmd = ['rbt-cc', '-O2', *sorted(str(p) for p in Path('.').glob('*.c')), '-o', 'app.elf']
+    subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=sys.stderr, check=True)
+    fd = os.open('app.elf', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as artifact:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 64 <= info.st_size <= 16 * 1024 * 1024:
+            raise ValueError('invalid app.elf size or type')
+        while block := artifact.read(65536):
+            sys.stdout.buffer.write(block)
+
+
+try:
+    build()
+except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    sys.exit(f'rbt-build-project: {error}')

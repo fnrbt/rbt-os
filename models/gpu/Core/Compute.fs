@@ -13,8 +13,10 @@ open FakeGpu.Ppgtt
 open Gpu.Intel.Gen12Emu
 open Gpu.Intel
 
-/// Front-end state of one render engine (part of the context on real HW;
-/// i915 / Mesa re-emit it in every batch that dispatches).
+/// GPGPU front-end state. It is part of the logical context: software may
+/// resume a context without re-emitting it. On the Gen9 RCS each context
+/// owns one (Cs.Frontend); on later generations the model still keeps a
+/// single engine-wide instance.
 type CsState() =
     member val GeneralStateBase = 0UL with get, set
     member val SurfaceStateBase = 0UL with get, set
@@ -98,9 +100,11 @@ let SLM_BYTES (enc: uint32) = if enc = 0u then 0 else 1024 <<< int (enc - 1u)
 /// GPGPU_WALKER. `dispatch` reads GPGPU_DISPATCHDIM{X,Y,Z} for indirect walkers.
 let walker (gen9: bool) (st: CsState) (mem: GtMem) (space: Space) (c: uint32[]) (len: int)
            (dispatch: int -> uint32) (log: string -> unit) : Outcome =
-    let dw i = if i < len then c.[i] else 0u
+    let dw i = if i < len && i < c.Length then c.[i] else 0u
     let idx = int (dw 1 &&& 0x3Fu)
-    if dw 2 &&& 0x1FFFFu <> 0u then Unsupported "GPGPU_WALKER indirect data"
+    if len <> 15 || c.Length < len then Unsupported "GPGPU_WALKER length"
+    elif dw 4 >>> 30 = 3u then Unsupported "GPGPU_WALKER reserved SIMD mode"
+    elif dw 2 &&& 0x1FFFFu <> 0u then Unsupported "GPGPU_WALKER indirect data"
     elif (idx + 1) * 8 > st.Idds.Length then Unsupported "GPGPU_WALKER without interface descriptor"
     else
     let d i = st.Idds.[idx * 8 + i]
@@ -138,10 +142,12 @@ let walker (gen9: bool) (st: CsState) (mem: GtMem) (space: Space) (c: uint32[]) 
     es.SimdWidth <- simd
     let nThreads = tw * th * td
     if d 5 &&& 0xFFFFu <> 0u then Unsupported "Constant URB Entry Read Offset"
-    elif gen9 && (simd <> 16 || nThreads > 64 || nThreads <> es.NumberOfThreadsInGpgpuThreadGroup) then
+    elif gen9 && (simd > 16 || nThreads > 64 || nThreads <> es.NumberOfThreadsInGpgpuThreadGroup) then
         Unsupported "Gen9 walker thread layout"
     elif gen9 && (es.BarrierEnable || es.SharedLocalMemorySize <> 0 || es.PerThreadScratchSpace <> 0) then
         Unsupported "Gen9 barriers, SLM or scratch"
+    elif gen9 && es.CrossThreadConstantDataReadLength + es.ConstantUrbEntryReadLength > 127 then
+        Unsupported "Gen9 CURBE payload exceeds GRF file"
     elif gen9 && (es.CrossThreadConstantDataReadLength + es.ConstantUrbEntryReadLength * nThreads) * 32 > st.Curbe.Length then
         Unsupported "Gen9 CURBE shorter than thread payloads"
     else

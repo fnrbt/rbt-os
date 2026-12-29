@@ -872,7 +872,7 @@ type SdhciController(cfg: SdhciConfig, dmaMem: IDmaMemory, ?irqSink: ISdhciIrqSi
                 cmdInhibit <- false
                 intStatus <- intStatus &&& ~~~SdhciInt.RESPONSE
             if (mask &&& SdhciReset.DATA) <> 0uy then
-                // Note: per SDHCI 3.0 & rbt-os os/sdhci.fs, Card Removal (0x80)
+                // Note: per SDHCI 3.0 & rbt-os drivers/storage/sdhci.fs, Card Removal (0x80)
                 // and Error Interrupt Status survive a CMD/DAT line reset.
                 abortDataTransfer ()
                 intStatus <- intStatus &&& ~~~(SdhciInt.DATA_AVAIL ||| SdhciInt.SPACE_AVAIL ||| SdhciInt.DMA_END ||| SdhciInt.BLOCK_GAP)

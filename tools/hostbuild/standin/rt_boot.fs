@@ -22,4 +22,15 @@ let bootGopStride () : int<bytes> = 0<bytes>
 let bootGopW () : int<px> = 0<px>
 let bootGopH () : int<px> = 0<px>
 let bootRsdp () : PAddr = 0L<paddr>
+// The host is a .NET process, not a native guest: there is no boot page, so every handoff value is absent.
+let bootNative () : bool = false
+let bootFirmwareAvailable () : bool = false
+let bootNativeTscHz () : int64 = 0L
+let bootNativeLink () : KPtr = kptrNull
+let bootNativeLinkBytes () : int<bytes> = 0<bytes>
+let bootNativeGeneration () : int64 = 0L
+let bootNativeNotesDigest () : byte[] = [||]
+let bootNativeCompositorDigest () : byte[] = [||]
+/// Never "" here ("" means a valid handoff): os/rt_boot.fs reports the same fault without a boot page.
+let bootNativeFault () : string = "[RBT-NATIVE] bad boot page"
 let bootCpuCount () = 1

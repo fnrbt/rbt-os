@@ -4,7 +4,7 @@ using Avalonia.Input.Raw;
 namespace Avalonia.RbtOs;
 
 /// <summary>
-/// Translates rbt-os scalar evdev input words (<c>os/raw_surface.fs</c>) into Avalonia raw input events.
+/// Translates rbt-os scalar evdev input words (<c>lib/graphics/raw_surface.fs</c>) into Avalonia raw input events.
 /// Zero X11 keysyms, zero xkbcommon, zero Wayland.
 /// </summary>
 public sealed class RbtOsInputMap
@@ -180,7 +180,7 @@ public sealed class RbtOsInputMap
         var focused = (scalar & 1) != 0;
         if (!focused)
         {
-            // Per os/raw_surface.fs contract: release all held input on focus-out.
+            // Per lib/graphics/raw_surface.fs contract: release all held input on focus-out.
             _shiftLeft = _shiftRight = _ctrlLeft = _ctrlRight = false;
             _altLeft = _altRight = _metaLeft = _metaRight = false;
             _keyMods = RawInputModifiers.None;

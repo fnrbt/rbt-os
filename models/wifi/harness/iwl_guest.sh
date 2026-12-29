@@ -19,6 +19,21 @@ for i in $(seq 1 40); do
     sleep 1
 done
 if [ -n "$IF" ]; then t "probe PASS iface=$IF"; else t "probe FAIL no wireless netdev"; fi
+case " $TESTS " in *" cold-rfkill "*)
+    # This guest has one radio. Probe must publish it before the switch opens.
+    hard=$(cat /sys/class/rfkill/rfkill*/hard 2>/dev/null)
+    refused=0
+    if [ -n "$IF" ] && ! ip link set "$IF" up 2>/dev/null; then refused=1; fi
+    echo "[ctl] rfkill off"
+    for i in $(seq 1 10); do
+        now=$(cat /sys/class/rfkill/rfkill*/hard 2>/dev/null)
+        [ "$now" = 0 ] && break
+        sleep 1
+    done
+    if [ "$hard" = 1 ] && [ "$refused" = 1 ] && [ "$now" = 0 ]; then
+        t "cold-rfkill PASS hard-blocked at boot, up refused, switch cleared"
+    else t "cold-rfkill FAIL hard=$hard refused=$refused released hard=$now"; fi
+;; esac
 case " $TESTS " in *" up "*)
     if [ -n "$IF" ] && ip link set "$IF" up; then
         sleep 2

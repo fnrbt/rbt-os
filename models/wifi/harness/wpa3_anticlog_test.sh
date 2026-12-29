@@ -79,7 +79,7 @@ run_mode() {
         mode_bssid="02:f5:c0:00:00:04"
     fi
     local steps="scan connect:$ssid:fsc-sae-password dhcp ping:3 status"
-    # os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<chip>.
+    # harness/probes/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<chip>.
     if (( ${#steps} >= 2000 )); then
         echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
         exit 2

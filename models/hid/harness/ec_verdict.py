@@ -7,7 +7,8 @@ raised must be seen by Linux the way a laptop's would be:
 
   lid close/open     Lid Switch  EV_SW SW_LID 1/0
   ac off/on          netlink ac_adapter ACPI0003:00 80 <state>, power_supply
-                     ADP1 online=0/1, BAT0 status Discharging / not Discharging
+                     ADP1 online=0/1, BAT0 status Discharging / not Discharging;
+                     _Q11 also notifies a present BAT0: netlink battery 80 1
   battery N          netlink battery PNP0C0A:00 80 1, BAT0 capacity=N
   battery remove     netlink battery 81 0, BAT0 present=0 (insert: 81 1, present=1)
   rate MW            netlink battery 80 1, BAT0 power_now=MW*1000
@@ -19,6 +20,10 @@ raised must be seen by Linux the way a laptop's would be:
 plus: EC probed on 0x66/0x62 with the right GPE, interrupt (GPE) mode used,
 every query the EC delivered ran its _Qxx (ec.c "Query(0xNN) started"),
 EC RAM read by the OS (ec_sys) equals the model's, clean dmesg, model clean.
+
+The last power_supply snapshot after each ac / battery / rate event's netlink
+messages, before the next event's, must equal the model state; --json lists them
+as power_samples [{cmd, model, power}] for ec_power_verdict.py.
 """
 import argparse
 import json
@@ -45,7 +50,14 @@ def parse_ps(line):
         f = part.split()
         if not f:
             continue
-        out[f[0]] = dict(kv.split('=', 1) for kv in f[1:] if '=' in kv)
+        kvs = out[f[0]] = {}
+        key = None
+        for w in f[1:]:
+            if '=' in w:
+                key, value = w.split('=', 1)
+                kvs[key] = value
+            elif key:
+                kvs[key] += ' ' + w  # status=Not charging
     return out
 
 
@@ -54,6 +66,42 @@ def supply(ps, kind):
         if kv.get('type') == kind:
             return kv
     return None
+
+
+def model_events(mlog):
+    events = []
+    for l in mlog.splitlines():
+        m = re.search(r"ec: event n=(\d+) t_ns=(\d+) cmd='([^']*)' q=(\S+) (.*)", l)
+        if m:
+            state = dict(kv.split('=', 1) for kv in m.group(5).split() if '=' in kv)
+            events.append({'cmd': m.group(3), 'q': m.group(4), 'state': state})
+    return events
+
+
+def power_state(ac, bat):
+    """The compared fields of a Mains and a Battery supply (None: unregistered)."""
+    out = {'online': (ac or {}).get('online'), 'present': bat.get('present') if bat is not None else '0'}
+    if out['present'] != '0':
+        for k in ('capacity', 'capacity_level', 'status', 'energy_now', 'power_now', 'voltage_now'):
+            out[k] = bat.get(k)
+    return out
+
+
+def model_power(st):
+    """power_state a model state must produce (capacity_level is Linux's own)."""
+    out = {'online': st['ac'], 'present': st['bat']}
+    if st['bat'] == '0':
+        return out
+    bst = int(st['state'], 0)  # _BST: bit 0 discharging, bit 1 charging
+    if bst & 1:
+        status = 'Not charging' if st['ac'] == '1' else 'Discharging'
+    elif bst & 2:
+        status = 'Charging' if st['rate'] != '0' else 'Not charging'
+    else:
+        status = 'Full' if st['remaining'] == st['full'] else 'Not charging'
+    out.update(capacity=st['pct'], status=status, energy_now=str(int(st['remaining']) * 1000),
+               power_now=str(int(st['rate']) * 1000), voltage_now=str(int(st['voltage']) * 1000))
+    return out
 
 
 def laptop_checks(a, glines, mlog, events, check):
@@ -188,12 +236,7 @@ def main():
           'Lid Switch=%s Power Button(PNP0C0C)=%s Video Bus=%s Intel HID events=%s' % (have_lid, have_pwr, have_vid, have_hid))
 
     # ---- events
-    events = []
-    for l in mlog.splitlines():
-        m = re.search(r"ec: event n=(\d+) t_ns=(\d+) cmd='([^']*)' q=(\S+) (.*)", l)
-        if m:
-            state = dict(kv.split('=', 1) for kv in m.group(5).split() if '=' in kv)
-            events.append({'cmd': m.group(3), 'q': m.group(4), 'state': state})
+    events = model_events(mlog)
     try:
         cur = next(i for i, l in enumerate(glines) if l.startswith('trigger'))
     except StopIteration:
@@ -235,6 +278,7 @@ def main():
     for e in events:
         c, st = e['cmd'], e['state']
         steps = []
+        nanchor = 1  # leading steps that anchor the event, in any order
         if c == 'lid close':
             steps = [('SW_LID=1', ev('Lid Switch', EV_SW, SW_LID, 1))]
         elif c == 'lid open':
@@ -242,9 +286,12 @@ def main():
         elif c in ('ac off', 'ac on'):
             on = 1 if c == 'ac on' else 0
             steps = [('netlink ac_adapter 80 %d' % on, nl('ac_adapter', 'ACPI0003:00', 0x80, on)),
-                     ('ADP1 online=%d' % on, ps(lambda p, on=on: supply(p, 'Mains')['online'] == str(on))),
-                     ('BAT0 %sDischarging' % ('not ' if on else ''),
-                      ps(lambda p, on=on: (bat(p)['status'] != 'Discharging') == bool(on)))]
+                     ('ADP1 online=%d' % on, ps(lambda p, on=on: supply(p, 'Mains')['online'] == str(on)))]
+            if st.get('bat') != '0':
+                nanchor = 2
+                steps.insert(1, ('netlink battery 80 1', nl('battery', 'PNP0C0A:00', 0x80, 1)))
+                steps.append(('BAT0 %sDischarging' % ('not ' if on else ''),
+                              ps(lambda p, on=on: (bat(p)['status'] != 'Discharging') == bool(on))))
         elif c.startswith('battery ') and c.split()[1].isdigit():
             n = int(c.split()[1])
             steps = [('netlink battery 80 1', nl('battery', 'PNP0C0A:00', 0x80, 1)),
@@ -276,25 +323,39 @@ def main():
                      ('netlink button/power 80', nl('button/power', 'PNP0C0C:00', 0x80))]
         else:
             steps = []
-        plans.append((c, steps))
-    # Pass 1: anchor each event on its first observation, in order.
+        plans.append((c, st, steps[:nanchor], steps[nanchor:]))
+    # Pass 1: anchor each event on its first observation (ac: both netlink
+    # messages, either order), in order, consuming them: (first, last) line.
     # Pass 2: the rest of its observations must come before the next event's
     # anchor (state read back promptly, not by some later event's refresh).
     anchors = []
-    for c, steps in plans:
-        i = find(steps[0][1], cur) if steps else None
-        anchors.append(i)
-        if i is not None:
-            cur = i + 1
-    for k, (c, steps) in enumerate(plans):
-        if not steps:
+    for c, st, first, rest in plans:
+        hits = [find(pred, cur) for _, pred in first]
+        if not hits or None in hits:
+            anchors.append(None)
+            ev_fail += ["'%s': no %s" % (c, label) for (label, _), i in zip(first, hits) if i is None]
             continue
+        anchors.append((min(hits), max(hits)))
+        cur = max(hits) + 1
+    power_samples, power_bad = [], []
+    for k, (c, st, first, rest) in enumerate(plans):
+        end = next((x[0] for x in anchors[k + 1:] if x is not None), len(glines))
+        if c.startswith(('ac ', 'battery ', 'rate ')):
+            snaps = [l for l in glines[anchors[k][1]:end] if l.startswith('PS ')] if anchors[k] else []
+            last = parse_ps(snaps[-1]) if snaps else None
+            got = power_state(supply(last, 'Mains'), bat(last)) if snaps else None
+            power_samples.append({'cmd': c, 'model': st, 'power': got})
+            try:
+                want = model_power(st)
+                diff = ['%s=%s want %s' % (f, got.get(f), v) for f, v in want.items() if got.get(f) != v] if got else ['no PS']
+            except (KeyError, ValueError) as e:
+                diff = ['bad model state: %r' % e]
+            if diff:
+                power_bad.append("'%s': %s" % (c, ', '.join(diff)))
         if anchors[k] is None:
-            ev_fail.append("'%s': no %s" % (c, steps[0][0]))
             continue
-        end = next((a for a in anchors[k + 1:] if a is not None), len(glines))
-        start, ok = anchors[k], True
-        for label, pred in steps[1:]:
+        start, ok = anchors[k][1], True
+        for label, pred in rest:
             i = find(pred, start)
             if i is None or i >= end:
                 ev_fail.append("'%s': no %s%s" % (c, label, '' if i is None else ' before the next event'))
@@ -308,6 +369,9 @@ def main():
           ('%d/%d platform events seen by Linux (%s)' % (len(seen), len(events), ', '.join(sorted(set(seen)))))
           if not ev_fail else '; '.join(ev_fail[:4]) + (' (+%d more)' % (len(ev_fail) - 4) if len(ev_fail) > 4 else '')
           + ('' if done else '; model script not done'))
+    if power_samples:
+        check('power', not power_bad, '; '.join(power_bad) or
+              '%d final power_supply snapshots equal the model state' % len(power_samples))
 
     if a.laptop:
         laptop_checks(a, glines, mlog, events, check)
@@ -365,7 +429,8 @@ def main():
     allok = all(ok for _, ok, _ in results)
     if a.json:
         with open(a.json, 'w') as f:
-            json.dump({'pass': allok, 'checks': [{'name': n, 'pass': ok, 'detail': d} for n, ok, d in results]}, f, indent=1)
+            json.dump({'pass': allok, 'checks': [{'name': n, 'pass': ok, 'detail': d} for n, ok, d in results],
+                       'power_samples': power_samples}, f, indent=1)
     return 0 if allok else 1
 
 

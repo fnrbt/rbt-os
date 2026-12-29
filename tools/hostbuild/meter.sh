@@ -18,13 +18,14 @@ LAYER="rc_attrs units raw addr addr_k time mem hw dev pci_enum rt rt_boot stubs 
 # so they may use Raw; rt_heap and pci_compat are temporary allowlist entries (RC.23)
 UNCOUNTED="rt_str page rt_heap pci_compat"
 FILES=(); COUNTED=()
+bash "$TREE/scripts/os_files.sh" --compile "$M/contracts" > "$M/files"
 while read -r f; do
   f=${f%%#*}; f=$(echo "$f" | xargs); [ -n "$f" ] || continue
   b=$(basename "$f" .fs)
   case " $LAYER " in *" $b "*) continue;; esac
   FILES+=("$f")
   case " $UNCOUNTED " in *" $b "*) ;; *) COUNTED+=("$f");; esac
-done < "$TREE/os/files.txt"
+done < "$M/files"
 # host copies with [<RawOverlay>] records rewritten (paths kept relative to TREE)
 # (the layer sources go first: they declare the abbreviations overlay fields use)
 (cd "$TREE" && dotnet "$OUT/genbin/Gen.dll" --tolerant "$M/src" $(cat "$OUT/layer/sources.txt") "${FILES[@]}") > "$M/gen.log" 2>&1 \
@@ -34,23 +35,27 @@ done < "$TREE/os/files.txt"
   echo '<DefineConstants>$(DefineConstants);HOST;ADDR64</DefineConstants><NoWarn>FS0064;FS3370;FS0025;FS0020</NoWarn>'
   echo '<TreatWarningsAsErrors>false</TreatWarningsAsErrors><OtherFlags>$(OtherFlags) --maxerrors:1000000</OtherFlags></PropertyGroup><ItemGroup>'
   # the rewritten copy if the file has overlays, else the tree's file
-  for f in "${FILES[@]}"; do if [ -f "$M/src/$f" ]; then echo "<Compile Include=\"$M/src/$f\" />"; else echo "<Compile Include=\"$TREE/$f\" />"; fi; done
+  for f in "${FILES[@]}"; do
+    if [[ $f == /* ]]; then src=$f; elif [[ -f "$M/src/$f" ]]; then src="$M/src/$f"; else src="$TREE/$f"; fi
+    echo "<Compile Include=\"$src\" />"
+  done
   echo "</ItemGroup><ItemGroup><ProjectReference Include=\"$OUT/layer/Layer.Host.fsproj\" /></ItemGroup></Project>"
 } > "$M/Os.Host.fsproj"
 dotnet build -c Release -nodeReuse:false -v:q -nologo -clp:NoSummary "$M/Os.Host.fsproj" > "$M/build.log" 2>&1 || true
 # errors outside the metered OS files (Layer.Host, the generator's copies of layer files, the project itself)
 # would leave every OS file at 0 errors: refuse instead of reporting a false pass
-if grep -E "error " "$M/build.log" | grep -vE "/os/[^/(]+\.fs\(" | grep -q .; then
-  grep -E "error " "$M/build.log" | grep -vE "/os/[^/(]+\.fs\(" | sort -u | head -10
-  rm -f "$M/host_clean.tsv" "$M/missing_names.tsv"; echo "meter: FAIL: errors outside the OS files (above); no table written"; exit 1
-fi
 python3 - "$M" "${COUNTED[@]}" <<'PY'
 import sys, re, collections
 m, files = sys.argv[1], sys.argv[2:]
 errs = collections.defaultdict(list)
 for line in open(m + '/build.log', errors='replace'):
-    g = re.search(r'(os/[^/(]+\.fs)\((\d+),\d+\): error (FS\d+): (.*?)( \[|$)', line)
-    if g: errs[g.group(1)].append((int(g.group(2)), g.group(3), g.group(4)))
+    if 'error ' not in line:
+        continue
+    g = re.search(r'\((\d+),\d+\): error (FS\d+): (.*?)( \[|$)', line)
+    path = next((f for f in files if line[:g.start()].endswith('/' + f)), None) if g else None
+    if path is None:
+        sys.exit('meter: error outside metered sources: ' + line)
+    errs[path].append((int(g.group(1)), g.group(2), g.group(3)))
 clean = 0
 with open(m + '/host_clean.tsv', 'w') as t:
     t.write('file\terrors\tfirst_error\n')

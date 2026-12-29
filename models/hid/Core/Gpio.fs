@@ -3,11 +3,13 @@ namespace FakeHid
 open System
 
 /// Intel PCH GPIO community (Sunrise Point and later layout as driven by
-/// Linux pinctrl-intel; here the Tiger Lake-LP / Alder Lake-P "INTC1055"
-/// flavour handled by pinctrl-tigerlake).
+/// Linux pinctrl-intel): Tiger Lake-LP / Alder Lake-P "INTC1055"
+/// (pinctrl-tigerlake), Sunrise Point-LP "INT344B" (pinctrl-sunrisepoint) and
+/// Cannon Point-LP "INT34BB" (pinctrl-cannonlake).
 ///
 /// Per community (one MMIO window each):
-///   0x000 REVID    revision in bits 31:16 (>= 0x92: 4 DWs per pad + debounce)
+///   0x000 REVID    revision in bits 31:16 (>= 0x92: 4 DWs per pad + debounce,
+///                  older: 2 DWs per pad)
 ///   0x004 CAPLIST  capability list (0 = none)
 ///   0x00c PADBAR   offset of the pad configuration registers
 ///   PAD_OWN        4 bits per pad, 0 = host owns           (read-only)
@@ -15,7 +17,7 @@ open System
 ///   HOSTSW_OWN     1 bit per pad: 1 = GPIO driver mode, 0 = ACPI mode
 ///   GPI_IS         interrupt status, write 1 to clear
 ///   GPI_IE         interrupt enable
-///   pad DW0..DW3   at PADBAR + pad * 16
+///   pad DW0..DW3   at PADBAR + pad * 16 (DW0..DW1 at pad * 8 before REVID 0x92)
 /// The community's interrupt output (the PCH "GPIO" IRQ, shared by all
 /// communities) is asserted while any GPI_IS & GPI_IE bit is set.
 type GpioCommunityLayout =
@@ -48,6 +50,8 @@ type GpioPadInit =
 type GpioCommunity(layout: GpioCommunityLayout, revision: uint32, log: Logger, irqChanged: unit -> unit) =
     let npads = Array.sum layout.Groups
     let ngroups = layout.Groups.Length
+    /// Bytes of configuration registers per pad (pinctrl-intel: 4 DWs from REVID 0x92 on, else 2).
+    let padStride = if revision >= 0x92u then 16 else 8
     let groupOf = Array.zeroCreate<int * int> npads   // pad -> (group, bit)
     do
         let mutable p = 0
@@ -152,9 +156,9 @@ type GpioCommunity(layout: GpioCommunityLayout, revision: uint32, log: Logger, i
         elif inRange layout.HostSwOwn ngroups then hostOwn.[(off - layout.HostSwOwn) / 4]
         elif inRange layout.GpiIs ngroups then gpiIs.[(off - layout.GpiIs) / 4]
         elif inRange layout.GpiIe ngroups then gpiIe.[(off - layout.GpiIe) / 4]
-        elif off >= layout.PadBar && off < layout.PadBar + npads * 16 then
-            let p = (off - layout.PadBar) / 16
-            dw.[p].[(off - layout.PadBar) % 16 / 4]
+        elif off >= layout.PadBar && off < layout.PadBar + npads * padStride then
+            let p = (off - layout.PadBar) / padStride
+            dw.[p].[(off - layout.PadBar) % padStride / 4]
         else 0u
 
     member _.Write(off: int, v: uint32) =
@@ -176,9 +180,9 @@ type GpioCommunity(layout: GpioCommunityLayout, revision: uint32, log: Logger, i
             let g = (off - layout.GpiIe) / 4
             gpiIe.[g] <- v &&& (if layout.Groups.[g] >= 32 then 0xffffffffu else (1u <<< layout.Groups.[g]) - 1u)
             irqChanged ()
-        elif off >= layout.PadBar && off < layout.PadBar + npads * 16 then
-            let p = (off - layout.PadBar) / 16
-            let r = (off - layout.PadBar) % 16 / 4
+        elif off >= layout.PadBar && off < layout.PadBar + npads * padStride then
+            let p = (off - layout.PadBar) / padStride
+            let r = (off - layout.PadBar) % padStride / 4
             let locked = lock.[grp p] &&& bit p <> 0u
             let lockedTx = lockTx.[grp p] &&& bit p <> 0u
             match r with
@@ -232,6 +236,15 @@ type PchGpio(communities: GpioCommunityLayout list, revision: uint32, irq: IIrqL
     member _.PadLine(community: int, pad: int, activeLow: bool) =
         IrqLine.ofFn (fun asserted -> comms.[community].SetInput(pad, (asserted <> activeLow)))
 
+/// One PCH's GPIO controller and where its GPP_E7 touchpad interrupt pad is.
+type PchGpioPlatform =
+    { AcpiHid: string
+      CommunityLayouts: GpioCommunityLayout list
+      RevisionId: uint32
+      TouchCommunity: int      // community index (_CRS order)
+      TouchPad: int            // pad within the community
+      TouchAcpiPin: int }      // ACPI GpioInt pin number
+
 module PchGpioLayouts =
     let private tgllp name groups =
         { Name = name; Groups = groups; PadOwn = 0x020; PadCfgLock = 0x080; HostSwOwn = 0x0b0
@@ -249,3 +262,45 @@ module PchGpioLayouts =
     let touchpadCommunity = 2
     let touchpadPad = 62
     let touchpadAcpiPin = 327
+
+    let private sptlp name groups =
+        { Name = name; Groups = groups; PadOwn = 0x020; PadCfgLock = 0x0a0; HostSwOwn = 0x0d0
+          GpiIs = 0x100; GpiIe = 0x120; PadBar = 0x400; Size = 0x10000 }
+
+    /// Sunrise Point-LP (ACPI INT344B): communities 0, 1, 2 (sptlp_communities).
+    let sptLp =
+        [ sptlp "community0" [| 24; 24 |]              // GPP_A GPP_B
+          sptlp "community1" [| 24; 24; 24 |]          // GPP_C GPP_D GPP_E
+          sptlp "community2" [| 24; 8 |] ]             // GPP_F GPP_G
+
+    let private cnllp name groups =
+        { Name = name; Groups = groups; PadOwn = 0x020; PadCfgLock = 0x080; HostSwOwn = 0x0b0
+          GpiIs = 0x100; GpiIe = 0x120; PadBar = 0x600; Size = 0x10000 }
+
+    /// Cannon Point-LP (ACPI INT34BB): communities 0, 1, 4 in _CRS order (cnllp_communities).
+    let cnpLp =
+        [ cnllp "community0" [| 25; 26; 8; 9 |]        // GPP_A GPP_B GPP_G SPI
+          cnllp "community1" [| 25; 24; 24; 32; 8 |]   // GPP_D GPP_F GPP_H vGPIO vGPIO
+          cnllp "community4" [| 24; 24; 9; 6 |] ]      // GPP_C GPP_E JTAG HVCMOS
+
+    let tglLpPlatform =
+        { AcpiHid = "INTC1055"; CommunityLayouts = tglLp; RevisionId = 0x0094u
+          TouchCommunity = touchpadCommunity; TouchPad = touchpadPad; TouchAcpiPin = touchpadAcpiPin }
+
+    /// GPP_E7: pad 24+24+7 = 55 of community 1; pins are numbered linearly (48 + 55).
+    /// Any REVID below 0x92 selects the 2-DW pad layout.
+    let sptLpPlatform =
+        { AcpiHid = "INT344B"; CommunityLayouts = sptLp; RevisionId = 0x0080u
+          TouchCommunity = 1; TouchPad = 55; TouchAcpiPin = 103 }
+
+    /// GPP_E7: pad 24+7 = 31 of community 4 (index 2); ACPI pin = gpio_base 288 + 7.
+    let cnpLpPlatform =
+        { AcpiHid = "INT34BB"; CommunityLayouts = cnpLp; RevisionId = 0x0092u
+          TouchCommunity = 2; TouchPad = 31; TouchAcpiPin = 295 }
+
+    /// The PCH GPIO controller that goes with an LPSS I2C PCI device ID.
+    let forLpssDevice (deviceId: uint16) =
+        match deviceId with
+        | d when d >= 0x9d60us && d <= 0x9d65us -> sptLpPlatform
+        | d when (d >= 0x9de8us && d <= 0x9debus) || d = 0x9dc5us || d = 0x9dc6us -> cnpLpPlatform
+        | _ -> tglLpPlatform

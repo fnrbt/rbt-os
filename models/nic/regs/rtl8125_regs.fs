@@ -5,7 +5,7 @@ module Rtl8125Regs
 // Realtek RTL8168H/8111H (Linux `r8169`, RTL_GIGA_MAC_VER_46, XID 0x541)
 // and RTL8125B 2.5GbE (RTL_GIGA_MAC_VER_63, XID 0x641)
 // register definitions shared by
-//   * the fsc OS NIC driver (os/rtl8125.fs, compiled by fsc), and
+//   * the fsc OS NIC driver (drivers/network/rtl8125.fs, compiled by fsc), and
 //   * the .NET emulated RTL8125B (models/nic/rtl8125/Core).
 //
 // Source of truth: Linux drivers/net/ethernet/realtek/{r8169_main.c,

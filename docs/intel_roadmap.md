@@ -103,7 +103,7 @@ Once Linux thinks HDMI-A-1 is connected, kms_probe could be extended to set up C
 
 ### 4. fsc-side Intel driver against the same backend
 
-`os/gpu_intel.fs` currently calls `fakeGpuTryBind` against the simple FSGP-magic protocol used by the early ivshmem path.  Closing the original fsc-vs-Linux comparison goal means making fsc's Intel binding do i915-style discovery against the same vfio-user backend:
+`drivers/graphics/intel/gpu_intel.fs` currently calls `fakeGpuTryBind` against the simple FSGP-magic protocol used by the early ivshmem path.  Closing the original fsc-vs-Linux comparison goal means making fsc's Intel binding do i915-style discovery against the same vfio-user backend:
 
 - Read GGC / DSMBASE MMIO and decode GTT size.
 - Map the GGTT BAR and program a small set of PTEs pointing at a fsc-managed framebuffer.

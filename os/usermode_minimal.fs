@@ -173,7 +173,9 @@ let private umNativeOutput (shared: KPtr) (arg: int64) =
             if i < pageBytes then c <- kRd8 shared i
     else putcSerial (int (arg &&& 0xFFL))
 
-let rec internal releaseUserPages (table: KPtr) (level: int) =
+// Release what a table owns, but not the table. Counts the pages that the
+// allocator took back.
+let rec internal releaseUserEntries (table: KPtr) (level: int) : int =
     let mutable freed = 0
     for i in 0 .. 511 do
         let entry = kRd64 table ((i * 8) * 1<bytes>)
@@ -181,12 +183,13 @@ let rec internal releaseUserPages (table: KPtr) (level: int) =
             let child = kvaOfPaddr (paddrOf (entry &&& umPageAddressMask))
             if level > 1 then
                 if entry &&& 0x80L <> 0L then kernelPanic "ring-3 large page ownership"
-                freed <- freed + releaseUserPages child (level - 1)
-            else
-                pageFreeK child
-                freed <- freed + 1
-    pageFreeK table
-    freed + 1
+                freed <- freed + releaseUserEntries child (level - 1)
+            if pageTryFreeK child then freed <- freed + 1
+    freed
+
+let internal releaseUserPages (table: KPtr) (level: int) : int =
+    let freed = releaseUserEntries table level
+    if pageTryFreeK table then freed + 1 else freed
 
 let umFreeUserTable table level = releaseUserPages table level |> ignore
 

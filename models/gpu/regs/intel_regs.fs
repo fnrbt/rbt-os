@@ -3,7 +3,7 @@ module IntelRegs
 
 // ============================================================================
 // Intel display / GT register definitions shared by
-//   * the fsc OS driver (os/gpu_intel.fs, compiled by fsc), and
+//   * the fsc OS driver (drivers/graphics/intel/gpu_intel.fs, compiled by fsc), and
 //   * the .NET emulated Intel GPU (compiled with models/gpu/regs/HostPrelude.fs).
 //
 // Target: Gen12 display (Xe_D / Alder Lake-S, PCI 8086:4680).  Gen9 (Skylake,

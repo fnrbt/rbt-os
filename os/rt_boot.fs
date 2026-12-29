@@ -52,7 +52,42 @@ let bootGopFb () : PAddr = paddrOf (if rtGopOk () then Raw.rd64 (rtBootPage ()) 
 let bootGopStride () : int<bytes> = (if rtGopOk () then Raw.rd32 (rtBootPage () + 0x18L) * 4 else 0) * 1<bytes>
 let bootGopW () : int<px> = (if rtGopOk () then Raw.rd32 (rtBootPage () + 0x10L) else 0) * 1<px>
 let bootGopH () : int<px> = (if rtGopOk () then Raw.rd32 (rtBootPage () + 0x14L) else 0) * 1<px>
-let bootCpuCount () : int = 0                          // 0 = unknown (ap.fs counts the MADT)
+
+// ---- native guest: a direct VMM boot, without firmware ----
+// The VMM fills the same version 3 page and adds: +0xB8 vCPU count, +0xC0 TSC Hz,
+// +0xC8/+0xD0 bootstrap link GPA/size, +0xD8 RAM bytes, +0xE0 "RBT1". The UEFI stub
+// zeroes the whole page, so a physical boot never has the magic.
+let bootNative () : bool = rtBootRd 0xE0L = 0x31544252L
+/// Real UEFI firmware booted this machine: the stub stored its EFI_SYSTEM_TABLE*.
+/// False for a native guest and without a boot page. Tests the pointer only and never
+/// follows it, so it is safe after the firmware's memory is reclaimed.
+let bootFirmwareAvailable () : bool = not (bootNative ()) && rtBootRd 0x28L <> 0L
+let bootNativeTscHz () : int64 = if bootNative () then rtBootRd 0xC0L else 0L
+let bootNativeLink () : KPtr = kptrOf (if bootNative () then rtBootRd 0xC8L else 0L)
+let bootNativeLinkBytes () : int<bytes> = (if bootNative () then int (rtBootRd 0xD0L) else 0) * 1<bytes>
+// Optional package admission, set by the host's composer from the signed OS it
+// selected: +0xF0 Notes digest (32 bytes), +0x110 OS generation, +0x118
+// Compositor digest (32 bytes). A zero generation means neither; a zero digest
+// means that package is absent.
+/// Generation of the signed OS that admitted the packages; 0 = none, or not a native guest.
+let bootNativeGeneration () : int64 =
+    let generation = if bootNative () then rtBootRd 0x110L else 0L
+    if generation > 0L then generation else 0L
+let private rtNativeDigest (off: int64) : byte[] =
+    if bootNativeGeneration () = 0L ||
+       (rtBootRd off ||| rtBootRd (off + 8L) ||| rtBootRd (off + 16L) ||| rtBootRd (off + 24L)) = 0L then [||]
+    else
+        let first = rtBootPage () + off
+        let digest = Array.zeroCreate<byte> 32
+        for i = 0 to 31 do digest.[i] <- byte (Raw.rd8 (first + int64 i))
+        digest
+/// The admitted Notes package digest: exactly 32 bytes, or empty if absent.
+/// Returns a fresh array, so the caller needs a heap.
+let bootNativeNotesDigest () : byte[] = rtNativeDigest 0xF0L
+/// The admitted Compositor package digest, on the same terms.
+let bootNativeCompositorDigest () : byte[] = rtNativeDigest 0x118L
+/// 0 = unknown (ap.fs counts the MADT).
+let bootCpuCount () : int = if bootNative () then 1 else 0
 
 // ---- shared: RSDP (both boot-info pages keep EFI_SYSTEM_TABLE* at +0x28) ----
 let rtGuidIs (g: int64) (a: int) (b: int) (c: int) (d: int) =
@@ -83,6 +118,55 @@ let bootMemDescType (i: int) : int = kRd32 (rtMemDescAt i) 0<bytes>
 let bootMemDescPhys (i: int) : PAddr = paddrOf (kRd64 (rtMemDescAt i) 8<bytes>)
 let bootMemDescPages (i: int) : int64 = kRd64 (rtMemDescAt i) 24<bytes>
 let bootMemDescAttr (i: int) : int64 = kRd64 (rtMemDescAt i) 32<bytes>
+
+// ---- native guest: handoff validation ----
+// Every conventional range must be RAM that neither the image nor the boot
+// window owns: the page allocator hands out whatever the map calls type 7.
+// The page counts are bounded before use, so no end address can wrap.
+let private rtNativeMapOk (ram: int64) (ownedLo: int64) (ownedHi: int64) : bool =
+    let count = rtBootRd 0x58L
+    let size = rtBootRd 0x60L
+    if rtBootRd 0x50L <> 0x11000L || count < 1L || count > 256L ||
+       size < 40L || size > 256L || size &&& 7L <> 0L then false
+    else
+        let mutable ok = true
+        let mutable usable = false
+        let mutable i = 0
+        while i < int count && ok do
+            if bootMemDescType i = 7 then
+                let phys = int64 (bootMemDescPhys i)
+                let pages = bootMemDescPages i
+                ok <- phys >= 0L && phys < ram && phys &&& 4095L = 0L &&
+                      pages > 0L && pages <= (ram - phys) / 4096L &&
+                      (phys + pages * 4096L <= ownedLo || phys >= ownedHi)
+                usable <- true
+            i <- i + 1
+        ok && usable
+
+/// What is wrong with a native handoff, or "". Reads only the boot page and the
+/// map, so it can run before the page allocator and the early log.
+let bootNativeFault () : string =
+    let ram = rtBootRd 0xD8L
+    let hz = rtBootRd 0xC0L
+    let image = rtBootRd 0x80L
+    let imageBytes = rtBootRd 0x88L
+    let window = rtBootRd 0x90L
+    let windowBytes = rtBootRd 0x98L
+    let rsp = int64 (cpuReadRsp ())
+    if rtBootPage () <> 0x10000L || rtBootRd 0x38L <> 3L then "[RBT-NATIVE] bad boot page"
+    elif rtBootRd 0x28L <> 0L || rtBootRd 0x30L <> 0L || rtBootRd 0L <> 0L || rtGopOk () then
+        "[RBT-NATIVE] unexpected firmware or framebuffer"
+    elif rtBootRd 0xB8L <> 1L then "[RBT-NATIVE] requires one vCPU"
+    elif hz < 100000000L || hz > 10000000000L then "[RBT-NATIVE] bad TSC rate"
+    elif rtBootRd 0xC8L <> 0xC0000000L || rtBootRd 0xD0L <> 0x200000L then "[RBT-NATIVE] bad bootstrap link"
+    elif ram < 0x20000000L || ram > 0xC0000000L || ram &&& 0x1FFFFFL <> 0L then "[RBT-NATIVE] bad RAM size"
+    elif image <> 0x1000000L || imageBytes <= 0L || imageBytes > ram - image then "[RBT-NATIVE] bad image range"
+    elif window <> ((image + imageBytes + 4095L) &&& ~~~4095L) || windowBytes &&& 4095L <> 0L ||
+         windowBytes <= rtBootStackBytes || windowBytes > ram - window then "[RBT-NATIVE] bad boot window"
+    elif rsp <= window + windowBytes - rtBootStackBytes || rsp > window + windowBytes then
+        "[RBT-NATIVE] stack outside the boot window"
+    elif not (rtNativeMapOk ram image (window + windowBytes)) then "[RBT-NATIVE] bad memory map"
+    else ""
 
 // ---- whole records ----
 let bootMemDesc (i: int) : MemDesc =

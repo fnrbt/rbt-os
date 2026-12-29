@@ -3,11 +3,11 @@
 # --hw-lint) plus its simulated Air (4 APs: fsc-open 2.4 GHz, fsc-wpa2 /
 # fsc-wpa3 5 GHz, fsc-6g) bridged to its own QEMU user-net (10.0.9.0/24).
 # The smoke test only uses that network's DHCP and gateway.
-# OS mode: the fsc OS Wi-Fi stack (os/wifi.fs class, os/wlan.fs 802.11 layer,
-# os/mt7922.fs driver) loads the ROM patch + RAM code through the firmware
+# OS mode: the fsc OS Wi-Fi stack (services/network/wifi.fs class, services/network/wlan.fs 802.11 layer,
+# drivers/network/mt7922.fs driver) loads the ROM patch + RAM code through the firmware
 # service from a FAT32 disk (ESP:/firmware/mediatek/...), scans, joins fsc-open,
 # gets an address by DHCP through the one network stack and pings the gateway;
-# the os/wifitest.fs client runs the steps (fw_cfg opt/fsc/wifitest/mt7922).
+# the harness/probes/wifitest.fs client runs the steps (fw_cfg opt/fsc/wifitest/mt7922).
 # The model log must stay free of protocol errors and lint findings.
 # Linux mode: SKIP here (models/wifi/Mt7922/harness/run_mt7922.sh is the Linux judge).
 # Slot 09.0.  q35 only (the firmware disk sits on the ICH9 AHCI).

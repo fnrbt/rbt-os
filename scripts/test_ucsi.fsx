@@ -1,12 +1,12 @@
 // End-to-end runtime driver-vs-model interop test suite between the native
-// rbt-os driver `os/ucsi.fs` and `models/ucsi/Core/UcsiController.fs`.
+// rbt-os driver `drivers/usb/ucsi.fs` and `models/ucsi/Core/UcsiController.fs`.
 //
 // Run:
 //   dotnet fsi --define:HOST_TEST scripts/test_ucsi.fsx
 
 #load "../models/ucsi/Core/UcsiRegs.fs"
 #load "../models/ucsi/Core/UcsiController.fs"
-#load "../os/ucsi.fs"
+#load "../drivers/usb/ucsi.fs"
 
 open System
 open FakeUcsi
@@ -566,6 +566,34 @@ runTest "Command error, unknown opcode, overcurrent, and hard-reset recovery" (f
     assertEq ErrHardReset hrEvs.[0].ErrorStatus "ErrHardReset decoded"
     assertEq -1 (ctrl.GetActiveCam 1) "DP exited on hard reset"
     assertEq 5000 (ctrl.GetNegotiatedMv 1) "5V after hard reset")
+
+runTest "Unplug survives transient GET_CONNECTOR_STATUS failure after partner hard reset" (fun () ->
+    let ctrl, state, _ = setupPair Version20 2
+    let service msg = unwrapOk msg (Ucsi.drainEvents state 4)
+    let assertPower connected mv ma msg =
+        let pd = unwrapOk msg (Ucsi.getPowerDeliveryStatus Ucsi.readOnlyCap state 1)
+        assertEq (connected, connected, mv, ma)
+            (pd.Connected, pd.SinkPathEnabled, pd.NegotiatedMv, pd.NegotiatedMa) msg
+    assertTrue (ctrl.Plug(1, PartnerConfig.DefaultPdDock)) "Plug dock"
+    service "drain plug" |> ignore
+    assertPower true 20000 3250 "20V 3.25A before hard reset"
+    assertTrue (ctrl.InjectHardReset 1) "Partner hard reset"
+    service "drain hard reset" |> ignore
+    assertPower true 5000 3000 "5V 3A after hard reset"
+
+    // The first command servicing the unplug is GET_CONNECTOR_STATUS; it fails once.
+    let errorsBefore = state.ErrorCount
+    ctrl.InjectCommandError ErrCcCommError
+    assertTrue (ctrl.Unplug 1) "Unplug dock"
+    let evs = service "drain unplug despite transient status error"
+    assertTrue (state.ErrorCount > errorsBefore) "Injected status error was hit"
+    assertEq 1 evs.Length "Disconnect event not lost"
+    assertTrue (evs.[0].Connector = 1 && evs.[0].ConnectChanged && not evs.[0].Connected) "Actual disconnect reported"
+    assertPower false 0 0 "No sink or negotiated power after unplug"
+
+    assertTrue (ctrl.Plug(1, PartnerConfig.DefaultPdDock)) "Reattach dock"
+    service "drain reattach" |> ignore
+    assertPower true 20000 3250 "20V 3.25A recovered on reattach")
 
 runTest "Stuck-busy timeout recovery cancels command cleanly (pre-command and in-flight)" (fun () ->
     let ctrl, state, _ = setupPair Version12 2

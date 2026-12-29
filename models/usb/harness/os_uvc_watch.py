@@ -35,13 +35,19 @@ def main():
     parser.add_argument("workdir", type=Path)
     parser.add_argument("monitor", type=Path)
     parser.add_argument("--cut", type=int)
+    parser.add_argument("--inventory", choices=["open", "closed"])
     parser.add_argument("cams", nargs="+")
     args = parser.parse_args()
     required = set()
     denied = set()
     ports = {}
+    inventory = set()
     for i, cam in enumerate(args.cams):
-        profile, port, *_ = cam.split(":")
+        profile, port, *transport = cam.split(":")
+        if args.inventory:
+            for iface in ([1, 3] if profile == "b751" else [1]):
+                inventory.add((int(port), iface, transport[0] if transport else "iso",
+                               args.inventory if profile == "b751" else "unsupported"))
         port = int(port)
         ports[i] = port
         primary = 1
@@ -82,6 +88,19 @@ def main():
             line = data.decode(errors="replace")
             if "[UVC] TEST FAIL" in line or "KERNEL PANIC" in line:
                 raise RuntimeError(line.strip())
+            if args.inventory:
+                if "[UVC] STREAM" in line or "[UVC] TEST" in line:
+                    raise RuntimeError(f"unexpected capture on ordinary boot: {line.strip()}")
+                camera = re.search(r"\[UVC\] CAMERA port=(\d+) if=(\d+) modes=[1-9]\d* (bulk|iso) privacy=(\w+)", line)
+                if camera:
+                    port, iface, transport, shutter = camera.groups()
+                    inventory.remove((int(port), int(iface), transport, shutter))
+                    if not inventory:
+                        (args.workdir / "uvc-proof.txt").write_text(
+                            "PASS: normal boot UVC modes, transport and shutter status\n")
+                        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+                        return
+                continue
             event = detach.search(line)
             if event:
                 port = int(event.group(1))

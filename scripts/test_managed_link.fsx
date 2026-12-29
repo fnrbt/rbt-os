@@ -1,6 +1,6 @@
 #load "../os/rbo.fs"
 #load "../os/managed_link.fs"
-#load "../os/app_caps.fs"
+#load "../user/components/app_caps.fs"
 
 open System
 open System.IO

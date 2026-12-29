@@ -81,7 +81,7 @@ for (const w of [1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 31, 400, 8191, 8192]) {
     image(w, w === 400 ? 240 : 13, i => Math.imul(i + w, 0x9e3779b1));
 }
 writeFileSync(`${work}/images.bin`, Buffer.concat(vectors));
-const sources = ['../boxes/WasmDither.fs', '../boxes/WasmMono.fs', '../../os/app_canvas.fs',
+const sources = ['../boxes/WasmDither.fs', '../boxes/WasmMono.fs', '../../lib/graphics/app_canvas.fs',
     '../../../rbt-image-edit/src/Rbt.ImageEdit.App/ImageEditCore.fs', '../apps/ImageApp.fs', 'ImageTests.fs'];
 writeFileSync(`${work}/images.fsx`, `#load "WasmTestDither.fs"
 #load "WasmCountdown.fs"

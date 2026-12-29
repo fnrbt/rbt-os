@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Allowlisted render seam enums matching os/gpu_render_seam.fs. */
+/* Allowlisted render seam enums matching services/graphics/gpu_render_seam.fs. */
 #define RBT_RENDER_TARGET_BUFFER       0
 #define RBT_RENDER_TARGET_TEX2D        2
 
@@ -21,7 +21,7 @@
 #define RBT_RENDER_BIND_CONSTANT_BUF   0x00040
 #define RBT_RENDER_BIND_SCANOUT        0x40000
 
-/* VirGL wire formats (virgl_hw.h, allowlisted in os/gpu_render_seam.fs). */
+/* VirGL wire formats (virgl_hw.h, allowlisted in services/graphics/gpu_render_seam.fs). */
 #define RBT_VIRGL_FMT_B8G8R8A8_UNORM   1
 #define RBT_VIRGL_FMT_B8G8R8X8_UNORM   2
 #define RBT_VIRGL_FMT_Z32_FLOAT        18
@@ -181,13 +181,11 @@ static inline void rbt_vb_dsa(rbt_vbuf_t *vb, uint32_t handle, int depth_en, int
     rbt_vb_bind_obj(vb, RBT_VIRGL_OBJ_DSA, handle);
 }
 
-static inline void rbt_vb_rasterizer_ex(rbt_vbuf_t *vb, uint32_t handle, int cull_mode, int front_ccw) {
-    /* half_pixel_center(0x2) | scissor(0x4000) | bottom_edge_rule(0x20000000) | depth_clip(0x40000000) */
-    uint32_t s0 = 0x60004002U;
+static inline void rbt_vb_rasterizer(rbt_vbuf_t *vb, uint32_t handle, uint32_t cull_mode, int front_ccw, int clip_halfz) {
+    /* VIRGL_OBJ_RS_S0: depth_clip, scissor, half_pixel_center, bottom_edge_rule. */
+    uint32_t s0 = 0x60004002U | ((cull_mode & 3U) << 8);
     if (front_ccw) s0 |= (1U << 15);
-    /* Gallium PIPE_FACE_FRONT = 1, PIPE_FACE_BACK = 2 */
-    if (cull_mode == 1) s0 |= (1U << 16);      /* front */
-    else if (cull_mode == 2) s0 |= (2U << 16); /* back */
+    if (clip_halfz) s0 |= (1U << 2);
     rbt_vb_create_obj(vb, RBT_VIRGL_OBJ_RASTERIZER, 9U);
     rbt_vb_emit(vb, handle);
     rbt_vb_emit(vb, s0);
@@ -201,16 +199,11 @@ static inline void rbt_vb_rasterizer_ex(rbt_vbuf_t *vb, uint32_t handle, int cul
     rbt_vb_bind_obj(vb, RBT_VIRGL_OBJ_RASTERIZER, handle);
 }
 
-static inline void rbt_vb_rasterizer(rbt_vbuf_t *vb, uint32_t handle, int cull_mode) {
-    rbt_vb_rasterizer_ex(vb, handle, cull_mode, 0);
-}
-
-static inline void rbt_vb_sampler_state(rbt_vbuf_t *vb, uint32_t handle, int linear, int wrap_clamp) {
-    /* wrap_s(0..2) | wrap_t(3..5) | wrap_r(6..8) | min_img(9..10) | min_mip(11..12) | mag_img(13..14) */
-    uint32_t w = wrap_clamp ? 2U : 0U; /* PIPE_TEX_WRAP_CLAMP_TO_EDGE=2, REPEAT=0 */
-    uint32_t f = linear ? 1U : 0U;     /* PIPE_TEX_FILTER_LINEAR=1, NEAREST=0 */
-    uint32_t mip = 2U;                 /* PIPE_TEX_MIPFILTER_NONE=2 */
-    uint32_t s0 = w | (w << 3) | (w << 6) | (f << 9) | (mip << 11) | (f << 13);
+static inline void rbt_vb_sampler_state(rbt_vbuf_t *vb, uint32_t handle, int min_linear, int mag_linear,
+                                         int clamp_s, int clamp_t) {
+    uint32_t s0 = (clamp_s ? 2U : 0U) | (clamp_t ? 2U << 3 : 0U) |
+                  (min_linear ? 1U << 9 : 0U) | (2U << 11) | /* PIPE_TEX_MIPFILTER_NONE */
+                  (mag_linear ? 1U << 13 : 0U);
     rbt_vb_create_obj(vb, RBT_VIRGL_OBJ_SAMPLER_STATE, 9U);
     rbt_vb_emit(vb, handle);
     rbt_vb_emit(vb, s0);
@@ -250,13 +243,13 @@ static inline void rbt_vb_set_sampler_views(rbt_vbuf_t *vb, uint32_t stage, uint
     for (uint32_t i = 0; i < count; i++) rbt_vb_emit(vb, handles[i]);
 }
 
-static inline void rbt_vb_viewport(rbt_vbuf_t *vb, float x, float y, float w, float h, float zmin, float zmax) {
+static inline void rbt_vb_viewport(rbt_vbuf_t *vb, float x, float y, float w, float h, float zmin, float zmax, int clip_halfz) {
     float sx = w * 0.5f;
     float sy = h * 0.5f;
-    float sz = (zmax - zmin) * 0.5f;
+    float sz = (zmax - zmin) * (clip_halfz ? 1.0f : 0.5f);
     float tx = x + w * 0.5f;
     float ty = y + h * 0.5f;
-    float tz = (zmax + zmin) * 0.5f;
+    float tz = clip_halfz ? zmin : (zmax + zmin) * 0.5f;
     rbt_vb_pkt(vb, RBT_VIRGL_CCMD_SET_VIEWPORT_STATE, 0U, 7U);
     rbt_vb_emit(vb, 0U);
     rbt_vb_emit(vb, rbt_f32_bits(sx));
@@ -315,6 +308,12 @@ static inline void rbt_vb_inline_write_buf(rbt_vbuf_t *vb, uint32_t res_id, cons
     }
 }
 
+static inline void rbt_vb_bind_shader(rbt_vbuf_t *vb, uint32_t handle, uint32_t stage) {
+    rbt_vb_pkt(vb, RBT_VIRGL_CCMD_BIND_SHADER, 0U, 2U);
+    rbt_vb_emit(vb, handle);
+    rbt_vb_emit(vb, stage);
+}
+
 static inline void rbt_vb_shader_tgsi(rbt_vbuf_t *vb, uint32_t handle, uint32_t stage, const char *tgsi) {
     uint32_t slen = 0U;
     while (tgsi[slen] != '\0') slen++;
@@ -334,9 +333,7 @@ static inline void rbt_vb_shader_tgsi(rbt_vbuf_t *vb, uint32_t handle, uint32_t 
         }
         rbt_vb_emit(vb, w);
     }
-    rbt_vb_pkt(vb, RBT_VIRGL_CCMD_BIND_SHADER, 0U, 2U);
-    rbt_vb_emit(vb, handle);
-    rbt_vb_emit(vb, stage);
+    rbt_vb_bind_shader(vb, handle, stage);
 }
 
 static inline void rbt_vb_constbuf(rbt_vbuf_t *vb, uint32_t stage, const float *vals, uint32_t float_count) {
@@ -349,22 +346,34 @@ static inline void rbt_vb_constbuf(rbt_vbuf_t *vb, uint32_t stage, const float *
     }
 }
 
+/* VirGL consumes firstIndex through the byte offset, not DRAW_VBO.start. */
+static inline int rbt_vb_index_buffer(rbt_vbuf_t *vb, uint32_t resource, uint64_t bytes,
+                                      uint32_t stride, uint64_t offset, uint32_t first, uint32_t count) {
+    if (!resource || bytes > UINT32_MAX || offset > bytes || offset % stride ||
+        ((uint64_t)first + count) * stride > bytes - offset) return -1;
+    rbt_vb_pkt(vb, RBT_VIRGL_CCMD_SET_INDEX_BUFFER, 0U, 3U);
+    rbt_vb_emit(vb, resource);
+    rbt_vb_emit(vb, stride);
+    rbt_vb_emit(vb, (uint32_t)offset + first * stride);
+    return 0;
+}
+
 static inline void rbt_vb_draw_vbo(
     rbt_vbuf_t *vb, uint32_t start, uint32_t count, uint32_t mode,
-    uint32_t indexed, uint32_t max_index)
+    uint32_t indexed, uint32_t instances, int32_t bias, uint32_t first_instance)
 {
     rbt_vb_pkt(vb, RBT_VIRGL_CCMD_DRAW_VBO, 0U, 12U);
     rbt_vb_emit(vb, start);
     rbt_vb_emit(vb, count);
     rbt_vb_emit(vb, mode);
     rbt_vb_emit(vb, indexed);
-    rbt_vb_emit(vb, 1U); /* instance_count */
-    rbt_vb_emit(vb, 0U); /* index_bias */
-    rbt_vb_emit(vb, 0U); /* start_instance */
+    rbt_vb_emit(vb, instances);
+    rbt_vb_emit(vb, (uint32_t)bias);
+    rbt_vb_emit(vb, first_instance);
     rbt_vb_emit(vb, 0U); /* primitive_restart */
     rbt_vb_emit(vb, 0U); /* restart_index */
-    rbt_vb_emit(vb, 0U); /* min_index */
-    rbt_vb_emit(vb, max_index);
+    rbt_vb_emit(vb, indexed ? 0U : start);
+    rbt_vb_emit(vb, indexed ? UINT32_MAX : start + count - 1U);
     rbt_vb_emit(vb, 0U); /* cso */
 }
 

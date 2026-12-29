@@ -1,4 +1,4 @@
-// tools/build/b path rbtc -> rbtc --run --entry main os/intel_scanout.fs scripts/IntelPipeChecks.fs
+// tools/build/b path rbtc -> rbtc --run --entry main drivers/graphics/intel/intel_scanout.fs scripts/IntelPipeChecks.fs
 module IntelPipeChecks
 open IntelScanout
 
@@ -2135,7 +2135,7 @@ let checkGen9Wave15 () =
         not (edpAuxBlcPwmgenMatches 0x10 -1) &&
         not (edpAuxBlcPwmgenMatches 0x10 17)
 
-    // --- 2. Mock-DPCD harness mirroring os/intel_dp.fs & intelPanelPowerOff ---
+    // --- 2. Mock-DPCD harness mirroring drivers/graphics/intel/intel_dp.fs & intelPanelPowerOff ---
     let dpcd = System.Collections.Generic.Dictionary<int, int>()
     let mutable auxForce = 0          // 0 ok, -1 unrd, 1 busy, 2 timeout, 4 nack
     let mutable failReadAddr = -1
@@ -5525,7 +5525,7 @@ let checkGen9Wave23 () =
         auxCtlReg <- stFlags ||| ((len &&& 0x1F) <<< 20)
     let setReply len code b0 = setStatusReply 0x40000000 len code b0
 
-    // Mirror of os/intel_dpaux.fs (mdAuxRaw / mdAuxXferMin / mdAuxXfer / mdDpcdRead / mdDpcdWrite).
+    // Mirror of drivers/graphics/intel/intel_dpaux.fs (mdAuxRaw / mdAuxXferMin / mdAuxXfer / mdDpcdRead / mdDpcdWrite).
     let auxSendBusy = 1 <<< 31
     let auxDone = 1 <<< 30
     let auxTimeout = 1 <<< 28
@@ -5680,7 +5680,7 @@ let checkGen9Wave23 () =
 // Wave 24:
 //  1. Direct exhaustive tests of shared dpAuxDecodeCtlStatus across all
 //     message lengths (0..31), missing done, busy, timeout, rxError, and -1.
-//  2. Mock-MMIO regression for mdAuxEdidBlock (mirroring os/intel_dpaux.fs
+//  2. Mock-MMIO regression for mdAuxEdidBlock (mirroring drivers/graphics/intel/intel_dpaux.fs
 //     using shared dpAuxDecodeCtlStatus & dpAuxClassifyReply) covering clean
 //     8-chunk reads, multi-chunk short-ACK / I2C DEFER / native DEFER /
 //     transport-error recovery, persistent short-ACK exhaustion, short-ACK
@@ -5831,7 +5831,7 @@ let checkGen9Wave24 () =
                     curChunkTry <- curChunkTry + 1
                 responder t0 lastTxLen t2 t3 t4
 
-    // Mirror of os/intel_dpaux.fs using shared dpAuxDecodeCtlStatus & dpAuxClassifyReply.
+    // Mirror of drivers/graphics/intel/intel_dpaux.fs using shared dpAuxDecodeCtlStatus & dpAuxClassifyReply.
     let mdAuxCtlVal n =
         dpAuxCtlSendBusy ||| dpAuxCtlDone ||| dpAuxCtlTimeout ||| (3 <<< 26) ||| dpAuxCtlRxError
         ||| (n <<< 20) ||| ((18 - 1) <<< 5) ||| (32 - 1)
@@ -6166,7 +6166,7 @@ let checkGen9Wave25 () =
     let mutable mmioWrites = 0
     let mutable delays = 0
 
-    // Mirror of os/intel_dpaux.fs Wave 25 AUX/DPCD/I2C guards.
+    // Mirror of drivers/graphics/intel/intel_dpaux.fs Wave 25 AUX/DPCD/I2C guards.
     let mutable auxReplyLen = 0
     let mutable auxReplyCode = 0
     let mdAuxRaw port n =
@@ -6428,7 +6428,7 @@ let checkGen9Wave25 () =
         gmStopCount = 1 && gmClearCount = 0 &&
         mdEdid.[256] = 0 && mdEdid.[383] = 34
 
-    // 3. EDID / CTA-861 / DisplayID malformed block bounds checks (os/intel_edid.fs mirror).
+    // 3. EDID / CTA-861 / DisplayID malformed block bounds checks (drivers/graphics/intel/intel_edid.fs mirror).
     let mdE slot i = mdEdid.[slot * mdEdidMax + i]
     let mdModeAdd slot clk ha va ht vt =
         let n = mdModeCount.[slot]
@@ -6602,7 +6602,7 @@ let checkGen9Wave25 () =
 // bounds, HDMI SCDC write phase-failure fix, display-core CDCLK/PHY MMIO -1 guards,
 // and EDID mode sync-order & bounds guards.
 let checkGen9Wave26 () =
-    // 1. os/intel_dp.fs mirrors
+    // 1. drivers/graphics/intel/intel_dp.fs mirrors
     let moDpcdRev = Array.zeroCreate<int> 8
     let moMaxRate = Array.zeroCreate<int> 8
     let moMaxLanes = Array.zeroCreate<int> 8
@@ -6768,7 +6768,7 @@ let checkGen9Wave26 () =
         mdTrainGuard -1 = 0 && mdTrainGuard 8 = 0 &&
         (moLanes.[0] <- 2; mdTrainGuard 0 = 1)
 
-    // 2. os/intel_dpaux.fs mirrors: mdEdidAt, mdGmbusWrite1, mdGmbusRead128, mdGmbusEdidBlock.
+    // 2. drivers/graphics/intel/intel_dpaux.fs mirrors: mdEdidAt, mdGmbusWrite1, mdGmbusRead128, mdGmbusEdidBlock.
     let mdEdidMax = 1024
     let mdEdid = Array.zeroCreate<int> (8 * mdEdidMax)
     mdEdid.[0] <- 0x42
@@ -6778,7 +6778,7 @@ let checkGen9Wave26 () =
     let edidAtOk =
         mdEdidAt -1 0 = 0 && mdEdidAt 8 0 = 0 && mdEdidAt 0 -1 = 0 && mdEdidAt 0 mdEdidMax = 0 && mdEdidAt 0 0 = 0x42
 
-    // 3. GMBUS & os/intel_modeset.fs mdScdcWrite mirrors.
+    // 3. GMBUS & drivers/graphics/intel/intel_modeset.fs mdScdcWrite mirrors.
     let gmHwWaitPhase = 1 <<< 14
     let gmHwRdy = 1 <<< 11
     let gmSatoer = 1 <<< 10
@@ -6838,7 +6838,7 @@ let checkGen9Wave26 () =
         (gmHwWaitPhase ||| gmHwRdy ||| gmSatoer) <> 0 &&
         mdScdcWrite 2 0x20 3 = 1 && gmPhaseWaits = 1 && gmStops = 1 && gmClears = 0
 
-    // 4. os/intel_disp.fs mirrors: mdCd2x, mdSetCdclk, mdReadCdclk, mdPhyEnabled.
+    // 4. drivers/graphics/intel/intel_disp.fs mirrors: mdCd2x, mdSetCdclk, mdReadCdclk, mdPhyEnabled.
     let mdCd2x vco cdclk =
         if vco <= 0 || cdclk <= 0 then 0
         else
@@ -6881,7 +6881,7 @@ let checkGen9Wave26 () =
         mdPhyEnabled false -1 0 = 0 && mdPhyEnabled true (1 <<< 31) -1 = 0 &&
         mdPhyEnabled false (1 <<< 31) 0 = 1 && mdPhyEnabled true (1 <<< 31) 0 = 1
 
-    // 5. os/intel_edid.fs mirrors: mdModeAdd sync-order & bounds, mdPreferred, mdRefreshMilliHz.
+    // 5. drivers/graphics/intel/intel_edid.fs mirrors: mdModeAdd sync-order & bounds, mdPreferred, mdRefreshMilliHz.
     let mdModesMax = 24
     let mfN = 10
     let mdModes = Array.zeroCreate<int> (8 * mdModesMax * mfN)
@@ -6950,12 +6950,12 @@ let checkGen9Wave26 () =
     edidRejectBadOk && edidNoMutateDupOk && edidZeroPorchPrefOk && refreshBoundsOk
 
 // Wave 27 regression checks: PLL/WRPLL/clock-mux/combo-levels bounds & MMIO -1
-// guards (os/intel_pll.fs), Type-C/Dekel bounds & MMIO -1 & tcCalcPll overflow
-// guards (os/intel_tc.fs), SNPS/DG2 PHY bounds, MMIO -1 & 64-bit snpsPortClock
-// overflow fix & SPI VBT guards (os/intel_snps.fs), OpRegion/VBT parser bounds
-// (os/intel_vbt.fs), and HPD/hotplug/cold-start MMIO -1 guards (os/intel_hpd.fs).
+// guards (drivers/graphics/intel/intel_pll.fs), Type-C/Dekel bounds & MMIO -1 & tcCalcPll overflow
+// guards (drivers/graphics/intel/intel_tc.fs), SNPS/DG2 PHY bounds, MMIO -1 & 64-bit snpsPortClock
+// overflow fix & SPI VBT guards (drivers/graphics/intel/intel_snps.fs), OpRegion/VBT parser bounds
+// (drivers/graphics/intel/intel_vbt.fs), and HPD/hotplug/cold-start MMIO -1 guards (drivers/graphics/intel/intel_hpd.fs).
 let checkGen9Wave27 () =
-    // 1. os/intel_pll.fs mirrors
+    // 1. drivers/graphics/intel/intel_pll.fs mirrors
     let mdPllUsers = Array.zeroCreate<int> 4
     let mdPllCfg0 = Array.zeroCreate<int> 4
     let mdPllCfg1 = Array.zeroCreate<int> 4
@@ -7033,7 +7033,7 @@ let checkGen9Wave27 () =
         mdDpLevel -1 -5 = 0 && mdDpLevel 0 3 = 3 && mdDpLevel 1 9 = 6 &&
         mdDpLevel 2 9 = 8 && mdDpLevel 9 9 = 9
 
-    // 2. os/intel_tc.fs mirrors
+    // 2. drivers/graphics/intel/intel_tc.fs mirrors
     let tcAllOnes v = if v = -1 then 1 else 0
     let tcPopcount v =
         let mutable n = 0
@@ -7104,7 +7104,7 @@ let checkGen9Wave27 () =
         tcLevelVal [| 7; 0; 1; 2; 0; 8 |] -3 = (1 <<< 8 ||| 7) &&
         tcLevelVal [| 7; 0; 1; 2; 0; 8 |] 99 = (8 <<< 8 ||| 2)
 
-    // 3. os/intel_snps.fs mirrors: snpsPortClock 64-bit math on real DG2 MPLLB entries + guards.
+    // 3. drivers/graphics/intel/intel_snps.fs mirrors: snpsPortClock 64-bit math on real DG2 MPLLB entries + guards.
     let snpsPortClock phy divRaw div2 f1 f2 =
         if phy < 0 || phy > 5 then 0
         else
@@ -7146,7 +7146,7 @@ let checkGen9Wave27 () =
         snpsPllLocked 5 -1 = 0 && snpsPllLocked 5 (1 <<< 30) = 1 &&
         snpsLevelClamp 0 -5 = 0 && snpsLevelClamp 0 42 = 9 && snpsLevelClamp 1 0 = 9
 
-    // 4. os/intel_vbt.fs mirrors: vbtCheck bounds, vbtFindBlock header bounds & reset, child size guard.
+    // 4. drivers/graphics/intel/intel_vbt.fs mirrors: vbtCheck bounds, vbtFindBlock header bounds & reset, child size guard.
     let vbtCheck sigV vbtSize bdbOff bdbSig =
         if sigV <> 0x54425624 then 0
         elif vbtSize < 0x30 || bdbOff < 0x30 || bdbOff + 0x16 > vbtSize then 0
@@ -7169,7 +7169,7 @@ let checkGen9Wave27 () =
         vbtChildSafe 16 = (true, false) &&
         vbtChildSafe 26 = (true, true)
 
-    // 5. os/intel_hpd.fs mirrors: MMIO -1 fail-closed guards for live/powered/lit/poll/slot/adopt.
+    // 5. drivers/graphics/intel/intel_hpd.fs mirrors: MMIO -1 fail-closed guards for live/powered/lit/poll/slot/adopt.
     let mdLive slots s bit sde =
         if s < 0 || s >= slots || sde = -1 then 0 else (sde >>> bit) &&& 1
     let mdPipePowered ctl =

@@ -3,7 +3,7 @@
 # own user-net 10.0.4.0/24 (nic is 10.0.2, nic2 10.0.3, VM links 10.0.100+).
 # Linux: virtio_net (built in): link, DHCP, ping, content-checked TCP bulk
 # both ways against the fakenic bulk peer.
-# OS: the fsc OS virtio-net netdev driver (os/vnet.fs) + netdev test client
+# OS: the fsc OS virtio-net netdev driver (drivers/network/vnet.fs) + netdev test client
 # print "[ND<n>:virtio] ..." lines; SKIP until they exist.
 DEV_SLOT=06.0
 DEV_KSITE='virtio_net|virtio[0-9]|eth[0-9]|enp0s6'

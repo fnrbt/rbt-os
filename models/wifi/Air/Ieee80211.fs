@@ -87,6 +87,31 @@ module Ie =
     let findExt (ext: int) (ies: (int * int * byte[]) list) =
         ies |> List.tryPick (fun (i, x, d) -> if i = 255 && x = ext then Some d else None)
 
+    /// Highest usable downlink MCS for a 20 MHz, single-stream HE SU PPDU.
+    /// A truncated optional map or PPE table invalidates the whole element.
+    let heSuMcs (ies: (int * int * byte[]) list) =
+        match findExt X_HE_CAP ies with
+        | Some cap when cap.Length >= 21 ->
+            let maps = 1 + System.Numerics.BitOperations.PopCount(uint32 cap.[6] &&& 0x18u)
+            let fixedLen = 17 + 4 * maps
+            let valid =
+                if fixedLen > cap.Length then false
+                elif cap.[12] &&& 128uy = 0uy then true
+                elif fixedLen = cap.Length then false
+                else
+                    let ppe = int cap.[fixedLen]
+                    let ru = System.Numerics.BitOperations.PopCount(uint32 ppe &&& 0x78u)
+                    let bits = 7 + 6 * ru * (1 + (ppe &&& 7))
+                    cap.Length >= fixedLen + (bits + 7) / 8
+            if not valid || cap.[19] &&& 3uy = 3uy then -1
+            else
+                match cap.[17] &&& 3uy with
+                | 0uy -> 7
+                | 1uy -> 9
+                | 2uy -> if cap.[7] &&& 0x20uy <> 0uy then 11 else 9
+                | _ -> -1
+        | _ -> -1
+
 /// Cipher and AKM suite selectors (00-0F-AC:n).
 module Suite =
     let oui (n: int) = [| 0x00uy; 0x0Fuy; 0xACuy; byte n |]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Process-model benchmark as a regression test (track M).
-# Builds a native RBT EFI with os/mbench.fs and a kernel hook that
+# Builds a native RBT EFI with harness/probes/mbench.fs and a kernel hook that
 # runs it with -fw_cfg opt/fsc/mbench-full, boots headless q35 -smp 1
 # and checks:
 #   phase 2   48 concurrent small-heap procs complete all round-trips
@@ -38,7 +38,7 @@ trap 'rm -rf "$W/src" "$W/tmp" "$W/esp"' EXIT
 export TMPDIR=$W/tmp
 B=$R/tools/build/b
 OS=${MBC_OS:-$R/os}
-rbt_stress_efi "$R" "$W" "$OS" os/mbench.fs 'bootAPs ()' 'MBench.start ()' > "$W/build.log" 2>&1 \
+rbt_stress_efi "$R" "$W" "$OS" harness/probes/mbench.fs 'bootAPs ()' 'MBench.start ()' > "$W/build.log" 2>&1 \
     || { tail -20 "$W/build.log"; echo "MBC FAIL build"; exit 1; }
 
 # Check both forbidden heap-entry roots with the pinned compiler in strict

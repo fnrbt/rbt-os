@@ -1,4 +1,4 @@
-# Hypervisor world-switch stubs for os/hv_*.fs (track H).
+# Hypervisor world-switch stubs for services/virtualization/hv_*.fs (track H).
 # Regenerate the byte arrays with scripts/hv_stubs.sh (GNU as).
 # Entry ABI = fsc closure call: RDI = fake closure (ignored), RSI = arg.
 # vCPU block (RSI) offsets:

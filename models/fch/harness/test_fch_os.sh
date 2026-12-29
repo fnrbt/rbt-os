@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Claimed test (track T): the fsc OS touchpad path on the AMD FCH model
-# (os/amd_fch.fs: AMDI0010 DesignWare I2C as an ACPI platform device +
+# (drivers/platform/amd_fch.fs: AMDI0010 DesignWare I2C as an ACPI platform device +
 # AMDI0030 GPIO interrupt; lpss_i2c.fs DW core; i2c_hid.fs PTP).  OS mode of
 # the amdfch hook: picasso (touchpad on I2C3) on q35, cezanne (I2C1) on pc,
 # real DSDT interrupt layout; every gesture frame through the OS input rings,

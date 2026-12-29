@@ -1,14 +1,14 @@
 # Packages/1 & Language Toolchains Empirical Lab Report
 
-This report documents the empirical evaluation of language package managers and runtimes against `rbt-os`'s capability-isolated, immutable, content-addressed `Packages/1` store (`os/packages.fs`) and ring-3 PAL ABI (`user/dotnet-pal/rbt_pal.h`, `os/pal_probe.fs`).
+This report documents the empirical evaluation of language package managers and runtimes against `rbt-os`'s capability-isolated, immutable, content-addressed `Packages/1` store (`user/packages/packages.fs`) and ring-3 PAL ABI (`user/dotnet-pal/rbt_pal.h`, `os/pal_probe.fs`).
 
 All local numbers below were measured directly by running:
 
 - `dotnet fsi --define:RBO_HOST --define:VFS_SCOPE_HOST --define:HOST_TEST scripts/test_packages.fsx` — **177 passed, 0 failed**
 - `dotnet fsi --define:RBO_HOST --define:VFS_SCOPE_HOST --define:HOST_TEST scripts/test_pkg_loader.fsx` — **33 passed, 0 failed** (`PkgLoaderProbe.bootProbe ()`: **15 passed, 0 failed**)
-- `rbtc --kernel --define ADDR64 --define RBT` on `os/pkg_loader_probe.fs` — **compiled cleanly**, `text=628316 rodata=9960 data=1032 symbols=317 relocs=519 datarelocs=53`, **0 undefined symbols**
+- `rbtc --kernel --define ADDR64 --define RBT` on `harness/probes/pkg_loader_probe.fs` — **compiled cleanly**, `text=628316 rodata=9960 data=1032 symbols=317 relocs=519 datarelocs=53`, **0 undefined symbols**
 - `python3 scripts/test_pkg_toolchains.py` — **RESULT: PASS**
-- `python3 scripts/check_architecture.py --report . os/pkg_loader_probe.fs` — **0 candidates**
+- `python3 scripts/check_architecture.py --report . harness/probes/pkg_loader_probe.fs` — **0 candidates**
 
 ---
 
@@ -33,8 +33,8 @@ All local numbers below were measured directly by running:
 
 ### 2.1 `rbt-os` Native (`.rbo` + `Packages/1` + `ManagedLink`)
 - **Fit**: **Native ring-0 / Home fit** (when carrying `TrustedManagedRbo` provenance).
-- `os/packages.fs` enforces pure-F# FIPS 180-4 SHA-256 content addressing over canonically sorted assets, double-buffered CRC-32 index commits, strict relative path validation, and provenance separation.
-- `os/pkg_loader_probe.fs` proves end-to-end:
+- `user/packages/packages.fs` enforces pure-F# FIPS 180-4 SHA-256 content addressing over canonically sorted assets, double-buffered CRC-32 index commits, strict relative path validation, and provenance separation.
+- `harness/probes/pkg_loader_probe.fs` proves end-to-end:
   - Order-independent canonical SHA-256 digest and conflicting-provenance rejection (`Err Denied`).
   - Denial (a): `requireTrustedRbo` rejects `UntrustedArtifact` (`Err UntrustedForNative`).
   - Denial (b): `../`, leading `/`, `\\`, `./` rejected (`Err InvalidAsset`).
@@ -53,7 +53,7 @@ All local numbers below were measured directly by running:
     - `globalization_invariant=true` (`DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`)
     - `tpa_count=175`, `tpa_has_corelib=true`, `tpa_any_missing=false`
     - `alc_stream_load=System.Console` via collectible `AssemblyLoadContext.LoadFromStream`
-- **Loader adapter (`os/pkg_loader_probe.fs`)**: `loadDotNetTpaClosure` reads an explicit `tpa.list` inside the granted `Packages/1` `PackageView`, wraps each PE/CLR DLL in an immutable `FrozenBuf` / `FrozenAsset`, rejects pure native PE DLLs (missing CLR directory #14) and `.so`/`.dylib` entries, rejects traversal, and denies unlisted assemblies.
+- **Loader adapter (`harness/probes/pkg_loader_probe.fs`)**: `loadDotNetTpaClosure` reads an explicit `tpa.list` inside the granted `Packages/1` `PackageView`, wraps each PE/CLR DLL in an immutable `FrozenBuf` / `FrozenAsset`, rejects pure native PE DLLs (missing CLR directory #14) and `.so`/`.dylib` entries, rejects traversal, and denies unlisted assemblies.
 - **Fit**: **Two-tier**. Pure managed IL closures fit `Packages/1` cleanly inside a ring-3 runtime user process (once the runtime itself exists); `dotnet` CLI / NuGet restore (with MSBuild targets and analyzers that execute arbitrary code at build time) belong in a **builder user process or Linux VM**.
 
 ### 2.3 Python (`Python 3.14.4`)
@@ -62,7 +62,7 @@ All local numbers below were measured directly by running:
   - `pure_wheel_zipimport=PASS (PEP 451 __loader__.get_source)`
   - `ro_home_writes=0`
   - Simulated C-extension wheel (`_fast.cpython-314-x86_64-linux-gnu.so`) fails `zipimport` (`cext_zipimport=FAIL_AS_EXPECTED`) because POSIX `dlopen` cannot load a `.so` straight out of a read-only ZIP without extracting it to writable storage.
-- **Loader adapter (`os/pkg_loader_probe.fs`)**: `openPyPureWheel` parses ZIP central directory entries directly from `Packages/1` bytes, requires `*.dist-info/WHEEL` containing `Root-Is-Purelib: true`, rejects `.so`/`.pyd`/`.dylib` members and `../`/leading-`/` member names, and imports dotted modules (`demo_pkg.hello`) from frozen bytes.
+- **Loader adapter (`harness/probes/pkg_loader_probe.fs`)**: `openPyPureWheel` parses ZIP central directory entries directly from `Packages/1` bytes, requires `*.dist-info/WHEEL` containing `Root-Is-Purelib: true`, rejects `.so`/`.pyd`/`.dylib` members and `../`/leading-`/` member names, and imports dotted modules (`demo_pkg.hello`) from frozen bytes.
 - **Fit**:
   - **Pure-Python wheels (`py3-none-any`)**: **Good fit** for a ring-3 CPython/bytecode user process over `Packages/1` read-only `FrozenBuf`s (with `__pycache__` disabled or redirected to ephemeral RAM).
   - **C-extension wheels / sdists (`setup.py`, `setuptools`, `scikit-build`, `maturin`)**: **Do NOT fit** native capability user processes — run inside a **builder user process or dedicated Docker Linux VM** because they install/execute arbitrary native `.so` code and often run native build scripts at install time.
@@ -79,7 +79,7 @@ All local numbers below were measured directly by running:
 
 | Ecosystem | Runtime Artifact Model | `Packages/1` Fit | Why |
 | --- | --- | --- | --- |
-| **Erlang / OTP (`.beam`)** | Self-contained IFF `FOR1`/`BEAM` chunk files loaded by code server | **Strong fit** (pure `.beam`) | `loadBeamModule` in `os/pkg_loader_probe.fs` parses `FOR1`/`BEAM` + `AtU8` + `Code` and rejects mismatched module atoms. NIFs (`.so` native code) must be rejected or isolated in a Linux VM. |
+| **Erlang / OTP (`.beam`)** | Self-contained IFF `FOR1`/`BEAM` chunk files loaded by code server | **Strong fit** (pure `.beam`) | `loadBeamModule` in `harness/probes/pkg_loader_probe.fs` parses `FOR1`/`BEAM` + `AtU8` + `Code` and rejects mismatched module atoms. NIFs (`.so` native code) must be rejected or isolated in a Linux VM. |
 | **JVM (`.jar`)** | ZIP archive with `META-INF/MANIFEST.MF` + `0xCAFEBABE` `.class` bytecode | **Strong fit** (pure bytecode) | `openJvmJar` parses ZIP central directory, requires `MANIFEST.MF`, rejects JNI `.so`/`.dll`/`.dylib`/`.jnilib`, and checks `0xCAFEBABE` + major version bounds. Build plugins (Gradle/Maven) belong in a builder user process. |
 | **Go** | Statically linked native binaries; module downloads are immutable source trees (`GOMODCACHE`) | **Builder / Linux VM** | Source modules compile to native code at build time; `cgo` pulls C toolchains and shared libs. Good candidate for reproducible *offline* builds in a builder VM emitting vetted ring-3 ELFs. |
 | **Rust (`cargo`)** | Source crates compiled with arbitrary `build.rs` scripts and proc-macro dylibs | **Builder / Linux VM** | `build.rs` and proc-macros execute arbitrary host native code *during compilation*. Never run `cargo build` with ambient host authority; compile in a builder VM and ship resulting static ring-3 ELF or `wasm32` artifact. |
@@ -130,11 +130,11 @@ From `nm -u` on `/home/dave/.nuget/packages/microsoft.netcore.app.runtime.native
 
 ## 5. Wave 3 Integration Snippet (Not Applied Here)
 
-`os/files.txt` (insert right after `os/packages.fs`):
+`os/files.txt` (insert right after `user/packages/packages.fs`):
 
 ```text
-os/packages.fs
-os/pkg_loader_probe.fs
+user/packages/packages.fs
+harness/probes/pkg_loader_probe.fs
 ```
 
 `os/kernel.fs`:

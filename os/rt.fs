@@ -71,6 +71,8 @@ let bytesCopyOut (src: KPtr) (n: int<bytes>) : byte[] =
 //   page 0: +0 lock, +8 CPUs registered, +16 memory-pressure epoch,
 //           +24 idle wake enabled, +64 wake IPI counter and null waiter,
 //           +256..+511 LAPIC id -> index + 1, +512..+527 index -> LAPIC id,
+//           +528..+543 index -> 1 while that CPU runs the OS exception
+//           handlers in xAPIC mode (rtPanicPeerSet),
 //           +2048 heap fault entry per LAPIC id (rtHeapFaultCpu).
 //   page 1: per-CPU blocks, starting with ctx and the save area for cpuEnterCode.
 //   page 2: one 24-byte cell per allocatable vector: count, waiter, consumed count.
@@ -130,6 +132,35 @@ let cpuIndexFor (id: int) : int =
 
 [<NoPreempt>]
 let cpuIndex () : int = cpuIndexFor (rtLapicId ())
+
+/// Whether a panicking CPU may stop this one by NMI. An index is reserved before
+/// its AP starts, so registration alone does not mean the CPU has our IDT.
+let internal rtPanicPeerSet (cpu: int) (ready: bool) : unit =
+    kWr8 (rtAreaGet ()) ((528 + cpu) * 1<bytes>) (if ready then 1 else 0)
+
+/// Stop the other CPUs that run our exception handlers. Never broadcast: an NMI
+/// to a CPU still parked in firmware can reset the machine. Takes no locks and
+/// gives up if the ICR stays busy, so the report always proceeds.
+[<NoAlloc>]
+let internal rtPanicStopPeers () : unit =
+    let a = rtAreaGet ()
+    if not (kIsNull a) then
+        let self = rtLapicId ()
+        let mutable cpu = 0
+        let mutable usable = true
+        while usable && cpu < rtMaxCpus do
+            if kRd8 a ((528 + cpu) * 1<bytes>) <> 0 then
+                let id = kRd8 a ((512 + cpu) * 1<bytes>)
+                if id <> self && id <> 255 then
+                    let mutable polls = 100000
+                    while polls > 0 && (Raw.rd32 0xFEE00300L &&& 0x1000) <> 0 do
+                        Raw.pause ()
+                        polls <- polls - 1
+                    if polls = 0 then usable <- false
+                    else
+                        Raw.wr32 0xFEE00310L (id <<< 24)
+                        Raw.wr32 0xFEE00300L 0x4400
+            cpu <- cpu + 1
 
 let perCpuBlock (cpu: int) : KPtr = kAdd (rtAreaGet ()) ((4096 + cpu * rtCpuBlockBytes) * 1<bytes>)
 
@@ -608,6 +639,8 @@ let rtConsoleInit () =
     if bufs = kptrNull then kernelPanic "no console buffers"
     putcLineInit (kptrOf (rtCurPidAddr 0)) bufs
     putcCpuIndices <- kAdd (rtAreaGet ()) 256<bytes>
+    // Boot CPU, after procInit: its IDT is loaded and it holds index 0.
+    rtPanicPeerSet 0 true
 /// Scheduler view (proc.fs): a pid that switchFromIdle may run.
 let rtProcRunnable (pid: Pid) : bool =
     let p = int pid
@@ -998,14 +1031,28 @@ let private rtReleaseAdmission (area: KPtr) (r: int64) (state: int64) =
     kWr32 area off (kRd32 area off - 1)
     Raw.wr64 r state
 
-/// Reserve placement and identity before wiring. READY commits the root;
-/// failure must undo admission as well as any pre-dispatch endpoint moves.
-let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) (hs: HeapSize) (stackBytes: int64<bytes>) (slots: int64)
-                    (makeRun: ProcIdentity -> (unit -> unit) option) (abort: ProcIdentity -> unit) : ProcIdentity =
+// The effective heap (default and literals applied) and the page counts of the
+// heap window and stack. A count is 0 when its size is invalid.
+let private rtSpawnSizes (hs: HeapSize) (stackBytes: int64<bytes>) =
     let hs = if hs.WindowBytes = 0L<bytes> then heapSizeWith 1048576L<bytes> hs.Cleaners hs.Roots else hs
     let hs = rtHeapWindow hs
     let hpages = rtPagesWithExtra hs.WindowBytes
     let spages = rtPagesWithExtra (rtStackBytesOr stackBytes)
+    struct (hs, hpages, spages)
+
+/// The most pages a spawn with these sizes can hold: the full heap window, its
+/// page tables and the stack. 0 when either size is invalid. Each count is at
+/// most maxPages (about 2^20), so the int sum cannot overflow.
+let internal rtSpawnPageCost (hs: HeapSize) (stackBytes: int64<bytes>) : int =
+    let struct (_, hpages, spages) = rtSpawnSizes hs stackBytes
+    if hpages <= 0<pages> || spages <= 0<pages> then 0
+    else pageHeapWindowCost hpages + int spages
+
+/// Reserve placement and identity before wiring. READY commits the root;
+/// failure must undo admission as well as any pre-dispatch endpoint moves.
+let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) (hs: HeapSize) (stackBytes: int64<bytes>) (slots: int64)
+                    (makeRun: ProcIdentity -> (unit -> unit) option) (abort: ProcIdentity -> unit) : ProcIdentity =
+    let struct (hs, hpages, spages) = rtSpawnSizes hs stackBytes
     let a = kptrOf (rtProcAreaGet ())
     let pool = rtPagePool a
     rtLock a
@@ -1929,7 +1976,7 @@ let onCpuException (vector: int) (err: int64) (frame: KPtr) (ctx: int64) : unit 
 [<NoAlloc>]
 let rtExcEntry (vector: int64) (sf: int64) : int64 =
     // The first CPU owns the report stack; stop the other CPUs with NMI.
-    Raw.wr32 0xFEE00300L 0x000C4400
+    rtPanicStopPeers ()
     let frame = sf + 144L
     let ctx =
         if Raw.rd64 (frame + 8L) &&& 3L = 3L then 0L

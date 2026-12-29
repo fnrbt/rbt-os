@@ -8,7 +8,7 @@
     <DefineConstants>$(DefineConstants);HOST_TEST</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../../os/rtw89.fs" Link="rtw89.fs" />
+    <Compile Include="../../../drivers/network/rtw89.fs" Link="rtw89.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>

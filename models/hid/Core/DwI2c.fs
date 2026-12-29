@@ -5,7 +5,7 @@
 ///
 /// The bus is clocked in virtual time: each START+address, data byte and
 /// STOP takes the SCL periods the programmed *CNT registers give at the
-/// 133 MHz LPSS input clock, so drivers see FIFO levels, TX_EMPTY/RX_FULL
+/// configured input clock (DwI2cConfig.ClockHz), so drivers see FIFO levels, TX_EMPTY/RX_FULL
 /// interrupts and STOP_DET at the moments real hardware produces them.
 ///
 /// Register semantics follow the DW_apb_i2c databook as used by Linux
@@ -96,7 +96,7 @@ module DwAbrt =
 
 type DwI2cConfig =
     { FifoDepth: int
-      /// IC input clock (Hz): 133 MHz on Intel LPSS I2C (Linux bxt_i2c_info).
+      /// IC input clock (Hz); on Intel LPSS it depends on the PCH (120/133/216 MHz).
       ClockHz: int64
       CompVersion: uint32
       /// Value of IC_COMP_PARAM_1.
@@ -160,6 +160,7 @@ type DwI2c(cfg: DwI2cConfig, bus: I2cBus, clock: IClock, irq: IIrqLine, log: Log
     let mutable disablePending = false
     let mutable irqLevel = false
     let mutable txnBytes = ResizeArray<string>()
+    let mutable timingLogged = false    // timing line emitted since the last controller reset
 
     let lint (msg: string) =
         stats.Lint <- stats.Lint + 1
@@ -191,6 +192,7 @@ type DwI2c(cfg: DwI2cConfig, bus: I2cBus, clock: IClock, irq: IIrqLine, log: Log
         op <- NoOp
         restartDone <- false
         disablePending <- false
+        timingLogged <- false
         tx.Clear(); rx.Clear()
 
     let raw () =
@@ -327,6 +329,9 @@ type DwI2c(cfg: DwI2cConfig, bus: I2cBus, clock: IClock, irq: IIrqLine, log: Log
             let restartReq = (cmd &&& 0x400) <> 0
             if not active then
                 latched <- latched ||| DwIntr.ACTIVITY
+                if not timingLogged then
+                    timingLogged <- true
+                    log ($"""timing: clock={cfg.ClockHz} hcnt={fsH} lcnt={fsL} hold={(sdaHold &&& 0xffffu)}""")
                 schedule (Addr(rd, false)) 10
             elif not restartDone && (rd <> readDir || restartReq) then
                 if (con &&& (1u <<< 5)) = 0u then

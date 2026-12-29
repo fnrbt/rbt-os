@@ -13,6 +13,9 @@ the test runs cannot reach it.
 ```sh
 tools/build/b path rbtc           # compiler built from tools/build/rbt.pin in ../rbt-compiler
 tools/build/b path osimg          # native EFI linker
+tools/build/b path driver-buttons # standalone ACPI button actor, no kernel sources
+tools/build/b path protocolgen    # SDK F# contract checker and generator
+tools/build/b path kernel         # kernel object, not a bootable image
 tools/build/b path efi            # OS EFI (default file list = os/files.txt)
 tools/build/b path efi --files-from my-files.txt
 tools/build/b build rbtc so efi    # several at once ("comp key path" per line)
@@ -36,7 +39,33 @@ Components:
 | `qemu` | `models/gpu/qemu/{build.sh,qemu-version.sh,patches,device,abi,stub}`, ABI header, gcc version | a snapshot of **the owner's `build.sh`**, run in a private incremental work tree (`KEEP_SRC=1` when version, patches and build.sh are unchanged) | `prefix/bin/qemu-system-x86_64` |
 | `native:<dir>` | any NativeAOT shared-library project in `<dir>` (e.g. `native:models/nic/Native`, `native:models/hid/Native`): its sources, its `ProjectReference`s (followed, with `$(Prop)` defaults resolved), and out-of-dir `<Compile Include="../x.fs">` items; sub-projects such as Tests/ are excluded | `dotnet publish -c Release -r linux-x64` | `<AssemblyName>.so` |
 | `igt` | everything in `models/gpu/igt/` except `work/` (G1's `build.sh` pins the IGT tag and .deb versions itself), gcc and dpkg arch | `models/gpu/igt/build.sh WORK OUT`; WORK is a persistent private sysroot at `.cache/b/work/igt` (locked; `gc --drop-work` drops it) | `out/MANIFEST.txt` (OUT = the initrd overlay: `usr/libexec/igt-gpu-tools/`, libs, data) |
-| `efi` | compiler and linker keys, native prelude and ordered source manifest | `rbtc --kernel` then `osimg` | `BOOTX64.EFI` |
+| `protocolgen` | `tools/protocol` sources and SDK version | .NET build | `out/ProtocolGen.dll` |
+| `kernel` | compiler key, native prelude and ordered kernel source manifest | `rbtc --kernel` | `unit.rbo` and companions |
+| `driver-*`, `compositor`, `native-window` | compiler key, unit protocol, implementation and actor entry | separate `rbtc --kernel` per unit, no kernel prelude | `unit.rbo` and companions |
+| `efi` | compiler and linker keys, ordered unit sources and driver IDs | `osimg link` | `BOOTX64.EFI` |
+
+### Selecting a native window app
+
+`native-window` builds actor 3 on its own. The desktop EFI links that same
+actor when its OS list includes `user/packages/NativeWindowHost.fs`. Both use
+`user/apps/depth.txt` by default. To replace it, list just the app's F# sources
+and private dependencies in compile order, with paths relative to the repo
+root (including sibling paths such as `../rbt-wisp/Checkbox.fs`). Whitespace
+separates names and `#` starts a comment.
+
+For example, build the depth app explicitly, then substitute your own list
+ending with a module implementing `Actor.create` using `Window.run`:
+
+```sh
+app=user/apps/depth.txt
+tools/build/b path native-window --app-from "$app"
+tools/build/b path efi --files-from os/files_desktop.txt --app-from "$app"
+```
+
+`key` and `build` accept the same options. The build supplies the shared contracts,
+`PixelRaster.fs`, `Window.fs` and the actor entry point. Don't list those or
+kernel sources in the app manifest. The ordered app paths and file contents
+affect the actor and EFI keys, not the kernel or compositor keys.
 
 **Project references.** The inputs of `so`, `coretests`, `regscheck` and
 `native:*` come from the `.fsproj` itself. That means the project dir (minus

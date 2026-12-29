@@ -7,7 +7,7 @@
  *   2. AF_VSOCK CID 2 port 5000 (RWL1): SHM_CREATE, SHM_DATA, wl_surface.commit WIRE,
  *      SHM_CLOSE.
  *   3. AF_VSOCK CID 2 port 5001 (portal RCT1): read welcome.txt -> OK, traversal -> ERR.
- *   4. AF_VSOCK CID 2 port 5002 (cokernel RCT1): health -> OK, shell -> ERR.
+ *   4. AF_VSOCK CID 2 port 5002 (system-linux RCT1): health -> OK, shell -> ERR.
  *
  * Prints "[LINUX-GUEST-PROBE] ALL PASS" and exits 0 when all checks pass.
  */
@@ -280,32 +280,32 @@ static int probe_portal_vsock(void) {
     return 0;
 }
 
-static int probe_cokernel_vsock(void) {
-    int fd = connect_vsock_host(RBT_COKERNEL_VSOCK_PORT);
+static int probe_system_linux_vsock(void) {
+    int fd = connect_vsock_host(RBT_SYSTEM_LINUX_VSOCK_PORT);
     uint16_t rtype = 0u;
     char resp[PROBE_RESP_MAX];
 
     if (fd < 0) {
         return -1;
     }
-    if (send_ctl_json(fd, RBT_CTL_COKERNEL_REQUEST, "{\"verb\":\"health\"}") != 0 ||
+    if (send_ctl_json(fd, RBT_CTL_SYSTEM_LINUX_REQUEST, "{\"verb\":\"health\"}") != 0 ||
         recv_ctl_json(fd, &rtype, resp, sizeof(resp)) != 0 ||
         rtype != RBT_CTL_RESP_OK ||
         strstr(resp, "heartbeats") == NULL) {
-        fprintf(stderr, "[LINUX-GUEST-PROBE] cokernel health failed type=0x%x resp=%s\n", (unsigned)rtype, resp);
+        fprintf(stderr, "[LINUX-GUEST-PROBE] system-linux health failed type=0x%x resp=%s\n", (unsigned)rtype, resp);
         close(fd);
         return -1;
     }
-    if (send_ctl_json(fd, RBT_CTL_COKERNEL_REQUEST, "{\"verb\":\"shell\"}") != 0 ||
+    if (send_ctl_json(fd, RBT_CTL_SYSTEM_LINUX_REQUEST, "{\"verb\":\"shell\"}") != 0 ||
         recv_ctl_json(fd, &rtype, resp, sizeof(resp)) != 0 ||
         rtype != RBT_CTL_RESP_ERR) {
-        fprintf(stderr, "[LINUX-GUEST-PROBE] cokernel shell did not fail closed type=0x%x resp=%s\n",
+        fprintf(stderr, "[LINUX-GUEST-PROBE] system-linux shell did not fail closed type=0x%x resp=%s\n",
                 (unsigned)rtype, resp);
         close(fd);
         return -1;
     }
     close(fd);
-    printf("[LINUX-GUEST-PROBE] vsock port 5002 cokernel OK\n");
+    printf("[LINUX-GUEST-PROBE] vsock port 5002 system-linux OK\n");
     return 0;
 }
 
@@ -319,7 +319,7 @@ int main(void) {
     if (probe_portal_vsock() != 0) {
         return 3;
     }
-    if (probe_cokernel_vsock() != 0) {
+    if (probe_system_linux_vsock() != 0) {
         return 4;
     }
     printf("[LINUX-GUEST-PROBE] ALL PASS\n");

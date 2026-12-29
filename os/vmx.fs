@@ -3,7 +3,7 @@ module Vmx
 
 // ============================================================================
 // Hypervisor CPU layer (track H): AMD SVM and Intel VMX behind one vCPU
-// interface. Nothing vendor-specific leaks above this file: os/hv_vmm.fs
+// interface. Nothing vendor-specific leaks above this file: services/virtualization/hv_vmm.fs
 // only sees hvVcpu* calls and normalized exits (HX_*).
 //
 // A vCPU is a block of raw pages (never in a GC heap) owned by one VMM proc:

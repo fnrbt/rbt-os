@@ -1,6 +1,6 @@
-#load "../os/acpi_thermal.fs"
-#load "../os/backlight.fs"
-#load "../os/acpi_power.fs"
+#load "../services/power/acpi_thermal.fs"
+#load "../services/power/backlight.fs"
+#load "../services/power/acpi_power.fs"
 
 open AcpiThermal
 open Backlight
@@ -151,7 +151,7 @@ let bPctOnly = mkBattery true MilliAmpHours 0L 100L 55L -1L bstDischargingFlag
 assertEq "pct-only returns 55%" 55 (computeBatteryPercent bPctOnly)
 assertEq "pct-only unknown rate tte None" None (computeTimeToEmptySec bPctOnly OnBattery)
 
-// Signed 16-bit EC current normalization (matches os/battery.fs quirk)
+// Signed 16-bit EC current normalization (matches services/power/battery.fs quirk)
 assertEq "signed 16-bit EC current -1000 mA" 1000L (normalizeBatteryRate MilliAmpHours 64536L)
 assertEq "mWh rate untouched" 64536L (normalizeBatteryRate MilliWattHours 64536L)
 assertEq "large legitimate mA rate untouched" 0x18000L (normalizeBatteryRate MilliAmpHours 0x18000L)
@@ -215,6 +215,11 @@ let sbLow, dbLow = stepOk "bat 18%" sb0 (BatteryUpdated (mkBattery true MilliWat
 assertEq "sbLow level" LevelLow sbLow.BatteryLevel
 assertEq "sbLow still PowerSaver" PowerSaver sbLow.EffectiveProfile
 assertTrue "sbLow emitted level change" (hasDir (function DirBatteryLevelChanged (LevelUnknown, LevelLow) -> true | _ -> false) dbLow)
+
+let manual, _ = stepOk "manual brightness" sbLow (BrightnessKeyDelta 15)
+let polled, pollDirs = stepOk "ordinary discharge" manual (BatteryUpdated (mkBattery true MilliWattHours 10000L 10000L 1700L 1900L bstDischargingFlag))
+assertEq "ordinary discharge preserves manual brightness" 55 polled.BacklightPct
+assertFalse "no spurious brightness write" (hasDir (function DirSetBacklight _ -> true | _ -> false) pollDirs)
 
 let sbCrit, dbCrit = stepOk "bat 9%" sbLow (BatteryUpdated (mkBattery true MilliWattHours 10000L 10000L 900L 2000L bstDischargingFlag))
 assertEq "sbCrit level" LevelCritical sbCrit.BatteryLevel
@@ -315,7 +320,7 @@ assertTrue "custom sleep dims display" pcSlp.DisplayDimmed
 let pcPow, _ = stepOk "custom power suspend" pc0 PowerButtonPressed
 assertEq "custom power suspends" PreparingSuspend pcPow.SleepState
 
-// Raw ACPI & input decoding matches os/acpi_buttons.fs
+// Raw ACPI & input decoding matches drivers/input/acpi_buttons.fs
 assertEq "decode lid _LID=0 -> closed" (Some (LidChanged true)) (decodeAcpiNotify cfg DevLid 0x80 0)
 assertEq "decode lid _LID=1 -> open" (Some (LidChanged false)) (decodeAcpiNotify cfg DevLid 0x80 1)
 assertEq "decode power notify" (Some PowerButtonPressed) (decodeAcpiNotify cfg DevPowerButton 0x80 0)
@@ -405,6 +410,15 @@ let lcS3, dS3 = unwrapPower "drain ready" (completePrepareWithDrain lcPrep (fun 
 assertEq "state S3Suspended" S3Suspended lcS3.SleepState
 assertEq "suspend count 1" 1 lcS3.SuspendCount
 assertEq "dir enter S3 with wake mask" [| DirEnterS3 defaultWakeMask |] dS3
+
+let lidPrep, _ = stepOk "close lid on battery" manual (LidChanged true)
+let lidSleep, _ = stepOk "lid prepared" lidPrep SuspendPrepared
+let timedWake, _ = stepOk "RTC wake with closed lid" lidSleep (WakeTriggered WakeRtcAlarm)
+let timedResume, _ = stepOk "timed resume" timedWake ResumeCompleted
+assertTrue "RTC wake keeps closed panel dimmed on battery" timedResume.DisplayDimmed
+assertEq "RTC wake does not light a closed panel" 0 timedResume.BacklightPct
+let reopened, _ = stepOk "open after RTC wake" timedResume (LidChanged false)
+assertEq "open restores original manual level" 55 reopened.BacklightPct
 
 // Wake-source filtering: WOL and USB are NOT in defaultWakeMask
 let lcFiltWol, dFiltWol = stepOk "filtered WOL" lcS3 (WakeTriggered WakeNetworkWol)
@@ -500,6 +514,15 @@ let tz0 =
     | ThermalOk z -> z
     | ThermalErr e -> failwithf "unexpected thermal err: %s" e
 let tzHot, _ = evaluateSample tz0 3650L
+let tzCold, _ = evaluateSample tz0 3100L
+let multi = aggregateZones [|Some tzHot; Some tzCold|]
+assertEq "cold zone cannot clear hot warning" ThermalHot (classifyThermalSeverity multi)
+assertEq "zone aggregation independent of order" multi (aggregateZones [|Some tzCold; Some tzHot|])
+let fault1, _ = evaluateSample tzCold -1L
+let fault2, _ = evaluateSample fault1 -1L
+let fault3, _ = evaluateSample fault2 -1L
+assertEq "faulted zone forces cooling alongside healthy zone" ThermalSensorFailClosed
+    (classifyThermalSeverity (aggregateZones [|Some fault3; Some tzCold|]))
 let snapFromThermal : ThermalSnapshot =
     { TempDk = tzHot.LastValidTempDk
       ActiveLevel = tzHot.ActiveLevel

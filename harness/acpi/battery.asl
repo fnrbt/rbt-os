@@ -8,7 +8,30 @@ DefinitionBlock ("", "SSDT", 2, "RBT", "BATTERY", 1)
             Name (TVAL, 3131)
             Name (HVAL, 3681)
             Name (_TZP, 2)
-            Method (_TMP, 0) { Return (TVAL) }
+            // Generate hotkeys from a poll, without a GPE or client request
+            // to wake the service. Confirm both _BCM writes via firmware state.
+            Name (POLL, Zero)
+            Method (_TMP, 0)
+            {
+                If (POLL < 5)
+                {
+                    Increment (POLL)
+                    If (POLL == 3)
+                    {
+                        Notify (\_SB.LCD0, 0x86)
+                        Notify (\_SB.LCD0, 0x86)
+                    }
+                    If (POLL == 4 && \_SB.LCD0.SETS == 1 && \_SB.LCD0.BVAL == 70)
+                    {
+                        Notify (\_SB.LCD0, 0x87)
+                    }
+                    If (POLL == 5 && \_SB.LCD0.SETS == 2 && \_SB.LCD0.BVAL == 40)
+                    {
+                        Notify (\_SB.LCD0, 0x80)
+                    }
+                }
+                Return (TVAL)
+            }
             Method (_CRT, 0) { Return (3731) }
             Method (_HOT, 0) { Return (HVAL) }
             Method (HEAT, 1) { TVAL = Arg0; Notify (TZ02, 0x80) }
@@ -17,6 +40,20 @@ DefinitionBlock ("", "SSDT", 2, "RBT", "BATTERY", 1)
     }
     Scope (\_SB)
     {
+        Device (LCD0)
+        {
+            Name (_ADR, 0x0400)
+            Name (BVAL, 40)
+            Name (SETS, Zero)
+            Method (_BCL, 0) { Return (Package () { 90, 40, 90, 10, 40, 90, 70 }) }
+            Method (_BQC, 0) { Return (BVAL) }
+            Method (_BCM, 1)
+            {
+                Increment (SETS)
+                // Firmware limits the top step to exercise readback.
+                If (Arg0 > 70) { BVAL = 70 } Else { BVAL = Arg0 }
+            }
+        }
         Device (AC00)
         {
             Name (_HID, "ACPI0003")

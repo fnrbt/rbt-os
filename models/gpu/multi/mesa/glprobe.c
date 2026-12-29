@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,7 @@ typedef unsigned int GLenum, GLuint; typedef int GLint; typedef unsigned char GL
 #define GL_DEPTH_BUFFER_BIT 0x100
 #define GL_DEPTH_STENCIL_ATTACHMENT 0x821a
 #define GL_DEPTH_TEST 0xb71
+#define GL_ELEMENT_ARRAY_BUFFER 0x8893
 #define GL_EQUAL 0x202
 #define GL_FALSE 0x0
 #define GL_FLOAT 0x1406
@@ -61,6 +63,7 @@ typedef unsigned int GLenum, GLuint; typedef int GLint; typedef unsigned char GL
 #define GL_RGBA8 0x8058
 #define GL_SCISSOR_TEST 0xc11
 #define GL_SRC_ALPHA 0x302
+#define GL_STATIC_DRAW 0x88e4
 #define GL_STENCIL_BUFFER_BIT 0x400
 #define GL_STENCIL_TEST 0xb90
 #define GL_TEXTURE0 0x84c0
@@ -74,14 +77,18 @@ typedef unsigned int GLenum, GLuint; typedef int GLint; typedef unsigned char GL
 #define GL_TRIANGLE_STRIP 0x5
 #define GL_TRUE 0x1
 #define GL_UNSIGNED_BYTE 0x1401
+#define GL_UNSIGNED_SHORT 0x1403
 #define GL_VERSION 0x1f02
 #define GL_VERTEX_SHADER 0x8b31
+#define GL_ZERO 0x0
 static void (*p_glActiveTexture)(GLenum);
 #define glActiveTexture p_glActiveTexture
 static void (*p_glAttachShader)(GLuint, GLuint);
 #define glAttachShader p_glAttachShader
 static void (*p_glBindAttribLocation)(GLuint, GLuint, const char *);
 #define glBindAttribLocation p_glBindAttribLocation
+static void (*p_glBindBuffer)(GLenum, GLuint);
+#define glBindBuffer p_glBindBuffer
 static void (*p_glBindFramebuffer)(GLenum, GLuint);
 #define glBindFramebuffer p_glBindFramebuffer
 static void (*p_glBindRenderbuffer)(GLenum, GLuint);
@@ -92,6 +99,10 @@ static void (*p_glBlendEquation)(GLenum);
 #define glBlendEquation p_glBlendEquation
 static void (*p_glBlendFunc)(GLenum, GLenum);
 #define glBlendFunc p_glBlendFunc
+static void (*p_glBlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum);
+#define glBlendFuncSeparate p_glBlendFuncSeparate
+static void (*p_glBufferData)(GLenum, ptrdiff_t, const void *, GLenum);
+#define glBufferData p_glBufferData
 static GLenum (*p_glCheckFramebufferStatus)(GLenum);
 #define glCheckFramebufferStatus p_glCheckFramebufferStatus
 static void (*p_glClear)(GLuint);
@@ -112,6 +123,8 @@ static GLuint (*p_glCreateShader)(GLenum);
 #define glCreateShader p_glCreateShader
 static void (*p_glCullFace)(GLenum);
 #define glCullFace p_glCullFace
+static void (*p_glDeleteBuffers)(GLint, const GLuint *);
+#define glDeleteBuffers p_glDeleteBuffers
 static void (*p_glDeleteFramebuffers)(GLint, const GLuint *);
 #define glDeleteFramebuffers p_glDeleteFramebuffers
 static void (*p_glDeleteRenderbuffers)(GLint, const GLuint *);
@@ -124,6 +137,8 @@ static void (*p_glDisable)(GLenum);
 #define glDisable p_glDisable
 static void (*p_glDrawArrays)(GLenum, GLint, GLint);
 #define glDrawArrays p_glDrawArrays
+static void (*p_glDrawElements)(GLenum, GLint, GLenum, const void *);
+#define glDrawElements p_glDrawElements
 static void (*p_glEnable)(GLenum);
 #define glEnable p_glEnable
 static void (*p_glEnableVertexAttribArray)(GLuint);
@@ -134,6 +149,8 @@ static void (*p_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
 #define glFramebufferTexture2D p_glFramebufferTexture2D
 static void (*p_glFrontFace)(GLenum);
 #define glFrontFace p_glFrontFace
+static void (*p_glGenBuffers)(GLint, GLuint *);
+#define glGenBuffers p_glGenBuffers
 static void (*p_glGenFramebuffers)(GLint, GLuint *);
 #define glGenFramebuffers p_glGenFramebuffers
 static void (*p_glGenRenderbuffers)(GLint, GLuint *);
@@ -186,11 +203,14 @@ static void gl_load(void) {
     if (!(*(void **)&p_glActiveTexture = (void *)eglGetProcAddress("glActiveTexture"))) die("missing glActiveTexture");
     if (!(*(void **)&p_glAttachShader = (void *)eglGetProcAddress("glAttachShader"))) die("missing glAttachShader");
     if (!(*(void **)&p_glBindAttribLocation = (void *)eglGetProcAddress("glBindAttribLocation"))) die("missing glBindAttribLocation");
+    if (!(*(void **)&p_glBindBuffer = (void *)eglGetProcAddress("glBindBuffer"))) die("missing glBindBuffer");
     if (!(*(void **)&p_glBindFramebuffer = (void *)eglGetProcAddress("glBindFramebuffer"))) die("missing glBindFramebuffer");
     if (!(*(void **)&p_glBindRenderbuffer = (void *)eglGetProcAddress("glBindRenderbuffer"))) die("missing glBindRenderbuffer");
     if (!(*(void **)&p_glBindTexture = (void *)eglGetProcAddress("glBindTexture"))) die("missing glBindTexture");
     if (!(*(void **)&p_glBlendEquation = (void *)eglGetProcAddress("glBlendEquation"))) die("missing glBlendEquation");
     if (!(*(void **)&p_glBlendFunc = (void *)eglGetProcAddress("glBlendFunc"))) die("missing glBlendFunc");
+    if (!(*(void **)&p_glBlendFuncSeparate = (void *)eglGetProcAddress("glBlendFuncSeparate"))) die("missing glBlendFuncSeparate");
+    if (!(*(void **)&p_glBufferData = (void *)eglGetProcAddress("glBufferData"))) die("missing glBufferData");
     if (!(*(void **)&p_glCheckFramebufferStatus = (void *)eglGetProcAddress("glCheckFramebufferStatus"))) die("missing glCheckFramebufferStatus");
     if (!(*(void **)&p_glClear = (void *)eglGetProcAddress("glClear"))) die("missing glClear");
     if (!(*(void **)&p_glClearColor = (void *)eglGetProcAddress("glClearColor"))) die("missing glClearColor");
@@ -201,17 +221,20 @@ static void gl_load(void) {
     if (!(*(void **)&p_glCreateProgram = (void *)eglGetProcAddress("glCreateProgram"))) die("missing glCreateProgram");
     if (!(*(void **)&p_glCreateShader = (void *)eglGetProcAddress("glCreateShader"))) die("missing glCreateShader");
     if (!(*(void **)&p_glCullFace = (void *)eglGetProcAddress("glCullFace"))) die("missing glCullFace");
+    if (!(*(void **)&p_glDeleteBuffers = (void *)eglGetProcAddress("glDeleteBuffers"))) die("missing glDeleteBuffers");
     if (!(*(void **)&p_glDeleteFramebuffers = (void *)eglGetProcAddress("glDeleteFramebuffers"))) die("missing glDeleteFramebuffers");
     if (!(*(void **)&p_glDeleteRenderbuffers = (void *)eglGetProcAddress("glDeleteRenderbuffers"))) die("missing glDeleteRenderbuffers");
     if (!(*(void **)&p_glDeleteTextures = (void *)eglGetProcAddress("glDeleteTextures"))) die("missing glDeleteTextures");
     if (!(*(void **)&p_glDepthFunc = (void *)eglGetProcAddress("glDepthFunc"))) die("missing glDepthFunc");
     if (!(*(void **)&p_glDisable = (void *)eglGetProcAddress("glDisable"))) die("missing glDisable");
     if (!(*(void **)&p_glDrawArrays = (void *)eglGetProcAddress("glDrawArrays"))) die("missing glDrawArrays");
+    if (!(*(void **)&p_glDrawElements = (void *)eglGetProcAddress("glDrawElements"))) die("missing glDrawElements");
     if (!(*(void **)&p_glEnable = (void *)eglGetProcAddress("glEnable"))) die("missing glEnable");
     if (!(*(void **)&p_glEnableVertexAttribArray = (void *)eglGetProcAddress("glEnableVertexAttribArray"))) die("missing glEnableVertexAttribArray");
     if (!(*(void **)&p_glFramebufferRenderbuffer = (void *)eglGetProcAddress("glFramebufferRenderbuffer"))) die("missing glFramebufferRenderbuffer");
     if (!(*(void **)&p_glFramebufferTexture2D = (void *)eglGetProcAddress("glFramebufferTexture2D"))) die("missing glFramebufferTexture2D");
     if (!(*(void **)&p_glFrontFace = (void *)eglGetProcAddress("glFrontFace"))) die("missing glFrontFace");
+    if (!(*(void **)&p_glGenBuffers = (void *)eglGetProcAddress("glGenBuffers"))) die("missing glGenBuffers");
     if (!(*(void **)&p_glGenFramebuffers = (void *)eglGetProcAddress("glGenFramebuffers"))) die("missing glGenFramebuffers");
     if (!(*(void **)&p_glGenRenderbuffers = (void *)eglGetProcAddress("glGenRenderbuffers"))) die("missing glGenRenderbuffers");
     if (!(*(void **)&p_glGenTextures = (void *)eglGetProcAddress("glGenTextures"))) die("missing glGenTextures");
@@ -290,11 +313,15 @@ static const char *FS_DISCARD =
     "void main() { if (fract(v.x * 8.0) < 0.5) discard; o = vec4(v.x, v.y, 0.5, 1.0); }\n";
 
 /* attribute arrays: pos (x,y,z,w) + attr (4 floats) per vertex */
-static void draw(GLenum mode, const float *v, int n) {
+static void vertices(const float *v) {
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 32, v);
     glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, v + 4);
+}
+
+static void draw(GLenum mode, const float *v, int n) {
+    vertices(v);
     glDrawArrays(mode, 0, n);
 }
 
@@ -338,6 +365,15 @@ static GLuint checker_tex(int n, int mips) {
     return t;
 }
 
+static void nearest_tex(GLuint tex, int w, int h, const unsigned char *px) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
 /* --- scenes ------------------------------------------------------------- */
 
 static void s_clear(void) { glClearColor(0.2f, 0.4f, 0.6f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); }
@@ -347,6 +383,96 @@ static void s_triangle(void) {
     program(VS_COLOR, FS_COLOR);
     float v[] = { -0.8f, -0.7f, 0, 1, 1, 0, 0, 1,  0.9f, -0.5f, 0, 1, 1, 0, 0, 1,  -0.1f, 0.85f, 0, 1, 1, 0, 0, 1 };
     draw(GL_TRIANGLES, v, 3);
+}
+
+/* Same coverage as the native GT probe. The first 64x48 pixels of the
+ * readback, in BGRA order, are its complete linear render target. */
+static void s_native_triangle(void) {
+    glClearColor(0, 0, 1, 1); glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(0, 0, 64, 48);
+    program(VS_COLOR, FS_COLOR);
+    const float v[] = {
+        -0.75f, -2.f/3, 0, 1, 1, 0, 0, 1,
+         0.75f, -2.f/3, 0, 1, 1, 0, 0, 1,
+        -0.75f,  1.f/3, 0, 1, 1, 0, 0, 1,
+    };
+    draw(GL_TRIANGLES, v, 3);
+}
+
+/* Draw a whole 16x12 texture with texel (0,0) at pixel (x,y). Texel centers
+ * coincide with pixel centers; the scissor selects the visible part. */
+static void desktop_layer(GLuint tex, int x, int y, int cx, int cy, int cw, int ch) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glScissor(cx, cy, cw, ch);
+    tquad(2.f * x / W - 1, 2.f * y / H - 1, 2.f * (x + 16) / W - 1, 2.f * (y + 12) / H - 1, 0, 0, 1, 1);
+}
+
+/* Same image as gttDesktop in harness/probes/gt_test.fs, in the first 13x11
+ * pixels of the readback: an opaque texture translated over blue, then a
+ * premultiplied half-red checkerboard. Both layers are clipped. */
+static void s_native_desktop(void) {
+    unsigned char px[2][12 * 16 * 4];
+    for (int y = 0; y < 12; y++)
+        for (int x = 0; x < 16; x++) {
+            unsigned char *p = px[0] + 4 * (y * 16 + x), *q = px[1] + 4 * (y * 16 + x);
+            p[0] = 0; p[1] = (unsigned char)(x + y * 16); p[2] = 255; p[3] = 255;
+            q[0] = q[3] = (x + y) & 1 ? 0x80 : 0;
+            q[1] = q[2] = 0;
+        }
+    GLuint tex[2];
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; i++) nearest_tex(tex[i], 16, 12, px[i]);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    const float blue[] = { 0, 0, 1, 1 };
+    program(VS_COLOR, FS_COLOR);
+    glScissor(0, 0, 13, 11);
+    quad(-1, -1, 1, 1, 0, blue);
+    program(VS_COLOR, FS_TEX);
+    desktop_layer(tex[0], -1, -1, 1, 2, 11, 8);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    desktop_layer(tex[1], 3, 1, 3, 1, 9, 8);
+    glBlendFunc(GL_ONE, GL_ZERO);
+    glDisable(GL_BLEND);
+    glScissor(0, 0, W, H);
+    glDisable(GL_SCISSOR_TEST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDeleteTextures(2, tex);
+}
+
+/* Same draw as gttIndexedDraw in harness/probes/gt_test.fs, in the first 8x8
+ * pixels of the readback. The near triangle covers x+y<7 and samples red then
+ * green; the far one covers the same pixels and must fail the depth test.
+ * Pixels with x+y==7 lie exactly on their edge. */
+static void s_native_indexed(void) {
+    const unsigned char px[] = { 255, 0, 0, 128,  0, 255, 0, 128 };
+    /* native z 0.25 and 0.75 in [0,1] are -0.5 and 0.5 in GL clip space */
+    const float v[] = {
+        1, -1, -0.5f, 1, 1, 0.5f, 0, 1,  -1, 1, -0.5f, 1, 0, 0.5f, 0, 1,  -1, -1, -0.5f, 1, 0, 0.5f, 0, 1,
+        1, -1,  0.5f, 1, 1, 0.5f, 0, 1,  -1, 1,  0.5f, 1, 1, 0.5f, 0, 1,  -1, -1,  0.5f, 1, 1, 0.5f, 0, 1,
+    };
+    const unsigned short idx[] = { 99, 2, 0, 1, 5, 3, 4, 99 };   /* 99: guards, never drawn */
+    GLuint tex, ib;
+    glClearColor(0, 0, 1, 1); glClearDepthf(1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glViewport(0, 0, 8, 8);
+    program(VS_COLOR, FS_TEX);
+    glGenTextures(1, &tex);
+    nearest_tex(tex, 2, 1, px);
+    glGenBuffers(1, &ib); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS);
+    glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    vertices(v);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)sizeof idx[0]);
+    glBlendFunc(GL_ONE, GL_ZERO);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glViewport(0, 0, W, H);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); glDeleteBuffers(1, &ib);
+    glBindTexture(GL_TEXTURE_2D, 0); glDeleteTextures(1, &tex);
 }
 
 static void s_smooth(void) {
@@ -435,6 +561,22 @@ static void s_depth(void) {
     glDisable(GL_DEPTH_TEST);
 }
 
+/* Exercise both initially cleared HiZ and explicit re-clear after writes.
+ * A missing clear, stale clear value or failure to materialize a partly
+ * overwritten block produces different colors in the outer bands. */
+static void s_depth_reclear(void) {
+    const float red[] = {1, 0, 0, 1}, green[] = {0, 1, 0, 1}, blue[] = {0, 0, 1, 1};
+    glClearColor(0, 0, 0, 1); glClearDepthf(1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    program(VS_COLOR, FS_COLOR);
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS);
+    quad(-1, -1, 1, 1, -0.75f, red);
+    glClearDepthf(0.5f); glClear(GL_DEPTH_BUFFER_BIT);
+    quad(-1, -1, 1, 1, 0.5f, blue);
+    quad(-0.73f, -0.67f, 0.73f, 0.67f, -0.5f, green);
+    glClearDepthf(1); glDisable(GL_DEPTH_TEST);
+}
+
 static void s_stencil(void) {
     glClearColor(0, 0, 0, 1); glClearStencil(0);
     glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
@@ -511,7 +653,9 @@ static const struct scene scenes[] = {
     { "flat", s_flat }, { "uniform", s_uniform }, { "tex-nearest", s_tex_nearest }, { "tex-linear", s_tex_linear },
     { "tex-mip", s_tex_mip }, { "blend", s_blend }, { "depth", s_depth }, { "stencil", s_stencil },
     { "cull", s_cull }, { "fan-scissor", s_fan_scissor }, { "discard", s_discard }, { "clip", s_clip },
-    { "viewport", s_viewport },
+    { "viewport", s_viewport }, { "native-triangle", s_native_triangle },
+    { "depth-reclear", s_depth_reclear }, { "native-desktop", s_native_desktop },
+    { "native-indexed", s_native_indexed },
 };
 #define NSCENES ((int)(sizeof scenes / sizeof scenes[0]))
 
@@ -558,10 +702,10 @@ static int render(const char *out, int argc, char **argv) {
         memset(px, 0xEE, W * H * 4);
         glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
         GLenum e = glGetError();
-        fwrite(scenes[i].name, 1, strlen(scenes[i].name) + 1, f);
-        fwrite(px, 1, W * H * 4, f);
-        fflush(f);
-        fprintf(stderr, "[mesa] rendered %s%s\n", scenes[i].name, e ? " (GL error)" : "");
+        if (e) { fprintf(stderr, "%s: GL error 0x%x\n", scenes[i].name, e); exit(2); }
+        if (fputs(scenes[i].name, f) == EOF || fputc(0, f) == EOF ||
+            fwrite(px, 1, W * H * 4, f) != W * H * 4 || fflush(f)) die("write scene");
+        fprintf(stderr, "[mesa] rendered %s\n", scenes[i].name);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDeleteFramebuffers(1, &fb); glDeleteTextures(1, &tex); glDeleteRenderbuffers(1, &ds);
         glUseProgram(0);
@@ -580,12 +724,17 @@ static int load(const char *path, char names[][32], unsigned char **img) {
     int n = 0;
     for (;;) {
         int k = 0, ch;
-        while ((ch = fgetc(f)) != EOF && ch != 0) if (k < 31) names[n][k++] = (char)ch;
-        if (ch == EOF) break;
+        while ((ch = fgetc(f)) != EOF && ch != 0) {
+            if (n == 64 || k == 31) die("invalid scene header");
+            names[n][k++] = (char)ch;
+        }
+        if (ch == EOF && !k && !ferror(f)) break;
+        if (ch == EOF || !k) die("truncated or empty scene name");
         names[n][k] = 0;
+        for (int i = 0; i < n; i++) if (!strcmp(names[i], names[n])) die("duplicate scene");
         img[n] = malloc(W * H * 4);
-        if (fread(img[n], 1, W * H * 4, f) != W * H * 4) { free(img[n]); break; }
-        if (++n == 64) break;
+        if (!img[n] || fread(img[n], 1, W * H * 4, f) != W * H * 4) die("truncated image");
+        n++;
     }
     fclose(f);
     return n;
@@ -610,6 +759,7 @@ static int cmp(const char *refp, const char *testp) {
     unsigned char *ri[64], *ti[64];
     int nr = load(refp, rn, ri), nt = load(testp, tn, ti), bad = 0;
     if (nr == 0) die("empty reference");
+    if (nr != nt) bad++;
     for (int i = 0; i < nr; i++) {
         int j = -1;
         for (int k = 0; k < nt; k++) if (!strcmp(rn[i], tn[k])) j = k;

@@ -13,7 +13,7 @@ public readonly record struct CapVfsStat(CapVfsKind Kind, long Size);
 public readonly record struct CapVfsEntry(string Name, CapVfsKind Kind, long Size);
 
 /// <summary>
-/// Error codes mirroring <c>os/vfs_scope.fs</c> <c>ScopeError</c>.
+/// Error codes mirroring <c>services/storage/vfs_scope.fs</c> <c>ScopeError</c>.
 /// </summary>
 public enum CapVfsError
 {

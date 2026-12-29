@@ -1,11 +1,11 @@
 module LinuxCompartments
 
 // ============================================================================
-// LinuxRun/1: Co-Kernel & Compartments Orchestrator
+// LinuxRun/1: System Linux & Compartments Orchestrator
 //
 // Manages three Linux execution modes without Qubes-style TemplateVMs or
 // bind-dirs:
-//   - CoKernel:   tightly maintained immutable system service (Podman + Flatpak
+//   - SystemLinux:   tightly maintained immutable system service (Podman + Flatpak
 //                 only; rejects arbitrary shell / package mutations). Also acts
 //                 as the isolated Nix closure fetcher/builder container.
 //   - Persistent: dedicated Linux VM + persistent disk + enforced server-side
@@ -25,7 +25,7 @@ type LrResult<'T> =
     | Err of string
 
 type RuntimeMode =
-    | CoKernel
+    | SystemLinux
     | Persistent
     | Ephemeral
 
@@ -107,6 +107,11 @@ type CompartmentSpec =
       OverlayGen: int
       WipeCount: int
       VfsGrants: VfsGrantEntry[]
+      Audio: bool
+      Clipboard: bool
+      // Names this machine with these grants. Taken from Store.Seq, so it is
+      // positive and never reused. Start and stop alone do not change it.
+      Generation: int
       CreatedAtSeq: int
       LastEvent: string }
 
@@ -114,6 +119,8 @@ type Store =
     { mutable Compartments: CompartmentSpec[]
       mutable Toolchains: ToolchainSpec[]
       mutable Flatpaks: FlatpakApp[]
+      // False until System Linux has reported what is really installed.
+      mutable FlatpaksLive: bool
       mutable Catalog: CatalogEntry[]
       mutable InstalledNative: string[]
       mutable Seq: int }
@@ -123,10 +130,10 @@ type Store =
 // ============================================================================
 
 [<Literal>]
-let CoKernelId = "cokernel"
+let SystemLinuxId = "system-linux"
 
 [<Literal>]
-let CoKernelName = "system-linux"
+let SystemLinuxName = "system-linux"
 
 [<Literal>]
 let private MaxNameLen = 48
@@ -168,7 +175,7 @@ let private MaxRpcTextBytes = 4096
 let private NixStorePrefix = "/nix/store/"
 
 [<Literal>]
-let DefaultCoKernelAccent = 0x2F4858u
+let DefaultSystemLinuxAccent = 0x2F4858u
 
 [<Literal>]
 let DefaultPersistentAccent = 0x2563EBu
@@ -360,7 +367,7 @@ let private intToDecimal (v: int) : string =
 let private hexDigitLower (n: int) : char =
     if n < 10 then char (48 + n) else char (87 + n)
 
-let private uint32ToHex6 (v: uint32) : string =
+let uint32ToHex6 (v: uint32) : string =
     let masked = v &&& 0xFFFFFFu
     let mutable out = "0x"
     let mutable shift = 20
@@ -680,7 +687,7 @@ let isValidHostOrEndpoint (entry: string) : bool =
 
 let modeToString (mode: RuntimeMode) : string =
     match mode with
-    | CoKernel -> "cokernel"
+    | SystemLinux -> "system-linux"
     | Persistent -> "persistent"
     | Ephemeral -> "ephemeral"
 
@@ -979,30 +986,33 @@ let defaultFlatpaks () : FlatpakApp[] =
          Profiles = [| makeDefaultProfile () |] } |]
 
 // ============================================================================
-// Store Creation & Co-Kernel Guardrails
+// Store Creation & System Linux Guardrails
 // ============================================================================
 
 let private nextSeq (store: Store) : int =
     store.Seq <- store.Seq + 1
     store.Seq
 
-let private makeCoKernelSpec () : CompartmentSpec =
-    { Id = CoKernelId
-      Name = CoKernelName
-      Mode = CoKernel
+let private makeSystemLinuxSpec () : CompartmentSpec =
+    { Id = SystemLinuxId
+      Name = SystemLinuxName
+      Mode = SystemLinux
       State = Running
       Marking =
           { Label = "SYSTEM LINUX"
-            AccentRgb = DefaultCoKernelAccent
+            AccentRgb = DefaultSystemLinuxAccent
             ForceSsd = true }
       NetPolicy = Off
       ShareNix = false
       Toolchains = [||]
       ClosureAllowlist = [||]
-      DiskRef = "cokernel:immutable"
+      DiskRef = "system-linux:immutable"
       OverlayGen = 1
       WipeCount = 0
       VfsGrants = [||]
+      Audio = false
+      Clipboard = false
+      Generation = 1
       CreatedAtSeq = 0
       LastEvent = "boot:immutable-podman-flatpak" }
 
@@ -1097,33 +1107,35 @@ let defaultCatalog () : CatalogEntry[] =
          SizeMb = 3
          Capabilities = [| "Display"; "CapRpc"; "No Ambient FS" |]
          DefaultInstalled = true }
-       { AppId = "rbt.os.LinuxMgr"
-         Name = "Linux Mgr"
+       { AppId = "rbt.os.Machines"
+         Name = "Machines"
          Origin = "Packages/1"
          Category = "System"
-         Summary = "Manage Linux compartments, Nix closures, and Flatpaks"
+         Summary = "Manage virtual machines, their apps, and what they can access"
          Version = "1.0.0"
          SizeMb = 4
-         Capabilities = [| "Display"; "LinuxRun/1"; "No Ambient FS" |]
+         Capabilities = [| "Display"; "Machines/1"; "No Ambient FS" |]
          DefaultInstalled = true } |]
 
 let createStore () : Store =
-    { Compartments = [| makeCoKernelSpec () |]
+    { Compartments = [| makeSystemLinuxSpec () |]
       Toolchains = defaultToolchains ()
       Flatpaks = defaultFlatpaks ()
+      FlatpaksLive = false
       Catalog = defaultCatalog ()
-      InstalledNative = [| "rbt.os.Notes"; "rbt.os.DinahRepl"; "rbt.os.LinuxMgr" |]
-      Seq = 0 }
+      InstalledNative = [| "rbt.os.Notes"; "rbt.os.DinahRepl"; "rbt.os.Machines" |]
+      Seq = 1 } // System Linux holds generation 1
 
 let enforceMarking (mode: RuntimeMode) (m: Marking) : Marking =
     match mode with
-    | CoKernel -> { Label = m.Label; AccentRgb = m.AccentRgb; ForceSsd = true }
+    | SystemLinux -> { Label = m.Label; AccentRgb = m.AccentRgb; ForceSsd = true }
     | Persistent -> { Label = m.Label; AccentRgb = m.AccentRgb; ForceSsd = true }
     | Ephemeral -> { Label = m.Label; AccentRgb = m.AccentRgb; ForceSsd = true }
 
-let isCoKernelActionAllowed (action: string) : bool =
+let isSystemLinuxActionAllowed (action: string) : bool =
     action = "podman_pull"
     || action = "podman_fetch_closure"
+    || action = "podman_build"
     || action = "flatpak_run"
     || action = "flatpak_search"
     || action = "flatpak_install"
@@ -1146,6 +1158,16 @@ let private findCompIndex (store: Store) (id: string) : int =
         if store.Compartments.[i].Id = id then found <- i
         i <- i + 1
     found
+
+// Flatpak profiles belong to System Linux, so their changes renew its generation.
+let private renewSystemLinux (store: Store) : unit =
+    let idx = findCompIndex store SystemLinuxId
+    if idx >= 0 then
+        store.Compartments.[idx] <- { store.Compartments.[idx] with Generation = nextSeq store }
+
+// Stopping or rolling back a disposable machine revokes its grants.
+let private generationWithoutGrants (store: Store) (c: CompartmentSpec) : int =
+    if c.VfsGrants.Length > 0 then nextSeq store else c.Generation
 
 let getCompartment (store: Store) (id: string) : CompartmentSpec option =
     let idx = findCompIndex store id
@@ -1236,11 +1258,11 @@ let private createVmCompartment
     (shareNix: bool)
     (toolchains: string[])
     : LrResult<CompartmentSpec> =
-    if mode = CoKernel then
-        Err "co-kernel is singleton immutable service"
+    if mode = SystemLinux then
+        Err "System Linux is singleton immutable service"
     elif not (isValidName id) then
         Err "invalid compartment id"
-    elif id = CoKernelId then
+    elif id = SystemLinuxId then
         Err "reserved compartment id"
     elif not (isValidName name) then
         Err "invalid compartment name"
@@ -1260,7 +1282,7 @@ let private createVmCompartment
                 match mode with
                 | Persistent -> "disk:" + id
                 | Ephemeral -> "hvcow:" + id + ":gen1"
-                | CoKernel -> "cokernel:immutable"
+                | SystemLinux -> "system-linux:immutable"
             let marking =
                 enforceMarking mode
                     { Label = label
@@ -1280,6 +1302,9 @@ let private createVmCompartment
                   OverlayGen = 1
                   WipeCount = 0
                   VfsGrants = [||]
+                  Audio = false
+                  Clipboard = false
+                  Generation = seq
                   CreatedAtSeq = seq
                   LastEvent = "created:" + modeToString mode }
             let next = Array.create (store.Compartments.Length + 1) spec
@@ -1318,9 +1343,9 @@ let startCompartment (store: Store) (id: string) : LrResult<CompartmentSpec> =
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
+            if c.Mode = SystemLinux then
                 if c.State = Running then Ok c
-                else Err "co-kernel managed by host"
+                else Err "System Linux managed by host"
             elif c.State = Running then
                 Ok c
             else
@@ -1341,8 +1366,8 @@ let stopCompartment (store: Store) (id: string) : LrResult<CompartmentSpec> =
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
-                Err "cannot stop co-kernel"
+            if c.Mode = SystemLinux then
+                Err "cannot stop System Linux"
             elif c.Mode = Ephemeral then
                 // Auto-wipe volatile HvCow overlay and revoke all ephemeral VFS grants.
                 let nextGen = c.OverlayGen + 1
@@ -1353,6 +1378,7 @@ let stopCompartment (store: Store) (id: string) : LrResult<CompartmentSpec> =
                         WipeCount = c.WipeCount + 1
                         DiskRef = "hvcow:" + c.Id + ":gen" + intToDecimal nextGen
                         VfsGrants = [||]
+                        Generation = generationWithoutGrants store c
                         LastEvent = "stopped:overlay-wiped" }
                 store.Compartments.[idx] <- updated
                 Ok updated
@@ -1371,8 +1397,8 @@ let rollbackCompartment (store: Store) (id: string) : LrResult<CompartmentSpec> 
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
-                Err "cannot rollback co-kernel"
+            if c.Mode = SystemLinux then
+                Err "cannot rollback System Linux"
             elif c.Mode = Ephemeral then
                 let nextGen = c.OverlayGen + 1
                 let updated =
@@ -1382,6 +1408,7 @@ let rollbackCompartment (store: Store) (id: string) : LrResult<CompartmentSpec> 
                         WipeCount = c.WipeCount + 1
                         DiskRef = "hvcow:" + c.Id + ":gen" + intToDecimal nextGen
                         VfsGrants = [||]
+                        Generation = generationWithoutGrants store c
                         LastEvent = "rolled_back:overlay-wiped" }
                 store.Compartments.[idx] <- updated
                 Ok updated
@@ -1403,8 +1430,8 @@ let deleteCompartment (store: Store) (id: string) : LrResult<string> =
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
-                Err "cannot delete co-kernel"
+            if c.Mode = SystemLinux then
+                Err "cannot delete System Linux"
             elif c.State = Running then
                 Err "compartment must be stopped before delete"
             else
@@ -1430,8 +1457,8 @@ let setToolchains
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
-                Err "co-kernel rejects arbitrary toolchain mutation"
+            if c.Mode = SystemLinux then
+                Err "System Linux rejects arbitrary toolchain mutation"
             else
                 match validateToolchainSelection store.Toolchains toolchains with
                 | Err e -> Err e
@@ -1442,6 +1469,7 @@ let setToolchains
                             ShareNix = shareNix
                             Toolchains = validTc
                             ClosureAllowlist = allowlist
+                            Generation = nextSeq store
                             LastEvent = "toolchains:updated" }
                     store.Compartments.[idx] <- updated
                     Ok updated
@@ -1453,8 +1481,8 @@ let setNetPolicy (store: Store) (id: string) (policy: NetPolicy) : LrResult<Comp
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
-                Err "co-kernel net policy is host-managed"
+            if c.Mode = SystemLinux then
+                Err "System Linux net policy is host-managed"
             else
                 match policy with
                 | Allowlist hosts ->
@@ -1473,6 +1501,7 @@ let setNetPolicy (store: Store) (id: string) (policy: NetPolicy) : LrResult<Comp
                             let updated =
                                 { c with
                                     NetPolicy = Allowlist normalized
+                                    Generation = nextSeq store
                                     LastEvent = "net:allowlist" }
                             store.Compartments.[idx] <- updated
                             Ok updated
@@ -1480,6 +1509,7 @@ let setNetPolicy (store: Store) (id: string) (policy: NetPolicy) : LrResult<Comp
                     let updated =
                         { c with
                             NetPolicy = Off
+                            Generation = nextSeq store
                             LastEvent = "net:off" }
                     store.Compartments.[idx] <- updated
                     Ok updated
@@ -1487,6 +1517,7 @@ let setNetPolicy (store: Store) (id: string) (policy: NetPolicy) : LrResult<Comp
                     let updated =
                         { c with
                             NetPolicy = Full
+                            Generation = nextSeq store
                             LastEvent = "net:full" }
                     store.Compartments.[idx] <- updated
                     Ok updated
@@ -1505,8 +1536,8 @@ let setMarking
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
-                Err "cannot modify co-kernel marking"
+            if c.Mode = SystemLinux then
+                Err "cannot modify System Linux marking"
             elif not forceSsd then
                 // Persistent and Ephemeral MUST always enforce server-side decorations.
                 Err "force_ssd cannot be disabled"
@@ -1517,6 +1548,7 @@ let setMarking
                             { Label = label
                               AccentRgb = accentRgb &&& 0xFFFFFFu
                               ForceSsd = true }
+                        Generation = nextSeq store
                         LastEvent = "marking:updated" }
                 store.Compartments.[idx] <- updated
                 Ok updated
@@ -1536,8 +1568,8 @@ let grantVfs
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
-                Err "co-kernel rejects arbitrary vfs grants"
+            if c.Mode = SystemLinux then
+                Err "System Linux rejects arbitrary vfs grants"
             else
                 // Reject mounting /nix/store read-write directly via grant_vfs.
                 if (path = "/nix/store" || startsWith path NixStorePrefix) && not readOnly then
@@ -1567,6 +1599,7 @@ let grantVfs
                         let updated =
                             { c with
                                 VfsGrants = grants
+                                Generation = nextSeq store
                                 LastEvent = "vfs:granted:" + tag }
                         store.Compartments.[idx] <- updated
                         Ok updated
@@ -1579,8 +1612,8 @@ let revokeVfs (store: Store) (id: string) (tag: string) : LrResult<CompartmentSp
         if idx < 0 then Err "compartment not found"
         else
             let c = store.Compartments.[idx]
-            if c.Mode = CoKernel then
-                Err "co-kernel rejects arbitrary vfs mutation"
+            if c.Mode = SystemLinux then
+                Err "System Linux rejects arbitrary vfs mutation"
             else
                 let mutable found = -1
                 for i = 0 to c.VfsGrants.Length - 1 do
@@ -1601,16 +1634,33 @@ let revokeVfs (store: Store) (id: string) (tag: string) : LrResult<CompartmentSp
                     let updated =
                         { c with
                             VfsGrants = next
+                            Generation = nextSeq store
                             LastEvent = "vfs:revoked:" + tag }
                     store.Compartments.[idx] <- updated
                     Ok updated
 
-// Matches LinuxManagerApp's default compartments (idempotent).
+// Saved preferences only: private machines have no audio or clipboard endpoint yet.
+let private setPreference (store: Store) (id: string) (change: CompartmentSpec -> CompartmentSpec) : LrResult<CompartmentSpec> =
+    let idx = findCompIndex store id
+    if idx < 0 then Err "compartment not found"
+    elif store.Compartments.[idx].Mode = SystemLinux then Err "System Linux devices are host-managed"
+    else
+        let changed = change store.Compartments.[idx]
+        let updated = { changed with Generation = nextSeq store }
+        store.Compartments.[idx] <- updated
+        Ok updated
+
+let setAudio (store: Store) (id: string) (allowed: bool) : LrResult<CompartmentSpec> =
+    setPreference store id (fun c -> { c with Audio = allowed; LastEvent = "audio:updated" })
+
+let setClipboard (store: Store) (id: string) (allowed: bool) : LrResult<CompartmentSpec> =
+    setPreference store id (fun c -> { c with Clipboard = allowed; LastEvent = "clipboard:updated" })
+
+// Default machines shown by Machines on a new store (idempotent).
 let seedDefaultCompartments (store: Store) : unit =
     if findCompIndex store "dev-work" < 0 then
         match createPersistent store "dev-work" "dev-work" "DEV-WORK" 0x2B6CB0u true [| "core-cli"; "gcc-clang"; "rust"; "python" |] with
         | Ok _ ->
-            startCompartment store "dev-work" |> ignore
             setNetPolicy store "dev-work" (Allowlist [| "localhost" |]) |> ignore
             grantVfs store "dev-work" "g1" "/shared/code" false |> ignore
             grantVfs store "dev-work" "g2" "/shared/docs" true |> ignore
@@ -1623,7 +1673,7 @@ let seedDefaultCompartments (store: Store) : unit =
         | Err _ -> ()
 
 // ============================================================================
-// Nix Closure Fetch via Co-Kernel Podman Service
+// Nix Closure Fetch via System Linux Podman Service
 // ============================================================================
 
 let private refreshAllCompartmentAllowlists (store: Store) : unit =
@@ -1634,9 +1684,9 @@ let private refreshAllCompartmentAllowlists (store: Store) : unit =
             store.Compartments.[i] <- { c with ClosureAllowlist = allowlist }
 
 let beginSyncNixClosures (store: Store) (ids: string[]) : LrResult<string[]> =
-    let ckIdx = findCompIndex store CoKernelId
+    let ckIdx = findCompIndex store SystemLinuxId
     if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
-        Err "co-kernel not running"
+        Err "System Linux not running"
     else
         match validateToolchainSelection store.Toolchains ids with
         | Err e -> Err e
@@ -1662,9 +1712,9 @@ let beginSyncNixClosures (store: Store) (ids: string[]) : LrResult<string[]> =
             Ok (if count = 0 then [||] else Array.sub started 0 count)
 
 let syncNixClosures (store: Store) (ids: string[]) : LrResult<string[]> =
-    let ckIdx = findCompIndex store CoKernelId
+    let ckIdx = findCompIndex store SystemLinuxId
     if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
-        Err "co-kernel not running"
+        Err "System Linux not running"
     else
         match validateToolchainSelection store.Toolchains ids with
         | Err e -> Err e
@@ -1684,7 +1734,7 @@ let syncNixClosures (store: Store) (ids: string[]) : LrResult<string[]> =
             for i = 0 to targets.Length - 1 do
                 let idx = findToolchainIndex store.Toolchains targets.[i]
                 if idx >= 0 && store.Toolchains.[idx].CacheStatus <> Cached then
-                    // Fetch inside the immutable CoKernel Podman fetcher: PendingPodmanFetch -> Fetching -> Cached
+                    // Fetch inside the immutable SystemLinux Podman fetcher: PendingPodmanFetch -> Fetching -> Cached
                     store.Toolchains.[idx] <- { store.Toolchains.[idx] with CacheStatus = Fetching }
                     store.Toolchains.[idx] <- { store.Toolchains.[idx] with CacheStatus = Cached }
                     synced.[count] <- targets.[i]
@@ -1722,6 +1772,8 @@ let newFlatpakProfile
     : LrResult<FlatpakProfile> =
     if not (isValidAppId appId) then Err "invalid flatpak app id"
     elif not (isValidProfileId profileId) then Err "invalid profile id"
+    // The agent refuses every spelling of the default profile as a name.
+    elif toLowerAscii profileId = "default" then Err "reserved profile id"
     elif not (isValidLabel displayName) then Err "invalid display name"
     else
         let ai = findFlatpakIndex store appId
@@ -1742,6 +1794,7 @@ let newFlatpakProfile
                     next.[i] <- app.Profiles.[i]
                 next.[app.Profiles.Length] <- prof
                 store.Flatpaks.[ai] <- { app with Profiles = next }
+                renewSystemLinux store
                 Ok prof
 
 let grantFlatpakProfileVfs
@@ -1791,6 +1844,7 @@ let grantFlatpakProfileVfs
                     for i = 0 to app.Profiles.Length - 1 do
                         profs.[i] <- if i = pi then updated else app.Profiles.[i]
                     store.Flatpaks.[ai] <- { app with Profiles = profs }
+                    renewSystemLinux store
                     Ok updated
 
 let resetFlatpakProfile (store: Store) (appId: string) (profileId: string) : LrResult<FlatpakProfile> =
@@ -1814,15 +1868,16 @@ let resetFlatpakProfile (store: Store) (appId: string) (profileId: string) : LrR
                 for i = 0 to app.Profiles.Length - 1 do
                     profs.[i] <- if i = pi then updated else app.Profiles.[i]
                 store.Flatpaks.[ai] <- { app with Profiles = profs }
+                renewSystemLinux store
                 Ok updated
 
 let launchFlatpak (store: Store) (appId: string) (profileId: string) : LrResult<string> =
     if not (isValidAppId appId) then Err "invalid flatpak app id"
     elif not (isValidProfileId profileId) then Err "invalid profile id"
     else
-        let ckIdx = findCompIndex store CoKernelId
+        let ckIdx = findCompIndex store SystemLinuxId
         if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
-            Err "co-kernel not running"
+            Err "System Linux not running"
         else
             let ai = findFlatpakIndex store appId
             if ai < 0 then Err "flatpak app not found"
@@ -1848,9 +1903,9 @@ let launchFlatpak (store: Store) (appId: string) (profileId: string) : LrResult<
 let installFlatpak (store: Store) (appId: string) : LrResult<FlatpakApp> =
     if not (isValidAppId appId) then Err "invalid flatpak app id"
     else
-        let ckIdx = findCompIndex store CoKernelId
+        let ckIdx = findCompIndex store SystemLinuxId
         if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
-            Err "co-kernel not running"
+            Err "System Linux not running"
         else
             let existing = findFlatpakIndex store appId
             if existing >= 0 then
@@ -1880,9 +1935,9 @@ let installFlatpak (store: Store) (appId: string) : LrResult<FlatpakApp> =
 let uninstallFlatpak (store: Store) (appId: string) : LrResult<string> =
     if not (isValidAppId appId) then Err "invalid flatpak app id"
     else
-        let ckIdx = findCompIndex store CoKernelId
+        let ckIdx = findCompIndex store SystemLinuxId
         if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
-            Err "co-kernel not running"
+            Err "System Linux not running"
         else
             let existing = findFlatpakIndex store appId
             if existing < 0 then Err "flatpak app not installed"
@@ -1899,14 +1954,15 @@ let uninstallFlatpak (store: Store) (appId: string) : LrResult<string> =
                                 pos <- pos + 1
                         arr
                 store.Flatpaks <- next
+                renewSystemLinux store
                 let ck = store.Compartments.[ckIdx]
                 store.Compartments.[ckIdx] <- { ck with LastEvent = "flatpak-uninstall:" + appId }
                 Ok ("uninstalled\t" + appId)
 
 let updateFlatpak (store: Store) (appId: string) : LrResult<string> =
-    let ckIdx = findCompIndex store CoKernelId
+    let ckIdx = findCompIndex store SystemLinuxId
     if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
-        Err "co-kernel not running"
+        Err "System Linux not running"
     else
         let target = trimSpaces appId
         if target.Length = 0 || target = "all" then
@@ -1960,7 +2016,7 @@ let private parseRoFlag (s: string) : LrResult<bool> =
     elif t = "rw" || t = "false" || t = "0" then Ok false
     else Err "invalid vfs mode"
 
-let private isRejectedCoKernelMutationOp (op: string) : bool =
+let private isRejectedSystemLinuxMutationOp (op: string) : bool =
     op = "shell"
     || op = "exec"
     || op = "exec_shell"
@@ -1974,8 +2030,8 @@ let private isRejectedCoKernelMutationOp (op: string) : bool =
 
 let dispatchArgs (store: Store) (op: string) (args: string[]) : LrResult<string> =
     if hasControlOrDel op then Err "invalid command"
-    elif isRejectedCoKernelMutationOp op then
-        Err "co-kernel allows Podman and Flatpak only"
+    elif isRejectedSystemLinuxMutationOp op then
+        Err "System Linux allows Podman and Flatpak only"
     else
         match op with
         | "list" ->
@@ -2219,7 +2275,7 @@ let dispatch (store: Store) (line: string) : LrResult<string> =
                 dispatchArgs store op args
 
 // ============================================================================
-// Portal (port 5001) & Co-Kernel Agent (port 5002) RCT1 request handlers.
+// Portal (port 5001) & System Linux Agent (port 5002) RCT1 request handlers.
 // Pure F# with zero external deps under #if HOST_TEST; zero module mutables.
 // ============================================================================
 
@@ -2239,7 +2295,7 @@ type PortalSession =
       mutable RequestsOk: int
       mutable RequestsErr: int }
 
-type CoKernelSession =
+type SystemLinuxSession =
     { Store: Store
       CompartmentId: string
       mutable Heartbeats: int
@@ -2540,7 +2596,7 @@ let isValidTailCount (s: string) : bool =
             i <- i + 1
         ok && v >= 1 && v <= 10000
 
-let createCoKernelSession (store: Store) (compartmentId: string) : CoKernelSession =
+let createSystemLinuxSession (store: Store) (compartmentId: string) : SystemLinuxSession =
     { Store = store
       CompartmentId = compartmentId
       Heartbeats = 0
@@ -2560,16 +2616,16 @@ let private recordCompartmentEvent (store: Store) (compId: string) (ev: string) 
         ignore seq
         Some updated
 
-let private ckOk (sess: CoKernelSession) (verb: string) (json: string) : bool * string =
+let private ckOk (sess: SystemLinuxSession) (verb: string) (json: string) : bool * string =
     sess.LastVerb <- verb
     sess.RequestsOk <- sess.RequestsOk + 1
     (true, json)
 
-let private ckErr (sess: CoKernelSession) (reason: string) : bool * string =
+let private ckErr (sess: SystemLinuxSession) (reason: string) : bool * string =
     sess.RequestsErr <- sess.RequestsErr + 1
     (false, reason)
 
-let handleCoKernelRequest (sess: CoKernelSession) (msgType: uint16) (kv: (string * string)[]) : bool * string =
+let handleSystemLinuxRequest (sess: SystemLinuxSession) (msgType: uint16) (kv: (string * string)[]) : bool * string =
     if msgType <> 0x0201us then ckErr sess "bad_msg_type"
     elif not (kvHasOnlyKeys kv [| "verb"; "arg"; "tail" |]) then ckErr sess "unexpected_key"
     else
@@ -2631,7 +2687,7 @@ let handleCoKernelRequest (sess: CoKernelSession) (msgType: uint16) (kv: (string
             elif verb = "podman-nix-fetch" then
                 match argOpt, tailOpt with
                 | Some hash, None when isValidNixHash hash ->
-                    recordCompartmentEvent sess.Store CoKernelId ("podman-nix-fetch:" + hash) |> ignore
+                    recordCompartmentEvent sess.Store SystemLinuxId ("podman-nix-fetch:" + hash) |> ignore
                     ckOk sess verb
                         ("{\"ok\":true,\"verb\":\"podman-nix-fetch\",\"argv\":[\"podman\",\"pull\",\"" + jsonEscLocal hash + "\"]}")
                 | _ -> ckErr sess "invalid_nix_hash"
@@ -2640,7 +2696,7 @@ let handleCoKernelRequest (sess: CoKernelSession) (msgType: uint16) (kv: (string
                 else
                     let apps = listFlatpaks sess.Store
                     let ids = Array.init apps.Length (fun i -> apps.[i].AppId)
-                    recordCompartmentEvent sess.Store CoKernelId "flatpak-list" |> ignore
+                    recordCompartmentEvent sess.Store SystemLinuxId "flatpak-list" |> ignore
                     ckOk sess verb
                         ("{\"ok\":true,\"verb\":\"flatpak-list\",\"apps\":" + formatJsonStringArray ids + ",\"argv\":[\"flatpak\",\"list\",\"--app\"]}")
             elif verb = "flatpak-info" then
@@ -2670,7 +2726,7 @@ let handleCoKernelRequest (sess: CoKernelSession) (msgType: uint16) (kv: (string
                 | Some q, None when q.Length > 0 && isValidSearchQuery q ->
                     let matches = searchCatalog sess.Store q
                     let ids = Array.init matches.Length (fun i -> matches.[i].AppId)
-                    recordCompartmentEvent sess.Store CoKernelId ("flatpak-search:" + q) |> ignore
+                    recordCompartmentEvent sess.Store SystemLinuxId ("flatpak-search:" + q) |> ignore
                     ckOk sess verb
                         ("{\"ok\":true,\"verb\":\"flatpak-search\",\"apps\":" + formatJsonStringArray ids
                          + ",\"argv\":[\"flatpak\",\"search\",\"--\",\"" + jsonEscLocal q + "\"]}")
@@ -2836,7 +2892,7 @@ let parseFlatpakListOutput (stdout: string) : FlatpakApp[] =
         elif count = buf.Length then buf
         else Array.sub buf 0 count
 
-let extractCoKernelJsonString (json: string) (keyName: string) : LrResult<string> =
+let extractSystemLinuxJsonString (json: string) (keyName: string) : LrResult<string> =
     let key = "\"" + keyName + "\""
     let kn = key.Length
     let n = json.Length
@@ -2906,7 +2962,7 @@ let extractCoKernelJsonString (json: string) (keyName: string) : LrResult<string
                 elif not doneOk then Err "unterminated_string"
                 else Ok (if len = 0 then "" else System.String(Array.sub chars 0 len))
 
-let extractCoKernelJsonInt (json: string) (keyName: string) : LrResult<int> =
+let extractSystemLinuxJsonInt (json: string) (keyName: string) : LrResult<int> =
     let key = "\"" + keyName + "\""
     let kn = key.Length
     let n = json.Length
@@ -2940,21 +2996,21 @@ let extractCoKernelJsonInt (json: string) (keyName: string) : LrResult<int> =
             if p = start then Err "malformed_int"
             else Ok (if neg then -v else v)
 
-let extractCoKernelJsonOutput (json: string) : LrResult<string> =
-    extractCoKernelJsonString json "output"
+let extractSystemLinuxJsonOutput (json: string) : LrResult<string> =
+    extractSystemLinuxJsonString json "output"
 
-let parseCoKernelInstallProgress (json: string) : LrResult<string> =
-    match extractCoKernelJsonInt json "percent" with
+let parseSystemLinuxInstallProgress (json: string) : LrResult<string> =
+    match extractSystemLinuxJsonInt json "percent" with
     | Err e -> Err e
     | Ok rawPct ->
-        match extractCoKernelJsonInt json "done" with
+        match extractSystemLinuxJsonInt json "done" with
         | Err e -> Err e
         | Ok doneFlag ->
-            match extractCoKernelJsonInt json "exit_code" with
+            match extractSystemLinuxJsonInt json "exit_code" with
             | Err e -> Err e
             | Ok exitCode ->
                 let detail =
-                    match extractCoKernelJsonString json "detail" with
+                    match extractSystemLinuxJsonString json "detail" with
                     | Ok s -> sanitizeTabField s
                     | Err _ -> ""
                 let pct =
@@ -2962,6 +3018,352 @@ let parseCoKernelInstallProgress (json: string) : LrResult<string> =
                     elif rawPct > 100 then 100
                     else rawPct
                 Ok (intToDecimal pct + "\t" + intToDecimal doneFlag + "\t" + intToDecimal exitCode + "\t" + detail)
+
+// LinuxRun/1 podman_build. Only an already scoped project capability is
+// consumed here. Project IDs never cross the VM boundary, and the guest
+// cannot select a host path, even in its response.
+[<Literal>]
+let private MaxBuildBytes = 16777216
+
+let private uploadBuildProject (vfs: PortalVfsOps) (send: string -> LrResult<string>) =
+    let mutable error = ""
+    let mutable total = 0
+    let mutable members = 0
+    let push op =
+        if error = "" then
+            match send op with
+            | Ok _ -> ()
+            | Err reason -> error <- reason
+    let upload path (data: byte[]) =
+        if data.Length > MaxBuildBytes - total then error <- "project too large"
+        else
+            total <- total + data.Length
+            push ("file:" + path)
+            let mutable offset = 0
+            while error = "" && offset < data.Length do
+                // The RCT1 request ring holds 8 KiB, including JSON.
+                let n = min 3584 (data.Length - offset)
+                let chars = Array.zeroCreate<char> (n * 2)
+                for i = 0 to n - 1 do
+                    let value = int data.[offset + i]
+                    chars.[2*i] <- hexDigitLower (value >>> 4)
+                    chars.[2*i+1] <- hexDigitLower (value &&& 15)
+                push ("data:" + System.String(chars))
+                offset <- offset + n
+    let rec visit (dir: string) =
+        match vfs.ListDir dir with
+        | Err reason -> error <- reason
+        | Ok names ->
+            let mutable i = 0
+            while error = "" && i < names.Length do
+                let name = names.[i]
+                let path = if dir = "" then name else dir + "/" + name
+                members <- members + 1
+                if not (vfs.IsLive ()) then error <- "revoked"
+                elif members > 4096 then error <- "project entry limit"
+                elif path = "app.elf" || startsWith name "." then ()
+                elif not (isValidContainerName name) || path.Length > 250 then error <- "invalid project member"
+                else
+                    match vfs.Stat path with
+                    | Err reason -> error <- reason
+                    | Ok (true, _) -> visit path
+                    | Ok (false, size) ->
+                        if size < 0L || size > int64 (MaxBuildBytes - total) then error <- "project too large"
+                        else
+                            match vfs.ReadFile path with
+                            | Err reason -> error <- reason
+                            | Ok data -> upload path data
+                i <- i + 1
+    visit ""
+    if error <> "" then Err error else Ok ()
+
+let private isBuildElf (data: byte[]) =
+    let u16 i = int data.[i] ||| (int data.[i+1] <<< 8)
+    let small64 i =
+        let mutable value = 0L
+        for j = 0 to 7 do value <- value ||| (int64 data.[i+j] <<< (8*j))
+        if value < 0L || value > int64 data.Length then -1 else int value
+    // Require an x86-64 executable with bounded file segments, no dynamic
+    // interpreter and no writable executable loads. The loader remains the
+    // authority for execution; a build never runs its result.
+    if data.Length < 64 || u16 0 <> 0x457f || u16 2 <> 0x464c || u16 4 <> 0x0102
+       || data.[6] <> 1uy || u16 16 <> 2 || u16 18 <> 62 || u16 54 <> 56 then false
+    else
+        let offset = small64 32
+        let count = u16 56
+        let mutable ok = offset >= 64 && offset + count * 56 <= data.Length
+        let mutable executable = false
+        let mutable i = 0
+        while ok && i < count do
+            let p = offset + i * 56
+            if u16 (p+2) = 0 then
+                if u16 p = 3 then ok <- false
+                elif u16 p = 1 then
+                    let start = small64 (p+8)
+                    let size = small64 (p+32)
+                    let flags = int data.[p+4]
+                    if start < 0 || size < 0 || start + size > data.Length || flags &&& 3 = 3 then ok <- false
+                    elif size > 0 && flags &&& 1 = 1 then executable <- true
+            i <- i + 1
+        ok && executable
+
+let private receiveBuildElf (vfs: PortalVfsOps) (send: string -> LrResult<string>) (size: int) =
+    if size < 64 || size > MaxBuildBytes then Err "invalid artifact size"
+    else
+        let data = Array.zeroCreate<byte> size
+        let mutable offset = 0
+        let mutable error = ""
+        while offset < size && error = "" do
+            match send "read" with
+            | Err reason -> error <- reason
+            | Ok reply ->
+                match extractSystemLinuxJsonOutput reply with
+                | Err reason -> error <- reason
+                | Ok hex ->
+                    let n = min 16384 (size - offset)
+                    if hex.Length <> n * 2 then error <- "invalid artifact chunk"
+                    else
+                        for j = 0 to n - 1 do
+                            let hi = hexVal (int hex.[2*j])
+                            let lo = hexVal (int hex.[2*j+1])
+                            if hi < 0 || lo < 0 then error <- "invalid artifact data"
+                            else data.[offset+j] <- byte ((hi <<< 4) ||| lo)
+                        offset <- offset + n
+        if error <> "" then Err error
+        elif not (isBuildElf data) then Err "invalid app.elf"
+        elif not (vfs.IsLive () && vfs.IsWritable ()) then Err "project access revoked"
+        else vfs.WriteFile "app.elf" data
+
+let buildPodmanProject (openProject: string -> PortalVfsOps option) (connect: unit -> bool)
+                       (transact: string -> int64 -> LrResult<string>) (projectId: string) =
+    let send op =
+        let request = "{\"verb\":\"podman-build\",\"arg\":\"" + op + "\"}"
+        match transact request (if op = "run" then 150000L else 15000L) with
+        | Ok reply -> Ok reply
+        | Err reply ->
+            match extractSystemLinuxJsonOutput reply with
+            | Ok detail when detail.Length > 0 -> Err detail
+            | _ -> Err reply
+    if not (isValidContainerName projectId) then Err "invalid project id"
+    else
+        match openProject projectId with
+        | None -> Err "project not granted"
+        | Some vfs when not (vfs.IsLive () && vfs.IsWritable ()) -> Err "project not writable"
+        | Some _ when not (connect ()) -> Err "System Linux offline"
+        | Some vfs ->
+            match send "begin" with
+            | Err reason -> Err reason
+            | Ok _ ->
+                let result =
+                    match uploadBuildProject vfs send with
+                    | Err reason -> Err reason
+                    | Ok () ->
+                        match send "run" with
+                        | Err reason -> Err reason
+                        | Ok reply ->
+                            match extractSystemLinuxJsonInt reply "size" with
+                            | Err reason -> Err reason
+                            | Ok size ->
+                                match receiveBuildElf vfs send size with
+                                | Err reason -> Err reason
+                                | Ok () -> Ok ("built\t" + projectId + "\tapp.elf\t" + intToDecimal size)
+                match result with
+                | Err _ -> send "end" |> ignore
+                | Ok _ -> () // Last read releases the guest transaction.
+                result
+
+// ============================================================================
+// Live operations. LinuxRun/1 and the Machines provider share these, and the
+// store changes only after the hypervisor or guest agent has confirmed.
+// ============================================================================
+
+type SystemLinuxHook =
+    { EnsureConnected: unit -> bool
+      Transact: string -> int64 -> LrResult<string>
+      OpenBuildProject: string -> PortalVfsOps option
+      SetVmRunning: CompartmentSpec -> bool -> bool
+      // None means unknown, never stopped. Must not start or wake anything.
+      IsVmRunning: CompartmentSpec -> bool option
+      // Discards a persistent machine's disk changes. Its worker must be stopped.
+      TryRollback: CompartmentSpec -> bool
+      ArmInstall: unit -> bool
+      TakeInstall: unit -> string option
+      CloseWindow: unit -> bool }
+
+// Agent failures are JSON; show the message inside, on one line.
+let systemLinuxErrorText (reply: string) : string =
+    let detail =
+        match extractSystemLinuxJsonOutput reply with
+        | Ok text when text.Length > 0 -> text
+        | _ ->
+            match extractSystemLinuxJsonString reply "error" with
+            | Ok text when text.Length > 0 -> text
+            | _ -> reply
+    let line = sanitizeTabField detail
+    if line.Length > 240 then line.Substring(0, 240) else line
+
+let private liveVm (store: Store) (hookOpt: SystemLinuxHook option) (id: string) : LrResult<CompartmentSpec * SystemLinuxHook> =
+    match getCompartment store id, hookOpt with
+    | None, _ -> Err "compartment not found"
+    | Some c, _ when c.Mode = SystemLinux -> Err "cannot control System Linux as a private machine"
+    | Some _, None -> Err "cannot reach the virtual machine service"
+    | Some c, Some hook -> Ok (c, hook)
+
+// Checks a stored Running with the hypervisor. A machine which has exited is
+// stopped here, so a disposable one loses its session and grants. An unknown
+// status is an error and leaves the store alone.
+let private reconcileVm (store: Store) (hook: SystemLinuxHook) (c: CompartmentSpec) : LrResult<CompartmentSpec> =
+    if c.State <> Running then Ok c
+    else
+        match hook.IsVmRunning c with
+        | Some true -> Ok c
+        | Some false -> stopCompartment store c.Id
+        | None -> Err "VM state could not be confirmed; try again"
+
+// Returns the machine after reconciling it, or as stored if its status is unknown.
+let refreshVmState (store: Store) (hookOpt: SystemLinuxHook option) (id: string) : CompartmentSpec option =
+    match getCompartment store id, hookOpt with
+    | Some c, Some hook when c.Mode <> SystemLinux ->
+        match reconcileVm store hook c with
+        | Ok live -> Some live
+        | Err _ -> Some c
+    | found, _ -> found
+
+// A worker can exit while the store still says Running, so reconcile first: a
+// new worker must not inherit the old session's grants. If that revoked any, the
+// caller asked for a machine which no longer exists and must look again. The
+// start is always acknowledged, and is harmless if the worker is running.
+let startVm (store: Store) (hookOpt: SystemLinuxHook option) (id: string) : LrResult<CompartmentSpec> =
+    match liveVm store hookOpt id with
+    | Err e -> Err e
+    | Ok (c, hook) ->
+        match reconcileVm store hook c with
+        | Err e -> Err e
+        | Ok live when live.Generation <> c.Generation ->
+            Err "VM had exited and its folder access was removed; refresh and try again"
+        | Ok live ->
+            if hook.SetVmRunning live true then startCompartment store id
+            else Err "VM did not start; it may have no disk, or another machine of this kind may be running"
+
+let stopVm (store: Store) (hookOpt: SystemLinuxHook option) (id: string) : LrResult<CompartmentSpec> =
+    match liveVm store hookOpt id with
+    | Err e -> Err e
+    | Ok (c, hook) ->
+        if c.State <> Running then Ok c
+        elif hook.SetVmRunning c false then stopCompartment store id
+        else Err "VM did not stop"
+
+let rollbackVm (store: Store) (hookOpt: SystemLinuxHook option) (id: string) : LrResult<CompartmentSpec> =
+    match liveVm store hookOpt id with
+    | Err e -> Err e
+    | Ok (c, hook) ->
+        if c.State = Running && not (hook.SetVmRunning c false) then Err "VM did not stop"
+        elif c.Mode = Ephemeral then rollbackCompartment store id
+        else
+            // The worker is gone even if the disk step then fails.
+            if c.State = Running then stopCompartment store id |> ignore
+            if hook.TryRollback c then rollbackCompartment store id
+            else Err "VM disk was not rolled back"
+
+let private isAppIdInstalled (apps: FlatpakApp[]) (appId: string) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < apps.Length do
+        if apps.[i].AppId = appId then found <- true
+        i <- i + 1
+    found
+
+// Replaces the cached inventory with what is installed, keeping local profiles.
+let refreshFlatpaks (store: Store) (hook: SystemLinuxHook) : LrResult<int> =
+    if not (hook.EnsureConnected ()) then Err "System Linux not connected"
+    else
+        match hook.Transact "{\"verb\":\"flatpak-list\"}" 15000L with
+        | Err e -> Err e
+        | Ok reply ->
+            match extractSystemLinuxJsonOutput reply with
+            | Err e -> Err e
+            | Ok stdout ->
+                let actual = parseFlatpakListOutput stdout
+                for i = 0 to actual.Length - 1 do
+                    let known = findFlatpakIndex store actual.[i].AppId
+                    if known >= 0 then
+                        let kept : FlatpakApp = { actual.[i] with Profiles = store.Flatpaks.[known].Profiles }
+                        actual.[i] <- kept
+                // An app which has gone may come back as a different install.
+                let mutable lost = false
+                if store.FlatpaksLive then
+                    for i = 0 to store.Flatpaks.Length - 1 do
+                        if not (isAppIdInstalled actual store.Flatpaks.[i].AppId) then lost <- true
+                store.Flatpaks <- actual
+                store.FlatpaksLive <- true
+                if lost then renewSystemLinux store
+                Ok actual.Length
+
+// A live launch reports its process. A named one must also echo its profile: an
+// agent too old to know the field would have used the default profile.
+let private confirmLaunch (reply: string) (profileId: string) : LrResult<unit> =
+    let profileOk =
+        if profileId = "default" then true
+        else
+            match extractSystemLinuxJsonString reply "profile" with
+            | Ok used -> used = profileId
+            | Err _ -> false
+    if not profileOk then Err "System Linux did not confirm the profile"
+    else
+        match extractSystemLinuxJsonInt reply "pid" with
+        | Ok pid when pid > 0 -> Ok ()
+        | _ -> Err "System Linux did not confirm the launch"
+
+// The launch is counted only once the agent has started it. An app installed
+// since the last refresh may still be run with its default profile.
+let launchFlatpakLive (store: Store) (hook: SystemLinuxHook) (appId: string) (profileId: string) : LrResult<string> =
+    if not (isValidAppId appId) then Err "invalid flatpak app id"
+    elif not (isValidProfileId profileId) then Err "invalid profile id"
+    else
+        let ai = findFlatpakIndex store appId
+        let known = ai >= 0 && findProfileIndex store.Flatpaks.[ai] profileId >= 0
+        if not known && profileId <> "default" then Err "profile not found"
+        elif not (hook.EnsureConnected ()) then Err "System Linux not connected"
+        else
+            // Both ids are validated and need no JSON escaping.
+            let profile = if profileId = "default" then "" else ",\"profile\":\"" + profileId + "\""
+            match hook.Transact ("{\"verb\":\"flatpak-run\",\"arg\":\"" + appId + "\"" + profile + "}") 15000L with
+            | Err e -> Err e
+            | Ok reply ->
+                match confirmLaunch reply profileId with
+                | Err e -> Err e
+                | Ok () ->
+                    if known then launchFlatpak store appId profileId |> ignore
+                    Ok ("launched\t" + appId + "\t" + profileId)
+
+// Fetches those of ids not cached yet, or every uncached toolchain if ids is
+// empty. Each is marked Cached only after its own fetch has succeeded.
+let syncNixClosuresLive (store: Store) (hook: SystemLinuxHook) (ids: string[]) : LrResult<string[]> =
+    match validateToolchainSelection store.Toolchains ids with
+    | Err e -> Err e
+    | Ok valid ->
+        let pending = Array.create store.Toolchains.Length ""
+        let mutable count = 0
+        for i = 0 to store.Toolchains.Length - 1 do
+            let t = store.Toolchains.[i]
+            if t.CacheStatus <> Cached && (valid.Length = 0 || stringArrayContains valid t.Id) then
+                pending.[count] <- t.Id
+                count <- count + 1
+        if count = 0 then Ok [||]
+        elif not (hook.EnsureConnected ()) then Err "System Linux not connected"
+        else
+            let mutable error = ""
+            let mutable finished = 0
+            while error = "" && finished < count do
+                let id = pending.[finished]
+                let hash = store.Toolchains.[findToolchainIndex store.Toolchains id].ClosureHash
+                match hook.Transact ("{\"verb\":\"podman-nix-fetch\",\"arg\":\"" + hash + "\"}") 180000L with
+                | Err e -> error <- id + ": " + systemLinuxErrorText e
+                | Ok _ ->
+                    match syncNixClosures store [| id |] with
+                    | Err e -> error <- id + ": " + e
+                    | Ok _ -> finished <- finished + 1
+            if error <> "" then Err error else Ok (Array.sub pending 0 count)
 
 #if !HOST_TEST
 // ============================================================================
@@ -3008,8 +3410,10 @@ let createPortalVfsFromScope (grant: VfsScope.Grant) : PortalVfsOps =
 // ============================================================================
 
 let private rpcErr (msg: string) : CapRpc.Value =
-    if startsWith msg "cannot " || startsWith msg "co-kernel" || msg = "force_ssd cannot be disabled" then
+    if startsWith msg "cannot " || startsWith msg "System Linux" || msg = "force_ssd cannot be disabled" then
         CapRpc.Error CapRpc.denied
+    elif startsWith msg "VM " then
+        CapRpc.Error CapRpc.closed
     elif msg = "unknown command" then
         CapRpc.Error CapRpc.unknown
     else
@@ -3025,13 +3429,6 @@ let private runTextArg (store: Store) (allowMutate: bool) (op: string) (arg: Cap
             | Ok raw -> CapRpc.Text (clampRpcText raw)
             | Err e -> rpcErr e
         | _ -> CapRpc.Error CapRpc.badType
-
-type CoKernelHook =
-    { EnsureConnected: unit -> bool
-      Transact: string -> int64 -> LrResult<string>
-      ArmInstall: unit -> bool
-      TakeInstall: unit -> string option
-      CloseWindow: unit -> bool }
 
 let private jsonEscapeStr (s: string) : string =
     let mutable extra = 0
@@ -3052,14 +3449,6 @@ let private jsonEscapeStr (s: string) : string =
             else out.[w] <- c; w <- w + 1
         System.String(out)
 
-let private isAppIdInstalled (apps: FlatpakApp[]) (appId: string) : bool =
-    let mutable found = false
-    let mutable i = 0
-    while not found && i < apps.Length do
-        if apps.[i].AppId = appId then found <- true
-        i <- i + 1
-    found
-
 let private formatCatalogLineInstalled (e: CatalogEntry) (installed: bool) : string =
     let inst = if installed then "1" else "0"
     let caps = if e.Capabilities.Length = 0 then "-" else joinWith "," e.Capabilities
@@ -3073,8 +3462,8 @@ let private formatCatalogLineInstalled (e: CatalogEntry) (installed: bool) : str
     + "\t" + caps
     + "\t" + e.Summary
 
-let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : LrResult<string> =
-    if not (hook.EnsureConnected ()) then Err "co-kernel not connected"
+let private runSystemLinuxOp (store: Store) (hook: SystemLinuxHook) (op: string) (payload: string) : LrResult<string> =
+    if not (hook.EnsureConnected ()) then Err "System Linux not connected"
     else
         let runArg = if payload.Length = 0 then "" else (splitOnChar payload '\t').[0]
         match op with
@@ -3085,14 +3474,14 @@ let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : 
                 match hook.Transact req 30000L with
                 | Err e -> Err e
                 | Ok rawJson ->
-                    match extractCoKernelJsonOutput rawJson with
+                    match extractSystemLinuxJsonOutput rawJson with
                     | Err e -> Err e
                     | Ok stdout ->
                         let entries = parseFlatpakSearchOutput stdout
                         let installed =
                             match hook.Transact "{\"verb\":\"flatpak-list\"}" 15000L with
                             | Ok lj ->
-                                match extractCoKernelJsonOutput lj with
+                                match extractSystemLinuxJsonOutput lj with
                                 | Ok lout -> parseFlatpakListOutput lout
                                 | Err _ -> [||]
                             | Err _ -> [||]
@@ -3102,17 +3491,16 @@ let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : 
                             lines.[i] <- formatCatalogLineInstalled e (isAppIdInstalled installed e.AppId)
                         Ok (joinWith "\n" lines)
         | "list_flatpaks" ->
-            match hook.Transact "{\"verb\":\"flatpak-list\"}" 15000L with
+            match refreshFlatpaks store hook with
             | Err e -> Err e
-            | Ok rawJson ->
-                match extractCoKernelJsonOutput rawJson with
-                | Err e -> Err e
-                | Ok stdout ->
-                    let apps = parseFlatpakListOutput stdout
-                    let lines = Array.create apps.Length ""
-                    for i = 0 to apps.Length - 1 do
-                        lines.[i] <- formatFlatpakLine apps.[i]
-                    Ok (joinWith "\n" lines)
+            | Ok _ -> dispatchArgs store "list_flatpaks" [||]
+        | "sync_nix_closures" ->
+            let ids = if payload = "all" then [||] else parseCsvList payload
+            match syncNixClosuresLive store hook ids with
+            | Err e -> Err e
+            | Ok synced ->
+                Ok ("synced\t" + intToDecimal synced.Length + "\t"
+                    + (if synced.Length = 0 then "-" else joinWith "," synced))
         | "store_install" ->
             if runArg.Length = 0 then Err "expected appId"
             else
@@ -3122,61 +3510,69 @@ let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : 
                 | Ok _ -> Ok ("installed\t" + runArg + "\t" + runArg)
         | "store_install_start" ->
             if runArg.Length = 0 || not (isValidAppId runArg) then Err "invalid appId"
-            elif not (hook.ArmInstall ()) then Err "co-kernel progress unavailable"
+            elif not (hook.ArmInstall ()) then Err "System Linux progress unavailable"
             else
                 let req = "{\"verb\":\"flatpak-install-start\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
                 match hook.Transact req 15000L with
                 | Err e -> Err e
                 | Ok json ->
-                    match extractCoKernelJsonInt json "progress_type" with
+                    match extractSystemLinuxJsonInt json "progress_type" with
                     | Ok 0x0202 -> Ok ("started\t" + runArg)
-                    | _ -> Err "co-kernel agent lacks progress events"
+                    | _ -> Err "System Linux agent lacks progress events"
         | "store_uninstall" ->
             if runArg.Length = 0 then Err "expected appId"
             else
                 let req = "{\"verb\":\"flatpak-uninstall\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
                 match hook.Transact req 30000L with
                 | Err e -> Err e
-                | Ok _ -> Ok ("uninstalled\t" + runArg)
+                | Ok _ ->
+                    // Drops its profiles and every handle to them, if it was known.
+                    uninstallFlatpak store runArg |> ignore
+                    Ok ("uninstalled\t" + runArg)
         | "store_update" ->
             match hook.Transact "{\"verb\":\"flatpak-update\"}" 180000L with
             | Err e -> Err e
             | Ok rawJson ->
-                match extractCoKernelJsonOutput rawJson with
+                match extractSystemLinuxJsonOutput rawJson with
                 | Ok out -> Ok (if out.Length > 0 then out else "update ok")
                 | Err _ -> Ok "update ok"
         | "flatpak_run"
         | "launch_flatpak" ->
-            if runArg.Length = 0 then Err "expected appId"
-            else
-                let req = "{\"verb\":\"flatpak-run\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
-                match hook.Transact req 15000L with
-                | Err e -> Err e
-                | Ok _ -> Ok ("launched\t" + runArg + "\tdefault")
-        | "co_kernel_health" ->
+            let cols = splitOnChar payload '\t'
+            if runArg.Length = 0 || cols.Length > 2 then Err "expected appId [profileId]"
+            else launchFlatpakLive store hook runArg (if cols.Length = 2 then cols.[1] else "default")
+        | "system_linux_health" ->
             match hook.Transact "{\"verb\":\"health\"}" 15000L with
             | Err e -> Err e
             | Ok rawJson ->
-                match extractCoKernelJsonOutput rawJson with
+                match extractSystemLinuxJsonOutput rawJson with
                 | Ok out -> Ok (if out.Length > 0 then out else "ok")
                 | Err _ -> Ok "ok"
-        | _ -> Err "unknown co-kernel op"
+        | _ -> Err "unknown System Linux op"
 
-let private runTextArgHook (store: Store) (allowMutate: bool) (hookOpt: CoKernelHook option) (op: string) (arg: CapRpc.Value) : CapRpc.Value =
+let private runTextArgHook (store: Store) (allowMutate: bool) (hookOpt: SystemLinuxHook option) (op: string) (arg: CapRpc.Value) : CapRpc.Value =
     if not allowMutate then CapRpc.Error CapRpc.denied
     else
         match arg with
         | CapRpc.Text payload ->
             match hookOpt with
+            | _ when op = "start" || op = "stop" || op = "rollback" ->
+                let result =
+                    if op = "start" then startVm store hookOpt payload
+                    elif op = "stop" then stopVm store hookOpt payload
+                    else rollbackVm store hookOpt payload
+                match result with
+                | Ok c -> CapRpc.Text (clampRpcText (formatCompartmentLine c))
+                | Err e -> rpcErr e
             | Some hook when op = "store_install_progress" ->
                 match hook.TakeInstall () with
                 | None -> CapRpc.Error CapRpc.closed
                 | Some json ->
-                    match parseCoKernelInstallProgress json with
+                    match parseSystemLinuxInstallProgress json with
                     | Ok row -> CapRpc.Text row
                     | Err e -> rpcErr e
-            | Some hook when op = "store_search" || op = "store_install" || op = "store_install_start" || op = "store_uninstall" || op = "store_update" || op = "flatpak_run" || op = "launch_flatpak" ->
-                match runCoKernelOp hook op payload with
+            | Some hook when op = "store_search" || op = "store_install" || op = "store_install_start" || op = "store_uninstall" || op = "store_update" || op = "flatpak_run" || op = "launch_flatpak" || op = "sync_nix_closures" ->
+                match runSystemLinuxOp store hook op payload with
                 | Ok raw -> CapRpc.Text (clampRpcText raw)
                 | Err e -> rpcErr e
             | _ ->
@@ -3186,7 +3582,7 @@ let private runTextArgHook (store: Store) (allowMutate: bool) (hookOpt: CoKernel
                 | Err e -> rpcErr e
         | _ -> CapRpc.Error CapRpc.badType
 
-let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKernelHook option) : CapRpc.Value =
+let createServiceWithSystemLinux (store: Store) (allowMutate: bool) (hookOpt: SystemLinuxHook option) : CapRpc.Value =
     CapRpc.service "LinuxRun/1" [|
         CapRpc.methodOf 2 "list" CapRpc.emptyKind CapRpc.textKind (fun _ ->
             match dispatchArgs store "list" [||] with
@@ -3194,9 +3590,9 @@ let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKer
             | Err e -> rpcErr e)
         CapRpc.methodOf 3 "create_persistent" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "create_persistent")
         CapRpc.methodOf 4 "create_ephemeral" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "create_ephemeral")
-        CapRpc.methodOf 5 "start" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "start")
-        CapRpc.methodOf 6 "stop" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "stop")
-        CapRpc.methodOf 7 "rollback" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "rollback")
+        CapRpc.methodOf 5 "start" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "start")
+        CapRpc.methodOf 6 "stop" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "stop")
+        CapRpc.methodOf 7 "rollback" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "rollback")
         CapRpc.methodOf 8 "delete" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "delete")
         CapRpc.methodOf 9 "set_toolchains" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "set_toolchains")
         CapRpc.methodOf 10 "set_net" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "set_net")
@@ -3210,7 +3606,7 @@ let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKer
         CapRpc.methodOf 15 "list_flatpaks" CapRpc.emptyKind CapRpc.textKind (fun _ ->
             match hookOpt with
             | Some hook ->
-                match runCoKernelOp hook "list_flatpaks" "" with
+                match runSystemLinuxOp store hook "list_flatpaks" "" with
                 | Ok raw -> CapRpc.Text (clampRpcText raw)
                 | Err e -> rpcErr e
             | None ->
@@ -3220,7 +3616,7 @@ let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKer
         CapRpc.methodOf 16 "launch_flatpak" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "launch_flatpak")
         CapRpc.methodOf 17 "new_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "new_flatpak_profile")
         CapRpc.methodOf 18 "reset_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "reset_flatpak_profile")
-        CapRpc.methodOf 19 "sync_nix_closures" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "sync_nix_closures")
+        CapRpc.methodOf 19 "sync_nix_closures" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "sync_nix_closures")
         CapRpc.methodOf 20 "store_search" CapRpc.textKind CapRpc.textKind (runTextArgHook store true hookOpt "store_search")
         CapRpc.methodOf 21 "store_install" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_install")
         CapRpc.methodOf 22 "store_uninstall" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_uninstall")
@@ -3228,10 +3624,10 @@ let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKer
         CapRpc.methodOf 24 "flatpak_run" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "flatpak_run")
         CapRpc.methodOf 25 "store_install_start" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_install_start")
         CapRpc.methodOf 26 "store_install_progress" CapRpc.emptyKind CapRpc.textKind (fun _ -> runTextArgHook store allowMutate hookOpt "store_install_progress" (CapRpc.Text ""))
-        CapRpc.methodOf 27 "co_kernel_health" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+        CapRpc.methodOf 27 "system_linux_health" CapRpc.emptyKind CapRpc.textKind (fun _ ->
             match hookOpt with
             | Some hook ->
-                match runCoKernelOp hook "co_kernel_health" "" with
+                match runSystemLinuxOp store hook "system_linux_health" "" with
                 | Ok raw -> CapRpc.Text (clampRpcText raw)
                 | Err e -> rpcErr e
             | None -> CapRpc.Text "offline")
@@ -3243,10 +3639,20 @@ let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKer
                     if hook.CloseWindow () then CapRpc.Text "closed"
                     else CapRpc.Text "no-window"
                 | None -> CapRpc.Text "offline")
+        CapRpc.methodOf 29 "podman_build" CapRpc.textKind CapRpc.textKind (fun arg ->
+            if not allowMutate then CapRpc.Error CapRpc.denied
+            else
+                match hookOpt, arg with
+                | None, _ -> CapRpc.Text "failed\tSystem Linux offline"
+                | Some hook, CapRpc.Text id ->
+                    match buildPodmanProject hook.OpenBuildProject hook.EnsureConnected hook.Transact id with
+                    | Ok row -> CapRpc.Text row
+                    | Err reason -> CapRpc.Text (clampRpcText ("failed\t" + sanitizeTabField reason))
+                | _ -> CapRpc.Error CapRpc.badType)
     |]
 
 let createService (store: Store) (allowMutate: bool) : CapRpc.Value =
-    createServiceWithCoKernel store allowMutate None
+    createServiceWithSystemLinux store allowMutate None
 
 // ============================================================================
 // Non-blocking multi-client CapRpc "LinuxRun/1" server for profiles-provider.
@@ -3299,16 +3705,16 @@ let private closeRpcLane (lane: RpcLane) =
         if int64 lane.Channel.Send <> 0L then endpointCloseSend lane.Channel.Send |> ignore
         if int64 lane.Channel.Receive <> 0L then endpointCloseRecv lane.Channel.Receive |> ignore
 
-let createRpcServerWithCoKernel (provider: ProcIdentity) (store: Store) (allowMutate: bool) (hookOpt: CoKernelHook option) : RpcServer =
+let createRpcServerWithSystemLinux (provider: ProcIdentity) (store: Store) (allowMutate: bool) (hookOpt: SystemLinuxHook option) : RpcServer =
     { Provider = provider
       Store = store
       AllowMutate = allowMutate
-      Service = createServiceWithCoKernel store allowMutate hookOpt
+      Service = createServiceWithSystemLinux store allowMutate hookOpt
       Installer = 0L<recvendpoint>
       Lanes = ResizeArray<RpcLane>() }
 
 let createRpcServer (provider: ProcIdentity) (store: Store) (allowMutate: bool) : RpcServer =
-    createRpcServerWithCoKernel provider store allowMutate None
+    createRpcServerWithSystemLinux provider store allowMutate None
 
 let mintRpcClient (srv: RpcServer) : RpcClient =
     let struct (reqCtl, reqTx, reqRx) = endpointCreate 16

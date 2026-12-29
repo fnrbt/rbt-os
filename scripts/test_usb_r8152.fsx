@@ -1,4 +1,4 @@
-#load "../os/usb_r8152.fs"
+#load "../drivers/network/usb_r8152.fs"
 
 open UsbR8152
 

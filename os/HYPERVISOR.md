@@ -14,6 +14,35 @@ disk catalog. Display, input, network and ACPI readiness use separate grants.
 A headless guest gets no compositor port. Each RAM view is checked against
 the worker's live process identity, role, access direction and range.
 
+## Linux desktop sessions
+
+Supply `opt/fsc/hv=linux`, `opt/fsc/hv/kernel` and `opt/fsc/hv/initrd`.
+Use the virtio-MMIO profile, not the dedicated PCI or hardware tests.
+The [Linux guest image](../user/linux-guest/README.md) can run a standalone
+probe or a desktop session. Desktop launches select a session automatically.
+For a standalone session, set `opt/fsc/hv/linux-kind`:
+
+| Value | VM | Storage |
+| --- | --- | --- |
+| `1` | System Linux | `opt/fsc/hv/disk` if provided, otherwise private RAM |
+| `2` | Component Linux | Requires its own persistent `opt/fsc/hv/disk` |
+| `3` | Ephemeral Linux | Fresh RAM disk; disk grants are rejected |
+
+DesktopHome starts System Linux on demand unless `opt/fsc/hv/eager` is
+present. Start and stop component or ephemeral instances in the Linux
+manager. One instance of each kind can run concurrently. In this shared
+configuration `disk` belongs to System Linux; `opt/fsc/hv/disk2` supplies
+the component's distinct persistent disk. Bind it to an installation with
+`opt/fsc/hv/component-id` (default `dev-work`). Other IDs cannot use it.
+With `opt/fsc/home-linux`, Home instead offers the configured launches
+directly. Without a `gpu` mode, selecting a running VM again stops it.
+
+All three use the same Wayland transport (vsock port 5000) with a host
+label and accent. Only System Linux receives the portal and System Linux
+agent ports or Home exchange grants. Supply `/bin/rbt-guest-session` in
+`LINUX_GUEST_ROOTFS` for component and ephemeral sessions. For X11 clients,
+build the guest image with `INCLUDE_XWAYLAND=1` and set `opt/fsc/hv/x11=1`.
+
 ## Management protocol
 
 `opt/fsc/hv/managed=1` puts two Linux guests behind one manager;
@@ -164,12 +193,12 @@ every sample in a known stereo pattern in the QEMU audio output.
 | file | contents |
 |---|---|
 | `os/vmx.fs` | vCPU layer: raw SVM/VMX stubs (generated from `scripts/hv_stubs.S` by `scripts/hv_stubs.sh`), per-CPU enable, VMCB/VMCS init, NPT/EPT build and free, register accessors, event injection, exit decode, `hvVcpuRun`, `hvVcpuLoad`/`hvVcpuPut` |
-| `os/hv_dev.fs` | device models as data in a VM block: x2APIC/LAPIC (TSC-deadline, one-shot, periodic), IOAPIC, PIT, 16550 UART, CMOS, PIC masks, MMIO instruction decode, guest page walk; the ring message codes (`HVM_*`) |
-| `os/hv_virtio.fs` | virtio-mmio transport (VMM side), virtqueue view for backends, the console / blk / net backend procs |
-| `os/hv_boot.fs`, `hv_compose.fs`, `hv_manager.fs`, `hv_control.fs` | boot grants, process wiring, resource accounting and control sessions |
-| `os/hv_vmm.fs` | VM creation, Linux boot protocol, MP table, CPUID/MSR policy, vCPU and VMM procs, teardown |
-| `os/hv_pci.fs`, `hv_vpci.fs`, `hv_msi.fs`, `hv_acpi.fs` | virtual PCI buses, virtio transport, interrupts and firmware tables |
-| `os/hv_viommu.fs`, `hv_viommu_dma.fs`, `hv_xhci.fs`, `hv_block.fs` | DMA translation and faults, USB controller and scoped block service |
+| `services/virtualization/hv_dev.fs` | device models as data in a VM block: x2APIC/LAPIC (TSC-deadline, one-shot, periodic), IOAPIC, PIT, 16550 UART, CMOS, PIC masks, MMIO instruction decode, guest page walk; the ring message codes (`HVM_*`) |
+| `services/virtualization/hv_virtio.fs` | virtio-mmio transport (VMM side), virtqueue view for backends, the console / blk / net backend procs |
+| `services/virtualization/hv_boot.fs`, `hv_compose.fs`, `hv_manager.fs`, `hv_control.fs` | boot grants, process wiring, resource accounting and control sessions |
+| `services/virtualization/hv_vmm.fs` | VM creation, Linux boot protocol, MP table, CPUID/MSR policy, vCPU and VMM procs, teardown |
+| `services/virtualization/hv_pci.fs`, `hv_vpci.fs`, `hv_msi.fs`, `hv_acpi.fs` | virtual PCI buses, virtio transport, interrupts and firmware tables |
+| `services/virtualization/hv_viommu.fs`, `hv_viommu_dma.fs`, `hv_xhci.fs`, `hv_block.fs` | DMA translation and faults, USB controller and scoped block service |
 | `harness/hv/hv_run.sh`, `mkinitrd.sh`, `hvtest_virtio.sh`, `hv_claim.sh` | boot test (test or linux mode, reboot / SMP / soak options), busybox initramfs builder, guest-side virtio checks, claimed-test wrapper (local by default) |
 
 ## Proc layout

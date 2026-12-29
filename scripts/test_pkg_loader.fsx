@@ -1,10 +1,10 @@
 #load "../os/rbo.fs"
 #load "../os/managed_link.fs"
-#load "../os/vfs_scope.fs"
-#load "../os/block_lease.fs"
-#load "../os/block_pool.fs"
-#load "../os/packages.fs"
-#load "../os/pkg_loader_probe.fs"
+#load "../lib/storage/VfsScope.fs"
+#load "../services/storage/block_lease.fs"
+#load "../services/storage/block_pool.fs"
+#load "../user/packages/packages.fs"
+#load "../harness/probes/pkg_loader_probe.fs"
 
 open System
 open System.Text

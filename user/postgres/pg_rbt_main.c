@@ -8,7 +8,7 @@
  *
  * Networking (TCP port 5432 PGv3 wire protocol):
  *   - If Net/1 passive TCP capability is attached, binds 0.0.0.0:5432 via
- *     rbt_posix_net (backed by rbt_pal_net_tcp_* -> netsvc -> os/tcp.fs),
+ *     rbt_posix_net (backed by rbt_pal_net_tcp_* -> netsvc -> services/network/tcp.fs),
  *     accepts real PGv3 TCP clients (psql, Npgsql, Python PGv3, etc.), and
  *     dispatches each session directly into PostgreSQL 17.4's unmodified
  *     BackendMain() + PostgresMain() (DestRemote, zero fork(), strict W^X,

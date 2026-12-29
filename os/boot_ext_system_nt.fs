@@ -1,6 +1,8 @@
 module BootExt
 
 let startLogExport () = ()
+let dualGpu : (struct (GpuPort * GpuServerPort) -> string -> Ring3Gate -> int64 -> FrozenBuf -> unit) option = None
+let sshServer : (NetEndpoint -> int64<procidentity>) option = None
 
 // ============================================================================
 // Standalone boot extension stubs for pure-OS + System NT builds
@@ -88,6 +90,7 @@ let recBoot (_plan: RecPlan) (_vfsOut: int) : int = 0
 
 let wireRootApps (_enabled: bool) : RootApps = { Clients = [||]; Servers = [||] }
 let renderEnvironment () : CapRpc.Worker option = None
+let startRenderWorker (_gate: Ring3Gate) (_count: int) : Render.Port[] = [||]
 let webAudioGrant (_client: AudioClient) : BrowserAudio option = None
 
 let componentStart (_gate: Ring3Gate) : unit = ()
@@ -97,11 +100,19 @@ let readBrowserCa () : FrozenBuf = noFrozenBuf
 let readVmLiveImage () : FrozenBuf = noFrozenBuf
 let mediaBootProbe (_gate: Ring3Gate) (_decoder: FrozenBuf) : unit = ()
 let userProcessProbe (_gate: Ring3Gate) : unit = ()
+// This profile has no environment providers, so it refuses every native grant.
+let nativeDevice (_exchange: Wire.Frame -> Wire.Frame option) : bool = false
+let nativeGeneration (_gate: Ring3Gate) (_transport: Wire.Transport) : bool = false
+let nativeCpu (_gate: Ring3Gate) : bool = false
+let nativeBlock (_role: Environment.Role) (_port: Wire.Channel<unit>) : bool = false
+let nativeDesktop (_gate: Ring3Gate) (_window: Wire.Channel<unit>) (_storage: Wire.Channel<unit> option) (_generation: Wire.Transport option) : bool = false
+let nativeDesktopHeap () : HeapSize = heapSize 33554432L<bytes>
 let vmProbe (_gate: Ring3Gate) : unit = ()
 let capBench (_gate: Ring3Gate) : unit = ()
 let ntCapProbe () : unit = NtCapBridge.bootProbe () |> ignore
 let pkgLoaderProbe (_minter: RboMinter) : unit = ()
 let dinahShellProbe () : unit = ()
+let dinahRboProbe : (unit -> unit) option = None
 let sshfsProbe () : unit = ()
 
 let startWebAndSsh
@@ -116,12 +127,12 @@ let startDesktopHome
     (_wallClock: int64) (_netWeb: WebFactory) (_browserCa: FrozenBuf) (_fontPack: FrozenBuf)
     (fontFwHome: FwPort) (fontFwApps: FwPort)
     (_vmLiveImage: FrozenBuf) (_minter: RboMinter) (_recPlan: RecPlan)
-    (_coKernelTriggerRing: int) (_vmLiveUrl: bool) : unit =
+    (_systemLinuxTriggerRing: int) (_vmLiveUrl: bool) : unit =
     if fwPortValid fontFwHome then fwClosePort fontFwHome
     if fwPortValid fontFwApps then fwClosePort fontFwApps
 
 let bootForeignApp (_gate: Ring3Gate) (_withSurface: bool) (_client: GpuPort) : unit = ()
-let startPager (_gate: Ring3Gate) (_media: FrozenBuf) (_size: int<bytes>) (_profile: int) (_left: GpuPort) (_right: GpuPort) (_diskBoot: ((int * int * int) * RecvEndpoint) option) : unit = ()
+let startPager (_gate: Ring3Gate) (_media: FrozenBuf) (_size: int<bytes>) (_profile: int) (_left: GpuPort) (_right: GpuPort) (_diskBoot: ((int * int * int) * RecvEndpoint) option) (_clients: GpuPort[]) (_wave: PcmClientPipe option) (_network: WebFactory) (_gamepadInput: struct (RecvEndpoint * int)) : unit = ()
 let startNt (_gate: Ring3Gate) (_media: FrozenBuf) (_size: int<bytes>) (_client: FrozenBuf) (_clientSize: int<bytes>) : unit = ()
 let startWin (_gate: Ring3Gate) (_left: GpuPort) (_right: GpuPort) (_client: FrozenBuf) (_clientSize: int<bytes>) : unit = ()
 let startWinApp (_gate: Ring3Gate) (_port: GpuPort) (_media: FrozenBuf) (_size: int<bytes>) (_epoch: int64<ms>) (_identity: int) : unit = ()
@@ -135,7 +146,7 @@ let startHomeOrRootEnv
     (_hvDiskLabels: int * int * int) (_hvReceive: RecvEndpoint) (_netGuests: NdPort[])
     (_netWeb: WebFactory) (_browserImage: FrozenBuf) (_decoderImage: FrozenBuf)
     (_browserCa: FrozenBuf) (_browserAudio: BrowserAudio option) (_wallClock: int64)
-    (_initialFreePages: int) : unit = ()
+    (_initialFreePages: int) (_themeName: string) : unit = ()
 
 let ipcBenchBoot (_cpus: int) : unit = ()
 let bufRegionTestBoot () : unit = ()

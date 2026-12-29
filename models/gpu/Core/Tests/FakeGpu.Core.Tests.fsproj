@@ -6,6 +6,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Fakes.fs" />
+    <Compile Include="../../../../drivers/graphics/intel/gt_draw.fs" Link="GtDraw.fs" />
+    <Compile Include="../../../../harness/probes/gkp_gen9.fs" Link="GkpGen9.fs" />
     <Compile Include="Tests.fs" />
   </ItemGroup>
   <ItemGroup>

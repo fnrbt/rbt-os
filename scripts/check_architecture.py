@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Heuristic OS architecture ratchet; compare explicit paths in two source trees.
 
-Example: python3 scripts/check_architecture.py --base ../base --work . os/fwclient.fs
+Example: python3 scripts/check_architecture.py --base ../base --work . lib/protocols/fwclient.fs
 Use --report ROOT FILE... to inventory all matches. Findings are candidates, not
 proof of a violation: bootstrap/kernel mechanisms and scoped discovery can be
 legitimate. No source suppression or file allowlist is supported. This is not

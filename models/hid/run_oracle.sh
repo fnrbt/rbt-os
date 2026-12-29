@@ -3,7 +3,7 @@
 # kernel with its stock modules against one model and judges what the real
 # drivers did.  Runs on vst only; do NOT start QEMU on other hosts.
 #
-#   DEVICE=touchpad  LPSS I2C (8086:51e8) + I2C-HID Precision Touchpad:
+#   DEVICE=touchpad  LPSS I2C (see HID_FAMILY) + I2C-HID Precision Touchpad:
 #                    intel-lpss-pci, idma64, i2c-designware, i2c-hid-acpi,
 #                    hid-multitouch  (Native/out/libfakehid_model.so)
 #   DEVICE=elan      same controller + ELAN touchpad: elan_i2c (same .so)
@@ -18,14 +18,17 @@
 # Env:
 #   DEVICE      touchpad (default) | elan | ec
 #   IRQ_MODE    apic (default) | gpio   touchpad/elan interrupt wiring
+#   HID_FAMILY  adl (default) | spt | cnp   touchpad PCH: LPSS ID, GPIO, timing
 #   MACHINE     q35 (default, OVMF) | pc (SeaBIOS)
-#   TESTS       space list (default "reload suspend base"; elan: "reload base",
+#   TESTS       space list (default "reload suspend base", for touchpad also
+#               "teardown" = final rmmod of the stack; elan: "reload base",
 #               because its gesture script starts at the first resume and
 #               multi/elan/guest.sh does that suspend itself)
 #   MODEL_ARGS  extra model flags, e.g. "--rdesc $PWD/harness/gestures/hybrid.rdesc"
 #   MODEL_SO    model library (default: this tree's Native*/out)
 #   KVER        guest kernel (default 7.0.0-38-generic)
 #   ICOUNT      default shift=1,sleep=off; off = none
+#   ACCEL       tcg (default) | kvm; kvm disables icount
 #   APPEND      extra kernel command line
 #   TIMEOUT     QEMU limit in s once it holds the lock (default 300)
 #   NAME, WORKDIR   run dir (default runs/oracle-DEVICE-MACHINE-IRQ)
@@ -43,8 +46,15 @@ source "$ROOT/scripts/hostfiles.sh"
 DEVICE="${DEVICE:-touchpad}"
 IRQ_MODE="${IRQ_MODE:-apic}"
 export MACHINE="${MACHINE:-q35}"
-if [[ "$DEVICE" = elan ]]; then TESTS="${TESTS:-reload base}"; else TESTS="${TESTS:-reload suspend base}"; fi
+case "$DEVICE" in
+    touchpad) TESTS="${TESTS:-reload suspend base teardown}"
+        [[ "${HID_FAMILY:-adl}" = adl ]] || NAME="${NAME:-oracle-$DEVICE-$HID_FAMILY-$MACHINE-$IRQ_MODE}" ;;
+    elan) TESTS="${TESTS:-reload base}" ;;
+    *) TESTS="${TESTS:-reload suspend base}" ;;
+esac
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+ACCEL="${ACCEL:-tcg}"
+case "$ACCEL" in tcg) ;; kvm) ICOUNT="" ;; *) die "ACCEL=tcg|kvm" ;; esac
 TIMEOUT="${TIMEOUT:-300}"
 case "$MACHINE" in q35|pc) ;; *) die "MACHINE=q35|pc" ;; esac
 case "$DEVICE" in
@@ -128,7 +138,7 @@ chmod +x "$I/init"
 (cd "$I" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 >"$W/initrd.cpio.gz") || die "initrd"
 rm -rf ./initrd
 
-CMD=("$QEMU" -machine "$MACHINE" -accel tcg)
+CMD=("$QEMU" -machine "$MACHINE" -accel "$ACCEL")
 [[ -n "$ICOUNT" ]] && CMD+=(-icount "$ICOUNT")
 [[ "$MACHINE" = q35 ]] && CMD+=(-bios "$OVMF_FD")
 CMD+=(-smp 1 -m 1024 -kernel "$KC" -initrd "$W/initrd.cpio.gz"
@@ -149,12 +159,12 @@ rm -f ./serial.raw ./start ./initrd.cpio.gz
 sed -n '/^\[probe\] dmesg-begin/,/^\[probe\] dmesg-end/{/^\[probe\]/d;p}' "$W/serial.log" >"$W/dmesg.raw"
 sed 's/^<[0-9]*>//' "$W/dmesg.raw" >"$W/dmesg.txt"
 
-echo "workdir=$W device=$DEVICE machine=$MACHINE irq=$IRQ_MODE kver=$KVER icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
+echo "workdir=$W device=$DEVICE machine=$MACHINE irq=$IRQ_MODE kver=$KVER accel=$ACCEL icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
 # base verdict: the hook's own strict judge (verdict.py / elan_verdict.py / ec_verdict.py)
 base_rc=skip
 if [[ " $TESTS " = *" base "* ]]; then dev_linux_check >"$DEV_DIR/check.log" 2>&1; base_rc=$?; fi
 python3 -I "$H/oracle_verdict.py" "$W" --kver "$KVER" --tests "$TESTS" --qemu-rc "$qrc" \
-    --base-rc "$base_rc" --json "$W/verdict.json" | tee "$W/verdict.txt"
+    --base-rc "$base_rc" --device "$DEVICE" --json "$W/verdict.json" | tee "$W/verdict.txt"
 rc=${PIPESTATUS[0]}
 echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
 echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"

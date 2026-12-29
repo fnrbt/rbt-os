@@ -1,8 +1,8 @@
 module UserProcess
 
 // ============================================================================
-// Format-agnostic hierarchical ring-3 spawn capability over os/usermode.fs
-// and os/um_section.fs.
+// Format-agnostic hierarchical ring-3 spawn capability over os/um_section.fs and
+// os/user_gate.fs (os/usermode_minimal.fs in the pure-OS manifests).
 //
 // Zero knowledge of ELF, PE, BLV4SNAP, or any image format.
 // Zero ambient authority and no global mutable state: every domain forms a
@@ -19,7 +19,6 @@ open Page
 open Hw
 open Rt
 open UmSection
-open Usermode
 #endif
 
 // Hardware ABI constants matching os/page.fs, os/um_section.fs, os/usermode.fs,
@@ -308,6 +307,48 @@ type UserProcessStop =
     | Faulted of vector: int * errorCode: int64 * faultLocation: int64
     | Killed
 
+/// Delegated supervision authority carried by a supervised domain.
+/// `SupvChooseBroker` lets it derive children bound to a different endpoint. No right
+/// removes supervision: an ordinary `derive` always inherits the parent's binding.
+type SupervisionRights = {
+    SupvChooseBroker: bool
+}
+
+/// Vector reported by `Faulted` when a supervised subject cannot run because its broker
+/// endpoint is dead or revoked. Terminal for that subject.
+[<Literal>]
+let supervisionFaultVector = -3
+
+#if HOST_TEST
+type KernelPage = int64
+type SupervisionCell = int64[]
+#else
+type KernelPage = KPtr
+type SupervisionCell = KPtr
+#endif
+
+/// Authority to delegate address spaces to one supervising host. Held by their owner.
+type SupervisionOwner = private { mutable OwnerCell: SupervisionCell }
+
+/// The other end: authority to execute only what the owner has delegated and not withdrawn.
+/// Issued once per owner. Copying the record into the host's heap moves the lease.
+type SupervisionLease = private { mutable LeaseCell: SupervisionCell }
+
+/// One delegated target, as claimed through a lease. The serial is never reused by its owner.
+type SupvDelegation = private {
+    DelegatedBy: SupervisionLease
+    DelegatedSlot: int
+    DelegatedSerial: int64
+}
+
+[<RequireQualifiedAccess>]
+type SupervisedPhase =
+    | Stalled   // endpoint queue was full; re-queued when the subject is next resumed
+    | Queued
+    | Delivered
+    | Replied
+    | Aborted
+
 type SharedRegion = {
     Owner: Domain
     Pages: int
@@ -357,6 +398,8 @@ and Domain = {
     Processes: ResizeArray<UserProc>
     SharedRegions: ResizeArray<SharedRegion>
     mutable Mark: int
+    /// Fixed at derivation, before the domain is published; never rebound.
+    Supervision: SupervisionBinding option
 #if !HOST_TEST
     mutable Gate: Ring3Gate option
 #endif
@@ -379,6 +422,14 @@ and UserProc = {
     mutable FaultUpcallVa: int64 option
     mutable InFaultUpcall: bool
     SigHandlers: SigAction[]
+    /// Binding captured from the owner at spawn; survives reparenting.
+    Supervision: SupervisionBinding option
+    /// Kernel-assigned identity, unique within the supervising endpoint (0 = unsupervised).
+    SupvSubjectId: int64
+    /// Continuation of the main register state while its SYSCALL awaits a reply.
+    mutable SupvPending: SupervisedCall option
+    /// Endpoints this process owns as a broker.
+    SupvEndpoints: ResizeArray<SupervisorEndpoint>
 #if !HOST_TEST
     mutable Root: KPtr
     mutable State: KPtr
@@ -399,9 +450,72 @@ and UserThread = {
     mutable PendingSignals: int64
     mutable SignalMask: int64
     mutable InSignalFrame: bool
+    /// Continuation of this thread while its SYSCALL awaits a reply.
+    mutable SupvPending: SupervisedCall option
 #if !HOST_TEST
     mutable HwState: KPtr
 #endif
+}
+
+/// Where an endpoint's traps go: a mailbox page inside a broker process, or synchronously
+/// to the kernel host holding the lease for one delegated target.
+and SupvDelivery =
+    private
+    | ToMailbox of broker: UserProc * brokerGeneration: int64 * mailboxVa: int64
+    | ToHolder of SupvDelegation
+
+/// Opaque supervision capability. Holding it is the authority to bind subjects to that
+/// supervisor and to answer their traps. Both deliveries share one lifecycle: issue,
+/// generation-bound admission, single consumption, abort and revocation.
+and SupervisorEndpoint = private {
+    SupvDelivery: SupvDelivery
+    mutable SupvLive: bool
+    mutable SupvNextTicket: int64
+    mutable SupvNextSubject: int64
+    SupvQueue: ResizeArray<SupervisedCall>
+    mutable SupvInFlight: SupervisedCall option
+    mutable SupvPublishedTicket: int64
+    mutable SupvRejected: int64
+    mutable SupvMark: int
+}
+
+/// One trap. Kernel-resident; brokers only ever see a copy of the context.
+and SupervisedCall = private {
+    SupvTicket: int64
+    SupvEndpoint: SupervisorEndpoint
+    SupvCaller: UserProc
+    SupvCallerGeneration: int64
+    SupvThreadId: int
+    /// Why the caller stopped: `trapFault`, `trapSyscall` or `trapInterrupted`.
+    SupvReason: int
+    /// Mailbox payload. A lease holder reads the stopped thread's own state instead.
+    SupvContext: UContext option
+    mutable SupvServed: bool
+    mutable SupvPhase: SupervisedPhase
+    mutable SupvResult: int64
+}
+
+and SupervisionBinding = private {
+    SupvBoundTo: SupervisorEndpoint
+    SupvRights: SupervisionRights
+}
+
+/// The lease holder's side: the domain its delegated children are carved from.
+type DelegatedSupervisor = private {
+    HolderLease: SupervisionLease
+    HolderDomain: Domain
+}
+
+/// One process executing a delegated target in a fresh root of its own.
+type DelegatedChild = private {
+    ChildDomain: Domain
+    ChildProcess: UserProc
+    ChildEndpoint: SupervisorEndpoint
+}
+
+type DelegatedThread = private {
+    TrappedThread: UserThread
+    TrapEndpoint: SupervisorEndpoint
 }
 
 type AdoptCap = {
@@ -488,6 +602,334 @@ let private rightsAttenuated (parent: DomainRights) (child: DomainRights) : bool
     (not child.CanSpawn || parent.CanSpawn) &&
     (not child.CanHandover || parent.CanHandover)
 
+// ---- Delegation cells -------------------------------------------------------
+//
+// An owner and its supervising host have separate heaps, so what they share is one
+// supervisor-only page of 64-bit words. Only the owner writes targets and serials; the host
+// only claims a slot. Both run on the BSP and never touch the cell concurrently.
+
+let private cellRefs = 0
+let private cellLive = 1
+let private cellMaxChildren = 2
+let private cellMaxThreads = 3
+let private cellUsedThreads = 4
+let private cellNextSerial = 5
+let private cellLeased = 6
+// Page accounting: what was taken for this owner's delegations, and what the allocator took
+// back. Only the holder writes these while it has the lease, and only the owner otherwise.
+let private cellRootsCharged = 7
+let private cellRootsFreed = 8
+let private cellPagesCharged = 9
+let private cellPagesFreed = 10
+let private cellWorkerCharged = 11
+let private cellWorkerFreed = 12
+// Per slot: serial (0 = vacant), target root, thread budget, claimed by the host.
+let private slotSerial = 0
+let private slotTarget = 1
+let private slotThreads = 2
+let private slotClaimed = 3
+let private cellSlot (slot: int) (word: int) : int = 16 + slot * 4 + word
+[<Literal>]
+let private cellSlotLimit = 124
+
+/// Kernel pages owned by a fresh delegated root (PML4 and private PDPT) and by each thread
+/// (register state). Borrowed tables belong to the target and are never charged here.
+[<Literal>]
+let private delegatedRootPages = 2
+[<Literal>]
+let private delegatedThreadPages = 1
+/// Keeps a holder's whole page budget well inside an int.
+[<Literal>]
+let private supervisedThreadLimit = 1048576
+
+#if HOST_TEST
+let private noPage : KernelPage = 0L
+let private noCell : SupervisionCell = Array.zeroCreate<int64> 0
+let private cellMissing (cell: SupervisionCell) : bool = cell.Length = 0
+let private cellNew () : SupervisionCell = Array.zeroCreate<int64> 512
+let private cellFree (_cell: SupervisionCell) : bool = true
+let private cellGet (cell: SupervisionCell) (word: int) : int64 = cell.[word]
+let private cellSet (cell: SupervisionCell) (word: int) (value: int64) : unit = cell.[word] <- value
+let private pageWord (page: KernelPage) : int64 = page
+let private onSupervisorCpu () : bool = true
+#else
+let private noPage : KernelPage = kptrNull
+let private noCell : SupervisionCell = kptrNull
+let private cellMissing (cell: SupervisionCell) : bool = cell = kptrNull
+let private cellNew () : SupervisionCell = umTryNewPage ()
+let private cellFree (cell: SupervisionCell) : bool = pageTryFreeK cell
+let private cellGet (cell: SupervisionCell) (word: int) : int64 = kRd64 cell (word * 8<bytes>)
+let private cellSet (cell: SupervisionCell) (word: int) (value: int64) : unit = kWr64 cell (word * 8<bytes>) value
+let private pageWord (page: KernelPage) : int64 =
+    if page = kptrNull then 0L else int64 (paddrOfKva page)
+let private onSupervisorCpu () : bool = cpuIndex () = 0
+#endif
+
+let private cellUsable (cell: SupervisionCell) : bool =
+    onSupervisorCpu () && not (cellMissing cell) && cellGet cell cellLive = 1L
+
+/// Occupied slot whose `word` holds `value`, or -1.
+let private cellFind (cell: SupervisionCell) (word: int) (value: int64) : int =
+    let mutable found = -1
+    if value <> 0L && cellUsable cell then
+        for slot = 0 to int (cellGet cell cellMaxChildren) - 1 do
+            if cellGet cell (cellSlot slot slotSerial) <> 0L && cellGet cell (cellSlot slot word) = value then
+                found <- slot
+    found
+
+/// Drop one reference. True if it was the last and the allocator took the cell back.
+let private cellRelease (cell: SupervisionCell) : bool =
+    if cellMissing cell then false
+    else
+        let refs = cellGet cell cellRefs - 1L
+        cellSet cell cellRefs refs
+        refs = 0L && cellFree cell
+
+let private cellAdd (cell: SupervisionCell) (word: int) (count: int) : unit =
+    if count <> 0 && not (cellMissing cell) then cellSet cell word (cellGet cell word + int64 count)
+
+/// Whether the owner still delegates `serial` in `slot`. Reads only the shared cell, so a
+/// proc without the holder's heap may ask while the holder keeps its lease.
+let delegationCurrent (cell: SupervisionCell) (slot: int) (serial: int64) : bool =
+    cellUsable cell && serial <> 0L && cellGet cell (cellSlot slot slotSerial) = serial
+
+let private delegationLive (d: SupvDelegation) : bool =
+    delegationCurrent d.DelegatedBy.LeaseCell d.DelegatedSlot d.DelegatedSerial
+
+/// Create the authority to delegate at most `maxChildren` live targets, which between them
+/// may run at most `maxThreads` threads.
+let createSupervisionOwner (maxChildren: int) (maxThreads: int) : SupervisionOwner option =
+    if not (onSupervisorCpu ()) || maxChildren < 1 || maxChildren > cellSlotLimit ||
+       maxThreads < 1 || maxThreads > supervisedThreadLimit then None
+    else
+        let cell = cellNew ()
+        if cellMissing cell then None
+        else
+            cellSet cell cellRefs 1L
+            cellSet cell cellLive 1L
+            cellSet cell cellMaxChildren (int64 maxChildren)
+            cellSet cell cellMaxThreads (int64 maxThreads)
+            cellSet cell cellNextSerial 1L
+            cellSet cell cellPagesCharged 1L // the cell itself
+            Some { OwnerCell = cell }
+
+/// Issue the owner's only lease. The holder must release it.
+let leaseSupervision (owner: SupervisionOwner) : SupervisionLease option =
+    let cell = owner.OwnerCell
+    if not (cellUsable cell) || cellGet cell cellLeased <> 0L then None
+    else
+        cellSet cell cellLeased 1L
+        cellSet cell cellRefs (cellGet cell cellRefs + 1L)
+        Some { LeaseCell = cell }
+
+let releaseSupervisionLease (lease: SupervisionLease) : unit =
+    let cell = lease.LeaseCell
+    lease.LeaseCell <- noCell
+    cellRelease cell |> ignore
+
+/// Delegate one mapped address space with a thread budget. Returns its serial, or 0.
+/// `target` must stay allocated until it is withdrawn and the holder has torn down.
+let delegateChild (owner: SupervisionOwner) (target: KernelPage) (maxThreads: int) : int64 =
+    let cell = owner.OwnerCell
+    let root = pageWord target
+    if root = 0L || maxThreads < 1 || not (cellUsable cell) || cellFind cell slotTarget root >= 0 then 0L
+    elif int64 maxThreads > cellGet cell cellMaxThreads - cellGet cell cellUsedThreads then 0L
+    else
+        let limit = int (cellGet cell cellMaxChildren)
+        let mutable slot = 0
+        while slot < limit && cellGet cell (cellSlot slot slotSerial) <> 0L do slot <- slot + 1
+        if slot = limit then 0L
+        else
+            let serial = cellGet cell cellNextSerial
+            cellSet cell cellNextSerial (serial + 1L)
+            cellSet cell cellUsedThreads (cellGet cell cellUsedThreads + int64 maxThreads)
+            cellSet cell (cellSlot slot slotTarget) root
+            cellSet cell (cellSlot slot slotThreads) (int64 maxThreads)
+            cellSet cell (cellSlot slot slotClaimed) 0L
+            cellSet cell (cellSlot slot slotSerial) serial
+            serial
+
+/// Withdraw one target. Its endpoint is dead from here on, so no trap can be answered.
+let withdrawChild (owner: SupervisionOwner) (serial: int64) : bool =
+    let cell = owner.OwnerCell
+    let slot = cellFind cell slotSerial serial
+    if slot < 0 then false
+    else
+        cellSet cell cellUsedThreads (cellGet cell cellUsedThreads - cellGet cell (cellSlot slot slotThreads))
+        for word = 0 to 3 do cellSet cell (cellSlot slot word) 0L
+        true
+
+/// Withdraw every target at once and refuse new ones.
+let revokeSupervision (owner: SupervisionOwner) : unit =
+    if not (cellMissing owner.OwnerCell) then cellSet owner.OwnerCell cellLive 0L
+
+let releaseSupervisionOwner (owner: SupervisionOwner) : unit =
+    revokeSupervision owner
+    let cell = owner.OwnerCell
+    owner.OwnerCell <- noCell
+    cellRelease cell |> ignore
+
+#if !HOST_TEST
+/// What an owner's delegations took from the allocator, and what it took back. `Pages`
+/// includes the roots' own pages and the shared cell, but not the worker's page.
+type SupervisionAccount = {
+    RootsCharged: int64
+    RootsFreed: int64
+    PagesCharged: int64
+    PagesFreed: int64
+    WorkerCharged: int64
+    WorkerFreed: int64
+}
+
+/// `releaseSupervisionOwner`, returning the final account. Call it after the holder has
+/// released its lease: until then the cell, at least, is outstanding.
+let retireSupervisionOwner (owner: SupervisionOwner) : SupervisionAccount =
+    revokeSupervision owner
+    let cell = owner.OwnerCell
+    owner.OwnerCell <- noCell
+    let count word = if cellMissing cell then 0L else cellGet cell word
+    // Read the counters first: the last release frees the page that holds them.
+    let rootsCharged = count cellRootsCharged
+    let rootsFreed = count cellRootsFreed
+    let pagesCharged = count cellPagesCharged
+    let pagesFreed = count cellPagesFreed
+    let workerCharged = count cellWorkerCharged
+    let workerFreed = count cellWorkerFreed
+    let cellFreed = if cellRelease cell then 1L else 0L
+    { RootsCharged = rootsCharged; RootsFreed = rootsFreed
+      PagesCharged = pagesCharged; PagesFreed = pagesFreed + cellFreed
+      WorkerCharged = workerCharged; WorkerFreed = workerFreed }
+
+/// Everything charged was freed. An empty account proves nothing, so it is not balanced.
+let supervisionBalanced (a: SupervisionAccount) : bool =
+    a.PagesCharged > 0L && a.RootsCharged = a.RootsFreed &&
+    a.PagesCharged = a.PagesFreed && a.WorkerCharged = a.WorkerFreed
+#endif
+
+// ---- Syscall supervision: capability state ---------------------------------
+
+let private sameEndpoint (a: SupervisorEndpoint) (b: SupervisorEndpoint) : bool =
+    let saved = a.SupvMark
+    a.SupvMark <- saved + 1
+    let same = b.SupvMark = a.SupvMark
+    a.SupvMark <- saved
+    same
+
+let private newEndpoint (delivery: SupvDelivery) : SupervisorEndpoint =
+    {
+        SupvDelivery = delivery
+        SupvLive = true
+        SupvNextTicket = 1L
+        SupvNextSubject = 1L
+        SupvQueue = ResizeArray<SupervisedCall>()
+        SupvInFlight = None
+        SupvPublishedTicket = 0L
+        SupvRejected = 0L
+        SupvMark = 0
+    }
+
+/// True while `ep` is unrevoked and its supervisor is the one it was created for: the same
+/// broker generation in a live domain chain, or a delegation the owner has not withdrawn.
+let supervisorEndpointActive (ep: SupervisorEndpoint) : bool =
+    ep.SupvLive &&
+    (match ep.SupvDelivery with
+     | ToMailbox (broker, generation, _) ->
+        broker.Alive && broker.Generation = generation && domainChainActive broker.Owner
+     | ToHolder delegation -> delegationLive delegation)
+
+/// Permanently revoke an endpoint. Undelivered and unanswered callers never resume:
+/// their next resume reports `Faulted (supervisionFaultVector, _, _)`.
+let revokeSupervisorEndpoint (ep: SupervisorEndpoint) : unit =
+    ep.SupvLive <- false
+    ep.SupvInFlight <- None
+    ep.SupvQueue.Clear()
+
+/// Invalidate a caller's continuation (caller killed or exited), so a late reply is stale.
+let private supvAbort (pending: SupervisedCall option) : unit =
+    match pending with
+    | None -> ()
+    | Some call ->
+        call.SupvPhase <- SupervisedPhase.Aborted
+        let ep = call.SupvEndpoint
+        match ep.SupvInFlight with
+        | Some cur when cur.SupvTicket = call.SupvTicket -> ep.SupvInFlight <- None
+        | _ -> ()
+
+/// A fault can be retried but not answered.
+let private trapFault = 0
+/// A SYSCALL can be serviced once and answered.
+let private trapSyscall = 1
+/// An interruption asked nothing of the holder: it can only be reloaded.
+let private trapInterrupted = 2
+
+/// The only constructor of a trap. `ticket` must be at least `ep.SupvNextTicket`, so no
+/// ticket is ever issued twice on an endpoint.
+let private supvIssue (ep: SupervisorEndpoint) (ticket: int64) (caller: UserProc) (threadId: int)
+                      (reason: int) (context: UContext option) : SupervisedCall =
+    ep.SupvNextTicket <- ticket + 1L
+    {
+        SupvTicket = ticket
+        SupvEndpoint = ep
+        SupvCaller = caller
+        SupvCallerGeneration = caller.Generation
+        SupvThreadId = threadId
+        SupvReason = reason
+        SupvContext = context
+        SupvServed = false
+        SupvPhase = SupervisedPhase.Stalled
+        SupvResult = 0L
+    }
+
+/// Whether `ticket` names this delivered, unanswered trap of a caller that still exists,
+/// on an endpoint that is still live. A ticket alone never selects a trap.
+let private supvAdmits (call: SupervisedCall) (ticket: int64) : bool =
+    call.SupvTicket = ticket &&
+    (match call.SupvPhase with
+     | SupervisedPhase.Delivered -> true
+     | _ -> false) &&
+    call.SupvCaller.Alive &&
+    call.SupvCaller.Generation = call.SupvCallerGeneration &&
+    supervisorEndpointActive call.SupvEndpoint
+
+/// The only way to answer a trap, and at most once. Anything else (stale, duplicate,
+/// undelivered, other endpoint) is counted and has no other effect.
+let private supvConsume (ep: SupervisorEndpoint) (pending: SupervisedCall option) (ticket: int64) (result: int64) : bool =
+    match pending with
+    | Some call when supvAdmits call ticket ->
+        call.SupvResult <- result
+        call.SupvPhase <- SupervisedPhase.Replied
+        true
+    | _ ->
+        ep.SupvRejected <- ep.SupvRejected + 1L
+        false
+
+let private supervisionLive (binding: SupervisionBinding option) : bool =
+    match binding with
+    | None -> true
+    | Some b -> supervisorEndpointActive b.SupvBoundTo
+
+/// Whether something carrying `subject` may live under a domain carrying `target`.
+/// An unsupervised target admits anything, because the subject keeps its own binding.
+/// A supervised target admits only what it could itself have derived. The relation is
+/// transitive, so checking a subtree's root covers the whole subtree.
+let private supervisionAdmits (target: SupervisionBinding option) (subject: SupervisionBinding option) : bool =
+    match target with
+    | None -> true
+    | Some t ->
+        match subject with
+        | None -> false
+        | Some s ->
+            (t.SupvRights.SupvChooseBroker || sameEndpoint t.SupvBoundTo s.SupvBoundTo) &&
+            (t.SupvRights.SupvChooseBroker || not s.SupvRights.SupvChooseBroker)
+
+let private supvNextSubjectId (binding: SupervisionBinding option) : int64 =
+    match binding with
+    | None -> 0L
+    | Some b ->
+        let id = b.SupvBoundTo.SupvNextSubject
+        b.SupvBoundTo.SupvNextSubject <- id + 1L
+        id
+
 /// Create a root capability domain with full rights and explicit thread budget.
 let createRootWithThreads (memBudgetPages: int) (maxProcesses: int) (maxThreads: int) : Domain =
     {
@@ -505,6 +947,7 @@ let createRootWithThreads (memBudgetPages: int) (maxProcesses: int) (maxThreads:
         Processes = ResizeArray<UserProc>()
         SharedRegions = ResizeArray<SharedRegion>()
         Mark = 0
+        Supervision = None
 #if !HOST_TEST
         Gate = None
 #endif
@@ -531,16 +974,17 @@ let createRootWithGate (gate: Ring3Gate) (memBudgetPages: int) (maxProcesses: in
     root
 #endif
 
-/// Strictly carve a child domain's page, process, and thread budgets and attenuated
-/// rights out of `parent`.
-let deriveWithThreads
+let private deriveBound
     (parent: Domain)
     (memPages: int)
     (maxProcesses: int)
     (maxThreads: int)
     (rights: DomainRights)
+    (binding: SupervisionBinding option)
     : Result<Domain, UserProcessError> =
     if not (domainChainActive parent) then Error Revoked
+    elif not (supervisionLive binding) then Error Revoked
+    elif not (supervisionAdmits parent.Supervision binding) then Error Denied
     elif not parent.Rights.CanDerive then Error Denied
     elif not (rightsAttenuated parent.Rights rights) then Error Denied
     elif memPages < 0 || maxProcesses < 0 || maxThreads < 0 then Error Denied
@@ -563,6 +1007,7 @@ let deriveWithThreads
             Processes = ResizeArray<UserProc>()
             SharedRegions = ResizeArray<SharedRegion>()
             Mark = 0
+            Supervision = binding
 #if !HOST_TEST
             Gate = parent.Gate
 #endif
@@ -572,6 +1017,51 @@ let deriveWithThreads
         parent.UsedThreads <- parent.UsedThreads + maxThreads
         parent.Children.Add child
         Ok child
+
+/// Strictly carve a child domain's page, process, and thread budgets and attenuated
+/// rights out of `parent`. Any supervision binding is inherited unchanged.
+let deriveWithThreads
+    (parent: Domain)
+    (memPages: int)
+    (maxProcesses: int)
+    (maxThreads: int)
+    (rights: DomainRights)
+    : Result<Domain, UserProcessError> =
+    deriveBound parent memPages maxProcesses maxThreads rights parent.Supervision
+
+/// Derive a child whose every process traps its SYSCALLs to `endpoint`. The binding is in
+/// place before the child is published. A supervised parent may only keep its own endpoint
+/// (with equal or fewer supervision rights) unless it holds `SupvChooseBroker`.
+let deriveSupervisedWithThreads
+    (parent: Domain)
+    (memPages: int)
+    (maxProcesses: int)
+    (maxThreads: int)
+    (rights: DomainRights)
+    (endpoint: SupervisorEndpoint)
+    (supervision: SupervisionRights)
+    : Result<Domain, UserProcessError> =
+    let binding = { SupvBoundTo = endpoint; SupvRights = supervision }
+    deriveBound parent memPages maxProcesses maxThreads rights (Some binding)
+
+/// `deriveSupervisedWithThreads` with the same default thread budget as `derive`.
+let deriveSupervised
+    (parent: Domain)
+    (memPages: int)
+    (maxProcesses: int)
+    (rights: DomainRights)
+    (endpoint: SupervisorEndpoint)
+    (supervision: SupervisionRights)
+    : Result<Domain, UserProcessError> =
+    let remaining = max 0 (parent.MaxThreads - parent.UsedThreads)
+    let threads = min (max 1 (maxProcesses * 8)) remaining
+    deriveSupervisedWithThreads parent memPages maxProcesses threads rights endpoint supervision
+
+/// Supervision rights held by `d`, or None when it is unsupervised.
+let domainSupervisionRights (d: Domain) : SupervisionRights option =
+    match d.Supervision with
+    | None -> None
+    | Some b -> Some b.SupvRights
 
 /// Strictly carve a child domain's budget and attenuated rights out of `parent`.
 /// Defaults `maxThreads` to `max 1 (maxProcesses * 8)`, capped to parent's remaining thread budget.
@@ -637,6 +1127,22 @@ let private sharedRegionDecRef (sr: SharedRegion) : unit =
         if sr.Owner.Active then
             sr.Owner.UsedPages <- sr.Owner.UsedPages - sr.Pages
 
+#if !HOST_TEST
+/// The cell that accounts for this process's pages, or none unless it is a delegated child.
+let private accountCell (sb: UserProc) : SupervisionCell =
+    match sb.Supervision with
+    | None -> noCell
+    | Some binding ->
+        match binding.SupvBoundTo.SupvDelivery with
+        | ToHolder delegation -> delegation.DelegatedBy.LeaseCell
+        | ToMailbox _ -> noCell
+
+let private freeThreadState (th: UserThread) : unit =
+    if th.HwState <> kptrNull then
+        if pageTryFreeK th.HwState then cellAdd (accountCell th.UserProc) cellPagesFreed 1
+        th.HwState <- kptrNull
+#endif
+
 /// Free a user process's backing pages, kill all live threads, bump generation, and mark it dead.
 /// Does NOT touch owner accounting (except releasing shared-region refs when their last ref drops).
 let private reapProcessPages (sb: UserProc) : int =
@@ -649,8 +1155,15 @@ let private reapProcessPages (sb: UserProc) : int =
         sb.InFaultUpcall <- false
         for s = 0 to sigTableSize - 1 do
             sb.SigHandlers.[s] <- emptySigAction
+        for i = 0 to sb.SupvEndpoints.Count - 1 do
+            revokeSupervisorEndpoint sb.SupvEndpoints.[i]
+        sb.SupvEndpoints.Clear()
+        supvAbort sb.SupvPending
+        sb.SupvPending <- None
         for i = 0 to sb.Threads.Count - 1 do
             let th = sb.Threads.[i]
+            supvAbort th.SupvPending
+            th.SupvPending <- None
             match th.State with
             | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
                 th.State <- ThreadState.Killed
@@ -660,9 +1173,7 @@ let private reapProcessPages (sb: UserProc) : int =
                 th.InSignalFrame <- false
             | ThreadState.Exited _ | ThreadState.Killed -> ()
 #if !HOST_TEST
-            if th.HwState <> kptrNull then
-                pageFreeK th.HwState
-                th.HwState <- kptrNull
+            freeThreadState th
 #endif
         let killedThreads = sb.LiveThreadCount
         sb.LiveThreadCount <- 0
@@ -699,7 +1210,11 @@ let private reapProcessPages (sb: UserProc) : int =
                             pageFreeK r.Frames.[p]
                             r.Frames.[p] <- kptrNull
                 r.CommittedPages <- 0
-            umFreeUserTable sb.Root 4
+            let entries = releaseUserEntries sb.Root 4
+            let root = if pageTryFreeK sb.Root then 1 else 0
+            let cell = accountCell sb
+            cellAdd cell cellRootsFreed root
+            cellAdd cell cellPagesFreed (entries + root)
             sb.Root <- kptrNull
         if sb.State <> kptrNull then
             pageFreeK sb.State
@@ -775,7 +1290,8 @@ let revokeDomain (d: Domain) : unit =
         | _ -> ()
 
 /// Atomically reparent a live user process to `adopt.Target`, transferring page, user process,
-/// and live-thread budget accounting away from the old domain.
+/// and live-thread budget accounting away from the old domain. The process keeps its own
+/// supervision binding; a supervised target rejects anything it could not have derived.
 let reparentProcess (sb: UserProc) (adopt: AdoptCap) : Result<unit, UserProcessError> =
     if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
     elif not (checkAdoptLive adopt) then Error Revoked
@@ -784,6 +1300,7 @@ let reparentProcess (sb: UserProc) (adopt: AdoptCap) : Result<unit, UserProcessE
     elif sameDomain sb.Owner adopt.Target then
         if adopt.SingleUse then adopt.Used <- true
         Ok ()
+    elif not (supervisionAdmits adopt.Target.Supervision sb.Supervision) then Error Denied
     elif sb.PageCount > adopt.Target.MemBudgetPages - adopt.Target.UsedPages then Error BudgetExceeded
     elif 1 > adopt.Target.MaxProcesses - adopt.Target.UsedProcesses then Error ProcessLimitExceeded
     elif sb.LiveThreadCount > adopt.Target.MaxThreads - adopt.Target.UsedThreads then Error BudgetExceeded
@@ -821,6 +1338,7 @@ let reparentDomain (child: Domain) (adopt: AdoptCap) : Result<unit, UserProcessE
         if alreadyChild then
             if adopt.SingleUse then adopt.Used <- true
             Ok ()
+        elif not (supervisionAdmits adopt.Target.Supervision child.Supervision) then Error Denied
         elif child.MemBudgetPages > adopt.Target.MemBudgetPages - adopt.Target.UsedPages then Error BudgetExceeded
         elif child.MaxProcesses > adopt.Target.MaxProcesses - adopt.Target.UsedProcesses then Error ProcessLimitExceeded
         elif child.MaxThreads > adopt.Target.MaxThreads - adopt.Target.UsedThreads then Error BudgetExceeded
@@ -1227,6 +1745,42 @@ let private validateSpawnSpec
             let totalPages = if stackCovered then segPages else segPages + 1
             Ok (struct (stackCovered, totalPages))
 
+/// Record a constructed process in `d` and charge it. The caller has checked the budgets.
+let private publishProcess (d: Domain) (regions: ResizeArray<Region>) (entryVa: int64) (stackVa: int64)
+                           (pageCount: int) (root: KernelPage) (state: KernelPage) : UserProc =
+    let sb = {
+        Generation = 1L
+        Owner = d
+        Regions = regions
+        EntryVa = entryVa
+        StackVa = stackVa
+        PageCount = pageCount
+        Alive = true
+        Running = false
+        InSyscall = false
+        Mark = 0
+        Threads = ResizeArray<UserThread>()
+        NextThreadId = 1
+        LiveThreadCount = 0
+        FaultUpcallVa = None
+        InFaultUpcall = false
+        SigHandlers = Array.create sigTableSize emptySigAction
+        Supervision = d.Supervision
+        SupvSubjectId = supvNextSubjectId d.Supervision
+        SupvPending = None
+        SupvEndpoints = ResizeArray<SupervisorEndpoint>()
+#if !HOST_TEST
+        Root = root
+        State = state
+        Gate = d.Gate
+        SyncedSupervisorEpoch = pageKernelMapEpoch
+#endif
+    }
+    d.UsedPages <- d.UsedPages + pageCount
+    d.UsedProcesses <- d.UsedProcesses + 1
+    d.Processes.Add sb
+    sb
+
 /// Spawn an isolated ring-3 user process charged against `d`.
 let spawn
     (d: Domain)
@@ -1236,6 +1790,7 @@ let spawn
     : Result<UserProc, UserProcessError> =
     if not (domainChainActive d) then Error Revoked
     elif not d.Rights.CanSpawn then Error Denied
+    elif not (supervisionLive d.Supervision) then Error Revoked
     else
         match validateSpawnSpec segments entryVa stackVa with
         | Error e -> Error e
@@ -1290,28 +1845,7 @@ let spawn
                         HostPages = [| Array.zeroCreate<byte> pageSize |]
                         LazyHostPages = ResizeArray<struct (int * byte[])>()
                     }
-                let sb = {
-                    Generation = 1L
-                    Owner = d
-                    Regions = regions
-                    EntryVa = entryVa
-                    StackVa = stackVa
-                    PageCount = totalPages
-                    Alive = true
-                    Running = false
-                    InSyscall = false
-                    Mark = 0
-                    Threads = ResizeArray<UserThread>()
-                    NextThreadId = 1
-                    LiveThreadCount = 0
-                    FaultUpcallVa = None
-                    InFaultUpcall = false
-                    SigHandlers = Array.create sigTableSize emptySigAction
-                }
-                d.UsedPages <- d.UsedPages + totalPages
-                d.UsedProcesses <- d.UsedProcesses + 1
-                d.Processes.Add sb
-                Ok sb
+                Ok (publishProcess d regions entryVa stackVa totalPages noPage noPage)
 #else
                 let root = umTryCreateAddressSpace ()
                 if root = kptrNull then Error BackendError
@@ -1399,32 +1933,7 @@ let spawn
                         else
                             let sp = stackVa + pageSize64 - 8L
                             umInitState state (paddrOfKva root) (entryVa * 1L<userva>) sp 0L
-                            let sb = {
-                                Generation = 1L
-                                Owner = d
-                                Regions = regions
-                                EntryVa = entryVa
-                                StackVa = stackVa
-                                PageCount = totalPages
-                                Alive = true
-                                Running = false
-                                InSyscall = false
-                                Mark = 0
-                                Threads = ResizeArray<UserThread>()
-                                NextThreadId = 1
-                                LiveThreadCount = 0
-                                FaultUpcallVa = None
-                                InFaultUpcall = false
-                                SigHandlers = Array.create sigTableSize emptySigAction
-                                Root = root
-                                State = state
-                                Gate = d.Gate
-                                SyncedSupervisorEpoch = pageKernelMapEpoch
-                            }
-                            d.UsedPages <- d.UsedPages + totalPages
-                            d.UsedProcesses <- d.UsedProcesses + 1
-                            d.Processes.Add sb
-                            Ok sb
+                            Ok (publishProcess d regions entryVa stackVa totalPages root state)
 #endif
 
 // ---- Region & guest memory access ------------------------------------------
@@ -1887,11 +2396,14 @@ let sealRegionRx (sb: UserProc) (regionId: int) : Result<unit, UserProcessError>
 
 // ---- Refcounted shared-frame dual-VA mappings (strict W^X) ----------------
 
+/// Physical identity: `a` and `b` are one record iff flipping `a.HandleLive` changes
+/// `b.HandleLive` from its own prior value (distinct records may hold different values).
 let private sameShared (a: SharedRegion) (b: SharedRegion) : bool =
-    let saved = a.HandleLive
-    a.HandleLive <- not saved
-    let same = b.HandleLive = a.HandleLive
-    a.HandleLive <- saved
+    let savedA = a.HandleLive
+    let savedB = b.HandleLive
+    a.HandleLive <- not savedA
+    let same = b.HandleLive <> savedB
+    a.HandleLive <- savedA
     same
 
 let private findSharedIndex (owner: Domain) (sr: SharedRegion) : int =
@@ -2151,11 +2663,36 @@ let simulateFaultDelivery (sb: UserProc) (faultLocation: int64) (errorCode: int6
 
 // ---- Multi-thread shared CR3 & futex wait/wake -----------------------------
 
+let private publishThread (sb: UserProc) (entryVa: int64) (stackVa: int64) (arg0: int64) (hwState: KernelPage) : UserThread =
+    let th = {
+        Id = sb.NextThreadId
+        UserProc = sb
+        Generation = sb.Generation
+        EntryVa = entryVa
+        StackVa = stackVa
+        Arg0 = arg0
+        FsBase = 0L
+        State = ThreadState.Ready
+        PendingSignals = 0L
+        SignalMask = 0L
+        InSignalFrame = false
+        SupvPending = None
+#if !HOST_TEST
+        HwState = hwState
+#endif
+    }
+    sb.NextThreadId <- sb.NextThreadId + 1
+    sb.Threads.Add th
+    sb.LiveThreadCount <- sb.LiveThreadCount + 1
+    sb.Owner.UsedThreads <- sb.Owner.UsedThreads + 1
+    th
+
 /// Spawn a new thread sharing `sb`'s address space (CR3), charging `sb.Owner.UsedThreads`.
 /// Validates `entryVa` is executable and `stackVa` is 16-byte aligned and writable.
 /// On kernel builds, allocates and initializes a private hardware register state page.
 let spawnThread (sb: UserProc) (entryVa: int64) (stackVa: int64) (arg0: int64) : Result<UserThread, UserProcessError> =
     if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif not (supervisionLive sb.Supervision) then Error Revoked
     elif sb.Owner.UsedThreads >= sb.Owner.MaxThreads then Error BudgetExceeded
     elif not (isExecutableVa sb entryVa) then Error InvalidAddress
     elif (stackVa &&& 15L) <> 0L || not (isWritableVa sb stackVa) then Error InvalidAddress
@@ -2167,44 +2704,9 @@ let spawnThread (sb: UserProc) (entryVa: int64) (stackVa: int64) (arg0: int64) :
             if thState = kptrNull then Error BackendError
             else
                 umInitState thState (paddrOfKva sb.Root) (entryVa * 1L<userva>) stackVa arg0
-                let th = {
-                    Id = sb.NextThreadId
-                    UserProc = sb
-                    Generation = sb.Generation
-                    EntryVa = entryVa
-                    StackVa = stackVa
-                    Arg0 = arg0
-                    FsBase = 0L
-                    State = ThreadState.Ready
-                    PendingSignals = 0L
-                    SignalMask = 0L
-                    InSignalFrame = false
-                    HwState = thState
-                }
-                sb.NextThreadId <- sb.NextThreadId + 1
-                sb.Threads.Add th
-                sb.LiveThreadCount <- sb.LiveThreadCount + 1
-                sb.Owner.UsedThreads <- sb.Owner.UsedThreads + 1
-                Ok th
+                Ok (publishThread sb entryVa stackVa arg0 thState)
 #else
-        let th = {
-            Id = sb.NextThreadId
-            UserProc = sb
-            Generation = sb.Generation
-            EntryVa = entryVa
-            StackVa = stackVa
-            Arg0 = arg0
-            FsBase = 0L
-            State = ThreadState.Ready
-            PendingSignals = 0L
-            SignalMask = 0L
-            InSignalFrame = false
-        }
-        sb.NextThreadId <- sb.NextThreadId + 1
-        sb.Threads.Add th
-        sb.LiveThreadCount <- sb.LiveThreadCount + 1
-        sb.Owner.UsedThreads <- sb.Owner.UsedThreads + 1
-        Ok th
+        Ok (publishThread sb entryVa stackVa arg0 noPage)
 #endif
 
 /// Set a live thread's x86-64 `%fs` TLS base (MSR 0xC0000100).
@@ -2228,11 +2730,11 @@ let exitThread (th: UserThread) (code: int64) : unit =
     match th.State with
     | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
         th.State <- ThreadState.Exited code
+        supvAbort th.SupvPending
+        th.SupvPending <- None
         th.FsBase <- 0L
 #if !HOST_TEST
-        if th.HwState <> kptrNull then
-            pageFreeK th.HwState
-            th.HwState <- kptrNull
+        freeThreadState th
 #endif
         let sb = th.UserProc
         if sb.LiveThreadCount > 0 then
@@ -2798,6 +3300,627 @@ let tryDeliverPendingSignal (sb: UserProc) (th: UserThread) (ctx: UContext) : Re
                     th.PendingSignals <- th.PendingSignals &&& ~~~(1L <<< picked)
                     Ok (Some entryCtx)
 
+// ---- Syscall supervision: broker mailbox -----------------------------------
+//
+// One page in the broker, little-endian:
+//   +0    u64 magic "RBTSUPV1"
+//   +8    u64 mailbox VA
+//   +16   u64 request ticket (0 = idle)
+//   +24   i64 subject id     (kernel-assigned, unique per endpoint)
+//   +32   i64 subject process generation
+//   +40   i64 thread id      (0 = the process's main register state)
+//   +48   16 reserved zero bytes
+//   +64   208-byte UContext after SYSCALL: every user GPR, RIP, RSP, sanitized RFLAGS.
+//         Linux args are RDI RSI RDX R10 R8 R9; the Windows veneer passes R10 RDX R8 R9.
+//         RCX/R11 hold the architectural SYSCALL clobbers.
+//   +512  u64 reply ticket   (the broker stores this last; the kernel zeroes it)
+//   +520  i64 reply RAX
+//
+// The page is only touched while the broker is stopped, so the kernel's writes are atomic
+// to it. Only the reply ticket and RAX are read back, never an address or an identity.
+
+[<Literal>]
+let supervisorMailboxMagic = 0x5242545355505631L // "RBTSUPV1"
+[<Literal>]
+let supvRequestTicketOff = 16
+[<Literal>]
+let supvSubjectOff = 24
+[<Literal>]
+let supvGenerationOff = 32
+[<Literal>]
+let supvThreadOff = 40
+[<Literal>]
+let supvContextOff = 64
+[<Literal>]
+let supvReplyTicketOff = 512
+[<Literal>]
+let supvReplyValueOff = 520
+[<Literal>]
+let private supvFrameBytes = 528
+[<Literal>]
+let private supvQueueLimit = 64
+[<Literal>]
+let private supvEndpointLimit = 16
+
+let private endpointUsesMailbox (ep: SupervisorEndpoint) (va: int64) : bool =
+    match ep.SupvDelivery with
+    | ToMailbox (_, _, mailboxVa) -> mailboxVa = va
+    | ToHolder _ -> false
+
+/// Create an endpoint delivering to the private RW page at `mailboxVa` in `broker`.
+/// The broker must be stopped. The page is overwritten.
+let createSupervisorEndpoint (broker: UserProc) (mailboxVa: int64) : Result<SupervisorEndpoint, UserProcessError> =
+    if not broker.Alive || not (domainChainActive broker.Owner) then Error Revoked
+    elif broker.Running && not broker.InSyscall then Error Denied
+    elif (mailboxVa &&& pageMask) <> 0L then Error InvalidAddress
+    else
+        let rIdx = findRegionForVa broker mailboxVa
+        if rIdx < 0 then Error InvalidAddress
+        elif broker.Regions.[rIdx].Kind <> PrivateRwNx || not (isWritableVa broker mailboxVa) then Error Denied
+        else
+            let mutable taken = false
+            let mutable i = broker.SupvEndpoints.Count - 1
+            while i >= 0 do
+                let other = broker.SupvEndpoints.[i]
+                if not other.SupvLive then broker.SupvEndpoints.RemoveAt i
+                elif endpointUsesMailbox other mailboxVa then taken <- true
+                i <- i - 1
+            if taken then Error AlreadyExists
+            elif broker.SupvEndpoints.Count >= supvEndpointLimit then Error BudgetExceeded
+            else
+                let page = Array.zeroCreate<byte> pageSize
+                putSigI64LE page 0 supervisorMailboxMagic
+                putSigI64LE page 8 mailboxVa
+                match writeGuest broker mailboxVa page 0 pageSize with
+                | Error e -> Error e
+                | Ok () ->
+                    let ep = newEndpoint (ToMailbox (broker, broker.Generation, mailboxVa))
+                    broker.SupvEndpoints.Add ep
+                    Ok ep
+
+/// Answer the call currently delivered to a mailbox, freeing it for the next one.
+let private supvComplete (ep: SupervisorEndpoint) (ticket: int64) (result: int64) : bool =
+    if supvConsume ep ep.SupvInFlight ticket result then
+        ep.SupvInFlight <- None
+        true
+    else false
+
+let private supvDrainReply (ep: SupervisorEndpoint) (broker: UserProc) (mailboxVa: int64) : unit =
+    let buf = Array.zeroCreate<byte> 16
+    let replyVa = mailboxVa + int64 supvReplyTicketOff
+    match readGuest broker replyVa buf 0 16 with
+    | Error _ -> revokeSupervisorEndpoint ep
+    | Ok () ->
+        let ticket = getSigI64LE buf 0
+        if ticket <> 0L then
+            let result = getSigI64LE buf 8
+            match writeGuest broker replyVa (Array.zeroCreate<byte> 16) 0 16 with
+            | Error _ -> revokeSupervisorEndpoint ep
+            | Ok () -> supvComplete ep ticket result |> ignore
+
+let private supvIsAborted (call: SupervisedCall) : bool =
+    match call.SupvPhase with
+    | SupervisedPhase.Aborted -> true
+    | _ -> false
+
+let private supvPublishNext (ep: SupervisorEndpoint) (broker: UserProc) (mailboxVa: int64) : unit =
+    match ep.SupvInFlight with
+    | Some _ -> ()
+    | None ->
+        while ep.SupvQueue.Count > 0 && supvIsAborted ep.SupvQueue.[0] do
+            ep.SupvQueue.RemoveAt 0
+        if ep.SupvQueue.Count > 0 then
+            let call = ep.SupvQueue.[0]
+            let frame = Array.zeroCreate<byte> supvFrameBytes
+            putSigI64LE frame 0 supervisorMailboxMagic
+            putSigI64LE frame 8 mailboxVa
+            putSigI64LE frame supvRequestTicketOff call.SupvTicket
+            putSigI64LE frame supvSubjectOff call.SupvCaller.SupvSubjectId
+            putSigI64LE frame supvGenerationOff call.SupvCallerGeneration
+            putSigI64LE frame supvThreadOff (int64 call.SupvThreadId)
+            match call.SupvContext with
+            | Some context -> Array.blit (encodeUContext context) 0 frame supvContextOff ucontextSize
+            | None -> ()
+            match writeGuest broker mailboxVa frame 0 supvFrameBytes with
+            | Error _ -> revokeSupervisorEndpoint ep
+            | Ok () ->
+                ep.SupvQueue.RemoveAt 0
+                call.SupvPhase <- SupervisedPhase.Delivered
+                ep.SupvInFlight <- Some call
+                ep.SupvPublishedTicket <- call.SupvTicket
+        elif ep.SupvPublishedTicket <> 0L then
+            let ticketVa = mailboxVa + int64 supvRequestTicketOff
+            match writeGuest broker ticketVa (Array.zeroCreate<byte> 8) 0 8 with
+            | Error _ -> revokeSupervisorEndpoint ep
+            | Ok () -> ep.SupvPublishedTicket <- 0L
+
+/// Drain the broker's reply and deliver the next queued call. A no-op while the broker is
+/// mid-run in another host fiber; its own resume loop then services the mailbox. The resume
+/// paths call this automatically, so hosts need it only to force progress. A lease holder
+/// is called synchronously and has nothing to drain.
+let serviceSupervisorEndpoint (ep: SupervisorEndpoint) : unit =
+    if ep.SupvLive then
+        if not (supervisorEndpointActive ep) then revokeSupervisorEndpoint ep
+        else
+            match ep.SupvDelivery with
+            | ToMailbox (broker, _, mailboxVa) ->
+                if not broker.Running || broker.InSyscall then
+                    supvDrainReply ep broker mailboxVa
+                    if ep.SupvLive then supvPublishNext ep broker mailboxVa
+            | ToHolder _ -> ()
+
+/// Trusted-host reply for the call in flight on `ep`. The ticket is single-use.
+let replySupervisedCall (ep: SupervisorEndpoint) (ticket: int64) (result: int64) : Result<unit, UserProcessError> =
+    if not (supervisorEndpointActive ep) then Error Revoked
+    elif not (supvComplete ep ticket result) then Error Denied
+    else
+        serviceSupervisorEndpoint ep
+        Ok ()
+
+/// Ticket of the call delivered to the broker and not yet answered.
+let supervisorInFlightTicket (ep: SupervisorEndpoint) : int64 option =
+    match ep.SupvInFlight with
+    | Some call -> Some call.SupvTicket
+    | None -> None
+
+/// Number of replies rejected as stale, duplicate, or belonging elsewhere.
+let supervisorRejectedReplies (ep: SupervisorEndpoint) : int64 = ep.SupvRejected
+
+let private supvIsPending (pending: SupervisedCall option) : bool =
+    match pending with
+    | Some _ -> true
+    | None -> false
+
+/// Tells a supervision stop apart from a timer `Preempted`: true from the trapped SYSCALL
+/// until the resume that returns its `SyscallReturn`.
+let supervisionPending (sb: UserProc) : bool = supvIsPending sb.SupvPending
+let supervisionPendingThread (th: UserThread) : bool = supvIsPending th.SupvPending
+
+let private supvEnqueue (call: SupervisedCall) : unit =
+    let ep = call.SupvEndpoint
+    if ep.SupvQueue.Count >= supvQueueLimit then
+        let mutable i = ep.SupvQueue.Count - 1
+        while i >= 0 do
+            if supvIsAborted ep.SupvQueue.[i] then ep.SupvQueue.RemoveAt i
+            i <- i - 1
+    if ep.SupvQueue.Count < supvQueueLimit then
+        call.SupvPhase <- SupervisedPhase.Queued
+        ep.SupvQueue.Add call
+
+let private supvSubmit (binding: SupervisionBinding) (sb: UserProc) (threadId: int) (ctx: UContext) : SupervisedCall =
+    let ep = binding.SupvBoundTo
+    let call = supvIssue ep ep.SupvNextTicket sb threadId trapSyscall (Some ctx)
+    if supervisorEndpointActive ep then
+        supvEnqueue call
+        serviceSupervisorEndpoint ep
+    call
+
+let private supvDeadStop : UserProcessStop = Faulted (supervisionFaultVector, 0L, 0L)
+
+let private supvStopAfterSubmit (call: SupervisedCall) : UserProcessStop =
+    if supervisorEndpointActive call.SupvEndpoint then Preempted else supvDeadStop
+
+[<RequireQualifiedAccess>]
+type private SupvEntry =
+    | Run
+    | Blocked
+    | Complete of int64
+    | Dead
+
+/// Decide whether a register state may enter ring 3. An accepted reply completes even if
+/// the broker has died since; otherwise a dead endpoint stops the subject for good.
+let private supvEnter (sb: UserProc) (pending: SupervisedCall option) : SupvEntry =
+    match sb.Supervision with
+    | None -> SupvEntry.Run
+    | Some b ->
+        let ep = b.SupvBoundTo
+        match pending with
+        | None -> if supervisorEndpointActive ep then SupvEntry.Run else SupvEntry.Dead
+        | Some call ->
+            match call.SupvPhase with
+            | SupervisedPhase.Replied -> ()
+            | SupervisedPhase.Stalled when supervisorEndpointActive ep ->
+                serviceSupervisorEndpoint ep
+                supvEnqueue call
+                serviceSupervisorEndpoint ep
+            | _ -> serviceSupervisorEndpoint ep
+            match call.SupvPhase with
+            | SupervisedPhase.Replied -> SupvEntry.Complete call.SupvResult
+            | _ -> if supervisorEndpointActive ep then SupvEntry.Blocked else SupvEntry.Dead
+
+#if !HOST_TEST
+/// Service every endpoint of a broker that is between ring-3 dispatches.
+let private supvServiceStopped (sb: UserProc) : unit =
+    if sb.SupvEndpoints.Count > 0 then
+        let wasInSyscall = sb.InSyscall
+        sb.InSyscall <- true
+        for i = 0 to sb.SupvEndpoints.Count - 1 do
+            serviceSupervisorEndpoint sb.SupvEndpoints.[i]
+        sb.InSyscall <- wasInSyscall
+#endif
+
+// ---- Delegated children: synchronous supervision ----------------------------
+//
+// The holder of a lease executes an address space that something else mapped. Each delegated
+// target gets one process with a fresh, empty root; the holder decides what that root
+// borrows. A thread's SYSCALL or fault stops it and hands the holder a one-shot ticket, under
+// the same endpoint rules as a mailbox call. Nothing here interprets registers or images.
+
+/// Start supervising with `lease`, which now belongs to the result. The children together
+/// cannot exceed the owner's child and thread budgets, nor the pages those admit.
+let openDelegatedSupervisor (lease: SupervisionLease) : DelegatedSupervisor =
+    let cell = lease.LeaseCell
+    let children = if cellUsable cell then int (cellGet cell cellMaxChildren) else 0
+    let threads = if cellUsable cell then int (cellGet cell cellMaxThreads) else 0
+    let pages = children * delegatedRootPages + threads * delegatedThreadPages
+    { HolderLease = lease; HolderDomain = createRootWithThreads pages children threads }
+
+let delegatedChildLimit (supervisor: DelegatedSupervisor) : int = supervisor.HolderDomain.MaxProcesses
+
+/// Pages reserved by the children not yet torn down, and the most they can reserve.
+let delegatedSupervisorPages (supervisor: DelegatedSupervisor) : struct (int * int) =
+    struct (supervisor.HolderDomain.UsedPages, supervisor.HolderDomain.MemBudgetPages)
+
+/// Kill every remaining child, then drop the lease.
+let closeDelegatedSupervisor (supervisor: DelegatedSupervisor) : unit =
+    revokeDomain supervisor.HolderDomain
+    releaseSupervisionLease supervisor.HolderLease
+
+/// Create the one process that may execute `target`, in a fresh root that it owns. Denied
+/// unless the owner currently delegates exactly that address space to this holder.
+let spawnDelegatedChild (supervisor: DelegatedSupervisor) (target: KernelPage) : Result<DelegatedChild, UserProcessError> =
+    let cell = supervisor.HolderLease.LeaseCell
+    let slot = cellFind cell slotTarget (pageWord target)
+    if slot < 0 then Error Denied
+    elif cellGet cell (cellSlot slot slotClaimed) <> 0L then Error AlreadyExists
+    else
+        let endpoint =
+            newEndpoint (ToHolder { DelegatedBy = supervisor.HolderLease
+                                    DelegatedSlot = slot
+                                    DelegatedSerial = cellGet cell (cellSlot slot slotSerial) })
+        let threads = int (cellGet cell (cellSlot slot slotThreads))
+        let rights : DomainRights = { CanDerive = false; CanSpawn = false; CanHandover = false }
+        let pages = delegatedRootPages + threads * delegatedThreadPages
+        match deriveSupervisedWithThreads supervisor.HolderDomain pages 1 threads rights endpoint { SupvChooseBroker = false } with
+        | Error e -> Error e
+        | Ok domain ->
+#if HOST_TEST
+            let root : KernelPage = 1L
+#else
+            let root : KernelPage = umTryCreateAddressSpace ()
+#endif
+            if root = noPage then
+                revokeDomain domain
+                Error BackendError
+            else
+                cellSet cell (cellSlot slot slotClaimed) 1L
+                cellAdd cell cellRootsCharged 1
+                cellAdd cell cellPagesCharged delegatedRootPages
+                let sb = publishProcess domain (ResizeArray<Region>()) 0L 0L delegatedRootPages root noPage
+                Ok { ChildDomain = domain; ChildProcess = sb; ChildEndpoint = endpoint }
+
+/// False once the owner has withdrawn the target, or the child has been revoked.
+let delegatedChildLive (child: DelegatedChild) : bool =
+    supervisorEndpointActive child.ChildEndpoint && child.ChildProcess.Alive
+
+/// Pages this child's root and threads own now, and their ceiling. Tables or frames the
+/// holder installs in the root itself are the holder's to bound.
+let delegatedChildPages (child: DelegatedChild) : struct (int * int) =
+    struct (child.ChildDomain.UsedPages, child.ChildDomain.MemBudgetPages)
+
+let private chargeDelegatedThread (sb: UserProc) (pages: int) : unit =
+    sb.PageCount <- sb.PageCount + pages
+    sb.Owner.UsedPages <- sb.Owner.UsedPages + pages
+
+/// The owner's serial for this child's target. Identifies it to the owner; grants nothing.
+let delegatedChildSerial (child: DelegatedChild) : int64 =
+    match child.ChildEndpoint.SupvDelivery with
+    | ToHolder delegation -> delegation.DelegatedSerial
+    | ToMailbox _ -> 0L
+
+/// Revoke the endpoint, kill every thread and free the child's root. Anything the root
+/// borrowed must be marked as a loan. A target still delegated may be claimed again.
+let revokeDelegatedChild (child: DelegatedChild) : unit =
+    let ep = child.ChildEndpoint
+    if ep.SupvLive then
+        match ep.SupvDelivery with
+        | ToHolder delegation when delegationLive delegation ->
+            cellSet delegation.DelegatedBy.LeaseCell (cellSlot delegation.DelegatedSlot slotClaimed) 0L
+        | _ -> ()
+        revokeSupervisorEndpoint ep
+        revokeDomain child.ChildDomain
+
+/// Add a thread within the child's budget. Its registers are blank until the holder loads
+/// them.
+let spawnDelegatedThread (child: DelegatedChild) : Result<DelegatedThread, UserProcessError> =
+    let sb = child.ChildProcess
+    if not (delegatedChildLive child) || not (domainChainActive sb.Owner) then Error Revoked
+    elif sb.Owner.UsedThreads >= sb.Owner.MaxThreads then Error BudgetExceeded
+    elif delegatedThreadPages > sb.Owner.MemBudgetPages - sb.Owner.UsedPages then Error BudgetExceeded
+    else
+#if HOST_TEST
+        chargeDelegatedThread sb delegatedThreadPages
+        Ok { TrappedThread = publishThread sb 0L 0L 0L noPage; TrapEndpoint = child.ChildEndpoint }
+#else
+        let state = umTryNewPage ()
+        if state = kptrNull then Error BackendError
+        else
+            umInitState state (paddrOfKva sb.Root) 0L<userva> 0L 0L
+            chargeDelegatedThread sb delegatedThreadPages
+            cellAdd (accountCell sb) cellPagesCharged delegatedThreadPages
+            Ok { TrappedThread = publishThread sb 0L 0L 0L state; TrapEndpoint = child.ChildEndpoint }
+#endif
+
+/// End one thread, invalidate its ticket and return its budget. Later calls do nothing.
+let retireDelegatedThread (thread: DelegatedThread) : unit =
+    let th = thread.TrappedThread
+    let charged =
+        th.UserProc.Alive &&
+        (match th.State with
+         | ThreadState.Ready | ThreadState.BlockedOnFutex _ -> true
+         | ThreadState.Exited _ | ThreadState.Killed -> false)
+    exitThread th 0L
+    if charged then chargeDelegatedThread th.UserProc (-delegatedThreadPages)
+    let threads = th.UserProc.Threads
+    let mutable i = threads.Count - 1
+    while i >= 0 do
+        if threads.[i].Id = th.Id then threads.RemoveAt i
+        i <- i - 1
+
+/// Whether the thread may enter ring 3: never while a trap is outstanding, nor after
+/// withdrawal or teardown.
+let delegatedThreadRunnable (thread: DelegatedThread) : bool =
+    let th = thread.TrappedThread
+    supervisorEndpointActive thread.TrapEndpoint &&
+    th.UserProc.Alive && th.Generation = th.UserProc.Generation &&
+    not (supvIsPending th.SupvPending) &&
+    (match th.State with
+     | ThreadState.Ready -> true
+     | _ -> false)
+
+/// The arguments of `delegationCurrent` for this thread's target.
+let delegatedThreadLease (thread: DelegatedThread) : struct (SupervisionCell * int * int64) =
+    match thread.TrapEndpoint.SupvDelivery with
+    | ToHolder d -> struct (d.DelegatedBy.LeaseCell, d.DelegatedSlot, d.DelegatedSerial)
+    | ToMailbox _ -> struct (noCell, 0, 0L)
+
+/// Stop a running thread and deliver it to the holder. `nonce` becomes the ticket and must
+/// exceed every earlier one for this child. Returns 0 if the thread could not have been running.
+let private trapDelegated (thread: DelegatedThread) (nonce: int64) (reason: int) : int64 =
+    let ep = thread.TrapEndpoint
+    if nonce < ep.SupvNextTicket || not (delegatedThreadRunnable thread) then 0L
+    else
+        let th = thread.TrappedThread
+        let call = supvIssue ep nonce th.UserProc th.Id reason None
+        call.SupvPhase <- SupervisedPhase.Delivered
+        th.SupvPending <- Some call
+        nonce
+
+/// Stop a running thread on a SYSCALL or a fault; see `trapDelegated`.
+let trapDelegatedThread (thread: DelegatedThread) (nonce: int64) (syscall: bool) : int64 =
+    trapDelegated thread nonce (if syscall then trapSyscall else trapFault)
+
+/// Stop a running thread that neither made a SYSCALL nor faulted; see `trapDelegated`.
+/// Only `reloadDelegatedThread` makes it runnable again.
+let trapDelegatedInterrupt (thread: DelegatedThread) (nonce: int64) : int64 =
+    trapDelegated thread nonce trapInterrupted
+
+/// Whether `ticket` is this thread's outstanding trap. Consumes nothing.
+let delegatedTrapOpen (thread: DelegatedThread) (ticket: int64) : bool =
+    match thread.TrappedThread.SupvPending with
+    | Some call -> supvAdmits call ticket
+    | None -> false
+
+/// Why the thread is stopped. `trapFault` with no trap, which `settleTrap` then rejects.
+let private trapReason (thread: DelegatedThread) : int =
+    match thread.TrappedThread.SupvPending with
+    | Some call -> call.SupvReason
+    | None -> trapFault
+
+let private settleTrap (thread: DelegatedThread) (ticket: int64) (result: int64) : bool =
+    if supvConsume thread.TrapEndpoint thread.TrappedThread.SupvPending ticket result then
+        thread.TrappedThread.SupvPending <- None
+        true
+    else false
+
+/// Answer a SYSCALL with RAX = `result` and make the thread runnable. Consumes the ticket.
+let replyDelegatedTrap (thread: DelegatedThread) (ticket: int64) (result: int64) : bool =
+    if trapReason thread = trapSyscall && settleTrap thread ticket result then
+#if !HOST_TEST
+        kWr64 thread.TrappedThread.HwState 0<bytes> result
+#endif
+        true
+    else false
+
+/// Make a faulted thread runnable at the same instruction. Consumes the ticket.
+let retryDelegatedFault (thread: DelegatedThread) (ticket: int64) : bool =
+    trapReason thread = trapFault && settleTrap thread ticket 0L
+
+/// Make any stopped thread runnable; the holder must load its registers before it runs.
+/// Consumes the ticket.
+let reloadDelegatedThread (thread: DelegatedThread) (ticket: int64) : bool = settleTrap thread ticket 0L
+
+/// Claim the one service that may be performed for a stopped SYSCALL before its reply.
+let takeDelegatedService (thread: DelegatedThread) (ticket: int64) : bool =
+    match thread.TrappedThread.SupvPending with
+    | Some call when call.SupvReason = trapSyscall && not call.SupvServed && supvAdmits call ticket ->
+        call.SupvServed <- true
+        true
+    | _ -> false
+
+// ---- Delegated children: asynchronous supervision decisions -----------------
+//
+// The holder may hand one runnable thread to a worker proc of its own and collect the stop
+// later. They share words: what the holder wants, the job it last submitted, and the job whose
+// stop the worker last published. Jobs count up from 1, so an old stop never matches a new job.
+// These functions decide from sampled words only. The caller supplies the memory ordering.
+
+/// What the holder wants. Only a worker told to run may touch the job's memory.
+/// Hold: there is no job, or it was cancelled.
+[<Literal>]
+let asyncHold = 0L
+[<Literal>]
+let asyncRun = 1L
+[<Literal>]
+let asyncQuit = 2L
+/// The job is only interrupted, and will be run again or cancelled.
+[<Literal>]
+let asyncSuspend = 3L
+
+/// Result of a wait or a collection that must be tried again (EAGAIN).
+[<Literal>]
+let asyncPending = -11L
+
+/// Longest time that either side sleeps before it looks at the shared words again, in us,
+/// while there is a job.
+[<Literal>]
+let asyncParkUs = 500L
+
+[<RequireQualifiedAccess>]
+type AsyncStep =
+    | Execute
+    | Poll      // the thread is inside its own wait for a reply
+    | Park
+    | Quit
+
+/// Whether `job` is the current submission, still wanted and not yet stopped.
+let asyncMayTouch (want: int64) (current: int64) (stopped: int64) (job: int64) : bool =
+    want = asyncRun && job <> 0L && current = job && stopped <> job
+
+/// Whether the owner still delegates `serial` in `slot`, for the worker on any CPU. The owner
+/// may withdraw meanwhile: each word is read once, and a serial is never used again, so a stale
+/// answer is only an old one. Call it only inside a claim, which keeps the holder's lease alive.
+let asyncDelegationCurrent (cell: SupervisionCell) (slot: int) (serial: int64) : bool =
+    not (cellMissing cell) && serial <> 0L && slot >= 0 && slot < cellSlotLimit &&
+    cellGet cell cellLive = 1L && cellGet cell (cellSlot slot slotSerial) = serial
+
+/// Placement bits of the CPUs that may run a worker beside the holder. Never the BSP, bit 0.
+/// Zero means that the worker must share the BSP.
+let asyncPlacement (online: int) (ready: int -> bool) : int =
+    let mutable mask = 0
+    for cpu = 1 to min online 31 - 1 do
+        if ready cpu then mask <- mask ||| (1 <<< cpu)
+    mask
+
+/// What a worker reports before it takes a job. A refused worker exits without running one.
+[<Literal>]
+let asyncStarting = 0L
+[<Literal>]
+let asyncStarted = 1L
+[<Literal>]
+let asyncRefused = 2L
+
+/// Whether a worker placed on `expected`, but running on `actual`, may use its gate.
+/// `gateLocal` is asked only on the right CPU, and never on the BSP.
+let asyncMayDispatch (expected: int) (actual: int) (gateLocal: unit -> bool) : bool =
+    actual = expected && (expected = 0 || gateLocal ())
+
+let asyncWorkerStep (want: int64) (job: int64) (stopped: int64) (polling: bool) : AsyncStep =
+    if want = asyncQuit then AsyncStep.Quit
+    elif not (asyncMayTouch want job stopped job) then AsyncStep.Park
+    elif polling then AsyncStep.Poll
+    else AsyncStep.Execute
+
+/// Whether a parked worker has nothing to do until the holder writes run or quit. The holder
+/// signals after each such write, so this park needs no timeout.
+let asyncWorkerIdle (want: int64) (job: int64) (stopped: int64) : bool =
+    want = asyncHold || (want = asyncRun && (job = 0L || stopped = job))
+
+/// Longest budget that a submission may carry, in us.
+[<Literal>]
+let asyncBudgetLimitUs = 1000000L
+
+/// A budget is the time in us from submission to an interruption. Zero means no limit.
+let asyncBudgetValid (budget: int64) : bool = budget >= 0L && budget <= asyncBudgetLimitUs
+
+/// Bound on one park or turn that starts with `left` us of the budget.
+let asyncWaitUs (left: int64) : int64 = max 0L (min asyncParkUs left)
+
+/// Published reason of a stop: 1 and 3 are the thread's own SYSCALL and fault.
+[<Literal>]
+let asyncReasonWithdrawn = 0
+[<Literal>]
+let asyncReasonInterrupted = 2
+
+[<RequireQualifiedAccess>]
+type AsyncOutcome =
+    | Continue
+    | Wait         // the thread began its own wait for a reply
+    | Stopped      // by its own SYSCALL or fault
+    | Interrupted  // by the end of its budget
+    | Withdrawn
+
+/// Before each slice. A withdrawn target never runs, and neither does a spent budget.
+let asyncBeforeSlice (delegated: bool) (left: int64) : AsyncOutcome =
+    if not delegated then AsyncOutcome.Withdrawn
+    elif left <= 0L then AsyncOutcome.Interrupted
+    else AsyncOutcome.Continue
+
+/// After a slice that ended with `reason`: 1 SYSCALL, 2 timer, 3 fault. The thread's own stop
+/// wins over a budget that ends with it, and a wait must first get its result.
+let asyncSliceOutcome (reason: int) (waits: bool) (left: int64) : AsyncOutcome =
+    if reason = 1 && waits then AsyncOutcome.Wait
+    elif reason <> 2 then AsyncOutcome.Stopped
+    elif left <= 0L then AsyncOutcome.Interrupted
+    else AsyncOutcome.Continue
+
+/// The thread's wait, from its link's readiness: 1 readable, -32 disconnected, 0 timed out, or
+/// asyncPending. A message that arrives with the deadline is reported as readable.
+let asyncPollResult (readiness: int) (expired: bool) : int64 =
+    if readiness > 0 then 1L
+    elif readiness < 0 then -32L
+    elif expired then 0L
+    else asyncPending
+
+/// Whether the holder needs no more from the job's link: it took the job back, or the job has
+/// stopped. The worker tests this first, because it may no longer look at the link.
+let asyncHolderReleased (want: int64) (job: int64) (stopped: int64) : bool =
+    want <> asyncRun || stopped = job
+
+/// Level condition that ends the holder's park. Every signal to it is only a hint to retest this.
+let asyncHolderWakes (want: int64) (job: int64) (stopped: int64) (readiness: int) : bool =
+    asyncHolderReleased want job stopped || readiness <> 0
+
+[<RequireQualifiedAccess>]
+type AsyncCollect =
+    | Pending
+    | Stopped
+    | Revoked
+
+/// `runnable` is delegatedThreadRunnable. Revocation wins over a stop that raced with it, and
+/// a stop counts only once the worker has left the job's memory.
+let asyncCollect (runnable: bool) (job: int64) (stopped: int64) (quiescent: bool) : AsyncCollect =
+    if not runnable then AsyncCollect.Revoked
+    elif job <> 0L && stopped = job && quiescent then AsyncCollect.Stopped
+    else AsyncCollect.Pending
+
+#if !HOST_TEST
+/// Account for pages that the holder itself adds to a child: `charged` were allocated, and
+/// `freed` were taken back by the allocator. Pages that the child's root owns are counted as
+/// freed with the root. Does nothing once the holder has closed.
+let internal accountDelegatedPages (child: DelegatedChild) (charged: int) (freed: int) : unit =
+    let cell = accountCell child.ChildProcess
+    cellAdd cell cellPagesCharged charged
+    cellAdd cell cellPagesFreed freed
+
+/// The same for the page that the holder shares with its worker.
+let internal accountSupervisionWorker (supervisor: DelegatedSupervisor) (charged: int) (freed: int) : unit =
+    let cell = supervisor.HolderLease.LeaseCell
+    cellAdd cell cellWorkerCharged charged
+    cellAdd cell cellWorkerFreed freed
+
+let delegatedChildRoot (child: DelegatedChild) : KPtr = child.ChildProcess.Root
+
+/// The saved registers of a live thread, or null after teardown.
+let delegatedThreadState (thread: DelegatedThread) : KPtr = thread.TrappedThread.HwState
+
+/// Register state and root for one slice, or nulls when the thread must not run.
+let delegatedExecution (thread: DelegatedThread) : struct (KPtr * KPtr) =
+    if delegatedThreadRunnable thread then
+        struct (thread.TrappedThread.HwState, thread.TrappedThread.UserProc.Root)
+    else struct (kptrNull, kptrNull)
+#endif
+
 // ---- Ring-3 execution ------------------------------------------------------
 
 #if !HOST_TEST
@@ -2866,23 +3989,63 @@ let sigreturnThread (sb: UserProc) (th: UserThread) (uctxVa: int64) : Result<int
             writeHwUContext th.HwState safeUc
             Ok safeUc.Rax
 
-/// Resume a user process using an explicitly supplied Ring3Gate.
-let resumeWithGate (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =
+/// Lower-half canonical check for an IRET target. Unlike `isCanonicalUserVa` this admits the
+/// low guard: such an address cannot fault the IRET itself, only the ring-3 code after it.
+let private isIretSafeVa (va: int64) : bool =
+    va >= 0L && va < canonicalUserEnd
+
+/// Ring 3 can load any RSP and then SYSCALL (or be preempted), and a non-canonical RIP or
+/// RSP makes the kernel's own IRET fault. Must hold immediately before every `ring3Dispatch`.
+let private iretStateSafe (state: KPtr) : bool =
+    isIretSafeVa (kRd64 state 128<bytes>) && isIretSafeVa (kRd64 state 56<bytes>)
+
+/// The #GP reported in place of an unsafe IRET; the location is the offending RIP or RSP.
+let private iretUnsafeStop (state: KPtr) : UserProcessStop =
+    let rip = kRd64 state 128<bytes>
+    let bad = if isIretSafeVa rip then kRd64 state 56<bytes> else rip
+    Faulted (13, 0L, bad)
+
+/// Timer budget of an ordinary process entry, and the largest a metered slice may request.
+let private processSliceUs = 10000L<us>
+
+/// With `singleSlice`, ring 3 is entered at most once: a timer stop or a handled fault
+/// returns `Preempted` without yielding, where the ordinary mode loops back into ring 3.
+/// `sliceUs` arms the timer for each entry. `meter`, when present, accumulates in element 0
+/// the TSC cycles spent across `ring3Dispatch`; when absent the TSC is never read for it.
+let private runProcess (singleSlice: bool) (sliceUs: int64<us>) (meter: int64[] option) (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =
     if not sb.Alive || sb.Root = kptrNull || sb.State = kptrNull then Killed
     elif sb.Running then Faulted (-1, 0L, 0L)
     else
         sb.Running <- true
         let mutable resultStop : UserProcessStop option = None
+        let mutable dispatched = false
         while resultStop = None do
+            // Rechecked on every pass: timer and fault retries loop here without returning.
             if not sb.Alive then
                 resultStop <- Some Killed
+            elif not (supervisionLive sb.Supervision) then
+                resultStop <- Some supvDeadStop
+            elif singleSlice && dispatched then
+                resultStop <- Some Preempted
+            elif not (iretStateSafe sb.State) then
+                resultStop <- Some (iretUnsafeStop sb.State)
             else
+                supvServiceStopped sb
                 syncSupervisorIfNeeded sb
                 let targetState = sb.State
                 let wasEnabled = irqSaveDisable ()
                 kCopy gate.Ring3State targetState 688<bytes>
-                procTimerArm (usToCycles 10000L<us>)
-                let reason = ring3Dispatch gate
+                procTimerArm (usToCycles sliceUs)
+                dispatched <- true
+                let reason =
+                    match meter with
+                    | None -> ring3Dispatch gate
+                    | Some spent ->
+                        let entered = cycles ()
+                        let stopped = ring3Dispatch gate
+                        let left = cycles ()
+                        spent.[0] <- spent.[0] + int64 (left - entered)
+                        stopped
                 procTimerStop ()
                 kCopy targetState gate.Ring3State 688<bytes>
                 if reason = 3 then
@@ -2891,7 +4054,12 @@ let resumeWithGate (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) 
                         kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
                         kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
                 irqRestore wasEnabled
-                if reason = 1 then
+                supvServiceStopped sb
+                if reason = 1 && sb.Supervision.IsSome then
+                    let call = supvSubmit sb.Supervision.Value sb 0 (readHwUContext targetState 0 0L 0L 0L)
+                    sb.SupvPending <- Some call
+                    resultStop <- Some (supvStopAfterSubmit call)
+                elif reason = 1 then
                     let rax = kRd64 targetState 0<bytes>
                     let rdi = kRd64 targetState 40<bytes>
                     let rsi = kRd64 targetState 32<bytes>
@@ -2906,7 +4074,7 @@ let resumeWithGate (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) 
                         kWr64 targetState 0<bytes> ret
                     resultStop <- Some (SyscallReturn ret)
                 elif reason = 2 then
-                    yield_ ()
+                    if not singleSlice then yield_ ()
                 elif reason = 3 then
                     let vec = int (kRd64 targetState faultVectorOff)
                     let err = kRd64 targetState faultErrorOff
@@ -2932,11 +4100,56 @@ let resumeWithGate (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) 
         | Some s -> s
         | None -> Killed
 
+/// Resume a user process using an explicitly supplied Ring3Gate.
+/// A supervised process never reaches `onSyscall`: its SYSCALL returns `Preempted` with
+/// `supervisionPending` true, resumes yield and return `Preempted` until the broker replies,
+/// and the resume that accepts the reply returns `SyscallReturn` without entering ring 3.
+let resumeWithGate (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =
+    if not sb.Alive || sb.Root = kptrNull || sb.State = kptrNull || sb.Running then
+        runProcess false processSliceUs None gate sb onSyscall
+    else
+        match supvEnter sb sb.SupvPending with
+        | SupvEntry.Run -> runProcess false processSliceUs None gate sb onSyscall
+        | SupvEntry.Blocked ->
+            yield_ ()
+            Preempted
+        | SupvEntry.Complete ret ->
+            sb.SupvPending <- None
+            kWr64 sb.State 0<bytes> ret
+            SyscallReturn ret
+        | SupvEntry.Dead -> supvDeadStop
+
+/// The single-entry path shared by the slice APIs. Supervised processes are rejected here,
+/// so no slice variant can bypass the broker.
+let private runSlice (sliceUs: int64<us>) (meter: int64[] option) (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =
+    if sb.Alive && sb.Root <> kptrNull && sb.State <> kptrNull && sb.Supervision.IsSome then
+        Faulted (-1, 0L, 0L)
+    else
+        runProcess true sliceUs meter gate sb onSyscall
+
+/// Resume an unsupervised process for at most one ring-3 entry. A timer stop or a handled
+/// fault returns `Preempted` without yielding, so the caller can poll shared rings between
+/// slices and owns the decision to yield. A supervised process is rejected with
+/// `Faulted (-1, 0, 0)` and never enters ring 3.
+let resumeSliceWithGate (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =
+    runSlice processSliceUs None gate sb onSyscall
+
+/// `resumeSliceWithGate` with a caller-chosen timer cap of 1..10000 microseconds, also
+/// returning the TSC cycles elapsed across `ring3Dispatch` alone: register copies, timer
+/// setup, fault handling and `onSyscall` are excluded. The count is 0 when ring 3 was not
+/// entered. A budget out of range returns `Faulted (-1, 0, 0)` without entering ring 3.
+let resumeMeteredSliceWithGate (gate: Ring3Gate) (sb: UserProc) (onSyscall: SyscallHandler) (us: int64) : struct (UserProcessStop * int64) =
+    if us < 1L || us > int64 processSliceUs then struct (Faulted (-1, 0L, 0L), 0L)
+    else
+        let spent = Array.zeroCreate<int64> 1
+        let stop = runSlice (us * 1L<us>) (Some spent) gate sb onSyscall
+        struct (stop, spent.[0])
+
 /// Resume a single `UserThread` using an explicitly supplied Ring3Gate.
 /// Saves/restores `MSR 0xC0000100` (`%fs` base) around `ring3Dispatch`, matching
 /// `umResumeWithTls` in `os/usermode.fs`, and handles syscall, yield, `#PF` upcall
 /// delivery, and faults identically to `resumeWithGate`.
-let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHandler) : UserProcessStop =
+let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHandler) : UserProcessStop =
     let sb = th.UserProc
     if not sb.Alive || th.Generation <> sb.Generation || sb.Root = kptrNull || th.HwState = kptrNull then Killed
     elif sb.Running then Faulted (-1, 0L, 0L)
@@ -2951,12 +4164,15 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallH
             while resultStop = None do
                 if not sb.Alive || th.Generation <> sb.Generation || th.HwState = kptrNull then
                     resultStop <- Some Killed
+                elif not (supervisionLive sb.Supervision) then
+                    resultStop <- Some supvDeadStop
                 else
                     match th.State with
                     | ThreadState.Exited code -> resultStop <- Some (Exited code)
                     | ThreadState.Killed -> resultStop <- Some Killed
                     | ThreadState.BlockedOnFutex _ -> resultStop <- Some (Faulted (-1, 0L, 0L))
                     | ThreadState.Ready ->
+                        supvServiceStopped sb
                         syncSupervisorIfNeeded sb
                         let targetState = th.HwState
                         let pendingOk =
@@ -2972,6 +4188,8 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallH
                                 true
                         if not pendingOk then
                             resultStop <- Some Killed
+                        elif not (iretStateSafe targetState) then
+                            resultStop <- Some (iretUnsafeStop targetState)
                         else
                             let fs = th.FsBase
                             let wasEnabled = irqSaveDisable ()
@@ -2989,7 +4207,13 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallH
                                     kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
                                     kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
                             irqRestore wasEnabled
-                            if reason = 1 then
+                            supvServiceStopped sb
+                            if reason = 1 && sb.Supervision.IsSome then
+                                let ctx = readHwUContext targetState 0 0L 0L th.SignalMask
+                                let call = supvSubmit sb.Supervision.Value sb th.Id ctx
+                                th.SupvPending <- Some call
+                                resultStop <- Some (supvStopAfterSubmit call)
+                            elif reason = 1 then
                                 let rax = kRd64 targetState 0<bytes>
                                 let rdi = kRd64 targetState 40<bytes>
                                 let rsi = kRd64 targetState 32<bytes>
@@ -3005,7 +4229,8 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallH
                                 resultStop <- Some (SyscallReturn ret)
                             elif reason = 2 then
                                 yield_ ()
-                                resultStop <- Some Preempted
+                                // The broker may have died or been revoked during the yield.
+                                resultStop <- Some (if supervisionLive sb.Supervision then Preempted else supvDeadStop)
                             elif reason = 3 then
                                 let vec = int (kRd64 targetState faultVectorOff)
                                 let err = kRd64 targetState faultErrorOff
@@ -3040,6 +4265,27 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallH
             | Some s -> s
             | None -> Killed
 
+/// Resume a single `UserThread`; supervised threads behave as described on
+/// `resumeWithGate`, each with its own continuation (`supervisionPendingThread`).
+let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHandler) : UserProcessStop =
+    let sb = th.UserProc
+    if not sb.Alive || th.Generation <> sb.Generation || th.HwState = kptrNull || sb.Running then
+        runThread gate th onSyscall
+    else
+        match th.State with
+        | ThreadState.Exited _ | ThreadState.Killed | ThreadState.BlockedOnFutex _ -> runThread gate th onSyscall
+        | ThreadState.Ready ->
+            match supvEnter sb th.SupvPending with
+            | SupvEntry.Run -> runThread gate th onSyscall
+            | SupvEntry.Blocked ->
+                yield_ ()
+                Preempted
+            | SupvEntry.Complete ret ->
+                th.SupvPending <- None
+                kWr64 th.HwState 0<bytes> ret
+                SyscallReturn ret
+            | SupvEntry.Dead -> supvDeadStop
+
 /// Resume a user process using the gate bound to its domain when spawned.
 let resume (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =
     if not sb.Alive then Killed
@@ -3049,15 +4295,58 @@ let resume (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =
         | None -> Faulted (-1, 0L, 0L)
 #else
 /// Host-test stub for `resume`: returns `Killed` for dead user processes, otherwise
-/// invokes `onSyscall` with zeroed registers and returns `SyscallReturn`.
+/// invokes `onSyscall` with zeroed registers and returns `SyscallReturn`. A supervised
+/// process traps the same zeroed SYSCALL to its endpoint instead.
 let resume (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =
     if not sb.Alive then Killed
     elif sb.Running then Faulted (-1, 0L, 0L)
     else
-        sb.Running <- true
-        sb.InSyscall <- true
-        let ret = onSyscall 0L 0L 0L 0L 0L 0L 0L
-        sb.InSyscall <- false
-        sb.Running <- false
-        SyscallReturn ret
+        match supvEnter sb sb.SupvPending with
+        | SupvEntry.Blocked -> Preempted
+        | SupvEntry.Dead -> supvDeadStop
+        | SupvEntry.Complete ret ->
+            sb.SupvPending <- None
+            SyscallReturn ret
+        | SupvEntry.Run ->
+            match sb.Supervision with
+            | Some binding ->
+                let ctx = {
+                    Magic = ucontextMagic
+                    Version = ucontextVersion
+                    Signo = 0
+                    Rax = 0L
+                    Rbx = 0L
+                    Rcx = 0L
+                    Rdx = 0L
+                    Rsi = 0L
+                    Rdi = 0L
+                    Rbp = 0L
+                    Rsp = sb.StackVa + pageSize64 - 8L
+                    R8 = 0L
+                    R9 = 0L
+                    R10 = 0L
+                    R11 = 0L
+                    R12 = 0L
+                    R13 = 0L
+                    R14 = 0L
+                    R15 = 0L
+                    Rip = sb.EntryVa
+                    Rflags = rflagsForcedBits
+                    Cs = userCs
+                    Ss = userSs
+                    FaultAddr = 0L
+                    ErrCode = 0L
+                    SigMask = 0L
+                    Reserved = 0L
+                }
+                let call = supvSubmit binding sb 0 ctx
+                sb.SupvPending <- Some call
+                supvStopAfterSubmit call
+            | None ->
+                sb.Running <- true
+                sb.InSyscall <- true
+                let ret = onSyscall 0L 0L 0L 0L 0L 0L 0L
+                sb.InSyscall <- false
+                sb.Running <- false
+                SyscallReturn ret
 #endif

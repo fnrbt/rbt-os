@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """OS-mode verdict for the fakehid touchpad: the fsc OS driver
-(os/{lpss_i2c,i2c_hid,elan_i2c,touchpad}.fs) must bring the touchpad up and
+(drivers/input/{lpss_i2c,i2c_hid,elan_i2c}.fs and services/input/touchpad.fs) must bring the touchpad up and
 every frame the device sent must come out of the OS input rings as an
 [INPUT] line with the same contacts (id:tip:x:y, report order) and button.
 
@@ -8,7 +8,14 @@ every frame the device sent must come out of the OS input rings as an
 --pad elan: the ELAN touchpad on its native protocol ([ELAN] lines; contact
 ids are the pad's finger slots, lifts at the last position).
 
-Usage: os_verdict.py SERIAL_LOG MODEL_LOG [--pad ptp|elan] [--json OUT]
+--family spt|cnp|adl: also check the LPSS PCI ID, the timing the OS programmed
+and, with --irq gpio, the PCH GPIO controller family and pin.
+
+--nack-input: the model NACKed one input read; require exactly that fault in
+the model log and in the driver's counters (otherwise aborts must be 0).
+
+Usage: os_verdict.py SERIAL_LOG MODEL_LOG [--pad ptp|elan] [--nack-input] [--json OUT]
+                     [--family spt|cnp|adl] [--irq apic|gpio]
 """
 import argparse
 import json
@@ -16,7 +23,11 @@ import re
 import sys
 
 sys.path.insert(0, __import__("os").path.dirname(__file__))
-from verdict import parse_contacts, parse_frames, read, stick_events  # noqa: E402
+from verdict import FAMILIES, model_family, nack_fault, parse_contacts, parse_frames, read, stick_events  # noqa: E402
+
+# lpssTimingFor in drivers/input/lpss_i2c.fs (the SPT LCNT is one above Linux's)
+OS_TIMING = {"spt": (105, 192, 28), "cnp": (191, 345, 50), "adl": (117, 212, 28)}
+OS_GPIO_FAMILY = {"adl": 0, "spt": 1, "cnp": 2}  # gpioFam* in drivers/platform/pch_gpio.fs
 
 
 def main():
@@ -25,8 +36,12 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--json")
     ap.add_argument("--pad", choices=("ptp", "elan"), default="ptp")
+    ap.add_argument("--nack-input", action="store_true")
+    ap.add_argument("--family", choices=sorted(FAMILIES))
+    ap.add_argument("--irq", choices=("apic", "gpio"), default="apic")
     a = ap.parse_args()
     serial, model = read(a.serial), read(a.model)
+    full_model = model
     runs = model.split("host ext size=")
     if len(runs) > 2:
         model = "host ext size=" + runs[-1]
@@ -64,6 +79,30 @@ def main():
         check("hid", ok, " | ".join(m.group(1) for m in (hd, rs, rl, registered) if m) or "no [TPD] HID lines")
     irq = re.search(r"\[TPD\] irq: (.*)", serial)
     check("irq", irq and "routed" in irq.group(1) and "NOT" not in irq.group(1), irq.group(1) if irq else "no [TPD] irq line")
+    if a.family:
+        fam = FAMILIES[a.family]
+        ok, detail = model_family(a.family, full_model, OS_TIMING[a.family])
+        pci = re.search(r"\[I2C\] LPSS 8086:([0-9A-Fa-f]{4})\b", serial)
+        ok = ok and pci and int(pci.group(1), 16) == fam["pci"]
+        detail += "; OS id=%s" % (pci.group(1) if pci else "none")
+        if a.irq == "gpio":
+            gpio = re.search(r"\[GPIO\] ACPI: controller=1 family=(\d+) windows=(\d+) .*\bpin=(\d+)", serial)
+            want = (OS_GPIO_FAMILY[a.family], fam["windows"], fam["pin"])
+            ok = (ok and gpio and tuple(map(int, gpio.groups())) == want
+                  and irq and "PCH GPIO controller" in irq.group(1))
+            detail += "; " + (gpio.group(0) if gpio else "no [GPIO] controller line")
+        check("family", ok, detail)
+        # The OS falls back to the first LPSS controller when the ACPI one is
+        # unresolved, so a bad ctrl-devfn (decimal) still binds: compare it with
+        # the function actually bound (bus:slot in hex).
+        cd = re.search(r"\bctrl-devfn=(-?\d+)", acpi.group(1)) if acpi else None
+        bdf = re.search(r"\[I2C\] LPSS 8086:[0-9A-Fa-f]{4} at ([0-9A-Fa-f]{2}):([0-9A-Fa-f]{2})\.([0-7]) bar-hi=", serial)
+        got_devfn = int(cd.group(1)) if cd else None
+        want_devfn = int(bdf.group(2), 16) << 3 | int(bdf.group(3)) if bdf else None
+        check("ctrl-devfn", cd and bdf and got_devfn > 0 and got_devfn == want_devfn,
+              "ACPI ctrl-devfn=%s; bound LPSS %s" % (
+                  got_devfn if cd else "none",
+                  "%s:%s.%s devfn=%d" % (*bdf.groups(), want_devfn) if bdf else "none (no [I2C] LPSS ... at BDF line)"))
     lint = [l for l in model.splitlines() if "HWLINT" in l]
     passed = None
     # fakehid's own end line, or the fakefch model's (same fakehid devices inside)
@@ -105,7 +144,14 @@ def main():
               f"{len(actual)} matching button edges and signed deltas" if actual == expected
               else f"expected={expected} got={actual}")
     st = re.search(rf"\[{pad_tag}\] status: (.*)", serial)
-    check("driver", st and " aborts=0 " in st.group(1) + " " and "timeouts=0" in st.group(1) and "dropped=0" in st.group(1),
+    if a.nack_input:
+        check("nack", *nack_fault(model))
+        counters = dict(re.findall(r"(\S+)=(\d+)", st.group(1))) if st else {}
+        want = {"aborts": "1", "input-errors": "1", "timeouts": "0", "dropped": "0"}
+        driver_ok = all(counters.get(k) == v for k, v in want.items())
+    else:
+        driver_ok = st and " aborts=0 " in st.group(1) + " " and "timeouts=0" in st.group(1) and "dropped=0" in st.group(1)
+    check("driver", driver_ok,
           st.group(1) if st else "no status line (driver still running or crashed)")
 
     width = max(len(c["name"]) for c in checks)

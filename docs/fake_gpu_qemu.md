@@ -393,7 +393,7 @@ In priority order:
      async flip successfully begins; closing the cosmetic flip_done
      cascade above would unblock this path.
 
-4. **fsc-side Intel driver against the same backend.**  `os/gpu_intel.fs`
+4. **fsc-side Intel driver against the same backend.**  `drivers/graphics/intel/gpu_intel.fs`
    is still a stub.  Wiring it through the vfio-user fake-GPU contract
    would close the original fsc-vs-Linux comparison goal: run the same
    backend, probe with both drivers, compare what each writes to the

@@ -50,6 +50,50 @@ let rtManagedCall heap entry input =
     let result = Raw.callRaw3 entry heap.Record input 0L
     if Raw.rd64 (heap.Context - 168L) <> 0L then None else Some result
 
+// osimg has already relocated the actor's private code, runtime and function
+// table. Only the host adapter sees this directory, never the actor heap.
+type ActorInstance = private { Window: ManagedWindow; Entry: int64 }
+
+let rtActorOpen (id: int) =
+    let directory = rtBootRd 0xA0L
+    if directory = 0L then None
+    else
+        let mutable remaining = Raw.rd64 directory
+        let mutable p = directory + 8L
+        while remaining > 0L && Raw.rd64 p <> int64 id do
+            p <- p + 32L
+            remaining <- remaining - 1L
+        if remaining = 0L then None
+        else
+            let init = Raw.rd64 (p + 8L)
+            let entry = Raw.rd64 (p + 16L)
+            let literals = Raw.rd64 (p + 24L)
+            let size = int (Raw.rd64 (literals - 8L))
+            // Both symbols belong to the same PE image. Offsets, not absolute
+            // addresses, fit the initializer ABI even when UEFI rebases it.
+            match rtManagedOpenSized 524288 init (int (literals - init)) size [| 0 |] with
+            | Some heap when rtManagedRoot heap 0 <> 0L ->
+                Some { Window = heap; Entry = entry }
+            | Some heap ->
+                rtManagedClose heap
+                None
+            | None -> None
+
+let rtActorCall instance word = rtManagedCall instance.Window instance.Entry word
+let rtActorClose instance = rtManagedClose instance.Window
+
+// A permanently bound device can have callers on different moving heaps.
+// Its lock must cover invocation. Publish only stable entry, record and
+// context addresses, never the managed ActorInstance or a closure pointer.
+let rtActorToken instance =
+    struct (instance.Entry, instance.Window.Record, instance.Window.Context)
+
+let rtActorInvoke entry record context input =
+    if Raw.rd64 (context - 168L) <> 0L then 0L
+    else
+        let result = Raw.callRaw3 entry record input 0L
+        if Raw.rd64 (context - 168L) <> 0L then 0L else result
+
 // Dynamic .rbo heap helpers (keep all Raw.* access strictly inside rt_heap.fs).
 type DynHeapWindow =
     private { DBase: KPtr; DRecord: int64; DContext: int64; DRoots: int64; DHeapBase: int64; DPermStart: int64; DPermCap: int64 }

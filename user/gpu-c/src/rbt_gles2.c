@@ -58,7 +58,9 @@ typedef struct gl_tex {
     int      used;
     uint32_t width;
     uint32_t height;
-    uint32_t filter;
+    int      min_linear, mag_linear;
+    int      clamp_s, clamp_t;
+    int      bgra;
     uint8_t  pixels[64 * 64 * 4];
 } gl_tex_t;
 
@@ -70,6 +72,7 @@ typedef struct gl_draw_rec {
     GLsizei  count;
     GLenum   index_type;
     size_t   index_offset;
+    GLuint   texture;
     GLuint   vbo;
     GLuint   ibo;
     GLuint   prog;
@@ -78,6 +81,7 @@ typedef struct gl_draw_rec {
     GLenum   depth_func;
     int      cull_face;
     GLenum   cull_mode;
+    GLenum   front_face;
     int      blend_en;
     GLenum   blend_src;
     GLenum   blend_dst;
@@ -315,6 +319,7 @@ static int gl_submit_frame(int do_present) {
 
     /* Map used VBOs/IBOs to logical resource IDs (3..15) */
     uint32_t buf_res_id[MAX_BUFS];
+    uint32_t tex_res_id[MAX_TEXTURES] = {0};
     rbt_gpu_memset(buf_res_id, 0, sizeof(buf_res_id));
     uint32_t next_res_id = 3U;
     uint32_t upload_cur = color_bytes; /* upload staging lives after readback region in SHM */
@@ -322,6 +327,23 @@ static int gl_submit_frame(int do_present) {
 
     for (uint32_t d = 0; d < draw_count; d++) {
         gl_draw_rec_t *dr = &draw_list[d];
+        if (dr->texture && !tex_res_id[dr->texture]) {
+            const gl_tex_t *t = &g_gl.textures[dr->texture];
+            uint32_t sz = t->width * t->height * 4U;
+            if (nres >= 16U || (uint64_t)upload_cur + sz > g_gl.surf.shm_bytes) {
+                g_gl.err = GL_OUT_OF_MEMORY;
+                return -1;
+            }
+            uint32_t id = next_res_id++;
+            tex_res_id[dr->texture] = id;
+            rbt_gpu_memcpy(g_gl.surf.shm_ptr + upload_cur, t->pixels, sz);
+            res[nres++] = (rbt_pal_gpu_res_t){
+                (int32_t)id, RBT_RENDER_TARGET_TEX2D, t->bgra ? RBT_RENDER_FMT_BGRA8_UNORM : RBT_RENDER_FMT_RGBA8_UNORM,
+                RBT_RENDER_BIND_SAMPLER_VIEW, (int32_t)t->width, (int32_t)t->height, (int32_t)sz,
+                (int32_t)(upload_cur - upload_start), (int32_t)sz
+            };
+            upload_cur += (sz + 15U) & ~15U;
+        }
         if (dr->vbo > 0 && dr->vbo < MAX_BUFS && buf_res_id[dr->vbo] == 0U && nres < 16U) {
             uint32_t sz = g_gl.bufs[dr->vbo].size;
             if (sz < 4U) sz = 4U;
@@ -377,8 +399,8 @@ static int gl_submit_frame(int do_present) {
     uint32_t init_dsa = next_obj++;
     rbt_vb_dsa(&vb, init_dsa, 1, 1, 1U);
     uint32_t init_rast = next_obj++;
-    rbt_vb_rasterizer(&vb, init_rast, 0);
-    rbt_vb_viewport(&vb, 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f);
+    rbt_vb_rasterizer(&vb, init_rast, 0, 0, 0);
+    rbt_vb_viewport(&vb, 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f, 0);
     rbt_vb_scissor(&vb, 0U, 0U, w, h);
     rbt_vb_clear(&vb, clear_mask, clear_r, clear_g, clear_b, clear_a, (double)clear_depth);
 
@@ -389,6 +411,7 @@ static int gl_submit_frame(int do_present) {
     rbt_gpu_memset(prog_vs_h, 0, sizeof(prog_vs_h));
     rbt_gpu_memset(prog_fs_h, 0, sizeof(prog_fs_h));
     uint32_t cur_prog_bound = 0U;
+    uint32_t views[MAX_TEXTURES] = {0}, states[MAX_TEXTURES] = {0};
 
     for (uint32_t d = 0; d < draw_count; d++) {
         gl_draw_rec_t *dr = &draw_list[d];
@@ -410,12 +433,12 @@ static int gl_submit_frame(int do_present) {
         uint32_t dsa_h = next_obj++;
         rbt_vb_dsa(&vb, dsa_h, dr->depth_test, dr->depth_write, gl_to_pipe_func(dr->depth_func));
         int cm = 0;
-        if (dr->cull_face) cm = (dr->cull_mode == GL_FRONT) ? 1 : 2; /* PIPE_FACE_FRONT=1, BACK=2 */
+        if (dr->cull_face) cm = dr->cull_mode == GL_FRONT_AND_BACK ? 3 : dr->cull_mode == GL_FRONT ? 1 : 2;
         uint32_t rast_h = next_obj++;
         /* Under positive viewport Y-scale (top-down scanout), NDC CCW maps to screen CW. */
-        rbt_vb_rasterizer_ex(&vb, rast_h, cm, (g_gl.front_face == GL_CW) ? 1 : 0);
+        rbt_vb_rasterizer(&vb, rast_h, cm, dr->front_face == GL_CW, 0);
 
-        rbt_vb_viewport(&vb, (float)dr->vx, (float)dr->vy, (float)dr->vw, (float)dr->vh, 0.0f, 1.0f);
+        rbt_vb_viewport(&vb, (float)dr->vx, (float)dr->vy, (float)dr->vw, (float)dr->vh, 0.0f, 1.0f, 0);
         if (dr->scissor_en) {
             uint32_t mx = (dr->sx > 0) ? (uint32_t)dr->sx : 0U;
             uint32_t my = (dr->sy > 0) ? (uint32_t)dr->sy : 0U;
@@ -433,14 +456,29 @@ static int gl_submit_frame(int do_present) {
                 rbt_vb_shader_tgsi(&vb, prog_vs_h[dr->prog], 0U, vs->tgsi);
                 rbt_vb_shader_tgsi(&vb, prog_fs_h[dr->prog], 1U, fs->tgsi);
             } else {
-                rbt_vb_pkt(&vb, RBT_VIRGL_CCMD_BIND_SHADER, 0U, 2U);
-                rbt_vb_emit(&vb, prog_vs_h[dr->prog]);
-                rbt_vb_emit(&vb, 0U);
-                rbt_vb_pkt(&vb, RBT_VIRGL_CCMD_BIND_SHADER, 0U, 2U);
-                rbt_vb_emit(&vb, prog_fs_h[dr->prog]);
-                rbt_vb_emit(&vb, 1U);
+                rbt_vb_bind_shader(&vb, prog_vs_h[dr->prog], 0U);
+                rbt_vb_bind_shader(&vb, prog_fs_h[dr->prog], 1U);
             }
             cur_prog_bound = dr->prog;
+        }
+
+        if (dr->texture) {
+            GLuint id = dr->texture;
+            if (!views[id]) {
+                const gl_tex_t *t = &g_gl.textures[id];
+                views[id] = next_obj++;
+                states[id] = next_obj++;
+                rbt_vb_sampler_view_2d(&vb, views[id], tex_res_id[id],
+                                       t->bgra ? RBT_VIRGL_FMT_B8G8R8A8_UNORM : RBT_VIRGL_FMT_R8G8B8A8_UNORM);
+                rbt_vb_sampler_state(&vb, states[id], t->min_linear, t->mag_linear, t->clamp_s, t->clamp_t);
+            }
+            for (uint32_t stage = 0; stage < 2; ++stage) {
+                uint32_t n = (stage ? fs : vs)->info.num_samplers;
+                for (uint32_t slot = 0; slot < n; ++slot) {
+                    rbt_vb_set_sampler_views(&vb, stage, slot, 1U, &views[id]);
+                    rbt_vb_bind_sampler_states(&vb, stage, slot, 1U, &states[id]);
+                }
+            }
         }
 
         /* Vertex elements */
@@ -475,18 +513,15 @@ static int gl_submit_frame(int do_present) {
         if (dr->vs_const_floats > 0U) rbt_vb_constbuf(&vb, 0U, dr->vs_consts, dr->vs_const_floats);
         if (dr->fs_const_floats > 0U) rbt_vb_constbuf(&vb, 1U, dr->fs_consts, dr->fs_const_floats);
 
-        if (dr->indexed && dr->ibo > 0 && buf_res_id[dr->ibo] != 0U) {
-            uint32_t isz = (dr->index_type == GL_UNSIGNED_INT) ? 4U : 2U;
-            rbt_vb_pkt(&vb, RBT_VIRGL_CCMD_SET_INDEX_BUFFER, 0U, 3U);
-            rbt_vb_emit(&vb, buf_res_id[dr->ibo]);
-            rbt_vb_emit(&vb, isz);
-            rbt_vb_emit(&vb, (uint32_t)dr->index_offset);
-            rbt_vb_draw_vbo(&vb, 0U, (uint32_t)dr->count, gl_to_pipe_prim(dr->mode), 1U,
-                            (dr->count > 0) ? (uint32_t)(dr->count - 1) : 0U);
-        } else {
-            rbt_vb_draw_vbo(&vb, (uint32_t)dr->first, (uint32_t)dr->count, gl_to_pipe_prim(dr->mode), 0U,
-                            (dr->count > 0) ? (uint32_t)(dr->first + dr->count - 1) : 0U);
+        if (dr->indexed) {
+            uint32_t isz = dr->index_type == GL_UNSIGNED_INT ? 4U : dr->index_type == GL_UNSIGNED_SHORT ? 2U : 1U;
+            if (dr->ibo >= MAX_BUFS || rbt_vb_index_buffer(&vb, buf_res_id[dr->ibo], g_gl.bufs[dr->ibo].size,
+                                                            isz, dr->index_offset, 0U, dr->count) != 0) {
+                g_gl.err = GL_INVALID_OPERATION;
+                return -1;
+            }
         }
+        rbt_vb_draw_vbo(&vb, dr->first, dr->count, gl_to_pipe_prim(dr->mode), dr->indexed, 1U, 0, 0U);
     }
 
     if (vb.overflow) {
@@ -517,6 +552,7 @@ static int gl_submit_frame(int do_present) {
         GLuint ctex = g_gl.fbos[fbo_id].color_tex;
         if (ctex > 0U && ctex < MAX_TEXTURES && color_bytes <= sizeof(g_gl.textures[ctex].pixels)) {
             rbt_gpu_memcpy(g_gl.textures[ctex].pixels, g_gl.surf.shm_ptr, color_bytes);
+            g_gl.textures[ctex].bgra = 1;
         }
     }
 
@@ -764,7 +800,7 @@ void glUseProgram(GLuint program) {
     g_gl.cur_prog = program;
 }
 
-/* Uniform location encoding: stage bit 16 (0=VS, 1=FS) | vec4 slot */
+/* Uniform location encoding: sampler bit 17 | stage bit 16 | slot */
 GLint glGetUniformLocation(GLuint program, const GLchar *name) {
     gl_init_defaults();
     if (program == 0 || program >= MAX_PROGS || !name) return -1;
@@ -774,12 +810,16 @@ GLint glGetUniformLocation(GLuint program, const GLchar *name) {
         for (uint32_t i = 0; i < vi->num_consts; i++) {
             if (rbt_gpu_streq(vi->uniforms[i].name, name)) return (GLint)vi->uniforms[i].slot;
         }
+        for (uint32_t i = 0; i < vi->num_samplers; i++)
+            if (rbt_gpu_streq(vi->samplers[i].name, name)) return (GLint)(0x20000U | vi->samplers[i].slot);
     }
     if (pr->fs) {
         const rbt_glsl_program_info_t *fi = &g_gl.shaders[pr->fs].info;
         for (uint32_t i = 0; i < fi->num_consts; i++) {
             if (rbt_gpu_streq(fi->uniforms[i].name, name)) return (GLint)(0x10000U | fi->uniforms[i].slot);
         }
+        for (uint32_t i = 0; i < fi->num_samplers; i++)
+            if (rbt_gpu_streq(fi->samplers[i].name, name)) return (GLint)(0x30000U | fi->samplers[i].slot);
     }
     return -1;
 }
@@ -828,7 +868,12 @@ void glUniform1fv(GLint loc, GLsizei count, const GLfloat *value) { if (value &&
 void glUniform2fv(GLint loc, GLsizei count, const GLfloat *value) { if (value && count > 0) set_uniform_vec4(loc, value[0], value[1], 0.0f, 0.0f); }
 void glUniform3fv(GLint loc, GLsizei count, const GLfloat *value) { if (value && count > 0) set_uniform_vec4(loc, value[0], value[1], value[2], 0.0f); }
 void glUniform4fv(GLint loc, GLsizei count, const GLfloat *value) { if (value && count > 0) set_uniform_vec4(loc, value[0], value[1], value[2], value[3]); }
-void glUniform1i(GLint loc, GLint v0) { (void)loc; (void)v0; }
+void glUniform1i(GLint loc, GLint v0) {
+    /* This GLES ABI exposes one texture unit, unit zero. */
+    if (loc == -1) return;
+    if (loc < 0 || !g_gl.cur_prog || !(loc & 0x20000)) g_gl.err = GL_INVALID_OPERATION;
+    else if (v0 != 0) g_gl.err = GL_INVALID_VALUE;
+}
 
 void glUniformMatrix4fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *value) {
     if (loc < 0 || !value || count <= 0 || g_gl.cur_prog == 0 || g_gl.cur_prog >= MAX_PROGS) return;
@@ -875,7 +920,13 @@ void glGenTextures(GLsizei n, GLuint *textures) {
     for (GLsizei i = 0; i < n; i++) {
         GLuint id = 0;
         for (GLuint s = 1; s < MAX_TEXTURES; s++) {
-            if (!g_gl.textures[s].used) { g_gl.textures[s].used = 1; id = s; break; }
+            if (!g_gl.textures[s].used) {
+                rbt_gpu_memset(&g_gl.textures[s], 0, offsetof(gl_tex_t, pixels));
+                g_gl.textures[s].used = 1;
+                g_gl.textures[s].mag_linear = 1;
+                id = s;
+                break;
+            }
         }
         textures[i] = id;
     }
@@ -885,7 +936,10 @@ void glDeleteTextures(GLsizei n, const GLuint *textures) {
     gl_init_defaults();
     if (!textures) return;
     for (GLsizei i = 0; i < n; i++) {
-        if (textures[i] > 0 && textures[i] < MAX_TEXTURES) g_gl.textures[textures[i]].used = 0;
+        if (textures[i] > 0 && textures[i] < MAX_TEXTURES) {
+            if (g_gl.bound_tex == textures[i]) g_gl.bound_tex = 0;
+            g_gl.textures[textures[i]].used = 0;
+        }
     }
 }
 
@@ -896,21 +950,39 @@ void glBindTexture(GLenum target, GLuint texture) {
 
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels) {
     gl_init_defaults();
-    (void)target; (void)level; (void)internalformat; (void)border; (void)format; (void)type;
+    (void)internalformat;
+    if (target != GL_TEXTURE_2D || type != GL_UNSIGNED_BYTE || (format != GL_RGBA && format != GL_BGRA_EXT)) {
+        g_gl.err = GL_INVALID_ENUM;
+        return;
+    }
+    if (level || border || width < 0 || height < 0 || width > 64 || height > 64) {
+        g_gl.err = GL_INVALID_VALUE;
+        return;
+    }
     if (g_gl.bound_tex == 0 || g_gl.bound_tex >= MAX_TEXTURES) return;
     gl_tex_t *t = &g_gl.textures[g_gl.bound_tex];
     t->width = (uint32_t)width;
     t->height = (uint32_t)height;
-    uint32_t sz = (uint32_t)width * (uint32_t)height * 4U;
-    if (pixels && sz <= sizeof(t->pixels)) rbt_gpu_memcpy(t->pixels, pixels, sz);
+    t->bgra = format == GL_BGRA_EXT;
+    uint32_t sz = t->width * t->height * 4U;
+    if (pixels) rbt_gpu_memcpy(t->pixels, pixels, sz);
+    else rbt_gpu_memset(t->pixels, 0, sz);
 }
 
 void glTexParameteri(GLenum target, GLenum pname, GLint param) {
     gl_init_defaults();
-    (void)target;
-    if (g_gl.bound_tex > 0 && g_gl.bound_tex < MAX_TEXTURES && (pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER)) {
-        g_gl.textures[g_gl.bound_tex].filter = (uint32_t)param;
-    }
+    if (!g_gl.bound_tex || g_gl.bound_tex >= MAX_TEXTURES) return;
+    gl_tex_t *t = &g_gl.textures[g_gl.bound_tex];
+    if (target != GL_TEXTURE_2D) g_gl.err = GL_INVALID_ENUM;
+    else if (pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER) {
+        if (param != GL_LINEAR && param != GL_NEAREST) g_gl.err = GL_INVALID_ENUM;
+        else if (pname == GL_TEXTURE_MIN_FILTER) t->min_linear = param == GL_LINEAR;
+        else t->mag_linear = param == GL_LINEAR;
+    } else if (pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T) {
+        if (param != GL_CLAMP_TO_EDGE && param != GL_REPEAT) g_gl.err = GL_INVALID_ENUM;
+        else if (pname == GL_TEXTURE_WRAP_S) t->clamp_s = param == GL_CLAMP_TO_EDGE;
+        else t->clamp_t = param == GL_CLAMP_TO_EDGE;
+    } else g_gl.err = GL_INVALID_ENUM;
 }
 
 void glGenFramebuffers(GLsizei n, GLuint *framebuffers) {
@@ -1000,6 +1072,20 @@ GLenum glCheckFramebufferStatus(GLenum target) {
 }
 
 static void record_draw(int indexed, GLenum mode, GLint first, GLsizei count, GLenum index_type, size_t index_offset) {
+    if (first < 0 || count < 0) { g_gl.err = GL_INVALID_VALUE; return; }
+    if (!count) return;
+    GLuint texture = 0;
+    if (g_gl.cur_prog && g_gl.cur_prog < MAX_PROGS) {
+        const gl_prog_t *p = &g_gl.progs[g_gl.cur_prog];
+        if (g_gl.shaders[p->vs].info.num_samplers || g_gl.shaders[p->fs].info.num_samplers) {
+            texture = g_gl.bound_tex;
+            if (!texture || texture >= MAX_TEXTURES || !g_gl.textures[texture].used ||
+                !g_gl.textures[texture].width || !g_gl.textures[texture].height) {
+                g_gl.err = GL_INVALID_OPERATION;
+                return;
+            }
+        }
+    }
     gl_draw_rec_t *dr;
     if (g_gl.bound_fbo == 0U) {
         if (g_gl.num_draws >= MAX_DRAWS) { g_gl.err = GL_OUT_OF_MEMORY; return; }
@@ -1021,6 +1107,7 @@ static void record_draw(int indexed, GLenum mode, GLint first, GLsizei count, GL
     dr->count = count;
     dr->index_type = index_type;
     dr->index_offset = index_offset;
+    dr->texture = texture;
     dr->vbo = g_gl.bound_vbo;
     dr->ibo = g_gl.bound_ibo;
     dr->prog = g_gl.cur_prog;
@@ -1029,6 +1116,7 @@ static void record_draw(int indexed, GLenum mode, GLint first, GLsizei count, GL
     dr->depth_func = g_gl.depth_func;
     dr->cull_face = g_gl.cull_face;
     dr->cull_mode = g_gl.cull_mode;
+    dr->front_face = g_gl.front_face;
     dr->blend_en = g_gl.blend_en;
     dr->blend_src = g_gl.blend_src;
     dr->blend_dst = g_gl.blend_dst;
@@ -1051,6 +1139,10 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
     gl_init_defaults();
+    if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
+        g_gl.err = GL_INVALID_ENUM;
+        return;
+    }
     record_draw(1, mode, 0, count, type, (size_t)indices);
 }
 

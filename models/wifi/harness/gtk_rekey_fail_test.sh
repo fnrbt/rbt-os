@@ -3,7 +3,7 @@
 #
 # By default, arms `ctl:fail-key-cmd` before sending `ctl:gtk-rekey` across
 # Intel (8260, ax200, ax210) and MediaTek MT7922, exercising Wave 13's
-# os/wlan.fs:wlRekeyFail path end-to-end:
+# services/network/wlan.fs:wlRekeyFail path end-to-end:
 #   - model armed & rejected the next key-install command (status=0 on FH
 #     ADD_STA_KEY, status=1 on unified SEC_KEY_CMD and MT7922 STA_REC_UPDATE KEY_V2)
 #   - AP rotated GTK / key id and sent IEEE 802.11 Group Key M1
@@ -69,7 +69,7 @@ else
     expected_waits=2
 fi
 
-# os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<drv>.
+# harness/probes/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<drv>.
 if (( ${#steps} >= 2000 )); then
     echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
     exit 2

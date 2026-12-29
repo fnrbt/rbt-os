@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Test the per-process capability-scoped VFS service:
-#   1. Host FSI behavioral test (isolation, traversal, RO, quotas, narrow,
-#      revoke/retire, backend error atomicity, reopen persistence).
-#   2. rbtc native kernel-mode compile check for os/vfs_scope.fs + os/jfs.fs.
+#   1. Host FSI behavioral test of VfsScope (isolation, traversal, RO, quotas,
+#      narrow, revoke/retire, backend error atomicity, reopen persistence).
+#   2. Host FSI behavioral test of VfsMount (scripts/storage/test_vfs_mount.fsx).
+#   3. Host FSI end-to-end test of CowFs volumes on sliced block devices composed
+#      by VfsMount (scripts/storage/test_vfs_devices.fsx).
+#   4. rbtc native kernel-mode compile check (not run) of the OS sources through
+#      services/storage/VolumeStore.fs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .cache
@@ -11,18 +15,21 @@ trap 'rm -rf "$work"' EXIT
 export TMPDIR=$work
 
 dotnet fsi --define:VFS_SCOPE_HOST --exec scripts/test_vfs_scope.fsx
+dotnet fsi --exec scripts/storage/test_vfs_mount.fsx
+dotnet fsi --exec scripts/storage/test_vfs_devices.fsx
 
 compiler=("${RBTC:-$(B_STORE="${B_STORE:-$PWD/.cache/b}" tools/build/b path rbtc)}")
 if [[ ${compiler[0]} == *.dll ]]; then compiler=(dotnet "${compiler[0]}"); fi
 
-mapfile -t layers < <(awk 'NF && $1 !~ /^#/ {print $1} $1 == "os/vfs_scope.fs" {exit}' os/files.txt)
+bash scripts/os_files.sh --compile "$work/contracts" > "$work/files"
+mapfile -t layers < <(awk '{print} $1 == "services/storage/VolumeStore.fs" {exit}' "$work/files")
 cat > "$work/probe.fs" <<'EOF'
 module VfsScopeCompileProbe
 open VfsScope
 let main () : int64 =
-    let store = jfsStore 0 0
-    let p = createProvider store
-    retire p
+    match RootVolume.mount () with
+    | Some volume -> retire (VolumeStore.volumeProvider volume)
+    | None -> ()
     0L
 EOF
 "${compiler[@]}" --kernel --define ADDR64 --define RBT -o "$work/probe.rbo" --entry main \

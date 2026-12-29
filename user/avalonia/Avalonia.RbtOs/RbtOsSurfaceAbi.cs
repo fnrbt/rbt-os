@@ -5,7 +5,7 @@ using System.Text;
 namespace Avalonia.RbtOs;
 
 /// <summary>
-/// Wire constants and ABI structures matching rbt-os <c>os/raw_surface.fs</c>
+/// Wire constants and ABI structures matching rbt-os <c>lib/graphics/raw_surface.fs</c>
 /// and <c>rbt_pal_surface_info_t</c>.
 /// </summary>
 public static class RbtOsSurfaceAbi
@@ -41,7 +41,7 @@ public static class RbtOsSurfaceAbi
     public const int BtnSide = 0x113;
     public const int BtnExtra = 0x114;
 
-    // Modifier bitmask carried in RawInput.Mods (matches os/gpu_comp.fs USB HID
+    // Modifier bitmask carried in RawInput.Mods (matches services/graphics/gpu_comp.fs USB HID
     // usage 0xE0..0xE7 bit order: bit 0/4 = Ctrl, 1/5 = Shift, 2/6 = Alt, 3/7 = Meta).
     public const int ModCtrl = 0x11;
     public const int ModShift = 0x22;

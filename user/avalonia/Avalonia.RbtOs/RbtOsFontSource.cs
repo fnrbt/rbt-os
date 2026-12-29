@@ -6,13 +6,13 @@ namespace Avalonia.RbtOs;
 
 /// <summary>
 /// Metadata describing a single font face exposed by rbt-os <c>Fonts/1</c>.
-/// Matches the wire format <c>handle|family|weight|italic</c> emitted by <c>os/fonts.fs</c>.
+/// Matches the wire format <c>handle|family|weight|italic</c> emitted by <c>lib/graphics/fonts.fs</c>.
 /// </summary>
 public readonly record struct RbtOsFontFaceInfo(int Handle, string Family, int Weight, bool Italic);
 
 /// <summary>
 /// Metadata describing a read-only <c>Blob/1</c> capability.
-/// Matches the wire format <c>size|digestHex|contentType|ro</c> emitted by <c>os/blob.fs</c>.
+/// Matches the wire format <c>size|digestHex|contentType|ro</c> emitted by <c>services/storage/blob.fs</c>.
 /// </summary>
 public readonly record struct RbtOsBlobStat(long Size, string DigestHex, string ContentType, bool ReadOnly);
 
@@ -266,7 +266,7 @@ public sealed class NativeRbtOsFontProvider : IRbtOsFontProvider
     private const uint KindDescription = 5;
     private const uint KindError = 6;
 
-    // Standard method IDs matching os/fonts.fs and os/blob.fs.
+    // Standard method IDs matching lib/graphics/fonts.fs and services/storage/blob.fs.
     private const int EnvResolveMethod = 3;
     private const int FontsDefaultMethod = 2;
     private const int FontsMatchMethod = 3;

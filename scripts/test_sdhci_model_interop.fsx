@@ -1,14 +1,14 @@
-// End-to-end interop test between the REAL unmodified kernel driver `os/sdhci.fs`
+// End-to-end interop test between the REAL unmodified kernel driver `drivers/storage/sdhci.fs`
 // and the `models/storage/Core/SdhciController.fs` hardware model for BOTH SDHC and eMMC.
 //
 // Run:
 //   dotnet fsi --define:HOST_TEST scripts/test_sdhci_model_interop.fsx
 //
-// Note: `os/sdhci.fs` expects kernel MMIO/PCI/bdev/memory primitives to be in scope
+// Note: `drivers/storage/sdhci.fs` expects kernel MMIO/PCI/bdev/memory primitives to be in scope
 // before it is loaded. Because FSI evaluates `#load`ed files before script body code,
 // this script writes a temporary host shim + runner under a scratch temp directory
 // (always cleaned up in `finally`), loads the REAL unmodified `models/storage/Core/*.fs`
-// and `os/sdhci.fs`, and runs all interop checks against real `SdhciController` instances.
+// and `drivers/storage/sdhci.fs`, and runs all interop checks against real `SdhciController` instances.
 
 open System
 open System.Diagnostics
@@ -16,7 +16,7 @@ open System.IO
 
 let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
 let private coreDir = Path.Combine(repoRoot, "models", "storage", "Core")
-let private osSdhciPath = Path.Combine(repoRoot, "os", "sdhci.fs")
+let private osSdhciPath = Path.Combine(repoRoot, "drivers", "storage", "sdhci.fs")
 
 let private hostShimCode = """
 [<AutoOpen>]
@@ -560,8 +560,8 @@ let private resetSim () =
     fwcfgFiles.Clear()
     lastOutput <- ""
 
-// --------------------------------------------------------------------- 1. Pure helpers from real os/sdhci.fs
-section "Real os/sdhci.fs Pure Helpers"
+// --------------------------------------------------------------------- 1. Pure helpers from real drivers/storage/sdhci.fs
+section "Real drivers/storage/sdhci.fs Pure Helpers"
 checkEq "sdClockEncode v3 200MHz -> 400kHz" ((250 <<< 8) ||| 1) (sdClockEncode 2 200000 400)
 checkEq "sdClockEncode v3 200MHz -> 25MHz" ((4 <<< 8) ||| 1) (sdClockEncode 2 200000 25000)
 checkEq "sdClockEncode v3 200MHz -> 20MHz" ((5 <<< 8) ||| 1) (sdClockEncode 2 200000 20000)
@@ -578,8 +578,8 @@ check "sdReadRetryable accepts DataCrcError" (sdReadRetryable 0x00208000)
 check "sdReadRetryable rejects CARD_REMOVE" (not (sdReadRetryable 0x00208080))
 check "sdReadRetryable rejects ADMA error" (not (sdReadRetryable 0x02008000))
 
-// --------------------------------------------------------------------- 2. Real os/sdhci.fs sdhciInit() on SDHC card (read-only + retry)
-section "Real os/sdhci.fs sdhciInit() <-> SdhciController (SDHC Read-Only & Retry)"
+// --------------------------------------------------------------------- 2. Real drivers/storage/sdhci.fs sdhciInit() on SDHC card (read-only + retry)
+section "Real drivers/storage/sdhci.fs sdhciInit() <-> SdhciController (SDHC Read-Only & Retry)"
 resetSim ()
 let sdCard = SdCard({ SdCardConfig.defaultSdhc (2L * 1024L * 1024L) with InitBusyPolls = 2 })
 let sdPat0 = makePattern 0x12uy 512
@@ -607,27 +607,27 @@ let readBlockAndGet (d: int) (bufId: int) (lba: int64) (cnt: int) =
     (res, arr.[off .. off + cnt * 512 - 1])
 
 let (r0, b0) = readBlockAndGet sdDev.Id buf 0L 1
-checkEq "SDHC os/sdhci.fs read LBA 0 status" 0 r0
-check "SDHC os/sdhci.fs read LBA 0 matches" (b0 = sdPat0)
+checkEq "SDHC drivers/storage/sdhci.fs read LBA 0 status" 0 r0
+check "SDHC drivers/storage/sdhci.fs read LBA 0 matches" (b0 = sdPat0)
 
 let (r10, b10) = readBlockAndGet sdDev.Id buf 10L 1
-checkEq "SDHC os/sdhci.fs read LBA 10 status" 0 r10
-check "SDHC os/sdhci.fs read LBA 10 matches" (b10 = sdPat10)
+checkEq "SDHC drivers/storage/sdhci.fs read LBA 10 status" 0 r10
+check "SDHC drivers/storage/sdhci.fs read LBA 10 matches" (b10 = sdPat10)
 
-// Verify os/sdhci.fs single-shot retry on injected DataCrcError!
+// Verify drivers/storage/sdhci.fs single-shot retry on injected DataCrcError!
 sdCtrl.InjectFault DataCrcError
 let (rRetry, bRetry) = readBlockAndGet sdDev.Id buf 4095L 1
-checkEq "SDHC os/sdhci.fs retries injected DataCrcError and succeeds" 0 rRetry
-check "SDHC os/sdhci.fs retried LBA 4095 matches" (bRetry = sdPatEnd)
+checkEq "SDHC drivers/storage/sdhci.fs retries injected DataCrcError and succeeds" 0 rRetry
+check "SDHC drivers/storage/sdhci.fs retried LBA 4095 matches" (bRetry = sdPatEnd)
 
-// Verify bounds & read-only enforcement in os/sdhci.fs
-checkEq "SDHC os/sdhci.fs rejects out-of-bounds read" BDEV_EBOUNDS (bdevRequest64 sdDev.Id BDEV_READ 4095L 2 buf 0 0)
-checkEq "SDHC os/sdhci.fs rejects write when RO" BDEV_EROFS (bdevRequest64 sdDev.Id BDEV_WRITE 4094L 1 buf 0 0)
-checkEq "SDHC os/sdhci.fs rejects flush when RO" BDEV_EROFS (bdevRequest64 sdDev.Id BDEV_FLUSH 0L 0 0 0 0)
+// Verify bounds & read-only enforcement in drivers/storage/sdhci.fs
+checkEq "SDHC drivers/storage/sdhci.fs rejects out-of-bounds read" BDEV_EBOUNDS (bdevRequest64 sdDev.Id BDEV_READ 4095L 2 buf 0 0)
+checkEq "SDHC drivers/storage/sdhci.fs rejects write when RO" BDEV_EROFS (bdevRequest64 sdDev.Id BDEV_WRITE 4094L 1 buf 0 0)
+checkEq "SDHC drivers/storage/sdhci.fs rejects flush when RO" BDEV_EROFS (bdevRequest64 sdDev.Id BDEV_FLUSH 0L 0 0 0 0)
 bdevBufFree buf
 
-// --------------------------------------------------------------------- 3. Real os/sdhci.fs sdhciInit() on SDHC with authorized tail write
-section "Real os/sdhci.fs sdhciInit() <-> SdhciController (SDHC Authorized Tail Write)"
+// --------------------------------------------------------------------- 3. Real drivers/storage/sdhci.fs sdhciInit() on SDHC with authorized tail write
+section "Real drivers/storage/sdhci.fs sdhciInit() <-> SdhciController (SDHC Authorized Tail Write)"
 resetSim ()
 let sdWCard = SdCard(SdCardConfig.defaultSdhc (2L * 1024L * 1024L))
 let nonce = Array.init 16 (fun i -> byte (0xA0 + i))
@@ -659,10 +659,10 @@ checkEq "Authorized SDHC readback succeeds" 0 (bdevRequest64 0 BDEV_READ 4094L 2
 check "Authorized SDHC readback matches written data" (wArr.[wOff .. wOff + 1023] = wPat)
 bdevBufFree wBuf
 
-// --------------------------------------------------------------------- 4. Real os/sdhci.fs sdhciInit() on eMMC (embedded slot)
-section "Real os/sdhci.fs sdhciInit() <-> SdhciController (eMMC Embedded Slot)"
+// --------------------------------------------------------------------- 4. Real drivers/storage/sdhci.fs sdhciInit() on eMMC (embedded slot)
+section "Real drivers/storage/sdhci.fs sdhciInit() <-> SdhciController (eMMC Embedded Slot)"
 resetSim ()
-let emmcBlocks = 8388608u // 4 GiB logical SEC_COUNT (> 4194304L required by os/sdhci.fs)
+let emmcBlocks = 8388608u // 4 GiB logical SEC_COUNT (> 4194304L required by drivers/storage/sdhci.fs)
 let emmcCard =
     SdCard({ SdCardConfig.defaultMmc (2L * 1024L * 1024L) with
                 InitBusyPolls = 2
@@ -686,17 +686,17 @@ checkEq "eMMC host-assigned RCA = 0x0001" 0x0001us emmcCard.Rca
 
 let eBuf = bdevBufAlloc 2048
 let (er0, eb0) = readBlockAndGet emmcDev.Id eBuf 0L 1
-checkEq "eMMC os/sdhci.fs read LBA 0 status" 0 er0
-check "eMMC os/sdhci.fs read LBA 0 matches" (eb0 = emmcPat0)
+checkEq "eMMC drivers/storage/sdhci.fs read LBA 0 status" 0 er0
+check "eMMC drivers/storage/sdhci.fs read LBA 0 matches" (eb0 = emmcPat0)
 let (er5, eb5) = readBlockAndGet emmcDev.Id eBuf 5L 1
-checkEq "eMMC os/sdhci.fs read LBA 5 status" 0 er5
-check "eMMC os/sdhci.fs read LBA 5 matches" (eb5 = emmcPat5)
-checkEq "eMMC os/sdhci.fs read-only rejects write" BDEV_EROFS (bdevRequest64 emmcDev.Id BDEV_WRITE 0L 1 eBuf 0 0)
-checkEq "eMMC os/sdhci.fs read-only rejects flush" BDEV_EROFS (bdevRequest64 emmcDev.Id BDEV_FLUSH 0L 0 0 0 0)
+checkEq "eMMC drivers/storage/sdhci.fs read LBA 5 status" 0 er5
+check "eMMC drivers/storage/sdhci.fs read LBA 5 matches" (eb5 = emmcPat5)
+checkEq "eMMC drivers/storage/sdhci.fs read-only rejects write" BDEV_EROFS (bdevRequest64 emmcDev.Id BDEV_WRITE 0L 1 eBuf 0 0)
+checkEq "eMMC drivers/storage/sdhci.fs read-only rejects flush" BDEV_EROFS (bdevRequest64 emmcDev.Id BDEV_FLUSH 0L 0 0 0 0)
 bdevBufFree eBuf
 
-// --------------------------------------------------------------------- 5. Real os/sdhci.fs removable-slot eMMC fallback!
-section "Real os/sdhci.fs sdhciInit() <-> SdhciController (eMMC Removable-Slot Fallback)"
+// --------------------------------------------------------------------- 5. Real drivers/storage/sdhci.fs removable-slot eMMC fallback!
+section "Real drivers/storage/sdhci.fs sdhciInit() <-> SdhciController (eMMC Removable-Slot Fallback)"
 resetSim ()
 let remEmmcCard = SdCard({ SdCardConfig.defaultMmc (2L * 1024L * 1024L) with ExtCsdSectorCount = Some 4194305u })
 let remEmmcCtrl = SdhciController(SdhciConfig.defaultV3, RamDmaMemory(64 * 1024), SdhciIrqSink.none, remEmmcCard)
@@ -706,8 +706,8 @@ sdhciInit ()
 checkEq "Removable-slot eMMC fallback registered 1 bdev" 1 registeredBdevs.Count
 checkEq "Removable-slot eMMC blocks = 4194305" 4194305L registeredBdevs.[0].Blocks
 
-// --------------------------------------------------------------------- 6. Real os/sdhci.fs mmcIdentify negative checks (EXT_CSD validation)
-section "Real os/sdhci.fs mmcIdentify EXT_CSD Validation Rejections"
+// --------------------------------------------------------------------- 6. Real drivers/storage/sdhci.fs mmcIdentify negative checks (EXT_CSD validation)
+section "Real drivers/storage/sdhci.fs mmcIdentify EXT_CSD Validation Rejections"
 let checkEmmcRejected (name: string) (secCount: uint32) (mutate: byte[] -> unit) =
     resetSim ()
     let c = SdCard({ SdCardConfig.defaultMmc (2L * 1024L * 1024L) with ExtCsdSectorCount = Some secCount })

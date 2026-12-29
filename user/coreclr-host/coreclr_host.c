@@ -93,7 +93,9 @@ static int is_host_builtin_lib(const char *path) {
     }
     const char *base = strrchr(path, '/');
     base = (base != NULL) ? (base + 1) : path;
-    return strcmp(base, "rbt_avalonia_shim") == 0 ||
+    return strcmp(base, "libc") == 0 ||
+           strcmp(base, "libc.so") == 0 ||
+           strcmp(base, "rbt_avalonia_shim") == 0 ||
            strcmp(base, "rbt_avalonia_shim.so") == 0 ||
            strcmp(base, "librbt_avalonia_shim") == 0 ||
            strcmp(base, "librbt_avalonia_shim.so") == 0 ||

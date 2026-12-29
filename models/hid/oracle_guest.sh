@@ -1,7 +1,8 @@
 #!/bin/sh
 # Guest side of the fakehid Linux oracle (busybox sh).  Loads the stock
 # drivers, unloads/reloads them, suspends and resumes, then runs the device's
-# base guest script (multi/<DEV>/guest.sh).  Prints "[t] NAME OK|FAIL detail".
+# base guest script (multi/<DEV>/guest.sh) and finally unloads the stack again
+# (teardown).  Prints "[t] NAME OK|FAIL detail".
 has() { case " $TESTS " in *" $1 "*) return 0;; esac; return 1; }
 say() { echo "[t] $*"; }
 wait_for() { n=$2; while [ "$n" -gt 0 ]; do eval "$1" && return 0; sleep 0.2; n=$((n - 1)); done; return 1; }
@@ -11,6 +12,17 @@ pd=/sys/bus/pci/devices/$DEV_PCI
 load() {     # load MODULE.ko with its recorded options
     # shellcheck disable=SC2046
     insmod "/mods/$1" $(sed -n "s/^$1 //p" /mods/order)
+}
+
+unload() {   # remove the RELOAD modules; list = the order to load them again, err = what failed
+    err=""; list=""
+    for m in $RELOAD; do
+        [ -e "/mods/$m.ko" ] || { err="$err $m-not-a-module"; continue; }
+        rmmod "$m" || err="$err rmmod-$m"
+        list="$m $list"
+    done
+    [ -z "$err" ] || return 1
+    wait_for 'gone >/dev/null 2>&1' 25 || { err=" devices still bound after rmmod"; return 1; }
 }
 
 # RELOAD: modules to cycle, consumers first.  bound: the stack is up.
@@ -47,14 +59,7 @@ else
 fi
 
 if has reload; then
-    err=""; list=""
-    for m in $RELOAD; do
-        [ -e "/mods/$m.ko" ] || { err="$err $m-not-a-module"; continue; }
-        rmmod "$m" || err="$err rmmod-$m"
-        list="$m $list"
-    done
-    if [ -n "$err" ]; then say "reload FAIL$err"
-    elif ! wait_for 'gone >/dev/null 2>&1' 25; then say "reload FAIL devices still bound after rmmod"
+    if ! unload; then say "reload FAIL$err"
     else
         for m in $list; do load "$m.ko" || err="$err insmod-$m"; done
         if [ -z "$err" ] && wait_for 'bound >/dev/null 2>&1' 75; then
@@ -86,5 +91,8 @@ if has base; then
     rc=$?
     # the base judge reads the captured data; here only a hang counts
     if [ $rc -eq 143 ] || [ $rc -eq 124 ]; then say "base FAIL guest script timed out"; else say "base OK rc=$rc"; fi
+fi
+if has teardown; then
+    if unload; then say "teardown OK unloaded, nothing left bound"; else say "teardown FAIL$err"; fi
 fi
 say "end OK"

@@ -1,12 +1,12 @@
 # Capability-Scoped Linux Docker VM & Native-vs-VM Port Matrix
 
-Engineering design for running Linux OCI/Docker workloads inside a dedicated, capability-scoped guest VM over `rbt-os`'s existing hypervisor stack ([`os/hv_vmm.fs`](../os/hv_vmm.fs), [`os/hv_virtio.fs`](../os/hv_virtio.fs), [`os/hv_cow.fs`](../os/hv_cow.fs), [`os/hv_block.fs`](../os/hv_block.fs)), plus the ranked native-vs-VM port matrix and Dinah's cross-heap GC isolation design.
+Engineering design for running Linux OCI/Docker workloads inside a dedicated, capability-scoped guest VM over `rbt-os`'s existing hypervisor stack ([`services/virtualization/hv_vmm.fs`](../services/virtualization/hv_vmm.fs), [`services/virtualization/hv_virtio.fs`](../services/virtualization/hv_virtio.fs), [`services/virtualization/hv_cow.fs`](../services/virtualization/hv_cow.fs), [`services/virtualization/hv_block.fs`](../services/virtualization/hv_block.fs)), plus the ranked native-vs-VM port matrix and Dinah's cross-heap GC isolation design.
 
 ---
 
 ## 1. Docker VM Architecture
 
-Rather than adding a Linux syscall compatibility layer to ring-0 or handing apps an ambient Docker daemon socket, `rbt-os` isolates OCI containers in **one dedicated Linux guest VM** composed by Home / [`HvCompose`](../os/hv_compose.fs). Every boundary between host capabilities and the Linux guest is an explicit, revocable virtio or `CapRpc` grant.
+Rather than adding a Linux syscall compatibility layer to ring-0 or handing apps an ambient Docker daemon socket, `rbt-os` isolates OCI containers in **one dedicated Linux guest VM** composed by Home / [`HvCompose`](../services/virtualization/hv_compose.fs). Every boundary between host capabilities and the Linux guest is an explicit, revocable virtio or `CapRpc` grant.
 
 ```mermaid
 flowchart LR
@@ -41,17 +41,17 @@ All four core VM pillars already exist in `rbt-os`:
 
 | Component | Existing File | Key Mechanisms Reused |
 |---|---|---|
-| Per-guest VMM | [`os/hv_vmm.fs`](../os/hv_vmm.fs) | One ring-0 proc per guest, 2 MiB NPT/EPT RAM chunks, x2APIC/IOAPIC/MP-table, KVM clock MSRs, exit loop, `VM_PCI_PROFILE` support |
-| Split-ring virtio | [`os/hv_virtio.fs`](../os/hv_virtio.fs) | One backend worker proc per device over SPSC rings; DMA fenced by `GuestDmaView` (`bqEnter` / `bqLeave` / `viommuDmaPage`); `VIRTIO_F_VERSION_1` |
-| COW layer disk | [`os/hv_cow.fs`](../os/hv_cow.fs), [`os/hv_block.fs`](../os/hv_block.fs) | 8-sector (4 KiB) cluster copy-on-write overlay (`Cow.openView`, `Cow.rollback`), read-only base slice, atomic generation-sector rollback, `HvDiskGrant` (`CowView`) |
-| Scoped host caps | [`os/vfs_scope.fs`](../os/vfs_scope.fs), [`os/block_lease.fs`](../os/block_lease.fs), [`os/netsvc.fs`](../os/netsvc.fs), [`os/cap_rpc.fs`](../os/cap_rpc.fs) | `VfsScope.narrow` / `revoke`, `BlockLease.OwnerGrant` / `SessionGrant`, `NdForward` / `NdForwardGuest`, `CapRpc` object routing |
+| Per-guest VMM | [`services/virtualization/hv_vmm.fs`](../services/virtualization/hv_vmm.fs) | One ring-0 proc per guest, 2 MiB NPT/EPT RAM chunks, x2APIC/IOAPIC/MP-table, KVM clock MSRs, exit loop, `VM_PCI_PROFILE` support |
+| Split-ring virtio | [`services/virtualization/hv_virtio.fs`](../services/virtualization/hv_virtio.fs) | One backend worker proc per device over SPSC rings; DMA fenced by `GuestDmaView` (`bqEnter` / `bqLeave` / `viommuDmaPage`); `VIRTIO_F_VERSION_1` |
+| COW layer disk | [`services/virtualization/hv_cow.fs`](../services/virtualization/hv_cow.fs), [`services/virtualization/hv_block.fs`](../services/virtualization/hv_block.fs) | 8-sector (4 KiB) cluster copy-on-write overlay (`Cow.openView`, `Cow.rollback`), read-only base slice, atomic generation-sector rollback, `HvDiskGrant` (`CowView`) |
+| Scoped host caps | [`services/storage/vfs_scope.fs`](../services/storage/vfs_scope.fs), [`services/storage/block_lease.fs`](../services/storage/block_lease.fs), [`services/network/netsvc.fs`](../services/network/netsvc.fs), [`os/cap_rpc.fs`](../os/cap_rpc.fs) | `VfsScope.narrow` / `revoke`, `BlockLease.OwnerGrant` / `SessionGrant`, `NdForward` / `NdForwardGuest`, `CapRpc` object routing |
 
-**Slot layout note:** `os/hv_virtio.fs` currently defines `VIRTIO_NSLOTS = 8` for MMIO virtio devices (`virtio-console` dev 3, `virtio-blk` dev 2, `virtio-net` dev 1, `virtio-gpu` dev 16, `virtio-input` dev 18, `virtio-sound`, `virtio-iommu` dev 23). Adding `virtio-vsock` (dev 19) and `virtio-fs` (dev 26) requires either attaching them via the existing PCI profile (`os/hv_vpci.fs`, `os/hv_pci.fs`) or expanding `VIRTIO_NSLOTS` from `8` to `12`.
+**Slot layout note:** `services/virtualization/hv_virtio.fs` currently defines `VIRTIO_NSLOTS = 8` for MMIO virtio devices (`virtio-console` dev 3, `virtio-blk` dev 2, `virtio-net` dev 1, `virtio-gpu` dev 16, `virtio-input` dev 18, `virtio-sound`, `virtio-iommu` dev 23). Adding `virtio-vsock` (dev 19) and `virtio-fs` (dev 26) requires either attaching them via the existing PCI profile (`services/virtualization/hv_vpci.fs`, `services/virtualization/hv_pci.fs`) or expanding `VIRTIO_NSLOTS` from `8` to `12`.
 
 ### 1.2 `virtio-vsock` Docker/Podman API Bridge -> `CapRpc` (`Docker/1`)
 
 - Inside the VM, `dockerd` (or rootless `podman`) binds **only** to `vsock://2:2375` — never to a guest TCP port or ambient host socket.
-- A dedicated host worker proc (`hvVsockProc`, mirroring `hvConProc` and `hvBlkDevProc` in [`os/hv_virtio.fs`](../os/hv_virtio.fs)) owns the split virtqueues (`rx`, `tx`, `event`) behind `GuestDmaView` DMA translation checks.
+- A dedicated host worker proc (`hvVsockProc`, mirroring `hvConProc` and `hvBlkDevProc` in [`services/virtualization/hv_virtio.fs`](../services/virtualization/hv_virtio.fs)) owns the split virtqueues (`rx`, `tx`, `event`) behind `GuestDmaView` DMA translation checks.
 - The worker exposes a framed host-side `CapRpc` service (`Docker/1`) rather than forwarding raw arbitrary HTTP paths to untrusted apps:
   - `run` — validated against an explicit launch policy (allowed image digests, memory/CPU ceiling, approved `VfsScope` mount aliases, approved port list).
   - `stop` / `inspect` / `ps` / `logs` — scoped strictly to containers minted under the caller's `Docker/1` child capability (a caller cannot list or stop sibling tenants' containers).
@@ -60,9 +60,9 @@ All four core VM pillars already exist in `rbt-os`:
 
 ### 1.3 `virtio-fs` Scoped to Explicit `VfsScope.Grant` Bind Mounts
 
-- Each container bind mount is registered with the composer as a named `virtio-fs` tag backed by a single [`VfsScope.Grant`](../os/vfs_scope.fs) (typically narrowed via `VfsScope.narrow` to a subdirectory, RO/RW `Rights`, `ByteQuota`, and `EntryQuota`).
+- Each container bind mount is registered with the composer as a named `virtio-fs` tag backed by a single [`VfsScope.Grant`](../services/storage/vfs_scope.fs) (typically narrowed via `VfsScope.narrow` to a subdirectory, RO/RW `Rights`, `ByteQuota`, and `EntryQuota`).
 - A host worker proc (`hvFsProc`) translates guest FUSE requests (`LOOKUP`, `GETATTR`, `OPEN`, `READ`, `WRITE`, `CREATE`, `MKDIR`, `UNLINK`, `READDIR`, `STATFS`) directly onto `VfsScope.stat`, `list`, `read`, `write`, `mkdir`, and `delete`.
-- Security properties inherited automatically from `os/vfs_scope.fs`:
+- Security properties inherited automatically from `services/storage/vfs_scope.fs`:
   - **Zero ambient host paths:** the guest sees only its granted mount tag; `..` traversal and symlink escapes cannot cross the lease root.
   - **Path validation & quotas:** `maxSegmentLen = 56`, `maxPathDepth = 32`, and hierarchical byte/entry quotas enforced across the lease chain.
   - **Instant revocation:** calling `VfsScope.revoke` on the host immediately fails subsequent guest FUSE operations with `EACCES` / `ESTALE` without needing guest cooperation.
@@ -75,14 +75,14 @@ Storage inside the Docker VM is deliberately split into **two separate block dev
    - Immutable pulled base image layers reside on a read-only `BdevPartition` base slice (`Cow` magic `0x42435346` / `0x31455341`).
    - Writable ephemeral container state lives in a disjoint overlay partition (`0x43435346` / `0x3130574F`).
    - `HvDiskGrant` enforces single-owner write isolation and atomic generation-sector rollback (`Cow.rollback`) to wipe corrupted container state cleanly.
-   - **Current limit to address in implementation:** `Cow.MaxSectors` in [`os/hv_cow.fs`](../os/hv_cow.fs#L14) is currently `1048576L` (512 MiB, <= 512 KiB RAM index). For multi-gigabyte OCI images, either raise the cluster size (e.g., 64 KiB clusters for a 4 GiB+ overlay with the same RAM index footprint) or back the writable overlay with a [`BlockLease`](../os/block_lease.fs) volume pool.
+   - **Current limit to address in implementation:** `Cow.MaxSectors` in [`services/virtualization/hv_cow.fs`](../services/virtualization/hv_cow.fs#L14) is currently `1048576L` (512 MiB, <= 512 KiB RAM index). For multi-gigabyte OCI images, either raise the cluster size (e.g., 64 KiB clusters for a 4 GiB+ overlay with the same RAM index footprint) or back the writable overlay with a [`BlockLease`](../services/storage/block_lease.fs) volume pool.
 2. **Durable application data volume (`/dev/vdb`, e.g., `PGDATA`) — `BlockLease.SessionGrant`**
    - Mounted separately from the OCI overlay so updating or rolling back a container image **never** rolls back or discards committed database WAL/data pages.
    - Home retains `BlockLease.OwnerGrant` and delegates only a revocable `SessionGrant` (with explicit block quota and flush semantics) to the VM's `hvBlkDevProc`.
 
 ### 1.5 Explicit Port-Forward Capabilities (`PortCap/1` over `NdForward`)
 
-- [`os/netdev.fs`](../os/netdev.fs) and [`os/netsvc.fs`](../os/netsvc.fs) already model guest forwarding explicitly via `NdForward = { Address: int; Port: int; Dns: int }` and `NdForwardGuest`.
+- [`services/network/netdev.fs`](../services/network/netdev.fs) and [`services/network/netsvc.fs`](../services/network/netsvc.fs) already model guest forwarding explicitly via `NdForward = { Address: int; Port: int; Dns: int }` and `NdForwardGuest`.
 - We extend this pattern with **per-port capability grants (`PortCap/1`)**:
   - A container listens on its private guest virtual IP (no host `0.0.0.0` binding, no wildcard NAT table).
   - The composer mints a `PortCap/1` binding `{ vmId; guestPort; proto = TCP; peerAllow }` and delivers it only to authorized client processes inside their `CapRpc` `Environment/1`.
@@ -129,7 +129,7 @@ Ranked from **lowest friction / strongest native capability fit** to **highest f
 | Rank | Workload / Runtime | Recommended Target | Execution Model & Existing Primitives | W^X Posture | Key Gap / Risk |
 |---:|---|---|---|---|---|
 | 1 | **WASI-P2 (WebAssembly components)** | **Native** | `UserProcess` + existing `user/boxes/` Wasm memory model + `CapRpc` host imports | Static `CodeRx` (AOT) or `DualCodeWx` -> `sealRegionRx` | Component-model WIT -> `CapRpc` adapter generation |
-| 2 | **Dinah Shell** | **Native (done)** | Ring-3 `dinah.elf` + [`user/dinah/cap_shell.dinah`](../user/dinah/cap_shell.dinah) + [`os/dinah_shell.fs`](../os/dinah_shell.fs) | `mprotect` seal `RW` -> `RX` (`os/foreign_app.fs`) | Wiring `DinahShell` flags into `foreign_app.fs` in Wave 3 |
+| 2 | **Dinah Shell** | **Native (done)** | Ring-3 `dinah.elf` + [`user/dinah/cap_shell.dinah`](../user/dinah/cap_shell.dinah) + [`os/dinah_shell.fs`](../os/dinah_shell.fs) | `mprotect` seal `RW` -> `RX` (`user/components/foreign_app.fs`) | Wiring `DinahShell` flags into `foreign_app.fs` in Wave 3 |
 | 3 | **Erlang / BEAM interpreter** | **Native** | `UserProcess` (`spawnThread` + `futex` for schedulers), `VfsScope`, `netsvc` | Pure `CodeRx` interpreter (or dual-mapped JIT later) | Freestanding `user/libc` POSIX timer/poll subset |
 | 4 | **Native NT symbiosis** | **Native (in progress)** | Existing `os/nt_vfs_bridge.fs` + `UserProcess` multi-page PE loader | Static `CodeRx` + guarded page tables | Completing Win32 subsystem API surface |
 | 5 | **`.NET` NativeAOT** | **Native** | `UserProcess` Phase 1 (`spawnThread`, `futex`, `NoAccess`/`ReadOnly` guard pages, `#PF` upcall, `Packages/1` — see [`docs/dotnet-on-rbt.md`](dotnet-on-rbt.md)) | Static `CodeRx` only (no RyuJIT required) | Freestanding `libc++` / `System.Native` PAL completion |

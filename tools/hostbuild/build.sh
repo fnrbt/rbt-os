@@ -119,7 +119,7 @@ FAKENIC_SRC=$(sed -n 's#.*<Compile Include="\([^"]*\)".*#\1#p' "$TREE/models/nic
 proj Tests.Host tests "$HB/tests/Check.fs" "$HB/tests/MachineTests.fs" "$HB/tests/MemTests.fs" \
   "$OUT/gen/tests/OverlaySample.fs" "$HB/tests/OverlayTests.fs" "$HB/tests/PciTests.fs" "$OUT/gen/tests/DriverTests.fs" "$HB/tests/RtTests.fs" \
   $FAKENIC_SRC "$HB/devices/IgcModel.fs" "$HB/tests/IgcModelTests.fs" \
-  "$HB/doubles/Ipc.fs" "$HB/doubles/Netdev.fs" "$HB/doubles/Platform.fs" "$TREE/os/igc.fs" \
+  "$HB/doubles/Ipc.fs" "$HB/doubles/Netdev.fs" "$HB/doubles/Platform.fs" "$TREE/drivers/network/igc.fs" \
   "$HB/tests/IgcDriverTests.fs" "$HB/tests/Program.fs"
 cat > "$OUT/probe/Probe.fs" <<'P'
 module Probe

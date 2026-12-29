@@ -66,6 +66,13 @@ if has roles; then
     request pr-source $T/port0/power_role source; sleep 1; snap pr-source
     request pr-sink $T/port0/power_role sink; sleep 1; snap pr-sink
 fi
+if has partner-reset; then
+    # the dock hard-resets PD, is detached, then comes back
+    snap partner-before
+    event 1 5; sleep 3; snap partner-reset
+    event 1 3; sleep 2; snap partner-detach
+    event 1 1; wait_for "[ -d $T/port0-partner ]" 25; sleep 4; snap partner-reattach
+fi
 if has dp; then
     A=$T/port0-partner/port0-partner.0
     request dp-pin-e $A/displayport/pin_assignment E; sleep 1; snap dp-pin-e

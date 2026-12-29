@@ -186,6 +186,14 @@ let run (outDir: string option) =
     let ct = m2.Profile.Info.Video.Head.Entities |> List.pick (fun e -> match e.Kind with CameraTerminal _ -> Some e.Id | _ -> None)
     let rc, pv = ctrlIn m2 0xa1 Uvc.GET_CUR 0x1100 (ct <<< 8) 1
     check "privacy open" (rc = 1 && pv.[0] = 0uy)
+    let checkClosed name (camera: CameraModel) =
+        for vf in camera.Profile.Info.Video do
+            let terminal = vf.Entities |> List.pick (fun e -> match e.Kind with CameraTerminal _ -> Some e.Id | _ -> None)
+            let rc, value = ctrlIn camera 0xa1 Uvc.GET_CUR 0x1100 ((terminal <<< 8) ||| vf.VcInterface) 1
+            check $"{name} VC {vf.VcInterface}" (rc = 1 && value.[0] = 1uy)
+    let closed = CameraModel({ CamOptions.defaults with Profile = "b751"; ShutterClosed = true }, clock, log, TestHost())
+    enumerate closed
+    checkClosed "physical shutter closed at power-on" closed
     check "privacy is read-only" (ctrlOut m2 0x21 Uvc.SET_CUR 0x1100 (ct <<< 8) [| 1uy |] < 0)
     m2.Command "shutter close" |> ignore
     let st = Array.zeroCreate<byte> 32
@@ -246,6 +254,7 @@ let run (outDir: string option) =
          enumerate m2
          m2.DataIn(0x83, Array.zeroCreate 32, 32) = UsbRc.NAK &&
          m2.DataIn(0x85, Array.zeroCreate 32, 32) = UsbRc.NAK)
+    checkClosed "physical shutter remains closed after replug" m2
     let badDescCases : (string * byte[]) list =
         [ "empty", [||]
           "short-cfg", [| 5uy; 2uy; 5uy; 0uy; 1uy |]

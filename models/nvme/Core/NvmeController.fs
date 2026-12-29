@@ -211,7 +211,7 @@ type private ErrorLogEntry =
       Nsid: uint32 }
 
 /// Real PCIe NVMe 1.4 controller hardware model.
-/// Compatible with both Linux `nvme.ko` and `rbt-os`'s `os/nvme.fs`.
+/// Compatible with both Linux `nvme.ko` and `rbt-os`'s `drivers/storage/nvme.fs`.
 type NvmeController(host: INvmeHost, options: NvmeOptions) =
     let log msg = host.Log msg
 

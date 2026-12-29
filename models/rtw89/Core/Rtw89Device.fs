@@ -352,7 +352,7 @@ type Rtw89Device(dma: IRtw89Dma) =
             pcieDmaStop1 <- value
             // Real RTL8852AE R_AX_PCIE_DMA_STOP1 layout sets bits 8..19 for ACH/MGQ/HIQ
             // and clears BIT(18) (0x40000) for CH12 FWCMD and BIT(20) (0x100000) for RX/RPQ.
-            // Keep legacy bit layout when none of bits 8..11 are set (used by os/rtw89.fs/tests).
+            // Keep legacy bit layout when none of bits 8..11 are set (used by drivers/network/rtw89.fs/tests).
             if (value &&& 0x00000F00u) <> 0u then
                 ach0.Stopped <- (value &&& 0x00000100u) <> 0u
                 ch12.Stopped <- (value &&& 0x00040000u) <> 0u

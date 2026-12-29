@@ -10,7 +10,11 @@ open OsImg.AotFile
 let usage () =
     eprintfn """usage:
   osimg link -o OUT.efi [--entry SYM] [--start SYM] [--map OUT.map]
-             [--image-base HEX] [--boot-window-mib N (8)] [--no-legacy-gop] IN.rbo...
+             [--image-base HEX] [--boot-window-mib N (8)] [--no-legacy-gop]
+             [--asset FILE] [--actor ID FILE.rbo]... IN.rbo...
+      --asset embeds one read-only blob (boot info +0xA8 pointer, +0xB0 byte count)
+      each positive decimal actor ID links FILE.rbo with its private
+      .kernel.rbo, .runtime.rbo and optional .crypto.rbo companions
       link modules into a UEFI image (default entry <main>, start rt_kernel_start)
   osimg gen-hello OUT.rbo     write the hand-assembled self-test module
                               (link it with --entry %s)
@@ -58,17 +62,43 @@ let private stampBuild (pe: byte[]) (map: string option) =
     Array.Copy(digest, 0, pe, 64, digest.Length)
     Pe.updateChecksum pe
 
+let private actorId (value: string) =
+    match UInt64.TryParse(value, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+    | true, id when id > 0UL -> id
+    | _ -> failwithf "invalid actor ID '%s': expected a positive decimal integer" value
+
+let private loadModule (path: string) = Path.GetFileName path, read (File.ReadAllBytes path)
+
+let private loadActor (id, path: string) : Link.Actor =
+    let crypto = Path.ChangeExtension(path, ".crypto.rbo")
+    { Id = id
+      Modules =
+        [ yield loadModule path
+          yield loadModule (Path.ChangeExtension(path, ".kernel.rbo"))
+          yield loadModule (Path.ChangeExtension(path, ".runtime.rbo"))
+          if File.Exists crypto then yield loadModule crypto ] }
+
 let linkCmd (args: string list) =
     let mutable opts = Link.defaultOptions
     let mutable out = None
     let mutable map = None
     let inputs = ResizeArray<string>()
+    let actors = ResizeArray<uint64 * string>()
     let rec go =
         function
         | "-o" :: v :: rest -> out <- Some v; go rest
         | "--entry" :: v :: rest -> opts <- { opts with Entry = v }; go rest
         | "--start" :: v :: rest -> opts <- { opts with Start = v }; go rest
         | "--map" :: v :: rest -> map <- Some v; go rest
+        | "--asset" :: _ when opts.Asset.Length <> 0 -> failwith "only one --asset is supported"
+        | "--asset" :: path :: rest when not (path.StartsWith "-") ->
+            let bytes = File.ReadAllBytes path
+            if bytes.Length = 0 then failwithf "--asset: empty file: %s" path
+            opts <- { opts with Asset = bytes }
+            go rest
+        | "--asset" :: _ -> failwith "--asset requires FILE"
+        | "--actor" :: id :: path :: rest -> actors.Add(actorId id, path); go rest
+        | "--actor" :: _ -> failwith "--actor requires ID FILE.rbo"
         | "--image-base" :: v :: rest ->
             opts <- { opts with ImageBase = Convert.ToUInt64(v.Replace("0x", ""), 16) }; go rest
         | "--boot-window-mib" :: v :: rest ->
@@ -81,14 +111,124 @@ let linkCmd (args: string list) =
     match out with
     | None -> usage ()
     | Some out ->
-        let mods = [ for f in inputs -> Path.GetFileName f, read (File.ReadAllBytes f) ]
-        let img = Link.link opts mods
+        let mods = [ for f in inputs -> loadModule f ]
+        let groups = [ for actor in actors -> loadActor actor ]
+        let img = Link.linkWithActors opts mods groups
         map |> Option.iter (fun m -> writeMap m img opts.ImageBase)
         stampBuild img.Pe map
         File.WriteAllBytes(out, img.Pe)
         printfn "osimg: %s: %d bytes, %d module(s), entry %s @rva 0x%x, start %s, %d absolute relocation(s)"
-            out img.Pe.Length mods.Length opts.Entry img.EntryRva opts.Start img.AbsRelocs
+            out img.Pe.Length (mods.Length + List.sumBy (fun (g: Link.Actor) -> g.Modules.Length) groups)
+            opts.Entry img.EntryRva opts.Start img.AbsRelocs
         0
+
+let private actorTests check (kernel: AotModule) gc =
+    let sym name section offset =
+        { Name = name; Section = section; Offset = offset; Size = 8; IsExported = true; Align = 8 }
+    let main =
+        { empty with
+            Text = [| 0xe8uy; 0uy; 0uy; 0uy; 0uy; 0xc3uy; 0uy; 0uy |]
+            Rodata = Array.append (BitConverter.GetBytes 8UL) (BitConverter.GetBytes 42UL)
+            Data = Array.zeroCreate 16
+            Symbols =
+                [| sym "<main>" ".text" 0; sym "__rbt_functable" ".data" 0; sym "__rbt_statics" ".data" 8
+                   sym "__rbt_heap_literals_size" ".rodata" 0; sym "__rbt_heap_literals" ".rodata" 8 |]
+            Relocations =
+                [| { Offset = 0; SitePos = 1; SiteKind = LongBranch; Kind = CallRel; Symbol = "rt_closure_entry"; Addend = 0L } |]
+            DataRelocations = [| { Section = ".data"; Offset = 0; Symbol = "private"; Addend = 0L } |]
+            GcTable = gc }
+    let code name = { empty with Text = Array.create 8 0xc3uy; Symbols = [| sym name ".text" 0 |] }
+    let actor id m : Link.Actor =
+        { Id = id; Modules = [ "main", m; "kernel", code "rt_closure_entry"; "runtime", code "private" ] }
+    let link host groups =
+        Link.linkWithActors { Link.defaultOptions with Entry = TestModules.helloEntry } [ "kernel", host ] groups
+    let d = actor 7UL main
+    let asset = Array.init 4099 (fun i -> byte (i + 17))
+    let img =
+        Link.linkWithActors { Link.defaultOptions with Entry = TestModules.helloEntry; Asset = asset }
+            [ "kernel", kernel ] [ d; actor 9UL main ]
+    let pe = img.Pe
+    let intAt off = BitConverter.ToInt32(pe, off)
+    let headers = intAt 60 + 24 + 240
+    let fileOffset index rva =
+        let section = headers + index * 40
+        intAt (section + 20) + rva - intAt (section + 12)
+    let rva name = (img.Symbols |> List.find (fun p -> p.Name = name)).Rva
+    let u64 off = BitConverter.ToUInt64(pe, off)
+    let va name = Link.defaultOptions.ImageBase + uint64 (rva name)
+    let directory = fileOffset 1 (rva "__osimg_actor_directory")
+    let validRecord offset id prefix =
+        let entry = prefix + "<main>"
+        let closure = prefix + "rt_closure_entry"
+        let literals = prefix + "__rbt_heap_literals"
+        let table = prefix + "__rbt_functable"
+        let pc = rva entry
+        u64 offset = id && u64 (offset + 8) = va entry && u64 (offset + 16) = va closure &&
+        u64 (offset + 24) = va literals && u64 (fileOffset 1 (rva literals) - 8) = 8UL &&
+        pc + 5 + intAt (fileOffset 0 pc + 1) = rva closure &&
+        u64 (fileOffset 2 (rva table)) = va (prefix + "private")
+    check "actor directory and private code/table bindings survive repeated module and symbol names"
+        (u64 directory = 2UL && validRecord (directory + 8) 7UL "actor[7]:" &&
+         validRecord (directory + 40) 9UL "actor[9]:" && img.AbsRelocs = 10)
+    let gcStart = fileOffset 1 (rva "__gctable")
+    let gcEnd = fileOffset 1 (rva "__gctable_end")
+    let assetRva = rva "__osimg_asset"
+    let assetStart = fileOffset 1 assetRva
+    let ro = headers + 40
+    check "opaque asset follows GC data and ends inside read-only .rdata without padding in its length"
+        (assetStart >= gcEnd && assetRva % 16 = 0 && intAt (ro + 36) = 0x40000040 &&
+         assetRva + asset.Length = intAt (ro + 12) + intAt (ro + 8) &&
+         pe.AsSpan(assetStart, asset.Length).SequenceEqual(asset.AsSpan()))
+    // lea rax,[rip+disp32]; mov [r15+0xa8],rax; mov eax,len; mov [r15+0xb0],rax
+    let stubStart = fileOffset 0 img.TextRva
+    let store = pe.AsSpan(stubStart, img.StubSize).IndexOf([| 0x49uy; 0x89uy; 0x87uy; 0xa8uy; 0uy; 0uy; 0uy |].AsSpan())
+    let pos = stubStart + store
+    check "boot info points at the relocated asset and records its exact byte length"
+        (store >= 7 && pe.[pos-7..pos-5] = [| 0x48uy; 0x8duy; 0x05uy |] &&
+         img.TextRva + store + intAt (pos - 4) = assetRva && pe.[pos+7] = 0xb8uy &&
+         intAt (pos+8) = asset.Length && pe.[pos+12..pos+18] = [| 0x49uy; 0x89uy; 0x87uy; 0xb0uy; 0uy; 0uy; 0uy |])
+    check "actor GC functions use the linked text base"
+        (GcTable.functions pe.[gcStart..gcEnd-1] =
+            [ for prefix in [ "actor[7]:"; "actor[9]:" ] do
+                let start = rva (prefix + "<main>") - img.TextBaseRva
+                yield "f", start, start + 8 ])
+    let rejects (expected: string) host groups =
+        try link host groups |> ignore; false
+        with Failure message -> message.Contains expected
+    let call target = { main with Relocations = [| { main.Relocations.[0] with Symbol = target } |] }
+    let slot (m: AotModule) target = { m with DataRelocations = [| { m.DataRelocations.[0] with Symbol = target } |] }
+    check "actor may not import kernel symbols or linker defaults"
+        (rejects "unresolved symbols" kernel [ actor 7UL (call TestModules.helloEntry) ] &&
+         rejects "unresolved symbols" kernel [ actor 7UL (slot main "__image_base") ])
+    check "kernel and sibling actor cannot import private code, even using qualified map names"
+        (rejects "unresolved symbols" (slot kernel "private") [ d ] &&
+         rejects "unresolved symbols" (slot kernel "actor[7]:private") [ d ] &&
+         rejects "unresolved symbols" kernel [ d; actor 9UL (call "actor[7]:private") ])
+    check "actor cannot reference static storage from code or data"
+        (rejects "references __rbt_statics" kernel [ actor 7UL (call "__rbt_statics") ] &&
+         rejects "references __rbt_statics" kernel [ actor 7UL (slot main "__rbt_statics") ])
+    check "invalid or repeated actor IDs are refused"
+        (rejects "duplicate actor ID" kernel [ d; d ] &&
+         ([ "0"; "-1"; "1.5"; "18446744073709551616" ] |> List.forall (fun value ->
+            try actorId value |> ignore; false with Failure _ -> true)))
+    check "actor literal length must agree with the preceding size word"
+        (rejects "invalid heap literal size" kernel [ actor 7UL { main with Rodata = Array.zeroCreate 16 } ])
+    let literalImage bytes =
+        let rodata = Array.zeroCreate<byte> (bytes + 8)
+        BitConverter.TryWriteBytes(rodata.AsSpan(), int64 bytes) |> ignore
+        let literals =
+            { empty with Rodata = rodata
+                         Symbols = [| sym "__rbt_heap_literals_size" ".rodata" 0
+                                      { sym "__rbt_heap_literals" ".rodata" 8 with Size = bytes } |] }
+        Link.link { Link.defaultOptions with Entry = TestModules.helloEntry; BootWindowBytes = 2L <<< 20 }
+            [ "kernel", kernel; "literals", literals ]
+    let capacity = (1 <<< 20) - 4096 - 6656 - 8 - 16
+    let plain = literalImage capacity
+    check "kernel literals fit up to the boot heap boundary with no image asset"
+        (plain.Symbols |> List.forall (fun p -> p.Name <> "__osimg_asset"))
+    check "kernel literals cannot consume the boot tables or stack"
+        (try literalImage (capacity + 8) |> ignore; false
+         with Failure message -> message.Contains "kernel heap literals" && message.Contains "boot window")
 
 let selftest () =
     let mutable fails = 0
@@ -142,7 +282,7 @@ let selftest () =
     let pe2 = img2.Pe
     let peOff2 = int (BitConverter.ToUInt32(pe2, 60))
     check "image without relocations is not RELOCS_STRIPPED" (img2.AbsRelocs = 0 && (int (BitConverter.ToUInt16(pe2, peOff2 + 22)) &&& 1) = 0)
-    let fails0 = fails
+    actorTests check m (gc 5)
     (try
         Link.link { opts with Entry = "nope" } [ "hello", m ] |> ignore
         check "unresolved entry is an error" false
@@ -156,7 +296,6 @@ let selftest () =
         Link.link opts [ "minirt", TestModules.minirt (); "k.kernel", fake; "main", m ] |> ignore
         check "minirt next to a real runtime is a clear error" false
      with ex -> check "minirt next to a real runtime is a clear error" (ex.Message.Contains "stand-in runtime" && ex.Message.Contains "OUT.runtime.rbo"))
-    ignore fails0
     printfn "osimg selftest: %s" (if fails = 0 then "PASS" else sprintf "FAIL (%d)" fails)
     if fails = 0 then 0 else 1
 

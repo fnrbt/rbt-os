@@ -75,6 +75,16 @@ let private sysChanRecvCap = 0x103AL
 [<Literal>]
 let private sysFutexWaitIo = 0x103BL
 [<Literal>]
+let private sysRingLink = 0x10B0L
+[<Literal>]
+let private ringOpPark = 1L
+// Fixed guest address of the RingLink view (RBT_RING_WORKER_BASE).
+[<Literal>]
+let private ringGuestVa = 0x803e000000L
+// Marks a thread parked on the ring in chanWaitHandles. Never a guest handle.
+[<Literal>]
+let private ringWaitHandle = -2L
+[<Literal>]
 let private shmSendFlagMove = 1L
 let mutable private nextChanOwnerId = 1L
 [<Literal>]
@@ -498,7 +508,15 @@ let private failCode (msg: string) (code: int64) : unit =
 /// Reusable ring-3 ELF worker session backed by unified OsChan (CHN1).
 type ChanWorkerSession = {
     Channel: OsChan.ChanEnd
+    // Host end of the direct ring, only from openRingWorker. The session owns
+    // it: never close it directly, and never use it after Close.
+    Ring: RingLink.End option
+    // Runs the guest until the ring (or Channel, without a ring) is readable. A
+    // closed or malformed ring also counts as readable.
     PumpUntilPending: int -> Result<unit, string>
+    // Redeem a Gpu/1 image-export ticket from this session. A positive buf
+    // handle is owned by the caller; tickets mean nothing to other sessions.
+    TakeImage: int -> int
     Close: unit -> unit
 }
 
@@ -935,10 +953,42 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
                                             Logged = Array.zeroCreate<bool> count
                                         }
 
+// One end of a guest-to-guest ring. The launcher and the session bound to it
+// share this record, so the end is closed once whichever of them cleans up.
+type private OwnedRing = {
+    RingEnd: RingLink.End
+    mutable RingOpen: bool
+}
+
+let private closeOwnedRing (ring: OwnedRing) : unit =
+    if ring.RingOpen then
+        ring.RingOpen <- false
+        RingLink.close ring.RingEnd
+
+type private RingMode =
+    | NoRing
+    | HostRing             // the session creates the link; the host drives the other end
+    // Another guest has the other end. The launcher decides whether this one gets
+    // the render-only Gpu/1; without it the session has no Gpu/1 at all.
+    | PeerRing of ring: OwnedRing * grantGpu: bool
+
+type private PeerState =
+    | PeerRan
+    | PeerIdle of Deadline // no thread could run; the next guest deadline
+    | PeerExited of int64
+
+type private RingPeer = {
+    // Run at most this many guest steps without waiting. An Error is terminal.
+    StepPeer: int -> Result<PeerState, string>
+    ClosePeer: unit -> unit
+}
+
 type private WorkerResult =
+    | ProgramExit of int64
     | VfsWorker of VfsWorkerSession
     | ChanWorker of ChanWorkerSession
     | SurfaceWorker of SurfaceWorkerSession
+    | RingPeerWorker of RingPeer
 
 let private packPalChanReply (reqId: uint32) (flags: uint32) (resBytes: byte[]) : byte[] =
     let out = Array.zeroCreate<byte> (8 + resBytes.Length)
@@ -946,6 +996,24 @@ let private packPalChanReply (reqId: uint32) (flags: uint32) (resBytes: byte[]) 
     putU32LE out 4 (int64 flags)
     if resBytes.Length > 0 then Array.blit resBytes 0 out 8 resBytes.Length
     out
+
+/// Whether a framed send of `len` bytes would finish without waiting for the
+/// receiver: 0 if so, errAgain if it must drain first, errInval if the message can
+/// never fit. A closed channel gives 0, because the send itself fails at once. The
+/// answer holds until the next send, as only the caller writes to this direction.
+let private chanSendRoom (ch: OsChan.ChanEnd) (len: int) (hasCap: bool) : int64 =
+    let core = ch.Core
+    if ch.Closed || core.ClosedA || core.ClosedB then 0L
+    else
+        let ring = if ch.IsB then core.BtoA else core.AtoB
+        let caps = if ch.IsB then core.CapsBtoA else core.CapsAtoB
+        let chunk = core.FrameChunkBytes
+        let frames = if len <= 0 then 1 else (len + chunk - 1) / chunk
+        let needed = len + frames * OsChan.FrameHeaderBytes
+        if needed > OsChan.ringCapacity ring then errInval
+        elif needed > OsChan.ringFree ring then errAgain
+        elif hasCap && OsChan.capQueueCount caps >= caps.Slots.Length then errAgain
+        else 0L
 
 let rec private releasePalRpcBuffers (v: CapRpc.Value) : unit =
     match v with
@@ -958,11 +1026,14 @@ let rec private releasePalRpcBuffers (v: CapRpc.Value) : unit =
         for i = 0 to fields.Length - 1 do releasePalRpcBuffers (snd fields.[i])
     | _ -> ()
 
+// A project's exit status is application output, not a probe assertion.
+type private GuestMode = SyscallProbe | RuntimeGuest | ProjectGuest
+
 let private runWithPkgCore
     (gate: Ring3Gate)
     (elfBytes: byte[])
     (rpkBytesOpt: byte[] option)
-    (runtimeMode: bool)
+    (mode: GuestMode)
     (vfsChannel: (string * string) option)
     (chanRingBytes: int)
     (surfaceCfg: (int * int) option)
@@ -971,7 +1042,12 @@ let private runWithPkgCore
     (presentCallbackOpt: (byte[] -> int -> int -> bool) option)
     (pollEventCallbackOpt: (unit -> struct (int64 * int64 * int64 * int64)) option)
     (customMaxStepsOpt: int option)
+    (ringMode: RingMode)
     : Result<WorkerResult option, string> =
+            let useRingLink = match ringMode with NoRing -> false | HostRing | PeerRing _ -> true
+            let isRingPeer = match ringMode with PeerRing _ -> true | NoRing | HostRing -> false
+            let gpuGranted = match ringMode with PeerRing (_, grantGpu) -> grantGpu | NoRing | HostRing -> true
+            let runtimeMode = mode <> SyscallProbe
             let isWorker = vfsChannel.IsSome || chanRingBytes > 0 || surfaceCfg.IsSome
             let surfW, surfH, surfStride, surfBytes, surfPages =
                 match surfaceCfg with
@@ -1276,6 +1352,64 @@ let private runWithPkgCore
                                             elif h = chanCapDefault then workerGuestChanOpt
                                             elif h >= dynChanHandleBase then OsChan.lookupHandle chanOwnerId (h - dynChanHandleBase)
                                             else None
+                                        // A ring session's guest and the reader of its channels share this host
+                                        // process, so a send that waited for space could only time out. Others
+                                        // keep OsChan's blocking send.
+                                        let ringSendRoom (ch: OsChan.ChanEnd) (len: int) (hasCap: bool) : int64 =
+                                            if useRingLink then chanSendRoom ch len hasCap else 0L
+                                        // ringSendRoom for a guest's send on handle h. PAL calls are synchronous,
+                                        // so a ring session must take each reply before its next call. The reply
+                                        // direction is then empty at dispatch. Poll also counts a reply that a
+                                        // short receive buffer left in ReadyFrames, outside the byte ring.
+                                        let guestSendRoom (h: int64) (ch: OsChan.ChanEnd) (len: int) (hasCap: bool) : int64 =
+                                            if useRingLink && h = palChanCapDefault && (OsChan.poll ch &&& OsChan.PollReadable) <> 0 then errAgain
+                                            else ringSendRoom ch len hasCap
+                                        let ringHostOpt, ringGuestOpt =
+                                            match ringMode with
+                                            | NoRing -> None, None
+                                            | PeerRing (ring, _) -> None, Some ring.RingEnd
+                                            | HostRing ->
+                                                match RingLink.create () with
+                                                | Some (hEnd, gEnd) -> Some hEnd, Some gEnd
+                                                | None -> None, None
+                                        // The guest has not run yet. Binding fails if any page is already mapped.
+                                        let ringBound =
+                                            match ringGuestOpt with
+                                            | Some g -> RingLink.bind g sb.Root (ringGuestVa * 1L<userva>)
+                                            | None -> false
+                                        let mutable ringHostOpen = ringHostOpt.IsSome
+                                        let mutable ringGuestOpen = ringGuestOpt.IsSome
+                                        let closeRingHost () : unit =
+                                            if ringHostOpen then
+                                                ringHostOpen <- false
+                                                match ringHostOpt with
+                                                | Some h -> RingLink.close h
+                                                | None -> ()
+                                        let closeRingGuest () : unit =
+                                            if ringGuestOpen then
+                                                ringGuestOpen <- false
+                                                match ringMode, ringGuestOpt with
+                                                | PeerRing (ring, _), _ -> closeOwnedRing ring
+                                                | _, Some g -> RingLink.close g
+                                                | _, None -> ()
+                                        // The ring pages are not in the UserProcess manifest, so its overlap
+                                        // checks cannot see them.
+                                        let overlapsRing (va: int64) (pages: int64) : bool =
+                                            useRingLink && va < ringGuestVa + int64 RingLink.pageCount * pageBytes64 &&
+                                            va > ringGuestVa - pages * pageBytes64
+                                        // The result of a park for these events (1 readable, 2 writable) that need
+                                        // not wait, or 0 to keep the thread parked. Never enter RingLink's blocking
+                                        // park here: whoever would wake it, the host or the other guest, runs on
+                                        // this same host.
+                                        let tryRingPark (g: RingLink.End) (mask: int64) : int64 =
+                                            int64 (RingLink.ready g (int mask))
+                                        // A ring worker sends its Channel sidecar before the ring completion, so
+                                        // only the ring decides when a reply is complete.
+                                        let workerHostReadable () : bool =
+                                            match ringHostOpt, workerHostChanOpt with
+                                            | Some h, _ -> RingLink.readable h
+                                            | None, Some ch -> (OsChan.poll ch &&& OsChan.PollReadable) <> 0
+                                            | None, None -> false
                                         let mutable workerRespReady = false
                                         let threads = ResizeArray<UserThread>()
                                         let threadFutexDeadlines = ResizeArray<int64>()
@@ -1345,6 +1479,15 @@ let private runWithPkgCore
                                         let rngFallback : RngFallback = { Seed = 0UL; Warned = false }
                                         let mutable shmNextVa = shmArenaBase
                                         let shmMappings = ResizeArray<struct (int64 * int * Shm.ShmCore * Shm.ShmRights)>(32)
+                                        // memfd aliases can also be mapped at a caller-selected VA.
+                                        let overlapsShm (va: int64) (rangeEnd: int64) =
+                                            let mutable i = 0
+                                            let mutable hit = false
+                                            while i < shmMappings.Count && not hit do
+                                                let struct (mVa, pages, _, _) = shmMappings.[i]
+                                                hit <- va < mVa + int64 pages * pageBytes64 && rangeEnd > mVa
+                                                i <- i + 1
+                                            hit
                                         let removeShmMapping (va: int64) : unit =
                                             let mutable i = shmMappings.Count - 1
                                             while i >= 0 do
@@ -1504,7 +1647,7 @@ let private runWithPkgCore
                                                 putS s
                                                 nl ())
 
-                                        let vfsBaseSvc = VfsScope.capRpcService vfsGrant
+                                        let vfsBaseSvc = VfsTransport.capRpcService vfsGrant
                                         let vfsSvc =
                                             match vfsChannel with
                                             | None -> vfsBaseSvc
@@ -1547,8 +1690,8 @@ let private runWithPkgCore
                                                     CapRpc.methodOf 12 "truncate" CapRpc.tupleKind CapRpc.emptyKind (fun arg -> CapRpc.invoke vfsBaseSvc 12 arg)
                                                     CapRpc.methodOf 13 "open_blob" CapRpc.textKind CapRpc.objectKind (fun arg -> CapRpc.invoke vfsBaseSvc 13 arg)
                                                 |]
-                                        let vfsChildSvc = VfsScope.capRpcService vfsChildGrant
-                                        let vfsGcSvc = VfsScope.capRpcService vfsGrandchildGrant
+                                        let vfsChildSvc = VfsTransport.capRpcService vfsChildGrant
+                                        let vfsGcSvc = VfsTransport.capRpcService vfsGrandchildGrant
 
                                         let surfSvcOpt : CapRpc.Value option =
                                             match surfShmCapOpt with
@@ -1581,7 +1724,11 @@ let private runWithPkgCore
                                                 netRevokeOpt <- Some rev
                                                 Some svc, generation, netReadableEvent ep
 
+                                        // One table per worker launch: image tickets outlive each call, not the session.
                                         let gpuSeam = renderTableCreate 1
+                                        // Persistent attachments are for ring workers only. Without the
+                                        // grant the driver rejects every descriptor that names one.
+                                        if useRingLink then renderGrantCache gpuSeam 0 |> ignore
                                         let hwBackendKind =
                                             if gpuBackend = 2 then GPU_HW_INTEL_GEN12
                                             elif gpuBackend = 3 then GPU_HW_AMD_GCN3
@@ -1598,8 +1745,45 @@ let private runWithPkgCore
                                             let n = bufFrozenLength fb
                                             if n = 0 then Some [||]
                                             else bufFrozenBytes fb n
-                                        let gpuSvc =
-                                            CapRpc.service "Gpu/1" [|
+                                        // Channel and ring workers hold no display grant: they get caps and
+                                        // submit3d only (ring workers also release_texture), never present,
+                                        // input, raw BOs or scanout.
+                                        let gpuRenderOnly = useRingLink || (chanRingBytes > 0 && surfaceCfg.IsNone)
+                                        // Both sides are paged: a sidecar by frame, a buf over 16 MiB by
+                                        // 2 MiB chunk. Copy the pieces that are contiguous in both.
+                                        let gpuShmToBuf (sc: Shm.ShmCap) (off: int64) (buf: int) (len: int) : bool =
+                                            let mutable ok = off >= 0L && int64 len <= Shm.sizeBytes sc - off
+                                            let mutable pos = 0
+                                            while ok && pos < len do
+                                                let at = off + int64 pos
+                                                let inPage = int (at &&& 4095L)
+                                                match Shm.framePtr sc (int (at >>> 12)) with
+                                                | Shm.Ok page ->
+                                                    let n = min (len - pos) (min (4096 - inPage) (bufSpan buf pos))
+                                                    let dst = if n > 0 then bufAtPtr buf pos n else kptrNull
+                                                    if kIsNull dst then ok <- false
+                                                    else
+                                                        kCopy dst (kAdd page (inPage * 1<bytes>)) (n * 1<bytes>)
+                                                        pos <- pos + n
+                                                | Shm.Err _ -> ok <- false
+                                            ok
+                                        // Shm.writeBytes checks the write right and the seal for each piece.
+                                        let gpuBufToShm (buf: int) (sc: Shm.ShmCap) (off: int64) (len: int) : bool =
+                                            let tmp = Array.zeroCreate<byte> (if len < 65536 then len else 65536)
+                                            let mutable ok = true
+                                            let mutable pos = 0
+                                            while ok && pos < len do
+                                                let n = min (len - pos) (min tmp.Length (bufSpan buf pos))
+                                                let src = if n > 0 then bufAtPtr buf pos n else kptrNull
+                                                if kIsNull src then ok <- false
+                                                else
+                                                    for bi = 0 to n - 1 do
+                                                        tmp.[bi] <- byte (kRd8 src (bi * 1<bytes>))
+                                                    match Shm.writeBytes sc (off + int64 pos) tmp 0 n with
+                                                    | Shm.Ok () -> pos <- pos + n
+                                                    | Shm.Err _ -> ok <- false
+                                            ok
+                                        let gpuCapsMethod =
                                                 CapRpc.methodOf 2 "caps" CapRpc.emptyKind CapRpc.recordKind (fun _ ->
                                                     let ready = vgpuIsVirglReady ()
                                                     CapRpc.Record [|
@@ -1609,8 +1793,10 @@ let private runWithPkgCore
                                                         ("width", CapRpc.Word (int64 gpuFbWidth))
                                                         ("height", CapRpc.Word (int64 gpuFbHeight))
                                                         ("hw_backend", CapRpc.Word (int64 hwBackendKind))
-                                                        ("hw_caps", CapRpc.Word (int64 hwCapFlags))
+                                                        // These flags advertise raw BO, batch and present methods.
+                                                        ("hw_caps", CapRpc.Word (if gpuRenderOnly then 0L else int64 hwCapFlags))
                                                     |])
+                                        let gpuSubmitMethod =
                                                 CapRpc.methodOf 3 "submit3d" CapRpc.tupleKind CapRpc.wordKind (fun arg ->
                                                     match arg with
                                                     | CapRpc.Tuple items when items.Length = 7 ->
@@ -1618,6 +1804,11 @@ let private runWithPkgCore
                                                         | CapRpc.Bytes resFb, CapRpc.Bytes streamFb, CapRpc.Word upOffW, CapRpc.Word upLenW, CapRpc.Word rbIdxW, CapRpc.Word rbOffW, CapRpc.Word rbLenW ->
                                                             if not (vgpuIsVirglReady ()) then
                                                                 CapRpc.Word (int64 RENDER_ERR_RETIRED)
+                                                            // Bound both before copying either into this heap.
+                                                            elif bufFrozenLength resFb > RENDER_MAX_USER3D_RESOURCES * 36 then
+                                                                CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
+                                                            elif bufFrozenLength streamFb > RENDER_MAX_SUBMIT_BYTES then
+                                                                CapRpc.Word (int64 RENDER_ERR_BAD_BOUNDS)
                                                             else
                                                                 match frozenToBytes resFb, frozenToBytes streamFb with
                                                                 | Some resBytes, Some streamBytes ->
@@ -1646,50 +1837,64 @@ let private runWithPkgCore
                                                                         let rbIdx = int rbIdxW
                                                                         let rbOff = rbOffW
                                                                         let rbLen = int rbLenW
-                                                                        if upLen < 0 || rbLen < 0 || upOff < 0L || rbOff < 0L ||
-                                                                           rbIdx < -1 || rbIdx >= nRes ||
-                                                                           ((upLen > 0 || rbIdx >= 0) && incomingSidecarShm.IsNone) then
+                                                                        // A selected resource with no readback length exports a
+                                                                        // driver-owned image; it needs no CPU destination.
+                                                                        let imageExport = rbIdxW >= 0L && rbLenW = 0L
+                                                                        let fitsShm (off: int64) (len: int) =
+                                                                            match incomingSidecarShm with
+                                                                            | Some sc -> off <= Shm.sizeBytes sc && int64 len <= Shm.sizeBytes sc - off
+                                                                            | None -> false
+                                                                        // Range-check the wire words, not their truncated ints.
+                                                                        if upLenW < 0L || upLenW > 0x7FFFFFFFL || rbLenW < 0L || rbLenW > 0x7FFFFFFFL ||
+                                                                           upOff < 0L || rbOff < 0L ||
+                                                                           rbIdxW < -1L || rbIdxW >= int64 nRes ||
+                                                                           ((upLen > 0 || (rbIdx >= 0 && not imageExport)) && incomingSidecarShm.IsNone) then
                                                                             CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
+                                                                        elif upLen > 0 && not (fitsShm upOff upLen) then
+                                                                            CapRpc.Word (int64 RENDER_ERR_BAD_BOUNDS)
+                                                                        elif upLenW > int64 RENDER_GPU1_MAX_BACKED_BYTES then
+                                                                            CapRpc.Word (int64 RENDER_ERR_BAD_BOUNDS)
                                                                         else
-                                                                            let mutable prepOk = true
+                                                                            // Refuse before allocating what the driver could never accept.
+                                                                            // It runs the same plan again on the same descriptors.
+                                                                            let uploadBytes = if upLen > 0 && upLen < 4096 then 4096 else upLen
+                                                                            let struct (planRc, _) =
+                                                                                renderPlanUser3d gpuSeam 0 resources (int64 uploadBytes)
+                                                                                                 (if imageExport then -1 else rbIdx)
+                                                                                                 (if imageExport then rbIdx else -1)
+                                                                                                 (Array.create nRes -1)
+                                                                            let mutable prepOk = planRc = RENDER_OK
                                                                             let mutable uploadBuf = 0
                                                                             let mutable rbBuf = 0
-                                                                            if upLen > 0 then
-                                                                                uploadBuf <- bufAllocTry (if upLen < 4096 then 4096 else upLen)
+                                                                            if prepOk && rbIdx >= 0 && not imageExport then
+                                                                                let needRb = resources.[rbIdx].ByteSize
+                                                                                if rbLen < needRb || not (fitsShm rbOff needRb) then prepOk <- false
+                                                                            if prepOk && upLen > 0 then
+                                                                                uploadBuf <- bufAllocTry uploadBytes
                                                                                 if uploadBuf = 0 then prepOk <- false
                                                                                 else
-                                                                                    let tmp = Array.zeroCreate<byte> upLen
+                                                                                    // The driver sees the rounded length; never expose recycled bytes.
+                                                                                    // A buf this small is one chunk.
+                                                                                    if upLen < 4096 then
+                                                                                        kZero (bufAtPtr uploadBuf upLen (4096 - upLen)) ((4096 - upLen) * 1<bytes>)
                                                                                     match incomingSidecarShm with
-                                                                                    | Some sc ->
-                                                                                        match Shm.readBytes sc upOff tmp 0 upLen with
-                                                                                        | Shm.Ok () ->
-                                                                                            let dst = bufAddrPtr uploadBuf
-                                                                                            for bi = 0 to upLen - 1 do
-                                                                                                kWr8 dst (bi * 1<bytes>) (int tmp.[bi])
-                                                                                        | Shm.Err _ -> prepOk <- false
+                                                                                    | Some sc -> prepOk <- gpuShmToBuf sc upOff uploadBuf upLen
                                                                                     | None -> prepOk <- false
-                                                                            if prepOk && rbIdx >= 0 then
-                                                                                let needRb = resources.[rbIdx].ByteSize
-                                                                                if rbLen < needRb then prepOk <- false
-                                                                                else
-                                                                                    rbBuf <- bufAllocTry needRb
-                                                                                    if rbBuf = 0 then prepOk <- false
-                                                                                    else kZero (bufAddrPtr rbBuf) (needRb * 1<bytes>)
+                                                                            if prepOk && rbIdx >= 0 && not imageExport then
+                                                                                // Copied out only on success, when the driver has written all of it.
+                                                                                rbBuf <- bufAllocTry resources.[rbIdx].ByteSize
+                                                                                if rbBuf = 0 then prepOk <- false
                                                                             let rc =
-                                                                                if not prepOk then RENDER_ERR_BAD_BOUNDS
+                                                                                if planRc <> RENDER_OK then planRc
+                                                                                elif not prepOk then RENDER_ERR_BAD_BOUNDS
+                                                                                elif imageExport then vgpuSubmitImageFor gpuSeam resources words uploadBuf rbIdx
                                                                                 else vgpuSubmitUser3dFor gpuSeam 0 resources words uploadBuf rbBuf rbIdx
                                                                             let mutable finalRc = rc
-                                                                            if rc = RENDER_OK && rbIdx >= 0 then
-                                                                                let needRb = resources.[rbIdx].ByteSize
-                                                                                let tmp = Array.zeroCreate<byte> needRb
-                                                                                let src = bufAddrPtr rbBuf
-                                                                                for bi = 0 to needRb - 1 do
-                                                                                    tmp.[bi] <- byte (kRd8 src (bi * 1<bytes>))
+                                                                            if rc = RENDER_OK && rbIdx >= 0 && not imageExport then
                                                                                 match incomingSidecarShm with
                                                                                 | Some sc ->
-                                                                                    match Shm.writeBytes sc rbOff tmp 0 needRb with
-                                                                                    | Shm.Ok () -> ()
-                                                                                    | Shm.Err _ -> finalRc <- RENDER_ERR_BAD_BOUNDS
+                                                                                    if not (gpuBufToShm rbBuf sc rbOff resources.[rbIdx].ByteSize) then
+                                                                                        finalRc <- RENDER_ERR_BAD_BOUNDS
                                                                                 | None -> finalRc <- RENDER_ERR_BAD_ARG
                                                                             if uploadBuf <> 0 then bufRelease uploadBuf
                                                                             if rbBuf <> 0 then bufRelease rbBuf
@@ -1697,6 +1902,18 @@ let private runWithPkgCore
                                                                 | _ -> CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
                                                         | _ -> CapRpc.Error CapRpc.badType
                                                     | _ -> CapRpc.Error CapRpc.badType)
+                                        // Ring workers only, like the grant above.
+                                        let gpuReleaseTextureMethod =
+                                                CapRpc.methodOf 11 "release_texture" CapRpc.wordKind CapRpc.wordKind (fun arg ->
+                                                    match arg with
+                                                    | CapRpc.Word keyW ->
+                                                        if keyW < 1L || keyW > 0x7FFFFFFFL then CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
+                                                        else CapRpc.Word (int64 (vgpuReleaseTexture gpuSeam (int keyW)))
+                                                    | _ -> CapRpc.Error CapRpc.badType)
+                                        let gpuDisplaySvc =
+                                            CapRpc.service "Gpu/1" [|
+                                                gpuCapsMethod
+                                                gpuSubmitMethod
                                                 CapRpc.methodOf 4 "present" CapRpc.tupleKind CapRpc.wordKind (fun arg ->
                                                     match arg, incomingSidecarShm with
                                                     | CapRpc.Tuple items, Some sc when items.Length = 3 ->
@@ -1859,6 +2076,14 @@ let private runWithPkgCore
                                                         | _ -> CapRpc.Error CapRpc.badType
                                                     | _ -> CapRpc.Error CapRpc.badType)
                                             |]
+                                        // The only Gpu/1 value registered below, by name or by fixed handle.
+                                        // None withholds both, so no ticket for it can ever be exported.
+                                        let gpuSvcOpt : CapRpc.Value option =
+                                            if not gpuGranted then None
+                                            elif useRingLink then
+                                                Some (CapRpc.service "Gpu/1" [| gpuCapsMethod; gpuSubmitMethod; gpuReleaseTextureMethod |])
+                                            elif gpuRenderOnly then Some (CapRpc.service "Gpu/1" [| gpuCapsMethod; gpuSubmitMethod |])
+                                            else Some gpuDisplaySvc
 
                                         let palEnvSvc =
                                             CapRpc.service "PalEnv/1" [|
@@ -1876,7 +2101,8 @@ let private runWithPkgCore
                                                             match blkSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
                                                         elif name = "net" then
                                                             match netSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
-                                                        elif name = "gpu" then gpuSvc
+                                                        elif name = "gpu" then
+                                                            match gpuSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
                                                         else CapRpc.Error CapRpc.unknown
                                                     | _ -> CapRpc.Error CapRpc.badType)
                                             |]
@@ -1890,7 +2116,7 @@ let private runWithPkgCore
                                         match surfSvcOpt with Some s -> registerPalFixed surfaceCapDefault s | None -> ()
                                         match blkSvcOpt with Some s -> registerPalFixed blkCapDefault s | None -> ()
                                         match netSvcOpt with Some s -> registerPalFixed netCapDefault s | None -> ()
-                                        registerPalFixed gpuCapDefault gpuSvc
+                                        match gpuSvcOpt with Some s -> registerPalFixed gpuCapDefault s | None -> ()
 
                                         let dispatchPalChan () : unit =
                                             let mutable go = true
@@ -1941,15 +2167,25 @@ let private runWithPkgCore
                                                             | Some _ -> uint32 CapRpc.chanFlagHasCap
                                                             | None -> 0u
                                                         let rv = CapRpc.valueToRVal result exportPalCap
+                                                        let encodeExhausted () : byte[] =
+                                                            match CapRpc.encodeRVal1 (CapRpc.RError CapRpc.exhausted) with
+                                                            | Result.Ok b -> b
+                                                            | Result.Error _ -> [||]
                                                         let encoded =
                                                             match CapRpc.encodeRVal1 rv with
                                                             | Result.Ok bytes -> bytes
-                                                            | Result.Error _ ->
-                                                                match CapRpc.encodeRVal1 (CapRpc.RError CapRpc.exhausted) with
-                                                                | Result.Ok b -> b
-                                                                | Result.Error _ -> [||]
+                                                            | Result.Error _ -> encodeExhausted ()
                                                         let replyFrame = packPalChanReply reqId outFlags encoded
+                                                        let replyFits = ringSendRoom palHostChan replyFrame.Length outSidecar.IsSome = 0L
                                                         match outSidecar with
+                                                        | _ when not replyFits ->
+                                                            // guestSendRoom left this direction empty, so the reply is larger
+                                                            // than the whole ring and the short error always fits.
+                                                            match outSidecar with
+                                                            | Some sc -> Shm.release sc
+                                                            | None -> ()
+                                                            let errFrame = packPalChanReply reqId 0u (encodeExhausted ())
+                                                            OsChan.sendFramed palHostChan (uint32 CapRpc.chanMsgReply) errFrame |> ignore
                                                         | Some sc ->
                                                             match OsChan.sendFramedWithCap palHostChan (uint32 CapRpc.chanMsgReply) replyFrame (OsChan.ShmCap sc) with
                                                             | Ok _ -> ()
@@ -2020,10 +2256,15 @@ let private runWithPkgCore
                                                     i <- i + 1
                                                 found
 
+                                        // Leave slot 1 (the static process window) and the shared
+                                        // arena alone. UserProcess checks kernel slots and overlap.
+                                        let inHintRange va pages =
+                                            runtimeMode && va >= (2L <<< 39) && va <= shmArenaBase - int64 pages * pageBytes64
+
                                         let lookupPage (va: int64) : PageLookup =
                                             let poolEnd = heapPoolVa + int64 heapArenaPages * pageBytes64
                                             let dualEnd = dualVaBase + int64 dualPages * pageBytes64
-                                            if va >= heapPoolVa && va < poolEnd then
+                                            if (va >= heapPoolVa && va < poolEnd) || inHintRange va 1 then
                                                 if runtimeMode then
                                                     match queryPagePerm sb va with
                                                     | None -> notFoundPage
@@ -2395,6 +2636,14 @@ let private runWithPkgCore
                                                         vmaAllocs.[i] <- struct (ovE, rPages)
                                                 i <- i - 1
 
+                                        let allocLazy va pageCount perm =
+                                            match allocVirtualRegion sb va pageCount perm with
+                                            | Error e -> mapUserProcessErr e
+                                            | Ok _ ->
+                                                insertVmaSorted va pageCount
+                                                poolPagesUsed <- poolPagesUsed + pageCount
+                                                va
+
                                         let allocHeap (pageCount: int) (perm: PagePerm) : int64 =
                                             if pageCount <= 0 || pageCount > heapArenaPages then
                                                 errInval
@@ -2404,14 +2653,7 @@ let private runWithPkgCore
                                                 | Error err -> err
                                             elif runtimeMode then
                                                 let va = findVmaHole pageCount
-                                                if va < 0L then errNoMem
-                                                else
-                                                    match allocVirtualRegion sb va pageCount perm with
-                                                    | Error e -> mapUserProcessErr e
-                                                    | Ok _ ->
-                                                        insertVmaSorted va pageCount
-                                                        poolPagesUsed <- poolPagesUsed + pageCount
-                                                        va
+                                                if va < 0L then errNoMem else allocLazy va pageCount perm
                                             else
                                                 let mutable found = -1
                                                 let mutable start = 0
@@ -2446,13 +2688,13 @@ let private runWithPkgCore
                                                 errInval
                                             else
                                                 let poolEnd = heapPoolVa + int64 heapArenaPages * pageBytes64
-                                                if userVa >= shmArenaBase && userVa < shmArenaEnd then
+                                                if (userVa >= shmArenaBase && userVa < shmArenaEnd) || overlapsShm userVa (userVa + pageBytes64) then
                                                     match unmapSharedRegion sb userVa with
                                                     | Ok () ->
                                                         removeShmMapping userVa
                                                         0L
                                                     | Error e -> mapUserProcessErr e
-                                                elif userVa >= heapPoolVa && userVa < poolEnd then
+                                                elif (userVa >= heapPoolVa && userVa < poolEnd) || inHintRange userVa pageCount then
                                                     if runtimeMode then
                                                         if int64 pageCount > (poolEnd - userVa) / pageBytes64 then
                                                             errInval
@@ -2630,6 +2872,7 @@ let private runWithPkgCore
                                                         elif runtimeMode && rdi <> 0L then
                                                             let struct (rwSlot, _) = findSoRwSlot rdi
                                                             if rwSlot >= 0 then allocSoRwAt rdi (int rsi) perm
+                                                            elif inHintRange rdi (int rsi) then allocLazy rdi (int rsi) perm
                                                             elif isSoRxAreaVa rdi (int rsi) && perm <> ExecRead then
                                                                 match allocVirtualRegion sb rdi (int rsi) perm with
                                                                 | Error e -> mapUserProcessErr e
@@ -2654,9 +2897,9 @@ let private runWithPkgCore
                                                             let isSoRoLazy =
                                                                 isSoRxAreaVa rdi pageCount && (lookupPage rdi).Kind = 0
                                                             let isShmArenaRange =
-                                                                shmArenaBase > 0L && rdi < shmArenaEnd && rangeEnd > shmArenaBase
+                                                                (shmArenaBase > 0L && rdi < shmArenaEnd && rangeEnd > shmArenaBase) || overlapsShm rdi rangeEnd
                                                             let isLazyArenaRange =
-                                                                runtimeMode && mmapArenaBase > 0L && rdi >= mmapArenaBase && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64 && not isShmArenaRange
+                                                                runtimeMode && mmapArenaBase > 0L && (rdi >= mmapArenaBase || inHintRange rdi pageCount) && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64 && not isShmArenaRange
                                                             let mutable valErr = 0L
                                                             let mutable oldProt = protNoAccess
                                                             let isSealedDirectDual =
@@ -2828,6 +3071,9 @@ let private runWithPkgCore
                                                             match readRes with
                                                             | Error e -> mapUserProcessErr e
                                                             | Ok () ->
+                                                              let room = guestSendRoom rdi ch len false
+                                                              if room <> 0L then room
+                                                              else
                                                                 match OsChan.sendFramed ch (uint32 (rsi &&& 0xFFFFFFFFL)) buf with
                                                                 | Ok n ->
                                                                     if rdi = palChanCapDefault then dispatchPalChan ()
@@ -2915,6 +3161,9 @@ let private runWithPkgCore
                                                         match Shm.lookupHandle chanOwnerId rdi, protToPerm r10 with
                                                         | None, _ -> errNoEnt
                                                         | _, None -> errAcces
+                                                        // Check the full register before int truncates it, and before
+                                                        // the arena cursor moves.
+                                                        | Some cap, _ when rsi > int64 (Shm.pageCount cap) - rdx -> errInval
                                                         | Some cap, Some perm ->
                                                             let targetVa =
                                                                 if r8 <> 0L then r8
@@ -2926,6 +3175,7 @@ let private runWithPkgCore
                                                                         v
                                                                     else 0L
                                                             if targetVa = 0L || (targetVa &&& 4095L) <> 0L then errNoMem
+                                                            elif overlapsRing targetVa rdx then errInval
                                                             else
                                                                 match Shm.mapInto cap sb targetVa (int rsi) (int rdx) perm with
                                                                 | Shm.Ok _ ->
@@ -2963,7 +3213,11 @@ let private runWithPkgCore
                                                             | Error e -> mapUserProcessErr e
                                                             | Ok () ->
                                                                 let tag = uint32 (rsi &&& 0xFFFFFFFFL)
-                                                                if r8 = 0L then
+                                                                // Checked before the seal and the move, so a refused send
+                                                                // leaves the caller's handle as it was.
+                                                                let room = guestSendRoom rdi ch len (r8 <> 0L)
+                                                                if room <> 0L then room
+                                                                elif r8 = 0L then
                                                                     match OsChan.sendFramed ch tag buf with
                                                                     | Ok n ->
                                                                         if rdi = palChanCapDefault then dispatchPalChan ()
@@ -2973,7 +3227,17 @@ let private runWithPkgCore
                                                                     match Shm.lookupHandle chanOwnerId r8 with
                                                                     | None -> errNoEnt
                                                                     | Some cap ->
-                                                                        match Shm.clone cap with
+                                                                        // A ring worker's grant is final: moved, sealed and read-only, so
+                                                                        // its sender cannot change a frame it has already announced. Seal
+                                                                        // refuses while any writable mapping remains.
+                                                                        let grant =
+                                                                            if not useRingLink || rdi <> chanCapDefault then Shm.clone cap
+                                                                            elif (r9 &&& shmSendFlagMove) = 0L then Shm.Err Shm.InvalidArg
+                                                                            else
+                                                                                match Shm.seal cap with
+                                                                                | Shm.Err e -> Shm.Err e
+                                                                                | Shm.Ok () -> Shm.attenuateReadOnly cap
+                                                                        match grant with
                                                                         | Shm.Err e -> mapShmErr e
                                                                         | Shm.Ok dup ->
                                                                             match OsChan.sendFramedWithCap ch tag buf (OsChan.ShmCap dup) with
@@ -3251,20 +3515,42 @@ let private runWithPkgCore
                                                     guestExited <- true
                                                     exitCode <- rdi
                                                     rdi
+                                                elif rax = sysRingLink then
+                                                    match ringGuestOpt with
+                                                    | None -> errNoSys
+                                                    | Some g ->
+                                                        let parkResult =
+                                                            if rdi <> ringOpPark || rsi < 1L || rsi > 3L then 0L
+                                                            else tryRingPark g rsi
+                                                        if rdi <> ringOpPark then RingLink.call g rdi rsi rdx
+                                                        elif rsi < 1L || rsi > 3L then errInval
+                                                        elif parkResult <> 0L then parkResult
+                                                        elif not th.InSignalFrame && (th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask) <> 0L then
+                                                            errIntr
+                                                        else
+                                                            // Park only this guest thread; stepLoop supplies the result.
+                                                            let idx = findThreadIndex th
+                                                            th.State <- ThreadState.BlockedOnFutex chanWaitSentinelVa
+                                                            ioGenerations.[idx] <- -1L
+                                                            chanWaitHandles.[idx] <- ringWaitHandle
+                                                            chanWaitMasks.[idx] <- int rsi
+                                                            threadFutexDeadlines.[idx] <- 0L
+                                                            0L
                                                 else
                                                     errNoSys
 
                                         let mutable nextIdx = 0
                                         let mutable steps = 0
                                         let mutable surfaceDue = deadlineNever
+                                        // Set when a pump returned because no thread could run until surfaceDue.
+                                        let mutable guestIdle = false
+                                        // A step budget alone does not bound a blocking futex wait or
+                                        // a native loop preempted only by the ring-3 hardware timer.
+                                        let mutable callDue = deadlineNever
                                         let stepLoop (stopOnResp: bool) (stepLimit: int) : unit =
                                             let mutable batchSteps = 0
                                             let mutable parked = false
-                                            let hasChanPending () =
-                                                match workerHostChanOpt with
-                                                | Some ch -> (OsChan.poll ch &&& OsChan.PollReadable) <> 0
-                                                | None -> false
-                                            while (not stopOnResp || (not workerRespReady && not (hasChanPending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && not parked && batchSteps < stepLimit && steps < maxSteps do
+                                            while (not stopOnResp || (not workerRespReady && not (workerHostReadable ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && not parked && batchSteps < stepLimit && steps < maxSteps && not (deadlinePassed callDue) do
                                                 let nowT = int64 (nowUs ())
                                                 let mutable idleEvent = Never
                                                 let mutable ti = 0
@@ -3281,6 +3567,15 @@ let private runWithPkgCore
                                                             wth.State <- ThreadState.Ready
                                                             threadFutexDeadlines.[ti] <- 0L
                                                             if wth.HwState <> kptrNull then kWr64 wth.HwState 0<bytes> 0L
+                                                        elif chanWaitHandles.[ti] = ringWaitHandle then
+                                                            match ringGuestOpt with
+                                                            | None -> ()
+                                                            | Some g ->
+                                                                let result = tryRingPark g (int64 chanWaitMasks.[ti])
+                                                                if result <> 0L then
+                                                                    wth.State <- ThreadState.Ready
+                                                                    if wth.HwState <> kptrNull then
+                                                                        kWr64 wth.HwState 0<bytes> result
                                                         elif chanWaitHandles.[ti] <> 0L then
                                                             match lookupGuestChan chanWaitHandles.[ti] with
                                                             | None ->
@@ -3325,19 +3620,25 @@ let private runWithPkgCore
                                                             due <- deadlineEarliest due (deadlineAtUs (threadFutexDeadlines.[di] * 1L<us>))
                                                         | _ -> ()
                                                     // Only the host can deliver new surface input. Return
-                                                    // to its wait set rather than sleeping inside the VM.
-                                                    if surfPages > 0 && stopOnResp then
+                                                    // to its wait set rather than sleeping inside the VM. A ring
+                                                    // peer returns so that the other guest can run.
+                                                    if (surfPages > 0 || isRingPeer) && stopOnResp then
                                                         surfaceDue <- due
+                                                        guestIdle <- true
                                                         parked <- true
                                                     elif deadlineIsNever due && (match idleEvent with Never -> true | _ -> false) then deadlocked <- true
                                                     elif not stopOnResp && (workerHostChanOpt.IsSome || vfsChannel.IsSome) then
                                                         parked <- true // shutdown drain: don't wait for new work
-                                                    else syncUntil idleEvent due |> ignore
+                                                    else syncUntil idleEvent (deadlineEarliest due callDue) |> ignore
                                                 else
                                                     let th = threads.[picked]
                                                     nextIdx <- (picked + 1) % count
                                                     steps <- steps + 1
                                                     batchSteps <- batchSteps + 1
+                                                    // Guest syscalls and timer exits return here, not
+                                                    // to the desktop scheduler. Service its ready queue
+                                                    // between slices of a CPU-bound compiler or app.
+                                                    if batchSteps &&& 63 = 0 then procCheckpoint () |> ignore
                                                     let stop = resumeThreadWithGate gate th (makeHandler th)
                                                     match stop with
                                                     | SyscallReturn _ | Preempted -> ()
@@ -3352,6 +3653,8 @@ let private runWithPkgCore
                                                         killedInfo <- true
 
                                         let cleanupAll () =
+                                            // The guest has run its last step; no new ticket can follow this.
+                                            vgpuDropImages gpuSeam
                                             for ei = 0 to palExports.Count - 1 do
                                                 if palTickets.[ei] >= 0L then
                                                     CapRpc.dropLocal palExports.[ei]
@@ -3367,8 +3670,13 @@ let private runWithPkgCore
                                                 pendingSidecarShm <- None
                                                 Shm.release sc
                                             | None -> ()
-                                            OsChan.closeEnd palHostChan
-                                            OsChan.closeEnd palGuestChan
+                                            // No guest thread runs again and this host is not waiting, so
+                                            // every pair is quiescent. Queued grants are released here.
+                                            OsChan.disposePair palHostChan palGuestChan
+                                            match workerHostChanOpt, workerGuestChanOpt with
+                                            | Some h, Some g -> OsChan.disposePair h g
+                                            | _ -> ()
+                                            OsChan.closeAllForOwner chanOwnerId
                                             match surfShmCapOpt with
                                             | Some sc -> Shm.release sc
                                             | None -> ()
@@ -3377,6 +3685,9 @@ let private runWithPkgCore
                                             VfsScope.revoke vfsChildGrant
                                             VfsScope.revoke vfsGrant
                                             VfsScope.retire vfsProvider
+                                            // Closing the guest end unmaps its pages, so the root must still exist.
+                                            closeRingHost ()
+                                            closeRingGuest ()
                                             revokeDomain root
 
                                         let ensureParentDirs (p: string) : unit =
@@ -3389,6 +3700,41 @@ let private runWithPkgCore
                                                 i <- i + 1
 
                                         match workerHostChanOpt, vfsChannel with
+                                        | _ when useRingLink && not ringBound ->
+                                            cleanupAll ()
+                                            Error "ring link unavailable"
+                                        | Some hostCh, _ when isRingPeer ->
+                                            let mutable closed = false
+                                            // The host has no use for the frames. Drop each message with its grant,
+                                            // so the queue never fills and nothing reaches the other guest.
+                                            let discardMessages () : unit =
+                                                let mutable more = true
+                                                while more do
+                                                    match OsChan.tryRecvFramed hostCh with
+                                                    | Ok (Some _) -> ()
+                                                    | Ok None | Error _ -> more <- false
+                                            let stepPeer (stepLimit: int) : Result<PeerState, string> =
+                                                if closed then Error "ring peer closed"
+                                                else
+                                                    // The lifetime step cap must not end a long-lived pair.
+                                                    steps <- 0
+                                                    guestIdle <- false
+                                                    // Also stops early when a message arrives on the channel.
+                                                    stepLoop true stepLimit
+                                                    discardMessages ()
+                                                    match faultInfo with
+                                                    | Some (vec, err, cr2) ->
+                                                        Error ("fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
+                                                    | None when guestExited -> Ok (PeerExited exitCode)
+                                                    | None when killedInfo -> Error ("killed, lastSys=" + string lastSyscall)
+                                                    // A guest that ran and then parked may have woken its peer.
+                                                    | None when guestIdle && steps = 0 -> Ok (PeerIdle surfaceDue)
+                                                    | None -> Ok PeerRan
+                                            let closePeer () : unit =
+                                                if not closed then
+                                                    closed <- true
+                                                    cleanupAll ()
+                                            Ok (Some (RingPeerWorker { StepPeer = stepPeer; ClosePeer = closePeer }))
                                         | Some hostCh, _ ->
                                             let mutable closed = false
                                             let pumpUntilPending (stepLimit: int) : Result<unit, string> =
@@ -3396,14 +3742,16 @@ let private runWithPkgCore
                                                 else
                                                     let mutable totalPumped = 0
                                                     let mutable donePump = false
-                                                    let hostReadable () = (OsChan.poll hostCh &&& OsChan.PollReadable) <> 0
-                                                    while not donePump && not (hostReadable ()) && not guestExited && faultInfo.IsNone && not killedInfo && totalPumped < stepLimit do
+                                                    while not donePump && not (workerHostReadable ()) && not guestExited && faultInfo.IsNone && not killedInfo && totalPumped < stepLimit do
                                                         deadlocked <- false
+                                                        // A ring session is long lived: stepLimit bounds each pump, and the
+                                                        // lifetime step cap must not end it.
+                                                        if useRingLink then steps <- 0
                                                         let slice = if stepLimit - totalPumped < 65536 then stepLimit - totalPumped else 65536
                                                         stepLoop true slice
                                                         totalPumped <- totalPumped + slice
                                                         if deadlocked then donePump <- true
-                                                    if hostReadable () then Ok ()
+                                                    if workerHostReadable () then Ok ()
                                                     else
                                                         match faultInfo with
                                                         | Some (vec, err, cr2) ->
@@ -3412,6 +3760,9 @@ let private runWithPkgCore
                                                             Error ("worker exited code=" + string exitCode)
                                                         | None when killedInfo ->
                                                             Error "worker killed"
+                                                        | None when deadlocked && useRingLink ->
+                                                            // Not fatal: the next pump resumes it once the host has written.
+                                                            Error ("ring worker idle without a reply, lastSys=" + string lastSyscall)
                                                         | None when deadlocked ->
                                                             Error ("worker deadlocked threads=" + string threads.Count + " steps=" + string steps + " lastSys=" + string lastSyscall)
                                                         | None ->
@@ -3423,8 +3774,12 @@ let private runWithPkgCore
                                                     match workerGuestChanOpt with
                                                     | Some g -> OsChan.closeEnd g
                                                     | None -> ()
+                                                    // The guest sees the disconnect during the drain below. Its own
+                                                    // pages stay mapped until cleanupAll.
+                                                    closeRingHost ()
                                                     if not guestExited && faultInfo.IsNone then
                                                         deadlocked <- false
+                                                        if useRingLink then steps <- 0
                                                         stepLoop false 4096
                                                     cleanupAll ()
                                             if surfPages > 0 then
@@ -3469,7 +3824,9 @@ let private runWithPkgCore
                                                                     | None -> Ok (Some surfaceDue)
                                                     Ok (Some (SurfaceWorker { Channel = hostCh; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
                                             else
-                                                Ok (Some (ChanWorker { Channel = hostCh; PumpUntilPending = pumpUntilPending; Close = closeFn }))
+                                                let takeImage ticket =
+                                                    if closed || ticket <= 0 then 0 else vgpuTakeImage gpuSeam ticket
+                                                Ok (Some (ChanWorker { Channel = hostCh; Ring = ringHostOpt; PumpUntilPending = pumpUntilPending; TakeImage = takeImage; Close = closeFn }))
                                         | None, Some (reqPath, respPath) ->
                                             ensureParentDirs reqPath
                                             if respPath <> reqPath then ensureParentDirs respPath
@@ -3486,6 +3843,8 @@ let private runWithPkgCore
                                                         | VfsScope.Err _ -> Error ("worker: failed to write " + reqPath)
                                                         | VfsScope.Ok () ->
                                                             workerRespReady <- false
+                                                            // A cold CoreCLR + FCS compile can exceed 30s even on KVM.
+                                                            if rpkBytesOpt.IsSome then callDue <- deadlineInMs 120000L<ms>
                                                             stepLoop true maxSteps
                                                             if workerRespReady then
                                                                 match VfsScope.read vfsGrant respPath with
@@ -3501,12 +3860,14 @@ let private runWithPkgCore
                                                                     Error "worker killed"
                                                                 | None when deadlocked ->
                                                                     Error "worker deadlocked"
+                                                                | None when deadlinePassed callDue ->
+                                                                    Error "worker timed out"
                                                                 | None ->
                                                                     Error "worker step limit reached"
                                                 let closeFn () =
                                                     if not closed then
                                                         closed <- true
-                                                        if not guestExited && faultInfo.IsNone then
+                                                        if rpkBytesOpt.IsNone && not guestExited && faultInfo.IsNone then
                                                             match VfsScope.write vfsGrant reqPath [||] with
                                                             | VfsScope.Ok () -> stepLoop false 2048
                                                             | VfsScope.Err _ -> ()
@@ -3534,6 +3895,10 @@ let private runWithPkgCore
                                               failCode "scheduler deadlock (no Ready thread) lastSys" lastSyscall
                                           | None when not guestExited ->
                                               failCode "step limit reached lastSys" lastSyscall
+                                          | None when mode = ProjectGuest ->
+                                              putS "[PAL-PROJECT] exited code="
+                                              putS (string exitCode)
+                                              nl ()
                                           | None when exitCode <> 0L ->
                                               failCode "guest exited non-zero" exitCode
                                           | None when runtimeMode ->
@@ -3575,7 +3940,15 @@ let private runWithPkgCore
                                               putd poolPagesUsed
                                               putS ")\n"
                                               putS "[PAL-PROBE] ALL PASS\n"
-                                          Ok None
+                                          if guestExited && faultInfo.IsNone && not killedInfo && not deadlocked then Ok (Some (ProgramExit exitCode))
+                                          else Error "Guest faulted or did not exit"
+
+/// Run an untrusted build result with no network, disk, UI or package grants.
+let runProject gate elf =
+    match runWithPkgCore gate elf None ProjectGuest None 0 None None None None None None NoRing with
+    | Ok (Some (ProgramExit code)) -> Ok code
+    | Ok _ -> Error "Missing process exit status"
+    | Error reason -> Error reason
 
 let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] option) (width: int) (height: int) (ringBytes: int) : Result<SurfaceWorkerSession, string> =
     if ringBytes < OsChan.MinRingBytes || ringBytes > OsChan.MaxRingBytes then
@@ -3583,25 +3956,114 @@ let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] 
     elif width <= 0 || width > 4096 || height <= 0 || height > 4096 then
         Error "invalid surface dimensions"
     else
-        match runWithPkgCore gate elfBytes rpkBytesOpt true None ringBytes (Some (width, height)) None None None None None with
+        match runWithPkgCore gate elfBytes rpkBytesOpt RuntimeGuest None ringBytes (Some (width, height)) None None None None None NoRing with
         | Ok (Some (SurfaceWorker sess)) -> Ok sess
         | Ok _ -> Error "surface worker did not return session"
         | Error msg -> Error msg
 
-let openChanWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Result<ChanWorkerSession, string> =
+let private openChanWorkerWith gate elfBytes ringBytes ringMode : Result<ChanWorkerSession, string> =
     if ringBytes < OsChan.MinRingBytes || ringBytes > OsChan.MaxRingBytes then
         Error "invalid channel ring size"
     else
-        match runWithPkgCore gate elfBytes None true None ringBytes None None None None None None with
+        match runWithPkgCore gate elfBytes None RuntimeGuest None ringBytes None None None None None None ringMode with
         | Ok (Some (ChanWorker sess)) -> Ok sess
         | Ok _ -> Error "chan worker did not return session"
         | Error msg -> Error msg
 
-let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
-    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) 0 None None None None None None with
+let openChanWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Result<ChanWorkerSession, string> =
+    openChanWorkerWith gate elfBytes ringBytes NoRing
+
+/// Like openChanWorker, plus a direct RingLink in Ring. ringBytes still sizes Channel.
+let openRingWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Result<ChanWorkerSession, string> =
+    openChanWorkerWith gate elfBytes ringBytes HostRing
+
+let private openRingPeer gate elfBytes (ring: OwnedRing) (grantGpu: bool) : Result<RingPeer, string> =
+    match runWithPkgCore gate elfBytes None RuntimeGuest None OsChan.DefaultRingBytes None None None None None None (PeerRing (ring, grantGpu)) with
+    | Ok (Some (RingPeerWorker peer)) -> Ok peer
+    | Ok _ -> Error "ring peer did not return session"
+    | Error msg -> Error msg
+
+// Each preempted step can last 5 ms, so this bounds how long a busy guest delays
+// its peer. A guest that parks gives up its turn at once.
+[<Literal>]
+let private ringPairSlice = 16
+
+// Limit on a whole pair run. Time rather than steps, because a step can be one
+// syscall or a full timer slice. Leaves room for software rendering without KVM.
+let private ringPairLimitMs = 300000L<ms>
+
+// Alternate the two guests until the client exits or the limit passes. A worker
+// that exits first is closed, which disconnects the ring; the client then finishes
+// on its own.
+let private pumpRingPair (worker: RingPeer) (client: RingPeer) : Result<int64, string> =
+    let pairDue = deadlineInMs ringPairLimitMs
+    let mutable result : Result<int64, string> option = None
+    let mutable workerLive = true
+    while result.IsNone do
+        match client.StepPeer ringPairSlice with
+        | Error msg -> result <- Some (Error ("client: " + msg))
+        | Ok (PeerExited code) -> result <- Some (Ok code)
+        | Ok clientState ->
+            let workerStep =
+                if workerLive then worker.StepPeer ringPairSlice else Ok (PeerIdle deadlineNever)
+            match workerStep with
+            | Error msg -> result <- Some (Error ("worker: " + msg))
+            | Ok (PeerExited _) ->
+                workerLive <- false
+                worker.ClosePeer ()
+            | Ok workerState ->
+                match clientState, workerState with
+                | PeerIdle clientDue, PeerIdle workerDue ->
+                    // Neither guest ran in this round, so only a timeout can wake one.
+                    let due = deadlineEarliest clientDue workerDue
+                    if deadlineIsNever due then result <- Some (Error "ring pair deadlocked")
+                    else syncUntil Never (deadlineEarliest due pairDue) |> ignore
+                | _ -> procCheckpoint () |> ignore
+        if result.IsNone && deadlinePassed pairDue then result <- Some (Error "ring pair timed out")
+    match result with
+    | Some r -> r
+    | None -> Error "ring pair stopped"
+
+/// Run a worker and a client in separate roots, joined by one direct ring that
+/// the worker sees as dedicated to lane 1. Returns the client's exit code, which
+/// may be nonzero; a fault in either guest, a deadlock or running past
+/// ringPairLimitMs is an Error. Blocks until then. Both guests are gone on return.
+let runRingPair (gate: Ring3Gate) (workerElf: byte[]) (clientElf: byte[]) : Result<int64, string> =
+    match RingLink.create () with
+    | None -> Error "ring link unavailable"
+    | Some (workerEnd, clientEnd) ->
+        let workerRing = { RingEnd = workerEnd; RingOpen = true }
+        let clientRing = { RingEnd = clientEnd; RingOpen = true }
+        let result =
+            // Accepted only while neither end is bound.
+            if not (RingLink.setLane workerEnd 1) then Error "ring lane rejected"
+            else
+                match openRingPeer gate workerElf workerRing true with
+                | Error msg -> Error ("worker: " + msg)
+                | Ok worker ->
+                    let outcome =
+                        // No Gpu/1: the client reaches the GPU only through its ring.
+                        match openRingPeer gate clientElf clientRing false with
+                        | Error msg -> Error ("client: " + msg)
+                        | Ok client ->
+                            let finished = pumpRingPair worker client
+                            client.ClosePeer ()
+                            finished
+                    worker.ClosePeer ()
+                    outcome
+        // Still open only if a session failed before it bound its end.
+        closeOwnedRing workerRing
+        closeOwnedRing clientRing
+        result
+
+let openPackagedVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (pkg: byte[] option) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
+    match runWithPkgCore gate elfBytes pkg RuntimeGuest (Some (reqPath, respPath)) 0 None None None None None None NoRing with
     | Ok (Some (VfsWorker sess)) -> Ok sess
     | Ok _ -> Error "vfs worker did not return session"
     | Error msg -> Error msg
+
+let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
+    openPackagedVfsWorker gate elfBytes None reqPath respPath
 
 // Decode a RawSurface.RawInput scalar into the Gpu/1 poll_event ABI tuple:
 //   (kind, code, value, mods)
@@ -3655,7 +4117,7 @@ let runWithGpuWindowEvents
         match elfBytesOpt with
         | None -> fail "failed to copy GPU window ELF from FrozenBuf"
         | Some elfBytes ->
-            match runWithPkgCore gate elfBytes None true None 0 None None None (Some presentFn) pollEventFnOpt (Some stepLimit) with
+            match runWithPkgCore gate elfBytes None RuntimeGuest None 0 None None None (Some presentFn) pollEventFnOpt (Some stepLimit) NoRing with
             | Ok _ -> ()
             | Error _ -> ()
 
@@ -3665,21 +4127,33 @@ let runWithGpuWindow (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes
 let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) (netEpOpt: NetEndpoint option) (blkCapOpt: BlockCap.BlockCap option) : unit =
     let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
     let runtimeMode = guestMode = "runtime"
+    // ring-pair: pal-guest is the client ELF, pal-pkg the worker ELF.
+    let ringPairMode = guestMode = "ring-pair"
+    let maxRingElfBytes = 67108864 // 64 MiB, the kernel's pal-guest load cap
+    let failGuest (msg: string) : unit =
+        if ringPairMode then
+            putS "[RING-PAIR] error="
+            putS msg
+            nl ()
+        else fail msg
     let grantLen = bufFrozenLength elfGrant
+    let pkgSizeOk =
+        if ringPairMode then int pkgBufSize >= 64 && int pkgBufSize <= maxRingElfBytes
+        else runtimeMode && int pkgBufSize >= 8
     let rpkBytesOpt =
-        if runtimeMode && pkgGrantBuf <> noFrozenBuf && int pkgBufSize >= 8 && bufFrozenLength pkgGrantBuf >= int pkgBufSize then
+        if pkgSizeOk && pkgGrantBuf <> noFrozenBuf && bufFrozenLength pkgGrantBuf >= int pkgBufSize then
             let b = bufFrozenBytes pkgGrantBuf (int pkgBufSize)
             bufFrozenRelease pkgGrantBuf
             b
         else
             if pkgGrantBuf <> noFrozenBuf then bufFrozenRelease pkgGrantBuf
             None
-    if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize then
+    if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize || (ringPairMode && int elfSize > maxRingElfBytes) then
         if elfGrant <> noFrozenBuf then bufFrozenRelease elfGrant
         match netEpOpt with
         | Some ep -> netCloseEndpoint ep
         | None -> ()
-        fail "missing or truncated opt/fsc/pal-guest ELF"
+        failGuest (if ringPairMode then "missing, truncated or oversized opt/fsc/pal-guest client ELF" else "missing or truncated opt/fsc/pal-guest ELF")
     else
         let elfBytesOpt = bufFrozenBytes elfGrant (int elfSize)
         bufFrozenRelease elfGrant
@@ -3688,9 +4162,24 @@ let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes
             match netEpOpt with
             | Some ep -> netCloseEndpoint ep
             | None -> ()
-            fail "failed to copy pal-guest ELF from FrozenBuf"
+            failGuest "failed to copy pal-guest ELF from FrozenBuf"
+        | Some clientBytes when ringPairMode ->
+            // The pair gets no network grant.
+            match netEpOpt with
+            | Some ep -> netCloseEndpoint ep
+            | None -> ()
+            match rpkBytesOpt with
+            | None -> failGuest "missing, truncated or oversized opt/fsc/pal-pkg worker ELF"
+            | Some workerBytes ->
+                match runRingPair gate workerBytes clientBytes with
+                | Ok code ->
+                    putS "[RING-PAIR] exit="
+                    putd (int code)
+                    nl ()
+                | Error msg -> failGuest msg
         | Some elfBytes ->
-            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None 0 None netEpOpt blkCapOpt None None None with
+            let mode = if runtimeMode then RuntimeGuest else SyscallProbe
+            match runWithPkgCore gate elfBytes rpkBytesOpt mode None 0 None netEpOpt blkCapOpt None None None NoRing with
             | Ok _ -> ()
             | Error _ -> ()
 

@@ -13,6 +13,7 @@ module Shm
 //     and an idempotent Closed flag so double-close cannot underflow RefCount.
 //   - seal() permanently sets Core.Sealed = true: subsequent writes and RW
 //     mappings are rejected on ALL capabilities referencing the same region.
+//     It is refused while any alias is, or could be reprotected to, RW.
 //   - ExecRead mappings require Core.Sealed = true (strict W^X over lifetime).
 //   - revoke() immediately marks Core.Revoked = true and releases the backing
 //     creator handle (existing ring-3 mappings remain valid until unmapped).
@@ -123,6 +124,9 @@ type ShmCore = {
     Pages: int
     SizeBytes: int64
     AllowDualExec: bool
+    /// NoAccess dual-exec aliases that protectPages may still turn into RW.
+    /// RwMapCount does not cover these; unmap or reap clears Region.Shared.
+    Reservations: ResizeArray<Region>
     mutable Sealed: bool
     mutable Revoked: bool
     mutable RefCount: int
@@ -181,6 +185,7 @@ let createWithDualExec (owner: Domain) (pages: int) (rights: ShmRights) (allowDu
                 Pages = pages
                 SizeBytes = int64 pages * PageSize64
                 AllowDualExec = allowDualExec
+                Reservations = ResizeArray<Region>()
                 Sealed = false
                 Revoked = false
                 RefCount = 1
@@ -234,18 +239,30 @@ let attenuate (cap: ShmCap) (requested: ShmRights) : ShmResult<ShmCap> =
 let attenuateReadOnly (cap: ShmCap) : ShmResult<ShmCap> =
     attenuate cap readOnlyRights
 
+let private pruneReservations (core: ShmCore) : unit =
+    let mutable i = core.Reservations.Count - 1
+    while i >= 0 do
+        if core.Reservations.[i].Shared.IsNone then core.Reservations.RemoveAt i
+        i <- i - 1
+
+/// True while any alias is RW or can still be reprotected to RW.
+let private hasWritableAlias (core: ShmCore) : bool =
+    pruneReservations core
+    core.Region.RwMapCount > 0 || core.Reservations.Count > 0
+
 /// Permanently seal the backing region immutable.
 /// Once sealed, writes and RW mappings are rejected across ALL handles to this region.
+/// Denied while any writable alias exists, including on dual-exec regions.
 /// Idempotent when already sealed.
 let seal (cap: ShmCap) : ShmResult<unit> =
     if not (isLive cap) then
         Err Revoked
     elif not cap.Rights.CanSeal then
         Err Denied
+    elif hasWritableAlias cap.Core then
+        Err Denied
     elif cap.Core.Sealed then
         Ok ()
-    elif not cap.Core.AllowDualExec && cap.Core.Region.RwMapCount > 0 then
-        Err Denied
     else
         cap.Core.Sealed <- true
         Ok ()
@@ -296,7 +313,8 @@ let checkMapPerm (cap: ShmCap) (offsetPages: int) (mapPages: int) (perm: PagePer
         Err OutOfBounds
     else
         match perm with
-        | UserProcess.NoAccess -> Ok ()
+        // A NoAccess alias can be reprotected later, so it needs at least Read.
+        | UserProcess.NoAccess
         | UserProcess.ReadOnly ->
             if cap.Rights.CanRead then Ok () else Err Denied
         | UserProcess.ReadWrite ->
@@ -309,6 +327,24 @@ let checkMapPerm (cap: ShmCap) (offsetPages: int) (mapPages: int) (perm: PagePer
             if not cap.Rights.CanRead then Err Denied
             elif not cap.Core.AllowDualExec && (not cap.Core.Sealed || cap.Core.Region.RwMapCount > 0) then Err Denied
             else Ok ()
+
+/// protectPages bounds a SharedAlias by its DefaultPerm but leaves a NoAccess
+/// default unbounded. Pin the default to what `cap` allows, so a reservation can
+/// neither escalate rights nor become RW after seal. Pages stay NoAccess.
+let private boundReservation (cap: ShmCap) (r: Region) : unit =
+    let core = cap.Core
+    if core.Sealed then
+        r.DefaultPerm <- UserProcess.ExecRead
+    elif not cap.Rights.CanWrite then
+        r.DefaultPerm <- if core.AllowDualExec then UserProcess.ExecRead else UserProcess.ReadOnly
+    elif core.AllowDualExec then
+        // JIT reservations may become RW or RX; seal is denied until unmapped.
+        pruneReservations core
+        core.Reservations.Add r
+    else
+        // Counted as an RW alias; unmap and reap decrement by DefaultPerm.
+        r.DefaultPerm <- UserProcess.ReadWrite
+        core.Region.RwMapCount <- core.Region.RwMapCount + 1
 
 /// Map a subrange of this Shm/1 capability into ring-3 process `sb` at `userVa`,
 /// enforcing ShmRights, sealed immutability, and strict W^X (umLoan refcounted pages).
@@ -325,7 +361,9 @@ let mapInto
     | Ok () ->
         match mapSharedRegion sb cap.Core.Region userVa offsetPages mapPages perm with
         | Result.Error e -> Err (mapUserProcessErr e)
-        | Result.Ok regionIdx -> Ok regionIdx
+        | Result.Ok regionIdx ->
+            if perm = UserProcess.NoAccess then boundReservation cap sb.Regions.[regionIdx]
+            Ok regionIdx
 
 /// Ring-0 raw page pointer access (requires live cap with CanRead).
 #if HOST_TEST
@@ -426,9 +464,9 @@ type private HandleEntry = {
 let private handleTable = ResizeArray<HandleEntry>()
 
 let private findEntry (handle: int64) : HandleEntry option =
-    let idx = int (handle - 1L)
-    if handle <= 0L || idx < 0 || idx >= handleTable.Count then None
-    else Some handleTable.[idx]
+    // Bound the full int64 before narrowing: high bits must not alias an entry.
+    if handle <= 0L || handle > int64 handleTable.Count then None
+    else Some handleTable.[int (handle - 1L)]
 
 /// Register `cap` under `ownerId` and return a fresh positive per-owner handle.
 /// Takes ownership of the caller's `cap` reference.

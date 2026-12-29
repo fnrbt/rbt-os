@@ -283,7 +283,7 @@ let badChecksumAndBankSelection () =
         t.W32(0xE008, uint32 addr)
         t.W32(0xE004, 0x03010007u)
         t.R32(0xE004), t.R32(0xE010)
-    // Mirrors os/e1000.fs pchValidateBank + stationAddress logic
+    // Mirrors drivers/network/e1000.fs pchValidateBank + stationAddress logic
     let validateBank (t: Dut) bankBase =
         let stSig, sigD = readDword t (bankBase + 0x24)
         if stSig &&& 3u <> 1u || ((sigD >>> 16) &&& 0xC000u) <> 0x8000u then None

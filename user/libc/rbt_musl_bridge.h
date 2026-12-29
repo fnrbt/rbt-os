@@ -84,8 +84,9 @@ int rbt_musl_bridge_mempipe_fd(void);
 
 /* Reserved virtual descriptor ranges for memfd backing and read-only /proc. */
 #define RBT_MEMFD_FD_BASE 2048
-#define RBT_MEMFD_MAX     16U
 #define RBT_PROC_FD_BASE  3072
+/* Managed compilers can hold one or more views per referenced assembly. */
+#define RBT_MEMFD_MAX     (RBT_PROC_FD_BASE - RBT_MEMFD_FD_BASE)
 #define RBT_PROC_MAX_FDS  16U
 
 /* Translated x86-64 #PF -> POSIX SIGSEGV context (for CoreCLR fault upcalls). */

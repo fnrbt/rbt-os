@@ -4134,7 +4134,7 @@ let private testNavi22Sdma1RetryFaultStress () =
          rearmedWhileUnread && silentWhenDrained && clearedOk && wrapOk && invAckOk && sdma1Recovered && sdma0Isolated2)
         $"f1={firstFaultOk} f2={moreFaultsOk} iv={ivPairOk} iso1={sdma0Isolated1} ovf={overflowOk}/{overflowCleared} rearm={rearmedWhileUnread}/{silentWhenDrained} clr={clearedOk} wrap={wrapOk} inv={invAckOk} rec={sdma1Recovered} iso2={sdma0Isolated2}"
 
-/// Corrupted-table edge-case tests mirroring os/gpu_amd.fs amdValidateNavi22DiscoveryTable
+/// Corrupted-table edge-case tests mirroring drivers/graphics/amd/gpu_amd.fs amdValidateNavi22DiscoveryTable
 /// and amdProbeNavi22Table preconditions against FakeAmd.DiscoveryBinary.validateNavi22.
 let private testDiscoveryEdgeCases () =
     let rd8 (data: byte[]) off = int data.[off] &&& 0xFF
@@ -4160,7 +4160,7 @@ let private testDiscoveryEdgeCases () =
                 struct (false, 0, 0)
             else struct (true, off, off + len)
     let osOverlap aStart aStop bStart bStop = aStart < bStop && bStart < aStop
-    // Exact byte-level mirror of os/gpu_amd.fs amdValidateNavi22DiscoveryTable.
+    // Exact byte-level mirror of drivers/graphics/amd/gpu_amd.fs amdValidateNavi22DiscoveryTable.
     let osValidateTable (data: byte[] option) maxLen =
         let cap = if maxLen > 10240 then 10240 else maxLen
         match data with
@@ -4421,7 +4421,7 @@ let private testDiscoveryEdgeCases () =
     let struct (nullOk, _) = osValidateTable None 10240
     let struct (cap59Ok, _) = osValidateTable (Some baseTbl) 59
     let struct (cap20kOk, cap20kIps) = osValidateTable (Some baseTbl) 20000
-    check "discovery edge: os/gpu_amd.fs null/cap preconditions"
+    check "discovery edge: drivers/graphics/amd/gpu_amd.fs null/cap preconditions"
         (not nullOk && not cap59Ok && cap20kOk && cap20kIps = 13)
         $"null={nullOk} cap59={cap59Ok} cap20k={cap20kOk}(ips={cap20kIps})"
 

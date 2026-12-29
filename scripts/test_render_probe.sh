@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # RBT render probe under tools/build/b run. GL=0 is the no-VirGL control.
+# Standalone KVM with a prepared image (also needs hostfiles.sh and render_probe_qmp.py):
+# OS_EFI=BOOTX64.EFI QEMU_BIN=qemu-system-x86_64 GL=0 RENDER_DEPTH=2 bash scripts/test_render_probe.sh
+# GL=1 requires GPU_WORKER=/absolute/path/gpu-worker.elf, built from this tree
+# by user/gpu-worker/build.sh. No installed worker is looked up.
 # GL_DISPLAY=sdl,gl=on uses a private Xvfb and software GL for hosts where
 # the EGL render node is unavailable; otherwise the GL run uses egl-headless.
 set -euo pipefail
@@ -7,8 +11,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 fail() { echo "RENDER-PROBE: FAIL: $*" >&2; exit 1; }
 
-EFI="${B_PIN_EFI:?run scripts/test_render_probe.sh with tools/build/b run}"
-[[ -s "$EFI" ]] || fail "missing pinned EFI: $EFI"
+EFI="${B_PIN_EFI:-${OS_EFI:?run with tools/build/b run or supply OS_EFI}}"
+[[ -s "$EFI" ]] || fail "missing EFI: $EFI"
 source "$HERE/hostfiles.sh"
 QEMU="${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}"
 command -v "$QEMU" >/dev/null || fail "QEMU not found: $QEMU"
@@ -18,9 +22,17 @@ limit="${TIMEOUT:-120}"
 
 runner=()
 capture=qmp
+memory=512
+extra=()
 case "${GL:-1}" in
     1)
         mode=virgl
+        worker="${GPU_WORKER:?GL=1 requires GPU_WORKER=/absolute/path from user/gpu-worker/build.sh}"
+        [[ $worker == /* ]] || fail "GPU_WORKER must be an absolute path: $worker"
+        [[ -f $worker && -r $worker && -s $worker ]] || fail "missing GPU_WORKER: $worker"
+        extra+=(-fw_cfg "name=opt/fsc/gpu-worker,file=${worker//,/,,}")
+        # The PAL host has a 768 MiB heap, besides native scene scratch.
+        memory=3072
         device=virtio-gpu-gl-pci
         display="${GL_DISPLAY:-egl-headless,rendernode=/dev/dri/renderD128}"
         case "$display" in
@@ -49,7 +61,6 @@ devices=$("$QEMU" -device help 2>&1) || fail "cannot query QEMU devices: $device
 backends=$("$QEMU" -display help 2>&1) || fail "cannot query QEMU displays: $backends"
 grep -Fxq "${display%%,*}" <<< "$backends" || fail "$QEMU lacks display backend ${display%%,*}"
 
-extra=()
 if [[ -n ${BROWSER_IMAGE:-} ]]; then
     [[ -s $BROWSER_IMAGE && -z ${BROWSER_SOCKET:-} ]] || fail "provide a browser image or socket, not both"
 fi
@@ -129,6 +140,16 @@ if [[ -n ${RENDER_BOX:-} ]]; then
     [[ $mode = software && -s $RENDER_BOX ]] || fail "RENDER_BOX requires GL=0 and a packaged blend image"
     extra=(-fw_cfg "name=opt/fsc/render-box,file=$RENDER_BOX")
 fi
+case "${RENDER_DEPTH:-1}" in
+    1) ;;
+    2)
+        [[ $mode = software && -z ${RENDER_BOX:-} ]] ||
+            fail "RENDER_DEPTH=2 requires GL=0 without other probes"
+        mode=recursive
+        extra+=(-fw_cfg name=opt/fsc/render-depth,string=2)
+        ;;
+    *) fail "RENDER_DEPTH must be 1 or 2" ;;
+esac
 base="${WORKDIR:-$ROOT/models/gpu/runs/render-probe}"
 mkdir -p "$base"
 base="$(cd "$base" && pwd)"
@@ -138,10 +159,12 @@ install -m 0644 "$EFI" "$work/esp/EFI/BOOT/BOOTX64.EFI"
 sock="$(sock_dir "$work")/qmp.sock"
 
 # Acquire local VM/KVM slots before starting the guest's deadline.
-"$ROOT/tools/build/b" vm hold --pid "$BASHPID" --kvm --mem 512 --max "$limit" --tag "render-probe $mode"
+if [[ -x "$ROOT/tools/build/b" || -n ${B_PIN_EFI:-} ]]; then
+    "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --kvm --mem "$memory" --max "$limit" --tag "render-probe $mode"
+fi
 printf 'RENDER-PROBE: %s (%s, %s, %s)\n' "$mode" "$QEMU" "$display" "$work"
 "${runner[@]}" python3 -I "$HERE/render_probe_qmp.py" "$mode" "$capture" "$limit" "$work" "$sock" \
-    "$QEMU" -enable-kvm -cpu host -machine q35 -smp 1 -m 512 \
+    "$QEMU" -enable-kvm -cpu host -machine q35 -smp 1 -m "$memory" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "format=raw,file=fat:rw:$work/esp" \
     -name render-probe -vga none -device "$device,id=render-gpu,xres=1024,yres=768" \

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot our OS with emulated UVC cameras on a qemu-xhci and judge the OS UVC
-# driver (os/uvc.fs) from its serial log.
+# driver (drivers/usb/uvc.fs) from its serial log.
 #
 #   CAMS="c270:2 b751:8"   profile:usb2-port[:bulk] per camera (default c270:2)
 #   MODEL_ARGS="--verbose ..." extra fakeusb model args for every camera
@@ -12,6 +12,7 @@
 #   FW_CFG="name=opt/fsc/usbtrace,string=1" (passed to the OS run script)
 #   UNPLUG=cam0            interrupt verified capture twice, then run every mode
 #   FRAMES=4               verified frames per mode (1–9)
+#   INVENTORY=1            normal boot, verify shutter status and no capture
 #
 # The native client requests advertised raw and MJPEG modes plus an invalid
 # format. The checker requires the raw pattern, JPEG framing and dimensions,
@@ -88,13 +89,21 @@ else SKIP=0; fi
 
 LOG="$W/fsc-fakegpu-vfio-qemu.log"
 rm -f "$LOG" "$W/result.txt" "$W/uvc-proof.txt"
+if [[ ${INVENTORY:-0} == 1 ]]; then
+    [[ -z ${UNPLUG:-} ]] || { echo "UNPLUG requires capture mode" >&2; exit 3; }
+    shutter=open
+    [[ " ${MODEL_ARGS:-} " == *" --shutter-closed "* ]] && shutter=closed
+    cut_args=(--inventory "$shutter")
+else
+    FW_CFG="name=opt/fsc/uvctest,string=$frames$cut_port${FW_CFG:+;$FW_CFG}"
+fi
 python3 -I "$ROOT/models/usb/harness/os_uvc_watch.py" "${cut_args[@]}" "$W" "$MON" "${cams[@]}" >"$W/uvc-watch.log" 2>&1 &
 watch=$!
 
 env WORKDIR="$W" SKIP_BUILD="$SKIP" BACKEND_MODE=inqemu TRACE=0 TIMEOUT="$TIMEOUT" SMP="${SMP:-1}" MEMORY="${MEMORY:-2048}" \
   MODEL_SO="$GPU_SO" \
   QEMU_BIN="$W/qemu.sh" \
-  FW_CFG="name=opt/fsc/uvctest,string=$frames$cut_port${FW_CFG:+;$FW_CFG}" \
+  FW_CFG="${FW_CFG:-}" \
   DONE_RE='UVC\] TEST FAIL|KERNEL PANIC' \
   SEED_STATE="$REPO/models/gpu/harness/reference/seed_gop_1024x768.json" \
   bash "$REPO/scripts/run_fake_gpu_vfio_user.sh" >"$W/run.out" 2>&1 || true
@@ -116,6 +125,9 @@ for ((i = 0; i < n; i++)); do
     v=$(grep -a '\[fakeusb\].*\(PASS\|FAIL\)' "$W/model$i.log" 2>/dev/null | tail -1)
     echo "model cam$i: ${v:-no verdict}"
     [[ "$v" == *PASS* && "$v" != *FAIL* ]] || { echo "FAIL: model cam$i verdict"; rc=1; }
+    if [[ ${INVENTORY:-0} == 1 && ( "$v" != *"starts=0 frames=0"* || "$v" =~ (starts|frames|payloads)=[1-9] ) ]]; then
+        echo "FAIL: model cam$i expected idle streaming interfaces"; rc=1
+    fi
 done
 [[ $rc = 0 ]] && echo "PASS: OS UVC driver: ${cams[*]}" || echo "FAIL: OS UVC (${cams[*]}) log $LOG"
 echo "rc=$rc" >"$W/result.txt"

@@ -334,12 +334,12 @@ check "chan double close returns false" (not (OsChan.closeHandle ownerA chB))
 UserProcess.revokeDomain ipcDom
 
 // ============================================================================
-// 4. IOMMU DMA isolation invariants (os/iommu.fs & os/hv_viommu_dma.fs)
+// 4. IOMMU DMA isolation invariants (os/iommu.fs & services/virtualization/hv_viommu_dma.fs)
 // ============================================================================
 printfn "--- 4. IOMMU DMA isolation invariants ---"
 
 let iommuSrc = readRepoFile "os/iommu.fs"
-let viommuSrc = readRepoFile "os/hv_viommu_dma.fs"
+let viommuSrc = readRepoFile "services/virtualization/hv_viommu_dma.fs"
 
 check "iommu.fs checks serial-tagged ProcIdentity" (iommuSrc.Contains("procIdentityOf (pid * 1<pid>) (procSerialOf pid)"))
 check "iommu.fs enforces requester BDF match on bind" (iommuSrc.Contains("domain grant belongs to a different requester"))
@@ -414,7 +414,7 @@ check "iommu PTE intact after denied revoke" (dom0.Ptes.[1] <> 0L && dom0.Flushe
 check "iommu owner revoke zeroes PTEs & flushes" (modelTryRevoke dom0 drvGen1 (ioBase + 4096L) 2 && dom0.Ptes.[1] = 0L && dom0.Ptes.[2] = 0L && dom0.Flushes = 1)
 check "iommu remap succeeds after revoke" (modelMap dom0 drvGen1 (ioBase + 4096L) 0x400000L 1 1L)
 
-// 4b. Model of os/hv_viommu_dma.fs cross-domain translation & fault isolation
+// 4b. Model of services/virtualization/hv_viommu_dma.fs cross-domain translation & fault isolation
 type ViommuMap = { Domain: int; First: int64; Last: int64; Gpa: int64; Flags: int }
 type ModelViommu = {
     EndpointMask: int

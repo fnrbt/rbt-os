@@ -3,7 +3,7 @@
 #
 # 1. Builds the OS and boots it (OVMF) against the emulated Intel GPU, seeded
 #    with a GOP firmware handoff (pipe A 1024x768 running).  The OS takes the
-#    display over (os/gpu_intel.fs) and draws the gfx.fs demo scene (text,
+#    display over (drivers/graphics/intel/gpu_intel.fs) and draws the gfx.fs demo scene (text,
 #    rectangles, lines, gradients, a scrolled console, 5 animated frames).
 # 2. Takes the final scanout from the model's DMA snapshot, writes
 #    WORKDIR/scanout.png and compares it pixel-exactly with the golden image.

@@ -107,9 +107,21 @@ if [[ "${LINK_CXX_ABI:-0}" == "1" ]]; then
     done
 fi
 
+dotnet_native=${DOTNET_NATIVE:-"$HOME/.nuget/packages/microsoft.netcore.app.runtime.linux-musl-x64/10.0.16/runtimes/linux-musl-x64/native"}
+# Static linkers cannot see imports of a later dlopen. Reference the actual
+# runtime's imports to retain archive members and publish them to rbt_dl.
+sym_args=(--lib "$tmp/coreclr_host.o" --lib "$sysroot/lib/librbt_musl.a")
+if [[ ${LINK_CXX_ABI:-0} == 1 ]]; then sym_args+=(--require-imports); fi
+for lib in "${extra_libs[@]}"; do sym_args+=(--lib "$lib"); done
+for so in "$dotnet_native"/{libcoreclr,libclrjit,libSystem.Native,libSystem.IO.Compression.Native}.so; do
+    sym_args+=(--so "$so")
+done
+python3 "$here/gen_host_syms.py" "${sym_args[@]}" -o "$tmp/host_syms.c"
+gcc "${cflags[@]}" -c "$tmp/host_syms.c" -o "$tmp/host_syms.o"
+
 ld -static --eh-frame-hdr -z max-page-size=4096 -T "$ldscript" \
     -o "$tmp/coreclr-host.elf" \
-    "$tmp/coreclr_host.o" \
+    "$sysroot/lib/crt0.o" "$tmp/coreclr_host.o" "$tmp/host_syms.o" \
     --start-group \
     "$sysroot/lib/librbt_musl.a" \
     "${extra_libs[@]}" \
@@ -119,7 +131,6 @@ install -m 0755 "$tmp/coreclr-host.elf" "$out_elf"
 echo "built $out_elf"
 
 if [[ -n "$out_rpk1" ]]; then
-    dotnet_native=${DOTNET_NATIVE:-"$HOME/.nuget/packages/microsoft.netcore.app.runtime.linux-musl-x64/10.0.16/runtimes/linux-musl-x64/native"}
     skia_native=${SKIA_NATIVE:-"$HOME/.nuget/packages/skiasharp.nativeassets.linux.nodependencies/2.88.9/runtimes/linux-musl-x64/native"}
     hb_native=${HB_NATIVE:-"$HOME/.nuget/packages/harfbuzzsharp.nativeassets.linux/8.3.1.1/runtimes/linux-musl-x64/native"}
 

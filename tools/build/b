@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """b: content-addressed, single-flight build service for the OS + fakegpu.
 
-    tools/build/b path  COMP [--files-from LIST | --files F...]   build and print the artifact path
+    tools/build/b path  COMP [--app-from LIST] [--files-from LIST | --files F...]   build and print the artifact path
     tools/build/b build COMP...               build, print "comp key path" per comp
     tools/build/b key   COMP                  print the input key (no build)
     tools/build/b warm  [COMP...]             build in the background (default: all)
@@ -25,16 +25,22 @@
     tools/build/b prune [--older-than HOURS] [--trim] [--dry-run]   slim old PASS runs in models/*/runs;
                                               --trim: also drop bulk (images, dumps, traces, non-golden PNGs) of ANY old run
 
-Components: rbtc osimg so qemu efi coretests regscheck, and native:<dir> for any
+Components: rbtc osimg protocolgen kernel driver-buttons compositor native-window native-ime machines driver-virtio-gpu
+driver-ps2 driver-usb-hid driver-touchpad driver-intel-display driver-amd-display
+driver-nvme driver-vnet driver-hda driver-ec so qemu efi coretests regscheck, and native:<dir> for any
 NativeAOT shared-library project (e.g. native:models/nic/Native).  See tools/build/README.md.
 EFI always uses the pinned RBT compiler and osimg linker. A custom --files-from
 list uses the same format as os/files.txt, regardless of its filename.
+For native-window or desktop efi, --app-from selects the ordered app sources
+(default user/apps/depth.txt); path, key and build accept these options.
+machines always takes its app sources from user/apps/machines.txt.
 """
 import concurrent.futures
 import ctypes
 import fcntl
 import stat
 import hashlib
+import io
 import json
 import os
 import re
@@ -44,7 +50,9 @@ import signal
 import subprocess
 import sys
 import threading
+import xml.etree.ElementTree as ET
 import time
+import zipfile
 from pathlib import Path
 
 HERE = Path(os.path.realpath(__file__)).parent
@@ -142,7 +150,10 @@ def key_of(comp, base, rels, extra):
     h = hashlib.sha256(f"b2|{comp}|{extra}\n".encode())
     manifest = {}
     for rel in sorted(rels):
-        s = sha_file(base / rel)
+        s = sha_file(live_input(rel) if base == ROOT else base / rel)
+        # Live inputs only: a snapshot that differs from them changes the key and is retried.
+        if base == ROOT and s != _ime_shas.get(rel, s):
+            raise BuildError(f"{live_input(rel)} differs from the pinned Rbt.Lang {IME_VERSION} archive; {ime_fix()}")
         manifest[rel] = s
         h.update(f"{rel}\0{s}\n".encode())
     return h.hexdigest()[:20], manifest
@@ -189,16 +200,181 @@ def dotnet_tc():
 
 # ------------------------------------------------------------------ components
 OS_MANIFEST = "os/files.txt"
+APP_MANIFEST = "user/apps/depth.txt"
+MACHINES_MANIFEST = "user/apps/machines.txt"
 RBT_PRELUDE = "os/rbt_prelude.fs"
 EFI_DEPS = ("rbtc", "osimg")
 EFI_FLAGS = ("--kernel", "--entry", "main", "--define", "ADDR64", "--define", "RBT", "--preempt-poll")
+# Selecting the adapter in any image selects its separately compiled actor.
+# Only value protocols appear in both source lists. Never add the kernel
+# prelude (raw intrinsics) or the adapter to the actor's compiler invocation.
+ACTOR_FLAGS = ("--kernel", "--entry", "main")
+# The language engine comes from the published Rbt.Lang NuGet package. This is its
+# only pin: IME_PROJECT gets the version from here. Change both values together.
+IME_VERSION = "0.1.1"
+IME_SHA256 = "0eabe8b145155865c259ba00f28c34d06860408ab5802e596d10fbc88209e0f6"    # of the .nupkg
+# Inputs under IME_PACKAGE are virtual: live_input() finds them in the package cache,
+# and snapshots hold them at this path, so keys never depend on the cache location.
+IME_PROJECT = "tools/build/native-ime/NativeIme.csproj"
+IME_CONFIG = "tools/build/native-ime/NuGet.Config"
+IME_PACKAGE = f".nuget/rbt.lang/{IME_VERSION}"
+IME_NATIVE = f"{IME_PACKAGE}/native"
+IME_LEXICON = f"{IME_NATIVE}/Lexicon.fs"
+IME_SOURCES = (f"{IME_NATIVE}/Text.fs", f"{IME_NATIVE}/Kana.fs", IME_LEXICON,
+               f"{IME_NATIVE}/Chinese.fs", f"{IME_NATIVE}/LanguageModel.fs", f"{IME_NATIVE}/Japanese.fs",
+               f"{IME_NATIVE}/Lattice.fs", f"{IME_NATIVE}/Conversion.fs")
+WINDOW_SOURCES = ("../rbt-renderer/PixelRaster.fs", "lib/graphics/Window.fs")
+ACTORS = {
+    "driver-buttons": (1, "services/input/ButtonHost.fs",
+                       ("drivers/input/acpi_buttons.fs",)),
+    "compositor": (2, "lib/protocols/SceneClient.fs",
+                   ("../rbt-composit/src/ScenePolicy.fs", "../rbt-composit/src/Desktop/Server.fs",
+                    "user/compositor/SurfaceLease.fs", "user/compositor/FrameFlow.fs", "user/compositor/Seat.fs",
+                    "user/compositor/Delivery.fs", "user/compositor/DrawProgram.fs",
+                    "../rbt-composit/src/ResizeGeometry.fs", "user/compositor/WindowManager.fs",
+                    "user/compositor/EventLoop.fs", "user/compositor/Server.fs", "user/compositor/Actor.fs")),
+    "native-window": (3, "user/packages/NativeWindowHost.fs", WINDOW_SOURCES),
+    "driver-virtio-gpu": (4, "drivers/graphics/VirtioHost.fs",
+                          ("drivers/graphics/gpu_virtio.fs",
+                           "drivers/graphics/VirtioActor.fs")),
+    "driver-ps2": (5, "services/input/Ps2Host.fs",
+                   ("drivers/input/ps2.fs",)),
+    "driver-usb-hid": (6, "services/input/UsbHidHost.fs",
+                       ("drivers/input/usb_hid.fs",)),
+    "driver-touchpad": (7, "services/input/TouchpadHost.fs",
+                        ("services/input/touchpad_gesture.fs",
+                         "services/input/TouchpadActor.fs")),
+    "driver-intel-display": (8, "drivers/graphics/intel/IntelDisplayHost.fs",
+                             ("drivers/graphics/intel/IntelDisplayActor.fs",)),
+    "driver-amd-display": (9, "drivers/graphics/amd/gpu_amd.fs",
+                            ("drivers/graphics/amd/AmdDisplayActor.fs",)),
+    "driver-nvme": (10, "drivers/storage/nvme.fs",
+                     ("drivers/storage/NvmeActor.fs",)),
+    "driver-vnet": (11, "drivers/network/vnet.fs",
+                     ("drivers/network/VnetActor.fs",)),
+    "driver-hda": (12, "drivers/audio/hda.fs",
+                    ("drivers/audio/HdaActor.fs",)),
+    "driver-ec": (13, "drivers/platform/ec.fs",
+                   ("drivers/platform/EcActor.fs",)),
+    "native-ime": (14, "services/graphics/NativeInput.fs",
+                   (*IME_SOURCES, "../rbt-ime/Engine.fs",
+                    "../rbt-wisp/CandidatePanel.fs", "../rbt-ime/CandidateView.fs",
+                    "lib/graphics/UiTextMetrics.fs", "user/apps/Candidate.fs",
+                    "user/compositor/ImeWire.fs", "user/compositor/ImeActor.fs")),
+    "machines": (15, "user/machines/MachineTransport.fs", WINDOW_SOURCES),
+}
+IME_NOTICES = (f"{IME_NATIVE}/LEXICON-NOTICE.txt", f"{IME_NATIVE}/MODEL-NOTICE.txt")
+# The generator, the validator module it imports, then its packs in argument
+# order. It writes NativeData.fs, which is compiled immediately after Lexicon.fs.
+IME_PACK_INPUTS = (f"{IME_NATIVE}/native_pack.py", f"{IME_NATIVE}/pack_format.py",
+                   f"{IME_NATIVE}/packs/zh.rbl", f"{IME_NATIVE}/packs/ja.rbl", f"{IME_NATIVE}/packs/ja-morph.rbl",
+                   f"{IME_NATIVE}/packs/ja-predict.rbl", f"{IME_NATIVE}/packs/ja-model.rbl")
+CONTRACTS = "lib/protocols/Rbt.Contracts.fsproj"
 
 
-def os_files_from(path):
-    """Read the OS source list in compile order, with '#' comments."""
-    files = [w for line in Path(path).read_text().splitlines() for w in line.split("#", 1)[0].split()]
+def nuget_packages():
+    return Path(os.environ.get("NUGET_PACKAGES") or Path.home() / ".nuget/packages").absolute()
+
+
+def live_input(rel):
+    """Where an input is read from before it is snapshotted."""
+    if rel.startswith(IME_PACKAGE + "/"):
+        return nuget_packages() / rel.removeprefix(".nuget/")
+    return ROOT / rel
+
+
+_ime_shas = {}      # virtual path -> sha256 of its entry in the pinned archive; key_of() enforces it
+
+
+def ime_fix():
+    return f"delete {live_input(IME_PACKAGE + '/')} and retry to restore the published package"
+
+
+def restore_ime():
+    """Put the pinned Rbt.Lang package in the NuGet cache; offline if it is already
+    there. B_IME_FEED (a directory or URL) replaces the configured feed. Whatever the
+    source, the cached archive must be the published one, every time."""
+    marker = live_input(f"{IME_PACKAGE}/.nupkg.metadata")     # NuGet writes it last
+    if not marker.is_file():
+        work = STORE / "work/native-ime"
+        work.mkdir(parents=True, exist_ok=True)
+        fd = lock(STORE / "locks/work-native-ime.lock", "Rbt.Lang package restore")
+        try:
+            if not marker.is_file():
+                feed = os.environ.get("B_IME_FEED")
+                source = ["--source", feed if "://" in feed else Path(feed).absolute()] if feed else []
+                # NuGet's cross-process cache locks live in TMPDIR: keep the shared one.
+                env = dict(build_env(work), NUGET_PACKAGES=str(nuget_packages()),
+                           TMPDIR=os.environ.get("TMPDIR") or "/tmp")
+                project = ROOT / IME_PROJECT
+                log("restoring the Rbt.Lang package")
+                run_logged(["dotnet", "restore", project.name, *source, f"-p:RbtLangVersion={IME_VERSION}",
+                            f"-p:BaseIntermediateOutputPath={work}/obj/"],
+                           work / "restore.log", cwd=project.parent, env=env)
+        finally:
+            unlock(fd)
+    archive = marker.parent / f"rbt.lang.{IME_VERSION}.nupkg"
+    if not archive.is_file():
+        raise BuildError(f"no Rbt.Lang archive {archive}; {ime_fix()}")
+    data = archive.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    if sha != IME_SHA256:
+        raise BuildError(f"{archive} is not the published Rbt.Lang {IME_VERSION} (sha256 {sha}, pinned {IME_SHA256}); "
+                         f"{ime_fix()}" + (" (check B_IME_FEED)" if os.environ.get("B_IME_FEED") else ""))
+    files = (*IME_SOURCES, *IME_PACK_INPUTS, *IME_NOTICES)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        entries = {f"{IME_PACKAGE}/{name}": name for name in z.namelist()}
+        lacks = [f for f in files if f not in entries]
+        if lacks:
+            raise BuildError(f"the pinned Rbt.Lang {IME_VERSION} archive lacks: {' '.join(lacks)}")
+        _ime_shas.update((f, hashlib.sha256(z.read(entries[f])).hexdigest()) for f in files)
+    missing = [f for f in files if not live_input(f).is_file()]
+    if missing:
+        raise BuildError(f"Rbt.Lang package in {marker.parent} lacks: {' '.join(missing)}; {ime_fix()}")
+
+
+def contract_sources():
+    # Only explicit, ordered source items, just as in the stock F# project.
+    project = ET.parse(ROOT / CONTRACTS)
+    root = Path(CONTRACTS).parent
+    return [os.path.normpath(root / item.attrib["Include"])
+            for tag in ("Compile", "Protocol") for item in project.findall(f"./ItemGroup/{tag}")]
+
+
+def generate_sources(sources, generator, out, cwd, logf):
+    protocols = [f for f in sources if f.endswith(".protocol.fs")]
+    outputs = {f: str(out / (Path(f).stem + ".g.fs")) for f in protocols}
+    if len(set(outputs.values())) != len(outputs):
+        raise BuildError("duplicate protocol filenames in one compilation unit")
+    run_logged(["dotnet", generator, "--out", out, *protocols], logf, cwd=cwd,
+               env=build_env(cwd.parent) if cwd != ROOT else None)
+    return [outputs.get(f, f) for f in sources]
+
+
+def source_list(path):
+    """Read a source list in compile order, with '#' comments."""
+    try:
+        lines = Path(path).read_text().splitlines()
+    except (OSError, UnicodeError) as e:
+        raise BuildError(f"cannot read source list {path}: {e}") from e
+    files = [w for line in lines for w in line.split("#", 1)[0].split()]
     if not files:
-        raise BuildError(f"empty OS file list {path}")
+        raise BuildError(f"empty source list {path}")
+    return files
+
+
+def app_sources(path):
+    files = [os.path.normpath(f) for f in source_list(path)]
+    for f in files:
+        # Only source names, not compiler options. The snapshot has room for
+        # sibling projects one level above src/, not arbitrary parent paths.
+        if (not f.endswith((".fs", ".fsi")) or f.startswith(("-", "@", "/", "../../"))
+                or (f.startswith("../") and len(Path(f).parts) < 3)
+                or f.startswith(("os/", "drivers/", "services/"))
+                or any(f == host for _, host, _ in ACTORS.values())):
+            raise BuildError(f"{path}: invalid app source: {f}")
+        if not (ROOT / f).is_file():
+            raise BuildError(f"{path}: app source not found: {f}")
     return files
 
 
@@ -208,11 +384,20 @@ def require_rbt():
         raise BuildError(f"invalid B_EFI_COMPILER={compiler!r}; only rbt is supported")
 
 
+def unit_extra(ctx):
+    generator = f" protocolgen={ctx['protocolgen'][0]}" if "protocolgen" in ctx else ""
+    packs = f" native-pack={' '.join(ctx['pack_inputs'])}" if "pack_inputs" in ctx else ""
+    return f"rbtc={ctx['rbtc'][0]}{generator} {' '.join(ctx['flags'])} files={' '.join(ctx['sources'])}{packs}"
+
+
+def unit_inputs(ctx):
+    return [*ctx["sources"], *ctx.get("pack_inputs", ()), *ctx.get("package_inputs", ())]
+
+
 def efi_extra(ctx):
-    # key_of hashes every input; carry the source order in the key as well.
-    # rbt2 also drops cached failures from when crypto was mandatory.
-    return (f"rbtc={ctx['rbtc'][0]} osimg={ctx['osimg'][0]} "
-            f"files={' '.join(ctx['efi_files'])} {' '.join(EFI_FLAGS)} recipe=rbt2")
+    # Source order, unit boundaries and numeric actor bindings are part of the ABI.
+    units = [(name, ident, unit_extra(unit)) for name, ident, unit in ctx["units"]]
+    return f"osimg={ctx['osimg'][0]} units={units!r} recipe=static-actors1"
 
 
 def qemu_inputs(ctx):
@@ -523,6 +708,8 @@ COMPONENTS = {
                  art="out/rbtc"),
     "osimg": dict(inputs=lambda c: proj_closure(ROOT / "tools/osimg/osimg.fsproj"),
                   extra=lambda c: dotnet_tc() + " cfg=Release", art="out/osimg.dll"),
+    "protocolgen": dict(inputs=lambda c: proj_closure(ROOT / "tools/protocol/ProtocolGen.fsproj"),
+                        extra=lambda c: dotnet_tc() + " cfg=Release", art="out/ProtocolGen.dll"),
     # name: inputs(ctx) -> [rel], extra(ctx) -> str, artifact (relative to build dir)
     "so": dict(inputs=lambda c: proj_closure(ROOT / "models/gpu/Native/FakeGpu.Native.fsproj"),
                extra=lambda c: dotnet_tc() + " cfg=Release rid=linux-x64", art="libfakegpu_model.so"),
@@ -532,7 +719,11 @@ COMPONENTS = {
                       extra=lambda c: dotnet_tc() + " cfg=Release", art="out/RegsCheck.dll"),
     "qemu": dict(inputs=qemu_inputs, extra=lambda c: qemu_base_extra(),
                  art="prefix/bin/qemu-system-x86_64"),
-    "efi": dict(inputs=lambda c: c["efi_files"], extra=efi_extra, art="BOOTX64.EFI"),
+    **{name: dict(inputs=unit_inputs, extra=unit_extra, art="out/unit.rbo")
+       for name in ("kernel", *ACTORS)},
+    "efi": dict(inputs=lambda c: list(dict.fromkeys(f for _, _, unit in c["units"] for f in unit_inputs(unit)))
+                + c["notices"] + ([c["asset"]] if c["asset"] else []),
+                extra=efi_extra, art="BOOTX64.EFI"),
     "igt": dict(inputs=igt_inputs, extra=lambda c: f"gcc={tool_version('gcc --version')} "
                 f"arch={tool_version('dpkg --print-architecture')}", art="out/MANIFEST.txt"),
     "media": dict(inputs=media_inputs, extra=lambda c: f"gcc={tool_version('gcc --version')} "
@@ -1850,6 +2041,10 @@ def recipe_osimg(ctx, stage, logf):
     dotnet(stage, "build", "tools/osimg/osimg.fsproj", logf)
 
 
+def recipe_protocolgen(ctx, stage, logf):
+    dotnet(stage, "build", "tools/protocol/ProtocolGen.fsproj", logf)
+
+
 def recipe_so(ctx, stage, logf):
     run_logged(mem_scope(["dotnet", "publish", stage / "src/models/gpu/Native/FakeGpu.Native.fsproj", "-c", "Release",
                           "-r", "linux-x64", "-o", stage / "pub", "-nologo", "-v", "q", "-nodeReuse:false"],
@@ -2070,33 +2265,51 @@ def mem_scope(argv, max_mb, what="b", oom_adj=600):
             *map(str, argv)]
 
 
-def recipe_efi(ctx, stage, logf):
-    work = stage / "out"
-    work.mkdir()
-    env = build_env(stage)
-    argv = [ctx["rbtc"][1], *EFI_FLAGS, "-o", work / "k.rbo", *ctx["efi_files"]]
-    tok = pe_admit(PE_RESERVE, f"efi {stage.name}")
+def unit_objects(path):
+    objects = [path, path.with_suffix(".kernel.rbo"), path.with_suffix(".runtime.rbo")]
+    crypto = path.with_suffix(".crypto.rbo")
+    if crypto.exists():
+        objects.append(crypto)
+    return objects
+
+
+def recipe_unit(ctx, stage, logf):
+    path = stage / "out/unit.rbo"
+    path.parent.mkdir()
+    sources = ctx["sources"]
+    if "protocolgen" in ctx:
+        sources = generate_sources(sources, ctx["protocolgen"][1], Path("generated"), stage / "src", logf)
+    if "pack_inputs" in ctx:
+        script, _, *packs = ctx["pack_inputs"]  # the imported validator is not an argument
+        run_logged(["python3", "-I", script, "--output", "NativeData.fs", *packs],
+                   logf, cwd=stage / "src", env=build_env(stage))
+        index = sources.index(IME_LEXICON) + 1
+        sources = [*sources[:index], "NativeData.fs", *sources[index:]]
+    argv = [ctx["rbtc"][1], *ctx["flags"], "-o", path, *sources]
+    tok = pe_admit(PE_RESERVE, f"{ctx['comp']} {stage.name}")
     try:
         run_logged(mem_scope(argv, PE_RESERVE + 4096, "rbtc --kernel", 800),
-                   logf, cwd=stage / "src", env=env)
-        objects = [work / n for n in ("k.rbo", "k.kernel.rbo", "k.runtime.rbo")]
-        crypto = work / "k.crypto.rbo"
-        if crypto.exists():
-            objects.append(crypto)
-        if any(not p.is_file() or p.stat().st_size == 0 for p in objects):
-            raise BuildError("rbtc did not produce all kernel objects")
-        run_logged(mem_scope(["dotnet", ctx["osimg"][1], "link", "-o", stage / "BOOTX64.EFI",
-                              "--map", stage / "image.map", *objects],
-                             SCOPE_DOTNET_MB, "osimg link"),
-                   logf, cwd=stage / "src", env=env)
+                   logf, cwd=stage / "src", env=build_env(stage))
     finally:
         try:
             os.ftruncate(tok, 0)
         finally:
             os.close(tok)
+    if any(not p.is_file() or not p.stat().st_size for p in unit_objects(path)):
+        raise BuildError(f"rbtc did not produce all objects for {ctx['comp']}")
+
+
+def recipe_efi(ctx, stage, logf):
+    objects = ["--asset", ctx["asset"]] if ctx["asset"] else []
+    for ident, path in ctx["objects"]:
+        objects.extend(["--actor", str(ident), path] if ident else unit_objects(path))
+    run_logged(mem_scope(["dotnet", ctx["osimg"][1], "link", "-o", stage / "BOOTX64.EFI",
+                          "--map", stage / "image.map", *objects], SCOPE_DOTNET_MB, "osimg link"),
+               logf, cwd=stage / "src", env=build_env(stage))
     if not (stage / "BOOTX64.EFI").is_file():
         raise BuildError("osimg exited 0 but wrote no EFI")
-    rmtree_force(work)
+    for notice in ctx["notices"]:
+        shutil.copy2(stage / "src" / notice, stage / Path(notice).name)
 
 
 def _qemu_download_cache(link):
@@ -2173,8 +2386,10 @@ def recipe_qemu(ctx, stage, logf):
         raise BuildError("fsc-intel-gpu missing from -device help")
 
 
-RECIPES = dict(rbtc=recipe_rbtc, osimg=recipe_osimg, igt=recipe_igt, media=recipe_media, so=recipe_so,
+RECIPES = dict(rbtc=recipe_rbtc, osimg=recipe_osimg, protocolgen=recipe_protocolgen,
+               igt=recipe_igt, media=recipe_media, so=recipe_so,
                coretests=recipe_coretests, regscheck=recipe_regscheck, qemu=recipe_qemu, efi=recipe_efi)
+RECIPES.update(dict.fromkeys(("kernel", *ACTORS), recipe_unit))
 
 
 # ------------------------------------------------------------------ build
@@ -2202,16 +2417,60 @@ def isolate_snapshot(src, rels):
 
 
 def resolve_deps(comp, ctx):
-    if comp != "efi":
+    if comp not in ("efi", "kernel", *ACTORS):
         return
     require_rbt()
-    files = ctx["files"] if "files" in ctx else os_files_from(ctx.get("files_from", ROOT / OS_MANIFEST))
-    if not files:
-        raise BuildError("empty OS file list")
-    ctx["efi_files"] = [RBT_PRELUDE, *(f for f in files if f != RBT_PRELUDE)]
-    for dep in EFI_DEPS:
-        if dep not in ctx:
-            ctx[dep] = ensure(dep, {})
+    if "rbtc" not in ctx:
+        ctx["rbtc"] = ensure("rbtc", {})
+    if comp in ACTORS:
+        sources = [CONTRACTS, *ACTORS[comp][2]]
+        if comp == "native-window":
+            if "app_files" not in ctx:
+                ctx["app_files"] = app_sources(ROOT / APP_MANIFEST)
+            sources.extend(ctx["app_files"])
+        elif comp == "machines":     # its own app, whatever --app-from selects
+            sources.extend(app_sources(ROOT / MACHINES_MANIFEST))
+        sources.append("lib/actor/Entry.fs")
+        ctx.update(flags=ACTOR_FLAGS, sources=sources)
+        if comp == "native-ime":
+            restore_ime()
+            # RBT leaves the managed pack loader out of Engine.fs.
+            ctx.update(flags=(*ACTOR_FLAGS, "--define", "RBT"), pack_inputs=IME_PACK_INPUTS,
+                       package_inputs=(IME_PROJECT, IME_CONFIG))
+    else:
+        files = ctx["files"] if "files" in ctx else source_list(ctx.get("files_from", ROOT / OS_MANIFEST))
+        if comp == "efi" and "app_files" in ctx and ACTORS["native-window"][1] not in files:
+            raise BuildError("--app-from requires an OS manifest with the native-window host (e.g. os/files_desktop.txt)")
+        if not files:
+            raise BuildError("empty OS file list")
+        if comp == "kernel":
+            ctx.update(flags=EFI_FLAGS, sources=[RBT_PRELUDE, *(f for f in files if f != RBT_PRELUDE)])
+    if comp != "efi":
+        if CONTRACTS in ctx["sources"]:
+            index = ctx["sources"].index(CONTRACTS)
+            ctx["sources"][index:index + 1] = contract_sources()
+        if any(f.endswith(".protocol.fs") for f in ctx["sources"]):
+            if "lib/protocols/Wire.fs" not in ctx["sources"]:
+                raise BuildError("include lib/protocols/Wire.fs before annotated protocols")
+            ctx["protocolgen"] = ensure("protocolgen", {})
+        return
+    if "osimg" not in ctx:
+        ctx["osimg"] = ensure("osimg", {})
+    ctx["asset"] = "lib/graphics/UiTextData.bin" if "lib/graphics/UiTextRaster.fs" in files else None
+    ctx["notices"] = ["lib/graphics/UiText-OFL.txt"] if ctx["asset"] else []
+    ctx["units"] = []
+    for name, (ident, host, _) in ACTORS.items():
+        if host in files:
+            if name == "native-ime":
+                ctx["notices"].extend(IME_NOTICES)
+            unit = {"rbtc": ctx["rbtc"]}
+            if name == "native-window" and "app_files" in ctx:
+                unit["app_files"] = ctx["app_files"]
+            resolve_deps(name, unit)
+            ctx["units"].append((name, ident, unit))
+    kernel = {"rbtc": ctx["rbtc"], "files": files}
+    resolve_deps("kernel", kernel)
+    ctx["units"].append(("kernel", 0, kernel))
 
 
 def compute_key(comp, ctx, base=ROOT):
@@ -2258,7 +2517,7 @@ def ensure(comp, ctx):
             (stage / "gpu-pin.txt").write_text(f"{ghead} {gfp} {GPU_DIR}\n")
         for rel in rels:  # snapshot the inputs, then key the snapshot
             (stage / "src" / rel).parent.mkdir(parents=True, exist_ok=True)
-            src = gsnap / rel[len("../gpu/"):] if gsnap and rel.startswith("../gpu/") else ROOT / rel
+            src = gsnap / rel[len("../gpu/"):] if gsnap and rel.startswith("../gpu/") else live_input(rel)
             if gsnap and not src.exists():     # a git-ignored file the build reads: not in the pin, take it live
                 log(f"{comp}: {rel} is git-ignored in ../gpu (not in its pin); copied from the live tree")
                 src = ROOT / rel
@@ -2271,6 +2530,20 @@ def ensure(comp, ctx):
             unlock(fd)
             fd = None
             return ensure(comp, ctx)
+        if comp == "efi":
+            # Never wait for a dependency while occupying a build slot. Check
+            # the shared protocol came from the same snapshot on both sides.
+            ctx["objects"] = []
+            try:
+                for name, ident, unit in ctx["units"]:
+                    expected = compute_key(name, unit, base=stage / "src")[0]
+                    actual, path = ensure(name, unit)
+                    if expected != actual:
+                        raise BuildError(f"{name}: inputs changed during EFI build; retry with a consistent tree")
+                    ctx["objects"].append((ident, Path(path)))
+            except BaseException:
+                rmtree_force(stage)
+                raise
         isolate_snapshot(stage / "src", rels)
         sfd, spath = None, None
         if comp in SERIAL_LOCK:
@@ -2906,7 +3179,7 @@ def cmd_run(argv):
                     note = f"published binary; current sources = key {sk}"
                 except BuildError:
                     inputs = {}
-            ext = {r: h for r, h in (inputs or {}).items() if r.startswith("../")}
+            ext = {r: h for r, h in (inputs or {}).items() if r.startswith(("../", IME_PACKAGE + "/"))}
             if ext:
                 lines.append(f"# {c} inputs outside the repo ({len(ext)} files, {note}):")
                 lines += [f"input      {c} {h[:16]} {r}" for r, h in sorted(ext.items())]
@@ -5180,16 +5453,27 @@ def parse_ctx(args):
     ctx, comps, it = {}, [], iter(args)
     for a in it:
         if a == "--files":
-            ctx["files"] = list(it)
-        elif a == "--files-from":
-            ctx["files_from"] = next(it, None)
-            if ctx["files_from"] is None:
-                raise BuildError("--files-from requires a manifest path")
+            ctx["files"] = []
+        elif a in ("--files-from", "--app-from"):
+            option = "app_from" if a == "--app-from" else "files_from"
+            if option in ctx:
+                raise BuildError(f"duplicate {a}")
+            ctx[option] = next(it, None)
+            if not ctx[option] or ctx[option].startswith("--"):
+                raise BuildError(f"{a} requires a manifest path")
+        elif "files" in ctx:
+            ctx["files"].append(a)
         else:
             comps.append(a)
     for c in comps:
         if c not in COMPONENTS and not is_native(c):
             sys.exit(f"unknown component {c}; known: {' '.join(ALL)}")
+    if "files" in ctx and "files_from" in ctx:
+        raise BuildError("choose --files or --files-from, not both")
+    if "app_from" in ctx:
+        if not any(c in ("native-window", "efi") for c in comps):
+            raise BuildError("--app-from requires native-window or efi")
+        ctx["app_files"] = app_sources(ctx.pop("app_from"))
     return comps, ctx
 
 
@@ -5511,10 +5795,17 @@ def main():
         return 0
     cmd, args = sys.argv[1], sys.argv[2:]
     try:
-        if cmd == "path":
+        if cmd == "contract-sources":
+            sources = contract_sources()
+            if args:
+                out = Path(args[0]).resolve()
+                out.mkdir(parents=True, exist_ok=True)
+                sources = generate_sources(sources, ensure("protocolgen", {})[1], out, ROOT, out / "protocolgen.log")
+            print(*sources, sep="\n")
+        elif cmd == "path":
             comps, ctx = parse_ctx(args)
             if len(comps) != 1:
-                sys.exit("usage: b path COMP [--files F...]")
+                sys.exit("usage: b path COMP [--app-from LIST] [--files-from LIST | --files F...]")
             print(ensure(comps[0], ctx)[1])
         elif cmd == "key":
             comps, ctx = parse_ctx(args)

@@ -79,7 +79,7 @@ public sealed class NativeMemPipeCapRpcClient : ICapRpcClient
         var appsHandle = rpc.RegisterService(
             "AppManager/1",
             (2, "list", CapRpcKind.Empty, CapRpcKind.Text, _ =>
-                CapRpcValue.Text("browser\tBrowser\tWeb\t800x590\nlinux-mgr\tLinux Mgr\tLinux\t780x520\ndotnet-app\tIseberg\t.NET\t960x640")),
+                CapRpcValue.Text("browser\tBrowser\tWeb\t800x590\nmachines\tMachines\tMachines\t940x620\ndotnet-app\tIseberg\t.NET\t960x640")),
             (3, "count", CapRpcKind.Empty, CapRpcKind.Word, _ => CapRpcValue.Word(3L)),
             (4, "activate", CapRpcKind.Text, CapRpcKind.Text, arg =>
                 CapRpcValue.Text($"activated:{arg.TextValue ?? string.Empty}")));

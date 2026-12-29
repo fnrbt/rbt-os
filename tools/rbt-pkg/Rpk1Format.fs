@@ -11,9 +11,9 @@ open System.Text
 // and RPKI catalog indexes.
 //
 // Matches:
-//   - os/packages.fs       (computePackageDigest, validateAssetPath)
+//   - user/packages/packages.fs       (computePackageDigest, validateAssetPath)
 //   - os/pal_probe.fs      (provisionRuntimePackage, buildPkgCatalog)
-//   - os/vfs_scope.fs      (maxSegmentLen = 56, maxPathDepth = 32)
+//   - services/storage/vfs_scope.fs      (maxSegmentLen = 255, maxPathDepth = 32)
 //   - user/libc/rbt_musl_crt0.c (RPKI header + RBT_PKG_INDEX_HASH_HI/LO)
 // ============================================================================
 
@@ -36,10 +36,10 @@ let MaxVfsPathBytes = 256 // os/pal_probe.fs: maxVfsPathBytes
 let MaxRpkiPathBytes = 255 // rbt_musl_crt0.c: plen < RBT_POSIX_PATH_MAX (256)
 
 [<Literal>]
-let MaxSegmentLen = 56 // os/vfs_scope.fs: maxSegmentLen
+let MaxSegmentLen = 255 // services/storage/vfs_scope.fs: maxSegmentLen
 
 [<Literal>]
-let MaxPathDepth = 32 // os/vfs_scope.fs: maxPathDepth
+let MaxPathDepth = 32 // services/storage/vfs_scope.fs: maxPathDepth
 
 [<Literal>]
 let MaxRpkiBufferBytes = 16384 // rbt_musl_crt0.c: RBT_PKG_INDEX_MAX_BUF
@@ -83,7 +83,7 @@ type RpkBundle = {
     Assets: RpkAsset[]
 }
 
-/// Ordinal ASCII comparison matching os/packages.fs: compareAscii.
+/// Ordinal ASCII comparison matching user/packages/packages.fs: compareAscii.
 let compareAscii (a: string) (b: string) : int =
     let na = a.Length
     let nb = b.Length
@@ -141,7 +141,7 @@ let describeAsset (asset: RpkAsset) : RpkAssetDigest =
     }
 
 /// Strictly validate a relative asset path identically to
-/// os/packages.fs:validateAssetPath and os/pal_probe.fs:validateVfsPathBytes.
+/// user/packages/packages.fs:validateAssetPath and os/pal_probe.fs:validateVfsPathBytes.
 let validateAssetPath (path: string) : Result<unit, string> =
     if isNull path || path.Length = 0 then
         Error "Asset path must not be empty"
@@ -228,7 +228,7 @@ let private sha256UpdateAscii (inc: IncrementalHash) (s: string) : unit =
     inc.AppendData(bytes)
 
 /// Compute the canonical Packages/1 SHA-256 package digest matching
-/// os/packages.fs:computePackageDigest byte-for-byte.
+/// user/packages/packages.fs:computePackageDigest byte-for-byte.
 let computePackageDigest (name: string) (version: string) (assets: RpkAsset[]) : Result<string, string> =
     match normalizeAssets assets with
     | Error m -> Error m

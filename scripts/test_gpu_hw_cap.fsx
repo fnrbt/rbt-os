@@ -1,7 +1,7 @@
 // Host unit tests for Track 2: real-hardware GPU capability seam & zero-copy
-// presentation planning (os/gpu_render_seam.fs).
+// presentation planning (services/graphics/gpu_render_seam.fs).
 // Run: dotnet fsi --exec scripts/test_gpu_hw_cap.fsx
-#load "../os/gpu_render_seam.fs"
+#load "../services/graphics/gpu_render_seam.fs"
 
 open GpuRenderSeam
 
@@ -122,7 +122,7 @@ do
     let struct (rcLk1, lk1) = hwLookupBo t 1 c1Tmp.Handle
     check "same-slot handles isolated across VmIds" (rcLk0 = HW_OK && rcLk1 = HW_ERR_OWNERSHIP && lk0.VmId <> c1Bo.VmId)
 
-    // Valid compute dispatch batch matching os/gt_compute.fs layout.
+    // Valid compute dispatch batch matching drivers/graphics/intel/gt_compute.fs layout.
     let validCompute =
         [| 0x69040302                                 // PIPELINE_SELECT GPGPU
            0x7A000004; 0x00100C04; 0; 0; 0; 0         // PIPE_CONTROL

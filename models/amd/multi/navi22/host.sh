@@ -210,11 +210,44 @@ dev_os_check() {
     rm -f "$DEV_DIR/model.so" "$DEV_DIR/vbios.rom"
     local rom=absent model='no image'
     if [[ -n ${NAVI22_VBIOS:-} ]]; then rom='ATOM header'; model='supplied image'; fi
-    if ! grep -qxF "[NAVI22-NATIVE] 1002:73df ASIC strap and VRAM discovery valid; VBIOS $rom" "$SERIAL_LOG" ||
+    local ips=13
+    if [[ -n ${NAVI22_DISCOVERY:-} ]]; then
+        ips=$(python3 -I - "$DEV_DIR/discovery.bin" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as source:
+    data = source.read(10240)
+def u16(offset):
+    return struct.unpack_from("<H", data, offset)[0]
+print(u16(u16(u16(12) + 16) + 2))
+PY
+        ) || return 1
+    fi
+    if ! grep -qxF "[NAVI22-NATIVE] VRAM MiB=12288 IPs=$ips PSP sOS=cold" "$SERIAL_LOG" ||
+       ! grep -qxF "[NAVI22-NATIVE] 1002:73df ASIC strap and VRAM discovery valid; VBIOS $rom" "$SERIAL_LOG" ||
+       ! grep -qF 'navi22 VRAM discovery header read' "$DEV_DIR/model.log" ||
+       ! grep -qF 'navi22 MP0 sOS sign-of-life read: cold' "$DEV_DIR/model.log" ||
        ! grep -qF 'navi22 NBIO ASIC strap read' "$DEV_DIR/model.log" ||
        ! grep -qF "navi22 SMUIO ROM read: $model" "$DEV_DIR/model.log"; then
         grep '^\[NAVI22-NATIVE\]' "$SERIAL_LOG"
         echo 'native Navi 22 did not prove the scoped NBIO, discovery and ROM boundary'; return 1
     fi
-    echo "native Navi 22 verified NBIO and VRAM discovery; VBIOS $rom; no engine init"
+    if [[ -n ${NAVI22_VBIOS:-} ]]; then
+        python3 -I - "$NAVI22_VBIOS" "$SERIAL_LOG" <<'PY' || return 1
+import struct, sys
+with open(sys.argv[1], "rb") as source:
+    data = source.read(255 * 512)
+def u16(offset):
+    return struct.unpack_from("<H", data, offset)[0]
+info = u16(u16(u16(0x48) + 32) + 12)
+_, major, minor, revision, sclk, mclk, caps = struct.unpack_from("<HBBIIII", data, info)
+expected = (f"[NAVI22-NATIVE] FirmwareInfo {major}.{minor} revision=0x{revision:08x}"
+            f" capabilities=0x{caps:08x}")
+if 1 <= minor <= 4:
+    expected += f" boot-sclk-10kHz={sclk} boot-mclk-10kHz={mclk}"
+with open(sys.argv[2], errors="replace") as log:
+    if not any(line.rstrip().lower() == expected.lower() for line in log):
+        sys.exit("native FirmwareInfo differs from the supplied board ROM")
+PY
+    fi
+    echo "native Navi 22 verified NBIO and $ips discovery entries; VBIOS $rom; no engine init"
 }

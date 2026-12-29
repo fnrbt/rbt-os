@@ -70,7 +70,7 @@ extern "C" {
 #define RBT_SHM_RIGHT_DUAL_EXEC       16U
 #define RBT_SHM_SEND_FLAG_MOVE        1U
 
-/* Capability-scoped VfsScope open rights bits (matching os/vfs_scope.fs). */
+/* Capability-scoped VfsScope open rights bits (matching services/storage/vfs_scope.fs). */
 #define RBT_VFS_RIGHT_READ            (1U << 0)
 #define RBT_VFS_RIGHT_WRITE           (1U << 1)
 
@@ -370,7 +370,7 @@ typedef struct rbt_pal_vfs_stat {
     int64_t  size;
 } rbt_pal_vfs_stat_t;
 
-/* Maximum directory entry name length (matches VfsScope.maxSegmentLen). */
+/* Existing PAL directory-entry ABI; longer scoped names cannot be listed. */
 #define RBT_PAL_VFS_NAME_MAX          56U
 #define RBT_PAL_VFS_MAX_LIST_ENTRIES  64U
 
@@ -455,12 +455,20 @@ int rbt_pal_shm_close(int64_t shm_handle);
 typedef struct rbt_pal_gpu_res {
     int32_t client_res_id;
     int32_t target;        /* 0 = BUFFER, 2 = TEX2D */
-    int32_t format;        /* 1 = BGRA8, 2 = RGBA8, 3 = R8, 4 = DEPTH32F */
+    int32_t format;        /* 1 = BGRA8, 2 = RGBA8, 3 = R8, 4 = DEPTH32F,
+                              5 = DEPTH24_STENCIL8 (VIRGL_FORMAT_S8_UINT_Z24_UNORM, 20:
+                              stencil in the low 8 bits, depth in the high 24),
+                              6 = RGBA16_FLOAT (VIRGL_FORMAT_R16G16B16A16_FLOAT, 94:
+                              8 bytes per texel). Offscreen TEX2D only: bind must be
+                              RENDER_TARGET, optionally with SAMPLER_VIEW. No upload,
+                              blit, scanout, readback or image export: draw it to a
+                              BGRA8 or RGBA8 target instead */
     int32_t bind;          /* PIPE_BIND_* allowlisted bits */
     int32_t width;
     int32_t height;
     int32_t byte_size;
-    int32_t upload_offset; /* offset relative to upload_offset arg passed to submit3d */
+    int32_t upload_offset; /* offset relative to upload_offset arg passed to submit3d,
+                              or -key with upload_bytes == 0: see persistent textures */
     int32_t upload_bytes;
 } rbt_pal_gpu_res_t;
 
@@ -494,6 +502,32 @@ _Static_assert(sizeof(rbt_pal_gpu_event_t) == 16U, "rbt_pal_gpu_event_t size mis
 #endif
 
 int rbt_pal_gpu_caps(uint64_t gpu_cap, rbt_pal_gpu_caps_t *out_caps);
+/*
+ * Submit one VirGL3D stream. The readback arguments select the result:
+ *   readback_res_idx == -1                      no output; returns 0.
+ *   readback_res_idx >= 0, readback_len > 0     copy the resource's byte_size bytes
+ *                                               to shm_handle at readback_offset;
+ *                                               returns 0.
+ *   readback_res_idx >= 0, readback_len == 0    export the resource as an image with
+ *                                               no CPU readback; returns a ticket > 0.
+ * Any failure is negative. An image ticket is local to this worker session: pass it
+ * to the session's host, which redeems it. It is not a buffer or shm handle, and
+ * unredeemed tickets are dropped when the session closes. An image export needs
+ * shm_handle only when upload_len > 0; readback_offset is then unused (pass 0).
+ *
+ * Limits: TEX2D 4096x4096 and 64 MiB; buffers 4 MiB; 64 MiB of page-rounded uploads
+ * plus readback per submission.
+ *
+ * Persistent textures (ring render workers only; an error elsewhere): a TEX2D color
+ * target, DEPTH32F or DEPTH24_STENCIL8 descriptor with upload_bytes == 0 and upload_offset == -key, key
+ * 1..INT32_MAX, names a GPU-only texture that outlives the submission. Keys are chosen
+ * by and private to this worker; client_res_id is independent of them. The first
+ * successful submission naming a key creates it zeroed (a failed one leaves the key
+ * unused). Later ones must repeat target, format, bind, width, height and byte_size
+ * exactly, and see the previous contents. At most 64 keys and 256 MiB are live. Such a
+ * texture cannot be readback_res_idx: draw with -1, then copy it to an ordinary target
+ * with RESOURCE_COPY_REGION in a second submission and export or read back that one.
+ */
 int rbt_pal_gpu_submit3d(
     uint64_t gpu_cap,
     const rbt_pal_gpu_res_t *resources,
@@ -506,6 +540,9 @@ int rbt_pal_gpu_submit3d(
     int32_t readback_res_idx,
     uint64_t readback_offset,
     uint32_t readback_len);
+/* Free a persistent texture. 0 on success, negative if the key is not live. Images
+ * exported from it are unaffected, and the key may be used again at once. */
+int rbt_pal_gpu_release_texture(uint64_t gpu_cap, uint32_t key);
 int rbt_pal_gpu_present(
     uint64_t gpu_cap,
     int64_t shm_handle,

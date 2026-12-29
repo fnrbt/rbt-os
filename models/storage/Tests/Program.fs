@@ -1,5 +1,5 @@
 /// Real behavioral tests for the PCIe SDHCI 3.0 hardware model (`fakestorage`).
-/// Exercises PCI config space, rbt-os `os/sdhci.fs`-compatible enumeration and
+/// Exercises PCI config space, rbt-os `drivers/storage/sdhci.fs`-compatible enumeration and
 /// PIO sequence, SDSC/SDHC state machines, single/multi-block PIO, SDMA with
 /// boundary pause/resume, ADMA2 32-bit and 64-bit scatter-gather chains with
 /// NOP/LINK/TRAN/INT/END descriptors, IRQ masking/W1C/INTx/MSI, hot-unplug
@@ -108,7 +108,7 @@ let private makePattern (seed: byte) (len: int) : byte[] =
         b.[i] <- byte (((int seed) * 31 + i * 17 + (i >>> 8) * 13) &&& 0xFF)
     b
 
-// Helper matching rbt-os `os/sdhci.fs` sdClockEncode.
+// Helper matching rbt-os `drivers/storage/sdhci.fs` sdClockEncode.
 let private sdClockEncode (version: int) (baseKhz: int) (targetKhz: int) : int =
     if version < 0 || version > 5 || baseKhz <= 0 || targetKhz <= 0 then -1
     else
@@ -123,7 +123,7 @@ let private sdClockEncode (version: int) (baseKhz: int) (targetKhz: int) : int =
             let half = divisor / 2
             ((half &&& 255) <<< 8) ||| ((half >>> 8) <<< 6) ||| 1
 
-// Helper matching rbt-os `os/sdhci.fs` sdParseCsd.
+// Helper matching rbt-os `drivers/storage/sdhci.fs` sdParseCsd.
 let private sdParseCsd (r3: uint32) (r2: uint32) (r1: uint32) (_r0: uint32) (highCapacity: bool) : int64 =
     let format = (r3 >>> 22) &&& 3u
     let readLen = (r2 >>> 8) &&& 15u
@@ -275,7 +275,7 @@ let private testClockHandshakeAndEnumeration () =
     let card = SdCard({ SdCardConfig.defaultSdhc (2L * 1024L * 1024L) with InitBusyPolls = 2 })
     let ctrl = SdhciController(cfg, ram, SdhciIrqSink.none, card)
 
-    // Check Present State matches os/sdhci.fs `sdUnlocked`: 0xB0000
+    // Check Present State matches drivers/storage/sdhci.fs `sdUnlocked`: 0xB0000
     let st = ctrl.Read32 SdhciReg.PRESENT_STATE
     check "Card present, stable, unlocked (0xB0000)" ((st &&& 0xB0000u) = 0xB0000u)
 
@@ -296,7 +296,7 @@ let private testClockHandshakeAndEnumeration () =
     checkEq "CSD v2.0 blocks = 4096 (2 MiB)" 4096L blocks
     check "CSD writable" (sdCsdWritable csd2 csd0)
 
-    // Switch clock to 25 MHz as os/sdhci.fs does
+    // Switch clock to 25 MHz as drivers/storage/sdhci.fs does
     let enc25 = uint16 (sdClockEncode 2 200000 25000)
     ctrl.Write16(SdhciReg.CLOCK_CTRL, 0us)
     ctrl.Write16(SdhciReg.CLOCK_CTRL, enc25)
@@ -337,7 +337,7 @@ let private testPioSingleAndMultiBlock () =
     let r1 = SdhciCmd.RESP_SHORT ||| SdhciCmd.CRC_CHECK ||| SdhciCmd.INDEX_CHECK
     let r1b = SdhciCmd.RESP_SHORT_BUSY ||| SdhciCmd.CRC_CHECK ||| SdhciCmd.INDEX_CHECK
 
-    // Single-block write (CMD24) matching os/sdhci.fs exactly
+    // Single-block write (CMD24) matching drivers/storage/sdhci.fs exactly
     let pat1 = makePattern 0x11uy 512
     ctrl.Write16(SdhciReg.BLOCK_SIZE, 512us)
     ctrl.Write16(SdhciReg.BLOCK_COUNT, 1us)
@@ -702,7 +702,7 @@ let private testHotUnplugMidTransferAndReinsert () =
     check "Hot-unplug aborts DAT_ACTIVE & DATA_AVAILABLE" ((stAfter &&& (SdhciState.DAT_ACTIVE ||| SdhciState.DATA_AVAILABLE)) = 0u)
     check "Hot-unplug latches CARD_REMOVE (0x80)" ((ctrl.Read16 SdhciReg.INT_STATUS &&& SdhciInt.CARD_REMOVE) <> 0us)
 
-    // Verify os/sdhci.fs line-reset invariant: CARD_REMOVE survives SW_RST_CMD | SW_RST_DAT!
+    // Verify drivers/storage/sdhci.fs line-reset invariant: CARD_REMOVE survives SW_RST_CMD | SW_RST_DAT!
     ctrl.Write8(SdhciReg.SW_RESET, SdhciReset.CMD ||| SdhciReset.DATA)
     check "SW_RST_CMD|DAT self-cleared" (((ctrl.Read32 SdhciReg.CLOCK_CTRL) &&& 0x06000000u) = 0u)
     ctrl.Write32(SdhciReg.INT_STATUS, 0x007F0033u)
@@ -893,7 +893,7 @@ let private testEmmcEnumerationAndData () =
     section "eMMC Enumeration (CMD1/2/3/7/8 EXT_CSD/9) & Data Transfers"
     let ram = RamDmaMemory(256 * 1024)
     let sink = RecordingIrqSink()
-    let logicalSectors = 8388608u // 4 GiB logical SEC_COUNT (> 4194304L required by os/sdhci.fs)
+    let logicalSectors = 8388608u // 4 GiB logical SEC_COUNT (> 4194304L required by drivers/storage/sdhci.fs)
     let cardCfg =
         { SdCardConfig.defaultMmc (2L * 1024L * 1024L) with
             InitBusyPolls = 2
@@ -922,7 +922,7 @@ let private testEmmcEnumerationAndData () =
     check "eMMC CMD55 in Idle times out" ((ctrl.Read16 SdhciReg.ERR_INT_STATUS &&& SdhciErr.CMD_TIMEOUT) <> 0us)
     ctrl.Write32(SdhciReg.INT_STATUS, 0xFFFFFFFFu)
 
-    // Full eMMC enumeration matching os/sdhci.fs mmcIdentify
+    // Full eMMC enumeration matching drivers/storage/sdhci.fs mmcIdentify
     let rca = 0x00010000u
     let (ocr, loops, cmd3Resp, (cid3, cid2, cid1, cid0), (csd3, csd2, csd1, csd0), ext, extTc) = enumerateMmcCard ctrl rca
     checkEq "eMMC CMD1 polled busy twice then ready" 3 loops

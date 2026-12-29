@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side verdict for the audio hook in OS mode (os/hda.fs + os/hda_test.fs).
+"""Host-side verdict for the audio hook in OS mode (drivers/audio/hda.fs + harness/probes/hda_test.fs).
 
   os_check.py SERIAL_LOG QEMU_STDERR JACK_LOG [analog|display|both]
 

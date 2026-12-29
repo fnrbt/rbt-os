@@ -1,5 +1,11 @@
-#load "../os/vfs_scope.fs"
-#load "../os/hv_fs.fs"
+#load "../os/rbo.fs"
+#load "../os/managed_link.fs"
+#load "../lib/storage/VfsScope.fs"
+#load "../services/storage/block_lease.fs"
+#load "../services/storage/block_pool.fs"
+#load "../user/packages/packages.fs"
+#load "../services/virtualization/hv_fs.fs"
+#load "../user/linux/NixStore.fs"
 
 open System
 open System.Text
@@ -398,6 +404,12 @@ let testVfsScopeLifecycle () =
     let (uFl, rFl) = reqFlush helloIno helloFh
     let (eFl, _) = expectReply m "flush" uFl rFl
     assertEq "flush.err" 0 eFl
+    let syncIn = Array.zeroCreate<byte> 16
+    putU64 syncIn 0 helloFh
+    let uSync, rSync = makeReq FUSE_FSYNC helloIno syncIn
+    assertEq "fsync.file" 0 (fst (expectReply m "fsync.file" uSync rSync))
+    let uDirSync, rDirSync = makeReq FUSE_FSYNCDIR helloIno syncIn
+    assertEq "fsync.wrong.type" EBADF (fst (expectReply m "fsync.wrong.type" uDirSync rDirSync))
 
     // RELEASE
     let (uRel, rRel) = reqRelease helloIno helloFh
@@ -520,7 +532,7 @@ let testVfsScopeLifecycle () =
     assertEq "statfs.err" 0 eSf
     assertEq "statfs.len" 80 bSf.Length
     assertEq "statfs.bsize" 4096u (getU32 bSf 40)
-    assertEq "statfs.namelen" 56u (getU32 bSf 44)
+    assertEq "statfs.namelen" 255u (getU32 bSf 44)
     assertTrue "statfs.blocks > 0" (getU64 bSf 0 > 0UL)
 
     // Max 65536-byte WRITE & READ roundtrip
@@ -571,7 +583,7 @@ let testSecurityAndLimits () =
         let (u, r) = reqLookup FUSE_ROOT_ID bad
         assertEq (sprintf "bad.einval.%d" bad.Length) EINVAL (fst (expectReply m "bad.einval" u r))
 
-    let (uLong, rLong) = reqLookup FUSE_ROOT_ID (String('z', 57))
+    let (uLong, rLong) = reqLookup FUSE_ROOT_ID (String('z', 256))
     assertEq "bad.nametoolong" ENAMETOOLONG (fst (expectReply m "bad.long" uLong rLong))
 
     let (uNoNul, rNoNul) = reqLookupRaw FUSE_ROOT_ID (Encoding.ASCII.GetBytes "no-nul")
@@ -826,13 +838,16 @@ let testClosureRoMount () =
     assertEq "cl.statfs.ffree" 0UL (getU64 bSf 32)
 
 let testDefaultNixStoreMount () =
-    let m = createDefaultNixStoreMount ()
+    let m =
+        NixStore.exportClosure () |> Option.get
+        |> Array.map (fun (path, bytes) -> closureEntryBytes path bytes)
+        |> createClosureRoMount
     let (uI, rI) = reqInit 7u 31u 65536u
     let (eI, _) = expectReply m "nix.init" uI rI
     assertEq "nix.init.err" 0 eI
 
     // Lookup /nix/store/rbt-demo/hello.txt
-    let (uD, rD) = reqLookup FUSE_ROOT_ID defaultNixDemoDir
+    let (uD, rD) = reqLookup FUSE_ROOT_ID "rbt-demo"
     let (eD, bD) = expectReply m "nix.lookup.dir" uD rD
     assertEq "nix.lookup.dir.err" 0 eD
     let dirNode = getU64 bD 0
@@ -851,7 +866,7 @@ let testDefaultNixStoreMount () =
     let (uR, rR) = reqRead helloNode fh 0UL 4096u
     let (eR, bR) = expectReply m "nix.read.hello" uR rR
     assertEq "nix.read.hello.err" 0 eR
-    assertEq "nix.read.hello.content" defaultNixDemoContent (Encoding.ASCII.GetString bR)
+    assertEq "nix.read.hello.content" "Hello from rbt-os Packages/1 nixstore closure!\n" (Encoding.ASCII.GetString bR)
 
     // Lookup coreutils closure README
     let (uC, rC) = reqLookup FUSE_ROOT_ID "0core0001rbt00000000000000000000-coreutils-9.5"
@@ -868,7 +883,7 @@ let testDefaultNixStoreMount () =
     let (uCRd, rCRd) = reqRead readmeNode (getU64 bCO 0) 0UL 4096u
     let (eCRd, bCRd) = expectReply m "nix.read.core.readme" uCRd rCRd
     assertEq "nix.read.core.readme.err" 0 eCRd
-    assertEq "nix.read.core.readme.content" defaultNixCoreutilsReadmeContent (Encoding.ASCII.GetString bCRd)
+    assertEq "nix.read.core.readme.content" "rbt-os core-cli closure (read-only virtiofs)\n" (Encoding.ASCII.GetString bCRd)
 
     // Writes fail closed with EROFS
     let (uW, rW) = reqOpen helloNode 1u

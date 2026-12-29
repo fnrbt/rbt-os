@@ -1,5 +1,6 @@
 #load "../user/linux/LinuxCompartments.fs"
-#load "../os/hv_vsock.fs"
+#load "../lib/wayland/wire.fs"
+#load "../services/virtualization/hv_vsock.fs"
 
 open System
 open System.Security.Cryptography
@@ -65,41 +66,41 @@ let isHex64 (s: string) : bool =
         ok)
 
 // ---------------------------------------------------------------------------
-// 1. Store bootstrap & Co-Kernel invariants
+// 1. Store bootstrap & System Linux invariants
 // ---------------------------------------------------------------------------
 let store = createStore ()
 let initialComps = listCompartments store
-checkEq "bootstrap has singleton co-kernel" initialComps.Length 1
+checkEq "bootstrap has singleton System Linux" initialComps.Length 1
 let ck = initialComps.[0]
-checkEq "co-kernel id" ck.Id CoKernelId
-checkEq "co-kernel mode" ck.Mode CoKernel
-checkEq "co-kernel starts running" ck.State Running
-check "co-kernel force_ssd true" ck.Marking.ForceSsd
-checkEq "co-kernel net defaults off" ck.NetPolicy Off
-checkEq "co-kernel diskRef immutable" ck.DiskRef "cokernel:immutable"
-check "co-kernel allows podman_fetch_closure" (isCoKernelActionAllowed "podman_fetch_closure")
-check "co-kernel allows flatpak_run" (isCoKernelActionAllowed "flatpak_run")
-check "co-kernel allows sync_nix_closures" (isCoKernelActionAllowed "sync_nix_closures")
-check "co-kernel rejects shell" (not (isCoKernelActionAllowed "shell"))
-check "co-kernel rejects apt_install" (not (isCoKernelActionAllowed "apt_install"))
+checkEq "System Linux id" ck.Id SystemLinuxId
+checkEq "System Linux mode" ck.Mode SystemLinux
+checkEq "System Linux starts running" ck.State Running
+check "System Linux force_ssd true" ck.Marking.ForceSsd
+checkEq "System Linux net defaults off" ck.NetPolicy Off
+checkEq "System Linux diskRef immutable" ck.DiskRef "system-linux:immutable"
+check "System Linux allows podman_fetch_closure" (isSystemLinuxActionAllowed "podman_fetch_closure")
+check "System Linux allows flatpak_run" (isSystemLinuxActionAllowed "flatpak_run")
+check "System Linux allows sync_nix_closures" (isSystemLinuxActionAllowed "sync_nix_closures")
+check "System Linux rejects shell" (not (isSystemLinuxActionAllowed "shell"))
+check "System Linux rejects apt_install" (not (isSystemLinuxActionAllowed "apt_install"))
 
-// Co-kernel protection via normal compartment APIs & RPCs
-expectErrContains "cannot stop co-kernel" "co-kernel" (stopCompartment store CoKernelId)
-expectErrContains "cannot delete co-kernel" "co-kernel" (deleteCompartment store CoKernelId)
-expectErrContains "cannot rollback co-kernel" "co-kernel" (rollbackCompartment store CoKernelId)
-expectErrContains "cannot re-create co-kernel" "reserved" (createPersistent store CoKernelId "dup" "DUP" 0x112233u false [||])
-expectErrContains "cannot mutate co-kernel toolchains" "co-kernel" (setToolchains store CoKernelId true [| "core-cli" |])
-expectErrContains "cannot mutate co-kernel net" "co-kernel" (setNetPolicy store CoKernelId Full)
-expectErrContains "cannot mutate co-kernel marking" "co-kernel" (setMarking store CoKernelId "HACKED" 0xFF0000u true)
-expectErrContains "cannot grant vfs to co-kernel" "co-kernel" (grantVfs store CoKernelId "home" "/home/user" false)
-expectErrContains "cannot revoke vfs on co-kernel" "co-kernel" (revokeVfs store CoKernelId "home")
-expectErrContains "rpc rejects stop cokernel" "co-kernel" (dispatch store "stop cokernel")
-expectErrContains "rpc rejects delete cokernel" "co-kernel" (dispatch store "delete cokernel")
-expectErrContains "rpc rejects rollback cokernel" "co-kernel" (dispatch store "rollback cokernel")
+// System Linux protection via normal compartment APIs & RPCs
+expectErrContains "cannot stop System Linux" "System Linux" (stopCompartment store SystemLinuxId)
+expectErrContains "cannot delete System Linux" "System Linux" (deleteCompartment store SystemLinuxId)
+expectErrContains "cannot rollback System Linux" "System Linux" (rollbackCompartment store SystemLinuxId)
+expectErrContains "cannot re-create System Linux" "reserved" (createPersistent store SystemLinuxId "dup" "DUP" 0x112233u false [||])
+expectErrContains "cannot mutate System Linux toolchains" "System Linux" (setToolchains store SystemLinuxId true [| "core-cli" |])
+expectErrContains "cannot mutate System Linux net" "System Linux" (setNetPolicy store SystemLinuxId Full)
+expectErrContains "cannot mutate System Linux marking" "System Linux" (setMarking store SystemLinuxId "HACKED" 0xFF0000u true)
+expectErrContains "cannot grant vfs to System Linux" "System Linux" (grantVfs store SystemLinuxId "home" "/home/user" false)
+expectErrContains "cannot revoke vfs on System Linux" "System Linux" (revokeVfs store SystemLinuxId "home")
+expectErrContains "rpc rejects stop system-linux" "System Linux" (dispatch store "stop system-linux")
+expectErrContains "rpc rejects delete system-linux" "System Linux" (dispatch store "delete system-linux")
+expectErrContains "rpc rejects rollback system-linux" "System Linux" (dispatch store "rollback system-linux")
 
-// Co-kernel rejects arbitrary shell & package mutation RPCs
+// System Linux rejects arbitrary shell & package mutation RPCs
 for badOp in [ "shell"; "exec"; "exec_shell"; "apt"; "dnf"; "apk"; "pacman"; "pkg_install"; "nix_env_install"; "arbitrary_pkg" ] do
-    expectErrContains ("rpc rejects co-kernel mutation op " + badOp) "Podman and Flatpak" (dispatch store badOp)
+    expectErrContains ("rpc rejects System Linux mutation op " + badOp) "Podman and Flatpak" (dispatch store badOp)
 
 // ---------------------------------------------------------------------------
 // 2. Curated Nix Toolchain Catalog & SHA-256 content-addressing
@@ -173,7 +174,7 @@ checkEq "dev marking label updated" devM.Marking.Label "DEV WORK"
 checkEq "dev marking accent updated" devM.Marking.AccentRgb 0x1D4ED8u
 
 // enforceMarking invariant for all 3 modes
-for mode in [ CoKernel; Persistent; Ephemeral ] do
+for mode in [ SystemLinux; Persistent; Ephemeral ] do
     let enforced = enforceMarking mode { Label = "X"; AccentRgb = 0x123456u; ForceSsd = false }
     check ("enforceMarking forces SSD for " + modeToString mode) enforced.ForceSsd
 
@@ -295,11 +296,11 @@ for tc in listToolchains store do
 let syncedNone = expectOk "syncNixClosures idempotent" (syncNixClosures store [||])
 checkEq "idempotent sync returns 0" syncedNone.Length 0
 
-// Fail closed if co-kernel is not running
+// Fail closed if System Linux is not running
 let storeCkDown = createStore ()
 storeCkDown.Compartments.[0] <- { storeCkDown.Compartments.[0] with State = Stopped }
-expectErrContains "sync fails if co-kernel down" "co-kernel" (syncNixClosures storeCkDown [| "rust" |])
-expectErrContains "flatpak launch fails if co-kernel down" "co-kernel" (launchFlatpak storeCkDown "org.mozilla.firefox" "default")
+expectErrContains "sync fails if System Linux down" "System Linux" (syncNixClosures storeCkDown [| "rust" |])
+expectErrContains "flatpak launch fails if System Linux down" "System Linux" (launchFlatpak storeCkDown "org.mozilla.firefox" "default")
 
 // ---------------------------------------------------------------------------
 // 6. Flatpak App Registry & Profiles (no compartment label needed)
@@ -333,7 +334,7 @@ checkEq "reset clears portal grants" resetP.VfsGrants.Length 0
 // 7. All 18 LinuxRun/1 RPC Commands via dispatch
 // ---------------------------------------------------------------------------
 let rStore = createStore ()
-check "rpc list" (match dispatch rStore "list" with Ok s -> s.Contains("cokernel") | Err _ -> false)
+check "rpc list" (match dispatch rStore "list" with Ok s -> s.Contains("system-linux") | Err _ -> false)
 expectOk "rpc create_persistent" (dispatch rStore "create_persistent\twork\twork-vm\tWORK BLUE\t0x2563EB\ttrue\tcore-cli,go") |> ignore
 expectOk "rpc create_ephemeral" (dispatch rStore "create_ephemeral\ttemp\ttemp-vm\tTEMP AMBER\t0xD97706\ttrue\tpython") |> ignore
 expectOk "rpc start" (dispatch rStore "start\twork") |> ignore
@@ -420,7 +421,7 @@ checkEq "seeded has 3 compartments" (listCompartments seeded).Length 3
 match getCompartment seeded "dev-work" with
 | Some dw ->
     checkEq "dev-work mode Persistent" dw.Mode Persistent
-    checkEq "dev-work state Running" dw.State Running
+    checkEq "dev-work waits for a real launch" dw.State Stopped
     check "dev-work force_ssd" dw.Marking.ForceSsd
     check "dev-work shareNix" dw.ShareNix
     checkEq "dev-work toolchains count" dw.Toolchains.Length 4
@@ -445,6 +446,7 @@ match getCompartment seeded "scratch-browse" with
 seedDefaultCompartments seeded
 checkEq "seedDefaultCompartments idempotent" (listCompartments seeded).Length 3
 // Delete on running dev-work fails closed; stopping then deleting succeeds.
+expectOk "start dev-work" (dispatchArgs seeded "start" [| "dev-work" |]) |> ignore
 expectErrContains "cannot delete running dev-work" "stopped" (dispatchArgs seeded "delete" [| "dev-work" |])
 expectOk "stop dev-work" (dispatchArgs seeded "stop" [| "dev-work" |]) |> ignore
 expectOk "delete stopped dev-work" (dispatchArgs seeded "delete" [| "dev-work" |]) |> ignore
@@ -521,18 +523,18 @@ checkEq "vsock config LE cid byte 0" cidCfg.[0] 3uy
 checkEq "vsock config LE cid bytes 1..7 zero" (cidCfg.[1..7] |> Array.forall ((=) 0uy)) true
 
 // ---------------------------------------------------------------------------
-// 12. Live host-side port 5000 (RWL1), 5001 (portal), 5002 (cokernel) handlers
+// 12. Live host-side port 5000 (RWL1), 5001 (portal), 5002 (system-linux) handlers
 // ---------------------------------------------------------------------------
 let liveStore = createStore ()
 seedDefaultCompartments liveStore
 
 // Port 5000: RWL1 over HvVsock stream
-let rwlMarking : HvVsock.Rwl1Marking = { Label = "CO-KERNEL"; AccentRgb = DefaultCoKernelAccent; ForceSsd = true }
+let rwlMarking : HvVsock.Rwl1Marking = { Label = "SYSTEM LINUX"; AccentRgb = DefaultSystemLinuxAccent; ForceSsd = true }
 let rwlSess = HvVsock.createRwl1Session rwlMarking 16 4096UL 8192UL true 16384
 let mutable rwlCommitCount = 0
 rwlSess.OnCommit <- fun ev ->
     rwlCommitCount <- rwlCommitCount + 1
-    checkEq "rwl1 bridge commit label" ev.Marking.Label "CO-KERNEL"
+    checkEq "rwl1 bridge commit label" ev.Marking.Label "SYSTEM LINUX"
     check "rwl1 bridge commit forceSsd" ev.Marking.ForceSsd
 
 let wlCommit = Array.zeroCreate<byte> 8
@@ -628,40 +630,72 @@ portalLive <- false
 let (pRevOk, pRevErr) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"welcome.txt\"}"
 check "portal revoked read fails closed" (not pRevOk && pRevErr = "revoked")
 
-// Port 5002: Co-kernel control over LinuxCompartments.Store
-let ckSess = createCoKernelSession liveStore CoKernelId
+// Builds must never turn an ID into an ambient path or transmit anything
+// before verifying authority. The project output is fixed, not guest-chosen.
+let noProject _ = failwith "unvalidated project ID reached grant provider"
+let noConnect () = failwith "unauthorized project reached System Linux"
+let noSend _ _ = failwith "unauthorized project transmitted data"
+for badId in [""; "/etc"; ".."; "a/b"; "-v"; "proj;id"; "a\tbuild"] do
+    expectErr "invalid build ID" (buildPodmanProject noProject noConnect noSend badId)
+expectErr "unknown build grant" (buildPodmanProject (fun _ -> None) noConnect noSend "absent")
+expectErr "revoked build grant" (buildPodmanProject (fun _ -> Some (mkPortalOps ())) noConnect noSend "dev")
+let buildGrant = { mkPortalOps () with IsLive = fun () -> true }
+expectErr "read only build grant" (buildPodmanProject (fun _ -> Some buildGrant) noConnect noSend "dev")
+let invalidSource =
+    { buildGrant with
+        IsWritable = fun () -> true
+        ListDir = fun _ -> Ok [| "a/../../escape" |]
+        Stat = fun _ -> failwith "unsafe member lookup" }
+let noUpload (request: string) _ =
+    if request.Contains("\"begin\"") || request.Contains("\"end\"") then Ok "{\"ok\":true}"
+    else failwith "unsafe member uploaded"
+expectErr "untrusted member" (buildPodmanProject (fun _ -> Some invalidSource) (fun () -> true) noUpload "dev")
+let badArtifact =
+    { invalidSource with
+        ListDir = fun _ -> Ok [| "main.c" |]
+        Stat = fun _ -> Ok (false, 0L)
+        ReadFile = fun _ -> Ok [||]
+        WriteFile = fun _ _ -> failwith "unvalidated output replaced existing artifact" }
+let maliciousGuest (request: string) _ =
+    if request.Contains("\"run\"") then Ok "{\"ok\":true,\"size\":64}"
+    elif request.Contains("\"read\"") then Ok ("{\"ok\":true,\"output\":\"" + String('0', 128) + "\"}")
+    else Ok "{\"ok\":true}"
+expectErr "non-ELF guest output" (buildPodmanProject (fun _ -> Some badArtifact) (fun () -> true) maliciousGuest "dev")
+
+// Port 5002: System Linux control over LinuxCompartments.Store
+let ckSess = createSystemLinuxSession liveStore SystemLinuxId
 let ckDec = HvVsock.createRct1Decoder 4096
 let runCk (msgType: uint16) (json: string) : bool * string =
     let raw = (HvVsock.rct1EncodeText msgType json).Value
     match HvVsock.rct1Feed ckDec raw 0 raw.Length with
     | Result.Ok [| fr |] ->
         match HvVsock.rct1ParseFlatStringJson fr.Payload false with
-        | Result.Ok kv -> handleCoKernelRequest ckSess fr.MsgType kv
+        | Result.Ok kv -> handleSystemLinuxRequest ckSess fr.MsgType kv
         | Result.Error e -> (false, e)
     | _ -> (false, "decode_failed")
 
-let (ckHealthOk, ckHealthBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"health\"}"
-check "cokernel health ok" ckHealthOk
-check "cokernel health increments heartbeats" (ckHealthBody.Contains("\"heartbeats\":1"))
-match getCompartment liveStore CoKernelId with
-| Some c -> checkEq "cokernel LastEvent updated on heartbeat" c.LastEvent "heartbeat:1"
-| None -> check "cokernel exists" false
-let (ckStatusOk, ckStatusBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"status\"}"
-check "cokernel status ok" (ckStatusOk && ckStatusBody.Contains("\"mode\":\"cokernel\""))
-let (ckPsOk, ckPsBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"podman-ps\"}"
-check "cokernel podman-ps ok" (ckPsOk && ckPsBody.Contains("\"podman\""))
-let (ckLogsOk, ckLogsBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"podman-logs\",\"arg\":\"web1\",\"tail\":\"20\"}"
-check "cokernel podman-logs ok" (ckLogsOk && ckLogsBody.Contains("web1"))
-let (ckBadLogsOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"podman-logs\",\"arg\":\"-evil\"}"
-check "cokernel podman-logs rejects leading dash" (not ckBadLogsOk)
-let (ckFpListOk, ckFpListBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-list\"}"
-check "cokernel flatpak-list ok" (ckFpListOk && ckFpListBody.Contains("org.gnome.TextEditor"))
-let (ckFpRunOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-run\",\"arg\":\"org.gnome.TextEditor\"}"
-check "cokernel flatpak-run ok" ckFpRunOk
-let (ckShellOk, ckShellErr) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"shell\"}"
-check "cokernel shell rejected" (not ckShellOk && ckShellErr = "verb_not_allowed")
-let (ckExtraKeyOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"health\",\"cmd\":\"id\"}"
-check "cokernel extra key rejected" (not ckExtraKeyOk)
+let (ckHealthOk, ckHealthBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"health\"}"
+check "system-linux health ok" ckHealthOk
+check "system-linux health increments heartbeats" (ckHealthBody.Contains("\"heartbeats\":1"))
+match getCompartment liveStore SystemLinuxId with
+| Some c -> checkEq "system-linux LastEvent updated on heartbeat" c.LastEvent "heartbeat:1"
+| None -> check "system-linux exists" false
+let (ckStatusOk, ckStatusBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"status\"}"
+check "system-linux status ok" (ckStatusOk && ckStatusBody.Contains("\"mode\":\"system-linux\""))
+let (ckPsOk, ckPsBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"podman-ps\"}"
+check "system-linux podman-ps ok" (ckPsOk && ckPsBody.Contains("\"podman\""))
+let (ckLogsOk, ckLogsBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"podman-logs\",\"arg\":\"web1\",\"tail\":\"20\"}"
+check "system-linux podman-logs ok" (ckLogsOk && ckLogsBody.Contains("web1"))
+let (ckBadLogsOk, _) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"podman-logs\",\"arg\":\"-evil\"}"
+check "system-linux podman-logs rejects leading dash" (not ckBadLogsOk)
+let (ckFpListOk, ckFpListBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-list\"}"
+check "system-linux flatpak-list ok" (ckFpListOk && ckFpListBody.Contains("org.gnome.TextEditor"))
+let (ckFpRunOk, _) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-run\",\"arg\":\"org.gnome.TextEditor\"}"
+check "system-linux flatpak-run ok" ckFpRunOk
+let (ckShellOk, ckShellErr) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"shell\"}"
+check "system-linux shell rejected" (not ckShellOk && ckShellErr = "verb_not_allowed")
+let (ckExtraKeyOk, _) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"health\",\"cmd\":\"id\"}"
+check "system-linux extra key rejected" (not ckExtraKeyOk)
 
 // ---------------------------------------------------------------------------
 // 13. App Store Catalog & Flatpak search/install/uninstall/update lifecycle
@@ -678,7 +712,7 @@ check "store catalog includes md.obsidian.Obsidian" (allCat |> Array.exists (fun
 check "store catalog includes com.visualstudio.code" (allCat |> Array.exists (fun e -> e.AppId = "com.visualstudio.code"))
 check "store catalog includes native rbt.os.Notes" (allCat |> Array.exists (fun e -> e.AppId = "rbt.os.Notes" && e.Origin = "Packages/1"))
 check "store catalog includes native rbt.os.DinahRepl" (allCat |> Array.exists (fun e -> e.AppId = "rbt.os.DinahRepl" && e.Origin = "Packages/1"))
-check "store catalog includes native rbt.os.LinuxMgr" (allCat |> Array.exists (fun e -> e.AppId = "rbt.os.LinuxMgr" && e.Origin = "Packages/1"))
+check "store catalog includes native rbt.os.Machines" (allCat |> Array.exists (fun e -> e.AppId = "rbt.os.Machines" && e.Origin = "Packages/1"))
 check "org.gnome.Calculator NOT pre-installed" (not ((listFlatpaks storeCat) |> Array.exists (fun f -> f.AppId = "org.gnome.Calculator")))
 
 let calcHits = searchCatalog storeCat "CALC"
@@ -707,21 +741,21 @@ check "rpc store_uninstall ok" (sUninstallCalc = "uninstalled\torg.gnome.Calcula
 check "uninstalled Calculator removed from Flatpaks" (not ((listFlatpaks storeCat) |> Array.exists (fun f -> f.AppId = "org.gnome.Calculator")))
 expectErr "store_uninstall twice fails" (uninstallFlatpak storeCat "org.gnome.Calculator")
 
-// Port 5002 co-kernel lifecycle verbs over RCT1
-let (ckSearchOk, ckSearchBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"obsidian\"}"
-check "cokernel flatpak-search ok" (ckSearchOk && ckSearchBody.Contains("md.obsidian.Obsidian"))
-let (ckSearchBadOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"--evil\"}"
-check "cokernel flatpak-search rejects leading dash" (not ckSearchBadOk)
-let (ckInstOk, ckInstBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-install\",\"arg\":\"md.obsidian.Obsidian\"}"
-check "cokernel flatpak-install ok" (ckInstOk && ckInstBody.Contains("md.obsidian.Obsidian"))
-let (ckUpdOk, ckUpdBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-update\",\"arg\":\"md.obsidian.Obsidian\"}"
-check "cokernel flatpak-update ok" (ckUpdOk && ckUpdBody.Contains("md.obsidian.Obsidian"))
-let (ckUpdAllOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-update\"}"
-check "cokernel flatpak-update all ok" ckUpdAllOk
-let (ckUninstOk, ckUninstBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-uninstall\",\"arg\":\"md.obsidian.Obsidian\"}"
-check "cokernel flatpak-uninstall ok" (ckUninstOk && ckUninstBody.Contains("md.obsidian.Obsidian"))
-let (ckInstBadOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-install\",\"arg\":\"org.bad;id\"}"
-check "cokernel flatpak-install rejects injection" (not ckInstBadOk)
+// Port 5002 System Linux lifecycle verbs over RCT1
+let (ckSearchOk, ckSearchBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"obsidian\"}"
+check "system-linux flatpak-search ok" (ckSearchOk && ckSearchBody.Contains("md.obsidian.Obsidian"))
+let (ckSearchBadOk, _) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"--evil\"}"
+check "system-linux flatpak-search rejects leading dash" (not ckSearchBadOk)
+let (ckInstOk, ckInstBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-install\",\"arg\":\"md.obsidian.Obsidian\"}"
+check "system-linux flatpak-install ok" (ckInstOk && ckInstBody.Contains("md.obsidian.Obsidian"))
+let (ckUpdOk, ckUpdBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-update\",\"arg\":\"md.obsidian.Obsidian\"}"
+check "system-linux flatpak-update ok" (ckUpdOk && ckUpdBody.Contains("md.obsidian.Obsidian"))
+let (ckUpdAllOk, _) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-update\"}"
+check "system-linux flatpak-update all ok" ckUpdAllOk
+let (ckUninstOk, ckUninstBody) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-uninstall\",\"arg\":\"md.obsidian.Obsidian\"}"
+check "system-linux flatpak-uninstall ok" (ckUninstOk && ckUninstBody.Contains("md.obsidian.Obsidian"))
+let (ckInstBadOk, _) = runCk HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-install\",\"arg\":\"org.bad;id\"}"
+check "system-linux flatpak-install rejects injection" (not ckInstBadOk)
 
 // ---------------------------------------------------------------------------
 // 14. Pure tab-delimited flatpak search/list parsers + JSON output extractor
@@ -768,29 +802,29 @@ checkEq "list[1] 2-col runtime fallback" parsedList.[1].Runtime "flatpak"
 
 let sampleGuestResp =
     "{\"ok\":true,\"verb\":\"flatpak-search\",\"exit_code\":0,\"output\":\"org.gnome.Calculator\\tCalc \\\"Pro\\\"\\\\1\\tMath\\u0026Logic\\t46.1\\n\"}"
-match extractCoKernelJsonOutput sampleGuestResp with
+match extractSystemLinuxJsonOutput sampleGuestResp with
 | Ok out ->
-    check "extractCoKernelJsonOutput unescapes" (out.Contains("Calc \"Pro\"\\1") && out.Contains("Math&Logic"))
+    check "extractSystemLinuxJsonOutput unescapes" (out.Contains("Calc \"Pro\"\\1") && out.Contains("Math&Logic"))
     let e2eSearch = parseFlatpakSearchOutput out
     checkEq "e2e search parsed 1 entry" e2eSearch.Length 1
     checkEq "e2e search name unescaped" e2eSearch.[0].Name "Calc \"Pro\"\\1"
     checkEq "e2e search summary unescaped" e2eSearch.[0].Summary "Math&Logic"
-| Err e -> check (sprintf "extractCoKernelJsonOutput failed: %s" e) false
-expectErr "extractCoKernelJsonOutput rejects missing output" (extractCoKernelJsonOutput "{\"ok\":true}")
-expectErr "extractCoKernelJsonOutput rejects truncated escape" (extractCoKernelJsonOutput "{\"output\":\"abc\\")
-expectErr "extractCoKernelJsonOutput rejects unterminated" (extractCoKernelJsonOutput "{\"output\":\"abc")
+| Err e -> check (sprintf "extractSystemLinuxJsonOutput failed: %s" e) false
+expectErr "extractSystemLinuxJsonOutput rejects missing output" (extractSystemLinuxJsonOutput "{\"ok\":true}")
+expectErr "extractSystemLinuxJsonOutput rejects truncated escape" (extractSystemLinuxJsonOutput "{\"output\":\"abc\\")
+expectErr "extractSystemLinuxJsonOutput rejects unterminated" (extractSystemLinuxJsonOutput "{\"output\":\"abc")
 
 // Host-initiated RCT1 request/reply framing over HvVsock port 5002
 let brMux = HvVsock.createMux guestCid
-check "bridge mux listens port 5002" (HvVsock.listenPort brMux HvVsock.VSOCK_PORT_COKERNEL)
-let brConnect = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_COKERNEL HvVsock.OP_REQUEST [||]
+check "bridge mux listens port 5002" (HvVsock.listenPort brMux HvVsock.VSOCK_PORT_SYSTEM_LINUX)
+let brConnect = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_SYSTEM_LINUX HvVsock.OP_REQUEST [||]
 let brSid = HvVsock.handleGuestFrame brMux brConnect 0 brConnect.Length
 check "bridge guest agent connected on port 5002" (brSid >= 0)
 match HvVsock.nextTxPacket brMux with
 | Some pkt -> checkEq "bridge OP_RESPONSE sent" (int pkt.Hdr.Op) HvVsock.OP_RESPONSE
 | None -> check "bridge OP_RESPONSE emitted" false
 
-let brReqBytes = (HvVsock.rct1EncodeText HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"calc\"}").Value
+let brReqBytes = (HvVsock.rct1EncodeText HvVsock.RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"calc\"}").Value
 checkEq "bridge hostSend sends full RCT1 request" (HvVsock.hostSend brMux brSid brReqBytes 0 brReqBytes.Length) brReqBytes.Length
 let guestDec = HvVsock.createRct1Decoder 4096
 match HvVsock.nextTxPacket brMux with
@@ -798,7 +832,7 @@ match HvVsock.nextTxPacket brMux with
     checkEq "bridge host->guest packet is OP_RW" (int pkt.Hdr.Op) HvVsock.OP_RW
     match HvVsock.rct1Feed guestDec pkt.Payload 0 pkt.Payload.Length with
     | Result.Ok [| fr |] ->
-        checkEq "bridge guest decoded RCT1_COKERNEL_REQUEST" fr.MsgType HvVsock.RCT1_COKERNEL_REQUEST
+        checkEq "bridge guest decoded RCT1_SYSTEM_LINUX_REQUEST" fr.MsgType HvVsock.RCT1_SYSTEM_LINUX_REQUEST
         checkEq "bridge guest decoded JSON matches" (Encoding.ASCII.GetString(fr.Payload)) "{\"verb\":\"flatpak-search\",\"arg\":\"calc\"}"
     | other -> check (sprintf "bridge guest decode failed: %A" other) false
 | None -> check "bridge host->guest OP_RW emitted" false
@@ -807,7 +841,7 @@ let brReplyJson = "{\"ok\":true,\"verb\":\"flatpak-search\",\"exit_code\":0,\"ou
 let brReplyFrame = (HvVsock.rct1EncodeText HvVsock.RCT1_RESP_OK brReplyJson).Value
 // The guest may report progress while an unrelated request is in flight.
 let brProgress = (HvVsock.rct1EncodeText 0x0202us "{\"percent\":42,\"done\":0,\"exit_code\":0}").Value
-let brGuestRw = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_COKERNEL HvVsock.OP_RW (Array.append brProgress brReplyFrame)
+let brGuestRw = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_SYSTEM_LINUX HvVsock.OP_RW (Array.append brProgress brReplyFrame)
 checkEq "bridge guest reply OP_RW accepted" (HvVsock.handleGuestFrame brMux brGuestRw 0 brGuestRw.Length) brSid
 let brRx = Array.zeroCreate<byte> 4096
 let brGot = HvVsock.hostRecv brMux brSid brRx 0 brRx.Length
@@ -815,11 +849,11 @@ let hostBridgeDec = HvVsock.createRct1Decoder 327680
 match HvVsock.rct1Feed hostBridgeDec brRx 0 brGot with
 | Result.Ok [| progress; fr |] ->
     checkEq "bridge demultiplexed progress before reply" progress.MsgType HvVsock.RCT1_INSTALL_PROGRESS
-    match parseCoKernelInstallProgress (Encoding.ASCII.GetString(progress.Payload)) with
+    match parseSystemLinuxInstallProgress (Encoding.ASCII.GetString(progress.Payload)) with
     | Ok row -> checkEq "bridge install status" row "42\t0\t0\t"
     | Err e -> check (sprintf "bridge progress failed: %s" e) false
     checkEq "bridge host decoded RCT1_RESP_OK" fr.MsgType HvVsock.RCT1_RESP_OK
-    match extractCoKernelJsonOutput (Encoding.ASCII.GetString(fr.Payload)) with
+    match extractSystemLinuxJsonOutput (Encoding.ASCII.GetString(fr.Payload)) with
     | Ok rawOut ->
         let rows = parseFlatpakSearchOutput rawOut
         checkEq "bridge e2e parsed 1 CatalogEntry" rows.Length 1
@@ -829,7 +863,7 @@ match HvVsock.rct1Feed hostBridgeDec brRx 0 brGot with
 
 // Guest reply RESP_ERR framing
 let brErrFrame = (HvVsock.rct1EncodeText HvVsock.RCT1_RESP_ERR "{\"ok\":false,\"verb\":\"flatpak-install\",\"exit_code\":1,\"output\":\"not found\"}").Value
-let brErrRw = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_COKERNEL HvVsock.OP_RW brErrFrame
+let brErrRw = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_SYSTEM_LINUX HvVsock.OP_RW brErrFrame
 checkEq "bridge guest RESP_ERR OP_RW accepted" (HvVsock.handleGuestFrame brMux brErrRw 0 brErrRw.Length) brSid
 let brErrGot = HvVsock.hostRecv brMux brSid brRx 0 brRx.Length
 match HvVsock.rct1Feed hostBridgeDec brRx 0 brErrGot with
@@ -839,16 +873,16 @@ match HvVsock.rct1Feed hostBridgeDec brRx 0 brErrGot with
 | other -> check (sprintf "bridge host err decode failed: %A" other) false
 
 // Install progress frames
-match parseCoKernelInstallProgress "{\"ok\":true,\"verb\":\"flatpak-install-progress\",\"app_id\":\"org.gimp.GIMP\",\"percent\":42,\"done\":0,\"exit_code\":0,\"detail\":\"42% 43.1 MB/102.6 MB 18.4 MB/s\"}" with
+match parseSystemLinuxInstallProgress "{\"ok\":true,\"verb\":\"flatpak-install-progress\",\"app_id\":\"org.gimp.GIMP\",\"percent\":42,\"done\":0,\"exit_code\":0,\"detail\":\"42% 43.1 MB/102.6 MB 18.4 MB/s\"}" with
 | Ok row -> checkEq "poll 42%" row "42\t0\t0\t42% 43.1 MB/102.6 MB 18.4 MB/s"
 | Err e -> check (sprintf "poll 42%% failed: %s" e) false
-match parseCoKernelInstallProgress "{\"ok\":true,\"percent\":100,\"done\":1,\"exit_code\":0,\"detail\":\"Installed\"}" with
+match parseSystemLinuxInstallProgress "{\"ok\":true,\"percent\":100,\"done\":1,\"exit_code\":0,\"detail\":\"Installed\"}" with
 | Ok row -> checkEq "poll 100% done" row "100\t1\t0\tInstalled"
 | Err e -> check (sprintf "poll 100%% failed: %s" e) false
-match parseCoKernelInstallProgress "{\"ok\":true,\"percent\":12,\"done\":1,\"exit_code\":1,\"detail\":\"Network error\"}" with
+match parseSystemLinuxInstallProgress "{\"ok\":true,\"percent\":12,\"done\":1,\"exit_code\":1,\"detail\":\"Network error\"}" with
 | Ok row -> checkEq "poll failed rc=1" row "12\t1\t1\tNetwork error"
 | Err e -> check (sprintf "poll err failed: %s" e) false
-expectErr "progress rejects missing percent" (parseCoKernelInstallProgress "{\"ok\":true,\"done\":0,\"exit_code\":0}")
+expectErr "progress rejects missing percent" (parseSystemLinuxInstallProgress "{\"ok\":true,\"done\":0,\"exit_code\":0}")
 
 printfn "test_linux_compartments: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

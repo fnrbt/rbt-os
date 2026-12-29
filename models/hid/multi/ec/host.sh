@@ -68,7 +68,7 @@ dev_linux_check() {
     return $rc
 }
 
-# OS: the fsc OS boots with its EC driver (os/ec.fs); the driver
+# OS: the fsc OS boots with its EC driver (drivers/platform/ec.fs); the driver
 # starts the script itself (test rig) and ends with "[EC] status:".
 dev_os_env() { printf '%s\n' ICOUNT=off POST_READY_MAX=60; }
 

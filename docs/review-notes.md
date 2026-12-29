@@ -25,7 +25,7 @@ Still open:
 Resolved since 2026-05-10 (historical findings below kept as originally written):
 
 - GOP metadata is now read exclusively from the allocated boot-info page (`os/rt_boot.fs`, `Raw.ctxRead64 -120`); `tools/osimg/Link.fs` now defaults `LegacyGop1000 = false` so the UEFI stub no longer writes physical `0x1000..0x1023`.
-- TCP receive-side IPv4/IPv6 checksum validation (`os/netsvc.fs:netRxCsumOk` / `netOnIpv6`, `os/ipv6.fs:ip6Checksum`), 5-tuple demux (`os/tcp.fs:tcOnIp`), RFC 9293/5961 SEQ/ACK/RST handling, bounded `WebNet` receive flow control, and clean FIN/half-close/TIME-WAIT teardown are implemented in `os/tcp.fs`. (Hardened: restart TIME-WAIT deadline on retransmitted FIN; send zero-window probe ACK when closing with `c.Nxt = c.End`.)
+- TCP receive-side IPv4/IPv6 checksum validation (`services/network/netsvc.fs:netRxCsumOk` / `netOnIpv6`, `services/network/ipv6.fs:ip6Checksum`), 5-tuple demux (`services/network/tcp.fs:tcOnIp`), RFC 9293/5961 SEQ/ACK/RST handling, bounded `WebNet` receive flow control, and clean FIN/half-close/TIME-WAIT teardown are implemented in `services/network/tcp.fs`. (Hardened: restart TIME-WAIT deadline on retransmitted FIN; send zero-window probe ACK when closing with `c.Nxt = c.End`.)
 
 ## Findings
 
@@ -36,7 +36,7 @@ Resolved since 2026-05-10 (historical findings below kept as originally written)
    - This is not recoverable. The compiler still writes a bootable PE after corrupting generated code. These cases should be hard compile errors with enough IR/function context to debug the allocator/control-flow bug.
 
 2. **UEFI handoff uses fixed physical memory without allocation or memory-map ownership.**
-   - GOP metadata is written to physical `0x1000`: `BootImage.fs:98`, `BootImage.fs:136-170`; the OS later trusts that block: `os/gpu_drv.fs:73-80`.
+   - GOP metadata is written to physical `0x1000`: `BootImage.fs:98`, `BootImage.fs:136-170`; the OS later trusts that block: `drivers/graphics/gpu_drv.fs:73-80`.
    - The runtime heap is hard-coded to `0x200000..0xA00000`: `BootImage.fs:185-207`.
    - There is no `GetMemoryMap`, `AllocatePages`, or `ExitBootServices` path in the boot stub. On real firmware, those addresses may be reserved, used by firmware, or overlap the loaded PE/code/data. QEMU may tolerate this; it is not a valid UEFI ownership model.
 
@@ -51,12 +51,12 @@ Resolved since 2026-05-10 (historical findings below kept as originally written)
    - At the UEFI call site, the stack is 8 mod 16 before `call`, so the compiled callee starts 0 mod 16 rather than SysV's expected 8 mod 16. Internal calls and any ABI-sensitive helper calls can then run misaligned.
 
 5. **TCP retransmit timer resets deadlines incorrectly.**
-   - In `checkRetransmitTimers`, after `deadline <= now`, it computes `now + (deadline - now) * 2`: `os/tcp.fs:130-140`.
+   - In `checkRetransmitTimers`, after `deadline <= now`, it computes `now + (deadline - now) * 2`: `services/network/tcp.fs:130-140`.
    - Since `deadline - now` is non-positive in that branch, the new deadline is at or before `now`; the code then usually falls into the overflow guard and assigns a fixed `now + 100000000`. It never actually doubles the timeout.
 
 6. **Networking has incomplete protocol validation and connection semantics.**
-   - TCP receive path accepts packets without validating checksums, ack ranges, source/destination tuple beyond dispatcher match, or sequence windows: `os/tcp.fs:159-214`.
-   - `tcpConnect` returns only a data ring, while send/close require caller-managed seq/ack/port state that is not returned: `os/tcp.fs:147-157`, `os/tcp.fs:259-268`. The API cannot correctly send on the connection it creates.
+   - TCP receive path accepts packets without validating checksums, ack ranges, source/destination tuple beyond dispatcher match, or sequence windows: `services/network/tcp.fs:159-214`.
+   - `tcpConnect` returns only a data ring, while send/close require caller-managed seq/ack/port state that is not returned: `services/network/tcp.fs:147-157`, `services/network/tcp.fs:259-268`. The API cannot correctly send on the connection it creates.
    - UDP/TCP checksums exist in parts, but the code has placeholder comments elsewhere and no receive-side verification.
 
 7. **Ring buffer API relies on power-of-two capacity but does not enforce it.**

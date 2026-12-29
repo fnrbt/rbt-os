@@ -4,8 +4,8 @@
 # (info, offline self-test, statistics), ping and a content-checked TCP bulk
 # transfer in both directions against a host peer; judged by
 # models/nic/harness/igc_verdict.py (strict dmesg).  OS: the fsc OS igc driver
-# (os/igc.fs, "[I226] ..." lines) registers with netdev and the generic
-# netdev client (os/ndtest.fs, "[ND<n>:igc] ..." lines) tests it.
+# (drivers/network/igc.fs, "[I226] ..." lines) registers with netdev and the generic
+# netdev client (harness/probes/ndtest.fs, "[ND<n>:igc] ..." lines) tests it.
 DEV_SLOT=05.0
 DEV_KSITE='igc|enp0s5|eth[0-9]'
 # b run pins the model (native:models/nic/Native) into $ROOT/models/nic/Native/out.
@@ -81,8 +81,8 @@ dev_linux_check() {
         --peer-log "$DEV_DIR/bulk_peer.log" --model-log "$DEV_DIR/model.log" --bdf "$DEV_PCI" \
         --tests "$NIC_TESTS" --json "$DEV_DIR/verdict.json"
 }
-# OS boot: the fsc OS igc driver (os/igc.fs: probe, MAC, irq, link) and the
-# netdev test client (os/ndtest.fs: DHCP lease, ARP, ping, TCP bulk, stats).
+# OS boot: the fsc OS igc driver (drivers/network/igc.fs: probe, MAC, irq, link) and the
+# netdev test client (harness/probes/ndtest.fs: DHCP lease, ARP, ping, TCP bulk, stats).
 dev_os_check() {
     _nic_stop_peer
     rm -f "$DEV_DIR/model.so"

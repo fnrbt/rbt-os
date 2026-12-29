@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fsc OS I226 soak: boot an OS EFI (os/igc.fs driver + os/ndtest.fs client) on the
+# fsc OS I226 soak: boot an OS EFI (drivers/network/igc.fs driver + harness/probes/ndtest.fs client) on the
 # emulated I226, run back-to-back 1 MiB TCP connections both ways for SOAK_S
 # guest seconds while the host flaps the link (QEMU set_link) every FLAP_EVERY
 # seconds for FLAP_DOWN seconds, then verify every connection's data on the
@@ -12,7 +12,7 @@ ROOT=${FSC_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}
 M=${MACHINE:-q35}; N=${SMP:-1}; SOAK=${SOAK_S:-300}
 EVERY=${FLAP_EVERY:-60}; DOWN=${FLAP_DOWN:-3}
 W=${WORKDIR:-$ROOT/models/nic/runs/os-soak-$M-smp$N-$(date +%m%d-%H%M%S)}
-: "${OS_EFI:?set OS_EFI to an EFI built with os/igc.fs + os/netdev.fs + os/ndtest.fs}"
+: "${OS_EFI:?set OS_EFI to an EFI built with drivers/network/igc.fs + services/network/netdev.fs + harness/probes/ndtest.fs}"
 rm -rf "$W"; mkdir -p "$W/esp/EFI/BOOT"
 cp "$OS_EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 Q=${QEMU:-$(cd "$ROOT" && tools/build/b path qemu 2>/dev/null | tail -1)}

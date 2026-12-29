@@ -115,7 +115,7 @@ dev_linux_check() {
     return $rc
 }
 
-# OS mode (track T's drivers): os/amd_fch.fs finds the AMDI0010 controller the
+# OS mode (track T's drivers): drivers/platform/amd_fch.fs finds the AMDI0010 controller the
 # touchpad's I2cSerialBus names and the AMDI0030 GPIO from the ACPI tables,
 # lpss_i2c.fs drives the DW core, i2c_hid.fs the HID-over-I2C PTP; judged
 # like the Intel touchpad (models/hid/harness/os_verdict.py: every gesture frame

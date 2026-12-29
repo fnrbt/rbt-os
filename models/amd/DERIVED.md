@@ -308,7 +308,7 @@ unchanged:
   Navi 22 engine mode can be exercised via `FakeAmd.Native` without altering
   cold defaults.
 
-Wave 5 extends `models/amd/Core/Navi22.fs` and `os/gpu_amd.fs` while keeping the
+Wave 5 extends `models/amd/Core/Navi22.fs` and `drivers/graphics/amd/gpu_amd.fs` while keeping the
 default 3-arg `Navi22` constructor and default `--chip navi22` native
 invocation cold (`C2PMSG_81 = 0`, `CP_MEC_CNTL` halted, no doorbell/IH/PSP/
 SDMA/CP/MEC execution) so `aperture`, `discovery` and `rom` remain unchanged:
@@ -340,7 +340,7 @@ SDMA/CP/MEC execution) so `aperture`, `discovery` and `rom` remain unchanged:
   (`0x80`) and `READ`/`WRITE` (`0x40`/`0x20`) set in `src_data[1]`. Non-retry
   faults or disabled ring 1 continue routing to IH ring 0 with unchanged IV
   encoding.
-- **Pure read-only Navi 22 discovery probe helper** (`os/gpu_amd.fs`): adds
+- **Pure read-only Navi 22 discovery probe helper** (`drivers/graphics/amd/gpu_amd.fs`): adds
   `amdValidateNavi22Discovery` and `amdProbeNavi22` verifying `1002:73df`,
   BAR0/BAR2/BAR5 aperture flags and bounds, `ASIC_STRAP`, `RCC_CONFIG_MEMSIZE`,
   `GCMC_VM_FB_LOCATION_{BASE,TOP}`, `MP0_C2PMSG_33` ready bit 31, and
@@ -485,7 +485,7 @@ Wave 8 extends `models/amd/Core/Navi22.fs` while preserving the cold default 3-a
     (`GCVM_L2_STATUS`, `GRBM_STATUS`, `CP_STAT`). `Reset()` clears
     `configRegs`, `contextRegs`, and `CpDispatches`.
 
-Wave 9 extends `models/amd/Core/Navi22.fs` and `os/gpu_amd.fs` while preserving
+Wave 9 extends `models/amd/Core/Navi22.fs` and `drivers/graphics/amd/gpu_amd.fs` while preserving
 the cold default 3-arg `Navi22` constructor and default `--chip navi22` native
 invocation:
 - **GFX10 CP `Gfx9.fs` / `nvd.h` parity**:
@@ -514,7 +514,7 @@ invocation:
     independent `SDMA1_UCODE_DATA` gating, `IH_CLIENTID_SDMA1` (`0x09`) /
     `SDMA1_5_0_SRCID_SDMA_TRAP` (`224`) IV delivery, `SDMA1` idle status bit,
     and isolation from `SDMA0`.
-- **rbt-os read-only Navi 22 discovery table validator (`os/gpu_amd.fs`)**:
+- **rbt-os read-only Navi 22 discovery table validator (`drivers/graphics/amd/gpu_amd.fs`)**:
   - Added `amdValidateNavi22DiscoveryTable` and `amdProbeNavi22Table` with zero
     new module-level mutables and strictly read-only `kRd8`/`kRd16`/`kRd32`
     accesses validating the `amdgpu_discovery` binary header, 16-bit byte
@@ -547,14 +547,14 @@ cold:
     across ring-1 wraparound, GCVM fault clear + TLB invalidation + remap +
     `SDMA1` recovery, and continuous `SDMA0` isolation on IH ring 0.
 - **Discovery table corrupted-edge-case parity tests (`models/amd/Tests/Program.fs`)**:
-  - Added `testDiscoveryEdgeCases` mirroring `os/gpu_amd.fs`
+  - Added `testDiscoveryEdgeCases` mirroring `drivers/graphics/amd/gpu_amd.fs`
     `amdValidateNavi22DiscoveryTable` / `amdProbeNavi22Table` preconditions
     against `DiscoveryBinary.validateNavi22` across touching optional tables,
     GC/harvest/VCN overlaps, negative signed 32-bit optional length
     (`0x8000_0000u`), bad checksums, truncated headers, `numDies = 2`, v4 64-bit
     base stride (`table + 78` bit 0, 30-bit MP0 base mask), and null/cap bounds.
-  - Audited `os/gpu_amd.fs` lines 164–339; no edge-case bugs were found, so
-    `os/gpu_amd.fs` was left unmodified.
+  - Audited `drivers/graphics/amd/gpu_amd.fs` lines 164–339; no edge-case bugs were found, so
+    `drivers/graphics/amd/gpu_amd.fs` was left unmodified.
 
 Wave 11 extends `models/amd/Core/Navi22.fs` and `models/amd/Tests/Program.fs` while
 keeping the default 3-arg `Navi22` constructor and `--chip navi22` invocation

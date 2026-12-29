@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # I226 OS gate (claimed wave test): builds the OS EFI from os/files.txt (igc
 # driver + netdev + ndtest client; falls back to adding the igc files after
-# os/tcp.fs and the igcBoot hook when an older list lacks them), then runs
+# services/network/tcp.fs and the igcBoot hook when an older list lacks them), then runs
 # `multi.sh --mode os nic` on q35 and pc (-smp 1). Exit 0 = both PASS.
 # --smp4: instead boot q35 and pc at -smp 4 (os_smp.sh: same checks plus the
 # driver's TSO/RSS loopback self-test).
@@ -12,21 +12,21 @@ cd "$ROOT"
 OUT=$ROOT/models/nic/runs/os-gate$( (( SMP4 )) && echo -smp4)-$(date +%m%d-%H%M%S)-$$
 mkdir -p "$OUT"
 build_efi() {
-    local list f have_igc=0 have_regs=0 hook=0 driver=os/igc.fs kernel=os/kernel.fs image
+    local list f have_igc=0 have_regs=0 hook=0 driver=drivers/network/igc.fs kernel=os/kernel.fs image
     local args=(path efi)
     list=$(bash scripts/os_files.sh) || return 1
     local -a files
     mapfile -t files <<<"$list"
     for f in "${files[@]}"; do
         case $f in
-            os/igc.fs) have_igc=1 ;;
+            drivers/network/igc.fs) have_igc=1 ;;
             models/nic/regs/igc_regs.fs) have_regs=1 ;;
         esac
     done
     grep -q '^igcBoot ()' os/kernel.fs && hook=1
     if [[ -n "${IGC_SRC:-}" ]]; then
         driver="${OUT#$ROOT/}/igc.fs"
-        cp -- "$IGC_SRC/os/igc.fs" "$driver" || return 1
+        cp -- "$IGC_SRC/drivers/network/igc.fs" "$driver" || return 1
     fi
     if (( ! hook )); then
         kernel="${OUT#$ROOT/}/kernel.fs"
@@ -35,16 +35,16 @@ import sys
 s = open(sys.argv[1]).read()
 k = "// --- Spawn the ring-3 isolated proc"
 assert s.count(k) == 1, "kernel.fs hook anchor not found"
-s = s.replace(k, "// --- Intel I225/I226 NIC (os/igc.fs) ---\nigcBoot ()\n\n" + k)
+s = s.replace(k, "// --- Intel I225/I226 NIC (drivers/network/igc.fs) ---\nigcBoot ()\n\n" + k)
 open(sys.argv[2], "w").write(s)
 PY
     fi
     if (( ! have_igc || ! hook )) || [[ -n "${IGC_SRC:-}" ]]; then
         for f in "${files[@]}"; do
             case $f in
-                os/igc.fs) printf '%s\n' "$driver" ;;
+                drivers/network/igc.fs) printf '%s\n' "$driver" ;;
                 os/kernel.fs) printf '%s\n' "$kernel" ;;
-                os/tcp.fs)
+                services/network/tcp.fs)
                     printf '%s\n' "$f"
                     if (( ! have_igc && ! have_regs )); then
                         printf '%s\n' models/nic/regs/igc_regs.fs "$driver"

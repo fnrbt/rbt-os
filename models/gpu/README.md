@@ -2,7 +2,7 @@
 
 `models/gpu/` emulates an Intel display GPU (Alder Lake-P, 8086:4680). Linux's
 i915 driver must accept it as if it were real hardware, and the OS
-driver (`os/gpu_intel.fs`) is developed against it. The device model is
+driver (`drivers/graphics/intel/gpu_intel.fs`) is developed against it. The device model is
 written in F#. It runs inside QEMU, which loads it as a shared library.
 
 ## Map
@@ -108,6 +108,66 @@ harness/multi/multi.sh --mode linux --require-all gem:kbl
 harness/multi/multi.sh --mode os --require-all gt:platform=kbl
 harness/multi/multi.sh --mode os --require-all gt:platform=kbl,display
 ```
+
+current model and `OS_EFI` pointing to a desktop build. With no arguments
+it makes four strict multi runs, then compares the first and third:
+| run directory | device | what |
+|---|---|---|
+| `mesa` | `mesa:,platform=kbl` | every GLES scene on Iris/i915 and llvmpipe |
+| `gem` | `gem:kbl` | MI stores on each engine, then an i915 `rcs0` hang reset |
+| `gt` | `gt:platform=kbl` | native GT tests |
+| `compose` | `gt:platform=kbl,compose` | asynchronous desktop composition |
+The Mesa run saves both raw RGBA dumps and contact sheets under
+`linux/mesa/`.
+
+To compare existing results, for example from separate hosts, pass the
+Linux Mesa and native GT **run directories** as two arguments. This mode
+boots nothing and does not check the `gem` or `compose` runs. The Mesa run
+can be limited to the three scenes the comparison reads:
+
+```sh
+WORKDIR=$PWD/models/gpu/runs/kbl-mesa harness/multi/multi.sh --mode linux --require-all \
+    mesa:native-triangle+native-desktop+native-indexed,platform=kbl
+WORKDIR=$PWD/models/gpu/runs/kbl-gt harness/multi/multi.sh --mode os --require-all gt:platform=kbl
+models/gpu/harness/gen9_oracle.sh models/gpu/runs/kbl-mesa models/gpu/runs/kbl-gt
+```
+
+**Older runs that lack any of these scenes or the matching native results
+are unusable here, even if they passed at the time.** The comparison
+rejects them; rerun with current code.
+
+The comparison requires:
+
+* **`native-triangle` (64×48) and `native-desktop` (13×11):** every BGRA8
+  pixel equals the expected image in llvmpipe and Iris. The native RCS
+  test checks every pixel too, and its digest must equal Mesa's. Software
+  and the Gen9 compute backend must also match the triangle exactly.
+* **`native-indexed` (8×8), color:** the 56 pixels off the diagonal
+  `x+y=7` equal the expected color in llvmpipe, Iris and the native
+  compute draw. The 8 diagonal pixels lie exactly on a triangle edge. Iris
+  must equal llvmpipe there, so the two Mesa drivers agree on all 64
+  pixels. The native test skips the diagonal and prints no digest.
+* **`native-indexed`, depth:** the native test reads depth back at the
+  same 56 pixels and allows ±128 float32 bit steps. The GLES scene has no
+  depth readback. It only shows, through color, that the farther triangle
+  was rejected.
+
+Other GLES scenes are checked only in the Mesa run, with `glprobe`'s
+rounding and edge tolerances.
+
+Hang recovery is covered on both sides:
+
+* **Native:** the GT tests hang RCS with a non-preemptible spinner after
+  the triangle and before the desktop draw. The desktop digest therefore
+  also shows that 3D still works after the engine reset.
+* **Linux:** `gem:kbl` hangs `rcs0` on purpose. It requires the reset, an
+  error on the guilty fence, an unaffected innocent context and working
+  submission afterwards. The strict verdict allows a GPU hang only inside
+  that test's kernel-log window; any other hang fails the run. The Mesa
+  run has no such allowance.
+
+The `compose` run compares latched scanout against a CPU repaint after a
+shared-source blit. These are model checks, not panel or timing tests.
 
 The model tests use [i915 Gen9 context images](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_lrc.c#L141-L222),
 [Gen8–10 descriptor and status layouts](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gvt/execlist.h#L40-L125)

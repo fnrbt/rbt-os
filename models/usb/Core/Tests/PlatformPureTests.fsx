@@ -1,21 +1,25 @@
 /// Pure deterministic edge-case checks for SDHCI CSD/CID/clock/wait/OCR/retry
-/// helpers (os/sdhci.fs), HDA power/mic/connection/CORB/RIRB/ring helpers
-/// (os/hda.fs), VT-d/AMD-Vi QI/command-ring/IR guards (os/vtd.fs, os/amdvi.fs,
-/// os/iommu.fs), NVMe ring/CSTS/CC/PRP/LBAF helpers (os/nvme.fs), AHCI
-/// slot/PRD/bounds helpers (os/ahci.fs), and xHCI TRB/event-ring/status/
-/// port-state/transfer-splitting helpers (os/xhci.fs). Verifies the copied
+/// helpers (drivers/storage/sdhci.fs), HDA power/mic/connection/CORB/RIRB/ring helpers
+/// (drivers/audio/hda.fs), VT-d/AMD-Vi QI/command-ring/IR guards (os/vtd.fs, os/amdvi.fs,
+/// os/iommu.fs), NVMe ring/CSTS/CC/PRP/LBAF helpers (drivers/storage/nvme.fs), AHCI
+/// slot/PRD/bounds helpers (drivers/storage/ahci.fs), and xHCI TRB/event-ring/status/
+/// port-state/transfer-splitting helpers (drivers/usb/xhci.fs). Verifies the copied
 /// pure helper bodies appear verbatim in the kernel sources so they cannot drift.
 ///
 /// Run: dotnet fsi models/usb/Core/Tests/PlatformPureTests.fsx
 
+#load "../../../../lib/protocols/NvmeWire.fs"
+#load "../../../../drivers/storage/NvmeActor.fs"
+
 open System
 open System.IO
+open Actor
 
 let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "..", ".."))
 
 let private isOnes32 (v: int) = v = -1
 
-// ---- Verbatim pure helpers from os/sdhci.fs ----
+// ---- Verbatim pure helpers from drivers/storage/sdhci.fs ----
 let private sdClockEncode (version: int) (baseKhz: int) (targetKhz: int) : int =
     if version < 0 || version > 5 || baseKhz <= 0 || targetKhz <= 0 then -1
     else
@@ -76,7 +80,7 @@ let private sdParseCid (r3: int) (r2: int) (r1: int) (r0: int) (mmc: bool) : str
         let psn = ((r1 &&& 0xFFFF) <<< 16) ||| ((r0 >>> 16) &&& 0xFFFF)
         struct (mid, oid, psn)
 
-// ---- Verbatim pure helpers from os/hda.fs ----
+// ---- Verbatim pure helpers from drivers/audio/hda.fs ----
 let private hdaCorbNext (wpos: int) : int =
     (wpos + 1) &&& 0xFF
 
@@ -177,7 +181,7 @@ let private amdViEventIsIrFault (word: int64) : bool =
 let private amdViIrFaultMatch (word: int64) (rid: int) : bool =
     amdViEventIsIrFault word && int (word &&& 0xFFFFL) = rid
 
-// ---- Verbatim pure helpers from os/nvme.fs ----
+// ---- Verbatim pure helpers from drivers/storage/nvme.fs ----
 let private nvmeNextIdx (idx: int) (depth: int) : int =
     if depth <= 0 || idx < 0 || idx + 1 >= depth then 0 else idx + 1
 
@@ -199,15 +203,6 @@ let private nvmeCcDisableAction (cc: int) : int =
     elif (cc &&& 1) <> 0 then 1
     else 0
 
-let private nvmeNsFmtIndex (flbas: int) (nlbaf: int) : int =
-    let fmt = (flbas &&& 0xF) ||| (if nlbaf >= 16 then ((flbas >>> 5) &&& 3) <<< 4 else 0)
-    if nlbaf < 0 || nlbaf > 63 || fmt > nlbaf then -1 else fmt
-
-let private nvmeLbafBlockSize (lbaf: int) : int =
-    let ms = lbaf &&& 0xFFFF
-    let lbads = (lbaf >>> 16) &&& 0xFF
-    if lbads < 9 || lbads > 12 || ms <> 0 then 0 else 1 <<< lbads
-
 let private nvmePrpPlan (addr: int64) (bytes: int) : struct (int * int) =
     if (addr &&& 3L) <> 0L || bytes <= 0 then struct (0, 0)
     else
@@ -219,7 +214,7 @@ let private nvmePrpPlan (addr: int64) (bytes: int) : struct (int * int) =
             if pages > 512 then struct (0, 0)
             else struct (first, pages)
 
-// ---- Verbatim pure helpers from os/ahci.fs ----
+// ---- Verbatim pure helpers from drivers/storage/ahci.fs ----
 let private ahciSlotValid (slot: int) (ncs: int) : bool =
     ncs >= 0 && ncs < 32 && slot >= 0 && slot <= ncs
 
@@ -236,7 +231,7 @@ let private ahciIoBoundsOk (lba: int64) (count: int64) (blocks: int64) (maxSecto
     maxSectors > 0 && count >= 1L && count <= int64 maxSectors &&
     lba >= 0L && blocks >= 0L && lba <= blocks && count <= blocks - lba
 
-// ---- Verbatim pure helpers from os/xhci.fs ----
+// ---- Verbatim pure helpers from drivers/usb/xhci.fs ----
 let private CC_SUCCESS = 1
 let private CC_SHORT_PACKET = 13
 let private USB_ESTALL = -32
@@ -461,7 +456,7 @@ let private xhciHidFieldIndex (page: int) (inputFlags: int) (low: int) (high: in
 let private xhciHidReportIdValid (bits: int) (value: int) : bool =
     bits = 0 && value > 0 && value <= 255
 
-// ---- Verbatim pure helpers from os/bt_usb.fs ----
+// ---- Verbatim pure helpers from drivers/usb/bt_usb.fs ----
 let private btHciEventLen (paramLen: int) : int =
     if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen
 
@@ -567,8 +562,8 @@ let private containsBlock (fileRel: string) (block: string) =
     let text = File.ReadAllText(Path.Combine(repoRoot, fileRel)).Replace("\r\n", "\n")
     text.Contains(block.Replace("\r\n", "\n"))
 
-// Verify verbatim source match against os/sdhci.fs and os/hda.fs.
-check "source sync: sdClockEncode" (containsBlock "os/sdhci.fs" """let sdClockEncode (version: int) (baseKhz: int) (targetKhz: int) : int =
+// Verify verbatim source match against drivers/storage/sdhci.fs and drivers/audio/hda.fs.
+check "source sync: sdClockEncode" (containsBlock "drivers/storage/sdhci.fs" """let sdClockEncode (version: int) (baseKhz: int) (targetKhz: int) : int =
     if version < 0 || version > 5 || baseKhz <= 0 || targetKhz <= 0 then -1
     else
         let maxDiv = if version < 2 then 256 else 2046
@@ -582,7 +577,7 @@ check "source sync: sdClockEncode" (containsBlock "os/sdhci.fs" """let sdClockEn
             let half = divisor / 2
             ((half &&& 255) <<< 8) ||| ((half >>> 8) <<< 6) ||| 1""")
 
-check "source sync: sdWaitState" (containsBlock "os/sdhci.fs" """let sdWaitState (status: int) (event: int) : int =
+check "source sync: sdWaitState" (containsBlock "drivers/storage/sdhci.fs" """let sdWaitState (status: int) (event: int) : int =
     if isOnes32 status then -1
     else
         let bits = status &&& (event ||| 0x8080)
@@ -590,19 +585,19 @@ check "source sync: sdWaitState" (containsBlock "os/sdhci.fs" """let sdWaitState
         elif bits = event then 1
         else -1""")
 
-check "source sync: sdOcrReady" (containsBlock "os/sdhci.fs" """let sdOcrReady (ocr: int) (window: int) : bool =
+check "source sync: sdOcrReady" (containsBlock "drivers/storage/sdhci.fs" """let sdOcrReady (ocr: int) (window: int) : bool =
     not (isOnes32 ocr) && ocr &&& 0x80000000 <> 0 && ocr &&& window <> 0""")
 
-check "source sync: sdReadRetryable" (containsBlock "os/sdhci.fs" """let sdReadRetryable (status: int) : bool =
+check "source sync: sdReadRetryable" (containsBlock "drivers/storage/sdhci.fs" """let sdReadRetryable (status: int) : bool =
     not (isOnes32 status) && status &&& 0x00770000 <> 0 && status &&& 0xFF880080 = 0""")
 
-let sdhciText = File.ReadAllText(Path.Combine(repoRoot, "os/sdhci.fs")).Replace("\r\n", "\n")
+let sdhciText = File.ReadAllText(Path.Combine(repoRoot, "drivers/storage/sdhci.fs")).Replace("\r\n", "\n")
 check "sdPowerUp guards R1 and OCR disconnect" (
     sdhciText.Contains("not (isOnes32 r1) && r1 &&& 0x20 <> 0") &&
     sdhciText.Contains("if isOnes32 raw then ok <- false") &&
     sdhciText.Contains("if ok && sdOcrReady ocr window then ocr else 0"))
 
-check "source sync: sdParseCsd" (containsBlock "os/sdhci.fs" """let sdParseCsd (r3: int) (r2: int) (r1: int) (r0: int) (highCapacity: bool) : int64 =
+check "source sync: sdParseCsd" (containsBlock "drivers/storage/sdhci.fs" """let sdParseCsd (r3: int) (r2: int) (r1: int) (r0: int) (highCapacity: bool) : int64 =
     if isOnes32 r3 && isOnes32 r2 && isOnes32 r1 && isOnes32 r0 then 0L
     else
         let format = (r3 >>> 22) &&& 3
@@ -617,11 +612,11 @@ check "source sync: sdParseCsd" (containsBlock "os/sdhci.fs" """let sdParseCsd (
             (int64 size + 1L) <<< (mult + readLen - 7)
         else 0L""")
 
-check "source sync: sdCsdWritable" (containsBlock "os/sdhci.fs" """let sdCsdWritable (r2: int) (r0: int) : bool =
+check "source sync: sdCsdWritable" (containsBlock "drivers/storage/sdhci.fs" """let sdCsdWritable (r2: int) (r0: int) : bool =
     not (isOnes32 r2) && not (isOnes32 r0) &&
     r2 &&& 0x10000 <> 0 && (r0 >>> 14) &&& 15 = 9 && r0 &&& 0x30 = 0""")
 
-check "source sync: sdParseCid" (containsBlock "os/sdhci.fs" """let sdParseCid (r3: int) (r2: int) (r1: int) (r0: int) (mmc: bool) : struct (int * int * int) =
+check "source sync: sdParseCid" (containsBlock "drivers/storage/sdhci.fs" """let sdParseCid (r3: int) (r2: int) (r1: int) (r0: int) (mmc: bool) : struct (int * int * int) =
     if isOnes32 r3 && isOnes32 r2 && isOnes32 r1 && isOnes32 r0 then struct (0, 0, 0)
     elif mmc then
         let mid = (r3 >>> 16) &&& 0xFF
@@ -634,25 +629,25 @@ check "source sync: sdParseCid" (containsBlock "os/sdhci.fs" """let sdParseCid (
         let psn = ((r1 &&& 0xFFFF) <<< 16) ||| ((r0 >>> 16) &&& 0xFFFF)
         struct (mid, oid, psn)""")
 
-check "source sync: hdaCorbNext" (containsBlock "os/hda.fs" """let hdaCorbNext (wpos: int) : int =
+check "source sync: hdaCorbNext" (containsBlock "drivers/audio/hda.fs" """let hdaCorbNext (wpos: int) : int =
     (wpos + 1) &&& 0xFF""")
 
-check "source sync: hdaRirbNext" (containsBlock "os/hda.fs" """let hdaRirbNext (rawWp: int) (rpos: int) : int =
+check "source sync: hdaRirbNext" (containsBlock "drivers/audio/hda.fs" """let hdaRirbNext (rawWp: int) (rpos: int) : int =
     if isOnes32 rawWp || rawWp = 0xFFFF then -2
     else
         let wp = rawWp &&& 0xFF
         let rp = rpos &&& 0xFF
         if wp = rp then -1 else (rp + 1) &&& 0xFF""")
 
-check "source sync: hdaRirbStsClear" (containsBlock "os/hda.fs" """let hdaRirbStsClear (sts: int) : int =
+check "source sync: hdaRirbStsClear" (containsBlock "drivers/audio/hda.fs" """let hdaRirbStsClear (sts: int) : int =
     if isOnes32 sts || sts = 0xFF then 0 else sts &&& 5""")
 
-check "source sync: hdaRingDelta" (containsBlock "os/hda.fs" """let hdaRingDelta (cur: int) (prev: int) (size: int) : int =
+check "source sync: hdaRingDelta" (containsBlock "drivers/audio/hda.fs" """let hdaRingDelta (cur: int) (prev: int) (size: int) : int =
     if size <= 0 || isOnes32 cur || isOnes32 prev then -1
     elif cur < 0 || cur >= size || prev < 0 || prev >= size then -1
     else (cur - prev + size) % size""")
 
-let hdaText = File.ReadAllText(Path.Combine(repoRoot, "os/hda.fs")).Replace("\r\n", "\n")
+let hdaText = File.ReadAllText(Path.Combine(repoRoot, "drivers/audio/hda.fs")).Replace("\r\n", "\n")
 check "hda.fs guards GCTL, RIRBSTS, and LPIB disconnect" (
     hdaText.Contains("if a = 0 || isOnes32 gctl1 then 0") &&
     hdaText.Contains("let next = hdaRirbNext (hdaR16 d hdaRirbWp) d.RirbRpos") &&
@@ -661,7 +656,7 @@ check "hda.fs guards GCTL, RIRBSTS, and LPIB disconnect" (
     hdaText.Contains("let delay = hdaRingDelta pos lpib stRingBytes") &&
     hdaText.Contains("if fifo < 0 || fifo > stRingBytes / 2"))
 
-check "source sync: hdaDecodeConnections" (containsBlock "os/hda.fs" """let hdaDecodeConnections (dest: int[]) count (word: int) bits entries =
+check "source sync: hdaDecodeConnections" (containsBlock "drivers/audio/hda.fs" """let hdaDecodeConnections (dest: int[]) count (word: int) bits entries =
     if entries = 0 then count
     elif (bits <> 8 && bits <> 16) || count < 0 || count >= dest.Length || entries < 0 || entries > 32 / bits then -1
     else
@@ -681,12 +676,12 @@ check "source sync: hdaDecodeConnections" (containsBlock "os/hda.fs" """let hdaD
             i <- i + 1
         n""")
 
-check "source sync: hdaPowerStateMatch" (containsBlock "os/hda.fs" """let hdaPowerStateMatch (raw: int) (target: int) : int =
+check "source sync: hdaPowerStateMatch" (containsBlock "drivers/audio/hda.fs" """let hdaPowerStateMatch (raw: int) (target: int) : int =
     if raw = -1 || (raw &&& 0x100) <> 0 || (target = 0 && (raw &&& 0x400) <> 0) then -1
     elif ((raw >>> 4) &&& 0xF) = (target &&& 0xF) then 1
     else 0""")
 
-check "source sync: hdaPickHeadsetMic" (containsBlock "os/hda.fs" """let hdaPickHeadsetMic (dev: int) (conn: int) (caps: int) : int =
+check "source sync: hdaPickHeadsetMic" (containsBlock "drivers/audio/hda.fs" """let hdaPickHeadsetMic (dev: int) (conn: int) (caps: int) : int =
     if (caps &&& 0x200) <> 0 || conn = 1 then 0
     elif dev = 0xA && conn = 2 then 3   // fixed internal mic
     elif dev = 0xA then 2               // external / combo headset mic jack
@@ -848,38 +843,29 @@ check "source sync: amdViEventIsIrFault" (containsBlock "os/amdvi.fs" """let amd
 check "source sync: amdViIrFaultMatch" (containsBlock "os/amdvi.fs" """let amdViIrFaultMatch (word: int64) (rid: int) : bool =
     amdViEventIsIrFault word && int (word &&& 0xFFFFL) = rid""")
 
-// ---- Source sync for os/nvme.fs ----
-check "source sync: nvmeNextIdx" (containsBlock "os/nvme.fs" """let nvmeNextIdx (idx: int) (depth: int) : int =
+// ---- Source sync for drivers/storage/nvme.fs ----
+check "source sync: nvmeNextIdx" (containsBlock "drivers/storage/nvme.fs" """let nvmeNextIdx (idx: int) (depth: int) : int =
     if depth <= 0 || idx < 0 || idx + 1 >= depth then 0 else idx + 1""")
 
-check "source sync: nvmeNextCq" (containsBlock "os/nvme.fs" """let nvmeNextCq (head: int) (phase: int) (depth: int) : struct (int * int) =
+check "source sync: nvmeNextCq" (containsBlock "drivers/storage/nvme.fs" """let nvmeNextCq (head: int) (phase: int) (depth: int) : struct (int * int) =
     if depth <= 0 || head < 0 then struct (0, phase &&& 1)
     elif head + 1 >= depth then struct (0, (phase &&& 1) ^^^ 1)
     else struct (head + 1, phase &&& 1)""")
 
-check "source sync: nvmeCstsState" (containsBlock "os/nvme.fs" """let nvmeCstsState (st: int) (want: int) : int =
+check "source sync: nvmeCstsState" (containsBlock "drivers/storage/nvme.fs" """let nvmeCstsState (st: int) (want: int) : int =
     if isOnes32 st then -1
     elif (st &&& 1) = (want &&& 1) then 1
     else 0""")
 
-check "source sync: nvmeCstsFatal" (containsBlock "os/nvme.fs" """let nvmeCstsFatal (st: int) : bool =
+check "source sync: nvmeCstsFatal" (containsBlock "drivers/storage/nvme.fs" """let nvmeCstsFatal (st: int) : bool =
     isOnes32 st || (st &&& 2) <> 0""")
 
-check "source sync: nvmeCcDisableAction" (containsBlock "os/nvme.fs" """let nvmeCcDisableAction (cc: int) : int =
+check "source sync: nvmeCcDisableAction" (containsBlock "drivers/storage/nvme.fs" """let nvmeCcDisableAction (cc: int) : int =
     if isOnes32 cc then -1
     elif (cc &&& 1) <> 0 then 1
     else 0""")
 
-check "source sync: nvmeNsFmtIndex" (containsBlock "os/nvme.fs" """let nvmeNsFmtIndex (flbas: int) (nlbaf: int) : int =
-    let fmt = (flbas &&& 0xF) ||| (if nlbaf >= 16 then ((flbas >>> 5) &&& 3) <<< 4 else 0)
-    if nlbaf < 0 || nlbaf > 63 || fmt > nlbaf then -1 else fmt""")
-
-check "source sync: nvmeLbafBlockSize" (containsBlock "os/nvme.fs" """let nvmeLbafBlockSize (lbaf: int) : int =
-    let ms = lbaf &&& 0xFFFF
-    let lbads = (lbaf >>> 16) &&& 0xFF
-    if lbads < 9 || lbads > 12 || ms <> 0 then 0 else 1 <<< lbads""")
-
-check "source sync: nvmePrpPlan" (containsBlock "os/nvme.fs" """let nvmePrpPlan (addr: int64) (bytes: int) : struct (int * int) =
+check "source sync: nvmePrpPlan" (containsBlock "drivers/storage/nvme.fs" """let nvmePrpPlan (addr: int64) (bytes: int) : struct (int * int) =
     if (addr &&& 3L) <> 0L || bytes <= 0 then struct (0, 0)
     else
         let first = 4096 - int (addr &&& 4095L)
@@ -890,24 +876,24 @@ check "source sync: nvmePrpPlan" (containsBlock "os/nvme.fs" """let nvmePrpPlan 
             if pages > 512 then struct (0, 0)
             else struct (first, pages)""")
 
-// ---- Source sync for os/ahci.fs ----
-check "source sync: ahciSlotValid" (containsBlock "os/ahci.fs" """let ahciSlotValid (slot: int) (ncs: int) : bool =
+// ---- Source sync for drivers/storage/ahci.fs ----
+check "source sync: ahciSlotValid" (containsBlock "drivers/storage/ahci.fs" """let ahciSlotValid (slot: int) (ncs: int) : bool =
     ncs >= 0 && ncs < 32 && slot >= 0 && slot <= ncs""")
 
-check "source sync: ahciPrdDbc" (containsBlock "os/ahci.fs" """let ahciPrdDbc (bytes: int) : int =
+check "source sync: ahciPrdDbc" (containsBlock "drivers/storage/ahci.fs" """let ahciPrdDbc (bytes: int) : int =
     if bytes <= 0 || (bytes &&& 1) <> 0 || bytes > 0x400000 then -1
     else (bytes - 1) ||| (1 <<< 31)""")
 
-check "source sync: ahciPrdOk" (containsBlock "os/ahci.fs" """let ahciPrdOk (addr: int64) (bytes: int) (s64: bool) : bool =
+check "source sync: ahciPrdOk" (containsBlock "drivers/storage/ahci.fs" """let ahciPrdOk (addr: int64) (bytes: int) (s64: bool) : bool =
     addr > 0L && (addr &&& 1L) = 0L &&
     bytes > 0 && (bytes &&& 1) = 0 && bytes <= 0x400000 &&
     (s64 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))""")
 
-check "source sync: ahciIoBoundsOk" (containsBlock "os/ahci.fs" """let ahciIoBoundsOk (lba: int64) (count: int64) (blocks: int64) (maxSectors: int) : bool =
+check "source sync: ahciIoBoundsOk" (containsBlock "drivers/storage/ahci.fs" """let ahciIoBoundsOk (lba: int64) (count: int64) (blocks: int64) (maxSectors: int) : bool =
     maxSectors > 0 && count >= 1L && count <= int64 maxSectors &&
     lba >= 0L && blocks >= 0L && lba <= blocks && count <= blocks - lba""")
 
-let ahciText = File.ReadAllText(Path.Combine(repoRoot, "os/ahci.fs")).Replace("\r\n", "\n")
+let ahciText = File.ReadAllText(Path.Combine(repoRoot, "drivers/storage/ahci.fs")).Replace("\r\n", "\n")
 check "ahciPoll guards PxCI and PxTFD disconnect" (
     ahciText.Contains("let ci = portR ps 0x38<regoff>\n        if isOnes32 ci then 0x2FFFF") &&
     ahciText.Contains("if isOnes32 tfd || (tfd &&& 0x21) <> 0"))
@@ -926,46 +912,46 @@ check "amdViCheckDenied guards transient disconnect and unlocks before panic" (
     amdCheckBody.Contains("elif status <> -1L then\n            stopped <- true") &&
     amdCheckBody.IndexOf("spinUnlockK lock") < amdCheckBody.IndexOf("if stopped then kernelPanic"))
 
-// ---- Source sync for os/xhci.fs ----
-check "source sync: trbType/trbSlotId/trbCompCode" (containsBlock "os/xhci.fs" """let trbType (ctrl: int) = (ctrl >>> 10) &&& 0x3F
+// ---- Source sync for drivers/usb/xhci.fs ----
+check "source sync: trbType/trbSlotId/trbCompCode" (containsBlock "drivers/usb/xhci.fs" """let trbType (ctrl: int) = (ctrl >>> 10) &&& 0x3F
 let trbSlotId (ctrl: int) = (ctrl >>> 24) &&& 0xFF
 let trbCompCode (st: int) = (st >>> 24) &&& 0xFF""")
 
-check "source sync: xhciNextTrb" (containsBlock "os/xhci.fs" """let xhciNextTrb (idx: int) (size: int) : struct (int * bool) =
+check "source sync: xhciNextTrb" (containsBlock "drivers/usb/xhci.fs" """let xhciNextTrb (idx: int) (size: int) : struct (int * bool) =
     if size <= 1 || idx < 0 then struct (0, false)
     elif idx + 1 >= size - 1 then struct (0, true)
     else struct (idx + 1, false)""")
 
-check "source sync: xhciNextEvt" (containsBlock "os/xhci.fs" """let xhciNextEvt (idx: int) (cycle: int) (size: int) : struct (int * int) =
+check "source sync: xhciNextEvt" (containsBlock "drivers/usb/xhci.fs" """let xhciNextEvt (idx: int) (cycle: int) (size: int) : struct (int * int) =
     if size <= 0 || idx < 0 then struct (0, cycle &&& 1)
     elif idx + 1 >= size then struct (0, (cycle &&& 1) ^^^ 1)
     else struct (idx + 1, cycle &&& 1)""")
 
-check "source sync: xhciStatusFault" (containsBlock "os/xhci.fs" """let xhciStatusFault (status: int) : bool =
+check "source sync: xhciStatusFault" (containsBlock "drivers/usb/xhci.fs" """let xhciStatusFault (status: int) : bool =
     isOnes32 status || (status &&& 0x1004) <> 0""")
 
-check "source sync: xhciPortIsLost" (containsBlock "os/xhci.fs" """let xhciPortIsLost (status: int) (hasChild: bool) (failed: bool) : bool =
+check "source sync: xhciPortIsLost" (containsBlock "drivers/usb/xhci.fs" """let xhciPortIsLost (status: int) (hasChild: bool) (failed: bool) : bool =
     hasChild && (isOnes32 status || (status &&& 1) = 0 || (status &&& (1 <<< 17)) <> 0 || (status &&& 2) = 0 || failed)""")
 
-check "source sync: xhciPortResetAction" (containsBlock "os/xhci.fs" """let xhciPortResetAction (ps: int) (boot: bool) (forceReset: bool) : int =
+check "source sync: xhciPortResetAction" (containsBlock "drivers/usb/xhci.fs" """let xhciPortResetAction (ps: int) (boot: bool) (forceReset: bool) : int =
     if isOnes32 ps || (ps &&& ((1 <<< 17) ||| 1)) <> 1 then -1
     elif boot || forceReset || (ps &&& 2) = 0 || ((ps >>> 10) &&& 0xF) < 4 then
         if ((ps >>> 10) &&& 0xF) >= 4 then 2 else 1
     else 0""")
 
-check "source sync: xhciPortResetPending" (containsBlock "os/xhci.fs" """let xhciPortResetPending (ps: int) (resetChange: int) : bool =
+check "source sync: xhciPortResetPending" (containsBlock "drivers/usb/xhci.fs" """let xhciPortResetPending (ps: int) (resetChange: int) : bool =
     not (isOnes32 ps) && (ps &&& (resetChange ||| 1 ||| (1 <<< 17))) = 1""")
 
-check "source sync: xhciPortReady" (containsBlock "os/xhci.fs" """let xhciPortReady (ps: int) (resetChange: int) : bool =
+check "source sync: xhciPortReady" (containsBlock "drivers/usb/xhci.fs" """let xhciPortReady (ps: int) (resetChange: int) : bool =
     if isOnes32 ps then false
     else
         let ready = 2 ||| 1 ||| resetChange
         (ps &&& ((1 <<< 17) ||| ready)) = ready""")
 
-check "source sync: xhciBoundary64k" (containsBlock "os/xhci.fs" """let xhciBoundary64k (addr: int64) : int =
+check "source sync: xhciBoundary64k" (containsBlock "drivers/usb/xhci.fs" """let xhciBoundary64k (addr: int64) : int =
     65536 - int (addr &&& 0xFFFFL)""")
 
-check "source sync: xhciBulkTrbCount" (containsBlock "os/xhci.fs" """let xhciBulkTrbCount (addr: int64) (len: int) (zlp: bool) : int =
+check "source sync: xhciBulkTrbCount" (containsBlock "drivers/usb/xhci.fs" """let xhciBulkTrbCount (addr: int64) (len: int) (zlp: bool) : int =
     if len <= 0 then (if zlp then 1 else 0)
     else
         let room = xhciBoundary64k addr
@@ -974,11 +960,11 @@ check "source sync: xhciBulkTrbCount" (containsBlock "os/xhci.fs" """let xhciBul
             else (len - room - 1) / 65536 + 1
         1 + extra + (if zlp then 1 else 0)""")
 
-check "source sync: xhciBulkChunkLen" (containsBlock "os/xhci.fs" """let xhciBulkChunkLen (addr: int64) (remaining: int) : int =
+check "source sync: xhciBulkChunkLen" (containsBlock "drivers/usb/xhci.fs" """let xhciBulkChunkLen (addr: int64) (remaining: int) : int =
     if remaining <= 0 then 0
     else min remaining (xhciBoundary64k addr)""")
 
-check "source sync: xhciTdSize" (containsBlock "os/xhci.fs" """let xhciTdSize (totalLen: int) (posAfter: int) (maxPacket: int) (last: bool) : int =
+check "source sync: xhciTdSize" (containsBlock "drivers/usb/xhci.fs" """let xhciTdSize (totalLen: int) (posAfter: int) (maxPacket: int) (last: bool) : int =
     if last || maxPacket <= 0 || totalLen <= 0 then 0
     else
         let packets = (totalLen - 1) / maxPacket + 1
@@ -988,7 +974,7 @@ check "source sync: xhciTdSize" (containsBlock "os/xhci.fs" """let xhciTdSize (t
         elif rem > 31 then 31
         else rem""")
 
-let xhciText = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+let xhciText = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
 check "xhciControlXfer guards TRB_STOP_EP and TRB_SET_TR_DEQUEUE disconnect" (
     xhciText.Contains("if cc = XHCI_CC_GONE then") &&
     xhciText.Contains("if stopped = XHCI_CC_GONE || xhciDisconnected hc then") &&
@@ -1002,7 +988,7 @@ check "usbMscBulk guards TRB_STOP_EP disconnect" (
     xhciText.Contains("if stopped = XHCI_CC_GONE then") &&
     xhciText.Contains("if cc = XHCI_CC_GONE then USB_EGONE else -1"))
 
-check "source sync: usbCcStatus" (containsBlock "os/xhci.fs" """let usbCcStatus (cc: int) =
+check "source sync: usbCcStatus" (containsBlock "drivers/usb/xhci.fs" """let usbCcStatus (cc: int) =
     if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
     elif cc = 6 then USB_ESTALL
     elif cc = 0 then USB_ETIMEDOUT
@@ -1439,32 +1425,32 @@ check "xhciTdSize: last=0, clamp 31, unaligned split, ZLP, invalid mps, overflow
     xhciTdSize Int32.MaxValue 0 512 false = 31)
 
 // ---- Wave 9: xHCI endpoint-state/disconnect & BT HCI/ACL framing source sync ----
-check "source sync: xhciEpReadyAction" (containsBlock "os/xhci.fs" """let xhciEpReadyAction (epState: int) (needsDequeue: bool) (disconnected: bool) : int =
+check "source sync: xhciEpReadyAction" (containsBlock "drivers/usb/xhci.fs" """let xhciEpReadyAction (epState: int) (needsDequeue: bool) (disconnected: bool) : int =
     if disconnected then -1
     elif epState = 2 then 1
     elif epState = 3 && needsDequeue then 2
     elif epState = 1 || epState = 3 then 0
     else -2""")
 
-check "source sync: xhciEpStopAction" (containsBlock "os/xhci.fs" """let xhciEpStopAction (epState: int) (disconnected: bool) : int =
+check "source sync: xhciEpStopAction" (containsBlock "drivers/usb/xhci.fs" """let xhciEpStopAction (epState: int) (disconnected: bool) : int =
     if disconnected then -1
     elif epState = 2 then 1
     elif epState = 3 then 2
     elif epState = 1 then 3
     else -2""")
 
-check "source sync: xhciEpPostStopAction" (containsBlock "os/xhci.fs" """let xhciEpPostStopAction (stopCc: int) (epStateAfter: int) (disconnected: bool) : int =
+check "source sync: xhciEpPostStopAction" (containsBlock "drivers/usb/xhci.fs" """let xhciEpPostStopAction (stopCc: int) (epStateAfter: int) (disconnected: bool) : int =
     if disconnected then -1
     elif stopCc = CC_SUCCESS then 2
     elif epStateAfter = 2 then 1
     elif stopCc = 19 && epStateAfter = 3 then 2
     else 0""")
 
-check "source sync: xhciEpCmdStatus" (containsBlock "os/xhci.fs" """let xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
+check "source sync: xhciEpCmdStatus" (containsBlock "drivers/usb/xhci.fs" """let xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
     if disconnected || cc = XHCI_CC_GONE then USB_EGONE
     else usbCcStatus cc""")
 
-let xhciTextW9 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+let xhciTextW9 = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
 check "xhci.fs guards usbClsSetDequeue/ResetEp/EpReady/Stop/HubService on disconnect" (
     xhciTextW9.Contains("if disconnected || not (dmaBufValid ring) then") &&
     xhciTextW9.Contains("let action = xhciEpReadyAction ep.epState needsDequeue disconnected") &&
@@ -1473,39 +1459,39 @@ check "xhci.fs guards usbClsSetDequeue/ResetEp/EpReady/Stop/HubService on discon
     xhciTextW9.Contains("usbClsDone m (xhciEpCmdStatus cc gone)") &&
     xhciTextW9.Contains("if xhciDisconnected hc then\n                        kWrDeadline state sampleOffset deadlineNever\n                        dev.failed <- 1"))
 
-let xhciRecText = File.ReadAllText(Path.Combine(repoRoot, "os/xhci_recovery.fs")).Replace("\r\n", "\n")
+let xhciRecText = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci_recovery.fs")).Replace("\r\n", "\n")
 check "xhci_recovery.fs guards READ CAPACITY against all-ones disconnect" (
     xhciRecText.Contains("require (not (isOnes32 capLast) && not (isOnes32 capBytes)) \"USB recovery capacity disconnected\""))
 
-check "source sync: btHciEventLen" (containsBlock "os/bt_usb.fs" """let btHciEventLen (paramLen: int) : int =
+check "source sync: btHciEventLen" (containsBlock "drivers/usb/bt_usb.fs" """let btHciEventLen (paramLen: int) : int =
     if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen""")
 
-check "source sync: btHciCmdLenValid" (containsBlock "os/bt_usb.fs" """let btHciCmdLenValid (paramLen: int) (maxCmdBytes: int) : bool =
+check "source sync: btHciCmdLenValid" (containsBlock "drivers/usb/bt_usb.fs" """let btHciCmdLenValid (paramLen: int) (maxCmdBytes: int) : bool =
     paramLen >= 0 && paramLen <= 255 && 3 + paramLen <= maxCmdBytes""")
 
-check "source sync: btHciCmdReplyValid" (containsBlock "os/bt_usb.fs" """let btHciCmdReplyValid (code: int) (n: int) : bool =
+check "source sync: btHciCmdReplyValid" (containsBlock "drivers/usb/bt_usb.fs" """let btHciCmdReplyValid (code: int) (n: int) : bool =
     if code = 0x0E then n >= 5 && n <= 257
     elif code = 0x0F then n = 6
     else true""")
 
-check "source sync: btAclFrameLen" (containsBlock "os/bt_usb.fs" """let btAclFrameLen (aclLen: int) (maxBytes: int) : int =
+check "source sync: btAclFrameLen" (containsBlock "drivers/usb/bt_usb.fs" """let btAclFrameLen (aclLen: int) (maxBytes: int) : int =
     if aclLen < 0 then -1
     else
         let total = 4 + aclLen
         if total > maxBytes then -1 else total""")
 
-check "source sync: btAclHandleMatch" (containsBlock "os/bt_usb.fs" """let btAclHandleMatch (rawHandle: int) (expected: int) : bool =
+check "source sync: btAclHandleMatch" (containsBlock "drivers/usb/bt_usb.fs" """let btAclHandleMatch (rawHandle: int) (expected: int) : bool =
     expected <> 0 && (rawHandle &&& 0xDFFF) = (expected &&& 0xFFF)""")
 
-check "source sync: btL2capFrameValid" (containsBlock "os/bt_usb.fs" """let btL2capFrameValid (totalLen: int) (l2capLen: int) : bool =
+check "source sync: btL2capFrameValid" (containsBlock "drivers/usb/bt_usb.fs" """let btL2capFrameValid (totalLen: int) (l2capLen: int) : bool =
     totalLen >= 8 && l2capLen >= 0 && l2capLen = totalLen - 8""")
 
-check "source sync: btL2capSigAdvance" (containsBlock "os/bt_usb.fs" """let btL2capSigAdvance (pos: int) (sigLen: int) (totalLen: int) : int =
+check "source sync: btL2capSigAdvance" (containsBlock "drivers/usb/bt_usb.fs" """let btL2capSigAdvance (pos: int) (sigLen: int) (totalLen: int) : int =
     if pos < 8 || sigLen < 0 || pos + 4 > totalLen then -1
     elif sigLen > totalLen - (pos + 4) then -1
     else pos + 4 + sigLen""")
 
-check "source sync: btVoiceFrameValid" (containsBlock "os/bt_usb.fs" """let btVoiceFrameValid (payloadLen: int) (maxVoiceBytes: int) : bool =
+check "source sync: btVoiceFrameValid" (containsBlock "drivers/usb/bt_usb.fs" """let btVoiceFrameValid (payloadLen: int) (maxVoiceBytes: int) : bool =
     payloadLen >= 0 && payloadLen <= maxVoiceBytes""")
 
 // ---- Wave 9: xHCI endpoint-state / post-stop / cmd-status edge cases ----
@@ -1626,21 +1612,21 @@ check "btVoiceFrameValid: 0..48 valid, >48 or negative rejected" (
     not (btVoiceFrameValid -1 48))
 
 // ---- Wave 10: BT firmware / TLV / WMT / DDC source sync ----
-check "source sync: btIntelTlvAdvance" (containsBlock "os/bt_usb.fs" """let btIntelTlvAdvance (pos: int) (size: int) (total: int) : int =
+check "source sync: btIntelTlvAdvance" (containsBlock "drivers/usb/bt_usb.fs" """let btIntelTlvAdvance (pos: int) (size: int) (total: int) : int =
     if pos < 1 || size < 0 || total < 2 || pos > total - 2 then -1
     elif size > total - (pos + 2) then -1
     else pos + 2 + size""")
 
-check "source sync: btIntelVersionResult" (containsBlock "os/bt_usb.fs" """let btIntelVersionResult (valid: bool) (pos: int) (total: int) (cnvi: int) (cnvr: int) (mode: int) (secure: int) : int =
+check "source sync: btIntelVersionResult" (containsBlock "drivers/usb/bt_usb.fs" """let btIntelVersionResult (valid: bool) (pos: int) (total: int) (cnvi: int) (cnvr: int) (mode: int) (secure: int) : int =
     if not valid || pos <> total then USB_EPROTO
     elif (cnvi &&& 0x0FFF) <> 0x0400 || (cnvr &&& 0x0FFF) <> 0x0410 then -95
     elif mode = 3 || (mode = 1 && secure = 0) then mode
     else -95""")
 
-check "source sync: btIntelImageHeaderValid" (containsBlock "os/bt_usb.fs" """let btIntelImageHeaderValid (size: int) (rsaType: int) (ecdsaVer: int) (ecdsaType: int) : bool =
+check "source sync: btIntelImageHeaderValid" (containsBlock "drivers/usb/bt_usb.fs" """let btIntelImageHeaderValid (size: int) (rsaType: int) (ecdsaVer: int) (ecdsaType: int) : bool =
     size > 964 && rsaType = 0x00010000 && ecdsaVer = 6 && ecdsaType = 0x00020000""")
 
-check "source sync: btIntelImageCmdLen" (containsBlock "os/bt_usb.fs" """let btIntelImageCmdLen (pos: int) (head: int) (paramLen: int) (size: int) : int =
+check "source sync: btIntelImageCmdLen" (containsBlock "drivers/usb/bt_usb.fs" """let btIntelImageCmdLen (pos: int) (head: int) (paramLen: int) (size: int) : int =
     if pos < 964 || head < 964 || head > pos || pos >= size || size - pos < 3 then -1
     elif paramLen < 0 || paramLen > 255 then -1
     else
@@ -1648,17 +1634,17 @@ check "source sync: btIntelImageCmdLen" (containsBlock "os/bt_usb.fs" """let btI
         if len > size - pos || pos - head > 252 - len then -1
         else len""")
 
-check "source sync: btIntelDdcEntryLen" (containsBlock "os/bt_usb.fs" """let btIntelDdcEntryLen (lenByte: int) (pos: int) (size: int) : int =
+check "source sync: btIntelDdcEntryLen" (containsBlock "drivers/usb/bt_usb.fs" """let btIntelDdcEntryLen (lenByte: int) (pos: int) (size: int) : int =
     if pos < 0 || pos >= size || lenByte < 0 || lenByte > 255 then -1
     else
         let n = 1 + lenByte
         if n < 3 || n > 255 || n > size - pos then -1
         else n""")
 
-check "source sync: btMtkWmtExpectedLen" (containsBlock "os/bt_usb.fs" """let btMtkWmtExpectedLen (op: int) : int =
+check "source sync: btMtkWmtExpectedLen" (containsBlock "drivers/usb/bt_usb.fs" """let btMtkWmtExpectedLen (op: int) : int =
     if op = 6 then 9 else 7""")
 
-check "source sync: btMtkWmtReplyStatus" (containsBlock "os/bt_usb.fs" """let btMtkWmtReplyStatus (op: int) (n: int) (evt: int) (evtLen: int) (wmtFlag: int) (wmtOp: int) (wmtLen: int) (b6: int) (b7: int) (b8: int) : int =
+check "source sync: btMtkWmtReplyStatus" (containsBlock "drivers/usb/bt_usb.fs" """let btMtkWmtReplyStatus (op: int) (n: int) (evt: int) (evtLen: int) (wmtFlag: int) (wmtOp: int) (wmtLen: int) (b6: int) (b7: int) (b8: int) : int =
     let expected = btMtkWmtExpectedLen op
     if n = 0 then USB_ETIMEDOUT
     elif n < 0 then n
@@ -1667,64 +1653,64 @@ check "source sync: btMtkWmtReplyStatus" (containsBlock "os/bt_usb.fs" """let bt
         if b7 = 4 && b8 = 4 then 0 else USB_EPROTO
     else b6""")
 
-check "source sync: btMtkImageSectionsValid" (containsBlock "os/bt_usb.fs" """let btMtkImageSectionsValid (size: int) (sections: int) : bool =
+check "source sync: btMtkImageSectionsValid" (containsBlock "drivers/usb/bt_usb.fs" """let btMtkImageSectionsValid (size: int) (sections: int) : bool =
     size >= 96 && sections > 0 && sections <= (size - 96) / 64""")
 
-check "source sync: btMtkImageSectionValid" (containsBlock "os/bt_usb.fs" """let btMtkImageSectionValid (size: int) (sections: int) (off: int) (count: int) : bool =
+check "source sync: btMtkImageSectionValid" (containsBlock "drivers/usb/bt_usb.fs" """let btMtkImageSectionValid (size: int) (sections: int) (off: int) (count: int) : bool =
     if not (btMtkImageSectionsValid size sections) || count < 0 then false
     elif count = 0 then true
     else
         let dataStart = 96 + sections * 64
         off >= dataStart && off <= size && count <= size - off""")
 
-check "source sync: btMtkImageChunkFlag" (containsBlock "os/bt_usb.fs" """let btMtkImageChunkFlag (pos: int) (chunkLen: int) (count: int) : int =
+check "source sync: btMtkImageChunkFlag" (containsBlock "drivers/usb/bt_usb.fs" """let btMtkImageChunkFlag (pos: int) (chunkLen: int) (count: int) : int =
     if pos = 0 then 1
     elif chunkLen = count - pos then 3
     else 2""")
 
 // ---- Wave 10: xHCI disconnect + descriptor / endpoint / MSC source sync ----
-check "source sync: xhciWaitResult" (containsBlock "os/xhci.fs" """let xhciWaitResult (found: bool) (cc: int) (gone: bool) : int =
+check "source sync: xhciWaitResult" (containsBlock "drivers/usb/xhci.fs" """let xhciWaitResult (found: bool) (cc: int) (gone: bool) : int =
     if found then cc
     elif gone then XHCI_CC_GONE
     else XHCI_CC_TIMEOUT""")
 
-check "source sync: xhciEp0MaxPacket" (containsBlock "os/xhci.fs" """let xhciEp0MaxPacket (spd: int) =
+check "source sync: xhciEp0MaxPacket" (containsBlock "drivers/usb/xhci.fs" """let xhciEp0MaxPacket (spd: int) =
     if spd = XSPEED_LOW then 8
     elif spd = XSPEED_FULL then 8
     elif spd = XSPEED_HIGH then 64
     elif spd = XSPEED_SUPER then 512
     else 64""")
 
-check "source sync: xhciDciFromAddr" (containsBlock "os/xhci.fs" """let xhciDciFromAddr (addr: int) : int =
+check "source sync: xhciDciFromAddr" (containsBlock "drivers/usb/xhci.fs" """let xhciDciFromAddr (addr: int) : int =
     (addr &&& 15) * 2 + ((addr >>> 7) &&& 1)""")
 
-check "source sync: xhciDescStepValid" (containsBlock "os/xhci.fs" """let xhciDescStepValid (pos: int) (len: int) (cfgLen: int) : bool =
+check "source sync: xhciDescStepValid" (containsBlock "drivers/usb/xhci.fs" """let xhciDescStepValid (pos: int) (len: int) (cfgLen: int) : bool =
     pos >= 0 && len >= 2 && cfgLen >= 0 && pos <= cfgLen && len <= cfgLen - pos""")
 
-check "source sync: xhciEpDescValid" (containsBlock "os/xhci.fs" """let xhciEpDescValid (dci: int) (xferType: int) (packet: int) (addMask: int) (occupied: bool) (dropping: bool) : bool =
+check "source sync: xhciEpDescValid" (containsBlock "drivers/usb/xhci.fs" """let xhciEpDescValid (dci: int) (xferType: int) (packet: int) (addMask: int) (occupied: bool) (dropping: bool) : bool =
     if dci < 2 || dci > 31 || xferType <= 0 || xferType > 3 || (packet <= 0 && xferType <> 1) then false
     else
         let flag = 1 <<< dci
         (addMask &&& flag) = 0 && (not occupied || dropping)""")
 
-check "source sync: xhciSsEpCompValid" (containsBlock "os/xhci.fs" """let xhciSsEpCompValid (burst: int) (mult: int) (periodic: bool) (esit: int) (packet: int) : bool =
+check "source sync: xhciSsEpCompValid" (containsBlock "drivers/usb/xhci.fs" """let xhciSsEpCompValid (burst: int) (mult: int) (periodic: bool) (esit: int) (packet: int) : bool =
     burst >= 0 && burst <= 15 && mult >= 0 && mult <= 2 &&
     (not periodic || (packet > 0 && esit > 0 && esit <= packet * (burst + 1) * (mult + 1)))""")
 
-check "source sync: xhciFsEp0PacketValid" (containsBlock "os/xhci.fs" """let xhciFsEp0PacketValid (packet: int) : bool =
+check "source sync: xhciFsEp0PacketValid" (containsBlock "drivers/usb/xhci.fs" """let xhciFsEp0PacketValid (packet: int) : bool =
     packet = 8 || packet = 16 || packet = 32 || packet = 64""")
 
-check "source sync: xhciHubDescValid" (containsBlock "os/xhci.fs" """let xhciHubDescValid (descType: int) (ports: int) (packet: int) (maxPorts: int) : bool =
+check "source sync: xhciHubDescValid" (containsBlock "drivers/usb/xhci.fs" """let xhciHubDescValid (descType: int) (ports: int) (packet: int) (maxPorts: int) : bool =
     descType = USB_DESC_HUB && ports > 0 && ports <= maxPorts && packet >= ports / 8 + 1""")
 
-check "source sync: xhciStringDescLenValid" (containsBlock "os/xhci.fs" """let xhciStringDescLenValid (len: int) (descType: int) (minLen: int) (maxLen: int) : bool =
+check "source sync: xhciStringDescLenValid" (containsBlock "drivers/usb/xhci.fs" """let xhciStringDescLenValid (len: int) (descType: int) (minLen: int) (maxLen: int) : bool =
     descType = 3 && len >= minLen && len <= maxLen && (len &&& 1) = 0""")
 
-check "source sync: usbMscCswValid" (containsBlock "os/xhci.fs" """let usbMscCswValid (cswCc: int) (sigVal: int) (cswTag: int) (expectedTag: int) (status: int) (dataCc: int) (residue: int) : bool =
+check "source sync: usbMscCswValid" (containsBlock "drivers/usb/xhci.fs" """let usbMscCswValid (cswCc: int) (sigVal: int) (cswTag: int) (expectedTag: int) (status: int) (dataCc: int) (residue: int) : bool =
     cswCc = CC_SUCCESS && sigVal = CSW_SIG && cswTag = expectedTag && status >= 0 && status <= 1 &&
     (status <> 0 || (dataCc = CC_SUCCESS && residue = 0))""")
 
-check "source sync: xhciMscCapacityValid" (containsBlock "os/xhci.fs" """let xhciMscCapacityValid (lastLba: int64) (blockSize: int) : bool =
+check "source sync: xhciMscCapacityValid" (containsBlock "drivers/usb/xhci.fs" """let xhciMscCapacityValid (lastLba: int64) (blockSize: int) : bool =
     lastLba >= 0L && lastLba < 4294967295L && blockSize >= 512 && blockSize <= 65536 && blockSize % 512 = 0""")
 
 // ---- Wave 10: BT firmware / TLV / WMT / DDC edge cases ----
@@ -1900,7 +1886,7 @@ check "usbMscCswValid & xhciMscCapacityValid: signature/tag/status/residue/disco
     not (xhciMscCapacityValid 100L 131072))
 
 // ---- Wave 11: xHCI XHCI_CC_GONE propagation guards & usbTabletLayout pure helpers ----
-let xhciTextW11 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+let xhciTextW11 = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
 check "xhci.fs propagates XHCI_CC_GONE in xhciAddressDevice, usbClsConfigure, usbClsBindSlot, and usbHubService" (
     xhciTextW11.Contains("if addrCc = XHCI_CC_GONE || xhciDisconnected hc then\n                putS \"[XHCI] Addr disconnected\\n\"\n                xhciFailSlot hc slot") &&
     xhciTextW11.Contains("cc <- xhciCommand hc (dmaLo32 dma) (dmaHi32 dma) 0 TRB_CONFIGURE_EP (slot <<< 24)\n            if cc = XHCI_CC_GONE then xhciFailSlot hc slot\n            else usbClsDrainEvents hc ()") &&
@@ -1911,33 +1897,33 @@ check "xhci.fs propagates XHCI_CC_GONE in xhciAddressDevice, usbClsConfigure, us
     xhciTextW11.Contains("if deqCc = XHCI_CC_GONE then gone <- true") &&
     xhciTextW11.Contains("if ready && not gone then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)"))
 
-check "source sync: xhciHidItemLen" (containsBlock "os/xhci.fs" """let xhciHidItemLen (prefix: int) (pos: int) (length: int) : int =
+check "source sync: xhciHidItemLen" (containsBlock "drivers/usb/xhci.fs" """let xhciHidItemLen (prefix: int) (pos: int) (length: int) : int =
     let bytes = prefix &&& 3
     if prefix = 0xFE || bytes = 3 || pos < 0 || length < 0 || pos >= length || bytes > length - pos - 1 then -1
     else bytes""")
 
-check "source sync: xhciHidSignExtend" (containsBlock "os/xhci.fs" """let xhciHidSignExtend (value: int) (bytes: int) : int =
+check "source sync: xhciHidSignExtend" (containsBlock "drivers/usb/xhci.fs" """let xhciHidSignExtend (value: int) (bytes: int) : int =
     if bytes > 0 && bytes <= 2 && value >= (1 <<< (8 * bytes - 1)) then value - (1 <<< (8 * bytes))
     else value""")
 
-check "source sync: xhciHidInputValid" (containsBlock "os/xhci.fs" """let xhciHidInputValid (depth: int) (width: int) (count: int) (bits: int) (packet: int) : bool =
+check "source sync: xhciHidInputValid" (containsBlock "drivers/usb/xhci.fs" """let xhciHidInputValid (depth: int) (width: int) (count: int) (bits: int) (packet: int) : bool =
     depth > 0 && width > 0 && width <= 16 && count > 0 && packet > 0 && packet <= 0x0FFFFFFF &&
     bits >= 0 && bits <= 8 * packet && count <= (8 * packet - bits) / width""")
 
-check "source sync: xhciHidUsageAt" (containsBlock "os/xhci.fs" """let xhciHidUsageAt (i: int) (locals: int) (usageAtI: int) (usageLast: int) (usageMin: int) (usageMax: int) : int =
+check "source sync: xhciHidUsageAt" (containsBlock "drivers/usb/xhci.fs" """let xhciHidUsageAt (i: int) (locals: int) (usageAtI: int) (usageLast: int) (usageMin: int) (usageMax: int) : int =
     if i < locals then usageAtI
     elif i >= 0 && usageMin >= 0 && usageMax >= usageMin then
         if i >= usageMax - usageMin then usageMax else usageMin + i
     elif locals > 0 then usageLast
     else -1""")
 
-check "source sync: xhciHidFieldIndex" (containsBlock "os/xhci.fs" """let xhciHidFieldIndex (page: int) (inputFlags: int) (low: int) (high: int) (width: int) (usage: int) : int =
+check "source sync: xhciHidFieldIndex" (containsBlock "drivers/usb/xhci.fs" """let xhciHidFieldIndex (page: int) (inputFlags: int) (low: int) (high: int) (width: int) (usage: int) : int =
     if page = 1 && (inputFlags &&& 4) = 0 && high > low && (usage = 0x30 || usage = 0x31) then usage - 0x30
     elif page = 1 && (inputFlags &&& 4) <> 0 && usage = 0x38 && low < 0 then 2
     elif page = 9 && width = 1 && usage >= 1 && usage <= 5 then usage + 2
     else -1""")
 
-check "source sync: xhciHidReportIdValid" (containsBlock "os/xhci.fs" """let xhciHidReportIdValid (bits: int) (value: int) : bool =
+check "source sync: xhciHidReportIdValid" (containsBlock "drivers/usb/xhci.fs" """let xhciHidReportIdValid (bits: int) (value: int) : bool =
     bits = 0 && value > 0 && value <= 255""")
 
 check "xhciHidItemLen: 0/1/2-byte items, rejects long item 0xFE, 4-byte code 3, truncation, bad indices" (
@@ -2006,17 +1992,17 @@ check "xhciHidReportIdValid: requires bits=0 and 1..255" (
     not (xhciHidReportIdValid 0 -1))
 
 // ---- Wave 12: hubInitPending sentinel separation, XHCI_CC_GONE hub propagation, usbClsEpContext & usbHubControl ----
-let xhciTextW12 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+let xhciTextW12 = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
 
-check "source sync: xhciEpCtxOffset" (containsBlock "os/xhci.fs" """let xhciEpCtxOffset (dci: int) (ctxSize: int) : int =
+check "source sync: xhciEpCtxOffset" (containsBlock "drivers/usb/xhci.fs" """let xhciEpCtxOffset (dci: int) (ctxSize: int) : int =
     if dci < 1 || dci > 31 || (ctxSize <> 32 && ctxSize <> 64) then -1
     else dci * ctxSize""")
 
-check "source sync: xhciHubControlResult" (containsBlock "os/xhci.fs" """let xhciHubControlResult (cc: int) (resetCc: int) : int =
+check "source sync: xhciHubControlResult" (containsBlock "drivers/usb/xhci.fs" """let xhciHubControlResult (cc: int) (resetCc: int) : int =
     if cc = 6 && resetCc = XHCI_CC_GONE then XHCI_CC_GONE
     else cc""")
 
-check "source sync: xhciHubDebounceAction" (containsBlock "os/xhci.fs" """let xhciHubDebounceAction (cutoffPassed: bool) (statusOk: bool) (statusGone: bool) (changed: bool) (level: int) (prevLevel: int) (clearOk: bool) (clearGone: bool) (stablePassed: bool) : int =
+check "source sync: xhciHubDebounceAction" (containsBlock "drivers/usb/xhci.fs" """let xhciHubDebounceAction (cutoffPassed: bool) (statusOk: bool) (statusGone: bool) (changed: bool) (level: int) (prevLevel: int) (clearOk: bool) (clearGone: bool) (stablePassed: bool) : int =
     if cutoffPassed then 3
     elif statusGone then XHCI_CC_GONE
     elif not statusOk then 4
@@ -2040,13 +2026,13 @@ check "xhci.fs separates hubInitPending: bool from dev.hubEvent = -1 sentinel" (
     not (xhciTextW12.Contains("event = -1")))
 
 check "xhci.fs usbHubControl/usbClsCtrl/usbClsServe do not discard XHCI_CC_GONE or disconnect on EP0 control" (
-    containsBlock "os/xhci.fs" """let private usbEp0CtrlResult (hc: Controller) (slot: int) (cc: int) =
+    containsBlock "drivers/usb/xhci.fs" """let private usbEp0CtrlResult (hc: Controller) (slot: int) (cc: int) =
     let finalCc = if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1) else cc
     if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
         xhciFailSlot hc slot
         XHCI_CC_GONE
     else finalCc""" &&
-    containsBlock "os/xhci.fs" """let private usbHubControl (hc: Controller) slot bm request value index len buf =
+    containsBlock "drivers/usb/xhci.fs" """let private usbHubControl (hc: Controller) slot bm request value index len buf =
     usbEp0CtrlResult hc slot (xhciControlXfer hc slot bm request value index len buf (bm >>> 7))""" &&
     xhciTextW12.Contains("let cc = usbEp0CtrlResult hc slot (xhciControlXfer hc slot bm rq value index len dmaData dir)") &&
     xhciTextW12.Contains("cc2 <- usbEp0CtrlResult hc slot cc2"))
@@ -2104,15 +2090,15 @@ check "xhciHubDebounceAction: cutoff, disconnect, error, clear failure, edge res
     xhciHubDebounceAction false true false false 1 1 true false false = 0)
 
 // ---- Wave 13: XHCI_CC_GONE propagation in xhciTabletReport, usbSetIdle, xhciBuiltinDevice & usbClsProbe ----
-let xhciTextW13 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+let xhciTextW13 = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
 
-check "source sync: xhciHidCtrlAction" (containsBlock "os/xhci.fs" """let xhciHidCtrlAction (cc: int) (disconnected: bool) : int =
+check "source sync: xhciHidCtrlAction" (containsBlock "drivers/usb/xhci.fs" """let xhciHidCtrlAction (cc: int) (disconnected: bool) : int =
     if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
     elif cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 1
     elif cc = 6 then 2
     else 0""")
 
-check "source sync: xhciHidBindAllowed" (containsBlock "os/xhci.fs" """let xhciHidBindAllowed (kind: int) (protoCc: int) (idleCc: int) (disconnected: bool) : bool =
+check "source sync: xhciHidBindAllowed" (containsBlock "drivers/usb/xhci.fs" """let xhciHidBindAllowed (kind: int) (protoCc: int) (idleCc: int) (disconnected: bool) : bool =
     if disconnected || protoCc = XHCI_CC_GONE || idleCc = XHCI_CC_GONE then false
     elif kind = 5 then true
     elif kind = 1 || kind = 2 then protoCc = CC_SUCCESS
@@ -2191,13 +2177,13 @@ check "xhci HID probe composition: stall+reset-gone propagates XHCI_CC_GONE and 
     not (xhciHidBindAllowed 1 CC_SUCCESS stallWhileDisconnected true))
 
 // ---- Wave 14: TRB_CONFIGURE_EP, usbClsProbe, xhciProbePort & hub/root sibling-scan XHCI_CC_GONE propagation ----
-let xhciTextW14 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+let xhciTextW14 = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
 
-check "source sync: xhciConfigureEpResult" (containsBlock "os/xhci.fs" """let xhciConfigureEpResult (cc: int) (disconnected: bool) : int =
+check "source sync: xhciConfigureEpResult" (containsBlock "drivers/usb/xhci.fs" """let xhciConfigureEpResult (cc: int) (disconnected: bool) : int =
     if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
     else cc""")
 
-check "source sync: xhciUsbClsProbeAction" (containsBlock "os/xhci.fs" """let xhciUsbClsProbeAction (cc: int) (disconnected: bool) (allowShort: bool) : int =
+check "source sync: xhciUsbClsProbeAction" (containsBlock "drivers/usb/xhci.fs" """let xhciUsbClsProbeAction (cc: int) (disconnected: bool) (allowShort: bool) : int =
     if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
     elif cc = CC_SUCCESS || (allowShort && cc = CC_SHORT_PACKET) then 1
     else 0""")
@@ -2287,7 +2273,7 @@ check "xhci W14 composition: usbClsProbe gone skips builtin probe and stops sibl
     simulateScan [| CC_SUCCESS; XHCI_CC_GONE; CC_SUCCESS; CC_SUCCESS |] = struct (true, 2) &&
     simulateScan [| 0; CC_SUCCESS; 0 |] = struct (false, 3))
 
-// ---- Wave 15: stateful disconnect/stall simulation matching W13/W14 os/xhci.fs invariants ----
+// ---- Wave 15: stateful disconnect/stall simulation matching W13/W14 drivers/usb/xhci.fs invariants ----
 type private SimState =
     { mutable SlotFailed: bool
       mutable HidBound: bool
@@ -2565,7 +2551,7 @@ check "w17 sim: EP0 stall reset re-checks xhciDisconnected after non-gone reset 
 
 // ---- Wave 18: usbClsSetDequeue CC_SUCCESS disconnect race, unified usbEp0CtrlResult, and hub non-stall disconnect ----
 check "w18 source sync: usbClsSetDequeue re-checks xhciDisconnected even on CC_SUCCESS" (
-    containsBlock "os/xhci.fs" """        if cc = CC_SUCCESS && dci >= 2 then
+    containsBlock "drivers/usb/xhci.fs" """        if cc = CC_SUCCESS && dci >= 2 then
             let at = usbCeIf key
             kWr32 hc.usbCeTable at (kRd32 hc.usbCeTable at &&& ~~~usbCeNeedsDequeue)
         if cc = XHCI_CC_GONE || xhciDisconnected hc then
@@ -2680,7 +2666,7 @@ check "w18 sim: usbEp0CtrlResult handles non-stall and stall disconnect uniforml
 
 // ---- Wave 19: SET_INTERFACE CC_SUCCESS disconnect guard, unified HID usbEp0CtrlResult, and hub reset-timeout disconnect ----
 check "w19 source sync: usbClsServe SET_INTERFACE CC_SUCCESS re-checks xhciDisconnected before committing altOff" (
-    containsBlock "os/xhci.fs" """            let mutable cc2 = xhciControlXfer hc slot 1 11 alt ifnum 0 kptrNull 0
+    containsBlock "drivers/usb/xhci.fs" """            let mutable cc2 = xhciControlXfer hc slot 1 11 alt ifnum 0 kptrNull 0
             if cc2 = CC_SUCCESS then
                 if xhciDisconnected hc then
                     xhciFailSlot hc slot
@@ -2690,23 +2676,23 @@ check "w19 source sync: usbClsServe SET_INTERFACE CC_SUCCESS re-checks xhciDisco
                 cc2 <- usbEp0CtrlResult hc slot cc2""")
 
 check "w19 source sync: xhciTabletReport and xhciBuiltinDevice unify EP0 stall reset onto usbEp0CtrlResult" (
-    let xhciTextW19 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+    let xhciTextW19 = File.ReadAllText(Path.Combine(repoRoot, "drivers/usb/xhci.fs")).Replace("\r\n", "\n")
     let hubCtrlResCalls =
         xhciTextW19.Split('\n')
         |> Array.filter (fun l -> l.Contains("xhciHubControlResult ") && not (l.TrimStart().StartsWith("let xhciHubControlResult ")))
     hubCtrlResCalls.Length = 1 &&
     hubCtrlResCalls.[0].Trim() = "let finalCc = if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1) else cc" &&
-    containsBlock "os/xhci.fs" """        elif action = 2 then
+    containsBlock "drivers/usb/xhci.fs" """        elif action = 2 then
             struct (None, usbEp0CtrlResult hc slot cc = XHCI_CC_GONE)""" &&
-    containsBlock "os/xhci.fs" """                                    if protoAction = XHCI_CC_GONE then XHCI_CC_GONE
+    containsBlock "drivers/usb/xhci.fs" """                                    if protoAction = XHCI_CC_GONE then XHCI_CC_GONE
                                     elif protoAction = 2 then usbEp0CtrlResult hc slot rawProto
                                     else rawProto""" &&
-    containsBlock "os/xhci.fs" """                                    if idleAction = XHCI_CC_GONE then XHCI_CC_GONE
+    containsBlock "drivers/usb/xhci.fs" """                                    if idleAction = XHCI_CC_GONE then XHCI_CC_GONE
                                     elif idleAction = 2 then usbEp0CtrlResult hc slot rawIdle
                                     else rawIdle""")
 
 check "w19 source sync: usbHubFinishPort reset-timeout exit propagates XHCI_CC_GONE on disconnect" (
-    containsBlock "os/xhci.fs" """                                if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
+    containsBlock "drivers/usb/xhci.fs" """                                if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
                             else xhciStatusOrGone hc slot
                 else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
@@ -2826,29 +2812,29 @@ check "w19 sim: usbHubFinishPort reset-timeout exit returns XHCI_CC_GONE on disc
 
 // ---- Wave 20: harden remaining unconditional else CC_SUCCESS exits in hub/root enumeration ----
 check "w20 source sync: xhciStatusOrGone helper defined cleanly" (
-    containsBlock "os/xhci.fs" """let private xhciStatusOrGone (hc: Controller) (slot: int) =
+    containsBlock "drivers/usb/xhci.fs" """let private xhciStatusOrGone (hc: Controller) (slot: int) =
     if xhciDisconnected hc then
         xhciFailSlot hc slot
         XHCI_CC_GONE
     else CC_SUCCESS""")
 
 check "w20 source sync: usbHubFinishPort guards resetReqCc error and non-connected/non-vacant exits" (
-    containsBlock "os/xhci.fs" """        let resetReqCc = usbHubPortFeatureCc hc slot 3 4 port
+    containsBlock "drivers/usb/xhci.fs" """        let resetReqCc = usbHubPortFeatureCc hc slot 3 4 port
         if resetReqCc = XHCI_CC_GONE then XHCI_CC_GONE
         elif resetReqCc <> CC_SUCCESS then xhciStatusOrGone hc slot""" &&
-    containsBlock "os/xhci.fs" """                            else xhciStatusOrGone hc slot
+    containsBlock "drivers/usb/xhci.fs" """                            else xhciStatusOrGone hc slot
                 else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
 
 check "w20 source sync: usbHubScanPort guards clearConnCc, removeTree, and statusCc non-gone exits" (
-    containsBlock "os/xhci.fs" """                        else xhciStatusOrGone hc slot
+    containsBlock "drivers/usb/xhci.fs" """                        else xhciStatusOrGone hc slot
                 else usbHubFinishPort hc slot port status vacant
             else xhciStatusOrGone hc slot
         else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
 
 check "w20 source sync: xhciScanRoot guards trailing else exits with xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """            elif isOnes32 ps then XHCI_CC_GONE
+    containsBlock "drivers/usb/xhci.fs" """            elif isOnes32 ps then XHCI_CC_GONE
             else xhciStatusOrGone hc child
         else xhciStatusOrGone hc child
     else xhciStatusOrGone hc child""")
@@ -2969,17 +2955,17 @@ check "w20 sim: xhciScanRoot trailing else exits propagate XHCI_CC_GONE and fail
 
 // ---- Wave 21: close remaining hub/root CC_SUCCESS exits and fold usbHubFinishPort onto xhciStatusOrGone ----
 check "w21 source sync: usbHubDebounce action=4 fails closed via xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """    elif action = 4 then
+    containsBlock "drivers/usb/xhci.fs" """    elif action = 4 then
         kWrDeadline state 0<bytes> deadlineNever
         xhciStatusOrGone hc slot""")
 
 check "w21 source sync: usbHubScanPort debounce-arming exit fails closed via xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """                            kWrDeadline debounce sampleOffset (deadlineEarliest (kRdDeadline debounce sampleOffset) firstPortSample)
+    containsBlock "drivers/usb/xhci.fs" """                            kWrDeadline debounce sampleOffset (deadlineEarliest (kRdDeadline debounce sampleOffset) firstPortSample)
                             xhciStatusOrGone hc slot
                         else xhciStatusOrGone hc slot""")
 
 check "w21 source sync: xhciScanRoot not-connected and settle-arming exits fail closed via xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """        if not connected then
+    containsBlock "drivers/usb/xhci.fs" """        if not connected then
             hc.rootSettle.[port] <- struct (deadlineNever, false)
             xhciStatusOrGone hc child
         elif not boot && (changed || lost || (child = 0 && deadlineIsNever settle)) then
@@ -2987,7 +2973,7 @@ check "w21 source sync: xhciScanRoot not-connected and settle-arming exits fail 
             xhciStatusOrGone hc child""")
 
 check "w21 source sync: usbHubFinishPort folds post-recovery and reset-timeout exits onto xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """                                if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
+    containsBlock "drivers/usb/xhci.fs" """                                if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
                             else xhciStatusOrGone hc slot
                 else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
@@ -3130,14 +3116,14 @@ check "w21 sim: usbHubFinishPort post-recovery and reset-timeout exits fail hub 
 
 // ---- Wave 22: fold remaining hub/root probeCc and isOnes32 disconnect exits onto xhciStatusOrGone ----
 check "w22 source sync: usbHubFinishPort folds probeCc exit onto xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """                                let probeCc = xhciProbePort hc slot port speed
+    containsBlock "drivers/usb/xhci.fs" """                                let probeCc = xhciProbePort hc slot port speed
                                 if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
                             else xhciStatusOrGone hc slot
                 else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
 
 check "w22 source sync: xhciScanRoot folds probeCc, recovered, and ps exits onto xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """                    if speed > 0 && xhciPortReady recovered 0 then
+    containsBlock "drivers/usb/xhci.fs" """                    if speed > 0 && xhciPortReady recovered 0 then
                         let probeCc = xhciProbePort hc 0 port speed
                         if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc child
                     elif isOnes32 recovered then XHCI_CC_GONE
@@ -3260,7 +3246,7 @@ check "w22 sim: xhciScanRoot probeCc, recovered, and ps exits propagate XHCI_CC_
 
 // ---- Wave 23: close remaining hub/probe else-CC_SUCCESS and bare-CC_SUCCESS disconnect exits ----
 check "w23 source sync: xhciProbePort fails slot on descriptor-fail disconnect and folds trailing exit onto xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """    elif not (xhciDeviceDescriptor hc slot) then
+    containsBlock "drivers/usb/xhci.fs" """    elif not (xhciDeviceDescriptor hc slot) then
         if (xhciDevice hc slot).failed <> 0 then XHCI_CC_GONE
         elif xhciDisconnected hc then
             xhciFailSlot hc slot
@@ -3274,13 +3260,13 @@ check "w23 source sync: xhciProbePort fails slot on descriptor-fail disconnect a
         else xhciStatusOrGone hc slot""")
 
 check "w23 source sync: usbHubClearPortChanges fails closed via xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """    for feature = 17 to 20 do
+    containsBlock "drivers/usb/xhci.fs" """    for feature = 17 to 20 do
         if not gone && status &&& (1 <<< feature) <> 0 then
             if usbHubPortFeatureCc hc slot 1 feature port = XHCI_CC_GONE then gone <- true
     if gone then XHCI_CC_GONE else xhciStatusOrGone hc slot""")
 
 check "w23 source sync: usbHubDebounce folds action=3, action=1, and else exits onto xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """    if action = 3 then
+    containsBlock "drivers/usb/xhci.fs" """    if action = 3 then
         // Don't consume any late change; a new indication can start a fresh
         // debounce window, but this one cannot authorize a reset.
         kWrDeadline state 0<bytes> deadlineNever
@@ -3309,13 +3295,13 @@ check "w23 source sync: usbHubDebounce folds action=3, action=1, and else exits 
         xhciStatusOrGone hc slot""")
 
 check "w23 source sync: usbHubScanPort folds active-debounce exit onto xhciStatusOrGone" (
-    containsBlock "os/xhci.fs" """                        else xhciStatusOrGone hc slot
+    containsBlock "drivers/usb/xhci.fs" """                        else xhciStatusOrGone hc slot
                 else usbHubFinishPort hc slot port status vacant
             else xhciStatusOrGone hc slot
         else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
 
-check "w23 source sync: only provably non-masking else CC_SUCCESS sites remain in os/xhci.fs" (
+check "w23 source sync: only provably non-masking else CC_SUCCESS sites remain in drivers/usb/xhci.fs" (
     let hits =
         xhciTextW14.Split('\n')
         |> Array.choose (fun line ->
@@ -3326,10 +3312,10 @@ check "w23 source sync: only provably non-masking else CC_SUCCESS sites remain i
     hits.[2] = "else CC_SUCCESS" && // usbHubDebounce clearCc (ignored when cutoffPassed || not changed)
     hits.[3] = "let clearConnCc = if changed then usbHubPortFeatureCc hc slot 1 16 port else CC_SUCCESS" &&
     not (xhciTextW14.Contains("if gone then XHCI_CC_GONE else CC_SUCCESS")) &&
-    containsBlock "os/xhci.fs" """    let clearCc =
+    containsBlock "drivers/usb/xhci.fs" """    let clearCc =
         if not cutoffPassed && changed then usbHubPortFeatureCc hc slot 1 16 port
         else CC_SUCCESS""" &&
-    containsBlock "os/xhci.fs" """                            let disconnected = xhciDisconnected hc
+    containsBlock "drivers/usb/xhci.fs" """                            let disconnected = xhciDisconnected hc
                             if disconnected || protoCc = XHCI_CC_GONE || idleCc = XHCI_CC_GONE then""")
 
 check "w23 sim: xhciProbePort descriptor-fail and trailing probe exits fail slot on disconnect" (
@@ -3484,7 +3470,7 @@ check "w23 sim: usbHubScanPort active-debounce exit fails hub slot on disconnect
 
 // ---- Wave 24: harden timeout cleanup, SET_INTERFACE restore, hub re-arm, and class bind on disconnect ----
 check "w24 source sync: xhciControlXfer guards EP0 ring validity and post-dequeue disconnect" (
-    containsBlock "os/xhci.fs" """                let idx = slot * 32 + dci
+    containsBlock "drivers/usb/xhci.fs" """                let idx = slot * 32 + dci
                 let ring = xhciTrGet hc idx 0 * 1<dmabuf>
                 if not (dmaBufValid ring) then
                     xhciFailSlot hc slot
@@ -3512,10 +3498,10 @@ check "w24 source sync: xhciControlXfer guards EP0 ring validity and post-dequeu
                         cc""")
 
 check "w24 source sync: usbClsServe propagates XHCI_CC_GONE from SET_INTERFACE restore" (
-    containsBlock "os/xhci.fs" "                    let restored = usbClsConfigure hc slot ifnum previous\n                    if restored = XHCI_CC_GONE then cc2 <- XHCI_CC_GONE\n                    elif restored <> CC_SUCCESS then\n                        putS \"[USB] failed to restore interface after SET_INTERFACE error\\n\"")
+    containsBlock "drivers/usb/xhci.fs" "                    let restored = usbClsConfigure hc slot ifnum previous\n                    if restored = XHCI_CC_GONE then cc2 <- XHCI_CC_GONE\n                    elif restored <> CC_SUCCESS then\n                        putS \"[USB] failed to restore interface after SET_INTERFACE error\\n\"")
 
 check "w24 source sync: usbHubService re-checks disconnect before arming and guards ring validity" (
-    containsBlock "os/xhci.fs" """                if xhciDisconnected hc then gone <- true
+    containsBlock "drivers/usb/xhci.fs" """                if xhciDisconnected hc then gone <- true
                 kWrDeadline state sampleOffset (if gone then deadlineNever else earliestHubSample)
                 if gone then dev.failed <- 1
                 elif initPending || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
@@ -3523,7 +3509,7 @@ check "w24 source sync: usbHubService re-checks disconnect before arming and gua
                     if xhciDisconnected hc then
                         kWrDeadline state sampleOffset deadlineNever
                         dev.failed <- 1""" &&
-    containsBlock "os/xhci.fs" """                            let mutable ready = ep.epState = 1 && dmaBufValid ring
+    containsBlock "drivers/usb/xhci.fs" """                            let mutable ready = ep.epState = 1 && dmaBufValid ring
                             if ep.epState = 2 && dmaBufValid ring then
                                 let resetCc = xhciCommand hc 0 0 0 TRB_RESET_EP flags
                                 if resetCc = XHCI_CC_GONE then gone <- true
@@ -3538,7 +3524,7 @@ check "w24 source sync: usbHubService re-checks disconnect before arming and gua
                                 dev.failed <- 1""")
 
 check "w24 source sync: usbMscBulk guards epCtx null and re-checks disconnect on timeout exits" (
-    containsBlock "os/xhci.fs" """        else
+    containsBlock "drivers/usb/xhci.fs" """        else
             let epCtx = usbClsEpContext hc slot dci
             if kIsNull epCtx then
                 xhciFailSlot hc slot
@@ -3574,7 +3560,7 @@ check "w24 source sync: usbMscBulk guards epCtx null and re-checks disconnect on
                 else cc""")
 
 check "w24 source sync: usbClsBindSlot re-checks disconnect on configure success and before notice" (
-    containsBlock "os/xhci.fs" """            if cc = CC_SUCCESS && not (xhciDisconnected hc) then usbClsSet hc slot 7 1
+    containsBlock "drivers/usb/xhci.fs" """            if cc = CC_SUCCESS && not (xhciDisconnected hc) then usbClsSet hc slot 7 1
             else
                 if cc = CC_SUCCESS then xhciFailSlot hc slot
                 putS "[USB] class endpoint configuration failed slot="
@@ -3735,7 +3721,7 @@ let private hdaSdSrstOk (ctl: int) (wantSet: bool) : bool =
     ctl <> 0xFF && not (isOnes32 ctl) && ((ctl &&& 1) <> 0) = wantSet
 
 check "w25 source sync: ahciPortStart guards CR timeout and disconnect" (
-    containsBlock "os/ahci.fs" """let ahciPortStart (ps: KPtr) =
+    containsBlock "drivers/storage/ahci.fs" """let ahciPortStart (ps: KPtr) =
     if ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us> = 0 then 0
     else
         let cmd = portR ps 0x18<regoff>
@@ -3745,27 +3731,27 @@ check "w25 source sync: ahciPortStart guards CR timeout and disconnect" (
             1""")
 
 check "w25 source sync: ahciRecover guards PxCMD/PxSCTL disconnect and checks ahciPortStart" (
-    containsBlock "os/ahci.fs" """    let cmd = portR ps 0x18<regoff>
+    containsBlock "drivers/storage/ahci.fs" """    let cmd = portR ps 0x18<regoff>
     let sctl = portR ps 0x2C<regoff>
     if isOnes32 cmd || isOnes32 sctl then false
     else
         portW ps 0x18<regoff> (cmd ||| 0x10)
         let ctl = sctl &&& ~~~0xF""" &&
-    containsBlock "os/ahci.fs" "        if ready then ahciPortStart ps = 1 else false")
+    containsBlock "drivers/storage/ahci.fs" "        if ready then ahciPortStart ps = 1 else false")
 
 check "w25 source sync: ahciPortInit guards PxCMD disconnect and checks ahciPortStart" (
-    containsBlock "os/ahci.fs" """        let cmdInit = portR ps 0x18<regoff>
+    containsBlock "drivers/storage/ahci.fs" """        let cmdInit = portR ps 0x18<regoff>
         let identified =
             if isOnes32 cmdInit then
                 ahciPortLog ps "controller disconnected during port init\n"
                 false""" &&
-    containsBlock "os/ahci.fs" """                        if ahciPortStart ps = 0 then
+    containsBlock "drivers/storage/ahci.fs" """                        if ahciPortStart ps = 0 then
                             ahciPortLog ps "port failed to start\n"
                             false""" &&
-    containsBlock "os/ahci.fs" "            if ahciPortCanStop cmdInit (portR ps 0x18<regoff>) && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unused port\"")
+    containsBlock "drivers/storage/ahci.fs" "            if ahciPortCanStop cmdInit (portR ps 0x18<regoff>) && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unused port\"")
 
 check "w25 source sync: ahciSetupIrq guards GHC disconnect before and after msiProgram" (
-    containsBlock "os/ahci.fs" """        if isOnes32 (hbaR h 0x04<regoff>) then
+    containsBlock "drivers/storage/ahci.fs" """        if isOnes32 (hbaR h 0x04<regoff>) then
             ahciLog h "controller disconnected during IRQ setup\n"
         else
             let w = irqWaitAlloc ()
@@ -3781,64 +3767,64 @@ check "w25 source sync: ahciSetupIrq guards GHC disconnect before and after msiP
                     hbaW h 0x04<regoff> (ghc ||| 2)""")
 
 check "w25 source sync: ahciInitHba guards CAP/VS/PI disconnect before and after reset" (
-    containsBlock "os/ahci.fs" """    let cap = hbaR h 0x00<regoff>
+    containsBlock "drivers/storage/ahci.fs" """    let cap = hbaR h 0x00<regoff>
     if isOnes32 cap then
         ahciLog h "controller disconnected\n"
         0""" &&
-    containsBlock "os/ahci.fs" """    let vs = hbaR h 0x10<regoff>
+    containsBlock "drivers/storage/ahci.fs" """    let vs = hbaR h 0x10<regoff>
     let pi0 = hbaR h 0x0C<regoff>
     if isOnes32 vs || isOnes32 pi0 then
         ahciLog h "controller disconnected\n"
         0""" &&
-    containsBlock "os/ahci.fs" """        let pi = hbaR h 0x0C<regoff>
+    containsBlock "drivers/storage/ahci.fs" """        let pi = hbaR h 0x0C<regoff>
         if isOnes32 pi then
             ahciLog h "controller disconnected after reset\n"
             0""")
 
 check "w25 source sync: ahciPowerRestore guards PxCMD and GHC disconnect" (
-    containsBlock "os/ahci.fs" """    let pcmd = portR ps 0x18<regoff>
+    containsBlock "drivers/storage/ahci.fs" """    let pcmd = portR ps 0x18<regoff>
     if isOnes32 pcmd then kernelPanic "AHCI S3 controller disconnected"
     portW ps 0x18<regoff> (pcmd ||| 0x6)""" &&
-    containsBlock "os/ahci.fs" """    let ghc = hbaR h 0x04<regoff>
+    containsBlock "drivers/storage/ahci.fs" """    let ghc = hbaR h 0x04<regoff>
     if isOnes32 ghc || isOnes32 (hbaR h 0x08<regoff>) then kernelPanic "AHCI S3 controller disconnected"
     hbaW h 0x08<regoff> (-1)
     hbaW h 0x04<regoff> (ghc ||| 2)""")
 
 check "w25 source sync: hdaCorbRstOk and hdaSetupCorbRirb timeout/disconnect guards" (
-    containsBlock "os/hda.fs" """let hdaCorbRstOk (rp: int) (wantSet: bool) : bool =
+    containsBlock "drivers/audio/hda.fs" """let hdaCorbRstOk (rp: int) (wantSet: bool) : bool =
     rp <> 0xFFFF && not (isOnes32 rp) && ((rp &&& 0x8000) <> 0) = wantSet""" &&
-    containsBlock "os/hda.fs" "        if not (hdaCorbRstOk rp true) then 0" &&
-    containsBlock "os/hda.fs" "            if not (hdaCorbRstOk rp false) then 0")
+    containsBlock "drivers/audio/hda.fs" "        if not (hdaCorbRstOk rp true) then 0" &&
+    containsBlock "drivers/audio/hda.fs" "            if not (hdaCorbRstOk rp false) then 0")
 
 check "w25 source sync: hdaSdSrstOk and stStart timeout/disconnect guards" (
-    containsBlock "os/hda.fs" """let hdaSdSrstOk (ctl: int) (wantSet: bool) : bool =
+    containsBlock "drivers/audio/hda.fs" """let hdaSdSrstOk (ctl: int) (wantSet: bool) : bool =
     ctl <> 0xFF && not (isOnes32 ctl) && ((ctl &&& 1) <> 0) = wantSet""" &&
-    containsBlock "os/hda.fs" """    if regRd8 b sdCtl = 0xFF then
+    containsBlock "drivers/audio/hda.fs" """    if regRd8 b sdCtl = 0xFF then
         stFlushFill d s
         -19""" &&
-    containsBlock "os/hda.fs" """    if not (hdaSdSrstOk ctl true) then
+    containsBlock "drivers/audio/hda.fs" """    if not (hdaSdSrstOk ctl true) then
         stFlushFill d s
         if ctl = 0xFF then -19 else -110""" &&
-    containsBlock "os/hda.fs" """    if not (hdaSdSrstOk ctl false) then
+    containsBlock "drivers/audio/hda.fs" """    if not (hdaSdSrstOk ctl false) then
         stFlushFill d s
         if ctl = 0xFF then -19 else -110""")
 
 check "w25 source sync: hdaWireInterrupt frees IrqWait on msiProgram failure and hdaProc guards hdaIntctl" (
-    containsBlock "os/hda.fs" """        if msiProgram b (irqWaitVector w) bspLapicId then
+    containsBlock "drivers/audio/hda.fs" """        if msiProgram b (irqWaitVector w) bspLapicId then
             pciIntxDisable b
             WaitIrq w
         else
             irqWaitFree w true |> ignore
             Never""" &&
-    containsBlock "os/hda.fs" """        if not (isOnes32 (hdaR32 d hdaIntctl)) then
+    containsBlock "drivers/audio/hda.fs" """        if not (isOnes32 (hdaR32 d hdaIntctl)) then
             hdaW32 d hdaIntctl 0xC0000000""")
 
 check "w25 source sync: nvmeSubmit guards bs <= 0 and overflow-safe max transfer check" (
-    containsBlock "os/nvme.fs" """        let bs = kRd64 p (REQ_AUX * 1<bytes>)
+    containsBlock "drivers/storage/nvme.fs" """        let bs = kRd64 p (REQ_AUX * 1<bytes>)
         if bs <= 0L || bs > 2147483647L || not (nvmeIoCountValid cnt (ncGet c NC_MAXB) (int bs)) then ok <- 0""")
 
 check "w25 source sync: usbMscBulk validates ring before single/multi-TRB submit" (
-    containsBlock "os/xhci.fs" """            let key = slot * 32 + dci
+    containsBlock "drivers/usb/xhci.fs" """            let key = slot * 32 + dci
             let ring = usbCeRing hc slot dci
             if not (dmaBufValid ring) then
                 xhciFailSlot hc slot
@@ -3968,73 +3954,72 @@ let private xhciCapHeaderValid (capLen: int) (hcsParams1: int) (dbOff: int) (rts
     (dbOff &&& ~~~3) >= capLen && (rtsOff &&& ~~~0x1F) >= capLen
 
 check "w26 source sync: ahciLogicalSectorSize and ahciIdentify" (
-    containsBlock "os/ahci.fs" """let ahciLogicalSectorSize (w106: int) (wordsPerSec: int) : int =
+    containsBlock "drivers/storage/ahci.fs" """let ahciLogicalSectorSize (w106: int) (wordsPerSec: int) : int =
     if (w106 &&& 0xC000) = 0x4000 && (w106 &&& 0x1000) <> 0 then
         if wordsPerSec <= 0 || wordsPerSec > 0x3FFFFFFF then 0 else wordsPerSec * 2
     else 512""" &&
-    containsBlock "os/ahci.fs" "            let lss = ahciLogicalSectorSize w106 (kRd32 buf 234<bytes>)")
+    containsBlock "drivers/storage/ahci.fs" "            let lss = ahciLogicalSectorSize w106 (kRd32 buf 234<bytes>)")
 
 check "w26 source sync: ahciRecover guards PxSERR write on disconnect" (
-    containsBlock "os/ahci.fs" "        if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)")
+    containsBlock "drivers/storage/ahci.fs" "        if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)")
 
 check "w26 source sync: ahciPowerStart guards CAP and PI disconnect" (
-    containsBlock "os/ahci.fs" """    let cap = hbaR h 0<regoff>
+    containsBlock "drivers/storage/ahci.fs" """    let cap = hbaR h 0<regoff>
     if isOnes32 cap then kernelPanic "S3 AHCI controller disconnected"
     ahSet h AH_S64 ((cap >>> 31) &&& 1)""" &&
-    containsBlock "os/ahci.fs" """    let pi = hbaR h 0x0C<regoff>
+    containsBlock "drivers/storage/ahci.fs" """    let pi = hbaR h 0x0C<regoff>
     if isOnes32 pi then kernelPanic "S3 AHCI controller disconnected"
     ahSet h AH_PI pi""")
 
 check "w26 source sync: nvmeCapDisconnected used in nvmeIdCtrl and nvmeInitCtrl" (
-    containsBlock "os/nvme.fs" """let nvmeCapDisconnected (cap: int64) : bool =
+    containsBlock "drivers/storage/nvme.fs" """let nvmeCapDisconnected (cap: int64) : bool =
     isOnes32 (int cap) || isOnes32 (int (cap >>> 32))""" &&
-    containsBlock "os/nvme.fs" """        let cap = nvmeR64 c 0
+    containsBlock "drivers/storage/nvme.fs" """        let cap = nvmeR64 c 0
         if nvmeCapDisconnected cap then
             nvmeLog c "controller disconnected during Identify Controller\n"
             0""" &&
-    containsBlock "os/nvme.fs" """let nvmeInitCtrl (c: KPtr) (test: bool) =
-    let cap = nvmeR64 c 0
+    containsBlock "drivers/storage/nvme.fs" """    let cap = nvmeR64 c 0
     if nvmeCapDisconnected cap then
         nvmeLog c "controller disconnected\n"
         0""")
 
 check "w26 source sync: nvmeAdmin short-circuits on CFS or disconnect" (
-    containsBlock "os/nvme.fs" """let nvmeAdmin (c: KPtr) (opc: int) (nsid: int) (prp1: DmaAddr) (cdw10: int) (cdw11: int) =
+    containsBlock "drivers/storage/nvme.fs" """let nvmeAdmin (c: KPtr) (opc: int) (nsid: int) (prp1: DmaAddr) (cdw10: int) (cdw11: int) =
     if nvmeCfs c <> 0 then
         ncSet c NC_ADMIN_BAD 1
         -1""")
 
 check "w26 source sync: hdaRingStopped and hdaGcapValid helpers and call sites" (
-    containsBlock "os/hda.fs" """let hdaRingStopped (ctl: int) : bool =
+    containsBlock "drivers/audio/hda.fs" """let hdaRingStopped (ctl: int) : bool =
     ctl <> 0xFF && not (isOnes32 ctl) && (ctl &&& 2) = 0""" &&
-    containsBlock "os/hda.fs" """let hdaGcapValid (gcap: int) : bool =
+    containsBlock "drivers/audio/hda.fs" """let hdaGcapValid (gcap: int) : bool =
     gcap <> 0xFFFF && not (isOnes32 gcap) && ((gcap >>> 8) &&& 0xFF) <> 0""" &&
-    containsBlock "os/hda.fs" "        if not (hdaRingStopped cctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaCorbSize)) then 0" &&
-    containsBlock "os/hda.fs" "                if not (hdaRingStopped rctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaRirbSize)) then\n                    hdaStopEngines d ()\n                    0" &&
-    containsBlock "os/hda.fs" "            let stopped = hdaRingStopped ctl" &&
-    containsBlock "os/hda.fs" "    if not (hdaGcapValid gcap) then")
+    containsBlock "drivers/audio/hda.fs" "        if not (hdaRingStopped cctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaCorbSize)) then 0" &&
+    containsBlock "drivers/audio/hda.fs" "                if not (hdaRingStopped rctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaRirbSize)) then\n                    hdaStopEngines d ()\n                    0" &&
+    containsBlock "drivers/audio/hda.fs" "            let stopped = hdaRingStopped ctl" &&
+    containsBlock "drivers/audio/hda.fs" "    if not (hdaGcapValid gcap) then")
 
 check "w26 source sync: xhciBiosHandoff guards 0xFF wait and all-ones USBLEGCTLSTS" (
-    containsBlock "os/xhci.fs" """            let mutable owned = regRd8 cap 2<regoff>
+    containsBlock "drivers/usb/xhci.fs" """            let mutable owned = regRd8 cap 2<regoff>
             while not (deadlinePassed deadline) && owned <> 0xFF && (owned &&& 1) <> 0 do
                 cpuRelax ()
                 owned <- regRd8 cap 2<regoff>
             if owned <> 0xFF then""" &&
-    containsBlock "os/xhci.fs" """                let ctl = regRd32 cap 4<regoff>
+    containsBlock "drivers/usb/xhci.fs" """                let ctl = regRd32 cap 4<regoff>
                 if not (isOnes32 ctl) then
                     let keep = ctl &&& ((7 <<< 1) ||| (0xFF <<< 5) ||| (7 <<< 17))
                     regWr32 cap 4<regoff> (keep ||| (7 <<< 29))""")
 
 check "w26 source sync: xhciCapHeaderValid and xhciInit check" (
-    containsBlock "os/xhci.fs" """let xhciCapHeaderValid (capLen: int) (hcsParams1: int) (dbOff: int) (rtsOff: int) : bool =
+    containsBlock "drivers/usb/xhci.fs" """let xhciCapHeaderValid (capLen: int) (hcsParams1: int) (dbOff: int) (rtsOff: int) : bool =
     let maxSlots = hcsParams1 &&& 0xFF
     let maxPorts = (hcsParams1 >>> 24) &&& 0xFF
     capLen >= 0x20 && maxSlots > 0 && maxPorts > 0 &&
     (dbOff &&& ~~~3) >= capLen && (rtsOff &&& ~~~0x1F) >= capLen""" &&
-    containsBlock "os/xhci.fs" "    if not (xhciCapHeaderValid capLen hcsParams1 dbOff rtsOff) then\n        failwith \"xhci: invalid capability header\"")
+    containsBlock "drivers/usb/xhci.fs" "    if not (xhciCapHeaderValid capLen hcsParams1 dbOff rtsOff) then\n        failwith \"xhci: invalid capability header\"")
 
 check "w26 source sync: xhciControlXfer validates EP0 ring before submit" (
-    containsBlock "os/xhci.fs" """    let dci = 1
+    containsBlock "drivers/usb/xhci.fs" """    let dci = 1
     let ring0 = usbCeRing hc slot dci
     if not (dmaBufValid ring0) then
         xhciFailSlot hc slot
@@ -4160,13 +4145,6 @@ let private ahciDmaBaseValid (addr: int64) (align: int64) : bool =
     not (isOnes32 (int addr)) && not (isOnes32 (int (addr >>> 32))) &&
     (addr &&& (align - 1L)) = 0L
 
-let private nvmeMaxTransferBytes (mpsMinShift: int) (mdts: int) (limit: int) : int =
-    if limit <= 0 || mpsMinShift < 0 || mpsMinShift > 15 || mdts < 0 then 0
-    elif mdts = 0 || mdts >= 20 - mpsMinShift then limit
-    else
-        let mx = 4096L <<< (mpsMinShift + mdts)
-        if mx > int64 limit then limit else int mx
-
 let private hdaStatestsMask (raw: int) (resetOk: bool) : int =
     if not resetOk || raw = 0xFFFF || isOnes32 raw then 0 else raw &&& 0x7FFF
 
@@ -4178,48 +4156,40 @@ let private xhciClsEventTrbIdx (ringValid: bool) (ringBase: int64) (evtPtr: int6
         else int (pos >>> 4)
 
 check "w27 source sync: ahciDmaBaseValid helper and S3 PxCLB/PxFB validation" (
-    containsBlock "os/ahci.fs" """let ahciDmaBaseValid (addr: int64) (align: int64) : bool =
+    containsBlock "drivers/storage/ahci.fs" """let ahciDmaBaseValid (addr: int64) (align: int64) : bool =
     addr > 0L && align > 0L && (align &&& (align - 1L)) = 0L &&
     not (isOnes32 (int addr)) && not (isOnes32 (int (addr >>> 32))) &&
     (addr &&& (align - 1L)) = 0L""" &&
-    containsBlock "os/ahci.fs" "    let clbRaw = regRd64Halves regs 0<regoff>\n    let fbRaw = regRd64Halves regs 8<regoff>\n    if not (ahciDmaBaseValid clbRaw 1024L) || not (ahciDmaBaseValid fbRaw 256L) then\n        kernelPanic \"AHCI S3 invalid DMA base\"")
+    containsBlock "drivers/storage/ahci.fs" "    let clbRaw = regRd64Halves regs 0<regoff>\n    let fbRaw = regRd64Halves regs 8<regoff>\n    if not (ahciDmaBaseValid clbRaw 1024L) || not (ahciDmaBaseValid fbRaw 256L) then\n        kernelPanic \"AHCI S3 invalid DMA base\"")
 
 check "w27 source sync: ahciPortInit, ahciPowerRestore, and ahciPowerIo guards" (
-    containsBlock "os/ahci.fs" "        if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)\n        if not (isOnes32 (portR ps 0x10<regoff>)) then portW ps 0x10<regoff> (-1)" &&
-    containsBlock "os/ahci.fs" "        let ieCur = if identified && (not queued || fifo <> 0) then portR ps 0x14<regoff> else -1\n        if identified && (not queued || fifo <> 0) && not (isOnes32 ieCur) then" &&
-    containsBlock "os/ahci.fs" "            if fifo <> 0 then ringFree fifo" &&
-    containsBlock "os/ahci.fs" "    if isOnes32 (portR ps 0x14<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"" &&
-    containsBlock "os/ahci.fs" "            if not (ahciPrdOk (dmaRaw addr) (int ahciSectorBytes) true) then BDEV_EINVAL")
+    containsBlock "drivers/storage/ahci.fs" "        if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)\n        if not (isOnes32 (portR ps 0x10<regoff>)) then portW ps 0x10<regoff> (-1)" &&
+    containsBlock "drivers/storage/ahci.fs" "        let ieCur = if identified && (not queued || fifo <> 0) then portR ps 0x14<regoff> else -1\n        if identified && (not queued || fifo <> 0) && not (isOnes32 ieCur) then" &&
+    containsBlock "drivers/storage/ahci.fs" "            if fifo <> 0 then ringFree fifo" &&
+    containsBlock "drivers/storage/ahci.fs" "    if isOnes32 (portR ps 0x14<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"" &&
+    containsBlock "drivers/storage/ahci.fs" "            if not (ahciPrdOk (dmaRaw addr) (int ahciSectorBytes) true) then BDEV_EINVAL")
 
-check "w27 source sync: nvmeMaxTransferBytes, nvmeAddNs maxBlk, and nvmeReap CQ doorbell guard" (
-    containsBlock "os/nvme.fs" """let nvmeMaxTransferBytes (mpsMinShift: int) (mdts: int) (limit: int) : int =
-    if limit <= 0 || mpsMinShift < 0 || mpsMinShift > 15 || mdts < 0 then 0
-    elif mdts = 0 || mdts >= 20 - mpsMinShift then limit
-    else
-        let mx = 4096L <<< (mpsMinShift + mdts)
-        if mx > int64 limit then limit else int mx""" &&
-    containsBlock "os/nvme.fs" "        let maxB = nvmeMaxTransferBytes mpsMinShift mdts 131072\n        if mpsMinShift <> 0 || maxB <= 0 then" &&
-    containsBlock "os/nvme.fs" "            let maxBlk = ncGet c NC_MAXB / bs\n            if maxBlk <= 0 then" &&
-    containsBlock "os/nvme.fs" "        if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 1) (ncGet c NC_IOCQH)")
+check "w27 source sync: nvmeReap CQ doorbell guard" (
+    containsBlock "drivers/storage/nvme.fs" "        if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 1) (ncGet c NC_IOCQH)")
 
 check "w27 source sync: hdaStatestsMask, stService disconnect, and hdaInit dmaPagesTry" (
-    containsBlock "os/hda.fs" """let hdaStatestsMask (raw: int) (resetOk: bool) : int =
+    containsBlock "drivers/audio/hda.fs" """let hdaStatestsMask (raw: int) (resetOk: bool) : int =
     if not resetOk || raw = 0xFFFF || isOnes32 raw then 0 else raw &&& 0x7FFF""" &&
-    containsBlock "os/hda.fs" "                d.CodecMask <- hdaStatestsMask (hdaR16 d hdaStatests) true" &&
-    containsBlock "os/hda.fs" "        if st = 0xFF then\n            let draining = s = 0 && tg d 566 = 1\n            ts d (566 + s) 0\n            stStop d s |> ignore\n            if draining then pcmAck d.Client.Ack -19" &&
-    containsBlock "os/hda.fs" "    let corb = dmaPagesTry 1<pages>\n    let posBuf = dmaPagesTry 1<pages>")
+    containsBlock "drivers/audio/hda.fs" "                d.CodecMask <- hdaStatestsMask (hdaR16 d hdaStatests) true" &&
+    containsBlock "drivers/audio/hda.fs" "        if st = 0xFF then\n            let draining = s = 0 && tg d 566 = 1\n            ts d (566 + s) 0\n            stStop d s |> ignore\n            if draining then pcmAck d.Client.Ack -19" &&
+    containsBlock "drivers/audio/hda.fs" "    let corb = dmaPagesTry 1<pages>\n    let posBuf = dmaPagesTry 1<pages>")
 
 check "w27 source sync: xhciClsEventTrbIdx, usbClsCompleteEvent, usbClsEpReady, and xhciRun guards" (
-    containsBlock "os/xhci.fs" """let xhciClsEventTrbIdx (ringValid: bool) (ringBase: int64) (evtPtr: int64) (ringSize: int) : int =
+    containsBlock "drivers/usb/xhci.fs" """let xhciClsEventTrbIdx (ringValid: bool) (ringBase: int64) (evtPtr: int64) (ringSize: int) : int =
     if not ringValid || ringBase <= 0L || ringSize <= 1 || evtPtr < ringBase then -1
     else
         let pos = evtPtr - ringBase
         if pos >= int64 ((ringSize - 1) * 16) || (pos &&& 15L) <> 0L then -1
         else int (pos >>> 4)""" &&
-    containsBlock "os/xhci.fs" "                let trbIdx = xhciClsEventTrbIdx (dmaBufValid ring) (if dmaBufValid ring then dmaRaw (dmaBufDma ring) else 0L) evtPtr USB_CLS_RING_SIZE" &&
-    containsBlock "os/xhci.fs" "        if not (dmaBufValid ring) then ()\n        elif op = 14L || op = 17L then" &&
-    containsBlock "os/xhci.fs" "        elif not (dmaBufValid (usbCeRing hc slot dci)) then\n            xhciFailSlot hc slot\n            XHCI_CC_GONE" &&
-    containsBlock "os/xhci.fs" "    if isOnes32 (regRd32 op 0<regoff>) then false")
+    containsBlock "drivers/usb/xhci.fs" "                let trbIdx = xhciClsEventTrbIdx (dmaBufValid ring) (if dmaBufValid ring then dmaRaw (dmaBufDma ring) else 0L) evtPtr USB_CLS_RING_SIZE" &&
+    containsBlock "drivers/usb/xhci.fs" "        if not (dmaBufValid ring) then ()\n        elif op = 14L || op = 17L then" &&
+    containsBlock "drivers/usb/xhci.fs" "        elif not (dmaBufValid (usbCeRing hc slot dci)) then\n            xhciFailSlot hc slot\n            XHCI_CC_GONE" &&
+    containsBlock "drivers/usb/xhci.fs" "    if isOnes32 (regRd32 op 0<regoff>) then false")
 
 check "w27 pure: ahciDmaBaseValid checks alignment, zero, and full/torn all-ones" (
     ahciDmaBaseValid 0x100000L 1024L &&
@@ -4326,16 +4296,9 @@ check "w27 sim: usbClsEpReady fails slot with XHCI_CC_GONE on invalid ring" (
 let private ahciLba48Valid (lba: int64) (cnt: int) : bool =
     lba >= 0L && lba <= 0xFFFFFFFFFFFFL && cnt >= 0 && cnt <= 0xFFFF
 
-let private u32ToI64 (v: int) : int64 = int64 v &&& 4294967295L
 
 let private nvmeCqeAssocOk (sqid: int) (expectedSqid: int) (sqhd: int) (qDepth: int) (cidValid: bool) : bool =
     qDepth > 0 && sqid = expectedSqid && sqhd >= 0 && sqhd < qDepth && cidValid
-
-let private nvmeNsScanLimit (nn: int) (cap: int) : int =
-    if cap <= 0 then 0
-    else
-        let u = u32ToI64 nn
-        if u > int64 cap then cap else int u
 
 let private nvmeCapMiB (nsze: int64) (bs: int) : int64 =
     if nsze <= 0L || bs <= 0 then 0L
@@ -4359,60 +4322,53 @@ let private xhciIsoPacketMeta (len: int) (maxPacket: int) (burst: int) (super: b
         struct ((packets - 1) / perBurst, (packets - 1) % perBurst)
 
 check "w28 source sync: ahciLba48Valid, PxIE/IS disconnect guards, sigv disconnect, and BAR5 barIsMem" (
-    containsBlock "os/ahci.fs" """let ahciLba48Valid (lba: int64) (cnt: int) : bool =
+    containsBlock "drivers/storage/ahci.fs" """let ahciLba48Valid (lba: int64) (cnt: int) : bool =
     lba >= 0L && lba <= 0xFFFFFFFFFFFFL && cnt >= 0 && cnt <= 0xFFFF""" &&
-    containsBlock "os/ahci.fs" "    if not (ahciLba48Valid lba cnt) then kernelPanic \"AHCI: invalid LBA48 command geometry\"" &&
-    containsBlock "os/ahci.fs" "                    elif isOnes32 sigv then\n                        ahciPortLog ps \"controller disconnected during port init\\n\"" &&
-    containsBlock "os/ahci.fs" "                    if not (isOnes32 (hbaR h 0x08<regoff>)) then hbaW h 0x08<regoff> (-1)" &&
-    containsBlock "os/ahci.fs" "                    if not (isOnes32 (portR ps 0x14<regoff>)) then portW ps 0x14<regoff> 0" &&
-    containsBlock "os/ahci.fs" "    if isOnes32 (portR ps 0x14<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"\n    portW ps 0x14<regoff> 0" &&
-    containsBlock "os/ahci.fs" "    if isOnes32 ghc || isOnes32 (hbaR h 0x08<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"" &&
-    containsBlock "os/ahci.fs" "    let bar = pciBarOf b 5\n    let abar = if barIsMem bar then barMap bar else mmioOf 0L")
+    containsBlock "drivers/storage/ahci.fs" "    if not (ahciLba48Valid lba cnt) then kernelPanic \"AHCI: invalid LBA48 command geometry\"" &&
+    containsBlock "drivers/storage/ahci.fs" "                    elif isOnes32 sigv then\n                        ahciPortLog ps \"controller disconnected during port init\\n\"" &&
+    containsBlock "drivers/storage/ahci.fs" "                    if not (isOnes32 (hbaR h 0x08<regoff>)) then hbaW h 0x08<regoff> (-1)" &&
+    containsBlock "drivers/storage/ahci.fs" "                    if not (isOnes32 (portR ps 0x14<regoff>)) then portW ps 0x14<regoff> 0" &&
+    containsBlock "drivers/storage/ahci.fs" "    if isOnes32 (portR ps 0x14<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"\n    portW ps 0x14<regoff> 0" &&
+    containsBlock "drivers/storage/ahci.fs" "    if isOnes32 ghc || isOnes32 (hbaR h 0x08<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"" &&
+    containsBlock "drivers/storage/ahci.fs" "    let bar = pciBarOf b 5\n    let abar = if barIsMem bar then barMap bar else mmioOf 0L")
 
-check "w28 source sync: nvmeCqeAssocOk, nvmeNsScanLimit, nvmeCapMiB, broadcast NSID, and doorbell CFS guards" (
-    containsBlock "os/nvme.fs" """let nvmeCqeAssocOk (sqid: int) (expectedSqid: int) (sqhd: int) (qDepth: int) (cidValid: bool) : bool =
+check "w28 source sync: nvmeCqeAssocOk, nvmeCapMiB and doorbell CFS guards" (
+    containsBlock "drivers/storage/nvme.fs" """let nvmeCqeAssocOk (sqid: int) (expectedSqid: int) (sqhd: int) (qDepth: int) (cidValid: bool) : bool =
     qDepth > 0 && sqid = expectedSqid && sqhd >= 0 && sqhd < qDepth && cidValid""" &&
-    containsBlock "os/nvme.fs" """let nvmeNsScanLimit (nn: int) (cap: int) : int =
-    if cap <= 0 then 0
-    else
-        let u = u32ToI64 nn
-        if u > int64 cap then cap else int u""" &&
-    containsBlock "os/nvme.fs" """let nvmeCapMiB (nsze: int64) (bs: int) : int64 =
+    containsBlock "drivers/storage/nvme.fs" """let nvmeCapMiB (nsze: int64) (bs: int) : int64 =
     if nsze <= 0L || bs <= 0 then 0L
     elif bs <= 1048576 && (1048576 % bs) = 0 then nsze / int64 (1048576 / bs)
     else (nsze >>> 20) * int64 bs""" &&
-    containsBlock "os/nvme.fs" "if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 0 (kRd16 cqe 8<bytes>) nvmeAqDepth ((dw3 &&& 0xFFFF) = expected)) then st <- -1" &&
-    containsBlock "os/nvme.fs" "if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 0) nh" &&
-    containsBlock "os/nvme.fs" "                elif not (isOnes32 nsid) then nvmeAddNs c nsid" &&
-    containsBlock "os/nvme.fs" "        let lim = nvmeNsScanLimit (ncGet c NC_NN) 64" &&
-    containsBlock "os/nvme.fs" "        if nvmeCfs c = 0 then nvmeW32 c (nvmeSqDb c 1) nt" &&
-    containsBlock "os/nvme.fs" "if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 1 (kRd16 cqe 8<bytes>) qd (m <> 0)) then")
+    containsBlock "drivers/storage/nvme.fs" "if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 0 (kRd16 cqe 8<bytes>) nvmeAqDepth ((dw3 &&& 0xFFFF) = expected)) then st <- -1" &&
+    containsBlock "drivers/storage/nvme.fs" "if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 0) nh" &&
+    containsBlock "drivers/storage/nvme.fs" "        if nvmeCfs c = 0 then nvmeW32 c (nvmeSqDb c 1) nt" &&
+    containsBlock "drivers/storage/nvme.fs" "if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 1 (kRd16 cqe 8<bytes>) qd (m <> 0)) then")
 
 check "w28 source sync: hdaEldValid, stSetup dmaPagesTry, hdaInit cleanup, and hdaBoot barMap check" (
-    containsBlock "os/hda.fs" """let hdaEldValid (len: int) (size: int) (maxLen: int) : bool =
+    containsBlock "drivers/audio/hda.fs" """let hdaEldValid (len: int) (size: int) (maxLen: int) : bool =
     size >= 8 && len >= 20 && len <= maxLen && len <= size - 8""" &&
-    containsBlock "os/hda.fs" "    if hdaDisplayPortValid port && hdaEldValid len (int size) adEldMax then" &&
-    containsBlock "os/hda.fs" "    let bdl = dmaPagesTry 1<pages>\n    let ring = dmaPagesTry (audPeriods * 1<pages>)" &&
-    containsBlock "os/hda.fs" "    if not (stSetup d 0) || not (stSetup d 1) then" &&
-    containsBlock "os/hda.fs" "        pageFreeContiguousK d.Mem 2<pages>" &&
-    containsBlock "os/hda.fs" "                let mapped = barMap bar\n                if mapped = mmioOf 0L then None")
+    containsBlock "drivers/audio/hda.fs" "    if hdaDisplayPortValid port && hdaEldValid len (int size) adEldMax then" &&
+    containsBlock "drivers/audio/hda.fs" "    let bdl = dmaPagesTry 1<pages>\n    let ring = dmaPagesTry (audPeriods * 1<pages>)" &&
+    containsBlock "drivers/audio/hda.fs" "    if not (stSetup d 0) || not (stSetup d 1) then" &&
+    containsBlock "drivers/audio/hda.fs" "        pageFreeContiguousK d.Mem 2<pages>" &&
+    containsBlock "drivers/audio/hda.fs" "                let mapped = barMap bar\n                if mapped = mmioOf 0L then None")
 
 check "w28 source sync: xhciDoorbellValid, xhciIsoPacketMeta, usbClsIso guards, and xhciInit dmaPagesTry" (
-    containsBlock "os/xhci.fs" """let xhciDoorbellValid (slot: int) (dci: int) (maxSlots: int) : bool =
+    containsBlock "drivers/usb/xhci.fs" """let xhciDoorbellValid (slot: int) (dci: int) (maxSlots: int) : bool =
     if maxSlots <= 0 || maxSlots > 255 then false
     elif slot = 0 then dci = 0
     else slot > 0 && slot <= maxSlots && dci >= 1 && dci <= 31""" &&
-    containsBlock "os/xhci.fs" "    if xhciDoorbellValid slot dci hc.xhciMaxSlots then" &&
-    containsBlock "os/xhci.fs" """let xhciIsoPacketMeta (len: int) (maxPacket: int) (burst: int) (super: bool) : struct (int * int) =
+    containsBlock "drivers/usb/xhci.fs" "    if xhciDoorbellValid slot dci hc.xhciMaxSlots then" &&
+    containsBlock "drivers/usb/xhci.fs" """let xhciIsoPacketMeta (len: int) (maxPacket: int) (burst: int) (super: bool) : struct (int * int) =
     if len < 0 || maxPacket <= 0 || burst < 0 || burst > 15 then struct (-1, -1)
     elif not super then struct (0, 0)
     else
         let packets = if len = 0 then 1 else int ((int64 len + int64 maxPacket - 1L) / int64 maxPacket)
         let perBurst = burst + 1
         struct ((packets - 1) / perBurst, (packets - 1) % perBurst)""" &&
-    containsBlock "os/xhci.fs" "esit <= 0 || maxPacket <= 0 || burst < 0 || burst > 15 then" &&
-    containsBlock "os/xhci.fs" "    let dcbaap = dmaPagesTry 1<pages>\n    let cmdRing = dmaPagesTry 1<pages>\n    let evtRing = dmaPagesTry 1<pages>\n    let evtErst = dmaPagesTry 1<pages>" &&
-    containsBlock "os/xhci.fs" "        let spArr = dmaPagesTry (((scratchCount + 511) / 512) * 1<pages>)")
+    containsBlock "drivers/usb/xhci.fs" "esit <= 0 || maxPacket <= 0 || burst < 0 || burst > 15 then" &&
+    containsBlock "drivers/usb/xhci.fs" "    let dcbaap = dmaPagesTry 1<pages>\n    let cmdRing = dmaPagesTry 1<pages>\n    let evtRing = dmaPagesTry 1<pages>\n    let evtErst = dmaPagesTry 1<pages>" &&
+    containsBlock "drivers/usb/xhci.fs" "        let spArr = dmaPagesTry (((scratchCount + 511) / 512) * 1<pages>)")
 
 check "w28 pure: ahciLba48Valid enforces 48-bit LBA and 16-bit sector count" (
     ahciLba48Valid 0L 0 &&
@@ -4509,9 +4465,6 @@ let private ahciGrantValid (port: int) (pi: int) (grantedSectors: int) (diskSect
     port >= 0 && port < 32 && ((pi >>> port) &&& 1) <> 0 &&
     grantedSectors > 0 && diskSectors >= int64 grantedSectors
 
-let private nvmeDoorbellStrideValid (dstrd: int) : bool =
-    dstrd >= 0 && dstrd <= 8
-
 let private nvmeQueueBaseValid (addr: int64) : bool =
     addr > 0L && (addr &&& 0xFFFL) = 0L && not (nvmeCapDisconnected addr)
 
@@ -4532,62 +4485,59 @@ let private xhciBuiltinDcisValid (inDci: int) (outDci: int) : bool =
     (outDci = 0 || (outDci >= 2 && outDci <= 31 && (outDci &&& 1) = 0 && outDci <> inDci))
 
 check "w29 source sync: ahciDmaWindowOk, ahciPortCanStop, ahciGrantValid, and ahciBuild negative bytes" (
-    containsBlock "os/ahci.fs" """let ahciDmaWindowOk (addr: int64) (bytes: int) (s64: bool) : bool =
+    containsBlock "drivers/storage/ahci.fs" """let ahciDmaWindowOk (addr: int64) (bytes: int) (s64: bool) : bool =
     addr > 0L && bytes > 0 && (s64 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))""" &&
-    containsBlock "os/ahci.fs" """let ahciPortCanStop (cmdInit: int) (cmdNow: int) : bool =
+    containsBlock "drivers/storage/ahci.fs" """let ahciPortCanStop (cmdInit: int) (cmdNow: int) : bool =
     not (isOnes32 cmdInit) && not (isOnes32 cmdNow)""" &&
-    containsBlock "os/ahci.fs" """let ahciGrantValid (port: int) (pi: int) (grantedSectors: int) (diskSectors: int64) : bool =
+    containsBlock "drivers/storage/ahci.fs" """let ahciGrantValid (port: int) (pi: int) (grantedSectors: int) (diskSectors: int64) : bool =
     port >= 0 && port < 32 && ((pi >>> port) &&& 1) <> 0 &&
     grantedSectors > 0 && diskSectors >= int64 grantedSectors""" &&
-    containsBlock "os/ahci.fs" "    if bytes < 0<bytes> then kernelPanic \"AHCI: negative PRD byte count\"" &&
-    containsBlock "os/ahci.fs" "    elif not (ahciDmaWindowOk (dmaRaw (dmaBufDma dma)) (int pageBytes) (ahGet (ahGetPtr ps AP_HBA) AH_S64 <> 0)) then" &&
-    containsBlock "os/ahci.fs" "    elif not (ahciDmaWindowOk (dmaRaw (dmaBufDma dma)) (int (pagesToBytes memPages)) (ahGet h AH_S64 <> 0)) then" &&
-    containsBlock "os/ahci.fs" "            if ahciPortCanStop cmdInit (portR ps 0x18<regoff>) && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unused port\"" &&
-    containsBlock "os/ahci.fs" "    if ps = kptrNull || not (ahciGrantValid grant.Port pi grant.GrantedSectors (kRd64 ps (AP_NBLK * 1<bytes>))) then")
+    containsBlock "drivers/storage/ahci.fs" "    if bytes < 0<bytes> then kernelPanic \"AHCI: negative PRD byte count\"" &&
+    containsBlock "drivers/storage/ahci.fs" "    elif not (ahciDmaWindowOk (dmaRaw (dmaBufDma dma)) (int pageBytes) (ahGet (ahGetPtr ps AP_HBA) AH_S64 <> 0)) then" &&
+    containsBlock "drivers/storage/ahci.fs" "    elif not (ahciDmaWindowOk (dmaRaw (dmaBufDma dma)) (int (pagesToBytes memPages)) (ahGet h AH_S64 <> 0)) then" &&
+    containsBlock "drivers/storage/ahci.fs" "            if ahciPortCanStop cmdInit (portR ps 0x18<regoff>) && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unused port\"" &&
+    containsBlock "drivers/storage/ahci.fs" "    if ps = kptrNull || not (ahciGrantValid grant.Port pi grant.GrantedSectors (kRd64 ps (AP_NBLK * 1<bytes>))) then")
 
-check "w29 source sync: nvmeDoorbellStrideValid, nvmeQueueBaseValid, nvmeNsidValid, dup guard, disable/IR CFS guards" (
-    containsBlock "os/nvme.fs" """let nvmeDoorbellStrideValid (dstrd: int) : bool =
-    dstrd >= 0 && dstrd <= 8""" &&
-    containsBlock "os/nvme.fs" """let nvmeQueueBaseValid (addr: int64) : bool =
+check "w29 source sync: nvmeQueueBaseValid, nvmeNsidValid, dup guard, disable/IR CFS guards" (
+    containsBlock "drivers/storage/nvme.fs" """let nvmeQueueBaseValid (addr: int64) : bool =
     addr > 0L && (addr &&& 0xFFFL) = 0L && not (nvmeCapDisconnected addr)""" &&
-    containsBlock "os/nvme.fs" """let nvmeNsidValid (nsid: int) : bool =
+    containsBlock "drivers/storage/nvme.fs" """let nvmeNsidValid (nsid: int) : bool =
     nsid <> 0 && not (isOnes32 nsid)""" &&
-    containsBlock "os/nvme.fs" "if isOnes32 (nvmeR32 c 0x1C) || isOnes32 (nvmeR32 c 0x14) then" &&
-    containsBlock "os/nvme.fs" "    elif not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ASQ_DMA))) ||\n         not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ACQ_DMA))) then" &&
-    containsBlock "os/nvme.fs" "    if not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOCQ_DMA))) ||\n       not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOSQ_DMA))) then" &&
-    containsBlock "os/nvme.fs" "    if not (nvmeNsidValid nsid) || nvmeNsExists c nsid then ()" &&
-    containsBlock "os/nvme.fs" "    while ((status >>> 16) &&& 1) <> phase && nvmeCfs c = 0 && not (deadlinePassed dl) do" &&
-    containsBlock "os/nvme.fs" "    if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 1) next" &&
-    containsBlock "os/nvme.fs" "    if mpsMin <> 0 || (css &&& 1) = 0 || mqes < 2 || not (nvmeDoorbellStrideValid dstrd) then")
+    containsBlock "drivers/storage/nvme.fs" "if isOnes32 (nvmeR32 c 0x1C) || isOnes32 (nvmeR32 c 0x14) then" &&
+    containsBlock "drivers/storage/nvme.fs" "    elif not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ASQ_DMA))) ||\n         not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ACQ_DMA))) then" &&
+    containsBlock "drivers/storage/nvme.fs" "    if not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOCQ_DMA))) ||\n       not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOSQ_DMA))) then" &&
+    containsBlock "drivers/storage/nvme.fs" "    if not (nvmeNsidValid nsid) || nvmeNsExists c nsid then ()" &&
+    containsBlock "drivers/storage/nvme.fs" "    while ((status >>> 16) &&& 1) <> phase && nvmeCfs c = 0 && not (deadlinePassed dl) do" &&
+    containsBlock "drivers/storage/nvme.fs" "    if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 1) next")
 
 check "w29 source sync: hdaRingSizeCapOk, hdaDisplayPortValid, hdaStopEngines, and DiDp reset" (
-    containsBlock "os/hda.fs" "let private hdaRirbSize = 0x5E<regoff>" &&
-    containsBlock "os/hda.fs" """let hdaRingSizeCapOk (raw: int) : bool =
+    containsBlock "drivers/audio/hda.fs" "let private hdaRirbSize = 0x5E<regoff>" &&
+    containsBlock "drivers/audio/hda.fs" """let hdaRingSizeCapOk (raw: int) : bool =
     raw <> 0xFF && not (isOnes32 raw) && (((raw >>> 4) &&& 0x7) = 0 || (raw &&& 0x40) <> 0)""" &&
-    containsBlock "os/hda.fs" """let hdaDisplayPortValid (port: int) : bool =
+    containsBlock "drivers/audio/hda.fs" """let hdaDisplayPortValid (port: int) : bool =
     port >= 0 && port < 9""" &&
-    containsBlock "os/hda.fs" "        if not (hdaRingStopped cctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaCorbSize)) then 0" &&
-    containsBlock "os/hda.fs" "                if not (hdaRingStopped rctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaRirbSize)) then\n                    hdaStopEngines d ()\n                    0" &&
-    containsBlock "os/hda.fs" "    if hdaDisplayPortValid port && hdaEldValid len (int size) adEldMax then" &&
-    containsBlock "os/hda.fs" "                let port = m >>> 8\n                if hdaDisplayPortValid port then diSend d adGetEld port 0" &&
-    containsBlock "os/hda.fs" "        d.DiSads <- 0\n        d.DiDp <- 0" &&
-    containsBlock "os/hda.fs" "                if not (isOnes32 (hdaR32 d hdaIntctl)) then hdaW32 d hdaIntctl 0\n                hdaStopEngines d ()")
+    containsBlock "drivers/audio/hda.fs" "        if not (hdaRingStopped cctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaCorbSize)) then 0" &&
+    containsBlock "drivers/audio/hda.fs" "                if not (hdaRingStopped rctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaRirbSize)) then\n                    hdaStopEngines d ()\n                    0" &&
+    containsBlock "drivers/audio/hda.fs" "    if hdaDisplayPortValid port && hdaEldValid len (int size) adEldMax then" &&
+    containsBlock "drivers/audio/hda.fs" "                let port = m >>> 8\n                if hdaDisplayPortValid port then diSend d adGetEld port 0" &&
+    containsBlock "drivers/audio/hda.fs" "        d.DiSads <- 0\n        d.DiDp <- 0" &&
+    containsBlock "drivers/audio/hda.fs" "                if not (isOnes32 (hdaR32 d hdaIntctl)) then hdaW32 d hdaIntctl 0\n                hdaStopEngines d ()")
 
 check "w29 source sync: xhciCtrlLenValid, xhciBuiltinDcisValid, xhciAllocTrRing dmaPagesTry, and ring/scratchpad cleanup" (
-    containsBlock "os/xhci.fs" """let xhciCtrlLenValid (wLength: int) (hasBuf: bool) : bool =
+    containsBlock "drivers/usb/xhci.fs" """let xhciCtrlLenValid (wLength: int) (hasBuf: bool) : bool =
     wLength >= 0 && wLength <= 65535 && (wLength = 0 || hasBuf)""" &&
-    containsBlock "os/xhci.fs" """let xhciBuiltinDcisValid (inDci: int) (outDci: int) : bool =
+    containsBlock "drivers/usb/xhci.fs" """let xhciBuiltinDcisValid (inDci: int) (outDci: int) : bool =
     inDci >= 2 && inDci <= 31 && (inDci &&& 1) = 1 &&
     (outDci = 0 || (outDci >= 2 && outDci <= 31 && (outDci &&& 1) = 0 && outDci <> inDci))""" &&
-    containsBlock "os/xhci.fs" "    let ring = dmaPagesTry 1<pages>\n    if dmaBufValid ring then" &&
-    containsBlock "os/xhci.fs" "    elif not (xhciCtrlLenValid wLength (not (kIsNull dataBuf))) then\n        17" &&
-    containsBlock "os/xhci.fs" "        let outCtx = dmaPagesTry 1<pages>\n        let inCtxBuf = dmaPagesTry 1<pages>" &&
-    containsBlock "os/xhci.fs" "    if not (xhciBuiltinDcisValid inDci outDci) then 0" &&
-    containsBlock "os/xhci.fs" "    elif outDci <> 0 && not (xhciBuiltinEp hc slot ctx cfg cfgLen outDesc kind) then\n        xhciFreeTrRing hc slot inDci\n        0" &&
-    containsBlock "os/xhci.fs" "        let spPages = Array.create scratchCount (paddrOf 0L)" &&
-    containsBlock "os/xhci.fs" "    if dmaBufValid ring then\n        let address = dmaOfKva hid.Buffer" &&
-    containsBlock "os/xhci.fs" "    if dmaBufValid ring && dmaBufValid buf then" &&
-    containsBlock "os/xhci.fs" "            let struct (nextIdx, nextPhase) = xhciNextEvt index phase EVT_RING_SIZE")
+    containsBlock "drivers/usb/xhci.fs" "    let ring = dmaPagesTry 1<pages>\n    if dmaBufValid ring then" &&
+    containsBlock "drivers/usb/xhci.fs" "    elif not (xhciCtrlLenValid wLength (not (kIsNull dataBuf))) then\n        17" &&
+    containsBlock "drivers/usb/xhci.fs" "        let outCtx = dmaPagesTry 1<pages>\n        let inCtxBuf = dmaPagesTry 1<pages>" &&
+    containsBlock "drivers/usb/xhci.fs" "    if not (xhciBuiltinDcisValid inDci outDci) then 0" &&
+    containsBlock "drivers/usb/xhci.fs" "    elif outDci <> 0 && not (xhciBuiltinEp hc slot ctx cfg cfgLen outDesc kind) then\n        xhciFreeTrRing hc slot inDci\n        0" &&
+    containsBlock "drivers/usb/xhci.fs" "        let spPages = Array.create scratchCount (paddrOf 0L)" &&
+    containsBlock "drivers/usb/xhci.fs" "    if dmaBufValid ring then\n        let address = dmaOfKva hid.Buffer" &&
+    containsBlock "drivers/usb/xhci.fs" "    if dmaBufValid ring && dmaBufValid buf then" &&
+    containsBlock "drivers/usb/xhci.fs" "            let struct (nextIdx, nextPhase) = xhciNextEvt index phase EVT_RING_SIZE")
 
 check "w29 pure: ahciDmaWindowOk checks zero, negative, positive length, and 32-bit overflow" (
     ahciDmaWindowOk 0x1000L 4096 false &&
@@ -4719,54 +4669,54 @@ let private xhciMscTransferValid (len: int) (hasBuf: bool) (maxLen: int) : bool 
     maxLen > 0 && len >= 0 && len <= maxLen && (len = 0 || hasBuf)
 
 check "w30 source sync: ahciPortCanClearFre, ahciPortCanStart, ahciCmdHeaderOk, and port-stop disconnect guards" (
-    containsBlock "os/ahci.fs" """let ahciPortCanClearFre (crWaitOk: int) (cmd2: int) : bool =
+    containsBlock "drivers/storage/ahci.fs" """let ahciPortCanClearFre (crWaitOk: int) (cmd2: int) : bool =
     crWaitOk = 1 && not (isOnes32 cmd2)""" &&
-    containsBlock "os/ahci.fs" """let ahciPortCanStart (cmd: int) (tfd: int) (ssts: int) : bool =
+    containsBlock "drivers/storage/ahci.fs" """let ahciPortCanStart (cmd: int) (tfd: int) (ssts: int) : bool =
     not (isOnes32 cmd) && not (isOnes32 tfd) && not (isOnes32 ssts) &&
     (ssts &&& 0xF) = 3 && (tfd &&& 0x88) = 0""" &&
-    containsBlock "os/ahci.fs" """let ahciCmdHeaderOk (cmd: int) (write: int) (bytes: int) : bool =
+    containsBlock "drivers/storage/ahci.fs" """let ahciCmdHeaderOk (cmd: int) (write: int) (bytes: int) : bool =
     cmd >= 0 && cmd <= 0xFF && (write = 0 || write = 1) &&
     bytes >= 0 && (bytes = 0 || ((bytes &&& 1) = 0 && bytes <= 0x400000))""" &&
-    containsBlock "os/ahci.fs" "        if not (ahciPortCanClearFre a cmd2) then 0" &&
-    containsBlock "os/ahci.fs" "    if not (ahciCmdHeaderOk cmd write (int bytes)) then kernelPanic \"AHCI: invalid command header\"" &&
-    containsBlock "os/ahci.fs" "                    ahciPortCanStart (portR ps 0x18<regoff>) (portR ps 0x20<regoff>) (portR ps 0x28<regoff>) &&" &&
-    containsBlock "os/ahci.fs" "        let cmdEntry = portR ps 0x18<regoff>\n        if isOnes32 cmdEntry then" &&
-    containsBlock "os/ahci.fs" "                    let cmdFail = portR ps 0x18<regoff>\n                    if ahciPortCanStop cmdFail cmdFail && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unregistered port\"")
+    containsBlock "drivers/storage/ahci.fs" "        if not (ahciPortCanClearFre a cmd2) then 0" &&
+    containsBlock "drivers/storage/ahci.fs" "    if not (ahciCmdHeaderOk cmd write (int bytes)) then kernelPanic \"AHCI: invalid command header\"" &&
+    containsBlock "drivers/storage/ahci.fs" "                    ahciPortCanStart (portR ps 0x18<regoff>) (portR ps 0x20<regoff>) (portR ps 0x28<regoff>) &&" &&
+    containsBlock "drivers/storage/ahci.fs" "        let cmdEntry = portR ps 0x18<regoff>\n        if isOnes32 cmdEntry then" &&
+    containsBlock "drivers/storage/ahci.fs" "                    let cmdFail = portR ps 0x18<regoff>\n                    if ahciPortCanStop cmdFail cmdFail && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unregistered port\"")
 
 check "w30 source sync: nvmeQueueDepthValid, nvmeIoCountValid, IDBUF/PRP DMA checks, and bounce handle clear" (
-    containsBlock "os/nvme.fs" """let nvmeQueueDepthValid (qd: int) : bool =
+    containsBlock "drivers/storage/nvme.fs" """let nvmeQueueDepthValid (qd: int) : bool =
     qd >= 2 && qd <= 64""" &&
-    containsBlock "os/nvme.fs" """let nvmeIoCountValid (count: int64) (maxB: int) (bs: int) : bool =
+    containsBlock "drivers/storage/nvme.fs" """let nvmeIoCountValid (count: int64) (maxB: int) (bs: int) : bool =
     bs > 0 && maxB >= bs && count >= 1L && count <= 65536L && count <= int64 (maxB / bs)""" &&
-    containsBlock "os/nvme.fs" "    elif not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IDBUF_DMA))) then" &&
-    containsBlock "os/nvme.fs" "    elif not (nvmeQueueDepthValid qd) || not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_PRP_DMA))) then" &&
-    containsBlock "os/nvme.fs" "        kWr32 e 16<bytes> 0\n        kWr32 e 20<bytes> 0" &&
-    containsBlock "os/nvme.fs" "        if bs <= 0L || bs > 2147483647L || not (nvmeIoCountValid cnt (ncGet c NC_MAXB) (int bs)) then ok <- 0" &&
-    containsBlock "os/nvme.fs" "    elif rop <> BDEV_FLUSH && not (nvmeIoCountValid count (ncGet c NC_MAXB) bs) then bdevComplete m BDEV_EINVAL")
+    containsBlock "drivers/storage/nvme.fs" "    elif not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IDBUF_DMA))) then" &&
+    containsBlock "drivers/storage/nvme.fs" "    elif not (nvmeQueueDepthValid qd) || not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_PRP_DMA))) then" &&
+    containsBlock "drivers/storage/nvme.fs" "        kWr32 e 16<bytes> 0\n        kWr32 e 20<bytes> 0" &&
+    containsBlock "drivers/storage/nvme.fs" "        if bs <= 0L || bs > 2147483647L || not (nvmeIoCountValid cnt (ncGet c NC_MAXB) (int bs)) then ok <- 0" &&
+    containsBlock "drivers/storage/nvme.fs" "    elif rop <> BDEV_FLUSH && not (nvmeIoCountValid count (ncGet c NC_MAXB) bs) then bdevComplete m BDEV_EINVAL")
 
 check "w30 source sync: hdaDmaWindowOk and RIRBSIZE programming" (
-    containsBlock "os/hda.fs" """let hdaDmaWindowOk (addr: int64) (bytes: int) (gcap: int) : bool =
+    containsBlock "drivers/audio/hda.fs" """let hdaDmaWindowOk (addr: int64) (bytes: int) (gcap: int) : bool =
     addr > 0L && bytes > 0 && (addr &&& 127L) = 0L &&
     ((gcap &&& 1) <> 0 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))""" &&
-    containsBlock "os/hda.fs" "                    regWrDmaHalves d.Bar hdaRirbLo r\n                    hdaW8 d hdaRirbSize 2\n                    hdaW16 d hdaRirbWp 0x8000" &&
-    containsBlock "os/hda.fs" "       not (hdaDmaWindowOk (dmaRaw (dmaBufDma bdl)) 4096 gcap) ||\n       not (hdaDmaWindowOk (dmaRaw (dmaBufDma ring)) stRingBytes gcap) then" &&
-    containsBlock "os/hda.fs" "       not (hdaDmaWindowOk (dmaRaw (dmaBufDma corb)) 4096 gcap) ||\n       not (hdaDmaWindowOk (dmaRaw (dmaBufDma posBuf)) 4096 gcap) then")
+    containsBlock "drivers/audio/hda.fs" "                    regWrDmaHalves d.Bar hdaRirbLo r\n                    hdaW8 d hdaRirbSize 2\n                    hdaW16 d hdaRirbWp 0x8000" &&
+    containsBlock "drivers/audio/hda.fs" "       not (hdaDmaWindowOk (dmaRaw (dmaBufDma bdl)) 4096 gcap) ||\n       not (hdaDmaWindowOk (dmaRaw (dmaBufDma ring)) stRingBytes gcap) then" &&
+    containsBlock "drivers/audio/hda.fs" "       not (hdaDmaWindowOk (dmaRaw (dmaBufDma corb)) 4096 gcap) ||\n       not (hdaDmaWindowOk (dmaRaw (dmaBufDma posBuf)) 4096 gcap) then")
 
 check "w30 source sync: xhciRouteString, xhciMscTransferValid, xhciFreeTrRing reuse, and class/notice/MSC guards" (
-    containsBlock "os/xhci.fs" """let xhciRouteString (parentRoute: int) (parentDepth: int) (port: int) : int =
+    containsBlock "drivers/usb/xhci.fs" """let xhciRouteString (parentRoute: int) (parentDepth: int) (port: int) : int =
     if parentDepth < 0 || parentDepth >= 5 || port <= 0 then -1
     else parentRoute ||| ((min port 15) <<< (parentDepth * 4))""" &&
-    containsBlock "os/xhci.fs" """let xhciMscTransferValid (len: int) (hasBuf: bool) (maxLen: int) : bool =
+    containsBlock "drivers/usb/xhci.fs" """let xhciMscTransferValid (len: int) (hasBuf: bool) (maxLen: int) : bool =
     maxLen > 0 && len >= 0 && len <= maxLen && (len = 0 || hasBuf)""" &&
-    containsBlock "os/xhci.fs" "    for dci = 1 to 31 do\n        xhciFreeTrRing hc slot dci" &&
-    containsBlock "os/xhci.fs" "            let route = xhciRouteString hub.route hub.depth port" &&
-    containsBlock "os/xhci.fs" "    if not (kIsNull e) && kRd32 e 8<bytes> > 0 then" &&
-    containsBlock "os/xhci.fs" "let usbClsCfgAlloc (len: int) =\n    if len <= 0 || len > 65535 then kptrNull" &&
-    containsBlock "os/xhci.fs" "let usbClsCfgFree (cfg: KPtr) (len: int) =\n    if not (kIsNull cfg) && len > 0 then" &&
-    containsBlock "os/xhci.fs" "            if kIsNull ptr then\n                bufRelease buf\n                false" &&
-    containsBlock "os/xhci.fs" "    if not (xhciMscTransferValid (int len) (not (kIsNull dataBuf)) (int usbMscMaxTransfer)) then" &&
-    containsBlock "os/xhci.fs" "    if f.[1] > 0 && f.[1] = usbMscMedia hc && f.[2] >= 0 && f.[3] >= 0 && f.[3] <= 1 && f.[7] = 0 then" &&
-    containsBlock "os/xhci.fs" "            elif (op = 2 || op = 3) && length > 0 && length <= int usbMscMaxTransfer && lba < hc.blocks && hc.blockSize > 0<bytes/blk> then")
+    containsBlock "drivers/usb/xhci.fs" "    for dci = 1 to 31 do\n        xhciFreeTrRing hc slot dci" &&
+    containsBlock "drivers/usb/xhci.fs" "            let route = xhciRouteString hub.route hub.depth port" &&
+    containsBlock "drivers/usb/xhci.fs" "    if not (kIsNull e) && kRd32 e 8<bytes> > 0 then" &&
+    containsBlock "drivers/usb/xhci.fs" "let usbClsCfgAlloc (len: int) =\n    if len <= 0 || len > 65535 then kptrNull" &&
+    containsBlock "drivers/usb/xhci.fs" "let usbClsCfgFree (cfg: KPtr) (len: int) =\n    if not (kIsNull cfg) && len > 0 then" &&
+    containsBlock "drivers/usb/xhci.fs" "            if kIsNull ptr then\n                bufRelease buf\n                false" &&
+    containsBlock "drivers/usb/xhci.fs" "    if not (xhciMscTransferValid (int len) (not (kIsNull dataBuf)) (int usbMscMaxTransfer)) then" &&
+    containsBlock "drivers/usb/xhci.fs" "    if f.[1] > 0 && f.[1] = usbMscMedia hc && f.[2] >= 0 && f.[3] >= 0 && f.[3] <= 1 && f.[7] = 0 then" &&
+    containsBlock "drivers/usb/xhci.fs" "            elif (op = 2 || op = 3) && length > 0 && length <= int usbMscMaxTransfer && lba < hc.blocks && hc.blockSize > 0<bytes/blk> then")
 
 check "w30 pure: ahciPortCanClearFre requires CR wait success and readable PxCMD" (
     ahciPortCanClearFre 1 0x10 &&

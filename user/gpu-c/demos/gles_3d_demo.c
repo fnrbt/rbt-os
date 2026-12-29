@@ -6,8 +6,7 @@
 
 /* Standard C11 EGL + GLES2 3D demo running natively on rbt-os ring-3 VirGL3D.
  * Compiles GLSL ES vertex + fragment shaders (via libGLESv2's C GLSL->TGSI
- * compiler), renders a depth-tested 3D scene (near golden-orange triangle
- * occluding a wider azure far triangle + tilted emerald/magenta prism facets),
+ * compiler), renders textured triangles with depth testing and face culling,
  * verifies readback pixels via glReadPixels, and presents via eglSwapBuffers.
  */
 
@@ -49,9 +48,9 @@ static const char *g_vs_src =
 static const char *g_fs_src =
     "precision mediump float;\n"
     "varying vec4 vCol;\n"
-    "uniform vec4 uTint;\n"
+    "uniform sampler2D uTint;\n"
     "void main() {\n"
-    "  gl_FragColor = vCol * uTint;\n"
+    "  gl_FragColor = vCol * texture2D(uTint, vCol.xy);\n"
     "}\n";
 
 typedef struct vert {
@@ -151,7 +150,14 @@ int gles_3d_demo_main(void) {
     GLint u_mvp = glGetUniformLocation(prog, "uMvp");
     GLint u_tint = glGetUniformLocation(prog, "uTint");
     glUniformMatrix4fv(u_mvp, 1, GL_FALSE, g_mvp);
-    glUniform4f(u_tint, 1.0f, 0.5f, 1.0f, 1.0f);
+    const uint8_t colors[] = { 0, 128, 255, 255, 255, 128, 0, 255 };
+    GLuint palette = 0;
+    glGenTextures(1, &palette);
+    glBindTexture(GL_TEXTURE_2D, palette);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, colors);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glUniform1i(u_tint, 0);
 
     GLint a_pos = glGetAttribLocation(prog, "aPos");
     GLint a_col = glGetAttribLocation(prog, "aCol");
@@ -160,7 +166,17 @@ int gles_3d_demo_main(void) {
     glEnableVertexAttribArray((GLuint)a_col);
     glVertexAttribPointer((GLuint)a_col, 4, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(vert_t), (const void *)16);
 
-    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
+    /* The two triangles have opposite winding. The last draw would cover
+     * the center if cull state were lost between record and submit. */
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, (const void *)0);
+    glFrontFace(GL_CW);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, (const void *)(3 * sizeof(uint16_t)));
+    glDisable(GL_DEPTH_TEST);
+    glFrontFace(GL_CCW);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, (const void *)(3 * sizeof(uint16_t)));
 
     if (!eglSwapBuffers(dpy, surf)) {
         demo_log("[GLES-3D] FAIL eglSwapBuffers\n");
@@ -185,6 +201,7 @@ int gles_3d_demo_main(void) {
         near_u8(pt[0], 255, 4) && near_u8(pt[1], 128, 4) && near_u8(pt[2], 0, 4) &&
         near_u8(pf[0], 0, 4) && near_u8(pf[1], 128, 4) && near_u8(pf[2], 255, 4);
 
+    glDeleteTextures(1, &palette);
     glDeleteBuffers(1, &ibo);
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(prog);

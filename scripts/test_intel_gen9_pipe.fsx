@@ -1,4 +1,4 @@
-#load "../os/intel_scanout.fs"
+#load "../drivers/graphics/intel/intel_scanout.fs"
 #load "IntelPipeChecks.fs"
 open IntelScanout
 open IntelPipeChecks

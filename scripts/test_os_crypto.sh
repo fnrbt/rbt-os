@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Claimed test (track C): the kernel's [CRYPTO] boot self-test (os/crypto.fs)
+# Claimed test (track C): the kernel's [CRYPTO] boot self-test (lib/crypto/crypto.fs)
 # runs the standard vectors on the software paths and on the CPU's paths.
 # Boots three times:
 #   default  TCG, default CPU (qemu64: no AES-NI/SHA-NI -> software only)

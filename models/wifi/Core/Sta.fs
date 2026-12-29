@@ -459,14 +459,17 @@ module Sta =
             let mode = int c.Data.[5]
             let chains = int c.Data.[6]
             let nonHt = int (Le.u16 c.Data 10)
-            let htMap nss = int (Le.u16 c.Data (12 + nss * 6))     // <=80 MHz bitmap
+            let stride = if c.Ver = 3 then 4 else 6
+            let htMap nss = int (Le.u16 c.Data (12 + nss * stride))  // <=80 MHz bitmap
             let top (m: int) = if m = 0 then -1 else 31 - System.Numerics.BitOperations.LeadingZeroCount(uint32 m)
             let nss = if chains &&& 3 = 3 && htMap 1 <> 0 then 2 else 1
             let mcs = top (htMap (nss - 1))
             let bw = match width with 1 -> 40 | 2 -> 80 | 3 -> 160 | _ -> 20
             let rate =
                 match mode with
-                | 3 when mcs >= 0 -> Some (He(mcs, nss, bw, 0))
+                | 3 when mcs >= 0 && mcs <= 11 && chains &&& 3 <> 0 && width <= 3 &&
+                         (mcs < 10 || Le.u16 c.Data 8 &&& 2 <> 0) ->
+                    Some (He(mcs, nss, bw, 0))
                 | 2 when mcs >= 0 -> Some (Vht(mcs, nss, bw, false))
                 | 1 when mcs >= 0 -> Some (Ht(mcs + 8 * (nss - 1), bw, false))
                 | 0 ->
@@ -476,7 +479,9 @@ module Sta =
                     if t >= 0 then Some (Legacy kb.[t]) else None
                 | _ -> None
             match rate with
-            | None -> fw.Error($"TLC_MNG_CONFIG: sta {sta} mode {mode} with no usable rate (ht 0x{htMap 0:x} non-ht 0x{nonHt:x})")
+            | None ->
+                fw.Error($"TLC_MNG_CONFIG: sta {sta} mode {mode} with no usable rate (ht 0x{htMap 0:x} non-ht 0x{nonHt:x})")
+                Mvm.status 1u
             | Some r ->
                 tlcRate.[sta] <- r
                 if trans.Opts.Verbose then
@@ -491,7 +496,7 @@ module Sta =
                 w.U8(sta).Zero(3).U32(1u)                         // IWL_TLC_NOTIF_FLAG_RATE
                  .U32(RxDesc.rateNFlags r).U32(0u).U32(0u) |> ignore
                 fw.Notify(Grp.DATA_PATH, 0xf7, w.ToArray())
-            ok)
+                ok)
         // REPLY_SF_CFG_CMD
         fw.On(Grp.LONG, 0xd1, fun _ -> ok)
 
@@ -604,6 +609,9 @@ module Sta =
             // IP header offset in words in bits 0-5 (from the LLC/SNAP), AMSDU bit 14
             let offload = if fh || trans.Opts.Cc then Le.u16 data 6 else int (Le.u32 data 8)
             let iv = if fh && data.[21] &&& 7uy <> 0uy then 8 else 0
+            if not fh && Hdr.isQosData hdr && hl % 4 = 2 &&
+               (payStart <> hdrStart + hl + 2 || offload &&& 0x2000 = 0) then
+                fw.Error($"TX q{q.Id}: missing QoS header padding or TX_CMD_OFFLD_PAD")
             if offload &&& 0xC0 <> 0 then
                 if offload &&& (1 <<< 14) <> 0 then fw.Error($"TX q{q.Id}: checksum offload on an A-MSDU is not modelled")
                 else Csum.offload payload (iv + 2 * (offload &&& 0x3F)) (offload &&& 0x80 <> 0) (offload &&& 0x40 <> 0)
@@ -647,7 +655,8 @@ module Sta =
             let isMgmt = (int fc0 >>> 2) &&& 3 = 0
             let band = match radio.Home with Some c -> c.Band | None -> Band.B2G4
             let rate =
-                if isMgmt || group then (if band = Band.B2G4 then Legacy 1000 else Legacy 6000)
+                let fixedRate = not fh && Le.u16 data (if trans.Opts.Cc then 8 else 6) &&& 1 <> 0
+                if isMgmt || group || fixedRate then (if band = Band.B2G4 then Legacy 1000 else Legacy 6000)
                 else match tlcRate.TryGetValue staId with
                      | true, r -> r
                      | _ -> if band = Band.B2G4 then Legacy 1000 else Legacy 6000   // before TLC config: lowest rate

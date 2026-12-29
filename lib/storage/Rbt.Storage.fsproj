@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <!-- Portable storage core, in dependency order. No OS adapters. -->
+  <ItemGroup>
+    <Compile Include="BlockClient.fs" />
+    <Compile Include="SparseRam.fs" />
+    <Compile Include="BlockGeom.fs" />
+    <Compile Include="VfsScope.fs" />
+    <Compile Include="VfsMount.fs" />
+    <Compile Include="Jfs2.fs" />
+    <Compile Include="block_tree.fs" />
+    <Compile Include="CowFs.fs" />
+  </ItemGroup>
+</Project>

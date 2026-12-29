@@ -12,7 +12,8 @@ cd "${HW_ROOT:-$(dirname "$0")/..}"
 ALLOW='^os/(rc_attrs|units|raw|addr|addr_k|time|mem|hw|rt_str|rt_boot|rt|rt_heap|stubs|dma|dev|pci_compat|page)\.fs$'
 PAT='\b(ptrRead(8|16|32|64)|ptrWrite(8|16|32|64)|objAddr|cpuRdtsc|structAt)\b'
 count() { grep -v '^\s*//' "$1" | grep -oE "$PAT" | wc -l; }
-mapfile -t F < <(grep -v '^\s*#' os/files.txt | grep -v '^\s*$' | grep '^os/')
+sources=$(bash scripts/os_files.sh --sources) || exit 1
+mapfile -t F < <(awk '/^(os|lib|drivers|services|user)\// {print $1}' <<< "$sources")
 fail=0; total=0
 # Deadline opacity (README "OPAQUE VALUE TYPES"): outside time.fs a Deadline is only passed to/returned from time.fs.
 NL=(); for f in "${F[@]}"; do [ "$f" = os/time.fs ] || NL+=("$f"); done

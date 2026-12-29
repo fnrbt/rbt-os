@@ -5,15 +5,15 @@
 # ax210) and MediaTek MT7922 on PMF-enabled links (default: WPA3-SAE, or
 # SECURITY=wpa2 with pmf=1, or SECURITY=wpa2-pmf2 with pmf=2 / AKM_PSK256).
 #
-# Architectural note (os/wlan.fs:970-977, os/wpa.fs:381-400, os/mt7922.fs:1233):
+# Architectural note (services/network/wlan.fs:970-977, services/network/wpa.fs:381-400, drivers/network/mt7922.fs:1233):
 #   - `Ap.RekeyIgtk()` rotates IGTK (key id 4 <-> 5), resets IPN = 0, and sends
 #     Group Key M1 with the current GTK KDE unchanged + the rotated IGTK KDE.
-#   - `os/wpa.fs` deduplicates the unchanged GTK KDE (no `wskSetKey` for GTK)
+#   - `services/network/wpa.fs` deduplicates the unchanged GTK KDE (no `wskSetKey` for GTK)
 #     and emits `wskSetKey` for `wfKeyIgtk` (`wfCipherBipCmac`) while logging
 #     `[WPA] IGTK id <4|5>`.
-#   - `os/wlan.fs` installs IGTK strictly in software (`state0.PmfBuf`) for
+#   - `services/network/wlan.fs` installs IGTK strictly in software (`state0.PmfBuf`) for
 #     BIP-CMAC-128 verification; it never forwards `wfKeyIgtk` as `wfkSetKey` to
-#     `os/iwl.fs` or `os/mt7922.fs` (and `mtSecKey` returns 95 / EOPNOTSUPP).
+#     `drivers/network/iwl.fs` or `drivers/network/mt7922.fs` (and `mtSecKey` returns 95 / EOPNOTSUPP).
 #
 # Therefore, by default (`REKEY_ONLY=0`), this script:
 #   1. Connects to a PMF-enabled AP (`ap5`, initial IGTK id 4).
@@ -81,7 +81,7 @@ elif [[ $security == wpa2-pmf2 ]]; then
     pmf_opt=",pmf=2"
     host_security="wpa2"
 else
-    # os/wpa.fs supports AKM 2 (PSK), AKM 6 (PSK256), and AKM 8 (SAE); pmf=1 negotiates PMF with AKM 2.
+    # services/network/wpa.fs supports AKM 2 (PSK), AKM 6 (PSK256), and AKM 8 (SAE); pmf=1 negotiates PMF with AKM 2.
     ssid="fsc-wpa2"
     pw="fsc-passphrase"
     sec_spec="wpa2:${pw}"
@@ -98,7 +98,7 @@ else
     expected_waits=2
 fi
 
-# os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<drv>.
+# harness/probes/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<drv>.
 if (( ${#steps} >= 2000 )); then
     echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
     exit 2

@@ -1,4 +1,4 @@
-/// Gen12 (Xe-LP, TGL/ADL) 3D pipeline on the render engine: the 3DSTATE_*
+/// Gen9 (KBL) and Gen12 (Xe-LP, TGL/ADL) 3D pipeline: the 3DSTATE_*
 /// commands the command streamer (Cs.fs) hands over, and 3DPRIMITIVE, which
 /// runs VF -> VS -> clip / viewport -> SF / raster -> WM / PS -> output
 /// merger.  Shaders run on the EU emulator (../gpu Gen12Emu); the
@@ -25,9 +25,18 @@ open Gpu.Intel.Gen12Emu
 
 // ------------------------------------------------------------------ state --
 
-/// 3D front-end state of one render engine (part of the logical context on
-/// real HW; Mesa / IGT re-emit what they use in every batch).
-type RState() =
+/// Draw diagnostics of one render engine, across all its contexts.
+type RDiag() =
+    member val Draws = 0L with get, set
+    /// Draws that used each gap.
+    member val GapDraws = Dictionary<string, int64>()
+
+/// 3D front-end state. It is part of the logical context: Mesa iris resumes
+/// a context with a bare 3DPRIMITIVE. On the Gen9 RCS each context owns one
+/// (Cs.Frontend); on later generations the model still keeps a single
+/// engine-wide instance. `diag` belongs to the engine.
+type RState(diag: RDiag) =
+    member _.Diag = diag
     /// Last packet of each (non-array) 3DSTATE command, by genxml name.
     member val Pkts = Dictionary<string, uint32[]>()
     /// VERTEX_BUFFER_STATE per vertex buffer index (4 dwords).
@@ -41,13 +50,10 @@ type RState() =
     member val ConstAllValid : bool[] = Array.create 5 false
     /// PIPELINE_SELECT: 0 3D, 1 media, 2 GPGPU.
     member val Pipeline = 0 with get, set
-    member val Draws = 0L with get, set
     member val Prims = 0L with get, set
     member val Pixels = 0L with get, set
     /// Unmodelled state the current draw uses (gap name -> first detail).
     member val DrawGaps = System.Collections.Generic.Dictionary<string, string>()
-    /// Draws that used each gap.
-    member val GapDraws = System.Collections.Generic.Dictionary<string, int64>()
     member val PsThreads = 0L with get, set
     member val VsThreads = 0L with get, set
     member val LogCount = 0 with get, set
@@ -56,6 +62,10 @@ type RState() =
         match this.Pkts.TryGetValue name with
         | true, p -> p
         | _ -> null
+    /// Drop the leftovers of a draw that was abandoned midway.
+    member this.DropDraw() =
+        this.DrawGaps.Clear()
+        this.Pixels <- 0L
 
 /// Result of a 3D command (shares the CS outcome type with the GPGPU path).
 type Outcome = Compute.Outcome
@@ -68,6 +78,7 @@ let private addr64 (lo: uint32) (hi: uint32) = (uint64 hi <<< 32) ||| uint64 lo
 
 /// Exception carrying an "unimplemented feature" message out of the draw.
 exception RenderUnsupported of string
+exception private ShaderHang of string
 let private unsupported (m: string) : 'a = raise (RenderUnsupported m)
 
 // --------------------------------------------------------- vertex fetch --
@@ -169,6 +180,23 @@ type private EuMem(mem: GtMem, space: Space) =
         member _.Read(va, buf, off, len) = mem.Read(space, va, buf, off, len)
         member _.Write(va, buf, off, len) = mem.Write(space, va, buf, off, len)
 
+let private runShader (d: Draw) stage mem state threads =
+    let gen9 = d.G.Desc.GraphicsVer = 900
+    let run = if gen9 then Gpu.Intel.LegacyEu.runThreadGroup else runThreadGroup
+    match run mem state threads Compute.MAX_STEPS_PER_GROUP with
+    | Completed n -> n
+    | Fault f ->
+        let reason = $"{stage} EU fault: va 0x{f.Va:x} ip 0x{f.Ip:x}: {f.Message}"
+        if gen9 then raise (ShaderHang reason)
+        d.Log reason
+        0L
+    | StepLimit _ -> raise (ShaderHang $"{stage} thread never ends")
+    | EuResult.Unsupported(ip, m) ->
+        let b = Array.zeroCreate<byte> 16
+        let ok = d.Mem.Read(d.Space, ip, b, 0, b.Length)
+        let hex = if ok then Convert.ToHexString b else "unmapped"
+        unsupported ($"{stage} EU 0x{ip:x}: {m} (ksp 0x{state.KernelStartOffset:x} ibase 0x{state.InstructionBase:x} [{hex}])")
+
 /// Push constants of a stage: CONSTANT_ALL (if its stage bit was used) or
 /// the 3DSTATE_CONSTANT_* body; buffers 0-3 in order, each `read length`
 /// 32-byte units (Gen12: absolute GPU addresses).
@@ -247,7 +275,7 @@ let private formatOrNull (id: int) = RenderSurf.format id
 
 /// Fetch the VF output (element array -> VUE slots) for one vertex.
 let private fetchVertex (d: Draw) (vueDw: int) (index: uint32) (instance: uint32) (startInstance: uint32)
-                        (vertexIdForSgvs: uint32) (xp: uint32[]) : uint32[] =
+                        (vertexIdForSgvs: uint32) (xp: uint32[]) (packing: uint32[]) : uint32[] =
     let vue = Array.zeroCreate<uint32> vueDw
     let ve = d.St.Ve
     let n = ve.Length / 2
@@ -313,6 +341,19 @@ let private fetchVertex (d: Draw) (vueDw: int) (index: uint32) (instance: uint32
     if bit sg2b 15 then
         let i = 4 * int (bits sg2b 5 0) + int (bits sg2b 14 13)
         if i < vue.Length then vue.[i] <- xp.[2]
+    // Component packing follows the component controls and SGVS overrides.
+    // The enabled dwords are consecutive, even across vec4 boundaries.
+    // Elements 32 and 33 have no mask fields and retain all components.
+    if not (isNull packing) then
+        let mutable dst = 0
+        for e = 0 to n - 1 do
+            if bit ve.[2 * e] 25 then
+                let mask = if e < 32 then packing.[1 + e / 8] >>> (4 * (e % 8)) else 15u
+                for c = 0 to 3 do
+                    if bit mask c then
+                        vue.[dst] <- vue.[4 * e + c]
+                        dst <- dst + 1
+        Array.Clear(vue, dst, 4 * n - dst)
     vue
 
 // ------------------------------------------------------------- the VS ----
@@ -323,6 +364,7 @@ let private runVs (d: Draw) (vues: ResizeArray<uint32[]>) : int64 =
     let vs = d.St.Pkt "3DSTATE_VS"
     if isNull vs || not (bit vs.[7] 0) then 0L
     else
+    if d.G.Desc.GraphicsVer = 900 && not (bit vs.[7] 2) then unsupported "Gen9 VS SIMD4x2 dispatch"
     let ksp = addr64 (vs.[1] &&& ~~~0x3Fu) vs.[2]
     let readOff = int (bits vs.[6] 9 4)
     let readLen = int (bits vs.[6] 16 11)
@@ -362,8 +404,7 @@ let private runVs (d: Draw) (vues: ResizeArray<uint32[]>) : int64 =
     let mutable instrs = 0L
     let n = vues.Count
     let mutable first = 0
-    // Snapshot the inputs: the VS overwrites the entry it reads.
-    let inputs = Array.init n (fun i -> Array.copy vues.[i])
+    // Build each SIMD8 payload before its URB writes overwrite those entries.
     while first < n do
         let cnt = min 8 (n - first)
         let threads =
@@ -380,15 +421,11 @@ let private runVs (d: Draw) (vues: ResizeArray<uint32[]>) : int64 =
                let dataStart = grfStart + cregs
                for k in 0 .. readLen * 8 - 1 do
                    for l in 0 .. cnt - 1 do
-                       let src = inputs.[first + l]
+                       let src = vues.[first + l]
                        let di = readOff * 8 + k
                        put (dataStart + k) l (if di < src.Length then src.[di] else 0u)
                yield { Grf = g; ChannelMask = (1u <<< cnt) - 1u } |]
-        match runThreadGroup eu es threads Compute.MAX_STEPS_PER_GROUP with
-        | Completed k -> instrs <- instrs + k
-        | Fault f -> d.Log($"VS EU fault: va 0x{f.Va:x} ip 0x{f.Ip:x}: {f.Message}")
-        | EuResult.Unsupported(ip, m) -> unsupported ($"VS EU 0x{ip:x}: {m}")
-        | StepLimit _ -> raise (Compute.Hang "VS thread never ends" |> fun _ -> RenderUnsupported "VS hang")
+        instrs <- instrs + runShader d "VS" eu es threads
         d.St.VsThreads <- d.St.VsThreads + 1L
         first <- first + cnt
     instrs
@@ -558,29 +595,43 @@ type private DepthBuf =
 let private depthSurf (d: Draw) : DepthBuf =
     let db = d.St.Pkt "3DSTATE_DEPTH_BUFFER"
     let sb = d.St.Pkt "3DSTATE_STENCIL_BUFFER"
-    let mk (p: uint32[]) (fmtId: int) (cpp: int) (ha: int) (va: int) (pitchMask: uint32) (trmDw: int) =
-        let w = int (bits p.[4] 14 1) + 1
-        let h = int (bits p.[4] 30 17) + 1
-        let depth = int (bits p.[5] 30 20) + 1
-        let f = RenderSurf.format fmtId
-        { Type = SurfType.S2D; FormatId = fmtId; Fmt = f; Tile = Tile.Y; Trm = int (bits p.[trmDw] 31 30)
+    let gen9 = d.G.Desc.GraphicsVer = 900
+    // Gen9's five-dword stencil packet shares all geometry with the
+    // depth buffer, but has its own pitch, QPitch and base address.
+    let mk (p: uint32[]) fmtId ha va stencil =
+        let wTile = gen9 && stencil
+        let geom = if wTile then db else p
+        let w = int (if gen9 then bits geom.[4] 17 4 else bits geom.[4] 14 1) + 1
+        let h = int (if gen9 then bits geom.[4] 31 18 else bits geom.[4] 30 17) + 1
+        let depth = int (if gen9 then bits geom.[5] 31 21 else bits geom.[5] 30 20) + 1
+        let first = int (if gen9 then bits geom.[5] 20 10 else bits geom.[5] 18 8)
+        let pitchMask = if stencil then 0x1FFFFu else 0x3FFFFu
+        { Type = SurfType.S2D; FormatId = fmtId; Fmt = RenderSurf.format fmtId
+          Tile = (if wTile then Tile.W else Tile.Y); Trm = int (bits geom.[6] 31 30)
           Width = w; Height = h; Depth = depth; Pitch = int (p.[1] &&& pitchMask) + 1
-          QPitch = int (bits p.[7] 14 0) <<< 2; Base = addr64 p.[2] p.[3]; MipCount = 0; MinLod = 0
-          HAlign = ha; VAlign = va; IsArray = depth > 1; MinArray = int (bits p.[5] 18 8)
-          RtvExtent = int (bits p.[7] 31 21); XOff = 0; YOff = 0; Scs = [| 4; 5; 6; 7 |]; AuxMode = 0
+          QPitch = int (bits p.[if wTile then 4 else 7] 14 0) <<< 2; Base = addr64 p.[2] p.[3]; MipCount = 0; MinLod = 0
+          HAlign = ha; VAlign = va; IsArray = depth > 1; MinArray = first
+          RtvExtent = int (bits geom.[7] 31 21); XOff = 0; YOff = 0; Scs = [| 4; 5; 6; 7 |]; AuxMode = 0
           AuxBase = 0UL; AuxPitch = 0; ClearValueAddrEnable = false; ClearValueAddr = 0UL; NumSamples = 1
           Raw = [||] }
-    let ds, fmt, wr, lod, minA =
-        if isNull db || db.Length < 8 || bits db.[1] 31 29 = 7u then None, 0, false, 0, 0
+    let hasDb = not (isNull db) && db.Length >= 8
+    let lod = if not hasDb then 0 elif gen9 then int (bits db.[4] 3 0) else int (bits db.[7] 19 16)
+    let ds, fmt, wr =
+        if not hasDb || bits db.[1] 31 29 = 7u then None, 0, false
         else
-            let fmt = int (bits db.[1] 26 24)
-            // D32_FLOAT 1 -> R32_FLOAT, D24_UNORM_X8 3 -> R24_UNORM_X8_TYPELESS, D16 5 -> R16_UNORM
-            let fid, cpp = match fmt with 1 -> 0xD8, 4 | 3 -> 0xD9, 4 | _ -> 0x10A, 2
-            let va = if fmt = 5 then 8 else 4
-            Some (mk db fid cpp 8 va 0x3FFFFu 6), fmt, bit db.[1] 28, int (bits db.[7] 19 16), int (bits db.[5] 18 8)
+            let fmt = int (if gen9 then bits db.[1] 20 18 else bits db.[1] 26 24)
+            let fid = match fmt with 1 -> 0xD8 | 3 -> 0xD9 | _ -> 0x10A
+            let ha = if gen9 && fmt <> 5 then 4 else 8
+            let va = if not gen9 && fmt = 5 then 8 else 4
+            Some (mk db fid ha va false), fmt, bit db.[1] 28
     let ss, swr =
-        if isNull sb || sb.Length < 8 || bits sb.[1] 31 29 = 7u then None, false
-        else Some (mk sb 0x140 1 16 8 0x1FFFFu 6), bit sb.[1] 28
+        if isNull sb then None, false
+        elif gen9 then
+            if hasDb && sb.Length = 5 && bit sb.[1] 31 then Some (mk sb 0x140 8 8 true), bit db.[1] 27
+            else None, false
+        elif sb.Length < 8 || bits sb.[1] 31 29 = 7u then None, false
+        else Some (mk sb 0x140 16 8 true), bit sb.[1] 28
+    let minA = match ds, ss with Some s, _ | _, Some s -> s.MinArray | _ -> 0
     { Surf = ds; Fmt = fmt; Write = wr; Stencil = ss; StencilWrite = swr; Lod = lod; MinArray = minA
       Hiz =
         let h = d.St.Pkt "3DSTATE_HIER_DEPTH_BUFFER"
@@ -619,11 +670,10 @@ let private writeDepthRaw (d: Draw) (db: DepthBuf) (s: Surf) (x: int) (y: int) (
 // 3DSTATE_CLEAR_PARAMS depth value (iris changes the clear value without a
 // new WM_HZ_OP when the slice is already cleared, iris_clear.c
 // fast_clear_depth); depth writes, depth resolves and partial clears fill
-// it into the depth surface first.  Intel's HiZ encoding is undocumented: a
-// cleared block carries the model's marker in its first dword, anything else
-// means "the depth surface holds the data".
-
-let private HizClear = 0x5A49484Du
+// it into the depth surface first. ISL isl_aux_get_initial_state: up to
+// ICL, zeroed HiZ means CLEAR; Iris can omit the first WM_HZ_OP entirely.
+// On Xe zero means invalid, not clear. Model the other state with a marker.
+let private hizMarker = 0x5A49484Du
 
 let private hizVa (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
     match db.Hiz with
@@ -634,10 +684,13 @@ let private hizVa (db: DepthBuf) (s: Surf) (x: int) (y: int) (slice: int) =
         let by = (y + oy) / 4 + (slice + db.MinArray) * hq
         hb + uint64 (tiledOffset Tile.Y hp (int64 bx * 16L) (int64 by))
 
-let private hizIsClear (d: Draw) (va: uint64) = va <> 0UL && d.Mem.Read32(d.Space, va) = HizClear
+let private hizIsClear (d: Draw) (va: uint64) =
+    va <> 0UL && d.Mem.Read32(d.Space, va) = (if d.G.Desc.GraphicsVer < 1200 then 0u else hizMarker)
 
 let private hizMark (d: Draw) (va: uint64) (clear: bool) =
-    if va <> 0UL then d.Mem.Write(d.Space, va, BitConverter.GetBytes(if clear then HizClear else 0u), 0, 4) |> ignore
+    if va <> 0UL then
+        let zero = clear = (d.G.Desc.GraphicsVer < 1200)
+        d.Mem.Write32(d.Space, va, if zero then 0u else hizMarker)
 
 let private clearDepthValue (d: Draw) = fbits (pkt d "3DSTATE_CLEAR_PARAMS" 1)
 
@@ -737,9 +790,17 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
     let slotGroup = int ((desc >>> 11) &&& 1u)
     let mt = int ((desc >>> 14) &&& 0xFu)
     if mt <> 12 then raise (EuSharedUnsupported ($"render cache message type {mt}"))
-    let rtIndex = int ((req.ExDesc >>> 12) &&& 7u)
-    let nullRt = bit req.ExDesc 20
-    let src0Alpha = bit req.ExDesc 15
+    // Before Gen11, MRT and dual-source writes carry r0/r1 explicitly.
+    // The target and source-alpha flag moved to ExDesc in Gen11.
+    let legacyHeader = d.G.Desc.GraphicsVer = 900 && req.Header
+    if legacyHeader && req.Payload.Length < 64 then raise (EuSharedUnsupported "short RT header")
+    let rtIndex =
+        if legacyHeader then int (BitConverter.ToUInt32(req.Payload, 8) &&& 7u)
+        else int ((req.ExDesc >>> 12) &&& 7u)
+    let nullRt = d.G.Desc.GraphicsVer >= 1100 && bit req.ExDesc 20
+    let src0Alpha =
+        if legacyHeader then bit (BitConverter.ToUInt32(req.Payload, 0)) 11
+        else bit req.ExDesc 15
     let extra = d.St.Pkt "3DSTATE_PS_EXTRA"
     let e1 = if isNull extra then 0u else extra.[1]
     let oMask = bit e1 29
@@ -769,14 +830,14 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
     let col1Reg = if dualSrc then (let r = reg in reg <- reg + 4 * rpc; r) else -1
     let depthReg = if compDepth then (let r = reg in reg <- reg + rpc; r) else -1
     let _stencilReg = if compStencil then (let r = reg in reg <- reg + 1; r) else -1
+    if reg > req.Mlen + req.ExMlen then raise (EuSharedUnsupported "short RT write payload")
     let chan (baseReg: int) (c: int) (lane: int) =
         if replicated then u32 baseReg c
         else u32 (baseReg + c * rpc + lane / 8) (lane % 8)
-    // pixels this message covers
-    let mutable mask = 0u
-    for i in 0 .. lanes - 1 do
-        let pl = laneBase + i
-        if bit req.ExecMask i && bit th.Mask pl then mask <- mask ||| (1u <<< i)
+    // A pre-Gen11 MRT header contains the dispatched pixel enables in
+    // r1.7 (r2.7 in the second SIMD32 half), updated by discard.
+    let headerMask = if legacyHeader then u32 1 7 >>> (laneBase % 16) else UInt32.MaxValue
+    let mutable mask = req.ExecMask &&& (th.Mask >>> laneBase) &&& headerMask &&& ((1u <<< lanes) - 1u)
     // oMask (single sample: bit 0)
     if omReg >= 0 then
         for i in 0 .. lanes - 1 do
@@ -833,11 +894,11 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
             let fastClear = op = 1
             let resolve = op >= 2
             let ccsOn = RenderCcs.usesCcs rt.AuxMode && d.Ccs.Enabled
-            let clearRaw =
-                if rt.ClearValueAddrEnable then Array.init 4 (fun i -> d.Mem.Read32(d.Space, rt.ClearValueAddr + 4UL * uint64 i))
+            let clearColor =
+                if not fastClear || ccsOn then null
+                elif d.Ccs.Gen9 then rt.Raw.[12..15]
+                elif rt.ClearValueAddrEnable then Array.init 4 (fun i -> d.Mem.Read32(d.Space, rt.ClearValueAddr + 4UL * uint64 i))
                 else Array.zeroCreate 4
-            // without a CCS a fast clear can only write the colour itself
-            let clearColor = if fastClear && not ccsOn then clearRaw else null
             let clampF (x: float32) =
                 match clampRange with
                 | 0 -> max 0.0f (min 1.0f x)
@@ -857,37 +918,44 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
             if fastClear && not ccsOn then gap d "rt_fast_clear_without_ccs" ""
             let rtW, rtH = max 1 (rt.Width >>> rtLod), max 1 (rt.Height >>> rtLod)
             // the clear colour in the surface format (sRGB-encoded for sRGB formats)
-            let clearNative () = RenderCcs.clearBytes d.Mem d.Space rt
-            // a CLEAR block becomes real data: fill its 256 B with the clear colour
+            let clearNative () = RenderCcs.clearBytes d.Ccs d.Mem d.Space rt
+            // A Gen9 cache-line pair is 32 bytes across and four rows
+            // high. Its two Y-tiled lines are 512 bytes apart.
             let materialize (va: uint64) =
                 let nb = clearNative ()
-                let blk = Array.zeroCreate<byte> 256
+                let size = if d.Ccs.Gen9 then 64 else 256
+                let blk = Array.zeroCreate<byte> size
                 let mutable o = 0
-                while o + cpp <= 256 do
+                while o + cpp <= size do
                     Array.blit nb 0 blk o cpp
                     o <- o + cpp
-                d.Mem.Write(d.Space, va &&& ~~~255UL, blk, 0, 256) |> ignore
-            if fastClear && ccsOn && rt.ClearValueAddrEnable && cpp <= 8 then
+                if d.Ccs.Gen9 then
+                    let first = va &&& ~~~0x23FUL
+                    d.Mem.Write(d.Space, first, blk, 0, 64) |> ignore
+                    d.Mem.Write(d.Space, first + 512UL, blk, 0, 64) |> ignore
+                else d.Mem.Write(d.Space, va &&& ~~~255UL, blk, 0, 256) |> ignore
+            if fastClear && ccsOn && not d.Ccs.Gen9 && rt.ClearValueAddrEnable && cpp <= 8 then
                 // the hardware stores the converted (surface format) clear value at +16
                 d.Mem.Write(d.Space, rt.ClearValueAddr + 16UL, clearNative (), 0, 8) |> ignore
             if (fastClear && ccsOn) || resolve then
                 for i in 0 .. lanes - 1 do
                     if bit mask i then
                         let pl = laneBase + i
-                        let x, y = th.Px.[pl], th.Py.[pl]
-                        if ccsOn && x >= 0 && y >= 0 && x < rtW && y < rtH then
-                            let va = elementVa rt x y rt.MinArray rtLod
-                            let st0 = d.Ccs.State va
-                            match op with
-                            | 1 -> if st0 <> RenderCcs.Clear then d.Ccs.SetState(va, RenderCcs.Clear)
-                            | 2 -> if st0 <> RenderCcs.Uncompressed then d.Ccs.SetState(va, RenderCcs.Uncompressed)
-                            | 3 ->
-                                if st0 = RenderCcs.Clear then
-                                    materialize va
-                                    d.Ccs.SetState(va, RenderCcs.Uncompressed)
-                            | _ ->
-                                if st0 = RenderCcs.Clear then materialize va
-                                if st0 <> RenderCcs.Uncompressed then d.Ccs.SetState(va, RenderCcs.Uncompressed)
+                        // SKL clear/resolve rectangles are scaled down by
+                        // eight CCS elements in both dimensions (BSpec 2424).
+                        let blocks = if d.Ccs.Gen9 then 8 else 1
+                        let bw, bh = if d.Ccs.Gen9 then 32 / cpp, 4 else 1, 1
+                        let x0, y0 = th.Px.[pl] * blocks * bw, th.Py.[pl] * blocks * bh
+                        if ccsOn && x0 >= 0 && y0 >= 0 then
+                            for y in y0 .. bh .. min (rtH - 1) (y0 + blocks * bh - 1) do
+                                for x in x0 .. bw .. min (rtW - 1) (x0 + blocks * bw - 1) do
+                                    let va = elementVa rt x y rt.MinArray rtLod
+                                    let entry = d.Ccs.Entry(rt, x, y, rt.MinArray, rtLod, va)
+                                    let st0 = d.Ccs.State entry
+                                    if op >= 3 && st0 = RenderCcs.Clear then materialize va
+                                    let target = if fastClear then RenderCcs.Clear else RenderCcs.Uncompressed
+                                    if st0 <> target && (op <> 3 || st0 = RenderCcs.Clear) then
+                                        d.Ccs.SetState(entry, target)
             else
                 for i in 0 .. lanes - 1 do
                     if bit mask i then
@@ -902,7 +970,8 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
                             if keep then
                                 let slice = rt.MinArray
                                 let va = elementVa rt x y slice rtLod
-                                let st0 = if ccsOn then d.Ccs.State va else RenderCcs.Uncompressed
+                                let entry = if ccsOn then d.Ccs.Entry(rt, x, y, slice, rtLod, va) else struct (0UL, 0)
+                                let st0 = if ccsOn then d.Ccs.State entry else RenderCcs.Uncompressed
                                 if st0 = RenderCcs.Clear then materialize va
                                 let cur = d.Tm.ReadElem(va, cpp)
                                 Array.blit cur 0 ebuf 0 cpp
@@ -947,7 +1016,7 @@ let private rtWrite (d: Draw) (btVa: uint64) (th: PsThread) (db: DepthBuf) (late
                                         for c in 0 .. 2 do outv.[c] <- ubits (linearToSrgb (fbits outv.[c]))
                                     encode f outv writeMask ebuf 0
                                 d.Tm.WriteElem(va, ebuf, cpp)
-                                if ccsOn && st0 <> RenderCcs.Compressed then d.Ccs.SetState(va, RenderCcs.Compressed)
+                                if ccsOn && st0 <> RenderCcs.Compressed then d.Ccs.SetState(entry, RenderCcs.Compressed)
     null
 
 /// Rasterize and shade.  `setup` = the 3 vertices whose attributes define
@@ -1218,15 +1287,7 @@ let private rasterize (r: Raster) (setup: Vtx[]) (cover: (float32 * float32)[]) 
         // sr0.2 = the pixels the thread was dispatched for (helpers excluded),
         // sr0.3 / execution = the vector mask of whole subspans (Gfx12).
         r.Es.PixelMasks <- ths |> Array.map (fun t -> t.Mask)
-        match runThreadGroup r.Eu r.Es inits Compute.MAX_STEPS_PER_GROUP with
-        | Completed k -> r.Instrs <- r.Instrs + k
-        | Fault f -> d.Log($"PS EU fault: va 0x{f.Va:x} ip 0x{f.Ip:x}: {f.Message}")
-        | EuResult.Unsupported(ip, m) ->
-            let b = Array.zeroCreate<byte> 32
-            let ok = d.Mem.Read(d.Space, ip, b, 0, 32)
-            let hex = String.Join(" ", b |> Array.chunkBySize 4 |> Array.map (fun w -> $"{BitConverter.ToUInt32(w, 0):x8}"))
-            unsupported ($"PS EU 0x{ip:x}: {m} (ksp 0x{r.Es.KernelStartOffset:x} ibase 0x{r.Es.InstructionBase:x} read={ok} [{hex}])")
-        | StepLimit _ -> unsupported "PS thread never ends"
+        r.Instrs <- r.Instrs + runShader d "PS" r.Eu r.Es inits
         d.St.PsThreads <- d.St.PsThreads + int64 nThreads
 
 // ------------------------------------------------------------- the draw ----
@@ -1439,15 +1500,12 @@ let private draw (d: Draw) (c: uint32[]) (len: int) (readReg: int -> uint32) : i
     // state the model does not implement (counted per draw; see RENDER_GAPS.md)
     let sm = d.St.Pkt "3DSTATE_SAMPLE_MASK"
     if not (isNull sm) && sm.Length > 1 && sm.[1] &&& 1u = 0u then gap d "sample_mask" ($"0x{sm.[1]:x}")
-    let vcp = d.St.Pkt "3DSTATE_VF_COMPONENT_PACKING"
-    // Each nibble enables XYZW for one vertex element. A full mask for
-    // every valid element (including i915's null state) keeps vec4 slots
-    // unchanged. Disabled trailing elements do not consume an attribute.
-    if not (isNull vcp) && vcp.Length = 5 && (vcp.[1] ||| vcp.[2] ||| vcp.[3] ||| vcp.[4]) <> 0u then
-        for e = 0 to min 32 (d.St.Ve.Length / 2) - 1 do
-            if bit d.St.Ve.[2 * e] 25 then
-                let mask = (vcp.[1 + e / 8] >>> (4 * (e % 8))) &&& 15u
-                if mask <> 15u then gap d "vf_component_packing" ($"element {e}, mask 0x{mask:x}")
+    let packing =
+        if not (bit vf0 9) then null
+        else
+            let p = d.St.Pkt "3DSTATE_VF_COMPONENT_PACKING"
+            if isNull p || p.Length <> 5 then unsupported "missing VF component enables"
+            p
     let wm1 = pkt d "3DSTATE_WM" 1
     if bit wm1 4 then gap d "polygon_stipple" ""
     if bit wm1 3 then gap d "line_stipple" ""
@@ -1467,7 +1525,7 @@ let private draw (d: Draw) (c: uint32[]) (len: int) (readReg: int -> uint32) : i
                     | None -> order.Add -1
                     | Some idx ->
                         let vid = if random then idx else start + i
-                        entries.Add(fetchVertex d vueDw idx inst sinst vid xp)
+                        entries.Add(fetchVertex d vueDw idx inst sinst vid xp packing)
                         order.Add(entries.Count - 1)
             verts <- verts + int64 vcount
             let vsOn = not (isNull vsP) && bit vsP.[7] 0
@@ -1665,18 +1723,18 @@ let private draw (d: Draw) (c: uint32[]) (len: int) (readReg: int -> uint32) : i
                 totalInstrs <- totalInstrs + rr.Instrs
                 rr.Instrs <- 0L
     for kv in d.St.DrawGaps do
-        let n = match d.St.GapDraws.TryGetValue kv.Key with | true, v -> v | _ -> 0L
+        let n = match d.St.Diag.GapDraws.TryGetValue kv.Key with | true, v -> v | _ -> 0L
         if n = 0L then
-            d.Log ($"render gap {kv.Key} first used by draw {d.St.Draws} {kv.Value}")
+            d.Log ($"render gap {kv.Key} first used by draw {d.St.Diag.Draws} {kv.Value}")
             // a state the model does not implement must not pass by luck
             let key = kv.Key |> Seq.fold (fun h ch -> (h ^^^ int ch) * 16777619) (int 0x811C9DC5u)
             Lint.report d.G "gt_unimplemented_state" (key &&& 0x7FFFFFFF)
-                ($"3D: {kv.Key} {kv.Value} first used by draw {d.St.Draws} (not modelled; results would not match hardware)")
-        d.St.GapDraws.[kv.Key] <- n + 1L
+                ($"3D: {kv.Key} {kv.Value} first used by draw {d.St.Diag.Draws} (not modelled; results would not match hardware)")
+        d.St.Diag.GapDraws.[kv.Key] <- n + 1L
     d.St.DrawGaps.Clear()
-    if d.St.Draws % 500L = 0L && d.St.GapDraws.Count > 0 then
-        let parts = d.St.GapDraws |> Seq.map (fun kv -> kv.Key + "=" + string kv.Value)
-        d.Log ($"render gaps after {d.St.Draws} draws: " + String.Join(" ", parts))
+    if d.St.Diag.Draws % 500L = 0L && d.St.Diag.GapDraws.Count > 0 then
+        let parts = d.St.Diag.GapDraws |> Seq.map (fun kv -> kv.Key + "=" + string kv.Value)
+        d.Log ($"render gaps after {d.St.Diag.Draws} draws: " + String.Join(" ", parts))
     // statistics (3DSTATE_VF_STATISTICS gates the IA counters)
     let g = d.G
     if bit (pkt d "3DSTATE_VF_STATISTICS" 0) 0 then
@@ -1823,21 +1881,22 @@ let exec (g: Gpu) (st: RState) (cs: Compute.CsState) (mem: GtMem) (space: Space)
         Compute.Done 0L
     | "3DSTATE_WM_HZ_OP" ->
         st.Pkts.[name] <- cmd
-        let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg) }
+        let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg, g.Desc.GraphicsVer = 900) }
         (try hzOp d cmd; Compute.Done 1000L
          with RenderUnsupported m -> Compute.Unsupported m)
     | "3DPRIMITIVE" | "3DPRIMITIVE_EXTENDED" ->
         if bit c.[0] 8 && not pred then Compute.Done 0L
         else
-            let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg) }
+            let d = { G = g; St = st; Cs = cs; Mem = mem; Space = space; Log = log; Tm = TexMem(mem, space); Ccs = RenderCcs.Ccs(mem, space, readReg, g.Desc.GraphicsVer = 900) }
             // the guest may have rewritten shaders since the last draw
             invalidateICache ()
-            st.Draws <- st.Draws + 1L
+            st.Diag.Draws <- st.Diag.Draws + 1L
             try
                 let instrs = draw d cmd len readReg
                 Compute.Done (DRAW_NS + instrs / 96L)
             with
             | RenderUnsupported m -> Compute.Unsupported ("3DPRIMITIVE: " + m)
+            | ShaderHang m -> Compute.Hang m
     | _ ->
         st.Pkts.[name] <- cmd
         Compute.Done 0L

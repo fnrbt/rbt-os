@@ -83,7 +83,7 @@ Nothing goes to `/tmp`.
 | 00:02.0 | Intel GPU (`fsc-intel-gpu`) | `harness/multi/devices/gpu` |
 | 00:04.0 | NVMe (QEMU `nvme`) | `harness/multi/devices/nvme` |
 | 00:05.0 | reserved: I226 NIC (track I) | `models/nic/multi/nic` |
-| 00:06.0 | virtio-net (QEMU `virtio-net-pci`, own user-net 10.0.4.0/24; OS driver os/vnet.fs, track N2) | `models/nic/multi/vnet` |
+| 00:06.0 | virtio-net (QEMU `virtio-net-pci`, own user-net 10.0.4.0/24; OS driver drivers/network/vnet.fs, track N2) | `models/nic/multi/vnet` |
 | 00:07.0 | RTL8125B 2.5GbE NIC (fakenic rtl8125 model, own user-net 10.0.3.0/24; track N2) | `models/nic/multi/nic2` |
 | 00:14.0 | xHCI + USB keyboard (QEMU `qemu-xhci`, `usb-kbd`) | `harness/multi/devices/xhci-kbd` |
 | 00:15.0 | reserved: LPSS I2C controller + touchpad (track T) | `models/hid/multi/touchpad` |

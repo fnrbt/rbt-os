@@ -19,14 +19,14 @@ Ring-0 execution is gated by unforgeable kernel capabilities rather than file pa
 - A plain `FrozenBuf` or `BoxImage` grant can never be relabeled as `TrustedRbo`.
 - `CapRpc` transfers `TrustedCode of TrustedRbo` (`trustedCodeKind = 9`) with kernel-managed reference counting and automatic release on channel close or error.
 
-## 3. Boot-Once `RboMinter` & Closing Open Recursion (`os/ipc.fs`, `os/kernel.fs`, `os/packages.fs`)
+## 3. Boot-Once `RboMinter` & Closing Open Recursion (`os/ipc.fs`, `os/kernel.fs`, `user/packages/packages.fs`)
 
 - `rboMintAuthority ()` yields `Some RboMinter` **exactly once** during boot (`rboMinterClaimed`); any subsequent call returns `None` (and kernel boot panics if already claimed).
 - Only a holder of `RboMinter` can call `rboSealTrusted`, `rboMintFromBytes`, or `Packages.requireTrustedRboHandle` to seal private bytes into a `TrustedRbo`.
 - **No open-recursion privilege escalation:** downstream processes may freely wrap, filter, extend, or replace `Packages/1` providers or dynamic loaders for their children. Because ring-0 loaders (`ManagedLink`, `PkgAppHost`) accept only a `TrustedRbo`—never raw bytes or a `FrozenBuf`—no descendant can declare arbitrary bytes safe for ring 0.
 - **TCB boundary:** `rbt-compiler` and any process granted `RboMinter` sit inside the ring-0 TCB; everything else is isolated in ring 3.
 
-## 4. Private Storage & Re-Minting Safe Code on Boot (`os/packages.fs`, `os/block_lease.fs`)
+## 4. Private Storage & Re-Minting Safe Code on Boot (`user/packages/packages.fs`, `services/storage/block_lease.fs`)
 
 Everything in `rbt-os` is private unless explicitly shared: a process's `BlockLease` or `VfsScope` is inaccessible to parents, siblings, or children that were not granted it.
 

@@ -29,7 +29,7 @@ namespace RbtOs.DotNetAot
         public const ulong LogCapDefault = 2UL;
         public const ulong VfsCapDefault = 3UL;
 
-        // VfsScope open rights bits (matching os/vfs_scope.fs / rbt_pal.h).
+        // VfsScope open rights bits (matching services/storage/vfs_scope.fs / rbt_pal.h).
         public const uint VfsRightRead = 1U << 0;
         public const uint VfsRightWrite = 1U << 1;
 

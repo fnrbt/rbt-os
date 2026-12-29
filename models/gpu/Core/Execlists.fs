@@ -9,6 +9,8 @@
 /// current values back into the same slots; INDIRECT_CTX (size-limited) and
 /// BB_PER_CTX_PTR buffers run after the restore.  A context preempted inside
 /// a batch resumes there (the hardware keeps the batch state in the image).
+/// The Gen9 RCS image also holds the 3D / GPGPU front-end state (pipeline
+/// select, base addresses, 3DSTATE_*); the model keeps it in Eng.Frontend(s).
 ///
 /// CSB entry (gen12, intel_execlists_submission.c): lower dword bit 0 =
 /// switched to new queue, bits 15-25 sw context id switched to (0x7FF =
@@ -49,6 +51,8 @@ let private log (g: Gpu) (e: Eng) (msg: string) =
 let swId (desc: uint64) = uint32 (desc >>> 37) &&& 0x7FFu
 let lrcaOf (desc: uint64) = desc &&& 0xFFFFF000UL
 let private CTX_DESC_FORCE_RESTORE = 4UL
+/// CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT (CONTEXT_CONTROL).
+let private CTX_RESTORE_INHIBIT = 1u
 
 /// Masked registers inside the context image (upper 16 bits select).
 let private maskedOff = HashSet [ RING_MI_MODE; RING_CONTEXT_CONTROL; RING_MODE_GEN7; 0xC0 ]
@@ -142,6 +146,31 @@ let syncLive (g: Gpu) (e: Eng) =
         g.Put(e.Reg RING_BBADDR_UDW, uint32 (f.Va >>> 32))
         g.Put(e.Reg RING_BB_STATE, (match f.Space with Ggtt -> 0u | _ -> 1u <<< 5))
 
+let private hasFrontend (e: Eng) = e.Gen9 && e.Def.Class = 0
+
+/// Move the front-end state of the context being restored from Frontends to
+/// the engine. It is used only if the image is still the one it was saved
+/// with; an inhibited (new or scrubbed), recycled or rewritten image starts
+/// from the defaults. Zero is the timestamp of a newly initialised image, so
+/// it never identifies a save.
+let private restoreFrontend (e: Eng) (inhibit: bool) (stamp: uint32) =
+    let mutable s : Frontend = null
+    if not (isNull e.Frontends) && e.Frontends.TryGetValue(e.Lrca, &s) then
+        e.Frontends.Remove e.Lrca |> ignore
+    e.Frontend <-
+        if not (isNull s) && not inhibit && stamp <> 0u && s.Stamp = stamp && s.Space = e.Space then s
+        else e.NewFrontend()
+
+/// Move the live front-end state to Frontends; the engine keeps no reference.
+let private saveFrontend (e: Eng) (stamp: uint32) =
+    if isNull e.Frontends then e.Frontends <- Dictionary<uint64, Frontend>()
+    let s = e.Frontend
+    s.Render.DropDraw()
+    s.Stamp <- stamp
+    s.Space <- e.Space
+    e.Frontends.[e.Lrca] <- s
+    e.Frontend <- null
+
 let restore (g: Gpu) (st: GtState) (e: Eng) (desc: uint64) =
     let lrca = lrcaOf desc
     let slots = parseImage g st e lrca
@@ -153,6 +182,7 @@ let restore (g: Gpu) (st: GtState) (e: Eng) (desc: uint64) =
     else
     let b = e.Def.Base
     let mutable ctxTs = 0UL
+    let mutable inhibit = false
     for struct (_, r, v) in slots do
         let off = r - b
         if off = RING_TIMESTAMP || off = RING_TIMESTAMP + 4 then ()
@@ -160,6 +190,12 @@ let restore (g: Gpu) (st: GtState) (e: Eng) (desc: uint64) =
         elif maskedOff.Contains off || r = BCS_SWCTRL then
             let m = v >>> 16
             g.Put(r, ((g.U32 r &&& ~~~m) ||| (v &&& m)) &&& 0xFFFFu)
+            if off = RING_CONTEXT_CONTROL && hasFrontend e then
+                // The inhibit covers this restore only and is not saved back:
+                // a driver sets it once, in a new image (gt_intel.fs), and
+                // expects later switches to keep the context's state.
+                inhibit <- (v &&& m &&& CTX_RESTORE_INHIBIT) <> 0u
+                g.Put(r, g.U32 r &&& ~~~CTX_RESTORE_INHIBIT)
         elif r >= 0 && int64 r + 4L <= g.Bar0Len && r < Regs.I915_GGTT_BASE then g.Put(r, v)
     e.Slots <- slots |> Array.map (fun (struct (i, r, _)) -> struct (i, r))
     e.Desc <- desc
@@ -183,6 +219,7 @@ let restore (g: Gpu) (st: GtState) (e: Eng) (desc: uint64) =
     if (desc >>> 3) &&& 3UL <> 3UL then
         log g e ($"context 0x{lrca:x}: addressing mode {(desc >>> 3) &&& 3UL} (only 48-bit 4-level PPGTT is modelled)")
     e.Space <- Ppgtt(pml4 &&& 0x0000_FFFF_FFFF_F000UL)
+    if hasFrontend e then restoreFrontend e inhibit (uint32 ctxTs)
     e.CtxTsBase <- ctxTs
     e.CtxStartNs <- e.Time
     e.Arb <- true
@@ -211,6 +248,8 @@ let save (g: Gpu) (st: GtState) (e: Eng) =
         syncLive g e
         let b = e.Def.Base
         let img = e.Lrca + 4096UL
+        // Same timestamp as the image slot below.
+        if hasFrontend e then saveFrontend e (uint32 (ctxTimestamp e e.Time))
         for struct (i, r) in e.Slots do
             let off = r - b
             // RING_TAIL is not written back: the driver owns the image's tail
@@ -393,6 +432,11 @@ let reset (g: Gpu) (mask: uint32) =
     for e in st.Engs do
         if mask &&& 1u <> 0u || mask &&& e.Def.ResetBit <> 0u then
             if e.Active || e.Hung then log g e "reset"
+            // The loaded context's front-end state is lost with the reset. It
+            // has no entry in e.Frontends (restore took it), so a resubmission
+            // starts from the defaults. The entries there belong to innocent,
+            // switched-out contexts and stay.
+            if e.Active && hasFrontend e then e.Frontend <- null
             e.Active <- false
             e.Hung <- false
             e.Pending <- null

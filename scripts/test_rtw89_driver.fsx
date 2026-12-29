@@ -3,7 +3,7 @@
 #load "../models/rtw89/Core/Rtw89Mac.fs"
 #load "../models/rtw89/Core/Rtw89Fw.fs"
 #load "../models/rtw89/Core/Rtw89Device.fs"
-#load "../os/rtw89.fs"
+#load "../drivers/network/rtw89.fs"
 
 open System
 open FakeRtw89
@@ -22,7 +22,7 @@ let check (name: string) (cond: bool) (detail: string) =
 let checkEq<'T when 'T : equality> (name: string) (actual: 'T) (expected: 'T) =
     check name (actual = expected) (sprintf "expected %A, got %A" expected actual)
 
-/// Real guest-physical RAM backing store connected to Rtw89Device DMA and os/rtw89.fs DMA callbacks.
+/// Real guest-physical RAM backing store connected to Rtw89Device DMA and drivers/network/rtw89.fs DMA callbacks.
 type GuestRam(size: int) =
     let ram = Array.zeroCreate<byte> size
     let mutable irqLine = false
@@ -191,7 +191,7 @@ let makeTestFirmware (version: uint16) =
     Rtw89FwFormat.buildHeader (uint16 Rtw89Regs.RTW89_FW_CHIP_8852A) 1u version sections
 
 // ----------------------------------------------------------------------------
-// Build real device + real guest RAM + real os/rtw89.fs state
+// Build real device + real guest RAM + real drivers/network/rtw89.fs state
 // ----------------------------------------------------------------------------
 let ram = GuestRam(0x100000)
 let dev = Rtw89Device(ram)

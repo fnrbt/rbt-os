@@ -119,7 +119,7 @@ done
 
 steps+=" ps:0 ping:3 status"
 
-# os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<chip>.
+# harness/probes/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<chip>.
 if (( ${#steps} >= 2000 )); then
     echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
     exit 2

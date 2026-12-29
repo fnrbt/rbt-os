@@ -579,7 +579,25 @@ let private resetAssembler (a: FrameAssembler) : unit =
     a.TotalBytes <- 0
     a.Chunks.Clear()
 
+/// Raw lock pages of one pair, freed at most once. Kept apart from ChanCore so
+/// the handle table can free them later without retaining the ring buffers.
+type ChanLocks = {
+    mutable Disposed: bool
+#if !HOST_TEST
+    LockPages: KPtr[]
+#endif
+}
+
+let private disposeLocks (locks: ChanLocks) : unit =
+    if not locks.Disposed then
+        locks.Disposed <- true
+#if !HOST_TEST
+        for i = 0 to locks.LockPages.Length - 1 do
+            if not (kIsNull locks.LockPages.[i]) then pageFreeK locks.LockPages.[i]
+#endif
+
 type ChanCore = {
+    Locks: ChanLocks
     Id: int64
     KindA: int
     KindB: int
@@ -620,18 +638,36 @@ let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : Chan
             if half < 64 then 64 else min half DefaultFrameChunk
         else
             DefaultFrameChunk
+    let aToB = createByteRing actualRing
+    let bToA = createByteRing actualRing
+    let capsAtoB = createCapQueue capSlots
+    let capsBtoA = createCapQueue capSlots
+    let sigForB = createWaitCell ()
+    let sigForA = createWaitCell ()
+    let sigSpaceForA = createWaitCell ()
+    let sigSpaceForB = createWaitCell ()
+#if HOST_TEST
+    let locks : ChanLocks = { Disposed = false }
+#else
+    let locks : ChanLocks =
+        { Disposed = false
+          LockPages =
+            [| aToB.LockPage; bToA.LockPage; capsAtoB.LockPage; capsBtoA.LockPage
+               sigForB.LockPage; sigForA.LockPage; sigSpaceForA.LockPage; sigSpaceForB.LockPage |] }
+#endif
     let core =
-        { Id = cid
+        { Locks = locks
+          Id = cid
           KindA = kindA
           KindB = kindB
-          AtoB = createByteRing actualRing
-          BtoA = createByteRing actualRing
-          CapsAtoB = createCapQueue capSlots
-          CapsBtoA = createCapQueue capSlots
-          SigForB = createWaitCell ()
-          SigForA = createWaitCell ()
-          SigSpaceForA = createWaitCell ()
-          SigSpaceForB = createWaitCell ()
+          AtoB = aToB
+          BtoA = bToA
+          CapsAtoB = capsAtoB
+          CapsBtoA = capsBtoA
+          SigForB = sigForB
+          SigForA = sigForA
+          SigSpaceForA = sigSpaceForA
+          SigSpaceForB = sigSpaceForB
           ClosedA = false
           ClosedB = false
           MaxMessageBytes = DefaultMaxMessageBytes
@@ -664,16 +700,26 @@ let private peerSpaceSig (ch: ChanEnd) : WaitCell = if ch.IsB then ch.Core.SigSp
 let private mySpaceSig (ch: ChanEnd) : WaitCell = if ch.IsB then ch.Core.SigSpaceForB else ch.Core.SigSpaceForA
 let private isPeerClosed (ch: ChanEnd) : bool = if ch.IsB then ch.Core.ClosedA else ch.Core.ClosedB
 
+let private discardReadyFrames (ch: ChanEnd) : unit =
+    let mutable i = 0
+    while i < ch.ReadyFrames.Count do
+        let (_, _, cap) = ch.ReadyFrames.[i]
+        releaseSidecarCap cap
+        i <- i + 1
+    ch.ReadyFrames.Clear()
+
+/// Release everything queued toward `ch`, which must never receive again.
+let private discardInbound (ch: ChanEnd) : unit =
+    if not ch.Core.Locks.Disposed then
+        discardReadyFrames ch
+        resetAssembler ch.Asm
+        capQueueDrain (rxCaps ch)
+
 let closeEnd (ch: ChanEnd) : unit =
     if not ch.Closed then
         ch.Closed <- true
         if ch.IsB then ch.Core.ClosedB <- true else ch.Core.ClosedA <- true
-        let mutable i = 0
-        while i < ch.ReadyFrames.Count do
-            let (_, _, cap) = ch.ReadyFrames.[i]
-            releaseSidecarCap cap
-            i <- i + 1
-        ch.ReadyFrames.Clear()
+        discardReadyFrames ch
         waitCellSignal (myRxSig ch) |> ignore
         waitCellSignal (mySpaceSig ch) |> ignore
         waitCellSignal (peerRxSig ch) |> ignore
@@ -681,6 +727,18 @@ let closeEnd (ch: ChanEnd) : unit =
         if ch.Core.ClosedA && ch.Core.ClosedB then
             capQueueDrain ch.Core.CapsAtoB
             capQueueDrain ch.Core.CapsBtoA
+
+/// Final cleanup of an exclusively owned pair: close both ends, discard queued
+/// sidecars and free the raw lock pages. Idempotent, and valid on closed ends.
+/// The caller guarantees quiescence: no thread is in, or waiting on, either end.
+/// Ends of different pairs are only closed, since their peers may be in use.
+let disposePair (a: ChanEnd) (b: ChanEnd) : unit =
+    closeEnd a
+    closeEnd b
+    if a.Core.Id = b.Core.Id && a.IsB <> b.IsB then
+        discardInbound a
+        discardInbound b
+        disposeLocks a.Core.Locks
 
 // --- Streaming byte transport ---
 
@@ -692,12 +750,14 @@ let writeStream (ch: ChanEnd) (src: byte[]) (srcOff: int) (count: int) : Result<
         Ok n
 
 let readStream (ch: ChanEnd) (dst: byte[]) (dstOff: int) (count: int) : Result<int, string> =
-    let n = ringRead (rxRing ch) dst dstOff count
-    if n > 0 then
-        waitCellSignal (peerSpaceSig ch) |> ignore
-        Ok n
-    elif isPeerClosed ch then Error "channel closed"
-    else Ok 0
+    if ch.Core.Locks.Disposed then Error "channel closed"
+    else
+        let n = ringRead (rxRing ch) dst dstOff count
+        if n > 0 then
+            waitCellSignal (peerSpaceSig ch) |> ignore
+            Ok n
+        elif isPeerClosed ch then Error "channel closed"
+        else Ok 0
 
 // --- Multi-frame chunked transport (arbitrary message sizes) ---
 
@@ -786,7 +846,7 @@ let private assembleChunks (chunks: ResizeArray<byte[]>) (total: int) : byte[] =
 let private pumpRecvFrames (ch: ChanEnd) : Result<unit, string> =
     let r = rxRing ch
     let hdr = Array.zeroCreate<byte> FrameHeaderBytes
-    let mutable err = ""
+    let mutable err = if ch.Core.Locks.Disposed then "channel closed" else ""
     let mutable keepGoing = true
     while keepGoing && err = "" do
         let avail = ringUsed r
@@ -913,16 +973,18 @@ let recvFramedWithCap (ch: ChanEnd) (timeoutUs: int) : Result<(uint32 * byte[] *
     result
 
 let poll (ch: ChanEnd) : int =
-    let mutable mask = 0
-    if ch.ReadyFrames.Count > 0 || ringUsed (rxRing ch) >= FrameHeaderBytes then
-        mask <- mask ||| PollReadable
-    if ringFree (txRing ch) >= FrameHeaderBytes + 64 then
-        mask <- mask ||| PollWritable
-    if ch.Closed || isPeerClosed ch then
-        mask <- mask ||| PollClosed
-    if capQueueCount (rxCaps ch) > 0 then
-        mask <- mask ||| PollCapPending
-    mask
+    if ch.Core.Locks.Disposed then PollClosed
+    else
+        let mutable mask = 0
+        if ch.ReadyFrames.Count > 0 || ringUsed (rxRing ch) >= FrameHeaderBytes then
+            mask <- mask ||| PollReadable
+        if ringFree (txRing ch) >= FrameHeaderBytes + 64 then
+            mask <- mask ||| PollWritable
+        if ch.Closed || isPeerClosed ch then
+            mask <- mask ||| PollClosed
+        if capQueueCount (rxCaps ch) > 0 then
+            mask <- mask ||| PollCapPending
+        mask
 
 // ============================================================================
 // 5. Kernel handle table for RBT_SYS_CHAN_{CREATE,SEND,RECV,POLL}
@@ -931,23 +993,29 @@ let poll (ch: ChanEnd) : int =
 type private HandleEntry = {
     mutable End: ChanEnd option
     mutable OwnerId: int64
+    /// Set only when this owner was given both ends (createHandlePair). Outlives
+    /// closeHandle so owner teardown can still free the pages.
+    mutable PairLocks: ChanLocks option
 }
 
 let private handleTable = ResizeArray<HandleEntry>()
 
-let registerHandle (ownerId: int64) (ch: ChanEnd) : int64 =
-    handleTable.Add { End = Some ch; OwnerId = ownerId }
+let private addEntry (ownerId: int64) (ch: ChanEnd) (pairLocks: ChanLocks option) : int64 =
+    handleTable.Add { End = Some ch; OwnerId = ownerId; PairLocks = pairLocks }
     int64 handleTable.Count
 
+let registerHandle (ownerId: int64) (ch: ChanEnd) : int64 =
+    addEntry ownerId ch None
+
 let private findEntry (handle: int64) : HandleEntry option =
-    let idx = int (handle - 1L)
-    if handle <= 0L || idx < 0 || idx >= handleTable.Count then None
-    else Some handleTable.[idx]
+    // Bound the full int64 before narrowing: high bits must not alias an entry.
+    if handle <= 0L || handle > int64 handleTable.Count then None
+    else Some handleTable.[int (handle - 1L)]
 
 let createHandlePair (ownerId: int64) (kindA: int) (kindB: int) (ringBytes: int) : struct (int64 * int64) =
     let (endA, endB) = createPair kindA kindB ringBytes DefaultCapQueueSlots
-    let ha = registerHandle ownerId endA
-    let hb = registerHandle ownerId endB
+    let ha = addEntry ownerId endA (Some endA.Core.Locks)
+    let hb = addEntry ownerId endB (Some endB.Core.Locks)
     struct (ha, hb)
 
 let lookupHandle (ownerId: int64) (handle: int64) : ChanEnd option =
@@ -965,6 +1033,35 @@ let closeHandle (ownerId: int64) (handle: int64) : bool =
             true
         | None -> false
     | _ -> false
+
+/// Close every handle of `ownerId`, discard grants queued toward them, and free
+/// the lock pages of pairs from createHandlePair, even if already closed.
+/// Call only once the owner is quiescent (no running or waiting threads).
+/// Ends added with registerHandle are closed but their pages are kept, because
+/// the peer may still be in use elsewhere.
+let closeAllForOwner (ownerId: int64) : unit =
+    let mutable i = 0
+    while i < handleTable.Count do
+        let e = handleTable.[i]
+        if e.OwnerId = ownerId then
+            match e.End with
+            | Some ch ->
+                e.End <- None
+                closeEnd ch
+                discardInbound ch
+            | None -> ()
+        i <- i + 1
+    // Free only after every end is closed: closing one end signals its peer.
+    i <- 0
+    while i < handleTable.Count do
+        let e = handleTable.[i]
+        if e.OwnerId = ownerId then
+            match e.PairLocks with
+            | Some locks ->
+                e.PairLocks <- None
+                disposeLocks locks
+            | None -> ()
+        i <- i + 1
 
 // ============================================================================
 // 6. CapRpc transport adapter (available in kernel build after os/cap_rpc.fs)

@@ -3,59 +3,15 @@ module Usermode
 
 open UmSection
 
-let umNewTable () : KPtr =
-    let page = umTryNewPage ()
-    if page = kptrNull then kernelPanic "ring-3 page allocation failed"
-    page
-
-let umMapUserPage (root: KPtr) (va: UserVa) (page: PAddr) (flags: int64) : unit =
-    if not (umTryMapUserPage root va page flags) then kernelPanic "ring-3 page mapping failed"
-
-// Copy only supervisor mappings. PML4[1] remains private, so its user
-// entries can coexist with kernel mappings in the rest of that PDPT.
-// Fixed-address images can also own previously vacant PML4 slots. Never
-// discard a private subtree (or expose a supervisor tree to user mode).
-let umSyncSupervisorMappings (kernel: KPtr) (user: KPtr) : unit =
-    for i in 2 .. 255 do
-        let off = (i * 8) * 1<bytes>
-        let supervisor = kRd64 kernel off &&& ~~~4L
-        if kRd64 user off &&& 4L = 0L then kWr64 user off supervisor
-        elif supervisor &&& 1L <> 0L then kernelPanic "ring-3 mapping conflicts with supervisor"
-    let ke = kRd64 kernel 8<bytes>
-    let ue = kRd64 user 8<bytes>
-    if ke &&& 1L <> 0L && ue &&& 1L <> 0L then
-        let kp = kvaOfPaddr (paddrOf (ke &&& umPageAddressMask))
-        let up = kvaOfPaddr (paddrOf (ue &&& umPageAddressMask))
-        for i in 1 .. 511 do
-            let off = (i * 8) * 1<bytes>
-            if kRd64 up off &&& 4L = 0L then
-                kWr64 up off (kRd64 kp off &&& ~~~4L)
-
-let internal umTryCreateAddressSpace () : KPtr =
-    let root = umTryNewPage ()
-    if root = kptrNull then kptrNull
-    else
-        let pdpt = umTryNewPage ()
-        if pdpt = kptrNull then
-            pageFreeK root
-            kptrNull
-        else
-            let kernel = kvaOfPaddr (addressSpaceCurrent ())
-            kWr64 root 0<bytes> (kRd64 kernel 0<bytes> &&& ~~~4L)
-            kWr64 root 8<bytes> (int64 (paddrOfKva pdpt) ||| 7L)
-            umSyncSupervisorMappings kernel root
-            root
-
-let umCreateAddressSpace () : KPtr =
-    let root = umTryCreateAddressSpace ()
-    if root = kptrNull then kernelPanic "ring-3 address space allocation failed"
-    root
-
 let private umStackVa = umUserWindowBase + 0x3FF00000L<userva>
 let private faultStackEnd = umStackVa - 65536L<userva>
 let private umSharedVa = umUserWindowBase + 0x10000L<userva>
 let private umExchangeVa = umUserWindowBase + 0x30000L<userva>
 let private engineDiskVa = umUserWindowBase + 0x35000L<userva>
+let private engineWaveVa = umUserWindowBase + 0x36000L<userva>
+// The file window, at most 2 MiB: all of page directory entry 1. No image page can
+// lie there, and engineShared lends the entry to every child root.
+let private engineFileVa = umUserWindowBase + 0x200000L<userva>
 
 // Each PT_LOAD receives zeroed physical pages; the kernel copies through
 // their kernel aliases, never dereferencing an ELF virtual address.
@@ -130,7 +86,13 @@ let private umLoadElf root elf length dataFlags =
 type UmCall = { Send: SendEndpoint; Receive: RecvEndpoint }
 type UmSlots = private {
     Exchange: KPtr; Outputs: SendEndpoint[]; Call: UmCall option; Native: NtSession.View option
-    Graphics: GpuPort; Sections: UmSection.Target option; Pager: bool }
+    Graphics: GpuPort; Renderer: Render.Port option; Sections: UmSection.Target option
+    // Pager selects the demand-paging root. It grants no process creation;
+    // only the owner's explicit supervision lease does.
+    Pager: bool; Supervision: UserProcess.SupervisionLease option
+    // Supervisor-only page shared with the pager for one render request. It is
+    // never mapped in a guest root; the pager frees it after joining the host.
+    Staging: KPtr }
 type UmHost =
     { State: KPtr; Root: KPtr; Shared: KPtr; Gate: Ring3Gate; OwnsRoot: bool
       WorkerImage: KPtr; Report: SendEndpoint; Slots: UmSlots option; DataFlags: int64; Storm: int }
@@ -188,6 +150,23 @@ let private mappedForFault (h: UmHost) =
     let flags = umLoan ||| umNx ||| 5L ||| (kRd64 h.State faultError &&& 2L)
     slot <> kptrNull && kRd64 slot 0<bytes> &&& flags = flags
 
+// Demand-mapped PE images occupy two disjoint page intervals of the user
+// window. The second starts above the executive's ring link.
+let private engineImagePage (page: int64) =
+    (page >= 0x1900L && page < 0x4000L) || (page >= 0x10200L && page < 0x3fc00L)
+
+// Ask the owner for one admitted image page. The reply is not trusted: the
+// exact leaf must now permit the access.
+let private retryImage root port (address: UserVa) err =
+    let page = int64 (address - umUserWindowBase) / int64 pageBytes
+    if not (engineImagePage page) || (err <> 4L && err <> 6L && err <> 20L) then false
+    elif umCall port (0x50000000L ||| (err <<< 18) ||| page) <> 0L then false
+    else
+        let leaf = umLeafSlot root address
+        let pte = if leaf = kptrNull then 0L else kRd64 leaf 0<bytes>
+        let need = 5L ||| (err &&& 2L)
+        pte &&& need = need && (err <> 20L || pte &&& (umNx ||| 2L) = 0L)
+
 // 0: fatal, 1: owner installed a mapping, 2: run a local resolver.
 // Image faults are resolved only by the external owner; the component
 // cannot manufacture the high-bit fault records or grant itself execute.
@@ -197,16 +176,18 @@ let private retryPage (h: UmHost) =
         let err = kRd64 h.State faultError
         let address = kRd64 h.State faultAddress * 1L<userva>
         let delta = address - UmSection.apertureBase
-        if address >= umUserWindowBase + 0x1900000L<userva> &&
-           address < umUserWindowBase + 0x4000000L<userva> &&
-           (err = 4L || err = 6L || err = 20L) then
-            let page = int64 (address - umUserWindowBase) / int64 pageBytes
-            if umCall port (0x50000000L ||| (err <<< 16) ||| page) <> 0L then 0
+        let imagePage = int64 (address - umUserWindowBase) / int64 pageBytes
+        if NtSparse.contains (int64 address) then
+            // Only a nonpresent data access can be satisfied. The reply is
+            // not trusted: the exact leaf must now permit the access.
+            if err <> 4L && err <> 6L then 0
+            elif umCall port (0x25000000L ||| ((int64 address - 0x8100000000L) >>> 12)) <> 0L then 0
             else
                 let leaf = umLeafSlot (currentRoot h) address
-                let pte = if leaf = kptrNull then 0L else kRd64 leaf 0<bytes>
-                let need = 5L ||| (err &&& 2L)
-                if pte &&& need = need && (err <> 20L || pte &&& (umNx ||| 2L) = 0L) then 1 else 0
+                let need = umNx ||| 5L ||| (err &&& 2L)
+                if leaf <> kptrNull && kRd64 leaf 0<bytes> &&& need = need then 1 else 0
+        elif engineImagePage imagePage then
+            if retryImage (currentRoot h) port address err then 1 else 0
         elif (err <> 4L && err <> 6L) || address < UmSection.apertureBase ||
            delta >= int64 UmSection.apertureSize * 1L<userva> then 0
         else
@@ -236,17 +217,6 @@ let private umCopyImage (blob: int[]) : KPtr =
 let private umFreeImage (elf: KPtr) (length: int) =
     for i in 0 .. umImagePages length - 1 do pageFreeK (kAdd elf (i * pageBytes))
 
-let internal umInitState (state: KPtr) (root: PAddr) (entry: UserVa) (sp: int64) (arg: int64) =
-    kWr64 state 40<bytes> arg // initial RDI, SysV first argument
-    kWr64 state 56<bytes> sp
-    kWr64 state 128<bytes> (int64 entry)
-    kWr64 state 136<bytes> 0x202L
-    kWr64 state 144<bytes> 0x23L
-    kWr64 state 152<bytes> 0x1BL
-    kWr16 state 176<bytes> 0x037F
-    kWr32 state 200<bytes> 0x1F80
-    ring3SetCr3 state root
-
 // Simulate the SysV function-entry alignment, with a zero return slot.
 let private umStackTop = int64 umStackVa + int64 pageBytes - 8L
 
@@ -262,7 +232,10 @@ let usermodeInit requireNx storm qualify =
     let dataFlags = if enabled then 7L ||| umNx else 7L
     let gateState = umNewTable ()
     let gate = ring3Install gateState procTimerCounter
+    if fwcfgFind "opt/fsc/supervision-ap" <> 0 then supervisionApEnable gate
     idtSetIst 8<vector> 1
+    // Before any root exists, so every root is created with the same layout.
+    if fwcfgFind "opt/fsc/engine-screen" <> 0 then NtSparse.enable ()
     if not qualify then
         { State = kptrNull; Root = kptrNull; Shared = kptrNull; Gate = gate; OwnsRoot = false
           WorkerImage = kptrNull; Report = 0L<sendendpoint>; Slots = None; DataFlags = dataFlags; Storm = storm }
@@ -295,24 +268,6 @@ let private umNativeOutput (shared: KPtr) (arg: int64) =
             i <- i + 1<bytes>
             if i < pageBytes then c <- kRd8 shared i
     else putcSerial (int (arg &&& 0xFFL))
-
-// A borrowed leaf or subtree belongs to the issuing address space.
-let rec internal releaseUserPages (table: KPtr) (level: int) =
-    let mutable freed = 0
-    for i in 0 .. 511 do
-        let entry = kRd64 table ((i * 8) * 1<bytes>)
-        if entry &&& (umLoan ||| 5L) = 5L then
-            let child = kvaOfPaddr (paddrOf (entry &&& umPageAddressMask))
-            if level > 1 then
-                if entry &&& 0x80L <> 0L then kernelPanic "ring-3 large page ownership"
-                freed <- freed + releaseUserPages child (level - 1)
-            else
-                pageFreeK child
-                freed <- freed + 1
-    pageFreeK table
-    freed + 1
-
-let umFreeUserTable table level = releaseUserPages table level |> ignore
 
 // A subordinate root borrows whole executive tables as well as image
 // leaves. Never charge them again, or descend through a borrowed PDE.
@@ -662,6 +617,982 @@ let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) r
 let private umResumeRing3 gate state hasTeb remaining =
     umResumeWithTls gate state (if hasTeb then NtSession.teb else 0L<userva>) 0L<userva> remaining
 
+let private umCanonical va = va >= 0L && va < 0x800000000000L
+
+/// Run one slice of a supervised component. The caller masks interrupts,
+/// owns the state page, and has synchronized root's supervisor mappings.
+/// Returns 1 (syscall), 2 (timer) or 3 (fault), with registers in state.
+/// No caller TLS, selector, CR3 or privileged flag reaches the component.
+let umSupervisedSlice (gate: Ring3Gate) (state: KPtr) (root: KPtr) (gs: UserVa) (remaining: int64<tsc>) : int =
+    // IRET or WRMSR would take a kernel fault on a noncanonical value. The
+    // component can load any RSP before a syscall or timer exit, so check the
+    // saved state on every entry, not only when the executive supplies it.
+    if not (umCanonical (kRd64 state 128<bytes>) && umCanonical (kRd64 state 56<bytes>) && umCanonical (int64 gs)) then
+        kWr64 state umNativeFaultOff 13L
+        3
+    else
+        // Only the arithmetic flags and DF are the component's to choose, as in
+        // UserProcess. TF, AC and every system flag are stripped.
+        kWr64 state 136<bytes> ((kRd64 state 136<bytes> &&& 0xCD5L) ||| 0x202L)
+        kWr64 state 144<bytes> 0x23L
+        kWr64 state 152<bytes> 0x1BL
+        ring3SetCr3 state (paddrOfKva root)
+        let savedFs = hwReadMsr 0xC0000100
+        let savedGs = hwReadMsr 0xC0000101
+        hwWriteMsr 0xC0000100 0L
+        hwWriteMsr 0xC0000101 (int64 gs)
+        let reason = umResumeWithTls gate state 0L<userva> 0L<userva> remaining
+        hwWriteMsr 0xC0000101 savedGs
+        hwWriteMsr 0xC0000100 savedFs
+        reason
+
+// Page-directory indices of the user window. An engine child borrows the
+// executive's tables; its application sees only the child's own ranges.
+// Index 128 holds the executive's ring link: neither shared nor client.
+let private engineShared index =
+    index < 10 || (index >= 32 && index < 52) || (index >= 96 && index < 128) || index = 511
+let private engineExtended index = index >= 129 && index < 510
+let private engineClient index =
+    (index >= 10 && index < 32) || (index >= 52 && index < 96) || engineExtended index
+
+let private engineDirectory root =
+    let pdpt = kvaOfPaddr (paddrOf (kRd64 root 8<bytes> &&& umPageAddressMask))
+    kvaOfPaddr (paddrOf (kRd64 pdpt 0<bytes> &&& umPageAddressMask))
+
+// A vacant, nonpresent PML4 entry counts the page tables added to the
+// extended image range. Those tables live as long as the child root.
+let private engineExtendedOff = 4080<bytes>
+
+let private appLinkVa = 0x800c000000L<userva>
+// The link's 35 pages share one page table, which only the link uses.
+let private appLinkIndex = 0xc000000 >>> 21
+let private engineLinkVa = 0x8010000000L<userva>
+let private appFrameSize = 192L
+// A desktop record appends the FXSAVE64 image to the legacy fields.
+let private desktopFrameSize = 704L
+let private desktopFxOff = 192<bytes>
+let private stateFxOff = 176<bytes>
+let private appThreadLimit = 64
+// Live child roots of one engine, each of which may run one application.
+let private engineChildLimit = 8
+let private appRenderCall = 0x71000002L
+let private appTcpCall = 0x71000003L
+let private appResourceCall = 0x71000004L
+// A desktop application sees the code at RVA 0x17fe000 in place of the page
+// at RVA 0x17ff000. Both leaves are in this page table.
+let private appServiceIndex = 0x17ff000 >>> 21
+let private appServiceSource = 510 * 8<bytes>
+let private appServiceTarget = 511 * 8<bytes>
+
+// One execution. UserProcess owns its register state, ticket and lifetime;
+// this record ties it to the executive's exit record.
+type private EngineThread =
+    { Execution: UserProcess.DelegatedThread; ThreadSlot: int
+      // The executive's record address, which identifies a desktop thread.
+      mutable ThreadFrame: int64
+      // Kernel address of the exit record validated when execution began.
+      mutable ThreadRecord: KPtr
+      mutable ThreadGs: UserVa }
+
+// Fixed by the first successful entry, for the life of the child root.
+type private AppMode = AppUnset | AppLegacy | AppDesktop
+
+// One application per delegated child root, private to the engine's host. Its
+// threads share the root and the ring link. AppProcess owns AppRoot.
+type private EngineApp =
+    { AppProcess: UserProcess.DelegatedChild; AppChild: KPtr; AppSource: KPtr
+      AppRoot: KPtr; AppDirectory: KPtr
+      AppEnd: RingLink.End; EngineEnd: RingLink.End
+      AppThreads: EngineThread option[]
+      mutable AppMode: AppMode
+      // Private page table for the service page; desktop only.
+      mutable AppOverlay: KPtr
+      mutable AppTurn: int64
+      // The child's extended-table count when that range was last aliased.
+      mutable AppExtended: int64 }
+
+// Without a supervisor there can be no application.
+type private EngineApps =
+    { AppSupervisor: UserProcess.DelegatedSupervisor option; AppTable: EngineApp option[] }
+
+let private windowIndex va =
+    let offset = va - int64 umUserWindowBase
+    if offset < 0L || offset >= 0x40000000L then -1 else int (offset >>> 21)
+
+let private appAddress va = engineClient (windowIndex va) || NtSparse.contains va
+
+// Borrow the child's current page tables, or drop every alias.
+let private appAliasRange (app: EngineApp) live first last =
+    for index = first to last do
+        if engineClient index then
+            let at = index * 8<bytes>
+            let entry = if live then kRd64 app.AppSource at else 0L
+            kWr64 app.AppDirectory at (if entry &&& 0x87L = 7L then entry ||| umLoan else 0L)
+
+// The child's immutable service code leaf, as a loan, or zero if unsuitable.
+let private appServiceLeaf (app: EngineApp) =
+    let table = kRd64 app.AppSource (appServiceIndex * 8<bytes>)
+    if table &&& 0x87L <> 7L then 0L
+    else
+        let leaf = kRd64 (kvaOfPaddr (paddrOf (table &&& umPageAddressMask))) appServiceSource
+        if leaf &&& (umNx ||| 7L) = 5L then leaf ||| umLoan else 0L
+
+// Replace the borrowed table with a private copy of its current leaves. The
+// child's own table is never written. The next CR3 load publishes the copy.
+let private appOverlay (app: EngineApp) =
+    let at = appServiceIndex * 8<bytes>
+    let service = appServiceLeaf app
+    if service = 0L then kWr64 app.AppDirectory at 0L
+    else
+        let source = kvaOfPaddr (paddrOf (kRd64 app.AppSource at &&& umPageAddressMask))
+        for i = 0 to 510 do
+            let leaf = kRd64 source (i * 8<bytes>)
+            kWr64 app.AppOverlay (i * 8<bytes>) (if leaf &&& 5L = 5L then leaf ||| umLoan else 0L)
+        kWr64 app.AppOverlay appServiceTarget service
+        kWr64 app.AppDirectory at (int64 (paddrOfKva app.AppOverlay) ||| umLoan ||| 7L)
+
+let private appAlias (app: EngineApp) live =
+    appAliasRange app live 10 95
+    if live && app.AppMode = AppDesktop then appOverlay app
+    // Walk the large range only when it gained a table or must be dropped.
+    let extended = if live then kRd64 app.AppChild engineExtendedOff else 0L
+    if extended <> app.AppExtended then
+        appAliasRange app live 129 509
+        app.AppExtended <- extended
+    NtSparse.alias app.AppChild app.AppRoot live
+    // This subtree is supervisor-only except for read-only KUSER_SHARED_DATA.
+    if live then kWr64 app.AppRoot 0<bytes> (kRd64 app.AppChild 0<bytes> ||| umLoan)
+
+let private appPrepare (app: EngineApp) turn =
+    appAlias app true
+    if app.AppTurn <> turn then
+        umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) app.AppRoot
+        app.AppTurn <- turn
+
+let private appCloseLink child appEnd engineEnd =
+    let first = RingLink.closeCounted appEnd
+    let second = RingLink.closeCounted engineEnd
+    UserProcess.accountDelegatedPages child 0 (first + second)
+
+// Fails unless the child's owner has delegated exactly this address space.
+let private appCreate supervisor child =
+    match UserProcess.spawnDelegatedChild supervisor child with
+    | Error _ -> None
+    | Ok (delegated: UserProcess.DelegatedChild) ->
+        match RingLink.create () with
+        | None ->
+            UserProcess.revokeDelegatedChild delegated
+            None
+        | Some (appEnd, engineEnd) ->
+            UserProcess.accountDelegatedPages delegated RingLink.backingPages 0
+            let root = UserProcess.delegatedChildRoot delegated
+            let directory = umTryNewPage ()
+            let mutable ok = directory <> kptrNull
+            if ok then
+                // From here the root owns the directory page.
+                let pdpt = kvaOfPaddr (paddrOf (kRd64 root 8<bytes> &&& umPageAddressMask))
+                kWr64 pdpt 0<bytes> (int64 (paddrOfKva directory) ||| 7L)
+                ok <- RingLink.bind appEnd root appLinkVa && RingLink.bind engineEnd child engineLinkVa
+                // A failed bind can still have added the link's page table.
+                let tables = if kRd64 directory (appLinkIndex * 8<bytes>) &&& 1L <> 0L then 1 else 0
+                UserProcess.accountDelegatedPages delegated (1 + tables) 0
+            if ok then
+                Some { AppProcess = delegated; AppChild = child; AppSource = engineDirectory child
+                       AppRoot = root; AppDirectory = directory
+                       AppEnd = appEnd; EngineEnd = engineEnd
+                       AppThreads = Array.create appThreadLimit None
+                       AppMode = AppUnset; AppOverlay = kptrNull
+                       AppTurn = 0L; AppExtended = 0L }
+            else
+                appCloseLink delegated appEnd engineEnd
+                UserProcess.revokeDelegatedChild delegated
+                None
+
+// End one execution and free its slot. The last one drops every alias.
+let private appRetire (app: EngineApp) (thread: EngineThread) =
+    app.AppThreads.[thread.ThreadSlot] <- None
+    UserProcess.retireDelegatedThread thread.Execution
+    let mutable live = false
+    for i = 0 to app.AppThreads.Length - 1 do
+        if Option.isSome app.AppThreads.[i] then live <- true
+    if not live then appAlias app false
+
+// Revoking the process frees its thread states and AppRoot, but no loan.
+let private appDestroy (app: EngineApp) =
+    for i = 0 to app.AppThreads.Length - 1 do
+        match app.AppThreads.[i] with
+        | Some thread -> appRetire app thread
+        | None -> ()
+    appAlias app false
+    appCloseLink app.AppProcess app.AppEnd app.EngineEnd
+    if app.AppOverlay <> kptrNull && pageTryFreeK app.AppOverlay then
+        UserProcess.accountDelegatedPages app.AppProcess 0 1
+    UserProcess.revokeDelegatedChild app.AppProcess
+
+// Destroy every application whose child the owner has withdrawn. The child's
+// pages are still allocated: the owner frees them at the host's next request.
+let private appSweep (apps: EngineApps) =
+    for i = 0 to apps.AppTable.Length - 1 do
+        match apps.AppTable.[i] with
+        | Some app when not (UserProcess.delegatedChildLive app.AppProcess) ->
+            appDestroy app
+            apps.AppTable.[i] <- None
+        | _ -> ()
+
+let private appClose (apps: EngineApps) =
+    for i = 0 to apps.AppTable.Length - 1 do
+        match apps.AppTable.[i] with
+        | Some app ->
+            appDestroy app
+            apps.AppTable.[i] <- None
+        | None -> ()
+    match apps.AppSupervisor with
+    | Some supervisor -> UserProcess.closeDelegatedSupervisor supervisor
+    | None -> ()
+
+let private appFor (apps: EngineApps) (root: KPtr) create =
+    match apps.AppSupervisor with
+    | None -> None
+    | Some supervisor ->
+        let mutable found : EngineApp option = None
+        let mutable vacant = -1
+        for i = 0 to apps.AppTable.Length - 1 do
+            match apps.AppTable.[i] with
+            | Some app ->
+                if app.AppChild = root && UserProcess.delegatedChildLive app.AppProcess then found <- apps.AppTable.[i]
+            | None -> if vacant < 0 then vacant <- i
+        if Option.isNone found && create && vacant >= 0 then
+            found <- appCreate supervisor root
+            apps.AppTable.[vacant] <- found
+        found
+
+// Resolve the exit record in the executive image's static writable data. Its
+// leaf must be private: a loan could share backing with the application. The
+// page-directory entry itself is borrowed from the executive root.
+let private appFrameAt child va desktop =
+    let index = windowIndex va
+    let size = if desktop then desktopFrameSize else appFrameSize
+    let unaligned = va &&& (if desktop then 15L else 7L)
+    if index < 0 || index >= 10 || unaligned <> 0L || va &&& 4095L > 4096L - size then kptrNull
+    else
+        let slot = umLeafSlot child (va * 1L<userva>)
+        let pte = if slot = kptrNull then 0L else kRd64 slot 0<bytes>
+        if pte &&& (umNx ||| umLoan ||| 7L) <> (umNx ||| 7L) then kptrNull
+        else kAdd (kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))) (int (va &&& 4095L) * 1<bytes>)
+
+// Only a desktop application may demand image pages, and only for the root the
+// host currently runs.
+let private retryAppImage (h: UmHost) (app: EngineApp) (address: UserVa) err =
+    match h.Slots with
+    | Some { Call = Some port } when app.AppMode = AppDesktop && currentRoot h = app.AppChild ->
+        retryImage app.AppChild port address err
+    | _ -> false
+
+// An absent desktop image page is demanded as a first touch would. A resident
+// page that denies the access fails at once.
+let private appProbe (h: UmHost) (app: EngineApp) va size write =
+    if (write <> 0L && write <> 1L) || size <= 0L || size > 0x8000000L || not (appAddress va) then -22L
+    else
+        let need = if write = 1L then 7L else 5L
+        let mutable at = va &&& ~~~4095L
+        let mutable ok = true
+        while ok && at < va + size do
+            if not (appAddress at) then ok <- false
+            else
+                let slot = umLeafSlot app.AppChild (at * 1L<userva>)
+                let pte = if slot = kptrNull then 0L else kRd64 slot 0<bytes>
+                ok <- if pte &&& 1L = 0L then retryAppImage h app (at * 1L<userva>) (if write = 1L then 6L else 4L)
+                      else pte &&& need = need
+            at <- at + 4096L
+        if ok then 0L else -14L
+
+// The gate page is supervisor-only, zeroed once at boot and common to every
+// host. Its last words make tickets unique across roots, engines and restarts.
+// The serial is only a nonce: UserProcess decides what a ticket may answer.
+let private appNextTicket (gate: Ring3Gate) =
+    let lock = kAdd gate.Ring3State 4080<bytes>
+    spinLockK lock
+    let ticket = kRd64 gate.Ring3State 4088<bytes> + 1L
+    kWr64 gate.Ring3State 4088<bytes> ticket
+    spinUnlockK lock
+    ticket
+
+// Publish a stopped application to its executive. A vanished record ends
+// the execution: no ticket is issued, so nothing can resume it.
+let private appStopped (gate: Ring3Gate) (app: EngineApp) (thread: EngineThread) reason =
+    // Resolve again: the record must still be the private page validated when
+    // this execution began.
+    let desktop = app.AppMode = AppDesktop
+    let frame = appFrameAt app.AppChild thread.ThreadFrame desktop
+    let vanished = frame = kptrNull || frame <> thread.ThreadRecord
+    // Zero also when the delegation was withdrawn while the application ran.
+    let ticket =
+        if vanished then 0L
+        elif reason = UserProcess.asyncReasonInterrupted then
+            UserProcess.trapDelegatedInterrupt thread.Execution (appNextTicket gate)
+        else UserProcess.trapDelegatedThread thread.Execution (appNextTicket gate) (reason = 1)
+    if ticket = 0L then
+        appRetire app thread
+        if vanished then -14L else -1L
+    else
+        let state = UserProcess.delegatedThreadState thread.Execution
+        let vector = if reason = 3 then kRd64 state umNativeFaultOff else 0L
+        let paging = vector = 14L
+        kCopy frame state 144<bytes>
+        if desktop then kCopy (kAdd frame desktopFxOff) (kAdd state stateFxOff) 512<bytes>
+        kWr64 frame 144<bytes> (int64 thread.ThreadGs)
+        kWr64 frame 160<bytes> (int64 reason)
+        kWr64 frame 168<bytes> vector
+        kWr64 frame 176<bytes> (if paging then kRd64 state faultAddress else 0L)
+        kWr64 frame 184<bytes> (if paging then kRd64 state faultError else 0L)
+        // Last: a nonzero ticket names a complete record.
+        kWr64 frame 152<bytes> ticket
+        0L
+
+// Both ends of this link belong to one host thread, so parking could never
+// be woken. Each side polls its rings; the executive chooses park replies.
+let private appLinkCall link op arg arg2 =
+    if op = 1L then -11L else RingLink.call link op arg arg2
+
+let private appByTicket (app: EngineApp) ticket =
+    let mutable found : EngineThread option = None
+    if ticket <> 0L then
+        for i = 0 to app.AppThreads.Length - 1 do
+            match app.AppThreads.[i] with
+            | Some thread when UserProcess.delegatedTrapOpen thread.Execution ticket -> found <- app.AppThreads.[i]
+            | _ -> ()
+    found
+
+// A stack may start at the exclusive end of its range.
+let private appContextValid frame =
+    appAddress (kRd64 frame 128<bytes>) && appAddress (kRd64 frame 56<bytes> - 1L) &&
+    appAddress (kRd64 frame 144<bytes>)
+
+// Load a validated record. A legacy entry keeps the initial flags; every
+// other load takes the record's, which umSupervisedSlice sanitizes.
+let private appLoad (gate: Ring3Gate) (app: EngineApp) (thread: EngineThread) frame entering =
+    let state = UserProcess.delegatedThreadState thread.Execution
+    let desktop = app.AppMode = AppDesktop
+    kCopy state frame 128<bytes>
+    kWr64 state 128<bytes> (kRd64 frame 128<bytes>)
+    if desktop || not entering then kWr64 state 136<bytes> (kRd64 frame 136<bytes>)
+    thread.ThreadGs <- kRd64 frame 144<bytes> * 1L<userva>
+    if desktop then
+        kCopy (kAdd state stateFxOff) (kAdd frame desktopFxOff) 512<bytes>
+        // FXRSTOR faults in the kernel on an unsupported MXCSR bit. The host
+        // image saved by this gate holds the CPU's MXCSR_MASK; zero means the
+        // architectural default, which excludes DAZ.
+        let supported = kRd32 gate.Ring3State 716<bytes>
+        let mask = if supported = 0 then 0xFFBF else supported &&& 0xFFFF
+        kWr32 state 200<bytes> (kRd32 state 200<bytes> &&& mask)
+
+// Start an execution in a vacant slot. A legacy application has one thread;
+// a desktop application has one per record address.
+let private appEnter (gate: Ring3Gate) (app: EngineApp) mode va frame : struct (int64 * EngineThread option) =
+    let mutable vacant = -1
+    let mutable busy = false
+    for i = 0 to app.AppThreads.Length - 1 do
+        match app.AppThreads.[i] with
+        | Some thread -> if mode = AppLegacy || thread.ThreadFrame = va then busy <- true
+        | None -> if vacant < 0 then vacant <- i
+    if app.AppMode <> AppUnset && app.AppMode <> mode then struct (-22L, None)
+    elif busy then struct (-16L, None)
+    elif frame = kptrNull || (mode = AppDesktop && appServiceLeaf app = 0L) then struct (-14L, None)
+    elif not (appContextValid frame) then struct (-22L, None)
+    elif vacant < 0 then struct (-11L, None)
+    else
+        // The application owns the overlay even if this entry then fails.
+        if mode = AppDesktop && app.AppOverlay = kptrNull then
+            app.AppOverlay <- umTryNewPage ()
+            if app.AppOverlay <> kptrNull then UserProcess.accountDelegatedPages app.AppProcess 1 0
+        if mode = AppDesktop && app.AppOverlay = kptrNull then struct (-12L, None)
+        else
+            match UserProcess.spawnDelegatedThread app.AppProcess with
+            | Error UserProcess.Revoked -> struct (-1L, None)
+            | Error UserProcess.BudgetExceeded -> struct (-11L, None)
+            | Error _ -> struct (-12L, None)
+            | Ok (execution: UserProcess.DelegatedThread) ->
+                let thread = { Execution = execution; ThreadSlot = vacant; ThreadFrame = va
+                               ThreadRecord = frame; ThreadGs = 0L<userva> }
+                app.AppMode <- mode
+                app.AppThreads.[vacant] <- Some thread
+                appLoad gate app thread frame true
+                struct (0L, Some thread)
+
+// Syscall 0x70: RDI = op, RSI = ticket, RDX = value, R8 = record address.
+//   0 enter       1 resume a syscall with RAX = value   2 retire
+//   3 retry       4 probe value, R9 bytes, R10 = write  5 load the record
+//   6 link call   7 enter a desktop thread
+//   8 as 7, and 9 as 5 for a desktop thread, but the caller submits the thread
+//     RDX = 0, or 1..1000000 us from now until it is stopped with reason 2
+//   10 collect    11 cancel     12 collect, waiting at most 500 us
+// 10 to 12 name the submitted thread by record and never reach this function.
+// Returns the executive's result and the thread to run next, if any.
+let private appRequest (h: UmHost) (app: EngineApp) : struct (int64 * EngineThread option) =
+    let gate = h.Gate
+    let request = h.State
+    let requested = kRd64 request 40<bytes>
+    let op = match requested with 8L -> 7L | 9L -> 5L | _ -> requested
+    let ticket = kRd64 request 32<bytes>
+    let value = kRd64 request 24<bytes>
+    let va = kRd64 request 64<bytes>
+    let desktop = op = 7L || app.AppMode = AppDesktop
+    let runs = op = 0L || op = 1L || op = 3L || op = 5L || op = 7L
+    let frame = if runs then appFrameAt app.AppChild va desktop else kptrNull
+    if op = 0L || op = 7L then
+        if ticket <> 0L then struct (-22L, None)
+        else appEnter gate app (if op = 7L then AppDesktop else AppLegacy) va frame
+    elif requested = 9L && app.AppMode <> AppDesktop then struct (-22L, None)
+    else
+        match appByTicket app ticket with
+        | None -> struct (-1L, None)
+        // A legacy caller may move its record, and names it only to run.
+        | Some thread when desktop && thread.ThreadFrame <> va -> struct (-1L, None)
+        | Some _ when runs && (frame = kptrNull || (desktop && appServiceLeaf app = 0L)) -> struct (-14L, None)
+        | Some thread ->
+            let execution = thread.Execution
+            let state = UserProcess.delegatedThreadState execution
+            // Each guard below that names the ticket consumes it on success.
+            let resume () : struct (int64 * EngineThread option) =
+                thread.ThreadFrame <- va
+                thread.ThreadRecord <- frame
+                struct (0L, Some thread)
+            match op with
+            | 5L when appContextValid frame && UserProcess.reloadDelegatedThread execution ticket ->
+                appLoad gate app thread frame false
+                resume ()
+            | 1L when UserProcess.replyDelegatedTrap execution ticket value -> resume ()
+            | 3L when UserProcess.retryDelegatedFault execution ticket -> resume ()
+            | 2L ->
+                appRetire app thread
+                struct (0L, None)
+            | 4L -> struct (appProbe h app value (kRd64 request 72<bytes>) (kRd64 request 80<bytes>), None)
+            | 6L when kRd64 state 0<bytes> = 0x10B0L && UserProcess.takeDelegatedService execution ticket ->
+                // One service per stopped syscall. Its pointers resolve in the
+                // application's root, so refresh that view first.
+                appAlias app true
+                struct (appLinkCall app.AppEnd (kRd64 state 40<bytes>) (kRd64 state 32<bytes>) (kRd64 state 24<bytes>), None)
+            | _ -> struct (-22L, None)
+
+// Claim a desktop thread's stopped service syscall. Returns its registers once
+// per stop, or null. root must be the host's current root.
+let private appServiceStop (apps: EngineApps) (root: KPtr) (ticket: int64) (expectedSyscall: int64) : KPtr =
+    match appFor apps root false with
+    | Some app when app.AppMode = AppDesktop ->
+        match appByTicket app ticket with
+        | Some thread ->
+            let state = UserProcess.delegatedThreadState thread.Execution
+            if kRd64 state 0<bytes> = expectedSyscall && UserProcess.takeDelegatedService thread.Execution ticket then state
+            else kptrNull
+        | None -> kptrNull
+    | _ -> kptrNull
+
+// Names the child to its owner on the staging page, which no guest can map.
+let private appSerial (apps: EngineApps) (root: KPtr) =
+    match appFor apps root false with
+    | Some app -> UserProcess.delegatedChildSerial app.AppProcess
+    | None -> 0L
+
+// Service a desktop thread's first touch of an admitted image page without
+// stopping it. The caller must alias the root again before resuming.
+let private appImageFault (h: UmHost) (app: EngineApp) (thread: EngineThread) =
+    let state = UserProcess.delegatedThreadState thread.Execution
+    kRd64 state umNativeFaultOff = 14L &&
+    retryAppImage h app (kRd64 state faultAddress * 1L<userva>) (kRd64 state faultError)
+
+// ---- asynchronous supervision ------------------------------------------------
+//
+// An executive can submit one desktop thread to a worker proc and keep running.
+// The two then exchange messages through their ring link without the kernel.
+// The host starts the worker on first use and joins it before it releases any
+// application. The host keeps all authority: the worker has raw addresses that
+// the host validated, for one job at a time, and issues no tickets.
+//
+// The host is pinned to the BSP. The worker is too, unless AP supervision is
+// enabled and an AP has a gate for it; then both really run at once. They share
+// one supervisor-only page. The worker touches a job's state page, root, link
+// and delegation only between asyncClaim and asyncRelease. Masked interrupts
+// bound that time, but only the claim excludes the host. Both sides exchange
+// their own word and then read the other's, so either the worker sees that it
+// is not wanted, or the host sees the claim and waits. Setting the wanted word to
+// hold and then finding the phase word zero therefore excludes the worker until
+// the host sets run again. The host does that before it changes any mapping.
+// The gate has by then reloaded the kernel's CR3 (PCIDE is off), so the worker's
+// CPU has no translation of the job's root left either.
+
+// Written by the host.
+let private asyncWantOff = 0<bytes>
+let private asyncJobOff = 8<bytes>
+let private asyncStateOff = 16<bytes>
+let private asyncRootOff = 24<bytes>
+let private asyncGsOff = 32<bytes>
+let private asyncAppEndOff = 40<bytes>
+let private asyncEngineEndOff = 48<bytes>
+let private asyncHostParkedOff = 56<bytes>    // pid of the parked host, or 0
+// Written by the worker.
+let private asyncPhaseOff = 64<bytes>         // 1 while it may touch the job
+let private asyncStoppedOff = 72<bytes>       // last job whose stop is published
+let private asyncReasonOff = 80<bytes>
+let private asyncWorkerParkedOff = 88<bytes>  // 1 while it waits for a reply; the host clears it to signal
+// Written by the host with the job.
+let private asyncBudgetOff = 96<bytes>        // absolute deadline of the caller's budget
+let private asyncCellOff = 104<bytes>         // the delegation, which the worker tests itself
+let private asyncSlotOff = 112<bytes>
+let private asyncSerialOff = 120<bytes>
+// Counters, each with one writer: the first two are the worker's.
+let private asyncParkCalls = 128<bytes>
+let private asyncTimerSlices = 136<bytes>
+let private asyncJobs = 144<bytes>
+let private asyncWorkerWakes = 152<bytes>
+let private asyncExecutiveSlices = 160<bytes>
+let private asyncPendingCollects = 168<bytes>
+let private asyncScheduleStops = 176<bytes>
+// Written by the worker, which reports once whether its CPU and gate match.
+let private asyncStartOff = 184<bytes>
+let private asyncCpuOff = 192<bytes>          // where it really runs
+let private asyncPollJobOff = 200<bytes>      // the job of its wait for a reply
+
+// The application's bounded wait for a reply: RDI = 1 (park), RSI = 1 (until
+// readable). Only a worker serves it; elsewhere it is an ordinary syscall.
+let private appParkCall = 0x71000005L
+
+let private asyncBump page off = kWr64 page off (kRd64 page off + 1L)
+let private asyncDeadline () = deadlineInUs (UserProcess.asyncParkUs * 1L<us>)
+let private asyncBudgetLeft page = int64 (remainingUs (kRdDeadline page asyncBudgetOff))
+let private asyncTurnEnd () = cycles () + int64 tscPerUs * UserProcess.asyncParkUs * 1L<tsc>
+let private asyncReady page off = RingLink.ready (kRd64 page off * 1L<RingLink.ringend>) 1
+
+// The host keeps its lease, and so the cell, until it has joined the worker.
+let private asyncDelegated page =
+    UserProcess.asyncDelegationCurrent (kRdPtr page asyncCellOff) (int (kRd64 page asyncSlotOff)) (kRd64 page asyncSerialOff)
+
+// Worker side. The host retests its own condition, so an early signal is
+// harmless. It clears its pid before it goes on, and outlives the worker.
+let private asyncSignalParked page =
+    let host = int (kRd64 page asyncHostParkedOff)
+    if host > 0 then rtSignalWaiter host
+
+// Leave the job, and wake a host that waits for that or for a stop. The host
+// publishes its park before it tests the phase; this exchange comes before the
+// test for a parked host. A refused claim ends here too: the host may have seen it.
+let private asyncRelease page =
+    kXchg64 page asyncPhaseOff 0L |> ignore
+    if UserProcess.asyncHolderReleased (kRd64 page asyncWantOff) (kRd64 page asyncJobOff) (kRd64 page asyncStoppedOff) then
+        asyncSignalParked page
+
+// Caller masks interrupts until asyncRelease. The exchange orders the phase
+// before the test, against a host that writes the wanted word first.
+let private asyncClaim page job =
+    kXchg64 page asyncPhaseOff 1L |> ignore
+    let granted =
+        UserProcess.asyncMayTouch (kRd64 page asyncWantOff) (kRd64 page asyncJobOff) (kRd64 page asyncStoppedOff) job
+    if not granted then asyncRelease page
+    granted
+
+// The worker's last write for a job, inside its claim.
+let private asyncPublish page job (reason: int) =
+    kWr64 page asyncReasonOff (int64 reason)
+    kXchg64 page asyncStoppedOff job |> ignore
+
+let private asyncHostWakes page =
+    UserProcess.asyncHolderWakes (kRd64 page asyncWantOff) (kRd64 page asyncJobOff)
+        (kRd64 page asyncStoppedOff) (asyncReady page asyncEngineEndOff)
+
+// The caller has claimed the job. Its application is stopped.
+let private asyncBorrowedReady page off =
+    RingLink.borrowedReadable (kRd64 page off * 1L<RingLink.ringend>)
+
+// Worker side: readiness under a claim of its own, or refused without one.
+let private asyncClaimedReady page job off refused =
+    let wasEnabled = irqSaveDisable ()
+    let mutable ready = refused
+    if asyncClaim page job then
+        ready <- asyncBorrowedReady page off
+        asyncRelease page
+    irqRestore wasEnabled
+    ready
+
+// Tell a parked host about a message. A refused claim has already told it that
+// the job stopped or was taken back.
+let private asyncSignalHost page job =
+    if kRd64 page asyncHostParkedOff > 0L && asyncClaimedReady page job asyncEngineEndOff 0 <> 0 then
+        asyncSignalParked page
+
+// True when the worker's wait for a reply should be looked at again. Each test
+// first asks the host for a signal, so one that came too early is not the last.
+let private asyncReplyArrived page =
+    kXchg64 page asyncWorkerParkedOff 1L |> ignore
+    asyncClaimedReady page (kRd64 page asyncPollJobOff) asyncAppEndOff 1 <> 0
+
+let private asyncWorkerParks page =
+    match UserProcess.asyncWorkerStep (kRd64 page asyncWantOff) (kRd64 page asyncJobOff) (kRd64 page asyncStoppedOff) false with
+    | UserProcess.AsyncStep.Park -> true
+    | _ -> false
+
+// Raw addresses only: this record is copied into the worker's heap.
+type private AsyncWorkerRoot = { WorkerGate: Ring3Gate; WorkerPage: KPtr; WorkerCpu: int }
+
+let private asyncWorkerServe (gate: Ring3Gate) page =
+    let submitted = Signaled (fun () -> not (asyncWorkerParks page))
+    let replied = Signaled (fun () -> asyncReplyArrived page)
+    // The job whose thread is inside appParkCall, and when that call times out.
+    let mutable pollJob = 0L
+    let mutable pollUntil = deadlineNever
+    // One turn is at most 500 us of the application, however often it traps.
+    // Kernel mappings may change whenever this proc gives up the CPU.
+    let mutable turnEnd = 0L<tsc>
+    let mutable newTurn = true
+    // On an AP the next job can follow a stop within the same turn.
+    let mutable syncedJob = 0L
+    let mutable serving = true
+    while serving do
+        let job = kRd64 page asyncJobOff
+        match UserProcess.asyncWorkerStep (kRd64 page asyncWantOff) job (kRd64 page asyncStoppedOff) (pollJob = job) with
+        | UserProcess.AsyncStep.Quit -> serving <- false
+        | UserProcess.AsyncStep.Park ->
+            // The host writes run or quit before it signals, and this wait is
+            // published before it tests those words, so no signal is lost.
+            let idle = UserProcess.asyncWorkerIdle (kRd64 page asyncWantOff) (kRd64 page asyncJobOff) (kRd64 page asyncStoppedOff)
+            syncUntil submitted (if idle then deadlineNever else asyncDeadline ()) |> ignore
+            newTurn <- true
+        | UserProcess.AsyncStep.Poll ->
+            let wasEnabled = irqSaveDisable ()
+            let mutable settled = false
+            if asyncClaim page job then
+                let result = UserProcess.asyncPollResult (asyncBorrowedReady page asyncAppEndOff) (deadlinePassed pollUntil)
+                if result <> UserProcess.asyncPending then
+                    // As for any syscall, only RAX changes; RCX and R11 are the CPU's.
+                    kWr64 (kRdPtr page asyncStateOff) 0<bytes> result
+                    settled <- true
+                asyncRelease page
+            irqRestore wasEnabled
+            if settled then pollJob <- 0L
+            else
+                asyncSignalHost page job
+                kWr64 page asyncPollJobOff job
+                syncUntil replied pollUntil |> ignore
+                kWr64 page asyncWorkerParkedOff 0L
+                newTurn <- true
+        | UserProcess.AsyncStep.Execute ->
+            let wasEnabled = irqSaveDisable ()
+            if newTurn then turnEnd <- asyncTurnEnd ()
+            // Stays 0 if the thread does not run.
+            let mutable reason = 0
+            let mutable outcome = UserProcess.AsyncOutcome.Continue
+            if asyncClaim page job then
+                let left = asyncBudgetLeft page
+                outcome <- UserProcess.asyncBeforeSlice (asyncDelegated page) left
+                let remaining = min (turnEnd - cycles ()) (usToCycles (UserProcess.asyncWaitUs left * 1L<us>))
+                match outcome with
+                | UserProcess.AsyncOutcome.Continue when remaining > 0L<tsc> ->
+                    let state = kRdPtr page asyncStateOff
+                    let appRoot = kRdPtr page asyncRootOff
+                    if newTurn || syncedJob <> job then
+                        umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) appRoot
+                        newTurn <- false
+                        syncedJob <- job
+                    reason <- umSupervisedSlice gate state appRoot (kRd64 page asyncGsOff * 1L<userva>) remaining
+                    if reason < 1 || reason > 3 then kernelPanic "unexpected supervised exit"
+                    let waits =
+                        reason = 1 && kRd64 state 0<bytes> = appParkCall &&
+                        kRd64 state 40<bytes> = 1L && kRd64 state 32<bytes> = 1L
+                    outcome <- UserProcess.asyncSliceOutcome reason waits (asyncBudgetLeft page)
+                | _ -> ()
+                match outcome with
+                | UserProcess.AsyncOutcome.Wait ->
+                    // If the budget ends first, the wait times out with RAX = 0
+                    // and the next pass interrupts the thread after its syscall.
+                    pollJob <- job
+                    pollUntil <- deadlineInUs (UserProcess.asyncWaitUs (asyncBudgetLeft page) * 1L<us>)
+                    asyncBump page asyncParkCalls
+                | UserProcess.AsyncOutcome.Stopped -> asyncPublish page job reason
+                | UserProcess.AsyncOutcome.Interrupted -> asyncPublish page job UserProcess.asyncReasonInterrupted
+                | UserProcess.AsyncOutcome.Withdrawn -> asyncPublish page job UserProcess.asyncReasonWithdrawn
+                | UserProcess.AsyncOutcome.Continue -> if reason = 2 then asyncBump page asyncTimerSlices
+                asyncRelease page
+            irqRestore wasEnabled
+            match outcome with
+            | UserProcess.AsyncOutcome.Wait -> ()
+            | UserProcess.AsyncOutcome.Continue ->
+                // The timer fired, the turn ran out between traps, or the host
+                // has taken the job back.
+                if reason = 2 then asyncSignalHost page job
+                yield_ ()
+                newTurn <- true
+            // Releasing the claim has told the host. The turn goes on, so that a
+            // chain of short jobs still gives up the CPU when it ends.
+            | _ -> ()
+
+// Never enter a gate that belongs to another CPU: its scratch state, descriptor
+// tables and system registers are that CPU's own.
+let private asyncWorkerLoop (root: AsyncWorkerRoot) =
+    let gate = root.WorkerGate
+    let page = root.WorkerPage
+    let cpu = cpuIndex ()
+    let placed = UserProcess.asyncMayDispatch root.WorkerCpu cpu (fun () -> supervisionGateLocal gate)
+    // The host does not wait for a worker on its own CPU.
+    if not placed && root.WorkerCpu = 0 then kernelPanic "supervision worker off the BSP"
+    kWr64 page asyncCpuOff (int64 cpu)
+    kXchg64 page asyncStartOff (if placed then UserProcess.asyncStarted else UserProcess.asyncRefused) |> ignore
+    asyncSignalParked page
+    if placed then asyncWorkerServe gate page
+
+// The host's side. AsyncApp and AsyncThread are both set exactly while a job is
+// submitted and neither collected nor cancelled. AsyncPaused means that the host
+// has only interrupted it, and must check and alias it again before it runs.
+type private EngineAsync =
+    { mutable AsyncPage: KPtr
+      mutable AsyncWorker: ProcIdentity
+      mutable AsyncApp: EngineApp option
+      mutable AsyncThread: EngineThread option
+      mutable AsyncPaused: bool
+      // Allocated once, with the worker.
+      mutable AsyncCollectable: Event
+      mutable AsyncQuiescent: Event }
+
+let private asyncCreate () : EngineAsync =
+    { AsyncPage = kptrNull; AsyncWorker = 0L<procidentity>; AsyncApp = None; AsyncThread = None
+      AsyncPaused = false; AsyncCollectable = Never; AsyncQuiescent = Never }
+
+let private asyncActive (async: EngineAsync) = Option.isSome async.AsyncThread
+
+let private asyncSignalWorker (async: EngineAsync) =
+    rtSignalWaiter (int (procIdentityPid async.AsyncWorker))
+
+let private asyncAccount supervisor charged freed =
+    match supervisor with
+    | Some holder -> UserProcess.accountSupervisionWorker holder charged freed
+    | None -> ()
+
+let private asyncHeap () = heapSize 1048576L<bytes>
+let private asyncStackBytes = 131072L<bytes>
+
+// Start the worker on the least loaded AP that has a gate for it, and wait until
+// it has checked that gate there. Zero if there is none, or it cannot start.
+let private asyncLaunchAp (gate: Ring3Gate) page : ProcIdentity =
+    let allowed = UserProcess.asyncPlacement rtOnlineCpus (fun cpu -> Option.isSome (trySupervisionGate gate cpu))
+    if allowed = 0 then 0L<procidentity>
+    else
+        // Admission has fixed the CPU by now, so take the gate of that one.
+        let wire identity =
+            let cpu = rtProcCpu (procIdentityPid identity)
+            match trySupervisionGate gate cpu with
+            | Some local -> Some { WorkerGate = local; WorkerPage = page; WorkerCpu = cpu }
+            | None -> None
+        let worker =
+            spawnPlacedWithWiring "supervision" (allowed * 1<cpuplacement>) 2000L<us> (asyncHeap ()) asyncStackBytes
+                wire asyncWorkerLoop ignore
+        if int64 worker = 0L then worker
+        else
+            let reported = Signaled (fun () -> kRd64 page asyncStartOff <> UserProcess.asyncStarting)
+            kXchg64 page asyncHostParkedOff (int64 (selfPid ())) |> ignore
+            while kRd64 page asyncStartOff = UserProcess.asyncStarting do
+                syncUntil reported (asyncDeadline ()) |> ignore
+            kWr64 page asyncHostParkedOff 0L
+            if kRd64 page asyncStartOff = UserProcess.asyncStarted then worker
+            else
+                // The next worker gets the same page, so join this one first.
+                while not (waitRetired worker (asyncDeadline ())) do ()
+                kWr64 page asyncStartOff UserProcess.asyncStarting
+                0L<procidentity>
+
+let private asyncLaunch (gate: Ring3Gate) (stopped: unit -> bool) supervisor (async: EngineAsync) =
+    if async.AsyncPage <> kptrNull then true
+    else
+        let page = umTryNewPage ()
+        if page = kptrNull then false
+        else
+            asyncAccount supervisor 1 0
+            let remote = asyncLaunchAp gate page
+            let worker =
+                if int64 remote <> 0L then remote
+                else
+                    spawnWithIdentity "supervision" 0 (asyncHeap ()) asyncStackBytes
+                        { WorkerGate = gate; WorkerPage = page; WorkerCpu = 0 } asyncWorkerLoop
+            if int64 worker = 0L then
+                if pageTryFreeK page then asyncAccount supervisor 0 1
+                false
+            else
+                async.AsyncPage <- page
+                async.AsyncWorker <- worker
+                async.AsyncCollectable <- Signaled (fun () -> stopped () || asyncHostWakes page)
+                async.AsyncQuiescent <- Signaled (fun () -> kRd64 page asyncPhaseOff = 0L)
+                true
+
+// Returns with the worker outside the job, and unable to enter it until the
+// wanted word is run again. The job itself is intact. want is asyncSuspend if
+// it may continue, and otherwise asyncHold, which lets the worker sleep.
+let private asyncHoldWorker (async: EngineAsync) want =
+    let page = async.AsyncPage
+    kXchg64 page asyncWantOff want |> ignore
+    while kRd64 page asyncPhaseOff <> 0L do
+        kWr64 page asyncHostParkedOff (int64 (selfPid ()))
+        asyncSignalWorker async
+        syncUntil async.AsyncQuiescent (asyncDeadline ()) |> ignore
+        kWr64 page asyncHostParkedOff 0L
+
+let private asyncRunWorker (async: EngineAsync) =
+    async.AsyncPaused <- false
+    kXchg64 async.AsyncPage asyncWantOff UserProcess.asyncRun |> ignore
+    asyncSignalWorker async
+
+// Interrupt the job around a change to the child's pages.
+let private asyncPause (async: EngineAsync) =
+    if asyncActive async && not async.AsyncPaused then
+        asyncHoldWorker async UserProcess.asyncSuspend
+        async.AsyncPaused <- true
+
+let private asyncForget (async: EngineAsync) =
+    asyncHoldWorker async UserProcess.asyncHold
+    async.AsyncApp <- None
+    async.AsyncThread <- None
+    async.AsyncPaused <- false
+
+// End the job for good. Its thread gets no ticket and never runs again.
+let private asyncDiscard (async: EngineAsync) =
+    match async.AsyncApp, async.AsyncThread with
+    | Some app, Some thread ->
+        asyncForget async
+        appRetire app thread
+    | _ -> ()
+
+// Hand over a thread that appRequest made runnable. No job is active, so the
+// worker is held or parked on a job that has stopped. budget is absolute.
+let private asyncSubmit (async: EngineAsync) (app: EngineApp) (thread: EngineThread) turn (budget: Deadline) =
+    asyncHoldWorker async UserProcess.asyncHold
+    let struct (state, root) = UserProcess.delegatedExecution thread.Execution
+    if state = kptrNull then
+        appRetire app thread
+        -1L
+    else
+        appPrepare app turn
+        let page = async.AsyncPage
+        kWrPtr page asyncStateOff state
+        kWrPtr page asyncRootOff root
+        kWr64 page asyncGsOff (int64 thread.ThreadGs)
+        kWr64 page asyncAppEndOff (int64 app.AppEnd)
+        kWr64 page asyncEngineEndOff (int64 app.EngineEnd)
+        kWrDeadline page asyncBudgetOff budget
+        let struct (cell, slot, serial) = UserProcess.delegatedThreadLease thread.Execution
+        kWrPtr page asyncCellOff cell
+        kWr64 page asyncSlotOff (int64 slot)
+        kWr64 page asyncSerialOff serial
+        kWr64 page asyncJobOff (kRd64 page asyncJobOff + 1L)
+        async.AsyncApp <- Some app
+        async.AsyncThread <- Some thread
+        asyncRunWorker async
+        0L
+
+// Once per host turn: drop a withdrawn job, or continue an interrupted one.
+let private asyncTurn (async: EngineAsync) resolving turn =
+    match async.AsyncApp, async.AsyncThread with
+    | Some app, Some thread ->
+        if not (UserProcess.delegatedThreadRunnable thread.Execution) then asyncDiscard async
+        elif async.AsyncPaused && not resolving then
+            appPrepare app turn
+            asyncRunWorker async
+    | _ -> ()
+
+// After each slice of the executive: it may have answered a waiting worker.
+let private asyncAfterSlice (async: EngineAsync) =
+    if asyncActive async && not async.AsyncPaused then
+        let page = async.AsyncPage
+        if kRd64 page asyncStoppedOff <> kRd64 page asyncJobOff then asyncBump page asyncExecutiveSlices
+        // One signal per request for one. Leaving the executive reloaded CR3, which
+        // makes its reply visible before this looks for a request. A worker that
+        // asks later tests the link after asking.
+        if kRd64 page asyncWorkerParkedOff <> 0L && asyncReady page asyncAppEndOff <> 0 &&
+           kXchg64 page asyncWorkerParkedOff 0L <> 0L then
+            asyncBump page asyncWorkerWakes
+            asyncSignalWorker async
+
+// Syscalls that cannot change a mapping, select a root or end anything the job
+// uses, and do not sleep. An interrupted job allows its pager's resolver to
+// work, but not to replace or withdraw a child.
+let private asyncAllows (async: EngineAsync) (nr: int64) (arg: int64) =
+    if not (asyncActive async) then true
+    elif async.AsyncPaused then not (nr = 0x66L && (arg >>> 24 = 0x17L || arg >>> 24 = 0x18L))
+    else
+        match nr with
+        | 0x60L | 0x62L | 0x65L | 0x6fL -> true
+        | 0x70L -> arg >= 10L && arg <= 12L
+        | 0x10B0L -> arg = 2L
+        | _ -> false
+
+// Sleep until there is something for the executive to do, for at most 500 us.
+// Returns whether this proc gave up the CPU.
+let private asyncAwait (async: EngineAsync) (stopped: unit -> bool) =
+    let page = async.AsyncPage
+    if stopped () || asyncHostWakes page then false
+    else
+        // Published before the wait tests its condition again.
+        kXchg64 page asyncHostParkedOff (int64 (selfPid ())) |> ignore
+        syncUntil async.AsyncCollectable (asyncDeadline ()) |> ignore
+        kWr64 page asyncHostParkedOff 0L
+        true
+
+let private asyncCollect (h: UmHost) (async: EngineAsync) (app: EngineApp) (thread: EngineThread) turn =
+    let page = async.AsyncPage
+    let runnable = UserProcess.delegatedThreadRunnable thread.Execution
+    let quiescent = kRd64 page asyncPhaseOff = 0L
+    match UserProcess.asyncCollect runnable (kRd64 page asyncJobOff) (kRd64 page asyncStoppedOff) quiescent with
+    | UserProcess.AsyncCollect.Revoked ->
+        asyncDiscard async
+        -1L
+    | UserProcess.AsyncCollect.Pending ->
+        asyncBump page asyncPendingCollects
+        UserProcess.asyncPending
+    | UserProcess.AsyncCollect.Stopped ->
+        let reason = int (kRd64 page asyncReasonOff)
+        asyncForget async
+        if reason = UserProcess.asyncReasonWithdrawn then
+            appRetire app thread
+            -1L
+        // The pager may add the page only now. Submitting checks the delegation
+        // and aliases the child again. The first submission's budget still runs.
+        elif reason = 3 && appImageFault h app thread then
+            if asyncSubmit async app thread turn (kRdDeadline page asyncBudgetOff) = 0L then UserProcess.asyncPending else -1L
+        elif appStopped h.Gate app thread reason = 0L then
+            if reason = UserProcess.asyncReasonInterrupted then asyncBump page asyncScheduleStops
+            0L
+        else -1L
+
+// Operations 10 to 12. Returns the executive's result, and whether the host
+// may have slept.
+let private asyncRequest (h: UmHost) (async: EngineAsync) (child: EngineApp) stopped op turn : struct (int64 * bool) =
+    let ticket = kRd64 h.State 32<bytes>
+    let va = kRd64 h.State 64<bytes>
+    match async.AsyncApp, async.AsyncThread with
+    | Some app, Some thread when ticket = 0L && thread.ThreadFrame = va && app.AppChild = child.AppChild ->
+        if op = 11L then
+            asyncDiscard async
+            struct (0L, false)
+        else
+            let slept = op = 12L && asyncAwait async stopped
+            struct (asyncCollect h async app thread turn, slept)
+    | _ -> struct (-1L, false)
+
+// Join the worker. Only then may the host free what its last job used.
+let private asyncClose supervisor (async: EngineAsync) =
+    let page = async.AsyncPage
+    if page <> kptrNull then
+        asyncDiscard async
+        kXchg64 page asyncWantOff UserProcess.asyncQuit |> ignore
+        asyncSignalWorker async
+        while not (waitRetired async.AsyncWorker (asyncDeadline ())) do asyncSignalWorker async
+        putS "[SUPERVISION] worker="; putd (int (procIdentityPid async.AsyncWorker))
+        putS " jobs="; putd (int (kRd64 page asyncJobs))
+        putS " park-calls="; putd (int (kRd64 page asyncParkCalls))
+        putS " worker-wakes="; putd (int (kRd64 page asyncWorkerWakes))
+        putS " timer-slices="; putd (int (kRd64 page asyncTimerSlices))
+        putS " schedule-stops="; putd (int (kRd64 page asyncScheduleStops))
+        putS " executive-slices="; putd (int (kRd64 page asyncExecutiveSlices))
+        putS " pending-collects="; putd (int (kRd64 page asyncPendingCollects))
+        putS " cpu="; putd (int (kRd64 page asyncCpuOff)); nl ()
+        async.AsyncPage <- kptrNull
+        async.AsyncWorker <- 0L<procidentity>
+        if pageTryFreeK page then asyncAccount supervisor 0 1
+
 // Outside the guest exit range and the fault/invalid-exit statuses.
 let private pagerStopped = 513
 
@@ -671,6 +1602,59 @@ let mutable private latencyObserver = 0
 let private signalLatencyObserver () =
     let pid = latencyObserver
     if pid > 0 then rtSignalWaiter pid
+
+// Forward the GPU submission of one stopped application. The executive names
+// the surface; the window and the commands come from the application's own
+// saved registers. The pager resolves the command pointer, never this host.
+let private renderCall port (apps: EngineApps) root (staging: KPtr) (state: KPtr) =
+    let app = appServiceStop apps root (kRd64 state 40<bytes>) appRenderCall
+    if app = kptrNull then -1L
+    else
+        let surface = kRd64 state 32<bytes>
+        let width = kRd64 state 24<bytes>
+        let height = kRd64 state 64<bytes>
+        let hwnd = kRd64 app 80<bytes>
+        let length = kRd64 app 64<bytes>
+        // All zero: a submission with no output.
+        let noOutput = surface = 0L && width = 0L && height = 0L
+        // R9 is the window whose generation the executive just checked.
+        if hwnd = 0L || hwnd <> kRd64 state 72<bytes> || length < 28L || length > 4194304L || length &&& 3L <> 0L ||
+           not noOutput &&
+           (surface < 1L || surface > 0xffffffffL ||
+            width < 1L || width > 1600L || height < 1L || height > 900L) then -22L
+        else
+            kWr64 staging 0<bytes> (appSerial apps root)
+            kWr64 staging 8<bytes> (kRd64 app 24<bytes>)
+            kWr64 staging 16<bytes> length
+            kWr64 staging 24<bytes> surface
+            kWr64 staging 32<bytes> width
+            kWr64 staging 40<bytes> height
+            // Syscall 0x66 refuses bit 30, so no component can send this word.
+            if umCall port 0x60000000L = 0L then 0L else -5L
+
+// Forward one stopped application's private service. The executive supplies
+// only the ticket; every argument comes from the application's own registers.
+// The pager validates them and stages a signed result.
+let private forwardCall service word denied port (apps: EngineApps) root (staging: KPtr) (state: KPtr) =
+    let app = appServiceStop apps root (kRd64 state 40<bytes>) service
+    if app = kptrNull then -1L
+    else
+        kWr64 staging 0<bytes> (appSerial apps root)
+        kWr64 staging 8<bytes> (kRd64 app 24<bytes>)
+        kWr64 staging 16<bytes> (kRd64 app 64<bytes>)
+        kWr64 staging 24<bytes> (kRd64 app 80<bytes>)
+        kWr64 staging 32<bytes> (kRd64 app 72<bytes>)
+        kWr64 staging 56<bytes> denied
+        // Like the render word, bit 30 makes this unforgeable by a component.
+        if umCall port word = 0L then kRd64 staging 56<bytes> else denied
+
+// Staged at 8, 16, 24, 32: buffer, length, operation, token.
+let private tcpCall port apps root staging state =
+    forwardCall appTcpCall 0x61000000L -10013L port apps root staging state
+
+// Staged at 8, 16, 24, 32: operation, buffer, service, length.
+let private resourceCall port apps root staging state =
+    forwardCall appResourceCall 0x62000000L -1L port apps root staging state
 
 let rec umNativeHostLoop (h: UmHost) =
     let mutable child = 0<pid>
@@ -704,15 +1688,44 @@ let rec umNativeHostLoop (h: UmHost) =
                         frames.[mapped] <- frame
                         mapped <- mapped + 1
                 ready
-            Some (WinSurface.create slots.Graphics (int (selfPid ())) frames ensure)
+            Some (WinSurface.create slots.Graphics slots.Renderer (int (selfPid ())) frames ensure)
         | _ -> None
+    // At most one application per child the owner delegates.
+    let supervisor =
+        match h.Slots with
+        | Some { Supervision = Some lease } -> Some (UserProcess.openDelegatedSupervisor lease)
+        | _ -> None
+    let apps : EngineApps =
+        { AppSupervisor = supervisor
+          AppTable = Array.create (match supervisor with Some s -> UserProcess.delegatedChildLimit s | None -> 0) None }
+    // While set, the executive is stopped inside its supervision syscall.
+    let mutable running : (EngineApp * EngineThread) option = None
+    // An application thread that runs beside the executive; never with running.
+    let async = asyncCreate ()
+    let mutable turn = 0L
     let mutable status = 0
     let mutable finished = false
     while not finished do
         umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) (currentRoot h)
-        let deadline = cycles () + int64 tscPerUs * 500L * 1L<tsc>
+        turn <- turn + 1L
+        match running with
+        | Some (app, _) -> appPrepare app turn
+        | None -> asyncTurn async resolving turn
+        let mutable deadline = cycles () + int64 tscPerUs * 500L * 1L<tsc>
         let mutable doneTurn = false
         while not doneTurn do
+            // A withdrawn, retired or still trapped thread yields no state, and
+            // its executive resumes with an error instead.
+            let struct (appState, appRoot) =
+                match running with
+                | Some (_, thread) -> UserProcess.delegatedExecution thread.Execution
+                | None -> struct (kptrNull, kptrNull)
+            match running with
+            | Some (app, thread) when appState = kptrNull ->
+                appRetire app thread
+                kWr64 h.State 0<bytes> -1L
+                running <- None
+            | _ -> ()
             // Do not let the one-shot expire in kernel mode before IRET enters ring 3.
             let wasEnabled = irqSaveDisable ()
             let remaining = deadline - cycles ()
@@ -727,9 +1740,27 @@ let rec umNativeHostLoop (h: UmHost) =
                 irqRestore wasEnabled
                 doneTurn <- true
             else
-                let reason = umResumeWithTls h.Gate h.State gs fs remaining
+                let reason =
+                    match running with
+                    | Some (_, thread) -> umSupervisedSlice h.Gate appState appRoot thread.ThreadGs remaining
+                    | None -> umResumeWithTls h.Gate h.State gs fs remaining
                 irqRestore wasEnabled
-                if reason = 1 && resolving && kRd64 h.State 0<bytes> = 0x6eL then
+                asyncAfterSlice async
+                if Option.isSome running then
+                    // Syscalls and faults belong to the stopped executive. The
+                    // one exception is a desktop image page, which only the
+                    // pager can supply. The next turn aliases it and resumes.
+                    if reason = 2 then doneTurn <- true
+                    elif reason = 1 || reason = 3 then
+                        match running with
+                        | Some (app, thread) ->
+                            if reason = 3 && appImageFault h app thread then doneTurn <- true
+                            else
+                                kWr64 h.State 0<bytes> (appStopped h.Gate app thread reason)
+                                running <- None
+                        | None -> ()
+                    else kernelPanic "unexpected supervised exit"
+                elif reason = 1 && resolving && kRd64 h.State 0<bytes> = 0x6eL then
                     let result = kRd64 h.State 40<bytes>
                     if result = 0L && mappedForFault h then
                         kCopy h.State (suspended h.State) 688<bytes>
@@ -748,6 +1779,7 @@ let rec umNativeHostLoop (h: UmHost) =
                     let arg = kRd64 h.State 40<bytes>
                     let mutable result = 0L
                     match nr with
+                    | _ when not (asyncAllows async nr arg) -> result <- -16L // EBUSY
                     | 0x1006cL ->
                         match csr, h.Slots with
                         | Some port, Some slots ->
@@ -763,9 +1795,64 @@ let rec umNativeHostLoop (h: UmHost) =
                         if arg < int64 umUserWindowBase || arg > int64 umStackVa || arg &&& 4095L <> 0L then
                             result <- -22L
                         else gs <- arg * 1L<userva>
+                    // Refused before a child is created or a ticket consumed.
+                    | 0x70L when Option.isSome pager && (arg = 8L || arg = 9L) && not (UserProcess.asyncBudgetValid (kRd64 h.State 24<bytes>)) ->
+                        result <- -22L
+                    | 0x70L when Option.isSome pager ->
+                        match (if resolving then None else appFor apps (currentRoot h) (arg = 0L || arg = 7L || arg = 8L)) with
+                        | Some app when arg >= 10L && arg <= 12L ->
+                            let struct (reply, slept) = asyncRequest h async app stopped arg turn
+                            result <- reply
+                            // The worker has had the CPU: this is a new turn, but
+                            // one that starts at once to serve what woke it.
+                            if slept then
+                                turn <- turn + 1L
+                                umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) (currentRoot h)
+                                deadline <- cycles () + int64 tscPerUs * 500L * 1L<tsc>
+                        // Start the worker before the request consumes a ticket.
+                        | Some _ when (arg = 8L || arg = 9L) && not (asyncLaunch h.Gate stopped supervisor async) -> result <- -12L
+                        | Some app ->
+                            let struct (reply, next) = appRequest h app
+                            result <- reply
+                            match next with
+                            | Some thread when arg = 8L || arg = 9L ->
+                                let budget = kRd64 h.State 24<bytes>
+                                let until = if budget = 0L then deadlineNever else deadlineInUs (budget * 1L<us>)
+                                result <- asyncSubmit async app thread turn until
+                                if result = 0L then asyncBump async.AsyncPage asyncJobs
+                            | Some thread ->
+                                appPrepare app turn
+                                running <- Some (app, thread)
+                            | None -> ()
+                        | None -> result <- -1L
+                    | 0x71L when Option.isSome pager ->
+                        match h.Slots with
+                        | Some { Call = Some port; Staging = staging } when not resolving && staging <> kptrNull ->
+                            result <- renderCall port apps (currentRoot h) staging h.State
+                        | _ -> result <- -1L
+                    | 0x72L when Option.isSome pager ->
+                        match h.Slots with
+                        | Some { Call = Some port; Staging = staging } when not resolving && staging <> kptrNull ->
+                            result <- tcpCall port apps (currentRoot h) staging h.State
+                        | _ -> result <- -1L
+                    | 0x73L when Option.isSome pager ->
+                        match h.Slots with
+                        | Some { Call = Some port; Staging = staging } when not resolving && staging <> kptrNull ->
+                            result <- resourceCall port apps (currentRoot h) staging h.State
+                        | _ -> result <- -1L
+                    | 0x10B0L when Option.isSome pager ->
+                        match (if resolving then None else appFor apps (currentRoot h) true) with
+                        | Some app ->
+                            result <- appLinkCall app.EngineEnd arg (kRd64 h.State 32<bytes>) (kRd64 h.State 24<bytes>)
+                        | None -> result <- -1L
                     | 0x66L ->
                         match h.Slots with
                         | Some { Pager = true } when arg >= 0x40000000L -> result <- -22L
+                        | Some { Pager = true; Call = Some port } when arg >>> 24 = 0x18L ->
+                            // The owner alone decides whether to withdraw a child.
+                            // A refused request leaves every application intact.
+                            result <- umCall port arg
+                            appSweep apps
                         | Some { Pager = true; Call = Some port } when arg >>> 24 = 0x17L ->
                             if resolving then result <- -22L
                             else
@@ -846,7 +1933,10 @@ let rec umNativeHostLoop (h: UmHost) =
                         nl ()
                     doneTurn <- true
                 elif reason = 3 && kRd64 h.State umNativeFaultOff = 14L && not resolving &&
-                     (let action = retryPage h
+                     // The pager edits tables that a submitted thread shares. The
+                     // next turn that is not resolving a fault continues it.
+                     (asyncPause async
+                      let action = retryPage h
                       resolving <- action = 2
                       action <> 0 || stopped ()) then
                     doneTurn <- true
@@ -875,6 +1965,9 @@ let rec umNativeHostLoop (h: UmHost) =
             yield_ ()
 
     putFlushRing3 ()
+    asyncClose supervisor async
+    // Child roots outlive this host; the pager frees them after joining it.
+    appClose apps
     match csr with
     | Some port -> NtCsrEndpoint.retire port
     | None -> ()
@@ -945,7 +2038,9 @@ and private umTrySpawn name gate root entry sp arg second (report: SendEndpoint)
                     let graphics = gpuBindPort table.Graphics child
                     if gpuPortAvailable table.Graphics && not (gpuPortAvailable graphics) then ok <- false
                     Some { Exchange = table.Exchange; Outputs = Array.map bind table.Outputs; Call = call; Native = table.Native
-                           Graphics = graphics; Sections = table.Sections; Pager = table.Pager }
+                           Graphics = graphics; Renderer = Option.bind (Render.move child false) table.Renderer
+                           Sections = table.Sections; Pager = table.Pager; Supervision = table.Supervision
+                           Staging = table.Staging }
             if not ok then None
             else Some { State = state; Root = root; Shared = kptrNull; Gate = gate; OwnsRoot = true
                         WorkerImage = kptrNull; Report = moved; Slots = bound; DataFlags = dataFlags; Storm = 0 }
@@ -1013,7 +2108,9 @@ type private LoadedImage =
     { Layout: ComponentImages.Image; Frames: KPtr[] }
 
 type private Instance =
-    { Root: KPtr; Exchange: KPtr; Stack: KPtr }
+    { Root: KPtr; Exchange: KPtr; Stack: KPtr
+      // Not part of Root: the pager owns this supervisor-only page.
+      RenderPage: KPtr }
 
 let private fillPage (frame: KPtr) (p: ComponentImages.Page) =
     for i = 0 to p.Data.Length - 1 do
@@ -1037,7 +2134,9 @@ let private privatePage root va =
         pageFreeK frame
         kptrNull
 
-let private instantiate (image: LoadedImage) =
+// A desktop executive never maps the extended image range; engineImage admits
+// and maps those pages lazily, only in the child root that loads them.
+let private instantiatePages skipExtended (image: LoadedImage) =
     let root = umTryCreateAddressSpace ()
     if root = kptrNull then None
     else
@@ -1049,6 +2148,7 @@ let private instantiate (image: LoadedImage) =
             let p = image.Layout.Pages.[i]
             let va = umUserWindowBase + int64 p.Rva * 1L<userva>
             match p.Kind with
+            | _ when skipExtended && p.Rva >= 0x10200000<bytes> && p.Rva < 0x3fc00000<bytes> -> ()
             | ComponentImages.PrivateData ->
                 let frame = privatePage root va
                 if frame = kptrNull then ok <- false
@@ -1059,10 +2159,12 @@ let private instantiate (image: LoadedImage) =
                 let frame = image.Frames.[i]
                 ok <- frame <> kptrNull && umTryMapUserPage root va (paddrOfKva frame) (flags ||| umLoan)
             i <- i + 1
-        if ok then Some { Root = root; Exchange = exchange; Stack = stack }
+        if ok then Some { Root = root; Exchange = exchange; Stack = stack; RenderPage = kptrNull }
         else
             umFreeUserTable root 4
             None
+
+let private instantiate image = instantiatePages false image
 
 // Walk the actual guest mappings before publishing either instance.
 let private componentLeaf root (va: UserVa) =
@@ -1093,7 +2195,9 @@ let private checkPair (image: LoadedImage) (a: Instance) (b: Instance) =
 type private Running =
     { Host: ProcIdentity; Output: RecvEndpoint; Result: RecvEndpoint; Argument: int }
 
-let private launchBound gate (image: LoadedImage) (instance: Instance) argument withOutput call native graphics sections pager =
+// A delegation makes this host the owner's one supervisor. The host releases
+// the lease; the owner still decides which children it covers.
+let private launchSupervisor delegation gate (image: LoadedImage) (instance: Instance) argument withOutput call native graphics renderer sections pager =
     let struct (doneCtl, report, result) = endpointCreate 2
     let struct (outCtl, tx, rx) =
         if withOutput then endpointCreate 4
@@ -1101,13 +2205,17 @@ let private launchBound gate (image: LoadedImage) (instance: Instance) argument 
     let mutable id = 0L<procidentity>
     if int64 report <> 0L && (not withOutput || int64 tx <> 0L) then
         let held = Option.map UmSection.retainTarget sections
+        let lease = Option.bind UserProcess.leaseSupervision delegation
         let slots =
             { Exchange = instance.Exchange; Outputs = (if withOutput then [| tx |] else [||]); Call = call; Native = native
-              Graphics = graphics; Sections = held; Pager = pager }
+              Graphics = graphics; Renderer = renderer; Sections = held; Pager = pager
+              Supervision = lease; Staging = instance.RenderPage }
         let entry = umUserWindowBase + 0x20040L<userva>
         let target = umUserWindowBase + int64 image.Layout.Entry * 1L<userva>
         id <- umTrySpawn "component" gate instance.Root entry umStackTop (int64 argument) (int64 target) report (Some slots) (umNx ||| 7L)
-        if int64 id = 0L then Option.iter UmSection.releaseTarget held
+        if int64 id = 0L then
+            Option.iter UmSection.releaseTarget held
+            Option.iter UserProcess.releaseSupervisionLease lease
     if int64 id = 0L then
         endpointRevoke doneCtl |> ignore
         endpointRevoke outCtl |> ignore
@@ -1115,10 +2223,13 @@ let private launchBound gate (image: LoadedImage) (instance: Instance) argument 
         umFreeUserTable instance.Root 4
     { Host = id; Output = rx; Result = result; Argument = argument }
 
-let private launchInstance gate image instance arg withOutput call =
-    launchBound gate image instance arg withOutput call None gpuNoPort None false
+let private launchBound gate image instance argument withOutput call native graphics renderer sections pager =
+    launchSupervisor None gate image instance argument withOutput call native graphics renderer sections pager
 
-let private joinInstance (instance: Running) expect =
+let private launchInstance gate image instance arg withOutput call =
+    launchBound gate image instance arg withOutput call None gpuNoPort None None false
+
+let private joinInstanceEither (instance: Running) expect other =
     if int64 instance.Host = 0L then false
     else
         // Completion can precede the final scheduler switch. Never release
@@ -1127,7 +2238,7 @@ let private joinInstance (instance: Running) expect =
         let serial = int (int64 instance.Host >>> 32)
         let mutable ok = endpointSenderForRecv instance.Result = serial
         let status = endpointTryRecv instance.Result
-        ok <- ok && status = expect && endpointTryRecv instance.Result = ENDPOINT_CLOSED
+        ok <- ok && (status = expect || status = other) && endpointTryRecv instance.Result = ENDPOINT_CLOSED
         endpointCloseRecv instance.Result |> ignore
         if int64 instance.Output <> 0L then
             let port = instance.Output
@@ -1138,6 +2249,8 @@ let private joinInstance (instance: Running) expect =
         if not ok then
             putS "[COMP] failed argument="; putd instance.Argument; putS " status="; putd status; nl ()
         ok
+
+let private joinInstance instance expect = joinInstanceEither instance expect expect
 
 let private releaseImage (image: LoadedImage) =
     for i = 0 to image.Frames.Length - 1 do
@@ -1167,7 +2280,7 @@ let private startClient gate layout (port: UmCall) prepare =
             releaseImage image
             None
         else
-            let running = launchBound gate image instance 0 false (Some port) None gpuNoPort sections false
+            let running = launchBound gate image instance 0 false (Some port) None gpuNoPort None sections false
             if int64 running.Host = 0L then
                 Option.iter UmSection.releaseTarget sections
                 releaseImage image
@@ -1218,7 +2331,8 @@ let private componentComposer gate =
     if unixOk then putS "[COMP] ELF SysV PASS\n"
     let winOk = exerciseImage gate (ComponentImages.windows ())
     if winOk then putS "[COMP] PE Win64 PASS\n"
-    if unixOk && winOk then putS "[COMP] isolation PASS\n" else putS "[COMP] isolation FAIL\n"
+    let ringLinkOk = RingLinkProbe.run gate umTryCreateAddressSpace umFreeUserTable umInitState
+    if unixOk && winOk && ringLinkOk then putS "[COMP] isolation PASS\n" else putS "[COMP] isolation FAIL\n"
 
 let umComponentStart gate =
     let pid = spawnWith "component-owner" 0 (heapSize 1048576L<bytes>) 131072L<bytes> gate componentComposer
@@ -1464,7 +2578,7 @@ let private ntLaunch gate image instance role session frame =
     let struct (rc, replies, rx) = endpointCreate 8
     let port : UmCall = { Send = tx; Receive = rx }
     let view : NtSession.View = { Frame = frame; Open = false; Arena = NtPrivate.newArena (); Upstream = false }
-    let child = launchBound gate image instance role false (Some port) (Some view) gpuNoPort None false
+    let child = launchBound gate image instance role false (Some port) (Some view) gpuNoPort None None false
     let serial = int (int64 child.Host >>> 32)
     let peer = NtSession.bind session requests replies serial (not (kIsNull frame))
     if serial = 0 then
@@ -1651,21 +2765,30 @@ let private ntReadPageHeader media start size scratch =
 // One 16-bit page-number/permission tag per image frame, in ascending order.
 // The first header page is already in scratch; start is the image's base
 // within the boot grant. Low tag bits encode R, RX or RW.
+// RBP7 is RBP6 with 32-bit tags (RVA ||| permission), which can also name the
+// extended image range. Raw file pages keep permission zero. Tags start at
+// the next 4-byte boundary after the grants; the header is always 128 pages.
 let private ntDecodePages allowGrants engine media start (size: int<bytes>) scratch =
     let magic = kRd32 scratch 0<bytes>
-    let large = engine && magic = 0x36504252
+    let wide = engine && magic = 0x37504252
+    let large = wide || (engine && magic = 0x36504252)
     let withGrants = allowGrants && (large || magic = 0x34504252)
+    let grantCount = if withGrants then kRd16 scratch 8<bytes> else 0
+    let tagSize = if wide then 4<bytes> else 2<bytes>
+    let tagStart =
+        if withGrants && wide then 12<bytes> + (grantCount / 2) * 4<bytes>
+        elif withGrants then 10<bytes> + grantCount * 2<bytes>
+        else 8<bytes>
     let header =
         match magic with
         | 0x32504252 -> 1
         | 0x33504252 -> 2
-        | _ when withGrants -> if large then 8 else 2
+        | _ when withGrants ->
+            if wide then 128 elif large then 8 else 2
         | _ -> 0
-    let grantCount = if withGrants then kRd16 scratch 8<bytes> else 0
-    let tagStart = if withGrants then 10<bytes> + grantCount * 2<bytes> else 8<bytes>
     let count = size / pageBytes - header
     // Each grant takes two target view slots; bound descriptors independently.
-    if header = 0 || count < 1 || count > (header * pageBytes - tagStart) / 2<bytes> ||
+    if header = 0 || count < 1 || count > (header * pageBytes - tagStart) / tagSize || count > 131068 ||
        (withGrants && (grantCount < 1 || grantCount > 16)) then None
     else
         let grants = if withGrants then ntReadGrants grantCount scratch else None
@@ -1677,19 +2800,25 @@ let private ntDecodePages allowGrants engine media start (size: int<bytes>) scra
             let mutable last = -1
             let mutable bridge = false
             let mutable target = false
-            let mutable ok = true
+            // An even grant count leaves one u16 of padding before u32 tags.
+            let mutable ok = not wide || grantCount % 2 = 1 || kRd16 scratch (tagStart - 2<bytes>) = 0
             let mutable i = 0
             while ok && i < count do
-                let at = tagStart + i * 2<bytes>
+                let at = tagStart + i * tagSize
                 let index = at % pageBytes
                 if index = 0<bytes> then ok <- bufFrozenCopyOut media (start + at) scratch pageBytes
-                let tag = kRd16 scratch index
+                let tag = if wide then kRd32 scratch index else kRd16 scratch index
                 let file = large && tag &&& 3 = 0
-                let rva = (tag >>> 2) * int pageBytes + (if file then 0xc000000 else 0)
+                let rva =
+                    if wide then tag &&& ~~~3
+                    else (tag >>> 2) * int pageBytes + (if file then 0xc000000 else 0)
                 let mode = if file then 1 else tag &&& 3
-                let raw = file || (withGrants && mode = 1 && rva >= 0x3000000 && rva < 0x4000000)
+                let raw = withGrants && mode = 1 && rva >= 0x3000000 && rva < 0x4000000
                 let limit = if large then 0x4000000 else 0x2000000
-                ok <- ok && rva > last && (raw || rva <= 0x20000 || (rva >= 0xe00000 && rva < limit)) &&
+                let extended = wide && rva >= 0x10200000 && rva < 0x3fc00000
+                ok <- ok && rva > last && rva &&& 4095 = 0 &&
+                      (if file then rva >= 0xc000000 && rva < 0x10000000
+                       else raw || extended || rva <= 0x20000 || (rva >= 0xe00000 && rva < limit)) &&
                       mode >= 1 && mode <= 3
                 if ok then
                     if rva = 0x20000 && mode = 2 then bridge <- true
@@ -1705,7 +2834,7 @@ let private ntDecodePages allowGrants engine media start (size: int<bytes>) scra
                     last <- rva
                 i <- i + 1
             let image = { Layout = { Entry = entry * 1<bytes>; Pages = pages }; Frames = frames }
-            if ok && bridge && target && (not withGrants || ntGrantPadding media start scratch (tagStart + count * 2<bytes>) (header * pageBytes)) then
+            if ok && bridge && target && (not withGrants || ntGrantPadding media start scratch (tagStart + count * tagSize) (header * pageBytes)) then
                 Some (struct (image, grants))
             else
                 putS "[PAGER] invalid page directory at "; putd i; putS " last="; putx last; nl ()
@@ -1747,19 +2876,28 @@ let private ntMapGrants (sizes: int<bytes>[]) root client =
             UmSection.releaseTarget target
             None
 
+// The network half is a grant and its private transfer buffer.
+type private EngineLaunch = NtResources.Launch<TcpGrant.Grant * byte[]>
+
 // A subordinate process shares the issuer's executive, guard stacks, clock
 // and I/O aperture. Client data and the user VAD range are private. The
 // coordinator owns the immutable image template until every process exits.
 type private EngineSpace =
     { Token: int; Tables: KPtr; Views: UmSection.Target
+      // Serial of the supervision delegated for Tables, checked on requests
+      // the host stages for this child.
+      Delegation: int64
       // Per-root admission: start (64 KiB allocation units) -> end page.
-      Images: int[] }
+      Images: int[]
+      // Unit of the one external executable this root may run, negated once that
+      // image is released. Zero until one is admitted.
+      mutable Executable: int
+      // Namespace group, nonzero only while attached.
+      mutable Group: int
+      mutable Launch: EngineLaunch option
+      Sparse: NtSparse.Space }
 
-let private engineDirectory root =
-    let pdpt = kvaOfPaddr (paddrOf (kRd64 root 8<bytes> &&& umPageAddressMask))
-    kvaOfPaddr (paddrOf (kRd64 pdpt 0<bytes> &&& umPageAddressMask))
-
-let private engineChild directory sharedData (image: LoadedImage) token =
+let private engineChild delegation directory sharedData counter (image: LoadedImage) token =
     let tables = umTryCreateAddressSpace ()
     if tables = kptrNull then None
     else
@@ -1788,7 +2926,7 @@ let private engineChild directory sharedData (image: LoadedImage) token =
             kWr64 tables 0<bytes> (sharedData ||| umLoan)
             let child = engineDirectory tables
             for index = 0 to 511 do
-                if index < 10 || (index >= 32 && index < 52) || (index >= 96 && index < 128) || index = 511 then
+                if engineShared index then
                     let at = index * 8<bytes>
                     if index >= 40 && index < 52 && kRd64 directory at = 0L then
                         let pt = umTryNewPage ()
@@ -1797,14 +2935,37 @@ let private engineChild directory sharedData (image: LoadedImage) token =
                     let entry = kRd64 directory at
                     if entry &&& 7L = 7L then kWr64 child at (entry ||| umLoan)
         match (if ok then UmSection.createTarget tables else None) with
-        | Some views -> Some { Token = token; Tables = tables; Views = views; Images = Array.zeroCreate 0x400 }
+        | Some views ->
+            // The host may run one application for exactly this root, until the
+            // owner withdraws it. The token itself carries no authority.
+            let serial = UserProcess.delegateChild delegation tables appThreadLimit
+            if serial = 0L then
+                UmSection.releaseTarget views
+                umFreeUserTable tables 4
+                None
+            else
+                Some { Token = token; Tables = tables; Views = views; Delegation = serial; Images = Array.zeroCreate 0x3fc0
+                       Executable = 0; Group = 0; Launch = None
+                       Sparse = NtSparse.create tables counter }
         | None ->
             umFreeUserTable tables 4
             None
 
+// The host must hold no application of this child: either it has been joined, or
+// it has made another request since the delegation was withdrawn.
 let private retireEngineSpace (space: EngineSpace) =
     let freed = UmSection.releaseCounted space.Views
+    // Sparse tables and frames stay owned by the root, which frees them.
+    NtSparse.retire space.Sparse
     freed + releaseUserPages space.Tables 4
+
+let private drainWithdrawn (withdrawn: EngineSpace option[]) =
+    for i = 0 to withdrawn.Length - 1 do
+        match withdrawn.[i] with
+        | Some space ->
+            withdrawn.[i] <- None
+            retireEngineSpace space |> ignore
+        | None -> ()
 
 // Count this generation, not a global free-page delta affected by its
 // live peer. Revoke all projections while their destination roots exist.
@@ -1848,30 +3009,50 @@ let private enginePage (image: LoadedImage) page =
         else hi <- mid
     if lo < image.Frames.Length && image.Layout.Pages.[lo].Rva = page * pageBytes then lo else -1
 
+// First admission unit of the image interval containing this page.
+let private engineImageUnit page = if page < 0x4000 then 0x190 else 0x1020
+
+let private externalUnit unit = unit >= 0x1020 && unit < 0x3fc0
+
+// SizeOfImage and file characteristics of the sealed PE whose headers start
+// this unit. The size is zero if there is none.
+let private sealedImage (image: LoadedImage) unit =
+    let index = enginePage image (unit * 16)
+    if index < 0 || image.Layout.Pages.[index].Kind <> ComponentImages.Constant then struct (0, 0)
+    else
+        let header = image.Frames.[index]
+        let pe = kRd32 header 60<bytes>
+        if kRd16 header 0<bytes> <> 0x5a4d || pe < 64 || pe > 4012 || kRd32 header (pe * 1<bytes>) <> 0x4550 then struct (0, 0)
+        else struct (kRd32 header ((pe + 80) * 1<bytes>), kRd16 header ((pe + 22) * 1<bytes>))
+
+let private isExecutable flags = flags &&& 0x2000 = 0 // not IMAGE_FILE_DLL
+
+let private engineCommit (image: LoadedImage) (space: EngineSpace) unit pages =
+    let ranges = space.Images
+    let first = unit * 16
+    let last = first + pages
+    let mutable valid = engineImagePage (int64 first) && engineImagePage (int64 last - 1L) &&
+                        engineImageUnit first = engineImageUnit (last - 1)
+    let mutable i = engineImageUnit first
+    while valid && i * 16 < last do
+        valid <- ranges.[i] <= first
+        i <- i + 1
+    if valid then
+        let struct (size, flags) = sealedImage image unit
+        let executable = externalUnit unit && isExecutable flags
+        valid <- size = pages * int pageBytes &&
+                 (not executable || space.Executable = 0 || space.Executable = unit || space.Executable = -unit)
+        if valid then
+            ranges.[unit] <- last
+            if executable && space.Executable = 0 then space.Executable <- unit
+    valid
+
 let private engineImage (image: LoadedImage) (space: EngineSpace) word =
     let op = word >>> 24
     let ranges = space.Images
     let va page = umUserWindowBase + int64 page * 4096L<userva>
-    if op = 0x3e then
-        let unit = (word >>> 14) &&& 1023
-        let first = unit * 16
-        let last = first + (word &&& 0x3fff) + 1
-        let mutable valid = first >= 0x1900 && last <= 0x4000
-        let mutable i = 0x190
-        while valid && i * 16 < last do
-            valid <- ranges.[i] <= first
-            i <- i + 1
-        if valid then
-            let index = enginePage image first
-            valid <- index >= 0 && image.Layout.Pages.[index].Kind = ComponentImages.Constant
-            if valid then
-                let header = image.Frames.[index]
-                let pe = kRd32 header 60<bytes>
-                valid <- kRd16 header 0<bytes> = 0x5a4d && pe >= 64 && pe <= 4012 &&
-                         kRd32 header (pe * 1<bytes>) = 0x4550 &&
-                         kRd32 header ((pe + 80) * 1<bytes>) = (last - first) * int pageBytes
-        if valid then ranges.[unit] <- last
-        valid
+    // The legacy one-word form can only name the low interval.
+    if op = 0x3e then engineCommit image space ((word >>> 14) &&& 1023) ((word &&& 0x3fff) + 1)
     elif op = 0x3f then
         let unit = word &&& 0xffffff
         if unit >= ranges.Length || ranges.[unit] = 0 then false
@@ -1884,17 +3065,24 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
                     if entry &&& (umLoan ||| 5L) = 5L then
                         pageFreeK (kvaOfPaddr (paddrOf (entry &&& umPageAddressMask)))
             ranges.[unit] <- 0
+            if space.Executable = unit then space.Executable <- -unit
             true
     else
-        let page = word &&& 0xffff
-        let err = (word >>> 16) &&& 255
+        let page = word &&& 0x3ffff
+        let err = (word >>> 18) &&& 63
         let mutable unit = page / 16
-        if page < 0x1900 || page >= 0x4000 then false
+        if not (engineImagePage (int64 page)) || (err <> 4 && err <> 6 && err <> 20) then false
         else
-            while unit >= 0x190 && ranges.[unit] = 0 do unit <- unit - 1
+            let lowest = engineImageUnit page
+            while unit >= lowest && ranges.[unit] = 0 do unit <- unit - 1
             let index = if ranges.[unit] > page then enginePage image page else -1
             if index < 0 then false
             else
+                // A first touch may add a page table. Tell the application's
+                // alias, which otherwise skips the extended range.
+                if engineExtended (page >>> 9) &&
+                   kRd64 (engineDirectory space.Tables) ((page >>> 9) * 8<bytes>) &&& 1L = 0L then
+                    kWr64 space.Tables engineExtendedOff (kRd64 space.Tables engineExtendedOff + 2L)
                 let kind = image.Layout.Pages.[index].Kind
                 let frame = image.Frames.[index]
                 if err = 20 && kind <> ComponentImages.Code then false
@@ -1910,22 +3098,241 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
 let private engineDiskSectors = 32769L
 let private engineHiveSectors = 1024L
 
+// The exact size of an application's disk: system volume, then registry hive.
+let umApplicationSectors : int64 = engineDiskSectors + engineHiveSectors
+
+// The one endpoint an application's creator keeps: revoking it, closing it or
+// retiring its creator all read as a stop. Requested latches the first one seen.
+type private ApplicationStop = { Signal: RecvEndpoint; mutable Requested: bool }
+
+// Client windows, their render lanes and one PCM pipe for the primary desktop.
+// Clients and Lanes are parallel; entries below NextLane have been handed out.
+type private DesktopServices =
+    { Clients: GpuPort[]
+      Lanes: Render.Port[]
+      Wave: PcmClientPipe option
+      // An application's connection to its launcher's file service.
+      Files: NtFileWire.Port option
+      // Grants sealed to executable images. This process owns each one until
+      // it is retired, whether or not a root was ever admitted to it.
+      mutable Entries: EngineLaunch[]
+      // SharedGroup of each entry; empty when every namespace is private.
+      Groups: int[]
+      // Present only for an application, which never restarts.
+      Stop: ApplicationStop option
+      mutable NextLane: int }
+
+let private noDesktopServices () : DesktopServices =
+    { Clients = [||]; Lanes = [||]; Wave = None; Files = None; Entries = [||]; Groups = [||]; Stop = None; NextLane = 0 }
+
+let private stopRequested (services: DesktopServices) =
+    match services.Stop with
+    | Some stop -> stop.Requested
+    | None -> false
+
+// Only an application has a stop endpoint, so it also selects production
+// behavior. Boot configuration affects the harness alone.
+let private isApplication (services: DesktopServices) = Option.isSome services.Stop
+
+let private rootlessDesktop services = isApplication services || fwcfgFind "opt/fsc/engine-rootless" <> 0
+
+// Any word or EOF is a stop. The result makes the pager recheck its state.
+let private stopEvent (stop: ApplicationStop) =
+    Wrap (endpointRecvEvent stop.Signal, fun _ ->
+        stop.Requested <- true
+        desktopInputReady)
+
+// A guest's input wait can be indefinite, so it must also wake for a stop.
+let private serviceWait (display: DesktopScreen) (services: DesktopServices) deadline =
+    match services.Stop with
+    | Some stop when display.Count = 0 ->
+        syncUntil (Choose (stopEvent stop, RawSurface.inputReady display.Client)) deadline |> ignore
+        // Input is either ready now or the deadline has passed.
+        if stop.Requested then 0 else desktopWait display (deadlineInMs 0L<ms>)
+    | _ -> desktopWait display deadline
+
+// Completion and even EOF are only the guest's word: neither proves that its
+// host is exiting. Before the unbounded join, wait for retirement or a stop,
+// and force the host out on a stop or after ten seconds.
+let private settleApplication host target (services: DesktopServices) =
+    match services.Stop with
+    | Some stop ->
+        syncUntil (Choose (stopEvent stop, Retired host)) (deadlineInMs 10000L<ms>) |> ignore
+        if not (rtProcRetired host) then UmSection.stopTarget target
+    | None -> ()
+
+let private closeUnclaimedGrants (services: DesktopServices) =
+    let entries = services.Entries
+    services.Entries <- [||]
+    for entry in entries do NtResources.retire entry
+
+// Move every endpoint exactly once. Any failure rejects the whole set, and the
+// caller's failed spawn retires whatever had already moved.
+let private transferServices (movePort: GpuPort -> GpuPort) (moveLane: Render.Port -> Render.Port option)
+                             (moveWave: PcmClientPipe option -> PcmClientPipe option)
+                             (clients: GpuPort[]) (lanes: Render.Port[]) (wave: PcmClientPipe option) : DesktopServices option =
+    if clients.Length <> lanes.Length || clients.Length > 8 then None
+    else
+        let ports = Array.map movePort clients
+        let moved = Array.map moveLane lanes
+        let pipe = moveWave wave
+        let wired =
+            match pipe with
+            | Some q -> q.Submit <> 0L<sendendpoint> && q.Complete <> 0L<recvendpoint>
+            | None -> Option.isNone wave
+        if not wired || Array.exists (fun port -> not (gpuPortAvailable port)) ports || Array.exists Option.isNone moved then None
+        else Some { Clients = ports; Lanes = Array.map Option.get moved; Wave = pipe; Files = None; Entries = [||]; Groups = [||]; Stop = None; NextLane = 0 }
+
+// Snapshot commands through the child root's own user leaves. The application
+// and its executive are both stopped, and no alias of a guest page survives.
+let private renderSnapshot (tables: KPtr) va length requireNoOutput =
+    let handle = bufAllocTry length
+    let mutable offset = 0
+    let mutable ok = handle <> 0
+    while ok && offset < length do
+        // The first page bounds va below the canonical limit, so this cannot wrap.
+        let at = va + int64 offset
+        let pte = if appAddress at then componentLeaf tables ((at &&& ~~~4095L) * 1L<userva>) else 0L
+        let within = int (at &&& 4095L)
+        let count = min (min (length - offset) (4096 - within)) (bufSpan handle offset)
+        let dst = if pte &&& 5L = 5L && count > 0 then bufAtK (bufH handle) offset count else kptrNull
+        ok <- dst <> kptrNull
+        if ok then
+            let src = kAdd (kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))) (within * 1<bytes>)
+            kCopy dst src (count * 1<bytes>)
+            offset <- offset + count
+    if ok && requireNoOutput then
+        // Render/1 magic, export bit clear, nothing to present.
+        let header = bufAtK (bufH handle) 0 16
+        ok <- header <> kptrNull && kRd32 header 0<bytes> = 0x31444e52 &&
+              kRd32 header 8<bytes> >= 0 && kRd32 header 12<bytes> = 0
+    let commands = if ok then bufFreeze handle else noFrozenBuf
+    if handle <> 0 && commands = noFrozenBuf then bufRelease handle
+    commands
+
+// Submit one frame and present what it produced. The wait and the compositor's
+// acknowledgement must both end within umCall's reply deadline.
+let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables root va length sid width height =
+    let commands = renderSnapshot tables va length (sid = 0)
+    // An empty grant, like any invalid submission, has serial 0 and fails.
+    let serial = Render.submit lane commands
+    bufFrozenRelease commands
+    let deadline = deadlineInMs 10000L<ms>
+    let struct (firstKind, firstResult) = Render.tryWait lane serial
+    let mutable kind = firstKind
+    let mutable result = firstResult
+    while kind = Render.pending && not (deadlinePassed deadline) do
+        syncUntil (Render.ready lane) deadline |> ignore
+        let struct (nextKind, nextResult) = Render.tryWait lane serial
+        kind <- nextKind
+        result <- nextResult
+    if kind = Render.pending then
+        // Nobody will collect a late result. Closing the lane releases it, and
+        // the binding stays spent until the child retires.
+        Render.close lane
+        false
+    elif kind = Render.completed then true // accepted, with no frame to present
+    else
+        let fits =
+            if sid = 0 then false
+            elif kind = Render.readback then Render.readbackFits result width height
+            else kind = Render.image && vgpuImageFits result width height
+        let presented = fits && RawSurface.presentChild display.Client root sid width height result
+        if result > 0 then bufRelease result
+        if presented then
+            // A surface ID with the high bit set may print as negative.
+            putS "[NT-GPU] presented root="; putd root; putS " surface="; putd sid
+            putS " w="; putd width; putS " h="; putd height; nl ()
+        presented
+
+let private tcpLimit = 1460
+
+// Kernel address of the child page holding one buffer byte, or null. The
+// service page is refused: there the child's leaf is not what its application
+// sees, but a page of the executive's.
+let private childPage (tables: KPtr) at write =
+    let page = at &&& ~~~4095L
+    let need = if write then 7L else 5L
+    let pte =
+        if appAddress at && page <> int64 umUserWindowBase + 0x17ff000L then componentLeaf tables (page * 1L<userva>)
+        else 0L
+    if pte &&& need = need then kvaOfPaddr (paddrOf (pte &&& umPageAddressMask)) else kptrNull
+
+// At most one page of bytes, so the first and last bytes name every page. The
+// first check bounds va below the canonical limit, so the sum cannot wrap.
+let private childBufferValid tables va (length: int) write =
+    childPage tables va write <> kptrNull && childPage tables (va + int64 length - 1L) write <> kptrNull
+
+// Copy between a stopped child's buffer and scratch; write means to the child.
+let private tcpCopy tables va (scratch: byte[]) (length: int) write =
+    if not (childBufferValid tables va length write) then false
+    else
+        let first = childPage tables va write
+        let last = childPage tables (va + int64 length - 1L) write
+        let start = int (va &&& 4095L)
+        for i = 0 to length - 1 do
+            let page = if start + i < 4096 then first else last
+            let at = ((start + i) &&& 4095) * 1<bytes>
+            if write then kWr8 page at (int scratch.[i])
+            else scratch.[i] <- byte (kRd8 page at)
+        true
+
+// Ops: 1 connect (6 bytes), 2 send, 3 receive, 4 poll, 5 close. Received bytes
+// reach the child only if it is still live once the call returns.
+let private tcpRequest grant (scratch: byte[]) (live: unit -> bool) tables op va length token : int64 =
+    let shaped =
+        match op with
+        | 1L -> length = 6L
+        | 2L | 3L -> length >= 1L && length <= int64 tcpLimit
+        | 4L | 5L -> length = 0L
+        | _ -> false
+    if not shaped then -10022L
+    elif op >= 4L then TcpGrant.call grant op scratch 0L token
+    elif op = 3L then
+        if not (childBufferValid tables va (int length) true) then -10014L
+        else
+            let result = TcpGrant.call grant op scratch length token
+            if result > length then -10022L
+            elif not (live ()) then -10013L
+            elif result > 0L && not (tcpCopy tables va scratch (int result) true) then -10014L
+            else result
+    elif not (tcpCopy tables va scratch (int length) false) then -10014L
+    else TcpGrant.call grant op scratch length token
+
+// Copy 1 to 4096 bytes between a stopped child's buffer and a private page.
+// Every child page must be writable in both directions, since a request's
+// buffer also takes its reply. No alias of a child page survives the copy.
+let private resourceCopy tables va (page: KPtr) (length: int) publish =
+    if length < 1 || length > 4096 || not (childBufferValid tables va length true) then false
+    else
+        let start = int (va &&& 4095L)
+        let head = min length (4096 - start)
+        let copy (child: KPtr) (own: KPtr) count =
+            if publish then kCopy child own (count * 1<bytes>) else kCopy own child (count * 1<bytes>)
+        copy (kAdd (childPage tables va true) (start * 1<bytes>)) page head
+        if head < length then
+            copy (childPage tables (va + int64 head) true) (kAdd page (head * 1<bytes>)) (length - head)
+        true
+
 // Section numbers are local to this one connection. A reservation is a
 // two-word record: slot, access and VA page, then backing offset and count.
 // No half record survives an error or can be completed by another caller.
+// Image admission is likewise two words: 0x35 selects a unit, 0x36 commits.
 
-let private serveEngine root target requests replies mode (peer: UmCall option) (screen: DesktopScreen option) image (spaces: EngineSpace option[]) disk diskPage =
+let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[]) root target requests replies mode (peer: UmCall option) (screen: DesktopScreen option) image (spaces: EngineSpace option[]) disk diskPage wavePage (fileRings: NtFileWire.Rings option) renderPage (services: DesktopServices) =
     let mutable active = 0
     let mutable next = 1
     let mutable current = target
     let mutable imageFaults = 0
     let mutable imageCloses = 0
+    // One sparse commitment budget for every child of this engine.
+    let counter = NtSparse.budget 262144
     let allocate () =
         let mutable slot = 0
         while slot < spaces.Length && Option.isSome spaces.[slot] do slot <- slot + 1
         if slot = spaces.Length || next > 4095 then 0
         else
-            match engineChild (engineDirectory root) (kRd64 root 0<bytes>) image next with
+            match engineChild delegation (engineDirectory root) (kRd64 root 0<bytes>) counter image next with
             | None -> 0
             | Some space ->
                 spaces.[slot] <- Some space
@@ -1936,6 +3343,10 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
         while i < spaces.Length && (match spaces.[i] with Some s -> s.Token <> token | None -> true) do
             i <- i + 1
         i
+    // Tokens start at one, so the executive's own root selects no child.
+    let activeSpace () =
+        let index = find active
+        if index = spaces.Length then None else spaces.[index]
     let select token =
         let index = find token
         let selected = if token = 0 then Some target elif index = spaces.Length then None else Option.map (fun s -> s.Views) spaces.[index]
@@ -1945,6 +3356,164 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
             active <- token
             true
         | _ -> false
+    // Render lanes, parallel to spaces. A lane pair serves one child only.
+    let renders : Render.Port option[] = Array.create spaces.Length None
+    // Token of the last exited process in each slot. Tokens are never reused,
+    // so a new child in the same slot is unaffected.
+    let exited : int[] = Array.zeroCreate spaces.Length
+    let attachRender () =
+        let index = find active
+        match screen with
+        | Some display when mode = 10 && index < spaces.Length && Option.isNone renders.[index] &&
+                            exited.[index] <> active && services.NextLane < services.Clients.Length ->
+            let lane = services.NextLane
+            services.NextLane <- lane + 1
+            // This consumes the window port, also on failure.
+            let bound = RawSurface.attachChild display.Client active services.Clients.[lane]
+            if bound then renders.[index] <- Some services.Lanes.[lane]
+            else Render.close services.Lanes.[lane]
+            bound
+        | _ -> false
+    let detachRender index =
+        match screen, spaces.[index], renders.[index] with
+        | Some display, Some space, Some lane ->
+            renders.[index] <- None
+            Render.close lane
+            RawSurface.detachChild display.Client space.Token
+        | _ -> ()
+    // The live child whose exact tables are active, if it has not exited.
+    let liveSpace () =
+        let index = find active
+        if index = spaces.Length || exited.[index] = active then None
+        else
+            match spaces.[index] with
+            | Some space when UmSection.activeRoot target = space.Tables -> Some space
+            | _ -> None
+    // Attach the active root once, while its external executable is admitted. It
+    // gets the unspent entry sealed to that image, if any, and a namespace:
+    // its own never reused token (1..4095), or 4096 plus a granted shared group.
+    let attachLaunch () =
+        match liveSpace () with
+        | Some space when space.Group = 0 && space.Executable > 0 && space.Images.[space.Executable] <> 0 ->
+            let unit = space.Executable
+            let owner = space.Token
+            space.Group <- owner
+            let foreground () =
+                match screen with
+                | Some display -> RawSurface.focusEpoch display.Client owner
+                | None -> 0L
+            match NtResources.admit services.Entries unit owner space.Delegation foreground with
+            | Some launch ->
+                space.Launch <- Some launch
+                for i = 0 to services.Groups.Length - 1 do
+                    if services.Groups.[i] > 0 && NtResources.launchUnit services.Entries.[i] = unit then
+                        space.Group <- 4096 + services.Groups.[i]
+                putS "[PAGER] grant bind unit="; putd unit; putS " root="; putd owner
+                putS " tcp="; putd (if NtResources.hasNetwork launch then 1 else 0)
+                putS " resources="; putd (if NtResources.hasResources launch then 1 else 0)
+                putS " host="; putd host; nl ()
+            | None -> ()
+            true
+        | _ -> false
+    let detachLaunch (space: EngineSpace) =
+        space.Group <- 0
+        match space.Launch with
+        | Some launch ->
+            space.Launch <- None
+            NtResources.retire launch
+            putS "[PAGER] grant revoke unit="; putd (NtResources.launchUnit launch)
+            putS " root="; putd space.Token
+            putS " host="; putd host; nl ()
+        | None -> ()
+    // Whether the child a call began with is still the active one, and attached.
+    let stillAttached (space: EngineSpace) =
+        match liveSpace () with
+        | Some live -> live.Token = space.Token && live.Delegation = space.Delegation && Option.isSome live.Launch
+        | None -> false
+    // The host staged this request while both guest contexts were stopped.
+    // Take its serial, and return the child only if the request is its own.
+    let stagedSpace () =
+        let serial = kRd64 renderPage 0<bytes>
+        kWr64 renderPage 0<bytes> 0L
+        match liveSpace () with
+        | Some space when space.Delegation = serial -> Some space
+        | _ -> None
+    let submitTcp () : int64 =
+        match stagedSpace () with
+        | Some ({ Launch = Some launch } as space) ->
+            NtResources.routeNetwork launch space.Token space.Delegation (fun (grant, scratch) ->
+                tcpRequest grant scratch (fun () -> stillAttached space && NtResources.hasNetwork launch) space.Tables
+                           (kRd64 renderPage 24<bytes>) (kRd64 renderPage 8<bytes>)
+                           (kRd64 renderPage 16<bytes>) (kRd64 renderPage 32<bytes>))
+        | _ -> -10013L
+    let submitResources () : int64 =
+        match stagedSpace () with
+        | Some ({ Launch = Some launch } as space) ->
+            let op = kRd64 renderPage 8<bytes>
+            let va = kRd64 renderPage 16<bytes>
+            let service = kRd64 renderPage 24<bytes>
+            let length = kRd64 renderPage 32<bytes>
+            // Dispatch bounds length to one page before either copy runs. Each
+            // copy finds the child and its pages again, for the same root.
+            let copy page (count: int64) publish =
+                stillAttached space && count <= length && resourceCopy space.Tables va page (int count) publish
+            NtResources.routeResources launch space.Token space.Delegation service op length
+                (fun page -> copy page length false) (fun page count -> copy page count true)
+        | _ -> -1L
+    // The active process has exited, with or without a renderer. Its root stays
+    // until 0x18, but can no longer be granted a lane, the network or resources.
+    let exitRender () =
+        let index = find active
+        if index = spaces.Length then false
+        else
+            exited.[index] <- active
+            Option.iter detachLaunch spaces.[index]
+            detachRender index
+            true
+    // The host staged this request while both guest contexts were stopped.
+    let submitRender () =
+        let index = find active
+        let serial = kRd64 renderPage 0<bytes>
+        kWr64 renderPage 0<bytes> 0L
+        match screen with
+        | Some display when index < spaces.Length ->
+            match spaces.[index], renders.[index] with
+            | Some space, Some lane when space.Delegation = serial && UmSection.activeRoot target = space.Tables ->
+                let sid = kRd32 renderPage 24<bytes>
+                let width = kRd32 renderPage 32<bytes>
+                let height = kRd32 renderPage 40<bytes>
+                (if sid = 0 then width = 0 && height = 0
+                 else RawSurface.childReady display.Client active sid width height) &&
+                renderPresent display lane space.Tables active (kRd64 renderPage 8<bytes>)
+                              (kRd32 renderPage 16<bytes>) sid width height
+            | _ -> false
+        | _ -> false
+    // Relative motion for the active render child; every denial is 0.
+    //   0x3200HHHH, 0x3201LLLL: stage, then acquire surface HHHHLLLL
+    //   0x32020000: poll    0x32030000: release
+    let mutable pointerHigh = -1
+    let mutable pointerRoot = 0
+    let relativePointer word =
+        let high = pointerHigh
+        pointerHigh <- -1
+        let index = find active
+        match screen with
+        | Some display when mode = 10 && active > 0 && index < spaces.Length && exited.[index] <> active ->
+            match spaces.[index], renders.[index] with
+            | Some space, Some _ when UmSection.activeRoot target = space.Tables ->
+                let value = word &&& 0xffff
+                match (word >>> 16) &&& 255 with
+                | 0 ->
+                    pointerHigh <- value
+                    pointerRoot <- active
+                    1
+                | 1 when high >= 0 && pointerRoot = active ->
+                    RawSurface.acquirePointer display.Client active ((high <<< 16) ||| value)
+                | 2 when value = 0 -> RawSurface.pollPointer display.Client active
+                | 3 when value = 0 -> RawSurface.releasePointer display.Client active
+                | _ -> 0
+            | _ -> 0
+        | _ -> 0
     let destination index = if index >= 0x2800 then current else target
     let sections : (UmSection.Section * int) option[] = Array.create 192 None
     let epoch = nowMs ()
@@ -1962,12 +3531,18 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
     let request word =
         let op = word >>> 24
         let slot = (word >>> 16) &&& 255
-        let idx = word &&& (if op = 0x3c then 0x3fff else 0x7fff)
+        let idx = word &&& 0x7fff
         let offset = ((word >>> 12) &&& 4095) * pageBytes
         let length = ((word &&& 4095) + 1) * pageBytes
         let first = pending
         pending <- -1
         if complete then false
+        elif first >= 0 && first >>> 24 = 0x35 then
+            let index = find active
+            op = 0x36 && word &&& 0xfc0000 = 0 && index < spaces.Length &&
+            (match spaces.[index] with
+             | Some space -> engineCommit image space (first &&& 0xffffff) ((word &&& 0x3ffff) + 1)
+             | None -> false)
         elif first >= 0 then
             match sections.[(first >>> 16) &&& 255] with
             | Some (section, _) when op = 0x11 ->
@@ -1998,22 +3573,33 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
             let accepted =
                 index < spaces.Length &&
                 (match spaces.[index] with
-                 | Some space -> engineImage image space word
+                 | Some space ->
+                     let accepted = engineImage image space word
+                     // Its grants end with the executable's own image.
+                     if space.Executable < 0 then detachLaunch space
+                     accepted
                  | None -> false)
             if accepted && op = 0x50 then imageFaults <- imageFaults + 1
             if accepted && op = 0x3f then imageCloses <- imageCloses + 1
             accepted
-        elif op = 0x3c && word &&& 0xff0000 = 0 && idx >= 0x1400 then
-            // Only loaned constants in the client image aperture may be
+        elif op = 0x35 && engineImagePage (int64 (word &&& 0xffffff) * 16L) then
+            pending <- word
+            true
+        elif op = 0x3c && word &&& 0x3c0000 = 0 then
+            // Only loaned constants in the client image apertures may be
             // privatized. No executable, executive, or section grants here.
             let root = UmSection.activeRoot target
-            let span = if word &&& 0x4000 <> 0 then 8192L else 4096L
-            let va = int64 umUserWindowBase + int64 idx * 4096L
-            let writable = word &&& 0x8000 <> 0
+            let page = int64 (word &&& 0x3ffff)
+            let span = if word &&& 0x400000 <> 0 then 8192L else 4096L
+            let va = int64 umUserWindowBase + page * 4096L
+            let writable = word &&& 0x800000 <> 0
+            // The boot NTDLL and executable precede the low demand interval.
+            // The intervals are not adjacent, so a valid pair cannot cross.
+            let client at = (at >= 0x1400L && at < 0x1900L) || engineImagePage at
             let change first =
                 let pte = componentLeaf root (first * 1L<userva>)
                 pte &&& (umNx ||| 7L) = (umNx ||| (if writable then 5L else 7L))
-            va + span <= int64 umUserWindowBase + 0x4000000L && change va &&
+            client page && client (page + span / 4096L - 1L) && change va &&
             (span = 4096L || change (va + 4096L)) &&
             ntSetDataAccess root va span writable = 0
         elif op = 0x38 && slot < sections.Length && word &&& 0xffff = 0 then
@@ -2031,11 +3617,20 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
             if index = spaces.Length then false
             else
                 match spaces.[index] with
-                | Some space ->
-                    retireEngineSpace space |> ignore
+                // Withdraw now, but free the pages only once the host has torn
+                // down: it still unmaps its ring link from this root.
+                | Some space when Option.isNone withdrawn.[0] && UserProcess.withdrawChild delegation space.Delegation ->
+                    detachLaunch space
+                    detachRender index
+                    withdrawn.[0] <- Some space
                     spaces.[index] <- None
                     true
-                | None -> false
+                | _ -> false
+        elif word = 0x34000000 then attachRender ()
+        elif word = 0x34000001 then exitRender ()
+        elif word = 0x34000002 then attachLaunch ()
+        // Only renderCall can send this word.
+        elif word = 0x60000000 then submitRender ()
         elif word = 0x0d000000 && not joined then
             match peer with
             | Some port ->
@@ -2075,35 +3670,133 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
                 remaining <- remaining + pages
                 true
             | _ -> false
-    let calls = endpointRecvEvent requests
-    let events = match screen with Some display -> desktopRequests display calls | None -> calls
+    let audio = Pcm.desktopWaveOpen services.Wave
+    let requested = endpointRecvEvent requests
+    // A stop takes priority over a guest that never stops calling.
+    let calls =
+        match services.Stop with
+        | Some stop -> Choose (stopEvent stop, requested)
+        | None -> requested
+    let halted () = interrupted screen || stopRequested services
+    // Rebuilt whenever a child window joins, leaves or is lost.
+    let mutable events = calls
+    let mutable routes = -1
+    // An application that has completed gets one fixed deadline to exit, which
+    // further requests do not extend.
+    let mutable exiting = false
+    let mutable exitBy = deadlineNever
     while serving do
+        match screen with
+        | Some display -> RawSurface.settlePointers display.Client
+        | None -> ()
+        match screen with
+        | Some display when RawSurface.routeEpoch display.Client <> routes ->
+            routes <- RawSurface.routeEpoch display.Client
+            events <- desktopRequests display calls
+        | _ -> ()
         let watch = joined && not complete && (match screen with Some display -> desktopWatching display | None -> false)
-        let word = syncUntil (if watch then events else calls) (deadlineInMs 10000L<ms>)
-        if word = desktopInputReady then serving <- not (interrupted screen)
+        if complete && not exiting && isApplication services then
+            exiting <- true
+            exitBy <- deadlineInMs 10000L<ms>
+        // A stop still counts after completion: the guest may never exit.
+        let word =
+            if exiting && deadlinePassed exitBy then NOT_READY
+            else syncUntil (if watch then events else calls) (if exiting then exitBy else deadlineInMs 10000L<ms>)
+        // The host sends nothing more until it has acted on the last reply.
+        if word >= 0 then drainWithdrawn withdrawn
+        let sparse = word >= 0x20000000 && word < 0x29000000
+        // Any other component command abandons a partial sparse request,
+        // including a root switch. Bit 30 marks a kernel retry, which can
+        // interrupt a multiword request and must leave it intact.
+        if word >= 0 && word < 0x40000000 && not sparse then
+            match activeSpace () with
+            | Some space -> NtSparse.cancel space.Sparse
+            | None -> ()
+        // Page faults (0x25, 0x40, 0x50) may split a staged pointer acquire;
+        // any other request abandons it.
+        let kind = word >>> 24
+        if word >= 0 && kind <> 0x32 && kind <> 0x25 && kind <> 0x40 && kind <> 0x50 then pointerHigh <- -1
+        if word = desktopInputReady then serving <- not (halted ())
         elif word = ENDPOINT_CLOSED then serving <- false
         elif word < 0 then
             ok <- false
             serving <- false
+        elif sparse && not complete && (word >>> 24 = 0x25 || (pending < 0 && expected = 0)) then
+            // A sparse fault (0x25) may arrive between the words of a section
+            // or diagnostic record; answer it without consuming that record.
+            let response =
+                match activeSpace () with
+                | Some space -> NtSparse.call space.Sparse word
+                | None -> 1
+            if response < 0 || endpointTrySend replies response <> 1 then
+                ok <- false
+                serving <- false
         elif pending < 0 && expected = 0 && not complete && word = 0x16000000 then
             if endpointTrySend replies (allocate ()) <> 1 then
                 ok <- false
                 serving <- false
         elif pending < 0 && expected = 0 && not complete &&
-             ((word >= 0x39000000 && word <= 0x39000003) || (word >>> 8) = 0x390001) then
+             ((word >= 0x39000000 && word <= 0x39000005) || (word >>> 8) = 0x390001) then
             let response =
                 if word = 0x39000003 then
-                    if fwcfgFind "opt/fsc/engine-rootless" <> 0 then 1 else 0
+                    if rootlessDesktop services then 1 else 0
+                // Monotonic microseconds in two 30-bit halves, low then high.
+                elif word = 0x39000004 then int (int64 (nowUs ()) &&& 0x3fffffffL)
+                elif word = 0x39000005 then int ((int64 (nowUs ()) >>> 30) &&& 0x3fffffffL)
                 else
                     match screen with
                     | Some display ->
                         if word = 0x39000001 then 1
                         elif word = 0x39000002 then int (nowMs () - epoch) &&& 0x3fffffff
-                        elif word = 0x39000000 then desktopWait display deadlineNever
-                        else desktopWait display (deadlineInMs (int64 (word &&& 255) * 1L<ms>))
+                        elif word = 0x39000000 then serviceWait display services deadlineNever
+                        else serviceWait display services (deadlineInMs (int64 (word &&& 255) * 1L<ms>))
                     | None -> if word = 0x39000001 then 0 else -1
-            if interrupted screen then serving <- false
+            if halted () then serving <- false
             elif response < 0 || endpointTrySend replies response <> 1 then
+                ok <- false
+                serving <- false
+        elif pending < 0 && expected = 0 && not complete && (word = 0x61000000 || word = 0x62000000) then
+            // Only forwardCall can send these words. The signed result is
+            // staged; the reply only acknowledges it.
+            let result = if word = 0x61000000 then submitTcp () else submitResources ()
+            kWr64 renderPage 56<bytes> result
+            if endpointTrySend replies 0 <> 1 then
+                ok <- false
+                serving <- false
+        elif word = 0x34000003 then
+            // Like 0x32 below, never fall through: 1 would name a group.
+            let group =
+                match (if pending < 0 && expected = 0 && not complete then liveSpace () else None) with
+                | Some space -> space.Group
+                | None -> 0
+            if endpointTrySend replies group <> 1 then
+                ok <- false
+                serving <- false
+        elif kind = 0x32 then
+            // Never fall through to request: its failure reply, 1, would read
+            // as success here. A partial record of another kind stays intact.
+            let response = if pending < 0 && expected = 0 && not complete then relativePointer word else 0
+            if endpointTrySend replies response <> 1 then
+                ok <- false
+                serving <- false
+        elif pending < 0 && expected = 0 && not complete && word >>> 24 = 0x33 then
+            if endpointTrySend replies (Pcm.desktopWaveRequest audio wavePage word) <> 1 then
+                ok <- false
+                serving <- false
+        elif pending < 0 && expected = 0 && not complete && word >= 0x3da00000 && word <= 0x3da00003 then
+            // File service: 0x3da00002 probes it (0 = present), 0x3da00003
+            // completes every call in the file window's submission ring. The two
+            // words before them belonged to a one-page exchange, and are refused.
+            // An isolated application can do neither: its root does not map the
+            // window, and its own syscalls stop in the executive. Trusted clients
+            // in the image share the executive's address space, so this cannot
+            // exclude them.
+            let response =
+                match fileRings with
+                | Some _ when word = 0x3da00002 -> 0
+                | Some rings when word = 0x3da00003 -> NtFileWire.doorbell rings
+                | _ -> 1
+            if endpointTrySend replies response <> 1 then
                 ok <- false
                 serving <- false
         elif pending < 0 && expected = 0 && not complete && (word >>> 24 = 0x3d || word >>> 24 = 0x37) then
@@ -2121,10 +3814,15 @@ let private serveEngine root target requests replies mode (peer: UmCall option) 
         elif endpointTrySend replies (if request word then 0 else 1) <> 1 then
             ok <- false
             serving <- false
+    // Every exit, forced or not, leaves the loop above.
+    for space in spaces do Option.iter detachLaunch space
+    for index = 0 to spaces.Length - 1 do detachRender index
+    Pcm.desktopWaveClose audio
     if imageFaults > 0 then
         putS "[PAGER] image mode="; putd mode
         putS " faults="; putd imageFaults; putS " unmaps="; putd imageCloses; nl ()
-    ok && joined && (interrupted screen || (complete && pending < 0 && expected = 0))
+    // Unlike a restart, a stop may arrive before the guest has joined.
+    ok && (stopRequested services || (joined && (interrupted screen || (complete && pending < 0 && expected = 0))))
 
 // One connection, one bounded data grant. The wire carries page ordinals
 // within that grant, never physical addresses. No executable authority.
@@ -2230,8 +3928,34 @@ let private servePages target section requests replies mode frames (peer: UmCall
         ok && complete && armed && callbacks > 0 && joined = Option.isSome peer
     else ok && complete && faults = 3 && denied = (if mode = 1 then 1 else 0)
 
-let private pageInstance gate image mode peer (grants: int<bytes>[] option) screen disk =
-    match instantiate image with
+
+// One line for the owner's finished account. Pages exclude the worker's page.
+let private supervisionReport mode (account: UserProcess.SupervisionAccount) =
+    let balanced = UserProcess.supervisionBalanced account
+    let item name charged freed =
+        putS name; putS "-charged="; putd (int charged)
+        putS name; putS "-freed="; putd (int freed)
+        putS name; putS "-outstanding="; putd (int (charged - freed))
+    putS "[SUPERVISION] balance mode="; putd mode
+    item " roots" account.RootsCharged account.RootsFreed
+    item " pages" account.PagesCharged account.PagesFreed
+    item " worker" account.WorkerCharged account.WorkerFreed
+    putS (if balanced then " PASS\n" else " FAIL\n")
+    balanced
+
+// Lend the file window to an executive root, before it runs or has any child. The
+// leaves are loans: the root's release leaves the window to its reference holders.
+let private mapFileWindow root (rings: NtFileWire.Rings) =
+    let struct (start, length) = NtFileWire.ringMemory rings
+    let mutable at = 0<bytes>
+    let mutable ok = true
+    while ok && at < length do
+        ok <- umTryMapUserPage root (engineFileVa + int64 at * 1L<userva>) (paddrOfKva (kAdd start at)) (umNx ||| umLoan ||| 7L)
+        at <- at + pageBytes
+    ok
+
+let private pageInstance gate image mode peer (grants: int<bytes>[] option) screen disk (services: DesktopServices) =
+    match instantiatePages (mode >= 10) image with
     | None -> false
     | Some instance ->
         let frames = if mode >= 4 then 32 else 3
@@ -2252,6 +3976,35 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
                 ready <- frame <> kptrNull
                 frame
             else kptrNull
+        let wavePage =
+            if mode >= 10 && ready && Option.isSome services.Wave then
+                let frame = privatePage instance.Root engineWaveVa
+                ready <- frame <> kptrNull
+                frame
+            else kptrNull
+        let fileRings =
+            match services.Files with
+            | Some port when mode >= 10 && ready ->
+                // Below every client range, so no application root aliases it.
+                let rings = NtFileWire.openRings port
+                ready <- (match rings with Some window -> mapFileWindow instance.Root window | None -> false)
+                rings
+            | _ -> None
+        let renderPage =
+            if mode >= 10 && ready then
+                // Supervisor-only: no root maps this page or frees it.
+                let frame = umTryNewPage ()
+                ready <- frame <> kptrNull
+                frame
+            else kptrNull
+        let instance = { instance with RenderPage = renderPage }
+        // Only an engine supervises children, within these budgets.
+        let delegation =
+            if mode >= 10 && ready then
+                let owner = UserProcess.createSupervisionOwner engineChildLimit (engineChildLimit * appThreadLimit)
+                ready <- Option.isSome owner
+                owner
+            else None
         let target =
             if not ready then None
             elif mode < 10 then UmSection.createTarget instance.Root
@@ -2270,7 +4023,7 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
                 let struct (rc, replies, rx) = endpointCreate 4
                 if int64 tx <> 0L && int64 replies <> 0L then
                     let port : UmCall = { Send = tx; Receive = rx }
-                    let job = launchBound gate image instance mode false (Some port) None gpuNoPort target true
+                    let job = launchSupervisor delegation gate image instance mode false (Some port) None gpuNoPort None target true
                     launched <- true
                     if int64 job.Host = 0L then UmSection.releaseTarget t
                     else
@@ -2278,17 +4031,34 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
                         // first call. Retirement is fenced by joinInstance,
                         // not inferred from a later lookup of this PID.
                         let window = if mode >= 10 then rtProcWindowPages job.Host else 0
-                        let spaces = Array.create (if mode >= 10 then 8 else 0) None
+                        let spaces = Array.create (if mode >= 10 then engineChildLimit else 0) None
+                        // A child between withdrawal and the host's teardown.
+                        let withdrawn : EngineSpace option[] = Array.create 1 None
+                        // The host maps the file window, so it needs its own
+                        // reference in case this process fails before joining it.
+                        let pinned =
+                            match fileRings with
+                            | Some rings -> NtFileWire.pinRings rings job.Host
+                            | None -> true
                         let protocol =
-                            match section with
-                            | Some pages -> servePages t pages requests replies mode frames peer
-                            | None -> serveEngine instance.Root t requests replies mode peer screen image spaces disk diskPage
-                        let forced = interrupted screen
-                        if forced || not protocol then UmSection.stopTarget t
+                            match section, delegation with
+                            | _ when not pinned -> false
+                            | Some pages, _ -> servePages t pages requests replies mode frames peer
+                            | None, None -> false
+                            | None, Some owner -> serveEngine owner (int (int64 job.Host >>> 32)) withdrawn instance.Root t requests replies mode peer screen image spaces disk diskPage wavePage fileRings renderPage services
+                        let forced = interrupted screen || stopRequested services
+                        if forced || not protocol then
+                            Option.iter UserProcess.revokeSupervision delegation
+                            UmSection.stopTarget t
                         endpointCloseSend replies |> ignore
                         endpointCloseRecv requests |> ignore
+                        if protocol && not forced then settleApplication job.Host t services
+                        // A stop can race with an ordinary exit; accept either.
+                        let cancelled = stopRequested services
+                        let forced = forced || cancelled
                         let expect = if forced then pagerStopped elif mode = 0 || mode = 4 || mode >= 8 then 0 else 270
-                        let retired = joinInstance job expect
+                        let retired = joinInstanceEither job expect (if cancelled then 0 else expect)
+                        drainWithdrawn withdrawn
                         let reclaimed =
                             if mode >= 10 then reapEngine mode job.Host window instance.Root t spaces forced
                             else
@@ -2301,10 +4071,107 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
             if not launched then UmSection.releaseTarget t
         | None -> ()
         if not launched then umFreeUserTable instance.Root 4
+        // Here the host was either never created or has been joined.
+        match delegation with
+        | Some owner ->
+            let account = UserProcess.retireSupervisionOwner owner
+            // Diagnostic only. The harness asks for it, and an imbalance fails the run.
+            if fwcfgFind "opt/fsc/supervision-account" <> 0 && not (supervisionReport mode account) then ok <- false
+        | None -> ()
+        if renderPage <> kptrNull then pageFreeK renderPage
+        // Every root that mapped the window has been freed.
+        Option.iter NtFileWire.closeRings fileRings
         ok
 
-let private runPageWorker gate image mode peer grants port disk =
-    let rootless = fwcfgFind "opt/fsc/engine-rootless" <> 0
+// The only external executable sealed in this image, or 0 if there is not
+// exactly one. Whatever lies inside another image's extent is not a candidate.
+let private soleExecutable (image: LoadedImage) =
+    let mutable found = 0
+    let mutable count = 0
+    let mutable unit = 0x1020
+    while externalUnit unit do
+        let struct (size, flags) = sealedImage image unit
+        if size > 0 then
+            if isExecutable flags then
+                found <- unit
+                count <- count + 1
+            unit <- unit + (size - 1) / 65536 + 1
+        else unit <- unit + 1
+    if count = 1 then found else 0
+
+// Harness only: let a direct desktop map private writable views of files as
+// executable. Only a file holding "1", with at most one trailing NUL, asks for it.
+let private sampleCowExec () : bool =
+    if fwcfgPresent () = 0 then false
+    else
+        fwcfgSel 0x19
+        let count = fwcfgBE 4
+        let mutable key = 0
+        let mutable length = 0
+        let mutable i = 0
+        while i < count && i < 4096 && key = 0 do
+            let size = fwcfgBE 4
+            let sel = fwcfgBE 2
+            let _ = fwcfgBE 2
+            if fwcfgNameIs "opt/fsc/nt-cow-exec" = 1 then
+                key <- sel
+                length <- size
+            i <- i + 1
+        if key = 0 || length < 1 || length > 2 then false
+        else
+            fwcfgSel key
+            let first = fwcfgByte ()
+            first = 0x31 && (length = 1 || fwcfgByte () = 0)
+
+// Sampled once, before the scheduler starts: fw_cfg has a shared selector, and
+// the paired desktop workers run concurrently.
+let private desktopCowExec = sampleCowExec ()
+
+// Milliseconds from the NT epoch, 1601, to the Unix epoch, 1970.
+let private ntUnixEpochMs = 11644473600000L
+
+// NT time: 100 ns ticks since 1601. Reads the RTC once, here.
+let private desktopClock () : unit -> uint64 =
+    let boot = ntUnixEpochMs + Rtc.bootClock (ioPortOf 0x70)
+    fun () -> uint64 ((boot + int64 (nowMs ())) * 10000L)
+
+// Only a direct engine desktop mounts volumes of its own. An application has
+// its launcher's file port instead, and the probes below mode 10 have no files.
+let private mountsFiles mode (services: DesktopServices) =
+    mode >= 10 && not (isApplication services) && Option.isNone services.Files
+
+// The request is honored only for the primary direct desktop, and only if its image
+// seals exactly one external executable. A paired secondary, a split launch and an
+// application never qualify. Ask before the first engine: it uses up Entries.
+let private cowExecAllowed (image: LoadedImage) mode (services: DesktopServices) =
+    desktopCowExec && mode = 10 && mountsFiles mode services &&
+    services.Entries.Length <= 1 && soleExecutable image <> 0
+
+// Each mounted volume with the bytes that go with it, as mountDesktop returns them.
+type private DesktopVolumes = (NtFileService.Volume * byte[])[]
+
+// Run one engine. With volumes, it gets a file port of its own, revoked once the
+// engine has been joined, so a restart inherits no client or open handle.
+let private scopedInstance gate image mode peer grants screen disk (volumes: DesktopVolumes option) allowWExecute (services: DesktopServices) =
+    match volumes with
+    | None -> pageInstance gate image mode peer grants screen disk services
+    | Some mounted ->
+        match NtFileWire.localPort allowWExecute mounted with
+        | None ->
+            putS "[PAGER] no file port mode="; putd mode; nl ()
+            false
+        | Some (files, revoke) ->
+            let scoped = { services with Files = Some files }
+            let ok = pageInstance gate image mode peer grants screen disk scoped
+            revoke ()
+            // The copy has its own mutable fields. Keep what the engine used up.
+            services.NextLane <- scoped.NextLane
+            services.Entries <- scoped.Entries
+            ok
+
+let private runPageWorker gate image mode peer grants port disk (volumes: DesktopVolumes option) (services: DesktopServices) =
+    let rootless = rootlessDesktop services
+    let allowWExecute = cowExecAllowed image mode services
     let screen =
         if not (gpuPortAvailable port) then None
         elif rootless && mode = 10 then RawSurface.openRootlessClient port 100 80 1024 768
@@ -2313,15 +4180,25 @@ let private runPageWorker gate image mode peer grants port disk =
         else RawSurface.openClient port 800 600
     match screen with
     | None ->
-        not (gpuPortAvailable port) && pageInstance gate image mode peer grants None disk
+        // Only the harness may run without a window.
+        not (isApplication services) && not (gpuPortAvailable port) && scopedInstance gate image mode peer grants None disk volumes allowWExecute services
     | Some client ->
         let mutable next = peer
+        let mutable current = services
         let mutable running = true
         let mutable ok = true
         while running do
-            let display = desktopScreen client
-            ok <- pageInstance gate image mode next grants (Some display) disk
-            let restart = ok && (display.Exit = ForceRestart || display.Exit = GracefulRestart)
+            let display = desktopScreen (Option.isSome peer && Option.isNone services.Stop) client
+            ok <- scopedInstance gate image mode next grants (Some display) disk volumes allowWExecute current
+            // The owner's cursor only advances: a replacement continues with
+            // unused lanes, and the wave pipe closed with its first engine.
+            services.NextLane <- current.NextLane
+            // A replacement never inherits network or resource authority.
+            closeUnclaimedGrants current
+            current <- { current with Wave = None }
+            // An application gets one execution root; its creator starts another.
+            let restart = ok && Option.isNone services.Stop &&
+                          (display.Exit = ForceRestart || display.Exit = GracefulRestart)
             let snapshots = RawSurface.snapshotPages client
             if restart then
                 // Retain the supervisor's bound GPU lane and disk, but no
@@ -2337,10 +4214,53 @@ let private runPageWorker gate image mode peer grants port disk =
             running <- restart && ok
         ok
 
-// The workers share only the immutable image, not their disk providers.
-let private runDesktop gate image mode peer grants port (diskGrant: HvDiskGrant option) =
+// Slice an open disk and run on it. sectors is the part the slices may use.
+let private runDiskDesktop gate image mode peer grants port (diskPort: HvDiskPort) (sectors: int64)
+                           (volumes: DesktopVolumes option) (services: DesktopServices) =
+    // The primary desktop may also carry a profile and install volume.
+    let extra = sectors - engineDiskSectors - engineHiveSectors
+    let media = mode = 10 && extra > 262144L && extra <= 0x7fffffffL
+    let stage = if extra = 0L || media then bufAllocTry (int HV_DISK_SECTOR) else 0
+    let buffer = if stage <> 0 then bufAddrPtr stage else kptrNull
+    let ran =
+        if buffer = kptrNull then
+            gpuClosePort port
+            false
+        else
+            let disk = desktopBlockSlice diskPort 0L engineDiskSectors
+            let hive = desktopBlockSlice diskPort engineDiskSectors engineHiveSectors
+            let env = desktopDiskBind (desktopEnvironment disk hive) stage
+            let env =
+                if media then
+                    let start = engineDiskSectors + engineHiveSectors
+                    let profile = desktopBlockSlice diskPort start 262144L
+                    let install = desktopBlockSlice diskPort (start + 262144L) (extra - 262144L)
+                    desktopAttachMedia env profile install
+                else env
+            runPageWorker gate image mode peer grants port env volumes services
+    struct (ran, stage)
+
+let private mountFailed mode port =
+    putS "[PAGER] file volume mount failed mode="; putd mode; nl ()
+    gpuClosePort port
+    false
+
+// The workers share only the immutable image, not their disk providers or
+// file volumes.
+let private runDesktop gate image mode peer grants port (diskGrant: HvDiskGrant option) (services: DesktopServices) =
+    let mounts = mountsFiles mode services
     match diskGrant with
-    | None -> runPageWorker gate image mode peer grants port (desktopEnvironment None None)
+    | None ->
+        let env = desktopEnvironment None None
+        if not mounts then runPageWorker gate image mode peer grants port env None services
+        else
+            // Without a disk the volumes are volatile.
+            match NtFileVolume.mountDesktop None (desktopClock ()) with
+            | None -> mountFailed mode port
+            | Some (volumes, _, cleanup) ->
+                let ran = runPageWorker gate image mode peer grants port env (Some volumes) services
+                cleanup ()
+                ran
     | Some grant ->
         bufCapStrict ()
         match hvDiskOpen grant with
@@ -2349,64 +4269,161 @@ let private runDesktop gate image mode peer grants port (diskGrant: HvDiskGrant 
             false
         | Some lease ->
             let diskPort = hvDiskForChild lease
-            let stage =
-                if hvDiskCapacity diskPort = engineDiskSectors + engineHiveSectors then bufAllocTry (int HV_DISK_SECTOR)
-                else 0
-            let buffer = if stage <> 0 then bufAddrPtr stage else kptrNull
-            let ran =
-                if buffer = kptrNull then
-                    gpuClosePort port
-                    false
+            let struct (ran, stage) =
+                if not mounts then
+                    runDiskDesktop gate image mode peer grants port diskPort (hvDiskCapacity diskPort) None services
                 else
-                    let disk = desktopBlockSlice diskPort 0L engineDiskSectors
-                    let hive = desktopBlockSlice diskPort engineDiskSectors engineHiveSectors
-                    let env = desktopDiskBind (desktopEnvironment disk hive) stage
-                    runPageWorker gate image mode peer grants port env
+                    match NtFileVolume.mountDesktop (Some diskPort) (desktopClock ()) with
+                    | None -> struct (mountFailed mode port, 0)
+                    | Some (volumes, sectors, cleanup) ->
+                        // sectors leaves out the file partition at the disk's end.
+                        let result = runDiskDesktop gate image mode peer grants port diskPort sectors (Some volumes) services
+                        // Closing the volumes still needs the disk.
+                        cleanup ()
+                        result
             let closed = hvDiskClose lease
+            // The disk provider may hold a grant on the stage until it retires.
             if stage <> 0 then bufRelease stage
             ran && closed
 
-let private pageWorker (gate, image, mode, peer, result, grants, port, diskGrant) =
-    let ok = runDesktop gate image mode (Some peer) grants port diskGrant
+// Close whatever no engine claimed. Repeating this is harmless.
+let private closeDesktopServices (services: DesktopServices) =
+    // Still present only if no engine ever ran.
+    closeUnclaimedGrants services
+    // Lanes below NextLane belonged to a child and were retired with it.
+    for i = services.NextLane to services.Clients.Length - 1 do
+        gpuClosePort services.Clients.[i]
+        Render.close services.Lanes.[i]
+    services.NextLane <- services.Clients.Length
+
+// The caller must own every endpoint passed here.
+let private runPairedDesktop gate image mode (peer: UmCall) grants port diskGrant (services: DesktopServices) =
+    let ok = runDesktop gate image mode (Some peer) grants port diskGrant services
+    closeDesktopServices services
+    ok
+
+let private pageWorker (gate, image, mode, peer, result, grants, port, diskGrant, services: DesktopServices) =
+    let ok = runPairedDesktop gate image mode peer grants port diskGrant services
     endpointTrySend result (if ok then mode else 0) |> ignore
 
-// An installation holds frozen boot media, not an already running engine.
-// Decode only in the new worker's heap. No global device lookup, pairing
-// barrier, or privilege to transfer the display escapes to the desktop.
-let private desktopWorker (gate, media, port, mode, disk) =
+/// What one executable image of an application may use. Endpoints must already
+/// belong to the worker, which closes any that no root claims.
+type UmLaunchGrant =
+    { ImageUnit: int                                 // sealed ImageRva >>> 16
+      Tcp: (NetEndpoint * uint32 * int) option       // the one IPv4 address and port
+      Resources: ((unit -> int64) -> NtResources.Grant) option
+      SharedGroup: int }                             // 0 private, or 1..4095
+
+let private launchGrantValid (grant: UmLaunchGrant) =
+    externalUnit grant.ImageUnit && grant.SharedGroup >= 0 && grant.SharedGroup <= 4095
+
+// Takes ownership of the endpoint.
+let private engineLaunch unit (tcp: (NetEndpoint * uint32 * int) option)
+                         (resources: ((unit -> int64) -> NtResources.Grant) option) : EngineLaunch =
+    let network =
+        match tcp with
+        | Some (endpoint, ip, port) when netEndpointValid endpoint ->
+            Some (TcpGrant.create endpoint ip port, Array.zeroCreate<byte> tcpLimit)
+        | _ -> None
+    NtResources.launch unit network (fun (grant, _) -> TcpGrant.revoke grant) resources
+
+// The frozen pages hold the executive, the application and its launch request;
+// the executive alone reads that request. Decode only in the new worker's heap.
+// The worker holds its window, its disk grant, its file port, the stop endpoint
+// and the grants its launcher named, no more.
+let private applicationWorker (gate, media, port, disk, files: NtFileWire.Port, signal: RecvEndpoint, grants: UmLaunchGrant[]) =
     bufCapStrict ()
+    let none = noDesktopServices ()
+    let services =
+        { none with Stop = Some { Signal = signal; Requested = false }
+                    Files = Some files
+                    Entries = Array.map (fun (grant: UmLaunchGrant) -> engineLaunch grant.ImageUnit grant.Tcp grant.Resources) grants
+                    Groups = Array.map (fun (grant: UmLaunchGrant) -> grant.SharedGroup) grants }
+    let valid = not (Array.exists (fun grant -> not (launchGrantValid grant)) grants)
     let mutable ok = false
+    // runDesktop consumes the port. Every other path must close it.
+    let mutable owned = true
     if bufFrozenTake media then
         let scratch = umTryNewPage ()
-        if scratch <> kptrNull then
-            let loaded = ntLoadPages true true media (bufFrozenLength media * 1<bytes>) scratch
-            pageFreeK scratch
-            bufFrozenRelease media
-            match loaded with
-            | Some (struct (image, grants)) ->
-                ok <- runDesktop gate image mode None grants port disk
-                releaseImage image
-            | None -> gpuClosePort port
-        else
-            bufFrozenRelease media
-            gpuClosePort port
-    else gpuClosePort port
-    if ok then putS "[PAGER] desktop released mode=" else putS "[PAGER] desktop failed mode="
-    putd mode; nl ()
+        let loaded =
+            if scratch = kptrNull then None
+            else
+                let image = ntLoadPages true true media (bufFrozenLength media * 1<bytes>) scratch
+                pageFreeK scratch
+                image
+        bufFrozenRelease media
+        match loaded with
+        | Some (struct (image, sizes)) ->
+            // Decoding takes a while; do not open a window for a stopped launch.
+            if endpointTryRecv signal <> NOT_READY then ok <- true
+            elif valid then
+                owned <- false
+                ok <- runDesktop gate image 10 None sizes port disk services
+            releaseImage image
+        | None -> ()
+    closeDesktopServices services
+    if owned then gpuClosePort port
+    putS (if ok then "[PAGER] application released mode=10\n" else "[PAGER] application failed mode=10\n")
 
-let umLaunchDesktop gate media port mode disk =
-    if (mode <> 10 && mode <> 11) || not (gpuPortAvailable port) || media = noFrozenBuf then 0L<procidentity>
+// Each page needs a layout record and frame pointer; each child root needs an
+// admission table spanning both image intervals.
+let private desktopHeap pages = heapSize ((4194304L + int64 pages * 256L) * 1L<bytes>)
+
+// Only the launching process can use this: the control right never moves.
+type UmApplication = private { Worker: ProcIdentity; Control: EndpointCtl }
+
+let umApplicationIdentity (app: UmApplication) : ProcIdentity = app.Worker
+
+// Asynchronous and repeatable. Poll umApplicationAlive for the retirement.
+let umApplicationStop (app: UmApplication) : unit = endpointRevoke app.Control |> ignore
+
+// False only once the worker has joined its host, reaped every root and
+// retired. Its endpoints, including the stop endpoint, retire with it.
+let umApplicationAlive (app: UmApplication) : bool = not (rtProcRetired app.Worker)
+
+// The caller keeps its media reference. On None the caller still closes its
+// port; a second close of anything the failed launch retired is harmless.
+// wireGrants runs at most once, here, after all other wiring has succeeded. The
+// worker receives only its result, whose endpoints must be bound to that worker.
+let umLaunchApplication (gate: Ring3Gate) (media: FrozenBuf) (port: GpuPort) (disk: HvDiskGrant option)
+                        (files: NtFileWire.Grant) (wireGrants: ProcIdentity -> UmLaunchGrant[]) : UmApplication option =
+    if not (gpuPortAvailable port) || media = noFrozenBuf || bufFrozenLength media <= 0 then None
     else
-        let wire child =
-            let display = gpuBindPort port child
-            if gpuPortAvailable display && bufFrozenShare media child then Some (gate, media, display, mode, disk)
-            else None
-        let abort child =
-            bufFrozenReclaim media child
-            endpointAbort child
-        spawnWithWiring "nt-desktop" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire desktopWorker abort
+        // Nothing is ever sent. The send half stays here so that only a stop,
+        // or this process retiring, ends the connection.
+        let struct (control, _, signal) = endpointCreate 2
+        if int64 control = 0L then None
+        else
+            let wire child =
+                let stop = endpointMoveRecv signal child false
+                let display = gpuBindPort port child
+                if int64 stop <> 0L && gpuPortAvailable display && bufFrozenShare media child then
+                    match NtFileWire.move files child with
+                    | None -> None
+                    | Some service ->
+                        match disk with
+                        | None -> Some (gate, media, display, None, service, stop, wireGrants child)
+                        | Some grant ->
+                            // The last step that can fail, so nothing can strand the
+                            // moved grant. The child gets only the grant bound to it.
+                            match hvDiskGrantMove grant child with
+                            | Some moved -> Some (gate, media, display, Some moved, service, stop, wireGrants child)
+                            | None -> None
+                else None
+            let abort child =
+                bufFrozenReclaim media child
+                endpointAbort child
+            let pages = bufFrozenLength media / int pageBytes
+            let id = spawnWithWiring "nt-app" 0 (desktopHeap pages) 131072L<bytes> wire applicationWorker abort
+            if int64 id = 0L then
+                endpointRevoke control |> ignore
+                None
+            else Some { Worker = id; Control = control }
 
-let private pagePair gate image profile grants displayA displayB (disks: HvBootDisks) =
+// Network and resource endpoints are bound to this process for life, so with any
+// present the primary supervisor runs here. Its guest host is a separate process
+// either way.
+let private pagePair gate (image: LoadedImage) profile grants displayA displayB (disks: HvBootDisks) (services: DesktopServices) =
     let struct (ab, a, b) = endpointCreate 4
     let struct (ba, c, d) = endpointCreate 4
     let start mode tx rx graphics disk =
@@ -2417,10 +4434,18 @@ let private pagePair gate image profile grants displayA displayB (disks: HvBootD
             if int64 result = 0L || int64 peer.Send = 0L || int64 peer.Receive = 0L then None
             else
                 let display = gpuBindPort graphics child
-                if gpuPortAvailable graphics && not (gpuPortAvailable display) then None
-                else Some (gate, image, mode, peer, result, grants, display, disk)
-        let heap = if profile = 10 then 2097152L<bytes> else 1048576L<bytes>
-        let id = spawnWithEndpointWiring "page-pair" 0 (heapSize heap) 131072L<bytes> wire pageWorker
+                // Only the primary desktop receives the shared services.
+                let bound =
+                    if mode <> 10 then Some (noDesktopServices ())
+                    else
+                        transferServices (fun port -> gpuBindPort port child) (Render.move child false)
+                            (Option.map (fun q -> pcmClientMove q child)) services.Clients services.Lanes services.Wave
+                match bound with
+                | Some services when not (gpuPortAvailable graphics) || gpuPortAvailable display ->
+                    Some (gate, image, mode, peer, result, grants, display, disk, services)
+                | _ -> None
+        let heap = if profile = 10 then desktopHeap image.Frames.Length else heapSize 1048576L<bytes>
+        let id = spawnWithEndpointWiring "page-pair" 0 heap 131072L<bytes> wire pageWorker
         if int64 id = 0L then putS "[PAGER] page worker launch failed\n"
         struct (ctl, recv, id)
     let join mode (struct (ctl, recv, id)) =
@@ -2429,15 +4454,58 @@ let private pagePair gate image profile grants displayA displayB (disks: HvBootD
         let ok = int64 id <> 0L && endpointTryRecv recv = mode
         endpointRevoke ctl |> ignore
         ok
-    let left = start profile a d displayA disks.First
-    let right = start (profile + 1) c b displayB disks.Second
-    let first = join profile left
-    let second = join (profile + 1) right
+    let ok =
+        if profile = 10 && services.Entries.Length > 0 then
+            let right = start 11 c b displayB disks.Second
+            let struct (_, _, id) = right
+            if int64 id = 0L then
+                // Halves that never moved would leave the primary waiting.
+                endpointCloseSend c |> ignore
+                endpointCloseRecv b |> ignore
+            let peer : UmCall = { Send = a; Receive = d }
+            let first = runPairedDesktop gate image 10 peer grants displayA disks.First services
+            // The secondary may still be waiting on these. Close them before
+            // joining it, or a failed primary could hold up its exit.
+            endpointCloseSend a |> ignore
+            endpointCloseRecv d |> ignore
+            let second = join 11 right
+            first && second
+        else
+            let left = start profile a d displayA disks.First
+            let right = start (profile + 1) c b displayB disks.Second
+            let first = join profile left
+            let second = join (profile + 1) right
+            first && second
     endpointRevoke ab |> ignore
     endpointRevoke ba |> ignore
-    first && second
+    ok
 
-let private pagerComposer (gate, media, size, profile, left, right, diskBoot) =
+let private closeBootTcp (tcp: (NetEndpoint * uint32 * int) option) =
+    match tcp with
+    | Some (endpoint, _, _) -> netCloseEndpoint endpoint
+    | None -> ()
+
+// Harness only: seal the boot endpoints to images, or close them. A configured
+// pair of units splits them, and gets entries even with nothing to grant.
+let private bootEntries image (units: (struct (int * int)) option) (tcp: (NetEndpoint * uint32 * int) option)
+                        (resources: ((unit -> int64) -> NtResources.Grant) option) : EngineLaunch[] =
+    let refuse () : EngineLaunch[] =
+        closeBootTcp tcp
+        [||]
+    match units with
+    | Some (struct (first, second)) ->
+        if externalUnit first && externalUnit second && first <> second then
+            [| engineLaunch first tcp None; engineLaunch second None resources |]
+        else refuse ()
+    | None ->
+        let unit = if Option.isSome tcp || Option.isSome resources then soleExecutable image else 0
+        if unit = 0 then refuse () else [| engineLaunch unit tcp resources |]
+
+let private pagerComposer (gate, media, size, profile, left, right, diskBoot, services: DesktopServices,
+                           units: (struct (int * int)) option,
+                           tcp: (NetEndpoint * uint32 * int) option,
+                           resources: ((unit -> int64) -> NtResources.Grant) option) =
+    let mutable unsealed = tcp
     let disks =
         match diskBoot with
         | None -> Some { First = None; Second = None }
@@ -2457,37 +4525,67 @@ let private pagerComposer (gate, media, size, profile, left, right, diskBoot) =
         bufFrozenRelease media
         match loaded, disks with
         | Some (struct (image, grants)), Some pair ->
-            if profile >= 8 then ok <- pagePair gate image profile grants left right pair
+            if profile >= 8 then
+                if profile = 10 then
+                    unsealed <- None
+                    services.Entries <- bootEntries image units tcp resources
+                ok <- pagePair gate image profile grants left right pair services
             else
                 ok <- true
                 for i = 0 to 4 do
                     let mode = profile + i % 4
-                    if not (pageInstance gate image mode None None None (desktopEnvironment None None)) then
+                    if not (pageInstance gate image mode None None None (desktopEnvironment None None) (noDesktopServices ())) then
                         putS "[PAGER] failed mode="; putd mode; nl ()
                         ok <- false
             releaseImage image
         | _ -> putS "[PAGER] no valid boot media or disk grants\n"
+    // Loading may have failed before any desktop took these. Otherwise they are
+    // already closed, or moved to a worker and no longer closable from here.
+    closeBootTcp unsealed
+    closeDesktopServices services
     if ok && profile = 10 then putS "[PAGER] concurrent executive namespaces PASS\n"
     elif ok && profile = 8 then putS "[PAGER] concurrent private images PASS\n"
     elif ok && profile = 4 then putS "[PAGER] local resolution and retry PASS\n"
     elif ok then putS "[PAGER] first-touch, remap, revoke, RO and NX PASS\n"
     else putS "[PAGER] FAIL\n"
 
-let umPagerStart gate media size profile left right (diskBoot: ((int * int * int) * RecvEndpoint) option) =
+let umPagerStart gate media (size: int<bytes>) profile left right (diskBoot: ((int * int * int) * RecvEndpoint) option)
+                 (clients: GpuPort[]) (lanes: Render.Port[]) (wave: PcmClientPipe option)
+                 (tcp: (WebFactory * uint32 * int) option)
+                 (bootResources: (struct (int * int)) option * (ProcIdentity -> ((unit -> int64) -> NtResources.Grant) option)) =
+    let (units, wireResources) = bootResources
     let wire child =
+        // Runs last, once nothing else can fail. The child gets one endpoint it
+        // cannot transfer, never the factory. Without one it has no network.
+        let grantTcp () =
+            match tcp with
+            | Some (factory, ip, port) when profile = 10 ->
+                let endpoint = netWebDelegate factory child
+                if netEndpointValid endpoint then Some (endpoint, ip, port) else None
+            | _ -> None
+        // Likewise last. Whatever this moved retires with the child, even if the
+        // spawn fails or no application ever claims the factory.
+        let grantResources () = if profile = 10 then wireResources child else None
         let a = gpuMovePort left child
         let b = gpuMovePort right child
-        if gpuPortAvailable left <> gpuPortAvailable a || gpuPortAvailable right <> gpuPortAvailable b then None
-        elif not (bufFrozenShare media child) then None
-        else
+        let services =
+            if profile <> 10 then Some (noDesktopServices ())
+            else
+                transferServices (fun port -> gpuMovePort port child) (Render.move child true)
+                    (fun pipe -> Pcm.desktopWaveMove pipe child) clients lanes wave
+        match services with
+        | None -> None
+        | Some _ when gpuPortAvailable left <> gpuPortAvailable a || gpuPortAvailable right <> gpuPortAvailable b -> None
+        | Some _ when not (bufFrozenShare media child) -> None
+        | Some services ->
             match diskBoot with
             | Some (labels, scan) ->
                 let moved = endpointMoveRecv scan child false
                 if moved = 0L<recvendpoint> then None
-                else Some (gate, media, size, profile, a, b, Some (labels, moved))
-            | None -> Some (gate, media, size, profile, a, b, None)
-    let heap = if profile = 10 then 2097152L<bytes> else 1048576L<bytes>
-    let id = spawnWithEndpointWiring "page-owner" 0 (heapSize heap) 131072L<bytes> wire pagerComposer
+                else Some (gate, media, size, profile, a, b, Some (labels, moved), services, units, grantTcp (), grantResources ())
+            | None -> Some (gate, media, size, profile, a, b, None, services, units, grantTcp (), grantResources ())
+    let heap = if profile = 10 then desktopHeap (size / pageBytes) else heapSize 1048576L<bytes>
+    let id = spawnWithEndpointWiring "page-owner" 0 heap 131072L<bytes> wire pagerComposer
     bufFrozenRelease media
     if int64 id = 0L then
         match diskBoot with
@@ -2571,7 +4669,7 @@ let private ntTwinModules gate media size scratch =
         | Some first, Some second ->
             let start instance role sections =
                 let view : NtSession.View = { Frame = kptrNull; Open = false; Arena = NtPrivate.newArena (); Upstream = true }
-                launchBound gate image instance role false None (Some view) gpuNoPort sections false
+                launchBound gate image instance role false None (Some view) gpuNoPort None sections false
             let run firstTarget secondTarget =
                 let left = start first 1 firstTarget
                 let right = start second 2 secondTarget
@@ -3845,7 +5943,7 @@ let private winAppOwner (gate, graphics, media, size, epoch: int64<ms>, identity
                     | _ -> None
                 if ready && (Option.isNone grants || Option.isSome sections) then
                     let view : NtSession.View = { Frame = kptrNull; Open = false; Arena = NtPrivate.desktopArena (); Upstream = true }
-                    let app = launchBound gate image instance identity false None (Some view) graphics sections false
+                    let app = launchBound gate image instance identity false None (Some view) graphics None sections false
                     ok <- joinInstance app 0
                     Option.iter UmSection.releaseTarget sections
                 else
@@ -3868,7 +5966,7 @@ let umWinAppStart gate graphics media size epoch identity =
 
 // The application and USER32 share immutable pages across both instances.
 // No compositor ID, host address or transferable right enters either image.
-let private winComposer (gate, left, right, client, clientSize) =
+let private winComposer (gate, left, right, client, clientSize, renderLeft, renderRight) =
     let scratch = umNewTable ()
     let loaded =
         if clientSize = 0<bytes> then
@@ -3887,8 +5985,8 @@ let private winComposer (gate, left, right, client, clientSize) =
         | Some a, Some b ->
             if checkPair image a b && WinSurface.checkOffscreen () then
                 putS "[WIN] offscreen and private mappings PASS\n"
-                let first = launchBound gate image a 0 false None None left None false
-                let second = launchBound gate image b 1 false None None right None false
+                let first = launchBound gate image a 0 false None None left renderLeft None false
+                let second = launchBound gate image b 1 false None None right renderRight None false
                 let firstOk = joinInstance first 0
                 let secondOk = joinInstance second 0
                 ok <- firstOk && secondOk
@@ -3910,13 +6008,16 @@ let private winComposer (gate, left, right, client, clientSize) =
         gpuClosePort right
     if ok then putS "[WIN] executive PASS\n" else putS "[WIN] executive FAIL\n"
 
-let umWinStart gate left right client clientSize =
+let umWinStart gate left right client clientSize renderLeft renderRight =
     let wire child =
         if not (bufFrozenShare client child) then None
         else
             let a = gpuMovePort left child
             let b = gpuMovePort right child
-            if gpuPortAvailable a && gpuPortAvailable b then Some (gate, a, b, client, clientSize) else None
+            if gpuPortAvailable a && gpuPortAvailable b then
+                let move = Option.bind (Render.move child true)
+                Some (gate, a, b, client, clientSize, move renderLeft, move renderRight)
+            else None
     let owner = spawnWithEndpointWiring "win-owner" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire winComposer
     bufFrozenRelease client
     if int64 owner = 0L then kernelPanic "Win32 composer spawn failed"

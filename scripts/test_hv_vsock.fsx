@@ -1,4 +1,5 @@
-#load "../os/hv_vsock.fs"
+#load "../lib/wayland/wire.fs"
+#load "../services/virtualization/hv_vsock.fs"
 
 open HvVsock
 
@@ -726,7 +727,7 @@ match rwl1Feed rwlNeg2 fCreate 0 fCreate.Length with
 
 // RCT1 framing + strict flat JSON parser
 let rctDec = createRct1Decoder 4096
-let rctPkt1 = (rct1EncodeText RCT1_COKERNEL_REQUEST "{\"verb\":\"health\"}").Value
+let rctPkt1 = (rct1EncodeText RCT1_SYSTEM_LINUX_REQUEST "{\"verb\":\"health\"}").Value
 let rctPkt2 = (rct1EncodeText RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"a/b.txt\"}").Value
 let rctStream = Array.concat [| rctPkt1; rctPkt2 |]
 let mutable rctCount = 0

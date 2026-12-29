@@ -8,7 +8,7 @@
 #   - guest logged "TX queue quarantined; recovering controller"
 #   - guest logged "controller recovered" (or "rfkill off, firmware restored" when RFKILL_TOGGLE=1)
 #   - bounded recovery: attempt count never exceeds iwlMaxTxRecovery (2) consecutively;
-#     note that os/iwl.fs resets TxRecoveryAttempts on a successful join and
+#     note that drivers/network/iwl.fs resets TxRecoveryAttempts on a successful join and
 #     iwlRestartFw does not send SCD_QUEUE_CONFIG remove, so FAULT_COUNT>=3 verifies
 #     either clean multi-flap recovery or bounded latch (never "(3)").
 #   - reconnect, DHCP, and ping 3/3 all succeeded with fail=0 and 0 model errors
@@ -94,7 +94,7 @@ else
     steps+=" dhcp ping:3 status"
 fi
 
-# os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/iwl.
+# harness/probes/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/iwl.
 if (( ${#steps} >= 2000 )); then
     echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
     exit 2

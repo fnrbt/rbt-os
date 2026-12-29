@@ -1,4 +1,4 @@
-#load "../os/network_state.fs"
+#load "../services/network/network_state.fs"
 
 open NetworkState
 

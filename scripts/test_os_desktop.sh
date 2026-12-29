@@ -97,7 +97,7 @@ for dev in $DEVICES; do
         "band=\$(grep -a -m1 -o 'band=0,[0-9]*,[0-9]*,[0-9]*' '$d/serial.log' | head -1)" \
         'IFS=, read -r _ top bw bh <<< "${band#band=}"' \
         '[[ -n "$top" ]] || exit 1' \
-        "python3 -I '$HERE/screen_text.py' \"\$1\" 0 \$((top + 2)) \$((bw / 8)) \$(((bh - 2) / 16)) 000000 '$ROOT/os/font.fs' > '$d/screen.txt' || exit 1" \
+        "python3 -I '$HERE/screen_text.py' \"\$1\" 0 \$((top + 2)) \$((bw / 8)) \$(((bh - 2) / 16)) 000000 '$ROOT/lib/graphics/font.fs' > '$d/screen.txt' || exit 1" \
         "grep -q '\[CON\] \\\$ help\$' '$d/screen.txt' && grep -q '\[CON\] commands: help' '$d/screen.txt'" \
         > "$d/check.sh"
     SHOTCHECK="bash $d/check.sh {}" QMP_PID=$qpid python3 -I "$HERE/qmp_drive.py" "$sock" "$d/serial.log" "$d" \
@@ -106,7 +106,7 @@ for dev in $DEVICES; do
     rc=$?
     if [[ $dev == virtio-resize ]]; then
         if [[ $rc -eq 0 ]]; then
-            QMP_PID=$qpid python3 -I "$HERE/virtio_resize_desktop.py" "$bus" "$sock" "$d" "$ROOT/os/font.fs" \
+            QMP_PID=$qpid python3 -I "$HERE/virtio_resize_desktop.py" "$bus" "$sock" "$d" "$ROOT/lib/graphics/font.fs" \
                 >> "$d/drive.out" 2>&1 || fail "live resize (see $d/drive.out)"
         fi
         QMP_PID=$qpid python3 -I "$HERE/qmp_drive.py" "$sock" "$d/serial.log" "$d" quit >> "$d/drive.out" 2>&1

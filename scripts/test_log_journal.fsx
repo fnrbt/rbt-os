@@ -3,7 +3,7 @@
 #load "../os/rc_attrs.fs" "../os/units.fs" "../os/raw.fs" "../os/addr.fs" "../os/time.fs" "../os/hw.fs"
 #load "../os/mem.fs" "../os/stubs.fs" "../os/rt_str.fs" "../os/base.fs" "../os/cpuinfo.fs" "../os/rt_boot.fs"
 #load "../os/pci.fs" "../os/ioapic.fs" "../os/page.fs" "../os/dev.fs" "../os/rt.fs"
-#load "../os/log_crash.fs" "../os/log_reader.fs"
+#load "../os/log_crash.fs" "../services/logging/log_reader.fs"
 open LogReader
 let check name b = if not b then failwith name
 boot ()

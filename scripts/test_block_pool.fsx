@@ -1,6 +1,6 @@
-#load "../os/block_lease.fs"
-#load "../os/block_pool.fs"
-#load "../os/vfs_scope.fs"
+#load "../services/storage/block_lease.fs"
+#load "../services/storage/block_pool.fs"
+#load "../lib/storage/VfsScope.fs"
 #load "../user/nt/nt_vfs_bridge.fs"
 
 open System

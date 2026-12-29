@@ -47,13 +47,13 @@ BTOOL = HERE.parent / "build" / "b"
 NPROC = os.cpu_count() or 4
 
 # ------------------------------------------------------------------ scope
-SCOPE_TOP_DIRS = ("os", "user", "harness", "scripts", "tools", "compiler", "gpu", "docs", "examples")   # plus models/*/ (tools/wave itself excluded)
+SCOPE_TOP_DIRS = ("os", "drivers", "services", "lib", "user", "harness", "scripts", "tools", "compiler", "gpu", "docs", "examples")   # plus models/*/ (tools/wave itself excluded)
 WALK_PATHS = {"tools/build"}                                   # a scope dir whose name is in LINK_DIRS
 SKIP_DIRS = {"bin", "obj", "out", "__pycache__", ".vs", "node_modules"}   # build output: absent in candidates
 LINK_DIRS = {"runs", "dl", "build", "prefix", "prefixes"}                 # data/artifacts: symlink to the shared tree
 LINK_PATHS = {"tools/wave", "models/gpu/qemu/src", "models/gpu/native/src", "models/gpu/native/meson", "models/gpu/native/deps"}
 SKIP_EXT = (".img", ".EFI", ".efi", ".so", ".dll", ".o", ".a", ".pdb", ".dbg", ".blink")
-GENERATED = {"user/hello.elf"}  # regenerated alongside the checked-in os/user_blobs.fs
+GENERATED = {"user/hello.elf"}  # regenerated alongside the checked-in harness/probes/user_blobs.fs
 MAX_FILE = 8 << 20
 
 
@@ -1084,7 +1084,7 @@ def merge_adjacent(base, a, b, union_inserts=False):
 
 def placement_strict(rel):
     """Files where a misplaced hunk is silent breakage: OS sources and the OS file list."""
-    return bool(re.fullmatch(r"os/(?:.*/)?[^/]+\.fs|(?:.*/)?files\.txt", rel))
+    return bool(re.fullmatch(r"(?:os|drivers|services|lib|user|harness)/(?:.*/)?[^/]+\.fs|(?:.*/)?files\.txt", rel))
 
 
 MERGE_MODE = threading.local()

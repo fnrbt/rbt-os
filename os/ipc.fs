@@ -375,6 +375,9 @@ let private epPrev = 24<bytes>
 let private epResources = 28<bytes>
 let private epCarrier = 32<bytes>
 let private epMate = 36<bytes>
+// One attachment on an otherwise empty lane. Positive = held buffer,
+// negative = introduced request ring. Complement the end until the length
+// is consumed, so a stray length cannot claim a subsequent record's grant.
 let private epRecordGrant = 40<bytes>
 let private epRecordEnd = 44<bytes>
 let private epFrozen = 1
@@ -575,80 +578,6 @@ let private epTrySend4 (tx: SendEndpoint) expectedSerial a b c d =
         spinUnlockK ringTabLock
         rc
 
-// Hand off an idle client pair, including its lifetime, in one ring record.
-// Only the owner can introduce a pair; both server halves must already be
-// fixed to the same peer. A negative move mask binds acceptance to the
-// delivering channel's unique ticket. No PID or ambient connector is exposed.
-let endpointIntroduce (via: SendEndpoint) tag target (requests: SendEndpoint) (replies: RecvEndpoint) =
-    spinLockK ringTabLock
-    let carrier = epAuthorized (int64 via) epSend epSender
-    let req = epAuthorized (int64 requests) epSend epSender
-    let rep = epAuthorized (int64 replies) epRecv epReceiver
-    let last = kRd32 ringTabLock epTicketOff
-    let mutable sent = false
-    if not (kIsNull carrier || kIsNull req || kIsNull rep) && req <> rep && req <> carrier && rep <> carrier &&
-       tag >= 0 && last <= 2147483645 && epOwner req = epMe () && epOwner rep = epMe () &&
-       ringUsedMem req = 0 && ringUsedMem rep = 0 then
-        let dest = kRd32 (epMeta carrier) epReceiver
-        let server = kRd32 (epMeta req) epReceiver
-        let reqMeta = epMeta req
-        let repMeta = epMeta rep
-        let pages = protectedPages req + protectedPages rep
-        let destPid = ipcPidForSerial dest
-        let mutable q = ipcBudget (ipcProcOf destPid)
-        if destPid > 0 && dest <> epMe () && server > 0 && server <> dest && server <> epMe () &&
-           kRd32 reqMeta epRecordGrant = 0 && kRd32 repMeta epRecordGrant = 0 &&
-           ipcFits q.RingPages q.RingLimit pages &&
-           kRd32 repMeta epSender = server && kRd32 repMeta epSend <> 0 &&
-           kRd32 reqMeta epMoveRights = 1 && kRd32 repMeta epMoveRights = 2 &&
-           ringTryWrite4Mem carrier tag target (int requests) (int replies) = 1 then
-            ringDebit (epOwner req) pages
-            q.RingPages <- q.RingPages + pages
-            let pending = -(kRd32 (epMeta carrier) epCtl)
-            kWr32 ringTabLock epTicketOff (last + 2)
-            kWr64 req (ringOwnerSerialOff (ringCapOf req)) (int64 dest)
-            kWr64 rep (ringOwnerSerialOff (ringCapOf rep)) (int64 dest)
-            kWr32 reqMeta epSender dest
-            kWr32 repMeta epReceiver dest
-            kWr32 reqMeta epSend (last + 1)
-            kWr32 repMeta epRecv (last + 2)
-            kWr32 reqMeta epMoveRights pending
-            kWr32 repMeta epMoveRights pending
-            kWr32 reqMeta epCarrier (int via)
-            kWr32 repMeta epCarrier (int via)
-            kWr32 reqMeta epMate (int replies)
-            kWr32 repMeta epMate (int requests)
-            epMark (epMeta carrier) epRoutes
-            sent <- true
-    spinUnlockK ringTabLock
-    sent
-
-// The wire names rings, not rights. Only a pending pair assigned together
-// to this recipient on this channel can be converted into endpoint tickets.
-let endpointAccept (via: RecvEndpoint) (requestRing: int) (replyRing: int) =
-    spinLockK ringTabLock
-    let carrier = epAuthorized (int64 via) epRecv epReceiver
-    let req = epLocate (int64 requestRing)
-    let rep = epLocate (int64 replyRing)
-    let mutable tx = 0L
-    let mutable rx = 0L
-    if not (kIsNull carrier || kIsNull req || kIsNull rep) && req <> rep then
-        let pending = -(kRd32 (epMeta carrier) epCtl)
-        let first = kRd32 (epMeta req) epSend
-        if first > 0 && kRd32 (epMeta rep) epRecv = first + 1 &&
-           kRd32 (epMeta req) epSender = epMe () && kRd32 (epMeta rep) epReceiver = epMe () &&
-           kRd32 (epMeta req) epMoveRights = pending && kRd32 (epMeta rep) epMoveRights = pending then
-            kWr32 (epMeta req) epMoveRights 1
-            kWr32 (epMeta rep) epMoveRights 2
-            tx <- epIdentity requestRing first
-            rx <- epIdentity replyRing (first + 1)
-    spinUnlockK ringTabLock
-    struct (tx * 1L<sendendpoint>, rx * 1L<recvendpoint>)
-
-let endpointTrySend4 tx a b c d = epTrySend4 tx 0 a b c d
-let endpointTrySend4To tx expectedSerial a b c d =
-    if expectedSerial <= 0 then ENDPOINT_CLOSED else epTrySend4 tx expectedSerial a b c d
-
 // Inline bounded control records. Only the nonnegative length is consumed
 // by an event; all following words are committed atomically with it. Neither
 // a process pointer nor ownership of a heap allocation enters the queue.
@@ -673,6 +602,112 @@ let private epWriteBytes m (payload: KPtr) (length: int<bytes>) =
         r.Head <- (head + words + 1) &&& mask
         ringPublished m
         1
+
+let private epAttachRecord m grant =
+    let meta = epMeta m
+    kWr32 meta epRecordGrant grant
+    kWr32 meta epRecordEnd (~~~(ringHdr m).Head)
+
+let private epPublishPair carrier tag target payload length requests replies =
+    if kIsNull payload then ringTryWrite4Mem carrier tag target requests replies = 1
+    elif ringUsedMem carrier <> 0 || kRd32 (epMeta carrier) epRecordGrant <> 0 then false
+    else
+        // The last two reserved words are ring names, never endpoint tickets.
+        kWr32 payload (length - 8<bytes>) requests
+        kWr32 payload (length - 4<bytes>) replies
+        if epWriteBytes carrier payload length <> 1 then false
+        else
+            epAttachRecord carrier (-requests)
+            true
+
+// Hand off an idle client pair, including its lifetime, in one ring record.
+// Only the owner can introduce a pair; both server halves must already be
+// fixed to the same peer. A negative move mask binds acceptance to the
+// delivering channel's unique ticket. No PID or ambient connector is exposed.
+let private epIntroduce via expectedSerial tag target payload length (requests: SendEndpoint) (replies: RecvEndpoint) =
+    spinLockK ringTabLock
+    let carrier = epSendTarget via expectedSerial
+    let req = epAuthorized (int64 requests) epSend epSender
+    let rep = epAuthorized (int64 replies) epRecv epReceiver
+    let last = kRd32 ringTabLock epTicketOff
+    let mutable sent = false
+    if not (kIsNull carrier || kIsNull req || kIsNull rep) && req <> rep && req <> carrier && rep <> carrier &&
+       tag >= 0 && last <= 2147483645 && epOwner req = epMe () && epOwner rep = epMe () &&
+       ringUsedMem req = 0 && ringUsedMem rep = 0 then
+        let dest = kRd32 (epMeta carrier) epReceiver
+        let server = kRd32 (epMeta req) epReceiver
+        let reqMeta = epMeta req
+        let repMeta = epMeta rep
+        let pages = protectedPages req + protectedPages rep
+        let destPid = ipcPidForSerial dest
+        let mutable q = ipcBudget (ipcProcOf destPid)
+        if destPid > 0 && dest <> epMe () && server > 0 && server <> dest && server <> epMe () &&
+           kRd32 reqMeta epRecordGrant = 0 && kRd32 repMeta epRecordGrant = 0 &&
+           ipcFits q.RingPages q.RingLimit pages &&
+           kRd32 repMeta epSender = server && kRd32 repMeta epSend <> 0 &&
+           kRd32 reqMeta epMoveRights = 1 && kRd32 repMeta epMoveRights = 2 &&
+           epPublishPair carrier tag target payload length (int requests) (int replies) then
+            ringDebit (epOwner req) pages
+            q.RingPages <- q.RingPages + pages
+            let pending = -(kRd32 (epMeta carrier) epCtl)
+            kWr32 ringTabLock epTicketOff (last + 2)
+            kWr64 req (ringOwnerSerialOff (ringCapOf req)) (int64 dest)
+            kWr64 rep (ringOwnerSerialOff (ringCapOf rep)) (int64 dest)
+            kWr32 reqMeta epSender dest
+            kWr32 repMeta epReceiver dest
+            kWr32 reqMeta epSend (last + 1)
+            kWr32 repMeta epRecv (last + 2)
+            kWr32 reqMeta epMoveRights pending
+            kWr32 repMeta epMoveRights pending
+            kWr32 reqMeta epCarrier (int via)
+            kWr32 repMeta epCarrier (int via)
+            kWr32 reqMeta epMate (int replies)
+            kWr32 repMeta epMate (int requests)
+            epMark (epMeta carrier) epRoutes
+            sent <- true
+    spinUnlockK ringTabLock
+    sent
+
+let endpointIntroduce via tag target requests replies =
+    epIntroduce via 0 tag target kptrNull 0<bytes> requests replies
+
+let internal endpointIntroduceRecordTo via expectedSerial payload length requests replies =
+    expectedSerial > 0 && not (kIsNull payload || kIsNull ringTab) &&
+    length >= 20<bytes> && length <= 64<bytes> && int length &&& 3 = 0 &&
+    epIntroduce via expectedSerial 0 0 payload length requests replies
+
+// The wire names rings, not rights. Only a pending pair assigned together
+// to this recipient on this channel can be converted into endpoint tickets.
+let private epAcceptLocked carrier (requestRing: int) (replyRing: int) =
+    let req = epLocate (int64 requestRing)
+    let rep = epLocate (int64 replyRing)
+    let mutable tx = 0L
+    let mutable rx = 0L
+    if not (kIsNull carrier || kIsNull req || kIsNull rep) && req <> rep then
+        let pending = -(kRd32 (epMeta carrier) epCtl)
+        let first = kRd32 (epMeta req) epSend
+        if first > 0 && kRd32 (epMeta rep) epRecv = first + 1 &&
+           kRd32 (epMeta req) epSender = epMe () && kRd32 (epMeta rep) epReceiver = epMe () &&
+           kRd32 (epMeta req) epMoveRights = pending && kRd32 (epMeta rep) epMoveRights = pending then
+            kWr32 (epMeta req) epMoveRights 1
+            kWr32 (epMeta rep) epMoveRights 2
+            tx <- epIdentity requestRing first
+            rx <- epIdentity replyRing (first + 1)
+    struct (tx * 1L<sendendpoint>, rx * 1L<recvendpoint>)
+
+let endpointAccept (via: RecvEndpoint) requestRing replyRing =
+    spinLockK ringTabLock
+    let carrier = epAuthorized (int64 via) epRecv epReceiver
+    let result =
+        if kIsNull carrier || kRd32 (epMeta carrier) epRecordGrant = -requestRing then
+            struct (0L<sendendpoint>, 0L<recvendpoint>)
+        else epAcceptLocked carrier requestRing replyRing
+    spinUnlockK ringTabLock
+    result
+
+let endpointTrySend4 tx a b c d = epTrySend4 tx 0 a b c d
+let endpointTrySend4To tx expectedSerial a b c d =
+    if expectedSerial <= 0 then ENDPOINT_CLOSED else epTrySend4 tx expectedSerial a b c d
 
 let endpointTrySendBytesTo (tx: SendEndpoint) expectedSerial (payload: KPtr) (length: int<bytes>) =
     if expectedSerial <= 0 || length <= 0<bytes> || length > 64<bytes> || kIsNull ringTab then ENDPOINT_CLOSED
@@ -2437,40 +2472,65 @@ let endpointTrySendRecordBufTo tx expectedSerial payload length h =
                 if not (kIsNull e) && not (bufIsPrivate e) && bufHeldBy e (bufMe ()) &&
                    epWriteBytes m payload length = 1 then
                     bufRcAdd e 1
-                    kWr32 meta epRecordGrant h
-                    kWr32 meta epRecordEnd (ringHdr m).Head
+                    epAttachRecord m h
                     result <- 1
                 ipcUnlock bufLock
         spinUnlockK ringTabLock
         result
 
 // Only the kernel's saved handle conveys a reference, never the payload.
-let endpointReadRecordBuf (rx: RecvEndpoint) payload length =
-    if not (epRecordValid length) then struct (ENDPOINT_CLOSED, 0)
+let private epReadRecordBuf (rx: RecvEndpoint) expectedSerial payload length =
+    if not (epRecordValid length) then struct (ENDPOINT_CLOSED, 0, 0L<sendendpoint>, 0L<recvendpoint>)
     else
         spinLockK ringTabLock
         let m = epAuthorized (int64 rx) epRecv epReceiver
         let mutable status = ENDPOINT_CLOSED
         let mutable grant = 0
-        if not (kIsNull m) then
+        let mutable tx = 0L<sendendpoint>
+        let mutable input = 0L<recvendpoint>
+        if not (kIsNull m) && (expectedSerial = 0 || kRd32 (epMeta m) epSender = expectedSerial) then
             let meta = epMeta m
             let h = kRd32 meta epRecordGrant
             let r = ringHdr m
             if h = 0 then status <- epReadBody m payload length
             elif ((r.Tail + length / 4<bytes>) &&& (r.Cap - 1)) = kRd32 meta epRecordEnd then
-                status <- epReadBody m payload length
-                if status = 1 then
-                    ipcLock bufLock
-                    let e = bufCheck h
-                    let a = if kIsNull payload then kptrNull else bufHGet e (bufMe ()) bufHeldKey
-                    if kIsNull a then bufRcDec e
-                    else
-                        bufHSetHeld a (bufHeld a + 1)
-                        grant <- h
-                    kWr32 meta epRecordGrant 0
-                    ipcUnlock bufLock
+                if h > 0 then
+                    status <- epReadBody m payload length
+                    if status = 1 then
+                        ipcLock bufLock
+                        let e = bufCheck h
+                        let a = if kIsNull payload then kptrNull else bufHGet e (bufMe ()) bufHeldKey
+                        if kIsNull a then
+                            bufRcDec e
+                            if not (kIsNull payload) then status <- 0
+                        else
+                            bufHSetHeld a (bufHeld a + 1)
+                            grant <- h
+                        kWr32 meta epRecordGrant 0
+                        ipcUnlock bufLock
+                elif expectedSerial > 0 && length >= 20<bytes> then
+                    // Read the trailer even on an allocation miss. Only this
+                    // record can claim the pending pair; the caller closes
+                    // accepted tickets when dropping the frame.
+                    let last = kRd32 meta epRecordEnd
+                    let requests = ringSlotRead m ((last - 2) &&& (r.Cap - 1))
+                    let replies = ringSlotRead m ((last - 1) &&& (r.Cap - 1))
+                    if requests = -h && epReadBody m payload length = 1 then
+                        let struct (send, receive) = epAcceptLocked m requests replies
+                        kWr32 meta epRecordGrant 0
+                        tx <- send
+                        input <- receive
+                        status <- if send = 0L<sendendpoint> then 0 else 1
         spinUnlockK ringTabLock
-        struct (status, grant)
+        struct (status, grant, tx, input)
+
+let endpointReadRecordBuf rx payload length =
+    let struct (status, grant, _, _) = epReadRecordBuf rx 0 payload length
+    struct (status, grant)
+
+let internal endpointReadAttachedRecordFrom rx expectedSerial payload length =
+    if expectedSerial <= 0 then struct (ENDPOINT_CLOSED, 0, 0L<sendendpoint>, 0L<recvendpoint>)
+    else epReadRecordBuf rx expectedSerial payload length
 
 // Move my reference to proc (it must bufTake it). 1 = given.
 let bufGiveTo (h: int) (ser: int) : int =
@@ -2665,10 +2725,10 @@ let private epDisposeLocked idx m =
     let meta = epMeta m
     let flags = kRd32 meta epResources
     let grant = kRd32 meta epRecordGrant
-    if grant <> 0 || flags &&& (epFrozen ||| epRegions) <> 0 then
+    if grant > 0 || flags &&& (epFrozen ||| epRegions) <> 0 then
         let channel = epIdentity ((kRd32 (ringEnt idx) ringEntGen <<< 16) ||| idx) (kRd32 meta epCtl)
         ipcLock bufLock
-        if grant <> 0 then bufRcDec (bufCheck grant)
+        if grant > 0 then bufRcDec (bufCheck grant)
         if flags &&& epFrozen <> 0 then
             let key = frozenChannelKey channel
             for i = 1 to bufNextIdx - 1 do
@@ -2754,8 +2814,16 @@ let endpointTryRecv (rx: RecvEndpoint) =
         let rc =
             if kIsNull m then ENDPOINT_CLOSED
             else
-                let value = ringTryReadMem m
-                if value = -1 then epEmpty token m else value
+                let meta = epMeta m
+                if kRd32 meta epRecordGrant <> 0 then
+                    let marker = kRd32 meta epRecordEnd
+                    if marker >= 0 then ENDPOINT_CLOSED
+                    else
+                        kWr32 meta epRecordEnd (~~~marker)
+                        ringTryReadMem m
+                else
+                    let value = ringTryReadMem m
+                    if value = -1 then epEmpty token m else value
         spinUnlockK ringTabLock
         rc
 
@@ -2768,7 +2836,7 @@ let private epTryReadWords (rx: RecvEndpoint) n =
         spinLockK ringTabLock
         let m = epAuthorized token epRecv epReceiver
         let words =
-            if kIsNull m then struct (ENDPOINT_CLOSED, 0, 0, 0, 0)
+            if kIsNull m || kRd32 (epMeta m) epRecordGrant <> 0 then struct (ENDPOINT_CLOSED, 0, 0, 0, 0)
             elif ringUsedMem m < n then struct (epEmpty token m, 0, 0, 0, 0)
             else
                 let mutable r = ringHdr m

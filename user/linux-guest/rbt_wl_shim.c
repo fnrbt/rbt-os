@@ -30,6 +30,7 @@
 
 #define RBT_WL_MAX_PENDING_FDS  32u
 #define RBT_WL_MAX_SURFACES     64u
+#define RBT_WL_MAX_BUFFERS      256u
 #define RBT_WL_MAX_SHADOW_BYTES (16u * 1024u * 1024u)
 #define RBT_WL_WIRE_BUF_CAP     (1024u * 1024u)
 #define RBT_WL_IO_BUF_SIZE      (64u * 1024u)
@@ -128,6 +129,8 @@ typedef struct rbt_wl_pool {
     bool     active;
     bool     is_pipe;
     bool     has_synced;
+    bool     destroy_pending;
+    size_t   buffers;
     uint32_t pool_id;
     uint32_t size;
     int      fd;
@@ -150,6 +153,11 @@ typedef struct rbt_wl_conn {
     uint32_t       surfaces[RBT_WL_MAX_SURFACES];
     size_t         surface_count;
     rbt_wl_pool_t  pools[RBT_WL_MAX_POOLS];
+    struct {
+        uint32_t id;
+        rbt_wl_pool_t *pool;
+    } buffers[RBT_WL_MAX_BUFFERS];
+    size_t buffer_count;
     int            pending_fds[RBT_WL_MAX_PENDING_FDS];
     size_t         pending_head;
     size_t         pending_count;
@@ -333,6 +341,8 @@ static void rbt_wl_free_pool(rbt_wl_pool_t *p) {
     p->size = 0u;
     p->is_pipe = false;
     p->has_synced = false;
+    p->destroy_pending = false;
+    p->buffers = 0;
     p->active = false;
 }
 
@@ -673,7 +683,7 @@ static int rbt_wl_handle_pool_create_buffer(rbt_wl_conn_t *c, rbt_wl_pool_t *p,
     uint64_t span;
     uint64_t end;
 
-    if (msg_size != 32u) {
+    if (msg_size != 32u || c->buffer_count == RBT_WL_MAX_BUFFERS) {
         return -1;
     }
     offset = (int32_t)rbt_get_le32(msg + 12);
@@ -692,17 +702,22 @@ static int rbt_wl_handle_pool_create_buffer(rbt_wl_conn_t *c, rbt_wl_pool_t *p,
                                (uint32_t)span) != 0) {
         return -1;
     }
+    c->buffers[c->buffer_count].id = rbt_get_le32(msg + 8);
+    c->buffers[c->buffer_count++].pool = p;
+    p->buffers++;
     return rbt_wl_send_frame(c->host_fd, RBT_WL_FRAME_WIRE, msg, msg_size);
 }
 
-static int rbt_wl_handle_pool_destroy(rbt_wl_conn_t *c, rbt_wl_pool_t *p,
-                                      const uint8_t *msg, uint32_t msg_size) {
+/* wl_buffer retains the mapping even after wl_shm_pool.destroy. Defer the
+ * wire destroy too, so delete_id cannot recycle this RWL1 pool identifier
+ * while commits still need to mirror changes from its fd. */
+static int rbt_wl_destroy_pool(rbt_wl_conn_t *c, rbt_wl_pool_t *p) {
     uint8_t payload[RBT_WL_SHM_CLOSE_SIZE];
     uint32_t pool_id = p->pool_id;
-    if (msg_size != 8u) {
-        return -1;
-    }
-    if (rbt_wl_send_frame(c->host_fd, RBT_WL_FRAME_WIRE, msg, msg_size) != 0) {
+    uint8_t msg[8];
+    rbt_put_le32(msg, pool_id);
+    rbt_put_le32(msg + 4, (8u << 16) | WL_SHM_POOL_OP_DESTROY);
+    if (rbt_wl_send_frame(c->host_fd, RBT_WL_FRAME_WIRE, msg, sizeof(msg)) != 0) {
         return -1;
     }
     if (rbt_wl_encode_shm_close(payload, pool_id) != RBT_PROTO_OK) {
@@ -877,14 +892,27 @@ static int rbt_wl_process_message(rbt_wl_conn_t *c, const uint8_t *msg,
 
     pool = rbt_wl_find_pool(c, obj_id);
     if (pool != NULL) {
+        if (pool->destroy_pending) return -1;
         if (opcode == WL_SHM_POOL_OP_CREATE_BUFFER) {
             return rbt_wl_handle_pool_create_buffer(c, pool, msg, msg_size);
         }
         if (opcode == WL_SHM_POOL_OP_DESTROY) {
-            return rbt_wl_handle_pool_destroy(c, pool, msg, msg_size);
+            if (msg_size != 8u) return -1;
+            pool->destroy_pending = true;
+            return pool->buffers ? 0 : rbt_wl_destroy_pool(c, pool);
         }
         if (opcode == WL_SHM_POOL_OP_RESIZE) {
             return rbt_wl_handle_pool_resize(c, pool, msg, msg_size);
+        }
+    }
+    if (opcode == 0u && msg_size == 8u) { /* wl_buffer.destroy */
+        for (size_t i = 0; i < c->buffer_count; i++) {
+            if (c->buffers[i].id != obj_id) continue;
+            pool = c->buffers[i].pool;
+            c->buffers[i] = c->buffers[--c->buffer_count];
+            pool->buffers--;
+            if (rbt_wl_send_frame(c->host_fd, RBT_WL_FRAME_WIRE, msg, msg_size)) return -1;
+            return !pool->buffers && pool->destroy_pending ? rbt_wl_destroy_pool(c, pool) : 0;
         }
     }
 
@@ -1239,13 +1267,15 @@ static int rbt_wl_connect_host_vsock(uint32_t cid, uint32_t port) {
     return fd;
 }
 
-static int rbt_wl_listen_unix(const char *path) {
+static int rbt_wl_listen_unix(const char *path, bool replace) {
     struct sockaddr_un sun;
     int fd;
     if (!path || strlen(path) >= sizeof(sun.sun_path)) {
         return -1;
     }
-    (void)unlink(path);
+    if (replace) {
+        (void)unlink(path);
+    }
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
@@ -1291,6 +1321,7 @@ int main(int argc, char **argv) {
     uint32_t vsock_cid = RBT_VSOCK_CID_HOST;
     uint32_t vsock_port = RBT_WL_VSOCK_PORT;
     bool once = false;
+    bool notify = false;
     int listen_fd;
     int i;
 
@@ -1309,24 +1340,31 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "rbt_wl_shim: invalid --vsock-port\n");
                 return 2;
             }
+        } else if (strcmp(argv[i], "--ready-stdout") == 0) {
+            notify = true;
         } else if (strcmp(argv[i], "--once") == 0) {
             once = true;
         } else {
             fprintf(stderr,
                     "usage: %s [--listen PATH] [--host-unix PATH | "
-                    "--vsock-cid N --vsock-port N] [--once]\n",
+                    "--vsock-cid N --vsock-port N] [--once] [--ready-stdout]\n",
                     argv[0]);
             return 2;
         }
     }
 
-    listen_fd = rbt_wl_listen_unix(listen_path);
+    listen_fd = rbt_wl_listen_unix(listen_path, !notify);
     if (listen_fd < 0) {
         fprintf(stderr, "rbt_wl_shim: listen(%s) failed: %s\n",
                 listen_path, strerror(errno));
         return 1;
     }
 
+    /* A supervised launch must not race bind() or replace a live session. */
+    if (notify && write(STDOUT_FILENO, "1", 1) != 1) {
+        (void)unlink(listen_path);
+        return 1;
+    }
     if (!once) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));

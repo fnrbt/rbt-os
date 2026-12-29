@@ -14,9 +14,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <drm/i915_drm.h>
+#include <linux/sync_file.h>
 
 static int fd;
 static int failures;
+static int hang_strict; /* "hang-strict": t_hang also checks fence error, innocent stats and context destruction */
 static uint64_t obj_extra; /* extra exec_object2 flags for non-batch objects (e.g. EXEC_OBJECT_ASYNC) */
 
 #define MI_NOOP 0u
@@ -289,6 +291,14 @@ static void t_blit(void) {
     bo_free(&bb); bo_free(&src); bo_free(&tmp); bo_free(&tmp2); bo_free(&dst);
 }
 
+/* Kernel log marker: linux_verdict.py --allow-hang FILE accepts a hang only
+ * between "igt: begin E" and "igt: end E rc=N". */
+static void kmsg(const char *s) {
+    int k = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (k < 0 || write(k, s, strlen(s)) < 0) printf("gemtest: /dev/kmsg errno %d\n", errno);
+    if (k >= 0) close(k);
+}
+
 /* gem_reset_stats / hang: a non-preemptible spinner is reset by i915 (preempt timeout /
  * heartbeat), its fence errors, the innocent context's work still completes. */
 static void t_hang(void) {
@@ -312,15 +322,24 @@ static void t_hang(void) {
     int r2 = exec(o2, 2, I915_EXEC_RENDER, 0, NULL);
     struct pollfd p = { .fd = f, .events = POLLIN };
     int pr = f >= 0 ? poll(&p, 1, 20000) : -1;
+    /* poll only says "signaled"; the sync_file status tells success (1) from error (< 0) */
+    struct sync_file_info si = { .num_fences = 0 };
+    int sr = f < 0 ? -EBADF : ioctl(f, SYNC_IOC_FILE_INFO, &si) ? -errno : 0;
     double secs = (now_ns() - t0) / 1e9;
     int w2 = wait_bo(&bb2, 10000000000ll);
     struct drm_i915_reset_stats rs = { .ctx_id = c.ctx_id };
     int rr = ioctl(fd, DRM_IOCTL_I915_GET_RESET_STATS, &rs);
     struct drm_i915_reset_stats rs0 = { .ctx_id = 0 };
-    ioctl(fd, DRM_IOCTL_I915_GET_RESET_STATS, &rs0);
+    int rr0 = ioctl(fd, DRM_IOCTL_I915_GET_RESET_STATS, &rs0) ? -errno : 0;
     result("hang-reset@rcs0", !r && !r2 && started && pr == 1 && w2 == 0 && idata.map[0] == 0x1A && rr == 0 && rs.batch_active >= 1,
            "exec=%d started=%d fence-poll=%d after %.2fs innocent=0x%x wait=%d stats: guilty active=%u pending=%u, default ctx active=%u pending=%u",
            r, started, pr, secs, idata.map[0], w2, rs.batch_active, rs.batch_pending, rs0.batch_active, rs0.batch_pending);
+    if (hang_strict) {
+        result("hang-fence-error@rcs0", pr == 1 && sr == 0 && si.status < 0, "poll=%d ioctl=%d status=%d fences=%u",
+               pr, sr, si.status, si.num_fences);
+        result("hang-innocent-stats@rcs0", rr0 == 0 && rs0.batch_active == 0 && rs0.batch_pending == 0,
+               "ioctl=%d active=%u pending=%u", rr0, rs0.batch_active, rs0.batch_pending);
+    }
     if (f >= 0) close(f);
     /* engine still works after the reset */
     d[3] = 0x2B;
@@ -328,7 +347,13 @@ static void t_hang(void) {
     w2 = r2 ? r2 : wait_bo(&bb2, 3000000000ll);
     result("after-reset@rcs0", !r2 && !w2 && idata.map[0] == 0x2B, "exec=%d wait=%d got=0x%x", r2, w2, idata.map[0]);
     struct drm_i915_gem_context_destroy dd = { .ctx_id = c.ctx_id };
-    ioctl(fd, DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, &dd);
+    int dr = ioctl(fd, DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, &dd) ? -errno : 0;
+    if (hang_strict) {
+        /* the id must be gone, not merely the ioctl accepted */
+        struct drm_i915_reset_stats gone = { .ctx_id = c.ctx_id };
+        int gr = ioctl(fd, DRM_IOCTL_I915_GET_RESET_STATS, &gone) ? -errno : 0;
+        result("hang-context-destroy@rcs0", dr == 0 && gr == -ENOENT, "destroy=%d lookup=%d (want %d)", dr, gr, -ENOENT);
+    }
     bo_free(&bb); bo_free(&bb2); bo_free(&data); bo_free(&idata);
 }
 
@@ -470,8 +495,15 @@ int main(int argc, char **argv) {
         { "basic", t_basic }, { "store", t_store }, { "nop", t_nop }, { "math", t_math }, { "ctx", t_ctx },
         { "fence", t_fence }, { "blit", t_blit }, { "compute", t_compute }, { "fence-detile", t_fence_detile }, { "compute-gkp", t_compute_gkp }, { "hang", t_hang },
     };
+    hang_strict = strstr(only, "hang-strict") != NULL;
     for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++)
-        if (!*only || strstr(only, T[i].n)) { printf("GEMTEST-BEGIN %s\n", T[i].n); fflush(stdout); T[i].f(); }
+        if (!*only || strstr(only, T[i].n)) {
+            int window = hang_strict && T[i].f == t_hang;
+            printf("GEMTEST-BEGIN %s\n", T[i].n); fflush(stdout);
+            if (window) kmsg("igt: begin gemtest@hang\n");
+            T[i].f();
+            if (window) kmsg(failures ? "igt: end gemtest@hang rc=1\n" : "igt: end gemtest@hang rc=0\n");
+        }
     printf("GEMTEST-END failures=%d\n", failures);
     return failures ? 1 : 0;
 }

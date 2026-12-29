@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read text back from a screenshot of the OS console (track J).
 
-The OS draws text with the 8x16 font in os/font.fs (fontGlyphs, MSB = left
+The OS draws text with the 8x16 font in lib/graphics/font.fs (fontGlyphs, MSB = left
 pixel).  Each 8x16 cell of the given grid is matched against every glyph:
 a pixel is "on" when it differs from the background colour.  Unknown cells
 print as '?', blank cells as ' '.
@@ -35,7 +35,7 @@ def main():
     img = Image.open(sys.argv[1]).convert("RGB")
     x0, y0, cols, rows = (int(v) for v in sys.argv[2:6])
     bg = int(sys.argv[6], 16) if len(sys.argv) > 6 else 0
-    font = sys.argv[7] if len(sys.argv) > 7 else str(Path(__file__).resolve().parent.parent / "os" / "font.fs")
+    font = sys.argv[7] if len(sys.argv) > 7 else str(Path(__file__).resolve().parent.parent / "lib/graphics/font.fs")
     glyphs = load_font(font)
     bg_rgb = ((bg >> 16) & 255, (bg >> 8) & 255, bg & 255)
     px = img.load()

@@ -1,4 +1,4 @@
-# Generates os/enc_proto.fs: encoder service + recorder messages (track E,
+# Generates lib/protocols/enc_proto.fs: encoder service + recorder messages (track E,
 # kinds 0x0D00-0x0DFF in K's registry) as [<Struct>] records with the K3
 # message header mirrored by hand (same scheme as J's comp_proto.fs).
 import sys

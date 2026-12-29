@@ -10,7 +10,7 @@ R=$(cd "$D/../.." && pwd)
 W=$(realpath -m "$1")
 case $2 in
     --files-from)
-        list=$(bash "$R/scripts/os_files.sh" "$3")
+        list=$(bash "$R/scripts/os_files.sh" --compile "$W/contracts" "$3")
         [[ -n $list ]] || { echo "FAIL: empty manifest $3" >&2; exit 1; }
         sources=("$R/os/rbt_prelude.fs")
         SRC_ROOT=$(dirname "$(realpath -e "$R/os")")

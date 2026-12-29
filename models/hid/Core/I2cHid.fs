@@ -99,6 +99,7 @@ type I2cHidDevice(cfg: I2cHidConfig, fn: IHidFunction, clock: IClock, irq: IIrqL
     let mutable idleRate = 0
     let mutable protocol = 1        // report protocol
     let mutable irqLevel = false
+    let mutable nackNextInput = false   // one-shot fault, see takeInputNack
     let updateIrq () =
         let l = queue.Count > 0
         if l <> irqLevel then
@@ -252,6 +253,19 @@ type I2cHidDevice(cfg: I2cHidConfig, fn: IHidFunction, clock: IClock, irq: IIrqL
                     let id = if data.Length > 0 && desc.Reports |> List.exists (fun r -> r.Kind = ReportKind.Output && r.ReportId <> 0) then int data.[0] else 0
                     fn.SetReport(ReportKind.Output, id, data)
 
+    /// Fault injection: true when this read's address byte must be NACKed.
+    /// Fires only on a plain input read (no register write or earlier read in
+    /// the transaction) with a real report at the queue head; a bare length
+    /// word is the reset-complete response and leaves the fault armed.
+    /// The bus sends no Stop after an address NACK, so nothing else may change.
+    let takeInputNack () =
+        if nackNextInput && not wroteThisTxn && not reading && not inReset
+           && queue.Count > 0 && queue.Peek().Length > 2 then
+            nackNextInput <- false
+            log "fault: input address NACK"
+            true
+        else false
+
     do fn.Attach enqueue
 
     member _.Stats = stats
@@ -274,30 +288,36 @@ type I2cHidDevice(cfg: I2cHidConfig, fn: IHidFunction, clock: IClock, irq: IIrqL
     member _.QueueTestReport(report: byte[]) =
         enqueue report
         updateIrq ()
+    /// Arm a one-shot fault: the next plain input read that would carry a real
+    /// report gets an address NACK.  The report stays queued and the interrupt
+    /// stays asserted, so a retry reads it.
+    member _.NackNextInput() = nackNextInput <- true
 
     interface II2cTarget with
         member _.Address = cfg.Address
         member _.Name = cfg.Name
         member _.Start(read) =
-            if read then
-                if wroteThisTxn then
-                    let src, isInput = readSourceAfterWrite ()
-                    inputRead <- isInput
-                    rsrc <- src
-                else
-                    inputRead <- true
-                    rsrc <- [||]
-                if inputRead then
-                    sentReport <- (if queue.Count > 0 then queue.Peek() else null)
-                    rsrc <- (if isNull sentReport then le16 0 else sentReport)
-                    stats.InputReads <- stats.InputReads + 1
-                rpos <- 0
-                reading <- true
+            if read && takeInputNack () then false
             else
-                wbuf.Clear()
-                wroteThisTxn <- true
-                reading <- false
-            true
+                if read then
+                    if wroteThisTxn then
+                        let src, isInput = readSourceAfterWrite ()
+                        inputRead <- isInput
+                        rsrc <- src
+                    else
+                        inputRead <- true
+                        rsrc <- [||]
+                    if inputRead then
+                        sentReport <- (if queue.Count > 0 then queue.Peek() else null)
+                        rsrc <- (if isNull sentReport then le16 0 else sentReport)
+                        stats.InputReads <- stats.InputReads + 1
+                    rpos <- 0
+                    reading <- true
+                else
+                    wbuf.Clear()
+                    wroteThisTxn <- true
+                    reading <- false
+                true
         member _.Write(b) =
             wbuf.Add b
             true

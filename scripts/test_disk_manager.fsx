@@ -1,12 +1,12 @@
 #load "../os/cap_rpc.fs"
-#load "../os/block_lease.fs"
-#load "../os/block_pool.fs"
+#load "../services/storage/block_lease.fs"
+#load "../services/storage/block_pool.fs"
 #load "../os/user_process.fs"
 #load "../os/shm.fs"
 #load "../os/chan.fs"
-#load "../os/block_cap.fs"
-#load "../os/disk_part.fs"
-#load "../os/disk_admin.fs"
+#load "../services/storage/block_cap.fs"
+#load "../lib/storage/disk_part.fs"
+#load "../services/storage/disk_admin.fs"
 
 open System
 open System.Diagnostics

@@ -89,6 +89,7 @@ echo "os-kvm: host $(hostname) smp=$SMP mem=$MEMORY timeout=${TIMEOUT}s qemu=$("
 extra=(-fw_cfg name=opt/fsc/boot-tests,string=1)
 if [[ ${OS_KVM_USER_DIVIDE:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/user-divide,string=1); fi
 if [[ ${OS_KVM_COMPONENTS:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/components,string=1); fi
+if [[ ${OS_KVM_USER_PROCESS:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/user-process-probe,string=1); fi
 if [[ -n ${OS_KVM_DINAH:-} ]]; then
     extra+=(-fw_cfg name=opt/fsc/dinah,file="$OS_KVM_DINAH/dinah.elf"
             -fw_cfg name=opt/fsc/dinah-unit,file="$OS_KVM_DINAH/counters.dnu"

@@ -886,6 +886,96 @@ let private testKblLinuxRings () =
     checkEq "KBL null draws fetch vertices but form no triangles" (2u, 0u) (h.R32 0x2310, h.R32 0x2318)
     checkEq "KBL secure batch state uses GGTT" 0u (h.R32 0x4094)
 
+// Execute the OS batch, including the actual SIMD8 ISA, on the KBL model.
+let testKblDesktop () =
+    let r = GtRig("kbl")
+    let b = struct (r.Ram, 32 * 4096)
+    let pos = [| 0 |]
+    let source x y = 0xFF000000u ||| uint32 (x * 0x10000 + y * 256 + 255)
+    for y = 0 to 11 do
+        for x = 0 to 15 do
+            r.VaPut (0x10000 + y*64 + x*4) (source x y)
+            r.VaPut (0x11000 + y*64 + x*4) (if x = 2 then 0u else 0x80800000u)
+    gt9FrameBegin pos b 0L 0x12000L 12 10 64 4
+    gt9FrameQuad pos b 0 0L 0 0 0 0 0 12 10 0xFF334455 false
+    gt9FrameQuad pos b 1 0x10000L 64 3 1 1 3 9 6 0 false
+    gt9FrameQuad pos b 2 0x11000L 64 1 2 4 1 7 7 0 true
+    gt9FrameQuad pos b 3 0x10000L 64 8 4 7 7 3 2 0 false
+    gt9FrameEnd pos b
+    kblImage r 0x2000 3 8
+        [| 0x18800101u;uint32 gt9Commands;0u;MI_NOOP
+           0x7A000004u;0x01104080u;r.Ga 11;0u;17u;0u;MI_USER_INT;MI_NOOP |]
+    kblSubmit r 0x2000
+    checkEq "KBL desktop fence" 17u (r.Get 11 0)
+    let fade c = ((c &&& 255u) * 127u + 127u) / 255u
+    for y = 0 to 9 do
+        for x = 0 to 15 do
+            let bg =
+                if x >= 12 then 0u
+                elif x >= 1 && x < 10 && y >= 3 && y < 9 then source (x+2) (y-2)
+                else 0xFF334455u
+            let expected =
+                if x >= 7 && x < 10 && y >= 7 && y < 9 then source (x+1) (y-3)
+                elif x >= 4 && x <> 5 && x < 11 && y >= 1 && y < 8 then
+                    0xFF800000u + (fade (bg >>> 16) <<< 16) + (fade (bg >>> 8) <<< 8) + fade bg
+                else bg
+            checkEq $"KBL textured source-over ({x},{y})" expected (r.VaGet (0x12000 + y*64 + x*4))
+
+    // Pipeline selection and state bases belong to the logical context. Run
+    // another LRCA in GPGPU mode with different bases, sharing the PPGTT.
+    let place a words = Array.iteri (fun i w -> r.VaPut (a + 4*i) w) words
+    place 0x14000
+        [| 0x69040302u
+           0x61010011u;1u;0u;0u;0x8001u;0u;0x8001u;0u;1u;0u;0x4001u;0u
+           0xFFFFF001u;0xFFFFF001u;0xFFFFF001u;0xFFFFF001u;1u;0u;0u;MI_BBE |]
+    kblImage r 0x2000 5 9
+        [| 0x18800101u;0x14000u;0u;MI_NOOP
+           0x7A000004u;0x01104080u;r.Ga 11 ||| 8u;0u;21u;0u;MI_USER_INT;MI_NOOP |]
+    for v in [0u; 0u; 0x45678u; r.Ga 4 ||| 0x11Du] do r.H.W32(0x2230, v)
+    r.Run 100_000L
+    checkEq "KBL compute context fence" (0u, 21u) (r.H.R32 0x20B0, r.Get 11 2)
+
+    // Resume the desktop context from its saved head. The new batch only
+    // invalidates caches and repeats the last quad: the pipeline, bases,
+    // shader, bindings and vertices all come from the retained state.
+    let fresh x y = 0xFF13A000u ||| uint32 (y*16 + x)
+    for y = 0 to 11 do
+        for x = 0 to 15 do
+            r.VaPut (0x10000 + y*64 + x*4) (fresh x y)
+            r.VaPut (0x12000 + y*64 + x*4) 0u
+    place 0x13000
+        [| 0x7A000004u;0x00100C04u;0u;0u;0u;0u
+           0x7B000005u;0u;4u;12u;1u;0u;0u;MI_BBE |]
+    [| 0x18800101u;0x13000u;0u;MI_NOOP
+       0x7A000004u;0x01104080u;r.Ga 11;0u;19u;0u;MI_USER_INT;MI_NOOP |]
+    |> Array.iteri (fun i w -> r.Put 8 (12 + i) w)
+    r.Put 3 3 0x00090008u // the image is now valid: clear restore inhibit
+    r.Put 3 7 96u
+    kblSubmit r 0x2000
+    checkEq "KBL desktop context resumes after compute" (0u, 19u) (r.H.R32 0x20B0, r.Get 11 0)
+    for y = 0 to 9 do
+        for x = 0 to 15 do
+            let expected = if x >= 7 && x < 10 && y >= 7 && y < 9 then fresh (x+1) (y-3) else 0u
+            checkEq $"KBL resumed draw ({x},{y})" expected (r.VaGet (0x12000 + y*64 + x*4))
+
+    // Reuse dirty state and reach the last binding-table pointer, PS and
+    // vertices. A one-pixel damage strip must not update adjacent pixels.
+    let edge = GtRig("kbl")
+    System.Array.Fill(edge.Ram, 0xCDuy, 32 * 4096, gt9BatchBytes)
+    let batch = struct (edge.Ram, 32 * 4096)
+    edge.VaPut 0x10040 0x40004000u
+    gt9FrameBegin pos batch 0L 0x12000L 3 1 64 gt9MaxQuads
+    for i = 0 to gt9MaxQuads - 2 do
+        gt9FrameQuad pos batch i 0L 0 0 0 0 0 3 1 0xFF0000FF false
+    gt9FrameQuad pos batch (gt9MaxQuads - 1) 0x10040L 4 0 0 1 0 1 1 0 true
+    gt9FrameEnd pos batch
+    kblImage edge 0x2000 3 8
+        [| 0x18800101u;uint32 gt9Commands;0u;MI_NOOP
+           0x7A000004u;0x01104080u;edge.Ga 11;0u;18u;0u;MI_USER_INT;MI_NOOP |]
+    kblSubmit edge 0x2000
+    checkEq "KBL last quad over dirty batch" (18u, 0xFF0000FFu, 0xFF0040BFu, 0xFF0000FFu)
+        (edge.Get 11 0, edge.VaGet 0x12000, edge.VaGet 0x12004, edge.VaGet 0x12008)
+
 let testKblCompute () =
     let r = GtRig("kbl")
     // Intel iga64 1.1.0 -p=9: SIMD16 SENDS untyped write BTI 0,
@@ -924,6 +1014,94 @@ let testKblCompute () =
     r.VaPut 0x1004 0x61010014u
     kblSubmit r 0x2000
     checkEq "Gen12 SBA rejected before RCS fence" (1u, 0u) (r.H.R32 0x20B0, r.Get 11 0)
+
+let testIntelWalkerMasks () =
+    let r = GtRig("kbl")
+    let mem = Ppgtt.GtMem(r.H.Model.State)
+    let st = Compute.CsState()
+    st.InstructionBase <- 0x4000UL
+    st.SurfaceStateBase <- 0x8000UL
+    st.Idds <- [|0u;0u;0u;0u;0x400u;0x10000u;1u;0u|]
+    st.Curbe <- Array.zeroCreate 32
+    // SIMD8: generate UW lane IDs, widen, address by lane*4, store lane ID.
+    [| 0x00600001u;0x2080364Cu;0u;0x76543210u
+       0x00600001u;0x20401208u;0x008D0080u;0u
+       0x00600009u;0x20600208u;0x068D0040u;2u
+       0x0C600033u;0x00002010u;0x61u;0x02026E00u
+       0x00600001u;0x2FE0020Cu;0x008D0000u;0u
+       0x07600031u;0x20000204u;0x06000FE0u;0x82000010u |]
+    |> Array.iteri (fun i w -> r.VaPut (0x4000+4*i) w)
+    gtcSurfBuffer (struct(r.Ram,32*4096+0x8000)) 0x10000L 32
+    for i in 0..8 do r.VaPut (0x10000+4*i) 0xDEADu
+    let cmd = [|0x7105000Du;0u;0u;0u;0u;0u;0u;1u;0u;0u;1u;0u;1u;0xFFFFFF55u;0xFFFFFF33u|]
+    let run n = Compute.walker true st mem (Ppgtt.Ppgtt 0x2000C000UL) cmd n (fun _ -> 0u) failwith
+    let reject label n =
+        match run n with
+        | Compute.Unsupported _ -> checkEq label 0L st.Groups
+        | other -> failwithf "%s: %A" label other
+    reject "short walker packet rejected" 14
+    cmd.[4] <- 3u <<< 30
+    reject "reserved walker SIMD rejected" 15
+    cmd.[4] <- 1u
+    reject "thread count mismatch rejected" 15
+    cmd.[4] <- 0u
+    st.Idds.[5] <- 2u <<< 16
+    reject "short per-thread CURBE rejected" 15
+    st.Idds.[5] <- 1u <<< 16
+    match run 15 with
+    | Compute.Done _ -> ()
+    | other -> failwithf "SIMD8: %A" other
+    for i in 0..8 do
+        checkEq $"SIMD8 right/bottom intersection lane {i}" (if i=0 || i=4 then uint32 i else 0xDEADu) (r.VaGet (0x10000+4*i))
+
+let testIntelIndexed () =
+    for legacy,pkg in [true,gtIndexed900; false,gtIndexed1200] do
+        let r = if legacy then GtRig("kbl") else GtRig()
+        let ptr va = struct(r.Ram,32*4096+va)
+        let label = if legacy then "KBL" else "ADL"
+        checkEq $"{label} trusted package" 1 (gkpCheck legacy pkg)
+        checkEq $"{label} wrong ISA rejected" 0 (gkpCheck (not legacy) pkg)
+        let malformed = Array.copy pkg
+        malformed.[gkpHIsaBytes] <- 0xFFFFFFF0L
+        malformed.[gkpHChecksum] <- int64 (uint32 (gkpFnv malformed malformed.Length))
+        checkEq $"{label} corrupt ISA extent rejected" 0 (gkpCheck legacy malformed)
+        let va b = 0x20040+4096*b
+        let put b i w = r.VaPut (va b+4*i) w
+        for i = 0 to 63 do
+            put 0 i 0xff0000ffu
+            put 1 i 0x3f800000u
+        [| for z in [0.25f;0.75f] do
+               for x,y in [1.f,-1.f; -1.f,1.f; -1.f,-1.f] do
+                   yield! [|x;y;z;1.f;(if z>0.5f then 1.f else (x+1.f)/2.f);0.5f|] |]
+        |> Array.iteri (fun i f -> put 2 i (BitConverter.SingleToUInt32Bits f))
+        [|0x00020063u;0x00010000u;0x00030005u;0x00630004u|] |> Array.iteri (put 3)
+        put 4 0 0x800000ffu; put 4 1 0x8000ff00u
+        let state = ptr 0x10000
+        [|256;256;144;16;8|] |> Array.iteri (fun b bytes ->
+            let off = gtcSsOff + 64*b
+            gtcSurfBuffer (kAdd state (off*1<bytes>)) (int64 (va b)) bytes
+            kWr32 state ((gtcBtOff+4*b)*1<bytes>) off)
+        gkpCopy pkg (gkpDw pkg gkpHIsaOff) (gkpDw pkg gkpHIsaBytes) (ptr 0x4000)
+        let curbe = gtcComputeState state pkg
+        gtcBuildBatch (ptr 0x1000) pkg 0x10000L 0x4000L 1 1 1 curbe |> ignore
+        if legacy then
+            kblImage r 0x2000 3 8
+                [| 0x18800101u;0x1000u;0u;MI_NOOP;0x7A000004u;0x01104080u;r.Ga 11;0u;17u;0u;MI_USER_INT;MI_NOOP |]
+            kblSubmit r 0x2000
+        else
+            let ring = Array.concat [bbStart true 0x1000u; [|MI_NOOP|]; sdiGgtt (r.Ga 11) 17u]
+            r.Ring 8 ring
+            r.Image 3 8 0 (ring.Length*4)
+            r.Submit 0x2000 (r.Desc 2 5) 0UL
+            r.Run 5_000_000L
+        checkEq $"{label} indexed draw completion" 17u (r.Get 11 0)
+        for i = 0 to 63 do
+            let x,y = i%8,i/8
+            if x+y <> 7 then
+                let expected = if x+y>7 then 0xff0000ffu elif x<4 then 0xff80007fu else 0xff00807fu
+                checkEq $"{label} BGRA ({x},{y})" expected (r.VaGet (va 0+4*i))
+                let z = if x+y>7 then 1.f else 0.25f
+                check $"{label} depth ({x},{y})" (abs(BitConverter.UInt32BitsToSingle(r.VaGet (va 1+4*i))-z) < 0.00001f)
 
 let testSpinnerFastForward () =
     // An IGT-style spinner (ARB_CHECK, NOOPs, COND_BBE on a CPU-written dword,
@@ -3452,6 +3630,9 @@ let testAll () =
     testKblGt ()
     testKblLinuxRings ()
     testKblCompute ()
+    testIntelWalkerMasks ()
+    testIntelIndexed ()
+    testKblDesktop ()
     testSpinnerFastForward ()
     testBlt ()
     testTlbInv ()
@@ -3497,7 +3678,8 @@ let main args =
     match args with
     | [| "--i915-probe" |] -> testI915Probe (); testMtlPm ()
     | [| "--mtl-gt" |] -> testMtlGuC ()
-    | [| "--kbl-gt" |] -> testKblGt (); testKblLinuxRings (); testKblCompute ()
+    | [| "--intel-indexed" |] -> testIntelWalkerMasks (); testIntelIndexed ()
+    | [| "--kbl-gt" |] -> testKblGt (); testKblLinuxRings (); testKblCompute (); testKblDesktop ()
     | [| "--dg2-dp" |] -> testDg2Dp ()
     | _ -> testAll ()
     printfn "%d passed, %d failed" passes failures

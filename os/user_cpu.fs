@@ -2,12 +2,13 @@
 module UserCpu
 
 // Each AP needs a private TSS: the processor marks its descriptor busy on LTR,
-// and IST1 must point to a stack belonging only to that CPU.
-let umCpuSetup (rsp0: KPtr) (reloadCs: bool) =
+// and IST1 must point to a stack belonging only to that CPU. Returns the TSS.
+let umCpuSetup (rsp0: KPtr) (reloadCs: bool) : KPtr =
     let pg = pageAllocK ()
     let df = pageAllocContiguousK 16
     if pg = kptrNull || df = kptrNull then
         kernelPanic "ring-3 AP descriptor allocation failed"
+        kptrNull
     else
         kZero pg 4096<bytes>
         // The selector layout matches the BSP's ring-3 GDT.
@@ -43,8 +44,11 @@ let umCpuSetup (rsp0: KPtr) (reloadCs: bool) =
             pageFreeK code
         else descriptorLoadGdt (kAdd pg 128<bytes>)
         descriptorLoadTask 0x28
+        tss
 
-let umApCpuSetup () = umCpuSetup kptrNull false
+// RSP0 stays null, which user code must never run with, until the AP builds a
+// ring-3 gate of its own (proc.fs supervisionApPrepare).
+let umApCpuSetup () : KPtr = umCpuSetup kptrNull false
 
 // Called on the BSP with interrupts disabled, before installing IDT gates.
-let umBspCpuSetup (rsp0: KPtr) = umCpuSetup rsp0 true
+let umBspCpuSetup (rsp0: KPtr) = umCpuSetup rsp0 true |> ignore

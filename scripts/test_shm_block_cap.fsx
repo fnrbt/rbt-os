@@ -1,10 +1,10 @@
 #load "../os/cap_rpc.fs"
-#load "../os/block_lease.fs"
-#load "../os/block_pool.fs"
+#load "../services/storage/block_lease.fs"
+#load "../services/storage/block_pool.fs"
 #load "../os/user_process.fs"
 #load "../os/shm.fs"
 #load "../os/chan.fs"
-#load "../os/block_cap.fs"
+#load "../services/storage/block_cap.fs"
 
 open System
 
@@ -231,6 +231,93 @@ Shm.closeAllForOwner ownerC
 check "shm closeAll cleared hc1/hc2" ((Shm.lookupHandle ownerC hc1).IsNone && (Shm.lookupHandle ownerC hc2).IsNone)
 check "shm closeAll budget returned" (root.UsedPages = usedBeforeHT)
 
+// Non-canonical int64 handles must not alias a live entry after narrowing.
+let forgedHandles (h: int64) : int64 list =
+    [ h + 0x100000000L
+      h + 0x7FFFFFFF00000000L
+      h ||| Int64.MinValue
+      h - 0x100000000L
+      Int64.MaxValue
+      Int64.MinValue
+      0L
+      -1L ]
+let forgeOwner = 400L
+let forgeH = Shm.registerHandle forgeOwner (expectShmOk "shm forge create" (Shm.create root 1 Shm.fullRights))
+for f in forgedHandles forgeH do
+    check (sprintf "shm forged lookup 0x%x" f) (Shm.lookupHandle forgeOwner f).IsNone
+    check (sprintf "shm forged close 0x%x" f) (not (Shm.closeHandle forgeOwner f))
+    expectShmErr (sprintf "shm forged transfer 0x%x" f) Shm.NotFound (Shm.transferHandle forgeOwner f 401L)
+check "shm real handle survives forgeries" (Shm.lookupHandle forgeOwner forgeH).IsSome
+check "shm real handle closes" (Shm.closeHandle forgeOwner forgeH)
+
+// Seal versus RW aliases, including dual-exec and NoAccess reservations.
+let sealVa1 = UserProcess.userWindowBase + 0x20040000L
+let sealVa2 = UserProcess.userWindowBase + 0x20050000L
+let protect va perm = UserProcess.protectPages procA va 1 perm
+let unmapA va = UserProcess.unmapSharedRegion procA va
+let denied : Result<unit, UserProcess.UserProcessError> = Error UserProcess.Denied
+
+let dual = expectShmOk "dual create" (Shm.createWithDualExec root 1 Shm.fullRights true)
+ignore (expectShmOk "dual map RW" (Shm.mapInto dual procA sealVa1 0 1 UserProcess.ReadWrite))
+ignore (expectShmOk "dual map RX" (Shm.mapInto dual procA sealVa2 0 1 UserProcess.ExecRead))
+expectShmErr "dual seal denied while RW mapped" Shm.Denied (Shm.seal dual)
+check "dual RW -> NoAccess" (protect sealVa1 UserProcess.NoAccess = Ok ())
+expectShmErr "dual seal denied while RW alias is parked" Shm.Denied (Shm.seal dual)
+check "dual not sealed by denied attempts" (not (Shm.isSealed dual))
+check "dual unmap RW" (unmapA sealVa1 = Ok ())
+
+// JIT reservation: NoAccess -> RW -> RX stays legal but blocks seal until unmapped.
+ignore (expectShmOk "dual reserve NoAccess" (Shm.mapInto dual procA sealVa1 0 1 UserProcess.NoAccess))
+expectShmErr "dual seal denied while reserved" Shm.Denied (Shm.seal dual)
+check "dual reservation commits RW" (protect sealVa1 UserProcess.ReadWrite = Ok ())
+expectShmErr "dual seal denied after reservation commit" Shm.Denied (Shm.seal dual)
+check "dual reservation flips RX" (protect sealVa1 UserProcess.ExecRead = Ok ())
+check "dual unmap reservation" (unmapA sealVa1 = Ok ())
+expectShmOk "dual seal with only RX mapped" (Shm.seal dual)
+
+// A reservation made after seal can become RX but never RW.
+ignore (expectShmOk "sealed reserve NoAccess" (Shm.mapInto dual procA sealVa1 0 1 UserProcess.NoAccess))
+check "sealed reservation RW denied" (protect sealVa1 UserProcess.ReadWrite = denied)
+check "sealed reservation RX ok" (protect sealVa1 UserProcess.ExecRead = Ok ())
+expectShmOk "sealed reservation keeps seal idempotent" (Shm.seal dual)
+check "sealed unmap 1" (unmapA sealVa1 = Ok ())
+check "sealed unmap 2" (unmapA sealVa2 = Ok ())
+Shm.release dual
+
+// A reaped process must drop its reservation too.
+let reapDual = expectShmOk "reap dual create" (Shm.createWithDualExec root 1 Shm.fullRights true)
+let reapProc = makeTestProc root
+ignore (expectShmOk "reap dual reserve" (Shm.mapInto reapDual reapProc sealVa1 0 1 UserProcess.NoAccess))
+expectShmErr "reap dual seal denied" Shm.Denied (Shm.seal reapDual)
+UserProcess.kill reapProc
+expectShmOk "reap dual seal after kill" (Shm.seal reapDual)
+Shm.release reapDual
+
+// Ordinary region: a writable reservation counts as RW; read-only caps cannot escalate.
+let resv = expectShmOk "resv create" (Shm.create root 1 Shm.fullRights)
+let resvRo = expectShmOk "resv attenuate ro" (Shm.attenuateReadOnly resv)
+let resvNone =
+    expectShmOk "resv attenuate none"
+        (Shm.attenuate resv { Shm.readOnlyRights with Shm.CanRead = false })
+expectShmErr "resv NoAccess needs Read" Shm.Denied (Shm.mapInto resvNone procA sealVa1 0 1 UserProcess.NoAccess)
+ignore (expectShmOk "resv ro NoAccess" (Shm.mapInto resvRo procA sealVa2 0 1 UserProcess.NoAccess))
+check "resv ro cannot become RW" (protect sealVa2 UserProcess.ReadWrite = denied)
+check "resv ro cannot become RX" (protect sealVa2 UserProcess.ExecRead = denied)
+check "resv ro can become RO" (protect sealVa2 UserProcess.ReadOnly = Ok ())
+ignore (expectShmOk "resv rw NoAccess" (Shm.mapInto resv procA sealVa1 0 1 UserProcess.NoAccess))
+check "resv counted as RW alias" (Shm.activeRwMapCount resv = 1)
+expectShmErr "resv seal denied while reserved" Shm.Denied (Shm.seal resv)
+check "resv RX denied before seal" (protect sealVa1 UserProcess.ExecRead = denied)
+check "resv commits RW" (protect sealVa1 UserProcess.ReadWrite = Ok ())
+check "resv unmap" (unmapA sealVa1 = Ok ())
+check "resv count returns to 0" (Shm.activeRwMapCount resv = 0)
+expectShmOk "resv seal after unmap" (Shm.seal resv)
+check "resv ro unmap" (unmapA sealVa2 = Ok ())
+Shm.release resvNone
+Shm.release resvRo
+Shm.release resv
+check "seal regressions leak no pages" (root.UsedPages = usedBeforeHT)
+
 // ============================================================================
 // 2. OsChan sidecar ShmCap transfer (0<->3 and 3<->3) + leak-free drain
 // ============================================================================
@@ -317,6 +404,79 @@ check "chan ready drain released ref (no leak)" (Shm.refCount readyCap = 0 && ro
 
 OsChan.closeEnd end3A
 OsChan.closeEnd end3B
+
+// Forged channel handles.
+let chanOwner = 500L
+let otherChanOwner = 501L
+let struct (dynA, dynB) = OsChan.createHandlePair chanOwner OsChan.EndRing3 OsChan.EndRing3 4096
+let struct (keepA, keepB) = OsChan.createHandlePair otherChanOwner OsChan.EndRing3 OsChan.EndRing3 4096
+for f in forgedHandles dynA do
+    check (sprintf "chan forged lookup 0x%x" f) (OsChan.lookupHandle chanOwner f).IsNone
+    check (sprintf "chan forged close 0x%x" f) (not (OsChan.closeHandle chanOwner f))
+
+let sendGrant (name: string) (ch: OsChan.ChanEnd) : Shm.ShmCap =
+    let cap = expectShmOk (name + " create") (Shm.create root 1 Shm.fullRights)
+    check (name + " send")
+        (match OsChan.sendFramedWithCap ch 1u [| 1uy |] (OsChan.ShmCap cap) with Ok 1 -> true | _ -> false)
+    cap
+
+// Owner teardown: a queued grant, one already pumped to ReadyFrames, and a pair
+// whose handles the guest closed earlier.
+let dynEndA = (OsChan.lookupHandle chanOwner dynA).Value
+let dynEndB = (OsChan.lookupHandle chanOwner dynB).Value
+let readyGrant = sendGrant "teardown ready grant" dynEndA
+check "teardown pump ready grant"
+    (match OsChan.tryPeekFramedLen dynEndB with Ok (Some (1u, 1)) -> true | _ -> false)
+let queuedGrant = sendGrant "teardown queued grant" dynEndA
+let reverseGrant = sendGrant "teardown reverse grant" dynEndB
+let struct (goneA, goneB) = OsChan.createHandlePair chanOwner OsChan.EndRing3 OsChan.EndRing3 4096
+let goneEnd = (OsChan.lookupHandle chanOwner goneA).Value
+check "teardown early close A" (OsChan.closeHandle chanOwner goneA)
+check "teardown early close B" (OsChan.closeHandle chanOwner goneB)
+check "mere close keeps lock pages" (not goneEnd.Core.Locks.Disposed)
+// A registered single end: its peer lives outside the owner's table.
+let (soloLocal, soloPeer) = OsChan.createPair OsChan.EndRing3 OsChan.EndRing0 4096 4
+let soloH = OsChan.registerHandle chanOwner soloLocal
+let soloGrant = sendGrant "teardown solo grant" soloPeer
+
+OsChan.closeAllForOwner chanOwner
+check "teardown handles gone"
+    ([ dynA; dynB; goneA; goneB; soloH ] |> List.forall (fun h -> (OsChan.lookupHandle chanOwner h).IsNone))
+check "teardown grants released"
+    ([ readyGrant; queuedGrant; reverseGrant; soloGrant ] |> List.forall (fun c -> Shm.refCount c = 0))
+check "teardown budget returned" (root.UsedPages = usedBeforeChan)
+check "teardown frees pair locks" (dynEndA.Core.Locks.Disposed && goneEnd.Core.Locks.Disposed)
+check "teardown keeps solo peer locks" (not soloPeer.Core.Locks.Disposed)
+check "teardown solo peer sees close" ((OsChan.poll soloPeer &&& OsChan.PollClosed) <> 0)
+check "teardown leaves other owner alone"
+    ((OsChan.lookupHandle otherChanOwner keepA).IsSome && (OsChan.lookupHandle otherChanOwner keepB).IsSome)
+check "disposed end polls closed" (OsChan.poll dynEndA = OsChan.PollClosed)
+check "disposed end recv fails" (match OsChan.tryRecvFramed dynEndB with Error _ -> true | _ -> false)
+OsChan.closeAllForOwner chanOwner // idempotent
+OsChan.disposePair dynEndA dynEndB // idempotent across both teardown paths
+OsChan.disposePair soloLocal soloPeer
+check "disposePair after one end closed" soloPeer.Core.Locks.Disposed
+OsChan.closeAllForOwner otherChanOwner
+
+// disposePair on an open pair with grants queued both ways, then again.
+let (dispA, dispB) = OsChan.createPair OsChan.EndRing0 OsChan.EndRing3 4096 4
+let dispGrant1 = sendGrant "dispose grant A->B" dispA
+let dispGrant2 = sendGrant "dispose grant B->A" dispB
+OsChan.disposePair dispA dispB
+OsChan.disposePair dispB dispA
+check "disposePair closes and frees" (dispA.Closed && dispB.Closed && dispA.Core.Locks.Disposed)
+check "disposePair releases grants" (Shm.refCount dispGrant1 = 0 && Shm.refCount dispGrant2 = 0)
+check "disposePair rejects later send"
+    (match OsChan.sendFramed dispA 1u [| 1uy |] with Error _ -> true | _ -> false)
+
+// Mismatched ends are closed without freeing locks their peers still use.
+let (misA, misAPeer) = OsChan.createPair OsChan.EndRing0 OsChan.EndRing3 4096 4
+let (misBPeer, misB) = OsChan.createPair OsChan.EndRing0 OsChan.EndRing3 4096 4
+OsChan.disposePair misA misB
+check "disposePair mismatch keeps locks" (not misA.Core.Locks.Disposed && not misB.Core.Locks.Disposed)
+OsChan.disposePair misA misAPeer
+OsChan.disposePair misBPeer misB
+check "chan teardown regressions leak no pages" (root.UsedPages = usedBeforeChan)
 
 // ============================================================================
 // 3. Block/1 unit tests (ofMemory, ofLease, ofPoolVolume, Shm I/O, CapRpc)

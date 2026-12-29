@@ -24,6 +24,9 @@
 ///         (AllocatePages(AnyPages, LoaderData) before GetMemoryMap, so the
 ///         window is LoaderData in the map; base/size 0 if it failed. The
 ///         runtime puts the boot heap and kernel stack there.)
+///   +0xA0 u64 read-only actor directory (0 = none): u64 count, then
+///         {u64 id; ptr <main>; ptr rt_closure_entry; ptr heap literals}[].
+///   +0xA8 u64 read-only image asset  +0xB0 u64 length in bytes (both 0 if absent)
 /// If the boot-info allocation fails, RDI = 0.
 module OsImg.UefiStub
 
@@ -47,6 +50,9 @@ module Off =
     let ImageSize = 0x88
     let WindowBase = 0x90
     let WindowSize = 0x98
+    let ActorDirectory = 0xA0
+    let Asset = 0xA8
+    let AssetSize = 0xB0
 
 [<Literal>]
 let BootInfoVersion = 3
@@ -65,6 +71,8 @@ type Options =
       GcTableSymbol: string
       GcTableEndSymbol: string
       ImageBaseSymbol: string
+      ActorDirectorySymbol: string option
+      Asset: (string * int) option
       ImageSize: int
       /// Bytes of boot window to allocate (multiple of 4 KiB; 0 = none).
       BootWindowBytes: int64
@@ -273,6 +281,13 @@ let generate (o: Options) : Stub =
     storeSym Off.GcTable o.GcTableSymbol
     storeSym Off.GcTableEnd o.GcTableEndSymbol
     storeSym Off.ImageBase o.ImageBaseSymbol
+    Option.iter (storeSym Off.ActorDirectory) o.ActorDirectorySymbol
+    match o.Asset with
+    | Some (symbol, length) ->
+        storeSym Off.Asset symbol
+        w (X64.movImm32 Reg.RAX (uint32 length))
+        w (movMemDisp32Reg Reg.R15 (int32 Off.AssetSize) Reg.RAX)
+    | None -> () // already zeroed
     w (X64.movImm32 Reg.RAX (uint32 o.ImageSize))
     w (movMemDisp32Reg Reg.R15 (int32 Off.ImageSize) Reg.RAX)
     patchHere jSkipFill X64.jeRel32

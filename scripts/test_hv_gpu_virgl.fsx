@@ -1,4 +1,4 @@
-#load "../os/hv_gpu_virgl.fs"
+#load "../services/virtualization/hv_gpu_virgl.fs"
 
 open HvGpuVirgl
 

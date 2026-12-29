@@ -276,7 +276,9 @@ int vk_3d_demo_main(void) {
     VkDeviceSize off = 0ULL;
     vkCmdBindVertexBuffers(cb, 0, 1, &vbo, &off);
     vkCmdBindIndexBuffer(cb, ibo, 0ULL, VK_INDEX_TYPE_UINT16);
-    vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+    /* Exercise signed base vertex and nonzero firstIndex independently. */
+    vkCmdDrawIndexed(cb, 3, 1, 3, -3, 0);
+    vkCmdDrawIndexed(cb, 3, 1, 0, 3, 0);
     vkCmdEndRenderPass(cb);
 
     VkBufferImageCopy bic = { 0ULL, 0U, 0U, { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, {0,0,0}, {VK_W,VK_H,1} };

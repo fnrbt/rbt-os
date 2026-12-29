@@ -262,7 +262,7 @@ public sealed class CapProviderTests
         var rpc = new InMemoryCapRpcClient();
         var appsHandle = rpc.RegisterService(
             "AppManager/1",
-            (2, "list", CapRpcKind.Empty, CapRpcKind.Text, _ => CapRpcValue.Text("browser\tBrowser\nlinux-mgr\tLinux Mgr")),
+            (2, "list", CapRpcKind.Empty, CapRpcKind.Text, _ => CapRpcValue.Text("browser\tBrowser\nmachines\tMachines")),
             (3, "activate", CapRpcKind.Text, CapRpcKind.Text, arg => CapRpcValue.Text($"activated:{arg.TextValue}")));
         var fontsHandle = rpc.RegisterService(
             "Fonts/1",
@@ -354,11 +354,11 @@ public sealed class CapProviderTests
 
             // Dynamic Environment/1 resolution on $cap
             ps.Commands.Clear();
-            ps.AddScript("[PSCustomObject]@{ Match = $cap.fonts.match('sans'); Act = $cap.apps.activate('linux-mgr'); Up = $cap.clock.uptimeMs }");
+            ps.AddScript("[PSCustomObject]@{ Match = $cap.fonts.match('sans'); Act = $cap.apps.activate('machines'); Up = $cap.clock.uptimeMs }");
             var obj = Assert.Single(ps.Invoke());
             Assert.False(ps.HadErrors, string.Join("; ", ps.Streams.Error));
             Assert.Equal("match:sans", obj.Properties["Match"].Value);
-            Assert.Equal("activated:linux-mgr", obj.Properties["Act"].Value);
+            Assert.Equal("activated:machines", obj.Properties["Act"].Value);
             Assert.Equal(12345L, obj.Properties["Up"].Value);
         }
         finally

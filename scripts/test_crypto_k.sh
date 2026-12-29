@@ -12,8 +12,8 @@ mkdir -p "$R/.cache"
 W=$(mktemp -d "$R/.cache/cryptok.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 cd "$R"
-# Keep the canonical compile order through os/crypto.fs, then supply our entry.
-awk '{print} $1 == "os/crypto.fs" {exit}' os/files.txt > "$W/files.txt"
+# Keep the canonical compile order through lib/crypto/crypto.fs, then supply our entry.
+awk '{print} $1 == "lib/crypto/crypto.fs" {exit}' os/files.txt > "$W/files.txt"
 echo scripts/crypto_k_main.fs >> "$W/files.txt"
 EFI=$(B_ROOT="$R" B_EFI_COMPILER=rbt "$B" path efi --files-from "$W/files.txt")
 mkdir -p "$W/esp/EFI/BOOT"

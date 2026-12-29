@@ -68,7 +68,7 @@ else
     expected_waits=2
 fi
 
-# os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/mt7922.
+# harness/probes/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/mt7922.
 if (( ${#steps} >= 2000 )); then
     echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
     exit 2

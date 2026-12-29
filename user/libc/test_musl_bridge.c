@@ -701,6 +701,14 @@ static void test_bound_mem_time_sig_net(mock_pal_state_t *mp, mock_net_state_t *
     long p_hint = sc(9, 0x12345000L, 4096, 3, 0x22, -1, 0);
     assert(p_hint > 0 && mp->last_alloc_hint == 0ULL);
     memset((void *)(uintptr_t)p_hint, 0x5A, 4096U);
+    /* NOREPLACE must not zero a live mapping or return a substitute VA. */
+    assert(sc(9, p_hint, 4096, 3, 0x100022, -1, 0) == -EEXIST);
+    assert(((unsigned char *)(uintptr_t)p_hint)[0] == 0x5A);
+    assert(sc(9, p_hint + 1, 4096, 3, 0x100022, -1, 0) == -EINVAL);
+    assert(sc(9, 0x8000000000L, 4096, 3, 0x100022, -1, 0) == -ENOMEM);
+    long available = (long)(uintptr_t)(mp->arena + mp->arena_pages_used * 4096U);
+    assert(sc(9, available, 4096, 3, 0x100022, -1, 0) == available);
+    assert(sc(11, available, 4096, 0, 0, 0, 0) == 0);
     int allocs_before = mp->alloc_calls;
     int prots_before = mp->protect_calls;
     assert(sc(9, p_hint, 4096, 0, 0x32, -1, 0) == p_hint);  /* PROT_NONE|MAP_FIXED|ANON */
@@ -887,6 +895,10 @@ static void test_memfd_dual_va_sigsegv_and_proc(mock_pal_state_t *mp, rbt_posix_
     long rx_va = sc(9, 0, 8192, 5 /* R|X */, 0x01 /* MAP_SHARED */, mfd, 0);
     assert(rw_va > 0 && rx_va > 0 && rw_va != rx_va);
     assert(mp->memfd_map_calls == 2 && mp->memfds[0].refcount == 3);
+    /* A fixed RX alias cannot displace the live writable view. */
+    assert(sc(9, rw_va, 8192, 5, 0x100001, mfd, 0) == -EEXIST);
+    assert(mp->memfds[0].refcount == 3);
+    int unmaps = mp->memfd_unmap_calls;
 
     /* Close memfd handle early: both aliases remain alive (refcount 2) */
     assert(sc(3, mfd, 0, 0, 0, 0, 0) == 0);
@@ -895,16 +907,19 @@ static void test_memfd_dual_va_sigsegv_and_proc(mock_pal_state_t *mp, rbt_posix_
     /* Write via RW alias across page boundary; verify immediate visibility via RX alias */
     const unsigned char code_stub[6] = { 0xB8U, 0x2AU, 0x00U, 0x00U, 0x00U, 0xC3U };
     memcpy((void *)(uintptr_t)(rw_va + 4093), code_stub, sizeof(code_stub));
+    assert(sc(26, rw_va, 8192, 4, 0, 0, 0) == 0);          /* MS_SYNC */
+    assert(sc(26, rw_va, 8192, 5, 0, 0, 0) == -EINVAL);    /* SYNC + ASYNC */
+    assert(sc(26, rw_va + 1, 4096, 4, 0, 0, 0) == -EINVAL);
     assert(memcmp((const void *)(uintptr_t)(rx_va + 4093), code_stub, sizeof(code_stub)) == 0);
 
     /* Unmap RX: RW stays alive (refcount 1, not freed) */
     assert(sc(11, rx_va, 8192, 0, 0, 0, 0) == 0);
-    assert(mp->memfd_unmap_calls == 1 && mp->memfds[0].refcount == 1 && !mp->memfds[0].freed);
+    assert(mp->memfd_unmap_calls == unmaps + 1 && mp->memfds[0].refcount == 1 && !mp->memfds[0].freed);
     assert(memcmp((const void *)(uintptr_t)(rw_va + 4093), code_stub, sizeof(code_stub)) == 0);
 
     /* Unmap RW: final ref drops, backing freed cleanly */
     assert(sc(11, rw_va, 8192, 0, 0, 0, 0) == 0);
-    assert(mp->memfd_unmap_calls == 2 && mp->memfds[0].refcount == 0 && mp->memfds[0].freed);
+    assert(mp->memfd_unmap_calls == unmaps + 2 && mp->memfds[0].refcount == 0 && mp->memfds[0].freed);
 
     /* 2. #PF fault upcall -> SIGSEGV ucontext_t translation & dispatch */
     rbt_ucontext_t uctx;

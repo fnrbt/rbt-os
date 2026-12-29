@@ -1,0 +1,361 @@
+// dotnet fsi user/gpu-worker/test_dxbc.fsx
+// Raw FXC vertex shaders must come out with D3D's +Y up on the worker's devices.
+#load "../../../rbt-gpu/src/Core/Ir.fs" "../../../rbt-gpu/src/Core/IrBinary.fs" "../../../rbt-gpu/src/Core/Device.fs"
+#load "../../../rbt-gpu/src/Frontends/DxbcFormat.fs" "../../../rbt-gpu/src/Frontends/DxbcAlu.fs" "../../../rbt-gpu/src/Frontends/DxbcReader.fs"
+#load "../../../rbt-gpu/src/Frontends/D3D9Format.fs" "../../../rbt-gpu/src/Frontends/D3D9Alu.fs" "../../../rbt-gpu/src/Frontends/D3D9Reader.fs"
+#load "../../../rbt-gpu/tests/DxbcFixtures.fsx"
+#load "../../../rbt-gpu/src/Software/Memory.fs" "../../../rbt-gpu/src/Software/Shader.fs" "../../../rbt-gpu/src/Software/Execution.fs" "../../../rbt-gpu/src/Software/Raster.fs" "../../../rbt-gpu/src/Software/SoftwareDevice.fs"
+#load "../../../rbt-gpu/src/Render/Protocol.fs" "../../../rbt-gpu/src/Render/Codec.fs"
+#load "../../../rbt-gpu/src/Backends/Virgl.fs"
+#load "Dxbc.fs"
+
+open System
+open System.Numerics
+open Gpu.Ir
+open Rbt.Gpu.Device
+open Rbt.Gpu.Software
+open Rbt.Gpu.Software.Memory
+open Rbt.Gpu.Software.Execution
+
+let ok = function Ok x -> x | Error e -> failwith e
+let equal what expected actual =
+    if actual <> expected then failwithf "%s: expected %A; got %A" what expected actual
+
+let raw bytes = Gpu.DxbcReader.decodeBytes bytes |> ok
+let worker bytes = Dxbc.decode bytes |> ok
+
+// --- shader execution ---------------------------------------------------------
+
+/// colorVertex with its body repeated: if_nz v0.x { body; ret } body; ret.
+let branched =
+    let source = DxbcFixtures.colorVertex
+    let bytes (words: uint32 list) =
+        words |> List.toArray |> Array.collect (fun (w: uint32) -> BitConverter.GetBytes w)
+    let bodyBytes = 44 // Two five-word movs and a ret.
+    let body = source[source.Length - bodyBytes ..]
+    let head = source[.. source.Length - bodyBytes - 1]
+    let blob = Array.concat [ head; bytes [ 0x0304001fu; 0x0010100au; 0u ]; body; bytes [ 0x01000015u ]; body ]
+    let grown = blob.Length - source.Length
+    let patch offset amount =
+        BitConverter.GetBytes(BitConverter.ToInt32(blob, offset) + amount).CopyTo(blob, offset)
+    let code = BitConverter.ToInt32(source, 40) // SHEX is the last of the three chunks.
+    patch 24 grown              // Container size.
+    patch (code + 4) grown      // Chunk size.
+    patch (code + 12) (grown / 4) // Token count.
+    blob
+
+let internal execute (kernel: Kernel) (position: Vector4) (color: Vector4) =
+    let shader = Shader.compile kernel
+    let lane = Lane shader
+    lane.Inputs[0] <- position
+    lane.Inputs[1] <- color
+    run shader (Bindings()) Unchecked.defaultof<Slice> [| lane |]
+    lane.Position, lane.Outputs[1]
+
+let testExecution () =
+    let color = Vector4(0.1f, 0.2f, 0.3f, 0.4f)
+    for name, blob in [ "straight", DxbcFixtures.colorVertex; "branched", branched ] do
+        let kernel = worker blob
+        for p in [ Vector4(1f, 2f, 3f, 4f); Vector4(0f, -5f, 6f, 7f) ] do // x selects the branch.
+            equal (name + " raw") (p, color) (execute (raw blob) p color)
+            equal (name + " flipped") (Vector4(p.X, -p.Y, p.Z, p.W), color) (execute kernel p color)
+        // Survives the canonical encoding, and is expressible on VirGL.
+        let encoded = Gpu.IrBinary.encode kernel
+        equal (name + " round trip") encoded (Gpu.IrBinary.decode encoded |> ok |> Gpu.IrBinary.encode)
+        Gpu.Virgl.emitTgsi kernel |> ok |> ignore
+    printfn "PASS: only SV_Position.y is negated, on every return path"
+
+let testOtherStages () =
+    for name, blob in [ "pixel", DxbcFixtures.pixel; "colorPixel", DxbcFixtures.colorPixel
+                        "sampled", DxbcFixtures.sampled; "compute", DxbcFixtures.compute; "clear", DxbcFixtures.clear ] do
+        equal name (Gpu.IrBinary.encode (raw blob)) (Gpu.IrBinary.encode (worker blob))
+    match Dxbc.decode (Array.take 100 DxbcFixtures.colorVertex) with
+    | Error _ -> ()
+    | Ok _ -> failwith "truncated DXBC was accepted"
+    printfn "PASS: pixel and compute shaders are unchanged, malformed DXBC is rejected"
+
+// --- raw D3D9 bytecode through the command stream -------------------------------
+
+let tokens (words: uint32 list) =
+    words |> List.toArray |> Array.collect (fun (w: uint32) -> BitConverter.GetBytes w)
+
+// Assembled by hand from the D3D9 token format, not by our own tools.
+let d3d9Vertex =
+    tokens [ 0xFFFE0200u                            // vs_2_0
+             0x0200001Fu; 0x80000000u; 0x900F0000u  // dcl_position0 v0
+             0x02000001u; 0xC00F0000u; 0x90E40000u  // mov oPos, v0
+             0x0000FFFFu ]                          // end
+
+let d3d9Pixel =
+    tokens [ 0xFFFF0300u                            // ps_3_0
+             0x05000051u; 0xA00F0000u               // def c0, 0.25, 0.5, 0.75, 1
+             0x3E800000u; 0x3F000000u; 0x3F400000u; 0x3F800000u
+             0x02000001u; 0x800F0800u; 0xA0E40000u  // mov oC0, c0
+             0x0000FFFFu ]                          // end
+
+/// RGCS stream of CreateShaderModule commands with handles 1, 2, ...
+/// Written by hand because Codec.encode refuses to emit anything but RGIR.
+let shaderFrame (blobs: byte[] list) =
+    use stream = new System.IO.MemoryStream()
+    use w = new System.IO.BinaryWriter(stream)
+    w.Write "RGCS"B
+    w.Write 1us // version
+    w.Write 0us // flags
+    w.Write blobs.Length
+    blobs |> List.iteri (fun i blob ->
+        let label = "d3d9"B
+        w.Write 0x000Cus
+        w.Write(uint64 (i + 1))
+        w.Write blob.Length
+        w.Write blob
+        w.Write label.Length
+        w.Write label)
+    w.Flush()
+    stream.ToArray()
+
+let testD3D9Stream () =
+    let decodeRaw blobs = shaderFrame blobs |> Rbt.Gpu.Render.Codec.decodeWithDxbc Dxbc.decode
+    let decodeStrict blobs = shaderFrame blobs |> Rbt.Gpu.Render.Codec.decode
+    let kernels =
+        decodeRaw [ d3d9Vertex; d3d9Pixel ] |> ok
+        |> Array.mapi (fun i command ->
+            match command with
+            | Rbt.Gpu.Render.Protocol.Command.CreateShaderModule(handle, { Source = IrKernel kernel; Label = label }) ->
+                equal "shader handle" (uint64 (i + 1)) handle.Id
+                equal "shader label" "d3d9" label
+                Validate.kernel kernel |> ok
+                kernel
+            | other -> failwithf "expected an IR shader module; got %A" other)
+    equal "shader count" 2 kernels.Length
+    let vertex, pixel = kernels[0], kernels[1]
+    equal "vs_2_0 stage" true (vertex.Stage = Stage.Vertex)
+    equal "ps_3_0 stage" true (pixel.Stage = Stage.Fragment)
+
+    let vertexShader = Shader.compile vertex
+    let slot =
+        match vertex.Inputs with
+        | [ input ] -> input.Index
+        | other -> failwithf "vs_2_0: expected one input; got %A" other
+    for p in [ Vector4(1f, 2f, 3f, 4f); Vector4(0f, -5f, 6f, 7f) ] do
+        let lane = Lane vertexShader
+        lane.Inputs[slot] <- p
+        run vertexShader (Bindings()) Unchecked.defaultof<Slice> [| lane |]
+        equal "vs_2_0 position" (Vector4(p.X, -p.Y, p.Z, p.W)) lane.Position
+
+    let pixelShader = Shader.compile pixel
+    let lane = Lane pixelShader
+    run pixelShader (Bindings()) Unchecked.defaultof<Slice> [| lane |]
+    equal "ps_3_0 color" (Vector4(0.25f, 0.5f, 0.75f, 1f)) lane.Outputs[0]
+
+    for name, blob, kernel in [ "vs_2_0", d3d9Vertex, vertex; "ps_3_0", d3d9Pixel, pixel ] do
+        // The same frame around RGIR is accepted, so only the bytecode is at fault.
+        decodeStrict [ Gpu.IrBinary.encode kernel ] |> ok |> ignore
+        match decodeStrict [ blob ] with
+        | Error _ -> ()
+        | Ok _ -> failwithf "%s: strict decode accepted raw D3D9 bytecode" name
+        // The frame's lengths stay consistent; only the shader inside is cut short.
+        for cut, length in [ "version only", 4
+                             "missing end token", blob.Length - 4
+                             "cut inside mov", blob.Length - 8
+                             "cut inside a token", blob.Length - 2 ] do
+            match decodeRaw [ Array.take length blob ] with
+            | Error _ -> ()
+            | Ok _ -> failwithf "%s: truncated shader was accepted (%s)" name cut
+    printfn "PASS: raw D3D9 shaders decode from RGCS with +Y up; strict and truncated streams are rejected"
+
+// --- D3D9 alpha test ------------------------------------------------------------
+
+let alphaTested (func: uint32) (reference: uint32) (shader: byte[]) =
+    Array.append (tokens [ 0x41394452u; func; reference ]) shader // "RD9A"
+
+/// Returns color 0 unchanged. v0 is COLOR0, input slot 8, in both profiles.
+let passColor version declaration =
+    tokens [ version
+             0x0200001Fu; declaration; 0x900F0000u  // dcl v0
+             0x02000001u; 0x800F0800u; 0x90E40000u  // mov oC0, v0
+             0x0000FFFFu ]
+let passColor2 = passColor 0xFFFF0200u 0x80000000u
+let passColor3 = passColor 0xFFFF0300u 0x8000000Au
+
+/// Alpha test together with texkill, depth output and a derivative.
+let killDepthDerivative =
+    tokens [ 0xFFFF0300u                            // ps_3_0
+             0x0200001Fu; 0x8000000Au; 0x900F0000u  // dcl_color0 v0
+             0x0200001Fu; 0x80000005u; 0x900F0001u  // dcl_texcoord0 v1
+             0x01000041u; 0x900F0001u               // texkill v1
+             0x0200005Bu; 0x800F0000u; 0x90E40001u  // dsx r0, v1
+             0x02000001u; 0x80080000u; 0x90E40000u  // mov r0.w, v0
+             0x02000001u; 0x800F0800u; 0x80E40000u  // mov oC0, r0
+             0x02000001u; 0x90010800u; 0x90000001u  // mov oDepth.x, v1.x
+             0x0000FFFFu ]
+
+let testAlphaTest () =
+    let decodeRaw blob = shaderFrame [ blob ] |> Rbt.Gpu.Render.Codec.decodeWithDxbc Dxbc.decode
+    let decodeStrict blob = shaderFrame [ blob ] |> Rbt.Gpu.Render.Codec.decode
+    let kernelOf commands =
+        match commands with
+        | [| Rbt.Gpu.Render.Protocol.Command.CreateShaderModule(_, { Source = IrKernel kernel }) |] -> kernel
+        | other -> failwithf "expected one IR shader module; got %A" other
+    let load name blob =
+        let commands = decodeRaw blob |> ok
+        let kernel = kernelOf commands
+        Validate.kernel kernel |> ok
+        // Expressible on VirGL, and unchanged by a canonical RGCS round trip.
+        Gpu.Virgl.emitTgsi kernel |> ok |> ignore
+        let again = Rbt.Gpu.Render.Codec.encode commands |> ok |> Rbt.Gpu.Render.Codec.decode |> ok |> kernelOf
+        equal (name + " round trip") (Gpu.IrBinary.encode kernel) (Gpu.IrBinary.encode again)
+        match decodeStrict blob with
+        | Error _ -> ()
+        | Ok _ -> failwithf "%s: strict decode accepted an RD9A shader" name
+        kernel
+
+    // D3DCMPFUNC, and whether alpha below, equal to, above the reference, or NaN passes.
+    let functions =
+        [ 1u, "NEVER",        false, false, false, false
+          2u, "LESS",         true,  false, false, false
+          3u, "EQUAL",        false, true,  false, false
+          4u, "LESSEQUAL",    true,  true,  false, false
+          5u, "GREATER",      false, false, true,  false
+          6u, "NOTEQUAL",     true,  false, true,  true
+          7u, "GREATEREQUAL", false, true,  true,  false
+          8u, "ALWAYS",       true,  true,  true,  true ]
+    for profile, source in [ "ps_2_0", passColor2; "ps_3_0", passColor3 ] do
+        for reference in [ 0u; 128u; 255u ] do
+            for func, name, below, same, above, nan in functions do
+                let name = sprintf "%s %s %d" profile name reference
+                let shader = alphaTested func reference source |> load name |> Shader.compile
+                let alpha offset = (float32 reference + offset) / 255f
+                for value, passes in [ alpha -1f, below; alpha 0f, same; alpha 1f, above; Single.NaN, nan ] do
+                    let lane = Lane shader
+                    lane.Inputs[8] <- Vector4(0.25f, 0.5f, 0.75f, value)
+                    run shader (Bindings()) Unchecked.defaultof<Slice> [| lane |]
+                    equal (sprintf "%s discards alpha %g" name value) (not passes) lane.Helper
+                    let output = lane.Outputs[0]
+                    let color = if passes then Vector3(0.25f, 0.5f, 0.75f) else Vector3.Zero
+                    equal (name + " color") color (Vector3(output.X, output.Y, output.Z))
+                    if not (Single.IsNaN value) then
+                        equal (name + " alpha") (if passes then value else 0f) output.W
+
+    // One quad: lane 1 fails the alpha test, lane 2 is killed, the others survive.
+    let shader = alphaTested 5u 128u killDepthDerivative |> load "texkill, depth, dsx" |> Shader.compile
+    let lanes = Array.init 4 (fun _ -> Lane shader)
+    lanes |> Array.iteri (fun i lane ->
+        lane.Inputs[8] <- Vector4(0f, 0f, 0f, (if i = 1 then 0.25f else 1f))
+        let x = if i % 2 = 0 then 0.25f else 0.75f
+        lane.Inputs[0] <- Vector4(x, (if i = 2 then -1f else 0f), 0f, 0f))
+    run shader (Bindings()) Unchecked.defaultof<Slice> lanes
+    equal "quad discards" [| false; true; true; false |] (lanes |> Array.map (fun lane -> lane.Helper))
+    for i, depth in [ 0, 0.25f; 3, 0.75f ] do
+        equal "quad depth" depth lanes[i].Depth
+        equal "quad derivative" 0.5f lanes[i].Outputs[0].X
+        equal "quad alpha" 1f lanes[i].Outputs[0].W
+
+    // ALWAYS adds nothing, and an unprefixed shader is not affected.
+    let plain = Gpu.D3D9Reader.decodeBytes passColor3 |> ok |> Gpu.IrBinary.encode
+    equal "ALWAYS" plain (worker (alphaTested 8u 0u passColor3) |> Gpu.IrBinary.encode)
+    equal "no prefix" plain (worker passColor3 |> Gpu.IrBinary.encode)
+
+    let valid = alphaTested 5u 128u passColor3
+    let colorOne =
+        tokens [ 0xFFFF0300u
+                 0x0200001Fu; 0x8000000Au; 0x900F0000u  // dcl_color0 v0
+                 0x02000001u; 0x800F0801u; 0x90E40000u  // mov oC1, v0
+                 0x0000FFFFu ]
+    // The same shader is fine without the prefix, so only the missing oC0 is at fault.
+    worker colorOne |> ignore
+    for name, blob in [ "magic only", Array.take 4 valid
+                        "no reference", Array.take 8 valid
+                        "cut inside the reference", Array.take 11 valid
+                        "no shader", Array.take 12 valid
+                        "cut inside the version", Array.take 14 valid
+                        "version only", Array.take 16 valid
+                        "missing end token", Array.take (valid.Length - 4) valid
+                        "function 0", alphaTested 0u 128u passColor3
+                        "function 9", alphaTested 9u 128u passColor3
+                        "function out of range", alphaTested 0xFFFFFFFFu 128u passColor3
+                        "reference 256", alphaTested 5u 256u passColor3
+                        "reference out of range", alphaTested 5u 0xFFFFFFFFu passColor3
+                        "ALWAYS with a bad reference", alphaTested 8u 256u passColor3
+                        "vertex shader", alphaTested 5u 128u d3d9Vertex
+                        "nested prefix", alphaTested 5u 128u valid
+                        "DXBC", alphaTested 5u 128u DxbcFixtures.colorPixel
+                        "RGIR", alphaTested 5u 128u plain
+                        "no color 0", alphaTested 5u 128u colorOne
+                        "ALWAYS without color 0", alphaTested 8u 0u colorOne ] do
+        match decodeRaw blob with
+        | Error _ -> ()
+        | Ok _ -> failwithf "malformed RD9A shader was accepted (%s)" name
+    printfn "PASS: RD9A alpha tests match D3DCMPFUNC, keep texkill, depth and derivatives, and reject malformed prefixes"
+
+// --- whole draw ---------------------------------------------------------------
+
+let size = 4
+
+/// Draws the upper left quarter of D3D clip space, wound clockwise as seen with
+/// +Y up. Returns the covered pixels, as (column, row) from the top left.
+let draw (decode: byte[] -> Kernel) (cull: CullMode) =
+    use d = SoftwareDevice.create () |> ok
+    let shader blob = d.CreateShaderModule { Source = IrKernel(decode blob); Label = "" } |> ok
+    let pipeline =
+        d.CreateRenderPipeline {
+            Label = ""; BindGroupLayouts = [||]
+            VertexShader = shader DxbcFixtures.colorVertex; VertexEntryPoint = "main"
+            FragmentShader = Some(shader DxbcFixtures.colorPixel); FragmentEntryPoint = "main"
+            VertexBuffers = [| { ArrayStride = 32UL; StepMode = VertexStepMode.Vertex
+                                 Attributes = [| { Format = Float32x4; Offset = 0UL; ShaderLocation = 0u }
+                                                 { Format = Float32x4; Offset = 16UL; ShaderLocation = 1u } |] } |]
+            Targets = [| { Format = RGBA8Unorm; Blend = Option.None; WriteMask = ColorWriteMask.All } |]
+            // D3D11's default rasterizer state, apart from the cull mode.
+            Primitive = { Topology = TriangleList; FrontFace = FrontFace.CW; CullMode = cull }
+            DepthStencil = Option.None } |> ok
+    let w = 2f // Not 1, so that a lost or negated w shows up.
+    let vertices =
+        [| for x, y in [ -1f, 0f; -1f, 1f; 0f, 1f; -1f, 0f; 0f, 1f; 0f, 0f ] do
+               yield! [| x * w; y * w; 0.5f * w; w; 1f; 0f; 1f; 1f |] |]
+        |> Array.collect (fun (x: float32) -> BitConverter.GetBytes x)
+    let buffer = d.CreateBuffer { Size = uint64 vertices.Length; Usage = BufferUsage.Vertex ||| BufferUsage.CopyDst; Label = "" }
+    d.WriteBuffer(buffer, 0UL, vertices)
+    let target =
+        d.CreateTexture { Width = uint32 size; Height = uint32 size; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+                          Dimension = D2; Format = RGBA8Unorm; Label = ""
+                          Usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc }
+    let view = d.CreateTextureView(target, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u })
+    let pixels: byte[] = Array.zeroCreate (size * size * 4)
+    let readback = d.CreateBuffer { Size = uint64 pixels.Length; Usage = BufferUsage.CopyDst; Label = "" }
+    let encoder = d.CreateCommandEncoder()
+    let pass =
+        encoder.BeginRenderPass {
+            Label = ""; DepthStencilAttachment = Option.None
+            ColorAttachments = [| { View = view; LoadOp = Clear; StoreOp = Store; ClearValue = { R = 0f; G = 0f; B = 0f; A = 1f } } |] }
+    pass.SetPipeline pipeline
+    pass.SetViewport(0f, 0f, float32 size, float32 size, 0f, 1f)
+    pass.SetVertexBuffer(0u, buffer, 0UL)
+    pass.Draw(6u, 1u, 0u, 0u)
+    pass.End()
+    encoder.CopyTextureToBuffer(target, 0u, 0u, uint32 size, uint32 size, readback, 0UL, uint32 (size * 4))
+    let fence = d.Submit [| encoder.Finish() |]
+    equal "fence" true (d.WaitFence(fence, 5_000_000_000UL))
+    d.ReadBuffer(readback, 0UL, pixels)
+    [ for row in 0 .. size - 1 do
+          for column in 0 .. size - 1 do
+              let at = 4 * (row * size + column)
+              match pixels[at .. at + 3] with
+              | [| 255uy; 0uy; 255uy; 255uy |] -> yield column, row
+              | [| 0uy; 0uy; 0uy; 255uy |] -> ()
+              | other -> failwithf "unexpected color at %d,%d: %A" column row other ]
+
+let testDraw () =
+    let upperLeft = [ 0, 0; 1, 0; 0, 1; 1, 1 ]
+    let lowerLeft = [ 0, 2; 1, 2; 0, 3; 1, 3 ]
+    equal "worker, no culling" upperLeft (draw worker CullMode.None)
+    equal "worker, back faces culled" upperLeft (draw worker CullMode.Back)
+    // The unflipped IR, as an RGIR client would submit it, keeps +Y down.
+    equal "device convention" lowerLeft (draw raw CullMode.None)
+    equal "device convention, back faces culled" [] (draw raw CullMode.Back)
+    printfn "PASS: raw FXC draws are +Y up, and clockwise triangles face front"
+
+testExecution ()
+testOtherStages ()
+testD3D9Stream ()
+testAlphaTest ()
+testDraw ()

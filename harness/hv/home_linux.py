@@ -27,7 +27,7 @@ class Linux(Desktop):
 
     def launch(self, instance):
         start = self.choose('linux')
-        self.wait(r'^\[HOME\] launch Linux$', start, 10)
+        self.wait(r'^\[HOME\] launch System Linux$', start, 10)
         self.wait(r'^\[HV\] guest start, RAM .* boot 1 free pages=', start, 20)
         self.guest('HV-DESKTOP-READY', start)
         if not self.private:
@@ -91,7 +91,7 @@ class Linux(Desktop):
             self.exhausted = True
             start = self.choose('linux')
             self.wait(r'^\[LINUX\] launch denied$', start, 5)
-            self.wait(r'^\[HOME\] unavailable Linux$', start, 5)
+            self.wait(r'^\[HOME\] unavailable System Linux$', start, 5)
             self.exhausted = False
             self.wait(r'^\[APPS\] ready 2 480 320$', self.choose('editor'), 10)
             if '[HV] VMM proc pid=' in self.log[start:]:

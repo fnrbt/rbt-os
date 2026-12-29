@@ -2,10 +2,10 @@
 # iwl: Intel 8260/8265, AX200/AX210/AX211 station plus its simulated
 # Air (4 APs: fsc-open 2.4 GHz, fsc-wpa2 / fsc-wpa3 5 GHz, fsc-6g) bridged to
 # its own QEMU user-net (10.0.8.0/24); the smoke test only uses its DHCP and gateway.
-# OS mode: the fsc OS Wi-Fi stack (os/wifi.fs class, os/wlan.fs 802.11 layer,
-# os/iwl.fs driver) loads the firmware + PNVM through the firmware service from a
+# OS mode: the fsc OS Wi-Fi stack (services/network/wifi.fs class, services/network/wlan.fs 802.11 layer,
+# drivers/network/iwl.fs driver) loads the firmware + PNVM through the firmware service from a
 # FAT32 disk (ESP:/firmware/...), scans, joins fsc-open, gets an address by DHCP
-# through the one network stack and pings the gateway; the os/wifitest.fs client
+# through the one network stack and pings the gateway; the harness/probes/wifitest.fs client
 # runs the steps (fw_cfg opt/fsc/wifitest/iwl) and prints [WIFITEST] lines.
 # The model log must stay free of protocol errors.
 # Linux mode: SKIP here (models/wifi/harness/run_iwl.sh is the Linux judge).

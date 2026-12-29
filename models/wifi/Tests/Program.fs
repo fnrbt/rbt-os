@@ -117,6 +117,7 @@ let private writeSyntheticUcode (path: string) (fh: bool) (cc: bool) =
         addCmd Grp.LEGACY 0x01 99 6
         addCmd Grp.LONG 0x0d (if cc then 15 else 17) 99
         addCmd Grp.LONG 0x6a 3 99
+        addCmd Grp.DATA_PATH 0x0f 4 99
         if not cc then
             addCmd Grp.MAC_CONF 0xf6 99 5
         tlv w 29 (LeWriter().U32(1u).U32(1u <<< (48 - 32)).ToArray())
@@ -391,6 +392,43 @@ let private testIwlSplitInitRtAndRfkill (tmp: string) =
     check "iwl-split-init-rt-rfkill" (initAliveOk && rtAliveOk && cleanRt && dqaGatedAfterRfkill)
         $"init={initAliveOk} rt={rtAliveOk} calibs={calibs.Count} initDone={initDone} dqaGated={dqaGatedAfterRfkill} errs={dev.Errors}"
 
+let private testHeNegotiation (tmp: string) =
+    let cap = Array.zeroCreate<byte> 21
+    cap.[7] <- 0x20uy
+    Le.put16 cap 17 0xfffe
+    Le.put16 cap 19 0xfffc
+    let mcs bytes = Ie.makeExt Ie.X_HE_CAP bytes |> fun ie -> Ie.heSuMcs (Ie.parse ie 0)
+    check "he-asymmetric-maps" (mcs cap = 11) "downlink did not use the station Rx map"
+    cap.[7] <- 0uy
+    check "he-bcc-limit" (mcs cap = 9) "selected 1024-QAM without LDPC"
+    cap.[6] <- 8uy
+    check "he-missing-160-map" (mcs cap = -1) "accepted missing 160 MHz map"
+    cap.[6] <- 0uy
+    cap.[12] <- 128uy
+    check "he-ppe-bounds" (mcs (Array.append cap [|8uy|]) = -1 && mcs (Array.append cap [|8uy;0uy|]) = 9)
+        "one NSS and one RU require 13 PPE bits"
+    let path = Path.Combine(tmp, "syn-he.ucode")
+    writeSyntheticUcode path false false
+    let dma = MemDma(0x40000)
+    let host, _ = mkIwlHost dma
+    let opts = { WifiOptions.defaults with DeviceId = 0x51F0; Firmware = path }
+    let dev = WifiDevice(opts, host, TestClock(), Some [|2uy;0uy;0uy;0uy;0uy;1uy|])
+    dev.Trans.ConfigureRxQueue(0, 0x2000UL, 0x3000UL, 0x4000UL, 16)
+    for i in 0 .. 15 do
+        Le.put16 dma.Mem (0x2000 + i * 16) (i + 1)
+        Le.put64 dma.Mem (0x2008 + i * 16) (uint64 (0x10000 + i * 4096))
+    dev.Trans.RxQueue(0).Widx <- 15
+    let tlc = LeWriter().Zero(5).U8(3).U8(1).U8(0).U16(2).U16(0xff0).U16(0x0fff).Zero(14).ToArray()
+    dev.Fw.HostCommand Grp.DATA_PATH 0x0f 4 1 tlc
+    let rate = Le.u32 dma.Mem 0x10010
+    check "he-tlc-rate" (dev.Passed && dma.Mem.[0x10004] = 0xf7uy && rate &&& 0x3fffu = 0x40bu)
+        $"expected HE 1SS MCS11 update, got 0x{rate:x}"
+    tlc.[8] <- 0uy
+    let before = dev.Trans.RxQueue(0).Closed
+    dev.Fw.HostCommand Grp.DATA_PATH 0x0f 4 2 tlc
+    check "he-invalid-tlc" (dev.Trans.RxQueue(0).Closed = before + 1 && not dev.Passed)
+        "firmware advertised an HE MCS11 update without LDPC"
+
 let private testIwlStaTeardownNoCrash (tmp: string) =
     let fwPath = Path.Combine(tmp, "syn-cc-loss.ucode")
     writeSyntheticUcode fwPath false true
@@ -519,7 +557,7 @@ let private testMt7922ResetAndParity () =
     try clock.Advance(1_000_000_000L) with _ -> rocCrashed <- true
     check "mt7922-radio-reset-cancels-roc" (not rocCrashed && radio.Tuned.IsNone) $"crashed={rocCrashed}"
 
-// Deterministic mirror of os/wlan.fs station state-machine contracts (Wave 2).
+// Deterministic mirror of services/network/wlan.fs station state-machine contracts (Wave 2).
 type private WlStationModel() =
     let wfStIdle = 0
     let wfStScanning = 1
@@ -1025,7 +1063,7 @@ let private testIwlFailScdRemoveControl (tmp: string) =
         $"nonFh={nonFhOk} fh={fhOk} bad={badAllRejected} d0={disarm0Ok} n2={n2Ok} n3={n3Ok} errs=({dev.Errors},{fhDev.Errors})"
 
 let private testMt7922RxData80211DropAccounting () =
-    // Deterministic mirror of os/mt7922.fs mtRxData80211 + mtRxEth RxDrop accounting.
+    // Deterministic mirror of drivers/network/mt7922.fs mtRxData80211 + mtRxEth RxDrop accounting.
     let run (ptk: int) (port: int) (stationAttached: bool) (fc1: int) (sub: int) (plen: int) (llcOk: bool) (et: int) (dec: int) =
         let mutable rxDrop = 0
         let mutable rxData = 0
@@ -1056,7 +1094,7 @@ let private testMt7922RxData80211DropAccounting () =
     check "mt7922-rxdata80211-rxdrop-accounting" ok "unexpected RxDrop accounting in mtRxData80211 matrix"
 
 let private testIwlRfkillResumeAllowsInitCmds () =
-    // Deterministic mirror of os/iwl.fs iwlCmd + iwlRestartFw (fixes live 8260 rfkill resume bug).
+    // Deterministic mirror of drivers/network/iwl.fs iwlCmd + iwlRestartFw (fixes live 8260 rfkill resume bug).
     let runScenario (fh: bool) (blockDuringCmd: bool) =
         let mutable rfkill = 1
         let mutable resuming = false
@@ -1278,7 +1316,7 @@ let private testMt7922FailMcuCmdControl () =
         $"ctl=({ctlUnknown},{ctlArm},{armed1},{ctlDisarm},{disarmed},{ctlArmOn},{armed2}) rom={romIntact} ce=({ceNormalOk},{noAckKeptArm},{ceDroppedOnce},{ceRecovered}) uni=({uniDroppedOnce},{uniRecovered}) bad={mBadOk} d0={mDisarm0Ok} m2={m2Ok} m3={m3Ok} logs=({hasArmLog},{hasArmCountLog},{hasDisarmLog},{dropLogs}) passed={dev.Passed}"
 
 let private testMt7922McuQuarantineRecoveryContract () =
-    // Deterministic mirror of os/mt7922.fs MCU-wedge quarantine + bounded re-init parity.
+    // Deterministic mirror of drivers/network/mt7922.fs MCU-wedge quarantine + bounded re-init parity.
     let maxRecovery = 2
     let mutable activated = true
     let mutable serving = true
@@ -1504,7 +1542,7 @@ let private testTcpAdler32OverflowSafeParity () =
     check "tcp-adler32-overflow-safe-parity" ok "Adler-32 step overflowed or mismatched reference"
 
 let private testWlanAuditHardeningAndReplayHygiene () =
-    // Deterministic mirror of os/wlan.fs Wave 7 audit fixes:
+    // Deterministic mirror of services/network/wlan.fs Wave 7 audit fixes:
     //   1. wskSetKey key-tail zeroization even when SuppActive=0 or attempt mismatch
     //   2. wfkRxMgmt suppressed while Rfkill=true (no stale beacon repopulation)
     //   3. wfkRxEapol forwarded only in wlSAssocDone / wlSHandshake / wlSConnected
@@ -1627,7 +1665,7 @@ let private testWlanAuditHardeningAndReplayHygiene () =
     let flapResetOk =
         state = wfStIdle && suppActive = 0 && waitCookie = 0 && keysPending = 0 &&
         eapolCookie = 0 && keysInstalled = 0 && handshakeDone = 0 && igtkMask = 0 && bssN = 0
-    // 6. Stale handshake state timeout matrix matches os/wlan.fs wlTick
+    // 6. Stale handshake state timeout matrix matches services/network/wlan.fs wlTick
     let timesOutInTick st =
         st >= 10 && st <> wlSConnected && st <> 16 && st <> 19
     let timeoutMatrixOk =
@@ -1893,7 +1931,7 @@ let private testIwlFailInitCmdControl (tmp: string) =
         $"nonFh={nonFhOk} fh={fhOk} (arm={fhArm3},ign={fhIgnoresSysInit},mid={fhMid},a3={fhAfter3},closed={fhDev.Trans.RxQueue(0).Closed - fhC1}) errs=({dev.Errors},{fhDev.Errors})"
 
 let private testWpaForgedM3Hardening () =
-    // Deterministic mirror of os/wpa.fs wpOnEapol + wpOnM3 (Wave 8 forged-M3 hardening):
+    // Deterministic mirror of services/network/wpa.fs wpOnEapol + wpOnM3 (Wave 8 forged-M3 hardening):
     // forged M3 with newer replay counter & bad MIC or wrong ANonce is silently dropped
     // without tearing down the active valid handshake or advancing wpReplay.
     let keyInfoInstall = 0x1000
@@ -1955,7 +1993,7 @@ let private testWpaForgedM3Hardening () =
         $"badMic={afterBadMic} badNonce={afterBadNonce} valid={afterValidM3} postForged={afterPostForged} retry={afterValidRetry} rsneAbort={rsneAbort}"
 
 let private testWpaSaeForgedCommitConfirmAndAntiClog () =
-    // Deterministic mirror of os/wpa.fs wpOnSae / wpOnAntiClog / wpOnPeerCommit / wpOnPeerConfirm
+    // Deterministic mirror of services/network/wpa.fs wpOnSae / wpOnAntiClog / wpOnPeerCommit / wpOnPeerConfirm
     // driven by real P-256 SAE math from FakeWifi.Air.SaeCore / SaeInstance.
     let runSae (h2e: bool) =
         let ssid = Text.Encoding.UTF8.GetBytes "fsc-wpa3"
@@ -2167,7 +2205,7 @@ let private testMt7922DmaInitResetsDrxPtr () =
         $"adv={advancedBefore}({didxBefore}) stale={staleAfterWfsysRst} clr={clearedByRstDrx} cidx={cidxReprog} old={oldSlotClean} slot0={landedAtSlot0} protoErr={dev.Firmware.ProtocolErrors}"
 
 let private testIwlResumeFailedLatchSymmetry () =
-    // Mirrors os/iwl.fs:2244-2316 with FAIL_INIT_COUNT=1 and verifies that
+    // Mirrors drivers/network/iwl.fs:2244-2316 with FAIL_INIT_COUNT=1 and verifies that
     // ResumeFailed stays latched across wfkJoin retries (even when TxQuarantined
     // remains true) until an rfkill toggle clears ResumeFailed.
     let maxRecovery = 2
@@ -2238,7 +2276,7 @@ let private testIwlResumeFailedLatchSymmetry () =
     let latchedAfter1 =
         rc1 = 5 && resumeFailed && not activated && attempts = 1 && restarts = 1 && failInitRemaining = 0
     // 2. Even if TxQuarantined stays true (e.g. TxQid = 0 edge) across wfkJoin retries and powerStep,
-    //    os/iwl.fs:2284 gates recoverTxQuarantine on not ResumeFailed so FAIL_INIT_COUNT=1 stays latched.
+    //    drivers/network/iwl.fs:2284 gates recoverTxQuarantine on not ResumeFailed so FAIL_INIT_COUNT=1 stays latched.
     txQuarantined <- true
     let rc2 = joinWithRecovery ()
     let rc3 = joinWithRecovery ()
@@ -2506,7 +2544,7 @@ let private testSaeAntiClogLogSilence () =
         $"offHnp={offHnp} offH2e={offH2e} onHnp={onHnp} onH2e={onH2e}"
 
 let private testIwlOnScanActivatedResumeFailedGuard () =
-    // Deterministic mirror of os/iwl.fs:iwlOnScan guard ordering (Wave 10).
+    // Deterministic mirror of drivers/network/iwl.fs:iwlOnScan guard ordering (Wave 10).
     let mutable scanStarts = 0
     let mutable scanCookie = 0
     let runScan (fits: bool) (ssidLen: int) (rfkill: int) (activated: bool) (resumeFailed: bool) (scanning: int) (bands: int) (startOk: bool) =
@@ -2542,7 +2580,7 @@ let private testIwlOnScanActivatedResumeFailedGuard () =
         $"bad={badLen} rf={rfkillWins} inact={inactiveEio} rfail={resumeFailedEio} busy={busyEbusy} bands={noBands} sfail={startFail} noPre={noPrematureStart} ok={okStart}"
 
 let private testMt7922RecoverMcuResumeFailedGuard () =
-    // Deterministic mirror of os/mt7922.fs:mtRecoverMcu defensive ResumeFailed guard (Wave 10).
+    // Deterministic mirror of drivers/network/mt7922.fs:mtRecoverMcu defensive ResumeFailed guard (Wave 10).
     let maxRecovery = 2
     let mutable mcuQuarantined = false
     let mutable resumeFailed = false
@@ -2586,7 +2624,7 @@ let private testMt7922RecoverMcuResumeFailedGuard () =
         $"notQ={notQOk} eio={blockedEio} rf={blockedRfkill} rec={recOk} exh={exhaustedOk} attempts={attempts} restarts={restarts}"
 
 let private testIwlCmdActivatedGuard () =
-    // Deterministic mirror of Wave 11 os/iwl.fs:iwlCmd Activated guard plus
+    // Deterministic mirror of Wave 11 drivers/network/iwl.fs:iwlCmd Activated guard plus
     // wfkSetKey (non-FH & FH) and unprotected wfkTxMgmt while ResumeFailed=true.
     let mutable activated = false
     let mutable resumeFailed = true
@@ -2685,7 +2723,7 @@ let private testIwlCmdActivatedGuard () =
         $"res={blockedEvenResuming} sk={setKeyNonFh} skFh={setKeyFh} txM={txMgmtBlocked} rf={rfkillBlocked} rOk={resumingAllowed} hw={hwBlocked} act={activeKeyOk}"
 
 let private testMt7922ActivatedAndQuarantineGuards () =
-    // Deterministic mirror of Wave 11 os/mt7922.fs mtCmd, mtCmdNoWait, and mtTxFrame
+    // Deterministic mirror of Wave 11 drivers/network/mt7922.fs mtCmd, mtCmdNoWait, and mtTxFrame
     // Activated / McuQuarantined guards (incl. wfkSetKey and unprotected wfkTxMgmt
     // while ResumeFailed=true).
     let mutable serving = false
@@ -2822,7 +2860,7 @@ let private testMt7922ActivatedAndQuarantineGuards () =
         $"boot={bootCmdsAllowed} iCmd={inactiveCmdBlocked} iKey={inactiveSetKey} iTx={inactiveTxMgmt} qCmd={quarCmdBlocked} qKey={quarSetKey} qTx={quarTxMgmt} act={activeOk}"
 
 let private testMt7922TxMgmtSeqGuard () =
-    // Deterministic mirror of Wave 13/14 os/mt7922.fs:mtTxMgmt guard:
+    // Deterministic mirror of Wave 13/14 drivers/network/mt7922.fs:mtTxMgmt guard:
     // not activated || mcuQuarantined must release buffer and return 0 before
     // setting the 0x40 protected bit, incrementing TxSeq, or writing sequence bytes.
     let mutable activated = false
@@ -2860,7 +2898,7 @@ let private testMt7922TxMgmtSeqGuard () =
         $"inact={inactiveOk} noBuf={inactiveNoBufOk} quar={quarOk} unprot={activeUnprotOk} prot={activeProtOk} seq={txSeq} fc1={frameFc1:X} fseq={frameSeqWord:X}"
 
 let private testWlanPostConnectGtkRekeyFailure () =
-    // Deterministic mirror of Wave 13 os/wlan.fs post-connect GTK/IGTK rekey
+    // Deterministic mirror of Wave 13 services/network/wlan.fs post-connect GTK/IGTK rekey
     // failure handling (wlRekeyFail, wlOnDone, wlOnSupp).
     let wlSConnected = 15
     let wlIdle = 0
@@ -3578,7 +3616,7 @@ let private testApIgtkRekeyControl (tmp: string) =
         $"idleG={idleGlobal} idleAp={idleAp} nonPmf={nonPmfGlobal && nonPmfAp && nonPmfUnchanged} gtkOnly={gtkOnlyOk} rot={igtkRotated1} g1={g1IgtkValid} log={igtkCompleteLogged} flip={flippedBack} iwlCtl={iwlIdleCtl} mtCtl={mtIdleCtl}"
 
 let private testIwlCmdOkStatusCheck () =
-    // Model contract mirroring os/iwl.fs:iwlCmdOk and unified command callers.
+    // Model contract mirroring drivers/network/iwl.fs:iwlCmdOk and unified command callers.
     let iwlCmdOk (cmdOk: int) (resp: byte[]) =
         if cmdOk = 1 && resp.Length >= 4 && Le.u32 resp 0 = 0u then 1 else 0
 
@@ -3722,7 +3760,7 @@ let private testKdfEapolMicVectors () =
         $"cmac={cmacVectorsOk} dispatch={dispatchOk} kck={kckOk} reject={rejectOk}"
 
 let private testIwlTxQueueAddRespGuard () =
-    // Exact contract mirroring os/iwl.fs:iwlTxQueueAdd (lines 1357-1364) and iwlCmdOk.
+    // Exact contract mirroring drivers/network/iwl.fs:iwlTxQueueAdd (lines 1357-1364) and iwlCmdOk.
     let simTxQueueAdd (initQid: int) (cmdOk: int) (resp: byte[]) =
         let mutable txQid = initQid
         let rc =
@@ -3757,7 +3795,7 @@ let private testIwlTxQueueAddRespGuard () =
 
 let private testIgtkRekeySoftwareInstallAndFail () =
     // End-to-end WPA3-SAE (AKM_SAE, keyVer 0, PMF mandatory) IGTK rekey flow plus
-    // model contract of os/wpa.fs:wpInstallGroup + os/wlan.fs:970-999 + mtSecKey:1233.
+    // model contract of services/network/wpa.fs:wpInstallGroup + services/network/wlan.fs:970-999 + mtSecKey:1233.
     let clock = TestClock()
     let logs = List<string>()
     let mlog = { new IMediumLog with member _.Log(_, m) = logs.Add m }
@@ -3862,7 +3900,7 @@ let private testIgtkRekeySoftwareInstallAndFail () =
             true
         | _ -> false
 
-    // Trigger igtk-rekey on the SAE PMF STA and parse KDEs exactly like os/wpa.fs:wpInstallGroup.
+    // Trigger igtk-rekey on the SAE PMF STA and parse KDEs exactly like services/network/wpa.fs:wpInstallGroup.
     let wfCipherCcmp, wfCipherBipCmac = 1, 2
     let wfKeyGroup, wfKeyIgtk = 2, 4
     let mutable wpaGtkId, wpaGtk = ap.GtkId, Array.copy ap.Gtk
@@ -3957,7 +3995,7 @@ let private testIgtkRekeySoftwareInstallAndFail () =
     badEvents.AddRange events
     let malformedOk = (badEvents |> Seq.filter ((=) "igtk-rekey-fail:22") |> Seq.length) = 4
 
-    // mtSecKey contract (os/mt7922.fs:1233): wfKeyIgtk returns 95 (EOPNOTSUPP).
+    // mtSecKey contract (drivers/network/mt7922.fs:1233): wfKeyIgtk returns 95 (EOPNOTSUPP).
     let mtSecKeyIgtkRet = 95
 
     env.Aps |> Seq.iter (fun a -> a.Stop())
@@ -3972,7 +4010,7 @@ let private testWpaAkmPsk256EndToEndAndMicReject () =
     let wfKeyPairwise, wfKeyGroup, wfKeyIgtk = 1, 2, 4
     let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
 
-    // 1. Mirror of os/wlan.fs:wlParseRsn and wlPick selection rules for AKM 2, AKM 6 (PSK256+PMF), AKM 8 (SAE).
+    // 1. Mirror of services/network/wlan.fs:wlParseRsn and wlPick selection rules for AKM 2, AKM 6 (PSK256+PMF), AKM 8 (SAE).
     let parseRsn (ie: byte[]) =
         let len = int ie.[1]
         let p = ie.[2 .. 2 + len - 1]
@@ -4033,7 +4071,7 @@ let private testWpaAkmPsk256EndToEndAndMicReject () =
         not (pickSupported wfSecWpa2 6 7 wfCapPmf) &&
         pickSupported wfSecWpa2 2 12 0
 
-    // 2. Mirror of os/wpa.fs:wpStart, wpKeyVer, wpDerivePtk, wpMic, wpOnEapol validation for AKM 6.
+    // 2. Mirror of services/network/wpa.fs:wpStart, wpKeyVer, wpDerivePtk, wpMic, wpOnEapol validation for AKM 6.
     let wpKeyVer akm = if akm = 2 then 2 elif akm = 6 then 3 else 0
     let wpStartStatus akm mfp pwLen =
         let minPw = if akm = 8 then 1 else 8
@@ -4108,7 +4146,7 @@ let private testWpaAkmPsk256EndToEndAndMicReject () =
             let f = Frame r
             f.IsMgmt && f.Subtype = 1 && f.Bytes.Length >= 30 && Le.u16 f.Bytes 26 = 0)
 
-    // Stateful supplicant mirror matching os/wpa.fs:wpOnEapol / wpCheckMic / wpInstallGroup.
+    // Stateful supplicant mirror matching services/network/wpa.fs:wpOnEapol / wpCheckMic / wpInstallGroup.
     let pmk = Kdf.pskPmk pass (Text.Encoding.UTF8.GetBytes ssid)
     let mutable kck = Array.zeroCreate<byte> 16
     let mutable kek = Array.zeroCreate<byte> 16
@@ -4328,7 +4366,7 @@ let private testWpaAkmPsk256EndToEndAndMicReject () =
         $"rsn={rsnSelectOk} start={startAndVerOk} beacon={beaconOk} auth={authOk} assoc={assocOk} hs={hsCompleteOk} gtk={gtkRekeyOk} igtk={igtkRekeyOk} drops={drops}"
 
 let private testWpaMixedAkm2And6Selection () =
-    // Explicit mirror of os/wlan.fs:wlParseRsn + wlPick and os/wpa.fs:wpKeyVer / wpStart / wpMic
+    // Explicit mirror of services/network/wlan.fs:wlParseRsn + wlPick and services/network/wpa.fs:wpKeyVer / wpStart / wpMic
     // for mixed RSNEs advertising both AKM 2 (PSK-SHA1) and AKM 6 (PSK-SHA256).
     let wfSecWpa2, wfSecWpa3 = 1, 2
     let wfCapPmf = 8
@@ -4421,7 +4459,7 @@ let private testWpaMixedAkm2And6Selection () =
 
 let private testWpaPsk256BipCmacBroadcastDeauthReject () =
     // Verifies AKM_PSK256 (pmf=2, AKM 6, keyVer=3) BIP-CMAC-128 group-addressed deauth
-    // verification mirroring os/wlan.fs:wlVerifyGroupMgmt + wlOnRxMgmt:
+    // verification mirroring services/network/wlan.fs:wlVerifyGroupMgmt + wlOnRxMgmt:
     // invalid MMIE (id, len, key id, uninstalled slot, bad MIC, tampered body/hdr)
     // and stale/replayed IPN must be rejected without advancing stored IPN or disconnecting.
     let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
@@ -4543,7 +4581,7 @@ let private testWpaPsk256BipCmacBroadcastDeauthReject () =
                         | None -> false
                     rekeyOk && gotKey5 && igtkMask = 3 &&
                     (logs |> Seq.exists (fun l -> l.Contains "4-way handshake complete (AKM 6, PMF True)"))
-    // Mirror of os/wlan.fs:wlVerifyGroupMgmt + wlOnRxMgmt for group-addressed deauth frames.
+    // Mirror of services/network/wlan.fs:wlVerifyGroupMgmt + wlOnRxMgmt for group-addressed deauth frames.
     let mutable ignored = 0
     let mutable disconnects = 0
     let verifyGroupMgmt (f: byte[]) =
@@ -4803,7 +4841,7 @@ let private testApBcastDeauthFaultControls (tmp: string) =
                                                   Mic = Array.zeroCreate 16; Data = [||] } false 0UL
                             (igtkMask &&& 1) <> 0 && ap.Stations.Length = 1 && ap.IgtkId = 4 && ap.Ipn = 0UL
 
-        // Mirror of os/wlan.fs:wlVerifyGroupMgmt for broadcast deauth verification.
+        // Mirror of services/network/wlan.fs:wlVerifyGroupMgmt for broadcast deauth verification.
         let verifyGroupMgmt (f: byte[]) =
             if f.Length < 44 then false, "short"
             else
@@ -5411,7 +5449,7 @@ let private testWlVerifyGroupMgmtBipCmacParity () =
     let key5  = Array.init 16 (fun i -> byte (0x50 + i))
     let key4b = Array.init 16 (fun i -> byte (0x90 + i))
 
-    // Mirror of os/wlan.fs:wlVerifyGroupMgmt using the exact PmfBuf page layout
+    // Mirror of services/network/wlan.fs:wlVerifyGroupMgmt using the exact PmfBuf page layout
     // and rbt-crypto return-value contract (aes_init -> rounds 10/12/14 or 0,
     // aes_cmac -> 16, ct_eq -> 1 or 0).
     let pmfBuf = Array.zeroCreate<byte> 4096
@@ -5589,7 +5627,7 @@ let private testWpaAesCryptoReturnChecks () =
         ok
     let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
 
-    // Deterministic behavioral mirror of os/wpa.fs wpMic / wpSendKey / wpCheckMic / wpOnM3 / wpOnGroup1
+    // Deterministic behavioral mirror of services/network/wpa.fs wpMic / wpSendKey / wpCheckMic / wpOnM3 / wpOnGroup1
     // using the exact rbt-crypto return contract:
     //   cryptoAesInitK -> rounds (10/12/14) on success, 0 on failure
     //   cryptoAesCmacK -> 16 on success
@@ -5887,7 +5925,7 @@ let private testWpaKeyDerivCryptoReturnChecks () =
             if buf.[i] <> 0uy then z <- false
         z
 
-    // Model state mirroring os/wpa.fs page layout and fail-closed contracts.
+    // Model state mirroring services/network/wpa.fs page layout and fail-closed contracts.
     let tmp = Array.zeroCreate<byte> 1024
     let tmp2 = Array.zeroCreate<byte> 1024
     let frameBuf = Array.zeroCreate<byte> 2048
@@ -6012,7 +6050,7 @@ let private testWpaKeyDerivCryptoReturnChecks () =
             0
 
     let wpOnPeerCommit () =
-        // Place peer scalar/element and secret k in tmp matching os/wpa.fs offsets.
+        // Place peer scalar/element and secret k in tmp matching services/network/wpa.fs offsets.
         Array.fill tmp 128 32 0x99uy
         Array.blit inPeerScalar 0 tmp 640 32
         Array.blit inPeerElem 0 tmp 672 64
@@ -6255,7 +6293,7 @@ let private testWpaSaeEcReturnChecksAndDoneGate () =
             if buf.[i] <> 0uy then z <- false
         z
 
-    // Deterministic model mirroring os/wpa.fs wpRandScalar, wpSaeCommit, wpOnSae.
+    // Deterministic model mirroring services/network/wpa.fs wpRandScalar, wpSaeCommit, wpOnSae.
     let tmp = Array.zeroCreate<byte> 1024
     let tmp2 = Array.zeroCreate<byte> 1024
     let pwe = Array.zeroCreate<byte> 64
@@ -6549,7 +6587,7 @@ let private testWpaSaeRejectAndZeroCryptoIgnore () =
             if buf.[i] <> 0uy then z <- false
         z
 
-    // Deterministic model mirroring os/wpa.fs W29 edits:
+    // Deterministic model mirroring services/network/wpa.fs W29 edits:
     // cryptoP256ScalarAddK, cryptoP256NegK, and wpOnSae reject latching/wipe.
     let st = Array.zeroCreate<byte> (4096 * 2)
     let wpPwOff = 0
@@ -6847,7 +6885,7 @@ let private testWpaFinishWipeKeyUnwrapAndConnectTailWipe () =
             if buf.[i] <> 0uy then z <- false
         z
 
-    // Deterministic behavioral mirror of W30 os/wpa.fs hardening:
+    // Deterministic behavioral mirror of W30 services/network/wpa.fs hardening:
     // wpFinish(status <> 0) latches Done=1, Active=0, PtkOk=0 and wipes 8 KiB St;
     // wpFinish(0) preserves Active=1, PtkOk=1, St;
     // wpRandScalar/wpOnM1 fail closed on wpRandom <> 1;
@@ -8101,6 +8139,7 @@ let main _ =
         testIwlFhQueueBounds tmp
         testIwlPnvmSuppressedAfterStop tmp
         testIwlSplitInitRtAndRfkill tmp
+        testHeNegotiation tmp
         testIwlStaTeardownNoCrash tmp
         testIwlStatsSuppressedAfterStop tmp
         testMt7922ResetAndParity ()

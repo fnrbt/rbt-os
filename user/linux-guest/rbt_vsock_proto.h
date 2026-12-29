@@ -36,7 +36,7 @@ extern "C" {
 #define RBT_WL_SHM_RESIZE_SIZE   8u
 #define RBT_WL_SHM_CLOSE_SIZE    4u
 
-/* ---------- Control RPC constants (portal + cokernel agent) ---------- */
+/* ---------- Control RPC constants (portal + system-linux agent) ---------- */
 
 #define RBT_CTL_MAGIC            0x52435431u /* "RCT1" uint32 LE */
 #define RBT_CTL_HEADER_SIZE      12u
@@ -52,8 +52,8 @@ extern "C" {
 #define RBT_CTL_PORTAL_CLIPBOARD_GET 0x0104u
 #define RBT_CTL_PORTAL_CLIPBOARD_SET 0x0105u
 
-/* Co-kernel agent RPC message types */
-#define RBT_CTL_COKERNEL_REQUEST     0x0201u
+/* System Linux agent RPC message types */
+#define RBT_CTL_SYSTEM_LINUX_REQUEST     0x0201u
 #define RBT_CTL_INSTALL_PROGRESS     0x0202u
 
 /* VirGL / Gpu/1 3D command forwarding RPC message types */
@@ -74,7 +74,7 @@ extern "C" {
 #define RBT_VSOCK_CID_HOST           2u
 #define RBT_WL_VSOCK_PORT            5000u
 #define RBT_PORTAL_VSOCK_PORT        5001u
-#define RBT_COKERNEL_VSOCK_PORT      5002u
+#define RBT_SYSTEM_LINUX_VSOCK_PORT      5002u
 
 /* ---------- VirGL / Gpu/1 3D bounds & constants (matching GpuRenderSeam) ---------- */
 
@@ -462,7 +462,7 @@ static inline int rbt_ctl_msg_type_valid(uint16_t t) {
     case RBT_CTL_PORTAL_OPEN_URI:
     case RBT_CTL_PORTAL_CLIPBOARD_GET:
     case RBT_CTL_PORTAL_CLIPBOARD_SET:
-    case RBT_CTL_COKERNEL_REQUEST:
+    case RBT_CTL_SYSTEM_LINUX_REQUEST:
     case RBT_CTL_INSTALL_PROGRESS:
     case RBT_CTL_GPU_RESOURCE_CREATE:
     case RBT_CTL_GPU_RESOURCE_DESTROY:

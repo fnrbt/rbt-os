@@ -3,8 +3,11 @@
 /// configured from CLI-style flags (the in-QEMU device passes its `args=`
 /// property through).
 ///
-///   --lpss-device 0x51e8          PCI device ID (ADL-P I2C0; any ID that
-///                                 intel-lpss-pci binds to bxt_i2c_info)
+///   --lpss-device 0x51e8          PCI device ID (default ADL-P I2C0); selects the
+///                                 IC input clock and the PCH GPIO flavour:
+///                                   9d60..9d65             SPT-LP, 120 MHz, INT344B
+///                                   9de8..9deb, 9dc5..9dc6 CNP-LP, 216 MHz, INT34BB
+///                                   others                 133 MHz, INTC1055
 ///   --revision 0x01
 ///   --subsystem 8086:7270         subsystem vendor:device
 ///   --no-touchpad                 bare controller (empty bus)
@@ -24,10 +27,14 @@
 ///   --irq apic|gpio               touchpad interrupt wiring: apic = straight to
 ///                                 the aux IOAPIC line (ACPI Interrupt());
 ///                                 gpio = pad GPP_E7 of an emulated PCH GPIO
-///                                 controller (INTC1055, ACPI GpioInt()), whose
+///                                 controller (ACPI GpioInt() pin 327 on INTC1055,
+///                                 103 on INT344B, 295 on INT34BB), whose
 ///                                 shared interrupt is the aux line
-///   --gpio-base 0xfed50000        GPA of the 4 GPIO community windows (64 KiB each)
+///   --gpio-base 0xfed50000        GPA of the GPIO community windows (64 KiB each;
+///                                 4 on INTC1055, 3 on INT344B/INT34BB)
 ///   --gpio-lock                   firmware locks the touchpad pad's config
+///   --nack-input                  NACK the first input-report read once (I2C-HID
+///                                 pad only), to test host recovery
 namespace FakeHid
 
 open System
@@ -52,7 +59,8 @@ type ModelOptions =
       GpioBase: uint64
       GpioLock: bool
       Pad: string
-      ElanAddr: int }
+      ElanAddr: int
+      NackInput: bool }
 
 module ModelOptions =
     let defaults =
@@ -74,7 +82,8 @@ module ModelOptions =
           GpioBase = 0xfed50000UL
           GpioLock = false
           Pad = "ptp"
-          ElanAddr = 0x15 }
+          ElanAddr = 0x15
+          NackInput = false }
 
     let private num (s: string) =
         if s.StartsWith "0x" then Convert.ToInt64(s.Substring 2, 16) else int64 s
@@ -117,6 +126,7 @@ module ModelOptions =
                 if m <> "ptp" && m <> "elan" then failwith "--pad takes ptp or elan"
                 o <- { o with Pad = m }
             | "--elan-addr" -> o <- { o with ElanAddr = int (num (next ())) }
+            | "--nack-input" -> o <- { o with NackInput = true }
             | a -> failwith $"""unknown model flag {a}"""
             i <- i + 1
         o
@@ -131,27 +141,38 @@ module LpssDefaults =
           CompVersion = 0x3132302Au     // "120*"
           CompParam1 = 0x003f3feeu }
 
+    /// IC input clock by PCI device ID (Linux intel-lpss-pci.c: spt_i2c_info
+    /// 120 MHz, cnl_i2c_info 216 MHz, bxt_i2c_info 133 MHz).
+    let clockHz (deviceId: uint16) =
+        match deviceId with
+        | d when d >= 0x9d60us && d <= 0x9d65us -> 120_000_000L
+        | d when (d >= 0x9de8us && d <= 0x9debus) || d = 0x9dc5us || d = 0x9dc6us -> 216_000_000L
+        | _ -> dw.ClockHz
+
+    let dwFor (deviceId: uint16) = { dw with ClockHz = clockHz deviceId }
+
 type FakeHidModel(opts: ModelOptions, clock: IClock, intx: IIrqLine, auxIrq: IIrqLine, log: Logger) =
+    let pch = PchGpioLayouts.forLpssDevice opts.LpssDevice
     let gpio =
         if opts.IrqMode <> "gpio" then None
         else
-            let g = PchGpio(PchGpioLayouts.tglLp, 0x0094u, auxIrq, (fun s -> log s))
+            let g = PchGpio(pch.CommunityLayouts, pch.RevisionId, auxIrq, (fun s -> log s))
             // Firmware's pad setup for the touchpad interrupt: GPIO mode, RX
             // only, level, inverted (active-low line), PLTRST domain, GPIO
             // driver ownership (HOSTSW_OWN=1).  Other pads: native function 1.
-            g.Communities.[PchGpioLayouts.touchpadCommunity].SetDefault(
-                PchGpioLayouts.touchpadPad,
+            g.Communities.[pch.TouchCommunity].SetDefault(
+                pch.TouchPad,
                 { Dw0 = 0x80800100u; Dw1 = 0u; HostOwned = true; Locked = opts.GpioLock; LockedTx = opts.GpioLock })
             g.Reset()
             Some g
     let touchIrq =
         match gpio with
-        | Some g -> g.PadLine(PchGpioLayouts.touchpadCommunity, PchGpioLayouts.touchpadPad, true)
+        | Some g -> g.PadLine(pch.TouchCommunity, pch.TouchPad, true)
         | None -> auxIrq
     let lpss =
         LpssI2c(
             { VendorId = 0x8086us; DeviceId = opts.LpssDevice; Revision = opts.Revision; ClassCode = 0x0c8000u
-              SubsystemVendor = opts.SubsystemVendor; SubsystemId = opts.SubsystemId; Dw = LpssDefaults.dw },
+              SubsystemVendor = opts.SubsystemVendor; SubsystemId = opts.SubsystemId; Dw = LpssDefaults.dwFor opts.LpssDevice },
             clock, intx, log)
     let script = opts.GestureFile |> Option.map Gesture.load
     let elan =
@@ -180,6 +201,7 @@ type FakeHidModel(opts: ModelOptions, clock: IClock, intx: IIrqLine, auxIrq: IIr
                     { Address = opts.HidAddr; Name = $"""i2c-hid@{opts.HidAddr:x2}"""; Regs = opts.HidRegs
                       ResetDelayNs = int64 (opts.ResetMs * 1e6); QueueDepth = 16 },
                     ptp, clock, touchIrq, log)
+            if opts.NackInput then hid.NackNextInput()
             lpss.Bus.Attach hid
             Some ptp, Some hid
     do

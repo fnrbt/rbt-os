@@ -12,7 +12,7 @@
  *   - rbt_caprpc_read_resp(offset, out_buf, out_cap)
  *   - rbt_surface_shutdown()
  *
- * Wire ABI matches os/raw_surface.fs and os/chan.fs (RBT_SYS_CHAN_* syscalls).
+ * Wire ABI matches lib/graphics/raw_surface.fs and os/chan.fs (RBT_SYS_CHAN_* syscalls).
  */
 #include "../dotnet-pal/rbt_pal.h"
 

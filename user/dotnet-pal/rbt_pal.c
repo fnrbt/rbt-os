@@ -1525,10 +1525,15 @@ int64_t rbt_pal_vfs_list(
                 const uint8_t *np = NULL;
                 uint32_t nl = 0U;
                 if (pal_expect_text_slice(rx_len, &rpos, &np, &nl) != 0) { pal_unlock(); return -1; }
-                uint32_t cl = (nl > RBT_PAL_VFS_NAME_MAX) ? RBT_PAL_VFS_NAME_MAX : nl;
-                if (cl > 0U) pal_copy((uint8_t *)ent.name, np, cl);
-                ent.name[cl] = '\0';
-                ent.name_len = cl;
+                /* Never alias distinct names by returning a truncated prefix. */
+                if (nl > RBT_PAL_VFS_NAME_MAX) {
+                    rbt_set_errno(RBT_EINVAL);
+                    pal_unlock();
+                    return -1;
+                }
+                if (nl > 0U) pal_copy((uint8_t *)ent.name, np, nl);
+                ent.name[nl] = '\0';
+                ent.name_len = nl;
             } else if (pal_str_eq_len(k, kl, "is_dir")) {
                 int d = 0;
                 if (pal_expect_bool(rx_len, &rpos, &d) != 0) { pal_unlock(); return -1; }
@@ -1738,7 +1743,7 @@ int rbt_pal_blk_flush(uint64_t blk_cap) {
 #define RBT_PAL_BLK_SHM_CHUNK_MAX 256U
 
 /* Block/1 methods 6 (read_shm) and 7 (write_shm) take CapRpc.Text
- * "lba:count:shmHandle:shmOff" (matching os/block_cap.fs) and return Word
+ * "lba:count:shmHandle:shmOff" (matching services/storage/block_cap.fs) and return Word
  * equal to count * RBT_PAL_BLK_SIZE.
  */
 static int pal_blk_shm_xfer(
@@ -2115,6 +2120,33 @@ int rbt_pal_gpu_submit3d(
               pal_expect_word(rx_len, &rpos, &gpu_rc) == 0) ? 0 : -1;
     pal_unlock();
     if (rc != 0) return -1;
+    /* Positive values are image tickets: forward them whole or not at all. */
+    if (gpu_rc < (int64_t)INT32_MIN || gpu_rc > (int64_t)INT32_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return (int)gpu_rc;
+}
+
+int rbt_pal_gpu_release_texture(uint64_t gpu_cap, uint32_t key) {
+    if (gpu_cap == 0ULL || key == 0U || key > (uint32_t)INT32_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int64_t gpu_rc = -1;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(gpu_cap, 11U /* release_texture */, &req_id, &ok);
+    pal_rv_word(&pos, (int64_t)key, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_word(rx_len, &rpos, &gpu_rc) == 0) ? 0 : -1;
+    pal_unlock();
+    if (rc != 0) return -1;
+    if (gpu_rc < (int64_t)INT32_MIN || gpu_rc > 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
     return (int)gpu_rc;
 }
 

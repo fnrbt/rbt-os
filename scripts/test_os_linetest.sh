@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claimed test (track Z): line-atomic console on -smp 4. fw_cfg
 # opt/fsc/linetest=N spawns 2N procs that build lines from pieces with busy
-# waits in between (os/linetest.fs) while ring-3 hello prints A/B/C and its
+# waits in between (harness/probes/linetest.fs) while ring-3 hello prints A/B/C and its
 # heartbeat dots. Every [LT..] line must arrive whole and alone:
 #   [LTi] n=<k> a=i b=i c=i end
 # and no line may hold a piece of another proc's output (an [LT, [SCHED],

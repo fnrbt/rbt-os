@@ -379,7 +379,9 @@ let pageAllocK () : KPtr = kvaOfPaddr (pageAllocP ())
 let pageAllocContiguousK (count: int) : KPtr = kvaOfPaddr (pageAllocContiguousP count)
 let pageAllocAlignedK (count: int) (alignment: int) : KPtr = kvaOfPaddr (pageAllocAlignedP count alignment)
 let pageFreeContiguousK (k: KPtr) (count: int<pages>) = pagePoolFreeK kernelPool k count |> ignore
-let pageFreeK (k: KPtr) = pagePoolFreeK kernelPool k 1<pages> |> ignore
+/// Whether the allocator took the page back.
+let internal pageTryFreeK (k: KPtr) : bool = pagePoolFreeK kernelPool k 1<pages>
+let pageFreeK (k: KPtr) = pageTryFreeK k |> ignore
 let pageFreeP (p: PAddr) = pageFreeK (kvaOfPaddr p)
 
 
@@ -575,8 +577,69 @@ let private pageMapIdentity4kWbLocked (a: PAddr) : int =
 [<Measure>] type userva
 type UserVa = int64<userva>
 let umUserWindowBase : UserVa = 0x8000000000L<userva>
+
+// Sparse NT address space: PDPT entries 4..11 of the same PML4 slot. The gap
+// between the two windows stays available to supervisor identity mappings.
+let pageSparseBase = 0x8100000000L
+let pageSparseLimit = 0x8300000000L
+// Off unless the boot profile calls pageEnableSparse. `Allowed` is set by
+// pageInit when firmware leaves the window alone, and cleared for good by the
+// first supervisor mapping in it or by a refused activation.
+let mutable private pageSparseEnabled = false
+let mutable private pageSparseAllowed = false
+
+/// True for a PML4[1] PDPT index owned by private sparse mappings. Always false
+/// while the window is inactive: supervisor entries are then shared as usual.
+let pageSparsePdpt (i: int) : bool = pageSparseEnabled && i >= 4 && i < 12
+
+let private pageSparseOverlap (start: int64) (finish: int64) =
+    start < pageSparseLimit && finish > pageSparseBase
+
+/// Can a memory BAR at this base reach the sparse window? A BAR is a power of
+/// two in size and aligned to it, so its lowest set address bit bounds the size
+/// without probing the device. Below the window only 0x8000000000 can reach it.
+/// Zero is unassigned. The low four bits (BAR flags) are ignored.
+let pageSparseBarConflict (baseAddress: int64) : bool =
+    let a = baseAddress &&& ~~~0xFL
+    a > 0L && a < pageSparseLimit && pageSparseOverlap a (a + (a &&& (0L - a)))
+
+/// BSP only, after PCI enumeration and before any private root or other CPU
+/// exists. `barsClear`: no memory BAR satisfies pageSparseBarConflict. The first
+/// call is final: it activates the window, or leaves it to supervisor mappings
+/// if barsClear is false, firmware needs the range or something was mapped there.
+let pageEnableSparse (barsClear: bool) : unit =
+    if not pageSparseEnabled then
+        if barsClear && pageSparseAllowed then pageSparseEnabled <- true
+        else pageSparseAllowed <- false
+
+// Only conventional RAM may lie in the window: the kernel never uses RAM that
+// high. Any other type may be firmware, runtime or MMIO state still in use.
+// Page counts are compared, not end addresses, so a huge count cannot wrap.
+let private pageSparseConflict (di: int) =
+    let phys = int64 (bootMemDescPhys di)
+    let pages = bootMemDescPages di
+    bootMemDescType di <> 7 && pages <> 0L && phys >= 0L && phys < pageSparseLimit &&
+    (phys >= pageSparseBase || pages < 0L || pages > (pageSparseBase - phys) / pageSizeL)
+
+// The boot framebuffer is in use from the first instruction, and firmware need
+// not describe it in the memory map.
+let private pageSparseGopConflict () =
+    let fb = int64 (bootGopFb ())
+    let bytes = max 1L (int64 (bootGopStride ()) * int64 (bootGopH ()))
+    fb > 0L && fb < pageSparseLimit && (fb >= pageSparseBase || bytes > pageSparseBase - fb)
+
+// acpiInit has already installed the ECAM window, which firmware need not
+// describe in the memory map either. The base is that of bus 0, each bus takes
+// 1 MiB and the last bus is inclusive. The end is computed only for a base
+// below the limit, so it cannot wrap.
+let private pageSparseEcamConflict () =
+    let ecam = int64 (paddrOfKva (int64 (pciEcamBase ()) * 1L<kva>))
+    pciHasEcam () && ecam > 0L && ecam < pageSparseLimit &&
+    pageSparseOverlap ecam (ecam + ((int64 pciEcamBusEnd + 1L) <<< 20))
+
 let private pageMappingUserWindow (start: int64) (finish: int64) =
-    start < int64 umUserWindowBase + pagePdSpanL && finish > int64 umUserWindowBase
+    (start < int64 umUserWindowBase + pagePdSpanL && finish > int64 umUserWindowBase) ||
+    (pageSparseEnabled && pageSparseOverlap start finish)
 
 // Kernel virtual region for process heaps (24 TiB, PML4 entries 48 and 49).
 // No identity mapping may enter it.
@@ -584,8 +647,13 @@ let pageHeapBase = 0x180000000000L
 let private pageHeapSlots = 256
 let private pageHeapSlotSpan = 0x100000000L
 let private pageHeapEnd = pageHeapBase + int64 pageHeapSlots * pageHeapSlotSpan
-let private pageMappingReserved (start: int64) (finish: int64) =
-    pageMappingUserWindow start finish || (start < pageHeapEnd && finish > pageHeapBase)
+// Every supervisor mapping change (identity, WC, stack guard) asks here first.
+// One that is let into the inactive sparse window keeps it inactive for good,
+// even if the change then fails: the caller may use a firmware mapping instead.
+let private pageMappingRefused (start: int64) (finish: int64) =
+    let refused = pageMappingUserWindow start finish || (start < pageHeapEnd && finish > pageHeapBase)
+    if not refused && pageSparseOverlap start finish then pageSparseAllowed <- false
+    refused
 
 // High allocation metadata lives below 4 GiB; count and first free index
 // are shared kernel memory, as are the bitmap words that follow them. Cap
@@ -685,12 +753,17 @@ let pageInit () =
     pageInitLow ()
     let descriptors = pageMapCount ()
     let mutable top = pageHighBase
+    let mutable sparse = descriptors > 0 && not (pageSparseGopConflict ()) && not (pageSparseEcamConflict ())
     let mutable i = 0
     while i < descriptors do
         if bootMemDescType i = 7 then
             let finish = min (int64 umUserWindowBase) (int64 (bootMemDescPhys i) + bootMemDescPages i * pageSizeL)
             top <- max top finish
+        if pageSparseConflict i then sparse <- false
         i <- i + 1
+    // Records the firmware, framebuffer and ECAM veto only; the window stays inactive.
+    pageSparseEnabled <- false
+    pageSparseAllowed <- sparse
     let count = int ((top - pageHighBase) / pagePtSpanL)
     if count > 0 then
         let pages = (int (16<bytes> + 2 * poolMapBytes count) + pageSize - 1) / pageSize
@@ -727,7 +800,7 @@ let mutable pageKernelMapEpoch : int64 = 1L
 /// Identity-map one page without replacing existing mappings or guards.
 let pageMapIdentity4kP (a: PAddr) : int =
     let start = pageAlignDown (int64 a)
-    if pageMappingReserved start (start + pageSizeL) then 0
+    if pageMappingRefused start (start + pageSizeL) then 0
     else
         let state = pageMappingLock ()
         let wp = pageWpOff ()
@@ -742,7 +815,7 @@ let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int =
     let start = pageAlignDown (int64 p)
     let finish = pageAlignUp (int64 p + int64 bytes)
     let mutable a = start
-    let mutable ok = if pageMappingReserved start finish then 0 else 1
+    let mutable ok = if pageMappingRefused start finish then 0 else 1
     let state = pageMappingLock ()
     let wp = pageWpOff ()
     while a < finish && ok = 1 do
@@ -758,7 +831,7 @@ let pageMapIdentityRangeWbP (p: PAddr) (bytes: int) : int =
     let start = pageAlignDown (int64 p)
     let finish = pageAlignUp (int64 p + int64 bytes)
     let mutable a = start
-    let mutable ok = if pageMappingReserved start finish then 0 else 1
+    let mutable ok = if pageMappingRefused start finish then 0 else 1
     let state = pageMappingLock ()
     let wp = pageWpOff ()
     while a < finish && ok = 1 do
@@ -860,6 +933,10 @@ let private pageHeapGive state record (entry: int64) =
 // Frames to promise for `leaves` pages, with every table the window can need.
 let private pageHeapPromiseFor pages leaves =
     min pages leaves + pages / 512 + 1 + pages / 262144 + 1
+
+/// Frames a heap window of `count` pages can ever hold: every page and every
+/// page table. `count` must be in 1 .. maxPages, so the sum cannot overflow.
+let internal pageHeapWindowCost (count: int<pages>) : int = pageHeapPromiseFor (int count) (int count)
 
 /// Reserve `count` pages of address space; `guaranteed` of them can always be
 /// committed. Null when no slot is free or the promise cannot be kept.
@@ -1272,7 +1349,7 @@ let private pageGuardTable pool = pagePoolAllocK pool 1<pages> 1<pages>
 let private pageGuardLeaf (pool: PagePool) (p: PAddr) (restore: bool) : KPtr =
     let a = int64 p
     if a &&& 4095L <> 0L then kernelPanic "[PAGE] unaligned guard"
-    if pageMappingReserved a (a + pageSizeL) then kernelPanic "[PAGE] guard in user window"
+    if pageMappingRefused a (a + pageSizeL) then kernelPanic "[PAGE] guard in user window"
     let pml4 = pageMappingRoot ()
     let e4 = kAdd pml4 (int ((a >>> 39) &&& 511L) * 8<bytes>)
     let v4 = kRd64 e4 0<bytes>
@@ -1445,7 +1522,7 @@ let pageMapWcEarly (baseAddr: PAddr) (size: int64<bytes>) : KPtr =
         let state = pageMappingLock ()
         let wp = pageWpOff ()
         let mutable a = start
-        let mutable ok = not (pageMappingReserved start finish)
+        let mutable ok = not (pageMappingRefused start finish)
         while a < finish && ok do
             if a &&& 0x1FFFFFL = 0L && finish - a >= 0x200000L then
                 let result = pageWcMapLarge a

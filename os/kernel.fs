@@ -25,17 +25,32 @@ let private earlyGopBar (slot: int) (rgb: int) =
 
 // --- Init UART ---
 uartInit ()
+// A direct VMM boot has a UART, a LAPIC and one vCPU, but no firmware, legacy
+// PIC/PIT, IOAPIC or PCI. Check its handoff before anything reads the memory map.
+let private nativeGuest = bootNative ()
+if nativeGuest then
+#if NETWORK_PROBE
+    kernelPanic "[RBT-NATIVE] unsupported by network probe kernels"
+#endif
+    let fault = bootNativeFault ()
+    if fault.Length <> 0 then kernelPanic fault
 logEarlyInit ()
 earlyGopBar 2 0x00FFCC00 // yellow: kernel entry / UART ready
 putS "[RBT] "
 putS "Booting...\n"
+if nativeGuest then putS "[RBT-NATIVE] kernel\n"
 
 // --- Disable legacy PIC ---
-picDisable ()
-putS "[PIC] Disabled\n"
+if not nativeGuest then
+    picDisable ()
+    putS "[PIC] Disabled\n"
 
 // --- ACPI: MADT (CPUs, LAPIC/IOAPIC) and MCFG (PCIe ECAM) before any PCI use ---
-let bootPciEcam = acpiInit ()
+let bootPciEcam =
+    if nativeGuest then
+        bootInfoInit ()
+        None
+    else acpiInit ()
 earlyGopBar 3 0x00FF6600 // orange: ACPI ready
 
 // --- Init page allocator ---
@@ -46,48 +61,58 @@ putS "[PAGE] "
 putd (pageFreeCount ())
 putS " free pages\n"
 
-// --- PCI device table: every bus, unconfigured bridges numbered (pci_enum.fs) ---
-pciEnumInit ()
-earlyGopBar 5 0x00FF33CC // magenta: PCI enum ready
-
-// --- Boot log ring -> fixed reserved region (survives warm resets) ---
-logPersistInit ()
-putS "[LOG] persistent ring="
-putd logPersistOn
-putS " boot #"
-putd logBootCount
-putS " previous log="
-putd (if logPrevSlot >= 0 then 1 else 0)
-nl ()
-
-
-// Display: detected, bound and drawn by the GPU proc (gpu_main.fs gpuStart,
-// spawned below), not at boot.
-
-// --- PCI scan ---
-putS "[PCI] Bus scan:\n"
-pciTablePrint ()
-putS "[PCI] Scan done\n"
-
-// --- BGA framebuffer (legacy, before GPU abstraction takes over) ---
-bgaFind ()
-if bgaFound = 1 then
-    putS "[VGA] bar0="
-    putxL (int64 bgaFb)
-    nl ()
-
-// --- Init generalized virtqueue context (needed before SCSI/NET init) ---
-vqCtxInit ()
-
-// --- Find and init virtio-scsi ---
-virtioScsiFind ()
-if vscsiFound = 1 then
-    putS "[SCSI] Found bar0="
-    putx32 vscsiBar0
-    nl ()
-    virtioScsiInit ()
+if nativeGuest then
+    // An ordinary live journal: 64 KiB of text, then 1024 32-byte records.
+    let ring = pageAllocContiguousK 24
+    if ring = kptrNull then kernelPanic "[RBT-NATIVE] no log ring"
+    kZero ring (24 * pageBytes)
+    logRingSize <- 65536
+    logRingBase <- ring
+    logRecordCount <- 1024
+    logRecordBase <- kAdd ring 65536<bytes>
+    logAdoptEarly ()
 else
-    putS "[SCSI] Not found\n"
+    // --- PCI device table: every bus, unconfigured bridges numbered (pci_enum.fs) ---
+    pciEnumInit ()
+    earlyGopBar 5 0x00FF33CC // magenta: PCI enum ready
+
+    // --- Boot log ring -> fixed reserved region (survives warm resets) ---
+    logPersistInit ()
+    putS "[LOG] persistent ring="
+    putd logPersistOn
+    putS " boot #"
+    putd logBootCount
+    putS " previous log="
+    putd (if logPrevSlot >= 0 then 1 else 0)
+    nl ()
+
+    // Display: detected, bound and drawn by the GPU proc (gpu_main.fs gpuStart,
+    // spawned below), not at boot.
+
+    // --- PCI scan ---
+    putS "[PCI] Bus scan:\n"
+    pciTablePrint ()
+    putS "[PCI] Scan done\n"
+
+    // --- BGA framebuffer (legacy, before GPU abstraction takes over) ---
+    bgaFind ()
+    if bgaFound = 1 then
+        putS "[VGA] bar0="
+        putxL (int64 bgaFb)
+        nl ()
+
+    // --- Init generalized virtqueue context (needed before SCSI/NET init) ---
+    vqCtxInit ()
+
+    // --- Find and init virtio-scsi ---
+    virtioScsiFind ()
+    if vscsiFound = 1 then
+        putS "[SCSI] Found bar0="
+        putx32 vscsiBar0
+        nl ()
+        virtioScsiInit ()
+    else
+        putS "[SCSI] Not found\n"
 
 #if !NETWORK_PROBE
 let interruptStack = pageAllocContiguousK 32
@@ -95,10 +120,13 @@ if interruptStack = kptrNull then kernelPanic "no interrupt stack"
 umBspCpuSetup (kAdd interruptStack (32 * pageBytes))
 #endif
 nativeExceptionsInit ()
-CpuInfo.printBootInventory ()
+// The inventory may read host-only power MSRs, which a VMM need not emulate.
+if not nativeGuest then CpuInfo.printBootInventory ()
 let apicMsr = hwReadMsr 0x1B
 if apicMsr &&& 0x400L <> 0L then hwWriteMsr 0x1B (apicMsr &&& ~~~0xC00L)
 hwWriteMsr 0x1B (int64 lapicMmio ||| (apicMsr &&& 0x100L) ||| 0x800L)
+// Every LAPIC access, EOI in the interrupt stubs included, is xAPIC MMIO.
+if nativeGuest && hwReadMsr 0x1B &&& 0xC00L <> 0x800L then kernelPanic "[RBT-NATIVE] VMM must provide an xAPIC"
 let spurious = stubInstall "spurious" [| 0x48uy; 0xCFuy |] []
 let mutable spv = 32
 while spv <= 255 do
@@ -107,27 +135,42 @@ while spv <= 255 do
 let pic1 = ioPortOf 0x20
 let pic2 = ioPortOf 0xA0
 let ioDelay = ioPortOf 0x80
-ioWr8 pic1 0<regoff> 0x11; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic2 0<regoff> 0x11; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic1 1<regoff> 0x20; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic2 1<regoff> 0x28; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic1 1<regoff> 0x04; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic2 1<regoff> 0x02; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic1 1<regoff> 0x01; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic2 1<regoff> 0x01; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic1 1<regoff> 0xFF; ioWr8 ioDelay 0<regoff> 0
-ioWr8 pic2 1<regoff> 0xFF; ioWr8 ioDelay 0<regoff> 0
+if not nativeGuest then
+    ioWr8 pic1 0<regoff> 0x11; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic2 0<regoff> 0x11; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic1 1<regoff> 0x20; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic2 1<regoff> 0x28; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic1 1<regoff> 0x04; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic2 1<regoff> 0x02; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic1 1<regoff> 0x01; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic2 1<regoff> 0x01; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic1 1<regoff> 0xFF; ioWr8 ioDelay 0<regoff> 0
+    ioWr8 pic2 1<regoff> 0xFF; ioWr8 ioDelay 0<regoff> 0
 regWr32 lapicMmio 0x80<regoff> 0
 regWr32 lapicMmio 0x350<regoff> 0x10000
 regWr32 lapicMmio 0x370<regoff> 0x10000
 let bspMaxLvt = (regRd32 lapicMmio 0x30<regoff> >>> 16) &&& 0xFF
 if bspMaxLvt >= 4 then regWr32 lapicMmio 0x340<regoff> 0x10000
 if bspMaxLvt >= 5 then regWr32 lapicMmio 0x330<regoff> 0x10000
-ioapicInit ()
-procInit (int (procPitTicks () / 10000L<tsc>))
+if not nativeGuest then ioapicInit ()
+procInit (if nativeGuest then int (bootNativeTscHz () / 1000000L) else int (procPitTicks () / 10000L<tsc>))
 if logRingPosSlot <> kptrNull then kWr64 logRingPosSlot 24<bytes> lyrTimeTscPerUs
 rtConsoleInit ()
 #if !NETWORK_PROBE
+// The native guest ends here: everything below assumes fw_cfg or devices. Faults
+// keep the serial-only report, which halts instead of polling a PS/2 keyboard.
+// The ring-3 gate replaces IDT entries, so install it before interrupts are on.
+// NativeGuest.start spawns its procs on that gate.
+if nativeGuest then
+    let nativeUser = usermodeInit true 0 false
+    hwEnableInterrupts ()
+    procEnableHaltIdle ()
+    pageGuardShootdownInit 0xF1<vector>
+    if procBlock () = kptrNull then kernelPanic "[RBT-NATIVE] no process block"
+    NativeGuest.start nativeUser.Gate
+    putS "[RBT-NATIVE] dispatch\n"
+    procSchedule 0
+    kernelPanic "[RBT-NATIVE] scheduler returned"
 LogCrash.init ()
 panicInit ()
 let private componentProbe = fwcfgFind "opt/fsc/components" <> 0
@@ -156,7 +199,7 @@ let private web = fwcfgFind "opt/fsc/browser" <> 0 || vmLiveUrl || pwaUrl
 let private home = fwcfgFind "opt/fsc/home" <> 0
 let private directEditor = fwcfgFind "opt/fsc/direct-editor" <> 0
 let private sshTerm = fwcfgFind "opt/fsc/ssh-target" <> 0
-let private dualGpuDemo = fwcfgFind "opt/fsc/gpu-dual-demo" <> 0
+let private dualGpuDemo = BootExt.dualGpu.IsSome && fwcfgFind "opt/fsc/gpu-dual-demo" <> 0
 let private bareMetalDesktop = fwcfgPresent () = 0 || fwcfgFind "opt/rbt-os/desktop-home" <> 0
 let private appDesktop = bareMetalDesktop || nativeApps || widget || web || home || directEditor || sshTerm || dualGpuDemo
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
@@ -175,7 +218,7 @@ let private dinahRboProbe = fwcfgFind "opt/fsc/dinah-rbo-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock = if bareMetalDesktop || home || web || dualGpuDemo then BootExt.bootClock (ioPortOf 0x70) else 0L
 let private bootTests = stormLevel > 0 || fwcfgFind "opt/fsc/boot-tests" <> 0 || fwcfgFind "opt/fsc/user-divide" <> 0
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench) stormLevel bootTests
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench || fwcfgFind "opt/fsc/gpu-worker" <> 0) stormLevel bootTests
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -415,7 +458,7 @@ let private wireFirmware bluetoothCount withGraphics =
                                     "iwlwifi-cc-a0-77.ucode"; "iwlwifi-8000C-36.ucode"; "iwlwifi-8265-36.ucode"
                                     "iwlwifi-7265D-29.ucode" |]
                yield mtService, [| "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin"; "mediatek/WIFI_RAM_CODE_MT7922_1.bin" |]
-               yield fontHomeService, [| "fonts.rbtf" |]
+               yield fontHomeService, [| "fonts.rbtf"; "prism.rbta"; "sumi.rbta"; "solstice.rbta" |]
                yield fontAppsService, [| "fonts.rbtf" |]
                match test with
                | Some (_, _, first, second) ->
@@ -448,7 +491,7 @@ let private inputLink enabled =
 
 // The compositor owns the native producers only for an admitted desktop.
 let desktopInput =
-    appDesktop || localDesktop || fwcfgFind "opt/fsc/render-probe" <> 0 ||
+    appDesktop || localDesktop || fwcfgFind "opt/fsc/render-probe" <> 0 || fwcfgFind "opt/rbt-os/native-window" <> 0 ||
     (match hvInput with Some boot -> boot.GpuMode > 0 | None -> false)
 let guestDisplay0 = not homeLinux && (match hvInput with Some boot -> boot.GpuMode > 0 || boot.FbMode > 0 | None -> localDesktop)
 let guestDisplay1 = localDesktop || (match hvInput with Some boot -> boot.Managed <> 0 && boot.GpuMode > 0 | None -> false)
@@ -500,6 +543,16 @@ let private audioTestGates =
     BootExt.audioTestGates (hdaTest && Option.isSome hdaController && uacTestIndex >= 0 && fwcfgFind "opt/fsc/audio-sync" <> 0)
 let private firmware = wireFirmware usbControllers.Length true
 
+// Off unless fw_cfg grants players. Only the first controller can publish gamepads.
+let private gamepadWiring =
+    if usbControllers.Length > 0 then Gamepad.openBoot () else struct (Gamepad.noSend, Gamepad.noRecv, 0)
+let private gamepadTx =
+    let struct (tx, _, _) = gamepadWiring
+    tx
+let gamepadInput : struct (RecvEndpoint * int) =
+    let struct (_, rx, mask) = gamepadWiring
+    struct (rx, mask)
+
 // Wire class owners before starting each USB bus; all buses get independent input and MSC ports.
 let private usbBuses =
     usbControllers |> Array.mapi (fun i (struct (bdf, bar)) ->
@@ -510,14 +563,22 @@ let private usbBuses =
             else []
         let store = BtUsb.boot btReceive firmware.Bluetooth.[i] bindings
         let mutable classes = [{ Class = 0xE0; Subclass = 1; Protocol = 1; NoticePort = btNotice }]
-        if i = uvcTestIndex then
-            fwcfgSel (fwcfgFind "opt/fsc/uvctest")
-            let setting = fwcfgBE 2
-            let frames = (setting >>> 8) - 48
-            let cutPort = max 0 ((setting &&& 255) - 48)
-            let struct (cameraNotice, cameraReceive) = usbClassOpen ()
-            if not (Uvc.bootCameraTest cameraReceive frames cutPort) then kernelPanic "UVC test wiring"
-            classes <- { Class = 0x0E; Subclass = -1; Protocol = -1; NoticePort = cameraNotice } :: classes
+        let struct (cameraNotice, cameraReceive) = usbClassOpen ()
+        let cameraReady =
+            if i = uvcTestIndex then
+                fwcfgSel (fwcfgFind "opt/fsc/uvctest")
+                let setting = fwcfgBE 2
+                let frames = (setting >>> 8) - 48
+                let cutPort = max 0 ((setting &&& 255) - 48)
+                Uvc.bootCameraTest cameraReceive frames cutPort
+            else Uvc.bootInventory cameraReceive
+        if cameraReady then
+            classes <- { Class = 0x0E; Subclass = 1; Protocol = -1; NoticePort = cameraNotice } :: classes
+        elif i = uvcTestIndex then kernelPanic "UVC test wiring"
+        else
+            endpointCloseSend cameraNotice |> ignore
+            endpointCloseRecv cameraReceive |> ignore
+            putS "[UVC] camera inventory unavailable\n"
         let struct (audioNotice, audioReceive) = usbClassOpen ()
         let struct (server, client) = audioConnectionCreate ()
         Uac.uacBoot server audioReceive
@@ -526,7 +587,7 @@ let private usbBuses =
             BootExt.uacTestStart client gate
         classes <- { Class = 1; Subclass = 1; Protocol = 0x20; NoticePort = audioNotice } :: classes
         let keyboard = if i = 0 then 3 else 32 + (i - 1) * 2
-        let struct (msc, _) = xhciStart bdf bar (List.toArray classes) usbInputs.[i].Tx keyboard (keyboard + 1) false (pciIntxRoute None bdf)
+        let struct (msc, _) = xhciStartWithPad bdf bar (List.toArray classes) usbInputs.[i].Tx (if i = 0 then gamepadTx else Gamepad.noSend) keyboard (keyboard + 1) false (pciIntxRoute None bdf)
         struct (msc, store))
 
 let private btVfsRing =
@@ -774,40 +835,7 @@ if vscsiFound = 1 then
     putd scsiFsPid
     nl ()
 
-// Only the first controller's boot partition is eligible for this mount.
-let private usbFilesMount (partition, usbPid) =
-    let jfsPart = ringCreate 4
-    ringTryWriteWake jfsPart partition |> ignore
-    // FS ring pair (JFS <-> VFS)
-    let fsReqRing = ringCreate 16
-    let fsRespRing = ringCreate 16
-    let fsRespRing = ringCreate 16
-    let usbFsPid =
-        int (Rt.spawnWith "jfs-usb" 0 (heapSize 0L<bytes>) 0L<bytes> (jfsPart, fsReqRing, fsRespRing)
-                (fun (part, req, reply) ->
-                    let mem = pageAllocContiguousK 19
-                    if kIsNull mem then kernelPanic "USB JFS memory"
-                    kZero mem (19 * pageBytes)
-                    kWr64 mem (18 * pageBytes) (int64 req)
-                    kWr64 mem (18 * pageBytes + 8<bytes>) (int64 reply)
-                    jfsProc "USB" part mem))
-    // VFS ring pair (client <-> VFS)
-    let vfsReqRing = ringCreate 16
-    let vfsRespRing = ringCreate 16
-    let vfsPid =
-        int (Rt.spawnWith "vfs" 0 (heapSize 0L<bytes>) 0L<bytes> (fsReqRing, fsRespRing, vfsReqRing, vfsRespRing)
-                (fun (fr, fp, vr, vp) ->
-                    let mem = pageAllocContiguousK 6
-                    if kIsNull mem then kernelPanic "USB VFS memory"
-                    kZero mem (6 * pageBytes)
-                    vfsProc fr fp vr vp mem))
-    putS "[USB] blk="
-    putd usbPid
-    putS " jfs="
-    putd usbFsPid
-    putS " vfs="
-    putd vfsPid
-    nl ()
+let private usbVfsTest (vfsReqRing, vfsRespRing) =
     // --- VFS test ---
     let vfsTestPid = Rt.spawnWith "vfs-test" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (vfsReqRing, vfsRespRing) (fun (vfsReqRing, vfsRespRing) ->
         let vfsSend (msg: int) =
@@ -874,14 +902,10 @@ let private usbFilesMount (partition, usbPid) =
         if helloIno > 0 then
             // 4. Write "hello from vfs" (VFS_WRITE=3)
             let wdata = "hello from vfs"
-            let m4 = msgAlloc 36
+            let m4 = msgAlloc 38
             if m4 > 0 then
-                msgWriteI32 m4 0 3
-                msgWriteI32 m4 4 0
-                msgWriteI32 m4 8 helloIno
-                msgWriteI32 m4 12 0
-                msgWriteI32 m4 16 14
-                copyName m4 20 wdata 14
+                vfsRangeHeader m4 3 0 helloIno 0L 14
+                copyName m4 24 wdata 14
                 let r4 = vfsSend m4
                 if r4 > 0 then
                     putS "[VFS-T] write="
@@ -890,13 +914,9 @@ let private usbFilesMount (partition, usbPid) =
                     msgRelease r4
 
             // 5. Read back (VFS_READ=2)
-            let m5 = msgAlloc 20
+            let m5 = msgAlloc 24
             if m5 > 0 then
-                msgWriteI32 m5 0 2
-                msgWriteI32 m5 4 0
-                msgWriteI32 m5 8 helloIno
-                msgWriteI32 m5 12 0
-                msgWriteI32 m5 16 14
+                vfsRangeHeader m5 2 0 helloIno 0L 14
                 let r5 = vfsSend m5
                 if r5 > 0 then
                     let rst = msgReadI32 r5 0
@@ -965,13 +985,9 @@ let private usbFilesMount (partition, usbPid) =
 
         if appMount > 0 && helloIno > 0 then
             // 9. Read via app mount (should succeed — READ allowed)
-            let m9 = msgAlloc 20
+            let m9 = msgAlloc 24
             if m9 > 0 then
-                msgWriteI32 m9 0 2
-                msgWriteI32 m9 4 appMount
-                msgWriteI32 m9 8 helloIno
-                msgWriteI32 m9 12 0
-                msgWriteI32 m9 16 14
+                vfsRangeHeader m9 2 appMount helloIno 0L 14
                 let r9 = vfsSend m9
                 if r9 > 0 then
                     putS "[VFS-T] cap_read="
@@ -980,14 +996,10 @@ let private usbFilesMount (partition, usbPid) =
                     msgRelease r9
 
             // 10. Write via app mount (should FAIL — only READ perm)
-            let m10 = msgAlloc 28
+            let m10 = msgAlloc 29
             if m10 > 0 then
-                msgWriteI32 m10 0 3
-                msgWriteI32 m10 4 appMount
-                msgWriteI32 m10 8 helloIno
-                msgWriteI32 m10 12 0
-                msgWriteI32 m10 16 5
-                let wp = kAdd (msgPayloadK m10) 20<bytes>
+                vfsRangeHeader m10 3 appMount helloIno 0L 5
+                let wp = kAdd (msgPayloadK m10) 24<bytes>
                 kWr8 wp 0<bytes> 104
                 kWr8 wp 1<bytes> 97
                 kWr8 wp 2<bytes> 99
@@ -1005,6 +1017,19 @@ let private usbFilesMount (partition, usbPid) =
     putS "[VFS-T] pid="
     putd (int vfsTestPid)
     nl ()
+
+// Only the first controller's boot partition is eligible for this mount.
+// The driver reports it one-based, so that 0 can mean none.
+let private usbFilesMount (partition, usbPid) =
+    let struct (vfsReqRing, vfsRespRing, jfsPid, vfsPid) = storageOpenJfsAs "USB" (partition - 1)
+    putS "[USB] blk="
+    putd usbPid
+    putS " jfs="
+    putd jfsPid
+    putS " vfs="
+    putd vfsPid
+    nl ()
+    if vfsReqRing <> 0 then usbVfsTest (vfsReqRing, vfsRespRing)
 
 let private usbFilesBoot (boot, usbPid, usbFw: SendEndpoint, mountVfs: bool) =
     let partition = sync (Recv boot) 0
@@ -1061,20 +1086,24 @@ let private displayAudio =
 pageInitPatWc ()
 let private recPlan = BootExt.recPrepare ()
 let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (BootExt.recCaptureServer recPlan))
-let private desktopHome = appDesktop && not dualGpuDemo && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
-let private rootDisplayLane = gpuWirePort true false false "Desktop Home" 0 0 (desktopHome || dualGpuDemo)
+let private desktopHome = appDesktop && not nativeApps && not dualGpuDemo && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
+let private rootDisplayLane = wireWindow "Desktop Home" 0 0 (desktopHome || dualGpuDemo)
+// Opt-in graphics lane for one trusted NT desktop client, apart from the guest scanouts.
+let private ntClientEnabled =
+    engineScreen && fwcfgFind "opt/fsc/engine-rootless" <> 0 && fwcfgFind "opt/fsc/gpu-worker" <> 0
+let private ntClientLane = wireWindowFactory "NT client" 100 80 ntClientEnabled
 let private widgetLane =
-    gpuWirePort true false false "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget
-let private nativeLane = gpuWirePort true false false "Managed process" 360 0 rootPair
+    wireWindow "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget
+let private nativeLane = wireWindow "Managed process" 360 0 rootPair
 let private rootApps = BootExt.wireRootApps (rootEnv && nativeApps)
 let private initialLane =
-    gpuWirePort true false false (if directEditor then "F# editor" else "Home")
+    wireWindow (if directEditor then "F# editor" else "Home")
         (if mixedDesktop then 8 else 0) (if mixedDesktop then 292 else 0) (home || directEditor)
 let private webLane =
-    gpuWirePort true false false "Browser"
+    wireWindow "Browser"
         (if mixedDesktop then 1384 elif widget then 360 else 0) (if mixedDesktop then 776 else 0) (web && not desktopHome)
 let private sshLane =
-    gpuWirePort true false false "SSH Terminal" (if web then 420 else 0) 40 sshTerm
+    wireWindow "SSH Terminal" (if web then 420 else 0) 40 sshTerm
 let private fontPack = Fonts.readBootPack ()
 let private readThemeName () : string =
     let key = fwcfgFind "opt/fsc/theme"
@@ -1086,7 +1115,8 @@ let private readThemeName () : string =
         else
             let mutable n = 0
             let mutable done_ = false
-            while not done_ && n < 63 do
+            // A theme name, or a full appearance spec.
+            while not done_ && n < 255 do
                 let b = fwcfgByte ()
                 if b = 0 || b = 10 || b = 13 then done_ <- true
                 else
@@ -1117,12 +1147,9 @@ let graphics =
                     buf
                 let wm2TitleBuf = freezeFace "wm2 title" lucView (Fonts.matchQuery lucView "Lucida" 700 false)
                 let menuBuf = freezeFace "wm2 menu" lucView (Fonts.matchQuery lucView "Lucida" 400 false)
-                match Fonts.defaultFace view with
-                | None -> struct (noFrozenBuf, noFrozenBuf, wm2TitleBuf, menuBuf)
-                | Some regInfo ->
-                    let regBuf = freezeFace "desktop regular" view (Some regInfo)
-                    let boldBuf = freezeFace "desktop bold" view (Fonts.matchQuery view regInfo.Family 700 false)
-                    struct (regBuf, boldBuf, wm2TitleBuf, menuBuf)
+                let regBuf = freezeFace "desktop regular" view (Fonts.desktopFace view false)
+                let boldBuf = freezeFace "desktop bold" view (Fonts.desktopFace view true)
+                struct (regBuf, boldBuf, wm2TitleBuf, menuBuf)
     let struct (_, gpuAudio) = displayAudio
     let presentation =
         if fwcfgFind "opt/fsc/compblit-test" <> 0 then GpuSurfaceProof
@@ -1146,6 +1173,8 @@ let graphics =
     let ports = if sshTerm then Array.append ports [| sshServer |] else ports
     let struct (_, rootDisplayServer) = rootDisplayLane
     let ports = if desktopHome || dualGpuDemo then Array.append ports [| rootDisplayServer |] else ports
+    let struct (_, ntClientServer) = ntClientLane
+    let ports = if ntClientEnabled then Array.append ports [| ntClientServer |] else ports
     let directApps = if rootEnv then 0L else appFile
     let gpuDesktopInputs =
         match vsockDisplayPlan with
@@ -1155,7 +1184,22 @@ let graphics =
         match BootExt.recCaptureServer recPlan with
         | Some s -> Some s
         | None -> VsockDisplay.captureServer vsockDisplayPlan
-    gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
+    // The launcher alone chooses whether the two guest connections can
+    // multiplex top-levels. Ordinary VM scanouts get a single window.
+    let guestGrant =
+        if engineScreen && fwcfgFind "opt/fsc/engine-rootless" <> 0 then Presentation.Grant.WindowFactory
+        else
+            match hvInput with
+            | Some boot when boot.FbMode > 0 -> Presentation.Grant.Framebuffer
+            | _ -> Presentation.Grant.Window
+    // The NT client and the Win32 pair start this worker for their own lanes.
+    // Do not run a second one beside it: their desktop is composed on the CPU.
+    let guestWorker =
+        ntClientEnabled || (winProbe && fwcfgFind "opt/fsc/win-left" = 0 && fwcfgFind "opt/fsc/win-right" = 0)
+    // Called by gpuStart in this process, before it wires the GPU process.
+    let startWorker (count: int) : Render.Port[] =
+        if guestWorker then [||] else BootExt.startRenderWorker userBoot.Gate count
+    gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestGrant guestDisplay0 guestDisplay1 mixedDesktop presentation startWorker renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1271,6 +1315,82 @@ do
 #endif
 
 #if !NETWORK_PROBE
+// Sole owner of the HDA connection for the opt-in NT desktop. The desktop
+// gets a private PCM pipe; device commands and the other lanes stay here.
+let private desktopWaveCommand (audio: AudioClient) cmd =
+    endpointTrySend audio.Control cmd = 1
+    && syncUntil (endpointRecvEvent audio.Ack) (deadlineInMs 3000L<ms>) = cmd + 32768
+
+let private desktopWaveProc (audio: AudioClient, pipe: PcmServerPipe) =
+    bufCapStrict ()
+    // Handles returned by the HDA are negated to tell them from submissions;
+    // its closure maps to ENDPOINT_CLOSED like the desktop's.
+    let returned = Wrap(endpointRecvEvent audio.Mix.Complete, fun h -> if h > 0 then -h else ENDPOINT_CLOSED)
+    let events = Choose(returned, endpointRecvEvent pipe.Fill)
+    // FIFO of the buffers the mixer holds, each due a second after submission.
+    let held = Array.zeroCreate<int> desktopWaveDepth
+    let sizes = Array.zeroCreate<int> desktopWaveDepth
+    let dues = Array.zeroCreate<Deadline> desktopWaveDepth
+    let mutable head = 0
+    let mutable count = 0
+    // The desktop opens with a zero word once its endpoints have settled.
+    let mutable live =
+        syncUntil (endpointRecvEvent pipe.Fill) deadlineNever = 0
+        && desktopWaveCommand audio (audCmdSink ||| 0)
+        && desktopWaveCommand audio (pcmMixRateCmd ||| 0)
+        && desktopWaveCommand audio audCmdStart
+        && endpointTrySend pipe.Done 0 = 1
+    while live do
+        let word = syncUntil events (if count > 0 then dues.[head] else deadlineNever)
+        if word > 0 then
+            let h = pcmTakeBuf pipe.Fill word
+            let size = if h > 0 then bufLen h else 0
+            live <- count < desktopWaveDepth && size > 0 && size <= audPeriodBytes && size % int pcmFrameSize = 0
+                    && pcmSendBuf audio.Mix.Submit h = 1
+            if live then
+                let slot = (head + count) % desktopWaveDepth
+                held.[slot] <- h
+                sizes.[slot] <- size
+                dues.[slot] <- deadlineInMs 1000L<ms>
+                count <- count + 1
+            elif h > 0 then bufRelease h
+        elif word < ENDPOINT_CLOSED then
+            // The mixer returns a buffer in full only after consuming it; a
+            // cancelled one comes back short.
+            let h = pcmTakeBuf audio.Mix.Complete (-word)
+            live <- h > 0 && count > 0 && h = held.[head] && bufLen h = sizes.[head]
+                    && pcmSendBuf pipe.Done h = 1
+            if live then
+                head <- (head + 1) % desktopWaveDepth
+                count <- count - 1
+            elif h > 0 then bufRelease h
+        else live <- false // disconnect, stray control word or overdue buffer
+    // Stop flushes the mixer lane before it acknowledges. Exit then closes
+    // Control, which halts the driver even if the command was lost.
+    desktopWaveCommand audio audCmdStop |> ignore
+    // Bounded even if the desktop keeps submitting; exit drops later grants.
+    for _ = 1 to desktopWaveSlots do
+        let cancelled = pcmTakeBuf audio.Mix.Complete (endpointTryRecv audio.Mix.Complete)
+        if cancelled > 0 then bufRelease cancelled
+        let queued = pcmTakeBuf pipe.Fill (endpointTryRecv pipe.Fill)
+        if queued > 0 then bufRelease queued
+
+let private desktopWaveGrant (client: AudioClient) : PcmClientPipe option =
+    let struct (fillCtl, submit, fill) = endpointCreate desktopWaveSlots
+    let struct (doneCtl, finished, complete) = endpointCreate desktopWaveSlots
+    let wire who =
+        let audio = audioClientMove client who
+        let pipe: PcmServerPipe =
+            { Fill = endpointMoveRecv fill who false; Done = endpointMoveSend finished who false }
+        if audioClientWired audio && pipe.Fill <> 0L<recvendpoint> && pipe.Done <> 0L<sendendpoint> then Some (audio, pipe)
+        else None
+    let owner = spawnWithEndpointWiring "desktop-wave" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire desktopWaveProc
+    if owner <> 0L<procidentity> then Some { Submit = submit; Complete = complete }
+    else
+        endpointRevoke fillCtl |> ignore
+        endpointRevoke doneCtl |> ignore
+        None
+
 let private audioGrants =
     match hdaController with
     | Some (struct (bdf, device)) ->
@@ -1280,18 +1400,20 @@ let private audioGrants =
         if driver <> 0L<procidentity> && hdaTest then
             let struct (gate, _) = audioTestGates
             BootExt.hdaTestStart audioClient gate
-            None, None
+            None, None, None
         elif driver <> 0L<procidentity> then
             match hvInput with
             | Some boot when boot.Sound <> 0 ->
-                Some (hvSoundGrant audioClient (boot.Sound <> 3) (boot.Sound = 2) (boot.Sound >= 3)), None
-            | _ when liveWeb -> None, BootExt.webAudioGrant audioClient
-            | _ -> None, None
-        else None, None
-    | None -> None, None
+                Some (hvSoundGrant audioClient (boot.Sound <> 3) (boot.Sound = 2) (boot.Sound >= 3)), None, None
+            | _ when liveWeb -> None, BootExt.webAudioGrant audioClient, None
+            | _ when engineScreen && fwcfgFind "opt/fsc/engine-wave" <> 0 -> None, None, desktopWaveGrant audioClient
+            | _ -> None, None, None
+        else None, None, None
+    | None -> None, None, None
 
-let private hvAudio = fst audioGrants
-let private browserAudio = snd audioGrants
+let private hvAudio = match audioGrants with hv, _, _ -> hv
+let private browserAudio = match audioGrants with _, web, _ -> web
+let private desktopWave = match audioGrants with _, _, wave -> wave
 
 // --- Spawn the ring-3 isolated proc (run by a native host proc) ---
 // A private user mapping for the fault-containment test. The second process
@@ -1344,7 +1466,7 @@ let private runPalProbe (useNet: bool) (useBlk: bool) =
         if pkg <> noFrozenBuf then bufFrozenTake pkg |> ignore
         let blkCapOpt, blkCleanup =
             if useBlk then
-                match BlockCap.ofPartitionName "FSCVM-pgdata" 10000L with
+                match BlockDevices.openPartition "FSCVM-pgdata" 10000L with
                 | Some (cap, cleanup) -> (Some cap, cleanup)
                 | None ->
                     putS "[PAL-PROBE] Block/1: FSCVM-pgdata partition not found (RAM fallback)\n"
@@ -1404,10 +1526,10 @@ if pkgLoaderProbe then
     else
         putS "[PKG-LOADER-PROBE] FAIL: failed to spawn pkg-loader-probe process\n"
 if dinahShellProbe then BootExt.dinahShellProbe ()
-if dinahRboProbe then
+if dinahRboProbe && BootExt.dinahRboProbe.IsSome then
     let doneRing = ringCreate 4
     let dinahRboWorker (ring: int) =
-        BootExt.dinahRboProbe ()
+        BootExt.dinahRboProbe.Value ()
         ringTryWriteWake ring 1 |> ignore
     let pid =
         spawnWithWiring "dinah-rbo-probe" 0 (heapSize 16777216L<bytes>) 65536L<bytes>
@@ -1420,15 +1542,26 @@ if dinahRboProbe then
         putS "[DINAH-RBO] FAIL: failed to spawn dinah-rbo-probe process\n"
 if sshfsProbe then BootExt.sshfsProbe ()
 BootExt.startWebAndSsh vmLiveUrl web rootEnv desktopHome sshTerm userBoot.Gate wallClock webLane sshLane network.web browserCa fontPack vmLiveImage browserImage
-let private coKernelLazy = desktopHome && Option.isSome hvInput && not homeLinux && (fwcfgFind "opt/fsc/hv/eager" = 0)
-let private coKernelTriggerRing = if coKernelLazy then ringCreate 4 else 0
+// Dedicated diagnostic/device profiles and explicit non-System launches
+// boot directly. The desktop service can launch more guests even when the
+// System VM is requested eagerly.
+let private linuxTriggerRing =
+    match hvInput with
+    | Some boot when desktopHome && not homeLinux && boot.LinuxKind = SystemLinux &&
+                     hvLinuxTransport boot && boot.Managed = 0 && boot.FbMode = 0 && boot.Sound = 0 &&
+                     not hvCowRollback && fwcfgFind "opt/fsc/hv/edu" = 0 ->
+        let ring = ringCreate 8
+        if ring = 0 then kernelPanic "Linux launch ring unavailable"
+        if fwcfgFind "opt/fsc/hv/eager" <> 0 then ringTryWriteWake ring 1 |> ignore
+        ring
+    | _ -> 0
 if desktopHome then
-    BootExt.startDesktopHome rootDisplayLane uiThemeName userBoot.Gate wallClock network.web browserCa fontPack firmware.FontHome firmware.FontApps vmLiveImage bootRboMinter recPlan coKernelTriggerRing vmLiveUrl
+    BootExt.startDesktopHome rootDisplayLane uiThemeName userBoot.Gate wallClock network.web browserCa fontPack firmware.FontHome firmware.FontApps vmLiveImage bootRboMinter recPlan linuxTriggerRing vmLiveUrl
 else
     fwClosePort firmware.FontHome
     fwClosePort firmware.FontApps
 if dualGpuDemo then
-    BootExt.startDualGpuDemoDesktop rootDisplayLane uiThemeName userBoot.Gate wallClock fontPack
+    BootExt.dualGpu.Value rootDisplayLane uiThemeName userBoot.Gate wallClock fontPack
 if dinahProbe && not rootEnv then
     let struct (client, _) = widgetLane
     BootExt.bootForeignApp userBoot.Gate true client
@@ -1439,10 +1572,12 @@ let private startPager diskBoot =
         elif fwcfgFind "opt/fsc/pager-pair" <> 0 then 8
         elif fwcfgFind "opt/fsc/local-pager" <> 0 then 4
         else 0
-    let limit = if profile = 10 then 16392<pages> elif profile = 8 then 4094<pages> else 34<pages>
+    let limit = if profile = 10 then 131196<pages> elif profile = 8 then 4094<pages> else 34<pages>
     let struct (media, size) = fwBootPages "opt/fsc/pager" limit
     let left, right = if engineScreen then graphics.Guest0, graphics.Guest1 else gpuNoPort, gpuNoPort
-    BootExt.startPager userBoot.Gate media size profile left right diskBoot
+    let struct (ntClient, _) = ntClientLane
+    let clients = if ntClientEnabled then [| ntClient |] else [||]
+    BootExt.startPager userBoot.Gate media size profile left right diskBoot clients desktopWave network.web gamepadInput
 if pagerProbe && not ntDisksRequested then startPager None
 if ntProbe then
     // RCS1 bundles three separately validated RBP images in one grant.
@@ -1505,7 +1640,7 @@ let private storageBoot =
     if needHvScan then { Started = started; HvControl = ctl; HvReceive = rx }
     else { Started = started; HvControl = 0L<endpointctl>; HvReceive = 0L<recvendpoint> }
 if palProbe && palDeferred && not dualGpuDemo then runPalProbe palWantNet palWantBlk
-BootExt.startHomeOrRootEnv home directEditor nativeApps rootEnv rootPair widget web liveWeb homeLinux storageBoot.Started appFile initialLane widgetLane nativeLane webLane rootApps userBoot.Gate hvInput hvDiskLabels storageBoot.HvReceive network.guests network.web browserImage decoderImage browserCa browserAudio wallClock initialFreePages
+BootExt.startHomeOrRootEnv home directEditor nativeApps rootEnv rootPair widget web liveWeb homeLinux storageBoot.Started appFile initialLane widgetLane nativeLane webLane rootApps userBoot.Gate hvInput hvDiskLabels storageBoot.HvReceive network.guests network.web browserImage decoderImage browserCa browserAudio wallClock initialFreePages uiThemeName
 if not (rootEnv && web) then bufFrozenRelease browserImage
 bufFrozenRelease decoderImage
 bufFrozenRelease browserCa
@@ -1519,7 +1654,9 @@ startFirmwareTest storageBoot.Started firmware.Test
 BootExt.wifiBoot network.iwl network.mt network.wifi firmware.IntelWifi firmware.MediaTekWifi bootAcpi.Iwl bootAcpi.Mt
 
 // --- SSH-2 server (rbt-ssh + Root Dinah REPL, TCP port 22) ---
-Sshd.start network.sshd |> ignore
+match BootExt.sshServer with
+| Some start -> start network.sshd |> ignore
+| None -> ()
 
 // --- Boot APs ---
 bootAPs ()
@@ -1577,14 +1714,9 @@ let private hvLaunched =
         let primary, secondary =
             if mixedDesktop then graphics.Linux, gpuNoPort
             else graphics.Guest0, graphics.Guest1
-        if coKernelLazy then
-            HvCompose.launchLazy coKernelTriggerRing hvInput hvDiskLabels hvCowRollback storageBoot.HvReceive hvAcpiReady network.guests
-                                 primary secondary recTriggerRing edu
-                                 (if operatorProbe then Some userBoot.Gate else None) hvAudio
-        else
-            HvCompose.launch hvInput hvDiskLabels hvCowRollback storageBoot.HvReceive hvAcpiReady network.guests
-                             primary secondary recTriggerRing edu
-                             (if operatorProbe then Some userBoot.Gate else None) hvAudio
+        HvCompose.launchWithTrigger desktopHome linuxTriggerRing hvInput hvDiskLabels hvCowRollback storageBoot.HvReceive hvAcpiReady network.guests
+                                    primary secondary recTriggerRing edu
+                                    (if operatorProbe then Some userBoot.Gate else None) hvAudio
 if needHvScan && not hvLaunched then endpointRevoke storageBoot.HvControl |> ignore
 
 

@@ -275,7 +275,10 @@ type CameraModel(opts: CamOptions, clock: IDeviceClock, log: string -> unit, hos
     let resetFunctions () =
         alts.Clear()
         halted.Clear()
-        for f in functions do f.Reset()
+        for f in functions do
+            f.Reset()
+            // A bus reset clears pending interrupts, not the physical shutter.
+            if profile.Shutter then f.SetPrivacy shutterClosed |> ignore
         mic |> Option.iter (fun m -> m.Reset())
 
     let standard (bmReq: int) (bReq: int) (wValue: int) (wIndex: int) (data: byte[]) (len: int) : int =

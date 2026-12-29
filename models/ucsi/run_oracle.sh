@@ -8,13 +8,16 @@
 # Env:
 #   UCSI_VERSION  0x0200 (default) | 0x0120
 #   MACHINE     q35 (default, OVMF) | pc (SeaBIOS)
-#   TESTS       space list (default: all; "plug" is needed by the later ones)
+#   TESTS       space list of plug roles partner-reset dp reset faults replug
+#               unplug reload suspend; run in this order.  Default: all but the
+#               opt-in partner-reset.  "plug" is needed by the later ones.
+#   ACCEL       tcg (default) | kvm (needs /dev/kvm; ICOUNT is ignored)
 #   MODEL_SO    default Native/out/libfakeucsi.so
 #   KVER        guest kernel (default 7.0.0-38-generic)
 #   ICOUNT      default shift=1,sleep=off; off = none
 #   APPEND      extra kernel command line
 #   TIMEOUT     QEMU limit in s once it holds the lock (default 300)
-#   NAME, WORKDIR   run dir (default runs/oracle-VERSION-MACHINE)
+#   NAME, WORKDIR   run dir (default runs/oracle-VERSION-MACHINE, plus -kvm)
 #   VST_LOCK    lock file (default /tmp/vst-qemu.lock)
 #   DRY_RUN     1 = print the QEMU command and exit
 # Exit status = verdict (0 = PASS), 3 = setup error.
@@ -28,9 +31,28 @@ source "$ROOT/scripts/hostfiles.sh"
 UCSI_VERSION="${UCSI_VERSION:-0x0200}"
 MACHINE="${MACHINE:-q35}"
 TESTS="${TESTS:-plug roles dp reset faults replug unplug reload suspend}"
+read -r -d '' -a tokens <<<"$TESTS"
+[[ ${#tokens[@]} -gt 0 ]] || die "TESTS is empty"
+for t in "${tokens[@]}"; do
+    case "$t" in
+        plug|roles|partner-reset|dp|reset|faults|replug|unplug|reload|suspend) ;;
+        *) die "unknown test in TESTS: $t" ;;
+    esac
+done
+TESTS="${tokens[*]}"
+[[ " $TESTS " != *" partner-reset "* || " $TESTS " = *" plug "* ]] || die "partner-reset needs plug"
+ACCEL="${ACCEL:-tcg}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+SUFFIX=""
+case "$ACCEL" in
+    tcg) ;;
+    kvm) # icount is TCG only
+        ICOUNT=""; SUFFIX="-kvm"
+        [[ "${DRY_RUN:-0}" = 1 || ( -r /dev/kvm && -w /dev/kvm ) ]] || die "ACCEL=kvm: no access to /dev/kvm" ;;
+    *) die "ACCEL=tcg|kvm" ;;
+esac
 TIMEOUT="${TIMEOUT:-300}"
-NAME="${NAME:-oracle-$UCSI_VERSION-$MACHINE}"
+NAME="${NAME:-oracle-$UCSI_VERSION-$MACHINE$SUFFIX}"
 MODEL_SO="${MODEL_SO:-$H/Native/out/libfakeucsi.so}"
 case "$UCSI_VERSION" in 0x0120|0x0200) ;; *) die "UCSI_VERSION=0x0120|0x0200" ;; esac
 # a free GPE0 bit: ICH9 has 64, PIIX4 16; QEMU uses 1-6
@@ -97,7 +119,7 @@ chmod +x "$I/init"
 (cd "$I" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 >"$W/initrd.cpio.gz") || die "initrd"
 rm -rf ./initrd
 
-CMD=("$QEMU" -machine "$MACHINE" -accel tcg)
+CMD=("$QEMU" -machine "$MACHINE" -accel "$ACCEL")
 [[ -n "$ICOUNT" ]] && CMD+=(-icount "$ICOUNT")
 [[ "$MACHINE" = q35 ]] && CMD+=(-bios "$OVMF_FD")
 CMD+=(-smp 1 -m 1024 -kernel "$KC" -initrd "$W/initrd.cpio.gz"
@@ -117,7 +139,7 @@ tr -d '\r' <"$W/serial.raw" >"$W/serial.log"
 rm -f ./serial.raw ./start ./initrd.cpio.gz
 sed -n '/^\[probe\] dmesg-begin/,/^\[probe\] dmesg-end/{/^\[probe\]/d;p}' "$W/serial.log" >"$W/dmesg.raw"
 
-echo "workdir=$W ucsi=$UCSI_VERSION machine=$MACHINE kver=$KVER icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
+echo "workdir=$W ucsi=$UCSI_VERSION machine=$MACHINE kver=$KVER accel=$ACCEL icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
 python3 -I "$H/oracle_verdict.py" "$W" --kver "$KVER" --ucsi-version "$UCSI_VERSION" --tests "$TESTS" --qemu-rc "$qrc" \
     --json "$W/verdict.json" | tee "$W/verdict.txt"
 rc=${PIPESTATUS[0]}

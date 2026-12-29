@@ -17,7 +17,7 @@
 #        and produces 0 model errors (and 0 mt7922 lint warnings).
 #
 #   FRAME=disassoc (combinable with POSITIVE_DEAUTH=0/1 and SLOT5_ROTATE=0/1):
-#     Substitutes `ctl:disassoc-bcast*` (`0xA0`, default reason 8). Per `os/wlan.fs`,
+#     Substitutes `ctl:disassoc-bcast*` (`0xA0`, default reason 8). Per `services/network/wlan.fs`,
 #     forged/replayed broadcast disassoc still logs
 #     `[WLAN] unauthenticated deauth ignored (PMF)`, and a valid broadcast disassoc
 #     logs `[WLAN] link lost (8) from <ap5>`.
@@ -131,7 +131,7 @@ elif [[ $security == wpa2-pmf2 ]]; then
     pmf_opt=",pmf=2"
     host_security="wpa2"
 else
-    # os/wpa.fs supports AKM 2 (PSK), AKM 6 (PSK256), and AKM 8 (SAE); pmf=1 negotiates PMF with AKM 2.
+    # services/network/wpa.fs supports AKM 2 (PSK), AKM 6 (PSK256), and AKM 8 (SAE); pmf=1 negotiates PMF with AKM 2.
     ssid="fsc-wpa2"
     pw="fsc-passphrase"
     sec_spec="wpa2:${pw}"
@@ -157,7 +157,7 @@ else
     expected_waits=2
 fi
 
-# os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<drv>.
+# harness/probes/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<drv>.
 if (( ${#steps} >= 2000 )); then
     echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
     exit 2

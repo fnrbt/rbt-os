@@ -8,7 +8,8 @@
 # still samples a scanout.
 # DEV_ARG: comma list of options and subtests, e.g. "adlp,store,blit":
 #   adlp      ADL-P (8086:46A6, 128 MiB stolen) instead of ADL-S
-#   kbl       Kaby Lake-U GT2, engine discovery and checked MI stores only
+#   kbl       Kaby Lake-U GT2: engine discovery, checked MI stores, then a real
+#             i915 rcs0 hang reset (gemtest hang-strict); use alone
 #   guc=N     i915 enable_guc=N (default: 0 on ADL-S; i915's own default on ADL-P)
 #   other words select gemtest subtests (default: all).
 # shellcheck source=/dev/null
@@ -60,9 +61,15 @@ dev_linux_check() {
     local pass fail
     pass=$(grep -c ' PASS ' "$DEV_DIR/gemtest.txt"); fail=$(grep -c ' FAIL ' "$DEV_DIR/gemtest.txt")
     grep ' FAIL ' "$DEV_DIR/gemtest.txt" | head -20
-    # gemtest hang-reset@rcs0 injects a GPU hang on purpose (outside any IGT test: "-")
+    # gemtest hang-reset@rcs0 injects a GPU hang on purpose (outside any IGT test: "-").
+    # KBL: allowed only inside t_hang's own kmsg window.
+    local allow=-
+    if gem_opt kbl; then
+        allow="$DEV_DIR/allow_hang.txt"
+        echo 'gemtest@hang' >"$allow"
+    fi
     python3 "$ROOT/models/gpu/harness/linux_verdict.py" --qemu-log "$SERIAL_LOG" \
-        --backend-log "$DEV_DIR/backend.log" --warn-filter "$DEV_KSITE" --allow-hang - --json "$DEV_DIR/verdict.json" >"$DEV_DIR/verdict.txt" 2>&1
+        --backend-log "$DEV_DIR/backend.log" --warn-filter "$DEV_KSITE" --allow-hang "$allow" --json "$DEV_DIR/verdict.json" >"$DEV_DIR/verdict.txt" 2>&1
     local vrc=$?
     tail -3 "$DEV_DIR/verdict.txt"
     grep -q 'GEMTEST-END' "$DEV_DIR/gemtest.txt" || { echo "gemtest did not finish (pass=$pass fail=$fail)"; return 1; }
@@ -73,6 +80,15 @@ dev_linux_check() {
             grep -q "GEMTEST exec-store@$engine PASS " "$DEV_DIR/gemtest.txt" ||
                 { echo "missing KBL MI store: $engine"; return 1; }
         done
+        local t
+        for t in hang-reset hang-fence-error hang-innocent-stats after-reset hang-context-destroy; do
+            grep -q "GEMTEST $t@rcs0 PASS " "$DEV_DIR/gemtest.txt" ||
+                { echo "missing KBL reset check: $t@rcs0"; return 1; }
+        done
+        grep -aq 'i915 gt rcs0 reset' "$DEV_DIR/backend.log" ||
+            { echo "model log: no rcs0 reset"; return 1; }
+        grep -q '^linux_verdict (strict): .* flip=delivered$' "$DEV_DIR/verdict.txt" ||
+            { echo "KBL KMS flip was not delivered"; return 1; }
     fi
     echo "gem PASS: $pass subtests, strict verdict PASS"
 }

@@ -1,6 +1,6 @@
 // Validate VirGL3D streams dumped by BOTH gles_3d_demo and vk_3d_demo
-// through os/gpu_render_seam.fs renderValidateAndRewriteStream.
-#load "../../../os/gpu_render_seam.fs"
+// through services/graphics/gpu_render_seam.fs renderValidateAndRewriteStream.
+#load "../../../services/graphics/gpu_render_seam.fs"
 
 open System
 open System.IO
@@ -14,31 +14,36 @@ let validateDump (label: string) (prefix: string) =
     if resBytes.Length % 36 <> 0 then failwithf "%s: bad resBytes len %d" label resBytes.Length
     if streamBytes.Length % 4 <> 0 then failwithf "%s: bad streamBytes len %d" label streamBytes.Length
     let nRes = resBytes.Length / 36
-    let clientIds = Array.init nRes (fun i -> BitConverter.ToInt32(resBytes, i * 36))
+    let resources =
+        Array.init nRes (fun i ->
+            let word k = BitConverter.ToInt32(resBytes, i * 36 + k * 4)
+            let resource: RenderUser3dResource =
+                { ClientResId = word 0; Target = word 1; Format = word 2; Bind = word 3; Width = word 4
+                  Height = word 5; ByteSize = word 6; UploadOffset = word 7; UploadBytes = word 8 }
+            resource)
     let deviceIds = Array.init nRes (fun i -> 100 + i)
     let nWords = streamBytes.Length / 4
     let words = Array.init nWords (fun i -> BitConverter.ToInt32(streamBytes, i * 4))
     let outWords = Array.zeroCreate<int> nWords
-    let rc = renderValidateAndRewriteStream words clientIds deviceIds outWords
+    let rc = renderValidateAndRewriteStream words resources deviceIds outWords
     if rc <> RENDER_OK then failwithf "FAIL %s: renderValidateAndRewriteStream returned %d" label rc
     // Confirm every resource descriptor also passes renderCreate!
     let t = renderTableCreate 1
     for i = 0 to nRes - 1 do
-        let o = i * 36
-        let req = {
-            Target = BitConverter.ToInt32(resBytes, o + 4)
-            Format = BitConverter.ToInt32(resBytes, o + 8)
-            Bind = BitConverter.ToInt32(resBytes, o + 12)
-            Width = BitConverter.ToInt32(resBytes, o + 16)
-            Height = BitConverter.ToInt32(resBytes, o + 20)
-            ByteSize = BitConverter.ToInt32(resBytes, o + 24)
-        }
+        let r = resources.[i]
+        let req: RenderCreateReq =
+            { Target = r.Target
+              Format = r.Format
+              Bind = r.Bind
+              Width = r.Width
+              Height = r.Height
+              ByteSize = r.ByteSize }
         let struct (crc, _) = renderCreate t 0 req 0
         if crc <> RENDER_OK then failwithf "FAIL %s: res[%d] renderCreate returned %d" label i crc
     // Negative test: confirm corrupted opcode fails closed
     let bad = Array.copy words
     bad.[0] <- 0x000000FF
-    if renderValidateAndRewriteStream bad clientIds deviceIds outWords <> RENDER_ERR_BAD_OPCODE then
+    if renderValidateAndRewriteStream bad resources deviceIds outWords <> RENDER_ERR_BAD_OPCODE then
         failwithf "FAIL %s: bad opcode was not rejected" label
     // Print embedded TGSI shaders for visual confirmation
     printfn "PASS %s: %d resources, %d dwords (%d bytes) validated & rewritten cleanly!" label nRes nWords streamBytes.Length

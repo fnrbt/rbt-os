@@ -554,12 +554,27 @@ let private decode rx tag lo hi =
             | Some s -> Description { Name = s; Id = hi &&& 65535; Input = (hi >>> 16) &&& 255; Output = hi >>> 24 }
     else Error badType
 
-let private receive rx =
-    let tag = sync (endpointRecvEvent rx) 0
+let private receiveBody rx tag =
     if tag < 0 then None
     else
         let struct (status, target, lo, hi) = endpointTryRead3 rx
         if status = 1 then Some (tag, target, lo, hi) else None
+
+let private receive rx = receiveBody rx (sync (endpointRecvEvent rx) 0)
+
+// A lease carries no messages: EOF, a stale ticket or any word revokes it.
+let private revoked lease =
+    match lease with
+    | None -> false
+    | Some held -> evtReady (EndpointReadable held)
+
+// Revocation wakes an idle server and wins over a request already queued.
+let private receiveLeased lease rx =
+    match lease with
+    | None -> receive rx
+    | Some held ->
+        let ended = Wrap (EndpointReadable held, fun _ -> ENDPOINT_CLOSED)
+        receiveBody rx (syncUntil (Choose (ended, endpointRecvEvent rx)) deadlineNever)
 
 let root channel = Remote { Route = channel; Target = 0 }
 
@@ -678,7 +693,7 @@ let byName target name arg =
 // Export slots are connection-local strong roots. Dynamically grown with no
 // 64-slot cap. Reuse storage, never IDs: an escaped proxy cannot address a
 // later occupant. Disconnect drops all.
-let serve channel bootstrap =
+let private serveLoop (lease: RecvEndpoint option) (channel: Channel) (bootstrap: Value) =
     let exports = ResizeArray<Value>(64)
     let tickets = ResizeArray<int>(64)
     exports.Add bootstrap
@@ -688,8 +703,10 @@ let serve channel bootstrap =
     let mutable answers = [||]
     let mutable count = 0
     while running do
-        match receive channel.Receive with
+        match receiveLeased lease channel.Receive with
         | None -> running <- false
+        // Nothing is decoded yet. Closing the lane releases its attachments.
+        | Some _ when revoked lease -> running <- false
         | Some (tag, target, lo, hi) ->
             let op = tag >>> 8
             let piped = op &&& queued <> 0
@@ -788,6 +805,16 @@ let serve channel bootstrap =
             tickets.[i] <- -1
             exports.[i] <- Empty
     close channel
+
+let serve channel bootstrap = serveLoop None channel bootstrap
+
+/// Serve only while the grantor keeps the sending half of `lease` open. Every
+/// dispatch is gated, including those on exports resolved earlier. A method
+/// already running is not interrupted: one that waits must also watch the lease.
+/// Consumes the lease.
+let serveScoped (lease: RecvEndpoint) channel bootstrap =
+    serveLoop (Some lease) channel bootstrap
+    endpointCloseRecv lease |> ignore
 
 type Worker = private { Id: ProcIdentity; Client: Channel }
 

@@ -1,7 +1,7 @@
 # fakehid touchpad guest side (busybox sh). Prints the lines verdict.py reads.
 pd=/sys/bus/pci/devices/$DEV_PCI
 case ",$DEV_ARG," in *,gpio,*) echo "[fakehid] irqmode=gpio" ;; *) echo "[fakehid] irqmode=apic" ;; esac
-echo "[fakehid] lpss driver=$(basename "$(readlink $pd/driver)" 2>/dev/null) runtime=$(cat $pd/power/runtime_status 2>/dev/null)"
+echo "[fakehid] lpss driver=$(basename "$(readlink $pd/driver)" 2>/dev/null) runtime=$(cat $pd/power/runtime_status 2>/dev/null) id=$(cat $pd/vendor):$(cat $pd/device)"
 i=0
 while [ $i -lt 20 ]; do
     ls /sys/bus/hid/devices/*/driver >/dev/null 2>&1 && break
@@ -20,5 +20,5 @@ for a in /sys/bus/acpi/devices/*; do
 done
 /bin/evcap list
 /bin/evcap capture Touchpad trigger 2000 120
-echo "[fakehid] interrupts:"; grep -E "i2c|DLL|idma|INTC|gpio|CPU" /proc/interrupts
+echo "[fakehid] interrupts:"; grep -E "i2c|DLL|idma|INTC|INT34|gpio|CPU" /proc/interrupts
 for g in /sys/bus/gpio/devices/*; do [ -e "$g" ] && echo "[fakehid] gpiochip $(basename $g) dev=$(basename "$(dirname "$(readlink -f $g)")")"; done

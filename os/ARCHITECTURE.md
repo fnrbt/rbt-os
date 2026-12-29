@@ -2,6 +2,48 @@
 
 **No ambient authority.** A process can use only resources explicitly wired into it at construction or subsequently delegated to it in a message. This is a design requirement, not a claim that all existing kernel-mode code is isolated. Separate GC heaps and typed handles alone cannot confine code with unrestricted memory or hardware access.
 
+## Source boundaries
+
+`os/` owns kernel mechanisms, runtime and boot composition. The `os/files*.txt` lists describe whole images: they also select hardware implementations from `drivers/`, providers from `services/`, shared code from `lib/`, applications and policy from `user/`, and diagnostics from `harness/probes/`. Many of these still run as trusted code in the same image. A directory is not an isolation boundary.
+
+For example, Home chooses a profile and delegates bounded blocks. Notes links the database into its own package and defines the schema there. Neither the kernel nor the profile host parses application records. The database depends on a client device, not on the partition scanner, lease allocator or JFS.
+
+## Separately compiled actors
+
+`tools/build/b` compiles each selected actor with its protocol and `lib/actor/Entry.fs`, without the kernel prelude. `osimg` links its private runtime and function table into the same EFI. Changing only the actor rebuilds that unit and relinks. `Actor.create ()` runs once per instance on a separate heap. Its closure stays in that heap. A missing actor is a failed bind, not a request for a kernel implementation.
+
+* ACPI buttons (1): the worker owns the ACPI and input SPSC endpoints, takes and releases ACPI buffers, keeps paths locally and validates the actor’s scalar actions before using its grants.
+* Compositor (2): each desktop owns its scene, focus, workspaces, placement, surface generations, occlusion and hosted frame pacing. The packaged shell uses the same versioned scene protocol. Hit tests and paint plans refer to local surface slots, never addresses. The graphics host validates the client lane and surface kind independently of token validity, retains the buffer grants and delivers events. Drawing targets are either scanout or an ordinary parent surface. A child can provide the same surface protocol to another child without forwarding capture, connector or GPU access.
+
+Each desktop is one lifetime and one heap. Seat, delivery and drawing are internal compositor modules, not services that can be independently granted or restarted. The seat consumes wired device streams or parent-window events. Delivery orders control events and tracks receipts; removing a surface retires its pending events and projection together. Scene selection and drawing share geometry and damage, so the host never resubmits a stack for drawing. It checks slot membership and image bounds before executing commands and binds events to the owning client’s SPSC lane.
+
+* Native window (3): an F# app gets configuration, local input and repaint opportunities. The app compiles with the Window and Canvas libraries, not the kernel prelude. Its adapter owns the two backing grants and the connection.
+* Virtio GPU (4): device command construction, mode negotiation and presentation policy. The host validates device requests and retains the queue, DMA mappings and IRQs.
+* PS/2 (5) and USB boot HID (6): separate device state machines. Their hosts own the controller ports and publish input to the wired seat.
+* Touchpad (7): HID scan assembly, ELAN decoding and gesture recognition. The host forwards events to its assigned input links.
+* Intel display (8): mode ranking, link training decisions and PLL selection. Register access stays with the hardware host.
+* AMD display (9): Navi 22 aperture and discovery validation. The actor gets device facts, not a mapping of VRAM.
+* NVMe (10): controller and namespace admission. The host owns queue memory, DMA and namespace publication.
+* Virtio network (11): transport negotiation and device lifecycle. Packet data stays on the host’s data path.
+* HDA (12): analog pin and playback/capture route selection. The host checks routes against the codec before programming it.
+* Embedded controller (13): interrupt ownership, deferred queries and operation-region access plans. A blocked query never blocks a reverse AML access.
+
+The launcher assigns the server side of each graphics connection its authority. A Window can have **one live top-level**, even if the client sends legacy requests. A WindowFactory can multiplex windows and owner-relative popups within the queue budget. Closing a window permits recreation with a new generation. Window clients get neither rendering nor scanout by implication. A hosted compositor uses its own Window for output and input and can serve its children without a factory from the parent. The root compositor alone gets physical output and input. Capture is independently wired.
+
+Render accepts drawing commands and optional texture uploads. A single-use fence returns a completed BGRA image, not a device handle. VirGL reads back into private pages; only after detaching them from the device can the provider share those pages with a client. Each render connection supports one pending submission and two outstanding images. Presentation takes its own reference, so the application can release the image and close Render without invalidating a window’s contents. This is not direct device scanout.
+
+These are separate compiler invocations and heaps, not separate schedulable processes. The host calls each instance synchronously with scalar words. Clients still communicate across processes with SPSC records and reference-counted buffers. The compositor actor schedules work; the host waits on endpoints and executes checked actions. Pixel and endpoint primitives and most hardware drivers still compile with the kernel. This separates trusted source and symbols; it does not sandbox arbitrary native code or a source file defining its own compiler intrinsics.
+
+## Shared F# contracts
+
+The kernel and separately compiled actors share `lib/protocols/Rbt.Contracts.fsproj`. Add ordinary value definitions as `Compile` items and annotated `Name.protocol.fs` files as `Protocol` items. Keep IPC adapters, hardware access and implementations outside the project. Build it directly with `dotnet build lib/protocols/Rbt.Contracts.fsproj`, or reference it from a .NET project. Native builds compile the same ordered sources into each isolated unit. Generated code stays in build directories.
+
+A `[<Protocol>]` union generates `Name.<Type>Codec.encode` and `tryDecode` in the module containing the type. A `[<Capability>]` interface generates `client` and `dispatch`. Unit-returning methods send one way; mark non-unit methods `[<RequestReply>]` to wait for a reply. Use messages instead for asynchronous work. A rejected dispatch has not consumed its attachments: call `WireIpc.discard`. On delivery the recipient owns the received reference or channel. A buffer sender keeps its original reference; a successfully introduced channel leaves the sender.
+
+Use positive `[<WireId(n)>]` values for stable case or method IDs; otherwise declaration order assigns them from one. Both ends must agree on the whole contract fingerprint, not just the operation number.
+
+Records carry up to 64 bytes including a 12-byte header. Use immutable records, booleans, fixed-width integers and at most one `SharedBuffer` or `Channel<'T>` attachment. Channels reserve two additional words. Unsupported types fail generation. `scripts/Counter.protocol.fs` shows both contracts; `scripts/test_protocolgen.sh` runs without a guest.
+
 ## Wiring
 
 A block owns private state, consumes explicit dependencies and provides services through endpoints. Describe each port by its protocol, direction, allowed operations, resource bounds, ownership and disconnect behavior. The same block can be instantiated twice with unrelated wiring. A missing port means the feature is unavailable, not permission to find another provider.

@@ -1,4 +1,4 @@
-// Host driver for os/h264enc.fs (appended to the encoder source by
+// Host driver for lib/media/h264enc.fs (appended to the encoder source by
 // harness/h264/enc_host.sh).  Renders a scripted screen-like BGRA scene,
 // converts it to NV12 (CPU reference CSC), encodes, and prints:
 //   S <frame> <w0> <w1> ...   source NV12 (visible), 7 bytes per number

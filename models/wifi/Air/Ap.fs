@@ -448,6 +448,9 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             let ssid = Ie.find Ie.SSID ies |> Option.defaultValue [||]
             let wmm = ies |> List.exists (fun (i, _, d) -> i = Ie.VENDOR && d.Length >= 4 && d.[0] = 0uy && d.[1] = 0x50uy && d.[2] = 0xF2uy && d.[3] = 2uy)
             if not (Mac.eq ssid (ssidBytes ())) then assocResp sta respFc 1 [||]
+            elif spec.Channel.Band = Band.B6G &&
+                 (not wmm || Ie.heSuMcs ies < 0 || not (Ie.findExt 59 ies |> Option.exists (fun b -> b.Length = 2))) then
+                assocResp sta respFc 27 [||]
             else
                 let status, akm, mfp =
                     if spec.Security = Open then 0, 0, false
@@ -481,14 +484,7 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
                 else
                     if sta.Aid = 0 then sta.Aid <- nextAid; nextAid <- nextAid + 1
                     sta.Qos <- wmm || (Ie.find Ie.HT_CAP ies).IsSome
-                    // HE capabilities: MAC 6 + PHY 11, then the <=80 MHz Rx HE-MCS map;
-                    // 1-SS field 0 = MCS 0-7, 1 = 0-9, 2 = 0-11, 3 = not supported
-                    // (this AP's own map supports 0-11)
-                    sta.HeMcs <-
-                        match Ie.findExt 35 ies with
-                        | Some d when d.Length >= 19 ->
-                            match int d.[17] &&& 3 with 0 -> 7 | 1 -> 9 | 2 -> 11 | _ -> -1
-                        | _ -> -1
+                    sta.HeMcs <- if wmm then Ie.heSuMcs ies else -1
                     sta.Akm <- akm
                     sta.Mfp <- mfp
                     sta.Tk <- null

@@ -14,7 +14,7 @@ echo "list: ${#L[@]} files, all present"
 copies=""
 for f in scripts/*.sh os/*.sh models/hid/osdev/*.sh models/nic/multi/nic/*.sh harness/multi/*.sh; do
     [[ -f "$f" && "$f" != scripts/check_os_files.sh ]] || continue
-    if grep -q 'os/xhci\.fs' "$f" && grep -q 'os/tcp\.fs' "$f"; then copies="$copies $f"; fi
+    if grep -q 'drivers/usb/xhci\.fs' "$f" && grep -q 'services/network/tcp\.fs' "$f"; then copies="$copies $f"; fi
 done
 [[ -z "$copies" ]] || { echo "FAIL: scripts still carry their own OS file list: $copies"; exit 1; }
 echo "no script keeps a private copy of the list"

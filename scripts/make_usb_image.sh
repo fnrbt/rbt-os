@@ -7,12 +7,15 @@
 #     sudo dd if=rbt-os-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
 #   (double-check /dev/sdX: everything on that device is overwritten).
 #
-# usage: scripts/make_usb_image.sh [-o OUT.img] [-e BOOTX64.EFI] [-s SIZE_MiB] [-f FILES_TXT] [-w FW_DIR] [-g] [-l]
+# usage: scripts/make_usb_image.sh [-o OUT.img] [-e BOOTX64.EFI] [-s SIZE_MiB] [-f FILES_TXT] [-w FW_DIR] [-a ART_DIR] [-g] [-l]
 #   -o  output image            (default: rbt-os-usb.img)
 #   -e  existing EFI binary     (default: use the build service's RBT EFI)
 #   -s  image size in MiB       (default: 128; ESP = image minus 2 MiB)
 #   -f  source manifest file    (passed as --files-from to tools/build/b, e.g. os/files_desktop.txt)
-#   -w  firmware directory      (default: $FW_DIR from scripts/hostfiles.sh; copies available iwlwifi blobs into ESP:/firmware/)
+#   -w  firmware directory      (default: $FW_DIR from scripts/hostfiles.sh; copies available iwlwifi blobs into ESP:/firmware/;
+#       a fonts.rbtf or fonts.rbtf.zst there replaces the bundled font pack)
+#   -a  desktop art directory   (made by scripts/mk_desktop_art.py ART_DIR; copies its .rbta files
+#       and art-credits.txt into ESP:/firmware/; default: no art)
 #   -g  use GPT instead of MBR type 0xEF (default is MBR 0xEF for arbitrary USB stick sizes)
 #   -l  authorize automatic redacted boot-log rotation on this stick and
 #       reserve RBTDIAG.TXT for explicit Logs exports (28 MiB + headers)
@@ -39,23 +42,39 @@ FILES_FROM=""
 USB_FW_DIR="${FW_DIR:-}"
 USE_GPT=0
 LOGS=0
-while getopts "o:e:s:f:w:glh" opt; do
+ART_DIR=""
+ART_NAMES=(prism.rbta sumi.rbta solstice.rbta art-credits.txt)
+while getopts "o:e:s:f:w:a:glh" opt; do
     case $opt in
         o) OUT=$OPTARG ;;
         e) EFI=$OPTARG ;;
         s) SIZE_MIB=$OPTARG ;;
         f) FILES_FROM=$OPTARG ;;
         w) USB_FW_DIR=$OPTARG ;;
+        a) ART_DIR=${OPTARG:?-a needs a directory} ;;
         g) USE_GPT=1 ;;
         l) LOGS=1 ;;
-        *) sed -n '2,23p' "$0"; exit 2 ;;
+        *) sed -n '2,26p' "$0"; exit 2 ;;
     esac
 done
+# Check the art before anything is written.
+if [[ -n "$ART_DIR" ]]; then
+    for name in "${ART_NAMES[@]}"; do
+        src="$ART_DIR/$name"
+        [[ -f "$src" && -s "$src" ]] || { echo "missing desktop art: $src (see scripts/mk_desktop_art.py)" >&2; exit 2; }
+        if [[ "$name" == *.rbta && $(stat -Lc %s -- "$src") != 4096000 ]]; then
+            echo "desktop art is not 4096000 bytes: $src" >&2; exit 2
+        fi
+        if [[ "$src" -ef "$OUT" ]]; then
+            echo "the output image would replace the desktop art: $src" >&2; exit 2
+        fi
+    done
+fi
 if (( SIZE_MIB < 72 )); then
     echo "size must be >= 72 MiB (FAT32 needs >= 65525 clusters)" >&2; exit 2
 fi
-for t in mkfs.fat mcopy mmd; do
-    command -v "$t" >/dev/null || { echo "missing tool: $t (dosfstools / mtools)" >&2; exit 2; }
+for t in mkfs.fat mcopy mmd python3; do
+    command -v "$t" >/dev/null || { echo "missing tool: $t (dosfstools / mtools / python3)" >&2; exit 2; }
 done
 
 if [[ -z "$EFI" ]]; then
@@ -139,8 +158,9 @@ if (( LOGS )); then
     echo "enabled automatic boot-log rotation (RBTLOG0..2.BIN); Logs exports to RBTDIAG.TXT"
 fi
 
-# Stage available Intel Wi-Fi firmware blobs directly onto ESP:/firmware/ so
-# bare-metal boots work without manual copying.
+# Stage a font pack and the available Intel Wi-Fi firmware blobs directly onto
+# ESP:/firmware/ so bare-metal boots work without manual copying. Unless the
+# firmware directory has a font pack, build one from assets/fonts/.
 FW_NAMES=(
     iwlwifi-7265D-29.ucode
     iwlwifi-8265-36.ucode
@@ -153,9 +173,10 @@ FW_NAMES=(
     fonts.rbtf
 )
 FW_STAGED=0
+FW_TMP="$(mktemp -d)"
+trap 'rm -rf "$FW_TMP"' EXIT
+MTOOLS_SKIP_CHECK=1 mmd -i "$IMG" ::/firmware ::/licenses
 if [[ -n "$USB_FW_DIR" && -d "$USB_FW_DIR" ]]; then
-    FW_TMP="$(mktemp -d)"
-    trap 'rm -rf "$FW_TMP"' EXIT
     for name in "${FW_NAMES[@]}"; do
         src_raw="$USB_FW_DIR/$name"
         src_zst="$USB_FW_DIR/$name.zst"
@@ -171,13 +192,26 @@ if [[ -n "$USB_FW_DIR" && -d "$USB_FW_DIR" ]]; then
         else
             continue
         fi
-        if (( FW_STAGED == 0 )); then
-            MTOOLS_SKIP_CHECK=1 mmd -i "$IMG" ::/firmware
-        fi
         MTOOLS_SKIP_CHECK=1 mcopy -i "$IMG" "$dst" "::/firmware/$name"
         FW_STAGED=$(( FW_STAGED + 1 ))
     done
 fi
+FONTS="fonts from $USB_FW_DIR"
+if [[ ! -f "$FW_TMP/fonts.rbtf" ]]; then
+    FONTS="bundled fonts"
+    python3 -B "$ROOT/scripts/mk_font_pack.py" --desktop "$FW_TMP/fonts.rbtf" >/dev/null
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$IMG" "$FW_TMP/fonts.rbtf" ::/firmware/fonts.rbtf
+    FW_STAGED=$(( FW_STAGED + 1 ))
+fi
+MTOOLS_SKIP_CHECK=1 mcopy -i "$IMG" \
+    "$ROOT"/assets/fonts/{Inter-LICENSE,JetBrainsMono-OFL,Lucida-LICENSE}.txt ::/licenses/
 
-echo "wrote $OUT (${SIZE_MIB} MiB, ${PT_LABEL} + FAT32 ESP, EFI/BOOT/BOOTX64.EFI $(stat -c %s "$EFI") bytes, ${FW_STAGED} firmware file(s))"
+if [[ -n "$ART_DIR" ]]; then
+    for name in "${ART_NAMES[@]}"; do
+        MTOOLS_SKIP_CHECK=1 mcopy -i "$IMG" "$ART_DIR/$name" "::/firmware/$name"
+    done
+    echo "staged desktop art in ESP:/firmware/ (${ART_NAMES[*]})"
+fi
+
+echo "wrote $OUT (${SIZE_MIB} MiB, ${PT_LABEL} + FAT32 ESP, EFI/BOOT/BOOTX64.EFI $(stat -c %s "$EFI") bytes, ${FW_STAGED} firmware file(s), ${FONTS})"
 echo "to flash: sudo dd if=$OUT of=/dev/sdX bs=4M conv=fsync status=progress"

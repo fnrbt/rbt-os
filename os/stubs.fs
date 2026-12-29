@@ -170,10 +170,8 @@ let irqSaveDisable () : bool =
 let irqRestore (wasEnabled: bool) =
     if wasEnabled then Raw.sti ()
 
-/// Interrupt gate (present, DPL 0, type 0xE) for vector -> code.
-let idtSetEntry (vector: int<vector>) (c: CodePtr) : unit =
-    if stubIdt = 0L then failwith "idtSetEntry: stubsInit not called"
-    let e = stubIdt + int64 (int vector) * 16L
+let private idtWriteGate (idt: int64) (vector: int<vector>) (c: CodePtr) : unit =
+    let e = idt + int64 (int vector) * 16L
     let h = int64 c
     Raw.wr16 e (int (h &&& 0xFFFFL))
     Raw.wr16 (e + 2L) stubCs
@@ -182,6 +180,11 @@ let idtSetEntry (vector: int<vector>) (c: CodePtr) : unit =
     Raw.wr16 (e + 6L) (int ((h >>> 16) &&& 0xFFFFL))
     Raw.wr32 (e + 8L) (int ((h >>> 32) &&& 0xFFFFFFFFL))
     Raw.wr32 (e + 12L) 0
+
+/// Interrupt gate (present, DPL 0, type 0xE) for vector -> code.
+let idtSetEntry (vector: int<vector>) (c: CodePtr) : unit =
+    if stubIdt = 0L then failwith "idtSetEntry: stubsInit not called"
+    idtWriteGate stubIdt vector c
 
 /// Select the interrupt stack table entry for an installed IDT gate.
 let idtSetIst (vector: int<vector>) (ist: int) : unit =
@@ -513,16 +516,17 @@ type CpuIdRegs = { Eax: uint32; Ebx: uint32; Ecx: uint32; Edx: uint32 }
 
 let private cpuIdResultOff = 32<bytes>
 
-let cpuIdOpen () : CpuIdProbe =
+let private cpuIdInstall (code: CodePtr) : CpuIdProbe =
     // SysV: leaf in EDI, subleaf in ESI, result pointer in RDX. Preserve RBX
     // and move the pointer out of the registers CPUID clobbers.
     let template = [|
         0x53uy; 0x49uy; 0x89uy; 0xD0uy; 0x89uy; 0xF8uy; 0x89uy; 0xF1uy; 0x0Fuy; 0xA2uy
         0x41uy; 0x89uy; 0x00uy; 0x41uy; 0x89uy; 0x58uy; 0x04uy
         0x41uy; 0x89uy; 0x48uy; 0x08uy; 0x41uy; 0x89uy; 0x50uy; 0x0Cuy; 0x5Buy; 0xC3uy |]
-    let code = stubReserve (cpuIdResultOff + 16<bytes>)
     stubCopy code 0<bytes> template
     int64 code * 1L<cpuidProbe>
+
+let cpuIdOpen () : CpuIdProbe = cpuIdInstall (stubReserve (cpuIdResultOff + 16<bytes>))
 
 let cpuIdQuery (probe: CpuIdProbe) (leaf: uint32) (subleaf: uint32) : CpuIdRegs =
     let code = codeOf (int64 probe)
@@ -606,15 +610,68 @@ let private ring3Template : byte[] =
 let ring3SetCr3 (state: KPtr) (root: PAddr) : unit =
     kWr64 state 160<bytes> (int64 root)
 
+// Exception wrapper for vector v. Absolute slots: +13 gate for a CPL0
+// interruption, +27 and +37 state page, last 8 bytes the exit at +450.
+let private ring3ExceptionWrapper (v: int) : byte[] =
+    let hasError = excHasErrorCode v
+    let ripOff = if hasError then 8 else 0
+    let csOff = ripOff + 8
+    // Reuse the timer's CPL3 register save (before its counter and
+    // EOI). A process host can inspect and resume a software trap;
+    // an ordinary fault still exits through the fatal path.
+    let prefix = [|
+        0xF6uy; 0x44uy; 0x24uy; byte csOff; 0x03uy
+        0x75uy; 14uy
+        0xFFuy; 0x25uy; 0uy; 0uy; 0uy; 0uy
+        0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+        0x48uy; 0x83uy; 0xC4uy; byte ripOff |]
+    let suffix = [|
+        0xC7uy; 0x80uy; 0xD0uy; 0x04uy; 0uy; 0uy; byte v; 0uy; 0uy; 0uy
+        0xBAuy; 3uy; 0uy; 0uy; 0uy
+        0xFFuy; 0x25uy; 0uy; 0uy; 0uy; 0uy
+        0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
+    // All user registers have been saved. RAX addresses the gate state;
+    // the prefix skipped #PF's error word, so it is now at [rsp-8].
+    let fault =
+        if v = 14 then
+            [| 0x0Fuy; 0x20uy; 0xD2uy
+               0x48uy; 0x89uy; 0x90uy; 0xE0uy; 0x04uy; 0uy; 0uy
+               0x48uy; 0x8Buy; 0x54uy; 0x24uy; 0xF8uy
+               0x48uy; 0x89uy; 0x90uy; 0xE8uy; 0x04uy; 0uy; 0uy |]
+        else [||]
+    let saved = 415 - 283
+    let wrapper : byte[] = Array.zeroCreate (prefix.Length + saved + fault.Length + suffix.Length)
+    for i = 0 to prefix.Length - 1 do wrapper.[i] <- prefix.[i]
+    for i = 0 to saved - 1 do wrapper.[prefix.Length+i] <- ring3Template.[283+i]
+    for i = 0 to fault.Length - 1 do wrapper.[prefix.Length+saved+i] <- fault.[i]
+    for i = 0 to suffix.Length - 1 do wrapper.[prefix.Length+saved+fault.Length+i] <- suffix.[i]
+    wrapper
+
+// NMI, double fault and machine check keep the panic path from any CPL.
+let private ring3Traps (v: int) = v < 32 && v <> 2 && v <> 8 && v <> 18
+
+// x87 control and MXCSR architectural reset values; other bytes remain zero.
+let private ring3InitFx (state: KPtr) =
+    kZero (kAdd state 176<bytes>) 512<bytes>
+    kWr16 state 176<bytes> 0x037F
+    kWr32 state 200<bytes> 0x1F80
+
+// Program this CPU's SYSCALL MSRs for the template at c.
+let private ring3SetMsrs (c: CodePtr) =
+    // STAR's user base 0x13 gives SS=0x1b, CS=0x23 on SYSRET;
+    // this implementation resumes with IRETQ but uses the same selector ABI.
+    cpuWriteMsr 0xC0000081 ((0x13L <<< 48) ||| (0x08L <<< 32))
+    cpuWriteMsr 0xC0000082 (int64 c + 146L)
+    // Clear TF, IF, DF and AC before touching kernel state on SYSCALL.
+    cpuWriteMsr 0xC0000084 0x40700L
+    cpuWriteMsr 0xC0000080 (cpuReadMsr 0xC0000080 ||| 1L)
+
 /// Install once on the BSP after the normal timer gate and user GDT exist.
 /// The state must be a zeroed, 16-byte aligned page, kept alive for the gate.
 let ring3Install (state: KPtr) (kernelTimerCounter: KPtr) : Ring3Gate =
     let e = stubIdt + 48L * 16L
     let previous = int64 (Raw.rd16 e) ||| (int64 (Raw.rd16 (e + 6L)) <<< 16) ||| (int64 (uint32 (Raw.rd32 (e + 8L))) <<< 32)
-    // x87 control and MXCSR architectural reset values; other bytes remain zero.
-    kZero (kAdd state 176<bytes>) 512<bytes>
-    kWr16 state 176<bytes> 0x037F
-    kWr32 state 200<bytes> 0x1F80
+    ring3InitFx state
     let c = stubInstall "ring3" ring3Template
                 [ (148<bytes>, int64 state); (158<bytes>, int64 state)
                   (285<bytes>, int64 state); (295<bytes>, int64 state)
@@ -625,53 +682,141 @@ let ring3Install (state: KPtr) (kernelTimerCounter: KPtr) : Ring3Gate =
     // before the normal exception stub takes the global panic lock. Kernel
     // exceptions, NMI, double fault and machine check retain the panic path.
     for v in 0 .. 31 do
-        if v <> 2 && v <> 8 && v <> 18 then
+        if ring3Traps v then
             let e = stubIdt + int64 v * 16L
             let old = int64 (Raw.rd16 e) ||| (int64 (Raw.rd16 (e + 6L)) <<< 16) ||| (int64 (uint32 (Raw.rd32 (e + 8L))) <<< 32)
-            let hasError = excHasErrorCode v
-            let ripOff = if hasError then 8 else 0
-            let csOff = ripOff + 8
-            // Reuse the timer's CPL3 register save (before its counter and
-            // EOI). A process host can inspect and resume a software trap;
-            // an ordinary fault still exits through the fatal path.
-            let prefix = [|
-                0xF6uy; 0x44uy; 0x24uy; byte csOff; 0x03uy
-                0x75uy; 14uy
-                0xFFuy; 0x25uy; 0uy; 0uy; 0uy; 0uy
-                0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
-                0x48uy; 0x83uy; 0xC4uy; byte ripOff |]
-            let suffix = [|
-                0xC7uy; 0x80uy; 0xD0uy; 0x04uy; 0uy; 0uy; byte v; 0uy; 0uy; 0uy
-                0xBAuy; 3uy; 0uy; 0uy; 0uy
-                0xFFuy; 0x25uy; 0uy; 0uy; 0uy; 0uy
-                0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
-            // All user registers have been saved. RAX addresses the gate state;
-            // the prefix skipped #PF's error word, so it is now at [rsp-8].
-            let fault =
-                if v = 14 then
-                    [| 0x0Fuy; 0x20uy; 0xD2uy
-                       0x48uy; 0x89uy; 0x90uy; 0xE0uy; 0x04uy; 0uy; 0uy
-                       0x48uy; 0x8Buy; 0x54uy; 0x24uy; 0xF8uy
-                       0x48uy; 0x89uy; 0x90uy; 0xE8uy; 0x04uy; 0uy; 0uy |]
-                else [||]
-            let saved = 415 - 283
-            let wrapper : byte[] = Array.zeroCreate (prefix.Length + saved + fault.Length + suffix.Length)
-            for i = 0 to prefix.Length - 1 do wrapper.[i] <- prefix.[i]
-            for i = 0 to saved - 1 do wrapper.[prefix.Length+i] <- ring3Template.[283+i]
-            for i = 0 to fault.Length - 1 do wrapper.[prefix.Length+saved+i] <- fault.[i]
-            for i = 0 to suffix.Length - 1 do wrapper.[prefix.Length+saved+fault.Length+i] <- suffix.[i]
+            let wrapper = ring3ExceptionWrapper v
             let w = stubInstall "ring3-exception" wrapper
                         [ (13<bytes>, old); (27<bytes>, int64 state); (37<bytes>, int64 state)
                           ((wrapper.Length - 8) * 1<bytes>, int64 c + 450L) ]
             idtSetEntry (v * 1<vector>) w
-    // STAR's user base 0x13 gives SS=0x1b, CS=0x23 on SYSRET;
-    // this implementation resumes with IRETQ but uses the same selector ABI.
-    cpuWriteMsr 0xC0000081 ((0x13L <<< 48) ||| (0x08L <<< 32))
-    cpuWriteMsr 0xC0000082 (int64 c + 146L)
-    // Clear TF, IF, DF and AC before touching kernel state on SYSCALL.
-    cpuWriteMsr 0xC0000084 0x40700L
-    cpuWriteMsr 0xC0000080 (cpuReadMsr 0xC0000080 ||| 1L)
+    ring3SetMsrs c
     { Ring3Entry = c; Ring3State = state }
+
+// ---- ring-3 gate private to one AP ----
+// The shared IDT's ring-3 wrappers address the BSP's state page, so an AP
+// needs its own IDT while user code runs. Its entry loads that IDT with
+// interrupts masked and puts back the one it found before returning: all
+// other kernel code on the AP runs on the shared IDT.
+// Private IDT entries never copy a shared handler address. Each vector the
+// ring-3 template does not take itself goes through a forwarder that reads the
+// shared gate at delivery, so gates installed later are seen at once.
+// State page, beyond the shared layout: +3072 private IDTR, +3088 the IDTR
+// found at entry. The rest of the page from +3104 is the caller's.
+let private ring3IdtrOff = 3072
+let private ring3SavedIdtrOff = 3088
+
+// Code layout: 256 16-byte forwarders, their common tail, the entry, the
+// template, then one 256-byte slot per wrapped exception and the CPUID probe.
+let private ring3ForwardOff = 4096
+let private ring3EnterOff = 4160
+let private ring3TemplateOff = 4224
+let private ring3WrapperOff = 4736
+let private ring3WrapperSlot = 256
+let private ring3ProbeOff = ring3WrapperOff + 29 * ring3WrapperSlot
+let ring3LocalCodePages = 3
+
+// Entered with the shared IDT offset pushed above the interrupt frame.
+// Replaces it with the current handler and returns into that handler with the
+// frame as the CPU built it.
+[<Immutable>]
+let private ring3Forward : byte[] =
+    [| 0x50uy; 0x52uy                                            // push rax; push rdx
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy    // +4 mov rax, shared IDT
+       0x48uy; 0x03uy; 0x44uy; 0x24uy; 0x10uy                    // add rax, [rsp+16]
+       0x0Fuy; 0xB7uy; 0x50uy; 0x06uy                            // movzx edx, word [rax+6]
+       0xC1uy; 0xE2uy; 0x10uy                                    // shl edx, 16
+       0x66uy; 0x8Buy; 0x10uy                                    // mov dx, [rax]
+       0x8Buy; 0x40uy; 0x08uy                                    // mov eax, [rax+8]
+       0x48uy; 0xC1uy; 0xE0uy; 0x20uy                            // shl rax, 32
+       0x48uy; 0x09uy; 0xD0uy                                    // or rax, rdx
+       0x48uy; 0x89uy; 0x44uy; 0x24uy; 0x10uy                    // mov [rsp+16], rax
+       0x5Auy; 0x58uy; 0xC3uy |]                                 // pop rdx; pop rax; ret
+
+// Same raw-call contract as the template's own entry: RDI = state, RAX = reason.
+[<Immutable>]
+let private ring3LocalEnter : byte[] =
+    [| 0x9Cuy; 0xFAuy; 0x57uy                                    // pushfq; cli; push rdi
+       0x0Fuy; 0x01uy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy                // +6 sidt [rdi+saved]
+       0x0Fuy; 0x01uy; 0x9Fuy; 0uy; 0uy; 0uy; 0uy                // +13 lidt [rdi+private]
+       0xE8uy; 0uy; 0uy; 0uy; 0uy                                // +18 call template
+       0x5Fuy                                                    // pop rdi
+       0x0Fuy; 0x01uy; 0x9Fuy; 0uy; 0uy; 0uy; 0uy                // +26 lidt [rdi+saved]
+       0x9Duy; 0xC3uy |]                                         // popfq; ret
+
+/// Whether this CPU can run a private gate: FXSR, SYSCALL and NX reported, NXE
+/// and OSFXSR on, x87 enabled and PCIDE off (CR3 reloads must flush).
+/// Uses the probe slot of `code`, which must hold ring3LocalCodePages pages.
+let ring3LocalSupported (code: KPtr) : bool =
+    let probe = cpuIdInstall (codeOf (int64 code + int64 ring3ProbeOff))
+    let extended =
+        if (cpuIdQuery probe 0x80000000u 0u).Eax >= 0x80000001u then (cpuIdQuery probe 0x80000001u 0u).Edx
+        else 0u
+    (cpuIdQuery probe 1u 0u).Edx &&& 0x1000000u <> 0u &&
+    extended &&& 0x100800u = 0x100800u &&
+    cpuReadMsr 0xC0000080 &&& 0x800L <> 0L &&
+    Raw.readCr4 () &&& ((1L <<< 17) ||| (1L <<< 9)) = (1L <<< 9) &&
+    Raw.readCr0 () &&& 0xCL = 0L
+
+/// SYSCALL target this CPU must hold for a gate made by ring3InstallLocal.
+let ring3LocalSyscall (gate: Ring3Gate) : int64 =
+    int64 gate.Ring3Entry - int64 ring3EnterOff + int64 ring3TemplateOff + 146L
+
+/// Build a gate for the calling CPU only, with interrupts masked and before it
+/// can run a process. `state` and `idt` are zeroed pages; `code` is
+/// ring3LocalCodePages contiguous zeroed executable pages. All are supervisor-only
+/// and live as long as the gate. The caller sets TSS RSP0. Writes no shared
+/// memory and takes nothing from the stub arena.
+let ring3InstallLocal (state: KPtr) (kernelTimerCounter: KPtr) (idt: KPtr) (code: KPtr) : Ring3Gate =
+    let start = int64 code
+    let at off = codeOf (start + int64 off)
+    let forward v = at (v * 16)
+    stubCopy (at ring3ForwardOff) 0<bytes> ring3Forward
+    stubPatch64 (at ring3ForwardOff) 4<bytes> stubIdt
+    for v in 0 .. 255 do
+        let f = int64 (forward v)
+        Raw.wr8 f 0x68                                           // push v * 16
+        Raw.wr32 (f + 1L) (v * 16)
+        Raw.wr8 (f + 5L) 0xE9                                    // jmp common tail
+        Raw.wr32 (f + 6L) (ring3ForwardOff - (v * 16 + 10))
+        idtWriteGate (int64 idt) (v * 1<vector>) (forward v)
+    // #DF keeps its interrupt stack; IST1 is this CPU's own.
+    Raw.wr8 (int64 idt + 8L * 16L + 4L) 1
+    ring3InitFx state
+    let c = at ring3TemplateOff
+    stubCopy c 0<bytes> ring3Template
+    stubPatch64 c 148<bytes> (int64 state)
+    stubPatch64 c 158<bytes> (int64 state)
+    stubPatch64 c 285<bytes> (int64 state)
+    stubPatch64 c 295<bytes> (int64 state)
+    stubPatch64 c 417<bytes> (int64 kernelTimerCounter)
+    stubPatch64 c 431<bytes> stubEoi
+    // CPL0 interruptions reach the shared gate, whose own CPL0 path is the
+    // kernel handler.
+    stubPatch64 c 503<bytes> (int64 (forward 48))
+    idtWriteGate (int64 idt) 48<vector> (codeOf (int64 c + 272L))
+    let mutable slot = ring3WrapperOff
+    for v in 0 .. 31 do
+        if ring3Traps v then
+            let wrapper = ring3ExceptionWrapper v
+            let w = at slot
+            stubCopy w 0<bytes> wrapper
+            stubPatch64 w 13<bytes> (int64 (forward v))
+            stubPatch64 w 27<bytes> (int64 state)
+            stubPatch64 w 37<bytes> (int64 state)
+            stubPatch64 w ((wrapper.Length - 8) * 1<bytes>) (int64 c + 450L)
+            idtWriteGate (int64 idt) (v * 1<vector>) w
+            slot <- slot + ring3WrapperSlot
+    kWr16 state (ring3IdtrOff * 1<bytes>) (256 * 16 - 1)
+    kWrPtr state ((ring3IdtrOff + 2) * 1<bytes>) idt
+    let enter = at ring3EnterOff
+    stubCopy enter 0<bytes> ring3LocalEnter
+    Raw.wr32 (int64 enter + 6L) ring3SavedIdtrOff
+    Raw.wr32 (int64 enter + 13L) ring3IdtrOff
+    Raw.wr32 (int64 enter + 18L) (ring3TemplateOff - (ring3EnterOff + 22))
+    Raw.wr32 (int64 enter + 26L) ring3SavedIdtrOff
+    ring3SetMsrs c
+    { Ring3Entry = enter; Ring3State = state }
 
 /// Returns on SYSCALL or timer; no managed code executes in the ring-0 entry.
 let ring3Dispatch (gate: Ring3Gate) : int =

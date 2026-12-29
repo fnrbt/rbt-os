@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # qemuenc.py: host side of the "qemu" paravirtual H.264 encoder (track E;
-# OS side os/enc_qemu.fs).  Creates the shared region file that QEMU maps as
+# OS side services/media/enc_qemu.fs).  Creates the shared region file that QEMU maps as
 # an ivshmem-doorbell BAR, then serves sessions:
 # for each OS session (os state 1) it starts ffmpeg/libx264 with the session's
 # size / rate control, feeds it the frames from the frame ring, splits its

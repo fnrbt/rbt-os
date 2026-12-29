@@ -66,6 +66,7 @@
 #define RBT_NR_SELECT             23L
 #define RBT_NR_SCHED_YIELD        24L
 #define RBT_NR_MREMAP             25L
+#define RBT_NR_MSYNC              26L
 #define RBT_NR_MADVISE            28L
 #define RBT_NR_DUP                32L
 #define RBT_NR_DUP2               33L
@@ -205,6 +206,7 @@
 #define RBT_LX_MAP_SHARED         0x01U
 #define RBT_LX_MAP_PRIVATE        0x02U
 #define RBT_LX_MAP_FIXED          0x10U
+#define RBT_LX_MAP_FIXED_NOREPLACE 0x100000U
 #define RBT_LX_MAP_ANONYMOUS      0x20U
 
 #define RBT_LX_MFD_CLOEXEC        0x0001U
@@ -1841,6 +1843,17 @@ static long sys_munmap_impl(const rbt_pal_backend_t *pal, void *addr, size_t len
 static long sys_mprotect_impl(const rbt_pal_backend_t *pal, void *addr,
                               size_t length, uint32_t prot);
 
+/* A backend that treats the hint as advisory must not leak a substitute
+ * mapping to a MAP_FIXED_NOREPLACE caller. */
+static long finish_mapping(const rbt_pal_backend_t *pal, uint64_t mapped,
+                           uint64_t requested, size_t length, bool no_replace) {
+    if (no_replace && mapped != requested) {
+        (void)sys_munmap_impl(pal, (void *)(uintptr_t)mapped, length);
+        return -EEXIST;
+    }
+    return (long)mapped;
+}
+
 static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
                           size_t length, uint32_t prot, uint32_t flags,
                           int fd, uint64_t offset) {
@@ -1854,6 +1867,16 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
     }
     if (length == 0U || (offset & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
         return -EINVAL;
+    }
+    bool no_replace = (flags & RBT_LX_MAP_FIXED_NOREPLACE) != 0U;
+    if (no_replace) {
+        /* Slots 0 and 1 are reserved for the kernel and the static PAL image.
+         * Never route NOREPLACE through MAP_FIXED's protect-and-zero path. */
+        if ((addr & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) return -EINVAL;
+        if (addr < (2ULL << 39) || addr >= (1ULL << 47) ||
+            length > (1ULL << 47) - addr) return -ENOMEM;
+        if (!is_memfd_fd(fd) && (fd >= 0 || (flags & RBT_LX_MAP_ANONYMOUS) == 0U))
+            return -ENOSYS;
     }
     if (fd == RBT_MEMPIPE_FD && g_state.mempipe_active) {
         if ((flags & RBT_LX_MAP_ANONYMOUS) != 0U) {
@@ -1887,7 +1910,7 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
             (addr & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
             return -EINVAL;
         }
-        uint64_t hint_va = ((flags & RBT_LX_MAP_FIXED) != 0U) ? addr : 0ULL;
+        uint64_t hint_va = (no_replace || (flags & RBT_LX_MAP_FIXED) != 0U) ? addr : 0ULL;
         uint64_t mapped_va = 0ULL;
         int err = 0;
         if (g_state.mem_ops != NULL && g_state.mem_ops->memfd_map != NULL) {
@@ -1897,7 +1920,7 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
             if (rc < 0) {
                 return neg_err(err > 0 ? err : EINVAL);
             }
-            return (long)mapped_va;
+            return finish_mapping(pal, mapped_va, addr, length, no_replace);
         }
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
         if (pal == rbt_pal_default_backend()) {
@@ -1908,7 +1931,7 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
                 return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
             }
             rbt_musl_restore_fs8(saved);
-            return (long)mapped_va;
+            return finish_mapping(pal, mapped_va, addr, length, no_replace);
         }
 #endif
         return -ENOSYS;
@@ -2009,6 +2032,12 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
         return rw_va;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
+    if (no_replace) {
+        int err = 0;
+        void *p = pal_alloc_pages_safe(pal, addr, pages, rbt_prot, &err);
+        if (p == NULL) return neg_err(err == EINVAL ? EEXIST : (err > 0 ? err : ENOMEM));
+        return finish_mapping(pal, (uint64_t)(uintptr_t)p, addr, length, true);
+    }
     if ((flags & RBT_LX_MAP_FIXED) != 0U && addr != 0ULL) {
         if ((addr & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
             return -EINVAL;
@@ -3270,6 +3299,20 @@ static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, lo
         if (pal == NULL) return -EACCES;
         return -ENOSYS;
 
+    case RBT_NR_MSYNC: {
+        if (pal == NULL) return -EACCES;
+        const int async = 1, invalidate = 2, sync = 4;
+        if ((a3 & ~(async | invalidate | sync)) != 0 || ((a3 & async) && (a3 & sync)) ||
+            ((uint64_t)a1 & (RBT_LX_PAGE_SIZE - 1U)) != 0U) return -EINVAL;
+        if (a1 <= 0 || (uint64_t)a1 >= (1ULL << 47) ||
+            (uint64_t)a2 > (1ULL << 47) - (uint64_t)a1) return -ENOMEM;
+        /* Only memfd maps are writable and shared. They alias coherent RAM:
+         * publish stores to other views; there is no disk cache to flush.
+         * Regular files support private copies and read-only maps only. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return 0L;
+    }
+
     case RBT_NR_MLOCK:
     case RBT_NR_MUNLOCK:
         if (pal == NULL) return -EACCES;
@@ -3659,7 +3702,9 @@ static long rbt_musl_syscall_impl(long n, long a1, long a2, long a3, long a4, lo
             (void)memset(u, 0, sizeof(*u));
             (void)memcpy(u->sysname, "rbt-os", 7U);
             (void)memcpy(u->nodename, "user process", 8U);
-            (void)memcpy(u->release, "0.1", 4U);
+            /* Qualify our release: it is not a Linux kernel version. A bare
+             * 0.1 makes System.Native skip its memfd syscall probe entirely. */
+            (void)memcpy(u->release, "rbt-os-0.1", sizeof("rbt-os-0.1"));
             (void)memcpy(u->version, "rbt-musl-1.2.5", 15U);
             (void)memcpy(u->machine, "x86_64", 7U);
             return 0L;

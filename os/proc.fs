@@ -146,6 +146,106 @@ let procTimerArm (delta: int64<tsc>) =
 
 let procTimerStop () = regWr32 lapicMmio 0x380<regoff> 0
 
+// ---- ring-3 gates private to APs (opt/fsc/supervision-ap) ----
+// All state is in raw pages that never move, so every heap sees the same.
+//   procTimerCounter +256: the BSP gate's state page, or 0 while disabled. The
+//     BSP writes it once, before any AP starts.
+//   BSP gate state +2048: 64 bytes per CPU index: +0 the AP gate's state page,
+//     +8 its entry, +16 phase. The AP writes its own row while the BSP waits
+//     for it; only the BSP then marks the row ready, on admitting that AP.
+//   AP gate state +3104: the BSP gate's state page.
+let private supervisionBootOff = 256<bytes>
+let private supervisionRowsOff = 2048
+let private supervisionRowBytes = 64
+let private supervisionOwnerOff = 3104<bytes>
+let private supervisionPrepared = 1L
+let private supervisionReady = 2L
+// Handlers that interrupt user code are short native stubs; a panic moves to
+// its own stack.
+let private supervisionStackPages = 4
+
+let private supervisionRow (owner: KPtr) (cpu: int) =
+    kAdd owner ((supervisionRowsOff + cpu * supervisionRowBytes) * 1<bytes>)
+
+/// Opt in: BSP, once, right after creating its gate and before starting APs.
+let internal supervisionApEnable (bsp: Ring3Gate) : unit =
+    kWrPtr procTimerCounter supervisionBootOff bsp.Ring3State
+
+// This CPU's timer is programmed as procTimerArm expects, and it counts. The
+// LVT is still masked, so the test cannot leave an interrupt pending.
+let private supervisionTimerReady () =
+    let configured =
+        tscPerLapicX256 > 0 &&
+        regRd32 lapicMmio 0xF0<regoff> &&& 0x100 <> 0 &&
+        regRd32 lapicMmio 0x3E0<regoff> &&& 0x0B = 0x0B &&
+        regRd32 lapicMmio 0x320<regoff> &&& 0x700FF = (0x10000 ||| 48)
+    if not configured then false
+    else
+        regWr32 lapicMmio 0x380<regoff> 0x7FFFFFFF
+        let first = regRd32 lapicMmio 0x390<regoff>
+        spinUs 20L<us>
+        let counting = regRd32 lapicMmio 0x390<regoff> < first
+        procTimerStop ()
+        counting
+
+/// On an AP with interrupts masked, after its descriptor tables and LAPIC are
+/// set up and before it reports to the BSP. Builds this CPU's gate, or changes
+/// nothing if the option is off or the CPU or memory does not allow it.
+let internal supervisionApPrepare (cpu: int) (tss: KPtr) : unit =
+    let owner = kRdPtr procTimerCounter supervisionBootOff
+    if owner <> kptrNull && cpu > 0 && cpu < rtMaxCpus && supervisionTimerReady () then
+        // Interrupt stack, state, IDT and code, in this order.
+        let count = supervisionStackPages + 2 + ring3LocalCodePages
+        let block = pageAllocContiguousK count
+        if block <> kptrNull then
+            kZero block (count * pageBytes)
+            let state = kAdd block (supervisionStackPages * pageBytes)
+            let idt = kAdd state pageBytes
+            let code = kAdd idt pageBytes
+            if not (ring3LocalSupported code) then pageFreeContiguousK block (count * 1<pages>)
+            else
+                let gate = ring3InstallLocal state procTimerCounter idt code
+                // TSS RSP0: the stack ends where the state page begins.
+                kWrPtr tss 4<bytes> state
+                kWrPtr state supervisionOwnerOff owner
+                let row = supervisionRow owner cpu
+                kWrPtr row 0<bytes> state
+                kWr64 row 8<bytes> (int64 gate.Ring3Entry)
+                kXchg64 row 16<bytes> supervisionPrepared |> ignore
+
+/// On the BSP, when it admits an AP. False if that AP has no gate.
+let internal supervisionApAdmit (cpu: int) : bool =
+    let owner = kRdPtr procTimerCounter supervisionBootOff
+    if owner = kptrNull || cpu <= 0 || cpu >= rtMaxCpus then false
+    else
+        let row = supervisionRow owner cpu
+        if kRd64 row 16<bytes> <> supervisionPrepared then false
+        else
+            kXchg64 row 16<bytes> supervisionReady |> ignore
+            true
+
+/// The gate of an admitted AP that belongs to this BSP gate. None unless
+/// opt/fsc/supervision-ap was given and that AP could build one: the caller
+/// then stays on the BSP gate. Any CPU may ask; only `cpu` may use the result.
+let internal trySupervisionGate (bsp: Ring3Gate) (cpu: int) : Ring3Gate option =
+    if cpu <= 0 || cpu >= rtMaxCpus || bsp.Ring3State = kptrNull then None
+    else
+        let row = supervisionRow bsp.Ring3State cpu
+        if kRd64 row 16<bytes> <> supervisionReady then None
+        else Some { Ring3Entry = codeOf (kRd64 row 8<bytes>); Ring3State = kRdPtr row 0<bytes> }
+
+/// Whether `gate` is the ready private gate of the CPU this runs on, with its
+/// SYSCALL target still in place. False for the BSP gate, on any CPU.
+let internal supervisionGateLocal (gate: Ring3Gate) : bool =
+    let owner = if gate.Ring3State = kptrNull then kptrNull else kRdPtr gate.Ring3State supervisionOwnerOff
+    if owner = kptrNull then false
+    else
+        let cpu = cpuIndex ()
+        let row = supervisionRow owner cpu
+        cpu > 0 && kRd64 row 16<bytes> = supervisionReady &&
+        kRdPtr row 0<bytes> = gate.Ring3State && kRd64 row 8<bytes> = int64 gate.Ring3Entry &&
+        hwReadMsr 0xC0000082 = ring3LocalSyscall gate
+
 // Only the assigned CPU dispatches the process. Sleep is published before
 // arming events; checking again afterwards closes the lost-wakeup window.
 let private procDispatchResident (cpu: int) (pid: Pid) reclaim =

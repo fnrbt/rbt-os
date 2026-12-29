@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>linux-musl-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <SelfContained>true</SelfContained>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <!-- One managed render thread: avoid background GC, whose async thread suspension needs SIGRT hijacking. -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <GpuSrc>../../../rbt-gpu/src</GpuSrc>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Update="FSharp.Core" Version="10.1.402" />
+    <ProjectReference Include="$(GpuSrc)/Software/Rbt.Gpu.Software.fsproj" />
+    <ProjectReference Include="$(GpuSrc)/Render/Rbt.Gpu.Render.fsproj" />
+    <Compile Include="$(GpuSrc)/Backends/Virgl.fs" />
+    <Compile Include="$(GpuSrc)/Backends/VirglDevice.fs" />
+    <Compile Include="$(GpuSrc)/Backends/VirglGpu1.fs" />
+    <Compile Include="$(GpuSrc)/Frontends/DxbcFormat.fs" />
+    <Compile Include="$(GpuSrc)/Frontends/DxbcAlu.fs" />
+    <Compile Include="$(GpuSrc)/Frontends/DxbcReader.fs" />
+    <Compile Include="$(GpuSrc)/Frontends/D3D9Format.fs" />
+    <Compile Include="$(GpuSrc)/Frontends/D3D9Alu.fs" />
+    <Compile Include="$(GpuSrc)/Frontends/D3D9Reader.fs" />
+    <Compile Include="Dxbc.fs" />
+    <Compile Include="Program.fs" />
+    <DirectPInvoke Include="rbt_pal" />
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+  <!-- Use the SDK-selected NativeAOT runtime, not its Linux startup/link step. -->
+  <Target Name="WorkerObjects" DependsOnTargets="Build;_ComputeResolvedCopyLocalPublishAssets;_ComputeAssembliesToCompileToNative;IlcCompile">
+    <WriteLinesToFile File="obj/worker.objects" Lines="$(NativeObject);@(NativeLibrary)" Overwrite="true" />
+  </Target>
+</Project>

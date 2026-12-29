@@ -67,5 +67,5 @@ sources=(os/rbt_prelude.fs "${layers[@]}" os/managed_link.fs)
     "${sources[@]}" "$work/probe.fs" 2>&1 | tee "$work/run.log"
 grep -qx 'result 1' "$work/run.log"
 "${compiler[@]}" --kernel --define ADDR64 --define RBT -o "$work/probe.rbo" --entry main \
-    "${sources[@]}" os/cap_rpc.fs os/box.fs os/managed_image.fs "$work/probe.fs"
+    "${sources[@]}" os/cap_rpc.fs user/components/box.fs user/components/managed_image.fs "$work/probe.fs"
 echo 'PASS: managed RBTAOTM1 native linking, range rejection and worker compile'

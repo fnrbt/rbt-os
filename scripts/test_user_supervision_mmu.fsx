@@ -1,0 +1,309 @@
+// The kernel build of delegated supervision in os/user_process.fs: real page tables from
+// the real allocator, over the software MMU in vheap_host.fs. Checks that the pages charged
+// to a child are the pages it takes, and that teardown frees each once and no loan.
+//   dotnet fsi --define:ADDR64 --define:RBT scripts/test_user_supervision_mmu.fsx
+#load "../os/rbt_prelude.fs" "vheap_host.fs"
+#load "../os/rc_attrs.fs" "../os/units.fs" "../os/raw.fs" "../os/addr.fs" "../os/time.fs" "../os/hw.fs"
+#load "../os/mem.fs" "../os/stubs.fs" "../os/rt_str.fs" "../os/base.fs" "../os/cpuinfo.fs" "../os/rt_boot.fs"
+#load "../os/pci.fs" "../os/ioapic.fs" "../os/page.fs" "../os/dev.fs" "../os/rt.fs"
+#load "../os/ipc.fs" "../os/rt_heap.fs" "../os/proc.fs"
+#load "../os/um_section.fs" "../os/user_gate.fs" "../os/user_process.fs" "../os/ring_link.fs"
+
+open Units
+open Addr
+open Page
+open UserProcess
+
+let mutable checks = 0
+let equal name (expected: 'a) (actual: 'a) =
+    checks <- checks + 1
+    if expected <> actual then failwithf "FAIL: %s: expected %A, got %A" name expected actual
+let check name cond = equal name true cond
+
+let expectOk name res =
+    checks <- checks + 1
+    match res with
+    | Ok v -> v
+    | Error e -> failwithf "FAIL: %s (unexpected Error %A)" name e
+let expectErr name expected res =
+    match res with
+    | Error e -> equal name expected e
+    | Ok _ -> failwithf "FAIL: %s: expected Error %A, got Ok" name expected
+
+boot ()
+rtMemoryInit (pageInit ())
+
+let entry index = index * 8<bytes>
+let tableOf (raw: int64) = kvaOfPaddr (paddrOf (raw &&& UmSection.umPageAddressMask))
+let link (k: KPtr) = int64 (paddrOfKva k) ||| 7L
+let used (child: DelegatedChild) = let struct (pages, _) = delegatedChildPages child in pages
+
+/// Pages that leave the allocator while `run` runs.
+let taking run =
+    let before = pageFreeCount ()
+    let result = run ()
+    before - pageFreeCount (), result
+
+// ---- fixture: two targets, each with one mapped frame --------------------------
+
+let va = umUserWindowBase + 0x1400000L<userva>
+let newTarget marker =
+    let root = UserGate.umTryCreateAddressSpace ()
+    let frame = UmSection.umTryNewPage ()
+    kWr64 frame 0<bytes> marker
+    check "map target frame" (UmSection.umTryMapUserPage root va (paddrOfKva frame) (UmSection.umNx ||| 7L))
+    root
+
+let start = pageFreeCount ()
+let targetA, targetB = newTarget 0xAAAAL, newTarget 0xBBBBL
+let marker root =
+    let slot = UmSection.umLeafSlot root va
+    if slot = kptrNull then 0L else kRd64 (tableOf (kRd64 slot 0<bytes>)) 0<bytes>
+let targetsIntact name =
+    equal name (0xAAAAL, 0xBBBBL) (marker targetA, marker targetB)
+
+/// Borrow the target's page directory whole, as the engine borrows page tables.
+let borrow target child =
+    let source = tableOf (kRd64 target 8<bytes>)
+    let own = tableOf (kRd64 (delegatedChildRoot child) 8<bytes>)
+    kWr64 own (entry 0) (kRd64 source (entry 0) ||| UmSection.umLoan)
+
+let owner = (createSupervisionOwner 2 4).Value
+let holder = openDelegatedSupervisor (leaseSupervision owner).Value
+let serialA = delegateChild owner targetA 2
+let serialB = delegateChild owner targetB 2
+check "delegated" (serialA <> 0L && serialB <> 0L)
+let idle = pageFreeCount ()
+
+// ---- charges equal allocations -------------------------------------------------
+
+let rootPages, a = taking (fun () -> expectOk "child A" (spawnDelegatedChild holder targetA))
+equal "root charge" rootPages (used a)
+let rootPagesB, b = taking (fun () -> expectOk "child B" (spawnDelegatedChild holder targetB))
+equal "root charge B" rootPagesB (used b)
+let threadPages, a1 = taking (fun () -> expectOk "A1" (spawnDelegatedThread a))
+equal "thread charge" (rootPages + threadPages) (used a)
+let a2 = expectOk "A2" (spawnDelegatedThread a)
+let b1 = expectOk "B1" (spawnDelegatedThread b)
+equal "everything taken is charged" (idle - pageFreeCount ()) (used a + used b)
+let struct (reserved, limit) = delegatedSupervisorPages holder
+check "within the holder's bound" (idle - pageFreeCount () <= reserved && reserved <= limit)
+
+let denied, _ = taking (fun () -> expectErr "thread budget" BudgetExceeded (spawnDelegatedThread a))
+equal "a denied thread takes no page" 0 denied
+
+let retired, _ = taking (fun () -> retireDelegatedThread a1)
+equal "retirement frees its page" -threadPages retired
+// The freed page may already belong to someone else.
+let reused = pageAllocK ()
+let again, _ = taking (fun () -> retireDelegatedThread a1)
+equal "a second retirement frees nothing" 0 again
+pageFreeK reused
+equal "refunded once" (idle - pageFreeCount ()) (used a + used b)
+
+// ---- borrowed tables survive, and are freed once by their owner ----------------
+
+borrow targetA a
+borrow targetB b
+check "the child sees the target's frame" (marker (delegatedChildRoot a) = 0xAAAAL && marker (delegatedChildRoot b) = 0xBBBBL)
+equal "nothing was charged for a loan" (idle - pageFreeCount ()) (used a + used b)
+equal "trap" 1L (trapDelegatedThread b1 1L true)
+
+let charged = used a
+let freed, _ = taking (fun () -> revokeDelegatedChild a)
+equal "teardown frees exactly the charge" -charged freed
+targetsIntact "targets survive teardown"
+check "torn-down handles are null" (delegatedChildRoot a = kptrNull && delegatedThreadState a2 = kptrNull)
+let recycled = Array.init charged (fun _ -> pageAllocK ())
+let late, _ =
+    taking (fun () ->
+        revokeDelegatedChild a
+        retireDelegatedThread a1
+        retireDelegatedThread a2)
+equal "late teardown frees nothing" 0 late
+Array.iter pageFreeK recycled
+
+check "sibling keeps its root and loan" (marker (delegatedChildRoot b) = 0xBBBBL)
+check "sibling's reply reaches its registers"
+    (replyDelegatedTrap b1 1L 0x55L && kRd64 (delegatedThreadState b1) 0<bytes> = 0x55L)
+let struct (state, root) = delegatedExecution b1
+check "sibling may run in its own root" (state = delegatedThreadState b1 && root = delegatedChildRoot b)
+
+// ---- allocation failure ---------------------------------------------------------
+
+/// Run with only `spare` free pages.
+let starved spare run =
+    let held = System.Collections.Generic.List<KPtr> ()
+    while pageFreeCount () > spare do
+        let n = max 1 ((pageFreeCount () - spare) / 2)
+        let block = pageAllocContiguousK n
+        if block = kptrNull then held.Add (pageAllocK ())
+        else for i in 0 .. n - 1 do held.Add (kAdd block (i * 4096<bytes>))
+    let result = taking run
+    for page in held do pageFreeK page
+    result
+
+let struct (reservedBefore, _) = delegatedSupervisorPages holder
+for spare in 0 .. rootPages - 1 do
+    let lost, _ = starved spare (fun () -> expectErr "no memory for a root" BackendError (spawnDelegatedChild holder targetA))
+    equal "a failed root leaks nothing" 0 lost
+let struct (reservedAfter, _) = delegatedSupervisorPages holder
+equal "a failed root reserves nothing" reservedBefore reservedAfter
+let retry = expectOk "a failed root leaves the target claimable" (spawnDelegatedChild holder targetA)
+let lost, _ = starved 0 (fun () -> expectErr "no memory for a thread" BackendError (spawnDelegatedThread retry))
+equal "a failed thread leaks nothing" 0 lost
+equal "a failed thread is not charged" rootPages (used retry)
+expectOk "thread after recovery" (spawnDelegatedThread retry) |> ignore
+borrow targetA retry
+
+// ---- withdrawal, close, and the owner's own release ------------------------------
+
+equal "trap before withdrawal" 2L (trapDelegatedThread b1 2L true)
+check "withdraw" (withdrawChild owner serialB)
+check "no reply" (not (replyDelegatedTrap b1 2L 0x66L))
+equal "registers untouched" 0x55L (kRd64 (delegatedThreadState b1) 0<bytes>)
+check "no execution" (delegatedExecution b1 = struct (kptrNull, kptrNull))
+
+closeDelegatedSupervisor holder
+equal "close returns every child page" idle (pageFreeCount ())
+targetsIntact "targets survive close"
+let final = retireSupervisionOwner owner
+check "the first owner balances" (supervisionBalanced final)
+equal "its roots" (3L, 3L) (final.RootsCharged, final.RootsFreed)
+// Three roots and four threads, and the cell.
+equal "its pages" (int64 (3 * rootPages + 4 * threadPages + 1)) final.PagesCharged
+
+// ---- the final account ------------------------------------------------------------
+//
+// One application as os/usermode.fs builds it: a link, a page directory that the root owns,
+// the link's page table, an overlay, two threads and the worker's page.
+
+let linkVa = 0x800c000000L<userva>
+let peerVa = 0x8010000000L<userva>
+let linkIndex = 96
+let overlayIndex = 11
+
+/// What the parts must add up to: root 2, link 36, directory, link table, overlay, two
+/// thread states, cell.
+let appPages = 2L + 36L + 1L + 1L + 1L + 2L + 1L
+
+type App =
+    { Owner: SupervisionOwner; Holder: DelegatedSupervisor; Serial: int64; Child: DelegatedChild
+      First: DelegatedThread; Second: DelegatedThread
+      AppEnd: RingLink.End; PeerEnd: RingLink.End; Overlay: KPtr; Worker: KPtr }
+
+let build () =
+    let owner = (createSupervisionOwner 1 2).Value
+    let holder = openDelegatedSupervisor (leaseSupervision owner).Value
+    let serial = delegateChild owner targetA 2
+    let child = expectOk "app child" (spawnDelegatedChild holder targetA)
+    let appEnd, peerEnd = (RingLink.create ()).Value
+    accountDelegatedPages child RingLink.backingPages 0
+    let root = delegatedChildRoot child
+    let directory = UmSection.umTryNewPage ()
+    kWr64 (tableOf (kRd64 root 8<bytes>)) (entry 0) (link directory)
+    let bound, ok = taking (fun () -> RingLink.bind appEnd root linkVa)
+    check "bind" (ok && RingLink.bind peerEnd targetA peerVa)
+    equal "a bind adds one table" 1 bound
+    check "at the link's own index" (kRd64 directory (entry linkIndex) &&& 1L <> 0L)
+    accountDelegatedPages child 2 0
+    let overlay = UmSection.umTryNewPage ()
+    accountDelegatedPages child 1 0
+    // Lent to the root, along with one of the target's own tables.
+    kWr64 directory (entry overlayIndex) (link overlay ||| UmSection.umLoan)
+    let source = tableOf (kRd64 (tableOf (kRd64 targetA 8<bytes>)) (entry 0))
+    kWr64 directory (entry 10) (kRd64 source (entry 10) ||| UmSection.umLoan)
+    check "the root sees the target's frame" (marker root = 0xAAAAL)
+    let worker = UmSection.umTryNewPage ()
+    accountSupervisionWorker holder 1 0
+    { Owner = owner; Holder = holder; Serial = serial; Child = child
+      First = expectOk "app thread 1" (spawnDelegatedThread child)
+      Second = expectOk "app thread 2" (spawnDelegatedThread child)
+      AppEnd = appEnd; PeerEnd = peerEnd; Overlay = overlay; Worker = worker }
+
+/// The host's teardown, in its order: join the worker, then the link, overlay and root.
+let destroy app =
+    if pageTryFreeK app.Worker then accountSupervisionWorker app.Holder 0 1
+    let first = RingLink.closeCounted app.AppEnd
+    equal "the first end frees nothing" 0 first
+    accountDelegatedPages app.Child 0 (first + RingLink.closeCounted app.PeerEnd)
+    if pageTryFreeK app.Overlay then accountDelegatedPages app.Child 0 1
+    revokeDelegatedChild app.Child
+    closeDelegatedSupervisor app.Holder
+
+// The peer end leaves its page table in the target, which is not the supervisor's.
+let warm = build ()
+destroy warm
+check "the first run balances" (supervisionBalanced (retireSupervisionOwner warm.Owner))
+
+let outstanding a =
+    a.RootsCharged - a.RootsFreed, a.PagesCharged - a.PagesFreed, a.WorkerCharged - a.WorkerFreed
+
+/// Build, end and retire one application. The allocator must agree with the account.
+let scenario name expected ending =
+    let before = pageFreeCount ()
+    let app = build ()
+    ending app
+    let account = retireSupervisionOwner app.Owner
+    equal (name + ": charged") (1L, appPages, 1L)
+        (account.RootsCharged, account.PagesCharged, account.WorkerCharged)
+    equal (name + ": outstanding") expected (outstanding account)
+    equal (name + ": verdict") (expected = (0L, 0L, 0L)) (supervisionBalanced account)
+    equal (name + ": allocator") before (pageFreeCount ())
+    targetsIntact (name + ": targets survive")
+
+scenario "normal exit" (0L, 0L, 0L) (fun app ->
+    retireDelegatedThread app.First
+    retireDelegatedThread app.Second
+    destroy app)
+scenario "cancel" (0L, 0L, 0L) (fun app ->
+    equal "trap" 1L (trapDelegatedThread app.First 1L true)
+    retireDelegatedThread app.First // discarded with its ticket unanswered
+    destroy app
+    retireDelegatedThread app.First
+    revokeDelegatedChild app.Child)
+scenario "withdrawn" (0L, 0L, 0L) (fun app ->
+    equal "trap" 1L (trapDelegatedThread app.First 1L true)
+    check "withdraw" (withdrawChild app.Owner app.Serial)
+    check "not runnable" (not (delegatedThreadRunnable app.Second))
+    destroy app)
+scenario "revoked" (0L, 0L, 0L) (fun app ->
+    revokeSupervision app.Owner
+    check "dead" (not (delegatedChildLive app.Child))
+    destroy app)
+
+// The allocator refuses a page that is already free. Each refusal must show, although the
+// pool itself ends up level.
+let denies name expected (page: App -> KPtr) =
+    scenario ("denied " + name) expected (fun app ->
+        check "freed early" (pageTryFreeK (page app))
+        check "refused twice" (not (pageTryFreeK (page app)))
+        destroy app)
+denies "thread" (0L, 1L, 0L) (fun app -> delegatedThreadState app.First)
+denies "root" (1L, 1L, 0L) (fun app -> delegatedChildRoot app.Child)
+denies "directory" (0L, 1L, 0L) (fun app -> tableOf (kRd64 (tableOf (kRd64 (delegatedChildRoot app.Child) 8<bytes>)) (entry 0)))
+denies "link" (0L, 1L, 0L) (fun app -> kptrOf (int64 app.AppEnd))
+denies "overlay" (0L, 1L, 0L) (fun app -> app.Overlay)
+denies "worker" (0L, 0L, 1L) (fun app -> app.Worker)
+denies "cell" (0L, 1L, 0L) (fun app -> let struct (cell, _, _) = delegatedThreadLease app.First in cell)
+
+// A retired single thread is counted on its own path, not with the root.
+scenario "denied retirement" (0L, 1L, 0L) (fun app ->
+    pageFreeK (delegatedThreadState app.First)
+    retireDelegatedThread app.First
+    destroy app)
+
+// An owner that retires before its holder has let go does not pass.
+let early = build ()
+let premature = retireSupervisionOwner early.Owner
+equal "everything is outstanding" (1L, appPages, 1L) (outstanding premature)
+check "and reported" (not (supervisionBalanced premature))
+destroy early
+let empty = retireSupervisionOwner early.Owner
+check "an empty account is no proof" (not (supervisionBalanced empty))
+
+UserGate.umFreeUserTable targetA 4
+UserGate.umFreeUserTable targetB 4
+equal "every page is free once" start (pageFreeCount ())
+
+printfn "PASS=%d FAIL=0" checks

@@ -12,7 +12,7 @@ n=0
 while [ ! -e /kms_ready ] && [ "$n" -lt 60 ]; do sleep 1; n=$((n + 1)); done
 echo "[probe] kms ready: $(cat /kms_ready 2>/dev/null) after ${n}s"
 if [ "$DEV_ARG" = kbl ]; then
-    /bin/gemtest /dev/dri/card0 basic,store
+    /bin/gemtest /dev/dri/card0 basic,store,hang-strict
 else
     /bin/gemtest /dev/dri/card0 "$(echo ",$DEV_ARG," | sed "s/,adlp,/,/g; s/,guc=[0-9-]*,/,/g; s/^,*//; s/,*$//")"
 fi

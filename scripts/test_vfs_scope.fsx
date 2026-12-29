@@ -1,4 +1,4 @@
-#load "../os/vfs_scope.fs"
+#load "../lib/storage/VfsScope.fs"
 open System
 open VfsScope
 
@@ -242,7 +242,7 @@ let badPaths = [
     "hello\000.txt"
     "a\nb"
     "a\tb"
-    String.replicate 57 "x"
+    String.replicate 256 "x"
 ]
 
 fs.ResetCounters()
@@ -272,10 +272,25 @@ expectOk "write via ./sub/./n.txt" (write grantA "./sub/./n.txt" (bytes "inside"
 assertEq "read normalized" "inside" (text (expectOk "read sub/n.txt" (read grantA "sub/n.txt")))
 expectOk "delete normalized" (delete grantA "sub/./n.txt")
 
-// Max segment length = 56 bytes succeeds; 57 already failed above.
-let name56 = String.replicate 56 "k"
-expectOk "write 56-byte name" (write grantA name56 (bytes "ok"))
-expectOk "delete 56-byte name" (delete grantA name56)
+let longName = String.replicate 255 "k"
+expectOk "write 255-byte name" (write grantA longName (bytes "ok"))
+expectOk "delete 255-byte name" (delete grantA longName)
+
+// A sparse extension is charged before allocating; a rejected write cannot
+// modify the previous contents. Exercise both atomic rename modes.
+let streams = expectOk "stream grant" (issueRootGrant (createMemProvider ()) 484L "" ReadWrite 20L 4)
+expectOk "stream dir" (mkdir streams "d")
+expectOk "seed stream" (write streams "tmp" [| 1uy; 2uy |])
+assertEq "extension written" 1 (expectOk "extend with gap" (writeRange streams "tmp" 4L [| 3uy |]))
+expectErr "sparse quota above 4 GiB" QuotaExceeded (writeRange streams "tmp" 4294967296L [| 9uy |])
+expectErr "range addition overflow" BackendError (writeRange streams "tmp" Int64.MaxValue [| 9uy |])
+assertEq "range past 4 GiB" [||] (expectOk "read after EOF" (readRange streams "tmp" 4294967296L 1))
+expectOk "seed destination" (write streams "d/file" [| 8uy |])
+expectErr "no clobber" AlreadyExists (rename streams "tmp" "d/file")
+assertEq "destination preserved" [| 8uy |] (expectOk "unchanged" (read streams "d/file"))
+expectOk "replace across dirs" (renameReplace streams "tmp" "d/file")
+expectErr "old name removed" NotFound (stat streams "tmp")
+assertEq "sparse contents" [| 1uy; 2uy; 0uy; 0uy; 3uy |] (expectOk "new name" (read streams "d/file"))
 
 // Depth > 32 rejected.
 let deep33 = Array.create 33 "d" |> String.concat "/"
@@ -453,5 +468,230 @@ assertEq "reopen Q f2 size" 80L (expectOk "reopen Q stat f2" (stat reQ "f2")).Si
 expectErr "reopen Q still at entry limit" EntryLimitExceeded (write reQ "extra" [||])
 expectErr "reopen Q still at byte limit" QuotaExceeded (write reQ "f2" (fill 81 0x50uy))
 expectErr "reopen old grant rejected" Revoked (read sibB "after.txt")
+
+// ============================================================================
+// Test 8: Range requests never fall back to whole-file I/O
+// ============================================================================
+let maxBytes = Int64.MaxValue
+let maxEntries = Int32.MaxValue
+let mutable wholeCalls = 0
+let mutable listCalls = 0
+// Runs inside each named metadata callback.
+let mutable onStat : unit -> unit = ignore
+let mutable onList : unit -> unit = ignore
+let mutable mutations = 0
+let mutable rangeReads = 0
+let mutable fakeSize = 10L
+let mutable fakeReadLen : int -> int = id
+let mutable fakeWriteCount : int -> int = id
+let mutable fakeEntries : DirEntry[] = [| { Name = "f"; Kind = File; Size = 10L } |]
+let mutate () =
+    mutations <- mutations + 1
+    Ok ()
+let fakeStore : BackingStore =
+    { Stat = fun segs ->
+        onStat ()
+        match segs with
+        | [||] | [| "d" |] -> Ok { Kind = Dir; Size = 0L }
+        | [| "f" |] -> Ok { Kind = File; Size = fakeSize }
+        | _ -> Err NotFound
+      List = fun segs ->
+        listCalls <- listCalls + 1
+        onList ()
+        if segs.Length = 0 then Ok fakeEntries else Ok [||]
+      ReadFile = fun _ ->
+        wholeCalls <- wholeCalls + 1
+        Err BackendError
+      WriteFile = fun _ _ ->
+        wholeCalls <- wholeCalls + 1
+        mutate ()
+      Delete = fun _ -> mutate ()
+      Mkdir = fun _ -> mutate () }
+let fakeRead (_: string[]) (_: int64) (len: int) : ScopeResult<byte[]> =
+    rangeReads <- rangeReads + 1
+    Ok (Array.create (fakeReadLen len) 7uy)
+let fakeWrite (_: string[]) (_: int64) (data: byte[]) : ScopeResult<int> =
+    mutations <- mutations + 1
+    Ok (fakeWriteCount data.Length)
+let fakeTruncate (_: string[]) (_: int64) : ScopeResult<unit> = mutate ()
+let fakeMove (_: string[]) (_: string[]) : ScopeResult<unit> = mutate ()
+
+let plain = expectOk "plain grant" (issueRootGrant (createProvider fakeStore) 1L "" ReadWrite 1000L 100)
+assertTrue "plain has no range writes" (not (supportsRangeWrites plain))
+expectErr "unsupported range read" BackendError (readRange plain "f" 0L 1)
+expectErr "unsupported range write" BackendError (writeRange plain "f" 0L [| 1uy |])
+expectErr "unsupported range extension" BackendError (writeRange plain "f" 50L [| 1uy |])
+assertEq "empty range read" [||] (expectOk "empty range read" (readRange plain "f" 0L 0))
+assertEq "range read at EOF" [||] (expectOk "range read at EOF" (readRange plain "f" 10L 4))
+assertEq "empty range write" 0 (expectOk "empty range write" (writeRange plain "f" 0L [||]))
+let readOnlyRange =
+    expectOk "read hook grant" (issueRootGrant (createProviderWithReadRange fakeStore fakeRead) 1L "" ReadWrite 1000L 100)
+assertEq "read hook clamps to size" 3 (expectOk "read hook" (readRange readOnlyRange "f" 7L 100)).Length
+expectErr "read hook only: range write" BackendError (writeRange readOnlyRange "f" 0L [| 1uy |])
+assertEq "ranges never touch whole-file I/O" 0 wholeCalls
+assertEq "unsupported ranges mutate nothing" 0 mutations
+assertEq "unsupported ranges skip the quota scan" 0 listCalls
+
+// ============================================================================
+// Test 9: Malformed backend results
+// ============================================================================
+let rangeProvider () = createRangeProvider fakeStore fakeRead fakeWrite fakeTruncate
+let ranged = expectOk "range grant" (issueRootGrant (rangeProvider ()) 1L "" ReadWrite 1000L 100)
+assertTrue "range provider has range writes" (supportsRangeWrites ranged)
+expectErr "range provider has no rename" BackendError (rename ranged "f" "g")
+fakeReadLen <- fun n -> n + 1
+expectErr "overlong read" BackendError (readRange ranged "f" 0L 4)
+fakeReadLen <- fun n -> n - 1
+assertEq "short read" 3 (expectOk "short read" (readRange ranged "f" 0L 4)).Length
+fakeReadLen <- id
+for bad in [ -1; 3; Int32.MaxValue ] do
+    fakeWriteCount <- fun _ -> bad
+    expectErr (sprintf "write count %d" bad) BackendError (writeRange ranged "f" 0L [| 1uy; 2uy |])
+for good in [ 0; 1; 2 ] do
+    fakeWriteCount <- fun _ -> good
+    assertEq (sprintf "write count %d" good) good
+        (expectOk "write count in bounds" (writeRange ranged "f" 0L [| 1uy; 2uy |]))
+fakeWriteCount <- id
+
+fakeSize <- -1L
+mutations <- 0
+rangeReads <- 0
+expectErr "negative size stat" BackendError (stat ranged "f")
+expectErr "negative size read" BackendError (readRange ranged "f" 0L 1)
+expectErr "negative size range write" BackendError (writeRange ranged "f" 0L [| 1uy |])
+expectErr "negative size write" BackendError (write ranged "f" [| 1uy |])
+expectErr "negative size truncate" BackendError (truncate ranged "f" 0L)
+assertEq "negative size reads nothing" 0 rangeReads
+fakeSize <- 10L
+for kind in [ File; Dir ] do
+    fakeEntries <- [| { Name = "x"; Kind = kind; Size = -1L } |]
+    expectErr "negative listed size" BackendError (list ranged "")
+    expectErr "negative size in quota scan" BackendError (mkdir ranged "new")
+for name in [ ""; "."; ".."; "../d"; "a/b"; "a\000b" ] do
+    fakeEntries <- [| { Name = name; Kind = Dir; Size = 0L } |]
+    listCalls <- 0
+    expectErr (sprintf "quota scan rejects directory %A" name) BackendError (mkdir ranged "new")
+    assertEq (sprintf "directory %A not traversed" name) 1 listCalls
+fakeEntries <- [| { Name = "f"; Kind = File; Size = 10L } |]
+assertEq "malformed metadata mutates nothing" 0 mutations
+
+// ============================================================================
+// Test 10: Quota scans run only when a bounded dimension grows
+// ============================================================================
+listCalls <- 0
+expectOk "same-size write" (write ranged "f" (fill 10 1uy))
+expectOk "shrinking write" (write ranged "f" [||])
+assertEq "in-place range write" 2 (expectOk "in-place range write" (writeRange ranged "f" 8L [| 1uy; 2uy |]))
+expectOk "shrinking truncate" (truncate ranged "f" 1L)
+assertEq "non-growth skips scan" 0 listCalls
+let unlimited = expectOk "unlimited grant" (issueRootGrant (rangeProvider ()) 1L "" ReadWrite maxBytes maxEntries)
+expectOk "unlimited create" (write unlimited "new" (fill 10 1uy))
+expectOk "unlimited mkdir" (mkdir unlimited "new")
+expectOk "unlimited extend" (truncate unlimited "f" maxBytes)
+assertEq "unlimited skips scan" 0 listCalls
+let bounded = expectOk "bounded child" (narrow unlimited 2L "" ReadWrite 20L maxEntries)
+expectErr "bounded child is charged" QuotaExceeded (writeRange bounded "f" 20L [| 1uy |])
+assertEq "bounded child scanned once" 1 listCalls
+
+// ============================================================================
+// Test 11: Revocation inside a preflight callback stops the final operation
+// ============================================================================
+let durableProvider () =
+    createDurableProvider fakeStore fakeMove fakeTruncate fakeRead fakeWrite fakeMove (fun () -> true)
+let operations : (string * bool * (Grant -> ScopeResult<unit>)) list =
+    let drop result =
+        match result with
+        | Ok _ -> Ok ()
+        | Err e -> Err e
+    // The flag marks operations that also run a quota scan.
+    [ "readRange", false, fun g -> drop (readRange g "f" 0L 1)
+      "write", true, fun g -> write g "new" [| 1uy |]
+      "writeRange in place", false, fun g -> drop (writeRange g "f" 0L [| 1uy |])
+      "writeRange extend", true, fun g -> drop (writeRange g "f" 10L [| 1uy |])
+      "truncate shrink", false, fun g -> truncate g "f" 0L
+      "truncate extend", true, fun g -> truncate g "f" 11L
+      "mkdir", true, fun g -> mkdir g "new"
+      "rename", false, fun g -> rename g "f" "new"
+      "renameReplace", false, fun g -> renameReplace g "f" "new"
+      "narrow", false, fun g -> drop (narrow g 2L "d" ReadOnly 1L 1) ]
+for retiring in [ false; true ] do
+    for (name, scans, operation) in operations do
+        for inList in (if scans then [ false; true ] else [ false ]) do
+            let provider = durableProvider ()
+            let grant = expectOk "preflight grant" (issueRootGrant provider 1L "" ReadWrite 1000L 100)
+            let kill () = if retiring then retire provider else revoke grant
+            if inList then onList <- kill else onStat <- kill
+            mutations <- 0
+            rangeReads <- 0
+            let label = sprintf "%s: %s during %s" name (if retiring then "retire" else "revoke") (if inList then "List" else "Stat")
+            expectErr label Revoked (operation grant)
+            assertEq (label + " has no effect") 0 (mutations + rangeReads)
+            onStat <- ignore
+            onList <- ignore
+
+let retiredEarly = durableProvider ()
+onStat <- fun () -> retire retiredEarly
+expectErr "retire during issuance" Revoked (issueRootGrant retiredEarly 1L "" ReadWrite 1L 1)
+onStat <- ignore
+let mutable sessionLive = true
+let sessionProvider = withLiveness (fun () -> sessionLive) (durableProvider ())
+let sessionGrant = expectOk "session grant" (issueRootGrant sessionProvider 1L "" ReadWrite 1000L 100)
+onStat <- fun () -> sessionLive <- false
+mutations <- 0
+expectErr "liveness lost during Stat" Revoked (writeRange sessionGrant "f" 0L [| 1uy |])
+assertEq "liveness loss has no effect" 0 mutations
+onStat <- ignore
+
+// ============================================================================
+// Test 12: Sparse in-memory files beyond 4 GiB
+// ============================================================================
+let sparse = expectOk "sparse grant" (issueRootGrant (createMemProvider ()) 1L "" ReadWrite maxBytes maxEntries)
+let readAt label offset len = expectOk label (readRange sparse "big" offset len)
+let sizeOf label = (expectOk label (stat sparse "big")).Size
+assertTrue "memory provider has range writes" (supportsRangeWrites sparse)
+expectOk "create sparse" (write sparse "big" [| 1uy; 2uy; 3uy |])
+// 5 GiB - 3 puts the first bytes at the end of one page and the rest in later ones.
+let far = 5L * 1024L * 1024L * 1024L - 3L
+let pattern = Array.init 10000 (fun i -> byte (i % 251 + 1))
+assertEq "far write" 10000 (expectOk "far write" (writeRange sparse "big" far pattern))
+assertEq "far size" (far + 10000L) (sizeOf "far size")
+let source = Array.copy pattern
+pattern.[0] <- 99uy
+assertEq "far read" source (readAt "far read" far 20000)
+assertEq "head kept" [| 1uy; 2uy; 3uy; 0uy; 0uy |] (readAt "head kept" 0L 5)
+assertEq "hole reads zero" (fill 9000 0uy) (readAt "hole reads zero" 0x100000001L 9000)
+assertEq "hole to data" [| 0uy; 0uy; 1uy; 2uy |] (readAt "hole to data" (far - 2L) 4)
+(readAt "read is a copy" far 4).[0] <- 77uy
+assertEq "stored bytes isolated" 1uy (readAt "stored bytes isolated" far 1).[0]
+expectErr "whole read unrepresentable" BackendError (read sparse "big")
+// A write between existing pages is inserted in order.
+assertEq "middle write" 2 (expectOk "middle write" (writeRange sparse "big" 0x100000000L [| 8uy; 9uy |]))
+assertEq "middle read" [| 0uy; 8uy; 9uy; 0uy |] (readAt "middle read" 0xFFFFFFFFL 4)
+assertEq "far data unmoved" source (readAt "far data unmoved" far 10000)
+
+// Shrinking inside a page and growing again exposes zeroes, not old bytes.
+expectOk "shrink in page" (truncate sparse "big" (far + 5L))
+assertEq "shrunk tail" [| 1uy; 2uy; 3uy; 4uy; 5uy |] (readAt "shrunk tail" far 100)
+expectOk "extend past old end" (truncate sparse "big" (far + 10000L))
+assertEq "re-extended zeroes" (Array.append [| 5uy |] (fill 9995 0uy)) (readAt "re-extended zeroes" (far + 4L) 20000)
+expectOk "shrink into hole" (truncate sparse "big" 0x80000000L)
+expectOk "extend over dropped pages" (truncate sparse "big" (far + 10000L))
+assertEq "dropped middle reads zero" (fill 4 0uy) (readAt "dropped middle" 0xFFFFFFFFL 4)
+assertEq "dropped far reads zero" (fill 10000 0uy) (readAt "dropped far" far 10000)
+
+// The largest representable offset, then rename and an ordinary small file.
+assertEq "last bytes" 2 (expectOk "last bytes" (writeRange sparse "big" (maxBytes - 2L) [| 6uy; 7uy |]))
+assertEq "maximum size" maxBytes (sizeOf "maximum size")
+assertEq "read last bytes" [| 0uy; 6uy; 7uy |] (readAt "read last bytes" (maxBytes - 3L) 100)
+expectErr "write past maximum" BackendError (writeRange sparse "big" maxBytes [| 1uy |])
+expectOk "rename sparse" (rename sparse "big" "moved")
+expectOk "replace target" (write sparse "big" [| 4uy |])
+expectOk "replace with sparse" (renameReplace sparse "moved" "big")
+assertEq "replaced contents" [| 6uy; 7uy |] (readAt "replaced contents" (maxBytes - 2L) 2)
+expectOk "shrink to head" (truncate sparse "big" 5L)
+assertEq "whole read after shrink" [| 1uy; 2uy; 3uy; 0uy; 0uy |] (expectOk "whole read" (read sparse "big"))
+expectOk "truncate to empty" (truncate sparse "big" 0L)
+expectOk "extend empty" (truncate sparse "big" 4096L)
+assertEq "empty then extended" (fill 4096 0uy) (expectOk "extended read" (read sparse "big"))
 
 printfn "PASS: scoped VFS (%d assertions)" passed

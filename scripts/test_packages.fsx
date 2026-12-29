@@ -1,9 +1,9 @@
 #load "../os/rbo.fs"
 #load "../os/managed_link.fs"
-#load "../os/vfs_scope.fs"
-#load "../os/block_lease.fs"
-#load "../os/block_pool.fs"
-#load "../os/packages.fs"
+#load "../lib/storage/VfsScope.fs"
+#load "../services/storage/block_lease.fs"
+#load "../services/storage/block_pool.fs"
+#load "../user/packages/packages.fs"
 
 open System
 open System.IO
@@ -45,6 +45,14 @@ let expectErr (name: string) (want: PackageError) (r: PackageResult<'T>) =
         failed <- failed + 1
         eprintfn "FAIL: %s expected Err %A, got %A" name want other
 
+/// For rejections whose exact error code is not part of the contract.
+let expectRejected (name: string) (r: PackageResult<'T>) =
+    match r with
+    | Err _ -> passed <- passed + 1
+    | Ok v ->
+        failed <- failed + 1
+        eprintfn "FAIL: %s expected any Err, got Ok %A" name v
+
 let expectVfsOk (name: string) (r: VfsScope.ScopeResult<'T>) : 'T =
     match r with
     | VfsScope.Ok v ->
@@ -70,11 +78,17 @@ let makePattern (seed: byte) (len: int) : byte[] =
         b.[i] <- byte ((int seed * 41 + i * 17 + (i >>> 8) * 13) &&& 0xFF)
     b
 
-// Inspectable RAM backend so we can flip a byte and test corruption detection.
+let containsBytes (needle: byte[]) (hay: byte[]) : bool =
+    MemoryExtensions.IndexOf(ReadOnlySpan<byte>(hay), ReadOnlySpan<byte>(needle)) >= 0
+
+// Inspectable RAM backend: flip bytes, log written block contents, reject writes.
 type InspectableBackend(totalBlocks: int) =
     let blocks = Array.init totalBlocks (fun _ -> Array.zeroCreate<byte> BlockLease.BlockSize)
+    let writes = ResizeArray<byte[]>()
     member _.Blocks = blocks
-    member _.Backend : BlockLease.BlockBackend =
+    member _.Writes = writes
+    member val RejectWrites = false with get, set
+    member this.Backend : BlockLease.BlockBackend =
         { TotalBlocks = int64 totalBlocks
           ReadBlock = fun blk dst dstOff ->
               if blk < 0L || blk >= int64 totalBlocks || dstOff < 0 || dstOff > dst.Length - BlockLease.BlockSize then
@@ -85,8 +99,11 @@ type InspectableBackend(totalBlocks: int) =
           WriteBlock = fun blk src srcOff ->
               if blk < 0L || blk >= int64 totalBlocks || srcOff < 0 || srcOff > src.Length - BlockLease.BlockSize then
                   false
+              elif this.RejectWrites then
+                  false
               else
                   Array.blit src srcOff blocks.[int blk] 0 BlockLease.BlockSize
+                  writes.Add(Array.sub src srcOff BlockLease.BlockSize)
                   true
           Flush = fun () -> true }
 
@@ -256,7 +273,7 @@ expectErr "backslash" InvalidAsset (addAsset stBad "bin\\app" (utf8 "x"))
 expectErr "NUL char" InvalidAsset (addAsset stBad "bin/a\u0000b" (utf8 "x"))
 expectErr "control char" InvalidAsset (addAsset stBad "bin/a\tb" (utf8 "x"))
 expectErr "DEL char" InvalidAsset (addAsset stBad "bin/a\u007fb" (utf8 "x"))
-expectErr "segment too long" InvalidAsset (addAsset stBad (String('x', 57)) (utf8 "x"))
+expectErr "segment too long" InvalidAsset (addAsset stBad (String('x', 256)) (utf8 "x"))
 let deepPath = String.concat "/" (Array.create 33 "d")
 expectErr "depth too long" InvalidAsset (addAsset stBad deepPath (utf8 "x"))
 
@@ -519,7 +536,7 @@ match ManagedLink.prepareBundle ManagedLink.defaultBundleSpec aliases loadedInpu
 printfn "=== 8. Corrupt blob detection (bit-flip tamper check) ==="
 let corruptDisk = InspectableBackend 64
 let cStore = expectOk "createStore corrupt" (createStore corruptDisk.Backend 4)
-let cStage = expectOk "stage corrupt" (beginStage cStore "tamper" "1.0.0" TrustedManagedRbo [||] [| "secret.bin" |])
+let cStage = expectOk "stage corrupt" (beginStage cStore "tamper" "1.0.0" UntrustedArtifact [||] [| "secret.bin" |])
 let secret = utf8 "integrity-protected-bytes-1234567890"
 ignore (expectOk "add secret" (addAsset cStage "secret.bin" secret))
 let cRef = expectOk "commit corrupt" (commitStage cStage)
@@ -527,6 +544,8 @@ ignore (expectOk "bind corrupt" (bindProfile cStore "p" [| cRef |]))
 let cGrant = expectOk "delegate corrupt" (delegateClosure cStore "p")
 let cView = expectOk "resolve corrupt" (resolve cGrant "tamper")
 checkEq "clean read before flip" (expectOk "clean openAsset" (openAsset cView "secret.bin")) secret
+let cLength = (expectOk "export before flip" (exportBlob cStore cRef)).Length
+checkEq "verified before flip" (expectOk "hasVerifiedBlob before flip" (hasVerifiedBlob cStore cRef cLength)) true
 
 // Locate the block containing "integrity-protected-bytes" and flip one bit.
 let needle = utf8 "integrity-protected-bytes"
@@ -544,6 +563,713 @@ for bi = 0 to corruptDisk.Blocks.Length - 1 do
                     flipped <- true
 check "found and flipped blob byte" flipped
 expectErr "corrupt blob rejected" CorruptStore (openAsset cView "secret.bin")
+expectErr "corrupt blob not verified" CorruptStore (hasVerifiedBlob cStore cRef cLength)
+expectErr "corrupt blob not exported" CorruptStore (exportBlob cStore cRef)
+expectErr "corrupt blob not activated" CorruptStore (activateRelease cStore "release" 1L [| cRef |] [| cLength |])
+checkEq "corrupt activation leaves high water" (expectOk "corrupt high water" (releaseHighWater cStore "release")) 0L
+
+// ============================================================================
+printfn "=== 9. Release transfer, activation, rollback & GC (publisher -> client) ==="
+// Repeated markers put a recognizable string in every payload block.
+let payloadOf (marker: string) = utf8 (String.replicate 400 marker)
+let publish store name version provenance deps marker =
+    let st = expectOk ("stage " + marker) (beginStage store name version provenance deps [| "main.wasm" |])
+    expectOk ("add " + marker) (addAsset st "main.wasm" (payloadOf marker))
+    expectOk ("commit " + marker) (commitStage st)
+
+let publisher = expectOk "createStore publisher" (createStore (BlockLease.createRamBackend 128) 8)
+let shared = publish publisher "shared" "1.0.0" UntrustedArtifact [||] "shared-payload|"
+let app1 = publish publisher "app" "1.0.0" UntrustedArtifact [| shared |] "app-v1-payload|"
+let app2 = publish publisher "app" "2.0.0" UntrustedArtifact [| shared |] "app-v2-payload|"
+let app3 = publish publisher "app" "3.0.0" UntrustedArtifact [| shared |] "app-v3-payload|"
+let exported (r: PackageRef) =expectOk ("export " + r.Version) (exportBlob publisher r)
+let rawShared, raw1, raw2, raw3 = exported shared, exported app1, exported app2, exported app3
+
+let clientDisk = InspectableBackend 128
+let mutable client = expectOk "createStore client" (createStore clientDisk.Backend 8)
+let remount () = client <- expectOk "remount client" (mountStore clientDisk.Backend)
+let writesOf (marker: string) = clientDisk.Writes |> Seq.filter (containsBytes (utf8 marker)) |> Seq.length
+let has (r: PackageRef) (raw: byte[]) =expectOk ("hasVerifiedBlob " + r.Version) (hasVerifiedBlob client r raw.Length)
+let checkActive name refs highWater =
+    checkEq (name + " refs") (expectOk (name + " profileRefs") (profileRefs client "live")) refs
+    checkEq (name + " high water") (expectOk (name + " releaseHighWater") (releaseHighWater client "live")) highWater
+let activate generation (blobs: (PackageRef * byte[])[]) =
+    activateRelease client "live" generation (Array.map fst blobs) (blobs |> Array.map (fun (_, raw) -> raw.Length))
+
+// Untrusted import: every malformed blob is rejected and leaves nothing installed.
+let mutated off mask =
+    let bad = Array.copy rawShared
+    bad.[off] <- bad.[off] ^^^ mask
+    bad
+checkEq "absent high water" (expectOk "absent releaseHighWater" (releaseHighWater client "live")) 0L
+expectRejected "import tampered payload" (importBlob client shared (mutated (rawShared.Length - 1) 1uy))
+expectRejected "import provenance flip" (importBlob client shared (mutated 8 1uy)) // header provenance: untrusted -> trusted
+expectRejected "import padded" (importBlob client shared (Array.append rawShared [| 0uy |]))
+expectRejected "import truncated" (importBlob client shared (Array.sub rawShared 0 (rawShared.Length - 1)))
+expectRejected "import under wrong ref" (importBlob client app1 rawShared)
+checkEq "rejected imports not installed" (has shared rawShared) false
+
+expectOk "import shared" (importBlob client shared rawShared)
+expectOk "import app1" (importBlob client app1 raw1)
+checkEq "import/export exact" (expectOk "client export" (exportBlob client shared)) rawShared
+expectRejected "hasVerifiedBlob wrong length" (hasVerifiedBlob client shared (rawShared.Length + 1))
+expectRejected "hasVerifiedBlob mismatched ref" (hasVerifiedBlob client { Name = "shared"; Version = "9.9.9"; DigestHex = shared.DigestHex } rawShared.Length)
+
+// Same digest already installed as trusted must not be aliased by an untrusted import.
+let trustedStore = expectOk "createStore trusted" (createStore (BlockLease.createRamBackend 64) 4)
+let trustedShared = publish trustedStore "shared" "1.0.0" TrustedManagedRbo [||] "shared-payload|"
+checkEq "trusted twin has same digest" trustedShared shared
+expectRejected "import provenance conflict" (importBlob trustedStore shared rawShared)
+
+expectRejected "activate wrong length" (activateRelease client "live" 10L [| app1; shared |] [| raw1.Length; rawShared.Length + 1 |])
+expectRejected "activate incomplete closure" (activate 10L [| app1, raw1 |])
+checkEq "rejected activation high water" (expectOk "rejected releaseHighWater" (releaseHighWater client "live")) 0L
+expectOk "activate v1" (activate 10L [| shared, rawShared; app1, raw1 |])
+checkActive "v1" [| app1; shared |] 10L
+
+// Upgrade: only the replaced package's payload may reach the disk.
+clientDisk.Writes.Clear()
+checkEq "shared already present" (has shared rawShared) true
+expectOk "reimport shared" (importBlob client shared rawShared)
+expectRejected "tampered reimport" (importBlob client shared (mutated (rawShared.Length - 1) 1uy))
+expectOk "import app2" (importBlob client app2 raw2)
+let release2 = [| app2, raw2; shared, rawShared |]
+expectRejected "activate duplicate names" (activate 11L (Array.append [| app1, raw1 |] release2))
+expectErr "replay same generation" Denied (activate 10L release2)
+expectErr "replay older generation" Denied (activate 9L release2)
+
+clientDisk.RejectWrites <- true
+expectRejected "interrupted activation" (activate 11L release2)
+clientDisk.RejectWrites <- false
+remount ()
+checkActive "after interruption" [| app1; shared |] 10L
+
+// Candidate index writes land but their flush fails once: the store must invalidate
+// that candidate, so a remount selects the old release. Retry only after remounting.
+let mutable failNextFlush = false
+let flakyBackend : BlockLease.BlockBackend =
+    { clientDisk.Backend with
+        BlockLease.Flush = fun () ->
+            if failNextFlush then
+                failNextFlush <- false
+                false
+            else true }
+client <- expectOk "mount flaky flush" (mountStore flakyBackend)
+let writesBeforeFlushFailure = clientDisk.Writes.Count
+failNextFlush <- true
+expectErr "activation flush failure" (Lease BlockLease.IoError) (activate 11L release2)
+check "flush failure consumed" (not failNextFlush)
+check "candidate index written before flush failure" (clientDisk.Writes.Count > writesBeforeFlushFailure)
+remount ()
+checkActive "remounted after flush failure" [| app1; shared |] 10L
+
+expectOk "activate v2" (activate 11L release2)
+checkActive "v2" [| app2; shared |] 11L
+checkEq "shared payload not rewritten" (writesOf "shared-payload|") 0
+checkEq "app1 payload not rewritten" (writesOf "app-v1-payload|") 0
+check "app2 payload written" (writesOf "app-v2-payload|" > 0)
+
+// Current and previous generations both survive GC and remount.
+checkEq "gc retains both generations" (expectOk "gc v2" (gcUnreferenced client)) 0
+remount ()
+checkActive "v2 remounted" [| app2; shared |] 11L
+check "both generations present" (has app1 raw1 && has app2 raw2 && has shared rawShared)
+
+expectOk "rollback" (rollbackRelease client "live")
+remount ()
+checkActive "rolled back" [| app1; shared |] 11L
+let rolledBack = expectOk "resolve rolled back" (resolve (expectOk "delegate rolled back" (delegateClosure client "live")) "app")
+checkEq "rolled back asset exact" (expectOk "open rolled back" (openAsset rolledBack "main.wasm")) (payloadOf "app-v1-payload|")
+checkEq "rolled back blob exact" (expectOk "export rolled back" (exportBlob client app1)) raw1
+expectErr "replay after rollback" Denied (activate 11L release2)
+
+// v3 supersedes v1, so the abandoned v2 payload becomes collectable.
+expectOk "import app3" (importBlob client app3 raw3)
+expectOk "activate v3" (activate 12L [| app3, raw3; shared, rawShared |])
+checkEq "gc frees superseded" (expectOk "gc v3" (gcUnreferenced client)) 1
+remount ()
+checkActive "v3" [| app3; shared |] 12L
+checkEq "app2 removed" (has app2 raw2) false
+check "app2 blocks reclaimed" (clientDisk.Blocks |> Array.forall (containsBytes (utf8 "app-v2-payload|") >> not))
+check "v1 and v3 retained" (has app1 raw1 && has app3 raw3 && has shared rawShared)
+
+// ============================================================================
+printfn "=== 10. Network activation cannot select trusted packages or take over local profiles ==="
+let lengthIn store (r: PackageRef) = (expectOk ("local export " + r.Name) (exportBlob store r)).Length
+let trustedLen = lengthIn trustedStore trustedShared
+let dependent = publish trustedStore "app" "1.0.0" UntrustedArtifact [| trustedShared |] "trusted-dep-payload|"
+let dependentLen = lengthIn trustedStore dependent
+expectErr "hasVerifiedBlob trusted" Denied (hasVerifiedBlob trustedStore trustedShared trustedLen)
+expectErr "activate trusted" Denied (activateRelease trustedStore "net" 1L [| trustedShared |] [| trustedLen |])
+expectErr "activate trusted dependency" Denied
+    (activateRelease trustedStore "net" 1L [| dependent; trustedShared |] [| dependentLen; trustedLen |])
+checkEq "trusted activation high water" (expectOk "net releaseHighWater" (releaseHighWater trustedStore "net")) 0L
+expectErr "trusted activation leaves no profile" NotFound (delegateClosure trustedStore "net")
+
+// Local administration and native loading of the same package still work.
+checkEq "local bind trusted" (expectOk "bind trusted" (bindProfile trustedStore "local" [| trustedShared |])) 1L
+let localView = expectOk "resolve local" (resolve (expectOk "delegate local" (delegateClosure trustedStore "local")) "shared")
+checkEq "local trusted load" (expectOk "load trusted" (requireTrustedRbo localView "main.wasm")) (payloadOf "shared-payload|")
+
+// An untrusted ref isolates the bound-profile rule: the same activation is
+// denied on an ordinary profile and accepted on an unbound one.
+let plain = publish trustedStore "plain" "1.0.0" UntrustedArtifact [||] "plain-payload|"
+let plainLen = lengthIn trustedStore plain
+checkEq "ordinary bind" (expectOk "bind ordinary" (bindProfile trustedStore "ordinary" [| plain |])) 1L
+expectErr "first activation on bound profile" Denied (activateRelease trustedStore "ordinary" 1L [| plain |] [| plainLen |])
+checkEq "ordinary high water" (expectOk "ordinary releaseHighWater" (releaseHighWater trustedStore "ordinary")) 0L
+checkEq "ordinary profile still local" (expectOk "rebind ordinary" (bindProfile trustedStore "ordinary" [| plain |])) 2L
+expectOk "activation on unbound profile" (activateRelease trustedStore "net" 1L [| plain |] [| plainLen |])
+
+// ============================================================================
+// Shared helpers for durable roots, leases, import pins and crash recovery.
+let newClient (blocks: int) =
+    let disk = InspectableBackend(blocks)
+    disk, expectOk "createStore fresh client" (createStore disk.Backend 8)
+
+let importInto store (r: PackageRef) (raw: byte[]) =
+    expectOk (sprintf "import %s %s" r.Name r.Version) (importBlob store r raw)
+
+let intact store (r: PackageRef) (raw: byte[]) =
+    expectOk (sprintf "verify %s %s" r.Name r.Version) (hasVerifiedBlob store r raw.Length)
+
+let gcRemoves name expected store = checkEq name (expectOk name (gcUnreferenced store)) expected
+
+let checkRoot name store key (refs: PackageRef[]) =
+    checkEq name (expectOk (name + " rootRefs") (rootRefs store key)) refs
+
+/// An absent root may be reported as NotFound or as an empty closure.
+let rootGone store key =
+    match rootRefs store key with
+    | Ok refs -> refs.Length = 0
+    | Err NotFound -> true
+    | Err _ -> false
+
+let openLeased name grant (r: PackageRef) =
+    expectOk (name + " openAsset") (openAsset (expectOk (name + " resolveRef") (resolveRef grant r)) "main.wasm")
+
+/// Occurrences of `marker` across every physical block, live or free.
+let markerCount (marker: string) (disk: InspectableBackend) =
+    let needle = utf8 marker
+    let mutable total = 0
+    for blk in disk.Blocks do
+        let mutable off = 0
+        let mutable searching = true
+        while searching do
+            let hit = MemoryExtensions.IndexOf(ReadOnlySpan<byte>(blk, off, blk.Length - off), ReadOnlySpan<byte>(needle))
+            if hit < 0 then
+                searching <- false
+            else
+                total <- total + 1
+                off <- off + hit + needle.Length
+    total
+
+let closure1, closure2, closure3 = [| app1; shared |], [| app2; shared |], [| app3; shared |]
+
+// ============================================================================
+printfn "=== 11. Durable roots: validation, isolation, persistence & physical dedup ==="
+let testDurableRoots () =
+    let disk, store = newClient 128
+    importInto store shared rawShared
+    importInto store app1 raw1
+    let sharedCopies = markerCount "shared-payload|" disk
+    // One copy holds 400 markers, less any that straddle a block boundary.
+    check "one physical shared payload" (sharedCopies > 0 && sharedCopies <= 400)
+
+    expectRejected "pin empty closure" (pinRoot store "live" [||])
+    expectRejected "pin missing dependency" (pinRoot store "live" [| app1 |])
+    expectRejected "pin uninstalled package" (pinRoot store "live" closure2)
+    expectRejected "pin duplicate ref" (pinRoot store "live" [| shared; shared |])
+    expectRejected "pin wrong ref" (pinRoot store "live" [| { shared with Version = "9.9.9" } |])
+    expectRejected "pin empty key" (pinRoot store "" closure1)
+    expectRejected "pin internal key" (pinRoot store (string (char 1) + "live") closure1)
+    check "rejected pins leave no root" (rootGone store "live")
+
+    // Neither the caller's array nor a returned array aliases the stored root.
+    let input = [| shared; app1 |]
+    expectOk "pin live" (pinRoot store "live" input)
+    input.[0] <- app2
+    let returned = expectOk "rootRefs live" (rootRefs store "live")
+    checkEq "root refs sorted" returned closure1
+    returned.[0] <- app3
+    checkRoot "root refs defensive" store "live" closure1
+
+    // A root retains bytes; it is not a profile, a release or an access grant.
+    expectErr "root is not a grant" NotFound (delegateClosure store "live")
+    expectErr "root is not a profile" NotFound (profileRefs store "live")
+    checkEq "root is not a release" (expectOk "root high water" (releaseHighWater store "live")) 0L
+
+    // A local profile with the same key is independent in both directions.
+    checkEq "bind same key" (expectOk "bind live" (bindProfile store "live" [| shared |])) 1L
+    checkRoot "bind leaves root" store "live" closure1
+    let lease = expectOk "lease live" (leaseRoot store "live")
+    revokeProfileGrants store "live"
+    checkEq "profile revocation leaves root lease" (openLeased "root lease" lease app1) (payloadOf "app-v1-payload|")
+    closeLease lease
+
+    // Two pinned generations and an import pin share one physical dependency.
+    disk.Writes.Clear()
+    importInto store shared rawShared
+    importInto store app2 raw2
+    expectOk "pin next" (pinRoot store "next" closure2)
+    let importing = expectOk "import v3" (beginImport store closure3)
+    importInto store shared rawShared
+    importInto store app3 raw3
+    expectOk "pin third" (pinRoot store "third" closure3)
+    endImport importing
+    gcRemoves "gc keeps every generation" 0 store
+    checkEq "shared payload stored once" (markerCount "shared-payload|" disk) sharedCopies
+    let rewritten (marker: string) = disk.Writes |> Seq.filter (containsBytes (utf8 marker)) |> Seq.length
+    checkEq "shared payload never rewritten" (rewritten "shared-payload|") 0
+    checkEq "app1 payload never rewritten" (rewritten "app-v1-payload|") 0
+    check "new payloads written" (rewritten "app-v2-payload|" > 0 && rewritten "app-v3-payload|" > 0)
+
+    let store = expectOk "remount roots" (mountStore disk.Backend)
+    checkRoot "live persisted" store "live" closure1
+    checkRoot "next persisted" store "next" closure2
+    checkRoot "third persisted" store "third" closure3
+
+    // Dropping a root releases only its own hold.
+    expectOk "drop live" (dropRoot store "live")
+    gcRemoves "gc dropped generation" 1 store
+    check "live root gone" (rootGone store "live")
+    checkEq "app1 blocks reclaimed" (markerCount "app-v1-payload|" disk) 0
+    checkEq "drop leaves same-key profile" (expectOk "profile after drop" (profileRefs store "live")) [| shared |]
+    expectOk "drop next" (dropRoot store "next")
+    expectOk "drop third" (dropRoot store "third")
+    gcRemoves "gc remaining generations" 2 store
+    let store = expectOk "remount after drops" (mountStore disk.Backend)
+    check "drops persisted" (rootGone store "live" && rootGone store "next" && rootGone store "third")
+    check "profile alone retains shared" (intact store shared rawShared)
+testDurableRoots ()
+
+let testTrustedRoots () =
+    expectRejected "pin trusted" (pinRoot trustedStore "root" [| trustedShared |])
+    expectRejected "pin trusted dependency" (pinRoot trustedStore "root" [| dependent; trustedShared |])
+    check "trusted pins leave no root" (rootGone trustedStore "root")
+
+    // An import pin on the digest does not let trusted bytes in from outside.
+    let _, store = newClient 64
+    let rawTrusted = expectOk "export trusted" (exportBlob trustedStore trustedShared)
+    let pin = expectOk "pin trusted digest" (beginImport store [| shared |])
+    expectErr "import trusted bytes" Denied (importBlob store shared rawTrusted)
+    checkEq "trusted bytes not installed" (intact store shared rawShared) false
+    endImport pin
+testTrustedRoots ()
+
+// ============================================================================
+printfn "=== 12. replaceRoots is atomic; release generations stay protected ==="
+let testReplaceRoots () =
+    let disk, store = newClient 128
+    for r, raw in [| shared, rawShared; app1, raw1; app2, raw2; app3, raw3 |] do
+        importInto store r raw
+    expectOk "pin a" (pinRoot store "a" closure1)
+    expectOk "pin b" (pinRoot store "b" closure2)
+    let unchanged name store =
+        checkRoot (name + " keeps a") store "a" closure1
+        checkRoot (name + " keeps b") store "b" closure2
+    let keys = [| "a"; "b" |]
+    expectRejected "replace length mismatch" (replaceRoots store keys [| closure3 |])
+    unchanged "length mismatch" store
+    expectRejected "replace with one open closure" (replaceRoots store keys [| closure3; [| app1 |] |])
+    unchanged "open closure" store
+
+    disk.RejectWrites <- true
+    expectRejected "replace without writes" (replaceRoots store keys [| closure3; [||] |])
+    disk.RejectWrites <- false
+    let store = expectOk "remount failed replace" (mountStore disk.Backend)
+    unchanged "failed replace" store
+
+    expectOk "replace a, drop b" (replaceRoots store keys [| closure3; [||] |])
+    let store = expectOk "remount replaced" (mountStore disk.Backend)
+    checkRoot "a replaced" store "a" closure3
+    check "b dropped" (rootGone store "b")
+    gcRemoves "gc replaced generations" 2 store
+    check "replacement intact" (intact store app3 raw3 && intact store shared rawShared)
+testReplaceRoots ()
+
+let testReleaseProtection () =
+    let disk, store = newClient 128
+    for r, raw in [| shared, rawShared; app1, raw1; app2, raw2; app3, raw3 |] do
+        importInto store r raw
+    expectOk "machine v1" (activateRelease store "live" 1L closure1 [| raw1.Length; rawShared.Length |])
+    expectOk "machine v2" (activateRelease store "live" 2L closure2 [| raw2.Length; rawShared.Length |])
+    expectOk "pin beside release" (pinRoot store "live" closure3)
+    gcRemoves "gc keeps root, current and previous" 0 store
+    expectOk "drop beside release" (dropRoot store "live")
+    gcRemoves "gc removes only the root's package" 1 store
+
+    let store = expectOk "remount machine" (mountStore disk.Backend)
+    checkEq "current release" (expectOk "current refs" (profileRefs store "live")) closure2
+    checkEq "release high water" (expectOk "machine high water" (releaseHighWater store "live")) 2L
+    check "current and previous intact" (intact store app1 raw1 && intact store app2 raw2 && intact store shared rawShared)
+    expectOk "previous still activates" (rollbackRelease store "live")
+    checkEq "previous release" (expectOk "previous refs" (profileRefs store "live")) closure1
+testReleaseProtection ()
+
+// ============================================================================
+printfn "=== 13. Leases are exact snapshots that hold their blobs until closed ==="
+let testLeases () =
+    let disk, store = newClient 128
+    for r, raw in [| shared, rawShared; app1, raw1; app2, raw2 |] do
+        importInto store r raw
+    expectOk "pin leased" (pinRoot store "r" closure1)
+    expectRejected "lease missing root" (leaseRoot store "missing")
+    expectRejected "lease uninstalled" (leaseRefs store closure3)
+
+    let first = expectOk "leaseRoot" (leaseRoot store "r")
+    let second = expectOk "leaseRefs" (leaseRefs store closure1)
+    let view = expectOk "resolve leased app" (resolveRef first app1)
+    let dependencyView = expectOk "resolve leased shared" (resolveRef first shared)
+    let secondView = expectOk "resolve second lease" (resolveRef second app1)
+    expectRejected "installed but unleased ref" (resolveRef first app2)
+    expectRejected "wrong version" (resolveRef first { app1 with Version = "9.9.9" })
+    expectRejected "wrong digest" (resolveRef first { app1 with DigestHex = app2.DigestHex })
+
+    expectOk "replace leased root" (replaceRoots store [| "r" |] [| closure2 |])
+    gcRemoves "gc keeps leased generation" 0 store
+    checkEq "old view readable" (expectOk "open old view" (openAsset view "main.wasm")) (payloadOf "app-v1-payload|")
+    checkEq "old lease resolves" (openLeased "old lease" first app1) (payloadOf "app-v1-payload|")
+    expectRejected "old lease excludes new generation" (resolveRef first app2)
+    let current = expectOk "lease replaced root" (leaseRoot store "r")
+    checkEq "new lease resolves" (openLeased "new lease" current app2) (payloadOf "app-v2-payload|")
+    expectRejected "new lease excludes old generation" (resolveRef current app1)
+
+    closeLease first
+    closeLease first
+    expectErr "closed lease" Revoked (resolveRef first app1)
+    expectErr "closed app view" Revoked (openAsset view "main.wasm")
+    expectErr "closed dependency view" Revoked (manifest dependencyView)
+    gcRemoves "gc keeps second lease" 0 store
+    checkEq "second lease unaffected" (expectOk "open second" (openAsset secondView "main.wasm")) (payloadOf "app-v1-payload|")
+
+    closeLease second
+    gcRemoves "gc reclaims closed generation" 1 store
+    checkEq "closed generation erased" (markerCount "app-v1-payload|" disk) 0
+    checkEq "current lease survives" (openLeased "current lease" current app2) (payloadOf "app-v2-payload|")
+    closeLease current
+testLeases ()
+
+// ============================================================================
+printfn "=== 14. Import pins: interleaving, staged commits, foreign pins & remount ==="
+let testImportPins () =
+    let disk, store = newClient 128
+    let stageApp1 target =
+        let st = expectOk "stage pinned app" (beginStage target "app" "1.0.0" UntrustedArtifact [| shared |] [| "main.wasm" |])
+        expectOk "add pinned app" (addAsset st "main.wasm" (payloadOf "app-v1-payload|"))
+        st
+
+    // Two imports overlap on `shared`, and every step may race with GC.
+    let pinA = expectOk "beginImport a" (beginImport store closure1)
+    let pinB = expectOk "beginImport b" (beginImport store closure2)
+    importInto store shared rawShared
+    gcRemoves "gc during import" 0 store
+    importInto store app1 raw1
+    importInto store shared rawShared
+    importInto store app2 raw2
+    gcRemoves "gc keeps both imports" 0 store
+    check "import creates no root" (rootGone store "kept")
+    expectRejected "import grants no lease" (leaseRoot store "kept")
+    expectErr "import grants no profile" NotFound (delegateClosure store "kept")
+
+    endImport pinA
+    gcRemoves "gc ended import" 1 store
+    checkEq "ended import removed" (intact store app1 raw1) false
+    endImport pinA
+    gcRemoves "repeated endImport releases nothing" 0 store
+    check "other import intact" (intact store app2 raw2 && intact store shared rawShared)
+    expectOk "pin finished import" (pinRoot store "kept" closure2)
+    endImport pinB
+    gcRemoves "root takes over from import" 0 store
+
+    // A pin opened after installation holds what is already present.
+    let pinC = expectOk "beginImport present" (beginImport store closure2)
+    expectOk "drop kept" (dropRoot store "kept")
+    gcRemoves "pin holds present packages" 0 store
+    endImport pinC
+    gcRemoves "gc released present packages" 2 store
+
+    // commitPinned extends an empty pin, for new and already installed packages.
+    let pinD = expectOk "beginImport empty" (beginImport store [||])
+    let pinE = expectOk "beginImport second empty" (beginImport store [||])
+    checkEq "commitPinned ref" (expectOk "commitPinned new" (commitPinned pinD (stageApp1 store))) app1
+    gcRemoves "commitPinned holds new package" 0 store
+    checkEq "commitPinned existing ref" (expectOk "commitPinned existing" (commitPinned pinE (stageApp1 store))) app1
+    endImport pinD
+    gcRemoves "commitPinned holds existing package" 0 store
+    endImport pinE
+    gcRemoves "gc ended staged pins" 1 store
+    expectRejected "commitPinned after endImport" (commitPinned pinE (stageApp1 store))
+
+    let _, otherStore = newClient 64
+    let foreign = expectOk "beginImport foreign" (beginImport otherStore [||])
+    expectRejected "commitPinned foreign pin" (commitPinned foreign (stageApp1 store))
+    check "foreign commit installs nothing" (not (intact store app1 raw1) && not (intact otherStore app1 raw1))
+    endImport foreign
+
+    // Pins and leases are process state: neither survives a remount.
+    expectOk "pin before remount" (beginImport store closure1) |> ignore
+    importInto store shared rawShared
+    importInto store app1 raw1
+    expectOk "lease before remount" (leaseRefs store closure1) |> ignore
+    gcRemoves "gc before remount" 0 store
+    let store = expectOk "remount transient" (mountStore disk.Backend)
+    check "imports persisted" (intact store shared rawShared && intact store app1 raw1)
+    gcRemoves "remount drops transient holds" 2 store
+    checkEq "transient payload erased" (markerCount "app-v1-payload|" disk) 0
+testImportPins ()
+
+// ============================================================================
+printfn "=== 15. The alternate index stays usable after GC ==="
+let testAlternateIndex () =
+    let disk, store = newClient 128
+    for r, raw in [| shared, rawShared; app1, raw1; app2, raw2 |] do
+        importInto store r raw
+    expectOk "pin before gc" (pinRoot store "r" closure1)
+    expectOk "replace before gc" (replaceRoots store [| "r" |] [| closure2 |])
+    gcRemoves "gc superseded root" 1 store
+
+    // Index header: "RPKI" magic at 0, i64 sequence at 8, header CRC at 28.
+    let indexes = disk.Blocks |> Array.filter (fun (blk: byte[]) -> BitConverter.ToUInt32(blk, 0) = 0x494B5052u)
+    checkEq "both index slots written" indexes.Length 2
+    let newest = indexes |> Array.maxBy (fun (blk: byte[]) -> BitConverter.ToInt64(blk, 8))
+    newest.[28] <- newest.[28] ^^^ 1uy
+
+    // Falling back must not revive a root whose blobs GC already deleted.
+    let store = expectOk "mount alternate index" (mountStore disk.Backend)
+    checkRoot "alternate root" store "r" closure2
+    checkEq "alternate omits deleted package" (intact store app1 raw1) false
+    check "alternate closure intact" (intact store app2 raw2 && intact store shared rawShared)
+    gcRemoves "gc from alternate index" 0 store
+    let lease = expectOk "lease alternate" (leaseRoot store "r")
+    checkEq "alternate payload" (openLeased "alternate" lease app2) (payloadOf "app-v2-payload|")
+    closeLease lease
+testAlternateIndex ()
+
+// ============================================================================
+printfn "=== 16. Every write/flush cutpoint of import, replaceRoots & GC recovers ==="
+let cloneDisk (source: InspectableBackend) =
+    let copy = InspectableBackend(source.Blocks.Length)
+    for i = 0 to source.Blocks.Length - 1 do
+        Array.blit source.Blocks.[i] 0 copy.Blocks.[i] 0 BlockLease.BlockSize
+    copy
+
+/// The first `cut` writes and flushes succeed; every later one fails.
+let cutBackend (disk: InspectableBackend) (cut: int) =
+    let events = ref 0
+    let healthy = disk.Backend
+    let alive () =
+        events.Value <- events.Value + 1
+        events.Value <= cut
+    let backend : BlockLease.BlockBackend =
+        { healthy with
+            BlockLease.WriteBlock = (fun blk src off -> alive () && healthy.WriteBlock blk src off)
+            BlockLease.Flush = (fun () -> alive () && healthy.Flush ()) }
+    events, backend
+
+/// (volumes in the pool, volumes named by the catalog). The pool also holds
+/// the catalog's own volume, so a healthy disk has exactly one more.
+let volumeCounts (disk: InspectableBackend) =
+    let physical =
+        match BlockLease.mount disk.Backend with
+        | BlockLease.Ok pool -> BlockLease.volumeCount pool
+        | BlockLease.Err e -> failwithf "FAIL: mount pool: %A" e
+    let named =
+        match BlockPool.mountAndOpen disk.Backend with
+        | BlockPool.Ok catalog -> (BlockPool.listEntries catalog).Length
+        | BlockPool.Err e -> failwithf "FAIL: mount catalog: %A" e
+    physical, named
+
+/// Largest volume the pool can still allocate, probed on a copy.
+let freeBlocks (disk: InspectableBackend) =
+    match BlockLease.mount (cloneDisk disk).Backend with
+    | BlockLease.Err e -> failwithf "FAIL: mount pool copy: %A" e
+    | BlockLease.Ok pool ->
+        let rec largest n =
+            if n <= 0 then 0
+            else
+                match BlockLease.createVolume pool n n with
+                | BlockLease.Ok _ -> n
+                | BlockLease.Err _ -> largest (n - 1)
+        largest disk.Blocks.Length
+
+let testCutpoints () =
+    // "kept" never changes; "moving" and "dropped" change together; app3 is garbage.
+    let baseDisk, baseStore = newClient 24
+    for r, raw in [| shared, rawShared; app1, raw1; app3, raw3 |] do
+        importInto baseStore r raw
+    for key in [| "kept"; "moving"; "dropped" |] do
+        expectOk ("pin " + key) (pinRoot baseStore key closure1)
+
+    let update store =
+        let imported = importBlob store app2 raw2
+        let replaced = replaceRoots store [| "moving"; "dropped" |] [| closure2; [||] |]
+        let collected = gcUnreferenced store
+        imported, replaced, collected
+    let expectUpdated name store =
+        let imported, replaced, collected = update store
+        expectOk (name + " import") imported
+        expectOk (name + " replaceRoots") replaced
+        expectOk (name + " gc") collected
+    // Named volumes are both index slots plus one per retained package.
+    let checkVolumes name disk packages =
+        checkEq (name + " volumes") (volumeCounts disk) (packages + 3, packages + 2)
+
+    // An uninterrupted run defines the cutpoints and the expected free space.
+    let cleanDisk = cloneDisk baseDisk
+    let events, counting = cutBackend cleanDisk Int32.MaxValue
+    let cleanStore = expectOk "mount uninterrupted" (mountStore counting)
+    checkEq "uninterrupted gc removes garbage" (expectUpdated "uninterrupted" cleanStore) 1
+    let cutpoints = events.Value
+    check "update has cutpoints" (cutpoints > 0)
+    checkVolumes "uninterrupted" cleanDisk 3
+    let expectedFree = freeBlocks cleanDisk
+
+    for cut = 0 to cutpoints - 1 do
+        let name = sprintf "cut %d/%d" cut cutpoints
+        let disk = cloneDisk baseDisk
+        let _, failing = cutBackend disk cut
+        let acknowledged =
+            match mountStore failing with
+            | Err _ -> false
+            | Ok store ->
+                let _, first, _ = update store
+                let _, retry, _ = update store // the device is still dead
+                first = Ok () || retry = Ok ()
+
+        // The untouched root is readable before any repair runs.
+        let store = expectOk (name + " remount") (mountStore disk.Backend)
+        let checkKept stage =
+            let label = name + " " + stage
+            checkRoot (label + " kept root") store "kept" closure1
+            let lease = expectOk (label + " lease") (leaseRoot store "kept")
+            checkEq (label + " kept app") (openLeased label lease app1) (payloadOf "app-v1-payload|")
+            checkEq (label + " kept dependency") (openLeased label lease shared) (payloadOf "shared-payload|")
+            closeLease lease
+        checkKept "recovered"
+
+        // Both root changes are visible, or neither is.
+        let moving = expectOk (name + " moving refs") (rootRefs store "moving")
+        let committed = (moving = closure2)
+        if committed then
+            check (name + " dropped with move") (rootGone store "dropped")
+            check (name + " moved closure intact") (intact store app2 raw2)
+        else
+            checkEq (name + " moving unchanged") moving closure1
+            checkRoot (name + " dropped unchanged") store "dropped" closure1
+        check (name + " acknowledged replacement is durable") (committed || not acknowledged)
+
+        // GC converges and leaves no volume orphaned between catalog and pool.
+        expectOk (name + " gc") (gcUnreferenced store) |> ignore
+        expectOk (name + " gc retry") (gcUnreferenced store) |> ignore
+        checkVolumes (name + " collected") disk (if committed then 3 else 2)
+        gcRemoves (name + " gc idempotent") 0 store
+        checkVolumes (name + " idempotent") disk (if committed then 3 else 2)
+        checkKept "collected"
+
+        // Finishing the update reaches the uninterrupted state with no lost capacity.
+        if not committed then expectUpdated (name + " finish") store |> ignore
+        let store = expectOk (name + " final remount") (mountStore disk.Backend)
+        checkRoot (name + " final kept") store "kept" closure1
+        checkRoot (name + " final moving") store "moving" closure2
+        check (name + " final dropped") (rootGone store "dropped")
+        check (name + " final blobs") (intact store shared rawShared && intact store app1 raw1 && intact store app2 raw2)
+        checkVolumes (name + " final") disk 3
+        checkEq (name + " final free blocks") (freeBlocks disk) expectedFree
+testCutpoints ()
+
+// ============================================================================
+printfn "=== 17. Every write/flush cutpoint of a fresh store's first import recovers ==="
+let testFirstImportCutpoints () =
+    // A fresh store has only index slot 0; its first import also creates slot 1.
+    let baseDisk, _ = newClient 24
+    checkEq "fresh volumes" (volumeCounts baseDisk) (2, 1)
+
+    let cleanDisk = cloneDisk baseDisk
+    let events, counting = cutBackend cleanDisk Int32.MaxValue
+    importInto (expectOk "mount first import" (mountStore counting)) shared rawShared
+    let cutpoints = events.Value
+    check "first import has cutpoints" (cutpoints > 0)
+    checkEq "first import volumes" (volumeCounts cleanDisk) (4, 3)
+    let expectedFree = freeBlocks cleanDisk
+
+    for cut = 0 to cutpoints - 1 do
+        let name = sprintf "first import cut %d/%d" cut cutpoints
+        let disk = cloneDisk baseDisk
+        let _, failing = cutBackend disk cut
+        let acknowledged =
+            importBlob (expectOk (name + " mount") (mountStore failing)) shared rawShared = Ok ()
+
+        let store = expectOk (name + " remount") (mountStore disk.Backend)
+        check (name + " acknowledged import is durable") (not acknowledged || intact store shared rawShared)
+        expectOk (name + " gc") (gcUnreferenced store) |> ignore
+        gcRemoves (name + " gc again") 0 store
+        // Nothing is retained, so only index slots may remain, all of them named.
+        let physical, named = volumeCounts disk
+        check (name + " collected volumes") (physical = named + 1 && named <= 2)
+
+        importInto store shared rawShared
+        let store = expectOk (name + " final remount") (mountStore disk.Backend)
+        checkEq (name + " exact contents") (expectOk (name + " export") (exportBlob store shared)) rawShared
+        checkEq (name + " final volumes") (volumeCounts disk) (4, 3)
+        checkEq (name + " final free blocks") (freeBlocks disk) expectedFree
+testFirstImportCutpoints ()
+
+// ============================================================================
+printfn "=== 18. GC never sweeps volumes the package store does not own ==="
+let testForeignVolumes () =
+    let leaseOk name (r: BlockLease.BlockResult<_>) =
+        match r with
+        | BlockLease.Ok v -> v
+        | BlockLease.Err e -> failwithf "FAIL: %s: %A" name e
+    let poolOk name (r: BlockPool.CatalogResult<_>) =
+        match r with
+        | BlockPool.Ok v -> v
+        | BlockPool.Err e -> failwithf "FAIL: %s: %A" name e
+    let contents = makePattern 0x5Auy BlockLease.BlockSize
+    let fill owner =
+        let session = leaseOk "foreign session" (BlockLease.delegateSession owner true)
+        leaseOk "foreign write" (BlockLease.writeBlock session 0 contents 0)
+        leaseOk "foreign flush" (BlockLease.flush session)
+        BlockLease.volumeId owner
+    let checkForeign name owner =
+        let session = leaseOk (name + " session") (BlockLease.delegateSession owner false)
+        let actual = Array.zeroCreate<byte> BlockLease.BlockSize
+        leaseOk (name + " read") (BlockLease.readBlock session 0 actual 0)
+        checkEq (name + " contents") actual contents
+
+    // Named by the catalog, but not a package digest. The unreferenced import
+    // gives GC something to collect, so rejecting must also spare the package.
+    let namedDisk, namedStore = newClient 24
+    importInto namedStore shared rawShared
+    let catalog = poolOk "open catalog" (BlockPool.mountAndOpen namedDisk.Backend)
+    let namedId = fill (poolOk "provision foreign" (BlockPool.provisionVolume catalog "app/data" 1 1))
+    let volumes = volumeCounts namedDisk
+    for attempt in [| "first"; "second" |] do
+        let name = "named foreign " + attempt
+        let store = expectOk (name + " mount") (mountStore namedDisk.Backend)
+        expectErr (name + " gc rejected") CorruptStore (gcUnreferenced store)
+        check (name + " package kept") (intact store shared rawShared)
+        checkEq (name + " volumes kept") (volumeCounts namedDisk) volumes
+        let catalog = poolOk "reopen catalog" (BlockPool.mountAndOpen namedDisk.Backend)
+        let owner = poolOk (name + " open") (BlockPool.openOwner catalog "app/data")
+        checkEq (name + " same volume") (BlockLease.volumeId owner) namedId
+        checkForeign name owner
+
+    // In the pool but not in the catalog, beside an unindexed digest volume that
+    // GC wants to sweep. GC's result is unspecified; the volume must survive.
+    let unmarkedDisk, unmarkedStore = newClient 24
+    importInto unmarkedStore shared rawShared
+    let catalog = poolOk "open catalog" (BlockPool.mountAndOpen unmarkedDisk.Backend)
+    poolOk "provision orphan" (BlockPool.provisionDedicated catalog app1.DigestHex 1 1) |> ignore
+    let pool = leaseOk "mount pool" (BlockLease.mount unmarkedDisk.Backend)
+    let unmarkedId = fill (leaseOk "create unmarked" (BlockLease.createVolume pool 1 1))
+    for attempt in [| "first"; "second" |] do
+        let name = "unmarked " + attempt
+        gcUnreferenced (expectOk (name + " mount") (mountStore unmarkedDisk.Backend)) |> ignore
+        let pool = leaseOk "remount pool" (BlockLease.mount unmarkedDisk.Backend)
+        checkForeign name (leaseOk (name + " open") (BlockLease.openOwner pool unmarkedId))
+testForeignVolumes ()
 
 // ============================================================================
 printfn "Packages tests: %d passed, %d failed" passed failed

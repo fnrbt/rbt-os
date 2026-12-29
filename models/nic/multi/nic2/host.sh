@@ -5,7 +5,7 @@
 # PHY driver probe, the corresponding real firmware, full duplex link,
 # ethtool, DHCP, ping and a content-checked TCP bulk both ways;
 # judged by models/nic/rtl8125/harness/r8169_verdict.py (strict dmesg).
-# OS: the fsc OS rtl8125 driver + netdev test client (os/ndtest.fs) print
+# OS: the fsc OS rtl8125 driver + netdev test client (harness/probes/ndtest.fs) print
 # "[ND<n>:rtl8125] ..." lines for either generation.
 DEV_SLOT=07.0
 DEV_KSITE='r8169|realtek|NBASE-T|enp0s7|eth[0-9]'

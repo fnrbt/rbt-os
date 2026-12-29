@@ -60,7 +60,7 @@ module NvmeRegs =
     let [<Literal>] Version14 = 0x00010400u         // NVMe 1.4.0
 
     // CAP fields
-    let [<Literal>] DefaultMqes = 63                // 0-based -> 64 entries per queue (matches os/nvme.fs)
+    let [<Literal>] DefaultMqes = 63                // 0-based -> 64 entries per queue (matches drivers/storage/nvme.fs)
     let [<Literal>] DefaultDstrd = 0                // stride = 4 <<< 0 = 4 bytes
     let [<Literal>] DefaultTimeoutUnits = 10        // 10 * 500 ms = 5 s
     let [<Literal>] DefaultMaxIoQueues = 16         // max I/O SQs and max I/O CQs

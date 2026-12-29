@@ -24,6 +24,38 @@ From the repository root:
 podman build -f tools/rbt-posix-sdk/Containerfile -t rbt-posix-sdk .
 ```
 
+## Build a JFS project in System Linux
+
+The System Linux VM needs a Podman-capable root filesystem. Build the SDK
+from the repository root and stage the image in that filesystem before
+packaging the guest:
+
+```sh
+image=localhost/rbt-posix-sdk:system-linux-v1
+podman build -f tools/rbt-posix-sdk/Containerfile -t "$image" .
+make -C user/linux-guest test-podman
+mkdir -p "${LINUX_GUEST_ROOTFS:?}/opt"
+podman save -o "$LINUX_GUEST_ROOTFS/opt/rbt-posix-sdk.tar" "$image"
+```
+
+Open **C Development** in Home. Save `main.c` with Ctrl+S, build with F6, or
+build and run the result in an isolated rbt-os process with F5.
+The corresponding `LinuxRun/1` method 29, `podman_build`, takes `development-c`.
+The desktop provider grants only that workspace, not a host path. The build
+copies its non-hidden files (excluding the previous `app.elf`) over the
+System Linux control stream. Use ASCII letters, digits, `_`, `-` and `.` in
+names, no leading dash or `..`, up to 64 characters per name and 250 per
+relative path. A build accepts up to 4096 entries and 16 MiB of input and
+returns at most 16 MiB. It runs offline in a disposable, non-root container
+with a read-only image and no host directory mounts.
+
+Supply a Makefile with an `app.elf` target (`make CC=rbt-cc app.elf`) or
+place C sources in the project root for `rbt-cc -O2`. Build recipes run
+inside the container, not in the VM agent. Success writes `app.elf` to
+the same grant and returns `built`, the ID, filename and size separated
+by tabs. Compiler failures return `failed` and diagnostics without replacing
+the previous artifact. The service never launches the result.
+
 ## Compile C programs
 
 Single file:

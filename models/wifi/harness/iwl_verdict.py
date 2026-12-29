@@ -75,8 +75,13 @@ def power_errors(w, model, mt=False, rfkill=True):
         r"AX200 context v1 verified:" if "AX200 8086:2723" in model else r"PNVM verified:",
         r"device PS allowed=True",
     ]
-    if not mt and "INIT DMA verified:" in model:
-        boot = [r"RT DMA verified:", r"RT paging verified:", r"RT PHY DB verified", r"device PS allowed=True"]
+    if not mt and "7265D 8086:095a" in model:
+        # API 29 reloads both FH images without a paging section.
+        boot = [r"7265D INIT DMA verified:", r"7265D RT DMA verified:",
+                r"RT PHY DB verified", r"device PS allowed=True"]
+    elif not mt and "INIT DMA verified:" in model:
+        boot = [r"INIT DMA verified:", r"RT DMA verified:", r"RT paging verified:",
+                r"RT PHY DB verified", r"device PS allowed=True"]
     cycle = [
         r"ap\[fsc-wpa2\]: .*4-way handshake complete",
         r"BSS_INFO 0 PS True" if mt else r"MAC PM mac=\d+ enabled=True .*keep=25 rx=100000 tx=100000",
@@ -101,6 +106,13 @@ def power_errors(w, model, mt=False, rfkill=True):
     if not peer.exists() or peer.read_text().splitlines().count("D echoed 21435346") != 2:
         yield "expected two successful delayed peer echoes"
 
+def cold_boot_errors(model):
+    # The blocked probe can fetch NVM but must not start the runtime radio.
+    phases = re.findall(r"(?:INIT|RT) DMA verified:|RF_KILL blocked=False", model)
+    expected = ["INIT DMA verified:", "RF_KILL blocked=False", "INIT DMA verified:", "RT DMA verified:"]
+    if phases[:4] != expected:
+        yield f"expected INIT, unblock, INIT and runtime, got {phases}"
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("workdir")
@@ -109,16 +121,22 @@ def main():
     ap.add_argument("--json")
     ap.add_argument("--native-power", action="store_true", help="check a multi.sh Wi-Fi power run")
     ap.add_argument("--chip", choices=("iwl", "mt7922"), default="iwl")
-    ap.add_argument("--scenario", choices=("rfkill", "outage", "roam"), default="rfkill")
+    ap.add_argument("--scenario", choices=("rfkill", "cold-rfkill", "outage", "roam"), default="rfkill")
     a = ap.parse_args()
     w = pathlib.Path(a.workdir)
     if a.native_power:
         model = (w / "os" / a.chip / "model.log").read_text(errors="replace")
         serial = (w / "os/serial.log").read_text(errors="replace")
         mt = a.chip == "mt7922"
+        cold = a.scenario == "cold-rfkill"
         rfkill = a.scenario == "rfkill"
-        fails = list(power_errors(w, model, mt, rfkill))
-        if not rfkill:
+        fails = list(cold_boot_errors(model) if cold else power_errors(w, model, mt, rfkill))
+        if cold:
+            if not re.search(r"\[WIFITEST\] status state 6 bssid 00:00:00:00:00:00.*?\[ctl\] rfkill off", serial, re.S):
+                fails.append("station did not register blocked before switch release")
+            if "[WIFITEST] disconnected" not in serial:
+                fails.append("station did not disconnect after recovery")
+        elif not rfkill:
             stations = re.findall(r"\[wlan\] connected to ([0-9a-f:]+)", serial.lower())
             if stations != ["02:f5:c0:00:00:02", "02:f5:c0:00:01:02"]:
                 fails.append(f"expected automatic alternate BSSID recovery, got {stations}")
@@ -134,19 +152,22 @@ def main():
                 fails.append("MT7922 driver error")
         elif serial.count("[IWL] ALIVE") - serial.count("[IWL] ALIVE split INIT") != (2 if rfkill else 1) or "[IWL] ERROR:" in serial:
             fails.append("unexpected firmware restart count or driver error")
-        leases = 1 if a.scenario == "roam" else 2
-        if serial.count("[WIFITEST] dhcp ip ") != leases or serial.count("[WIFITEST] tcp echo") != 2:
-            fails.append("missing lease or echo before or after recovery")
+        leases = 1 if cold or a.scenario == "roam" else 2
+        if serial.count("[WIFITEST] dhcp ip ") != leases or serial.count("[WIFITEST] tcp echo") != (1 if cold else 2):
+            fails.append("unexpected lease or TCP echo count")
         for error in fails:
             print("FAIL:", error)
         if not fails:
-            print("PASS: dynamic PS, TIM downlink, automatic recovery and PS restore")
+            print("PASS: blocked probe, radio release, traffic and disconnect" if cold else
+                  "PASS: dynamic PS, TIM downlink, automatic recovery and PS restore")
         return int(bool(fails))
     serial = (w / "serial.log").read_text(errors="replace") if (w / "serial.log").exists() else ""
     model = (w / "model.log").read_text(errors="replace") if (w / "model.log").exists() else ""
     fails, notes = [], []
     if "power" in a.tests.split():
         fails.extend(power_errors(w, model))
+    if "cold-rfkill" in a.tests.split():
+        fails.extend(cold_boot_errors(model))
     marks = {}
     for m in re.finditer(r"^\[wifi\] (\S+) (PASS|FAIL)(.*)$", serial, re.M):
         marks[m.group(1)] = (m.group(2), m.group(3).strip())

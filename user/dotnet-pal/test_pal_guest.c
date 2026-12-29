@@ -930,22 +930,19 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     static const char bad_ctrl_cstr[] = { 'a', '\n', 'b', '\0' };
     static const char bad_del_cstr[] = { 'a', 0x7F, 'b', '\0' };
     static const char dup_body[] = "dup-keep";
-    char name56[57];
-    char path56[63];
-    char path57[64];
+    char long_path[262];
+    char invalid_path[263];
     for (size_t i = 0; i < 6U; i++) {
-        path56[i] = "empty/"[i];
-        path57[i] = "empty/"[i];
+        long_path[i] = "empty/"[i];
+        invalid_path[i] = "empty/"[i];
     }
-    for (size_t i = 0; i < 56U; i++) {
-        name56[i] = 'a';
-        path56[6U + i] = 'a';
-        path57[6U + i] = 'a';
+    for (size_t i = 0; i < 255U; i++) {
+        long_path[6U + i] = 'a';
+        invalid_path[6U + i] = 'a';
     }
-    name56[56] = '\0';
-    path56[62] = '\0';
-    path57[62] = 'a';
-    path57[63] = '\0';
+    long_path[261] = '\0';
+    invalid_path[261] = 'a';
+    invalid_path[262] = '\0';
     if (PalVfsRename(NULL, "a", "b") != -1 || *rbt_pal_errno() != RBT_EPERM ||
         PalVfsRename(&vfs_none, "a", "b") != -1 || *rbt_pal_errno() != RBT_EPERM ||
         PalVfsRename(&vfs_ro, "a", "b") != -1 || *rbt_pal_errno() != RBT_EPERM ||
@@ -958,7 +955,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         PalVfsRename(&vfs_rw, "a\\b", "c") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsRename(&vfs_rw, bad_ctrl_cstr, "c") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsRename(&vfs_rw, bad_del_cstr, "c") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
-        PalVfsRename(&vfs_rw, path57, "c") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsRename(&vfs_rw, invalid_path, "c") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsRename(&vfs_rw, "docs/.", "docs/x") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsRename(&vfs_rw, "docs/", "docs/x") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsRename(&vfs_rw, "docs//a", "docs/x") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
@@ -974,7 +971,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, "a\\b", 3U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, bad_ctrl_cstr, 3U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, bad_del_cstr, 3U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
-        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, path57, 63U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, invalid_path, 262U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL) {
         rbt_pal_exit(143);
     }
     /* Same-directory rename: old path ENOENT, new path preserves size and bytes. */
@@ -1210,19 +1207,19 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_exit(146);
     }
 
-    /* W8: max-path segment 56B boundary & malformed relative-path rejections. */
-    if (PalVfsOpen(&vfs_rw, path57, PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE) != -1 ||
+    /* W8: max-path segment 255B boundary & malformed relative-path rejections. */
+    if (PalVfsOpen(&vfs_rw, invalid_path, PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE) != -1 ||
         *rbt_pal_errno() != RBT_EINVAL ||
-        PalVfsMkdir(&vfs_rw, path57) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
-        PalVfsStat(&vfs_ro, path57, &vfs_st) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
-        PalVfsUnlink(&vfs_rw, path57) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
-        rbt_pal_vfs_open(RBT_PAL_VFS_CAP_DEFAULT, path57, 63U, RBT_VFS_RIGHT_READ) != -1 ||
+        PalVfsMkdir(&vfs_rw, invalid_path) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsStat(&vfs_ro, invalid_path, &vfs_st) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsUnlink(&vfs_rw, invalid_path) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_open(RBT_PAL_VFS_CAP_DEFAULT, invalid_path, 262U, RBT_VFS_RIGHT_READ) != -1 ||
         *rbt_pal_errno() != RBT_EINVAL ||
-        rbt_pal_vfs_mkdir(RBT_PAL_VFS_CAP_DEFAULT, path57, 63U) != -1 ||
+        rbt_pal_vfs_mkdir(RBT_PAL_VFS_CAP_DEFAULT, invalid_path, 262U) != -1 ||
         *rbt_pal_errno() != RBT_EINVAL ||
-        rbt_pal_vfs_stat(RBT_PAL_VFS_CAP_DEFAULT, path57, 63U, &raw_vfs_st) != -1 ||
+        rbt_pal_vfs_stat(RBT_PAL_VFS_CAP_DEFAULT, invalid_path, 262U, &raw_vfs_st) != -1 ||
         *rbt_pal_errno() != RBT_EINVAL ||
-        rbt_pal_vfs_unlink(RBT_PAL_VFS_CAP_DEFAULT, path57, 63U) != -1 ||
+        rbt_pal_vfs_unlink(RBT_PAL_VFS_CAP_DEFAULT, invalid_path, 262U) != -1 ||
         *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsOpen(&vfs_ro, "docs/", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsOpen(&vfs_ro, "docs//readme.txt", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
@@ -1242,23 +1239,24 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         *rbt_pal_errno() != RBT_EINVAL) {
         rbt_pal_exit(147);
     }
-    static const char b56_body[] = "b56!";
-    pal_fd_t fd56 = PalVfsOpen(&vfs_rw, path56, PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE);
+    static const char body[] = "long";
+    pal_fd_t long_fd = PalVfsOpen(&vfs_rw, long_path, PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE);
     dir_total = 0ULL;
     for (size_t i = 0; i < sizeof(io_buf); i++) {
         io_buf[i] = 0U;
     }
-    if (fd56 <= 0 ||
-        PalVfsWrite(&vfs_rw, fd56, 0ULL, b56_body, 4U) != 4 ||
-        PalVfsStat(&vfs_ro, path56, &vfs_st) != 0 ||
+    if (long_fd <= 0 ||
+        PalVfsWrite(&vfs_rw, long_fd, 0ULL, body, 4U) != 4 ||
+        PalVfsStat(&vfs_ro, long_path, &vfs_st) != 0 ||
         vfs_st.is_dir != 0U || vfs_st.size != 4LL ||
-        PalVfsList(&vfs_ro, "empty", dir_entries, 4U, &dir_total) != 1 ||
-        dir_total != 1ULL ||
-        !pal_dirent_eq(&dir_entries[0], name56, 56U, 0U, 4LL) ||
-        PalVfsRead(&vfs_rw, fd56, 0ULL, io_buf, sizeof(io_buf)) != 4 ||
-        !pal_bytes_eq(io_buf, "b56!", 4U) ||
-        PalVfsClose(&vfs_rw, fd56) != 0 ||
-        PalVfsUnlink(&vfs_rw, path56) != 0 ||
+        /* A long name is accessible by path, but must not be shortened to
+         * fit the fixed-width PAL directory entry. */
+        PalVfsList(&vfs_ro, "empty", dir_entries, 4U, &dir_total) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsRead(&vfs_rw, long_fd, 0ULL, io_buf, sizeof(io_buf)) != 4 ||
+        !pal_bytes_eq(io_buf, "long", 4U) ||
+        PalVfsClose(&vfs_rw, long_fd) != 0 ||
+        PalVfsUnlink(&vfs_rw, long_path) != 0 ||
         PalVfsList(&vfs_ro, "empty", dir_entries, 4U, &dir_total) != 0 ||
         dir_total != 0ULL) {
         rbt_pal_exit(147);

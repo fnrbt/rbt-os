@@ -1,4 +1,4 @@
-#load "../os/block_lease.fs"
+#load "../services/storage/block_lease.fs"
 open System
 open BlockLease
 

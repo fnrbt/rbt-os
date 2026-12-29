@@ -252,7 +252,7 @@ let usbDevice () =
         (let l = dev.Lint in dev.Control(setup 0x40 0xFE 0 0 0, [||], 0) = UsbRc.STALL && dev.Lint = l + 1) ""
 
 let negativeFraming () =
-    // Exact mirrors of os/bt_usb.fs pure framing checks for transport negative tests.
+    // Exact mirrors of drivers/usb/bt_usb.fs pure framing checks for transport negative tests.
     let btHciEventLen (paramLen: int) = if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen
     let btHciCmdReplyValid (code: int) (n: int) =
         if code = 0x0E then n >= 5 && n <= 257

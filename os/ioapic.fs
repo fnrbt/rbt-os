@@ -5,7 +5,7 @@ module Ioapic
 // IOAPIC (from the MADT; 0xFEC00000 when there is none). Shared by every
 // driver that routes a legacy or PCI INTx line: ISA IRQs via ioapicRouteIsa
 // (MADT interrupt source overrides), PCI INTx via ioapicRouteGsi with the
-// GSI/polarity/trigger from the ACPI _PRT (pciIrqRoute, os/acpi_client.fs).
+// GSI/polarity/trigger from the ACPI _PRT (pciIrqRoute, lib/protocols/acpi_client.fs).
 // Needs only pci.fs (acpiIoapicAddr, acpiIoapicGsiBase, acpiIso*).
 // ============================================================================
 // The IOAPIC register window; mmioOf 0L = none. ioapicBase is the legacy raw

@@ -1,14 +1,14 @@
-// End-to-end interop test between the REAL unmodified kernel driver `os/nvme.fs`
+// End-to-end interop test between the REAL unmodified kernel driver `drivers/storage/nvme.fs`
 // and the `models/nvme/Core/NvmeController.fs` hardware model.
 //
 // Run:
 //   dotnet fsi scripts/test_nvme_model_interop.fsx
 //
-// Note: `os/nvme.fs` expects kernel MMIO/PCI/DMA/bdev/ring/IRQ primitives to be in scope
+// Note: `drivers/storage/nvme.fs` expects kernel MMIO/PCI/DMA/bdev/ring/IRQ primitives to be in scope
 // before it is loaded. Because FSI evaluates `#load`ed files before script body code,
 // this script writes a temporary host shim + runner under a scratch temp directory
 // (always cleaned up in `finally`), loads the REAL unmodified `models/nvme/Core/*.fs`
-// and `os/nvme.fs`, and runs all interop checks against real `NvmeController` instances.
+// and `drivers/storage/nvme.fs`, and runs all interop checks against real `NvmeController` instances.
 
 open System
 open System.Diagnostics
@@ -16,7 +16,7 @@ open System.IO
 
 let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
 let private coreDir = Path.Combine(repoRoot, "models", "nvme", "Core")
-let private osNvmePath = Path.Combine(repoRoot, "os", "nvme.fs")
+let private osNvmePath = Path.Combine(repoRoot, "drivers", "storage", "nvme.fs")
 
 let private hostShimCode = """
 [<AutoOpen>]
@@ -28,6 +28,11 @@ open System.Diagnostics
 open System.Threading
 open FakeNvme
 open FakeNvme.NvmeRegs
+
+// Execute each policy session in its own closure, including on reset.
+let rtActorOpen id = if id = 10 then Some (ref (Some (Actor.create ()))) else None
+let rtActorCall (session: (int64 -> int64) option ref) word = Option.map (fun run -> run word) session.Value
+let rtActorClose (session: (int64 -> int64) option ref) = session.Value <- None
 
 [<Measure>] type bytes
 [<Measure>] type pages
@@ -434,7 +439,7 @@ let ioapicUnbindIntx route (_w: IrqWait) =
 let msixOn (bdf: Bdf) : bool =
     match findByBdf bdf with
     | Some d when d.SupportsMsix && not d.Disconnected ->
-        // Enable MSI-X capability and unmask vector 0 when os/nvme.fs configures it.
+        // Enable MSI-X capability and unmask vector 0 when drivers/storage/nvme.fs configures it.
         d.Ctrl.ConfigWrite(PciCapMsixOff + 2, 2, 0x8000u)
         d.Host.SetIrqMode IrqModeMsix
         true
@@ -680,13 +685,16 @@ type RegisteredBdev =
       Blocks: int64
       MaxBlocks: int
       CtrlIdx: int
-      Vwc: int }
+      Vwc: int
+      mutable Pci: Bdf option }
 
 let registeredBdevs = ResizeArray<RegisteredBdev>()
 let bdevRegister64 (kind: int) (req: int) (unit: int) (sectorSize: int) (blocks: int64) (maxBlocks: int) (ctrl: int) (flags: int) : int =
     let id = registeredBdevs.Count
-    registeredBdevs.Add { Id = id; Kind = kind; RingId = req; Nsid = unit; SectorSize = sectorSize; Blocks = blocks; MaxBlocks = maxBlocks; CtrlIdx = ctrl; Vwc = flags }
+    registeredBdevs.Add { Id = id; Kind = kind; RingId = req; Nsid = unit; SectorSize = sectorSize; Blocks = blocks; MaxBlocks = maxBlocks; CtrlIdx = ctrl; Vwc = flags; Pci = None }
     id
+
+let bdevBindPci id bdf = registeredBdevs.[id].Pci <- Some bdf
 
 let createMsg (nsid: int) (op: int) (lba: int64) (cnt: int64) (bufPtr: KPtr) (boff: int64) : int * ManualResetEventSlim =
     let payload = allocRamPages 1
@@ -834,8 +842,9 @@ let private roundTripTest (label: string) (d: RegisteredBdev) (wrPtr: KPtr) (rdP
     checkEq (label + " read status") 0 rRes
     check (label + " data round-trip match") (readRam rdPtr len = pat)
 
-// --------------------------------------------------------------------- 1. Pure helpers from real os/nvme.fs
-section "Real os/nvme.fs Pure Helpers"
+// --------------------------------------------------------------------- 1. Pure helpers from real drivers/storage/nvme.fs
+open Actor
+section "Real drivers/storage/nvme.fs Pure Helpers"
 checkEq "nvmeNextIdx normal" 3 (nvmeNextIdx 2 16)
 checkEq "nvmeNextIdx wrap" 0 (nvmeNextIdx 15 16)
 let struct (cqH1, cqP1) = nvmeNextCq 14 1 16
@@ -889,7 +898,7 @@ let struct (pf4, pc4) = nvmePrpPlan 0x200800L 8192
 checkEq "nvmePrpPlan unaligned 8 KiB uses PRP list (2 entries)" (2048, 2) (pf4, pc4)
 
 // --------------------------------------------------------------------- 2. Probe, Admin Init, I/O (PRP1/PRP2/PRP List), Multi-NS, MSI-X, Flush, Wraparound, Errors
-section "Real os/nvme.fs <-> NvmeController (MSI-X, 2 Namespaces, Multi-Page PRP, Wraparound, Errors)"
+section "Real drivers/storage/nvme.fs <-> NvmeController (MSI-X, 2 Namespaces, Multi-Page PRP, Wraparound, Errors)"
 resetSim ()
 let optsMsix =
     { NvmeOptions.Default with
@@ -912,12 +921,13 @@ checkEq "I/O CQ count = 1" 1 devMsix.Ctrl.ActiveIoCqCount
 checkEq "Registered 2 bdevs (NS1 + NS2)" 2 registeredBdevs.Count
 let ns1 = registeredBdevs.[0]
 let ns2 = registeredBdevs.[1]
+check "both namespaces bound to controller PCI address" (ns1.Pci = Some devMsix.Bdf && ns2.Pci = ns1.Pci)
 checkEq "NS1 blocks = 4096" 4096L ns1.Blocks
 checkEq "NS1 sectorSize = 512" 512 ns1.SectorSize
 checkEq "NS1 maxBlocks = 256" 256 ns1.MaxBlocks
 checkEq "NS2 nsid = 2" 2 ns2.Nsid
 
-// Start the real os/nvme.fs driver thread (nvmeServe)
+// Start the real drivers/storage/nvme.fs driver thread (nvmeServe)
 nvmeStartDriver memMsix false
 
 let wrBuf = dmaBufK (dmaPages 34<pages>)
@@ -973,7 +983,7 @@ checkEq "Driver rejects flush with nonzero count" BDEV_EINVAL (submitBdev ns1 BD
 checkEq "Driver rejects invalid opcode" BDEV_EINVAL (submitBdev ns1 99 0L 1L rdBuf 0L)
 checkEq "Driver rejects unaligned PRP buffer" BDEV_EINVAL (submitBdev ns1 BDEV_READ 0L 1L (rdBuf + 1L) 0L)
 
-// Error paths: device-side status codes propagated through os/nvme.fs (0x10000 | SCT/SC)
+// Error paths: device-side status codes propagated through drivers/storage/nvme.fs (0x10000 | SCT/SC)
 devMsix.Ctrl.InjectFault(MediaError, IoRead)
 checkEq "MediaError read -> 0x10281" (0x10000 ||| StatusUnrecoveredReadError) (submitBdev ns1 BDEV_READ 0L 1L rdBuf 0L)
 devMsix.Ctrl.InjectFault(MediaError, IoWrite)
@@ -984,7 +994,7 @@ devMsix.Ctrl.InjectFault(DmaError, IoRead)
 checkEq "DmaError read -> 0x10004" (0x10000 ||| StatusDataTransferError) (submitBdev ns1 BDEV_READ 0L 1L rdBuf 0L)
 
 // --------------------------------------------------------------------- 3. INTx assert/mask/clear + 4 KiB blocks
-section "Real os/nvme.fs <-> NvmeController (INTx & 4 KiB Blocks)"
+section "Real drivers/storage/nvme.fs <-> NvmeController (INTx & 4 KiB Blocks)"
 resetSim ()
 let optsIntx =
     { NvmeOptions.Default with
@@ -1040,7 +1050,7 @@ checkEq "Unplug fails caller" BDEV_ETIMEDOUT (submitBdev nsMsi BDEV_READ 1L 1L b
 checkEq "Retired endpoint rejects later request" BDEV_ETIMEDOUT (submitBdev nsMsi BDEV_FLUSH 0L 0L 0L 0L)
 
 // --------------------------------------------------------------------- 4. Watchdog + fault knob + Reset & Recovery (nvmeRecover)
-section "Real os/nvme.fs Reset, Recovery (CC.EN 1->0->1), Watchdog & Fault Knob"
+section "Real drivers/storage/nvme.fs Reset, Recovery (CC.EN 1->0->1), Watchdog & Fault Knob"
 resetSim ()
 let optsRec =
     { NvmeOptions.Default with
@@ -1115,7 +1125,7 @@ kZero oldPrp 512<bytes>
 check "Late write cannot touch returned grant" (readRam recRd 512 = grantBefore)
 
 // --------------------------------------------------------------------- 5. Negative probe paths
-section "Real os/nvme.fs Negative Probe Paths"
+section "Real drivers/storage/nvme.fs Negative Probe Paths"
 resetSim ()
 simUseVirtualClock <- true
 let noIrq = addDevice (bdfOf 0 12 0) 0xFE080000L NvmeOptions.Default false (-1)
@@ -1125,7 +1135,7 @@ devGone.Disconnected <- true
 check "Disconnected controller probe fails" (not (dmaBufValid (nvmeProbe 3 devGone.Bdf ioNoDomain false false)))
 
 let devBadCap = addDevice (bdfOf 0 8 0) 0xFE040000L NvmeOptions.Default false IrqModeIntx
-// Set MPSMIN = 1 (8 KiB) which os/nvme.fs rejects
+// Set MPSMIN = 1 (8 KiB) which drivers/storage/nvme.fs rejects
 devBadCap.ForceZeroCap <- Some ((1UL <<< 48) ||| (1UL <<< 37) ||| 63UL |> int64)
 check "Unsupported MPSMIN probe fails" (not (dmaBufValid (nvmeProbe 4 devBadCap.Bdf ioNoDomain false false)))
 
@@ -1158,9 +1168,11 @@ try
     let ctrlPath = Path.Combine(coreDir, "NvmeController.fs").Replace("\\", "/")
     let shimPathFwd = shimPath.Replace("\\", "/")
     let osNvmeFwd = osNvmePath.Replace("\\", "/")
+    let wire = Path.Combine(repoRoot, "lib", "protocols", "NvmeWire.fs").Replace("\\", "/")
+    let actor = Path.Combine(repoRoot, "drivers", "storage", "NvmeActor.fs").Replace("\\", "/")
     let scriptContent =
-        sprintf "#load \"%s\"\n#load \"%s\"\n#load \"%s\"\n#load \"%s\"\n%s"
-            regsPath ctrlPath shimPathFwd osNvmeFwd runnerCode
+        sprintf "#load \"%s\"\n#load \"%s\"\n#load \"%s\"\n#load \"%s\"\n#load \"%s\"\n#load \"%s\"\n%s"
+            regsPath ctrlPath wire actor shimPathFwd osNvmeFwd runnerCode
     File.WriteAllText(scriptPath, scriptContent)
 
     let psi = ProcessStartInfo("dotnet", sprintf "fsi \"%s\"" scriptPath)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build an F# Interactive script that runs the OS AML interpreter
-(os/acpi_*.fs) over the given ACPI tables and prints the canonical dump.
+(drivers/acpi/acpi_*.fs) over the given ACPI tables and prints the canonical dump.
 
 usage: gen.py OUT.fsx TABLE.aml [TABLE.aml ...]   (DSDT first)
 env: TRACE=all|dump, DIAG=1 (load errors), EVAL=\\PATH,\\PATH (extra values)
@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 here = Path(__file__).resolve().parent
-osdir = here.parent.parent / 'os'
+osdir = here.parent.parent / 'drivers/acpi'
 out, *tables = map(Path, sys.argv[1:])
 offs = []
 data = bytearray()

@@ -1,6 +1,7 @@
-#load "../os/hv_vsock.fs"
-#load "../os/virtio_vsock.fs"
-#load "../os/vsock_display.fs"
+#load "../lib/wayland/wire.fs"
+#load "../services/virtualization/hv_vsock.fs"
+#load "../drivers/virtio/virtio_vsock.fs"
+#load "../services/virtualization/vsock_display.fs"
 
 open HvVsock
 open VirtioVsock

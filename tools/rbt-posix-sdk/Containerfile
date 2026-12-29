@@ -86,5 +86,6 @@ ENV RBT_MUSL_SYSROOT=
 ENV CC=/opt/rbt-posix-sdk/bin/rbt-cc
 ENV PATH=/opt/rbt-posix-sdk/bin:${PATH}
 
+COPY --chmod=0755 tools/rbt-posix-sdk/rbt-build-project /opt/rbt-posix-sdk/bin/rbt-build-project
 WORKDIR /work
 CMD ["/bin/sh"]

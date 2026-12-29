@@ -1,3 +1,21 @@
+namespace global
+
+// Let the native Gen9 batch writer target simulated guest RAM directly.
+[<AutoOpen>]
+module DrawMemory =
+    [<Measure>] type bytes
+    type KPtr = System.ValueTuple<byte[], int>
+    type GpuVa = int64
+    let kAdd (struct (ram, p): KPtr) (n: int<bytes>) = struct (ram, p + int n)
+    let kZero (struct (ram, p): KPtr) (n: int<bytes>) = System.Array.Clear(ram, p, int n)
+    let kWr32 (struct (ram, p): KPtr) (n: int<bytes>) (v: int) =
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(System.Span(ram, p + int n, 4), v)
+    let kWr64 (struct (ram, p): KPtr) (n: int<bytes>) (v: int64) =
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(System.Span(ram, p + int n, 8), v)
+    let PIPE_CONTROL6 = 0x7A000004
+    let MI_BB_END = 0x05000000
+    let gtMocsWb = 2
+
 namespace FakeGpu.Tests
 
 open System

@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# acpi: no QEMU device. Compares the OS's AML interpreter (os/acpi_*.fs) with
+# acpi: no QEMU device. Compares the OS's AML interpreter (drivers/acpi/acpi_*.fs) with
 # Linux: every ACPI namespace device object (Device/Processor/ThermalZone/
 # PowerResource) with its _HID and _STA.
 # Linux: guest.sh lists /sys/bus/acpi/devices/*/{path,hid,status}.

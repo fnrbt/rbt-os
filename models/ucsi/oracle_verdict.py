@@ -18,6 +18,11 @@ SPLAT = re.compile(r"WARNING:|BUG:|Oops|Call Trace|general protection|[Kk]ernel 
                    r"nobody cared|Disabling IRQ")
 OURS = re.compile(r"ucsi|typec|USBC000|displayport|\bport\d|\bpd\d|ACPI|GPE|power_supply|PM:|irq", re.I)
 
+TESTS = ("plug", "roles", "partner-reset", "dp", "reset", "faults", "replug", "unplug", "reload", "suspend")
+
+MODEL_LOG = re.compile(r"\[fakeucsi\] (?:event (\d+) con=(\d+) ok=(\w+)|"
+                       r"cmd 0x([0-9a-f]+) control=0x([0-9a-f]+) cci=0x([0-9a-f]+))")
+
 DOCK_SOURCE = {"1": "5000mV 3000mA", "2": "9000mV 3000mA", "3": "15000mV 3000mA", "4": "20000mV 3250mA"}
 
 
@@ -35,6 +40,30 @@ def chosen(value):
     return m[1] if m else value
 
 
+def model_events(model):
+    """[(event, connector, ok, [(cmd, control, cci), ...])]: each harness event
+    with the commands the model completed before the next event."""
+    events = []
+    for ev, con, ok, cmd, control, cci in MODEL_LOG.findall(model):
+        if ev:
+            events.append((int(ev), int(con), ok == "True", []))
+        elif events:
+            events[-1][3].append((int(cmd, 16), int(control, 16), int(cci, 16)))
+    return events
+
+
+def notification_served(cmds, con):
+    """The PPM reported a change on `con`; the OPM read its status without an
+    error and then acknowledged the change."""
+    status = False
+    for cmd, control, cci in cmds:
+        if cmd == 0x12 and control >> 16 & 0x7F == con and cci >> 1 & 0x7F == con:
+            status = status or cci >> 30 == 2                 # COMMAND_COMPLETE, no ERROR
+        elif cmd == 0x04 and control & 0x10000 and status:    # ACK_CC_CI, connector change
+            return cci & 0x20000000 != 0                      # ACK_COMMAND
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("rundir")
@@ -44,6 +73,9 @@ def main():
     ap.add_argument("--qemu-rc", type=int, required=True)
     ap.add_argument("--json")
     a = ap.parse_args()
+    unknown = [t for t in a.tests.split() if t not in TESTS]
+    if unknown or not a.tests.split():
+        ap.error("unknown tests: %s" % " ".join(unknown) if unknown else "no tests")
     serial = read(os.path.join(a.rundir, "serial.log"))
     raw = read(os.path.join(a.rundir, "dmesg.raw"))
     model = read(os.path.join(a.rundir, "model.log"))
@@ -109,6 +141,7 @@ def main():
     charging = {"port0.psy.online": "1", "port0.psy.status": "Charging", "port0.psy.usb_type": "PD"}
     contract20 = dict(charging, **{"port0.psy.voltage_now": "20000000", "port0.psy.voltage_max": "20000000",
                                    "port0.psy.current_now": "3250000", "port0.psy.current_max": "3250000"})
+    contract5 = dict(charging, **{"port0.partner": "yes", "port0.psy.voltage_now": "5000000"})
     dock = dict(contract20, **{
         "port0.partner": "yes", "port0.power_role": "sink", "port0.data_role": "host",
         "port0.power_operation_mode": "usb_power_delivery", "port0.partner.modes": "1",
@@ -136,6 +169,37 @@ def main():
                                                   "port0.psy.status": "Discharging", "port0.data_role": "host"}, "pr-source", 3000)
         expect("power-role-sink", "pr-sink", dict(contract20, **{"port0.power_role": "sink"}), "pr-sink", 3000)
 
+    # ---- hard reset by the partner, detach, reattach
+    if "partner-reset" in tests:
+        expect("partner-before", "partner-before", dict(contract20, **{"port0.partner": "yes", "port0.power_role": "sink"}))
+        expect("partner-reset", "partner-reset", dict(contract5, **{
+            "port0.power_role": "sink", "port0.power_operation_mode": "usb_power_delivery",
+            "port0.psy.current_now": "3000000"}))
+        expect("partner-detach", "partner-detach", {
+            "port0.partner": "no", "port0.power_operation_mode": "default", "port0.psy.online": "0",
+            "port0.psy.voltage_now": "0", "port0.psy.current_now": "0"})
+        expect("partner-reattach", "partner-reattach", dock)
+
+        def port1(step):
+            return {k: v for k, v in state.get(step, {}).items() if k.startswith("port1.")}
+        before = port1("partner-before")
+        diff = []
+        for step in ("partner-reset", "partner-detach", "partner-reattach"):
+            after = port1(step)
+            diff += ["%s %s: %s -> %s" % (step, k, before.get(k), after.get(k))
+                     for k in sorted(before.keys() | after.keys()) if before.get(k) != after.get(k)]
+        check("partner-other", before.get("port1.partner") == "yes" and not diff,
+              "; ".join(diff[:4]) or "connector 2: %d values unchanged, partner=%s" % (len(before), before.get("port1.partner")))
+
+        events = model_events(model)
+        at = [i for i, e in enumerate(events) if e[:2] == (5, 1)]
+        run = events[at[0]:at[0] + 3] if len(at) == 1 else []
+        check("partner-events", [e[:3] for e in run] == [(5, 1, True), (3, 1, True), (1, 1, True)],
+              "model events (event, connector, ok): %s" % [e[:3] for e in run or events])
+        served = [notification_served(e[3], 1) for e in run]
+        check("partner-notify", served == [True] * 3,
+              "status read, then change acknowledged, after reset/detach/reattach: %s" % served)
+
     # ---- DisplayPort: what the PPM was told
     if "dp" in tests:
         expect("dp-pin", "dp-pin-e", {"port0.partner.alt.pin_assignment": "E", "port0.partner.alt.active": "yes"}, "dp-pin-e")
@@ -147,7 +211,6 @@ def main():
         check("dp-ppm", all(w in have for w in want), "PPM alternate mode/pins on connector 1: %s" % (cams or "none"))
 
     # ---- CONNECTOR_RESET
-    contract5 = dict(charging, **{"port0.partner": "yes", "port0.psy.voltage_now": "5000000"})
     if "reset" in tests:
         if v2:
             expect("data-reset", "data-reset", dict(contract20, **{"port0.partner": "yes"}), "data-reset")

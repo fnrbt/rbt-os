@@ -1,5 +1,5 @@
-# Golden reference for the capture stub's scripted scene (os/cap_stub.fs,
-# capSceneRender) and the CPU colour conversion (os/h264enc.fs, bgraToNv12):
+# Golden reference for the capture stub's scripted scene (services/graphics/cap_stub.fs,
+# capSceneRender) and the CPU colour conversion (lib/media/h264enc.fs, bgraToNv12):
 # same integer arithmetic, so the NV12 frames here are exactly what the OS
 # fed the encoder.
 def bg(x, y, w, h):

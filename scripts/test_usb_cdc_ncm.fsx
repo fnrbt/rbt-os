@@ -1,4 +1,4 @@
-#load "../os/usb_cdc_ncm.fs"
+#load "../drivers/network/usb_cdc_ncm.fs"
 
 open UsbCdcNcm
 

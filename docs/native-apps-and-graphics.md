@@ -1,5 +1,54 @@
 # Native F# applications and recursive graphics
 
+## Develop inside Desktop Home
+
+Open **Development** for F# or **C Development** for a Podman cross-build.
+Ctrl+S saves the source, F6 builds, and F5 rebuilds and runs it in a new
+ring-3 process. Neither compiler output nor imported ELF files get kernel
+trust. The workspaces are separate: only `projects/development-c` is sent to
+the [System Linux SDK](../tools/rbt-posix-sdk/README.md).
+
+Build the F# toolchain with `bash user/development/build.sh OUTDIR`. Pass
+`OUTDIR/coreclr-host.elf` and `OUTDIR/rbtc.rpk1` as the `opt/fsc/dotnet-app`
+and `opt/fsc/dotnet-app-pkg` firmware files, with `opt/fsc/dotnet-app-title`
+set to `rbtc`. This uses the .NET payload slot instead of launching a .NET app.
+
+For persistence, make a **new** disk with
+`python3 scripts/storage/root_disk.py workspace.img EMPTY_DIR --mib 512`,
+attach it as an NVMe disk, and pass `-fw_cfg name=opt/fsc/development-jfs,string=1`.
+Without this flag the editor uses temporary storage. If the requested volume
+cannot mount, the project won't open. To boot straight into the editor use
+`-fw_cfg name=opt/rbt-os/desktop-home,string=1 -fw_cfg name=opt/fsc/start-profile,string=development`
+(or `development-c`).
+
+## Build a window independently
+
+Use `tools/build/b path native-window --app-from user/apps/signal.txt` to compile Signal. To boot it, run `tools/build/b path efi --files-from os/files_desktop.txt --app-from user/apps/signal.txt`. Switching the manifest relinks the EFI with a different app object, reusing the kernel and compositor. Only link trusted sources. This is not a runtime loader.
+
+Boot with `-fw_cfg name=opt/rbt-os/native-window,string=software` or use `string=gpu` with a VirGL device. `-fw_cfg name=opt/fsc/render-depth,string=2` adds another desktop around the app. Space or click toggles Signal; Escape closes it. The default `user/apps/depth.txt` app needs no device grant.
+
+`Actor.create ()` calls `Window.run start`. `start` receives a bound `GraphicsCaps.Startup` and returns event and paint callbacks. Its window can request a repaint or close. The optional GPU accepts one complete solid batch per paint; if unavailable or the batch does not fit, paint on the canvas instead. A normal app never receives the display, physical input devices, or a window factory. The adapter owns the actual endpoint tickets and image lifetimes.
+
+## Text input and IME
+
+A widget requests **text**, not a keyboard device or a particular conversion engine. In the native [Write app](../user/apps/Write.fs), Wisp owns the editable document and reports the active text target and caret rectangle in window coordinates. The [window input adapter](../services/graphics/NativeInput.fs) owns focus and source selection. US and Russian are keyboard layouts. Japanese romaji and Simplified or Traditional Chinese pinyin add a composition engine.
+
+1. A focused text target receives a session. The adapter routes normalized text keys to the [IME actor](../user/compositor/ImeActor.fs), not a global stream of physical key events. Its [private protocol](../user/compositor/ImeWire.fs) does not pass document contents, window IDs or heap pointers.
+2. The widget inserts **committed** text and displays **preedit** separately, with an active range inside the provisional text. Both can arrive together: after confirming `今日は` in `今日は天気がいいです`, only `天気がいいです` remains editable as preedit. Do not insert that suffix into the document twice.
+3. The provider requests the Wisp candidate panel separately. The [window transport](../lib/graphics/WindowTransport.fs) binds it to the surface, session lease and caret. The compositor positions it near the edit, not in the app's layout. The app gets neither a general popup-placement grant nor another client's candidates. Losing focus invalidates the session.
+
+The same portable F# language code serves Linux Wayland and RBT-OS. The sibling `rbt-lang` library owns lexical data, morphology, segmentation, ranking, prediction and written-text analysis. `rbt-ime` owns interactive composition, edits, selection and confirmation. Language data packs are generated offline; no Python worker is needed for typing. The learning app can use the written-text analyzer without a window or IME.
+
+**Try it:** build the [Write manifest](../user/apps/write.txt) with `tools/build/b path efi --files-from os/files_desktop.txt --app-from user/apps/write.txt`. Set `OS_EFI` to the resulting image and run [the KVM input test](../scripts/test_ime.sh). The [QMP checks](../scripts/test_ime_qmp.py) cover `kyo` predictions (`今日`, `京都`), live `kyouhatenkigaiidesu` conversion, clause editing, partial confirmation and focus changes.
+
+## Input method dictionary credits
+
+The Japanese input method uses [JMdict](https://www.edrdg.org/jmdict/j_jmdict.html), a dictionary produced by the [Electronic Dictionary Research and Development Group](https://www.edrdg.org/). The Simplified and Traditional Chinese input methods use [CC-CEDICT](https://cc-cedict.org/).
+
+When redistributing these dictionaries and the contextual model, include `LEXICON-NOTICE.txt` and `MODEL-NOTICE.txt` from `rbt-lang`. They describe data sources, modifications and license terms.
+
+## Application instances
+
 This is an experiment, not a stable application ABI. The unit to share is an immutable **implementation**, not a live instance. Run the same implementation with a fresh heap and a different set of connections. A service can be a library call inside the instance or a port to a separate worker. Knowing its record layout or its numeric slot doesn't supply an endpoint.
 
 ## Results on QEMU/KVM
@@ -125,7 +174,7 @@ The box test also runs a translated Wasm component with one private 64 KiB memor
 
 ## Running the application without .NET
 
-`os/app_probe.fs` uses the pinned `rbt-compiler` native frontend and the same static image as the OS. `tools/build/b` runs the compiler and `osimg` on the development machine. There is no CLR, FSI, .NET callback process or browser JIT in the running workload. The .NET differential check runs on the host **after** QEMU exits.
+`harness/probes/app_probe.fs` uses the pinned `rbt-compiler` native frontend and the same static image as the OS. `tools/build/b` runs the compiler and `osimg` on the development machine. There is no CLR, FSI, .NET callback process or browser JIT in the running workload. The .NET differential check runs on the host **after** QEMU exits.
 
 The supervisor creates two fresh application instances and wires each to its own viewport service. The service computes the available content width. The worker parses 8,192 paragraphs drawn from four source lines, computes line breaks, builds a topic index and maintains independent search cursors. Each worker roots its own catalog and forces collection between queries. The caller checks offsets and row spans, retires one instance, continues searching on the other, launches a replacement and checks both cursor reset and stale-channel rejection. The host recomputes the full layout digest at both widths and after restart. This exercises a large live graph, **not** a large library dependency graph.
 
@@ -153,7 +202,7 @@ GL=1 GL_DISPLAY=sdl,gl=on QEMU_BIN=/usr/bin/qemu-system-x86_64 \
 
 ## Display and rendering are different grants
 
-The root display worker owns VirtIO queues and scanout. A child compositor receives only a parent window port and its own client lanes. Both run `gpuRun` in `os/gpu_comp.fs`: the same surface ownership, configure serials, retained frames, focus, hit testing, window decorations and event loop. The child targets a private drawing buffer; its output is an ordinary typed `CompSurfPresent` to the parent. It receives the parent's surface-local events, not a second PS/2 device. Its clients need not know that it is nested. The child gets no display discovery, brightness, capture, native input or GPU submission endpoint. This is a wiring property, not confinement against arbitrary ring-0 code.
+The root display worker owns VirtIO queues and scanout. A child compositor receives only a parent window port and its own client lanes. Both run `gpuRun` in `services/graphics/gpu_comp.fs`: the same surface ownership, configure serials, retained frames, focus, hit testing, window decorations and event loop. The child targets a private drawing buffer; its output is an ordinary typed `CompSurfPresent` to the parent. It receives the parent's surface-local events, not a second PS/2 device. Its clients need not know that it is nested. The child gets no display discovery, brightness, capture, native input or GPU submission endpoint. This is a wiring property, not confinement against arbitrary ring-0 code.
 
 The application holds two XRGB buffers. A present grants a separate reference to the receiving process. The application writes again only when it is the sole holder. The parent-facing compositor also rotates snapshots so that the parent never reads a buffer while the child redraws it. The child does not resolve device-global fence numbers. Its parent backing is fixed size in this experiment; there is no claim of a zero-copy or dynamically scaled hierarchy.
 

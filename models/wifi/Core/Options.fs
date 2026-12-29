@@ -89,7 +89,7 @@ module WifiOptions =
                 match (v ()).ToLowerInvariant() with
                 | "adl-p" -> o <- { o with DeviceId = 0x51F0 }
                 | "adl-s" -> o <- { o with DeviceId = 0x7AF0 }
-                | "7265d" -> o <- { o with DeviceId = 0x095A; SubsysDevice = 0x5010; Revision = 0x59 }
+                | "7265d" -> o <- { o with DeviceId = 0x095A; SubsysDevice = 0x5410; Revision = 0x59 }
                 | "8260" -> o <- { o with DeviceId = 0x24F3; SubsysDevice = 0x0010; Revision = 0x3A }
                 | "8265" -> o <- { o with DeviceId = 0x24FD; SubsysDevice = 0x0010; Revision = 0x78 }
                 | "ax200" -> o <- { o with DeviceId = 0x2723; SubsysDevice = 0x0084; Revision = 0x1A }

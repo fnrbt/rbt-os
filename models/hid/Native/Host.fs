@@ -177,6 +177,9 @@ type NativeHost(h: HostStruct, argv: string[]) =
                 if ap <> 0n then aux <- Marshal.GetDelegateForFunctionPointer<AuxIrqFn> ap
             Log.line ("host ext size=" + string size + " level-intx=" + string (not (isNull setLevel))
                       + " aux-irq=" + string (not (isNull aux)))
+            // the constructor logged its identity before the sink was set, so
+            // repeat it here for the host's log (harness/verdict.py model_family)
+            Log.line ("fakehid: LPSS I2C " + model.VendorId.ToString("x4") + ":" + model.DeviceId.ToString("x4"))
     member _.ConfigRead(off: int, len: int) = model.ConfigRead(off, len)
     member _.ConfigWrite(off: int, len: int, v: uint32) = model.ConfigWrite(off, len, v)
     member _.BarRead(bar: int, off: uint64, buf: nativeint, len: int) =

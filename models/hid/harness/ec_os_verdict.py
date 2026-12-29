@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fsc OS verdict for the fakehid ACPI EC (os/ec.fs).
+"""fsc OS verdict for the fakehid ACPI EC (drivers/platform/ec.fs).
 
   discover  [EC] PNP0C09 <name>: data=0x62 cmd=0x66 gpe=<the SSDT's>
   sci       the EC SCI routed (FADT SCI_INT -> IOAPIC) and the GPE enabled,
@@ -9,7 +9,7 @@
   ram       the OS's final EC RAM dump equals the model's
   driver    [EC] status: timeouts=0, msg_dropped=0
   keys      every lid / hotkey event came out of the OS input rings
-            (os/acpi_buttons.fs [KEYS] lines), in
+            (drivers/input/acpi_buttons.fs [KEYS] lines), in
             order: lid -> SW_LID 1/0 (after the initial state), brightness /
             power / volume / mute -> KEY 0x0Cxx down + up
   model     model PASS (no HWLINT), script done, nothing pending
@@ -71,15 +71,17 @@ def main():
           (len(raised), len(delivered), len(osq), viasci) +
           ('' if raised == delivered == osq else ' raised=%s os=%s' % (raised, osq)))
 
-    oram = re.findall(r'\[EC\] ram ([0-9a-fA-F]{512})', ser)
+    rows = re.findall(r'^\[EC\] ram ([0-9a-fA-F]{2}) ([0-9a-fA-F]{128})\r?$', ser, re.MULTILINE)
+    offsets = [int(offset, 16) for offset, _ in rows]
+    oram = ''.join(data for _, data in rows) if offsets == [0, 64, 128, 192] else ''
     mram = re.findall(r'ec: ram ([0-9a-f]{512})', mlog)
     if oram and mram:
-        o, e = oram[-1].lower(), mram[-1]
+        o, e = oram.lower(), mram[-1]
         diff = [i for i in range(256) if o[2 * i:2 * i + 2] != e[2 * i:2 * i + 2]]
         check('ram', not diff, 'OS EC RAM reads match the model' if not diff else
               'differs at ' + ', '.join('0x%02x os=%s ec=%s' % (i, o[2 * i:2 * i + 2], e[2 * i:2 * i + 2]) for i in diff[:6]))
     else:
-        check('ram', False, 'no RAM dump (os=%s model=%s)' % (bool(oram), bool(mram)))
+        check('ram', False, 'incomplete RAM dump (offsets=%s model=%s)' % (offsets, bool(mram)))
 
     check('driver', st and st.group(6) == '0' and st.group(7) == '0',
           st.group(0)[5:] if st else 'no [EC] status line')

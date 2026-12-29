@@ -1,6 +1,6 @@
 #!/bin/bash
 # harness/acpi/difftest.sh [case...]: differential test of the OS AML
-# interpreter (os/acpi_*.fs, run with F# Interactive) against ACPICA.
+# interpreter (drivers/acpi/acpi_*.fs, run with F# Interactive) against ACPICA.
 # golden/<case>.txt is the patched-acpiexec oracle's dump (oracle/oracle.c)
 # for the tables listed in cases.txt; every '@' line must match exactly.
 # Exit 0 = all cases identical.

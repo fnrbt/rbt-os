@@ -2,6 +2,7 @@
 """Strict Linux verdict for the fakehid touchpad run.
 
 Usage: verdict.py RUNDIR [--json OUT] [--guest-log FILE --dmesg FILE --model-log FILE]
+                  [--family spt|cnp|adl]
 
 Checks (all must pass):
   boot        guest init ran to the end, every insmod succeeded
@@ -13,16 +14,25 @@ Checks (all must pass):
   dmesg       no i2c-designware / i2c-hid / hid-multitouch / intel-lpss /
               idma64 errors or timeouts, no WARN/BUG/Oops/IRQ storms, no
               ACPI errors
+  irq         the touchpad's interrupt fired through the expected irqchip (gpio:
+              the family's controller and pin; adl without --family)
+  family      (--family only) sysfs PCI driver and ID, the model's ID, and the
+              DesignWare fast-mode timing Linux programmed
   model       no HWLINT findings from the device model, model PASS line
   gestures    every scripted frame was sent by the device, and the evdev
               stream reproduces each frame (active contacts and positions,
               BTN_LEFT) in order; frame pacing matches the device's
+  nack        only with --nack-input: the model injected exactly one input
+              address NACK and the controller aborted for it and nothing else
 """
 import argparse
 import json
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gen_ssdt import FAMILIES, fast_counts  # noqa: E402
 
 BAD = [
     (r"i2c_designware.*(timed out|timeout|error|lost arbitration|abort|terminated early|spurious|controller active|Unknown Synopsys|unsupported|too old)", "i2c-designware error"),
@@ -31,7 +41,7 @@ BAD = [
     (r"hid-multitouch.*(failed|error|did not match|out of range)", "hid-multitouch error"),
     (r"(intel-lpss|intel_lpss).*(fail|error|Failed)", "intel-lpss error"),
     (r"idma64.*(fail|error)", "idma64 error"),
-    (r"(pinctrl|INTC1055|gpio).*(fail|error|cannot be used as IRQ|not owned|Failed)", "pinctrl/gpio error"),
+    (r"(pinctrl|INTC1055|INT34|gpio).*(fail|error|cannot be used as IRQ|not owned|Failed)", "pinctrl/gpio error"),
     (r"irq \d+: nobody cared|Disabling IRQ #", "irq storm"),
     (r"WARNING:|BUG:|Oops|Call Trace|general protection", "kernel splat"),
     (r"ACPI (BIOS )?Error|ACPI Exception", "ACPI error"),
@@ -72,6 +82,29 @@ def parse_contacts(s):
         i, tip, x, y = (int(v) for v in part.split(":"))
         out.append((i, tip, x, y))
     return out
+
+
+def model_family(name, log, want):
+    """The model's PCI ID and every DesignWare timing its last instance logged,
+    against want = (HCNT, LCNT, SDA hold).  Returns (ok, detail)."""
+    fam = FAMILIES[name]
+    log = log.split("host ext size=")[-1]
+    ids = set(re.findall(r"fakehid: LPSS I2C 8086:([0-9a-f]{4})", log))
+    got = {tuple(map(int, t)) for t in
+           re.findall(r"timing: clock=(\d+) hcnt=(\d+) lcnt=(\d+) hold=(\d+)", log)}
+    exp = (int(fam["clk"] * 1e6), *want)
+    return (ids == {"%04x" % fam["pci"]} and got == {exp},
+            "%s: model id=%s timing=%s want %s" % (name, ",".join(sorted(ids)) or "none", sorted(got) or "none", exp))
+
+
+def nack_fault(model):
+    """--nack-input: (ok, detail); exactly one injected NACK and its one abort."""
+    faults = model.count("fault: input address NACK")
+    aborts = re.findall(r"dw-i2c: TX_ABRT[^\n]*", model)
+    ok = (faults == 1 and len(aborts) == 1
+          and re.match(r"dw-i2c: TX_ABRT src=0x1 addr=0x2c(?!\S)", aborts[0]))
+    return bool(ok), "input address NACKs=%d (want 1), aborts=%d (want 1): %s" % (
+        faults, len(aborts), " | ".join(aborts[:4]) or "none")
 
 
 def stick_events(model):
@@ -129,7 +162,10 @@ def main():
     ap.add_argument("--dmesg", help="dmesg text (default: section of the serial log)")
     ap.add_argument("--model-log", help="default RUNDIR/model.log")
     ap.add_argument("--no-boot-check", action="store_true")
+    ap.add_argument("--nack-input", action="store_true", help="the model ran with --nack-input: require exactly that fault")
+    ap.add_argument("--family", choices=sorted(FAMILIES))
     a = ap.parse_args()
+    fam = FAMILIES[a.family or "adl"]
     d = a.rundir
     guest = read(a.guest_log or os.path.join(d, "serial.log"))
     dmesg = read(a.dmesg) if a.dmesg else dmesg_of(guest)
@@ -189,19 +225,19 @@ def main():
         return None
     tp = irq_line(r"DLL075B")
     if mode == "gpio":
-        ctl = irq_line(r"INTC1055")
+        ctl = irq_line(fam["gpio"])
         chips = re.findall(r"\[fakehid\] gpiochip (\S+) dev=(\S+)", guest)
-        ok = (tp is not None and "intel-gpio" in tp[2] and re.search(r"intel-gpio\s+327\b", tp[2]) is not None and tp[1] > 0
-              and ctl is not None and "IO-APIC" in ctl[2] and ctl[1] > 0 and any(d.startswith("INTC1055") for _, d in chips))
+        ok = (tp is not None and re.search(r"intel-gpio\s+%d\b" % fam["pin"], tp[2]) is not None and tp[1] > 0
+              and ctl is not None and "IO-APIC" in ctl[2] and ctl[1] > 0 and any(d.startswith(fam["gpio"]) for _, d in chips))
         check("irq", ok, "gpio: touchpad %s; controller %s; gpiochips %s" % (
             ("irq %d count %d [%s]" % tp) if tp else "no /proc/interrupts line",
-            ("irq %d count %d [%s]" % ctl) if ctl else "no INTC1055 line", ",".join("%s@%s" % c for c in chips) or "none"))
+            ("irq %d count %d [%s]" % ctl) if ctl else "no %s line" % fam["gpio"], ",".join("%s@%s" % c for c in chips) or "none"))
     else:
         ok = tp is not None and "IO-APIC" in tp[2] and tp[1] > 0
         check("irq", ok, "apic: touchpad %s" % (("irq %d count %d [%s]" % tp) if tp else "no /proc/interrupts line"))
 
     hits = []
-    mine = re.compile(r"pinctrl|INTC1055|gpio|i2c.designware|i2c_dw|i2c.hid|hid.multitouch|intel.lpss|idma64|DLL075B|TPD0|SA8")
+    mine = re.compile(r"pinctrl|INTC1055|INT34|gpio|i2c.designware|i2c_dw|i2c.hid|hid.multitouch|intel.lpss|idma64|DLL075B|TPD0|SA8")
     for line in dmesg.splitlines():
         for pat, what in BAD:
             if what == "kernel splat" and a.no_boot_check and not mine.search(line):
@@ -211,7 +247,11 @@ def main():
                 break
     check("dmesg", dmesg and not hits, ("%d lines clean" % len(dmesg.splitlines())) if not hits else " | ".join(hits[:6]))
 
-    lint = [l for l in model.splitlines() if "HWLINT" in l]
+    if a.family:
+        pci = re.search(r"\[fakehid\] lpss driver=(\S*) runtime=\S* id=(\S+)", guest)
+        ok, detail = model_family(a.family, model, fast_counts(fam["clk"], fam["hold_ns"]))
+        check("family", ok and pci and pci.groups() == ("intel-lpss", "0x8086:0x%04x" % fam["pci"]),
+              "%s; sysfs %s" % (detail, "driver=%s id=%s" % pci.groups() if pci else "no PCI id line"))
     runs = model.split("host ext size=")
     if len(runs) > 2:
         model = "host ext size=" + runs[-1]  # the log is per device instance; judge the last instance
@@ -221,6 +261,9 @@ def main():
         pass
     check("model", not lint and passed and passed.group(1) == "PASS",
           (passed.group(0) if passed else "no PASS/FAIL line") + ("; " + " | ".join(lint[:4]) if lint else ""))
+
+    if a.nack_input:
+        check("nack", *nack_fault(model))
 
     script, sent = parse_frames(model)
     ev = evdev_frames(guest)

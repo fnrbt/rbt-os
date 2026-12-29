@@ -18,21 +18,21 @@ A Home app is simply a launcher/compositor granted an `AppManager/1` capability:
 - **Recursive Home (`MobileHome`)** is an ordinary app that receives a **pass-through `AppManager/1` capability** by default (no direct access to `WebFactory`, `Ring3Gate`, `BrowserCa`, or any parent `LaunchRing`). It mints its own child `GpuPort`s dynamically and passes them to `AppManager.launch`.
 - **Custom & private app trees:** Because `AppManager/1` is just an ordinary capability interface, any Home or normal app is free to **implement or wrap `AppManager/1` itself** — hiding upstream apps, exposing private apps from its own `Packages/1` + caps (invisible to the parent), or running sub-apps under itself without receiving an upstream `AppManager/1` at all.
 
-### Virtualized OS Services by Convention (`ProfileStore/1`, `os/profile_services.fs`)
+### Virtualized OS Services by Convention (`ProfileStore/1`, `user/home/profile_services.fs`)
 
 By convention, an app profile receives a thin bundle of virtualized OS service capabilities — never ambient host resources:
 
 - **`Display`** — The single handed-in `GpuPort` surface assigned by the parent/Home.
 - **`Blocks` (`BlockLease`)** — Raw 4 KiB storage blocks for databases, WAL stores, and caches.
 - **`PrivateDir` (`VfsScope`)** — Scoped private file/directory area.
-- **`Config`** — Small inspectable per-profile key-value configuration.
-- **`Db`** — Optional virtualized database service capability (or an embedded engine running directly over `Blocks`).
+- **Project files** — The development editor receives only the files and build operation chosen by its project provider.
+- **Embedded database** — A package can link `lib/database` and use its own schema. No database service or application-specific record protocol is required.
 - **`Net`** — Interceptable network factory (`WebFactory` / `netsvc`), enabling per-profile VPN, firewall, mock, or capture proxies transparently.
 - **`Fonts/1` & `Clock`** — Font catalog slice and monotonic/wall-clock access.
 
 Because every service is an ordinary capability endpoint, any parent or recursive Home can intercept, wrap, mock, or virtualize any of them without kernel changes. From the app's perspective these are just normal OS services (the app knows nothing about profiles); persistence happens solely because `AppManager/1` binds durable backing grants to the `Profile` and re-hands session grants across launches (or swaps in RAM-backed ephemeral grants for private/incognito profiles). Durable profile storage follows the provider that created the profile (so resetting or uninstalling a recursive Home cleanly reclaims everything created under it).
 
-## 3. `AppManager/1` Interface (`os/app_manager.fs`)
+## 3. `AppManager/1` Interface (`user/home/app_manager.fs`)
 
 Each client receives a dedicated, attenuated `(Req: SendEndpoint, Resp: RecvEndpoint)` lane scoped to an explicit `AllowedIds: string[]` list:
 
@@ -44,23 +44,25 @@ Each client receives a dedicated, attenuated `(Req: SendEndpoint, Resp: RecvEndp
 
 ### Transparent First-Launch Provisioning
 
-Home apps list available apps without forcing upfront setup. On the first **`launch`** for an app, the provider transparently provisions a default `Profile` (`gen=1`) backed by a dedicated `BlockPool` / `BlockLease` volume (`<id>/gen<n>`), attaches it to that app, and reuses it on subsequent launches until the user explicitly calls **`reset`** (uninstalls the volume to revoke sessions and zero/reclaim blocks, bumping generation for a clean slate) or **`createProfile`** (provisions an additional independent `<id>/extra-<n>` volume for the same package).
+Desktop Home opens `<id>/default` on first use, creating it only if absent. Reset revokes sessions and removes the named volume. The next launch gets a new volume identity. Private and temporary stores stay in RAM.
 
-## 4. Compositor Boundary (`os/gpu_comp.fs`, `os/os_panel.fs`)
+For persistent profiles, run `dotnet fsi --define:HOST_TEST scripts/storage/app_disk.fsx apps.raw` to create a **new** GPT image. Boot with `-fw_cfg name=opt/fsc/app-blocks,string=1 -drive if=none,id=apps,file=apps.raw,format=raw -device nvme,drive=apps,serial=APPBLOCKS`. A missing or invalid requested store disables profile blocks; it is never silently formatted or replaced by temporary storage. This is separate from the JFS workspace disk.
 
-- The **physical GPU process** (`gpuProc` in `os/gpu_comp.fs`, launched by `os/gpu_main.fs`) handles hardware scanout, capture, input routing, and presenting surfaces. It owns **no** `OsPanel`, **no** app catalog, and **no** showcase lanes.
+## 4. Compositor Boundary (`services/graphics/gpu_comp.fs`, `os/os_panel.fs`)
+
+- The **physical GPU process** (`gpuProc` in `services/graphics/gpu_comp.fs`, launched by `services/graphics/gpu_main.fs`) handles hardware scanout, capture, input routing, and presenting surfaces. It owns **no** `OsPanel`, **no** app catalog, and **no** showcase lanes.
 - **`DesktopHome`** (`os/desktop_home.fs`) runs `gpuHostedDesktop` on the single undecorated full-screen `GpuPort` handed to it by the kernel, owns the dynamic `OsPanel` populated strictly from `AppManager.list`, and dynamically attaches each launched app's `GpuServerPort` into the first free compositor slot on demand.
 - **`os/kernel.fs`** is locked down by `scripts/test_architecture.py` so it cannot reference demo/launcher modules (`DinahWispApp`, `DinahReplApp`, `MobileHome`, `ContainersSvc`, `AppCatalog`, `OsPanel`, `home-launcher`, `mBrowserLane`).
 
 ## 5. Dynamic `.rbo` `Package` Loading (`Packages/1` + `PkgAppHost`)
 
-- **`os/pkg_app_host.fs`** is a generic `RBP1` `.rbo` graphical app host (`magic = 0x31504252`, `entry = __managed_v1_app_pkg_1`) that loads any `TrustedManagedRbo` bundle resolved from `Packages/1` via `ManagedLink.prepareSingle` + `rtManagedOpenSized` and drives its `Init` / `Paint` / `Click` control-page ABI over a handed-in `GpuPort` and `ProfileStore/1` capability.
-- **`user/apps/pkg_notes/App.fs`** (*Notes (.rbo)*) is the first standalone graphical app compiled completely outside `os/files.txt` (`user/apps/pkg_notes/build.sh` -> `pkg_notes.rbo`). At boot, `DesktopHome`'s provider commits it into `Packages/1` with `TrustedManagedRbo` provenance and resolves it dynamically on launch. It persists its counter to the profile's `BlockLease` block 0 and `VfsScope` `config.kv` via `ProfileStore/1` (using `VfsScope.memStore` when no JFS disk is attached).
+- **`user/packages/pkg_app_host.fs`** is a generic `RBP1` `.rbo` graphical app host (`magic = 0x31504252`, `entry = __managed_v1_app_pkg_1`) that loads any `TrustedManagedRbo` bundle resolved from `Packages/1` via `ManagedLink.prepareSingle` + `rtManagedOpenSized` and drives its `Init` / `Paint` / `Click` control-page ABI over a handed-in `GpuPort` and `ProfileStore/1` capability.
+- Build **Notes (.rbo)** with `bash user/apps/pkg_notes/build.sh pkg_notes.rbo` and pass `-fw_cfg name=opt/fsc/pkg-notes,file=pkg_notes.rbo -fw_cfg name=opt/fsc/start-profile,string=pkg-notes` to Desktop Home. The package reads and commits its own counter through `ManagedBlocks`. The host supplies a 4 KiB transfer page, services bounded read/write/flush requests, and serializes each event against other windows of that profile. Notes updates the display after the last flush succeeds.
 - The follow-up step peels the remaining built-in apps (`Containers`, `Dinah REPL`, `SSH Terminal`, `MobileHome`, `Browser` host, and `DesktopHome` itself) and shared libraries out of `os/files.txt` into `.rbo` packages resolved through `Packages/1`.
 
-## 6. Three-Layer `App` / `Profile` / `AppRunner` Architecture (`os/app_runner.fs`)
+## 6. Three-Layer `App` / `Profile` / `AppRunner` Architecture (`user/packages/app_runner.fs`)
 
-To keep **`AppManager/1`** completely runner-agnostic — so Desktop Home, Mobile Home, and the App Store treat native apps, Flatpaks, PWAs, and ring-3 language runtimes identically — `os/app_runner.fs` (`module AppRunner`) splits launch and lifecycle management into three pure, zero-global-mutable layers:
+To keep **`AppManager/1`** completely runner-agnostic — so Desktop Home, Mobile Home, and the App Store treat native apps, Flatpaks, PWAs, and ring-3 language runtimes identically — `user/packages/app_runner.fs` (`module AppRunner`) splits launch and lifecycle management into three pure, zero-global-mutable layers:
 
 1. **`App` (`AppManifest`)** — Immutable declaration of a single installed app: `(AppId, Name, Runner, ArtifactRef, DeclaredCaps, OriginAllowlist, MinimalChrome)`. One immutable install exists per `AppId`, regardless of how many profiles use it.
 2. **`Profile` (`ProfileSpec`)** — Runner-agnostic stateful record: `(ProfileId, AppId, DisplayName, Generation, VfsRootPath, NetPolicy, GrantedCaps, Active)`. Any app on **any** runner can have multiple isolated profiles (for example, *Personal* and *Work*). Calling `resetProfile` behaves uniformly across every runner: it bumps `Generation`, revokes all `GrantedCaps`, resets `NetPolicy` to `"off"`, records the old VFS root as wiped, and rotates `VfsRootPath` to `.../gen<N>`.

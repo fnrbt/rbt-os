@@ -532,10 +532,14 @@ let fwcfgBE (n: int) =
         i <- i + 1
     v
 
+// Only a firmware boot may probe the fw_cfg ports: a native guest and the host build have none.
+// Top-level probes run before kernel.fs, so the guard is here.
 let fwcfgPresent () =
-    fwcfgSel 0
-    let sigv = fwcfgBE 4
-    if sigv = 0x51454D55 then 1 else 0   // "QEMU"
+    if not (bootFirmwareAvailable ()) then 0
+    else
+        fwcfgSel 0
+        let sigv = fwcfgBE 4
+        if sigv = 0x51454D55 then 1 else 0   // "QEMU"
 
 // Reads one 56-byte directory name and compares it with str
 let fwcfgNameIs (str: string) =
