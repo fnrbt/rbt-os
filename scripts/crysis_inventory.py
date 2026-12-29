@@ -553,6 +553,9 @@ def _activation(images, private, manifest, main):
                 findings.append({'kind': 'unsupported-assembly-request', 'module': name, 'request': request})
                 continue
             asked = True
+            # In a reference, never a definition, the loader reads exactly '*' as its own architecture.
+            if request.get('processorarchitecture') == '*':
+                request['processorarchitecture'] = 'amd64'
             if errors := _identity_errors(request):
                 findings.append({'kind': 'mismatched-crt-request', 'module': name, 'reason': '; '.join(errors)})
         # The CRT's own DLLs find each other as members of one assembly.
