@@ -96,15 +96,22 @@ static HRESULT try_create(IDirectSound8 *device, WAVEFORMATEX format, DWORD byte
     return try_format(device, &format, bytes, flags, out);
 }
 
-static void write(IDirectSoundBuffer *buffer, DWORD offset, const BYTE *source, DWORD bytes)
+// Returns the bytes written before the region wrapped, or all of them if it did not.
+static DWORD write_flags(IDirectSoundBuffer *buffer, DWORD offset, const BYTE *source, DWORD bytes, DWORD flags)
 {
     void *first = NULL, *second = NULL;
     DWORD firstBytes = 0, secondBytes = 0;
-    OK(CALL(buffer, Lock, offset, bytes, &first, &firstBytes, &second, &secondBytes, 0));
+    OK(CALL(buffer, Lock, offset, bytes, &first, &firstBytes, &second, &secondBytes, flags));
     CHECK(first && firstBytes + secondBytes == bytes && !second == !secondBytes);
     for (DWORD i = 0; i < firstBytes; ++i) ((BYTE *)first)[i] = source[i];
     for (DWORD i = 0; i < secondBytes; ++i) ((BYTE *)second)[i] = source[firstBytes + i];
     OK(CALL(buffer, Unlock, first, firstBytes, second, secondBytes));
+    return firstBytes;
+}
+
+static void write(IDirectSoundBuffer *buffer, DWORD offset, const BYTE *source, DWORD bytes)
+{
+    write_flags(buffer, offset, source, bytes, 0);
 }
 
 // A secondary buffer with the first `bytes` of `data`
@@ -347,6 +354,70 @@ static void test_create(void)
     CHECK(CALL(device, GetCaps, &caps) == DSERR_INVALIDPARAM);
     CHECK(CALL(device, SetCooperativeLevel, window, 99) == DSERR_INVALIDPARAM);
     RELEASE(device);
+}
+
+// Ask the object directly and through its IUnknown. What it gives must be the same COM object.
+static void check_interface(void *object, const IID *iid, BOOL supported)
+{
+    IUnknown *identity = NULL;
+    OK(CALL((IUnknown *)object, QueryInterface, &IID_IUnknown, (void **)&identity));
+    CHECK(identity);
+    IUnknown *const sources[] = {object, identity};
+    for (int i = 0; i < 2; ++i) {
+        void *out = &out;
+        const HRESULT result = CALL(sources[i], QueryInterface, iid, &out);
+        if (!supported) {
+            CHECK(result == E_NOINTERFACE && !out);
+            continue;
+        }
+        OK(result);
+        CHECK(out);
+        IUnknown *same = NULL;
+        OK(CALL((IUnknown *)out, QueryInterface, &IID_IUnknown, (void **)&same));
+        CHECK(same == identity);
+        CALL(same, Release);
+        CALL((IUnknown *)out, Release);
+    }
+    CALL(identity, Release);
+}
+
+// The function that created the device decides which interfaces it and its buffers have, not the
+// pointer used (Microsoft's IDirectSound8 page, ee418035, Remarks).
+static void test_interfaces(void)
+{
+    WAVEFORMATEX format = pcm(2, Rate, 16);
+    const DSBUFFERDESC description = {
+        .dwSize = sizeof(description), .dwFlags = DSBCAPS_CTRLPOSITIONNOTIFY,
+        .dwBufferBytes = 4096, .lpwfxFormat = &format,
+    };
+    for (int round = 0; round < 3; ++round) { // Older, newer, older: no device affects the next one.
+        const BOOL newer = round == 1;
+        IDirectSound *device = NULL;
+        if (newer) {
+            IDirectSound8 *created = open_device();
+            OK(CALL(created, QueryInterface, &IID_IDirectSound, (void **)&device));
+            CALL(created, Release);
+        } else {
+            OK(DirectSoundCreate(NULL, &device, NULL));
+            OK(CALL(device, SetCooperativeLevel, window, DSSCL_PRIORITY));
+        }
+        check_interface(device, &IID_IUnknown, TRUE);
+        check_interface(device, &IID_IDirectSound, TRUE);
+        check_interface(device, &IID_IDirectSound8, newer);
+
+        IDirectSoundBuffer *made[2] = {NULL, NULL};
+        OK(CALL(device, CreateSoundBuffer, &description, &made[0], NULL));
+        OK(CALL(device, DuplicateSoundBuffer, made[0], &made[1]));
+        for (int i = 0; i < 2; ++i) {
+            check_interface(made[i], &IID_IUnknown, TRUE);
+            check_interface(made[i], &IID_IDirectSoundBuffer, TRUE);
+            check_interface(made[i], &IID_IDirectSoundNotify, TRUE);
+            check_interface(made[i], &IID_IDirectSoundBuffer8, newer);
+            RELEASE(made[i]);
+        }
+        RELEASE(device);
+        check_released();
+    }
 }
 
 static void test_primary(void)
@@ -1306,6 +1377,196 @@ static void test_loss(void)
     check_loss(&host.failPoll);
 }
 
+// --- together with winmm ----------------------------------------------------
+
+// What audio middleware might do that can play through either library. No actual one is modeled.
+
+enum {
+    StreamFrames = 13 * Period / 2, StreamBytes = StreamFrames * FrameBytes,
+    StreamStop = 18 * Period, // Frames played before the stream is stopped
+};
+_Static_assert(StreamFrames % Period != 0, "the ring wraps within a period");
+_Static_assert(StreamFrames >= Startup + Period, "feeding a period keeps all that is queued in the ring");
+_Static_assert(StreamStop > 2 * StreamFrames && StreamStop % StreamFrames != 0, "stops off the start, after two wraps");
+
+// Frame n of a stream is noise(2 * n) and noise(2 * n + 1). Those from `frame` on were captured at `at`.
+static void check_frames(DWORD at, DWORD frame, DWORD frames)
+{
+    CHECK(at + frames <= captured_frames());
+    for (DWORD i = 0; i < frames; ++i) {
+        CHECK(captured(at + i, 0) == noise((frame + i) * 2));
+        CHECK(captured(at + i, 1) == noise((frame + i) * 2 + 1));
+    }
+}
+
+// Held, and with a full queue: let one period be consumed, and wait for the one that replaces it.
+static void step_period(void)
+{
+    const unsigned submissions = host.submissions;
+    host.step = 1;
+    EVENTUALLY(host.submissions == submissions + 1); // The queue is still full before the step.
+    await_full();
+}
+
+// Continue a held ring, whose capture began at frame `from`, until `until` has been played. Each
+// period is written just before the step that mixes it, and every frame submitted is checked once.
+// Returns how many of the locks wrapped.
+static int stream(IDirectSoundBuffer *ring, DWORD from, DWORD until)
+{
+    int wrapped = 0;
+    check_frames(0, from, Startup);
+    for (DWORD played = from;; played += Period) {
+        const DWORD next = played + Startup, offset = next % StreamFrames * FrameBytes;
+        CHECK(status(ring) == (DSBSTATUS_PLAYING | DSBSTATUS_LOOPING));
+        CHECK(play_cursor(ring) == played % StreamFrames * FrameBytes && write_cursor(ring) == offset);
+        CHECK(host.consumed == (played - from) * FrameBytes && captured_frames() == next - from);
+        if (played == until) return wrapped;
+
+        const DWORD room = StreamBytes - offset;
+        fill(next * 2, Period * 2, 16);
+        const DWORD first = write_flags(ring, 0, data, PeriodBytes, DSBLOCK_FROMWRITECURSOR);
+        CHECK(first == (room < PeriodBytes ? room : PeriodBytes));
+        wrapped += first < PeriodBytes;
+        step_period();
+        check_frames(next - from, next, Period);
+    }
+}
+
+static MMRESULT open_wave(HWAVEOUT *wave, HANDLE event)
+{
+    const WAVEFORMATEX format = pcm(2, Rate, 16);
+    *wave = NULL;
+    return waveOutOpen(wave, WAVE_MAPPER, &format, (DWORD_PTR)event, 0, event ? CALLBACK_EVENT : CALLBACK_NULL);
+}
+
+static DWORD wave_position(HWAVEOUT wave)
+{
+    MMTIME time = {.wType = TIME_SAMPLES};
+    CHECK(waveOutGetPosition(wave, &time, sizeof(time)) == MMSYSERR_NOERROR && time.wType == TIME_SAMPLES);
+    return time.u.sample;
+}
+
+// While something plays: the output is still listed, and there is neither an input nor a CD player.
+static void check_other_devices(void)
+{
+    const WAVEFORMATEX format = pcm(2, Rate, 16);
+    HWAVEIN input = NULL;
+    WAVEINCAPSA caps;
+    MCI_OPEN_PARMSA disc = {.lpstrDeviceType = "cdaudio"};
+    CHECK(waveOutGetNumDevs() == 1 && waveInGetNumDevs() == 0);
+    CHECK(waveInGetDevCapsA(0, &caps, sizeof(caps)) == MMSYSERR_BADDEVICEID);
+    CHECK(waveInOpen(&input, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) == MMSYSERR_NODRIVER && !input);
+    CHECK(mciSendCommandA(0, MCI_OPEN, MCI_OPEN_TYPE, (DWORD_PTR)&disc) == MCIERR_DEVICE_NOT_INSTALLED);
+}
+
+static void check_sound_stream(const GUID *guid)
+{
+    IDirectSound8 *device = open_guid(guid);
+    DSCAPS caps = {.dwSize = sizeof(caps)};
+    OK(CALL(device, GetCaps, &caps));
+    CHECK((caps.dwFlags & DSCAPS_PRIMARYSTEREO) && (caps.dwFlags & DSCAPS_PRIMARY16BIT)); // As waveOut's caps
+    IDirectSoundBuffer *ring = NULL;
+    OK(try_create(device, pcm(2, Rate, 16), StreamBytes, 0, &ring));
+    fill(0, Startup * 2, 16);
+    write(ring, 0, data, QueueBytes);
+    start(ring, DSBPLAY_LOOPING);
+
+    HWAVEOUT wave;
+    CHECK(open_wave(&wave, NULL) == MMSYSERR_ALLOCATED && !wave);
+    check_other_devices();
+    CHECK(stream(ring, 0, StreamStop) == 2); // At frames 6 * Period and 19 * Period
+
+    // Stop while held, unlike stop(), so that nothing more is mixed. What is queued still plays, but
+    // no longer moves the cursor.
+    const DWORD stopped = StreamStop % StreamFrames * FrameBytes;
+    OK(CALL(ring, Stop));
+    CHECK(status(ring) == 0 && play_cursor(ring) == stopped);
+    drain();
+    CHECK(captured_frames() == StreamStop + Startup && host.consumed == host.bytes);
+    CHECK(play_cursor(ring) == stopped && write_cursor(ring) == stopped);
+
+    // It resumes at the cursor, so the disowned periods, which are still in the ring, play again.
+    start(ring, DSBPLAY_LOOPING);
+    stream(ring, StreamStop, StreamStop + 4 * Period);
+    stop(ring);
+    RELEASE(ring);
+    RELEASE(device);
+    check_released();
+}
+
+static void check_wave_stream(void)
+{
+    enum { Frames = 5 * Period + 500, First = 200000 };
+    static _Alignas(16) WAVEHDR header; // winmm accesses its flags atomically.
+    // Not new_capture(), which needs a DirectSound device.
+    CHECK(host.depth == 0);
+    host.bytes = 0;
+    host.consumed = 0;
+    host.submissions = 0;
+    hold();
+
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HWAVEOUT wave;
+    CHECK(open_wave(&wave, event) == MMSYSERR_NOERROR && wave);
+    CHECK(WaitForSingleObject(event, 0) == WAIT_OBJECT_0); // WOM_OPEN
+    fill(First * 2, Frames * 2, 16);
+    header = (WAVEHDR){.lpData = (LPSTR)data, .dwBufferLength = Frames * FrameBytes};
+    CHECK(waveOutPrepareHeader(wave, &header, sizeof(header)) == MMSYSERR_NOERROR);
+    CHECK(waveOutWrite(wave, &header, sizeof(header)) == MMSYSERR_NOERROR);
+    await_full();
+
+    IDirectSound *legacy = NULL;
+    IDirectSound8 *device = NULL;
+    CHECK(DirectSoundCreate(NULL, &legacy, NULL) == DSERR_ALLOCATED && !legacy);
+    CHECK(DirectSoundCreate8(NULL, &device, NULL) == DSERR_ALLOCATED && !device);
+    check_other_devices();
+    CHECK(wave_position(wave) == 0);
+    step_period();
+    CHECK(wave_position(wave) == Period);
+    CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT); // The header is not done.
+
+    host.hold = false;
+    CHECK(WaitForSingleObject(event, 10000) == WAIT_OBJECT_0); // WOM_DONE
+    CHECK((header.dwFlags & (WHDR_DONE | WHDR_INQUEUE)) == WHDR_DONE);
+    CHECK(wave_position(wave) == Frames);
+    CHECK(captured_frames() == Frames && host.consumed == host.bytes && host.depth == 0);
+    check_frames(0, First, Frames);
+
+    CHECK(waveOutReset(wave) == MMSYSERR_NOERROR && wave_position(wave) == 0);
+    CHECK(waveOutUnprepareHeader(wave, &header, sizeof(header)) == MMSYSERR_NOERROR);
+    CHECK(!(header.dwFlags & WHDR_PREPARED));
+    CHECK(waveOutClose(wave) == MMSYSERR_NOERROR);
+    CloseHandle(event);
+    check_released();
+}
+
+static void test_middleware(void)
+{
+    HWAVEOUT wave;
+    WAVEOUTCAPSA caps;
+    host.granted = false;
+    enumerate(3, FALSE, 0);
+    CHECK(waveOutGetNumDevs() == 0);
+    CHECK(waveOutGetDevCapsA(0, &caps, sizeof(caps)) == MMSYSERR_NODRIVER);
+    CHECK(open_wave(&wave, NULL) == MMSYSERR_NODRIVER && !wave);
+    check_released();
+
+    // Both libraries list the same device: enumerate() requires this name, too.
+    host.granted = true;
+    const GUID guid = enumerate(3, FALSE, 2);
+    WCHAR name[TextMax];
+    CHECK(waveOutGetNumDevs() == 1);
+    CHECK(waveOutGetDevCapsA(0, &caps, sizeof(caps)) == MMSYSERR_NOERROR);
+    widen(name, caps.szPname);
+    CHECK(same_text(name, L"RBT Wave") && caps.wChannels == 2);
+    const WAVEFORMATEX format = pcm(2, Rate, 16);
+    CHECK(waveOutOpen(NULL, WAVE_MAPPER, &format, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_NOERROR);
+
+    check_sound_stream(&guid);
+    check_wave_stream();
+    OK(try_play()); // And back to DirectSound.
+}
+
 int WINAPI TestMain(const struct Bridge *given)
 {
     bridge = given;
@@ -1331,6 +1592,8 @@ int WINAPI TestMain(const struct Bridge *given)
     RUN(test_enumerate);
     RUN(test_lifetime);
     RUN(test_loss);
+    RUN(test_middleware);
+    RUN(test_interfaces);
     CHECK(DllMain(instance, DLL_PROCESS_DETACH, NULL));
     CHECK(WaveDllMain(instance, DLL_PROCESS_DETACH, NULL));
     return 0;

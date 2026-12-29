@@ -93,7 +93,9 @@ struct Buffer {
 // `control` serializes opening and closing the stream, and is taken before `lock`. `lock` guards
 // everything else, and is never held while calling waveOut.
 static CRITICAL_SECTION control, lock;
-static struct { const IDirectSound8Vtbl *methods; LONG refs; BOOL live; DWORD level; } device;
+// `version8` says which export created the device. It is constant while the device lives, so it is read
+// without the lock. Without it, neither the device nor its buffers expose their version 8 interfaces.
+static struct { const IDirectSound8Vtbl *methods; LONG refs; BOOL live, version8; DWORD level; } device;
 static struct Buffer *buffers; // Each holds a reference to the device.
 static struct {
     HWAVEOUT wave;
@@ -415,7 +417,7 @@ static HRESULT WINAPI bufferQuery(Buf *self, REFIID iid, void **out)
     *out = NULL;
     if (!iid) return E_POINTER;
     if (same(iid, &IID_IUnknown) || same(iid, &IID_IDirectSoundBuffer) ||
-        (buffer->storage && same(iid, &IID_IDirectSoundBuffer8))) *out = buffer;
+        (device.version8 && buffer->storage && same(iid, &IID_IDirectSoundBuffer8))) *out = buffer;
     else if ((buffer->flags & DSBCAPS_CTRLPOSITIONNOTIFY) && same(iid, &IID_IDirectSoundNotify)) *out = &buffer->notify;
     else return E_NOINTERFACE;
     bufferAddRef(self);
@@ -759,8 +761,8 @@ static HRESULT WINAPI soundQuery(Sound *self, REFIID iid, void **out)
     if (!out) return E_POINTER;
     *out = NULL;
     if (!iid) return E_POINTER;
-    if (!same(iid, &IID_IUnknown) && !same(iid, &IID_IDirectSound) && !same(iid, &IID_IDirectSound8))
-        return E_NOINTERFACE;
+    if (!same(iid, &IID_IUnknown) && !same(iid, &IID_IDirectSound) &&
+        !(device.version8 && same(iid, &IID_IDirectSound8))) return E_NOINTERFACE;
     *out = self;
     soundAddRef(self);
     return S_OK;
@@ -992,7 +994,7 @@ HRESULT WINAPI DirectSoundEnumerateW(LPDSENUMCALLBACKW callback, void *context)
 }
 
 // One device object per process. It has the stream open for as long as it lives.
-HRESULT WINAPI DirectSoundCreate8(const GUID *guid, IDirectSound8 **out, IUnknown *outer)
+static HRESULT create_device(const GUID *guid, Sound **out, IUnknown *outer, BOOL version8)
 {
     if (!out) return DSERR_INVALIDPARAM;
     *out = NULL;
@@ -1007,6 +1009,7 @@ HRESULT WINAPI DirectSoundCreate8(const GUID *guid, IDirectSound8 **out, IUnknow
         device.methods = &soundMethods;
         device.refs = 1;
         device.level = 0;
+        device.version8 = version8;
         device.live = TRUE;
         sink.consumed = 0;
         *out = (Sound *)&device;
@@ -1015,10 +1018,15 @@ HRESULT WINAPI DirectSoundCreate8(const GUID *guid, IDirectSound8 **out, IUnknow
     return hr;
 }
 
+HRESULT WINAPI DirectSoundCreate8(const GUID *guid, IDirectSound8 **out, IUnknown *outer)
+{
+    return create_device(guid, out, outer, TRUE);
+}
+
 // IDirectSound is a prefix of IDirectSound8.
 HRESULT WINAPI DirectSoundCreate(const GUID *guid, IDirectSound **out, IUnknown *outer)
 {
-    return DirectSoundCreate8(guid, (IDirectSound8 **)out, outer);
+    return create_device(guid, (Sound **)out, outer, FALSE);
 }
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID terminating)

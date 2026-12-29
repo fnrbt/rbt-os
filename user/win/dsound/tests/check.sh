@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run an SDK consumer natively against the objects of a build.sh output, the same ones that are in
-# dsound.dll, on top of the real ../../wave/winmm.c and Wave.fs. Only KERNEL32 and the device are
-# simulated (../../wave/tests/host), so this proves neither ReactOS's side nor the PE import tables.
+# dsound.dll, on top of the real ../../wave/{winmm,wavein,mci}.c and Wave.fs. Only KERNEL32 and the
+# device are simulated (../../wave/tests/host), so this proves neither ReactOS's side nor the PE
+# import tables.
 set -euo pipefail
 [[ $# == 1 && $1 == /* ]] || { echo 'usage: check.sh ABSOLUTE_OUT' >&2; exit 2; }
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
@@ -32,7 +33,10 @@ compile() {
 compile consumer.c "$work/consumer.obj"
 compile bridge.c "$work/bridge.obj"
 # As in ../../wave/build.sh, except that dsound.dll's DllMain is in the same image.
-compile ../../wave/winmm.c "$work/winmm.obj" -DUNICODE -D_UNICODE -Wno-inconsistent-dllimport -DDllMain=WaveDllMain
+for source in winmm wavein mci; do
+    compile "../../wave/$source.c" "$work/$source.obj" \
+        -DUNICODE -D_UNICODE -Wno-inconsistent-dllimport -DDllMain=WaveDllMain
+done
 "$rbtc" --shared --no-heap --target x86_64-windows --emit-obj -o "$work/wave.obj" ../../wave/Wave.fs
 
 # 4217: the objects import functions that winmm.obj and bridge.obj define, as intended here.
@@ -40,7 +44,7 @@ compile ../../wave/winmm.c "$work/winmm.obj" -DUNICODE -D_UNICODE -Wno-inconsist
 lld-link /machine:x64 /subsystem:windows /nodefaultlib /fixed /nxcompat /timestamp:0 /ignore:4217 /opt:noref \
     /entry:TestMain /base:0x8000000000 /out:"$work/consumer.exe" \
     "$work/consumer.obj" "$work/bridge.obj" "$built/obj/dsound-abi.obj" "$built/obj/dsound-fs.obj" \
-    "$work/winmm.obj" "$work/wave.obj"
+    "$work"/{winmm,wavein,mci,wave}.obj
 python3 -s -B ../../dinput8/tests/flatten.py "$work/consumer.exe" "$work/consumer.image"
 "${CC:-cc}" -std=gnu23 -O1 -g -fshort-wchar -pthread -Wall -Wextra -Werror -I../../wave/tests/host \
     runner.c ../../wave/tests/host/kernel32.c -o "$work/runner"
