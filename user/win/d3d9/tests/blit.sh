@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run blit.c under Wine, first with Wine's builtin d3d9.dll and then with the desktop
-# (D3D9_ENGINE) build of ours. In ours only rbt_submit_desktop.c is replaced, by
-# blit-submit.c, and blit-replay.fsx executes its frames on the software renderer.
-#   WINE=/absolute/wine WINEPREFIX=/absolute/private/directory xvfb-run -a bash blit.sh
+# Run blit.c, or caps.c with the argument caps, under Wine, first with Wine's builtin d3d9.dll
+# and then with the desktop (D3D9_ENGINE) build of ours. In ours only rbt_submit_desktop.c is
+# replaced, by blit-submit.c, and blit-replay.fsx executes its frames on the software renderer.
+#   WINE=/absolute/wine WINEPREFIX=/absolute/private/directory xvfb-run -a bash blit.sh [caps]
 # WINEPREFIX must exist and be dedicated to tests. The caller supplies DISPLAY, with OpenGL
 # for the builtin DLL, and stops the Wine server.
 #
@@ -11,7 +11,8 @@
 # Also needs clang, lld-link, dotnet and x86_64-w64-mingw32-gcc with its d3d9 import library.
 set -euo pipefail
 usage() { echo "blit.sh: $*" >&2; exit 2; }
-[[ $# == 0 ]] || usage 'takes no arguments'
+[[ $# == 0 || ( $# == 1 && $1 == caps ) ]] || usage 'the only argument is caps, which is optional'
+program=${1:-blit}
 [[ ${WINE:-} == /* && -f $WINE && -x $WINE ]] || usage 'WINE must be the absolute path of an executable'
 [[ ${WINEPREFIX:-} == /* && -d $WINEPREFIX ]] || usage 'WINEPREFIX must be an existing absolute directory'
 [[ ! $WINEPREFIX -ef ${HOME:-}/.wine ]] || usage 'WINEPREFIX must not be the default prefix'
@@ -36,8 +37,8 @@ cp "$d3d9/texture-commands.fsx" "$stage/win/d3d9/"
 cp "$here/blit-replay.fsx" "$stage/win/d3d9/tests/"
 cp "$root/user/gpu-worker/Dxbc.fs" "$stage/gpu-worker/"
 
-x86_64-w64-mingw32-gcc -std=gnu17 -Wall -Wextra -Werror -O2 "$here/blit.c" -o "$work/builtin/blit.exe" -ld3d9
-cp "$work/builtin/blit.exe" "$work/ours/"
+x86_64-w64-mingw32-gcc -std=gnu17 -Wall -Wextra -Werror -O2 "$here/$program.c" -o "$work/builtin/$program.exe" -ld3d9
+cp "$work/builtin/$program.exe" "$work/ours/"
 
 # As build-client.sh --d3d9-engine, but with the system's MinGW-w64 headers and import libraries.
 dotnet fsi --quiet --nologo "$stage/win/d3d9/texture-commands.fsx" "$work/texture-commands.inc"
@@ -63,7 +64,7 @@ lld-link /dll /noentry /machine:x64 /subsystem:windows /nodefaultlib /dynamicbas
     "${objects[@]}" "$work/fs.obj" "${libraries[@]}"
 
 export WINEDEBUG=${WINEDEBUG:-fixme-all}
-# run NAME MODE COMMAND...: MODE is b for the builtin DLL only, or n for the one beside blit.exe.
+# run NAME MODE COMMAND...: MODE is b for the builtin DLL only, or n for the one beside the program.
 # An asterisk extends an override to DLLs that are loaded by path. Without mscoree and
 # mshtml, a new prefix does not offer to install Mono and Gecko.
 run() {
@@ -72,7 +73,7 @@ run() {
     cd "$work/$name"
     WINEDLLOVERRIDES="d3d9,*d3d9=$mode;mscoree,mshtml=" timeout -k 5 300 "$@" </dev/null || status=$?
     [[ $status == 0 ]] || { echo "blit.sh: $name d3d9.dll: failed with status $status (124: timeout)" >&2; exit 1; }
-    echo "PASS: blit.c with $name d3d9.dll"
+    echo "PASS: $program.c with $name d3d9.dll"
 }
-run builtin b "$WINE" ./blit.exe
-run ours n dotnet fsi --quiet --nologo "$stage/win/d3d9/tests/blit-replay.fsx" "$WINE" ./blit.exe
+run builtin b "$WINE" "./$program.exe"
+run ours n dotnet fsi --quiet --nologo "$stage/win/d3d9/tests/blit-replay.fsx" "$WINE" "./$program.exe"

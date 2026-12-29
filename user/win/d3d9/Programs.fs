@@ -579,8 +579,11 @@ let checkDeclaration (o: int64) (pixel: bool) (at: int64) (length: int64) : int 
                 Ok
         elif kind = 10L then
             let texture = (info >>> 27) &&& 15L // 2D, CUBE or VOLUME
-            if n >= 16L || texture < 2L || texture > 4L then InvalidCall
-            elif not pixel then NotAvailable // There is no vertex texture fetch.
+            // The other bits of the info token are reserved, and a sampler has no partial write mask.
+            if n >= 16L || texture < 2L || texture > 4L || (info &&& 0x7FFFFFFL) <> 0L ||
+               (token &&& 0xF0000L) <> 0xF0000L then InvalidCall
+            // There is no vertex texture fetch, and the renderer samples only 2D textures.
+            elif not pixel || texture <> 2L then NotAvailable
             else
                 setBit (o + OSamplers) n
                 Ok

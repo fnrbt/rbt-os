@@ -122,8 +122,12 @@ static const D3DCAPS9 caps = {
     .DeviceType = D3DDEVTYPE_HAL,
     .PresentationIntervals = D3DPRESENT_INTERVAL_IMMEDIATE,
 #ifdef D3D9_ENGINE
-    // No shader version is claimed. Shader model 3 objects can be created, but parts of
-    // the model are missing: vertex textures, integer constants, more than two targets.
+    // Textures in the default pool can be dynamic, and D3DLOCK_DISCARD keeps earlier draws intact.
+    .Caps2 = D3DCAPS2_DYNAMICTEXTURES,
+    // No shader version is claimed: 0.0, with the tag of its stage. Shader model 3 objects can be
+    // created, but parts of the model are missing, such as vertex textures and more than two
+    // targets, and older models are refused. Integer and boolean constants do work: Programs.fs
+    // defines them in the shader for each draw.
     // Two targets need the same size and format, and share the blending states and
     // COLORWRITEENABLE: none of the MRT bits of PrimitiveMiscCaps is claimed.
     // Neither are cube maps, mipmaps or lighting. The fixed-function pipeline has one

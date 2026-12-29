@@ -155,6 +155,9 @@ BOOL TexFormat(D3DRESOURCETYPE type, D3DFORMAT format, DWORD usage)
 {
     if (type == D3DRTYPE_SURFACE) {
         if (usage == D3DUSAGE_RENDERTARGET) return texIsColorTarget(format);
+        // As for textures, blending can be queried alone.
+        if ((usage & ~(DWORD)D3DUSAGE_RENDERTARGET) == D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING)
+            return texIsBackBuffer(format);
         if (usage == D3DUSAGE_DEPTHSTENCIL)
             return format == D3DFMT_D16 || format == D3DFMT_D24X8 || format == D3DFMT_D24S8;
         return usage == 0 && texIsPlain(format);

@@ -2169,6 +2169,11 @@ let createFactory (s: int64) (version: int64) : int64 =
 let isDepthFormat (s: int64) (format: int64) : bool =
     format = 82L || format = 77L || format = 80L || (format = 75L && isFull s)
 
+/// A depth format to report as supported. The desktop DLL can create D32F_LOCKABLE but not lock
+/// it, so it does not advertise that format.
+let private isQueryableDepth (s: int64) (format: int64) : bool =
+    isDepthFormat s format && not (format = 82L && isFull s)
+
 /// A back buffer format: X8R8G8B8, and in the desktop DLL A8R8G8B8.
 let isColorFormat (s: int64) (format: int64) : bool = format = 22L || (format = 21L && isFull s)
 
@@ -2190,7 +2195,7 @@ let checkFormat (s: int64) (adapter: int64) (kind: int64) (display: int64) (usag
     let supported = deviceType s adapter kind display display 1L
     if supported <> Ok then supported
     // Surfaces: RENDERTARGET or DEPTHSTENCIL
-    elif resource = 1L && ((usage = 1L && isColorFormat s format) || (usage = 2L && isDepthFormat s format)) then Ok
+    elif resource = 1L && ((usage = 1L && isColorFormat s format) || (usage = 2L && isQueryableDepth s format)) then Ok
     else NotAvailable
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9CheckSamples")>]
@@ -2199,8 +2204,8 @@ let checkSamples (s: int64) (adapter: int64) (kind: int64) (format: int64) (wind
     // Beyond D3DMULTISAMPLE_16_SAMPLES is not a sample type at all. The compact DLL does not
     // tell that from one it lacks.
     if adapter <> 0L || (isFull s && samples > 16L) then InvalidCall
-    elif kind <> 1L || windowed = 0L || samples <> 0L || not (isTargetFormat s format || isDepthFormat s format) then
-        NotAvailable
+    elif kind <> 1L || windowed = 0L || samples <> 0L ||
+         not (isTargetFormat s format || isQueryableDepth s format) then NotAvailable
     else
         if levels <> 0L then write32 levels 1L
         Ok
@@ -2209,7 +2214,7 @@ let checkSamples (s: int64) (adapter: int64) (kind: int64) (format: int64) (wind
 let checkDepth (s: int64) (adapter: int64) (kind: int64) (display: int64) (buffer: int64) (depth: int64) : int =
     let supported = deviceType s adapter kind display display 1L
     if supported <> Ok then supported
-    elif isTargetFormat s buffer && isDepthFormat s depth then Ok
+    elif isTargetFormat s buffer && isQueryableDepth s depth then Ok
     else NotAvailable
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9GetCaps")>]
