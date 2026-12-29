@@ -167,6 +167,7 @@ let private vgHostUsed (s: VgState) =
     | None -> s.HostBytes
 
 // The control queue's DMA ticket is going away; 3D backing was checked under it.
+// This also retires a delegated engine for good.
 let private vgDropVirglBacking (s: VgState) =
     match s.Virgl with
     | Some vs -> HvGpuVirgl.dropAllBacking vs
@@ -946,7 +947,12 @@ let private vgReset (s: VgState) =
     vgFreePages s.Cursor vgCursorPages
     s.Cursor <- kptrNull
     s.Damage <- vgEmpty
-    if s.VirglEnabled then s.Virgl <- Some (HvGpuVirgl.createState ())
+    // A retired delegated engine stays in place and refuses every command.
+    let delegated =
+        match s.Virgl with
+        | Some vs -> HvGpuVirgl.isDelegated vs
+        | None -> false
+    if s.VirglEnabled && not delegated then s.Virgl <- Some (HvGpuVirgl.createState ())
 
 let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoint) (tabEv: SendEndpoint) (width: int) (height: int) (acpiPower: bool) =
     bufCapStrict ()
@@ -1015,7 +1021,9 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                         let n = kRd64 payload 8<bytes>
                         if n > 0L && n <= int64 vgQueueMax then
                             if q = 0L then
-                                vgDropVirglBacking s
+                                // Backing exists only under a live queue, and the
+                                // first setup must not retire a delegated engine.
+                                if bqNum s.Ctrl <> 0 then vgDropVirglBacking s
                                 bqSetup s.Ctrl m
                             elif q = 1L then bqSetup s.Cursorq m
                     msgRelease m

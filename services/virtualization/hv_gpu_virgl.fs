@@ -626,7 +626,13 @@ type VirglResource =
       mutable Pixels: byte[]
       // Owned (guest IOVA, length) pairs; empty when no backing is attached.
       mutable Backing: int64[]
-      mutable BackingBytes: int64 }
+      mutable BackingBytes: int64
+      // Delegated mode only. Gen names the latest attachment; 0 means never
+      // attached, so Pixels are still zero. Dirty: the worker holds newer pixels.
+      mutable Gen: uint32
+      mutable Dirty: bool
+      mutable Rendered: bool
+      mutable Lease: uint32 }
 
 type VirglObject =
     { mutable InUse: bool
@@ -654,8 +660,20 @@ type VirglContext =
       Viewports: VirglViewport[]
       mutable EndTransfersCount: int }
 
+// One private worker which executes the 3D stream. Epoch, Seq and NextGen are
+// the next values to use; 0 means exhausted. Retired is final.
+type VirglDelegate =
+    { Exchange: byte[] -> byte[] option
+      Revoke: unit -> unit
+      mutable Epoch: uint32
+      mutable Seq: uint32
+      mutable NextGen: uint32
+      mutable Busy: bool
+      mutable Retired: bool }
+
 type VirglState =
-    { Limits: VirglLimits
+    { Delegate: VirglDelegate option // None: the local engine
+      Limits: VirglLimits
       Contexts: VirglContext[]
       Resources: VirglResource[]
       mutable ActiveContexts: int
@@ -678,7 +696,11 @@ let private emptyResource () : VirglResource =
       TotalBytes = 0L
       Pixels = Array.zeroCreate<byte> 0
       Backing = Array.zeroCreate<int64> 0
-      BackingBytes = 0L }
+      BackingBytes = 0L
+      Gen = 0u
+      Dirty = false
+      Rendered = false
+      Lease = 0u }
 
 let private emptyObject () : VirglObject =
     { InUse = false
@@ -740,7 +762,8 @@ let createStateWithLimits (limits: VirglLimits) : VirglState =
     while j < res.Length do
         res.[j] <- emptyResource ()
         j <- j + 1
-    { Limits = limits
+    { Delegate = None
+      Limits = limits
       Contexts = ctxs
       Resources = res
       ActiveContexts = 0
@@ -996,11 +1019,262 @@ let private requireCtxAndAttachedRes (s: VirglState) (ctxId: uint32) (resId: uin
         elif findAttachSlot s.Contexts.[ci] resId < 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, ci, -1
         else VIRTIO_GPU_RESP_OK_NODATA, ci, ri
 
+// Drop the guest IOVA snapshot and its quota charge, never the host pixels.
+let private releaseBacking (s: VirglState) (r: VirglResource) : unit =
+    s.HostBytes <- s.HostBytes - int64 r.Backing.Length * 8L
+    r.Backing <- Array.zeroCreate<int64> 0
+    r.BackingBytes <- 0L
+
+let private clearResource (s: VirglState) (r: VirglResource) : unit =
+    releaseBacking s r
+    s.HostBytes <- s.HostBytes - r.TotalBytes
+    s.ActiveResources <- s.ActiveResources - 1
+    r.InUse <- false
+    r.Id <- 0u
+    r.Target <- 0
+    r.Format <- 0
+    r.Bind <- 0u
+    r.Width <- 0
+    r.Height <- 0
+    r.Depth <- 0
+    r.ArraySize <- 0
+    r.LastLevel <- 0
+    r.NrSamples <- 0u
+    r.Flags <- 0u
+    r.TotalBytes <- 0L
+    r.Pixels <- Array.zeroCreate<byte> 0
+    r.Gen <- 0u
+    r.Dirty <- false
+    r.Rendered <- false
+    r.Lease <- 0u
+
+// ============================================================================
+// Delegated execution: the VGW1 exchange with one private worker
+//
+// The handlers below call the worker after validation and before they commit,
+// so a refusal has no local effect. Anything but an exact success or refusal
+// retires the state for good, and so does a refused OPEN: it is always the first
+// message of its epoch and never repeated. The worker never sees guest addresses,
+// and no DMA scope is open during an exchange.
+// ============================================================================
+
+let private VGW_MAGIC = 0x31574756u
+let private VGW_OPEN = 1u
+let private VGW_ATTACH = 2u
+let private VGW_WRITE = 3u
+let private VGW_SUBMIT = 4u
+let private VGW_READ = 5u
+let private VGW_DETACH = 6u
+let private VGW_CLOSE = 7u
+let private VGW_PRESENT = 8u
+let private VGW_HDR_SIZE = 32
+let private VGW_REPLY_SIZE = 36
+// The worker's name for the only context. Guest context ids stay here.
+let private VGW_CTX = 1u
+let private delegatedMaxTexture = 8UL * 1024UL * 1024UL
+let private delegatedMaxBuffer = 4u * 1024u * 1024u
+
+let isDelegated (s: VirglState) : bool =
+    match s.Delegate with
+    | Some _ -> true
+    | None -> false
+
+let private writeWorkerHeader (d: VirglDelegate) (op: uint32) (id: uint32) (gen: uint32) (packet: byte[]) : unit =
+    writeU32Le packet 0 VGW_MAGIC
+    writeU32Le packet 4 op
+    writeU32Le packet 8 d.Epoch
+    writeU32Le packet 12 d.Seq
+    writeU32Le packet 16 VGW_CTX
+    writeU32Le packet 20 id
+    writeU32Le packet 24 gen
+    writeU32Le packet 28 (uint32 (packet.Length - VGW_HDR_SIZE))
+
+// Final and idempotent. CLOSE is attempted only while no exchange or command is
+// in progress; its answer cannot matter, since the revocation follows anyway.
+let retireDelegated (s: VirglState) : unit =
+    match s.Delegate with
+    | None -> ()
+    | Some d ->
+        if not d.Retired then
+            d.Retired <- true
+            let close = not d.Busy && s.ActiveContexts > 0 && d.Epoch <> 0u && d.Seq <> 0u
+            let mutable i = 0
+            while i < s.Resources.Length do
+                if s.Resources.[i].InUse then clearResource s s.Resources.[i]
+                i <- i + 1
+            let mutable j = 0
+            while j < s.Contexts.Length do
+                resetContextSlot s.Contexts.[j]
+                j <- j + 1
+            s.ActiveContexts <- 0
+            s.ActiveResources <- 0
+            s.HostBytes <- 0L
+            if close then
+                let packet = Array.zeroCreate<byte> VGW_HDR_SIZE
+                writeWorkerHeader d VGW_CLOSE 0u 0u packet
+                d.Exchange packet |> ignore
+            d.Revoke ()
+
+// The transport must be private to this state. Epoch 0 yields a retired state.
+let createDelegatedState (initialEpoch: uint32) (exchange: byte[] -> byte[] option) (revoke: unit -> unit) : VirglState =
+    let limits = { defaultLimits with MaxContexts = 1; MaxObjectsPerCtx = 0 }
+    let d =
+        { Exchange = exchange
+          Revoke = revoke
+          Epoch = initialEpoch
+          Seq = 1u
+          NextGen = 1u
+          Busy = false
+          Retired = false }
+    let s = { createStateWithLimits limits with Delegate = Some d }
+    if initialEpoch = 0u then retireDelegated s
+    s
+
+// packet has room for the header before its payload. On OK the reply is exactly
+// framed and holds resultBytes of results, or for SUBMIT at most that many in
+// whole pairs. After any other code but INVALID_PARAMETER the state is retired.
+let private workerCall
+    (s: VirglState) (op: uint32) (id: uint32) (gen: uint32) (packet: byte[]) (resultBytes: int) : int * byte[] =
+    match s.Delegate with
+    | None -> VIRTIO_GPU_RESP_ERR_UNSPEC, packet
+    | Some d ->
+        if d.Retired || d.Epoch = 0u || d.Seq = 0u then
+            retireDelegated s
+            VIRTIO_GPU_RESP_ERR_UNSPEC, packet
+        else
+            writeWorkerHeader d op id gen packet
+            match d.Exchange packet with
+            | None ->
+                retireDelegated s
+                VIRTIO_GPU_RESP_ERR_UNSPEC, packet
+            | Some reply ->
+                let results = reply.Length - VGW_REPLY_SIZE
+                // Retired here means that this answer is stale.
+                let framed =
+                    not d.Retired && results >= 0
+                    && readU32Le reply 0 = VGW_MAGIC
+                    && readU32Le reply 4 = op
+                    && readU32Le reply 8 = d.Epoch
+                    && readU32Le reply 12 = d.Seq
+                    && readU32Le reply 16 = VGW_CTX
+                    && readU32Le reply 20 = id
+                    && readU32Le reply 24 = gen
+                    && readU32Le reply 28 = uint32 (reply.Length - VGW_HDR_SIZE)
+                let status = if framed then readU32Le reply VGW_HDR_SIZE else 2u
+                let sized =
+                    if op = VGW_SUBMIT then results <= resultBytes && (results &&& 7) = 0
+                    else results = resultBytes
+                if status = 0u && sized then
+                    d.Seq <- d.Seq + 1u
+                    VIRTIO_GPU_RESP_OK_NODATA, reply
+                elif status = 1u && results = 0 && op <> VGW_OPEN then
+                    d.Seq <- d.Seq + 1u
+                    VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, reply
+                else
+                    retireDelegated s
+                    VIRTIO_GPU_RESP_ERR_UNSPEC, reply
+
+// A call without payload or results. The local engine has nobody to ask.
+let private workerNotify (s: VirglState) (op: uint32) (id: uint32) (gen: uint32) : int =
+    if not (isDelegated s) then VIRTIO_GPU_RESP_OK_NODATA
+    else
+        let rc, _ = workerCall s op id gen (Array.zeroCreate<byte> VGW_HDR_SIZE) 0
+        rc
+
+let private workerAttach (s: VirglState) (r: VirglResource) : int =
+    match s.Delegate with
+    | None -> VIRTIO_GPU_RESP_OK_NODATA
+    | Some d ->
+        let gen = d.NextGen
+        if gen = 0u then
+            retireDelegated s
+            VIRTIO_GPU_RESP_ERR_UNSPEC
+        else
+            // Spent even if the worker refuses: a generation is never sent twice.
+            d.NextGen <- gen + 1u
+            let snapshot = if r.Gen = 0u then 0 else r.Pixels.Length
+            let packet = Array.zeroCreate<byte> (VGW_HDR_SIZE + 40 + snapshot)
+            writeU32Le packet 32 (uint32 r.Target)
+            writeU32Le packet 36 (uint32 r.Format)
+            writeU32Le packet 40 r.Bind
+            writeU32Le packet 44 (uint32 r.Width)
+            writeU32Le packet 48 (uint32 r.Height)
+            writeU32Le packet 52 (uint32 r.Depth)
+            writeU32Le packet 56 (uint32 r.ArraySize)
+            writeU32Le packet 60 (uint32 r.LastLevel)
+            writeU32Le packet 64 r.NrSamples
+            writeU32Le packet 68 r.Flags
+            copyBytes r.Pixels 0 packet 72 snapshot
+            let rc, _ = workerCall s VGW_ATTACH r.Id gen packet 0
+            if rc = VIRTIO_GPU_RESP_OK_NODATA then
+                r.Gen <- gen
+                r.Dirty <- false
+                r.Rendered <- false
+                r.Lease <- 0u
+            rc
+
+// Bring the shadow up to date. Never dirty under the local engine.
+let private syncShadow (s: VirglState) (r: VirglResource) : int =
+    if not r.Dirty then VIRTIO_GPU_RESP_OK_NODATA
+    else
+        let size = r.Pixels.Length
+        let rc, reply = workerCall s VGW_READ r.Id r.Gen (Array.zeroCreate<byte> VGW_HDR_SIZE) size
+        if rc = VIRTIO_GPU_RESP_OK_NODATA then
+            copyBytes reply VGW_REPLY_SIZE r.Pixels 0 size
+            r.Dirty <- false
+        rc
+
+// req is a complete, exactly framed SUBMIT_3D request. Its stream is opaque.
+let private workerSubmit (s: VirglState) (ctxId: uint32) (req: byte[]) : int =
+    let ci = findCtxIdx s ctxId
+    if ci < 0 then VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
+    else
+        let packet = Array.zeroCreate<byte> req.Length
+        copyBytes req VIRTIO_GPU_SUBMIT_3D_HDR_SIZE packet VGW_HDR_SIZE (req.Length - VGW_HDR_SIZE)
+        let rc, reply = workerCall s VGW_SUBMIT 0u 0u packet (s.Limits.MaxResources * 8)
+        if rc <> VIRTIO_GPU_RESP_OK_NODATA then rc
+        else
+            // Check every reported target before marking any.
+            let count = (reply.Length - VGW_REPLY_SIZE) / 8
+            let mutable ok = true
+            let mutable i = 0
+            while i < count && ok do
+                let id = readU32Le reply (VGW_REPLY_SIZE + i * 8)
+                let ri = findResIdx s id
+                if ri < 0 || findAttachSlot s.Contexts.[ci] id < 0 then ok <- false
+                else
+                    let r = s.Resources.[ri]
+                    ok <- r.Target = PIPE_TEXTURE_2D && (r.Bind &&& 2u) <> 0u
+                          && readU32Le reply (VGW_REPLY_SIZE + i * 8 + 4) = r.Gen
+                    let mutable j = 0
+                    while j < i && ok do
+                        if readU32Le reply (VGW_REPLY_SIZE + j * 8) = id then ok <- false
+                        j <- j + 1
+                i <- i + 1
+            if not ok then
+                retireDelegated s
+                VIRTIO_GPU_RESP_ERR_UNSPEC
+            else
+                let mutable k = 0
+                while k < count do
+                    let r = s.Resources.[findResIdx s (readU32Le reply (VGW_REPLY_SIZE + k * 8))]
+                    r.Dirty <- true
+                    r.Rendered <- true
+                    r.Lease <- 0u
+                    k <- k + 1
+                VIRTIO_GPU_RESP_OK_NODATA
+
+let private delegatedShapeOk (target: uint32) (format: uint32) (bind: uint32) (width: uint32) (height: uint32) : bool =
+    if target = uint32 PIPE_TEXTURE_2D then
+        format = uint32 VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM && (bind = 2u || bind = 8u || bind = 10u)
+        && uint64 width * uint64 height <= delegatedMaxTexture / 4UL
+    else target = uint32 PIPE_BUFFER && format = 64u && bind = 16u && width <= delegatedMaxBuffer
+
 // ============================================================================
 // Control command handlers
 // ============================================================================
 
-let handleCtxCreate (s: VirglState) (ctxId: uint32) (contextInit: uint32) (debugName: string) : int =
+let private handleCtxCreate (s: VirglState) (ctxId: uint32) (contextInit: uint32) (debugName: string) : int =
     if ctxId = 0u || findCtxIdx s ctxId >= 0 then VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
     // The emulated device negotiates VIRGL only, not CONTEXT_INIT.
     elif contextInit <> 0u then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
@@ -1009,24 +1283,40 @@ let handleCtxCreate (s: VirglState) (ctxId: uint32) (contextInit: uint32) (debug
         let slot = findFreeCtxIdx s
         if slot < 0 then VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY
         else
-            let c = s.Contexts.[slot]
-            resetContextSlot c
-            c.InUse <- true
-            c.CtxId <- ctxId
-            c.ContextInit <- contextInit
-            c.DebugName <- debugName
-            s.ActiveContexts <- s.ActiveContexts + 1
-            VIRTIO_GPU_RESP_OK_NODATA
+            let rc = workerNotify s VGW_OPEN 0u 0u
+            if rc = VIRTIO_GPU_RESP_OK_NODATA then
+                let c = s.Contexts.[slot]
+                resetContextSlot c
+                c.InUse <- true
+                c.CtxId <- ctxId
+                c.ContextInit <- contextInit
+                c.DebugName <- debugName
+                s.ActiveContexts <- s.ActiveContexts + 1
+            rc
 
-let handleCtxDestroy (s: VirglState) (ctxId: uint32) : int =
+let private handleCtxDestroy (s: VirglState) (ctxId: uint32) : int =
     let ci = findCtxIdx s ctxId
     if ci < 0 then VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
     else
-        resetContextSlot s.Contexts.[ci]
-        s.ActiveContexts <- s.ActiveContexts - 1
-        VIRTIO_GPU_RESP_OK_NODATA
+        // The resources outlive the context, so fetch what only the worker has.
+        let mutable rc = VIRTIO_GPU_RESP_OK_NODATA
+        let mutable i = 0
+        while i < s.Resources.Length && rc = VIRTIO_GPU_RESP_OK_NODATA do
+            rc <- syncShadow s s.Resources.[i]
+            i <- i + 1
+        if rc = VIRTIO_GPU_RESP_OK_NODATA then rc <- workerNotify s VGW_CLOSE 0u 0u
+        if rc = VIRTIO_GPU_RESP_OK_NODATA then
+            resetContextSlot s.Contexts.[ci]
+            s.ActiveContexts <- s.ActiveContexts - 1
+            match s.Delegate with
+            | None -> ()
+            | Some d ->
+                // Wraps to 0, which refuses the next OPEN.
+                d.Epoch <- d.Epoch + 1u
+                d.Seq <- 1u
+        rc
 
-let handleCtxAttachResource (s: VirglState) (ctxId: uint32) (resId: uint32) : int =
+let private handleCtxAttachResource (s: VirglState) (ctxId: uint32) (resId: uint32) : int =
     let ci = findCtxIdx s ctxId
     if ci < 0 then VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
     else
@@ -1039,22 +1329,32 @@ let handleCtxAttachResource (s: VirglState) (ctxId: uint32) (resId: uint32) : in
                 let free = findAttachSlot c 0u
                 if free < 0 then VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY
                 else
-                    c.Attached.[free] <- resId
-                    VIRTIO_GPU_RESP_OK_NODATA
+                    let rc = workerAttach s s.Resources.[ri]
+                    if rc = VIRTIO_GPU_RESP_OK_NODATA then c.Attached.[free] <- resId
+                    rc
 
-let handleCtxDetachResource (s: VirglState) (ctxId: uint32) (resId: uint32) : int =
+let private handleCtxDetachResource (s: VirglState) (ctxId: uint32) (resId: uint32) : int =
     let ci = findCtxIdx s ctxId
     if ci < 0 then VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
     else
         let c = s.Contexts.[ci]
         let slot = findAttachSlot c resId
-        if slot < 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+        let ri = findResIdx s resId
+        // Id 0 matches a free slot. The local engine has always accepted that.
+        if slot < 0 || (ri < 0 && isDelegated s) then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
         else
-            detachResourceObjectsFromContext c resId
-            c.Attached.[slot] <- 0u
-            VIRTIO_GPU_RESP_OK_NODATA
+            let rc =
+                if ri < 0 then VIRTIO_GPU_RESP_OK_NODATA
+                else
+                    let r = s.Resources.[ri]
+                    let synced = syncShadow s r
+                    if synced <> VIRTIO_GPU_RESP_OK_NODATA then synced else workerNotify s VGW_DETACH resId r.Gen
+            if rc = VIRTIO_GPU_RESP_OK_NODATA then
+                detachResourceObjectsFromContext c resId
+                c.Attached.[slot] <- 0u
+            rc
 
-let handleResourceCreate3D
+let private handleResourceCreate3D
     (s: VirglState)
     (resId: uint32)
     (target: uint32)
@@ -1071,6 +1371,9 @@ let handleResourceCreate3D
     (sharedBytes: int64)
     : int =
     if resId = 0u || findResIdx s resId >= 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+    elif isDelegated s
+         && not (delegatedShapeOk target format bind width height && lastLevel = 0u && nrSamples = 0u && flags = 0u) then
+        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     elif target > uint32 PIPE_TEXTURE_CUBE_ARRAY then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     elif target = uint32 PIPE_BUFFER && format <> 64u then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     elif target <> uint32 PIPE_BUFFER && not (isFormatSupported (int format)) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
@@ -1140,15 +1443,11 @@ let handleResourceCreate3D
                     s.HostBytes <- s.HostBytes + totalBytes
                     VIRTIO_GPU_RESP_OK_NODATA
 
-// Drop the guest IOVA snapshot and its quota charge, never the host pixels.
-let private releaseBacking (s: VirglState) (r: VirglResource) : unit =
-    s.HostBytes <- s.HostBytes - int64 r.Backing.Length * 8L
-    r.Backing <- Array.zeroCreate<int64> 0
-    r.BackingBytes <- 0L
-
 // The control queue lost its DMA view. IOVAs checked under the old one must
-// not be used under its replacement; the guest has to attach again.
+// not be used under its replacement; the guest has to attach again. A delegated
+// state is retired instead: its worker's authority ends with the queue.
 let dropAllBacking (s: VirglState) : unit =
+    retireDelegated s
     let mutable i = 0
     while i < s.Resources.Length do
         releaseBacking s s.Resources.[i]
@@ -1211,37 +1510,26 @@ let private detachBacking (s: VirglState) (resId: uint32) : int =
         releaseBacking s s.Resources.[ri]
         VIRTIO_GPU_RESP_OK_NODATA
 
-let handleResourceUnref (s: VirglState) (resId: uint32) : int =
+let private handleResourceUnref (s: VirglState) (resId: uint32) : int =
     let ri = findResIdx s resId
     if ri < 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
     else
-        let mutable ci = 0
-        while ci < s.Contexts.Length do
-            let c = s.Contexts.[ci]
-            if c.InUse then
-                detachResourceObjectsFromContext c resId
-                let slot = findAttachSlot c resId
-                if slot >= 0 then c.Attached.[slot] <- 0u
-            ci <- ci + 1
         let r = s.Resources.[ri]
-        releaseBacking s r
-        s.HostBytes <- s.HostBytes - r.TotalBytes
-        s.ActiveResources <- s.ActiveResources - 1
-        r.InUse <- false
-        r.Id <- 0u
-        r.Target <- 0
-        r.Format <- 0
-        r.Bind <- 0u
-        r.Width <- 0
-        r.Height <- 0
-        r.Depth <- 0
-        r.ArraySize <- 0
-        r.LastLevel <- 0
-        r.NrSamples <- 0u
-        r.Flags <- 0u
-        r.TotalBytes <- 0L
-        r.Pixels <- Array.zeroCreate<byte> 0
-        VIRTIO_GPU_RESP_OK_NODATA
+        // Gen is nonzero only in delegated mode, which has a single context.
+        let rc =
+            if r.Gen <> 0u && findAttachSlot s.Contexts.[0] resId >= 0 then workerNotify s VGW_DETACH resId r.Gen
+            else VIRTIO_GPU_RESP_OK_NODATA
+        if rc = VIRTIO_GPU_RESP_OK_NODATA then
+            let mutable ci = 0
+            while ci < s.Contexts.Length do
+                let c = s.Contexts.[ci]
+                if c.InUse then
+                    detachResourceObjectsFromContext c resId
+                    let slot = findAttachSlot c resId
+                    if slot >= 0 then c.Attached.[slot] <- 0u
+                ci <- ci + 1
+            clearResource s r
+        rc
 
 // Yield (IOVA, pixel offset, length) for layers x rows runs of run bytes.
 // The caller proved that every run lies inside the backing and the pixels.
@@ -1281,6 +1569,50 @@ let private walkBacking
             y <- y + 1
         z <- z + 1
     ok
+
+// Gather one validated upload box straight into its WRITE packet, and publish it
+// to the shadow only once the worker has it. Delegated resources have one layer.
+let private workerWrite
+    (s: VirglState)
+    (dma: VirglDma)
+    (r: VirglResource)
+    (box: VirglBox)
+    (guestStart: int64)
+    (rowBytes: int)
+    (rowStride: int64)
+    (hostStart: int)
+    (hostRow: int)
+    : int =
+    let rows = int box.H
+    let whole = rowBytes = hostRow && rows = r.Height
+    // Pixels outside a partial box must not be lost with the dirty mark.
+    let synced = if whole then VIRTIO_GPU_RESP_OK_NODATA else syncShadow s r
+    if synced <> VIRTIO_GPU_RESP_OK_NODATA then synced
+    else
+        let data = VGW_HDR_SIZE + 16
+        let packet = Array.zeroCreate<byte> (data + rowBytes * rows)
+        writeU32Le packet 32 box.X
+        writeU32Le packet 36 box.Y
+        writeU32Le packet 40 box.W
+        writeU32Le packet 44 box.H
+        let joined = rows = 1 || rowStride = int64 rowBytes
+        let run = if joined then rowBytes * rows else rowBytes
+        let runs = if joined then 1 else rows
+        let pairs = r.Backing
+        let walk (visit: int64 -> int -> int -> bool) : bool =
+            walkBacking pairs guestStart rowStride 0L data rowBytes 0 run runs 1 visit
+        if not (dma.Transfer true packet walk) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+        else
+            let rc, _ = workerCall s VGW_WRITE r.Id r.Gen packet 0
+            if rc = VIRTIO_GPU_RESP_OK_NODATA then
+                let mutable y = 0
+                while y < rows do
+                    copyBytes packet (data + y * rowBytes) r.Pixels (hostStart + y * hostRow) rowBytes
+                    y <- y + 1
+                r.Dirty <- false
+                r.Rendered <- false
+                r.Lease <- 0u
+            rc
 
 let private transfer3D
     (s: VirglState)
@@ -1326,12 +1658,18 @@ let private transfer3D
                         else rowBytes
                     let rows = if joinRows then 1 else bh
                     let layers = if joinSlices then 1 else bd
-                    let pairs = r.Backing
                     let guestStart = int64 offset
-                    let walk (visit: int64 -> int -> int -> bool) : bool =
-                        walkBacking pairs guestStart rowStride sliceStride hostStart hostRow hostSlice run rows layers visit
-                    if dma.Transfer toHost r.Pixels walk then VIRTIO_GPU_RESP_OK_NODATA
-                    else VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+                    if toHost && isDelegated s then
+                        workerWrite s dma r box guestStart rowBytes rowStride hostStart hostRow
+                    else
+                        let synced = syncShadow s r
+                        if synced <> VIRTIO_GPU_RESP_OK_NODATA then synced
+                        else
+                            let pairs = r.Backing
+                            let walk (visit: int64 -> int -> int -> bool) : bool =
+                                walkBacking pairs guestStart rowStride sliceStride hostStart hostRow hostSlice run rows layers visit
+                            if dma.Transfer toHost r.Pixels walk then VIRTIO_GPU_RESP_OK_NODATA
+                            else VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
 
 // ============================================================================
 // Virgl3D command stream validator & software executor (SUBMIT_3D)
@@ -1863,7 +2201,7 @@ let private execBlit (s: VirglState) (c: VirglContext) (words: uint32[]) (p: int
                             z <- z + 1
                         VIRTIO_GPU_RESP_OK_NODATA
 
-let handleSubmit3D (s: VirglState) (ctxId: uint32) (words: uint32[]) : int =
+let private handleSubmit3D (s: VirglState) (ctxId: uint32) (words: uint32[]) : int =
     let ci = findCtxIdx s ctxId
     if ci < 0 then VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID
     elif int64 words.Length * 4L > int64 s.Limits.MaxCmdBufBytes then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
@@ -1946,7 +2284,7 @@ let routeResource (cmd: int) (resId: uint32) (owned2D: bool) (virgl: VirglState 
 // Top-level Virtio-GPU 3D wire dispatcher
 // ============================================================================
 
-let processControl (s: VirglState) (req: byte[]) (dma: VirglDma option) : byte[] =
+let private dispatchControl (s: VirglState) (req: byte[]) (dma: VirglDma option) : byte[] =
     match decodeCtrlHdr req 0 with
     | None ->
         let out = Array.zeroCreate<byte> VIRTIO_GPU_HDR_SIZE
@@ -2050,8 +2388,13 @@ let processControl (s: VirglState) (req: byte[]) (dma: VirglDma option) : byte[]
         elif cmd = VIRTIO_GPU_CMD_SUBMIT_3D && req.Length >= VIRTIO_GPU_SUBMIT_3D_HDR_SIZE then
             let size = readU32Le req 24
             let avail = uint64 (req.Length - VIRTIO_GPU_SUBMIT_3D_HDR_SIZE)
-            if (size &&& 3u) <> 0u || uint64 size > avail || uint64 size > uint64 s.Limits.MaxCmdBufBytes then
+            let delegated = isDelegated s
+            if (size &&& 3u) <> 0u || uint64 size > avail || uint64 size > uint64 s.Limits.MaxCmdBufBytes
+               || (delegated && (size = 0u || uint64 size <> avail)) then
                 makeRespHdr hdr VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER 0
+            elif delegated then
+                let rc = workerSubmit s hdr.CtxId req
+                makeRespHdr hdr rc 0
             else
                 let wordCount = int (size >>> 2)
                 let words = Array.zeroCreate<uint32> wordCount
@@ -2063,6 +2406,53 @@ let processControl (s: VirglState) (req: byte[]) (dma: VirglDma option) : byte[]
                 makeRespHdr hdr rc 0
         else
             makeRespHdr hdr VIRTIO_GPU_RESP_ERR_UNSPEC 0
+
+// The one entry for guest commands. A delegated state runs one at a time, to
+// its end, and never falls back to the local engine.
+let processControl (s: VirglState) (req: byte[]) (dma: VirglDma option) : byte[] =
+    match s.Delegate with
+    | None -> dispatchControl s req dma
+    | Some d ->
+        match decodeCtrlHdr req 0 with
+        | None -> dispatchControl s req dma // refuses the short header
+        | Some hdr ->
+            let cmd = int hdr.Type
+            if d.Retired || d.Busy then makeRespHdr hdr VIRTIO_GPU_RESP_ERR_UNSPEC 0
+            elif hdr.Flags > VIRTIO_GPU_FLAG_FENCE || hdr.RingIdx <> 0uy
+                 || cmd = VIRTIO_GPU_CMD_GET_CAPSET_INFO || cmd = VIRTIO_GPU_CMD_GET_CAPSET then
+                makeRespHdr hdr VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER 0
+            else
+                d.Busy <- true
+                let resp = dispatchControl s req dma
+                d.Busy <- false
+                if d.Retired then makeRespHdr hdr VIRTIO_GPU_RESP_ERR_UNSPEC 0 else resp
+
+// Export the last render of an attached texture as a broker lease. Later calls
+// return the same lease until a draw replaces it; a write leaves none to give.
+let presentDelegated (s: VirglState) (ctxId: uint32) (resId: uint32) : uint32 option =
+    match s.Delegate with
+    | None -> None
+    | Some d ->
+        if d.Retired || d.Busy then None
+        else
+            let found, _, ri = requireCtxAndAttachedRes s ctxId resId
+            if found <> VIRTIO_GPU_RESP_OK_NODATA || not s.Resources.[ri].Rendered then None
+            else
+                let r = s.Resources.[ri]
+                if r.Lease = 0u then
+                    d.Busy <- true
+                    // The export may give the image away, so keep its pixels first.
+                    if syncShadow s r = VIRTIO_GPU_RESP_OK_NODATA then
+                        let rc, reply = workerCall s VGW_PRESENT resId r.Gen (Array.zeroCreate<byte> VGW_HDR_SIZE) 12
+                        if rc = VIRTIO_GPU_RESP_OK_NODATA then
+                            let lease = readU32Le reply VGW_REPLY_SIZE
+                            if lease = 0u || lease > 0x7FFFFFFFu
+                               || readU32Le reply (VGW_REPLY_SIZE + 4) <> uint32 r.Width
+                               || readU32Le reply (VGW_REPLY_SIZE + 8) <> uint32 r.Height then retireDelegated s
+                            else r.Lease <- lease
+                    d.Busy <- false
+                // Retirement cleared the lease with the resource.
+                if r.Lease = 0u then None else Some r.Lease
 
 // ============================================================================
 // Read-only inspection helpers
