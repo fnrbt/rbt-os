@@ -2,7 +2,7 @@
 
 Central outline for `rbt-os` documentation. Design chapters come first; usage and developer guides will be filled in as interfaces stabilize.
 
-**Architecture paths:** [Syscall broker](#syscall-broker) · [Recursive environments](#recursive-environments) · [Immutable releases](#immutable-releases) · [Block libraries](#block-libraries) · [Text input and IME](native-apps-and-graphics.md#text-input-and-ime) · [Rendering](#rendering) · [NT execution](#nt-execution). Each distinguishes working interfaces from planned extensions.
+**Architecture paths:** [Syscall broker](#syscall-broker) · [Recursive environments](#recursive-environments) · [Immutable releases](#immutable-releases) · [Block libraries](#block-libraries) · [Shared libraries](#shared-libraries) · [Text input and IME](native-apps-and-graphics.md#text-input-and-ime) · [Rendering](#rendering) · [NT execution](#nt-execution). Each distinguishes working interfaces from planned extensions.
 
 ---
 
@@ -117,6 +117,16 @@ A **capability** determines which blocks a caller may access. A **library** dete
 - [docker-vm-and-ports.md](docker-vm-and-ports.md) — capability-scoped dedicated Linux Docker VM (`virtio-vsock` / `virtio-fs` / `BlockLease`) and 10-runtime port strategy matrix.
 - [linux-compartments-and-flatpak.md](linux-compartments-and-flatpak.md) — `LinuxRun/1` Linux service VM (Podman + Flatpak), persistent/ephemeral `HvCow` compartments, read-only `Packages/1` `/nix/store` closures, and forced SSD title bars over `RWL1` `virtio-vsock`. Its Linux Manager UI is replaced by [Machines](#machines).
 
+### Shared libraries
+
+F# can build native libraries with the platform C ABI: SysV ELF `.so` and Win64 PE `.dll` equally. Callers need no F# runtime, but this is not automatically full .NET. Keep managed objects internal. Export scalars or opaque handles with a release function, never managed pointers.
+
+- **Working today:** `rbtc --shared` with a heap keeps private runtime state in `.bss` per loaded module instance, not per `dlopen` handle. The first managed entry initializes it, not the first allocation. Calls are serialized and recursive entry traps. Examples, not platform limits: an [ELF host test](../user/win/winhttp/tests/native/run.sh) with a heap and [Win64 client DLLs](../user/win/build-client.sh) with `--no-heap`.
+- **Design target, not guaranteed today:** ordinary F# state under a moving GC, with roots preserved across callbacks and reentry. The heap starts on first allocation, and heap-free exports stay cheap even in mixed modules.
+- **Bulk data in one process:** borrow a stable native or arena pointer plus length. State read/write access and lifetime, normally the call only.
+- **Bulk data across isolation:** use [OsChan](../os/chan.fs) with SHM or `FrozenBuf` grants, or a single-producer/single-consumer descriptor and lease protocol such as [RingLink](../os/ring_link.fs). Never send raw pointers or GC arrays. Pass a bounded, grant-relative offset and length; the receiver validates bounds and rights. Release after consumption, before reuse.
+- **Copies:** produce and consume in place where possible. Not every path is zero-copy: RingLink snapshots bulk sidecars.
+
 ## 6. Graphics, Compositor, Input, Audio & Media
 - [home-protocol.md](home-protocol.md) — `Package` → `Profile` → `Instance` model, `AppManager/1` capability (what makes an app a Home; wrapping/attenuating/private app trees), and `DesktopHome` / recursive `MobileHome` symmetry.
 - [native-apps-and-graphics.md](native-apps-and-graphics.md) — native F# apps, Home/nested desktops, recursive graphics, display vs. render grants.
@@ -147,7 +157,7 @@ A window grants presentation to a surface, not control of the display. [Render](
 
 ### NT execution
 
-Keep ReactOS's loader, RTL, object manager and handle semantics in a [ring-3 executive](../harness/nt-host/engine/). RBT controls address spaces and the grants behind external resources. A DLL adapter alone is not an isolation boundary.
+Keep ReactOS's loader, RTL, object manager and handle semantics in a [ring-3 executive](../harness/nt-host/engine/). RBT controls address spaces and the grants behind external resources. A DLL adapter alone is not an isolation boundary; see [Shared libraries](#shared-libraries) for its ABI and data rules.
 
 - **Split desktop:** the [Crysis launcher](../scripts/crysis.py) selects `--desktop` with `RBT_NT_SPLIT=1` and no trusted fallback. Calls within the application's DLLs stay local. NT and GUI service calls trap to the [syscall broker](#syscall-broker). The host gives the [executive](../harness/nt-host/engine/split_desktop.inc) the stopped thread's registers and ticket. The executive checks the request and returns the result by resuming the thread with that ticket.
 - **Private GPU calls:** the [desktop D3D adapter](../user/win/d3d9/rbt_submit_desktop.c) submits command batches, not a syscall per draw. Submission and readback still trap. The [executive forwards](../harness/nt-host/engine/rbtcap.c) the ticket so RBT can check the original caller's buffers and window before returning the result.
