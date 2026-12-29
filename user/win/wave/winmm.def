@@ -1,11 +1,21 @@
 LIBRARY winmm.dll
 EXPORTS
+    mciSendCommandA
     timeBeginPeriod
     timeEndPeriod
     timeGetDevCaps
     timeGetTime
     timeKillEvent
     timeSetEvent
+    waveInAddBuffer
+    waveInClose
+    waveInGetDevCapsA
+    waveInGetNumDevs
+    waveInOpen
+    waveInPrepareHeader
+    waveInReset
+    waveInStart
+    waveInUnprepareHeader
     waveOutClose
     waveOutGetDevCapsA
     waveOutGetDevCapsW

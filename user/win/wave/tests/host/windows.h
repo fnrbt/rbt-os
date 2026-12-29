@@ -13,6 +13,8 @@ typedef uint32_t DWORD, UINT, *LPDWORD;
 typedef uintptr_t DWORD_PTR, UINT_PTR;
 typedef wchar_t WCHAR;
 typedef const WCHAR *LPCWSTR;
+typedef char *LPSTR;
+typedef const char *LPCSTR;
 typedef void *HANDLE, *HMODULE, *HINSTANCE, *LPVOID;
 typedef DWORD (*LPTHREAD_START_ROUTINE)(LPVOID);
 typedef pthread_mutex_t CRITICAL_SECTION;

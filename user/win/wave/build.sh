@@ -17,7 +17,7 @@ rbtc=${rbtc:-$PWD/../../../../rbt-compiler-shared/rbtc/bin/Debug/net10.0/rbtc}
 # tables stay: the desktop's loader accepts them, and callbacks unwind through this DLL.
 sdk=$(zig env | python3 -c 'import json,sys; print(json.load(sys.stdin)["lib_dir"])')/libc/include
 # The SDK declares these functions as imports; this DLL defines them.
-for source in winmm timer; do
+for source in winmm timer wavein mci; do
     clang --target=x86_64-w64-windows-gnu -ffreestanding -fno-stack-protector -O2 -std=c23 -fms-extensions \
         -Wall -Wextra -Werror -Wno-inconsistent-dllimport \
         -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
@@ -28,5 +28,5 @@ done
 llvm-dlltool -m i386:x86-64 -D kernel32.dll -d kernel32.def -l "$work/kernel32.lib"
 lld-link /dll /machine:x64 /subsystem:windows /nodefaultlib /dynamicbase /nxcompat /timestamp:0 \
     /entry:WinmmMain /def:winmm.def /out:"$work/winmm.dll" /implib:"$work/winmm.lib" \
-    "$work/winmm.obj" "$work/timer.obj" "$work/wave.obj" "$work/kernel32.lib"
+    "$work"/{winmm,timer,wavein,mci,wave}.obj "$work/kernel32.lib"
 mv "$work"/winmm.{dll,lib} "$out/"
