@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Test nt_game_media.py with an independent reader: test_nt_game_media.py CONSUMER [unittest args]."""
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import hashlib
 import os
@@ -50,6 +51,8 @@ FILES = {
 DIRECTORIES = {'Game', 'Game/Levels', 'Game/Levels/Island', 'Game/Mods'}
 PROFILE_PATHS = ('Documents', 'AppData', 'AppData/Local', 'AppData/Roaming', 'Temp')
 BENCHMARK_LOG = 'Game/Levels/island/benchmark_gpu.log'
+STATE_FILE = 'Hives/game-profile.state'
+IMPORTING, COMPLETE = 1, 2
 
 
 def make_install(root):
@@ -76,6 +79,10 @@ def read(fd, sector, size=SECTOR):
 
 def trailer(legacy, blocks):
     return (b'RBTNTFS1' + legacy.to_bytes(8, 'little') + blocks.to_bytes(8, 'little')).ljust(SECTOR, b'\0')
+
+
+def import_record(state, slot=0, source=0x1234567890abcdef, magic=b'RBTGPIM1'):
+    return struct.pack('<8sIIQ', magic, state, slot, source)
 
 
 def patch(image, sector, data):
@@ -268,7 +275,7 @@ class BenchmarkImage(Image):
         self.assertNotEqual(before.pop('profile'), after.pop('profile'),
                             'consumer did not mutate the profile, so isolation was not exercised')
         self.assertEqual(before, after)
-        # Nothing has been migrated, so P: is still the legacy volume.
+        # The OS has not imported anything, so P: is still the legacy volume.
         self.assertEqual(nt_game_media.read_profile(self.image, BENCHMARK_LOG), b'fresh')
 
 
@@ -363,7 +370,7 @@ class LegacyProfileReader(unittest.TestCase):
                     self.read()
 
 
-# Creates files (PATH=HEX) and directories (PATH) as the OS does: IMAGE OFFSET BLOCKS ITEM...
+# Creates files (PATH=HEX) and directories (PATH) as the OS does: OFFSET BLOCKS (IMAGE ITEM... :)...
 SEED = '''
 #load {sources}
 open System
@@ -376,10 +383,10 @@ let ok (result: Result<'a, VfsScope.ScopeError>) : 'a =
     | Error error -> failwithf "%A" error
 
 let args : string[] = fsi.CommandLineArgs
-let stream = new FileStream (args.[1], FileMode.Open, FileAccess.ReadWrite)
-let offset = Int64.Parse (args.[2])
-let device : BlockClient.Device =
-    {{ Capacity = Int64.Parse (args.[3])
+let offset = Int64.Parse (args.[1])
+let blocks = Int64.Parse (args.[2])
+let device (stream: FileStream) : BlockClient.Device =
+    {{ Capacity = blocks
       BlockSize = 4096
       Writable = true
       IsLive = fun () -> true
@@ -394,10 +401,6 @@ let device : BlockClient.Device =
       Flush = fun () ->
           stream.Flush true
           Ok () }}
-let volume =
-    match CowFs.openVolume device with
-    | VfsScope.Ok volume -> volume
-    | VfsScope.Err error -> failwithf "%A" error
 
 let create (tx: CowFs.Tx) (item: string) : unit =
     let fields = item.Split '='
@@ -412,24 +415,79 @@ let create (tx: CowFs.Tx) (item: string) : unit =
             at <- (CowFs.createObject tx at name NtFileNames.fold directory |> ok).Id
     if fields.Length = 2 then CowFs.writeStream tx at 0L (Convert.FromHexString (fields.[1])) |> ok
 
-for i = 4 to args.Length - 1 do
-    CowFs.atomic volume true (fun tx -> Ok (create tx (args.[i]))) |> ok
-CowFs.close volume
-stream.Dispose ()
+let seed (image: string) (items: string list) : unit =
+    use stream = new FileStream (image, FileMode.Open, FileAccess.ReadWrite)
+    let volume =
+        match CowFs.openVolume (device stream) with
+        | VfsScope.Ok volume -> volume
+        | VfsScope.Err error -> failwithf "%A" error
+    for item in items do
+        CowFs.atomic volume true (fun tx -> Ok (create tx item)) |> ok
+    CowFs.close volume
+
+let rec run (rest: string list) : unit =
+    match rest with
+    | [] -> ()
+    | image :: rest ->
+        let items = rest |> List.takeWhile (fun item -> item <> ":")
+        seed image items
+        run (List.skip (items.Length + 1) rest)
+
+run (List.ofArray args.[3..])
 '''
 
 
-def seed(image, start, legacy, blocks, *items):
+def seed(start, legacy, blocks, images):
+    """Create the items of {image: items}, with one start of dotnet for all images."""
     sources = ('lib/storage/BlockClient.fs', 'lib/storage/block_tree.fs', 'lib/storage/VfsScope.fs',
                'lib/storage/CowFs.fs', 'user/nt/NtFileNames.fs')
+    args = []
+    for image, items in images.items():
+        args += [image, *items, ':']  # No item is just a colon.
     with TemporaryDirectory(prefix='nt-game-seed-') as temporary:
         script = Path(temporary) / 'seed.fsx'
         script.write_text(SEED.format(sources=' '.join(f'"{ROOT / source}"' for source in sources)))
-        result = subprocess.run(['dotnet', 'fsi', '--define:HOST_TEST', '--exec', script, image,
-                                 str((start + legacy) * SECTOR), str(blocks), *items],
+        result = subprocess.run(['dotnet', 'fsi', '--define:HOST_TEST', '--exec', script,
+                                 str((start + legacy) * SECTOR), str(blocks), *args],
                                 capture_output=True, text=True)
     if result.returncode:
         raise AssertionError(result.stdout + result.stderr)
+
+
+class ProfileState(unittest.TestCase):
+    """The import record alone, as answered by the reader of the private files."""
+    def imported(self, record):
+        return nt_game_media.profile_imported(nt_profile_media.FILE, 0, record)
+
+    def test_accepts(self):
+        self.assertIs(self.imported(import_record(COMPLETE)), True)
+        self.assertIs(self.imported(import_record(COMPLETE, source=0)), True)
+        self.assertIs(self.imported(b''), False)
+        for status, depth in ((nt_profile_media.MISSING_IN_EMPTY, 0), (nt_profile_media.MISSING_IN_EMPTY, 1),
+                              (nt_profile_media.MISSING, 1)):
+            with self.subTest(status=status, depth=depth):
+                self.assertIs(nt_game_media.profile_imported(status, depth, b''), False)
+
+    def test_rejects_interrupted(self):
+        for slot, source in ((0, 0), (0, 1), (1, 1), (1024, 1)):
+            with self.subTest(slot=slot, source=source), self.assertRaisesRegex(ValueError, 'interrupted'):
+                self.imported(import_record(IMPORTING, slot, source))
+
+    def test_rejects_invalid(self):
+        good = import_record(COMPLETE)
+        cases = {'one byte': good[:1], 'short': good[:-1], 'long': good + b'\0', 'blank': bytes(24),
+                 'magic': import_record(COMPLETE, magic=b'RBTGPIM2'), 'state 0': import_record(0),
+                 'state 3': import_record(3), 'big endian state': import_record(COMPLETE << 24),
+                 'importing slot': import_record(IMPORTING, 1025), 'complete slot': import_record(COMPLETE, 1)}
+        for label, record in cases.items():
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, 'invalid Hives/game-profile.state'):
+                self.imported(record)
+
+    def test_rejects_other_answers(self):
+        for status, depth in ((nt_profile_media.MISSING, 0), (nt_profile_media.IS_DIRECTORY, 0),
+                              (nt_profile_media.NOT_DIRECTORY, 1), (nt_profile_media.TOO_LARGE, 0), (99, 0)):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                nt_game_media.profile_imported(status, depth, b'')
 
 
 class PrivateFiles(unittest.TestCase):
@@ -451,18 +509,73 @@ class PrivateFiles(unittest.TestCase):
         patch(self.image, PROFILE + 1025, b'stale')
 
     def seed(self, *items):
-        seed(self.image, A_START, self.legacy, GAME_BLOCKS, *items)
+        seed(A_START, self.legacy, GAME_BLOCKS, {self.image: items})
 
-    def test_migration(self):
-        self.assertEqual(nt_game_media.read_profile(self.image, 'Stale.txt'), b'stale')
-        # The OS may create an empty P before it migrates anything.
-        self.seed('P')
-        self.assertEqual(nt_game_media.read_profile(self.image, 'Stale.txt'), b'stale')
-        self.seed('P/Documents/New.txt=6e6577')
-        self.assertEqual(nt_game_media.read_profile(self.image, 'documents/NEW.txt'), b'new')
+    def test_import_state(self):
+        roots = ('W', 'D', 'P', 'Hives')
+
+        def state(record):
+            return f'{STATE_FILE}={record.hex()}'
+
+        complete = state(import_record(COMPLETE))
+        new = 'P/Documents/New.txt=6e6577'
+        # What reading Stale.txt must give: the legacy bytes, no such file (None), or an error message.
+        cases = {
+            'never mounted': ((), b'stale'),
+            'mounted': (roots, b'stale'),
+            'state created': ((*roots, state(b'')), b'stale'),
+            'complete': ((*roots, new, complete), None),
+            'complete, empty P': ((*roots, complete), None),
+            'complete, no old profile': ((*roots, state(import_record(COMPLETE, source=0))), None),
+            'interrupted, empty P': ((*roots, state(import_record(IMPORTING))), 'interrupted'),
+            'interrupted in a file': ((*roots, 'P/Stale.txt=7374', state(import_record(IMPORTING, 1000))),
+                                      'interrupted'),
+            'torn state': ((*roots, new, state(import_record(COMPLETE)[:-1])), 'invalid Hives'),
+            'state is a directory': ((*roots, STATE_FILE), 'not a readable file'),
+            'files without a state': ((*roots, new), 'does not record an import'),
+            'the file without a state': ((*roots, 'P/Stale.txt=6e6577'), 'does not record an import'),
+            'files with an empty state': ((*roots, new, state(b'')), 'does not record an import'),
+            'directory without a state': ((*roots, 'P/Temp'), 'does not record an import'),
+            'complete without P': (('W', 'D', complete), 'no directory P'),
+            'P is a file': (('W', 'D', 'P=61', complete), 'no directory P'),
+            'no Hives': (('W', 'D', 'P'), 'no Hives'),
+        }
+        images = {label: self.image.with_name(f'case-{i}.raw') for i, label in enumerate(cases)}
+        for image in images.values():
+            engine_nt_disks.copy_image(self.image, image)
+        seed(A_START, self.legacy, GAME_BLOCKS, {images[label]: items for label, (items, _) in cases.items()})
+
+        # Every read starts dotnet, so run a few at a time.
+        with ThreadPoolExecutor(4) as pool:
+            reads = {label: pool.submit(nt_game_media.read_profile, image, 'Stale.txt')
+                     for label, image in images.items()}
+        for label, (_, expected) in cases.items():
+            with self.subTest(case=label):
+                if isinstance(expected, bytes):
+                    self.assertEqual(reads[label].result(), expected)
+                elif expected is None:
+                    with self.assertRaises(FileNotFoundError):
+                        reads[label].result()
+                else:
+                    with self.assertRaisesRegex(ValueError, expected):
+                        reads[label].result()
+
+        done = images['complete']
+        with mock.patch.object(nt_profile_media, 'run_script', wraps=nt_profile_media.run_script) as run:
+            self.assertEqual(nt_game_media.read_profile(done, 'documents/NEW.txt'), b'new')
+        self.assertEqual(run.call_count, 1)
+        with self.assertRaises(IsADirectoryError):
+            nt_game_media.read_profile(done, 'Documents')
+        self.assertEqual(nt_game_media.read_legacy_profile(done, 'Stale.txt'), b'stale')
+
+    def test_desktop_disk(self):
+        # A disk without a game has no old profile, and so never a record of its import.
+        desktop = self.image.with_name('desktop.raw')
+        engine_nt_disks.create(desktop)
+        seed(A_START, OLD_PART, DESKTOP_BLOCKS, {desktop: ('W', 'D', 'P/New.txt=6e6577', 'Hives')})
+        self.assertEqual(nt_game_media.read_profile(desktop, 'New.txt'), b'new')
         with self.assertRaises(FileNotFoundError):
-            nt_game_media.read_profile(self.image, 'Stale.txt')
-        self.assertEqual(nt_game_media.read_legacy_profile(self.image, 'Stale.txt'), b'stale')
+            nt_game_media.read_profile(desktop, 'Stale.txt')
 
     def test_reads(self):
         large = bytes(range(1, 252)) * 100

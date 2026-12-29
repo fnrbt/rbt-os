@@ -1,8 +1,9 @@
 // Run: dotnet fsi --define:HOST_TEST --exec user/nt/test_nt_profile_roots.fsx
 //
 // The four private roots of a profile volume: how they are made, migrated, granted
-// and refused, on a RAM disk which counts writes and can fail any of them. The IPC
-// bindings and the hypervisor port need the OS, and are not covered here.
+// and refused, on a RAM disk which counts writes and can fail any of them. Then the same
+// for the applications which share a machine. The IPC bindings, bindMachine among them,
+// and the hypervisor port need the OS, and are not covered here.
 #load "../../lib/storage/BlockClient.fs" "../../lib/storage/block_tree.fs" "../../lib/storage/VfsScope.fs" "../../lib/storage/CowFs.fs"
 #load "NtFileNames.fs" "NtFileService.fs" "NtFileWire.fs" "NtFileVolume.fs"
 
@@ -555,6 +556,403 @@ run "snapshots and branches" (fun () ->
     let branch = CowFs.openRoot cow (ascii "branch") |> scoped "cold branch"
     expectFile "cold branch" (grant "cold" (mountView "cold" branch) 0) "new" (pattern 6 100)
     CowFs.close cow)
+
+// ---- Names stored by path ----
+
+/// A volume of version 1, which format no longer writes. Entries are parent, name, id,
+/// and the data of a file or None for a directory; ids start at 2, without gaps.
+let versionOne (entries: (int64 * string * int64 * byte[] option) list) : Disk =
+    let must (result: Result<'a, BlockTree.ErrorCode>) : 'a =
+        match result with
+        | Ok value -> value
+        | Error e -> failwithf "version 1: %A" e
+    let big (n: int64) : byte[] =
+        let bytes = Array.zeroCreate<byte> 8
+        BinaryPrimitives.WriteInt64BigEndian (Span<byte> (bytes, 0, 8), n)
+        bytes
+    let disk = blank ()
+    let tx = BlockTree.format disk.Device |> must |> BlockTree.beginWrite |> must
+    let next = 2L + int64 entries.Length
+    BlockTree.put tx [| 0uy |] (Array.concat [ ascii "CowFs"; [| 0uy; 0uy; 1uy |]; big next ]) |> must
+    for parent, name, id, data in entries do
+        let kind, length = match data with None -> 1uy, 0L | Some bytes -> 0uy, int64 bytes.Length
+        BlockTree.put tx (Array.concat [ [| 1uy |]; big parent; ascii name ]) (Array.concat [ [| kind |]; big id; big length ]) |> must
+        match data with
+        | Some bytes -> BlockTree.put tx (Array.concat [ [| 2uy |]; big id; big 0L ]) bytes |> must
+        | None -> ()
+    BlockTree.commit tx |> must
+    disk
+
+let mkdir what volume path = CowFs.mkdir volume path |> scoped (what + ", mkdir")
+let writePath what volume path data = CowFs.writeFile volume path data |> scoped (what + ", writeFile")
+let readPath what volume path = CowFs.readFile volume path |> scoped (what + ", readFile")
+
+run "names stored by path" (fun () ->
+    let byPath () =
+        let disk = blank ()
+        let cow = CowFs.format disk.Device |> scoped "by path"
+        mkdir "by path" cow [| "docs" |]
+        mkdir "by path" cow [| "docs"; "Deep" |]
+        mkdir "by path" cow [| "w" |]
+        writePath "by path" cow [| "docs"; "Deep"; "readme.txt" |] (pattern 1 900)
+        writePath "by path" cow [| "docs"; "UPPER" |] (pattern 2 90)
+        // Two spare names of the migration, one of them only once it is folded.
+        writePath "by path" cow [| "$aaaaaaaa" |] (pattern 3 30)
+        writePath "by path" cow [| "$BAAAAAAA" |] (pattern 4 40)
+        CowFs.close cow
+        disk
+    let old () =
+        versionOne [ 1L, "docs", 2L, None
+                     2L, "Deep", 3L, None
+                     1L, "w", 4L, None
+                     3L, "readme.txt", 5L, Some (pattern 1 900)
+                     2L, "UPPER", 6L, Some (pattern 2 90)
+                     1L, "$aaaaaaaa", 7L, Some (pattern 3 30)
+                     1L, "$BAAAAAAA", 8L, Some (pattern 4 40) ]
+    for what, make in [ "version 2", byPath; "version 1", old ] do
+        let disk : Disk = make ()
+        let roots, close = mount what disk false
+        let client = grant what roots 0
+        for path in [ "docs\\Deep\\readme.txt"; "DOCS\\DEEP\\README.TXT"; "Docs\\deep\\ReadMe.txt" ] do
+            expectFile (what + ", " + path) client path (pattern 1 900)
+        expectFile what client "docs\\upper" (pattern 2 90)
+        expectFile what client "$AAAAAAAA" (pattern 3 30)
+        expectFile what client "$baaaaaaa" (pattern 4 40)
+        NtFileService.revoke client
+        close ()
+        let next = restart disk
+        let _, close = mount (what + ", again") next false
+        close ()
+        equal (what + ", migrates once") 0 next.Writes
+        let cow = openCow what (restart next)
+        expectLayout what cow
+        // find also checks every spelling.
+        let home = find what cow [ "W" ]
+        equal (what + ", root names") (Array.sort [| "docs"; "w"; "$aaaaaaaa"; "$BAAAAAAA" |]) (names what cow home.Id)
+        equal (what + ", inner names") (Array.sort [| "Deep"; "UPPER" |]) (names what cow (find what cow [ "W"; "docs" ]).Id)
+        equal (what + ", file size") 900L (find what cow [ "W"; "docs"; "Deep"; "readme.txt" ]).Length
+        CowFs.close cow)
+
+run "names which collide without case" (fun () ->
+    let check what (disk: Disk) (files: (string[] * byte[]) list) =
+        refuseMount what disk false
+        refuseMount (what + ", cold") (restart disk) false
+        let cow = openCow what (restart disk)
+        for path, data in files do sameBytes (what + ", kept") data (readPath what cow path)
+        equal (what + ", no marker") None (getMeta what cow CowFs.rootId layoutTag)
+        CowFs.close cow
+    for folder in [ [||]; [| "docs" |] ] do
+        for first, second in [ "foo", "FOO"; "foo", "Foo" ] do
+            let what = sprintf "%d deep, %s and %s" folder.Length first second
+            let files = [ Array.append folder [| first |], pattern 1 50; Array.append folder [| second |], pattern 2 60 ]
+            let disk = blank ()
+            let cow = CowFs.format disk.Device |> scoped what
+            if folder.Length > 0 then mkdir what cow folder
+            for path, data in files do writePath what cow path data
+            CowFs.close cow
+            check what disk files
+    check "version 1"
+        (versionOne [ 1L, "docs", 2L, None; 2L, "foo", 3L, Some (pattern 1 50); 2L, "FOO", 4L, Some (pattern 2 60) ])
+        [ [| "docs"; "foo" |], pattern 1 50; [| "docs"; "FOO" |], pattern 2 60 ])
+
+// ---- The applications of a machine ----
+//
+// The view here is the primary root. NtBranches uses a named one, as does the last test.
+
+let alpha = "nt.alpha"
+let beta = "nt.beta"
+let retry = 0xC000022Du
+
+let prepare what view app = equal (what + ", prepare " + app) true (NtFileVolume.prepareRoot view app)
+
+let serveView what (view: CowFs.Volume) : NtFileService.Volume =
+    match NtFileService.mount view now with
+    | Ok volume -> volume
+    | Error status -> failwithf "%s: mount failed with %08X" what status
+
+let appRoots what volume app : Roots =
+    match NtFileVolume.machineRoots volume app with
+    | Some roots -> roots
+    | None -> failwithf "%s: machineRoots returned None for %s" what app
+
+/// Two applications, their private disks and an asset, all in one shared root.
+let machineDisk () : Disk =
+    let disk = blank ()
+    let cow = CowFs.format disk.Device |> scoped "machine"
+    writePath "machine" cow [| "GAME.PAK" |] (pattern 30 5000)
+    for app in [ alpha; beta ] do
+        writePath "machine" cow [| "disk-" + app |] (pattern app.Length 512)
+        prepare "machine" cow app
+    CowFs.close cow
+    disk
+
+let machineNames = Array.sort [| "Apps"; "GAME.PAK"; "disk-" + alpha; "disk-" + beta |]
+
+run "applications of a machine" (fun () ->
+    let disk = machineDisk ()
+    let check what cow =
+        equal (what + ", root") machineNames (names what cow CowFs.rootId)
+        equal (what + ", applications") [| alpha; beta |] (names what cow (find what cow [ "Apps" ]).Id)
+        for app in [ alpha; beta ] do
+            equal (what + ", folders") (Array.sort rootNames) (names what cow (find what cow [ "Apps"; app ]).Id)
+            sameBytes (what + ", disk") (pattern app.Length 512) (readPath what cow [| "disk-" + app |])
+        sameBytes (what + ", asset") (pattern 30 5000) (readPath what cow [| "GAME.PAK" |])
+    let cow = openCow "machine" disk
+    check "machine" cow
+    let before = disk.Writes
+    for app in [ alpha; beta ] do prepare "again" cow app
+    let volume = serveView "machine" cow
+    let roots = [| appRoots "machine" volume alpha; appRoots "machine" volume beta |]
+    equal "preparing twice writes nothing" before disk.Writes
+    for root in roots do
+        equal "four roots" 4 root.Length
+        for shared, _ in root do equal "one shared volume" true (obj.ReferenceEquals (shared, volume))
+
+    let clients = roots |> Array.map (fun root -> Array.init 4 (grant "machine" root))
+    for a in 0 .. 1 do
+        for i in 0 .. 3 do
+            save "same name" clients.[a].[i] "same.txt" (pattern (10 * a + i) 3000)
+            save "own name" clients.[a].[i] (sprintf "only%d%d" a i) (pattern (40 + 10 * a + i) 10)
+    for a in 0 .. 1 do
+        for i in 0 .. 3 do
+            let client = clients.[a].[i]
+            expectFile "own data" client "same.txt" (pattern (10 * a + i) 3000)
+            for b in 0 .. 1 do
+                for j in 0 .. 3 do
+                    if (a, i) <> (b, j) then expectAbsent "private" client (sprintf "only%d%d" b j)
+            for name in [ "Apps"; alpha; beta; "GAME.PAK"; "disk-" + alpha; "disk-" + beta ] do
+                expectAbsent "of the machine" client name
+            for path in [ ".."; "..\\..\\" + beta + "\\W\\same.txt"; "..\\..\\..\\disk-" + alpha
+                          "\\..\\D"; "\\Apps\\" + alpha + "\\W\\same.txt" ] do
+                if (tryOpen client path 1u).Status = 0u then failwithf "application %d, root %d opened %s" a i path
+    let handle = (tryOpen clients.[0].[0] "same.txt" 1u |> succeed "foreign handle").Handle
+    refusedWith "handle of another application" invalidHandle (readHandle clients.[1].[0] handle 10)
+
+    // One application ends. The volume stays mounted for the other, and for the next.
+    for client in clients.[0] do NtFileService.revoke client
+    refusedWith "ended application" dismounted (tryOpen clients.[0].[0] "same.txt" 1u)
+    expectFile "the other goes on" clients.[1].[0] "same.txt" (pattern 10 3000)
+    let again = grant "again" (appRoots "again" volume alpha) 0
+    expectFile "the same application again" again "same.txt" (pattern 0 3000)
+
+    // Another one can join a machine in use.
+    prepare "joining" cow "nt.gamma"
+    let gamma = grant "joining" (appRoots "joining" volume "nt.gamma") 0
+    expectAbsent "joining" gamma "same.txt"
+    CowFs.close cow
+
+    let next = restart disk
+    let cow = openCow "cold" next
+    for app in [ alpha; beta; "nt.gamma" ] do prepare "cold" cow app
+    let volume = serveView "cold" cow
+    let roots = [| appRoots "cold" volume alpha; appRoots "cold" volume beta |]
+    equal "a cold start writes nothing" 0 next.Writes
+    for a in 0 .. 1 do
+        for i in 0 .. 3 do
+            let client = grant "cold" roots.[a] i
+            expectFile "cold" client "same.txt" (pattern (10 * a + i) 3000)
+            NtFileService.revoke client
+    CowFs.close cow)
+
+run "calls to a shared volume are serialized" (fun () ->
+    let cow = openCow "serialized" (machineDisk ())
+    let volume = serveView "serialized" cow
+    let other = grant "serialized" (appRoots "serialized" volume beta) 0
+    save "serialized" other "file" (pattern 1 100)
+    // A liveness check runs inside a call. One made from there must not enter the volume.
+    let armed = ref false
+    let seen = ref 0u
+    let live () =
+        if armed.Value then
+            armed.Value <- false
+            seen.Value <- (tryOpen other "file" 1u).Status
+        true
+    let client = grantLive "serialized" (appRoots "serialized" volume alpha) 0 live
+    armed.Value <- true
+    save "outer call" client "mine" (pattern 2 100)
+    equal "inner call" retry seen.Value
+    expectFile "afterwards" other "file" (pattern 1 100)
+    expectFile "outer data" client "mine" (pattern 2 100))
+
+run "application ids" (fun () ->
+    let long = String('A', 128)
+    // Each has a folder of its own, even for a client which ignores case.
+    let folders =
+        [ "nt.alpha", "nt.alpha"
+          "nt.Alpha", "nt.alpha~80"
+          "NT.ALPHA", "nt.alpha~BF"
+          "a:b", "a+b"
+          "a.b", "a.b"
+          "a-b", "a-b"
+          "a_b", "a_b"
+          "A:b", "a+b~1"
+          "0", "0"
+          long, String('a', 128) + "~" + String('F', 32) ]
+    let disk = blank ()
+    let cow = CowFs.format disk.Device |> scoped "ids"
+    for app, _ in folders do prepare "ids" cow app
+    equal "folder names" (folders |> List.map snd |> Array.ofList |> Array.sort) (names "ids" cow (find "ids" cow [ "Apps" ]).Id)
+    let folded = folders |> List.map (fun (_, folder) -> text (NtFileNames.fold (u16 folder))) |> List.distinct
+    equal "distinct without case" folders.Length folded.Length
+    let volume = serveView "ids" cow
+    let clients = folders |> List.map (fun (app, _) -> app, grant "ids" (appRoots "ids" volume app) 0)
+    for app, client in clients do save app client "id" (u16 app)
+    for app, client in clients do expectFile app client "id" (u16 app)
+
+    let writes = disk.Writes
+    for app in [ null; ""; "."; ".."; "a..b"; "a."; "a:"; "-a"; ":a"; "a b"; "a/b"; "a\\b"; "a+b"; "a~1"; "../a"
+                 "a\000"; "\u00E9"; "a\u0141"; String('a', 129) ] do
+        equal (sprintf "prepare %A" app) false (NtFileVolume.prepareRoot cow app)
+        equal (sprintf "roots of %A" app) true (Option.isNone (NtFileVolume.machineRoots volume app))
+    equal "a bad id writes nothing" writes disk.Writes)
+
+run "a damaged machine is refused" (fun () ->
+    let disk = machineDisk ()
+    /// spared: whether the damage leaves the other application alone.
+    let damaged what (spared: bool) (damage: CowFs.Volume -> unit) =
+        let copy = restart disk
+        let cow = openCow what copy
+        damage cow
+        CowFs.close cow
+        let next = restart copy
+        let cow = openCow what next
+        equal (what + ", refused") false (NtFileVolume.prepareRoot cow alpha)
+        equal (what + ", other application") spared (NtFileVolume.prepareRoot cow beta)
+        equal (what + ", writes") 0 next.Writes
+        CowFs.close cow
+    let appId cow = (find "damage" cow [ "Apps"; alpha ]).Id
+    let respell cow (parent: int64) (name: string) (other: string) =
+        edit cow (fun tx -> CowFs.moveEntry tx parent (u16 name) parent (u16 other) NtFileNames.fold false) |> good "damage"
+    for name in rootNames do
+        damaged (name + " missing") true (fun cow -> unlink "damage" cow (appId cow) name)
+        damaged (name + " is a file") true (fun cow ->
+            unlink "damage" cow (appId cow) name
+            create "damage" cow (appId cow) name false |> ignore)
+    damaged "extra entry" true (fun cow -> create "damage" cow (appId cow) "X" true |> ignore)
+    damaged "folder misspelled" true (fun cow -> respell cow (appId cow) "Hives" "HIVES")
+    damaged "application misspelled" true (fun cow ->
+        respell cow (find "damage" cow [ "Apps" ]).Id alpha "NT.Alpha")
+    damaged "no application marker" true (fun cow -> setMeta "damage" cow (appId cow) layoutTag None)
+    damaged "later application marker" true (fun cow ->
+        setMeta "damage" cow (appId cow) layoutTag (Some (Array.append (ascii "NTROOTS") [| 2uy |])))
+    damaged "no machine marker" false (fun cow -> setMeta "damage" cow CowFs.rootId layoutTag None)
+    damaged "marker of a profile" false (fun cow -> setMeta "damage" cow CowFs.rootId layoutTag (Some layoutMark))
+    damaged "Apps missing" false (fun cow -> respell cow CowFs.rootId "Apps" "Lost")
+    damaged "Apps misspelled" false (fun cow -> respell cow CowFs.rootId "Apps" "APPS")
+    // Paths do not fold, so they can add a second Apps.
+    damaged "Apps twice" false (fun cow -> mkdir "damage" cow [| "apps" |])
+
+    // Binding creates nothing: an application must have been prepared.
+    let copy = restart disk
+    let cow = openCow "unprepared" copy
+    let volume = serveView "unprepared" cow
+    equal "unprepared" true (Option.isNone (NtFileVolume.machineRoots volume "nt.gamma"))
+    unlink "unprepared" cow (appId cow) "P"
+    equal "incomplete" true (Option.isNone (NtFileVolume.machineRoots volume alpha))
+    appRoots "sibling" volume beta |> ignore
+    // One file in two applications would let one reach the data of the other.
+    let file = create "unprepared" cow (find "unprepared" cow [ "Apps"; beta; "W" ]).Id "a" false
+    prepare "unprepared" cow "nt.gamma"
+    link "unprepared" cow file (find "unprepared" cow [ "Apps"; "nt.gamma"; "W" ]).Id "b"
+    for app in [ beta; "nt.gamma" ] do
+        equal (app + ", linked") true (Option.isNone (NtFileVolume.machineRoots volume app))
+    CowFs.close cow
+
+    // An Apps from before the layout belongs to somebody else.
+    let cow = CowFs.format (blank ()).Device |> scoped "foreign"
+    create "foreign" cow CowFs.rootId "Apps" true |> ignore
+    equal "foreign Apps" false (NtFileVolume.prepareRoot cow alpha))
+
+run "neither layout becomes the other" (fun () ->
+    let machine = machineDisk ()
+    refuseMount "machine as a profile" (restart machine) false
+    let next = restart machine
+    let cow = openCow "machine as a profile" next
+    equal "machine as roots" true (Option.isNone (NtFileVolume.mountRoots cow now))
+    equal "machine is untouched" machineNames (names "machine" cow CowFs.rootId)
+    equal "machine writes" 0 next.Writes
+
+    let disk = blank ()
+    let _, close = mount "profile" disk true
+    close ()
+    let next = restart disk
+    let cow = openCow "profile" next
+    equal "profile as a machine" false (NtFileVolume.prepareRoot cow alpha)
+    expectLayout "profile is untouched" cow
+    equal "profile writes" 0 next.Writes)
+
+run "preparing is atomic" (fun () ->
+    let source = blank ()
+    let cow = CowFs.format source.Device |> scoped "atomic"
+    writePath "atomic" cow [| "disk-" + alpha |] (pattern 1 512)
+    CowFs.close cow
+    let mutable fuel = 0
+    let mutable finished = false
+    let mutable untouched = 0
+    while not finished do
+        let disk = restart source
+        let cow = openCow "atomic" disk
+        disk.Fuel <- fuel
+        finished <- NtFileVolume.prepareRoot cow alpha
+        let next = restart disk
+        let cow = openCow "after a failure" next
+        if (names "after a failure" cow CowFs.rootId).Length = 1 then
+            untouched <- untouched + 1
+            equal "no marker" None (getMeta "after a failure" cow CowFs.rootId layoutTag)
+        prepare "retry" cow alpha
+        equal "retried" (Array.sort rootNames) (names "retry" cow (find "retry" cow [ "Apps"; alpha ]).Id)
+        sameBytes "retried disk" (pattern 1 512) (readPath "retry" cow [| "disk-" + alpha |])
+        fuel <- fuel + 1
+        if fuel > 5000 then failwith "preparing never finished"
+    if untouched < 1 then failwith "no failure came before the commit")
+
+run "revoked machines and their branches" (fun () ->
+    let disk = blank ()
+    let cow = CowFs.format disk.Device |> scoped "machines"
+    let first = CowFs.createRoot cow (ascii "first") |> scoped "first"
+    for app in [ alpha; beta ] do prepare "first" first app
+    let volume = serveView "first" first
+    let gate = ref true
+    let a = grantLive "first" (appRoots "first" volume alpha) 0 (fun () -> gate.Value)
+    let b = grant "first" (appRoots "first" volume beta) 0
+    save "first" a "file" (pattern 1 100)
+    save "first" b "file" (pattern 2 100)
+    gate.Value <- false
+    refusedWith "revoked application" dismounted (tryOpen a "file" 1u)
+    gate.Value <- true
+    refusedWith "revocation is final" dismounted (tryOpen a "file" 1u)
+    expectFile "its neighbour" b "file" (pattern 2 100)
+
+    // A snapshot has what was prepared, and cannot get more.
+    let saved = CowFs.snapshot first (ascii "saved") |> scoped "saved"
+    prepare "snapshot" saved alpha
+    equal "new application in a snapshot" false (NtFileVolume.prepareRoot saved "nt.gamma")
+    let copy = CowFs.clone saved (ascii "copy") |> scoped "copy"
+    prepare "copy" copy "nt.gamma"
+    let copied = serveView "copy" copy
+    let c = grant "copy" (appRoots "copy" copied alpha) 0
+    expectFile "copy starts equal" c "file" (pattern 1 100)
+    save "copy" c "file" (pattern 3 100)
+    save "first" b "file" (pattern 4 100)
+    let again = grant "first" (appRoots "first" volume alpha) 0
+    expectFile "first keeps its own" again "file" (pattern 1 100)
+    expectFile "copy keeps its own" (grant "copy" (appRoots "copy" copied beta) 0) "file" (pattern 2 100)
+    equal "first has no third application" true (Option.isNone (NtFileVolume.machineRoots volume "nt.gamma"))
+
+    CowFs.dropRoot cow (ascii "copy") |> scoped "drop"
+    refusedWith "dropped machine" dismounted (tryOpen c "file" 1u)
+    equal "prepare in a dropped machine" false (NtFileVolume.prepareRoot copy alpha)
+    equal "roots of a dropped machine" true (Option.isNone (NtFileVolume.machineRoots copied alpha))
+    expectFile "first lives" again "file" (pattern 1 100)
+    disk.Live <- false
+    refusedWith "media revoked" dismounted (tryOpen again "file" 1u)
+    equal "prepare on revoked media" false (NtFileVolume.prepareRoot first alpha)
+
+    let cow = openCow "cold machines" (restart disk)
+    let first = CowFs.openRoot cow (ascii "first") |> scoped "cold first"
+    prepare "cold first" first beta
+    expectFile "cold first" (grant "cold" (appRoots "cold" (serveView "cold" first) beta) 0) "file" (pattern 4 100)
+    equal "the primary root is empty" [||] (names "cold machines" cow CowFs.rootId))
 
 // ---- The tail of a desktop disk ----
 

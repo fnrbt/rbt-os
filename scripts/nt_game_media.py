@@ -21,7 +21,8 @@ from tempfile import TemporaryDirectory
 from engine_nt_disks import (DESKTOP_SECTORS, FAT_HEADS, FAT_SECTORS, FAT_TRACK, IMAGE, LINUX_DATA, PART_SECTORS,
                              SECTOR, VOLUMES, align, check_volume, create_partitions, format_fat, gpt_name,
                              partitions, proof_sector)
-from nt_profile_media import (DESKTOP_BLOCKS, GAME_BLOCKS, NotFound, format_volumes, partition_sectors, read_file,
+import nt_profile_media
+from nt_profile_media import (DESKTOP_BLOCKS, GAME_BLOCKS, format_volumes, partition_sectors, read_file,
                               read_trailer)
 
 
@@ -45,6 +46,12 @@ BENCHMARK_DIRECTORIES = ((0, 'Game'), (6, 'Levels'), (7, 'island'))
 BENCHMARK_DIRECTORY = 'Game/Levels/island'
 BENCHMARK_FILE = BENCHMARK_DIRECTORY + '/benchmark_gpu.log'
 INSTALL_START = PROFILE_START + PROFILE_SECTORS
+# The record of the OS's import of the old profile into P:, as in game_volume.h:
+# magic, state, slot being copied, and a hash of the old slot table or 0 if there was none.
+STATE_PATH = 'Hives/game-profile.state'
+STATE = struct.Struct('<8s2IQ')
+STATE_MAGIC = b'RBTGPIM1'
+IMPORTING, COMPLETE = 1, 2
 MAX_SLOTS = 131072
 # Limits profile and install. The OS takes the private files off the partition first.
 MAX_EXTRA = 0x7fffffff
@@ -474,24 +481,68 @@ def read_legacy_nodes(fd, image):
     return profile_nodes(read_legacy(fd, image, 1, PROFILE_SLOTS * SECTOR))
 
 
+def profile_imported(status, depth, record):
+    """Whether the OS has completed its import into P:, from the answer for STATE_PATH.
+
+    False means that it has not changed P: yet. An interrupted import and anything
+    that is not a whole record are errors, since neither copy of P: can be trusted.
+    """
+    if status in (nt_profile_media.MISSING, nt_profile_media.MISSING_IN_EMPTY):
+        # The OS creates all subtrees at once, so only an empty root may lack Hives.
+        if depth == 0 and status != nt_profile_media.MISSING_IN_EMPTY:
+            raise ValueError('damaged private files layout: no Hives')
+        return False
+    if status != nt_profile_media.FILE:
+        raise ValueError(f'{STATE_PATH} is not a readable file')
+    if not record:
+        return False  # The OS creates the file before it writes the first record.
+    if len(record) != STATE.size:
+        raise ValueError(f'invalid {STATE_PATH}: {len(record)} bytes')
+    magic, state, slot, _ = STATE.unpack(record)
+    # The OS always completes with slot 0.
+    if (magic != STATE_MAGIC or state not in (IMPORTING, COMPLETE)
+            or slot > (PROFILE_SLOTS if state == IMPORTING else 0)):
+        raise ValueError(f'invalid {STATE_PATH}: {record.hex()}')
+    if state == IMPORTING:
+        raise ValueError('the import of the old profile into P: was interrupted; boot the machine to finish it')
+    return True
+
+
 def read_profile(image: Path, relative_path: str) -> bytes:
     """Read one file of P:. Only valid once the machine using the image is shut down.
 
-    P: is in the private files as soon as those hold anything under P. Until then, and
-    on older disks, it is still the legacy volume. A file which is missing after the
-    migration is missing, even if the legacy volume has a stale one.
+    On a game disk with private files, the OS's import record tells where P: is: in
+    the legacy volume before the import, and in the private files once it is complete.
+    From then on a missing file is missing, even if the legacy volume has a stale one.
     """
     profile_names(relative_path)
     image = Path(image)
     layout = read_layout(image)
-    if layout.blocks[0]:
-        start, sectors = layout.extents[0]
-        try:
-            return read_file(image, start, sectors, 'P/' + relative_path)
-        except NotFound as error:
-            # The OS may create an empty P before anything is migrated.
-            if error.depth > 1 or (error.depth == 1 and not error.empty):
-                raise
+    if not layout.blocks[0]:
+        return read_legacy_profile(image, relative_path)
+    start, sectors = layout.extents[0]
+    path = 'P/' + relative_path
+    if not layout.is_game:
+        return read_file(image, start, sectors, path)  # There is no old profile to import.
+
+    # One query, so one start of dotnet and one consistent view.
+    (state, state_depth, _, record), (status, depth, _, data) = nt_profile_media.query(
+        'read', image, start, sectors, [STATE_PATH, path])
+    try:
+        imported = profile_imported(state, state_depth, record)
+    except ValueError as error:
+        raise ValueError(f'{image}: {error}') from error
+    missing = status in (nt_profile_media.MISSING, nt_profile_media.MISSING_IN_EMPTY)
+    empty = status == nt_profile_media.MISSING_IN_EMPTY
+    # A path always has a component below P, so depth 1 is an entry of P itself.
+    if (missing and depth == 0 and (imported or not empty)) or (
+            status == nt_profile_media.NOT_DIRECTORY and depth == 1):
+        raise ValueError(f'{image}: damaged private files layout: no directory P')
+    if imported:
+        nt_profile_media.check_status(status, depth, path)
+        return data
+    if not (empty and depth <= 1):
+        raise ValueError(f'{image}: P: is not empty, but {STATE_PATH} does not record an import')
     return read_legacy_profile(image, relative_path)
 
 
