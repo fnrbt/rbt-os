@@ -1,8 +1,11 @@
 // Compare this project's d3dx9_34 with Wine's builtin one, on valid synthetic input only. wine.sh
 // builds and runs this. Wine's DLL is a static import; ours is rbt_d3dx9_34.dll beside this program.
 //
-// Exits with 0 if they agree except for the known bug below, 1 if anything else is wrong, or 2 if either
-// is not the DLL it should be or there is no device to test with.
+// Exits with 0 if they agree except for the known bug and dialect below, 1 if anything else is wrong, or
+// 2 if either is not the DLL it should be or there is no device to test with.
+//
+// Known dialect, reported but no failure: D3DXDisassembleShader of Wine 9 spells out .xyzw and usage index
+// 0, and drops the masks of pixel shader input declarations. `listings` has the full text of both.
 //
 // Known bug, reported but no failure: D3DXFillTexture of Wine 9 corrupts float formats. expectFloats
 // computes both the right texels, which ours must equal, and exactly what that bug makes of them.
@@ -12,6 +15,8 @@
 //
 // Known difference, not compared: Wine reports `dcl_2d s0` of a ps_2_0 shader as an input. A sampler
 // is none, and consumer.c checks that we leave it out.
+//
+// Not called with Wine: D3DXDisassembleShader without an output, which its public contract does not cover.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3dx9.h>
@@ -26,6 +31,8 @@
 
 typedef __typeof__(&D3DXGetShaderInputSemantics) InputSemantics;
 typedef __typeof__(&D3DXFloat32To16Array) ToHalves;
+typedef __typeof__(&D3DXCreateBuffer) CreateBuffer;
+typedef __typeof__(&D3DXDisassembleShader) DisassembleShader;
 
 // The import table's entries. The plain names may be thunks in this program.
 extern InputSemantics __imp_D3DXGetShaderInputSemantics;
@@ -36,6 +43,8 @@ enum { Wine, Ours, Providers };
 static const char *const names[Providers] = {"wine", "ours"};
 static InputSemantics inputSemantics[Providers];
 static ToHalves toHalves[Providers];
+static CreateBuffer createBuffer[Providers];
+static DisassembleShader disassembleShader[Providers];
 static struct TextureApi {
     __typeof__(&D3DXCreateTexture) create;
     __typeof__(&D3DXCreateCubeTexture) createCube;
@@ -100,7 +109,12 @@ static int findProviders(void)
     for (int i = 0; i < Providers; ++i) {
         inputSemantics[i] = (InputSemantics)exported(modules[i], "D3DXGetShaderInputSemantics");
         toHalves[i] = (ToHalves)exported(modules[i], "D3DXFloat32To16Array");
-        if (!inputSemantics[i] || !toHalves[i]) return refuse("an export is missing or forwarded");
+        createBuffer[i] = (CreateBuffer)exported(modules[i], "D3DXCreateBuffer");
+        disassembleShader[i] = (DisassembleShader)exported(modules[i], "D3DXDisassembleShader");
+        if (!inputSemantics[i] || !toHalves[i] || !createBuffer[i] || !disassembleShader[i]) {
+            printf("%s: ", names[i]);
+            return refuse("an export is missing or forwarded");
+        }
         if (TEXTURES && !findTextureApi(modules[i], &textureApi[i])) {
             printf("%s: ", names[i]);
             return refuse("a texture export is missing or forwarded");
@@ -337,6 +351,375 @@ static UINT compareHalves(void)
     if (differentHalves > MaxReports) printf("%u more are not shown\n", differentHalves - MaxReports);
     printf("halves: %u floats, %u different\n", compared, differentHalves);
     return differentHalves;
+}
+
+// --- buffers ----------------------------------------------------------------------------
+
+// Local, so that no GUID library is needed
+static const GUID unknownId = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const GUID bufferId = {0x8ba5fb08, 0x5195, 0x40e2, {0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02}};
+static const GUID unsupportedId = {0x5d0f3c11, 0x27a4, 0x4b6e, {0x91, 0x3a, 0x68, 0xe2, 0x0b, 0x7c, 0xd4, 0x5f}};
+
+// What is observed of a buffer, in this order
+enum Observation {
+    CreateResult, BufferSize, NonzeroBytes, UnknownResult, UnknownSame, BufferResult, BufferSame,
+    UnsupportedResult, UnsupportedNull, AliasDataSame, AliasSize, AfterAddRef, AfterRelease1, AfterRelease2,
+    AfterRelease3, WrongBytes, FinalRelease, Observations
+};
+static const char *const observationNames[Observations] = {
+    "D3DXCreateBuffer", "size", "bytes that are not zero at first", "QueryInterface(IUnknown)",
+    "IUnknown is the same object", "QueryInterface(ID3DXBuffer)", "ID3DXBuffer is the same object",
+    "QueryInterface(unsupported)", "unsupported interface is null", "alias has the same data", "size of the alias",
+    "references after AddRef", "references after release 1", "references after release 2",
+    "references after release 3", "wrong bytes read back", "references after the final release"
+};
+enum { NotObserved = 0xdeadbee };
+
+static BYTE pattern(DWORD i)
+{
+    return (BYTE)(i * 31 + (i >> 8) + 7);
+}
+
+// It stops at a failure that makes going on unsafe, and leaves the rest NotObserved, which is never
+// expected. The buffer then leaks.
+static void observeBuffer(CreateBuffer create, DWORD size, UINT seen[Observations])
+{
+    ID3DXBuffer *buffer = NULL;
+    void *unknown = NULL, *same = NULL, *unsupported = NULL;
+    for (UINT i = 0; i < Observations; ++i) seen[i] = NotObserved;
+
+    seen[CreateResult] = (UINT)create(size, &buffer);
+    if (seen[CreateResult] != D3D_OK || !buffer) return;
+    seen[BufferSize] = buffer->lpVtbl->GetBufferSize(buffer);
+    BYTE *const data = buffer->lpVtbl->GetBufferPointer(buffer);
+    if (seen[BufferSize] != size || (size && !data)) return;
+    seen[NonzeroBytes] = 0;
+    for (DWORD i = 0; i < size; ++i) seen[NonzeroBytes] += data[i] != 0;
+
+    seen[UnknownResult] = (UINT)buffer->lpVtbl->QueryInterface(buffer, &unknownId, &unknown);
+    seen[UnknownSame] = unknown == buffer;
+    seen[BufferResult] = (UINT)buffer->lpVtbl->QueryInterface(buffer, &bufferId, &same);
+    seen[BufferSame] = same == buffer;
+    seen[UnsupportedResult] = (UINT)buffer->lpVtbl->QueryInterface(buffer, &unsupportedId, &unsupported);
+    seen[UnsupportedNull] = !unsupported;
+    if (seen[UnknownResult] != D3D_OK || !seen[UnknownSame] || seen[BufferResult] != D3D_OK || !seen[BufferSame])
+        return;
+
+    ID3DXBuffer *const alias = same;
+    BYTE *const aliasData = alias->lpVtbl->GetBufferPointer(alias);
+    seen[AliasDataSame] = aliasData == data;
+    seen[AliasSize] = alias->lpVtbl->GetBufferSize(alias);
+    if (!seen[AliasDataSame]) return;
+    // Write alternately through both, and below read every byte through the other one.
+    for (DWORD i = 0; i < size; ++i) (i & 1 ? aliasData : data)[i] = pattern(i);
+
+    // One reference each from the creation, both successful queries and this. Go on only while the
+    // counts are right, so that nothing is released too often.
+    seen[AfterAddRef] = alias->lpVtbl->AddRef(alias);
+    if (seen[AfterAddRef] != 4) return;
+    for (UINT i = 0; i < 3; ++i) {
+        seen[AfterRelease1 + i] = alias->lpVtbl->Release(alias);
+        if (seen[AfterRelease1 + i] != 3 - i) return;
+    }
+    // The last reference keeps the contents.
+    seen[WrongBytes] = 0;
+    for (DWORD i = 0; i < size; ++i) seen[WrongBytes] += (i & 1 ? data : aliasData)[i] != pattern(i);
+    seen[FinalRelease] = buffer->lpVtbl->Release(buffer);
+}
+
+static UINT compareBuffers(void)
+{
+    static const DWORD sizes[] = {0, 1, 3, 17, 4097, 1048577};
+    UINT buffers = 0, different = 0;
+    // The second round is likely to get memory that the first one has written to.
+    for (UINT round = 0; round < 2; ++round)
+        for (UINT i = 0; i < COUNT(sizes); ++i) {
+            const UINT expected[Observations] = {
+                [CreateResult] = (UINT)D3D_OK, [BufferSize] = sizes[i], [NonzeroBytes] = 0,
+                [UnknownResult] = (UINT)D3D_OK, [UnknownSame] = TRUE,
+                [BufferResult] = (UINT)D3D_OK, [BufferSame] = TRUE,
+                [UnsupportedResult] = (UINT)E_NOINTERFACE, [UnsupportedNull] = TRUE,
+                [AliasDataSame] = TRUE, [AliasSize] = sizes[i],
+                [AfterAddRef] = 4, [AfterRelease1] = 3, [AfterRelease2] = 2, [AfterRelease3] = 1,
+                [WrongBytes] = 0, [FinalRelease] = 0
+            };
+            UINT seen[Providers][Observations];
+            BOOL same = TRUE;
+            for (int j = 0; j < Providers; ++j) observeBuffer(createBuffer[j], sizes[i], seen[j]);
+            for (UINT j = 0; j < Observations; ++j) {
+                if (seen[Wine][j] == expected[j] && seen[Ours][j] == expected[j]) continue;
+                same = FALSE;
+                printf("buffer of %lu bytes, round %u, %s: expected %#x, wine %#x, ours %#x (%#x: not observed)\n",
+                       (unsigned long)sizes[i], round, observationNames[j], expected[j], seen[Wine][j],
+                       seen[Ours][j], (UINT)NotObserved);
+            }
+            ++buffers;
+            different += !same;
+        }
+
+    const HRESULT wine = createBuffer[Wine](16, NULL), ours = createBuffer[Ours](16, NULL);
+    if (wine != D3DERR_INVALIDCALL || ours != D3DERR_INVALIDCALL) {
+        ++different;
+        printf("buffer with null output: expected %08lx, wine %08lx, ours %08lx\n",
+               (unsigned long)D3DERR_INVALIDCALL, (unsigned long)wine, (unsigned long)ours);
+    }
+    printf("buffers: %u buffers and a null output, %u different\n", buffers, different);
+    return different;
+}
+
+// --- disassembly ------------------------------------------------------------------------
+
+#define ADD 0x03000002u
+#define MUL 0x03000005u
+#define R(n) (0x800f0000u | (n))
+#define FROM_R(n) (0x80e40000u | (n))
+#define FROM_T(n) (0xb0e40000u | (n))
+#define MASKED(destination, mask) (((destination) & ~0x000f0000u) | (mask) << 16)
+#define SWIZZLED(source, swizzle) (((source) & ~0x00ff0000u) | (swizzle) << 16)
+enum { XY = 3, XZ = 5, YW = 10, XW = 9, XYZ = 7 }; // masks
+enum { XXXX = 0x00, YYYY = 0x55, WZYX = 0x1b, YXWZ = 0xb1, YZXW = 0xc9, ZXYW = 0xd2 }; // swizzles
+
+static const DWORD arithmeticVertex2[] = {
+    VS(2, 0), FAKE_COMMENT,
+    DCL, USAGE(D3DDECLUSAGE_TEXCOORD, 1), V(0),
+    DCL, USAGE(D3DDECLUSAGE_TEXCOORD, 2), V(3),
+    MUL, R(0), SWIZZLED(FROM_V(0), WZYX), FROM_C(1),
+    FAKE_COMMENT,
+    ADD, MASKED(R(0), XZ), FROM_R(0), SWIZZLED(FROM_C(2), YXWZ),
+    MOV, OPOS, FROM_R(0),
+    MOV, MASKED(O(0), XY), SWIZZLED(FROM_V(3), XXXX), END
+};
+static const DWORD arithmeticPixel2[] = {
+    PS(2, 0), FAKE_COMMENT,
+    DCL, NO_USAGE, V(0),
+    DCL, NO_USAGE, MASKED(T(1), XY),
+    MUL, R(0), SWIZZLED(FROM_V(0), WZYX), FROM_C(3),
+    ADD, MASKED(R(0), XYZ), FROM_R(0), SWIZZLED(FROM_C(4), XXXX),
+    MOV, R(1), SWIZZLED(FROM_R(0), YZXW),
+    ADD, MASKED(R(1), XY), FROM_R(1), FROM_T(1),
+    MOV, OC0, FROM_R(1), END
+};
+static const DWORD arithmeticVertex3[] = {
+    VS(3, 0), FAKE_COMMENT,
+    DCL, USAGE(D3DDECLUSAGE_TEXCOORD, 1), V(0),
+    DCL, USAGE(D3DDECLUSAGE_TEXCOORD, 2), V(1),
+    DCL, USAGE(D3DDECLUSAGE_POSITION, 0), O(0),
+    DCL, USAGE(D3DDECLUSAGE_TEXCOORD, 3), O(1),
+    MUL, R(0), SWIZZLED(FROM_V(0), ZXYW), FROM_C(0),
+    ADD, MASKED(R(0), YW), FROM_R(0), SWIZZLED(FROM_C(5), WZYX),
+    MOV, O(0), FROM_R(0),
+    MOV, O(1), SWIZZLED(FROM_V(1), YYYY), END
+};
+static const DWORD arithmeticPixel3[] = {
+    PS(3, 0), FAKE_COMMENT,
+    DCL, USAGE(D3DDECLUSAGE_TEXCOORD, 3), V(0),
+    DCL, USAGE(D3DDECLUSAGE_TEXCOORD, 4), MASKED(V(1), XY),
+    MUL, R(0), SWIZZLED(FROM_V(0), YXWZ), FROM_C(1),
+    FAKE_COMMENT,
+    ADD, MASKED(R(0), XW), FROM_R(0), SWIZZLED(FROM_V(1), YYYY),
+    MOV, OC0, SWIZZLED(FROM_R(0), WZYX), END
+};
+
+// The full texts, as normalize writes them. Ours must equal `expected`, and Wine's either that or
+// `dialect`, which is what Wine 9.0 wrote. `unmasked` is the declaration whose mask `dialect` lacks.
+static const struct Listing {
+    const char *name;
+    const DWORD *code;
+    const char *expected, *dialect, *unmasked;
+} listings[] = {
+    {"vs_2_0", arithmeticVertex2,
+        "vs_2_0\n"
+        "dcl_texcoord1 v0\n"
+        "dcl_texcoord2 v3\n"
+        "mul r0,v0.wzyx,c1\n"
+        "add r0.xz,r0,c2.yxwz\n"
+        "mov oPos,r0\n"
+        "mov oT0.xy,v3.x\n",
+        "vs_2_0\n"
+        "dcl_texcoord1 v0\n"
+        "dcl_texcoord2 v3\n"
+        "mul r0.xyzw,v0.wzyx,c1.xyzw\n"
+        "add r0.xz,r0.xyzw,c2.yxwz\n"
+        "mov oPos.xyzw,r0.xyzw\n"
+        "mov oT0.xy,v3.x\n",
+        NULL},
+    {"ps_2_0", arithmeticPixel2,
+        "ps_2_0\n"
+        "dcl v0\n"
+        "dcl t1.xy\n"
+        "mul r0,v0.wzyx,c3\n"
+        "add r0.xyz,r0,c4.x\n"
+        "mov r1,r0.yzxw\n"
+        "add r1.xy,r1,t1\n"
+        "mov oC0,r1\n",
+        "ps_2_0\n"
+        "dcl v0\n"
+        "dcl t1\n"
+        "mul r0.xyzw,v0.wzyx,c3.xyzw\n"
+        "add r0.xyz,r0.xyzw,c4.x\n"
+        "mov r1.xyzw,r0.yzxw\n"
+        "add r1.xy,r1.xyzw,t1.xyzw\n"
+        "mov oC0.xyzw,r1.xyzw\n",
+        "dcl t1.xy"},
+    {"vs_3_0", arithmeticVertex3,
+        "vs_3_0\n"
+        "dcl_texcoord1 v0\n"
+        "dcl_texcoord2 v1\n"
+        "dcl_position o0\n"
+        "dcl_texcoord3 o1\n"
+        "mul r0,v0.zxyw,c0\n"
+        "add r0.yw,r0,c5.wzyx\n"
+        "mov o0,r0\n"
+        "mov o1,v1.y\n",
+        "vs_3_0\n"
+        "dcl_texcoord1 v0\n"
+        "dcl_texcoord2 v1\n"
+        "dcl_position0 o0\n"
+        "dcl_texcoord3 o1\n"
+        "mul r0.xyzw,v0.zxyw,c0.xyzw\n"
+        "add r0.yw,r0.xyzw,c5.wzyx\n"
+        "mov o0.xyzw,r0.xyzw\n"
+        "mov o1.xyzw,v1.y\n",
+        NULL},
+    {"ps_3_0", arithmeticPixel3,
+        "ps_3_0\n"
+        "dcl_texcoord3 v0\n"
+        "dcl_texcoord4 v1.xy\n"
+        "mul r0,v0.yxwz,c1\n"
+        "add r0.xw,r0,v1.y\n"
+        "mov oC0,r0.wzyx\n",
+        "ps_3_0\n"
+        "dcl_texcoord3 v0\n"
+        "dcl_texcoord4 v1\n"
+        "mul r0.xyzw,v0.yxwz,c1.xyzw\n"
+        "add r0.xw,r0.xyzw,v1.y\n"
+        "mov oC0.xyzw,r0.wzyx\n",
+        "dcl_texcoord4 v1.xy"}
+};
+static BOOL inDialect[COUNT(listings)]; // where Wine wrote exactly `dialect`, and ours was as expected
+static UINT knownDialects;              // how many of them
+
+enum { MaxText = 4096 };
+
+// Copy text without what is only layout: a final NUL, CR before LF, indentation, blank lines, spaces at
+// the end of a line or around commas, and the length of other space. Every line of `out` ends with LF.
+// Returns FALSE if the text is too long or has any other control or non-ASCII character.
+static BOOL normalize(const char *text, SIZE_T size, char out[MaxText])
+{
+    SIZE_T length = 0;
+    BOOL space = FALSE;
+    if (size && !text[size - 1]) --size;
+    if (size > MaxText - 2) return FALSE; // room for a last LF and NUL
+    for (SIZE_T i = 0; i < size; ++i) {
+        const char c = text[i], last = length ? out[length - 1] : '\n';
+        if (c == '\r' && i + 1 < size && text[i + 1] == '\n') continue;
+        if (c == ' ' || c == '\t') {
+            space = TRUE;
+            continue;
+        }
+        if (c == '\n') {
+            if (last != '\n') out[length++] = c;
+        } else {
+            if (c < ' ' || c > '~') return FALSE;
+            if (space && last != '\n' && last != ',' && c != ',') out[length++] = ' ';
+            out[length++] = c;
+        }
+        space = FALSE;
+    }
+    if (length && out[length - 1] != '\n') out[length++] = '\n';
+    out[length] = 0;
+    return TRUE;
+}
+
+// Print two normalized texts from the first line that differs.
+static void printDifference(const char *nameA, const char *a, const char *nameB, const char *b)
+{
+    UINT line = 1;
+    SIZE_T start = 0;
+    for (SIZE_T i = 0; a[i] && a[i] == b[i]; ++i)
+        if (a[i] == '\n') {
+            ++line;
+            start = i + 1;
+        }
+    printf("  %s, normalized, from line %u on:\n%s", nameA, line, a + start);
+    printf("  %s, normalized, from line %u on:\n%s", nameB, line, b + start);
+}
+
+// Disassemble with one provider and check the result by itself. `text` is empty if there is none.
+static BOOL disassemble(int provider, const struct Listing *listing, char text[MaxText])
+{
+    ID3DXBuffer *buffer = NULL;
+    BOOL valid = FALSE;
+    text[0] = 0;
+    const HRESULT result = disassembleShader[provider](listing->code, FALSE, NULL, &buffer);
+    if (result != D3D_OK || !buffer) {
+        printf("disassembly of %s, %s: result %08lx, buffer %p\n", listing->name, names[provider],
+               (unsigned long)result, (void *)buffer);
+        return FALSE;
+    }
+
+    // Wine's is really an ID3DBlob. These methods and Release are compatible, QueryInterface is not.
+    const char *const raw = buffer->lpVtbl->GetBufferPointer(buffer);
+    const DWORD size = buffer->lpVtbl->GetBufferSize(buffer);
+    const char *problem = NULL;
+    BOOL unexpected = FALSE;
+    if (!raw || !size) problem = "no data";
+    else if (provider == Ours && raw[size - 1]) problem = "no NUL at the end";
+    else if (!normalize(raw, size, text)) {
+        text[0] = 0;
+        problem = "too long, or not plain text";
+    } else if (!text[0]) problem = "empty text";
+    else if (strcmp(text, listing->expected) && (provider != Wine || strcmp(text, listing->dialect))) {
+        unexpected = TRUE;
+        problem = "unexpected text";
+    } else valid = TRUE;
+    if (problem) {
+        printf("disassembly of %s, %s: %s, %lu bytes at %p\n", listing->name, names[provider], problem,
+               (unsigned long)size, (const void *)raw);
+        // The precision bounds the read if there is no NUL.
+        if (raw && size) printf("%.*s\n", (int)(size < MaxText ? size : MaxText), raw);
+    }
+    if (unexpected)
+        printDifference(provider == Wine ? "Wine 9's dialect" : "expected",
+                        provider == Wine ? listing->dialect : listing->expected, names[provider], text);
+
+    const ULONG references = buffer->lpVtbl->Release(buffer);
+    if (references) {
+        printf("disassembly of %s, %s: %lu references are left\n", listing->name, names[provider], references);
+        valid = FALSE;
+    }
+    return valid;
+}
+
+static UINT compareDisassemblies(void)
+{
+    static char texts[Providers][MaxText];
+    UINT different = 0;
+    for (UINT i = 0; i < COUNT(listings); ++i) {
+        const BOOL wine = disassemble(Wine, &listings[i], texts[Wine]);
+        const BOOL ours = disassemble(Ours, &listings[i], texts[Ours]);
+        if (!wine || !ours) {
+            ++different;
+            continue;
+        }
+        // Ours is `expected`, so any difference is that of `dialect`.
+        inDialect[i] = strcmp(texts[Wine], texts[Ours]) != 0;
+        if (!inDialect[i]) continue;
+        ++knownDialects;
+        printf("disassembly of %s: ours is as expected, wine's is exactly its known dialect\n", listings[i].name);
+        printDifference(names[Wine], texts[Wine], names[Ours], texts[Ours]);
+    }
+
+    // Only ours, see the top of this file
+    const HRESULT result = disassembleShader[Ours](arithmeticVertex2, FALSE, NULL, NULL);
+    if (result != D3DERR_INVALIDCALL) {
+        ++different;
+        printf("disassembly with null output, ours: result %08lx, expected %08lx\n", (unsigned long)result,
+               (unsigned long)D3DERR_INVALIDCALL);
+    }
+    printf("disassembly: %u shaders, and a null output for ours only, %u in Wine's known dialect, "
+           "%u otherwise different\n", (UINT)COUNT(listings), knownDialects, different);
+    return different;
 }
 
 // --- textures ---------------------------------------------------------------------------
@@ -739,14 +1122,27 @@ int main(void)
     const int refused = findProviders();
     if (refused) return refused;
     UINT different = compareShaders() + compareHalves();
+    different += compareBuffers() + compareDisassemblies();
     if (TEXTURES) {
         IDirect3DDevice9 *const device = createDevice();
         if (!device) return 2;
         different += compareTextures(device);
     }
-    if (different) printf("FAIL: unexpected results, see above\n");
-    else if (knownBugs) printf("PASS: ours is as expected, but the providers differ by Wine's known bug in %u fills\n",
-                               knownBugs);
-    else printf("PASS: the providers agree\n");
-    return different != 0;
+    if (different) {
+        printf("FAIL: unexpected results, see above\n");
+        return 1;
+    }
+    if (!knownDialects && !knownBugs) {
+        printf("PASS: the providers agree\n");
+        return 0;
+    }
+    printf("PASS: ours is as expected, but the providers differ in known ways:\n");
+    if (knownDialects)
+        printf("  disassembly: the texts of %u shaders are not equal, Wine spells out .xyzw and usage index 0\n",
+               knownDialects);
+    for (UINT i = 0; i < COUNT(listings); ++i)
+        if (inDialect[i] && listings[i].unmasked)
+            printf("  disassembly of %s: only Wine lacks the mask of `%s`\n", listings[i].name, listings[i].unmasked);
+    if (knownBugs) printf("  D3DXFillTexture: Wine's known bug in %u fills\n", knownBugs);
+    return 0;
 }

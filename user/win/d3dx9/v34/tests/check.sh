@@ -18,26 +18,30 @@ fail() { echo "d3dx9_34: $*" >&2; exit 1; }
 
 build_d3dx9_34 "$work"
 "${wincc[@]}" -c "$here/consumer.c" -o "$work/consumer.obj"
+"${wincc[@]}" -c "$here/disassembly.c" -o "$work/consumer-disassembly.obj"
+consumer=("$work/consumer.obj" "$work/consumer-disassembly.obj")
 link=(lld-link /machine:x64 /entry:TestMain /nodefaultlib /subsystem:windows /timestamp:0)
 
 # --- behavior -------------------------------------------------------------------
 
+# consumer.c defines the import slots of the process heap, so this image has no imports.
 "${link[@]}" /fixed /base:0x8000000000 /out:"$work/consumer.exe" \
-    "$work/consumer.obj" "$work/d3dx934-abi.obj" "$work/d3dx934-fs.obj"
+    "${consumer[@]}" "$work/d3dx934-abi.obj" "$work/disassembly-abi.obj" "$work/d3dx934-fs.obj"
 clang -std=gnu2x -Wall -Wextra -Werror -O2 "$here/../../../d3d9/tests/texture-host.c" -o "$work/host"
-# The host is shared and names its own consumer. It has no trace to save here.
+# The host is shared and names its own consumer, and another file for lines above 10000, which are
+# those of disassembly.c here. It has no trace to save.
 status=0
 "$work/host" "$work/consumer.exe" "$work/trace" 2>"$work/errors" || status=$?
-sed 's/^texture-consumer\.c:/consumer.c:/' "$work/errors" >&2
+sed 's/^texture-consumer\.c:/consumer.c:/; s/^texture-formats\.c:/disassembly.c:/' "$work/errors" >&2
 [[ $status == 0 ]] || { echo "consumer.c: exited with status $status (139 is a memory fault)" >&2; exit "$status"; }
 
 # --- the built library ------------------------------------------------------------
 
-"${link[@]}" /out:"$work/linked.exe" "$work/consumer.obj" "$work/d3dx9_34.lib"
+"${link[@]}" /out:"$work/linked.exe" "${consumer[@]}" "$work/d3dx9_34.lib"
 objdump -p "$work/d3dx9_34.dll" >"$work/dll.txt"
 objdump -p "$work/linked.exe" >"$work/exe.txt"
-expected='D3DXCreateCubeTexture D3DXCreateTexture D3DXCreateVolumeTexture D3DXFillTexture'
-expected+=' D3DXFloat32To16Array D3DXGetShaderInputSemantics'
+expected='D3DXCreateBuffer D3DXCreateCubeTexture D3DXCreateTexture D3DXCreateVolumeTexture'
+expected+=' D3DXDisassembleShader D3DXFillTexture D3DXFloat32To16Array D3DXGetShaderInputSemantics'
 
 # Rows of the export tables start with an ordinal in brackets. The number of addresses comes
 # first, as an export without a name is only in that table.
@@ -51,15 +55,20 @@ exports=$(awk '
     }
     END { print addresses + 0 names }
 ' "$work/dll.txt")
-[[ $exports == "6 $expected" ]] || fail "unexpected exports: $exports"
-grep -Eq '^Entry 1 0+ 0+ Import Directory' "$work/dll.txt" || fail 'the DLL has imports'
+[[ $exports == "8 $expected" ]] || fail "unexpected exports: $exports"
 
-# Rows of an import table start with the address of the name.
-imports=$(awk '
-    /DLL Name:/ { print $NF; table = 1; next }
-    !NF { table = 0 }
-    table && $1 ~ /^[0-9a-f]+$/ { print $NF }
-' "$work/exe.txt" | sort | xargs)
+# The sorted names of all imported functions and DLLs in objdump's output $1. Rows of an import
+# table start with the address of the name.
+imports_of() {
+    awk '
+        /DLL Name:/ { print $NF; table = 1; next }
+        !NF { table = 0 }
+        table && $1 ~ /^[0-9a-f]+$/ { print $NF }
+    ' "$1" | sort | xargs
+}
+imports=$(imports_of "$work/dll.txt")
+[[ $imports == 'GetProcessHeap HeapAlloc HeapFree kernel32.dll' ]] || fail "unexpected imports of the DLL: $imports"
+imports=$(imports_of "$work/exe.txt")
 [[ $imports == "$expected d3dx9_34.dll" ]] || fail "unexpected imports of the consumer: $imports"
 
 echo 'd3dx9_34 consumer passed; exports and imports are exact'

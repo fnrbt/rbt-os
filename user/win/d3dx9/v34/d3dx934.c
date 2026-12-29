@@ -1,12 +1,18 @@
-// d3dx9_34.dll: only the six exports in d3dx9_34.def. D3dx934.fs parses shaders, adjusts texture
-// requests and stores texels; this file is the Win64 ABI, and the calls to Direct3D and to the fill
-// callback. The DLL has no entry point, imports or state.
+// d3dx9_34.dll: only the eight exports in d3dx9_34.def. D3dx934.fs parses shaders, adjusts texture
+// requests and stores texels; this file is the Win64 ABI, the calls to Direct3D and to the fill
+// callback, and ID3DXBuffer. D3DXDisassembleShader is in disassembly.c and Disassembly.fs.
+//
+// The DLL has no entry point and no state of its own. It imports only the process heap functions in
+// kernel32.def, for buffers.
 //
 // References, for behavior only:
 //   https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxgetshaderinputsemantics
 //   https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxfloat32to16array
 //   https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxcreatetexture
 //   https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxfilltexture
+//   https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxcreatebuffer
+//   https://learn.microsoft.com/en-us/windows/win32/direct3d9/id3dxbuffer
+//   Wine 9's ID3DXBuffer: contents start as zeros, and a size of 0 is valid.
 //   Wine's public tests, dlls/d3dx9_36/tests/shader.c and math.c: a null count is accepted, and
 //   halves have finite values with exponent 31 (80000 is 0x7ce2) instead of infinities. NaN is
 //   0x7fff with its sign, and subnormals are cut to 13 fractional bits before rounding.
@@ -28,6 +34,7 @@
 //     D3DERR_INVALIDCALL. Unused bits become 0. The texture must be lockable, as nothing is staged,
 //     and levels that were filled before an error stay so.
 #define COBJMACROS
+#define CONST_VTABLE
 #define WIN32_LEAN_AND_MEAN
 #include <stddef.h>
 #include <stdint.h>
@@ -79,6 +86,80 @@ D3DXFLOAT16 *WINAPI D3DXFloat32To16Array(D3DXFLOAT16 *out, const FLOAT *source, 
 {
     DxSingleToHalf(out, source, count);
     return out;
+}
+
+// --- buffers ------------------------------------------------------------------------
+
+// One heap allocation. The heap aligns to 16 bytes on Win64, and so the contents are aligned too.
+struct Buffer {
+    ID3DXBuffer iface; // first, so that a pointer to it is one to the Buffer
+    LONG references;   // atomic
+    DWORD size;
+    _Alignas(16) BYTE data[];
+};
+_Static_assert(offsetof(struct Buffer, iface) == 0 && offsetof(struct Buffer, data) == 16 &&
+               sizeof(struct Buffer) == 16, "a buffer's header");
+
+static const GUID unknown_iid = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const GUID buffer_iid = {0x8ba5fb08, 0x5195, 0x40e2, {0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02}};
+
+// IsEqualGUID needs memcmp.
+static BOOL same_iid(const GUID *a, const GUID *b)
+{
+    uint64_t left[2], right[2];
+    __builtin_memcpy(left, a, sizeof left);
+    __builtin_memcpy(right, b, sizeof right);
+    return left[0] == right[0] && left[1] == right[1];
+}
+
+static ULONG WINAPI buffer_add_ref(ID3DXBuffer *iface)
+{
+    struct Buffer *const buffer = (struct Buffer *)iface;
+    return (ULONG)__atomic_add_fetch(&buffer->references, 1, __ATOMIC_RELAXED);
+}
+
+static ULONG WINAPI buffer_release(ID3DXBuffer *iface)
+{
+    struct Buffer *const buffer = (struct Buffer *)iface;
+    // Other threads' writes to the contents happen before the buffer is freed.
+    const LONG left = __atomic_sub_fetch(&buffer->references, 1, __ATOMIC_ACQ_REL);
+    if (!left) HeapFree(GetProcessHeap(), 0, buffer);
+    return (ULONG)left;
+}
+
+static HRESULT WINAPI buffer_query(ID3DXBuffer *iface, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!iid) return E_POINTER;
+    if (!same_iid(iid, &unknown_iid) && !same_iid(iid, &buffer_iid)) return E_NOINTERFACE;
+    buffer_add_ref(iface);
+    *out = iface;
+    return S_OK;
+}
+
+static void *WINAPI buffer_pointer(ID3DXBuffer *iface) { return ((struct Buffer *)iface)->data; }
+static DWORD WINAPI buffer_size(ID3DXBuffer *iface) { return ((struct Buffer *)iface)->size; }
+
+static const ID3DXBufferVtbl buffer_methods = {
+    .QueryInterface = buffer_query, .AddRef = buffer_add_ref, .Release = buffer_release,
+    .GetBufferPointer = buffer_pointer, .GetBufferSize = buffer_size
+};
+_Static_assert(sizeof buffer_methods == 5 * sizeof(void *), "ID3DXBuffer has five methods");
+
+// `*out` is null after a failure. The caller owns the only reference.
+HRESULT WINAPI D3DXCreateBuffer(DWORD size, ID3DXBuffer **out)
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    // The sum has 64 bits, so that no size wraps.
+    struct Buffer *const buffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *buffer + (size_t)size);
+    if (!buffer) return E_OUTOFMEMORY;
+    buffer->iface.lpVtbl = &buffer_methods;
+    buffer->references = 1;
+    buffer->size = size;
+    *out = &buffer->iface;
+    return D3D_OK;
 }
 
 // --- texture creation -------------------------------------------------------------

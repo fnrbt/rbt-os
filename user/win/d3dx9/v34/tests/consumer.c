@@ -1,11 +1,13 @@
 // An SDK consumer of d3dx9_34: only d3dx9.h declares what is called here. check.sh runs this image
 // with ../../../d3d9/tests/texture-host.c.
 //
-// TestMain returns 0 or the failing line. When a table of cases is involved, the line alone does
-// not name the case. All expected values were worked out by hand from the token and number formats.
+// TestMain returns 0 or the failing line, plus DisassemblyLines if it is one of disassembly.c. When a
+// table of cases is involved, the line alone does not name the case. All expected values were worked
+// out by hand from the token and number formats.
 //
 // The Direct3D objects here are fakes that record calls. The slots of methods that D3DX has no reason
-// to call are null, so that calling one is a memory fault.
+// to call are null, so that calling one is a memory fault. The process heap is a fake, too, which
+// tracks a few blocks of static storage. Buffers are the real ones.
 #define CONST_VTABLE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -15,8 +17,200 @@
 #define RUN(call) do { const int line = (call); if (line) return line; } while (0)
 #define COUNT(array) (sizeof(array) / sizeof *(array))
 #define INVALID_DATA ((HRESULT)D3DXERR_INVALIDDATA)
+#define CALL(object, method, ...) ((object)->lpVtbl->method((object) __VA_OPT__(,) __VA_ARGS__))
 
 enum { Untouched = 0x5a5a5a5a };
+
+// check.sh and texture-host.c know this offset.
+enum { DisassemblyLines = 10000 };
+int testDisassembly(void); // disassembly.c
+
+// --- the process heap ---------------------------------------------------------------
+
+enum { HeapBlocks = 8, HeapBlockBytes = 128 << 10, HeapGuard = 64, Dirty = 0xc3 };
+#define PROCESS_HEAP ((HANDLE)(ULONG_PTR)0x4560)
+
+static struct {
+    _Alignas(16) BYTE bytes[HeapBlockBytes + HeapGuard];
+    SIZE_T size;
+    BOOL used;
+} heapBlocks[HeapBlocks];
+static UINT heapLive;      // blocks not yet freed
+static UINT heapRequests;  // allocations, including those that failed
+static SIZE_T heapRequest; // the size of the last one
+static UINT heapFailAfter; // if not 0, the allocation with this number fails, as do all later ones
+static BOOL heapMisused;   // a wrong argument, a bad or second free, or a write past the end of a block
+
+static HANDLE WINAPI fakeProcessHeap(void) { return PROCESS_HEAP; }
+
+// Memory is dirty unless zeros were asked for.
+static void *WINAPI fakeHeapAlloc(HANDLE heap, DWORD flags, SIZE_T size)
+{
+    ++heapRequests;
+    heapRequest = size;
+    if (heap != PROCESS_HEAP || (flags != 0 && flags != HEAP_ZERO_MEMORY)) heapMisused = TRUE;
+    if (heapFailAfter && heapFailAfter-- == 1) {
+        heapFailAfter = 1;
+        return NULL;
+    }
+    if (size > HeapBlockBytes) return NULL;
+    for (UINT i = 0; i < HeapBlocks; ++i) {
+        if (heapBlocks[i].used) continue;
+        heapBlocks[i].used = TRUE;
+        heapBlocks[i].size = size;
+        for (SIZE_T j = 0; j < size + HeapGuard; ++j)
+            heapBlocks[i].bytes[j] = j < size && flags == HEAP_ZERO_MEMORY ? 0 : Dirty;
+        ++heapLive;
+        return heapBlocks[i].bytes;
+    }
+    return NULL;
+}
+
+static BOOL WINAPI fakeHeapFree(HANDLE heap, DWORD flags, void *memory)
+{
+    if (heap != PROCESS_HEAP || flags) heapMisused = TRUE;
+    for (UINT i = 0; i < HeapBlocks; ++i) {
+        if (!heapBlocks[i].used || memory != heapBlocks[i].bytes) continue;
+        const SIZE_T size = heapBlocks[i].size;
+        for (SIZE_T j = 0; j < HeapGuard; ++j)
+            if (heapBlocks[i].bytes[size + j] != Dirty) heapMisused = TRUE;
+        for (SIZE_T j = 0; j < size; ++j) heapBlocks[i].bytes[j] = Dirty;
+        heapBlocks[i].used = FALSE;
+        --heapLive;
+        return TRUE;
+    }
+    heapMisused = TRUE;
+    return FALSE;
+}
+
+// The library's objects call through these import slots. The DLL has its own.
+HANDLE (WINAPI *importProcessHeap)(void) __asm__("__imp_GetProcessHeap") = fakeProcessHeap;
+void *(WINAPI *importHeapAlloc)(HANDLE, DWORD, SIZE_T) __asm__("__imp_HeapAlloc") = fakeHeapAlloc;
+BOOL (WINAPI *importHeapFree)(HANDLE, DWORD, void *) __asm__("__imp_HeapFree") = fakeHeapFree;
+
+// --- buffers --------------------------------------------------------------------------
+
+static const GUID unknownIid = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const GUID bufferIid = {0x8ba5fb08, 0x5195, 0x40e2, {0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02}};
+
+static BOOL filled(const BYTE *bytes, UINT count, BYTE value)
+{
+    for (UINT i = 0; i < count; ++i)
+        if (bytes[i] != value) return FALSE;
+    return TRUE;
+}
+
+static void fill(BYTE *bytes, UINT count, BYTE value)
+{
+    for (UINT i = 0; i < count; ++i) bytes[i] = value;
+}
+
+static ULONG references(ID3DXBuffer *buffer)
+{
+    CALL(buffer, AddRef);
+    return CALL(buffer, Release);
+}
+
+static int testBufferContents(void)
+{
+    static const DWORD lengths[] = {0, 1, 15, 16, 17, 4096, 65536};
+    for (UINT i = 0; i < COUNT(lengths); ++i) {
+        const DWORD size = lengths[i];
+        const UINT requests = heapRequests;
+        // They start as garbage.
+        ID3DXBuffer *first = (void *)&heapLive, *second = (void *)&heapLive;
+        CHECK(D3DXCreateBuffer(size, &first) == D3D_OK && first && first != (void *)&heapLive);
+        CHECK(heapRequests == requests + 1 && heapLive == 1);
+        BYTE *const bytes = CALL(first, GetBufferPointer);
+        CHECK(bytes && !((ULONG_PTR)bytes & 15) && CALL(first, GetBufferSize) == size);
+        CHECK(filled(bytes, size, 0));
+        fill(bytes, size, 0x11);
+
+        CHECK(D3DXCreateBuffer(size, &second) == D3D_OK && second && second != first);
+        CHECK(heapRequests == requests + 2 && heapLive == 2);
+        BYTE *const others = CALL(second, GetBufferPointer);
+        CHECK(others && others != bytes && filled(others, size, 0));
+        fill(others, size, 0x22);
+        // Neither the other buffer nor the calls changed anything.
+        CHECK(CALL(first, GetBufferPointer) == bytes && CALL(first, GetBufferSize) == size);
+        CHECK(filled(bytes, size, 0x11));
+
+        CHECK(CALL(first, Release) == 0 && heapLive == 1);
+        CHECK(CALL(second, GetBufferPointer) == others && CALL(second, GetBufferSize) == size);
+        CHECK(filled(others, size, 0x22));
+
+        // This one gets the memory of the first, which is dirty.
+        CHECK(D3DXCreateBuffer(size, &first) == D3D_OK && filled(CALL(first, GetBufferPointer), size, 0));
+        CHECK(CALL(second, Release) == 0 && heapLive == 1);
+        CHECK(CALL(first, Release) == 0 && heapLive == 0);
+        CHECK(!heapMisused);
+    }
+    return 0;
+}
+
+static int testBufferReferences(void)
+{
+    ID3DXBuffer *buffer = NULL;
+    CHECK(D3DXCreateBuffer(20, &buffer) == D3D_OK && buffer);
+    BYTE *const bytes = CALL(buffer, GetBufferPointer);
+    fill(bytes, 20, 0x33);
+    CHECK(CALL(buffer, AddRef) == 2 && CALL(buffer, AddRef) == 3);
+    CHECK(CALL(buffer, Release) == 2 && CALL(buffer, Release) == 1 && heapLive == 1);
+
+    // Both interfaces are the same object and share its count.
+    void *unknown = NULL, *same = NULL;
+    CHECK(CALL(buffer, QueryInterface, &unknownIid, &unknown) == S_OK && unknown == buffer);
+    CHECK(references(buffer) == 2);
+    IUnknown *const base = unknown;
+    CHECK(CALL(base, QueryInterface, &bufferIid, &same) == S_OK && same == buffer);
+    CHECK(references(buffer) == 3);
+
+    // Every single wrong byte matters. A failure adds no reference.
+    for (UINT i = 0; i < 2 * sizeof(GUID); ++i) {
+        GUID bad = i < sizeof(GUID) ? unknownIid : bufferIid;
+        ((BYTE *)&bad)[i % sizeof(GUID)] ^= 1;
+        void *none = buffer;
+        CHECK(CALL(buffer, QueryInterface, &bad, &none) == E_NOINTERFACE && !none);
+    }
+    void *none = buffer;
+    CHECK(CALL(buffer, QueryInterface, NULL, &none) == E_POINTER && !none);
+    CHECK(CALL(buffer, QueryInterface, &bufferIid, NULL) == E_POINTER);
+    CHECK(CALL(buffer, QueryInterface, NULL, NULL) == E_POINTER);
+    CHECK(references(buffer) == 3);
+
+    // The object lives until its last reference, whichever interface that is.
+    CHECK(CALL(buffer, Release) == 2 && CALL(buffer, Release) == 1 && heapLive == 1);
+    ID3DXBuffer *const last = same;
+    CHECK(CALL(last, GetBufferPointer) == bytes && CALL(last, GetBufferSize) == 20 && filled(bytes, 20, 0x33));
+    CHECK(CALL(base, Release) == 0 && heapLive == 0 && !heapMisused);
+    return 0;
+}
+
+static int testBufferFailures(void)
+{
+    // Adding a header to these does not fit in a DWORD.
+    static const DWORD large[] = {0xfffffff0, 0xfffffff8, 0xffffffff};
+    ID3DXBuffer *buffer = (void *)&heapLive;
+    const UINT requests = heapRequests;
+    CHECK(D3DXCreateBuffer(0, NULL) == D3DERR_INVALIDCALL && D3DXCreateBuffer(16, NULL) == D3DERR_INVALIDCALL);
+    CHECK(heapRequests == requests);
+
+    heapFailAfter = 1;
+    const HRESULT hr = D3DXCreateBuffer(16, &buffer);
+    heapFailAfter = 0;
+    CHECK(hr == E_OUTOFMEMORY && !buffer && heapRequests == requests + 1);
+    for (UINT i = 0; i < COUNT(large); ++i) {
+        buffer = (void *)&heapLive;
+        CHECK(D3DXCreateBuffer(large[i], &buffer) == E_OUTOFMEMORY && !buffer);
+        CHECK(heapRequests == requests + 2 + i && heapRequest > large[i]);
+    }
+    CHECK(heapLive == 0);
+
+    // Failures do not last.
+    CHECK(D3DXCreateBuffer(16, &buffer) == D3D_OK && buffer && filled(CALL(buffer, GetBufferPointer), 16, 0));
+    CHECK(CALL(buffer, Release) == 0 && heapLive == 0 && !heapMisused);
+    return 0;
+}
 
 // --- shader inputs ----------------------------------------------------------------
 
@@ -277,6 +471,33 @@ static int testBounds(void)
     RUN(refuses(code, INVALID_DATA));
     return 0;
 }
+
+// --- disassembly without memory -------------------------------------------------------
+// disassembly.c tests the rest.
+
+// Let each allocation in turn be the first that fails, until none does.
+static int testDisassemblyExhaustion(void)
+{
+    enum { Most = 16 };
+    static const DWORD code[] = {VS(2, 0), 0x02000001, 0xc00f0000, 0x90e40000, END}; // mov oPos, v0
+    UINT count = 1;
+    for (; count <= Most; ++count) {
+        ID3DXBuffer *text = NULL;
+        heapFailAfter = count;
+        const HRESULT hr = D3DXDisassembleShader(code, FALSE, NULL, &text);
+        heapFailAfter = 0;
+        if (SUCCEEDED(hr)) {
+            CHECK(text && CALL(text, GetBufferPointer) && CALL(text, GetBufferSize));
+            CHECK(CALL(text, Release) == 0 && heapLive == 0);
+            break;
+        }
+        CHECK(hr == E_OUTOFMEMORY && !text && heapLive == 0);
+    }
+    CHECK(count > 1 && count <= Most && !heapMisused);
+    return 0;
+}
+
+static int disassemblyLine(int line) { return line ? DisassemblyLines + line : 0; }
 
 // --- halves -------------------------------------------------------------------------
 
@@ -870,5 +1091,12 @@ int WINAPI TestMain(const void *callbacks)
     RUN(testFill());
     RUN(testFormats());
     RUN(testFillFailures());
+    CHECK(!heapRequests); // Only buffers use the heap.
+    RUN(testBufferContents());
+    RUN(testBufferReferences());
+    RUN(testBufferFailures());
+    RUN(disassemblyLine(testDisassembly()));
+    CHECK(heapLive == 0 && !heapMisused);
+    RUN(testDisassemblyExhaustion());
     return 0;
 }
