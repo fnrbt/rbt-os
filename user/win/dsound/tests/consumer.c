@@ -1927,6 +1927,123 @@ static void test_middleware(void)
     OK(try_play()); // And back to DirectSound.
 }
 
+// --- write cursor -----------------------------------------------------------
+
+// Where a lock at the write cursor starts. Nothing is written.
+static DWORD locked_offset(IDirectSoundBuffer *buffer)
+{
+    BYTE *const base = lock_region(buffer, 0, 0);
+    OK(unlock(buffer, base, 0));
+    void *at = NULL;
+    DWORD bytes = 0;
+    OK(CALL(buffer, Lock, 0, FrameBytes, &at, &bytes, NULL, NULL, DSBLOCK_FROMWRITECURSOR));
+    CHECK(at && bytes == FrameBytes);
+    OK(unlock(buffer, at, 0));
+    return (DWORD)((BYTE *)at - base);
+}
+
+// Both in frames, and held. GetCurrentPosition and Lock must agree.
+static void check_cursors(IDirectSoundBuffer *buffer, DWORD play, DWORD cursor)
+{
+    CHECK(play_cursor(buffer) == play * FrameBytes);
+    CHECK(write_cursor(buffer) == cursor * FrameBytes);
+    CHECK(locked_offset(buffer) == cursor * FrameBytes);
+}
+
+static void seek(IDirectSoundBuffer *buffer, DWORD frame)
+{
+    OK(CALL(buffer, SetCurrentPosition, frame * FrameBytes));
+}
+
+// A buffer shorter than the queue or the lead. Join at `from`, then have one period mixed.
+static void check_short(IDirectSound8 *device, DWORD frames, DWORD from, DWORD flags, DWORD joined, DWORD mixed)
+{
+    IDirectSoundBuffer *voice = constant(device, frames, 0, 0, 0);
+    seek(voice, from);
+    OK(CALL(voice, Play, 0, 0, flags));
+    check_cursors(voice, from, joined);
+    step_period();
+    check_cursors(voice, from, mixed);
+    OK(CALL(voice, Stop)); // Unlike stop() and RELEASE(), these leave the device held.
+    CHECK(CALL(voice, Release) == 0);
+}
+
+// The write cursor leads by 10 ms, or by what the voice itself has queued. Another voice, which is
+// silent, keeps the queue full throughout.
+static void test_write_cursor(void)
+{
+    enum { Lead = Rate / 100, Steps = 6, Seek = 2000, Late = RingFrames - 100 };
+    static const int16_t mark[2] = {12345, -23456};
+    IDirectSound8 *device = open_device();
+    IDirectSoundBuffer *silence = constant(device, RingFrames, 0, 0, 0);
+    IDirectSoundBuffer *voice = constant(device, RingFrames, 0, 0, DSBCAPS_CTRLFREQUENCY);
+    start(silence, DSBPLAY_LOOPING);
+    check_cursors(voice, 0, 0); // Stopped
+    OK(CALL(voice, Play, 0, 0, DSBPLAY_LOOPING));
+    check_cursors(voice, 0, Lead);
+    check_cursors(silence, 0, Startup);
+
+    // What is written there is heard right after the queue and the lead, and leaves the queue alone.
+    write_flags(voice, 0, (const BYTE *)mark, FrameBytes, DSBLOCK_FROMWRITECURSOR);
+    CHECK(captured_frames() == Startup && host.consumed == 0);
+    for (DWORD i = 0; i < Startup; ++i) CHECK(captured(i, 0) == 0 && captured(i, 1) == 0);
+    for (DWORD i = 1; i <= Steps; ++i) {
+        step_period();
+        CHECK(host.consumed == i * PeriodBytes && captured_frames() == Startup + i * Period);
+        // The first four periods consumed are from before the voice joined.
+        check_cursors(voice, i > Periods ? (i - Periods) * Period : 0, i * Period);
+    }
+    _Static_assert(Steps * Period < Lead + RingFrames, "the mark is mixed once");
+    for (DWORD i = 0; i < captured_frames(); ++i) {
+        const BOOL marked = i == Startup + Lead;
+        CHECK(captured(i, 0) == (marked ? mark[0] : 0) && captured(i, 1) == (marked ? mark[1] : 0));
+    }
+
+    // A seek disowns what the voice has queued, but not what the other one has.
+    seek(voice, Seek);
+    check_cursors(voice, Seek, Seek + Lead);
+    check_cursors(silence, Steps * Period, (Steps * Period + Startup) % RingFrames);
+    for (DWORD i = 1; i <= Periods + 1; ++i) {
+        step_period();
+        check_cursors(voice, i > Periods ? Seek + Period : Seek, Seek + i * Period);
+    }
+    seek(voice, Late);
+    check_cursors(voice, Late, Late + Lead - RingFrames);
+
+    // The lead follows the current rate, rounded down.
+    OK(CALL(voice, SetFrequency, 22099));
+    check_cursors(voice, Late, Late + 220 - RingFrames);
+    seek(voice, 0);
+    check_cursors(voice, 0, 220);
+    step_period();
+    check_cursors(voice, 0, Period * 22099 / Rate);
+
+    // A lower rate shortens the lead, but what is queued stays behind the cursor.
+    OK(CALL(voice, SetFrequency, DSBFREQUENCY_ORIGINAL));
+    seek(voice, 0);
+    step_period();
+    step_period();
+    check_cursors(voice, 0, 2 * Period);
+    OK(CALL(voice, SetFrequency, DSBFREQUENCY_MIN));
+    check_cursors(voice, 0, 2 * Period);
+    step_period();
+    check_cursors(voice, 0, 2 * Period + Period * DSBFREQUENCY_MIN / Rate);
+    seek(voice, 0);
+    check_cursors(voice, 0, 1);
+
+    check_short(device, 128, 0, DSBPLAY_LOOPING, Lead % 128, Period % 128);
+    check_short(device, 128, 100, DSBPLAY_LOOPING, (100 + Lead) % 128, (100 + Period) % 128);
+    check_short(device, Lead, 0, DSBPLAY_LOOPING, 0, Period % Lead);
+    // A one-shot's last 50 frames: once they are mixed, the wrapped lead of 30 must not point into them.
+    check_short(device, 150, 100, 0, 130, 0);
+
+    stop(voice);
+    stop(silence);
+    RELEASE(voice);
+    RELEASE(silence);
+    RELEASE(device);
+}
+
 int WINAPI TestMain(const struct Bridge *given)
 {
     bridge = given;
@@ -1954,6 +2071,7 @@ int WINAPI TestMain(const struct Bridge *given)
     RUN(test_streaming);
     RUN(test_pipeline);
     RUN(test_position);
+    RUN(test_write_cursor);
     RUN(test_notify);
     RUN(test_notify_playing);
     RUN(test_enumerate);

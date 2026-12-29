@@ -80,8 +80,8 @@ let [<Literal>] Marks = 32L
 let [<Literal>] Samples = 48L // In place, unlike the others
 
 let [<Literal>] OutputRate = 48000L
-let [<Literal>] Periods = 4L // As in dsound.c, which checks this and LeadFrames.
-let [<Literal>] LeadFrames = 4096L // Output frames that may be rendered ahead: all periods.
+let [<Literal>] Periods = 4L // As in dsound.c, which checks this.
+let [<Literal>] LeadsPerSecond = 100L // The write cursor leads by at least 10 ms.
 let [<Literal>] FloatLimit = 2305843009213693952L // 2^61, in units of the accumulator
 
 let private get (s: int64) (field: int64) : int64 = ptrRead64 (s + field)
@@ -164,8 +164,9 @@ let seek (v: int64) (frame: int64) : unit =
     put v MixFraction 0L
     put v Fresh 1L
 
-/// The write cursor in bytes. While playing it leads by at least four periods, whether or not they
-/// are rendered yet, but always by less than the whole buffer.
+/// The write cursor in bytes. While playing it leads by 10 ms of source frames at the current rate,
+/// rounded down and modulo the buffer, as Wine's does, or by all that this voice has rendered and the
+/// device has not consumed, if that is more. Other voices' queued sound does not count.
 [<UnmanagedCallersOnly(EntryPoint = "RbtDsWriteCursor")>]
 let writeCursor (v: int64) : int64 =
     let play = get v Play
@@ -177,13 +178,16 @@ let writeCursor (v: int64) : int64 =
             let span = v + Spans + period * SpanBytes
             if get span Valid <> 0L then rendered <- rendered + get span Advance
             period <- period + 1L
-        // Rounded up. What is rendered exceeds this only if the rate was lowered since.
-        let lead = (LeadFrames * get v Rate + OutputRate - 1L) / OutputRate
         let frames = get v Frames
-        let wanted = if rendered > lead then rendered else lead
-        let ahead = if wanted >= frames then frames - 1L else wanted
-        let at = play + ahead
-        (if at >= frames then at - frames else at) * get v Align
+        // At most 2000 frames. Dividing by a variable would raise, which needs a heap.
+        let mutable lead = get v Rate / LeadsPerSecond
+        while lead >= frames do lead <- lead - frames
+        // Compared after wrapping, so that a short buffer's lead cannot land in what is rendered.
+        let at =
+            if rendered >= lead then get v Mix
+            elif play + lead >= frames then play + lead - frames
+            else play + lead
+        at * get v Align
 
 // --- mixing -----------------------------------------------------------------
 

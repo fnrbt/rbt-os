@@ -1,7 +1,7 @@
 // DuplicateSoundBuffer as Wine 9 does it, checked through the public API alone. duplicate.sh runs the
 // same executable against Wine's built-in dsound.dll and against ours: duplicate.exe builtin|local.
-// Everything played is silent and muted. Waits are bounded, and nothing depends on how far ahead of
-// the play cursor an implementation mixes.
+// Everything played is silent and muted. Waits are bounded. Only test_write_cursor looks at how far
+// the write cursor leads: exactly Wine's 10 ms for builtin, at least that and bounded for local.
 #include <windows.h>
 #include <mmsystem.h>
 #include <dsound.h>
@@ -20,6 +20,7 @@ enum {
     Mark = 4096,           // A notification position shortly after the start
     NearEnd = Bytes - 9600, // From here, Mark is reached only by wrapping.
     Parked = 4000,         // The stopped original's cursor
+    MaxLead = 4096 * FrameBytes, // Our write cursor's furthest lead, at rates up to 48 kHz
     Timeout = 10000, Grace = 100,
 };
 
@@ -157,6 +158,85 @@ static void test_locks(IDirectSoundBuffer *original, IDirectSoundBuffer *copy)
     unlock(copy, same);
 }
 
+struct Cursors { DWORD play, write; };
+
+static struct Cursors cursors(IDirectSoundBuffer *buffer)
+{
+    struct Cursors c = {~0u, ~0u};
+    OK(CALL(buffer, GetCurrentPosition, &c.play, &c.write));
+    CHECK(c.play < Bytes && c.write < Bytes);
+    return c;
+}
+
+// Whether the cursors held still around the lock, so that its pointer could be checked.
+static BOOL check_write_lock(IDirectSoundBuffer *buffer, const BYTE *base)
+{
+    void *first = NULL, *second = NULL;
+    DWORD firstBytes = 0, secondBytes = 0;
+    const struct Cursors before = cursors(buffer);
+    OK(CALL(buffer, Lock, 64, FrameBytes, &first, &firstBytes, &second, &secondBytes, DSBLOCK_FROMWRITECURSOR));
+    const struct Cursors after = cursors(buffer);
+    OK(CALL(buffer, Unlock, first, firstBytes, second, secondBytes));
+    if (before.play != after.play || before.write != after.write) return FALSE;
+    CHECK((const BYTE *)first == base + before.write); // The offset passed is ignored.
+    return TRUE;
+}
+
+static void check_lead(IDirectSoundBuffer *buffer, DWORD rate, BOOL builtin)
+{
+    const DWORD nominal = rate / 100 * FrameBytes;
+    const struct Cursors c = cursors(buffer);
+    const DWORD lead = (c.write + Bytes - c.play) % Bytes;
+    if (builtin ? lead != nominal : lead < nominal || lead > MaxLead) {
+        printf("rate %lu: play %lu, write %lu, lead %lu, nominal %lu\n", (unsigned long)rate, (unsigned long)c.play,
+               (unsigned long)c.write, (unsigned long)lead, (unsigned long)nominal);
+        fail(__LINE__, "write cursor lead");
+    }
+}
+
+// The write cursor leads while playing, by the current frequency, and meets the play cursor when stopped.
+static void test_write_cursor(IDirectSound8 *device, const DSBUFFERDESC *description, BOOL builtin)
+{
+    static const DWORD rates[] = {22099, Rate}; // The first leads by 220 whole frames.
+    IDirectSoundBuffer *buffer = NULL;
+    OK(CALL(device, CreateSoundBuffer, description, &buffer, NULL));
+    OK(CALL(buffer, SetVolume, DSBVOLUME_MIN));
+    const struct Region all = lock(buffer, 0, Bytes);
+    const BYTE *const base = all.first; // Compared only
+    memset(all.first, 0, Bytes);
+    unlock(buffer, all);
+
+    HANDLE reached = event(), stopped = event();
+    IDirectSoundNotify *notify = notifier(buffer);
+    notify_at(notify, reached, stopped);
+    for (unsigned i = 0; i < sizeof(rates) / sizeof(*rates); ++i) {
+        OK(CALL(buffer, SetFrequency, rates[i])); // The second time while playing
+        OK(CALL(buffer, SetCurrentPosition, NearEnd));
+        if (i == 0) loop(buffer);
+        check_lead(buffer, rates[i], builtin);
+        SIGNALED(reached); // It has really played, and wrapped.
+        for (unsigned n = 0; n < 16; ++n) {
+            check_lead(buffer, rates[i], builtin);
+            check_write_lock(buffer, base); // Conclusive only if the cursors held still
+        }
+    }
+
+    stop(buffer);
+    const struct Cursors halted = cursors(buffer);
+    CHECK(halted.write == halted.play);
+    CHECK(check_write_lock(buffer, base));
+    CHECK(cursor(buffer) == halted.play);
+    OK(CALL(buffer, SetCurrentPosition, Parked + 3)); // Rounded down to a whole frame
+    const struct Cursors parked = cursors(buffer);
+    CHECK(parked.play == Parked && parked.write == Parked);
+    CHECK(check_write_lock(buffer, base));
+
+    CALL(notify, Release);
+    CALL(buffer, Release);
+    CloseHandle(reached);
+    CloseHandle(stopped);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2 && (!strcmp(argv[1], "builtin") || !strcmp(argv[1], "local")));
@@ -249,6 +329,7 @@ int main(int argc, char **argv)
 
     CALL(copyNotify, Release);
     CALL(copy, Release);
+    test_write_cursor(device, &description, !strcmp(argv[1], "builtin")); // With a buffer of its own
     CALL(device, Release);
     const HANDLE events[] = {reached, stopped, copyReached, copyStopped, replacement};
     for (unsigned i = 0; i < sizeof(events) / sizeof(*events); ++i) CloseHandle(events[i]);

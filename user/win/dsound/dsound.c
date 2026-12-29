@@ -22,13 +22,13 @@
 #include <dsound.h>
 
 enum {
-    Periods = 4, PeriodFrames = 1024, PeriodBytes = 4096, // Dsound.fs has Periods and LeadFrames.
+    Periods = 4, PeriodFrames = 1024, PeriodBytes = 4096, // Dsound.fs has Periods.
     // Nominal: the primary buffer has a cursor but no accessible memory. It is longer than all
     // periods together, so that its write cursor never wraps onto its play cursor.
     PrimaryFrames = 8192,
     PollMs = 100, // waveOut reports a failure only when asked.
 };
-_Static_assert(Periods == 4 && Periods * PeriodFrames == 4096, "Dsound.fs Periods and LeadFrames");
+_Static_assert(Periods == 4, "Dsound.fs Periods");
 _Static_assert(PrimaryFrames > Periods * PeriodFrames, "primary cursors stay distinct");
 
 struct Span { int64_t valid, advance, nextFrame, nextFraction, ended; };
