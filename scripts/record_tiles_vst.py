@@ -63,7 +63,6 @@ TOUR_SECONDS, TOUR_FPS = 60, 30 # Generous estimates, for the space check.
 
 # Pace.
 DRAG_SECONDS = 1
-DRAG_STEP = .05                 # Between pointer moves in a drag.
 REFLOW_SECONDS = 2.3            # The observation window after Super+T or a release: the spring, and then its rest.
 READ_SECONDS = .6               # On a result, before the next step.
 
@@ -261,7 +260,7 @@ class WindowTour(Twins):
         self.pause(LATENCY)
         self.button(True)
         self.pause(LATENCY)
-        self.glide(end, DRAG_SECONDS, DRAG_STEP)
+        self.glide(end, DRAG_SECONDS)
         self.pause(LATENCY)
 
     # ---- evidence ----
