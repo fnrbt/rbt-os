@@ -12,6 +12,8 @@
 #include "texture-upload.h"
 #ifdef D3D9_ENGINE
 #include "engine.h"
+// In texture-upload.inc.
+static HRESULT txUpdate(UINT64 texture, const RECT *area, BOOL whole, D3DFORMAT format, const BYTE *data, UINT pitch);
 #endif
 
 // F# exports.
@@ -49,10 +51,12 @@ struct TexSurface {
     UINT64 srgbView;       // of the same texture, created when first sampled as sRGB
     UINT64 frame;          // the last operation that used these handles; see TexFrameDone
     RECT dirty;            // for UpdateTexture; right is 0 if clean
+    RECT pending;          // covers what texture lacks of data; right is 0 if nothing
     UINT width, height;
     DWORD lockFlags;
     BOOL locked;
     BOOL stale;            // data is newer than texture
+    BOOL complete;         // all of texture has been uploaded from data at least once
 };
 
 // A texture, cube texture or standalone surface. Standalone surfaces only expose
@@ -178,6 +182,51 @@ BOOL TexFormat(D3DRESOURCETYPE type, D3DFORMAT format, DWORD usage)
     return texIsSampled(format);
 }
 
+// --- changed regions --------------------------------------------------------------
+
+static RECT texWhole(const struct TexSurface *s, const RECT *rect)
+{
+    return rect ? *rect : (RECT){0, 0, (LONG)s->width, (LONG)s->height};
+}
+
+static BOOL texIsWhole(const struct TexSurface *s, const RECT *rect)
+{
+    return !rect->left && !rect->top && rect->right == (LONG)s->width && rect->bottom == (LONG)s->height;
+}
+
+// The offset of a rectangle in the data, or negative if the format cannot address it.
+static int64_t texRegion(const struct TexSurface *s, const RECT *rect)
+{
+    return TexRegion((int64_t)(DWORD)s->parent->format, s->width, s->height, s->pitch, TEX_PTR(rect));
+}
+
+// Extend a region, which is empty if its right is 0.
+static void texExtend(RECT *region, const RECT *area)
+{
+    if (region->right == 0) {
+        *region = *area;
+        return;
+    }
+    if (area->left < region->left) region->left = area->left;
+    if (area->top < region->top) region->top = area->top;
+    if (area->right > region->right) region->right = area->right;
+    if (area->bottom > region->bottom) region->bottom = area->bottom;
+}
+
+// Record what the next upload must cover: a valid rectangle, or everything.
+static void texPend(struct TexSurface *s, const RECT *rect)
+{
+    const RECT area = texWhole(s, texIsBlock(s->parent->format) ? NULL : rect);
+    texExtend(&s->pending, &area);
+}
+
+// The data changed, anywhere.
+static void texChanged(struct TexSurface *s)
+{
+    texPend(s, NULL);
+    s->stale = TRUE;
+}
+
 // --- renderer handles -------------------------------------------------------------
 
 static void texRetire(struct TexSurface *s)
@@ -194,18 +243,48 @@ static void texRetire(struct TexSurface *s)
     s->texture = s->view = s->srgbView = s->frame = 0;
 }
 
-// Make the renderer's copy current. Changed data goes to a new texture, so that
-// draws already queued keep what they were issued with.
+#ifdef D3D9_ENGINE
+// Update the renderer's texture in place, keeping its views. Earlier draws are submitted first
+// and the renderer works in order, so they still see the old contents. The current operation has
+// not been submitted: if it uses the texture already, only a new one will do. Returns S_FALSE,
+// having done nothing, if the texture must be replaced.
+static HRESULT texUpdate(const struct TexSurface *s)
+{
+    if (!s->view || !s->data || s->frame == texFrame) return S_FALSE;
+    RECT area = s->pending;
+    BOOL whole = !s->complete || texIsWhole(s, &area);
+    int64_t offset = whole ? 0 : texRegion(s, &area);
+    if (offset < 0) { // as in TexDeviceUpdateTexture
+        whole = TRUE;
+        offset = 0;
+    }
+    if (whole) area = texWhole(s, NULL);
+    return txUpdate(s->texture, &area, whole, s->parent->format, s->data + offset, (UINT)s->pitch);
+}
+#endif
+
+// Make the renderer's copy current. Unless texUpdate can do it, changed data goes to a new
+// texture, so that draws already queued keep what they were issued with. After a failure the
+// data is still stale.
 static HRESULT texRefresh(struct TexSurface *s)
 {
     const struct TexResource *r = s->parent;
     if (s->view && (!s->stale || (r->usage & TEX_TARGET))) return S_OK;
-    UINT64 texture = 0, view = 0;
-    const HRESULT hr = TxUpload(&texture, &view, s->width, s->height, r->format, s->data, (UINT)s->pitch, r->usage);
+    HRESULT hr = S_FALSE;
+#ifdef D3D9_ENGINE
+    hr = texUpdate(s);
     if (FAILED(hr)) return hr;
-    texRetire(s);
-    s->texture = texture;
-    s->view = view;
+#endif
+    if (hr == S_FALSE) {
+        UINT64 texture = 0, view = 0;
+        hr = TxUpload(&texture, &view, s->width, s->height, r->format, s->data, (UINT)s->pitch, r->usage);
+        if (FAILED(hr)) return hr;
+        texRetire(s);
+        s->texture = texture;
+        s->view = view;
+    }
+    s->complete = s->data != NULL;
+    s->pending.right = 0;
     s->stale = FALSE;
     return S_OK;
 }
@@ -311,18 +390,7 @@ static void texMark(struct TexResource *r, UINT face, UINT level, const RECT *re
             if (right > width) right = width;
             if (bottom > height) bottom = height;
         }
-        RECT *dirty = &s->dirty;
-        if (dirty->right == 0) {
-            dirty->left = left;
-            dirty->top = top;
-            dirty->right = right;
-            dirty->bottom = bottom;
-        } else {
-            if (left < dirty->left) dirty->left = left;
-            if (top < dirty->top) dirty->top = top;
-            if (right > dirty->right) dirty->right = right;
-            if (bottom > dirty->bottom) dirty->bottom = bottom;
-        }
+        texExtend(&s->dirty, &(RECT){left, top, right, bottom});
     }
 }
 
@@ -472,6 +540,15 @@ static BOOL texIsBeingWritten(const struct TexSurface *s)
     return s->locked && !(s->lockFlags & D3DLOCK_READONLY);
 }
 
+// Whether the current lock changes what the renderer should have. With NO_DIRTY_UPDATE a
+// managed texture is only updated after AddDirtyRect. In the default pool the application has
+// written to the texture itself.
+static BOOL texLockUploads(const struct TexSurface *s)
+{
+    return texIsBeingWritten(s) &&
+           !((s->lockFlags & D3DLOCK_NO_DIRTY_UPDATE) && s->parent->pool == D3DPOOL_MANAGED);
+}
+
 // PreLoad cannot report a failure; the draw will try again and does. If the upload finds that
 // earlier draws failed, the device is lost.
 static void texPreLoad(struct TexSurface *s)
@@ -515,11 +592,6 @@ static HRESULT texGetSurface(struct TexSurface *s, IDirect3DSurface9 **out)
     return S_OK;
 }
 
-static int64_t texRegion(const struct TexSurface *s, const RECT *rect)
-{
-    return TexRegion((int64_t)(DWORD)s->parent->format, s->width, s->height, s->pitch, TEX_PTR(rect));
-}
-
 static HRESULT texLock(struct TexSurface *s, D3DLOCKED_RECT *out, const RECT *rect, DWORD flags)
 {
     if (!out) return D3DERR_INVALIDCALL;
@@ -546,6 +618,8 @@ static HRESULT texLock(struct TexSurface *s, D3DLOCKED_RECT *out, const RECT *re
     }
     s->locked = TRUE;
     s->lockFlags = flags;
+    // Nothing uploads this surface before texUnlock makes it stale.
+    if (texLockUploads(s)) texPend(s, rect);
     out->Pitch = (INT)s->pitch;
     out->pBits = s->data + offset;
     return S_OK;
@@ -554,10 +628,7 @@ static HRESULT texLock(struct TexSurface *s, D3DLOCKED_RECT *out, const RECT *re
 static HRESULT texUnlock(struct TexSurface *s)
 {
     if (!s || !s->locked) return D3DERR_INVALIDCALL;
-    // With NO_DIRTY_UPDATE a managed texture is only updated after AddDirtyRect. In
-    // the default pool the application has written to the texture itself.
-    if (texIsBeingWritten(s) &&
-        !((s->lockFlags & D3DLOCK_NO_DIRTY_UPDATE) && s->parent->pool == D3DPOOL_MANAGED)) s->stale = TRUE;
+    if (texLockUploads(s)) s->stale = TRUE;
     s->locked = FALSE;
     s->lockFlags = 0;
     return S_OK;
@@ -570,7 +641,7 @@ static HRESULT texAddDirty(struct TexResource *r, UINT face, const RECT *rect)
     if (rect && (rect->left < 0 || rect->top < 0 || rect->right <= rect->left || rect->bottom <= rect->top ||
                  rect->right > (LONG)top->width || rect->bottom > (LONG)top->height)) return D3DERR_INVALIDCALL;
     texMark(r, face, 0, rect);
-    for (UINT level = 0; level < r->levels; ++level) r->surfaces[face * r->levels + level].stale = TRUE;
+    for (UINT level = 0; level < r->levels; ++level) texChanged(&r->surfaces[face * r->levels + level]);
     return S_OK;
 }
 
@@ -919,7 +990,7 @@ static void texCopy(struct TexSurface *dst, int64_t dstOffset, const struct TexS
     const int64_t rows = block ? (height + 3) / 4 : height;
     TexCopyRows(TEX_PTR(dst->data + dstOffset), dst->pitch, TEX_PTR(src->data + srcOffset), src->pitch,
                 columns * r->unit, rows);
-    dst->stale = TRUE;
+    texChanged(dst);
 }
 
 HRESULT WINAPI TexDeviceUpdateSurface(IDirect3DDevice9 *, IDirect3DSurface9 *source, const RECT *rect,
@@ -981,9 +1052,7 @@ HRESULT WINAPI TexDeviceUpdateTexture(IDirect3DDevice9 *, IDirect3DBaseTexture9 
             // A level that was never written has undefined contents: leave the destination.
             if (!from->data || !from->dirty.right) continue;
             const RECT *dirty = &from->dirty;
-            const BOOL whole = !dirty->left && !dirty->top && dirty->right == (LONG)from->width &&
-                               dirty->bottom == (LONG)from->height;
-            const int64_t offset = whole ? -1 : texRegion(from, dirty);
+            const int64_t offset = texIsWhole(from, dirty) ? -1 : texRegion(from, dirty);
             // Both have the same layout. A scaled rectangle that the format cannot
             // address (packed pixel pairs) becomes the whole level.
             if (offset < 0) texCopy(to, 0, from, 0, (LONG)from->width, (LONG)from->height);
@@ -1023,11 +1092,6 @@ static HRESULT texCheckBlit(const struct TexSurface *s, const RECT *rect)
     return texRegion(s, rect) < 0 ? D3DERR_INVALIDCALL : S_OK;
 }
 
-static RECT texWhole(const struct TexSurface *s, const RECT *rect)
-{
-    return rect ? *rect : (RECT){0, 0, (LONG)s->width, (LONG)s->height};
-}
-
 HRESULT WINAPI TexDeviceGetRenderTargetData(IDirect3DDevice9 *, IDirect3DSurface9 *source,
                                             IDirect3DSurface9 *destination)
 {
@@ -1044,7 +1108,7 @@ HRESULT WINAPI TexDeviceGetRenderTargetData(IDirect3DDevice9 *, IDirect3DSurface
     struct TexResource *r = dst->parent;
     const UINT index = (UINT)(dst - r->surfaces);
     texMark(r, index / r->levels, index % r->levels, NULL);
-    dst->stale = TRUE;
+    texChanged(dst);
     hr = TxReadPixels(texture, 0, 0, src->width, src->height, dst->data, (UINT)dst->pitch);
     const DWORD fill = texOpaque(r->format);
     if (SUCCEEDED(hr) && fill)
@@ -1105,7 +1169,7 @@ HRESULT WINAPI TexDeviceStretchRect(IDirect3DDevice9 *, IDirect3DSurface9 *sourc
         } else {
             if (indirect) TexCopyRows(TEX_PTR(dst->data + texRegion(dst, destinationRect)), dst->pitch,
                                       TEX_PTR(output), outputPitch, outputPitch, height);
-            dst->stale = TRUE;
+            texChanged(dst);
         }
     }
     if (scratch) VirtualFree(scratch, 0, MEM_RELEASE);
@@ -1125,7 +1189,7 @@ HRESULT WINAPI TexDeviceColorFill(IDirect3DDevice9 *, IDirect3DSurface9 *surface
     if (!texIsTarget(s)) {
         if (!texAllocate(s)) return E_OUTOFMEMORY;
         TexFill(TEX_PTR(s->data + texRegion(s, rect)), s->pitch, width, height, value);
-        s->stale = TRUE;
+        texChanged(s);
         return S_OK;
     }
     UINT64 texture = 0;

@@ -59,12 +59,14 @@ static struct Engine {
     uint32_t colorFormat;
     int64_t targetSecond, passSecond;
     struct ProgramPacket packet;
-    // What the pending draws have in common, and the state of the last one
+    // What the pending draws have in common, and the state, views and samplers of the last one
     int64_t batchPipeline, batchColor, batchSecond, batchDepth;
     int64_t resources, indexed, groupCount;
     uint32_t batchView[6], batchClip[4];
     uint64_t batchViews[16], batchSamplers[16];
     int64_t groups[MaxBatchDraws];
+    // Conservative totals for all pending draws; bufferLimit is for the resources of the last one.
+    int64_t headroom, slots;
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
     .grant = batch + CommandSpace, .limit = FrameCapacity, .passFrame = pass, .passLimit = PassCapacity,
@@ -191,7 +193,9 @@ AT(struct Engine, batchClip, 2656);
 AT(struct Engine, batchViews, 2672);
 AT(struct Engine, batchSamplers, 2800);
 AT(struct Engine, groups, 2928);
-_Static_assert(sizeof(struct Engine) == 3440, "struct Engine");
+AT(struct Engine, headroom, 3440);
+AT(struct Engine, slots, 3448);
+_Static_assert(sizeof(struct Engine) == 3456, "struct Engine");
 _Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
 _Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");
@@ -231,6 +235,7 @@ int32_t EngineCoreShutdown(int64_t);
 int32_t EngineCoreClear(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int32_t EngineCoreDraw(int64_t, int64_t, int64_t);
 int32_t EngineCoreFlush(int64_t);
+int32_t EngineCoreDrain(int64_t);
 int32_t EngineCorePresent(int64_t);
 int32_t EngineCoreSetStage(int64_t, int64_t, int64_t, int64_t);
 int32_t EngineCoreGetStage(int64_t, int64_t, int64_t, int64_t);
@@ -246,6 +251,15 @@ int64_t EngineSend(int64_t data, int64_t bytes)
 int64_t EngineSendDraw(int64_t data, int64_t bytes)
 {
     return D3d9SendDraw((const UINT *)(uintptr_t)data, (UINT)bytes);
+}
+
+// Draws that are waited for. The calls that issued them have already succeeded, so a failure
+// loses the device, as in D3d9SendDraw, even if no earlier draws are in flight.
+int64_t EngineSendFinalDraw(int64_t data, int64_t bytes)
+{
+    const HRESULT hr = D3d9Send((const UINT *)(uintptr_t)data, (UINT)bytes);
+    if (FAILED(hr)) D3d9Lose();
+    return hr;
 }
 
 int64_t EngineNextHandle(int64_t unused)
@@ -284,6 +298,7 @@ HRESULT EngineReset(UINT width, UINT height, D3DFORMAT depthFormat)
 }
 void EngineShutdown(void) { EngineCoreShutdown(E); }
 HRESULT EngineFlush(void) { return EngineCoreFlush(E); }
+HRESULT EngineDrain(void) { return EngineCoreDrain(E); }
 HRESULT EnginePresent(void) { return EngineCorePresent(E); }
 UINT64 EngineBackTexture(void) { return (UINT64)engine.color; }
 

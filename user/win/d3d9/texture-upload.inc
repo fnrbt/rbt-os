@@ -181,6 +181,36 @@ HRESULT TxUpload(UINT64 *texture, UINT64 *view, UINT width, UINT height, D3DFORM
     return D3D_OK;
 }
 
+#ifdef D3D9_ENGINE
+// Update area of an existing sampled texture, without waiting. data points to the area's first
+// pixel; whole means that the area is the entire texture. Returns S_FALSE, having done
+// nothing, if the pixels do not fit one envelope.
+static HRESULT txUpdate(UINT64 texture, const RECT *area, BOOL whole, D3DFORMAT format, const BYTE *data, UINT pitch)
+{
+    const UINT width = (UINT)(area->right - area->left), height = (UINT)(area->bottom - area->top);
+    const UINT rowBytes = width * 4;
+    const UINT bytes = rowBytes * height;
+    if (bytes > TxPayloadBytes) return S_FALSE;
+    const HRESULT flushed = D3d9FlushDraws();
+    if (FAILED(flushed)) return flushed;
+    txBegin(TRUE);
+    if (whole) {
+        TX_EMIT(TxWriteTexture, texture, rowBytes, width, height);
+    } else {
+        // In the order in which the commands create them
+        const UINT64 staging = D3d9NextHandle();
+        const UINT64 commandBuffer = D3d9NextHandle();
+        TX_EMIT(TxCreateStaging, staging, bytes);
+        TX_EMIT(TxCopyRows, staging, rowBytes, texture, (UINT)area->left, (UINT)area->top, width, height,
+                commandBuffer);
+        TX_EMIT(TxDestroyStaging, staging);
+    }
+    txConvert(format, data, pitch, width, 0, height);
+    const UINT size = txFinish(bytes);
+    return D3d9SendDraw(txEnvelope, size);
+}
+#endif
+
 HRESULT TxSrgbView(UINT64 texture, BOOL colorTarget, UINT64 *view)
 {
     if (!view) return D3DERR_INVALIDCALL;

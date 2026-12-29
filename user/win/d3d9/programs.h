@@ -1,4 +1,4 @@
-// Shader model 3, vertex declarations, streams and event queries for d3d9.c.
+// Shader models 2 (vs_2_0, ps_2_0) and 3, vertex declarations, streams and event queries for d3d9.c.
 // Programs.fs implements them; programs.c holds their storage and COM ABI.
 #pragma once
 #include <windows.h>
@@ -62,7 +62,10 @@ struct ProgramPacket {
     uint64_t vertices, vertexBytes, vertexCount; // float4[inputCount] each; a triangle list without indices
     uint64_t inputCount, inputLocations; // uint32_t[inputCount]: ascending v registers
     uint64_t samplerMask; // Samplers that the pixel shader declares
-    uint64_t vsConstantUsed, psConstantUsed; // Reads a c register that it does not define
+    // Counts: one more than the highest c register that the shader reads but does not define, or 0
+    // if there is none. 256 if a vertex shader addresses c registers relatively. The coefficients
+    // of a shader model 2 SINCOS are not included.
+    uint64_t vsConstantUsed, psConstantUsed;
     uint64_t colorMask; // Color outputs that the pixel shader writes: 1 for oC0, 3 for oC0 and oC1
     // uint32_t[indexCount]: a triangle list of indices below vertexCount, or both 0. With
     // indices, vertexCount can be anything from 1. indexCount vertices would fit 1 MiB.

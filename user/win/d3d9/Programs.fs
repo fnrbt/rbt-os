@@ -1,5 +1,5 @@
-/// Programmable Direct3D 9 for the compact Win64 client: shader model 3 objects, vertex
-/// declarations, shader constants, streams and event queries, without a heap.
+/// Programmable Direct3D 9 for the compact Win64 client: shader model 2 (vs_2_0, ps_2_0) and 3
+/// objects, vertex declarations, shader constants, streams and event queries, without a heap.
 ///
 /// programs.c owns the storage. `p` is the address of its struct State, `s` that of d3d9.c's.
 /// Arguments are widened as described in D3d9.fs. An entry that changes how many objects the
@@ -164,15 +164,19 @@ let OKind = 24L
 let OOffset = 32L
 [<Literal>]
 let OLength = 40L
-/// Shader: declared v registers. Declaration: has pretransformed positions.
+/// Shader: declared v registers. ps_2_0: declared t registers, and v registers from bit
+/// ColorVaryings. Declaration: has pretransformed positions.
 [<Literal>]
 let OInputs = 48L
 /// Vertex shader: declared o registers. Pixel shader: declared vPos and vFace.
+/// vs_2_0: written oT registers, oD registers from bit ColorVaryings, and the components of
+/// oPos from bit PositionComponents. The first two match OInputs of a ps_2_0 shader.
 [<Literal>]
 let OOutputs = 56L
 [<Literal>]
 let OSamplers = 64L
-/// The shader may read a c register that it does not define.
+/// One more than the highest c register that the shader reads but does not define, or 0 if there
+/// is none. With relative addressing it may read them all: 256.
 [<Literal>]
 let OConstants = 72L
 /// Shader: number of v registers. Declaration: number of elements. Query: issued.
@@ -191,6 +195,10 @@ let OExternals = 160L
 [<Literal>]
 let ODefinitions = 168L
 
+[<Literal>]
+let ColorVaryings = 8L
+[<Literal>]
+let PositionComponents = 16L
 [<Literal>]
 let ExternalBools = 16L
 [<Literal>]
@@ -353,6 +361,10 @@ let programActive (p: int64) : int =
 // --- shader validation -----------------------------------------------------------
 // The tokens are checked for structure, register use and nesting, so that whoever
 // translates them can walk them safely. Which arithmetic is supported is up to them.
+// `version` is the shader's version token, which gives its stage and shader model.
+
+let isPixel (version: int64) : bool = (version >>> 16) = 0xFFFFL
+let isModel2 (version: int64) : bool = (version &&& 0xFFFFL) = 0x200L
 
 let registerType (token: int64) : int64 = ((token >>> 28) &&& 7L) ||| ((token >>> 8) &&& 0x18L)
 let registerNumber (token: int64) : int64 = token &&& 0x7FFL
@@ -364,13 +376,41 @@ let setBit (set: int64) (n: int64) : unit =
     let word = set + (n >>> 6) * 8L
     ptrWrite64 word (ptrRead64 word ||| (1L <<< int (n &&& 63L)))
 
-let floatLimit (pixel: bool) : int64 = if pixel then 224L else 256L
-let inputLimit (pixel: bool) : int64 = if pixel then 10L else 16L
+let tempLimit (version: int64) : int64 = if isModel2 version then 12L else 32L
+let floatLimit (version: int64) : int64 =
+    if not (isPixel version) then 256L elif isModel2 version then 32L else 224L
+/// Registers of an input type: v, or t in ps_2_0
+let inputLimit (version: int64) (kind: int64) : int64 =
+    if not (isPixel version) then 16L
+    elif not (isModel2 version) then 10L
+    elif kind = 3L then 8L
+    else 2L
 
-/// Destinations * 8 + sources of an instruction, -1 if this stage of shader model 3 does not
+/// The bit of an input register in OInputs
+let inputBit (version: int64) (kind: int64) (n: int64) : int64 =
+    if isPixel version && isModel2 version && kind = 1L then ColorVaryings + n else n
+
+/// Are these consecutive registers of a type inputs that the shader declares?
+let declaresInputs (o: int64) (version: int64) (kind: int64) (n: int64) (rows: int64) : bool =
+    let wanted = (1L <<< int rows) - 1L
+    (kind = 1L || (kind = 3L && isPixel version && isModel2 version)) &&
+    n + rows <= inputLimit version kind &&
+    ((get o OInputs >>> int (inputBit version kind n)) &&& wanted) = wanted
+
+/// Instructions of shader model 3 that vs_2_0 or ps_2_0 lacks
+let needsModel3 (pixel: bool) (op: int64) : bool =
+    op = 41L || op = 44L || op = 45L || (op >= 93L && op <= 96L) || // IFC, BREAK, BREAKC, TEXLDD, SETP, TEXLDL, BREAKP
+    // All flow control and subroutines, DSX, DSY
+    (pixel && ((op >= 25L && op <= 30L) || (op >= 38L && op <= 43L) || op = 91L || op = 92L))
+
+/// Destinations * 8 + sources of an instruction, -1 if this stage of the shader model does not
 /// have it, or -2 for subroutines.
-let operandShape (pixel: bool) (op: int64) (length: int64) : int64 =
-    if op = 0L || op = 29L || op = 39L || (op >= 42L && op <= 44L) then 0L // NOP, ENDLOOP, ENDREP, ELSE, ENDIF, BREAK
+let operandShape (version: int64) (op: int64) (length: int64) : int64 =
+    let pixel = isPixel version
+    if isModel2 version && needsModel3 pixel op then -1L
+    // SINCOS with its two coefficients, and SGN with its two temporaries
+    elif isModel2 version && (op = 37L || (op = 34L && not pixel)) then 11L
+    elif op = 0L || op = 29L || op = 39L || (op >= 42L && op <= 44L) then 0L // NOP, ENDLOOP, ENDREP, ELSE, ENDIF, BREAK
     elif op = 25L || op = 26L || op = 28L || op = 30L then -2L      // CALL, CALLNZ, RET, LABEL
     elif op = 38L || op = 40L || op = 96L then 1L                   // REP, IF, BREAKP
     elif op = 27L || op = 41L || op = 45L then 2L                   // LOOP, IFC, BREAKC
@@ -405,12 +445,16 @@ let sourceRows (op: int64) (index: int64) : int64 =
     elif op = 24L then 2L
     else 3L
 
-let checkFloatConstant (p: int64) (o: int64) (pixel: bool) (n: int64) (rows: int64) (relative: bool) : int =
-    if n + rows > floatLimit pixel || (relative && pixel) then InvalidCall
+/// All definitions precede the reads, so what is not defined yet is the application's to set.
+let checkFloatConstant (p: int64) (o: int64) (version: int64) (n: int64) (rows: int64) (relative: bool) : int =
+    if n + rows > floatLimit version || (relative && isPixel version) then InvalidCall
+    elif relative then
+        put o OConstants (floatLimit version)
+        Ok
     else
         let mutable i = n
         while i < n + rows do
-            if relative || not (hasBit (p + PDefinedFloats) i) then put o OConstants 1L
+            if not (hasBit (p + PDefinedFloats) i) then put o OConstants (most (get o OConstants) (i + 1L))
             i <- i + 1L
         Ok
 
@@ -440,38 +484,90 @@ let checkBoolean (p: int64) (o: int64) (token: int64) : int =
         if not (hasBit (p + PDefinedBools) n) then setBit (o + OExternals) (ExternalBools + n)
         Ok
 
-let checkSource (p: int64) (o: int64) (pixel: bool) (op: int64) (index: int64) (token: int64) : int =
+/// Sources of which shader model 2 reads one component, which a replicate swizzle must select
+let isScalarSource (op: int64) (index: int64) : bool =
+    op = 32L || // both of POW
+    (index = 0L && (op = 6L || op = 7L || op = 14L || op = 15L || op = 37L || op = 78L || op = 79L)) || // RCP, RSQ, EXP, LOG, SINCOS, EXPP, LOGP
+    (index = 2L && op = 90L) // DP2ADD
+
+let isReplicate (token: int64) : bool =
+    ((token >>> 16) &&& 255L) = ((token >>> 16) &&& 3L) * 0x55L
+
+/// Does shader model 2 allow the instruction to write these components?
+let validWriteMask2 (op: int64) (mask: int64) : bool =
+    if op = 37L then mask <= 3L                                                       // SINCOS: x, y
+    elif op = 33L then mask <= 7L                                                     // CRS: x, y, z
+    elif op >= 20L && op <= 24L then mask < (1L <<< int (sourceRows op 1L)) // one per matrix row
+    else true
+
+let checkSource (p: int64) (o: int64) (version: int64) (op: int64) (index: int64) (token: int64) : int =
+    let pixel = isPixel version
+    let model2 = isModel2 version
     let kind = registerType token
     let n = registerNumber token
     let relative = isRelative token
     let rows = sourceRows op index
-    if index = 1L && (op = 66L || op = 93L || op = 95L) then
-        accept (kind = 10L && not relative && n < 16L && hasBit (o + OSamplers) n)
+    // Shader model 2 addresses only c registers, and has no modifier but negation. checkBoolean
+    // has its own rule for the condition of an IF.
+    if model2 && (hasReserved token || (relative && kind <> 2L) || (op <> 40L && sourceModifier token > 1L) ||
+                  (isScalarSource op index && not (isReplicate token))) then
+        InvalidCall
+    elif index = 1L && (op = 66L || op = 93L || op = 95L) then
+        accept (kind = 10L && not relative && n < 16L && hasBit (o + OSamplers) n &&
+                (not model2 || (token &&& 0xFFF0000L) = 0xE40000L))
+    // The coefficients of SINCOS have prescribed values, which the renderer does not read. So they
+    // do not count as constants that the application must supply.
+    elif model2 && op = 37L && index > 0L then
+        accept (kind = 2L && not relative && n < floatLimit version && sourceModifier token = 0L)
+    elif model2 && op = 34L && index > 0L then accept (kind = 0L && n < tempLimit version)
     elif op = 38L || (op = 27L && index = 1L) then checkInteger p o op token
     elif op = 27L then
         accept (kind = 15L && n = 0L && not relative && not (hasReserved token) && sourceModifier token = 0L)
-    elif op = 96L || (op = 40L && kind = 19L) then accept (kind = 19L && n = 0L && not relative)
+    elif op = 96L || (op = 40L && kind = 19L) then accept (not model2 && kind = 19L && n = 0L && not relative)
     elif op = 40L then checkBoolean p o token
-    elif kind = 0L then accept (not relative && n + rows <= 32L)
-    elif kind = 1L then
-        let wanted = (1L <<< int rows) - 1L
-        accept (n + rows <= inputLimit pixel && ((get o OInputs >>> int n) &&& wanted) = wanted)
-    elif kind = 2L then checkFloatConstant p o pixel n rows relative
-    elif kind = 15L then accept (n = 0L && not relative)
-    elif kind = 17L then accept (pixel && n < 2L && not relative && hasBit (o + OOutputs) n)
+    elif kind = 0L then accept (not relative && n + rows <= tempLimit version)
+    elif kind = 1L || kind = 3L then accept (declaresInputs o version kind n rows)
+    elif kind = 2L then checkFloatConstant p o version n rows relative
+    elif kind = 15L then accept (not model2 && n = 0L && not relative)
+    elif kind = 17L then accept (not model2 && pixel && n < 2L && not relative && hasBit (o + OOutputs) n)
     else InvalidCall
 
-let checkDestination (o: int64) (pixel: bool) (op: int64) (token: int64) : int =
+/// The outputs of vs_2_0, which it writes without declaring them
+let checkVertexOutput2 (o: int64) (kind: int64) (n: int64) (mask: int64) : int =
+    if kind = 4L && n = 0L then
+        put o OOutputs (get o OOutputs ||| (mask <<< int PositionComponents))
+        Ok
+    elif kind = 4L && n < 3L then NotAvailable // oFog and oPts
+    elif kind = 5L && n < 2L then
+        setBit (o + OOutputs) (ColorVaryings + n)
+        Ok
+    elif kind = 6L && n < 8L then
+        setBit (o + OOutputs) n
+        Ok
+    else InvalidCall
+
+let checkDestination (o: int64) (version: int64) (op: int64) (token: int64) : int =
+    let pixel = isPixel version
+    let model2 = isModel2 version
     let kind = registerType token
     let n = registerNumber token
     let relative = isRelative token
-    if (token &&& 0xF0000L) = 0L then InvalidCall
+    let mask = (token >>> 16) &&& 15L
+    if mask = 0L then InvalidCall
+    // Shader model 2 has no shift here and no centroid. ps_2_0 has saturation and partial precision.
+    elif model2 && (relative || hasReserved token ||
+                    (token &&& (if pixel then 0xFC00000L else 0xFF00000L)) <> 0L) then InvalidCall
+    // TEXKILL has no result to saturate, and oDepth is its x component.
+    elif model2 && (not (validWriteMask2 op mask) || (op = 65L && (token &&& 0x100000L) <> 0L) ||
+                    (pixel && kind = 9L && (mask &&& 1L) = 0L)) then InvalidCall
     elif op = 94L then accept (kind = 19L && n = 0L && not relative) // SETP writes p0.
     elif op = 46L then accept (kind = 3L && n = 0L && not relative)  // MOVA writes a0.
-    elif kind = 0L then accept (n < 32L && not relative)
-    elif op = 65L then accept (kind = 1L && n < 10L && not relative && hasBit (o + OInputs) n)
+    elif kind = 0L then accept (n < tempLimit version && not relative)
+    elif op = 65L then accept (not relative && declaresInputs o version kind n 1L)
+    elif model2 && not pixel then checkVertexOutput2 o kind n mask
     elif pixel then
-        if relative then InvalidCall
+        // ps_2_0 cannot write part of a color.
+        if relative || (model2 && kind = 8L && mask <> 15L) then InvalidCall
         elif kind = 8L && n < 2L then
             setBit (o + OColors) n
             Ok
@@ -479,19 +575,37 @@ let checkDestination (o: int64) (pixel: bool) (op: int64) (token: int64) : int =
         else accept (kind = 9L && n = 0L)
     else accept (kind = 6L && n < 12L && hasBit (o + OOutputs) n)
 
+/// Is a LOOP open, or a REP if those count too?
+let insideLoop (p: int64) (orRep: bool) : bool =
+    let depth = get p PDepth
+    let stack = get p PStack
+    let mutable found = false
+    let mutable i = 0L
+    while i < depth do
+        let block = (stack >>> int (i * 2L)) &&& 3L
+        if block = 3L || (block = 0L && orRep) then found <- true
+        i <- i + 1L
+    found
+
 /// The token after a relative parameter: aL, or a0 in a vertex shader.
-let validAddress (pixel: bool) (token: int64) : bool =
+let validAddress (p: int64) (version: int64) (token: int64) : bool =
     let kind = registerType token
+    let swizzle = (token >>> 16) &&& 255L
     isParameter token && not (isRelative token) && registerNumber token = 0L &&
-    (kind = 15L || (kind = 3L && not pixel))
+    (kind = 15L || (kind = 3L && not (isPixel version))) &&
+    // Shader model 2: one component of a0, or aL while it exists
+    (not (isModel2 version) ||
+     (not (hasReserved token) && sourceModifier token = 0L &&
+      (if kind = 15L then insideLoop p false else swizzle = (swizzle &&& 3L) * 0x55L)))
 
 /// Track flow control blocks: 0 REP, 1 IF, 2 ELSE, 3 LOOP.
-let checkNesting (p: int64) (op: int64) : int =
+let checkNesting (p: int64) (version: int64) (op: int64) : int =
     let depth = get p PDepth
     let stack = get p PStack
     let top = if depth = 0L then -1L else stack &&& 3L
     if op = 27L || op = 38L || op = 40L || op = 41L then
-        if depth = 24L then InvalidCall
+        // Loops of vs_2_0 do not nest.
+        if depth = 24L || (isModel2 version && op <= 38L && insideLoop p true) then InvalidCall
         else
             put p PStack ((stack <<< 2) ||| (if op = 27L then 3L elif op = 38L then 0L else 1L))
             put p PDepth (depth + 1L)
@@ -503,17 +617,10 @@ let checkNesting (p: int64) (op: int64) : int =
         put p PStack (stack >>> 2)
         put p PDepth (depth - 1L)
         accept (if op = 29L then top = 3L elif op = 39L then top = 0L else top = 1L || top = 2L)
-    elif op = 44L || op = 45L || op = 96L then
-        let mutable inLoop = false
-        let mutable i = 0L
-        while i < depth do
-            let block = (stack >>> int (i * 2L)) &&& 3L
-            if block = 0L || block = 3L then inLoop <- true
-            i <- i + 1L
-        accept inLoop
+    elif op = 44L || op = 45L || op = 96L then accept (insideLoop p true)
     else Ok
 
-let checkOperands (p: int64) (o: int64) (pixel: bool) (at: int64) (op: int64) (length: int64)
+let checkOperands (p: int64) (o: int64) (version: int64) (at: int64) (op: int64) (length: int64)
                   (predicated: bool) (shape: int64) : int =
     let destinations = shape >>> 3
     let finish = at + 4L + length * 4L
@@ -529,29 +636,42 @@ let checkOperands (p: int64) (o: int64) (pixel: bool) (at: int64) (op: int64) (l
             let token = read32 cursor
             let relative = isRelative token
             if not (isParameter token) || (relative && cursor + 8L > finish) then result <- InvalidCall
-            elif relative && not (validAddress pixel (read32 (cursor + 4L))) then result <- InvalidCall
-            elif i < destinations then result <- checkDestination o pixel op token
+            elif relative && not (validAddress p version (read32 (cursor + 4L))) then result <- InvalidCall
+            elif i < destinations then result <- checkDestination o version op token
             elif i < first then
                 result <- accept (registerType token = 19L && registerNumber token = 0L && not relative)
-            else result <- checkSource p o pixel op (i - first) token
+            else result <- checkSource p o version op (i - first) token
             cursor <- cursor + (if relative then 8L else 4L)
             i <- i + 1L
     if result = Ok && cursor <> finish then InvalidCall else result
 
-/// DEF, DEFI and DEFB
-let checkDefinition (p: int64) (pixel: bool) (at: int64) (op: int64) (length: int64) : int =
-    if length <> (if op = 47L then 2L else 5L) then InvalidCall
+/// DEF, DEFI and DEFB. ps_2_0 has only DEF.
+let checkDefinition (p: int64) (version: int64) (at: int64) (op: int64) (length: int64) : int =
+    if length <> (if op = 47L then 2L else 5L) || (op <> 81L && isPixel version && isModel2 version) then InvalidCall
     else
         let token = read32 (at + 4L)
         let n = registerNumber token
         let kind = if op = 81L then 2L elif op = 48L then 7L else 14L
-        let limit = if op = 81L then floatLimit pixel else 16L
+        let limit = if op = 81L then floatLimit version else 16L
         if not (isParameter token) || isRelative token || registerType token <> kind || n >= limit then InvalidCall
+        // A full write mask, no modifiers and no reserved bits
+        elif isModel2 version && (token &&& 0xFFFC000L) <> 0xF0000L then InvalidCall
         else
             setBit (p + (if op = 81L then PDefinedFloats elif op = 48L then PDefinedInts else PDefinedBools)) n
             Ok
 
-let checkDeclaration (o: int64) (pixel: bool) (at: int64) (length: int64) : int =
+/// Does a vertex shader already declare an input with this semantic?
+let hasSemantic (o: int64) (semantic: int64) : bool =
+    let mutable found = false
+    let mutable n = 0L
+    while n < 16L do
+        if hasBit (o + OInputs) n && read32 (o + OSemantics + n * 4L) = semantic then found <- true
+        n <- n + 1L
+    found
+
+let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : int =
+    let pixel = isPixel version
+    let model2 = isModel2 version
     if length <> 2L then InvalidCall
     else
         let info = read32 (at + 4L)
@@ -559,9 +679,22 @@ let checkDeclaration (o: int64) (pixel: bool) (at: int64) (length: int64) : int 
         let kind = registerType token
         let n = registerNumber token
         let usage = info &&& 31L
+        let semantic = usage ||| (((info >>> 16) &&& 15L) <<< 8)
         if not (isParameter info) || not (isParameter token) || isRelative token then InvalidCall
+        // ps_2_0 has the modifiers for partial precision, and for centroid sampling.
+        elif model2 && (hasReserved token || (token &&& 0xF0000L) = 0L ||
+                        (token &&& (if pixel then 0xF900000L else 0xFF00000L)) <> 0L) then InvalidCall
+        elif model2 && (token &&& 0x400000L) <> 0L then NotAvailable
+        elif model2 && pixel && (kind = 1L || kind = 3L) then
+            // The register is the semantic, and the info token has none.
+            if info <> 0x80000000L || n >= inputLimit version kind ||
+               hasBit (o + OInputs) (inputBit version kind n) then InvalidCall
+            else
+                setBit (o + OInputs) (inputBit version kind n)
+                Ok
         elif kind = 1L then
-            if n >= inputLimit pixel || usage > 13L then InvalidCall
+            if n >= inputLimit version kind || usage > 13L ||
+               (model2 && ((info &&& 0x7FF0FFE0L) <> 0L || hasSemantic o semantic)) then InvalidCall
             elif pixel then
                 // Several semantics may share a register.
                 setBit (o + OInputs) n
@@ -570,9 +703,9 @@ let checkDeclaration (o: int64) (pixel: bool) (at: int64) (length: int64) : int 
             else
                 setBit (o + OInputs) n
                 put o OCount (get o OCount + 1L)
-                write32 (o + OSemantics + n * 4L) (usage ||| (((info >>> 16) &&& 15L) <<< 8))
+                write32 (o + OSemantics + n * 4L) semantic
                 Ok
-        elif kind = 6L && not pixel then
+        elif kind = 6L && not pixel && not model2 then
             if n >= 12L || usage > 13L then InvalidCall
             else
                 setBit (o + OOutputs) n
@@ -581,37 +714,49 @@ let checkDeclaration (o: int64) (pixel: bool) (at: int64) (length: int64) : int 
             let texture = (info >>> 27) &&& 15L // 2D, CUBE or VOLUME
             // The other bits of the info token are reserved, and a sampler has no partial write mask.
             if n >= 16L || texture < 2L || texture > 4L || (info &&& 0x7FFFFFFL) <> 0L ||
-               (token &&& 0xF0000L) <> 0xF0000L then InvalidCall
+               (token &&& 0xF0000L) <> 0xF0000L ||
+               (model2 && (not pixel || hasBit (o + OSamplers) n)) then InvalidCall
             // There is no vertex texture fetch, and the renderer samples only 2D textures.
             elif not pixel || texture <> 2L then NotAvailable
             else
                 setBit (o + OSamplers) n
                 Ok
-        elif kind = 17L && pixel && n < 2L then
+        elif kind = 17L && pixel && not model2 && n < 2L then
             setBit (o + OOutputs) n
             Ok
         else InvalidCall
 
 /// One instruction whose tokens are within bounds.
-let checkInstruction (p: int64) (o: int64) (pixel: bool) (at: int64) : int =
+let checkInstruction (p: int64) (o: int64) (version: int64) (at: int64) : int =
     let token = read32 at
     let op = token &&& 0xFFFFL
     let length = (token >>> 24) &&& 15L
     let predicated = (token &&& 0x10000000L) <> 0L
     // Bits 29 to 31 are reserved, or belong to older shader models.
-    if (token &&& 0xE0000000L) <> 0L || not (validControls op ((token >>> 16) &&& 255L)) then InvalidCall
+    if (token &&& 0xE0000000L) <> 0L || not (validControls op ((token >>> 16) &&& 255L)) ||
+       (predicated && isModel2 version) then InvalidCall
     elif op = 31L || op = 47L || op = 48L || op = 81L then
         if predicated || get p PStarted <> 0L then InvalidCall
-        elif op = 31L then checkDeclaration o pixel at length
-        else checkDefinition p pixel at op length
+        elif op = 31L then checkDeclaration o version at length
+        else checkDefinition p version at op length
     else
         put p PStarted 1L
-        let shape = operandShape pixel op length
+        let shape = operandShape version op length
         if shape = -1L then InvalidCall
         elif shape = -2L then NotAvailable
         else
-            let nesting = checkNesting p op
-            if nesting <> Ok then nesting else checkOperands p o pixel at op length predicated shape
+            let nesting = checkNesting p version op
+            let operands =
+                if nesting <> Ok then nesting else checkOperands p o version at op length predicated shape
+            // A TEXLD of shader model 2 with an LOD bias, if it is well-formed
+            if operands = Ok && isModel2 version && op = 66L && ((token >>> 16) &&& 255L) = 2L then NotAvailable
+            else operands
+
+/// Has a complete shader written what its shader model requires? Shader model 3 is not checked.
+let writesOutputs (o: int64) (version: int64) : bool =
+    if not (isModel2 version) then true
+    elif isPixel version then get o OColors <> 0L
+    else (get o OOutputs >>> int PositionComponents) = 15L
 
 /// Validate a shader and describe it in the free entry `o`. The application gives no length:
 /// nothing past the END token, or past MaxShaderBytes, is read.
@@ -619,7 +764,7 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
     let pixel = kind = KindPixelShader
     let version = read32 code
     if (version >>> 16) <> (if pixel then 0xFFFFL else 0xFFFEL) then InvalidCall
-    elif (version &&& 0xFFFFL) <> 0x300L then NotAvailable
+    elif (version &&& 0xFFFFL) <> 0x300L && not (isModel2 version) then NotAvailable
     else
         let mutable field = PStarted
         while field <= PDefinedBools do
@@ -645,11 +790,12 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
                     let size = 4L + ((token >>> 24) &&& 15L) * 4L
                     if at + size > MaxShaderBytes then result <- OutOfVideoMemory
                     else
-                        result <- checkInstruction p o pixel (code + at)
+                        result <- checkInstruction p o version (code + at)
                         at <- at + size
         put o OLength at
+        if result = Ok && not (writesOutputs o version) then InvalidCall
         // Without inputs there would be no vertices to submit.
-        if result = Ok && not pixel && get o OCount = 0L then NotAvailable
+        elif result = Ok && not pixel && get o OCount = 0L then NotAvailable
         // Both targets are attached for oC1, and target 0 must not become undefined.
         elif result = Ok && get o OColors = 2L then NotAvailable
         else result
@@ -1186,6 +1332,17 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 120L (if indices = 0L then 0L else get p PPackedIndices)
     put out 128L indices
 
+/// Can the shaders form a pipeline? Their shader models must agree. In model 2, the vertex shader
+/// must write every t and v register that the pixel shader declares. Model 3 varyings are left to
+/// the renderer.
+let shadersMatch (p: int64) (vertexShader: int64) (pixelShader: int64) : bool =
+    let arena = get p PArena
+    let vertexVersion = read32 (arena + get vertexShader OOffset)
+    let pixelVersion = read32 (arena + get pixelShader OOffset)
+    let inputs = get pixelShader OInputs
+    (vertexVersion &&& 0xFFFFL) = (pixelVersion &&& 0xFFFFL) &&
+    (not (isModel2 vertexVersion) || (inputs &&& get vertexShader OOutputs) = inputs)
+
 /// Validate the draw in PDrawType .. PDrawOut and pack it. A rejected draw leaves the packet
 /// and all bindings as they were.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramDraw")>]
@@ -1208,6 +1365,7 @@ let programDraw (p: int64) (s: int64) : int =
     elif kind < 4L || vertexShader = 0L || pixelShader = 0L ||
          (declaration <> 0L && get declaration OInputs <> 0L) ||
          (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
+    elif not (shadersMatch p vertexShader pixelShader) then InvalidCall
     // Even if no vertex is reused, the draw must fit. This also bounds its corners by PackSlots.
     elif primitives * 48L * get vertexShader OCount > get p PVertexCapacity then OutOfVideoMemory
     else

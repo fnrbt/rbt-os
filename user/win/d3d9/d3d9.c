@@ -4,7 +4,8 @@
 //
 // By default this is all of the compact DLL. With D3D9_ENGINE it is the center of
 // the desktop DLL: textures.c, programs.c and engine.c add shaders, textures and
-// a renderer, which executes clears at once but may queue draws until EngineFlush.
+// a renderer, which submits clears at once but may queue draws until EngineFlush,
+// EngineDrain or EnginePresent.
 #define CONST_VTABLE
 #define INITGUID
 #define WIN32_LEAN_AND_MEAN
@@ -124,10 +125,10 @@ static const D3DCAPS9 caps = {
 #ifdef D3D9_ENGINE
     // Textures in the default pool can be dynamic, and D3DLOCK_DISCARD keeps earlier draws intact.
     .Caps2 = D3DCAPS2_DYNAMICTEXTURES,
-    // No shader version is claimed: 0.0, with the tag of its stage. Shader model 3 objects can be
-    // created, but parts of the model are missing, such as vertex textures and more than two
-    // targets, and older models are refused. Integer and boolean constants do work: Programs.fs
-    // defines them in the shader for each draw.
+    // No shader version is claimed: 0.0, with the tag of its stage. Shaders of models 2 and 3 can
+    // be created, but support for both is partial: subroutines and some sampler types are missing,
+    // for example, as are the vertex textures of model 3 and more than two targets. Integer and
+    // boolean constants do work: Programs.fs defines them in the shader for each draw.
     // Two targets need the same size and format, and share the blending states and
     // COLORWRITEENABLE: none of the MRT bits of PrimitiveMiscCaps is claimed.
     // Neither are cube maps, mipmaps or lighting. The fixed-function pipeline has one
@@ -468,15 +469,16 @@ static void discardRecording(void)
 }
 
 // Draws reach the renderer in two steps: the engine queues them, and EngineFlush submits what
-// it has queued through D3d9SendDraw, which need not wait. All other submissions wait for
-// everything before them, and also fail if earlier draws did. None of the functions that
-// submit may flush, since the engine calls them while it does.
+// it has queued through D3d9SendDraw, which need not wait. Clears and updates of sampled textures
+// may use D3d9SendDraw too. All other submissions, including the queued draws that EngineDrain and
+// EnginePresent submit, wait for everything before them, and also fail if earlier draws did.
+// None of the functions that submit may flush, since the engine calls them while it does.
 //
 // A draw can thus fail after its call has succeeded. Its results are gone, so the device is
 // then lost: that is how a failure noticed where none can be returned, such as in a Release,
-// reaches the application. Reset recovers.
+// reaches the application. Reset recovers. The same goes for all that D3d9SendDraw submits.
 
-// Has any draw been submitted since the last submission that waited and succeeded?
+// Has D3d9SendDraw submitted anything since the last submission that waited and succeeded?
 static BOOL drawsInFlight;
 
 void D3d9Lose(void) { state.lost = TRUE; }
@@ -514,7 +516,7 @@ HRESULT D3d9FlushDraws(void)
     return state.lost ? D3DERR_DEVICELOST : D3D_OK;
 }
 
-// Wait for the draws in flight, if any, with a batch of no commands.
+// Wait for what D3d9SendDraw has in flight, if anything, with a batch of no commands.
 static HRESULT fence(void)
 {
     static const UINT empty[] = {
@@ -524,11 +526,13 @@ static HRESULT fence(void)
     return drawsInFlight ? D3d9Send(empty, sizeof empty) : D3D_OK;
 }
 
+// Submit the pending draws and wait for everything. Draws that EngineDrain has waited for leave
+// nothing in flight, so the fence is only for when none were pending, or they failed.
 HRESULT D3d9Drain(void)
 {
-    const HRESULT flushed = D3d9FlushDraws();
+    if (FAILED(EngineDrain())) D3d9Lose();
     const HRESULT fenced = fence();
-    return FAILED(flushed) ? flushed : fenced;
+    return state.lost ? D3DERR_DEVICELOST : fenced;
 }
 
 // Call after anything that may have dropped the last device reference. That can

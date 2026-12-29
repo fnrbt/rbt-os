@@ -52,7 +52,6 @@ static const DWORD pixelCode[] = {
     0x04000004, 0x800f0800, 0x80e40000, 0xa0e40000, 0xa0e40001, // mad oC0, r0, c0, c1
     0x0000ffff
 };
-// Valid shaders that ours does not support.
 static const DWORD vertexCode2[] = {
     0xfffe0200,                         // vs_2_0
     0x0200001f, 0x80000000, 0x900f0000, // dcl_position v0
@@ -64,6 +63,7 @@ static const DWORD pixelCode2[] = {
     0x02000001, 0x800f0800, 0xa0e40000, // mov oC0, c0
     0x0000ffff
 };
+// A valid shader that ours does not support.
 static const DWORD vertexTextureCode[] = {
     0xfffe0300,                                     // vs_3_0
     0x0200001f, 0x80000000, 0x900f0000,             // dcl_position v0
@@ -106,7 +106,8 @@ static void checkCaps(const char *source, const D3DCAPS9 *caps)
         CHECK(caps->PixelShaderVersion >= D3DPS_VERSION(3, 0));
         return;
     }
-    // Ours claims only what it has. 0.0 keeps the tag of the stage.
+    // Ours accepts subsets of shader models 2 and 3, but claims no full profile. 0.0 keeps the tag
+    // of the stage.
     CHECK(caps->VertexShaderVersion == D3DVS_VERSION(0, 0));
     CHECK(caps->PixelShaderVersion == D3DPS_VERSION(0, 0));
     CHECK(caps->Caps2 == D3DCAPS2_DYNAMICTEXTURES);
@@ -271,28 +272,29 @@ static void testUnsupportedObjects(void)
     IDirect3DSurface9_Release(surface);
 }
 
-// Wine accepts these shaders, so they are valid. Ours must refuse them.
-static void testUnsupportedShaders(void)
+// Simple shaders of model 2, which both must accept.
+static void testShaderModel2(void)
 {
-    static const DWORD *const vertexCodes[] = {vertexCode2, vertexTextureCode};
+    IDirect3DVertexShader9 *vertex = NULL;
     IDirect3DPixelShader9 *pixel = NULL;
-    for (size_t i = 0; i < COUNT(vertexCodes); ++i) {
-        IDirect3DVertexShader9 *vertex = NULL;
-        fprintf(stderr, "caps.c: optional vertex shader %u\n", (unsigned)i);
-        if (builtin) {
-            OK(IDirect3DDevice9_CreateVertexShader(device, vertexCodes[i], &vertex));
-            CHECK(vertex);
-            IDirect3DVertexShader9_Release(vertex);
-        } else {
-            REFUSED(vertex, IDirect3DDevice9_CreateVertexShader(device, vertexCodes[i], &vertex), D3DERR_NOTAVAILABLE);
-        }
-    }
+    OK(IDirect3DDevice9_CreateVertexShader(device, vertexCode2, &vertex));
+    CHECK(vertex);
+    CHECK(IDirect3DVertexShader9_Release(vertex) == 0);
+    OK(IDirect3DDevice9_CreatePixelShader(device, pixelCode2, &pixel));
+    CHECK(pixel);
+    CHECK(IDirect3DPixelShader9_Release(pixel) == 0);
+}
+
+// Wine accepts this shader, so it is valid. Ours must refuse it.
+static void testVertexTextureShader(void)
+{
+    IDirect3DVertexShader9 *vertex = NULL;
     if (builtin) {
-        OK(IDirect3DDevice9_CreatePixelShader(device, pixelCode2, &pixel));
-        CHECK(pixel);
-        IDirect3DPixelShader9_Release(pixel);
+        OK(IDirect3DDevice9_CreateVertexShader(device, vertexTextureCode, &vertex));
+        CHECK(vertex);
+        CHECK(IDirect3DVertexShader9_Release(vertex) == 0);
     } else {
-        REFUSED(pixel, IDirect3DDevice9_CreatePixelShader(device, pixelCode2, &pixel), D3DERR_NOTAVAILABLE);
+        REFUSED(vertex, IDirect3DDevice9_CreateVertexShader(device, vertexTextureCode, &vertex), D3DERR_NOTAVAILABLE);
     }
 }
 
@@ -513,7 +515,8 @@ int main(void)
     OK(IDirect3DDevice9_GetDeviceCaps(device, &deviceCaps));
     checkCaps("device", &deviceCaps);
     CHECK(builtin || !memcmp(&factoryCaps, &deviceCaps, sizeof deviceCaps));
-    testUnsupportedShaders();
+    testShaderModel2();
+    testVertexTextureShader();
     testSamplerDeclarations();
     if (!builtin) testUnsupportedObjects();
     testDrawing();

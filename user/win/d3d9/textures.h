@@ -9,6 +9,10 @@ HRESULT D3d9Send(const UINT *data, UINT byteCount);
 #ifdef D3D9_ENGINE
 // Submit an envelope that reads back outputBytes bytes, and wait for them.
 HRESULT D3d9Read(const UINT *data, UINT byteCount, void *output, UINT outputBytes);
+// Submit an envelope without output, in order, and do not wait for it. data is copied before this
+// returns. A rejected envelope loses the device; a later failure is reported by the next
+// synchronous operation. Like D3d9Send, this does not flush.
+HRESULT D3d9SendDraw(const UINT *data, UINT byteCount);
 // Submit the draws that the engine has queued. Call this before D3d9NextHandle, since the
 // renderer must see their handles before any newer ones, and before anything that queued draws
 // must precede: D3d9Send and D3d9Read do not flush. Fails if the device is lost, which a failed
