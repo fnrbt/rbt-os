@@ -13,6 +13,8 @@ let internal umNx = 1L <<< 63
 let internal umLoan = 0x200L
 // A non-present reserved leaf contains only this software bit.
 let private umReserved = 0x400L
+// The leaf of a copy-on-write view maps the view's own frame, not the section's.
+let private umPrivate = 0x800L
 let private umAccessedDirty = 0x60L
 
 let internal umTryNewPage () : KPtr =
@@ -95,7 +97,7 @@ let private viewSlot cell index = kAdd cell (viewBase + index * 40<bytes>)
 // spawn wiring. Section keys carry the generation of the owning target slot.
 type Target = private { mutable Cell: KPtr }
 type Section = private { Owner: Target; Slot: int; Generation: int64 }
-type Access = ReadOnly | OwnerWrite
+type Access = ReadOnly | OwnerWrite | CopyOnWrite
 
 // The root owner creates exactly one target before publication and retires
 // it before freeing the root. A target cannot be rebound to a new root.
@@ -143,6 +145,8 @@ let private sectionState section =
 // Section: length, view count, optional writable owner, view list head,
 // then a directory of frame-vector pages. Allocate vectors only for the
 // requested length. Neither backing nor its vectors need contiguous RAM.
+// The last word counts the private frames of all its copy-on-write views.
+let private privateOffset = pageBytes - 4<bytes>
 let private chunkSpan = (int pageBytes / 8) * pageBytes
 let private chunkSlot (offset: int<bytes>) = 24<bytes> + (offset / chunkSpan) * 8<bytes>
 let private frameSlot (offset: int<bytes>) = ((offset % chunkSpan) / pageBytes) * 8<bytes>
@@ -151,7 +155,8 @@ let private advance (va: UserVa) (offset: int<bytes>) = va + int64 offset * 1L<u
 
 // Charge each backing once, regardless of how many roots project it.
 // A live target owns its cell, an optional owner directory, and for each
-// section its header, frame vectors and data. Views live inside target cells.
+// section its header, frame vectors, data and the private frames of its views.
+// Views live inside target cells.
 let internal ownership (target: Target) =
     let cell = liveCell target
     let mutable pages = 1
@@ -164,9 +169,20 @@ let internal ownership (target: Target) =
             if state <> kptrNull then
                 let length = kRd32 state 0<bytes> * 1<bytes>
                 pages <- pages + 1 + (length + chunkSpan - 1<bytes>) / chunkSpan + length / pageBytes
+                pages <- pages + kRd32 state privateOffset
                 sections <- sections + 1
                 views <- views + kRd32 state 4<bytes>
     struct (pages, sections, views)
+
+// Frames that writes to copy-on-write views of this owner's sections have taken.
+let internal privatePages (target: Target) =
+    let cell = liveCell target
+    let mutable pages = 0
+    if cell <> kptrNull && kRdPtr cell ownerOffset <> kptrNull then
+        for i = 0 to ownerSlots - 1 do
+            let state = kRdPtr (ownerSlot cell i) 0<bytes>
+            if state <> kptrNull then pages <- pages + kRd32 state privateOffset
+    pages
 
 let private freeBacking state =
     let mutable freed = 0
@@ -232,43 +248,61 @@ let create (owner: Target) (length: int<bytes>) allowOwnerWrite =
 let private sectionFlags writable = umNx ||| umLoan ||| (if writable then 7L else 5L)
 let private sectionLeaf state offset flags = int64 (paddrOfKva (frameAt state offset)) ||| flags
 
-let private clearLeaves root va state offset length flags sparse =
+let private privateLeaf (entry: int64) =
+    let flags = entry &&& ~~~(umAccessedDirty ||| umPageAddressMask)
+    flags = (sectionFlags true ||| umPrivate)
+
+// Returns how many private frames this freed. Their contents end with the view.
+let private clearLeaves root va state offset length flags sparse copied =
+    let mutable freed = 0
     let mutable i = 0<bytes>
     while i < length do
         let leaf = umLeafSlot root (advance va i)
         if leaf = kptrNull then kernelPanic "shared section leaf changed"
         let entry = kRd64 leaf 0<bytes>
+        let own = copied && privateLeaf entry
         // Hardware may set accessed/dirty bits on a published leaf only.
-        if not (sparse && entry = umReserved) &&
+        if not own && not (sparse && entry = umReserved) &&
            entry &&& ~~~umAccessedDirty <> sectionLeaf state (offset + i) flags then
             kernelPanic "shared section leaf changed"
         kWr64 leaf 0<bytes> 0L
+        if own then
+            pageFreeK (kvaOfPaddr (paddrOf (entry &&& umPageAddressMask)))
+            freed <- freed + 1
         i <- i + pageBytes
+    freed
 
 // View: backing state, next view of that backing, target root, user VA,
 // byte offset into backing, and signed byte length (negative for owner RW).
-// The length is page-aligned, so its low bit marks a sparse view.
+// The length is page-aligned, so its low bits mark a sparse view and a
+// copy-on-write one. The latter's leaves are read-only until privatize.
 let private sparseView = 1
-let private viewLength size = abs (size &&& ~~~sparseView) * 1<bytes>
+let private copyView = 2
+let private viewLength size = abs (size &&& ~~~(sparseView ||| copyView)) * 1<bytes>
 
 let private removeView (link: KPtr) (view: KPtr) =
     let state = kRdPtr view 0<bytes>
     let size = kRd32 view 36<bytes>
-    clearLeaves (kRdPtr view 16<bytes>) (kRd64 view 24<bytes> * 1L<userva>) state
-        (kRd32 view 32<bytes> * 1<bytes>) (viewLength size) (sectionFlags (size < 0)) (size &&& sparseView <> 0)
+    let freed =
+        clearLeaves (kRdPtr view 16<bytes>) (kRd64 view 24<bytes> * 1L<userva>) state
+            (kRd32 view 32<bytes> * 1<bytes>) (viewLength size) (sectionFlags (size < 0))
+            (size &&& sparseView <> 0) (size &&& copyView <> 0)
+    kWr32 state privateOffset (kRd32 state privateOffset - freed)
     kWrPtr link 0<bytes> (kRdPtr view 8<bytes>)
     kWrPtr view 0<bytes> kptrNull
     kWr32 state 4<bytes> (kRd32 state 4<bytes> - 1)
+    freed
 
 let private closeSlot slot =
+    let mutable freed = 0
     let state = kRdPtr slot 0<bytes>
     let head = kAdd state 16<bytes>
     let mutable view = kRdPtr head 0<bytes>
     while view <> kptrNull do
-        removeView head view
+        freed <- freed + removeView head view
         view <- kRdPtr head 0<bytes>
     kWrPtr slot 0<bytes> kptrNull
-    freeBacking state
+    freed + freeBacking state
 
 let private retireCell cell =
     let mutable freed = 0
@@ -287,7 +321,7 @@ let private retireCell cell =
             if state <> kptrNull then
                 let mutable link = kAdd state 16<bytes>
                 while kRdPtr link 0<bytes> <> view do link <- kAdd (kRdPtr link 0<bytes>) 8<bytes>
-                removeView link view
+                freed <- freed + removeView link view
         kWrPtr cell 0<bytes> kptrNull
         kWrPtr cell activeOffset kptrNull
     freed
@@ -364,7 +398,7 @@ let private installView sparse section issuer (target: Target) (va: UserVa) offs
                     let entry = if sparse then umReserved else sectionLeaf state (offset + mapped) flags
                     ok <- tryInstallUserLeaf root (advance va mapped) entry
                     if ok then mapped <- mapped + pageBytes
-                if not ok then clearLeaves root va state offset mapped flags sparse
+                if not ok then clearLeaves root va state offset mapped flags sparse false |> ignore
                 else
                     let view = viewSlot cell i
                     kWrPtr view 0<bytes> state
@@ -372,7 +406,10 @@ let private installView sparse section issuer (target: Target) (va: UserVa) offs
                     kWrPtr view 16<bytes> root
                     kWr64 view 24<bytes> (int64 va)
                     kWr32 view 32<bytes> (int offset)
-                    let size = if writable then -(int length) else int length
+                    let size =
+                        if writable then -(int length)
+                        elif access = CopyOnWrite then int length ||| copyView
+                        else int length
                     kWr32 view 36<bytes> (if sparse then size ||| sparseView else size)
                     kWrPtr state 16<bytes> view
                     kWr32 state 4<bytes> (kRd32 state 4<bytes> + 1)
@@ -410,10 +447,49 @@ let internal populate section (offset: int<bytes>) (length: int<bytes>) : bool =
                             let entry = kRd64 leaf 0<bytes>
                             let expected = sectionLeaf state at flags
                             if entry = umReserved then kWr64 leaf 0<bytes> expected
+                            elif size &&& copyView <> 0 && privateLeaf entry then ()
                             elif entry &&& ~~~umAccessedDirty <> expected then kernelPanic "shared section leaf changed"
                             at <- at + pageBytes
                 view <- kRdPtr view 8<bytes>
             true
+
+// Give one page of a copy-on-write view a frame of its own, with the section's
+// current bytes, and let its root write there. All other pages of the view, and
+// every other view, still map the section. The frame is freed with the view.
+// 0: the page is private now, or already was. 1: it is not a committed
+// copy-on-write page. 3: no memory, or no allowance for it.
+let internal privatize (target: Target) (va: UserVa) allowed =
+    let cell = if onBsp () then liveCell target else kptrNull
+    if cell = kptrNull || int64 va % int64 pageBytes <> 0L then 1
+    else
+        let covers (view: KPtr) =
+            if kRdPtr view 0<bytes> = kptrNull then false
+            else
+                let size = kRd32 view 36<bytes>
+                let delta = int64 va - kRd64 view 24<bytes>
+                size &&& copyView <> 0 && delta >= 0L && delta < int64 (viewLength size)
+        let mutable i = 0
+        while i < viewSlots && not (covers (viewSlot cell i)) do i <- i + 1
+        if i = viewSlots then 1
+        else
+            let view = viewSlot cell i
+            let state = kRdPtr view 0<bytes>
+            let offset = (kRd32 view 32<bytes> + int (int64 va - kRd64 view 24<bytes>)) * 1<bytes>
+            let leaf = umLeafSlot (kRdPtr cell 0<bytes>) va
+            if leaf = kptrNull then kernelPanic "shared section leaf changed"
+            let entry = kRd64 leaf 0<bytes>
+            if privateLeaf entry then 0
+            elif entry = umReserved then 1
+            else
+                if entry &&& ~~~umAccessedDirty <> sectionLeaf state offset (sectionFlags false) then
+                    kernelPanic "shared section leaf changed"
+                let frame = if allowed then pageAllocK () else kptrNull
+                if frame = kptrNull then 3
+                else
+                    kCopy frame (frameAt state offset) pageBytes
+                    kWr64 leaf 0<bytes> (int64 (paddrOfKva frame) ||| sectionFlags true ||| umPrivate)
+                    kWr32 state privateOffset (kRd32 state privateOffset + 1)
+                    0
 
 // Only the section issuer can remove a specific grant or revoke the whole
 // backing. Reader retirement drops its view but not other readers' grants.
@@ -432,7 +508,7 @@ let unmap section (target: Target) (va: UserVa) =
                 view <- kRdPtr link 0<bytes>
             if view = kptrNull then false
             else
-                removeView link view
+                removeView link view |> ignore
                 true
 
 let revoke section =

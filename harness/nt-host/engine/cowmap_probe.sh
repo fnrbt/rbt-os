@@ -3,8 +3,8 @@
 #   REACTOS_MODULE_CACHE=CACHE cowmap_probe.sh ABSOLUTE_OUT
 # Leaves only cowmap.exe in ABSOLUTE_OUT. Run it in the guest with one argument:
 # deny, or allow if the launcher grants execute on W:. cowmap_probe.c says what
-# each one proves. Its DLL is embedded as bytes and never left as a file here, so
-# a package cannot pick it up. Uses the cache's pinned MinGW. The cache, such as
+# each one proves. Its DLL and EXE are embedded as bytes and never left as files here,
+# so a package cannot pick them up. Uses the cache's pinned MinGW. The cache, such as
 # .cache/ntapps.MzM2qSqN, is only read.
 set -euo pipefail
 if [[ $# != 1 || $1 != /* ]]; then
@@ -35,7 +35,7 @@ rm -f -- "$out/cowmap.exe"
 stage=$(mktemp -d "$out/.cowmap-XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-# No CRT, so loops must not become memset or memcpy calls. Both images keep the
+# No CRT, so loops must not become memset or memcpy calls. All images keep the
 # default base, so the guest has to relocate them. The DLL and the program share
 # the key that its export mixes in.
 compile=(x86_64-w64-mingw32-gcc -std=gnu11 -ffreestanding -fno-stack-protector -fno-tree-loop-distribute-patterns
@@ -61,6 +61,26 @@ if grep -q 'DLL Name:' "$stage/cowmap.dll.headers"; then die 'cowmap.dll must no
 grep -Eq '[[:space:]]CowMapExport$' "$stage/cowmap.dll.headers" || die 'cowmap.dll does not export CowMapExport'
 od -An -v -tx1 "$stage/cowmap.dll" | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > "$stage/cowmap_dll.inc"
 
+# An EXE with code, constants, a relocated pointer and private data. It is only ever
+# mapped as an image, so its entry point must never run.
+cat > "$stage/exe.c" <<'C'
+typedef unsigned long long U64;
+static const U64 key = COWMAP_KEY;
+static const U64 *volatile relocated = &key;
+static volatile U64 zeroed[600];
+void FixtureEntry(void)
+{
+    zeroed[599] = *relocated;
+    __builtin_trap();
+}
+C
+"${compile[@]}" -c "$stage/exe.c" -o "$stage/exe.o"
+"${link[@]}" -Wl,--entry,FixtureEntry -o "$stage/fixture.exe" "$stage/exe.o"
+check_image "$stage/fixture.exe" 1
+if grep -q 'DLL Name:' "$stage/fixture.exe.headers"; then die 'fixture.exe must not import anything'; fi
+if grep -Eq '^[[:space:]]+DLL$' "$stage/fixture.exe.headers"; then die 'fixture.exe must not be a DLL'; fi
+od -An -v -tx1 "$stage/fixture.exe" | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > "$stage/cowmap_exe.inc"
+
 "${compile[@]}" -I "$stage" -c "$here/cowmap_probe.c" -o "$stage/cowmap.o"
 "${link[@]}" -Wl,--entry,CowMapEntry -o "$stage/cowmap.exe" "$stage/cowmap.o" "$lib/libntdll.a" "$lib/libkernel32.a"
 # At least the two probes' five pointers each.
@@ -71,7 +91,8 @@ dlls=$(awk '/DLL Name:/ { print tolower($3) }' "$headers" | sort | tr '\n' ' ')
 [[ $dlls == 'kernel32.dll ntdll.dll ' ]] || die "unexpected imports: $dlls"
 for symbol in CreateFileW ReadFile WriteFile CloseHandle FlushFileBuffers GetFileSizeEx CreateFileMappingW \
               MapViewOfFile FlushViewOfFile UnmapViewOfFile VirtualProtect VirtualQuery LoadLibraryW \
-              GetProcAddress GetModuleFileNameW FreeLibrary NtCreateSection NtSetInformationFile DbgPrint; do
+              GetProcAddress GetModuleFileNameW FreeLibrary NtCreateSection NtSetInformationFile DbgPrint \
+              DuplicateHandle NtCreateFile NtMapViewOfSection; do
     grep -Eq "[[:space:]]$symbol\$" "$headers" || die "does not import $symbol"
 done
 mv "$stage/cowmap.exe" "$out/"

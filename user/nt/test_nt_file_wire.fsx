@@ -5,6 +5,9 @@
 // registry. The same launch also leases the profile's system disk. A cold mount
 // reopens the pool from its blocks with a new catalog and a new registry.
 //
+// The production ring consumer, NtFileWire.serve, runs here too, over a window which is
+// a byte array. Only what carries a doorbell between processes needs the OS.
+//
 // Frames are encoded and decoded here from the documented offsets, not with the
 // service's own codec.
 #load "../../lib/storage/BlockClient.fs" "../../lib/storage/block_tree.fs" "../../lib/storage/VfsScope.fs" "../../lib/storage/CowFs.fs"
@@ -253,17 +256,35 @@ let opSetEof = 6u
 let opCleanup = 12u
 let opClose = 13u
 let opSpace = 18u
-let firstUnknownOp = 19u
+let opSetAllocation = 32u
+let opPin = 40u
+let opUnpin = 41u
+let opPageIn = 42u
+let opPageOut = 43u
+let firstUnknownOp = 33u
+/// Both sides of each gap in the operations, 1 to 32 and 40 to 43.
+let unknownOps = [ 0u; firstUnknownOp; 39u; 44u; 0xFFFFFFFFu ]
 
 // Request fields which the malformed cases overwrite.
 let atMagic = 0
 let atOp = 4
 let atNameBytes = 24
 let atDataBytes = 28
+let atAccess = 32
 let atFlag = 52
 let atLength = 96
+let atVolume = 100
+let atBulk = 104
+let atBulkBytes = 108
+let atCookie = 112
 
+let bufferOverflow = 0x80000005u
+let invalidHandle = 0xC0000008u
 let invalidParameter = 0xC000000Du
+let endOfFile = 0xC0000011u
+let notMappedView = 0xC0000019u
+let diskFull = 0xC000007Fu
+let volumeDismounted = 0xC000026Eu
 let nameNotFound = 0xC0000034u
 let fileOpened = 1u
 let fileCreated = 2u
@@ -297,11 +318,8 @@ let request (op: uint32) (handle: uint64) : Request =
     { Op = op; Handle = handle; Related = 0UL; Name = [||]; Data = [||]
       Disposition = 0u; Options = 0u; Offset = 0UL; Length = 0u }
 
-/// Times stay zero. A client reuses its page, so whatever follows the payload is
-/// filled as if by an earlier reply.
-let encode (r: Request) : byte[] =
-    let frame = Array.zeroCreate<byte> frameBytes
-    Array.fill frame payloadStart maxPayload 0xA5uy
+/// The header fields which both transports share. Times stay zero.
+let putHeader (frame: byte[]) (r: Request) =
     put32 frame atMagic magic
     put32 frame atOp r.Op
     put64 frame 8 r.Handle
@@ -309,12 +327,19 @@ let encode (r: Request) : byte[] =
     put32 frame atNameBytes (uint32 r.Name.Length)
     put32 frame atDataBytes (uint32 r.Data.Length)
     if r.Op = opOpen then
-        put32 frame 32 0x0012019Fu
+        put32 frame atAccess 0x0012019Fu
         put32 frame 36 7u
     put32 frame 40 r.Disposition
     put32 frame 44 r.Options
     put64 frame 88 r.Offset
     put32 frame atLength r.Length
+
+/// A client reuses its page, so whatever follows the payload is filled as if by an
+/// earlier reply.
+let encode (r: Request) : byte[] =
+    let frame = Array.zeroCreate<byte> frameBytes
+    Array.fill frame payloadStart maxPayload 0xA5uy
+    putHeader frame r
     Array.blit r.Name 0 frame payloadStart r.Name.Length
     Array.blit r.Data 0 frame (payloadStart + r.Name.Length) r.Data.Length
     frame
@@ -329,24 +354,31 @@ let expectZero name (frame: byte[]) first last =
     for i in first .. last do
         if frame.[i] <> 0uy then failwithf "%s: undeclared reply byte %d is %d" name i frame.[i]
 
-let decode name (frame: byte[]) : Reply =
-    equal (name + ", reply magic") magic (get32 frame 0)
-    let status = get32 frame 4
-    let nameBytes = uint64 (get32 frame 88)
-    let dataBytes = uint64 (get32 frame 92)
-    if nameBytes + dataBytes > uint64 maxPayload then
+/// The reply header of either transport. Its payload is in store, from start on, and
+/// may have limit bytes.
+let decodeAt name (header: byte[]) (store: byte[]) (start: uint32) (limit: uint32) : Reply =
+    equal (name + ", reply magic") magic (get32 header 0)
+    let status = get32 header 4
+    let nameBytes = uint64 (get32 header 88)
+    let dataBytes = uint64 (get32 header 92)
+    if nameBytes + dataBytes > uint64 limit then
         failwithf "%s: reply declares %d and %d bytes" name nameBytes dataBytes
     if status >= 0xC0000000u then equal (name + ", payload of a failure") 0UL (nameBytes + dataBytes)
-    let dataStart = payloadStart + int nameBytes
-    expectZero name frame 96 (payloadStart - 1)
-    expectZero name frame (dataStart + int dataBytes) (frameBytes - 1)
+    // A refused call may have named a range which does not exist.
+    let data = if dataBytes = 0UL then [||] else Array.sub store (int start + int nameBytes) (int dataBytes)
     { Status = status
-      Information = get32 frame 8
-      Handle = get64 frame 16
-      Size = get64 frame 32
-      Allocation = get64 frame 40
-      Creation = get64 frame 48
-      Data = Array.sub frame dataStart (int dataBytes) }
+      Information = get32 header 8
+      Handle = get64 header 16
+      Size = get64 header 32
+      Allocation = get64 header 40
+      Creation = get64 header 48
+      Data = data }
+
+let decode name (frame: byte[]) : Reply =
+    let reply = decodeAt name frame frame (uint32 payloadStart) (uint32 maxPayload)
+    expectZero name frame 96 (payloadStart - 1)
+    expectZero name frame (payloadStart + int (get32 frame 88) + int (get32 frame 92)) (frameBytes - 1)
+    reply
 
 /// Leaves the reply page in frame.
 let transact name (client: NtFileService.Client) (frame: byte[]) : Reply =
@@ -597,6 +629,32 @@ let staleBytes () =
     expectFile "regrown" owner handle (Array.append (Array.sub secret 0 10) (Array.zeroCreate (maxPayload - 10)))
     shutdown w session volume
 
+/// Header fields which spoil any request whose payload may have limit bytes.
+let malformedFields (limit: uint32) : (string * (int * uint32) list) list =
+    let payloads =
+        [ "data one over", 0u, limit + 1u
+          "data negative", 0u, 0x80000000u
+          "data all ones", 0u, 0xFFFFFFFFu
+          "name two over", limit + 2u, 0u
+          "name negative", 0x80000000u, 0u
+          "sum two over", 2u, limit
+          "sum over, each within", limit / 2u + 2u, limit / 2u
+          "sum wraps to zero", 0xFFFFFFFEu, 2u
+          "sum wraps to two", 0x80000000u, 0x80000002u ]
+    [ yield "wrong magic", [ atMagic, magic + 1u ]
+      for op in unknownOps do
+          yield sprintf "unknown operation %d" op, [ atOp, op ]
+      yield "flag of two", [ atFlag, 2u ]
+      yield "flag all ones", [ atFlag, 0xFFFFFFFFu ]
+      yield "length negative", [ atLength, 0x80000000u ]
+      yield "length all ones", [ atLength, 0xFFFFFFFFu ]
+      for name, nameBytes, dataBytes in payloads do
+          yield name, [ atNameBytes, nameBytes; atDataBytes, dataBytes ] ]
+
+// An odd length could be cut to "\ab" or rounded up to "\abc".
+let oddNames : (string * (int * uint32) list) list =
+    [ for n in [ 1u; 3u; 5u; 7u ] -> sprintf "name of %d bytes" n, [ atNameBytes, n ] ]
+
 let malformed () =
     let _, w = newPool ()
     let session = start "malformed" w
@@ -617,27 +675,8 @@ let malformed () =
         equalBytes (name + ", untouched") sent frame
         expectFile name client handle guard
 
-    let limit = uint32 maxPayload
-    let payloads =
-        [ "data one over", 0u, limit + 1u
-          "data negative", 0u, 0x80000000u
-          "data all ones", 0u, 0xFFFFFFFFu
-          "name two over", limit + 2u, 0u
-          "name negative", 0x80000000u, 0u
-          "sum two over", 2u, limit
-          "sum over, each within", limit / 2u + 2u, limit / 2u
-          "sum wraps to zero", 0xFFFFFFFEu, 2u
-          "sum wraps to two", 0x80000000u, 0x80000002u ]
-    let fields =
-        [ yield "wrong magic", [ atMagic, magic + 1u ]
-          yield "first unknown operation", [ atOp, firstUnknownOp ]
-          yield "last unknown operation", [ atOp, 0xFFFFFFFFu ]
-          yield "flag of two", [ atFlag, 2u ]
-          yield "flag all ones", [ atFlag, 0xFFFFFFFFu ]
-          yield "length negative", [ atLength, 0x80000000u ]
-          yield "length all ones", [ atLength, 0xFFFFFFFFu ]
-          for name, nameBytes, dataBytes in payloads do
-              yield name, [ atNameBytes, nameBytes; atDataBytes, dataBytes ] ]
+    // A frame reaches one volume only.
+    let fields = ("another volume", [ atVolume, 1u ]) :: malformedFields (uint32 maxPayload)
 
     // Any of these which got through would change the file, or create one.
     for name, patch in fields do
@@ -646,9 +685,7 @@ let malformed () =
         rejected ("write, " + name) client (patched patch overwrite)
         expectFile ("after write, " + name) client handle guard
 
-    // An odd length could be cut to "\ab" or rounded up to "\abc".
-    let odd = [ for n in [ 1u; 3u; 5u; 7u ] -> sprintf "name of %d bytes" n, [ atNameBytes, n ] ]
-    for name, patch in fields @ odd do
+    for name, patch in fields @ oddNames do
         rejected ("open, " + name) client (patched patch (openRequest "\\abc"))
         for path in [ "\\a"; "\\ab"; "\\abc" ] do absent ("after open, " + name) client path
 
@@ -676,6 +713,7 @@ let isolation () =
           "read", readRequest handle 0 maxPayload
           "write", writeRequest handle 0 [| 0xEEuy |]
           "set end of file", request opSetEof handle
+          "set allocation", request opSetAllocation handle
           "flush", request opFlush handle
           "cleanup", request opCleanup handle
           "close", request opClose handle
@@ -777,12 +815,680 @@ let revocation () =
     expectFile "after reset, cold" reader (openFile "after reset, cold" reader "\\new" fileOpened) contents
     shutdown cold next volume
 
+// ============================================================================
+// Rings
+// ============================================================================
+
+let submitTailAt = 64
+let submitHeadAt = 128
+let completeTailAt = 192
+let completeHeadAt = 256
+let submitRingAt = 4096
+let completeRingAt = 8192
+let bulkStart = 12288
+let ringEntries = 32u
+/// Most file data the consumer may hold in one array, whatever a call asks for.
+let sliceBytes = 65536
+
+/// Without a period, so that no misplaced slice can pass.
+let noise (seed: int) (length: int) : byte[] =
+    let mutable state = uint64 seed * 0x9E3779B97F4A7C15UL + 0x2545F4914F6CDD1DUL
+    let data = Array.zeroCreate<byte> length
+    for i in 0 .. length - 1 do
+        state <- state ^^^ (state <<< 13)
+        state <- state ^^^ (state >>> 7)
+        state <- state ^^^ (state <<< 17)
+        data.[i] <- byte (state >>> 32)
+    data
+
+let sameBytes (a: byte[]) (b: byte[]) : bool =
+    MemoryExtensions.SequenceEqual (ReadOnlySpan<byte> (a), ReadOnlySpan<byte> (b))
+
+type Call = { Cookie: uint64; Bulk: uint32; Capacity: uint32 }
+
+/// The guest's end of a window. Only NtFileWire.serve acts for the service.
+[<NoEquality; NoComparison>]
+type Ring =
+    { Memory: byte[]
+      Window: NtFileWire.Window
+      Cursor: NtFileWire.Cursor
+      Members: NtFileService.Client[]
+      RingLive: unit -> bool
+      Largest: int ref // bytes in the consumer's largest copy
+      Sent: ResizeArray<Call> // in flight, oldest first
+      mutable Tail: uint32
+      mutable Head: uint32
+      mutable NextCookie: uint64
+      mutable Serves: int }
+
+/// All four indices begin at first.
+let ringFrom (first: uint32) (bytes: int) (members: NtFileService.Client[]) (live: unit -> bool) : Ring =
+    let memory = Array.zeroCreate<byte> bytes
+    put32 memory 0 0x3252544Eu
+    put32 memory 4 1u
+    put32 memory 8 ringEntries
+    put32 memory 12 (uint32 bulkStart)
+    put32 memory 16 (uint32 bytes)
+    for at in [ submitTailAt; submitHeadAt; completeTailAt; completeHeadAt ] do put32 memory at first
+    Array.fill memory bulkStart (bytes - bulkStart) 0xA5uy
+    let largest = ref 0
+    let copied count = if count > largest.Value then largest.Value <- count
+    let window : NtFileWire.Window =
+        { Bytes = bytes
+          Load = fun at -> get32 memory at
+          Publish = fun at value -> put32 memory at value
+          Fetch = fun at count ->
+              copied count
+              Array.sub memory at count
+          Store = fun at data ->
+              copied data.Length
+              Array.blit data 0 memory at data.Length }
+    let cursor = NtFileWire.newCursor ()
+    cursor.Submitted <- first
+    cursor.Completed <- first
+    { Memory = memory; Window = window; Cursor = cursor; Members = members; RingLive = live
+      Largest = largest; Sent = ResizeArray<Call> ()
+      Tail = first; Head = first; NextCookie = 0xC00C1E0000000001UL; Serves = 0 }
+
+let newRing (bytes: int) (members: NtFileService.Client[]) : Ring = ringFrom 0u bytes members (fun () -> true)
+
+/// Queue only a header. Its range need not exist, and fields may spoil any of it.
+let submitHeader (fields: (int * uint32) list) (ring: Ring) (volume: uint32) (bulk: uint32) (capacity: uint32) (r: Request) =
+    let header = Array.zeroCreate<byte> payloadStart
+    putHeader header r
+    put32 header atVolume volume
+    put32 header atBulk bulk
+    put32 header atBulkBytes capacity
+    put64 header atCookie ring.NextCookie
+    for at, value in fields do put32 header at value
+    Array.blit header 0 ring.Memory (submitRingAt + int (ring.Tail % ringEntries) * payloadStart) payloadStart
+    ring.Sent.Add { Cookie = ring.NextCookie; Bulk = bulk; Capacity = capacity }
+    ring.NextCookie <- ring.NextCookie + 1UL
+    ring.Tail <- ring.Tail + 1u
+    put32 ring.Memory submitTailAt ring.Tail
+
+/// Queue a call with its payload, some of its header fields overwritten.
+let submitPatched (fields: (int * uint32) list) (ring: Ring) (volume: uint32) (bulk: int) (capacity: int) (r: Request) =
+    Array.blit r.Name 0 ring.Memory bulk r.Name.Length
+    Array.blit r.Data 0 ring.Memory (bulk + r.Name.Length) r.Data.Length
+    submitHeader fields ring volume (uint32 bulk) (uint32 capacity) r
+
+let submit (ring: Ring) (volume: uint32) (bulk: int) (capacity: int) (r: Request) =
+    submitPatched [] ring volume bulk capacity r
+
+let doorbell (ring: Ring) : bool =
+    ring.Serves <- ring.Serves + 1
+    NtFileWire.serve ring.Window ring.Cursor ring.Members ring.RingLive
+
+/// One doorbell, which must complete every call in flight.
+let ringUp name (ring: Ring) =
+    equal (name + ", doorbell") true (doorbell ring)
+    equal (name + ", calls taken") ring.Tail (get32 ring.Memory submitHeadAt)
+    equal (name + ", calls completed") (uint32 ring.Sent.Count) (get32 ring.Memory completeTailAt - ring.Head)
+
+/// The oldest completion, which must be for the oldest call in flight.
+let consume name (ring: Ring) : Reply =
+    if get32 ring.Memory completeTailAt = ring.Head then failwithf "%s: no completion" name
+    let call = ring.Sent.[0]
+    ring.Sent.RemoveAt 0
+    let header = Array.sub ring.Memory (completeRingAt + int (ring.Head % ringEntries) * payloadStart) payloadStart
+    ring.Head <- ring.Head + 1u
+    put32 ring.Memory completeHeadAt ring.Head
+    equal (name + ", cookie") call.Cookie (get64 header atCookie)
+    expectZero name header 96 (atCookie - 1)
+    expectZero name header (atCookie + 8) (payloadStart - 1)
+    decodeAt name header ring.Memory call.Bulk call.Capacity
+
+let consumeStatus name (status: uint32) (ring: Ring) : Reply =
+    let reply = consume name ring
+    if reply.Status <> status then failwithf "%s: expected status %08X, got %08X" name status reply.Status
+    reply
+
+let consumeMoved name (bytes: int) (ring: Ring) : Reply =
+    let reply = consumeStatus name 0u ring
+    equal (name + ", bytes moved") (uint32 bytes) reply.Information
+    reply
+
+let consumeRead name (expected: byte[]) (ring: Ring) =
+    let reply = consumeMoved name expected.Length ring
+    equalBytes name expected reply.Data
+
+/// A refused call reports nothing but its status.
+let consumeRefused name (status: uint32) (ring: Ring) =
+    let reply = consumeStatus name status ring
+    equal (name + ", refused") (0u, 0UL, 0UL) (reply.Information, reply.Handle, reply.Size)
+
+/// A volume for one case, with one client of all of it.
+let withVolume name (body: Mounted -> NtFileService.Client -> unit) =
+    let _, w = newPool ()
+    let session = start name w
+    let volume = mount name session.Files session.Fresh
+    body volume (grant name volume 1UL 1UL)
+    shutdown w session volume
+
+/// Allocation above the end of a file does not move the end, on either transport.
+let allocation () =
+    withVolume "allocation" (fun _ client ->
+        let contents = pattern 57 5000
+        let handle = openFile "allocation" client "\\allocated" fileCreated
+        for offset, part in inFrames contents do write "allocation" client handle offset part
+        let setTo (bytes: uint64) = { request opSetAllocation handle with Offset = bytes }
+        let expect name (allocated: uint64) (expected: byte[]) =
+            let reply = succeed (name + " query") client (request opQuery handle)
+            equal (name + ", allocation") allocated reply.Allocation
+            expectFile name client handle expected
+
+        // Rounded up to whole blocks.
+        let grown = succeed "grow" client (setTo 20001UL)
+        equal "grow, size in reply" 5000UL grown.Size
+        expect "grow" 20480UL contents
+
+        let ring = newRing 131072 [| client |]
+        submit ring 0u bulkStart 0 (setTo 40960UL)
+        submit ring 0u bulkStart 0 (setTo UInt64.MaxValue)
+        ringUp "ring allocation" ring
+        equal "ring allocation, size" 5000UL (consumeStatus "ring allocation" 0u ring).Size
+        consumeRefused "ring, negative allocation" invalidParameter ring
+        expect "ring allocation" 40960UL contents
+
+        // Negative as NT has it, or too large to round up.
+        for bytes in [ UInt64.MaxValue; 0x8000000000000000UL; 0x7FFFFFFFFFFFFFFFUL ] do
+            let name = sprintf "allocation of %X" bytes
+            rejected name client (encode (setTo bytes))
+            expect name 40960UL contents
+        // Any of these which got through would truncate the file.
+        for name, patch in malformedFields (uint32 maxPayload) do
+            rejected ("allocation, " + name) client (patched patch (setTo 0UL))
+            expect ("allocation, " + name) 40960UL contents
+
+        // Only an allocation below the end truncates.
+        succeed "shrink" client (setTo 4096UL) |> ignore
+        expect "shrink" 4096UL (Array.sub contents 0 4096))
+
+// ============================================================================
+// Ring cases
+// ============================================================================
+
+let ringAbi () =
+    equal "window magic" 0x3252544Eu NtFileWire.WindowMagic
+    equal "window version" 1u NtFileWire.WindowVersion
+    equal "ring entries" (int ringEntries) NtFileWire.RingEntries
+    equal "bulk start" bulkStart NtFileWire.BulkStart
+    equal "least window" 131072 NtFileWire.MinWindowBytes
+    equal "largest window" 2097152 NtFileWire.MaxWindowBytes
+    equal "volumes" 4 NtFileWire.MaxVolumes
+
+/// Writes and reads of many slices, each pair of them with one doorbell.
+let ringBulk () =
+    withVolume "bulk" (fun _ client ->
+        let ring = newRing 524288 [| client |]
+        let handle = openFile "bulk" client "\\bulk" fileCreated
+        let out = bulkStart
+        let back = bulkStart + 131072 + 8192
+        let mutable contents : byte[] = [||]
+        // The last one starts and ends inside a block.
+        for seed, offset, length in [ 1, 0, 65536; 2, 0, 131072; 3, 1234, 131072 ] do
+            let name = sprintf "%d bytes at %d" length offset
+            let data = noise seed length
+            let grown = Array.zeroCreate<byte> (max contents.Length (offset + length))
+            Array.blit contents 0 grown 0 contents.Length
+            Array.blit data 0 grown offset length
+            contents <- grown
+            Array.fill ring.Memory bulkStart (ring.Memory.Length - bulkStart) 0xA5uy
+            let before = ring.Serves
+            submit ring 0u out length (writeRequest handle offset data)
+            submit ring 0u back length (readRequest handle offset length)
+            ringUp name ring
+            equal (name + ", doorbells") (before + 1) ring.Serves
+            let written = consumeMoved (name + ", write") length ring
+            equal (name + ", new size") (uint64 contents.Length) written.Size
+            consumeRead (name + ", read") data ring
+            for at in [ back - 64; back + length ] do
+                equalBytes (name + ", beside the range") (Array.create 64 0xA5uy) (Array.sub ring.Memory at 64)
+            // The other transport must see the same file.
+            expectFile name client handle contents
+        equal "largest copy" sliceBytes ring.Largest.Value
+
+        // Reads which end early, and transfers of nothing.
+        let size = contents.Length
+        submit ring 0u out 5000 (readRequest handle 10 Int32.MaxValue)
+        submit ring 0u back 131072 (readRequest handle (size - 70000) 131072)
+        submit ring 0u (out + 5000) 16 (readRequest handle size 16)
+        submit ring 0u out 0 (writeRequest handle 0 [||])
+        submit ring 0u out 0 (readRequest handle 0 0)
+        ringUp "short transfers" ring
+        consumeRead "length above the capacity" (Array.sub contents 10 5000) ring
+        consumeRead "read across the end" (Array.sub contents (size - 70000) 70000) ring
+        consumeStatus "read at the end" endOfFile ring |> ignore
+        consumeMoved "empty write" 0 ring |> ignore
+        consumeRead "empty read" [||] ring
+
+        // Data follows the name, even one which means nothing. Offset -1 appends.
+        let tail = noise 4 70000
+        let head = noise 5 10
+        submit ring 0u out 16 { writeRequest handle 0 head with Name = Encoding.Unicode.GetBytes "abc" }
+        submit ring 0u back tail.Length { writeRequest handle 0 tail with Offset = UInt64.MaxValue }
+        ringUp "append" ring
+        consumeMoved "data after a name" head.Length ring |> ignore
+        let appended = consumeMoved "append" tail.Length ring
+        equal "size after append" (uint64 (size + tail.Length)) appended.Size
+        Array.blit head 0 contents 0 head.Length
+        expectFile "after append" client handle (Array.append contents tail)
+        succeed "make room" client (request opSetEof handle) |> ignore
+
+        // Sections page through the same path, but never extend the file.
+        let paged = openFile "paged" client "\\paged" fileCreated
+        let length = 100000
+        let update = noise 7 131072
+        let second = bulkStart + 131072
+        let third = second + 131072
+        let writable = [ atAccess, 1u ]
+        submit ring 0u bulkStart length (writeRequest paged 0 (noise 6 length))
+        submitPatched writable ring 0u bulkStart 0 (request opPin paged)
+        submit ring 0u bulkStart 0 (request opFlush paged)
+        submitPatched writable ring 0u second 131072 { writeRequest paged 0 update with Op = opPageOut }
+        submitPatched writable ring 0u third 131072 { readRequest paged 0 131072 with Op = opPageIn }
+        submitPatched writable ring 0u bulkStart 0 (request opUnpin paged)
+        submitPatched writable ring 0u bulkStart 0 { readRequest paged 0 16 with Op = opPageIn }
+        ringUp "paging" ring
+        consumeMoved "before paging" length ring |> ignore
+        let pinned = consumeStatus "pin" 0u ring
+        equal "section size" (uint64 length) pinned.Size
+        consumeStatus "flush" 0u ring |> ignore
+        consumeMoved "page out" length ring |> ignore
+        consumeRead "page in" (Array.sub update 0 length) ring
+        consumeStatus "unpin" 0u ring |> ignore
+        consumeRefused "page in without a section" notMappedView ring
+        expectFile "after paging" client paged (Array.sub update 0 length)
+        equal "largest copy at the end" sliceBytes ring.Largest.Value)
+
+/// Slots and ranges are reused while newer completions still wait, and the indices
+/// pass 2^32.
+let ringWrap () =
+    withVolume "wrap" (fun _ client ->
+        let first = 0xFFFFFFE9u
+        let ring = ringFrom first 131072 [| client |] (fun () -> true)
+        let handle = openFile "wrap" client "\\cells" fileCreated
+        let slots = int ringEntries
+        let cell = 1000
+        let range = (131072 - bulkStart) / slots
+        let model = Array.zeroCreate<byte> (slots * cell)
+        let checks = System.Collections.Generic.Queue<unit -> unit> ()
+        let sent = ref 0
+
+        // Each even call writes a cell, and the next one reads it back.
+        let sendOne () =
+            let n = sent.Value
+            sent.Value <- n + 1
+            let name = sprintf "wrap, call %d" n
+            let offset = ((n / 2) % slots) * cell
+            let data = noise (100 + n / 2) cell
+            // At most 32 are in flight, oldest first, so this range is free again.
+            let bulk = bulkStart + (n % slots) * range
+            if n % 2 = 0 then
+                Array.blit data 0 model offset cell
+                submit ring 0u bulk range (writeRequest handle offset data)
+                checks.Enqueue (fun () -> consumeMoved name cell ring |> ignore)
+            else
+                submit ring 0u bulk range (readRequest handle offset cell)
+                checks.Enqueue (fun () -> consumeRead name data ring)
+
+        ringUp "nothing submitted" ring
+        // Calls to submit, then completions to consume.
+        for calls, reads in [ 32, 10; 10, 32; 5, 0; 27, 1; 1, 32; 32, 32 ] do
+            for _ in 1 .. calls do sendOne ()
+            ringUp "wrap" ring
+            for _ in 1 .. reads do
+                let check = checks.Dequeue ()
+                check ()
+        equal "nothing in flight" (0, 0) (ring.Sent.Count, checks.Count)
+        equal "last index" (first + uint32 sent.Value) ring.Head
+        if ring.Head >= first then failwithf "index %08X has not wrapped" ring.Head
+        expectFile "wrap" client handle model)
+
+/// Indices which no correct guest can produce end the service before any call.
+let ringIndices () =
+    withVolume "indices" (fun _ client ->
+        let guard = pattern 61 64
+        let handle = openFile "indices" client "\\guard" fileCreated
+        write "indices" client handle 0 guard
+        // One call submitted, while all 32 completions are unread.
+        let crowd (ring: Ring) =
+            ring.Cursor.Submitted <- 32u
+            ring.Cursor.Completed <- 32u
+            put32 ring.Memory submitTailAt 33u
+        let cases : (string * (Ring -> unit)) list =
+            [ "33 calls", (fun ring -> put32 ring.Memory submitTailAt 33u)
+              "tail behind", (fun ring -> put32 ring.Memory submitTailAt 0xFFFFFFFFu)
+              "completion read early", (fun ring -> put32 ring.Memory completeHeadAt 1u)
+              "no room for a completion", crowd ]
+        for name, spoil in cases do
+            let ring = newRing 131072 [| client |]
+            submit ring 0u bulkStart 16 (writeRequest handle 0 [| 0xEEuy |])
+            spoil ring
+            let before = Array.copy ring.Memory
+            equal name false (doorbell ring)
+            equalBytes (name + ", window") before ring.Memory
+            expectFile name client handle guard)
+
+/// Every bad call sits between good ones in the same doorbell, which must not notice.
+let ringMalformed () =
+    withVolume "ring malformed" (fun _ client ->
+        let guard = pattern 71 64
+        let handle = openFile "guard" client "\\guard" fileCreated
+        write "guard" client handle 0 guard
+        let bytes = 131072
+        let ring = newRing bytes [| client |]
+        let capacity = 1024
+        let range n = bulkStart + n * capacity
+        let read = readRequest handle 0 guard.Length
+        let overwrite = writeRequest handle 0 [| 0xEEuy; 0xEEuy |]
+        let four = List.indexed [ read; overwrite; request opSpace 0UL; openRequest "\\abc" ]
+
+        let surrounded name (bad: (unit -> unit) list) =
+            submit ring 0u (range 0) capacity read
+            for send in bad do send ()
+            submit ring 0u (range 1) capacity read
+            // But for the good replies, neither the bulk area nor the constants change.
+            let expected = Array.copy ring.Memory
+            for n in [ 0; 1 ] do Array.blit guard 0 expected (range n) guard.Length
+            ringUp name ring
+            for first, count in [ 0, submitTailAt; bulkStart, bytes - bulkStart ] do
+                let wanted = Array.sub expected first count
+                let found = Array.sub ring.Memory first count
+                if not (sameBytes wanted found) then equalBytes (sprintf "%s, window from %d" name first) wanted found
+            consumeRead (name + ", call before") guard ring
+            for _ in bad do consumeRefused name invalidParameter ring
+            consumeRead (name + ", call after") guard ring
+            expectFile name client handle guard
+
+        for name, patch in malformedFields (uint32 capacity) do
+            surrounded name [ for n, r in four -> (fun () -> submitPatched patch ring 0u (range (n + 2)) capacity r) ]
+            absent name client "\\abc"
+        for name, patch in oddNames do
+            surrounded name [ (fun () -> submitPatched patch ring 0u (range 2) capacity (openRequest "\\abc")) ]
+            for path in [ "\\a"; "\\ab"; "\\abc" ] do absent name client path
+        for volume in [ 1u; 4u; 0x80000000u; 0xFFFFFFFFu ] do
+            let name = sprintf "volume %u" volume
+            surrounded name [ for n, r in four -> (fun () -> submit ring volume (range (n + 2)) capacity r) ]
+            absent name client "\\abc"
+
+        let limit = uint32 bytes
+        let first = uint32 bulkStart
+        let ranges =
+            [ 0u, 16u
+              uint32 completeRingAt, 128u
+              first - 1u, 16u
+              first - 16u, 16u
+              limit - 15u, 16u
+              limit, 1u
+              limit + 1u, 0u
+              0xFFFFFFFFu, 2u
+              0xFFFFFFF0u, 16u
+              first, limit - first + 1u
+              first, 0x80000000u
+              first, 0xFFFFFFFFu ]
+        let either = [ { read with Length = 0x7FFFFFFFu }; request opFlush handle ]
+        for bulk, size in ranges do
+            surrounded (sprintf "range of %u at %u" size bulk)
+                [ for r in either -> (fun () -> submitHeader [] ring 0u bulk size r) ]
+
+        // Ranges may touch the end, and a call without payload needs none.
+        submitHeader [] ring 0u (limit - 16u) 16u { read with Length = 16u }
+        submitHeader [] ring 0u limit 0u (request opFlush handle)
+        // A reply which does not fit keeps its fixed fields, and has no payload.
+        submitHeader [] ring 0u limit 0u (request opQuery handle)
+        ringUp "ranges at the end" ring
+        consumeRead "last bytes of the window" (Array.sub guard 0 16) ring
+        consumeStatus "empty range" 0u ring |> ignore
+        let cut = consumeStatus "reply overflow" bufferOverflow ring
+        equal "reply overflow, fields" (0u, uint64 guard.Length, 0) (cut.Information, cut.Size, cut.Data.Length)
+
+        // A large range does not raise the limits of calls which move no file data,
+        // nor that of any name.
+        let large = newRing 262144 [| client |]
+        let send (fields: (int * uint32) list) (r: Request) = submitHeader fields large 0u first 70000u r
+        send [ atDataBytes, 65536u ] (request opFlush handle)
+        send [ atDataBytes, 65537u ] (request opFlush handle)
+        send [ atNameBytes, 65538u; atDataBytes, 2u ] overwrite
+        ringUp "call limits" large
+        consumeStatus "most call data" 0u large |> ignore
+        consumeRefused "call data over" invalidParameter large
+        consumeRefused "name over" invalidParameter large
+        expectFile "call limits" client handle guard)
+
+/// The bulk area bounds the work of one doorbell, and the disk that of all of them.
+let ringQuotas () =
+    withVolume "quotas" (fun _ client ->
+        let handle = openFile "quotas" client "\\fill" fileCreated
+        let guard = pattern 81 500
+        let other = openFile "quotas" client "\\guard" fileCreated
+        write "quotas" client other 0 guard
+
+        let small = newRing 131072 [| client |]
+        let whole = 131072 - bulkStart
+        let flushIn (size: int) = submit small 0u bulkStart size (request opFlush other)
+        for size in [ whole / 2; whole / 2; whole / 2; 1; 0 ] do flushIn size
+        ringUp "overlapping ranges" small
+        consumeStatus "first half" 0u small |> ignore
+        consumeStatus "second half" 0u small |> ignore
+        consumeRefused "third half" invalidParameter small
+        consumeRefused "one byte over" invalidParameter small
+        consumeStatus "no bytes over" 0u small |> ignore
+        flushIn whole
+        ringUp "next doorbell" small
+        consumeStatus "whole area again" 0u small |> ignore
+
+        // More than the device holds: whole slices arrive until one does not fit.
+        let ring = newRing 1048576 [| client |]
+        let data = noise 82 614400
+        submit ring 0u bulkStart data.Length (writeRequest handle 0 data)
+        ringUp "overfull" ring
+        let partial = consumeStatus "overfull" 0u ring
+        let moved = int partial.Information
+        if moved <= 0 || moved >= data.Length || moved % sliceBytes <> 0 then
+            failwithf "overfull: %d of %d bytes written" moved data.Length
+        equal "overfull, size" (uint64 moved) partial.Size
+        // The next call meets the error itself, and changes nothing.
+        submit ring 0u bulkStart sliceBytes (writeRequest handle moved (Array.sub data moved sliceBytes))
+        submit ring 0u (bulkStart + sliceBytes) 500 (readRequest other 0 500)
+        ringUp "full" ring
+        consumeRefused "full" diskFull ring
+        consumeRead "other file on a full disk" guard ring
+        submit ring 0u bulkStart data.Length (readRequest handle 0 data.Length)
+        ringUp "after full" ring
+        consumeRead "after full" (Array.sub data 0 moved) ring)
+
+/// Two volumes behind one window, each a client of its own.
+let ringVolumes () =
+    withVolume "volumes" (fun volume setup ->
+        for path in [ "\\W"; "\\D" ] do
+            let made = succeed path setup { openRequest path with Options = 1u }
+            closeFile path setup made.Handle
+        let root (path: string) : NtFileService.Volume * byte[] = volume.Service, Encoding.Unicode.GetBytes path
+        let granted (generation: uint64) (live: unit -> bool) (roots: (NtFileService.Volume * byte[])[]) =
+            let result = NtFileWire.grantVolumes false roots 9UL generation live
+            match result with
+            | Some clients -> volume.Clients.AddRange clients
+            | None -> ()
+            result
+        let always () = true
+        let refusals : (string * (NtFileService.Volume * byte[])[]) list =
+            [ "no volumes", [||]
+              "five volumes", Array.create 5 (root "\\W")
+              "a missing root", [| root "\\W"; root "\\missing" |] ]
+        for name, roots in refusals do
+            equal name true (Option.isNone (granted 1UL always roots))
+        let pair name generation live : NtFileService.Client[] =
+            match granted generation live [| root "\\W"; root "\\D" |] with
+            | Some clients -> clients
+            | None -> failwithf "%s: grant failed" name
+
+        let members = pair "first" 1UL always
+        let inW = noise 91 300
+        let inD = noise 92 300
+        let w = openFile "W" members.[0] "\\same" fileCreated
+        let d = openFile "D" members.[1] "\\same" fileCreated
+        write "W" members.[0] w 0 inW
+        write "D" members.[1] d 0 inD
+
+        let handles = newRing 131072 members
+        let slot n = bulkStart + n * 1024
+        let bad : (string * uint32 * Request) list =
+            [ "unknown handle", 0u, readRequest 0x7FFFFFFFFFFFFFF0UL 0 300
+              "D's handle in W", 0u, readRequest d 0 300
+              "W's handle in D", 1u, readRequest w 0 300
+              "write", 1u, writeRequest w 0 [| 0xEEuy |]
+              "set end of file", 1u, request opSetEof w
+              "close", 1u, request opClose w
+              "relative open", 1u, { openRequest "child" with Related = w } ]
+        submit handles 0u (slot 0) 1024 (readRequest w 0 300)
+        for n, (_, index, r) in List.indexed bad do submit handles index (slot (n + 2)) 1024 r
+        submit handles 1u (slot 1) 1024 (readRequest d 0 300)
+        ringUp "handles" handles
+        consumeRead "W" inW handles
+        for name, _, _ in bad do consumeRefused name invalidHandle handles
+        consumeRead "D" inD handles
+
+        // W is revoked while its transfer is between slices. What had committed is
+        // reported, and D goes on in the same doorbell.
+        let plain = newRing 262144 members
+        let slices = ref 0
+        let revoking : NtFileWire.Window =
+            { plain.Window with
+                Fetch = fun at count ->
+                    if count = sliceBytes then slices.Value <- slices.Value + 1
+                    if count = sliceBytes && slices.Value = 2 then NtFileService.revoke members.[0]
+                    plain.Window.Fetch at count }
+        let ring = { plain with Window = revoking }
+        let data = noise 93 131072
+        let after = bulkStart + data.Length
+        submit ring 0u bulkStart data.Length (writeRequest w 0 data)
+        submit ring 0u after 1024 (readRequest w 0 300)
+        submit ring 0u (after + 1024) 1024 (openRequest "\\late")
+        submit ring 1u (after + 2048) 1024 (readRequest d 0 300)
+        ringUp "revocation" ring
+        consumeMoved "revoked between slices" sliceBytes ring |> ignore
+        consumeRefused "read after revocation" volumeDismounted ring
+        consumeRefused "open after revocation" volumeDismounted ring
+        consumeRead "D after W's revocation" inD ring
+        let kept = openFile "kept" setup "\\W\\same" fileOpened
+        expectFile "kept" setup kept (Array.sub data 0 sliceBytes)
+        absent "after revocation" setup "\\W\\late"
+
+        // A new generation inherits no handle, and ends when its holder does.
+        let live = ref true
+        let next = pair "second" 2UL (fun () -> live.Value)
+        let ring = newRing 131072 next
+        let own = openFile "second" next.[1] "\\same" fileOpened
+        submit ring 0u (slot 0) 1024 (readRequest w 0 300)
+        submit ring 1u (slot 1) 1024 (readRequest d 0 300)
+        submit ring 1u (slot 2) 1024 (readRequest own 0 300)
+        ringUp "second generation" ring
+        consumeRefused "inherited W handle" invalidHandle ring
+        consumeRefused "inherited D handle" invalidHandle ring
+        consumeRead "second generation" inD ring
+        live.Value <- false
+        submit ring 0u (slot 0) 1024 (openRequest "\\late")
+        submit ring 1u (slot 1) 1024 (readRequest own 0 300)
+        ringUp "holder is gone" ring
+        consumeRefused "holder is gone, W" volumeDismounted ring
+        consumeRefused "holder is gone, D" volumeDismounted ring
+        expectFile "first generation's D" members.[1] d inD)
+
+/// Once the service has ended, neither the next call nor the next slice runs.
+let ringEnd () =
+    withVolume "end" (fun _ client ->
+        // True for so many looks, and never again.
+        let liveFor (looks: int) : unit -> bool =
+            let left = ref looks
+            fun () ->
+                left.Value <- left.Value - 1
+                left.Value >= 0
+        let handle = openFile "end" client "\\end" fileCreated
+
+        let ring = ringFrom 0u 131072 [| client |] (liveFor 0)
+        submit ring 0u bulkStart 16 (writeRequest handle 0 [| 1uy |])
+        equal "ended before" false (doorbell ring)
+        equal "ended before, calls taken" 0u (get32 ring.Memory submitHeadAt)
+        expectSize "ended before" client handle 0
+
+        let ring = ringFrom 0u 131072 [| client |] (liveFor 1)
+        submit ring 0u bulkStart 16 (writeRequest handle 0 [| 1uy |])
+        submit ring 0u (bulkStart + 16) 16 (writeRequest handle 0 [| 2uy; 2uy |])
+        equal "ended between calls" false (doorbell ring)
+        equal "ended between calls, calls taken" 1u (get32 ring.Memory submitHeadAt)
+        equal "ended between calls, completions" 1u (get32 ring.Memory completeTailAt)
+        consumeMoved "ended between calls" 1 ring |> ignore
+        expectFile "ended between calls" client handle [| 1uy |]
+
+        let ring = ringFrom 0u 262144 [| client |] (liveFor 1)
+        let data = noise 95 131072
+        submit ring 0u bulkStart data.Length (writeRequest handle 0 data)
+        equal "ended between slices" false (doorbell ring)
+        consumeMoved "ended between slices" sliceBytes ring |> ignore
+        expectFile "ended between slices" client handle (Array.sub data 0 sliceBytes))
+
+/// The consumer's own throughput over a RAM disk. It asserts bytes and calls, never
+/// times. A native guest hands off once for each serve call counted here.
+let ringBenchmark () =
+    withVolume "benchmark" (fun _ client ->
+        let ring = newRing 524288 [| client |]
+        let handle = openFile "benchmark" client "\\bench" fileCreated
+        let length = 131072
+        let back = bulkStart + length
+        let data = [| noise 96 length; noise 97 length |]
+        let writing = System.Diagnostics.Stopwatch ()
+        let reading = System.Diagnostics.Stopwatch ()
+        // Only the doorbell is timed.
+        let ringTimed (watch: System.Diagnostics.Stopwatch) =
+            watch.Start ()
+            let served = doorbell ring
+            watch.Stop ()
+            equal "benchmark, doorbell" true served
+        let round (n: int) =
+            let part = data.[n % 2]
+            submit ring 0u bulkStart length (writeRequest handle 0 part)
+            ringTimed writing
+            consumeMoved "benchmark, write" length ring |> ignore
+            submit ring 0u back length (readRequest handle 0 length)
+            ringTimed reading
+            let reply = consumeMoved "benchmark, read" length ring
+            if not (sameBytes part reply.Data) then equalBytes "benchmark, read" part reply.Data
+
+        for n in 0 .. 7 do round n
+        writing.Reset ()
+        reading.Reset ()
+        let before = ring.Serves
+        let rounds = 16
+        for n in 0 .. rounds - 1 do round n
+        let serves = ring.Serves - before
+        equal "benchmark, serve calls" (2 * rounds) serves
+        let bytes = rounds * length
+        let report (what: string) (watch: System.Diagnostics.Stopwatch) =
+            let seconds = watch.Elapsed.TotalSeconds
+            let speed = float bytes / 1048576.0 / seconds
+            printfn "  ring %s: %d bytes in %.2f ms, %.1f MiB/s, %d serve calls" what bytes (seconds * 1000.0) speed rounds
+        report "write" writing
+        report "read" reading
+        printfn "  ring total: %d bytes, %d serve calls, %d bytes each" (2 * bytes) serves length)
+
 run "blank, formatted and unreadable volumes" provisioning
 run "full frames across a cold mount" persistence
 run "volume space" volumeSpace
 run "no stale bytes in replies" staleBytes
 run "malformed frames" malformed
+run "allocation without growth" allocation
 run "clients are isolated and revocable" isolation
 run "exit and reset revoke both devices" revocation
+run "ring layout" ringAbi
+run "ring bulk transfers and paging" ringBulk
+run "ring wrap and slot reuse" ringWrap
+run "ring indices out of range" ringIndices
+run "malformed ring calls" ringMalformed
+run "ring and disk quotas" ringQuotas
+run "ring volumes are isolated and revocable" ringVolumes
+run "ring service ends between calls and slices" ringEnd
+run "ring benchmark" ringBenchmark
 
 printfn "nt file wire: all PASS"

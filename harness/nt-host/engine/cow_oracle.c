@@ -367,6 +367,7 @@ static BOOLEAN run_win32(void)
         {"win32.create_always_exists", path, CREATE_ALWAYS},
         {"win32.open_always_exists", path, OPEN_ALWAYS},
         {"win32.open_always_new", AT(L"win32-1.bin"), OPEN_ALWAYS},
+        {"win32.intermediate_file", AT(L"win32.bin\\file"), OPEN_EXISTING}, /* Below a file, not a directory. */
     };
     for (ULONG i = 0; i < ARRAYSIZE(cases); ++i)
         shut(win32_open(cases[i].Key, cases[i].Path, GENERIC_READ | GENERIC_WRITE, cases[i].Disposition));
@@ -729,6 +730,50 @@ static BOOLEAN notify_wait(const char *key, HANDLE event, LONG milliseconds)
     return status == STATUS_SUCCESS;
 }
 
+/* An event that the caller may wait for but not set must be refused, without a
+ * write to the status block or the buffer. The directory, status block and buffer
+ * are this request's own, in case it is accepted and never completes. */
+static BOOLEAN notify_denied(void)
+{
+    static IO_STATUS_BLOCK block;
+    static union {
+        FILE_NOTIFY_INFORMATION Info;
+        UCHAR Bytes[512];
+    } buffer;
+    HANDLE event = NULL;
+    BOOLEAN done = FALSE, intact = TRUE;
+    HANDLE directory = open("notify.denied_create", AT(L"notify-denied"), FILE_LIST_DIRECTORY, SHARE_ALL,
+                            FILE_CREATE, FILE_DIRECTORY_FILE);
+    if (!directory) return FALSE;
+    NTSTATUS status = nt.NewEvent(&event, SYNCHRONIZE, NULL, 0 /* NotificationEvent */, FALSE);
+    SAY("notify.denied_event", (ULONG)status);
+    if (!NT_SUCCESS(status)) {
+        event = NULL;
+        goto out;
+    }
+    block.Status = (NTSTATUS)0xdeadbeef;
+    block.Information = ~(ULONG_PTR)0;
+    for (ULONG i = 0; i < sizeof(buffer); ++i) buffer.Bytes[i] = GUARD;
+    status = nt.NotifyDirectory(directory, event, NULL, NULL, &block, &buffer, sizeof(buffer),
+                                FILE_NOTIFY_CHANGE_FILE_NAME, FALSE);
+    SAY("notify.denied_arm", (ULONG)status);
+    if (status == STATUS_PENDING) {
+        NATIVE("notify.denied_cancel", nt.CancelIo(directory, fresh()));
+        /* Until it completes, the block and the buffer are not ours to read. */
+        if (!notify_wait("notify.denied_cancel_wait", event, 5000)) goto out;
+    }
+    /* The status block, and whether the whole buffer is unchanged. */
+    for (ULONG i = 0; i < sizeof(buffer); ++i)
+        if (((volatile UCHAR *)buffer.Bytes)[i] != GUARD) intact = FALSE;
+    SAY("notify.denied_result", (ULONG)((volatile IO_STATUS_BLOCK *)&block)->Status,
+        ((volatile IO_STATUS_BLOCK *)&block)->Information, intact);
+    done = TRUE;
+out:
+    shut(directory);
+    shut(event);
+    return done;
+}
+
 static BOOLEAN run_notify(void)
 {
     const ULONG fixed = FIELD_OFFSET(FILE_NOTIFY_INFORMATION, FileName);
@@ -765,7 +810,7 @@ out:
     /* Closing the directory ends a request that ignored the cancel. */
     shut(directory);
     shut(event);
-    return done;
+    return notify_denied() && done; /* It runs whatever happened above. */
 }
 
 static BOOLEAN run_sparse(void)

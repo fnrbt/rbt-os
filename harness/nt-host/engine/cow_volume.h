@@ -1,6 +1,9 @@
 #pragma once
-/* W: a bridge from NT file IRPs to the CowFs authority on the other side of one
- * shared window. Included only by documents.c. NtFileWire.fs describes the window.
+/* W:, D: and P: a bridge from NT file IRPs to the CowFs authority on the other
+ * side of one shared window. Included only by documents.c, after documents.h and
+ * game_volume.h. NtFileWire.fs describes the window. Each drive is a device of its
+ * own, and one volume at the authority: a handle means nothing on another, so every
+ * request names its volume.
  *
  * The authority owns names, sharing, delete state, attributes and bytes. Each
  * file object has one authority handle, whatever number of NT handles refer to
@@ -10,12 +13,13 @@
  * the submission ring, and rings the doorbell unless another thread's doorbell
  * has already completed it. A spin lock covers the rings and leases for a few
  * instructions at a time. No lock is held while the doorbell runs, or while a
- * payload is copied. Files here have no section pointers: they can be neither
- * mapped nor executed. */
+ * payload is copied. Files here have no section pointers: cow_section.h maps them.
+ * cow_control.h has locks, notifications, oplocks and file system controls, and
+ * cow_private.h the kernel's own files. */
 
 extern LONG64 RbtCall(ULONG);
 
-/* True only for a file object of W: which has not been cleaned up. */
+/* True only for a file object of these drives which has not been cleaned up. */
 extern BOOLEAN RbtCowFile(PFILE_OBJECT);
 
 #define COW_TAG 'woCR'
@@ -44,8 +48,10 @@ extern BOOLEAN RbtCowFile(PFILE_OBJECT);
 #define COW_UNIT 4096 /* The authority's allocation unit. */
 #define COW_SECTOR 512
 
+#define COW_DRIVES 3 /* W:, D: and P:, by volume number. The hives have no device. */
+
 /* 14 duplicates a handle. NT handles share a file object, so it has no use here.
- * 19 to 39 and 40 to 49 are reserved. */
+ * 19 to 31 are in cow_control.h. */
 enum {
     CowOpen = 1,
     CowQuery = 2,
@@ -64,6 +70,11 @@ enum {
     CowSetEa = 16,
     CowStreams = 17,
     CowSpace = 18, /* Takes no handle. */
+    CowSetAllocation = 32,
+    CowPinMapping = 40,
+    CowUnpinMapping = 41,
+    CowPagingRead = 42,
+    CowPagingWrite = 43,
 };
 
 typedef struct {
@@ -74,7 +85,7 @@ typedef struct {
     ULONG64 Creation, LastAccess, LastWrite, Change;
     ULONG64 Offset;
     ULONG Length;
-    ULONG Volume; /* 0 is W:. Reserved: 1 for D:, 2 for P:, 3 for hives. */
+    ULONG Volume; /* 0 is W:. The others are in documents.h. */
     ULONG Bulk, BulkBytes; /* cow_call sets these and the cookie. */
     ULONG64 Cookie;
 } COW_REQUEST;
@@ -147,6 +158,8 @@ C_ASSERT(sizeof(COW_PACKET) == PAGE_SIZE);
 typedef struct {
     FSRTL_COMMON_FCB_HEADER Header;
     ULONG64 Handle;
+    ULONG Volume;
+    PVOID Mapping; /* Of cow_section.h. */
     ACCESS_MASK Access;
     BOOLEAN Directory;
     KGUARDED_MUTEX Cursor; /* Covers the fields up to Pattern. */
@@ -163,7 +176,11 @@ typedef struct {
     ULONG Slot, First, Pages;
 } COW_LEASE;
 
-static PDEVICE_OBJECT cow_device;
+static PDEVICE_OBJECT cow_devices[COW_DRIVES]; /* By volume. NULL if not mounted. */
+
+/* What cow_connect has found. It never changes again after the last two. */
+enum { CowStateNew, CowStateBusy, CowStateReady, CowStateRefused };
+static volatile LONG cow_state;
 
 static struct {
     KSPIN_LOCK Lock;  /* Covers everything below, and the ring entries. */
@@ -184,12 +201,56 @@ static struct {
 
 C_ASSERT(COW_ENTRIES == 32);
 
+/* Both sides must agree on the layout. The window's size depends on the memory
+ * that was available. */
+static BOOLEAN cow_prepare(VOID)
+{
+    ULONG bytes = (ULONG)COW_WORD(16);
+    if ((ULONG)COW_WORD(0) != COW_WINDOW_MAGIC || COW_WORD(4) != COW_WINDOW_VERSION ||
+        (ULONG)COW_WORD(8) != COW_ENTRIES || COW_WORD(12) != COW_BULK ||
+        bytes < COW_WINDOW_MIN || bytes > COW_WINDOW_MAX || (bytes & (bytes - 1))) return FALSE;
+    cow.Pages = (bytes - COW_BULK) / PAGE_SIZE;
+    KeInitializeSpinLock(&cow.Lock);
+    KeInitializeEvent(&cow.Room, NotificationEvent, FALSE);
+    RtlInitializeBitMap(&cow.Slots, cow.SlotBits, COW_ENTRIES);
+    RtlInitializeBitMap(&cow.Bulk, cow.BulkBits, cow.Pages);
+    RtlClearAllBits(&cow.Slots);
+    RtlClearAllBits(&cow.Bulk);
+    return TRUE;
+}
+
+/* Set up this side of the window, once. RbtCowPrivate needs it long before
+ * cow_start, and the rings must then go on from where they are. Only call this
+ * with the grant: without it the window is not mapped. */
+static BOOLEAN cow_connect(VOID)
+{
+    LONG state = InterlockedCompareExchange(&cow_state, CowStateBusy, CowStateNew);
+    if (state == CowStateNew) {
+        state = cow_prepare() ? CowStateReady : CowStateRefused;
+        InterlockedExchange(&cow_state, state);
+    }
+    while (state == CowStateBusy) {
+        LARGE_INTEGER due;
+        due.QuadPart = -10000; /* 1 ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &due);
+        state = cow_state;
+    }
+    return state == CowStateReady;
+}
+
+/* For volume 0. Anyone else must set the volume too, as cow_request does. */
 static VOID cow_begin(COW_HEAD *head, ULONG op, ULONG64 handle)
 {
     RtlZeroMemory(head, sizeof(*head));
     head->Request.Magic = COW_MAGIC;
     head->Request.Op = op;
     head->Request.Handle = handle;
+}
+
+static VOID cow_request(COW_HEAD *head, ULONG op, const COW_OPEN *open)
+{
+    cow_begin(head, op, open->Handle);
+    head->Request.Volume = open->Volume;
 }
 
 /* Wait for a slot and enough of the bulk area. A thread has at most one lease,
@@ -254,12 +315,37 @@ static VOID cow_reap(VOID)
     InterlockedExchange(&COW_WORD(COW_COMPLETE_HEAD), (LONG)cow.Reaped);
 }
 
+/* Which success codes a reply may have. The I/O manager and the callers here act on
+ * most of them, so none may turn up where it isn't expected.
+ *
+ * STATUS_OPLOCK_BREAK_IN_PROGRESS is a success code with two meanings. An open with
+ * FILE_COMPLETE_IF_OPLOCKED has succeeded, and has a handle. Any other request has
+ * done nothing and must be sent again, once the oplock's holder has answered. That
+ * can't be awaited here, as the holder may need this very lease to answer. So it
+ * becomes the error STATUS_RETRY, for which cow_dispatch waits. */
+static NTSTATUS cow_verdict(ULONG op, const COW_REPLY *reply)
+{
+    NTSTATUS status = (NTSTATUS)reply->Status;
+    if (!NT_SUCCESS(status)) return status;
+    switch (status) {
+    case STATUS_SUCCESS: return status;
+    case STATUS_OPLOCK_BREAK_IN_PROGRESS: return op == CowOpen && reply->Handle ? status : STATUS_RETRY;
+    /* 19 to 25 are the requests of cow_control.h that have tickets. */
+    case STATUS_PENDING:
+    case STATUS_NOTIFY_CLEANUP:
+    case STATUS_NOTIFY_ENUM_DIR:
+        if (op >= 19 && op <= 25) return status;
+    }
+    return STATUS_DRIVER_INTERNAL_ERROR;
+}
+
 /* Send a request, whose payload is already in the leased pages, and replace it
  * with its reply. The reply's payload is then in the same pages, and its lengths
  * are within capacity, or zero after a failure here. */
 static NTSTATUS cow_call(const COW_LEASE *lease, COW_HEAD *head, ULONG capacity)
 {
     const COW_REPLY *reply = &head->Reply;
+    const ULONG op = head->Request.Op;
     KIRQL irql;
     BOOLEAN done = FALSE;
 
@@ -297,29 +383,44 @@ static NTSTATUS cow_call(const COW_LEASE *lease, COW_HEAD *head, ULONG capacity)
         return STATUS_IO_DEVICE_ERROR;
     }
 
-    NTSTATUS status = (NTSTATUS)reply->Status;
-    /* The I/O manager acts on other success codes, such as STATUS_PENDING. */
-    if (reply->Magic != COW_MAGIC || reply->NameBytes % sizeof(WCHAR) || reply->NameBytes > capacity ||
-        reply->DataBytes > capacity - reply->NameBytes || (NT_SUCCESS(status) && status != STATUS_SUCCESS)) {
-        RtlZeroMemory(head, sizeof(*head));
-        return STATUS_DRIVER_INTERNAL_ERROR;
-    }
+    BOOLEAN valid = reply->Magic == COW_MAGIC && !(reply->NameBytes % sizeof(WCHAR)) &&
+                    reply->NameBytes <= capacity && reply->DataBytes <= capacity - reply->NameBytes;
+    NTSTATUS status = valid ? cow_verdict(op, reply) : STATUS_DRIVER_INTERNAL_ERROR;
+    /* Nor is there anything to use in a reply whose own status was replaced. */
+    if (!valid || status != (NTSTATUS)reply->Status) RtlZeroMemory(head, sizeof(*head));
     return status;
 }
 
-/* Send a request with a small payload, and replace both with the reply. The
- * arguments are private memory. Without a payload buffer, a reply's payload is
- * dropped. */
-static NTSTATUS cow_exchange(COW_HEAD *head, PUCHAR payload)
+/* Send a request with its payload, and replace both with the reply, in one call.
+ * The arguments are private memory, and the payload buffer has `capacity` bytes, at
+ * most 64 KiB: even the smallest window has room for that. Without a buffer the
+ * request has no payload, and the reply's is dropped. This allocates nothing. */
+static NTSTATUS cow_control_exchange(COW_HEAD *head, PUCHAR payload, ULONG capacity)
 {
-    ULONG length = head->Request.NameBytes + head->Request.DataBytes;
+    ULONG name = head->Request.NameBytes, data = head->Request.DataBytes;
     COW_LEASE lease;
-    cow_lease(&lease, 1);
-    if (length) RtlCopyMemory(cow_bulk(&lease), payload, length);
-    NTSTATUS status = cow_call(&lease, head, COW_PAYLOAD);
+    if (!payload) capacity = 0;
+    NTSTATUS status = capacity > 65536 || name > capacity || data > capacity - name ? STATUS_INVALID_PARAMETER :
+                      !cow_connect() ? STATUS_REVISION_MISMATCH : STATUS_SUCCESS;
+    if (!NT_SUCCESS(status)) {
+        RtlZeroMemory(head, sizeof(*head));
+        return status;
+    }
+
+    /* A dropped payload must still fit, or the reply would be an overflow. */
+    ULONG room = payload ? capacity : COW_PAYLOAD;
+    cow_lease(&lease, BYTES_TO_PAGES(max(room, 1u)));
+    if (name + data) RtlCopyMemory(cow_bulk(&lease), payload, name + data);
+    status = cow_call(&lease, head, room);
     if (payload) RtlCopyMemory(payload, cow_bulk(&lease), head->Reply.NameBytes + head->Reply.DataBytes);
     cow_return(&lease);
     return status;
+}
+
+/* The same for a payload buffer of COW_PAYLOAD bytes, or none. */
+static NTSTATUS cow_exchange(COW_HEAD *head, PUCHAR payload)
+{
+    return cow_control_exchange(head, payload, COW_PAYLOAD);
 }
 
 static COW_PACKET *cow_packet(VOID)
@@ -329,19 +430,19 @@ static COW_PACKET *cow_packet(VOID)
 
 /* A request with no payload. It allocates nothing, so cleanup and close can't
  * fail for want of memory. */
-static NTSTATUS cow_simple(ULONG64 handle, ULONG op, ULONG64 offset, ULONG flag)
+static NTSTATUS cow_simple(const COW_OPEN *open, ULONG op, ULONG64 offset, ULONG flag)
 {
     COW_HEAD head;
-    cow_begin(&head, op, handle);
+    cow_request(&head, op, open);
     head.Request.Offset = offset;
     head.Request.Flag = flag;
     return cow_exchange(&head, NULL);
 }
 
 /* NT ignores the result of cleanup and close. */
-static VOID cow_release(ULONG64 handle, ULONG op)
+static VOID cow_release(const COW_OPEN *open, ULONG op)
 {
-    NTSTATUS status = cow_simple(handle, op, 0, 0);
+    NTSTATUS status = cow_simple(open, op, 0, 0);
     if (!NT_SUCCESS(status))
         DbgPrint("RBT CowFs: %s failed: 0x%08lx\n", op == CowCleanup ? "cleanup" : "close", (ULONG)status);
 }
@@ -351,10 +452,18 @@ static BOOLEAN cow_ended(NTSTATUS status)
     return status == STATUS_NO_MORE_FILES || status == STATUS_NO_MORE_ENTRIES || status == STATUS_NO_SUCH_FILE;
 }
 
+/* The volume of one of these devices, or COW_DRIVES for any other. */
+static ULONG cow_drive(PDEVICE_OBJECT device)
+{
+    ULONG volume = 0;
+    if (!device) return COW_DRIVES;
+    while (volume < COW_DRIVES && cow_devices[volume] != device) ++volume;
+    return volume;
+}
+
 static COW_OPEN *cow_opened(PFILE_OBJECT file)
 {
-    if (!cow_device || !file || file->DeviceObject != cow_device ||
-        (file->Flags & FO_CLEANUP_COMPLETE)) return NULL;
+    if (!file || cow_drive(file->DeviceObject) == COW_DRIVES || (file->Flags & FO_CLEANUP_COMPLETE)) return NULL;
     return file->FsContext2;
 }
 
@@ -375,7 +484,29 @@ static NTSTATUS cow_buffer(PIRP irp, ULONG length, PUCHAR *buffer)
     return *buffer ? STATUS_SUCCESS : STATUS_INVALID_USER_BUFFER;
 }
 
-static NTSTATUS cow_create(PIRP irp, PIO_STACK_LOCATION stack)
+#include "cow_control.h"
+#include "cow_private.h"
+
+/* Give the holder of an oplock time to answer its break. As in NT there is no
+ * limit, but cancelling the IRP or ending its thread stops the wait. The I/O
+ * manager's lock on a synchronous file holds off the APC that would interrupt it,
+ * so ask whether the thread is ending as well. The memory manager's requests in
+ * cow_section.h have no IRP. The caller holds no lock and no lease. */
+static NTSTATUS cow_await_break(PIRP irp, PULONG delay)
+{
+    LARGE_INTEGER due;
+    /* The holder may be another file here, which has yet to hear of the break. */
+    cow_control_wake();
+    due.QuadPart = -10000LL * *delay;
+    *delay = min(*delay * 2, COW_POLL_LAST);
+    NTSTATUS status = KeDelayExecutionThread(irp ? irp->RequestorMode : ExGetPreviousMode(), FALSE, &due);
+    return status != STATUS_SUCCESS || (irp && irp->Cancel) || PsIsThreadTerminating(PsGetCurrentThread()) ?
+           STATUS_CANCELLED : STATUS_SUCCESS;
+}
+
+#include "cow_section.h"
+
+static NTSTATUS cow_create(ULONG volume, PIRP irp, PIO_STACK_LOCATION stack)
 {
     PFILE_OBJECT file = stack->FileObject;
     PACCESS_STATE state = stack->Parameters.Create.SecurityContext->AccessState;
@@ -404,6 +535,7 @@ static NTSTATUS cow_create(PIRP irp, PIO_STACK_LOCATION stack)
     if (file->RelatedFileObject) {
         const COW_OPEN *base = cow_opened(file->RelatedFileObject);
         if (!base) return STATUS_INVALID_HANDLE;
+        if (base->Volume != volume) return STATUS_NOT_SAME_DEVICE;
         related = base->Handle;
     }
 
@@ -419,7 +551,7 @@ static NTSTATUS cow_create(PIRP irp, PIO_STACK_LOCATION stack)
     if (name.Length > COW_PAYLOAD) return STATUS_NAME_TOO_LONG;
     if (eaLength > COW_PAYLOAD - (ULONG)name.Length) return STATUS_EA_TOO_LARGE;
 
-    /* Allocate first: nothing after a successful open may run out. */
+    /* Allocate first, so that little can fail after a successful open. */
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     COW_PACKET *packet = cow_packet();
     COW_OPEN *open = ExAllocatePoolZero(NonPagedPool, FIELD_OFFSET(COW_OPEN, Leaf) + leaf.Length, COW_TAG);
@@ -427,12 +559,13 @@ static NTSTATUS cow_create(PIRP irp, PIO_STACK_LOCATION stack)
     open->Header.NodeByteSize = sizeof(*open);
     open->Header.IsFastIoPossible = FastIoIsNotPossible;
     KeInitializeGuardedMutex(&open->Cursor);
+    open->Volume = volume;
     open->Access = access;
     open->LeafBytes = leaf.Length;
     if (leaf.Length) RtlCopyMemory(open->Leaf, leaf.Buffer, leaf.Length);
 
     COW_REQUEST *request = &packet->Head.Request;
-    cow_begin(&packet->Head, CowOpen, 0);
+    cow_request(&packet->Head, CowOpen, open); /* Its handle is still 0. */
     request->Related = related;
     request->Access = access;
     request->Share = share;
@@ -445,21 +578,25 @@ static NTSTATUS cow_create(PIRP irp, PIO_STACK_LOCATION stack)
     RtlCopyMemory(packet->Payload, name.Buffer, name.Length);
     if (eaLength) RtlCopyMemory(packet->Payload + name.Length, irp->AssociatedIrp.SystemBuffer, eaLength);
 
+    /* This can also succeed with STATUS_OPLOCK_BREAK_IN_PROGRESS, which the caller
+     * asked for and must see. */
     status = cow_exchange(&packet->Head, packet->Payload);
     if (!NT_SUCCESS(status)) goto done;
-    ULONG64 handle = packet->Head.Reply.Handle;
+    open->Handle = packet->Head.Reply.Handle;
+    open->Directory = (packet->Head.Reply.Attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     ULONG_PTR result = packet->Head.Reply.Information;
-    if (!handle || (target ? result != FILE_EXISTS && result != FILE_DOES_NOT_EXIST : result > FILE_OVERWRITTEN)) {
-        status = STATUS_DRIVER_INTERNAL_ERROR;
-        if (handle) {
-            cow_release(handle, CowCleanup);
-            cow_release(handle, CowClose);
+    NTSTATUS attached = STATUS_DRIVER_INTERNAL_ERROR;
+    if (open->Handle && (target ? result == FILE_EXISTS || result == FILE_DOES_NOT_EXIST : result <= FILE_OVERWRITTEN))
+        attached = cow_attach(file, open, &packet->Head.Reply);
+    if (!NT_SUCCESS(attached)) {
+        status = attached;
+        if (open->Handle) {
+            cow_release(open, CowCleanup);
+            cow_release(open, CowClose);
         }
         goto done;
     }
 
-    open->Handle = handle;
-    open->Directory = (packet->Head.Reply.Attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     /* The authority has checked sharing. These only describe the open. */
     file->ReadAccess = (access & (FILE_READ_DATA | FILE_EXECUTE)) != 0;
     file->WriteAccess = (access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
@@ -483,7 +620,10 @@ static VOID cow_cleanup(PFILE_OBJECT file)
     COW_OPEN *open = file->FsContext2;
     if (!open || (file->Flags & FO_CLEANUP_COMPLETE)) return;
     file->Flags |= FO_CLEANUP_COMPLETE;
-    cow_release(open->Handle, CowCleanup);
+    cow_control_cleanup(file);
+    cow_release(open, CowCleanup);
+    /* What this handle held may have kept others waiting. */
+    cow_control_wake();
 }
 
 static VOID cow_close(PFILE_OBJECT file)
@@ -491,7 +631,8 @@ static VOID cow_close(PFILE_OBJECT file)
     COW_OPEN *open = file->FsContext2;
     if (!open) return;
     cow_cleanup(file);
-    cow_release(open->Handle, CowClose);
+    cow_detach(file, open);
+    cow_release(open, CowClose);
     file->FsContext = file->FsContext2 = NULL;
     if (open->Pattern.Buffer) ExFreePoolWithTag(open->Pattern.Buffer, COW_TAG);
     ExFreePoolWithTag(open, COW_TAG);
@@ -507,6 +648,7 @@ static NTSTATUS cow_transfer(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
     BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
     LONGLONG offset = write ? stack->Parameters.Write.ByteOffset.QuadPart : stack->Parameters.Read.ByteOffset.QuadPart;
     ULONG length = write ? stack->Parameters.Write.Length : stack->Parameters.Read.Length, done = 0;
+    ULONG key = write ? stack->Parameters.Write.Key : stack->Parameters.Read.Key;
     PUCHAR buffer;
 
     if (!(open->Access & (write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA))) return STATUS_ACCESS_DENIED;
@@ -528,7 +670,8 @@ static NTSTATUS cow_transfer(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
     PUCHAR bulk = cow_bulk(&lease);
     while (done < length) {
         ULONG part = min(length - done, limit);
-        cow_begin(&head, write ? CowWrite : CowRead, open->Handle);
+        cow_request(&head, write ? CowWrite : CowRead, open);
+        request->Access = key; /* Of the caller's byte range locks. */
         if (!append) request->Offset = offset + done;
         if (write) {
             request->DataBytes = part;
@@ -564,7 +707,7 @@ static NTSTATUS cow_transfer(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
  * can't read them, but every handle may know that it has a directory. */
 static NTSTATUS cow_describe(const COW_OPEN *open, COW_HEAD *head, PUCHAR path)
 {
-    cow_begin(head, CowQuery, open->Handle);
+    cow_request(head, CowQuery, open);
     NTSTATUS status = cow_exchange(head, path);
     if (status == STATUS_BUFFER_OVERFLOW) status = path ? STATUS_NAME_TOO_LONG : STATUS_SUCCESS;
     if (!NT_SUCCESS(status)) return status;
@@ -579,7 +722,7 @@ static NTSTATUS cow_list_ea(const COW_OPEN *open, COW_PACKET *packet)
 {
     COW_REPLY *reply = &packet->Head.Reply;
     ULONG error;
-    cow_begin(&packet->Head, CowQueryEa, open->Handle);
+    cow_request(&packet->Head, CowQueryEa, open);
     packet->Head.Request.Length = COW_PAYLOAD;
     NTSTATUS status = cow_exchange(&packet->Head, packet->Payload);
     if (status == STATUS_NO_EAS_ON_FILE || status == STATUS_NO_MORE_EAS) {
@@ -590,6 +733,18 @@ static NTSTATUS cow_list_ea(const COW_OPEN *open, COW_PACKET *packet)
         !NT_SUCCESS(IoCheckEaBufferValidity((PFILE_FULL_EA_INFORMATION)packet->Payload, reply->DataBytes, &error)))))
         status = STATUS_DRIVER_INTERNAL_ERROR;
     return status;
+}
+
+/* Every reparse buffer starts with its tag, so its beginning is enough. */
+static NTSTATUS cow_reparse_tag(const COW_OPEN *open, COW_PACKET *packet, PULONG tag)
+{
+    cow_request(&packet->Head, CowControlGetReparse, open);
+    packet->Head.Request.Length = COW_PAYLOAD;
+    NTSTATUS status = cow_exchange(&packet->Head, packet->Payload);
+    if (!NT_SUCCESS(status) && status != STATUS_BUFFER_OVERFLOW) return status;
+    if (packet->Head.Reply.NameBytes || packet->Head.Reply.DataBytes < sizeof(*tag)) return STATUS_DRIVER_INTERNAL_ERROR;
+    RtlCopyMemory(tag, packet->Payload, sizeof(*tag));
+    return STATUS_SUCCESS;
 }
 
 static ULONG cow_attributes(const COW_REPLY *reply)
@@ -638,7 +793,7 @@ static NTSTATUS cow_streams(const COW_OPEN *open, COW_PACKET *packet, PUCHAR buf
     PFILE_STREAM_INFORMATION last = NULL;
     ULONG used = 0;
     for (ULONG index = 0;; ++index) {
-        cow_begin(&packet->Head, CowStreams, open->Handle);
+        cow_request(&packet->Head, CowStreams, open);
         packet->Head.Request.Offset = index;
         NTSTATUS status = cow_exchange(&packet->Head, packet->Payload);
         if (cow_ended(status)) return STATUS_SUCCESS;
@@ -730,10 +885,14 @@ static NTSTATUS cow_query(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
         info->FileAttributes = cow_attributes(reply);
         break;
     }
-    case FileAttributeTagInformation:
-        ((PFILE_ATTRIBUTE_TAG_INFORMATION)buffer)->FileAttributes = cow_attributes(reply);
-        ((PFILE_ATTRIBUTE_TAG_INFORMATION)buffer)->ReparseTag = 0;
+    case FileAttributeTagInformation: {
+        PFILE_ATTRIBUTE_TAG_INFORMATION info = (PVOID)buffer;
+        info->FileAttributes = cow_attributes(reply);
+        info->ReparseTag = 0;
+        if (info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            status = cow_reparse_tag(open, packet, &info->ReparseTag);
         break;
+    }
     case FileNameInformation:
         status = cow_name((PVOID)buffer, length - size, packet, written);
         break;
@@ -790,7 +949,7 @@ static NTSTATUS cow_move(COW_OPEN *open, PIO_STACK_LOCATION stack, const FILE_RE
     if (!packet) return STATUS_INSUFFICIENT_RESOURCES;
     if (parent) {
         const COW_OPEN *target = cow_opened(parent);
-        if (!target) status = STATUS_NOT_SAME_DEVICE;
+        if (!target || target->Volume != open->Volume) status = STATUS_NOT_SAME_DEVICE;
         else if (!target->LeafBytes) status = STATUS_INVALID_PARAMETER;
         else {
             related = target->Handle;
@@ -801,7 +960,7 @@ static NTSTATUS cow_move(COW_OPEN *open, PIO_STACK_LOCATION stack, const FILE_RE
         status = cow_leaf(info, length, packet->Payload, &bytes);
     }
     if (NT_SUCCESS(status)) {
-        cow_begin(&packet->Head, op, open->Handle);
+        cow_request(&packet->Head, op, open);
         packet->Head.Request.Related = related;
         packet->Head.Request.NameBytes = bytes;
         packet->Head.Request.Flag = stack->Parameters.SetFile.ReplaceIfExists != 0;
@@ -809,18 +968,6 @@ static NTSTATUS cow_move(COW_OPEN *open, PIO_STACK_LOCATION stack, const FILE_RE
     }
     ExFreePoolWithTag(packet, COW_TAG);
     return status;
-}
-
-/* A smaller allocation truncates, as on other NT volumes. The authority can't
- * reserve space, so refuse a larger one instead of promising it. Up to the end
- * of file nothing is asked for: SetEndOfFile sends that after each resize. */
-static NTSTATUS cow_allocate(const COW_OPEN *open, ULONG64 size)
-{
-    COW_HEAD head;
-    NTSTATUS status = cow_describe(open, &head, NULL);
-    if (!NT_SUCCESS(status)) return status;
-    if (size < head.Reply.Size) return cow_simple(open->Handle, CowSetEnd, size, 0);
-    return size <= max(head.Reply.Size, head.Reply.Allocation) ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS cow_set(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
@@ -839,7 +986,7 @@ static NTSTATUS cow_set(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
         if (length < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
         if (!(open->Access & FILE_WRITE_ATTRIBUTES)) return STATUS_ACCESS_DENIED;
         /* Zero leaves a field alone, and -1 is passed on unchanged. */
-        cow_begin(&head, CowSetBasic, open->Handle);
+        cow_request(&head, CowSetBasic, open);
         head.Request.Creation = info->CreationTime.QuadPart;
         head.Request.LastAccess = info->LastAccessTime.QuadPart;
         head.Request.LastWrite = info->LastWriteTime.QuadPart;
@@ -851,7 +998,7 @@ static NTSTATUS cow_set(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
         if (length < sizeof(FILE_DISPOSITION_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
         if (!(open->Access & DELETE)) return STATUS_ACCESS_DENIED;
         BOOLEAN pending = ((PFILE_DISPOSITION_INFORMATION)buffer)->DeleteFile != 0;
-        status = cow_simple(open->Handle, CowDisposition, 0, pending);
+        status = cow_simple(open, CowDisposition, 0, pending);
         if (NT_SUCCESS(status)) file->DeletePending = pending;
         return status;
     }
@@ -878,8 +1025,9 @@ static NTSTATUS cow_set(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
         return STATUS_SUCCESS;
     }
     if (!(open->Access & FILE_WRITE_DATA)) return STATUS_ACCESS_DENIED;
-    return kind == FileAllocationInformation ? cow_allocate(open, size) :
-                                               cow_simple(open->Handle, CowSetEnd, size, 0);
+    /* The authority rounds an allocation to its units, and truncates if that is
+     * below the end of file. A larger one never moves the end. */
+    return cow_simple(open, kind == FileAllocationInformation ? CowSetAllocation : CowSetEnd, size, 0);
 }
 
 C_ASSERT(FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, EaSize) == FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, EaSize));
@@ -953,7 +1101,7 @@ static NTSTATUS cow_next(COW_OPEN *open, COW_PACKET *packet, PUNICODE_STRING nam
             return STATUS_SUCCESS;
         }
     }
-    cow_begin(&packet->Head, CowEnumerate, open->Handle);
+    cow_request(&packet->Head, CowEnumerate, open);
     packet->Head.Request.Offset = open->NextEntry - 2;
     status = cow_exchange(&packet->Head, packet->Payload);
     if (NT_SUCCESS(status) && !reply->NameBytes) return STATUS_DRIVER_INTERNAL_ERROR;
@@ -1098,7 +1246,7 @@ static NTSTATUS cow_set_ea(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
     RtlCopyMemory(packet->Payload, buffer, length);
     status = IoCheckEaBufferValidity((PFILE_FULL_EA_INFORMATION)packet->Payload, length, &error);
     if (NT_SUCCESS(status)) {
-        cow_begin(&packet->Head, CowSetEa, open->Handle);
+        cow_request(&packet->Head, CowSetEa, open);
         packet->Head.Request.DataBytes = length;
         status = cow_exchange(&packet->Head, packet->Payload);
         if (NT_WARNING(status)) error = min(packet->Head.Reply.Information, length);
@@ -1109,7 +1257,7 @@ static NTSTATUS cow_set_ea(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
     return status;
 }
 
-static NTSTATUS cow_query_volume(PIRP irp, PIO_STACK_LOCATION stack)
+static NTSTATUS cow_query_volume(const COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
 {
     static const WCHAR title[] = L"CowFs"; /* Both the label and the type. */
     const ULONG titleBytes = sizeof(title) - sizeof(WCHAR);
@@ -1131,6 +1279,7 @@ static NTSTATUS cow_query_volume(PIRP irp, PIO_STACK_LOCATION stack)
     COW_HEAD head;
     if (kind == FileFsSizeInformation || kind == FileFsFullSizeInformation) {
         cow_begin(&head, CowSpace, 0);
+        head.Request.Volume = open->Volume;
         status = cow_exchange(&head, NULL);
         if (!NT_SUCCESS(status)) return status;
     }
@@ -1157,7 +1306,7 @@ static NTSTATUS cow_query_volume(PIRP irp, PIO_STACK_LOCATION stack)
     }
     case FileFsDeviceInformation:
         ((PFILE_FS_DEVICE_INFORMATION)buffer)->DeviceType = FILE_DEVICE_DISK;
-        ((PFILE_FS_DEVICE_INFORMATION)buffer)->Characteristics = cow_device->Characteristics;
+        ((PFILE_FS_DEVICE_INFORMATION)buffer)->Characteristics = cow_devices[open->Volume]->Characteristics;
         return STATUS_SUCCESS;
     case FileFsVolumeInformation:
         /* The volume has no serial number or creation time. */
@@ -1166,7 +1315,8 @@ static NTSTATUS cow_query_volume(PIRP irp, PIO_STACK_LOCATION stack)
     default: {
         PFILE_FS_ATTRIBUTE_INFORMATION info = (PVOID)buffer;
         info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK | FILE_NAMED_STREAMS |
-                                     FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
+                                     FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES |
+                                     FILE_SUPPORTS_SPARSE_FILES | FILE_SUPPORTS_REPARSE_POINTS;
         info->MaximumComponentNameLength = 255;
         info->FileSystemNameLength = titleBytes;
     }
@@ -1177,92 +1327,129 @@ static NTSTATUS cow_query_volume(PIRP irp, PIO_STACK_LOCATION stack)
     return part < titleBytes ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
+/* One attempt at a request. After STATUS_PENDING the IRP may already be gone. */
+static NTSTATUS cow_perform(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION stack)
+{
+    PFILE_OBJECT file = stack->FileObject;
+    UCHAR major = stack->MajorFunction;
+    COW_OPEN *open = cow_opened(file);
+    NTSTATUS status;
+
+    switch (major) {
+    case IRP_MJ_CREATE: return cow_create(cow_drive(device), irp, stack);
+    case IRP_MJ_CLEANUP:
+        cow_cleanup(file);
+        return STATUS_SUCCESS;
+    case IRP_MJ_CLOSE:
+        cow_close(file);
+        return STATUS_SUCCESS;
+    case IRP_MJ_READ:
+    case IRP_MJ_WRITE:
+        /* Paging may go on after the last handle is gone, until the close. */
+        if (file && (irp->Flags & IRP_PAGING_IO)) open = file->FsContext2;
+        break;
+    }
+    if (!open) return STATUS_FILE_CLOSED;
+
+    switch (major) {
+    case IRP_MJ_READ:
+    case IRP_MJ_WRITE:
+        if (!cow_mapped_io(irp, stack, open, &status)) status = cow_transfer(open, irp, stack);
+        return status;
+    case IRP_MJ_FLUSH_BUFFERS:
+        status = cow_mapped_flush(file, open);
+        return NT_SUCCESS(status) ? cow_simple(open, CowFlush, 0, 0) : status;
+    case IRP_MJ_SET_INFORMATION:
+        status = cow_set(open, irp, stack);
+        /* Renames and deletions are what most notifications wait for. */
+        cow_control_wake();
+        return status;
+    case IRP_MJ_DIRECTORY_CONTROL:
+        if (stack->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY) return cow_control(open, irp, stack);
+        return cow_directory(open, irp, stack);
+    case IRP_MJ_LOCK_CONTROL:
+    case IRP_MJ_FILE_SYSTEM_CONTROL: return cow_control(open, irp, stack);
+    case IRP_MJ_QUERY_INFORMATION: return cow_query(open, irp, stack);
+    case IRP_MJ_QUERY_EA: return cow_query_ea(open, irp, stack);
+    case IRP_MJ_SET_EA: return cow_set_ea(open, irp, stack);
+    case IRP_MJ_QUERY_VOLUME_INFORMATION: return cow_query_volume(open, irp, stack);
+    default: return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+/* A request that met an oplock has changed nothing, and has let go of every lease
+ * and lock on its way back here. So wait, and do it all again: by then even the
+ * handle may be gone. */
 static NTSTATUS NTAPI cow_dispatch(PDEVICE_OBJECT device, PIRP irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    COW_OPEN *open;
-    NTSTATUS status = STATUS_SUCCESS;
-    UNREFERENCED_PARAMETER(device);
-    irp->IoStatus.Information = 0;
-    switch (stack->MajorFunction) {
-    case IRP_MJ_CREATE: status = cow_create(irp, stack); break;
-    case IRP_MJ_CLEANUP: cow_cleanup(stack->FileObject); break;
-    case IRP_MJ_CLOSE: cow_close(stack->FileObject); break;
-    default:
-        open = cow_opened(stack->FileObject);
-        if (!open) {
-            status = STATUS_FILE_CLOSED;
-            break;
-        }
-        switch (stack->MajorFunction) {
-        case IRP_MJ_READ:
-        case IRP_MJ_WRITE: status = cow_transfer(open, irp, stack); break;
-        case IRP_MJ_FLUSH_BUFFERS: status = cow_simple(open->Handle, CowFlush, 0, 0); break;
-        case IRP_MJ_QUERY_INFORMATION: status = cow_query(open, irp, stack); break;
-        case IRP_MJ_SET_INFORMATION: status = cow_set(open, irp, stack); break;
-        case IRP_MJ_DIRECTORY_CONTROL: status = cow_directory(open, irp, stack); break;
-        case IRP_MJ_QUERY_EA: status = cow_query_ea(open, irp, stack); break;
-        case IRP_MJ_SET_EA: status = cow_set_ea(open, irp, stack); break;
-        case IRP_MJ_QUERY_VOLUME_INFORMATION: status = cow_query_volume(irp, stack); break;
-        default: status = STATUS_INVALID_DEVICE_REQUEST;
-        }
-    }
+    ULONG delay = COW_POLL_FIRST;
+    NTSTATUS status;
+    do {
+        irp->IoStatus.Information = 0;
+        status = cow_perform(device, irp, stack);
+        if (status == STATUS_PENDING) return status;
+        if (status != STATUS_RETRY) break;
+        irp->IoStatus.Information = 0;
+        status = cow_await_break(irp, &delay);
+    } while (NT_SUCCESS(status));
     irp->IoStatus.Status = status;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
     return status;
 }
 
-/* The I/O manager itself refuses every major function not listed here, such as
- * byte range locks, security and setting the volume label. */
+/* Mount all of the drives or, after a failure, none. The I/O manager itself refuses
+ * every major function not listed here, such as security and setting the label. */
 static NTSTATUS NTAPI cow_init(PDRIVER_OBJECT driver, PUNICODE_STRING registryPath)
 {
     static const UCHAR requests[] = {IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_READ, IRP_MJ_WRITE,
         IRP_MJ_FLUSH_BUFFERS, IRP_MJ_QUERY_INFORMATION, IRP_MJ_SET_INFORMATION, IRP_MJ_DIRECTORY_CONTROL,
-        IRP_MJ_QUERY_EA, IRP_MJ_SET_EA, IRP_MJ_QUERY_VOLUME_INFORMATION};
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\RbtCowFs");
-    UNICODE_STRING letter = RTL_CONSTANT_STRING(L"\\??\\W:");
+        IRP_MJ_QUERY_EA, IRP_MJ_SET_EA, IRP_MJ_QUERY_VOLUME_INFORMATION, IRP_MJ_LOCK_CONTROL,
+        IRP_MJ_FILE_SYSTEM_CONTROL};
+    static UNICODE_STRING names[COW_DRIVES] = {RTL_CONSTANT_STRING(L"\\Device\\RbtCowFs"),
+        RTL_CONSTANT_STRING(L"\\Device\\RbtCowDocuments"), RTL_CONSTANT_STRING(L"\\Device\\RbtCowProfile")};
+    static UNICODE_STRING letters[COW_DRIVES] = {RTL_CONSTANT_STRING(L"\\??\\W:"),
+        RTL_CONSTANT_STRING(L"\\??\\D:"), RTL_CONSTANT_STRING(L"\\??\\P:")};
+    NTSTATUS status = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(registryPath);
     driver->Flags |= DRVO_LEGACY_DRIVER;
     for (ULONG i = 0; i < RTL_NUMBER_OF(requests); ++i) driver->MajorFunction[requests[i]] = cow_dispatch;
-    NTSTATUS status = IoCreateDevice(driver, 0, &name, FILE_DEVICE_DISK_FILE_SYSTEM,
-                                     FILE_DEVICE_SECURE_OPEN, FALSE, &cow_device);
-    if (!NT_SUCCESS(status)) return status;
-    cow_device->Flags |= DO_BUFFERED_IO;
-    status = IoCreateSymbolicLink(&letter, &name);
-    if (!NT_SUCCESS(status)) {
-        IoDeleteDevice(cow_device);
-        cow_device = NULL;
+    cow_control_init();
+    cow_map_init();
+
+    for (ULONG volume = 0; NT_SUCCESS(status) && volume < COW_DRIVES; ++volume) {
+        PDEVICE_OBJECT device;
+        /* P: is the profile of the game on G:. */
+        if (volume == RbtCowProfile && !RbtGameCapacity(FALSE)) continue;
+        status = IoCreateDevice(driver, 0, &names[volume], FILE_DEVICE_DISK_FILE_SYSTEM,
+                                FILE_DEVICE_SECURE_OPEN, FALSE, &device);
+        if (!NT_SUCCESS(status)) break;
+        device->Flags |= DO_BUFFERED_IO;
+        status = IoCreateSymbolicLink(&letters[volume], &names[volume]);
+        if (NT_SUCCESS(status)) cow_devices[volume] = device;
+        else IoDeleteDevice(device);
+    }
+    if (NT_SUCCESS(status)) {
+        IopReadyDeviceObjects(driver);
         return status;
     }
-    IopReadyDeviceObjects(driver);
-    return STATUS_SUCCESS;
+    for (ULONG volume = 0; volume < COW_DRIVES; ++volume) {
+        if (!cow_devices[volume]) continue;
+        IoDeleteSymbolicLink(&letters[volume]);
+        IoDeleteDevice(cow_devices[volume]);
+        cow_devices[volume] = NULL;
+    }
+    return status;
 }
 
-/* Both sides must agree on the layout. The window's size depends on the memory
- * that was available. */
-static BOOLEAN cow_attach(VOID)
-{
-    ULONG bytes = (ULONG)COW_WORD(16);
-    if ((ULONG)COW_WORD(0) != COW_WINDOW_MAGIC || COW_WORD(4) != COW_WINDOW_VERSION ||
-        (ULONG)COW_WORD(8) != COW_ENTRIES || COW_WORD(12) != COW_BULK ||
-        bytes < COW_WINDOW_MIN || bytes > COW_WINDOW_MAX || (bytes & (bytes - 1))) return FALSE;
-    cow.Pages = (bytes - COW_BULK) / PAGE_SIZE;
-    KeInitializeSpinLock(&cow.Lock);
-    KeInitializeEvent(&cow.Room, NotificationEvent, FALSE);
-    RtlInitializeBitMap(&cow.Slots, cow.SlotBits, COW_ENTRIES);
-    RtlInitializeBitMap(&cow.Bulk, cow.BulkBits, cow.Pages);
-    RtlClearAllBits(&cow.Slots);
-    RtlClearAllBits(&cow.Bulk);
-    return TRUE;
-}
-
-/* An instance without the grant has no W:, and its window is never touched. */
+/* An instance without the grant has none of these drives, and its window is never
+ * touched. With it, RbtCowPrivate may have been using the window for some time. */
 static BOOLEAN cow_start(VOID)
 {
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Driver\\RbtCowFs");
     if (RbtCall(COW_AVAILABLE)) return TRUE;
-    NTSTATUS status = cow_attach() ? IoCreateDriver(&name, cow_init) : STATUS_REVISION_MISMATCH;
-    if (NT_SUCCESS(status)) DbgPrint("RBT CowFs: mounted W:\n");
+    NTSTATUS status = cow_connect() ? IoCreateDriver(&name, cow_init) : STATUS_REVISION_MISMATCH;
+    if (NT_SUCCESS(status)) DbgPrint("RBT CowFs: mounted W: D:%s\n", cow_devices[RbtCowProfile] ? " P:" : "");
     else DbgPrint("RBT CowFs: mount failed: 0x%08lx\n", (ULONG)status);
     return NT_SUCCESS(status);
 }

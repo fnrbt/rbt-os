@@ -188,7 +188,8 @@ let private retryPage (h: UmHost) =
                 if leaf <> kptrNull && kRd64 leaf 0<bytes> &&& need = need then 1 else 0
         elif engineImagePage imagePage then
             if retryImage (currentRoot h) port address err then 1 else 0
-        elif (err <> 4L && err <> 6L) || address < UmSection.apertureBase ||
+        // 7 is a write to a present page, which may be copy-on-write.
+        elif (err <> 4L && err <> 6L && err <> 7L) || address < UmSection.apertureBase ||
            delta >= int64 UmSection.apertureSize * 1L<userva> then 0
         else
             let page = int64 delta / int64 pageBytes
@@ -2879,6 +2880,20 @@ let private ntMapGrants (sizes: int<bytes>[]) root client =
 // The network half is a grant and its private transfer buffer.
 type private EngineLaunch = NtResources.Launch<TcpGrant.Grant * byte[]>
 
+// One DLL of the file volume, built by this process for one view in one child
+// root. Nothing else ever maps its frames, and the guest names it only by unit.
+// The kinds say how a page may be mapped: 0 not at all, 1 constant, 2 code or 3
+// private data. A frame is null while its page is all zero, and once a private
+// page has gone to the child's own leaf.
+type private FileImage =
+    { FileUnit: int; FilePages: int; FileKinds: byte[]; FileFrames: KPtr[] }
+
+let private freeFrames (frames: KPtr[]) =
+    for i = 0 to frames.Length - 1 do
+        if frames.[i] <> kptrNull then
+            pageFreeK frames.[i]
+            frames.[i] <- kptrNull
+
 // A subordinate process shares the issuer's executive, guard stacks, clock
 // and I/O aperture. Client data and the user VAD range are private. The
 // coordinator owns the immutable image template until every process exits.
@@ -2889,6 +2904,8 @@ type private EngineSpace =
       Delegation: int64
       // Per-root admission: start (64 KiB allocation units) -> end page.
       Images: int[]
+      // The admitted images that came from the file volume, not the package.
+      mutable Loaded: FileImage list
       // Unit of the one external executable this root may run, negated once that
       // image is released. Zero until one is admitted.
       mutable Executable: int
@@ -2945,7 +2962,7 @@ let private engineChild delegation directory sharedData counter (image: LoadedIm
                 None
             else
                 Some { Token = token; Tables = tables; Views = views; Delegation = serial; Images = Array.zeroCreate 0x3fc0
-                       Executable = 0; Group = 0; Launch = None
+                       Loaded = []; Executable = 0; Group = 0; Launch = None
                        Sparse = NtSparse.create tables counter }
         | None ->
             umFreeUserTable tables 4
@@ -2957,7 +2974,11 @@ let private retireEngineSpace (space: EngineSpace) =
     let freed = UmSection.releaseCounted space.Views
     // Sparse tables and frames stay owned by the root, which frees them.
     NtSparse.retire space.Sparse
-    freed + releaseUserPages space.Tables 4
+    let released = freed + releaseUserPages space.Tables 4
+    // The root only borrowed these, so its account does not count them.
+    for loaded in space.Loaded do freeFrames loaded.FileFrames
+    space.Loaded <- []
+    released
 
 let private drainWithdrawn (withdrawn: EngineSpace option[]) =
     for i = 0 to withdrawn.Length - 1 do
@@ -3047,6 +3068,29 @@ let private engineCommit (image: LoadedImage) (space: EngineSpace) unit pages =
             if executable && space.Executable = 0 then space.Executable <- unit
     valid
 
+let private loadedImage (space: EngineSpace) unit =
+    List.tryFind (fun (loaded: FileImage) -> loaded.FileUnit = unit) space.Loaded
+
+// Map one page of an image from the file volume. Code is never writable and data
+// never executable. Constants and code stay the image's own frames; a private
+// page belongs to the child's root from here on, like any other private leaf.
+let private loadedPage (space: EngineSpace) (loaded: FileImage) page err =
+    let index = page - loaded.FileUnit * 16
+    let kind = int loaded.FileKinds.[index]
+    let slot = umLeafSlot space.Tables (umUserWindowBase + int64 page * 4096L<userva>)
+    if kind = 0 || (err = 20 && kind <> 2) || (err = 6 && kind <> 3) then false
+    // A resident page that denied the access must not be replaced.
+    elif slot <> kptrNull && kRd64 slot 0<bytes> &&& 1L <> 0L then false
+    else
+        if loaded.FileFrames.[index] = kptrNull then loaded.FileFrames.[index] <- umTryNewPage ()
+        let frame = loaded.FileFrames.[index]
+        let flags = if kind = 2 then 5L ||| umLoan elif kind = 3 then umNx ||| 7L else umNx ||| 5L ||| umLoan
+        let mapped =
+            frame <> kptrNull &&
+            umTryMapUserPage space.Tables (umUserWindowBase + int64 page * 4096L<userva>) (paddrOfKva frame) flags
+        if mapped && kind = 3 then loaded.FileFrames.[index] <- kptrNull
+        mapped
+
 let private engineImage (image: LoadedImage) (space: EngineSpace) word =
     let op = word >>> 24
     let ranges = space.Images
@@ -3065,6 +3109,12 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
                     if entry &&& (umLoan ||| 5L) = 5L then
                         pageFreeK (kvaOfPaddr (paddrOf (entry &&& umPageAddressMask)))
             ranges.[unit] <- 0
+            // No leaf borrows these frames any more.
+            match loadedImage space unit with
+            | Some loaded ->
+                space.Loaded <- List.filter (fun (other: FileImage) -> other.FileUnit <> unit) space.Loaded
+                freeFrames loaded.FileFrames
+            | None -> ()
             if space.Executable = unit then space.Executable <- -unit
             true
     else
@@ -3075,14 +3125,20 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
         else
             let lowest = engineImageUnit page
             while unit >= lowest && ranges.[unit] = 0 do unit <- unit - 1
-            let index = if ranges.[unit] > page then enginePage image page else -1
-            if index < 0 then false
-            else
-                // A first touch may add a page table. Tell the application's
-                // alias, which otherwise skips the extended range.
+            // A first touch may add a page table. Tell the application's alias,
+            // which otherwise skips the extended range.
+            let announce () =
                 if engineExtended (page >>> 9) &&
                    kRd64 (engineDirectory space.Tables) ((page >>> 9) * 8<bytes>) &&& 1L = 0L then
                     kWr64 space.Tables engineExtendedOff (kRd64 space.Tables engineExtendedOff + 2L)
+            let loaded = if ranges.[unit] > page then loadedImage space unit else None
+            let index = if ranges.[unit] > page && Option.isNone loaded then enginePage image page else -1
+            if Option.isSome loaded then
+                announce ()
+                loadedPage space (Option.get loaded) page err
+            elif index < 0 then false
+            else
+                announce ()
                 let kind = image.Layout.Pages.[index].Kind
                 let frame = image.Frames.[index]
                 if err = 20 && kind <> ComponentImages.Code then false
@@ -3094,6 +3150,292 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
                 else
                     let flags = if kind = ComponentImages.Code then 5L else umNx ||| 5L
                     umTryMapUserPage space.Tables (va page) (paddrOfKva frame) (flags ||| umLoan)
+
+// ---- Images from the file volume ----
+//
+// DLLs, and executables as mere images: loading one starts nothing, and it never
+// becomes the root's Executable, which only engineCommit sets for a sealed image.
+//
+// Only a launch with execute granted on W: gets here (ImageExec below). The guest
+// reads the file through its ring as always, with paging reads of an image pin. The
+// file service performs those only for a handle opened for execution. For each one
+// this process rings the doorbell itself, and copies the answer out before the
+// guest runs again. So a stage holds what the service returned, and nothing that
+// the guest wrote. The pin forbids every write to the file. If a stage begins and
+// ends under one unbroken pin, it is therefore one version of one file.
+//
+// The commit parses the stage, never trusting the guest's own parser, and builds
+// the image in new frames, already relocated. Its address is chosen here too.
+
+// Most bytes of a file, and most pages of all such images in one engine.
+let private fileImageBytes = 0x4000000L
+let private fileImagePages = 32768
+
+type private FileStage =
+    { StageToken: int; StageHandle: int64; StageSize: int; StageFrames: KPtr[]; mutable StageNext: int }
+
+// The ring layout of NtFileWire: submissions, then their answers at the same
+// index, because the service answers every call and in order.
+let private ringEntry (window: KPtr) ring index = kAdd window ((ring + (index &&& 31) * 128) * 1<bytes>)
+let private ringSubmitted (rings: NtFileWire.Rings) =
+    let struct (window, _) = NtFileWire.ringMemory rings
+    kRd32 window 64<bytes>
+
+// Whether calls first to last - 1 leave alone the pin of this handle: unpin,
+// cleanup and close all name it. Indices wrap, and only 32 calls fit.
+let private pinUndisturbed (rings: NtFileWire.Rings) handle first last =
+    let struct (window, _) = NtFileWire.ringMemory rings
+    let count = last - first
+    let mutable quiet = count >= 0 && count <= 32
+    if quiet then
+        for i = 0 to count - 1 do
+            let request = ringEntry window 4096 (first + i)
+            let op = kRd32 request 4<bytes>
+            if (op = 41 || op = 12 || op = 13) && kRd64 request 8<bytes> = handle && kRd32 request 100<bytes> = 0 then
+                quiet <- false
+    quiet
+
+// Serve the ring, whose last call must be the next read of an image, and add what
+// it returned to the stage. served is the submission index at the last doorbell.
+// Returns whether the service is alive, and the stage if it is intact. The caller
+// frees the old stage if this returns none.
+let private stageFile (rings: NtFileWire.Rings) token served (old: FileStage option) : struct (bool * FileStage option) =
+    let struct (window, bytes) = NtFileWire.ringMemory rings
+    let tail = kRd32 window 64<bytes>
+    let request = ringEntry window 4096 (tail - 1)
+    let reply = ringEntry window 8192 (tail - 1)
+    let handle = kRd64 request 8<bytes>
+    let offset = kRd64 request 88<bytes>
+    let length = kRd32 request 96<bytes>
+    let bulk = kRd32 request 104<bytes>
+    let room = kRd32 request 108<bytes>
+    let cookie = kRd64 request 112<bytes>
+    let proper =
+        tail <> served &&
+        kRd32 request 0<bytes> = int NtFileWire.Magic && kRd32 request 4<bytes> = 42 &&
+        kRd32 request 24<bytes> = 0 && kRd32 request 28<bytes> = 0 &&
+        kRd32 request 32<bytes> = 2 && kRd32 request 100<bytes> = 0 &&
+        length >= 4096 && length &&& 4095 = 0 && room >= length &&
+        bulk >= NtFileWire.BulkStart && bulk <= int bytes - length &&
+        offset >= 0L && offset < fileImageBytes
+    let continues =
+        match old with
+        | Some stage ->
+            stage.StageToken = token && stage.StageHandle = handle && offset = int64 stage.StageNext &&
+            pinUndisturbed rings handle served (tail - 1)
+        | None -> offset = 0L
+    // Nothing left in this slot can pass for the answer.
+    if proper then kZero reply 128<bytes>
+    if NtFileWire.doorbell rings <> 0 then struct (false, None)
+    else
+        let size = kRd64 reply 32<bytes>
+        let count = kRd32 reply 92<bytes>
+        let answered =
+            proper && continues &&
+            kRd32 reply 0<bytes> = int NtFileWire.Magic && kRd32 reply 4<bytes> = 0 && kRd64 reply 112<bytes> = cookie &&
+            size > offset && size <= fileImageBytes && int64 count = min (int64 length) (size - offset)
+        let stage =
+            if not answered then None
+            else
+                match old with
+                | Some stage when int64 stage.StageSize = size -> old
+                | Some _ -> None
+                | None ->
+                    Some { StageToken = token; StageHandle = handle; StageSize = int size
+                           StageFrames = Array.create ((int size + 4095) / 4096) kptrNull; StageNext = 0 }
+        match stage with
+        | None -> struct (true, None)
+        | Some current ->
+            let mutable copied = 0
+            let mutable ok = true
+            while ok && copied < count do
+                let frame = umTryNewPage ()
+                if frame = kptrNull then ok <- false
+                else
+                    let part = min 4096 (count - copied)
+                    current.StageFrames.[(int offset + copied) / 4096] <- frame
+                    kCopy frame (kAdd window ((bulk + copied) * 1<bytes>)) (part * 1<bytes>)
+                    copied <- copied + part
+            if ok then
+                current.StageNext <- int offset + count
+                struct (true, stage)
+            else
+                freeFrames current.StageFrames
+                struct (true, None)
+
+// Little endian fields at any offset of a run of frames. The caller checks bounds.
+let private frameByte (frames: KPtr[]) at = kRd8 frames.[at / 4096] ((at &&& 4095) * 1<bytes>)
+let private frame16 frames at = frameByte frames at ||| (frameByte frames (at + 1) <<< 8)
+let private frame32 (frames: KPtr[]) at =
+    if at &&& 4095 <= 4092 then kRd32 frames.[at / 4096] ((at &&& 4095) * 1<bytes>)
+    else frame16 frames at ||| (frame16 frames (at + 2) <<< 16)
+let private frame64 frames at =
+    (int64 (frame32 frames at) &&& 0xffffffffL) ||| (int64 (frame32 frames (at + 4)) <<< 32)
+let private setFrame64 (frames: KPtr[]) at (value: int64) =
+    if at &&& 4095 <= 4088 then kWr64 frames.[at / 4096] ((at &&& 4095) * 1<bytes>) value
+    else
+        for i = 0 to 7 do
+            let to_ = at + i
+            kWr8 frames.[to_ / 4096] ((to_ &&& 4095) * 1<bytes>) (int ((value >>> (8 * i)) &&& 255L))
+
+// Give every one of these pages of an image a frame. False if one is in a gap.
+let private imageFrames (kinds: byte[]) (frames: KPtr[]) at length =
+    let mutable ok = at >= 0 && length > 0 && int64 at + int64 length <= int64 kinds.Length * 4096L
+    if ok then
+        let last = (at + length - 1) / 4096
+        let mutable page = at / 4096
+        while ok && page <= last do
+            if kinds.[page] = 0uy then ok <- false
+            else
+                if frames.[page] = kptrNull then frames.[page] <- umTryNewPage ()
+                ok <- frames.[page] <> kptrNull
+            page <- page + 1
+    ok
+
+// Copy file bytes to an image, whose pages all have frames.
+let private copyFrames (source: KPtr[]) from (target: KPtr[]) at length =
+    let mutable moved = 0
+    while moved < length do
+        let a = from + moved
+        let b = at + moved
+        let part = min (length - moved) (4096 - max (a &&& 4095) (b &&& 4095))
+        kCopy (kAdd target.[b / 4096] ((b &&& 4095) * 1<bytes>)) (kAdd source.[a / 4096] ((a &&& 4095) * 1<bytes>)) (part * 1<bytes>)
+        moved <- moved + part
+
+// Apply the base relocations of a PE32+ image: only DIR64 ones, and padding.
+let private relocateFrames (kinds: byte[]) (frames: KPtr[]) table (size: int) (delta: int64) =
+    let finish = table + size
+    let mutable ok = imageFrames kinds frames table size
+    let mutable block = table
+    while ok && finish - block >= 8 do
+        let page = frame32 frames block
+        let length = frame32 frames (block + 4)
+        if page = 0 && length = 0 then block <- finish // padding to the end
+        elif length < 8 || length &&& 1 <> 0 || length > finish - block || page < 0 || page > kinds.Length * 4096 then ok <- false
+        else
+            let mutable entry = block + 8
+            while ok && entry < block + length do
+                let value = frame16 frames entry
+                let at = page + (value &&& 4095)
+                match value >>> 12 with
+                | 0 -> ()
+                | 10 when imageFrames kinds frames at 8 -> setFrame64 frames at (frame64 frames at + delta)
+                | _ -> ok <- false
+                entry <- entry + 2
+            block <- block + length
+    ok
+
+// The units of the external window that belong to packaged images, loaded or not.
+let private packagedUnits (image: LoadedImage) : bool[] =
+    let used = Array.create 0x3fc0 false
+    for i = 0 to image.Layout.Pages.Length - 1 do
+        let unit = int image.Layout.Pages.[i].Rva / 65536
+        if externalUnit unit then used.[unit] <- true
+    for unit = 0x1020 to 0x3fbf do
+        if used.[unit] then
+            let struct (size, _) = sealedImage image unit
+            if size > 0 then
+                for covered = unit to min 0x3fbf (unit + (size - 1) / 65536) do used.[covered] <- true
+    used
+
+// The lowest units where an image of this size meets no packaged image and no
+// range already admitted to this root, or 0.
+let private vacantUnits (packaged: bool[]) (space: EngineSpace) pages =
+    let need = (pages + 15) / 16
+    let mutable start = 0x1020
+    let mutable unit = 0x1020
+    while unit < 0x3fc0 && unit - start < need do
+        if space.Images.[unit] <> 0 then
+            // Skip the whole image, whose end is a page.
+            unit <- max (unit + 1) ((space.Images.[unit] + 15) / 16)
+            start <- unit
+        else
+            if packaged.[unit] then start <- unit + 1
+            unit <- unit + 1
+    if start + need <= 0x3fc0 && unit - start >= need then start else 0
+
+// Build the staged file's image for this root. Returns its unit, or 0 with nothing
+// kept. A section may be code or writable, never both, and none is shared.
+let private commitFile (packaged: bool[]) (space: EngineSpace) (stage: FileStage) budget =
+    let file = stage.StageFrames
+    let size = stage.StageSize
+    let pe = if size >= 512 && frame16 file 0 = 0x5a4d then frame32 file 60 else 0
+    let opt = pe + 24
+    if pe < 64 || pe &&& 3 <> 0 || pe > size - 264 || frame32 file pe <> 0x4550 then 0
+    else
+        let sections = frame16 file (pe + 6)
+        let flags = frame16 file (pe + 22)
+        let table = opt + frame16 file (pe + 20)
+        let tableEnd = table + sections * 40
+        let alignment = frame32 file (opt + 32)
+        let extent = frame32 file (opt + 56)
+        let headers = frame32 file (opt + 60)
+        let valid =
+            frame16 file (pe + 4) = 0x8664 && frame16 file opt = 0x20b && sections >= 1 && sections <= 96 &&
+            // EXECUTABLE_IMAGE, which a DLL has too, without RELOCS_STRIPPED.
+            flags &&& 3 = 2 && table >= opt + 240 &&
+            alignment >= 4096 && alignment <= 65536 && alignment &&& (alignment - 1) = 0 &&
+            extent > 0 && int64 extent <= fileImageBytes &&
+            headers >= tableEnd && headers <= size && headers <= extent
+        let pages = if valid then (extent + 4095) / 4096 else 0
+        let unit = if valid && pages <= budget then vacantUnits packaged space pages else 0
+        if unit = 0 then 0
+        else
+            let kinds = Array.create pages 0uy
+            let frames = Array.create pages kptrNull
+            let headerPages = (headers + 4095) / 4096
+            for i = 0 to headerPages - 1 do kinds.[i] <- 1uy
+            let mutable ok = imageFrames kinds frames 0 headers
+            if ok then copyFrames file 0 frames 0 headers
+            let mutable free = headerPages // the first page that no section has yet
+            let mutable i = 0
+            while ok && i < sections do
+                let at = table + i * 40
+                let virtualSize = frame32 file (at + 8)
+                let rva = frame32 file (at + 12)
+                let raw = frame32 file (at + 16)
+                let from = frame32 file (at + 20)
+                let rights = frame32 file (at + 36)
+                let code = rights &&& 0x20000000 <> 0
+                let writes = rights < 0 // bit 31, IMAGE_SCN_MEM_WRITE
+                let length = if virtualSize <> 0 then virtualSize else raw
+                let inside = length > 0 && rva > 0 && rva &&& (alignment - 1) = 0 && length <= pages * 4096 && rva <= pages * 4096 - length
+                if not inside || rva / 4096 < free || raw < 0 || from < 0 ||
+                   (code && writes) || (writes && rights &&& 0x10000000 <> 0) then ok <- false
+                else
+                    let count = (length + 4095) / 4096
+                    for page = rva / 4096 to rva / 4096 + count - 1 do
+                        kinds.[page] <- if code then 2uy elif writes then 3uy else 1uy
+                    free <- rva / 4096 + count
+                    let bytes = min raw (count * 4096)
+                    if bytes > 0 then
+                        ok <- from &&& 511 = 0 && from <= size - bytes && imageFrames kinds frames rva bytes
+                        if ok then copyFrames file from frames rva bytes
+                i <- i + 1
+            let start = int64 umUserWindowBase + int64 unit * 65536L
+            // An image without a relocation table has nothing to relocate.
+            if ok && frame32 file (opt + 108) > 5 && frame32 file (opt + 156) <> 0 then
+                ok <- relocateFrames kinds frames (frame32 file (opt + 152)) (frame32 file (opt + 156))
+                                     (start - frame64 file (opt + 24))
+            // The guest may later open the import addresses for writing. Those of an
+            // executable must be data pages of its sections, never code or headers.
+            // Read the final headers, which the relocations can reach.
+            if ok && isExecutable flags then
+                let iat = frame32 frames (opt + 208)
+                let iatSize = frame32 frames (opt + 212)
+                if iatSize <> 0 then
+                    ok <- iat >= headerPages * 4096 && iatSize > 0 && iatSize <= pages * 4096 - iat
+                    if ok then
+                        for page = iat / 4096 to (iat + iatSize - 1) / 4096 do
+                            if kinds.[page] <> 1uy && kinds.[page] <> 3uy then ok <- false
+            if ok then
+                setFrame64 frames (opt + 24) start
+                space.Images.[unit] <- unit * 16 + pages
+                space.Loaded <- { FileUnit = unit; FilePages = pages; FileKinds = kinds; FileFrames = frames } :: space.Loaded
+                unit
+            else
+                freeFrames frames
+                0
 
 let private engineDiskSectors = 32769L
 let private engineHiveSectors = 1024L
@@ -3113,6 +3455,9 @@ type private DesktopServices =
       Wave: PcmClientPipe option
       // An application's connection to its launcher's file service.
       Files: NtFileWire.Port option
+      // Whether its engine may load DLLs from W:. Only scopedInstance sets it, with
+      // the grant of the very port that it made.
+      ImageExec: bool
       // Grants sealed to executable images. This process owns each one until
       // it is retired, whether or not a root was ever admitted to it.
       mutable Entries: EngineLaunch[]
@@ -3123,7 +3468,7 @@ type private DesktopServices =
       mutable NextLane: int }
 
 let private noDesktopServices () : DesktopServices =
-    { Clients = [||]; Lanes = [||]; Wave = None; Files = None; Entries = [||]; Groups = [||]; Stop = None; NextLane = 0 }
+    { Clients = [||]; Lanes = [||]; Wave = None; Files = None; ImageExec = false; Entries = [||]; Groups = [||]; Stop = None; NextLane = 0 }
 
 let private stopRequested (services: DesktopServices) =
     match services.Stop with
@@ -3181,7 +3526,7 @@ let private transferServices (movePort: GpuPort -> GpuPort) (moveLane: Render.Po
             | Some q -> q.Submit <> 0L<sendendpoint> && q.Complete <> 0L<recvendpoint>
             | None -> Option.isNone wave
         if not wired || Array.exists (fun port -> not (gpuPortAvailable port)) ports || Array.exists Option.isNone moved then None
-        else Some { Clients = ports; Lanes = Array.map Option.get moved; Wave = pipe; Files = None; Entries = [||]; Groups = [||]; Stop = None; NextLane = 0 }
+        else Some { Clients = ports; Lanes = Array.map Option.get moved; Wave = pipe; Files = None; ImageExec = false; Entries = [||]; Groups = [||]; Stop = None; NextLane = 0 }
 
 // Snapshot commands through the child root's own user leaves. The application
 // and its executive are both stopped, and no alias of a guest page survives.
@@ -3522,6 +3867,68 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
     let mutable expected = 0
     // One bounded aperture per engine, including the CSR based heap.
     let mutable remaining = UmSection.apertureSize / pageBytes - 4096
+    // The DLL being read from the file volume, the submission index at the last
+    // doorbell, and the units of packaged images once they are needed.
+    let mutable stage : FileStage option = None
+    let mutable served = 0
+    let mutable packaged : bool[] = [||]
+    let dropStage () =
+        match stage with
+        | Some old ->
+            stage <- None
+            freeFrames old.StageFrames
+        | None -> ()
+    // The child that may load a DLL from W: now: the active one, while the external
+    // executable it was admitted with is still mapped.
+    let imageSpace () =
+        if not services.ImageExec || mode <> 10 then None
+        else
+            match liveSpace () with
+            | Some space when space.Executable > 0 && space.Images.[space.Executable] <> 0 -> Some space
+            | _ -> None
+    // Complete every call in the ring. 0 unless the service is gone.
+    let ringFiles (rings: NtFileWire.Rings) =
+        let tail = ringSubmitted rings
+        match stage with
+        | Some old when not (pinUndisturbed rings old.StageHandle served tail) -> dropStage ()
+        | _ -> ()
+        served <- tail
+        NtFileWire.doorbell rings
+    // The same, and stage what the last call reads. 0 if that was staged, 2 if the
+    // calls were only served, 1 if the service is gone.
+    let fetchImage (rings: NtFileWire.Rings) =
+        match imageSpace () with
+        | None ->
+            dropStage ()
+            if ringFiles rings = 0 then 2 else 1
+        | Some space ->
+            let tail = ringSubmitted rings
+            let struct (window, _) = NtFileWire.ringMemory rings
+            // A read from the start begins another image.
+            if kRd64 (ringEntry window 4096 (tail - 1)) 88<bytes> = 0L then dropStage ()
+            let struct (alive, next) = stageFile rings space.Token served stage
+            served <- tail
+            // Frames that stageFile has freed already are null.
+            if Option.isNone next then dropStage ()
+            stage <- next
+            if not alive then 1 elif Option.isSome next then 0 else 2
+    // Map the complete stage into the active child, and answer its unit, or 0. The
+    // stage is gone in any case, so this also abandons an incomplete one.
+    let commitImage () =
+        let unit =
+            match imageSpace (), stage with
+            | Some space, Some whole when whole.StageToken = space.Token && whole.StageNext = whole.StageSize ->
+                if packaged.Length = 0 then packaged <- packagedUnits image
+                let mutable budget = fileImagePages
+                for other in spaces do
+                    match other with
+                    | Some child ->
+                        for loaded in child.Loaded do budget <- budget - loaded.FilePages
+                    | None -> ()
+                commitFile packaged space whole budget
+            | _ -> 0
+        dropStage ()
+        unit
     let mutable pending = -1
     let mutable joined = false
     let mutable complete = false
@@ -3548,7 +3955,10 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
             | Some (section, _) when op = 0x11 ->
                 if first >>> 24 = 0x15 then UmSection.populate section offset length
                 else
-                    let access = if first &&& 0x8000 <> 0 then UmSection.OwnerWrite else UmSection.ReadOnly
+                    let access =
+                        if first >>> 24 = 0x19 then UmSection.CopyOnWrite
+                        elif first &&& 0x8000 <> 0 then UmSection.OwnerWrite
+                        else UmSection.ReadOnly
                     let index = first &&& 0x7fff
                     let limit = if index < 0x2800 then 0x2800 else 0x8000
                     length <= (limit - index) * pageBytes &&
@@ -3655,7 +4065,12 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
             | 0x10, Some _ when idx >= 4096 ->
                 pending <- word
                 true
-            | 0x12, None when word &&& 0xffff > 0 && word &&& 0xffff <= remaining ->
+            // The same for a copy-on-write view, which only a child can have.
+            | 0x19, Some _ when word &&& 0x8000 = 0 && idx >= 0x2800 ->
+                pending <- word
+                true
+            | 0x12, None when word &&& 0xffff > 0 &&
+                              word &&& 0xffff <= remaining - UmSection.privatePages target ->
                 let pages = word &&& 0xffff
                 match UmSection.create target (pages * pageBytes) true with
                 | Some section ->
@@ -3708,14 +4123,14 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
         // Any other component command abandons a partial sparse request,
         // including a root switch. Bit 30 marks a kernel retry, which can
         // interrupt a multiword request and must leave it intact.
-        if word >= 0 && word < 0x40000000 && not sparse then
+        if word >= 0 && word < 0x40000000 && not sparse && word >>> 24 <> 0x1a then
             match activeSpace () with
             | Some space -> NtSparse.cancel space.Sparse
             | None -> ()
-        // Page faults (0x25, 0x40, 0x50) may split a staged pointer acquire;
+        // Page faults (0x1a, 0x25, 0x40, 0x50) may split a staged pointer acquire;
         // any other request abandons it.
         let kind = word >>> 24
-        if word >= 0 && kind <> 0x32 && kind <> 0x25 && kind <> 0x40 && kind <> 0x50 then pointerHigh <- -1
+        if word >= 0 && kind <> 0x32 && kind <> 0x1a && kind <> 0x25 && kind <> 0x40 && kind <> 0x50 then pointerHigh <- -1
         if word = desktopInputReady then serving <- not (halted ())
         elif word = ENDPOINT_CLOSED then serving <- false
         elif word < 0 then
@@ -3783,7 +4198,7 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
             if endpointTrySend replies (Pcm.desktopWaveRequest audio wavePage word) <> 1 then
                 ok <- false
                 serving <- false
-        elif pending < 0 && expected = 0 && not complete && word >= 0x3da00000 && word <= 0x3da00003 then
+        elif pending < 0 && expected = 0 && not complete && word >= 0x3da00000 && word <= 0x3da00005 then
             // File service: 0x3da00002 probes it (0 = present), 0x3da00003
             // completes every call in the file window's submission ring. The two
             // words before them belonged to a one-page exchange, and are refused.
@@ -3791,11 +4206,15 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
             // window, and its own syscalls stop in the executive. Trusted clients
             // in the image share the executive's address space, so this cannot
             // exclude them.
+            // 0x3da00004 is a doorbell whose last call reads the next part of a DLL,
+            // and 0x3da00005 maps the DLL. Both need the grant to execute from W:.
             let response =
                 match fileRings with
                 | Some _ when word = 0x3da00002 -> 0
-                | Some rings when word = 0x3da00003 -> NtFileWire.doorbell rings
-                | _ -> 1
+                | Some rings when word = 0x3da00003 -> ringFiles rings
+                | Some rings when word = 0x3da00004 -> fetchImage rings
+                | Some _ when word = 0x3da00005 -> commitImage ()
+                | _ -> if word = 0x3da00005 then 0 else 1 // 0 is no unit
             if endpointTrySend replies response <> 1 then
                 ok <- false
                 serving <- false
@@ -3803,6 +4222,15 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
             // The caller is stopped. Only the staging grant crosses the
             // provider boundary; the exchange frame belongs to this root.
             if endpointTrySend replies (desktopDiskRequest disk diskPage word) <> 1 then
+                ok <- false
+                serving <- false
+        elif kind = 0x1a then
+            // A write fault in the active child needs its own copy of one page.
+            // Like the fault itself, this leaves a partial record intact.
+            let response =
+                if complete || word &&& 0xff8000 <> 0 || word &&& 0x7fff < 0x2800 then 1
+                else UmSection.privatize current (address (word &&& 0x7fff)) (UmSection.privatePages target < remaining)
+            if endpointTrySend replies response <> 1 then
                 ok <- false
                 serving <- false
         elif pending < 0 && not complete && word &&& 0x7ffd8000 = 0x40000000 && word &&& 0x7fff >= 0x2800 then
@@ -3815,6 +4243,7 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
             ok <- false
             serving <- false
     // Every exit, forced or not, leaves the loop above.
+    dropStage ()
     for space in spaces do Option.iter detachLaunch space
     for index = 0 to spaces.Length - 1 do detachRender index
     Pcm.desktopWaveClose audio
@@ -4099,8 +4528,7 @@ let private soleExecutable (image: LoadedImage) =
         else unit <- unit + 1
     if count = 1 then found else 0
 
-// Harness only: let a direct desktop map private writable views of files as
-// executable. Only a file holding "1", with at most one trailing NUL, asks for it.
+// Harness only: let a direct desktop's program load DLLs from W:. Only a file holding "1", with at most one trailing NUL, asks for it.
 let private sampleCowExec () : bool =
     if fwcfgPresent () = 0 then false
     else
@@ -4161,7 +4589,7 @@ let private scopedInstance gate image mode peer grants screen disk (volumes: Des
             putS "[PAGER] no file port mode="; putd mode; nl ()
             false
         | Some (files, revoke) ->
-            let scoped = { services with Files = Some files }
+            let scoped = { services with Files = Some files; ImageExec = allowWExecute }
             let ok = pageInstance gate image mode peer grants screen disk scoped
             revoke ()
             // The copy has its own mutable fields. Keep what the engine used up.
