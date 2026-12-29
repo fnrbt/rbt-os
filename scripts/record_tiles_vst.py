@@ -558,6 +558,8 @@ class WindowTour(Twins):
                 event['up'] = self.now()
                 self.button(False)
                 self.pause(REFLOW_SECONDS)
+                self.still(f'the {name} settled in the {edge} half', look,
+                           lambda place: place == add(home, SNAPS[right][:2]), seconds=12, hold=.5)
         self.milestone(f'{name}: snapped')
         self.keep(f'{NAMES[guest]}-{label.lower()}-snapped')  # Also if it is not.
         self.checks.append(partial(self.follow, f'the {name}', look, held, span, APP_TRAVEL))
