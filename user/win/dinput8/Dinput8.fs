@@ -32,12 +32,12 @@ let Mouse = 8L
 /// Bytes of the application's data format, or 0 before SetDataFormat
 [<Literal>]
 let Size = 16L
-/// Events that fit the buffer; 0 is unbuffered
+/// Entries in the event ring, which holds one event fewer; 0 is unbuffered
 [<Literal>]
 let Capacity = 24L
 [<Literal>]
 let Events = 32L
-// Everything from here on belongs to one acquisition.
+// The queue, Head to Overflow, can outlive an acquisition. The image cannot.
 [<Literal>]
 let Head = 40L
 [<Literal>]
@@ -49,7 +49,10 @@ let Overflow = 56L
 [<Literal>]
 let Image = 64L
 [<Literal>]
-let InputBytes = 320L
+let ImageEnd = 320L
+/// The application's 64-bit value for each object, indexed by offset, or 0 while all are -1
+[<Literal>]
+let AppData = 320L
 
 [<Literal>]
 let Unacquired = 0L
@@ -97,13 +100,27 @@ let copy (dst: int64) (src: int64) (size: int64) : unit =
 
 // --- acquisition -------------------------------------------------------------
 
-/// Start or end an acquisition. Neither state nor events survive the change.
+/// Drop all queued events and any overflow.
+let flush (s: int64) : unit =
+    put s Head 0L
+    put s Count 0L
+    put s Overflow 0L
+
+/// Start or end an acquisition. The immediate state never survives this. Unread events do, for
+/// the next acquisition to read, unless the device is Lost.
 let enter (s: int64) (phase: int64) : unit =
-    let mutable i = Head
-    while i < InputBytes do
+    let mutable i = Image
+    while i < ImageEnd do
         put s i 0L
         i <- i + 8L
+    if phase = Lost then flush s
     put s Phase phase
+
+/// The format, buffer or window changed, so queued events no longer apply.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="DinputFlush")>]
+let flushEvents (s: int64) : int =
+    flush s
+    Ok
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="DinputEnter")>]
 let enterPhase (s: int64) (phase: int64) : int =
@@ -124,19 +141,21 @@ let currentStatus (s: int64) : int = status s
 
 // --- transitions -------------------------------------------------------------
 
-/// Queue a DIDEVICEOBJECTDATA. A full buffer keeps its older events and drops this one.
+/// Queue a DIDEVICEOBJECTDATA. A full buffer keeps its older events and drops this one. As in
+/// Microsoft's, one entry stays unused, so a buffer of one entry only ever overflows.
 let push (s: int64) (offset: int64) (value: int64) (time: int64) (sequence: int64) : unit =
     let capacity = get s Capacity
     let count = get s Count
-    if capacity > 0L && count = capacity then put s Overflow 1L
+    if capacity > 0L && count + 1L >= capacity then put s Overflow 1L
     elif capacity > 0L then
+        let appData = get s AppData
         let next = get s Head + count
         let event = get s Events + (if next >= capacity then next - capacity else next) * EventBytes
         write32 event offset
         write32 (event + 4L) value
         write32 (event + 8L) time
         write32 (event + 12L) sequence
-        ptrWrite64 (event + 16L) 0L
+        ptrWrite64 (event + 16L) (if appData = 0L then -1L else ptrRead64 (appData + offset * 8L))
         put s Count (count + 1L)
 
 /// Set a key or button. Autorepeat, and buttons the data format lacks, change nothing.
@@ -232,27 +251,29 @@ let deviceState (s: int64) (size: int64) (out: int64) : int =
         result
 
 /// GetDeviceData. `inOut` holds the room in `out`, then the number of events. Without `out` the
-/// events are only counted, and still consumed unless this is a peek.
+/// events are only counted, and still consumed unless this is a peek. Being unbuffered is
+/// reported even if the device is not acquired, and leaves a loss to be reported later.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="DinputData")>]
 let deviceData (s: int64) (out: int64) (inOut: int64) (peek: int64) : int =
-    let result = status s
-    if result <> Ok then result
-    elif get s Capacity = 0L then NotBuffered
+    let capacity = get s Capacity
+    if capacity = 0L then NotBuffered
     else
-        let capacity = get s Capacity
-        let count = get s Count
-        let room = read32 inOut
-        let n = if room < count then room else count
-        let mutable at = get s Head
-        let mutable i = 0L
-        while i < n do
-            if out <> 0L then copy (out + i * EventBytes) (get s Events + at * EventBytes) EventBytes
-            at <- if at + 1L = capacity then 0L else at + 1L
-            i <- i + 1L
-        write32 inOut n
-        let overflow = get s Overflow
-        if peek = 0L then
-            put s Head at
-            put s Count (count - n)
-            put s Overflow 0L
-        if overflow <> 0L then BufferOverflow else Ok
+        let result = status s
+        if result <> Ok then result
+        else
+            let count = get s Count
+            let room = read32 inOut
+            let n = if room < count then room else count
+            let mutable at = get s Head
+            let mutable i = 0L
+            while i < n do
+                if out <> 0L then copy (out + i * EventBytes) (get s Events + at * EventBytes) EventBytes
+                at <- if at + 1L = capacity then 0L else at + 1L
+                i <- i + 1L
+            write32 inOut n
+            let overflow = get s Overflow
+            if peek = 0L then
+                put s Head at
+                put s Count (count - n)
+                put s Overflow 0L
+            if overflow <> 0L then BufferOverflow else Ok

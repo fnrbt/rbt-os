@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Losing the foreground or focus leaves a device Unacquired, as Unacquire does, and keeps its
+// unread events. Any other loss makes it Lost, which is reported once and drops them.
 enum { Unacquired, Acquired, Lost };
 enum { MaxEvents = 4096 };
 
@@ -35,6 +37,7 @@ struct Input {
     DIDEVICEOBJECTDATA *events;
     int64_t head, count, overflow;
     BYTE image[256];
+    UINT_PTR *appData; // By object offset. NULL until the application sets one.
 };
 #define AT(type, field, at) _Static_assert(offsetof(type, field) == (at), #type "." #field)
 AT(struct Input, size, 16);
@@ -42,14 +45,17 @@ AT(struct Input, events, 32);
 AT(struct Input, head, 40);
 AT(struct Input, overflow, 56);
 AT(struct Input, image, 64);
+AT(struct Input, appData, 320);
 AT(DIDEVICEOBJECTDATA, dwTimeStamp, 8);
 AT(DIDEVICEOBJECTDATA, uAppData, 16);
 AT(DIMOUSESTATE2, lZ, 8);
 AT(DIMOUSESTATE2, rgbButtons, 12);
-_Static_assert(sizeof(struct Input) == 320 && sizeof(DIDEVICEOBJECTDATA) == 24, "input layouts");
+_Static_assert(sizeof(struct Input) == 328 && sizeof(DIDEVICEOBJECTDATA) == 24, "input layouts");
+_Static_assert(sizeof(UINT_PTR) == 8 && sizeof(DIPROPPOINTER) == 24, "application data layouts");
 _Static_assert(sizeof(DIMOUSESTATE) == 16 && sizeof(DIMOUSESTATE2) == 20, "mouse layouts");
 
 int32_t DinputEnter(int64_t, int64_t);
+int32_t DinputFlush(int64_t);
 int32_t DinputStatus(int64_t);
 int32_t DinputMessage(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int32_t DinputMotion(int64_t, int64_t, int64_t, int64_t, int64_t);
@@ -69,6 +75,7 @@ struct Device {
     LONG refs;
     struct Device *next;
     struct Input input;
+    DWORD bufferSize;        // As requested. The ring has at most MaxEvents entries.
     HANDLE event;
     HWND window;
     DWORD thread;            // The window's
@@ -125,6 +132,7 @@ static HRESULT query(struct Face *faces, REFIID iid, REFIID ansi, REFIID wide, v
 static void destroy(struct Device *device)
 {
     release(device->input.events);
+    release(device->input.appData);
     release(device);
 }
 
@@ -135,14 +143,17 @@ static void unlink(struct Device *device)
     *link = device->next;
 }
 
-// Does the window still have what an acquisition needs? Focus and capture belong to its
-// thread, so another thread can only see the foreground.
-static BOOL holds(const struct Device *device)
+// The phase that the window's present situation allows: Acquired if it has all that an
+// acquisition needs. Focus and capture belong to its thread, so another thread can only see the
+// foreground. Losing the focus usually takes the capture along, so the focus decides first.
+static int standing(const struct Device *device)
 {
     const HWND window = device->window;
-    if (GetForegroundWindow() != window) return FALSE;
-    if (GetCurrentThreadId() != device->thread) return TRUE;
-    return GetFocus() == window && (!device->input.mouse || GetCapture() == window);
+    if (!IsWindow(window)) return Lost;
+    if (GetForegroundWindow() != window) return Unacquired;
+    if (GetCurrentThreadId() != device->thread) return Acquired;
+    if (GetFocus() != window) return Unacquired;
+    return device->input.mouse && GetCapture() != window ? Lost : Acquired;
 }
 
 static void closeMouse(HANDLE mouse)
@@ -162,9 +173,10 @@ static void closeUnusedMouse(void)
     rawMouse = NULL;
 }
 
-static void lose(struct Device *device)
+// End an acquisition that the application did not end, as Unacquired or Lost.
+static void lose(struct Device *device, int phase)
 {
-    DinputEnter(P(&device->input), Lost);
+    DinputEnter(P(&device->input), phase);
     closeUnusedMouse();
     if (device->event) SetEvent(device->event);
 }
@@ -187,7 +199,7 @@ static void fetchMotion(void)
     BOOL changed = FALSE;
     for (struct Device *device = devices; device; device = device->next) {
         if (!device->input.mouse || device->input.phase != Acquired) continue;
-        if (!valid) lose(device);
+        if (!valid) lose(device, Lost);
         else if (DinputMotion(P(&device->input), motion[0], motion[1], U(time), U(sequence + 1))) {
             changed = TRUE;
             if (device->event) SetEvent(device->event);
@@ -217,8 +229,11 @@ static BOOL openMouse(HWND window)
 
 static void observe(void)
 {
-    for (struct Device *device = devices; device; device = device->next)
-        if (device->input.phase == Acquired && !holds(device)) lose(device);
+    for (struct Device *device = devices; device; device = device->next) {
+        if (device->input.phase != Acquired) continue;
+        const int phase = standing(device);
+        if (phase != Acquired) lose(device, phase);
+    }
 }
 
 // Give back the hooks and capture of this thread's devices that are no longer acquired, and
@@ -324,15 +339,20 @@ static LRESULT CALLBACK onCall(int code, WPARAM sender, LPARAM lParam)
 {
     if (code == HC_ACTION) {
         const CWPSTRUCT *call = (const CWPSTRUCT *)lParam;
-        const BOOL lost = call->message == WM_KILLFOCUS || call->message == WM_DESTROY ||
-                          (call->message == WM_ACTIVATE && LOWORD(call->wParam) == WA_INACTIVE);
+        const BOOL destroyed = call->message == WM_DESTROY;
+        const BOOL unfocused = call->message == WM_KILLFOCUS ||
+                               (call->message == WM_ACTIVATE && LOWORD(call->wParam) == WA_INACTIVE);
         const BOOL uncaptured = call->message == WM_CAPTURECHANGED && (HWND)call->lParam != call->hwnd;
-        if (lost || uncaptured) {
+        if (destroyed || unfocused || uncaptured) {
             const DWORD thread = GetCurrentThreadId();
             EnterCriticalSection(&lock);
-            for (struct Device *device = devices; device; device = device->next)
-                if (device->input.phase == Acquired && device->thread == thread && device->window == call->hwnd &&
-                    (lost || device->input.mouse)) lose(device);
+            for (struct Device *device = devices; device; device = device->next) {
+                if (device->input.phase != Acquired || device->thread != thread || device->window != call->hwnd ||
+                    (uncaptured && !device->input.mouse)) continue;
+                // The capture may go because the focus already has.
+                const BOOL kept = unfocused || (uncaptured && standing(device) == Unacquired);
+                lose(device, kept ? Unacquired : Lost);
+            }
             LeaveCriticalSection(&lock);
         }
     }
@@ -349,7 +369,7 @@ static void abandon(void)
     for (struct Device **link = &devices; *link;) {
         struct Device *device = *link;
         if (device->attached && device->thread == thread) {
-            if (device->input.phase == Acquired) lose(device);
+            if (device->input.phase == Acquired) lose(device, Lost);
             device->attached = device->captured = FALSE;
             device->messages = device->calls = NULL;
             if (!device->refs) {
@@ -454,11 +474,11 @@ static HRESULT WINAPI acquire(Dev *self)
     device->attached = TRUE;
     observe();
     if (!hooked) hr = DIERR_GENERIC;
-    else if (!holds(device)) hr = DIERR_OTHERAPPHASPRIO;
+    else if (standing(device) != Acquired) hr = DIERR_OTHERAPPHASPRIO;
     else {
         if (mouse && !openMouse(window)) hr = DIERR_UNSUPPORTED;
         // The foreground may have changed meanwhile, which also explains a refused grant.
-        if (!holds(device)) hr = DIERR_OTHERAPPHASPRIO;
+        if (standing(device) != Acquired) hr = DIERR_OTHERAPPHASPRIO;
     }
     if (hr == S_OK) DinputEnter(P(&device->input), Acquired);
     else closeUnusedMouse();
@@ -542,7 +562,10 @@ static HRESULT WINAPI setFormat(Dev *self, const DIDATAFORMAT *format)
     watch();
     EnterCriticalSection(&lock);
     const BOOL busy = device->attached;
-    if (!busy) device->input.size = size;
+    if (!busy) {
+        device->input.size = size;
+        DinputFlush(P(&device->input));
+    }
     LeaveCriticalSection(&lock);
     return busy ? DIERR_ACQUIRED : DI_OK;
 }
@@ -565,6 +588,7 @@ static HRESULT WINAPI setLevel(Dev *self, HWND window, DWORD flags)
     if (!busy) {
         device->window = window;
         device->thread = thread;
+        DinputFlush(P(&device->input)); // Even for the same handle, which may be a new window's.
     }
     LeaveCriticalSection(&lock);
     return busy ? DIERR_ACQUIRED : DI_OK;
@@ -583,45 +607,103 @@ static HRESULT WINAPI setEvent(Dev *self, HANDLE event)
     return hr;
 }
 
-// DIPROP_BUFFERSIZE of the whole device is the only property.
+// DIPROP_BUFFERSIZE and DIPROP_AXISMODE apply to the whole device, DIPROP_APPDATA to the object
+// at an offset in the data format. There are no other properties.
 static HRESULT checkProperty(const GUID *property, const DIPROPHEADER *header)
 {
-    if (property != DIPROP_BUFFERSIZE) return DIERR_UNSUPPORTED;
-    return header && header->dwHeaderSize == sizeof *header && header->dwSize == sizeof(DIPROPDWORD) &&
-           header->dwHow == DIPH_DEVICE && !header->dwObj ? DI_OK : DIERR_INVALIDPARAM;
+    const BOOL appData = property == DIPROP_APPDATA;
+    if (!appData && property != DIPROP_BUFFERSIZE && property != DIPROP_AXISMODE) return DIERR_UNSUPPORTED;
+    if (!header || header->dwHeaderSize != sizeof *header ||
+        header->dwSize != (appData ? sizeof(DIPROPPOINTER) : sizeof(DIPROPDWORD)) ||
+        header->dwHow > DIPH_BYUSAGE || (header->dwHow == DIPH_DEVICE && header->dwObj)) return DIERR_INVALIDPARAM;
+    if (appData) return header->dwHow == DIPH_BYOFFSET ? DI_OK : DIERR_UNSUPPORTED;
+    return header->dwHow == DIPH_DEVICE ? DI_OK : DIERR_INVALIDPARAM;
+}
+
+// Does the data format have an object at this offset that the device has too? Without a format
+// there are none. Keys are those with a DIK code.
+static BOOL hasObject(const struct Input *input, DWORD offset)
+{
+    static const uint32_t keys[8] = {
+        0xFFFFFFFE, 0xFFFFFFFF, 0x01CFFFFF, 0x6A090070, 0x32FF2000, 0x01AD4017, 0xF80FABA0, 0x00003FE8,
+    };
+    if (offset >= input->size) return FALSE;
+    if (!input->mouse) return keys[offset / 32] >> offset % 32 & 1;
+    const DWORD buttons = offsetof(DIMOUSESTATE2, rgbButtons);
+    return offset < buttons ? offset % sizeof(LONG) == 0 : offset < buttons + 5;
+}
+
+static HRESULT getAppData(const struct Input *input, DIPROPPOINTER *property)
+{
+    const DWORD offset = property->diph.dwObj;
+    if (!hasObject(input, offset)) return DIERR_NOTFOUND;
+    property->uData = input->appData ? input->appData[offset] : (UINT_PTR)-1;
+    return DI_OK;
+}
+
+// Also allowed while acquired. Events that are already queued keep the value they have.
+static HRESULT setAppData(struct Input *input, const DIPROPPOINTER *property)
+{
+    const DWORD offset = property->diph.dwObj;
+    if (!hasObject(input, offset)) return DIERR_NOTFOUND;
+    if (!input->appData) {
+        // Room for the larger mouse format too, since the format may change.
+        const size_t count = input->mouse ? sizeof(DIMOUSESTATE2) : 256;
+        UINT_PTR *table = allocate(count * sizeof *table);
+        if (!table) return DIERR_OUTOFMEMORY;
+        for (size_t i = 0; i < count; ++i) table[i] = (UINT_PTR)-1;
+        input->appData = table;
+    }
+    input->appData[offset] = property->uData;
+    return DI_OK;
 }
 
 static HRESULT WINAPI getProperty(Dev *self, REFGUID property, DIPROPHEADER *header)
 {
-    const HRESULT hr = checkProperty(property, header);
+    HRESULT hr = checkProperty(property, header);
     if (FAILED(hr)) return hr;
+    const struct Device *device = deviceOf(self);
     EnterCriticalSection(&lock);
-    ((DIPROPDWORD *)header)->dwData = (DWORD)deviceOf(self)->input.capacity;
+    if (property == DIPROP_APPDATA) hr = getAppData(&device->input, (DIPROPPOINTER *)header);
+    else ((DIPROPDWORD *)header)->dwData = property == DIPROP_AXISMODE ? DIPROPAXISMODE_REL : device->bufferSize;
     LeaveCriticalSection(&lock);
-    return DI_OK;
+    return hr;
 }
 
 static HRESULT WINAPI setProperty(Dev *self, REFGUID property, const DIPROPHEADER *header)
 {
-    const HRESULT hr = checkProperty(property, header);
+    HRESULT hr = checkProperty(property, header);
     if (FAILED(hr)) return hr;
-    const DWORD capacity = ((const DIPROPDWORD *)header)->dwData;
-    if (capacity > MaxEvents) return DIERR_INVALIDPARAM;
-    DIDEVICEOBJECTDATA *events = capacity ? allocate(capacity * sizeof *events) : NULL;
-    if (capacity && !events) return DIERR_OUTOFMEMORY;
     struct Device *device = deviceOf(self);
+    if (property == DIPROP_APPDATA) {
+        EnterCriticalSection(&lock);
+        hr = setAppData(&device->input, (const DIPROPPOINTER *)header);
+        LeaveCriticalSection(&lock);
+        return hr;
+    }
+    const DWORD data = ((const DIPROPDWORD *)header)->dwData;
+    const BOOL axisMode = property == DIPROP_AXISMODE;
+    if (axisMode && data > DIPROPAXISMODE_REL) return DIERR_INVALIDPARAM;
+    DIDEVICEOBJECTDATA *old = NULL;
     watch();
     EnterCriticalSection(&lock);
-    const BOOL busy = device->attached;
-    if (!busy) {
-        DIDEVICEOBJECTDATA *old = device->input.events;
-        device->input.events = events;
-        device->input.capacity = capacity;
-        events = old;
+    if (device->attached) hr = DIERR_ACQUIRED;
+    else if (axisMode) hr = data == DIPROPAXISMODE_REL ? DI_OK : DIERR_UNSUPPORTED; // Axes are always relative.
+    else {
+        const DWORD capacity = data < MaxEvents ? data : MaxEvents;
+        DIDEVICEOBJECTDATA *events = capacity ? allocate(capacity * sizeof *events) : NULL;
+        if (capacity && !events) hr = DIERR_OUTOFMEMORY;
+        else {
+            old = device->input.events;
+            device->input.events = events;
+            device->input.capacity = capacity;
+            device->bufferSize = data;
+            DinputFlush(P(&device->input));
+        }
     }
     LeaveCriticalSection(&lock);
-    release(events); // Whichever buffer is not in use
-    return busy ? DIERR_ACQUIRED : DI_OK;
+    release(old);
+    return hr;
 }
 
 static DWORD deviceType(BOOL mouse)
