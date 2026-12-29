@@ -27,9 +27,11 @@ type Painter =
       Round: int -> int -> int -> int -> int -> int -> unit
       Ink: Face -> int -> int -> int -> string -> unit }
 
-// As AppCanvas.App, plus Scroll by a number of lines.
+// As AppCanvas.App, plus Scroll by a number of lines. Revision changes with
+// every edit, undo and redo, but not with the caret, selection or search.
 type View =
     { Draw: Painter -> unit
+      Revision: unit -> int
       Key: int -> int -> bool
       Pointer: int -> int -> bool -> bool
       Scroll: int -> bool }
@@ -72,6 +74,7 @@ type private State =
       Language: string
       Keywords: string[]
       mutable Doc: Rope
+      mutable Revision: int
       mutable Document: Store option
       mutable Status: string
       mutable Prompt: Prompt
@@ -128,6 +131,7 @@ let private commit state edit =
     else
         History.push state.History edit
         state.Doc <- edit.DocAfter
+        state.Revision <- state.Revision + 1
         state.Sel <- edit.SelAfter
         save state
 
@@ -137,6 +141,7 @@ let private restore state redo =
     | None -> false
     | Some edit ->
         state.Doc <- if redo then edit.DocAfter else edit.DocBefore
+        state.Revision <- state.Revision + 1
         state.Sel <- if redo then edit.SelAfter else edit.SelBefore
         save state
 
@@ -562,7 +567,7 @@ let private init (metrics: Metrics) (name: string) source =
     let n = name.Length
     let isC = n >= 2 && name.[n - 2] = '.' && (name.[n - 1] = 'c' || name.[n - 1] = 'h')
     let state =
-        { Name = name; Doc = Rope.ofString source; Sel = collapsedCursor 0 0; Clipboard = Rope.empty
+        { Name = name; Doc = Rope.ofString source; Revision = 0; Sel = collapsedCursor 0 0; Clipboard = Rope.empty
           Language = if isC then "C" else "F#"
           Keywords = if isC then cKeywords else fsharpKeywords
           Document = None; Status = "In memory"
@@ -588,11 +593,14 @@ let workspace metrics name source =
             for i = 0 to leaf.Length - 1 do bytes.[offset + i] <- byte leaf.[i]
         write copy 0 state.Doc
         bytes
-    let view: View = { Draw = paint state; Key = key state; Pointer = pointer state; Scroll = scroll state }
+    let view: View =
+        { Draw = paint state; Revision = (fun () -> state.Revision)
+          Key = key state; Pointer = pointer state; Scroll = scroll state }
     struct (view, snapshot)
 
 // The Development window around a workspace: command buttons, the editor and
-// compiler output. The caller runs the commands and owns the pixels.
+// compiler output. The caller runs the commands and owns the pixels. Without
+// a compiler only Save remains, and its result is shown beside the button.
 module Workbench =
     let toolbarArea = 1
     let codeArea = 2
@@ -603,6 +611,7 @@ module Workbench =
         { View: View
           Metrics: Metrics
           Place: string
+          Commands: int // 3, or 1 for an editor without build, run and output
           mutable Width: int
           mutable Height: int
           mutable Split: int
@@ -628,6 +637,8 @@ module Workbench =
     let private shortcuts = [| "Ctrl+S"; "F6"; "F5" |]
 
     let private mark (b: Board) mask = b.Dirty <- b.Dirty ||| mask
+
+    let hasOutput (b: Board) = b.Commands > 1
 
     // Prefer to break after a blank. No line is ever wider than the columns.
     let wrap columns (source: string) =
@@ -664,29 +675,32 @@ module Workbench =
     let private lastTop (b: Board) = max 0 (b.Lines.Length - outputRows b)
 
     let private flow (b: Board) =
-        b.Lines <- wrap (max 1 ((b.Width - 2 * margin) / b.Metrics.Cell)) b.Message
-        b.Top <- max 0 (min (lastTop b) b.Top)
+        if hasOutput b then
+            b.Lines <- wrap (max 1 ((b.Width - 2 * margin) / b.Metrics.Cell)) b.Message
+            b.Top <- max 0 (min (lastTop b) b.Top)
 
     // Painting and hit testing share these rectangles. When narrow, drop the
     // shortcuts, and finally divide the width rather than leave the window.
     let resize (b: Board) width height =
         b.Width <- width
         b.Height <- height
-        b.Split <- max toolbar (height - min 160 (height / 3))
+        b.Split <- max toolbar (if hasOutput b then height - min 160 (height / 3) else height)
         let m = b.Metrics
-        let room = max 0 (width - 2 * margin - 2 * gap)
-        let mutable wide = 0
+        let last = b.Commands - 1
+        let room = max 0 (width - 2 * margin - last * gap)
+        // Give up the shortcut before the message beside it.
+        let mutable wide = if hasOutput b then 0 else margin + 14 + m.Measure Body "Not saved: ..."
         let mutable narrow = 0
-        for i = 0 to 2 do
+        for i = 0 to last do
             let label = m.Measure Strong labels.[i] + 24
             b.ButtonW.[i] <- label
             narrow <- narrow + label
             wide <- wide + label + 8 + m.Measure Body shortcuts.[i]
         b.Compact <- wide > room
         let mutable x = margin
-        for i = 0 to 2 do
+        for i = 0 to last do
             if not b.Compact then b.ButtonW.[i] <- b.ButtonW.[i] + 8 + m.Measure Body shortcuts.[i]
-            elif narrow > room then b.ButtonW.[i] <- room / 3
+            elif narrow > room then b.ButtonW.[i] <- room / b.Commands
             b.ButtonX.[i] <- x
             x <- x + b.ButtonW.[i] + gap
         b.Hover <- -1
@@ -699,23 +713,28 @@ module Workbench =
         b.Message <- message
         b.Top <- 0
         flow b
-        mark b outputArea
+        mark b (if hasOutput b then outputArea else toolbarArea)
 
     let working (b: Board) message =
         report b false message
         b.Working <- true
 
-    let create metrics place view : Board =
-        { View = view; Metrics = metrics; Place = place
+    let private init metrics place commands view : Board =
+        { View = view; Metrics = metrics; Place = place; Commands = commands
           Width = 0; Height = 0; Split = toolbar; Dirty = 0
           ButtonX = Array.zeroCreate<int> 3; ButtonW = Array.zeroCreate<int> 3; Compact = false
           Hover = -1; Held = false; Message = ""; Failed = false; Working = false
           Lines = [||]; Top = 0 }
 
+    let create metrics place view = init metrics place 3 view
+
+    // For hosts which can neither build nor run.
+    let createEditor metrics view = init metrics "" 1 view
+
     let private buttonAt (b: Board) x y =
         let mutable hit = -1
         if y >= 6 && y < toolbar - 6 then
-            for i = 0 to 2 do
+            for i = 0 to b.Commands - 1 do
                 if x >= b.ButtonX.[i] && x < b.ButtonX.[i] + b.ButtonW.[i] then hit <- i
         hit
 
@@ -780,11 +799,22 @@ module Workbench =
             if s.Length > 0 && x < p.W && y >= 13 && y + 5 <= limit then p.Ink face x (top + y) color s
         { W = p.W; H = limit; Box = box; Round = round; Ink = ink }
 
+    let private tone (b: Board) = if b.Failed then coral elif b.Working then amber else aqua
+
+    // The dot keeps the state visible where the text no longer fits.
+    let private paintMessage (b: Board) (p: Painter) =
+        let left = b.ButtonX.[0] + b.ButtonW.[0] + margin
+        let room = p.W - margin - left
+        if b.Message.Length > 0 && room >= 6 then
+            p.Round left 17 6 6 3 (tone b)
+            if room >= 14 + 24 then
+                p.Ink Body (left + 14) 25 (if b.Failed then coral else muted) (fit b.Metrics Body (room - 14) b.Message)
+
     let private paintToolbar (b: Board) (p: Painter) =
         let m = b.Metrics
         p.Box 0 0 p.W toolbar smoke
         p.Box 0 (toolbar - 1) p.W 1 border
-        for i = 0 to 2 do
+        for i = 0 to b.Commands - 1 do
             let x = b.ButtonX.[i]
             let w = b.ButtonW.[i]
             let run = i = 2
@@ -800,15 +830,17 @@ module Workbench =
             p.Ink Strong left 25 (if run then smoke else bright) label
             if not b.Compact then
                 p.Ink Body (left + width + 8) 25 (if run then 0x24505A else 0xA3B7C8) shortcuts.[i]
-        let x = p.W - margin - m.Measure Body b.Place
-        if x >= b.ButtonX.[2] + b.ButtonW.[2] + 24 then p.Ink Body x 25 muted b.Place
+        if hasOutput b then
+            let x = p.W - margin - m.Measure Body b.Place
+            if x >= b.ButtonX.[2] + b.ButtonW.[2] + 24 then p.Ink Body x 25 muted b.Place
+        else paintMessage b p
 
     let private paintOutput (b: Board) (p: Painter) =
         let m = b.Metrics
         p.Box 0 0 p.W p.H smoke
         p.Box 0 0 p.W 1 border
         p.Ink Strong margin 20 bright "Output"
-        let tone = if b.Failed then coral elif b.Working then amber else aqua
+        let tone = tone b
         let word = if b.Failed then "Failed" elif b.Working then "Working" else "Ready"
         let x = margin + m.Measure Strong "Output" + 16
         let stop = x + 14 + m.Measure Body word
@@ -830,4 +862,4 @@ module Workbench =
     let paint (b: Board) (p: Painter) mask =
         if mask &&& toolbarArea <> 0 then paintToolbar b (region p 0 toolbar)
         if mask &&& codeArea <> 0 then b.View.Draw (region p toolbar (b.Split - toolbar))
-        if mask &&& outputArea <> 0 then paintOutput b (region p b.Split (b.Height - b.Split))
+        if mask &&& outputArea <> 0 && hasOutput b then paintOutput b (region p b.Split (b.Height - b.Split))

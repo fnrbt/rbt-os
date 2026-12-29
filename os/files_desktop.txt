@@ -183,6 +183,8 @@ services/graphics/desktop_art.fs
 ../rbt-composit/src/Shell/Theme.fs
 ../rbt-composit/src/Shell/PanelCore.fs
 ../rbt-composit/src/Shell/AppearancePanel.fs
+../rbt-composit/src/MotifShaderAssets.fs
+../rbt-composit/src/MotifShaders.fs
 ../rbt-composit/src/WindowDecorations.fs
 ../rbt-composit/src/Desktop/Window.fs
 ../rbt-composit/src/Desktop/Scene.fs
@@ -465,6 +467,7 @@ user/apps/LogsApp.fs
 user/apps/NetworkApp.fs
 user/home/SystemUpdates.fs
 user/home/OsPanel.fs
+user/apps/EditorRender.fs
 user/apps/DevelopmentApp.fs
 user/home/PackageTransport.fs
 lib/storage/BootState.fs
