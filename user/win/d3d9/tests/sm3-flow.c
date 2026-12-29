@@ -1,5 +1,5 @@
 // Shader model 3 predicates and flow control, written against the SDK's Direct3D 9 headers. The same
-// ten panels are drawn and compared in up to four frames:
+// ten panels are drawn and compared in up to six frames:
 //   reference    ifc_gt and breakc_ge, handwritten equivalents of the next frame's shaders
 //   predication  setp, if/else on p0, instructions predicated with p0.x and !p0.x, rep with breakp
 //   subroutine   call, callnz, ret and label, with colors of their own in the upper row
@@ -7,6 +7,11 @@
 // The builtin DLL does not draw the predication frame, because the GLSL backend of Wine 9 has no setp,
 // and the program says so. It must still create those shaders and return their code unchanged. The
 // context frame needs setp too, and is for ours only.
+// The last two frames are the reference frame with two semantics packed in the varying's register:
+//   packed control  .zw and .xy, declared in the same order in both stages, and only .xy is used
+//   packed          .xz and .yw, declared in opposite orders, and all channels are used
+// Wine 9 keeps only the last semantic declared for a register, so the builtin DLL draws the control, but
+// of the packed frame it only creates the shaders and returns their code. Ours must draw both.
 //
 // "blit.sh sm3-flow" runs this program with Wine's builtin d3d9.dll and then with ours. Standard
 // output belongs to the protocol of blit-submit.c, so all messages go to standard error. The first
@@ -217,6 +222,80 @@ static const DWORD contextPixelCode[] = {
     0x0000ffff                                      // end
 };
 
+// The reference shaders with other declarations of the varying. The bodies are those of the reference
+// shaders, for the pixel shaders without the first instruction, mov r0, v0.
+#define TEXCOORD(index, reg) 0x0200001f, 0x80000005u + 0x10000u * (index), (reg) // dcl_texcoord<index> reg
+#define VERTEX_START 0xfffe0300, \
+    0x0200001f, 0x80000000, 0x900f0000,             /* dcl_position v0 */ \
+    0x0200001f, 0x80000000, 0xe00f0000              /* dcl_position o0 */
+#define VERTEX_BODY \
+    0x02000001, 0xe00f0000, 0x90e40000,             /* mov o0, v0 */ \
+    0x02010029, 0xa0000000, 0xa0550000,             /* ifc_gt c0.x, c0.y */ \
+    0x02000001, 0xe00f0001, 0xa0e40001,             /*   mov o1, c1 */ \
+    0x0000002a,                                     /* else */ \
+    0x02000001, 0xe00f0001, 0xa0e40002,             /*   mov o1, c2 */ \
+    0x0000002b,                                     /* endif */ \
+    0x0000ffff                                      /* end */
+#define BRANCH_BODY \
+    0x02010029, 0x90000000, 0xa0000000,             /* ifc_gt v0.x, c0.x */ \
+    0x03000002, 0x800f0000, 0x80e40000, 0xa0e40001, /*   add r0, r0, c1 */ \
+    0x0000002a,                                     /* else */ \
+    0x02000001, 0x80040000, 0xa0e40002,             /*   mov r0.z, c2 */ \
+    0x0000002b,                                     /* endif */ \
+    0x02000001, 0x800f0800, 0x80e40000,             /* mov oC0, r0 */ \
+    0x0000ffff                                      /* end */
+#define LOOP_BODY \
+    0x02000001, 0x80010001, 0xa0000000,             /* mov r1.x, c0.x */ \
+    0x01000026, 0xf0e40000,                         /* rep i0 */ \
+    0x03000002, 0x800f0000, 0x80e40000, 0xa0e40003, /*   add r0, r0, c3 */ \
+    0x03000002, 0x80010001, 0x80000001, 0xa0550000, /*   add r1.x, r1.x, c0.y */ \
+    0x0203002d, 0x80000001, 0xa0aa0000,             /*   breakc_ge r1.x, c0.z */ \
+    0x03000002, 0x800f0000, 0x80e40000, 0xa0e40004, /*   add r0, r0, c4 */ \
+    0x00000027,                                     /* endrep */ \
+    0x02000001, 0x800f0800, 0x80e40000,             /* mov oC0, r0 */ \
+    0x0000ffff                                      /* end */
+#define READ_ALL 0x02000001, 0x800f0000, 0x90e40000 // mov r0, v0
+// The colors c1 and c2 of the vertex shader have z = 0, and the target has no alpha, so this gives the
+// reference frame's colors without a read of v0.zw, which Wine leaves undefined.
+#define READ_XY \
+    0x03000003, 0x800f0000, 0x90000000, 0x90000000, /* sub r0, v0.x, v0.x */ \
+    0x02000001, 0x80030000, 0x90e40000              /* mov r0.xy, v0 */
+
+// The refused cases below refer to the tokens of the declarations by index.
+static const DWORD packedVertexCode[] = {
+    VERTEX_START, TEXCOORD(0, 0xe0050001), TEXCOORD(1, 0xe00a0001), VERTEX_BODY // o1.xz at 7, o1.yw at 10
+};
+static const DWORD packedBranchCode[] = {
+    0xffff0300, TEXCOORD(1, 0x900a0000), TEXCOORD(0, 0x90050000), READ_ALL, BRANCH_BODY // v0.yw at 1, v0.xz at 4
+};
+static const DWORD packedLoopCode[] = {
+    0xffff0300, TEXCOORD(1, 0x900a0000), TEXCOORD(0, 0x90050000), READ_ALL, LOOP_BODY // v0.yw, v0.xz
+};
+static const DWORD controlVertexCode[] = {
+    VERTEX_START, TEXCOORD(1, 0xe00c0001), TEXCOORD(0, 0xe0030001), VERTEX_BODY // o1.zw, o1.xy
+};
+static const DWORD controlBranchCode[] = {
+    0xffff0300, TEXCOORD(1, 0x900c0000), TEXCOORD(0, 0x90030000), READ_XY, BRANCH_BODY // v0.zw, v0.xy
+};
+static const DWORD controlLoopCode[] = {
+    0xffff0300, TEXCOORD(1, 0x900c0000), TEXCOORD(0, 0x90030000), READ_XY, LOOP_BODY // v0.zw, v0.xy
+};
+
+// Valid shaders that do not fit the vertex shaders above. See testRefusedDraws.
+static const DWORD otherMaskCode[] = {
+    0xffff0300, TEXCOORD(1, 0x90030000), TEXCOORD(0, 0x900c0000), READ_ALL, BRANCH_BODY // v0.xy, v0.zw
+};
+static const DWORD otherSemanticCode[] = {
+    0xffff0300, TEXCOORD(2, 0x900a0000), TEXCOORD(0, 0x90050000), READ_ALL, BRANCH_BODY // v0.yw, v0.xz
+};
+static const DWORD splitCode[] = {
+    0xffff0300, TEXCOORD(0, 0x90050000), TEXCOORD(1, 0x900a0001), // v0.xz at 1, v1.yw at 4
+    // Only declared channels are read, even by the swizzles.
+    0x02000001, 0x80050000, 0x90a00000,             // mov r0.xz, v0.xxzz
+    0x02000001, 0x800a0000, 0x90f50001,             // mov r0.yw, v1.yyww
+    BRANCH_BODY
+};
+
 // One fault each, made by replacing one or two tokens of a valid shader.
 struct Refused {
     const char *name;
@@ -260,12 +339,29 @@ static const struct Refused refusedSubroutines[] = {
     {"no ret before end", {{83, 0x0000001c, 0x0000fffe}}},
     {"call depth 5, from l14 to l5", {{57, 0x0001fffe, 0x01000019}, {58, 0x00000000, 0xa0e41005}}}
 };
+static const struct Refused refusedPackedVertex[] = {
+    {"overlapping o1.xz and o1.xyw", {{12, 0xe00a0001, 0xe00b0001}}},
+    {"dcl_texcoord0 of both o1.xz and o1.yw", {{11, 0x80010005, 0x80000005}}}
+};
+// Of referenceVertexCode, where no write goes to an undeclared channel as a result
+static const struct Refused refusedReferenceVertex[] = {
+    {"dcl_position of both o0 and o1", {{8, 0x80000005, 0x80000000}}}
+};
+static const struct Refused refusedPackedBranch[] = {
+    {"overlapping v0.yw and v0.xyz", {{6, 0x90050000, 0x90070000}}},
+    {"dcl_texcoord1 of both v0.yw and v0.xz", {{5, 0x80000005, 0x80010005}}}
+};
+static const struct Refused refusedSplit[] = {
+    {"dcl_texcoord0 of both v0.xz and v1.yw", {{5, 0x80010005, 0x80000005}}}
+};
 
 // Wine need not validate, so this is for ours only.
 static void testRefusedShaders(const struct Refused *refused, size_t count, const DWORD *valid, size_t size)
 {
+    const BOOL isVertex = valid[0] == 0xfffe0300;
     for (size_t i = 0; i < count; ++i) {
-        IDirect3DPixelShader9 *shader = (void *)1;
+        IDirect3DVertexShader9 *vertex = (void *)1;
+        IDirect3DPixelShader9 *pixel = (void *)1;
         DWORD code[COUNT(subroutineCode)]; // the longest
         CHECK(size <= sizeof code);
         memcpy(code, valid, size);
@@ -275,8 +371,11 @@ static void testRefusedShaders(const struct Refused *refused, size_t count, cons
             CHECK(code[refused[i].edits[j].at] == refused[i].edits[j].was);
             code[refused[i].edits[j].at] = refused[i].edits[j].now;
         }
-        expect(__LINE__, refused[i].name, IDirect3DDevice9_CreatePixelShader(device, code, &shader),
+        expect(__LINE__, refused[i].name,
+               isVertex ? IDirect3DDevice9_CreateVertexShader(device, code, &vertex)
+                        : IDirect3DDevice9_CreatePixelShader(device, code, &pixel),
                D3DERR_INVALIDCALL);
+        const void *shader = isVertex ? (const void *)vertex : (const void *)pixel;
         CHECK(!shader);
     }
 }
@@ -297,6 +396,8 @@ static void testRefusedShaders(const struct Refused *refused, size_t count, cons
 static struct {
     IDirect3DVertexShader9 *vertex, *referenceVertex, *contextVertex;
     IDirect3DPixelShader9 *predicated, *loop, *referenceBranch, *referenceLoop, *subroutine, *contextPixel;
+    IDirect3DVertexShader9 *packedVertex, *controlVertex;
+    IDirect3DPixelShader9 *packedBranch, *packedLoop, *controlBranch, *controlLoop, *otherMask, *otherSemantic, *split;
 } shaders;
 
 static void checkFunctions(void)
@@ -307,10 +408,20 @@ static void checkFunctions(void)
     CHECK_FUNCTION(IDirect3DPixelShader9, shaders.loop, loopCode);
     CHECK_FUNCTION(IDirect3DPixelShader9, shaders.referenceBranch, referenceBranchCode);
     CHECK_FUNCTION(IDirect3DPixelShader9, shaders.referenceLoop, referenceLoopCode);
-    // Created later, and the last two for ours only
+    // Created later, and the two of the context frame for ours only
     if (shaders.subroutine) CHECK_FUNCTION(IDirect3DPixelShader9, shaders.subroutine, subroutineCode);
     if (shaders.contextVertex) CHECK_FUNCTION(IDirect3DVertexShader9, shaders.contextVertex, contextVertexCode);
     if (shaders.contextPixel) CHECK_FUNCTION(IDirect3DPixelShader9, shaders.contextPixel, contextPixelCode);
+    if (!shaders.packedVertex) return;
+    CHECK_FUNCTION(IDirect3DVertexShader9, shaders.packedVertex, packedVertexCode);
+    CHECK_FUNCTION(IDirect3DVertexShader9, shaders.controlVertex, controlVertexCode);
+    CHECK_FUNCTION(IDirect3DPixelShader9, shaders.packedBranch, packedBranchCode);
+    CHECK_FUNCTION(IDirect3DPixelShader9, shaders.packedLoop, packedLoopCode);
+    CHECK_FUNCTION(IDirect3DPixelShader9, shaders.controlBranch, controlBranchCode);
+    CHECK_FUNCTION(IDirect3DPixelShader9, shaders.controlLoop, controlLoopCode);
+    CHECK_FUNCTION(IDirect3DPixelShader9, shaders.otherMask, otherMaskCode);
+    CHECK_FUNCTION(IDirect3DPixelShader9, shaders.otherSemantic, otherSemanticCode);
+    CHECK_FUNCTION(IDirect3DPixelShader9, shaders.split, splitCode);
 }
 
 // --- frame ----------------------------------------------------------------------------------
@@ -382,7 +493,7 @@ static DWORD wantedColor(const struct Frame *frame, size_t i)
 }
 
 // Pixel centers are at integers. Edges are at an integer plus a quarter, so no center is on an edge.
-static void drawPanel(const struct Frame *frame, const struct Panel *panel)
+static void drawPanel(const struct Frame *frame, const struct Panel *panel, HRESULT wanted)
 {
     const int count[4] = {panel->count, 0, 0, 0};
     float vertices[4][4];
@@ -414,7 +525,27 @@ static void drawPanel(const struct Frame *frame, const struct Panel *panel)
         IDirect3DPixelShader9_Release(pixel);
     }
     expect(__LINE__, panel->name,
-           IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, vertices, sizeof *vertices), D3D_OK);
+           IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, vertices, sizeof *vertices), wanted);
+}
+
+// Draws with valid shaders that do not fit together, for ours only. They would cover some of the
+// background, which verify checks, and the valid draws of the packed frame follow in the same scene.
+static void testRefusedDraws(void)
+{
+    const struct Frame pairs[] = {
+        {"dcl_texcoord0 o1.xy with v0.zw", shaders.controlVertex, shaders.otherMask, NULL, FALSE},
+        {"dcl_texcoord2 v0.yw without an output", shaders.packedVertex, shaders.otherSemantic, NULL, FALSE},
+        {"o1.xz and o1.yw with v0.xz and v1.yw", shaders.packedVertex, shaders.split, NULL, FALSE}
+    };
+    for (size_t i = 0; i < COUNT(pairs); ++i) {
+        struct Panel panel = panels[0];
+        panel.name = pairs[i].name;
+        panel.left += 32; // over the gap between two panels
+        fprintf(stderr, "sm3-flow.c: refused draw: %s\n", panel.name);
+        OK(IDirect3DDevice9_SetVertexShader(device, pairs[i].vertex));
+        drawPanel(&pairs[i], &panel, D3DERR_INVALIDCALL);
+    }
+    OK(IDirect3DDevice9_SetVertexShader(device, shaders.packedVertex));
 }
 
 // Read the target back over different contents, and compare every pixel. The X byte is undefined.
@@ -462,7 +593,8 @@ static void testFrame(const struct Frame *frame, IDirect3DSurface9 *target)
     OK(IDirect3DDevice9_SetVertexShader(device, frame->vertex));
     OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xff000000 | background, 1.f, 0));
     OK(IDirect3DDevice9_BeginScene(device));
-    for (size_t i = 0; i < COUNT(panels); ++i) drawPanel(frame, &panels[i]);
+    if (frame->vertex == shaders.packedVertex) testRefusedDraws();
+    for (size_t i = 0; i < COUNT(panels); ++i) drawPanel(frame, &panels[i], D3D_OK);
     OK(IDirect3DDevice9_EndScene(device));
     verify(frame, target);
 }
@@ -496,8 +628,8 @@ static void testShaders(void)
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHABLENDENABLE, FALSE));
 
-    // The first wrong frame ends the program. The frames with subroutines are last, even in creation, so that the
-    // results of the other frames are known if a DLL cannot create or draw them.
+    // The first wrong frame ends the program. The frames with subroutines, and then those with packed varyings, are
+    // last, even in creation, so that the results of the other frames are known if a DLL cannot create or draw them.
     const struct Frame reference = {"reference", shaders.referenceVertex, shaders.referenceBranch,
                                     shaders.referenceLoop, FALSE};
     const struct Frame predication = {"predication", shaders.vertex, shaders.predicated, shaders.loop, FALSE};
@@ -528,6 +660,37 @@ static void testShaders(void)
         const struct Frame context = {"context", shaders.contextVertex, shaders.contextPixel, shaders.loop, FALSE};
         testFrame(&context, back);
     }
+
+    OK(IDirect3DDevice9_CreateVertexShader(device, packedVertexCode, &shaders.packedVertex));
+    OK(IDirect3DDevice9_CreateVertexShader(device, controlVertexCode, &shaders.controlVertex));
+    OK(IDirect3DDevice9_CreatePixelShader(device, packedBranchCode, &shaders.packedBranch));
+    OK(IDirect3DDevice9_CreatePixelShader(device, packedLoopCode, &shaders.packedLoop));
+    OK(IDirect3DDevice9_CreatePixelShader(device, controlBranchCode, &shaders.controlBranch));
+    OK(IDirect3DDevice9_CreatePixelShader(device, controlLoopCode, &shaders.controlLoop));
+    OK(IDirect3DDevice9_CreatePixelShader(device, otherMaskCode, &shaders.otherMask));
+    OK(IDirect3DDevice9_CreatePixelShader(device, otherSemanticCode, &shaders.otherSemantic));
+    OK(IDirect3DDevice9_CreatePixelShader(device, splitCode, &shaders.split));
+    CHECK(shaders.packedVertex && shaders.controlVertex && shaders.packedBranch && shaders.packedLoop &&
+          shaders.controlBranch && shaders.controlLoop && shaders.otherMask && shaders.otherSemantic && shaders.split);
+    checkFunctions();
+    if (!builtin) {
+        testRefusedShaders(refusedPackedVertex, COUNT(refusedPackedVertex), packedVertexCode, sizeof packedVertexCode);
+        testRefusedShaders(refusedReferenceVertex, COUNT(refusedReferenceVertex), referenceVertexCode,
+                           sizeof referenceVertexCode);
+        testRefusedShaders(refusedPackedBranch, COUNT(refusedPackedBranch), packedBranchCode, sizeof packedBranchCode);
+        testRefusedShaders(refusedSplit, COUNT(refusedSplit), splitCode, sizeof splitCode);
+    }
+    const struct Frame control = {"packed control", shaders.controlVertex, shaders.controlBranch,
+                                  shaders.controlLoop, FALSE};
+    const struct Frame packed = {"packed", shaders.packedVertex, shaders.packedBranch, shaders.packedLoop, FALSE};
+    testFrame(&control, back);
+    if (builtin)
+        fprintf(stderr, "sm3-flow.c: builtin: packed frame: NOT DRAWN: Wine 9 keeps only the last semantic declared "
+                        "for a register, so with the opposite orders of declaration here nothing links, and the "
+                        "varying is 0. Only creation and GetFunction of its shaders are tested here; the packed "
+                        "control frame has the same expected pixels.\n");
+    else
+        testFrame(&packed, back);
     OK(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL)); // discards the contents
 
     // Specializing the shaders for the draws must not have changed their code.
@@ -535,6 +698,15 @@ static void testShaders(void)
 
     OK(IDirect3DDevice9_SetVertexShader(device, NULL));
     OK(IDirect3DDevice9_SetPixelShader(device, NULL));
+    CHECK(IDirect3DPixelShader9_Release(shaders.split) == 0);
+    CHECK(IDirect3DPixelShader9_Release(shaders.otherSemantic) == 0);
+    CHECK(IDirect3DPixelShader9_Release(shaders.otherMask) == 0);
+    CHECK(IDirect3DPixelShader9_Release(shaders.controlLoop) == 0);
+    CHECK(IDirect3DPixelShader9_Release(shaders.controlBranch) == 0);
+    CHECK(IDirect3DPixelShader9_Release(shaders.packedLoop) == 0);
+    CHECK(IDirect3DPixelShader9_Release(shaders.packedBranch) == 0);
+    CHECK(IDirect3DVertexShader9_Release(shaders.controlVertex) == 0);
+    CHECK(IDirect3DVertexShader9_Release(shaders.packedVertex) == 0);
     if (!builtin) {
         CHECK(IDirect3DPixelShader9_Release(shaders.contextPixel) == 0);
         CHECK(IDirect3DVertexShader9_Release(shaders.contextVertex) == 0);

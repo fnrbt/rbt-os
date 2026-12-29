@@ -41,7 +41,7 @@ let PDepth = 112L
 [<Literal>]
 let PStack = 120L
 /// Shader validation: bit sets of the registers that the shader defines itself. PDefinedBools also
-/// has, from bit PredicateComponents, the components of p0 that a SETP so far has written.
+/// has predicate, call and loop state from bit PredicateComponents: see DeferredComponents.
 [<Literal>]
 let PDefinedFloats = 128L
 [<Literal>]
@@ -195,11 +195,17 @@ let OOffset = 32L
 let OLength = 40L
 /// Shader: declared v registers. ps_2_0: declared t registers, and v registers from bit
 /// ColorVaryings. Declaration: has pretransformed positions.
+/// Shader model 3 also has here, for the varyings that either stage declares (see varyingSlot):
+///   16..55  the o or v register of each slot, in four bits. It counts only if OOutputs has a mask.
+///   56..59  PositionRegister: one more than the o register of POSITION0, or 0 without one
+///   60      PackedVaryings: several semantics share a register
 [<Literal>]
 let OInputs = 48L
 /// Vertex shader: declared o registers. Pixel shader: declared vPos and vFace.
 /// vs_2_0: written oT registers, oD registers from bit ColorVaryings, and the components of
 /// oPos from bit PositionComponents. The first two match OInputs of a ps_2_0 shader.
+/// Shader model 3, both stages: bits 16..55 have the component mask of each varying slot, in four
+/// bits, or 0 if the slot is not declared.
 [<Literal>]
 let OOutputs = 56L
 /// Shader: declared s registers of its own stage
@@ -777,6 +783,67 @@ let hasSemantic (o: int64) (semantic: int64) : bool =
         n <- n + 1L
     found
 
+// Varyings of shader model 3, in the bits of OInputs and OOutputs described there
+[<Literal>]
+let VaryingSlots = 10L
+/// Bits 16..55
+[<Literal>]
+let VaryingFields = 0xFFFFFFFFFF0000L
+[<Literal>]
+let PositionRegister = 56L
+[<Literal>]
+let PackedVaryings = 0x1000000000000000L
+
+/// TEXCOORD0..7 have slots 0..7, and COLOR0..1 have 8 and 9. The renderer has no others: -1.
+let varyingSlot (usage: int64) (index: int64) : int64 =
+    if usage = 5L && index < 8L then index
+    elif usage = 10L && index < 2L then 8L + index
+    else -1L
+
+/// The four bits of a varying slot in OInputs or OOutputs
+let varyingField (fields: int64) (slot: int64) : int64 = (fields >>> int (16L + slot * 4L)) &&& 15L
+
+/// The components of a varying register that earlier declarations of the shader took
+let usedComponents (o: int64) (n: int64) : int64 =
+    let registers = get o OInputs
+    let masks = get o OOutputs
+    // POSITION0 always has all four.
+    let mutable used = if ((registers >>> int PositionRegister) &&& 15L) = n + 1L then 15L else 0L
+    let mutable slot = 0L
+    while slot < VaryingSlots do
+        if varyingField registers slot = n then used <- used ||| varyingField masks slot
+        slot <- slot + 1L
+    used
+
+/// A vs_3_0 output or ps_3_0 input. Different semantics may share a register, but no component.
+let checkVarying (o: int64) (version: int64) (info: int64) (token: int64) : int =
+    let pixel = isPixel version
+    let n = registerNumber token
+    let mask = (token >>> 16) &&& 15L
+    let usage = info &&& 31L
+    let index = (info >>> 16) &&& 15L
+    let slot = varyingSlot usage index
+    let registers = get o OInputs
+    let used = usedComponents o n
+    // The only modifiers are those of a pixel shader, for partial precision and centroid sampling.
+    if n >= (if pixel then inputLimit version 1L else 12L) || usage > 13L || (info &&& 0x7FF0FFE0L) <> 0L ||
+       hasReserved token || (token &&& (if pixel then 0xF900000L else 0xFF00000L)) <> 0L ||
+       mask = 0L || (used &&& mask) <> 0L then InvalidCall
+    elif not pixel && usage = 0L && index = 0L then
+        if mask <> 15L || ((registers >>> int PositionRegister) &&& 15L) <> 0L then InvalidCall
+        else
+            put o OInputs (registers ||| ((n + 1L) <<< int PositionRegister))
+            setBit (o + OOutputs) n
+            Ok
+    elif slot >= 0L && varyingField (get o OOutputs) slot <> 0L then InvalidCall
+    elif slot < 0L || (token &&& 0x400000L) <> 0L then NotAvailable
+    else
+        let shift = int (16L + slot * 4L)
+        put o OInputs (registers ||| (n <<< shift) ||| (if used <> 0L then PackedVaryings else 0L))
+        put o OOutputs (get o OOutputs ||| (mask <<< shift))
+        setBit (o + (if pixel then OInputs else OOutputs)) n
+        Ok
+
 let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : int =
     let pixel = isPixel version
     let model2 = isModel2 version
@@ -800,23 +867,15 @@ let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : i
             else
                 setBit (o + OInputs) (inputBit version kind n)
                 Ok
+        elif not model2 && kind = (if pixel then 1L else 6L) then checkVarying o version info token
         elif kind = 1L then
             if n >= inputLimit version kind || usage > 13L ||
                (model2 && ((info &&& 0x7FF0FFE0L) <> 0L || hasSemantic o semantic)) then InvalidCall
-            elif pixel then
-                // Several semantics may share a register.
-                setBit (o + OInputs) n
-                Ok
             elif hasBit (o + OInputs) n then InvalidCall
             else
                 setBit (o + OInputs) n
                 put o OCount (get o OCount + 1L)
                 write32 (o + OSemantics + n * 4L) semantic
-                Ok
-        elif kind = 6L && not pixel && not model2 then
-            if n >= 12L || usage > 13L then InvalidCall
-            else
-                setBit (o + OOutputs) n
                 Ok
         elif kind = 10L then
             let texture = (info >>> 27) &&& 15L // 2D, CUBE or VOLUME
@@ -1621,7 +1680,8 @@ let shadersMatch (p: int64) (vertexShader: int64) (pixelShader: int64) : bool =
     let pixelVersion = read32 (arena + get pixelShader OOffset)
     let inputs = get pixelShader OInputs
     (vertexVersion &&& 0xFFFFL) = (pixelVersion &&& 0xFFFFL) &&
-    (not (isModel2 vertexVersion) || (inputs &&& get vertexShader OOutputs) = inputs)
+    (if isModel2 vertexVersion then (inputs &&& get vertexShader OOutputs) = inputs
+     else varyingsMatch vertexShader pixelShader)
 
 /// Validate the draw in PDrawType .. PDrawOut and pack it. A rejected draw leaves the packet
 /// and all bindings as they were.
