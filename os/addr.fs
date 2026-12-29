@@ -143,11 +143,19 @@ let kIsNull (k: KPtr) : bool = int64 k = 0L
 type SpinLock = KPtr
 let mutable private spinDepthArea = 0L
 let spinDepthInit (area: KPtr) = spinDepthArea <- int64 area
+/// xAPIC id of this CPU. Area +32 (rt.fs) caches id + 1 on a one-vCPU native guest,
+/// where each MMIO read is a nested VM exit. 0, or no area yet, reads the LAPIC.
+[<NoPreempt>]
+let internal spinLapicId () : int =
+    let a = spinDepthArea
+    let cached = if a = 0L then 0 else Raw.rd32 (a + 32L)
+    if cached <> 0 then cached - 1
+    else (Raw.rd32 0xFEE00020L >>> 24) &&& 0xFF
 [<NoPreempt>]
 let spinDepthDelta (delta: int64) =
     let a = spinDepthArea
     if a <> 0L then
-        let lapicId = (Raw.rd32 0xFEE00020L >>> 24) &&& 0xFF
+        let lapicId = spinLapicId ()
         let idx = Raw.rd8 (a + 256L + int64 lapicId) - 1
         if idx >= 0 then
             let p = a + 4096L + int64 idx * 256L + 160L

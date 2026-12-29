@@ -85,8 +85,13 @@ let lapic = 0xFEE00000L
 let private device (va: int64) = va >= lapic && va < lapic + 4096L
 let ptrRead8 (a: int64) : int = int ram.[translate a 1]
 let ptrRead16 (a: int64) : int = int (BitConverter.ToUInt16(ram, translate a 2))
+let mutable lapicIdReads = 0
 let ptrRead32 (a: int64) : int =
-    if device a then (if a = lapic + 0x20L then cpu <<< 24 else 0)
+    if device a then
+        if a = lapic + 0x20L then
+            lapicIdReads <- lapicIdReads + 1
+            cpu <<< 24
+        else 0
     else BitConverter.ToInt32(ram, translate a 4)
 // A word move can span two noncontiguous frames. Resolve both halves
 // through the virtual addresses, not as a span in physical memory.

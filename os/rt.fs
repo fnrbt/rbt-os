@@ -69,7 +69,8 @@ let bytesCopyOut (src: KPtr) (n: int<bytes>) : byte[] =
 // ---- shared: per-CPU blocks and the CPU index ----
 // Raw runtime area, established before the scheduler starts.
 //   page 0: +0 lock, +8 CPUs registered, +16 memory-pressure epoch,
-//           +24 idle wake enabled, +64 wake IPI counter and null waiter,
+//           +24 idle wake enabled, +32 sole CPU's LAPIC id + 1 or 0 = read the
+//           LAPIC (spinLapicId), +64 wake IPI counter and null waiter,
 //           +256..+511 LAPIC id -> index + 1, +512..+527 index -> LAPIC id,
 //           +528..+543 index -> 1 while that CPU runs the OS exception
 //           handlers in xAPIC mode (rtPanicPeerSet),
@@ -103,8 +104,9 @@ let rtUnlock (a: KPtr) =
     kWr64 a 0<bytes> 0L
     spinDepthDelta -1L
 
-/// LAPIC id of this CPU (xAPIC MMIO; proc.fs keeps the LAPIC in xAPIC mode).
-let rtLapicId () : int = (Raw.rd32 0xFEE00020L >>> 24) &&& 0xFF
+/// LAPIC id of this CPU (xAPIC MMIO; proc.fs keeps the LAPIC in xAPIC mode),
+/// cached only on a one-vCPU native guest (rtConsoleInit).
+let rtLapicId () : int = spinLapicId ()
 
 /// Register the BSP first, then reserve AP indices before sending their SIPIs.
 [<NoPreempt>]
@@ -123,6 +125,9 @@ let cpuIndexFor (id: int) : int =
                 if n >= rtMaxCpus then
                     rtUnlock a
                     failwith "rt: CPU table full"
+                // A second CPU must never see the BSP's cached id: drop it
+                // before publishing the index, so before any SIPI.
+                if n > 0 then kWr32 a 32<bytes> 0
                 kWr8 a ((512 + n) * 1<bytes>) id
                 kWr8 a ((256 + id) * 1<bytes>) (n + 1)
                 kWr64 a 8<bytes> (int64 (n + 1))
@@ -641,6 +646,12 @@ let rtConsoleInit () =
     putcCpuIndices <- kAdd (rtAreaGet ()) 256<bytes>
     // Boot CPU, after procInit: its IDT is loaded and it holds index 0.
     rtPanicPeerSet 0 true
+    // The native boot ABI fixes the vCPU count at +0xB8 (bootNativeFault) and has
+    // no AP path. A CPU count of one alone proves nothing: firmware boots also
+    // have one registered here, before their APs start.
+    let a = rtAreaGet ()
+    if bootNative () && rtBootRd 0xB8L = 1L && kRd64 a 8<bytes> = 1L then
+        kWr32 a 32<bytes> (kRd8 a 512<bytes> + 1)
 /// Scheduler view (proc.fs): a pid that switchFromIdle may run.
 let rtProcRunnable (pid: Pid) : bool =
     let p = int pid
