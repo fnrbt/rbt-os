@@ -17,7 +17,8 @@ HEADER = struct.Struct('<II')  # File count, zero.
 RECORD = struct.Struct('<IIII96s')  # Offset, size, image RVA, zero, UTF-16 name.
 NAME_MAX = 96 // 2 - 1  # The name's 48 units include the terminator.
 # RBT_SXS_MEDIA in volume.h: this header, then one RECORD per manifest. It is not
-# in the directory. pack.py puts it in the inventory, only for RBT_NT_SXS_PROBE.
+# in the directory. pack.py puts it in the inventory, only for RBT_NT_SXS_PROBE or
+# RBT_NT_SXS_COMMON_CONTROLS.
 SXS_HEADER = struct.Struct('<IIII')  # Magic, manifest count, comctl32.dll's index, zero.
 SXS_MAGIC = 0x31535853  # "SXS1"
 SXS_COUNT = 2

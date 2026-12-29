@@ -718,10 +718,14 @@ def _strip_desktop_extra(cache, source, target):
     subprocess.run([desktop_objcopy(cache), '--strip-debug', source, target], check=True)
 
 
-# RBT_NT_SXS_PROBE=1 is for tests only. It publishes the pinned comctl32.dll and
-# its two manifests side by side, to sxs_probe.sh's own program and no other.
+# The side-by-side provider is the pinned comctl32.dll and its two manifests. An
+# sxs argument is None, or the one setting that requested the provider:
+# RBT_NT_SXS_PROBE=1 is for tests only, and admits sxs_probe.sh's own program and
+# no other. RBT_NT_SXS_COMMON_CONTROLS=1 admits the one program of RBT_NT_APP.
+SXS_PROBE, SXS_COMMON_CONTROLS = 'RBT_NT_SXS_PROBE', 'RBT_NT_SXS_COMMON_CONTROLS'
 SXS_ID, SXS_LABEL, SXS_EXE = 'org.rbt.sxsprobe', 'SxS Probe', 'sxsprobe.exe'
 SXS_IMAGE, SXS_IMAGE_RVA = 'comctl32.dll', 0x2b00000  # As in volume.c and volume.h.
+SXS_ARTIFACT = 'dll/win32/comctl32/comctl32.dll'
 SXS_IMAGE_SHA256 = '8588d3a512ca3c0d1dc8f534579d049378f0db2938221d17d8e47b867b16a37c'  # Before stripping.
 SXS_SOURCE = 'src/dll/win32/comctl32'
 SXS_MANIFESTS = (
@@ -732,10 +736,28 @@ SXS_MANIFESTS = (
 )
 
 
-def _check_sxs_selection(selections):
-    """Require sxs_probe.sh's package, without DLLs, data or any other option."""
+def _check_sxs_split():
+    """Require the desktop split's client images, without the capability DLL."""
+    if (os.getenv('RBT_NT_DESKTOP_SPLIT') != '1' or CAPDLLS
+            or os.getenv('NT_CAPDLLS', '') not in ('', '0')):
+        raise ValueError('side-by-side provider: requires RBT_NT_DESKTOP_SPLIT=1 without NT_CAPDLLS')
+
+
+def _check_sxs_selection(sxs, selections):
+    """Require the selection that the requesting setting admits.
+
+    For the probe that is sxs_probe.sh's package, without DLLs, data or any other
+    option. Otherwise it is any one program that RBT_NT_APP selects.
+    """
     from app import SYSTEM, External, package_manifest
 
+    if sxs == SXS_COMMON_CONTROLS:
+        _check_sxs_split()
+        if len(selections) != 1 or selections[0].package:
+            raise ValueError(f'{SXS_COMMON_CONTROLS}=1 allows only one program, selected by RBT_NT_APP')
+        return
+    if sxs != SXS_PROBE:
+        raise ValueError(f'unknown side-by-side request: {sxs!r}')
     path = os.getenv('RBT_NT_PACKAGE')
     manifest = package_manifest(path) if path else None
     if (manifest is None
@@ -754,11 +776,67 @@ def _build_sxs_probe(cache):
 
 
 def _read_pinned(path, digest, size=None):
-    """Read a file once and return its bytes, which must be the pinned ones."""
-    raw = path.read_bytes()
+    """Read a regular file once and return its bytes, which must be the pinned ones."""
+    # Never block on a FIFO.
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError(f'{path}: not a regular file')
+        raw = file.read()
     if size not in (None, len(raw)) or hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f'{path}: not the pinned file')
     return raw
+
+
+def _resolve_sxs(root, relative):
+    """Resolve an input's path. The root may be a symlink, but nothing below it."""
+    path = Path(os.path.realpath(root / relative, strict=True))
+    if path != Path(os.path.realpath(root, strict=True)) / relative:
+        raise ValueError(f'{root / relative}: leads out of its place in {root}')
+    return path
+
+
+def _sxs_source(cache, extras):
+    """Return the DLL's path from _desktop_extras, where nothing else may have its name or image.
+
+    The path is checked but not resolved, so that it still equals the one in extras.
+    """
+    client = client_out(cache)
+    source = client / SXS_ARTIFACT
+    placed = [(path, base) for path, base in extras
+              if path.name.casefold() == SXS_IMAGE or base == BASE + SXS_IMAGE_RVA]
+    supplied = [path for path in desktop_providers(cache) if path.name.casefold() == SXS_IMAGE]
+    if placed != [(source, BASE + SXS_IMAGE_RVA)] or supplied != [source]:
+        raise ValueError(f'side-by-side provider: {source} must be the only {SXS_IMAGE} and '
+                         f'the only image at RVA {SXS_IMAGE_RVA:#x}')
+    _resolve_sxs(client, SXS_ARTIFACT)
+    return source
+
+
+def _read_sxs_manifests(cache):
+    """Read each pinned manifest once. Return their resolved paths, bytes and digests in order."""
+    manifests = []
+    for name, size, digest in SXS_MANIFESTS:
+        path = _resolve_sxs(cache, f'{SXS_SOURCE}/{name}')
+        manifests.append((path, _read_pinned(path, digest, size), digest))
+    return manifests
+
+
+def common_controls_profile(cache: Path) -> dict:
+    """Check the inputs of RBT_NT_SXS_COMMON_CONTROLS=1 in the cache and describe them.
+
+    This is for a check before a launch. It needs RBT_NT_DESKTOP_SPLIT=1 but no
+    selected program, and it grants nothing: the packer checks everything again.
+    Any missing or different input raises OSError or ValueError.
+    """
+    _check_sxs_split()
+    # Without NT_CAPDLLS the split takes no DLL from the engine's own output.
+    source = _sxs_source(cache, _desktop_extras(cache / 'out', client_out(cache).with_name('out')))
+    image = Path(os.path.realpath(source, strict=True))
+    _read_pinned(image, SXS_IMAGE_SHA256)
+    # The fourth part of a manifest's name is its assembly version.
+    assemblies = {path.name.split('_')[3]: {'manifest': str(path), 'sha256': digest}
+                  for path, _, digest in _read_sxs_manifests(cache)}
+    return {'image': str(image), 'sha256': SXS_IMAGE_SHA256, 'rva': SXS_IMAGE_RVA, 'assemblies': assemblies}
 
 
 def _stage_sxs_image(cache, source, stage):
@@ -776,30 +854,30 @@ def _find_sxs_image(media, pages):
         offset, size, rva, reserved, encoded = record
         # _pack_raw_file puts each file on the page after the last one.
         if reserved or offset != end or not 0 < size <= ENGINE_FILES_END - offset:
-            raise ValueError(f'side-by-side probe: invalid boot file record {i}')
+            raise ValueError(f'side-by-side provider: invalid boot file record {i}')
         end = (offset + size + PAGE - 1) & -PAGE
         name = encoded.decode('utf-16le', 'replace').partition('\0')[0]
         if name.casefold() == SXS_IMAGE or rva == SXS_IMAGE_RVA:
             found.append((i, record))
     if len(found) != 1:
-        raise ValueError(f'side-by-side probe: need one {SXS_IMAGE} record, not {len(found)}')
+        raise ValueError(f'side-by-side provider: need one {SXS_IMAGE} record, not {len(found)}')
     (index, (offset, size, rva, _, encoded)), = found
     if rva != SXS_IMAGE_RVA or encoded != SXS_IMAGE.encode('utf-16le').ljust(96, b'\0'):
-        raise ValueError(f'side-by-side probe: the {SXS_IMAGE} record has another name or image')
+        raise ValueError(f'side-by-side provider: the {SXS_IMAGE} record has another name or image')
 
     chunks = [pages.get(at, (0, b'')) for at in range(offset, offset + size, PAGE)]
     kind, mapped = pages.get(rva, (0, b''))
     if kind != 1 or len(mapped) != PAGE or any(kind != 1 or len(data) != PAGE for kind, data in chunks):
-        raise ValueError(f'side-by-side probe: {SXS_IMAGE} is not mapped read-only')
+        raise ValueError(f'side-by-side provider: {SXS_IMAGE} is not mapped read-only')
     # The image's headers are the file's, except for the base that _layout_native sets.
     header = bytearray(chunks[0][1])
     at, = struct.unpack_from('<I', header, 0x3c)
     if header[:2] != b'MZ' or at > PAGE - 88 or header[at:at + 4] != b'PE\0\0':
-        raise ValueError(f'side-by-side probe: {SXS_IMAGE} is not a PE file')
+        raise ValueError(f'side-by-side provider: {SXS_IMAGE} is not a PE file')
     struct.pack_into('<Q', header, at + 48, BASE + rva)
     length, = struct.unpack_from('<I', header, at + 84)  # SizeOfHeaders.
     if not at + 88 <= length <= min(size, PAGE) or header[:length] != mapped[:length]:
-        raise ValueError(f'side-by-side probe: the image at RVA {rva:#x} is not the boot file {SXS_IMAGE}')
+        raise ValueError(f'side-by-side provider: the image at RVA {rva:#x} is not the boot file {SXS_IMAGE}')
     return index, end
 
 
@@ -816,9 +894,7 @@ def _map_sxs(media, pages, manifests):
 
 def pack_sxs(cache, media, pages):
     """Add the pinned manifests to a volume that pack_native packed with sxs."""
-    manifests = [(name, _read_pinned(cache / SXS_SOURCE / name, digest, size))
-                 for name, size, digest in SXS_MANIFESTS]
-    return _map_sxs(media, pages, manifests)
+    return _map_sxs(media, pages, [(path.name, raw) for path, raw, _ in _read_sxs_manifests(cache)])
 
 
 def _check_independent(external, records):
@@ -831,14 +907,17 @@ def _check_independent(external, records):
                     raise ValueError(f'{name}: imports from the external program {provider}')
 
 
-def _stage_gui(out, stage, session_image, desktop_out, sources, reserved=(), trusted=None):
+def _stage_gui(out, stage, session_image, desktop_out, sources, reserved=(), sxs=None):
     """Return the system DLL names, external names in source order and image records.
 
-    trusted is the side-by-side probe's expected bytes, only for RBT_NT_SXS_PROBE.
+    With sxs, comctl32.dll must be the pinned one. _check_sxs_selection must have
+    admitted the sources.
     """
     # Stage the same NTDLL that pack.py's bind_client maps. out is CACHE/out.
     cache = out.parent
     client = client_out(cache)
+    # Only the probe has expected bytes. An ordinary program is the caller's own.
+    trusted = _build_sxs_probe(cache) if sxs == SXS_PROBE else None
     for source in (ntdll_path(cache), client / CSRSS):
         copyfile(source, stage / source.name)
 
@@ -884,11 +963,13 @@ def _stage_gui(out, stage, session_image, desktop_out, sources, reserved=(), tru
         roots += (logon.name, KBDUS)
         artifacts += (logon.name, KBDUS)
         files.append(KBDUS)
-        for source, address in _desktop_extras(out, desktop_out):
+        extras = _desktop_extras(out, desktop_out)
+        pinned = _sxs_source(cache, extras) if sxs is not None else None
+        for source, address in extras:
             name = source.name
             if name == CAP_DLL:
                 _stage_cap_dll(source, stage / name)
-            elif trusted is not None and name == SXS_IMAGE:
+            elif source == pinned:
                 _stage_sxs_image(cache, source, stage)
             else:
                 _strip_desktop_extra(cache, source, stage / name)
@@ -934,15 +1015,15 @@ def desktop_external_capacity() -> int:
     return MEDIA_FILE_MAX - _fixed_file_count(True, True, launches=1)
 
 
-def _pack_gui(cache, out, pages, gui_entry, session_image, desktop_out, sxs=False):
+def _pack_gui(cache, out, pages, gui_entry, session_image, desktop_out, sxs=None):
     from app import LAUNCH_FILE, PEER_FILE, external_selections, launch_record
     from veneers import bind_services
 
     # Read the settings once, so the launch records describe these very files.
     # Only RBT_NT_DOMAIN_PROOF selects two programs, and then nothing else.
     selections = external_selections()
-    if sxs:
-        _check_sxs_selection(selections)
+    if sxs is not None:
+        _check_sxs_selection(sxs, selections)
     proof = len(selections) > 1
     if proof and (len(selections) != 2 or any(len(item.images) != 1 or item.data for item in selections)):
         raise ValueError('RBT_NT_DOMAIN_PROOF requires two programs without DLLs or data')
@@ -956,11 +1037,10 @@ def _pack_gui(cache, out, pages, gui_entry, session_image, desktop_out, sxs=Fals
                                len(selections)) + len(sources) + len(data_files))
     if count > MEDIA_FILE_MAX:
         raise ValueError(f'{count} boot volume files exceed the limit of {MEDIA_FILE_MAX}')
-    trusted = _build_sxs_probe(cache) if sxs else None
     with TemporaryDirectory(prefix='.native-', dir=Path.cwd()) as directory:
         stage = Path(directory)
         files, external, records = _stage_gui(out, stage, session_image, desktop_out, sources,
-                                              (PEER_FILE,) if proof else (), trusted)
+                                              (PEER_FILE,) if proof else (), sxs)
         if proof:
             _check_independent(external, records)
         _check_data(data_files, records)
@@ -1070,13 +1150,14 @@ def _pack_probe(out, pages, probe):
 
 
 def pack_native(cache, pages, csr=False, gui_entry=None, session_image=None, desktop_out=None, probe=None,
-                sxs=False):
+                sxs=None):
     """Pack native startup images and return the used RBT_MEDIA bytes.
 
-    sxs admits only the side-by-side probe. The caller must then call pack_sxs.
+    sxs is SXS_PROBE or SXS_COMMON_CONTROLS to use the side-by-side provider.
+    The caller must then call pack_sxs.
     """
-    if sxs and (gui_entry is None or desktop_out is None):
-        raise ValueError('the side-by-side probe requires the desktop profile')
+    if sxs is not None and (gui_entry is None or desktop_out is None):
+        raise ValueError('the side-by-side provider requires the desktop profile')
     if session_image is not None:
         if not csr or gui_entry is None:
             raise ValueError('a session image requires the GUI CSR profile')

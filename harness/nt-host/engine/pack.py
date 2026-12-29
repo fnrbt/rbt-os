@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 import bootmedia
 from closure import plan_closure
-from native import ntdll_path, pack_native, pack_sxs
+from native import SXS_COMMON_CONTROLS, SXS_PROBE, ntdll_path, pack_native, pack_sxs
 from compose import (BASE, ENGINE_FILES, ENGINE_FILES_END, ENGINE_IMAGE_END, ENGINE_IMAGE_START, PAGE,
                      NLS_INPUTS, emit, link, layout)
 
@@ -373,9 +373,11 @@ def launch_units(media, pages):
 
 def pack(cache, out, work, profile):
     # build.sh checks these too, but this file can also be run directly.
-    for name in ('RBT_NT_SPLIT', 'RBT_NT_DESKTOP_SPLIT', 'RBT_NT_SXS_PROBE'):
+    for name in ('RBT_NT_SPLIT', 'RBT_NT_DESKTOP_SPLIT', SXS_PROBE):
         if os.getenv(name, '') not in ('', '0', '1'):
             raise ValueError(f'{name} must be 0 or 1, not {os.environ[name]!r}')
+    if os.getenv(SXS_COMMON_CONTROLS, '0') not in ('0', '1'):  # Not even empty.
+        raise ValueError(f'{SXS_COMMON_CONTROLS} must be 0 or 1, not {os.environ[SXS_COMMON_CONTROLS]!r}')
     split = os.getenv('RBT_NT_SPLIT') == '1'
     desktop_split = os.getenv('RBT_NT_DESKTOP_SPLIT') == '1'
     # app.py rejects both together. One engine.pages holds one program, or two
@@ -395,12 +397,23 @@ def pack(cache, out, work, profile):
     if proof and not (desktop_split and os.getenv('RBT_NT_PACKAGE')):
         raise ValueError('RBT_NT_DOMAIN_PROOF requires RBT_NT_PACKAGE, --desktop, RBT_NT_SPLIT=1 and '
                          'RBT_NT_DESKTOP_SPLIT=1')
+    # At most one setting may request the side-by-side provider.
+    requests = [name for name in (SXS_PROBE, SXS_COMMON_CONTROLS) if os.getenv(name) == '1']
+    if len(requests) > 1:
+        raise ValueError(f'{SXS_PROBE}=1 and {SXS_COMMON_CONTROLS}=1 are mutually exclusive')
+    sxs = requests[0] if requests else None
+    capdlls = os.getenv('NT_CAPDLLS', '') not in ('', '0')
     # For tests only. native.py admits just the one probe package, checked byte for byte.
-    sxs = os.getenv('RBT_NT_SXS_PROBE') == '1'
-    if sxs and (not desktop_split or not os.getenv('RBT_NT_PACKAGE') or proof
-                or os.getenv('NT_CAPDLLS', '') not in ('', '0')):
+    if sxs == SXS_PROBE and (not desktop_split or not os.getenv('RBT_NT_PACKAGE') or proof or capdlls):
         raise ValueError('RBT_NT_SXS_PROBE=1 requires RBT_NT_PACKAGE, --desktop, RBT_NT_SPLIT=1 and '
                          'RBT_NT_DESKTOP_SPLIT=1, without RBT_NT_DOMAIN_PROOF or NT_CAPDLLS')
+    # For any one program of RBT_NT_APP. Nothing about the program itself requests this.
+    if sxs == SXS_COMMON_CONTROLS and (
+            not desktop_split or not os.getenv('RBT_NT_APP') or os.getenv('RBT_NT_PACKAGE') or proof
+            or capdlls or os.getenv('NT_PUZZLES', '') not in ('', '0')):
+        raise ValueError('RBT_NT_SXS_COMMON_CONTROLS=1 requires RBT_NT_APP, --desktop, RBT_NT_SPLIT=1 and '
+                         'RBT_NT_DESKTOP_SPLIT=1, without RBT_NT_PACKAGE, RBT_NT_DOMAIN_PROOF, '
+                         'NT_CAPDLLS or NT_PUZZLES')
     # The desktop split runs the external program, not the probe.
     probe = Path(os.environ['RBT_NT_PROBE']).resolve(strict=True) if split and not desktop_split else None
     bridge = Path('user/components/bridge.S').resolve()
@@ -427,7 +440,7 @@ def pack(cache, out, work, profile):
                             session_image=out / 'base/system/smss/smss.exe' if session else None,
                             desktop_out=out if session == 2 else None, probe=probe, sxs=sxs)
         launch_inputs(cache, images, pages, stage, media, session,
-                      pack_sxs(cache, media, pages) if sxs else b'')
+                      pack_sxs(cache, media, pages) if sxs is not None else b'')
         launches = launch_units(media, pages) if proof else None
 
         obj = stage / 'bridge.o'

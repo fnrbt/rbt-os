@@ -5,6 +5,7 @@ PYTHONPATH=CACHE/pefile.whl python3 -B harness/nt-host/engine/test_bootmedia.py
 Only the pefile module is needed, not an engine build or the stock images.
 """
 from contextlib import chdir, redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -143,7 +144,7 @@ class BootMediaTests(unittest.TestCase):
         path = self.root / 'app.json'
         good = {'id': 'org.rbt.sxsprobe', 'label': 'SxS Probe', 'exe': 'sxsprobe.exe', 'noninteractive': True}
 
-        def pack(sxs=True, settings=None, **changes):
+        def pack(sxs=native.SXS_PROBE, settings=None, **changes):
             path.write_text(json.dumps({**good, **changes}), encoding='utf-8')
             with mock.patch.dict(os.environ, {'RBT_NT_PACKAGE': str(path)} if settings is None else settings):
                 native._pack_gui(missing, missing / 'out', {}, gui_entry=0, session_image=missing / 'smss.exe',
@@ -154,7 +155,7 @@ class BootMediaTests(unittest.TestCase):
             pack()
         # The same package is an ordinary one without the opt-in.
         with self.assertRaises(FileNotFoundError):
-            pack(sxs=False)
+            pack(sxs=None)
         for changes in ({'id': 'org.rbt.sxsprobe2'}, {'label': 'SxS probe'}, {'exe': 'SXSPROBE.exe'},
                         {'exe': 'other.exe'}, {'noninteractive': False}, {'args': 'x'}, {'cwd': 'C:\\'},
                         {'dlls': ['private.dll']}, {'data': ['data.bin']}, {'dialogs': 'private'},
@@ -164,6 +165,112 @@ class BootMediaTests(unittest.TestCase):
             with (self.subTest(changes=changes),
                   self.assertRaisesRegex(ValueError, 'RBT_NT_SXS_PROBE=1 allows only')):
                 pack(**changes)
+
+    def test_common_controls_opt_in(self):
+        """A malformed, misplaced or mixed request fails before anything is written."""
+        work = self.root / 'work'
+        split = {'RBT_NT_SPLIT': '1', 'RBT_NT_DESKTOP_SPLIT': '1'}
+        app = {**split, 'RBT_NT_APP': '/app.exe'}
+        package = {**split, 'RBT_NT_PACKAGE': '/app.json'}
+        requires = 'RBT_NT_SXS_COMMON_CONTROLS=1 requires'
+        for value, settings, profile, message in (
+                *((value, app, '--desktop', 'RBT_NT_SXS_COMMON_CONTROLS must be 0 or 1')
+                  for value in ('', '2', '01', ' 1', 'yes')),
+                ('1', {}, None, requires),
+                ('1', {}, '--desktop', requires),
+                ('1', {'RBT_NT_APP': '/app.exe'}, '--desktop', 'RBT_NT_APP and RBT_NT_PACKAGE require'),
+                ('1', package, '--desktop', requires),
+                ('1', {**package, 'RBT_NT_APP': '/app.exe'}, '--desktop', requires),
+                ('1', {**package, 'RBT_NT_DOMAIN_PROOF': '/b.json'}, '--desktop', requires),
+                ('1', {**app, 'RBT_NT_DOMAIN_PROOF': '/b.json'}, '--desktop', 'RBT_NT_DOMAIN_PROOF requires'),
+                ('1', {**app, 'NT_CAPDLLS': '1'}, '--desktop', requires),
+                ('1', {**app, 'NT_PUZZLES': '1'}, '--desktop', requires),
+                ('1', {**app, 'RBT_NT_SXS_PROBE': '2'}, '--desktop', 'RBT_NT_SXS_PROBE must be 0 or 1'),
+                *(('1', {**settings, 'RBT_NT_SXS_PROBE': '1'}, '--desktop', 'mutually exclusive')
+                  for settings in (app, package)),
+                ('0', {**app, 'RBT_NT_SXS_PROBE': '1'}, '--desktop', 'RBT_NT_SXS_PROBE=1 requires')):
+            with (self.subTest(value=value, settings=settings, profile=profile),
+                  mock.patch.dict(os.environ, {**settings, 'RBT_NT_SXS_COMMON_CONTROLS': value}),
+                  self.assertRaisesRegex(ValueError, message)):
+                packer.pack(self.root / 'cache', self.root / 'out', work, profile)
+        self.assertFalse(work.exists())
+
+    def test_common_controls_selection(self):
+        """native.py itself admits only a program of RBT_NT_APP, in the desktop split."""
+        self.enterContext(mock.patch.object(native, 'CAPDLLS', False))
+        missing = self.root / 'missing'
+        for name in ('sxsprobe.exe', 'private.dll', 'data.bin', 'COMCTL32.DLL'):
+            (self.root / name).write_bytes(b'MZ')
+        path = self.root / 'app.json'
+        path.write_text(json.dumps({'id': 'org.rbt.sxsprobe', 'label': 'SxS Probe', 'exe': 'sxsprobe.exe',
+                                    'noninteractive': True}), encoding='utf-8')
+        split = {'RBT_NT_DESKTOP_SPLIT': '1', 'RBT_ENGINE_CACHE': str(self.root / 'engine')}
+        app = {**split, 'RBT_NT_APP': str(self.root / 'sxsprobe.exe')}
+
+        def pack(settings, sxs=native.SXS_COMMON_CONTROLS):
+            with mock.patch.dict(os.environ, settings):
+                native._pack_gui(missing, missing / 'out', {}, gui_entry=0, session_image=missing / 'smss.exe',
+                                 desktop_out=missing / 'desktop', sxs=sxs)
+
+        # An ordinary selection gets as far as the first system image.
+        with self.assertRaises(FileNotFoundError):
+            pack({**app, 'RBT_NT_DLLS': str(self.root / 'private.dll'), 'RBT_NT_DATA': str(self.root / 'data.bin'),
+                  'RBT_NT_ARGS': 'x', 'RBT_NT_CWD': 'C:\\'})
+        for settings, message in (
+                (split, 'allows only one program'),
+                ({**split, 'RBT_NT_PACKAGE': str(path)}, 'allows only one program'),
+                ({**app, 'RBT_NT_DESKTOP_SPLIT': '0'}, 'requires RBT_NT_DESKTOP_SPLIT=1')):
+            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, message):
+                pack(settings)
+        # Not even the probe's own program passes for its package.
+        with self.assertRaisesRegex(ValueError, 'RBT_NT_SXS_PROBE=1 allows only'):
+            pack(app, native.SXS_PROBE)
+        with self.assertRaisesRegex(ValueError, 'unknown side-by-side request'):
+            pack(app, True)
+        # A private DLL cannot take the provider's place.
+        with self.assertRaisesRegex(ValueError, 'collides'):
+            native._stage_external((self.root / 'COMCTL32.DLL',), self.root, ('comctl32.dll',))
+
+    def test_common_controls_profile(self):
+        """The static check has no substitute for a missing, changed or misplaced provider."""
+        self.enterContext(mock.patch.object(native, 'CAPDLLS', False))
+        os.environ.update(RBT_NT_DESKTOP_SPLIT='1', RBT_ENGINE_CACHE=str(self.root / 'engine'))
+        artifact, base = 'dll/win32/comctl32/comctl32.dll', native.BASE + COMCTL_RVA
+        stock, image = self.root / 'out' / artifact, self.root / 'engine/client-amd64' / artifact
+        for file in (stock, image):
+            file.parent.mkdir(parents=True)
+        stock.write_bytes(comctl())
+        with self.assertRaises(FileNotFoundError):
+            native.common_controls_profile(self.root)
+        image.symlink_to(stock)
+        with self.assertRaisesRegex(ValueError, 'leads out of its place'):
+            native.common_controls_profile(self.root)
+        image.unlink()
+        image.write_bytes(comctl())
+        with self.assertRaisesRegex(ValueError, 'not the pinned file'):
+            native.common_controls_profile(self.root)
+
+        for settings in ({'RBT_NT_DESKTOP_SPLIT': ''}, {'RBT_NT_DESKTOP_SPLIT': '0'}, {'NT_CAPDLLS': '1'}):
+            with (self.subTest(settings=settings), mock.patch.dict(os.environ, settings),
+                  self.assertRaisesRegex(ValueError, 'requires RBT_NT_DESKTOP_SPLIT=1 without NT_CAPDLLS')):
+                native.common_controls_profile(self.root)
+        with (mock.patch.object(native, 'CAPDLLS', True),
+              self.assertRaisesRegex(ValueError, 'without NT_CAPDLLS')):
+            native.common_controls_profile(self.root)
+
+        for label, extras in (
+                ('missing', {}),
+                ('other image', {artifact: base + 0x10000}),
+                ('other case', {'dll/win32/comctl32/ComCtl32.dll': base}),
+                ('other directory', {'dll/win32/other/comctl32.dll': base}),
+                ('alias', {artifact: base, 'dll/win32/other/COMCTL32.DLL': base + 0x100000}),
+                ('shared image', {artifact: base, 'dll/win32/other/other.dll': base})):
+            with (self.subTest(label), mock.patch.dict(native.DESKTOP_EXTRAS, extras, clear=True),
+                  self.assertRaisesRegex(ValueError, 'must be the only')):
+                native.common_controls_profile(self.root)
+        with (mock.patch.object(native, 'GUI_ARTIFACTS', (*native.GUI_ARTIFACTS, 'other/comctl32.dll')),
+              self.assertRaisesRegex(ValueError, 'must be the only')):
+            native.common_controls_profile(self.root)
 
     def test_sxs_inputs(self):
         """Every input must be the pinned or trusted one. None has a substitute."""
@@ -195,6 +302,81 @@ class BootMediaTests(unittest.TestCase):
             name = f'amd64_microsoft.windows.common-controls_6595b64144ccf1df_{version}.2600.2982_none_deadbeef'
             (folder / f'{name}.manifest').write_bytes(b' ' * size)
         with self.assertRaisesRegex(ValueError, 'not the pinned file'):
+            native.pack_sxs(self.root, directory(records), pages)
+        self.assertEqual(pages, before)
+
+    def test_sxs_containment(self):
+        """The roots may be symlinks. Below them one is refused, even if it leads to the pinned bytes."""
+        def digest(raw):
+            return hashlib.sha256(raw).hexdigest()
+
+        manifests = [(f'amd64_name_key_{version}_none.manifest', raw)
+                     for version, raw in (('5.82', b'five'), ('6.0', b'six'))]
+        self.enterContext(mock.patch.object(native, 'CAPDLLS', False))
+        self.enterContext(mock.patch.object(native, 'SXS_IMAGE_SHA256', digest(comctl())))
+        self.enterContext(mock.patch.object(native, 'SXS_MANIFESTS', tuple(
+            (name, len(raw), digest(raw)) for name, raw in manifests)))
+        os.environ.update(RBT_NT_DESKTOP_SPLIT='1', RBT_ENGINE_CACHE='engine')
+
+        artifact = 'dll/win32/comctl32/comctl32.dll'
+        image = self.root / 'real-engine/client-amd64' / artifact
+        folder = self.root / 'real-cache/src/dll/win32/comctl32'
+        for parent in (image.parent, folder):
+            parent.mkdir(parents=True)
+        image.write_bytes(comctl())
+        for name, raw in manifests:
+            (folder / name).write_bytes(raw)
+        cache, engine = Path('cache'), Path('engine')
+        cache.symlink_to('real-cache')
+        engine.symlink_to('real-engine')
+
+        # The packer compares this path with those of the extras to stage the pinned DLL.
+        extras = native._desktop_extras(cache / 'out', engine / 'out')
+        source = native._sxs_source(cache, extras)
+        self.assertEqual(source, engine / 'client-amd64' / artifact)
+        self.assertIn(source, [path for path, _ in extras])
+        profile = native.common_controls_profile(cache)
+        self.assertEqual(profile['image'], str(image))
+        self.assertEqual([item['manifest'] for item in profile['assemblies'].values()],
+                         [str(folder / name) for name, _ in manifests])
+        records, pages, _ = sxs_volume()
+        native.pack_sxs(cache, directory(records), pages)
+
+        records, pages, _ = sxs_volume()
+        before = dict(pages)
+        elsewhere = self.root / 'elsewhere'
+        for path, check in (
+                (image, lambda: native._sxs_source(cache, extras)),
+                (folder / manifests[0][0], lambda: native.pack_sxs(cache, directory(records), pages)),
+                (folder, lambda: native.pack_sxs(cache, directory(records), pages))):
+            with self.subTest(path=path):
+                path.rename(elsewhere)
+                path.symlink_to(elsewhere)
+                with (mock.patch.object(native, '_read_pinned') as read,
+                      self.assertRaisesRegex(ValueError, 'leads out of its place')):
+                    check()
+                read.assert_not_called()
+                with self.assertRaisesRegex(ValueError, 'leads out of its place'):
+                    native.common_controls_profile(cache)
+                path.unlink()
+                elsewhere.rename(path)
+        self.assertEqual(pages, before)
+
+    def test_sxs_nonregular_inputs(self):
+        """A FIFO in an input's place is refused without waiting for a writer."""
+        source = self.root / 'comctl32.dll'
+        manifest = self.root / native.SXS_SOURCE / native.SXS_MANIFESTS[0][0]
+        manifest.parent.mkdir(parents=True)
+        for path in (source, manifest):
+            os.mkfifo(path)
+        stage = self.root / 'stage'
+        stage.mkdir()
+        with self.assertRaisesRegex(ValueError, 'not a regular file'):
+            native._stage_sxs_image(self.root, source, stage)
+        self.assertEqual(list(stage.iterdir()), [])
+        records, pages, _ = sxs_volume()
+        before = dict(pages)
+        with self.assertRaisesRegex(ValueError, 'not a regular file'):
             native.pack_sxs(self.root, directory(records), pages)
         self.assertEqual(pages, before)
 
