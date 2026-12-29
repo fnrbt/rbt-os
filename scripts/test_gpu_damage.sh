@@ -10,7 +10,8 @@ printf '#load "%s"\n' "$PWD/lib/protocols/Wire.fs" "$PWD/lib/protocols/Graphics.
     "$PWD/services/graphics/composit_image.fs" "$PWD/lib/protocols/SceneClient.fs" \
     "$PWD/lib/protocols/LeaseClient.fs" "$PWD/lib/protocols/FrameClient.fs" "$PWD/lib/protocols/Presentation.fs" \
     "$PWD/../rbt-composit/src/Motion.fs" "$PWD/../rbt-composit/src/PrismLayout.fs" \
-    "$PWD/lib/graphics/RelativePointer.fs"
+    "$PWD/lib/graphics/RelativePointer.fs" "$PWD/drivers/input/touchscreen.fs" \
+    "$PWD/lib/graphics/TouchSeat.fs" "$PWD/services/input/SourceSeat.fs" "$PWD/services/input/SeatClient.fs"
 cat <<'FS'
 [<Measure>] type bytes
 type KPtr = int
@@ -34,6 +35,10 @@ let pageAllocK () =
     let page = next
     next <- next + int pageBytes
     page
+// Give back the storage since a mark, as clear as new. Its users must be gone.
+let reclaim mark =
+    kZero mark ((next - mark) * 1<bytes>)
+    next <- mark
 let intelModeW = 1920
 let intelModeH = 1080
 let gpuFbWidth = intelModeW
@@ -155,6 +160,13 @@ let mutable clockMs = 0L
 let nowUs () = clockMs * 1000L<us>
 let deadlineInMs (delay: int64<ms>) : Deadline = clockMs + int64 delay
 let deadlinePassed (deadline: Deadline) = clockMs >= deadline
+let deadlineNever : Deadline = System.Int64.MaxValue
+let deadlineEarliest (a: Deadline) (b: Deadline) = min a b
+let deadlineAtUs (at: int64<us>) : Deadline = int64 at / 1000L
+let usToMsFloor (at: int64<us>) = int64 at / 1000L * 1L<ms>
+let nowMs () = usToMsFloor (nowUs ())
+let tscPerUs = 1
+let cycles () = clockMs * 1000L
 type SendEndpoint = int
 type RecvEndpoint = int
 type Event = Never | Always of int | BuffersChanged of int | EndpointWritable of int
@@ -298,7 +310,43 @@ cat <<'FS'
     let tryWait (lane: Port) (_: int) : struct (int * int) = struct (lane.Kind, lane.Result)
 FS
 sed -n '/^module NativeRender =/,/^    let connect /{ /^    let connect /!p; }' lib/graphics/WindowTransport.fs
-sed -n '/^let COMP_F_/p; /^let COMP_ST_/p' lib/protocols/comp_proto.fs
+sed -n '/^let COMP_F_OPAQUE /,$p' lib/protocols/comp_proto.fs | sed 's/; RawOverlay//'
+# The real frame geometry, hit tests and insets, for a theme of just these fields.
+cat <<'FS'
+// Records of the parent arrive through one page.
+let kStruct<'T when 'T: struct and 'T: (new: unit -> 'T) and 'T :> System.ValueType> (p: KPtr) : 'T =
+    System.Runtime.InteropServices.MemoryMarshal.Read<'T>(System.ReadOnlySpan<byte>(memory, p, 64))
+let inbox = pageAllocK ()
+let endpointReadRecord (_: RecvEndpoint) (target: KPtr) (length: int<bytes>) =
+    kCopy target inbox length
+    1
+module Theme =
+    type DecorationStyle = Tab | FullWidth | Amber | Slate | Neon | Motif | Wm2 | Prism | Sumi | Solstice | Spine
+    type Theme = { BorderWidth: int; TitleBarHeight: int; TabStyle: DecorationStyle; ButtonSize: int; WindowCornerRadius: float }
+    type Appearance = { Decoration: Theme }
+    // Its insets are 1, 28 and 1.
+    let framed = { BorderWidth = 1; TitleBarHeight = 27; TabStyle = Prism; ButtonSize = 14; WindowCornerRadius = 10.0 }
+    let spine = { framed with TitleBarHeight = 30; TabStyle = Spine }
+    let mutable current = framed
+    let defaultDecorationTheme () = current
+    let decorationGap () = 6
+    let isShowcase theme = theme.TabStyle = Prism || theme.TabStyle = Spine
+module Decor =
+FS
+sed -n '/^let ButtonSpacing /p; /^let ButtonMargin /p; /^type ButtonRect = /,/^let private defaultTabWidth /{ /^let private defaultTabWidth /!p; }
+/^let private defaultTabWidth /,/^\/\/\/ Calculate decoration geometry with explicit parameters$/p
+/^let clientOffsetForTheme /,/^\/\/\/ Calculate decoration geometry for a specific theme$/p
+/^let private frameAction /,/^let decorationHit /{ /^let decorationHit /!p; };/^let private wm2ResizeHandleHit /,/^\/\/\/ The host supplies fonts on demand/p' \
+    ../rbt-composit/src/WindowDecorations.fs | sed 's/Composit\.Shell\.Theme/Theme/g; s/^/    /'
+cat <<'FS'
+module Window =
+    open Decor
+    type Node = { Theme: Theme.Theme; Geometry: DecorationGeometry }
+    module ScenePolicy = Composit.ScenePolicy
+FS
+sed -n '/^let contains (node/,/^let hit node/p' ../rbt-composit/src/Desktop/Window.fs | sed 's/^/    /'
+sed -n '/^let themeInsets /,/^let frameInsets /p' lib/graphics/WindowPolicy.fs |
+    sed 's/Composit\.Shell\.Theme/Theme/g; s/Composit\.WindowDecorations/Decor/g'
 cat <<'FS'
 module RenderGuest =
     type Delegation = { mutable Leases: RenderLease[]; mutable Closed: bool }
@@ -308,7 +356,9 @@ cat <<'FS'
 // The production scene actor, its clients and the layout geometry.
 module WM = CompositImage
 module Server = SceneClient
+module Scene = Composit.ScenePolicy
 module PrismLayout = Composit.PrismLayout
+module PrismMotion = Composit.Motion
 FS
 # The scene format, the committed child, the parent and the release of a lease.
 sed -n 's/^type private /type /
@@ -323,18 +373,29 @@ type GpuServerPort =
     { Grant: Grant; CanPresentCandidates: bool; AppTitle: string; Marking: struct (string * string) option
       RenderApp: RenderGuest.Delegation option }
 type GpuServerClient = { Port: GpuServerPort; Render: RenderSession option }
-// The fields of the motion state which the extracted code uses.
-module PrismMotion =
-    type State = { mutable Live: bool; mutable Identity: int }
-    let create () = { Live = false; Identity = 0 }
-    let reset (m: State) = m.Live <- false
 type PrismOutput =
     { On: bool; mutable Reduced: bool; mutable Live: int; mutable Moving: int
       mutable LaunchHeld: int; mutable LaunchSent: int; mutable ConfigHeld: int; ConfigDue: Deadline[]
       mutable Retained: int; mutable Kick: bool
-      Identity: int[]; ShownX: int[]; ShownY: int[]
+      Identity: int[]; ShownX: int[]; ShownY: int[]; FromX: int[]; FromY: int[]
+      Workspaces: PrismLayout.Workspace[]; mutable Tiling: bool; Gap: int
       Windows: PrismLayout.Window[]; Motions: PrismMotion.State[]
-      mutable ClickSid: int; mutable Reflow: bool }
+      mutable NextFrame: Deadline; mutable SeenHidden: int
+      mutable DragMoved: bool; mutable DragFrom: PrismLayout.Bounds
+      mutable ClickSid: int; mutable ClickMs: int64; mutable Reflow: bool }
+// The managed shell is absent. A desktop may have a panel, whose calls are kept.
+module Shell =
+    type Layer = { mutable Invalid: bool }
+    let captures (_: Layer) (_: int) (_: int) = false
+    let dismiss (_: Layer) = ()
+    let panelMove (_: Layer) (_: int) (_: int) = ()
+    let panelButton (_: Layer) (_: int) (_: int) (_: bool) = false
+type HostedOverlayAction = OverlayNone
+type HostedOverlay =
+    { TopInset: unit -> int; PopupBounds: unit -> struct (int * int); Captures: int -> int -> bool
+      Move: int -> int -> bool; Button: int -> int -> bool -> HostedOverlayAction; Dismiss: unit -> bool }
+type GpuInputSource = { Index: int; mutable Pending: bool }
+type CursorSize = { W: int; H: int }
 // The tests choose their slots. Chrome is not drawn.
 let gpuSurfMax = 3
 let bufMaxBytes = 1 <<< 24
@@ -352,7 +413,13 @@ type GpuSurfaceState =
       Prism: PrismOutput; mutable Relative: RelativePointer.State; mutable WindowsChanged: bool
       mutable DragSid: int; mutable DragEdges: uint32; mutable NextSerial: int
       mutable Hidden: int; mutable SceneUploads: int; mutable SceneReuses: int; mutable Released: int
-      mutable MaxWorkerUs: int64; mutable MaxPaintUs: int64 }
+      mutable MaxWorkerUs: int64; mutable MaxPaintUs: int64
+      Look: Theme.Appearance; Shell: unit option; Layer: Shell.Layer option; Overlay: HostedOverlay option
+      OverlayKeys: bool; KeysTaken: bool[]; InputSeat: SourceSeat.State; Touch: TouchSeat.State
+      Cursor: CursorSize; ConsoleOutput: SendEndpoint; mutable MaxInputUs: int64; mutable FocusFollowsMouse: bool
+      mutable PointerX: int; mutable PointerY: int; mutable PointerOn: bool; mutable PointerHidden: bool
+      mutable PopupRight: int; mutable PopupBottom: int
+      mutable Buttons: int; mutable GrabSid: int; mutable PanelLane: int }
 FS
 # In file order: fields, damage, slot access, grants, visibility, projection and the
 # collection and painting of a nested desktop's child.
@@ -362,7 +429,9 @@ sed -n '/^let private gpuSurfFlags /,/^let private gpuSurfScenes /p
 /^let private gpuSurfOff /,/^let private gpuSurfGetK /p
 /^let private gpuLive /,/^$/p
 /^let private gpuMarking /,/^$/p
+/^let private gpuShownFocus /,/^$/p
 /^let private gpuDecorated /,/^$/p
+/^let private gpuWindowResizable /,/^$/p
 /^let private gpuDesktopNegotiatesSize /,/^$/p
 /^let private gpuFixedProjection /,/^$/p
 /^let private gpuBufferSize /,/^$/p
@@ -379,18 +448,27 @@ cat <<'FS'
 // it would publish to a client's endpoint are kept here instead.
 module DeliveryClient =
     open DeliveryWire
-    type Command = { Event: int; W: int; H: int; Serial: int; States: int }
+    type Command = { Slot: int; Event: int; W: int; H: int; Serial: int; States: int }
     type Target = { Output: int; Desktop: CompositImage.Instance; Slot: int; InputSource: int }
     let trace = ResizeArray<Command>()
-    let sent event w h serial states =
-        trace.Add { Event = event; W = w; H = h; Serial = serial; States = states }
+    let sent (target: Target) event w h serial states =
+        trace.Add { Slot = target.Slot; Event = event; W = w; H = h; Serial = serial; States = states }
         true
     let focusWords = 0
     let endpointSendRoom (room: int) = room
     let session (_: Target) (_: int) = true
-    let focus (_: Target) (_: int) focused = sent (if focused then FocusIn else FocusOut) 0 0 0 0
-    let configure (_: Target) (_: int) w h serial states = sent Configure w h serial states
-    let close (_: Target) (_: int) = sent Close 0 0 0 0
+    let focus target (_: int) focused = sent target (if focused then FocusIn else FocusOut) 0 0 0 0
+    let configure target (_: int) w h serial states = sent target Configure w h serial states
+    let close target (_: int) = sent target Close 0 0 0 0
+    // Input, by its position and then the contact or button with its phase or value.
+    [<Literal>]
+    let Touch = 100
+    let touch target (_: int) id phase x y (_: int64) = sent target Touch x y id phase
+    let button target button value (_: int64) = sent target Button 0 0 button value
+    let pointer target x y buttons (_: int64) (_: bool) = sent target Motion x y 0 buttons |> ignore
+    let primary target (_: int) x y value stamp =
+        pointer target x y value stamp true
+        button target 0 value stamp
 FS
 sed -n '/^let control /p; /^let deliver /,/^$/p' services/graphics/DeliveryClient.fs | sed 's/^/    /'
 cat <<'FS'
@@ -418,13 +496,24 @@ let gpuExecuteBox (state: GpuSurfaceState) (_: KPtr) collect (_: bool) bx by br 
 let gpuPresentDisplay (_: GpuSurfaceState) =
     gpuDirtyClear ()
     true
-let frameInsets () = struct (1, 28, 1)
+// A drawn frame is only its geometry. Spine's tab is 120 long.
+let gpuNode (state: GpuSurfaceState) sid : Window.Node =
+    let struct (w, h) = gpuShownSize state sid
+    let theme = state.Look.Decoration
+    { Theme = theme
+      Geometry =
+        Decor.calculateGeometryForThemeWithTabWidth theme (Some 120) (gpuShownX state sid) (gpuShownY state sid) w h }
+let gpuOverlayAction (_: GpuSurfaceState) (_: HostedOverlayAction) = ()
+let gpuComposeOverlay (_: GpuSurfaceState) (_: HostedOverlay) = ()
+// Keys and the wheel have no part in the tests of the pointer and of contacts.
+let gpuParentKey (_: GpuSurfaceState) (_: int) (_: int) (_: int64) (_: int) = ()
+let gpuScroll (_: GpuSurfaceState) (_: int) (_: int) (_: int64) = ()
+let inputSendKey (_: SendEndpoint) (_: int) (_: int) (_: int) = ()
 let gpuChrome (_: GpuSurfaceState) (_: int) = ()
 let gpuPrismSent (_: GpuSurfaceState) = ()
 let gpuPrismReplied (_: GpuSurfaceState) (_: bool) = ()
 // Requests other than frames.
 let gpuOpenWindow (_: GpuSurfaceState) (_: GpuServerPort) (_: int) (_: int) (_: Graphics.OpenWindow) = -1
-let gpuWindowDrop (_: GpuSurfaceState) (_: int) = 0
 let gpuCandidate (_: GpuSurfaceState) (_: int) (_: Graphics.CandidateFrame) = 0
 let gpuTypedPresent (_: GpuSurfaceState) (_: int) (_: Graphics.Frame) = 0
 let gpuRelativePointer (_: GpuSurfaceState) (_: int) (_: int) (_: int) (_: int) = 0
@@ -444,8 +533,10 @@ let trySubmitImage (client: GpuClient) (_: KPtr) (_: int<bytes>) buf =
 let configSent = DeliveryClient.trace
 let gpuEventTarget (state: GpuSurfaceState) sid : DeliveryClient.Target =
     { Output = 64; Desktop = state.Desktop; Slot = sid; InputSource = -1 }
-// Fixed frame insets of 1, 28 and 1.
-let gpuWindowLimits (state: GpuSurfaceState) (_: int) = struct (1, 28, state.Width - 2, state.Height - 29)
+// All windows count as framed: 1, 28 and 1 unless a test picks another theme.
+let gpuWindowLimits (state: GpuSurfaceState) (_: int) =
+    let struct (left, title, border) = frameInsets ()
+    struct (left, title, state.Width - left - border, state.Height - title - border)
 // Drawn frames, panel pixels, the cursor and the log play no part in a change of
 // geometry here.
 let gpuDismissPanel (state: GpuSurfaceState) sid = if state.Candidate = sid then state.Candidate <- -1
@@ -454,10 +545,10 @@ let gpuCursorRefresh (_: GpuSurfaceState) () = ()
 let gpuViewport (_: GpuSurfaceState) (_: int) = ()
 FS
 # In file order: damage and painting, images and their loss, the choice and content of
-# a scene, submission, tokens, slots and shows, the delivery of controls, planned and
-# direct changes of geometry, the CONFIGURE hold, title drags, the client's pointer
-# coordinates, the whole receive path with its grants, snaps, the parent's reply and the
-# sender.
+# a scene, submission, tokens, slots and shows, the delivery of controls, the end of a
+# contact, focus and hit tests, planned and direct changes of geometry, tiling, motion
+# and the CONFIGURE hold, drags, the pointer with its button, contacts, the whole receive
+# path with its grants, snaps, the parent's events and reply and the sender.
 sed -n '/^let private gpuDrawBox /,/^$/p
 /^let private gpuPaintBox /,/^$/p
 /^let private gpuInvalidate /,/^$/p
@@ -489,7 +580,7 @@ sed -n '/^let private gpuDrawBox /,/^$/p
 /^let private gpuSurfShowWith /,/^$/p
 /^let private gpuSurfFits /,/^$/p
 /^let private gpuSurfDrop /,/^    if gpuSurfMine /p
-/^let private gpuResizing /,/^$/p
+/^let private gpuDragged /,/^$/p
 /^let private gpuReadScene /,/^$/p
 /^let private gpuImportChild /,/^$/p
 /^let private gpuFindLease /,/^$/p
@@ -508,7 +599,72 @@ sed -n '/^let private gpuDrawBox /,/^$/p
 /^let private gpuDeliverControl /,/^$/p
 /^let private gpuEventControl /p
 /^let private gpuFlushConfigure /,/^$/p
-/^let private gpuQueueConfigure /,/^$/p
+/^let private gpuTypedMsg /,/^$/p
+/^let private gpuHasAdapter /,/^$/p
+/^let private gpuFocusReady /p
+/^let private gpuQueueFocus /,/^$/p
+/^let private gpuTouchSend /,/^$/p
+/^let private gpuTouchResetFocus /,/^$/p
+/^let private gpuPanelLetGo /,/^$/p
+/^let private gpuTouchFinish /,/^$/p
+/^let private gpuPanelCancel /,/^$/p
+/^let private gpuTouchCancelSurface /,/^$/p
+/^let private gpuTouchCancelChrome /,/^$/p
+/^let private gpuTouchCancelChromes /,/^$/p
+/^let private gpuTouchCancelLane /,/^$/p
+/^let private gpuTouchCancelHidden /,/^$/p
+/^let private gpuQueueClose /,/^$/p
+/^let private gpuSetWindowFocus /,/^let private gpuWindowFocus /p
+/^let private shellCapturesAt /,/^$/p
+/^let private gpuWindowHit /,/^$/p
+/^let private gpuContentAt /,/^$/p
+/^let private gpuRelativeCaptured /,/^$/p
+/^let private gpuWindowFullscreen /p
+/^let private gpuPrismMoves /,/^$/p
+/^let private gpuPrismTileable /,/^$/p
+/^let private gpuPrismManaged /,/^$/p
+/^let private gpuPrismOuter /,/^$/p
+/^let private gpuPrismMinimum /,/^$/p
+/^let private gpuPrismArrange /,/^$/p
+/^let private gpuPrismReflow /,/^$/p
+/^let private gpuPrismRound /,/^$/p
+/^let private gpuPrismReady /,/^$/p
+/^let private gpuPrismAdvance /,/^$/p
+/^let private gpuPrismWork /,/^$/p
+/^let private gpuPrismDetach /,/^$/p
+/^let private gpuPrismDragMoved /,/^$/p
+/^let private gpuPrismDrop /,/^$/p
+/^let private gpuPrismRelease /,/^$/p
+/^let private gpuPrismDoubleClick /,/^$/p
+/^let private gpuEligible /,/^$/p
+/^let private gpuWindowDrop /,/^$/p
+/^let private gpuEventPointer /,/^$/p
+/^let private gpuEventButton /,/^$/p
+/^let private gpuPointerReady /,/^$/p
+/^let private gpuPointerFocus /,/^$/p
+/^let private gpuTouchHeld /p
+/^let private gpuPointerDeliver /,/^$/p
+/^let private gpuCancelDrag /,/^$/p
+/^let private gpuNoteInput /,/^$/p
+/^let private gpuPointerApply /,/^$/p
+/^let private gpuWindowMinimize /,/^$/p
+/^let private gpuChromePart /,/^$/p
+/^let private gpuSpineTabButton /,/^$/p
+/^let private gpuPanelButton /,/^$/p
+/^let private gpuWindowButton /,/^$/p
+/^let private gpuTouchBusy /,/^$/p
+/^let private gpuTouchGrip /,/^$/p
+/^let private gpuTouchHold /,/^$/p
+/^let private gpuTouchDrag /,/^$/p
+/^let private gpuTouchChrome /,/^$/p
+/^let private gpuTouchLocal /p
+/^let private gpuTouchPress /,/^$/p
+/^let private gpuTouchDown /,/^$/p
+/^let private gpuTouchMove /,/^$/p
+/^let private gpuTouchEnd /,/^$/p
+/^let private gpuTouchInput /,/^$/p
+/^let private gpuResizeWindows /,/^$/p
+/^let private gpuParentEvent /,/^$/p
 /^let private gpuWindowFacts /,/^$/p
 /^let private gpuWindowFits /,/^$/p
 /^let private gpuFollowDrag /,/^$/p
@@ -545,8 +701,12 @@ let prismOutput () : PrismOutput =
     { On = true; Reduced = false; Live = 0; Moving = 0; LaunchHeld = 0; LaunchSent = 0
       ConfigHeld = 0; ConfigDue = Array.create gpuSurfMax 0L; Retained = 0; Kick = false
       Identity = Array.create gpuSurfMax 0; ShownX = Array.create gpuSurfMax 0; ShownY = Array.create gpuSurfMax 0
+      FromX = Array.create gpuSurfMax 0; FromY = Array.create gpuSurfMax 0
+      Workspaces = Array.init 4 (fun _ -> PrismLayout.createWorkspace ()); Tiling = false; Gap = 0
       Windows = Array.init gpuSurfMax (fun _ -> PrismLayout.createWindow ())
-      Motions = Array.init gpuSurfMax (fun _ -> PrismMotion.create ()); ClickSid = -1; Reflow = false }
+      Motions = Array.init gpuSurfMax (fun _ -> PrismMotion.create ())
+      NextFrame = deadlineNever; SeenHidden = 0; DragMoved = false; DragFrom = PrismLayout.bounds 0 0 0 0
+      ClickSid = -1; ClickMs = 0L; Reflow = false }
 let clientOf grant app render : GpuServerClient =
     { Port = { Grant = grant; CanPresentCandidates = false; AppTitle = "test"; Marking = None; RenderApp = app }
       Render = render }
@@ -566,7 +726,12 @@ let sceneSized w h (parent: ParentSurface option) lane : GpuSurfaceState =
       Width = w; Height = h; Desktop = Actor.create (); Titles = Array.create gpuSurfMax ""; Chrome = None
       ApplicationDesktop = false; FenceMask = 0; Candidate = -1
       Prism = prismOutput (); Relative = RelativePointer.create 0; WindowsChanged = false; DragSid = -1; DragEdges = 0u; NextSerial = 0
-      SceneUploads = 0; SceneReuses = 0; Released = 0; MaxWorkerUs = 0L; MaxPaintUs = 0L }
+      SceneUploads = 0; SceneReuses = 0; Released = 0; MaxWorkerUs = 0L; MaxPaintUs = 0L
+      Look = { Decoration = Theme.current }; Shell = None; Layer = None; Overlay = None; OverlayKeys = false
+      KeysTaken = [||]; InputSeat = SourceSeat.create (); Touch = TouchSeat.create ()
+      Cursor = { W = 12; H = 16 }; ConsoleOutput = 0; MaxInputUs = 0L; FocusFollowsMouse = false
+      PointerX = 0; PointerY = 0; PointerOn = false; PointerHidden = false; PopupRight = 0; PopupBottom = 0
+      Buttons = 0; GrabSid = -1; PanelLane = -1 }
 let sceneState parent lane = sceneSized canvasW canvasH parent lane
 let idleParent = parentSurface 0 (pixelAlloc canvasW canvasH) (fun _ _ -> false) (fun _ _ _ _ -> None)
 let guest = sceneState (Some idleParent) None
@@ -1422,11 +1587,12 @@ printfn "PASS: retained frame size, retargets, refused frames, current commit an
 
 // Where a window is belongs to the compositor. Its client hears only of its grant and of
 // being maximized. The work area is 1000x771 at 1,28, so both halves are 500 wide.
-let presentApp (state: GpuSurfaceState) serial =
-    let struct (w, h) = gpuBufferSize state 0
+let presentWindow (state: GpuSurfaceState) sid serial =
+    let struct (w, h) = gpuBufferSize state sid
     gpuRegionClear dirty
     gpuRegionAdd dirty 0 0 w h
-    gpuNestedPresent state 1 7 (gpuParentRegions (gpuSurfToken state 0) (bufAllocTry (w * h * 4)) serial dirty) = 1
+    gpuNestedPresent state 1 7 (gpuParentRegions (gpuSurfToken state sid) (bufAllocTry (w * h * 4)) serial dirty) = 1
+let presentApp state serial = presentWindow state 0 serial
 let currentSerial state = gpuSurfGet state 0 gpuSurfSerial
 let openApp flags x y w h =
     let state = { sceneSized 1002 800 None None with ApplicationDesktop = true }
@@ -1600,6 +1766,538 @@ testSnaps ()
 testProjection ()
 testMoves ()
 printfn "PASS: silent placement, snaps, projections, title drags, retargets and informed changes"
+
+// Contacts on frames, through the entry which devices and parents share, beside a real
+// pointer. The frame of a 500x400 window at 100,100 starts at 99,72.
+let finger state lane device slot phase x y = gpuTouchInput state lane device slot phase x y 0L
+let first state phase x y = finger state 0 0 3 phase x y
+let mouseTo (state: GpuSurfaceState) x y =
+    pointTo state x y
+    gpuPointerApply state { Index = 0; Pending = true } 0L
+let mouseButton state down = gpuWindowButton state 0 0 down 0L
+let boxOf state sid =
+    let x, y = gpuSurfGet state sid 2, gpuSurfGet state sid 3
+    x, y, x + gpuSurfGet state sid 4, y + gpuSurfGet state sid 5
+let held (state: GpuSurfaceState) sid = TouchSeat.chrome state.Touch sid >= 0
+let since start = [ for i in start .. DeliveryClient.trace.Count - 1 -> DeliveryClient.trace.[i] ]
+let events start = [ for c in since start -> c.Slot, c.Event ]
+let addWindow state sid flags x y w h =
+    check (gpuSurfCreate state 1 x y w h = sid) "window not created"
+    for field, value in [gpuSurfWindow, 1; gpuSurfFlags, flags; gpuSurfBufW, w; gpuSurfBufH, h] do
+        gpuSurfSet state sid field value
+    check (presentWindow state sid (gpuSurfGet state sid gpuSurfSerial)) "first window frame refused"
+// Two 300x300 windows side by side. The first has the focus.
+let openPair flags =
+    let state = openApp resizable 50 100 300 300
+    addWindow state 1 flags 500 100 300 300
+    state
+
+let testTouchTitle () =
+    let app = openApp resizable 100 100 500 400
+    engage app |> ignore
+    app.Relative <- RelativePointer.revoke app.Relative
+    mouseTo app 900 700
+    let step what box phase x y = quietly what app box (fun () -> first app phase x y)
+    step "title taken" (100, 100, 600, 500) TouchSeat.Down 300 86
+    step "title moved" (120, 110, 620, 510) TouchSeat.Move 320 96
+    step "one long way" (1, 28, 501, 428) TouchSeat.Move 0 0
+    step "opposite limits" (501, 399, 1001, 799) TouchSeat.Move 1001 799
+    let resting = 130, 120, 630, 520
+    step "back from the limits" resting TouchSeat.Move 330 106
+    quietly "pointer on a held frame" app resting (fun () ->
+        for x, y in [400, 106; 607, 106; 630, 517] do // title, close button and corner
+            mouseTo app x y
+            mouseButton app 1
+            mouseTo app 450 106
+            mouseButton app 0)
+    quietly "further contacts on a held window" app resting (fun () ->
+        for x, y in [340, 106; 607, 106; 300, 300] do
+            for phase in [TouchSeat.Down; TouchSeat.Move; TouchSeat.Up] do finger app 0 1 3 phase x y)
+    step "second down" resting TouchSeat.Down 500 106
+    step "last position on release" (150, 140, 650, 540) TouchSeat.Up 350 126
+    step "move after the end" (150, 140, 650, 540) TouchSeat.Move 500 300
+    step "title taken again" (150, 140, 650, 540) TouchSeat.Down 350 126
+    step "moved again" (160, 140, 660, 540) TouchSeat.Move 360 126
+    step "cancel" (160, 140, 660, 540) TouchSeat.Cancel 5 500
+    check (not (held app 0) && app.PointerX = 450 && app.PointerY = 106 && app.Buttons = 0 && app.GrabSid < 0 && app.DragSid < 0)
+        "contacts disturbed the pointer"
+    let seat = WM.invoke app.Desktop (SeatWire.request SeatWire.Apply 0 0)
+    check (int seat = 450 && DrawWire.high seat = 106) "contacts moved the real seat"
+    // Relative capture belongs to the first window, and stays with it.
+    let pair = openPair resizable
+    engage pair |> ignore
+    pair.Relative <- { pair.Relative with Deadline = System.Int64.MaxValue }
+    let before = clientView pair
+    for x in [200; 650] do
+        for phase, x in [TouchSeat.Down, x; TouchSeat.Move, x + 10; TouchSeat.Up, x + 10] do first pair phase x 86
+    check (clientView pair = before) "a contact disturbed relative capture"
+    check (boxOf pair 0 = (50, 100, 350, 400) && boxOf pair 1 = (510, 100, 810, 400)) "capture held the wrong window"
+
+let testTouchEdges () =
+    for ending in [TouchSeat.Up; TouchSeat.Cancel] do
+        for edges, x, y, box in
+            [ 1, 300, 73, (100, 120, 600, 500); 2, 300, 500, (100, 100, 600, 520)
+              4, 99, 300, (130, 100, 600, 500); 8, 600, 300, (100, 100, 630, 500)
+              5, 104, 73, (130, 120, 600, 500); 9, 595, 73, (100, 120, 630, 500)
+              6, 99, 497, (130, 100, 600, 520); 10, 600, 497, (100, 100, 630, 520) ] do
+            let mark = next
+            let what = sprintf "edges %d, phase %d" edges ending
+            let app = openApp resizable 100 100 500 400
+            check (gpuChromePart app 0 x y = TouchSeat.Border + edges) (what + ": wrong part")
+            let start = DeliveryClient.trace.Count
+            let resized x y expected =
+                first app TouchSeat.Move x y
+                check (boxOf app 0 = expected) (sprintf "%s: box %A" what (boxOf app 0))
+            first app TouchSeat.Down x y
+            // The opposite edges stay, at the smallest size and at the work area.
+            let pick bit near far = if edges &&& bit <> 0 then near else far
+            resized 0 0 (pick 4 1 100, pick 1 28 100, pick 8 124 600, pick 2 124 500)
+            resized 1001 799 (pick 4 576 100, pick 1 476 100, pick 8 1001 600, pick 2 799 500)
+            if ending = TouchSeat.Cancel then resized (x + 30) (y + 20) box else resized x y (100, 100, 600, 500)
+            check (DeliveryClient.trace.Count = start && gpuConfigPending app 0) (what + ": size not withheld")
+            informed what app false (fun () ->
+                if ending = TouchSeat.Up then first app ending (x + 30) (y + 20) else first app ending 900 700)
+            check (boxOf app 0 = box && copied app = box && not (gpuConfigPending app 0) && not (held app 0)) (what + ": wrong end")
+            reclaim mark
+    // A fixed projection is only clipped.
+    let guest = openApp COMP_F_DECORATED 100 100 500 400
+    engage guest |> ignore
+    guest.Relative <- RelativePointer.revoke guest.Relative
+    quietly "projection resized" guest (100, 100, 550, 450) (fun () ->
+        first guest TouchSeat.Down 600 497
+        first guest TouchSeat.Up 550 447)
+
+let testTouchTogether () =
+    // The same slot of two lanes, two devices and two desktops.
+    let one, two = openPair resizable, openPair resizable
+    let a, b = finger one 0 0 3, finger one 1 0 3
+    let extra, other = finger one 0 1 3, finger two 0 0 3
+    let boxes what expected =
+        let actual = [ for state in [one; two] do for sid in 0 .. 1 -> boxOf state sid ]
+        check (actual = expected) (sprintf "%s: %A" what actual)
+    let start = DeliveryClient.trace.Count
+    a TouchSeat.Down 200 86
+    b TouchSeat.Down 800 250
+    check (events start = []) "a second frame took the focus"
+    other TouchSeat.Down 650 86
+    let start = DeliveryClient.trace.Count
+    extra TouchSeat.Down 210 86
+    a TouchSeat.Move 220 96
+    b TouchSeat.Move 830 260
+    extra TouchSeat.Move 900 700
+    other TouchSeat.Move 640 126
+    extra TouchSeat.Up 900 700
+    let rest = 50, 100, 350, 400
+    boxes "together" [70, 110, 370, 410; 500, 100, 830, 400; rest; 490, 140, 790, 440]
+    check (events start = [] && WM.focused one.Desktop = 0 && WM.focused two.Desktop = 1) "contacts told their windows"
+    gpuTouchCancelLane one 1
+    check (events start = [1, DeliveryWire.Configure] && (since start).[0].W = 330) "lost lane kept its size"
+    b TouchSeat.Move 900 300
+    a TouchSeat.Move 230 86
+    boxes "after a lost lane" [80, 100, 380, 400; 500, 100, 830, 400; rest; 490, 140, 790, 440]
+    // The pointer drags the second window meanwhile. Neither follows the other.
+    mouseTo one 650 86
+    mouseButton one 1
+    mouseTo one 660 96
+    a TouchSeat.Move 240 86
+    b TouchSeat.Down 700 96
+    b TouchSeat.Up 720 200
+    mouseTo one 670 106
+    a TouchSeat.Move 250 86
+    boxes "beside a pointer drag" [100, 100, 400, 400; 520, 120, 850, 420; rest; 490, 140, 790, 440]
+    mouseButton one 0
+    check (held one 0 && not (held one 1) && one.DragSid < 0) "release of the pointer ended a contact"
+    a TouchSeat.Up 260 86
+    other TouchSeat.Up 640 126
+    boxes "all released" [110, 100, 410, 400; 520, 120, 850, 420; rest; 490, 140, 790, 440]
+
+let testTouchContent () =
+    // A nested desktop is touched, which pins the focus but no other frame.
+    let pair = openPair (COMP_F_DECORATED ||| COMP_F_NESTED_SEAT)
+    let inside, frame = finger pair 0 0 0, finger pair 0 0 1
+    inside TouchSeat.Down 650 250
+    let start = DeliveryClient.trace.Count
+    frame TouchSeat.Down 200 86
+    frame TouchSeat.Move 210 96
+    inside TouchSeat.Move 660 270
+    frame TouchSeat.Up 220 96
+    check (boxOf pair 0 = (70, 110, 370, 410) && WM.focused pair.Desktop = 1) "native contact stopped another frame"
+    check ([ for c in since start -> c.Slot, c.Event, c.W, c.H, c.States ] = [1, DeliveryClient.Touch, 160, 170, TouchSeat.Move])
+        "native contact lost a position"
+    // On its own window the first one wins, whichever it is.
+    frame TouchSeat.Down 650 86
+    frame TouchSeat.Up 700 200
+    inside TouchSeat.Up 660 270
+    frame TouchSeat.Down 650 86
+    let start = DeliveryClient.trace.Count
+    inside TouchSeat.Down 650 250
+    inside TouchSeat.Up 650 250
+    frame TouchSeat.Up 660 86
+    check (boxOf pair 1 = (510, 100, 810, 400) && events start = []) "frame and content were held together"
+    // An ordinary press survives too.
+    let pair = openPair resizable
+    finger pair 0 0 0 TouchSeat.Down 200 250
+    let start = DeliveryClient.trace.Count
+    for phase, x in [TouchSeat.Down, 650; TouchSeat.Move, 660; TouchSeat.Up, 670] do finger pair 0 0 1 phase x 86
+    check (boxOf pair 1 = (520, 100, 820, 400) && events start = []) "press stopped another frame"
+    finger pair 0 0 0 TouchSeat.Up 200 250
+    check (events start = [0, DeliveryWire.Motion; 0, DeliveryWire.Button]) "press lost its release"
+
+let testTouchButtons () =
+    let panel : HostedOverlay =
+        { TopInset = (fun () -> 0); PopupBounds = (fun () -> struct (0, 0)); Captures = (fun _ _ -> false)
+          Move = (fun _ _ -> false); Button = (fun _ _ _ -> OverlayNone); Dismiss = (fun () -> false) }
+    let app = { openApp resizable 100 100 500 400 with Overlay = Some panel }
+    let box = 100, 100, 600, 500
+    let close, maximize, minimize = 588, 570, 552
+    for button, part in [close, TouchSeat.CloseButton; maximize, TouchSeat.MaximizeButton; minimize, TouchSeat.MinimizeButton] do
+        check (gpuChromePart app 0 button 86 = part) "wrong button"
+        for ending, x in [TouchSeat.Up, 300; TouchSeat.Cancel, button; TouchSeat.Up, (if button = close then maximize else close)] do
+            quietly "button given up" app box (fun () ->
+                first app TouchSeat.Down button 86
+                first app TouchSeat.Move x 86
+                first app ending x 86)
+    check (app.Hidden = 0 && not (held app 0)) "given up button acted"
+    informed "maximize" app true (fun () ->
+        first app TouchSeat.Down maximize 86
+        first app TouchSeat.Up maximize 86)
+    informed "restore" app false (fun () ->
+        first app TouchSeat.Down 971 14
+        first app TouchSeat.Up 971 14)
+    check (boxOf app 0 = box) "restored elsewhere"
+    let start = DeliveryClient.trace.Count
+    for phase, x in [TouchSeat.Down, close; TouchSeat.Move, 300; TouchSeat.Up, close] do first app phase x 86
+    check (events start = [0, DeliveryWire.Close]) "close button did not act once"
+    // The slot gets another window under the contact, which nobody announced.
+    first app TouchSeat.Down close 86
+    gpuSurfDrop app 0 |> ignore
+    addWindow app 0 resizable 100 100 500 400
+    let start = DeliveryClient.trace.Count
+    first app TouchSeat.Up close 86
+    check (events start = [] && not (held app 0)) "old contact closed a new window"
+    first app TouchSeat.Down 600 300
+    first app TouchSeat.Move 610 300
+    gpuWindowDrop app 0 |> ignore
+    addWindow app 0 resizable 100 100 500 400
+    first app TouchSeat.Move 650 300
+    check (boxOf app 0 = box && not (gpuResizing app 0)) "dropped window left its resize"
+    // Minimizing without the focus tells nobody, and other contacts go on.
+    let pair = { openPair resizable with Overlay = Some panel }
+    let start = DeliveryClient.trace.Count
+    first pair TouchSeat.Down 200 86
+    for phase in [TouchSeat.Down; TouchSeat.Up] do finger pair 1 0 0 phase 752 86
+    first pair TouchSeat.Up 210 86
+    check (pair.Hidden = 2 && WM.focused pair.Desktop = 0 && events start = [] && boxOf pair 0 = (60, 100, 360, 400)) "minimize"
+
+// Whatever ends a resize sends its size, and the rest of the contact is ignored.
+let testTouchInterrupted () =
+    let interrupted what (app: GpuSurfaceState) (box: (int * int * int * int) option) action =
+        first app TouchSeat.Down 600 497
+        first app TouchSeat.Move 630 517
+        check (gpuConfigPending app 0 && gpuBufferSize app 0 = struct (530, 420)) (what + ": size not withheld")
+        let start = DeliveryClient.trace.Count
+        action ()
+        let struct (w, h) = gpuBufferSize app 0
+        let sizes = since start |> List.filter (fun c -> c.Event = DeliveryWire.Configure)
+        check (not (gpuConfigPending app 0) && not (held app 0) && (List.last sizes).W = w && (List.last sizes).H = h)
+            (what + ": size not sent")
+        let rest = boxOf app 0
+        check (box.IsNone || box = Some rest) (sprintf "%s: box %A" what rest)
+        let start = DeliveryClient.trace.Count
+        first app TouchSeat.Move 700 600
+        first app TouchSeat.Up 700 600
+        check (boxOf app 0 = rest && events start = []) (what + ": contact outlived it")
+    let kept = Some (100, 100, 630, 520)
+    for what, box, action in
+        [ "lost lane", kept, (fun app -> gpuTouchCancelLane app 0)
+          "close request", kept, (fun app -> gpuQueueClose app 0)
+          "hidden window", kept, (fun app -> gpuWindowMinimize app 0)
+          "new appearance", kept, gpuCancelDrag
+          "new output size", kept, (fun app -> gpuResizeWindows app app.Width app.Height)
+          "maximized", Some leftHalf, (fun app -> gpuSnap app 0 Server.Left) ] do
+        let app = openApp resizable 100 100 500 400
+        interrupted what app box (fun () -> action app)
+
+    // The same contacts as typed events of a parent, with and without its focus.
+    let parent = parentSurface 7 (pixelAlloc 1002 800) (fun _ _ -> false) (fun _ _ _ _ -> None)
+    let nested = { sceneSized 1002 800 (Some parent) None with ApplicationDesktop = true }
+    WM.invoke nested.Desktop (SeatWire.request SeatWire.Sources 0 1) |> ignore
+    WM.invoke nested.Desktop (SeatWire.screen 1002 800) |> ignore
+    addWindow nested 0 resizable 100 100 500 400
+    WM.focus nested.Desktop 0 |> ignore
+    let receive header size (words: (int * int) list) =
+        kWr64 inbox 0<bytes> header
+        for at, value in (8, 7) :: words do kWr32 inbox (at * 1<bytes>) value
+        gpuParentEvent nested parent { Index = 0; Pending = false } size 0L |> ignore
+    let contact id phase x y =
+        receive COMP_EV_TOUCH_HDR COMP_EV_TOUCH_SIZE [12, x <<< 8; 24, y <<< 8; 28, TouchSeat.pack id phase]
+    let start = DeliveryClient.trace.Count
+    contact 5 TouchSeat.Down 300 86
+    contact 5 TouchSeat.Move 320 96
+    contact 5 TouchSeat.Up 310 96
+    check (boxOf nested 0 = (110, 110, 610, 510) && events start = []) "hosted title"
+    contact 5 TouchSeat.Down 610 507
+    contact 5 TouchSeat.Move 630 517
+    let start = DeliveryClient.trace.Count
+    receive COMP_EV_FOCUS_HDR COMP_EV_FOCUS_SIZE [12, 0]
+    check (events start = [0, DeliveryWire.Configure; 0, DeliveryWire.FocusOut] && not (held nested 0)) "parent blur"
+    contact 5 TouchSeat.Move 700 600
+    contact 5 TouchSeat.Up 700 600
+    check (boxOf nested 0 = (110, 110, 630, 520)) "contact outlived the parent's focus"
+    contact 6 TouchSeat.Down 300 96
+    contact 6 TouchSeat.Up 320 106
+    check (boxOf nested 0 = (130, 120, 650, 530)) "a desktop without the focus is not touched"
+
+// The real layout and motion beside the contacts.
+let testTouchPrism () =
+    let work (state: GpuSurfaceState) =
+        clockMs <- clockMs + 16L
+        gpuPrismWork state
+    let settle state = for _ in 1 .. 60 do work state
+    let shown (state: GpuSurfaceState) sid = gpuLive state sid && gpuShownX state sid = gpuSurfGet state sid 2 && gpuShownY state sid = gpuSurfGet state sid 3
+    let tiled () =
+        let state = openPair resizable
+        state.Prism.Tiling <- true
+        state.Prism.Reflow <- true
+        settle state
+        check (boxOf state 0 = (1, 28, 500, 799) && boxOf state 1 = (502, 28, 1001, 799)) "not tiled"
+        state
+    // From its tile back to 300x300, at the same relative point of the title.
+    let state = tiled ()
+    first state TouchSeat.Down 100 14
+    work state
+    check (gpuPrismManaged state 0) "a touch alone took the window out of its tile"
+    first state TouchSeat.Move 400 214
+    check (boxOf state 0 = (341, 228, 641, 528) && boxOf state 1 = (1, 28, 1001, 799)) (sprintf "detached to %A" (boxOf state 0))
+    work state
+    check (shown state 0 && not (shown state 1)) "the held window glides, or the other does not"
+    for i in 1 .. 5 do
+        first state TouchSeat.Move (400 + i * 10) 214
+        work state
+        check (shown state 0) "motion fights the contact"
+    first state TouchSeat.Up 420 214
+    settle state
+    check (boxOf state 0 = (361, 228, 661, 528) && shown state 0 && shown state 1 && not (gpuPrismManaged state 0)) "moved after the release"
+    // Only the end arrives.
+    let state = tiled ()
+    first state TouchSeat.Down 100 14
+    first state TouchSeat.Up 400 214
+    check (boxOf state 0 = (341, 228, 641, 528)) "release alone lost the way"
+    // Both leave the layout while held, though the first to go rearranges the second.
+    let state = tiled ()
+    first state TouchSeat.Down 100 14
+    finger state 1 0 3 TouchSeat.Down 700 14
+    first state TouchSeat.Move 200 414
+    finger state 1 0 3 TouchSeat.Move 750 214
+    work state
+    for sid, x, y in [0, 200, 414; 1, 750, 214] do
+        check (shown state sid && gpuChromePart state sid x y = TouchSeat.Title) "window left its contact"
+    // A shortcut puts it back into its tile, which ends the contact.
+    PrismLayout.toggleFloating state.Prism.Windows.[0]
+    state.Prism.Reflow <- true
+    work state
+    let tile = boxOf state 0
+    first state TouchSeat.Move 300 500
+    check (boxOf state 0 = tile && not (held state 0) && held state 1) "contact fought the layout"
+    // At the edge a release snaps, and a cancel does not.
+    for ending, box in [TouchSeat.Up, (1, 28, 500, 799); TouchSeat.Cancel, (1, 314, 501, 714)] do
+        let app = openApp resizable 100 100 500 400
+        app.Prism.Reflow <- true
+        settle app
+        first app TouchSeat.Down 300 86
+        first app TouchSeat.Move 5 300
+        first app ending 5 300
+        settle app
+        check (boxOf app 0 = box && not (gpuConfigPending app 0)) (sprintf "at the edge: %A" (boxOf app 0))
+
+let testTouchSpine () =
+    Theme.current <- Theme.spine
+    let app = openApp resizable 200 100 500 400
+    // The tab is at 163..192. Neither the gap nor the space below it is the window's.
+    check (gpuChromePart app 0 170 180 = TouchSeat.Title && gpuWindowHit app 195 180 = -1 && gpuWindowHit app 170 300 = -1) "tab"
+    quietly "tab moved" app (220, 110, 720, 510) (fun () ->
+        first app TouchSeat.Down 170 180
+        first app TouchSeat.Up 190 190)
+    app.Prism.Tiling <- true
+    gpuPrismReflow app -1 |> ignore
+    check (boxOf app 0 = (37, 1, 1001, 799)) "not tiled beside its tab"
+    first app TouchSeat.Down 10 60
+    first app TouchSeat.Move 310 260
+    check (boxOf app 0 = (337, 201, 837, 601)) (sprintf "tab left its contact: %A" (boxOf app 0))
+    first app TouchSeat.Up 310 260
+    Theme.current <- Theme.framed
+
+// Frames touched during a glide, let go between two motion steps, and a second one held
+// while the first leaves its tile.
+let testTouchGlide () =
+    let work (state: GpuSurfaceState) =
+        clockMs <- clockMs + 16L
+        gpuPrismWork state
+    let settle state = for _ in 1 .. 60 do work state
+    let origin (state: GpuSurfaceState) sid = gpuShownX state sid, gpuShownY state sid
+    let logical state sid = gpuSurfGet state sid 2, gpuSurfGet state sid 3
+    // On its way from 100,100 to 300,250, with a smaller grant still withheld.
+    let flying () =
+        let app = openApp resizable 100 100 500 400
+        app.Prism.Reflow <- true
+        settle app
+        gpuPrismPlace app 0 300 250 450 380
+        for _ in 1 .. 3 do work app
+        engage app |> ignore
+        app.Relative <- RelativePointer.revoke app.Relative
+        let x, y = origin app 0
+        check (x > 100 && x < 300 && y > 100 && y < 250 && logical app 0 = (300, 250)) "not in flight"
+        check (app.Prism.ConfigHeld = 1 && app.Prism.Retained = 1) "in flight without its old frame"
+        app, x, y
+    let at x y = x, y, x + 450, y + 380
+    for still in [0; 2] do
+        let mark = next
+        let app, x, y = flying ()
+        quietly "title caught" app (at x y) (fun () ->
+            first app TouchSeat.Down (x + 200) (y - 14)
+            for _ in 1 .. still do work app)
+        quietly "first move" app (at (x + 30) (y + 10)) (fun () -> first app TouchSeat.Move (x + 230) (y - 4))
+        quietly "moved and held" app (at (x + 30) (y + 10)) (fun () -> work app)
+        quietly "to the work area" app (at 1 28) (fun () -> first app TouchSeat.Move 0 0)
+        quietly "back" app (at (x + 40) (y + 20)) (fun () -> first app TouchSeat.Move (x + 240) (y + 6))
+        clockMs <- app.Prism.ConfigDue.[0]
+        informed "withheld grant" app false (fun () -> gpuPrismWork app)
+        first app TouchSeat.Up (x + 240) (y + 6)
+        settle app
+        check (origin app 0 = (x + 40, y + 20) && logical app 0 = (x + 40, y + 20)) "released elsewhere"
+        reclaim mark
+    // The first move may lead exactly where the glide was going.
+    let app, x, y = flying ()
+    quietly "to the end of the glide" app (at 300 250) (fun () ->
+        first app TouchSeat.Down (x + 200) (y - 14)
+        work app
+        first app TouchSeat.Move 500 236
+        work app)
+    // Without a move the glide only pauses.
+    for ending in [TouchSeat.Up; TouchSeat.Cancel] do
+        let app, x, y = flying ()
+        first app TouchSeat.Down (x + 200) (y - 14)
+        work app
+        first app ending (x + 200) (y - 14)
+        check (origin app 0 = (x, y)) "end of a still contact moved the window"
+        settle app
+        check (origin app 0 = (300, 250) && boxOf app 0 = at 300 250) "glide did not go on"
+    // An edge is caught where it is seen, at the size of the retained 500x400 frame. An axis
+    // which is not resized gets its new extent, shifted if that would leave the work area.
+    for edges, dx, dy, top, height, expected in
+        [ 10, 500, 397, 250, 450, (fun x y -> x, y, x + 530, y + 420)
+          5, 4, -27, 250, 450, (fun x y -> x + 30, y + 20, x + 500, y + 400)
+          8, 500, 200, 250, 450, (fun x y -> x, y, x + 530, y + 450)
+          8, 500, 200, 28, 760, (fun x _ -> x, 39, x + 530, 799) ] do
+        let mark = next
+        let app = openApp resizable 100 100 500 400
+        app.Prism.Reflow <- true
+        settle app
+        gpuPrismPlace app 0 300 top 600 height
+        for _ in 1 .. 3 do work app
+        let x, y = origin app 0
+        let what = sprintf "caught edges %d" edges
+        check (x > 100 && x < 300 && app.Prism.Retained = 1) (what + ": not in flight")
+        check (gpuChromePart app 0 (x + dx) (y + dy) = TouchSeat.Border + edges) (what + ": wrong part")
+        first app TouchSeat.Down (x + dx) (y + dy)
+        for _ in 1 .. 2 do work app
+        check (origin app 0 = (x, y) && gpuShownSize app 0 = struct (500, 400)) (what + ": it went on")
+        first app TouchSeat.Move (x + dx + 30) (y + dy + 20)
+        let left, top, right, bottom = expected x y
+        let placed () =
+            boxOf app 0 = (left, top, right, bottom) && origin app 0 = (left, top) &&
+            gpuShownSize app 0 = struct (right - left, bottom - top)
+        check (placed ()) (sprintf "%s: from %A to %A" what (x, y) (boxOf app 0))
+        work app
+        check (placed ()) (what + ": it jumped")
+        reclaim mark
+    // The last position comes after the last motion step.
+    for ending in [TouchSeat.Up; TouchSeat.Cancel] do
+        let mark = next
+        let app = openApp resizable 100 100 500 400
+        app.Prism.Reflow <- true
+        settle app
+        first app TouchSeat.Down 300 86
+        for i in 1 .. 5 do
+            first app TouchSeat.Move (300 + i * 10) 86
+            work app
+        if ending = TouchSeat.Cancel then first app TouchSeat.Move 390 96
+        first app ending 390 96
+        work app
+        check (origin app 0 = (190, 110)) (sprintf "phase %d: sprang back to %A" ending (origin app 0))
+        work app
+        check ((fst (origin app 0) > 190) = (ending = TouchSeat.Up)) (sprintf "phase %d: wrong momentum" ending)
+        for _ in 1 .. 60 do
+            work app
+            check (ending = TouchSeat.Up || origin app 0 = (190, 110)) "a cancelled window moved on"
+        check (origin app 0 = (190, 110) && boxOf app 0 = (190, 110, 690, 510)) "came to rest elsewhere"
+        reclaim mark
+
+    let tiling () =
+        let state = openPair resizable
+        state.Prism.Tiling <- true
+        state.Prism.Reflow <- true
+        state
+    // Caught on the way into its tile, and taken back to 300x300 at the same relative point.
+    let state = openPair resizable
+    state.Prism.Kick <- true
+    settle state
+    state.Prism.Tiling <- true
+    state.Prism.Reflow <- true
+    for _ in 1 .. 3 do work state
+    let x, y = origin state 0
+    check ((x, y) <> logical state 0 && y > 28) "tile reached too early"
+    first state TouchSeat.Down (x + 100) (y - 14)
+    work state
+    check (held state 0 && origin state 0 = (x, y)) "caught tile moved"
+    first state TouchSeat.Move (x + 140) (y + 46)
+    check (origin state 0 = (x + 81, y + 60) && boxOf state 0 = (x + 81, y + 60, x + 381, y + 360))
+        (sprintf "caught tile from %A to %A" (x, y) (boxOf state 0))
+
+    // The second frame is held still while the first leaves the layout.
+    let tile, whole = (502, 28, 1001, 799), (1, 28, 1001, 799)
+    for what, x, y, ending in
+        [ "release", 700, 14, (fun state -> finger state 1 0 3 TouchSeat.Up 700 14)
+          "border", 1001, 300, (fun state -> finger state 1 0 3 TouchSeat.Up 1001 300)
+          "cancel", 700, 14, (fun state -> finger state 1 0 3 TouchSeat.Cancel 700 14)
+          "lost lane", 700, 14, (fun state -> gpuTouchCancelLane state 1) ] do
+        let mark = next
+        let state = tiling ()
+        settle state
+        first state TouchSeat.Down 100 14
+        finger state 1 0 3 TouchSeat.Down x y
+        let start = DeliveryClient.trace.Count
+        let told () = since start |> List.filter (fun c -> c.Slot = 1)
+        let untouched () = boxOf state 1 = tile && origin state 1 = (502, 28) && told () = [] && held state 1
+        first state TouchSeat.Move 200 414
+        check (untouched ()) (what + ": the first move rearranged the other held window")
+        settle state
+        check (untouched ()) (what + ": the layout did not wait for the other contact")
+        let moved = boxOf state 0
+        ending state
+        work state
+        check (boxOf state 1 = whole && not (held state 1)) (what + ": the layout did not catch up")
+        settle state
+        check (origin state 1 = (1, 28) && [ for c in told () -> c.Event, c.W, c.H ] = [DeliveryWire.Configure, 1000, 771])
+            (what + ": wrong size sent")
+        check (boxOf state 0 = moved && held state 0) (what + ": the first window was disturbed")
+        reclaim mark
+    // Floating bounds come only once, so they end the contact instead.
+    let state = tiling ()
+    settle state
+    finger state 1 0 3 TouchSeat.Down 700 14
+    PrismLayout.toggleFloating state.Prism.Windows.[1]
+    state.Prism.Reflow <- true
+    settle state
+    check (boxOf state 1 = (500, 100, 800, 400) && origin state 1 = (500, 100) && not (held state 1)) "floating bounds lost"
+
+for test in
+    [ testTouchTitle; testTouchEdges; testTouchTogether; testTouchContent
+      testTouchButtons; testTouchInterrupted; testTouchPrism; testTouchGlide; testTouchSpine ] do
+    let mark = next
+    test ()
+    reclaim mark
+printfn "PASS: touched titles, edges and buttons, concurrent contacts, interruptions, tiling, glides and snaps"
 FS
 } > "$testfile"
 dotnet fsi --define:RBO_HOST --exec "$testfile"

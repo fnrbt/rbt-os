@@ -1665,7 +1665,10 @@ let private gpuEventTarget (state: GpuSurfaceState) sid : DeliveryClient.Target 
 
 let private gpuFocusReady state sid = DeliveryWire.focusReady (gpuSurfGet state sid gpuSurfDelivery)
 let private gpuConfigPending state sid = DeliveryWire.configuring (gpuSurfGet state sid gpuSurfDelivery)
-let private gpuResizing (state: GpuSurfaceState) sid = sid = state.DragSid && state.DragEdges <> 0u
+// By the pointer or a contact. The pointer holds one window, each contact its own.
+let private gpuDragged (state: GpuSurfaceState) sid = sid = state.DragSid || TouchSeat.dragging state.Touch sid
+let private gpuResizing (state: GpuSurfaceState) sid =
+    (sid = state.DragSid && state.DragEdges <> 0u) || TouchSeat.resizing state.Touch sid
 // A resize drag or a layout glide withholds CONFIGURE, and no other event.
 let private gpuConfigDeferred (state: GpuSurfaceState) sid =
     gpuResizing state sid || state.Prism.ConfigHeld &&& (1 <<< sid) <> 0
@@ -1758,6 +1761,25 @@ let private gpuTouchFinish (state: GpuSurfaceState) index phase stamp =
         // Only a cancel comes here.
         TouchSeat.release state.Touch index
         gpuPanelLetGo state
+    elif c.Kind = TouchSeat.Chrome then
+        // The window rests where the contact left it. Whatever else an UP does is the
+        // caller's. A resize withheld its last size from the client until now.
+        let sid = c.Surface
+        let resized = TouchSeat.edges c.Part <> 0
+        if TouchSeat.isDrag c.Part then state.Prism.Kick <- true
+        let m = state.Prism.Motions.[sid]
+        if c.Moved && m.Live then
+            // Motion may not have seen the last position. Hand it over as still held, at
+            // the time of the last step: it adds no speed, and a long hold still ends the
+            // momentum. A cancel takes hold afresh, which has none.
+            if phase = TouchSeat.Cancel then m.Dragging <- false
+            PrismMotion.update m m.Time m.Identity (gpuSurfGet state sid 2) (gpuSurfGet state sid 3)
+                (gpuSurfGet state sid 4) (gpuSurfGet state sid 5) (m.FocusAxis.Target > 0.0) true false
+                state.Prism.Reduced |> ignore
+        // The layout passed over a window which was held but never moved.
+        if state.Prism.On && TouchSeat.resting state.Touch sid then state.Prism.Reflow <- true
+        TouchSeat.release state.Touch index
+        if resized && gpuConfigPending state sid then gpuEventControl state sid
 
 // Nobody will release what is held on the panel, by a contact or the pointer.
 let private gpuPanelCancel (state: GpuSurfaceState) =
@@ -1771,6 +1793,14 @@ let private gpuTouchCancelSurface (state: GpuSurfaceState) sid =
     for i = 0 to TouchSeat.Capacity - 1 do
         if TouchSeat.onSurface state.Touch i sid then
             gpuTouchFinish state i TouchSeat.Cancel (int64 (cycles ()))
+
+// Something else decides where a window goes, or whether it stays maximized.
+let private gpuTouchCancelChrome (state: GpuSurfaceState) sid =
+    let index = TouchSeat.chrome state.Touch sid
+    if index >= 0 then gpuTouchFinish state index TouchSeat.Cancel (int64 (cycles ()))
+
+let private gpuTouchCancelChromes (state: GpuSurfaceState) =
+    for sid = 0 to gpuSurfMax - 1 do gpuTouchCancelChrome state sid
 
 // The lane is gone. It will neither lift its contacts nor release the panel.
 let private gpuTouchCancelLane (state: GpuSurfaceState) lane =
@@ -1930,9 +1960,10 @@ let private gpuWindowFits (state: GpuSurfaceState) (struct (lx, ly, mw, mh)) mar
      else (mode = 0 || mode = 2) && x >= lx && y >= ly && w <= mw && h <= mh &&
           x - lx <= mw - w && y - ly <= mh - h)
 
-// A dragged window is painted where the pointer put it, with no lag.
+// A dragged window is painted where the pointer or contact put it, with no lag. A
+// contact which has not moved yet has put it nowhere.
 let private gpuFollowDrag (state: GpuSurfaceState) sid x y =
-    if sid = state.DragSid && gpuLive state sid then
+    if gpuDragged state sid && gpuLive state sid && not (TouchSeat.resting state.Touch sid) then
         state.Prism.ShownX.[sid] <- x
         state.Prism.ShownY.[sid] <- y
 
@@ -1970,6 +2001,8 @@ let private gpuWindowGeometry (state: GpuSurfaceState) sid full x y w h =
         gpuApplyMove state sid x y
         false
     else
+        // Neither the box nor the buttons which a contact holds outlive the mode.
+        if full <> oldFull then gpuTouchCancelChrome state sid
         let fixedGrant = gpuFixedProjection state sid
         let regrant = not fixedGrant && (w <> ow || h <> oh)
         let informs = regrant || (full <> 0) <> (oldFull <> 0)
@@ -2074,7 +2107,7 @@ let private gpuPrismMinimum () =
 let private gpuPrismGlides (state: GpuSurfaceState) sid x y =
     let p = state.Prism
     let m = p.Motions.[sid]
-    p.On && not p.Reduced && sid <> state.DragSid && gpuLive state sid && p.LaunchHeld &&& (1 <<< sid) = 0 &&
+    p.On && not p.Reduced && not (gpuDragged state sid) && gpuLive state sid && p.LaunchHeld &&& (1 <<< sid) = 0 &&
     m.Live && m.Identity = p.Identity.[sid] && gpuSurfGet state sid 1 <> 0 &&
     not (gpuFixedProjection state sid) && gpuVisible state sid &&
     (x <> gpuShownX state sid || y <> gpuShownY state sid)
@@ -2127,7 +2160,11 @@ let private gpuPrismArrange (state: GpuSurfaceState) ws tiling slots held : Pris
             if slots &&& (1 <<< sid) <> 0 then
                 match PrismLayout.target p.Windows.[sid] with
                 | Some b when sid = held -> heldTarget <- Some b
+                // It stays under its contact, whose end lays it out again.
+                | Some _ when TouchSeat.resting state.Touch sid && gpuPrismManaged state sid -> ()
                 | Some b ->
+                    // Floating bounds are offered only once, so they cannot wait.
+                    if TouchSeat.resting state.Touch sid then gpuTouchCancelChrome state sid
                     gpuPrismPlace state sid (b.X + left) (b.Y + title)
                         (min CompositWire.MaxContentWidth (b.W - left - border))
                         (min CompositWire.MaxContentHeight (b.H - title - border))
@@ -2181,10 +2218,15 @@ let private gpuPrismAdvance (state: GpuSurfaceState) (sample: int64<us>) ready =
         let bit = 1 <<< sid
         if gpuPrismMoves state sid && gpuVisible state sid then
             let m = p.Motions.[sid]
-            let dragging = sid = state.DragSid
+            let dragging = gpuDragged state sid
             let ox = gpuShownX state sid
             let oy = gpuShownY state sid
             let oldFocus = gpuShownFocus state sid
+            // A touched title or edge stops where it is seen. The glide goes on if the
+            // contact ends without a movement.
+            let resting = TouchSeat.resting state.Touch sid
+            let goalX = if resting then ox else gpuSurfGet state sid 2
+            let goalY = if resting then oy else gpuSurfGet state sid 3
             let hold =
                 state.Parent.IsSome && not p.Reduced && not dragging && not m.Entering &&
                 (p.LaunchHeld &&& bit <> 0 || not m.Live || m.Identity <> p.Identity.[sid])
@@ -2194,7 +2236,7 @@ let private gpuPrismAdvance (state: GpuSurfaceState) (sample: int64<us>) ready =
                 PrismMotion.reset m
             else gpuPrismUnhold p sid
             // A held launch needs no frames of its own; the reply starts it.
-            if PrismMotion.update m now p.Identity.[sid] (gpuSurfGet state sid 2) (gpuSurfGet state sid 3)
+            if PrismMotion.update m now p.Identity.[sid] goalX goalY
                    (gpuSurfGet state sid 4) (gpuSurfGet state sid 5) (glow && sid = focused) dragging false p.Reduced &&
                not hold then
                 moving <- moving ||| bit
@@ -2276,7 +2318,7 @@ let private gpuPrismConfigure (state: GpuSurfaceState) =
     while mask <> 0 do
         let sid = gpuFirstSlot mask
         mask <- mask &&& (mask - 1)
-        if (p.Moving &&& (1 <<< sid) = 0 && sid <> state.DragSid) || deadlinePassed p.ConfigDue.[sid] then
+        if (p.Moving &&& (1 <<< sid) = 0 && not (gpuDragged state sid)) || deadlinePassed p.ConfigDue.[sid] then
             gpuFlushConfigure state sid
 
 // Runs before the loop samples damage, so the final step is presented too.
@@ -2320,58 +2362,71 @@ let private gpuBeginDrag (state: GpuSurfaceState) sid edges =
         (edges <> 0u && gpuDesktopNegotiatesSize state (gpuSurfGet state sid gpuSurfFlags))
     gpuPlanDone state sid
 
-// First real movement of a drag: take the window out of its tile or snap.
-// The pointer was at (pressX, pressY) until now.
+// First real movement of a drag: take the window out of its tile or snap. Its frame was
+// pressed at one point and is to stay under the other. Returns whether the window may
+// have been placed anew, so that the drag has to start over from there.
+let private gpuPrismDetach (state: GpuSurfaceState) sid (from: PrismLayout.Bounds) resized pressX pressY heldX heldY =
+    let win = state.Prism.Windows.[sid]
+    if not (gpuPrismTileable state sid) then false
+    // A client which resizes keeps the size of its snap. A projection
+    // would stay clipped to it, so give its own size back.
+    elif PrismLayout.isTiled win || (PrismLayout.isSnapped win && gpuFixedProjection state sid) then
+        PrismLayout.detach win
+        match gpuPrismReflow state sid with
+        | Some b when not resized ->
+            // Back to its floating size, still held at the same
+            // relative point of the title bar.
+            let struct (left, title, border) = frameInsets ()
+            let struct (lx, ly, mw, mh) = gpuWindowLimits state (gpuSurfGet state sid gpuSurfFlags)
+            let w = min mw (b.W - left - border)
+            let h = min mh (b.H - title - border)
+            let struct (x, y) =
+                if state.Look.Decoration.TabStyle = Theme.Spine then
+                    // Keep the pressed point of the tab under the pointer. Only
+                    // a window shorter than the tab can cut it above that point.
+                    let tab = (gpuNode state sid).Geometry
+                    let gripX = gpuClamp (pressX - from.X) 0 (tab.TitleBarWidth - 1)
+                    let gripY = gpuClamp (pressY - from.Y) 0 (min tab.TitleBarHeight (h + title + border) - 1)
+                    struct (heldX - gripX, heldY - gripY)
+                else
+                    let grab = (heldX - from.X) * b.W / max 1 from.W
+                    struct (heldX - grab, from.Y)
+            gpuPrismPlace state sid (gpuClamp (x + left) lx (lx + mw - w))
+                (gpuClamp (y + title) ly (ly + mh - h)) w h
+        | _ -> ()
+        true
+    else
+        PrismLayout.unsnap win
+        false
+
 let private gpuPrismDragMoved (state: GpuSurfaceState) sid pressX pressY =
     let p = state.Prism
     if p.On && not p.DragMoved then
         p.DragMoved <- true
         p.ClickSid <- -1
-        if gpuPrismTileable state sid then
-            let win = p.Windows.[sid]
-            // A client which resizes keeps the size of its snap. A projection
-            // would stay clipped to it, so give its own size back.
-            if PrismLayout.isTiled win || (PrismLayout.isSnapped win && gpuFixedProjection state sid) then
-                let from = gpuPrismOuter state sid
-                PrismLayout.detach win
-                match gpuPrismReflow state sid with
-                | Some b when state.DragEdges = 0u ->
-                    // Back to its floating size, still held at the same
-                    // relative point of the title bar.
-                    let struct (left, title, border) = frameInsets ()
-                    let struct (lx, ly, mw, mh) = gpuWindowLimits state (gpuSurfGet state sid gpuSurfFlags)
-                    let w = min mw (b.W - left - border)
-                    let h = min mh (b.H - title - border)
-                    let struct (x, y) =
-                        if state.Look.Decoration.TabStyle = Theme.Spine then
-                            // Keep the pressed point of the tab under the pointer. Only
-                            // a window shorter than the tab can cut it above that point.
-                            let tab = (gpuNode state sid).Geometry
-                            let gripX = gpuClamp (pressX - from.X) 0 (tab.TitleBarWidth - 1)
-                            let gripY = gpuClamp (pressY - from.Y) 0 (min tab.TitleBarHeight (h + title + border) - 1)
-                            struct (state.PointerX - gripX, state.PointerY - gripY)
-                        else
-                            let grab = (state.PointerX - from.X) * b.W / max 1 from.W
-                            struct (state.PointerX - grab, from.Y)
-                    gpuPrismPlace state sid (gpuClamp (x + left) lx (lx + mw - w))
-                        (gpuClamp (y + title) ly (ly + mh - h)) w h
-                | _ -> ()
-                gpuBeginDrag state sid state.DragEdges
-            else PrismLayout.unsnap win
+        let from = gpuPrismOuter state sid
+        if gpuPrismDetach state sid from (state.DragEdges <> 0u) pressX pressY state.PointerX state.PointerY then
+            gpuBeginDrag state sid state.DragEdges
         p.DragFrom <- gpuPrismOuter state sid
+
+// A moved window was let go at this point. Near an edge it snaps there, and can
+// return to the box which it had before the drag.
+let private gpuPrismDrop (state: GpuSurfaceState) sid from x y =
+    let p = state.Prism
+    let ws = WM.workspace state.Desktop
+    if ws >= 0 && ws < p.Workspaces.Length && gpuPrismTileable state sid then
+        let struct (minW, minH) = gpuPrismMinimum ()
+        match PrismLayout.snapPreview p.Workspaces.[ws] x y minW minH with
+        | Some b ->
+            PrismLayout.snap p.Windows.[sid] from b
+            p.Reflow <- true
+        | None -> ()
 
 let private gpuPrismRelease (state: GpuSurfaceState) sid resized =
     let p = state.Prism
     if p.On then
         p.Kick <- true
-        let ws = WM.workspace state.Desktop
-        if p.DragMoved && not resized && ws >= 0 && ws < p.Workspaces.Length && gpuPrismTileable state sid then
-            let struct (minW, minH) = gpuPrismMinimum ()
-            match PrismLayout.snapPreview p.Workspaces.[ws] state.PointerX state.PointerY minW minH with
-            | Some b ->
-                PrismLayout.snap p.Windows.[sid] p.DragFrom b
-                p.Reflow <- true
-            | None -> ()
+        if p.DragMoved && not resized then gpuPrismDrop state sid p.DragFrom state.PointerX state.PointerY
         p.DragMoved <- false
 
 // A second press on a title bar undoes a snap, or else toggles maximize.
@@ -2548,6 +2603,7 @@ let private gpuComposeOverlay (state: GpuSurfaceState) (ov: HostedOverlay) =
 // ---- Live appearance ----
 
 let private gpuCancelDrag (state: GpuSurfaceState) =
+    gpuTouchCancelChromes state
     let sid = state.DragSid
     if sid >= 0 then
         state.DragSid <- -1
@@ -2761,13 +2817,27 @@ let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction)
 
 let private gpuWindowMinimize (state: GpuSurfaceState) sid =
     state.Hidden <- state.Hidden ||| (1 <<< sid)
-    gpuWindowFocus state (WM.top state.Desktop (gpuEligible state))
+    // A contact can minimize a window which does not have the focus.
+    if sid = WM.focused state.Desktop then gpuWindowFocus state (WM.top state.Desktop (gpuEligible state))
+    else gpuSurfComposeSlot state sid
     gpuTouchCancelHidden state
+
+// The part of the frame at this point which acts now, as a contact would hold it.
+let private gpuChromePart (state: GpuSurfaceState) sid px py =
+    if not (gpuDecorated state sid) then TouchSeat.NoPart
+    else
+        match Window.hit (gpuNode state sid) px py with
+        | Scene.Close -> TouchSeat.CloseButton
+        | Scene.Maximize -> TouchSeat.MaximizeButton
+        | Scene.Minimize when state.Layer.IsSome || state.Overlay.IsSome -> TouchSeat.MinimizeButton
+        | Scene.Resize edges when gpuWindowResizable state sid -> TouchSeat.Border + int edges
+        | Scene.Move when gpuSurfGet state sid gpuSurfFull = 0 -> TouchSeat.Title
+        | _ -> TouchSeat.NoPart
 
 // Spine's tab has no maximize or minimize buttons: the right and middle pointer
 // buttons do that. True if the press was one of them on such a tab.
 let private gpuSpineTabButton (state: GpuSurfaceState) sid button =
-    if (button = 1 || button = 2) && sid >= 0 && state.GrabSid < 0 &&
+    if (button = 1 || button = 2) && sid >= 0 && state.GrabSid < 0 && TouchSeat.chrome state.Touch sid < 0 &&
        state.Look.Decoration.TabStyle = Theme.Spine && gpuDecorated state sid &&
        (gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0 then
         match Window.hit (gpuNode state sid) state.PointerX state.PointerY with
@@ -2829,7 +2899,10 @@ let private gpuWindowButton (state: GpuSurfaceState) lane button down stamp =
                     gpuWindowFocus state sid
                     // wm2's resize child overlaps the client. Hit-test chrome
                     // before forwarding an otherwise ordinary content press.
-                    if gpuDecorated state sid then
+                    // A frame which a contact holds is not the pointer's to use.
+                    if TouchSeat.chrome state.Touch sid >= 0 then
+                        decoration <- gpuChromePart state sid state.PointerX state.PointerY <> TouchSeat.NoPart
+                    elif gpuDecorated state sid then
                         decoration <- true
                         let px = state.PointerX
                         let py = state.PointerY
@@ -2925,29 +2998,119 @@ let private gpuRelativeInput (state: GpuSurfaceState) (source: GpuInputSource) k
 // ---- Touch: contacts of this desktop ----
 
 // The pointer is pressing, dragging or captured, or another contact is primary.
-// A new contact must then leave the focus, the panel and all chrome alone.
+// A new contact must then leave the focus and the panel alone. It may still take
+// the frame of a window which none of them holds.
 let private gpuTouchBusy (state: GpuSurfaceState) =
     state.GrabSid >= 0 || state.DragSid >= 0 || state.Buttons <> 0 || state.PanelLane >= 0 ||
     gpuTouchHeld state || gpuRelativeCaptured state
 
-// True if the frame owns this point, even if the contact may not act on it. A
-// frame only takes taps: moving and resizing follow the pointer.
-let private gpuTouchChrome (state: GpuSurfaceState) sid px py acts =
-    if not (gpuDecorated state sid) then false
+// Measure a contact from this point and the window's box where it is seen, which during
+// a glide is not yet its logical origin. A resized axis also takes the extent which is
+// seen, as a retained frame may hide the rest; any other keeps its logical one. A glide
+// can leave the work area, where no resize is allowed: a resized axis is then cut to it,
+// so that the held edge stays, and any other is shifted into it.
+let private gpuTouchGrip (state: GpuSurfaceState) index sid part px py =
+    let edges = TouchSeat.edges part
+    let struct (shownW, shownH) = gpuShownSize state sid
+    let struct (lx, ly, mw, mh) = gpuWindowLimits state (gpuSurfGet state sid gpuSurfFlags)
+    let axis resized origin shown extent low room =
+        if resized then
+            let near = max low origin
+            struct (near, min (origin + shown) (low + room) - near)
+        elif edges <> 0 then struct (gpuClamp origin low (low + room - extent), extent)
+        else struct (origin, extent)
+    let struct (x, w) = axis (edges &&& 12 <> 0) (gpuShownX state sid) shownW (gpuSurfGet state sid 4) lx mw
+    let struct (y, h) = axis (edges &&& 3 <> 0) (gpuShownY state sid) shownH (gpuSurfGet state sid 5) ly mh
+    TouchSeat.grip state.Touch index part px py x y w h
+
+// Take hold of a part of the frame, with or without the focus. Whoever holds the
+// window already, be it the pointer or a contact, keeps it.
+let private gpuTouchHold (state: GpuSurfaceState) lane device slot sid part px py =
+    if state.GrabSid <> sid && state.DragSid <> sid &&
+       not (RelativePointer.active state.Relative && state.Relative.Slot = sid) then
+        let index = TouchSeat.start state.Touch TouchSeat.Chrome lane device slot sid (gpuSurfToken state sid)
+        if index >= 0 then
+            // As in gpuBeginDrag, before the grip starts withholding sizes.
+            if TouchSeat.edges part <> 0 then gpuFlushConfigure state sid
+            TouchSeat.place state.Touch index px py
+            gpuTouchGrip state index sid part px py
+            if TouchSeat.isDrag part then state.Prism.Kick <- true
+
+// Move or resize by the whole way from the grip, so that lost positions, limits and
+// a change of direction cannot shift the window under the contact.
+let private gpuTouchDrag (state: GpuSurfaceState) index px py =
+    let c = TouchSeat.contact state.Touch index
+    let sid = c.Surface
+    let edges = TouchSeat.edges c.Part
+    if c.Moved && gpuPrismManaged state sid then
+        // A shortcut has just tiled or snapped it, so the layout owns it again.
+        gpuTouchFinish state index TouchSeat.Cancel (int64 (cycles ()))
+    elif c.Moved || px <> c.GripX || py <> c.GripY then
+        if not c.Moved then
+            c.Moved <- true
+            // Even a move to the logical origin has to leave the point of rest.
+            state.Prism.Kick <- true
+            let struct (left, title, _) = frameInsets ()
+            let outer = gpuPrismOuter state sid
+            let from = PrismLayout.bounds (gpuShownX state sid - left) (gpuShownY state sid - title) outer.W outer.H
+            gpuPrismDetach state sid from (edges <> 0) c.GripX c.GripY c.GripX c.GripY |> ignore
+            // The layout may also have placed the window since the DOWN, or a new frame
+            // may have changed what is seen of it.
+            gpuTouchGrip state index sid c.Part c.GripX c.GripY
+            // A live resize shows its whole target, even one of the size already granted.
+            if edges <> 0 && gpuRetained state sid then
+                gpuPrismUnretain state.Prism sid
+                gpuProject state sid
+                gpuSurfComposeSlot state sid
+        let dx = px - c.GripX
+        let dy = py - c.GripY
+        if edges = 0 then gpuWindowMoveLocked state sid (c.Left + dx) (c.Top + dy)
+        else
+            let flags = gpuSurfGet state sid gpuSurfFlags
+            let area = gpuWindowLimits state flags
+            let struct (lx, ly, mw, mh) = area
+            let limited = gpuDesktopNegotiatesSize state flags
+            // An axis without a held edge keeps its extent, whatever that is.
+            let wide = edges &&& 12 <> 0
+            let tall = edges &&& 3 <> 0
+            let roomX = if edges &&& 4 <> 0 then c.Left + c.Width - lx else lx + mw - c.Left
+            let roomY = if edges &&& 1 <> 0 then c.Top + c.Height - ly else ly + mh - c.Top
+            let maxW = if not wide then 0 elif limited then min CompositWire.MaxContentWidth roomX else roomX
+            let maxH = if not tall then 0 elif limited then min CompositWire.MaxContentHeight roomY else roomY
+            let struct (x, y, w, h) =
+                Composit.ResizeGeometry.resize (uint32 edges) c.Left c.Top c.Width c.Height dx dy
+                    (if wide then CompositWire.MinContent else 1) (if tall then CompositWire.MinContent else 1) maxW maxH
+            if gpuWindowFits state area (gpuMarking state sid).IsSome 0 x y w h then
+                gpuWindowGeometry state sid 0 x y w h |> ignore
+
+// A later event of a contact which holds a frame. The window hears of nothing but a
+// new size, and the pointer, its hover and the focus take no part.
+let private gpuTouchChrome (state: GpuSurfaceState) index px py phase stamp =
+    let c = TouchSeat.contact state.Touch index
+    let sid = c.Surface
+    if c.Token <> gpuSurfToken state sid then TouchSeat.release state.Touch index
     else
-        match Window.hit (gpuNode state sid) px py with
-        | Scene.Minimize when state.Layer.IsSome || state.Overlay.IsSome ->
-            if acts then gpuWindowMinimize state sid
-            true
-        | Scene.Close ->
-            if acts then gpuQueueClose state sid
-            true
-        | Scene.Maximize ->
-            if acts then gpuWindowFullscreen state sid
-            true
-        | Scene.Resize _ when gpuWindowResizable state sid -> true
-        | Scene.Move when gpuSurfGet state sid gpuSurfFull = 0 -> true
-        | _ -> false
+        let part = c.Part
+        if phase <> TouchSeat.Cancel then
+            TouchSeat.place state.Touch index px py
+            if TouchSeat.isDrag part then gpuTouchDrag state index px py
+        // The drag itself may have ended the contact.
+        if TouchSeat.ends phase && c.Kind = TouchSeat.Chrome then
+            let dropped = c.Moved && part = TouchSeat.Title
+            if c.Moved && TouchSeat.edges part <> 0 then gpuViewport state sid
+            gpuTouchFinish state index phase stamp
+            if phase = TouchSeat.Up then
+                if dropped then
+                    let struct (left, title, border) = frameInsets ()
+                    let from =
+                        PrismLayout.bounds (c.Left - left) (c.Top - title) (c.Width + left + border) (c.Height + title + border)
+                    gpuPrismDrop state sid from px py
+                // A button acts only if it is still what lies under the contact.
+                elif not (TouchSeat.isDrag part) && gpuWindowHit state px py = sid && gpuChromePart state sid px py = part then
+                    if part = TouchSeat.CloseButton then gpuQueueClose state sid
+                    elif part = TouchSeat.MaximizeButton then gpuWindowFullscreen state sid
+                    elif part = TouchSeat.MinimizeButton then gpuWindowMinimize state sid
+            gpuCursorRefresh state ()
 
 let private gpuTouchLocal (state: GpuSurfaceState) sid px py = gpuContentPoint state sid px py
 
@@ -2986,13 +3149,15 @@ let private gpuTouchDown (state: GpuSurfaceState) lane device slot px py stamp =
         let acts = not busy && TouchSeat.mayFocus state.Touch (WM.focused state.Desktop) sid
         if sid < 0 then
             if acts then gpuWindowFocus state -1
-        else
+        // While a contact holds the frame, others leave the whole window alone.
+        elif TouchSeat.chrome state.Touch sid < 0 then
             let flags = gpuSurfGet state sid gpuSurfFlags
             let focusable = (flags &&& COMP_F_NO_FOCUS) = 0
             let native = (flags &&& COMP_F_NESTED_SEAT) <> 0
             if focusable && acts then gpuWindowFocus state sid
-            if not (focusable && gpuTouchChrome state sid px py acts) && (native || not busy) then
-                gpuTouchPress state lane device slot sid native px py stamp
+            let part = if focusable then gpuChromePart state sid px py else TouchSeat.NoPart
+            if part <> TouchSeat.NoPart then gpuTouchHold state lane device slot sid part px py
+            elif native || not busy then gpuTouchPress state lane device slot sid native px py stamp
         gpuCursorRefresh state ()
 
 // The destination is fixed. Only the position within it changes, and outside the
@@ -3042,6 +3207,8 @@ let private gpuTouchInput (state: GpuSurfaceState) lane device slot phase px py 
     if phase = TouchSeat.Down then
         // A second DOWN without an UP neither retargets nor presses again.
         if index < 0 && x = px && y = py then gpuTouchDown state lane device slot x y stamp
+    elif index >= 0 && (TouchSeat.contact state.Touch index).Kind = TouchSeat.Chrome then
+        if phase = TouchSeat.Move || TouchSeat.ends phase then gpuTouchChrome state index x y phase stamp
     elif index >= 0 then
         if phase = TouchSeat.Move then gpuTouchMove state index x y stamp
         elif TouchSeat.ends phase then gpuTouchEnd state index x y phase stamp
@@ -3537,7 +3704,7 @@ let private gpuRelativePointer (state: GpuSurfaceState) owner token serial opera
             if operation = RelativePointer.Acquire then
                 let allowed =
                     eligible && not (gpuConfigPending state sid) && state.DragSid < 0 && not (gpuTouchHeld state) &&
-                    (state.GrabSid < 0 || state.GrabSid = sid) &&
+                    TouchSeat.chrome state.Touch sid < 0 && (state.GrabSid < 0 || state.GrabSid = sid) &&
                     state.PopupBottom = 0 && not (shellCaptures state state.PointerY)
                 let struct (next, rc) =
                     RelativePointer.acquire now (int64 (cycles ())) allowed owner sid token serial state.Relative
@@ -3738,6 +3905,7 @@ let private gpuResizeWindows (state: GpuSurfaceState) w h =
     state.PointerX <- x
     state.PointerY <- y
     state.DragSid <- -1
+    gpuTouchCancelChromes state
     for sid = 0 to gpuSurfMax - 1 do
         if gpuSurfOk state sid = 1 && gpuSurfGet state sid gpuSurfWindow = 1 then
             gpuWindowAction state sid CompositWire.Reflow 0 0 |> ignore
@@ -4137,6 +4305,7 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
                 state.Buttons <- 0
                 state.DragSid <- -1
                 state.GrabSid <- -1
+                gpuTouchCancelChromes state
             if sid >= 0 then
                 gpuQueueFocus state sid p.Focused
                 // The focus-out also ends what a contact pressed there.

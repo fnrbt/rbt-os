@@ -138,6 +138,46 @@ release reused stale.[2]
 check "nothing is counted twice" (-1, true) (find reused 0 0 3, mayFocus reused (fst a) (fst b))
 check "no lease, no capture" -1 (press reused Native 4 (fst b, -1))
 
+// ---- frames ----------------------------------------------------------------------
+
+let frames = create ()
+let c1 = show ()
+let hold part kind slot target =
+    let index = press frames kind slot target
+    if index >= 0 && kind = Chrome then grip frames index part 10 20 1 2 300 200
+    index
+let title = hold Title Chrome 0 a
+let corner = hold (Border + 9) Chrome 1 c1
+check "each surface has its own" (title, corner, -1) (chrome frames (fst a), chrome frames (fst c1), chrome frames -1)
+check "a title moves, a border resizes" [ (true, false); (true, true) ]
+    [ for s, _ in [ a; c1 ] -> (dragging frames s, resizing frames s) ]
+check "a title and a border rest" (true, true) (resting frames (fst a), resting frames (fst c1))
+(contact frames title).Moved <- true
+check "each until it moves" (false, true) (resting frames (fst a), resting frames (fst c1))
+check "only a border has edges" [ 0; 0; 0; 0; 1; 10 ]
+    (List.map edges [ CloseButton; MaximizeButton; MinimizeButton; Title; Border + 1; Border + 10 ])
+check "nobody else gets a held surface" [ -1; -1; -1 ] [ for kind in [ Chrome; Native; Primary ] -> hold Title kind 2 a ]
+check "the button stays free, the focus stays put" (-1, false, true)
+    (primary frames, mayFocus frames (fst a) (fst c1), mayFocus frames (fst a) (fst a))
+blur frames (fst a)
+check "a frame does not need the focus" title (chrome frames (fst a))
+release frames title
+check "the other one still pins it" (-1, false) (chrome frames (fst a), mayFocus frames (fst a) (fst c1))
+let content = hold NoPart Native 0 a
+check "touched content keeps its frame" -1 (hold Title Chrome 3 a)
+owe frames content Up 0L
+let again = hold CloseButton Chrome 3 a
+check "a finished contact does not, and a button drags nothing" (true, false) (again >= 0, dragging frames (fst a))
+lease LeaseWire.Release (fst c1) |> ignore
+let c2 = show ()
+check "same slot, new lease again" (fst c1) (fst c2)
+let renewed = hold Title Chrome 4 c2
+check "a new lease ends the old hold" (-1, renewed, false)
+    (find frames 0 0 1, chrome frames (fst c2), resizing frames (fst c2))
+drop frames (fst c2)
+drop frames (fst a)
+check "nothing is held" (-1, -1, true) (chrome frames (fst c2), chrome frames (fst a), mayFocus frames (fst a) (fst c2))
+
 // ---- capacity and malformed words ------------------------------------------------
 
 let full = create ()
@@ -153,4 +193,4 @@ for word in [ -1; pack 0 (Down - 1); pack 0 (Cancel + 1); pack Capacity Down; pa
 check "largest contact" (true, Capacity - 1, Cancel)
     (let word = pack (Capacity - 1) Cancel in packedValid word, packedId word, packedPhase word)
 
-printfn "touch seat: focus, capture, primary button, leases, clipping and backpressure PASS"
+printfn "touch seat: focus, capture, primary button, leases, frames, clipping and backpressure PASS"
