@@ -68,8 +68,9 @@ let private gtGen9Info name ids version =
       CmdVer = version; IdleBases = [| |]; Wa = gtWaNone }
 let private gtInfoSkl = gtGen9Info "SKL" [| 0x1916 |] 900
 let private gtInfoKbl = gtGen9Info "KBL" [| 0x5916; 0x5917 |] 950
-let private gtInfoWhl = gtGen9Info "WHL" [| 0x3EA0 |] 950
-let gtInfos = [| gtInfoAdlS; gtInfoAdlP; gtInfoDg2; gtInfoSkl; gtInfoKbl; gtInfoWhl |]
+// i915 treats WHL-U as Coffee Lake, including both workaround checks below.
+let private gtInfoCfl = gtGen9Info "WHL/CFL" IntelScanout.cflGt2Ids 950
+let gtInfos = [| gtInfoAdlS; gtInfoAdlP; gtInfoDg2; gtInfoSkl; gtInfoKbl; gtInfoCfl |]
 let mutable gtInfo = gtInfoAdlS
 let mutable gtEngCount = 2
 
@@ -553,10 +554,10 @@ let private gtGen9Setup () =
         gtGen9Rpcs <- (1 <<< 31) ||| (eus <<< 4) ||| eus
         gtWr 0xFDC ((gtRd 0xFDC &&& ~~~0x0F000000) ||| (first <<< 24))
         // WaDisableHDCInvalidation, WaDisableKillLogic, WaDisableGafsUnitClkGating.
-        let whl = gtInfoHas gtInfoWhl gpuPciDid = 1
-        gtWr 0x4090 (gtRd 0x4090 ||| (1 <<< 25) ||| (if whl then 0 else 0x100))
+        let cfl = gtInfoHas gtInfoCfl gpuPciDid = 1
+        gtWr 0x4090 (gtRd 0x4090 ||| (1 <<< 25) ||| (if cfl then 0 else 0x100))
         gtWr 0x4DDC (gtRd 0x4DDC ||| (1 <<< 31) ||| (1 <<< 27))
-        if not whl then
+        if not cfl then
             gtWr 0x940C (gtRd 0x940C ||| (1 <<< 14))
             if gtInfo.CmdVer = 950 || gpuPciRevision < 7 then
                 gtWr 0x4AB0 (gtRd 0x4AB0 ||| (1 <<< 18))
@@ -897,7 +898,7 @@ let private gtGen9InitIndirect c regs =
         kWr32 page 128<bytes> 0x11000011
         kWr32 page 204<bytes> 0
         kWr32 page 208<bytes> 0
-    elif gtInfoHas gtInfoWhl gpuPciDid = 1 || gpuPciRevision >= 2 then
+    elif gtInfoHas gtInfoCfl gpuPciDid = 1 || gpuPciRevision >= 2 then
         kWr32 page 136<bytes> 0x21002100
     kWr32 regs (27 * 4<bytes>) (wa ||| 4)
     kWr32 regs (29 * 4<bytes>) (0x26 <<< 6)

@@ -443,7 +443,117 @@ check true (audioShouldSyncTsCdclk true 14 true 307200 400)
 check false (audioShouldSyncTsCdclk true 13 false -1 399)
 check false (audioShouldSyncTsCdclk true 13 false 307200 0)
 check false (audioShouldSyncTsCdclk true 13 true 307200 -1)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, Wave 15 dynamic cap gating & PWMGEN readback, Wave 16 BIOS 0x721[3]/0x728 preservation & AUD_TS_CDCLK_N guard, Wave 17 edpAuxBlcBiosFreqAction helper, Wave 18 displayVer>=13 audioWellIsOn guard for adOnCdclkChange, Wave 19 deferred adPowerGet TS_CDCLK sync & mdEdpAuxBlcResolveFreq parity, Wave 20 audioShouldSyncTsCdclk predicate, lost route and failed posting reads"
+
+// Double-buffered handoff on CFL-S 3E98: 1920x1080, 7680 bytes of pixels in
+// a 7936 byte pitch, at a nonzero GGTT offset. Synthetic register values.
+let fbSurface = 0x01234000
+let fbPitch = 7936
+let fbAperture = 0x10000000L
+let plane pipe surface =
+    let d = pipe * 0x1000
+    [0x70180 + d, 0x84000000; 0x70188 + d, fbPitch / 64; 0x70190 + d, (1079 <<< 16) ||| 1919
+     0x7019C + d, surface; 0x701AC + d, surface]
+let edpRoute source = [0x7F008, 0xC0000000; 0x6F400, 0x82000006 ||| (source <<< 12)]
+let regularRoute pipe = [0x70008 + pipe * 0x1000, 0xC0000000]
+let wellsOn = [0x45404, 0x50000000]
+// Later entries win, like a register override.
+let handoffAt surface aperture regs =
+    let values = Map.ofList regs
+    let read r = Map.tryFind r values |> Option.defaultValue 0
+    gen9AdoptPipe 0x3E98 (gen9PoweredPipes read) surface 1920 1080 fbPitch aperture read
+let handoff regs = handoffAt fbSurface fbAperture regs
+
+for pipe, source in [0,0; 0,4; 1,5; 2,6] do
+    check pipe (handoff (wellsOn @ plane pipe fbSurface @ edpRoute source))
+for pipe in 0..2 do
+    check pipe (handoff (wellsOn @ plane pipe fbSurface @ regularRoute pipe))
+    check -1 (handoff (wellsOn @ plane pipe fbSurface))
+
+let edpB = wellsOn @ plane 1 fbSurface @ edpRoute 5
+for reg, value in
+    [0x7F008, 0; 0x7F008, 0x80000000; 0x7F008, 0x40000000; 0x7F008, -1
+     0x6F400, 0; 0x6F400, -1; 0x6F400, 0x02005006; 0x6F400, 0x83005006; 0x6F400, 0x92005006
+     0x6F400, 0x82000006; 0x6F400, 0x82003006; 0x6F400, 0x82006006
+     0x71180, 0x04000000; 0x71180, 0x84000400; 0x71180, -1; 0x71188, 120; 0x71190, (1199 <<< 16) ||| 1919
+     0x7119C, 0x02000000; 0x711AC, 0x02000000; 0x711AC, -1; 0x711A4, 4] do
+    check -1 (handoff (edpB @ [reg, value]))
+for conf in [0; 0x80000000; 0x40000000; -1] do
+    check -1 (handoff (wellsOn @ plane 1 fbSurface @ [0x71008, conf]))
+
+// A stale plane on stopped pipe A must not hide B. A running or unreadable
+// pipe A showing any part of the surface is a clone; another surface is not.
+let staleA = edpB @ plane 0 fbSurface
+check 1 (handoff staleA)
+check -1 (handoff (staleA @ [0x70008, -1]))
+check -1 (handoff (staleA @ [0x70008, 0x80000000]))
+check -1 (handoff (staleA @ regularRoute 0))
+check -1 (handoff (staleA @ regularRoute 0 @ [0x70180, 0x84000400]))
+check -1 (handoff (edpB @ plane 0 (fbSurface + 0x1000) @ regularRoute 0))
+check 1 (handoff (edpB @ plane 0 0x03000000 @ regularRoute 0))
+check -1 (handoff (wellsOn @ plane 0 fbSurface @ regularRoute 0 @ plane 2 fbSurface @ regularRoute 2))
+
+// Overlap from either side. The surface ends at 01A60800, and a same-sized
+// plane at 00A07000 ends 2 KiB below it.
+for start, expected in
+    [0x01A60000, -1; 0x01A61000, 1; 0x01233000, -1; 0x00A08000, -1; 0x00A07000, 1] do
+    check expected (handoff (edpB @ plane 0 start @ regularRoute 0))
+    check 1 (handoff (edpB @ plane 0 start)) // stopped
+// A tiled or half-latched plane below the surface has no known end.
+for reg, value in [0x70180, 0x84000400; 0x701AC, 0x00A06000] do
+    check -1 (handoff (edpB @ plane 0 0x00A07000 @ regularRoute 0 @ [reg, value]))
+
+// Color key and async flip stay on the CPU aperture, which readPlane still
+// accepts. They don't matter on an unrelated plane.
+for flags in [1 <<< 21; 1 <<< 22; 3 <<< 21; 1 <<< 9] do
+    let flagged = edpB @ [0x71180, 0x84000000 ||| flags]
+    let values = Map.ofList flagged
+    check (Some (struct (fbSurface, 1920, 1080, fbPitch)))
+          (readPlane 0x3E98 9 1 fbAperture (fun r -> Map.tryFind r values |> Option.defaultValue 0))
+    check -1 (handoff flagged)
+    check 1 (handoff (edpB @ plane 0 0x03000000 @ regularRoute 0 @ [0x70180, 0x84000000 ||| flags]))
+
+// Forbidden registers fault. With PW2 off only pipe A and the eDP transcoder
+// may be read, and with its state unreadable no plane or transcoder at all.
+let handoffWithout forbidden regs =
+    let values = Map.ofList regs
+    let read r =
+        if forbidden r then failwithf "unsafe read %x" r
+        Map.tryFind r values |> Option.defaultValue 0
+    gen9AdoptPipe 0x3E98 (gen9PoweredPipes read) fbSurface 1920 1080 fbPitch fbAperture read
+// Regular transcoders A/B/C (timing, DDI, clock select, conf), planes B/C.
+let inPw2 r =
+    (r >= 0x60000 && r < 0x63000) || (r >= 0x46140 && r < 0x4614C) ||
+    r = 0x70008 || (r >= 0x71000 && r < 0x73000)
+for wells, pipes in
+    [-1, 0; 0, 1; 0x10000000, 1; 0x20000000, 1; 0x80000000, 1; 0xB0000000, 1; 0x40000000, 3; 0x50000000, 3] do
+    check pipes (gen9PoweredPipes (fun r -> check 0x45404 r; wells))
+check -1 (handoffWithout (fun r -> r >= 0x60000 && r < 0x80000) ([0x45404, -1] @ plane 0 fbSurface @ regularRoute 0))
+check 0 (handoff (wellsOn @ plane 0 fbSurface @ regularRoute 0))
+// PW2 off, or requested but not up: only a provably running eDP on pipe A is
+// adopted. Regular transcoder A looks enabled here, but must not be read.
+for wells in [0; 0x10000000; 0x80000000; 0xB0000000] do
+    let regularA = [0x45404, wells] @ plane 0 fbSurface @ regularRoute 0
+    check -1 (handoffWithout inPw2 regularA)
+    for source in [0; 4] do
+        let edpA = regularA @ edpRoute source
+        check 0 (handoffWithout inPw2 edpA)
+        for reg, value in
+            [0x7F008, -1; 0x7F008, 0; 0x7F008, 0x80000000; 0x7F008, 0x40000000
+             0x6F400, -1; 0x6F400, 0; 0x6F400, 0x02000006; 0x6F400, 0x83000006; 0x6F400, 0x92000006
+             0x6F400, 0x82003006; 0x6F400, 0x82005006; 0x6F400, 0x82006006] do
+            check -1 (handoffWithout inPw2 (edpA @ [reg, value]))
+// With PW2 up, eDP on pipe A still leaves regular transcoder A alone.
+for source in [0; 4] do
+    check 0 (handoffWithout ((=) 0x70008) (wellsOn @ plane 0 fbSurface @ edpRoute source))
+
+// Exact aperture end, then the last surface whose padded end still aligns
+// up to 1 MiB within a signed 32-bit GGTT offset.
+let fbEnd = int64 fbSurface + int64 fbPitch * 1080L
+check 1 (handoffAt fbSurface fbEnd edpB)
+check -1 (handoffAt fbSurface (fbEnd - 1L) edpB)
+for surface, expected in [0x7F6C4000, 1; 0x7F6C5000, -1; 0x80000000, -1] do
+    check expected (handoffAt surface 0x100000000L (wellsOn @ plane 1 surface @ edpRoute 5))
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, Wave 15 dynamic cap gating & PWMGEN readback, Wave 16 BIOS 0x721[3]/0x728 preservation & AUD_TS_CDCLK_N guard, Wave 17 edpAuxBlcBiosFreqAction helper, Wave 18 displayVer>=13 audioWellIsOn guard for adOnCdclkChange, Wave 19 deferred adPowerGet TS_CDCLK sync & mdEdpAuxBlcResolveFreq parity, Wave 20 audioShouldSyncTsCdclk predicate, CFL-S double-buffered handoff pipe selection, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

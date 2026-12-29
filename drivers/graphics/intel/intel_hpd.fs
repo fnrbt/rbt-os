@@ -792,7 +792,13 @@ let intelBindScanout gen allowGen9 =
         if ddi && layout = 2 && not (kIsNull gop) && kDiff gop intelAper <= 0x7FFFFFFFL<bytes> then
             mdSklStart (int (kDiff gop intelAper)) read
         let mutable pipe = 0
-        let count = if gen < 7 then 2 else 3
+        let accelerate = gen = 9 && allowGen9
+        // Gen9 Core: never touch pipes or transcoders in an unpowered PW2,
+        // with or without a GOP. BXT/GLK have other wells.
+        let count =
+            if gen < 7 then 2
+            elif gen = 9 && not (IntelScanout.isGen9LpDid gpuPciDid) then IntelScanout.gen9PoweredPipes read
+            else 3
         while pipe < count && gpuReady = 0 do
             match IntelScanout.readPlane gpuPciDid gen pipe intelAperBytes read with
             | Some (struct (surface, w, h, pitch)) ->
@@ -804,10 +810,16 @@ let intelBindScanout gen allowGen9 =
                     gpuFbStride <- pitch
                     gpuBackend <- 6
                     gpuReady <- 1
+                    // This plane may be stale, on a stopped pipe. Only flip
+                    // the single running pipe that shows the same surface.
+                    let active =
+                        if accelerate then IntelScanout.gen9AdoptPipe gpuPciDid count surface w h pitch intelAperBytes read
+                        else -1
+                    let shown = if active >= 0 then active else pipe
                     putS "[GPU-INTEL] aperture gen="
                     putd gen
                     putS " pipe="
-                    putd pipe
+                    putd shown
                     putS " mode="
                     putd w
                     putc 120
@@ -816,12 +828,13 @@ let intelBindScanout gen allowGen9 =
                     putd pitch
                     nl ()
                     if ddi then
-                        intelAdoptDdi layout pipe read
-                        let mutable other = pipe + 1
+                        intelAdoptDdi layout shown (count = 3) read
+                        let mutable other = shown + 1
                         while other < count do
                             intelLogExternalRoute other read
                             other <- other + 1
-                    if gen = 9 && allowGen9 then intelAdoptGen9 pipe surface
+                    if active >= 0 then intelAdoptGen9 active surface
+                    elif accelerate then putS "[GPU-INTEL] Gen9 pipe stopped, shared or unknown; retained firmware scanout\n"
             | None -> ()
             pipe <- pipe + 1
     if gpuReady = 0 then

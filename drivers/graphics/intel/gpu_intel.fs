@@ -632,7 +632,8 @@ let intelLogExternalRoute pipe read =
         putS (if mode = 2 then " DP SST\n" elif mode = 1 then " DVI\n" else " HDMI\n")
     | None -> ()
 
-let intelAdoptDdi layout pipe read =
+// regular: the regular transcoders are powered and may be read.
+let intelAdoptDdi layout pipe regular read =
     let struct (ok, ddi, power, ctl, increment, period, pct) =
         IntelScanout.readPchPanelFields layout pipe read
     if ok then
@@ -649,7 +650,7 @@ let intelAdoptDdi layout pipe read =
         putS "[GPU-INTEL] eDP PCH brightness "
         putd pct
         putS "% (kept)\n"
-    else
+    elif regular then
         intelLogExternalRoute pipe read
     intelHpdStable <- IntelScanout.externalHpd read
     intelHpdSample <- intelHpdStable

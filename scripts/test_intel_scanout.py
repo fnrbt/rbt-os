@@ -33,6 +33,9 @@ class Handoff(vf.VfioUserFakeGpu):
                            (0x6001c if legacy else 0x70190,
                             (799 << 16 | 599) if legacy else (599 << 16 | 799))]:
             vf.put_u32(self.bar, reg + 0x1000, value)
+        if self.args.device == 0x1916:
+            # HSW_PWR_WELL_CTL2: PW1 and PW2 are up. Pipe B needs PW2.
+            vf.put_u32(self.bar, 0x45404, 0x50000000)
 
     def _reply(self, conn, msg_id, cmd, payload=b'', error=0):
         if cmd == vf.VFIO_USER_DEVICE_GET_REGION_INFO and not error and struct.unpack_from('<I', payload, 8)[0] == 2:

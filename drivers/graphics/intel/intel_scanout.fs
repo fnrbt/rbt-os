@@ -35,6 +35,11 @@ let generation (did: int) =
         | 0xA720 | 0xA721 | 0xA7A0 | 0xA7A1 | 0xA7A8 | 0xA7A9 | 0xA7AA | 0xA7AB | 0xA7AC | 0xA7AD -> 12
         | _ -> 0
 
+// 3EA0 is the one WHL-U GT2 already supported here, not all of
+// INTEL_WHL_U_GT2_IDS. The rest is INTEL_CFL_S_GT2_IDS. i915_pci.c maps both
+// to cfl_gt2_info, so gt_intel.fs drives them with one record and WA list.
+let cflGt2Ids : int[] = [| 0x3EA0; 0x3E91; 0x3E92; 0x3E96; 0x3E98; 0x3E9A |]
+
 // i915 i9xx_get_initial_plane_config / skl_get_initial_plane_config.
 // Only adopt an already latched linear XRGB8888 surface. Do not change
 // power wells, clocks, GGTT entries, panel timing, or firmware fences.
@@ -805,6 +810,77 @@ let sklTransConfReg (isEdp: bool) (pipe: int) =
     if isEdp then 0x7F008
     elif pipe >= 0 && pipe <= 3 then 0x70008 + pipe * 0x1000
     else -1
+
+// Gen9 Core pipes whose planes may be read. HSW_PWR_WELL_CTL2 bit 30 is the
+// PW2 state (bit 31 is only the request). i915 SKL_PW_2_POWER_DOMAINS: PW2
+// gates pipes B and C and all regular transcoders, A included. So a count of
+// 1 leaves just pipe A and TRANSCODER_EDP. A failed read allows none.
+let gen9PoweredPipes (read: int -> int) =
+    let wells = read 0x45404
+    if wells = -1 then 0
+    elif wells &&& (1 <<< 30) = 0 then 1
+    else 3
+
+// Whether a Gen9 Core pipe feeds a transcoder: 1 = running, 0 = stopped,
+// -1 = failed read, enable/state bits disagree, or undecodable eDP source.
+// Without PW2 (powered < 3) only eDP can be checked, so anything else is -1.
+let private sklPipeState powered pipe (read: int -> int) =
+    let edp = read (sklTransConfReg true pipe)
+    let edpStopped = edp <> -1 && edp &&& 0xC0000000 = 0
+    let ddi = if edp = -1 || edpStopped then 0 else read 0x6F400
+    // Enabled, port A, DP SST. An all-ones read fails this too.
+    let source = if ddi &&& 0xF7000000 = 0x82000000 then sklEdpTransPipe ddi else -1
+    if source = pipe && edp &&& 0xC0000000 = 0xC0000000 then 1
+    elif powered < 3 then -1
+    else
+        let conf = read (sklTransConfReg false pipe)
+        if conf <> -1 && conf &&& 0xC0000000 = 0xC0000000 then 1
+        elif conf = -1 || conf &&& 0xC0000000 <> 0 then -1
+        elif edpStopped || (source >= 0 && source <> pipe) then 0
+        else -1
+
+// The one running pipe that scans out this surface, or -1 to leave firmware
+// in charge. Flipping just one pipe of a clone would strand the other panel,
+// so any other pipe not known to be stopped must not show the surface.
+// powered comes from gen9PoweredPipes.
+let gen9AdoptPipe did powered surface width height pitch apertureBytes (read: int -> int) =
+    let first = int64 surface
+    let last = first + int64 pitch * int64 height
+    // intelPickGgttBase works in int: 32-row padding, then 1 MiB alignment.
+    let padded = first + int64 pitch * ((int64 height + 31L) / 32L * 32L)
+    if surface < 0 || padded + 0xFFFFFL > 0x7FFFFFFFL then -1
+    else
+        let mutable found = -1
+        let mutable safe = true
+        for pipe = 0 to powered - 1 do
+            let delta = pipe * 0x1000
+            let ctl = read (0x70180 + delta)
+            if ctl &&& (1 <<< 31) <> 0 then
+                let armed = read (0x7019C + delta)
+                let live = read (0x701AC + delta)
+                let armedAt = int64 armed &&& 0xFFFFF000L
+                let liveAt = int64 live &&& 0xFFFFF000L
+                let plane = readPlane did 9 pipe apertureBytes read
+                // A plane starting below the surface must be linear and
+                // decodable to prove that it ends before it.
+                let endsBefore =
+                    match plane with
+                    | Some (struct (s, _, h, p)) -> int64 s + int64 p * int64 h <= first
+                    | None -> false
+                let apart =
+                    ctl <> -1 && armed <> -1 && live <> -1 &&
+                    ((armedAt >= last && liveAt >= last) || endsBefore)
+                let state = if apart then 0 else sklPipeState powered pipe read
+                if state <> 0 then
+                    // Flips replace only PLANE_SURF: no color key (22:21) or
+                    // async flip (9) may stay armed.
+                    let matches =
+                        match plane with
+                        | Some (struct (s, w, h, p)) ->
+                            s = surface && w = width && h = height && p = pitch && ctl &&& 0x00600200 = 0
+                        | None -> false
+                    if state = 1 && matches && found < 0 then found <- pipe else safe <- false
+        if safe then found else -1
 
 let sklIsKblBufTrans did =
     let hi = (did >>> 8) &&& 0xFF

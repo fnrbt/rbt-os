@@ -16,7 +16,7 @@
 source "$ROOT/harness/multi/devices/gpu/host.sh"
 
 gt_opt() { [[ ",$DEV_ARG," == *",$1,"* ]]; }
-gpu_seed() {
+gt_seed_source() {
     local a=gop_1024x768
     gt_opt adlp && a=laptop_edp_1920x1080
     gt_opt xtiled && a=gop_1024x768_xtiled
@@ -25,7 +25,31 @@ gpu_seed() {
     [[ -r $f ]] || f="$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json"
     echo "$f"
 }
-eval "gpu_model_args_base() $(declare -f gpu_model_args | tail -n +2)"
+gpu_seed() {
+    local f; f=$(gt_seed_source)
+    if gt_opt platform=kbl; then f="$DEV_DIR/$(basename "$f" .json)_kbl.json"; fi
+    echo "$f"
+}
+# The seeds are ADL-S captures, with PW1..PW5 in the low bits of PWR_WELL_CTL.
+# On KBL, PW1/PW2 are fields 14/15: state bits 28/30 are visible in all four
+# copies, and firmware holds request bits 29/31 in the BIOS copy.
+dev_prepare() {
+    gt_opt platform=kbl || return 0
+    python3 -I - "$(gt_seed_source)" "$(gpu_seed)" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    seed = json.load(f)
+regs = seed["registers"]
+for reg in (0x45400, 0x45404, 0x45408, 0x4540C):
+    key = f"0x{reg:06x}"
+    wells = 0xF0000000 if reg == 0x45400 else 0x50000000
+    regs[key] = f"0x{int(regs.get(key, '0'), 16) & 0x0FFFFFFF | wells:08x}"
+with open(sys.argv[2], "w") as f:
+    json.dump(seed, f, indent=1)
+    f.write("\n")
+PY
+}
+eval "gpu_model_args_base()$(declare -f gpu_model_args | tail -n +2)"
 gpu_model_args() {
     local a; a=$(gpu_model_args_base)
     if gt_opt adlp && [[ $a != *"--platform"* ]]; then a="$a --platform adl-p"; fi
