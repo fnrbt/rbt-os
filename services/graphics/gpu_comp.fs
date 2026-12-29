@@ -38,6 +38,11 @@ let private gpuSurfSerial = 13
 let private gpuSurfBufW = 14
 let private gpuSurfBufH = 15
 let private gpuSurfFull = 16
+// Content stamp of the application image in Inherited, or 0 if it has none. An
+// int64: use kRd64 and kWr64, since gpuSurfGet and gpuSurfSet would truncate it.
+let private gpuSurfSceneStamp = 17
+// The SceneShows serial assigned to this slot's latest show, as an int64.
+let private gpuSurfSceneShow = 18
 // Cached delivery readiness for the input and writable wait sets.
 let private gpuSurfDelivery = 21
 let private gpuSurfDamageX = 22
@@ -52,7 +57,7 @@ let private gpuSurfImage = 28
 // for a bad marker. Only a window with a delegation ever has one.
 let private gpuSurfLease = 29
 let private gpuSurfAwaitFrame = 30
-// Layered nested frames composed on the host GPU for this window.
+// Application images of layered nested frames finished by the host GPU for this window.
 let private gpuSurfScenes = 31
 open WindowPolicy
 open Presentation
@@ -339,17 +344,28 @@ type DesktopShell =
 // shows; the tail has these words, the visible rectangles, and the pixels of
 // the application in tightly packed rows. It never names a buffer or resource.
 //   0 magic, 1 version, 2 total bytes, 3 base w|h<<16, 4 app w|h<<16,
-//   5 rectangle count, 6 lease key or zero, 7 zero, then per rectangle three
-//   x|y<<16 pairs: app origin, base origin, size. The rest of the header is zero.
+//   5 rectangle count, 6 lease key or zero, 7 low word of the content stamp or
+//   zero, then per rectangle three x|y<<16 pairs: app origin, base origin, size.
+//   The last word of the header, 511, is the high word of the stamp in version 2.
+//   At most 96 rectangles end before word 296, so the two never overlap. The rest
+//   of the header is zero.
 // With a lease key there are no application pixels: the frame ends with the header.
 // The key means something only to the render session of the same connection.
+// Version 2 has a stamp and no lease key; version 1 has no stamp, and its last word
+// is ignored. A stamp is a positive int64 whose low word is not zero: the one frame
+// in 2^32 whose low word would be zero is sent as version 1. Equal stamps on
+// consecutive frames of one surface promise equal application pixels. The promise
+// can only make that surface show its own older pixels.
 [<Literal>]
 let private gpuSceneMagic = 0x4E435352 // "RSCN"
 [<Literal>]
 let private gpuSceneVersion = 1
+[<Literal>]
+let private gpuSceneStampedVersion = 2
 let private gpuSceneHeader = RENDER_SCENE_HEADER
 [<Literal>]
 let private gpuSceneRects = 8
+let private gpuSceneStampHigh = gpuSceneHeader / 4 - 1
 let private gpuSceneMaxBytes = RENDER_SCENE_MAX_BYTES
 
 // The application pixels of one layered frame, borrowed until it is sent. The
@@ -432,6 +448,10 @@ type private PrismOutput =
       mutable LaunchHeld: int
       mutable LaunchSent: int
       mutable NextFrame: Deadline
+      // Slots whose CONFIGURE waits while they glide to a new layout, and when
+      // each is sent at the latest. ConfigDue means nothing for other slots.
+      mutable ConfigHeld: int
+      ConfigDue: Deadline[]
       mutable Gap: int
       mutable Reduced: bool
       // Requests for the next work step: new layout, new motion targets.
@@ -476,6 +496,8 @@ let private gpuPrismOutput (look: Theme.Appearance) =
       LaunchHeld = 0
       LaunchSent = 0
       NextFrame = deadlineNever
+      ConfigHeld = 0
+      ConfigDue = Array.create slots deadlineNever
       Gap = gpuClamp look.Gap 0 48
       Reduced = not look.Motion
       Reflow = on
@@ -508,6 +530,13 @@ type private GpuSurfaceState = {
     mutable MaxInputUs: int64
     mutable MaxWorkUs: int64
     mutable MaxPresentUs: int64
+    // Layered application images since the last report, and the longest upload
+    // (with its wait), window paint and submission.
+    mutable SceneUploads: int
+    mutable SceneReuses: int
+    mutable MaxWorkerUs: int64
+    mutable MaxPaintUs: int64
+    mutable MaxSubmitUs: int64
     mutable NextReport: Deadline
     Cursor: Rbt.Renderer.Types.Framebuffer
     Desktop: CompositImage.Instance
@@ -556,6 +585,11 @@ type private GpuSurfaceState = {
     // Per surface: slices which arrived with a nested compositor's frame,
     // relative to it. This process holds a reference to each image.
     Inherited: int[][]
+    // Slot masks. PixelScenes: the Inherited slices are one application whose
+    // checked pixels are also behind the base in the shown buffer. FlatScenes:
+    // those of them painted from these pixels, not by the GPU, until the next show.
+    mutable PixelScenes: int
+    mutable FlatScenes: int
     // The display shows images, not just the CPU desktop.
     mutable ImagesShown: bool
     mutable ImageFailures: int
@@ -589,6 +623,11 @@ let private gpuSurfaceState surfaces clients console drawing applicationDesktop 
       MaxInputUs = 0L
       MaxWorkUs = 0L
       MaxPresentUs = 0L
+      SceneUploads = 0
+      SceneReuses = 0
+      MaxWorkerUs = 0L
+      MaxPaintUs = 0L
+      MaxSubmitUs = 0L
       NextReport = deadlineInMs 1000L<ms>
       Cursor = Graph.cursor ()
       Desktop = desktop
@@ -629,6 +668,8 @@ let private gpuSurfaceState surfaces clients console drawing applicationDesktop 
       Images = Slices.create ()
       Covered = Slices.coverage ()
       Inherited = Array.create gpuSurfMax [||]
+      PixelScenes = 0
+      FlatScenes = 0
       ImagesShown = false
       ImageFailures = 0
       ImageRetry = deadlineNever
@@ -816,7 +857,7 @@ let private gpuCollectSurface (state: GpuSurfaceState) sid x y l t r b =
         let h = gpuSurfGet state sid gpuSurfBufH
         if vgpuImageFits image w h then
             Slices.add state.Images image (l - x) (t - y) l t (r - l) (b - t) w h
-    else
+    elif state.FlatScenes &&& (1 <<< sid) = 0 then
         let layers = state.Inherited.[sid]
         for i = 0 to layers.Length / Slices.Fields - 1 do
             let p = i * Slices.Fields
@@ -829,6 +870,23 @@ let private gpuCollectSurface (state: GpuSurfaceState) sid x y l t r b =
             if x0 < x1 && y0 < y1 && vgpuImageFits layers.[p] layers.[p + 7] layers.[p + 8] then
                 Slices.add state.Images layers.[p] (layers.[p + 1] + x0 - left) (layers.[p + 2] + y0 - top)
                     x0 y0 (x1 - x0) (y1 - y0) layers.[p + 7] layers.[p + 8]
+
+// Paint the application of a FlatScenes slot over the matte of its base. Places and
+// sizes come from the checked slices; the buffer supplies nothing but pixels.
+let private gpuPaintApp (state: GpuSurfaceState) sid x y l t r b =
+    let layers = state.Inherited.[sid]
+    let source = gpuSurfGet state sid gpuSurfBufW * gpuSurfGet state sid gpuSurfBufH * 4 + gpuSceneHeader
+    for i = 0 to layers.Length / Slices.Fields - 1 do
+        let p = i * Slices.Fields
+        let left = x + layers.[p + 3]
+        let top = y + layers.[p + 4]
+        let x0 = max l left
+        let y0 = max t top
+        let x1 = min r (left + layers.[p + 5])
+        let y1 = min b (top + layers.[p + 6])
+        if x0 < x1 && y0 < y1 then
+            Drawing.copyAt state.Drawing (gpuSurfGet state sid 1) source (layers.[p + 7] * 4)
+                (left - layers.[p + 1]) (top - layers.[p + 2]) x0 y0 x1 y1
 
 // The actor selects and clips operations. Resolve slot capabilities only
 // while executing the current box. No client request runs inside this loop.
@@ -907,6 +965,8 @@ let private gpuExecuteBox (state: GpuSurfaceState) boxes collect preserve bx by 
             else
                 Drawing.copy state.Drawing (gpuSurfGet state sid 1) (gpuSurfGetK state sid 8)
                     (gpuSurfGet state sid 6) x y l t r b
+            if not collect && op = DrawWire.Copy && state.FlatScenes &&& (1 <<< sid) <> 0 then
+                gpuPaintApp state sid x y l t r b
         | _ -> failwith "invalid draw operation"
         command <- DrawClient.next state.Desktop
     match state.Candidate with
@@ -995,10 +1055,37 @@ let private gpuHasImages (state: GpuSurfaceState) =
 
 // Always replay the whole desktop. The device uploads all of it, which also
 // repaints the placeholders of images outside the current damage.
-let private gpuCollectImages (state: GpuSurfaceState) =
+let private gpuCollectSlices (state: GpuSurfaceState) =
     Slices.clear state.Images
     if gpuSceneSid state >= 0 || gpuHasImages state then
         gpuExecuteBox state kptrNull true false 0 0 state.Width state.Height
+
+let private gpuRepaintAll (state: GpuSurfaceState) =
+    gpuPaintBox state 0 0 state.Width state.Height
+    match state.Parent with
+    | Some p -> parentMarkDirty p 0 0 state.Width state.Height
+    | None -> gpuMarkDirty 0 0 state.Width state.Height
+
+// Switch visible application scenes to their own pixels: those whose image was
+// revoked, or all of them. True if any changed, so the desktop needs a repaint.
+let private gpuFlattenApps (state: GpuSurfaceState) all =
+    let before = state.FlatScenes
+    let mutable mask = state.PixelScenes &&& ~~~before
+    while mask <> 0 do
+        let sid = gpuFirstSlot mask
+        mask <- mask &&& (mask - 1)
+        let layers = state.Inherited.[sid]
+        if (all || not (vgpuImageFits layers.[0] layers.[7] layers.[8])) && gpuVisible state sid then
+            state.FlatScenes <- state.FlatScenes ||| (1 <<< sid)
+    state.FlatScenes <> before
+
+// A lost fragment would show its matte. Paint the applications which have pixels
+// into the desktop then, and collect once more, for the images which have none.
+let private gpuCollectImages (state: GpuSurfaceState) =
+    gpuCollectSlices state
+    if gpuFlattenApps state (Slices.overflowed state.Images) then
+        gpuRepaintAll state
+        gpuCollectSlices state
     Slices.count state.Images
 
 // Bytes of a frame layered with this window, or 0 if that exceeds the wire limit.
@@ -1070,25 +1157,26 @@ let private gpuChooseScene (state: GpuSurfaceState) =
     | _ -> ()
 
 // Slices for the parent, and the application pixels if the frame is layered.
-// A full set may have dropped a fragment, which would leave its matte visible,
-// and there may be no memory for the application. Paint the window into the base
-// then, and stay flat for a while.
+// The set may have lost a fragment, which would leave its matte visible, and there
+// may be no memory for the application. Paint the window into the base then, and
+// stay flat for a while. Images of other windows still go to the parent.
 let private gpuCollectScene (state: GpuSurfaceState) (p: ParentSurface) =
     let count = gpuCollectImages state
     let sid = p.SceneSid
     let key = if gpuLeaseFits state sid then gpuLeaseKey state sid else 0
-    if sid < 0 || count = 0 then None
-    elif count < Slices.Capacity && (key > 0 || gpuSceneFits state sid) && not (gpuHasImages state) &&
+    let lost = Slices.overflowed state.Images
+    if sid < 0 || (count = 0 && not lost) then None
+    elif not lost && (key > 0 || gpuSceneFits state sid) && not (gpuHasImages state) &&
          p.EnsureScene p.Dirty (if key > 0 then gpuLeaseSceneBytes state.Width state.Height else gpuSceneBytes state sid) then
         Some { SceneBuffer = gpuSurfGet state sid 1; SceneStride = gpuSurfGet state sid 6
                SceneW = gpuSurfGet state sid gpuSurfBufW; SceneH = gpuSurfGet state sid gpuSurfBufH
-               SceneStamp = (p.SceneShows <<< 8) ||| int64 sid; SceneLease = key }
+               SceneStamp = kRd64 state.Surfaces (gpuSurfOff sid gpuSurfSceneShow)
+               SceneLease = key }
     else
-        Slices.clear state.Images
         p.SceneSid <- -1
         p.SceneRetry <- deadlineInMs 1000L<ms>
-        gpuPaintBox state 0 0 state.Width state.Height
-        parentMarkDirty p 0 0 state.Width state.Height
+        gpuRepaintAll state
+        gpuCollectSlices state
         None
 
 let private gpuPresentDisplay (state: GpuSurfaceState) =
@@ -1137,6 +1225,8 @@ let private gpuPrismUnhold (p: PrismOutput) sid =
 
 let private gpuSurfFlushDirty (state: GpuSurfaceState) =
     gpuChooseScene state
+    // A revoked image damages nothing, so ask for the frame that replaces it.
+    if gpuFlattenApps state false then Server.request state.Desktop
     match DrawClient.call state.Desktop DrawWire.StartFlush 0 0 with
     | DrawWire.PaintNow -> gpuSurfComposeBox state 0 0 state.Width state.Height
     | 0L -> ()
@@ -1166,6 +1256,7 @@ let private gpuSurfFlushDirty (state: GpuSurfaceState) =
             displayMaxUs <- max displayMaxUs elapsed
             displaySubmissions <- displaySubmissions + 1L
     | _ -> failwith "invalid presentation target"
+    if dirty then state.MaxSubmitUs <- max state.MaxSubmitUs (int64 (nowUs () - now))
     Server.finishFrame state.Desktop
 
 let private gpuSurfOk (state: GpuSurfaceState) (sid: int) = if sid >= 0 && sid < gpuSurfMax && gpuSurfGet state sid 0 = 1 then 1 else 0
@@ -1258,6 +1349,7 @@ let private gpuPrismForget (state: GpuSurfaceState) sid =
     let p = state.Prism
     p.Live <- p.Live &&& ~~~(1 <<< sid)
     p.Moving <- p.Moving &&& ~~~(1 <<< sid)
+    p.ConfigHeld <- p.ConfigHeld &&& ~~~(1 <<< sid)
     gpuPrismUnhold p sid
     p.Identity.[sid] <- p.Identity.[sid] + 1
     p.Windows.[sid] <- PrismLayout.createWindow ()
@@ -1293,16 +1385,30 @@ let private gpuSurfCancelPending (state: GpuSurfaceState) sid =
 
 // Full damage is needed for the first frame at a new size, or after an
 // intermediate asynchronous frame was skipped. Otherwise compose only damage.
-let private gpuSurfShowWith (state: GpuSurfaceState) image layers sid buf stride dx dy dw dh regions =
+// With defer, a physical output leaves the flush to the loop, so that the client
+// gets its reply first: PlanWork always follows Serve in the same turn, and there
+// flushes any damage. A hosted output may have to wait for its parent, so it always
+// flushes here. With pixels, layers are an application whose checked pixels, with
+// this stamp, follow the base in buf.
+let private gpuSurfShowWith (state: GpuSurfaceState) defer image layers pixels stamp sid buf stride dx dy dw dh regions =
+    let started = nowUs ()
     let old = gpuSurfGet state sid 1
     let oldLayers = state.Inherited.[sid]
     let changed = old = 0 || gpuSurfGet state sid gpuSurfAwaitFrame = 1 || gpuSurfGet state sid gpuSurfImage <> image
     let full = changed || (dw = 0 && kIsNull regions)
     gpuSurfSet state sid gpuSurfAwaitFrame 0
     gpuSurfSet state sid gpuSurfImage image
+    // Before any painting or flush below, which already depends on these.
+    let others = ~~~(1 <<< sid)
+    state.FlatScenes <- state.FlatScenes &&& others
+    state.PixelScenes <- (state.PixelScenes &&& others) ||| (if pixels then 1 <<< sid else 0)
+    kWr64 state.Surfaces (gpuSurfOff sid gpuSurfSceneStamp) stamp
     state.Inherited.[sid] <- layers
     match state.Parent with
-    | Some p -> p.SceneShows <- p.SceneShows + 1L
+    | Some p ->
+        // One serial for all slots of this output, from 1 and never reused.
+        p.SceneShows <- p.SceneShows + 1L
+        kWr64 state.Surfaces (gpuSurfOff sid gpuSurfSceneShow) p.SceneShows
     | None -> ()
     gpuSurfSet state sid 1 buf
     gpuSurfSet state sid 6 stride
@@ -1325,12 +1431,13 @@ let private gpuSurfShowWith (state: GpuSurfaceState) image layers sid buf stride
         let x = gpuShownX state sid + dx
         let y = gpuShownY state sid + dy
         gpuSurfComposeBox state x y (x + gpuMin dw (w - dx)) (y + gpuMin dh (h - dy))
-    gpuSurfFlushDirty state
+    state.MaxPaintUs <- max state.MaxPaintUs (int64 (nowUs () - started))
+    if not defer || state.Parent.IsSome then gpuSurfFlushDirty state
     gpuSurfRelease state old
     FrameLayers.release oldLayers
 
 let private gpuSurfShow state sid buf stride dx dy dw dh regions =
-    gpuSurfShowWith state 0 [||] sid buf stride dx dy dw dh regions
+    gpuSurfShowWith state false 0 [||] false 0L sid buf stride dx dy dw dh regions
 
 let private gpuSurfSubmit (state: GpuSurfaceState) sid buf stride fence dx dy dw dh =
     let skipped = gpuSurfGet state sid 9 <> 0
@@ -1420,6 +1527,8 @@ let private gpuSurfDrop (state: GpuSurfaceState) (sid: int) =
     let old = gpuSurfGet state sid 1
     let oldLayers = state.Inherited.[sid]
     state.Inherited.[sid] <- [||]
+    state.PixelScenes <- state.PixelScenes &&& ~~~(1 <<< sid)
+    state.FlatScenes <- state.FlatScenes &&& ~~~(1 <<< sid)
     WM.remove state.Desktop sid
 
     state.Hidden <- state.Hidden &&& ~~~(1 <<< sid)
@@ -1428,6 +1537,7 @@ let private gpuSurfDrop (state: GpuSurfaceState) (sid: int) =
     gpuSurfSet state sid 0 0
     gpuSurfSet state sid 1 0
     gpuSurfSet state sid gpuSurfImage 0
+    kWr64 state.Surfaces (gpuSurfOff sid gpuSurfSceneStamp) 0L
     state.Titles.[sid] <- ""
     LeaseClient.release state.Desktop sid
     gpuSurfComposeSlot state sid
@@ -1469,9 +1579,12 @@ let private gpuEventTarget (state: GpuSurfaceState) sid : DeliveryClient.Target 
 let private gpuFocusReady state sid = DeliveryWire.focusReady (gpuSurfGet state sid gpuSurfDelivery)
 let private gpuConfigPending state sid = DeliveryWire.configuring (gpuSurfGet state sid gpuSurfDelivery)
 let private gpuResizing (state: GpuSurfaceState) sid = sid = state.DragSid && state.DragEdges <> 0u
+// A resize drag or a layout glide withholds CONFIGURE, and no other event.
+let private gpuConfigDeferred (state: GpuSurfaceState) sid =
+    gpuResizing state sid || state.Prism.ConfigHeld &&& (1 <<< sid) <> 0
 
 let private gpuDeliverControl (state: GpuSurfaceState) sid op arg =
-    let resizing = gpuResizing state sid
+    let resizing = gpuConfigDeferred state sid
     let reply = DeliveryClient.control state.Desktop sid resizing op arg
     let snapshot =
         if DeliveryWire.plan reply = 0 then DeliveryWire.status reply
@@ -1486,6 +1599,16 @@ let private gpuDeliverControl (state: GpuSurfaceState) sid op arg =
     gpuSurfSet state sid gpuSurfDelivery snapshot
 
 let private gpuEventControl state sid = gpuDeliverControl state sid DeliveryWire.Retry 0
+
+// End a glide's hold and send the latest grant. If the client has no room, the
+// ordinary writable wait retries.
+let private gpuFlushConfigure (state: GpuSurfaceState) sid =
+    let p = state.Prism
+    let bit = 1 <<< sid
+    if p.ConfigHeld &&& bit <> 0 then
+        p.ConfigHeld <- p.ConfigHeld &&& ~~~bit
+        if gpuConfigPending state sid then gpuEventControl state sid
+
 let private gpuQueueFocus state sid focused =
     let active = focused && (match state.Parent with None -> true | Some p -> p.Focused)
     // Any focus transition ends capture, including one caused by the parent.
@@ -1711,6 +1834,8 @@ let private gpuWindowAction (state: GpuSurfaceState) sid action a b =
     else
         if status &&& CompositWire.EndDrag <> 0 && state.DragSid = sid then state.DragSid <- -1
         gpuWindowGeometry state sid mode x y w h
+        // A direct change does not wait for an earlier glide.
+        gpuFlushConfigure state sid
         1
 
 let private gpuWindowMoveLocked state sid x y = gpuWindowAction state sid CompositWire.Move x y |> ignore
@@ -1744,13 +1869,37 @@ let private gpuPrismMinimum () =
     let struct (left, title, border) = frameInsets ()
     struct (200 + left + border, 120 + title + border)
 
+// Whether a resize to this origin glides there from a frame already on screen.
+// A launch, a drag, reduced motion and a resize in place do not, and a fixed
+// projection has no new grant to send.
+let private gpuPrismGlides (state: GpuSurfaceState) sid x y =
+    let p = state.Prism
+    let m = p.Motions.[sid]
+    p.On && not p.Reduced && sid <> state.DragSid && gpuLive state sid && p.LaunchHeld &&& (1 <<< sid) = 0 &&
+    m.Live && m.Identity = p.Identity.[sid] && gpuSurfGet state sid 1 <> 0 &&
+    not (gpuFixedProjection state sid) && gpuVisible state sid &&
+    (x <> gpuShownX state sid || y <> gpuShownY state sid)
+
+// A client redraws and uploads at its new size as soon as it is configured, which
+// would stall the first and fastest part of a glide. Hold only that event for a
+// while. A retarget keeps the first deadline, so it cannot postpone it further.
+let private gpuPrismHoldConfigure (state: GpuSurfaceState) sid x y =
+    let p = state.Prism
+    let bit = 1 <<< sid
+    if not (gpuPrismGlides state sid x y) then p.ConfigHeld <- p.ConfigHeld &&& ~~~bit
+    elif p.ConfigHeld &&& bit = 0 then
+        p.ConfigHeld <- p.ConfigHeld ||| bit
+        p.ConfigDue.[sid] <- deadlineInMs 150L<ms>
+
 // Same bounds check as a planned action, before any serial or grant changes.
 let private gpuPrismPlace (state: GpuSurfaceState) sid x y w h =
     let area = gpuWindowLimits state (gpuSurfGet state sid gpuSurfFlags)
     if w >= CompositWire.MinContent && h >= CompositWire.MinContent &&
        gpuWindowFits state area (gpuMarking state sid).IsSome 0 x y w h then
         if w = gpuSurfGet state sid 4 && h = gpuSurfGet state sid 5 then gpuApplyMove state sid x y
-        else gpuWindowGeometry state sid 0 x y w h
+        else
+            gpuPrismHoldConfigure state sid x y
+            gpuWindowGeometry state sid 0 x y w h
 
 // Lay out the given slots of one workspace. The target of the held slot is
 // returned instead of applied.
@@ -1812,14 +1961,13 @@ let private gpuPrismRound (value: float) =
 let private gpuPrismReady (state: GpuSurfaceState) (now: int64<us>) =
     state.Parent.IsNone || FrameClient.poll state.Desktop (int64 now) true = 0L
 
-// One motion step for the whole output. Move every slot first, so that each
-// damaged box is painted once with all windows at their new positions.
-let private gpuPrismAdvance (state: GpuSurfaceState) =
+// One motion step for the whole output, at the time sampled by the caller.
+// Move every slot first, so that each damaged box is painted once with all
+// windows at their new positions.
+let private gpuPrismAdvance (state: GpuSurfaceState) (sample: int64<us>) ready =
     let p = state.Prism
     p.Kick <- false
-    // Otherwise only adopt new targets and follow the pointer.
-    let ready = gpuPrismReady state (nowUs ())
-    let now = int64 (nowMs ())
+    let now = int64 (usToMsFloor sample)
     let focused = WM.focused state.Desktop
     // Classic frames have no intermediate focus state to paint.
     let glow = Theme.isShowcase state.Look.Decoration
@@ -1842,8 +1990,7 @@ let private gpuPrismAdvance (state: GpuSurfaceState) =
                 PrismMotion.reset m
             else gpuPrismUnhold p sid
             // A held launch needs no frames of its own; the reply starts it.
-            let time = PrismMotion.pace m now dragging ready
-            if PrismMotion.update m time p.Identity.[sid] (gpuSurfGet state sid 2) (gpuSurfGet state sid 3)
+            if PrismMotion.update m now p.Identity.[sid] (gpuSurfGet state sid 2) (gpuSurfGet state sid 3)
                    (gpuSurfGet state sid 4) (gpuSurfGet state sid 5) (glow && sid = focused) dragging false p.Reduced &&
                not hold then
                 moving <- moving ||| bit
@@ -1870,10 +2017,12 @@ let private gpuPrismAdvance (state: GpuSurfaceState) =
                 p.Live <- p.Live &&& ~~~bit
                 if gpuSurfGet state sid 0 = 1 then gpuProject state sid
     p.Moving <- moving
+    // Keep an earlier deadline while blocked, so that the reply steps at once.
+    let next = deadlineAtUs (sample + 16000L<us>)
     p.NextFrame <-
         if moving = 0 then deadlineNever
-        elif ready then deadlineInMs 16L<ms>
-        else deadlineEarliest p.NextFrame (deadlineInMs 16L<ms>)
+        elif ready then next
+        else deadlineEarliest p.NextFrame next
     if changed <> 0 then
         for sid = 0 to gpuSurfMax - 1 do
             if changed &&& (1 <<< sid) <> 0 then
@@ -1912,6 +2061,17 @@ let private gpuPrismStop (state: GpuSurfaceState) =
     for sid = 0 to gpuSurfMax - 1 do
         PrismMotion.reset p.Motions.[sid]
         if live &&& (1 <<< sid) <> 0 && gpuSurfGet state sid 0 = 1 then gpuProject state sid
+        gpuFlushConfigure state sid
+
+// Send each held CONFIGURE at its deadline, or once its window no longer moves,
+// which includes a hidden one. The deadline also holds while no step can be shown.
+let private gpuPrismConfigure (state: GpuSurfaceState) =
+    let p = state.Prism
+    let mutable mask = p.ConfigHeld
+    while mask <> 0 do
+        let sid = gpuFirstSlot mask
+        mask <- mask &&& (mask - 1)
+        if p.Moving &&& (1 <<< sid) = 0 || deadlinePassed p.ConfigDue.[sid] then gpuFlushConfigure state sid
 
 // Runs before the loop samples damage, so the final step is presented too.
 let private gpuPrismWork (state: GpuSurfaceState) =
@@ -1921,8 +2081,13 @@ let private gpuPrismWork (state: GpuSurfaceState) =
             p.SeenHidden <- state.Hidden
             p.Reflow <- true
         if p.Reflow then gpuPrismReflow state -1 |> ignore
-        if p.Kick || (p.Moving <> 0 && deadlinePassed p.NextFrame && gpuPrismReady state (nowUs ())) then
-            gpuPrismAdvance state
+        if p.Kick || (p.Moving <> 0 && deadlinePassed p.NextFrame) then
+            let now = nowUs ()
+            let ready = gpuPrismReady state now
+            // Input steps even while the parent is busy; the timer waits.
+            if p.Kick || ready then gpuPrismAdvance state now ready
+        // After the step, so that Moving reflects any new target.
+        gpuPrismConfigure state
 
 // Windows revealed by a workspace change slide in from its side. A window
 // which came along with the user is already on screen.
@@ -1938,6 +2103,8 @@ let private gpuPrismSlide (state: GpuSurfaceState) previous keep =
 
 // The grab origin is logical. Motion snaps to it for the whole drag.
 let private gpuBeginDrag (state: GpuSurfaceState) sid edges =
+    // Before a resize drag starts withholding sizes of its own.
+    gpuFlushConfigure state sid
     state.DragSid <- sid
     state.DragEdges <- edges
     state.Prism.Kick <- true
@@ -2128,6 +2295,8 @@ let private gpuPointerReady state sid =
     if gpuConfigPending state sid &&
        gpuDesktopNegotiatesSize state (gpuSurfGet state sid gpuSurfFlags) then
         // Do not queue coordinates for the new content size before CONFIGURE.
+        // Input ends a glide's hold.
+        state.Prism.ConfigHeld <- state.Prism.ConfigHeld &&& ~~~(1 <<< sid)
         gpuEventControl state sid
         not (gpuConfigPending state sid)
     else true
@@ -2257,11 +2426,11 @@ let private gpuAdoptLook (state: GpuSurfaceState) =
         if on then
             if not wasOn then
                 // Take the windows over where they are, without a launch.
-                let now = int64 (nowMs ())
+                let now = nowUs ()
                 for motion in p.Motions do
                     PrismMotion.reset motion
-                    PrismMotion.workspace motion now 0
-                gpuPrismAdvance state
+                    PrismMotion.workspace motion (int64 (usToMsFloor now)) 0
+                gpuPrismAdvance state now (gpuPrismReady state now)
             p.Reflow <- true
             p.Kick <- true
         elif wasOn then gpuPrismStop state
@@ -2563,7 +2732,7 @@ let private gpuControlWait (state: GpuSurfaceState) (input: GpuReceive) controls
         let words =
             if pending &&& (DeliveryWire.FocusOut ||| DeliveryWire.FocusIn) = DeliveryWire.FocusIn && gpuHasAdapter state sid then
                 DeliveryClient.focusWords
-            else DeliveryWire.waitWords pending (gpuResizing state sid)
+            else DeliveryWire.waitWords pending (gpuConfigDeferred state sid)
         if words > 0 && gpuSurfGet state sid 0 = 1 && gpuSurfGet state sid 7 > 0 then
             let tx = gpuEventRing state sid
             extra <- Choose(gpuRecv input (Loop.ControlBase - sid) (EndpointWritable(tx, words)), extra)
@@ -2625,28 +2794,34 @@ let private gpuDecodeDamage (q: Graphics.Regions) w h boxes =
     add q.A; add q.B; add q.C; add q.D; add q.E
     valid
 
-// Read the tail of a layered frame: struct (kind, app width, app height, lease
-// key, six ints per rectangle). Kind 0 is an ordinary frame, 1 a scene with
-// pixels, 2 one that names a lease, and -1 a malformed scene. The
+// Read the tail of a layered frame: struct (kind, app width, app height, mark,
+// six ints per rectangle). Kind 0 is an ordinary frame, 1 a scene with pixels,
+// whose mark is its content stamp or 0, 2 one that names a lease, whose mark is
+// the lease key, and -1 a malformed scene. The mark is an int64. The
 // sender may still write to the frame, so every word is read once and only the
 // checked copy is used. Its pixels need no trust.
 let private gpuReadScene buf w h =
     let size = w * h * 4
     let length = bufLen buf
     if length - size < 4 || bufRd32 buf size <> gpuSceneMagic then
-        struct (0, 0, 0, 0, [||])
+        struct (0, 0, 0, 0L, [||])
     // A truncated or oversized scene is still a scene: its base has a hole.
     elif length > gpuSceneMaxBytes || length - size < gpuSceneHeader then
-        struct (-1, 0, 0, 0, [||])
+        struct (-1, 0, 0, 0L, [||])
     else
         let word i = bufRd32 buf (size + i * 4)
         let app = word 4
         let count = word 5
         let key = word 6
+        let low = word 7
+        // Without a low word this is version 1, which has no high word either.
+        let high = if low = 0 then 0 else word gpuSceneStampHigh
+        let stamp = (int64 high <<< 32) ||| (int64 low &&& 0xFFFFFFFFL)
         let aw = app &&& 65535
         let ah = (app >>> 16) &&& 65535
         let mutable valid =
-            word 1 = gpuSceneVersion && word 2 = length && word 3 = (w ||| (h <<< 16)) && key >= 0 && word 7 = 0 &&
+            word 1 = (if low = 0 then gpuSceneVersion else gpuSceneStampedVersion) && high >= 0 &&
+            word 2 = length && word 3 = (w ||| (h <<< 16)) && key >= 0 && (key = 0 || low = 0) &&
             length <= bufCap buf && count > 0 && count <= Slices.Capacity &&
             aw > 0 && ah > 0 && aw <= RENDER_GPU1_MAX_SIDE && ah <= RENDER_GPU1_MAX_SIDE &&
             length = size + gpuSceneHeader + (if key > 0 then 0 else aw * ah * 4)
@@ -2671,30 +2846,32 @@ let private gpuReadScene buf w h =
                 area <- area - rw * rh
                 valid <- area >= 0
             i <- i + 1
-        struct ((if not valid then -1 elif key > 0 then 2 else 1), aw, ah, key, rects)
+        struct ((if not valid then -1 elif key > 0 then 2 else 1), aw, ah, (if key > 0 then int64 key else stamp), rects)
 
-// Have the render worker draw the base and the application into a new frame. The
-// envelope holds a copy of the pixels, so the sender's frame is never shared with
-// the worker. struct (kind, owned buffer), as for NativeRender.collectFrame.
-let private gpuDrawScene (lane: Render.Port) buf w h aw ah (rects: int[]) : struct (int * int) =
-    let size = renderGpu1TargetBytes w h
+// Have the render worker draw the application pixels of a scene into a new image.
+// The envelope holds a copy, so the sender's frame is never shared with the worker.
+// Returns an owned, finished GPU image, or 0. A software readback saves nothing
+// over the pixels already here, and is dropped.
+let private gpuUploadApp (state: GpuSurfaceState) (lane: Render.Port) buf w h aw ah =
     let app = renderGpu1TargetBytes aw ah
-    // Encode nothing if an image is too large for Gpu/1 or the pixels alone for
-    // the lane, or while an installed worker is still starting. The lane stays
+    // Encode nothing while an installed worker is still starting. The lane stays
     // open for later frames.
-    if size = 0 || app = 0 || size > Render.maxEnvelope - app || not (Render.readyForDraw lane) then
-        struct (Render.failed, 0)
+    if app = 0 || not (Render.readyForDraw lane) then 0
     else
+        let started = nowUs ()
         let serial = lane.Next
-        let struct (prefix, baseOffset, appOffset) = Rbt.Renderer.RenderStream.scene serial w h aw ah rects
-        // The three parts must be adjacent: a gap would send stale memory.
-        if prefix.Length = 0 || baseOffset <> prefix.Length || appOffset <> baseOffset + size then struct (Render.failed, 0)
+        let prefix = Rbt.Renderer.RenderStream.opaqueImage serial aw ah
+        let fill envelope = bufCopy envelope prefix.Length buf (w * h * 4 + gpuSceneHeader) app = app
+        let struct (kind, image) =
+            if NativeRender.submitEnvelope lane serial prefix (prefix.Length + app) fill <> serial then struct (Render.failed, 0)
+            else NativeRender.collectFrame lane serial aw ah
+        state.MaxWorkerUs <- max state.MaxWorkerUs (int64 (nowUs () - started))
+        if kind = Render.image then image
         else
-            let fill envelope =
-                bufCopy envelope baseOffset buf 0 size = size &&
-                bufCopy envelope appOffset buf (size + gpuSceneHeader) app = app
-            if NativeRender.submitEnvelope lane serial prefix (appOffset + app) fill <> serial then struct (Render.failed, 0)
-            else NativeRender.collectFrame lane serial w h
+            if image > 0 then
+                bufRelease image
+                vgpuReapImages ()
+            0
 
 // The same scene in ordinary pixels. The sender keeps using its frame, so this
 // needs a buffer of its own. 0 = no memory.
@@ -2716,28 +2893,41 @@ let private gpuFlattenScene buf w h aw (rects: int[]) =
             bufRelease flat
             0
 
-// Compose a layered frame on the render worker, or here if that fails. The line
-// reports only a finished GPU image, under the name the provider chose. A software
-// readback is an ordinary frame, and no proof of acceleration.
-let private gpuComposeScene (state: GpuSurfaceState) owner sid buf w h aw ah (rects: int[]) =
-    let struct (kind, shown) =
-        match state.SceneLane with
-        | Some lane -> gpuDrawScene lane buf w h aw ah rects
-        | None -> struct (Render.failed, 0)
-    if kind = Render.failed then gpuFlattenScene buf w h aw rects
-    elif kind = Render.readback then shown
+// The image this surface already shows, if it was made from the same pixels and the
+// device still has it. Otherwise 0. The caller must retain it before the next show.
+let private gpuShownApp (state: GpuSurfaceState) sid stamp aw ah =
+    let layers = state.Inherited.[sid]
+    if stamp <> 0L && kRd64 state.Surfaces (gpuSurfOff sid gpuSurfSceneStamp) = stamp && layers.Length >= Slices.Fields &&
+       layers.[7] = aw && layers.[8] = ah && vgpuImageFits layers.[0] aw ah then layers.[0]
+    else 0
+
+// The application of a checked scene as a GPU image with one reference for the
+// caller, or 0. The line reports only a new, finished GPU image, under the name the
+// provider chose.
+let private gpuAppImage (state: GpuSurfaceState) owner sid buf w h aw ah stamp (rects: int[]) =
+    let current = gpuShownApp state sid stamp aw ah
+    if current <> 0 then
+        bufRetain current
+        state.SceneReuses <- state.SceneReuses + 1
+        current
     else
-        let frame = gpuSurfGet state sid gpuSurfScenes + 1
-        gpuSurfSet state sid gpuSurfScenes frame
-        if frame = 1 || frame % 512 = 0 then
-            putS "[NEST-GPU] virgl scene title="
-            putS state.Clients.[owner - 1].Port.AppTitle
-            putS " rects="
-            putd (rects.Length / 6)
-            putS " frame="
-            putd frame
-            nl ()
-        shown
+        let image =
+            match state.SceneLane with
+            | Some lane -> gpuUploadApp state lane buf w h aw ah
+            | None -> 0
+        if image <> 0 then
+            state.SceneUploads <- state.SceneUploads + 1
+            let frame = gpuSurfGet state sid gpuSurfScenes + 1
+            gpuSurfSet state sid gpuSurfScenes frame
+            if frame = 1 || frame % 512 = 0 then
+                putS "[NEST-GPU] virgl scene title="
+                putS state.Clients.[owner - 1].Port.AppTitle
+                putS " rects="
+                putd (rects.Length / 6)
+                putS " frame="
+                putd frame
+                nl ()
+        image
 
 // The lease that a scene names, if this same connection's render session issued it
 // at this size and the device still has the image.
@@ -2749,19 +2939,23 @@ let private gpuFindLease (state: GpuSurfaceState) owner key aw ah : RenderLease 
         | _ -> None
     | _ -> None
 
-// The visible parts of a leased image as inherited slices. They share one reference
-// of their own, which outlives the lease.
-let private gpuLeaseLayers (lease: RenderLease) (rects: int[]) =
+// The visible parts of an image as inherited slices. They share one reference,
+// which the caller hands over.
+let private gpuSceneLayers image imageW imageH (rects: int[]) =
     let count = rects.Length / 6
     let layers = Array.zeroCreate<int> (count * Slices.Fields)
     for i = 0 to count - 1 do
         let p = i * Slices.Fields
-        layers.[p] <- lease.LeaseImage
+        layers.[p] <- image
         for f = 0 to 5 do layers.[p + 1 + f] <- rects.[i * 6 + f]
-        layers.[p + 7] <- lease.LeaseW
-        layers.[p + 8] <- lease.LeaseH
-    bufRetain lease.LeaseImage
+        layers.[p + 7] <- imageW
+        layers.[p + 8] <- imageH
     layers
+
+// The slices of a leased image have a reference of their own, which outlives the lease.
+let private gpuLeaseLayers (lease: RenderLease) (rects: int[]) =
+    bufRetain lease.LeaseImage
+    gpuSceneLayers lease.LeaseImage lease.LeaseW lease.LeaseH rects
 
 // Reports each finished image once, when a frame first shows it.
 let private gpuReportLease (state: GpuSurfaceState) owner (lease: RenderLease) (rects: int[]) =
@@ -2794,33 +2988,39 @@ let private gpuNestedPresent (state: GpuSurfaceState) owner sender (q: Graphics.
             let boxes = kAdd (gpuDamageStorage state.Surfaces) (3 * gpuRegionBytes)
             if not (gpuSurfFits buf (w * 4) w h && gpuDecodeDamage q w h boxes) then false
             else
-                let struct (kind, aw, ah, key, rects) = gpuReadScene buf w h
-                let lease = if kind = 2 then gpuFindLease state owner key aw ah else None
+                let struct (kind, aw, ah, mark, rects) = gpuReadScene buf w h
+                let lease = if kind = 2 then gpuFindLease state owner (int mark) aw ah else None
+                let app = if kind = 1 then gpuAppImage state owner sid buf w h aw ah mark rects else 0
                 // Never show the base of a scene alone: it has a hole.
                 let shown =
-                    if kind = 0 then buf
-                    elif kind < 0 then 0
-                    elif kind = 2 then (if lease.IsSome then buf else 0)
-                    else gpuComposeScene state owner sid buf w h aw ah rects
+                    if kind = 0 || lease.IsSome || app <> 0 then buf
+                    elif kind = 1 then gpuFlattenScene buf w h aw rects
+                    else 0
                 if shown = 0 then false
                 else
                     if gpuSurfGet state sid 9 <> 0 then
                         gpuSurfCancelPending state sid
                         gpuSurfSet state sid gpuSurfAwaitFrame 1
-                    if kind = 0 then gpuSurfShowWith state 0 layers sid buf (w * 4) 0 0 0 0 boxes
+                    if kind = 0 then gpuSurfShowWith state true 0 layers false 0L sid buf (w * 4) 0 0 0 0 boxes
                     elif lease.IsSome then
                         // The base stays, and the image covers its matte.
                         let image = Option.get lease
                         FrameLayers.release layers
-                        gpuSurfShowWith state 0 (gpuLeaseLayers image rects) sid buf (w * 4) 0 0 0 0 boxes
+                        gpuSurfShowWith state true 0 (gpuLeaseLayers image rects) false 0L sid buf (w * 4) 0 0 0 0 boxes
                         gpuReportLease state owner image rects
+                    elif app <> 0 then
+                        // As for a lease, but buf also holds the pixels.
+                        FrameLayers.release layers
+                        gpuSurfShowWith state true 0 (gpuSceneLayers app aw ah rects) true mark sid buf (w * 4) 0 0 0 0 boxes
                     else
-                        // The composed copy replaces the frame, so the sender
-                        // gets it back at once.
+                        // The flat copy replaces the frame, so the sender gets it
+                        // back at once. The sender does not know that its frame was
+                        // flattened: outside its damage, the desktop still has the
+                        // matte beneath the slices shown until now.
+                        if state.Inherited.[sid].Length > 0 then gpuSurfSet state sid gpuSurfAwaitFrame 1
                         FrameLayers.release layers
                         gpuSurfRelease state buf
-                        let image = if Drawing.isImage shown then 1 else 0
-                        gpuSurfShowWith state image [||] sid shown (w * 4) 0 0 0 0 boxes
+                        gpuSurfShowWith state true 0 [||] false 0L sid shown (w * 4) 0 0 0 0 boxes
                     true
     if accepted then 1
     else
@@ -2833,7 +3033,7 @@ let private gpuNestedPresent (state: GpuSurfaceState) owner sender (q: Graphics.
 let private gpuSurfShowImage (state: GpuSurfaceState) sid buf stride dx dy dw dh =
     let skipped = gpuSurfGet state sid 9 <> 0
     gpuSurfCancelPending state sid
-    gpuSurfShowWith state 1 [||] sid buf stride dx dy (if skipped then 0 else dw) dh kptrNull
+    gpuSurfShowWith state false 1 [||] false 0L sid buf stride dx dy (if skipped then 0 else dw) dh kptrNull
 
 let private gpuTypedPresent (state: GpuSurfaceState) owner (q: Graphics.Frame) =
     let buf = WireIpc.handle q.Image
@@ -2903,6 +3103,7 @@ let private gpuWindowControl (state: GpuSurfaceState) owner command =
         if sid < 0 then 0
         elif w = gpuSurfGet state sid 4 && h = gpuSurfGet state sid 5 then
             gpuQueueConfigure state sid
+            gpuFlushConfigure state sid
             1
         elif not (gpuWindowResizable state sid) || gpuPrismManaged state sid then 0
         else
@@ -3760,6 +3961,13 @@ let private gpuWaitLoop (state: GpuSurfaceState) input ready consoleReady (captu
     // Until the parent is ready its reply or the plan's delay wakes the loop;
     // a passed motion deadline would spin.
     let due = if state.Prism.Moving <> 0 && gpuPrismReady state now then deadlineEarliest due state.Prism.NextFrame else due
+    // A held CONFIGURE is due even while the parent blocks motion. The work step
+    // of that wake ends the hold, so a passed deadline cannot spin.
+    let mutable due = due
+    let mutable held = state.Prism.ConfigHeld
+    while held <> 0 do
+        due <- deadlineEarliest due state.Prism.ConfigDue.[gpuFirstSlot held]
+        held <- held &&& (held - 1)
     let struct (control, fences) = gpuControlWait state input interests
     let extra =
         match state.Parent with
@@ -3784,12 +3992,12 @@ let private gpuPrismReplied (state: GpuSurfaceState) accepted =
     let shown = if accepted then p.LaunchSent &&& p.LaunchHeld else 0
     p.LaunchSent <- 0
     if shown <> 0 then
-        let now = int64 (nowMs ())
+        let now = nowUs ()
         for sid = 0 to gpuSurfMax - 1 do
-            if shown &&& (1 <<< sid) <> 0 then p.Motions.[sid].Time <- now
+            if shown &&& (1 <<< sid) <> 0 then p.Motions.[sid].Time <- int64 (usToMsFloor now)
         p.LaunchHeld <- p.LaunchHeld &&& ~~~shown
         p.Moving <- p.Moving ||| shown
-        p.NextFrame <- deadlineEarliest p.NextFrame (deadlineInMs 16L<ms>)
+        p.NextFrame <- deadlineEarliest p.NextFrame (deadlineAtUs (now + 16000L<us>))
 
 let private gpuParentReply (state: GpuSurfaceState) (p: ParentSurface) (started: int64<us>) msg =
     let event =
@@ -3842,10 +4050,20 @@ let private gpuLoopCheckpoint state started =
             putS " slow us input="; putd (int state.MaxInputUs)
             putS " loop="; putd (int state.MaxWorkUs)
             putS " present="; putd (int state.MaxPresentUs)
+            putS " worker="; putd (int state.MaxWorkerUs)
+            putS " paint="; putd (int state.MaxPaintUs)
+            putS " submit="; putd (int state.MaxSubmitUs)
+            putS " app-uploads="; putd state.SceneUploads
+            putS " app-reuses="; putd state.SceneReuses
             putS " max-ready="; putd (int (int64 sched.MaxReadyTicks / int64 (max 1 tscPerUs))); nl ()
         state.MaxInputUs <- 0L
         state.MaxWorkUs <- 0L
         state.MaxPresentUs <- 0L
+        state.MaxWorkerUs <- 0L
+        state.MaxPaintUs <- 0L
+        state.MaxSubmitUs <- 0L
+        state.SceneUploads <- 0
+        state.SceneReuses <- 0
         state.NextReport <- deadlineInMs 1000L<ms>
         // A killed child's frame can outlive the reaping of its lane.
         FrameLayers.sweep ()
@@ -4207,14 +4425,21 @@ let private gpuWriteScene buf size w h (source: SceneSource) current slices =
     let count = Slices.count slices
     let items = Slices.items slices
     let put i value = bufWr32 buf (size + i * 4) value
+    // A stamp travels whole, in two words. A frame has none if the low word would be
+    // zero, which marks version 1, or if the serial has overflowed.
+    let low = source.SceneStamp &&& 0xFFFFFFFFL
+    let stamped = source.SceneLease = 0 && source.SceneStamp > 0L && low <> 0L
     bufFill buf size gpuSceneHeader 0
     put 0 gpuSceneMagic
-    put 1 gpuSceneVersion
+    put 1 (if stamped then gpuSceneStampedVersion else gpuSceneVersion)
     put 2 length
     put 3 (w ||| (h <<< 16))
     put 4 (source.SceneW ||| (source.SceneH <<< 16))
     put 5 count
     put 6 source.SceneLease
+    if stamped then
+        put 7 (int low)
+        put gpuSceneStampHigh (int (source.SceneStamp >>> 32))
     for i = 0 to count - 1 do
         let p = i * Slices.Fields
         for pair = 0 to 2 do

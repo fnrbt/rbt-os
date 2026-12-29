@@ -91,13 +91,13 @@ let blend target bx0 by0 bx1 by1 x y (pixels: Rbt.Renderer.Types.Framebuffer) =
         Overlay.blit (int64 pixelsOut) stride bx0 by0 bx1 by1 x y pixels
 
 
-let private scatter target b stride x y ix0 iy0 ix1 iy1 =
+let private scatter target b source stride x y ix0 iy0 ix1 iy1 =
     let struct (fb, pitch) = destination target
     let mutable row = iy0
     while row < iy1 do
         let mutable col = ix0
         while col < ix1 do
-            let off = (row - y) * stride + (col - x) * 4
+            let off = source + (row - y) * stride + (col - x) * 4
             let n = gpuMin (ix1 - col) (bufSpan b off / 4)
             let src = bufAtK (bufH b) off (n * 4)
             let dst = kAdd fb ((row * pitch + col * 4) * 1<bytes>)
@@ -106,6 +106,13 @@ let private scatter target b stride x y ix0 iy0 ix1 iy1 =
         yieldRow target row
         row <- row + 1
     mark target ix0 iy0 ix1 iy1
+
+/// Copy checked pixels which start `source` bytes into a buffer. Only for rare
+/// repairs: a frame being queued falls back to its CPU pass instead.
+let copyAt target b source stride x y ix0 iy0 ix1 iy1 =
+    match target with
+    | Screen d when not (kIsNull d.Commands) -> gtcFrameInvalid d.Commands
+    | _ -> scatter target b source stride x y ix0 iy0 ix1 iy1
 
 // A GPU image capability, even a revoked one. Its page holds no pixels,
 // although its capacity would satisfy the extent check of a small window.
@@ -120,7 +127,7 @@ let copy target b raw stride x y ix0 iy0 ix1 iy1 =
     | _ when isImage b -> fill target ix0 iy0 (ix1 - ix0) (iy1 - iy0) 0
     | Screen d when b <> 0 && not (kIsNull d.Commands) ->
         gtcFrameCopy d.Commands b stride (ix0 - x) (iy0 - y) ix0 iy0 (ix1 - ix0) (iy1 - iy0)
-    | _ when b <> 0 && bufChunks b > 1 -> scatter target b stride x y ix0 iy0 ix1 iy1
+    | _ when b <> 0 && bufChunks b > 1 -> scatter target b 0 stride x y ix0 iy0 ix1 iy1
     | _ ->
         let pix = if b = 0 then raw else bufAddrK (bufH b)
         match target with
@@ -252,31 +259,38 @@ module Slices =
     let Capacity = 96
     let private deviceFields = 7
 
-    type Set = private { Items: int[]; Packed: int[]; mutable Count: int }
+    // Overflow: a fragment was lost since the last clear. Later cuts can shrink
+    // the count again, so the count does not show it.
+    type Set = private { Items: int[]; Packed: int[]; mutable Count: int; mutable Overflow: bool }
 
     let create () =
         { Items = Array.zeroCreate (Capacity * Fields)
-          Packed = Array.zeroCreate (Capacity * deviceFields); Count = 0 }
-    let clear s = s.Count <- 0
+          Packed = Array.zeroCreate (Capacity * deviceFields); Count = 0; Overflow = false }
+    let clear s =
+        s.Count <- 0
+        s.Overflow <- false
     let count s = s.Count
+    let overflowed s = s.Overflow
     let items s = s.Items
 
     // An excess fragment keeps its placeholder. It must not be drawn over
     // whatever was meant to cover it.
     let add s handle sx sy dx dy w h imageW imageH =
-        if w > 0 && h > 0 && s.Count < Capacity then
-            let p = s.Count * Fields
-            let items = s.Items
-            items.[p] <- handle
-            items.[p + 1] <- sx
-            items.[p + 2] <- sy
-            items.[p + 3] <- dx
-            items.[p + 4] <- dy
-            items.[p + 5] <- w
-            items.[p + 6] <- h
-            items.[p + 7] <- imageW
-            items.[p + 8] <- imageH
-            s.Count <- s.Count + 1
+        if w > 0 && h > 0 then
+            if s.Count >= Capacity then s.Overflow <- true
+            else
+                let p = s.Count * Fields
+                let items = s.Items
+                items.[p] <- handle
+                items.[p + 1] <- sx
+                items.[p + 2] <- sy
+                items.[p + 3] <- dx
+                items.[p + 4] <- dy
+                items.[p + 5] <- w
+                items.[p + 6] <- h
+                items.[p + 7] <- imageW
+                items.[p + 8] <- imageH
+                s.Count <- s.Count + 1
 
     let private hits s i l t r b =
         let p = i * Fields

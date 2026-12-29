@@ -203,26 +203,37 @@ let testAnimation () =
 // The captured Super+T: the window glides from x = 368 to its tile.
 let floating, tiled = (368, 80, 600, 400), (45, 40, 1190, 740)
 
-/// One step as the compositor takes it. Ready means a frame can be submitted.
-let paced (motion: Motion.State) now ready dragging reduced (x, y, w, h) =
-    let time = Motion.pace motion now dragging ready
-    Motion.update motion time 1 x y w h true dragging false reduced
-
-/// The same step on the actual clock.
-let unpaced (motion: Motion.State) now dragging (x, y, w, h) =
+let step (motion: Motion.State) now dragging (x, y, w, h) =
     Motion.update motion now 1 x y w h true dragging false false
+let shown (m: Motion.State) = m.X, m.Y, m.Width, m.Height
 
 /// Position and velocity of every spring.
 let springs (m: Motion.State) =
     [ m.XAxis; m.YAxis; m.WAxis; m.HAxis; m.FocusAxis; m.Scale; m.Fade; m.Slide ]
     |> List.map (fun a -> a.Value, a.Velocity)
 
+/// Take every millisecond in (since, now], as on a display which never stalls.
+let smooth motion since now rect =
+    for t in since + 1L .. now do step motion t false rect |> ignore
+
+let checkSprings name expected actual =
+    for (x, v), (x', v') in List.zip (springs expected) (springs actual) do
+        check (sprintf "%s: %f at %f/s, expected %f at %f/s" name x' v' x v) true
+            (abs (x - x') < 0.002 && abs (v - v') < 0.02)
+
+/// The production frame state of a hosted output, on a millisecond clock.
+let parent () =
+    let guest = desktop 1000 700
+    let ready (now: int64) = FrameClient.poll guest (now * 1000L) true = 0L
+    let notify (now: int64) event = int (FrameClient.notify guest (now * 1000L) event)
+    ready, notify
+
 /// A window at rest on rect, and the time of its last step.
 let resting rect =
     let motion = Motion.create ()
     let mutable now = 1000L
     let mutable frames = 0
-    while unpaced motion now false rect && frames < 400 do
+    while step motion now false rect && frames < 400 do
         now <- now + 16L
         frames <- frames + 1
     check "at rest" true (frames < 400)
@@ -240,179 +251,158 @@ let checkTravel name (positions: float list) =
     for a, b in List.pairwise (start :: positions) do
         check (name + ": no jump") true (abs (a - b) < 0.25 * travel)
 
-let testStalledDisplay () =
-    // 19 Hz, then every present stalled for 400 ms.
-    for gap in [ 53L; 400L ] do
-        let motion, rest = resting floating
-        let direct, _ = resting floating
-        let mutable now = rest + gap
-        let mutable clock = rest
-        let mutable positions = []
-        check "retarget moves" true (paced motion now true false false tiled)
-        check "from where it was" 368.0 motion.XAxis.Value
-        unpaced direct clock false tiled |> ignore
-        let mutable active = true
-        let mutable frames = 0
-        while active && frames < 100 do
-            now <- now + gap
-            clock <- clock + 18L
-            active <- paced motion now true false false tiled
-            check "same activity" active (unpaced direct clock false tiled)
-            // Each step is worth 18 ms, whatever the stall.
-            check "bounded step" (springs direct) (springs motion)
-            positions <- motion.XAxis.Value :: positions
-            frames <- frames + 1
-        checkTravel (sprintf "%d ms frames" gap) (List.rev positions)
-        check "settles within its 750 ms" true (frames <= 42)
-        check "ends on the tile" tiled (motion.X, motion.Y, motion.Width, motion.Height)
-
-    // One stall leaves no debt: the next frames are worth their own time.
-    let motion, rest = resting floating
-    let direct, _ = resting floating
-    paced motion rest true false false tiled |> ignore
-    unpaced direct rest false tiled |> ignore
-    let mutable now = rest
-    let mutable clock = rest
-    for elapsed, spent in [ 16L, 16L; 400L, 18L; 16L, 16L; 8L, 8L; 17L, 17L ] do
-        now <- now + elapsed
-        clock <- clock + spent
-        paced motion now true false false tiled |> ignore
-        unpaced direct clock false tiled |> ignore
-        check "no catching up" (springs direct) (springs motion)
-
-let testHealthyDisplay () =
-    // 60 and 120 Hz in whole milliseconds: exactly the actual clock.
-    for gaps in [ [ 16L; 17L; 17L ]; [ 8L; 8L; 9L ] ] do
-        let motion, rest = resting floating
-        let direct, _ = resting floating
-        let mutable now = rest
-        for _ in 1 .. 40 do
-            for gap in gaps do
-                now <- now + gap
-                let active = unpaced direct now false tiled
-                check "real-time activity" active (paced motion now true false false tiled)
-                check "real time" (springs direct) (springs motion)
-        check "real-time end" 45.0 motion.XAxis.Value
-
-let testStalledParent () =
-    // The production frame state decides when a step may be taken.
-    let guest = desktop 1000 700
-    let ready (now: int64) = FrameClient.poll guest (now * 1000L) true = 0L
-    let notify (now: int64) event = FrameClient.notify guest (now * 1000L) event
-    let motion, rest = resting floating
-    let mutable now = rest
+/// Glide to the tile, presenting one frame per gap. Each outcome is how the
+/// parent answers that frame. Returns the presented positions.
+let glide gaps outcomes =
+    let ready, notify = parent ()
+    let motion, start = resting floating
+    let reference, _ = resting floating
+    let mutable now = start
     let mutable positions = []
-    let mutable active = paced motion now (ready now) false false tiled
-    let mutable frames = 0
-    while active && frames < 100 do
-        // Alternate a frame in flight with a parent which takes no frame.
-        let refused = frames % 2 = 1
-        notify now (if refused then FrameWire.Blocked else FrameWire.Submitted) |> ignore
-        let before = springs motion
-        for _ in 1 .. 25 do
-            now <- now + 16L
-            check "parent is busy" false (ready now)
-            check "stays active" true (paced motion now (ready now) false false tiled)
-            check "no unseen steps" before (springs motion)
-        let reply = notify now (if refused then FrameWire.Writable else FrameWire.Accepted)
-        check "no host action" 0 (int reply)
-        check "parent is ready" true (ready now)
-        active <- paced motion now (ready now) false false tiled
+    let mutable active = step motion now false tiled
+    step reference now false tiled |> ignore
+    while active do
+        let frame = List.length positions
+        let gap: int64 = List.item (frame % List.length gaps) gaps
+        let outcome = List.item (frame % List.length outcomes) outcomes
+        let next = now + gap
+        check "parent takes the frame" true (ready now)
+        notify now (if outcome = FrameWire.Writable then FrameWire.Blocked else FrameWire.Submitted) |> ignore
+        // A rejection comes early enough for its backoff to end with the gap.
+        let replied = if outcome = FrameWire.Rejected then next - 16L else next
+        for tick in now + 8L .. 8L .. replied - 1L do
+            check "no timed step while busy" false (ready tick)
+        check "host action" (if outcome = FrameWire.Rejected then FrameWire.Redamage else 0) (notify replied outcome)
+        if replied < next then check "backs off" false (ready (next - 1L))
+        check "steps again" true (ready next)
+        active <- step motion next false tiled
+        smooth reference now next tiled
+        checkSprings (sprintf "%d ms after the retarget" (next - start)) reference motion
+        check "takes 750 ms" (next - start < 750L) active
         positions <- motion.XAxis.Value :: positions
-        frames <- frames + 1
-    checkTravel "hosted" (List.rev positions)
-    check "hosted motion settles" true (frames <= 42)
-    check "hosted end" 45.0 motion.XAxis.Value
+        now <- next
+    check "ends on the tile" tiled (shown motion)
+    List.rev positions
+
+let testParent () =
+    for gaps in [ [ 16L; 17L; 17L ]; [ 8L; 8L; 9L ] ] do
+        checkTravel (sprintf "%A ms frames" gaps) (glide gaps [ FrameWire.Accepted ])
+    // Skipped frames cost positions, never time.
+    let outcomes = [ FrameWire.Accepted; FrameWire.Writable; FrameWire.Rejected ]
+    for gaps, frames in [ [ 53L ], 15; [ 130L ], 6; [ 200L ], 4; [ 250L ], 3; [ 400L ], 2; [ 400L; 17L; 53L; 130L ], 5 ] do
+        check (sprintf "%A ms stalls" gaps) frames (List.length (glide gaps outcomes))
 
 let testBusyRetarget () =
+    let ready, notify = parent ()
     let motion, rest = resting floating
-    let mutable now = rest
-    paced motion now true false false tiled |> ignore
-    for _ in 1 .. 3 do
-        now <- now + 16L
-        paced motion now true false false tiled |> ignore
-    // Rapid toggles while the parent is busy keep position and velocity.
-    let before = springs motion
+    let reference, _ = resting floating
+    for m in [ motion; reference ] do
+        step m rest false tiled |> ignore
+        step m (rest + 48L) false tiled |> ignore
+    let mutable now = rest + 48L
+    let mutable target = tiled
+    notify now FrameWire.Submitted |> ignore
+    // Rapid toggles while the parent is busy: each interval belongs to the
+    // target it began with, and the toggle itself changes no velocity.
     for i in 1 .. 101 do
-        now <- now + 4L
-        let target = if i % 2 = 1 then floating else tiled
-        check "retargeted" true (paced motion now false false false target)
-        check "keeps its momentum" before (springs motion)
-    check "last target wins" 368.0 motion.XAxis.Target
-    let mutable active = true
-    let mutable frames = 0
-    while active && frames < 100 do
-        now <- now + 400L
         let from = motion.XAxis.Value
-        active <- paced motion now true false false floating
-        check "retarget does not jump" true (abs (motion.XAxis.Value - from) < 100.0)
-        frames <- frames + 1
-    check "retarget settles" (false, 368.0) (active, motion.XAxis.Value)
+        let next = now + 4L
+        check "parent is busy" false (ready next)
+        smooth reference now next target
+        target <- if i % 2 = 1 then floating else tiled
+        check "retargeted" true (step motion next false target)
+        checkSprings "old target's time" reference motion
+        // Adopt the new target at the toggle, not one millisecond later.
+        step reference next false target |> ignore
+        let moved = abs (motion.XAxis.Value - from)
+        check "keeps moving without a jump" true (moved > 0.0 && moved < 20.0)
+        now <- next
+    check "accepted" 0 (notify now FrameWire.Accepted)
+    smooth reference now (now + 130L) target
+    check "still moving" true (step motion (now + 130L) false target)
+    checkSprings "after the last toggle" reference motion
+    check "settles 750 ms after the last toggle" false (step motion (now + 750L) false target)
+    check "last target wins" floating (shown motion)
 
 let testIdle () =
     let motion, rest = resting floating
     let before = springs motion
-    for ready in [ true; false ] do
-        check "idle needs no frames" false (paced motion (rest + 60000L) ready false false floating)
-        check "idle stays put" before (springs motion)
-    // Neither the idle time nor the wait for the parent counts.
+    check "idle needs no frames" false (step motion (rest + 60000L) false floating)
+    // Idle time doesn't count, but the wait after the first input does.
     let now = rest + 120000L
-    check "retarget after idle" true (paced motion now false false false tiled)
+    check "retarget after idle" true (step motion now false tiled)
     check "no jump after idle" before (springs motion)
-    paced motion (now + 400L) true false false tiled |> ignore
-    check "first step after idle" true (motion.XAxis.Value < 368.0 && motion.XAxis.Value > 330.0)
+    check "still settling" true (step motion (now + 400L) false tiled)
+    check "stall after idle" true (abs (motion.XAxis.Value - 45.0) < 1.0)
 
     let reduced, rest = resting floating
-    for ready, rect in [ false, tiled; true, floating ] do
-        check "reduced motion does not animate" false (paced reduced (rest + 400L) ready false true rect)
-        check "reduced motion is immediate" rect (reduced.X, reduced.Y, reduced.Width, reduced.Height)
+    let x, y, w, h = tiled
+    check "reduced motion does not animate" false
+        (Motion.update reduced (rest + 400L) 1 x y w h true false false true)
+    check "reduced motion is immediate" tiled (shown reduced)
 
-    // A new surface starts its own clock, even behind a busy parent.
+    // A held launch restarts at each input; its clock starts when the parent
+    // accepts the first frame.
     let launched = Motion.create ()
-    check "launch animates" true (paced launched 5000L false false false floating)
-    check "launch clock" 5000L launched.Time
+    for now in [ 5000L; 5200L ] do
+        Motion.reset launched
+        check "launch animates" true (step launched now false floating)
+        check "launch is held" (0.0, 0) (launched.Scale.Value, launched.Opacity)
+    launched.Time <- 5400L
+    check "launch starts" true (step launched 5416L false floating)
+    check "first launch step" true (launched.Scale.Value > 0.05 && launched.Scale.Value < 0.075)
+    check "launch ends" false (step launched 6150L false floating)
+    check "launched" (floating, 255) (shown launched, launched.Opacity)
 
-    // A workspace slide begins at its offset and waits there.
+    // A workspace slide begins at its offset and runs behind a busy parent.
     let slid, rest = resting floating
     let now = rest + 5000L
-    Motion.workspace slid now (-96)
-    for later in [ 0L; 400L ] do
-        check "slide is pending" true (paced slid (now + later) false false false floating)
-        check "slide offset" (-96.0) slid.Slide.Value
-    paced slid (now + 800L) true false false floating |> ignore
-    check "slide advances one step" true (slid.Slide.Value > -96.0 && slid.Slide.Value < -80.0)
+    Motion.workspace slid now -96
+    check "slide animates" true (step slid now false floating)
+    check "slide offset" -96.0 slid.Slide.Value
+    check "slide continues" true (step slid (now + 200L) false floating)
+    // 200 ms is just past the first crossing, near the 6% overshoot.
+    check "slide overshoots" true (slid.Slide.Value > 4.0 && slid.Slide.Value < 6.0)
+    check "slide ends" false (step slid (now + 750L) false floating)
+    check "slide rests" floating (shown slid)
 
-let testPacedDrag () =
+let testDragClock () =
     let at x = x, 80, 600, 400
-    // A pointer drag ignores the parent and keeps the actual clock.
+    let near name (expected: float) actual = check name true (abs (expected - actual) < 0.002)
     for gap in [ 4L; 16L; 53L ] do
         let motion, rest = resting floating
-        let direct, _ = resting floating
         let mutable now = rest
         for i in 1 .. 10 do
             now <- now + gap
-            paced motion now false true false (at (368 + i * 12)) |> ignore
-            unpaced direct now true (at (368 + i * 12)) |> ignore
+            step motion now true (at (368 + i * 12)) |> ignore
             check "at the pointer" (float (368 + i * 12)) motion.XAxis.Value
-            check "drag velocity" (springs direct) (springs motion)
+        // The smoothed velocity approaches the pointer's, up to 1200 px/s.
+        let speed = min 1200.0 (12000.0 / float gap)
+        let dragged = motion.XAxis.Velocity
+        check "drag velocity" true (dragged > 0.8 * speed && dragged <= speed + 0.001)
+        // Momentum fades over the 80 ms before the release.
         now <- now + gap
-        paced motion now false false false (at 488) |> ignore
-        unpaced direct now false (at 488) |> ignore
-        check "release velocity" (springs direct) (springs motion)
-        check "has momentum" true (motion.XAxis.Velocity > 0.0)
-        // The fling waits for the parent, then continues.
-        paced motion (now + 400L) false false false (at 488) |> ignore
-        check "fling waits" 488.0 motion.XAxis.Value
-        paced motion (now + 400L) true false false (at 488) |> ignore
-        check "fling continues" true (motion.XAxis.Value > 488.0)
+        check "release animates" true (step motion now false (at 488))
+        let released = dragged * float (80L - gap) / 80.0
+        near "release position" 488.0 motion.XAxis.Value
+        near "release velocity" released motion.XAxis.Velocity
+        // A fling from its target: exp(-16 t) sin(18 t) / 18 of the velocity.
+        check "fling continues" true (step motion (now + 130L) false (at 488))
+        near "fling" (488.0 + released * exp -2.08 * sin 2.34 / 18.0) motion.XAxis.Value
+        check "fling ends" false (step motion (now + 750L) false (at 488))
+        check "fling returns" 488.0 motion.XAxis.Value
 
-    // The time a pointer was held is real, not one bounded step.
-    let motion, rest = resting floating
-    for i in 1 .. 5 do
-        paced motion (rest + int64 i * 16L) true true false (at (368 + i * 12)) |> ignore
-    check "dragged" true (motion.XAxis.Velocity > 0.0)
-    paced motion (rest + 480L) true false false (at 428) |> ignore
-    check "held before release" 0.0 motion.XAxis.Velocity
+    // A long hold before the release discards the earlier velocity.
+    for hold in [ 80L; 200L ] do
+        let motion, rest = resting floating
+        let mutable now = rest
+        for i in 1 .. 10 do
+            now <- now + 16L
+            step motion now true (at (368 + i * 12)) |> ignore
+        check "moving before the hold" true (motion.XAxis.Velocity > 0.0)
+        check "held release does not animate" false (step motion (now + hold) false (at 488))
+        check "held release has no velocity" 0.0 motion.XAxis.Velocity
+        check "held release stays at the pointer" (at 488) (shown motion)
 
 // ---- Title drags in a nested desktop ----
 
@@ -589,12 +579,10 @@ testPointer ()
 testRestore ()
 testDetach ()
 testAnimation ()
-testStalledDisplay ()
-testHealthyDisplay ()
-testStalledParent ()
+testParent ()
 testBusyRetarget ()
 testIdle ()
-testPacedDrag ()
+testDragClock ()
 testNested ()
 testRevealed ()
 printfn "prism projections: clipping, pointer, restore, motion, slow presentation, nested title snaps and revealed desktop passed"
