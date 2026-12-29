@@ -5,7 +5,11 @@ cd "$(dirname "$0")/.."
 testfile=$(mktemp --suffix=.fsx)
 trap 'rm -f "$testfile"' EXIT
 {
-printf '#load "%s"\n' "$PWD/lib/protocols/Wire.fs" "$PWD/lib/protocols/Graphics.protocol.fs"
+printf '#load "%s"\n' "$PWD/lib/protocols/Wire.fs" "$PWD/lib/protocols/Graphics.protocol.fs" \
+    "$PWD/scripts/compositor_fixture.fsx" "$PWD/os/rbo.fs" "$PWD/os/managed_link.fs" \
+    "$PWD/services/graphics/composit_image.fs" "$PWD/lib/protocols/SceneClient.fs" \
+    "$PWD/../rbt-composit/src/Motion.fs" "$PWD/../rbt-composit/src/PrismLayout.fs" \
+    "$PWD/lib/graphics/RelativePointer.fs"
 cat <<'FS'
 [<Measure>] type bytes
 type KPtr = int
@@ -201,7 +205,12 @@ module Render =
     let readyForDraw (_: Port) = true
 FS
 sed -n 's/^let failed /    &/p; s/^let image /    &/p' user/render.fs
+sed -n '/^let COMP_F_/p; /^let COMP_ST_/p' lib/protocols/comp_proto.fs
 cat <<'FS'
+// The production scene actor, its clients and the layout geometry.
+module WM = CompositImage
+module Server = SceneClient
+module PrismLayout = Composit.PrismLayout
 // The worker's image holds exactly the pixels which followed the prefix.
 module NativeRender =
     let mutable private uploaded : byte[] = [||]
@@ -216,15 +225,12 @@ module NativeRender =
         check (uploaded.Length = w * h * 4) "uploaded extent"
         struct (Render.image, bufAdd uploaded w h)
 type SceneSession = { Serving: bool; Leases: RenderLease[] }
-type ScenePort = { AppTitle: string }
+type ScenePort = { AppTitle: string; Marking: struct (string * string) option }
 type SceneClient = { Port: ScenePort; Render: SceneSession option }
 // The fields of the parent and of the motion state which the extracted code uses.
 type ParentSurface =
     { EnsureScene: KPtr -> int -> bool; mutable SceneSid: int; mutable SceneShows: int64
       mutable SceneRetry: Deadline; mutable Dirty: KPtr }
-module PrismLayout =
-    type Window = { Slot: int }
-    let createWindow () = { Slot = 0 }
 module PrismMotion =
     type State = { mutable Live: bool; mutable Identity: int }
     let create () = { Live = false; Identity = 0 }
@@ -236,43 +242,39 @@ type PrismOutput =
       Identity: int[]; ShownX: int[]; ShownY: int[]
       Windows: PrismLayout.Window[]; Motions: PrismMotion.State[]
       mutable ClickSid: int; mutable Reflow: bool }
-// Slot leases, window order, chrome and pointer capture live in other actors.
+// The tests choose their slots. Chrome is not drawn.
 let gpuSurfMax = 3
 let bufMaxBytes = 1 <<< 24
 module LeaseClient =
     let mutable slot = 0
-    let allocate (_: int) = slot
-    let release (_: int) (_: int) = ()
-module WM =
-    let map (_: int) (_: int) = ()
-    let remove (_: int) (_: int) = ()
-module RelativePointer =
-    let revokeSlot (_: int) (relative: int) = relative
+    let allocate (_: WM.Instance) = slot
+    let token (_: WM.Instance) (sid: int) = sid
+    let release (_: WM.Instance) (_: int) = ()
 module DesktopHost =
     type Chrome = { Nodes: int option[] }
 type GpuSurfaceState =
     { Surfaces: KPtr; Inherited: int[][]; Images: Slices.Set; Parent: ParentSurface option
       Clients: SceneClient[]; SceneLane: Render.Port option; Drawing: Drawing.Target
-      Width: int; Height: int; Desktop: int; Titles: string[]; Chrome: DesktopHost.Chrome option
-      Prism: PrismOutput; mutable Relative: int; mutable WindowsChanged: bool
+      Width: int; Height: int; Desktop: WM.Instance; Titles: string[]; Chrome: DesktopHost.Chrome option
+      ApplicationDesktop: bool; mutable FenceMask: int
+      // The slot which has an input method panel, or -1.
+      mutable Candidate: int
+      Prism: PrismOutput; mutable Relative: RelativePointer.State; mutable WindowsChanged: bool
       mutable DragSid: int; mutable DragEdges: uint32; mutable NextSerial: int
       mutable Hidden: int; mutable PixelScenes: int; mutable FlatScenes: int
       mutable SceneUploads: int; mutable SceneReuses: int; mutable Released: int
       mutable MaxWorkerUs: int64; mutable MaxPaintUs: int64 }
-let gpuFixedProjection (_: GpuSurfaceState) (_: int) = false
 let gpuReadLease (_: GpuSurfaceState) (_: int) (_: int) (_: int) (_: int) = 0
 let gpuLeaseKey (_: GpuSurfaceState) (_: int) = 0
-let gpuProject (_: GpuSurfaceState) (_: int) = ()
 let gpuSurfComposeSlot (_: GpuSurfaceState) (_: int) = ()
 let gpuSurfComposeBox (_: GpuSurfaceState) (_: int) (_: int) (_: int) (_: int) = ()
 let gpuSurfFlushDirty (_: GpuSurfaceState) = ()
-let gpuSurfCancelPending (_: GpuSurfaceState) (_: int) = ()
 let gpuSurfResolve (_: GpuSurfaceState) (_: int) (token: int) (_: int) = token
 FS
-# In file order: fields, scene format, slot access, visibility (without the window
-# manager), slice collection, CPU painting of applications, slot creation, show,
-# slot destruction, the whole receive path from gpuReadScene to gpuNestedPresent,
-# and the sender.
+# In file order: fields, scene format, slot access, grants, visibility (without the
+# window manager, since most tests map no slots), projection, slice collection, CPU
+# painting of applications, slot creation, show, slot destruction, the whole receive
+# path from gpuReadScene to gpuNestedPresent, and the sender.
 sed -n 's/^type private /type /
 s/ && WM.isVisible state.Desktop sid//
 /^let private gpuSurfFlags /,/^let private gpuSurfScenes /p
@@ -281,8 +283,16 @@ s/ && WM.isVisible state.Desktop sid//
 /^let private gpuDamageStorage /p
 /^let private gpuSurfOff /,/^let private gpuSurfGetK /p
 /^let private gpuLive /,/^$/p
+/^let private gpuMarking /,/^$/p
+/^let private gpuDecorated /,/^$/p
+/^let private gpuDesktopNegotiatesSize /,/^$/p
+/^let private gpuFixedProjection /,/^$/p
 /^let private gpuBufferSize /,/^$/p
 /^let private gpuVisible /,/^$/p
+/^let private gpuBacked /,/^$/p
+/^let private gpuProjectAt /,/^$/p
+/^let private gpuProject /,/^$/p
+/^let private gpuPlanLogical /,/^$/p
 /^let private gpuSceneSid /,/^$/p
 /^let private gpuCollectSurface /,/^$/p
 /^let private gpuPaintApp /,/^$/p
@@ -292,12 +302,32 @@ s/ && WM.isVisible state.Desktop sid//
 /^let private gpuSurfRelease /,/^$/p
 /^let private gpuPrismForget /,/^$/p
 /^let private gpuSurfCreate /,/^$/p
+/^let private gpuSurfCancelPending /,/^$/p
 /^let private gpuSurfShowWith /,/^    FrameLayers.release oldLayers/p
 /^let private gpuSurfFits /,/^$/p
 /^let private gpuSurfDrop /,/^    if gpuSurfMine /p
 /^let private gpuResizing /,/^$/p
 /^let private gpuReadScene /,/^\/\/ The size was checked against the device/p
 /^let private gpuWriteScene /,/^    bufSetLen buf length/p' services/graphics/gpu_comp.fs
+cat <<'FS'
+// Production batches and acknowledges the actor's controls. Only the records which
+// it would publish to a client's endpoint are kept here instead.
+module DeliveryClient =
+    open DeliveryWire
+    type Command = { Event: int; W: int; H: int; Serial: int; States: int }
+    type Target = { Output: int; Desktop: CompositImage.Instance; Slot: int; InputSource: int }
+    let trace = ResizeArray<Command>()
+    let sent event w h serial states =
+        trace.Add { Event = event; W = w; H = h; Serial = serial; States = states }
+        true
+    let focusWords = 0
+    let endpointSendRoom (room: int) = room
+    let session (_: Target) (_: int) = true
+    let focus (_: Target) (_: int) focused = sent (if focused then FocusIn else FocusOut) 0 0 0 0
+    let configure (_: Target) (_: int) w h serial states = sent Configure w h serial states
+    let close (_: Target) (_: int) = sent Close 0 0 0 0
+FS
+sed -n '/^let control /p; /^let deliver /,/^$/p' services/graphics/DeliveryClient.fs | sed 's/^/    /'
 cat <<'FS'
 // The draw program runs in another actor. Walk the visible slots in its place,
 // with the production collector and painters for each.
@@ -319,38 +349,47 @@ let gpuRepaintAll (state: GpuSurfaceState) =
     eachWindow state (fun sid x y r b ->
         Drawing.copyAt state.Drawing (gpuSurfGet state sid 1) 0 (gpuSurfGet state sid 6) x y x y r b
         if state.FlatScenes &&& (1 <<< sid) <> 0 then gpuPaintApp state sid x y x y r b)
-// The delivery actor: one pending CONFIGURE per slot, sent unless it is deferred.
-let mutable configPending = 0
-let configSent = ResizeArray<int>()
-let gpuConfigPending (_: GpuSurfaceState) sid = configPending &&& (1 <<< sid) <> 0
-let gpuEventControl (state: GpuSurfaceState) sid =
-    if gpuConfigPending state sid && not (gpuConfigDeferred state sid) then
-        configPending <- configPending &&& ~~~(1 <<< sid)
-        configSent.Add sid
-let gpuQueueConfigure (state: GpuSurfaceState) sid =
-    configPending <- configPending ||| (1 <<< sid)
-    gpuEventControl state sid
-// Frames, panels, the cursor and the log play no part in a change of geometry here.
-let gpuDecorated (_: GpuSurfaceState) (_: int) = false
-let gpuDismissPanel (_: GpuSurfaceState) (_: int) = ()
+let configSent = DeliveryClient.trace
+let gpuEventTarget (state: GpuSurfaceState) sid : DeliveryClient.Target =
+    { Output = 64; Desktop = state.Desktop; Slot = sid; InputSource = -1 }
+// Fixed frame insets of 1, 28 and 1.
+let gpuWindowLimits (state: GpuSurfaceState) (_: int) = struct (1, 28, state.Width - 2, state.Height - 29)
+// Drawn frames, panel pixels, the cursor and the log play no part in a change of
+// geometry here.
+let gpuDismissPanel (state: GpuSurfaceState) sid = if state.Candidate = sid then state.Candidate <- -1
+let gpuMovePanel (_: GpuSurfaceState) (_: int) = ()
 let gpuCursorRefresh (_: GpuSurfaceState) () = ()
 let gpuSurfComposeFrame (_: GpuSurfaceState) (_: bool) (_: int) (_: int) (_: int) (_: int) = ()
 let gpuViewport (_: GpuSurfaceState) (_: int) = ()
 FS
-# In file order: the choice of a scene's pixels and stamp, then the CONFIGURE hold
-# with the change of geometry which follows it.
+# In file order: the choice of a scene's pixels and stamp, the delivery of controls,
+# planned and direct changes of geometry, the CONFIGURE hold, title drags, the
+# client's pointer coordinates and snaps.
 sed -n '/^let private gpuHasImages /,/^$/p
 /^let private gpuCollectImages /,/^$/p
 /^let private gpuSceneBytes /,/^$/p
 /^let private gpuLeaseFits /,/^$/p
 /^let private gpuSceneFits /,/^$/p
 /^let private gpuCollectScene /,/^$/p
+/^let private gpuConfigPending /p
+/^let private gpuDeliverControl /,/^$/p
+/^let private gpuEventControl /p
 /^let private gpuFlushConfigure /,/^$/p
+/^let private gpuQueueConfigure /,/^$/p
+/^let private gpuWindowFacts /,/^$/p
+/^let private gpuWindowFits /,/^$/p
 /^let private gpuFollowDrag /,/^$/p
+/^let private gpuApplyMove /,/^$/p
 /^let private gpuWindowGeometry /,/^$/p
+/^let private gpuWindowAction /,/^$/p
+/^let private gpuWindowMoveLocked /p
 /^let private gpuPrismGlides /,/^$/p
 /^let private gpuPrismHoldConfigure /,/^$/p
-/^let private gpuPrismConfigure /,/^$/p' services/graphics/gpu_comp.fs
+/^let private gpuPrismPlace /,/^$/p
+/^let private gpuPrismConfigure /,/^$/p
+/^let private gpuBeginDrag /,/^$/p
+/^let private gpuContentPoint /,/^$/p
+/^let private gpuSnap /,/^$/p' services/graphics/gpu_comp.fs
 cat <<'FS'
 let parentSurface sid : ParentSurface =
     { EnsureScene = (fun _ need -> need > 0); SceneSid = sid; SceneShows = 0L; SceneRetry = 0L; Dirty = kptrNull }
@@ -362,10 +401,11 @@ let prismOutput () : PrismOutput =
       Motions = Array.init gpuSurfMax (fun _ -> PrismMotion.create ()); ClickSid = -1; Reflow = false }
 let sceneState parent lane : GpuSurfaceState =
     { Surfaces = pageAllocK (); Inherited = Array.create gpuSurfMax [||]; Images = Slices.create (); Parent = parent
-      Clients = [| { Port = { AppTitle = "test" }; Render = None } |]; SceneLane = lane
+      Clients = [| { Port = { AppTitle = "test"; Marking = None }; Render = None } |]; SceneLane = lane
       Drawing = Drawing.surface canvas canvasW; Hidden = 0; PixelScenes = 0; FlatScenes = 0
-      Width = canvasW; Height = canvasH; Desktop = 0; Titles = Array.create gpuSurfMax ""; Chrome = None
-      Prism = prismOutput (); Relative = 0; WindowsChanged = false; DragSid = -1; DragEdges = 0u; NextSerial = 0
+      Width = canvasW; Height = canvasH; Desktop = Actor.create (); Titles = Array.create gpuSurfMax ""; Chrome = None
+      ApplicationDesktop = false; FenceMask = 0; Candidate = -1
+      Prism = prismOutput (); Relative = RelativePointer.create 0; WindowsChanged = false; DragSid = -1; DragEdges = 0u; NextSerial = 0
       SceneUploads = 0; SceneReuses = 0; Released = 0; MaxWorkerUs = 0L; MaxPaintUs = 0L }
 let guest = sceneState (Some (parentSurface 0)) None
 let worker : Render.Port = { Next = 1 }
@@ -655,6 +695,7 @@ let nestedParent =
             need > 0) }
 let nested = sceneState (Some nestedParent) None
 let outer = sceneState None (Some worker)
+WM.map outer.Desktop 0
 gpuSurfSet outer 0 4 nested.Width
 gpuSurfSet outer 0 5 nested.Height
 let openSlot sid x =
@@ -882,8 +923,7 @@ gliding.Prism.Motions.[0].Live <- true
 // The window is on screen at 0,0. A new size queues its CONFIGURE after the hold.
 let resizeTo x =
     gpuPrismHoldConfigure gliding 0 x 0
-    configPending <- 1
-    gpuEventControl gliding 0
+    gpuQueueConfigure gliding 0
 let configState held sent msg = check (gliding.Prism.ConfigHeld = held && configSent.Count = sent) msg
 clockMs <- 1000L
 resizeTo 10
@@ -910,7 +950,7 @@ resizeTo 10
 configState 0 4 "reduced motion held"
 gliding.Prism.Reduced <- false
 resizeTo 10
-configPending <- 0
+gpuDeliverControl gliding 0 DeliveryWire.Reset 0
 gpuFlushConfigure gliding 0
 configState 0 4 "flush sent a configure which was not pending"
 resizeTo 10
@@ -922,18 +962,18 @@ printfn "PASS: configure hold, first deadline, settled glide and immediate resiz
 // A resized window which glides shows its old frame, clipped to the new size, until a
 // frame with the current serial and size is accepted. It is on screen at 0,0.
 let resized640 = sceneState None None
+WM.map resized640.Desktop 0
 for field, value in [0, 1; 4, 640; 5, 440; 7, 1; gpuSurfWindow, 1] do gpuSurfSet resized640 0 field value
 let committed = bufAllocTry (640 * 440 * 4)
 gpuSurfShowWith resized640 false 0 [||] false 0L 0 committed (640 * 4) 0 0 0 0 kptrNull
 resized640.Prism.Live <- 1
 resized640.Prism.Moving <- 1
 resized640.Prism.Motions.[0].Live <- true
-configPending <- 0
 configSent.Clear()
 // The two steps of gpuPrismPlace for a new size.
 let glideTo x w h =
     gpuPrismHoldConfigure resized640 0 x 0
-    gpuWindowGeometry resized640 0 0 x 0 w h
+    gpuWindowGeometry resized640 0 0 x 0 w h |> ignore
 let shownState retained held sent w h msg =
     let p = resized640.Prism
     check (p.Retained = retained && p.ConfigHeld = held && configSent.Count = sent) (msg + ": wrong masks or configures")
@@ -978,6 +1018,188 @@ shownState 1 1 2 500 710 "glide before destruction"
 check (gpuSurfDestroy resized640 1 0 = 1 && refs replacement = 1) "retained slot not destroyed"
 check (resized640.Prism.Retained = 0 && resized640.Prism.ConfigHeld = 0) "destroyed slot kept its masks"
 printfn "PASS: retained frame size, retargets, refused frames, current commit and slot reuse"
+
+// Where a window is belongs to the compositor. Its client hears only of its grant and of
+// being maximized. The work area is 1000x771 at 1,28, so both halves are 500 wide.
+let presentApp (state: GpuSurfaceState) serial =
+    let struct (w, h) = gpuBufferSize state 0
+    gpuRegionClear dirty
+    gpuRegionAdd dirty 0 0 w h
+    gpuNestedPresent state 1 7 (gpuParentPresent 0 (bufAllocTry (w * h * 4)) serial dirty) = 1
+let currentSerial state = gpuSurfGet state 0 gpuSurfSerial
+let openApp flags x y w h =
+    let state = { sceneState None None with Width = 1002; Height = 800; ApplicationDesktop = true }
+    WM.invoke state.Desktop (SeatWire.request SeatWire.Sources 0 1) |> ignore
+    WM.invoke state.Desktop (SeatWire.screen state.Width state.Height) |> ignore
+    LeaseClient.slot <- 0
+    check (gpuSurfCreate state 1 x y w h = 0) "application not created"
+    for field, value in [gpuSurfWindow, 1; gpuSurfFlags, flags; gpuSurfBufW, w; gpuSurfBufH, h] do
+        gpuSurfSet state 0 field value
+    check (WM.focus state.Desktop 0) "application not focused"
+    check (presentApp state 0) "first application frame refused"
+    state
+// Give the client everything that a new grant would take away. Returns its parked frame.
+let engage (state: GpuSurfaceState) =
+    let parked = bufAllocTry 4
+    gpuSurfSet state 0 9 parked
+    state.FenceMask <- 1
+    state.Candidate <- 0
+    let struct (relative, granted) =
+        RelativePointer.create 1
+        |> RelativePointer.announce 0 RelativePointer.RelativeXY 1
+        |> RelativePointer.acquire 0L 0L true 1 0 0 (currentSerial state)
+    check (granted = 1) "pointer not captured"
+    state.Relative <- relative
+    parked
+let clientView (state: GpuSurfaceState) =
+    let parked = gpuSurfGet state 0 9
+    let p = state.Prism
+    (DeliveryClient.trace.Count, currentSerial state, state.NextSerial, gpuBufferSize state 0),
+    (gpuSurfGet state 0 gpuSurfAwaitFrame, gpuSurfGet state 0 1, parked, (if parked = 0 then 0 else refs parked), state.FenceMask),
+    (state.Candidate, state.Relative, gpuConfigPending state 0, p.ConfigHeld, p.ConfigDue.[0])
+// The box which the real draw program copies from the client's frame.
+let copied (state: GpuSurfaceState) =
+    let read op = WM.invoke state.Desktop (DrawWire.request op 0 0)
+    Server.paint state.Desktop 0 0 0 0 state.Width state.Height |> ignore
+    let mutable box = (0, 0, 0, 0)
+    let mutable command = read DrawWire.Next
+    while command <> 0L do
+        if DrawWire.opcode command = DrawWire.Copy then
+            let origin = read DrawWire.Origin
+            let corner = read DrawWire.End
+            box <- (int origin, DrawWire.high origin, int corner, DrawWire.high corner)
+        command <- read DrawWire.Next
+    box
+let quietly what state box action =
+    let before = clientView state
+    action ()
+    check (clientView state = before) (what + ": the client noticed")
+    check (copied state = box) (sprintf "%s: shown at %A" what (copied state))
+    let x, y, _, _ = box
+    check (gpuContentPoint state 0 (x + 7) (y + 9) = struct (7, 9)) (what + ": pointer missed the window")
+// Exactly one CONFIGURE, which describes the current grant and can be answered.
+let informed what state maximized action =
+    let first = DeliveryClient.trace.Count
+    action ()
+    check (DeliveryClient.trace.Count = first + 1) (what + ": not exactly one command")
+    let last = DeliveryClient.trace.[first]
+    let struct (w, h) = gpuBufferSize state 0
+    let states = COMP_ST_FOCUSED ||| (if maximized then COMP_ST_MAXIMIZED else 0)
+    check (last.Event = DeliveryWire.Configure && last.W = w && last.H = h && last.States = states &&
+           last.Serial = currentSerial state) (sprintf "%s: wrong command %A" what last)
+    check (presentApp state last.Serial) (what + ": answer refused")
+let pointTo (state: GpuSurfaceState) x y =
+    let seat op value = WM.invoke state.Desktop (SeatWire.request op 0 value)
+    let now = seat SeatWire.Apply 0
+    seat SeatWire.RelativeX (x - int now) |> ignore
+    seat SeatWire.RelativeY (y - DrawWire.high now) |> ignore
+    seat SeatWire.Apply 0 |> ignore
+// The steps of gpuPointerApply for a title drag.
+let dragTo (state: GpuSurfaceState) x y =
+    pointTo state x y
+    let struct (left, top, w, h) = gpuWindowLimits state 0
+    let struct (x, y, _, _) = Server.drag state.Desktop left top w h
+    gpuWindowMoveLocked state 0 x y
+
+let resizable = COMP_F_DECORATED ||| COMP_F_RESIZABLE
+let leftHalf, rightHalf = (1, 28, 501, 799), (501, 28, 1001, 799)
+
+let testSnaps () =
+    let app = openApp resizable 100 100 500 400
+    informed "first snap" app true (fun () -> gpuSnap app 0 Server.Left)
+    let parked = engage app
+    for _ in 1 .. 2 do
+        quietly "left to right" app rightHalf (fun () -> gpuSnap app 0 Server.Right)
+        quietly "right to left" app leftHalf (fun () -> gpuSnap app 0 Server.Left)
+    check (gpuSurfGet app 0 gpuSurfFull = 2) "snapped window is not maximized"
+    // Fullscreen and maximized are the same to a client which keeps its size.
+    for mode in [1; 2] do
+        quietly "between maximized modes" app leftHalf (fun () ->
+            check (not (gpuWindowGeometry app 0 mode 1 28 500 771)) "maximized mode reported a change")
+    // A new size takes all of it away, and the old serial with it.
+    let stale = currentSerial app
+    informed "new size" app true (fun () ->
+        gpuSnap app 0 Server.Top
+        check (currentSerial app > stale && gpuSurfGet app 0 gpuSurfAwaitFrame = 1) "new size kept its serial"
+        check (refs parked = 0 && gpuSurfGet app 0 9 = 0 && app.FenceMask = 0) "new size kept the parked frame"
+        check (app.Candidate = -1 && not (RelativePointer.active app.Relative)) "new size kept the input state"
+        check (not (presentApp app stale)) "stale frame accepted")
+
+    // The client presents under one serial wherever its window goes.
+    let steady = openApp resizable 100 28 500 771
+    engage steady |> ignore
+    // Clients discard a CONFIGURE whose serial is not newer. Input goes on as before.
+    let toggle what maximized side =
+        let old = currentSerial steady
+        informed what steady maximized (fun () ->
+            gpuSnap steady 0 side
+            check (currentSerial steady > old) (what + ": serial is not newer")
+            check (steady.Candidate = 0 && RelativePointer.owns 1 0 (currentSerial steady) steady.Relative)
+                (what + ": input state lost"))
+    toggle "maximized at the same size" true Server.Left
+    let kept = currentSerial steady
+    for side in [Server.Right; Server.Left; Server.Right] do
+        gpuSnap steady 0 side
+        check (presentApp steady kept) "frame refused after a move"
+    toggle "restored at the same size" false Server.Restore
+    check (copied steady = (100, 28, 600, 799)) "restored elsewhere"
+
+let testProjection () =
+    // A nested desktop keeps its 500x400 grant in every viewport.
+    let guest = openApp COMP_F_DECORATED 100 100 500 400
+    engage guest |> ignore
+    quietly "smaller viewport" guest (50, 60, 350, 260) (fun () -> gpuPrismPlace guest 0 50 60 300 200)
+    informed "projection maximized" guest true (fun () -> gpuSnap guest 0 Server.Left)
+    engage guest |> ignore
+    quietly "projection to the right" guest (501, 28, 1001, 428) (fun () -> gpuSnap guest 0 Server.Right)
+    quietly "projection to the left" guest (1, 28, 501, 428) (fun () -> gpuSnap guest 0 Server.Left)
+    quietly "wider viewport" guest (1, 28, 501, 413) (fun () -> gpuSnap guest 0 Server.Top)
+    check (gpuBufferSize guest 0 = struct (500, 400) && currentSerial guest = 0) "projection lost its grant"
+    check (presentApp guest 0) "projection frame refused"
+
+let testMoves () =
+    let app = openApp resizable 100 100 500 400
+    let p = app.Prism
+    engage app |> ignore
+    quietly "client move" app (120, 110, 620, 510) (fun () -> gpuWindowMoveLocked app 0 120 110)
+    pointTo app 180 100
+    gpuBeginDrag app 0 0u
+    quietly "title drag" app (220, 170, 720, 570) (fun () -> dragTo app 280 160)
+    app.DragSid <- -1
+
+    // A resize which glides holds its CONFIGURE. Later moves neither send, drop nor
+    // postpone it. The old frame stays on screen meanwhile, at its own size.
+    p.Live <- 1
+    p.Moving <- 1
+    p.Motions.[0].Live <- true
+    p.Motions.[0].Identity <- p.Identity.[0]
+    p.ShownX.[0] <- 220
+    p.ShownY.[0] <- 170
+    let before = DeliveryClient.trace.Count
+    gpuPrismPlace app 0 300 100 600 500
+    check (p.ConfigHeld = 1 && gpuConfigPending app 0 && DeliveryClient.trace.Count = before) "resize not held"
+    engage app |> ignore
+    clockMs <- clockMs + 50L
+    let resting = (220, 170, 720, 570)
+    quietly "retarget" app resting (fun () -> gpuPrismPlace app 0 200 150 600 500)
+    quietly "move while gliding" app resting (fun () -> gpuWindowMoveLocked app 0 250 160)
+    quietly "before the deadline" app resting (fun () -> gpuPrismConfigure app)
+    // The drag shows the window where the pointer puts it, and ends the motion.
+    pointTo app 300 150
+    quietly "drag begins" app resting (fun () -> gpuBeginDrag app 0 0u)
+    p.Moving <- 0
+    quietly "drag while held" app (300, 190, 800, 590) (fun () ->
+        dragTo app 350 180
+        gpuPrismConfigure app)
+    clockMs <- clockMs + 100L
+    informed "held resize" app false (fun () -> gpuPrismConfigure app)
+    check (p.ConfigHeld = 0 && gpuBufferSize app 0 = struct (600, 500)) "held resize lost its size"
+    check (copied app = (300, 190, 900, 690)) "new frame not shown at the dragged position"
+
+testSnaps ()
+testProjection ()
+testMoves ()
+printfn "PASS: silent placement, snaps, projections, title drags, retargets and informed changes"
 FS
 } > "$testfile"
-dotnet fsi --exec "$testfile"
+dotnet fsi --define:RBO_HOST --exec "$testfile"

@@ -1903,6 +1903,8 @@ let private gpuFollowDrag (state: GpuSurfaceState) sid x y =
         state.Prism.ShownX.[sid] <- x
         state.Prism.ShownY.[sid] <- y
 
+// Private to the compositor: the client keeps its serial, frames, input method
+// and pointer capture, and is told nothing.
 let private gpuApplyMove (state: GpuSurfaceState) sid nx ny =
     let struct (w, h) = gpuShownSize state sid
     if nx <> gpuSurfGet state sid 2 || ny <> gpuSurfGet state sid 3 then
@@ -1921,26 +1923,38 @@ let private gpuApplyMove (state: GpuSurfaceState) sid nx ny =
             gpuSurfComposeSlot state sid
         gpuViewport state sid
 
-// A new serial invalidates parked frames before changing the requested
-// size. The shown buffer keeps its own size and stride until a valid
-// replacement arrives; blitting clips to both sizes.
+// Every managed placement ends here, and only this decides what its client sees:
+// the size of its grant, which a fixed projection keeps, and whether it is
+// maximized, in either mode. Returns whether a CONFIGURE was queued.
+// A new grant drops parked frames before changing the requested size. The shown
+// buffer keeps its own size and stride until a valid replacement arrives;
+// blitting clips to both sizes.
 let private gpuWindowGeometry (state: GpuSurfaceState) sid full x y w h =
     let oldFull = gpuSurfGet state sid gpuSurfFull
-    let ox = gpuSurfGet state sid 2
-    let oy = gpuSurfGet state sid 3
     let ow = gpuSurfGet state sid 4
     let oh = gpuSurfGet state sid 5
-    if x <> ox || y <> oy || w <> ow || h <> oh || full <> oldFull then
+    if w = ow && h = oh && full = oldFull then
+        gpuApplyMove state sid x y
+        false
+    else
+        let fixedGrant = gpuFixedProjection state sid
+        let regrant = not fixedGrant && (w <> ow || h <> oh)
+        let informs = regrant || (full <> 0) <> (oldFull <> 0)
         let decorated = gpuDecorated state sid
         let sx = gpuShownX state sid
         let sy = gpuShownY state sid
-        state.Relative <- RelativePointer.revokeSlot sid state.Relative
-        gpuDismissPanel state sid
-        if not (gpuFixedProjection state sid) then
+        if regrant then
+            state.Relative <- RelativePointer.revokeSlot sid state.Relative
+            gpuDismissPanel state sid
             gpuSurfCancelPending state sid
             gpuSurfSet state sid gpuSurfAwaitFrame 1
+        if informs && not fixedGrant then
+            // Clients discard a CONFIGURE whose serial is not newer.
             state.NextSerial <- state.NextSerial + 1
             gpuSurfSet state sid gpuSurfSerial state.NextSerial
+            // A capture which outlives a change of mode alone follows the serial.
+            if RelativePointer.active state.Relative && state.Relative.Slot = sid then
+                state.Relative <- { state.Relative with Serial = state.NextSerial }
         gpuSurfSet state sid 2 x
         gpuSurfSet state sid 3 y
         gpuSurfSet state sid 4 w
@@ -1957,12 +1971,14 @@ let private gpuWindowGeometry (state: GpuSurfaceState) sid full x y w h =
                 state.Prism.Live <- state.Prism.Live &&& ~~~(1 <<< sid)
                 PrismMotion.reset state.Prism.Motions.[sid]
         gpuProject state sid
+        gpuMovePanel state sid
         gpuCursorRefresh state ()
         // The old logical box also covers a matte painted before the slot was retained.
         gpuSurfComposeFrame state decorated sx sy ow oh
         gpuSurfComposeSlot state sid
         if not (gpuResizing state sid) then gpuViewport state sid
-        gpuQueueConfigure state sid
+        if informs then gpuQueueConfigure state sid
+        informs
 
 let private gpuWindowAction (state: GpuSurfaceState) sid action a b =
     let flags = gpuSurfGet state sid gpuSurfFlags
@@ -1977,18 +1993,15 @@ let private gpuWindowAction (state: GpuSurfaceState) sid action a b =
     let mode = status &&& 3
     let moveOnly = status &&& CompositWire.MoveOnly <> 0
     if status < 0 || not (gpuWindowFits state area marked mode x y w h) then 0
-    elif moveOnly then
-        if old <> mode || w <> gpuSurfGet state sid 4 || h <> gpuSurfGet state sid 5 then 0
-        else
-            gpuApplyMove state sid x y
-            1
-    elif action = CompositWire.Move || action = CompositWire.Sibling ||
-         (action = CompositWire.Resize && (w <> a || h <> b || mode <> 0)) then 0
+    elif moveOnly && (old <> mode || w <> gpuSurfGet state sid 4 || h <> gpuSurfGet state sid 5) then 0
+    elif not moveOnly &&
+         (action = CompositWire.Move || action = CompositWire.Sibling ||
+          (action = CompositWire.Resize && (w <> a || h <> b || mode <> 0))) then 0
     else
         if status &&& CompositWire.EndDrag <> 0 && state.DragSid = sid then state.DragSid <- -1
-        gpuWindowGeometry state sid mode x y w h
-        // A direct change does not wait for an earlier glide.
-        gpuFlushConfigure state sid
+        // A direct change does not wait for an earlier glide. A move leaves its
+        // held CONFIGURE and deadline alone.
+        if gpuWindowGeometry state sid mode x y w h then gpuFlushConfigure state sid
         1
 
 let private gpuWindowMoveLocked state sid x y = gpuWindowAction state sid CompositWire.Move x y |> ignore
@@ -2056,10 +2069,8 @@ let private gpuPrismPlace (state: GpuSurfaceState) sid x y w h =
     let area = gpuWindowLimits state (gpuSurfGet state sid gpuSurfFlags)
     if w >= CompositWire.MinContent && h >= CompositWire.MinContent &&
        gpuWindowFits state area (gpuMarking state sid).IsSome 0 x y w h then
-        if w = gpuSurfGet state sid 4 && h = gpuSurfGet state sid 5 then gpuApplyMove state sid x y
-        else
-            gpuPrismHoldConfigure state sid x y
-            gpuWindowGeometry state sid 0 x y w h
+        if w <> gpuSurfGet state sid 4 || h <> gpuSurfGet state sid 5 then gpuPrismHoldConfigure state sid x y
+        gpuWindowGeometry state sid 0 x y w h |> ignore
 
 // Lay out the given slots of one workspace. The target of the held slot is
 // returned instead of applied.
@@ -2224,14 +2235,16 @@ let private gpuPrismStop (state: GpuSurfaceState) =
         gpuFlushConfigure state sid
 
 // Send each held CONFIGURE at its deadline, or once its window no longer moves,
-// which includes a hidden one. The deadline also holds while no step can be shown.
+// which includes a hidden one. The deadline also holds while no step can be shown,
+// and during a title drag, which rests at every step.
 let private gpuPrismConfigure (state: GpuSurfaceState) =
     let p = state.Prism
     let mutable mask = p.ConfigHeld
     while mask <> 0 do
         let sid = gpuFirstSlot mask
         mask <- mask &&& (mask - 1)
-        if p.Moving &&& (1 <<< sid) = 0 || deadlinePassed p.ConfigDue.[sid] then gpuFlushConfigure state sid
+        if (p.Moving &&& (1 <<< sid) = 0 && sid <> state.DragSid) || deadlinePassed p.ConfigDue.[sid] then
+            gpuFlushConfigure state sid
 
 // Runs before the loop samples damage, so the final step is presented too.
 let private gpuPrismWork (state: GpuSurfaceState) =
@@ -2263,8 +2276,9 @@ let private gpuPrismSlide (state: GpuSurfaceState) previous keep =
 
 // The grab origin is logical. Motion snaps to it for the whole drag.
 let private gpuBeginDrag (state: GpuSurfaceState) sid edges =
-    // Before a resize drag starts withholding sizes of its own.
-    gpuFlushConfigure state sid
+    // Before a resize drag starts withholding sizes of its own. A title drag only
+    // moves, so an earlier size keeps its deadline.
+    if edges <> 0u then gpuFlushConfigure state sid
     state.DragSid <- sid
     state.DragEdges <- edges
     state.Prism.Kick <- true
@@ -2649,7 +2663,7 @@ let private gpuPointerApply (state: GpuSurfaceState) (source: GpuInputSource) st
             let struct (x, y, w, h) = Server.drag state.Desktop lx ly mw mh
             if state.DragEdges = 0u then gpuWindowMoveLocked state s x y
             elif w > 0 && h > 0 && w <= mw && h <= mh && x >= lx && y >= ly &&
-                 x <= lx + mw - w && y <= ly + mh - h then gpuWindowGeometry state s 0 x y w h
+                 x <= lx + mw - w && y <= ly + mh - h then gpuWindowGeometry state s 0 x y w h |> ignore
         gpuCursorRefresh state ()
         if redrawOld then gpuSurfComposeBox state ox oy (ox + state.Cursor.W) (oy + state.Cursor.H)
         if not state.PointerHidden then
@@ -2770,9 +2784,9 @@ let private gpuWindowButton (state: GpuSurfaceState) lane button down stamp =
             let resized = state.DragEdges <> 0u
             state.DragSid <- -1
             gpuPrismRelease state s resized
-            if resized && gpuConfigPending state s then
-                gpuViewport state s
-                gpuEventControl state s
+            // A fixed projection has a final viewport to log, but no CONFIGURE.
+            if resized && (gpuConfigPending state s || gpuFixedProjection state s) then gpuViewport state s
+            if resized && gpuConfigPending state s then gpuEventControl state s
             gpuPointerFocus state sid |> ignore
         elif state.DragSid < 0 then
             let mutable decoration = down = 1 && gpuSpineTabButton state sid button
@@ -3433,6 +3447,8 @@ let private gpuWindowControl (state: GpuSurfaceState) owner command =
         elif not (gpuWindowResizable state sid) || gpuPrismManaged state sid then 0
         else
             let rc = gpuWindowResizeLocked state sid w h
+            // The client asked, so answer it even if its grant is fixed.
+            if rc = 1 && gpuFixedProjection state sid then gpuQueueConfigure state sid
             gpuSurfFlushDirty state
             rc
     | Graphics.SetTitle (token, title) when title.Length >= 0 && title.Length <= 40 ->
