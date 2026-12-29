@@ -571,14 +571,20 @@ let private launch (state: State) id machine isolation generation gpu (render: L
 /// For any caller with a window port alone. A preview has no render role.
 let launchPreview state generation gpu = launch state "preview" None FullKernel generation gpu None
 
+// The isolation alone decides the window's authority. Managed and FullKernel run a
+// signed desktop, whose compositor is the client. Userspace is an ordinary application,
+// and gets neither a desktop's window nor a render lane.
 let private withWindow (state: State) isolation title render generation start =
     let handed = [| false |]
     let struct (x, y) = placement state.Width state.Height isolation
     let struct (width, height) = viewport state.Width state.Height isolation
+    let opened (gpu: GpuPort) (port: Launch.Port option) : Result<string, string> =
+        handed.[0] <- true
+        start generation gpu port
     let result =
-        MachineWindows.openMachineAt state.Windows title x y width height render (fun gpu port ->
-            handed.[0] <- true
-            start generation gpu port)
+        match isolation with
+        | Userspace -> MachineWindows.openWindowAt state.Windows title x y width height (fun gpu -> opened gpu None)
+        | FullKernel | Managed -> MachineWindows.openMachineAt state.Windows title x y width height render opened
     if not handed.[0] then InstalledDeployment.closeGeneration generation
     result
 

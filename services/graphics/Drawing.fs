@@ -91,13 +91,13 @@ let blend target bx0 by0 bx1 by1 x y (pixels: Rbt.Renderer.Types.Framebuffer) =
         Overlay.blit (int64 pixelsOut) stride bx0 by0 bx1 by1 x y pixels
 
 
-let private scatter target b source stride x y ix0 iy0 ix1 iy1 =
+let private scatter target b stride x y ix0 iy0 ix1 iy1 =
     let struct (fb, pitch) = destination target
     let mutable row = iy0
     while row < iy1 do
         let mutable col = ix0
         while col < ix1 do
-            let off = source + (row - y) * stride + (col - x) * 4
+            let off = (row - y) * stride + (col - x) * 4
             let n = gpuMin (ix1 - col) (bufSpan b off / 4)
             let src = bufAtK (bufH b) off (n * 4)
             let dst = kAdd fb ((row * pitch + col * 4) * 1<bytes>)
@@ -107,12 +107,19 @@ let private scatter target b source stride x y ix0 iy0 ix1 iy1 =
         row <- row + 1
     mark target ix0 iy0 ix1 iy1
 
-/// Copy checked pixels which start `source` bytes into a buffer. Only for rare
-/// repairs: a frame being queued falls back to its CPU pass instead.
-let copyAt target b source stride x y ix0 iy0 ix1 iy1 =
+/// Copy checked pixels which start `source` bytes into a frozen buffer. Only for
+/// rare repairs: a frame being queued falls back to its CPU pass instead.
+let copyFrozen target backing source stride x y ix0 iy0 ix1 iy1 =
     match target with
     | Screen d when not (kIsNull d.Commands) -> gtcFrameInvalid d.Commands
-    | _ -> scatter target b source stride x y ix0 iy0 ix1 iy1
+    | _ ->
+        let struct (fb, pitch) = destination target
+        for row = iy0 to iy1 - 1 do
+            let off = source + (row - y) * stride + (ix0 - x) * 4
+            let dst = kAdd fb ((row * pitch + ix0 * 4) * 1<bytes>)
+            bufFrozenCopyOut backing (off * 1<bytes>) dst ((ix1 - ix0) * 4<bytes>) |> ignore
+            yieldRow target row
+        mark target ix0 iy0 ix1 iy1
 
 // A GPU image capability, even a revoked one. Its page holds no pixels,
 // although its capacity would satisfy the extent check of a small window.
@@ -127,7 +134,7 @@ let copy target b raw stride x y ix0 iy0 ix1 iy1 =
     | _ when isImage b -> fill target ix0 iy0 (ix1 - ix0) (iy1 - iy0) 0
     | Screen d when b <> 0 && not (kIsNull d.Commands) ->
         gtcFrameCopy d.Commands b stride (ix0 - x) (iy0 - y) ix0 iy0 (ix1 - ix0) (iy1 - iy0)
-    | _ when b <> 0 && bufChunks b > 1 -> scatter target b 0 stride x y ix0 iy0 ix1 iy1
+    | _ when b <> 0 && bufChunks b > 1 -> scatter target b stride x y ix0 iy0 ix1 iy1
     | _ ->
         let pix = if b = 0 then raw else bufAddrK (bufH b)
         match target with

@@ -276,11 +276,10 @@ let touch () =
 
 let pack (struct (l, t, r, b)) = int64 l ||| (int64 t <<< 16) ||| (int64 r <<< 32) ||| (int64 b <<< 48)
 let area boxes = boxes |> List.sumBy (fun (struct (l, t, r, b)) -> (r - l) * (b - t) * 4)
-let regions sid serial (boxes: int64 list) : Graphics.Request =
+let payload sid serial (boxes: int64 list) : Graphics.Regions =
     let at i = if i < boxes.Length then boxes.[i] else 0L
-    let q : Graphics.Regions =
-        { Sid = sid; Serial = serial; A = at 0; B = at 1; C = at 2; D = at 3; E = at 4; Image = WireIpc.share handle }
-    Graphics.PresentRegions q
+    { Sid = sid; Serial = serial; A = at 0; B = at 1; C = at 2; D = at 3; E = at 4; Image = WireIpc.share handle }
+let regions sid serial boxes = Graphics.PresentRegions (payload sid serial boxes)
 let repair serial boxes = regions 0 serial (List.map pack boxes)
 
 type Client = { Channel: Wire.Channel<unit>; Index: int }
@@ -556,6 +555,52 @@ denied <- unlimited
 full w "after a fault"
 sparse w "after recovery"
 printfn "PASS: refused damage, configurations, other writers, pressure and faults force complete copies"
+
+// Scene requests: a replacement has child pixels and clips behind the base, a
+// placement only clips. Each case starts on the base another request left.
+let scenes : (string * (Graphics.Regions -> Graphics.Request) * int) list =
+    [ "replacement", (fun q -> Graphics.ReplaceRegions q), 64 * 48 * 4 + 40
+      "placement", (fun q -> Graphics.PlaceRegions q), 40 ]
+for name, wrap, behind in scenes do
+    let request serial = wrap (payload 0 serial [ good ])
+    let bytes = baseBytes () + behind
+    let small = area [ spot ] + behind
+    let encoded = Graphics.RequestCodec.encode (request 7)
+    check (Wire.kind encoded = 1 && Graphics.RequestCodec.tryDecode encoded = Some (request 7)) (name + ": codec changed the request")
+    let show serial expected value what =
+        touch ()
+        exchange w (request serial) bytes expected value (name + ", " + what)
+    show 1 small 1 "small damage"
+    show 1 small 0 "refused"
+    show 1 bytes 2 "after a refusal"
+    show 1 small 1 "after recovery"
+    show 2 bytes 1 "new configuration"
+    show 2 small 1 "same configuration"
+    // The second frame waits for the first to be read, then has no accepted base.
+    touch ()
+    submit w (request 2) bytes
+    copiedExactly small (name + ", before pressure")
+    arrived bytes
+    submit w (request 2) bytes
+    copiedExactly 0 (name + ", under pressure")
+    check (refs.[handle] = 1) (name + ": waiting frame lost")
+    take w (request 2) bytes (name + ", before pressure")
+    copied <- 0
+    grants.Clear()
+    pump guest |> ignore
+    copiedExactly bytes (name + ", after pressure")
+    check (refs.[handle] = 0) (name + ": waiting frame leaked")
+    arrived bytes
+    take w (request 2) bytes (name + ", after pressure")
+    answer w 1
+    answer w 1
+    exchange w (Graphics.Destroy 0) 0 0 1 "destroy"
+    for _ in 1 .. 2 do show 2 bytes 1 "destroyed window"
+    openWindow w width height 0
+    show 1 bytes 1 "first frame after reset"
+    show 1 small 1 "second frame after reset"
+sparse w "flat frame after a placement"
+printfn "PASS: scene replacements and placements, codec, small damage, refusal, configuration, pressure and reset"
 
 // Without an open window nothing is reused, although every frame is accepted.
 let neverReused c what =

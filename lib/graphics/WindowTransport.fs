@@ -657,26 +657,26 @@ module NativeRender =
                 offset <- offset + count
         ok
 
-    // Queue one frozen envelope of exactly length bytes. It starts with prefix,
-    // and fill must write all the rest. Returns its serial, or 0. The prefix was
-    // encoded for the given serial, so it cannot be sent under any other.
-    let internal submitEnvelope (lane: Render.Port) serial (prefix: byte[]) length (fill: int -> bool) : int =
-        if lane.Closed || serial <> lane.Next || prefix.Length = 0 || prefix.Length > length ||
-           not (Render.validEnvelopeLength length) then 0
+    // Freeze exactly length bytes for the caller to own, or noFrozenBuf. They start
+    // with prefix, and fill must write all the rest.
+    let private freeze (prefix: byte[]) length (fill: int -> bool) : FrozenBuf =
+        let buf = bufAllocTry length
+        if buf = 0 then noFrozenBuf
         else
-            let buf = bufAllocTry length
-            if buf = 0 then 0
-            else
-                let commands = if copyPrefix buf prefix && fill buf then bufFreeze buf else noFrozenBuf
-                if commands = noFrozenBuf then
-                    bufRelease buf
-                    0
-                else
-                    let queued = Render.submit lane commands
-                    // A queued envelope has its own reference.
-                    bufFrozenRelease commands
-                    if queued = 0 && endpointReceiverForSend lane.Submit <= 0 then Render.close lane
-                    queued
+            let frozen = if copyPrefix buf prefix && fill buf then bufFreeze buf else noFrozenBuf
+            if frozen = noFrozenBuf then bufRelease buf
+            frozen
+
+    // An envelope is encoded for one serial, so it cannot be sent under any other.
+    let private admits (lane: Render.Port) serial length =
+        not lane.Closed && serial = lane.Next && Render.validEnvelopeLength length
+
+    // Queue an admitted envelope. The caller keeps its reference: a queued envelope
+    // has its own. Returns the serial, or 0.
+    let private send (lane: Render.Port) (commands: FrozenBuf) : int =
+        let queued = Render.submit lane commands
+        if queued = 0 && endpointReceiverForSend lane.Submit <= 0 then Render.close lane
+        queued
 
     // An explicit buffer readback of exactly this many pixels. It never carries the
     // extent of a presented frame, and it is never a GPU token.
@@ -718,6 +718,42 @@ module NativeRender =
     let internal collectFrame (lane: Render.Port) serial width height : struct (int * int) =
         collect lane serial width height false
 
+    // Copy the aw * ah packed BGRA pixels at byte offset source of buf once, into a
+    // frozen buffer, and have the worker draw that same buffer into a GPU image.
+    // encode receives the serial and size, and returns what precedes the pixels.
+    // Returns struct (backing, byte offset of its pixels, image). The caller owns the
+    // backing, which outlives the frame, the worker and the image, and the image
+    // unless it is 0: there is no ready worker, or it made no GPU image. A failed
+    // import returns struct (noFrozenBuf, 0, 0).
+    let internal uploadPixels (encode: int -> int -> int -> byte[]) (lane: Render.Port option) buf source aw ah : struct (FrozenBuf * int * int) =
+        let bytes = renderGpu1TargetBytes aw ah
+        // Even a revoked token has a length, but no pixels.
+        if bytes = 0 || vgpuIsImage buf || source < 0 || source > bufLen buf - bytes then struct (noFrozenBuf, 0, 0)
+        else
+            // Encode nothing for a worker which is still starting, nor for pixels
+            // which no envelope can hold.
+            let struct (serial, prefix) =
+                match lane with
+                | Some port when bytes < Render.maxEnvelope && Render.readyForDraw port ->
+                    let serial = port.Next
+                    let prefix = encode serial aw ah
+                    if prefix.Length > 0 && admits port serial (prefix.Length + bytes) then struct (serial, prefix)
+                    else struct (0, [||])
+                | _ -> struct (0, [||])
+            let offset = prefix.Length
+            let backing = freeze prefix (offset + bytes) (fun target -> bufCopy target offset buf source bytes = bytes)
+            if backing = noFrozenBuf then struct (noFrozenBuf, 0, 0)
+            else
+                let struct (kind, result) =
+                    match lane with
+                    | Some port when serial > 0 && send port backing = serial -> collectFrame port serial aw ah
+                    | _ -> struct (Render.failed, 0)
+                if kind = Render.image then struct (backing, offset, result)
+                else
+                    // A software readback saves nothing over the pixels already here.
+                    if result > 0 then drop result
+                    struct (backing, offset, 0)
+
     let connect (port: Render.Port) : Context = { Lane = port; Busy = false; Images = 0 }
     let available (context: Context) = not context.Lane.Closed
     let close (context: Context) = Render.close context.Lane
@@ -729,11 +765,18 @@ module NativeRender =
         else
             let serial = context.Lane.Next
             let envelope = encode serial
-            if submitEnvelope context.Lane serial envelope envelope.Length (fun _ -> true) <> serial then None
+            let commands =
+                if admits context.Lane serial envelope.Length then freeze envelope envelope.Length (fun _ -> true)
+                else noFrozenBuf
+            if commands = noFrozenBuf then None
             else
-                context.Busy <- true
-                Some { Context = context; Serial = serial; FrameW = width; FrameH = height
-                       Readback = explicitReadback; Pending = true }
+                let queued = send context.Lane commands
+                bufFrozenRelease commands
+                if queued <> serial then None
+                else
+                    context.Busy <- true
+                    Some { Context = context; Serial = serial; FrameW = width; FrameH = height
+                           Readback = explicitReadback; Pending = true }
 
     // One outstanding submission per context. encode receives the serial and
     // returns a whole Render/1 envelope, or an empty array if it cannot.

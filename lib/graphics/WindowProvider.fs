@@ -189,6 +189,19 @@ let private refuse (s: Server) (frame: Wire.Frame) value =
     WireIpc.discard frame
     reply s value
 
+// The three region requests differ only in what lies behind the base, which the
+// compositor alone checks. q is the payload of request, whose case is kept.
+let private handleRegions (s: Server) (frame: Wire.Frame) (request: Graphics.Request) (q: Graphics.Regions) =
+    // Regions carry no stride: the compositor reads tightly packed rows.
+    if not (validFrame s q.Sid q.Image (s.Width * 4)) then refuse s frame 0
+    else
+        Wire.detach frame |> ignore
+        let native: Graphics.Regions = { q with Sid = s.Surface }
+        match request with
+        | Graphics.ReplaceRegions _ -> forward s Presenting (Graphics.ReplaceRegions native)
+        | Graphics.PlaceRegions _ -> forward s Presenting (Graphics.PlaceRegions native)
+        | _ -> forward s Presenting (Graphics.PresentRegions native)
+
 // Owns the frame. A forwarded buffer reference moves into the new frame.
 let private handle (s: Server) (frame: Wire.Frame) (request: Graphics.Request) =
     match request with
@@ -210,13 +223,9 @@ let private handle (s: Server) (frame: Wire.Frame) (request: Graphics.Request) =
             Wire.detach frame |> ignore
             let native: Graphics.Frame = { q with Sid = s.Surface }
             forward s Presenting (Graphics.Present native)
-    | Graphics.PresentRegions q ->
-        // Regions carry no stride: the compositor reads tightly packed rows.
-        if not (validFrame s q.Sid q.Image (s.Width * 4)) then refuse s frame 0
-        else
-            Wire.detach frame |> ignore
-            let native: Graphics.Regions = { q with Sid = s.Surface }
-            forward s Presenting (Graphics.PresentRegions native)
+    | Graphics.PresentRegions q -> handleRegions s frame request q
+    | Graphics.ReplaceRegions q -> handleRegions s frame request q
+    | Graphics.PlaceRegions q -> handleRegions s frame request q
     | Graphics.Destroy sid ->
         if sid <> 0 || s.Surface < 0 then refuse s frame 0
         else forward s Destroying (Graphics.Destroy s.Surface)

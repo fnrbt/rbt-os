@@ -283,6 +283,8 @@ let private windowRegions (w: WindowBase) (frame: Wire.Frame) (bytes: int) : Gra
     else
         match Graphics.RequestCodec.tryDecode frame with
         | Some (Graphics.PresentRegions q) when q.Sid = 0 && q.Serial >= 0 -> Some q
+        | Some (Graphics.ReplaceRegions q) when q.Sid = 0 && q.Serial >= 0 -> Some q
+        | Some (Graphics.PlaceRegions q) when q.Sid = 0 && q.Serial >= 0 -> Some q
         | _ -> None
 
 let private reusesBase (w: WindowBase) (q: Graphics.Regions) : bool =

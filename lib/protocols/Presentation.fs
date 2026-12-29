@@ -4,6 +4,9 @@ module Presentation
 [<RequireQualifiedAccess>]
 type Grant =
     | Window
+    /// One window, as Window, whose client is a nested desktop's own compositor.
+    /// Only trusted wiring that launches such a desktop assigns it.
+    | Desktop
     | WindowFactory
     | Framebuffer
     | Demo
@@ -15,14 +18,14 @@ let factoryCapacity = 4
 
 let canCreate grant typed live =
     match grant with
-    | Grant.Window -> typed && live = 0
+    | Grant.Window | Grant.Desktop -> typed && live = 0
     | Grant.WindowFactory -> typed && live < factoryCapacity
     | Grant.Framebuffer | Grant.Demo -> not typed && live = 0
     | Grant.Display -> false
 
 let hasEvents grant =
     match grant with
-    | Grant.Window | Grant.WindowFactory -> true
+    | Grant.Window | Grant.Desktop | Grant.WindowFactory -> true
     | _ -> false
 
 // A frame is a complete image. Empty damage means repaint the entire image.

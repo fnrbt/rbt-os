@@ -25,7 +25,10 @@ let private markMax = 28
 let private headerWindow = 0x4D570100
 [<Literal>]
 let private headerFactory = 0x4D570101
-/// A window with its Render/1 lane, in one record of the same size. The lane's
+/// The window of a nested desktop without a Render/1 lane, laid out as a plain window.
+[<Literal>]
+let private headerDesktop = 0x4D570103
+/// A nested desktop's window with its Render/1 lane, in one record of the same size. The lane's
 /// request and reply tickets take the place of the mark, then come the mark's length
 /// and two zero words. The mark itself, a whole padded field, is in the one buffer
 /// attached to the record. IPC attaches a buffer only while the lane is empty.
@@ -131,8 +134,9 @@ let private writeMark (record: KPtr) (title: string) (render: bool) : Result<int
                 Ok grant
 
 // Everything that can fail without moving a right is checked first. The caller
-// withdraws the render lane on Error.
-let private deliver (tx: SendEndpoint) (title: string) (x: int) (y: int) factory
+// withdraws the render lane on Error. authority is Window, Desktop or WindowFactory,
+// and only a Desktop may come with a render lane.
+let private deliver (tx: SendEndpoint) (title: string) (x: int) (y: int) (authority: Presentation.Grant)
                     (render: RenderLane option) : Result<GpuPort, string> =
     let receiver = endpointReceiverForSend tx
     let desktop = if receiver > 0 then procIdentityForSerial receiver else 0L<procidentity>
@@ -153,9 +157,7 @@ let private deliver (tx: SendEndpoint) (title: string) (x: int) (y: int) factory
                 let drop () =
                     msgRelease m
                     if grant <> 0 then bufRelease grant
-                let struct (client, window) =
-                    if factory then wireWindowFactory title x y true
-                    else wireWindow title x y true
+                let struct (client, window) = wireGraphics authority title x y true
                 if not (gpuPortAvailable client) then
                     drop ()
                     Error "no window endpoints are available"
@@ -171,7 +173,8 @@ let private deliver (tx: SendEndpoint) (title: string) (x: int) (y: int) factory
                         else
                             let header =
                                 if render.IsSome then headerMachineRender
-                                elif factory then headerFactory
+                                elif authority = Presentation.Grant.Desktop then headerDesktop
+                                elif authority = Presentation.Grant.WindowFactory then headerFactory
                                 else headerWindow
                             kWr32 p 0<bytes> header
                             kWr32 p 4<bytes> (x ||| (y <<< 16))
@@ -191,17 +194,10 @@ let private deliver (tx: SendEndpoint) (title: string) (x: int) (y: int) factory
                         if sent = 0 then Error "the desktop is still opening another window; try again"
                         else Error "the desktop did not accept the window"
 
-/// Open the window of a nested desktop, with its content at x, y. render says that
-/// the caller has authorized this machine for Render/1: launch then also receives a
-/// port for RenderGuest.role, whose server half goes to the desktop in the window's
-/// own record. If that is not possible the whole open fails, without calling launch.
-/// launch receives None only if render is false, and must then start the machine
-/// without the role. The desktop's render factory is never sent here.
-///
-/// launch owns both ports on success. On Error both are closed, and the desktop
-/// retires the window by itself.
-let openMachineAt (tx: SendEndpoint) (title: string) (x: int) (y: int) (width: int) (height: int) (render: bool)
-                  (launch: GpuPort -> Launch.Port option -> Result<string, string>) : Result<string, string> =
+// Both kinds of single window. Only openMachineAt may ask for a Desktop or a render lane.
+let private openAt (authority: Presentation.Grant) (tx: SendEndpoint) (title: string) (x: int) (y: int)
+                   (width: int) (height: int) (render: bool)
+                   (launch: GpuPort -> Launch.Port option -> Result<string, string>) : Result<string, string> =
     if width <= 0 || height <= 0 then Error "invalid window size"
     elif x < 0 || x > originMax || y < 0 || y > originMax then Error "invalid window position"
     else
@@ -210,7 +206,7 @@ let openMachineAt (tx: SendEndpoint) (title: string) (x: int) (y: int) (width: i
         else
             let grant = Option.map (fun (l: RenderLane) -> l.Client) lane
             let withdraw () = Option.iter (fun (port: Launch.Port) -> port.Withdraw ()) grant
-            match deliver tx title x y false lane with
+            match deliver tx title x y authority lane with
             | Error e ->
                 withdraw ()
                 Error e
@@ -223,12 +219,28 @@ let openMachineAt (tx: SendEndpoint) (title: string) (x: int) (y: int) (width: i
                     gpuClosePort client
                     Error e
 
-/// Open one window with its content at x, y on the desktop, without rendering.
+/// Open the window of a nested desktop, with its content at x, y. The window has
+/// Grant.Desktop with or without rendering, so launch must give its port only to a
+/// signed desktop's compositor. An ordinary application uses openWindowAt.
+///
+/// render says that the caller has authorized this machine for Render/1: launch then
+/// also receives a port for RenderGuest.role, whose server half goes to the desktop in
+/// the window's own record. If that is not possible the whole open fails, without
+/// calling launch. launch receives None only if render is false, and must then start
+/// the machine without the role. The desktop's render factory is never sent here.
+///
+/// launch owns both ports on success. On Error both are closed, and the desktop
+/// retires the window by itself.
+let openMachineAt (tx: SendEndpoint) (title: string) (x: int) (y: int) (width: int) (height: int) (render: bool)
+                  (launch: GpuPort -> Launch.Port option -> Result<string, string>) : Result<string, string> =
+    openAt Presentation.Grant.Desktop tx title x y width height render launch
+
+/// Open one ordinary window with its content at x, y on the desktop, without rendering.
 /// launch receives the client port and owns it on success. On Error the port is
 /// closed, and the desktop retires the window by itself.
 let openWindowAt (tx: SendEndpoint) (title: string) (x: int) (y: int) (width: int) (height: int)
                  (launch: GpuPort -> Result<string, string>) : Result<string, string> =
-    openMachineAt tx title x y width height false (fun client _ -> launch client)
+    openAt Presentation.Grant.Window tx title x y width height false (fun client _ -> launch client)
 
 /// openWindowAt the default position.
 let openWindow (tx: SendEndpoint) (title: string) (width: int) (height: int)
@@ -239,7 +251,7 @@ let openWindow (tx: SendEndpoint) (title: string) (width: int) (height: int)
 /// receives the default width and height, then the client port. Ok is title.
 let openFactory (tx: SendEndpoint) (title: string)
                 (launch: int -> int -> GpuPort -> AppRunner.ArResult<ProcIdentity>) : Result<string, string> =
-    match deliver tx title originX originY true None with
+    match deliver tx title originX originY Presentation.Grant.WindowFactory None with
     | Error e -> Error e
     | Ok client ->
         match launch defaultWidth defaultHeight client with
@@ -277,12 +289,16 @@ let closeReceiver (receiver: Receiver) : unit =
     endpointCloseRecv receiver.Rx |> ignore
     msgRelease receiver.Scratch
 
-// The rights named by the record in scratch. Only the two plain headers have a mark
+// The headers whose records carry the mark inline, and no render tickets.
+let private isPlain (header: int) : bool =
+    header = headerWindow || header = headerFactory || header = headerDesktop
+
+// The rights named by the record in scratch. Only the plain headers have a mark
 // where the render tickets would be. A ticket works only if it was moved here.
 let private delivered (p: KPtr) : GpuServerPort =
     let header = kRd32 p 0<bytes>
     let position = kRd32 p 4<bytes>
-    let plain = header = headerWindow || header = headerFactory
+    let plain = isPlain header
     let renderRequests = if plain then 0L else kRd64 p (renderRequestsOffset * 1<bytes>)
     let renderReplies = if plain then 0L else kRd64 p (renderRepliesOffset * 1<bytes>)
     { gpuEmptyServerPort with
@@ -322,15 +338,19 @@ let private decode (p: KPtr) (attached: bool) (copied: bool) : GpuServerPort opt
     let layoutOk =
         if machine then
             copied && int64 port.RenderRequests <> 0L && int64 port.RenderReplies <> 0L && renderMarkValid p field length
-        else (header = headerWindow || header = headerFactory) && not attached && length > 0
+        else isPlain header && not attached && length > 0
     if not layoutOk || not complete || port.X > originMax || port.Y > originMax then None
     else
         let mark = strFromBytes field (length * 1<bytes>)
-        // The grant is one of two window kinds. This lane cannot ask for a
-        // display or candidate presentation, and carries at most the server ends
-        // of one machine's render lane, never a factory for more.
+        // The header alone selects one of three window kinds. This lane cannot ask
+        // for a display or candidate presentation, and carries at most the server
+        // ends of one machine's render lane, never a factory for more.
+        let authority =
+            if machine || header = headerDesktop then Presentation.Grant.Desktop
+            elif header = headerFactory then Presentation.Grant.WindowFactory
+            else Presentation.Grant.Window
         Some { port with
-                Grant = (if header = headerFactory then Presentation.Grant.WindowFactory else Presentation.Grant.Window)
+                Grant = authority
                 CanPresentCandidates = false
                 AppTitle = mark
                 Marking = Some (struct (mark, hostAccent)) }

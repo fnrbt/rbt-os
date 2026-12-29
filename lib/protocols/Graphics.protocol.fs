@@ -35,3 +35,8 @@ type Request =
     | [<WireId(11)>] DismissCandidate of sid: int
     // Raw relative capture: operation 0 releases, 1 acquires, 2 polls.
     | [<WireId(12)>] RelativePointer of sid: int * serial: int * operation: int
+    // Private to recursive compositors. Both carry the full desktop base and its
+    // damage. Behind the base, a replacement has the child's source and clips, a
+    // placement only new clips for the child already committed.
+    | [<WireId(13)>] ReplaceRegions of regions: Regions
+    | [<WireId(14)>] PlaceRegions of regions: Regions

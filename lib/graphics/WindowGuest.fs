@@ -23,15 +23,11 @@ let role: Environment.Role = { Id = 20; Version = 1; Rights = 1 }
 let negotiate (instance: CompositImage.Instance) (width: int) (height: int) : struct (int * int) =
     ShellWire.negotiateViewport (CompositImage.invoke instance) width height
 
-// Wire IDs of the forwarded Graphics requests.
+// Wire IDs of the forwarded Graphics requests that are not presents.
 [<Literal>]
 let private OpenId = 1
 [<Literal>]
-let private PresentId = 3
-[<Literal>]
 let private DestroyId = 4
-[<Literal>]
-let private RegionsId = 5
 
 // The largest event, and a length word plus the largest record.
 [<Literal>]
@@ -94,14 +90,15 @@ let private validEvent (scratch: KPtr) (length: int) : bool =
             if kRd32 scratch (i * 4<bytes>) <> 0 then ok <- false
     ok
 
-// The compositor answers an open with a surface, always 0 here, a present with
-// 0 to 2 and a destroy with 0 or 1. -1 is a failure of any of them.
+// The compositor answers an open with a surface, always 0 here, a destroy with 0
+// or 1 and any present with 0 to 2. -1 is a failure of any of them. refusal
+// forwards nothing else.
 let private validReply (operation: int) (value: int) : bool =
     let last =
         match operation with
         | OpenId -> 0
-        | PresentId | RegionsId -> 2
-        | _ -> 1
+        | DestroyId -> 1
+        | _ -> 2
     value >= -1 && value <= last
 
 let private acceptReply (a: Adapter) (value: int) =
@@ -172,6 +169,8 @@ let private refusal (a: Adapter) (request: Graphics.Request option) : int option
         if not a.Opened && (spec.Placement = 0 || spec.Placement = -1) then None else Some -1
     | Some (Graphics.Present frame) -> owned frame.Sid
     | Some (Graphics.PresentRegions regions) -> owned regions.Sid
+    | Some (Graphics.ReplaceRegions regions) -> owned regions.Sid
+    | Some (Graphics.PlaceRegions regions) -> owned regions.Sid
     | Some (Graphics.Destroy sid) -> owned sid
     | Some (Graphics.Create _) | Some (Graphics.Brightness _) -> Some -1
     | _ -> Some 0
