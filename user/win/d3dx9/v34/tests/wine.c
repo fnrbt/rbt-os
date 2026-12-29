@@ -41,6 +41,10 @@ typedef __typeof__(&D3DXFloat32To16Array) ToHalves;
 typedef __typeof__(&D3DXCreateBuffer) CreateBuffer;
 typedef __typeof__(&D3DXDisassembleShader) DisassembleShader;
 
+// In constants-wine.c. Returns the number of unexpected differences. The known behavior of Wine 9 for
+// SetValue of structs is checked independently there.
+UINT compareConstantTables(HMODULE wine, HMODULE ours);
+
 // The import table's entries. The plain names may be thunks in this program.
 extern InputSemantics __imp_D3DXGetShaderInputSemantics;
 extern ToHalves __imp_D3DXFloat32To16Array;
@@ -48,6 +52,7 @@ extern __typeof__(&Direct3DCreate9) __imp_Direct3DCreate9;
 
 enum { Wine, Ours, Providers };
 static const char *const names[Providers] = {"wine", "ours"};
+static HMODULE modules[Providers]; // set and checked by findProviders
 static InputSemantics inputSemantics[Providers];
 static ToHalves toHalves[Providers];
 static CreateBuffer createBuffer[Providers];
@@ -104,7 +109,6 @@ static int findProviders(void)
 {
     static const char file[] = "rbt_d3dx9_34.dll";
     char path[MAX_PATH + sizeof file];
-    HMODULE modules[Providers];
 
     modules[Wine] = GetModuleHandleA("d3dx9_34.dll");
     if (!modules[Wine]) return refuse("d3dx9_34.dll is not loaded");
@@ -1522,6 +1526,7 @@ int main(void)
     if (refused) return refused;
     UINT different = compareShaders() + compareHalves();
     different += compareBuffers() + compareDisassemblies();
+    different += compareConstantTables(modules[Wine], modules[Ours]);
     if (TEXTURES) {
         IDirect3DDevice9 *const device = createDevice();
         if (!device) return 2;

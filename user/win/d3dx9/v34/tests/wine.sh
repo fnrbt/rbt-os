@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Optional: compare our d3dx9_34.dll with Wine's builtin one, on the synthetic input in wine.c.
+# Optional: compare our d3dx9_34.dll with Wine's builtin one, on the synthetic input in wine.c and
+# constants-wine.c. Saving files is not compared here.
 #   cd user/win/d3dx9/v34/tests
 #   WINE=/absolute/wine WINEPREFIX=/absolute/private/temporary/directory bash wine.sh
 # WINEPREFIX must exist and be dedicated to tests. If it is empty, Wine initializes it. WINESERVER
@@ -27,8 +28,8 @@ mkdir "$work/run"
 bash "$here/../build.sh" "$work/built"
 cp "$work/built/d3dx9_34.dll" "$work/run/rbt_d3dx9_34.dll"
 # Without textures, -O2 leaves no reference to d3d9, so the program does not import it.
-x86_64-w64-mingw32-gcc -std=gnu17 -O2 -Wall -Wextra -Werror -DTEXTURES="$textures" "$here/wine.c" \
-    -o "$work/run/compare.exe" -ld3dx9_34 -ld3d9
+x86_64-w64-mingw32-gcc -std=gnu17 -O2 -Wall -Wextra -Werror -DTEXTURES="$textures" \
+    "$here/wine.c" "$here/constants-wine.c" -o "$work/run/compare.exe" -ld3dx9_34 -ld3d9
 
 # An asterisk extends an override to DLLs that are loaded by path. Without mscoree and mshtml, a
 # new prefix does not offer to install Mono and Gecko.

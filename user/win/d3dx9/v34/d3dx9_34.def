@@ -8,6 +8,9 @@ EXPORTS
     D3DXFillTexture
     D3DXFilterTexture
     D3DXFloat32To16Array
+    D3DXGetShaderConstantTable
     D3DXGetShaderInputSemantics
     D3DXLoadSurfaceFromMemory
     D3DXLoadSurfaceFromSurface
+    D3DXSaveSurfaceToFileA
+    D3DXSaveTextureToFileA

@@ -1,9 +1,10 @@
 // An SDK consumer of d3dx9_34: only d3dx9.h declares what is called here. check.sh runs this image
 // with ../../../d3d9/tests/texture-host.c.
 //
-// TestMain returns 0 or the failing line, plus DisassemblyLines if it is one of disassembly.c, or
-// SurfaceLines if it is one of surfaces.c. When a table of cases is involved, the line alone does not
-// name the case. All expected values were worked out by hand from the token and number formats.
+// TestMain returns 0 or the failing line, plus DisassemblyLines if it is one of disassembly.c,
+// SurfaceLines if it is one of surfaces.c, ConstantLines if it is one of constants.c, or SaveLines if
+// it is one of save.c. When a table of cases is involved, the line alone does not name the case. All
+// expected values here were worked out by hand from the token and number formats.
 //
 // The Direct3D objects here are fakes that record calls. The slots of methods that D3DX has no reason
 // to call are null, so that calling one is a memory fault. The process heap is a fake, too, which
@@ -22,9 +23,11 @@
 enum { Untouched = 0x5a5a5a5a };
 
 // check.sh knows these offsets, and texture-host.c the first.
-enum { DisassemblyLines = 10000, SurfaceLines = 20000 };
+enum { DisassemblyLines = 10000, SurfaceLines = 20000, ConstantLines = 30000, SaveLines = 40000 };
 int testDisassembly(void); // disassembly.c
 int testSurfaces(void);    // surfaces.c
+int testConstants(void);   // constants.c
+int testSave(void);        // save.c, which also has the import slots of the file functions
 
 // --- the process heap ---------------------------------------------------------------
 
@@ -1104,6 +1107,46 @@ static int testSurfaceExhaustion(void)
     return 0;
 }
 
+// --- constant tables without memory -----------------------------------------------------------
+// constants.c tests the rest.
+
+// A table is a single allocation.
+static int testConstantExhaustion(void)
+{
+    static const DWORD code[] = {
+        VS(2, 0),
+        0x0012fffe, 0x42415443,             // a comment of 18 tokens, "CTAB". Offsets count from here:
+        28, 0, VS(2, 0), 1, 28, 0, 0,       //  0: the header, with one constant at 28
+        64, D3DXRS_FLOAT4, 1, 48, 0,        // 28: its name is at 64, its type at 48, and it has c0
+        D3DXPC_SCALAR | D3DXPT_FLOAT << 16, // 48: a float
+        1 | 1 << 16, 1, 0,                  //     1x1, one element, no members
+        'x',                                // 64: "x"
+        END
+    };
+    ID3DXConstantTable *table = NULL;
+    D3DXCONSTANTTABLE_DESC desc;
+    UINT requests = heapRequests;
+    CHECK(D3DXGetShaderConstantTable(code, &table) == D3D_OK && table);
+    CHECK(heapRequests == requests + 1 && heapLive == 1);
+    CHECK(CALL(table, GetDesc, &desc) == D3D_OK && desc.Constants == 1);
+    CHECK(CALL(table, Release) == 0 && heapLive == 0);
+
+    table = (void *)&heapLive;
+    requests = heapRequests;
+    heapFailAfter = 1;
+    const HRESULT hr = D3DXGetShaderConstantTable(code, &table);
+    heapFailAfter = 0;
+    CHECK(hr == E_OUTOFMEMORY && !table && heapRequests == requests + 1);
+    CHECK(heapLive == 0 && !heapMisused);
+    return 0;
+}
+
+// --- constant tables and files ----------------------------------------------------------------
+// constants.c and save.c test them.
+
+static int constantLine(int line) { return line ? ConstantLines + line : 0; }
+static int saveLine(int line) { return line ? SaveLines + line : 0; }
+
 int WINAPI TestMain(const void *callbacks)
 {
     (void)callbacks;
@@ -1119,7 +1162,7 @@ int WINAPI TestMain(const void *callbacks)
     RUN(testFill());
     RUN(testFormats());
     RUN(testFillFailures());
-    CHECK(!heapRequests); // Only buffers use the heap.
+    CHECK(!heapRequests); // Nothing up to here uses the heap.
     RUN(testBufferContents());
     RUN(testBufferReferences());
     RUN(testBufferFailures());
@@ -1129,5 +1172,10 @@ int WINAPI TestMain(const void *callbacks)
     RUN(surfaceLine(testSurfaces()));
     CHECK(heapLive == 0 && !heapMisused);
     RUN(testSurfaceExhaustion());
+    RUN(constantLine(testConstants()));
+    CHECK(heapLive == 0 && !heapMisused);
+    RUN(testConstantExhaustion());
+    RUN(saveLine(testSave()));
+    CHECK(heapLive == 0 && !heapMisused);
     return 0;
 }

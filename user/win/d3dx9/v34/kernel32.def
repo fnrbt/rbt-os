@@ -1,5 +1,9 @@
 LIBRARY kernel32.dll
 EXPORTS
+    CloseHandle
+    CreateFileA
+    GetLastError
     GetProcessHeap
     HeapAlloc
     HeapFree
+    WriteFile
