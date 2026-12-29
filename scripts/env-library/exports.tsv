@@ -1,0 +1,8 @@
+rbtx_mem	rbtx_base	rbtx_kind	env_kind_1	1
+rbtx_mem	rbtx_base	rbtx_memcmp	env_memcmp	3
+rbtx_surface	rbtx_window	rbtx_kind	env_kind_2	1
+rbtx_surface	rbtx_window	rbtx_create	env_create	3
+rbtx_surface	rbtx_window	rbtx_tint	env_tint	1
+rbtx_surface	rbtx_window	rbtx_destroy	env_destroy	1
+rbtx_graphics	rbtx_draw	rbtx_kind	env_kind_3	1
+rbtx_graphics	rbtx_draw	rbtx_paint	env_paint	4
