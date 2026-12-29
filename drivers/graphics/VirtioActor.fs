@@ -29,6 +29,9 @@ let private encode op (a: int[]) (p: int[]) =
     elif op = release then
         p.[0] <- id
         header 0x102 32 1 0
+    elif op = detachBacking then
+        p.[0] <- id
+        header 0x107 32 1 0
     elif op = transfer || op = flush then
         for i = 0 to 3 do p.[i] <- a.[i + 1]
         if op = flush then

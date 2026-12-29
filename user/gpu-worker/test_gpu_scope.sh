@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Host regression test of a ring worker's Gpu/1 sessions. The PalHost closures, CapRpc
 # services, render seam, driver and its actor are the sources as they stand. Only the
-# host GPU, buffer allocator, locks and unused shared memory are doubles.
+# host GPU, locks and allocators of buffers, device pages and shared memory are doubles.
+# RBT_GPU_QA=1 tests the sources of a QA build.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
@@ -32,8 +33,16 @@ open GpuRenderSeam
 let check condition msg = if not condition then failwith msg
 let unused name = failwithf "unexpected use of %s" name
 
+// Host memory: the driver's command area, image tokens (from page 40), the worker's shared
+// memory, one upload buffer and the pages that the driver lends to the device.
 type KPtr = int
-let memory = Array.zeroCreate<byte> (32 * 4096)
+let payloadMax = 4 * 1024 * 1024 // the largest geometry lease
+let shmStart = 48 * 4096
+let shmBytes = payloadMax + 4096
+let uploadStart = shmStart + shmBytes
+let dmaStart = uploadStart + payloadMax
+let dmaEnd = dmaStart + payloadMax + 16 * 4096
+let memory = Array.zeroCreate<byte> dmaEnd
 let kptrNull : KPtr = 0
 let kIsNull (p: KPtr) = p = 0
 let kAdd (p: KPtr) (off: int<bytes>) : KPtr = p + int off
@@ -55,13 +64,33 @@ let putd (_: int) = ()
 let putx32 (_: int) = ()
 let nl () = ()
 let dmaOfKva (p: KPtr) = p
-let dmaRaw (p: KPtr) = int64 p
+let dmaBase = 0x100000000L // so that a device address cannot pass for a pointer
+let dmaRaw (p: KPtr) = dmaBase + int64 p
 let bytesToPagesCeil (b: int64<bytes>) : int<pages> = int ((int64 b + 4095L) / 4096L) * 1<pages>
-let vqAllocPages (_: int<pages>) : KPtr = unused "DMA pages"
-let pageFreeContiguousK (_: KPtr) (_: int<pages>) : unit = unused "DMA pages"
 
-// Buffers: a handle is live while its owner holds it. No test uploads or reads back.
-type BufEnt = { mutable Meta0: int64; mutable Meta1: int64 }
+// Device pages: zeroed when lent, junk once freed, and never freed while a resource has them.
+let dmaBlocks = System.Collections.Generic.Dictionary<KPtr, int>() // start -> bytes
+let backings = System.Collections.Generic.Dictionary<int, struct (KPtr * int)>() // resource -> start, bytes
+let vqAllocPages (count: int<pages>) : KPtr =
+    let size = int count * 4096
+    let free at = Seq.forall (fun (KeyValue (start, length)) -> at + size <= start || start + length <= at) dmaBlocks
+    match Seq.tryFind free (seq { dmaStart .. 4096 .. dmaEnd - size }) with
+    | Some at ->
+        dmaBlocks.Add(at, size)
+        System.Array.Clear(memory, at, size)
+        at
+    | None -> kptrNull
+let pageFreeContiguousK (p: KPtr) (count: int<pages>) =
+    let size = int count * 4096
+    check (dmaBlocks.ContainsKey p && dmaBlocks.[p] = size) "freed something other than one whole allocation"
+    check (Seq.forall (fun (struct (start, length)) -> start + length <= p || p + size <= start) backings.Values)
+          "freed pages that the device can still reach"
+    dmaBlocks.Remove p |> ignore
+    System.Array.Fill(memory, 0xDDuy, p, size)
+
+// Buffers: a handle is live while its owner holds it. Four bytes are an image token. All
+// others are uploads, one at a time, and hold a predecessor's bytes until written.
+type BufEnt = { mutable Meta0: int64; mutable Meta1: int64; Size: int }
 let buffers = System.Collections.Generic.Dictionary<int, BufEnt>()
 let mutable bufNext = 1
 let mutable allocFails = false
@@ -73,28 +102,37 @@ let bufDestinationLive (_: int) = true
 let bufCheck (h: int) : KPtr = if buffers.ContainsKey h then h else kptrNull
 let bufEnt (e: KPtr) = buffers.[e]
 let bufCap (_: int) = 4
-let bufAddrPtr (h: int) : KPtr = 24 * 4096 + h * 16
+let bufAddrPtr (h: int) : KPtr =
+    check (h < 2048) "image tokens outgrew host storage"
+    40 * 4096 + h * 16
+let uploadsLive () = Seq.exists (fun b -> b.Size <> 4) buffers.Values
 let bufAllocTry (size: int) =
-    check (size = 4) "only image tokens are allocated"
+    check (size = 4 || (size > 0 && size <= payloadMax && not (uploadsLive ()))) "unexpected buffer allocation"
     if allocFails then 0
     else
         let h = bufNext
         bufNext <- h + 1
-        buffers.[h] <- { Meta0 = 0L; Meta1 = 0L }
+        buffers.[h] <- { Meta0 = 0L; Meta1 = 0L; Size = size }
         h
-let bufRelease (_: int) : unit = unused "bufRelease"
-let bufRefs (_: int) : int = unused "bufRefs"
-let bufLen (_: int) : int = unused "bufLen"
-let bufSpan (_: int) (_: int) : int = unused "bufSpan"
-let bufAtPtr (_: int) (_: int) (_: int) : KPtr = unused "bufAtPtr"
+let bufRefs (h: int) = if buffers.ContainsKey h then 1 else 0
+let bufLen (h: int) = if buffers.ContainsKey h then buffers.[h].Size else 0
+let bufSpan (h: int) (off: int) = if off < 0 then 0 else ((bufLen h + 4095) &&& ~~~4095) - off // to the page's end
+let bufAtPtr (h: int) (off: int) (n: int) : KPtr =
+    check (bufLen h <> 4 && off >= 0 && n >= 0 && off + n <= bufLen h) "accessed bytes outside an upload"
+    uploadStart + off
+let bufRelease (h: int) =
+    check (uploadsLive () && bufLen h <> 4) "released something other than the upload"
+    System.Array.Fill(memory, 0xDDuy, uploadStart, bufLen h)
+    buffers.Remove h |> ignore
 type FrozenBuf = FrozenBuf of byte[]
 let bufFrozenLength (FrozenBuf data) = data.Length
 let bufFrozenBytes (FrozenBuf data) (n: int) = Some (Array.sub data 0 n)
 module Shm =
-    type ShmCap = NoShm
+    type ShmCap = { Start: KPtr; Bytes: int }
     type Outcome<'T> = Ok of 'T | Err of int
-    let sizeBytes (_: ShmCap) : int64 = unused "Shm"
-    let framePtr (_: ShmCap) (_: int) : Outcome<KPtr> = unused "Shm"
+    let sizeBytes (cap: ShmCap) = int64 cap.Bytes
+    let framePtr (cap: ShmCap) (page: int) : Outcome<KPtr> =
+        if page >= 0 && page < cap.Bytes / 4096 then Ok (cap.Start + page * 4096) else Err 1
     let writeBytes (_: ShmCap) (_: int64) (_: byte[]) (_: int) (_: int) : Outcome<unit> = unused "Shm"
 
 type SendEndpoint = int
@@ -148,27 +186,70 @@ let contexts = System.Collections.Generic.HashSet<int>()
 let attached = System.Collections.Generic.HashSet<struct (int * int)>()
 let mutable drawn = 0
 let mutable commands = 0
+// Buffers also have a width and, once uploaded, contents of their own. The last ones that a
+// stream bound are kept, and so is each command's opcode and resource.
+let widths = System.Collections.Generic.Dictionary<int, int>()
+let contents = System.Collections.Generic.Dictionary<int, byte[]>()
+let history = ResizeArray<struct (int * int)>()
+let mutable vertexDevice = 0
+let mutable indexDevice = 0
+let mutable refuse = 0 // opcode whose next command fails without running
 let hostSubmit context size =
     let word i = kRd32 vgpuCmdBuf ((32 + i * 4) * 1<bytes>)
+    let source id =
+        check (attached.Contains(struct (context, id))) "drew from a buffer the context does not hold"
+        check (contents.ContainsKey id) "drew from a buffer that was never uploaded"
+        id
     let mutable pos = 0
     while pos < size / 4 do
         if word pos = 0x50801 then
             check (attached.Contains(struct (context, word (pos + 2)))) "drew to a texture the context does not hold"
             if word (pos + 1) = 9 then drawn <- word (pos + 2)
+        elif word pos = 0x30006 then vertexDevice <- source (word (pos + 3))
+        elif word pos = 0x3000b then indexDevice <- source (word (pos + 1))
         pos <- pos + 1 + (word pos >>> 16)
+let hostAttach id =
+    let start = int (kRd64 vgpuCmdBuf 32<bytes> - dmaBase)
+    let length = kRd32 vgpuCmdBuf 40<bytes>
+    check (live.Contains id && not (backings.ContainsKey id) && kRd32 vgpuCmdBuf 28<bytes> = 1) "bad backing request"
+    check (length > 0 && Seq.exists (fun (KeyValue (p, size)) -> p <= start && start + length <= p + size) dmaBlocks)
+          "backing is not in pages lent to the device"
+    backings.Add(id, struct (start, length))
+let hostUpload context id =
+    let word off = kRd32 vgpuCmdBuf (off * 1<bytes>)
+    check (attached.Contains(struct (context, id)) && backings.ContainsKey id) "upload without a context or backing"
+    let struct (start, length) = backings.[id]
+    check (widths.ContainsKey id && word 24 = 0 && word 36 = widths.[id] && word 36 <= length && word 48 = 0)
+          "only whole buffers are uploaded"
+    contents.[id] <- Array.sub memory start (word 36)
 let vgpuPublish (_: int<bytes>) (_: int<bytes>) = true
 let vgpuWait (_: int<bytes>) =
     check locked "device command without the driver lock"
     commands <- commands + 1
     let context = kRd32 vgpuCmdBuf 16<bytes>
-    let id = kRd32 vgpuCmdBuf 24<bytes>
-    match kRd32 vgpuCmdBuf 0<bytes> with
+    let op = kRd32 vgpuCmdBuf 0<bytes>
+    let id = kRd32 vgpuCmdBuf (if op = 0x205 then 56<bytes> else 24<bytes>)
+    if op = 0x107 || op = 0x205 then
+        check (kRd32 vgpuCmdBuf 4<bytes> &&& 1 = 1 && kRd64 vgpuCmdBuf 8<bytes> > 0L) "unfenced use of guest pages"
+    history.Add(struct (op, id))
+    let failing = op = refuse
+    if failing then refuse <- 0
+    match (if failing then 0 else op) with
+    | 0 -> ()
     | 0x200 -> check (contexts.Add context) "context created twice"
     | 0x201 ->
         check (contexts.Remove context) "destroyed a context that does not exist"
         attached.RemoveWhere(fun (struct (owner, _)) -> owner = context) |> ignore
-    | 0x204 -> check (live.Add id) "resource ID created twice"
+    | 0x204 ->
+        check (live.Add id) "resource ID created twice"
+        if kRd32 vgpuCmdBuf 28<bytes> = RENDER_TARGET_BUFFER then widths.[id] <- kRd32 vgpuCmdBuf 40<bytes>
+    | 0x106 -> hostAttach id
+    | 0x107 -> check (backings.Remove id) "detached backing from a resource without any"
+    | 0x205 -> hostUpload context id
     | 0x102 ->
+        widths.Remove id |> ignore
+        contents.Remove id |> ignore
+        backings.Remove id |> ignore
         check (live.Remove id) "released a resource that does not exist"
         check (Seq.forall (fun (struct (_, held)) -> held <> id) attached) "released an attached resource"
     | 0x202 ->
@@ -177,7 +258,8 @@ let vgpuWait (_: int<bytes>) =
     | 0x203 -> check (attached.Remove(struct (context, id))) "detached what was not attached"
     | 0x207 -> hostSubmit context id
     | other -> failwithf "unexpected device command %x" other
-    if vgpuCall V.complete vgpuOk = 1 then vgpuOk else vgpuFault ()
+    let reply = if failing then 0x1200 else vgpuOk // RESP_ERR_UNSPEC
+    if vgpuCall V.complete reply = 1 then reply else vgpuFault ()
 let vgpuCompletePresent (_: int) : unit = unused "presentation"
 let vgpuFootprintClear () : unit = unused "scanout"
 FS
@@ -357,7 +439,201 @@ full root 1 [3] "no more than was dropped"
 drop m
 vgpuDropImages gpuSeam
 check (live.Count = 0) "memory test leaked device resources"
-printfn "PASS: Gpu/1 session isolation, limits, shared quota, stale capabilities and image tickets"
+
+// Geometry leases: buffers that a session uploads once and then only names. No key is used
+// twice, except where a test says so.
+let mutable lastKey = 1000
+let nextKey () =
+    lastKey <- lastKey + 1
+    lastKey
+let vertex, index = RENDER_BIND_VERTEX_BUFFER, RENDER_BIND_INDEX_BUFFER
+let lease id bind size key upload =
+    [| id; RENDER_TARGET_BUFFER; RENDER_FMT_R8_UNORM; bind; size; 1; size; -key; upload |]
+let useVertices = [| 0x30006; 4; 0; 2 |] // client resource 2
+let useIndices = [| 0x3000b; 3; 2; 0 |]  // client resource 3
+let bytesOf seed size = Array.init size (fun i -> byte (seed + i * 7 + (i >>> 8)))
+// Submit with a payload at an unaligned place in shared memory, among other bytes.
+let lend cap stream (resources: int[] list) (payload: byte[]) =
+    System.Array.Fill(memory, 0xEEuy, shmStart, shmBytes)
+    payload.CopyTo(memory, shmStart + 60)
+    vertexDevice <- 0
+    indexDevice <- 0
+    incomingSidecarShm <- Some { Shm.Start = shmStart; Shm.Bytes = shmBytes }
+    let rc =
+        call cap 3 (CapRpc.Tuple [| frozen (Array.concat resources); frozen stream; CapRpc.Word 60L
+                                    CapRpc.Word (int64 payload.Length); CapRpc.Word -1L; CapRpc.Word 0L; CapRpc.Word 0L |])
+        |> status
+    incomingSidecarShm <- None
+    check (dmaBlocks.Count = 0 && backings.Count = 0 && not (uploadsLive ())) "a submission kept guest memory"
+    rc
+let cold cap key (data: byte[]) =
+    let rc = lend cap useVertices [lease 2 vertex data.Length key data.Length] data
+    if rc = RENDER_OK then check (contents.[vertexDevice] = data) "a lease holds other bytes than were sent"
+    rc
+let warm cap key size = lend cap useVertices [lease 2 vertex size key 0] [||]
+// Refusals cost nothing on the device.
+let idle msg action =
+    let before = commands
+    let rc : int = action ()
+    check (commands = before) (msg + ": reached the device")
+    rc
+let denied msg action = check (idle msg action < 0) (msg + ": accepted")
+let missed msg cap key size = expect RENDER_ERR_LEASE_MISS (idle msg (fun () -> warm cap key size)) (msg + ": warm use")
+let crowded msg cap size =
+    let key = nextKey ()
+    expect RENDER_ERR_TABLE_FULL (idle msg (fun () -> cold cap key (bytesOf 1 size))) msg
+    missed msg cap key size
+
+let testLeases () =
+    let a, b = openSession (), openSession ()
+    let vertices, indices = bytesOf 10 24, bytesOf 90 12
+    let vertexKey = nextKey ()
+    let indexKey = nextKey ()
+    let useBoth = Array.append useVertices useIndices
+
+    // Payloads are packed in descriptor order, after that of an ordinary buffer.
+    let ordinary = [| 4; RENDER_TARGET_BUFFER; RENDER_FMT_R8_UNORM; index; 8; 1; 8; 0; 8 |]
+    expect RENDER_OK
+        (lend a useBoth [ordinary; lease 2 vertex 24 vertexKey 24; lease 3 index 12 indexKey 12]
+              (Array.concat [bytesOf 200 8; vertices; indices])) "create two leases"
+    let vertexLease, indexLease = vertexDevice, indexDevice
+    for device, data in [vertexLease, vertices; indexLease, indices] do
+        check (contents.[device] = data) "packed payloads were mixed up"
+        let ops = [for struct (op, id) in history do if id = device then op] |> List.sort
+        check (ops = [0x106; 0x107; 0x202; 0x204; 0x205]) (sprintf "a new lease took commands %A" ops)
+    let intact msg =
+        let mark = history.Count
+        expect RENDER_OK (lend a useBoth [lease 2 vertex 24 vertexKey 0; lease 3 index 12 indexKey 0] [||]) msg
+        check (vertexDevice = vertexLease && indexDevice = indexLease) (msg + ": lease replaced")
+        check (contents.[vertexLease] = vertices && contents.[indexLease] = indices) (msg + ": lease overwritten")
+        // A new context has to be created and given the buffers.
+        check (Seq.skip mark history |> Seq.forall (fun (struct (op, _)) -> op = 0x200 || op = 0x202 || op = 0x207))
+              (msg + ": warm use did more than bind and draw")
+    intact "warm"
+
+    // A key means nothing in another session until that one uploads its own bytes.
+    missed "another session's lease" b vertexKey 24
+    expect RENDER_OK (cold b vertexKey (bytesOf 150 24)) "same key, other contents"
+    let other = vertexDevice
+    check (other <> vertexLease) "sessions share a lease"
+    intact "after a sibling's upload"
+    expect RENDER_OK (warm b vertexKey 24) "sibling's own lease"
+    check (vertexDevice = other && contents.[other] = bytesOf 150 24) "sibling's lease changed"
+    for cap in [root; b] do expect RENDER_ERR_BAD_HANDLE (release cap indexKey) "released another session's lease"
+    expect RENDER_OK (release b vertexKey) "owner's release of a lease"
+    check (not (live.Contains other)) "release leaked a lease"
+    missed "released lease" b vertexKey 24
+    denied "released key" (fun () -> cold b vertexKey vertices)
+    denied "lease through the launch's object" (fun () -> cold root (nextKey ()) vertices)
+    denied "warm lease through the launch's object" (fun () -> warm root vertexKey 24)
+
+    // Textures and leases share the keys of a session.
+    let textureKey = nextKey ()
+    let attachment = texture a 4 textureKey
+    denied "texture key as a lease" (fun () -> cold a textureKey vertices)
+    denied "lease key as a texture" (fun () -> useKeys a 4 [vertexKey])
+    check (texture a 4 textureKey = attachment) "a refused lease replaced a texture"
+
+    // Malformed descriptors, then payloads that are short or have a tail.
+    for msg, field, value in
+        [ "constant buffer", 3, RENDER_BIND_CONSTANT_BUFFER; "two uses", 3, vertex ||| index
+          "narrow buffer", 4, 20; "slack after the buffer", 6, 28; "partial upload", 8, 20 ] do
+        let key = nextKey ()
+        let bad = lease 2 vertex 24 key 24
+        bad.[field] <- value
+        denied msg (fun () -> lend a useVertices [bad] vertices)
+        missed msg a key 24
+    for size, sent in [24, 0; 24, 20; 24, 28; 5000, 4096; 5000, 4999] do
+        let msg = sprintf "%d of %d bytes" sent size
+        let key = nextKey ()
+        denied msg (fun () -> lend a useVertices [lease 2 vertex size key size] (bytesOf 3 sent))
+        missed msg a key size
+    let firstKey = nextKey ()
+    let secondKey = nextKey ()
+    denied "short second payload" (fun () ->
+        lend a useBoth [lease 2 vertex 24 firstKey 24; lease 3 index 12 secondKey 12] (bytesOf 3 35))
+    missed "lease before a short one" a firstKey 24
+
+    // A live lease is immutable, and new keys only go up.
+    denied "warm use with another size" (fun () -> warm a vertexKey 20)
+    denied "warm use with another binding" (fun () -> lend a useIndices [lease 3 index 24 vertexKey 0] [||])
+    denied "second upload" (fun () -> cold a vertexKey (bytesOf 77 24))
+    denied "inline write" (fun () ->
+        lend a (Array.append [| 0xb0009; 2 |] (Array.zeroCreate 10)) [lease 2 vertex 24 vertexKey 0] [||])
+    let low = nextKey ()
+    let high = nextKey ()
+    expect RENDER_OK (cold a high (bytesOf 40 5000)) "lease over two pages"
+    denied "key below an earlier one" (fun () -> cold a low vertices)
+    expect RENDER_OK (release a high) "release the newest lease"
+    denied "released newest key" (fun () -> cold a high vertices)
+    intact "after refusals"
+
+    // Nothing that failed is published, and what was live stays so.
+    let streamKey = nextKey ()
+    denied "bad stream" (fun () -> lend a badStream [lease 2 vertex 24 streamKey 24] vertices)
+    missed "lease of a bad stream" a streamKey 24
+    let bufferKey = nextKey ()
+    allocFails <- true
+    denied "no upload buffer" (fun () -> cold a bufferKey vertices)
+    allocFails <- false
+    missed "lease without an upload buffer" a bufferKey 24
+    for op in [0x106; 0x205; 0x107; 0x207] do
+        let msg = sprintf "device refused %x" op
+        let key = nextKey ()
+        let before = live.Count
+        refuse <- op
+        check (cold a key vertices < 0 && refuse = 0) (msg + ": accepted")
+        check (live.Count = before) (msg + ": resource leaked or lost")
+        missed msg a key 24
+        intact msg
+
+    // Leases end with their session. The next one in its slot starts with none.
+    drop a
+    check (not (live.Contains vertexLease || live.Contains indexLease)) "drop leaked a lease"
+    let before = commands
+    expect RENDER_ERR_RETIRED (warm a vertexKey 24) "warm use through a dropped session"
+    expect RENDER_ERR_RETIRED (cold a (nextKey ()) vertices) "upload through a dropped session"
+    check (commands = before) "a dropped session reached the device"
+    let recycled = openSession ()
+    missed "recycled session" recycled vertexKey 24
+    expect RENDER_OK (cold recycled vertexKey (bytesOf 60 24)) "old key in a new session"
+    for session in [recycled; b] do drop session
+    check (live.Count = 0 && contexts.Count = 0) "leases leaked device resources or contexts"
+testLeases ()
+
+// One worker's sessions share 64 leases and 16 MiB in whole pages, apart from its textures.
+let testLeaseQuota () =
+    let fill lane = for _ in 1 .. 8 do expect RENDER_OK (cold lane (nextKey ()) (bytesOf 5 8)) "fill the lease slots"
+    let lanes = [| for _ in 1 .. 8 -> openSession () |]
+    Array.iter fill lanes
+    for lane in lanes do crowded "65th lease" lane 8
+    expect RENDER_OK (useKeys root 4 [1]) "leases took a texture's slot"
+    expect RENDER_OK (release root 1) "release that texture"
+    drop lanes.[0]
+    lanes.[0] <- openSession ()
+    fill lanes.[0]
+    crowded "no more leases than were dropped" lanes.[0] 8
+    for lane in lanes do drop lane
+
+    let p, q = openSession (), openSession ()
+    let large = bytesOf 9 payloadMax
+    let releasedKey = nextKey ()
+    expect RENDER_OK (cold p releasedKey large) "4 MiB of leases"
+    for lane in [p; q; q] do expect RENDER_OK (cold lane (nextKey ()) large) "up to 16 MiB of leases"
+    for lane in [p; q] do crowded "over 16 MiB of leases" lane 8
+    expect RENDER_OK (release p releasedKey) "release 4 MiB"
+    // Eight bytes short of filling its last page, so one page is left.
+    expect RENDER_OK (cold q (nextKey ()) (bytesOf 9 (payloadMax - 4096 - 8))) "all but one page"
+    expect RENDER_OK (cold p (nextKey ()) (bytesOf 9 8)) "the last page"
+    for lane in [p; q] do crowded "a lease is charged whole pages" lane 8
+    drop q
+    expect RENDER_OK (cold p (nextKey ()) large) "the memory of a dropped session's leases"
+    drop p
+    check (live.Count = 0 && contexts.Count = 0) "lease quota test leaked device resources"
+testLeaseQuota ()
+printfn "PASS: Gpu/1 session isolation, limits, shared quota, stale capabilities, image tickets and geometry leases"
 FS
 } > "$work/scope.fsx"
-TMPDIR=$work dotnet fsi --nologo --quiet --exec "$work/scope.fsx"
+defines=()
+if [[ ${RBT_GPU_QA:-0} == 1 ]]; then defines+=(--define:RBT_GPU_QA); fi
+TMPDIR=$work dotnet fsi --nologo --quiet "${defines[@]}" --exec "$work/scope.fsx"

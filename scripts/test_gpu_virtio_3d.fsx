@@ -48,6 +48,25 @@ check "readback names the one-shot context" (context readbackHeader = legacyCont
 check "texture readback uses pixels" (opcode readbackHeader = 0x206 && payload 3 = 160 && payload 4 = 120 && payload 8 = 7 && payload 10 = 640)
 let attachHeader = request attach [| 9; 16384 |]
 check "backing address reserved for host" (opcode attachHeader = 0x106 && payload 1 = 1 && payload 2 = 0 && payload 3 = 0 && payload 4 = 16384)
+// The scratch still holds the attachment's entry count where detach has padding.
+let detachHeader = request detachBacking [| 9; 16384; 7; 7; 7; 7 |]
+check "fenced detach" (detachHeader = header 0x107 32 1 0 && payload 0 = 9 && payload 1 = 0)
+check "detach fits its descriptor" (call descriptor 0 = D.submit 32 24)
+check "detach needs its own reply" (call complete 0x1101 = 0)
+request detachBacking [| 9 |] |> ignore
+check "detach completes once" (call complete ok = 1 && call complete ok = 0)
+request detachBacking [| 9 |] |> ignore
+check "a refused detach is a valid reply" (call complete 0x1200 = 1)
+check "detach is permitted" (permits detachBacking detachHeader 9)
+check "detach cannot drop its fence" (not (permits detachBacking (header 0x107 32 0 0) 9))
+for context in [legacyContext; venusContext; desktopContext; firstContext] do
+    check "detach names no context" (not (permits detachBacking (header 0x107 32 1 context) context))
+for bytes in [24; 40; 48] do
+    check "detach has a fixed size" (not (permits detachBacking (header 0x107 bytes 1 0) 9))
+for other in [attachHeader; uploadHeader; readbackHeader; header 0x102 32 1 0; header 0x203 32 0 firstContext] do
+    check "nothing replaces a detach" (not (permits detachBacking other firstContext))
+for op in [attach; release; bind; unbind; upload; submit; transfer] do
+    check "a detach replaces nothing" (not (permits op detachHeader firstContext))
 let presentResult index flushing retries status =
     Array.iteri (fun i v -> call (arg + i) v |> ignore) [| index; 2; flushing; retries |]
     call present status
@@ -204,3 +223,24 @@ step ok (command destroyContext)
 step ok (resourceCommand release 1)
 step ok (resourceCommand release 0)
 step ok (D.finish 1)
+
+// The host detaches a geometry lease inside the upload step. Encoding that command
+// must not disturb the draw, and a refusal unwinds like a failed upload.
+beginDraw ()
+request detachBacking [|9|] |> ignore
+check "detach reply inside a draw" (call complete ok = 1)
+step ok (resourceCommand createResource 1)
+args [|0|]
+step ok (resourceCommand bind 1) // a warm lease: neither attached nor uploaded
+step ok (command submit)
+step ok (resourceCommand readback 1)
+step ok (command destroyContext)
+step ok (resourceCommand release 1)
+step ok (resourceCommand release 0)
+step ok (D.finish 1)
+beginDraw ()
+request detachBacking [|9|] |> ignore
+check "refused detach inside a draw" (call complete 0x1200 = 1)
+step 0 (command destroyContext)
+step ok (resourceCommand release 0)
+step ok (D.finish 0)

@@ -44,6 +44,7 @@ let venusVersion = 40
 let flushRegion = 41
 let scanResource = 42
 let render = 43
+let detachBacking = 44 // encoded for the host only; no driver action may request it
 let command op = DriverDevice.action 8 op
 let resourceCommand op index = command ((index <<< 8) ||| op)
 let allocate mode = DriverDevice.action 9 mode
@@ -86,6 +87,7 @@ let permits op h id =
     if op = displayInfo then h = header 0x100 24 0 0
     elif op = createSurface then h = header 0x101 40 0 0
     elif op = attach then h = header 0x106 48 0 0
+    elif op = detachBacking then h = header 0x107 32 1 0
     elif op = scanout then h = header 0x103 48 0 0
     elif op = release then h = header 0x102 32 1 0
     elif op = transfer then h = header 0x105 56 1 0

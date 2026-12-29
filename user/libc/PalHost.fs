@@ -1747,25 +1747,49 @@ let private runWithPkgCore
                                         // gpuPendingSlot is that scope's slot, or -1 when none is pending.
                                         let mutable gpuLastTicket = 0
                                         let mutable gpuPendingSlot = -1
-                                        // All scopes share one worker's cache limits. Run after the scope's own
-                                        // plan, which has already rejected repeated keys.
-                                        let gpuAdmitCache (scopeSeam: RenderTable) (descs: RenderUser3dResource[]) : int =
+                                        // All scopes share one worker's limits, with separate accounts for
+                                        // textures and geometry leases. Run after the scope's own plan, which has
+                                        // already rejected repeated keys. A submission naming any lease must also
+                                        // pack its uploads in descriptor order and fill uploadLen exactly.
+                                        let gpuAdmitCache (scopeSeam: RenderTable) (descs: RenderUser3dResource[]) (uploadLen: int64) : int =
                                             let mutable newSlots = 0
                                             let mutable newBytes = 0L
+                                            let mutable newLeases = 0
+                                            let mutable newLeaseBytes = 0L
+                                            let mutable leased = false
+                                            let mutable inOrder = true
+                                            let mutable packed = 0L
                                             for di = 0 to descs.Length - 1 do
-                                                let key = renderCacheKey descs.[di]
-                                                if key > 0 && renderCacheDevice scopeSeam 0 key = 0 then
-                                                    newSlots <- newSlots + 1
-                                                    newBytes <- newBytes + int64 descs.[di].ByteSize
-                                            if newSlots = 0 then RENDER_OK
+                                                let r = descs.[di]
+                                                let key = renderCacheKey r
+                                                if key > 0 then
+                                                    let lease = r.Target = RENDER_TARGET_BUFFER
+                                                    if lease then leased <- true
+                                                    if renderCacheDevice scopeSeam 0 key = 0 then
+                                                        if lease then
+                                                            newLeases <- newLeases + 1
+                                                            newLeaseBytes <- newLeaseBytes + int64 (renderLeaseCharge r.ByteSize)
+                                                        else
+                                                            newSlots <- newSlots + 1
+                                                            newBytes <- newBytes + int64 r.ByteSize
+                                                // A lease's offset field holds its key; its bytes start at packed.
+                                                elif r.UploadBytes > 0 && int64 r.UploadOffset <> packed then inOrder <- false
+                                                packed <- packed + int64 r.UploadBytes
+                                            if leased && (not inOrder || packed <> uploadLen) then RENDER_ERR_BAD_BOUNDS
+                                            elif newSlots = 0 && newLeases = 0 then RENDER_OK
                                             else
                                                 for si = 0 to gpuSessionMax do
                                                     match gpuScopes.[si] with
                                                     | Some held ->
-                                                        newSlots <- newSlots + renderCacheLive held 0
-                                                        newBytes <- newBytes + renderCacheBytes held 0
+                                                        if newSlots > 0 then
+                                                            newSlots <- newSlots + renderCacheLive held 0
+                                                            newBytes <- newBytes + renderCacheBytes held 0
+                                                        if newLeases > 0 then
+                                                            newLeases <- newLeases + renderLeaseLive held 0
+                                                            newLeaseBytes <- newLeaseBytes + renderLeaseBytes held 0
                                                     | None -> ()
-                                                if newSlots > RENDER_CACHE_SLOTS || newBytes > int64 RENDER_CACHE_MAX_BYTES then
+                                                if newSlots > RENDER_CACHE_SLOTS || newBytes > int64 RENDER_CACHE_MAX_BYTES ||
+                                                   newLeases > RENDER_LEASE_SLOTS || newLeaseBytes > int64 RENDER_LEASE_MAX_BYTES then
                                                     RENDER_ERR_TABLE_FULL
                                                 else RENDER_OK
                                         // Success supersedes any scope's pending ticket; failure leaves it redeemable.
@@ -1921,15 +1945,14 @@ let private runWithPkgCore
                                                                         else
                                                                             // Refuse before allocating what the driver could never accept.
                                                                             // It runs the same plan again on the same descriptors.
-                                                                            let uploadBytes = if upLen > 0 && upLen < 4096 then 4096 else upLen
                                                                             let struct (scopePlanRc, _) =
-                                                                                renderPlanUser3d scopeSeam 0 resources (int64 uploadBytes)
+                                                                                renderPlanUser3d scopeSeam 0 resources upLenW
                                                                                                  (if imageExport then -1 else rbIdx)
                                                                                                  (if imageExport then rbIdx else -1)
                                                                                                  (Array.create nRes -1)
                                                                             let planRc =
                                                                                 if scopePlanRc <> RENDER_OK then scopePlanRc
-                                                                                else gpuAdmitCache scopeSeam resources
+                                                                                else gpuAdmitCache scopeSeam resources upLenW
                                                                             let mutable prepOk = planRc = RENDER_OK
                                                                             let mutable uploadBuf = 0
                                                                             let mutable rbBuf = 0
@@ -1937,13 +1960,10 @@ let private runWithPkgCore
                                                                                 let needRb = resources.[rbIdx].ByteSize
                                                                                 if rbLen < needRb || not (fitsShm rbOff needRb) then prepOk <- false
                                                                             if prepOk && upLen > 0 then
-                                                                                uploadBuf <- bufAllocTry uploadBytes
+                                                                                // The driver reads bufLen, so no descriptor reaches the page's tail.
+                                                                                uploadBuf <- bufAllocTry upLen
                                                                                 if uploadBuf = 0 then prepOk <- false
                                                                                 else
-                                                                                    // The driver sees the rounded length; never expose recycled bytes.
-                                                                                    // A buf this small is one chunk.
-                                                                                    if upLen < 4096 then
-                                                                                        kZero (bufAtPtr uploadBuf upLen (4096 - upLen)) ((4096 - upLen) * 1<bytes>)
                                                                                     match incomingSidecarShm with
                                                                                     | Some sc -> prepOk <- gpuShmToBuf sc upOff uploadBuf upLen
                                                                                     | None -> prepOk <- false

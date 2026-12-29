@@ -432,7 +432,7 @@ do
     // Only attachments, one descriptor per key, never output or backed.
     let sampled = tex 1 RENDER_FMT_BGRA8_UNORM RENDER_BIND_SAMPLER_VIEW 8 8 -9 0
     check (plan t 0 [| sampled |] = RENDER_ERR_BAD_BIND) "color without render target bind"
-    check (plan t 0 [| buffer 1 RENDER_BIND_VERTEX_BUFFER 64 -9 0 |] = RENDER_ERR_BAD_ARG) "buffers are not persistent"
+    check (plan t 0 [| buffer 1 RENDER_BIND_VERTEX_BUFFER 64 -9 0 |] = RENDER_ERR_BAD_ARG) "no buffer leases without the context grant"
     check (plan t 0 [| { ordinary with UploadOffset = Int32.MinValue } |] = RENDER_ERR_BAD_ARG) "INT_MIN denied"
     check (plan t 0 [| color 1 8 8 8; color 2 8 8 8 |] = RENDER_ERR_BAD_HANDLE) "key named twice"
     check (plan t 0 [| color 1 8 8 8; depth 1 9 8 8 |] = RENDER_ERR_BAD_HANDLE) "client resource ID named twice"
@@ -1443,5 +1443,231 @@ do
     check (outMost.Length > limit && (sizes outMost).Length = 2) "and it is submitted"
     check (context.Objects.Count = 0 && after.ReplayWords.Length = 0) "nothing is left"
     printfn "PASS: 22. streams and cleanup over several commands"
+
+// Geometry leases. A cold descriptor creates one, a warm one uses it.
+let leasing clients =
+    let t = granted clients
+    for c = 0 to clients - 1 do
+        check (renderGrantContext t c = RENDER_OK) "grant leases"
+    t
+let coldAs bindFlag id key bytes = buffer id bindFlag bytes -key bytes
+let cold id key bytes = coldAs RENDER_BIND_VERTEX_BUFFER id key bytes
+let warm (r: RenderUser3dResource) = { r with UploadBytes = 0 }
+let planUpload table client (rs: RenderUser3dResource[]) =
+    let rc, _, _ = planFull table client rs (rs |> Array.sumBy (fun r -> int64 r.UploadBytes)) -1 -1
+    rc
+let commitLease table client r device =
+    check (planUpload table client [| r |] = RENDER_OK) "plan a new lease"
+    check (renderCacheCommit table client r device = RENDER_OK) "commit a new lease"
+
+// 23. Lease keys, shapes, grants and lifecycle.
+do
+    check (RENDER_ERR_LEASE_MISS = -17) "miss code"
+    check (RENDER_LEASE_CLIENT_SLOTS = 8 && RENDER_LEASE_CLIENT_BYTES = 12 * 1024 * 1024) "client limits"
+    check (RENDER_LEASE_SLOTS = 64 && RENDER_LEASE_MAX_BYTES = 16 * 1024 * 1024) "aggregate limits"
+    check (List.map renderLeaseCharge [0; 1; 4096; 4097] = [0; 4096; 4096; 8192]) "whole pages"
+    check (renderLeaseCharge Int32.MaxValue = Int32.MaxValue && renderLeaseCharge 0x7FFFF000 = 0x7FFFF000) "no overflow"
+
+    let a = cold 1 5 100
+    check (renderCacheKey a = 5 && renderCacheKey (warm a) = 5) "cold and warm keys"
+    check (renderCacheKey (cold 1 Int32.MaxValue 100) = Int32.MaxValue) "largest key"
+    check (renderCacheKey { a with UploadOffset = Int32.MinValue } = 0 && renderCacheKey { a with UploadOffset = 0 } = 0) "no key"
+
+    // Both grants are needed.
+    for t in [renderTableCreate 1; granted 1] do
+        check (planUpload t 0 [| a |] = RENDER_ERR_BAD_ARG && planUpload t 0 [| warm a |] = RENDER_ERR_BAD_ARG) "ungranted lease"
+        check (renderCacheCommit t 0 a 900 = RENDER_ERR_BAD_ARG && renderLeaseLive t 0 = 0) "ungranted commit"
+
+    // A miss never creates, and planning changes nothing.
+    let t = leasing 2
+    check (planUpload t 0 [| warm a |] = RENDER_ERR_LEASE_MISS) "miss"
+    check (renderCacheCommit t 0 (warm a) 900 = RENDER_ERR_LEASE_MISS) "a miss cannot be committed"
+    check (planUpload t 0 [| a |] = RENDER_OK && planUpload t 0 [| a |] = RENDER_OK) "plans have no side effects"
+    check (renderLeaseLive t 0 = 0 && t.Clients.[0].LeaseHighKey = 0 && renderCacheDevice t 0 5 = 0) "nothing planned is live"
+
+    // Shapes of new leases, also at commit.
+    let rejects expected label r =
+        check (planUpload t 0 [| r |] = expected) label
+        check (renderCacheCommit t 0 r 900 = expected && renderLeaseLive t 0 = 0) (label + " at commit")
+    rejects RENDER_ERR_BAD_BOUNDS "partial upload" { a with UploadBytes = 99 }
+    rejects RENDER_ERR_BAD_BOUNDS "longer upload" { a with UploadBytes = 101 }
+    rejects RENDER_ERR_BAD_BOUNDS "slack after the data" { a with ByteSize = 104; UploadBytes = 104 }
+    rejects RENDER_ERR_BAD_FORMAT "format" { a with Format = RENDER_FMT_BGRA8_UNORM }
+    rejects RENDER_ERR_BAD_DIMS "height" { a with Height = 2 }
+    for bindFlag in [RENDER_BIND_CONSTANT_BUFFER; RENDER_BIND_VERTEX_BUFFER ||| RENDER_BIND_INDEX_BUFFER; 0] do
+        rejects RENDER_ERR_BAD_BIND "bind" { a with Bind = bindFlag }
+    check (planUpload t 0 [| cold 1 5 (RENDER_GPU1_MAX_BUFFER_BYTES + 1) |] = RENDER_ERR_BAD_DIMS) "over 4 MiB"
+    check (planUpload t 0 [| { a with UploadOffset = Int32.MinValue } |] = RENDER_ERR_BAD_BOUNDS) "INT_MIN with an upload"
+    check (planUpload t 0 [| { a with UploadOffset = Int32.MinValue; UploadBytes = 0 } |] = RENDER_ERR_BAD_ARG) "INT_MIN alone"
+    check (renderCacheCommit t 0 a 0 = RENDER_ERR_BAD_HANDLE && renderLeaseLive t 0 = 0) "no device ID"
+
+    // Live: used by the exact descriptor only, private to its client, never replaced.
+    commitLease t 0 a 900
+    check (renderLeaseLive t 0 = 1 && renderLeaseBytes t 0 = 4096L) "leases are counted in pages"
+    check (renderCacheLive t 0 = 0 && renderCacheBytes t 0 = 0L) "and not as textures"
+    check (renderCacheDevice t 0 5 = 900 && renderCacheDevice t 1 5 = 0) "private key"
+    let use5 = warm { a with ClientResId = 77 }
+    check (planUpload t 0 [| use5 |] = RENDER_OK && planUpload t 1 [| use5 |] = RENDER_ERR_LEASE_MISS) "hit and foreign miss"
+    check (planUpload t 0 [| { use5 with Bind = RENDER_BIND_INDEX_BUFFER } |] = RENDER_ERR_BAD_BIND) "other role"
+    check (planUpload t 0 [| { use5 with Width = 96; ByteSize = 96 } |] = RENDER_ERR_BAD_DIMS) "other size"
+    for r in [a; cold 1 4 100] do
+        check (planUpload t 0 [| r |] = RENDER_ERR_BAD_HANDLE && renderCacheCommit t 0 r 901 = RENDER_ERR_BAD_HANDLE) "keys only go up"
+    check (renderCacheCommit t 0 (warm a) 901 = RENDER_ERR_BAD_HANDLE && renderCacheDevice t 0 5 = 900) "a live lease stays"
+
+    // Never read back or handed out.
+    for r, length in [use5, 0L; cold 1 6 100, 100L] do
+        let rcRead, _, _ = planFull t 0 [| r |] length 0 -1
+        let rcOut, _, _ = planFull t 0 [| r |] length -1 0
+        check (rcRead = RENDER_ERR_BAD_ARG && rcOut = RENDER_ERR_BAD_ARG) "no readback or export"
+
+    // One namespace with textures, live or within one submission.
+    commit t 0 (color 1 9 8 8) 902
+    check (plan t 0 [| color 1 5 8 8 |] = RENDER_ERR_BAD_BIND && renderCacheCommit t 0 (color 1 5 8 8) 903 = RENDER_ERR_BAD_BIND) "texture under a lease's key"
+    for r in [cold 1 9 100; warm (cold 1 9 100)] do
+        check (planUpload t 0 [| r |] = RENDER_ERR_BAD_BIND && renderCacheCommit t 0 r 903 = RENDER_ERR_BAD_BIND) "lease under a texture's key"
+    for second in [cold 2 10 64; warm (cold 2 10 64); coldAs RENDER_BIND_INDEX_BUFFER 2 10 64; color 2 10 8 8] do
+        check (planUpload t 0 [| cold 1 10 64; second |] = RENDER_ERR_BAD_HANDLE) "key named twice"
+        check (planUpload t 0 [| second; cold 1 10 64 |] <> RENDER_OK) "in either order"
+    check (planUpload t 0 [| use5; warm a |] = RENDER_ERR_BAD_HANDLE) "live key named twice"
+
+    // Release is exact, and its key is spent.
+    let released = ResizeArray<int>()
+    check (renderCacheRelease t 1 5 released.Add = RENDER_ERR_BAD_HANDLE && released.Count = 0) "foreign release"
+    check (renderCacheRelease t 0 5 released.Add = RENDER_OK && renderCacheRelease t 0 5 released.Add = RENDER_ERR_BAD_HANDLE) "release once"
+    check (Seq.toList released = [900] && renderCacheDevice t 0 9 = 902 && renderLeaseBytes t 0 = 0L) "released only the lease"
+    check (planUpload t 0 [| use5 |] = RENDER_ERR_LEASE_MISS && planUpload t 0 [| a |] = RENDER_ERR_BAD_HANDLE) "stale key"
+    check (planUpload t 1 [| cold 1 1 100 |] = RENDER_OK) "each client counts its own keys"
+    printfn "PASS: 23. geometry lease keys, shapes, grants and lifecycle"
+
+// 24. Uploads packed around new leases, and the lease quotas.
+do
+    let t = leasing 2
+    let index id key bytes = coldAs RENDER_BIND_INDEX_BUFFER id key bytes
+    let plain id bytes off = buffer id RENDER_BIND_CONSTANT_BUFFER bytes off bytes
+    let texture off = tex 4 RENDER_FMT_BGRA8_UNORM RENDER_BIND_SAMPLER_VIEW 8 8 off 256
+    let target = { color 5 1 8 8 with UploadOffset = 0 }
+    let mixed = [| plain 1 64 0; cold 2 1 100; target; texture 164; index 3 2 5000; plain 6 32 5420 |]
+    let rcOf rs length =
+        let rc, _, _ = planFull t 0 rs length -1 -1
+        rc
+    let rc, backed, slices = planFull t 0 mixed 5452L -1 -1
+    check (rc = RENDER_OK && slices = [| 0; 4096; -1; 8192; 12288; 20480 |] && backed = 24576L) "mixed uploads"
+    check (renderLeaseSourceOffset mixed 0 = 0 && renderLeaseSourceOffset mixed 1 = 64 && renderLeaseSourceOffset mixed 4 = 420) "source offsets"
+    check (rcOf mixed 6000L = RENDER_OK && rcOf mixed 5451L = RENDER_ERR_BAD_BOUNDS) "within the grant"
+    check (rcOf [| cold 1 1 100 |] 99L = RENDER_ERR_BAD_BOUNDS && rcOf [| cold 1 1 100 |] 0L = RENDER_ERR_BAD_ARG) "lease data within the grant"
+
+    // Any gap or overlap is refused, before or after the lease.
+    let patched i off = mixed |> Array.mapi (fun n r -> if n = i then { r with UploadOffset = off } else r)
+    for i, off in [0, 4; 3, 0; 3, 168; 5, 5416; 5, 5424] do
+        check (rcOf (patched i off) 6000L = RENDER_ERR_BAD_BOUNDS) "unpacked upload"
+    // Without a new lease, uploads may lie anywhere, as before.
+    check (rcOf [| plain 1 64 128; plain 2 64 0 |] 192L = RENDER_OK) "ordinary uploads in any order"
+    commitLease t 0 mixed.[1] 900
+    check (rcOf [| warm mixed.[1]; plain 1 64 128; plain 3 64 128 |] 192L = RENDER_OK) "also beside a live lease"
+
+    // Keys go up within one submission too, and a failed one spends none.
+    check (planUpload t 0 [| cold 1 4 64; index 2 3 64 |] = RENDER_ERR_BAD_HANDLE) "descending keys"
+    let pair = [| cold 1 3 64; index 2 4 64 |]
+    check (planUpload t 0 pair = RENDER_OK && planUpload t 0 pair = RENDER_OK) "retry after a failure"
+    for i in [0; 1] do
+        check (renderCacheCommit t 0 pair.[i] (901 + i) = RENDER_OK) "commit in order"
+    check (renderLeaseLive t 0 = 3 && renderCacheDevice t 0 4 = 902) "both live"
+    check (planUpload t 0 [| warm pair.[1]; warm pair.[0]; cold 3 5 64 |] = RENDER_OK) "live keys in any order"
+
+    // Slots.
+    for key = 5 to 9 do
+        commitLease t 0 (cold 1 key 64) (900 + key)
+    check (renderLeaseLive t 0 = RENDER_LEASE_CLIENT_SLOTS) "all slots"
+    check (planUpload t 0 [| cold 1 10 64 |] = RENDER_ERR_TABLE_FULL && renderCacheCommit t 0 (cold 1 10 64) 910 = RENDER_ERR_TABLE_FULL) "slot limit"
+    check (planUpload t 0 [| warm (cold 1 9 64) |] = RENDER_OK && plan t 0 [| color 1 10 8 8 |] = RENDER_OK) "live leases and textures still work"
+    check (renderCacheRelease t 0 7 ignore = RENDER_OK && planUpload t 0 [| cold 1 10 64 |] = RENDER_OK) "a release makes room"
+    check (planUpload t 0 [| cold 1 10 64; cold 2 11 64 |] = RENDER_ERR_TABLE_FULL) "new leases are counted together"
+
+    // Bytes, in whole pages.
+    let most = RENDER_GPU1_MAX_BUFFER_BYTES
+    check (planUpload t 1 [| for i in 1 .. 3 -> cold i i most |] = RENDER_OK) "exactly 12 MiB"
+    check (planUpload t 1 [| for i in 1 .. 4 -> cold i i (if i = 4 then 1 else most) |] = RENDER_ERR_TABLE_FULL) "one byte over"
+    commitLease t 1 (cold 1 1 most) 920
+    commitLease t 1 (cold 1 2 most) 921
+    commitLease t 1 (cold 1 3 (most - 4096)) 922
+    check (planUpload t 1 [| cold 1 4 4096 |] = RENDER_OK && planUpload t 1 [| cold 1 4 4097 |] = RENDER_ERR_TABLE_FULL) "last page"
+    check (renderCacheCommit t 1 (cold 1 4 4097) 923 = RENDER_ERR_TABLE_FULL && t.Clients.[1].LeaseHighKey = 3) "refused commit"
+    commitLease t 1 (cold 1 4 1) 923
+    check (renderLeaseBytes t 1 = int64 RENDER_LEASE_CLIENT_BYTES) "full"
+
+    // Lease data counts against the backing of its submission.
+    let side = RENDER_GPU1_MAX_SIDE
+    let rcBacked, _, _ = planFull t 0 [| { color 1 1 side side with UploadOffset = 0 }; cold 2 10 1 |] 1L 0 -1
+    check (rcBacked = RENDER_ERR_BAD_BOUNDS) "aggregate with readback"
+    printfn "PASS: 24. packed uploads around leases, and lease quotas"
+
+// 25. Expiry of leases with their client.
+do
+    let t = leasing 2
+    let released = ResizeArray<int>()
+    commitLease t 0 (cold 1 7 64) 900
+    commit t 0 (color 1 1 8 8) 901
+    commitLease t 1 (cold 1 7 64) 902
+
+    // Without the grant, no lease can be used, but all are still released.
+    t.Clients.[0].ContextGranted <- false
+    check (planUpload t 0 [| warm (cold 1 7 64) |] = RENDER_ERR_BAD_ARG && planUpload t 0 [| cold 1 8 64 |] = RENDER_ERR_BAD_ARG) "revoked"
+    renderRetireClient t 0 ignore |> ignore
+    check (renderCacheDevice t 0 7 = 0 && renderCacheRelease t 0 7 released.Add = RENDER_ERR_RETIRED) "retired keys are dead"
+    check (renderCacheCommit t 0 (cold 1 8 64) 903 = RENDER_ERR_RETIRED && renderResetClient t 0 = RENDER_ERR_BAD_ARG) "no commit or reset"
+    check (renderCacheDrop t 0 released.Add = 2 && renderCacheDrop t 0 released.Add = 0) "drop both kinds once"
+    check (List.sort (List.ofSeq released) = [900; 901]) "each device resource released exactly once"
+
+    // A lease alone blocks a reset too.
+    renderRetireClient t 1 ignore |> ignore
+    check (renderCacheLive t 1 = 0 && renderResetClient t 1 = RENDER_ERR_BAD_ARG) "no reset while a lease remains"
+
+    // The next connection has no leases and no grant, and earlier keys stay spent.
+    check (renderResetClient t 0 = RENDER_OK && renderLeaseLive t 0 = 0) "reset"
+    check (planUpload t 0 [| cold 1 8 64 |] = RENDER_ERR_BAD_ARG) "no inherited grant"
+    check (renderGrantContext t 0 = RENDER_OK && planUpload t 0 [| warm (cold 1 7 64) |] = RENDER_ERR_LEASE_MISS) "no inherited lease"
+    check (planUpload t 0 [| cold 1 7 64 |] = RENDER_ERR_BAD_HANDLE && planUpload t 0 [| cold 1 8 64 |] = RENDER_OK) "keys keep going up"
+    check (planUpload (leasing 1) 0 [| cold 1 1 64 |] = RENDER_OK) "a new table starts afresh"
+    check (renderLeaseLive t -1 = 0 && renderLeaseBytes t 2 = 0L && renderCacheDrop t 2 ignore = 0) "bad client"
+    printfn "PASS: 25. lease revocation, retirement and reset"
+
+// 26. Commands may only read leases, as vertices or indices.
+do
+    let both = RENDER_BIND_RENDER_TARGET ||| RENDER_BIND_SAMPLER_VIEW
+    let vertex, indexed, ordinary = 1, 2, 3
+    let vertices id = set VIRGL_CCMD_SET_VERTEX_BUFFERS [| 16; 0; id |]
+    let indices id = set VIRGL_CCMD_SET_INDEX_BUFFER [| id; 2; 0 |]
+    let uniforms id = set VIRGL_CCMD_SET_UNIFORM_BUFFER [| 0; 0; 0; 16; id |]
+    let inlineWrite id = set VIRGL_CCMD_RESOURCE_INLINE_WRITE [| id; 0; 0; 0; 0; 0; 0; 0; 1; 1; 1; 0 |]
+    for state in [id; warm] do
+        let resources =
+            [| state (cold vertex 1 64)
+               state (coldAs RENDER_BIND_INDEX_BUFFER indexed 2 64)
+               buffer ordinary RENDER_BIND_VERTEX_BUFFER 64 0 0
+               tex 4 RENDER_FMT_BGRA8_UNORM both 8 8 0 0
+               buffer 5 RENDER_BIND_CONSTANT_BUFFER 64 0 0 |]
+        let run words =
+            let out = Array.zeroCreate<int> (Array.length words)
+            renderValidateAndRewriteStream words resources [| 901; 902; 903; 904; 905 |] out, out
+        let accepts label words expected = check (run words = (RENDER_OK, expected)) label
+        accepts "leased vertices" (vertices vertex) (vertices 901)
+        accepts "leased indices" (indices indexed) (indices 902)
+        accepts "indices packed with vertices" (indices vertex) (indices 901)
+        accepts "leased and ordinary vertices" (set VIRGL_CCMD_SET_VERTEX_BUFFERS [| 16; 0; vertex; 16; 0; ordinary |])
+            (set VIRGL_CCMD_SET_VERTEX_BUFFERS [| 16; 0; 901; 16; 0; 903 |])
+        check (fst (run (vertices indexed)) = RENDER_ERR_BAD_BIND) "leased indices as vertices"
+        for lease in [vertex; indexed] do
+            for words in [ surfaceOf 1 lease; viewOf 1 lease; uniforms lease; inlineWrite lease
+                           copyOf lease ordinary 0 0 8 1; copyOf ordinary lease 0 0 8 1; copyOf lease 4 0 0 8 1
+                           renderImageBlit 4 1 lease 1 0 0 0 0 8 8; renderImageBlit lease 1 4 1 0 0 0 0 8 8 ] do
+                check (fst (run words) = RENDER_ERR_BAD_BIND) "lease written, or read in another way"
+
+        // Ordinary buffers keep their policy, and no device ID can be named.
+        accepts "ordinary uniforms" (uniforms 5) (uniforms 905)
+        accepts "ordinary inline write" (inlineWrite ordinary) (inlineWrite 903)
+        accepts "ordinary indices" (indices ordinary) (indices 903)
+        accepts "ordinary copy" (copyOf ordinary 5 0 0 8 1) (copyOf 903 905 0 0 8 1)
+        check (fst (run (vertices 901)) = RENDER_ERR_BAD_HANDLE) "raw device ID"
+    printfn "PASS: 26. read-only use of leased geometry"
 
 printfn "ALL GPU RENDER SEAM CHECKS PASS"

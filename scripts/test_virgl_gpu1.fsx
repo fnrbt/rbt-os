@@ -359,6 +359,14 @@ type Scene(format: TextureFormat, width: int, height: int, depthFormat: TextureF
                yield! (if format = BGRA8Unorm then [|b;g;r;255uy|] else [|r;g;b;255uy|]) |]
     member _.Flat vertices = draw flat Option.None vertices
     member _.Tested vertices = draw tested Option.None vertices
+    /// As Flat, but with vertices from the start of a buffer, and `count` 32-bit
+    /// indices at `offset` in the same buffer.
+    member _.Indexed(buffer: GpuBuffer, offset: uint64, count: uint32) =
+        fun (pass: IGpuRenderPass) ->
+            pass.SetPipeline flat
+            pass.SetVertexBuffer(0u,buffer,0UL)
+            pass.SetIndexBuffer(buffer,IndexFormat.Uint32,offset)
+            pass.DrawIndexed(count,1u,0u,0,0u)
     /// As Flat, but the color's bits cross to the fragment shader as integers,
     /// which are not interpolated: each triangle has its first vertex's color.
     member _.IntegerVarying topology vertices =
@@ -696,6 +704,51 @@ let renderToTexture format = withRenderer (fun () ->
     s.Expect("sampled after a change", after, fun x _ -> if x < 8 then yellow else blue)
     s.Expect("sampled after rejections", unchanged, fun x _ -> if x < 8 then yellow else blue)
     printfn "PASS: Gpu/1 %A rendered textures sampled across passes and submissions" format)
+
+// GEOMETRY-LEASES: one buffer of vertices and indices is uploaded by the first draw
+// after each change, reused by later submissions, and released with the buffer.
+let geometryLeases format = withRenderer (fun () ->
+    let s = Scene(format,16,16,Depth32Float,Gpu1Transport(submitImage, submit, releaseTexture, true))
+    let target, view = s.Texture(format,attachment)
+    let rectA, rectB = (1,2,6,5), (8,3,15,13)
+    // Both quads' vertices are always present; the indices select one.
+    let vertices = Array.append (s.Quad rectA 0.f (solid red)) (s.Quad rectB 0.f (solid green))
+    let indexOffset = vertices.Length*4
+    let indexBytes first =
+        let bytes = Array.zeroCreate<byte> 24
+        Buffer.BlockCopy([|0u;1u;2u;0u;2u;5u|] |> Array.map ((+) first),0,bytes,0,24)
+        bytes
+    let bytes = Array.append (Array.zeroCreate<byte> indexOffset) (indexBytes 0u)
+    Buffer.BlockCopy(vertices,0,bytes,0,indexOffset)
+    let packed = s.Gpu.CreateBuffer { Label="geometry"; Size=uint64 bytes.Length
+                                      Usage=BufferUsage.Vertex ||| BufferUsage.Index ||| BufferUsage.CopyDst }
+    s.Gpu.WriteBuffer(packed,0UL,bytes)
+
+    // Each upload must be of the whole buffer.
+    let show label uploads =
+        let writes, size = vertexUploadWrites, vertexUploadBytes
+        s.Submit [s.Pass(view, Some blue, Option.None, [s.Indexed(packed, uint64 indexOffset, 6u)])]
+        let actual = vertexUploadWrites-writes, vertexUploadBytes-size
+        let wanted = uploads, int64 (uploads*bytes.Length)
+        if actual <> wanted then failwithf "%s, %A: expected (uploads, bytes) %A, got %A" label format wanted actual
+        if liveLeases () <> 1 then failwithf "%s, %A: expected one buffer lease, got %d" label format (liveLeases ())
+        s.Export target
+    let first = show "first indexed draw" 1
+    let warm = show "warm indexed draw" 0
+    s.Gpu.WriteBuffer(packed, uint64 indexOffset, indexBytes 6u)
+    let changed = show "changed indices" 1
+    let changedWarm = show "warm changed indices" 0
+    s.Gpu.DestroyBuffer packed
+    if liveLeases () <> 0 then failwithf "Destroying a buffer left %d leases" (liveLeases ())
+    s.Dispose()
+
+    // Images from before the change must not have changed with it.
+    let only (x0,y0,x1,y1) color x y = if x >= x0 && x < x1 && y >= y0 && y < y1 then color else blue
+    s.Expect("first indexed draw", first, only rectA red)
+    s.Expect("warm indexed draw", warm, only rectA red)
+    s.Expect("changed indices", changed, only rectB green)
+    s.Expect("warm changed indices", changedWarm, only rectB green)
+    printfn "PASS: Gpu/1 %A leased indexed geometry: warm reuse, partial index write, release" format)
 
 let uploads format = withRenderer (fun () ->
     let s = Scene(format,16,16)
@@ -1357,6 +1410,7 @@ try
         depthStencil format
         firstProvokingVertex format
         renderToTexture format
+        geometryLeases format
         uploads format
         explicitReadback format
         twoTargets format

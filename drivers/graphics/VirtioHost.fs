@@ -175,6 +175,7 @@ let private vgpuPrepare operation a b c d e f =
             let second = kRd32 cmd 28<bytes>
             let mutable valid = vgpuControlLive
             if op = 0x106 then valid <- valid && id = a && second = 1 && kRd32 cmd 40<bytes> = b
+            elif op = 0x107 then valid <- valid && id = a && second = 0
             elif op = 0x102 || op = 0x202 || op = 0x203 || op = 0x208 || op = 0x209 then
                 valid <- valid && id = a && (op <> 0x208 || kRd64 cmd 32<bytes> = 0L)
             elif op = 0x101 then valid <- valid && id = a && second = 1 && kRd32 cmd 32<bytes> = b && kRd32 cmd 36<bytes> = c
@@ -530,6 +531,11 @@ let private vgpu3dFinish size =
     if status <> vgpuOk then vgpuReportFailure "3D command" status
     status = vgpuOk
 
+// Only the host sends this, never at the driver's request. True = the device has
+// confirmed, behind a fence, that it no longer uses the resource's guest pages.
+let private vgpuDetachBacking resource =
+    vgpu3dFinish (vgpuPrepare V.detachBacking resource 0 0 0 0 0)
+
 let private vgpu3dCreateContext context init =
     vgpu3dFinish (vgpuPrepare V.createContext context init 0 0 0 0)
 
@@ -706,10 +712,10 @@ let private vgpuCopyGrant upload buf start staging (bytes: int<bytes>) =
         else kCopy client device (count * 1<bytes>)
         pos <- pos + count
 
-// Host textures behind persistent Gpu/1 attachments. The seam that maps keys to
-// them dies with its proc, so record each device ID in raw memory as well, in
-// the page of retained images below, after its 32 records. Every change happens
-// under vgpuLock.
+// Host textures behind persistent Gpu/1 attachments, and the immutable vertex and
+// index buffers behind geometry leases. The seam that maps keys to them dies with
+// its proc, so record each device ID in raw memory as well, in the page of retained
+// images below, after its 32 records. Every change happens under vgpuLock.
 //   record: 0 device ID (0 = free, -1 = release failed, never reuse the record),
 //           4 owner (-1 = expired, not yet released)
 let private vgpuCacheOff = vgpuExportOff + 2112<bytes> // 64 + 32 * 64
@@ -821,7 +827,8 @@ let private vgpuBufferPick (resources: RenderUser3dResource[]) (sliceOff: int[])
     if backed <> 1 then -1
     else
         let r = resources.[found]
-        if r.Target = RENDER_TARGET_BUFFER && r.Bind &&& RENDER_BIND_VERTEX_BUFFER <> 0 &&
+        // A negative offset is a lease, which has a resource of its own.
+        if r.Target = RENDER_TARGET_BUFFER && r.UploadOffset >= 0 && r.Bind &&& RENDER_BIND_VERTEX_BUFFER <> 0 &&
            r.Width = r.ByteSize && r.UploadBytes = r.ByteSize && r.ByteSize <= RENDER_GPU1_MAX_BUFFER_BYTES then found
         else -1
 
@@ -858,6 +865,42 @@ let private vgpuBufferRelease context =
         kWr32 r 0<bytes> (-1)
         vgpuVirgl <- false
         false
+
+// The guest pages of the one submission whose teardown the device did not confirm.
+// That failure stops VirGL for good, so there is never a second one. No context's
+// buffer record names these pages. Only vgpuFreeAfterReset may free them.
+let mutable private vgpuQuarantineBacking : KPtr = kptrNull
+let mutable private vgpuQuarantinePages = 0<pages>
+
+// `pages` counts only what the submission itself still owns: 0 if a context's buffer
+// record has taken the backing.
+let private vgpuQuarantine (backing: KPtr) (pages: int<pages>) =
+    // Never lose the first pages. Others would just stay allocated.
+    if pages > 0<pages> && kIsNull vgpuQuarantineBacking then
+        vgpuQuarantineBacking <- backing
+        vgpuQuarantinePages <- pages
+
+// Only after the device has acknowledged a reset: it then has no context, no resource
+// and no use for guest pages. Free those that the 3D records and a failed submission
+// still own, and the command page with the records. Context serials and device IDs go
+// on counting, so nothing from before the reset can name anything after it.
+let private vgpuFreeAfterReset () =
+    vgpuDesktopState <- 0
+    vgpuDesktopBound <- 0
+    vgpuContextCount <- 0
+    if not (kIsNull vgpuQuarantineBacking) then
+        let backing = vgpuQuarantineBacking
+        let pages = vgpuQuarantinePages
+        vgpuQuarantineBacking <- kptrNull
+        vgpuQuarantinePages <- 0<pages>
+        pageFreeContiguousK backing pages
+    if not (kIsNull vgpuCmdBuf) then
+        for context = V.firstContext to V.firstContext + V.contextSlots - 1 do
+            let r = vgpuBufferRec context
+            if kRd32 r 0<bytes> <> 0 then
+                pageFreeContiguousK (kRdPtr r 16<bytes>) (vgpuBufferPages (kRd32 r 4<bytes>))
+        pageFreeContiguousK vgpuCmdBuf vgpuCmdBufPages
+        vgpuCmdBuf <- kptrNull
 
 // Take the buffer out of a context that lives on. After a failure the caller must
 // close the context, which releases a buffer that is still attached.
@@ -916,6 +959,40 @@ let private vgpuCacheRetire (id: int) : unit =
         let i = vgpuCacheFind id
         if i >= 0 then kWr32 (vgpuCacheRec i) 4<bytes> (-1)
 
+// An immutable vertex or index buffer named by a key. Its first submission uploads
+// all of it and detaches its guest pages; later ones upload nothing.
+let private vgpuIsLease (r: RenderUser3dResource) = r.Target = RENDER_TARGET_BUFFER && r.UploadOffset < 0
+
+// Check planned leases against the raw records, before any table changes. A key
+// whose resource is gone, or is not this proc's, is a miss, and stays as it is.
+let private vgpuLeaseCheck (seam: RenderTable) (client: int) (resources: RenderUser3dResource[]) : int =
+    let mutable rc = RENDER_OK
+    for i = 0 to resources.Length - 1 do
+        let r = resources.[i]
+        if rc = RENDER_OK && vgpuIsLease r then
+            let key = renderCacheKey r
+            let device = renderCacheDevice seam client key
+            if key = 0 || not seam.Clients.[client].ContextGranted then rc <- RENDER_ERR_BAD_ARG
+            elif r.UploadBytes = 0 then
+                let slot = vgpuCacheFind device
+                if slot < 0 || kRd32 (vgpuCacheRec slot) 4<bytes> <> bufMe () then rc <- RENDER_ERR_LEASE_MISS
+            elif device <> 0 then rc <- RENDER_ERR_BAD_HANDLE
+            elif r.UploadBytes <> r.ByteSize || renderLeaseSourceOffset resources i < 0 then rc <- RENDER_ERR_BAD_BOUNDS
+    rc
+
+// Unref a lease that may still have guest pages, and settle its record here, so
+// that the reaper never sees it. False = the device may still use the pages: the
+// caller must not free them, and the record is lost.
+let private vgpuLeaseAbandon id =
+    let freed = vgpuReleaseResource id kptrNull 0<pages>
+    let slot = vgpuCacheFind id
+    if slot >= 0 then
+        if freed then
+            kWr32 (vgpuCacheContext slot) 0<bytes> 0
+            kWr32 (vgpuCacheRec slot) 4<bytes> 0
+        kWr32 (vgpuCacheRec slot) 0<bytes> (if freed then 0 else -1)
+    freed
+
 let private vgpuRetireRelease (info: RenderReleaseInfo) =
     if info.DeviceId <> 0 && info.HadPendingDma then
         putS "[VIRGL] retired resource with pending DMA id="
@@ -940,7 +1017,7 @@ let vgpuRetireRenderClient (seam: RenderTable) (client: int) =
 // Render targets kept alive on the host GPU after their submission. They have
 // no guest backing, so there is never DMA memory to pin or to free early. The
 // table is raw memory shared by all procs; every change happens under vgpuLock.
-//   header: 0 last session (i64), 8 last serial (i64), 16 device IDs issued
+//   header: 0 last session (i64), 8 last serial (i64)
 //   record: 0 state, 4 buffer, 8 serial (i64), 16 session (i64), 24 ticket,
 //           28 device ID, 32 VirGL format, 36 width, 40 height, 44 owner
 // A serial names one retained image forever. It is also stamped into the
@@ -965,12 +1042,15 @@ let private vgpuExportNext (off: int<bytes>) =
     next
 
 // A device ID that no other resource ever had, or 0 when they are used up. It
-// is spent even if the resource is never created.
+// is spent even if the resource is never created. The count is not in the table,
+// which a device reset clears: a key from before it must not name a new resource.
+let mutable private vgpuExportIssued = 0
+
 let private vgpuExportNextDevice () =
-    let issued = kRd32 (vgpuExportTable ()) 16<bytes>
+    let issued = vgpuExportIssued
     if issued >= vgpuExportIds then 0
     else
-        kWr32 (vgpuExportTable ()) 16<bytes> (issued + 1)
+        vgpuExportIssued <- issued + 1
         vgpuExportFirstId + issued
 
 let private vgpuExportStamp buf =
@@ -1145,6 +1225,8 @@ let private vgpuImageLookupLocked (buf: int) : struct (int * int * int * int) =
 // buffer to per-client driver-owned device IDs. Returns RENDER_OK (0) or negative RENDER_ERR_*.
 // A descriptor naming a persistent key binds that texture instead of a new one. A key's first
 // submission creates and zeroes it, and keeps it only if that whole submission succeeds.
+// A geometry lease is a buffer with such a key. Its first submission uploads all of it and
+// detaches its guest pages before the client's stream runs, instead of zeroing it.
 // A client with ContextGranted runs in a host context of its own, which outlives every
 // successful submission and no failed one. All others get a new context each time.
 // That context also keeps the last vertex buffer that was its submission's only backed
@@ -1174,13 +1256,14 @@ let private vgpuSubmitUser3dForUnlocked
         if err = RENDER_OK && readbackResIdx >= 0 then
             if readbackBuf = 0 || bufRefs readbackBuf < 1 then err <- RENDER_ERR_BAD_ARG
             elif rbLen < resources.[readbackResIdx].ByteSize then err <- RENDER_ERR_BAD_BOUNDS
+        if err = RENDER_OK then err <- vgpuLeaseCheck seam client resources
         let mutable valid = err = RENDER_OK
         if not valid then err
         else
             let handles = Array.create nRes -1
             let deviceIds = Array.create nRes 0
-            // Persistent textures: any key, a key's first use, and whether that
-            // first use has a host resource yet.
+            // Persistent textures and leases: any key, a key's first use, and whether
+            // that first use has a host resource that a failure must expire.
             let cached = Array.create nRes false
             let fresh = Array.create nRes false
             let made = Array.create nRes false
@@ -1309,6 +1392,9 @@ let private vgpuSubmitUser3dForUnlocked
                         let mutable submitted = false
                         let mutable copied = false
                         let mutable detached = true
+                        // The new lease that may have guest pages, or -1. Each one
+                        // loses them before the next resource is created.
+                        let mutable leaseBacked = -1
                         let mutable activeFence = 0L
                         let mutable activeHandle = -1
                         let mutable kept = false
@@ -1335,8 +1421,10 @@ let private vgpuSubmitUser3dForUnlocked
                                 context <- false
                                 success <- closed
                             elif op = V.release && not context && idx < created && idx = created - 1 then
-                                // A persistent texture outlives this submission, or is
-                                // expired below. It never had any backing to detach.
+                                // A persistent texture or a lease outlives this submission,
+                                // or is expired below. It has no backing, except a lease
+                                // whose upload or detach failed: that one goes now, before
+                                // the pages do.
                                 // Take any other, except the context's own buffer, out of a
                                 // kept context first. If that fails, destroying the context
                                 // detaches it as well.
@@ -1346,7 +1434,11 @@ let private vgpuSubmitUser3dForUnlocked
                                     held <- false
                                     closed <- vgpuContextClose contextId
                                     loose <- closed
-                                if cached.[idx] then success <- true
+                                if idx = leaseBacked then
+                                    success <- vgpuLeaseAbandon deviceIds.[idx]
+                                    made.[idx] <- false // released or lost, not to be reaped
+                                    if success then leaseBacked <- -1
+                                elif cached.[idx] then success <- true
                                 // The buffer stays with its context, or went with it.
                                 elif idx = slotted then success <- held || vgpuBufferHeld contextId = 0
                                 elif not loose then success <- false
@@ -1381,6 +1473,8 @@ let private vgpuSubmitUser3dForUnlocked
                                     vgpuCall V.arg grants |> ignore
                             elif op = V.attach && idx = ready && idx < created && not attached && sliceOff.[idx] >= 0 then
                                 let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
+                                // Even a failed command may have attached them.
+                                if cached.[idx] then leaseBacked <- idx
                                 attached <-
                                     (reused && idx = slotted) ||
                                     vgpuAttach deviceIds.[idx] ptr (resources.[idx].ByteSize * 1<bytes>)
@@ -1400,28 +1494,37 @@ let private vgpuSubmitUser3dForUnlocked
                                 if bound && resources.[idx].UploadBytes = 0 then ready <- ready + 1
                             elif op = V.upload && idx = ready && bound && attached && idx < created && resources.[idx].UploadBytes > 0 then
                                 let r = resources.[idx]
+                                // A lease's own offset is its key, not a place in the grant.
+                                let source =
+                                    if vgpuIsLease r then renderLeaseSourceOffset resources idx else r.UploadOffset
                                 let upReq =
                                     { Handle = handles.[idx]
                                       Offset = 0
                                       Length = r.UploadBytes
-                                      SrcBytes = uploadLen - r.UploadOffset
+                                      SrcBytes = uploadLen - source
                                       RowStride = if r.Target = RENDER_TARGET_BUFFER then r.UploadBytes else r.Width * 4
                                       Width = if r.Target = RENDER_TARGET_BUFFER then r.UploadBytes else r.Width
                                       Height = if r.Target = RENDER_TARGET_BUFFER then 1 else r.Height }
-                                if renderBeginUpload seam client upReq = RENDER_OK then
+                                if source >= 0 && renderBeginUpload seam client upReq = RENDER_OK then
                                     let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
-                                    vgpuCopyGrant true uploadBuf r.UploadOffset ptr (r.UploadBytes * 1<bytes>)
+                                    vgpuCopyGrant true uploadBuf source ptr (r.UploadBytes * 1<bytes>)
                                     success <- vgpu3dTransferBox V.upload contextId deviceIds.[idx] r.Target r.Width r.Height r.UploadBytes
                                     renderEndUpload seam client handles.[idx] |> ignore
+                                    if success && idx = leaseBacked then
+                                        success <- vgpuDetachBacking deviceIds.[idx]
+                                        if success then
+                                            leaseBacked <- -1
+                                            attached <- false
                                     if success then ready <- ready + 1
                             elif action = V.command V.submit && ready = nRes && not submitted then
                                 // New textures that will outlive this submission must not
                                 // show another client's old memory. In a kept context the
                                 // clear leads the client's own command if both fit in one.
                                 // Otherwise it is fenced by itself, before that command.
+                                // A lease was uploaded in full instead.
                                 let mutable cleared = true
                                 for n = 0 to nRes - 1 do
-                                    if cleared && (n = outputIdx || fresh.[n]) then
+                                    if cleared && (n = outputIdx || (fresh.[n] && not (vgpuIsLease resources.[n]))) then
                                         let clear = renderInitialClear deviceIds.[n] resources.[n].Format
                                         if retained && clear.Length + stream.Length <= RENDER_MAX_SUBMIT_BYTES / 4 then
                                             stream <- vgpuPrepend clear stream
@@ -1451,16 +1554,19 @@ let private vgpuSubmitUser3dForUnlocked
                             if not success then failed <- true
                             if vgpuControlLive then action <- vgpuCall V.resume (if success then vgpuOk else 0)
                         if context || created <> 0 || D.kind action <> 0 then vgpuFault () |> ignore
+                        detached <- detached && leaseBacked < 0
                         if detached && created = 0 then
                             if pages > 0<pages> then pageFreeContiguousK backing pages
                             if activeFence <> 0L && activeHandle >= 0 then
                                 renderReleaseFence seam client activeHandle activeFence |> ignore
                             destroyHandles ()
                         else
+                            // The device may still use the pages: keep them until a reset.
+                            vgpuQuarantine backing pages
                             vgpuRetireRenderClient seam client |> ignore
                         if not closed || not detached then vgpuVirgl <- false
                         let mutable complete =
-                            vgpuControlLive && not failed && closed && submitted && (copied || readbackResIdx < 0) &&
+                            vgpuControlLive && not failed && closed && detached && submitted && (copied || readbackResIdx < 0) &&
                             action = D.finish 1 && (outputIdx < 0 || kept)
                         // The plan reserved room for all of these. Keys that were live
                         // before a failed submission stay live.
@@ -1600,9 +1706,9 @@ let vgpuCancelImageFor (seam: RenderTable) (ticket: int) : unit =
         vgpuExportReapLocked ()
     vgpuUnlock ()
 
-// Expire one persistent texture of client 0. Every submission was fenced, so
-// nothing is using it, and exported images are copies. The key may be reused at
-// once, and then names a new, zeroed texture.
+// Expire one persistent texture or geometry lease of client 0. Every submission was
+// fenced, so nothing is using it, and exported images are copies. A texture's key may
+// be reused at once, and then names a new, zeroed texture. A lease's key may not.
 let vgpuReleaseTexture (seam: RenderTable) (key: int) : int =
     vgpuLock ()
     let rc = renderCacheRelease seam 0 key vgpuCacheRetire
@@ -1618,7 +1724,7 @@ let vgpuDropImages (seam: RenderTable) : unit =
     let mutable contexts = false
     for client = 0 to seam.Clients.Length - 1 do
         let conn = seam.Clients.[client]
-        cached <- cached + renderCacheLive seam client
+        cached <- cached + renderCacheLive seam client + renderLeaseLive seam client
         if conn.ContextGranted || conn.ContextId <> 0 then contexts <- true
     if seam.ImageSession > 0L || cached > 0 || contexts then
         vgpuLock ()
@@ -1794,10 +1900,6 @@ let private vgpuReleaseFailedSetup (qSize: int) (fb: KPtr) (fbPages: int<pages>)
         cpuPause ()
     // Do not recycle DMA memory until the device acknowledges reset.
     if cfg.deviceStatus = 0uy then
-        // Reset destroyed every context. Serials go on, so no old one matches.
-        vgpuDesktopState <- 0
-        vgpuDesktopBound <- 0
-        vgpuContextCount <- 0
         if vgpuWake <> 0<irqwait> then
             msixMaskEntry (bdfOf gpuPciBus gpuPciDev gpuPciFunc) 0 true
             isrWakeStub (irqWaitVector vgpuWake) (rtIrqCounter vgpuWake)
@@ -1810,13 +1912,7 @@ let private vgpuReleaseFailedSetup (qSize: int) (fb: KPtr) (fbPages: int<pages>)
             let ring = vqGetK vgpuQI vqfDescBase
             kZero (vqCtxK vgpuQI) vqCtxStride
             pageFreeContiguousK ring (vqPages qSize (vqUsedOff qSize))
-        if vgpuCmdBuf <> kptrNull then
-            for context = V.firstContext to V.firstContext + V.contextSlots - 1 do
-                let r = vgpuBufferRec context
-                if kRd32 r 0<bytes> <> 0 then
-                    pageFreeContiguousK (kRdPtr r 16<bytes>) (vgpuBufferPages (kRd32 r 4<bytes>))
-            pageFreeContiguousK vgpuCmdBuf vgpuCmdBufPages
-            vgpuCmdBuf <- kptrNull
+        vgpuFreeAfterReset ()
     else
         putS "[GPU-V] Reset did not complete; retaining DMA memory\n"
 

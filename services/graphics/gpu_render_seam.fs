@@ -78,6 +78,13 @@ let RENDER_SCENE_MAX_BYTES = 8 * 1024 * 1024
 let RENDER_CACHE_SLOTS = 64
 let RENDER_CACHE_MAX_BYTES = 256 * 1024 * 1024
 
+// Immutable geometry leases, whose bytes are counted in whole pages: the limits of
+// one granted client, and those that the PAL enforces over all of them.
+let RENDER_LEASE_CLIENT_SLOTS = 8
+let RENDER_LEASE_CLIENT_BYTES = 12 * 1024 * 1024
+let RENDER_LEASE_SLOTS = 64
+let RENDER_LEASE_MAX_BYTES = 16 * 1024 * 1024
+
 // Real VirGL3D context command opcodes (virgl_protocol.h).
 let VIRGL_CCMD_NOP = 0
 let VIRGL_CCMD_CREATE_OBJECT = 1
@@ -143,6 +150,9 @@ let RENDER_ERR_GEN_EXHAUSTED = -12
 let RENDER_ERR_BAD_STREAM = -13
 let RENDER_ERR_BAD_OPCODE = -14
 let RENDER_ERR_BAD_OBJECT = -15
+// The named geometry lease is not live: create it again under a new key. (-16 is
+// HW_ERR_UNSUPPORTED. The hardware seam below has its own meaning for -17.)
+let RENDER_ERR_LEASE_MISS = -17
 
 [<Struct>]
 type RenderUser3dResource = {
@@ -211,8 +221,9 @@ type RenderResourceSlot = {
     mutable AcquireFence: int64
 }
 
-// One persistent attachment, named by the client's own key (0 = free slot).
-// Only a completed submission fills a slot, so its contents are initialized.
+// One persistent attachment or geometry lease, named by the client's own key
+// (0 = free slot). Only a completed submission fills a slot, so its contents are
+// initialized.
 type RenderCacheSlot = {
     mutable CacheKey: int
     mutable CacheDevice: int
@@ -234,6 +245,11 @@ type RenderClientTable = {
     mutable Retired: bool
     // Empty unless renderGrantCache was called: no grant, no persistence.
     mutable Cache: RenderCacheSlot[]
+    // Geometry leases. Empty until renderGrantContext, and usable only while it holds.
+    mutable LeaseSlots: RenderCacheSlot[]
+    // The highest lease key ever committed. Like slot generations, it never goes
+    // back, so a stale key cannot name newer bytes.
+    mutable LeaseHighKey: int
     // Set only by renderGrantContext: without it, every submission has its own context.
     mutable ContextGranted: bool
     // The live device context, 0 = none. Set only by the driver, which must destroy
@@ -285,6 +301,8 @@ let renderTableCreate (clientCount: int) =
         Array.init count (fun _ ->
             { Retired = false
               Cache = [||]
+              LeaseSlots = [||]
+              LeaseHighKey = 0
               ContextGranted = false
               ContextSerial = 0L
               ContextId = 0
@@ -492,17 +510,38 @@ let renderCreateGpu1 (table: RenderTable) (client: int) (req: RenderCreateReq) (
     renderCreateWith renderValidateGpu1Create table client req backingRef
 
 // ============================================================================
-// Persistent Gpu/1 attachments.
+// Persistent Gpu/1 attachments and geometry leases.
 //
-// A descriptor with UploadBytes = 0 and UploadOffset = -key (key 1..INT_MAX)
-// names a GPU-only texture that outlives its submission. Keys belong to one
-// client of one table and never reach the device. Device IDs are the driver's.
+// A texture descriptor with UploadBytes = 0 and UploadOffset = -key (key
+// 1..INT_MAX) names a GPU-only texture that outlives its submission. Keys belong
+// to one client of one table and never reach the device. Device IDs are the
+// driver's.
+//
+// A buffer descriptor with UploadOffset = -key names a geometry lease: a vertex
+// or index buffer that is written once, by the submission that creates it, and
+// only read after that. With UploadBytes = ByteSize it creates the lease under a
+// key above all earlier ones; with UploadBytes = 0 it uses a live one, and a miss
+// is an error. Both kinds share one key namespace.
+//
+// The offset field of a new lease holds its key, so its data follows that of the
+// resources before it: in such a submission all uploads are packed in order.
 // ============================================================================
 
 // The key named by a descriptor, or 0. INT_MIN has no positive counterpart.
 let renderCacheKey (r: RenderUser3dResource) =
-    if r.UploadBytes = 0 && r.UploadOffset < 0 && r.UploadOffset <> 0x80000000 then -r.UploadOffset
+    if r.UploadOffset < 0 && r.UploadOffset <> 0x80000000 &&
+       (r.UploadBytes = 0 || r.Target = RENDER_TARGET_BUFFER) then -r.UploadOffset
     else 0
+
+let private renderCacheSlots (count: int) =
+    Array.init count (fun _ ->
+        { CacheKey = 0
+          CacheDevice = 0
+          CacheFormat = 0
+          CacheBind = 0
+          CacheWidth = 0
+          CacheHeight = 0
+          CacheBytes = 0 })
 
 let renderGrantCache (table: RenderTable) (client: int) =
     if not (renderClientValid table client) then RENDER_ERR_BAD_CLIENT
@@ -510,20 +549,12 @@ let renderGrantCache (table: RenderTable) (client: int) =
         let conn = table.Clients.[client]
         if conn.Retired then RENDER_ERR_RETIRED
         else
-            if conn.Cache.Length = 0 then
-                conn.Cache <-
-                    Array.init RENDER_CACHE_SLOTS (fun _ ->
-                        { CacheKey = 0
-                          CacheDevice = 0
-                          CacheFormat = 0
-                          CacheBind = 0
-                          CacheWidth = 0
-                          CacheHeight = 0
-                          CacheBytes = 0 })
+            if conn.Cache.Length = 0 then conn.Cache <- renderCacheSlots RENDER_CACHE_SLOTS
             RENDER_OK
 
-// Let the driver keep one VirGL context for this client between submissions. Only
-// for clients that already hold the persistent texture grant.
+// Let the driver keep one VirGL context for this client between submissions, and
+// let the client lease geometry. Only for clients that already hold the persistent
+// texture grant.
 let renderGrantContext (table: RenderTable) (client: int) : int =
     if not (renderClientValid table client) then RENDER_ERR_BAD_CLIENT
     else
@@ -531,6 +562,7 @@ let renderGrantContext (table: RenderTable) (client: int) : int =
         if conn.Retired then RENDER_ERR_RETIRED
         elif conn.Cache.Length = 0 then RENDER_ERR_BAD_ARG
         else
+            if conn.LeaseSlots.Length = 0 then conn.LeaseSlots <- renderCacheSlots RENDER_LEASE_CLIENT_SLOTS
             conn.ContextGranted <- true
             RENDER_OK
 
@@ -559,30 +591,87 @@ let renderCacheBytes (table: RenderTable) (client: int) =
             if cache.[i].CacheKey <> 0 then bytes <- bytes + int64 cache.[i].CacheBytes
     bytes
 
-// Driver-private device ID of a live key, or 0.
+// What a lease of byteSize bytes counts against the lease limits: whole pages.
+let renderLeaseCharge (byteSize: int) : int =
+    if byteSize < 1 then 0
+    elif byteSize > 0x7FFFF000 then 0x7FFFFFFF // over every limit, and no overflow
+    else (byteSize + 4095) &&& ~~~4095
+
+let renderLeaseLive (table: RenderTable) (client: int) : int =
+    let mutable live = 0
+    if renderClientValid table client then
+        let leases = table.Clients.[client].LeaseSlots
+        for i = 0 to leases.Length - 1 do
+            if leases.[i].CacheKey <> 0 then live <- live + 1
+    live
+
+// Page-rounded, unlike renderCacheBytes.
+let renderLeaseBytes (table: RenderTable) (client: int) : int64 =
+    let mutable bytes = 0L
+    if renderClientValid table client then
+        let leases = table.Clients.[client].LeaseSlots
+        for i = 0 to leases.Length - 1 do
+            if leases.[i].CacheKey <> 0 then bytes <- bytes + int64 (renderLeaseCharge leases.[i].CacheBytes)
+    bytes
+
+// Where the data of a new lease starts in the upload grant. Only for the index of
+// such a descriptor in a submission that renderPlanUser3d accepted, which bounds
+// the sum.
+let renderLeaseSourceOffset (resources: RenderUser3dResource[]) (index: int) : int =
+    let mutable offset = 0
+    for i = 0 to index - 1 do
+        offset <- offset + resources.[i].UploadBytes
+    offset
+
+// Driver-private device ID of a live key of either kind, or 0.
 let renderCacheDevice (table: RenderTable) (client: int) (key: int) =
     if key <= 0 || not (renderClientValid table client) || table.Clients.[client].Retired then 0
     else
-        let cache = table.Clients.[client].Cache
-        let i = renderCacheFind cache key
-        if i < 0 then 0 else cache.[i].CacheDevice
+        let conn = table.Clients.[client]
+        let i = renderCacheFind conn.Cache key
+        if i >= 0 then conn.Cache.[i].CacheDevice
+        else
+            let j = renderCacheFind conn.LeaseSlots key
+            if j < 0 then 0 else conn.LeaseSlots.[j].CacheDevice
+
+// Whether a descriptor repeats the one that created a live key.
+let private renderCacheSame (slot: RenderCacheSlot) (r: RenderUser3dResource) =
+    if slot.CacheFormat <> r.Format then RENDER_ERR_BAD_FORMAT
+    elif slot.CacheBind <> r.Bind then RENDER_ERR_BAD_BIND
+    elif slot.CacheWidth <> r.Width || slot.CacheHeight <> r.Height then RENDER_ERR_BAD_DIMS
+    elif slot.CacheBytes <> r.ByteSize then RENDER_ERR_BAD_BOUNDS
+    else RENDER_OK
 
 // A valid descriptor is also an attachment the driver can clear, and repeats
 // the creating descriptor exactly if its key is live.
-let private renderCacheCheck (cache: RenderCacheSlot[]) (r: RenderUser3dResource) =
+let private renderCacheCheck (conn: RenderClientTable) (r: RenderUser3dResource) =
     let key = renderCacheKey r
-    if cache.Length = 0 || key = 0 || r.Target <> RENDER_TARGET_TEX2D then RENDER_ERR_BAD_ARG
+    if conn.Cache.Length = 0 || key = 0 || r.Target <> RENDER_TARGET_TEX2D then RENDER_ERR_BAD_ARG
     elif not (renderIsDepthFormat r.Format) && (r.Bind &&& RENDER_BIND_RENDER_TARGET) = 0 then RENDER_ERR_BAD_BIND
     else
-        let i = renderCacheFind cache key
-        if i < 0 then RENDER_OK
-        else
-            let slot = cache.[i]
-            if slot.CacheFormat <> r.Format then RENDER_ERR_BAD_FORMAT
-            elif slot.CacheBind <> r.Bind then RENDER_ERR_BAD_BIND
-            elif slot.CacheWidth <> r.Width || slot.CacheHeight <> r.Height then RENDER_ERR_BAD_DIMS
-            elif slot.CacheBytes <> r.ByteSize then RENDER_ERR_BAD_BOUNDS
-            else RENDER_OK
+        let i = renderCacheFind conn.Cache key
+        if i >= 0 then renderCacheSame conn.Cache.[i] r
+        elif renderCacheFind conn.LeaseSlots key >= 0 then RENDER_ERR_BAD_BIND // names geometry
+        else RENDER_OK
+
+// Check a geometry descriptor, but not the quotas or its place in the upload. A new
+// lease needs a key above highKey.
+let private renderLeaseCheck (conn: RenderClientTable) (r: RenderUser3dResource) (highKey: int) =
+    let key = renderCacheKey r
+    if not conn.ContextGranted || conn.LeaseSlots.Length = 0 || key = 0 || r.Target <> RENDER_TARGET_BUFFER then
+        RENDER_ERR_BAD_ARG
+    elif r.Format <> RENDER_FMT_R8_UNORM then RENDER_ERR_BAD_FORMAT
+    elif r.Bind <> RENDER_BIND_VERTEX_BUFFER && r.Bind <> RENDER_BIND_INDEX_BUFFER then RENDER_ERR_BAD_BIND
+    elif r.Width < 1 || r.Height <> 1 then RENDER_ERR_BAD_DIMS
+    elif r.ByteSize <> r.Width || r.ByteSize > RENDER_GPU1_MAX_BUFFER_BYTES then RENDER_ERR_BAD_BOUNDS
+    elif renderCacheFind conn.Cache key >= 0 then RENDER_ERR_BAD_BIND // names a texture
+    elif r.UploadBytes = 0 then
+        let i = renderCacheFind conn.LeaseSlots key
+        if i < 0 then RENDER_ERR_LEASE_MISS else renderCacheSame conn.LeaseSlots.[i] r
+    elif r.UploadBytes <> r.ByteSize then RENDER_ERR_BAD_BOUNDS
+    // Every live lease has a key up to LeaseHighKey, so none is ever replaced.
+    elif key <= highKey then RENDER_ERR_BAD_HANDLE
+    else RENDER_OK
 
 // Check every descriptor of one submission before anything is allocated.
 // uploadLen is the readable size of the upload grant (0 = none). Fills sliceOff
@@ -600,11 +689,16 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
     elif outputIdx >= 0 && resources.[outputIdx].UploadBytes <> 0 then struct (RENDER_ERR_BAD_ARG, 0L)
     elif uploadLen < 0L || uploadLen > int64 RENDER_GPU1_MAX_BACKED_BYTES then struct (RENDER_ERR_BAD_BOUNDS, 0L)
     else
-        let cache = table.Clients.[client].Cache
+        let conn = table.Clients.[client]
         let mutable rc = RENDER_OK
         let mutable backed = 0L
         let mutable newSlots = 0
         let mutable newBytes = 0L
+        let mutable newLeases = 0
+        let mutable newLeaseBytes = 0L
+        let mutable highKey = conn.LeaseHighKey
+        let mutable uploaded = 0L // by the resources so far
+        let mutable packed = true // each of them starts where the last one ended
         let mutable i = 0
         while rc = RENDER_OK && i < nRes do
             let r = resources.[i]
@@ -627,7 +721,20 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
                     rc <- RENDER_ERR_BAD_HANDLE
                 j <- j + 1
             if rc = RENDER_OK then
-                if r.UploadBytes > 0 then
+                if key <> 0 && r.Target = RENDER_TARGET_BUFFER then
+                    // Geometry: only draws read it.
+                    if i = readbackIdx || i = outputIdx then rc <- RENDER_ERR_BAD_ARG
+                    else
+                        rc <- renderLeaseCheck conn r highKey
+                        if rc = RENDER_OK && r.UploadBytes > 0 then
+                            if uploadLen = 0L then rc <- RENDER_ERR_BAD_ARG
+                            elif uploaded + int64 r.UploadBytes > uploadLen then rc <- RENDER_ERR_BAD_BOUNDS
+                            else
+                                highKey <- key
+                                newLeases <- newLeases + 1
+                                newLeaseBytes <- newLeaseBytes + int64 (renderLeaseCharge r.ByteSize)
+                elif r.UploadBytes > 0 then
+                    if int64 r.UploadOffset <> uploaded then packed <- false
                     if uploadLen = 0L then rc <- RENDER_ERR_BAD_ARG
                     elif r.UploadOffset < 0 || int64 r.UploadOffset + int64 r.UploadBytes > uploadLen ||
                          r.UploadBytes > r.ByteSize then rc <- RENDER_ERR_BAD_BOUNDS
@@ -638,10 +745,11 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
                     // GPU-only: it is neither read back nor handed out itself.
                     if i = readbackIdx || i = outputIdx then rc <- RENDER_ERR_BAD_ARG
                     else
-                        rc <- renderCacheCheck cache r
-                        if rc = RENDER_OK && renderCacheFind cache key < 0 then
+                        rc <- renderCacheCheck conn r
+                        if rc = RENDER_OK && renderCacheFind conn.Cache key < 0 then
                             newSlots <- newSlots + 1
                             newBytes <- newBytes + int64 r.ByteSize
+                uploaded <- uploaded + int64 r.UploadBytes
             // Refused here, before the driver, whose transfers assume 4-byte texels.
             if rc = RENDER_OK && r.Format = RENDER_FMT_RGBA16_FLOAT &&
                (r.UploadBytes > 0 || i = readbackIdx || i = outputIdx) then
@@ -659,32 +767,56 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
            (renderCacheLive table client + newSlots > RENDER_CACHE_SLOTS ||
             renderCacheBytes table client + newBytes > int64 RENDER_CACHE_MAX_BYTES) then
             rc <- RENDER_ERR_TABLE_FULL
+        if rc = RENDER_OK && newLeases > 0 then
+            // Wherever the new lease stands, every upload must be where it is expected.
+            if not packed then rc <- RENDER_ERR_BAD_BOUNDS
+            elif renderLeaseLive table client + newLeases > RENDER_LEASE_CLIENT_SLOTS ||
+                 renderLeaseBytes table client + newLeaseBytes > int64 RENDER_LEASE_CLIENT_BYTES then
+                rc <- RENDER_ERR_TABLE_FULL
         if rc = RENDER_OK then struct (RENDER_OK, backed) else struct (rc, 0L)
 
-// Publish a new attachment once its first submission has completed.
+let private renderCacheStore (slot: RenderCacheSlot) (r: RenderUser3dResource) (deviceId: int) =
+    slot.CacheDevice <- deviceId
+    slot.CacheFormat <- r.Format
+    slot.CacheBind <- r.Bind
+    slot.CacheWidth <- r.Width
+    slot.CacheHeight <- r.Height
+    slot.CacheBytes <- r.ByteSize
+    slot.CacheKey <- renderCacheKey r
+
+// Publish a new attachment or lease once its first submission has completed. Commit
+// the new leases of one submission in the order of their descriptors.
 let renderCacheCommit (table: RenderTable) (client: int) (r: RenderUser3dResource) (deviceId: int) =
     if not (renderClientValid table client) then RENDER_ERR_BAD_CLIENT
     elif table.Clients.[client].Retired then RENDER_ERR_RETIRED
     else
-        let cache = table.Clients.[client].Cache
+        let conn = table.Clients.[client]
         let key = renderCacheKey r
-        let rc = renderCacheCheck cache r
-        if rc <> RENDER_OK then rc
-        elif deviceId <= 0 || renderCacheFind cache key >= 0 then RENDER_ERR_BAD_HANDLE
-        else
-            let free = renderCacheFind cache 0
-            if free < 0 || renderCacheBytes table client + int64 r.ByteSize > int64 RENDER_CACHE_MAX_BYTES then
-                RENDER_ERR_TABLE_FULL
+        if r.Target = RENDER_TARGET_BUFFER then
+            let rc = renderLeaseCheck conn r conn.LeaseHighKey
+            if rc <> RENDER_OK then rc
+            // Without an upload it names a lease that is live already.
+            elif deviceId <= 0 || r.UploadBytes = 0 then RENDER_ERR_BAD_HANDLE
             else
-                let slot = cache.[free]
-                slot.CacheDevice <- deviceId
-                slot.CacheFormat <- r.Format
-                slot.CacheBind <- r.Bind
-                slot.CacheWidth <- r.Width
-                slot.CacheHeight <- r.Height
-                slot.CacheBytes <- r.ByteSize
-                slot.CacheKey <- key
-                RENDER_OK
+                let free = renderCacheFind conn.LeaseSlots 0
+                if free < 0 ||
+                   renderLeaseBytes table client + int64 (renderLeaseCharge r.ByteSize) > int64 RENDER_LEASE_CLIENT_BYTES then
+                    RENDER_ERR_TABLE_FULL
+                else
+                    conn.LeaseHighKey <- key
+                    renderCacheStore conn.LeaseSlots.[free] r deviceId
+                    RENDER_OK
+        else
+            let rc = renderCacheCheck conn r
+            if rc <> RENDER_OK then rc
+            elif deviceId <= 0 || renderCacheFind conn.Cache key >= 0 then RENDER_ERR_BAD_HANDLE
+            else
+                let free = renderCacheFind conn.Cache 0
+                if free < 0 || renderCacheBytes table client + int64 r.ByteSize > int64 RENDER_CACHE_MAX_BYTES then
+                    RENDER_ERR_TABLE_FULL
+                else
+                    renderCacheStore conn.Cache.[free] r deviceId
+                    RENDER_OK
 
 // The key is dead before release sees its device ID.
 let private renderCacheClear (slot: RenderCacheSlot) (release: int -> unit) =
@@ -703,23 +835,34 @@ let renderCacheRelease (table: RenderTable) (client: int) (key: int) (release: i
     elif table.Clients.[client].Retired then RENDER_ERR_RETIRED
     elif key <= 0 then RENDER_ERR_BAD_ARG
     else
-        let cache = table.Clients.[client].Cache
-        let i = renderCacheFind cache key
-        if i < 0 then RENDER_ERR_BAD_HANDLE
-        else
-            renderCacheClear cache.[i] release
+        let conn = table.Clients.[client]
+        let i = renderCacheFind conn.Cache key
+        if i >= 0 then
+            renderCacheClear conn.Cache.[i] release
             RENDER_OK
+        else
+            let j = renderCacheFind conn.LeaseSlots key
+            if j < 0 then RENDER_ERR_BAD_HANDLE
+            else
+                renderCacheClear conn.LeaseSlots.[j] release
+                RENDER_OK
 
-// Expire every key of a client, retired or not. The grant itself remains.
+let private renderCacheClearAll (slots: RenderCacheSlot[]) (release: int -> unit) =
+    let mutable cleared = 0
+    for i = 0 to slots.Length - 1 do
+        if slots.[i].CacheKey <> 0 then
+            renderCacheClear slots.[i] release
+            cleared <- cleared + 1
+    cleared
+
+// Expire every key of a client, retired or not: textures and leases. The grant
+// itself remains, and so does the highest lease key.
 let renderCacheDrop (table: RenderTable) (client: int) (release: int -> unit) =
-    let mutable dropped = 0
-    if renderClientValid table client then
-        let cache = table.Clients.[client].Cache
-        for i = 0 to cache.Length - 1 do
-            if cache.[i].CacheKey <> 0 then
-                renderCacheClear cache.[i] release
-                dropped <- dropped + 1
-    dropped
+    if not (renderClientValid table client) then 0
+    else
+        let conn = table.Clients.[client]
+        let textures = renderCacheClearAll conn.Cache release
+        textures + renderCacheClearAll conn.LeaseSlots release
 
 // The driver's own object handle. A persistent context may hold client objects
 // under any other handle, so renderPrepareReplay refuses this one.
@@ -920,8 +1063,8 @@ let renderResetClient (table: RenderTable) (client: int) =
     else
         let conn = table.Clients.[client]
         if not conn.Retired then RENDER_ERR_BAD_ARG
-        // Never let a new connection inherit its predecessor's textures.
-        elif renderCacheLive table client > 0 then RENDER_ERR_BAD_ARG
+        // Never let a new connection inherit its predecessor's textures or geometry.
+        elif renderCacheLive table client > 0 || renderLeaseLive table client > 0 then RENDER_ERR_BAD_ARG
         // Nor its context, which the driver has yet to destroy.
         elif conn.ContextSerial <> 0L || conn.ContextId <> 0 then RENDER_ERR_BAD_ARG
         else
@@ -951,6 +1094,15 @@ let private renderFindRes (resources: RenderUser3dResource[]) (deviceResIds: int
 
 let private renderResIsFloat (resources: RenderUser3dResource[]) (idx: int) =
     resources.[idx].Format = RENDER_FMT_RGBA16_FLOAT
+
+// Leased geometry, new or live. Draws may read it as vertices or indices; no command
+// may write it or read it in any other way.
+let private renderResIsLease (resources: RenderUser3dResource[]) (idx: int) =
+    resources.[idx].UploadOffset < 0 && resources.[idx].Target = RENDER_TARGET_BUFFER
+
+// Whether a resource is no lease, or a lease with one of the given binds.
+let private renderLeaseAllows (resources: RenderUser3dResource[]) (idx: int) (binds: int) =
+    not (renderResIsLease resources idx) || (resources.[idx].Bind &&& binds) <> 0
 
 // R16G16B16A16_FLOAT (94) views name RGBA16_FLOAT targets with the needed binds,
 // and those targets have no other views. Other formats may alias as before.
@@ -1041,6 +1193,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                     else
                                         let res = renderFindRes resources deviceResIds words.[p + 1]
                                         if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
+                                        elif renderResIsLease resources res then rc <- RENDER_ERR_BAD_BIND
                                         elif not (renderValidateSurfaceFormat words.[p + 2]) then rc <- RENDER_ERR_BAD_FORMAT
                                         else
                                             rc <- renderCheckFloatView resources res words.[p + 2] RENDER_BIND_RENDER_TARGET
@@ -1052,6 +1205,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                         // A view too short to name its format has format 0.
                                         let viewFmt = if len >= 3 then words.[p + 2] &&& 0x00FFFFFF else 0
                                         if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
+                                        elif renderResIsLease resources res then rc <- RENDER_ERR_BAD_BIND
                                         elif len >= 3 && not (renderValidateSamplerViewFormat viewFmt) then
                                             rc <- RENDER_ERR_BAD_FORMAT
                                         else
@@ -1109,7 +1263,9 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                             if resId <> 0 then
                                 let res = renderFindRes resources deviceResIds resId
                                 if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
-                                elif renderResIsFloat resources res then rc <- RENDER_ERR_BAD_BIND
+                                elif renderResIsFloat resources res ||
+                                     not (renderLeaseAllows resources res RENDER_BIND_VERTEX_BUFFER) then
+                                    rc <- RENDER_ERR_BAD_BIND
                                 else outWords.[p + i + 2] <- deviceResIds.[res]
                             i <- i + 3
                 elif ccmd = VIRGL_CCMD_CLEAR then
@@ -1123,6 +1279,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                         // Float targets are never uploaded, inline or otherwise.
                         elif renderResIsFloat resources res then rc <- RENDER_ERR_BAD_FORMAT
+                        elif renderResIsLease resources res then rc <- RENDER_ERR_BAD_BIND
                         else outWords.[p] <- deviceResIds.[res]
                 elif ccmd = VIRGL_CCMD_SET_SAMPLER_VIEWS then
                     if len < 2 then rc <- RENDER_ERR_BAD_STREAM
@@ -1139,7 +1296,10 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         if resId <> 0 then
                             let res = renderFindRes resources deviceResIds resId
                             if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
-                            elif renderResIsFloat resources res then rc <- RENDER_ERR_BAD_BIND
+                            // Leased vertices and indices may share one buffer.
+                            elif renderResIsFloat resources res ||
+                                 not (renderLeaseAllows resources res (RENDER_BIND_VERTEX_BUFFER ||| RENDER_BIND_INDEX_BUFFER)) then
+                                rc <- RENDER_ERR_BAD_BIND
                             else outWords.[p] <- deviceResIds.[res]
                 elif ccmd = VIRGL_CCMD_SET_CONSTANT_BUFFER then
                     if len < 2 then rc <- RENDER_ERR_BAD_STREAM
@@ -1167,6 +1327,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         let dst = renderFindRes resources deviceResIds words.[p + 3]
                         let src = renderFindRes resources deviceResIds words.[p + 12]
                         if dst < 0 || src < 0 then rc <- RENDER_ERR_BAD_HANDLE
+                        elif renderResIsLease resources dst || renderResIsLease resources src then rc <- RENDER_ERR_BAD_BIND
                         elif not (renderValidateVirglFormat words.[p + 5]) || not (renderValidateVirglFormat words.[p + 14]) then
                             rc <- RENDER_ERR_BAD_FORMAT
                         elif renderResIsFloat resources dst || renderResIsFloat resources src then rc <- RENDER_ERR_BAD_FORMAT
@@ -1179,6 +1340,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         let dst = renderFindRes resources deviceResIds words.[p]
                         let src = renderFindRes resources deviceResIds words.[p + 5]
                         if dst < 0 || src < 0 then rc <- RENDER_ERR_BAD_HANDLE
+                        elif renderResIsLease resources dst || renderResIsLease resources src then rc <- RENDER_ERR_BAD_BIND
                         elif renderResIsFloat resources dst || renderResIsFloat resources src then rc <- RENDER_ERR_BAD_FORMAT
                         else
                             rc <- renderCheckCopy words p resources dst src
@@ -1205,7 +1367,8 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         if resId <> 0 then
                             let res = renderFindRes resources deviceResIds resId
                             if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
-                            elif renderResIsFloat resources res then rc <- RENDER_ERR_BAD_BIND
+                            elif renderResIsFloat resources res || renderResIsLease resources res then
+                                rc <- RENDER_ERR_BAD_BIND
                             else outWords.[p + 4] <- deviceResIds.[res]
                 elif ccmd = VIRGL_CCMD_BIND_SHADER then
                     if len <> 2 then rc <- RENDER_ERR_BAD_STREAM

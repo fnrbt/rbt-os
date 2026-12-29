@@ -12,6 +12,10 @@ if ! grep -q '^let renderGrantContext ' "$seam"; then
     echo "FAIL: $seam has no renderGrantContext, so there is no scoped path to test" >&2
     exit 1
 fi
+if ! grep -q '^let renderLeaseLive ' "$seam"; then
+    echo "FAIL: $seam has no renderLeaseLive, so there are no buffer leases to test" >&2
+    exit 1
+fi
 testfile=$(mktemp --suffix=.fsx)
 log=$(mktemp)
 trap 'rm -f "$testfile" "$log"' EXIT
@@ -89,7 +93,9 @@ let allocationOf (p: KPtr) : KPtr =
         if start <= p && p < start + pages * 4096 then found <- start
     check (found <> 0) "address is outside every live allocation"
     found
+let mutable pageAllocations = 0
 let vqAllocPages (count: int<pages>) : KPtr =
+    pageAllocations <- pageAllocations + 1
     let n = int count
     let mutable first = 1
     let mutable run = 0
@@ -103,10 +109,12 @@ let vqAllocPages (count: int<pages>) : KPtr =
     allocations.Add(first * 4096, n)
     System.Array.Clear(memory, first * 4096, n * 4096)
     first * 4096
+let pageReleases = ResizeArray<KPtr>() // every freed allocation, in order
 let pageFreeContiguousK (p: KPtr) (count: int<pages>) =
     let size = int count * 4096
     check (allocations.ContainsKey p && allocations.[p] = int count) "freed something other than one whole allocation"
     allocations.Remove p |> ignore
+    pageReleases.Add p
     backingUser.Remove p |> ignore
     for KeyValue(id, struct (iov, start, length)) in hostResources do
         if iov <> 0n && start < p + size && start + length > p then failwithf "freed the backing of resource %x" id
@@ -157,6 +165,7 @@ extern nativeint glGetString(uint32 name)
 type HostCommand =
     { Opcode: int; Context: int; ReqBytes: int; Fenced: bool; Ticks: int64; ShaderCreates: int
       Resource: int      // the resource the command names, or 0
+      Uploaded: int      // bytes the command moves to the host
       Vertices: int[] }  // vertex buffers a stream binds
 let history = ResizeArray<HostCommand>()
 let contexts = Dictionary<int, HashSet<int>>()                     // context -> attached resources
@@ -166,6 +175,8 @@ let shapes = Dictionary<int, int[]>()                              // last creat
 let written = HashSet<int>()                                       // buffers with uploaded contents
 let boundVertices = ResizeArray<int>()                             // by the current stream
 let mutable refuse = 0                                             // opcode whose next command fails without running
+let mutable refuseAfter = 0                                        // how many of them run before that
+let mutable misfence = 0                                           // opcode whose next command runs, but acknowledges another fence
 let objects = Dictionary<struct (int * int), struct (int * int)>() // context, handle -> type, resource
 let longLived = HashSet<int>()                                     // device IDs that must stay unique
 let mutable locked = false
@@ -223,12 +234,34 @@ let inspect ctx (words: int[]) =
         pos <- p + len
     shaders
 
-let execute (cmd: KPtr) (reqLen: int) =
+// Take the backing from a resource. The renderer must return the iovec it was given.
+let detachIov id =
+    let struct (iov, _, _) = hostResources.[id]
+    let returned, entries = [| 0n |], [| 0 |]
+    virgl_renderer_resource_detach_iov(id, returned, entries)
+    check (iov <> 0n && returned.[0] = iov && entries.[0] = 1) "the renderer returned another iovec"
+    Marshal.FreeHGlobal iov
+    hostResources.[id] <- struct (0n, 0, 0)
+
+// Losing the device: the renderer gives up every context, resource and iovec. The used
+// long-lived IDs stay on record.
+let mutable rendererLive = false
+let stopRenderer () =
+    if rendererLive then
+        rendererLive <- false
+        virgl_renderer_cleanup(1n)
+        for KeyValue(_, struct (iov, _, _)) in hostResources do
+            if iov <> 0n then Marshal.FreeHGlobal iov
+        hostResources.Clear()
+        contexts.Clear()
+        objects.Clear()
+
+let execute(cmd: KPtr) (reqLen: int) =
     let word off = System.BitConverter.ToInt32(memory, cmd + off)
     let op, ctx, id = word 0, word 16, word 24
     let size =
         match op with
-        | 0x102 | 0x202 | 0x203 -> 32
+        | 0x102 | 0x107 | 0x202 | 0x203 -> 32
         | 0x106 -> 48
         | 0x200 -> 96
         | 0x201 -> 24
@@ -282,10 +315,13 @@ let execute (cmd: KPtr) (reqLen: int) =
         for KeyValue(live, attached) in contexts do
             if attached.Contains id then failwithf "released resource %x while context %d has it" id live
         let struct (iov, _, _) = hostResources.[id]
-        if iov <> 0n then virgl_renderer_resource_detach_iov(id, [| 0n |], [| 0 |])
+        if iov <> 0n then detachIov id
         virgl_renderer_resource_unref id
-        if iov <> 0n then Marshal.FreeHGlobal iov
         hostResources.Remove id |> ignore
+    | 0x107 ->
+        known ()
+        check (ctx = 0 && word 4 = 1 && word 28 = 0) "bad detach of backing"
+        detachIov id
     | 0x202 ->
         known ()
         check ((attachedTo ctx).Add id) "attached a resource twice"
@@ -341,7 +377,8 @@ let vqNotifyModernM (_: MmioBase) (_: MmioBase) (_: int) queue =
     let op, flags, ctx = kRd32 request 0<bytes>, kRd32 request 4<bytes>, kRd32 request 16<bytes>
     let start = Stopwatch.GetTimestamp()
     boundVertices.Clear()
-    let refused = op = refuse
+    let refused = op = refuse && refuseAfter = 0
+    if op = refuse && not refused then refuseAfter <- refuseAfter - 1
     let shaders = if refused then 0 else execute request reqLen
     if flags &&& 1 <> 0 then glFinish()
     let named =
@@ -350,11 +387,14 @@ let vqNotifyModernM (_: MmioBase) (_: MmioBase) (_: int) queue =
         else kRd32 request 24<bytes>
     history.Add { Opcode = op; Context = ctx; ReqBytes = reqLen; Fenced = flags &&& 1 <> 0
                   Ticks = Stopwatch.GetTimestamp() - start; ShaderCreates = shaders
-                  Resource = named; Vertices = boundVertices.ToArray() }
+                  Resource = named; Vertices = boundVertices.ToArray()
+                  Uploaded = if op = 0x205 then kRd32 request 68<bytes> else 0 }
     if refused then refuse <- 0
+    let misfenced = op = misfence
+    if misfenced then misfence <- 0
     kWr32 reply 0<bytes> (if refused then 0x1200 else V.ok) // RESP_ERR_UNSPEC
     kWr32 reply 4<bytes> (flags &&& 1)
-    kWr64 reply 8<bytes> (kRd64 request 8<bytes>)
+    kWr64 reply 8<bytes> (kRd64 request 8<bytes> + (if misfenced then 1L else 0L))
     kWr32 reply 16<bytes> ctx
     let index = kRd16 used 2<bytes>
     kWr32 (kAdd used (vqUsedElemOff (index &&& mask))) 0<bytes> head
@@ -391,7 +431,7 @@ FS
 sed -n '/^let vgpuIsVirglReady /,/^let private vgpuRect /{ /^let private vgpuRect /!p; }
 /^let private vgpuReportFailure /,/^$/p
 /^let private vgpuTakeControl /,/^$/p
-/^let private vgpuAttach /,/^$/p
+/^let private vgpuAttach /,/^let private vgpuSetScanout /{ /^let private vgpuSetScanout /!p; }
 /^let private vgpuReleaseResource /,/^let private vgpuHostWindow /{ /^let private vgpuHostWindow /!p; }' "$host"
 # Everything from transfers to image release, without the image buffer tokens.
 sed -n '/^let private vgpu3dTransferBox /,/^let vgpuSubmitUser3d /{ /^let vgpuSubmitUser3d /!p; }' "$host" |
@@ -574,6 +614,347 @@ let drawWith name seam (r: RenderUser3dResource) clear ink =
     commands
 let draw name seam clear ink = drawWith name seam vertices clear ink
 let drop seam = measure (fun () -> vgpuDropImages seam; 0) |> ignore
+
+// Buffer leases: a vertex and an index buffer that stay on the GPU under keys of their
+// session, without guest pages. The vertices are two triangles, each covering the
+// columns left of an edge, and the indices pick one of them. So the pixels depend on
+// both buffers. Buffer 4 is the upload grant: the vertices, then the indices.
+let vertexBytes, indexBytes = 96, 8
+let leased id bind bytes leaseKey cold : RenderUser3dResource =
+    { ClientResId = id; Target = RENDER_TARGET_BUFFER; Format = RENDER_FMT_R8_UNORM; Bind = bind
+      Width = bytes; Height = 1; ByteSize = bytes; UploadOffset = -leaseKey
+      UploadBytes = (if cold then bytes else 0) }
+let leasedVertices leaseKey cold = leased 2 RENDER_BIND_VERTEX_BUFFER vertexBytes leaseKey cold
+let leasedIndices leaseKey cold = leased 3 RENDER_BIND_INDEX_BUFFER indexBytes leaseKey cold
+let pair k cold = [| target; leasedVertices k cold; leasedIndices (k + 1) cold |]
+let indexed clear ink =
+    let plain = frame clear ink
+    Array.concat
+        [ Array.sub plain 0 (plain.Length - 13) // all but its DRAW_VBO
+          packet VIRGL_CCMD_SET_INDEX_BUFFER 0 [| 3; 2; 0 |] // 16-bit indices
+          packet VIRGL_CCMD_DRAW_VBO 0 [| 0; 3; 4; 1; 1; 0; 0; 0; 0; 0; 5; 0 |] ]
+let stageGeometry first second pick =
+    let struct (source, _) = buffers.[4]
+    for n, columns in [ 0, first; 1, second ] do
+        let edge = float32 columns * 2.0f / float32 side - 1.0f
+        [| edge - 4.0f; -1.0f; 0.0f; 1.0f; edge; -1.0f; 0.0f; 1.0f; edge; 3.0f; 0.0f; 1.0f |]
+        |> Array.iteri (fun i v -> kWr32 source (n * 48<bytes> + i * 4<bytes>) (f32 v))
+    for i = 0 to 3 do kWr16 (source + vertexBytes) (i * 2<bytes>) (pick * 3 + min i 2)
+    struct (Array.sub memory source vertexBytes, Array.sub memory (source + vertexBytes) indexBytes)
+let leaseDevice seam k = renderCacheDevice seam 0 k
+let uploaded (commands: seq<HostCommand>) = commands |> Seq.sumBy (fun c -> c.Uploaded)
+let createdBy (commands: ResizeArray<HostCommand>) =
+    commands |> Seq.filter (fun c -> c.Opcode = 0x204) |> Seq.map (fun c -> c.Resource) |> Seq.toArray
+// The first use of the keys k and k + 1, which uploads both buffers and draws with them.
+let lease name seam k first second pick clear ink =
+    let struct (vertexData, indexData) = stageGeometry first second pick
+    let live = renderLeaseLive seam 0
+    let struct (commands, _) = submitFrom 4 name seam (pair k true) (indexed clear ink)
+    // It has completed, so the client may do anything with its own copy.
+    let struct (source, length) = buffers.[4]
+    System.Array.Fill(memory, 0xEEuy, source, length)
+    check (renderLeaseLive seam 0 = live + 2) (name + ": did not keep both leases")
+    for id, data in [ leaseDevice seam k, vertexData; leaseDevice seam (k + 1), indexData ] do
+        let own = commands |> Seq.filter (fun c -> c.Resource = id) |> Seq.toArray
+        let opcodes = own |> Array.map (fun c -> c.Opcode) |> Array.sort
+        // The device refuses an upload after the detachment, or a detachment without backing.
+        check (opcodes = [| 0x106; 0x107; 0x202; 0x204; 0x205 |]) (sprintf "%s: lease set up by %A" name opcodes)
+        check (own |> Array.forall (fun c -> c.Fenced || (c.Opcode <> 0x205 && c.Opcode <> 0x107))) (name + ": unfenced DMA")
+        check (uploaded own = data.Length) (name + ": did not upload the whole buffer once")
+        let struct (iov, _, _) = hostResources.[id]
+        check (iov = 0n) (name + ": the lease still has guest backing")
+        check (readBuffer id data.Length = data) (name + ": the lease has other contents")
+    pixelsOf seam |> expectSplit name (if pick = 0 then first else second) ink clear
+// A later use: whatever the grant holds, nothing is allocated, backed or uploaded.
+let hit name seam vertexKey indexKey grant columns clear ink =
+    let mark = pageAllocations
+    let resources = [| target; leasedVertices vertexKey false; leasedIndices indexKey false |]
+    let struct (commands, _) = submitFrom grant name seam resources (indexed clear ink)
+    check (pageAllocations = mark && uploaded commands = 0) (name + ": allocated pages or uploaded")
+    check (Seq.forall (fun op -> count op commands = 0) [ 0x106; 0x107; 0x204; 0x205 ]) (name + ": set a live lease up again")
+    let bound = commands |> Seq.collect (fun c -> c.Vertices) |> Seq.distinct |> Seq.toArray
+    check (bound = [| leaseDevice seam vertexKey |]) (name + ": did not draw from the lease")
+    pixelsOf seam |> expectSplit name columns ink clear
+    commands
+let onlySubmit name (commands: ResizeArray<HostCommand>) =
+    check (commands.Count = 1 && commands.[0].Opcode = 0x207 && commands.[0].Fenced) (name + ": is not one fenced submission")
+// A submission that must fail before any command. Returns its error.
+let deny name seam grant resources words =
+    let live = renderLeaseLive seam 0
+    let struct (rc, commands, _) = measure (fun () -> vgpuSubmitUser3dFor seam 0 resources words grant 0 -1)
+    check (rc <> RENDER_OK) (name + ": was accepted")
+    check (commands.Count = 0) (name + ": reached the device")
+    check (renderLeaseLive seam 0 = live) (name + ": changed the leases")
+    rc
+let miss name seam vertexKey indexKey =
+    let resources = [| target; leasedVertices vertexKey false; leasedIndices indexKey false |]
+    let rc = deny name seam 0 resources (indexed red cyan)
+    check (rc = RENDER_ERR_LEASE_MISS) (sprintf "%s: returned %d, not a lease miss" name rc)
+let releaseLease name seam k =
+    let id = leaseDevice seam k
+    let struct (rc, _, _) = measure (fun () -> vgpuReleaseTexture seam k)
+    check (id <> 0 && rc = RENDER_OK) (sprintf "%s: release returned %d" name rc)
+    check (leaseDevice seam k = 0 && not (hostResources.ContainsKey id)) (name + ": the lease outlived its release")
+
+let residency () =
+    let source = vqAllocPages 1<pages>
+    fixedBlocks.Add source |> ignore
+    buffers.Add(4, struct (source, vertexBytes + indexBytes))
+
+    // The same keys and client IDs in two sessions of one owner, with other contents.
+    let a, b = session true, session true
+    lease "first lease" a 21 4 2 0 red cyan
+    lease "second lease" b 21 3 1 1 blue yellow
+    check (leaseDevice a 21 <> leaseDevice b 21 && leaseDevice a 22 <> leaseDevice b 22) "sessions share a lease"
+    let surface = deviceOf a
+    let bothHit name =
+        // Once with a grant that now holds something else, and once without any.
+        for grant in [ 4; 0 ] do
+            hit (name + ", first lease") a 21 22 grant 4 red cyan |> onlySubmit (name + ", first lease")
+            hit (name + ", second lease") b 21 22 grant 1 blue yellow |> onlySubmit (name + ", second lease")
+        check (deviceOf a = surface) (name + ": the attachment was replaced")
+    bothHit "warm leases"
+
+    // Changed data takes new keys. Either buffer goes with either version of the other.
+    lease "renamed lease" a 23 1 3 1 red cyan
+    for vertexKey, indexKey, columns in [ 21, 22, 4; 21, 24, 2; 23, 22, 1; 23, 24, 3 ] do
+        hit "versions" a vertexKey indexKey 4 columns red cyan |> onlySubmit "versions"
+    for k in [ 23; 24 ] do releaseLease "renamed lease" a k
+    check (vgpuReleaseTexture a 23 = RENDER_ERR_BAD_HANDLE) "a lease was released twice"
+    miss "released leases" a 23 24
+    miss "released indices" a 21 24
+    miss "unknown keys" a 27 28
+    let stranger = session true
+    miss "another session's keys" stranger 21 22
+    bothHit "after misses"
+
+    // A hit repeats the first descriptor exactly, and no upload changes a live lease.
+    let v = leasedVertices 21 false
+    for name, wrong in
+        [ "shorter lease", { v with Width = 48; ByteSize = 48 }
+          "lease with slack", { v with ByteSize = 128 }
+          "vertices as indices", { v with Bind = RENDER_BIND_INDEX_BUFFER }
+          "combined use", { v with Bind = RENDER_BIND_VERTEX_BUFFER ||| RENDER_BIND_INDEX_BUFFER }
+          "lease of another format", { v with Format = RENDER_FMT_RGBA8_UNORM }
+          "lease as attachment", { texture 2 (-21) with Width = 6; Height = 4; ByteSize = vertexBytes }
+          "attachment as lease", { v with UploadOffset = -key }
+          "upload to a live key", leasedVertices 21 true
+          "upload to a released key", leasedVertices 23 true
+          "partial first upload", { leasedVertices 27 true with UploadBytes = 48 }
+          "first upload past the grant", leased 2 RENDER_BIND_VERTEX_BUFFER 112 27 true ] do
+        deny name a 4 [| target; wrong; leasedIndices 22 false |] (indexed red cyan) |> ignore
+    deny "first use without a grant" a 0 (pair 27 true) (indexed red cyan) |> ignore
+    deny "session without the lease grant" (session false) 4 (pair 21 true) (indexed red cyan) |> ignore
+    // Nor may a stream write to a lease, or read vertices from leased indices.
+    let write = packet VIRGL_CCMD_RESOURCE_INLINE_WRITE 0 [| 2; 0; 0; 0; 0; 0; 0; 0; 4; 1; 1; 0 |]
+    let swapped = [| target; { leasedIndices 22 false with ClientResId = 2 }; { v with ClientResId = 3 } |]
+    for name, resources, words in
+        [ "inline write to a lease", pair 21 false, Array.append (indexed red cyan) write
+          "indices as vertices", swapped, indexed red cyan ] do
+        let rc = deny name a 0 resources words
+        check (rc = RENDER_ERR_BAD_BIND) (sprintf "%s: returned %d" name rc)
+    bothHit "after rejections"
+
+    // The same draw with buffers uploaded each time, and with leases.
+    let plain, loose = session false, session true
+    let ephemeral =
+        [| target; { leasedVertices 1 true with UploadOffset = 0 }; { leasedIndices 1 true with UploadOffset = vertexBytes } |]
+    let modes =
+        [| "legacy context, uploads", plain, ephemeral
+           "scoped context, uploads", loose, ephemeral
+           "scoped context, leases", a, pair 21 false |]
+    stageGeometry 4 2 0 |> ignore
+    let stream = indexed red cyan
+    for name, seam, resources in modes do submitFrom 4 name seam resources stream |> ignore // not measured
+    let repeats = 12
+    let costs = modes |> Array.map (fun _ -> ResizeArray<HostCommand>())
+    let elapsed = Array.zeroCreate<int64> modes.Length
+    for _ in 1 .. repeats do
+        modes |> Array.iteri (fun i (name, seam, resources) ->
+            let struct (commands, ticks) = submitFrom 4 name seam resources stream
+            costs.[i].AddRange commands
+            elapsed.[i] <- elapsed.[i] + ticks)
+    let per total = float total / float repeats
+    let fences (commands: ResizeArray<HostCommand>) = commands |> Seq.filter (fun c -> c.Fenced) |> Seq.length
+    printfn "per indexed draw, mean of %d (a fence is a host glFinish, not a guest interrupt):" repeats
+    modes |> Array.iteri (fun i (name, seam, _) ->
+        let commands = costs.[i]
+        pixelsOf seam |> expectSplit name 4 cyan red
+        printfn "  %s: %.2f commands, %.1f request bytes, %.1f upload bytes, %.2f shader creates, %.2f fences, %.1f us"
+            name (per commands.Count) (per (commands |> Seq.sumBy (fun c -> c.ReqBytes))) (per (uploaded commands))
+            (per (shaders commands)) (per (fences commands))
+            (float elapsed.[i] * 1e6 / float Stopwatch.Frequency / float repeats))
+    for i in 0 .. 1 do
+        check (uploaded costs.[i] = repeats * (vertexBytes + indexBytes)) "an unkeyed draw did not upload both buffers"
+        check (costs.[2].Count < costs.[i].Count && fences costs.[2] < fences costs.[i]) "leases are not cheaper"
+    check (costs.[2].Count = repeats && fences costs.[2] = repeats) "a leased draw is not one fenced submission"
+    check (uploaded costs.[2] = 0 && shaders costs.[2] = 0) "a leased draw uploaded or created shaders"
+
+    // Leased indices with vertices that change. Their first upload follows the vertices'.
+    for name, cold, first, second, columns in [ "mixed, first", true, 3, 1, 1; "mixed, then", false, 4, 2, 2 ] do
+        stageGeometry first second 1 |> ignore
+        let struct (commands, _) = submitFrom 4 name loose [| target; ephemeral.[1]; leasedIndices 29 cold |] stream
+        check (uploaded commands = vertexBytes + (if cold then indexBytes else 0)) (name + ": uploaded something else")
+        pixelsOf loose |> expectSplit name columns cyan red
+    check (renderLeaseLive loose 0 = 1) "mixed draws kept something other than the indices"
+
+    // The device refuses one command of a first use, for the vertices or the indices.
+    // Neither key appears and nothing stays behind, while the live leases need only a
+    // new context. The same keys then work.
+    let failing = session true
+    lease "before failures" failing 31 4 2 0 red cyan
+    let faults =
+        [ 0x204, 0; 0x204, 1; 0x106, 0; 0x106, 1; 0x202, 0; 0x202, 1; 0x205, 0; 0x205, 1; 0x107, 0; 0x107, 1; 0x207, 0 ]
+    for i, (opcode, after) in List.indexed faults do
+        let k = 33 + 2 * i // a key that was ever committed cannot be created again
+        let name = sprintf "refused %03x after %d" opcode after
+        let ctx = hit name failing 31 32 0 4 red cyan |> contextOf
+        stageGeometry 1 3 1 |> ignore
+        refuse <- opcode
+        refuseAfter <- after
+        // measure checks that no guest page outlives its mapping, and pageFreeContiguousK
+        // that none is freed before the renderer has let go of it.
+        let struct (rc, commands, _) = measure (fun () -> vgpuSubmitUser3dFor failing 0 (pair k true) stream 4 0 -1)
+        check (refuse = 0 && refuseAfter = 0 && rc <> RENDER_OK) (name + ": did not fail the submission")
+        check (leaseDevice failing k = 0 && leaseDevice failing (k + 1) = 0 && renderLeaseLive failing 0 = 2) (name + ": published a key")
+        check (createdBy commands |> Array.forall (fun id -> not (hostResources.ContainsKey id))) (name + ": left a buffer")
+        check (not (contexts.ContainsKey ctx)) (name + ": left the context")
+        check (backedIn (contextOf (hit name b 21 22 0 1 blue yellow)) = [||]) (name + ": disturbed a sibling")
+        miss name failing k (k + 1)
+        let again = hit name failing 31 32 0 4 red cyan
+        check (count 0x200 again = 1 && shaders again = 2) (name + ": the next draw relied on lost state")
+        lease (name + ", retried") failing k 1 3 1 red cyan
+        for own in [ k; k + 1 ] do releaseLease name failing own
+    bothHit "after failures"
+
+    // Eight keys, or 12 MiB, for each session. Nothing is evicted to make room.
+    let crowded = session true
+    let one k cold = [| target; leasedVertices k cold |]
+    for k in 101 .. 108 do submitFrom 4 "eight keys" crowded (one k true) (clearOnly red) |> ignore
+    deny "ninth key" crowded 4 (one 109 true) (clearOnly red) |> ignore
+    let all = [| yield target
+                 for k in 101 .. 108 do yield { leasedVertices k false with ClientResId = k } |]
+    let struct (commands, _) = submitFrom 0 "eight keys" crowded all (clearOnly red)
+    onlySubmit "eight keys" commands
+    releaseLease "eight keys" crowded 101
+    submitFrom 4 "freed key" crowded (one 109 true) (clearOnly red) |> ignore
+    let heavy = session true
+    for k in 1 .. 3 do
+        let r = leased 2 RENDER_BIND_VERTEX_BUFFER largest (100 + k) true
+        submitFrom 3 "largest lease" heavy [| target; r |] (clearOnly red) |> ignore
+    deny "lease past 12 MiB" heavy 4 (one 104 true) (clearOnly red) |> ignore
+    releaseLease "largest lease" heavy 101
+    submitFrom 4 "freed bytes" heavy (one 104 true) (clearOnly red) |> ignore
+
+    // Leases end with their session, whether it is dropped or its owner dies.
+    let goneAfter name seam finish =
+        let ids = [| leaseDevice seam 21; leaseDevice seam 22 |]
+        finish ()
+        check (ids |> Array.forall (fun id -> id <> 0 && not (hostResources.ContainsKey id))) (name + ": left a lease")
+        hit name b 21 22 0 1 blue yellow |> onlySubmit name
+    goneAfter "dropped session" a (fun () -> drop a)
+    let next = session true
+    miss "new session" next 21 22
+    lease "new session" next 21 2 4 0 red cyan
+    owner <- 10
+    let orphan = session true
+    lease "orphan" orphan 21 4 2 1 red cyan
+    owner <- 7
+    deadOwners.Add 10 |> ignore
+    goneAfter "dead owner" orphan (fun () -> measure (fun () -> vgpuReapImages (); 0) |> ignore)
+    hit "survivor" next 21 22 0 2 red cyan |> onlySubmit "survivor"
+    for seam in [ b; next; stranger; plain; loose; failing; crowded; heavy ] do drop seam
+    buffers.Remove 4 |> ignore
+    fixedBlocks.Remove source |> ignore
+    pageFreeContiguousK source 1<pages>
+    printfn "buffer leases: isolation, immutability, misses, quotas, refusals and teardown passed"
+
+// The device detaches the backing, but acknowledges another fence. The driver cannot
+// know whether the pages are free, so it must stop, and keep them until a reset. The
+// reset here is the renderer's real cleanup, followed by the driver's own release of
+// pages. The register handshake between them is not run. Nothing restarts the driver, so
+// this runs last.
+let quarantine () =
+    let source = vqAllocPages 1<pages>
+    fixedBlocks.Add source |> ignore
+    buffers.Add(4, struct (source, vertexBytes + indexBytes))
+    let victim, sibling = session true, session true
+    lease "before the fault" victim 41 4 2 0 red cyan
+    lease "sibling of the fault" sibling 41 3 1 1 blue yellow
+    let siblingTarget = deviceOf sibling
+    // A third session keeps its table until after the reset. It has a lease, and a vertex
+    // buffer whose pages stay attached.
+    let witness = session true
+    let drawn = draw "witness of the fault" witness blue yellow
+    let witnessContext = contextOf drawn
+    let slot = kept "witness of the fault" vertices witnessContext drawn
+    lease "witness of the fault" witness 41 2 4 0 red cyan
+    check (backedIn witnessContext = [| slot |]) "the witness lost its vertex buffer"
+    let struct (_, slotPages, _) = hostResources.[slot]
+    let witnessLease = leaseDevice witness 41
+    let checkWitness () = vgpuLeaseCheck witness 0 (pair 41 false)
+    stageGeometry 1 3 1 |> ignore
+    let before = HashSet<KPtr>(allocations.Keys)
+    let releasesBefore = pageReleases.Count
+    let mark = history.Count
+    misfence <- 0x107
+    let submitTo seam resources grant = vgpuSubmitUser3dFor seam 0 resources (indexed red cyan) grant 0 -1
+    let rc = submitTo victim (pair 43 true) 4
+    let commands = history.GetRange(mark, history.Count - mark)
+    let made = createdBy commands
+    let stuck = allocations.Keys |> Seq.filter (fun p -> not (before.Contains p)) |> Seq.toArray
+    check (misfence = 0 && rc <> RENDER_OK && not vgpuControlLive) "the driver accepted another command's fence"
+    check (commands.[commands.Count - 1].Opcode = 0x107) "the driver went on after an unconfirmed detachment"
+    check (stuck.Length = 1) "pages were freed after an unconfirmed detachment"
+    let held name =
+        check (pageReleases.Count = releasesBefore) (name + ": freed pages before a reset")
+        check (vgpuQuarantineBacking = stuck.[0] && int vgpuQuarantinePages = allocations.[stuck.[0]])
+              (name + ": the driver does not own the quarantined pages")
+        check (not locked && history.Count = mark + commands.Count) (name + ": reached the stopped device")
+        check (leaseDevice victim 43 = 0 && leaseDevice victim 44 = 0) (name + ": published a key")
+        check (stuck |> Array.forall allocations.ContainsKey) (name + ": freed quarantined pages")
+        check (made |> Array.forall hostResources.ContainsKey) (name + ": lost a quarantined buffer")
+    held "fault"
+    for name, seam, k, cold in
+        [ "retry", victim, 43, true; "failed keys", victim, 43, false
+          "earlier keys", victim, 41, false; "sibling's keys", sibling, 41, false ] do
+        check (submitTo seam (pair k cold) 4 <> RENDER_OK) (name + ": drew on a stopped device")
+        held name
+    vgpuReleaseTexture victim 43 |> ignore
+    vgpuReapImages ()
+    for seam in [ victim; sibling ] do vgpuDropImages seam
+    held "teardown"
+    readDevice siblingTarget |> expectSplit "sibling of the fault" 1 yellow blue
+    check (checkWitness () = RENDER_OK && vgpuContextValid witness.Clients.[0]) "the witness lost its records before the reset"
+
+    // The release below may free only what the driver owns, each allocation once.
+    let releases name expected =
+        let start = pageReleases.Count
+        vgpuFreeAfterReset ()
+        let freed = pageReleases.GetRange(start, pageReleases.Count - start).ToArray()
+        check (Array.sort freed = Array.sort expected) (sprintf "%s: freed %A, not %A" name freed expected)
+        check (kIsNull vgpuQuarantineBacking && vgpuQuarantinePages = 0<pages> && kIsNull vgpuCmdBuf)
+              (name + ": the driver still names freed pages")
+    let commandPages, issued, serial = vgpuCmdBuf, vgpuExportIssued, vgpuContextSerial
+    stopRenderer ()
+    check (pageReleases.Count = releasesBefore) "the renderer's cleanup freed guest pages"
+    releases "reset" [| stuck.[0]; slotPages; commandPages |]
+    before.ExceptWith [ slotPages; commandPages ]
+    check (before.SetEquals allocations.Keys) "the reset freed or kept something else"
+
+    // The witness still names its old lease and context, but fresh records know neither.
+    vgpuCmdBuf <- vqAllocPages vgpuCmdBufPages
+    let freshPages = vgpuCmdBuf
+    check (leaseDevice witness 41 = witnessLease && checkWitness () = RENDER_ERR_LEASE_MISS) "a lease survived the reset"
+    check (not (vgpuContextValid witness.Clients.[0])) "a context survived the reset"
+    check (vgpuExportIssued = issued && vgpuContextSerial = serial && vgpuContextCount = 0) "the reset rewound a counter"
+    let next = vgpuExportNextDevice ()
+    check (next > witnessLease && not (longLived.Contains next)) "the reset made an old device ID available"
+    // Releasing the pages does not restart the driver.
+    check (submitTo witness (pair 41 false) 0 = RENDER_ERR_RETIRED) "the driver accepted work after the reset"
+    check (not locked && history.Count = mark + commands.Count) "a command followed the reset"
+    releases "second reset" [| freshPages |]
+    printfn "buffer leases: an unconfirmed detachment stopped the driver and kept its pages until the renderer was gone"
 
 let test () =
     vqCtxInit ()
@@ -877,6 +1258,10 @@ let test () =
         check (holders >= 3) "room for kept buffers was left unused" // the small ones take part of the fourth's
     for seam in crowd do drop seam
 
+    residency ()
+    draw "sibling of leases" b blue yellow |> ignore
+    pixelsOf b |> expect "sibling of leases" yellow blue
+
     for seam in [ b; again; legacy ] do drop seam
     check (contexts.Count = 0 && hostResources.Count = 0 && objects.Count = 0) "contexts or resources leaked"
     check (pageUsed = pagesBefore) "backing pages leaked"
@@ -884,8 +1269,10 @@ let test () =
 
 let callbacks = GCHandle.Alloc([| 1n; 0n; 0n; 0n; 0n |], GCHandleType.Pinned)
 virgl_renderer_init(1n, 9, callbacks.AddrOfPinnedObject()) |> succeeded "init" // EGL, surfaceless
+rendererLive <- true
 try test ()
-finally virgl_renderer_cleanup(1n)
+    quarantine () // stops the driver, so nothing can follow it
+finally stopRenderer ()
 printfn "PASS: scoped contexts and kept vertex buffers: isolation, warm reuse, rejection, shader, vertex and shape change, failure, bounds, export, expiry and owner death"
 FS
 } > "$testfile"

@@ -64,11 +64,16 @@ let newDeviceId () =
     lastDeviceId <- lastDeviceId + 1
     lastDeviceId
 
-// The driver's own table of persistent textures, which outlive the context of
-// the submission that creates them, for one worker.
+// The driver's own table of persistent textures and leased buffers, which outlive
+// the context of the submission that creates them, for one worker.
 let seam = renderTableCreate 1
 renderGrantCache seam 0 |> check "grant persistent textures"
+renderGrantContext seam 0 |> check "grant buffer leases"
 let livePersistent () = renderCacheLive seam 0
+let liveLeases () = renderLeaseLive seam 0
+// Vertex-buffer uploads that virglrenderer completed since withRenderer began.
+let mutable vertexUploadBytes = 0L
+let mutable vertexUploadWrites = 0
 // Submissions that reached the driver, whether or not it accepted them.
 let mutable submissions = 0
 let mutable rendererReported = false
@@ -99,8 +104,13 @@ let submitNative (desc: uint32[]) (stream: uint32[]) (uploads: byte[][]) index (
     planned |> check "OS submission plan"
 
     let known = resources |> Array.map (fun r -> renderCacheDevice seam 0 (renderCacheKey r))
-    // Persistent textures that this submission creates.
+    // Persistent textures and leased buffers that this submission creates.
     let fresh = Array.init count (fun i -> renderCacheKey resources.[i] <> 0 && known.[i] = 0)
+    // A new lease is never cleared, so its upload must cover the whole buffer.
+    for i = 0 to count-1 do
+        let r = resources.[i]
+        if fresh.[i] && r.Target = RENDER_TARGET_BUFFER && (r.UploadBytes <> r.Width || r.UploadBytes <> r.ByteSize) then
+            failwith "incomplete upload of a new buffer lease"
     let deviceIds = known |> Array.map (fun id -> if id <> 0 then id else newDeviceId ())
     let commands = Array.zeroCreate stream.Length
     renderValidateAndRewriteStream (Array.map int stream) resources deviceIds commands |> check "OS packet validation"
@@ -121,10 +131,14 @@ let submitNative (desc: uint32[]) (stream: uint32[]) (uploads: byte[][]) index (
                 virgl_renderer_resource_create(args, 0n, 0) |> check "create resource"
                 created.Add id
             virgl_renderer_ctx_attach_resource(1, id)
-            if uploads.[i].Length > 0 then transfer true i uploads.[i]
+            if uploads.[i].Length > 0 then
+                transfer true i uploads.[i]
+                if r.Target = RENDER_TARGET_BUFFER && (r.Bind &&& RENDER_BIND_VERTEX_BUFFER) <> 0 then
+                    vertexUploadBytes <- vertexUploadBytes + int64 uploads.[i].Length
+                    vertexUploadWrites <- vertexUploadWrites + 1
         // The driver zeroes every new texture that outlives this submission.
         for i = 0 to count-1 do
-            if fresh.[i] || (retains && i = index) then
+            if (fresh.[i] && resources.[i].Target <> RENDER_TARGET_BUFFER) || (retains && i = index) then
                 let clear = renderInitialClear deviceIds.[i] resources.[i].Format
                 virgl_renderer_submit_cmd(clear, 1, clear.Length) |> check "initial clear"
         virgl_renderer_submit_cmd(commands, 1, commands.Length) |> check "submit"
@@ -145,7 +159,7 @@ let submitNative (desc: uint32[]) (stream: uint32[]) (uploads: byte[][]) index (
             created.Remove retained |> ignore
         for i = 0 to count-1 do
             if fresh.[i] then
-                renderCacheCommit seam 0 resources.[i] deviceIds.[i] |> check "commit persistent texture"
+                renderCacheCommit seam 0 resources.[i] deviceIds.[i] |> check "commit persistent resource"
                 created.Remove deviceIds.[i] |> ignore
     finally
         virgl_renderer_context_destroy(1)
@@ -185,13 +199,16 @@ let submitOnWorker = Gpu1Submit(fun desc stream uploads rbIndex result ->
     finally virgl_renderer_cleanup(1n))
 
 /// Run an image-mode test in one renderer session, on this thread. Every device
-/// must have released its persistent textures by the end of the test.
+/// must have released its persistent textures and buffer leases by the end of the test.
 let withRenderer test =
     reads.Clear()
+    vertexUploadBytes <- 0L
+    vertexUploadWrites <- 0
     virgl_renderer_init(1n,9,callbacks.AddrOfPinnedObject()) |> check "renderer init"
     try
         test ()
         if livePersistent () <> 0 then failwithf "%d persistent textures were not released" (livePersistent ())
+        if liveLeases () <> 0 then failwithf "%d buffer leases were not released" (liveLeases ())
     finally
         for id in images.Values do virgl_renderer_resource_unref id
         images.Clear()
