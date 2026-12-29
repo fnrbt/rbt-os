@@ -135,9 +135,9 @@ fi
 mkdir -p "$WORKDIR/esp/EFI/BOOT"
 install -m 0644 "$efi" "$WORKDIR/esp/EFI/BOOT/BOOTX64.EFI"
 # A standalone KVM host can run just the drivers and prebuilt EFI/pages.
+hold=()
 if [[ -x "$ROOT/tools/build/b" || -n ${B_PIN_DIR:-} ]]; then
-    "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --kvm --weight "$cpus" --mem "$memory" \
-        --max "$((seconds * boots))" --tag engine-screen
+    hold=(/bin/bash "$ROOT/scripts/engine_windows_vm.sh" "$cpus" "$memory" "$((seconds * boots))")
 fi
 
 if [[ ${BROWSER_LIVE:-0} == 1 ]]; then
@@ -153,7 +153,7 @@ fi
 
 # q35's built-in relative PS/2 mouse and keyboard; no USB tablet or host window.
 # The driver grabs the horizontal Motif title and clicks its close button.
-exec "${isolate[@]}" python3 -IB "${driver[@]}" "$WORKDIR" "$seconds" \
+exec "${hold[@]}" "${isolate[@]}" python3 -IB "${driver[@]}" "$WORKDIR" "$seconds" \
     "$qemu" -machine q35,accel=kvm -cpu host -m "$memory" -smp "$cpus" "${extra[@]}" \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=${OVMF_CODE//,/,,}" \
     -drive format=raw,file=fat:rw:esp \
