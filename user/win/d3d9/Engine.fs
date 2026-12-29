@@ -1852,14 +1852,38 @@ let fillNull (e: int64) (samplers: int64) : int =
             i <- i + 1L
     sent
 
-/// Can a pixel shader with this PColorMask draw to the resolved targets? The renderer has no way to
-/// discard oC1, so render target 1 must be there. Its COLORWRITEENABLE1 has to be the default or
-/// that of target 0, whose mask applies to both.
-let checkSecond (e: int64) (d: int64) (colorMask: int64) : int =
+// What ValidateDevice reports where a draw is only NotAvailable
+[<Literal>]
+let WrongTextureFormat = 0x88760818
+[<Literal>]
+let UnsupportedColorOperation = 0x88760819
+[<Literal>]
+let UnsupportedColorArg = 0x8876081A
+[<Literal>]
+let UnsupportedAlphaOperation = 0x8876081B
+[<Literal>]
+let UnsupportedAlphaArg = 0x8876081C
+[<Literal>]
+let TooManyOperations = 0x8876081D
+[<Literal>]
+let ConflictingRenderState = 0x88760821
+
+/// Can a pixel shader with this PColorMask draw if render target 1 is bound, or not? The renderer has
+/// no way to discard oC1, so the target must be there. Its COLORWRITEENABLE1 has to be the default or
+/// that of target 0, whose mask applies to both. Changes nothing.
+let secondStatus (d: int64) (colorMask: int64) (bound: bool) : int =
     if (colorMask &&& 2L) = 0L then Ok
     else
         let mask = read32 (d + InertStates + 760L) // COLORWRITEENABLE1
-        if get e ETargetSecond = 0L || (mask <> 15L && mask <> get d ColorWrite) then NotAvailable else Ok
+        if not bound || (mask <> 15L && mask <> get d ColorWrite) then ConflictingRenderState else Ok
+
+/// The same for a draw to the resolved targets
+let checkSecond (e: int64) (d: int64) (colorMask: int64) : int =
+    if secondStatus d colorMask (get e ETargetSecond <> 0L) < 0 then NotAvailable else Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreValidateSecond")>]
+let engineValidateSecond (d: int64) (colorMask: int64) (bound: int64) : int =
+    secondStatus d colorMask (bound <> 0L)
 
 /// Repeat the draw of a clear for render target 1, if there is one, after `first` cleared target 0.
 /// `state` is only the color part of a state key: depth is already clear.
@@ -2067,34 +2091,53 @@ let selectCoordinates (d: int64) (set: int64) : unit =
         put d TexOffset offset
         put d TexChannels (coordinateBytes fvf set >>> 2)
 
-/// Set Textured for the next draw, and what depends on it. NotAvailable if the stage states ask
-/// for anything but one texture, the diffuse color, or a product of the two.
-[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixed")>]
-let enginePrepareFixed (e: int64) (d: int64) (bound: int64) : int =
-    put d Textured 0L
+/// Does stageCombine support the operation `key` in stage 0? If so, a failure is due to an argument.
+let supportedOperation (e: int64) (key: int64) : bool =
+    let operation = stageState e 0L key
+    operation >= 2L && operation <= 4L
+
+/// What the stage states ask for: a combination as in ECombine if stage 0 samples its texture, 0 if
+/// only the diffuse color is left, or a negative error. That is the case for anything but one
+/// texture, the diffuse color, or a product of the two. Changes nothing.
+let fixedStatus (e: int64) (bound: int64) : int =
     // This disables the whole stage, alpha included, and all later ones.
-    if stageState e 0L StageColorOp = 1L then Ok
-    elif stageState e 1L StageColorOp <> 1L || stageState e 0L StageResultArg <> 1L then NotAvailable
+    if stageState e 0L StageColorOp = 1L then 0
+    elif stageState e 1L StageColorOp <> 1L then TooManyOperations
+    elif stageState e 0L StageResultArg <> 1L then ConflictingRenderState
     else
         let color = stageCombine e StageColorOp
         let alpha = if stageState e 0L StageAlphaOp = 1L then Diffuse else stageCombine e StageAlphaOp
-        if color = 0L || alpha = 0L then NotAvailable
-        elif color = Diffuse && alpha = Diffuse then Ok
+        if color = 0L then
+            if supportedOperation e StageColorOp then UnsupportedColorArg else UnsupportedColorOperation
+        elif alpha = 0L then
+            if supportedOperation e StageAlphaOp then UnsupportedAlphaArg else UnsupportedAlphaOperation
+        elif color = Diffuse && alpha = Diffuse then 0
         elif bound = 0L then
             // A missing texture is white, so modulating leaves the diffuse color. Alpha also stays
             // diffuse where the default states select the texture's: untextured blending needs it.
             if (color = Diffuse || color = TexelDiffuse || color = DiffuseTexel) &&
-               (alpha = Diffuse || alpha = Texel || alpha = TexelDiffuse || alpha = DiffuseTexel) then Ok
-            else NotAvailable
-        else
-            // Neither generated nor transformed coordinates
-            let set = stageState e 0L StageTexCoordIndex
-            if set > 7L || stageState e 0L StageTransformFlags <> 0L then NotAvailable
-            else
-                selectCoordinates d set
-                put e ECombine (color ||| (alpha <<< 4))
-                put d Textured 1L
-                Ok
+               (alpha = Diffuse || alpha = Texel || alpha = TexelDiffuse || alpha = DiffuseTexel) then 0
+            else WrongTextureFormat
+        // Neither generated nor transformed coordinates
+        elif stageState e 0L StageTexCoordIndex > 7L || stageState e 0L StageTransformFlags <> 0L then
+            ConflictingRenderState
+        else int (color ||| (alpha <<< 4))
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreValidateFixed")>]
+let engineValidateFixed (e: int64) (bound: int64) : int = fixedStatus e bound
+
+/// Set Textured for the next draw, and what depends on it. NotAvailable if fixedStatus fails.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixed")>]
+let enginePrepareFixed (e: int64) (d: int64) (bound: int64) : int =
+    put d Textured 0L
+    let combine = fixedStatus e bound
+    if combine < 0 then NotAvailable
+    elif combine = 0 then Ok
+    else
+        selectCoordinates d (stageState e 0L StageTexCoordIndex)
+        put e ECombine (int64 combine)
+        put d Textured 1L
+        Ok
 
 /// Register token of an operand: r0 holds the texel and v0 the diffuse color.
 let operandToken (operand: int64) : int64 = if operand = Texel then 0x80E40000L else 0x90E40000L

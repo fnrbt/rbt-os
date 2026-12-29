@@ -7,7 +7,7 @@
 // Direct3D numbers the pixel samplers 0 to 15 and the vertex samplers 257 to 260
 // (D3DVERTEXTEXTURESAMPLER0 to 3). Compact stages are 0 to 15 and 16 to 19. The IDirect3DDevice9
 // methods, D3d9RecordSampler and TexReadSampler take Direct3D's numbers; TexPrepare,
-// TexPrepareSubresource and TexDrawBudget take compact ones.
+// TexPrepareSubresource, TexDrawBudget and TexValidate take compact ones.
 enum { TexPixelStages = 16, TexVertexStages = 4, TexStages = TexPixelStages + TexVertexStages };
 
 // The compact stage, or TexStages if there is none.
@@ -100,6 +100,19 @@ HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UIN
 // selected level as RGBA8, even if already uploaded; render targets need no upload. Unbound
 // stages share one 1x1 black texture, of one page. This has no side effects.
 UINT TexDrawBudget(UINT samplerMask, UINT attachments);
+
+// Whether compact stage 0, which the fixed-function pipeline samples, has a texture of any type.
+// This takes no reference.
+BOOL TexFixedBound(void);
+// For ValidateDevice: whether TexTargets, and TexPrepare for every stage in samplerMask (as for
+// TexDrawBudget), would accept the current bindings and states. This has no side effects, so it
+// cannot predict failures of uploads or allocations. Stages that are not in the mask are ignored,
+// and unbound ones are valid. Checks the targets first, then the stages in ascending order:
+//   D3DERR_CONFLICTINGRENDERSTATE  the targets do not agree, or a sampled texture is a current
+//                                  color target or has its selected level locked for writing
+//   D3DERR_WRONGTEXTUREFORMAT      a sampled texture is a cube, or HDR and read as sRGB
+//   D3DERR_INVALIDCALL             the mask has bits from 20 up
+HRESULT TexValidate(UINT samplerMask);
 #endif
 
 // The current operation has taken its handles (or failed): destroy what only it still used,

@@ -530,6 +530,8 @@ static void drawPanel(const struct Frame *frame, const struct Panel *panel, HRES
 
 // Draws with valid shaders that do not fit together, for ours only. They would cover some of the
 // background, which verify checks, and the valid draws of the packed frame follow in the same scene.
+// ValidateDevice must refuse each pair before its draw does, without writing the number of passes, and
+// must accept the packed pair afterwards. Wine does not validate the pairs.
 static void testRefusedDraws(void)
 {
     const struct Frame pairs[] = {
@@ -543,9 +545,18 @@ static void testRefusedDraws(void)
         panel.left += 32; // over the gap between two panels
         fprintf(stderr, "sm3-flow.c: refused draw: %s\n", panel.name);
         OK(IDirect3DDevice9_SetVertexShader(device, pairs[i].vertex));
+        OK(IDirect3DDevice9_SetPixelShader(device, pairs[i].branch)); // as drawPanel does again
+        DWORD passes = 0xcccccccc;
+        expect(__LINE__, panel.name, IDirect3DDevice9_ValidateDevice(device, &passes), D3DERR_INVALIDCALL);
+        CHECK(passes == 0xcccccccc);
         drawPanel(&pairs[i], &panel, D3DERR_INVALIDCALL);
     }
+    // The pair of the first valid draw
+    DWORD passes = 0xcccccccc;
     OK(IDirect3DDevice9_SetVertexShader(device, shaders.packedVertex));
+    OK(IDirect3DDevice9_SetPixelShader(device, shaders.packedBranch));
+    OK(IDirect3DDevice9_ValidateDevice(device, &passes));
+    CHECK(passes == 1);
 }
 
 // Read the target back over different contents, and compare every pixel. The X byte is undefined.

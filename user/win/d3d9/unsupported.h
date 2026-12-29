@@ -49,7 +49,8 @@
     X(GetTextureStageState, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD *) \
     X(SetTextureStageState, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD) \
     X(SetStreamSourceFreq, UINT, UINT) \
-    X(GetStreamSourceFreq, UINT, UINT *)
+    X(GetStreamSourceFreq, UINT, UINT *) \
+    X(ValidateDevice, DWORD *)
 #endif
 
 // Setters that a state block would record. Calling one while recording makes
@@ -81,7 +82,6 @@
     X(GetFrontBufferData, UINT, IDirect3DSurface9 *) \
     X(CreateStateBlock, D3DSTATEBLOCKTYPE, IDirect3DStateBlock9 **) \
     X(SetClipStatus, const D3DCLIPSTATUS9 *) \
-    X(ValidateDevice, DWORD *) \
     X(SetPaletteEntries, UINT, const PALETTEENTRY *) \
     X(GetPaletteEntries, UINT, PALETTEENTRY *) \
     X(GetCurrentTexturePalette, UINT *) \

@@ -17,8 +17,9 @@
 // After these cases, one scene switches between model 2 and fixed function draw by draw, with a
 // texture, constants, transforms, scissor, alpha test and blending. wantedDraw decides there too.
 //
-// ValidateDevice must report one pass with the builtin DLL. Ours does not support it, so there
-// its result is only reported.
+// ValidateDevice, called immediately before each draw, must predict it: with both DLLs it returns
+// what wantedDraw says. On success it reports one pass, on failure it leaves the count untouched.
+// It is checked separately from the draw's own result.
 //
 // Standard output belongs to the protocol of blit-submit.c, so reports go to standard error: a
 // line with all details for each case that fails, and summaries. The status is 1 if any failed.
@@ -40,8 +41,7 @@ static BOOL builtin;
 static struct {
     int drawn, invalid, unavailable; // Cases that passed, by the result of the draw
     int failed;
-    int validated;         // Cases in which ValidateDevice reported one pass
-    HRESULT notValidated;  // Its last result in any other case
+    int validated; // Cases in which ValidateDevice did as wanted, whatever the draw did
 } tally;
 
 static const char *dll(void) { return builtin ? "builtin" : "ours"; }
@@ -147,6 +147,14 @@ static HRESULT wantedDraw(const VertexStage *v, const PixelStage *p)
     return v->model && p->model ? D3DERR_INVALIDCALL : D3DERR_NOTAVAILABLE;
 }
 
+// ValidateDevice must return what the draw should, and write the pass count only on success.
+#define PASS_POISON 0xdeadbeeful
+static DWORD wantedPasses(HRESULT wanted) { return SUCCEEDED(wanted) ? 1 : PASS_POISON; }
+static BOOL validatedAs(HRESULT wanted, HRESULT got, DWORD passes)
+{
+    return got == wanted && passes == wantedPasses(wanted);
+}
+
 // Adds the case to the tally, and reports it if it fails.
 static void runCase(const VertexStage *v, const PixelStage *p, enum AlphaTest alpha,
                     IDirect3DVertexDeclaration9 *declaration, IDirect3DSurface9 *back, IDirect3DSurface9 *memory)
@@ -155,7 +163,7 @@ static void runCase(const VertexStage *v, const PixelStage *p, enum AlphaTest al
     const DWORD wantedAlpha = (diffuse >> 24) >> (!!v->model + !!p->model);
     const DWORD outside = background & 0xffffff;
     D3DLOCKED_RECT locked = {0};
-    DWORD passes = 0;
+    DWORD passes = PASS_POISON;
 
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, alpha != AlphaOff));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL));
@@ -197,24 +205,22 @@ static void runCase(const VertexStage *v, const PixelStage *p, enum AlphaTest al
     OK(IDirect3DSurface9_UnlockRect(memory));
     const HRESULT present = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
 
-    const BOOL validated = validate == D3D_OK && passes == 1;
-    if (validated) ++tally.validated;
-    else tally.notValidated = validate;
-
     const HRESULT wanted = wantedDraw(v, p);
+    const BOOL validated = validatedAs(wanted, validate, passes);
+    tally.validated += validated;
     if (SUCCEEDED(input) && SUCCEEDED(bindVertex) && SUCCEEDED(bindPixel) && SUCCEEDED(end) && SUCCEEDED(read) &&
-        SUCCEEDED(present) && draw == wanted && (validated || !builtin) && !wrongInside && !wrongOutside) {
+        SUCCEEDED(present) && draw == wanted && validated && !wrongInside && !wrongOutside) {
         ++*(draw == D3D_OK ? &tally.drawn : draw == D3DERR_INVALIDCALL ? &tally.invalid : &tally.unavailable);
         return;
     }
     ++tally.failed;
     fprintf(stderr,
             "FAIL %s %s+%s alpha=%s%s: draw %08lx, want %08lx; input %08lx vs %08lx ps %08lx "
-            "validate %08lx (%lu passes) end %08lx read %08lx present %08lx; center %06lx, drawn would be %06lx, "
+            "validate %08lx passes %08lx, want %08lx passes %08lx; end %08lx read %08lx present %08lx; center %06lx, drawn would be %06lx, "
             "exterior %06lx, background %06lx; wrong pixels: %d inside, %d outside\n",
             dll(), v->name, p->name, alphaNames[alpha], v->model == p->model ? " (control)" : "", (DWORD)draw,
-            (DWORD)wanted, (DWORD)input, (DWORD)bindVertex, (DWORD)bindPixel, (DWORD)validate, passes, (DWORD)end,
-            (DWORD)read, (DWORD)present, center, drawn, exterior, outside, wrongInside, wrongOutside);
+            (DWORD)wanted, (DWORD)input, (DWORD)bindVertex, (DWORD)bindPixel, (DWORD)validate, passes, (DWORD)wanted,
+            wantedPasses(wanted), (DWORD)end, (DWORD)read, (DWORD)present, center, drawn, exterior, outside, wrongInside, wrongOutside);
 }
 
 static void setFixedState(void)
@@ -368,8 +374,9 @@ static void expectPanel(DWORD want[Size][Size], size_t i)
 }
 
 // The world matrix and c1 change only for the stage that uses them. For the others they are stale,
-// and would misplace the panel.
-static HRESULT drawPanel(size_t i, IDirect3DVertexDeclaration9 *declaration)
+// and would misplace the panel. ValidateDevice comes after all state changes, right before the draw,
+// so an answer left over from an earlier panel shows.
+static HRESULT drawPanel(size_t i, IDirect3DVertexDeclaration9 *declaration, HRESULT *validate, DWORD *passes)
 {
     static const float scale[4] = {2.f * PanelWidth / Size, -2.f * PanelHeight / Size, 1.f, 1.f};
     const struct Panel *panel = &panels[i];
@@ -408,6 +415,8 @@ static HRESULT drawPanel(size_t i, IDirect3DVertexDeclaration9 *declaration)
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHABLENDENABLE, panel->blended));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, panel->cut));
     if (panel->cut) OK(IDirect3DDevice9_SetScissorRect(device, &cut));
+    *passes = PASS_POISON;
+    *validate = IDirect3DDevice9_ValidateDevice(device, passes);
     return IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2,
                                             panel->vertex == OnScreen ? (const void *)screen : unit, v->stride);
 }
@@ -451,8 +460,9 @@ static BOOL runScene(void)
     IDirect3DTexture9 *texture = NULL;
     IDirect3DSurface9 *back = NULL, *memory = NULL;
     D3DLOCKED_RECT locked = {0};
-    HRESULT results[COUNT(panels)];
-    int drawn = 0, wrongResults = 0, wrongPixels = 0;
+    HRESULT results[COUNT(panels)], validations[COUNT(panels)];
+    DWORD passes[COUNT(panels)];
+    int drawn = 0, wrongResults = 0, wrongValidations = 0, wrongPixels = 0;
 
     OK(IDirect3DDevice9_CreateVertexDeclaration(device, elements, &declaration));
     OK(IDirect3DDevice9_CreateVertexShader(device, panelVertexCode, vertex));
@@ -469,7 +479,7 @@ static BOOL runScene(void)
 
     OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, background, 1.f, 0));
     OK(IDirect3DDevice9_BeginScene(device));
-    for (size_t i = 0; i < COUNT(panels); ++i) results[i] = drawPanel(i, declaration);
+    for (size_t i = 0; i < COUNT(panels); ++i) results[i] = drawPanel(i, declaration, &validations[i], &passes[i]);
     OK(IDirect3DDevice9_EndScene(device));
 
     for (int y = 0; y < Size; ++y)
@@ -481,6 +491,14 @@ static BOOL runScene(void)
         if (SUCCEEDED(wanted)) {
             expectPanel(want, i);
             ++drawn;
+        }
+        if (!validatedAs(wanted, validations[i], passes[i])) {
+            ++wrongValidations;
+            fprintf(stderr,
+                    "FAIL %s scene, panel %d, %s+%s: validate %08lx passes %08lx, want %08lx passes %08lx; "
+                    "draw %08lx\n",
+                    dll(), (int)i, v->name, p->name, (DWORD)validations[i], passes[i], (DWORD)wanted,
+                    wantedPasses(wanted), (DWORD)results[i]);
         }
         if (results[i] == wanted) continue;
         ++wrongResults;
@@ -504,8 +522,10 @@ static BOOL runScene(void)
         }
     OK(IDirect3DSurface9_UnlockRect(memory));
     OK(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL));
-    fprintf(stderr, "stage-pairs.c: %s: scene: %d draws wanted, %d rejections; %d wrong results, %d wrong pixels\n",
-            dll(), drawn, (int)COUNT(panels) - drawn, wrongResults, wrongPixels);
+    fprintf(stderr,
+            "stage-pairs.c: %s: scene: %d draws wanted, %d rejections; %d wrong results, %d wrong validations, "
+            "%d wrong pixels\n",
+            dll(), drawn, (int)COUNT(panels) - drawn, wrongResults, wrongValidations, wrongPixels);
 
     OK(IDirect3DDevice9_SetVertexShader(device, NULL));
     OK(IDirect3DDevice9_SetPixelShader(device, NULL));
@@ -516,7 +536,7 @@ static BOOL runScene(void)
     IDirect3DSurface9_Release(memory);
     IDirect3DSurface9_Release(back);
     IDirect3DVertexDeclaration9_Release(declaration);
-    return !wrongResults && !wrongPixels;
+    return !wrongResults && !wrongValidations && !wrongPixels;
 }
 
 int main(void)
@@ -546,9 +566,6 @@ int main(void)
             "%d D3DERR_NOTAVAILABLE; %d failed\n",
             dll(), tally.drawn, tally.invalid, tally.unavailable, tally.failed);
     const int cases = tally.drawn + tally.invalid + tally.unavailable + tally.failed;
-    fprintf(stderr, "stage-pairs.c: %s: ValidateDevice reported one pass in %d of %d cases", dll(), tally.validated,
-            cases);
-    if (tally.validated < cases) fprintf(stderr, "; last other result %08lx", (DWORD)tally.notValidated);
-    fprintf(stderr, "\n");
+    fprintf(stderr, "stage-pairs.c: %s: ValidateDevice as wanted in %d of %d cases\n", dll(), tally.validated, cases);
     return tally.failed || !scene;
 }

@@ -948,18 +948,25 @@ HRESULT TexColorFormat(D3DFORMAT *format)
     return S_OK;
 }
 
+// Whether the bound targets can be used together. This has no side effects.
+static BOOL texTargetsAgree(void)
+{
+    const struct TexSurface *color = tex.color, *second = tex.second, *depth = tex.depth;
+    // RGCS requires all targets to have exactly the same size.
+    if (!color || (depth && (depth->width != color->width || depth->height != color->height))) return FALSE;
+    // The color targets share one pipeline state, so they also need the same format.
+    return !second || (second != color && second->width == color->width && second->height == color->height &&
+                       second->parent->format == color->parent->format);
+}
+
 HRESULT TexTargets(UINT64 *colorView,UINT64 *depthView, UINT *width, UINT *height)
 {
     if (!colorView || !depthView || !width || !height) return D3DERR_INVALIDCALL;
     *colorView = 0;
     *depthView = UINT64_MAX;
     *width = *height = 0;
+    if (!texTargetsAgree()) return D3DERR_INVALIDCALL;
     struct TexSurface *color = tex.color, *second = tex.second, *depth = tex.depth;
-    // RGCS requires all targets to have exactly the same size.
-    if (!color || (depth && (depth->width != color->width || depth->height != color->height))) return D3DERR_INVALIDCALL;
-    // The color targets share one pipeline state, so they also need the same format.
-    if (second && (second == color || second->width != color->width || second->height != color->height ||
-                   second->parent->format != color->parent->format)) return D3DERR_INVALIDCALL;
     HRESULT hr = color->parent->implicit ? S_OK : texUse(color);
     if (SUCCEEDED(hr) && second && !second->parent->implicit) hr = texUse(second);
     if (SUCCEEDED(hr) && depth && !depth->parent->implicit) hr = texUse(depth);
@@ -1318,10 +1325,13 @@ static HRESULT texSampler(UINT stage, UINT64 *out)
     return S_OK;
 }
 
-HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UINT64 *sampler)
+static BOOL texReadsSrgb(UINT stage) { return tex.states[stage][D3DSAMP_SRGBTEXTURE] != 0; }
+
+// The surface that a draw would sample, NULL if nothing is bound, or why it cannot. This and
+// texFindSampled have no side effects: TexValidate relies on that.
+static HRESULT texFindSubresource(UINT stage, UINT face, UINT mip, struct TexSurface **out)
 {
-    if (!view || !sampler) return D3DERR_INVALIDCALL;
-    *view = *sampler = 0;
+    *out = NULL;
     if (stage >= TexStages) return D3DERR_INVALIDCALL;
     struct TexResource *r = tex.textures[stage];
     if (!r) return S_OK;
@@ -1329,9 +1339,30 @@ HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UIN
     // Neither half-written data nor any level of a current target's texture can be sampled.
     if (!s || texIsBeingWritten(s) || (tex.color && tex.color->parent == r) ||
         (tex.second && tex.second->parent == r)) return D3DERR_INVALIDCALL;
-    const BOOL srgb = tex.states[stage][D3DSAMP_SRGBTEXTURE] != 0;
     // The renderer would refuse such a view, and close the connection.
-    if (srgb && texIsHdr(r->format)) return D3DERR_NOTAVAILABLE;
+    if (texReadsSrgb(stage) && texIsHdr(r->format)) return D3DERR_NOTAVAILABLE;
+    *out = s;
+    return S_OK;
+}
+
+// The same for the subresource that the bindings select.
+static HRESULT texFindSampled(UINT stage, struct TexSurface **out)
+{
+    *out = NULL;
+    if (stage >= TexStages) return D3DERR_INVALIDCALL;
+    const struct TexResource *r = tex.textures[stage];
+    if (!r) return S_OK;
+    if (r->type != D3DRTYPE_TEXTURE) return D3DERR_NOTAVAILABLE;
+    // MIPFILTER is always D3DTEXF_NONE, with which Direct3D ignores MAXMIPLEVEL. Only
+    // the LOD of a managed texture selects a level; texSetLod has clamped it.
+    return texFindSubresource(stage, 0, r->lod, out);
+}
+
+// Make a surface from texFindSubresource or texFindSampled ready. The outputs are already 0.
+static HRESULT texPrepareSurface(UINT stage, struct TexSurface *s, UINT64 *view, UINT64 *sampler)
+{
+    const struct TexResource *r = s->parent;
+    const BOOL srgb = texReadsSrgb(stage);
     UINT64 handle = 0;
     HRESULT hr = texSampler(stage, &handle);
     if (SUCCEEDED(hr)) hr = texRefresh(s);
@@ -1344,20 +1375,43 @@ HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UIN
     return S_OK;
 }
 
+HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UINT64 *sampler)
+{
+    if (!view || !sampler) return D3DERR_INVALIDCALL;
+    *view = *sampler = 0;
+    struct TexSurface *s;
+    const HRESULT hr = texFindSubresource(stage, face, mip, &s);
+    return FAILED(hr) || !s ? hr : texPrepareSurface(stage, s, view, sampler);
+}
+
 HRESULT TexPrepare(UINT stage, UINT64 *view, UINT64 *sampler)
 {
     if (!view || !sampler) return D3DERR_INVALIDCALL;
     *view = *sampler = 0;
-    if (stage >= TexStages) return D3DERR_INVALIDCALL;
-    const struct TexResource *r = tex.textures[stage];
-    if (!r) return S_OK;
-    if (r->type != D3DRTYPE_TEXTURE) return D3DERR_NOTAVAILABLE;
-    // MIPFILTER is always D3DTEXF_NONE, with which Direct3D ignores MAXMIPLEVEL. Only
-    // the LOD of a managed texture selects a level; texSetLod has clamped it.
-    return TexPrepareSubresource(stage, 0, r->lod, view, sampler);
+    struct TexSurface *s;
+    const HRESULT hr = texFindSampled(stage, &s);
+    return FAILED(hr) || !s ? hr : texPrepareSurface(stage, s, view, sampler);
 }
 
 #ifdef D3D9_ENGINE
+BOOL TexFixedBound(void)
+{
+    return tex.textures[0] != NULL;
+}
+
+HRESULT TexValidate(UINT samplerMask)
+{
+    if (samplerMask >> TexStages) return D3DERR_INVALIDCALL;
+    if (!texTargetsAgree()) return D3DERR_CONFLICTINGRENDERSTATE;
+    for (UINT mask = samplerMask; mask; mask &= mask - 1) {
+        struct TexSurface *s;
+        const HRESULT hr = texFindSampled((UINT)__builtin_ctz(mask), &s);
+        // A draw reports an unsupported type or format as unavailable, and a conflicting use as invalid.
+        if (FAILED(hr)) return hr == D3DERR_NOTAVAILABLE ? D3DERR_WRONGTEXTUREFORMAT : D3DERR_CONFLICTINGRENDERSTATE;
+    }
+    return S_OK;
+}
+
 UINT TexDrawBudget(UINT samplerMask, UINT attachments)
 {
     enum { MaxResources = 16, MaxBytes = 64 << 20, Page = 4096 }; // limits of Gpu/1

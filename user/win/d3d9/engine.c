@@ -227,6 +227,13 @@ _Static_assert(sizeof engine.vertexCode == 116 && sizeof engine.pixelCode == 92 
 _Static_assert(D3DRS_ALPHAREF == 24 && D3DRS_ALPHAFUNC == 25 && D3DCMP_NEVER == 1 && D3DCMP_ALWAYS == 8, "alpha test");
 _Static_assert(D3DTSS_CONSTANT == 32 && D3DTSS_TEXCOORDINDEX == 11 && D3DTSS_TEXTURETRANSFORMFLAGS == 24 &&
                D3DTSS_RESULTARG == 28, "texture stage states");
+_Static_assert((uint32_t)D3DERR_WRONGTEXTUREFORMAT == 0x88760818 &&
+               (uint32_t)D3DERR_UNSUPPORTEDCOLOROPERATION == 0x88760819 &&
+               (uint32_t)D3DERR_UNSUPPORTEDCOLORARG == 0x8876081a &&
+               (uint32_t)D3DERR_UNSUPPORTEDALPHAOPERATION == 0x8876081b &&
+               (uint32_t)D3DERR_UNSUPPORTEDALPHAARG == 0x8876081c &&
+               (uint32_t)D3DERR_TOOMANYOPERATIONS == 0x8876081d &&
+               (uint32_t)D3DERR_CONFLICTINGRENDERSTATE == 0x88760821, "validation errors");
 AT(struct ProgramPacket, vs, 0);
 AT(struct ProgramPacket, vsBytes, 8);
 AT(struct ProgramPacket, ps, 16);
@@ -262,6 +269,8 @@ int32_t EngineCorePresent(int64_t);
 int32_t EngineCoreSetStage(int64_t, int64_t, int64_t, int64_t);
 int32_t EngineCoreGetStage(int64_t, int64_t, int64_t, int64_t);
 int32_t EngineCorePrepareFixed(int64_t, int64_t, int64_t);
+int32_t EngineCoreValidateFixed(int64_t, int64_t);
+int32_t EngineCoreValidateSecond(int64_t, int64_t, int64_t);
 int32_t EngineCoreDrawFixed(int64_t, int64_t, int64_t);
 
 // Imported by Engine.fs as win64:NAME. HRESULTs are sign-extended.
@@ -343,4 +352,18 @@ HRESULT EngineGetStage(DWORD stage, DWORD type, DWORD *out)
 }
 
 HRESULT EnginePrepareFixed(BOOL bound) { return EngineCorePrepareFixed(E, D3d9State(), bound != 0); }
+
+HRESULT EngineValidateFixed(BOOL bound, UINT *samplerMask)
+{
+    const int32_t combine = EngineCoreValidateFixed(E, bound != 0); // Positive if stage 0 samples
+    if (combine < 0) return combine;
+    *samplerMask = combine != 0;
+    return S_OK;
+}
+
+HRESULT EngineValidateSecond(UINT colorMask, BOOL secondBound)
+{
+    return EngineCoreValidateSecond(D3d9State(), colorMask, secondBound != 0);
+}
+
 HRESULT EngineDrawFixed(BOOL clearing) { return EngineCoreDrawFixed(E, D3d9State(), clearing != 0); }

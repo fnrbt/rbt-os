@@ -94,6 +94,10 @@ void ProgramSetFrequency(UINT stream, UINT frequency);
 void ProgramReset(void);
 // Is a shader of either stage bound?
 int ProgramActive(void);
+// The shader part of ValidateDevice, for when ProgramActive: can the bound shaders draw together?
+// D3DERR_NOTAVAILABLE if a stage has none, D3DERR_INVALIDCALL if the two do not match. The masks
+// are those of struct ProgramPacket. Both pointers must be valid; they are only written on success.
+HRESULT ProgramValidate(UINT *samplerMask, UINT *colorMask);
 // For a successful SetFVF.
 void ProgramClearDecl(void);
 

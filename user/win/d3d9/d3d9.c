@@ -623,16 +623,38 @@ static HRESULT syncDepth(void)
 // Draw the fixed-function vertices that D3d9.fs has left in frame. Clears have their own call.
 static HRESULT submit(BOOL) { return rendered(EngineDrawFixed(FALSE)); }
 
-// Engine.fs evaluates the texture stages. It fails for what it cannot draw. Only draws with
-// shaders can be instanced.
+// Only draws with shaders can be instanced.
+static HRESULT checkFixedFrequency(void) { return ProgramFrequency(0) == 1 ? D3D_OK : D3DERR_NOTAVAILABLE; }
+
+// Engine.fs evaluates the texture stages. It fails for what it cannot draw.
 static HRESULT prepareFixed(void)
 {
-    if (ProgramFrequency(0) != 1) return D3DERR_NOTAVAILABLE;
-    IDirect3DBaseTexture9 *texture = NULL;
-    const HRESULT hr = TexDeviceGetTexture(&device, 0, &texture);
+    const HRESULT hr = checkFixedFrequency();
+    return SUCCEEDED(hr) ? EnginePrepareFixed(TexFixedBound()) : hr;
+}
+
+// Can the current shaders or texture stages draw with the current textures and targets? Needs no
+// scene or vertices, and changes nothing: not even what a draw would upload or create.
+static HRESULT WINAPI validateDevice(Device *, DWORD *passes)
+{
+    if (!passes) return D3DERR_INVALIDCALL;
+    if (state.lost) return D3DERR_DEVICELOST;
+    UINT samplerMask = 0, colorMask = 1; // The fixed-function pipeline writes only target 0.
+    HRESULT hr;
+    if (ProgramActive()) hr = ProgramValidate(&samplerMask, &colorMask);
+    else {
+        hr = checkFixedFrequency();
+        if (SUCCEEDED(hr)) hr = EngineValidateFixed(TexFixedBound(), &samplerMask);
+    }
+    if (SUCCEEDED(hr)) hr = TexValidate(samplerMask);
+    if (SUCCEEDED(hr) && (colorMask & 2)) {
+        UINT64 second = UINT64_MAX;
+        hr = TexSecondTarget(&second);
+        if (SUCCEEDED(hr)) hr = EngineValidateSecond(colorMask, second != UINT64_MAX);
+    }
     if (FAILED(hr)) return hr;
-    if (texture) texture->lpVtbl->Release(texture); // Still bound
-    return EnginePrepareFixed(texture != NULL);
+    *passes = 1;
+    return D3D_OK;
 }
 
 // ProgramDraw also unbinds what a UP draw must leave unset.
@@ -1364,6 +1386,7 @@ static const IDirect3DDevice9Vtbl deviceMethods = {
     .SetScissorRect = setScissorRect, .GetScissorRect = getScissorRect,
     .SetStreamSourceFreq = setStreamFrequency, .GetStreamSourceFreq = getStreamFrequency,
     .BeginStateBlock = beginStateBlock, .EndStateBlock = endStateBlock,
+    .ValidateDevice = validateDevice,
 #else
     .SetTexture = setTexture, .GetTexture = getTexture,
     .SetVertexShader = setVertexShader, .GetVertexShader = getVertexShader,

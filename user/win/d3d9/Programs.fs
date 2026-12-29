@@ -1782,6 +1782,10 @@ let packInstances (p: int64) : int =
         i <- i + 1L
     accept valid
 
+/// The samplers of both stages, as in ProgramPacket.samplerMask
+let packSamplers (vertexShader: int64) (pixelShader: int64) : int64 =
+    get pixelShader OSamplers ||| (get vertexShader OSamplers <<< 16)
+
 /// struct ProgramPacket. `kept` tells whether captureGeometry accepted the draw.
 let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int64) (kept: bool) : unit =
     let arena = get p PArena
@@ -1799,7 +1803,7 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 64L vertices
     put out 72L (inputs + get p PInstanceInputs)
     put out 80L (p + PLocations)
-    put out 88L (get pixelShader OSamplers ||| (get vertexShader OSamplers <<< 16))
+    put out 88L (packSamplers vertexShader pixelShader)
     put out 96L (get vertexShader OConstants)
     put out 104L (get pixelShader OConstants)
     put out 112L (get pixelShader OColors)
@@ -1848,6 +1852,24 @@ let shadersMatch (p: int64) (vertexShader: int64) (pixelShader: int64) : bool =
     (if isModel2 vertexVersion then (inputs &&& get vertexShader OOutputs) = inputs
      else varyingsMatch vertexShader pixelShader)
 
+/// Can the bound shaders, either of which may be 0, draw together? The fixed-function half of a
+/// mixed pipeline does not exist.
+let validateShaders (p: int64) (vertexShader: int64) (pixelShader: int64) : int =
+    if vertexShader = 0L || pixelShader = 0L then NotAvailable
+    else accept (shadersMatch p vertexShader pixelShader)
+
+/// The shader part of ValidateDevice. The masks are u32, as in struct ProgramPacket, and only
+/// written on success.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramValidate")>]
+let programValidate (p: int64) (samplerMask: int64) (colorMask: int64) : int =
+    let vertexShader = get p PVertexShader
+    let pixelShader = get p PPixelShader
+    let result = validateShaders p vertexShader pixelShader
+    if result = Ok then
+        write32 samplerMask (packSamplers vertexShader pixelShader)
+        write32 colorMask (get pixelShader OColors)
+    result
+
 /// Validate the draw in PDrawType .. PDrawOut and pack it. A rejected draw leaves the packet
 /// and all bindings as they were.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramDraw")>]
@@ -1863,15 +1885,16 @@ let programDraw (p: int64) (s: int64) : int =
     let declaration = get p PDeclaration
     let fvf = get s Fvf
     let instances = drawInstances p
-    if out = 0L || get s InScene = 0L || kind < 1L || kind > 6L || primitives < 1L || instances = 0L ||
-       (declaration = 0L && fvf = 0L) || (indexed && get p PDrawVertices = 0L) ||
-       (data <> 0L && (stride = 0L || stride > MaxStride)) then InvalidCall
-    // Points and lines have no pipeline. The fixed-function half of a mixed pipeline does not
-    // exist either, and pretransformed vertices would have to bypass the vertex shader.
-    elif kind < 4L || vertexShader = 0L || pixelShader = 0L ||
-         (declaration <> 0L && get declaration OInputs <> 0L) ||
-         (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
-    elif not (shadersMatch p vertexShader pixelShader) then InvalidCall
+    let ready =
+        if out = 0L || get s InScene = 0L || kind < 1L || kind > 6L || primitives < 1L || instances = 0L ||
+           (declaration = 0L && fvf = 0L) || (indexed && get p PDrawVertices = 0L) ||
+           (data <> 0L && (stride = 0L || stride > MaxStride)) then InvalidCall
+        // Points and lines have no pipeline, and pretransformed vertices would have to bypass the
+        // vertex shader.
+        elif kind < 4L || (declaration <> 0L && get declaration OInputs <> 0L) ||
+             (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
+        else validateShaders p vertexShader pixelShader
+    if ready <> Ok then ready
     // Even if no vertex is reused, the draw must fit. This also bounds its corners by PackSlots.
     // With instancing, some inputs may not be per vertex: checkSize decides once they are known.
     elif primitives * 48L * (if read32 (p + PFrequencies) = 1L then get vertexShader OCount else 1L) >

@@ -52,6 +52,15 @@ HRESULT EngineGetStage(DWORD stage, DWORD type, DWORD *out);
 // texture coordinates. `bound` tells whether stage 0 has a texture.
 HRESULT EnginePrepareFixed(BOOL bound);
 
+// For ValidateDevice: the same decisions as draws, but with a specific error where those return
+// D3DERR_NOTAVAILABLE. They change no state.
+// The texture stages, as in EnginePrepareFixed. On success the mask is 1 if stage 0 samples its
+// texture, or else 0; on failure it is left alone.
+HRESULT EngineValidateFixed(BOOL bound, UINT *samplerMask);
+// Whether a pixel shader with this ProgramPacket.colorMask can draw, given whether render target 1
+// is bound: D3DERR_CONFLICTINGRENDERSTATE if it writes oC1 without a target or with unequal masks.
+HRESULT EngineValidateSecond(UINT colorMask, BOOL secondBound);
+
 // Draw the fixed-function packet that D3d9.fs has left in its frame. `clearing` tells that it
 // belongs to a clear, which the alpha test does not affect.
 HRESULT EngineDrawFixed(BOOL clearing);

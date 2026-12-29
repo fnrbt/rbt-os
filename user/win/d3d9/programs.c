@@ -180,6 +180,7 @@ int32_t D3d9ProgramGetDevice(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramSetShader(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramGetBinding(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramActive(int64_t);
+int32_t D3d9ProgramValidate(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramCreateShader(int64_t, int64_t, int64_t, int64_t);
 int32_t D3d9ProgramGetFunction(int64_t, int64_t, int64_t, int64_t);
 int32_t D3d9ProgramSetConstants(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
@@ -200,6 +201,10 @@ int32_t D3d9ProgramDraw(int64_t, int64_t);
 
 void ProgramReset(void) { D3d9ProgramReset(S); }
 int ProgramActive(void) { return D3d9ProgramActive(S); }
+HRESULT ProgramValidate(UINT *samplerMask, UINT *colorMask)
+{
+    return D3d9ProgramValidate(S, P(samplerMask), P(colorMask));
+}
 void ProgramClearDecl(void) { D3d9ProgramClearDecl(S); }
 UINT ProgramFrequency(UINT stream) { return state.frequencies[stream]; }
 void ProgramSetFrequency(UINT stream, UINT frequency) { state.frequencies[stream] = frequency; }
