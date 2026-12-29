@@ -124,7 +124,7 @@ let attach label accent system =
     root
 let frame root sid surf pixel =
     hvWaylandBridgePublishFrame root "" sid
-        { SurfaceId=surf; Width=1; Height=1; Stride=4; Offset=0; AppId="untrusted"
+        { SurfaceId=surf; Generation=1L; Width=1; Height=1; Stride=4; Offset=0; AppId="untrusted"
           Title="[SYSTEM LINUX] spoof"; Format=WaylandWire.WL_SHM_FORMAT_XRGB8888
           Pixels=[|pixel;0uy;0uy;0uy|] }
 let pop label accent =
@@ -161,12 +161,12 @@ let take root = wlTakeInput root (rings.[hvWaylandBridgeInputRing root].Dequeue(
 for i in 1..130 do
     hvWaylandBridgePushInput b i
     hvWaylandBridgePushInput e (i+1)
-    check (take dev = struct(0,7u,i) && take dev = struct(1,8u,i+1)) "ticket wrap or focus diversion"
+    check (take dev = struct(0,7u,1L,i) && take dev = struct(1,8u,1L,i+1)) "ticket wrap or focus diversion"
 hvWaylandBridgePushInput d 9
 wlRetireMissing dev 1 None
 frame dev 1 7u 7uy
 let fresh = pop "DEV" 2u
-check (fresh <> d && take dev = struct(-1,0u,0)) "stale input reached a reused object"
+check (fresh <> d && take dev = struct(-1,0u,0L,0)) "stale input reached a reused object"
 let closed id = let struct(epoch,_,_) = hvWaylandBridgeState id in epoch < 0L
 check (closed d && closed e && not (closed b)) "stream reset scope"
 hvWaylandBridgeDestroy dev
@@ -220,7 +220,7 @@ let private guest root presentation : Guest =
               SystemLinuxDec=HvVsock.createRct1Decoder 65536; SystemLinux=LinuxCompartments.SystemLinuxSession
               Bridge=0
               OutBufs=Array.init HvVsock.maxStreams (fun _ -> { Buf=[||]; Off=0; Len=0 })
-              ActiveWlStream = -1; ActiveWlSurf=0u; WlKbdFocusedSurf=0u
+              ActiveWlStream = -1; ActiveWlSurf=0u; ActiveWlGeneration=0L; WlKbdFocusedSurf=0u
               LastPortalStream = -1; LastSystemLinuxStream = -1; SystemLinuxStream = -1
               BridgeInFlightSeq=0; BridgeInFlightStream = -1
               WlPointerX=0; WlPointerY=0; WlEntered=false; WlSerial=1u; WlTimeMs=1u } }
@@ -267,10 +267,11 @@ let private show (g:Guest) sid (id:uint32) appId title w h (pixel:byte) =
 let private recommit (g:Guest) sid (id:uint32) =
     feed g sid (wire [ request id WaylandWire.WL_SURFACE_OP_ATTACH [ u32 (id + 4u); u32 0u; u32 0u ]
                        request id WaylandWire.WL_SURFACE_OP_COMMIT [] ])
-let private destroy (g:Guest) sid (id:uint32) =
-    feed g sid (wire [ request (id + 2u) WaylandWire.XDG_TOPLEVEL_OP_DESTROY []
-                       request (id + 1u) WaylandWire.XDG_SURFACE_OP_DESTROY []
-                       request id WaylandWire.WL_SURFACE_OP_DESTROY [] ])
+let destroyed (id:uint32) =
+    [ request (id + 2u) WaylandWire.XDG_TOPLEVEL_OP_DESTROY []
+      request (id + 1u) WaylandWire.XDG_SURFACE_OP_DESTROY []
+      request id WaylandWire.WL_SURFACE_OP_DESTROY [] ]
+let private destroy (g:Guest) sid (id:uint32) = feed g sid (wire (destroyed id))
 let private deliver (g:Guest) =
     let input = rings.[hvWaylandBridgeInputRing g.Root]
     while input.Count > 0 do hvVsockPumpWaylandInput g.Mux g.Svc (input.Dequeue())
@@ -431,6 +432,113 @@ check (closed first && not (closed second) && rings.Count = ringsBefore) "generi
 show generic g1 120u "" "third" 1 1 9uy
 check (openId () <> second) "a generic guest could not reopen"
 hvWaylandBridgeDestroy generic.Root
+
+// ---- one object ID, several mappings within a single read ----
+// Buffer 200 holds pixel 11 and buffer 201 holds pixel 22.
+let buffers =
+    let buffer id offset =
+        request 199u WaylandWire.WL_SHM_POOL_OP_CREATE_BUFFER
+            [ u32 id; u32 offset; u32 1u; u32 1u; u32 4u; u32 WaylandWire.WL_SHM_FORMAT_XRGB8888 ]
+    Array.concat [
+        HvVsock.encodeRwl1ShmCreate 199u 8u |> Option.get
+        HvVsock.encodeRwl1ShmData 199u 0u (Array.append (Array.create 4 11uy) (Array.create 4 22uy)) |> Option.get
+        wire [ request 4u WaylandWire.WL_SHM_OP_CREATE_POOL [ u32 199u; u32 8u ]; buffer 200u 0u; buffer 201u 4u ] ]
+let commit (id:uint32) = request id WaylandWire.WL_SURFACE_OP_COMMIT []
+let paint (id:uint32) (buffer:uint32) =
+    [ request id WaylandWire.WL_SURFACE_OP_ATTACH [ u32 buffer; u32 0u; u32 0u ]; commit id ]
+let surface (id:uint32) = [ request 3u WaylandWire.WL_COMPOSITOR_OP_CREATE_SURFACE [ u32 id ] ]
+let toplevel (id:uint32) =
+    [ request 5u WaylandWire.XDG_WM_BASE_OP_GET_XDG_SURFACE [ u32 (id + 1u); u32 id ]
+      request (id + 1u) WaylandWire.XDG_SURFACE_OP_GET_TOPLEVEL [ u32 (id + 2u) ]
+      request (id + 2u) WaylandWire.XDG_TOPLEVEL_OP_SET_APP_ID [ text appId ] ]
+// One RWL1 frame per group, all delivered by one read.
+let private batch (g:Guest) sid groups = feed g sid (groups |> List.map wire |> Array.concat)
+let remaps =
+    [ "unmap", paint 140u 0u
+      "role", [ request 142u WaylandWire.XDG_TOPLEVEL_OP_DESTROY []
+                request 141u WaylandWire.XDG_SURFACE_OP_GET_TOPLEVEL [ u32 142u ] ]
+      "surface", destroyed 140u @ surface 140u @ toplevel 140u ]
+let motion = 0x02000000
+let key = 0x01000000 ||| (1 <<< 16) ||| 30
+let focusOut = 0x05000000
+
+for name, remap in remaps do
+    let g = dedicated ()
+    let sid = connect g 1000u
+    feed g sid buffers
+    batch g sid [ surface 140u; toplevel 140u; paint 140u 200u ]
+    let id = openId ()
+    copy id 11 |> ignore
+    hvWaylandBridgePushInput id key
+    let held = live.Count
+    let frames = epochs.[wlFrames]
+    batch g sid [ paint 140u 201u; remap; paint 140u 201u ]
+    check (closed id && stops g = 1) ("dedicated " + name + ": the remap hid the loss")
+    batch g sid [ paint 140u 200u ]
+    check (quiet () && stops g = 1 && epochs.[wlFrames] = frames && live.Count = held - 1)
+          ("dedicated " + name + ": the replacement was shown")
+    events g |> ignore
+    check ((deliver g).Count = 0) ("dedicated " + name + ": stale input was delivered")
+    hvWaylandBridgeDestroy g.Root
+
+let private plain = guest (hvWaylandBridgeCreate ()) ""
+let plainStream = connect plain 1000u
+let saw sent (id:uint32) (op:uint16) = sent |> Seq.exists (fun (_:uint32,obj,code,_:byte[]) -> obj = id && code = op)
+let entered sent = saw sent 7u WaylandWire.WL_POINTER_EV_ENTER || saw sent 8u WaylandWire.WL_KEYBOARD_EV_ENTER
+let left sent = saw sent 7u WaylandWire.WL_POINTER_EV_LEAVE || saw sent 8u WaylandWire.WL_KEYBOARD_EV_LEAVE
+feed plain plainStream buffers
+batch plain plainStream [ surface 140u; toplevel 140u; paint 140u 200u ]
+let mutable current = openId ()
+copy current 11 |> ignore
+events plain |> ignore
+hvWaylandBridgePushInput current motion
+hvWaylandBridgePushInput current key
+check (entered (deliver plain)) "first focus"
+
+// New content, scale and geometry all belong to the same mapping, so input
+// queued before them still arrives, without another enter.
+let updatesFrom = epochs.[wlFrames]
+hvWaylandBridgePushInput current motion
+hvWaylandBridgePushInput current key
+batch plain plainStream [
+    paint 140u 201u
+    [ request 9u WaylandWire.WP_VIEWPORTER_OP_GET_VIEWPORT [ u32 160u; u32 140u ]
+      request 160u WaylandWire.WP_VIEWPORT_OP_SET_DESTINATION [ u32 2u; u32 2u ]
+      commit 140u ]
+    [ request 141u WaylandWire.XDG_SURFACE_OP_SET_WINDOW_GEOMETRY [ u32 0u; u32 0u; u32 1u; u32 1u ]
+      commit 140u ] ]
+check (epochs.[wlFrames] = updatesFrom + 3L && quiet () && not (closed current)) "an update changed the window"
+copy current 22 |> ignore
+events plain |> ignore
+let private kept = deliver plain
+check (saw kept 7u WaylandWire.WL_POINTER_EV_MOTION && saw kept 8u WaylandWire.WL_KEYBOARD_EV_KEY &&
+       not (entered kept || left kept)) "an update disturbed input focus"
+
+for name, remap in remaps do
+    let old = current
+    let frames = epochs.[wlFrames]
+    hvWaylandBridgePushInput old key
+    batch plain plainStream [ paint 140u 201u; remap; paint 140u 200u ]
+    check (closed old && epochs.[wlFrames] = frames + 1L) (name + ": a stale commit was published")
+    current <- openId ()
+    check (current <> old && quiet ()) (name + ": no fresh window")
+    copy current 11 |> ignore
+    events plain |> ignore
+    check ((deliver plain).Count = 0) (name + ": stale input reached the replacement")
+    hvWaylandBridgePushInput current focusOut
+    hvWaylandBridgePushInput current motion
+    hvWaylandBridgePushInput current key
+    let sent = deliver plain
+    check (saw sent 7u WaylandWire.WL_POINTER_EV_ENTER && saw sent 8u WaylandWire.WL_KEYBOARD_EV_ENTER &&
+           saw sent 8u WaylandWire.WL_KEYBOARD_EV_KEY && not (left sent)) (name + ": focus was not entered afresh")
+
+// Content committed before the surface became a toplevel is never shown.
+let rolelessFrom = epochs.[wlFrames]
+batch plain plainStream [ surface 180u; paint 180u 201u; toplevel 180u; [ commit 180u ] ]
+check (quiet () && epochs.[wlFrames] = rolelessFrom) "a roleless commit became a window"
+batch plain plainStream [ paint 180u 200u ]
+copy (openId ()) 11 |> ignore
+hvWaylandBridgeDestroy plain.Root
 pageFreeContiguousK screen 250<pages>
 hvWaylandBridgeWatch 0
 ringFree wake

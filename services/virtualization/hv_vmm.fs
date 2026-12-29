@@ -2176,6 +2176,7 @@ let private WLB_STOP_RING = 88<bytes>
 let private WLB_PIN = 92<bytes>
 let private WLB_PIN_STREAM = 96<bytes>
 let private WLB_PIN_SURFACE = 100<bytes>
+let private WLB_PIN_GENERATION = 104<bytes>
 let private wlUnpinned = 0
 let private wlPinned = 1
 let private wlStopped = 2 // final: nothing is shown or accepted again
@@ -2190,6 +2191,7 @@ let private WLB_SURFACE = 12<bytes>
 let private WLB_EPOCH = 16<bytes>
 let private WLB_WIDTH = 24<bytes>
 let private WLB_HEIGHT = 28<bytes>
+let private WLB_GENERATION = 32<bytes> // Wayland mapping, local to WLB_STREAM
 let private WLB_OPEN_PENDING = 44<bytes>
 let private WLB_TITLE_LEN = 52<bytes>
 let private WLB_SPARE = 64<bytes>
@@ -2271,13 +2273,14 @@ let private wlBind (spec: HvVsockSpec) =
         for i = 0 to n - 1 do kWr8 root (WLB_LABEL + i * 1<bytes>) (int label.[i])
         spinUnlockK (wlGate ())
 
-// wlGate held. True for every surface unless the launch is dedicated.
-let private wlAdmits root sid (surface: uint32) =
+// wlGate held. True for every mapping unless the launch is dedicated.
+let private wlAdmits root sid (surface: uint32) (generation: int64) =
     if kRd32 root WLB_STOP_RING = 0 then true
     else
         let pin = kRd32 root WLB_PIN
         pin = wlUnpinned ||
-        (pin = wlPinned && kRd32 root WLB_PIN_STREAM = sid && uint32 (kRd32 root WLB_PIN_SURFACE) = surface)
+        (pin = wlPinned && kRd32 root WLB_PIN_STREAM = sid && uint32 (kRd32 root WLB_PIN_SURFACE) = surface &&
+         kRd64 root WLB_PIN_GENERATION = generation)
 
 // wlGate held, ctl live. A dedicated root has no other live window than the
 // pinned one, so losing it ends the launch.
@@ -2366,8 +2369,10 @@ let private wlTakeInput root ticket =
     kWr64 root off 0L
     let struct (owner, ctl) = wlLookup id false false
     let result =
-        if id = 0L || owner <> root then struct (-1, 0u, 0)
-        else struct (kRd32 ctl WLB_STREAM, uint32 (kRd32 ctl WLB_SURFACE), kRd32 root (off + 8<bytes>))
+        if id = 0L || owner <> root then struct (-1, 0u, 0L, 0)
+        else
+            struct (kRd32 ctl WLB_STREAM, uint32 (kRd32 ctl WLB_SURFACE), kRd64 ctl WLB_GENERATION,
+                    kRd32 root (off + 8<bytes>))
     spinUnlockK (wlGate ())
     result
 
@@ -2395,21 +2400,24 @@ let hvWaylandBridgeWaitClose id deadline =
             spinUnlockK (wlGate ())
             waiting <- false
 
-// Only the VM worker publishes frames. Select by both connection and
-// object ID: different Wayland clients routinely reuse the same object ID.
-let private wlSelect root sid surface =
+// Only the VM worker publishes frames. Select by connection, object ID and
+// mapping: different Wayland clients routinely reuse the same object ID, and
+// one client may recycle its own.
+let private wlSelect root sid surface generation =
     let mutable free = kptrNull
     let mutable found = kptrNull
     if root <> kptrNull then
         spinLockK (wlGate ())
-        if wlAdmits root sid surface then
+        if wlAdmits root sid surface generation then
             for i = 0 to wlSlots - 1 do
                 let ctl = wlSlot root i
                 if kRd64 ctl WLB_ID = 0L then free <- ctl
-                elif kRd32 ctl WLB_STREAM = sid && uint32 (kRd32 ctl WLB_SURFACE) = surface then found <- ctl
+                elif kRd32 ctl WLB_STREAM = sid && uint32 (kRd32 ctl WLB_SURFACE) = surface &&
+                     kRd64 ctl WLB_GENERATION = generation then found <- ctl
         if found = kptrNull && free <> kptrNull then
             kWr32 free WLB_STREAM sid
             kWr32 free WLB_SURFACE (int surface)
+            kWr64 free WLB_GENERATION generation
             found <- free
         spinUnlockK (wlGate ())
     found
@@ -2420,7 +2428,7 @@ let private hvWaylandBridgePublishFrame root (presentation: string) sid (fr: Way
     // just get no window, no pixels and no wake.
     let ctl =
         if dedicated && (fr.AppId.Length = 0 || fr.AppId <> presentation) then kptrNull
-        else wlSelect root sid fr.SurfaceId
+        else wlSelect root sid fr.SurfaceId fr.Generation
     let w = min fr.Width wlBridgeMaxW
     let h = min fr.Height wlBridgeMaxH
     if not (kIsNull ctl) && w > 0 && h > 0 && fr.Offset >= 0 && fr.Stride >= w * 4 &&
@@ -2446,7 +2454,7 @@ let private hvWaylandBridgePublishFrame root (presentation: string) sid (fr: Way
             let title = if fr.Title.Length > 0 then fr.Title else "Linux App"
             let mutable release = 0L
             spinLockK (wlGate ())
-            if not (wlAdmits root sid fr.SurfaceId) then
+            if not (wlAdmits root sid fr.SurfaceId fr.Generation) then
                 // Closed during the copy. Publishing now would reopen it.
                 release <- int64 (paddrOfKva dst)
             else
@@ -2467,6 +2475,7 @@ let private hvWaylandBridgePublishFrame root (presentation: string) sid (fr: Way
                     if dedicated then
                         kWr32 root WLB_PIN_STREAM sid
                         kWr32 root WLB_PIN_SURFACE (int fr.SurfaceId)
+                        kWr64 root WLB_PIN_GENERATION fr.Generation
                         kWr32 root WLB_PIN wlPinned
                     rtWatchChanged wlWindows
                     kWr64 ctl WLB_ID (rtWatchGeneration wlWindows)
@@ -2569,6 +2578,7 @@ type private HvVsockService =
       OutBufs: HvVsockStreamOut[]
       mutable ActiveWlStream: int
       mutable ActiveWlSurf: uint32
+      mutable ActiveWlGeneration: int64
       mutable WlKbdFocusedSurf: uint32
       mutable LastPortalStream: int
       mutable LastSystemLinuxStream: int
@@ -2642,6 +2652,7 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
               OutBufs = outBufs
               ActiveWlStream = -1
               ActiveWlSurf = 0u
+              ActiveWlGeneration = 0L
               WlKbdFocusedSurf = 0u
               LastPortalStream = -1
               LastSystemLinuxStream = -1
@@ -2685,6 +2696,14 @@ let private hvVsockEnsureWaylandStream (svc: HvVsockService) (sid: int) : HvWayl
         svc.Waylands.[sid] <- Some srv
         srv
 
+// True while this exact mapping of a toplevel is up. A surface remapped under
+// the same object ID, even within one read, has another generation.
+let private wlMapped (s: Wayland.SurfaceEntry) (surface: uint32) (generation: int64) =
+    s.InUse && s.SurfaceId = surface && s.ToplevelId <> 0u &&
+    (match s.RawFrame with
+     | Some raw -> raw.Generation = generation
+     | None -> false)
+
 // Only the VM worker retires streams. A detached copy is returned by the
 // desktop only if its generation still matches; otherwise it is freed.
 let private wlRetireMissing root sid (srv: Wayland.WaylandServer option) =
@@ -2696,14 +2715,14 @@ let private wlRetireMissing root sid (srv: Wayland.WaylandServer option) =
             spinLockK (wlGate ())
             if kRd32 ctl WLB_STREAM = sid then
                 let surface = uint32 (kRd32 ctl WLB_SURFACE)
+                let generation = kRd64 ctl WLB_GENERATION
                 let mutable live = false
                 match srv with
                 | None -> ()
                 | Some server ->
                     let mutable j = 0
                     while j < server.Surfaces.Length && not live do
-                        let s = server.Surfaces.[j]
-                        live <- s.InUse && s.SurfaceId = surface && s.ToplevelId <> 0u && s.RawFrame.IsSome
+                        live <- wlMapped server.Surfaces.[j] surface generation
                         j <- j + 1
                 if not live then
                     if kRd64 ctl WLB_ID <> 0L then wlReset root ctl
@@ -2721,6 +2740,7 @@ let private hvVsockResetWaylandStream (svc: HvVsockService) (sid: int) : unit =
     if svc.ActiveWlStream = sid then
         svc.ActiveWlStream <- -1
         svc.ActiveWlSurf <- 0u
+        svc.ActiveWlGeneration <- 0L
         svc.WlKbdFocusedSurf <- 0u
         svc.WlEntered <- false
 
@@ -2729,6 +2749,7 @@ let private hvVsockResetWayland (svc: HvVsockService) : unit =
         hvVsockResetWaylandStream svc i
     svc.ActiveWlStream <- -1
     svc.ActiveWlSurf <- 0u
+    svc.ActiveWlGeneration <- 0L
     svc.WlKbdFocusedSurf <- 0u
     svc.WlEntered <- false
 
@@ -2749,17 +2770,15 @@ let private hvVsockFindWlObj (srv: Wayland.WaylandServer) (kind: Wayland.ObjKind
         i <- i + 1
     struct (found, version)
 
-let private hvVsockIsWlToplevel (srv: Wayland.WaylandServer) (surfId: uint32) : bool =
+let private hvVsockIsWlToplevel (srv: Wayland.WaylandServer) (surfId: uint32) (generation: int64) : bool =
     let mutable found = false
     let mutable i = 0
     while i < srv.Surfaces.Length && not found do
-        let s = srv.Surfaces.[i]
-        if s.InUse && s.SurfaceId = surfId && s.ToplevelId <> 0u && s.RawFrame.IsSome then
-            found <- true
+        found <- wlMapped srv.Surfaces.[i] surfId generation
         i <- i + 1
     found
 
-let private hvVsockFindWlToplevel (srv: Wayland.WaylandServer) (preferSurfId: uint32) : struct (uint32 * uint32 * int * int) =
+let private hvVsockFindWlToplevel (srv: Wayland.WaylandServer) (preferSurfId: uint32) (generation: int64) : struct (uint32 * uint32 * int * int) =
     let mutable sid = 0u
     let mutable tlid = 0u
     let mutable gx = 0
@@ -2768,7 +2787,7 @@ let private hvVsockFindWlToplevel (srv: Wayland.WaylandServer) (preferSurfId: ui
     if preferSurfId <> 0u then
         while i < srv.Surfaces.Length && tlid = 0u do
             let s = srv.Surfaces.[i]
-            if s.InUse && s.SurfaceId = preferSurfId && s.ToplevelId <> 0u then
+            if wlMapped s preferSurfId generation then
                 sid <- s.SurfaceId
                 tlid <- s.ToplevelId
                 if s.GeoW > 0 && s.GeoH > 0 && s.GeoX >= 0 && s.GeoY >= 0 then
@@ -2800,7 +2819,8 @@ let private hvVsockFeedWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (si
         let commits = Wayland.drainCommittedFrames session.Protocol
         for ci = 0 to commits.Length - 1 do
             let cf = commits.[ci]
-            if hvVsockIsWlToplevel session.Protocol cf.SurfaceId then
+            // A commit from before a remap in this same read is already stale.
+            if hvVsockIsWlToplevel session.Protocol cf.SurfaceId cf.Generation then
                 putcLineAcquire ()
                 putS "[HV-WAYLAND] commit surf="; putd (int cf.SurfaceId)
                 putS " sid="; putd sid
@@ -2823,7 +2843,7 @@ let private hvVsockFeedWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (si
         false
 
 let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService) ticket : unit =
-    let struct (sid, target, scalar) = wlTakeInput svc.WaylandBridge ticket
+    let struct (sid, target, generation, scalar) = wlTakeInput svc.WaylandBridge ticket
     if sid >= 0 && HvVsock.streamState mux sid = HvVsock.Connected then
         match svc.Waylands.[sid] with
         | None -> ()
@@ -2831,12 +2851,13 @@ let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService
             let srv = session.Protocol
             let struct (ptrId, ptrVersion) = hvVsockFindWlObj srv Wayland.ObjPointer
             let struct (kbdId, _) = hvVsockFindWlObj srv Wayland.ObjKeyboard
-            let struct (surfId, tlId, geoX, geoY) = hvVsockFindWlToplevel srv target
-            if surfId <> 0u && (sid <> svc.ActiveWlStream || surfId <> svc.ActiveWlSurf) then
+            let struct (surfId, tlId, geoX, geoY) = hvVsockFindWlToplevel srv target generation
+            if surfId <> 0u && (sid <> svc.ActiveWlStream || surfId <> svc.ActiveWlSurf ||
+                                generation <> svc.ActiveWlGeneration) then
                 let old = svc.ActiveWlStream
                 if old >= 0 then
                     match svc.Waylands.[old] with
-                    | Some previous when hvVsockIsWlToplevel previous.Protocol svc.ActiveWlSurf ->
+                    | Some previous when hvVsockIsWlToplevel previous.Protocol svc.ActiveWlSurf svc.ActiveWlGeneration ->
                         let prev = previous.Protocol
                         let struct (keyboard, _) = hvVsockFindWlObj prev Wayland.ObjKeyboard
                         let struct (pointer, _) = hvVsockFindWlObj prev Wayland.ObjPointer
@@ -2848,6 +2869,7 @@ let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService
                     | _ -> ()
                 svc.ActiveWlStream <- sid
                 svc.ActiveWlSurf <- surfId
+                svc.ActiveWlGeneration <- generation
                 svc.WlKbdFocusedSurf <- 0u
                 svc.WlEntered <- false
             let nextSerial () = hvVsockNextWlSerial svc
@@ -2893,7 +2915,8 @@ let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService
                     if focusIn then
                         srv.TrySendEvent (WaylandWire.encodeKeyboardEnter kbdId (nextSerial ()) surfId [||]) |> ignore
                         svc.WlKbdFocusedSurf <- surfId
-                    else
+                    elif svc.WlKbdFocusedSurf = surfId then
+                        // A mapping that was never entered gets no leave.
                         srv.TrySendEvent (WaylandWire.encodeKeyboardLeave kbdId (nextSerial ()) surfId) |> ignore
                         svc.WlKbdFocusedSurf <- 0u
                     hvVsockFlushWaylandOut mux svc session sid

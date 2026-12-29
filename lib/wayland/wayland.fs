@@ -25,6 +25,9 @@ let MAX_PENDING_FRAME_CBS = 16
 
 type CommittedFrame =
     { SurfaceId: uint32
+      // Host-assigned and never reused on this stream. Object IDs are the
+      // client's to recycle; this names one continuous mapping of a surface.
+      Generation: int64
       Width: int
       Height: int
       Stride: int
@@ -105,6 +108,7 @@ type SurfaceEntry =
       mutable DstH: int
       mutable MappingChanged: bool
       // A viewport-only commit must not read SHM after wl_buffer.release.
+      // Present exactly while mapped, so it also carries the generation.
       mutable RawFrame: CommittedFrame option
       mutable EmptyCommitConfigured: bool
       mutable XdgSurfaceId: uint32
@@ -170,6 +174,7 @@ type WaylandServer =
       mutable CommittedHead: int
       mutable CommittedTail: int
       mutable CommittedCount: int
+      mutable NextGeneration: int64
       mutable NextSerial: uint32
       mutable TimestampMs: uint32
       mutable LastPongSerial: uint32
@@ -308,6 +313,7 @@ let createServer (borrowPool: uint32 -> byte[] option) (trySendEvent: byte[] -> 
       CommittedHead = 0
       CommittedTail = 0
       CommittedCount = 0
+      NextGeneration = 1L
       NextSerial = 1u
       TimestampMs = 16u
       LastPongSerial = 0u
@@ -1160,8 +1166,15 @@ let private commitPixels (srv: WaylandServer) (s: SurfaceEntry) (width: int) (he
                 copyBytes src offset snapshot 0 snapshot.Length
                 snapshot
             else src
+        let generation =
+            match s.RawFrame with
+            | Some mapped -> mapped.Generation
+            | None ->
+                let next = srv.NextGeneration
+                srv.NextGeneration <- next + 1L
+                next
         let raw =
-            { SurfaceId = s.SurfaceId; Width = width; Height = height
+            { SurfaceId = s.SurfaceId; Generation = generation; Width = width; Height = height
               Stride = stride; Format = format; Pixels = pixels
               Offset = 0; Title = s.Title; AppId = s.AppId }
         s.RawFrame <- Some raw
@@ -1380,6 +1393,7 @@ let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint1
                 freePopup srv s.PopupId
                 s.PopupId <- 0u
             s.XdgSurfaceId <- 0u
+            s.RawFrame <- None
             freeObj srv objId true
             Ok ()
         elif opcode = XDG_SURFACE_OP_GET_TOPLEVEL && size = 12 then
@@ -1393,6 +1407,8 @@ let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint1
                 | Error e -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT e
                 | Ok () ->
                     s.ToplevelId <- tlId
+                    // Content committed before the role never maps the toplevel.
+                    s.RawFrame <- None
                     emitToplevelConfigure srv s
                     Ok ()
         elif opcode = XDG_SURFACE_OP_GET_POPUP && size = 20 then
@@ -1458,6 +1474,7 @@ let private handleXdgToplevel (srv: WaylandServer) (objId: uint32) (opcode: uint
         let s = srv.Surfaces.[sidx]
         if opcode = XDG_TOPLEVEL_OP_DESTROY && size = 8 then
             s.ToplevelId <- 0u
+            s.RawFrame <- None
             freeObj srv objId true
             Ok ()
         elif opcode = XDG_TOPLEVEL_OP_SET_TITLE then
@@ -1519,6 +1536,7 @@ let private handleXdgPopup (srv: WaylandServer) (objId: uint32) (opcode: uint16)
             let sidx = findSurfaceByXdg srv p.XdgSurfaceId
             if sidx >= 0 && srv.Surfaces.[sidx].PopupId = objId then
                 srv.Surfaces.[sidx].PopupId <- 0u
+                srv.Surfaces.[sidx].RawFrame <- None
             freePopup srv objId
             freeObj srv objId true
             Ok ()
