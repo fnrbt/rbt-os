@@ -290,9 +290,24 @@ let private vgpuWait respLen =
     if vgpuCommandWake = 0<irqwait> || getMyPid () = 0 then vgpuWaitBoot respLen
     else
         let mutable status = vgpuPoll respLen
+        // QEMU's VirGL backend polls GL fences only on a queue notification or
+        // a 10 ms timer, which would cost each serial command about 11 ms. Ring
+        // again after 1 ms and 2 ms more. The avail index is unchanged, so the
+        // device finds no new request; it only checks its fences.
+        let mutable nudges =
+            if status < 0 && vgpuUsesVirgl () && kRd32 vgpuCmdBuf 4<bytes> = 1 then 2 else 0
+        let mutable nudgeAt = if nudges > 0 then deadlineInMs 1L<ms> else deadlineNever
         while status < 0 do
-            syncUntil (WaitIrq vgpuCommandWake) vgpuExpires |> ignore
+            syncUntil (WaitIrq vgpuCommandWake) (deadlineEarliest nudgeAt vgpuExpires) |> ignore
             status <- vgpuPoll respLen
+            if status < 0 && deadlinePassed nudgeAt then
+                // Respect VIRTQ_USED_F_NO_NOTIFY (split used flags, bit 0). The GPU
+                // negotiates only low bits 0x19 and VERSION_1, never EVENT_IDX, so
+                // this flag is authoritative. A suppressed nudge is still spent.
+                if (kRd16 (vqGetK vgpuQI vqfUsedBase) 0<bytes> &&& 1) = 0 then
+                    vqNotifyModernM vgpuCommon vgpuNotify vgpuNotifyMul 0
+                nudges <- nudges - 1
+                nudgeAt <- if nudges > 0 then deadlineInMs 2L<ms> else deadlineNever
         status
 
 let private vgpuCmd reqLen respLen =
