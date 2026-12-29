@@ -68,6 +68,7 @@ static struct Engine {
     int64_t groups[MaxBatchDraws];
     // Conservative totals for all pending draws; bufferLimit is for the resources of the last one.
     int64_t headroom, slots;
+    int64_t work; // Corners times instances of all pending draws
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
     .grant = batch + CommandSpace, .limit = FrameCapacity, .passFrame = pass, .passLimit = PassCapacity,
@@ -182,21 +183,22 @@ AT(struct Engine, colorFormat, 2480);
 AT(struct Engine, targetSecond, 2488);
 AT(struct Engine, passSecond, 2496);
 AT(struct Engine, packet, 2504);
-AT(struct Engine, batchPipeline, 2640);
-AT(struct Engine, batchColor, 2648);
-AT(struct Engine, batchSecond, 2656);
-AT(struct Engine, batchDepth, 2664);
-AT(struct Engine, resources, 2672);
-AT(struct Engine, indexed, 2680);
-AT(struct Engine, groupCount, 2688);
-AT(struct Engine, batchView, 2696);
-AT(struct Engine, batchClip, 2720);
-AT(struct Engine, batchViews, 2736);
-AT(struct Engine, batchSamplers, 2896);
-AT(struct Engine, groups, 3056);
-AT(struct Engine, headroom, 3568);
-AT(struct Engine, slots, 3576);
-_Static_assert(sizeof(struct Engine) == 3584, "struct Engine");
+AT(struct Engine, batchPipeline, 2656);
+AT(struct Engine, batchColor, 2664);
+AT(struct Engine, batchSecond, 2672);
+AT(struct Engine, batchDepth, 2680);
+AT(struct Engine, resources, 2688);
+AT(struct Engine, indexed, 2696);
+AT(struct Engine, groupCount, 2704);
+AT(struct Engine, batchView, 2712);
+AT(struct Engine, batchClip, 2736);
+AT(struct Engine, batchViews, 2752);
+AT(struct Engine, batchSamplers, 2912);
+AT(struct Engine, groups, 3072);
+AT(struct Engine, headroom, 3584);
+AT(struct Engine, slots, 3592);
+AT(struct Engine, work, 3600);
+_Static_assert(sizeof(struct Engine) == 3608, "struct Engine");
 _Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
 _Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");
@@ -226,7 +228,9 @@ AT(struct ProgramPacket, psConstantUsed, 104);
 AT(struct ProgramPacket, colorMask, 112);
 AT(struct ProgramPacket, indices, 120);
 AT(struct ProgramPacket, indexCount, 128);
-_Static_assert(sizeof(struct ProgramPacket) == 136, "struct ProgramPacket");
+AT(struct ProgramPacket, instanceMask, 136);
+AT(struct ProgramPacket, instanceCount, 144);
+_Static_assert(sizeof(struct ProgramPacket) == 152, "struct ProgramPacket");
 
 #define E ((int64_t)(uintptr_t)&engine)
 

@@ -47,7 +47,9 @@
     X(GetPixelShaderConstantB, UINT, BOOL *, UINT) \
     X(CreateQuery, D3DQUERYTYPE, IDirect3DQuery9 **) \
     X(GetTextureStageState, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD *) \
-    X(SetTextureStageState, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD)
+    X(SetTextureStageState, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD) \
+    X(SetStreamSourceFreq, UINT, UINT) \
+    X(GetStreamSourceFreq, UINT, UINT *)
 #endif
 
 // Setters that a state block would record. Calling one while recording makes
@@ -58,8 +60,7 @@
     X(LightEnable, DWORD, BOOL) \
     X(SetClipPlane, DWORD, const float *) \
     X(SetCurrentTexturePalette, UINT) \
-    X(SetNPatchMode, float) \
-    X(SetStreamSourceFreq, UINT, UINT)
+    X(SetNPatchMode, float)
 
 // Getters that a pure device does not have at all.
 #define UNSUPPORTED_STATE_GETTERS(X) \
@@ -85,7 +86,6 @@
     X(GetPaletteEntries, UINT, PALETTEENTRY *) \
     X(GetCurrentTexturePalette, UINT *) \
     X(ProcessVertices, UINT, UINT, UINT, IDirect3DVertexBuffer9 *, IDirect3DVertexDeclaration9 *, DWORD) \
-    X(GetStreamSourceFreq, UINT, UINT *) \
     X(DrawRectPatch, UINT, const float *, const D3DRECTPATCH_INFO *) \
     X(DrawTriPatch, UINT, const float *, const D3DTRIPATCH_INFO *) \
     X(DeletePatch, UINT)

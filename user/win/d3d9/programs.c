@@ -66,7 +66,11 @@ static struct State {
     int64_t *packedNumbers;
     uint32_t *packedSlots;
     int64_t packedVertexCount, packedIndexCount;
+    uint32_t frequencies[MaxStreams]; // D3d9ProgramReset sets these to 1.
+    int64_t instanceMask, instanceInputs, instanceCount;
+    int64_t divisors[16];
 } state = {
+    .frequencies = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
     .vtables = {&vertexMethods, &pixelMethods, &declarationMethods, &queryMethods}, .iids = iids,
     .objects = objects, .arena = arena, .vertices = vertices, .vertexCapacity = sizeof vertices,
     .packedIndices = packedIndices, .packedNumbers = packedNumbers, .packedSlots = packedSlots
@@ -110,7 +114,12 @@ AT(struct State, packedNumbers, 9704);
 AT(struct State, packedSlots, 9712);
 AT(struct State, packedVertexCount, 9720);
 AT(struct State, packedIndexCount, 9728);
-_Static_assert(sizeof(struct State) == 9736, "state");
+AT(struct State, frequencies, 9736);
+AT(struct State, instanceMask, 9800);
+AT(struct State, instanceInputs, 9808);
+AT(struct State, instanceCount, 9816);
+AT(struct State, divisors, 9824);
+_Static_assert(sizeof(struct State) == 9952, "state");
 _Static_assert(PackSlots == 65536, "packing tables");
 AT(D3DVERTEXELEMENT9, Offset, 2);
 AT(D3DVERTEXELEMENT9, Type, 4);
@@ -121,7 +130,9 @@ AT(struct ProgramPacket, inputLocations, 80);
 AT(struct ProgramPacket, colorMask, 112);
 AT(struct ProgramPacket, indices, 120);
 AT(struct ProgramPacket, indexCount, 128);
-_Static_assert(sizeof(struct ProgramPacket) == 136, "packet");
+AT(struct ProgramPacket, instanceMask, 136);
+AT(struct ProgramPacket, instanceCount, 144);
+_Static_assert(sizeof(struct ProgramPacket) == 152, "packet");
 
 #define P(pointer) ((int64_t)(uintptr_t)(pointer))
 #define U(value) ((int64_t)(uint32_t)(value))
@@ -157,6 +168,8 @@ int32_t D3d9ProgramDraw(int64_t, int64_t);
 void ProgramReset(void) { D3d9ProgramReset(S); }
 int ProgramActive(void) { return D3d9ProgramActive(S); }
 void ProgramClearDecl(void) { D3d9ProgramClearDecl(S); }
+UINT ProgramFrequency(UINT stream) { return state.frequencies[stream]; }
+void ProgramSetFrequency(UINT stream, UINT frequency) { state.frequencies[stream] = frequency; }
 
 HRESULT ProgramDraw(D3DPRIMITIVETYPE type, INT base, UINT min, UINT num, UINT start, UINT primitiveCount,
                     BOOL indexed, const void *up, UINT stride, const void *indices, D3DFORMAT format,

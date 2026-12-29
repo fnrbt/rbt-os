@@ -64,6 +64,8 @@ let drawBudget (samplers: int64) (attachments: int64) : int64 = 0L
 /// Whole triangles of vertices with this stride that fit; 0 if `bytes` is negative.
 [<CompilerIntrinsic("win64:EngineTriangles")>]
 let countTriangles (bytes: int64) (stride: int64) : int64 = 0L
+/// How many whole `size`s fit in `total`, which must be small enough to multiply by 3
+let countWhole (total: int64) (size: int64) : int64 = countTriangles (3L * total) size
 
 // --- struct Engine -------------------------------------------------------------
 
@@ -246,42 +248,45 @@ let EPassSecond = 2496L
 let EPacket = 2504L
 // What all pending draws share
 [<Literal>]
-let BPipeline = 2640L
+let BPipeline = 2656L
 [<Literal>]
-let BColor = 2648L
+let BColor = 2664L
 [<Literal>]
-let BSecond = 2656L
+let BSecond = 2672L
 [<Literal>]
-let BDepth = 2664L
+let BDepth = 2680L
 /// Sampler mask, and the number of attachments from bit SamplerSlots. 0 before the first batch.
 [<Literal>]
-let BResources = 2672L
+let BResources = 2688L
 /// Is any of the draws indexed?
 [<Literal>]
-let BIndexed = 2680L
+let BIndexed = 2696L
 [<Literal>]
-let BGroupCount = 2688L
+let BGroupCount = 2704L
 /// EView, and the scissor in effect as in EClip, of the last draw
 [<Literal>]
-let BView = 2696L
+let BView = 2712L
 [<Literal>]
-let BClip = 2720L
+let BClip = 2736L
 /// Copies of EViews and ESamplers for the last draw
 [<Literal>]
-let BViews = 2736L
+let BViews = 2752L
 [<Literal>]
-let BSamplers = 2896L
+let BSamplers = 2912L
 /// i64[MaxBatchDraws]: the bind groups to destroy
 [<Literal>]
-let BGroups = 3056L
+let BGroups = 3072L
 /// Bytes that the textures of all pending draws leave for the buffer, before the limit of
 /// GrantCapacity. Every change of resources is charged in full, even for textures already counted.
 [<Literal>]
-let BHeadroom = 3568L
+let BHeadroom = 3584L
 /// Resource slots charged to the batch: attachments, the buffer, and all samplers of the first draw
 /// and of every change of resources, even if they share textures
 [<Literal>]
-let BSlots = 3576L
+let BSlots = 3592L
+/// Corners times instances of all pending draws: at most MaxBatchWork
+[<Literal>]
+let BWork = 3600L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -352,8 +357,16 @@ let PColorMask = 112L
 let PIndices = 120L
 [<Literal>]
 let PIndexCount = 128L
+/// The vertex locations, some but not all of the input locations, that advance per instance. Their
+/// records follow the PVertexBytes of the others at PVertices. 0 if there are none, which allows
+/// any instance count.
 [<Literal>]
-let PacketBytes = 136L
+let PInstanceMask = 136L
+/// At least 1
+[<Literal>]
+let PInstanceCount = 144L
+[<Literal>]
+let PacketBytes = 152L
 
 // --- limits --------------------------------------------------------------------
 
@@ -365,8 +378,8 @@ let FrameCapacity = 131072L
 let StreamAt = 20L
 [<Literal>]
 let CommandsAt = 32L
-/// Largest buffer of a batch, and so its upload. Any one packet fits: at most 1 MiB of vertices,
-/// 256 KiB of indices and two sets of constants. The device takes buffers up to 4 MiB
+/// Largest buffer of a batch, and so its upload. Any one packet fits: at most 1 MiB of vertices
+/// and instances, 256 KiB of indices and two sets of constants. The device takes buffers up to 4 MiB
 /// (RENDER_GPU1_MAX_BUFFER_BYTES). Very large textures can leave less: see BLimit and BHeadroom.
 [<Literal>]
 let GrantCapacity = 2097152L
@@ -389,18 +402,26 @@ let SamplerBits = 0xFFFFFL
 [<Literal>]
 let UniformAlignment = 256L
 /// As in engine.c. With MaxBatchSlots this keeps a batch within all limits but those on bytes:
-/// - Pass stream, 16384 bytes: a draw takes less than 160, with destroying its bind group, and
+/// - Pass stream, 16384 bytes: a draw takes at most 153 (bind group 14, two vertex buffers 44,
+///   viewport 26, scissor 18, index buffer 19, draw 22, destroying the bind group 10), and
 ///   beginning and ending the pass, with Finish and destroying the buffer, less than 1024.
 /// - VirGL objects, 128 per submission: 4 fixed states, 2 shaders and 3 attachments, and a view and
 ///   a sampler for each of SamplerSlots. That is 49, however many draws share them. Batches that change
 ///   resources have fewer: BSlots counts each slot of each change, and stays within 16.
 /// - VirGL words, 16376 per submission: at most 128 per draw (uniforms 12, views and samplers 52,
-///   buffers 8, viewport, correction and scissor 20, draw 15) and 1024 of setup. 64 draws leave
+///   buffers 11, viewport, correction and scissor 20, draw 15) and 1024 of setup. 64 draws leave
 ///   more than 6144 for shader text. The backend splits batches whose shaders need more.
-/// - Work, 2^32 per submission: a draw has at most 65536 vertices and as many indices, and each
-///   command, shader and attachment adds a fixed amount once.
+/// - Work, 2^32 per submission: MaxBatchWork limits what the draws add, corners times instances, to
+///   half of that. The rest is for uploads, attachments, shaders and the commands themselves.
 [<Literal>]
 let MaxBatchDraws = 64L
+/// Largest BWork, and so the most corners times instances of one packet: 2^31
+[<Literal>]
+let MaxBatchWork = 2147483648L
+/// Most batches that a packet with several instances may be split into. One without is split into as
+/// many as it takes, which its size limits.
+[<Literal>]
+let MaxSplitBatches = 4096L
 /// More than the commands of one draw, without its shaders.
 [<Literal>]
 let DrawCommandRoom = 4096L
@@ -905,13 +926,13 @@ let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: 
 
 // State key: cull tag 2 bits, D3DCMPFUNC 4 (0 = no depth state), depth write 1, color mask 4,
 // blending 1, source factor tag 4, destination factor tag 4, operation tag 3, D24S8 depth 1,
-// A16B16G16R16F target 1, two color targets 1. drawPacket adds the last three, D24S8 only with
-// depth state. Two targets have the same format, blending and color mask.
+// A16B16G16R16F target 1, two color targets 1, PInstanceMask 16. preparePrograms adds the last four,
+// D24S8 only with depth state. Two targets have the same format, blending and color mask.
 //
 // Inputs key: vertex locations 16 bits, samplers 20, vertex constants 1, pixel constants 1,
 // number of vertex constant registers 9, of pixel constant registers 8. Draws that share a batch
 // have the same key, so the sizes of their constants are the same.
-// Locations ascend and are all float4, so their set determines the vertex layout.
+// Locations ascend and are all float4, so their set and the instance mask determine the vertex layouts.
 
 /// Depth state in a state key for draws without a depth test while depth is bound: ALWAYS,
 /// without writes. The host driver takes a different path for triangle pairs without a depth
@@ -998,20 +1019,12 @@ let emitColorTarget (e: int64) (state: int64) : unit =
         emitBlend e state // Alpha
     emit32 e ((state >>> 7) &&& 15L)
 
-let createPipeline (e: int64) (layout: int64) (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) : int64 =
-    let pipeline = newHandle e
-    let locations = inputs &&& 0xFFFFL
+/// One vertex buffer of a pipeline, with a float4 for each location. `step` is 0 to advance per
+/// vertex, 1 per instance.
+let emitVertexLayout (e: int64) (locations: int64) (step: int64) : unit =
     let count = countBits locations
-    handleCommand e 0x0012 pipeline // CreateRenderPipeline
-    if layout = 0L then emit32 e 0L
-    else
-        emit32 e 1L
-        emit64 e layout
-    emit64 e vertex
-    emitMain e
-    emit32 e 1L // One vertex buffer
-    emit64 e (count * 16L)
-    emit8 e 0L // Per vertex
+    emit64 e (count * RegisterBytes)
+    emit8 e step
     emit32 e count
     let mutable offset = 0L
     let mutable i = 0L
@@ -1020,8 +1033,22 @@ let createPipeline (e: int64) (layout: int64) (vertex: int64) (pixel: int64) (st
             emit8 e 3L // Float32x4
             emit64 e offset
             emit32 e i
-            offset <- offset + 16L
+            offset <- offset + RegisterBytes
         i <- i + 1L
+
+let createPipeline (e: int64) (layout: int64) (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) : int64 =
+    let pipeline = newHandle e
+    let instanced = (state >>> 26) &&& 0xFFFFL // A subset of the locations
+    handleCommand e 0x0012 pipeline // CreateRenderPipeline
+    if layout = 0L then emit32 e 0L
+    else
+        emit32 e 1L
+        emit64 e layout
+    emit64 e vertex
+    emitMain e
+    emit32 e (1L + flag (instanced <> 0L)) // Vertex buffers
+    emitVertexLayout e ((inputs &&& 0xFFFFL) ^^^ instanced) 0L
+    if instanced <> 0L then emitVertexLayout e instanced 1L
     emit8 e 1L
     emit64 e pixel
     emitMain e
@@ -1193,6 +1220,16 @@ let cornerCount (p: int64) : int64 =
     let indices = get p PIndexCount
     if indices <> 0L then indices else get p PVertexCount
 
+/// Bytes of one vertex of a valid packet, without what advances per instance
+let vertexStride (p: int64) (inputs: int64) : int64 =
+    countBits ((inputs &&& 0xFFFFL) ^^^ get p PInstanceMask) * RegisterBytes
+
+/// Bytes of one instance record, or 0 if nothing advances per instance
+let instanceStride (p: int64) : int64 = countBits (get p PInstanceMask) * RegisterBytes
+
+/// Bytes at PVertices: the vertices, then the instance records
+let streamBytes (p: int64) : int64 = get p PVertexBytes + get p PInstanceCount * instanceStride p
+
 /// Does the current draw have the textures, samplers and number of attachments of the last one,
 /// pending or not? Then BLimit applies to it. A view belongs to one level of one texture, and
 /// handles are never reused, so equal views need equal storage. `resources` is as in BResources.
@@ -1215,7 +1252,7 @@ let batchMatches (e: int64) (depth: int64) (resources: int64) : bool =
 let alignUp (value: int64) (alignment: int64) : int64 = (value + alignment - 1L) &&& (0L - alignment)
 
 /// What BBytes becomes when appendDraw adds this much after `used` bytes, if all constants are new.
-/// Constants that are not only make it smaller.
+/// Constants that are not only make it smaller. `vertexBytes` includes any instance records.
 let projectBytes (used: int64) (inputs: int64) (vertexBytes: int64) (indexBytes: int64) : int64 =
     let vertexSize = vertexConstantSize inputs
     let vertexEnd = if vertexSize = 0L then used else alignUp used UniformAlignment + vertexSize
@@ -1227,7 +1264,8 @@ let projectBytes (used: int64) (inputs: int64) (vertexBytes: int64) (indexBytes:
 /// with it.
 let batchFits (e: int64) (p: int64) (inputs: int64) (headroom: int64) : bool =
     get e BDraws < MaxBatchDraws &&
-    projectBytes (get e BBytes) inputs (get p PVertexBytes) (get p PIndexCount * 4L) <= least GrantCapacity headroom &&
+    get e BWork + cornerCount p * get p PInstanceCount <= MaxBatchWork &&
+    projectBytes (get e BBytes) inputs (streamBytes p) (get p PIndexCount * 4L) <= least GrantCapacity headroom &&
     get e EUsed + GroupCommandRoom <= FrameCapacity
 
 /// Let the pending draws continue with the current views and samplers, whose drawBudget is
@@ -1267,6 +1305,7 @@ let beginBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : un
     put e BPixelAt (-1L)
     put e BGroupCount 0L
     put e BDraws 0L
+    put e BWork 0L
     put e BIndexed 0L
     put e BClip 0L
     put e (BClip + 8L) 0L
@@ -1349,9 +1388,18 @@ let emitClip (e: int64) : unit =
             emit32 e width
             emit32 e height
 
+/// Bind a part of the batch's buffer as a vertex buffer.
+let emitVertexBuffer (e: int64) (slot: int64) (offset: int64) : unit =
+    command e 0x0204 // SetVertexBuffer
+    emit32 e slot
+    emit64 e (get e BBuffer)
+    emit64 e offset
+
 /// Add a packet to the pending draws, which match and have room. If `corners` is not 0, add only
-/// that many from `first`, without indices.
-let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: int64) : unit =
+/// that many from `first`, without indices, and of the instances only `instances` from
+/// `firstInstance`. Otherwise these must be all.
+let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: int64)
+               (firstInstance: int64) (instances: int64) : unit =
     let vertexSize = vertexConstantSize inputs
     let newVertex = vertexSize <> 0L && uploadBank e BVertexAt (get p PVertexConstants) vertexSize
     let pixelSize = pixelConstantSize inputs
@@ -1363,9 +1411,17 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
         put e (BGroups + count * 8L) group
         put e BGroupCount (count + 1L)
         put e BGroup group
+    let recordBytes = instanceStride p
     let verticesAt =
-        if corners = 0L then upload e (get p PVertices) (get p PVertexBytes) 16L
-        else uploadCorners e p (countBits (inputs &&& 0xFFFFL) * 16L) first corners
+        if corners = 0L then upload e (get p PVertices) (streamBytes p) 16L
+        else uploadCorners e p (vertexStride p inputs) first corners
+    let recordsAt =
+        if recordBytes = 0L then 0L
+        elif corners = 0L then verticesAt + get p PVertexBytes
+        else
+            let records = get p PVertices + get p PVertexBytes
+            upload e (records + firstInstance * recordBytes) (instances * recordBytes) 16L
+    let drawn = if corners = 0L then cornerCount p else corners
     let indexCount = if corners = 0L then get p PIndexCount else 0L
     let indicesAt = if indexCount = 0L then 0L else upload e (get p PIndices) (indexCount * 4L) 4L
     swapStreams e
@@ -1373,16 +1429,14 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
         command e 0x0203 // SetBindGroup
         emit32 e 0L
         emit64 e (get e BGroup)
-    command e 0x0204 // SetVertexBuffer
-    emit32 e 0L
-    emit64 e (get e BBuffer)
-    emit64 e verticesAt
+    emitVertexBuffer e 0L verticesAt
+    if recordBytes <> 0L then emitVertexBuffer e 1L recordsAt
     emitView e
     emitClip e
     if indexCount = 0L then
         command e 0x020A // Draw
-        emit32 e (if corners = 0L then get p PVertexCount else corners)
-        emit32 e 1L // Instances
+        emit32 e drawn
+        emit32 e instances
         emit32 e 0L
         emit32 e 0L
     else
@@ -1393,12 +1447,13 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
         emit64 e indicesAt
         command e 0x020B // DrawIndexed
         emit32 e indexCount
-        emit32 e 1L // Instances
+        emit32 e instances
         emit32 e 0L // First index
         emit32 e 0L // Base vertex
         emit32 e 0L
     swapStreams e
     put e BDraws (get e BDraws + 1L)
+    put e BWork (get e BWork + drawn * instances)
 
 /// Create the fixed shaders that a draw needs and that do not exist yet.
 let prepareFixedShaders (e: int64) (pixel: bool) : int =
@@ -1419,7 +1474,8 @@ let preparePrograms (e: int64) (p: int64) (renderState: int64) (usesDepth: bool)
     let hdr = read32 (e + EColorFormat) = FormatA16B16G16R16F
     let colorState = if hdr then depthState ||| (1L <<< 24) else depthState
     // So must the number of color targets.
-    let state = if get e EPassSecond <> 0L then colorState ||| (1L <<< 25) else colorState
+    let targetState = if get e EPassSecond <> 0L then colorState ||| (1L <<< 25) else colorState
+    let state = targetState ||| (get p PInstanceMask <<< 26)
     let fixedFunction = get p PVertexShader = 0L
     let fixedStatus = if fixedFunction then prepareFixedShaders e (alpha = 0L) else Ok
     if fixedStatus < 0 then put e EStatus (int64 fixedStatus)
@@ -1450,19 +1506,42 @@ let nextBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : int
         Ok
 
 /// Draw a packet that is too large for one buffer in several batches, each with at most `chunk`
-/// corners, a multiple of 3. The packet and its data belong to the device, not the application,
-/// and sending a batch leaves them alone. The last batch stays pending.
-let drawChunks (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources: int64) (budget: int64) (chunk: int64) : int =
+/// corners, a multiple of 3, of at most `group` instances. To keep the order of triangles, `group`
+/// is 1 unless a chunk has all corners. The packet and its data belong to the device, not the
+/// application, and sending a batch leaves them alone. The last batch stays pending.
+let drawChunks (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources: int64) (budget: int64)
+               (chunk: int64) (group: int64) : int =
     let corners = cornerCount p
-    let mutable first = 0L
+    let instances = get p PInstanceCount
+    let mutable instance = 0L
     let mutable result = Ok
-    while result >= 0 && first < corners do
-        result <- nextBatch e depth resources budget
-        if result >= 0 then
-            let count = least chunk (corners - first)
-            appendDraw e p inputs first count
-            first <- first + count
+    while result >= 0 && instance < instances do
+        let together = least group (instances - instance)
+        let mutable first = 0L
+        while result >= 0 && first < corners do
+            result <- nextBatch e depth resources budget
+            if result >= 0 then
+                let count = least chunk (corners - first)
+                appendDraw e p inputs first count instance together
+                first <- first + count
+        instance <- instance + together
     result
+
+/// The `group` for drawChunks, or 0 if the packet cannot be split. `room` is what the constants
+/// leave in one buffer. A chunk leaves space for at least one instance record.
+let splitInstances (p: int64) (inputs: int64) (room: int64) (chunk: int64) : int64 =
+    if chunk = 0L then 0L
+    else
+        let corners = cornerCount p
+        let instances = get p PInstanceCount
+        let recordBytes = instanceStride p
+        let group =
+            if chunk < corners then 1L
+            elif recordBytes = 0L then instances
+            else least instances (countWhole (room - corners * vertexStride p inputs) recordBytes)
+        // Both rounded up
+        let batches = countWhole (corners + chunk - 1L) chunk * countWhole (instances + group - 1L) group
+        if instances > 1L && batches > MaxSplitBatches then 0L else group
 
 /// Add a valid packet to the pending draws, with the prepared targets, textures, viewport and clip.
 /// If it cannot join them, send them first. `alpha` is an alphaKey, or 0 for a clear. A packet
@@ -1478,15 +1557,15 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
     let same = sameResources e resources
     let budget = if same then get e BLimit else drawBudget samplers attachments
     let limit = least GrantCapacity budget
-    let whole = projectBytes 0L inputs (get p PVertexBytes) (get p PIndexCount * 4L) <= limit
-    let chunk =
-        if whole then 0L
-        else 3L * countTriangles (limit - projectBytes 0L inputs 0L 0L) (countBits (inputs &&& 0xFFFFL) * 16L)
-    if not whole && chunk = 0L then OutOfVideoMemory
+    let whole = projectBytes 0L inputs (streamBytes p) (get p PIndexCount * 4L) <= limit
+    let room = if whole then 0L else limit - projectBytes 0L inputs 0L 0L
+    let chunk = if whole then 0L else 3L * countTriangles (room - instanceStride p) (vertexStride p inputs)
+    let group = if whole then 0L else splitInstances p inputs room chunk
+    if not whole && group = 0L then OutOfVideoMemory
     else
         let prepared = preparePrograms e p renderState usesDepth alpha inputs
         if prepared < 0 then prepared
-        elif not whole then drawChunks e p inputs depth resources budget chunk
+        elif not whole then drawChunks e p inputs depth resources budget chunk group
         else
             // Charge other views or samplers as if the batch had none of their textures yet.
             let headroom = if same then get e BHeadroom else get e BHeadroom - (UploadCapacity - budget)
@@ -1495,7 +1574,7 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
                 get e BOpen <> 0L && slots <= MaxBatchSlots && batchMatches e depth resources && batchFits e p inputs headroom
             if joins && not same then switchResources e budget headroom slots
             let ready = if joins then Ok else nextBatch e depth resources budget
-            if ready >= 0 then appendDraw e p inputs 0L 0L
+            if ready >= 0 then appendDraw e p inputs 0L 0L 0L (get p PInstanceCount)
             ready
 
 /// The inputs key of a programmable packet, or -1 if the packet is invalid.
@@ -1610,14 +1689,21 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
         else
             // Untextured fixed-function vertices are position and color, at locations 0 and 1.
             let inputs = if fixedFunction then 3L else packetInputs p
-            let stride = countBits (inputs &&& 0xFFFFL) * 16L
+            let locations = inputs &&& 0xFFFFL
+            let instanced = get p PInstanceMask
+            let instances = get p PInstanceCount
+            // At least one location must advance per vertex.
+            let validInstances =
+                (instanced &&& locations) = instanced && instanced <> locations &&
+                instances >= 1L && instances <= MaxBatchWork
+            let stride = vertexStride p inputs
             // With indices there may be fewer vertices than corners. The indices are already checked.
             let elements = cornerCount p
             let indexed = get p PIndexCount <> 0L
-            if inputs < 0L || get p PVertices = 0L || count < 1L || count > MaxPacketVertexBytes ||
-               count * stride <> get p PVertexBytes || count * stride > MaxPacketVertexBytes ||
+            if inputs < 0L || not validInstances || get p PVertices = 0L || count < 1L || count > MaxPacketVertexBytes ||
+               count * stride <> get p PVertexBytes || streamBytes p > MaxPacketVertexBytes ||
                elements < 3L || elements > MaxPacketVertexBytes || elements % 3L <> 0L ||
-               elements * stride > MaxPacketVertexBytes || (indexed && get p PIndices = 0L) then InvalidCall
+               elements * stride > MaxPacketVertexBytes || elements * instances > MaxBatchWork || (indexed && get p PIndices = 0L) then InvalidCall
             else
                 let resolved = resolveTargets e
                 let targets = if resolved < 0 then resolved else checkSecond e d (get p PColorMask)
@@ -1657,11 +1743,13 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDraw")>]
 let engineDraw (e: int64) (d: int64) (p: int64) : int = renderPacket e d p (alphaKey d) false
 
+/// Zero a packet of the engine's own, which has one instance and nothing that advances with it.
 let clearPacket (p: int64) : unit =
     let mutable i = 0L
     while i < PacketBytes do
         put p i 0L
         i <- i + 8L
+    put p PInstanceCount 1L
 
 // --- fixed-function texturing --------------------------------------------------
 

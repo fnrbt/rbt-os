@@ -47,6 +47,7 @@ let PDefinedFloats = 128L
 let PDefinedInts = 160L
 [<Literal>]
 let PDefinedBools = 168L
+/// Inputs of the draw that advance per vertex. PInstanceInputs has the others.
 [<Literal>]
 let PInputCount = 176L
 [<Literal>]
@@ -84,9 +85,11 @@ let PDrawOut = 296L
 /// 16 x { buffer, offset, stride }. Entry 0 is unused: D3d9.fs has stream 0.
 [<Literal>]
 let PStreams = 304L
-/// 16 x { address, stride, room, type }
+/// 16 x { address, stride, room, type }. The inputs that advance per vertex fill it from the
+/// start, and those that advance per instance from the end: see instanceSource.
 [<Literal>]
 let PSources = 688L
+/// u32[16]: the v registers of all inputs, ascending
 [<Literal>]
 let PLocations = 1200L
 /// D3DVERTEXELEMENT9[14], the elements of the current FVF
@@ -107,8 +110,8 @@ let PConstantsPI = 9312L
 let PConstantsVB = 9568L
 [<Literal>]
 let PConstantsPB = 9632L
-/// The end of the application's state, which programReset clears. What follows describes the
-/// draw being packed, and its tables.
+/// The end of the constants, which programReset clears. What follows, except for PFrequencies,
+/// describes the draw being packed, and its tables.
 [<Literal>]
 let PStateBytes = 9696L
 /// u32[PackSlots]: the packed vertex of each corner
@@ -125,6 +128,31 @@ let PPackedVertexCount = 9720L
 /// 0 if the packed vertices are a triangle list already
 [<Literal>]
 let PPackedIndexCount = 9728L
+/// u32[MaxStreams]: the application's stream frequencies, 1 by default. d3d9.c sets them.
+[<Literal>]
+let PFrequencies = 9736L
+/// Bit set of the v registers that advance per instance, and their number
+[<Literal>]
+let PInstanceMask = 9800L
+[<Literal>]
+let PInstanceInputs = 9808L
+[<Literal>]
+let PInstanceCount = 9816L
+/// i64[16]: how many instances share a record, for each input that advances per instance
+[<Literal>]
+let PDivisors = 9824L
+
+/// Bits 30 and 31 of a stream frequency: D3DSTREAMSOURCE_INDEXEDDATA and _INSTANCEDATA
+[<Literal>]
+let FrequencyIndexed = 1L
+[<Literal>]
+let FrequencyInstance = 2L
+/// The other bits: the number of instances, or the divisor
+[<Literal>]
+let FrequencyValue = 0x3FFFFFFFL
+/// Most corners of a draw, over all instances
+[<Literal>]
+let MaxDrawWork = 2147483648L
 
 /// A power of two, and at least the corners of the largest draw: PVertexCapacity / 16
 [<Literal>]
@@ -1065,15 +1093,18 @@ let programGetStream (p: int64) (s: int64) (stream: int64) (out: int64) (offset:
         write32 stride (get slot SlotStride)
         Ok
 
-/// Unbind everything but stream 0 and the indices, which D3d9.fs unbinds, and clear the constants.
+/// Unbind everything but stream 0 and the indices, which D3d9.fs unbinds, clear the constants, and
+/// set the frequencies of all streams, including stream 0, to 1.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramReset")>]
 let programReset (p: int64) : unit =
     bindObject p PVertexShader 0L
     bindObject p PPixelShader 0L
     bindObject p PDeclaration 0L
+    write32 (p + PFrequencies) 1L
     let mutable stream = 1L
     while stream < MaxStreams do
         assignSlot (streamSlot p stream) 0L 0L 0L
+        write32 (p + PFrequencies + stream * 4L) 1L
         stream <- stream + 1L
     let mutable field = PConstantsVF
     while field < PStateBytes do
@@ -1192,25 +1223,55 @@ let resolveElement (p: int64) (s: int64) (element: int64) (source: int64) (exten
             put source SourceType kind
             Ok
 
-/// Find the source of every input of the vertex shader, in register order.
+/// The number of instances that the frequency of stream 0 asks for, or 0 if it is not valid for the
+/// draw: only an indexed draw from bound streams can have instances.
+let drawInstances (p: int64) : int64 =
+    let frequency = read32 (p + PFrequencies)
+    if frequency = 1L then 1L
+    elif (frequency >>> 30) = FrequencyIndexed && get p PDrawIndexed <> 0L && get p PDrawData = 0L then
+        frequency &&& FrequencyValue
+    else 0L
+
+/// The source of the i-th input that advances per instance
+let instanceSource (p: int64) (i: int64) : int64 = p + PSources + (15L - i) * SourceBytes
+
+/// Find the source of every input of the vertex shader, in register order, and tell those that
+/// advance per vertex from those that advance per instance.
 let resolveInputs (p: int64) (s: int64) (shader: int64) (extent: int64) : int =
     let declaration = get p PDeclaration
     let elements = if declaration <> 0L then get p PArena + get declaration OOffset else p + PFvfElements
     let count = if declaration <> 0L then get declaration OCount else get p PElementCount
     let mutable result = Ok
     let mutable inputs = 0L
+    let mutable instanceInputs = 0L
+    let mutable instanceMask = 0L
     let mutable n = 0L
     while result = Ok && n < 16L do
         if hasBit (shader + OInputs) n then
             let element = findElement elements count (read32 (shader + OSemantics + n * 4L))
             if element = 0L then result <- InvalidCall
             else
-                result <- resolveElement p s element (p + PSources + inputs * SourceBytes) extent
-                write32 (p + PLocations + inputs * 4L) n
-                inputs <- inputs + 1L
+                let stream = elementStream element
+                let frequency = read32 (p + PFrequencies + stream * 4L)
+                write32 (p + PLocations + (inputs + instanceInputs) * 4L) n
+                // drawInstances has checked the frequency of stream 0, which is always per vertex.
+                if stream = 0L || frequency = 1L then
+                    result <- resolveElement p s element (p + PSources + inputs * SourceBytes) extent
+                    inputs <- inputs + 1L
+                // Data per instance needs a stream 0 that says how many instances there are.
+                elif (frequency >>> 30) <> FrequencyInstance || (frequency &&& FrequencyValue) = 0L ||
+                     read32 (p + PFrequencies) = 1L then result <- InvalidCall
+                else
+                    result <- resolveElement p s element (instanceSource p instanceInputs) extent
+                    put p (PDivisors + instanceInputs * 8L) (frequency &&& FrequencyValue)
+                    instanceInputs <- instanceInputs + 1L
+                    instanceMask <- instanceMask ||| (1L <<< int n)
         n <- n + 1L
     put p PInputCount inputs
-    result
+    put p PInstanceInputs instanceInputs
+    put p PInstanceMask instanceMask
+    // Instances need vertices to repeat.
+    if result = Ok && inputs = 0L then InvalidCall else result
 
 /// Locate the indices of the draw, if it has any.
 let resolveIndices (p: int64) (s: int64) (elements: int64) : int =
@@ -1248,7 +1309,7 @@ let elementVertex (p: int64) (element: int64) : int64 =
         if index < low || index >= low + get p PDrawVertices then -1L
         else most -1L (get p PDrawBase + index)
 
-/// Write one vertex, a float4 for each input. False if any source lacks it.
+/// Write one vertex, a float4 for each input that advances per vertex. False if any source lacks it.
 let fetchVertex (p: int64) (vertex: int64) (dst: int64) : bool =
     let inputs = get p PInputCount
     let mutable valid = vertex >= 0L
@@ -1318,6 +1379,47 @@ let packTriangles (p: int64) : int =
     put p PPackedIndexCount 0L
     accept valid
 
+/// Does the draw fit, even if no vertex is reused? Its corners are bounded already, by PackSlots.
+let checkSize (p: int64) : int =
+    let corners = get p PDrawCount * 3L
+    let instances = get p PInstanceCount
+    let vertexBytes = corners * get p PInputCount * 16L
+    let instanceBytes = instances * get p PInstanceInputs * 16L
+    if vertexBytes + instanceBytes > get p PVertexCapacity || corners * instances > MaxDrawWork then OutOfVideoMemory
+    else Ok
+
+/// Write a record for each instance after the packed vertices: a float4 for each input that
+/// advances per instance. Fails if any source lacks one. The base vertex does not apply to them.
+let packInstances (p: int64) : int =
+    let instances = get p PInstanceCount
+    let inputs = get p PInstanceInputs
+    let records = get p PVertices + get p PPackedVertexCount * get p PInputCount * 16L
+    let mutable valid = true
+    let mutable i = 0L
+    while valid && i < inputs do
+        let source = instanceSource p i
+        let kind = get source SourceType
+        let address = get source 0L
+        let stride = get source SourceStride
+        let room = get source SourceRoom
+        let divisor = get p (PDivisors + i * 8L)
+        let mutable dst = records + i * 16L
+        let mutable offset = 0L
+        let mutable uses = 0L // of the element at offset
+        let mutable instance = 0L
+        while valid && instance < instances do
+            if offset > room then valid <- false
+            else
+                fetchElement kind (address + offset) dst
+                uses <- uses + 1L
+                if uses = divisor then
+                    uses <- 0L
+                    offset <- offset + stride
+                dst <- dst + inputs * 16L
+                instance <- instance + 1L
+        i <- i + 1L
+    accept valid
+
 /// struct ProgramPacket
 let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int64) : unit =
     let arena = get p PArena
@@ -1333,7 +1435,7 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 48L (get p PVertices)
     put out 56L (vertices * inputs * 16L)
     put out 64L vertices
-    put out 72L inputs
+    put out 72L (inputs + get p PInstanceInputs)
     put out 80L (p + PLocations)
     put out 88L (get pixelShader OSamplers ||| (get vertexShader OSamplers <<< 16))
     put out 96L (get vertexShader OConstants)
@@ -1341,6 +1443,8 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 112L (get pixelShader OColors)
     put out 120L (if indices = 0L then 0L else get p PPackedIndices)
     put out 128L indices
+    put out 136L (get p PInstanceMask)
+    put out 144L (get p PInstanceCount)
 
 /// Can the shaders form a pipeline? Their shader models must agree. In model 2, the vertex shader
 /// must write every t and v register that the pixel shader declares. Model 3 varyings are left to
@@ -1367,7 +1471,8 @@ let programDraw (p: int64) (s: int64) : int =
     let pixelShader = get p PPixelShader
     let declaration = get p PDeclaration
     let fvf = get s Fvf
-    if out = 0L || get s InScene = 0L || kind < 1L || kind > 6L || primitives < 1L ||
+    let instances = drawInstances p
+    if out = 0L || get s InScene = 0L || kind < 1L || kind > 6L || primitives < 1L || instances = 0L ||
        (declaration = 0L && fvf = 0L) || (indexed && get p PDrawVertices = 0L) ||
        (data <> 0L && (stride = 0L || stride > MaxStride)) then InvalidCall
     // Points and lines have no pipeline. The fixed-function half of a mixed pipeline does not
@@ -1377,8 +1482,11 @@ let programDraw (p: int64) (s: int64) : int =
          (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
     elif not (shadersMatch p vertexShader pixelShader) then InvalidCall
     // Even if no vertex is reused, the draw must fit. This also bounds its corners by PackSlots.
-    elif primitives * 48L * get vertexShader OCount > get p PVertexCapacity then OutOfVideoMemory
+    // With instancing, some inputs may not be per vertex: checkSize decides once they are known.
+    elif primitives * 48L * (if read32 (p + PFrequencies) = 1L then get vertexShader OCount else 1L) >
+         get p PVertexCapacity then OutOfVideoMemory
     else
+        put p PInstanceCount instances
         if declaration = 0L then expandFvf p fvf
         let elements = elementCount kind primitives
         // Application memory has no size: trust the vertex range that the call names.
@@ -1389,16 +1497,18 @@ let programDraw (p: int64) (s: int64) : int =
         elif data <> 0L && not (addressable data readable) then InvalidCall
         else
             let inputs = resolveInputs p s vertexShader readable
+            let sized = if inputs <> Ok then inputs else checkSize p
             let vertexReady =
-                if inputs <> Ok then inputs else specialize p vertexShader (p + PConstantsVI) (p + PConstantsVB)
+                if sized <> Ok then sized else specialize p vertexShader (p + PConstantsVI) (p + PConstantsVB)
             let pixelReady =
                 if vertexReady <> Ok then vertexReady
                 else specialize p pixelShader (p + PConstantsPI) (p + PConstantsPB)
-            let packed =
+            let vertices =
                 if pixelReady <> Ok then pixelReady
                 // Strips and fans share vertices even without indices.
                 elif indexed || kind <> 4L then packIndexed p
                 else packTriangles p
+            let packed = if vertices <> Ok then vertices else packInstances p
             if packed <> Ok then packed
             else
                 writePacket p out vertexShader pixelShader

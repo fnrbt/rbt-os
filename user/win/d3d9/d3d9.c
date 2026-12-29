@@ -87,9 +87,11 @@ static struct Buffer {
 } buffers[MaxBuffers];
 
 #ifdef D3D9_ENGINE
-// The states a block contains, one cell each, in a page of its own. D3d9.fs owns all but the
-// texture stage and sampler states, which exchange() moves to and from their owners.
+// The states a block contains, one cell each, in pages of its own. D3d9.fs owns all but the
+// texture stage and sampler states and the stream frequencies, which exchange() moves to and
+// from their owners.
 enum {
+    StreamCount = 16,
     RenderStates = 210, StageCount = 8, StageStates = D3DTSS_CONSTANT + 1,
     SamplerStates = D3DSAMP_DMAPOFFSET + 1,
     CellStages = RenderStates,
@@ -105,10 +107,12 @@ struct StateBlock {
     int64_t refs;
     _Alignas(8) BYTE marks[CellCount];
     _Alignas(8) DWORD values[CellCount];
-    // The vertex samplers, which D3d9.fs does not know. They come last because the compact DLL
-    // shares its offsets.
+    // The vertex samplers and stream frequencies, which D3d9.fs does not know. They come last
+    // because the compact DLL shares its offsets.
     BYTE vertexMarks[TexVertexStages][SamplerStates];
     DWORD vertexValues[TexVertexStages][SamplerStates];
+    BYTE frequencyMarks[StreamCount];
+    UINT frequencies[StreamCount];
 };
 #endif
 static Factory factory = {&factoryMethods};
@@ -302,7 +306,9 @@ _Static_assert(RenderStates == COUNT(state.inertStates) && CellViewport == 698 &
                CellTransforms == 708 && CellFvf == 756 && CellCount == 757, "state block cells");
 AT(struct StateBlock, vertexMarks, 3804);
 AT(struct StateBlock, vertexValues, 3860);
-_Static_assert(sizeof(struct StateBlock) <= 4096, "a state block fits its page");
+AT(struct StateBlock, frequencyMarks, 4084);
+AT(struct StateBlock, frequencies, 4100);
+_Static_assert(sizeof(struct StateBlock) <= 2 * 4096, "a state block fits two pages");
 #endif
 AT(D3DPRESENT_PARAMETERS, SwapEffect, 24);
 AT(D3DPRESENT_PARAMETERS, hDeviceWindow, 32);
@@ -616,9 +622,11 @@ static HRESULT syncDepth(void)
 // Draw the fixed-function vertices that D3d9.fs has left in frame. Clears have their own call.
 static HRESULT submit(BOOL) { return rendered(EngineDrawFixed(FALSE)); }
 
-// Engine.fs evaluates the texture stages. It fails for what it cannot draw.
+// Engine.fs evaluates the texture stages. It fails for what it cannot draw. Only draws with
+// shaders can be instanced.
 static HRESULT prepareFixed(void)
 {
+    if (ProgramFrequency(0) != 1) return D3DERR_NOTAVAILABLE;
     IDirect3DBaseTexture9 *texture = NULL;
     const HRESULT hr = TexDeviceGetTexture(&device, 0, &texture);
     if (FAILED(hr)) return hr;
@@ -711,6 +719,9 @@ static HRESULT WINAPI present(Device *, const RECT *src, const RECT *dst, HWND o
 
 static HRESULT WINAPI drawUP(Device *, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride)
 {
+#ifdef D3D9_ENGINE
+    if (!data) return D3DERR_INVALIDCALL; // ProgramDraw would take NULL for a draw from the bound streams.
+#endif
     DRAW_PROGRAM(type, 0, 0, 0, 0, count, FALSE, data, stride, NULL, D3DFMT_UNKNOWN);
     return finishDraw(D3d9DrawUP(S, U(type), U(count), P(data), U(stride)));
 }
@@ -718,6 +729,9 @@ static HRESULT WINAPI drawUP(Device *, D3DPRIMITIVETYPE type, UINT count, const 
 static HRESULT WINAPI drawIndexedUP(Device *, D3DPRIMITIVETYPE type, UINT low, UINT vertices, UINT count,
                                     const void *indices, D3DFORMAT format, const void *data, UINT stride)
 {
+#ifdef D3D9_ENGINE
+    if (!data || !indices) return D3DERR_INVALIDCALL; // As in drawUP
+#endif
     DRAW_PROGRAM(type, 0, low, vertices, 0, count, TRUE, data, stride, indices, format);
     return finishDraw(D3d9DrawIndexedUP(S, U(type), U(low), U(vertices), U(count), P(indices), U(format),
                                         P(data), U(stride)));
@@ -1084,6 +1098,42 @@ static HRESULT WINAPI setScissorRect(Device *, const RECT *rect)
 
 static HRESULT WINAPI getScissorRect(Device *, RECT *out) { return D3d9GetScissor(S, P(out)); }
 
+// Stream 0 can hold indexed data and a number of instances, the other streams instance data and
+// a divisor. 1 restores the default of any one stream.
+static HRESULT checkFrequency(UINT stream, UINT frequency)
+{
+    const UINT indexed = (UINT)D3DSTREAMSOURCE_INDEXEDDATA, instanced = (UINT)D3DSTREAMSOURCE_INSTANCEDATA;
+    const UINT flags = frequency & (indexed | instanced), count = frequency & ~(indexed | instanced);
+    if (stream >= StreamCount || !count) return D3DERR_INVALIDCALL;
+    // Without a flag, larger values need software vertex processing, which the engine lacks.
+    if (!flags) return count == 1 ? D3D_OK : D3DERR_NOTAVAILABLE;
+    return flags == (stream ? instanced : indexed) ? D3D_OK : D3DERR_INVALIDCALL;
+}
+
+static HRESULT recordFrequency(UINT stream, UINT frequency)
+{
+    const HRESULT hr = checkFrequency(stream, frequency);
+    if (FAILED(hr)) return hr;
+    state.recording->frequencies[stream] = frequency;
+    state.recording->frequencyMarks[stream] = 1;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI setStreamFrequency(Device *, UINT stream, UINT frequency)
+{
+    RECORD(recordFrequency(stream, frequency));
+    const HRESULT hr = checkFrequency(stream, frequency);
+    if (SUCCEEDED(hr)) ProgramSetFrequency(stream, frequency);
+    return hr;
+}
+
+static HRESULT WINAPI getStreamFrequency(Device *, UINT stream, UINT *out)
+{
+    if (D3d9Pure() || stream >= StreamCount || !out) return D3DERR_INVALIDCALL;
+    *out = ProgramFrequency(stream);
+    return D3D_OK;
+}
+
 // --- IDirect3DStateBlock9 ---------------------------------------------------------
 
 typedef IDirect3DStateBlock9 StateBlock;
@@ -1108,7 +1158,8 @@ static ULONG WINAPI blockRelease(StateBlock *self)
 
 static HRESULT WINAPI blockDevice(StateBlock *, Device **out) { return D3d9GetParent(S, KindDevice, P(out)); }
 
-// Move the block's texture stage and sampler states to their owners, or from them.
+// Move the block's texture stage and sampler states and stream frequencies to their owners, or
+// from them.
 static HRESULT exchange(struct StateBlock *block, BOOL capture)
 {
     HRESULT hr = D3D_OK;
@@ -1127,6 +1178,12 @@ static HRESULT exchange(struct StateBlock *block, BOOL capture)
             hr = capture ? TexReadSampler(TexPublicStage(stage), key, cell.value)
                          : TexDeviceSetSamplerState(&device, TexPublicStage(stage), key, *cell.value);
         }
+    for (UINT stream = 0; stream < StreamCount && SUCCEEDED(hr); ++stream) {
+        if (!block->frequencyMarks[stream]) continue;
+        // Recording has checked the value.
+        if (capture) block->frequencies[stream] = ProgramFrequency(stream);
+        else ProgramSetFrequency(stream, block->frequencies[stream]);
+    }
     return hr;
 }
 
@@ -1304,6 +1361,7 @@ static const IDirect3DDevice9Vtbl deviceMethods = {
     .SetSamplerState = setSamplerState, .GetSamplerState = TexDeviceGetSamplerState,
     D3D9_PROGRAM_METHODS // Ends with a comma.
     .SetScissorRect = setScissorRect, .GetScissorRect = getScissorRect,
+    .SetStreamSourceFreq = setStreamFrequency, .GetStreamSourceFreq = getStreamFrequency,
     .BeginStateBlock = beginStateBlock, .EndStateBlock = endStateBlock,
 #else
     .SetTexture = setTexture, .GetTexture = getTexture,
