@@ -76,6 +76,7 @@ let attrReadOnly, attrHidden, attrDirectory, attrNormal = 0x1u, 0x2u, 0x10u, 0x8
 let opOpen, opQuery, opRead, opWrite, opFlush, opSetEof, opSetBasic, opDisposition = 1, 2, 3, 4, 5, 6, 7, 8
 let opRename, opLink, opEnumerate, opCleanup, opClose, opDuplicate = 9, 10, 11, 12, 13, 14
 let opQueryEa, opSetEa, opStreams, opSpace = 15, 16, 17, 18
+let opSparse, opAllocation = 29, 32
 
 // ---- Device: a volatile cache in front of durable blocks ----
 
@@ -196,6 +197,9 @@ let writeReply client h offset data : Reply =
 let writeAt client h offset data = writeReply client h offset data |> good "write" |> ignore
 let setEofReply client h size : Reply = send client { req opSetEof with Handle = h; Offset = size }
 let setEof client h size = setEofReply client h size |> good "set end of file" |> ignore
+let setSparse client h flag = send client { req opSparse with Handle = h; Flag = flag } |> good "set sparse" |> ignore
+let allocateReply client h size : Reply = send client { req opAllocation with Handle = h; Offset = size }
+let allocate client h size = allocateReply client h size |> good "set allocation" |> ignore
 let flush client h = send client { req opFlush with Handle = h } |> good "flush" |> ignore
 let dispose client h flag : Reply = send client { req opDisposition with Handle = h; Flag = flag }
 
@@ -1240,8 +1244,12 @@ let allocation () =
     mkdir a "dir"
     put a "big" (pattern 1 4097)
     put a "big:hole" [||]
-    using a "big:hole" writeData (fun h -> setEof a h far)
+    // Only sparse streams report what is really stored.
+    using a "big:hole" writeData (fun h ->
+        setSparse a h true
+        setEof a h far)
     let h = hold a "big" (readData ||| writeData) shareAll
+    setSparse a h true
     writeAt a h far (ascii "tail")
     setEof a h (far + (1UL <<< 30))
     let check client =
@@ -1266,6 +1274,220 @@ let allocation () =
     setEof a h 1000UL
     equal "allocation after truncation" 4096UL (query a h).Allocation
     drop a h
+
+let sizesOf client h : uint64 * uint64 =
+    let found = query client h
+    found.Size, found.Allocation
+
+/// FileAllocationInformation. Windows gave cow_oracle the same file sizes.
+let preallocation () =
+    let _, volume = fresh ()
+    let a = full volume 1UL
+    let diskFull = 0xC000007Fu
+    let h = create a "f"
+    let expect what expected = equal what expected (sizesOf a h)
+    expect "new file" (0UL, 0UL)
+    setEof a h 1234UL
+    expect "growth without data" (1234UL, 4096UL)
+    allocate a h 65536UL
+    expect "grown" (1234UL, 65536UL)
+    allocate a h 100UL
+    expect "shrunk to one cluster" (1234UL, 4096UL)
+    let before = query a h
+    advance () |> ignore
+    for size in [ 1UL; 100UL; 4096UL ] do allocate a h size
+    equal "the same allocation changes nothing" before (query a h)
+
+    // Below the end it truncates, to whole clusters, and what comes back is zero.
+    let old = pattern 1 70000
+    writeAt a h 0UL old
+    expect "written" (70000UL, 73728UL)
+    equal "size replied" 8192UL (allocateReply a h 5000UL |> good "truncate").Size
+    expect "truncated" (8192UL, 8192UL)
+    allocate a h 131072UL
+    setEof a h 70000UL
+    expect "growth within the allocation" (70000UL, 131072UL)
+    sameBytes "nothing old is exposed" (Array.append (Array.take 8192 old) (Array.zeroCreate 61808)) (readAt a h 0UL 70000)
+    setEof a h 10UL
+    expect "end of file gives up the rest" (10UL, 4096UL)
+    allocate a h 0UL
+    expect "nothing" (0UL, 0UL)
+
+    // A refusal, for rights or for size, changes nothing.
+    setEof a h 10UL
+    allocate a h 65536UL
+    for what, access in
+        [ "read", readData; "append", appendData; "attributes", writeAttributes; "all others", all &&& ~~~writeData ] do
+        using a "f" access (fun h ->
+            for size in [ 0UL; 65536UL; 131072UL ] do
+                status ("allocation with " + what) accessDenied (allocateReply a h size))
+    mkdir a "dir"
+    using a "dir" all (fun h -> refused "allocation of a directory" (allocateReply a h 4096UL))
+    let limit = uint64 Int64.MaxValue
+    for size in [ limit - 4094UL; limit; limit + 1UL; UInt64.MaxValue - 4095UL; UInt64.MaxValue ] do
+        status "unrepresentable allocation" 0xC000000Du (allocateReply a h size)
+    for size in [ 1UL <<< 40; limit - 4095UL ] do status "more than is free" diskFull (allocateReply a h size)
+    let setAttributes value =
+        send a { req opSetBasic with Handle = h; Attributes = value } |> good "set attributes" |> ignore
+    setAttributes attrReadOnly
+    status "read-only file" accessDenied (tryOpen a "f" writeData shareAll)
+    setAttributes attrNormal
+    expect "refusals change nothing" (10UL, 65536UL)
+
+    // A client which dies as its transaction ends takes all of it back.
+    writeAt a h 0UL old
+    let calls = ref -1
+    let live () =
+        if calls.Value > 0 then calls.Value <- calls.Value - 1
+        calls.Value <> 0
+    for size in [ 4096UL; 131072UL ] do
+        calls.Value <- -1
+        let dying = NtFileService.grant volume 9UL 1UL live (u16 "\\") all |> granted "dying client"
+        let handle = hold dying "f" writeData shareAll
+        // Alive when the request arrives, but not when it would commit.
+        calls.Value <- 2
+        refused "allocation by a dying client" (allocateReply dying handle size)
+        expect "rolled back" (70000UL, 73728UL)
+        sameBytes "data rolled back" old (readAt a h 0UL 70000)
+    drop a h
+
+/// Each stream has its own allocation, which every reply reports alike, and which
+/// lasts through renames and remounts, but not longer than its stream.
+let lastingAllocation () =
+    let disk = Disk(Map.empty)
+    let cow = CowFs.format disk.Device |> scoped "format"
+    let a = full (mount cow) 1UL
+    put a "f" (ascii "data")
+    put a "f:s" (ascii "s")
+    let h, s = hold a "f" (readData ||| writeData) shareAll, hold a "f:s" (writeData ||| delete) shareAll
+    allocate a h 65536UL
+    allocate a s 32768UL
+    rename a "f" "g"
+    send a { req opRename with Handle = s; Name = u16 ":t" } |> good "rename stream" |> ignore
+    let check client =
+        let opened = tryOpen client "g" readData shareAll |> good "open"
+        equal "opened" (4UL, 65536UL) (opened.Size, opened.Allocation)
+        equal "queried" (4UL, 65536UL) (sizesOf client opened.Handle)
+        let stream index : string * uint64 * uint64 =
+            let reply = send client { req opStreams with Handle = opened.Handle; Offset = index } |> good "stream"
+            text reply.Name, reply.Size, reply.Allocation
+        equal "default stream" ("::$DATA", 4UL, 65536UL) (stream 0UL)
+        equal "named stream" (":t:$DATA", 1UL, 32768UL) (stream 1UL)
+        drop client opened.Handle
+        equal "named stream queried" (1UL, 32768UL) (using client "g:t" 0u (sizesOf client))
+        equal "enumerated" [ "g", 65536UL ]
+            (entries client "\\" |> List.map (fun (name, entry) -> name, entry.Allocation))
+    check a
+    flush a h
+    check (full (snd (cold disk)) 1UL)
+
+    // The record of a deleted stream goes with the next change.
+    dispose a s true |> good "delete stream" |> ignore
+    drop a s
+    put a "g:u" [||]
+    using a "g:u" writeData (fun u -> allocate a u 8192UL)
+    equal "new stream" (0UL, 8192UL) (using a "g:u" 0u (sizesOf a))
+    let id = int64 (query a h).Id
+    match CowFs.atomic cow false (fun tx -> CowFs.getMeta tx id 0x52) with
+    | Ok (Some raw) -> equal "only live streams are recorded" 32 raw.Length
+    | other -> failwithf "allocation record: %A" other
+    for path in [ "g:u"; "g" ] do
+        let reply = send a (openReq path (readData ||| writeData) shareAll overwrite) |> good ("overwrite " + path)
+        equal ("overwritten " + path) (0UL, 0UL) (reply.Size, reply.Allocation)
+        drop a reply.Handle
+
+    // A sparse stream has what it uses: nothing is set aside, and no hole filled.
+    let expect what expected = equal what expected (sizesOf a h)
+    writeAt a h 0UL (ascii "x")
+    allocate a h 65536UL
+    setSparse a h true
+    expect "marking ends preallocation" (1UL, 4096UL)
+    allocate a h (1UL <<< 40)
+    expect "sparse, grown" (1UL, 4096UL)
+    setEof a h (1UL <<< 32)
+    expect "hole" (1UL <<< 32, 4096UL)
+    allocate a h 5000UL
+    expect "sparse, truncated" (8192UL, 4096UL)
+    setSparse a h false
+    expect "dense again" (8192UL, 8192UL)
+    drop a h
+
+/// NumberOfLinks leaves out each link whose deletion is pending, once.
+let pendingLinks () =
+    let _, volume = fresh ()
+    let a, b = full volume 1UL, full volume 2UL
+    let linksOf client h : uint32 * bool =
+        let found = query client h
+        found.Links, found.Pending
+    let mark h flag = dispose a h flag |> good "disposition" |> ignore
+    put a "one" (ascii "data")
+    link a "one" "two"
+    let one, two = hold a "one" delete shareAll, hold a "two" delete shareAll
+    let sibling, other = hold b "one" readData shareAll, hold b "two" readData shareAll
+    let expect what links first second =
+        for client, h, pending in [ a, one, first; b, sibling, first; a, two, second; b, other, second ] do
+            equal what (links, pending) (linksOf client h)
+    expect "nothing pending" 2u false false
+    mark one true
+    mark one true
+    expect "one link with two opens" 1u true false
+    equal "seen by a new open" 1u (info b "two").Links
+    mark two true
+    expect "both links" 0u true true
+    mark one false
+    expect "one restored" 1u false true
+    mark two false
+    expect "both restored" 2u false false
+
+    // The first cleanup counts the link no further, nor does the last, which
+    // really removes it.
+    mark one true
+    drop a one
+    equal "after the first cleanup" (1u, true) (linksOf b sibling)
+    equal "the other link meanwhile" (1u, false) (linksOf b other)
+    drop b sibling
+    equal "after the last cleanup" (1u, false) (linksOf b other)
+    mark two true
+    drop a two
+    equal "the last link" (0u, true) (linksOf b other)
+    drop b other
+
+    // A handle whose own link is gone still counts the others.
+    put a "x" (ascii "x")
+    put a "y" (ascii "y")
+    link a "y" "z"
+    let detached = hold b "y" readData shareAll
+    moveReply opRename a "x" "y" true |> good "replace" |> ignore
+    equal "detached" (1u, false) (linksOf b detached)
+    using a "z" delete (fun z ->
+        mark z true
+        equal "detached, the other pending" (0u, false) (linksOf b detached))
+    equal "detached, the other gone" (0u, false) (linksOf b detached)
+    drop b detached
+
+    // A stream is not a link, but its handles hold the link they were opened by.
+    put a "s" (ascii "s")
+    put a "s:n" (ascii "n")
+    let main, stream = hold a "s" delete shareAll, hold a "s:n" delete shareAll
+    mark stream true
+    equal "stream pending" (1u, true) (linksOf a stream)
+    equal "its file is not" (1u, false) (linksOf a main)
+    mark main true
+    for h in [ stream; main ] do equal "file pending" (0u, true) (linksOf a h)
+    drop a stream
+    drop a main
+
+    // Delete on close is pending only once its handle is cleaned up.
+    let closing = (send a (temporary "t") |> good "temporary").Handle
+    let sibling = hold b "t" readData shareAll
+    equal "before delete on close" (1u, false) (linksOf a closing)
+    drop a closing
+    equal "after delete on close" (0u, true) (linksOf b sibling)
+    drop b sibling
+    mkdir a "d"
+    using a "d" delete (fun d ->
+        mark d true
+        equal "directory" (0u, true) (linksOf a d))
 
 let streamRenames () =
     let disk, volume = fresh ()
@@ -1385,6 +1607,9 @@ for name, test in
       "scopes", scopes
       "revocation", revocation
       "allocation", allocation
+      "preallocation", preallocation
+      "lasting allocation", lastingAllocation
+      "pending links", pendingLinks
       "stream renames", streamRenames ] do
     test ()
     printfn "ok %s" name

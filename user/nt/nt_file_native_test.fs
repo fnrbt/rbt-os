@@ -47,6 +47,10 @@ let private RangeNotLocked = 0xC000007Eu
 [<Literal>]
 let private Cancelled = 0xC0000120u
 [<Literal>]
+let private NotFound = 0xC0000225u
+[<Literal>]
+let private UserMappedFile = 0xC0000243u
+[<Literal>]
 let private NotAReparsePoint = 0xC0000275u
 
 // FILE_ALL_ACCESS, FILE_GENERIC_READ, then read, write and DELETE.
@@ -197,12 +201,40 @@ let private control (client: NtFileService.Client) (op: int) (handle: uint64) (a
             Creation = span; Length = 4096; Flag = (op = 21 || op = 29) }
     NtFileService.dispatch client request
 
-/// Acknowledge (23), poll (24) or cancel (25) an earlier request.
+/// Poll (24) or cancel (25) an earlier request.
 let private follow (client: NtFileService.Client) (op: int) (handle: uint64) (ticket: uint64) : NtFileService.Reply =
     let blank = NtFileService.request op
-    let request: NtFileService.Request =
-        { blank with Handle = handle; Related = ticket; Access = 2u }
+    let request: NtFileService.Request = { blank with Handle = handle; Related = ticket }
     NtFileService.dispatch client request
+
+/// FILE_TRAVERSE and FILE_EXECUTE are one bit. A traversable grant to read adds it
+/// for directories only.
+let private checkTraverse (failed: int64[]) (volume: NtFileService.Volume) : unit =
+    match NtFileService.grantTraversable volume 4UL 1UL (fun () -> true) (lower "") ReadAccess,
+          NtFileService.grant volume 5UL 1UL (fun () -> true) (lower "") ReadAccess with
+    | Ok walker, Ok plain ->
+        // FILE_EXECUTE | SYNCHRONIZE
+        let execute = 0x00100020u
+        let dir = openName walker (lower "Caf~") execute ShareAll OpenExisting DirectoryOption
+        check failed 142L (dir.Status = Success)
+        let file = openName walker (lower "Caf~\\Old.bin") execute ShareAll OpenExisting FileOption
+        check failed 143L (file.Status = AccessDenied)
+        let refused = openName plain (lower "Caf~") execute ShareAll OpenExisting DirectoryOption
+        check failed 144L (refused.Status = AccessDenied)
+        // MAXIMUM_ALLOWED
+        let most = openName walker (lower "Caf~\\Old.bin") 0x02000000u ShareAll OpenExisting FileOption
+        check failed 145L (most.Status = Success)
+        check failed 146L ((control walker 40 most.Handle 2u 0u 0UL 0UL).Status = AccessDenied)
+        check failed 147L ((control walker 14 most.Handle 0x20u 0u 0UL 0UL).Status = AccessDenied)
+        NtFileService.revoke walker
+        NtFileService.revoke plain
+    | _ -> check failed 141L false
+
+/// A little-endian u64 of a reply.
+let private long (data: byte[]) (at: int) : uint64 =
+    let mutable n = 0UL
+    for i = 7 downto 0 do n <- (n <<< 8) ||| uint64 data.[at + i]
+    n
 
 let private withData (client: NtFileService.Client) (op: int) (handle: uint64) (access: uint32)
                      (data: byte[]) : NtFileService.Reply =
@@ -226,14 +258,15 @@ let private checkLocks (failed: int64[]) (a: NtFileService.Client) (b: NtFileSer
     let waiter = control b 19 other 0u 2u far 8UL
     check failed 76L (isPending waiter && (follow b 24 other waiter.Id).Status = Pending)
     check failed 77L ((control a 20 mine 0u 0u far 8UL).Status = Success)
+    // Too late to cancel, which leaves the result to be polled.
+    check failed 133L ((follow b 25 other waiter.Id).Status = NotFound)
     check failed 78L ((follow b 24 other waiter.Id).Status = Success)
     check failed 79L (isError (follow b 24 other waiter.Id))
     check failed 80L ((control a 19 mine 0u 1u far 8UL).Status = LockNotGranted)
-    // STATUS_CANCELLED may answer the cancel itself or the next poll.
+    // The cancel succeeds, and the next poll gives STATUS_CANCELLED.
     let quitter = control a 19 mine 0u 2u far 8UL
-    let cancel = follow a 25 mine quitter.Id
-    let ended = if cancel.Status = Success then follow a 24 mine quitter.Id else cancel
-    check failed 81L (isPending quitter && ended.Status = Cancelled)
+    check failed 134L (isPending quitter && (follow a 25 mine quitter.Id).Status = Success)
+    check failed 81L ((follow a 24 mine quitter.Id).Status = Cancelled)
     check failed 82L ((control b 20 other 0u 0u far 8UL).Status = Success)
     check failed 83L ((control b 20 other 0u 0u far 8UL).Status = RangeNotLocked)
 
@@ -253,6 +286,9 @@ let private checkNotify (failed: int64[]) (a: NtFileService.Client) (b: NtFileSe
     let blank = NtFileService.request 8
     let doom: NtFileService.Request = { blank with Handle = made.Handle; Flag = true }
     check failed 88L ((NtFileService.dispatch b doom).Status = Success)
+    // A link about to go no longer counts.
+    let doomed = onHandle b 2 made.Handle
+    check failed 148L (doomed.Pending && doomed.Links = 0u)
     check failed 89L ((onHandle b 13 made.Handle).Status = Success && (onHandle a 13 dir.Handle).Status = Success)
 
 let private checkOplock (failed: int64[]) (a: NtFileService.Client) (b: NtFileService.Client) (name: byte[]) : unit =
@@ -264,10 +300,24 @@ let private checkOplock (failed: int64[]) (a: NtFileService.Client) (b: NtFileSe
     let broken = follow a 24 holder.Handle batch.Id
     check failed 93L (broken.Status = Success && broken.Information = 7u)
     check failed 94L ((openName b name ReadAccess ShareAll OpenExisting FileOption).Status = BreakInProgress)
-    check failed 95L (not (isError (follow a 23 holder.Handle batch.Id)))
+    // Options 0 keeps level 2 under a new ticket; 3 means nothing.
+    check failed 135L (isError (control a 23 holder.Handle 0u 3u 0UL 0UL))
+    let kept = control a 23 holder.Handle 0u 0u 0UL 0UL
+    check failed 95L (isPending kept && kept.Id <> batch.Id && (follow a 24 holder.Handle kept.Id).Status = Pending)
     let entered = openName b name ReadAccess ShareAll OpenExisting FileOption
     check failed 96L (entered.Status = Success)
     check failed 97L ((onHandle b 13 entered.Handle).Status = Success && (onHandle a 13 holder.Handle).Status = Success)
+    // Options 1 releases at once, and 2 only when the holder has closed.
+    let again = openName a name EditAccess ShareAll OpenExisting FileOption
+    for options = 1 to 2 do
+        check failed 136L (isPending (control a 22 again.Handle 3u 0u 0UL 0UL))
+        check failed 137L ((openName b name ReadAccess ShareAll OpenExisting FileOption).Status = BreakInProgress)
+        check failed 138L ((control a 23 again.Handle 0u (uint32 options) 0UL 0UL).Status = Success)
+        if options = 2 then
+            check failed 139L ((openName b name ReadAccess ShareAll OpenExisting FileOption).Status = BreakInProgress)
+            check failed 98L ((onHandle a 13 again.Handle).Status = Success)
+        let next = openName b name ReadAccess ShareAll OpenExisting FileOption
+        check failed 99L (next.Status = Success && (onHandle b 13 next.Handle).Status = Success)
 
 /// REPARSE_DATA_BUFFER of a mount point, with the same name twice.
 let private junction (target: byte[]) : byte[] =
@@ -311,7 +361,25 @@ let private checkReparse (failed: int64[]) (a: NtFileService.Client) (id: uint64
                        || isError (openName a (lower "Link\\x") ReadAccess ShareAll OpenExisting FileOption))
     check failed 111L ((onHandle a 13 link.Handle).Status = Success)
 
+/// The file has two bytes, and keeps them.
+let private checkAllocation (failed: int64[]) (a: NtFileService.Client) (mine: uint64) : unit =
+    let holds (allocation: uint64) : bool =
+        let found = onHandle a 2 mine
+        found.Status = Success && found.Size = 2UL && found.Allocation = allocation
+    check failed 149L (holds 4096UL)
+    check failed 150L ((control a 32 mine 0u 0u 65535UL 0UL).Status = Success && holds 65536UL)
+    // More than the volume has, and more than a signed size can tell.
+    check failed 151L (isError (control a 32 mine 0u 0u 0x10000000000UL 0UL)
+                       && isError (control a 32 mine 0u 0u 0x7FFFFFFFFFFFFFFFUL 0UL)
+                       && isError (control a 32 mine 0u 0u 0xFFFFFFFFFFFFFFFFUL 0UL) && holds 65536UL)
+    check failed 152L ((control a 32 mine 0u 0u 1UL 0UL).Status = Success && holds 4096UL)
+
 let private checkSparse (failed: int64[]) (a: NtFileService.Client) (mine: uint64) : unit =
+    // Not sparse yet: one range, from the request's start to the end of the file.
+    let dense = control a 31 mine 0u 0u 1UL 100UL
+    check failed 112L (dense.Status = Success && dense.Data.Length = 16)
+    if dense.Data.Length = 16 then
+        check failed 140L (long dense.Data 0 = 1UL && long dense.Data 8 = 1UL)
     check failed 113L ((control a 29 mine 0u 0u 0UL 0UL).Status = Success)
     check failed 114L (((onHandle a 2 mine).Attributes &&& 0x200u) <> 0u)
     // One unit of data beyond 4 GiB, of which the first byte is then zeroed.
@@ -322,11 +390,13 @@ let private checkSparse (failed: int64[]) (a: NtFileService.Client) (mine: uint6
     check failed 117L (tail.Status = Success && tail.Data.Length = 2 && tail.Data.[0] = 0uy && tail.Data.[1] = 2uy)
     let hole = control a 31 mine 0u 0u 0x80000000UL 0x80000000UL
     check failed 118L (hole.Status = Success && hole.Data.Length = 0)
-    // One range starting at 0x140000000, little endian.
+    // One range, from the start of the 4056-byte extent which holds the data to
+    // the end of the file.
+    let start = far - far % 4056UL
     let used = control a 31 mine 0u 0u 0x80000000UL 0x100000000UL
     check failed 119L (used.Status = Success && used.Data.Length = 16)
     if used.Data.Length = 16 then
-        check failed 120L (used.Data.[0] = 0uy && used.Data.[3] = 0x40uy && used.Data.[4] = 1uy && used.Data.[7] = 0uy)
+        check failed 120L (long used.Data 0 = start && long used.Data 8 = far + 2UL - start)
     check failed 121L (isError (control a 30 mine 0u 0u 0x7FFFFFFFFFFFFFFFUL 2UL))
 
 let private checkPins (failed: int64[]) (a: NtFileService.Client) (b: NtFileService.Client)
@@ -341,11 +411,15 @@ let private checkPins (failed: int64[]) (a: NtFileService.Client) (b: NtFileServ
     check failed 125L ((control a 40 mine 1u 0u 4096UL 0UL).Status = Success
                        && (control a 40 mine 1u 0u 4096UL 0UL).Status = Success)
     check failed 126L ((control a 41 mine 1u 0u 0UL 0UL).Status = Success && isError (resize 1UL))
+    check failed 122L ((control a 30 mine 0u 0u 0UL 4096UL).Status = UserMappedFile)
     // Paging goes on after cleanup, when ordinary I/O has ended.
     check failed 127L ((onHandle a 12 mine).Status = Success && isError (readAt a mine 0UL 1))
     check failed 128L ((withData a 43 mine 1u [| 5uy; 6uy |]).Status = Success)
     let paged = control a 42 mine 1u 0u 0UL 0UL
-    check failed 129L (paged.Status = Success && paged.Data.Length = 4096 && paged.Data.[1] = 6uy)
+    check failed 129L (paged.Status = Success && paged.Data.Length = 4096 && paged.Data.[1] = 6uy
+                       && paged.Size = 4096UL)
+    let beyond = control a 42 mine 1u 0u 4096UL 0UL
+    check failed 100L (beyond.Status = EndOfFile && beyond.Size = 4096UL && beyond.Data.Length = 0)
     check failed 130L (isError (resize 1UL))
     check failed 131L ((onHandle a 13 mine).Status = Success && (resize 1UL).Status = Success)
 
@@ -362,6 +436,7 @@ let private checkSemantics (failed: int64[]) (a: NtFileService.Client) (b: NtFil
     check failed 90L (mine.Status = Success && other.Status = Success)
     check failed 84L ((writeAt a mine.Handle 0UL [| 3uy; 4uy |]).Status = Success)
     checkLocks failed a b mine.Handle other.Handle
+    checkAllocation failed a mine.Handle
     checkSparse failed a mine.Handle
     checkPins failed a b mine.Handle other.Handle
     check failed 132L ((onHandle b 13 other.Handle).Status = Success)
@@ -398,6 +473,7 @@ let private exercise (failed: int64[]) (volume: NtFileService.Volume) (a: NtFile
     check failed 17L (seen.Status = Success && seen.Size = 5003UL)
 
     checkScope failed volume editor.Handle first.Id
+    checkTraverse failed volume
 
     // Rename as the I/O manager does it, through a handle to the target's parent.
     let taken = openName a (lower "Caf~\\Taken") EditAccess ShareAll CreateNew FileOption

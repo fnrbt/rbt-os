@@ -37,17 +37,25 @@ let notifyEnumDir = 0x10Cu
 let oplockBreakInProgress = 0x108u
 let bufferOverflow = 0x80000005u
 let invalidHandle = 0xC0000008u
+let invalidParameter = 0xC000000Du
+let endOfFile = 0xC0000011u
 let accessDenied = 0xC0000022u
+let bufferTooSmall = 0xC0000023u
+let objectNameNotFound = 0xC0000034u
 let fileLockConflict = 0xC0000054u
 let lockNotGranted = 0xC0000055u
 let rangeNotLocked = 0xC000007Eu
 let oplockNotGranted = 0xC00000E2u
+let invalidOplockProtocol = 0xC00000E3u
 let cancelled = 0xC0000120u
+let notFound = 0xC0000225u
+let userMappedFile = 0xC0000243u
 let notAReparsePoint = 0xC0000275u
 
 let readData, writeData, execute = 0x1u, 0x2u, 0x20u
 let readAttributes, writeAttributes = 0x80u, 0x100u
 let delete, synchronize, all = 0x10000u, 0x100000u, 0x001F01FFu
+let maximumAllowed, genericExecute = 0x02000000u, 0x20000000u
 let shareAll = 7u
 let supersede, openExisting, createNew, overwrite = 0u, 1u, 2u, 4u
 let directoryFile, openReparsePoint = 0x1u, 0x200000u
@@ -57,6 +65,7 @@ let opOpen, opQuery, opRead, opWrite, opFlush, opSetEof, opSetBasic, opDispositi
 let opRename, opEnumerate, opCleanup, opClose, opDuplicate = 9, 11, 12, 13, 14
 let opLock, opUnlock, opNotify, opOplock, opAck, opPoll, opCancel = 19, 20, 21, 22, 23, 24, 25
 let opSetReparse, opGetReparse, opDeleteReparse, opSparse, opZero, opRanges = 26, 27, 28, 29, 30, 31
+let opAllocation = 32
 let opPin, opUnpin, opPageIn, opPageOut = 40, 41, 42, 43
 
 // ---- Device and volumes ----
@@ -211,11 +220,12 @@ let completed what client h id : Reply =
     refused (what + " completes once") (poll client h id)
     reply
 
-/// STATUS_CANCELLED may answer the cancel itself or a poll after it.
+let tryCancel client h id : Reply = send client { req opCancel with Handle = h; Related = id }
+/// The cancel itself succeeds, and the poll after it gives STATUS_CANCELLED.
 let cancel what client h id =
-    let reply = send client { req opCancel with Handle = h; Related = id }
-    if reply.Status = success then status what cancelled (completed what client h id)
-    else status what cancelled reply
+    tryCancel client h id |> ok what
+    status (what + " cancels once") notFound (tryCancel client h id)
+    status what cancelled (completed what client h id)
 
 // ---- Byte range locks ----
 
@@ -298,6 +308,8 @@ let waitingLocks () =
         id
     /// The waiter must now own the range, so that others are refused.
     let handedOver what id =
+        // Too late to cancel, which must not consume the result either.
+        status (what + " and a late cancel") notFound (tryCancel b hb id)
         completed what b hb id |> ok what
         using a "f" access (fun h -> status (what + " owns it") lockNotGranted (tryLock a h 0u shared 0UL 1UL))
         unlock b hb 0u 0UL 4UL |> ok (what + " unlocks")
@@ -306,7 +318,7 @@ let waitingLocks () =
     tryLock a h 0u exclusive 0UL 4UL |> ok "lock"
     let id = blocked "unlock"
     refused "another client polls" (poll a h id)
-    refused "another client cancels" (send a { req opCancel with Handle = h; Related = id })
+    refused "another client cancels" (tryCancel a h id)
     unlock a h 0u 0UL 4UL |> ok "release"
     handedOver "unlock" id
 
@@ -445,11 +457,9 @@ let notifyOverflow () =
 let level1, level2, batch, filter = 1u, 2u, 3u, 4u
 let toLevel2, toNone = 7u, 8u
 let oplock client h level : Reply = send client { req opOplock with Handle = h; Access = level }
-/// Accept a break down to level 2, or to nothing.
-let acknowledge what client h id level =
-    let reply = send client { req opAck with Handle = h; Related = id; Access = level }
-    // Pending means that a level 2 oplock is now held.
-    if reply.Status <> statusPending then status what success reply
+/// Accept a break: keep level 2 if it was offered, keep nothing, or promise to close.
+let keepLevel2, keepNothing, closePending = 0u, 1u, 2u
+let acknowledge client h options : Reply = send client { req opAck with Handle = h; Options = options }
 let broken what client h id : uint32 = (completed what client h id |> good what).Information
 
 let oplocks () =
@@ -462,8 +472,9 @@ let oplocks () =
     for level in [ level1; batch ] do
         let what = sprintf "oplock %d" level
         let h = hold a "f" access
-        refused (what + ": nothing to acknowledge") (send a { req opAck with Handle = h; Access = level2 })
+        status (what + ": nothing to acknowledge") invalidOplockProtocol (acknowledge a h keepLevel2)
         let id = oplock a h level |> ticket what
+        status (what + ": not broken yet") invalidOplockProtocol (acknowledge a h keepLevel2)
         drop b (hold b "f" 0u)
         waiting (what + " and a metadata open") a h id
         blocked (what + " blocks an open")
@@ -471,12 +482,45 @@ let oplocks () =
         blocked (what + " blocks until acknowledged")
         // This is what the break is for: the holder writes back what it cached.
         writeAt a h 0UL (ascii (sprintf "new%d" level))
-        acknowledge what a h id level2
+        for options in [ 3u; 4u; UInt32.MaxValue ] do
+            status (what + ": unknown acknowledgment") invalidParameter (acknowledge a h options)
+        blocked (what + " is still unacknowledged")
+        // Only Options counts, whatever else the request says.
+        let kept =
+            send a { req opAck with Handle = h; Options = keepLevel2; Access = 99u; Related = 0xDEADUL }
+            |> ticket (what + " keeps level 2")
+        equal (what + " has a new ticket") false (kept = id)
+        status (what + ": acknowledged twice") invalidOplockProtocol (acknowledge a h keepLevel2)
         using b "f" readData (fun reader ->
             sameBytes (what + " written back") (ascii (sprintf "new%d" level)) (readAt b reader 0UL 10))
+        waiting (what + " at level 2 and a reader") a h kept
+        using b "f" writeData (fun writer -> writeAt b writer 0UL (ascii "N"))
+        equal (what + " loses level 2 too") toNone (broken what a h kept)
         drop a h
         // The blocked attempts left no open behind.
         drop a (send a (openReq "f" all 0u openExisting) |> good (what + " leaves nothing")).Handle
+
+        // Keeping nothing ends the wait at once, and leaves no ticket.
+        let h = hold a "f" access
+        let id = oplock a h level |> ticket what
+        blocked (what + " to be released")
+        equal (what + " offers level 2") toLevel2 (broken what a h id)
+        let released = acknowledge a h keepNothing |> good (what + " released")
+        equal (what + " released has no ticket") (0UL, false) (released.Id, released.Pending)
+        status (what + ": released twice") invalidOplockProtocol (acknowledge a h keepNothing)
+        drop b (hold b "f" readData)
+
+        // A promise to close ends it only when the holder has done so.
+        let id = oplock a h level |> ticket what
+        blocked (what + " to be closed")
+        equal (what + " offers level 2 again") toLevel2 (broken what a h id)
+        acknowledge a h closePending |> ok (what + " will close")
+        blocked (what + " has not closed yet")
+        for options in [ keepLevel2; keepNothing; closePending ] do
+            status (what + ": already closing") invalidOplockProtocol (acknowledge a h options)
+        cleanup a h
+        drop b (hold b "f" readData)
+        close a h
 
     // Without an acknowledgment, the holder's going away also ends the wait.
     let h = hold a "f" access
@@ -526,11 +570,19 @@ let filterOplock () =
             reply
     status "writer" oplockBreakInProgress (attempt ())
     sameBytes "nothing written yet" (ascii "data") (readAt a h 0UL 4)
-    let level = broken "filter" a h id
-    equal "filter break level" true (level = toLevel2 || level = toNone)
+    equal "filter break level" toNone (broken "filter" a h id)
     drop a h
     attempt () |> ok "writer after the holder has gone"
     sameBytes "written" (ascii "Data") (load b "f")
+
+    // Level 2 was not offered, so the same acknowledgment keeps nothing.
+    let h = hold a "f" readData
+    let id = oplock a h filter |> ticket "filter again"
+    status "writer again" oplockBreakInProgress (attempt ())
+    equal "filter break level again" toNone (broken "filter again" a h id)
+    acknowledge a h keepLevel2 |> ok "nothing to keep"
+    attempt () |> ok "writer after the acknowledgment"
+    drop a h
 
 // ---- Reparse points ----
 
@@ -706,18 +758,16 @@ let unpackRanges (reply: Reply) : (uint64 * uint64) list =
         start, start + BitConverter.ToUInt64(reply.Data, at + 8) ]
 let ranges client h start length = rangesReply client h start length 4096 |> good "allocated ranges" |> unpackRanges
 
-/// Any allocation unit up to 64 KiB will do: data must be covered, in order.
-let covers what (data: (uint64 * uint64) list) (found: (uint64 * uint64) list) =
-    for first, last in found do equal (what + " range is not empty") true (first < last)
-    for (_, last), (next, _) in List.pairwise found do equal (what + " ranges ascend") true (last <= next)
-    for start, finish in data do
-        let reached =
-            found |> List.fold (fun at (first, last) -> if first <= at && last > at then last else at) start
-        equal (sprintf "%s covers %d to %d" what start finish) true (reached >= finish)
+/// Bytes of a stream in one CowFs extent, which takes one page. Extents are the
+/// unit of allocation: one is freed only when all of it is zeroed.
+let extent = 4056UL
+let extentDown at = at / extent * extent
+let extentUp at = extentDown (at + extent - 1UL)
 
 let sparseFiles () =
     let disk, volume = fresh ()
     let a = full volume 1UL
+    // The edges of the punch, deliberately not those of an extent.
     let unit = 65536UL
     let gib = 1UL <<< 30
     let far = 5UL * gib
@@ -730,27 +780,33 @@ let sparseFiles () =
     writeAt a h far (ascii "tail")
     let before = (query a h).Allocation
 
-    // Punch out the middle half, then ten bytes, then the end of the tail.
-    zero a h unit (2UL * unit) |> ok "zero whole units"
+    // Punch out the middle half, then ten bytes, then the end of the tail. The
+    // extents at both edges of the first hole keep their other bytes, and so stay.
+    let holeStart, holeEnd = extentUp unit, extentDown (3UL * unit)
+    zero a h unit (2UL * unit) |> ok "zero the middle"
     let after = (query a h).Allocation
-    equal "zeroing gives space back" true (after + unit <= before)
+    equal "whole extents are given back" ((holeEnd - holeStart) / extent * uint64 page) (before - after)
     zero a h 10UL 10UL |> ok "zero a few bytes"
     zero a h (far + 2UL) 100UL |> ok "zero past the end"
     let expected = Array.copy body
     Array.fill expected (int unit) (2 * int unit) 0uy
     Array.fill expected 10 10 0uy
-    let stored = [ 0UL, unit; 3UL * unit, 4UL * unit; far, far + 2UL ]
+    let tail = extentDown far, far + 4UL
+    let stored = [ 0UL, holeStart; holeEnd, extentUp (4UL * unit); tail ]
     let check client h =
         equal "size" (far + 4UL) (query client h).Size
         sameBytes "body" expected (readAt client h 0UL body.Length)
         sameBytes "hole across 4 GiB" (Array.zeroCreate 20) (readAt client h (4UL * gib - 10UL) 20)
         sameBytes "tail" [| 0uy; byte 't'; byte 'a'; 0uy; 0uy |] (readAt client h (far - 1UL) 10)
         let found = ranges client h 0UL (far + 4UL)
-        covers "whole file" stored found
-        equal "holes are not listed" true (List.sumBy (fun (first, last) -> last - first) found <= 4UL * unit)
-        equal "punched hole" [] (ranges client h unit (2UL * unit))
+        equal "whole file" stored found
+        equal "freed extents" [] (ranges client h holeStart (holeEnd - holeStart))
+        equal "retained edges of the hole" [ unit, holeStart; holeEnd, 3UL * unit ] (ranges client h unit (2UL * unit))
+        for start, finish in [ unit, holeStart; holeEnd, 3UL * unit ] do
+            let count = int (finish - start)
+            sameBytes "retained edge reads as zero" (Array.zeroCreate count) (readAt client h start count)
         equal "hole across 4 GiB" [] (ranges client h (4UL * gib - unit) (2UL * unit))
-        covers "query from the middle" [ far, far + 2UL ] (ranges client h (2UL * gib) (4UL * gib))
+        equal "query from the middle" [ tail ] (ranges client h (2UL * gib) (4UL * gib))
         equal "attribute" true (isSparse client)
         equal "enumerated attribute" [ attrSparse ]
             (entries client "\\" |> List.map (fun (_, entry) -> entry.Attributes &&& attrSparse))
@@ -762,7 +818,8 @@ let sparseFiles () =
     status "room for one range" bufferOverflow part
     equal "the first range" [ found.Head ] (unpackRanges part)
     let none = rangesReply a h 0UL (far + 4UL) 15
-    equal "room for none" (true, 0) (none.Status <> success, none.Data.Length)
+    equal "room for none" (bufferTooSmall, 0) (none.Status, none.Data.Length)
+    equal "no room needed in a hole" [] (rangesReply a h holeStart extent 0 |> good "hole" |> unpackRanges)
 
     let huge = uint64 Int64.MaxValue
     for start, length in [ huge, 2UL; 1UL, huge; UInt64.MaxValue, 1UL; 0UL, UInt64.MaxValue ] do
@@ -786,6 +843,48 @@ let sparseFiles () =
         zero a h 1UL 2UL |> ok "zero a dense file")
     equal "no longer sparse" 0u ((info a "dense").Attributes &&& attrSparse)
     sameBytes "dense zeros" [| byte 'd'; 0uy; 0uy; byte 's'; byte 'e' |] (load a "dense")
+
+/// Without the attribute a stream counts as allocated up to its end, even where
+/// nothing is stored. Each stream has its own.
+let denseRanges () =
+    let _, volume = fresh ()
+    let a = full volume 1UL
+    put a "f" [||]
+    put a "f:s" [||]
+    let size = 5UL <<< 30
+    let last = extentDown (size - 1UL), size
+    let access = readData ||| writeData ||| writeAttributes
+    let h, s = hold a "f" access, hold a "f:s" access
+    equal "empty file" [] (ranges a h 0UL 100UL)
+    for handle in [ h; s ] do
+        setEof a handle (size - 1UL) |> ok "grow"
+        writeAt a handle (size - 1UL) [| 1uy |]
+    let isDense what handle =
+        for start, length, expected in
+            [ 0UL, size, [ 0UL, size ]
+              0UL, uint64 Int64.MaxValue, [ 0UL, size ]
+              3UL, 10UL, [ 3UL, 13UL ]
+              size - 2UL, 100UL, [ size - 2UL, size ]
+              size, 100UL, []
+              size + 5UL, 100UL, []
+              3UL, 0UL, [] ] do
+            equal (sprintf "%s from %d for %d" what start length) expected (ranges a handle start length)
+        for capacity in [ 0; 15 ] do
+            let reply = rangesReply a handle 0UL size capacity
+            equal (what + " without room") (bufferTooSmall, 0, 0u) (reply.Status, reply.Data.Length, reply.Information)
+        equal (what + " with room for one") [ 0UL, size ] (rangesReply a handle 0UL size 16 |> good what |> unpackRanges)
+        rangesReply a handle size 1UL 0 |> ok (what + " has nothing to tell")
+    isDense "file" h
+    isDense "stream" s
+    setSparse a h true
+    equal "sparse file" [ last ] (ranges a h 0UL size)
+    isDense "stream of a sparse file" s
+    setSparse a h false
+    setSparse a s true
+    equal "sparse stream" [ last ] (ranges a s 0UL size)
+    isDense "file with a sparse stream" h
+    drop a h
+    drop a s
 
 // ---- Section pins ----
 
@@ -855,6 +954,66 @@ let dataPins () =
     using b "f" writeData (fun h -> setEof b h 1UL |> ok "truncate after revocation")
     using a "f" readData (fun h -> status "writable pin without write access" accessDenied (pin a h writablePin 1UL))
 
+/// The end of the file, the rights of each handle, and zeroing of mapped data.
+let pagingEdges () =
+    let _, volume = fresh ()
+    let a, b = full volume 1UL, full volume 2UL
+    let body = pattern 1 (page + 10)
+    let size = uint64 body.Length
+    put a "f" body
+    let h = hold a "f" (readData ||| writeData)
+    pin a h writablePin 0UL |> ok "pin"
+    let other = hold b "f" (readData ||| writeData)
+
+    /// A short last page, then none, and always the current end of the file.
+    let check what finish =
+        let last = pageIn a h writablePin (uint64 page) page |> good what
+        equal (what + " size") finish last.Size
+        sameBytes what (Array.append (Array.skip page body) (Array.zeroCreate (int (finish - size)))) last.Data
+        let beyond = pageIn a h writablePin (uint64 (2 * page)) page
+        status (what + " beyond the end") endOfFile beyond
+        equal (what + " beyond the end") (finish, 0) (beyond.Size, beyond.Data.Length)
+    /// The refusal must come before any byte changes.
+    let unzeroed what client handle =
+        status (what + " zeroes mapped data") userMappedFile (zero client handle 0UL size)
+        sameBytes (what + " zeroed nothing") body (Array.take body.Length (readAt b other 0UL (2 * page)))
+    check "short page" size
+    unzeroed "the mapper" a h
+    unzeroed "another client" b other
+
+    // Paging out never extends the file.
+    let update = pattern 2 page
+    let paged = pageOut a h writablePin (uint64 page) update |> good "page out over the end"
+    equal "only what fits" (10u, size) (paged.Information, paged.Size)
+    Array.blit update 0 body page 10
+    check "clipped page" size
+
+    // A handle pages with its own rights and pins, not those of others.
+    using a "f" readData (fun reader ->
+        pin a reader readOnlyPin 0UL |> ok "pin read-only"
+        pageIn a reader readOnlyPin 0UL page |> ok "read-only page in"
+        status "page in as writable" accessDenied (pageIn a reader writablePin 0UL page)
+        for kind in [ readOnlyPin; writablePin; imagePin ] do
+            status "page out without write access" accessDenied (pageOut a reader kind 0UL [| 0uy |]))
+    using a "f" writeData (fun writer ->
+        status "page in without read access" accessDenied (pageIn a writer readOnlyPin 0UL page))
+    using a "f" readData (fun reader ->
+        status "page in as an image" accessDenied (pageIn a reader imagePin 0UL page))
+    let copy = (send a { req opDuplicate with Handle = h; Access = readData } |> good "duplicate").Handle
+    status "a lesser duplicate pages out" accessDenied (pageOut a copy writablePin 0UL [| 0uy |])
+    refused "a duplicate has no pins" (pageIn a copy readOnlyPin 0UL page)
+    drop a copy
+
+    cleanup a h
+    check "after cleanup" size
+    unzeroed "after cleanup, another client" b other
+    setEof b other (size + 5UL) |> ok "grow while mapped"
+    check "after growth" (size + 5UL)
+    close a h
+    zero b other 0UL size |> ok "zero after close"
+    sameBytes "zeroed" (Array.zeroCreate (body.Length + 5)) (load b "f")
+    drop b other
+
 let imagePins () =
     let _, volume = fresh ()
     let a, b = full volume 1UL, full volume 2UL
@@ -863,8 +1022,33 @@ let imagePins () =
     put a "update" (ascii "new")
     using a "app" (readData ||| writeData) (fun h ->
         status "image without execute access" accessDenied (pin a h imagePin (uint64 page)))
+    // Execute alone must not reach file data through a section of any kind.
+    using a "app" execute (fun h ->
+        for kind in [ readOnlyPin; writablePin; imagePin ] do
+            status "execute-only pin" accessDenied (pin a h kind (uint64 page))
+            let paged = pageIn a h kind 0UL page
+            status "execute-only page in" accessDenied paged
+            equal "execute-only page in data" 0 paged.Data.Length)
+    // Reading alone maps data, but no image.
+    using a "app" readData (fun h ->
+        status "read-only token pins an image" accessDenied (pin a h imagePin (uint64 page))
+        pin a h readOnlyPin (uint64 page) |> ok "read-only token pins data"
+        sameBytes "read-only token pages data in" code (pageIn a h readOnlyPin 0UL page |> good "page in").Data
+        status "read-only token pages an image in" accessDenied (pageIn a h imagePin 0UL page)
+        unpin a h readOnlyPin |> ok "read-only token unpins data")
+    // There is no writable image, whatever the rights.
+    using a "app" (readData ||| writeData ||| execute) (fun h ->
+        refused "writable image" (pin a h (writablePin ||| imagePin) (uint64 page))
+        refused "writable image page in" (pageIn a h (writablePin ||| imagePin) 0UL page)
+        refused "writable image page out" (pageOut a h (writablePin ||| imagePin) 0UL (ascii "x")))
     let h = hold a "app" (readData ||| execute)
     pin a h imagePin (uint64 page) |> ok "pin image"
+    // A lesser duplicate of a handle with an image pin gains nothing from it.
+    for access in [ execute; readData ] do
+        let copy = (send a { req opDuplicate with Handle = h; Access = access } |> good "duplicate").Handle
+        status "lesser duplicate pins an image" accessDenied (pin a copy imagePin (uint64 page))
+        status "lesser duplicate pages an image in" accessDenied (pageIn a copy imagePin 0UL page)
+        drop a copy
     // Either the open or what follows it may be refused.
     let attempt access (change: uint64 -> Reply) : Reply =
         let opened = tryOpen b "app" access
@@ -886,6 +1070,136 @@ let imagePins () =
     sameBytes "replaced" (ascii "new") (load a "app")
     unlink b "app"
 
+/// What sections and oplocks have to say about FileAllocationInformation.
+let allocationGuards () =
+    let _, volume = fresh ()
+    let a, b = full volume 1UL, full volume 2UL
+    let size = uint64 (2 * page)
+    put a "f" (pattern 1 (2 * page))
+    let h, other = hold a "f" (readData ||| execute), hold b "f" (readData ||| writeData)
+    let allocate bytes : Reply = send b { req opAllocation with Handle = other; Offset = bytes }
+    let expect what allocation =
+        let found = query b other
+        equal what (size, allocation) (found.Size, found.Allocation)
+
+    // Data sections stop truncation only.
+    pin a h readOnlyPin size |> ok "pin data"
+    status "truncate mapped data" userMappedFile (allocate 4096UL)
+    expect "still whole" size
+    allocate 65536UL |> ok "grow under a data section"
+    expect "grown" 65536UL
+    allocate size |> ok "give back what no data uses"
+    expect "as before" size
+    unpin a h readOnlyPin |> ok "unpin data"
+
+    // Images stop every change.
+    pin a h imagePin size |> ok "pin image"
+    for bytes in [ 0UL; 4096UL; 65536UL ] do status "change an image" userMappedFile (allocate bytes)
+    allocate size |> ok "the allocation it has"
+    expect "image untouched" size
+    unpin a h imagePin |> ok "unpin image"
+
+    // Nobody may go on caching a stream whose allocation changes.
+    let id = send a { req opOplock with Handle = h; Access = 2u } |> ticket "level 2"
+    allocate 65536UL |> ok "grow over an oplock"
+    equal "broken to none" 8u (completed "level 2" a h id |> good "break").Information
+    sameBytes "data" (pattern 1 (2 * page)) (readAt a h 0UL (2 * page))
+    drop b other
+    drop a h
+
+// ---- Traversal ----
+
+/// FILE_TRAVERSE is the same bit as FILE_EXECUTE. A traversable grant adds it for
+/// directories, and must never let a file or stream be executed.
+let traversableGrants () =
+    let _, volume = fresh ()
+    let a = full volume 1UL
+    mkdir a "dir"
+    for path in [ "dir\\app"; "dir\\app:s"; "dir:s" ] do put a path (pattern 1 page)
+    makeLink a "link" (junction "\\dir")
+    // Read, write and delete, but not execute.
+    let edit = 0x0013019Fu
+    let give traversable holder rights : Client =
+        let make = if traversable then NtFileService.grantTraversable else NtFileService.grant
+        make volume holder 1UL (fun () -> true) (u16 "\\") rights |> granted "edit grant"
+    let walker, plain = give true 2UL edit, give false 3UL edit
+    let attempt client path access : uint32 =
+        let reply = tryOpen client path access
+        if reply.Status = success then drop client reply.Handle
+        reply.Status
+    /// Whether a handle holds execute, which no lesser duplicate can gain.
+    let executes client h =
+        let reply = send client { req opDuplicate with Handle = h; Access = execute }
+        if reply.Status = success then drop client reply.Handle
+        else status "duplicate for execute" accessDenied reply
+        reply.Status = success
+
+    let asked = [ execute; genericExecute; readData ||| execute; maximumAllowed ||| execute ]
+    let files = [ "dir\\app"; "dir\\app::$DATA"; "dir\\app:s"; "dir:s"; "link\\app"; "link:s" ]
+    for access in asked do
+        for path in [ "\\"; "dir"; "link" ] do
+            equal (sprintf "traverse %s by %X" path access) success (attempt walker path access)
+            equal (sprintf "plain grant, %s by %X" path access) accessDenied (attempt plain path access)
+        for path in files do
+            equal (sprintf "execute %s by %X" path access) accessDenied (attempt walker path access)
+        for client in [ walker; plain ] do
+            for path in [ "new"; "new:s"; "dir:new" ] do
+                status ("create executable " + path) accessDenied (send client (openReq path access shareAll createNew))
+                status (path + " was not created") objectNameNotFound (tryOpen a path 0u)
+
+    // Maximum rights include execute on a directory only.
+    using walker "dir" maximumAllowed (fun h ->
+        equal "maximum on a directory" true (executes walker h)
+        refused "image of a directory" (pin walker h imagePin 0UL)
+        // Nor does the directory pass it on to what is opened relative to it.
+        let inner access = send walker { openReq "app" access shareAll openExisting with Related = h }
+        status "execute relative to it" accessDenied (inner execute)
+        let app = (inner maximumAllowed |> good "relative maximum").Handle
+        equal "relative maximum on a file" false (executes walker app)
+        drop walker app)
+    using plain "dir" maximumAllowed (fun h -> equal "plain maximum on a directory" false (executes plain h))
+    using walker "dir" readData (fun h -> equal "only what was asked for" false (executes walker h))
+    for path in files do
+        using walker path maximumAllowed (fun h ->
+            equal ("maximum on " + path) false (executes walker h)
+            status ("image of " + path) accessDenied (pin walker h imagePin 0UL)
+            status ("image page of " + path) accessDenied (pageIn walker h imagePin 0UL page))
+
+    // New objects follow the same rule.
+    let made path access options : uint64 =
+        let request : Request = { openReq path access shareAll createNew with Options = options }
+        (send walker request |> good ("create " + path)).Handle
+    for path, access in [ "sub1", execute; "sub2", maximumAllowed ] do
+        let h = made path access directoryFile
+        equal ("created directory " + path) true (executes walker h)
+        drop walker h
+    for path in [ "file"; "file:s"; "sub1:s" ] do
+        let h = made path maximumAllowed 0u
+        equal ("created " + path) false (executes walker h)
+        drop walker h
+    // SL_OPEN_TARGET_DIRECTORY opens the parent, which is a directory.
+    let parent client : Reply = send client { openReq "dir\\app" execute shareAll openExisting with Flag = true }
+    drop walker (parent walker |> good "target directory").Handle
+    status "target directory, plain grant" accessDenied (parent plain)
+
+    // Without the right to list there is nothing to add to. With execute granted,
+    // both kinds of grant are the same.
+    let blind = give true 4UL (edit &&& ~~~readData)
+    equal "traverse without list" accessDenied (attempt blind "dir" execute)
+    using blind "dir" maximumAllowed (fun h -> equal "maximum without list" false (executes blind h))
+    for traversable in [ true; false ] do
+        let whole = give traversable 5UL all
+        for path in [ "dir"; "dir\\app" ] do equal ("execute granted, " + path) success (attempt whole path execute)
+
+    // Grants to one holder stay apart, and so do their handles.
+    let again = give false 2UL edit
+    equal "the same holder, plain" accessDenied (attempt again "dir" execute)
+    equal "the first grant is unchanged" success (attempt walker "dir" execute)
+    let h = hold walker "dir" execute
+    status "a handle of another grant" invalidHandle (send again { req opDuplicate with Handle = h })
+    NtFileService.revoke walker
+    equal "revoking one adds nothing to the other" accessDenied (attempt again "dir" execute)
+
 // ---- Handles ----
 
 let foreignHandles () =
@@ -893,10 +1207,58 @@ let foreignHandles () =
     let a, b = full volume 1UL, full volume 2UL
     put a "f" (ascii "data")
     let h = hold a "f" all
-    for op in [ opLock .. opRanges ] @ [ opPin .. opPageOut ] do
+    for op in [ opLock .. opAllocation ] @ [ opPin .. opPageOut ] do
         for what, handle in [ "no", 0xDEAD0000UL; "another client's", h ] do
             status (sprintf "op %d on %s handle" op what) invalidHandle (send b { req op with Handle = handle })
     sameBytes "owner's handle is unharmed" (ascii "data") (readAt a h 0UL 10)
+
+// ---- Quiescence ----
+
+let quiescence () =
+    let disk = Disk(Map.empty)
+    let working, live = ref true, ref true
+    let device : BlockClient.Device = { disk.Device with IsLive = fun () -> working.Value }
+    let volume = NtFileService.mount (CowFs.format device |> scoped "format") now |> granted "mount"
+    let check what expected = equal what expected (NtFileService.quiescent volume)
+    check "a new volume" true
+
+    // From a callback it must refuse, whether the outer call is itself or a request.
+    let nested = ResizeArray<bool>()
+    let probe () =
+        nested.Add (NtFileService.quiescent volume)
+        live.Value
+    let mortal holder = NtFileService.grant volume holder 1UL probe (u16 "\\") all |> granted "mortal client"
+    let temporary client path : uint64 =
+        let request : Request = { openReq path all shareAll createNew with Options = 0x1000u } // FILE_DELETE_ON_CLOSE
+        (send client request |> good ("create " + path)).Handle
+
+    let keeper = full volume 1UL
+    put keeper "kept" (ascii "data")
+    let a = mortal 2UL
+    let h = temporary a "temp"
+    check "live clients" false
+    query a h |> ignore
+    equal "live clients are left alone" [ "kept"; "temp" ] (names keeper "\\")
+    live.Value <- false
+    check "one client still lives" false
+    equal "the dead client's file is deleted" [ "kept" ] (names keeper "\\")
+    status "the dead client stays out" 0xC000026Eu (send a { req opQuery with Handle = h })
+    NtFileService.revoke keeper
+    check "all clients gone" true
+
+    // A failed cleanup keeps the handle, and is tried again.
+    live.Value <- true
+    temporary (mortal 3UL) "last" |> ignore
+    live.Value <- false
+    working.Value <- false
+    check "the store fails" false
+    working.Value <- true
+    check "the store is back" true
+    working.Value <- false
+    check "idle, but the store fails" false
+    equal "the callback was asked" true (nested.Count > 0)
+    equal "never quiescent within a callback" false (nested.Contains true)
+    equal "deletions are durable" [ "kept" ] (names (full (cold disk) 1UL) "\\")
 
 for name, test in
     [ "range locks", rangeLocks
@@ -909,9 +1271,14 @@ for name, test in
       "malformed reparse data", badReparse
       "link escapes and cycles", linkEscapes
       "sparse files", sparseFiles
+      "dense ranges", denseRanges
       "data pins", dataPins
+      "paging edges", pagingEdges
       "image pins", imagePins
-      "foreign handles", foreignHandles ] do
+      "allocation guards", allocationGuards
+      "traversable grants", traversableGrants
+      "foreign handles", foreignHandles
+      "quiescence", quiescence ] do
     test ()
     printfn "ok %s" name
 printfn "NtFileService semantics: PASS"

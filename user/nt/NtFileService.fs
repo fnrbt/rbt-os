@@ -346,6 +346,8 @@ let private SparseTag = 0x50 // u64 ids of the sparse named streams; absent if n
 [<Literal>]
 let private ReparseTag = 0x51 // u64 root of the scope it was set in, then the client's buffer
 [<Literal>]
+let private ReserveTag = 0x52 // u64 stream id and u64 bytes of each preallocated stream; absent if none
+[<Literal>]
 let private BasicBytes = 36
 
 [<Literal>]
@@ -518,6 +520,7 @@ type private Loan = {
     mutable Stub: uint64 // Number of its ticket
     mutable Level: uint32
     mutable Breaking: uint32
+    mutable Leaving: bool // acknowledged by a promise to close, which must still happen
 }
 
 /// Sections of one kind made through one handle. They last until its close.
@@ -532,6 +535,7 @@ type private Binding = {
     Live: unit -> bool
     Root: int64
     Ceiling: uint32
+    Traverse: bool // directories, and nothing else, may also be opened for Execute
     Tokens: ResizeArray<Token>
     mutable Revoked: bool
 }
@@ -679,11 +683,6 @@ let private streamSize (w: Work) (file: int64) (stream: int64) : int64 =
     else
         let none : CowFs.StreamInfo = { Name = [||]; Id = 0L; Length = 0L }
         (take w none (CowFs.streamInfo w.Tx stream)).Length
-
-/// Bytes stored for a stream, without its holes. This visits every extent, so
-/// only requests which report on a file ask for it, not reads and writes.
-let private allocationOf (w: Work) (stream: int64) : uint64 =
-    if failed w then 0UL else uint64 (take w 0L (CowFs.allocatedBytes w.Tx stream))
 
 /// The current name of a directory. Try the name it was reached by before
 /// searching its parent.
@@ -845,29 +844,58 @@ let private visibleAttributes (attr: uint32) (folder: bool) : uint32 =
     elif attr = 0u then AttrNormal
     else attr
 
-/// Everything about a stream but its name and handle. Information is the EA size.
-let private describe (w: Work) (file: int64) (stream: int64) : Reply =
-    let info = infoOf w file
-    let basic = getBasic w file
-    let size =
-        if stream <> file then streamSize w file stream
-        elif info.Directory then 0L
-        else info.Length
-    let attr =
-        if stream = file then basic.Attr
-        elif isListed (sparseStreams w file) stream then basic.Attr ||| AttrSparse
-        else basic.Attr &&& ~~~AttrSparse
-    { noReply with
-        Information = uint32 (getMeta w file EaTag).Length
-        Id = uint64 file
-        Size = uint64 size
-        Allocation = (if info.Directory && stream = file then 0UL else allocationOf w stream)
-        Attributes = visibleAttributes attr info.Directory
-        Creation = basic.Born
-        LastAccess = basic.Used
-        LastWrite = basic.Wrote
-        Change = basic.Changed
-        Links = uint32 info.Links }
+/// Whether a stream of a file, or of a directory, is marked as sparse.
+let private isSparse (w: Work) (file: int64) (stream: int64) : bool =
+    if stream = file then hasAny (getBasic w file).Attr AttrSparse else isListed (sparseStreams w file) stream
+
+/// The preallocated streams of a file: id and bytes, 8 bytes each.
+let private reservations (w: Work) (file: int64) : byte[] =
+    let raw = getMeta w file ReserveTag
+    need w (raw.Length % 16 = 0) FileCorrupt
+    if failed w then [||] else raw
+
+let private reservedIn (raw: byte[]) (stream: int64) : uint64 =
+    let mutable at = 0
+    while at < raw.Length && int64 (get64 raw at) <> stream do at <- at + 16
+    if at < raw.Length then get64 raw (at + 8) else 0UL
+
+/// Keep this much allocated to a stream which is not sparse, however short it is,
+/// or with 0 only what its data needs. Like markStream, this also forgets streams
+/// which have gone. It records a size and stores no data.
+let private reserve (w: Work) (file: int64) (stream: int64) (bytes: uint64) : unit =
+    let old = reservations w file
+    if reservedIn old stream <> bytes then
+        let streams = streamsOf w file
+        let kept = ResizeArray<uint64>()
+        for i = 0 to streams.Length - 1 do
+            let id = streams.[i].Id
+            let held = reservedIn old id
+            if id <> stream && held > 0UL then
+                kept.Add (uint64 id)
+                kept.Add held
+        if bytes > 0UL then
+            kept.Add (uint64 stream)
+            kept.Add bytes
+        let raw = Array.zeroCreate<byte> (8 * kept.Count)
+        for i = 0 to kept.Count - 1 do put64 raw (8 * i) kept.[i]
+        setMeta w file ReserveTag raw
+
+/// Round up to whole clusters. Those of the longest streams do not fit.
+let private clustersOf (size: uint64) : uint64 =
+    let whole = (size + (ClusterBytes - 1UL)) / ClusterBytes * ClusterBytes
+    if whole > MaxOffset then MaxOffset else whole
+
+/// The AllocationSize of a stream of the given size. As in NT, one which is not
+/// sparse is allocated up to its end at least, though CowFs may store less of it.
+/// For a sparse one this visits every extent, so only requests which report on a
+/// file ask for it, not reads and writes.
+let private allocationOf (w: Work) (file: int64) (stream: int64) (size: int64) : uint64 =
+    if isSparse w file stream then
+        if failed w then 0UL else uint64 (take w 0L (CowFs.allocation w.Tx stream))
+    else
+        let needed = clustersOf (uint64 size)
+        let reserved = reservedIn (reservations w file) stream
+        if reserved > needed then reserved else needed
 
 // ---------------------------------------------------------------------------
 // Open table
@@ -894,6 +922,41 @@ let private folderDoomed (v: Volume) (dir: int64) : bool = linkDoomed v dir true
 
 let private streamDoomed (v: Volume) (stream: int64) : bool =
     anyOpen v (fun o -> active o && o.StreamDoomed && o.Stream = stream)
+
+/// How many links of a file are delete pending. NT no longer counts these, though
+/// each still exists until its last cleanup. One link can have several opens.
+let private pendingLinks (v: Volume) (file: int64) : int =
+    let found = ResizeArray<Open>()
+    eachOpen v (fun o ->
+        if active o && o.Linked && o.LinkDoomed && o.File = file then
+            let mutable i = 0
+            while i < found.Count && not (onLink found.[i] file o.Folder o.Parent o.Leaf) do i <- i + 1
+            if i = found.Count then found.Add o)
+    found.Count
+
+/// Everything about a stream but its name and handle. Information is the EA size.
+let private describe (w: Work) (file: int64) (stream: int64) : Reply =
+    let info = infoOf w file
+    let basic = getBasic w file
+    let size =
+        if stream <> file then streamSize w file stream
+        elif info.Directory then 0L
+        else info.Length
+    let attr =
+        if stream = file then basic.Attr
+        elif isListed (sparseStreams w file) stream then basic.Attr ||| AttrSparse
+        else basic.Attr &&& ~~~AttrSparse
+    { noReply with
+        Information = uint32 (getMeta w file EaTag).Length
+        Id = uint64 file
+        Size = uint64 size
+        Allocation = (if info.Directory && stream = file then 0UL else allocationOf w file stream size)
+        Attributes = visibleAttributes attr info.Directory
+        Creation = basic.Born
+        LastAccess = basic.Used
+        LastWrite = basic.Wrote
+        Change = basic.Changed
+        Links = uint32 (info.Links - pendingLinks w.Vol file) }
 
 /// Mark a link as gone, in cleaned opens too.
 let private severLink (v: Volume) (file: int64) (folder: bool) (parent: int64) (name: byte[]) : unit =
@@ -1462,7 +1525,14 @@ let private expandAccess (access: uint32) : uint32 =
     generic 0x20000000u 0x001200A0u |||
     generic 0x10000000u AllRights
 
-/// The checks of an open which need nothing but the request: a status, or 0.
+/// The most rights a client can have to a target. folder is whether that is a
+/// directory itself, not a stream of one: only there does Execute mean traverse.
+let private ceilingOf (b: Binding) (folder: bool) : uint32 =
+    if folder && b.Traverse then b.Ceiling ||| Execute else b.Ceiling
+
+/// The checks of an open which need nothing but the request: a status, or 0. The
+/// target is not known yet, so ceiling is that of a directory, and planNew and
+/// planExisting check again.
 let private checkOpen (r: Request) (path: NtFileNames.Path) (access: uint32) (ceiling: uint32) : uint32 =
     let rights = access &&& ~~~MaximumAllowed
     let options = r.Options
@@ -1507,7 +1577,9 @@ let private noPlan : Plan =
 let private planNew (w: Work) (v: Volume) (b: Binding) (r: Request) (path: NtFileNames.Path)
                     (eas: byte[]) (access: uint32) (place: Place) : Plan =
     let folder = hasAny r.Options DirectoryFile
+    let ceiling = ceilingOf b folder
     need w (r.Disposition <> OpenOnly && r.Disposition <> Overwrite) ObjectNameNotFound
+    need w (hasAll ceiling (access &&& ~~~MaximumAllowed)) AccessDenied
     need w (folder || not path.Trailing) ObjectNameInvalid
     need w (not (folder && path.ExplicitStream)) NotADirectory
     need w (not (folder && hasAny r.Attributes AttrTemporary)) InvalidParameter
@@ -1524,7 +1596,7 @@ let private planNew (w: Work) (v: Volume) (b: Binding) (r: Request) (path: NtFil
     { Where = { place with Found = true; Node = file; IsFolder = folder }
       StreamId = stream
       // Even a read-only file is fully open to its creator.
-      Gained = (if hasAny access MaximumAllowed then b.Ceiling else access)
+      Gained = (if hasAny access MaximumAllowed then ceiling else access)
       Outcome = Created
       Wiped = false
       Stalled = false
@@ -1538,6 +1610,8 @@ let private planExisting (w: Work) (v: Volume) (b: Binding) (r: Request) (path: 
     let disposition = if r.Flag then OpenOnly else r.Disposition
     let options = if r.Flag then r.Options &&& ~~~(DirectoryFile ||| NonDirectoryFile) else r.Options
     let destructive = disposition = Supersede || disposition = Overwrite || disposition = OverwriteIf
+    let ceiling = ceilingOf b (place.IsFolder && not named)
+    need w (hasAll ceiling (access &&& ~~~MaximumAllowed)) AccessDenied
     need w (not (linkDoomed v file place.IsFolder place.Above place.Final)) DeletePending
 
     let found = if named then findStream w file path.Stream else file
@@ -1583,8 +1657,8 @@ let private planExisting (w: Work) (v: Volume) (b: Binding) (r: Request) (path: 
     let imaged = streamImaged v found
     let gained =
         if not (hasAny access MaximumAllowed) then access
-        elif locked || imaged then b.Ceiling &&& ~~~writes
-        else b.Ceiling
+        elif locked || imaged then ceiling &&& ~~~writes
+        else ceiling
     // A running image must not change.
     need w (not (imaged && hasAny gained writes)) SharingViolation
     // Like NT, count a supersede as a delete and an overwrite as a write.
@@ -1627,6 +1701,7 @@ let private planExisting (w: Work) (v: Volume) (b: Binding) (r: Request) (path: 
             let attr = if place.IsFolder then basic.Attr else basic.Attr ||| AttrArchive
             setBasic w file { basic with Attr = attr; Wrote = w.Now; Changed = w.Now }
             markStream w file stream false
+            reserve w file stream 0UL
             noteStream w place.Above place.Final path.Stream ModifiedStream (OnStreamSize ||| OnStreamWrite)
         else
             let streams = streamsOf w file
@@ -1636,6 +1711,7 @@ let private planExisting (w: Work) (v: Volume) (b: Binding) (r: Request) (path: 
                     noteStream w place.Above place.Final streams.[i].Name RemovedStream OnStreamName
             setMeta w file EaTag eas
             setMeta w file SparseTag [||]
+            setMeta w file ReserveTag [||]
             setMeta w file ReparseTag [||]
             let fresh = newBasic w (r.Attributes ||| AttrArchive)
             // A supersede makes a new file. An overwrite keeps the old one's
@@ -1705,7 +1781,7 @@ let private openFile (v: Volume) (b: Binding) (r: Request) : Reply =
     | Error status -> refuse status
     | Ok path ->
         let access = expandAccess r.Access
-        let status = checkOpen r path access b.Ceiling
+        let status = checkOpen r path access (ceilingOf b true)
         if status <> 0u then refuse status
         elif b.Tokens.Count >= MaxHandles then refuse TooManyOpenedFiles
         elif r.Related <> 0UL && path.Absolute then refuse InvalidParameter
@@ -1726,7 +1802,8 @@ let private openFile (v: Volume) (b: Binding) (r: Request) : Reply =
 
 let private isFolderOpen (o: Open) : bool = o.Folder && not o.Named
 
-/// Read as the request says, once check has passed.
+/// Read as the request says, once check has passed. Size is the end of the stream,
+/// even if there is nothing to read because the request starts beyond it.
 let private fetch (v: Volume) (b: Binding) (o: Open) (r: Request) (check: Work -> unit) : Reply =
     if r.Length < 0 || r.Offset > MaxOffset then refuse InvalidParameter
     else
@@ -1734,14 +1811,15 @@ let private fetch (v: Volume) (b: Binding) (o: Open) (r: Request) (check: Work -
             check w
             let size = streamSize w o.File o.Stream
             let offset = int64 r.Offset
-            if r.Length > 0 then need w (offset < size) EndOfFile
+            let ended = r.Length > 0 && offset >= size
             let data =
-                if failed w || r.Length = 0 then [||]
+                if failed w || r.Length = 0 || ended then [||]
                 else
                     let left = size - offset
                     let count = if left < int64 r.Length then int left else r.Length
                     take w [||] (CowFs.readStream w.Tx o.Stream offset count)
             { noReply with
+                Status = (if ended then EndOfFile else 0u)
                 Information = uint32 data.Length
                 Size = uint64 size
                 Data = data }))
@@ -1793,8 +1871,43 @@ let private setEnd (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
             need w (size = old || not (streamImaged v o.Stream)) UserMappedFile
             yieldWrite w o
             resizeStream w o.Stream size
+            // Truncation also gives up what was preallocated.
+            if size < old then reserve w o.File o.Stream 0UL
             touchData w o (size <> old)
             { noReply with Size = uint64 size }))
+
+/// Set the allocation of a stream to Offset bytes, rounded up to whole clusters.
+/// Only if that is below the end of the stream does it truncate. A larger one is
+/// recorded, not stored: it promises no space, but may not exceed what is free.
+/// A sparse stream has no use for it, as its holes stay holes.
+let private setAllocation (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
+    let o = t.Target
+    let room =
+        if r.Offset > MaxOffset then MinusOne
+        else (r.Offset + (ClusterBytes - 1UL)) / ClusterBytes * ClusterBytes
+    if isFolderOpen o || room > MaxOffset then refuse InvalidParameter
+    elif not (hasAny t.Rights WriteData) then refuse AccessDenied
+    else
+        // If this fails, so will the transaction.
+        let free =
+            match CowFs.space v.Cow with
+            | Ok (_, pages) -> uint64 pages * ClusterBytes
+            | Error _ -> 0UL
+        answer (act v (fun () -> alive b) true (fun w ->
+            let size = streamSize w o.File o.Stream
+            let old = if isSparse w o.File o.Stream then room else allocationOf w o.File o.Stream size
+            let cut = room < uint64 size
+            let changed = cut || room <> old
+            // Sections end with the stream, so only truncation can hurt one.
+            need w (not cut || not (streamPinned v o.Stream)) UserMappedFile
+            need w (not changed || not (streamImaged v o.Stream)) UserMappedFile
+            need w (room <= old || room - old <= free) DiskFull
+            yieldWrite w o
+            if cut then resizeStream w o.Stream (int64 room)
+            if changed then
+                reserve w o.File o.Stream (if room > clustersOf (uint64 size) then room else 0UL)
+                if cut then touchData w o true else touch w o.File o.Frozen
+            { noReply with Size = (if cut then room else uint64 size) }))
 
 let private flush (v: Volume) (t: Token) : Reply =
     if not (hasAny t.Rights (WriteData ||| AppendData)) then refuse AccessDenied
@@ -2219,7 +2332,7 @@ let private listStreams (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply
         need w found NoMoreFiles
         { noReply with
             Size = uint64 size
-            Allocation = allocationOf w stream
+            Allocation = allocationOf w o.File stream size
             Name = Array.append (prefixed 58uy name) dataSuffix }))
 
 // ---------------------------------------------------------------------------
@@ -2343,26 +2456,38 @@ let private requestOplock (v: Volume) (t: Token) (r: Request) : Reply =
             if r.Access <> LevelTwo then
                 contest v 0UL (fun x -> x.Lender.Stream = o.Stream) ToNone true |> ignore
             let reply = enqueue v o ForOplock 0 noRange
-            v.Loans.Add { Lender = o; Stub = reply.Id; Level = r.Access; Breaking = 0u }
+            v.Loans.Add { Lender = o; Stub = reply.Id; Level = r.Access; Breaking = 0u; Leaving = false }
             reply
 
-/// Accept a break, naming its ticket in Related or 0. Access 2 keeps a level 2
-/// oplock if that was offered, and the reply is then its ticket. Access 0 keeps
-/// nothing.
+// Request.Options of an acknowledgment
+[<Literal>]
+let private KeepLevelTwo = 0u
+[<Literal>]
+let private KeepNothing = 1u
+[<Literal>]
+let private ClosePending = 2u
+
+/// Accept the break of the only oplock this file object can have to answer for.
+/// KeepLevelTwo keeps a level 2 oplock if that was offered, and the reply is then
+/// its ticket. After ClosePending, whoever caused the break goes on waiting until
+/// the file object is cleaned up.
 let private acknowledge (v: Volume) (t: Token) (r: Request) : Reply =
     let o = t.Target
     let mutable found = -1
     for i = 0 to v.Loans.Count - 1 do
         let x = v.Loans.[i]
-        if x.Lender.Serial = o.Serial && x.Breaking <> 0u && (r.Related = 0UL || r.Related = x.Stub) then found <- i
-    if r.Access <> 0u && r.Access <> LevelTwo then refuse InvalidParameter
+        if x.Lender.Serial = o.Serial && x.Breaking <> 0u && not x.Leaving then found <- i
+    if r.Options > ClosePending then refuse InvalidParameter
     elif found < 0 then refuse InvalidOplockProtocol
     else
         let x = v.Loans.[found]
         let keeps =
-            r.Access = LevelTwo && x.Breaking = ToLevelTwo && not (crowded v o.Party) &&
+            r.Options = KeepLevelTwo && x.Breaking = ToLevelTwo && not (crowded v o.Party) &&
             not (anyLock v (fun held -> held.LockStream = o.Stream))
-        if keeps then
+        if r.Options = ClosePending then
+            x.Leaving <- true
+            noReply
+        elif keeps then
             let reply = enqueue v o ForOplock 0 noRange
             x.Stub <- reply.Id
             x.Level <- LevelTwo
@@ -2481,7 +2606,8 @@ let private deleteReparse (v: Volume) (b: Binding) (t: Token) (r: Request) : Rep
 // Sparse files
 // ---------------------------------------------------------------------------
 
-/// Only a mark, as holes are never stored whether or not a stream has it.
+/// Only a mark, as holes are never stored whether or not a stream has it. A sparse
+/// stream has only the allocation it uses, so marking one ends any preallocation.
 let private setSparse (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
     let o = t.Target
     if isFolderOpen o then refuse InvalidParameter
@@ -2489,6 +2615,7 @@ let private setSparse (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
     else
         answer (act v (fun () -> alive b) true (fun w ->
             yieldMeta w o
+            if r.Flag then reserve w o.File o.Stream 0UL
             if o.Named then
                 markStream w o.File o.Stream r.Flag
                 touch w o.File o.Frozen
@@ -2519,20 +2646,29 @@ let private zeroData (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
                 touchData w o false
             { noReply with Size = uint64 size }))
 
-/// The ranges which are stored. Everything else reads as zero, so this is right to
-/// skip by even for a stream not marked as sparse, which NT would call allocated
-/// throughout.
+/// The allocated ranges, clipped to the request and to the end of the stream. As
+/// in NT, a stream not marked as sparse is allocated throughout, whatever is
+/// stored of it. Only a reply with something to tell needs any room.
 let private listRanges (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
     let o = t.Target
     if isFolderOpen o then refuse InvalidParameter
     elif not (hasAny t.Rights ReadData) then refuse AccessDenied
     elif not (validSpan r) || r.Length < 0 then refuse InvalidParameter
-    elif r.Length < 16 then refuse BufferTooSmall
     else
         let limit = if r.Length / 16 > MaxRanges then MaxRanges else r.Length / 16
         answer (act v (fun () -> alive b) false (fun w ->
+            let size = streamSize w o.File o.Stream
+            let from = int64 r.Offset
+            let left = if from < size then size - from else 0L
+            let span = if left < int64 r.Creation then left else int64 r.Creation
+            let sparse = isSparse w o.File o.Stream
+            let nothing : (int64 * int64)[] = [||]
             let (ranges, more) =
-                take w ([||], false) (CowFs.allocatedRanges w.Tx o.Stream (int64 r.Offset) (int64 r.Creation) limit)
+                if failed w || span = 0L then (nothing, false)
+                elif sparse then take w (nothing, false) (CowFs.allocatedRanges w.Tx o.Stream from span limit)
+                elif limit = 0 then (nothing, true)
+                else ([| (from, span) |], false)
+            need w (limit > 0 || not more) BufferTooSmall
             let data = Array.zeroCreate<byte> (16 * ranges.Length)
             for i = 0 to ranges.Length - 1 do
                 let (start, length) = ranges.[i]
@@ -2553,6 +2689,12 @@ let private findPin (v: Volume) (t: Token) (kind: uint32) : int =
     while i < v.Pins.Count && not (v.Pins.[i].Grip = t.Value && v.Pins.[i].Kind = kind) do i <- i + 1
     if i < v.Pins.Count then i else -1
 
+/// The rights a handle must have to pin a section of one kind, and to page it.
+/// Paging an image hands out file data, so Execute alone is not enough. No image
+/// is writable: pinSection refuses every kind above PinImage.
+let private pinRights (kind: uint32) : uint32 =
+    if kind = PinImage then ReadData ||| Execute elif kind = PinWritable then ReadData ||| WriteData else ReadData
+
 /// Back a section with an open file. Offset is the size of the section, or 0 for
 /// that of the file. A larger writable one extends the file. While an image is
 /// pinned nothing may write to it, so there must be no writable section either.
@@ -2560,10 +2702,9 @@ let private pinSection (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply 
     let o = t.Target
     let writable = r.Access = PinWritable
     let image = r.Access = PinImage
-    let rights = if image then Execute elif writable then ReadData ||| WriteData else ReadData
     if r.Access > PinImage || r.Offset > MaxOffset then refuse InvalidParameter
     elif isFolderOpen o then refuse InvalidFileForSection
-    elif not (hasAll t.Rights rights) then refuse AccessDenied
+    elif not (hasAll t.Rights (pinRights r.Access)) then refuse AccessDenied
     else
         let result =
             act v (fun () -> alive b) writable (fun w ->
@@ -2599,15 +2740,18 @@ let private unpinSection (v: Volume) (t: Token) (r: Request) : Reply =
         if p.Times = 0 then v.Pins.RemoveAt i
         noReply
 
-/// Paging was authorized by the pin. Like NT it heeds no byte range lock, and
-/// making the pin has already broken any oplock in its way.
+/// Paging takes the rights of the handle and a pin made through it, and works until
+/// its close. Like NT it heeds no byte range lock, and making the pin has already
+/// broken any oplock in its way.
 let private pageIn (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
-    if findPin v t r.Access < 0 then refuse NotMappedView else fetch v b t.Target r (fun _ -> ())
+    if not (hasAll t.Rights (pinRights r.Access)) then refuse AccessDenied
+    elif findPin v t r.Access < 0 then refuse NotMappedView
+    else fetch v b t.Target r (fun _ -> ())
 
 /// Paging never extends a file: what lies beyond its end is dropped.
 let private pageOut (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
     let o = t.Target
-    if r.Access <> PinWritable then refuse AccessDenied
+    if r.Access <> PinWritable || not (hasAll t.Rights (pinRights PinWritable)) then refuse AccessDenied
     elif findPin v t PinWritable < 0 then refuse NotMappedView
     elif r.Offset > MaxOffset then refuse InvalidParameter
     else
@@ -2795,11 +2939,8 @@ let private admit (v: Volume) (b: Binding) (path: NtFileNames.Path) : Result<Cli
         v.Bindings.Add bound
         Ok { Owner = v; Bound = bound }
 
-/// Give a holder the subtree at root, with at most the given rights. holder and
-/// generation come from the caller's trusted identity. Every grant is a separate
-/// client: a holder's earlier handles mean nothing to its next one.
-let grant (volume: Volume) (holder: uint64) (generation: uint64) (live: unit -> bool)
-          (root: byte[]) (access: uint32) : Result<Client, uint32> =
+let private enroll (volume: Volume) (holder: uint64) (generation: uint64) (live: unit -> bool)
+                   (root: byte[]) (access: uint32) (traversable: bool) : Result<Client, uint32> =
     if volume.Busy then Error Retry
     elif holder = 0UL || generation = 0UL || access = 0u || hasAny access (~~~AllRights) then
         Error InvalidParameter
@@ -2812,11 +2953,26 @@ let grant (volume: Volume) (holder: uint64) (generation: uint64) (live: unit -> 
             let b : Binding =
                 { Holder = holder; Generation = generation; Stamp = nextSerial volume; Live = live
                   Root = 0L; Ceiling = access
+                  Traverse = traversable && hasAny access ReadData
                   Tokens = ResizeArray<Token>(); Revoked = false }
             let result = admit volume b path
             settle volume
             volume.Busy <- false
             result
+
+/// Give a holder the subtree at root, with at most the given rights. holder and
+/// generation come from the caller's trusted identity. Every grant is a separate
+/// client: a holder's earlier handles mean nothing to its next one.
+let grant (volume: Volume) (holder: uint64) (generation: uint64) (live: unit -> bool)
+          (root: byte[]) (access: uint32) : Result<Client, uint32> =
+    enroll volume holder generation live root access false
+
+/// The same, but if access lets the holder list directories, it may also open them
+/// for FILE_TRAVERSE, even where access withholds that. Files and streams, for
+/// which the same bit means execute, stay strictly within access.
+let grantTraversable (volume: Volume) (holder: uint64) (generation: uint64) (live: unit -> bool)
+                     (root: byte[]) (access: uint32) : Result<Client, uint32> =
+    enroll volume holder generation live root access true
 
 /// Close all of a client's handles, for good. Harmless when repeated. If called
 /// from a callback of this volume, the handles close when that request ends.
@@ -2829,8 +2985,27 @@ let revoke (client: Client) : unit =
         settle v
         v.Busy <- false
 
-let private serve (v: Volume) (b: Binding) (r: Request) : Reply =
-    if r.Op < 1 || (r.Op > 31 && r.Op < 40) || r.Op > 43 then refuse InvalidParameter
+/// Clean up after dead clients, and say whether the volume may now be snapshotted
+/// or closed: no grant or handle is left, and the store still answers. Live clients
+/// are left alone. False from a callback of this volume, and if a cleanup failed,
+/// which the next call tries again.
+let quiescent (volume: Volume) : bool =
+    if volume.Busy then false
+    else
+        volume.Busy <- true
+        reap volume |> ignore
+        // A callback can revoke a client which reap had already found alive.
+        settle volume
+        let idle =
+            volume.Bindings.Count = 0 && volume.Opens.Count = 0 &&
+            (match CowFs.flush volume.Cow with
+             | Ok () -> true
+             | Error _ -> false)
+        volume.Busy <- false
+        idle
+
+let private serve(v: Volume) (b: Binding) (r: Request) : Reply =
+    if r.Op < 1 || (r.Op > 32 && r.Op < 40) || r.Op > 43 then refuse InvalidParameter
     elif r.Op = 1 then openFile v b r
     // The only other request without a handle.
     elif r.Op = 18 then volumeSpace v b
@@ -2874,6 +3049,7 @@ let private serve (v: Volume) (b: Binding) (r: Request) : Reply =
             | 29 -> setSparse v b t r
             | 30 -> zeroData v b t r
             | 31 -> listRanges v b t r
+            | 32 -> setAllocation v b t r
             | _ -> pinSection v b t r
 
 let private run (v: Volume) (b: Binding) (r: Request) : Reply =

@@ -1574,7 +1574,7 @@ let moveStream (tx: Tx) (id: int64) (oldName: byte[]) (targetName: byte[]) (fold
 
 /// Bytes of the data pages a stream occupies: one page for each extent present,
 /// however short, and nothing for gaps or metadata.
-let allocatedBytes (tx: Tx) (streamId: int64) : Result<int64, VfsScope.ScopeError> =
+let allocation (tx: Tx) (streamId: int64) : Result<int64, VfsScope.ScopeError> =
     loadData tx streamId
     |> andThen (fun _ ->
         let mutable bytes = 0L
@@ -1582,9 +1582,6 @@ let allocatedBytes (tx: Tx) (streamId: int64) : Result<int64, VfsScope.ScopeErro
             bytes <- bytes + 4096L
             true)
         |> andThen (fun () -> Ok bytes))
-
-/// The older name of allocatedBytes.
-let allocation (tx: Tx) (streamId: int64) : Result<int64, VfsScope.ScopeError> = allocatedBytes tx streamId
 
 /// The start and length of up to limit allocated ranges, in order, and whether
 /// there are more. Each extent present counts in full, however little of it is

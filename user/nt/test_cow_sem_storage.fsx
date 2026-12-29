@@ -114,10 +114,7 @@ let zero volume stream offset count = tryZero volume stream offset count |> good
 let tryRanges volume stream offset count limit = read volume (fun tx -> CowFs.allocatedRanges tx stream offset count limit)
 let ranges volume stream offset count limit = tryRanges volume stream offset count limit |> good "ranges"
 let allRanges volume stream = ranges volume stream 0L huge 1000
-let allocated volume stream =
-    let bytes = read volume (fun tx -> CowFs.allocatedBytes tx stream) |> good "allocated bytes"
-    equal "allocation agrees" bytes (read volume (fun tx -> CowFs.allocation tx stream) |> good "allocation")
-    bytes
+let allocated volume stream = read volume (fun tx -> CowFs.allocation tx stream) |> good "allocation"
 let pages n = 4096L * int64 n
 
 let rootNames volume =
@@ -390,12 +387,12 @@ let badInputs () =
           (huge, VfsScope.NotFound) ] do
         refused "zero stream" expected (tryZero volume stream 0L 1L)
         refused "ranges stream" expected (tryRanges volume stream 0L 1L 1)
-        refused "bytes stream" expected (read volume (fun tx -> CowFs.allocatedBytes tx stream))
+        refused "bytes stream" expected (read volume (fun tx -> CowFs.allocation tx stream))
     sameBytes "untouched" (pattern 5 100) (load volume f 0L 100)
     // An error of the callback takes the punch back.
     refused "rolled back" VfsScope.Denied (edit volume (fun tx ->
         CowFs.zeroRange tx f 0L 100L |> good "zero"
-        equal "seen inside" 0L (CowFs.allocatedBytes tx f |> good "bytes")
+        equal "seen inside" 0L (CowFs.allocation tx f |> good "bytes")
         (Error VfsScope.Denied : Result<unit, VfsScope.ScopeError>)))
     sameBytes "restored" (pattern 5 100) (load volume f 0L 100)
 
