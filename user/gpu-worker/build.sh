@@ -26,7 +26,9 @@ done
 
 dotnet msbuild GpuWorker.fsproj -restore -t:WorkerObjects -p:Configuration=Release -p:NuGetAudit=false
 mapfile -t native < obj/worker.objects
-ld -static -nostdlib --gc-sections --eh-frame-hdr -z noexecstack \
+# The image is linked at a high address. The binutils on VST relaxes GOTPCREL loads to
+# 32-bit absolute operands, which cannot hold such an address: keep the GOT loads.
+ld -static -nostdlib --no-relax --gc-sections --eh-frame-hdr -z noexecstack \
    -T "$root/tools/rbt-posix-sdk/rbt-posix.ld" -o "$obj/GpuWorker.elf" \
    "${objects[@]}" --start-group "${native[@]}" "$sysroot/lib/librbt_musl.a" \
    "$(gcc -print-libgcc-file-name)" --end-group

@@ -9,6 +9,7 @@ D3D_FIXTURE names the program under test; any other value is an error:
     pipeline (default)  2 frames, 320x200 then 256x144 on a new surface
     multipass           2 frames, 320x200
     hdr                 2 frames, 320x200
+    mrt                 2 frames, 320x200
     coverage            1 frame,  320x200
     texel-centres       8 frames, 320x200
     fixed-transform     1 frame,  320x200
@@ -306,6 +307,13 @@ class Hdr(Pipeline):
     MARKERS_BEFORE_KEY = True
 
 
+class Mrt(Pipeline):
+    NAME, SIZES, CLEAR = 'mrt', ((320, 200),) * 2, (0x18, 0x20, 0x28)
+    ADMITTED, EXITED = lifecycle(NAME)
+    SAME_SURFACE = True
+    MARKERS_BEFORE_KEY = True
+
+
 class Coverage(Pipeline):
     NAME, SIZES = 'coverage', ((320, 200),)
     ADMITTED, EXITED = lifecycle(NAME)
@@ -325,7 +333,7 @@ class FixedTransform(Coverage):
     ADMITTED, EXITED = lifecycle(NAME)
 
 
-FIXTURES = {fixture.NAME: fixture for fixture in (Pipeline, Multipass, Hdr, Coverage, TexelCentres,
+FIXTURES = {fixture.NAME: fixture for fixture in (Pipeline, Multipass, Hdr, Mrt, Coverage, TexelCentres,
                                                FixedTransform)}
 
 

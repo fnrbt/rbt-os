@@ -903,6 +903,126 @@ static int testHdrSurface(void)
     return 0;
 }
 
+// What is bound as render target 1, with the reference that asking for it adds dropped.
+static int checkSecondSurface(IDirect3DSurface9 *expected)
+{
+    IDirect3DSurface9 *current = NULL;
+    const HRESULT hr = CALL(&device, GetRenderTarget, 1, &current);
+    CHECK(hr == (expected ? S_OK : D3DERR_NOTFOUND) && current == expected);
+    if (current) CALL(current, Release);
+    return 0;
+}
+
+// Any target can be bound as target 1, but only one that matches target 0 can be used.
+static int testSecondTarget(void)
+{
+    enum { Stage = 3 };
+    static const struct { UINT width, height; D3DFORMAT format; } mismatched[] = {
+        {8, 8, D3DFMT_A8R8G8B8}, {16, 16, D3DFMT_A8R8G8B8},
+        {16, 8, D3DFMT_X8R8G8B8}, {16, 8, D3DFMT_A16B16G16R16F}
+    };
+    IDirect3DSurface9 *back = NULL, *first = NULL, *second = NULL, *other = NULL;
+    IDirect3DTexture9 *textures[2] = {NULL};
+    UINT64 colorView = 0, secondView = 0, sameView = 0, depthView = 0, view = 0, sampler = 0;
+    UINT width = 0, height = 0;
+    const ULONG refs = deviceRefs;
+    CHECK(CALL(&device, GetRenderTarget, 0, &back) == S_OK && back);
+    CHECK(TexSecondTarget(NULL) == D3DERR_INVALIDCALL);
+    CHECK(TexSecondTarget(&secondView) == S_OK && secondView == UINT64_MAX);
+    RUN(checkSecondSurface(NULL));
+    for (UINT i = 0; i < 2; ++i)
+        CHECK(CALL(&device, CreateTexture, 16, 8, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                   &textures[i], NULL) == S_OK && textures[i]);
+    CHECK(CALL(textures[0], GetSurfaceLevel, 0, &first) == S_OK);
+    CHECK(CALL(textures[1], GetSurfaceLevel, 0, &second) == S_OK);
+
+    // There are two targets, and only the second can be empty.
+    CHECK(CALL(&device, SetRenderTarget, 2, second) == D3DERR_INVALIDCALL);
+    CHECK(CALL(&device, SetRenderTarget, 2, NULL) == D3DERR_INVALIDCALL);
+    CHECK(CALL(&device, GetRenderTarget, 2, &other) == D3DERR_INVALIDCALL && !other);
+    CHECK(CALL(&device, SetRenderTarget, 1, NULL) == S_OK);
+    CHECK(CALL(&device, SetRenderTarget, 0, NULL) == D3DERR_INVALIDCALL);
+
+    // Binding target 1 first leaves the viewport alone, but nothing can be drawn yet.
+    CHECK(CALL(&device, SetRenderTarget, 0, back) == S_OK); // Reset does not report its size.
+    CHECK(viewportWidth == 640 && viewportHeight == 480);
+    CHECK(CALL(&device, SetRenderTarget, 1, second) == S_OK);
+    CHECK(viewportWidth == 640 && viewportHeight == 480);
+    RUN(checkSecondSurface(second));
+    CHECK(TexTargets(&colorView, &depthView, &width, &height) == D3DERR_INVALIDCALL);
+    CHECK(CALL(&device, SetRenderTarget, 0, first) == S_OK);
+    CHECK(viewportWidth == 16 && viewportHeight == 8);
+    CHECK(TexTargets(&colorView, &depthView, &width, &height) == S_OK && width == 16 && height == 8);
+    CHECK(TexSecondTarget(&secondView) == S_OK);
+    CHECK(colorView && secondView && secondView != UINT64_MAX && secondView != colorView);
+    CHECK(clearTarget(colorView, color8888[Magenta]) && clearTarget(secondView, color8888[Cyan]));
+
+    // A surface that cannot be a target fails, and leaves target 1 bound.
+    CHECK(CALL(&device, CreateOffscreenPlainSurface, 16, 8, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &other, NULL) == S_OK);
+    CHECK(CALL(&device, SetRenderTarget, 1, other) == D3DERR_INVALIDCALL);
+    CHECK(CALL(other, Release) == 0);
+    other = NULL;
+    RUN(checkSecondSurface(second));
+
+    // Neither target can be sampled.
+    for (UINT i = 0; i < 2; ++i) {
+        CHECK(CALL(&device, SetTexture, Stage, BASE(textures[i])) == S_OK);
+        CHECK(TexPrepare(Stage, &view, &sampler) == D3DERR_INVALIDCALL && !view && !sampler);
+    }
+
+    // One surface as both targets, then other sizes and formats.
+    CHECK(CALL(&device, SetRenderTarget, 1, first) == S_OK);
+    CHECK(TexTargets(&colorView, &depthView, &width, &height) == D3DERR_INVALIDCALL);
+    for (UINT i = 0; i < sizeof mismatched / sizeof *mismatched; ++i) {
+        CHECK(CALL(&device, CreateRenderTarget, mismatched[i].width, mismatched[i].height, mismatched[i].format,
+                   D3DMULTISAMPLE_NONE, 0, FALSE, &other, NULL) == S_OK && other);
+        CHECK(CALL(&device, SetRenderTarget, 1, other) == S_OK);
+        CHECK(viewportWidth == 16 && viewportHeight == 8);
+        CHECK(TexTargets(&colorView, &depthView, &width, &height) == D3DERR_INVALIDCALL);
+        CHECK(CALL(&device, SetRenderTarget, 1, NULL) == S_OK);
+        CHECK(CALL(other, Release) == 0);
+        other = NULL;
+        CHECK(TexTargets(&colorView, &depthView, &width, &height) == S_OK);
+    }
+
+    // The second texture is still at the stage. It is no longer a target, and shows its clear.
+    CHECK(TexPrepare(Stage, &view, &sampler) == S_OK);
+    CHECK(expect(view, sampler, Cyan));
+    CHECK(CALL(&device, SetTexture, Stage, NULL) == S_OK);
+    TexFrameDone();
+
+    // The binding alone keeps a target, and its handles outlive the binding until the frame is done.
+    CHECK(CALL(&device, SetRenderTarget, 1, second) == S_OK);
+    CALL(second, Release);
+    CHECK(CALL(textures[1], Release) == 0);
+    CHECK(TexTargets(&colorView, &depthView, &width, &height) == S_OK);
+    CHECK(TexSecondTarget(&sameView) == S_OK && sameView == secondView);
+    const UINT sent = sends;
+    CHECK(CALL(&device, SetRenderTarget, 1, NULL) == S_OK && sends == sent);
+    RUN(checkSecondSurface(NULL));
+    TexFrameDone();
+    CHECK(sends == sent + 1); // Destroyed.
+
+    // Reset fails while the application holds target 1, but drops one that is only bound.
+    CHECK(CALL(&device, SetRenderTarget, 0, back) == S_OK);
+    CALL(back, Release);
+    CALL(first, Release);
+    CHECK(CALL(textures[0], Release) == 0);
+    CHECK(CALL(&device, CreateRenderTarget, 640, 480, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE,
+               &second, NULL) == S_OK && second);
+    CHECK(CALL(&device, SetRenderTarget, 1, second) == S_OK);
+    CHECK(TexTargets(&colorView, &depthView, &width, &height) == S_OK && !colorView); // Matches the back buffer.
+    CHECK(TexReset(&device, 640, 480, D3DFMT_X8R8G8B8, D3DFMT_UNKNOWN) == D3DERR_INVALIDCALL);
+    RUN(checkSecondSurface(second));
+    CHECK(CALL(second, Release) == 0);
+    CHECK(TexReset(&device, 640, 480, D3DFMT_X8R8G8B8, D3DFMT_UNKNOWN) == S_OK);
+    RUN(checkSecondSurface(NULL));
+    CHECK(TexSecondTarget(&secondView) == S_OK && secondView == UINT64_MAX);
+    CHECK(deviceRefs == refs);
+    TexFrameDone();
+    return 0;
+}
+
 int WINAPI TestMain(const struct Callbacks *callbacks)
 {
     host = callbacks;
@@ -934,6 +1054,7 @@ int WINAPI TestMain(const struct Callbacks *callbacks)
     RUN(testHdrRejected());
     RUN(testHdrSrgb());
     RUN(testHdrSurface());
+    RUN(testSecondTarget());
 
     CHECK(CALL(&device, SetTexture, 0, NULL) == S_OK);
     CHECK(CALL(texture, Release) == 0);

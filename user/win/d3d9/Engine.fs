@@ -22,6 +22,9 @@ let sendFrame (data: int64) (bytes: int64) : int64 = 0L
 let allocateHandle (unused: int64) : int64 = 0L
 [<CompilerIntrinsic("win64:EngineTargets")>]
 let getTargets (color: int64) (depth: int64) (width: int64) (height: int64) : int64 = 0L
+/// Writes the view of render target 1: -1 for none, 0 for the default target.
+[<CompilerIntrinsic("win64:EngineSecondTarget")>]
+let getSecondTarget (view: int64) : int64 = 0L
 [<CompilerIntrinsic("win64:EnginePrepare")>]
 let prepareTexture (stage: int64) (view: int64) (sampler: int64) : int64 = 0L
 /// Writes the D3DFORMAT of the bound depth surface, or zero.
@@ -114,55 +117,62 @@ let ESamplers = 384L
 [<Literal>]
 let EPacket = 512L
 [<Literal>]
-let EQuad = 624L
+let EQuad = 632L
 /// u32[8][33]: texture stage states, by stage and D3DTEXTURESTAGESTATETYPE
 [<Literal>]
-let EStages = 816L
+let EStages = 824L
 /// How the current draw combines texture and diffuse: color, then alpha in bits 4 to 7. Each
 /// is one operand, or two to multiply, in two bits each.
 [<Literal>]
-let ECombine = 1872L
+let ECombine = 1880L
 /// u32[4]: the vertex locations 0, 1 and 2
 [<Literal>]
-let ELocations = 1880L
+let ELocations = 1888L
 /// Shader model 3 tokens for textured fixed-function draws, and their sizes. The pixel shader
 /// is complete up to its combining instructions.
 [<Literal>]
-let EVertexCode = 1896L
+let EVertexCode = 1904L
 [<Literal>]
 let VertexCodeBytes = 116L
 [<Literal>]
-let EPixelCode = 2012L
+let EPixelCode = 2020L
 [<Literal>]
 let PixelPrefixBytes = 56L
 /// u32 D3DFORMAT of the current operation's depth target
 [<Literal>]
-let EDepthFormat = 2104L
+let EDepthFormat = 2112L
 /// RECT as the application set it
 [<Literal>]
-let EScissor = 2108L
+let EScissor = 2116L
 /// u32 x, y, width, height of the scissor of the current draw or clear. Zero width means there
 /// is none.
 [<Literal>]
-let EClip = 2124L
+let EClip = 2132L
 /// Shader model 3 tokens of the pixel shader for untextured draws that the GPU transforms or that
 /// have an alpha test
 [<Literal>]
-let EPlainCode = 2140L
+let EPlainCode = 2148L
 [<Literal>]
 let PlainCodeBytes = 32L
 /// Shader model 3 tokens of the vertex shaders that transform, for textured and untextured draws
 [<Literal>]
-let ETransformCode = 2172L
+let ETransformCode = 2180L
 [<Literal>]
 let TransformCodeBytes = 136L
 [<Literal>]
-let EPlainTransformCode = 2308L
+let EPlainTransformCode = 2316L
 [<Literal>]
 let PlainTransformCodeBytes = 100L
-/// u32 D3DFORMAT of the current operation's color target
+/// u32 D3DFORMAT of the current operation's color target, and so of render target 1
 [<Literal>]
-let EColorFormat = 2408L
+let EColorFormat = 2416L
+/// Render target 1 of the current operation, or 0. It has the size and format of ETargetColor.
+[<Literal>]
+let ETargetSecond = 2424L
+/// The view that beginPass attaches as the second color target, or 0: ETargetSecond while a pass
+/// clears both, or draws with a shader that writes both.
+[<Literal>]
+let EPassSecond = 2432L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -224,6 +234,10 @@ let PSamplerMask = 88L
 let PVertexConstantUsed = 96L
 [<Literal>]
 let PPixelConstantUsed = 104L
+[<Literal>]
+let PColorMask = 112L
+[<Literal>]
+let PacketBytes = 120L
 
 // --- limits --------------------------------------------------------------------
 
@@ -269,6 +283,8 @@ let ConstantStride = 4096L
 let MaxTargetExtent = 16384L
 [<Literal>]
 let Half32 = 0x3F000000L
+[<Literal>]
+let FormatX8R8G8B8 = 22L
 [<Literal>]
 let FormatD24S8 = 75L
 [<Literal>]
@@ -421,13 +437,7 @@ let createTexture (e: int64) (field: int64) (viewField: int64) (width: int64) (h
 /// Does the format in EDepthFormat have stencil?
 let hasStencil (e: int64) : bool = read32 (e + EDepthFormat) = FormatD24S8
 
-/// `depth` is a view with the format in EDepthFormat, or 0 for a pass without depth. `stencil`
-/// is the value to clear stencil to, or -1 to keep its contents.
-let beginPass (e: int64) (color: int64) (clearColor: int64) (fill: int64)
-              (depth: int64) (clearDepth: int64) (z: int64) (stencil: int64) : unit =
-    command e 0x0101 // BeginEncoder
-    command e 0x0103 // BeginRenderPass
-    emit32 e 1L
+let emitColorAttachment (e: int64) (color: int64) (clearColor: int64) (fill: int64) : unit =
     emit64 e color
     emit8 e clearColor // Load = 0, Clear = 1
     emit8 e 0L // Store
@@ -435,6 +445,18 @@ let beginPass (e: int64) (color: int64) (clearColor: int64) (fill: int64)
     emit32 e (channel fill 8)
     emit32 e (channel fill 0)
     emit32 e (channel fill 24)
+
+/// `depth` is a view with the format in EDepthFormat, or 0 for a pass without depth. `stencil`
+/// is the value to clear stencil to, or -1 to keep its contents. EPassSecond, if set, is attached
+/// too, and loaded or cleared like `color`.
+let beginPass (e: int64) (color: int64) (clearColor: int64) (fill: int64)
+              (depth: int64) (clearDepth: int64) (z: int64) (stencil: int64) : unit =
+    let second = get e EPassSecond
+    command e 0x0101 // BeginEncoder
+    command e 0x0103 // BeginRenderPass
+    emit32 e (if second = 0L then 1L else 2L)
+    emitColorAttachment e color clearColor fill
+    if second <> 0L then emitColorAttachment e second clearColor fill
     if depth = 0L then emit8 e 0L
     else
         emit8 e 1L
@@ -637,7 +659,8 @@ let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: 
 
 // State key: cull tag 2 bits, D3DCMPFUNC 4 (0 = no depth state), depth write 1, color mask 4,
 // blending 1, source factor tag 4, destination factor tag 4, operation tag 3, D24S8 depth 1,
-// A16B16G16R16F target 1. drawPacket adds the last two, D24S8 only with depth state.
+// A16B16G16R16F target 1, two color targets 1. drawPacket adds the last three, D24S8 only with
+// depth state. Two targets have the same format, blending and color mask.
 //
 // Inputs key: vertex locations 16 bits, samplers 16, vertex constants 1, pixel constants 1,
 // vertex constants are only TransformBytes 1. The last never occurs with pixel constants.
@@ -718,6 +741,15 @@ let emitBlend (e: int64) (state: int64) : unit =
     emit8 e ((state >>> 16) &&& 15L)
     emit8 e ((state >>> 20) &&& 7L)
 
+let emitColorTarget (e: int64) (state: int64) : unit =
+    emit8 e (if bit state 24L <> 0L then 6L else 2L) // RGBA16Float, BGRA8Unorm
+    if bit state 11L = 0L then emit8 e 0L
+    else
+        emit8 e 1L
+        emitBlend e state // Color
+        emitBlend e state // Alpha
+    emit32 e ((state >>> 7) &&& 15L)
+
 let createPipeline (e: int64) (layout: int64) (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) : int64 =
     let pipeline = newHandle e
     let locations = inputs &&& 0xFFFFL
@@ -745,14 +777,9 @@ let createPipeline (e: int64) (layout: int64) (vertex: int64) (pixel: int64) (st
     emit8 e 1L
     emit64 e pixel
     emitMain e
-    emit32 e 1L // One target
-    emit8 e (if bit state 24L <> 0L then 6L else 2L) // RGBA16Float, BGRA8Unorm
-    if bit state 11L = 0L then emit8 e 0L
-    else
-        emit8 e 1L
-        emitBlend e state // Color
-        emitBlend e state // Alpha
-    emit32 e ((state >>> 7) &&& 15L)
+    emit32 e (1L + bit state 25L) // Color targets
+    emitColorTarget e state
+    if bit state 25L <> 0L then emitColorTarget e state
     emit8 e 3L // TriangleList
     emit8 e 0L // Front is CCW
     emit8 e (state &&& 3L)
@@ -798,14 +825,19 @@ let preparePipeline (e: int64) (vertex: int64) (pixel: int64) (state: int64) (in
 // --- targets -------------------------------------------------------------------
 
 /// Set the ETarget fields from TexTargets, EDepthFormat and EColorFormat. Call it before the
-/// batch has any handles.
+/// batch has any handles. Passes then have one color target until EPassSecond is set.
 let resolveTargets (e: int64) : int =
+    put e EPassSecond 0L
     let targets = getTargets (e + ETargetColor) (e + ETargetDepth) (e + EExtent) (e + EExtent + 4L)
-    let depthResult = if targets < 0L then targets else getDepthFormat (e + EDepthFormat)
+    let secondResult = if targets < 0L then targets else getSecondTarget (e + ETargetSecond)
+    let depthResult = if secondResult < 0L then secondResult else getDepthFormat (e + EDepthFormat)
     let result = if depthResult < 0L then depthResult else getColorFormat (e + EColorFormat)
     if result < 0L then int result
     else
         put e EDepthMismatch 0L
+        let second = get e ETargetSecond
+        if second = -1L then put e ETargetSecond 0L
+        elif second = 0L then put e ETargetSecond (get e EColorView)
         if get e ETargetColor = 0L then
             put e ETargetColor (get e EColorView)
             put e ETargetWidth (get e EWidth)
@@ -960,7 +992,9 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
     let depthState = if usesDepth && hasStencil e then renderState ||| (1L <<< 23) else renderState
     // The pass and the pipeline must agree on the color format.
     let hdr = read32 (e + EColorFormat) = FormatA16B16G16R16F
-    let state = if hdr then depthState ||| (1L <<< 24) else depthState
+    let colorState = if hdr then depthState ||| (1L <<< 24) else depthState
+    // So must the number of color targets.
+    let state = if get e EPassSecond <> 0L then colorState ||| (1L <<< 25) else colorState
     let stride = countBits (inputs &&& 0xFFFFL) * 16L
     let fixedFunction = get p PVertexShader = 0L
     if fixedFunction then
@@ -1042,7 +1076,8 @@ let prepareTextures (e: int64) (samplers: int64) : int =
             let status = prepareTexture i (e + view) (e + sampler)
             if status < 0L then result <- int status
             // A texture cannot be sampled while it is the target.
-            elif get e view <> 0L && get e view = get e ETargetColor then result <- InvalidCall
+            elif get e view <> 0L && (get e view = get e ETargetColor || get e view = get e ETargetSecond) then
+                result <- InvalidCall
             elif get e view = 0L || get e sampler = 0L then result <- 1
         i <- i + 1L
     result
@@ -1060,9 +1095,27 @@ let fillNull (e: int64) (samplers: int64) : int =
             i <- i + 1L
     sent
 
+/// Can a pixel shader with this PColorMask draw to the resolved targets? The renderer has no way to
+/// discard oC1, so render target 1 must be there. Its COLORWRITEENABLE1 has to be the default or
+/// that of target 0, whose mask applies to both.
+let checkSecond (e: int64) (d: int64) (colorMask: int64) : int =
+    if (colorMask &&& 2L) = 0L then Ok
+    else
+        let mask = read32 (d + InertStates + 760L) // COLORWRITEENABLE1
+        if get e ETargetSecond = 0L || (mask <> 15L && mask <> get d ColorWrite) then NotAvailable else Ok
+
+/// Repeat the draw of a clear for render target 1, if there is one, after `first` cleared target 0.
+/// `state` is only the color part of a state key: depth is already clear.
+let clearSecond (e: int64) (p: int64) (state: int64) (inputs: int64) (first: int) : int =
+    if first <> Ok || get e ETargetSecond = 0L || ((state >>> 7) &&& 15L) = 0L then first
+    else
+        put e ETargetColor (get e ETargetSecond)
+        drawPacket e p state 0L inputs
+
 /// Check and render a packet of a draw or of a clear: the scissor test applies to both, but the
 /// alpha test only to draws. `alpha` is as in drawPacket. A draw without a depth test still
-/// attaches the bound depth target, if there is one, and leaves its contents alone.
+/// attaches the bound depth target, if there is one, and leaves its contents alone. Only a draw
+/// whose shader writes oC1 attaches render target 1, so that others leave it alone.
 let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool) : int =
     if p = 0L then InvalidCall
     else
@@ -1085,7 +1138,8 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
             if inputs < 0L || get p PVertices = 0L || count < 3L || count > MaxPacketVertexBytes || count % 3L <> 0L ||
                count * stride <> get p PVertexBytes || count * stride > MaxPacketVertexBytes then InvalidCall
             else
-                let targets = resolveTargets e
+                let resolved = resolveTargets e
+                let targets = if resolved < 0 then resolved else checkSecond e d (get p PColorMask)
                 if targets < 0 then targets
                 else
                     // As in D3d9.currentPipeline. Without a depth buffer the test is off.
@@ -1106,16 +1160,24 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                             let transformed = processed && get d Transformed <> 0L
                             setView e d (if processed then 0L else Half32)
                                 (if transformed then 0L else get d MinZ) (if transformed then One32 else get d MaxZ)
-                            let state = stateKey d depth (get e ETargetColor = get e EColorView)
+                            let both = (get p PColorMask &&& 2L) <> 0L
+                            if both then put e EPassSecond (get e ETargetSecond)
+                            // Two targets share their factors. Destination alpha is one for both or neither,
+                            // depending on the format, whichever of them is the default target.
+                            let opaque =
+                                if both then read32 (e + EColorFormat) = FormatX8R8G8B8
+                                else get e ETargetColor = get e EColorView
+                            let state = stateKey d depth opaque
                             let retained = not clearing && not depth && get e ETargetDepth <> 0L
-                            drawPacket e p (if retained then state ||| RetainDepth else state) alpha inputs
+                            let drawn = drawPacket e p (if retained then state ||| RetainDepth else state) alpha inputs
+                            if clearing then clearSecond e p (stateKey d false opaque) inputs drawn else drawn
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDraw")>]
 let engineDraw (e: int64) (d: int64) (p: int64) : int = renderPacket e d p (alphaKey d) false
 
 let clearPacket (p: int64) : unit =
     let mutable i = 0L
-    while i < 112L do
+    while i < PacketBytes do
         put p i 0L
         i <- i + 8L
 
@@ -1343,9 +1405,9 @@ let clearView (e: int64) (d: int64) (flags: int64) (fill: int64) (z: int64) : in
     put p PVertexCount 6L
     setView e d 0L 0L One32
     // No culling or blending; depth is ALWAYS with writes.
-    let state = (if (flags &&& 2L) <> 0L then (8L <<< 2) ||| (1L <<< 6) else 0L) |||
-                (if (flags &&& 1L) <> 0L then 15L <<< 7 else 0L)
-    drawPacket e p state 0L 3L
+    let color = if (flags &&& 1L) <> 0L then 15L <<< 7 else 0L
+    let state = if (flags &&& 2L) <> 0L then color ||| (8L <<< 2) ||| (1L <<< 6) else color
+    clearSecond e p color 3L (drawPacket e p state 0L 3L)
 
 /// Is D24S8 bound?
 let stencilBound (e: int64) : bool = getDepthFormat (e + EDepthFormat) >= 0L && hasStencil e
@@ -1377,6 +1439,7 @@ let engineClear (e: int64) (d: int64) (flags: int64) (fill: int64) (depth: int64
             if clearsStencil then NotAvailable else clearView e d flags fill z
         else
             start e
+            if (flags &&& 1L) <> 0L then put e EPassSecond (get e ETargetSecond)
             beginPass e (get e ETargetColor) (flags &&& 1L) fill
                 (if attached then get e ETargetDepth else 0L) (flag clearsDepth) (if clearsDepth then z else One32)
                 (if clearsStencil then stencil &&& 255L else -1L)
@@ -1401,6 +1464,7 @@ let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) :
     if width < 1L || height < 1L || width > MaxTargetExtent || height > MaxTargetExtent then InvalidCall
     else
         start e
+        put e EPassSecond 0L
         destroyTargets e
         createTexture e EColor EColorView width height 2L 17L // BGRA8Unorm; CopySrc ||| RenderAttachment
         write32 (e + EDepthFormat) depthFormat

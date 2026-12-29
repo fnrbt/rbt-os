@@ -25,6 +25,7 @@ enum {
     TexMaxHdrBytes = 64 << 20, // one HDR target: the transport cap of VirGL's GPU/1
     TexHdrUnit = 8,         // bytes per HDR pixel
     TexStages = 16,
+    TexTargetCount = 2,     // as in D3DCAPS9.NumSimultaneousRTs
     TexSamplerStates = D3DSAMP_DMAPOFFSET + 1,
     TexSamplers = 3 * 3 * 3 * 2 * 2, // address u, v, w; magnification, minification
     TexMaxRetained = 1024
@@ -81,7 +82,7 @@ static struct {
     IDirect3DDevice9 *device;
     struct TexResource *all;
     struct TexResource *implicitColor, *implicitDepth;
-    struct TexSurface *color, *depth;
+    struct TexSurface *color, *second, *depth; // second is render target 1
     struct TexResource *textures[TexStages];
     DWORD states[TexStages][TexSamplerStates];
     UINT64 samplers[TexSamplers];
@@ -813,7 +814,12 @@ static struct TexSurface *texCheckSurface(IDirect3DSurface9 *surface, DWORD usag
 HRESULT WINAPI TexDeviceSetRenderTarget(IDirect3DDevice9 *, DWORD index, IDirect3DSurface9 *surface)
 {
     struct TexSurface *s = texCheckSurface(surface, D3DUSAGE_RENDERTARGET);
-    if (index || !s) return D3DERR_INVALIDCALL;
+    if (index >= TexTargetCount || (!s && (surface || !index))) return D3DERR_INVALIDCALL;
+    if (index) {
+        // Applications change the targets one by one, so TexTargets checks that they agree.
+        texBindSurface(&tex.second, s);
+        return S_OK;
+    }
     texBindSurface(&tex.color, s);
     D3d9TargetChanged(s->width, s->height);
     return S_OK;
@@ -823,8 +829,9 @@ HRESULT WINAPI TexDeviceGetRenderTarget(IDirect3DDevice9 *, DWORD index, IDirect
 {
     if (!out) return D3DERR_INVALIDCALL;
     *out = NULL;
-    if (index) return D3DERR_INVALIDCALL;
-    return tex.color ? texGetSurface(tex.color, out) : D3DERR_NOTFOUND;
+    if (index >= TexTargetCount) return D3DERR_INVALIDCALL;
+    struct TexSurface *s = index ? tex.second : tex.color;
+    return s ? texGetSurface(s, out) : D3DERR_NOTFOUND;
 }
 
 HRESULT WINAPI TexDeviceSetDepthStencilSurface(IDirect3DDevice9 *, IDirect3DSurface9 *surface)
@@ -862,16 +869,27 @@ HRESULT TexTargets(UINT64 *colorView,UINT64 *depthView, UINT *width, UINT *heigh
     *colorView = 0;
     *depthView = UINT64_MAX;
     *width = *height = 0;
-    struct TexSurface *color = tex.color, *depth = tex.depth;
-    // RGCS requires both targets to have exactly the same size.
+    struct TexSurface *color = tex.color, *second = tex.second, *depth = tex.depth;
+    // RGCS requires all targets to have exactly the same size.
     if (!color || (depth && (depth->width != color->width || depth->height != color->height))) return D3DERR_INVALIDCALL;
+    // The color targets share one pipeline state, so they also need the same format.
+    if (second && (second == color || second->width != color->width || second->height != color->height ||
+                   second->parent->format != color->parent->format)) return D3DERR_INVALIDCALL;
     HRESULT hr = color->parent->implicit ? S_OK : texUse(color);
+    if (SUCCEEDED(hr) && second && !second->parent->implicit) hr = texUse(second);
     if (SUCCEEDED(hr) && depth && !depth->parent->implicit) hr = texUse(depth);
     if (FAILED(hr)) return hr;
     *colorView = color->view; // 0 for implicit surfaces
     if (depth) *depthView = depth->view;
     *width = color->width;
     *height = color->height;
+    return S_OK;
+}
+
+HRESULT TexSecondTarget(UINT64 *view)
+{
+    if (!view) return D3DERR_INVALIDCALL;
+    *view = tex.second ? tex.second->view : UINT64_MAX;
     return S_OK;
 }
 
@@ -1074,8 +1092,9 @@ HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UIN
     struct TexResource *r = tex.textures[stage];
     if (!r) return S_OK;
     struct TexSurface *s = texAt(r, face, mip);
-    // Neither half-written data nor any level of the current target's texture can be sampled.
-    if (!s || texIsBeingWritten(s) || (tex.color && tex.color->parent == r)) return D3DERR_INVALIDCALL;
+    // Neither half-written data nor any level of a current target's texture can be sampled.
+    if (!s || texIsBeingWritten(s) || (tex.color && tex.color->parent == r) ||
+        (tex.second && tex.second->parent == r)) return D3DERR_INVALIDCALL;
     const BOOL srgb = tex.states[stage][D3DSAMP_SRGBTEXTURE] != 0;
     // The renderer would refuse such a view, and close the connection.
     if (srgb && texIsHdr(r->format)) return D3DERR_NOTAVAILABLE;
@@ -1111,6 +1130,7 @@ static void texUnbindAll(void)
 {
     for (UINT stage = 0; stage < TexStages; ++stage) texBindTexture(stage, NULL);
     texBindSurface(&tex.color, NULL);
+    texBindSurface(&tex.second, NULL);
     texBindSurface(&tex.depth, NULL);
     struct TexResource *color = tex.implicitColor, *depth = tex.implicitDepth;
     tex.implicitColor = tex.implicitDepth = NULL;

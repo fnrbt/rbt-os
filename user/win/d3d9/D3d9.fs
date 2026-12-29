@@ -1745,7 +1745,7 @@ let inertDefault (key: int64) : int64 =
          || key = 56L                   // STENCILFUNC
          || key = 189L then 8L          // CCW_STENCILFUNC
     elif key = 37L || key = 38L then One32 // FOGEND, FOGDENSITY
-    elif key >= 190L && key <= 192L then 15L // COLORWRITEENABLE1 .. 3: there is one target
+    elif key >= 190L && key <= 192L then 15L // COLORWRITEENABLE1 .. 3: only Engine.fs reads the first
     elif key = 58L || key = 59L         // STENCILMASK, STENCILWRITEMASK
          || key = 60L                   // TEXTUREFACTOR
          || key = 162L                  // MULTISAMPLEMASK

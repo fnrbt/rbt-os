@@ -9,7 +9,7 @@ HRESULT D3d9Send(const UINT *data, UINT byteCount);
 // Called when a resource gains its first external reference (TRUE) or loses its
 // last (FALSE). Dropping the last device reference may call TexShutdown.
 ULONG D3d9DeviceRef(BOOL add);
-// Called after a successful SetRenderTarget with the size of the bound surface, to
+// Called after a successful SetRenderTarget(0) with the size of the bound surface, to
 // reset the viewport. Not called by TexReset or TexShutdown.
 void D3d9TargetChanged(UINT width, UINT height);
 // Whether the device was created with D3DCREATE_PUREDEVICE. GetSamplerState then
@@ -32,7 +32,11 @@ void TexShutdown(void);
 // Current targets. View 0 is the device's own target; depth UINT64_MAX is none.
 // The size is that of both targets: RGCS requires exact equality, so a depth
 // surface that is larger or smaller than the color target is D3DERR_INVALIDCALL.
+// So is a render target 1 that is target 0 itself or differs from it in size or format:
+// SetRenderTarget accepts these, since applications change the targets one by one.
 HRESULT TexTargets(UINT64 *colorView, UINT64 *depthView, UINT *width, UINT *height);
+// Render target 1, after TexTargets has succeeded. UINT64_MAX is none.
+HRESULT TexSecondTarget(UINT64 *view);
 // Format of the bound depth surface, implicit or not; D3DFMT_UNKNOWN if there is none.
 HRESULT TexDepthFormat(D3DFORMAT *format);
 // Format of the bound color target, implicit or not; D3DFMT_UNKNOWN if there is none.

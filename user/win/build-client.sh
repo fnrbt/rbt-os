@@ -106,7 +106,7 @@ if [[ -n $engine ]]; then
 
     # Further guest programs, one per d3d9/tests/NAME.c. A native run of some other
     # source needs none of them, and must work while they are being written.
-    fixtures=(multipass hdr coverage texel-centres fixed-transform)
+    fixtures=(multipass hdr mrt coverage texel-centres fixed-transform)
     if [[ ${D3D9_NATIVE_TEST:-} == 1 && -n ${D3D9_NATIVE_SOURCE:-} ]]; then fixtures=(); fi
     for fixture in "${fixtures[@]}"; do
         [[ -f d3d9/tests/$fixture.c ]] ||

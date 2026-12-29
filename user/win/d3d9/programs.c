@@ -24,7 +24,7 @@ enum { KindVertexShader = 1, KindPixelShader = 2, KindDeclaration = 3, KindQuery
 
 static struct Object {
     const void *vtable;
-    int64_t refs, bound, kind, offset, length, inputs, outputs, samplers, constants, count, reserved;
+    int64_t refs, bound, kind, offset, length, inputs, outputs, samplers, constants, count, colors;
     uint32_t semantics[16];
 } objects[MaxObjects];
 static _Alignas(16) BYTE arena[ArenaBytes]; // Shader code and declarations
@@ -65,6 +65,7 @@ static struct State {
 AT(struct Object, kind, 24);
 AT(struct Object, inputs, 48);
 AT(struct Object, count, 80);
+AT(struct Object, colors, 88);
 AT(struct Object, semantics, 96);
 _Static_assert(sizeof(struct Object) == 160, "objects");
 AT(struct State, iids, 32);
@@ -94,7 +95,8 @@ AT(D3DVERTEXELEMENT9, Usage, 6);
 _Static_assert(sizeof(D3DVERTEXELEMENT9) == 8, "vertex elements");
 AT(struct ProgramPacket, vertices, 48);
 AT(struct ProgramPacket, inputLocations, 80);
-_Static_assert(sizeof(struct ProgramPacket) == 112, "packet");
+AT(struct ProgramPacket, colorMask, 112);
+_Static_assert(sizeof(struct ProgramPacket) == 120, "packet");
 
 #define P(pointer) ((int64_t)(uintptr_t)(pointer))
 #define U(value) ((int64_t)(uint32_t)(value))

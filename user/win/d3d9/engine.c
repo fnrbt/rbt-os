@@ -40,6 +40,7 @@ static struct Engine {
     uint32_t plainCode[8];
     uint32_t transformCode[34], plainTransformCode[25];
     uint32_t colorFormat;
+    int64_t targetSecond, passSecond;
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
     // Shader model 3 for textured fixed-function draws. Opcodes carry their operand
@@ -123,20 +124,23 @@ AT(struct Engine, view, 232);
 AT(struct Engine, views, 256);
 AT(struct Engine, samplers, 384);
 AT(struct Engine, packet, 512);
-AT(struct Engine, quad, 624);
-AT(struct Engine, stages, 816);
-AT(struct Engine, combine, 1872);
-AT(struct Engine, locations, 1880);
-AT(struct Engine, vertexCode, 1896);
-AT(struct Engine, pixelCode, 2012);
-AT(struct Engine, depthFormat, 2104);
-AT(struct Engine, scissor, 2108);
-AT(struct Engine, clip, 2124);
-AT(struct Engine, plainCode, 2140);
-AT(struct Engine, transformCode, 2172);
-AT(struct Engine, plainTransformCode, 2308);
-AT(struct Engine, colorFormat, 2408);
-_Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_D24S8 == 75 &&
+AT(struct Engine, quad, 632);
+AT(struct Engine, stages, 824);
+AT(struct Engine, combine, 1880);
+AT(struct Engine, locations, 1888);
+AT(struct Engine, vertexCode, 1904);
+AT(struct Engine, pixelCode, 2020);
+AT(struct Engine, depthFormat, 2112);
+AT(struct Engine, scissor, 2116);
+AT(struct Engine, clip, 2132);
+AT(struct Engine, plainCode, 2148);
+AT(struct Engine, transformCode, 2180);
+AT(struct Engine, plainTransformCode, 2316);
+AT(struct Engine, colorFormat, 2416);
+AT(struct Engine, targetSecond, 2424);
+AT(struct Engine, passSecond, 2432);
+_Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
+_Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");
 _Static_assert(sizeof(RECT) == sizeof engine.scissor && offsetof(RECT, top) == 4 && offsetof(RECT, right) == 8 &&
                offsetof(RECT, bottom) == 12, "RECT");
@@ -161,7 +165,8 @@ AT(struct ProgramPacket, inputLocations, 80);
 AT(struct ProgramPacket, samplerMask, 88);
 AT(struct ProgramPacket, vsConstantUsed, 96);
 AT(struct ProgramPacket, psConstantUsed, 104);
-_Static_assert(sizeof(struct ProgramPacket) == 112, "struct ProgramPacket");
+AT(struct ProgramPacket, colorMask, 112);
+_Static_assert(sizeof(struct ProgramPacket) == 120, "struct ProgramPacket");
 
 #define E ((int64_t)(uintptr_t)&engine)
 
@@ -193,6 +198,8 @@ int64_t EngineTargets(int64_t color, int64_t depth, int64_t width, int64_t heigh
     return TexTargets((UINT64 *)(uintptr_t)color, (UINT64 *)(uintptr_t)depth,
                       (UINT *)(uintptr_t)width, (UINT *)(uintptr_t)height);
 }
+
+int64_t EngineSecondTarget(int64_t view) { return TexSecondTarget((UINT64 *)(uintptr_t)view); }
 
 int64_t EnginePrepare(int64_t stage, int64_t view, int64_t sampler)
 {

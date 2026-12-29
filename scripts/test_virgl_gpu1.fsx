@@ -1,208 +1,21 @@
-// Requires Rbt.Gpu.Core, Render, Frontends and Gles3 (Debug) and libvirglrenderer.so.1. No VM required.
+// Requires Rbt.Gpu.Frontends and Gles3 (Debug), and what VirglHost.fsx lists. No VM required.
 // EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 dotnet fsi --exec scripts/test_virgl_gpu1.fsx
-#r "../../rbt-gpu/src/Core/bin/Debug/net10.0/Rbt.Gpu.Core.dll"
-#r "../../rbt-gpu/src/Render/bin/Debug/net10.0/Rbt.Gpu.Render.dll"
+#load "VirglHost.fsx"
 #r "../../rbt-gpu/src/Frontends/bin/Debug/net10.0/Rbt.Gpu.Frontends.dll"
 #r "../../rbt-gpu/src/Gles3/bin/Debug/net10.0/Rbt.Gpu.Gles3.dll"
-#load "../../rbt-gpu/src/Backends/Virgl.fs"
-#load "../../rbt-gpu/src/Backends/VirglDevice.fs"
-#load "../../rbt-gpu/src/Backends/VirglGpu1.fs"
 #load "../../rbt-gpu/tests/ColorPassFixture.fs"
 #load "../../rbt-gpu/tests/RenderFrontends.fs"
 #load "../../rbt-gpu/tests/RenderFrontendsStream.fs"
-#load "../services/graphics/gpu_render_seam.fs"
 
 open System
-open System.Runtime.InteropServices
 open Gpu.Ir
 open GpuRenderSeam
 open Rbt.Gpu.Device
 open Rbt.Gpu.Render
 open Rbt.Gpu.Virgl
 open Rbt.Gpu.VirglGpu1
+open VirglHost
 
-[<Literal>]
-let lib = "libvirglrenderer.so.1"
-[<DllImport(lib)>]
-extern int virgl_renderer_init(nativeint cookie, int flags, nativeint callbacks)
-[<DllImport(lib)>]
-extern void virgl_renderer_cleanup(nativeint cookie)
-[<DllImport("libGL.so.1")>]
-extern nativeint glGetString(uint32 name)
-[<DllImport(lib)>]
-extern int virgl_renderer_context_create(int id, int length, string name)
-[<DllImport(lib)>]
-extern void virgl_renderer_context_destroy(int id)
-[<DllImport(lib)>]
-extern int virgl_renderer_resource_create(int[] args, nativeint iov, int count)
-[<DllImport(lib)>]
-extern void virgl_renderer_resource_unref(int id)
-[<DllImport(lib)>]
-extern void virgl_renderer_ctx_attach_resource(int ctx, int id)
-[<DllImport(lib)>]
-extern int virgl_renderer_submit_cmd(int[] words, int context, int length)
-[<DllImport(lib)>]
-extern int virgl_renderer_transfer_write_iov(int id, int ctx, int level, int stride, int layer, int[] box, int64 offset, nativeint[] iov, int count)
-[<DllImport(lib)>]
-extern int virgl_renderer_transfer_read_iov(int id, int ctx, int level, int stride, int layer, int[] box, int64 offset, nativeint[] iov, int count)
-
-let check label status = if status <> 0 then failwithf "%s: %d" label status
-
-// Every resource read back to the CPU, in order.
-let reads = ResizeArray<int>()
-let transfer write context id width height (data: byte[]) =
-    let pin = GCHandle.Alloc(data, GCHandleType.Pinned)
-    try
-        let box = [|0;0;0;width;height;1|]
-        let iov = [|pin.AddrOfPinnedObject(); nativeint data.Length|]
-        let stride = data.Length / height
-        if write then virgl_renderer_transfer_write_iov(id, context, 0, stride, data.Length, box, 0L, iov, 1) |> check "upload"
-        else
-            reads.Add id
-            virgl_renderer_transfer_read_iov(id, context, 0, stride, data.Length, box, 0L, iov, 1) |> check "readback"
-    finally pin.Free()
-
-// Device resource IDs are never reused. The presentation test's desktop is 100.
-let mutable lastDeviceId = 100
-let newDeviceId () =
-    lastDeviceId <- lastDeviceId + 1
-    lastDeviceId
-
-// The driver's own table of persistent textures, which outlive the context of
-// the submission that creates them, for one worker.
-let seam = renderTableCreate 1
-renderGrantCache seam 0 |> check "grant persistent textures"
-let livePersistent () = renderCacheLive seam 0
-// Submissions that reached the driver, whether or not it accepted them.
-let mutable submissions = 0
-let mutable rendererReported = false
-
-// Use the production OS resource policy and command rewriter before asking
-// virglrenderer to execute the actual packet, including uploads and readback.
-// Without a readback array, a nonnegative index keeps that resource alive after
-// its context is destroyed and returns its ID, as the guest driver does for
-// image submissions. Otherwise the result is zero.
-let submitNative (desc: uint32[]) (stream: uint32[]) (uploads: byte[][]) index (result: byte[] option) =
-    submissions <- submissions + 1
-    let count = uploads.Length
-    let word i k = int desc.[9*i+k]
-    if desc.Length <> 9*count then failwith "invalid resource count"
-    let resources =
-        Array.init count (fun i ->
-            { ClientResId = word i 0; Target = word i 1; Format = word i 2; Bind = word i 3; Width = word i 4; Height = word i 5
-              ByteSize = word i 6; UploadOffset = word i 7; UploadBytes = word i 8 } : RenderUser3dResource)
-    // Uploads are packed in order. The seam checks everything else.
-    let mutable offset = 0
-    for i = 0 to count-1 do
-        let r = resources.[i]
-        if r.UploadBytes <> uploads.[i].Length || (r.UploadOffset >= 0 && r.UploadOffset <> offset) then failwith "invalid upload span"
-        offset <- offset + r.UploadBytes
-    let retains = result.IsNone && index >= 0
-    let struct (planned, _) =
-        renderPlanUser3d seam 0 resources (int64 offset) (if retains then -1 else index) (if retains then index else -1) (Array.create count -1)
-    planned |> check "OS submission plan"
-
-    let known = resources |> Array.map (fun r -> renderCacheDevice seam 0 (renderCacheKey r))
-    // Persistent textures that this submission creates.
-    let fresh = Array.init count (fun i -> renderCacheKey resources.[i] <> 0 && known.[i] = 0)
-    let deviceIds = known |> Array.map (fun id -> if id <> 0 then id else newDeviceId ())
-    let commands = Array.zeroCreate stream.Length
-    renderValidateAndRewriteStream (Array.map int stream) resources deviceIds commands |> check "OS packet validation"
-    virgl_renderer_context_create(1, 3, "RBT") |> check "create context"
-    let transfer write i data = transfer write 1 deviceIds.[i] (word i 4) (word i 5) data
-    // Everything created here is destroyed again, unless the call succeeds and
-    // the resource is persistent or the image output.
-    let created = ResizeArray<int>()
-    let mutable retained = 0
-    try
-        for i = 0 to count-1 do
-            let r = resources.[i]
-            let id = deviceIds.[i]
-            if known.[i] = 0 then
-                // As in the driver, the compositor can sample an image output.
-                let bind = if retains && i = index then r.Bind ||| RENDER_BIND_SAMPLER_VIEW else r.Bind
-                let args = [| id; r.Target; renderVirglFormat r.Format; bind; r.Width; r.Height; 1;1;0;0;0 |]
-                virgl_renderer_resource_create(args, 0n, 0) |> check "create resource"
-                created.Add id
-            virgl_renderer_ctx_attach_resource(1, id)
-            if uploads.[i].Length > 0 then transfer true i uploads.[i]
-        // The driver zeroes every new texture that outlives this submission.
-        for i = 0 to count-1 do
-            if fresh.[i] || (retains && i = index) then
-                let clear = renderInitialClear deviceIds.[i] resources.[i].Format
-                virgl_renderer_submit_cmd(clear, 1, clear.Length) |> check "initial clear"
-        virgl_renderer_submit_cmd(commands, 1, commands.Length) |> check "submit"
-        // Report the renderer of virglrenderer's current context, not the
-        // system default. Hardware proof runs can require a specific renderer.
-        let renderer = Marshal.PtrToStringAnsi(glGetString(0x1F01u))
-        if not rendererReported then
-            rendererReported <- true
-            printfn "VirGL renderer: %s" renderer
-        let expected = Environment.GetEnvironmentVariable("VIRGL_REQUIRE_RENDERER")
-        if not (String.IsNullOrEmpty expected) && (isNull renderer || not (renderer.Contains(expected, StringComparison.OrdinalIgnoreCase))) then
-            failwithf "Expected renderer containing %s" expected
-        match result with
-        | Some pixels -> transfer false index pixels
-        | _ -> ()
-        if retains then
-            retained <- deviceIds.[index]
-            created.Remove retained |> ignore
-        for i = 0 to count-1 do
-            if fresh.[i] then
-                renderCacheCommit seam 0 resources.[i] deviceIds.[i] |> check "commit persistent texture"
-                created.Remove deviceIds.[i] |> ignore
-    finally
-        virgl_renderer_context_destroy(1)
-        for id in created do virgl_renderer_resource_unref id
-    retained
-
-let submit = Gpu1Submit(fun desc stream uploads rbIndex result ->
-    submitNative desc stream uploads rbIndex (Some result) |> ignore)
-
-// Ticket -> retained resource.
-let images = System.Collections.Generic.Dictionary<int, int>()
-let submitImage = Gpu1SubmitImage(fun desc stream uploads index ->
-    let id = submitNative desc stream uploads index Option.None
-    if index < 0 then 0
-    else
-        let ticket = 1001 + images.Count
-        images.Add(ticket, id)
-        ticket)
-
-// Set to make the driver refuse the next release, leaving the texture intact.
-let mutable refuseRelease = false
-let mutable refusedKey = 0u
-let releaseTexture = Gpu1ReleaseTexture(fun key ->
-    if refuseRelease then
-        refuseRelease <- false
-        refusedKey <- key
-        RENDER_ERR_FENCE_BUSY
-    else renderCacheRelease seam 0 (int key) (fun id -> virgl_renderer_resource_unref id))
-
-let callbacks = GCHandle.Alloc([|1n;0n;0n;0n;0n|], GCHandleType.Pinned)
-
-// EGL contexts are thread-affine, and submissions arrive on the ring's worker.
-// Gpu/1 keeps no renderer state between calls, so each call owns the renderer.
-let submitOnWorker = Gpu1Submit(fun desc stream uploads rbIndex result ->
-    virgl_renderer_init(1n,9,callbacks.AddrOfPinnedObject()) |> check "renderer init"
-    try submit.Invoke(desc, stream, uploads, rbIndex, result)
-    finally virgl_renderer_cleanup(1n))
-
-/// Run an image-mode test in one renderer session, on this thread. Every device
-/// must have released its persistent textures by the end of the test.
-let withRenderer test =
-    reads.Clear()
-    virgl_renderer_init(1n,9,callbacks.AddrOfPinnedObject()) |> check "renderer init"
-    try
-        test ()
-        if livePersistent () <> 0 then failwithf "%d persistent textures were not released" (livePersistent ())
-    finally
-        for id in images.Values do virgl_renderer_resource_unref id
-        images.Clear()
-        renderCacheDrop seam 0 (fun id -> virgl_renderer_resource_unref id) |> ignore
-        virgl_renderer_cleanup(1n)
-
-let unwrap = function Ok x -> x | Error e -> failwith e
 let render (dev: IGpuDevice) =
     ColorPassFixture.run dev
     let f4 = Vec(F32,4)
@@ -635,6 +448,40 @@ type Scene(format: TextureFormat, width: int, height: int, depthFormat: TextureF
             { View=depthView; DepthLoadOp=load depth.IsSome; DepthStoreOp=StoreOp.Store; DepthClearValue=defaultArg depth 0.f
               StencilLoadOp=load stencil.IsSome; StencilStoreOp=StoreOp.Store; StencilClearValue=defaultArg stencil 0u }
         record view clear (Some depthStencil) draws
+    /// A pipeline for these targets, whose shader writes its color to target 0, and the
+    /// same with red, green and blue replaced by green, blue and red to target 1.
+    member _.PairPipeline(targets: ColorTargetState[]) =
+        let scalar = Scalar F32
+        let kernel : Kernel =
+            { Name="main"; Stage=Stage.Fragment; Inputs=[{ Index=0; Name="attribute"; Ty=f4 }]
+              Outputs=[{ Index=0; Name="first"; Ty=f4 }; { Index=1; Name="second"; Ty=f4 }]
+              Uniforms=[]; Textures=[]; Buffers=[]; SharedBytes=0; NextId=7
+              Body={ Instrs=[Instr.LoadInput(1,f4,0); Instr.Extract(2,scalar,1,0); Instr.Extract(3,scalar,1,1)
+                             Instr.Extract(4,scalar,1,2); Instr.Extract(5,scalar,1,3); Instr.Compose(6,f4,[3;4;2;5])
+                             Instr.StoreOutput(0,1); Instr.StoreOutput(1,6); Instr.Return] } }
+        let fs = gpu.CreateShaderModule { Label="pair"; Source=IrKernel kernel } |> unwrap
+        gpu.CreateRenderPipeline {
+            Label="pair"; VertexShader=solidVs; FragmentShader=Some fs; VertexEntryPoint="main"; FragmentEntryPoint="main"; BindGroupLayouts=[||]
+            VertexBuffers=[|{ ArrayStride=32UL; StepMode=VertexStepMode.Vertex
+                              Attributes=[|{ ShaderLocation=0u; Format=VertexFormat.Float32x4; Offset=0UL }
+                                           { ShaderLocation=1u; Format=VertexFormat.Float32x4; Offset=16UL }|] }|]
+            Targets=targets
+            Primitive={ Topology=TriangleList; FrontFace=FrontFace.CCW; CullMode=CullMode.None }
+            DepthStencil=Option.None }
+    member _.DrawWith pipe vertices = draw pipe Option.None vertices
+    /// One render pass with several color targets, each cleared to a color or, for
+    /// None, loaded.
+    member _.ManyPass(targets: (GpuTextureView * (int*int*int) option) list, draws: (IGpuRenderPass -> unit) list) =
+        fun (enc: IGpuCommandEncoder) ->
+            let attach (view: GpuTextureView, clear: (int*int*int) option) : RenderPassColorAttachment =
+                let r, g, b = defaultArg clear black
+                { View=view; LoadOp=(if clear.IsSome then LoadOp.Clear else LoadOp.Load); StoreOp=StoreOp.Store
+                  ClearValue={ R=float32 r; G=float32 g; B=float32 b; A=1.f } }
+            let pass = enc.BeginRenderPass {
+                Label="many"; DepthStencilAttachment=Option.None
+                ColorAttachments=targets |> List.map attach |> Array.ofList }
+            for draw in draws do draw pass
+            pass.End()
     /// Record all passes into one submission.
     member _.Submit(passes: (IGpuCommandEncoder -> unit) list) =
         let enc = gpu.CreateCommandEncoder()
@@ -1038,6 +885,101 @@ let explicitReadback format = withRenderer (fun () ->
     s.Expect("export after readback and clear", cleared, fun _ _ -> green)
     printfn "PASS: Gpu/1 %A explicit readback: full, cropped, padded, after export, load and clear" format)
 
+// Two color targets of one pass: different outputs, separate clears and loads across
+// submissions, and shared blending, checked in all four channels of both. What Gpu/1
+// or VirGL state cannot express must be refused before it reaches the driver.
+let twoTargets format = withRenderer (fun () ->
+    let width, height = 8, 6
+    let s = Scene(format,width,height,Depth32Float,Gpu1Transport(submitImage, submit, releaseTexture))
+    let usage = attachment ||| TextureUsage.CopySrc ||| TextureUsage.TextureBinding
+    let first, firstView = s.Texture(format,usage)
+    let second, secondView = s.Texture(format,usage)
+    let _, thirdView = s.Texture(format,usage)
+
+    let expect label texture (pixelAt: int -> int -> int*int*int*int) =
+        let bytes = Array.zeroCreate<byte> (width*height*4)
+        let buffer = s.Gpu.CreateBuffer { Label="readback"; Size=uint64 bytes.Length; Usage=BufferUsage.CopyDst }
+        let record (enc: IGpuCommandEncoder) =
+            enc.CopyTextureToBuffer(texture,0u,0u,uint32 width,uint32 height,buffer,0UL,uint32 (width*4))
+        s.Submit [record]
+        s.Gpu.ReadBuffer(buffer,0UL,bytes)
+        s.Gpu.DestroyBuffer buffer
+        for y = 0 to height-1 do
+            for x = 0 to width-1 do
+                let at i = int bytes.[(y*width+x)*4 + i]
+                let actual = if format = BGRA8Unorm then at 2, at 1, at 0, at 3 else at 0, at 1, at 2, at 3
+                let wanted = pixelAt x y
+                if actual <> wanted then failwithf "%s, %A (%d,%d): expected %A, got %A" label format x y wanted actual
+
+    let target : ColorTargetState = { Format=format; WriteMask=ColorWriteMask.All; Blend=Option.None }
+    let add = { SrcFactor=BlendFactor.One; DstFactor=BlendFactor.One; Operation=BlendOperation.Add }
+    let adding = { target with Blend=Some { Color=add; Alpha=add } }
+    let replace = s.PairPipeline [|target; target|] |> unwrap
+    let sum = s.PairPipeline [|adding; adding|] |> unwrap
+    let refused label targets =
+        match s.PairPipeline targets with
+        | Ok _ -> failwithf "Accepted %s" label
+        | Error (e: string) -> if not (e.Contains "must share") then failwithf "%s: %s" label e
+    refused "unequal blending" [|target; adding|]
+    refused "unequal write masks" [|target; { target with WriteMask=ColorWriteMask.Red }|]
+
+    let quad pipe (rect, (r, g, b, a)) =
+        let rgba = [|r; g; b; a|] |> Array.map (fun c -> float32 c / 255.f)
+        s.DrawWith pipe (s.Quad rect 0.f (fun _ _ -> rgba))
+    let inside (x0, y0, x1, y1) x y = x >= x0 && x < x1 && y >= y0 && y < y1
+    let rotate (r, g, b, a) : int*int*int*int = g, b, r, a
+    let rectA, colorA = (1,1,4,3), (200,30,60,64)
+    let rectB, colorB = (3,2,7,5), (20,180,90,128)
+
+    // Each target has its own clear color and output.
+    s.Submit [s.ManyPass([firstView, Some blue; secondView, Some green], [quad replace (rectA, colorA)])]
+    let first1 x y = if inside rectA x y then colorA else 0,0,255,255
+    expect "first target" first first1
+    expect "second target" second (fun x y -> if inside rectA x y then rotate colorA else 0,255,0,255)
+
+    // Load one and clear the other, then the reverse without drawing.
+    s.Submit [s.ManyPass([firstView, Option.None; secondView, Some red], [quad replace (rectB, colorB)])]
+    let first2 x y = if inside rectB x y then colorB else first1 x y
+    let second2 x y = if inside rectB x y then rotate colorB else 255,0,0,255
+    expect "loaded first target" first first2
+    expect "cleared second target" second second2
+    s.Submit [s.ManyPass([firstView, Some black; secondView, Option.None], [])]
+    expect "cleared first target" first (fun _ _ -> 0,0,0,255)
+    expect "loaded second target" second second2
+
+    // Both blend, although VirGL gets only one blend state.
+    let amount = 5, 6, 7, 8
+    s.Submit [s.ManyPass([firstView, Option.None; secondView, Option.None], [quad sum ((0,0,width,height), amount)])]
+    let plus (r, g, b, a) (r', g', b', a') = min 255 (r+r'), min 255 (g+g'), min 255 (b+b'), min 255 (a+a')
+    expect "blended first target" first (fun _ _ -> plus (0,0,0,255) amount)
+    let second3 x y = plus (second2 x y) (rotate amount)
+    expect "blended second target" second second3
+
+    let unsent label reason action =
+        let count = submissions
+        rejects label reason action
+        if submissions <> count then failwithf "%s reached the driver" label
+    let load view : GpuTextureView * (int*int*int) option = view, Option.None
+    unsent "one texture as both targets" "distinct textures" (fun () ->
+        s.Submit [s.ManyPass([load firstView; load firstView], [quad replace (rectA, colorA)])])
+    unsent "three targets" "at most two color attachments" (fun () ->
+        s.Submit [s.ManyPass([load firstView; load secondView; load thirdView], [quad replace (rectA, colorA)])])
+    for label, view in ["first", firstView; "second", secondView] do
+        unsent ("sampling the " + label + " target") "cannot sample a bound attachment" (fun () ->
+            s.Submit [s.ManyPass([load firstView; load secondView], [s.Textured view (s.Quad rectA 0.f upright)])])
+    // The refusals changed nothing, and later work is unaffected.
+    expect "first target after refusals" first (fun _ _ -> plus (0,0,0,255) amount)
+    expect "second target after refusals" second second3
+    s.Dispose()
+
+    // Outside image mode there is one readback, and so one target.
+    let direct = Scene(format,width,height,Depth32Float,Gpu1Transport(submit))
+    let _, viewA = direct.Texture(format,attachment)
+    let _, viewB = direct.Texture(format,attachment)
+    unsent "two targets outside image mode" "requires one color attachment" (fun () ->
+        direct.Submit [direct.ManyPass([load viewA; load viewB], [])])
+    printfn "PASS: Gpu/1 %A two color targets: outputs, separate clears and loads, shared blending, refusals" format)
+
 // 1200 quads with 225 KiB of vertex data, more than the old 64 KiB limit.
 let largeScene format = withRenderer (fun () ->
     let width, height, cell = 800, 600, 20
@@ -1417,6 +1359,7 @@ try
         renderToTexture format
         uploads format
         explicitReadback format
+        twoTargets format
         largeScene format
         fractionalViewports format
         uniformBounds format

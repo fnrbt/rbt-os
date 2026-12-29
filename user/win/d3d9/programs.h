@@ -60,6 +60,7 @@ struct ProgramPacket {
     uint64_t inputCount, inputLocations; // uint32_t[inputCount]: ascending v registers
     uint64_t samplerMask; // Samplers that the pixel shader declares
     uint64_t vsConstantUsed, psConstantUsed; // Reads a c register that it does not define
+    uint64_t colorMask; // Color outputs that the pixel shader writes: 1 for oC0, 3 for oC0 and oC1
 };
 
 // Unbind shaders, declaration and streams 1 to 15, and zero the constants.

@@ -121,7 +121,9 @@ static const D3DCAPS9 caps = {
     .PresentationIntervals = D3DPRESENT_INTERVAL_IMMEDIATE,
 #ifdef D3D9_ENGINE
     // No shader version is claimed. Shader model 3 objects can be created, but parts of
-    // the model are missing: vertex textures, integer constants, multiple targets.
+    // the model are missing: vertex textures, integer constants, more than two targets.
+    // Two targets need the same size and format, and share the blending states and
+    // COLORWRITEENABLE: none of the MRT bits of PrimitiveMiscCaps is claimed.
     // Neither are cube maps, mipmaps or lighting. The fixed-function pipeline has one
     // texture stage, which can use any of a vertex's eight coordinate sets.
     .VertexShaderVersion = D3DVS_VERSION(0, 0), .PixelShaderVersion = D3DPS_VERSION(0, 0),
@@ -144,11 +146,11 @@ static const D3DCAPS9 caps = {
     .DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N |
                  D3DDTCAPS_USHORT2N | D3DDTCAPS_USHORT4N | D3DDTCAPS_UDEC3 | D3DDTCAPS_DEC3N |
                  D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4,
-    .MaxPrimitiveCount = 0xfffff, .MaxStreams = 16,
+    .MaxPrimitiveCount = 0xfffff, .MaxStreams = 16, .NumSimultaneousRTs = 2,
     .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET,
 #else
     .DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX,
-    .MaxPrimitiveCount = GpuVertexBytes / 96, .MaxStreams = 1,
+    .MaxPrimitiveCount = GpuVertexBytes / 96, .MaxStreams = 1, .NumSimultaneousRTs = 1,
     .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET,
     .RasterCaps = D3DPRASTERCAPS_ZTEST,
 #endif
@@ -164,7 +166,7 @@ static const D3DCAPS9 caps = {
                      D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR | D3DPBLENDCAPS_INVDESTCOLOR,
     .ShadeCaps = D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_ALPHAGOURAUDBLEND,
     .MaxVertexIndex = 0xfffff, .MaxStreamStride = 2048,
-    .NumberOfAdaptersInGroup = 1, .NumSimultaneousRTs = 1
+    .NumberOfAdaptersInGroup = 1
 };
 
 // Everything D3d9.fs keeps between calls. Its field literals are these offsets.

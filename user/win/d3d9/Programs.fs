@@ -147,6 +147,9 @@ let OConstants = 72L
 /// Shader: number of v registers. Declaration: number of elements. Query: issued.
 [<Literal>]
 let OCount = 80L
+/// Pixel shader: written oC registers
+[<Literal>]
+let OColors = 88L
 /// u32[16]: usage | usage index << 8 of each v register of a vertex shader
 [<Literal>]
 let OSemantics = 96L
@@ -401,7 +404,10 @@ let checkDestination (o: int64) (pixel: bool) (op: int64) (token: int64) : int =
     elif op = 65L then accept (kind = 1L && n < 10L && not relative && hasBit (o + OInputs) n)
     elif pixel then
         if relative then InvalidCall
-        elif kind = 8L && n < 4L then (if n = 0L then Ok else NotAvailable) // There is one render target.
+        elif kind = 8L && n < 2L then
+            setBit (o + OColors) n
+            Ok
+        elif kind = 8L && n < 4L then NotAvailable // There are two render targets.
         else accept (kind = 9L && n = 0L)
     else accept (kind = 6L && n < 12L && hasBit (o + OOutputs) n)
 
@@ -572,7 +578,10 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
                         at <- at + size
         put o OLength at
         // Without inputs there would be no vertices to submit.
-        if result = Ok && not pixel && get o OCount = 0L then NotAvailable else result
+        if result = Ok && not pixel && get o OCount = 0L then NotAvailable
+        // Both targets are attached for oC1, and target 0 must not become undefined.
+        elif result = Ok && get o OColors = 2L then NotAvailable
+        else result
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramCreateShader")>]
 let programCreateShader (p: int64) (kind: int64) (code: int64) (out: int64) : int =
@@ -1004,6 +1013,7 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 88L (get pixelShader OSamplers)
     put out 96L (get vertexShader OConstants)
     put out 104L (get pixelShader OConstants)
+    put out 112L (get pixelShader OColors)
 
 /// Validate the draw in PDrawType .. PDrawOut and pack it. A rejected draw leaves the packet
 /// and all bindings as they were.
