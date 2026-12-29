@@ -10,10 +10,11 @@ let mutable private vgpuDevice : MmioBase = mmioOf 0L
 let mutable private vgpuNotify : MmioBase = mmioOf 0L
 let mutable private vgpuNotifyMul = 0
 let private vgpuQI = 4
-let private vgpuCmdBufPages = 19<pages>   // 64 KiB request buffer + 4 KiB each: response, lock, retained images
+let private vgpuCmdBufPages = 20<pages>   // 64 KiB request buffer + 4 KiB each: response, lock, retained images, contexts
 let private vgpuCmdRespOff = 65536<bytes>
 let private vgpuLockOff = 69632<bytes>
 let private vgpuExportOff = 73728<bytes>  // never part of a DMA descriptor
+let private vgpuContextOff = 77824<bytes> // nor is this
 let mutable private vgpuCmdBuf : KPtr = kptrNull
 let mutable private vgpuControlLive = false
 let mutable private vgpuVirgl = false
@@ -142,7 +143,10 @@ let private vgpuPrepare operation a b c d e f =
         let size = V.size hdr
         let flags = V.flags hdr
         let ctx = V.context hdr
-        let context = if operation = V.bind || operation = V.unbind then b else a
+        let context =
+            if operation = V.bind || operation = V.unbind then b
+            elif operation = V.submit || operation = V.upload || operation = V.readback then f
+            else a
         if not (V.permits operation hdr context) then
             vgpuFault () |> ignore
             0<bytes>
@@ -184,7 +188,7 @@ let private vgpuPrepare operation a b c d e f =
             elif op = 0x10c then
                 valid <- valid && id = V.blobId && second = 2 && kRd32 cmd 32<bytes> = 1 &&
                          kRd32 cmd 36<bytes> = 0 && kRd64 cmd 40<bytes> = 0L && kRd64 cmd 48<bytes> = 4096L
-            elif op = 0x207 && ctx = 1 then valid <- valid && id = a
+            elif operation = V.submit then valid <- valid && ctx = f && id = a
             elif op = 0x207 then
                 // This one fixed boot probe is the only driver-supplied render stream.
                 valid <- valid && id = 52 && kRd32 cmd 32<bytes> = 178 && kRd32 cmd 36<bytes> = 0 &&
@@ -525,18 +529,58 @@ let private vgpu3dResource id target format bind width height =
 let private vgpu3dContextResource op context id =
     vgpu3dFinish (vgpuPrepare op id context 0 0 0 0)
 
-let private vgpu3dBind id = vgpu3dContextResource V.bind 1 id
+let private vgpu3dBind context id = vgpu3dContextResource V.bind context id
+let private vgpu3dUnbind context id = vgpu3dContextResource V.unbind context id
 
-// Append only the validated and rewritten stream, never a client pointer.
-let private vgpu3dSubmit (words: int[]) =
-    if words.Length = 0 || words.Length > RENDER_MAX_SUBMIT_BYTES / 4 then false
+// The compositor's own context, kept across frames. It holds the desktop
+// resource and, during one draw, the images of that draw. Guarded by vgpuLock.
+let mutable private vgpuDesktopState = 0 // 0 = none, 1 = live, -1 = teardown failed: never reuse the ID
+let mutable private vgpuDesktopBound = 0 // desktop resource attached to it, 0 = none
+
+let private vgpuDesktopClose () =
+    if vgpuDesktopState = 1 then
+        if vgpuControlLive && vgpu3dDestroyContext V.desktopContext then
+            vgpuDesktopState <- 0
+            vgpuDesktopBound <- 0
+        else
+            vgpuDesktopState <- -1
+            vgpuVirgl <- false
+    vgpuDesktopState = 0
+
+// Before a desktop resource is released: its ID will name another resource
+// after the next resize. False = still attached, so keep the resource.
+let private vgpuDesktopDetach resource =
+    if vgpuDesktopBound <> resource then true
+    elif vgpuDesktopState = 1 && vgpu3dUnbind V.desktopContext resource then
+        vgpuDesktopBound <- 0
+        true
+    else vgpuDesktopClose ()
+
+// One fenced SUBMIT_3D of `count` words from `start`. Append only the validated and
+// rewritten stream, never a client pointer.
+let private vgpu3dSubmitSlice context (words: int[]) (start: int) (count: int) =
+    if start < 0 || count < 1 || count > RENDER_MAX_SUBMIT_BYTES / 4 || start > words.Length - count then false
     else
-        let prefix = vgpuPrepare V.submit (words.Length * 4) 0 0 0 0 0
+        let prefix = vgpuPrepare V.submit (count * 4) 0 0 0 0 context
         if prefix = 0<bytes> then false
         else
-            for i = 0 to words.Length - 1 do
-                kWr32 vgpuCmdBuf (prefix + i * 4<bytes>) words.[i]
-            vgpu3dFinish (prefix + words.Length * 4<bytes>)
+            for i = 0 to count - 1 do
+                kWr32 vgpuCmdBuf (prefix + i * 4<bytes>) words.[start + i]
+            vgpu3dFinish (prefix + count * 4<bytes>)
+
+let private vgpu3dSubmit context (words: int[]) = vgpu3dSubmitSlice context words 0 words.Length
+
+// A stream that renderPrepareReplay may have made longer than one command. Each slice
+// has completed before the next is sent, and none follows a failed one: the caller
+// must then destroy the context.
+let private vgpu3dSubmitStream context (words: int[]) =
+    let mutable at = 0
+    let mutable good = words.Length > 0
+    while good && at < words.Length do
+        let count = renderNextSlice words at
+        good <- vgpu3dSubmitSlice context words at count // refuses a count of 0
+        at <- at + count
+    good
 
 // VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, VIRTIO_GPU_SHM_ID_HOST_VISIBLE.
 // Size BARs before enabling the queue. Map only the first page and only
@@ -636,8 +680,8 @@ let private vgpuDiscover features window =
             putx32 vgpuVenusVersion
             nl ()
 
-let private vgpu3dTransferBox op id target w h byteSize =
-    vgpu3dFinish (vgpuPrepare op id target w h byteSize 0)
+let private vgpu3dTransferBox op context id target w h byteSize =
+    vgpu3dFinish (vgpuPrepare op id target w h byteSize context)
 
 let private vgpuCopyGrant upload buf start staging (bytes: int<bytes>) =
     let mutable pos = 0
@@ -660,13 +704,19 @@ let private vgpuCacheSlots = 248                       // to the end of the page
 
 let private vgpuCacheRec i = kAdd vgpuCmdBuf (vgpuCacheOff + i * 8<bytes>)
 
-let private vgpuCacheFind (id: int) =
+// Device IDs are issued in sequence, so probing from the ID's own slot usually
+// hits at once. Only a miss reads the whole table.
+let private vgpuCacheSeek (id: int) (wanted: int) =
     let mutable found = -1
-    let mutable i = 0
-    while i < vgpuCacheSlots && found < 0 do
-        if kRd32 (vgpuCacheRec i) 0<bytes> = id then found <- i
-        i <- i + 1
+    let mutable i = id % vgpuCacheSlots
+    let mutable left = vgpuCacheSlots
+    while left > 0 && found < 0 do
+        if kRd32 (vgpuCacheRec i) 0<bytes> = wanted then found <- i
+        i <- if i + 1 = vgpuCacheSlots then 0 else i + 1
+        left <- left - 1
     found
+
+let private vgpuCacheFind (id: int) = if id > 0 then vgpuCacheSeek id id else -1
 
 let private vgpuCacheFree () =
     let mutable free = 0
@@ -674,9 +724,175 @@ let private vgpuCacheFree () =
         if kRd32 (vgpuCacheRec i) 0<bytes> = 0 then free <- free + 1
     free
 
+// Host contexts kept across the submissions of one granted render client. Raw
+// memory shared by all procs, in its own page; every change is under vgpuLock.
+//   record i, for context V.firstContext + i:
+//     0 state, 4 owner, 8 serial (i64)
+//   then one word per texture record above: the context it is attached to, or 0
+//   then one upload buffer record per context, described below
+// The client's table holds the ID and serial. A serial is issued once, so a
+// recycled ID, or a table from before a reset, cannot name another's context.
+let private vgpuContextFree = 0
+let private vgpuContextLive = 1
+let private vgpuContextRetired = 2   // revoked, not yet destroyed
+let private vgpuContextLost = -1     // teardown failed: never reuse the ID
+let mutable private vgpuContextSerial = 0L // survives a device reset
+let mutable private vgpuContextCount = 0   // records that are not free
+
+let private vgpuContextRec i = kAdd vgpuCmdBuf (vgpuContextOff + i * 16<bytes>)
+let private vgpuCacheContext i =
+    kAdd vgpuCmdBuf (vgpuContextOff + V.contextSlots * 16<bytes> + i * 4<bytes>)
+
+// Does this client still own the live context it names?
+let private vgpuContextValid (conn: RenderClientTable) =
+    let i = conn.ContextId - V.firstContext
+    if kIsNull vgpuCmdBuf || conn.ContextSerial <= 0L || i < 0 || i >= V.contextSlots then false
+    else
+        let r = vgpuContextRec i
+        kRd32 r 0<bytes> = vgpuContextLive && kRd32 r 4<bytes> = bufMe () &&
+        kRd64 r 8<bytes> = conn.ContextSerial
+
+// The ID of a free context, or 0.
+let private vgpuContextPick () =
+    let mutable found = 0
+    let mutable i = 0
+    while i < V.contextSlots && found = 0 do
+        if kRd32 (vgpuContextRec i) 0<bytes> = vgpuContextFree then found <- V.firstContext + i
+        i <- i + 1
+    found
+
+let private vgpuContextForget (conn: RenderClientTable) =
+    conn.ContextId <- 0
+    conn.ContextSerial <- 0L
+    conn.Replay <- renderEmptyReplay ()
+
+let private vgpuContextOpen (conn: RenderClientTable) id =
+    vgpuContextForget conn
+    if not (vgpu3dCreateContext id vgpuVirglInit) then false
+    else
+        vgpuContextSerial <- vgpuContextSerial + 1L
+        let r = vgpuContextRec (id - V.firstContext)
+        kWr32 r 4<bytes> (bufMe ())
+        kWr64 r 8<bytes> vgpuContextSerial
+        kWr32 r 0<bytes> vgpuContextLive
+        vgpuContextCount <- vgpuContextCount + 1
+        conn.ContextId <- id
+        conn.ContextSerial <- vgpuContextSerial
+        true
+
+// The vertex buffer a kept context reuses, with DMA pages of its own. It stays
+// attached to that context and is uploaded in full by each draw that uses it.
+//   record: 0 device ID (0 = none, -1 = release failed: its pages stay allocated),
+//           4 bytes, 8 bind mask, 16 backing, 24 context serial (i64)
+// The record owns the pages from the resource's creation until its confirmed unref.
+let private vgpuBufferOff = vgpuContextOff + V.contextSlots * 16<bytes> + vgpuCacheSlots * 4<bytes>
+let private vgpuBufferTotal = 16 * 1024 * 1024 // DMA bytes, over all contexts
+
+let private vgpuBufferRec context = kAdd vgpuCmdBuf (vgpuBufferOff + (context - V.firstContext) * 32<bytes>)
+let private vgpuBufferPages (bytes: int) = bytesToPagesCeil (int64 bytes * 1L<bytes>)
+
+// DMA bytes held for one context, including pages that could not be released.
+let private vgpuBufferHeld context =
+    let r = vgpuBufferRec context
+    if kRd32 r 0<bytes> = 0 then 0 else int (vgpuBufferPages (kRd32 r 4<bytes>)) * 4096
+
+// The submission's only backed resource, if that is a fully uploaded vertex
+// buffer, or -1. A readback has backing too, so there is none.
+let private vgpuBufferPick (resources: RenderUser3dResource[]) (sliceOff: int[]) =
+    let mutable found = -1
+    let mutable backed = 0
+    for i = 0 to resources.Length - 1 do
+        if sliceOff.[i] >= 0 then
+            backed <- backed + 1
+            found <- i
+    if backed <> 1 then -1
+    else
+        let r = resources.[found]
+        if r.Target = RENDER_TARGET_BUFFER && r.Bind &&& RENDER_BIND_VERTEX_BUFFER <> 0 &&
+           r.Width = r.ByteSize && r.UploadBytes = r.ByteSize && r.ByteSize <= RENDER_GPU1_MAX_BUFFER_BYTES then found
+        else -1
+
+// Does the client's valid context hold a buffer of exactly this shape?
+let private vgpuBufferMatches (conn: RenderClientTable) (r: RenderUser3dResource) =
+    let e = vgpuBufferRec conn.ContextId
+    kRd32 e 0<bytes> > 0 && kRd32 e 4<bytes> = r.ByteSize && kRd32 e 8<bytes> = r.Bind &&
+    kRd64 e 24<bytes> = conn.ContextSerial
+
+// May this context keep a new buffer, in place of any it has now?
+let private vgpuBufferFits context (bytes: int) =
+    let mutable total = int (vgpuBufferPages bytes) * 4096
+    for other = V.firstContext to V.firstContext + V.contextSlots - 1 do
+        if other <> context then total <- total + vgpuBufferHeld other
+    kRd32 (vgpuBufferRec context) 0<bytes> >= 0 && total <= vgpuBufferTotal
+
+let private vgpuBufferStore (conn: RenderClientTable) id (r: RenderUser3dResource) (backing: KPtr) =
+    let e = vgpuBufferRec conn.ContextId
+    kWr32 e 4<bytes> r.ByteSize
+    kWr32 e 8<bytes> r.Bind
+    kWrPtr e 16<bytes> backing
+    kWr64 e 24<bytes> conn.ContextSerial
+    kWr32 e 0<bytes> id
+
+// Release a buffer that its context no longer has. False = its pages stay allocated.
+let private vgpuBufferRelease context =
+    let r = vgpuBufferRec context
+    let id = kRd32 r 0<bytes>
+    if id = 0 then true
+    elif id > 0 && vgpuReleaseResource id (kRdPtr r 16<bytes>) (vgpuBufferPages (kRd32 r 4<bytes>)) then
+        kZero r 32<bytes>
+        true
+    else
+        kWr32 r 0<bytes> (-1)
+        vgpuVirgl <- false
+        false
+
+// Take the buffer out of a context that lives on. After a failure the caller must
+// close the context, which releases a buffer that is still attached.
+let private vgpuBufferEvict context =
+    vgpu3dUnbind context (kRd32 (vgpuBufferRec context) 0<bytes>) && vgpuBufferRelease context
+
+// Destroy a context, which detaches everything from it, and release its buffer.
+// True = the context is gone.
+let private vgpuContextClose id =
+    let r = vgpuContextRec (id - V.firstContext)
+    if vgpuTakeControl () && vgpu3dDestroyContext id then
+        for i = 0 to vgpuCacheSlots - 1 do
+            if kRd32 (vgpuCacheContext i) 0<bytes> = id then kWr32 (vgpuCacheContext i) 0<bytes> 0
+        kWr32 r 4<bytes> 0
+        kWr64 r 8<bytes> 0L
+        kWr32 r 0<bytes> vgpuContextFree
+        vgpuContextCount <- vgpuContextCount - 1
+        vgpuBufferRelease id |> ignore
+        true
+    else
+        // The device may still use the buffer, so its pages are never freed.
+        let buffer = vgpuBufferRec id
+        if kRd32 buffer 0<bytes> <> 0 then kWr32 buffer 0<bytes> (-1)
+        kWr32 r 0<bytes> vgpuContextLost
+        vgpuVirgl <- false
+        false
+
+// Revoke a client's context. vgpuContextReapLocked destroys it when the queue is
+// available. What the client believed about its contents dies here.
+let private vgpuContextDrop (conn: RenderClientTable) =
+    if vgpuContextValid conn then
+        kWr32 (vgpuContextRec (conn.ContextId - V.firstContext)) 0<bytes> vgpuContextRetired
+    vgpuContextForget conn
+
+// Before a texture is released. False = it may still be attached: keep it.
+let private vgpuCacheDetach i id =
+    let context = kRd32 (vgpuCacheContext i) 0<bytes>
+    if context = 0 then true
+    elif kRd32 (vgpuContextRec (context - V.firstContext)) 0<bytes> <= 0 then false
+    elif vgpu3dUnbind context id then
+        kWr32 (vgpuCacheContext i) 0<bytes> 0
+        true
+    else vgpuContextClose context
+
 let private vgpuCacheRecord id =
-    let i = vgpuCacheFind 0
+    let i = vgpuCacheSeek id 0
     if i >= 0 then
+        kWr32 (vgpuCacheContext i) 0<bytes> 0
         kWr32 (vgpuCacheRec i) 4<bytes> (bufMe ())
         kWr32 (vgpuCacheRec i) 0<bytes> id
     i >= 0
@@ -695,6 +911,9 @@ let private vgpuRetireRelease (info: RenderReleaseInfo) =
 
 let vgpuRetireRenderClient (seam: RenderTable) (client: int) =
     // Only a Gpu/1 submission, which holds vgpuLock, can have any of these.
+    if client >= 0 && client < seam.Clients.Length then
+        vgpuContextDrop seam.Clients.[client]
+        seam.Clients.[client].ContextGranted <- false
     renderCacheDrop seam client vgpuCacheRetire |> ignore
     let count = renderRetireClient seam client vgpuRetireRelease
     if count > 0 then
@@ -714,8 +933,8 @@ let vgpuRetireRenderClient (seam: RenderTable) (client: int) =
 // A serial names one retained image forever. It is also stamped into the
 // buffer's metadata, so a recycled buffer handle cannot revive a dead image.
 let private vgpuExportSlots = 32
-let private vgpuExportPerSession = 8       // redeemed images one session may hold
-let private vgpuExportSessionBytes = 268435456L // and their total size: 256 MiB
+let private vgpuExportPerOwner = 8         // images one proc may hold, over all its sessions
+let private vgpuExportOwnerBytes = 268435456L // and their total size: 256 MiB
 let private vgpuExportFirstId = 0x40000000 // seam-local transient IDs stay below
 let private vgpuExportIds = 0x3ffffffe     // the last one precedes V.blobId
 let private vgpuExportFree = 0
@@ -798,6 +1017,21 @@ let private vgpuExportRetire r =
     kWr32 r 0<bytes> vgpuExportRetired
     kWr32 r 4<bytes> 0
 
+// Destroy revoked contexts, and those whose worker exited without cleanup. This
+// goes before the textures, which are then detached already.
+let private vgpuContextReapLocked () =
+    let mutable left = vgpuContextCount
+    let mutable i = 0
+    while left > 0 && i < V.contextSlots do
+        let r = vgpuContextRec i
+        let state = kRd32 r 0<bytes>
+        if state <> vgpuContextFree then
+            left <- left - 1
+            if (state = vgpuContextRetired || (state = vgpuContextLive && vgpuExportOwnerGone (kRd32 r 4<bytes>))) &&
+               vgpuTakeControl () then
+                vgpuContextClose (V.firstContext + i) |> ignore
+        i <- i + 1
+
 // Release expired persistent textures, and those whose worker exited without
 // cleanup. Records of one worker are mostly adjacent, so look it up only once.
 let private vgpuCacheReapLocked () =
@@ -813,7 +1047,7 @@ let private vgpuCacheReapLocked () =
                     lastOwner <- owner
                     lastGone <- vgpuExportOwnerGone owner
                 if (owner < 0 || (owner > 0 && lastGone)) && vgpuTakeControl () then
-                    if vgpuReleaseResource id kptrNull 0<pages> then
+                    if vgpuCacheDetach i id && vgpuReleaseResource id kptrNull 0<pages> then
                         kWr32 r 4<bytes> 0
                         kWr32 r 0<bytes> 0
                     else
@@ -823,6 +1057,7 @@ let private vgpuCacheReapLocked () =
 // Drop images whose buffer has no reference left, and tickets whose issuer
 // exited. Touch the control queue only if there is something to release.
 let private vgpuExportReapLocked () =
+    vgpuContextReapLocked ()
     vgpuCacheReapLocked ()
     if not (kIsNull vgpuCmdBuf) then
         for i = 0 to vgpuExportSlots - 1 do
@@ -847,9 +1082,11 @@ let private vgpuExportRevoke (session: int64) only =
            (only < 0 || state = only) && kRd64 r 16<bytes> = session then
             vgpuExportRetire r
 
-// A free record, or -1 when the table or this session's share is full. The
-// pending image does not count: a successful submission replaces it.
+// A free record, or -1 when the table or the calling proc's share is full. The
+// share covers all its sessions, so opening more of them gains nothing. This
+// session's pending image does not count: a successful submission replaces it.
 let private vgpuExportSlot (session: int64) (width: int) (height: int) =
+    let owner = bufMe ()
     let mutable free = -1
     let mutable held = 0
     let mutable bytes = int64 width * int64 height * 4L
@@ -858,10 +1095,18 @@ let private vgpuExportSlot (session: int64) (width: int) (height: int) =
         let state = kRd32 r 0<bytes>
         if state = vgpuExportFree then
             if free < 0 then free <- i
-        elif state = vgpuExportLive && kRd64 r 16<bytes> = session then
+        elif kRd32 r 44<bytes> = owner &&
+             (state = vgpuExportLive || (state = vgpuExportPending && kRd64 r 16<bytes> <> session)) then
             held <- held + 1
             bytes <- bytes + int64 (kRd32 r 36<bytes>) * int64 (kRd32 r 40<bytes>) * 4L
-    if held >= vgpuExportPerSession || bytes > vgpuExportSessionBytes then -1 else free
+    if held >= vgpuExportPerOwner || bytes > vgpuExportOwnerBytes then -1 else free
+
+// One command that runs clear before anything in stream.
+let private vgpuPrepend (clear: int[]) (stream: int[]) =
+    let words = Array.zeroCreate<int> (clear.Length + stream.Length)
+    for i = 0 to clear.Length - 1 do words.[i] <- clear.[i]
+    for i = 0 to stream.Length - 1 do words.[clear.Length + i] <- stream.[i]
+    words
 
 // Trusted compositor only, with vgpuLock held and a layer plan that already
 // passed vgpuImageFits: struct (device ID, VirGL format, width, height).
@@ -887,6 +1132,10 @@ let private vgpuImageLookupLocked (buf: int) : struct (int * int * int * int) =
 // buffer to per-client driver-owned device IDs. Returns RENDER_OK (0) or negative RENDER_ERR_*.
 // A descriptor naming a persistent key binds that texture instead of a new one. A key's first
 // submission creates and zeroes it, and keeps it only if that whole submission succeeds.
+// A client with ContextGranted runs in a host context of its own, which outlives every
+// successful submission and no failed one. All others get a new context each time.
+// That context also keeps the last vertex buffer that was its submission's only backed
+// resource. A later one of the same shape skips its setup and release, not its upload.
 let private vgpuSubmitUser3dForUnlocked
     (seam: RenderTable)
     (client: int)
@@ -967,16 +1216,66 @@ let private vgpuSubmitUser3dForUnlocked
                 destroyHandles ()
                 err
             else
+                let conn = seam.Clients.[client]
+                let warm = conn.ContextGranted && vgpuContextValid conn
+                // The lock is held, so a context that is free now can still be opened.
+                let offered =
+                    if warm then conn.ContextId
+                    elif conn.ContextGranted then vgpuContextPick ()
+                    else 0
+                // The resource that is, or will be, that context's kept buffer. Its
+                // device ID must be settled before the stream names it.
+                let candidate = if offered <> 0 then vgpuBufferPick resources sliceOff else -1
+                let reused = candidate >= 0 && warm && vgpuBufferMatches conn resources.[candidate]
+                let mutable slotted = if reused then candidate else -1
+                if reused then deviceIds.[candidate] <- kRd32 (vgpuBufferRec offered) 0<bytes>
+                elif candidate >= 0 && vgpuBufferFits offered resources.[candidate].ByteSize then
+                    let id = vgpuExportNextDevice ()
+                    if id <> 0 then
+                        deviceIds.[candidate] <- id
+                        slotted <- candidate
                 let rewritten = Array.zeroCreate<int> words.Length
-                let vrc = renderValidateAndRewriteStream words resources deviceIds rewritten
+                let mutable vrc = renderValidateAndRewriteStream words resources deviceIds rewritten
+                // Choose the context and its stream now: a rejection here has sent
+                // nothing to the device and leaves the client's context as it was.
+                let mutable stream = rewritten
+                let mutable replay = conn.Replay
+                let mutable contextId = V.legacyContext
+                if vrc = RENDER_OK && conn.ContextGranted then
+                    // A new context holds nothing, whatever the last one held.
+                    let previous = if warm then conn.Replay else renderEmptyReplay ()
+                    let struct (prc, packed, next) = renderPrepareReplay previous rewritten
+                    if prc <> RENDER_OK then vrc <- prc
+                    // With every context in use, the stream runs as it was in a one-shot
+                    // one. No buffer was chosen for keeping then.
+                    elif offered <> 0 then
+                        contextId <- offered
+                        stream <- packed // may take several commands
+                        replay <- next
+                let retained = contextId <> V.legacyContext
+                // A buffer of another shape makes way, and an idle one must not add to
+                // what one client may back.
+                let idle = if warm && not reused then vgpuBufferHeld conn.ContextId else 0
+                let evict =
+                    idle > 0 &&
+                    ((retained && candidate >= 0) || int64 idle + backingBytes > int64 RENDER_GPU1_MAX_BACKED_BYTES)
                 if vrc <> RENDER_OK then
                     destroyHandles ()
                     vrc
+                elif evict && not (vgpuBufferEvict conn.ContextId) then
+                    vgpuContextDrop conn
+                    vgpuContextReapLocked ()
+                    destroyHandles ()
+                    RENDER_ERR_BAD_STREAM
                 else
-                    let pages =
-                        if backingBytes > 0L then bytesToPagesCeil (backingBytes * 1L<bytes>)
+                    // Pages that this submission must free. A kept buffer's are not.
+                    let mutable pages =
+                        if backingBytes > 0L && not reused then bytesToPagesCeil (backingBytes * 1L<bytes>)
                         else 0<pages>
-                    let backing = if pages > 0<pages> then vqAllocPages pages else kptrNull
+                    let backing =
+                        if reused then kRdPtr (vgpuBufferRec contextId) 16<bytes>
+                        elif pages > 0<pages> then vqAllocPages pages
+                        else kptrNull
                     if pages > 0<pages> && kIsNull backing then
                         destroyHandles ()
                         RENDER_ERR_TABLE_FULL
@@ -987,7 +1286,8 @@ let private vgpuSubmitUser3dForUnlocked
                         vgpuCall V.arg readbackResIdx |> ignore
                         let mutable action = vgpuCall V.render nRes
                         let mutable budget = nRes * 5 + 4
-                        let mutable context = false
+                        let mutable context = false // the actor's lease on it
+                        let mutable held = false    // lease over, context kept
                         let mutable closed = true
                         let mutable created = 0
                         let mutable ready = 0
@@ -1006,19 +1306,39 @@ let private vgpuSubmitUser3dForUnlocked
                             let idx = D.operand action >>> 8
                             let mutable success = false
                             if action = V.command V.createContext && budget = nRes * 5 + 3 then
-                                context <- vgpu3dCreateContext 1 vgpuVirglInit
+                                context <-
+                                    if not retained then vgpu3dCreateContext contextId vgpuVirglInit
+                                    else warm || vgpuContextOpen conn contextId
                                 closed <- not context
                                 success <- context
                             elif action = V.command V.destroyContext && context then
-                                closed <- vgpu3dDestroyContext 1
+                                // Judge by what completed here, not by the driver's word: a
+                                // context that stopped early is in an unknown state.
+                                held <- retained && not failed && submitted && (copied || readbackResIdx < 0)
+                                closed <-
+                                    if held then true
+                                    elif retained then vgpuContextClose contextId
+                                    else vgpu3dDestroyContext contextId
                                 context <- false
                                 success <- closed
                             elif op = V.release && not context && idx < created && idx = created - 1 then
                                 // A persistent texture outlives this submission, or is
                                 // expired below. It never had any backing to detach.
+                                // Take any other, except the context's own buffer, out of a
+                                // kept context first. If that fails, destroying the context
+                                // detaches it as well.
+                                let mutable loose = true
+                                if held && not cached.[idx] && idx <> slotted && not (vgpu3dUnbind contextId deviceIds.[idx]) then
+                                    failed <- true
+                                    held <- false
+                                    closed <- vgpuContextClose contextId
+                                    loose <- closed
                                 if cached.[idx] then success <- true
+                                // The buffer stays with its context, or went with it.
+                                elif idx = slotted then success <- held || vgpuBufferHeld contextId = 0
+                                elif not loose then success <- false
                                 elif idx = outputIdx && submitted && closed && detached && not failed then
-                                    // The context is gone; the resource outlives it.
+                                    // No context has it now; the resource lives on.
                                     kept <- true
                                     success <- true
                                 else success <- vgpuReleaseResource deviceIds.[idx] kptrNull 0<pages>
@@ -1030,8 +1350,13 @@ let private vgpuSubmitUser3dForUnlocked
                                 // The compositor samples a retained target.
                                 let bind = if idx = outputIdx then r.Bind ||| RENDER_BIND_SAMPLER_VIEW else r.Bind
                                 success <-
-                                    (cached.[idx] && not fresh.[idx]) ||
+                                    (cached.[idx] && not fresh.[idx]) || (reused && idx = slotted) ||
                                     vgpu3dResource deviceIds.[idx] r.Target (renderVirglFormat r.Format) bind r.Width r.Height
+                                if success && idx = slotted && not reused then
+                                    // Before the device learns of the pages: from here on
+                                    // they live and die with the context.
+                                    vgpuBufferStore conn deviceIds.[idx] r backing
+                                    pages <- 0<pages>
                                 if success && fresh.[idx] then
                                     made.[idx] <- true
                                     success <- vgpuCacheRecord deviceIds.[idx]
@@ -1043,10 +1368,21 @@ let private vgpuSubmitUser3dForUnlocked
                                     vgpuCall V.arg grants |> ignore
                             elif op = V.attach && idx = ready && idx < created && not attached && sliceOff.[idx] >= 0 then
                                 let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
-                                attached <- vgpuAttach deviceIds.[idx] ptr (resources.[idx].ByteSize * 1<bytes>)
+                                attached <-
+                                    (reused && idx = slotted) ||
+                                    vgpuAttach deviceIds.[idx] ptr (resources.[idx].ByteSize * 1<bytes>)
                                 success <- attached
                             elif op = V.bind && idx = ready && idx < created && not bound && (attached || sliceOff.[idx] < 0) then
-                                bound <- vgpu3dBind deviceIds.[idx]
+                                if retained && cached.[idx] then
+                                    // Attached once per context, then only looked up.
+                                    let slot = vgpuCacheFind deviceIds.[idx]
+                                    if slot >= 0 then
+                                        let attachment = vgpuCacheContext slot
+                                        bound <- kRd32 attachment 0<bytes> = contextId
+                                        if not bound && vgpu3dBind contextId deviceIds.[idx] then
+                                            kWr32 attachment 0<bytes> contextId
+                                            bound <- true
+                                else bound <- (reused && idx = slotted) || vgpu3dBind contextId deviceIds.[idx]
                                 success <- bound
                                 if bound && resources.[idx].UploadBytes = 0 then ready <- ready + 1
                             elif op = V.upload && idx = ready && bound && attached && idx < created && resources.[idx].UploadBytes > 0 then
@@ -1062,19 +1398,22 @@ let private vgpuSubmitUser3dForUnlocked
                                 if renderBeginUpload seam client upReq = RENDER_OK then
                                     let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
                                     vgpuCopyGrant true uploadBuf r.UploadOffset ptr (r.UploadBytes * 1<bytes>)
-                                    success <- vgpu3dTransferBox V.upload deviceIds.[idx] r.Target r.Width r.Height r.UploadBytes
+                                    success <- vgpu3dTransferBox V.upload contextId deviceIds.[idx] r.Target r.Width r.Height r.UploadBytes
                                     renderEndUpload seam client handles.[idx] |> ignore
                                     if success then ready <- ready + 1
                             elif action = V.command V.submit && ready = nRes && not submitted then
                                 // New textures that will outlive this submission must not
-                                // show another client's old memory.
-                                let mutable cleared =
-                                    outputIdx < 0 ||
-                                    vgpu3dSubmit (renderInitialClear outputId resources.[outputIdx].Format)
+                                // show another client's old memory. In a kept context the
+                                // clear leads the client's own command if both fit in one.
+                                // Otherwise it is fenced by itself, before that command.
+                                let mutable cleared = true
                                 for n = 0 to nRes - 1 do
-                                    if cleared && fresh.[n] then
-                                        cleared <- vgpu3dSubmit (renderInitialClear deviceIds.[n] resources.[n].Format)
-                                submitted <- cleared && vgpu3dSubmit rewritten
+                                    if cleared && (n = outputIdx || fresh.[n]) then
+                                        let clear = renderInitialClear deviceIds.[n] resources.[n].Format
+                                        if retained && clear.Length + stream.Length <= RENDER_MAX_SUBMIT_BYTES / 4 then
+                                            stream <- vgpuPrepend clear stream
+                                        else cleared <- vgpu3dSubmit contextId clear
+                                submitted <- cleared && vgpu3dSubmitStream contextId stream
                                 success <- submitted
                             elif op = V.readback && idx = readbackResIdx && submitted && not copied then
                                 let rb = resources.[idx]
@@ -1089,7 +1428,7 @@ let private vgpuSubmitUser3dForUnlocked
                                 if prc = RENDER_OK then
                                     activeFence <- fence
                                     activeHandle <- handle
-                                    if vgpu3dTransferBox V.readback deviceIds.[idx] rb.Target rb.Width rb.Height rb.ByteSize then
+                                    if vgpu3dTransferBox V.readback contextId deviceIds.[idx] rb.Target rb.Width rb.Height rb.ByteSize then
                                         let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
                                         vgpuCopyGrant false readbackBuf 0 ptr (rb.ByteSize * 1<bytes>)
                                         copied <- renderReleaseFence seam client handle fence = RENDER_OK
@@ -1115,6 +1454,13 @@ let private vgpuSubmitUser3dForUnlocked
                         for n = 0 to nRes - 1 do
                             if complete && fresh.[n] then
                                 complete <- renderCacheCommit seam client resources.[n] deviceIds.[n] = RENDER_OK
+                        // The context and what it is known to hold change together: either
+                        // the whole submission counts, or the next one starts afresh.
+                        if retained then
+                            if complete then conn.Replay <- replay
+                            else
+                                vgpuContextDrop conn
+                                vgpuContextReapLocked ()
                         if not complete && freshCount > 0 then
                             for n = 0 to nRes - 1 do
                                 if made.[n] then
@@ -1196,14 +1542,20 @@ let vgpuSubmitImageFor (seam: RenderTable) (resources: RenderUser3dResource[]) (
     vgpuUnlock ()
     result
 
-let private vgpuTakeImageLocked (seam: RenderTable) ticket =
-    let mutable buf = 0
-    if ticket > 0 && seam.ImageSession > 0L && vgpuIsVirglReady () && not (kIsNull vgpuCmdBuf) then
-        let mutable found = -1
+// The record of this seam's unredeemed ticket, or -1. Requires vgpuLock.
+let private vgpuPendingImageLocked (seam: RenderTable) ticket =
+    let mutable found = -1
+    if ticket > 0 && seam.ImageSession > 0L && not (kIsNull vgpuCmdBuf) then
         for i = 0 to vgpuExportSlots - 1 do
             let r = vgpuExportRec i
             if kRd32 r 0<bytes> = vgpuExportPending && kRd64 r 16<bytes> = seam.ImageSession &&
                kRd32 r 24<bytes> = ticket then found <- i
+    found
+
+let private vgpuTakeImageLocked (seam: RenderTable) ticket =
+    let mutable buf = 0
+    if vgpuIsVirglReady () then
+        let found = vgpuPendingImageLocked seam ticket
         if found >= 0 then
             buf <- bufAllocTry 4
             if buf <> 0 then
@@ -1225,6 +1577,16 @@ let vgpuTakeImage (seam: RenderTable) (ticket: int) : int =
     vgpuUnlock ()
     buf
 
+// Trusted host only: cancel a ticket superseded by one from another seam. A
+// stale, redeemed or foreign ticket changes nothing. Tickets keep counting.
+let vgpuCancelImageFor (seam: RenderTable) (ticket: int) : unit =
+    vgpuLock ()
+    let found = vgpuPendingImageLocked seam ticket
+    if found >= 0 then
+        vgpuExportRetire (vgpuExportRec found)
+        vgpuExportReapLocked ()
+    vgpuUnlock ()
+
 // Expire one persistent texture of client 0. Every submission was fenced, so
 // nothing is using it, and exported images are copies. The key may be reused at
 // once, and then names a new, zeroed texture.
@@ -1235,16 +1597,21 @@ let vgpuReleaseTexture (seam: RenderTable) (key: int) : int =
     vgpuUnlock ()
     rc
 
-// Revoke all of a seam's images, including redeemed ones still referenced, and
-// expire its persistent textures. Tickets keep counting, so none issued earlier
-// can match a later session.
+// Revoke all of a seam's images, including redeemed ones still referenced, expire
+// its persistent textures, and end its contexts and their grants. Tickets keep
+// counting, so none issued earlier can match a later session.
 let vgpuDropImages (seam: RenderTable) : unit =
     let mutable cached = 0
+    let mutable contexts = false
     for client = 0 to seam.Clients.Length - 1 do
+        let conn = seam.Clients.[client]
         cached <- cached + renderCacheLive seam client
-    if seam.ImageSession > 0L || cached > 0 then
+        if conn.ContextGranted || conn.ContextId <> 0 then contexts <- true
+    if seam.ImageSession > 0L || cached > 0 || contexts then
         vgpuLock ()
         for client = 0 to seam.Clients.Length - 1 do
+            vgpuContextDrop seam.Clients.[client]
+            seam.Clients.[client].ContextGranted <- false
             renderCacheDrop seam client vgpuCacheRetire |> ignore
         if not (kIsNull vgpuCmdBuf) then
             if seam.ImageSession > 0L then vgpuExportRevoke seam.ImageSession -1
@@ -1414,6 +1781,10 @@ let private vgpuReleaseFailedSetup (qSize: int) (fb: KPtr) (fbPages: int<pages>)
         cpuPause ()
     // Do not recycle DMA memory until the device acknowledges reset.
     if cfg.deviceStatus = 0uy then
+        // Reset destroyed every context. Serials go on, so no old one matches.
+        vgpuDesktopState <- 0
+        vgpuDesktopBound <- 0
+        vgpuContextCount <- 0
         if vgpuWake <> 0<irqwait> then
             msixMaskEntry (bdfOf gpuPciBus gpuPciDev gpuPciFunc) 0 true
             isrWakeStub (irqWaitVector vgpuWake) (rtIrqCounter vgpuWake)
@@ -1427,6 +1798,10 @@ let private vgpuReleaseFailedSetup (qSize: int) (fb: KPtr) (fbPages: int<pages>)
             kZero (vqCtxK vgpuQI) vqCtxStride
             pageFreeContiguousK ring (vqPages qSize (vqUsedOff qSize))
         if vgpuCmdBuf <> kptrNull then
+            for context = V.firstContext to V.firstContext + V.contextSlots - 1 do
+                let r = vgpuBufferRec context
+                if kRd32 r 0<bytes> <> 0 then
+                    pageFreeContiguousK (kRdPtr r 16<bytes>) (vgpuBufferPages (kRd32 r 4<bytes>))
             pageFreeContiguousK vgpuCmdBuf vgpuCmdBufPages
             vgpuCmdBuf <- kptrNull
     else
@@ -1527,7 +1902,7 @@ let private vgpuModeTransaction boot requested =
              (not selected || (published && not boot)) then
             let retiring = if published then previous else resource
             released <- true
-            if vgpuReleaseResource retiring backing pages then
+            if vgpuDesktopDetach retiring && vgpuReleaseResource retiring backing pages then
                 if not boot then vgpuSpare <- retiring
                 status <- vgpuOk
                 backing <- kptrNull
@@ -1570,6 +1945,7 @@ let private vgpuBackendInit () : int =
     if vgpuCmdBuf = kptrNull then 0
     else
     kZero (kAdd vgpuCmdBuf vgpuLockOff) 64<bytes>
+    kZero (kAdd vgpuCmdBuf vgpuContextOff) 4096<bytes>
     let mutable cfg = regStruct<VirtioCommonCfg> vgpuCommon
     cfg.deviceStatus <- 0uy
     let bdf = bdfOf bus dev func
@@ -1751,23 +2127,33 @@ let private vgpuImageEncode (layers: int[]) count (ids: int[]) (words: int[]) =
         i <- i + 1
     valid
 
-// The submission carries a fence, so its reply follows GPU completion.
-// Destroying the context detaches the images without releasing them.
+// Is this the first layer showing its image?
+let private vgpuImageFirst (ids: int[]) i =
+    let mutable first = true
+    for j = 0 to i - 1 do
+        if ids.[j] = ids.[i] then first <- false
+    first
+
+// The submission carries a fence, so its reply follows GPU completion. Then the
+// images are detached, but not released; only the desktop stays attached.
 let private vgpuImageDraw (ids: int[]) (words: int[]) =
-    if not (vgpu3dCreateContext 1 vgpuVirglInit) then vgpuImageFail 6 "context creation" -1
+    // A resize detaches the desktop it releases, so this is only a safeguard.
+    if vgpuDesktopBound <> 0 && vgpuDesktopBound <> vgpuResource then vgpuDesktopClose () |> ignore
+    if vgpuDesktopState = 0 && vgpu3dCreateContext V.desktopContext vgpuVirglInit then vgpuDesktopState <- 1
+    if vgpuDesktopState <> 1 then vgpuImageFail 6 "context creation" -1
     else
-        let mutable bound = vgpu3dBind vgpuResource
+        if vgpuDesktopBound = 0 && vgpu3dBind V.desktopContext vgpuResource then vgpuDesktopBound <- vgpuResource
+        let mutable bound = vgpuDesktopBound = vgpuResource
         let mutable i = 0
         while bound && i < ids.Length do
-            let mutable first = true
-            for j = 0 to i - 1 do
-                if ids.[j] = ids.[i] then first <- false
-            if first then bound <- vgpu3dBind ids.[i]
+            if vgpuImageFirst ids i then bound <- vgpu3dBind V.desktopContext ids.[i]
             i <- i + 1
-        let drawn = bound && vgpu3dSubmit words
-        let closed = vgpuControlLive && vgpu3dDestroyContext 1
-        // Context one is shared by every render path; never reuse a leaked one.
-        if not closed then vgpuVirgl <- false
+        let drawn = bound && vgpu3dSubmit V.desktopContext words
+        let mutable detached = drawn
+        for n = 0 to ids.Length - 1 do
+            if detached && vgpuImageFirst ids n then detached <- vgpu3dUnbind V.desktopContext ids.[n]
+        // After any failure destroy the context, which detaches the rest.
+        let closed = detached || vgpuDesktopClose ()
         if not bound then vgpuImageFail 7 "resource binding" (i - 1)
         elif not drawn then vgpuImageFail 8 "blit submission" -1
         elif not closed then vgpuImageFail 9 "context teardown" -1

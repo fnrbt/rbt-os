@@ -502,6 +502,13 @@ _Static_assert(sizeof(rbt_pal_gpu_event_t) == 16U, "rbt_pal_gpu_event_t size mis
 #endif
 
 int rbt_pal_gpu_caps(uint64_t gpu_cap, rbt_pal_gpu_caps_t *out_caps);
+/* Open an isolated GPU context (trusted ring render workers only). Returns a new
+ * capability >= 100 or -1. Pass it as gpu_cap to rbt_pal_gpu_submit3d and
+ * rbt_pal_gpu_release_texture, which then see only that context's textures. */
+int64_t rbt_pal_gpu_open_session(uint64_t gpu_cap);
+/* Destroy the context and invalidate its capability. Returns 0, or -1 if the host did
+ * not confirm it, in which case the context may still be live. */
+int rbt_pal_gpu_close_session(int64_t session);
 /*
  * Submit one VirGL3D stream. The readback arguments select the result:
  *   readback_res_idx == -1                      no output; returns 0.
@@ -521,7 +528,7 @@ int rbt_pal_gpu_caps(uint64_t gpu_cap, rbt_pal_gpu_caps_t *out_caps);
  * Persistent textures (ring render workers only; an error elsewhere): a TEX2D color
  * target, DEPTH32F or DEPTH24_STENCIL8 descriptor with upload_bytes == 0 and upload_offset == -key, key
  * 1..INT32_MAX, names a GPU-only texture that outlives the submission. Keys are chosen
- * by and private to this worker; client_res_id is independent of them. The first
+ * by this worker and private to gpu_cap; client_res_id is independent of them. The first
  * successful submission naming a key creates it zeroed (a failed one leaves the key
  * unused). Later ones must repeat target, format, bind, width, height and byte_size
  * exactly, and see the previous contents. At most 64 keys and 256 MiB are live. Such a

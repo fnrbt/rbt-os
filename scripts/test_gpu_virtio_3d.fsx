@@ -40,9 +40,11 @@ check "fenced transfer" (opcode transferHeader = 0x105 && size transferHeader = 
 check "subrectangle byte offset" (payload 4 = 8 * 4096 + 28 && payload 5 = 0 && payload 6 = 2)
 let flushHeader = request flush rect
 check "flush the same surface" (opcode flushHeader = 0x104 && size flushHeader = 48 && payload 4 = 2 && payload 5 = 0)
-let uploadHeader = request upload [| 5; 0; 8192; 1; 512 |]
+let uploadHeader = request upload [| 5; 0; 8192; 1; 512; firstContext |]
 check "partial vertex upload uses bytes" (opcode uploadHeader = 0x205 && payload 3 = 512 && payload 10 = 512)
-let readbackHeader = request readback [| 7; 2; 160; 120; 76800 |]
+check "upload names the retained context" (context uploadHeader = firstContext && permits upload uploadHeader firstContext)
+let readbackHeader = request readback [| 7; 2; 160; 120; 76800; legacyContext |]
+check "readback names the one-shot context" (context readbackHeader = legacyContext && permits readback readbackHeader legacyContext)
 check "texture readback uses pixels" (opcode readbackHeader = 0x206 && payload 3 = 160 && payload 4 = 120 && payload 8 = 7 && payload 10 = 640)
 let attachHeader = request attach [| 9; 16384 |]
 check "backing address reserved for host" (opcode attachHeader = 0x106 && payload 1 = 1 && payload 2 = 0 && payload 3 = 0 && payload 4 = 16384)
@@ -83,7 +85,26 @@ for head,used,len in [2,3,24; -1,-1,24; 2,2,23; 2,2,25] do
 check "transfer cannot drop fence" (not (permits transfer (header 0x105 56 0 0) 1))
 check "no command substitution" (not (permits upload readbackHeader 1))
 check "no context substitution" (not (permits submit (header 0x207 32 1 2) 1))
-request submit [|65504|] |> ignore
+// Every render context is accepted for itself alone.
+let lastContext = firstContext + contextSlots - 1
+let contexts = [legacyContext; desktopContext; firstContext; firstContext + 1; lastContext]
+let streams = [submit, [|64; 0; 0; 0; 0|]; upload, [|5; 0; 512; 1; 512|]; readback, [|7; 2; 16; 16; 1024|]]
+for op, args in streams do
+    for own in contexts do
+        let hdr = request op (Array.append args [|own|])
+        check "render context lost" (context hdr = own && permits op hdr own)
+        for other in venusContext :: contexts do
+            if other <> own then check "render context substituted" (not (permits op hdr other))
+    for bad in [-1; 0; venusContext; lastContext + 1; 255] do
+        let hdr = request op (Array.append args [|bad|])
+        check "context outside the render set" (not (permits op hdr bad))
+for op in [bind; unbind] do
+    let hdr = request op [|9; firstContext|]
+    check "attachment names its context" (payload 0 = 9 && permits op hdr firstContext && not (permits op hdr (firstContext + 1)))
+let destroyHeader = request destroyContext [|firstContext|]
+check "no sibling teardown" (permits destroyContext destroyHeader firstContext && not (permits destroyContext destroyHeader desktopContext))
+check "boot probe keeps its own context" (permits venusVersion venusHeader 777 && permits bind (request bind [|777; venusContext|]) venusContext)
+request submit [|65504; 0; 0; 0; 0; legacyContext|] |> ignore
 let submitChain = call descriptor 0
 check "stream includes prefix" (D.requestBytes submitChain = 65536 && D.responseBytes submitChain = 24)
 check "reject unrelated reply" (call complete 0x1101 = 0)

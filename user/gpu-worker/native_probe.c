@@ -143,6 +143,9 @@ int main(int argc, char **argv) {
     *rbt_pal_errno() = 0;
     if (rbt_pal_gpu_caps(RBT_PAL_GPU_CAP_DEFAULT, &caps) != -1 || *rbt_pal_errno() != RBT_EPERM)
         return fail("direct Gpu/1 not denied", 19);
+    *rbt_pal_errno() = 0;
+    if (rbt_pal_gpu_open_session(RBT_PAL_GPU_CAP_DEFAULT) != -1 || *rbt_pal_errno() != RBT_EPERM)
+        return fail("Gpu/1 open_session not denied", 33);
 
     /* Queue four batches before taking any completion. They need four of the
      * sixteen ring slots and one grant, so none may be refused. */

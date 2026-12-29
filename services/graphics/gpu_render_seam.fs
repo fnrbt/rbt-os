@@ -223,10 +223,25 @@ type RenderCacheSlot = {
     mutable CacheBytes: int
 }
 
+// The immutable objects alive in a client's persistent VirGL context: their
+// CREATE_OBJECT packets, back to back. The array is private to the seam and never
+// written again; a new submission replaces the whole record.
+type RenderReplay = {
+    ReplayWords: int[]
+}
+
 type RenderClientTable = {
     mutable Retired: bool
     // Empty unless renderGrantCache was called: no grant, no persistence.
     mutable Cache: RenderCacheSlot[]
+    // Set only by renderGrantContext: without it, every submission has its own context.
+    mutable ContextGranted: bool
+    // The live device context, 0 = none. Set only by the driver, which must destroy
+    // it even after the client has retired.
+    mutable ContextSerial: int64
+    mutable ContextId: int
+    // What that context holds after its last completed submission.
+    mutable Replay: RenderReplay
     Slots: RenderResourceSlot[]
 }
 
@@ -258,6 +273,9 @@ let private renderEmptySlot () =
       FenceState = RENDER_FENCE_IDLE
       AcquireFence = 0L }
 
+// The replay state of a new context.
+let renderEmptyReplay () : RenderReplay = { ReplayWords = [||] }
+
 let renderTableCreate (clientCount: int) =
     let count =
         if clientCount < 1 then 1
@@ -267,6 +285,10 @@ let renderTableCreate (clientCount: int) =
         Array.init count (fun _ ->
             { Retired = false
               Cache = [||]
+              ContextGranted = false
+              ContextSerial = 0L
+              ContextId = 0
+              Replay = renderEmptyReplay ()
               Slots = Array.init RENDER_SLOTS_PER_CLIENT (fun _ -> renderEmptySlot ()) })
     { Clients = clients
       NextDeviceId = 3
@@ -378,8 +400,13 @@ let renderValidateCreate (req: RenderCreateReq) =
                                    RENDER_MAX_VERTEX_BYTES RENDER_MAX_BUFFER_BYTES req
 
 let renderValidateGpu1Create (req: RenderCreateReq) =
-    renderValidateCreateWithin RENDER_GPU1_MAX_SIDE RENDER_GPU1_MAX_SIDE RENDER_GPU1_MAX_TEXTURE_BYTES
-                               RENDER_GPU1_MAX_BUFFER_BYTES RENDER_GPU1_MAX_BUFFER_BYTES req
+    // virglrenderer creates a buffer for exactly one use, and refuses a combined mask
+    // such as vertex | index. Data with two uses needs two resources.
+    if req.Target = RENDER_TARGET_BUFFER && req.Format = RENDER_FMT_R8_UNORM &&
+       (req.Bind &&& (req.Bind - 1)) <> 0 then RENDER_ERR_BAD_BIND
+    else
+        renderValidateCreateWithin RENDER_GPU1_MAX_SIDE RENDER_GPU1_MAX_SIDE RENDER_GPU1_MAX_TEXTURE_BYTES
+                                   RENDER_GPU1_MAX_BUFFER_BYTES RENDER_GPU1_MAX_BUFFER_BYTES req
 
 // Bytes of a tightly packed BGRA8 Gpu/1 target, or 0 if its size is not allowed.
 // A readback of it has the same limit: its staging buffer is only copied, so the
@@ -493,6 +520,18 @@ let renderGrantCache (table: RenderTable) (client: int) =
                           CacheWidth = 0
                           CacheHeight = 0
                           CacheBytes = 0 })
+            RENDER_OK
+
+// Let the driver keep one VirGL context for this client between submissions. Only
+// for clients that already hold the persistent texture grant.
+let renderGrantContext (table: RenderTable) (client: int) : int =
+    if not (renderClientValid table client) then RENDER_ERR_BAD_CLIENT
+    else
+        let conn = table.Clients.[client]
+        if conn.Retired then RENDER_ERR_RETIRED
+        elif conn.Cache.Length = 0 then RENDER_ERR_BAD_ARG
+        else
+            conn.ContextGranted <- true
             RENDER_OK
 
 // Slot holding a key, or -1. Key 0 finds a free slot.
@@ -682,35 +721,40 @@ let renderCacheDrop (table: RenderTable) (client: int) (release: int -> unit) =
                 dropped <- dropped + 1
     dropped
 
+// The driver's own object handle. A persistent context may hold client objects
+// under any other handle, so renderPrepareReplay refuses this one.
+let RENDER_INTERNAL_SURFACE = -1
+
 // Zero a new target in its own submission, before any client command, then
-// leave the context as it was: nothing bound and no object handle in use.
+// leave the context as it was: nothing bound and the surface destroyed.
 let renderInitialClear (deviceId: int) (format: int) : int[] =
+    let handle = RENDER_INTERNAL_SURFACE
     let surface = VIRGL_CCMD_CREATE_OBJECT ||| (VIRGL_OBJ_SURFACE <<< 8) ||| (5 <<< 16)
     let destroy = VIRGL_CCMD_DESTROY_OBJECT ||| (VIRGL_OBJ_SURFACE <<< 8) ||| (1 <<< 16)
     if renderIsDepthFormat format then
         // PIPE_CLEAR_DEPTH = 1, PIPE_CLEAR_STENCIL = 2.
         let buffers = if format = RENDER_FMT_DEPTH24_STENCIL8 then 3 else 1
         [| surface
-           1; deviceId; renderVirglFormat format; 0; 0
+           handle; deviceId; renderVirglFormat format; 0; 0
            VIRGL_CCMD_SET_FRAMEBUFFER_STATE ||| (2 <<< 16)
-           0; 1
+           0; handle
            VIRGL_CCMD_CLEAR ||| (8 <<< 16)
            buffers; 0; 0; 0; 0; 0; 0; 0 // depth 0.0, stencil 0
            VIRGL_CCMD_SET_FRAMEBUFFER_STATE ||| (2 <<< 16)
            0; 0
            destroy
-           1 |]
+           handle |]
     else
         [| surface
-           1; deviceId; renderVirglFormat format; 0; 0
+           handle; deviceId; renderVirglFormat format; 0; 0
            VIRGL_CCMD_SET_FRAMEBUFFER_STATE ||| (3 <<< 16)
-           1; 0; 1
+           1; 0; handle
            VIRGL_CCMD_CLEAR ||| (8 <<< 16)
            4; 0; 0; 0; 0; 0; 0; 0 // color attachment 0, transparent black
            VIRGL_CCMD_SET_FRAMEBUFFER_STATE ||| (2 <<< 16)
            0; 0
            destroy
-           1 |]
+           handle |]
 
 // Driver-private lookup of the internal VirGL device ID for a validated handle.
 let renderDeviceId (table: RenderTable) (client: int) (handle: int) =
@@ -856,6 +900,10 @@ let renderRetireClient (table: RenderTable) (client: int) (onRelease: RenderRele
     else
         let conn = table.Clients.[client]
         conn.Retired <- true
+        // ContextSerial and ContextId stay for the driver, which still has to
+        // destroy the context.
+        conn.ContextGranted <- false
+        conn.Replay <- renderEmptyReplay ()
         let mutable retired = 0
         for i = 0 to RENDER_SLOTS_PER_CLIENT - 1 do
             let slot = conn.Slots.[i]
@@ -874,7 +922,11 @@ let renderResetClient (table: RenderTable) (client: int) =
         if not conn.Retired then RENDER_ERR_BAD_ARG
         // Never let a new connection inherit its predecessor's textures.
         elif renderCacheLive table client > 0 then RENDER_ERR_BAD_ARG
+        // Nor its context, which the driver has yet to destroy.
+        elif conn.ContextSerial <> 0L || conn.ContextId <> 0 then RENDER_ERR_BAD_ARG
         else
+            conn.ContextGranted <- false
+            conn.Replay <- renderEmptyReplay ()
             conn.Retired <- false
             RENDER_OK
 
@@ -924,12 +976,35 @@ let private renderCheckObj (objHandles: int[]) (objTypes: int[]) (handle: int) (
         let idx = renderFindObj objHandles handle
         idx >= 0 && objTypes.[idx] = expectedType
 
+let private renderIsColor2D (r: RenderUser3dResource) =
+    r.Target = RENDER_TARGET_TEX2D && not (renderIsDepthFormat r.Format)
+
+let private renderSpanFits (start: int) (size: int) (limit: int) =
+    start >= 0 && size > 0 && size <= limit && start <= limit - size
+
+// RESOURCE_COPY_REGION between two color textures, whose payload starts at p: one
+// rectangle inside both, between different resources. Other copies are the host's
+// to check, as before.
+let private renderCheckCopy (words: int[]) (p: int) (resources: RenderUser3dResource[]) (dst: int) (src: int) =
+    if not (renderIsColor2D resources.[dst] && renderIsColor2D resources.[src]) then RENDER_OK
+    elif dst = src then RENDER_ERR_BAD_HANDLE
+    elif words.[p + 1] <> 0 || words.[p + 4] <> 0 || words.[p + 6] <> 0 || words.[p + 9] <> 0 || words.[p + 12] <> 1 then
+        RENDER_ERR_BAD_ARG // a mip level, layer or depth
+    else
+        let w = words.[p + 10]
+        let h = words.[p + 11]
+        if renderSpanFits words.[p + 2] w resources.[dst].Width && renderSpanFits words.[p + 3] h resources.[dst].Height &&
+           renderSpanFits words.[p + 7] w resources.[src].Width && renderSpanFits words.[p + 8] h resources.[src].Height then
+            RENDER_OK
+        else RENDER_ERR_BAD_BOUNDS
+
 let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResource[]) (deviceResIds: int[]) (outWords: int[]) =
     if words.Length < 1 || words.Length * 4 > RENDER_MAX_SUBMIT_BYTES then RENDER_ERR_BAD_BOUNDS
     elif outWords.Length < words.Length || resources.Length <> deviceResIds.Length then RENDER_ERR_BAD_ARG
     else
         let objHandles = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT
         let objTypes = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT
+        let objStages = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT // of shaders
         let total = words.Length
         let mutable pos = 0
         let mutable rc = RENDER_OK
@@ -948,7 +1023,9 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                     outWords.[p + i] <- words.[p + i]
                 if ccmd = VIRGL_CCMD_NOP then ()
                 elif ccmd = VIRGL_CCMD_CREATE_OBJECT then
-                    if objType < 1 || objType > VIRGL_OBJ_MAX || len < 1 then
+                    // Queries, stream output targets and MSAA surfaces (the types above
+                    // SURFACE) name resources that are not rewritten here.
+                    if objType < 1 || objType > VIRGL_OBJ_SURFACE || len < 1 then
                         rc <- RENDER_ERR_BAD_OBJECT
                     else
                         let handle = words.[p]
@@ -992,6 +1069,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                 if rc = RENDER_OK then
                                     objHandles.[freeIdx] <- handle
                                     objTypes.[freeIdx] <- objType
+                                    objStages.[freeIdx] <- if objType = VIRGL_OBJ_SHADER then words.[p + 1] else 0
                 elif ccmd = VIRGL_CCMD_BIND_OBJECT then
                     if objType < 1 || objType > VIRGL_OBJ_MAX || len <> 1 then
                         rc <- RENDER_ERR_BAD_STREAM
@@ -1000,8 +1078,9 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                 elif ccmd = VIRGL_CCMD_DESTROY_OBJECT then
                     if len <> 1 then rc <- RENDER_ERR_BAD_STREAM
                     else
-                        let idx = renderFindObj objHandles words.[p]
-                        if idx < 0 then rc <- RENDER_ERR_BAD_OBJECT
+                        // Handle 0 marks free table entries.
+                        let idx = if words.[p] = 0 then -1 else renderFindObj objHandles words.[p]
+                        if idx < 0 || objTypes.[idx] <> objType then rc <- RENDER_ERR_BAD_OBJECT
                         else
                             objHandles.[idx] <- 0
                             objTypes.[idx] <- 0
@@ -1102,8 +1181,10 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         if dst < 0 || src < 0 then rc <- RENDER_ERR_BAD_HANDLE
                         elif renderResIsFloat resources dst || renderResIsFloat resources src then rc <- RENDER_ERR_BAD_FORMAT
                         else
-                            outWords.[p] <- deviceResIds.[dst]
-                            outWords.[p + 5] <- deviceResIds.[src]
+                            rc <- renderCheckCopy words p resources dst src
+                            if rc = RENDER_OK then
+                                outWords.[p] <- deviceResIds.[dst]
+                                outWords.[p + 5] <- deviceResIds.[src]
                 elif ccmd = VIRGL_CCMD_BIND_SAMPLER_STATES then
                     if len < 2 then rc <- RENDER_ERR_BAD_STREAM
                     else
@@ -1131,6 +1212,8 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                     elif words.[p + 1] <> 0 && words.[p + 1] <> 1 then rc <- RENDER_ERR_BAD_ARG
                     elif not (renderCheckObj objHandles objTypes words.[p] VIRGL_OBJ_SHADER) then
                         rc <- RENDER_ERR_BAD_OBJECT
+                    elif words.[p] <> 0 && objStages.[renderFindObj objHandles words.[p]] <> words.[p + 1] then
+                        rc <- RENDER_ERR_BAD_OBJECT
                 elif ccmd = VIRGL_CCMD_SET_MIN_SAMPLES then
                     if len <> 1 then rc <- RENDER_ERR_BAD_STREAM
                 elif ccmd = VIRGL_CCMD_END_TRANSFERS then
@@ -1139,6 +1222,503 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                     rc <- RENDER_ERR_BAD_OPCODE
                 pos <- pos + 1 + len
         rc
+
+// ============================================================================
+// Command-state reuse in a persistent context.
+//
+// Input is a stream that renderValidateAndRewriteStream accepted for this one
+// submission, so it creates everything it uses. Output has the same effect in a
+// context that still holds the previous submission's immutable objects:
+//   1. destroy those that this stream does not create again, word for word. If it
+//      creates no immutable object (a clear or copy pass), destroy only those whose
+//      handles it takes, unless keeping the others would exceed the quotas;
+//   2. the stream, without the CREATE_OBJECT packets of those it does;
+//   3. unbind all that was bound, reset the blend color and stencil reference,
+//      and destroy surfaces and sampler views, which refer to resources.
+// So nothing is bound between submissions, and no object outlives its resource.
+// Only the packets that rbt-gpu generates are accepted, and a draw or clear must
+// not depend on state that this stream did not set.
+// ============================================================================
+
+let RENDER_REPLAY_INDEX = 256 // a power of two, over RENDER_MAX_OBJECTS_PER_SUBMIT
+let RENDER_REPLAY_SLOTS = 32  // vertex, uniform, sampler and sampler view slots
+
+// State bits. 1 <<< objType is a bound blend, rasterizer, DSA or vertex layout,
+// and RENDER_STATE_SHADER <<< stage a shader.
+let RENDER_STATE_SHADER = 0x100
+let RENDER_STATE_FRAMEBUFFER = 0x400
+let RENDER_STATE_VERTICES = 0x800
+let RENDER_STATE_INDICES = 0x1000
+let RENDER_STATE_VIEWPORT = 0x2000
+let RENDER_STATE_SCISSOR = 0x4000
+let RENDER_STATE_CONSTANTS = 0x8000
+let RENDER_STATE_BLEND_COLOR = 0x10000
+let RENDER_STATE_STENCIL_REF = 0x20000
+// Everything a draw needs besides buffers: the four objects, both shaders, the
+// framebuffer, viewport, scissor and viewport correction.
+let RENDER_STATE_DRAW = 0xE72E
+
+// The most words renderPrepareReplay may return: a full client stream and all that
+// it may add, which is
+//   2 words to destroy each stale object, and each surface or view of this stream;
+//   6 to unbind each uniform buffer slot of both stages;
+//   one packet for the sampler and one for the view slots of each stage;
+//   27, rounded up, for the other state.
+// This is no client limit: every input is still bound by RENDER_MAX_SUBMIT_BYTES, as
+// is each SUBMIT_3D (see renderNextSlice).
+let RENDER_REPLAY_MAX_WORDS =
+    RENDER_MAX_SUBMIT_BYTES / 4 +
+    2 * RENDER_MAX_OBJECTS_PER_SUBMIT + 2 * RENDER_MAX_OBJECTS_PER_SUBMIT +
+    2 * RENDER_REPLAY_SLOTS * 6 +
+    4 * (2 + RENDER_REPLAY_SLOTS + 1) +
+    64
+
+// What one stream creates, binds and touches. Objects are numbered in stream order.
+type private RenderReplayScan = {
+    ScanIndex: int[]    // open-addressed by handle: object number + 1, or 0
+    ScanAt: int[]       // position of the object's CREATE_OBJECT packet
+    ScanInfo: int[]     // a shader's stage; the vertex buffers a layout reads
+    ScanKept: bool[]    // already in the context
+    ScanViews: int[]    // per stage: sampler view slots used
+    ScanSamplers: int[] // per stage: sampler slots used
+    ScanUniforms: int[] // per stage: mask of uniform buffer slots used
+    mutable ScanCount: int
+    mutable ScanTouched: int // state to undo at the end
+    mutable ScanReady: int   // state set now
+    mutable ScanLayoutBuffers: int
+    mutable ScanVertexBuffers: int
+}
+
+let private renderPacketLength (header: int) = (header >>> 16) &&& 0xFFFF
+let private renderPacketObject (header: int) = (header >>> 8) &&& 0xFF
+
+// How many words of a validated stream the next SUBMIT_3D takes, from a packet
+// boundary at `offset`: all that remain if they fit, or else as many whole packets as
+// do. 0 = nothing remains, or the next packet alone is too long; submit no more then.
+// Any two slices in a row exceed one SUBMIT_3D, so RENDER_REPLAY_MAX_WORDS need at
+// most three. Allocates nothing.
+let renderNextSlice (words: int[]) (offset: int) : int =
+    let limit = RENDER_MAX_SUBMIT_BYTES / 4
+    if offset < 0 || offset >= words.Length then 0
+    elif words.Length - offset <= limit then words.Length - offset
+    else
+        // More than `limit` words remain, so every header read here is inside.
+        let mutable count = 0
+        let mutable size = 1 + renderPacketLength words.[offset]
+        while count + size <= limit do
+            count <- count + size
+            size <- 1 + renderPacketLength words.[offset + count]
+        count
+
+// Surfaces and sampler views refer to resources. All other objects are immutable.
+let private renderIsResourceObject (objType: int) =
+    objType = VIRGL_OBJ_SURFACE || objType = VIRGL_OBJ_SAMPLER_VIEW
+
+// Number of the object this stream created under a handle, or -1.
+let private renderScanFind (scan: RenderReplayScan) (words: int[]) (handle: int) =
+    let mutable slot = handle &&& (RENDER_REPLAY_INDEX - 1)
+    let mutable found = -1
+    let mutable looking = true
+    while looking do
+        let entry = scan.ScanIndex.[slot]
+        if entry = 0 then looking <- false
+        elif words.[scan.ScanAt.[entry - 1] + 1] = handle then
+            found <- entry - 1
+            looking <- false
+        else slot <- (slot + 1) &&& (RENDER_REPLAY_INDEX - 1)
+    found
+
+// Number of a live object of the given type, or -1.
+let private renderScanObject (scan: RenderReplayScan) (words: int[]) (handle: int) (objType: int) =
+    let found = if handle = 0 then -1 else renderScanFind scan words handle
+    if found >= 0 && renderPacketObject words.[scan.ScanAt.[found]] = objType then found else -1
+
+// Check the shape of a CREATE_OBJECT payload at p. Returns its ScanInfo or an error.
+let private renderScanShape (words: int[]) (p: int) (objType: int) (len: int) =
+    if objType = VIRGL_OBJ_SHADER then
+        let textWords = len - 5
+        if textWords < 1 then RENDER_ERR_BAD_STREAM
+        elif words.[p + 1] <> 0 && words.[p + 1] <> 1 then RENDER_ERR_BAD_ARG
+        // One packet holds the whole text. A continuation has the high bit set.
+        elif words.[p + 2] <= (textWords - 1) * 4 || words.[p + 2] > textWords * 4 then RENDER_ERR_BAD_STREAM
+        elif words.[p + 4] <> 0 then RENDER_ERR_BAD_STREAM // stream output
+        else words.[p + 1]
+    elif objType = VIRGL_OBJ_VERTEX_ELEMENTS then
+        let count = (len - 1) / 4
+        if len < 1 || (len - 1) % 4 <> 0 || count > RENDER_REPLAY_SLOTS then RENDER_ERR_BAD_STREAM
+        else
+            // Each element is offset, divisor, vertex buffer and format.
+            let mutable buffers = 0
+            let mutable i = 0
+            while i < count && buffers >= 0 do
+                let buffer = words.[p + 3 + i * 4]
+                if buffer < 0 || buffer >= RENDER_REPLAY_SLOTS then buffers <- RENDER_ERR_BAD_ARG
+                elif buffer >= buffers then buffers <- buffer + 1
+                i <- i + 1
+            buffers
+    else
+        let expected =
+            if objType = VIRGL_OBJ_BLEND then 11
+            elif objType = VIRGL_OBJ_RASTERIZER || objType = VIRGL_OBJ_SAMPLER_STATE then 9
+            elif objType = VIRGL_OBJ_DSA || objType = VIRGL_OBJ_SURFACE then 5
+            elif objType = VIRGL_OBJ_SAMPLER_VIEW then 6
+            else 0
+        if expected = 0 then RENDER_ERR_BAD_OBJECT
+        elif len <> expected then RENDER_ERR_BAD_STREAM
+        else 0
+
+let private renderScanCreate (scan: RenderReplayScan) (words: int[]) (p: int) (objType: int) (len: int) =
+    let info = renderScanShape words p objType len
+    if info < 0 then info
+    elif words.[p] = 0 || words.[p] = RENDER_INTERNAL_SURFACE then RENDER_ERR_BAD_HANDLE
+    elif renderScanFind scan words words.[p] >= 0 then RENDER_ERR_BAD_OBJECT
+    elif scan.ScanCount >= RENDER_MAX_OBJECTS_PER_SUBMIT then RENDER_ERR_TABLE_FULL
+    else
+        let mutable slot = words.[p] &&& (RENDER_REPLAY_INDEX - 1)
+        while scan.ScanIndex.[slot] <> 0 do
+            slot <- (slot + 1) &&& (RENDER_REPLAY_INDEX - 1)
+        scan.ScanAt.[scan.ScanCount] <- p - 1
+        scan.ScanInfo.[scan.ScanCount] <- info
+        scan.ScanCount <- scan.ScanCount + 1
+        scan.ScanIndex.[slot] <- scan.ScanCount
+        RENDER_OK
+
+let private renderScanSet (scan: RenderReplayScan) (bit: int) (live: bool) =
+    if live then
+        scan.ScanReady <- scan.ScanReady ||| bit
+        scan.ScanTouched <- scan.ScanTouched ||| bit
+    else scan.ScanReady <- scan.ScanReady &&& ~~~bit
+
+// SET_SAMPLER_VIEWS or BIND_SAMPLER_STATES: stage, first slot (0), handles.
+let private renderScanSlots (scan: RenderReplayScan) (words: int[]) (p: int) (len: int) (objType: int) (used: int[]) =
+    let count = len - 2
+    if count < 0 || count > RENDER_REPLAY_SLOTS then RENDER_ERR_BAD_STREAM
+    elif (words.[p] <> 0 && words.[p] <> 1) || words.[p + 1] <> 0 then RENDER_ERR_BAD_ARG
+    else
+        let mutable rc = RENDER_OK
+        let mutable i = 0
+        while i < count && rc = RENDER_OK do
+            let handle = words.[p + 2 + i]
+            if handle <> 0 && renderScanObject scan words handle objType < 0 then rc <- RENDER_ERR_BAD_OBJECT
+            i <- i + 1
+        if count > used.[words.[p]] then used.[words.[p]] <- count
+        rc
+
+// Check a RESOURCE_COPY_REGION payload of `len` words at p. The validator knows the
+// resources, and has checked the rectangles.
+let private renderScanCopy (words: int[]) (p: int) (len: int) =
+    if len <> 13 then RENDER_ERR_BAD_STREAM
+    elif words.[p + 1] <> 0 || words.[p + 4] <> 0 || words.[p + 6] <> 0 || words.[p + 9] <> 0 ||
+         words.[p + 10] < 1 || words.[p + 11] < 1 || words.[p + 12] <> 1 then RENDER_ERR_BAD_ARG
+    else RENDER_OK
+
+// Whether the stream is nothing but well-formed copies. Allocates nothing.
+let private renderIsCopyStream (words: int[]) =
+    let mutable copies = true
+    let mutable pos = 0
+    while copies && pos < words.Length do
+        copies <-
+            words.[pos] = (VIRGL_CCMD_RESOURCE_COPY_REGION ||| (13 <<< 16)) &&
+            words.Length - pos > 13 &&
+            renderScanCopy words (pos + 1) 13 = RENDER_OK
+        pos <- pos + 14
+    copies
+
+// Check one packet, whose payload starts at p and lies inside the stream.
+let private renderScanPacket(scan: RenderReplayScan) (words: int[]) (p: int) =
+    let header = words.[p - 1]
+    let ccmd = header &&& 0xFF
+    let objType = renderPacketObject header
+    let len = renderPacketLength header
+    if ccmd = VIRGL_CCMD_CREATE_OBJECT then renderScanCreate scan words p objType len
+    elif ccmd = VIRGL_CCMD_BIND_OBJECT then
+        if len <> 1 then RENDER_ERR_BAD_STREAM
+        elif objType <> VIRGL_OBJ_BLEND && objType <> VIRGL_OBJ_RASTERIZER && objType <> VIRGL_OBJ_DSA &&
+             objType <> VIRGL_OBJ_VERTEX_ELEMENTS then RENDER_ERR_BAD_OBJECT
+        else
+            let found = renderScanObject scan words words.[p] objType
+            if words.[p] <> 0 && found < 0 then RENDER_ERR_BAD_OBJECT
+            else
+                renderScanSet scan (1 <<< objType) (found >= 0)
+                if found >= 0 && objType = VIRGL_OBJ_VERTEX_ELEMENTS then
+                    scan.ScanLayoutBuffers <- scan.ScanInfo.[found]
+                RENDER_OK
+    // Only renderReplayEmit destroys objects.
+    elif ccmd = VIRGL_CCMD_DESTROY_OBJECT then RENDER_ERR_BAD_OPCODE
+    elif objType <> 0 then RENDER_ERR_BAD_STREAM
+    elif ccmd = VIRGL_CCMD_BIND_SHADER then
+        if len <> 2 then RENDER_ERR_BAD_STREAM
+        elif words.[p + 1] <> 0 && words.[p + 1] <> 1 then RENDER_ERR_BAD_ARG
+        else
+            let stage = words.[p + 1]
+            let found = renderScanObject scan words words.[p] VIRGL_OBJ_SHADER
+            if words.[p] <> 0 && (found < 0 || scan.ScanInfo.[found] <> stage) then RENDER_ERR_BAD_OBJECT
+            else
+                // A depth-only pipeline binds no fragment shader, explicitly.
+                renderScanSet scan (RENDER_STATE_SHADER <<< stage) (found >= 0 || stage = 1)
+                RENDER_OK
+    elif ccmd = VIRGL_CCMD_SET_FRAMEBUFFER_STATE then
+        if len < 2 || words.[p] <> len - 2 || words.[p] > VIRGL_MAX_COLOR_BUFS then RENDER_ERR_BAD_STREAM
+        else
+            let mutable rc = RENDER_OK
+            let mutable live = false
+            let mutable i = 1
+            while i < len && rc = RENDER_OK do
+                let handle = words.[p + i]
+                if handle <> 0 then
+                    if renderScanObject scan words handle VIRGL_OBJ_SURFACE < 0 then rc <- RENDER_ERR_BAD_OBJECT
+                    else live <- true
+                i <- i + 1
+            renderScanSet scan RENDER_STATE_FRAMEBUFFER live
+            rc
+    elif ccmd = VIRGL_CCMD_SET_VERTEX_BUFFERS then
+        if len < 3 || len % 3 <> 0 || len / 3 > RENDER_REPLAY_SLOTS then RENDER_ERR_BAD_STREAM
+        else
+            scan.ScanVertexBuffers <- len / 3
+            renderScanSet scan RENDER_STATE_VERTICES true
+            RENDER_OK
+    elif ccmd = VIRGL_CCMD_SET_INDEX_BUFFER then
+        if len <> 3 && (len <> 1 || words.[p] <> 0) then RENDER_ERR_BAD_STREAM
+        else
+            renderScanSet scan RENDER_STATE_INDICES (words.[p] <> 0)
+            RENDER_OK
+    elif ccmd = VIRGL_CCMD_SET_UNIFORM_BUFFER then
+        if len <> 5 then RENDER_ERR_BAD_STREAM
+        elif (words.[p] <> 0 && words.[p] <> 1) || words.[p + 1] < 0 || words.[p + 1] >= RENDER_REPLAY_SLOTS ||
+             words.[p + 2] < 0 || words.[p + 3] < 0 then RENDER_ERR_BAD_ARG
+        else
+            if words.[p + 4] <> 0 then
+                scan.ScanUniforms.[words.[p]] <- scan.ScanUniforms.[words.[p]] ||| (1 <<< words.[p + 1])
+            RENDER_OK
+    elif ccmd = VIRGL_CCMD_SET_SAMPLER_VIEWS then
+        renderScanSlots scan words p len VIRGL_OBJ_SAMPLER_VIEW scan.ScanViews
+    elif ccmd = VIRGL_CCMD_BIND_SAMPLER_STATES then
+        renderScanSlots scan words p len VIRGL_OBJ_SAMPLER_STATE scan.ScanSamplers
+    elif ccmd = VIRGL_CCMD_SET_VIEWPORT_STATE then
+        if len <> 7 || words.[p] <> 0 then RENDER_ERR_BAD_STREAM
+        else
+            renderScanSet scan RENDER_STATE_VIEWPORT true
+            RENDER_OK
+    elif ccmd = VIRGL_CCMD_SET_SCISSOR_STATE then
+        if len <> 3 || words.[p] <> 0 then RENDER_ERR_BAD_STREAM
+        else
+            renderScanSet scan RENDER_STATE_SCISSOR true
+            RENDER_OK
+    elif ccmd = VIRGL_CCMD_SET_CONSTANT_BUFFER then
+        // Only the vertex shader's viewport correction.
+        if len <> 6 || words.[p] <> 0 || words.[p + 1] <> 0 then RENDER_ERR_BAD_STREAM
+        else
+            renderScanSet scan RENDER_STATE_CONSTANTS true
+            RENDER_OK
+    elif ccmd = VIRGL_CCMD_SET_BLEND_COLOR then
+        if len <> 4 then RENDER_ERR_BAD_STREAM
+        else
+            renderScanSet scan RENDER_STATE_BLEND_COLOR true
+            RENDER_OK
+    elif ccmd = VIRGL_CCMD_SET_STENCIL_REF then
+        if len <> 1 then RENDER_ERR_BAD_STREAM
+        else
+            renderScanSet scan RENDER_STATE_STENCIL_REF true
+            RENDER_OK
+    elif ccmd = VIRGL_CCMD_CLEAR then
+        if len <> 8 || (scan.ScanReady &&& RENDER_STATE_FRAMEBUFFER) = 0 then RENDER_ERR_BAD_STREAM
+        else RENDER_OK
+    elif ccmd = VIRGL_CCMD_DRAW_VBO then
+        if len <> 12 || words.[p + 11] <> 0 then RENDER_ERR_BAD_STREAM // count from stream output
+        elif (scan.ScanReady &&& RENDER_STATE_DRAW) <> RENDER_STATE_DRAW ||
+             scan.ScanLayoutBuffers > scan.ScanVertexBuffers then RENDER_ERR_BAD_STREAM
+        elif words.[p + 3] <> 0 && (scan.ScanReady &&& RENDER_STATE_INDICES) = 0 then RENDER_ERR_BAD_STREAM
+        else RENDER_OK
+    elif ccmd = VIRGL_CCMD_RESOURCE_COPY_REGION then renderScanCopy words p len
+    elif ccmd = VIRGL_CCMD_BLIT then
+        if len <> 21 then RENDER_ERR_BAD_STREAM else RENDER_OK
+    else RENDER_ERR_BAD_OPCODE
+
+// Whether the packets at a.[i] and b.[j] are equal, headers included.
+let private renderSamePacket (a: int[]) (i: int) (b: int[]) (j: int) =
+    let size = 1 + renderPacketLength a.[i]
+    let mutable k = 0
+    while k < size && a.[i + k] = b.[j + k] do
+        k <- k + 1
+    k = size
+
+// Write a packet of zeros but for its first two payload words, and return the
+// position after it. Counts without writing if `out` is empty.
+let private renderPutPacket (out: int[]) (at: int) (ccmd: int) (objType: int) (len: int) (first: int) (second: int) =
+    if out.Length > 0 then
+        out.[at] <- ccmd ||| (objType <<< 8) ||| (len <<< 16)
+        if len > 0 then out.[at + 1] <- first
+        if len > 1 then out.[at + 2] <- second
+    at + 1 + len
+
+// Write the submission into a zeroed array, or only measure it if that is empty.
+// Returns its length. `keepOthers` spares held objects whose handles are not in the stream.
+let private renderReplayEmit (scan: RenderReplayScan) (previous: int[]) (keepOthers: bool) (words: int[]) (out: int[]) =
+    let mutable at = 0
+    // Nothing is bound yet, so stale objects can go. A replacement under the same
+    // handle, whatever its type, comes later.
+    let mutable pos = 0
+    while pos < previous.Length do
+        let found = renderScanFind scan words previous.[pos + 1]
+        if (if found < 0 then not keepOthers else not scan.ScanKept.[found]) then
+            at <- renderPutPacket out at VIRGL_CCMD_DESTROY_OBJECT (renderPacketObject previous.[pos]) 1 previous.[pos + 1] 0
+        pos <- pos + 1 + renderPacketLength previous.[pos]
+
+    pos <- 0
+    let mutable next = 0
+    while pos < words.Length do
+        let size = 1 + renderPacketLength words.[pos]
+        let mutable skip = false
+        if (words.[pos] &&& 0xFF) = VIRGL_CCMD_CREATE_OBJECT then
+            skip <- scan.ScanKept.[next]
+            next <- next + 1
+        if not skip then
+            if out.Length > 0 then
+                for i = 0 to size - 1 do
+                    out.[at + i] <- words.[pos + i]
+            at <- at + size
+        pos <- pos + size
+
+    let touched = scan.ScanTouched
+    if (touched &&& RENDER_STATE_FRAMEBUFFER) <> 0 then
+        at <- renderPutPacket out at VIRGL_CCMD_SET_FRAMEBUFFER_STATE 0 2 0 0
+    if (touched &&& RENDER_STATE_VERTICES) <> 0 then
+        at <- renderPutPacket out at VIRGL_CCMD_SET_VERTEX_BUFFERS 0 0 0 0
+    if (touched &&& RENDER_STATE_INDICES) <> 0 then
+        at <- renderPutPacket out at VIRGL_CCMD_SET_INDEX_BUFFER 0 1 0 0
+    for stage = 0 to 1 do
+        for slot = 0 to RENDER_REPLAY_SLOTS - 1 do
+            if ((scan.ScanUniforms.[stage] >>> slot) &&& 1) <> 0 then
+                at <- renderPutPacket out at VIRGL_CCMD_SET_UNIFORM_BUFFER 0 5 stage slot
+        if scan.ScanViews.[stage] > 0 then
+            at <- renderPutPacket out at VIRGL_CCMD_SET_SAMPLER_VIEWS 0 (2 + scan.ScanViews.[stage]) stage 0
+        if scan.ScanSamplers.[stage] > 0 then
+            at <- renderPutPacket out at VIRGL_CCMD_BIND_SAMPLER_STATES 0 (2 + scan.ScanSamplers.[stage]) stage 0
+        if (touched &&& (RENDER_STATE_SHADER <<< stage)) <> 0 then
+            at <- renderPutPacket out at VIRGL_CCMD_BIND_SHADER 0 2 0 stage
+    for objType = VIRGL_OBJ_BLEND to VIRGL_OBJ_VERTEX_ELEMENTS do
+        if (touched &&& (1 <<< objType)) <> 0 then
+            at <- renderPutPacket out at VIRGL_CCMD_BIND_OBJECT objType 1 0 0
+    if (touched &&& RENDER_STATE_BLEND_COLOR) <> 0 then
+        at <- renderPutPacket out at VIRGL_CCMD_SET_BLEND_COLOR 0 4 0 0
+    if (touched &&& RENDER_STATE_STENCIL_REF) <> 0 then
+        at <- renderPutPacket out at VIRGL_CCMD_SET_STENCIL_REF 0 1 0 0
+
+    for i = 0 to scan.ScanCount - 1 do
+        let packet = scan.ScanAt.[i]
+        let objType = renderPacketObject words.[packet]
+        if renderIsResourceObject objType then
+            at <- renderPutPacket out at VIRGL_CCMD_DESTROY_OBJECT objType 1 words.[packet + 1] 0
+    at
+
+// Copies of the stream's immutable CREATE_OBJECT packets, `size` words in all.
+let private renderReplayRetain (scan: RenderReplayScan) (words: int[]) (size: int) =
+    let kept = Array.zeroCreate<int> size
+    let mutable at = 0
+    for i = 0 to scan.ScanCount - 1 do
+        let packet = scan.ScanAt.[i]
+        if not (renderIsResourceObject (renderPacketObject words.[packet])) then
+            let length = 1 + renderPacketLength words.[packet]
+            for k = 0 to length - 1 do
+                kept.[at + k] <- words.[packet + k]
+            at <- at + length
+    kept
+
+// Copies of the held packets whose handles the stream does not take, `size` words in all.
+let private renderReplayOthers (scan: RenderReplayScan) (previous: int[]) (words: int[]) (size: int) =
+    let kept = Array.zeroCreate<int> size
+    let mutable at = 0
+    let mutable pos = 0
+    while pos < previous.Length do
+        let length = 1 + renderPacketLength previous.[pos]
+        if renderScanFind scan words previous.[pos + 1] < 0 then
+            for k = 0 to length - 1 do
+                kept.[at + k] <- previous.[pos + k]
+            at <- at + length
+        pos <- pos + length
+    kept
+
+// Returns struct (status, words to submit, new replay). Commit the new replay only
+// after the submission's last fence has completed; if any part fails, the context's
+// state is unknown and it must be destroyed. The output may exceed one SUBMIT_3D, up to
+// RENDER_REPLAY_MAX_WORDS: submit it in order, as renderNextSlice divides it. After any
+// error the stream must not be submitted. The output is one NOP if the stream only creates
+// objects that are already there: a submission needs a word to be fenced. `rewritten`
+// is not changed, and the replay never refers to it, but it is itself the output if it
+// holds only copies.
+let renderPrepareReplay (previous: RenderReplay) (rewritten: int[]) : struct (int * int[] * RenderReplay) =
+    if rewritten.Length < 1 || rewritten.Length > RENDER_MAX_SUBMIT_BYTES / 4 then
+        struct (RENDER_ERR_BAD_STREAM, [||], previous)
+    // Copies use no objects or bindings: nothing to add, replace or undo.
+    elif renderIsCopyStream rewritten then struct (RENDER_OK, rewritten, previous)
+    else
+        let scan : RenderReplayScan =
+            { ScanIndex = Array.zeroCreate<int> RENDER_REPLAY_INDEX
+              ScanAt = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT
+              ScanInfo = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT
+              ScanKept = Array.zeroCreate<bool> RENDER_MAX_OBJECTS_PER_SUBMIT
+              ScanViews = Array.zeroCreate<int> 2
+              ScanSamplers = Array.zeroCreate<int> 2
+              ScanUniforms = Array.zeroCreate<int> 2
+              ScanCount = 0
+              ScanTouched = 0
+              ScanReady = 0
+              ScanLayoutBuffers = 0
+              ScanVertexBuffers = 0 }
+        let mutable rc = RENDER_OK
+        let mutable pos = 0
+        while pos < rewritten.Length && rc = RENDER_OK do
+            let len = renderPacketLength rewritten.[pos]
+            if len > rewritten.Length - pos - 1 then rc <- RENDER_ERR_BAD_STREAM
+            else rc <- renderScanPacket scan rewritten (pos + 1)
+            pos <- pos + 1 + len
+        if rc <> RENDER_OK then struct (rc, [||], previous)
+        else
+            // Find what the context already holds.
+            let old = previous.ReplayWords
+            let mutable replaced = false // a held object's handle now names another
+            let mutable keptWords = 0
+            let mutable otherObjects = 0 // held, and not named by this stream
+            let mutable otherWords = 0
+            pos <- 0
+            while pos < old.Length do
+                let length = 1 + renderPacketLength old.[pos]
+                let found = renderScanFind scan rewritten old.[pos + 1]
+                if found < 0 then
+                    otherObjects <- otherObjects + 1
+                    otherWords <- otherWords + length
+                elif renderSamePacket old pos rewritten scan.ScanAt.[found] then
+                    scan.ScanKept.[found] <- true
+                    keptWords <- keptWords + length
+                else replaced <- true
+                pos <- pos + length
+            let mutable immutableWords = 0
+            let mutable resourceWords = 0
+            for i = 0 to scan.ScanCount - 1 do
+                let header = rewritten.[scan.ScanAt.[i]]
+                let length = 1 + renderPacketLength header
+                if renderIsResourceObject (renderPacketObject header) then resourceWords <- resourceWords + length
+                else immutableWords <- immutableWords + length
+
+            // A pass without immutable objects says nothing about the next draw's. Keep
+            // them if, with this pass's temporary objects, all fit the limits of one stream.
+            let keepOthers =
+                immutableWords = 0 &&
+                otherObjects + scan.ScanCount <= RENDER_MAX_OBJECTS_PER_SUBMIT &&
+                otherWords + resourceWords <= RENDER_MAX_SUBMIT_BYTES / 4
+
+            let size = renderReplayEmit scan old keepOthers rewritten [||]
+            // The bound covers every case; this only guards against an error in it.
+            if size > RENDER_REPLAY_MAX_WORDS then struct (RENDER_ERR_BAD_BOUNDS, [||], previous)
+            else
+                // Zeroed, so an otherwise empty output is a single NOP.
+                let out = Array.zeroCreate<int> (if size = 0 then 1 else size)
+                renderReplayEmit scan old keepOthers rewritten out |> ignore
+                let replay =
+                    if not replaced && (keepOthers || (otherObjects = 0 && keptWords = immutableWords)) then previous
+                    elif keepOthers then { ReplayWords = renderReplayOthers scan old rewritten otherWords }
+                    else { ReplayWords = renderReplayRetain scan rewritten immutableWords }
+                struct (RENDER_OK, out, replay)
 
 // ============================================================================
 // Desktop image blit encoder, shared by the VirtIO GPU driver and host tests.

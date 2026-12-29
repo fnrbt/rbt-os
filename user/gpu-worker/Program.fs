@@ -18,6 +18,10 @@ extern int worker_reply(uint32 lane, uint32 serial, uint32 kind, uint32 backend,
 extern void worker_close()
 [<DllImport("rbt_pal")>]
 extern int64 rbt_pal_write_log(uint64 cap, byte[] message, unativeint length)
+[<DllImport("rbt_pal")>]
+extern int64 rbt_pal_gpu_open_session(uint64 cap)
+[<DllImport("rbt_pal")>]
+extern int rbt_pal_gpu_close_session(int64 session)
 
 /// The largest Render/1 frame: one frozen grant from the multiplexing host, which is
 /// RBT_RING_MAX_RECV_GRANT in rbt_ring.h. The command stream inside a frame keeps its
@@ -70,53 +74,104 @@ type OpenLane =
     }
 
 /// A failed or closed lane refuses requests. Only the trusted host can make a Closed
-/// lane Unopened again. Leaked is final: the lane's device may still hold resources.
+/// lane Unopened again. Leaked is final: the lane may still hold GPU resources.
 type Lane =
     | Unopened
+    /// A session that needs no GPU context of its own, such as a software one.
     | Open of OpenLane
+    /// A session in its own GPU context. dropContext is called once, after the session
+    /// is disposed, and tells whether the context is gone.
+    | Scoped of OpenLane * dropContext: (unit -> bool)
     | Closed
     | Leaked
 
-/// Each session owns its own device, so lanes share no GPU objects. cap is positive,
-/// or 0 if there is no GPU.
-let openSession (cap: int64) : OpenLane =
-    if cap > 0L then
-        let device = new VirglDevice(Gpu1Transport(uint64 cap, true))
+/// Disposes the device or its session, then drops the GPU context under it. The context
+/// is dropped even if disposal fails. Either step fails by returning false or by raising.
+let release (dispose: unit -> bool) (dropContext: unit -> bool) : Result<unit, string> =
+    let attempt what step =
+        try if step () then [] else [ what + " failed" ]
+        with e -> [ what + " failed: " + e.Message ]
+    let disposal = attempt "lane cleanup" dispose
+    let drop = attempt "GPU context drop" dropContext
+    match disposal @ drop with
+    | [] -> Ok()
+    | errors -> Error(String.concat "; " errors)
+
+/// Opens a VirGL session in the GPU context that dropContext ends. If this raises, the
+/// context has been dropped, and the lane is Closed, or Leaked if any cleanup failed.
+let openScoped (lanes: Lane[]) index (createDevice: unit -> VirglDevice) (dropContext: unit -> bool) : Session =
+    lanes.[index] <- Leaked // Until the lane owns the context or it is known to be gone.
+    let mutable created: VirglDevice option = Option.None
+    try
+        let device = createDevice ()
+        created <- Some device
         let exportImage (texture: GpuTexture) (_: TextureDescriptor) (_: uint64) : Result<uint64, string> =
             try Ok(uint64 (device.ExportImage texture))
             with e -> Error e.Message
-        { Session = new Session(device, Some exportImage, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
+        let lane =
+            { Session = new Session(device, Some exportImage, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
 #if RBT_GPU_QA
-          Device = Some device
-          DrawReported = false
-#endif
-        }
-    else
-        match Software.SoftwareDevice.create () with
-        | Ok device ->
-            { Session = new Session(device, Option.None, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
-#if RBT_GPU_QA
-              Device = Option.None
+              Device = Some device
               DrawReported = false
 #endif
             }
+        lanes.[index] <- Scoped(lane, dropContext)
+        lane.Session
+    with e ->
+        let device = created
+        let dispose () =
+            match device with
+            | Some device -> (device :> IGpuDevice).Dispose()
+            | Option.None -> ()
+            true
+        match release dispose dropContext with
+        | Ok() ->
+            lanes.[index] <- Closed
+            invalidOp e.Message
+        | Error cleanup -> invalidOp (e.Message + "; " + cleanup)
+
+/// Opens an Unopened lane's session. Each owns its own device, and each VirGL device its
+/// own GPU context, so lanes share no GPU objects. cap is positive, or 0 if there is no
+/// GPU. It only opens contexts: a lane that cannot get one fails.
+let openSession (cap: int64) (lanes: Lane[]) index : Session =
+    if cap > 0L then
+        let context = rbt_pal_gpu_open_session (uint64 cap)
+        if context < 0L then invalidOp "cannot open a GPU context"
+        openScoped lanes index
+            (fun () -> new VirglDevice(Gpu1Transport(uint64 context, true)))
+            (fun () -> rbt_pal_gpu_close_session context = 0)
+    else
+        match Software.SoftwareDevice.create () with
+        | Ok device ->
+            let lane =
+                { Session = new Session(device, Option.None, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
+#if RBT_GPU_QA
+                  Device = Option.None
+                  DrawReported = false
+#endif
+                }
+            lanes.[index] <- Open lane
+            lane.Session
         | Error message -> invalidOp message
 
-/// Ends the lane's session, if it has one. An Error is reported once, by the call that
-/// ended the lane, and leaves it Leaked. Otherwise the lane is Closed, unless it was
-/// Leaked already. A session that failed has cleaned up after itself, so disposing it
-/// raises nothing; its CleanupFailed still tells whether that worked.
+/// Ends the lane's session and GPU context, if it has them. An Error is reported once, by
+/// the call that ended the lane, and leaves it Leaked. Otherwise the lane is Closed, unless
+/// it was Leaked already. A session that failed has cleaned up after itself, so disposing
+/// it raises nothing; its CleanupFailed still tells whether that worked.
 let closeLane (lanes: Lane[]) index : Result<unit, string> =
-    match lanes.[index] with
-    | Open lane ->
+    let close (session: Session) dropContext =
         lanes.[index] <- Leaked // Until the cleanup is known to have succeeded.
-        try
-            (lane.Session :> IDisposable).Dispose()
-            if lane.Session.CleanupFailed then Error "lane cleanup failed"
-            else
-                lanes.[index] <- Closed
-                Ok()
-        with e -> Error("lane cleanup failed: " + e.Message)
+        let dispose () =
+            (session :> IDisposable).Dispose()
+            not session.CleanupFailed
+        match release dispose dropContext with
+        | Ok() ->
+            lanes.[index] <- Closed
+            Ok()
+        | Error message -> Error message
+    match lanes.[index] with
+    | Open lane -> close lane.Session (fun () -> true)
+    | Scoped(lane, dropContext) -> close lane.Session dropContext
     | Unopened ->
         lanes.[index] <- Closed
         Ok()
@@ -148,14 +203,11 @@ let execute (cap: Lazy<int64>) (lanes: Lane[]) index (serial: uint32) (frame: by
     // Outside the try, so that a bad capability is never just this lane's failure.
     match lanes.[index] with
     | Unopened -> if cap.Value < 0L then raise CapsFailed
-    | Open _ | Closed | Leaked -> ()
+    | Open _ | Scoped _ | Closed | Leaked -> ()
     try
         match lanes.[index] with
-        | Open lane -> submit lane.Session
-        | Unopened ->
-            let lane = openSession cap.Value
-            lanes.[index] <- Open lane
-            submit lane.Session
+        | Open lane | Scoped(lane, _) -> submit lane.Session
+        | Unopened -> submit (openSession cap.Value lanes index)
         // Not an Error, so a client cannot flood the log through a dead lane.
         | Closed | Leaked -> Ok(struct (KindFailure, 0u, Array.empty<byte>, 0u, 0u))
     with e -> fail e.Message
@@ -193,7 +245,7 @@ let backendOf (cap: Lazy<int64>) = if cap.IsValueCreated && cap.Value > 0L then 
 /// it once the image's completion has been sent. The peer sees none of this.
 let reportDraws (lanes: Lane[]) (lane: uint32) (serial: uint32) (ticket: uint32) =
     match lanes.[int lane] with
-    | Open({ Device = Some device; DrawReported = false } as state) ->
+    | Scoped(({ Device = Some device; DrawReported = false } as state), _) ->
         let struct (draws, indices) = device.LastExportDraws
         if draws > 0 then
             state.DrawReported <- true

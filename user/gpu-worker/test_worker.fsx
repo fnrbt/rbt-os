@@ -349,7 +349,96 @@ let testCapability () =
     ensure "A failed capability opened a session" (not lanes[1].IsOpen)
     printfn "PASS: the capability is read by the first request, and a failed one is fatal"
 
+/// Lanes that own a GPU context. The sessions are software ones and the contexts are
+/// counters, so this covers who drops a context, when, and what a failure does.
+let testContexts () =
+    let cap, lanes = noGpu (), newLanes ()
+    let idle = frame [| Cmd.WaitIdle |] [||] 0UL
+    let malformed = Array.copy idle
+    malformed[0] <- malformed[0] ^^^ 1uy
+    /// Opens a lane, gives it a context whose drop ends with outcome, and returns the
+    /// number of drops so far.
+    let openScoped lane (outcome: unit -> bool) =
+        send cap lanes lane 1u idle |> succeeds "scoped lane"
+        let opened =
+            match lanes[int lane] with
+            | GpuWorker.Open opened -> opened
+            | other -> failwithf "A software lane is not a plain session: %A" other
+        let drops = ref 0
+        let drop () =
+            drops.Value <- drops.Value + 1
+            // A live session would accept its next serial.
+            match opened.Session.SubmitWithExtent(2UL, idle, idle.Length) with
+            | Error _ -> outcome ()
+            | Ok _ -> failwith "context dropped before its session"
+        lanes[int lane] <- GpuWorker.Scoped(opened, drop)
+        fun () -> drops.Value
+    let refuses label lane =
+        match send cap lanes lane 1u idle with
+        | Ok(struct (kind, 0u, _, 0u, 0u)) when kind = GpuWorker.KindFailure -> ()
+        | other -> failwithf "%s: answered %A" label other
+    let leaked label lane =
+        match send cap lanes (recycle lane) 0u [||] with
+        | Error _ -> ()
+        | other -> failwithf "%s: lane was recycled: %A" label other
+        ensure (label + ": lane is not leaked") (lanes[int lane].IsLeaked)
+        refuses label lane
+    try
+        let neighbour = openScoped 8u (fun () -> true)
+
+        // A trusted close, a client's close and a failed request each drop it once.
+        let recycled = openScoped 1u (fun () -> true)
+        send cap lanes (recycle 1u) 0u [||] |> succeeds "recycle"
+        ensure "Recycled lane was not reset" (lanes[1].IsUnopened && recycled () = 1)
+        let closed = openScoped 1u (fun () -> true)
+        send cap lanes (1u ||| GpuWorker.CloseFlag) 0u [||] |> succeeds "client close"
+        ensure "Client close" (lanes[1].IsClosed && closed () = 1)
+        let failed = openScoped 2u (fun () -> true)
+        send cap lanes 2u 2u malformed |> fails "failed submit" "invalid magic" cap lanes 2u 3u
+        send cap lanes (recycle 2u) 0u [||] |> succeeds "recycle after failure"
+        ensure "Failed submit" (lanes[2].IsUnopened && failed () = 1)
+
+        // A context that may still be live retires its lane, and is not dropped again.
+        for lane, label, outcome in
+            [ 3u, "refused drop", (fun () -> false)
+              4u, "raising drop", (fun () -> failwith "drop raised") ] do
+            let drops = openScoped lane outcome
+            leaked label lane
+            leaked (label + ", again") lane
+            ensure (label + ": dropped more than once") (drops () = 1)
+
+        // The same holds when the session never came to exist.
+        let initialize (lane: uint32) outcome =
+            let counted = ref 0
+            let raised =
+                try
+                    GpuWorker.openScoped lanes (int lane) (fun () -> failwith "no device")
+                        (fun () -> counted.Value <- counted.Value + 1; outcome)
+                    |> ignore
+                    false
+                with e -> e.Message.Contains "no device"
+            ensure "Failed initialization" (raised && counted.Value = 1)
+        initialize 5u true
+        send cap lanes (recycle 5u) 0u [||] |> succeeds "recycle after failed initialization"
+        initialize 6u false
+        leaked "failed initialization" 6u
+
+        // Disposal that raises neither skips the drop nor is forgotten.
+        let dropped = ref false
+        match GpuWorker.release (fun () -> failwith "dispose raised") (fun () -> dropped.Value <- true; true) with
+        | Error message when message.Contains "dispose raised" -> ()
+        | other -> failwithf "Raising disposal: %A" other
+        ensure "Raising disposal skipped the drop" dropped.Value
+
+        ensure "A neighbour's context was dropped" (neighbour () = 0)
+        closeAll lanes
+        closeAll lanes
+        ensure "Final cleanup" (neighbour () = 1)
+    finally closeAll lanes
+    printfn "PASS: a GPU context is dropped once, after its session, and a failed drop retires the lane"
+
 testDrawAndIsolation ()
 testRecycling ()
 testLimits ()
 testCapability ()
+testContexts ()

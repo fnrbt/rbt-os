@@ -69,8 +69,19 @@ let size h = (h >>> 12) &&& 255
 let flags h = (h >>> 20) &&& 15
 let context h = h >>> 24
 
+// Every device context the host may create. Venus exists only during the boot
+// probe and never carries a render stream or a transfer.
+let legacyContext = 1 // one submission, then destroyed
+let venusContext = 2
+let desktopContext = 3 // trusted compositor
+let firstContext = 4 // retained, one per granted render client
+let contextSlots = 64
+let renderContext id =
+    id = legacyContext || id = desktopContext || (id >= firstContext && id < firstContext + contextSlots)
+
 // Header authority is specific to the requested operation. A provider may
 // not substitute a context, elide a fence, or turn a transfer into a release.
+// id is the context the host chose, for the operations that name one.
 let permits op h id =
     if op = displayInfo then h = header 0x100 24 0 0
     elif op = createSurface then h = header 0x101 40 0 0
@@ -86,9 +97,9 @@ let permits op h id =
     elif op = createResource then h = header 0x204 72 0 0
     elif op = bind then h = header 0x202 32 0 id
     elif op = unbind then h = header 0x203 32 0 id
-    elif op = upload then h = header 0x205 72 1 1
-    elif op = readback then h = header 0x206 72 1 1
-    elif op = submit then h = header 0x207 32 1 1
+    elif op = upload then renderContext id && h = header 0x205 72 1 id
+    elif op = readback then renderContext id && h = header 0x206 72 1 id
+    elif op = submit then renderContext id && h = header 0x207 32 1 id
     elif op = createBlob then h = header 0x10c 56 0 2
     elif op = mapBlob then h = header 0x208 40 0 0
     elif op = unmapBlob then h = header 0x209 32 0 0

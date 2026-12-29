@@ -678,12 +678,12 @@ static inline int pal_str_eq_len(const uint8_t *a, uint32_t alen, const char *b)
 }
 
 static inline void pal_wr_u8(uint8_t *buf, uint32_t *pos, uint32_t cap, uint8_t v, int *ok) {
-    if (*pos + 1U > cap) { *ok = 0; return; }
+    if (*pos >= cap) { *ok = 0; return; }
     buf[(*pos)++] = v;
 }
 
 static inline void pal_wr_u32(uint8_t *buf, uint32_t *pos, uint32_t cap, uint32_t v, int *ok) {
-    if (*pos + 4U > cap) { *ok = 0; return; }
+    if (*pos > cap || cap - *pos < 4U) { *ok = 0; return; }
     buf[*pos + 0] = (uint8_t)(v & 0xFFU);
     buf[*pos + 1] = (uint8_t)((v >> 8) & 0xFFU);
     buf[*pos + 2] = (uint8_t)((v >> 16) & 0xFFU);
@@ -692,7 +692,7 @@ static inline void pal_wr_u32(uint8_t *buf, uint32_t *pos, uint32_t cap, uint32_
 }
 
 static inline void pal_wr_i64(uint8_t *buf, uint32_t *pos, uint32_t cap, int64_t v, int *ok) {
-    if (*pos + 8U > cap) { *ok = 0; return; }
+    if (*pos > cap || cap - *pos < 8U) { *ok = 0; return; }
     uint64_t u = (uint64_t)v;
     for (uint32_t i = 0; i < 8U; i++) {
         buf[*pos + i] = (uint8_t)((u >> (i * 8U)) & 0xFFULL);
@@ -701,7 +701,7 @@ static inline void pal_wr_i64(uint8_t *buf, uint32_t *pos, uint32_t cap, int64_t
 }
 
 static inline void pal_wr_bytes_raw(uint8_t *buf, uint32_t *pos, uint32_t cap, const uint8_t *src, uint32_t len, int *ok) {
-    if (len > cap - *pos) { *ok = 0; return; }
+    if (*pos > cap || len > cap - *pos) { *ok = 0; return; }
     if (len > 0U) {
         pal_copy(buf + *pos, src, len);
         *pos += len;
@@ -944,6 +944,16 @@ static int pal_expect_object(uint32_t rx_len, uint32_t *pos, int64_t *out) {
     return 0;
 }
 
+/* Standard method 1: release a dynamic object. Caller holds g_pal_rpc_lock. */
+static int pal_drop_object(int64_t object) {
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int ok = 1;
+    uint32_t pos = pal_rpc_begin((uint64_t)object, 1U /* drop */, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    return (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+            pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+}
+
 static int pal_expect_bytes_slice(uint32_t rx_len, uint32_t *pos, const uint8_t **out_ptr, uint32_t *out_len) {
     uint8_t tag = 0U;
     uint32_t n = 0U;
@@ -1155,9 +1165,7 @@ int64_t rbt_pal_pkg_open_asset(uint64_t pkg_cap, uint64_t hash_hi, uint64_t hash
     if (!ok || pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) != 0 ||
         pal_expect_word(rx_len, &rpos, &sz) != 0 || sz < 0) {
         int saved_err = *rbt_pal_errno();
-        pos = pal_rpc_begin((uint64_t)blob_target, 1U /* drop */, &req_id, &ok);
-        pal_rv_empty(&pos, &ok);
-        if (ok) (void)pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL);
+        (void)pal_drop_object(blob_target);
         rbt_set_errno(saved_err);
         pal_unlock();
         return -1;
@@ -1224,13 +1232,8 @@ int rbt_pal_pkg_close_asset(int64_t asset_handle) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
-    int ok = 1;
     pal_lock();
-    uint32_t pos = pal_rpc_begin((uint64_t)asset_handle, 1U /* drop */, &req_id, &ok);
-    pal_rv_empty(&pos, &ok);
-    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
-              pal_expect_empty(rx_len, &rpos) == 0) ? 0 : -1;
+    int rc = pal_drop_object(asset_handle);
     pal_unlock();
     return rc;
 }
@@ -2081,6 +2084,42 @@ int rbt_pal_gpu_caps(uint64_t gpu_cap, rbt_pal_gpu_caps_t *out_caps) {
     out_caps->width = (uint32_t)width;
     out_caps->height = (uint32_t)height;
     return 0;
+}
+
+/* Dynamic objects start here; smaller values are the static grants. */
+#define PAL_DYNAMIC_CAP_MIN 100
+
+int64_t rbt_pal_gpu_open_session(uint64_t gpu_cap) {
+    if (gpu_cap == 0ULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    uint32_t req_id = 0U, rx_len = 0U, rpos = 0U;
+    int64_t session = 0;
+    int ok = 1;
+    pal_lock();
+    uint32_t pos = pal_rpc_begin(gpu_cap, 12U /* open_session */, &req_id, &ok);
+    pal_rv_empty(&pos, &ok);
+    int rc = (ok && pal_rpc_transact(req_id, pos, &rx_len, &rpos, NULL) == 0 &&
+              pal_expect_object(rx_len, &rpos, &session) == 0) ? 0 : -1;
+    pal_unlock();
+    if (rc != 0) return -1;
+    if (session < PAL_DYNAMIC_CAP_MIN) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return session;
+}
+
+int rbt_pal_gpu_close_session(int64_t session) {
+    if (session < PAL_DYNAMIC_CAP_MIN) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    pal_lock();
+    int rc = pal_drop_object(session);
+    pal_unlock();
+    return rc;
 }
 
 int rbt_pal_gpu_submit3d(

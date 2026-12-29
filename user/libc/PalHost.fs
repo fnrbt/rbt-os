@@ -1729,6 +1729,60 @@ let private runWithPkgCore
                                         // Persistent attachments are for ring workers only. Without the
                                         // grant the driver rejects every descriptor that names one.
                                         if useRingLink then renderGrantCache gpuSeam 0 |> ignore
+                                        // Slot 0 is the table above; 1..8 belong to open_session objects.
+                                        // A slot is internal bookkeeping and never reaches a guest.
+                                        let gpuSessionMax = 8
+                                        let gpuScopes : RenderTable option[] = Array.create (gpuSessionMax + 1) None
+                                        gpuScopes.[0] <- Some gpuSeam
+                                        // Tickets count up across all scopes, so one ticket never names two
+                                        // images. Only the newest is redeemable, whichever scope exported it:
+                                        // gpuPendingSlot is that scope's slot, or -1 when none is pending.
+                                        let mutable gpuLastTicket = 0
+                                        let mutable gpuPendingSlot = -1
+                                        // All scopes share one worker's cache limits. Run after the scope's own
+                                        // plan, which has already rejected repeated keys.
+                                        let gpuAdmitCache (scopeSeam: RenderTable) (descs: RenderUser3dResource[]) : int =
+                                            let mutable newSlots = 0
+                                            let mutable newBytes = 0L
+                                            for di = 0 to descs.Length - 1 do
+                                                let key = renderCacheKey descs.[di]
+                                                if key > 0 && renderCacheDevice scopeSeam 0 key = 0 then
+                                                    newSlots <- newSlots + 1
+                                                    newBytes <- newBytes + int64 descs.[di].ByteSize
+                                            if newSlots = 0 then RENDER_OK
+                                            else
+                                                for si = 0 to gpuSessionMax do
+                                                    match gpuScopes.[si] with
+                                                    | Some held ->
+                                                        newSlots <- newSlots + renderCacheLive held 0
+                                                        newBytes <- newBytes + renderCacheBytes held 0
+                                                    | None -> ()
+                                                if newSlots > RENDER_CACHE_SLOTS || newBytes > int64 RENDER_CACHE_MAX_BYTES then
+                                                    RENDER_ERR_TABLE_FULL
+                                                else RENDER_OK
+                                        // Success supersedes any scope's pending ticket; failure leaves it redeemable.
+                                        let gpuExportImage (scopeSlot: int) (scopeSeam: RenderTable) (descs: RenderUser3dResource[]) (cmds: int[]) (upload: int) (index: int) : int =
+                                            scopeSeam.LastImageTicket <- gpuLastTicket
+                                            let ticket = vgpuSubmitImageFor scopeSeam descs cmds upload index
+                                            if ticket > 0 then
+                                                // The driver replaces only this scope's own pending image.
+                                                if gpuPendingSlot >= 0 && gpuPendingSlot <> scopeSlot then
+                                                    match gpuScopes.[gpuPendingSlot] with
+                                                    | Some previous -> vgpuCancelImageFor previous gpuLastTicket
+                                                    | None -> ()
+                                                gpuLastTicket <- ticket
+                                                gpuPendingSlot <- scopeSlot
+                                            ticket
+                                        // 0 = no such image. The ticket is kept then, as the driver allows a
+                                        // retry after a failed allocation.
+                                        let gpuTakeImage (ticket: int) : int =
+                                            let mutable buf = 0
+                                            if ticket > 0 && ticket = gpuLastTicket && gpuPendingSlot >= 0 then
+                                                match gpuScopes.[gpuPendingSlot] with
+                                                | Some held -> buf <- vgpuTakeImage held ticket
+                                                | None -> ()
+                                                if buf <> 0 then gpuPendingSlot <- -1
+                                            buf
                                         let hwBackendKind =
                                             if gpuBackend = 2 then GPU_HW_INTEL_GEN12
                                             elif gpuBackend = 3 then GPU_HW_AMD_GCN3
@@ -1796,13 +1850,15 @@ let private runWithPkgCore
                                                         // These flags advertise raw BO, batch and present methods.
                                                         ("hw_caps", CapRpc.Word (if gpuRenderOnly then 0L else int64 hwCapFlags))
                                                     |])
-                                        let gpuSubmitMethod =
+                                        // The object called selects the scope; no argument names one. A dropped
+                                        // session clears scopeLive.[0], which its methods check first.
+                                        let gpuSubmitMethodFor (scopeSlot: int) (scopeSeam: RenderTable) (scopeLive: bool[]) =
                                                 CapRpc.methodOf 3 "submit3d" CapRpc.tupleKind CapRpc.wordKind (fun arg ->
                                                     match arg with
                                                     | CapRpc.Tuple items when items.Length = 7 ->
                                                         match items.[0], items.[1], items.[2], items.[3], items.[4], items.[5], items.[6] with
                                                         | CapRpc.Bytes resFb, CapRpc.Bytes streamFb, CapRpc.Word upOffW, CapRpc.Word upLenW, CapRpc.Word rbIdxW, CapRpc.Word rbOffW, CapRpc.Word rbLenW ->
-                                                            if not (vgpuIsVirglReady ()) then
+                                                            if not scopeLive.[0] || not (vgpuIsVirglReady ()) then
                                                                 CapRpc.Word (int64 RENDER_ERR_RETIRED)
                                                             // Bound both before copying either into this heap.
                                                             elif bufFrozenLength resFb > RENDER_MAX_USER3D_RESOURCES * 36 then
@@ -1858,11 +1914,14 @@ let private runWithPkgCore
                                                                             // Refuse before allocating what the driver could never accept.
                                                                             // It runs the same plan again on the same descriptors.
                                                                             let uploadBytes = if upLen > 0 && upLen < 4096 then 4096 else upLen
-                                                                            let struct (planRc, _) =
-                                                                                renderPlanUser3d gpuSeam 0 resources (int64 uploadBytes)
+                                                                            let struct (scopePlanRc, _) =
+                                                                                renderPlanUser3d scopeSeam 0 resources (int64 uploadBytes)
                                                                                                  (if imageExport then -1 else rbIdx)
                                                                                                  (if imageExport then rbIdx else -1)
                                                                                                  (Array.create nRes -1)
+                                                                            let planRc =
+                                                                                if scopePlanRc <> RENDER_OK then scopePlanRc
+                                                                                else gpuAdmitCache scopeSeam resources
                                                                             let mutable prepOk = planRc = RENDER_OK
                                                                             let mutable uploadBuf = 0
                                                                             let mutable rbBuf = 0
@@ -1887,8 +1946,8 @@ let private runWithPkgCore
                                                                             let rc =
                                                                                 if planRc <> RENDER_OK then planRc
                                                                                 elif not prepOk then RENDER_ERR_BAD_BOUNDS
-                                                                                elif imageExport then vgpuSubmitImageFor gpuSeam resources words uploadBuf rbIdx
-                                                                                else vgpuSubmitUser3dFor gpuSeam 0 resources words uploadBuf rbBuf rbIdx
+                                                                                elif imageExport then gpuExportImage scopeSlot scopeSeam resources words uploadBuf rbIdx
+                                                                                else vgpuSubmitUser3dFor scopeSeam 0 resources words uploadBuf rbBuf rbIdx
                                                                             let mutable finalRc = rc
                                                                             if rc = RENDER_OK && rbIdx >= 0 && not imageExport then
                                                                                 match incomingSidecarShm with
@@ -1903,13 +1962,46 @@ let private runWithPkgCore
                                                         | _ -> CapRpc.Error CapRpc.badType
                                                     | _ -> CapRpc.Error CapRpc.badType)
                                         // Ring workers only, like the grant above.
-                                        let gpuReleaseTextureMethod =
+                                        let gpuReleaseTextureMethodFor (scopeSeam: RenderTable) (scopeLive: bool[]) =
                                                 CapRpc.methodOf 11 "release_texture" CapRpc.wordKind CapRpc.wordKind (fun arg ->
                                                     match arg with
                                                     | CapRpc.Word keyW ->
-                                                        if keyW < 1L || keyW > 0x7FFFFFFFL then CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
-                                                        else CapRpc.Word (int64 (vgpuReleaseTexture gpuSeam (int keyW)))
+                                                        if not scopeLive.[0] then CapRpc.Word (int64 RENDER_ERR_RETIRED)
+                                                        elif keyW < 1L || keyW > 0x7FFFFFFFL then CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
+                                                        else CapRpc.Word (int64 (vgpuReleaseTexture scopeSeam (int keyW)))
                                                     | _ -> CapRpc.Error CapRpc.badType)
+                                        // The fixed Gpu/1 object is live for the whole launch.
+                                        let gpuFixedLive : bool[] = Array.create 1 true
+                                        let gpuSubmitMethod = gpuSubmitMethodFor 0 gpuSeam gpuFixedLive
+                                        let gpuReleaseTextureMethod = gpuReleaseTextureMethodFor gpuSeam gpuFixedLive
+                                        // Ring workers only. Each call returns a new object with its own table and
+                                        // retained context. The object cannot open further sessions.
+                                        let gpuOpenSessionMethod =
+                                                CapRpc.methodOf 12 "open_session" CapRpc.emptyKind CapRpc.objectKind (fun _ ->
+                                                    let mutable freeSlot = -1
+                                                    for si = gpuSessionMax downto 1 do
+                                                        if gpuScopes.[si].IsNone then freeSlot <- si
+                                                    if freeSlot < 0 then CapRpc.Error CapRpc.exhausted
+                                                    else
+                                                        let sessionSlot = freeSlot
+                                                        let sessionSeam = renderTableCreate 1
+                                                        if renderGrantCache sessionSeam 0 <> RENDER_OK then CapRpc.Error CapRpc.denied
+                                                        elif renderGrantContext sessionSeam 0 <> RENDER_OK then CapRpc.Error CapRpc.denied
+                                                        else
+                                                            let sessionLive : bool[] = Array.create 1 true
+                                                            gpuScopes.[sessionSlot] <- Some sessionSeam
+                                                            let dropSession () : unit =
+                                                                if sessionLive.[0] then
+                                                                    sessionLive.[0] <- false
+                                                                    if gpuPendingSlot = sessionSlot then gpuPendingSlot <- -1
+                                                                    vgpuDropImages sessionSeam
+                                                                    // Reusable only once the driver has let go of the scope.
+                                                                    gpuScopes.[sessionSlot] <- None
+                                                            CapRpc.serviceWithDrop "Gpu/1" dropSession [|
+                                                                gpuCapsMethod
+                                                                gpuSubmitMethodFor sessionSlot sessionSeam sessionLive
+                                                                gpuReleaseTextureMethodFor sessionSeam sessionLive
+                                                            |])
                                         let gpuDisplaySvc =
                                             CapRpc.service "Gpu/1" [|
                                                 gpuCapsMethod
@@ -2081,7 +2173,7 @@ let private runWithPkgCore
                                         let gpuSvcOpt : CapRpc.Value option =
                                             if not gpuGranted then None
                                             elif useRingLink then
-                                                Some (CapRpc.service "Gpu/1" [| gpuCapsMethod; gpuSubmitMethod; gpuReleaseTextureMethod |])
+                                                Some (CapRpc.service "Gpu/1" [| gpuCapsMethod; gpuSubmitMethod; gpuReleaseTextureMethod; gpuOpenSessionMethod |])
                                             elif gpuRenderOnly then Some (CapRpc.service "Gpu/1" [| gpuCapsMethod; gpuSubmitMethod |])
                                             else Some gpuDisplaySvc
 
@@ -3654,6 +3746,7 @@ let private runWithPkgCore
 
                                         let cleanupAll () =
                                             // The guest has run its last step; no new ticket can follow this.
+                                            // GPU sessions still open are dropped with their exports below.
                                             vgpuDropImages gpuSeam
                                             for ei = 0 to palExports.Count - 1 do
                                                 if palTickets.[ei] >= 0L then
@@ -3825,7 +3918,7 @@ let private runWithPkgCore
                                                     Ok (Some (SurfaceWorker { Channel = hostCh; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
                                             else
                                                 let takeImage ticket =
-                                                    if closed || ticket <= 0 then 0 else vgpuTakeImage gpuSeam ticket
+                                                    if closed || ticket <= 0 then 0 else gpuTakeImage ticket
                                                 Ok (Some (ChanWorker { Channel = hostCh; Ring = ringHostOpt; PumpUntilPending = pumpUntilPending; TakeImage = takeImage; Close = closeFn }))
                                         | None, Some (reqPath, respPath) ->
                                             ensureParentDirs reqPath

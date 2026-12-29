@@ -69,10 +69,10 @@ let private encode op (a: int[]) (p: int[]) =
         p.[8] <- id
         p.[10] <- if buffer then a.[4] else a.[2] * 4
         p.[11] <- a.[4]
-        header (if op = upload then 0x205 else 0x206) 72 1 1
+        header (if op = upload then 0x205 else 0x206) 72 1 a.[5]
     elif op = submit then
         p.[0] <- a.[0]
-        header 0x207 32 1 1
+        header 0x207 32 1 a.[5]
     elif op = createBlob then
         p.[0] <- id
         p.[1] <- 2 // HOST3D

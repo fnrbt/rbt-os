@@ -895,4 +895,553 @@ do
         held <- kept
     printfn "PASS: 16. delegated render sessions, leases and isolation"
 
+// 17. Persistent context grants and their expiry.
+do
+    let plain = renderTableCreate 1
+    check (renderGrantContext plain 0 = RENDER_ERR_BAD_ARG && not plain.Clients.[0].ContextGranted) "no context without the cache grant"
+    let t = granted 2
+    check (renderGrantContext t -1 = RENDER_ERR_BAD_CLIENT && renderGrantContext t 2 = RENDER_ERR_BAD_CLIENT) "bad client"
+    let a, b = t.Clients.[0], t.Clients.[1]
+    check (not a.ContextGranted && a.ContextSerial = 0L && a.ContextId = 0) "a cache grant is no context grant"
+    check (renderGrantContext t 0 = RENDER_OK && a.ContextGranted && not b.ContextGranted) "granted to one client"
+    check (renderGrantContext t 1 = RENDER_OK) "sibling grant"
+
+    // Retiring keeps what the driver needs to destroy the context, and nothing else.
+    for conn in [a; b] do
+        conn.Replay <- { ReplayWords = [| 1; 2 |] }
+    a.ContextSerial <- 7L
+    a.ContextId <- 3
+    renderRetireClient t 0 ignore |> ignore
+    check (not a.ContextGranted && a.Replay.ReplayWords.Length = 0) "retired grant and replay"
+    check (a.ContextSerial = 7L && a.ContextId = 3) "the context is left for the driver"
+    check (renderGrantContext t 0 = RENDER_ERR_RETIRED) "retired client"
+    check (b.ContextGranted && b.Replay.ReplayWords.Length = 2) "sibling unaffected"
+    check (renderResetClient t 0 = RENDER_ERR_BAD_ARG) "no reset while the context lives"
+    a.ContextSerial <- 0L
+    check (renderResetClient t 0 = RENDER_ERR_BAD_ARG) "no reset with an ID"
+    a.ContextId <- 0
+    a.ContextSerial <- 7L
+    check (renderResetClient t 0 = RENDER_ERR_BAD_ARG) "no reset with a serial"
+    a.ContextSerial <- 0L
+    check (renderResetClient t 0 = RENDER_OK && not a.ContextGranted) "a new connection inherits no grant"
+    printfn "PASS: 17. persistent context grants, retirement and reset"
+
+// Packets of rbt-gpu's shapes, with client resource IDs.
+let pkt ccmd objType (payload: int[]) = Array.append [| ccmd ||| (objType <<< 8) ||| (payload.Length <<< 16) |] payload
+let create objType payload = pkt VIRGL_CCMD_CREATE_OBJECT objType payload
+let bind objType handle = pkt VIRGL_CCMD_BIND_OBJECT objType [| handle |]
+let set ccmd payload = pkt ccmd 0 payload
+let zeros count = Array.zeroCreate<int> count
+let surfaceOf handle resource = create VIRGL_OBJ_SURFACE [| handle; resource; 1; 0; 0 |]
+let viewOf handle resource = create VIRGL_OBJ_SAMPLER_VIEW [| handle; resource; 1 ||| (2 <<< 24); 0; 0; 0 |]
+let blendOf handle value = create VIRGL_OBJ_BLEND (Array.append [| handle; 0; 0; value |] (zeros 7))
+let shaderOf handle stage text = create VIRGL_OBJ_SHADER [| handle; stage; 4; 10; 0; text |]
+let copyOf dst src x y w h = set VIRGL_CCMD_RESOURCE_COPY_REGION [| dst; 0; x; y; 0; src; 0; x; y; 0; w; h; 1 |]
+
+let streamResources =
+    [| for id in [1; 2; 6] do yield tex id RENDER_FMT_BGRA8_UNORM (RENDER_BIND_RENDER_TARGET ||| RENDER_BIND_SAMPLER_VIEW) 8 8 0 0
+       yield buffer 3 RENDER_BIND_VERTEX_BUFFER 256 0 0
+       yield buffer 4 RENDER_BIND_INDEX_BUFFER 64 0 0
+       yield buffer 5 RENDER_BIND_CONSTANT_BUFFER 64 0 0
+       yield tex 7 RENDER_FMT_DEPTH32F RENDER_BIND_DEPTH_STENCIL 8 8 0 0 |]
+let validate words =
+    let out = Array.zeroCreate<int> (Array.length words)
+    let rc = renderValidateAndRewriteStream words streamResources (streamResources |> Array.map (fun r -> 100 + r.ClientResId)) out
+    rc, out
+
+// 18. Stricter checks of every client stream, whatever its context.
+do
+    let rcOf parts = fst (validate (Array.concat parts))
+    for objType in [VIRGL_OBJ_QUERY; VIRGL_OBJ_STREAMOUT_TARGET; VIRGL_OBJ_MSAA_SURFACE] do
+        check (rcOf [create objType [| 1; 1; 0; 0; 0 |]] = RENDER_ERR_BAD_OBJECT) "object with a raw resource ID"
+    let destroy objType handle = pkt VIRGL_CCMD_DESTROY_OBJECT objType [| handle |]
+    check (rcOf [blendOf 1 0; destroy VIRGL_OBJ_BLEND 1; blendOf 1 0] = RENDER_OK) "destroy and reuse a handle"
+    check (rcOf [blendOf 1 0; destroy VIRGL_OBJ_DSA 1] = RENDER_ERR_BAD_OBJECT) "destroy as another type"
+    check (rcOf [destroy 0 0] = RENDER_ERR_BAD_OBJECT && rcOf [destroy VIRGL_OBJ_BLEND 0] = RENDER_ERR_BAD_OBJECT) "destroy handle 0"
+    let bindShader handle stage = set VIRGL_CCMD_BIND_SHADER [| handle; stage |]
+    check (rcOf [shaderOf 1 1 9; bindShader 1 1; bindShader 0 1] = RENDER_OK) "bind and unbind a shader"
+    check (rcOf [shaderOf 1 1 9; bindShader 1 0] = RENDER_ERR_BAD_OBJECT) "fragment shader bound as a vertex shader"
+
+    // Copies between color textures, here of 8x8.
+    check (rcOf [copyOf 1 2 0 0 8 8] = RENDER_OK && rcOf [copyOf 1 2 7 7 1 1] = RENDER_OK) "copies up to the edges"
+    for x, y, w, h in [1, 0, 8, 8; 0, 1, 8, 8; 8, 0, 1, 1; -1, 0, 1, 1; 0, -1, 1, 1; 0, 0, 0, 1; 0, 0, 1, -1
+                       Int32.MaxValue, 0, 1, 1; 0, Int32.MaxValue, 1, Int32.MaxValue; Int32.MinValue, 0, Int32.MinValue, 1] do
+        check (rcOf [copyOf 1 2 x y w h] = RENDER_ERR_BAD_BOUNDS) "copy out of bounds"
+    let patched at value resources =
+        let words = resources ||> fun dst src -> copyOf dst src 0 0 4 4
+        words.[at + 1] <- value
+        rcOf [words]
+    // Each side is checked on its own.
+    for at in [2; 3; 7; 8] do
+        check (patched at 4 (1, 2) = RENDER_OK && patched at 5 (1, 2) = RENDER_ERR_BAD_BOUNDS) "one side out of bounds"
+    for at in [1; 4; 6; 9; 12] do
+        check (patched at 2 (1, 2) = RENDER_ERR_BAD_ARG) "copy of another level, layer or depth"
+    check (rcOf [copyOf 1 1 0 0 1 1] = RENDER_ERR_BAD_HANDLE && rcOf [copyOf 0 1 0 0 1 1] = RENDER_ERR_BAD_HANDLE) "copy within one texture or from none"
+    check (rcOf [copyOf 3 5 0 0 64 1] = RENDER_OK && patched 1 2 (7, 7) = RENDER_OK) "other targets keep their policy"
+    printfn "PASS: 18. object types, shader stages and copy rectangles"
+
+// A model of the VirGL context: it checks every handle, and records each command
+// that touches pixels with the objects and state it uses.
+type Context =
+    { Objects: Collections.Generic.Dictionary<int, int[]>
+      Bound: Collections.Generic.Dictionary<int * int * int, int>
+      State: Collections.Generic.Dictionary<int * int * int, int[]> }
+let newContext () =
+    { Objects = Collections.Generic.Dictionary()
+      Bound = Collections.Generic.Dictionary()
+      State = Collections.Generic.Dictionary() }
+
+let execute (context: Context) (words: int[]) =
+    let drop (ccmd: int) =
+        for key in Seq.toArray context.Bound.Keys do
+            let c, _, _ = key
+            if c = ccmd then context.Bound.Remove key |> ignore
+        for key in Seq.toArray context.State.Keys do
+            let c, _, _ = key
+            if c = ccmd then context.State.Remove key |> ignore
+    let bindTo key handle =
+        if handle = 0 then context.Bound.Remove key |> ignore
+        else
+            check (context.Objects.ContainsKey handle) "bound object exists"
+            context.Bound.[key] <- handle
+    let setTo key live (payload: int[]) =
+        if live then context.State.[key] <- payload else context.State.Remove key |> ignore
+    let effects = ResizeArray()
+    let record packet commands =
+        let uses (c, _, _) = List.contains c commands
+        let objects = [ for pair in context.Bound do if uses pair.Key then yield pair.Key, context.Objects.[pair.Value] ]
+        let state = [ for pair in context.State do if uses pair.Key then yield pair.Key, pair.Value ]
+        effects.Add((packet: int[]), List.sortBy fst objects, List.sortBy fst state)
+    let mutable pos = 0
+    while pos < words.Length do
+        let ccmd, objType, len = words.[pos] &&& 0xFF, (words.[pos] >>> 8) &&& 0xFF, (words.[pos] >>> 16) &&& 0xFFFF
+        let packet = words.[pos .. pos + len]
+        let payload = packet.[1..]
+        if ccmd = VIRGL_CCMD_NOP then ()
+        elif ccmd = VIRGL_CCMD_CREATE_OBJECT then
+            check (context.Objects.TryAdd(payload.[0], packet)) "created handle is free"
+        elif ccmd = VIRGL_CCMD_DESTROY_OBJECT then
+            check (context.Objects.ContainsKey payload.[0] && ((context.Objects.[payload.[0]].[0] >>> 8) &&& 0xFF) = objType) "destroyed object exists"
+            check (not (Seq.contains payload.[0] context.Bound.Values)) "destroyed object is not bound"
+            context.Objects.Remove payload.[0] |> ignore
+        elif ccmd = VIRGL_CCMD_BIND_OBJECT then bindTo (ccmd, objType, 0) payload.[0]
+        elif ccmd = VIRGL_CCMD_BIND_SHADER then bindTo (ccmd, payload.[1], 0) payload.[0]
+        elif ccmd = VIRGL_CCMD_SET_FRAMEBUFFER_STATE then
+            drop ccmd
+            for i = 1 to len - 1 do bindTo (ccmd, i, 0) payload.[i]
+        elif ccmd = VIRGL_CCMD_SET_SAMPLER_VIEWS || ccmd = VIRGL_CCMD_BIND_SAMPLER_STATES then
+            for i = 2 to len - 1 do bindTo (ccmd, payload.[0], payload.[1] + i - 2) payload.[i]
+        elif ccmd = VIRGL_CCMD_SET_VERTEX_BUFFERS then
+            drop ccmd
+            for i = 0 to len / 3 - 1 do setTo (ccmd, i, 0) true payload.[i * 3 .. i * 3 + 2]
+        elif ccmd = VIRGL_CCMD_SET_INDEX_BUFFER then setTo (ccmd, 0, 0) (payload.[0] <> 0) payload
+        elif ccmd = VIRGL_CCMD_SET_UNIFORM_BUFFER then setTo (ccmd, payload.[0], payload.[1]) (payload.[4] <> 0) payload
+        elif ccmd = VIRGL_CCMD_SET_BLEND_COLOR || ccmd = VIRGL_CCMD_SET_STENCIL_REF then
+            setTo (ccmd, 0, 0) (Array.exists ((<>) 0) payload) payload
+        elif ccmd = VIRGL_CCMD_DRAW_VBO then record packet [0 .. 255]
+        elif ccmd = VIRGL_CCMD_CLEAR then record packet [VIRGL_CCMD_SET_FRAMEBUFFER_STATE]
+        elif ccmd = VIRGL_CCMD_RESOURCE_COPY_REGION || ccmd = VIRGL_CCMD_BLIT then record packet []
+        else setTo (ccmd, 0, 0) true payload
+        pos <- pos + 1 + len
+    List.ofSeq effects
+
+// Between submissions only plain values may remain, all of which a draw must set.
+let checkIdle (context: Context) =
+    check (context.Bound.Count = 0) "nothing bound"
+    for ccmd, _, _ in context.State.Keys do
+        check (List.contains ccmd [VIRGL_CCMD_SET_VIEWPORT_STATE; VIRGL_CCMD_SET_SCISSOR_STATE; VIRGL_CCMD_SET_CONSTANT_BUFFER]) "no buffer or dynamic state left"
+    for packet in context.Objects.Values do
+        let objType = (packet.[0] >>> 8) &&& 0xFF
+        check (objType <> VIRGL_OBJ_SURFACE && objType <> VIRGL_OBJ_SAMPLER_VIEW) "no reference to a resource left"
+
+let countOf ccmd (words: int[]) =
+    let mutable count = 0
+    let mutable pos = 0
+    while pos < words.Length do
+        if (words.[pos] &&& 0xFF) = ccmd then count <- count + 1
+        pos <- pos + 1 + ((words.[pos] >>> 16) &&& 0xFFFF)
+    count
+
+let same (a: RenderReplay) (b: RenderReplay) = obj.ReferenceEquals(a, b)
+
+/// The commands the driver sends for a stream: whole packets, in order, none too long.
+let slicesOf (words: int[]) =
+    let limit = RENDER_MAX_SUBMIT_BYTES / 4
+    let slices = ResizeArray<int[]>()
+    let mutable at = 0
+    while at < words.Length do
+        let count = renderNextSlice words at
+        check (count > 0 && count <= limit && count <= words.Length - at) "slice makes progress within its limits"
+        let slice = Array.sub words at count
+        let mutable pos = 0
+        while pos < count do
+            pos <- pos + 1 + ((slice.[pos] >>> 16) &&& 0xFFFF)
+        check (pos = count) "slice holds whole packets"
+        slices.Add slice
+        at <- at + count
+    check (Array.concat slices = words) "slices make up the stream"
+    check (words.Length > limit || slices.Count = 1) "a stream that fits is one command"
+    List.ofSeq slices
+
+/// Submit to a persistent context, and compare its effect with that of a new one.
+let submitTo context replay (words: int[]) =
+    let rcValid, rewritten = validate words
+    check (rcValid = RENDER_OK) "stream is valid"
+    let before = Array.copy rewritten
+    let struct (rc, out, next) = renderPrepareReplay replay rewritten
+    check (rc = RENDER_OK) "replay accepted"
+    check (rewritten = before && out.Length > 0 && out.Length <= RENDER_REPLAY_MAX_WORDS) "input unchanged, output in bounds"
+    check (List.collect (execute context) (slicesOf out) = execute (newContext ()) rewritten) "same effect as in a new context"
+    checkIdle context
+    check (next.ReplayWords.Length <= max words.Length replay.ReplayWords.Length) "retained words are bounded"
+    // The replay is exactly what the context holds.
+    let mutable held = 0
+    let mutable pos = 0
+    while pos < next.ReplayWords.Length do
+        let length = 1 + ((next.ReplayWords.[pos] >>> 16) &&& 0xFFFF)
+        let found, packet = context.Objects.TryGetValue next.ReplayWords.[pos + 1]
+        check (found && packet = next.ReplayWords.[pos .. pos + length - 1]) "replayed object is in the context"
+        held <- held + 1
+        pos <- pos + length
+    check (held = context.Objects.Count) "no object outside the replay"
+    out, next
+
+// One textured, indexed draw, as named parts. Handles count up from 1.
+let frame target blend vsText =
+    [ "surface", surfaceOf 1 target
+      "framebuffer", set VIRGL_CCMD_SET_FRAMEBUFFER_STATE [| 1; 0; 1 |]
+      "clear", set VIRGL_CCMD_CLEAR [| 4; 0; 0; 0; 0; 0; 0; 0 |]
+      "create blend", blendOf 2 blend
+      "blend", bind VIRGL_OBJ_BLEND 2
+      "create rasterizer", create VIRGL_OBJ_RASTERIZER [| 3; 0x60004002; 0; 0; 0; 0; 0; 0; 0 |]
+      "rasterizer", bind VIRGL_OBJ_RASTERIZER 3
+      "create dsa", create VIRGL_OBJ_DSA [| 4; 0; 0; 0; 0 |]
+      "dsa", bind VIRGL_OBJ_DSA 4
+      "create vertex shader", shaderOf 5 0 vsText
+      "vertex shader", set VIRGL_CCMD_BIND_SHADER [| 5; 0 |]
+      "create fragment shader", shaderOf 6 1 77
+      "fragment shader", set VIRGL_CCMD_BIND_SHADER [| 6; 1 |]
+      "create layout", create VIRGL_OBJ_VERTEX_ELEMENTS [| 7; 0; 0; 0; 31; 16; 0; 0; 29 |]
+      "layout", bind VIRGL_OBJ_VERTEX_ELEMENTS 7
+      "vertices", set VIRGL_CCMD_SET_VERTEX_BUFFERS [| 24; 0; 3 |]
+      "indices", set VIRGL_CCMD_SET_INDEX_BUFFER [| 4; 2; 0 |]
+      "uniforms", set VIRGL_CCMD_SET_UNIFORM_BUFFER [| 1; 31; 0; 64; 5 |]
+      "create sampler", create VIRGL_OBJ_SAMPLER_STATE (Array.append [| 8 |] (zeros 8))
+      "sampler", set VIRGL_CCMD_BIND_SAMPLER_STATES [| 1; 0; 0; 8 |]
+      "view", viewOf 9 2
+      "views", set VIRGL_CCMD_SET_SAMPLER_VIEWS [| 1; 0; 0; 9 |]
+      "viewport", set VIRGL_CCMD_SET_VIEWPORT_STATE [| 0; 1; 2; 3; 4; 5; 6 |]
+      "scissor", set VIRGL_CCMD_SET_SCISSOR_STATE [| 0; 0; 8 ||| (8 <<< 16) |]
+      "constants", set VIRGL_CCMD_SET_CONSTANT_BUFFER [| 0; 0; 1; 2; 3; 4 |]
+      "blend color", set VIRGL_CCMD_SET_BLEND_COLOR [| 1; 2; 3; 4 |]
+      "stencil ref", set VIRGL_CCMD_SET_STENCIL_REF [| 5 |]
+      "draw", set VIRGL_CCMD_DRAW_VBO [| 0; 6; 4; 1; 1; 0; 0; 0; 0; 0; -1; 0 |] ]
+let assemble parts = parts |> List.map snd |> Array.concat
+let without name parts =
+    check (List.exists (fun (n, _) -> n = name) parts) "part exists"
+    List.filter (fun (n, _) -> n <> name) parts
+let replacing name packet parts = parts |> List.map (fun (n, p) -> if n = name then n, packet else n, p)
+
+// 19. Reuse, replacement and cleanup across submissions.
+do
+    let a, b = newContext (), newContext ()
+    let first = assemble (frame 1 0 50)
+    let creates = countOf VIRGL_CCMD_CREATE_OBJECT
+    let destroys = countOf VIRGL_CCMD_DESTROY_OBJECT
+    let out1, r1 = submitTo a (renderEmptyReplay ()) first
+    check (creates out1 = 9 && destroys out1 = 2 && a.Objects.Count = 7) "first submission creates everything"
+
+    // The same again, with another target: only the surface and view are new.
+    let out2, r2 = submitTo a r1 first
+    check (creates out2 = 2 && destroys out2 = 2 && same r1 r2 && out2.Length < out1.Length) "all immutable objects reused"
+    let out3, r3 = submitTo a r2 (assemble (frame 6 0 50))
+    check (creates out3 = 2 && same r1 r3) "resources do not affect reuse"
+
+    // The driver's own clear fits in between, whatever handles the client uses.
+    for format in [RENDER_FMT_BGRA8_UNORM; RENDER_FMT_DEPTH24_STENCIL8] do
+        let clear = renderInitialClear 900 format
+        check (clear.[1] = RENDER_INTERNAL_SURFACE && (execute a clear).Length = 1) "initial clear"
+        checkIdle a
+        check (a.Objects.Count = 7) "the clear leaves client objects alone"
+
+    // One changed payload word replaces that object only.
+    let out4, r4 = submitTo a r3 (assemble (frame 1 0 51))
+    check (creates out4 = 3 && destroys out4 = 3 && a.Objects.[5].[6] = 51) "changed shader replaced"
+    // The returned arrays are the caller's: clearing them does not reach the replay.
+    Array.fill out4 0 out4.Length 0
+    check (creates (fst (submitTo a r4 (assemble (frame 1 0 51)))) = 2) "replay has its own copies"
+
+    // Another client has the same handles for other contents, in its own context.
+    let _, rb1 = submitTo b (renderEmptyReplay ()) (assemble (frame 1 9 60))
+    let outB, rb2 = submitTo b rb1 (assemble (frame 1 9 60))
+    let outA, _ = submitTo a r4 (assemble (frame 1 0 51))
+    check (creates outB = 2 && creates outA = 2 && same rb1 rb2) "interleaved sessions"
+    check (a.Objects.[5].[6] = 51 && b.Objects.[5].[6] = 60 && a.Objects.[2] <> b.Objects.[2]) "sessions are independent"
+
+    // Handles change type, also to and from a surface or view.
+    let swapped =
+        [ surfaceOf 5 1; blendOf 1 0; viewOf 2 2
+          set VIRGL_CCMD_SET_FRAMEBUFFER_STATE [| 1; 0; 5 |]
+          set VIRGL_CCMD_CLEAR [| 4; 0; 0; 0; 0; 0; 0; 0 |] ] |> Array.concat
+    let outS, rs = submitTo b rb2 swapped
+    check (creates outS = 3 && destroys outS = 9 && b.Objects.Count = 1) "conflicting handles destroyed first"
+    let outBack, _ = submitTo b rs (assemble (frame 1 9 60))
+    check (creates outBack = 9 && destroys outBack = 3 && b.Objects.Count = 7) "and back"
+
+    // Depth-only: the fragment shader is explicitly none.
+    let depthOnly = frame 1 0 50 |> without "create fragment shader" |> replacing "fragment shader" (set VIRGL_CCMD_BIND_SHADER [| 0; 1 |])
+    submitTo (newContext ()) (renderEmptyReplay ()) (assemble depthOnly) |> ignore
+
+    // Copies and blits touch no state, so nothing is added.
+    let export = Array.concat [copyOf 1 2 0 0 8 8; renderImageBlit 2 1 6 1 0 0 0 0 8 8]
+    let fresh = newContext ()
+    let empty = renderEmptyReplay ()
+    let outCopy, rCopy = submitTo fresh empty export
+    check (outCopy = snd (validate export) && same rCopy empty) "copy stays as it was"
+    // Nor are an earlier frame's objects dropped.
+    let outKeep, rKeep = submitTo a r4 export
+    check (outKeep = snd (validate export) && a.Objects.Count = 7 && same rKeep r4) "export keeps the pipeline"
+    // A stream with a pipeline of its own replaces the whole old one.
+    let outDrop, rDrop = submitTo a rKeep (blendOf 50 1)
+    check (destroys outDrop = 7 && a.Objects.Count = 1 && rDrop.ReplayWords = blendOf 50 1) "missing objects destroyed"
+
+    // The most objects one stream may create, with handles that share an index.
+    let many = Array.concat [ for i in 1 .. RENDER_MAX_OBJECTS_PER_SUBMIT -> blendOf (i * RENDER_REPLAY_INDEX) i ]
+    let full = newContext ()
+    let _, rMany = submitTo full empty many
+    let outMany, rAgain = submitTo full rMany many
+    check (full.Objects.Count = RENDER_MAX_OBJECTS_PER_SUBMIT && same rAgain rMany) "128 colliding handles reused"
+    check (outMany = [| VIRGL_CCMD_NOP |] && fst (validate outMany) = RENDER_OK) "redundant creates leave one word to fence"
+    printfn "PASS: 19. command-state reuse, replacement, isolation and cleanup"
+
+// 20. Streams that must not reach a persistent context.
+do
+    let whole = frame 1 0 50
+    let empty = renderEmptyReplay ()
+    let struct (_, _, held) = renderPrepareReplay empty (snd (validate (assemble whole)))
+    let rcOf words =
+        let struct (rc, out, next) = renderPrepareReplay held words
+        check (rc = RENDER_OK || (out.Length = 0 && same next held)) "a refusal returns no words and the old replay"
+        rc
+    let rejects expected label words = check (rcOf words = expected) label
+    check (rcOf (assemble whole) = RENDER_OK) "whole frame"
+
+    // Every piece of state must come from this very stream.
+    for name in ["framebuffer"; "blend"; "rasterizer"; "dsa"; "vertex shader"; "fragment shader"; "layout"; "vertices"; "indices"; "viewport"; "scissor"; "constants"] do
+        rejects RENDER_ERR_BAD_STREAM ("draw without " + name) (whole |> without "clear" |> without name |> assemble)
+    rejects RENDER_ERR_BAD_STREAM "clear without a framebuffer" (whole |> without "framebuffer" |> assemble)
+    rejects RENDER_ERR_BAD_STREAM "draw without a vertex shader" (whole |> replacing "vertex shader" (set VIRGL_CCMD_BIND_SHADER [| 0; 0 |]) |> assemble)
+    rejects RENDER_ERR_BAD_STREAM "layout with an unset vertex buffer"
+        (whole |> replacing "create layout" (create VIRGL_OBJ_VERTEX_ELEMENTS [| 7; 0; 0; 1; 31 |]) |> assemble)
+    rejects RENDER_ERR_BAD_STREAM "count from stream output"
+        (whole |> replacing "draw" (set VIRGL_CCMD_DRAW_VBO [| 0; 6; 4; 1; 1; 0; 0; 0; 0; 0; -1; 1 |]) |> assemble)
+
+    // A held object is no licence to name it without creating it.
+    for name in ["create blend"; "create vertex shader"; "create sampler"; "view"; "surface"] do
+        rejects RENDER_ERR_BAD_OBJECT ("stale handle: " + name) (whole |> without name |> assemble)
+        check (fst (validate (whole |> without name |> assemble)) = RENDER_ERR_BAD_OBJECT) "nor does the validator allow it"
+    rejects RENDER_ERR_BAD_OBJECT "sampler view as a surface" (Array.concat [viewOf 1 2; set VIRGL_CCMD_SET_FRAMEBUFFER_STATE [| 1; 0; 1 |]])
+    rejects RENDER_ERR_BAD_OBJECT "shader of the other stage" (Array.concat [shaderOf 1 0 9; set VIRGL_CCMD_BIND_SHADER [| 1; 1 |]])
+    rejects RENDER_ERR_BAD_OBJECT "handle created twice" (Array.append (blendOf 1 0) (blendOf 1 0))
+
+    // The driver's handle is refused here, and only here.
+    rejects RENDER_ERR_BAD_HANDLE "reserved handle" (blendOf RENDER_INTERNAL_SURFACE 0)
+    check (fst (validate (blendOf RENDER_INTERNAL_SURFACE 0)) = RENDER_OK) "the one-shot path has no reserved handle"
+
+    // Shaders come whole and without stream output.
+    let shader length output = create VIRGL_OBJ_SHADER [| 1; 0; length; 10; output; 0; 0 |]
+    check (rcOf (shader 5 0) = RENDER_OK && rcOf (shader 8 0) = RENDER_OK) "one-packet shader"
+    for length in [0; 4; 9; Int32.MaxValue; Int32.MinValue; Int32.MinValue ||| 8] do
+        rejects RENDER_ERR_BAD_STREAM "shader length or continuation" (shader length 0)
+    rejects RENDER_ERR_BAD_STREAM "stream output" (shader 8 1)
+
+    // Shapes and commands outside the subset.
+    for ccmd, len in [VIRGL_CCMD_NOP, 0; VIRGL_CCMD_RESOURCE_INLINE_WRITE, 12; VIRGL_CCMD_SET_CLIP_STATE, 32; VIRGL_CCMD_SET_SAMPLE_MASK, 1
+                      VIRGL_CCMD_SET_MIN_SAMPLES, 1; VIRGL_CCMD_END_TRANSFERS, 0; 28, 1; 0xFF, 0] do
+        rejects RENDER_ERR_BAD_OPCODE "unsupported command" (set ccmd (zeros len))
+    rejects RENDER_ERR_BAD_OPCODE "client destroy" (Array.append (blendOf 1 0) (pkt VIRGL_CCMD_DESTROY_OBJECT VIRGL_OBJ_BLEND [| 1 |]))
+    rejects RENDER_ERR_BAD_OBJECT "query" (create VIRGL_OBJ_QUERY [| 1; 0; 0; 0; 0 |])
+    rejects RENDER_ERR_BAD_STREAM "short blend" (create VIRGL_OBJ_BLEND [| 1; 0 |])
+    rejects RENDER_ERR_BAD_STREAM "partial vertex element" (create VIRGL_OBJ_VERTEX_ELEMENTS [| 1; 0; 0 |])
+    rejects RENDER_ERR_BAD_ARG "vertex buffer 32" (create VIRGL_OBJ_VERTEX_ELEMENTS [| 1; 0; 0; 32; 31 |])
+    rejects RENDER_ERR_BAD_STREAM "second viewport" (set VIRGL_CCMD_SET_VIEWPORT_STATE [| 1; 0; 0; 0; 0; 0; 0 |])
+    rejects RENDER_ERR_BAD_ARG "sampler views of stage 2" (set VIRGL_CCMD_SET_SAMPLER_VIEWS [| 2; 0; 0 |])
+    rejects RENDER_ERR_BAD_ARG "sampler views from slot 1" (set VIRGL_CCMD_SET_SAMPLER_VIEWS [| 1; 1; 0 |])
+    rejects RENDER_ERR_BAD_ARG "uniform slot 32" (set VIRGL_CCMD_SET_UNIFORM_BUFFER [| 0; 32; 0; 16; 105 |])
+    rejects RENDER_ERR_BAD_STREAM "truncated packet" [| VIRGL_CCMD_CLEAR ||| (8 <<< 16); 0 |]
+    rejects RENDER_ERR_BAD_STREAM "empty stream" [||]
+
+    // A client stream has the size of one command at most, whatever the driver may add.
+    let limit = RENDER_MAX_SUBMIT_BYTES / 4
+    let copy = copyOf 1 2 0 0 8 8
+    let copies = Array.concat (Array.replicate (limit / copy.Length) copy)
+    check (copies.Length <= limit && rcOf copies = RENDER_OK) "a full stream of copies is accepted"
+    let over = Array.append copies copy
+    check (over.Length > limit && over.Length <= RENDER_REPLAY_MAX_WORDS) "just over the limit"
+    check (fst (validate over) = RENDER_ERR_BAD_BOUNDS) "the validator refuses a longer stream"
+    rejects RENDER_ERR_BAD_STREAM "a longer stream" over
+
+    // Malformed copies are refused, also after a good one.
+    let deep = Array.copy copy
+    deep.[13] <- 2
+    for lead in [[||]; copy] do
+        rejects RENDER_ERR_BAD_ARG "copy depth" (Array.append lead deep)
+        rejects RENDER_ERR_BAD_STREAM "truncated copy" (Array.append lead copy.[.. 12])
+        rejects RENDER_ERR_BAD_STREAM "short copy" (Array.append lead (set VIRGL_CCMD_RESOURCE_COPY_REGION (zeros 12)))
+    printfn "PASS: 20. refused replay streams and input bounds"
+
+// 21. A pipeline survives the copies and clears between its draws, within the quotas.
+do
+    let creates = countOf VIRGL_CCMD_CREATE_OBJECT
+    let destroys = countOf VIRGL_CCMD_DESTROY_OBJECT
+    let context = newContext ()
+    let draw = assemble (frame 1 0 50)
+    let _, r1 = submitTo context (renderEmptyReplay ()) draw
+
+    // A copy goes out as the very array that was validated, and the replay stays.
+    let copies = Array.append (copyOf 1 2 0 0 8 8) (copyOf 6 1 0 0 4 4)
+    let _, rewritten = validate copies
+    let struct (rc, out, next) = renderPrepareReplay r1 rewritten
+    check (rc = RENDER_OK && obj.ReferenceEquals(out, rewritten) && same next r1) "copies pass through"
+    let _, r2 = submitTo context r1 copies
+    let outDraw, r3 = submitTo context r2 draw
+    check (creates outDraw = 2 && destroys outDraw = 2 && same r3 r1) "shaders reused after a copy"
+
+    // Clear two targets through surfaces with the given handles.
+    let clearPass first second =
+        [ surfaceOf first 1; surfaceOf second 6
+          set VIRGL_CCMD_SET_FRAMEBUFFER_STATE [| 2; 0; first; second |]
+          set VIRGL_CCMD_CLEAR [| 12; 0; 0; 0; 0; 0; 0; 0 |] ] |> Array.concat
+    let outClear, r4 = submitTo context r3 (clearPass 100 101)
+    check (creates outClear = 2 && destroys outClear = 2 && same r4 r1 && context.Objects.Count = 7) "clear keeps the pipeline"
+    let outDraw, r5 = submitTo context r4 draw
+    check (creates outDraw = 2 && same r5 r1) "shaders reused after a clear"
+
+    // Handle 2 is the held blend: only that object is destroyed, before its replacement.
+    let outClash, r6 = submitTo context r5 (clearPass 1 2)
+    check (outClash.[0 .. 1] = pkt VIRGL_CCMD_DESTROY_OBJECT VIRGL_OBJ_BLEND [| 2 |]) "collision destroyed first"
+    check (destroys outClash = 3 && context.Objects.Count = 6 && not (context.Objects.ContainsKey 2)) "only the collision is lost"
+
+    // What the context still holds grants a submission nothing.
+    for name in ["create vertex shader"; "create fragment shader"; "create layout"] do
+        let words = frame 1 0 50 |> without name |> assemble
+        check (fst (validate words) = RENDER_ERR_BAD_OBJECT) "held handle refused by the validator"
+        let struct (rc, out, next) = renderPrepareReplay r6 words
+        check (rc = RENDER_ERR_BAD_OBJECT && out.Length = 0 && same next r6) "held handle refused by the replay"
+
+    let outDraw, _ = submitTo context r6 draw
+    check (creates outDraw = 3 && destroys outDraw = 2 && context.Objects.Count = 7) "only the collision is created again"
+
+    // Object quota: held objects and this pass's surfaces together.
+    let blends count = Array.concat [ for i in 1 .. count -> blendOf (1000 + i) i ]
+    for spare, kept in [2, true; 1, false] do
+        let context = newContext ()
+        let count = RENDER_MAX_OBJECTS_PER_SUBMIT - spare
+        let _, held = submitTo context (renderEmptyReplay ()) (blends count)
+        let outPass, after = submitTo context held (clearPass 1 2)
+        check (same after held = kept && destroys outPass = (if kept then 2 else count + 2)) "object quota"
+        check (context.Objects.Count = (if kept then count else 0)) "all or nothing over the object quota"
+
+    // Word quota, likewise: the pass creates 12 words of surfaces.
+    let limit = RENDER_MAX_SUBMIT_BYTES / 4
+    for size, kept in [limit - 12, true; limit - 11, false] do
+        let context = newContext ()
+        let text = size - 6
+        let shader = create VIRGL_OBJ_SHADER (Array.append [| 50; 0; text * 4; 10; 0 |] (zeros text))
+        check (shader.Length = size) "shader size"
+        let _, held = submitTo context (renderEmptyReplay ()) shader
+        let _, afterCopy = submitTo context held copies
+        check (same afterCopy held) "copies create nothing to count"
+        let _, after = submitTo context afterCopy (clearPass 1 2)
+        check (same after held = kept && context.Objects.Count = (if kept then 1 else 0)) "word quota"
+    printfn "PASS: 21. pipeline reuse across copies and clears, with collisions and quotas"
+
+// 22. Streams that outgrow one command with their cleanup stay in the same context.
+do
+    let limit = RENDER_MAX_SUBMIT_BYTES / 4
+    let creates = countOf VIRGL_CCMD_CREATE_OBJECT
+    let destroys = countOf VIRGL_CCMD_DESTROY_OBJECT
+    let empty = renderEmptyReplay ()
+    let sizes words = slicesOf words |> List.map Array.length
+
+    // Packets are never divided. Only their headers matter here.
+    let packets lengths = lengths |> List.map (fun n -> set VIRGL_CCMD_NOP (zeros (n - 1))) |> Array.concat
+    for lengths, expected in
+        [ [1], [1]
+          [limit], [limit]
+          [limit - 5; 5], [limit]
+          [limit - 5; 6], [limit - 5; 6]
+          [limit; 1], [limit; 1]
+          [1; limit], [1; limit]
+          [10; limit; 10], [10; limit; 10]
+          [10; limit - 10; 10], [limit; 10]
+          [10; 20; limit - 20; 30], [30; limit - 20; 30] ] do
+        check (sizes (packets lengths) = expected) (sprintf "slices of %A" lengths)
+    check (sizes (zeros (limit + 1)) = [limit; 1]) "one-word packets fill a command"
+    check (renderNextSlice [||] 0 = 0 && renderNextSlice [| 0 |] 1 = 0 && renderNextSlice [| 0 |] -1 = 0 &&
+           renderNextSlice [| 0 |] Int32.MaxValue = 0) "nothing at such an offset"
+    check (renderNextSlice (packets [limit + 1]) 0 = 0 && renderNextSlice (packets [1; limit + 1]) 1 = 0) "no part of too long a packet"
+
+    // Near-full segments of draws, as rbt-gpu splits a frame. Each is self-contained.
+    let segment value =
+        let whole = assemble (frame 1 0 value)
+        let draw = frame 1 0 value |> List.last |> snd
+        Array.append whole (Array.concat (Array.replicate ((limit - whole.Length) / draw.Length) draw))
+    let first = segment 50
+    check (first.Length <= limit && first.Length > limit - 13) "near-full segment"
+    let context = newContext ()
+    let out1, r1 = submitTo context empty first
+    check (out1.Length > limit && (sizes out1).Length = 2) "cleanup goes into a second command"
+    check (creates out1 = 9 && destroys out1 = 2 && context.Objects.Count = 7) "the context holds the first segment's pipeline"
+    let struct (rcAgain, _, _) = renderPrepareReplay r1 out1
+    check (rcAgain = RENDER_ERR_BAD_STREAM) "such an output is no input"
+    let out2, r2 = submitTo context r1 (assemble (frame 1 0 50))
+    check (creates out2 = 2 && same r2 r1 && (sizes out2).Length = 1) "the next segment reuses it"
+    let out3, r3 = submitTo context r2 first
+    check (creates out3 = 2 && same r3 r1) "and so does the next frame"
+    let out4, r4 = submitTo context r3 (segment 51)
+    check (creates out4 = 3 && destroys out4 = 3 && not (same r4 r3) && context.Objects.Count = 7) "changed shader replaced"
+
+    // Copies need no cleanup, but destroying the seven held objects takes 14 words.
+    let copy = copyOf 1 2 0 0 8 8
+    let fill (words: int[]) = Array.append words (Array.concat (Array.replicate ((limit - words.Length) / copy.Length) copy))
+    let nearly = fill (blendOf 100 0)
+    let outNearly, _ = submitTo context r4 nearly
+    check (nearly.Length <= limit && outNearly.Length = nearly.Length + 14 && (sizes outNearly).Length = 2) "stale objects count too"
+    check (destroys outNearly = 7 && context.Objects.Count = 1) "stale objects destroyed"
+
+    // A shader too long to share a command with all that precedes or follows it.
+    let blends = Array.concat [ for i in 1 .. RENDER_MAX_OBJECTS_PER_SUBMIT -> blendOf (1000 + i) i ]
+    let uniforms = Array.concat [ for slot in 0 .. 7 -> set VIRGL_CCMD_SET_UNIFORM_BUFFER [| 1; slot; 0; 64; 5 |] ]
+    let parts = frame 1 0 50 |> replacing "uniforms" uniforms
+    let text = limit - (assemble parts).Length + 1
+    let shader = create VIRGL_OBJ_SHADER (Array.append [| 5; 0; text * 4; 10; 0 |] (zeros text))
+    let big = parts |> replacing "create vertex shader" shader |> assemble
+    check (big.Length = limit) "exactly full"
+    let context = newContext ()
+    let _, held = submitTo context empty blends
+    let outBig, r1 = submitTo context held big
+    let slices = slicesOf outBig
+    check (slices.Length = 3 && slices.[1].[.. shader.Length - 1] = shader) "the shader starts the second of three commands"
+    check (destroys outBig = RENDER_MAX_OBJECTS_PER_SUBMIT + 2 && context.Objects.Count = 7) "all stale objects destroyed"
+    let outAgain, r2 = submitTo context r1 big
+    check (creates outAgain = 2 && same r2 r1 && (sizes outAgain).Length = 1) "the shader is not sent again"
+
+    // The most cleanup there can be: all objects stale, all new ones temporary, all slots used.
+    let slots = RENDER_REPLAY_SLOTS
+    let most =
+        [ for i in 1 .. RENDER_MAX_OBJECTS_PER_SUBMIT do yield surfaceOf i 1
+          for stage in 0 .. 1 do
+              for slot in 0 .. slots - 1 do yield set VIRGL_CCMD_SET_UNIFORM_BUFFER [| stage; slot; 0; 64; 5 |]
+              yield set VIRGL_CCMD_SET_SAMPLER_VIEWS (Array.append [| stage; 0 |] (zeros slots))
+              yield set VIRGL_CCMD_BIND_SAMPLER_STATES (Array.append [| stage; 0 |] (zeros slots)) ]
+        |> Array.concat |> fill
+    let context = newContext ()
+    let _, held = submitTo context empty blends
+    let outMost, after = submitTo context held most
+    check (outMost.Length = most.Length + 4 * RENDER_MAX_OBJECTS_PER_SUBMIT + 2 * slots * 6 + 4 * (3 + slots)) "every word of cleanup"
+    check (outMost.Length > limit && (sizes outMost).Length = 2) "and it is submitted"
+    check (context.Objects.Count = 0 && after.ReplayWords.Length = 0) "nothing is left"
+    printfn "PASS: 22. streams and cleanup over several commands"
+
 printfn "ALL GPU RENDER SEAM CHECKS PASS"
