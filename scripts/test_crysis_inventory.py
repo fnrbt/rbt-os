@@ -546,7 +546,7 @@ class LaunchGateTest(LaunchCase):
                 self.assertEqual(finding['unresolved_forwarders']['CreateActCtxW']['kind'], reason)
 
 
-class PreflightCommandTest(LaunchCase):
+class PreflightCase(LaunchCase):
     """The real command, with a synthetic split cache as the desktop projection."""
     def setUp(self):
         super().setUp()
@@ -575,6 +575,8 @@ class PreflightCommandTest(LaunchCase):
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stderr if code == 2 else json.loads(done.stdout)
 
+
+class PreflightCommandTest(PreflightCase):
     def test_complete_launch_passes(self):
         report = self.preflight(0)
         self.assertEqual((report['status'], report['findings']), ('passed', []))

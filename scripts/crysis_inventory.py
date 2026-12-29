@@ -713,6 +713,27 @@ def _check_launch_files(exe, dlls, manifest):
     app._check(app.External(images, files, '', app.SYSTEM, False), 'RBT_NT_DLLS', 'RBT_NT_DATA', 'RBT_NT_CWD')
 
 
+def _image_type_findings(images, private, main):
+    """Report selected images that are not DLLs, apart from main, or not user mode."""
+    _engine_path()
+    # native.py reads these when imported. As in launch_profile, the caller's must not matter.
+    with _environment(NT_CAPDLLS=None, NT_PUZZLES=None):
+        from native import _user_subsystem
+    findings = []
+    for name, path in private.items():
+        if name not in images:
+            continue  # Unreadable, which is a finding of its own.
+        with pefile.PE(str(path), fast_load=True) as pe:
+            if name != main and not pe.is_dll():
+                findings.append({'kind': 'not-a-dll', 'module': name, 'path': str(path)})
+            try:
+                _user_subsystem(name, pe)
+            except ValueError as error:
+                findings.append({'kind': 'unsupported-subsystem', 'module': name, 'path': str(path),
+                                 'reason': str(error)})
+    return findings
+
+
 def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=()):
     """Statically check everything a DX9 launch would be given. This runs nothing.
 
@@ -768,9 +789,7 @@ def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=(
                  for name in CLIENT_IMAGES if name not in private]
     closure_findings, optional = _closure_findings(full, private, local)
     findings += closure_findings
-    findings += [{'kind': 'not-a-dll', 'module': name, 'path': str(path)}
-                 for name, path in private.items()
-                 if name != main and name in images and not _header(path)['characteristics'] & 0x2000]
+    findings += _image_type_findings(images, private, main)
     findings += _substitutions(dlls, local, extra, install, reactos, images)
     activation, activation_findings = _activation(images, private, manifest, main)
     findings += activation_findings
