@@ -1,9 +1,10 @@
 module PkgWriteApp
 
 // Standalone Write package (RBP1), loaded like pkg_notes and with the same host
-// protocol, plus Input. The document is Wisp's Write demo: its editor owns text,
-// caret, selection, scrolling and clipboard. This file adds the page around it,
-// undo history and storage.
+// protocol, plus Input, Text and Glyphs. The document is Wisp's Write demo: its editor
+// owns text, caret, selection, composition, scrolling and clipboard. This file adds the
+// page around it, undo history and storage. The input method, its candidates and the
+// glyphs that the delivered faces lack all stay with the host.
 
 open Managed.Api
 open ShellWire
@@ -21,6 +22,14 @@ let private opFace = 5 // ShellWire.Face's page and replies, before Init only
 // Page: RawSurface scalar, content x, y, modifiers, printable scalar or 0 (all i32).
 [<Literal>]
 let private opInput = 6
+// Page: one WindowWire word. Replies as a native window's text target.
+[<Literal>]
+let private opText = 8
+// After Paint. Page: index of the first wanted word (i32); the words go to +8 on.
+[<Literal>]
+let private opGlyphs = 9
+[<Literal>]
+let private GlyphBatch = 511
 
 // The widget insets its text by 3px, so the first line starts at (32, 76).
 [<Literal>]
@@ -61,6 +70,9 @@ type private State =
       mutable DoneChars: int
       mutable Typing: bool // the next typed character may extend the last edit
       mutable Frame: Framebuffer
+      Glyphs: Window.HostText.T // of the last painted frame
+      Entry: TextEntry.T
+      mutable Source: int // the system's input source while focused, else -1
       mutable Blocks: int
       mutable Scratch: KPtr
       mutable Pending: ManagedBlocks.Event<bool * string> option
@@ -283,25 +295,66 @@ let private button st id text =
     let left = float x + floor ((float width - measure st.Bold 13.0 text) / 2.0)
     label fb st.Bold 13.0 left 31.5 ink text
 
+[<Literal>]
+let private TitleBaseline = 32
+
+/// Lay the title out from `left` and return its right edge. Draws only on a canvas.
+/// Runs that the faces have are shaped together; the host draws the glyphs between them.
+let private title st (canvas: Window.Canvas.T option) left (text: string) =
+    let mutable x : float = left
+    let mutable i = 0
+    while i < text.Length do
+        let start = i
+        while i < text.Length && not (UiTextMetrics.hosted (Wisp.TextInput.scalar text i)) do
+            i <- Wisp.TextInput.next text i
+        if i > start then
+            let run = text.Substring(start, i - start)
+            match canvas with
+            | Some c -> label c.Target st.Bold 15.0 x (float TitleBaseline) Window.Ink run
+            | None -> ()
+            x <- x + measure st.Bold 15.0 run
+        if i < text.Length then
+            let scalar = Wisp.TextInput.scalar text i
+            let pen = int (floor (x + 0.5))
+            match canvas with
+            | Some c -> Window.Canvas.hostGlyph c pen (TitleBaseline - UiTextMetrics.hostBaseline) Window.Ink scalar
+            | None -> ()
+            x <- float (pen + UiTextMetrics.advance scalar)
+            i <- Wisp.TextInput.next text i
+    x
+
+/// The names in the system's own input source menu.
+let private sourceName id =
+    match id with
+    | 1 -> "Chinese (Simplified)"
+    | 2 -> "Chinese (Traditional)"
+    | 3 -> "Japanese"
+    | 4 -> "Russian"
+    | _ -> "English (US)"
+
 let private draw st =
     let fb = st.Frame
     let w, h = fb.W, fb.H
     Framebuffer.fill fb 0 (w * h) (Window.opaque Window.Paper)
-    // Clip away Tk's focus ring and bevel; the page itself is the frame.
+    Window.HostText.clear st.Glyphs
+    let page = Window.Canvas.create fb st.Glyphs
+    // Clip away Tk's focus ring, bevel and text pad; the page itself is the frame. The
+    // widget paints that pad over its glyphs, which would not cover the host's.
     let e = element st
-    let local = Window.Canvas.translate (Window.Canvas.create fb) EditorX EditorY
-    let inner = Window.Canvas.clip local (Window.rect 2 2 (e.Width - 4) (e.Height - 4))
+    let local = Window.Canvas.translate page EditorX EditorY
+    let inner = Window.Canvas.clip local (Window.rect 3 3 (e.Width - 6) (e.Height - 6))
     e.Paint(Wisp.Tk86Raster.Raster(e.Width, e.Height, Some inner))
 
     rule fb ToolbarHeight
-    let room = float (buttonX w Undo - 16 - Margin)
-    if room >= 48.0 then
-        let mutable title = st.Title
-        let mutable count = title.Length
-        while count > 0 && measure st.Bold 15.0 title > room do
+    let room = buttonX w Undo - 16 - Margin
+    if room >= 48 then
+        let mutable text = st.Title
+        let mutable count = text.Length
+        while count > 0 && title st None 0.0 text > float room do
             count <- Wisp.TextInput.prev st.Title count
-            title <- st.Title.Substring(0, count) + "…"
-        label fb st.Bold 15.0 (float Margin) 32.0 Window.Ink title
+            text <- st.Title.Substring(0, count) + "…"
+        let bar = Window.Canvas.clip page (Window.rect Margin 0 room ToolbarHeight)
+        title st (Some bar) (float Margin) text |> ignore
     button st Undo "Undo"
     button st Redo "Redo"
     button st Save "Save"
@@ -316,9 +369,19 @@ let private draw st =
     let baseline = float h - 12.5
     let words = if st.Words = 1 then "1 word" else string st.Words + " words"
     let left = float (w - Margin) - measure st.Regular 12.0 status
-    if float Margin + measure st.Regular 12.0 words + 16.0 <= left then
+    let mutable taken = float Margin
+    let wordsEnd = taken + measure st.Regular 12.0 words
+    if wordsEnd + 16.0 <= left then
         label fb st.Regular 12.0 (float Margin) baseline muted words
+        taken <- wordsEnd
     label fb st.Regular 12.0 left baseline ink status
+    // Centered in the window, so that neither neighbor moves it.
+    if st.Source >= 0 then
+        let name = sourceName st.Source
+        let width = measure st.Regular 12.0 name
+        let x = floor ((float w - width) / 2.0)
+        if taken + 16.0 <= x && x + width + 16.0 <= left then
+            label fb st.Regular 12.0 x baseline muted name
 
 // ---- input -----------------------------------------------------------------
 
@@ -357,10 +420,36 @@ let private textOf scalar =
         let n = scalar - 0x10000
         System.String([| char (0xd800 + (n >>> 10)); char (0xdc00 + (n &&& 0x3ff)) |])
 
+let private press st sym shift ctrl =
+    if sym = 0u then 0L else change st false (fun () -> (element st).KeyDown sym shift ctrl false)
+
+let private composing st = (element st).Composition.Display.Underline.IsSome
+
+/// Run an action that ends any composition first. The host has normally done so.
+let private uncomposed st (action: unit -> int64) =
+    let had = composing st
+    if had then (element st).Composition.Cancel()
+    let result = action ()
+    if had && result = 0L then 1L else result
+
+let private setFocus st inside =
+    let e = element st
+    if inside then st.Editor.Control.Focus()
+    else
+        e.Focused <- false
+        e.Composition.Cancel()
+        TextEntry.clear st.Entry
+        st.Source <- -1
+        st.Selecting <- false
+        st.Pressed <- 0
+        st.Hover <- 0
+        st.Typing <- false
+    1L
+
 let private key st code repeat mods scalar =
     let e = element st
     let ctrl, shift = mods &&& 0x11 <> 0, mods &&& 0x22 <> 0
-    let send sym = if sym = 0u then 0L else change st false (fun () -> e.KeyDown sym shift ctrl false)
+    let send sym = press st sym shift ctrl
     // Leave Alt (0x44) and Meta (0x88) chords alone, though they carry a printable.
     // The host keymap is US, so right Alt is not AltGr.
     if mods &&& 0xcc <> 0 then 0L
@@ -375,7 +464,84 @@ let private key st code repeat mods scalar =
         change st true (fun () -> e.TextInput (textOf scalar); true)
     else 0L
 
-let private handleInput st (page: KPtr) =
+// ---- text input --------------------------------------------------------------
+
+/// The part of [start, start + length) inside [0, limit), or its nearest edge.
+let private span start length limit =
+    let first = max 0 (min start (limit - 1))
+    struct (first, max 1 (min (start + length) limit - first))
+
+/// Where a candidate panel must not cover the page: the composition or the caret.
+let private textTarget st =
+    let e = element st
+    if not e.Focused then WindowWire.textInactive
+    else
+        // Without a canvas this only brings the geometry up to date.
+        e.Paint(Wisp.Tk86Raster.Raster(e.Width, e.Height, None))
+        let struct (left, top, width, height) = e.Composition.Geometry.Area
+        let struct (x, w) = span left width e.Width
+        let struct (y, h) = span top height e.Height
+        WindowWire.rect WindowWire.caretTag (EditorX + x) (EditorY + y) w h
+
+let private receive st (update: TextEntry.Snapshot) =
+    let switched = st.Source <> update.Source
+    st.Source <- update.Source
+    let composed = composing st
+    if update.Commit = "" && update.Preedit = "" && not composed then (if switched then 1L else 0L)
+    else
+        // Direct text joins the word before it. Each commit of a composition, whole or
+        // of its first clauses, is a step of its own.
+        let direct = not composed && update.Preedit = ""
+        let edit : Wisp.TextInput.Transaction =
+            { DeleteBeforeBytes = 0; DeleteAfterBytes = 0; Commit = update.Commit; Preedit = update.Preedit
+              CursorBeginBytes = update.First; CursorEndBytes = update.Last }
+        change st direct (fun () ->
+            (element st).Composition.Apply edit
+            true)
+
+// The host's editing commands. Others, such as Escape, mean nothing here.
+let private commandKeysym command =
+    if command = 8 then 0xff08u
+    elif command = 127 then 0xffffu
+    elif command = 13 then 0xff0du
+    elif command = WindowWire.editTab then 0xff09u
+    elif command = WindowWire.editLeft then 0xff51u
+    elif command = WindowWire.editRight then 0xff53u
+    elif command = WindowWire.editUp then 0xff52u
+    elif command = WindowWire.editDown then 0xff54u
+    elif command = WindowWire.editHome then 0xff50u
+    elif command = WindowWire.editEnd then 0xff57u
+    else 0u
+
+let private handleText st (page: KPtr) =
+    let word = kRd64 page 0<bytes>
+    let kind = WindowWire.tag word
+    if word = WindowWire.textTarget then textTarget st
+    elif kind = 7 then setFocus st (int word <> 0)
+    elif not (element st).Focused then WindowWire.fault
+    elif kind = 27 then
+        if TextEntry.append st.Entry (WindowWire.code word) (int word) then WindowWire.idle
+        else
+            TextEntry.clear st.Entry
+            WindowWire.fault
+    elif kind = 28 then
+        match TextEntry.complete st.Entry word with
+        | Some update -> receive st update
+        | None -> WindowWire.fault
+    elif kind = 29 then uncomposed st (fun () -> press st (commandKeysym (int word)) false false)
+    else WindowWire.fault
+
+let private handleGlyphs st (page: KPtr) =
+    let glyphs = st.Glyphs
+    let start = kRd32 page 0<bytes>
+    let count = if start < 0 || start >= glyphs.Count then 0 else min GlyphBatch (glyphs.Count - start)
+    for i = 0 to count - 1 do
+        kWr64 page ((8 + i * 8) * 1<bytes>) glyphs.Words.[start + i]
+    int64 count
+
+// ---- raw input -------------------------------------------------------------
+
+let private handleRaw st (page: KPtr) =
     let word = kRd32 page 0<bytes>
     let x = kRd32 page 4<bytes>
     let y = kRd32 page 8<bytes>
@@ -384,7 +550,11 @@ let private handleInput st (page: KPtr) =
     let value = (word >>> 16) &&& 3
     let point down =
         st.Typing <- false
+        // A press can precede the window's focus. The widget would take it on its own,
+        // but the host treats a caret in an unfocused window as a fault.
+        let focused = e.Focused
         e.Pointer down (x - EditorX) (y - EditorY)
+        e.Focused <- focused
         1L
     match word >>> 24 with
     | 1 when value <> 0 && e.Focused ->
@@ -423,17 +593,15 @@ let private handleInput st (page: KPtr) =
         else
             e.Scroll (-3 * wheel)
             1L
-    | 5 ->
-        if word &&& 1 <> 0 then st.Editor.Control.Focus()
-        else
-            e.Focused <- false
-            st.Selecting <- false
-            st.Pressed <- 0
-            st.Hover <- 0
-            st.Typing <- false
-        1L
+    | 5 -> setFocus st (word &&& 1 <> 0) // only from a host without Text
     | 7 -> 1L
     | _ -> 0L
+
+let private handleInput st (page: KPtr) =
+    let word = kRd32 page 0<bytes>
+    let kind = word >>> 24
+    if (kind = 1 || kind = 3) && (word >>> 16) &&& 3 <> 0 then uncomposed st (fun () -> handleRaw st page)
+    else handleRaw st page
 
 // ---- host ------------------------------------------------------------------
 
@@ -449,6 +617,7 @@ let private createState host w h =
     { Note = note; Editor = editor; Regular = [ regular; bold ]; Bold = [ bold; regular ]
       Undone = ResizeArray<Edit>(); Done = ResizeArray<Edit>(); DoneChars = 0; Typing = false
       Frame = Framebuffer.create w h Color.white
+      Glyphs = Window.HostText.create (); Entry = TextEntry.create (); Source = -1
       Blocks = 0; Scratch = kptrOf 0L; Pending = None
       Ready = false; Stored = false; Saved = ""; SaveFailed = false; Full = false
       Modified = false; Words = 0; Title = "Untitled"
@@ -503,6 +672,8 @@ let main (slot: int64) =
                 elif not st.Ready then 0L
                 elif op = opPaint then handlePaint st (kptrOf (payload word))
                 elif op = opInput then handleInput st (kptrOf (payload word))
+                elif op = opText then handleText st (kptrOf (payload word))
+                elif op = opGlyphs then handleGlyphs st (kptrOf (payload word))
                 else 0L
     publish slot run
     collect ()

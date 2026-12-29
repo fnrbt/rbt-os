@@ -512,7 +512,9 @@ let setFaces (apps: Apps) (uiFaces: (byte[] * byte[]) option) (mono: byte[] opti
 let launch (apps: Apps) (index: int) (x: int) (y: int) (width: int) (height: int) : GpuServerPort option =
     let app = apps.Catalog.[index]
     let struct (client, server) = wireWindow app.Label x y true
-    let window : Window = { Client = client; Server = server }
+    // The client half goes only to the trusted package host, which runs the input
+    // method. The app's own code never sees a port, nor this right.
+    let window : Window = { Client = client; Server = { server with CanPresentCandidates = true } }
     match launchWindow apps.Launcher app.Package.Name width height window with
     | AppRunner.Ok _ ->
         say "launched" app app.Package.Version

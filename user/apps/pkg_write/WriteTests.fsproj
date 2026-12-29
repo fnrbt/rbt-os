@@ -10,6 +10,11 @@
     <Reference Include="$(HostDir)/ManagedRbo.dll" />
     <Reference Include="$(HostDir)/Asm.dll" />
     <Reference Include="$(HostDir)/Compiler*.dll" />
+    <!-- The host's side of text input: its wire format, and the decoder of its glyph atlas. -->
+    <Compile Include="../../../../rbt-renderer/PixelRaster.fs" />
+    <Compile Include="../../../lib/protocols/WindowWire.fs" />
+    <Compile Include="../../../lib/graphics/UiTextRaster.fs" />
+    <Compile Include="../../../lib/graphics/UiTextBlend.fs" />
     <Compile Include="Test.fs" />
   </ItemGroup>
 </Project>

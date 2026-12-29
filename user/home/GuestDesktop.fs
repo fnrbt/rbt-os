@@ -285,10 +285,16 @@ let private bufferPages (bytes: int64) : int =
     while int64 pages * 4096L < bytes do pages <- pages * 2
     pages
 
+/// The input method, opened by NativeInput: "native-ime" in tools/build/b.
+[<Literal>]
+let private ImeActor = 14
+
 // One app window, sized as PkgAppHost starts it: its heap and stack; the guest's two
 // semispaces and literals; the linked image, which can be larger than its bundle;
-// every frame of its surface; a render envelope and its copy, 256 KiB each; and
-// eight pages for the control and block pages and blocks in transit.
+// every frame of its surface; a render envelope and its copy, 256 KiB each; the heap of
+// its input method, which runs on the window's own thread; two candidate panels, as the
+// compositor holds the old one until it has accepted the new; and eight pages for the
+// control and block pages and blocks in transit.
 let private windowPages (width: int) (height: int) : int =
     let guest = 2L * int64 PkgAppHost.semispace + int64 PkgAppHost.maxBytes
     rtSpawnPageCost (heapSize 16777216L<bytes>) 262144L<bytes>
@@ -296,6 +302,8 @@ let private windowPages (width: int) (height: int) : int =
     + bufferPages (2L * int64 PkgAppHost.maxBytes)
     + RawSurface.slotCount * bufferPages (int64 width * int64 height * 4L)
     + 2 * bufferPages 262144L
+    + rtActorPageCost ImeActor
+    + 2 * bufferPages (int64 ImeWire.maxWidth * int64 ImeWire.maxHeight * 4L)
     + 8
 
 // The sealed bundles of the largest catalog, and the scratch page of the stores.

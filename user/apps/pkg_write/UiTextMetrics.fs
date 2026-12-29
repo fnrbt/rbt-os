@@ -24,6 +24,23 @@ let install font =
 
 let font () : Text.FontData = face.Value
 
+/// Whether the face lacks this scalar, so that the host draws it from its own atlas.
+let hosted scalar =
+    match (font ()).Face with
+    | Text.ScalableFace sf -> (sf.Lookup scalar).IsNone
+    | Text.BitmapFace _ -> false
+
+/// Baseline of the host's 16px strikes, from the top of their row.
+[<Literal>]
+let hostBaseline = 14
+
+// The host's advances for the scripts that need it: full width, except for halfwidth
+// katakana and the combining marks of kana.
+let private hostAdvance scalar =
+    if scalar >= 0xff61 && scalar <= 0xff9f then 8
+    elif scalar = 0x3099 || scalar = 0x309a || (scalar >= 0x302a && scalar <= 0x302d) then 0
+    else 16
+
 let glyph scalar =
     match (font ()).Face with
     | Text.ScalableFace sf ->
@@ -33,12 +50,14 @@ let glyph scalar =
     | Text.BitmapFace pcf -> Pcf.glyphIndexOrDefault pcf scalar |> Option.defaultValue 0
 
 let private measure scalar =
-    let id = glyph scalar
-    let width =
-        match (font ()).Face with
-        | Text.ScalableFace sf -> sf.Advance id size
-        | Text.BitmapFace pcf -> float (Pcf.glyphAdvance pcf id) * size / Text.unitsPerEm (font ())
-    max 0 (min 254 (int (floor (width + 0.5))))
+    if hosted scalar then hostAdvance scalar
+    else
+        let id = glyph scalar
+        let width =
+            match (font ()).Face with
+            | Text.ScalableFace sf -> sf.Advance id size
+            | Text.BitmapFace pcf -> float (Pcf.glyphAdvance pcf id) * size / Text.unitsPerEm (font ())
+        max 0 (min 254 (int (floor (width + 0.5))))
 
 let advance scalar =
     if scalar < 0 || scalar > 0xffff then measure scalar

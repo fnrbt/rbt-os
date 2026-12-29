@@ -40,6 +40,10 @@ let private opInput = 6
 [<Literal>]
 let private opTick = 7 // only for an app with a render session
 [<Literal>]
+let private opText = 8 // one WindowWire word at +0, only its reply comes back
+[<Literal>]
+let private opGlyphs = 9 // only for an app that opted in with opText
+[<Literal>]
 let private RenderBytes = 262144 // most that one Render/1 envelope may take
 [<Literal>]
 let private BtnLeftDown = 0x03010110
@@ -159,8 +163,13 @@ let private openRenderer (tx: SendEndpoint) (rx: RecvEndpoint) : Renderer option
 // are zero except with a render session: +24 envelope memory, +32 its size, +36 the
 // envelope's length, set by the guest, and +40 the serial to encode. The window then
 // shows the finished image, and nothing is presented without one.
+//
+// An app with text input may lack glyphs that the host has. After its Paint, Glyphs
+// is called with the index of the first wanted command at +0 (i32). The app writes up
+// to 511 WindowWire brush, clip and textGlyph words from +8 on and replies with their
+// number, 0 at the end. They are drawn over the frame, in window coordinates.
 let private paintFrame (img: Image) (heap: ManagedWindow) (ctrl: KPtr) (surface: RawSurface.Client)
-                       (renderer: Renderer option) (w: int) (h: int) : bool =
+                       (renderer: Renderer option) (glyphs: bool) (w: int) (h: int) : bool =
     RawSurface.presentWith surface (fun handle len ->
         let fb = bufAddrPtr handle
         if kIsNull fb || len < w * h * 4 then false
@@ -171,7 +180,12 @@ let private paintFrame (img: Image) (heap: ManagedWindow) (ctrl: KPtr) (surface:
             kWr32 ctrl 16<bytes> h
             kZero (kAdd ctrl 24<bytes>) 24<bytes>
             match renderer with
-            | None -> callGuest img heap (pack opPaint (int64 ctrl)) = 1L
+            | None ->
+                let fetch start =
+                    kWr32 ctrl 0<bytes> start
+                    callGuest img heap (pack opGlyphs (int64 ctrl))
+                callGuest img heap (pack opPaint (int64 ctrl)) = 1L &&
+                (not glyphs || NativeWindowHost.paintText fb w h ctrl fetch)
             | Some r ->
                 let serial = RenderGuest.next r.Session
                 kWr64 ctrl 24<bytes> (int64 r.Scratch)
@@ -218,13 +232,119 @@ let private printable (scalar: int) (mods: int) : int =
 
 // Input control page: +0 RawSurface scalar, +4 x, +8 y of the current pointer,
 // +12 modifiers (keys only), +16 printable Unicode scalar or 0. A guest must copy
-// what it needs before it replies. Guests without the op reply 0.
-let private writeInput (ctrl: KPtr) (ev: RawSurface.RawInput) (x: int) (y: int) =
+// what it needs before it replies. Guests without the op reply 0. With text input the
+// scalar is always 0: text then comes only from the input method.
+let private writeInput (ctrl: KPtr) (ev: RawSurface.RawInput) (x: int) (y: int) (typed: bool) =
     kWr32 ctrl 0<bytes> ev.Scalar
     kWr32 ctrl 4<bytes> x
     kWr32 ctrl 8<bytes> y
     kWr32 ctrl 12<bytes> ev.Mods
-    kWr32 ctrl 16<bytes> (printable ev.Scalar ev.Mods)
+    kWr32 ctrl 16<bytes> (if typed then printable ev.Scalar ev.Mods else 0)
+
+// ---- text input ----------------------------------------------------------------
+//
+// An app opts in by answering WindowWire.textTarget after its Init with textInactive or
+// its caret rectangle; older guests reply 0. The input method then runs here, in the
+// same session adapter as a native window's. The app gets focus, textByte, textDone,
+// textRange and edit words, and is asked for its caret again after every event. It
+// replies idle to each accepted textByte, and to the others idle, or redraw until its
+// next Paint. The input method, layout, lease and candidate panel never reach it.
+//
+// Pointer input, Ctrl, Alt and Meta chords, and the navigation for which WindowWire has
+// no edit still arrive through Input. Focus arrives only here.
+
+/// What the app has been sent, which NativeInput keeps to itself.
+type private TextState =
+    { mutable Marked: bool // preedit bytes since the last snapshot
+      mutable Composing: bool
+      mutable Refused: bool } // the app itself replied with a fault
+
+type private TextInput = { Session: NativeInput.Session; State: TextState }
+
+let private live status = status = WindowWire.idle || status = WindowWire.redraw
+
+/// The status of two steps, the first of which was live.
+let private both first second =
+    if live second && first = WindowWire.redraw then first else second
+
+let private openText (img: Image) (heap: ManagedWindow) (ctrl: KPtr) : TextInput option =
+    let state = { Marked = false; Composing = false; Refused = false }
+    let send word =
+        let kind = WindowWire.tag word
+        if kind = 27 then
+            if WindowWire.code word = 0 then state.Marked <- true
+        elif kind = 28 || kind = 7 then // a snapshot, or a focus change, which drops it
+            state.Composing <- kind = 28 && state.Marked
+            state.Marked <- false
+        kWr64 ctrl 0<bytes> word
+        let reply = callGuest img heap (pack opText (int64 ctrl))
+        if reply = WindowWire.fault then state.Refused <- true
+        reply
+    let target = send WindowWire.textTarget
+    if target = WindowWire.textInactive || WindowWire.tag target = WindowWire.caretTag then
+        Some { Session = NativeInput.create send false; State = state }
+    else None
+
+// A failed input method must not take the document with it. Cycling the focus drops a
+// half-sent snapshot and the engine; the next key opens a new one.
+let private recover (text: TextInput) status =
+    if live status || text.State.Refused then status
+    else
+        putS "[PKG-APP] input method failed\n"
+        let left = NativeInput.focus text.Session false
+        if live left then both left (NativeInput.focus text.Session true) else left
+
+/// End any composition, then pass the event on as raw input.
+let private afterText (text: TextInput) (raw: RawSurface.RawInput -> int64) ev =
+    let status = recover text (NativeInput.cancel text.Session)
+    if live status then both status (raw ev) else status
+
+let private textKey (text: TextInput) (raw: RawSurface.RawInput -> int64) (ev: RawSurface.RawInput) =
+    let code = ev.Scalar &&& 0xFFFF
+    let value = (ev.Scalar >>> 16) &&& 3
+    let modifier =
+        match code with
+        | 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126 -> true
+        | _ -> false
+    let navigation =
+        match code with
+        | 104 | 109 -> true // Page Up, Page Down
+        | 102 | 103 | 105 | 106 | 107 | 108 | 111 -> ev.Mods &&& 0x22 <> 0 // selects or cuts
+        | _ -> false
+    if value = 0 || modifier then WindowWire.idle
+    elif ev.Mods &&& 0xdd <> 0 || (navigation && not text.State.Composing) then afterText text raw ev
+    else recover text (NativeInput.key text.Session code value ev.Mods)
+
+let private textEvent (text: TextInput) (surface: RawSurface.Client) (raw: RawSurface.RawInput -> int64)
+                      (ev: RawSurface.RawInput) : int64 =
+    let source () =
+        let struct (id, lease) = RawSurface.inputSource surface
+        NativeInput.source text.Session id lease WindowWire.idle
+    match ev.Scalar >>> 24 with
+    | 0x01 -> textKey text raw ev
+    | 0x03 when ev.Scalar &&& 0x10000 <> 0 -> afterText text raw ev
+    | 0x05 when ev.Scalar &&& 1 <> 0 ->
+        // A source event read while the window opened is still kept by the surface.
+        let status = source ()
+        if live status then NativeInput.focus text.Session true else status
+    | 0x05 -> NativeInput.focus text.Session false
+    | 0x08 -> source ()
+    | _ -> raw ev
+
+/// Ask for the caret, and start or end the session to match.
+let private refreshText (text: TextInput) w h status =
+    if live status then both status (NativeInput.refresh text.Session w h status) else status
+
+// Does nothing while a frame is outstanding. Its release ends pollUntil, so the loop
+// comes back here once the caret on screen is the one that the panel will be placed by.
+let private syncPanel (text: TextInput) (surface: RawSurface.Client) =
+    RawSurface.withLane surface (fun client sid serial ->
+        let status = NativeInput.syncPanel text.Session client sid serial NativeWindowHost.paintPanel WindowWire.idle
+        if status <> WindowWire.idle && gpuClientAvailable client then
+            // The session has forgotten the previous panel, so take it down here.
+            putS "[PKG-APP] candidate panel failed\n"
+            gpuSetCandidate client sid serial 0L 0L 0 0 0 |> ignore)
+    |> ignore
 
 // Init control page: +0 width, +4 height, +8 generation, +12 blocks,
 // +16 version length (ASCII, 1..32; hosts without a version write 0),
@@ -268,7 +388,8 @@ let private runWindow (root: Root) =
                 ProfileServices.closeClient store
                 putS "[PKG-APP] FAIL missing entry root\n"
             else
-                match RawSurface.openClient gpuPort safeW safeH with
+                // The window opens before the app can opt in, so all of them get sources.
+                match RawSurface.openSourceClient gpuPort safeW safeH with
                 | None ->
                     rtManagedClose heap
                     pageFreeK ctrl
@@ -307,13 +428,30 @@ let private runWindow (root: Root) =
                     let ready = granted = renderer.IsSome
                     if not ready then putS "[PKG-APP] FAIL render session\n"
                     let send word = dispatch pkg.Name img heap store blocks page word
-                    let paint () = paintFrame img heap ctrl surface renderer safeW safeH
                     let initOk =
                         ready && blocks > 0 && not (kIsNull page) &&
                         send (pack opInit (int64 ctrl)) = 1L
                     if not initOk then
                         putS "[PKG-APP] FAIL guest init\n"
                     else
+                        let text = openText img heap ctrl
+                        let paint () = paintFrame img heap ctrl surface renderer text.IsSome safeW safeH
+                        // A left press is also sent as the older Click. A guest
+                        // handles one of the two ops and replies 0 to the other.
+                        let raw x y (ev: RawSurface.RawInput) =
+                            writeInput ctrl ev x y text.IsNone
+                            let input = send (pack opInput (int64 ctrl))
+                            if ev.Scalar = BtnLeftDown && (input = 0L || input = 1L) then
+                                let payload = (int64 (x &&& 0xFFFF)) ||| (int64 (y &&& 0xFFFF) <<< 16)
+                                let click = send (pack opClick payload)
+                                if click = 0L then input else click
+                            else input
+                        // Before the first key, so that the session knows it is a text app.
+                        let entered =
+                            match text with
+                            | Some t -> refreshText t safeW safeH WindowWire.idle
+                            | None -> WindowWire.idle
+                        if text.IsSome then putS "[PKG-APP] text input\n"
                         let began = nowMs ()
                         // A rendered app is painted only on a tick, so that a burst of
                         // input queues no draws. Others are painted after each input.
@@ -330,30 +468,34 @@ let private runWindow (root: Root) =
                         putS "\n"
                         let mutable px = 0
                         let mutable py = 0
-                        let mutable running = true
+                        let mutable running = live entered
                         let mutable due = if renderer.IsSome then deadlineInUs framePeriod else deadlineNever
                         while running do
                             // Returns waiting input even once the tick is due.
                             let ev = RawSurface.pollUntil surface due
-                            match ev.Scalar with
-                            | 0 -> ()
-                            | -1 | 0x06000000 -> running <- false
-                            | s ->
+                            let s = ev.Scalar
+                            if s = -1 || s = 0x06000000 then running <- false
+                            else
                                 if (s >>> 24) = 0x02 then
                                     px <- s &&& 0xFFF
                                     py <- (s >>> 12) &&& 0xFFF
-                                writeInput ctrl ev px py
-                                let input = send (pack opInput (int64 ctrl))
-                                // A left press is also sent as the older Click. A guest
-                                // handles one of the two ops and replies 0 to the other.
-                                let click =
-                                    if s = BtnLeftDown && (input = 0L || input = 1L) then
-                                        let payload = (int64 (px &&& 0xFFFF)) ||| (int64 (py &&& 0xFFFF) <<< 16)
-                                        send (pack opClick payload)
-                                    else 0L
-                                if (input <> 0L && input <> 1L) || (click <> 0L && click <> 1L) then running <- false
-                                elif input = 1L || click = 1L then
+                                let handled =
+                                    if s = 0 then 0L // the tick, or a released frame
+                                    else
+                                        match text with
+                                        | Some t -> textEvent t surface (raw px py) ev
+                                        | None -> if (s >>> 24) = 0x08 then 0L else raw px py ev
+                                let result =
+                                    match text with
+                                    | Some t -> refreshText t safeW safeH handled
+                                    | None -> handled
+                                if result <> 0L && result <> 1L then running <- false
+                                elif result = 1L then
                                     if renderer.IsSome then stale <- true else paint () |> ignore
+                            if running then
+                                match text with
+                                | Some t -> syncPanel t surface
+                                | None -> ()
                             if running && deadlinePassed due then
                                 kWr32 ctrl 0<bytes> (int (min 0x7FFFFFFFL (int64 (nowMs () - began))))
                                 let tick = send (pack opTick (int64 ctrl))
@@ -361,6 +503,10 @@ let private runWindow (root: Root) =
                                 elif tick = 1L || stale then stale <- not (paint ())
                                 let next = deadlineNext due framePeriod
                                 due <- if remainingUs next < inputShare then deadlineInUs inputShare else next
+                        // Retiring the window takes its panel down with it.
+                        match text with
+                        | Some t -> NativeInput.revoke t.Session
+                        | None -> ()
                     Option.iter closeRenderer renderer
                     if not (kIsNull page) then pageFreeK page
                     RawSurface.retire surface

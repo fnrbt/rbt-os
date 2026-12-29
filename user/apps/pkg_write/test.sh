@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Usage: test.sh BUNDLE.rbo [SCREENSHOT.ppm]   (build.sh emits the bundle)
+# SCREENSHOT.ppm also gets a sibling SCREENSHOT-ime.ppm with mixed scripts and a composition.
 # HOST may name a directory with a built ManagedRbo.dll; otherwise one is built.
 set -euo pipefail
 bundle=$(realpath -e -- "${1:?bundle .rbo path}")

@@ -1,5 +1,6 @@
 // End-to-end test of an emitted Write bundle, through its real control page.
 // Run by test.sh from tools/managed-rbo: WriteTests BUNDLE [SCREENSHOT.ppm]
+// The second screenshot, with mixed scripts, goes to SCREENSHOT-ime.ppm.
 module WriteTests
 
 open System
@@ -9,6 +10,7 @@ open Js.Runtime.NativeHostLayout
 open Js.NativeHostBackend.NativeHeapHost
 open ManagedRbo.Compile
 open ManagedRbo.Image
+module W = WindowWire
 
 // F# runs an executable's module initializers from its entry point, so a program that
 // references ManagedRbo.dll as a library enters it once. No arguments: usage error.
@@ -29,7 +31,9 @@ let plan =
 let image = Image(plan)
 
 let w, h = 640, 440
-let paper, selection = 0xfbf8f1, 0xecdcbc // Window.fs
+let paper, selection, clause, accent = 0xfbf8f1, 0xecdcbc, 0xf3d9c9, 0xb0552f // Window.fs
+let atlas = File.ReadAllBytes "../../lib/graphics/UiTextData.bin"
+let scalars (text: string) = [ for rune in text.EnumerateRunes() -> rune.Value ]
 let inter =
     let read name = File.ReadAllBytes("../../assets/fonts/" + name)
     Some (read "Inter-Regular.ttf", read "Inter-SemiBold.ttf")
@@ -65,6 +69,37 @@ type Guest(faces, disk: byte[][]) =
             | _ -> failwithf "Unexpected guest request %x" result
             result <- call (ShellWire.pack 4 (if ok then 1L else 0L))
         result, trace
+    let hosted = ResizeArray<int * int * int>()
+    // NativeWindowHost.paintText, with the atlas from its file.
+    let paintText (frame: int[]) =
+        hosted.Clear()
+        let mutable clip = W.rect W.clipTag 0 0 w h
+        let mutable color = 0
+        let mutable total = 0
+        let mutable more = true
+        while more do
+            put [ 0, total ]
+            let count = int (call (ShellWire.pack 9 (int64 page)))
+            if count < 0 || count > 511 || total + count > W.maxCommands then failwithf "Glyph batch of %d" count
+            for i = 0 to count - 1 do
+                let word = Marshal.ReadInt64(page, 8 + i * 8)
+                let kind = W.tag word
+                if kind = W.brushTag && uint32 (word >>> 24) = 0u then color <- int word &&& 0xffffff
+                elif kind = W.clipTag && W.width word > 0 && W.height word > 0 &&
+                     W.x word + W.width word <= w && W.y word + W.height word <= h then clip <- word
+                elif kind = W.textGlyphTag && W.validScalar (int word &&& 0xffffff) then
+                    let scalar, x, y, ink = int word &&& 0xffffff, W.first word, W.second word, color
+                    let left, top = W.x clip, W.y clip
+                    hosted.Add((x, y, scalar))
+                    UiTextRaster.draw (fun at -> int atlas.[at]) atlas.Length scalar x y
+                        left top (left + W.width clip) (top + W.height clip)
+                        (fun px py coverage ->
+                            if coverage > 0 then
+                                let at = py * w + px
+                                frame.[at] <- if coverage = 255 then ink else UiTextBlend.blend ink frame.[at] coverage)
+                else failwithf "Rejected glyph command %x" word
+            total <- total + count
+            more <- count > 0
     do
         image.Initialize heap
         let adopted =
@@ -82,14 +117,20 @@ type Guest(faces, disk: byte[][]) =
         let live = call (CompositWire.request CompositWire.Collect 0 0)
         expect "collection" (before + 1L) heap.GcCount
         if live <= 0L || live >= int64 semispace then failwithf "Live bytes %d" live
-    /// Low 24 bits of every pixel.
+    /// The host's input source, as it reports it with each snapshot.
+    member val Source = 0 with get, set
+    /// x, y and scalar of the glyphs that the host added to the last frame.
+    member _.Hosted = List.ofSeq hosted
+    /// Low 24 bits of every pixel, with the host's glyphs.
     member _.Paint() =
         Marshal.WriteInt64(page, 0, int64 pixels)
         put [ 8, w * 4; 12, w; 16, h ]
         expect "paint" 1L (call (ShellWire.pack 2 (int64 page)))
         let frame = Array.zeroCreate<int> (w * h)
         Marshal.Copy(pixels, frame, 0, frame.Length)
-        frame |> Array.map (fun p -> p &&& 0xffffff)
+        let frame = frame |> Array.map (fun p -> p &&& 0xffffff)
+        paintText frame
+        frame
     member _.Input(scalar, x, y, mods, printable, reject) =
         put [ 0, scalar; 4, x; 8, y; 12, mods; 16, printable ]
         settle reject (ShellWire.pack 6 (int64 page))
@@ -100,10 +141,29 @@ type Guest(faces, disk: byte[][]) =
     member g.Key(code, mods, printable) =
         expect (sprintf "key %d" code) 1L (g.Send(0x01010000 ||| code, 0, 0, mods, printable))
         expect "key release" 0L (g.Send(0x01000000 ||| code, 0, 0, mods, 0))
+    /// One WindowWire word, as NativeInput sends it.
+    member _.Text(word: int64) : int64 =
+        Marshal.WriteInt64(page, 0, word)
+        call (ShellWire.pack 8 (int64 page))
+    member g.Snapshot(preedit: string, first: int, last: int, commit: string) : int64 =
+        for field, text in [ 0, preedit; 1, commit ] do
+            for octet in Text.Encoding.UTF8.GetBytes text do
+                expect "text byte" W.idle (g.Text(W.textByte field (int octet)))
+        g.Text(W.textRange g.Source first last)
+    member g.Compose(preedit, first, last, commit) =
+        expect "composition" W.redraw (g.Snapshot(preedit, first, last, commit))
+    member g.Edit command = expect (sprintf "edit %x" command) W.redraw (g.Text(W.edit command))
+    /// Keys that the input method passes on, one commit each.
     member g.Type(text: string) =
-        for c in text do
-            if c = '\n' then g.Key(28, 0, 0) else g.Key((if c = ' ' then 57 else 30), 0, int c)
-    member g.Focus inside = expect "focus" 1L (g.Send(0x05000000 ||| (if inside then 1 else 0), 0, 0, 0, 0))
+        for rune in text.EnumerateRunes() do
+            if rune.Value = 10 then g.Edit 13 else g.Compose("", 0, 0, rune.ToString())
+    /// As NativeInput.focus and refresh: a new session starts with an empty snapshot.
+    member g.Focus(inside: bool) =
+        expect "focus" W.redraw (g.Text(W.focus (if inside then 1 else 0)))
+        if inside then
+            expect "text target" W.caretTag (W.tag (g.Text W.textTarget))
+            expect "input source" W.redraw (g.Snapshot("", 0, 0, ""))
+        else expect "no text target" W.textInactive (g.Text W.textTarget)
     member g.Move(x, y) = g.Send(0x02000000 ||| (y <<< 12) ||| x, x, y, 0, 0)
     member g.Press(x, y) = expect "press" 1L (g.Send(0x03010110, x, y, 0, 0))
     member g.Release(x, y, reject) = g.Input(0x03000110, x, y, 0, 0, reject)
@@ -118,6 +178,22 @@ let toolbar = rows 0 54
 let footer = rows 407 h
 let count color = Array.filter ((=) color) >> Array.length
 let ctrl, shift = 0x01, 0x02
+
+let screenshot (path: string) (frame: int[]) =
+    use file = File.Create path
+    let header: byte[] = Text.Encoding.ASCII.GetBytes(sprintf "P6\n%d %d\n255\n" w h)
+    file.Write(header, 0, header.Length)
+    let rgb: byte[] = Array.zeroCreate (3 * w * h)
+    for i = 0 to frame.Length - 1 do
+        rgb.[3 * i] <- byte (frame.[i] >>> 16)
+        rgb.[3 * i + 1] <- byte (frame.[i] >>> 8)
+        rgb.[3 * i + 2] <- byte frame.[i]
+    file.Write(rgb, 0, rgb.Length)
+
+let antialiased what (pixels: int[]) =
+    let shades = Array.distinct pixels
+    if shades.Length < 12 then failwithf "%s is not antialiased: %d shades" what shades.Length
+    if Array.min shades > 0x404040 then failwithf "%s has no solid ink" what
 
 let prose =
     "The morning ferry\n\n" +
@@ -139,16 +215,8 @@ let run () =
         g.Type prose
         g.Compact()
         let typed = g.Paint()
-        args |> Array.tryItem 1 |> Option.iter (fun path ->
-            use file = File.Create path
-            let header: byte[] = Text.Encoding.ASCII.GetBytes(sprintf "P6\n%d %d\n255\n" w h)
-            file.Write(header, 0, header.Length)
-            let rgb: byte[] = Array.zeroCreate (3 * w * h)
-            for i = 0 to typed.Length - 1 do
-                rgb.[3 * i] <- byte (typed.[i] >>> 16)
-                rgb.[3 * i + 1] <- byte (typed.[i] >>> 8)
-                rgb.[3 * i + 2] <- byte typed.[i]
-            file.Write(rgb, 0, rgb.Length))
+        args |> Array.tryItem 1 |> Option.iter (fun path -> screenshot path typed)
+        expect "Inter needs no host glyphs" [] g.Hosted
         differ "typed text" (body blank) (body typed)
         differ "title and buttons" (toolbar blank) (toolbar typed)
         // Lines on a 24px pitch: a heading, four lines, then one line soft-wrapped onto two.
@@ -158,17 +226,15 @@ let run () =
         for n in [ 1; 6 ] do
             expect "Enter leaves an empty line" (w * 24) (count paper (line n))
         expect "text margin" true (Array.forall (fun y -> typed.[y * w + 30] = paper) [| 76 .. 387 |])
-        let shades = line 0 |> Array.distinct
-        if shades.Length < 12 then failwithf "Text is not antialiased: %d shades" shades.Length
-        if Array.min shades > 0x404040 then failwith "Text has no solid ink"
+        antialiased "Text" (line 0)
 
         // Deleting the last character after a space leaves the caret at the end.
         g.Type " x"
-        g.Key(14, 0, 0) // Backspace
+        g.Edit 8 // Backspace
         let spaced = body (g.Paint())
         differ "caret after the space" (body typed) spaced
         expect "no selection after Backspace" 0 (count selection spaced)
-        g.Key(14, 0, 0)
+        g.Edit 8
         expect "Backspace restores text and caret" true (body typed = body (g.Paint()))
 
         // Either Alt or Meta makes a chord the host's, even with a printable.
@@ -244,6 +310,182 @@ let run () =
     differ "edited text" saved edited
     expect "reopened edit" edited (reopen inter)
 
-try run ()
+let blankDisk () = Array.init 64 (fun _ -> Array.zeroCreate<byte> 4096)
+/// Full-width glyphs from (x, y) on. The first editor row of the host's strikes is at
+/// 79: 3px down in a row at 76, since its baseline is 14 and the page's is 17.
+let glyphsAt x y text = scalars text |> List.mapi (fun i scalar -> x + 16 * i, y, scalar)
+let inEditor (g: Guest) = g.Hosted |> List.filter (fun (_, y, _) -> y >= 76)
+let inTitle (g: Guest) = g.Hosted |> List.filter (fun (_, y, _) -> y < 54)
+let columns first last (frame: int[]) =
+    [| for y in 76 .. 99 do for x in first .. last - 1 -> frame.[y * w + x] |]
+let target x y width = W.rect W.caretTag x y width 24
+
+let ime () =
+    let disk = blankDisk ()
+    let saved, savedGlyphs =
+        use g = new Guest(inter, disk)
+        let refused () =
+            for word in [ W.textByte 1 65; W.textDone 3; W.edit 8; W.edit W.editTab ] do
+                expect "text without focus" W.fault (g.Text word)
+        expect "opts in without focus" W.textInactive (g.Text W.textTarget)
+        refused ()
+        g.Press(40, 88)
+        expect "release" (1L, "") (g.Release(40, 88, 0))
+        expect "a press alone gives no focus" W.textInactive (g.Text W.textTarget)
+        let blurred = g.Paint()
+        g.Source <- 3
+        g.Focus true
+        let empty = g.Paint()
+        expect "caret of an empty page" (target 32 76 1) (g.Text W.textTarget)
+        differ "source in the footer" (footer blurred) (footer empty)
+
+        // A preedit is shown, but is not in the document.
+        g.Compose("にほんご", 0, 0, "")
+        expect "area of the preedit" (target 32 76 64) (g.Text W.textTarget)
+        expect "preedit title" (toolbar empty) (toolbar (g.Paint()))
+        expect "preedit glyphs" (glyphsAt 32 79 "にほんご") g.Hosted
+
+        // The active clause is given in UTF-8 bytes.
+        g.Compose("日本語を話す", 12, 18, "")
+        let active = g.Paint()
+        let clauseAt = [ for i in 0 .. active.Length - 1 do if active.[i] = clause then yield i % w, i / w ]
+        expect "active clause" true
+            (clauseAt.Length > 100 && clauseAt |> List.forall (fun (x, y) -> x >= 96 && x < 128 && y >= 76 && y < 100))
+        expect "underlined preedit" true (Array.forall (fun x -> active.[98 * w + x] = accent) [| 32 .. 127 |])
+
+        // Confirm the first clause only, then the rest.
+        g.Compose("話す", 0, 6, "日本語を")
+        g.Compact()
+        expect "area of the rest" (target 96 76 32) (g.Text W.textTarget)
+        g.Paint() |> ignore
+        expect "partial commit" (glyphsAt 32 79 "日本語を話す") (inEditor g)
+        expect "title of the committed text" (glyphsAt 32 18 "日本語を") (inTitle g)
+        g.Compose("", 0, 0, "話す")
+        expect "caret after the commit" (target 128 76 1) (g.Text W.textTarget)
+        let committed = g.Paint()
+        expect "no underline is left" 0 (count accent (rows 98 99 committed) - 2) // the caret
+        antialiased "Japanese" (columns 32 126 committed)
+        let shows what text =
+            g.Paint() |> ignore
+            expect what (glyphsAt 32 79 text) (inEditor g)
+        g.Key(44, ctrl, 0)
+        shows "undo the last clause" "日本語を"
+        g.Key(44, ctrl, 0)
+        shows "undo the first clause" ""
+        g.Key(44, ctrl ||| shift, 0)
+        g.Key(44, ctrl ||| shift, 0)
+        expect "redo both clauses" (body committed) (body (g.Paint()))
+
+        // Another source drops the composition, not the text.
+        g.Compose("かな", 0, 0, "")
+        differ "preedit" (body committed) (body (g.Paint()))
+        g.Source <- 4
+        expect "switch sources" W.redraw (g.Snapshot("", 0, 0, ""))
+        let switched = g.Paint()
+        expect "switching drops the preedit" (body committed) (body switched)
+        differ "new source in the footer" (footer committed) (footer switched)
+        expect "nothing new" W.idle (g.Snapshot("", 0, 0, ""))
+
+        // Direct Cyrillic is in Inter, and is undone by words.
+        g.Type " "
+        let spaced = g.Paint()
+        g.Type "Привет"
+        let russian = g.Paint()
+        expect "Cyrillic needs no host glyphs" (glyphsAt 32 79 "日本語を話す") (inEditor g)
+        antialiased "Cyrillic" (columns 132 180 russian)
+        g.Key(44, ctrl, 0)
+        expect "undo a word" (body spaced) (body (g.Paint()))
+        g.Key(44, ctrl, 0)
+        expect "undo a space" (body switched) (body (g.Paint()))
+        g.Key(44, ctrl ||| shift, 0)
+        g.Key(44, ctrl ||| shift, 0)
+        expect "redo a word" (body russian) (body (g.Paint()))
+
+        // Blur drops both a composition and half a snapshot.
+        g.Source <- 3
+        g.Compose("ねこ", 0, 0, "")
+        expect "half a snapshot" W.idle (g.Text(W.textByte 1 0xe3))
+        g.Focus false
+        refused ()
+        g.Focus true
+        expect "blur drops the preedit" (body russian) (body (g.Paint()))
+
+        // Navigation, and a composition over a selection.
+        g.Edit W.editHome
+        expect "Home" (target 32 76 1) (g.Text W.textTarget)
+        g.Edit W.editRight
+        expect "Right" (target 48 76 1) (g.Text W.textTarget)
+        g.Key(106, shift, 0)
+        let selected = g.Paint()
+        expect "Shift+Right selects" true (count selection (body selected) > 50)
+        g.Compose("ん", 0, 0, "")
+        g.Paint() |> ignore
+        expect "preedit over a selection" (glyphsAt 32 79 "日ん語を話す") (inEditor g)
+        g.Compose("", 0, 0, "")
+        expect "cancel restores the selection" (body selected) (body (g.Paint()))
+        expect "Escape alone" W.idle (g.Text(W.edit 27))
+        g.Compose("か", 0, 0, "")
+        g.Press(33, 88)
+        expect "release" (1L, "") (g.Release(33, 88, 0))
+        shows "a press ends the composition" "日本語を話す"
+        g.Edit W.editEnd
+
+        g.Type "𠮷"
+        g.Paint() |> ignore
+        expect "supplementary glyph" true (inEditor g |> List.exists (fun (_, _, scalar) -> scalar = 0x20bb7))
+        g.Edit 8
+        expect "Backspace removes both halves" (body russian) (body (g.Paint()))
+
+        let result, trace = g.Input(0x0101001f, 0, 0, ctrl, 0, 0)
+        expect "Ctrl+S" 1L result
+        expect "durable save" true (trace.Contains "W" && trace.EndsWith "F")
+        g.Focus false
+        let frame = g.Paint()
+        body frame, g.Hosted
+    use g = new Guest(inter, disk)
+    expect "reopened scripts" saved (body (g.Paint()))
+    expect "reopened glyphs" savedGlyphs g.Hosted
+
+    // Malformed text changes nothing.
+    g.Focus true
+    let before = g.Paint()
+    for stream in [ [ 0x80 ]; [ 0xc1 ]; [ 0xf5 ]; [ 0xe0; 0x80; 0x80 ]; [ 0xed; 0xa0; 0x80 ] ] do
+        let replies = stream |> List.map (fun octet -> g.Text(W.textByte 1 octet))
+        expect "malformed UTF-8" (List.replicate (stream.Length - 1) W.idle @ [ W.fault ]) replies
+    for words in [ [ W.textByte 1 0xe3; W.textDone 3 ]      // truncated
+                   [ W.textByte 1 65; W.textByte 0 65 ]     // out of order
+                   [ W.textByte 0 65; W.textRange 3 0 2 ]   // past the end
+                   [ W.textDone 5 ]; [ W.next ] ] do
+        expect "malformed snapshot" W.fault (words |> List.map g.Text |> List.last)
+    expect "malformed text is dropped" (body before) (body (g.Paint()))
+
+// More glyphs than one page holds: 72 halfwidth cells a row, and the last 13 of 14 rows.
+let batches () =
+    use g = new Guest(inter, blankDisk ())
+    g.Source <- 3
+    g.Focus true
+    for _ in 1 .. 3 do g.Compose("", 0, 0, String.replicate 320 "ｱ")
+    g.Paint() |> ignore
+    expect "glyphs in two batches" (12 * 72 + 24) (inEditor g).Length
+    expect "caret on the last row" (target (32 + 24 * 8) (76 + 12 * 24) 1) (g.Text W.textTarget)
+
+let mixed (path: string) =
+    use g = new Guest(inter, blankDisk ())
+    g.Source <- 3
+    g.Focus true
+    g.Type
+        ("Заметки · Notes · 日本語\n\n" +
+         "Привет, мир! Сегодня хорошая погода.\n" +
+         "今日は京都で桜を見ました。\n" +
+         "The harbour was quiet. 港は静かでした。\n\n")
+    g.Compose("明日は天気がいいです", 9, 18, "")
+    let name = Path.GetFileNameWithoutExtension path + "-ime" + Path.GetExtension path
+    screenshot (Path.Combine(Path.GetDirectoryName path, name)) (g.Paint())
+
+try
+    run ()
+    ime ()
+    batches ()
+    args |> Array.tryItem 1 |> Option.iter mixed
 finally image.Release()
-printfn "PASS managed Write: typing, selection, clipboard, undo, refused and durable saves, reopen, Inter"
+printfn "PASS managed Write: typing, selection, clipboard, undo, refused and durable saves, reopen, Inter, input method text"

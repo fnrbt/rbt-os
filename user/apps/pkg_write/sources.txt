@@ -9,6 +9,7 @@ os/rt_str.fs
 ../rbt-renderer/PixelRaster.fs
 lib/protocols/composit_wire.fs
 lib/protocols/shell_wire.fs
+lib/protocols/WindowWire.fs
 ../rbt-compiler/stdlib/Collections.fs
 ../rbt-compiler/stdlib/Math.fs
 ../rbt-compiler/stdlib/Trig.fs
@@ -44,4 +45,5 @@ user/apps/pkg_write/NativeWindow.fs
 ../rbt-wisp/tk86/Button.fs
 ../rbt-wisp/tk86/Editors.fs
 ../rbt-wisp/demo/Write/App.fs
+user/apps/pkg_write/TextEntry.fs
 user/apps/pkg_write/App.fs

@@ -15,6 +15,58 @@ let private validRect width height word =
     let h = Wire.height word
     w > 0 && h > 0 && Presentation.damageFits width height (Wire.x word) (Wire.y word) w h
 
+// Draw one textGlyph command from the host's own atlas. The clip has already
+// been checked against the surface, so no plotted pixel can leave it.
+let private textGlyph (fb: KPtr) stride clip color fontRead fontLength word =
+    let scalar = int word &&& 0xffffff
+    if not (Wire.validScalar scalar) then false
+    else
+        let plot x y coverage =
+            if coverage > 0 then
+                let offset = (y * stride + x * 4) * 1<bytes>
+                let rgb =
+                    if coverage = 255 then color
+                    else UiTextBlend.blend color (kRd32 fb offset) coverage
+                kWr32 fb offset rgb
+        let left = Wire.x clip
+        let top = Wire.y clip
+        UiTextRaster.draw fontRead fontLength scalar (Wire.first word) (Wire.second word)
+            left top (left + Wire.width clip) (top + Wire.height clip) plot
+        true
+
+/// Words in one batch of paintText: a page after its 8-byte header.
+let textBatch = 511
+
+/// Finish a tightly packed frame with text that its producer has no glyphs for.
+/// `fetch start` has the untrusted producer write its commands from index start on
+/// at page +8 and returns their number, 0 at the end. Only opaque brushes, clips
+/// and text glyphs are accepted, at most Wire.maxCommands in all. The producer
+/// learns nothing of the atlas. False if any command was invalid.
+let paintText (fb: KPtr) width height (page: KPtr) (fetch: int -> int64) : bool =
+    let struct (fontRead, fontLength) = UiTextAsset.reader ()
+    let stride = width * 4
+    let mutable clip = Wire.rect Wire.clipTag 0 0 width height
+    let mutable color = 0
+    let mutable total = 0
+    let mutable ok = true
+    let mutable more = true
+    while ok && more do
+        let count = fetch total
+        if count = 0L then more <- false
+        elif count < 0L || count > int64 textBatch || count > int64 (Wire.maxCommands - total) then ok <- false
+        else
+            let mutable i = 0
+            while ok && i < int count do
+                let word = kRd64 page ((8 + i * 8) * 1<bytes>)
+                let kind = Wire.tag word
+                if kind = Wire.brushTag && uint32 (word >>> 24) = 0u then color <- int word &&& 0xffffff
+                elif kind = Wire.clipTag && validRect width height word then clip <- word
+                elif kind = Wire.textGlyphTag then ok <- textGlyph fb stride clip color fontRead fontLength word
+                else ok <- false
+                i <- i + 1
+            total <- total + int count
+    ok
+
 let private paint instance renderer buffer width height first =
     let fb = bufAddrPtr buffer
     let stride = width * 4
@@ -25,13 +77,6 @@ let private paint instance renderer buffer width height first =
         let mutable clip = Wire.rect Wire.clipTag 0 0 width height
         let mutable color = 0
         let struct (fontRead, fontLength) = UiTextAsset.reader ()
-        let plot x y coverage =
-            if coverage > 0 then
-                let offset = (y * stride + x * 4) * 1<bytes>
-                let rgb =
-                    if coverage = 255 then color
-                    else UiTextBlend.blend color (kRd32 fb offset) coverage
-                kWr32 fb offset rgb
         let mutable loaded = false
         let mutable submitted = false
         let mutable remaining = Wire.maxCommands
@@ -57,14 +102,7 @@ let private paint instance renderer buffer width height first =
                 for row = y to y + Wire.height word - 1 do
                     gpuFillSpanK (kAdd fb ((row * stride + x * 4) * 1<bytes>)) w color
             elif kind = Wire.clipTag && validRect width height word then clip <- word
-            elif kind = Wire.textGlyphTag then
-                let scalar = int word &&& 0xffffff
-                if not (Wire.validScalar scalar) then ok <- false
-                else
-                    let left = Wire.x clip
-                    let top = Wire.y clip
-                    UiTextRaster.draw fontRead fontLength scalar (Wire.first word) (Wire.second word)
-                        left top (left + Wire.width clip) (top + Wire.height clip) plot
+            elif kind = Wire.textGlyphTag then ok <- textGlyph fb stride clip color fontRead fontLength word
             elif kind = Wire.glyphTag then
                 let x = Wire.first word
                 let y = Wire.second word
@@ -81,7 +119,8 @@ let private paint instance renderer buffer width height first =
             if ok && not submitted then word <- call instance Wire.next
         struct ((if ok then Wire.submit else Wire.fault), loaded)
 
-let private paintPanel actor buffer width height =
+/// Paint an input method actor's candidate panel into a private buffer.
+let paintPanel actor buffer width height =
     let struct (result, _) = paint actor None buffer width height (call actor Wire.next)
     result = Wire.submit
 

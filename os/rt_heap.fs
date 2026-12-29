@@ -11,18 +11,25 @@ type ManagedWindow =
 let rtManagedClose window =
     rtHeapWindowFree window.Base
 
+let private rtManagedCleaners = 64L
+let private rtManagedRoots = 16L
+
+/// Pages of a managed window's address space.
+let private rtManagedPages (semispace: int) (literalSize: int) : int =
+    let bytes =
+        4096L + 8L + int64 literalSize + 2L * int64 semispace
+        + rtManagedCleaners * 24L + rtManagedRoots * 8L + 16L
+    int ((bytes + 4095L) / 4096L)
+
 let rtManagedOpenSized semispace code literalBase literalSize (initializers: int[]) =
-    let cleaners = 64L
-    let roots = 16L
-    let bytes = 4096L + 8L + int64 literalSize + 2L * int64 semispace + cleaners * 24L + roots * 8L + 16L
-    let pages = int ((bytes + 4095L) / 4096L)
+    let pages = rtManagedPages semispace literalSize
     // Its first 1 MiB is guaranteed, like a process heap's.
     let window = rtHeapWindowAlloc (pages * 1<pages>) (bytesToPagesCeil ((1048576L + int64 literalSize) * 1L<bytes>))
     if kIsNull window then None
     else
         let size = int64 pages * 4096L - 16L
         let record = int64 window + size
-        let ctx = Raw.heapWindowInit (int64 window) size (code + int64 literalBase) (int64 literalSize) cleaners roots
+        let ctx = Raw.heapWindowInit (int64 window) size (code + int64 literalBase) (int64 literalSize) rtManagedCleaners rtManagedRoots
         Raw.wr64 record ctx
         Raw.wr64 (record + 8L) 0L
         let heap = { Base = window; Record = record; Context = ctx; Roots = Raw.rd64 (ctx - 80L) }
@@ -54,30 +61,48 @@ let rtManagedCall heap entry input =
 // table. Only the host adapter sees this directory, never the actor heap.
 type ActorInstance = private { Window: ManagedWindow; Entry: int64 }
 
-let rtActorOpen (id: int) =
+let private rtActorSemispace = 524288
+
+// Address of the actor's record { id; init; entry; literals }, or 0.
+let private rtActorFind (id: int) : int64 =
     let directory = rtBootRd 0xA0L
-    if directory = 0L then None
+    if directory = 0L then 0L
     else
         let mutable remaining = Raw.rd64 directory
         let mutable p = directory + 8L
         while remaining > 0L && Raw.rd64 p <> int64 id do
             p <- p + 32L
             remaining <- remaining - 1L
-        if remaining = 0L then None
-        else
-            let init = Raw.rd64 (p + 8L)
-            let entry = Raw.rd64 (p + 16L)
-            let literals = Raw.rd64 (p + 24L)
-            let size = int (Raw.rd64 (literals - 8L))
-            // Both symbols belong to the same PE image. Offsets, not absolute
-            // addresses, fit the initializer ABI even when UEFI rebases it.
-            match rtManagedOpenSized 524288 init (int (literals - init)) size [| 0 |] with
-            | Some heap when rtManagedRoot heap 0 <> 0L ->
-                Some { Window = heap; Entry = entry }
-            | Some heap ->
-                rtManagedClose heap
-                None
-            | None -> None
+        if remaining = 0L then 0L else p
+
+// The word before the literals holds their size.
+let private rtActorLiteralSize (literals: int64) : int = int (Raw.rd64 (literals - 8L))
+
+/// The most pages that one open instance of an actor can hold, page tables
+/// included. 0 if the image has no such actor: then it cannot be opened either.
+let rtActorPageCost (id: int) : int =
+    let p = rtActorFind id
+    if p = 0L then 0
+    else
+        let size = rtActorLiteralSize (Raw.rd64 (p + 24L))
+        pageHeapWindowCost (rtManagedPages rtActorSemispace size * 1<pages>)
+
+let rtActorOpen (id: int) =
+    let p = rtActorFind id
+    if p = 0L then None
+    else
+        let init = Raw.rd64 (p + 8L)
+        let entry = Raw.rd64 (p + 16L)
+        let literals = Raw.rd64 (p + 24L)
+        // Both symbols belong to the same PE image. Offsets, not absolute
+        // addresses, fit the initializer ABI even when UEFI rebases it.
+        match rtManagedOpenSized rtActorSemispace init (int (literals - init)) (rtActorLiteralSize literals) [| 0 |] with
+        | Some heap when rtManagedRoot heap 0 <> 0L ->
+            Some { Window = heap; Entry = entry }
+        | Some heap ->
+            rtManagedClose heap
+            None
+        | None -> None
 
 let rtActorCall instance word = rtManagedCall instance.Window instance.Entry word
 let rtActorClose instance = rtManagedClose instance.Window

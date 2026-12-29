@@ -46,6 +46,10 @@ type Client = private {
     mutable FocusRoot: int
     mutable Routed: RawInput
     Resizable: bool
+    // Opted in to input sources: the latest one and the lease of its focus grant.
+    Sourced: bool
+    mutable Source: int
+    mutable SourceLease: int64
     mutable Width: int
     mutable Height: int
     mutable Stride: int
@@ -93,6 +97,8 @@ let private rootlessFlagSsd = 2
 // 06 close: stop using this surface; reset or retire it.
 // 07 resize: only for opt-in resizable clients; read the new size and
 // invalidate the raster and all per-slot damage histories before painting.
+// 08 input source: only for source clients; the source is in bits 0..2. Read
+// it and its lease from inputSource, also on focus-in.
 let private keyTag = 0x01000000
 let private pointerTag = 0x02000000
 let private buttonTag = 0x03000000
@@ -100,6 +106,7 @@ let private wheelTag = 0x04000000
 let private focusTag = 0x05000000
 let private closeTag = 0x06000000
 let resizeTag = 0x07000000
+let sourceTag = 0x08000000
 
 let size (s: Client) = struct (s.Width, s.Height)
 
@@ -155,6 +162,8 @@ let private clearSurface (s: Client) =
     s.Configured <- false
     s.InitialFocus <- false
     s.CloseRequested <- false
+    s.Source <- 0
+    s.SourceLease <- 0L
     releaseBuffers s.Buffers
     for i = 0 to s.Slots.Length - 1 do
         clearSlot s.Slots.[i]
@@ -297,6 +306,13 @@ let private decodeEvent (s: Client) p n =
             elif n = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then
                 let q = kStruct<CompEvFocus> p
                 if q.In = 0 || q.In = 1 then scalar (focusTag ||| q.In) else scalar 0
+            elif s.Sourced && n = COMP_EV_SOURCE_SIZE && compMsgOk p COMP_EV_SOURCE_HDR = 1 then
+                let q = kStruct<CompEvSource> p
+                if q.Source < 0 || q.Source > 4 then scalar 0
+                else
+                    s.Source <- q.Source
+                    s.SourceLease <- q.Tsc
+                    scalar (sourceTag ||| q.Source)
             elif n = COMP_EV_KEY_SIZE && compMsgOk p COMP_EV_KEY_HDR = 1 then
                 let q = kStruct<CompEvKey> p
                 if q.Code <= 0 || q.Code > 0xFFFF || q.Value < 0 || q.Value > 2 then scalar 0
@@ -467,7 +483,9 @@ let private awaitSlotConfigure (s: Client) idx =
     slot.Configured && not s.CloseRequested
 
 let private createSurfaceAt (s: Client) (x: int) (y: int) (pad: int) =
-    let flags = COMP_F_OPAQUE ||| COMP_F_DECORATED ||| (if s.Resizable then COMP_F_RESIZABLE else 0)
+    let flags =
+        COMP_F_OPAQUE ||| COMP_F_DECORATED ||| (if s.Resizable then COMP_F_RESIZABLE else 0) |||
+        (if s.Sourced then COMP_F_INPUT_SOURCE else 0)
     s.Sid <- createWindow s.Gpu s.Width s.Height flags x y (pad = -1)
     if s.Sid < 0 then false
     elif awaitConfigure s then true
@@ -480,7 +498,7 @@ let private createSurface (s: Client) =
 
 // Takes ownership of the worker's bound, event-capable GPU port, including
 // on failure. Fixed clients keep their original backing size on resize.
-let private openWindow (port: GpuPort) x y pad resizable (width: int) (height: int) : Client option =
+let private openWindow (port: GpuPort) x y pad resizable sourced (width: int) (height: int) : Client option =
     if width <= 0 || width > 4096 || height <= 0 || height > 4096 ||
        width * height * 4<bytes> > UmSection.maxSize then
         gpuClosePort port
@@ -497,7 +515,8 @@ let private openWindow (port: GpuPort) x y pad resizable (width: int) (height: i
                   Stride = width * 4; Length = width * height * 4; Sid = -1; Serial = -1
                   Configured = false; InitialFocus = false; CloseRequested = false
                   Buffers = Array.zeroCreate slotCount
-                  Resizable = resizable; Rootless = false; BaseX = 0; BaseY = 0; VirtualW = width; VirtualH = height
+                  Resizable = resizable; Sourced = sourced; Source = 0; SourceLease = 0L
+                  Rootless = false; BaseX = 0; BaseY = 0; VirtualW = width; VirtualH = height
                   Slots = [||]; HdrHandle = 0; HdrBuf = kptrNull; FocusedSlot = -1; FocusEpoch = 0L
                   PointerSurface = 0; PointerSid = -1; PointerSerial = -1; LastSlowInput = 0L<tsc> }
             if createSurfaceAt s x y pad then Some s
@@ -506,13 +525,30 @@ let private openWindow (port: GpuPort) x y pad resizable (width: int) (height: i
                 None
 
 let openClientAt (port: GpuPort) (x: int) (y: int) (width: int) (height: int) : Client option =
-    openWindow port x y -1 false width height
+    openWindow port x y -1 false false width height
 
 let openClient (port: GpuPort) (width: int) (height: int) : Client option =
-    openWindow port 96 96 0 false width height
+    openWindow port 96 96 0 false false width height
 
 let openResizableClient (port: GpuPort) (width: int) (height: int) : Client option =
-    openWindow port 96 96 0 true width height
+    openWindow port 96 96 0 true false width height
+
+/// A fixed-size client which also gets input source changes, for a trusted host
+/// that runs the input method itself.
+let openSourceClient (port: GpuPort) (width: int) (height: int) : Client option =
+    openWindow port 96 96 0 false true width height
+
+/// The input source and the lease of its latest grant, zeros before the first.
+let inputSource (s: Client) : struct (int * int64) = struct (s.Source, s.SourceLease)
+
+/// Settle finished frames, then call `action` with this client's lane, window and
+/// configure serial. False without calling it once the window is closing or lost.
+/// A frame may still be outstanding: its release wakes pollUntil with an idle scalar.
+let internal withLane (s: Client) (action: GpuClient -> int -> int -> unit) : bool =
+    if s.Rootless || s.Sid < 0 || s.CloseRequested || not (gpuServiceFrames s.Gpu) then false
+    else
+        action s.Gpu s.Sid s.Serial
+        true
 
 let setTitle (s: Client) (title: string) : bool =
     if s.Sid < 0 || not (gpuClientAvailable s.Gpu) then false
@@ -545,7 +581,8 @@ let private openRootless (port: GpuPort) root (baseX: int) (baseY: int) (virtual
                       Stride = virtualW * 4; Length = virtualW * virtualH * 4; Sid = -1; Serial = -1
                       Configured = true; InitialFocus = false; CloseRequested = false
                       Buffers = [||]
-                      Resizable = false; Rootless = true; BaseX = baseX; BaseY = baseY; VirtualW = virtualW; VirtualH = virtualH
+                      Resizable = false; Sourced = false; Source = 0; SourceLease = 0L
+                      Rootless = true; BaseX = baseX; BaseY = baseY; VirtualW = virtualW; VirtualH = virtualH
                       Slots = slots; HdrHandle = hdr
                       HdrBuf = (if hdr = 0 then kptrNull else bufAtPtr hdr 0 rootlessHdrSize)
                       FocusedSlot = -1; FocusEpoch = 0L; PointerSurface = 0; PointerSid = -1; PointerSerial = -1
