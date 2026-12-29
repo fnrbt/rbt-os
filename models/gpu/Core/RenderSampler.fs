@@ -307,14 +307,14 @@ let send (ctx: SamplerCtx) (req: EuSharedSend) : byte[] =
     let clearTexel =
         lazy (
             let o = Array.zeroCreate<uint32> 4
-            if not (isNull surf.Fmt) then decode surf.Fmt (RenderCcs.clearBytes ctx.Mem ctx.Space surf) 0 o
+            if not (isNull surf.Fmt) then decode surf.Fmt (RenderCcs.clearBytes ctx.Ccs ctx.Mem ctx.Space surf) 0 o
             o)
     if not (isNull surf.Fmt) && surf.Fmt.Compressed && not (RenderTexc.supported surf.Fmt.Name) then
         ctx.Note ("tex_format_" + surf.Fmt.Name)
     if isNull surf.Fmt && surf.Type <> SurfType.Null then ctx.Note ($"tex_format_0x{surf.FormatId:x}")
     let fetch (tm: TexMem) (s: Surf) (x: int) (y: int) (slice: int) (lod: int) (out: uint32[]) =
         if ccsOn && not (isNull s.Fmt) && not s.Fmt.Compressed
-           && ctx.Ccs.State(elementVa s x y slice lod) = RenderCcs.Clear then
+           && ctx.Ccs.State(ctx.Ccs.Entry(s, x, y, slice, lod, elementVa s x y slice lod)) = RenderCcs.Clear then
             Array.blit clearTexel.Value 0 out 0 4
         else fetch tm s x y slice lod out
     if samp.MinFilter = 2 || samp.MagFilter = 2 then ctx.Note "sampler_aniso"

@@ -4,7 +4,7 @@
 /// render cache and depth/stencil units use, and texel decode / encode.
 ///
 /// Layout rules (Mesa isl, Gen9+ "GFX4_2D" dim layout; ADL has no Tile4 /
-/// Tile64 and no W tiling, stencil is Y-tiled; no bit-6 swizzle):
+/// Tile64; KBL stencil uses W, ADL stencil uses Y; no bit-6 swizzle):
 ///   linear  off = y*pitch + xb
 ///   X tile  4 KiB = 512 B x 8 rows, row-major inside the tile
 ///   Y tile  4 KiB = 128 B x 32 rows of 16 B (OWord) columns:
@@ -367,6 +367,13 @@ let qpitchRows (s: Surf) =
 /// 2D element space, per tiling.
 let tiledOffset (tile: int) (pitch: int) (xb: int64) (y: int64) : int64 =
     match tile with
+    | Tile.W ->
+        // ISL tilew_swiz: 64x64 logical stencil bytes, two rows
+        // interleaved per physical pitch. Bits 5..11 = y[5:2], x[5:3].
+        let tileBase = (y / 64L * (int64 pitch / 128L) + xb / 64L) * 4096L
+        tileBase + ((xb &&& 56L) <<< 6) + ((y &&& 60L) <<< 3)
+        + ((xb &&& 4L) <<< 2) + ((y &&& 2L) <<< 2)
+        + ((xb &&& 2L) <<< 1) + ((y &&& 1L) <<< 1) + (xb &&& 1L)
     | Tile.X ->
         let tilesPerRow = int64 pitch / 512L
         (y / 8L * tilesPerRow + xb / 512L) * 4096L + (y % 8L) * 512L + xb % 512L

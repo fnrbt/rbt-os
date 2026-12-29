@@ -3,7 +3,7 @@
 # compare them with llvmpipe (same Mesa build, same binary) in the guest.
 #   DEV_ARG = [SCENES][,key=val...]
 #     SCENES  scene names joined with '+' (default: all; see glprobe list)
-#     keys    platform=adl-s|adl-p  timeout=SECS (per render, default 300)
+#     keys    platform=adl-s|adl-p|kbl  timeout=SECS (per render, default 300)
 #             verdict=0 (do not let the strict i915 verdict fail the device)
 #             debug=INTEL_DEBUG flags for the iris run (e.g. fs,vs: shader dumps); join several with +
 #   e.g. harness/multi/multi.sh --mode linux mesa:triangle+depth
@@ -29,7 +29,7 @@ for _x in "${_kv[@]:1}"; do
         debug=*) MESA_DEBUG=${_x#*=}; MESA_DEBUG=${MESA_DEBUG//+/,} ;;
     esac
 done
-[[ ${MEMORY:-1024} -lt 3072 ]] && export MEMORY=3072
+dev_memory() { echo 3072; }
 
 mesa_libs() {
     # the Mesa pieces dlopen()ed at run time, then the ldd closure of everything
@@ -55,7 +55,16 @@ dev_check_available() {
 dev_prepare() {
     [[ $MODE = linux ]] || { echo "mesa: Linux only"; return 77; }
     gcc -O2 -Wall -o "$DEV_DIR/glprobe" "$DEV_HOOK_DIR/glprobe.c" -lEGL -lm || return 1
-    tr '+' '\n' <<<"$MESA_SCENES" | sed '/^$/d' >"$DEV_DIR/scenes"
+    "$DEV_DIR/glprobe" list >"$DEV_DIR/scenes" || return 1
+    if [[ -n "$MESA_SCENES" ]]; then
+        local scene
+        local -a requested
+        IFS=+ read -r -a requested <<<"$MESA_SCENES"
+        for scene in "${requested[@]}"; do
+            grep -Fxq -- "$scene" "$DEV_DIR/scenes" || { echo "unknown scene: $scene"; return 1; }
+        done
+        printf '%s\n' "${requested[@]}" | sort -u >"$DEV_DIR/scenes"
+    fi
     echo "$MESA_TIMEOUT" >"$DEV_DIR/timeout"
     echo "$MESA_DEBUG" >"$DEV_DIR/debug"
     dpkg-query -W -f='${Version}\n' libegl-mesa0 2>/dev/null >"$DEV_DIR/mesa_version" || true
@@ -94,14 +103,17 @@ dev_linux_check() {
     local d
     for d in ref iris; do
         sed -n "/^\[mesa\] dump-begin $d/,/^\[mesa\] dump-end $d/s/^\[mesa-b64\] //p" "$DEV_GUEST_LOG" \
-            | base64 -d 2>/dev/null | gunzip -c >"$DEV_DIR/$d.raw" 2>/dev/null
+            | base64 -d 2>/dev/null | gunzip -c >"$DEV_DIR/$d.raw" 2>/dev/null || bad=1
         [[ -s "$DEV_DIR/$d.raw" ]] && python3 "$DEV_HOOK_DIR/raw2png.py" "$DEV_DIR/$d.raw" "$DEV_DIR/$d.png" >/dev/null 2>&1
-        rm -f "$DEV_DIR/$d.raw"
     done
     local p f
     p=$(grep -c ' PASS' "$DEV_DIR/results.txt"); f=$(grep -cv ' PASS' "$DEV_DIR/results.txt")
     grep -v ' PASS' "$DEV_DIR/results.txt" | head -8
-    (( p + f == 0 )) && { echo "mesa: no results"; bad=1; }
+    if ! diff -u <(sort "$DEV_DIR/scenes") <(awk '{print $1}' "$DEV_DIR/results.txt" | sort); then
+        echo "mesa: incomplete or unexpected scene results"; bad=1
+    fi
+    grep -qxF '[mesa] iris rc=0' "$DEV_GUEST_LOG" || bad=1
+    grep -qxF '[probe] kms ready: flip=delivered' "$DEV_GUEST_LOG" || bad=1
     (( f > 0 )) && bad=1
     if (( vbad )); then
         grep -m1 VERDICT "$DEV_DIR/verdict.txt"

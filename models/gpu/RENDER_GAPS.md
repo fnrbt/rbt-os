@@ -1,4 +1,11 @@
-# fakegpu Gen12 3D pipeline: gaps
+# fakegpu 3D pipeline: gaps
+
+The Gen9 path shares the Xe-LP rasterizer, with legacy EU instruction
+decoding, direct CCS metadata, W-tiled stencil and Gen9 depth state.
+A zeroed HiZ block means clear on Gen9, unlike Xe-LP. Both models track
+logical clear and resolve state, not silicon compression bitstreams.
+The feature matrix below describes Xe-LP; do not infer Gen9 support for
+every listed path. Use `mesa:,platform=kbl` for Gen9 differential coverage.
 
 What the render model (`Core/Render*.fs`, track G5) does *not* yet do like an
 ADL (Gen12.0 / Xe-LP) GPU. Read this before building a renderer on the model

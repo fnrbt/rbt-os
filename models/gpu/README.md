@@ -109,14 +109,17 @@ harness/multi/multi.sh --mode os --require-all gt:platform=kbl
 harness/multi/multi.sh --mode os --require-all gt:platform=kbl,display
 ```
 
+For graphics conformance, run `models/gpu/harness/gen9_oracle.sh` with a
 current model and `OS_EFI` pointing to a desktop build. With no arguments
 it makes four strict multi runs, then compares the first and third:
+
 | run directory | device | what |
 |---|---|---|
 | `mesa` | `mesa:,platform=kbl` | every GLES scene on Iris/i915 and llvmpipe |
 | `gem` | `gem:kbl` | MI stores on each engine, then an i915 `rcs0` hang reset |
 | `gt` | `gt:platform=kbl` | native GT tests |
 | `compose` | `gt:platform=kbl,compose` | asynchronous desktop composition |
+
 The Mesa run saves both raw RGBA dumps and contact sheets under
 `linux/mesa/`.
 

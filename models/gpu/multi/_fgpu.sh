@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Shared by the fakegpu multi hooks (kms, igt): the emulated Intel GPU at
 # 00:02.0 with a host-side control channel.
-#   FGPU_PLATFORM  adl-s (default) | adl-p | dg2 (discrete: behind a pcie-root-port
+#   FGPU_PLATFORM  adl-s (default) | adl-p | kbl | dg2 (discrete: behind a pcie-root-port
 #                  at DEV_SLOT, GPU at 01:00.0; FGPU_LMEM_GB=N -> --lmem-gb N)
 #   FGPU_BEHIND_RP 1: root-port topology for any platform (dg2 implies it)
 #   FGPU_SINK      external sink, e.g. dp:1920x1080, hdmi:3840x2160 ("" = none)
@@ -28,17 +28,18 @@ fgpu_seed() {
 }
 
 fgpu_model_args() {
+    local plat=${FGPU_PLATFORM:-adl-s} did=0x4680
+    [[ $plat = kbl ]] && did=0x5916
     local a=(--width 320 --height 200 --size 0x1000000 --bar2-size 0x10000000
-             --vendor 0x8086 --device 0x4680 --timeout 900
+             --vendor 0x8086 --device "$did" --timeout 900
              --i915-ack-forcewake --i915-virtual-edp --i915-scanout-sniff
              --pci-msi-cap --irq-msi-count 1 --hw-lint
              --bar1-size 0 --bar3-size 0 --bar4-size 0 --bar5-size 0 --probe-no-fb
              )
     [[ "${FGPU_CTL:-none}" = file ]] && a+=(--ctl-file "$DEV_DIR/gpu.ctl")
-    local plat=${FGPU_PLATFORM:-adl-s}
     a+=(--platform "$plat")
     [[ $plat = dg2 && -n "${FGPU_LMEM_GB:-}" ]] && a+=(--lmem-gb "$FGPU_LMEM_GB")
-    [[ $plat = adl-p ]] && a+=(--stolen-mb 128 --stolen-base "$(printf '0x%x' $(( (LOW_RAM_MB - 128) << 20 )))")
+    [[ $plat = adl-p || $plat = kbl ]] && a+=(--stolen-mb 128 --stolen-base "$(printf '0x%x' $(( (LOW_RAM_MB - 128) << 20 )))")
     [[ -n "${FGPU_SINK:-}" ]] && a+=(--ext-sink "$FGPU_SINK")
     [[ -n "${FGPU_PORT:-}" ]] && a+=(--ext-port "$FGPU_PORT")
     [[ -n "${FGPU_TC_MODE:-}" ]] && a+=(--tc-mode "$FGPU_TC_MODE")

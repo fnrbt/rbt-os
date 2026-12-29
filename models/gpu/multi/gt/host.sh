@@ -8,7 +8,7 @@
 # the model's own GT log as a second witness.
 # DEV_ARG: comma list: adlp (ADL-P 8086:46A6 + 128 MiB stolen instead of ADL-S),
 # platform=kbl (Kaby Lake-U 8086:5916, ELSP, RCS + BCS, no VCS/LMEM),
-# display (scoped fill/copy/scanout, denial and recovery), xtiled or ytiled (scanout seed).
+# display (scoped fill/copy/scanout, denial and recovery), compose (nested
 # software client -> physical RCS/BCS compositor), xtiled or ytiled (scanout seed).
 # FAKEGPU_GUC_TRACE=1 additionally checks the GuC's BCS run/deregister trace.
 # Linux mode is SKIP: the i915 side of the GT is the "gem" hook (track G3).
@@ -63,10 +63,12 @@ dev_os_qemu_args() {
     if [[ " ${EXTRA_QEMU_ARGS:-} " != *" -cpu "* ]]; then
         printf '%s\n' -cpu max
     fi
-    if gt_opt display; then
+    if gt_opt compose; then
+        printf '%s\n' -fw_cfg name=opt/fsc/render-probe,string=software -fw_cfg name=opt/fsc/gtcompose,string=1
         if gt_opt platform=kbl; then
             printf '%s\n' -fw_cfg name=opt/fsc/gt-slow-model,string=1
         fi
+    elif gt_opt display; then
         printf '%s\n' -fw_cfg name=opt/fsc/compblit-test,string=1
     else
         printf '%s\n' -fw_cfg name=opt/fsc/gttest,string=1
@@ -74,7 +76,8 @@ dev_os_qemu_args() {
     [[ -z "$(gt_fw_names)" ]] || gt_fw_disk
 }
 dev_os_done() {
-    if gt_opt display; then echo '\[GPU-INTEL-T\].* (PASS|FAIL)|GT\] init FAILED'
+    if gt_opt compose; then echo '\[GPU-BCS-T\].* (PASS|FAIL)|GT\] init FAILED|BCS unavailable|GT DMA quarantined|BCS frame rejected'
+    elif gt_opt display; then echo '\[GPU-INTEL-T\].* (PASS|FAIL)|GT\] init FAILED'
     else echo '\[GT-T\] done pass=|GT\] init FAILED'; fi
 }
 # The desktop scheduler stalls before driver dispatch under shift=1,sleep=off.
@@ -86,8 +89,6 @@ dev_os_check() {
     grep -a '\[GT' "$SERIAL_LOG" | tr -d '\r' >"$DEV_DIR/gt.txt"
     local bad=0 pass fail minimum=24
     if gt_opt platform=kbl; then
-        # open + 4 blits + 3 batch checks + 2 isolation + 3 GKP + 4 recovery.
-        minimum=17
         # open + 4 blits + 3 batch checks + triangle + 3 RCS recovery + desktop + 2 isolation + 4 GKP + 4 BCS recovery.
         minimum=23
         grep -aq '\[GT\] init: KBL execlists, .*fw_timeouts=0 .*pat=gen8 mocs=gen9' "$DEV_DIR/gt.txt" ||
@@ -96,11 +97,24 @@ dev_os_check() {
             echo "unexpected media/GuC submission on KBL"; bad=1
         fi
     fi
+    if gt_opt compose; then
+        grep -aq '\[GT-P\] started irq=1' "$DEV_DIR/gt.txt" || bad=1
+        grep -aq '\[GPU-P\] started' "$SERIAL_LOG" || bad=1
+        grep -aq '\[NEST\] parent surface configured' "$SERIAL_LOG" || bad=1
+        grep -aqE '\[GPU-BCS-T\] shared=[1-8] pixels=[1-9][0-9]* bad=0 PASS' "$SERIAL_LOG" || bad=1
+        grep -aqE '\[GPU-BCS-T\].* FAIL|GT DMA quarantined|BCS frame rejected|GT rejected/cancelled' "$SERIAL_LOG" && bad=1
+        grep -aqE 'i915 gt bcs0 ELSP load|i915 guc bcs0: run ctx' "$DEV_DIR/backend.log" || bad=1
         if gt_opt platform=kbl; then
             grep -aq 'i915 gt rcs0 ELSP load' "$DEV_DIR/backend.log" || bad=1
             grep -aq 'Gen9 3DPRIMITIVE vertices=4' "$DEV_DIR/backend.log" || bad=1
             grep -aq '\[GPU\] RCS compositions=' "$SERIAL_LOG" || bad=1
         fi
+        grep -aq HWLINT "$DEV_DIR/backend.log" && bad=1
+        grep -a '\[GPU-BCS-T\]' "$SERIAL_LOG"
+        (( bad == 0 )) || { echo "GT compose FAIL (require IRQ, shared client, checked live scanout and BCS model evidence)"; return 1; }
+        echo "GT compose PASS (nested desktop, shared source, asynchronous BCS, CPU differential scanout, HWLINT 0)"
+        return 0
+    fi
     if gt_opt display; then
         grep -aq '\[GT-D\] BCS context rearmed' "$DEV_DIR/gt.txt" || bad=1
         grep -aq '\[GPU-INTEL-T\] fill/copy, bounds, cancelled=2 bad=0 PASS' "$SERIAL_LOG" || bad=1
@@ -142,6 +156,7 @@ dev_os_check() {
     if gt_opt platform=kbl; then
         marks+=('Gen9 3DPRIMITIVE vertices=3' 'i915 gt rcs0 reset')
         for m in 'bcs batch (PPGTT stores)' 'rcs batch (PPGTT stores)' \
+                 '3DPRIMITIVE triangle (SIMD8 RT write)' \
                  'rcs hang -> engine reset, guilty fences error' \
                  'rcs hang: job references released' \
                  'rcs banned ctx: new job errors, seqno monotonic' \

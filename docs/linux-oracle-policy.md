@@ -18,7 +18,7 @@ They **cannot** prove:
 
 ## Oracle-Exhaustion Stop Criteria
 
-A driver track is **Oracle-Exhausted** — and wave iteration MUST STOP — when **all** of the following hold:
+Assess each **generation and capability** separately. For example, a working Kaby Lake display flip does not establish that Iris shaders execute or that a compositor respects a shared buffer's lifetime. A track is **Oracle-Exhausted** — and wave iteration MUST STOP — when **all** of the following hold:
 
 1. **End-to-end KVM suite passes** against the modeled device (bring-up, primary I/O or scanout/connect path, and teardown).
 2. **Reset, error, and fault-recovery paths** defined by the model pass (e.g. command failure, FW reload/quarantine, link/power reset, hang recovery).
@@ -45,6 +45,7 @@ When a stack hits exhaustion, put engineering slots into:
 | Subsystem | Model / Harness | Status | Next Valid Trigger |
 | --- | --- | --- | --- |
 | **AMD GPU** | `fakeamd` (QEMU + `libfakeamd.so`) | **Oracle-Exhausted** (maintenance-only) | Physical GPU bring-up or new GPU family / display feature |
-| **Intel GPU / Display** | `fakegpu` (QEMU display/pipe/panel) | **Oracle-Exhausted** (maintenance-only) | Physical Intel GPU bring-up or new generation/engine |
+| **Intel display** | `fakegpu` (modeled display/pipe/panel paths) | **Oracle-Exhausted** (maintenance-only) | Physical Intel GPU bring-up or new generation/display feature |
+| **Kaby Lake graphics** | `models/gpu/harness/gen9_oracle.sh` | Differential coverage of Iris GLES scenes, native triangle, shared surface composition | New pipeline state, independent workload discrepancy or hardware evidence |
 | **Platform IO** | QEMU NVMe/AHCI/xHCI/HDA + `fakeusb` | **Oracle-Exhausted** (maintenance-only) | Physical hardware bring-up or new controller class (e.g. SDHCI, BT, UVC) |
 | **Wi-Fi** | `fakewifi` (IWL/MT7922 models + WPA2/WPA3) | **Oracle-Exhausted** (maintenance-only) | Real AX210/MT7922 hardware bring-up or 802.11ax feature work |
