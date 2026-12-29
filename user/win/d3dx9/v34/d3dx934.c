@@ -1,9 +1,10 @@
-// d3dx9_34.dll: only the eight exports in d3dx9_34.def. D3dx934.fs parses shaders, adjusts texture
+// d3dx9_34.dll: only the eleven exports in d3dx9_34.def. D3dx934.fs parses shaders, adjusts texture
 // requests and stores texels; this file is the Win64 ABI, the calls to Direct3D and to the fill
-// callback, and ID3DXBuffer. D3DXDisassembleShader is in disassembly.c and Disassembly.fs.
+// callback, and ID3DXBuffer. D3DXDisassembleShader is in disassembly.c and Disassembly.fs. Loading
+// surfaces and filtering textures are in surfaces.c and Surfaces.fs.
 //
 // The DLL has no entry point and no state of its own. It imports only the process heap functions in
-// kernel32.def, for buffers.
+// kernel32.def, for buffers and for loading a surface from itself.
 //
 // References, for behavior only:
 //   https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxgetshaderinputsemantics

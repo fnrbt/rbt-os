@@ -6,5 +6,8 @@ EXPORTS
     D3DXCreateVolumeTexture
     D3DXDisassembleShader
     D3DXFillTexture
+    D3DXFilterTexture
     D3DXFloat32To16Array
     D3DXGetShaderInputSemantics
+    D3DXLoadSurfaceFromMemory
+    D3DXLoadSurfaceFromSurface

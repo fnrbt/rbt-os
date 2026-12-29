@@ -19,20 +19,25 @@ fail() { echo "d3dx9_34: $*" >&2; exit 1; }
 build_d3dx9_34 "$work"
 "${wincc[@]}" -c "$here/consumer.c" -o "$work/consumer.obj"
 "${wincc[@]}" -c "$here/disassembly.c" -o "$work/consumer-disassembly.obj"
-consumer=("$work/consumer.obj" "$work/consumer-disassembly.obj")
+"${wincc[@]}" -c "$here/surfaces.c" -o "$work/consumer-surfaces.obj"
+consumer=("$work/consumer.obj" "$work/consumer-disassembly.obj" "$work/consumer-surfaces.obj")
 link=(lld-link /machine:x64 /entry:TestMain /nodefaultlib /subsystem:windows /timestamp:0)
 
 # --- behavior -------------------------------------------------------------------
 
 # consumer.c defines the import slots of the process heap, so this image has no imports.
 "${link[@]}" /fixed /base:0x8000000000 /out:"$work/consumer.exe" \
-    "${consumer[@]}" "$work/d3dx934-abi.obj" "$work/disassembly-abi.obj" "$work/d3dx934-fs.obj"
+    "${consumer[@]}" "$work/d3dx934-abi.obj" "$work/disassembly-abi.obj" "$work/surfaces-abi.obj" \
+    "$work/d3dx934-fs.obj"
 clang -std=gnu2x -Wall -Wextra -Werror -O2 "$here/../../../d3d9/tests/texture-host.c" -o "$work/host"
-# The host is shared and names its own consumer, and another file for lines above 10000, which are
-# those of disassembly.c here. It has no trace to save.
+# The host is shared and names its own consumer, and another file for lines above 10000, from which it
+# subtracts that. Here they are those of disassembly.c, or if 10000 or more are left, of surfaces.c.
+# It has no trace to save.
 status=0
 "$work/host" "$work/consumer.exe" "$work/trace" 2>"$work/errors" || status=$?
-sed 's/^texture-consumer\.c:/consumer.c:/; s/^texture-formats\.c:/disassembly.c:/' "$work/errors" >&2
+sed -E 's/^texture-consumer\.c:/consumer.c:/
+        s/^texture-formats\.c:1([0-9]{4}):/surfaces.c:\1:/; s/^surfaces\.c:0+/surfaces.c:/
+        s/^texture-formats\.c:/disassembly.c:/' "$work/errors" >&2
 [[ $status == 0 ]] || { echo "consumer.c: exited with status $status (139 is a memory fault)" >&2; exit "$status"; }
 
 # --- the built library ------------------------------------------------------------
@@ -41,7 +46,8 @@ sed 's/^texture-consumer\.c:/consumer.c:/; s/^texture-formats\.c:/disassembly.c:
 objdump -p "$work/d3dx9_34.dll" >"$work/dll.txt"
 objdump -p "$work/linked.exe" >"$work/exe.txt"
 expected='D3DXCreateBuffer D3DXCreateCubeTexture D3DXCreateTexture D3DXCreateVolumeTexture'
-expected+=' D3DXDisassembleShader D3DXFillTexture D3DXFloat32To16Array D3DXGetShaderInputSemantics'
+expected+=' D3DXDisassembleShader D3DXFillTexture D3DXFilterTexture D3DXFloat32To16Array'
+expected+=' D3DXGetShaderInputSemantics D3DXLoadSurfaceFromMemory D3DXLoadSurfaceFromSurface'
 
 # Rows of the export tables start with an ordinal in brackets. The number of addresses comes
 # first, as an export without a name is only in that table.
@@ -55,7 +61,7 @@ exports=$(awk '
     }
     END { print addresses + 0 names }
 ' "$work/dll.txt")
-[[ $exports == "8 $expected" ]] || fail "unexpected exports: $exports"
+[[ $exports == "11 $expected" ]] || fail "unexpected exports: $exports"
 
 # The sorted names of all imported functions and DLLs in objdump's output $1. Rows of an import
 # table start with the address of the name.

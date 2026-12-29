@@ -1,9 +1,9 @@
 // An SDK consumer of d3dx9_34: only d3dx9.h declares what is called here. check.sh runs this image
 // with ../../../d3d9/tests/texture-host.c.
 //
-// TestMain returns 0 or the failing line, plus DisassemblyLines if it is one of disassembly.c. When a
-// table of cases is involved, the line alone does not name the case. All expected values were worked
-// out by hand from the token and number formats.
+// TestMain returns 0 or the failing line, plus DisassemblyLines if it is one of disassembly.c, or
+// SurfaceLines if it is one of surfaces.c. When a table of cases is involved, the line alone does not
+// name the case. All expected values were worked out by hand from the token and number formats.
 //
 // The Direct3D objects here are fakes that record calls. The slots of methods that D3DX has no reason
 // to call are null, so that calling one is a memory fault. The process heap is a fake, too, which
@@ -21,9 +21,10 @@
 
 enum { Untouched = 0x5a5a5a5a };
 
-// check.sh and texture-host.c know this offset.
-enum { DisassemblyLines = 10000 };
+// check.sh knows these offsets, and texture-host.c the first.
+enum { DisassemblyLines = 10000, SurfaceLines = 20000 };
 int testDisassembly(void); // disassembly.c
+int testSurfaces(void);    // surfaces.c
 
 // --- the process heap ---------------------------------------------------------------
 
@@ -1076,6 +1077,33 @@ static int testFillFailures(void)
     return 0;
 }
 
+// --- surfaces without memory ----------------------------------------------------------------
+// surfaces.c tests the rest.
+
+static int surfaceLine(int line) { return line ? SurfaceLines + line : 0; }
+
+static HRESULT WINAPI smallDesc(IDirect3DSurface9 *, D3DSURFACE_DESC *out)
+{
+    out->Format = D3DFMT_A8R8G8B8;
+    out->Width = out->Height = 4;
+    return D3D_OK;
+}
+
+// Loading a surface from itself needs memory for the source. Without any, it is not even locked.
+static int testSurfaceExhaustion(void)
+{
+    static const IDirect3DSurface9Vtbl methods = {.GetDesc = smallDesc};
+    static const RECT from = {0, 0, 3, 2}, to = {1, 1, 4, 3};
+    IDirect3DSurface9 surface = {.lpVtbl = &methods};
+    const UINT requests = heapRequests;
+    heapFailAfter = 1;
+    const HRESULT hr = D3DXLoadSurfaceFromSurface(&surface, NULL, &to, &surface, NULL, &from, D3DX_FILTER_NONE, 0);
+    heapFailAfter = 0;
+    CHECK(hr == E_OUTOFMEMORY && heapRequests == requests + 1 && heapRequest == 3 * 2 * 4);
+    CHECK(heapLive == 0 && !heapMisused);
+    return 0;
+}
+
 int WINAPI TestMain(const void *callbacks)
 {
     (void)callbacks;
@@ -1098,5 +1126,8 @@ int WINAPI TestMain(const void *callbacks)
     RUN(disassemblyLine(testDisassembly()));
     CHECK(heapLive == 0 && !heapMisused);
     RUN(testDisassemblyExhaustion());
+    RUN(surfaceLine(testSurfaces()));
+    CHECK(heapLive == 0 && !heapMisused);
+    RUN(testSurfaceExhaustion());
     return 0;
 }

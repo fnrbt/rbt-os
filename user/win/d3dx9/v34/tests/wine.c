@@ -1,7 +1,7 @@
 // Compare this project's d3dx9_34 with Wine's builtin one, on valid synthetic input only. wine.sh
 // builds and runs this. Wine's DLL is a static import; ours is rbt_d3dx9_34.dll beside this program.
 //
-// Exits with 0 if they agree except for the known bug and dialect below, 1 if anything else is wrong, or
+// Exits with 0 if they agree except for the known differences below, 1 if anything else is wrong, or
 // 2 if either is not the DLL it should be or there is no device to test with.
 //
 // Known dialect, reported but no failure: D3DXDisassembleShader of Wine 9 spells out .xyzw and usage index
@@ -10,8 +10,15 @@
 // Known bug, reported but no failure: D3DXFillTexture of Wine 9 corrupts float formats. expectFloats
 // computes both the right texels, which ours must equal, and exactly what that bug makes of them.
 //
-// With -DTEXTURES=1 it also compares textures, on a real device of Wine's builtin d3d9. Otherwise that
-// code is still compiled, but optimized out together with its imports.
+// Known differences of D3DXFilterTexture, reported but no failure: with D3DX_FILTER_POINT, Wine 9 takes the
+// first of the texels that a new one covers, and ours the one at its center. For D3DX_FILTER_BOX Wine 9
+// falls back to POINT. `filterings` has the exact texels of both.
+//
+// With -DTEXTURES=1 it also compares textures and surfaces, on a real device of Wine's builtin d3d9.
+// Otherwise that code is still compiled, but optimized out together with its imports.
+//
+// Not compared: how a channel is rounded to fewer bits or expanded to more. The colors in `swatches` are
+// those for which truncating, rounding and repeating bits all give the same.
 //
 // Known difference, not compared: Wine reports `dcl_2d s0` of a ps_2_0 shader as an input. A sampler
 // is none, and consumer.c checks that we leave it out.
@@ -50,6 +57,9 @@ static struct TextureApi {
     __typeof__(&D3DXCreateCubeTexture) createCube;
     __typeof__(&D3DXCreateVolumeTexture) createVolume;
     __typeof__(&D3DXFillTexture) fill;
+    __typeof__(&D3DXFilterTexture) filter;
+    __typeof__(&D3DXLoadSurfaceFromMemory) loadMemory;
+    __typeof__(&D3DXLoadSurfaceFromSurface) loadSurface;
 } textureApi[Providers];
 
 // --- provenance ---------------------------------------------------------------------
@@ -83,7 +93,11 @@ static BOOL findTextureApi(HMODULE module, struct TextureApi *api)
     api->createCube = (__typeof__(api->createCube))exported(module, "D3DXCreateCubeTexture");
     api->createVolume = (__typeof__(api->createVolume))exported(module, "D3DXCreateVolumeTexture");
     api->fill = (__typeof__(api->fill))exported(module, "D3DXFillTexture");
-    return api->create && api->createCube && api->createVolume && api->fill;
+    api->filter = (__typeof__(api->filter))exported(module, "D3DXFilterTexture");
+    api->loadMemory = (__typeof__(api->loadMemory))exported(module, "D3DXLoadSurfaceFromMemory");
+    api->loadSurface = (__typeof__(api->loadSurface))exported(module, "D3DXLoadSurfaceFromSurface");
+    return api->create && api->createCube && api->createVolume && api->fill && api->filter && api->loadMemory &&
+           api->loadSurface;
 }
 
 static int findProviders(void)
@@ -1102,10 +1116,395 @@ static UINT compareFills(IDirect3DDevice9 *device)
     return different;
 }
 
+// --- surfaces ---------------------------------------------------------------------------
+
+// Copy all texels of a surface from `in` or, if that is null, to `out`. Neither has padding.
+static HRESULT copyTexels(IDirect3DSurface9 *surface, UINT bytes, const BYTE *in, BYTE *out)
+{
+    D3DSURFACE_DESC desc;
+    D3DLOCKED_RECT locked;
+    HRESULT result = IDirect3DSurface9_GetDesc(surface, &desc);
+    if (result == D3D_OK) result = IDirect3DSurface9_LockRect(surface, &locked, NULL, in ? 0 : D3DLOCK_READONLY);
+    if (result != D3D_OK) return result;
+    const SIZE_T rowBytes = (SIZE_T)desc.Width * bytes;
+    for (UINT y = 0; y < desc.Height; ++y) {
+        BYTE *const row = (BYTE *)locked.pBits + (SIZE_T)y * locked.Pitch;
+        if (in) memcpy(row, in + y * rowBytes, rowBytes);
+        else memcpy(out + y * rowBytes, row, rowBytes);
+    }
+    return IDirect3DSurface9_UnlockRect(surface);
+}
+
+// The only level of a new texture, made without the providers, or null
+static IDirect3DSurface9 *newSurface(IDirect3DDevice9 *device, UINT width, UINT height, UINT format, D3DPOOL pool,
+                                     const BYTE *texels)
+{
+    IDirect3DTexture9 *texture = NULL;
+    IDirect3DSurface9 *surface = NULL;
+    HRESULT result = IDirect3DDevice9_CreateTexture(device, width, height, 1, 0, formats[format].format, pool,
+                                                    &texture, NULL);
+    if (result == D3D_OK) {
+        result = IDirect3DTexture9_GetSurfaceLevel(texture, 0, &surface);
+        IDirect3DTexture9_Release(texture); // The surface keeps it.
+    }
+    if (result == D3D_OK) result = copyTexels(surface, formats[format].bytes, texels, NULL);
+    if (result == D3D_OK) return surface;
+    printf("surface %s %ux%u: cannot make it, result %08lx\n", formats[format].name, width, height,
+           (unsigned long)result);
+    if (surface) IDirect3DSurface9_Release(surface);
+    return NULL;
+}
+
+// Whether all texels are as expected. Prints the first ones that are not.
+static BOOL isExpected(const char *what, UINT bytes, UINT count, const BYTE *expected, const BYTE *found)
+{
+    UINT wrong = 0;
+    for (UINT i = 0; i < count; ++i, expected += bytes, found += bytes) {
+        if (!memcmp(expected, found, bytes) || wrong++ >= MaxTexelReports) continue;
+        printf("%s, texel %u, bytes in memory:", what, i);
+        printTexel("expected", expected, bytes);
+        printTexel("found", found, bytes);
+        printf("\n");
+    }
+    if (wrong) printf("%s: %u of %u texels are wrong\n", what, wrong, count);
+    return !wrong;
+}
+
+enum Swatch { Argb, Abgr, Rgb565, SwatchFormats }; // the first of `formats`
+enum {
+    ImageWidth = 4, ImageHeight = 3, PaddingTexels = 3,
+    CanvasWidth = 9, CanvasHeight = 7,                     // where a part of the image is put
+    CutLeft = 1, CutTop = 1, CutWidth = 3, CutHeight = 2,  // that part
+    PlacedLeft = 2, PlacedTop = 1                          // and its place, with a border even at double size
+};
+#define BLACK_KEY 0xff000000u
+
+// The source image, with every color as it is in each format. These are literals, so that no conversion
+// is needed to know what is right.
+static const DWORD swatches[ImageHeight][ImageWidth][SwatchFormats] = {
+    {{0xffff0000, 0xff0000ff, 0xf800}, {0xff00ff00, 0xff00ff00, 0x07e0},
+     {0xff0000ff, 0xffff0000, 0x001f}, {0xffffffff, 0xffffffff, 0xffff}},
+    // The key, which is opaque black as Wine 9 clears only alpha, and blacks that must not match it
+    {{0x40848208, 0x40088284, 0x8401}, {BLACK_KEY, BLACK_KEY, 0x0000},
+     {0x80000000, 0x80000000, 0x0000}, {0xfe000000, 0xfe000000, 0x0000}},
+    {{0xc008207b, 0xc07b2008, 0x090f}, {0x007b41ff, 0x00ff417b, 0x7a1f},
+     {0xff42ff84, 0xff84ff42, 0x47f0}, {0x7fff0442, 0x7f4204ff, 0xf828}}
+};
+
+// Each is done from memory with a padded pitch, and from a surface.
+static const struct Load {
+    enum Swatch from, to;
+    BOOL cut;   // copy a part to within a larger surface, instead of all with null rectangles
+    UINT scale; // 1 if not `cut`
+    DWORD filter;
+    D3DCOLOR key;
+} loads[] = {
+    {Argb, Argb, FALSE, 1, D3DX_FILTER_NONE, 0},
+    {Argb, Argb, FALSE, 1, D3DX_DEFAULT, 0},
+    {Argb, Abgr, FALSE, 1, D3DX_DEFAULT, 0},
+    {Argb, Argb, TRUE, 1, D3DX_FILTER_NONE, 0},
+    {Argb, Abgr, TRUE, 1, D3DX_FILTER_NONE, 0},
+    {Abgr, Argb, TRUE, 1, D3DX_FILTER_POINT, 0},
+    {Argb, Rgb565, TRUE, 1, D3DX_FILTER_NONE, 0},
+    {Rgb565, Argb, TRUE, 1, D3DX_FILTER_NONE, 0},
+    {Rgb565, Rgb565, TRUE, 1, D3DX_FILTER_NONE, 0},
+    {Argb, Argb, TRUE, 2, D3DX_FILTER_POINT, 0},
+    {Abgr, Argb, TRUE, 2, D3DX_FILTER_POINT, 0},
+    {Rgb565, Rgb565, TRUE, 2, D3DX_FILTER_POINT, 0},
+    {Argb, Argb, TRUE, 1, D3DX_FILTER_NONE, BLACK_KEY},
+    {Abgr, Argb, FALSE, 1, D3DX_FILTER_NONE, BLACK_KEY},
+    {Argb, Abgr, TRUE, 2, D3DX_FILTER_POINT, BLACK_KEY}
+};
+
+// The texel of the destination, in its low bytes
+static DWORD expectLoaded(const struct Load *load, UINT x, UINT y)
+{
+    if (load->cut) {
+        if (x < PlacedLeft || x >= PlacedLeft + CutWidth * load->scale || y < PlacedTop ||
+            y >= PlacedTop + CutHeight * load->scale)
+            return Untouched * 0x01010101u;
+        x = CutLeft + (x - PlacedLeft) / load->scale;
+        y = CutTop + (y - PlacedTop) / load->scale;
+    }
+    const DWORD *const color = swatches[y][x];
+    if (load->key && color[Argb] == load->key) return 0;
+    // A source without alpha is opaque.
+    return load->from == Rgb565 && load->to != Rgb565 ? color[load->to] | 0xff000000 : color[load->to];
+}
+
+static BOOL checkLoad(IDirect3DDevice9 *device, int provider, const struct Load *load, BOOL fromSurface)
+{
+    static BYTE source[ImageHeight * (ImageWidth + PaddingTexels) * sizeof(DWORD)], original[sizeof source];
+    static BYTE blank[CanvasHeight * CanvasWidth * sizeof(DWORD)], expected[sizeof blank], found[sizeof blank];
+    const struct TextureApi *const api = &textureApi[provider];
+    const UINT sourceBytes = formats[load->from].bytes, bytes = formats[load->to].bytes;
+    const UINT stride = ImageWidth + (fromSurface ? 0 : PaddingTexels); // in texels
+    const UINT width = load->cut ? CanvasWidth : ImageWidth, height = load->cut ? CanvasHeight : ImageHeight;
+    const RECT all = {0, 0, ImageWidth, ImageHeight};
+    const RECT cut = {CutLeft, CutTop, CutLeft + CutWidth, CutTop + CutHeight};
+    const RECT placed = {PlacedLeft, PlacedTop, (LONG)(PlacedLeft + CutWidth * load->scale),
+                         (LONG)(PlacedTop + CutHeight * load->scale)};
+    char what[256];
+    snprintf(what, sizeof what, "load %s to %s from %s, %s, scale %u, filter %#lx, key %08lx, %s",
+             formats[load->from].name, formats[load->to].name, fromSurface ? "surface" : "memory",
+             load->cut ? "rectangles" : "all", load->scale, (unsigned long)load->filter, (unsigned long)load->key,
+             names[provider]);
+
+    memset(original, 0xcc, sizeof original);
+    for (UINT y = 0; y < ImageHeight; ++y)
+        for (UINT x = 0; x < ImageWidth; ++x)
+            memcpy(original + (y * stride + x) * sourceBytes, &swatches[y][x][load->from], sourceBytes);
+    memcpy(source, original, sizeof source);
+    memset(blank, Untouched, sizeof blank);
+    memset(found, 0, sizeof found);
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) {
+            const DWORD texel = expectLoaded(load, x, y);
+            memcpy(expected + (y * width + x) * bytes, &texel, bytes);
+        }
+
+    BOOL valid = FALSE;
+    IDirect3DSurface9 *const target = newSurface(device, width, height, load->to, D3DPOOL_MANAGED, blank);
+    IDirect3DSurface9 *const from =
+        fromSurface ? newSurface(device, ImageWidth, ImageHeight, load->from, D3DPOOL_SYSTEMMEM, original) : NULL;
+    if (target && (from || !fromSurface)) {
+        const char *step = "load";
+        HRESULT result;
+        if (fromSurface)
+            result = api->loadSurface(target, NULL, load->cut ? &placed : NULL, from, NULL, load->cut ? &cut : NULL,
+                                      load->filter, load->key);
+        else
+            result = api->loadMemory(target, NULL, load->cut ? &placed : NULL, source, formats[load->from].format,
+                                     stride * sourceBytes, NULL, load->cut ? &cut : &all, load->filter, load->key);
+        if (result == D3D_OK) {
+            step = "read";
+            result = copyTexels(target, bytes, NULL, found);
+        }
+        if (result == D3D_OK && from) {
+            step = "read of the source";
+            result = copyTexels(from, sourceBytes, NULL, source);
+        }
+        if (result != D3D_OK) printf("%s: %s result %08lx\n", what, step, (unsigned long)result);
+        else {
+            valid = isExpected(what, bytes, width * height, expected, found);
+            if (memcmp(source, original, sizeof source)) {
+                printf("%s: the source has changed\n", what);
+                valid = FALSE;
+            }
+        }
+    }
+    if (from) IDirect3DSurface9_Release(from);
+    if (target) IDirect3DSurface9_Release(target);
+    return valid;
+}
+
+// Calls with one null argument that must not be. Returns how many go wrong, and sets `calls`.
+static UINT checkNulls(IDirect3DDevice9 *device, int provider, UINT *calls)
+{
+    const struct TextureApi *const api = &textureApi[provider];
+    const RECT all = {0, 0, ImageWidth, ImageHeight};
+    BYTE blank[ImageHeight * ImageWidth * sizeof(DWORD)], memory[sizeof blank], found[sizeof blank];
+    UINT wrong = 0;
+    memset(blank, Untouched, sizeof blank);
+    memset(memory, 0x33, sizeof memory);
+    memset(found, 0, sizeof found);
+    IDirect3DSurface9 *const target = newSurface(device, ImageWidth, ImageHeight, Argb, D3DPOOL_MANAGED, blank);
+    IDirect3DSurface9 *const from = newSurface(device, ImageWidth, ImageHeight, Argb, D3DPOOL_SYSTEMMEM, memory);
+    if (target && from) {
+        const UINT pitch = ImageWidth * sizeof(DWORD);
+        const struct { const char *name; HRESULT result; } tried[] = {
+            {"D3DXLoadSurfaceFromMemory, null destination",
+             api->loadMemory(NULL, NULL, NULL, memory, D3DFMT_A8R8G8B8, pitch, NULL, &all, D3DX_FILTER_NONE, 0)},
+            {"D3DXLoadSurfaceFromMemory, null memory",
+             api->loadMemory(target, NULL, NULL, NULL, D3DFMT_A8R8G8B8, pitch, NULL, &all, D3DX_FILTER_NONE, 0)},
+            {"D3DXLoadSurfaceFromMemory, null source rectangle",
+             api->loadMemory(target, NULL, NULL, memory, D3DFMT_A8R8G8B8, pitch, NULL, NULL, D3DX_FILTER_NONE, 0)},
+            {"D3DXLoadSurfaceFromSurface, null destination",
+             api->loadSurface(NULL, NULL, NULL, from, NULL, NULL, D3DX_FILTER_NONE, 0)},
+            {"D3DXLoadSurfaceFromSurface, null source",
+             api->loadSurface(target, NULL, NULL, NULL, NULL, NULL, D3DX_FILTER_NONE, 0)},
+            {"D3DXFilterTexture, null texture", api->filter(NULL, NULL, 0, D3DX_FILTER_POINT)}
+        };
+        *calls = COUNT(tried);
+        for (UINT i = 0; i < COUNT(tried); ++i) {
+            if (tried[i].result == D3DERR_INVALIDCALL) continue;
+            ++wrong;
+            printf("%s, %s: result %08lx, expected %08lx\n", tried[i].name, names[provider],
+                   (unsigned long)tried[i].result, (unsigned long)D3DERR_INVALIDCALL);
+        }
+        const HRESULT result = copyTexels(target, sizeof(DWORD), NULL, found);
+        if (result != D3D_OK || memcmp(found, blank, sizeof blank)) {
+            ++wrong;
+            printf("null arguments, %s: the destination has changed, or its read failed, result %08lx\n",
+                   names[provider], (unsigned long)result);
+        }
+    } else ++wrong;
+    if (from) IDirect3DSurface9_Release(from);
+    if (target) IDirect3DSurface9_Release(target);
+    return wrong;
+}
+
+static UINT compareLoads(IDirect3DDevice9 *device)
+{
+    UINT different = 0, nulls = 0;
+    for (UINT i = 0; i < COUNT(loads); ++i)
+        for (int fromSurface = 0; fromSurface < 2; ++fromSurface) {
+            // Both must equal the same texels, and so each other.
+            const BOOL wine = checkLoad(device, Wine, &loads[i], fromSurface);
+            const BOOL ours = checkLoad(device, Ours, &loads[i], fromSurface);
+            different += !wine || !ours;
+        }
+    for (int i = 0; i < Providers; ++i) different += checkNulls(device, i, &nulls);
+    printf("surface loads: %u from memory, %u from surfaces, %u null arguments, %u different\n",
+           (UINT)COUNT(loads), (UINT)COUNT(loads), nulls, different);
+    return different;
+}
+
+// --- mipmaps ----------------------------------------------------------------------------
+
+enum { MaxChain = 8 * 4 + 4 * 2 + 2 + 1, MaxFiltered = 4 * 2 + 2 + 1 };
+
+// The A8R8G8B8 texel that a level has before filtering, different for all levels and places
+#define AT(level, x, y) ((0x30u + (level)) << 24 | (0x10u + (x)) << 16 | (0x20u + (y)) << 8 | 0x5au)
+
+// Two blocks of 2x2. The averages of either, and that of both averages, are whole numbers.
+static const DWORD blocks[] = {
+    0x40102000, 0x80306004, 0x900008fc, 0xb00010f8,
+    0xc050a008, 0x0070e00c, 0x80ff18f4, 0xc00120f0
+};
+
+// `filtered` has the texels of all levels after `source`, each made from the level before it. Ours must
+// equal ours, and Wine's either that too or, in all texels, what Wine 9 makes.
+static const struct Filtering {
+    const char *name;
+    DWORD filter;
+    struct Size size;
+    UINT source;
+    const DWORD *image; // of the level `source`, or null for AT
+    DWORD filtered[Providers][MaxFiltered];
+} filterings[] = {
+    // Halving twice takes texel 3 of 4. Sampling level 0 directly would take texel 2.
+    {"POINT 8x4", D3DX_FILTER_POINT, {8, 4, 1, 4}, 0, NULL, {
+        [Wine] = {AT(0, 0, 0), AT(0, 2, 0), AT(0, 4, 0), AT(0, 6, 0),
+                  AT(0, 0, 2), AT(0, 2, 2), AT(0, 4, 2), AT(0, 6, 2),
+                  AT(0, 0, 0), AT(0, 4, 0),
+                  AT(0, 0, 0)},
+        [Ours] = {AT(0, 1, 1), AT(0, 3, 1), AT(0, 5, 1), AT(0, 7, 1),
+                  AT(0, 1, 3), AT(0, 3, 3), AT(0, 5, 3), AT(0, 7, 3),
+                  AT(0, 3, 3), AT(0, 7, 3),
+                  AT(0, 7, 3)}}},
+    {"POINT 5x3", D3DX_FILTER_POINT, {5, 3, 1, 3}, 0, NULL, {
+        [Wine] = {AT(0, 0, 0), AT(0, 2, 0), AT(0, 0, 0)},
+        [Ours] = {AT(0, 1, 1), AT(0, 3, 1), AT(0, 3, 1)}}},
+    {"POINT 8x4 from level 1", D3DX_FILTER_POINT, {8, 4, 1, 4}, 1, NULL, {
+        [Wine] = {AT(1, 0, 0), AT(1, 2, 0), AT(1, 0, 0)},
+        [Ours] = {AT(1, 1, 1), AT(1, 3, 1), AT(1, 3, 1)}}},
+    {"BOX 4x2", D3DX_FILTER_BOX, {4, 2, 1, 3}, 0, blocks, {
+        [Wine] = {0x40102000, 0x900008fc, 0x40102000}, // as with POINT
+        [Ours] = {0x60408006, 0xa04014f6, 0x80404a7e}}}
+};
+static UINT knownPoints, knownFallbacks; // filterings where Wine's texels are exactly the known other ones
+
+// Copy the texels of all levels from `in` or, if that is null, to `out`.
+static HRESULT copyLevels(IDirect3DTexture9 *texture, const struct Size *size, const DWORD *in, DWORD *out)
+{
+    HRESULT result = D3D_OK;
+    UINT start = 0;
+    for (UINT level = 0; level < size->levels && result == D3D_OK; ++level) {
+        IDirect3DSurface9 *surface = NULL;
+        result = IDirect3DTexture9_GetSurfaceLevel(texture, level, &surface);
+        if (result != D3D_OK) break;
+        result = copyTexels(surface, sizeof(DWORD), in ? (const BYTE *)(in + start) : NULL,
+                            out ? (BYTE *)(out + start) : NULL);
+        IDirect3DSurface9_Release(surface);
+        start += mip(size->width, level) * mip(size->height, level);
+    }
+    return result;
+}
+
+static BOOL filter(IDirect3DDevice9 *device, int provider, const struct Filtering *filtering, const DWORD *before,
+                   DWORD *after)
+{
+    const struct Size *const size = &filtering->size;
+    IDirect3DTexture9 *texture = NULL;
+    const char *step = "CreateTexture";
+    HRESULT result = IDirect3DDevice9_CreateTexture(device, size->width, size->height, size->levels, 0,
+                                                    D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, NULL);
+    if (result == D3D_OK) {
+        step = "write";
+        result = copyLevels(texture, size, before, NULL);
+    }
+    if (result == D3D_OK) {
+        step = "D3DXFilterTexture";
+        result = textureApi[provider].filter((IDirect3DBaseTexture9 *)texture, NULL, filtering->source,
+                                             filtering->filter);
+    }
+    if (result == D3D_OK) {
+        step = "read";
+        result = copyLevels(texture, size, NULL, after);
+    }
+    if (result != D3D_OK)
+        printf("filter %s, %s: %s result %08lx\n", filtering->name, names[provider], step, (unsigned long)result);
+    if (texture) IDirect3DTexture9_Release(texture);
+    return result == D3D_OK;
+}
+
+// Returns whether both are as expected, or Wine's as known.
+static BOOL compareFiltering(IDirect3DDevice9 *device, const struct Filtering *filtering)
+{
+    static DWORD before[MaxChain], expected[Providers][MaxChain], after[Providers][MaxChain];
+    const struct Size *const size = &filtering->size;
+    UINT total = 0, kept = 0;
+    for (UINT level = 0; level < size->levels; ++level) {
+        const UINT width = mip(size->width, level), height = mip(size->height, level);
+        for (UINT y = 0; y < height; ++y)
+            for (UINT x = 0; x < width; ++x)
+                before[total++] = level == filtering->source && filtering->image ? filtering->image[y * width + x]
+                                                                                 : AT(level, x, y);
+        if (level == filtering->source) kept = total;
+    }
+    BOOL valid = TRUE;
+    for (int i = 0; i < Providers; ++i) {
+        memcpy(expected[i], before, kept * sizeof *before);
+        memcpy(expected[i] + kept, filtering->filtered[i], (total - kept) * sizeof *before);
+        if (!filter(device, i, filtering, before, after[i])) valid = FALSE;
+    }
+    if (!valid) return FALSE;
+
+    char what[128];
+    snprintf(what, sizeof what, "filter %s, ours", filtering->name);
+    valid = isExpected(what, sizeof(DWORD), total, (const BYTE *)expected[Ours], (const BYTE *)after[Ours]);
+    if (!memcmp(after[Wine], expected[Ours], total * sizeof *before)) return valid;
+    snprintf(what, sizeof what, "filter %s, wine, against what Wine 9 makes", filtering->name);
+    if (!isExpected(what, sizeof(DWORD), total, (const BYTE *)expected[Wine], (const BYTE *)after[Wine])) return FALSE;
+    const BOOL point = filtering->filter == D3DX_FILTER_POINT;
+    ++*(point ? &knownPoints : &knownFallbacks);
+    printf("filter %s: all of wine's texels are as known, %s\n", filtering->name,
+           point ? "the first ones instead of those at the center" : "of its fallback to POINT");
+    return valid;
+}
+
+static UINT compareFilterings(IDirect3DDevice9 *device)
+{
+    UINT points = 0, different = 0;
+    for (UINT i = 0; i < COUNT(filterings); ++i) {
+        points += filterings[i].filter == D3DX_FILTER_POINT;
+        different += !compareFiltering(device, &filterings[i]);
+    }
+    if (!different && knownPoints && knownPoints != points) {
+        printf("filter POINT: wine takes the first texels for some sizes only\n");
+        ++different;
+    }
+    printf("texture filters: %u chains, %u with Wine's known POINT texels, %u with its known fallback to POINT, "
+           "%u otherwise different\n", (UINT)COUNT(filterings), knownPoints, knownFallbacks, different);
+    return different;
+}
+
 // Releases the device.
 static UINT compareTextures(IDirect3DDevice9 *device)
 {
     UINT different = compareCreation(device) + compareFills(device);
+    different += compareLoads(device) + compareFilterings(device);
     const ULONG references = IDirect3DDevice9_Release(device);
     if (references) {
         printf("device: %lu references are left, a provider leaks\n", references);
@@ -1132,7 +1531,7 @@ int main(void)
         printf("FAIL: unexpected results, see above\n");
         return 1;
     }
-    if (!knownDialects && !knownBugs) {
+    if (!knownDialects && !knownBugs && !knownPoints && !knownFallbacks) {
         printf("PASS: the providers agree\n");
         return 0;
     }
@@ -1144,5 +1543,11 @@ int main(void)
         if (inDialect[i] && listings[i].unmasked)
             printf("  disassembly of %s: only Wine lacks the mask of `%s`\n", listings[i].name, listings[i].unmasked);
     if (knownBugs) printf("  D3DXFillTexture: Wine's known bug in %u fills\n", knownBugs);
+    if (knownPoints)
+        printf("  D3DXFilterTexture: Wine's POINT takes the first texel and ours the center one, in %u chains\n",
+               knownPoints);
+    if (knownFallbacks)
+        printf("  D3DXFilterTexture: Wine falls back from BOX to POINT in %u chains, only ours averages\n",
+               knownFallbacks);
     return 0;
 }
