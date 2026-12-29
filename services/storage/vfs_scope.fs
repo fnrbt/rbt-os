@@ -3,6 +3,9 @@ module VfsTransport
 // Blob/1 and Vfs/1 CapRpc adapters over VfsScope grants. The core lives in
 // lib/storage/VfsScope.fs. Every operation rechecks grant liveness there.
 
+#if CAPRPC_HOST && !RBT
+open CapRpc
+#endif
 open VfsScope
 
 #if RBT || BLOB_HOST || CAPRPC_HOST
