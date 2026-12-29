@@ -12,7 +12,9 @@ module HvLinkGuest
 // parity. Endpoint and buffer names never enter the shared pages.
 //
 // Snapshots are received into private copies. How many of them can be alive is
-// bounded here, not by the peer: at the bound, records wait in the ring.
+// bounded here, not by the peer: at the bound, records wait in the ring. The host
+// keeps up to two released copies of the guest's window, to import only what the
+// next frame changes. Any other import may take them.
 // ============================================================================
 
 let private requestTimeout = 30000L<ms>
@@ -54,17 +56,22 @@ type private Lane = {
     mutable OfferEnd: int           // cursor after the grant on slot 1
 }
 
-// What our bulk half still holds of the guest's one window. See "window frames".
+// The last frame of the guest's one window: on the guest what its bulk half still
+// holds, on the host an imported copy. See "window frames".
 type private WindowBase = {
     mutable Slot: int       // the lane of the Window role; 0 = none, every copy is full
-    mutable Width: int      // of the last Open sent, in pixels
+    mutable Width: int      // of the last Open, in pixels
     mutable Height: int
     mutable Opening: bool   // that Open awaits its reply
     mutable Opened: bool
     mutable Waiting: int    // requests without a reply
-    mutable RequestEnd: int // cursor after the last request
-    mutable Serial: int     // configuration of the frame in the bulk half; -1 = none
+    mutable RequestEnd: int // guest: cursor after the last request
+    mutable Serial: int     // configuration of the last frame; -1 = none
     mutable Accepted: bool  // the provider has accepted that frame
+    // Host only: entries of Copies, or -1.
+    mutable Latest: int     // the last frame
+    mutable Spare: int      // the accepted frame just before it, which differs only in Damage
+    mutable Damage: Graphics.Regions option // of the last frame
 }
 
 type Link = private {
@@ -208,10 +215,25 @@ let private bulkFree (link: Link) : bool =
 // base are copied. The peer still takes a complete snapshot and cannot tell.
 // Any doubt means a full copy. A reply only permits reuse; it is never a source
 // of pixels or geometry.
+//
+// The host does the same in the other direction, but the guest can change its bulk
+// half at any time. So the base comes only from the host's private copy of the last
+// accepted frame, and the bulk half supplies the damage and what is behind the base.
 
 let private forgetBase (w: WindowBase) =
     w.Serial <- -1
     w.Accepted <- false
+    w.Latest <- -1
+    w.Spare <- -1
+    w.Damage <- None
+
+// Slot 0 means that no lane carries the Window role.
+let private assignWindow (w: WindowBase) (slot: int) =
+    forgetBase w
+    w.Slot <- slot
+    w.Opening <- false
+    w.Opened <- false
+    w.Waiting <- 0
 
 // A damage box packs x0, y0, x1, y1 as unsigned 16-bit words, lowest first.
 let private regionBox (q: Graphics.Regions) (i: int) : int64 =
@@ -239,28 +261,39 @@ let private regionArea (q: Graphics.Regions) (width: int) (height: int) : int =
             if valid then area <- area + w * h
     if valid then area else 0
 
-// Copy snapshot bytes [first, last) to our bulk half. local maps offset start.
-let private copyToBulk (link: Link) (local: KPtr) (start: int) (first: int) (last: int) =
-    let page = HvLinkAbi.bulkPage link.Host
-    let mutable offset = first
-    while offset < last do
-        let within = offset % HvLinkAbi.pageSize
-        let count = min (HvLinkAbi.pageSize - within) (last - offset)
-        kCopy (kAdd link.Bulk.[page + offset / HvLinkAbi.pageSize] (within * 1<bytes>))
-              (kAdd local ((offset - start) * 1<bytes>)) (count * 1<bytes>)
-        offset <- offset + count
+// Copy snapshot bytes [first, last) between local and the bulk half, or from
+// source to local if source is not null. Both pointers map offset start.
+let private copyRange (link: Link) (local: KPtr) (source: KPtr) (toWindow: bool) (start: int) (first: int) (last: int) =
+    if not (kIsNull source) then
+        if first < last then
+            let within = (first - start) * 1<bytes>
+            kCopy (kAdd local within) (kAdd source within) ((last - first) * 1<bytes>)
+    else
+        let page = HvLinkAbi.bulkPage (link.Host = toWindow)
+        let mutable offset = first
+        while offset < last do
+            let within = offset % HvLinkAbi.pageSize
+            let count = min (HvLinkAbi.pageSize - within) (last - offset)
+            let window = kAdd link.Bulk.[page + offset / HvLinkAbi.pageSize] (within * 1<bytes>)
+            let inner = kAdd local ((offset - start) * 1<bytes>)
+            if toWindow then kCopy window inner (count * 1<bytes>)
+            else kCopy inner window (count * 1<bytes>)
+            offset <- offset + count
 
-// Copy the boxes, which regionArea has checked, and all bytes behind the base.
-// One buffer lookup per contiguous span, as in copySnapshot.
-let private copyRegions (link: Link) (q: Graphics.Regions) (buffer: int) (bytes: int) : bool =
+// Copy the boxes, which regionArea has checked, and all bytes behind the base:
+// between buffer and the bulk half, or from the buffer source if that is not 0.
+// One lookup in each buffer per contiguous span, as in copySnapshot.
+let private copyRegions (link: Link) (q: Graphics.Regions) (buffer: int) (source: int) (bytes: int) (toWindow: bool) : bool =
     let stride = link.Window.Width * 4
     let size = stride * link.Window.Height
     let mutable start = 0
     let mutable ok = true
     while ok && start < bytes do
-        let span = min (bytes - start) (bufSpan buffer start)
+        let available = if source = 0 then bufSpan buffer start else min (bufSpan buffer start) (bufSpan source start)
+        let span = min (bytes - start) available
         let local = if span <= 0 then kptrNull else bufAtPtr buffer start span
-        if kIsNull local then ok <- false
+        let other = if source = 0 || kIsNull local then kptrNull else bufAtPtr source start span
+        if kIsNull local || (source <> 0 && kIsNull other) then ok <- false
         else
             let stop = start + span
             for i = 0 to 4 do
@@ -270,14 +303,33 @@ let private copyRegions (link: Link) (q: Graphics.Regions) (buffer: int) (bytes:
                 let bottom = min (corner box 3) ((stop + stride - 1) / stride)
                 for row = top to bottom - 1 do
                     let offset = row * stride
-                    copyToBulk link local start (max start (offset + corner box 0 * 4))
-                               (min stop (offset + corner box 2 * 4))
-            copyToBulk link local start (max start size) stop
+                    copyRange link local other toWindow start (max start (offset + corner box 0 * 4))
+                              (min stop (offset + corner box 2 * 4))
+            copyRange link local other toWindow start (max start size) stop
             start <- stop
     ok
 
+// One box for the whole base.
+let private wholeBase (w: WindowBase) (q: Graphics.Regions) : Graphics.Regions =
+    let whole : Graphics.Regions =
+        { q with A = (int64 w.Width <<< 32) ||| (int64 w.Height <<< 48); B = 0L; C = 0L; D = 0L; E = 0L }
+    whole
+
+// The boxes of old, without those that lie within a single box of next.
+let private uncovered (old: Graphics.Regions) (next: Graphics.Regions) : Graphics.Regions =
+    let keep (box: int64) : int64 =
+        let mutable covered = false
+        for i = 0 to 4 do
+            let over = regionBox next i
+            if corner over 0 <= corner box 0 && corner over 1 <= corner box 1 &&
+               corner over 2 >= corner box 2 && corner over 3 >= corner box 3 then covered <- true
+        if covered then 0L else box
+    let rest : Graphics.Regions =
+        { old with A = keep old.A; B = keep old.B; C = keep old.C; D = keep old.D; E = keep old.E }
+    rest
+
 // The regions of a frame that holds the whole base of the open window. Such a
-// frame always takes the bulk half: see windowSent.
+// frame always takes the bulk half: see windowRequested.
 let private windowRegions (w: WindowBase) (frame: Wire.Frame) (bytes: int) : Graphics.Regions option =
     if not w.Opened || bytes < w.Width * w.Height * 4 then None
     else
@@ -291,10 +343,10 @@ let private reusesBase (w: WindowBase) (q: Graphics.Regions) : bool =
     let area = if w.Accepted && q.Serial = w.Serial then regionArea q w.Width w.Height else 0
     area > 0 && area < w.Width * w.Height
 
-// After each request sent on the window's lane. sendSnapshot has already dealt
-// with the base of a frame. The adapter forwards only Open and Destroy without
-// one, and both end the window known so far.
-let private windowSent (w: WindowBase) (lane: Lane) (frame: Wire.Frame) =
+// After each request on the window's lane. The copy of its snapshot has already
+// dealt with the base of a frame. The adapter forwards only Open and Destroy
+// without one, and both end the window known so far.
+let private windowRequested (w: WindowBase) (lane: Lane) (frame: Wire.Frame) =
     w.Waiting <- w.Waiting + 1
     w.RequestEnd <- lane.TxHead
     if Wire.kind frame = HvLinkAbi.plain then
@@ -310,9 +362,10 @@ let private windowSent (w: WindowBase) (lane: Lane) (frame: Wire.Frame) =
             w.Opening <- true
         | _ -> ()
 
-// After each frame received on the window's lane, whose cursors are then fresh.
-// A reply counts only if it can answer nothing but the last request.
-let private windowReceived (w: WindowBase) (lane: Lane) (frame: Wire.Frame) =
+// After each response on the window's lane, whose cursors are then fresh. A reply
+// counts only if it can answer nothing but the last request. The guest also checks
+// that the peer has read that request. The host has read it itself.
+let private windowAnswered (w: WindowBase) (host: bool) (lane: Lane) (frame: Wire.Frame) =
     match EnvWindow.ResponseCodec.tryDecode frame with
     | Some (EnvWindow.Event _) -> ()
     | response ->
@@ -320,13 +373,19 @@ let private windowReceived (w: WindowBase) (lane: Lane) (frame: Wire.Frame) =
             match response with
             | Some (EnvWindow.Reply value) -> value
             | _ -> -1
-        let ordered = w.Waiting = 1 && HvLinkAbi.consumed w.RequestEnd lane.TxTail
+        let ordered = w.Waiting = 1 && (host || HvLinkAbi.consumed w.RequestEnd lane.TxTail)
         if w.Waiting > 0 then w.Waiting <- w.Waiting - 1
         if w.Opening then
             w.Opening <- false
             w.Opened <- ordered && value = 0
         if ordered && w.Serial >= 0 && (value = 1 || value = 2) then w.Accepted <- true
         else forgetBase w
+
+// After each frame sent or received. The guest sends the requests.
+let private windowPassed (link: Link) (index: int) (frame: Wire.Frame) (sent: bool) =
+    if link.Window.Slot = index + 1 then
+        if sent = link.Host then windowAnswered link.Window link.Host link.Lanes.[index] frame
+        else windowRequested link.Window link.Lanes.[index] frame
 
 let private sendSnapshot (link: Link) (index: int) (frame: Wire.Frame) (buffer: int) (ticket: int) : int =
     let lane = link.Lanes.[index]
@@ -336,17 +395,18 @@ let private sendSnapshot (link: Link) (index: int) (frame: Wire.Frame) (buffer: 
     elif (if large then not (bulkFree link) else lane.Snapshot) then 0
     else
         let window = link.Window
-        let ours = window.Slot = index + 1
+        // The host's window state describes what it received, not its bulk half.
+        let ours = not link.Host && window.Slot = index + 1
         let regions = if ours then windowRegions window frame bytes else None
         let reuse =
             match regions with
             | Some q -> reusesBase window q
             | None -> false
         // Before the first byte changes, whichever lane writes.
-        if large || ours then forgetBase window
+        if not link.Host && (large || ours) then forgetBase window
         let copied =
             match regions with
-            | Some q when reuse -> copyRegions link q buffer bytes
+            | Some q when reuse -> copyRegions link q buffer 0 bytes true
             | _ -> copySnapshot link lane buffer bytes true
         if not copied then HvLinkAbi.errFault
         else
@@ -384,6 +444,15 @@ let private bridge (lane: Lane) (tx: SendEndpoint) (rx: RecvEndpoint) (peer: int
     lane.Pin <- peer
     lane.State <- Bridged
 
+// Whether the host offers the Window role (WindowGuest.role) with this frame. Only
+// the host's own grant says which lane is the window's, never the guest.
+let private grantsWindow (link: Link) (frame: Wire.Frame) : bool =
+    if not link.Host || not (hasBulk link) then false
+    else
+        match Environment.BootstrapCodec.tryDecode frame with
+        | Some (Environment.Bootstrap.Grant (role, _)) -> role.Id = 20 && role.Version = 1 && role.Rights = 1
+        | _ -> false
+
 let private sendChannel (link: Link) (lane: Lane) (frame: Wire.Frame) (send: int64) (receive: int64) (ticket: int) : int =
     let tx = send * 1L<sendendpoint>
     let rx = receive * 1L<recvendpoint>
@@ -394,6 +463,8 @@ let private sendChannel (link: Link) (lane: Lane) (frame: Wire.Frame) (send: int
     else
         let offered = link.Lanes.[slot - 1]
         publish lane frame ticket 0 (HvLinkAbi.grantWord slot)
+        // Needs the attachment. A new grant ends the reuse for an earlier one.
+        if grantsWindow link frame then assignWindow link.Window slot
         Wire.detach frame |> ignore
         bridge offered tx rx peer
         offered.Offered <- true
@@ -414,15 +485,18 @@ let private sendFrame (link: Link) (index: int) (frame: Wire.Frame) : int =
     elif not (HvLinkAbi.hasRoom lane.TxHead lane.TxTail) then 0
     else
         let ticket = HvLinkAbi.nextTicket lane.TxTicket
-        match Wire.attachment frame with
-        | Wire.Empty ->
-            publish lane frame 0 0 0
-            1
-        | _ when ticket = 0 -> HvLinkAbi.errOverflow
-        | Wire.Shared buffer -> sendSnapshot link index frame (WireIpc.handle buffer) ticket
-        | Wire.Moved (send, receive) ->
-            if index + 1 <> HvLinkAbi.bootstrapSlot then HvLinkAbi.errNested
-            else sendChannel link lane frame send receive ticket
+        let sent =
+            match Wire.attachment frame with
+            | Wire.Empty ->
+                publish lane frame 0 0 0
+                1
+            | _ when ticket = 0 -> HvLinkAbi.errOverflow
+            | Wire.Shared buffer -> sendSnapshot link index frame (WireIpc.handle buffer) ticket
+            | Wire.Moved (send, receive) ->
+                if index + 1 <> HvLinkAbi.bootstrapSlot then HvLinkAbi.errNested
+                else sendChannel link lane frame send receive ticket
+        if sent = 1 then windowPassed link index frame true
+        sent
 
 // ---- receiving --------------------------------------------------------------------
 
@@ -439,32 +513,92 @@ let private reclaim (link: Link) (entry: int) : bool =
             bufRelease buffer
     link.Copies.[entry] = 0
 
-// Free what receivers have released since the last pump. An idle call only reads
-// one count per live copy; the buffer lock is taken only to free one.
+// Free what receivers have released since the last pump, except the window frames
+// that the next import can use. An idle call only reads one count per live copy;
+// the buffer lock is taken only to free one.
 let private reclaimAll (link: Link) =
-    for entry = 0 to link.Copies.Length - 1 do reclaim link entry |> ignore
+    let w = link.Window
+    if w.Slot <> 0 && link.Lanes.[w.Slot - 1].State = Closed then forgetBase w
+    for entry = 0 to link.Copies.Length - 1 do
+        if entry <> w.Latest && entry <> w.Spare then reclaim link entry |> ignore
+
+// Whether no receiver uses the buffer of this entry, so that only the link has it.
+let private unheld (link: Link) (entry: int) : bool =
+    link.Copies.[entry] = 0 || bufRefs link.Copies.[entry] <= 1
 
 // The entry of Copies for the next import, or -1 while all are in use. Two large
-// ones let a receiver keep the previous snapshot while it takes the next.
+// ones let a receiver keep the previous snapshot while it takes the next. A kept
+// window frame does not hold back an import, but the last one is taken last.
 let private copyEntry (link: Link) (index: int) (bytes: int) : int =
     if not (HvLinkAbi.isBulk bytes) then (if reclaim link index then index else -1)
     else
+        let latest = link.Window.Latest
         let mutable found = -1
         for entry = link.Lanes.Length to link.Copies.Length - 1 do
-            if reclaim link entry then found <- entry
-        found
+            if entry <> latest && unheld link entry then found <- entry
+        if found < 0 && latest >= 0 && unheld link latest then latest else found
 
-let private importSnapshot (link: Link) (lane: Lane) (frame: Wire.Frame) (bytes: int) (entry: int) : int =
-    let buffer = if HvLinkAbi.isBulk bytes then bufAllocTry bytes else bufAllocFrameTry bytes
-    if buffer = 0 then HvLinkAbi.errNoMemory
-    elif copySnapshot link lane buffer bytes false then
-        bufRetain buffer
-        link.Copies.[entry] <- buffer
-        Wire.attachBuffer frame (WireIpc.share buffer)
-        0
+// The buffer for an import into an unheld entry, or 0 without memory. The window's
+// lane overwrites its own earlier frame if that is large enough. Any other buffer
+// is freed first, so there are never more than Copies has room for.
+let private importBuffer (link: Link) (ours: bool) (bytes: int) (entry: int) : int =
+    let w = link.Window
+    let kept = entry = w.Latest || entry = w.Spare
+    if ours && kept && bufCap link.Copies.[entry] >= bytes then bufSetLen link.Copies.[entry] bytes
     else
-        bufRelease buffer
-        HvLinkAbi.errFault
+        if entry = w.Latest then forgetBase w
+        elif entry = w.Spare then w.Spare <- -1
+        reclaim link entry |> ignore
+        link.Copies.[entry] <- (if HvLinkAbi.isBulk bytes then bufAllocTry bytes else bufAllocFrameTry bytes)
+    link.Copies.[entry]
+
+// Import a frame that changes only the boxes of q in the last accepted one. First
+// bring the buffer up to that frame, from its private copy alone.
+let private importRegions (link: Link) (q: Graphics.Regions) (buffer: int) (bytes: int) (entry: int) : bool =
+    let w = link.Window
+    let missing =
+        match w.Damage with
+        | Some last when entry = w.Spare -> uncovered last q
+        | _ -> wholeBase w q
+    (entry = w.Latest || copyRegions link missing buffer link.Copies.[w.Latest] (w.Width * w.Height * 4) false) &&
+    copyRegions link q buffer 0 bytes false
+
+// The link's reference stays in Copies and the frame gets one of its own, but only
+// after the copy: until then the link is the sole owner. The frame has to name the
+// buffer earlier, because it does not decode without one.
+let private importSnapshot (link: Link) (index: int) (frame: Wire.Frame) (bytes: int) (entry: int) : int =
+    let w = link.Window
+    let ours = link.Host && w.Slot = index + 1
+    let buffer = importBuffer link ours bytes entry
+    if buffer = 0 then HvLinkAbi.errNoMemory
+    else
+        Wire.attachBuffer frame (WireIpc.share buffer)
+        let regions = if ours then windowRegions w frame bytes else None
+        let front = w.Latest
+        let reuse =
+            match regions with
+            | Some q -> front >= 0 && reusesBase w q
+            | None -> false
+        let copied =
+            match regions with
+            | Some q when reuse -> importRegions link q buffer bytes entry
+            | _ -> copySnapshot link link.Lanes.[index] buffer bytes false
+        if ours then forgetBase w
+        if not copied then
+            Wire.detach frame |> ignore
+            reclaim link entry |> ignore
+            HvLinkAbi.errFault
+        else
+            bufRetain buffer
+            match regions with
+            | Some q when regionArea q w.Width w.Height > 0 ->
+                w.Serial <- q.Serial
+                w.Latest <- entry
+                w.Damage <- regions
+                // An update in place leaves the other copy two frames behind.
+                if reuse && entry <> front then w.Spare <- front
+            | _ -> ()
+            0
 
 // The local user gets one half of two new rings; the bridge keeps the others.
 let private importChannel (link: Link) (frame: Wire.Frame) (grant: int) : int =
@@ -522,7 +656,7 @@ let private receiveFrame (link: Link) (index: int) (channels: bool) : Wire.Frame
             let frame = WireIpc.readFrame payload (HvLinkAbi.recordWords length kind)
             let status =
                 if not (HvLinkAbi.validId (Wire.id frame)) then HvLinkAbi.errProtocol
-                elif kind = HvLinkAbi.sharedBuffer then importSnapshot link lane frame snapshot entry
+                elif kind = HvLinkAbi.sharedBuffer then importSnapshot link index frame snapshot entry
                 elif kind = HvLinkAbi.movedChannel then
                     let grant = control payload (length - 8)
                     let copy = control payload (length - 4)
@@ -540,6 +674,7 @@ let private receiveFrame (link: Link) (index: int) (channels: bool) : Wire.Frame
                 dmaWmb ()
                 lane.RxTail <- lane.RxTail + 1
                 setControl lane.Own HvLinkAbi.tailOffset lane.RxTail
+                windowPassed link index frame false
                 Some frame
 
 // ---- bridging ---------------------------------------------------------------------
@@ -568,11 +703,7 @@ let private pumpLane (link: Link) (index: int) : bool =
     let author = if lane.State = Bridged && lane.Pin = 0 then endpointSenderForRecv lane.Rx else 0
     let split = reader > 0 && author > 0 && author <> reader
 
-    if lane.State = Bridged && lane.ToLocal.IsNone then
-        lane.ToLocal <- receiveFrame link index false
-        match lane.ToLocal with
-        | Some frame when link.Window.Slot = index + 1 -> windowReceived link.Window lane frame
-        | _ -> ()
+    if lane.State = Bridged && lane.ToLocal.IsNone then lane.ToLocal <- receiveFrame link index false
     if lane.State = Bridged && not split then
         match lane.ToLocal with
         | None -> ()
@@ -602,7 +733,6 @@ let private pumpLane (link: Link) (index: int) : bool =
         | None -> ()
         | Some frame ->
             let sent = sendFrame link index frame
-            if sent = 1 && link.Window.Slot = index + 1 then windowSent link.Window lane frame
             // After a close by the peer, keep draining what it sent before.
             if sent = 1 || sent = HvLinkAbi.errClosed then
                 lane.ToLane <- None
@@ -641,7 +771,8 @@ let internal makeWithBulk (host: bool) (frames: KPtr[]) (bulk: KPtr[]) : Link =
         setControl lanes.[0].Own HvLinkAbi.bulkOffset HvLinkAbi.bulkMagic
     let window : WindowBase =
         { Slot = 0; Width = 0; Height = 0; Opening = false; Opened = false
-          Waiting = 0; RequestEnd = 0; Serial = -1; Accepted = false }
+          Waiting = 0; RequestEnd = 0; Serial = -1; Accepted = false
+          Latest = -1; Spare = -1; Damage = None }
     { Host = host; Frames = frames; Bulk = bulk; Lanes = lanes
       Copies = Array.zeroCreate (lanes.Length + HvLinkAbi.bulkCopies); Window = window; BulkSlot = 0
       Released = false }
@@ -709,11 +840,7 @@ let internal bindWindow (link: Link) (channel: Wire.Channel<unit>) : unit =
     let request = endpointSendChannel tx
     let reply = endpointRecvChannel rx
     let w = link.Window
-    forgetBase w
-    w.Slot <- 0
-    w.Opening <- false
-    w.Opened <- false
-    w.Waiting <- 0
+    assignWindow w 0
     if not link.Host && hasBulk link && request <> 0L && reply <> 0L then
         for i = 0 to link.Lanes.Length - 1 do
             let lane = link.Lanes.[i]
@@ -770,6 +897,8 @@ let close (link: Link) (slot: int) : unit =
         let lane = link.Lanes.[slot - 1]
         retire lane HvLinkAbi.errClosed
         revokeProxies lane
+        // A closed window needs no kept frames.
+        if link.Window.Slot = slot then reclaimAll link
 
 /// Close every slot and free the imported buffers that have no other user.
 /// Idempotent, and no later call touches the shared pages. Freeing them is up to
