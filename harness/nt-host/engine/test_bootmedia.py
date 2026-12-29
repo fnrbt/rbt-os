@@ -6,8 +6,10 @@ Only the pefile module is needed, not an engine build or the stock images.
 """
 from contextlib import chdir, redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,9 +23,32 @@ import bootmedia
 import catalog
 from compose import emit
 import native
-from test_catalog import RVA, directory, many_files
+import pack as packer
+import pefile
+from test_catalog import RVA, directory, many_files, portable
 
 ENTRY = 0x1000
+COMCTL_RVA = 0x2b00000
+MANIFESTS = (('five.manifest', b'5' * 5000), ('six.manifest', b'6' * 1611))
+
+
+def comctl(base=None):
+    """Return a DLL's headers, linked at base or else at its place in the engine."""
+    data = bytearray(portable(COMCTL_RVA, 0x2022, base=base))
+    struct.pack_into('<I', data, 0x80 + 84, len(data))  # SizeOfHeaders.
+    return bytes(data)
+
+
+def sxs_volume(count=5):
+    """Return a directory's records and the pages of a volume whose third file is comctl32.dll."""
+    pages = {COMCTL_RVA: (1, comctl().ljust(native.PAGE, b'\0'))}
+    files = many_files(count - 1)
+    files.insert(2, ('comctl32.dll', comctl(0x140000000), COMCTL_RVA))
+    records, offset = [], native.ENGINE_FILES
+    for name, raw, rva in files:
+        record, offset = native._pack_raw_file(pages, name, raw, offset, rva)
+        records.append(record)
+    return records, pages, offset
 
 
 class BootMediaTests(unittest.TestCase):
@@ -90,6 +115,188 @@ class BootMediaTests(unittest.TestCase):
             pack(capacity)
         with self.assertRaisesRegex(ValueError, '110 boot volume files exceed the limit of 109'):
             pack(capacity + 1)
+
+    def test_sxs_opt_in(self):
+        """A malformed or misplaced opt-in fails before anything is written."""
+        work = self.root / 'work'
+        split = {'RBT_NT_SPLIT': '1', 'RBT_NT_DESKTOP_SPLIT': '1'}
+        package = {**split, 'RBT_NT_PACKAGE': str(self.root / 'app.json')}
+        for value, settings, profile, message in (
+                *((value, package, '--desktop', 'RBT_NT_SXS_PROBE must be 0 or 1')
+                  for value in ('2', '01', ' 1', 'yes')),
+                ('1', {}, None, 'RBT_NT_SXS_PROBE=1 requires'),
+                ('1', {}, '--desktop', 'RBT_NT_SXS_PROBE=1 requires'),
+                ('1', {**split, 'RBT_NT_APP': '/app.exe'}, '--desktop', 'RBT_NT_SXS_PROBE=1 requires'),
+                ('1', {**package, 'RBT_NT_DOMAIN_PROOF': '/b.json'}, '--desktop', 'RBT_NT_SXS_PROBE=1 requires'),
+                ('1', {**package, 'NT_CAPDLLS': '1'}, '--desktop', 'RBT_NT_SXS_PROBE=1 requires')):
+            with (self.subTest(value=value, settings=settings, profile=profile),
+                  mock.patch.dict(os.environ, {**settings, 'RBT_NT_SXS_PROBE': value}),
+                  self.assertRaisesRegex(ValueError, message)):
+                packer.pack(self.root / 'cache', self.root / 'out', work, profile)
+        self.assertFalse(work.exists())
+
+    def test_sxs_selection(self):
+        """Only the probe's own package gets as far as its trusted build."""
+        missing = self.root / 'missing'
+        for name in ('sxsprobe.exe', 'SXSPROBE.exe', 'other.exe', 'private.dll', 'data.bin'):
+            (self.root / name).write_bytes(b'MZ')
+        path = self.root / 'app.json'
+        good = {'id': 'org.rbt.sxsprobe', 'label': 'SxS Probe', 'exe': 'sxsprobe.exe', 'noninteractive': True}
+
+        def pack(sxs=True, settings=None, **changes):
+            path.write_text(json.dumps({**good, **changes}), encoding='utf-8')
+            with mock.patch.dict(os.environ, {'RBT_NT_PACKAGE': str(path)} if settings is None else settings):
+                native._pack_gui(missing, missing / 'out', {}, gui_entry=0, session_image=missing / 'smss.exe',
+                                 desktop_out=missing / 'desktop', sxs=sxs)
+
+        # Without a cache the build fails, and nothing replaces it.
+        with self.assertRaises(subprocess.CalledProcessError):
+            pack()
+        # The same package is an ordinary one without the opt-in.
+        with self.assertRaises(FileNotFoundError):
+            pack(sxs=False)
+        for changes in ({'id': 'org.rbt.sxsprobe2'}, {'label': 'SxS probe'}, {'exe': 'SXSPROBE.exe'},
+                        {'exe': 'other.exe'}, {'noninteractive': False}, {'args': 'x'}, {'cwd': 'C:\\'},
+                        {'dlls': ['private.dll']}, {'data': ['data.bin']}, {'dialogs': 'private'},
+                        {'settings': {}}, {'settings': {'RBT_NT_APP': str(self.root / 'sxsprobe.exe')}},
+                        {'settings': {'RBT_NT_PACKAGE': str(path),
+                                      'RBT_NT_DLLS': str(self.root / 'private.dll')}}):
+            with (self.subTest(changes=changes),
+                  self.assertRaisesRegex(ValueError, 'RBT_NT_SXS_PROBE=1 allows only')):
+                pack(**changes)
+
+    def test_sxs_inputs(self):
+        """Every input must be the pinned or trusted one. None has a substitute."""
+        stage = self.root / 'stage'
+        stage.mkdir()
+        source = self.root / 'comctl32.dll'
+        with self.assertRaises(FileNotFoundError):
+            native._stage_sxs_image(self.root, source, stage)
+        source.write_bytes(comctl())
+        with self.assertRaisesRegex(ValueError, 'not the pinned file'):
+            native._stage_sxs_image(self.root, source, stage)
+
+        probe = self.root / 'sxsprobe.exe'
+        probe.write_bytes(b'not a PE file' * 16)
+        with self.assertRaisesRegex(ValueError, 'differs from the trusted build'):
+            native._stage_external((probe,), stage, (), trusted=probe.read_bytes() + b'\0')
+        # Identical bytes still have to pass the ordinary checks.
+        with self.assertRaises(pefile.PEFormatError):
+            native._stage_external((probe,), stage, (), trusted=probe.read_bytes())
+        self.assertEqual(list(stage.iterdir()), [])
+
+        records, pages, _ = sxs_volume()
+        before = dict(pages)
+        with self.assertRaises(FileNotFoundError):
+            native.pack_sxs(self.root, directory(records), pages)
+        folder = self.root / 'src/dll/win32/comctl32'
+        folder.mkdir(parents=True)
+        for version, size in (('5.82', 2032), ('6.0', 1611)):
+            name = f'amd64_microsoft.windows.common-controls_6595b64144ccf1df_{version}.2600.2982_none_deadbeef'
+            (folder / f'{name}.manifest').write_bytes(b' ' * size)
+        with self.assertRaisesRegex(ValueError, 'not the pinned file'):
+            native.pack_sxs(self.root, directory(records), pages)
+        self.assertEqual(pages, before)
+
+    def test_sxs_manifests(self):
+        """The manifests follow the last file, even of a full volume, and change nothing else."""
+        for count in (5, 109):
+            with self.subTest(count=count):
+                records, pages, end = sxs_volume(count)
+                before = dict(pages)
+                descriptor = native._map_sxs(directory(records), pages, MANIFESTS)
+                self.assertEqual(descriptor, struct.pack('<4I', 0x31535853, 2, 2, 0)
+                                 + struct.pack('<4I96x', end, 5000, 0, 0)
+                                 + struct.pack('<4I96x', end + 0x2000, 1611, 0, 0))
+                added = {at: page for at, page in pages.items() if at not in before}
+                self.assertEqual(sorted(added), [end, end + 0x1000, end + 0x2000])
+                self.assertEqual({kind for kind, _ in added.values()}, {1})
+                self.assertEqual(b''.join(added[at][1] for at in sorted(added)),
+                                 (b'5' * 5000).ljust(0x2000, b'\0') + (b'6' * 1611).ljust(0x1000, b'\0'))
+                self.assertEqual({at: pages[at] for at in before}, before)
+
+    def test_sxs_manifest_bounds(self):
+        for at in (0, 0x1000, 0x2000):
+            with self.subTest(at=at):
+                records, pages, end = sxs_volume()
+                pages[end + at] = 1, bytes(native.PAGE)
+                with self.assertRaisesRegex(ValueError, 'overlaps mapped pages'):
+                    native._map_sxs(directory(records), pages, MANIFESTS)
+        # Leave two pages, enough for the first manifest only.
+        records, pages, end = sxs_volume()
+        filler = bytes(native.ENGINE_FILES_END - 0x2000 - end)
+        records.append(native._pack_raw_file(pages, 'filler.bin', filler, end, 0)[0])
+        with self.assertRaisesRegex(ValueError, 'six.manifest: raw file does not fit'):
+            native._map_sxs(directory(records), pages, MANIFESTS)
+
+    def test_sxs_image(self):
+        """The descriptor names only the one real comctl32.dll, linked to its boot file."""
+        records, base, end = sxs_volume()
+        offset, size, rva, _, name = bootmedia.RECORD.unpack(records[2])
+
+        def record(offset=offset, size=size, rva=rva, reserved=0, name='comctl32.dll'):
+            return bootmedia.RECORD.pack(offset, size, rva, reserved, name.encode('utf-16le'))
+
+        def replaced(new):
+            return [*records[:2], new, *records[3:]]
+
+        moved = bytearray(comctl())
+        moved[0x90] ^= 1
+        for label, changed, pages, message in (
+                ('missing', replaced(record(rva=0, name='other.dll')), {}, 'need one'),
+                ('alias', [*records, record(end, 1, 0, name='COMCTL32.DLL')], {}, 'need one'),
+                ('shared image', [*records, record(end, 1, name='other.dll')], {}, 'need one'),
+                ('other case', replaced(record(name='ComCtl32.dll')), {}, 'another name or image'),
+                ('other name', replaced(record(name='other.dll')), {}, 'another name or image'),
+                ('text after the name', replaced(record(name='comctl32.dll\0x')), {}, 'another name or image'),
+                ('no image', replaced(record(rva=0)), {}, 'another name or image'),
+                ('other image', replaced(record(rva=RVA)), {}, 'another name or image'),
+                ('reserved field', replaced(record(reserved=1)), {}, 'invalid boot file record 2'),
+                ('unaligned', replaced(record(offset + 1)), {}, 'invalid boot file record 2'),
+                ('overlap', replaced(record(offset - 0x1000)), {}, 'invalid boot file record 2'),
+                ('empty', replaced(record(size=0)), {}, 'invalid boot file record 2'),
+                ('oversized', replaced(record(size=0x4000000)), {}, 'invalid boot file record 2'),
+                ('unmapped file', records, {offset: (0, b'')}, 'not mapped read-only'),
+                ('writable file', records, {offset: (3, base[offset][1])}, 'not mapped read-only'),
+                ('unmapped image', records, {rva: (0, b'')}, 'not mapped read-only'),
+                ('writable image', records, {rva: (3, base[rva][1])}, 'not mapped read-only'),
+                ('not a PE', records, {offset: (1, bytes(native.PAGE))}, 'not a PE file'),
+                ('unrelated image', records, {rva: (1, bytes(moved).ljust(native.PAGE, b'\0'))},
+                 'is not the boot file'),
+                ('image at another base', records, {rva: base[offset]}, 'is not the boot file')):
+            with self.subTest(label):
+                pages = {**base, **pages}
+                before = dict(pages)
+                with self.assertRaisesRegex(ValueError, message):
+                    native._map_sxs(directory(changed), pages, MANIFESTS)
+                self.assertEqual(pages, before)
+        for media in (directory(records)[:-1], b'\5\0\0\0\1' + directory(records)[5:]):
+            with self.assertRaisesRegex(ValueError, 'malformed'):
+                native._map_sxs(media, dict(base), MANIFESTS)
+
+    def test_sxs_inventory(self):
+        """The descriptor has bytes of its own at +0x238, which stay zero without it."""
+        filled = bytearray(b'\xa5' * 0x238 + bytes(240) + b'\xa5' * (native.PAGE - 0x238 - 240))
+        modules = len(packer.MODULES)
+        inventory = bytearray(filled)
+        packer.place_sxs(inventory, modules)
+        self.assertEqual(inventory, filled)
+        descriptor = bytes(range(1, 241))
+        packer.place_sxs(inventory, modules, descriptor)
+        self.assertEqual(inventory, filled[:0x238] + descriptor + filled[0x238 + 240:])
+
+        for size in (239, 241):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'descriptor of'):
+                packer.place_sxs(bytearray(filled), modules, b'x' * size)
+        for at in (0x238, 0x238 + 239):
+            used = bytearray(filled)
+            used[at] = 1
+            for value in (b'', descriptor):
+                with self.subTest(at=at, value=value), self.assertRaisesRegex(ValueError, 'are in use'):
+                    packer.place_sxs(used, modules, value)
+        packer.place_sxs(bytearray(filled), 10)  # 8 + 10 * 48 bytes end before 0x1fc.
+        with self.assertRaisesRegex(ValueError, 'do not fit the inventory'):
+            packer.place_sxs(bytearray(filled), 11)
 
 
 if __name__ == '__main__':

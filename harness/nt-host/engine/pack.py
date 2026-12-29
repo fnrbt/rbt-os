@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 import bootmedia
 from closure import plan_closure
-from native import ntdll_path, pack_native
+from native import ntdll_path, pack_native, pack_sxs
 from compose import (BASE, ENGINE_FILES, ENGINE_FILES_END, ENGINE_IMAGE_END, ENGINE_IMAGE_START, PAGE,
                      NLS_INPUTS, emit, link, layout)
 
@@ -30,6 +30,11 @@ MODULES = tuple(Path(artifact).name for artifact in ARTIFACTS)
 KERNEL = MODULES[0]
 ENTRY = 0x1000
 INVENTORY = 0xe00000
+# The inventory page holds two u32s, the modules, the session kind with win32k's
+# entry points, and then volume.h's RBT_SXS_MEDIA, which is zero if absent.
+MODULE = struct.Struct('<QII32s')
+SESSION, SESSION_RECORD = 0x1fc, struct.Struct('<IQQQQQQQ')
+SXS = SESSION + SESSION_RECORD.size
 CLOCK = 0xe01000
 POOL_GRANTS = (4 << 20, 4 << 20)
 CLIENT_LIMIT = 0x1800000
@@ -275,10 +280,23 @@ def boot_trampoline(kernel, record, pages, cache, split=False):
     return code_symbol(symbols, 'RbtFault', record, pages), service_entry
 
 
-def launch_inputs(cache, images, pages, stage, media, session):
+def place_sxs(inventory, modules, descriptor=b''):
+    """Check a filled inventory's layout, then store an RBT_SXS_MEDIA if there is one."""
+    end = SXS + bootmedia.SXS_SIZE
+    if 8 + modules * MODULE.size > SESSION or SXS % 8 or end > len(inventory) or len(inventory) != PAGE:
+        raise ValueError(f'{modules} modules do not fit the inventory layout')
+    if any(inventory[SXS:end]):
+        raise ValueError('the reserved side-by-side bytes of the inventory are in use')
+    if descriptor:
+        if len(descriptor) != bootmedia.SXS_SIZE:
+            raise ValueError(f'side-by-side descriptor of {len(descriptor)} bytes, not {bootmedia.SXS_SIZE}')
+        inventory[SXS:end] = descriptor
+
+
+def launch_inputs(cache, images, pages, stage, media, session, sxs=b''):
     inventory = bytearray(PAGE)
     struct.pack_into('<II', inventory, 0, len(images), 0)
-    record = struct.Struct('<QII32s')
+    record = MODULE
     # Keep the kernel and HAL first, independent of placement order.
     for i, name in enumerate(MODULES):
         image = images[name]
@@ -295,8 +313,9 @@ def launch_inputs(cache, images, pages, stage, media, session):
     # Only a desktop split has the external input.c; otherwise grant no caller.
     rl_input = (code_symbol(symbols, 'RbtRootlessResolveInput', images['win32k.sys'], pages)
                 if os.getenv('RBT_NT_DESKTOP_SPLIT') == '1' else 0)
-    struct.pack_into('<IQQQQQQQ', inventory, 0x1fc, int(session), probe, rl_enable, rl_selftest, rl_composite,
-                     rl_pack, rl_resolve, rl_input)  # rl_resolve is at 0x228, rl_input at 0x230.
+    SESSION_RECORD.pack_into(inventory, SESSION, int(session), probe, rl_enable, rl_selftest, rl_composite,
+                             rl_pack, rl_resolve, rl_input)  # rl_resolve is at 0x228, rl_input at 0x230.
+    place_sxs(inventory, len(images), sxs)
     bootmedia.map_directory(media, pages)
     pages[INVENTORY] = (1, inventory)
     pages[CLOCK] = (3, bytes(PAGE))
@@ -354,7 +373,7 @@ def launch_units(media, pages):
 
 def pack(cache, out, work, profile):
     # build.sh checks these too, but this file can also be run directly.
-    for name in ('RBT_NT_SPLIT', 'RBT_NT_DESKTOP_SPLIT'):
+    for name in ('RBT_NT_SPLIT', 'RBT_NT_DESKTOP_SPLIT', 'RBT_NT_SXS_PROBE'):
         if os.getenv(name, '') not in ('', '0', '1'):
             raise ValueError(f'{name} must be 0 or 1, not {os.environ[name]!r}')
     split = os.getenv('RBT_NT_SPLIT') == '1'
@@ -376,6 +395,12 @@ def pack(cache, out, work, profile):
     if proof and not (desktop_split and os.getenv('RBT_NT_PACKAGE')):
         raise ValueError('RBT_NT_DOMAIN_PROOF requires RBT_NT_PACKAGE, --desktop, RBT_NT_SPLIT=1 and '
                          'RBT_NT_DESKTOP_SPLIT=1')
+    # For tests only. native.py admits just the one probe package, checked byte for byte.
+    sxs = os.getenv('RBT_NT_SXS_PROBE') == '1'
+    if sxs and (not desktop_split or not os.getenv('RBT_NT_PACKAGE') or proof
+                or os.getenv('NT_CAPDLLS', '') not in ('', '0')):
+        raise ValueError('RBT_NT_SXS_PROBE=1 requires RBT_NT_PACKAGE, --desktop, RBT_NT_SPLIT=1 and '
+                         'RBT_NT_DESKTOP_SPLIT=1, without RBT_NT_DOMAIN_PROOF or NT_CAPDLLS')
     # The desktop split runs the external program, not the probe.
     probe = Path(os.environ['RBT_NT_PROBE']).resolve(strict=True) if split and not desktop_split else None
     bridge = Path('user/components/bridge.S').resolve()
@@ -400,8 +425,9 @@ def pack(cache, out, work, profile):
         gui = session or profile == '--gui'
         media = pack_native(cache, pages, csr=bool(profile), gui_entry=entry if gui else None,
                             session_image=out / 'base/system/smss/smss.exe' if session else None,
-                            desktop_out=out if session == 2 else None, probe=probe)
-        launch_inputs(cache, images, pages, stage, media, session)
+                            desktop_out=out if session == 2 else None, probe=probe, sxs=sxs)
+        launch_inputs(cache, images, pages, stage, media, session,
+                      pack_sxs(cache, media, pages) if sxs else b'')
         launches = launch_units(media, pages) if proof else None
 
         obj = stage / 'bridge.o'

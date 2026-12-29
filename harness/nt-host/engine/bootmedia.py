@@ -16,6 +16,21 @@ PAGES_MIN, PAGES_MAX = 2, 3  # PAGES_MAX is RBT_MEDIA_PAGES in volume.h.
 HEADER = struct.Struct('<II')  # File count, zero.
 RECORD = struct.Struct('<IIII96s')  # Offset, size, image RVA, zero, UTF-16 name.
 NAME_MAX = 96 // 2 - 1  # The name's 48 units include the terminator.
+# RBT_SXS_MEDIA in volume.h: this header, then one RECORD per manifest. It is not
+# in the directory. pack.py puts it in the inventory, only for RBT_NT_SXS_PROBE.
+SXS_HEADER = struct.Struct('<IIII')  # Magic, manifest count, comctl32.dll's index, zero.
+SXS_MAGIC = 0x31535853  # "SXS1"
+SXS_COUNT = 2
+SXS_SIZE = SXS_HEADER.size + SXS_COUNT * RECORD.size
+
+
+def sxs_descriptor(index, extents):
+    """Encode RBT_SXS_MEDIA from comctl32.dll's index and each manifest's (offset, size)."""
+    if len(extents) != SXS_COUNT:
+        raise ValueError(f'need {SXS_COUNT} side-by-side manifests, not {len(extents)}')
+    # volume.c has the manifests' names, which do not fit in a record.
+    return (SXS_HEADER.pack(SXS_MAGIC, SXS_COUNT, index, 0)
+            + b''.join(RECORD.pack(offset, size, 0, 0, b'') for offset, size in extents))
 
 
 def capacity(pages):

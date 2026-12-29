@@ -11,6 +11,11 @@
 #define RBT_IMAGE_ALIGN 0x10000UL
 #define RBT_REACTOS_PATH L"\\ReactOS"
 #define RBT_GLOBALIZATION_PATH RBT_REACTOS_PATH L"\\Globalization"
+#define RBT_WINSXS_PATH RBT_REACTOS_PATH L"\\WinSxS"
+#define RBT_SXS_STEM(version) \
+    L"amd64_microsoft.windows.common-controls_6595b64144ccf1df_" version L"_none_deadbeef"
+#define RBT_SXS_STEM_5 RBT_SXS_STEM(L"5.82.2600.2982")
+#define RBT_SXS_STEM_6 RBT_SXS_STEM(L"6.0.2600.2982")
 
 #define RBT_VOLUME_TAG 'loVR'
 
@@ -20,7 +25,12 @@ extern BOOLEAN NTAPI RtlIsNameInExpression(PUNICODE_STRING, PUNICODE_STRING, BOO
 C_ASSERT(sizeof(RBT_FILE) == 112);
 C_ASSERT(FIELD_OFFSET(RBT_MEDIA, Files) == 8);
 C_ASSERT(sizeof(RBT_MEDIA) == 8 + 109 * 112);
+/* No file data can overlap the inventory or the directory: both are below it. */
+C_ASSERT(RBT_BOOT_INVENTORY_BASE + PAGE_SIZE <= RBT_VOLUME_BASE + RBT_MEDIA_START);
+C_ASSERT(RBT_BOOT_MEDIA_BASE + RBT_MEDIA_PAGES * PAGE_SIZE <= RBT_VOLUME_BASE + RBT_MEDIA_START);
 
+/* The nodes are the base directories, the media's files, and then, only if there is
+ * an RBT_SXS_MEDIA, its directories, manifests and image links. */
 enum {
     VolumeRoot,
     VolumeReactOS,
@@ -29,19 +39,38 @@ enum {
     VolumeSorting,
     VolumeFonts,
     VolumeDirectoryCount,
+    VolumeWinSxS = VolumeDirectoryCount,
+    VolumeSxsManifests,
+    VolumeSxsAssemblies, /* One per version. */
+    VolumeDirectoryEnd = VolumeSxsAssemblies + RBT_SXS_COUNT,
+    VolumeSxsDirectoryCount = VolumeDirectoryEnd - VolumeDirectoryCount,
+    VolumeSxsNodeCount = VolumeSxsDirectoryCount + 2 * RBT_SXS_COUNT,
 };
 
 /* Each canonical prefix includes the separator before a child name. */
 static const struct {
     ULONG Parent;
     UNICODE_STRING Prefix;
-} volume_directories[VolumeDirectoryCount] = {
+} volume_directories[VolumeDirectoryEnd] = {
     [VolumeRoot] = {VolumeRoot, RTL_CONSTANT_STRING(L"\\")},
     [VolumeReactOS] = {VolumeRoot, RTL_CONSTANT_STRING(RBT_REACTOS_PATH L"\\")},
     [VolumeSystem32] = {VolumeReactOS, RTL_CONSTANT_STRING(RBT_REACTOS_PATH L"\\System32\\")},
     [VolumeGlobalization] = {VolumeReactOS, RTL_CONSTANT_STRING(RBT_GLOBALIZATION_PATH L"\\")},
     [VolumeSorting] = {VolumeGlobalization, RTL_CONSTANT_STRING(RBT_GLOBALIZATION_PATH L"\\Sorting\\")},
     [VolumeFonts] = {VolumeReactOS, RTL_CONSTANT_STRING(RBT_REACTOS_PATH L"\\Fonts\\")},
+    [VolumeWinSxS] = {VolumeReactOS, RTL_CONSTANT_STRING(RBT_WINSXS_PATH L"\\")},
+    [VolumeSxsManifests] = {VolumeWinSxS, RTL_CONSTANT_STRING(RBT_WINSXS_PATH L"\\Manifests\\")},
+    [VolumeSxsAssemblies] = {VolumeWinSxS, RTL_CONSTANT_STRING(RBT_WINSXS_PATH L"\\" RBT_SXS_STEM_5 L"\\")},
+    [VolumeSxsAssemblies + 1] = {VolumeWinSxS, RTL_CONSTANT_STRING(RBT_WINSXS_PATH L"\\" RBT_SXS_STEM_6 L"\\")},
+};
+
+/* In the order of RBT_SXS_MEDIA.Manifests and of the assembly directories. */
+static const struct {
+    ULONG Length;
+    UNICODE_STRING Name;
+} volume_manifests[RBT_SXS_COUNT] = {
+    {2032, RTL_CONSTANT_STRING(RBT_SXS_STEM_5 L".manifest")},
+    {1611, RTL_CONSTANT_STRING(RBT_SXS_STEM_6 L".manifest")},
 };
 
 typedef struct {
@@ -51,11 +80,12 @@ typedef struct {
     SHARE_ACCESS Shares;
     const RBT_FILE *File;
     UNICODE_STRING Name;
-    ULONG Directory;
+    ULONG Directory; /* The one that holds a file, or a directory's own. */
 } RBT_VOLUME_NODE;
 
 typedef struct {
-    ULONG Count;
+    ULONG Count;      /* Every node after the base directories. */
+    ULONG MediaCount; /* Those of RBT_MEDIA, which come first. */
     ULONG DirectoryMask;
     RBT_VOLUME_NODE Nodes[];
 } RBT_VOLUME;
@@ -63,7 +93,7 @@ typedef struct {
 /* DEVICE_OBJECT.Size is a USHORT that covers the device and its extension. Leave
  * room to align the extension's end to 16 bytes. */
 C_ASSERT(sizeof(DEVICE_OBJECT) + sizeof(RBT_VOLUME) +
-         (VolumeDirectoryCount + RBT_FILE_MAX) * sizeof(RBT_VOLUME_NODE) + 15 <= 0xffff);
+         (VolumeDirectoryCount + RBT_FILE_MAX + VolumeSxsNodeCount) * sizeof(RBT_VOLUME_NODE) + 15 <= 0xffff);
 
 /* The search of one directory file object, in nonpaged pool from create to close.
  * Duplicates of a handle share it, and separate opens each have their own. Only
@@ -123,29 +153,45 @@ static BOOLEAN volume_image_rva(ULONG rva)
             (rva >= RBT_EXTERNAL_START && rva < RBT_EXTERNAL_END));
 }
 
+static BOOLEAN volume_extent(const RBT_FILE *file)
+{
+    return !file->Reserved && file->Offset >= RBT_MEDIA_START && file->Offset < RBT_MEDIA_END &&
+           !(file->Offset & (PAGE_SIZE - 1)) && file->Length && file->Length <= RBT_MEDIA_END - file->Offset;
+}
+
+/* Both have passed volume_extent, so the sums can't wrap. */
+static BOOLEAN volume_overlap(const RBT_FILE *file, const RBT_FILE *other)
+{
+    return file->Offset < other->Offset + other->Length && other->Offset < file->Offset + file->Length;
+}
+
+static VOID volume_set_file(RBT_VOLUME_NODE *node, const RBT_FILE *file)
+{
+    node->File = file;
+    node->Header.AllocationSize.QuadPart = ROUND_TO_PAGES(file->Length);
+    node->Header.FileSize.QuadPart = node->Header.ValidDataLength.QuadPart = file->Length;
+}
+
 static BOOLEAN volume_init_files(RBT_VOLUME *volume, const RBT_MEDIA *media)
 {
     static const UNICODE_STRING sortName = RTL_CONSTANT_STRING(L"sortdefault.nls");
     RBT_VOLUME_NODE *nodes = &volume->Nodes[VolumeDirectoryCount];
+    for (ULONG i = 0; i < VolumeDirectoryCount; ++i) volume->Nodes[i].Directory = i;
     volume->DirectoryMask = (1u << VolumeReactOS) | (1u << VolumeSystem32);
     for (ULONG i = 0; i < media->Count; ++i) {
         const RBT_FILE *file = &media->Files[i];
-        if (file->Reserved || file->Offset < RBT_MEDIA_START || file->Offset >= RBT_MEDIA_END ||
-            (file->Offset & (PAGE_SIZE - 1)) || !file->Length || file->Length > RBT_MEDIA_END - file->Offset ||
-            (file->ImageRva && !volume_image_rva(file->ImageRva)) ||
+        if (!volume_extent(file) || (file->ImageRva && !volume_image_rva(file->ImageRva)) ||
             !volume_file_name(file, &nodes[i].Name))
             return FALSE;
 
         for (ULONG j = 0; j < i; ++j) {
             const RBT_FILE *other = nodes[j].File;
             if (RtlEqualUnicodeString(&nodes[i].Name, &nodes[j].Name, TRUE) ||
-                (file->ImageRva && file->ImageRva == other->ImageRva) ||
-                (file->Offset < other->Offset + other->Length &&
-                 other->Offset < file->Offset + file->Length))
+                (file->ImageRva && file->ImageRva == other->ImageRva) || volume_overlap(file, other))
                 return FALSE;
         }
 
-        nodes[i].File = file;
+        volume_set_file(&nodes[i], file);
         if (volume_is_font(&nodes[i].Name)) {
             if (file->ImageRva) return FALSE;
             nodes[i].Directory = VolumeFonts;
@@ -156,9 +202,61 @@ static BOOLEAN volume_init_files(RBT_VOLUME *volume, const RBT_MEDIA *media)
         } else {
             nodes[i].Directory = VolumeSystem32;
         }
-        FSRTL_COMMON_FCB_HEADER *header = &nodes[i].Header;
-        header->AllocationSize.QuadPart = ROUND_TO_PAGES(file->Length);
-        header->FileSize.QuadPart = header->ValidDataLength.QuadPart = file->Length;
+    }
+    return TRUE;
+}
+
+/* The index of a directory's node. Those of RBT_SXS_MEDIA come after the media's files. */
+static ULONG volume_directory_node(const RBT_VOLUME *volume, ULONG directory)
+{
+    return directory < VolumeDirectoryCount ? directory : volume->MediaCount + directory;
+}
+
+/* NULL if absent. Anything but zeros must pass volume_init_sxs. */
+static const RBT_SXS_MEDIA *volume_sxs_media(VOID)
+{
+    const RBT_SXS_MEDIA *sxs = RBT_BOOT_SXS;
+    return RtlCompareMemoryUlong((PVOID)sxs, sizeof(*sxs), 0) == sizeof(*sxs) ? NULL : sxs;
+}
+
+/* Runs after volume_init_files, which has checked the image's own record. */
+static BOOLEAN volume_init_sxs(RBT_VOLUME *volume, const RBT_SXS_MEDIA *sxs)
+{
+    static const UNICODE_STRING imageName = RTL_CONSTANT_STRING(L"comctl32.dll");
+    const RBT_VOLUME_NODE *files = &volume->Nodes[VolumeDirectoryCount];
+    if (!RBT_DESKTOP_BOOT || sxs->Magic != RBT_SXS_MAGIC || sxs->Count != RBT_SXS_COUNT || sxs->Reserved ||
+        sxs->ImageIndex >= volume->MediaCount)
+        return FALSE;
+    const RBT_VOLUME_NODE *image = &files[sxs->ImageIndex];
+    if (image->Directory != VolumeSystem32 || image->File->ImageRva != RBT_SXS_IMAGE_RVA ||
+        !RtlEqualUnicodeString(&image->Name, &imageName, FALSE))
+        return FALSE;
+
+    for (ULONG i = VolumeDirectoryCount; i < VolumeDirectoryEnd; ++i) {
+        volume->Nodes[volume_directory_node(volume, i)].Directory = i;
+        volume->DirectoryMask |= 1u << i;
+    }
+
+    RBT_VOLUME_NODE *manifests = &volume->Nodes[volume_directory_node(volume, VolumeDirectoryEnd)];
+    RBT_VOLUME_NODE *links = manifests + RBT_SXS_COUNT;
+    for (ULONG i = 0; i < RBT_SXS_COUNT; ++i) {
+        const RBT_FILE *file = &sxs->Manifests[i];
+        if (!volume_extent(file) || file->Length != volume_manifests[i].Length || file->ImageRva ||
+            RtlCompareMemoryUlong((PVOID)file->Name, sizeof(file->Name), 0) != sizeof(file->Name))
+            return FALSE;
+        for (ULONG j = 0; j < volume->MediaCount; ++j)
+            if (volume_overlap(file, files[j].File)) return FALSE;
+        for (ULONG j = 0; j < i; ++j)
+            if (volume_overlap(file, &sxs->Manifests[j])) return FALSE;
+
+        volume_set_file(&manifests[i], file);
+        manifests[i].Name = volume_manifests[i].Name;
+        manifests[i].Directory = VolumeSxsManifests;
+
+        /* The same record as in System32: child.c finds an image's view by its address. */
+        volume_set_file(&links[i], image->File);
+        links[i].Name = image->Name;
+        links[i].Directory = VolumeSxsAssemblies + i;
     }
     return TRUE;
 }
@@ -167,17 +265,18 @@ static BOOLEAN volume_init_files(RBT_VOLUME *volume, const RBT_MEDIA *media)
  * If the node at this index is a direct child of parent, return its name there. */
 static BOOLEAN volume_child(const RBT_VOLUME *volume, ULONG parent, ULONG index, UNICODE_STRING *name)
 {
-    if (index >= VolumeDirectoryCount) {
-        const RBT_VOLUME_NODE *node = &volume->Nodes[index];
-        if (node->Directory != parent) return FALSE;
+    const RBT_VOLUME_NODE *node = &volume->Nodes[index];
+    ULONG directory = node->Directory;
+    if (node->File) {
+        if (directory != parent) return FALSE;
         *name = node->Name;
         return TRUE;
     }
-    if (index == VolumeRoot || !(volume->DirectoryMask & (1u << index)) ||
-        volume_directories[index].Parent != parent)
+    if (directory == VolumeRoot || !(volume->DirectoryMask & (1u << directory)) ||
+        volume_directories[directory].Parent != parent)
         return FALSE;
 
-    const UNICODE_STRING *prefix = &volume_directories[index].Prefix;
+    const UNICODE_STRING *prefix = &volume_directories[directory].Prefix;
     USHORT prefixLength = volume_directories[parent].Prefix.Length;
     name->Length = name->MaximumLength = prefix->Length - prefixLength - sizeof(WCHAR);
     name->Buffer = prefix->Buffer + prefixLength / sizeof(WCHAR);
@@ -216,7 +315,7 @@ static NTSTATUS volume_lookup(PDEVICE_OBJECT device, PFILE_OBJECT file,
 
         UNICODE_STRING component = {length, length, rest.Buffer};
         BOOLEAN last = length == rest.Length;
-        ULONG parent = (ULONG)(node - volume->Nodes);
+        ULONG parent = node->Directory;
         node = NULL;
 
         for (ULONG i = VolumeReactOS; i < VolumeDirectoryCount + volume->Count; ++i) {
@@ -373,13 +472,13 @@ static NTSTATUS volume_read(PIRP irp, PIO_STACK_LOCATION stack)
     return status;
 }
 
-static NTSTATUS volume_query_name(const RBT_VOLUME *volume, const RBT_VOLUME_NODE *node,
-                                  PFILE_NAME_INFORMATION info, ULONG length, PULONG_PTR written)
+static NTSTATUS volume_query_name(const RBT_VOLUME_NODE *node, PFILE_NAME_INFORMATION info,
+                                  ULONG length, PULONG_PTR written)
 {
     const ULONG headerSize = FIELD_OFFSET(FILE_NAME_INFORMATION, FileName);
     if (length < headerSize) return STATUS_INFO_LENGTH_MISMATCH;
 
-    ULONG directory = node->File ? node->Directory : (ULONG)(node - volume->Nodes);
+    ULONG directory = node->Directory;
     const UNICODE_STRING *prefix = &volume_directories[directory].Prefix;
     ULONG prefixLength = prefix->Length;
     ULONG nameLength = 0;
@@ -400,7 +499,7 @@ static NTSTATUS volume_query_name(const RBT_VOLUME *volume, const RBT_VOLUME_NOD
     return available < info->FileNameLength ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
-static NTSTATUS volume_query(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION stack)
+static NTSTATUS volume_query(PIRP irp, PIO_STACK_LOCATION stack)
 {
     const RBT_VOLUME_NODE *node = stack->FileObject->FsContext;
     if (!node) return STATUS_INVALID_DEVICE_REQUEST;
@@ -415,8 +514,7 @@ static NTSTATUS volume_query(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION
      * same buffered query IRP. No handle or Fast I/O path is needed. */
     switch (stack->Parameters.QueryFile.FileInformationClass) {
     case FileNameInformation:
-        return volume_query_name(device->DeviceExtension, node, buffer, length,
-                                 &irp->IoStatus.Information);
+        return volume_query_name(node, buffer, length, &irp->IoStatus.Information);
     case FileBasicInformation: {
         PFILE_BASIC_INFORMATION info = buffer;
         if (length < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
@@ -480,7 +578,7 @@ static const RBT_VOLUME_NODE *volume_next(const RBT_VOLUME *volume, ULONG direct
         if (search->Next < first) {
             if (directory == VolumeRoot) continue; /* As in NT, a root has none. */
             *name = dots[search->Next];
-            index = search->Next ? volume_directories[directory].Parent : directory;
+            index = volume_directory_node(volume, search->Next ? volume_directories[directory].Parent : directory);
         } else {
             index = search->Next - first + VolumeReactOS;
             if (!volume_child(volume, directory, index, name)) continue;
@@ -560,7 +658,7 @@ static NTSTATUS volume_enumerate(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCA
 
     for (;;) {
         UNICODE_STRING name;
-        const RBT_VOLUME_NODE *node = volume_next(volume, (ULONG)(directory - volume->Nodes), search, &name);
+        const RBT_VOLUME_NODE *node = volume_next(volume, directory->Directory, search, &name);
         if (!node) {
             /* After some entries, the next query reports the end. */
             if (!used) status = first ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
@@ -639,7 +737,7 @@ static NTSTATUS NTAPI volume_dispatch(PDEVICE_OBJECT device, PIRP irp)
         status = volume_read(irp, stack);
         break;
     case IRP_MJ_QUERY_INFORMATION:
-        status = volume_query(device, irp, stack);
+        status = volume_query(irp, stack);
         break;
     case IRP_MJ_DIRECTORY_CONTROL:
         status = volume_enumerate(device, irp, stack);
@@ -670,7 +768,8 @@ static NTSTATUS NTAPI volume_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING 
     UNICODE_STRING root = RTL_CONSTANT_STRING(L"\\SystemRoot");
     UNICODE_STRING rootTarget = RTL_CONSTANT_STRING(L"\\Device\\RbtBootVolume" RBT_REACTOS_PATH);
     const RBT_MEDIA *media = volume_boot_media;
-    ULONG count = VolumeDirectoryCount + media->Count;
+    const RBT_SXS_MEDIA *sxs = volume_sxs_media();
+    ULONG count = VolumeDirectoryCount + media->Count + (sxs ? VolumeSxsNodeCount : 0);
     ULONG initialized = 0;
     PDEVICE_OBJECT device;
     UNREFERENCED_PARAMETER(registryPath);
@@ -691,8 +790,9 @@ static NTSTATUS NTAPI volume_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING 
     if (!NT_SUCCESS(status)) return status;
 
     RBT_VOLUME *volume = device->DeviceExtension;
-    volume->Count = media->Count;
-    if (!volume_init_files(volume, media)) {
+    volume->Count = count - VolumeDirectoryCount;
+    volume->MediaCount = media->Count;
+    if (!volume_init_files(volume, media) || (sxs && !volume_init_sxs(volume, sxs))) {
         status = STATUS_INVALID_PARAMETER;
         goto fail;
     }

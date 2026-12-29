@@ -15,6 +15,31 @@ typedef struct {
     RBT_FILE Files[RBT_FILE_MAX];
 } RBT_MEDIA;
 
+/* Optional side-by-side view of the boot comctl32.dll, for desktop boots only. All
+ * zero means absent. The manifests are plain data: volume.c has their names, and
+ * their ImageRva, Reserved and Name are zero. ImageIndex is an index in Files. */
+#define RBT_SXS_MAGIC 0x31535853
+#define RBT_SXS_COUNT 2
+#define RBT_SXS_IMAGE_RVA 0x02b00000
+
+typedef struct {
+    ULONG Magic, Count, ImageIndex, Reserved;
+    RBT_FILE Manifests[RBT_SXS_COUNT]; /* Version 5.82, then 6.0. */
+} RBT_SXS_MEDIA;
+
+/* One immutable page. The extension follows its last function pointer, at 0x230. */
+#define RBT_BOOT_INVENTORY_BASE 0x8000e00000ULL
+#define RBT_SXS_OFFSET 0x238
+#define RBT_BOOT_SXS ((const RBT_SXS_MEDIA *)(RBT_BOOT_INVENTORY_BASE + RBT_SXS_OFFSET))
+C_ASSERT(sizeof(RBT_SXS_MEDIA) == 240);
+C_ASSERT(FIELD_OFFSET(RBT_SXS_MEDIA, Magic) == 0);
+C_ASSERT(FIELD_OFFSET(RBT_SXS_MEDIA, Count) == 4);
+C_ASSERT(FIELD_OFFSET(RBT_SXS_MEDIA, ImageIndex) == 8);
+C_ASSERT(FIELD_OFFSET(RBT_SXS_MEDIA, Reserved) == 12);
+C_ASSERT(FIELD_OFFSET(RBT_SXS_MEDIA, Manifests) == 16);
+C_ASSERT(RBT_SXS_OFFSET == 0x230 + sizeof(ULONG64));
+C_ASSERT(RBT_SXS_OFFSET + sizeof(RBT_SXS_MEDIA) <= PAGE_SIZE);
+
 #define RBT_SESSION_BOOT (*(const ULONG *)0x8000e001fcULL)
 #define RBT_DESKTOP_BOOT (RBT_SESSION_BOOT == 2)
 #define RBT_BOOT_MEDIA_BASE 0x8000e02000ULL
