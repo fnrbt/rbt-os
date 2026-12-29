@@ -368,6 +368,138 @@ check "ASUS confidence lost" (true, [ T.cancel,1,16384,0 ])
     (asus.Send (hex "01 07 55 01 00 00 96 0d 03 aa 02 cb 06 00 00 02"))
 check "ASUS lift" (true, [ T.up,0,0,32767 ]) (asus.Send (hex "01 04 00 01 00 00 00 00 00 00 00 00 00 00 00 01"))
 
+// ---------------------------------------------------------------------------
+// Real descriptor: TRS-Star 238f:0001, TestTrs_star_238f_0001 in the Linux HID
+// selftests. The input reports below are packed by hand, not captured.
+// https://github.com/torvalds/linux/blob/master/tools/testing/selftests/hid/tests/test_multitouch.py
+// The only finger holds the contact count, and its maximum as another input.
+// ---------------------------------------------------------------------------
+let starLayout =
+    screen "star" 7
+        (hex ("05 0d 09 04 a1 01 85 01 09 22 a1 00 09 42 15 00 25 01 75 01 95 01 81 02 09 32 95 01 81 03 09 37 95 01 81 03 "
+            + "95 01 81 03 15 00 25 0f 75 04 09 51 95 01 81 02 09 54 95 01 81 02 09 55 95 01 81 02 05 01 26 ff 03 15 00 "
+            + "75 10 65 00 09 30 95 01 81 02 09 31 81 02 c0 05 0d 09 0e 85 02 09 23 a1 02 15 00 25 0a 09 52 75 08 95 01 "
+            + "b1 02 09 53 95 01 b1 02 09 55 95 01 b1 02 c0 c0"))
+check "star touch report" (1, 1, 7) (starLayout.ReportId, starLayout.Fingers, starLayout.Bytes)
+// Tip and ID nibbles, count and maximum nibbles, then X and Y.
+let star = Rig starLayout
+let starTouch id count maximum x y =
+    star.Send (Array.ofList ([ 1uy; byte (1 ||| (id <<< 4)); byte (count ||| (maximum <<< 4)) ] @ le x @ le y))
+check "star landing" (true, [ T.down,0,0,32767 ]) (starTouch 1 1 10 0 1023)
+check "star omission lifts" (true, [ T.up,0,0,32767; T.down,0,32767,16400 ]) (starTouch 2 1 10 1023 512)
+check "star first of two" accepted (starTouch 2 2 10 1023 512)
+check "star continuation completes the frame" (true, [ T.down,1,0,0 ]) (starTouch 5 0 10 0 0)
+check "star maximum is not the count" (true, [ T.up,0,32767,16400 ]) (starTouch 5 1 2 0 0)
+
+// ---------------------------------------------------------------------------
+// Real descriptor: Data Modul 7374:1232 and 7374:1252, TestData_modul_7374_1232
+// and TestData_modul_7374_1252 in the Linux HID selftests. The input reports
+// below are packed by hand, not captured.
+// https://github.com/torvalds/linux/blob/master/tools/testing/selftests/hid/tests/test_multitouch.py
+// Serial: one finger per report and no contact count. The first byte after the
+// report ID holds tip, in range, data valid (not confidence) and a 5-bit ID.
+// ---------------------------------------------------------------------------
+let modulFeature = "05 0d 75 08 85 02 09 55 25 10 b1 02 c0 c0"
+let modulText =
+    "05 0d 09 04 a1 01 85 01 09 22 a1 00 09 42 15 00 25 01 75 01 95 01 81 02 09 32 81 02 09 37 81 02 "
+    + "25 1f 75 05 09 51 81 02 05 01 55 0e 65 11 35 00 75 10 46 d0 07 26 ff 0f 09 30 81 02 46 40 06 09 31 81 02 "
+    + modulFeature
+let modulLayout = screen "Data Modul" 6 (hex modulText)
+check "Data Modul touch report" (1, 1, 6, 6)
+    (modulLayout.ReportId, modulLayout.Fingers, modulLayout.Bytes, modulLayout.InputBytes)
+
+let modulTouch id tip x y = Array.ofList ([ 1uy; byte (tip ||| 6 ||| (id <<< 3)) ] @ le x @ le y)
+let modul = Rig modulLayout
+check "serial landing at the endpoints" (true, [ T.down,0,0,32767 ]) (modul.Send (hex "01 1f 00 00 ff 0f"))
+check "second ID leaves the first down" (true, [ T.down,1,8002,16388 ]) (modul.Send (modulTouch 9 1 1000 2048))
+check "serial move" (true, [ T.move,0,8,8194 ]) (modul.Send (modulTouch 3 1 1 1024))
+check "serial unchanged" accepted (modul.Send (modulTouch 9 1 1000 2048))
+check "data valid is not confidence" accepted (modul.Send (hex "01 1b 01 00 00 04"))
+check "serial unrelated report" ignored (modul.Send (hex "02 10 00 00 00 00"))
+check "serial lift of an unknown ID" accepted (modul.Send (modulTouch 20 0 0 0))
+check "serial lift keeps its position" (true, [ T.up,0,8,8194 ]) (modul.Send (modulTouch 3 0 0 0))
+check "serial lift repeated" accepted (modul.Send (modulTouch 3 0 0 0))
+check "serial ID and slot reuse" (true, [ T.down,0,32767,0 ]) (modul.Send (modulTouch 3 1 4095 0))
+check "serial truncation cancels every contact" (false, [ T.cancel,0,32767,0; T.cancel,1,8002,16388 ])
+    (modul.Send (Array.truncate 5 (modulTouch 3 1 0 0)))
+check "serial cancels only once" quiet (modul.Reset())
+
+for i in 0 .. 9 do
+    check "serial fills the slots" (true, [ T.down,i,0,0 ]) (modul.Send (modulTouch (10 + i) 1 0 0))
+check "eleventh contact is not tracked" accepted (modul.Send (modulTouch 31 1 4095 4095))
+check "nor does its lift matter" accepted (modul.Send (modulTouch 31 0 4095 4095))
+check "tracked contacts are undisturbed" (true, [ T.move,9,32767,0 ]) (modul.Send (modulTouch 19 1 4095 0))
+check "one slot freed" (true, [ T.up,4,0,0 ]) (modul.Send (modulTouch 14 0 0 0))
+check "and taken" (true, [ T.down,4,0,0 ]) (modul.Send (modulTouch 31 1 0 0))
+check "serial reset" [ for i in 0 .. 9 -> T.cancel,i,(if i = 9 then 32767 else 0),0 ] (modul.Reset())
+
+// Synthetic derivative of the above, not a real device: data valid becomes
+// confidence, and a 16-bit scan time replaces the feature report.
+let timedLayout =
+    modulText
+    |> replace "09 37 " "09 47 "
+    |> replace modulFeature "c0 05 0d 09 56 27 ff ff 00 00 75 10 81 02 c0"
+    |> hex
+    |> screen "timed serial" 8
+let touching, lifted, palmDown, palmUp = 7, 6, 3, 2
+let timedTouch scan id flags x = Array.ofList ([ 1uy; byte (flags ||| (id <<< 3)) ] @ le x @ le 0 @ le scan)
+let timed = Rig timedLayout
+check "timed landing" touchDown (timed.Send (timedTouch 10 1 touching 0))
+check "another ID at the same scan" (true, [ T.down,1,32767,0 ]) (timed.Send (timedTouch 10 2 touching 4095))
+check "same ID at the same scan" ignored (timed.Send (timedTouch 10 1 touching 4095))
+check "older scan of a new ID" ignored (timed.Send (timedTouch 9 3 touching 0))
+check "timed lift" (true, [ T.up,0,0,0 ]) (timed.Send (timedTouch 11 1 lifted 0))
+check "no return at the scan of the lift" ignored (timed.Send (timedTouch 11 1 touching 0))
+check "replayed lift" ignored (timed.Send (timedTouch 11 1 lifted 0))
+check "other ID at the scan of the lift" (true, [ T.move,1,0,0 ]) (timed.Send (timedTouch 11 2 touching 0))
+check "repeated scan still releases" (true, [ T.up,1,0,0 ]) (timed.Send (timedTouch 11 2 lifted 0))
+check "timed reuse" touchDown (timed.Send (timedTouch 12 1 touching 0))
+check "timed second reuse" (true, [ T.down,1,0,0 ]) (timed.Send (timedTouch 12 2 touching 0))
+check "serial confidence lost" (true, [ T.cancel,1,0,0 ]) (timed.Send (timedTouch 13 2 palmDown 0))
+check "other contact outlives the palm" accepted (timed.Send (timedTouch 13 1 touching 0))
+check "serial palm never lands" accepted (timed.Send (timedTouch 14 5 palmDown 0))
+check "serial palm never taps" accepted (timed.Send (timedTouch 15 5 palmUp 0))
+check "last report before the reset" (true, [ T.move,0,32767,0 ]) (timed.Send (timedTouch 16 1 touching 4095))
+check "timed reset" [ T.cancel,0,32767,0 ] (timed.Reset())
+check "replay cannot undo the reset" ignored (timed.Send (timedTouch 16 1 touching 4095))
+// All ten contacts replaced at one scan time.
+for i in 0 .. 9 do
+    check "timed ten land" (true, [ T.down,i,0,0 ]) (timed.Send (timedTouch 17 i touching 0))
+for i in 0 .. 9 do
+    check "timed ten lift" (true, [ T.up,i,0,0 ]) (timed.Send (timedTouch 18 i lifted 0))
+for i in 0 .. 9 do
+    check "their successors land" (true, [ T.down,i,0,0 ]) (timed.Send (timedTouch 18 (10 + i) touching 0))
+check "past the ID table" ignored (timed.Send (timedTouch 18 31 touching 0))
+check "next scan" (true, [ T.move,0,32767,0 ]) (timed.Send (timedTouch 19 10 touching 4095))
+
+let timedWrap = Rig timedLayout
+check "serial before wrap" touchDown (timedWrap.Send (timedTouch 65535 1 touching 0))
+check "serial after wrap" (true, [ T.down,1,0,0 ]) (timedWrap.Send (timedTouch 0 2 touching 0))
+check "serial stale across wrap" ignored (timedWrap.Send (timedTouch 65535 1 touching 4095))
+timedWrap.Wait 3276
+check "serial stale before the clock is ambiguous" ignored (timedWrap.Send (timedTouch 65535 1 touching 4095))
+timedWrap.Wait 1
+check "serial idle restart" (true, [ T.move,0,32767,0 ]) (timedWrap.Send (timedTouch 65535 1 touching 4095))
+
+// A reset closes the current scan time, even to an ID not yet seen at it.
+let closed = Rig timedLayout
+check "first of two" touchDown (closed.Send (timedTouch 20 1 touching 0))
+check "second of two" (true, [ T.down,1,0,0 ]) (closed.Send (timedTouch 20 2 touching 0))
+check "only the first at the next scan" accepted (closed.Send (timedTouch 21 1 touching 0))
+check "reset both" [ T.cancel,0,0,0; T.cancel,1,0,0 ] (closed.Reset())
+check "late report of the second" ignored (closed.Send (timedTouch 21 2 touching 0))
+check "unseen ID after the reset" ignored (closed.Send (timedTouch 21 3 touching 0))
+check "newer scan reopens" touchDown (closed.Send (timedTouch 22 2 touching 0))
+check "and may be shared" (true, [ T.down,1,0,0 ]) (closed.Send (timedTouch 22 3 touching 0))
+check "timed truncation" (false, [ T.cancel,0,0,0; T.cancel,1,0,0 ])
+    (closed.Send (Array.truncate 7 (timedTouch 23 2 touching 0)))
+check "unseen ID after the truncation" ignored (closed.Send (timedTouch 22 4 touching 0))
+closed.Wait 3276
+check "still closed before the clock is ambiguous" ignored (closed.Send (timedTouch 22 4 touching 0))
+closed.Wait 1
+check "idle restart reopens" touchDown (closed.Send (timedTouch 22 4 touching 0))
+check "and may be shared again" (true, [ T.down,1,0,0 ]) (closed.Send (timedTouch 22 5 touching 0))
+
 // --- accepted descriptor forms ------------------------------------------------
 let accept message bytes text = check message bytes (screen message 256 (hex text)).Bytes
 accept "ten fingers" 111 (head + String.replicate 10 finger + countItem + "c0")
@@ -377,6 +509,8 @@ accept "feature items" 23 (replace countItem (countItem + "09 55 b1 02 06 00 ff 
 accept "finger with only features" 23 (replace head (head + "09 22 a1 02 09 55 75 08 95 01 b1 02 c0 ") plain)
 accept "usage range" 8
     (head + "09 22 a1 02 " + tipItem + idItem + "05 01 19 30 29 31 26 ff 0f 75 10 95 02 81 02 c0 " + countItem + "c0")
+accept "count and scan time inside the finger" 14
+    (head + "09 22 a1 02 " + tipItem + idItem + xItem + yItem + countItem + "09 56 26 ff 7f 75 10 81 02 c0 c0")
 let mouse = "05 01 09 02 a1 01 09 01 a1 00 09 30 09 31 15 81 25 7f 75 08 95 02 81 06 c0 c0 "
 let numbered = replace head (head + "85 07 ") plain
 accept "other numbered application" 24 (numbered + " " + replace "a1 01 " "a1 01 85 08 " mouse)

@@ -7,6 +7,10 @@ module Touchscreen
 //
 // Event: code = phase <<< 8 ||| slot, value = x ||| y <<< 16, both axes scaled
 // to 0..32767. Slots are local to a device and stable from down to up/cancel.
+//
+// With a Contact Count, reports make up frames and an omitted contact has
+// lifted. A screen with one finger per report and no count is serial: each
+// report changes only the contact it names, and omission means nothing.
 // ============================================================================
 
 let maxContacts = 10
@@ -139,16 +143,17 @@ let private inputItem (p: Parser) (flags: int64) =
     p.InputBits.[id] <- p.InputBits.[id] + p.Globals.[gSize] * p.Globals.[gCount]
     if p.InScreen && (flags &&& 1L) = 0L then
         if p.OddUsages then p.Bad <- true
-        elif p.FingerDepth = 0 then
+        else
+            // These describe the whole report, even when declared in a finger.
             claim p countField 0x0D0054L flags start
             claim p scanField 0x0D0056L flags start
-        else
-            let f = fingerBase p.Count
-            claim p (f + tipField) 0x0D0042L flags start
-            claim p (f + confidenceField) 0x0D0047L flags start
-            claim p (f + idField) 0x0D0051L flags start
-            claim p (f + xField) 0x010030L flags start
-            claim p (f + yField) 0x010031L flags start
+            if p.FingerDepth <> 0 then
+                let f = fingerBase p.Count
+                claim p (f + tipField) 0x0D0042L flags start
+                claim p (f + confidenceField) 0x0D0047L flags start
+                claim p (f + idField) 0x0D0051L flags start
+                claim p (f + xField) 0x010030L flags start
+                claim p (f + yField) 0x010031L flags start
 
 let private openCollection (p: Parser) (kind: int64) =
     let usage = if p.UsageCount = 0 then -1L else fullUsage p p.Usages.[0]
@@ -253,8 +258,10 @@ let private wireBytes (p: Parser) id =
     else (p.InputBits.[id] + 7L) / 8L + (if p.Numbered then 1L else 0L)
 
 let private layout (p: Parser) maxBytes =
+    // Without a count, several fingers per report could be a frame or deltas.
+    let ambiguous = p.FieldSizes.[countField] = 0 && p.Count > 1
     // Once any report is numbered, unnumbered input can't be told apart.
-    if p.Count = 0 || p.FieldSizes.[countField] = 0 || (p.Numbered && p.InputBits.[0] > 0L) then Invalid
+    if p.Count = 0 || ambiguous || (p.Numbered && p.InputBits.[0] > 0L) then Invalid
     else
         let mutable longest = 0L
         for id = 0 to 255 do longest <- max longest (wireBytes p id)
@@ -302,6 +309,13 @@ let probe (read: int -> int) (length: int) (maxBytes: int) : Probe =
 let private tipBit = 1
 let private palmBit = 2
 
+// A frame has at most maxContacts entries. A serial device with a scan time
+// keeps every ID reported at the current one instead: enough for all contacts to
+// be replaced at once, plus a last entry that is only ever scratch.
+let private frameEntries (layout: Layout) =
+    if layout.Sizes.[countField] = 0 && layout.Sizes.[scanField] <> 0 then 2 * maxContacts + 1
+    else maxContacts
+
 type Device =
     { Layout: Layout
       Read: int -> int
@@ -313,22 +327,26 @@ type Device =
       FrameStates: int[]
       mutable Expected: int     // nonzero while a hybrid frame is incomplete
       mutable Received: int
+      mutable Closed: bool      // serial only: reset since the last report in order
       mutable Scan: int64       // of the last report in order, even if partial
       mutable Seen: int64 }     // when that report arrived in ms, or -1
 
 let create (layout: Layout) (read: int -> int) (emit: int -> int -> unit) : Device =
+    let entries = frameEntries layout
     { Layout = layout; Read = read; Emit = emit
       Active = Array.create maxContacts -1L; Points = Array.zeroCreate maxContacts
-      FrameIds = Array.zeroCreate maxContacts; FramePoints = Array.zeroCreate maxContacts
-      FrameStates = Array.zeroCreate maxContacts
-      Expected = 0; Received = 0; Scan = 0L; Seen = -1L }
+      FrameIds = Array.zeroCreate entries; FramePoints = Array.zeroCreate entries
+      FrameStates = Array.zeroCreate entries
+      Expected = 0; Received = 0; Closed = false; Scan = 0L; Seen = -1L }
 
 let private emit (d: Device) phase slot = d.Emit ((phase <<< 8) ||| slot) d.Points.[slot]
 
 /// Cancels every contact and drops an incomplete frame. The last scan time is
-/// kept so that a report queued before the reset cannot touch down again.
+/// kept, and closed to IDs not yet seen at it as well, so that a report queued
+/// before the reset cannot touch down again.
 let reset (device: Device) : unit =
     device.Expected <- 0
+    device.Closed <- true
     for i = 0 to maxContacts - 1 do
         if device.Active.[i] >= 0L then
             device.Active.[i] <- -1L
@@ -386,26 +404,51 @@ let private distinct (d: Device) =
                 ok <- false
     ok
 
-// Releases go first, so a frame of ten new contacts always finds free slots.
 // Firmware may zero the coordinates of a lift; keep the last known position.
+let private release (d: Device) slot state =
+    d.Active.[slot] <- -1L
+    // Confidence revoked on the liftoff itself is still a palm.
+    emit d (if (state &&& palmBit) <> 0 then cancel else up) slot
+
+// Lands or moves a touching entry, given the slot its ID holds or -1. Without a
+// free slot a new contact is ignored.
+let private touch (d: Device) entry held =
+    let point = d.FramePoints.[entry]
+    let target = if held >= 0 then held else slotOf d -1L
+    if target >= 0 && (held < 0 || d.Points.[target] <> point) then
+        d.Active.[target] <- d.FrameIds.[entry]
+        d.Points.[target] <- point
+        emit d (if held < 0 then down else move) target
+
+// Releases go first, so a frame of ten new contacts always finds free slots.
 let private publish (d: Device) =
     d.Expected <- 0
     for i = 0 to maxContacts - 1 do
         if d.Active.[i] >= 0L then
             let state = stateOf d d.Active.[i]
-            if state <> tipBit then
-                d.Active.[i] <- -1L
-                // Confidence revoked on the liftoff itself is still a palm.
-                emit d (if (state &&& palmBit) <> 0 then cancel else up) i
+            if state <> tipBit then release d i state
     for i = 0 to d.Received - 1 do
-        if d.FrameStates.[i] = tipBit then
-            let point = d.FramePoints.[i]
-            let held = slotOf d d.FrameIds.[i]
-            let target = if held >= 0 then held else slotOf d -1L
-            if held < 0 || d.Points.[target] <> point then
-                d.Active.[target] <- d.FrameIds.[i]
-                d.Points.[target] <- point
-                emit d (if held < 0 then down else move) target
+        if d.FrameStates.[i] = tipBit then touch d i (slotOf d d.FrameIds.[i])
+
+// One serial report. Reports sharing a scan time may name different contacts,
+// but a repeated one can only release: it must neither touch down again after
+// its lift nor leave a contact stuck.
+let private change (d: Device) fresh =
+    if fresh then d.Received <- 0
+    let entry = d.Received
+    decode d 0 entry
+    let id = d.FrameIds.[entry]
+    let state = d.FrameStates.[entry]
+    let held = slotOf d id
+    let mutable repeated = entry = d.FrameIds.Length - 1
+    for i = 0 to entry - 1 do
+        if d.FrameIds.[i] = id then repeated <- true
+    if repeated && (state = tipBit || held < 0) then false
+    else
+        if not repeated then d.Received <- entry + 1
+        if state = tipBit then touch d entry held
+        elif held >= 0 then release d held state
+        true
 
 // Scan time normally counts 100 us ticks in 16 bits.
 let private usualPeriod = 65536L
@@ -460,6 +503,15 @@ let report (device: Device) (length: int) (now: int64) : bool =
     if length < 1 then reject device
     elif l.ReportId <> 0 && (device.Read 0 &&& 255) <> l.ReportId then false
     elif length < l.Bytes then reject device
+    elif l.Sizes.[countField] = 0 then
+        let scan = if l.Sizes.[scanField] = 0 then 0L else field device scanField
+        let fresh = newer device scan now
+        if (fresh || (scan = device.Scan && not device.Closed)) && change device fresh then
+            device.Closed <- false
+            device.Scan <- scan
+            device.Seen <- now
+            true
+        else false
     else
         let count = field device countField
         let scan = if l.Sizes.[scanField] = 0 then 0L else field device scanField
