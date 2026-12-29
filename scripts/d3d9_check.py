@@ -3,6 +3,7 @@
 run() checks the cube in user/win/d3d9/demo.c. run_triangles() checks
 Microsoft's Tut02_Vertices and user/win/d3d11/demo.c.
 """
+from contextlib import contextmanager
 from math import cos, dist, radians, sin, sqrt
 import socket
 import struct
@@ -127,10 +128,15 @@ def locate(image, color):
     return x, y, x+320, y+200
 
 
-def egl_scanout(path):
+@contextmanager
+def scanout_session():
+    """Yield capture(path), which saves complete frames over one connection.
+
+    After a failed read, or once the context exits, capture only raises.
+    """
     # QMP screendump has no DisplaySurface on a GL texture console. QEMU's
     # EGL listener blits that texture to its 2D listeners, including VNC.
-    # Request a complete raw frame from the local socket (RFB 3.8, no auth).
+    # Request complete raw frames from the local socket (RFB 3.8, no auth).
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(5)
         sock.connect('scanout.sock')
@@ -152,16 +158,35 @@ def egl_scanout(path):
             sock.sendall(b'\x01')  # shared
             w, h, length = struct.unpack('>HH16xI', read(24))
             read(length)
-            # 32 bits, little endian, true color RGBX; raw encoding only.
+            # QEMU's native format, which it need not convert: 32 bits, little
+            # endian, true color, BGRX in memory. Raw encoding only.
             sock.sendall(struct.pack('>B3xBBBBHHHBBB3x', 0, 32, 24, 0, 1,
-                                     255, 255, 255, 0, 8, 16))
+                                     255, 255, 255, 16, 8, 0))
             sock.sendall(struct.pack('>BxHi', 2, 1, 0))
-            sock.sendall(struct.pack('>BBHHHH', 3, 0, 0, 0, w, h))
-            # Require the whole scanout, even for the final no-clients check.
-            update = struct.unpack('>BxHHHHHi', read(16))
-            if update != (0, 1, 0, 0, w, h, 0):
-                raise RuntimeError(f'expected a full raw VNC frame, got {update}')
-            Image.frombytes('RGB', (w, h), read(w*h*4), 'raw', 'RGBX').save(path)
+
+            def capture(path):
+                try:
+                    # Not incremental: every frame must stand on its own.
+                    sock.sendall(struct.pack('>BBHHHH', 3, 0, 0, 0, w, h))
+                    # Require the whole scanout, even for the final no-clients check.
+                    update = struct.unpack('>BxHHHHHi', read(16))
+                    if update != (0, 1, 0, 0, w, h, 0):
+                        raise RuntimeError(f'expected a full raw VNC frame, got {update}')
+                    pixels = read(w*h*4)
+                except BaseException:
+                    # The rest of this reply must not pass for the next one.
+                    stream.close()
+                    sock.close()
+                    raise
+                Image.frombytes('RGB', (w, h), pixels, 'raw', 'BGRX').save(path)
+
+            yield capture
+
+
+def egl_scanout(path):
+    """Save one complete frame over a connection of its own."""
+    with scanout_session() as capture:
+        capture(path)
 
 
 def run(proof, capture, center, titlebar_close, passed):
