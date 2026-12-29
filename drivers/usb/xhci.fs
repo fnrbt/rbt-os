@@ -230,13 +230,14 @@ type private UsbReportLayout =
     | TabletLayout of UsbTabletReport
     | TouchLayout of Touchscreen.Layout * int<bytes>
 
-// One interrupt-IN endpoint and one boot driver instance per HID slot.
-// A gamepad is not HID, but polls the same way: its player and generation.
+// One interrupt-IN endpoint and one driver instance per bound interface. A
+// touchscreen also has its input device. A gamepad is not HID, but polls the
+// same way: its player and generation.
 type private UsbHidKind =
     | HidKeyboard of UsbHidHost.Keyboard
     | HidMouse of ActorInstance
     | HidTablet of UsbTabletReport
-    | HidTouch of Touchscreen.Device
+    | HidTouch of Touchscreen.Device * int
     | HidGamepad of int * int
 
 type private UsbHid = {
@@ -244,10 +245,23 @@ type private UsbHid = {
     Kind: UsbHidKind
     Buffer: KPtr
     Bytes: int<bytes>
+    // The TRB owned by hardware, or zero.
     mutable Trb: DmaAddr
     mutable Ready: int
     mutable Received: int64<tsc>
     mutable Buttons: int
+    // Cleared once, by usbHidRelease, long before the slot is retired.
+    mutable Live: bool
+}
+
+// An interface this driver can bind, as described by its alternate setting 0:
+// 1 keyboard, 2 mouse, 3 mass storage, 4 hub, 5 report-protocol HID.
+type private UsbInterface = {
+    Function: int
+    Number: int
+    ReportLength: int
+    In: KPtr
+    Out: KPtr
 }
 
 type private ControllerMode = Running | Suspended | Unavailable
@@ -296,7 +310,8 @@ type private Controller = {
     mutable xEvtControl: int
     mutable cmdIndex: int
     mutable cmdPhase: int
-    hid: UsbHid option[]
+    // Per slot: its bound interfaces, in descriptor order.
+    hid: UsbHid[][]
     mutable hidPending: bool
     mutable hidQueue: struct (int * int * int64<tsc>)[]
     mutable hidHead: int
@@ -371,7 +386,7 @@ let private controller bdf bar classes input gamepads keyboard mouse mscRequests
       xEvtControl = 0
       cmdIndex = 0
       cmdPhase = 1
-      hid = Array.create (xhciSlotLimit + 1) None
+      hid = Array.create (xhciSlotLimit + 1) [||]
       hidPending = false
       hidQueue = [||]; hidHead = 0; hidTail = 0; hidStamp = 0L<tsc>
       hidPressure = 0; hidPeakUs = 0; hidLog = deadlineInMs 1000L<ms>
@@ -753,7 +768,8 @@ let private xhciAckEvent (hc: Controller) () =
 // usage/button, regardless of the number of keyboards or mice holding it,
 // one relative-axes attachment record (see usbRelativePost), and one cancel per
 // touchscreen contact. No report is delivered until the queue is empty, so a
-// contact can't be cancelled, replaced and cancelled again behind it.
+// contact can't be cancelled, replaced and cancelled again behind it. At most
+// xhciSlotLimit touchscreens are bound (see usbTouchDevice).
 let private usbHidPost (hc: Controller) kind dev code value =
     if hc.input <> inputNoSend then
         let header = inputHeader kind dev code
@@ -763,7 +779,7 @@ let private usbHidPost (hc: Controller) kind dev code value =
                 if hc.hidQueue.Length = 0 then
                     // 8 modifiers, 6 old + 6 new keys, each followed by SYN;
                     // one more for the attachment record. Then one touch
-                    // report, and every contact of every slot cancelled.
+                    // report, and every contact of every screen cancelled.
                     let touch = Touchscreen.maxContacts * (2 + xhciSlotLimit)
                     hc.hidQueue <- Array.zeroCreate (2 * (20 + hc.keyHolders.Length + hc.buttonHolders.Length) + 1 + touch)
             hc.hidQueue.[hc.hidTail] <- struct (header, value, hc.hidStamp)
@@ -844,23 +860,33 @@ let private xhciAtOrBelow (hc: Controller) slot candidate =
         ancestor <- (xhciDevice hc ancestor).parent
     ancestor = slot
 
-// Cancel the active contacts, if any. Repeating this is harmless.
-let private usbTouchCancel (hc: Controller) device =
-    hc.hidStamp <- cycles ()
-    Touchscreen.reset device
+// Let go of everything one interface holds, once. It delivers nothing more, not
+// even a report already waiting here. The binding itself outlives this until the
+// slot is retired: hardware may still own its buffer, and its input device must
+// not be reused before the cancels posted here.
+let private usbHidRelease (hc: Controller) (hid: UsbHid) =
+    if hid.Live then
+        hid.Live <- false
+        hid.Ready <- 0
+        hc.hidStamp <- cycles ()
+        match hid.Kind with
+        | HidKeyboard keyboard -> UsbHidHost.closeKeyboard keyboard
+        | HidMouse instance ->
+            usbPointerFinish hc hid 0 0 false
+            rtActorClose instance
+        | HidTablet _ -> usbPointerFinish hc hid 0 0 false
+        | HidTouch (device, _) -> Touchscreen.reset device
+        | HidGamepad (player, generation) -> Gamepad.detach hc.gamepads player generation
 
-// The consumer must not keep a pad or a contact that stopped delivering, even
-// while its slot is pinned: release every one at or below this slot.
+let private usbHidReleaseSlot (hc: Controller) slot =
+    let hids = hc.hid.[slot]
+    for i = 0 to hids.Length - 1 do usbHidRelease hc hids.[i]
+
+// The consumer must not keep a key, button, pad or contact that stopped
+// delivering, even while its slot is pinned: release all at or below this slot.
 let private xhciDetachControls (hc: Controller) slot =
     for candidate = 1 to hc.xhciMaxSlots do
-        match hc.hid.[candidate] with
-        | Some hid ->
-            match hid.Kind with
-            | HidGamepad (player, generation) when xhciAtOrBelow hc slot candidate ->
-                Gamepad.detach hc.gamepads player generation
-            | HidTouch device when xhciAtOrBelow hc slot candidate -> usbTouchCancel hc device
-            | _ -> ()
-        | None -> ()
+        if hc.hid.[candidate].Length > 0 && xhciAtOrBelow hc slot candidate then usbHidReleaseSlot hc candidate
 
 // No nested event-ring reads, commands, class calls or topology changes here.
 // The synchronous waiter still owns its matching event and the xEvt* snapshot.
@@ -881,7 +907,7 @@ let private xhciDeliver (hc: Controller) slot (hid: UsbHid) =
         | HidMouse instance ->
             if length >= 3 then usbMouseReportToInput hc hid instance length
         | HidTablet report -> usbTabletReportToInput hc hid report hid.Buffer length
-        | HidTouch device -> Touchscreen.report device length (int64 (nowMs ())) |> ignore
+        | HidTouch (device, _) -> Touchscreen.report device length (int64 (nowMs ())) |> ignore
         | HidGamepad (player, generation) -> Gamepad.report hc.gamepads player generation hid.Buffer length
         xhciHidArm hc slot hid
         let elapsed = cyclesToNs (cycles () - hid.Received)
@@ -908,16 +934,18 @@ let private xhciRetryInput (hc: Controller) =
     // avoid starving higher slot numbers if we fill the channel again.
     while hc.hidPending && hc.hidTail = 0 do
         let mutable first = 0
+        let mutable index = 0
         let mutable oldest = 0L<tsc>
         for slot = 1 to hc.xhciMaxSlots do
-            match hc.hid.[slot] with
-            | Some hid when hid.Ready > 0 && (first = 0 || hid.Received < oldest) ->
-                first <- slot
-                oldest <- hid.Received
-            | _ -> ()
-        match hc.hid.[first] with
-        | Some hid -> xhciDeliver hc first hid
-        | None -> hc.hidPending <- false
+            let hids = hc.hid.[slot]
+            for i = 0 to hids.Length - 1 do
+                let hid = hids.[i]
+                if hid.Ready > 0 && (first = 0 || hid.Received < oldest) then
+                    first <- slot
+                    index <- i
+                    oldest <- hid.Received
+        if first <> 0 then xhciDeliver hc first hc.hid.[first].[index]
+        else hc.hidPending <- false
 
 // A failed endpoint need not cause a port-change interrupt. Dispatch its
 // parent once, even when the failure occurred during a nested command.
@@ -939,6 +967,16 @@ let private xhciFailSlot (hc: Controller) (slot: int) =
             if dev.parent = 0 then hc.xhciNextRootScan <- deadlineInUs 0L<us>
             else hc.servicePending <- true
 
+// Index of the interface whose outstanding TRB just completed, or -1. An event
+// for a TRB which is no longer outstanding belongs to nobody.
+let private usbHidOwner (hc: Controller) (hids: UsbHid[]) dci =
+    let mutable found = -1
+    for i = 0 to hids.Length - 1 do
+        let hid = hids.[i]
+        if dci = hid.Dci && dmaRaw hid.Trb <> 0L &&
+           hc.xEvtParamLo = dmaLo32 hid.Trb && hc.xEvtParamHi = dmaHi32 hid.Trb then found <- i
+    found
+
 let private xhciInputComplete (hc: Controller) () =
     if trbType hc.xEvtControl = TRB_TRANSFER_EVENT then
         let slot = trbSlotId hc.xEvtControl
@@ -947,9 +985,13 @@ let private xhciInputComplete (hc: Controller) () =
         if slot > 0 && slot <= hc.xhciMaxSlots && dci >= 2 && (cc < 26 || cc > 28) &&
            hc.xEvtControl &&& 4 = 0 then
             let mutable dev = xhciDevice hc slot
-            match hc.hid.[slot] with
-            | Some hid when dci = hid.Dci && hc.xEvtParamLo = dmaLo32 hid.Trb && hc.xEvtParamHi = dmaHi32 hid.Trb ->
-                if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then
+            let hids = hc.hid.[slot]
+            let owner = usbHidOwner hc hids dci
+            if owner >= 0 then
+                let hid = hids.[owner]
+                hid.Trb <- dmaOfDevice 0L
+                if cc <> CC_SUCCESS && cc <> CC_SHORT_PACKET then xhciFailSlot hc slot
+                elif hid.Live then
                     // Length plus one: even a zero-length packet must be retired.
                     hid.Ready <- max 0 (int hid.Bytes - (hc.xEvtStatus &&& 0xFFFFFF)) + 1
                     hid.Received <- cycles ()
@@ -957,11 +999,9 @@ let private xhciInputComplete (hc: Controller) () =
                     let direct = match hid.Kind with HidGamepad _ -> true | _ -> false
                     if direct || hc.hidTail = 0 then xhciDeliver hc slot hid
                     else hc.hidPending <- true
-                else xhciFailSlot hc slot
-            | _ ->
-                if dci = dev.hubDci && hc.xEvtParamLo = dev.hubTrbLo && hc.xEvtParamHi = dev.hubTrbHi then
-                    dev.hubEvent <- cc
-                    hc.servicePending <- true
+            elif dci = dev.hubDci && hc.xEvtParamLo = dev.hubTrbLo && hc.xEvtParamHi = dev.hubTrbHi then
+                dev.hubEvent <- cc
+                hc.servicePending <- true
 
 let USB_ESTALL = -32
 let USB_ENOSPC = -28
@@ -1320,16 +1360,10 @@ let xhciBiosHandoff (bar: MmioBase) =
                 nl ()
 
 let private xhciStop (hc: Controller) =
-    // Neither a reset nor a suspend may leave buttons or contacts held, and
-    // a controller that fails to stop keeps its slots pinned from here on.
+    // Neither a reset nor a suspend may leave anything held, and a controller
+    // that fails to stop keeps its slots pinned from here on.
     Gamepad.detachAll hc.gamepads
-    for slot = 1 to hc.xhciMaxSlots do
-        match hc.hid.[slot] with
-        | Some hid ->
-            match hid.Kind with
-            | HidTouch device -> usbTouchCancel hc device
-            | _ -> ()
-        | None -> ()
+    for slot = 1 to hc.xhciMaxSlots do usbHidReleaseSlot hc slot
     let op = hc.xhciOpBase
     let cmd = regRd32 op 0<regoff>
     if not (isOnes32 cmd) then regWr32 op 0<regoff> (cmd &&& ~~~5)
@@ -2596,13 +2630,17 @@ let xhciBuiltinDcisValid (inDci: int) (outDci: int) : bool =
 let private xhciBuiltinEp (hc: Controller) slot ctx (cfg: KPtr) cfgLen (desc: KPtr) kind =
     let dci = xhciDci desc
     let remaining = cfgLen - int (kDiff desc cfg) * 1<bytes>
-    let ring = xhciAllocTrRing hc slot dci
+    // Never replace the ring of an endpoint that another interface owns.
+    let ring = if dmaBufValid (usbCeRing hc slot dci) then 0<dmabuf> else xhciAllocTrRing hc slot dci
     if not (dmaBufValid ring) then false
     elif usbClsWriteEndpoint hc ctx desc (kRd8 desc 0<bytes> * 1<bytes>) remaining (xhciDevice hc slot).speed dci kind ring then true
     else
         xhciFreeTrRing hc slot dci
         false
 
+// Adds the endpoints of one interface. Those of the interfaces configured before
+// it are neither added nor dropped here, so they keep running, and stay within
+// the context entries.
 let private xhciConfigureBuiltin (hc: Controller) slot cfg cfgLen inDesc outDesc kind ports ttt =
     let inDci = xhciDci inDesc
     let outDci = if kIsNull outDesc then 0 else xhciDci outDesc
@@ -2615,7 +2653,7 @@ let private xhciConfigureBuiltin (hc: Controller) slot cfg cfgLen inDesc outDesc
     let scPtr = kAdd ctx (hc.xhciCtxSize * 1<bytes>)
     kCopy scPtr (dmaBufK (xhciOutputBuf hc slot)) (hc.xhciCtxSize * 1<bytes>)
     let mutable sc = kStruct<XhciSlotCtx> scPtr
-    sc.ctxEntries <- max inDci outDci
+    sc.ctxEntries <- max sc.ctxEntries (max inDci outDci)
     sc.dw3 <- 0
     if ports <> 0 then
         sc.hub <- 1
@@ -2859,17 +2897,20 @@ let private xhciReportLayout (hc: Controller) slot intf length packet =
         else
             struct (None, false)
 
+let private usbMouseAmong (hids: UsbHid[]) =
+    let mutable found = false
+    for i = 0 to hids.Length - 1 do
+        match hids.[i].Kind with
+        | HidMouse _ -> found <- true
+        | _ -> ()
+    found
+
 // Mice share one lane. A failed slot no longer delivers, even if its teardown
 // is still pending, so it only counts when live is false.
 let private usbHasMouse (hc: Controller) live =
     let mutable found = false
     for slot = 1 to hc.xhciMaxSlots do
-        match hc.hid.[slot] with
-        | Some hid when not live || (xhciDevice hc slot).failed = 0 ->
-            match hid.Kind with
-            | HidMouse _ -> found <- true
-            | _ -> ()
-        | _ -> ()
+        if usbMouseAmong hc.hid.[slot] && (not live || (xhciDevice hc slot).failed = 0) then found <- true
     found
 
 // Hotplug can outpace a stalled consumer. Keep at most one queued record,
@@ -2894,16 +2935,38 @@ let private usbRelativePost (hc: Controller) attached =
         usbHidPost hc INPUT_CAP hc.mouse INPUT_CAP_REL_XY attached
 
 let private usbMouseDetached (hc: Controller) slot =
-    match hc.hid.[slot] with
-    | Some hid ->
-        match hid.Kind with
-        | HidMouse _ when not (usbHasMouse hc true) -> usbRelativePost hc 0
-        | _ -> ()
-    | None -> ()
+    if usbMouseAmong hc.hid.[slot] && not (usbHasMouse hc true) then usbRelativePost hc 0
 
 // A controller which could not be stopped or reset keeps its slots pinned.
 let private usbRelativeStopped (hc: Controller) =
     if hc.mode = Unavailable && usbHasMouse hc false then usbRelativePost hc 0
+
+// Input device of a new touchscreen on this slot, or 0 if there are too many.
+// The consumer tells contacts apart by lane, device and touch slot, so no two
+// bound screens of this controller's lane may share one. The first of a slot
+// is 32 + slot and any others come from above all of those. A device is free
+// again once its slot is retired, with every cancel already posted ahead of
+// whatever the next owner sends.
+let private usbTouchDevice (hc: Controller) slot =
+    let taken = Array.zeroCreate 256
+    let mutable screens = 0
+    for other = 1 to hc.xhciMaxSlots do
+        for hid in hc.hid.[other] do
+            match hid.Kind with
+            | HidTouch (_, device) ->
+                taken.[device] <- true
+                screens <- screens + 1
+            | _ -> ()
+    if screens >= xhciSlotLimit then 0
+    elif not taken.[32 + slot] then 32 + slot
+    else
+        let mutable device = 32 + xhciSlotLimit + 1
+        while taken.[device] do device <- device + 1
+        device
+
+let private xhciHidAdd (hc: Controller) slot hid =
+    hc.hid.[slot] <- Array.append hc.hid.[slot] [| hid |]
+    xhciHidArm hc slot hid
 
 let private xhciBindHid (hc: Controller) slot dci keyboard layout =
     // The report follows the ring in its page (bounded by the 11-bit
@@ -2913,19 +2976,21 @@ let private xhciBindHid (hc: Controller) slot dci keyboard layout =
     let buf = kAdd (dmaBufK ring) (TR_RING_SIZE * 16<bytes>)
     let bind kind size =
         let hid = { Dci = dci; Kind = kind; Buffer = buf; Bytes = size
-                    Trb = dmaOfDevice 0L; Ready = 0; Received = 0L<tsc>; Buttons = 0 }
-        hc.hid.[slot] <- Some hid
-        xhciHidArm hc slot hid
+                    Trb = dmaOfDevice 0L; Ready = 0; Received = 0L<tsc>; Buttons = 0; Live = true }
+        xhciHidAdd hc slot hid
     match layout with
     | Some (TabletLayout report) ->
         bind (HidTablet report) report.Bytes
         putS "[USB] Tablet ready\n"
     | Some (TouchLayout (screen, transfer)) ->
-        let device =
-            Touchscreen.create screen (fun i -> kRd8 buf (i * 1<bytes>))
-                (fun code value -> usbHidPost hc INPUT_TOUCH (32 + slot) code value)
-        bind (HidTouch device) transfer
-        putS "[USB] Touchscreen ready\n"
+        let input = usbTouchDevice hc slot
+        if input = 0 then putS "[USB] Touchscreen ignored; too many\n"
+        else
+            let device =
+                Touchscreen.create screen (fun i -> kRd8 buf (i * 1<bytes>))
+                    (fun code value -> usbHidPost hc INPUT_TOUCH input code value)
+            bind (HidTouch (device, input)) transfer
+            putS "[USB] Touchscreen ready\n"
     | None ->
         match rtActorOpen 6 with
         | None -> putS "[USB] Boot HID driver unavailable\n"
@@ -2967,9 +3032,8 @@ let private xhciBindGamepad (hc: Controller) slot cfg (cfgLen: int<bytes>) confi
                 let generation = Gamepad.attach hc.gamepads player
                 let hid = { Dci = dci; Kind = HidGamepad (player, generation)
                             Buffer = kAdd (dmaBufK ring) (TR_RING_SIZE * 16<bytes>); Bytes = Gamepad.packetSize
-                            Trb = dmaOfDevice 0L; Ready = 0; Received = 0L<tsc>; Buttons = 0 }
-                hc.hid.[slot] <- Some hid
-                xhciHidArm hc slot hid
+                            Trb = dmaOfDevice 0L; Ready = 0; Received = 0L<tsc>; Buttons = 0; Live = true }
+                xhciHidAdd hc slot hid
                 putS "[USB] Gamepad ready player="; putd player; nl ()
                 CC_SUCCESS
 
@@ -3033,6 +3097,74 @@ let private xhciProbeNetDevice (hc: Controller) (slot: int) (vid: int) (pid: int
             USB_NET_CDC_NCM
         | UsbCdcNcm.NcmErr _ -> USB_NET_NONE
 
+// The built-in interfaces of a configuration, in descriptor order. One without
+// the endpoints it needs is left out, as is one that claims an interface number
+// or an endpoint of an earlier one: requests and completions name only those.
+let private usbBuiltinInterfaces (hc: Controller) slot devClass (cfg: KPtr) (cfgLen: int<bytes>) =
+    let mutable found = []
+    let mutable claimed = 0
+    let mutable pos = 0<bytes>
+    let mutable kind = 0
+    let mutable number = 0
+    let mutable reportLength = 0
+    let mutable inDesc = kptrNull
+    let mutable outDesc = kptrNull
+    let mutable ended = false
+    while not ended do
+        let desc = kAdd cfg pos
+        let len = if pos + 2<bytes> <= cfgLen then kRd8 desc 0<bytes> * 1<bytes> else 0<bytes>
+        ended <- not (xhciDescStepValid (int pos) (int len) (int cfgLen))
+        let ty = if ended then 0 else kRd8 desc 1<bytes>
+        let next = ty = USB_DESC_INTERFACE && len >= 9<bytes>
+        if (ended || next) && kind <> 0 then
+            let complete =
+                not (kIsNull inDesc) && (kind <> 3 || not (kIsNull outDesc)) && (kind <> 5 || reportLength > 0)
+            if complete then
+                let dcis = (1 <<< xhciDci inDesc) ||| (if kind = 3 then 1 <<< xhciDci outDesc else 0)
+                let mutable distinct = claimed &&& dcis = 0
+                for other in found do
+                    if other.Number = number then distinct <- false
+                if distinct then
+                    claimed <- claimed ||| dcis
+                    found <- { Function = kind; Number = number; ReportLength = reportLength; In = inDesc; Out = outDesc } :: found
+        if next then
+            kind <- 0
+            number <- kRd8 desc 2<bytes>
+            reportLength <- 0
+            inDesc <- kptrNull
+            outDesc <- kptrNull
+            if kRd8 desc 3<bytes> = 0 then
+                let cls = kRd8 desc 5<bytes>
+                let sub = kRd8 desc 6<bytes>
+                let proto = kRd8 desc 7<bytes>
+                if cls = USB_CLASS_HID then
+                    if sub = 1 && proto = HID_PROTO_KBD then kind <- 1
+                    elif sub = 1 && proto = HID_PROTO_MOUSE then kind <- 2
+                    elif sub = 0 && proto = 0 then kind <- 5
+                elif cls = USB_CLASS_MSC && sub = 6 && proto = 0x50 &&
+                     hc.mscSlot = 0 then kind <- 3
+                elif devClass = USB_CLASS_HUB && cls = USB_CLASS_HUB &&
+                     (xhciDevice hc slot).speed < XSPEED_SUPER then kind <- 4
+        elif kind = 5 && ty = USB_DESC_HID && len >= 9<bytes> then
+            let mutable entry = 6<bytes>
+            let mutable count = kRd8 desc 5<bytes>
+            while count > 0 && entry + 3<bytes> <= len && reportLength = 0 do
+                if kRd8 desc entry = USB_DESC_HID_REPORT then reportLength <- kRd16 desc (entry + 1<bytes>)
+                entry <- entry + 3<bytes>
+                count <- count - 1
+        elif kind <> 0 && ty = USB_DESC_ENDPOINT && len >= 7<bytes> then
+            let dci = xhciDci desc
+            let trType = kRd8 desc 3<bytes> &&& 3
+            let packet = kRd16 desc 4<bytes> &&& 0x7FF
+            if dci >= 2 && packet > 0 && trType = (if kind = 3 then 2 else 3) then
+                if dci &&& 1 <> 0 then
+                    if kIsNull inDesc then inDesc <- desc
+                elif kind = 3 && kIsNull outDesc then outDesc <- desc
+        pos <- pos + len
+    List.toArray (List.rev found)
+
+// The first interface that can be used decides what the device is: storage or a
+// hub has it alone, but a HID interface shares it with all the other HID ones.
 let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
     let cfg = hc.xhciDescBuf
     let hAction = xhciUsbClsProbeAction (usbGetDescriptor hc slot USB_DESC_CONFIG 0 cfg 9) (xhciDisconnected hc) true
@@ -3050,105 +3182,56 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
             elif cfgAction = 1 && Gamepad.enabled hc.gamepads && Gamepad.isWired360 vid pid then
                 xhciBindGamepad hc slot cfg cfgLen config
             elif cfgAction = 1 then
-                let mutable pos = 0<bytes>
-                let mutable kind = 0
-                let mutable ifNum = 0
-                let mutable hidReportLength = 0
-                let mutable reportLayout = None
-                let mutable inDesc = kptrNull
-                let mutable outDesc = kptrNull
+                let candidates = usbBuiltinInterfaces hc slot devClass cfg cfgLen
+                let mutable next = 0
+                let mutable accepted = []
                 let mutable configured = false
-                let mutable selected = false
-                let mutable gone = false
-                while not selected && not gone && pos + 2<bytes> <= cfgLen do
-                    let desc = kAdd cfg pos
-                    let len = kRd8 desc 0<bytes> * 1<bytes>
-                    if not (xhciDescStepValid (int pos) (int len) (int cfgLen)) then pos <- cfgLen
+                let mutable selected = 0
+                let mutable result = 0
+                while next < candidates.Length do
+                    let candidate = candidates.[next]
+                    next <- next + 1
+                    let kind = candidate.Function
+                    let ifNum = candidate.Number
+                    let inDesc = candidate.In
+                    let outDesc = candidate.Out
+                    let mutable usable = selected = 0 || (kind <> 3 && kind <> 4)
+                    let mutable reportLayout = None
+                    if usable && not configured then
+                        let cfgCc = usbSetConfig hc slot config
+                        if cfgCc = XHCI_CC_GONE || xhciDisconnected hc then
+                            xhciFailSlot hc slot
+                            result <- XHCI_CC_GONE
+                        configured <- result = 0 && cfgCc = CC_SUCCESS
+                        if not configured then
+                            selected <- kind
+                            usable <- false
+                    if usable && kind = 5 then
+                        let packet = kRd16 inDesc 4<bytes> &&& 0x7FF
+                        let struct (rep, repGone) = xhciReportLayout hc slot ifNum candidate.ReportLength packet
+                        reportLayout <- rep
+                        if repGone then result <- XHCI_CC_GONE
+                        usable <- not repGone && Option.isSome rep
+                    if not usable then ()
+                    elif kind = 4 then
+                        selected <- kind
+                        result <- xhciConfigureHub hc slot cfg cfgLen inDesc
                     else
-                        let ty = kRd8 desc 1<bytes>
-                        if ty = USB_DESC_INTERFACE && len >= 9<bytes> then
-                            ifNum <- kRd8 desc 2<bytes>
-                            kind <- 0
-                            hidReportLength <- 0
-                            inDesc <- kptrNull
-                            outDesc <- kptrNull
-                            if kRd8 desc 3<bytes> = 0 then
-                                let cls = kRd8 desc 5<bytes>
-                                let sub = kRd8 desc 6<bytes>
-                                let proto = kRd8 desc 7<bytes>
-                                if cls = USB_CLASS_HID then
-                                    if sub = 1 && proto = HID_PROTO_KBD then kind <- 1
-                                    elif sub = 1 && proto = HID_PROTO_MOUSE then kind <- 2
-                                    elif sub = 0 && proto = 0 then kind <- 5
-                                elif cls = USB_CLASS_MSC && sub = 6 && proto = 0x50 &&
-                                     hc.mscSlot = 0 then kind <- 3
-                                elif devClass = USB_CLASS_HUB && cls = USB_CLASS_HUB &&
-                                     (xhciDevice hc slot).speed < XSPEED_SUPER then kind <- 4
-                        elif kind = 5 && ty = USB_DESC_HID && len >= 9<bytes> then
-                            let mutable entry = 6<bytes>
-                            let mutable count = kRd8 desc 5<bytes>
-                            while count > 0 && entry + 3<bytes> <= len && hidReportLength = 0 do
-                                if kRd8 desc entry = USB_DESC_HID_REPORT then hidReportLength <- kRd16 desc (entry + 1<bytes>)
-                                entry <- entry + 3<bytes>
-                                count <- count - 1
-                        elif kind <> 0 && ty = USB_DESC_ENDPOINT && len >= 7<bytes> then
-                            let dci = xhciDci desc
-                            let trType = kRd8 desc 3<bytes> &&& 3
-                            let packet = kRd16 desc 4<bytes> &&& 0x7FF
-                            if dci >= 2 && packet > 0 && trType = (if kind = 3 then 2 else 3) then
-                                if dci &&& 1 <> 0 then inDesc <- desc
-                                elif kind = 3 then outDesc <- desc
-                            if not (kIsNull inDesc) then
-                                if kind = 5 && hidReportLength > 0 then
-                                    if not configured then
-                                        let cfgCc = usbSetConfig hc slot config
-                                        if cfgCc = XHCI_CC_GONE || xhciDisconnected hc then
-                                            gone <- true
-                                            xhciFailSlot hc slot
-                                        else configured <- cfgCc = CC_SUCCESS
-                                    if gone || not configured then pos <- cfgLen
-                                    else
-                                        let struct (rep, repGone) = xhciReportLayout hc slot ifNum hidReportLength packet
-                                        reportLayout <- rep
-                                        if repGone then
-                                            gone <- true
-                                            kind <- 0
-                                            pos <- cfgLen
-                                        else
-                                            match reportLayout with
-                                            | Some _ -> selected <- true
-                                            | None -> kind <- 0
-                                elif kind <> 5 then selected <- kind <> 3 || not (kIsNull outDesc)
-                        pos <- pos + len
-                if gone then XHCI_CC_GONE
-                elif selected then
-                    let cfgOk =
-                        if configured then true
-                        else
-                            let cfgCc = usbSetConfig hc slot config
-                            if cfgCc = XHCI_CC_GONE || xhciDisconnected hc then
-                                gone <- true
-                                xhciFailSlot hc slot
-                                false
-                            else cfgCc = CC_SUCCESS
-                    if gone then XHCI_CC_GONE
-                    elif not cfgOk then 0
-                    elif kind = 4 then xhciConfigureHub hc slot cfg cfgLen inDesc
-                    else
+                        selected <- kind
                         let cfgEpCc = xhciConfigureBuiltin hc slot cfg cfgLen inDesc outDesc (if kind = 3 then 2 else 3) 0 0
-                        if cfgEpCc = XHCI_CC_GONE then XHCI_CC_GONE
-                        elif cfgEpCc <> CC_SUCCESS then 0
+                        if cfgEpCc = XHCI_CC_GONE then result <- XHCI_CC_GONE
+                        elif cfgEpCc <> CC_SUCCESS then ()
                         elif kind = 3 then
                             if xhciDisconnected hc then
                                 xhciFailSlot hc slot
-                                XHCI_CC_GONE
+                                result <- XHCI_CC_GONE
                             else
                                 let mscIn = xhciDci inDesc
                                 let mscOut = xhciDci outDesc
                                 let media = xhciMedia hc slot
                                 if xhciDisconnected hc || (xhciDevice hc slot).failed <> 0 then
                                     xhciFailSlot hc slot
-                                    XHCI_CC_GONE
+                                    result <- XHCI_CC_GONE
                                 else
                                     hc.mscSlot <- slot
                                     hc.mscIn <- mscIn
@@ -3158,7 +3241,7 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
                                     hc.mscGeneration <- hc.mscEpoch
                                     hc.media <- Some media
                                     putS "[USB] Storage ready\n"
-                                    CC_SUCCESS
+                                    result <- CC_SUCCESS
                         else
                             let protoCc =
                                 if kind = 5 then CC_SUCCESS
@@ -3179,14 +3262,19 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
                             let disconnected = xhciDisconnected hc
                             if disconnected || protoCc = XHCI_CC_GONE || idleCc = XHCI_CC_GONE then
                                 xhciFailSlot hc slot
-                                XHCI_CC_GONE
+                                result <- XHCI_CC_GONE
                             elif xhciHidBindAllowed kind protoCc idleCc disconnected then
-                                xhciBindHid hc slot (xhciDci inDesc) (kind = 1) reportLayout
-                                CC_SUCCESS
-                            else 0
-                else
-                    xhciProbeNetDevice hc slot vid pid cfg cfgLen |> ignore
-                    0
+                                accepted <- struct (xhciDci inDesc, kind = 1, reportLayout) :: accepted
+                    if result <> 0 || (selected <> 0 && not configured) || selected = 3 || selected = 4 then
+                        next <- candidates.Length
+                // Bind only after the last request to the device: until then no
+                // interface polls, so none can fail the slot under its siblings.
+                if result = 0 then
+                    for struct (dci, keyboard, layout) in List.rev accepted do
+                        xhciBindHid hc slot dci keyboard layout
+                        result <- CC_SUCCESS
+                if selected = 0 && result = 0 then xhciProbeNetDevice hc slot vid pid cfg cfgLen |> ignore
+                result
             else 0
         else 0
     else 0
@@ -3219,15 +3307,16 @@ let private xhciProbePort (hc: Controller) parent port speed =
             elif hc.netKind.[slot] = USB_NET_CDC_NCM then 8
             elif hc.netKind.[slot] = USB_NET_R8152 then 9
             else
-                match hc.hid.[slot] with
-                | Some hid ->
-                    match hid.Kind with
+                // A composite device is listed as its first interface.
+                let hids = hc.hid.[slot]
+                if hids.Length = 0 then 0
+                else
+                    match hids.[0].Kind with
                     | HidKeyboard _ -> 1
                     | HidMouse _ -> 2
                     | HidTablet _ -> 5
                     | HidGamepad _ -> 11
                     | HidTouch _ -> 12
-                | None -> 0
         let deviceClass = if kind = 6 then usbClsGet hc slot 2 &&& 255 else cls
         if not (kIsNull hc.inventory) then
             let row = int64 vid ||| (int64 pid <<< 16) ||| (int64 dev.rootPort <<< 32) |||
@@ -3252,22 +3341,11 @@ let private xhciChild (hc: Controller) parent port =
 // the entire controller routing table. A failed stop alone is not proof.
 let private xhciRetireSlot (hc: Controller) slot =
     usbClsRetire hc slot
-    match hc.hid.[slot] with
-    | Some hid ->
-        hc.hidStamp <- cycles ()
-        match hid.Kind with
-        | HidKeyboard keyboard -> UsbHidHost.closeKeyboard keyboard
-        | HidMouse instance ->
-            usbPointerFinish hc hid 0 0 false
-            rtActorClose instance
-        | HidTablet _ -> usbPointerFinish hc hid 0 0 false
-        | HidTouch device -> Touchscreen.reset device
-        | HidGamepad (player, generation) -> Gamepad.detach hc.gamepads player generation
-        hc.hid.[slot] <- None
-        match hid.Kind with
-        | HidMouse _ when not (usbHasMouse hc true) -> usbRelativePost hc 0
-        | _ -> ()
-    | None -> ()
+    let hids = hc.hid.[slot]
+    if hids.Length > 0 then
+        usbHidReleaseSlot hc slot
+        hc.hid.[slot] <- [||]
+        if usbMouseAmong hids && not (usbHasMouse hc true) then usbRelativePost hc 0
     if slot = hc.mscSlot then
         hc.mscSlot <- 0
         hc.mscGeneration <- 0

@@ -31,7 +31,10 @@ module Input
 //          slot 0..9; value = x ||| y <<< 16, each 0..32767 over the screen.
 //          A contact is identified by lane + dev + slot from its DOWN up to and
 //          including its UP or CANCEL; the slot may be reused at once after that.
-//          Dev is 8 for HID over I2C and 32 + xHCI slot (33..96) for USB.
+//          Dev is 8 for HID over I2C. For USB the first touchscreen of an xHCI
+//          slot is 32 + slot (33..96) and additional ones take the lowest free
+//          id in 97..159. USB ids are unique only within one controller's lane,
+//          so two lanes may use the same dev for different screens.
 //          Contacts changed by one report share one timestamp. CANCEL means the
 //          contact was lost, not lifted; a closed lane cancels all of its own.
 // Device ids are informational and are assigned by composition, not authority.
