@@ -16,20 +16,23 @@ Both guests are dragged inward by their own tabs until they overlap, the right o
      edge, and Write to the left edge. On release each springs to its half.
 
 All input is PS/2 through QMP, and all pictures are the EGL scanout. Each spring must show the unchanged pixels of its
-window at two or more places within 5% to 95% of its way, in frames taken after the key or the release, while the pointer
-rests. Overshoot and settling at the end do not count.
+window at two or more places within 5% to 95% of its way, before it first reaches 95%, in frames taken after the key or
+the release, while the pointer rests. Overshoot, returns and settling do not count. Each must also keep to
+SPRING_BUDGET, and end exactly at its half.
 The compositor must be able to tile and snap windows of a fixed size: without that, the run fails and says so.
 
 DIR must be new or empty. It gets tour.mp4 (real time, without cuts, labelled "No VM" and "VM"), shots/ (setup-* are
 from before the recording), crops/ (unscaled text), serial.log, qemu.out and report.json. In the report, "timeline"
 has the moments to cut at, "events" each phase, launch, drag and shot, "pointer" every move, "geometry" what the
-compositors logged, and "moves" where the frames show each window: "seen" is every place, and "travel" those which count,
-with their percentage of the way. Their times are seconds in the video.
+compositors logged, and "moves" where the frames show each window: "seen" is every place, and "travel" those within 5% to
+95%, also after a return, with their percentage of the way. "places_between" counts the distinct ones, and
+"places_before_95" only those before the window first reached 95%. Their times are seconds in the video. "timing" has
+what spring_timing measured, in seconds, and its budget.
 "wallpaper_strips" has the SHA256 of the host's wallpaper beside the folded guests, in setup-01-desktop and in
 host-folded, which must be equal. After a failure the footage, if any, is failed-tour.mp4, and the failed phase leaves its last frames as shots/failed-*.
 """
 import argparse
-from contextlib import chdir, suppress
+from contextlib import chdir, contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 import hashlib
@@ -47,6 +50,7 @@ from PIL import ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import record_twins_vst as twins
+from d3d9_check import egl_scanout, scanout_session
 from record_prism_vst import (QEMU, ROOT, VIDEO_FILTER, check_host, cli, firmware, frame_bytes, launch, new_output,
                               session)
 from record_twins_vst import (APPS, BOTH, EDITOR, END, GUEST, HOST, LABELS, LATENCY, LINES, NAMES, PARKED, RUN_KEYS,
@@ -60,7 +64,7 @@ TOUR_SECONDS, TOUR_FPS = 60, 30 # Generous estimates, for the space check.
 # Pace.
 DRAG_SECONDS = 1
 DRAG_STEP = .05                 # Between pointer moves in a drag.
-REFLOW_SECONDS = 2.3            # After Super+T or a release, for the slower springs of nested desktops to settle.
+REFLOW_SECONDS = 2.3            # The observation window after Super+T or a release: the spring, and then its rest.
 READ_SECONDS = .6               # On a result, before the next step.
 
 # On the host. DesktopHome.fs centers the content of Machines, 940x620: it is at (810, 170).
@@ -124,9 +128,21 @@ for name, distance in planets do
 '''
 WIDE_EDITOR = replace(EDITOR, width=EDITOR.cell * 60)
 
-PLACES = 2                      # Distinct places on its way at which the frames must show a spring.
+PLACES = 2                      # Distinct places at which the frames must show a spring on its first way to the goal.
 TRAVEL = .05, .95               # The part of the way, from start to end, in which such a place must be.
 CLEAR = 2                       # It is also at least this many pixels from both ends.
+# The most seconds for each part of a spring, as spring_timing names them. By design (d=16, q=18 in Motion.fs) it goes
+# from 8% to 92% in about 90 ms, peaks at about 175 ms, and every axis is forced to rest by 750 ms. The rest is
+# allowance for what the frames also include: the input queue with its slow PS/2 chord, the VM, and the capture.
+SPRING_BUDGET = {
+    'first_motion': .55,        # Mostly input: the trigger is noted before the first key of the chord goes down.
+    'motion_to_95': .24,        # The peak, and about two late frames at 30 Hz.
+    'trigger_to_95': .65,       # Less than both of the above, which should not both be at their limits.
+    'primary_hold': .1,         # Three frames at 30 Hz. A longer rest on the way is a visible stop.
+    'peak_hold': .25,           # Longer, as the slow end of the settling takes a while for each pixel.
+    'trigger_to_settled': 1.2,  # The forced rest, and .45 s for input and capture.
+}
+FINAL_REST = .2                 # The least time at the end in which every frame must show the window at its goal.
 LINE_SHADES, UI_SHADES = 12, 24 # The least number of colours. Without antialiasing there would be far fewer.
 TEXT_PIXELS = 100               # The least number of pixels unlike the paper.
 VIEWPORT = r'\[GFX\] guest viewport (-?\d+) (-?\d+) (\d+) (\d+)'
@@ -165,10 +181,45 @@ def labels_filter():
                      f':y={LABEL_Y}-text_h/2' for n, text in enumerate(LABELS)] + [VIDEO_FILTER])
 
 
+def spring_timing(way, primary, reached, settled, start, goal, trigger, last):
+    """The seconds which each part of a spring took, or None for what the frames do not show.
+
+    `way` has the time, place and part of the way of each change of place, so a hold is the time between two of them,
+    however many frames were taken meanwhile. `primary` has only those within TRAVEL before `reached`, which is when the
+    window first was at 95%, so none from a return. `settled` is since when every frame until the `last` one shows it at
+    its goal. It may be there earlier, only passing: `trigger_to_goal`.
+    """
+    moved = next((stamp for stamp, place, _ in way if place != start), None)
+    arrived = next((stamp for stamp, place, _ in way if place == goal), None)
+
+    def between(a, b):
+        return None if a is None or b is None else round(b - a, 6)
+
+    def longest_hold(end):
+        """From the first motion until `end`."""
+        if moved is None or end is None:
+            return None
+        stamps = [stamp for stamp, _, _ in way if moved <= stamp <= end] + [end]
+        return max((between(a, b) for a, b in zip(stamps, stamps[1:])), default=None)
+
+    return {'trigger': trigger,
+            'first_motion': between(trigger, moved),
+            'primary_travel': between(primary[0][0], primary[-1][0]) if primary else None,  # To compare with other runs.
+            'motion_to_95': between(moved, reached),
+            'trigger_to_95': between(trigger, reached),
+            'primary_hold': longest_hold(reached),
+            'peak_hold': longest_hold(settled),
+            'trigger_to_goal': between(trigger, arrived),
+            'trigger_to_settled': between(trigger, settled),
+            'final_rest': between(settled, last),
+            'budget': {'most': SPRING_BUDGET, 'least': {'final_rest': FINAL_REST}}}
+
+
 class WindowTour(Twins):
     def __init__(self, output, *args):
         super().__init__(output, *args)
         self.video_filter = labels_filter()
+        self.scanout = egl_scanout  # During the recording, the capture of one lasting connection.
         self.homes = [None, None]   # Per guest: where its pixels are on the host,
         self.views = [None, None]   # the viewport (x, y, w, h) which the host logged,
         self.walls = [None, None]   # its WALL,
@@ -176,6 +227,20 @@ class WindowTour(Twins):
         self.typed = [None, None]   # and the line in that.
         self.evidence |= {'theme': THEME, 'guest_frames': [], 'timeline': [], 'pointer': [], 'geometry': [],
                           'moves': {}}
+
+    # ---- capture ----
+
+    def capture(self, path):
+        self.scanout(path)
+
+    @contextmanager
+    def one_connection(self):
+        """Capture over one connection in the body. The resolution must not change meanwhile."""
+        try:
+            with scanout_session() as self.scanout:
+                yield
+        finally:
+            self.scanout = egl_scanout
 
     # ---- input ----
 
@@ -248,37 +313,55 @@ class WindowTour(Twins):
         found = [tuple(map(int, line.groups())) for line in lines.finditer(self.log, start)]
         return [view for view in found if (view[2] > EDITOR.size[0]) == host]
 
-    def follow(self, name, look, start, span, least):
-        """After the recording: require frames of a spring on its way from `start` to where its span ends.
+    def follow(self, name, look, start, span, least, trigger, goal):
+        """After the recording: require frames of a spring on its way from `start` to `goal`.
 
-        Each place is projected onto the line between these ends. Only those within TRAVEL of it count, so neither
-        the window still at `start`, nor its overshoot and settling around the end, can pass for the way there.
+        The layout and not the frames say where the goal is. Each place is projected onto the line between both.
+        Only those within TRAVEL of it count, and only until the window first reaches the end of TRAVEL, so neither
+        the window still at `start`, nor its overshoot, return and settling, can pass for the way there.
+        The spring must also keep to SPRING_BUDGET from its `trigger`, in seconds, and rest at `goal`.
         """
-        seen = []
+        seen, settled = [], None
         for stamp, data in self.frame_data(span):
             place = look(data)
+            if place != goal:           # Also if it is not in view.
+                settled = None
+            elif settled is None:
+                settled = self.seconds(stamp)
             if place and (not seen or seen[-1][1] != place):
                 seen.append((self.seconds(stamp), place))
         first, last = (self.seconds(self.frames[n][0]) for n in (span[0], span[1] - 1))
         end = seen[-1][1] if seen else start
-        distance = math.dist(start, end)
-        way = [(stamp, place, sum((c - a) * (b - a) for a, b, c in zip(start, end, place)) / distance ** 2)
+        distance = math.dist(start, goal)
+        way = [(stamp, place, sum((c - a) * (b - a) for a, b, c in zip(start, goal, place)) / distance ** 2)
                for stamp, place in seen] if distance else []
         travel = [step for step in way if TRAVEL[0] <= step[2] <= TRAVEL[1]
-                  and min(math.dist(step[1], start), math.dist(step[1], end)) >= CLEAR]
-        steps = {round(part * distance) for _, _, part in travel}   # Distinct along the way, not just beside it.
+                  and min(math.dist(step[1], start), math.dist(step[1], goal)) >= CLEAR]
+        reached = next((stamp for stamp, _, part in way if part >= TRAVEL[1]), None)
+        primary = [step for step in travel if reached is None or step[0] < reached]
+        # Distinct along the way, not just beside it.
+        between, before = (len({round(part * distance) for _, _, part in steps}) for steps in (travel, primary))
         moves = sum(first <= move[0] <= last for move in self.evidence['pointer'])
+        timing = spring_timing(way, primary, reached, settled, start, goal, trigger, last)
         self.evidence['moves'][name] = {
             'from': start, 'to': end, 'start': first, 'end': last, 'pointer_moves': moves,
-            'places_between': len(steps),
+            'places_between': between, 'places_before_95': before,
             'travel': [{'seconds': stamp, 'place': place, 'percent': round(part * 100, 2)}
                        for stamp, place, part in travel],
-            'seen': seen}
+            'seen': seen, 'timing': timing}
         check(not moves, f'the pointer moved while {name} should spring by itself')
-        check(distance >= least, f'{name} went only from {start} to {end}')
-        check(len(steps) >= PLACES,
-              f'the frames show {name} at only {len(steps)} of {PLACES} places within {TRAVEL[0]:.0%} to {TRAVEL[1]:.0%} '
-              f'of its way from {start} to {end}; seen at {[place for _, place in seen]}')
+        check(math.dist(start, end) >= least, f'{name} went only from {start} to {end}')
+        for count, when in (between, ''), (before, f' before it first reached {TRAVEL[1]:.0%}'):
+            check(count >= PLACES,
+                  f'the frames show {name} at only {count} of {PLACES} places within {TRAVEL[0]:.0%} to {TRAVEL[1]:.0%} '
+                  f'of its way from {start} to {goal}{when}; seen at {[place for _, place in seen]}')
+        check(end == goal, f'{name} was last seen at {end}, not at its goal {goal}')
+        rest = timing['final_rest']
+        check(rest is not None and rest >= FINAL_REST,
+              f'the last frames do not show {name} at rest at {goal} for {FINAL_REST} s: final_rest={rest}')
+        over = [f'{part}={timing[part]} (most {most})' for part, most in SPRING_BUDGET.items()
+                if timing[part] is None or not 0 <= timing[part] <= most]
+        check(not over, f'{name} took too many seconds to spring: {", ".join(over)}')
 
     def check_type(self, name, window, box, shades):
         """Save an unscaled part of an app, and require antialiased text in it."""
@@ -484,7 +567,7 @@ class WindowTour(Twins):
             before, start = tuple(self.homes), self.mark()
             self.milestone('host: Super+T')
             with self.span() as span:
-                with self.action('chord', 'meta_l', 't'):
+                with self.action('chord', 'meta_l', 't') as event:
                     self.chord('meta_l', 't')
                 self.pause(REFLOW_SECONDS)
             self.milestone('host: tiled')
@@ -493,7 +576,7 @@ class WindowTour(Twins):
                 self.checks.append(partial(
                     self.follow, f'the {NAMES[guest]} guest',
                     lambda data, guest=guest: (self.guests_at(data) or BOTH_LOST)[guest], before[guest], span,
-                    HOST_TRAVEL))
+                    HOST_TRAVEL, event['start'], TILES[guest][:2]))
 
             after, logged = self.guests_at(self.screen()), self.viewports(0, start, host=True)
             half = SIZE[0] // 2
@@ -562,7 +645,8 @@ class WindowTour(Twins):
                            lambda place: place == add(home, SNAPS[right][:2]), seconds=12, hold=.5)
         self.milestone(f'{name}: snapped')
         self.keep(f'{NAMES[guest]}-{label.lower()}-snapped')  # Also if it is not.
-        self.checks.append(partial(self.follow, f'the {name}', look, held, span, APP_TRAVEL))
+        self.checks.append(partial(self.follow, f'the {name}', look, held, span, APP_TRAVEL, event['up'],
+                                   add(home, SNAPS[right][:2])))
 
         end, logged = look(self.screen()), self.viewports(guest, start)
         self.evidence['geometry'].append({'step': f'{name} to the {edge}', 'before': at, 'held': held, 'after': end,
@@ -593,16 +677,17 @@ class WindowTour(Twins):
             raise
         print('Recording', flush=True)
         try:
-            self.start()
-            self.play_host()
-            for guest in BOTH:
-                self.play_guest(guest)
-            with self.phase('the final view'):
-                self.glide(PARKED)
-                self.pause(1)
-                self.keep('final')
-                self.milestone('end')
-            self.finish()
+            with self.one_connection():
+                self.start()
+                self.play_host()
+                for guest in BOTH:
+                    self.play_guest(guest)
+                with self.phase('the final view'):
+                    self.glide(PARKED)
+                    self.pause(1)
+                    self.keep('final')
+                    self.milestone('end')
+                self.finish()
             check(b'[WIN-GPU] backend=software' not in self.log, 'the render worker used its software backend')
         except Exception:
             if self.recording:  # The footage ends here.
