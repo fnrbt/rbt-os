@@ -63,6 +63,8 @@ let private ioctlLog = 0x22200CL
 let private ioctlPick = 0x222010L
 [<Literal>]
 let private ioctlEnumPick = 0x222014L
+[<Literal>]
+let private ioctlChoose = 0x222018L
 
 [<Literal>]
 let private infoBytes = 88L
@@ -157,6 +159,20 @@ let private validAliasReply (alias: int64) : bool =
         i <- i + 1L
     valid && ended && last <> 0 && last <> 0x2E && last <> 0x20
 
+/// One ULONG in, one alias out. The caller's buffer is written only for a valid reply.
+let private requestAlias (frame: int64) (code: int64) (request: int64) (alias: int64) : int64 =
+    clear frame
+    ptrWrite32 (frame + frameInput) (int request)
+    let result = transact frame pickerService code 4L aliasBytes aliasBytes
+    if result <> 0L then result
+    elif not (validAliasReply (frame + frameOutput)) then badReply
+    else
+        let mutable i = 0L
+        while i < aliasMax do
+            ptrWrite16 (alias + i * 2L) (ptrRead16 (frame + frameOutput + i * 2L))
+            i <- i + 1L
+        0L
+
 let private copyText (target: int64) (text: int64) (bytes: int64) : bool =
     let mutable valid = true
     let mutable i = 0L
@@ -238,15 +254,17 @@ let corePick (frame: int64) (alias: int64) (chars: int64) (save: int64) : int64 
 [<UnmanagedCallersOnly(EntryPoint = "RbtCoreEnumPick")>]
 let coreEnumPick (frame: int64) (ordinal: int64) (alias: int64) (chars: int64) : int64 =
     if alias = 0L || ordinal < 0L || ordinal > ordinalMax || chars < aliasMax then invalidParameter
-    else
+    else requestAlias frame ioctlEnumPick ordinal alias
+
+/// The request is a ULONG, 0 open or 1 save, and the reply RBTCAP_ENUM_PICK.
+/// A null alias with no capacity sends an empty request, which no Picker may accept:
+/// the refusal tells whether it has a chooser without showing one.
+[<UnmanagedCallersOnly(EntryPoint = "RbtCoreChoose")>]
+let coreChoose (frame: int64) (save: int64) (alias: int64) (chars: int64) : int64 =
+    if save <> 0L && save <> 1L then invalidParameter
+    elif alias = 0L && chars = 0L then
         clear frame
-        ptrWrite32 (frame + frameInput) (int ordinal)
-        let result = transact frame pickerService ioctlEnumPick 4L aliasBytes aliasBytes
-        if result <> 0L then result
-        elif not (validAliasReply (frame + frameOutput)) then badReply
-        else
-            let mutable i = 0L
-            while i < aliasMax do
-                ptrWrite16 (alias + i * 2L) (ptrRead16 (frame + frameOutput + i * 2L))
-                i <- i + 1L
-            0L
+        let result = transact frame pickerService ioctlChoose 0L 0L 0L
+        if result = 0L then badReply else result
+    elif alias = 0L || chars < aliasMax then invalidParameter
+    else requestAlias frame ioctlChoose save alias

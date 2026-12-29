@@ -78,7 +78,7 @@ exports=$(awk '
     }
     END { for (ordinal in address) if (!(ordinal in named)) print "#" ordinal }
 ' pe.txt | sort | xargs)
-[[ $exports == 'RbtClock RbtEnumPick RbtInfo RbtLog RbtPick' ]] || fail "unexpected exports: $exports"
+[[ $exports == 'RbtChoose RbtClock RbtEnumPick RbtInfo RbtLog RbtPick' ]] || fail "unexpected exports: $exports"
 
 mv -f rbtcap.dll librbtcap.a "$out/"
 sha256sum "$out/rbtcap.dll" "$out/librbtcap.a"

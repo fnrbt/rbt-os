@@ -1,5 +1,6 @@
 LIBRARY rbtcap.dll
 EXPORTS
+    RbtChoose
     RbtClock
     RbtEnumPick
     RbtInfo

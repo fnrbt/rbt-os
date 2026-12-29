@@ -1,6 +1,7 @@
 /* Win64 consumer test for the capability client and file dialogs, launched by rbtlogon.
  * The kernel pregrants notes.txt (writable, "hello") and public.txt (read-only,
- * "read"). Entry is CapMain, with no CRT. The last log line is either
+ * "read"), and answers this program's first file dialogs from a fixed sequence in
+ * place of a chooser (decisions[] in rbtcap.c). Entry is CapMain, with no CRT. The last log line is either
  * "RBT captest PASS" or "RBT captest FAIL <step> <status>". */
 #include <windows.h>
 #include <commdlg.h>
@@ -290,6 +291,104 @@ static void test_file_title(void)
     check("file-title-size", result == 10, result); /* "notes.txt" and its NUL */
 }
 
+/* The aliases and contents are those of decisions[] in rbtcap.c. */
+#define BROKER_OPEN L"rbt-3f9c51e7.dat"
+#define BROKER_SAVE L"rbt-a82d06b4.dat"
+#define BROKER_SAVE_MAX 64
+#define SIBLING L"P:\\sibling.txt"
+#define SIBLING_DIRECT L"\\\\.\\RbtPowerbox\\sibling.txt"
+
+/* Ask without a hook. The caller's name must have no influence on the answer. */
+static BOOL broker(const WCHAR *caller, BOOL save)
+{
+    volatile WCHAR *to = path_w; /* volatile: no CRT to supply a string copy */
+    prepare(NULL, 0);
+    ofn_w.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR;
+    ofn_w.lpfnHook = NULL;
+    while ((*to++ = *caller++) != 0)
+        ;
+    return save ? GetSaveFileNameW(&ofn_w) : GetOpenFileNameW(&ofn_w);
+}
+
+static void check_broker_refused(const char *step, BOOL ok, DWORD expected, const WCHAR *caller)
+{
+    DWORD error = CommDlgExtendedError();
+    check(step, !ok && error == expected, error);
+    check(step, same_w(path_w, caller), 0);
+    check_denied(step, L"P:\\" BROKER_SAVE, GENERIC_READ);
+}
+
+static void check_broker_chose(const char *step, BOOL ok, const WCHAR *path)
+{
+    check(step, ok, CommDlgExtendedError());
+    check(step, same_w(path_w, path) && same_w(title_w, path + 3), 0);
+    check(step, ofn_w.nFileOffset == 3, ofn_w.nFileOffset);
+}
+
+/* A hook cannot veto a chooser, so it is refused without running or using up an answer. */
+static void check_broker_hook(const char *step, BOOL save)
+{
+    BOOL ok;
+    DWORD error;
+    prepare(L"notes", IDOK);
+    ok = save ? GetSaveFileNameW(&ofn_w) : GetOpenFileNameW(&ofn_w);
+    error = CommDlgExtendedError();
+    check(step, !ok && error == CDERR_DIALOGFAILURE, error);
+    check(step, !run.init && !run.done && !run.fileok, run.init);
+}
+
+/* Must precede every other dialog: those need the sequence to be used up. */
+static void test_broker(void)
+{
+    HANDLE file;
+    DWORD error;
+    BOOL ok;
+
+    check_denied("broker-open-before", L"P:\\" BROKER_OPEN, GENERIC_READ);
+    check_denied("broker-save-before", L"P:\\" BROKER_SAVE, GENERIC_READ);
+
+    check_broker_hook("broker-hook-open", FALSE);
+    ok = broker(L"P:\\" BROKER_OPEN, FALSE);
+    check_broker_refused("broker-cancel", ok, 0, L"P:\\" BROKER_OPEN);
+    check_denied("broker-cancel-open", L"P:\\" BROKER_OPEN, GENERIC_READ);
+
+    check_broker_hook("broker-hook-save", TRUE);
+    ok = broker(L"P:\\" BROKER_SAVE, TRUE);
+    check_broker_refused("broker-failure", ok, CDERR_DIALOGFAILURE, L"P:\\" BROKER_SAVE);
+    check_denied("broker-failure-open", L"P:\\" BROKER_OPEN, GENERIC_READ);
+
+    ok = broker(SIBLING, FALSE);
+    check_broker_chose("broker-open", ok, L"P:\\" BROKER_OPEN);
+    check_contents("broker-open-read",
+                   CreateFileW(path_w, GENERIC_READ, SHARE, NULL, OPEN_EXISTING, 0, NULL),
+                   "broker open", 11);
+    check_denied("broker-open-write", path_w, GENERIC_WRITE);
+
+    /* The next answer is for a save, so another open must neither get nor spend it. */
+    ok = broker(L"P:\\" BROKER_SAVE, FALSE);
+    check_broker_refused("broker-replay", ok, CDERR_DIALOGFAILURE, L"P:\\" BROKER_SAVE);
+
+    ok = broker(SIBLING_DIRECT, TRUE);
+    check_broker_chose("broker-save", ok, L"P:\\" BROKER_SAVE);
+    check_contents("broker-save-empty",
+                   CreateFileW(path_w, GENERIC_READ, SHARE, NULL, OPEN_EXISTING, 0, NULL), "", 0);
+    write_truncate("broker-save-write",
+                   CreateFileW(path_w, GENERIC_READ | GENERIC_WRITE, SHARE, NULL, OPEN_EXISTING, 0, NULL),
+                   "broker saved", 12, 6);
+    file = CreateFileW(path_w, GENERIC_READ | GENERIC_WRITE, SHARE, NULL, OPEN_EXISTING, 0, NULL);
+    check("broker-save-bound", file != INVALID_HANDLE_VALUE, GetLastError());
+    SetFilePointer(file, BROKER_SAVE_MAX + 1, NULL, FILE_BEGIN);
+    ok = SetEndOfFile(file);
+    error = GetLastError();
+    check("broker-save-bound", !ok && error == ERROR_DISK_FULL, error);
+    CloseHandle(file);
+    check_contents("broker-save-read",
+                   CreateFileW(path_w, GENERIC_READ, SHARE, NULL, OPEN_EXISTING, 0, NULL), "broker", 6);
+
+    check_denied("broker-caller-name", SIBLING, GENERIC_READ);
+    check_denied("broker-caller-direct", SIBLING_DIRECT, GENERIC_READ);
+}
+
 static void test_dialog_open(void)
 {
     BOOL ok;
@@ -418,6 +517,7 @@ VOID WINAPI CapMain(void)
     test_capabilities();
     test_files();
     test_file_title();
+    test_broker();
     test_dialog_open();
     test_dialog_errors();
     test_dialog_template();

@@ -10,9 +10,11 @@
  *
  * RBT_CAPDLLS adds the desktop picker: admitted executables receive private
  * grants when their process is created, P: names the Powerbox, and Powerbox
- * files answer the Win32 file calls. The picker selects an existing grant; no
- * request path ever creates one. In that build FsContext2 also carries the
- * open's rights in its upper half, and FsContext is a real FCB header. */
+ * files answer the Win32 file calls. The picker selects an existing grant. The
+ * only request that creates one is IOCTL_RBTCAP_CHOOSE on captest.exe's Picker,
+ * which plays back a fixed test sequence (cap_choose); every other Picker has no
+ * chooser. In that build FsContext2 also carries the open's rights in its upper
+ * half, and FsContext is a real FCB header. */
 #include <ntoskrnl.h>
 #include "rbtcap.h"
 #ifdef RBT_CAPDLLS
@@ -36,6 +38,9 @@ typedef struct _RBTCAP_GRANT {
     PEPROCESS Owner;
     WCHAR Service[RBTCAP_SERVICE_MAX];
     ULONG AllowedIoctlMask;
+#ifdef RBT_CAPDLLS
+    ULONG Decision; /* One-based next entry of decisions[]; 0 is no chooser. */
+#endif
     BOOLEAN Revoked;
     BOOLEAN Active;
 } RBTCAP_GRANT;
@@ -176,6 +181,9 @@ static VOID revoke_cap_locked(RBTCAP_GRANT *slot)
     slot->Active = FALSE;
     slot->Owner = NULL;
     slot->AllowedIoctlMask = 0;
+#ifdef RBT_CAPDLLS
+    slot->Decision = 0;
+#endif
     slot->Service[0] = L'\0';
 }
 
@@ -370,6 +378,53 @@ static NTSTATUS cap_enum_pick(PIRP irp, ULONG inLen, ULONG outLen)
     }
     return STATUS_NO_MORE_ENTRIES;
 }
+
+/* Test fixture, not a chooser: the answers captest.exe gets, in order, each once.
+ * captest.c repeats the aliases and contents. */
+static const struct {
+    ULONG Save;
+    NTSTATUS Refusal; /* Used when there is no alias to grant. */
+    PCWSTR Alias;
+    PCSTR Data;
+    ULONG Size, Capacity;
+    BOOLEAN Writable;
+} decisions[] = {
+    { 0, STATUS_CANCELLED, NULL, NULL, 0, 0, FALSE },
+    { 1, STATUS_ACCESS_DENIED, NULL, NULL, 0, 0, FALSE },
+    { 0, STATUS_SUCCESS, L"rbt-3f9c51e7.dat", "broker open", 11, 11, FALSE },
+    { 1, STATUS_SUCCESS, L"rbt-a82d06b4.dat", NULL, 0, 64, TRUE },
+};
+
+/* cap_ioctl has checked the owner and the right, and capLock is held. A request
+ * that is malformed or in the wrong mode leaves the sequence where it was. */
+static NTSTATUS cap_choose(RBTCAP_GRANT *grant, PIRP irp, ULONG inLen, ULONG outLen)
+{
+    PVOID buf = irp->AssociatedIrp.SystemBuffer;
+    if (!grant->Decision) return STATUS_INVALID_DEVICE_REQUEST;
+    if (!buf || inLen != sizeof(ULONG) || outLen != sizeof(RBTCAP_ENUM_PICK))
+        return STATUS_INVALID_PARAMETER;
+    ULONG save = *(PULONG)buf; /* The reply shares this buffer. */
+    if (save > 1) return STATUS_INVALID_PARAMETER;
+
+    ULONG i = grant->Decision - 1;
+    if (save != decisions[i].Save) return STATUS_ACCESS_DENIED;
+    /* Spent from here on, even if the grant below fails. */
+    grant->Decision = i + 1 < RTL_NUMBER_OF(decisions) ? i + 2 : 0;
+    if (!decisions[i].Alias) return decisions[i].Refusal;
+
+    UNICODE_STRING alias;
+    ULONG id;
+    RtlInitUnicodeString(&alias, decisions[i].Alias);
+    if (find_powerbox_locked(grant->Owner, &alias)) return STATUS_OBJECT_NAME_COLLISION;
+    NTSTATUS status = RbtPowerboxGrant(grant->Owner, decisions[i].Alias, decisions[i].Data,
+                                       decisions[i].Size, decisions[i].Capacity,
+                                       decisions[i].Writable, &id);
+    if (!NT_SUCCESS(status)) return status;
+    /* Still locked, so the new slot is live. Its alias is zero padded. */
+    RtlCopyMemory(buf, lookup_powerbox_active(id)->Alias, sizeof(RBTCAP_ENUM_PICK));
+    irp->IoStatus.Information = sizeof(RBTCAP_ENUM_PICK);
+    return STATUS_SUCCESS;
+}
 #endif
 
 static NTSTATUS cap_create(PIO_STACK_LOCATION stack, PULONG_PTR info)
@@ -460,6 +515,9 @@ static NTSTATUS cap_ioctl(PIRP irp, PIO_STACK_LOCATION stack)
     case IOCTL_RBTCAP_ENUM_PICK:
         if (!(slot->AllowedIoctlMask & RBTCAP_BIT_PICK)) return STATUS_ACCESS_DENIED;
         return cap_enum_pick(irp, inLen, outLen);
+    case IOCTL_RBTCAP_CHOOSE:
+        if (!(slot->AllowedIoctlMask & RBTCAP_BIT_PICK)) return STATUS_ACCESS_DENIED;
+        return cap_choose(slot, irp, inLen, outLen);
 #endif
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
@@ -972,13 +1030,14 @@ static VOID sweep_launches(VOID)
 
 /* Identity is the image section's file in the immutable boot catalog, not the
  * command line, the PEB or the truncated EPROCESS name. */
-static BOOLEAN is_picker_client(PEPROCESS process)
+static BOOLEAN is_picker_client(PEPROCESS process, PBOOLEAN fixture)
 {
     static const UNICODE_STRING clients[] = {
-        RTL_CONSTANT_STRING(L"captest.exe"),
+        RTL_CONSTANT_STRING(L"captest.exe"), /* First: the only one with the fixture. */
         RTL_CONSTANT_STRING(L"notepad.exe"),
     };
     BOOLEAN admitted = FALSE;
+    *fixture = FALSE;
     if (!ExAcquireRundownProtection(&process->RundownProtect)) return FALSE;
     PSECTION section = process->SectionObject;
     if (section && section->u.Flags.Image) {
@@ -987,15 +1046,18 @@ static BOOLEAN is_picker_client(PEPROCESS process)
         if (image) {
             UNICODE_STRING name;
             RtlInitUnicodeString(&name, image->Name);
-            for (ULONG i = 0; i < RTL_NUMBER_OF(clients); ++i)
-                if (RtlEqualUnicodeString(&name, &clients[i], TRUE)) admitted = TRUE;
+            for (ULONG i = 0; i < RTL_NUMBER_OF(clients); ++i) {
+                if (!RtlEqualUnicodeString(&name, &clients[i], TRUE)) continue;
+                admitted = TRUE;
+                *fixture = i == 0;
+            }
         }
     }
     ExReleaseRundownProtection(&process->RundownProtect);
     return admitted;
 }
 
-static VOID grant_launch(PEPROCESS process)
+static VOID grant_launch(PEPROCESS process, BOOLEAN fixture)
 {
     static const CHAR notes[] = "hello", public[] = "read";
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1013,7 +1075,11 @@ static VOID grant_launch(PEPROCESS process)
     if (!NT_SUCCESS(status)) {
         ObDereferenceObject(process);
     } else {
+        /* One hold, so this Picker is never visible without its sequence. */
+        cap_acquire();
         status = RbtCapGrant(process, L"Picker", RBTCAP_BIT_PICK, &id);
+        if (NT_SUCCESS(status) && fixture) lookup_cap_grant_active(id)->Decision = 1;
+        cap_release();
         if (NT_SUCCESS(status))
             status = RbtCapGrant(process, L"Clock", RBTCAP_BIT_INFO | RBTCAP_BIT_CLOCK, &id);
         if (NT_SUCCESS(status))
@@ -1042,8 +1108,9 @@ static VOID NTAPI launch_notify(HANDLE parent, HANDLE id, BOOLEAN create)
     if (!create) {
         retire_launch(process);
     } else {
+        BOOLEAN fixture;
         sweep_launches();
-        if (is_picker_client(process)) grant_launch(process);
+        if (is_picker_client(process, &fixture)) grant_launch(process, fixture);
     }
     ObDereferenceObject(process);
 }
@@ -1251,6 +1318,56 @@ static NTSTATUS pick(HANDLE picker, ULONG save, PCWSTR alias, ULONG length, PULO
                                  &request, length, id, sizeof(*id));
 }
 
+static NTSTATUS choose(HANDLE picker, ULONG save, ULONG inLen, ULONG outLen)
+{
+    ULONG request[2] = { save, 0 };
+    RBTCAP_ENUM_PICK reply;
+    IO_STATUS_BLOCK iosb;
+    return ZwDeviceIoControlFile(picker, NULL, NULL, NULL, &iosb, IOCTL_RBTCAP_CHOOSE,
+                                 inLen ? request : NULL, inLen, outLen ? &reply : NULL, outLen);
+}
+
+/* An ordinary Picker has no chooser, however it is asked and however often, and
+ * asking makes no grant: public.txt remains the caller's only one. */
+static BOOLEAN prove_no_chooser(HANDLE picker)
+{
+    static const struct { ULONG Save, In, Out; } requests[] = {
+        { 0, 0, 0 }, { 0, 3, 128 }, { 0, 8, 128 }, { 0, 4, 127 }, { 2, 4, 128 },
+        { 0, 4, 128 }, { 0, 4, 128 }, { 1, 4, 128 }, { 1, 4, 128 },
+    };
+    ULONG ordinal = 1;
+    RBTCAP_ENUM_PICK reply;
+    IO_STATUS_BLOCK iosb;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(requests); ++i)
+        if (!cap_expect("choose without chooser",
+                        choose(picker, requests[i].Save, requests[i].In, requests[i].Out),
+                        STATUS_INVALID_DEVICE_REQUEST)) return FALSE;
+    return cap_expect("choose made no grant",
+                      ZwDeviceIoControlFile(picker, NULL, NULL, NULL, &iosb, IOCTL_RBTCAP_ENUM_PICK,
+                                            &ordinal, sizeof(ordinal), &reply, sizeof(reply)),
+                      STATUS_NO_MORE_ENTRIES);
+}
+
+/* Give the grant behind an open handle to another holder. It only loses authority
+ * here, and is still revoked by id. The owner is compared, never dereferenced. */
+static BOOLEAN prove_foreign_picker(HANDLE picker, ULONG id)
+{
+    HANDLE again = NULL;
+    cap_acquire();
+    RBTCAP_GRANT *slot = lookup_cap_grant_active(id);
+    if (slot) slot->Owner = (PEPROCESS)(ULONG_PTR)0x1000;
+    cap_release();
+    BOOLEAN ok = slot &&
+        cap_expect("cross-holder choose", choose(picker, 0, 4, 128), STATUS_ACCESS_DENIED) &&
+        cap_expect("cross-holder choose save", choose(picker, 1, 4, 128), STATUS_ACCESS_DENIED) &&
+        cap_expect("cross-holder empty choose", choose(picker, 0, 0, 0), STATUS_ACCESS_DENIED) &&
+        cap_expect("cross-holder Picker open", open_dev_path(L"\\Device\\RbtCap\\Picker",
+                                                             GENERIC_READ | SYNCHRONIZE, &again),
+                   STATUS_ACCESS_DENIED);
+    if (again) ZwClose(again);
+    return ok;
+}
+
 static BOOLEAN prove_picker(PEPROCESS self)
 {
     ULONG picker = 0, grant = 0, id;
@@ -1274,6 +1391,7 @@ static BOOLEAN prove_picker(PEPROCESS self)
         cap_expect("pick unterminated", pick(dialog, 0, NULL, full, &id), STATUS_OBJECT_NAME_INVALID) &&
         cap_expect("pick bad mode", pick(dialog, 2, L"public.txt", full, &id), STATUS_INVALID_PARAMETER) &&
         cap_expect("pick short", pick(dialog, 0, L"public.txt", full - 1, &id), STATUS_INVALID_PARAMETER) &&
+        prove_no_chooser(dialog) &&
         cap_expect("open public.txt", open_dev_path(L"\\Device\\RbtPowerbox\\public.txt",
                                                     GENERIC_READ | SYNCHRONIZE, &file), STATUS_SUCCESS) &&
         cap_expect("query size", ZwQueryInformationFile(file, &iosb, &info, sizeof(info),
@@ -1284,7 +1402,8 @@ static BOOLEAN prove_picker(PEPROCESS self)
         cap_expect("revoke public.txt", RbtPowerboxRevoke(grant), STATUS_SUCCESS) &&
         cap_expect("query revoked", ZwQueryInformationFile(file, &iosb, &info, sizeof(info),
                                                            FileStandardInformation), STATUS_ACCESS_DENIED) &&
-        cap_expect("pick revoked", pick(dialog, 0, L"public.txt", full, &id), STATUS_ACCESS_DENIED);
+        cap_expect("pick revoked", pick(dialog, 0, L"public.txt", full, &id), STATUS_ACCESS_DENIED) &&
+        prove_foreign_picker(dialog, picker); /* Last: the grant does not come back. */
 
     if (file) ZwClose(file);
     if (dialog) ZwClose(dialog);

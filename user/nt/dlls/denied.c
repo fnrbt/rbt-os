@@ -141,6 +141,31 @@ static void test_enum_pick(void)
     require(128, untouched(output, sizeof(output)));
 }
 
+static void test_choose(void)
+{
+    WCHAR output[67]; /* As in test_enum_pick. */
+    WCHAR *alias = &output[1];
+    fill(output, sizeof(output));
+
+    require(43, RbtChoose(2, alias, 64) == BAD_PARAMETER);
+    require(44, RbtChoose(-1, alias, 64) == BAD_PARAMETER);
+    require(45, RbtChoose(1LL << 32, alias, 64) == BAD_PARAMETER);
+    require(46, RbtChoose(2, NULL, 0) == BAD_PARAMETER);
+    require(47, RbtChoose(0, NULL, 64) == BAD_PARAMETER);
+    require(48, RbtChoose(0, NULL, 1LL << 32) == BAD_PARAMETER);
+    require(49, RbtChoose(0, alias, 0) == BAD_PARAMETER);
+    require(91, RbtChoose(0, alias, -1) == BAD_PARAMETER);
+    require(92, RbtChoose(1, alias, 63) == BAD_PARAMETER);
+    require(93, RbtChoose(0, alias, 64 - (1LL << 32)) == BAD_PARAMETER);
+    require(94, untouched(output, sizeof(output)));
+
+    require(95, refused(RbtChoose(0, alias, 64)));
+    require(96, refused(RbtChoose(1, alias, 64)));
+    require(97, refused(RbtChoose(0, alias, 65)));
+    require(98, refused(RbtChoose(0, NULL, 0))); /* the query for a chooser */
+    require(99, untouched(output, sizeof(output)));
+}
+
 void WINAPI entry(void)
 {
     static const char pass[] = "rbtcap denied: all checks passed\n";
@@ -150,6 +175,7 @@ void WINAPI entry(void)
     test_log();
     test_pick();
     test_enum_pick();
+    test_choose();
     require(90, WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), pass, sizeof(pass) - 1, &written, NULL) &&
                 written == sizeof(pass) - 1);
     ExitProcess(0);

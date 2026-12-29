@@ -1,11 +1,17 @@
 /* Powerbox GetOpenFileName/GetSaveFileName, compiled into the ReactOS comdlg32.
  *
- * The dialog offers aliases the process already holds and returns P:\alias. It
- * never touches the ambient file system and never creates a grant: RbtPick asks
- * the kernel about one bare alias, and the kernel checks again on every open.
+ * RbtChoose has the host show its own chooser. The host makes the grant once the
+ * user approves, and the result is P:\alias. No path, name or filter of the
+ * caller's is sent, and application hooks and templates are refused: they could
+ * neither customize that chooser nor veto a grant already made.
+ *
+ * A Picker without a chooser gets the dialog below instead. It offers aliases the
+ * process already holds and never creates a grant: RbtPick asks the kernel about
+ * one bare alias. Neither way touches the ambient file system, and the kernel
+ * checks again on every open.
  *
  * This code shares a process with its caller, so it is user interface, not a
- * boundary. Application hooks run only between broker calls. A selection is
+ * boundary. The dialog's hooks run only between broker calls. A selection is
  * copied before any hook or message box runs, and is checked again and written
  * again after the last hook has returned. */
 #include "precomp.h"
@@ -29,6 +35,8 @@
 #define PB_TEMPLATE     (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE)
 
 #define PB_NO_MORE      0x8000001Au     /* STATUS_NO_MORE_ENTRIES */
+#define PB_NO_CHOOSER   0xC0000010u     /* STATUS_INVALID_DEVICE_REQUEST */
+#define PB_CANCELLED    0xC0000120u     /* STATUS_CANCELLED */
 
 typedef struct
 {
@@ -360,6 +368,19 @@ static DWORD pb_publish(PICKER *s)
     return 0;
 }
 
+static void pb_result_flags(PICKER *s, BOOL readonly)
+{
+    OPENFILENAMEW *ofn = s->ofn;
+    ofn->Flags &= ~(OFN_READONLY | OFN_NOREADONLYRETURN | OFN_EXTENSIONDIFFERENT);
+    if (readonly) ofn->Flags |= OFN_READONLY;
+    if (s->defext && s->count == 1)
+    {
+        const WCHAR *dot = wcsrchr(s->names[0], '.'), *ext = s->defext;
+        while (*ext == '.') ext++;
+        if (lstrcmpiW(dot ? dot + 1 : L"", ext)) ofn->Flags |= OFN_EXTENSIONDIFFERENT;
+    }
+}
+
 /* Keep the caller's description and replace the pattern after it. */
 static void pb_save_custom(PICKER *s)
 {
@@ -505,14 +526,7 @@ static void pb_try_accept(PICKER *s)
         }
     }
 
-    ofn->Flags &= ~(OFN_READONLY | OFN_NOREADONLYRETURN | OFN_EXTENSIONDIFFERENT);
-    if (IsDlgButtonChecked(s->dlg, chx1) == BST_CHECKED) ofn->Flags |= OFN_READONLY;
-    if (s->defext && s->count == 1)
-    {
-        const WCHAR *dot = wcsrchr(s->names[0], '.'), *ext = s->defext;
-        while (*ext == '.') ext++;
-        if (lstrcmpiW(dot ? dot + 1 : L"", ext)) ofn->Flags |= OFN_EXTENSIONDIFFERENT;
-    }
+    pb_result_flags(s, IsDlgButtonChecked(s->dlg, chx1) == BST_CHECKED);
     if ((error = pb_publish(s)))
     {
         pb_finish(s, FALSE, error);
@@ -946,7 +960,7 @@ static INT_PTR CALLBACK pb_dialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 /* ---- Entry ---- */
 
 /* Put the last component of the caller's initial name in s->edit. It is only a
- * suggestion and is checked like typed text. */
+ * suggestion for pb_show, checked like typed text, and is never sent to a chooser. */
 static DWORD pb_initial_name(PICKER *s)
 {
     const OPENFILENAMEW *ofn = s->ofn;
@@ -995,6 +1009,7 @@ static DWORD pb_copy_inputs(PICKER *s)
     return pb_initial_name(s);
 }
 
+/* The dialog over existing grants, for a Picker without a chooser. */
 static BOOL pb_show(PICKER *s)
 {
     OPENFILENAMEW *ofn = s->ofn;
@@ -1025,6 +1040,29 @@ static BOOL pb_show(PICKER *s)
     }
     pb_save_custom(s);
     return TRUE;
+}
+
+/* One request, never repeated. A caller with a hook or template only queries for
+ * a chooser, so that refusing it cannot follow an approval. */
+static BOOL pb_choose(PICKER *s)
+{
+    OPENFILENAMEW *ofn = s->ofn;
+    const BOOL custom = s->hook || (ofn->Flags & PB_TEMPLATE);
+    const ULONG status = (ULONG)(custom ? RbtChoose(s->save ? 1 : 0, NULL, 0)
+                                        : RbtChoose(s->save ? 1 : 0, s->names[0], PB_ALIAS_MAX));
+
+    if (status == PB_NO_CHOOSER) return pb_show(s);
+    if (!custom && status == PB_CANCELLED) return FALSE;
+    if (custom || status)
+    {
+        s->error = CDERR_DIALOGFAILURE;
+        return FALSE;
+    }
+    s->count = 1;
+    pb_result_flags(s, FALSE);
+    s->error = pb_publish(s);
+    if (s->error && s->error != FNERR_BUFFERTOOSMALL) pb_empty(s, ofn->lpstrFile, ofn->nMaxFile);
+    return !s->error;
 }
 
 static BOOL pb_run(OPENFILENAMEW *ofn, BOOL ansi, BOOL save)
@@ -1065,7 +1103,7 @@ static BOOL pb_run(OPENFILENAMEW *ofn, BOOL ansi, BOOL save)
     if (!save && (ofn->Flags & OFN_FILEMUSTEXIST)) ofn->Flags |= OFN_PATHMUSTEXIST;
 
     s->error = pb_copy_inputs(s);
-    if (!s->error) ok = pb_show(s);
+    if (!s->error) ok = pb_choose(s);
     error = ok ? 0 : s->error;
     heap_free(s->filters);
     heap_free(s->custom);

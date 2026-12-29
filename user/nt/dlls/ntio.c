@@ -55,6 +55,7 @@ _Static_assert(IOCTL_RBTCAP_PICK == 0x222010 && sizeof(RBTCAP_PICK) == 132 &&
                offsetof(RBTCAP_PICK, Alias) == 4, "picker wire format");
 _Static_assert(IOCTL_RBTCAP_ENUM_PICK == 0x222014 && sizeof(RBTCAP_ENUM_PICK) == 128 &&
                sizeof(RBTCAP_ENUM_PICK) <= sizeof(((FRAME *)0)->Output), "enumeration wire format");
+_Static_assert(IOCTL_RBTCAP_CHOOSE == 0x222018, "chooser wire format");
 _Static_assert(sizeof(RBTCAP_CLIENT_INFO) == 88 && offsetof(RBTCAP_CLIENT_INFO, OwnerPid) == 8 &&
                offsetof(RBTCAP_CLIENT_INFO, AllowedIoctlMask) == 16 &&
                offsetof(RBTCAP_CLIENT_INFO, Service) == 20, "info wire format");
@@ -66,6 +67,7 @@ LONGLONG WINAPI RbtCoreInfo(LONGLONG frame, LONGLONG info, LONGLONG bytes);
 LONGLONG WINAPI RbtCoreLog(LONGLONG frame, LONGLONG text, LONGLONG bytes);
 LONGLONG WINAPI RbtCorePick(LONGLONG frame, LONGLONG alias, LONGLONG chars, LONGLONG save);
 LONGLONG WINAPI RbtCoreEnumPick(LONGLONG frame, LONGLONG ordinal, LONGLONG alias, LONGLONG chars);
+LONGLONG WINAPI RbtCoreChoose(LONGLONG frame, LONGLONG save, LONGLONG alias, LONGLONG chars);
 
 LONGLONG WINAPI RbtIoOpen(LONGLONG frame, LONGLONG service);
 LONGLONG WINAPI RbtIoControl(LONGLONG frame, LONGLONG code, LONGLONG inputBytes, LONGLONG outputBytes);
@@ -147,4 +149,10 @@ LONGLONG WINAPI RbtEnumPick(LONGLONG ordinal, WCHAR *alias, LONGLONG chars)
 {
     FRAME frame;
     return RbtCoreEnumPick((LONGLONG)&frame, ordinal, (LONGLONG)alias, chars);
+}
+
+LONGLONG WINAPI RbtChoose(LONGLONG save, WCHAR *alias, LONGLONG chars)
+{
+    FRAME frame;
+    return RbtCoreChoose((LONGLONG)&frame, save, (LONGLONG)alias, chars);
 }
