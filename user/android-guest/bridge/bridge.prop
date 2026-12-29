@@ -1,0 +1,23 @@
+# Opt-in Teto ARM64 NativeBridge for the dedicated Android 13 x86_64 Waydroid guest.
+# Scope: named JNI tests only; not a claim of general application compatibility.
+#
+# MODIFICATION NOTICE: the accompanying upstream binaries have been modified.
+# Teto here is an Android 17 build, not a native Android 13 release.
+#  - Teto ARM64 linker64: five bytes changed to adapt TLS use to Android 13.
+#  - Teto x86_64 libraries: DT_NEEDED libc++.so changed to libcxx.so.
+#  - LLVM/AOSP libc++.so: DT_SONAME changed to libcxx.so, and file renamed to match.
+# Exact offsets and source pins: scripts/waydroid_bridge.py
+# Teto (Apache-2.0; see LICENSE, NOTICE): https://github.com/denialwm/teto
+#   Build: https://denialwm.github.io/droidloom/teto/
+# LLVM libc++ (Apache-2.0 WITH LLVM-exception; see NOTICE.llvm):
+#   https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/29182889399818f97baa65ea238c80e8117981eb/clang-r596125/
+# Adaptation credit (Apache-2.0):
+#   https://github.com/YuryenUcahh/teto-waydroid-a13/tree/eaf38b9768d551c8172f9cd05bcbd18fdcf65c43
+ro.enable.native.bridge.exec64=0
+ro.product.cpu.abilist=x86_64,arm64-v8a,x86
+ro.product.cpu.abilist32=x86
+ro.product.cpu.abilist64=x86_64,arm64-v8a
+ro.dalvik.vm.native.bridge=libberberis_arm64.so
+ro.enable.native.bridge.exec=0
+ro.dalvik.vm.isa.arm64=x86_64
+ro.berberis.flags=android-mmap-noreserve
