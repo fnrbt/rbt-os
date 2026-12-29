@@ -23,6 +23,8 @@ type private Session =
       mutable Restyled: bool
       // Last theme seen, to ignore commits that change nothing.
       mutable Spec: string
+      // UI typefaces offered before Start.
+      Faces: GuestFaces.Receiver
       Commands: ResizeArray<int64> }
 
 let private readStats page : Services.Stats =
@@ -105,10 +107,11 @@ let private updateWindows desktop page =
         offset <- next
     Render.updateWindows desktop.Shell (kRd32 page 0<bytes>) windows
 
-// The moving heap is sized for Home's largest desktop, independent of any
-// larger physical scanout. Renderer uint32[] elements occupy a word each.
+// The moving heap bounds the desktop's area, independent of any larger physical
+// scanout. Renderer uint32[] elements occupy a word each.
 let private fits width height stride =
-    width > 0 && height > 0 && int64 width * int64 height <= 1024L * 768L &&
+    width > 0 && height > 0 &&
+    int64 width * int64 height <= int64 MaxViewportWidth * int64 MaxViewportHeight &&
     int64 stride >= int64 width * 4L && int64 height * int64 stride <= int64 MaxFrameBytes
 
 let private blank width height = Framebuffer.ofArray (Array.zeroCreate<uint32> (width * height)) width height
@@ -120,7 +123,9 @@ let private start session page =
     else
         session.Now <- kRd64 page 8<bytes>
         session.Stats <- readStats page
-        Wisp.Layout.Font.install (NotoSans.regular ()) (NotoSans.bold ())
+        match GuestFaces.take session.Faces with
+        | Some (regular, bold) -> Wisp.Layout.Font.install regular bold
+        | None -> Wisp.Layout.Font.install (NotoSans.regular ()) (NotoSans.bold ())
         Services.install (fun () -> session.Now) (fun () -> session.Stats) "rbt-os"
         Panel.setLayout "full" "top-left"
         SystemState.Resolution.Value <- width, height
@@ -184,12 +189,16 @@ let private dispatch session desktop op word =
     | IsAnimating -> Panel.isAnimating () |> result
     | ReadAppearance -> readAppearance (kptrOf (payload word))
     | ToggleAppearance -> Render.toggleAppearance shell; 1L
-    | Dispose -> Render.disposeDesktop shell; session.Desktop <- None; 1L
+    | Dispose ->
+        Render.disposeDesktop shell
+        session.Desktop <- None
+        Panel.setWallClock true
+        1L
     | _ -> 0L
 
 let create () =
     let session =
-        { Desktop = None; Now = 0L; Repaint = false; Commands = ResizeArray<int64>()
+        { Desktop = None; Now = 0L; Repaint = false; Commands = ResizeArray<int64>(); Faces = GuestFaces.create ()
           Activated = false; Restyled = false; Spec = Theme.appearanceSpec (Theme.currentAppearance ())
           Stats = { CpuUsage = 0.0; Uptime = 0L; MemUsed = 0L; MemTotal = 0L } }
     Theme.onChanged <- fun _ -> appearanceChanged session
@@ -201,11 +210,19 @@ let create () =
                 let command = session.Commands.[0]
                 session.Commands.RemoveAt 0
                 command
+        elif op = SupportsViewport then
+            // A pure query: it leaves any pending notification for the next reply.
+            result (session.Desktop.IsNone && validViewport (payload word))
         else
             session.Activated <- op = Press || op = Release || op = Scroll || op = Key
             let value =
                 if op = Start then start session (kptrOf (payload word))
                 elif op = SetAppearance then setAppearance (kptrOf (payload word))
+                elif op = Face && session.Desktop.IsNone then
+                    int64 (GuestFaces.receive session.Faces (kptrOf (payload word)))
+                elif op = NoWallClock && session.Desktop.IsNone then
+                    Panel.setWallClock false
+                    1L
                 else
                     match session.Desktop with
                     | Some desktop -> dispatch session desktop op word

@@ -64,7 +64,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
         Option.iter captureClosePorts capture
 
 // This profile has no render worker, so it never asks for lanes.
-let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guestGrant guest0 guest1 mixed presentation (_startWorker: int -> Render.Port[]) _renderEnv _appFile (extra: GpuServerPort[]) _uiRegFont _uiBoldFont _uiWm2TitleFont _uiMenuFont (themeName: string) =
+let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guestGrant guest0 guest1 mixed presentation (_startWorker: int -> Render.Port[]) (_readScene: unit -> byte[]) _renderEnv _appFile (extra: GpuServerPort[]) _uiRegFont _uiBoldFont _uiWm2TitleFont _uiMenuFont (themeName: string) =
     let root = gpuDisplayRoot ()
     let applications = presentation = GpuApplicationDesktop
     let struct (guestA, guestInA) =

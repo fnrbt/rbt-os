@@ -1,6 +1,7 @@
 // Host unit tests for the VirGL / 3D render-grant seam (services/graphics/gpu_render_seam.fs).
 // Run: dotnet fsi --exec scripts/test_gpu_render_seam.fsx
 #load "../services/graphics/gpu_render_seam.fs"
+#load "../lib/protocols/Presentation.fs"
 
 open System
 open GpuRenderSeam
@@ -712,5 +713,186 @@ do
     for words in [surface 99 94; view 99 94; renderImageBlit 99 94 hdrBoth 94 0 0 0 0 8 8; copy hdrBoth 99; vertices 99; indices 99; uniforms 99; inlineWrite 99] do
         check (run words = RENDER_ERR_BAD_HANDLE) "unknown resource ID"
     printfn "PASS: 12. RGBA16_FLOAT offscreen targets"
+
+// 13. Sizes of NativeRender targets, whether presented or read back.
+do
+    let side = RENDER_GPU1_MAX_SIDE
+    check (renderGpu1TargetBytes 1 1 = 4) "smallest target"
+    check (renderGpu1TargetBytes side side = RENDER_GPU1_MAX_TEXTURE_BYTES) "exactly 64 MiB"
+    check (renderGpu1TargetBytes 1280 800 = 4096000 && renderGpu1TargetBytes 2688 960 = 10321920) "wide targets"
+    for w, h in [side + 1, 1; 1, side + 1; side + 1, side + 1; 0, 1; 1, 0; -1, 1; 1, -1; -1280, -800] do
+        check (renderGpu1TargetBytes w h = 0) "extent out of range"
+    // As 32-bit products these are 0, 4, 0 and small or negative.
+    for w, h in [65536, 65536; Int32.MaxValue, Int32.MaxValue; 0x40000000, 4; 46341, 46341; Int32.MinValue, Int32.MinValue; Int32.MaxValue, 1] do
+        check (renderGpu1TargetBytes w h = 0) "overflow"
+
+    // The driver accepts every such target, also for an explicit readback, whose
+    // limit is not the 4 MiB of vertex buffers.
+    let t = renderTableCreate 1
+    for w, h in [1, 1; 1021, 767; 1280, 800; 2688, 960; side, 1; 1, side; side, side] do
+        let bytes = renderGpu1TargetBytes w h
+        let req = texReq w h RENDER_FMT_BGRA8_UNORM RENDER_BIND_RENDER_TARGET
+        check (req.ByteSize = bytes && renderValidateGpu1Create req = RENDER_OK) "target accepted by Gpu/1"
+        let target = tex 1 RENDER_FMT_BGRA8_UNORM RENDER_BIND_RENDER_TARGET w h 0 0
+        let rc, backed, _ = planFull t 0 [| target |] 0L 0 -1
+        check (rc = RENDER_OK && backed = ((int64 bytes + 4095L) &&& ~~~4095L)) "target read back by Gpu/1"
+    check (renderGpu1TargetBytes 2688 960 > RENDER_GPU1_MAX_BUFFER_BYTES) "a readback over 4 MiB"
+
+    // The raw desktop path did not grow.
+    check (RENDER_MAX_WIDTH = 1024 && RENDER_MAX_HEIGHT = 1024 && RENDER_MAX_BYTES = 4 * 1024 * 1024) "desktop limits"
+    for w, h in [1280, 800; 2688, 960] do
+        check (renderValidateCreate (texReq w h RENDER_FMT_BGRA8_UNORM RENDER_BIND_RENDER_TARGET) = RENDER_ERR_BAD_DIMS) "wide desktop target"
+    printfn "PASS: 13. Gpu/1 target and readback sizes"
+
+// 14. Layered frames: the exact 8 MiB wire limit, with packed application rows.
+do
+    check (renderSceneBytes 1280 800 1280 800 = 2 * 4096000 + RENDER_SCENE_HEADER) "1280x800 window on a 1280x800 desktop"
+    check (renderSceneBytes 1024 768 1024 768 = 2 * 3145728 + RENDER_SCENE_HEADER) "no 4 MiB bin for smaller desktops"
+    check (renderSceneBytes 1280 800 1280 838 = RENDER_SCENE_MAX_BYTES) "exactly 8 MiB"
+    check (renderSceneBytes 1280 800 1280 839 = 0) "one row over"
+    check (renderSceneBytes 2688 960 1 1 = 0) "a base over 8 MiB is always flat"
+    for w, h, aw, ah in [0, 800, 1, 1; 1280, 800, 0, 1; 1280, 800, 1, -1; 1280, 800, 4097, 1; 65536, 65536, 1, 1; 1280, 800, 65536, 65536; 4096, 4096, 4096, 4096] do
+        check (renderSceneBytes w h aw ah = 0) "invalid scene"
+
+    // The source of an odd-width window may be padded. Its last row must fit too.
+    let w, h, stride = 1021, 767, 4096
+    check (Presentation.fits (stride * h) stride w h && not (Presentation.fits (stride * h - 1) stride w h)) "padded source"
+    check (Presentation.fits (w * 4 * h) (w * 4) w h) "packed source"
+    check (not (Presentation.fits (stride * h) (w * 4 - 4) w h)) "stride shorter than a row"
+    check (not (Presentation.fits (stride * h) (w * 4 + 1) w h)) "unaligned stride"
+    check (not (Presentation.fits Int32.MaxValue 0x7FFFFFFC w h)) "stride overflow"
+    let scene = renderSceneBytes 1280 800 w h
+    check (scene = 4096000 + RENDER_SCENE_HEADER + 1021 * 767 * 4) "padding is not sent"
+    check (Presentation.fits (scene - 4096000 - RENDER_SCENE_HEADER) (w * 4) w h) "the packed rows fill the tail exactly"
+    printfn "PASS: 14. layered frame sizes"
+
+// 15. Which of its two spare frames a hosted output sends or enlarges.
+do
+    let flat = renderGpu1TargetBytes 1280 800
+    let need = renderSceneBytes 1280 800 1280 800
+    let large = (need + 4095) &&& ~~~4095
+
+    // Flat frames prefer the first spare, need no growth, and wait for both.
+    check (renderPickSpare flat true flat true flat = 0 && renderPickSpare flat false flat true flat = 1) "flat frames"
+    check (renderGrowSpare flat true flat true flat = -1) "no growth for flat frames"
+    check (renderPickSpare flat false flat false flat = -1) "flat backpressure"
+
+    // Lazy growth, one spare at a time. If it fails, a flat frame still goes out.
+    check (renderPickSpare need true flat true flat = -1 && renderGrowSpare need true flat true flat = 0) "first scene"
+    check (renderPickSpare flat true flat true flat = 0) "flat after a failed growth"
+    check (renderPickSpare need true large true flat = 0 && renderGrowSpare need true large true flat = -1) "sent once enlarged"
+    check (renderGrowSpare need false large true flat = 1) "the other spare grows while the first is in flight"
+    check (renderPickSpare need false large true large = 1 && renderGrowSpare need false large true large = -1) "steady state"
+
+    // The parent holds both: wait, whatever their size, then retry.
+    for a in [flat; large] do
+        for b in [flat; large] do
+            check (renderGrowSpare need false a false b = -1 && renderPickSpare need false a false b = -1) "scene backpressure"
+    check (renderPickSpare need true large false flat = 0) "recovered with the large spare"
+    check (renderGrowSpare need false large true flat = 1) "recovered with the small spare"
+    // The preferred spare comes back too small after the other one was enlarged.
+    check (renderPickSpare need true flat true large = 1 && renderGrowSpare need true flat true large = -1) "undersized spare skipped"
+
+    // In every state: use only a free spare that fits, and replace only a free one
+    // that does not, when no other would do.
+    for firstFree in [false; true] do
+        for secondFree in [false; true] do
+            for a in [0; flat; need - 1; need; large] do
+                for b in [0; flat; need - 1; need; large] do
+                    let isFree = [| firstFree; secondFree |]
+                    let caps = [| a; b |]
+                    let usable i = isFree.[i] && caps.[i] >= need
+                    let pick = renderPickSpare need firstFree a secondFree b
+                    let grow = renderGrowSpare need firstFree a secondFree b
+                    check (if pick < 0 then not (usable 0 || usable 1) else usable pick) "picked spare"
+                    check (if grow < 0 then pick >= 0 || not (firstFree || secondFree)
+                           else pick < 0 && isFree.[grow] && caps.[grow] < need) "enlarged spare"
+    printfn "PASS: 15. spare frame selection, growth and backpressure"
+
+// 16. Delegated render sessions: the decisions shared by a guest desktop and its host.
+do
+    let limit = Presentation.renderEnvelopeLimit
+    let admits expected serial w h length =
+        Presentation.renderAdmits expected serial (renderGpu1TargetBytes w h) length
+    let lease key serial w h : Presentation.RenderLease =
+        { LeaseKey = key; LeaseSerial = serial; LeaseW = w; LeaseH = h; LeaseImage = 1000 + key; LeaseShown = false }
+    let keys (leases: Presentation.RenderLease[]) = leases |> Array.map (fun l -> l.LeaseKey) |> Array.toList
+    let add leases l =
+        let struct (kept, dropped) = Presentation.renderLeaseAdd leases l
+        kept, keys dropped
+    let finds leases key w h = (Presentation.renderLeaseFind leases key w h).IsSome
+
+    // A window's own lanes grant nothing. Both render halves and a factory do.
+    check (Presentation.canCreate Presentation.Grant.Window true 0) "an ordinary window"
+    check (not (Presentation.renderGranted 0L 0L true)) "window-only client denied"
+    check (not (Presentation.renderGranted 1L 0L true) && not (Presentation.renderGranted 0L 1L true)) "half a channel denied"
+    check (not (Presentation.renderGranted 1L 2L false)) "no factory"
+    check (Presentation.renderGranted 1L 2L true) "granted"
+
+    // Requests: contiguous serials, valid targets and bounded envelopes.
+    check (admits 1 1 640 480 28 && admits 7 7 640 480 limit) "next draw"
+    check (not (admits 1 2 640 480 28) && not (admits 2 1 640 480 28)) "gap and replay"
+    check (not (admits 0 0 640 480 28) && not (admits -1 -1 640 480 28)) "serials are positive"
+    check (not (admits Int32.MaxValue Int32.MaxValue 640 480 28)) "serials do not wrap"
+    check (not (admits 1 1 640 480 0) && not (admits 1 1 640 480 -4) && not (admits 1 1 640 480 (limit + 4))) "envelope length"
+    for w, h in [0, 480; 640, -1; 4097, 1; 65536, 65536; Int32.MinValue, Int32.MinValue] do
+        check (not (admits 1 1 w h 28)) "target size"
+
+    // Keys of one issuer never repeat, whatever the serials do.
+    check (Presentation.renderNextKey 0 = 1 && Presentation.renderNextKey 41 = 42) "next key"
+    check (Presentation.renderNextKey (Int32.MaxValue - 1) = Int32.MaxValue && Presentation.renderNextKey Int32.MaxValue = 0) "keys do not wrap"
+    check (Presentation.renderNextKey -1 = 0) "invalid issuer"
+
+    // A session obtains images with no window anywhere, and by exact key and size.
+    let guestA, dropped = add [||] (lease 1 1 640 480)
+    check (dropped = [] && finds guestA 1 640 480) "draw without a window"
+    check (not (finds guestA 1 480 640) && not (finds guestA 1 640 481)) "another size"
+    check (not (finds guestA 0 640 480) && not (finds guestA -1 640 480) && not (finds guestA 2 640 480)) "unknown key"
+
+    // Another guest has the same serial and size, but its own key and table.
+    let guestB, _ = add [||] (lease 2 1 640 480)
+    check (finds guestB 2 640 480 && not (finds guestB 1 640 480) && not (finds guestA 2 640 480)) "cross-guest denied"
+
+    // The fourth image drops the oldest, whose key is then stale.
+    let a2, _ = add guestA (lease 3 2 640 480)
+    let a3, none = add a2 (lease 4 3 640 480)
+    let a4, oldest = add a3 (lease 5 4 640 480)
+    check (none = [] && keys a3 = [1; 3; 4]) "three images"
+    check (oldest = [1] && keys a4 = [3; 4; 5] && not (finds a4 1 640 480)) "stale key"
+    check (keys a3 = [1; 3; 4]) "the old table is unchanged"
+    check ((Presentation.renderLeaseFind a4 5 640 480).Value.LeaseImage = 1005) "newest image"
+
+    // Retiring empties the table. A new session restarts its serials, not its keys.
+    check (not (finds [||] 5 640 480)) "retired"
+    let reopened, _ = add [||] (lease (Presentation.renderNextKey 5) 1 640 480)
+    check (admits 1 1 640 480 28 && keys reopened = [6]) "reopened at serial 1"
+    for old in [1; 3; 4; 5] do
+        check (not (finds reopened old 640 480)) "no alias of an earlier session"
+
+    // Byte pressure: 96 MiB in all, and the new image always stays.
+    let side = RENDER_GPU1_MAX_SIDE
+    check (int64 (renderGpu1TargetBytes side side) <= Presentation.renderLeaseBytes) "any one image fits"
+    let full, _ = add [||] (lease 1 1 side side)
+    let exact, droppedNone = add full (lease 2 2 side (side / 2))
+    check (droppedNone = [] && keys exact = [1; 2]) "exactly 96 MiB"
+    let over, droppedFull = add exact (lease 3 3 1 1)
+    check (droppedFull = [1] && keys over = [2; 3]) "one pixel over"
+    let last, droppedTwo = add over (lease 4 4 side side)
+    check (droppedTwo = [2] && keys last = [3; 4]) "large image after small ones"
+
+    // Every step keeps a suffix within both limits and accounts for each image once.
+    let mutable held : Presentation.RenderLease[] = [||]
+    let mutable key = 0
+    let sizes = [| 1, 1; side, side; 1280, 800; side, side / 2; 2688, 960; 640, 480; side, 1024 |]
+    for step = 0 to 200 do
+        let w, h = sizes.[(step * 5 + step / 7) % sizes.Length]
+        key <- Presentation.renderNextKey key
+        let before = keys held
+        let kept, gone = add held (lease key (step + 1) w h)
+        let bytes = kept |> Array.sumBy (fun l -> int64 (renderGpu1TargetBytes l.LeaseW l.LeaseH))
+        check (gone @ keys kept = before @ [key]) "oldest first, none lost"
+        check (kept.Length <= Presentation.renderLeaseLimit && bytes <= Presentation.renderLeaseBytes) "lease limits"
+        held <- kept
+    printfn "PASS: 16. delegated render sessions, leases and isolation"
 
 printfn "ALL GPU RENDER SEAM CHECKS PASS"

@@ -13,7 +13,8 @@ module NtBranches
 //
 // Call everything here, and use every view, volume and device, from the process
 // that owns the pool. A lease whose holder has died counts as released: the next
-// call which looks at leases ends it.
+// call which looks at leases ends it. The branch stays mounted, and in use, until its
+// file service is quiescent too. If a lease ends inside a file request, that is later.
 
 [<Literal>]
 let private VolumeKey = "/machines/cow"
@@ -73,7 +74,8 @@ type Store =
         { Primary: CowFs.Volume
           Gate: Gate
           Clock: unit -> uint64
-          /// Exactly the branches with at least one holder.
+          /// The branches with a holder, and those whose file service was not yet
+          /// quiescent when the last holder went. At most one for each name.
           Mounts: ResizeArray<Mounted> }
 
 // ============================================================================
@@ -149,17 +151,6 @@ let private holderLive (store: Store) (holder: Holder) : bool =
     // The callback may itself have released the lease.
     else not holder.Dead
 
-let private neverLive () : bool = false
-
-// "\-", which no application id can match.
-let private noSuchFolder : byte[] = [| 92uy; 0uy; 45uy; 0uy |]
-
-/// Have the file service close the handles of dead clients now, while the volume
-/// can still carry out their deletions. It does so before it considers any grant,
-/// and this grant is always refused.
-let private closeDeadClients (files: NtFileService.Volume) : unit =
-    NtFileService.grant files 1UL 1UL neverLive noSuchFolder 1u |> ignore
-
 let private findMount (store: Store) (name: string) : int =
     let mutable i = 0
     while i < store.Mounts.Count && store.Mounts.[i].Branch <> name do i <- i + 1
@@ -170,28 +161,49 @@ let private findHolder (mounted: Mounted) (appId: string) : int =
     while i < mounted.Holders.Count && mounted.Holders.[i].App <> appId do i <- i + 1
     if i < mounted.Holders.Count then i else -1
 
-/// End a lease, and unmount the branch with its last one. An ended holder is never
-/// listed, so what is found by name here is always this holder and its mount.
+/// Unmount a branch without holders whose file service was just found quiescent. It is
+/// never quiescent once unmounted, so what is found by name here is always this mount.
+let private unmount (store: Store) (mounted: Mounted) : unit =
+    let at = findMount store mounted.Branch
+    if at >= 0 then store.Mounts.RemoveAt at
+    CowFs.close mounted.Base
+
+/// End a lease, and unmount the branch with its last one if no file client is left.
+/// Otherwise endLeases tries again. The holder stays listed until it is removed here,
+/// so what is found by name is always this holder.
 let private finish (store: Store) (mounted: Mounted) (holder: Holder) : unit =
     if not holder.Ended then
         holder.Ended <- true
         holder.Dead <- true
-        closeDeadClients mounted.Files
+        // Even if other holders remain, this closes the handles of dead clients while the
+        // volume can still carry out their deletions. Inside a file request it does
+        // nothing: they are closed when that request ends, or by a later call.
+        let quiet = NtFileService.quiescent mounted.Files
         CowFs.close holder.Own
         let index = findHolder mounted holder.App
         if index >= 0 then mounted.Holders.RemoveAt index
-        if mounted.Holders.Count = 0 then
-            let at = findMount store mounted.Branch
-            if at >= 0 then store.Mounts.RemoveAt at
-            CowFs.close mounted.Base
+        if quiet && mounted.Holders.Count = 0 then unmount store mounted
 
-/// End the leases whose holders have died or, with all, every lease.
+/// End the leases whose holders have died or, with all, every lease. Then unmount what
+/// is left without a holder, if it is quiescent by now.
 let private endLeases (store: Store) (all: bool) : unit =
-    let mounts = store.Mounts.ToArray ()
-    for i = 0 to mounts.Length - 1 do
-        let holders = mounts.[i].Holders.ToArray ()
-        for j = 0 to holders.Length - 1 do
-            if all || not (holderLive store holders.[j]) then finish store mounts.[i] holders.[j]
+    // A liveness callback can end other leases meanwhile, so check every index again.
+    // Going down, a removal never hides an entry which was not visited yet.
+    let mutable i = store.Mounts.Count - 1
+    while i >= 0 do
+        if i < store.Mounts.Count then
+            let mounted = store.Mounts.[i]
+            let mutable j = mounted.Holders.Count - 1
+            while j >= 0 do
+                if j < mounted.Holders.Count then
+                    let holder = mounted.Holders.[j]
+                    if all || not (holderLive store holder) then finish store mounted holder
+                j <- j - 1
+            // False if finish has just unmounted it, as its view is closed.
+            if mounted.Holders.Count = 0 then
+                let quiet = NtFileService.quiescent mounted.Files
+                if quiet && mounted.Holders.Count = 0 then unmount store mounted
+        i <- i - 1
 
 let private isActive (store: Store) (name: string) : bool =
     endLeases store false
@@ -401,19 +413,33 @@ let private mountStore (clock: unit -> uint64) (owner: BlockLease.OwnerGrant) (b
             gate.Up <- false
             Error (describe e)
 
+let private logStore (what: string) : unit =
+#if !HOST_TEST
+    putS "[NT-BRANCH] store "; putS what; nl ()
+#else
+    ignore what
+#endif
+
 /// As openStore, with a clock for file times: 100 ns ticks since 1601.
 let openStoreAt (clock: unit -> uint64) (pool: BlockPool.Catalog) (blocks: int) : Result<Store, string> =
     if blocks <= 0 then Error "invalid machine storage size"
     else
         match BlockPool.openOwner pool VolumeKey with
         // Never formatted, whatever it holds.
-        | BlockPool.Ok owner -> mountStore clock owner blocks false
+        | BlockPool.Ok owner ->
+            match mountStore clock owner blocks false with
+            | Error e -> Error e
+            | Ok store ->
+                logStore "reopened"
+                Ok store
         | BlockPool.Err BlockPool.NotFound ->
             match BlockPool.provisionVolume pool VolumeKey blocks blocks with
             | BlockPool.Err e -> Error (describePool e)
             | BlockPool.Ok owner ->
                 match mountStore clock owner blocks true with
-                | Ok store -> Ok store
+                | Ok store ->
+                    logStore "provisioned"
+                    Ok store
                 | Error e ->
                     // Provisioned just now, so nothing can be lost. Otherwise the
                     // next attempt would find a volume it must not format.
@@ -449,6 +475,10 @@ let openStore (pool: BlockPool.Catalog) (blocks: int) : Result<Store, string> =
 let close (store: Store) : unit =
     if store.Gate.Up then
         endLeases store true
+        // What is still mounted has a file request in progress, or storage which fails.
+        // It has no holder left, and closing the store ends all access to it anyway.
+        for i = 0 to store.Mounts.Count - 1 do CowFs.close store.Mounts.[i].Base
+        store.Mounts.Clear ()
         CowFs.close store.Primary
         BlockLease.flush store.Gate.Session |> ignore
         store.Gate.Up <- false
@@ -504,8 +534,8 @@ let available (store: Store) (name: string) : bool =
     | Ok (Some writable) -> writable
     | _ -> false
 
-/// Whether no application holds this name, even if nothing of the name exists.
-/// False if the store is closed or the name invalid.
+/// Whether no application holds this name and none of its file clients is left, even if
+/// nothing of the name exists. False if the store is closed or the name invalid.
 let idle (store: Store) (name: string) : bool =
     validRoot name && isUp store && not (isActive store name)
 

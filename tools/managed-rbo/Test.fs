@@ -298,6 +298,301 @@ let private exerciseShell outer inner compact compactInner =
     finally
         Marshal.FreeHGlobal page
 
+let private interFaces () =
+    let read name = System.IO.File.ReadAllBytes("../../assets/fonts/" + name)
+    read "Inter-Regular.ttf", read "Inter-SemiBold.ttf"
+
+// Send one face chunk through a loaned 4096-byte page.
+let private sendFace op (page: nativeint) (call: int64 -> int64) role total offset count (data: byte[]) first length =
+    [ role; total; offset; count ] |> List.iteri (fun i value -> Marshal.WriteInt32(page, i * 4, value))
+    Marshal.Copy(data, first, page + nativeint ShellWire.FaceHeaderBytes, length)
+    let reply = int (call (ShellWire.pack op (int64 page)))
+    // The loan is over: a guest that kept the address would now read this.
+    Marshal.Copy(Array.create 4096 0xA5uy, 0, page, 4096)
+    reply
+
+let private offerFaces op page call faces =
+    ShellWire.offerFaces faces (fun role (data: byte[]) offset count ->
+        sendFace op page call role data.Length offset count data offset count)
+
+// Offer typefaces through ShellWire.offerFaces, the sender the OS uses. `fresh`
+// runs its argument on a new guest heap; `render` starts that guest and returns
+// a frame. Guests that adopt no faces must draw exactly as without the op.
+let private exerciseFaces what op (fresh: ((int64 -> int64) -> (unit -> unit) -> int[]) -> int[])
+                          (render: (int64 -> int64) -> (unit -> unit) -> int[]) =
+    let regular, bold = interFaces ()
+    let page = Marshal.AllocHGlobal 4096
+    try
+        let send = sendFace op page
+        let offer = offerFaces op page
+        let inter = Some (regular, bold)
+        let chunk = ShellWire.FaceChunkBytes
+        let first call = send call 0 regular.Length 0 chunk regular 0 chunk
+        let plain = fresh render
+        let adopted =
+            fresh (fun call compact ->
+                expect (what + " adopts Inter") true (offer call inter)
+                compact ()
+                expect (what + " refuses a repeated offer") false (offer call inter)
+                let frame = render call compact
+                expect (what + " refuses faces once started") false (offer call inter)
+                frame)
+        if adopted = plain then failwithf "%s ignored the delivered faces" what
+        let fallsBack case prepare =
+            let frame = fresh (fun call compact -> prepare call; compact (); render call compact)
+            if frame <> plain then failwithf "%s: %s changed the embedded typeface" what case
+        let refuses case faces =
+            fallsBack case (fun call -> expect (what + ": " + case) false (offer call faces))
+        refuses "no faces" None
+        refuses "empty face" (Some (regular, [||]))
+        refuses "oversized face" (Some (regular, Array.zeroCreate (ShellWire.MaxFaceBytes + 1)))
+        refuses "truncated regular" (Some (Array.sub regular 0 (regular.Length / 2), bold))
+        refuses "truncated semibold" (Some (regular, Array.sub bold 0 (bold.Length / 2)))
+        // Valid tables, but every cmap record points just below 2^31.
+        let hostile = Array.copy bold
+        let be16 at = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(System.ReadOnlySpan<byte>(hostile, at, 2)) |> int
+        let be32 at = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(System.ReadOnlySpan<byte>(hostile, at, 4))
+        let cmap = Seq.init (be16 4) (fun i -> 12 + i * 16) |> Seq.find (fun at -> be32 at = 0x636D6170) |> fun at -> be32 (at + 8)
+        for i = 0 to be16 (cmap + 2) - 1 do
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(System.Span<byte>(hostile, cmap + 8 + i * 8, 4), 0x7FFFFFF8 - cmap)
+        refuses "hostile cmap" (Some (regular, hostile))
+        fallsBack "unfinished offer" (fun call -> expect "first chunk" ShellWire.FaceMore (first call))
+        fallsBack "bad chunk headers" (fun call ->
+            for role, total, offset, count in
+                [ 1, bold.Length, 0, chunk; 2, bold.Length, 0, chunk; -1, bold.Length, 0, chunk
+                  0, 0, 0, 0; 0, -1, 0, -1; 0, ShellWire.MaxFaceBytes + 1, 0, chunk
+                  0, regular.Length, 0, 0; 0, regular.Length, 0, chunk + 1; 0, regular.Length, 0, -1
+                  0, regular.Length, chunk, chunk; 0, regular.Length, -1, chunk ] do
+                expect (sprintf "%s chunk %d %d %d %d" what role total offset count) ShellWire.FaceRefused
+                    (send call role total offset count regular 0 chunk))
+        // A gap or a changed length ends an offer, but a new one can follow.
+        let retried =
+            fresh (fun call compact ->
+                expect "first chunk" ShellWire.FaceMore (first call)
+                expect "gap" ShellWire.FaceRefused (send call 0 regular.Length (2 * chunk) chunk regular (2 * chunk) chunk)
+                expect "first chunk again" ShellWire.FaceMore (first call)
+                expect "changed length" ShellWire.FaceRefused (send call 0 (regular.Length - 1) chunk chunk regular chunk chunk)
+                expect (what + " adopts a new offer") true (offer call inter)
+                render call compact)
+        if retried <> adopted then failwithf "%s: a refused chunk affected the next offer" what
+        // The optional code face. Neither guest draws with it, so whatever becomes
+        // of it, the frame must be the one that the Inter pair alone produces.
+        let mono = System.IO.File.ReadAllBytes "../../assets/fonts/JetBrainsMono-Regular.ttf"
+        let chunksOf (data: byte[]) = (data.Length + chunk - 1) / chunk
+        if chunksOf mono < 3 then failwith "Code face is too short for the chunk cases"
+        let monoRole = ShellWire.FaceMonoRole
+        // Whether the host reports adoption, and how many chunks it lent. `answer`
+        // sees the chunk's number and the guest's reply, and gives the host's view.
+        let offerMonoVia answer call face =
+            let sent = ref 0
+            let took =
+                ShellWire.offerMono face (fun role (data: byte[]) offset count ->
+                    sent.Value <- sent.Value + 1
+                    answer sent.Value (send call role data.Length offset count data offset count))
+            took, sent.Value
+        let offerMono call face = offerMonoVia (fun _ reply -> reply) call face
+        let monoChunk call total offset = send call monoRole total offset chunk mono offset chunk
+        let adoptsMono call = expect (what + " adopts the code face") (true, chunksOf mono) (offerMono call (Some mono))
+        let keepsPair case prepare =
+            let frame =
+                fresh (fun call compact ->
+                    expect (what + " adopts Inter before " + case) true (offer call inter)
+                    prepare call
+                    compact ()
+                    render call compact)
+            if frame <> adopted then failwithf "%s: %s changed the adopted Inter pair" what case
+        fallsBack "code face without UI faces" (fun call ->
+            expect (what + " refuses a code face alone") (false, 1) (offerMono call (Some mono)))
+        // A code face inside the UI offer ends that offer, but both can follow.
+        let reordered =
+            fresh (fun call compact ->
+                expect "first chunk before code face" ShellWire.FaceMore (first call)
+                expect (what + " refuses an early code face") (false, 1) (offerMono call (Some mono))
+                expect "UI offer ended" ShellWire.FaceRefused (send call 0 regular.Length chunk chunk regular chunk chunk)
+                expect (what + " adopts Inter after an early code face") true (offer call inter)
+                adoptsMono call
+                compact ()
+                render call compact)
+        if reordered <> adopted then failwithf "%s: an early code face affected the next offers" what
+        keepsPair "absent code face" (fun call ->
+            expect (what + ": absent code face") (false, 0) (offerMono call None))
+        keepsPair "oversized code face" (fun call ->
+            let oversized = Array.zeroCreate<byte> (ShellWire.MaxFaceBytes + 1)
+            expect (what + ": oversized code face") (false, 0) (offerMono call (Some oversized))
+            // The guest enforces the bound too, whatever its host admits.
+            expect "oversized code face header" ShellWire.FaceRefused (monoChunk call oversized.Length 0))
+        keepsPair "gap in code face" (fun call ->
+            expect "first code chunk" ShellWire.FaceMore (monoChunk call mono.Length 0)
+            expect "code face gap" ShellWire.FaceRefused (monoChunk call mono.Length (2 * chunk))
+            expect "partial code face dropped" ShellWire.FaceRefused (monoChunk call mono.Length chunk))
+        keepsPair "changed code face length" (fun call ->
+            expect "first code chunk" ShellWire.FaceMore (monoChunk call mono.Length 0)
+            expect "code face length" ShellWire.FaceRefused (monoChunk call (mono.Length - 1) chunk)
+            expect "partial code face dropped" ShellWire.FaceRefused (monoChunk call mono.Length chunk))
+        keepsPair "interrupted code face" (fun call ->
+            expect "first code chunk" ShellWire.FaceMore (monoChunk call mono.Length 0)
+            expect "second code chunk" ShellWire.FaceMore (monoChunk call mono.Length chunk))
+        // A sound but proportional font is refused only once it is complete.
+        let refusesProportional call =
+            expect (what + ": proportional code face") (false, chunksOf regular) (offerMono call (Some regular))
+        keepsPair "proportional code face" refusesProportional
+        keepsPair "code face after a refused one" (fun call ->
+            refusesProportional call
+            adoptsMono call)
+        // Ready before the last chunk is a protocol error: the host stops there and
+        // reports no adoption, leaving the guest with an unfinished offer.
+        for stop in [ 1; chunksOf mono - 1 ] do
+            keepsPair (sprintf "early Ready on code chunk %d" stop) (fun call ->
+                let answer sent reply =
+                    expect "code chunk before early Ready" ShellWire.FaceMore reply
+                    if sent = stop then ShellWire.FaceReady else reply
+                expect (what + ": early Ready") (false, stop) (offerMonoVia answer call (Some mono)))
+        let withMono =
+            fresh (fun call compact ->
+                expect (what + " adopts Inter before a code face") true (offer call inter)
+                adoptsMono call
+                expect (what + " refuses a second code face") (false, 1) (offerMono call (Some mono))
+                compact ()
+                expect (what + " refuses a second code face after a collection") (false, 1) (offerMono call (Some mono))
+                expect (what + " refuses UI faces after a code face") false (offer call inter)
+                let frame = render call compact
+                expect (what + " refuses a code face once started") (false, 1) (offerMono call (Some mono))
+                frame)
+        if withMono <> adopted then failwithf "%s: the code face changed the adopted Inter pair" what
+    finally
+        Marshal.FreeHGlobal page
+
+// A full-size classic desktop with its launcher open, drawn again after a collection.
+let private shellFrameAt w h (call: int64 -> int64) (compact: unit -> unit) =
+    let stride = w * 4
+    let size = 4096 + stride * h
+    let page = Marshal.AllocHGlobal size
+    let pixels = page + 4096n
+    let zero = Array.zeroCreate<byte> size
+    let put offset (value: int) = Marshal.WriteInt32(page, offset, value)
+    let send op arg = int (call (ShellWire.pack op arg))
+    try
+        Marshal.Copy(zero, 0, page, size)
+        put 0 w
+        put 4 h
+        Marshal.WriteInt64(page, 8, 1700000000000L)
+        put ShellWire.CatalogOffset 1
+        let title = "Editor"B
+        put (ShellWire.CatalogOffset + 4) title.Length
+        Marshal.Copy(title, 0, page + nativeint (ShellWire.CatalogOffset + 8), title.Length)
+        expect "start with faces" 1 (send ShellWire.Start (int64 page))
+        send ShellWire.Launcher 0L |> ignore
+        let draw () =
+            Marshal.Copy(zero, 0, page, size)
+            Marshal.WriteInt64(page, 0, int64 pixels)
+            [ 8, stride; 12, w; 16, h; 28, w; 32, h; 36, 1 ] |> List.iter (fun (offset, value) -> put offset value)
+            expect "frame with faces" 1 (send ShellWire.Blit (int64 page))
+        draw ()
+        compact ()
+        draw ()
+        let frame = Array.zeroCreate<int> (w * h)
+        Marshal.Copy(pixels, frame, 0, frame.Length)
+        frame
+    finally
+        Marshal.FreeHGlobal page
+
+let private shellFrame call compact = shellFrameAt 1024 768 call compact
+
+// The largest viewport on a fresh heap, after the query that precedes Start.
+let private exerciseViewport (call: int64 -> int64) (compact: unit -> unit) =
+    let query w h = call (CompositWire.request ShellWire.SupportsViewport w h)
+    let maxW, maxH = ShellWire.MaxViewportWidth, ShellWire.MaxViewportHeight
+    for w, h in [ 960, 600; 1216, 800; 1280, 600; 960, 800; maxW, maxH ] do
+        expect (sprintf "supports %dx%d" w h) 1L (query w h)
+    for w, h in [ 0, 0; 959, 600; 960, 599; maxW + 1, maxH; maxW, maxH + 1; -1, maxH; maxW, -1
+                  System.Int32.MinValue, maxH; System.Int32.MaxValue, maxH; maxW, 0x7FFFFF ] do
+        expect (sprintf "refuses %dx%d" w h) 0L (query w h)
+    expect "negotiated viewport" (struct (maxW, maxH)) (ShellWire.negotiateViewport call maxW maxH)
+    let frame = shellFrameAt maxW maxH call compact
+    if not (Array.exists ((<>) 0) frame) then failwith "Missing pixels at the largest viewport"
+    expect "no viewport query after start" 0L (query maxW maxH)
+    frame
+
+// The largest viewport again, with both Inter faces admitted before Start.
+let private exerciseViewportFaces (plain: int[]) (call: int64 -> int64) (compact: unit -> unit) =
+    let page = Marshal.AllocHGlobal 4096
+    try expect "largest viewport adopts Inter" true (offerFaces ShellWire.Face page call (Some (interFaces ())))
+    finally Marshal.FreeHGlobal page
+    let frame = shellFrameAt ShellWire.MaxViewportWidth ShellWire.MaxViewportHeight call compact
+    if frame = plain then failwith "Largest viewport ignored the delivered faces"
+
+// A small desktop drawn at two dates. Only a panel with a wall clock may depend on
+// the date. `fresh` runs its argument on a new guest heap.
+let private exerciseWallClock (fresh: ((int64 -> int64) -> unit) -> unit) =
+    let w, h = 720, 320
+    let stride = w * 4
+    let size = 4096 + stride * h
+    let page = Marshal.AllocHGlobal size
+    let zero = Array.zeroCreate<byte> size
+    let put offset (value: int) = Marshal.WriteInt32(page, offset, value)
+    let first = 1700000000000L
+    let second = first + 40L * 86400000L + 5L * 3600000L // another day, month and hour
+    let start (call: int64 -> int64) (spec: string) =
+        if spec <> "" then
+            let data = System.Text.Encoding.UTF8.GetBytes spec
+            put 0 data.Length
+            Marshal.Copy(data, 0, page + 4n, data.Length)
+            expect "clock desktop theme" 1 (int (call (ShellWire.pack ShellWire.SetAppearance (int64 page))))
+        Marshal.Copy(zero, 0, page, size)
+        put 0 w
+        put 4 h
+        Marshal.WriteInt64(page, 8, first)
+        expect "clock desktop start" 1 (int (call (ShellWire.pack ShellWire.Start (int64 page))))
+    let frameAt (call: int64 -> int64) (time: int64) =
+        call (ShellWire.pack ShellWire.Tick time) |> ignore
+        Marshal.Copy(zero, 0, page, size)
+        Marshal.WriteInt64(page, 0, int64 (page + 4096n))
+        [ 8, stride; 12, w; 16, h; 28, w; 32, h; 36, 1 ] |> List.iter (fun (offset, value) -> put offset value)
+        expect "clock desktop frame" 1 (int (call (ShellWire.pack ShellWire.Blit (int64 page))))
+        let frame = Array.zeroCreate<int> (w * h)
+        Marshal.Copy(page + 4096n, frame, 0, frame.Length)
+        frame
+    let press (call: int64 -> int64) x y = call (CompositWire.request ShellWire.Press x y) |> ignore
+    let captured (call: int64 -> int64) = int (call (CompositWire.request ShellWire.Captures (w / 2) (h - 1)))
+    try
+        for name, spec in [ "classic", ""; "Prism", "prism" ] do
+            let clocked = ref (Array.empty<int>)
+            let bounds = ref (0, 0, 0, 0)
+            fresh (fun call ->
+                start call spec
+                let before = frameAt call first
+                let after = frameAt call second
+                let changed = [| 0 .. before.Length - 1 |] |> Array.filter (fun i -> before.[i] <> after.[i])
+                if changed.Length = 0 then failwithf "%s clock ignored the date" name
+                let xs = changed |> Array.map (fun i -> i % w)
+                let ys = changed |> Array.map (fun i -> i / w)
+                let x0, y0, x1, y1 = Array.min xs, Array.min ys, Array.max xs, Array.max ys
+                clocked.Value <- before
+                bounds.Value <- (x0, y0, x1, y1)
+                expect (name + " calendar starts closed") 0 (captured call)
+                press call ((x0 + x1) / 2) ((y0 + y1) / 2)
+                expect (name + " clock opens the calendar") 1 (captured call))
+            fresh (fun call ->
+                expect "no wall clock" 1 (int (call (ShellWire.pack ShellWire.NoWallClock 0L)))
+                start call spec
+                expect "clock grant is fixed at start" 0 (int (call (ShellWire.pack ShellWire.NoWallClock 0L)))
+                let before = frameAt call first
+                if before = clocked.Value then failwithf "%s panel kept its clock" name
+                if frameAt call second <> before then failwithf "%s panel shows a date without a clock" name
+                // The other controls close up into the space that the clock had.
+                let x0, y0, x1, y1 = bounds.Value
+                let gap = [| for y in y0 .. y1 do for x in x0 .. x1 -> before.[y * w + x] |]
+                if (Array.distinct gap).Length < 2 then failwithf "%s panel left a gap for its clock" name
+                // Whatever is there now, pressing it must not bring up a calendar.
+                press call ((x0 + x1) / 2) ((y0 + y1) / 2)
+                if frameAt call first <> frameAt call second then failwithf "%s opened a calendar without a clock" name
+                // The denial ends with its desktop.
+                expect "dispose clockless desktop" 1 (int (call (ShellWire.pack ShellWire.Dispose 0L)))
+                start call spec
+                if frameAt call first = before then failwithf "%s clock did not return after dispose" name)
+    finally
+        Marshal.FreeHGlobal page
+
 let runCompositor file =
     let bytes = System.IO.File.ReadAllBytes file
     let valid =
@@ -340,6 +635,11 @@ let runCompositor file =
                 if live <= 0L || root = heap.Root 0 then failwith "Server root did not move"
             run call compact (image.CodeAddress(heap, 0)) heap
         finally image.Release()
+    exerciseFaces "Desktop" ShellWire.Face (fun run -> desktop (fun call compact _ _ -> run call compact)) shellFrame
+    let plain = desktop (fun call compact _ _ -> exerciseViewport call compact)
+    desktop (fun call compact _ _ -> exerciseViewportFaces plain call compact)
+    exerciseWallClock (fun run -> desktop (fun call _ _ _ -> run call))
+    printfn "Composit.rbo: max sampled live with UI faces=%d" largestLive
     desktop (fun outer collectOuter code _ ->
         desktop (fun inner collectInner innerCode heap ->
             expect "shared code" code innerCode
@@ -470,6 +770,50 @@ let runApp file =
     let image = Image(valid)
     let semispace = 8 * 1024 * 1024
     try
+        let fresh run =
+            use heap = new NativeHeap(semispace, permBytes = valid.Layout.LiteralSize)
+            image.Initialize heap
+            let call word =
+                let result = image.Run(heap, word)
+                expect "app exception" 0L (heap.Read NativeHost.EntryThrew)
+                result
+            let compact () =
+                let before = heap.GcCount
+                let live = call (CompositWire.request CompositWire.Collect 0 0)
+                expect "app collection" (before + 1L) heap.GcCount
+                if live <= 0L || live >= int64 semispace then failwithf "Notes live bytes %d" live
+            run call compact
+        // First frame over a blank profile, drawn again after a collection.
+        let firstFrame (call: int64 -> int64) (compact: unit -> unit) =
+            let w, h = 540, 380
+            let blank = Array.zeroCreate<byte> 4096
+            let ctrl = Marshal.AllocHGlobal(8192 + w * h * 4)
+            let scratch, fb = ctrl + 4096n, ctrl + 8192n
+            try
+                Marshal.Copy(blank, 0, ctrl, 4096)
+                [ 0, w; 4, h; 8, 1; 12, 64 ] |> List.iter (fun (offset, value) -> Marshal.WriteInt32(ctrl, offset, value))
+                Marshal.WriteInt64(ctrl, 88, int64 scratch)
+                let mutable result = call (ShellWire.pack 1 (int64 ctrl))
+                let mutable reads = 0
+                while result > 1L do
+                    reads <- reads + 1
+                    if int (result >>> 32) <> 2 || reads > 32 then failwithf "unexpected blank profile request %x" result
+                    Marshal.Copy(blank, 0, scratch, 4096)
+                    result <- call (ShellWire.pack 4 1L)
+                expect "init with faces" 1L result
+                let paint () =
+                    Marshal.WriteInt64(ctrl, 0, int64 fb)
+                    [ 8, w * 4; 12, w; 16, h ] |> List.iter (fun (offset, value) -> Marshal.WriteInt32(ctrl, offset, value))
+                    expect "paint with faces" 1L (call (ShellWire.pack 2 (int64 ctrl)))
+                paint ()
+                compact ()
+                paint ()
+                let frame = Array.zeroCreate<int> (w * h)
+                Marshal.Copy(fb, frame, 0, frame.Length)
+                frame
+            finally
+                Marshal.FreeHGlobal ctrl
+        exerciseFaces "Notes" 5 fresh firstFrame
         use heap = new NativeHeap(semispace, permBytes = valid.Layout.LiteralSize)
         image.Initialize heap
         if heap.Root 0 = 0L then failwith "Missing app package entry"

@@ -496,6 +496,7 @@ user/nt/NtCatalog.fs
 user/nt/NtProfile.fs
 user/nt/NtBranches.fs
 user/nt/NtRunner.fs
+user/nt/NtGameGrant.fs
 user/home/RunnerMenu.fs
 user/machines/MachineServer.fs
 user/machines/MachinePins.fs

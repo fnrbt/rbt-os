@@ -8,7 +8,8 @@ open CompositWire
 let entryName = "__managed_v1_composit_desktop_1"
 let magic = 0x31434D52
 let maxBytes = ManagedLink.singleBytes
-// Budget for the 1024x768 overlay, retained widgets and raster scratch.
+// Budget for an overlay of up to 1280x800, the regular and semibold UI faces,
+// retained widgets and raster scratch.
 let semispace = 12 * 1024 * 1024
 
 // Little-endian lengths followed by the desktop, entry stubs and runtime.

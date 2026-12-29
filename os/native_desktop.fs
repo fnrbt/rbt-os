@@ -25,12 +25,13 @@ let private stopAdapter (adapter: Launch.Instance) : bool =
     retired
 
 let private runWindow (minter: RboMinter) (window: Wire.Channel<unit>)
-                      (catalog: BlockPool.Catalog option) (generation: Wire.Transport option) : bool =
+                      (catalog: BlockPool.Catalog option) (generation: Wire.Transport option)
+                      (render: Wire.Channel<unit> option) : bool =
     match WindowGuest.connect windowRole window with
     | None -> fail "window did not connect"
     | Some (display, width, height, adapter) ->
         // The adapter must be stopped whether or not the desktop ended cleanly.
-        let finished = GuestDesktop.run minter display width height catalog generation
+        let finished = GuestDesktop.run minter display width height catalog generation render
         // Does nothing for a port that the desktop has already closed.
         gpuClosePort display
         let retired = stopAdapter adapter || fail "window adapter did not retire"
@@ -38,15 +39,16 @@ let private runWindow (minter: RboMinter) (window: Wire.Channel<unit>)
 
 /// Run the desktop until its user closes it. True means that it ended normally
 /// and its window adapter has retired. Supplied storage must mount; it is never
-/// formatted here. The caller keeps the storage and generation connections.
+/// formatted here. The caller keeps the storage and generation connections. It must
+/// also close render afterwards, which does nothing if the desktop moved it on.
 ///
 /// Call at most once per boot. It claims the code minting authority, which the
 /// kernel's own boot path claims only on a physical machine.
 let run (_gate: Ring3Gate) (window: Wire.Channel<unit>) (storage: Wire.Channel<unit> option)
-        (generation: Wire.Transport option) : bool =
+        (generation: Wire.Transport option) (render: Wire.Channel<unit> option) : bool =
     let catalog = Option.bind (BlockProvider.mount BlockProvider.role) storage
     if storage.IsSome && catalog.IsNone then fail "storage did not mount"
     else
         match rboMintAuthority () with
         | None -> fail "minting authority already claimed"
-        | Some minter -> runWindow minter window catalog generation
+        | Some minter -> runWindow minter window catalog generation render

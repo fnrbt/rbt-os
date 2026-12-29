@@ -3,7 +3,8 @@
 # Standalone KVM with a prepared image (also needs hostfiles.sh and render_probe_qmp.py):
 # OS_EFI=BOOTX64.EFI QEMU_BIN=qemu-system-x86_64 GL=0 RENDER_DEPTH=2 bash scripts/test_render_probe.sh
 # GL=1 requires GPU_WORKER=/absolute/path/gpu-worker.elf, built from this tree
-# by user/gpu-worker/build.sh. No installed worker is looked up.
+# by user/gpu-worker/build.sh. No installed worker is looked up. The EGL run reads
+# its scanout over a private VNC socket, using d3d9_check.py and what it imports.
 # GL_DISPLAY=sdl,gl=on uses a private Xvfb and software GL for hosts where
 # the EGL render node is unavailable; otherwise the GL run uses egl-headless.
 set -euo pipefail
@@ -39,6 +40,12 @@ case "${GL:-1}" in
             egl-headless,rendernode=/dev/dri/renderD128)
                 [[ -r /dev/dri/renderD128 && -w /dev/dri/renderD128 ]] ||
                     fail "no read/write access to /dev/dri/renderD128; use GL_DISPLAY=sdl,gl=on for Xvfb"
+                # QMP has no surface to dump for a GL texture. QEMU makes this socket in
+                # the work directory it runs in, so its other paths must be absolute.
+                capture=egl
+                extra+=(-vnc unix:scanout.sock)
+                QEMU=$(realpath -s -- "$(command -v "$QEMU")")
+                OVMF_CODE=$(realpath -s -- "$OVMF_CODE")
                 ;;
             sdl,gl=on)
                 for cmd in xvfb-run Xvfb xauth xwininfo import; do

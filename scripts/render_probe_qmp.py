@@ -216,10 +216,17 @@ def x11_capture(path):
     return True
 
 
+def load_egl_scanout():
+    # Only the EGL capture needs these modules. python3 -I omits the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from d3d9_check import egl_scanout
+    return egl_scanout
+
+
 # Leaf-local samples of each triangle, the checkbox mark and its background.
 def checkbox_pixels(im, x, y):
     return tuple(bytes(im.getpixel((x + dx, y + dy))).hex() for dx, dy in
-                 ((32, 32), (100, 48), (12, 113), (9, 105)))
+                 ((32, 32), (100, 48), (15, 109), (9, 105)))
 
 
 def checkbox_colors(enabled):
@@ -469,8 +476,11 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
                 go(px + dx, py + dy)
 
     def frame(im, enabled):
+        # The 1x checkbox (show) and the 2x one (widget-timer) have no fully
+        # covered mark pixel in common. Sample inside each mark, not its edge.
+        marks = {im.getpixel((128, 164)), im.getpixel((130, 164))}
         return (im.getpixel((200, 99)) == ((92, 154, 232) if enabled else (82, 97, 116))
-                and im.getpixel((128, 164)) == ((248, 250, 253) if enabled else (44, 46, 52)))
+                and ((248, 250, 253) in marks if enabled else marks == {(44, 46, 52)}))
 
     def logged(*markers, count=1):
         while True:
@@ -842,12 +852,20 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
 
     qmp_shot = work / "qmp.ppm"
     shot = qmp_shot if capture == "qmp" else work / "screen.ppm"
+    egl_scanout = load_egl_scanout() if capture == "egl" else None
     deadline_frame = min(deadline, time.monotonic() + 12)
     while True:
         check_guest(vm, proof)
         if capture == "qmp":
             qmp.command("screendump", filename=str(qmp_shot), device="render-gpu", head=0, format="ppm")
             mismatch = screen_error(shot, mode)
+        elif capture == "egl":
+            try:
+                egl_scanout(shot)
+            except (OSError, RuntimeError) as error:
+                mismatch = f"no VNC frame: {error}"
+            else:
+                mismatch = screen_error(shot, mode)
         elif x11_capture(shot):
             mismatch = screen_error(shot, mode)
         else:
@@ -858,7 +876,8 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
             raise RuntimeError(f"{capture} scanout does not match: {mismatch}")
         time.sleep(0.2)
     # SDL GL scanout has a texture, not a QEMU software DisplaySurface.
-    # The pixel check above samples the displayed X11 window in that mode.
+    # The pixel check above samples the displayed X11 window in that mode. For
+    # egl-headless it samples the frame that QEMU blits for its VNC listener.
     print(f"RENDER-PROBE: {capture} scanout RGB regions match ({shot})", flush=True)
 
     check_guest(vm, proof)
@@ -888,6 +907,8 @@ def main():
     work, sock = Path(workdir), Path(sockpath)
     serial = work / "serial.log"
     serial.touch()
+    if capture == "egl":
+        os.chdir(work)  # QEMU and egl_scanout both name scanout.sock relatively.
     deadline = time.monotonic() + int(limit)
     with serial.open("rb") as stream, (work / "qemu.log").open("wb") as log:
         vm = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -907,6 +928,8 @@ def main():
                     vm.kill()
                     vm.wait()
             sock.unlink(missing_ok=True)
+            if capture == "egl":
+                Path("scanout.sock").unlink(missing_ok=True)
     print(f"RENDER-PROBE: PASS ({mode}; guest proofs, visible regions and QMP key; {work})")
 
 

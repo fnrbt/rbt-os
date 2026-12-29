@@ -1,4 +1,5 @@
 // dotnet fsi --define:HOST_TEST --exec user/machines/test_machines_environment.fsx
+#load "../../lib/protocols/composit_wire.fs" "../../lib/protocols/shell_wire.fs"
 #load "../../services/storage/block_lease.fs" "../../services/storage/block_pool.fs" "MachineProtocol.fs" "MachineServer.fs" "MachinesEnvironment.fs"
 
 open MachinesEnvironment
@@ -66,6 +67,21 @@ let struct (allEntries, beside) = launchActions false (admits [| runs.[0] |] Non
 equal "actions beside a VM" [| "Run userspace"; "Run desktop" |] (labels beside)
 equal "entries stay for pins" 3 allEntries.Length
 
+// The render role needs the desktop's factory, a nested desktop and a signed request.
+let modes = [| Userspace; FullKernel; Managed |]
+let renders available requested = Array.map (fun mode -> grantsRender available mode (fun () -> requested)) modes
+equal "render role granted to nested desktops" [| false; true; true |] (renders true true)
+equal "no render factory" [| false; false; false |] (renders false true)
+equal "generation without the Render/1 contract or request" [| false; false; false |] (renders true false)
+let mutable asked = 0
+let ask () =
+    asked <- asked + 1
+    true
+grantsRender false Managed ask |> ignore
+grantsRender true Userspace ask |> ignore
+equal "the generation is not read in vain" 0 asked
+equal "the generation is asked once" (true, 1) (grantsRender true FullKernel ask, asked)
+
 // Every run advances once per tick, also when others retire during it.
 let ticking = ResizeArray [ 1; 2; 3; 4 ]
 let visited = ResizeArray<int>()
@@ -88,6 +104,60 @@ for width in 2048 .. 7680 do
     let vm, _ = at width 768 FullKernel
     if desktop < 32 || desktop + 960 + 48 > vm || vm + 960 + 32 > width then
         failwithf "windows overlap or leave a desktop of width %d" width
+
+// Both nested desktops get one size, and fit beside each other unscaled.
+let sizeAt width height isolation =
+    let struct (w, h) = viewport width height isolation
+    w, h
+for (width, height), size, desktop, vm in
+    [ (2048, 768), (960, 600), (32, 90), (1040, 90)
+      (2560, 960), (1216, 800), (32, 90), (1296, 90)
+      (2688, 960), (1280, 800), (32, 90), (1360, 90) ] do
+    let name = sprintf "%dx%d" width height
+    equal (name + " sizes") [| 960, 600; size; size |] (Array.map (sizeAt width height) [| Userspace; FullKernel; Managed |])
+    equal (name + " origins") [| 96, 64; vm; desktop |] (Array.map (at width height) [| Userspace; FullKernel; Managed |])
+equal "narrow host" (960, 600) (sizeAt 2047 1440 Managed)
+equal "short host" (960, 600) (sizeAt 2560 719 Managed)
+equal "wide but short host" (1216, 648) (sizeAt 2560 768 Managed)
+equal "tall host of the baseline width" (960, 600) (sizeAt 2048 1440 Managed)
+equal "huge host" (1280, 800) (sizeAt System.Int32.MaxValue System.Int32.MaxValue FullKernel)
+let hugeX, _ = at System.Int32.MaxValue 1440 FullKernel
+if hugeX < 0 || hugeX > System.Int32.MaxValue - 1280 then failwithf "placement overflow: %d" hugeX
+for height in [ 720; 768; 960; 1440 ] do
+    for width in 2048 .. 7680 do
+        let w, h = sizeAt width height Managed
+        let desktop, top = at width height Managed
+        let vm, _ = at width height FullKernel
+        if not (ShellWire.validViewport (ShellWire.encodeViewport w h)) then failwithf "invalid viewport %dx%d" w h
+        if desktop < 32 || desktop + w + 48 > vm || vm + w + 32 > width || top + h + 8 > height then
+            failwithf "viewports overlap or leave a desktop of %dx%d" width height
+
+// Hints: each side is checked by itself, and anything malformed means legacy.
+let decoded hint =
+    let struct (w, h) = ShellWire.decodeViewport hint
+    w, h
+let raw (width: int64) (height: int64) = (height <<< 32) ||| width
+for w, h in [ 960, 600; 1216, 800; 1280, 600; 960, 800; 1280, 800 ] do
+    equal "hint layout" (raw (int64 w) (int64 h)) (ShellWire.encodeViewport w h)
+    equal "hint round trip" (w, h) (decoded (ShellWire.encodeViewport w h))
+for hint in [ 0L; -1L; System.Int64.MinValue; System.Int64.MaxValue; raw 1280L 0L; raw 0L 800L
+              raw 959L 800L; raw 1280L 599L; raw 1281L 800L; raw 1280L 801L
+              raw 0x80000500L 800L; raw 1280L 0x80000320L; raw 0xFFFFFFFFL 800L ] do
+    equal (sprintf "malformed hint %x" hint) (960, 600) (decoded hint)
+for w, h in [ -1, 800; 1280, -1; System.Int32.MinValue, 800; System.Int32.MaxValue, 800; 0, 0; 1281, 800; 1280, 801 ] do
+    equal (sprintf "no hint for %dx%d" w h) 0L (ShellWire.encodeViewport w h)
+
+// Negotiation asks once, and only about a valid size other than the legacy one.
+let negotiated reply width height =
+    let asked = ResizeArray<int64>()
+    let struct (w, h) = ShellWire.negotiateViewport (fun word -> asked.Add word; reply) width height
+    (w, h), List.ofSeq asked
+let query = CompositWire.request ShellWire.SupportsViewport 1280 800
+equal "supported" ((1280, 800), [ query ]) (negotiated 1L 1280 800)
+for reply in [ 0L; -1L; 2L; 1L ||| ShellWire.Repaint; 1L ||| ShellWire.Pending ] do
+    equal (sprintf "unsupported reply %x" reply) ((960, 600), [ query ]) (negotiated reply 1280 800)
+for w, h in [ 960, 600; 1024, 599; 1281, 800; -1, 800; 1280, System.Int32.MinValue ] do
+    equal (sprintf "%dx%d is not asked" w h) ((960, 600), []) (negotiated 1L w h)
 
 equal "desktop title" "RBT desktop: Current OS" (windowTitle Managed "Current OS")
 equal "VM title" "RBT VM: Current OS" (windowTitle FullKernel "Current OS")

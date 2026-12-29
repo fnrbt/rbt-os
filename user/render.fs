@@ -196,3 +196,80 @@ let close (port: Port) =
         if port.Handles.[slot] > 0 then bufRelease port.Handles.[slot]
         port.Handles.[slot] <- 0
         port.Kinds.[slot] <- free
+
+// ---- factory: more lanes on the installed worker ----------------------------
+//
+// A factory is the authority to ask the installed worker's owner for a lane. Only
+// trusted code may hold one: never a guest, nor a client of a minted port. A
+// request names the two server halves of a fresh pair, which already belong to the
+// owner. It serves them only if the factory's holder has both client halves, so a
+// request conveys no other right. Tickets are never reused: a late request or
+// reply names dead rights, even after their rings are recycled.
+
+/// The owner's one word on the announcement ring, once it serves.
+let factoryServing = 1
+/// The owner's one word on a new lane's empty reply ring, once it serves the lane.
+let mintAccepted = 1
+let factoryRingWords = 8
+// The owner may be running a batch for another lane.
+let private mintTimeout = 1000L<ms>
+
+type Factory = private {
+    Requests: SendEndpoint
+    Announced: RecvEndpoint // closed after its one word
+    mutable Serving: bool }
+
+/// Wrap the client halves of an owner's request and announcement rings.
+let createFactory requests announced : Factory =
+    { Requests = requests; Announced = announced; Serving = false }
+
+// Collect the announcement, without blocking.
+let private serving (factory: Factory) : bool =
+    if not factory.Serving && endpointTryRecv factory.Announced = factoryServing then
+        factory.Serving <- true
+        endpointCloseRecv factory.Announced |> ignore
+    factory.Serving
+
+/// Move the factory to a child. With onward, the child may move it again. After
+/// None the caller's factory may be unusable: close it and do not start the child.
+let moveFactory (child: ProcIdentity) (onward: bool) (factory: Factory) : Factory option =
+    let served = serving factory
+    let requests = endpointMoveSend factory.Requests child onward
+    let announced =
+        if served then 0L<recvendpoint> else endpointMoveRecv factory.Announced child onward
+    // As in move: a ring that holds the announcement cannot move, so collect it.
+    let known = served || (int64 announced = 0L && serving factory)
+    if int64 requests <> 0L && (known || int64 announced <> 0L) then
+        Some { Requests = requests; Announced = announced; Serving = known }
+    else None
+
+/// Give up the authority to mint. Lanes already minted stay open.
+let closeFactory (factory: Factory) : unit =
+    endpointCloseSend factory.Requests |> ignore
+    endpointCloseRecv factory.Announced |> ignore
+
+/// Open an independent lane on the installed worker. The caller owns the port and
+/// may move it. Returns None at once if the worker does not serve yet or has ended,
+/// which includes a failed installation, and soon if no lane is free. A busy worker
+/// can block the caller for up to mintTimeout. The caller may try again.
+let mint (factory: Factory) : Port option =
+    let serial = if serving factory then endpointReceiverForSend factory.Requests else 0
+    let owner = if serial > 0 then procIdentityForSerial serial else 0L<procidentity>
+    if int64 owner = 0L then None
+    else
+        let struct (requestCtl, submit, requests) = endpointCreate requestRingWords
+        let struct (resultCtl, replies, result) = endpointCreate completionRingWords
+        let rx = int64 (endpointMoveRecv requests owner false)
+        let tx = int64 (endpointMoveSend replies owner false)
+        // Each right is sent as its ring, then its ticket.
+        let sent =
+            rx <> 0L && tx <> 0L &&
+            endpointTrySend4To factory.Requests serial (int rx) (int (rx >>> 32)) (int tx) (int (tx >>> 32)) = 1
+        if sent && syncUntil (EndpointRecv result) (deadlineInMs mintTimeout) = mintAccepted then
+            Some (create submit result)
+        else
+            // The owner ignores the request if it is still queued, and ends the lane
+            // if it has just accepted it.
+            endpointRevoke requestCtl |> ignore
+            endpointRevoke resultCtl |> ignore
+            None

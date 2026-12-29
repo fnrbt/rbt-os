@@ -5,8 +5,17 @@ open Rbt.Stdlib
 // One ring-3 GPU worker serves up to eight independent render lanes. The host
 // runs one batch at a time and holds at most one undelivered completion per
 // lane, so a client that stops reading delays only itself.
+//
+// An installed worker has two fixed lanes. The other six are minted on request for
+// the holder of its Render.Factory, which is trusted; see user/render.fs. A minted
+// lane ends when its client closes or dies. The worker must then confirm that it
+// disposed of the session before the lane's tag is used again. A lane whose reset
+// is refused is retired, and the others go on. The owner runs until its fixed lanes,
+// its minted lanes and its factory have all closed.
 
 let maxLanes = 8
+// Lanes of an installed worker that are wired at boot and never reused.
+let private fixedLanes = 2
 
 // A ring tag is the host's lane index, plus this flag to end the lane's session.
 let private closeLane = 0x200u
@@ -31,10 +40,30 @@ type private Lane =
       ReplyWords: int      // room in Replies that means it is empty
       mutable Open: bool
       mutable Active: bool // the worker may hold a session for this lane
+      mutable Spare: bool  // a new client may take this tag
+      mutable Exported: bool // this session's first image has been logged
       mutable Serial: int  // last request accepted
       mutable Owed: bool   // Kind and Handle have not been delivered yet
       mutable Kind: int
       mutable Handle: int }
+
+// The owner's ends of a Render.Factory.
+type private Issuer =
+    { Mints: RecvEndpoint
+      Announce: SendEndpoint
+      mutable Accepting: bool }
+
+let private newLane index requests replies replyWords : Lane =
+    { Tag = uint32 (index + 1); Requests = requests; Replies = replies; ReplyWords = replyWords
+      Open = true; Active = false; Spare = false; Exported = false
+      Serial = 0; Owed = false; Kind = Render.failed; Handle = 0 }
+
+// A tag that has no client yet.
+let private spareLane index : Lane =
+    let lane = newLane index 0L<recvendpoint> 0L<sendendpoint> Render.completionWords
+    lane.Open <- false
+    lane.Spare <- true
+    lane
 
 // Snapshot the moved SHM while the worker is stopped. No guest mapping
 // survives in the compositor, and no alias of a client's grant enters PAL.
@@ -165,14 +194,22 @@ let private finishRender worker link (lane: Lane) : Result<struct (int * int), s
             | Ok (struct (outcome, _)) when outcome <> Render.failed ->
                 if backend = 2 then putS "[WIN-GPU] backend=virgl\n"
                 else putS "[WIN-GPU] backend=software\n"
+                // Once per session. The ticket is the worker's, not a host handle.
+                if outcome = Render.image && not lane.Exported then
+                    lane.Exported <- true
+                    putS "[WIN-GPU] first image lane="; putd (int lane.Tag)
+                    putS " serial="; putd lane.Serial
+                    putS " ticket="; putd value; nl ()
             | Ok _ ->
                 putS "[WIN-GPU] render failed lane="; putd (int lane.Tag)
                 putS " serial="; putd lane.Serial; nl ()
             | Error _ -> ()
             result
 
-let private closeSession worker link (lane: Lane) : Result<unit, string> =
-    if not lane.Active then Ok ()
+// End the worker's session. Ok true means it is disposed of, so its tag is unused.
+// Ok false means the worker answered, but could not reset this lane.
+let private closeSession worker link (lane: Lane) : Result<bool, string> =
+    if not lane.Active then Ok true
     else
         lane.Active <- false
         // A close message carries serial 0 and nothing else.
@@ -181,7 +218,11 @@ let private closeSession worker link (lane: Lane) : Result<unit, string> =
             match awaitCompletion worker link lane 0 with
             | Error reason -> Error reason
             | Ok (struct (kind, _, value)) ->
-                if kind = Render.completed && value = 0 && not (channelReadable worker) then Ok ()
+                if value <> 0 || channelReadable worker then Error "invalid close completion"
+                elif kind = Render.completed then Ok true
+                elif kind = Render.failed then
+                    putS "[WIN-GPU] reset refused, retired lane="; putd (int lane.Tag); nl ()
+                    Ok false
                 else Error "invalid close completion"
 
 // ---- client lanes -----------------------------------------------------------
@@ -232,8 +273,9 @@ let private serve worker link scratch (lane: Lane) : Result<bool, string> =
     if lane.Owed then Ok (deliver scratch lane)
     else
         let struct (tag, length, h, serial) = endpointTryRecv4 lane.Requests
-        if tag = NOT_READY then Ok true
-        elif tag <> Render.requestTag || serial <> lane.Serial + 1 then Ok false
+        // Requests are queued whole. A readable lane without one (NOT_READY) holds a
+        // fragment, which would stay readable forever, so that ends the lane too.
+        if tag <> Render.requestTag || serial <> lane.Serial + 1 then Ok false
         else
             lane.Serial <- serial
             match forward link lane length h with
@@ -257,40 +299,104 @@ let private laneReady (lane: Lane) =
     elif lane.Owed then EndpointWritable (lane.Replies, lane.ReplyWords)
     else EndpointReadable lane.Requests
 
-// Choose tries its first event first, so rotate which lane comes first.
-let private nextLane (lanes: Lane[]) first =
+// ---- minted lanes -----------------------------------------------------------
+
+let private closeIssuer (issuer: Issuer) =
+    if issuer.Accepting then
+        issuer.Accepting <- false
+        endpointCloseRecv issuer.Mints |> ignore
+
+let private ticketOf (token: int64) = int (token >>> 32)
+let private tokenOf ring ticket = (int64 ticket <<< 32) ||| (int64 ring &&& 0xFFFFFFFFL)
+
+// True if this owner already uses one of the two rights.
+let private inUse (issuer: Issuer) (lanes: Lane[]) request reply =
+    let same (lane: Lane) =
+        lane.Open && (ticketOf (int64 lane.Requests) = ticketOf request ||
+                      ticketOf (int64 lane.Replies) = ticketOf reply)
+    ticketOf request = ticketOf (int64 issuer.Mints) || Array.exists same lanes
+
+// Take the mint request that is ready. Returns true if it opened a lane. The words
+// are only names: they convey nothing unless this process holds both rights, the
+// factory's holder has both other ends, and neither right is already in use.
+// Anything else is not known to be ours to close, so it is left alone.
+let private admit (issuer: Issuer) (lanes: Lane[]) : bool =
+    let struct (ring, ticket, replyRing, replyTicket) = endpointTryRecv4 issuer.Mints
+    if ring < 0 then
+        // The holder has gone, or left a fragment as in serve.
+        closeIssuer issuer
+        false
+    else
+        let request = tokenOf ring ticket
+        let reply = tokenOf replyRing replyTicket
+        let requests = request * 1L<recvendpoint>
+        let replies = reply * 1L<sendendpoint>
+        // The factory cannot move while words are queued. If it moves after this
+        // read, the holder has already revoked the pair, and nothing matches.
+        let sender = endpointSenderForRecv issuer.Mints
+        let valid =
+            sender > 0 && not (inUse issuer lanes request reply) &&
+            endpointSenderForRecv requests = sender && endpointReceiverForSend replies = sender &&
+            // An empty ring of exactly one completion, as deliver expects.
+            endpointSendRoom replies = Render.completionWords
+        if not valid then false
+        else
+            let mutable slot = 0
+            while slot < lanes.Length && not lanes.[slot].Spare do slot <- slot + 1
+            if slot < lanes.Length && endpointTrySend replies Render.mintAccepted = 1 then
+                lanes.[slot] <- newLane slot requests replies Render.completionWords
+                true
+            else
+                endpointCloseSend replies |> ignore
+                endpointCloseRecv requests |> ignore
+                false
+
+// Choose tries its first event first, so rotate which one comes first. The index
+// after the last lane is the factory's.
+let private nextReady (lanes: Lane[]) (issuer: Issuer) first =
+    let count = lanes.Length + 1
     let mutable ready = Never
-    for i = lanes.Length - 1 downto 0 do
-        let index = (first + i) % lanes.Length
-        ready <- Choose (Wrap (laneReady lanes.[index], fun _ -> index), ready)
+    for i = count - 1 downto 0 do
+        let index = (first + i) % count
+        let event =
+            if index < lanes.Length then laneReady lanes.[index]
+            elif issuer.Accepting then EndpointReadable issuer.Mints
+            else Never
+        ready <- Choose (Wrap (event, fun _ -> index), ready)
     sync ready 0
 
-let private serveLanes worker link scratch (lanes: Lane[]) =
-    let mutable live = lanes.Length
+let private serveLanes worker link scratch (lanes: Lane[]) (issuer: Issuer) =
+    // An installed lane can already have ended when it was announced.
+    let mutable live = 0
+    for lane in lanes do
+        if lane.Open then live <- live + 1
     let mutable first = 0
     let mutable fault = ""
-    while live > 0 && fault = "" do
-        let index = nextLane lanes first
-        let lane = lanes.[index]
-        first <- (index + 1) % lanes.Length
-        match serve worker link scratch lane with
-        | Error reason -> fault <- reason
-        | Ok true -> ()
-        | Ok false ->
-            disconnect lane
-            live <- live - 1
-            // Closing the worker itself ends the last session.
-            if live > 0 then
-                match closeSession worker link lane with
-                | Error reason -> fault <- reason
-                | Ok () -> ()
+    while (live > 0 || issuer.Accepting) && fault = "" do
+        let index = nextReady lanes issuer first
+        first <- (index + 1) % (lanes.Length + 1)
+        if index = lanes.Length then
+            if admit issuer lanes then live <- live + 1
+        else
+            let lane = lanes.[index]
+            match serve worker link scratch lane with
+            | Error reason -> fault <- reason
+            | Ok true -> ()
+            | Ok false ->
+                disconnect lane
+                live <- live - 1
+                // Closing the worker itself ends the last session.
+                if live > 0 || issuer.Accepting then
+                    match closeSession worker link lane with
+                    | Error reason -> fault <- reason
+                    | Ok reset -> lane.Spare <- reset && index >= fixedLanes
     if fault <> "" then
         putS "[WIN-GPU] channel: "; putS fault; nl ()
 
 // Where the worker process gets its image.
 type private Source =
     | Granted of FrozenBuf      // shared with this process when it was spawned
-    | Installed of RecvEndpoint // sent later by the provider, at most once
+    | Installed of RecvEndpoint * Issuer // sent later by the provider, at most once
 
 // Block until the provider sends the image or closes its end. The grant is
 // redeemed before the channel closes, because closing drops whatever is still
@@ -313,17 +419,22 @@ let private receiveInstalled (provision: RecvEndpoint) : FrozenBuf =
 let private takeImage (source: Source) : FrozenBuf =
     match source with
     | Granted elf -> if bufFrozenTake elf then elf else noFrozenBuf
-    | Installed provision -> receiveInstalled provision
+    | Installed (provision, _) -> receiveInstalled provision
 
-// Tell the client of an installed worker that its lane is served from now on. The
-// reply ring is empty, so this fails only if the client is gone.
-let private announce (source: Source) (lanes: Lane[]) : bool =
+// Tell each client of an installed worker that its lane is served from now on. The
+// reply rings are empty, so a send fails only if that client is gone. That ends
+// its own lane and no other. The factory's holder is told last.
+let private announce (source: Source) (lanes: Lane[]) : unit =
     match source with
-    | Granted _ -> true
-    | Installed _ ->
-        endpointTrySend4 lanes.[0].Replies Render.readyWord0 Render.readyWord1 Render.readyWord2 Render.readyWord3 = 1
+    | Granted _ -> ()
+    | Installed (_, issuer) ->
+        for lane in lanes do
+            let sent = endpointTrySend4 lane.Replies Render.readyWord0 Render.readyWord1 Render.readyWord2 Render.readyWord3
+            if sent <> 1 then disconnect lane
+        if endpointTrySend issuer.Announce Render.factoryServing <> 1 then closeIssuer issuer
+        endpointCloseSend issuer.Announce |> ignore
 
-let private run (gate, source, lanes: Lane[]) =
+let private run (gate, source, wired: Lane[]) =
     bufCapStrict ()
     let elf = takeImage source
     if elf <> noFrozenBuf then
@@ -335,13 +446,25 @@ let private run (gate, source, lanes: Lane[]) =
             match PalProbe.openRingWorker gate bytes 65536 with
             | Error reason -> putS "[WIN-GPU] open: "; putS reason; nl ()
             | Ok worker ->
+                let issuer : Issuer =
+                    match source with
+                    | Installed (_, issuer) -> issuer
+                    | Granted _ ->
+                        { Mints = 0L<recvendpoint>; Announce = 0L<sendendpoint>; Accepting = false }
+                let lanes =
+                    if not issuer.Accepting then wired
+                    else
+                        let spares = Array.init (maxLanes - wired.Length) (fun i -> spareLane (wired.Length + i))
+                        Array.append wired spares
                 let m = msgAlloc (int Render.completionBytes)
                 match worker.Ring with
                 | Some link when m > 0 ->
-                    if announce source lanes then serveLanes worker link (msgPayloadK m) lanes
+                    announce source wired
+                    serveLanes worker link (msgPayloadK m) lanes issuer
                 | _ -> putS "[WIN-GPU] open: no ring or scratch memory\n"
                 if m > 0 then msgRelease m
                 // Wake the clients before the slower worker teardown.
+                closeIssuer issuer
                 for lane in lanes do disconnect lane
                 worker.Close ()
     // Every other exit retires this process, which closes its lanes.
@@ -350,10 +473,8 @@ let private wireLane installed index =
     let struct (requestCtl, submit, requests) = endpointCreate Render.requestRingWords
     let struct (resultCtl, replies, result) =
         endpointCreate (if installed then Render.installedRingWords else Render.completionRingWords)
-    let lane : Lane =
-        { Tag = uint32 (index + 1); Requests = requests; Replies = replies
-          ReplyWords = (if installed then Render.installedReplyWords else Render.completionWords)
-          Open = true; Active = false; Serial = 0; Owed = false; Kind = Render.failed; Handle = 0 }
+    let lane =
+        newLane index requests replies (if installed then Render.installedReplyWords else Render.completionWords)
     let port = if installed then Render.createInstalled submit result else Render.create submit result
     struct (port, lane, requestCtl, resultCtl)
 
@@ -396,22 +517,35 @@ let startLanes gate elf count : Render.Port[] =
         bufFrozenRelease elf
         if started then Array.map (fun struct (port, _, _, _) -> port) wired else [||]
 
-/// Start the owner of one lane whose worker image comes later. Returns the send end
-/// for the trusted provider, which sends the image once with
-/// bufFrozenSend4 tx 1 0 image 0, or closes it to start nothing. The port takes no
-/// submissions until Render.readyForDraw. Returns a zero endpoint and None on failure.
-let startInstalled gate : struct (SendEndpoint * Render.Port option) =
+/// Start the owner of two independent lanes whose one worker gets its image later.
+/// Returns the send end for the trusted provider, which sends the image once with
+/// bufFrozenSend4 tx 1 0 image 0, or closes it to start nothing. Neither port takes
+/// submissions until Render.readyForDraw, and each is announced separately. The
+/// factory lets its trusted holder mint up to six more lanes at a time on the same
+/// worker. Returns a zero endpoint, no ports and no factory on failure.
+let startInstalled gate
+    : struct (SendEndpoint * Render.Port option * Render.Port option * Render.Factory option) =
     let struct (provisionCtl, provider, provision) = endpointCreate provisionRingWords
-    let wired = Array.init 1 (fun index -> wireLane true index)
+    let struct (mintCtl, mintRequests, mints) = endpointCreate Render.factoryRingWords
+    let struct (announceCtl, announcer, announced) = endpointCreate Render.factoryRingWords
+    let wired = Array.init fixedLanes (fun index -> wireLane true index)
     let bind child =
         let moved = endpointMoveRecv provision child false
-        if int64 moved = 0L then None else Some (Installed moved)
+        let issuer : Issuer =
+            { Mints = endpointMoveRecv mints child false
+              Announce = endpointMoveSend announcer child false
+              Accepting = true }
+        if int64 moved = 0L || int64 issuer.Mints = 0L || int64 issuer.Announce = 0L then None
+        else Some (Installed (moved, issuer))
     if launch gate wired bind then
-        let struct (port, _, _, _) = wired.[0]
-        struct (provider, Some port)
+        let struct (first, _, _, _) = wired.[0]
+        let struct (second, _, _, _) = wired.[1]
+        struct (provider, Some first, Some second, Some (Render.createFactory mintRequests announced))
     else
         endpointRevoke provisionCtl |> ignore
-        struct (0L<sendendpoint>, None)
+        endpointRevoke mintCtl |> ignore
+        endpointRevoke announceCtl |> ignore
+        struct (0L<sendendpoint>, None, None, None)
 
 /// The two lanes of the existing Win32 desktop.
 let start gate elf =

@@ -499,7 +499,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
           MemTotal = int64 session.PoolPages * pageSizeL }
     gpuDesktopProc session.Display session.Width session.Height session.ThemeName
         { Server = instance; Launch = select; Current = (fun () -> panel); Wayland = wayland; AddServices = addServices
-          Restyled = Some (fun spec -> appearance.Value <- spec)
+          Restyled = Some (fun spec -> appearance.Value <- spec); UiFaces = None
           Clock = session.Clock; Stats = stats; Reopen = (fun () -> monitor); Pending = -1
           Ready = (fun () -> putS "[HOME] ready "; putd session.Width; putc 32; putd session.Height; nl ()) }
         |> ignore

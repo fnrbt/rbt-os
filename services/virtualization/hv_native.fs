@@ -338,6 +338,8 @@ let private writeBoot (low: KPtr) media (plan: Plan) (ram: int64) (tscHz: int64)
     // +0xF0 Notes digest (32 bytes), +0x110 OS generation of both packages,
     // +0x118 Compositor digest (32 bytes).
     hvNativeWritePackages media (kAdd low 0xF0<bytes>)
+    // +0x138 desktop size hint; zero means none.
+    kWr64 low 0x138<bytes> (hvNativeViewportHint media)
 
     // The aperture lies outside RAM and is deliberately not described.
     let map = kAdd low 0x1000<bytes>

@@ -18,10 +18,10 @@ module WindowGuest
 /// The Window contract, shared by both halves.
 let role: Environment.Role = { Id = 20; Version = 1; Rights = 1 }
 
-[<Literal>]
-let private Width = 960
-[<Literal>]
-let private Height = 600
+/// The size for a desktop on this compositor, which must not have started yet: the
+/// given one if the compositor supports it, else the legacy size.
+let negotiate (instance: CompositImage.Instance) (width: int) (height: int) : struct (int * int) =
+    ShellWire.negotiateViewport (CompositImage.invoke instance) width height
 
 // Wire IDs of the forwarded Graphics requests.
 [<Literal>]
@@ -305,6 +305,7 @@ let private wire (server: GpuServerPort) (tx: SendEndpoint) (rx: RecvEndpoint) (
     else None
 
 let private start (tx: SendEndpoint) (rx: RecvEndpoint) : (GpuPort * int * int * Launch.Instance) option =
+    let struct (width, height) = ShellWire.decodeViewport (bootNativeViewport ())
     let struct (display, server) = wireWindow "RBT-OS" 0 0 true
     let struct (control, signal, stop) = endpointCreate 4
     let id =
@@ -324,7 +325,7 @@ let private start (tx: SendEndpoint) (rx: RecvEndpoint) : (GpuPort * int * int *
                   endpointCloseSend signal |> ignore
                   endpointRevoke control |> ignore
               Retired = fun () -> trySync (Retired id) = 1 }
-        Some (display, Width, Height, instance)
+        Some (display, width, height, instance)
 
 /// Connect a granted Window port. Always consumes the port, also on None. The
 /// caller must still hold the right to move both halves, which must be idle.

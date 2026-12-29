@@ -11,10 +11,10 @@ type HvBootMedia = private {
     CmdlineSize: int<bytes>
     InputSize: int<bytes>
     PayloadSize: int<bytes>
-    // Packages admitted for a native guest (hvNativeNotes, hvNativeCompositor),
-    // all from the one signed OS generation; zero means none. Scalars, so a
-    // copy shares nothing mutable. A digest is four little-endian words in
-    // byte order; all zero means that package is absent.
+    // Packages admitted for a native guest (hvNativeNotes, hvNativeCompositor)
+    // and its app catalog (hvNativeCatalog), all from the one signed OS
+    // generation; zero means none. Scalars, so a copy shares nothing mutable. A
+    // digest is four little-endian words in byte order; all zero means absent.
     NativeGeneration: int64
     Notes0: int64
     Notes1: int64
@@ -24,6 +24,12 @@ type HvBootMedia = private {
     Compositor1: int64
     Compositor2: int64
     Compositor3: int64
+    Catalog0: int64
+    Catalog1: int64
+    Catalog2: int64
+    Catalog3: int64
+    // Desktop size hint for a native guest (ShellWire.encodeViewport); zero means none.
+    NativeViewport: int64
 }
 
 [<RequireQualifiedAccess>]
@@ -372,7 +378,9 @@ let private fwMedia (prefix: string) linux scripted =
         else
             Some { Bytes = bytes; KernelSize = ks; InitrdSize = rs; CmdlineSize = cs; InputSize = ins; PayloadSize = ps
                    NativeGeneration = 0L; Notes0 = 0L; Notes1 = 0L; Notes2 = 0L; Notes3 = 0L
-                   Compositor0 = 0L; Compositor1 = 0L; Compositor2 = 0L; Compositor3 = 0L }
+                   Compositor0 = 0L; Compositor1 = 0L; Compositor2 = 0L; Compositor3 = 0L
+                   Catalog0 = 0L; Catalog1 = 0L; Catalog2 = 0L; Catalog3 = 0L
+                   NativeViewport = 0L }
 
 // Kernel composition only, before the first proc dispatch. None never
 // touches virtualization hardware. The result owns one media reference.
@@ -521,7 +529,9 @@ let hvNativeBoot (image: FrozenBuf) (length: int<bytes>) (ramMiB: int) : HvBootI
                Media = { Bytes = image; KernelSize = length; InitrdSize = 0<bytes>; CmdlineSize = 0<bytes>
                          InputSize = 0<bytes>; PayloadSize = 0<bytes>
                          NativeGeneration = 0L; Notes0 = 0L; Notes1 = 0L; Notes2 = 0L; Notes3 = 0L
-                         Compositor0 = 0L; Compositor1 = 0L; Compositor2 = 0L; Compositor3 = 0L } }
+                         Compositor0 = 0L; Compositor1 = 0L; Compositor2 = 0L; Compositor3 = 0L
+                         Catalog0 = 0L; Catalog1 = 0L; Catalog2 = 0L; Catalog3 = 0L
+                         NativeViewport = 0L } }
 
 let private digestHexDigit (c: char) =
     let v = int c
@@ -587,8 +597,30 @@ let hvNativeCompositor (boot: HvBootInput) (generation: int64) (digestHex: strin
                             Compositor2 = digestWord digestHex 2
                             Compositor3 = digestWord digestHex 3 } }
 
-/// Write the 72-byte package extension: Notes digest at p+0, generation at
-/// p+0x20, Compositor digest at p+0x28. An absent package's digest is zero.
+/// Attach the app catalog. digestHex must be GenerationLoader.catalogDigest of the
+/// apps admitted from that generation; otherwise the same rules, ownership and
+/// limits as hvNativeNotes.
+let hvNativeCatalog (boot: HvBootInput) (generation: int64) (digestHex: string) : HvBootInput option =
+    if not (nativeAdmits boot generation digestHex) then None
+    else
+        Some { boot with
+                Media = { boot.Media with
+                            NativeGeneration = generation
+                            Catalog0 = digestWord digestHex 0
+                            Catalog1 = digestWord digestHex 1
+                            Catalog2 = digestWord digestHex 2
+                            Catalog3 = digestWord digestHex 3 } }
+
+/// Attach a desktop size hint (ShellWire.encodeViewport), which the guest validates.
+/// It grants nothing. Ownership is as for hvNativeNotes.
+let hvNativeViewport (boot: HvBootInput) (hint: int64) : HvBootInput =
+    { boot with Media = { boot.Media with NativeViewport = hint } }
+
+let internal hvNativeViewportHint (media: HvBootMedia) : int64 = media.NativeViewport
+
+/// Write the package extension: Notes digest at p+0, generation at p+0x20,
+/// Compositor digest at p+0x28, app catalog digest at p+0x50. An absent digest is
+/// zero. The viewport hint at p+0x48 is the caller's.
 let internal hvNativeWritePackages (media: HvBootMedia) (p: KPtr) =
     kWr64 p 0<bytes> media.Notes0
     kWr64 p 8<bytes> media.Notes1
@@ -599,6 +631,10 @@ let internal hvNativeWritePackages (media: HvBootMedia) (p: KPtr) =
     kWr64 p 48<bytes> media.Compositor1
     kWr64 p 56<bytes> media.Compositor2
     kWr64 p 64<bytes> media.Compositor3
+    kWr64 p 80<bytes> media.Catalog0
+    kWr64 p 88<bytes> media.Catalog1
+    kWr64 p 96<bytes> media.Catalog2
+    kWr64 p 104<bytes> media.Catalog3
 
 /// Capture an image through `read offset count`, which must return exactly
 /// count bytes (at most 64 KiB). Nothing stays allocated on None. The caller

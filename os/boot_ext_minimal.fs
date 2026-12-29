@@ -94,6 +94,11 @@ let recBoot (_plan: RecPlan) (_vfsOut: int) : int = 0
 let wireRootApps (_enabled: bool) : RootApps = { Clients = [||]; Servers = [||] }
 let renderEnvironment () : CapRpc.Worker option = None
 let startRenderWorker (_gate: Ring3Gate) (_count: int) : Render.Port[] = [||]
+let renderEnrolled () : bool = false
+let startInstalledRender (_gate: Ring3Gate)
+    : struct (SendEndpoint * Render.Port option * Render.Port option * Render.Factory option) =
+    struct (0L<sendendpoint>, None, None, None)
+let readRenderScene () : byte[] = Array.zeroCreate<byte> 0
 let webAudioGrant (_client: AudioClient) : BrowserAudio option = None
 
 let componentStart (_gate: Ring3Gate) : unit = ()
@@ -108,7 +113,7 @@ let nativeDevice (_exchange: Wire.Frame -> Wire.Frame option) : bool = false
 let nativeGeneration (_gate: Ring3Gate) (_transport: Wire.Transport) : bool = false
 let nativeCpu (_gate: Ring3Gate) : bool = false
 let nativeBlock (_role: Environment.Role) (_port: Wire.Channel<unit>) : bool = false
-let nativeDesktop (_gate: Ring3Gate) (_window: Wire.Channel<unit>) (_storage: Wire.Channel<unit> option) (_generation: Wire.Transport option) : bool = false
+let nativeDesktop (_gate: Ring3Gate) (_window: Wire.Channel<unit>) (_storage: Wire.Channel<unit> option) (_generation: Wire.Transport option) (_render: Wire.Channel<unit> option) : bool = false
 let nativeDesktopHeap () : HeapSize = heapSize 33554432L<bytes>
 let vmProbe (_gate: Ring3Gate) : unit = ()
 let capBench (_gate: Ring3Gate) : unit = ()
@@ -129,7 +134,12 @@ let startDesktopHome
     (_wallClock: int64) (_netWeb: WebFactory) (_browserCa: FrozenBuf) (_fontPack: FrozenBuf)
     (fontFwHome: FwPort) (fontFwApps: FwPort)
     (_vmLiveImage: FrozenBuf) (_minter: RboMinter) (_recPlan: RecPlan)
-    (_systemLinuxTriggerRing: int) (_vmLiveUrl: bool) : unit =
+    (_systemLinuxTriggerRing: int) (_vmLiveUrl: bool)
+    (renderInstall: SendEndpoint) (scene: Render.Port option)
+    (machineRenders: Render.Factory option) : unit =
+    if int64 renderInstall <> 0L then endpointCloseSend renderInstall |> ignore
+    Option.iter Render.close scene
+    Option.iter Render.closeFactory machineRenders
     if fwPortValid fontFwHome then fwClosePort fontFwHome
     if fwPortValid fontFwApps then fwClosePort fontFwApps
 

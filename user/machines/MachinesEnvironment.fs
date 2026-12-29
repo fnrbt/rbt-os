@@ -118,6 +118,13 @@ let internal refusal (runs: struct (string * Isolation)[]) (disk: string option)
             reason <- Some ("Stop the running RBT-OS " + mode held + " first.")
     reason
 
+/// Whether a machine gets the optional Render/1 role: the root desktop holds a
+/// render factory, the isolation is a nested desktop, and the signed generation
+/// both supports and asks for exactly that contract. requested reads the generation
+/// and is only called if the rest holds. Userspace never gets the role.
+let internal grantsRender (available: bool) isolation (requested: unit -> bool) =
+    available && (isolation = Managed || isolation = FullKernel) && requested ()
+
 /// Visit every run once, whatever happened to the others. visit may remove its
 /// own run, and returns true if the set of event sources has changed.
 let internal sweep (runs: ResizeArray<'T>) (visit: 'T -> bool) =
@@ -126,13 +133,25 @@ let internal sweep (runs: ResizeArray<'T>) (visit: 'T -> bool) =
         if visit runs.[i] then changed <- true
     changed
 
-/// Where a 960x600 window opens on a desktop of this size. A desktop that is wide
-/// enough shows the managed desktop and the VM side by side.
+/// The size of a machine's window on a desktop of this size, the same for both kinds
+/// of nested desktop. The guest may still fall back to the legacy size.
+let internal viewport width height isolation : struct (int * int) =
+    if isolation = Userspace || width < 2048 || height < 720 then
+        struct (ShellWire.ViewportWidth, ShellWire.ViewportHeight)
+    else
+        let w = min ShellWire.MaxViewportWidth (((width - 128) / 2) &&& ~~~15)
+        if w = ShellWire.ViewportWidth then struct (w, ShellWire.ViewportHeight)
+        else struct (w, min ShellWire.MaxViewportHeight ((height - 120) &&& ~~~7))
+
+/// Where that window opens. A desktop that is wide enough shows the managed desktop
+/// and the VM side by side.
 let internal placement width height isolation =
-    let spare = width - 2048
-    if isolation = Userspace || spare < 0 || height < 698 then struct (96, 64)
-    elif isolation = Managed then struct (32 + spare / 4, 90)
-    else struct (1040 + spare / 4 + spare / 2, 90)
+    if isolation = Userspace || width < 2048 || height < 698 then struct (96, 64)
+    else
+        let struct (w, _) = viewport width height isolation
+        let spare = width - 2 * w - 128
+        if isolation = Managed then struct (32 + spare / 4, 90)
+        else struct (w + 80 + int (3L * int64 spare / 4L), 90)
 
 /// Complete within MachineWindows' 28-byte mark for every release and machine name.
 let internal windowTitle isolation (label: string) =
@@ -202,6 +221,8 @@ type State =
           Minter: RboMinter
           Width: int // of the root desktop
           Height: int
+          /// The root desktop can serve render lanes. Only a hint, not an authority.
+          Renders: bool
           Machines: ResizeArray<Machine>
           /// Every run not yet confirmed retired, at most one per isolation.
           Runs: ResizeArray<Running>
@@ -223,7 +244,7 @@ let private attach (s: Storage) =
         refresh m
         Some m
 
-let private create store pool gate windows width height minter : State =
+let private create store pool gate windows width height renders minter : State =
     let machines = ResizeArray<Machine>()
     match pool with
     | Some catalog ->
@@ -233,7 +254,7 @@ let private create store pool gate windows width height minter : State =
             | None -> putS "[RBT-MACHINE] cannot open private journal\n"
     | None -> ()
     { Store = store; Pool = pool; Gate = gate; Windows = windows; Minter = minter
-      Width = width; Height = height
+      Width = width; Height = height; Renders = renders
       Machines = machines; Runs = ResizeArray<Running>(); Serial = 0L; Closed = false }
 
 // The runs of one machine or release, oldest first.
@@ -382,41 +403,47 @@ let private startProcess (state: State) root image ports =
                         if live then CpuDomain.step cpu
                         live)
 
+// Every service is required, except that a desktop can compose without rendering.
 let private needsOf (ports: Launch.Port[]) : Launch.Need[] =
-    Array.map (fun (p: Launch.Port) -> ({ Role = p.Role; Optional = false } : Launch.Need)) ports
+    Array.map (fun (p: Launch.Port) ->
+        ({ Role = p.Role; Optional = (p.Role.Id = RenderGuest.role.Id) } : Launch.Need)) ports
+
+let private withRender (ports: Launch.Port[]) (render: Launch.Port option) =
+    match render with
+    | Some port -> Array.append ports [| port |]
+    | None -> ports
 
 let private stepOf (worker: Launch.Instance option) =
     match worker with
     | None -> None
     | Some instance -> Some (fun () -> not (instance.Retired ()))
 
-// The minter stays here. The desktop's proc gets Notes already sealed, and reads
+// The minter stays here. The desktop's proc gets its apps already sealed, and reads
 // the compositor over its package connection against the ref admitted here.
-let private desktop (state: State) root generation gpu (blocks: Launch.Port) (packages: Launch.Port)
-                    (notes: Packages.PackageRef) (compositor: Packages.PackageRef) =
+let private desktop (state: State) root generation gpu width height (blocks: Launch.Port) (packages: Launch.Port)
+                    (apps: GenerationLoader.App[]) (compositor: Packages.PackageRef) (render: Launch.Port option) =
     let budget: Launch.Budget =
-        { Pages = GuestDesktop.managedPages 960 600; Threads = GuestDesktop.ManagedThreads; Children = 0 }
-    let ports = [| blocks; packages |]
+        { Pages = GuestDesktop.managedPages width height; Threads = GuestDesktop.ManagedThreads; Children = 0 }
+    let ports = withRender [| blocks; packages |] render
     match delegated root budget ports with
     | None -> None
     | Some child ->
-        match GenerationLoader.mintNotes state.Minter generation with
-        | None -> None
-        | Some (sealedNotes, code) ->
-            let worker =
-                if sealedNotes.DigestHex <> notes.DigestHex then None
-                else
-                    let image: GuestDesktop.ManagedImage =
-                        { Display = gpu; Width = 960; Height = 600
-                          Notes = notes; Code = code; Compositor = compositor
-                          Storage = blocks.Channel; Generation = packages.Channel }
-                    let program: Launch.Program<_> = { Image = image; Needs = needsOf ports; MinimumIsolation = 0 }
-                    Launch.launch (GuestDesktop.managedLauncher ()) program child
-            // The proc holds its own reference, or was never started.
-            rboRelease code
-            stepOf worker
+        let items = GuestApps.sealAdmitted state.Minter generation apps
+        try
+            if items.Length = 0 then None
+            else
+                let image: GuestDesktop.ManagedImage =
+                    { Display = gpu; Width = width; Height = height
+                      Apps = items; Compositor = compositor
+                      Storage = blocks.Channel; Generation = packages.Channel
+                      Render = Option.map (fun (p: Launch.Port) -> p.Channel) render }
+                let program: Launch.Program<_> = { Image = image; Needs = needsOf ports; MinimumIsolation = 0 }
+                stepOf (Launch.launch (GuestDesktop.managedLauncher ()) program child)
+        finally
+            // The proc holds its own references, or was never started.
+            GuestApps.release items
 
-let private vm root generation ports (notes: Packages.PackageRef) (compositor: Packages.PackageRef) =
+let private vm root generation width height ports (apps: GenerationLoader.App[]) (compositor: Packages.PackageRef) =
     let budget: Launch.Budget = { Pages = 278528; Threads = 1; Children = 0 }
     match delegated root budget ports with
     | None -> None
@@ -427,11 +454,18 @@ let private vm root generation ports (notes: Packages.PackageRef) (compositor: P
         | Some boot ->
             let number = InstalledDeployment.generation generation
             let withCompositor input = HvBoot.hvNativeCompositor input number compositor.DigestHex
+            let withCatalog input = HvBoot.hvNativeCatalog input number (GenerationLoader.catalogDigest apps)
+            // Read only by signed guests from before the catalog.
+            let withNotes input =
+                match Array.tryFind (fun (app: GenerationLoader.App) -> app.Package.Name = "pkg-notes") apps with
+                | Some notes -> HvBoot.hvNativeNotes input number notes.Package.DigestHex
+                | None -> Some input
             let worker =
-                match HvBoot.hvNativeNotes boot number notes.DigestHex |> Option.bind withCompositor with
+                match withCatalog boot |> Option.bind withNotes |> Option.bind withCompositor with
                 | None -> None
                 | Some sealedBoot ->
-                    let program: Launch.Program<_> = { Image = sealedBoot; Needs = needsOf ports; MinimumIsolation = 2 }
+                    let sized = HvBoot.hvNativeViewport sealedBoot (ShellWire.encodeViewport width height)
+                    let program: Launch.Program<_> = { Image = sized;Needs = needsOf ports; MinimumIsolation = 2 }
                     Launch.launch (HvVmm.nativeLauncher 0) program child
             HvBoot.hvReleaseBootMedia boot.Media
             stepOf worker
@@ -445,18 +479,21 @@ let private disk (state: State) machine =
         | Some grant when BlockProvider.initialize grant -> Some (struct (grant, ignore))
         | _ -> None
 
-let private launch (state: State) id machine isolation generation gpu =
+// render is the client half of a lane for this machine alone, from openMachineAt.
+let private launch (state: State) id machine isolation generation gpu (render: Launch.Port option) =
     let number = InstalledDeployment.generation generation
+    let struct (width, height) = viewport state.Width state.Height isolation
     let budget: Launch.Budget =
         match isolation with
         | FullKernel -> { Pages = 278528; Threads = 1; Children = 1 }
         | Userspace -> { Pages = 3072; Threads = 2; Children = 4 }
-        | Managed -> { Pages = GuestDesktop.managedPages 960 600; Threads = GuestDesktop.ManagedThreads; Children = 1 }
+        | Managed -> { Pages = GuestDesktop.managedPages width height; Threads = GuestDesktop.ManagedThreads; Children = 1 }
     let mutable result = Error "The requested isolation or a required service is unavailable."
     let mutable retained = false
     let busy = refused state machine isolation
     if state.Closed || number <= 0L then result <- Error Changed
     elif busy.IsSome then result <- Error busy.Value
+    elif isolation = Userspace && render.IsSome then () // no such grant for userspace
     else
         match disk state machine with
         | None -> result <- Error "Private storage is unavailable."
@@ -469,7 +506,7 @@ let private launch (state: State) id machine isolation generation gpu =
             // A managed desktop is itself the client of its window.
             let window = if isolation = Managed then None else WindowProvider.openPort gpu
             match blocks, packages, Launch.root budget [||] with
-            | Some b, Some (p, image, notes, compositor), Some root when window.IsSome || isolation = Managed ->
+            | Some b, Some (p, image, apps, compositor), Some root when window.IsSome || isolation = Managed ->
                 let blockPort = BlockProvider.port b
                 let packagePort = GenerationRead.port p
                 let ports =
@@ -477,10 +514,12 @@ let private launch (state: State) id machine isolation generation gpu =
                     | Some w -> [| blockPort; packagePort; WindowProvider.port w |]
                     | None -> [| blockPort; packagePort |]
                 let started =
-                    match isolation, notes, compositor with
-                    | Userspace, _, _ -> startProcess state root image ports
-                    | FullKernel, Some n, Some c -> vm root generation ports n c
-                    | Managed, Some n, Some c -> desktop state root generation gpu blockPort packagePort n c
+                    match isolation, compositor with
+                    | Userspace, _ -> startProcess state root image ports
+                    | FullKernel, Some c when apps.Length > 0 ->
+                        vm root generation width height (withRender ports render) apps c
+                    | Managed, Some c when apps.Length > 0 ->
+                        desktop state root generation gpu width height blockPort packagePort apps c render
                     | _ -> None
                 let track step =
                     state.Serial <- state.Serial + 1L
@@ -511,23 +550,31 @@ let private launch (state: State) id machine isolation generation gpu =
                 Option.iter BlockProvider.close blocks
                 releaseDisk ()
     if not retained then InstalledDeployment.closeGeneration generation
+    // The launch root owns the lane only once it has been granted there. Revoke it
+    // after any failure, including one before that; repeating this is harmless.
+    match result with
+    | Error _ -> Option.iter (fun (port: Launch.Port) -> port.Withdraw ()) render
+    | Ok _ -> ()
     result
 
-let launchPreview state generation gpu = launch state "preview" None FullKernel generation gpu
+/// For any caller with a window port alone. A preview has no render role.
+let launchPreview state generation gpu = launch state "preview" None FullKernel generation gpu None
 
-let private withWindow (state: State) isolation title generation start =
+let private withWindow (state: State) isolation title render generation start =
     let handed = [| false |]
     let struct (x, y) = placement state.Width state.Height isolation
+    let struct (width, height) = viewport state.Width state.Height isolation
     let result =
-        MachineWindows.openWindowAt state.Windows title x y 960 600 (fun gpu ->
+        MachineWindows.openMachineAt state.Windows title x y width height render (fun gpu port ->
             handed.[0] <- true
-            start generation gpu)
+            start generation gpu port)
     if not handed.[0] then InstalledDeployment.closeGeneration generation
     result
 
 let openPreview environments generation =
     match environments with
-    | Some state -> withWindow state FullKernel "RBT-OS preview" generation (launchPreview state)
+    | Some state ->
+        withWindow state FullKernel "RBT-OS preview" false generation (fun g gpu _ -> launchPreview state g gpu)
     | None ->
         InstalledDeployment.closeGeneration generation
         Error "No RBT-OS launch grant."
@@ -700,7 +747,8 @@ let private row state (release: Release) machine revision extra : Instance =
             match acquire release with
             | None -> Error "The signed release is no longer available."
             | Some g ->
-                withWindow state isolation (windowTitle isolation release.Label) g
+                let render = grantsRender state.Renders isolation (fun () -> GenerationLoader.requestsRender g)
+                withWindow state isolation (windowTitle isolation release.Label) render g
                     (launch state release.Id machine isolation)
     // A stopped machine always offers every mode, in fixed places. A running one
     // offers, after Stop, only those that could start beside it.
@@ -765,12 +813,13 @@ let private actions (state: State) =
                 (fun values -> makePrivate state release values.[0]))
     offers.ToArray ()
 
-/// width and height are those of the root desktop. The minter seals Notes for a
-/// managed desktop, and never leaves this proc.
-let register store pool gate windows width height minter delegateMachines =
+/// width and height are those of the root desktop. The minter seals the apps
+/// of a managed desktop, and never leaves this proc. renders says that the root desktop
+/// holds a render factory, which itself never comes here.
+let register store pool gate windows width height renders minter delegateMachines =
     match store with
     | Some packages when PackageDeployment.requiresGeneration () ->
-        let state = create packages pool gate windows width height minter
+        let state = create packages pool gate windows width height renders minter
         let source: Provider =
             { Label = "RBT-OS"; Actions = fun () -> actions state
               Instances = fun () -> instances state }

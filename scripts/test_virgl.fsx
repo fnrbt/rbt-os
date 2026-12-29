@@ -4,7 +4,6 @@
 #load "VirglHost.fsx"
 #load "../lib/graphics/font.fs"
 #load "../../rbt-renderer/PixelRaster.fs"
-#load "../../rbt-gpu/src/Render/Portable.fs"
 #load "../../rbt-renderer/RenderStream.fs"
 
 open System
@@ -34,26 +33,49 @@ let verify (image: Rendered) =
             failwithf "%s at (%d,%d): got %08x, expected %08x" image.Label (i%image.Width) (i/image.Width) pixels.[i] image.Expected.[i]
     pixels
 
-/// One Render/1 session, opened as gpu-worker does for each lane.
+/// Render.maxEnvelope in user/render.fs: what one lane submission can carry.
+let maxEnvelope = 0x1000000
+
+/// One Render/1 session, opened as gpu-worker does for each lane. The driver lets
+/// a session hold 8 images, so no test here makes more than that in one.
 type Lane() =
-    let device = new VirglDevice(Gpu1Transport(submitImage, releaseTexture))
-    let mutable serial = 0UL
+    let device = new VirglDevice(Gpu1Transport(submitImage, submit, releaseTexture))
+    let mutable serial = 0
+    let mutable exported = 0
     let mutable presented : TextureDescriptor option = Option.None
     let exportImage (texture: GpuTexture) (descriptor: TextureDescriptor) (_: uint64) : Result<uint64, string> =
         try
+            if exported = 8 then failwith "This session already holds 8 images"
             let ticket = device.ExportImage texture
+            exported <- exported + 1
             presented <- Some descriptor
             Ok(uint64 ticket)
         with e -> Error e.Message
     let session = new Service.Session(device, Some exportImage)
 
-    /// Submit the frame that `build` makes for the next serial. Its output must be
-    /// a new GPU image of the given size, which outlives this session.
-    member _.Render(label: string, width: int, height: int, expected: uint32[], build: uint64 -> byte[]) : Rendered =
-        serial <- serial + 1UL
+    /// Submit the frame that `build` makes for the next serial.
+    let submitNext (label: string) (build: int -> byte[]) =
+        serial <- serial + 1
         presented <- Option.None
         let envelope = build serial
-        match session.Submit(serial, envelope, envelope.Length) with
+        if envelope.Length = 0 then failwithf "%s: could not encode frame %d" label serial
+        if envelope.Length > maxEnvelope then failwithf "%s: envelope of %d bytes" label envelope.Length
+        session.Submit(uint64 serial, envelope, envelope.Length)
+
+    /// Submit a readback frame, and return its pixels as 0xAARRGGBB.
+    member _.Readback(label: string, width: int, height: int, build: int -> byte[]) : uint32[] =
+        match submitNext label build with
+        | Ok(Service.Bytes bytes) ->
+            if presented.IsSome then failwithf "%s: a readback also presented an image" label
+            if bytes.Length <> width*height*4 then failwithf "%s: got %d bytes for %dx%d" label bytes.Length width height
+            Array.init (width*height) (fun i -> BitConverter.ToUInt32(bytes, 4*i))
+        | Ok output -> failwithf "%s: expected a readback, got %A" label output
+        | Error message -> failwithf "%s: %s" label message
+
+    /// Submit a presenting frame. Its output must be a new GPU image of the given
+    /// size, which outlives this session.
+    member _.Render(label: string, width: int, height: int, expected: uint32[], build: int -> byte[]) : Rendered =
+        match submitNext label build with
         | Ok(Service.Image ticket) ->
             if not (images.ContainsKey(int ticket)) then failwithf "%s: ticket %d has no GPU texture" label ticket
             let descriptor = presented.Value
@@ -88,7 +110,8 @@ let reference width height clear (ops: Op[]) =
         | Image (x0,y0,x1,y1,w,h,texels) ->
             let nearest p src dst = ((p*2+1) * src) / (dst*2)
             paint x0 y0 x1 y1 (fun x y -> texels.[nearest y h (y1-y0) * w + nearest x w (x1-x0)])
-        | Triangle _ -> failwith "triangle covered by the EFI probe"
+        | Triangle _ | PremulRect _ | PremulTriangle _ | Sample _ | Fragment _ | Backdrop _ ->
+            failwithf "The CPU reference does not draw %A" op
     pixels
 
 /// Every image so far, to be checked again after later work and disposal.
@@ -155,6 +178,26 @@ let commandStream lane =
     frame "solid-only reuse" 0x204080
         [| FillRect (6,4,150,112,0x55ae3f); SetClip (180,0,190,100); FillRect (0,0,160,120,0xff0000) |]
 
+/// Read a frame back explicitly. It must match the same reference exactly.
+let readback (lane: Lane) label width height clear ops =
+    let expected = reference width height clear ops
+    let pixels = lane.Readback(label, width, height, fun serial -> RenderStream.encodeReadback serial width height clear ops)
+    for i = 0 to pixels.Length - 1 do
+        if pixels.[i] <> expected.[i] then
+            failwithf "%s at (%d,%d): got %08x, expected %08x" label (i%width) (i/width) pixels.[i] expected.[i]
+    printfn "PASS: %s" label
+
+/// Explicit readbacks between presenting frames of the same session, which must
+/// leave the lane usable. The wide one exceeds the 4 MiB of a vertex buffer.
+let explicitReadback (lane: Lane) =
+    let width, height, clear = 160, 120, 0x304050
+    let ops = [| SetClip (4,6,150,110); picture 0 0 160 120 19 11; FillRect (30,20,90,70,0x9030c0); glyph 60 24 108 120 82 0xfab512 |]
+    readback lane "explicit readback" width height clear ops
+    readback lane "explicit 2688x960 readback" 2688 960 0x182838
+        [| FillRect (0,0,1345,481,0x904020); picture 1025 1 1092 46 67 45
+           SetClip (3,5,2687,959); FillRect (2601,901,2688,960,0x20a060); picture 2625 917 2688 960 63 43 |]
+    frame lane "image after readback" width height clear ops |> ignore
+
 /// An app in a desktop, itself a window of another desktop. Clients and compositor
 /// have separate live sessions on one renderer, and every layer's pixels are the
 /// GPU's own output from the layer below.
@@ -178,14 +221,62 @@ let nestedComposition client compositor =
         (Array.append (window (0,0,120,40)) (window (128,0,160,120)))
     |> ignore
 
+/// Pixels in which any shift, also by a multiple of 256, or another seed shows.
+let pattern seed w h =
+    Array.init (w*h) (fun i ->
+        let x, y = i % w, i / w
+        let channel value shift = uint32 (value &&& 255) <<< shift
+        channel (x*7 + seed*53) 0 ||| channel (y*5 + seed*29) 8 ||| channel ((x ^^^ y) + (x >>> 8)*31 + (y >>> 8)*97 + seed*17) 16)
+
+/// Two 1280x800 guests take turns in live sessions of their own, then a 2688x960
+/// host shows the last screen of each. Every screen has new pixels, and closing one
+/// session must change neither its images nor the other session.
+let wideScenes () =
+    let width, height = 1280, 800
+    let appWidth, appHeight = 1021, 767
+    if GpuRenderSeam.renderSceneBytes width height appWidth appHeight = 0 then failwith "The guest frame exceeds the wire limit"
+    // The window crosses some edges of the screen, and a strip covers part of it.
+    let guest lane name seed x y =
+        let window = visible appWidth appHeight x y
+        compose lane (sprintf "%s screen %d" name seed) (width, height, pattern seed width height)
+            (appWidth, appHeight, pattern (seed + 100) appWidth appHeight)
+            (Array.append (window (0,0,width,333)) (window (0,350,width,height)))
+    let verifyFirst () =
+        let images = rendered.FindAll(fun image -> image.Label.StartsWith "wide guest A")
+        if images.Count <> 3 then failwithf "Expected 3 images of the first guest, got %d" images.Count
+        for image in images do verify image |> ignore
+    use second = new Lane()
+    let left =
+        use first = new Lane()
+        guest first "wide guest A" 1 (-13) 41 |> ignore
+        guest second "wide guest B" 2 300 (-7) |> ignore
+        guest first "wide guest A" 3 300 41 |> ignore
+        guest second "wide guest B" 4 (-13) (-7) |> ignore
+        guest first "wide guest A" 5 (-13) (-7)
+    verifyFirst ()
+    let right = guest second "wide guest B" 6 300 41
+    verifyFirst ()
+    printfn "PASS: closed guest's images unchanged while the other renders"
+    let hostWidth, hostHeight = 2688, 960
+    use host = new Lane()
+    let window x y = visible width height x y (0,0,hostWidth,hostHeight)
+    let desktop =
+        compose host "wide host with one guest" (hostWidth, hostHeight, pattern 7 hostWidth hostHeight) (width, height, left) (window 32 80)
+    compose host "wide host with both guests" (hostWidth, hostHeight, desktop) (width, height, right) (window 1417 177) |> ignore
+
 try
     withRenderer (fun () ->
-        let render () =
+        let stream () =
+            use client = new Lane()
+            commandStream client
+            explicitReadback client
+        let nested () =
             use client = new Lane()
             use compositor = new Lane()
-            commandStream client
             nestedComposition client compositor
-        render ()
+        stream ()
+        nested ()
+        wideScenes ()
         // Later frames, and disposing the sessions, must not have changed any image.
         for image in rendered do verify image |> ignore
         printfn "PASS: %d images unchanged after session disposal" rendered.Count)

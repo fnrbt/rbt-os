@@ -25,9 +25,12 @@ let private opPaint = 2
 let private opClick = 3
 [<Literal>]
 let private opStoreResult = 4
+[<Literal>]
+let private opFace = 5 // ShellWire.Face's page and replies, before Init only
 
 type private State =
-    { mutable W: int
+    { Faces: GuestFaces.Receiver
+      mutable W: int
       mutable H: int
       mutable Gen: int
       mutable Blocks: int
@@ -47,6 +50,29 @@ let private emitText fonts size x baselineY color (text: string) =
     else
         let runs = Text.layoutWithFallback fonts size text
         [ DrawGlyphs(vec2 x baselineY, runs, Solid color) ]
+
+let private textWidth (fonts: Text.FontData list) (size: float) (text: string) : int =
+    if text.Length = 0 then 0
+    else int (ceil (Text.measureWidthWithFallback fonts size text))
+
+/// Shorten text to a pixel width by replacing its middle, so that both ends of a
+/// digest or version stay readable.
+let private fitMiddle (fonts: Text.FontData list) (size: float) (maxW: int) (text: string) : string =
+    if textWidth fonts size text <= maxW then text
+    else
+        let shorten (keep: int) : string =
+            let tail = keep / 2
+            text.Substring(0, keep - tail) + "..." + text.Substring(text.Length - tail, tail)
+        let mutable n = 0
+        let mutable last = text.Length - 1
+        while n < last do
+            let mid = (n + last + 1) / 2
+            if textWidth fonts size (shorten mid) <= maxW then n <- mid else last <- mid - 1
+        if n <= 0 then "" else shorten n
+
+/// A button label centred on whole pixels between x and x + w.
+let private emitCentered (fonts: Text.FontData list) (size: float) (x: int) (w: int) (baselineY: float) color (text: string) =
+    emitText fonts size (float (x + (w - textWidth fonts size text) / 2)) baselineY color text
 
 let private roundedBox x y w h r fill border =
     [ FillRoundedRect(rect (float x) (float y) (float w) (float h), r * 1.0<px>, border)
@@ -92,9 +118,12 @@ let private handleInit (st: State) (page: KPtr) : int64 =
             if versionLen >= 1 && versionLen <= 32 then
                 Some (strFromBytes (kAdd page 96<bytes>) (versionLen * 1<bytes>))
             else None
-        if not st.Ready then
-            let reg = NotoSans.regular ()
-            let bold = NotoSans.bold ()
+        // Once per heap: a retried Init keeps the faces that were adopted.
+        if st.Raster.IsNone then
+            let reg, bold =
+                match GuestFaces.take st.Faces with
+                | Some faces -> faces
+                | None -> NotoSans.regular (), NotoSans.bold ()
             st.RegFonts <- [ reg; bold ]
             st.BoldFonts <- [ bold; reg ]
             st.Raster <- Some (Raster.create ())
@@ -128,11 +157,10 @@ let private handlePaint (st: State) (page: KPtr) : int64 =
                 match st.PackageVersion with
                 | Some version -> "Notes · " + version
                 | None -> "Notes · Dynamic .rbo Package"
-            // Long versions shrink so all 32 characters fit the default 540px window.
-            let titleSize =
-                match st.PackageVersion with
-                | Some version when version.Length > 16 -> 13.0
-                | _ -> 19.0
+            // Card text runs from x = 36 to the same inset on the right.
+            let textW = max 0 (w - 72)
+            let origin = fitMiddle st.BoldFonts 13.0 (max 0 (textW - 22)) "Packages/1 · TrustedManagedRbo"
+            let originW = textWidth st.BoldFonts 13.0 origin + 22
 
             let mutCmds =
                 [ Clear bg
@@ -140,27 +168,32 @@ let private handlePaint (st: State) (page: KPtr) : int64 =
                   FillRect(rect 0.0 0.0 fw 4.0, emerald) ]
                 // Header card
                 @ roundedBox 20 18 (w - 40) 76 12.0 cardBg cardBorder
-                @ emitText st.BoldFonts titleSize 36.0 49.0 white title
-                @ [ FillRoundedRect(rect 36.0 60.0 218.0 20.0, 10.0<px>, emeraldBg) ]
-                @ emitText st.BoldFonts 10.5 47.0 73.5 emerald "Packages/1 · TrustedManagedRbo"
-                @ emitText st.RegFonts 11.0 266.0 74.0 muted ("sha256: " + st.Digest)
+                @ emitText st.BoldFonts 16.0 36.0 39.0 white (fitMiddle st.BoldFonts 16.0 textW title)
+                @ [ FillRoundedRect(rect 36.0 47.0 (float originW) 20.0, 10.0<px>, emeraldBg) ]
+                @ emitText st.BoldFonts 13.0 47.0 62.0 emerald origin
+                @ emitText st.RegFonts 13.0 36.0 85.0 muted (fitMiddle st.RegFonts 13.0 textW ("sha256: " + st.Digest))
                 // Virtualized OS Services card
                 @ roundedBox 20 108 (w - 40) 64 12.0 cardBg cardBorder
-                @ emitText st.BoldFonts 11.5 36.0 130.0 emerald "VIRTUALIZED OS SERVICES (PROFILE-SCOPED)"
-                @ emitText st.RegFonts 12.0 36.0 154.0 white
-                    ("Block/1: " + string st.Blocks + " x 4 KiB · Embedded database · gen=" + string st.Gen)
+                @ emitText st.BoldFonts 13.0 36.0 132.0 emerald
+                    (fitMiddle st.BoldFonts 13.0 textW "Virtualized OS services (profile-scoped)")
+                @ emitText st.RegFonts 13.0 36.0 155.0 white
+                    (fitMiddle st.RegFonts 13.0 textW
+                        ("Block/1: " + string st.Blocks + " x 4 KiB · Embedded database · gen=" + string st.Gen))
                 // Persisted counter display card
                 @ roundedBox 20 186 (w - 40) 88 12.0 (Color.rgb 19uy 29uy 49uy) cardBorder
-                @ emitText st.RegFonts 12.0 36.0 214.0 muted (if st.SaveFailed then "SAVE FAILED - SHOWING LAST CONFIRMED VALUE" else "PROFILE DATABASE")
-                @ emitText st.BoldFonts 30.0 36.0 254.0 white ("Persisted Counter: " + string st.Counter)
+                @ emitText st.RegFonts 13.0 36.0 214.0 muted
+                    (fitMiddle st.RegFonts 13.0 textW
+                        (if st.SaveFailed then "Save failed - showing last confirmed value" else "Profile database"))
+                @ emitText st.BoldFonts 16.0 36.0 246.0 white ("Persisted Counter: " + string st.Counter)
                 // Primary button: [+1 Save to Blocks] at (28, 290, 220, 44)
                 @ roundedBox 28 290 220 44 10.0 accent accentBorder
-                @ emitText st.BoldFonts 14.0 66.0 317.0 white "+1 Save to Blocks"
+                @ emitCentered st.BoldFonts 14.0 28 220 317.0 white "+1 Save to Blocks"
                 // Secondary button: [Reset to 0] at (268, 290, 140, 44)
                 @ roundedBox 268 290 140 44 10.0 slateBtn slateBorder
-                @ emitText st.BoldFonts 14.0 299.0 317.0 white "Reset to 0"
+                @ emitCentered st.BoldFonts 14.0 268 140 317.0 white "Reset to 0"
                 // Footer note
-                @ emitText st.RegFonts 10.5 28.0 358.0 muted "Loaded outside BOOTX64.EFI via ManagedLink · zero AppManager/1 authority"
+                @ emitText st.RegFonts 13.0 28.0 358.0 muted
+                    (fitMiddle st.RegFonts 13.0 (max 0 (w - 56)) "Outside BOOTX64.EFI via ManagedLink · zero AppManager/1 authority")
 
             raster.Init w h
             raster.Submit mutCmds
@@ -189,7 +222,8 @@ let private handleClick (st: State) (p: int64) : int64 =
 
 let main (slot: int64) =
     let st =
-        { W = 0
+        { Faces = GuestFaces.create ()
+          W = 0
           H = 0
           Gen = 0
           Blocks = 0
@@ -206,6 +240,7 @@ let main (slot: int64) =
     let run (word: int64) =
         let op = int (uint64 word >>> 56)
         if word = CompositWire.request CompositWire.Collect 0 0 then collect ()
+        elif op = opFace && st.Raster.IsNone then int64 (GuestFaces.receive st.Faces (kptrOf (payload word)))
         elif op = opInit then handleInit st (kptrOf (payload word))
         elif op = opPaint then handlePaint st (kptrOf (payload word))
         elif op = opClick then handleClick st (payload word)

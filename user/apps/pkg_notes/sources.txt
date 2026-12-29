@@ -28,6 +28,8 @@ lib/protocols/shell_wire.fs
 ../rbt-renderer/Backend.fs
 ../rbt-renderer/Raster.fs
 ../rbt-renderer/Context.fs
+user/browser/WebFont.fs
+lib/graphics/guest_faces.fs
 lib/storage/BlockClient.fs
 lib/storage/block_tree.fs
 lib/database/database.fs

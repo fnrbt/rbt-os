@@ -647,3 +647,48 @@ let hvConsoleSectors (grant: HvDiskGrant) : int64 =
     match grant with
     | Direct backing -> bdevPartitionBlocks backing
     | CowView _ | Prebound _ -> 0L
+
+/// Resolve one FSCVM partition of a read-only device, by its exact label, as a read-only
+/// view. Refused if any exclusion names it, or cannot be told apart. Waits up to 10 s for
+/// the storage scan, so call it from a process. The view is for that process alone: a
+/// guest or worker must only ever get I/O which that process serves.
+let hvReadOnlyPartition (label: string) (exclusions: string[]) : BdevPartition option =
+    let find (text: string) =
+        let mutable found = -1
+        // An unnamed partition has an empty name, which must not match.
+        if text.Length < 1 || text.Length > 36 then found <- -2
+        elif not (kIsNull partNames) then
+            for i = 0 to partCount - 1 do
+                let name = kAdd partNames (i * 64<bytes>)
+                let mutable same = kRd8 name (text.Length * 1<bytes>) = 0
+                let mutable j = 0
+                while same && j < text.Length do
+                    same <- kRd8 name (j * 1<bytes>) = int text.[j]
+                    j <- j + 1
+                if same then found <- if found = -1 then i else -2
+        found
+    let refuse (reason: string) : BdevPartition option =
+        putS "[HV] read-only partition refused: "; putS reason; nl ()
+        None
+    if not (label.StartsWith("FSCVM-")) || label.Length = 6 then refuse "invalid label"
+    elif not (partWaitScan (deadlineInMs 10000L<ms>)) then refuse "storage scan did not finish"
+    else
+        cpuMfence ()
+        let pi = find label
+        let mutable excluded = false
+        for i = 0 to exclusions.Length - 1 do
+            let other = find exclusions.[i]
+            if other = -2 || other = pi then excluded <- true
+        if pi = -2 then refuse "ambiguous label"
+        elif pi < 0 then refuse "not found"
+        elif excluded then refuse "conflicts with another grant"
+        // A full table may have dropped a partition that overlaps this one.
+        elif partCount >= partMax || hvConsoleOverlaps pi then refuse "overlaps another partition"
+        // partAdd turns a PART_VM on a read-only device into PART_OTHER.
+        elif (bdevFlags (partDev pi) &&& BDEV_READ_ONLY) = 0 || partWritable pi <> 0 || partKind pi <> PART_OTHER then
+            refuse "the device is not read-only"
+        else
+            match bdevPartition pi with
+            | Some backing when bdevPartitionBlockBytes backing = HV_DISK_SECTOR ->
+                bdevPartitionSlice backing 0L (bdevPartitionBlocks backing) false
+            | _ -> refuse "not 512-byte sectors"

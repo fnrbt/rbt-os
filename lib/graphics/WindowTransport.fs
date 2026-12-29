@@ -45,11 +45,306 @@ let gpuBindFramebufferPort (port: GpuPort) identity =
     if int64 port.Events <> 0L then endpointCloseRecv port.Events |> ignore
     gpuBindPort { Send = port.Send; Reply = port.Reply; Events = 0L<recvendpoint> } identity
 
+/// Delegated Render/1 sessions over an ordinary shared-memory channel, between an
+/// app and its desktop and between that desktop and the compositor with the render
+/// workers. An envelope passes through unchanged. What comes back is a lease key,
+/// never pixels, a buffer or a device resource. Nothing here needs a window.
+///
+/// One request is in flight per channel, and every wait has a deadline. A malformed
+/// record, another peer, a timeout or a closed lane ends the session.
+module RenderGuest =
+    /// The Render contract. Knowing it conveys no authority.
+    let role : Environment.Role = { Id = 21; Version = 1; Rights = 1 }
+
+    // Draw: serial, width and height, with the envelope attached. End: no words.
+    // Reply: the negated operation, then the serial (0 for End) and a result.
+    let private abi = 0x5252454E44455231L
+    let private drawId = 1
+    let private endId = 2
+
+    // Results other than a positive key.
+    let internal ended = -1    // the session is over
+    let internal notReady = 0  // nothing was drawn; the same serial may be sent again
+    let internal finished = 1  // answer to End
+    let private broken = -2    // the channel is unusable; never sent
+
+    // An app waits longer than its desktop, which waits longer than the host's
+    // own bound on one frame.
+    let private appLimit = 12000
+    let private relayLimit = 10000
+
+    type internal Request =
+        | Draw of serial: int * width: int * height: int * envelope: int
+        | End
+
+    // The caller still owns the frame and its envelope.
+    let internal decode (frame: Wire.Frame) : Request option =
+        if Wire.abi frame <> abi then None
+        elif Wire.id frame = drawId && Wire.count frame = 3 && Wire.kind frame = 1 then
+            Some (Draw (Wire.word frame 0, Wire.word frame 1, Wire.word frame 2, WireIpc.handle (Wire.buffer frame)))
+        elif Wire.id frame = endId && Wire.count frame = 0 && Wire.kind frame = 0 then Some End
+        else None
+
+    let internal reply (request: Request) (result: int) : Wire.Frame =
+        let struct (id, serial) =
+            match request with
+            | Draw (serial, _, _, _) -> struct (drawId, serial)
+            | End -> struct (endId, 0)
+        let frame = Wire.create abi -id 2
+        Wire.put frame 0 serial
+        Wire.put frame 1 result
+        frame
+
+    /// May this be the next draw of a session? The contents stay opaque.
+    let internal admits expected serial width height envelope =
+        let length = bufLen envelope
+        not (vgpuIsImage envelope) && Render.validEnvelopeLength length &&
+        renderAdmits expected serial (renderGpu1TargetBytes width height) length
+
+    // One request and its reply. The frame keeps the caller's reference.
+    let private exchange (link: Wire.Transport) (frame: Wire.Frame) serial : int =
+        match link.Request frame with
+        | None -> broken
+        | Some answer ->
+            let valid =
+                Wire.abi answer = abi && Wire.id answer = -(Wire.id frame) && Wire.kind answer = 0 &&
+                Wire.count answer = 2 && Wire.word answer 0 = serial && Wire.word answer 1 >= ended
+            let result = if valid then Wire.word answer 1 else broken
+            WireIpc.discard answer
+            result
+
+    let private closePair (tx: SendEndpoint) (rx: RecvEndpoint) =
+        endpointCloseSend tx |> ignore
+        endpointCloseRecv rx |> ignore
+
+    // The process at the other end of both lanes, or 0.
+    let private peerOf (tx: SendEndpoint) (rx: RecvEndpoint) =
+        let peer = endpointReceiverForSend tx
+        if peer > 0 && endpointSenderForRecv rx = peer then peer else 0
+
+    // ---- the app ----------------------------------------------------------------
+
+    type Client = private { Link: Wire.Transport; Tx: SendEndpoint; Rx: RecvEndpoint; mutable Serial: int }
+
+    /// Close the channel, which ends the session and drops its images.
+    let close (c: Client) : unit =
+        c.Serial <- 0
+        closePair c.Tx c.Rx
+
+    /// Takes over the channel, whose ends this process must already hold.
+    let connect (channel: Wire.Channel<unit>) : Client =
+        let struct (tx, rx) = WireIpc.endpoints channel
+        let c = { Link = WireIpc.transport tx rx appLimit; Tx = tx; Rx = rx; Serial = 1 }
+        if peerOf tx rx = 0 then close c
+        c
+
+    /// Serial of the next draw, from 1. 0 = the session is over.
+    let next (c: Client) : int = c.Serial
+
+    // The rest of the last page is shared too, and may be recycled memory.
+    let private fill envelope (source: KPtr) length =
+        let mutable offset = 0
+        let mutable ok = true
+        while ok && offset < length do
+            let count = min (length - offset) (bufSpan envelope offset)
+            let target = if count > 0 then bufAtPtr envelope offset count else kptrNull
+            ok <- not (kIsNull target)
+            if ok then
+                kCopy target (kAdd source (offset * 1<bytes>)) (count * 1<bytes>)
+                offset <- offset + count
+        bufFill envelope length (bufCap envelope - length) 0
+        ok
+
+    /// Draw the Render/1 envelope of length bytes at frame, encoded for serial
+    /// next c. Returns the lease key of a finished GPU image of this size, or 0.
+    /// After 0, next tells whether the same serial may be tried again. A session
+    /// keeps its last three images, or fewer above 96 MiB.
+    let draw (c: Client) (width: int) (height: int) (frame: KPtr) (length: int) : int =
+        if c.Serial <= 0 || kIsNull frame || not (Render.validEnvelopeLength length) ||
+           not (renderAdmits c.Serial c.Serial (renderGpu1TargetBytes width height) length) then 0
+        else
+            let envelope = bufAllocTry length
+            if envelope = 0 then 0
+            else
+                let serial = c.Serial
+                let result =
+                    if not (fill envelope frame length) then notReady
+                    else
+                        let request = Wire.create abi drawId 3
+                        Wire.put request 0 serial
+                        Wire.put request 1 width
+                        Wire.put request 2 height
+                        Wire.attachBuffer request (WireIpc.share envelope)
+                        exchange c.Link request serial
+                bufRelease envelope
+                if result > 0 then
+                    c.Serial <- serial + 1
+                    result
+                else
+                    if result <> notReady then close c
+                    0
+
+    // ---- marker of a window that shows a lease ------------------------------------
+
+    let private markerMagic = 0x4B4D3352 // "R3MK"
+    let private markerVersion = 1
+    let private markerBytes = 20
+
+    /// Fill a tightly packed, contiguous window frame of width * height * 4 bytes
+    /// with a reference to a lease: magic, version, key, width, height, then zeros.
+    /// Only a desktop which delegated the lease to this window's owner honors it.
+    let paint (frame: KPtr) (width: int) (height: int) (key: int) : unit =
+        let bytes = renderGpu1TargetBytes width height
+        if not (kIsNull frame) && bytes > 0 then
+            kZero frame (bytes * 1<bytes>)
+            if key > 0 && bytes >= markerBytes then
+                kWr32 frame 4<bytes> markerVersion
+                kWr32 frame 8<bytes> key
+                kWr32 frame 12<bytes> width
+                kWr32 frame 16<bytes> height
+                kWr32 frame 0<bytes> markerMagic
+
+    /// The key in a frame of this size, 0 if it holds ordinary pixels, or -1 for a
+    /// malformed marker. This only reads a claim: see holds.
+    let internal marker buf stride width height : int =
+        if bufRd32 buf 0 <> markerMagic then 0
+        else
+            let version = bufRd32 buf 4
+            let key = bufRd32 buf 8
+            if version = markerVersion && key > 0 && stride = width * 4 &&
+               renderGpu1TargetBytes width height >= markerBytes &&
+               bufRd32 buf 12 = width && bufRd32 buf 16 = height then key
+            else -1
+
+    // ---- the desktop between them ---------------------------------------------------
+
+    [<NoEquality; NoComparison>]
+    type Delegation = private {
+        RootSend: SendEndpoint
+        RootReceive: RecvEndpoint
+        RootLink: Wire.Transport
+        App: Wire.Channel<unit>
+        Requests: RecvEndpoint
+        Replies: SendEndpoint
+        RequestCtl: EndpointCtl
+        ReplyCtl: EndpointCtl
+        mutable Peer: int            // app serial, fixed by its first request
+        mutable Expected: int
+        mutable Leases: RenderLease[] // same policy as the issuer; no images
+        mutable Begun: bool          // the root may hold a session
+        mutable Closed: bool }
+
+    // Each root serves one delegation at a time. Tickets are unique, so an entry
+    // copied into a child process matches nothing there.
+    let mutable private active : Delegation list = []
+
+    /// Idempotent. Closes the app's lane, even one that was never handed over, and
+    /// has the root end the session and drop its images. The root channel stays
+    /// open for the next delegation, unless the root does not answer.
+    let retire (d: Delegation) : unit =
+        if not d.Closed then
+            d.Closed <- true
+            d.Leases <- [||]
+            // Once the app's pair has moved, only these halves are still ours.
+            if not (endpointRevoke d.RequestCtl) then endpointCloseRecv d.Requests |> ignore
+            if not (endpointRevoke d.ReplyCtl) then endpointCloseSend d.Replies |> ignore
+            if d.Begun then
+                d.Begun <- false
+                if exchange d.RootLink (Wire.create abi endId 0) 0 <> finished then closePair d.RootSend d.RootReceive
+            active <- List.filter (fun (other: Delegation) -> not other.Closed) active
+
+    /// Open a private lane for one app on this desktop's root channel, or None if
+    /// the root is closed or already delegated. Its session starts at serial 1.
+    let delegatePort (parent: Wire.Channel<unit>) : Delegation option =
+        let struct (tx, rx) = WireIpc.endpoints parent
+        let mutable busy = false
+        for d in active do
+            if d.RootSend = tx || d.RootReceive = rx then busy <- true
+        if busy || peerOf tx rx = 0 then None
+        else
+            let struct (requestCtl, request, requests) = endpointCreate 32
+            let struct (replyCtl, replies, answer) = endpointCreate 32
+            if int64 requestCtl = 0L || int64 replyCtl = 0L then
+                endpointRevoke requestCtl |> ignore
+                endpointRevoke replyCtl |> ignore
+                None
+            else
+                let d =
+                    { RootSend = tx; RootReceive = rx; RootLink = WireIpc.transport tx rx relayLimit
+                      App = WireIpc.pair<unit> request answer
+                      Requests = requests; Replies = replies; RequestCtl = requestCtl; ReplyCtl = replyCtl
+                      Peer = 0; Expected = 1; Leases = [||]; Begun = false; Closed = false }
+                active <- d :: active
+                Some d
+
+    /// The app's channel, to move to it once, before first use.
+    let port (d: Delegation) : Wire.Channel<unit> = d.App
+
+    /// Did this delegation obtain this lease, at this size, and still keep it?
+    let internal holds (d: Delegation) key width height =
+        not d.Closed && (renderLeaseFind d.Leases key width height).IsSome
+
+    // The root's answer to a draw already checked here. The same buffer goes on.
+    let private relay (d: Delegation) (frame: Wire.Frame) serial width height =
+        d.Begun <- true
+        let result = exchange d.RootLink frame serial
+        if result = broken then
+            // There is nobody left to tell about the end.
+            d.Begun <- false
+            closePair d.RootSend d.RootReceive
+        elif result > 0 then
+            let lease = { LeaseKey = result; LeaseSerial = serial; LeaseW = width; LeaseH = height
+                          LeaseImage = 0; LeaseShown = false }
+            let struct (kept, _) = renderLeaseAdd d.Leases lease
+            d.Leases <- kept
+            d.Expected <- serial + 1
+        result
+
+    let private onRequest (d: Delegation) length =
+        let peer = endpointSenderForRecv d.Requests
+        // Both lanes must belong to the same process, and stay with it.
+        if length <= 0 || peer <= 0 || endpointReceiverForSend d.Replies <> peer ||
+           (d.Peer <> 0 && d.Peer <> peer) then retire d
+        else
+            d.Peer <- peer
+            match WireIpc.receive d.Requests length with
+            | None -> retire d
+            | Some frame ->
+                let answered =
+                    match decode frame with
+                    | Some (Draw (serial, width, height, envelope) as request)
+                        when admits d.Expected serial width height envelope ->
+                        let result = relay d frame serial width height
+                        result >= notReady && WireIpc.trySend d.Replies peer (reply request result)
+                    // An app ends its session by closing its lane.
+                    | _ -> false
+                WireIpc.discard frame
+                if not answered then retire d
+
+    /// Offer this delegation's events. Each does its own work, which may wait for
+    /// the root within its deadline, and yields 1 once the delegation has ended:
+    /// the owner must then collect again.
+    let addRequests (d: Delegation) (events: ResizeArray<Event>) : unit =
+        let add source (handler: int -> unit) =
+            events.Add(Wrap(source, fun value ->
+                if not d.Closed then handler value
+                if d.Closed then 1 else 0))
+        if not d.Closed then
+            add (endpointRecvEvent d.Requests) (onRequest d)
+            add (ReceiverClosed d.Replies) (fun _ -> retire d)
+            add (ReceiverClosed d.RootSend) (fun _ -> retire d)
+
 [<Struct>]
 type GpuServerPort = {
     Request: RecvEndpoint
     Response: SendEndpoint
     Output: SendEndpoint
+    // Host half of a render channel, or zeros. Independent of the window lanes: its
+    // peer may be another process, such as a VM bridge.
+    RenderRequests: RecvEndpoint
+    RenderReplies: SendEndpoint
+    // A guest desktop's own delegation to this window's owner. Never moves.
+    RenderApp: RenderGuest.Delegation option
     Grant: Grant
     CanPresentCandidates: bool
     AppTitle: string
@@ -60,6 +355,7 @@ type GpuServerPort = {
 
 let private gpuNoServerPort =
     { Request = 0L<recvendpoint>; Response = 0L<sendendpoint>; Output = 0L<sendendpoint>
+      RenderRequests = 0L<recvendpoint>; RenderReplies = 0L<sendendpoint>; RenderApp = None
       Grant = Grant.Window; CanPresentCandidates = false; AppTitle = ""; Marking = None; X = 0; Y = 0 }
 
 let wireGraphics grant title x y enabled =
@@ -78,6 +374,7 @@ let wireGraphics grant title x y enabled =
         else
             struct ({ Send = req; Reply = resp; Events = ev },
                     { Request = serverReq; Response = serverResp; Output = serverEv
+                      RenderRequests = 0L<recvendpoint>; RenderReplies = 0L<sendendpoint>; RenderApp = None
                       Grant = grant; CanPresentCandidates = false; AppTitle = title; Marking = None; X = x; Y = y })
 
 // The marking belongs to the host endpoint, never to a client surface request.
@@ -93,6 +390,13 @@ let private gpuTransferServerPort (port: GpuServerPort) identity keepTransfer =
         { Request = endpointMoveRecv port.Request identity keepTransfer
           Response = endpointMoveSend port.Response identity keepTransfer
           Output = if int64 port.Output = 0L then port.Output else endpointMoveSend port.Output identity keepTransfer
+          RenderRequests =
+              if int64 port.RenderRequests = 0L then port.RenderRequests
+              else endpointMoveRecv port.RenderRequests identity keepTransfer
+          RenderReplies =
+              if int64 port.RenderReplies = 0L then port.RenderReplies
+              else endpointMoveSend port.RenderReplies identity keepTransfer
+          RenderApp = None
           Grant = port.Grant; CanPresentCandidates = port.CanPresentCandidates; AppTitle = port.AppTitle
           Marking = port.Marking; X = port.X; Y = port.Y }
 
@@ -108,9 +412,18 @@ let gpuPortFromTokens (sendTok: int64) (replyTok: int64) (evTok: int64) : GpuPor
 let gpuServerPortMoved (old: GpuServerPort) (port: GpuServerPort) =
     int64 old.Request = 0L ||
     (int64 port.Request <> 0L && int64 port.Response <> 0L &&
-     (int64 old.Output = 0L || int64 port.Output <> 0L))
+     (int64 old.Output = 0L || int64 port.Output <> 0L) &&
+     (int64 old.RenderRequests = 0L || int64 port.RenderRequests <> 0L) &&
+     (int64 old.RenderReplies = 0L || int64 port.RenderReplies <> 0L))
 
+let gpuCloseRenderPort (port: GpuServerPort) =
+    if int64 port.RenderRequests <> 0L then endpointCloseRecv port.RenderRequests |> ignore
+    if int64 port.RenderReplies <> 0L then endpointCloseSend port.RenderReplies |> ignore
+
+// A delegation ends with the window it was granted beside.
 let gpuCloseServerPort (port: GpuServerPort) =
+    gpuCloseRenderPort port
+    Option.iter RenderGuest.retire port.RenderApp
     if int64 port.Request <> 0L then endpointCloseRecv port.Request |> ignore
     if int64 port.Response <> 0L then endpointCloseSend port.Response |> ignore
     if int64 port.Output <> 0L then endpointCloseSend port.Output |> ignore
@@ -320,7 +633,8 @@ module NativeRender =
     let private replyLimit = 4000L<ms>
 
     type Context = private { Lane: Render.Port; mutable Busy: bool; mutable Images: int }
-    type Fence = private { Context: Context; Serial: int; FrameW: int; FrameH: int; mutable Pending: bool }
+    // Readback: the envelope copies its target to a buffer instead of presenting it.
+    type Fence = private { Context: Context; Serial: int; FrameW: int; FrameH: int; Readback: bool; mutable Pending: bool }
     type Image = private { Owner: Context; Width: int; Height: int; Gpu: bool; mutable Grant: int }
 
     // Dropping the last reference to a GPU image also frees its host resource.
@@ -362,12 +676,18 @@ module NativeRender =
                     if queued = 0 && endpointReceiverForSend lane.Submit <= 0 then Render.close lane
                     queued
 
+    // An explicit buffer readback of exactly this many pixels. It never carries the
+    // extent of a presented frame, and it is never a GPU token.
+    let private bufferFits handle width height =
+        not (vgpuIsImage handle) && bufMetaGet handle 0 = 0 && bufMetaGet handle 1 = 0 &&
+        int64 (bufLen handle) = int64 width * int64 height * 4L
+
     // Collect a frame of exactly this size: struct (kind, owned buffer). The kind
     // is Render.image, Render.readback, or Render.failed without a buffer. Nobody
     // would collect a late result, so a timeout closes the lane and drops it. A
     // failed completion closes it too: the worker never gives that lane another
     // session, so every later frame would be copied only to be refused.
-    let internal collectFrame (lane: Render.Port) serial width height : struct (int * int) =
+    let private collect (lane: Render.Port) serial width height explicitReadback : struct (int * int) =
         let deadline = deadlineInMs replyLimit
         let struct (firstKind, firstResult) = Render.tryWait lane serial
         let mutable kind = firstKind
@@ -383,29 +703,45 @@ module NativeRender =
             struct (Render.failed, 0)
         else
             let fits =
-                (kind = Render.readback && Render.readbackFits result width height) ||
-                (kind = Render.image && vgpuImageFits result width height)
+                if explicitReadback then kind = Render.readback && bufferFits result width height
+                else
+                    (kind = Render.readback && Render.readbackFits result width height) ||
+                    (kind = Render.image && vgpuImageFits result width height)
             if fits then struct (kind, result)
             else
                 if result > 0 then drop result
                 struct (Render.failed, 0)
 
+    // A presented frame, for callers that submit their own envelopes.
+    let internal collectFrame (lane: Render.Port) serial width height : struct (int * int) =
+        collect lane serial width height false
+
     let connect (port: Render.Port) : Context = { Lane = port; Busy = false; Images = 0 }
     let available (context: Context) = not context.Lane.Closed
     let close (context: Context) = Render.close context.Lane
 
-    // One outstanding submission per context. encode receives the serial and
-    // returns a whole Render/1 envelope, or an empty array if it cannot.
-    let submit (context: Context) width height (encode: int -> byte[]) : Fence option =
+    let private submitMode explicitReadback (context: Context) width height (encode: int -> byte[]) : Fence option =
+        // The worker draws through Gpu/1, not under the smaller desktop limits.
         if context.Busy || not (available context) || context.Images >= maxImages ||
-           width < 1 || width > RENDER_MAX_WIDTH || height < 1 || height > RENDER_MAX_HEIGHT then None
+           renderGpu1TargetBytes width height = 0 then None
         else
             let serial = context.Lane.Next
             let envelope = encode serial
             if submitEnvelope context.Lane serial envelope envelope.Length (fun _ -> true) <> serial then None
             else
                 context.Busy <- true
-                Some { Context = context; Serial = serial; FrameW = width; FrameH = height; Pending = true }
+                Some { Context = context; Serial = serial; FrameW = width; FrameH = height
+                       Readback = explicitReadback; Pending = true }
+
+    // One outstanding submission per context. encode receives the serial and
+    // returns a whole Render/1 envelope, or an empty array if it cannot.
+    let submit (context: Context) width height (encode: int -> byte[]) : Fence option =
+        submitMode false context width height encode
+
+    // As submit, for a probe whose envelope ends in a buffer readback of
+    // width * height * 4 bytes and presents nothing. A presented frame is refused.
+    let submitReadback (context: Context) width height (encode: int -> byte[]) : Fence option =
+        submitMode true context width height encode
 
     // A fence yields its image once. Waiting on it again always fails.
     let wait (fence: Fence) : Image option =
@@ -413,7 +749,7 @@ module NativeRender =
         else
             fence.Pending <- false
             let context = fence.Context
-            let struct (kind, result) = collectFrame context.Lane fence.Serial fence.FrameW fence.FrameH
+            let struct (kind, result) = collect context.Lane fence.Serial fence.FrameW fence.FrameH fence.Readback
             context.Busy <- false
             if kind = Render.failed then None
             else
@@ -423,6 +759,11 @@ module NativeRender =
 
     let draw context width height encode =
         match submit context width height encode with
+        | Some fence -> wait fence
+        | None -> None
+
+    let drawReadback context width height encode =
+        match submitReadback context width height encode with
         | Some fence -> wait fence
         | None -> None
 

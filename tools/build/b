@@ -203,6 +203,9 @@ OS_MANIFEST = "os/files.txt"
 APP_MANIFEST = "user/apps/depth.txt"
 MACHINES_MANIFEST = "user/apps/machines.txt"
 RBT_PRELUDE = "os/rbt_prelude.fs"
+# Checked in, generated from quotations. A unit that compiles it checks it first.
+MOTIF_ASSETS = "../rbt-composit/src/MotifShaderAssets.fs"
+MOTIF_GENERATOR = "../rbt-composit/tools/generate-motif-shaders.fsx"
 EFI_DEPS = ("rbtc", "osimg")
 EFI_FLAGS = ("--kernel", "--entry", "main", "--define", "ADDR64", "--define", "RBT", "--preempt-poll")
 # Selecting the adapter in any image selects its separately compiled actor.
@@ -390,8 +393,25 @@ def unit_extra(ctx):
     return f"rbtc={ctx['rbtc'][0]}{generator} {' '.join(ctx['flags'])} files={' '.join(ctx['sources'])}{packs}"
 
 
+def script_closure(rel):
+    """An F# script and every file it #loads, directly or through another script."""
+    files, todo = [], [os.path.normpath(rel)]
+    while todo:
+        f = todo.pop()
+        if f in files:
+            continue
+        if not (ROOT / f).is_file():
+            raise BuildError(f"{rel}: script input not found: {f}")
+        files.append(f)
+        if f.endswith(".fsx"):
+            for line in re.findall(r"^\s*#load\s+(.+)$", (ROOT / f).read_text(), re.M):
+                todo += [os.path.normpath(Path(f).parent / name) for name in re.findall(r'"([^"]+)"', line)]
+    return files
+
+
 def unit_inputs(ctx):
-    return [*ctx["sources"], *ctx.get("pack_inputs", ()), *ctx.get("package_inputs", ())]
+    return [*ctx["sources"], *ctx.get("pack_inputs", ()), *ctx.get("package_inputs", ()),
+            *ctx.get("motif_inputs", ())]
 
 
 def efi_extra(ctx):
@@ -2277,6 +2297,9 @@ def recipe_unit(ctx, stage, logf):
     path = stage / "out/unit.rbo"
     path.parent.mkdir()
     sources = ctx["sources"]
+    if "motif_inputs" in ctx:
+        run_logged(["dotnet", "fsi", "--exec", MOTIF_GENERATOR, "--check"],
+                   logf, cwd=stage / "src", env=build_env(stage))
     if "protocolgen" in ctx:
         sources = generate_sources(sources, ctx["protocolgen"][1], Path("generated"), stage / "src", logf)
     if "pack_inputs" in ctx:
@@ -2453,6 +2476,9 @@ def resolve_deps(comp, ctx):
             if "lib/protocols/Wire.fs" not in ctx["sources"]:
                 raise BuildError("include lib/protocols/Wire.fs before annotated protocols")
             ctx["protocolgen"] = ensure("protocolgen", {})
+        compiled = {os.path.normpath(f) for f in ctx["sources"]}
+        if MOTIF_ASSETS in compiled:
+            ctx["motif_inputs"] = [f for f in script_closure(MOTIF_GENERATOR) if f not in compiled]
         return
     if "osimg" not in ctx:
         ctx["osimg"] = ensure("osimg", {})

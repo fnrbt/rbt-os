@@ -456,6 +456,33 @@ let readFace (view: View) (handle: int) : byte[] option =
     | Some (bytes, _) -> Some bytes
     | None -> None
 
+/// Largest face that a managed guest accepts, as in ShellWire.MaxFaceBytes.
+[<Literal>]
+let private MaxUiFaceBytes = 524288
+
+/// The raw files of upright Inter 400 and 600, for managed guests. None unless the
+/// view allows both of exactly these faces and each is at most 512 KiB: unlike
+/// desktopFace, this never substitutes another face. The caller owns the copies.
+let uiFaces (view: View) : (byte[] * byte[]) option =
+    let inter =
+        attenuate view
+            { AllowedGenerics = Some [SansSerif]
+              AllowedFamilies = Some ["Inter"]
+              MaxWeight = Some 600
+              AllowItalic = false }
+    let find (weight: int) : FontInfo option =
+        match matchQuery inter "Inter" weight false with
+        | Some info when info.Weight = weight && info.Size <= MaxUiFaceBytes -> Some info
+        | _ -> None
+    match find 400, find 600 with
+    | Some (regular: FontInfo), Some (semibold: FontInfo) ->
+        let regularBytes : byte[] option = readFace inter regular.Handle
+        let semiboldBytes : byte[] option = readFace inter semibold.Handle
+        match regularBytes, semiboldBytes with
+        | Some (r: byte[]), Some (s: byte[]) when r.Length = regular.Size && s.Length = semibold.Size -> Some (r, s)
+        | _ -> None
+    | _ -> None
+
 // Report what was actually opened, not just the catalog's preferred match.
 let logSelection (role: string) (selected: FontInfo option) (fallback: string) =
     putS "[FONT] "; putS role
@@ -541,3 +568,21 @@ let capRpcService (view: View) : CapRpc.Value =
                     | None -> CapRpc.Error CapRpc.denied
                 | _ -> CapRpc.Error CapRpc.badType)
     |]
+
+/// The raw file of upright JetBrains Mono 400, for managed guests that edit text.
+/// None unless the view allows exactly this face and it is at most 512 KiB; like
+/// uiFaces, this never substitutes another face. The caller owns the copy.
+let monoFace (view: View) : byte[] option =
+    let mono =
+        attenuate view
+            { AllowedGenerics = Some [Monospace]
+              AllowedFamilies = Some ["JetBrains Mono"]
+              MaxWeight = Some 400
+              AllowItalic = false }
+    match matchQuery mono "JetBrains Mono" 400 false with
+    | Some (info: FontInfo) when info.Weight = 400 && info.Size <= MaxUiFaceBytes ->
+        let data : byte[] option = readFace mono info.Handle
+        match data with
+        | Some (bytes: byte[]) when bytes.Length = info.Size -> data
+        | _ -> None
+    | _ -> None

@@ -572,10 +572,22 @@ type private DurableLease =
       /// Ends the additional grants. Always called before EndStorage.
       CloseWiring: unit -> unit
       /// Ends the storage lease under both services, which are unbound first. Called
-      /// once. Rolls back a profile pair whose launch was never committed.
+      /// once. Rolls back a profile pair whose launch was never committed. A branch
+      /// lease lasts until the file service has retired as well: see BranchHold.
       EndStorage: unit -> unit
       /// False once unbound. The leases themselves last until the worker retires.
       mutable Serving: bool }
+
+/// What still needs a branch lease, which is released once nothing does. A file service
+/// unbound inside a file request retires only when that request ends, perhaps after the
+/// runner has detached, and its clients need the lease until then.
+[<NoEquality; NoComparison>]
+type private BranchHold =
+    { /// The file service, from when it is offered the lease until it retires.
+      mutable FilesHold: bool
+      /// The disk service and the worker, until the runner detaches.
+      mutable RunnerHolds: bool
+      mutable Released: bool }
 
 [<NoEquality; NoComparison>]
 type private DurableVolume =
@@ -801,10 +813,24 @@ let private attachDurable
                 putS ": "; putS reason; nl ()
                 None
             | Ok lease ->
+                let hold : BranchHold = { FilesHold = false; RunnerHolds = true; Released = false }
+                let releaseUnheld () : unit =
+                    if not hold.FilesHold && not hold.RunnerHolds && not hold.Released then
+                        hold.Released <- true
+                        lease.Release ()
+                let filesRetired () : unit =
+                    hold.FilesHold <- false
+                    releaseUnheld ()
+                let runnerDetached () : unit =
+                    hold.RunnerHolds <- false
+                    releaseUnheld ()
+                let bindFiles () : (NtFileWire.Service * NtFileWire.Grant) option =
+                    // Set first: bindMachine calls filesRetired even if it fails. If the
+                    // disk cannot be bound this never runs, and only the runner holds.
+                    hold.FilesHold <- true
+                    NtFileVolume.bindMachine wallClock lease.Volume req.App.AppId lease.Live filesRetired
                 // No wire: a machine gets its disk and files, whatever its profile.
-                serveLeased None volume req lease.Disk
-                    (fun () -> NtFileVolume.bindMachine wallClock lease.Volume req.App.AppId lease.Live (fun () -> ()))
-                    lease.Release (fun () -> ())
+                serveLeased None volume req lease.Disk bindFiles runnerDetached (fun () -> ())
 
 let private interruptDurable (volume: DurableVolume) : unit =
     match volume.Lease with
@@ -971,7 +997,8 @@ let bindProfile
 /// acquire gets the launch and the disk size in sectors. It must check that the
 /// request's profile generation is the branch's, and lease a private clone to a
 /// disposable run. An Error fails the launch: it never falls back to RAM. Each lease is
-/// released once, after its services are unbound and its worker, if any, has retired.
+/// released once, after its disk is unbound, its file service has retired and its worker,
+/// if any, has too. A file call in progress can put that off until after the launch.
 /// Such launches get no additional grants, even from the provider's wire.
 /// False if the provider is closed, the app is not its own, or the profile has no
 /// name or is already bound, by either function. Nothing is ever replaced.

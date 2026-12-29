@@ -57,7 +57,7 @@ app (W.released true) |> check W.redraw
 render app b |> check (rect 6 16 138 102)
 check 0x7f4080 b.[32,32]
 check 0x00bf80 b.[100,48]
-check 0xf8fafd b.[12,113]
+check 0xf8fafd b.[15,109]
 check 0x5c9ae8 b.[9,105]
 check 0x102040 b.[159,119]
 check 0xe4e6ea b.[66,102]

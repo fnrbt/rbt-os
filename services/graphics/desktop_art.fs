@@ -177,7 +177,7 @@ let private copyCover (source: FrozenBuf) (scratch: KPtr) (px: uint32[]) (w: int
     ok
 
 /// An opaque raster of the art, or its matte when this process has no usable grant.
-let wallpaper (art: int) (width: int) (height: int) : Rbt.Renderer.Framebuffer =
+let wallpaper (art: int) (width: int) (height: int) : Framebuffer =
     let art = if art < 0 || art >= count then 0 else art
     let w = max 1 width
     let h = max 1 height

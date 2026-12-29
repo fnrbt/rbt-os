@@ -8,9 +8,10 @@
 /// Both outcomes end in CLI+HLT, which the VMM sees as a power-off. Only success
 /// writes the completion marker just before it.
 ///
-/// With a window, one desktop service takes the window, generation and block
-/// roles together and runs until its user closes it. Without one, generation and
-/// block are each checked by a short service of their own.
+/// With a window, one desktop service takes the window, generation, block and
+/// render roles together and runs until its user closes it. Without one, generation
+/// and block are each checked by a short service of their own, and render, which
+/// means nothing alone, is refused.
 ///
 /// To add a role: a Job case, its line in runJob and an entry in createPorts.
 module NativeGuest
@@ -23,6 +24,7 @@ type private Job =
     | Device
     | Block
     | Window     // the desktop
+    | Render     // Render/1 for the desktop; never a service of its own
 
 // A role this guest understands. Channel is set while the host grants it.
 // Epoch counts teardowns, so that a client can tell it lost its grant.
@@ -45,7 +47,8 @@ type private Supervisor =
 type private Grants =
     { Main: Wire.Channel<unit> option
       Storage: Wire.Channel<unit> option
-      Generation: Wire.Channel<unit> option }
+      Generation: Wire.Channel<unit> option
+      Render: Wire.Channel<unit> option }
 
 // A channel that a service holds. Both are 0 if it was not granted.
 type private Lane =
@@ -60,6 +63,7 @@ type private ServiceRoot =
       MainLane: Lane
       StorageLane: Lane
       GenerationLane: Lane
+      RenderLane: Lane
       Notify: SendEndpoint }
 
 [<Literal>]
@@ -237,11 +241,12 @@ let private closeLane (lane: Lane) =
 let private runDesktop (root: ServiceRoot) : bool =
     let generation = if laneOpen root.GenerationLane then Some (laneTransport root.GenerationLane) else None
     let storage = if laneOpen root.StorageLane then Some (lanePort root.StorageLane) else None
+    let render = if laneOpen root.RenderLane then Some (lanePort root.RenderLane) else None
     let initialized =
         match generation with
         | None -> true
         | Some transport -> BootExt.nativeGeneration root.Gate transport
-    initialized && BootExt.nativeDesktop root.Gate (lanePort root.MainLane) storage generation
+    initialized && BootExt.nativeDesktop root.Gate (lanePort root.MainLane) storage generation render
 
 let private runJob (root: ServiceRoot) : bool =
     match root.Job with
@@ -250,13 +255,14 @@ let private runJob (root: ServiceRoot) : bool =
     | Job.Device -> BootExt.nativeDevice (laneTransport root.MainLane).Request
     | Job.Block -> BootExt.nativeBlock root.Role (lanePort root.MainLane)
     | Job.Window -> runDesktop root
-    | Job.Work -> false
+    | Job.Work | Job.Render -> false
 
 let private serviceMain (root: ServiceRoot) : unit =
     let ok = runJob root
     closeLane root.MainLane
     closeLane root.StorageLane
     closeLane root.GenerationLane
+    closeLane root.RenderLane
     endpointTrySend root.Notify (if ok then Succeeded else Failed) |> ignore
 
 let private isDesktop (job: Job) =
@@ -283,11 +289,14 @@ let private wireService (s: Supervisor) (job: Job) (role: Environment.Role) (gra
     let main = moveLane grants.Main child (isDesktop job)
     let storage = moveLane grants.Storage child false
     let generation = moveLane grants.Generation child false
-    match main, storage, generation with
-    | Some mainLane, Some storageLane, Some generationLane when int64 signal <> 0L ->
+    // Movable too: the desktop decides which of its procs holds this end.
+    let render = moveLane grants.Render child true
+    match main, storage, generation, render with
+    | Some mainLane, Some storageLane, Some generationLane, Some renderLane when int64 signal <> 0L ->
         let root : ServiceRoot =
             { Job = job; Gate = s.Gate; Role = role
               MainLane = mainLane; StorageLane = storageLane; GenerationLane = generationLane
+              RenderLane = renderLane
               Notify = signal }
         Some root
     | _ -> None
@@ -343,6 +352,7 @@ let private runService (s: Supervisor) (job: Job) (role: Environment.Role) (gran
     closeGrant grants.Main
     closeGrant grants.Storage
     closeGrant grants.Generation
+    closeGrant grants.Render
     fault
 
 // ---- roles ------------------------------------------------------------------
@@ -356,7 +366,8 @@ let private createPorts () : Port[] =
        port "generation" Job.Generation 16 1
        port "device" Job.Device 19 1
        port "block" Job.Block 18 7
-       port "window" Job.Window 20 1 |]
+       port "window" Job.Window 20 1
+       port "render" Job.Render 21 1 |]
 
 // Binding only records the channel; the main loop starts its client. That also
 // covers a role that is granted, or granted again, after Ready.
@@ -375,22 +386,24 @@ let private waiting (port: Port) = port.Channel.IsSome && not port.Served
 // Roles that the desktop takes along with its window.
 let private desktopRole (port: Port) =
     match port.Job with
-    | Job.Generation | Job.Block -> true
+    | Job.Generation | Job.Block | Job.Render -> true
     | _ -> false
 
 let private onlyMain (channel: Wire.Channel<unit> option) : Grants =
-    { Main = channel; Storage = None; Generation = None }
+    { Main = channel; Storage = None; Generation = None; Render = None }
 
 // The desktop's grants: its window, and what its companions hold.
 let private desktopGrants (channel: Wire.Channel<unit>) (companions: Port[]) : Grants =
     let mutable storage = None
     let mutable generation = None
+    let mutable render = None
     for port in companions do
         match port.Job with
         | Job.Block -> storage <- port.Channel
         | Job.Generation -> generation <- port.Channel
+        | Job.Render -> render <- port.Channel
         | _ -> ()
-    { Main = Some channel; Storage = storage; Generation = generation }
+    { Main = Some channel; Storage = storage; Generation = generation; Render = render }
 
 let private runClient (s: Supervisor) (port: Port) (channel: Wire.Channel<unit>) (companions: Port[]) : string =
     match port.Job with
@@ -402,6 +415,10 @@ let private runClient (s: Supervisor) (port: Port) (channel: Wire.Channel<unit>)
         let epoch = port.Epoch
         runService s Job.Window port.Role (desktopGrants channel companions)
             (awaitDesktop s (fun () -> port.Epoch <> epoch))
+    | Job.Render ->
+        // nextPort offers this only when no window is waiting to take it along.
+        closePair channel
+        "granted without a window"
     | job -> runService s job port.Role (onlyMain (Some channel)) (awaitCheck s)
 
 // Work also covers this guest's own CPU use and the offer back to the host.

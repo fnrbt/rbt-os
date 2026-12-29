@@ -31,6 +31,8 @@ let bootNativeLinkBytes () : int<bytes> = 0<bytes>
 let bootNativeGeneration () : int64 = 0L
 let bootNativeNotesDigest () : byte[] = [||]
 let bootNativeCompositorDigest () : byte[] = [||]
+let bootNativeCatalogDigest () : byte[] = [||]
+let bootNativeViewport (): int64 = 0L
 /// Never "" here ("" means a valid handoff): os/rt_boot.fs reports the same fault without a boot page.
 let bootNativeFault () : string = "[RBT-NATIVE] bad boot page"
 let bootCpuCount () = 1

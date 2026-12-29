@@ -83,11 +83,14 @@ let nativeGeneration (gate: Ring3Gate) (transport: Wire.Transport) : bool =
     | None -> false
 let nativeCpu (gate: Ring3Gate) : bool = CpuProbe.run gate
 let nativeBlock (role: Environment.Role) (port: Wire.Channel<unit>) : bool = BlockProvider.inspect role port
-let nativeDesktop (gate: Ring3Gate) (window: Wire.Channel<unit>) (storage: Wire.Channel<unit> option) (generation: Wire.Transport option) : bool =
-    NativeDesktop.run gate window storage generation
+let nativeDesktop (gate: Ring3Gate) (window: Wire.Channel<unit>) (storage: Wire.Channel<unit> option) (generation: Wire.Transport option) (render: Wire.Channel<unit> option) : bool =
+    NativeDesktop.run gate window storage generation render
 // 64 MiB per semispace, plus the wallpaper budget: authenticating a signed 8 MiB
-// compositor holds several temporary copies of it at once.
-let nativeDesktopHeap () : HeapSize = gpuLiveDesktopHeap 134217728L 960 600
+// compositor holds several temporary copies of it at once. The size is the one that
+// WindowGuest.connect returns, before any fallback to the legacy viewport.
+let nativeDesktopHeap () : HeapSize =
+    let struct (width, height) = ShellWire.decodeViewport (bootNativeViewport ())
+    gpuLiveDesktopHeap 134217728L width height
 let vmProbe (gate: Ring3Gate) : unit = BrowserVmSlots.runProbe gate
 let capBench (gate: Ring3Gate) : unit = CapBench.run gate
 let ntCapProbe () : unit = NtCapBridge.bootProbe () |> ignore
@@ -139,7 +142,9 @@ let startDesktopHome
     (wallClock: int64) (netWeb: WebFactory) (browserCa: FrozenBuf) (fontPack: FrozenBuf)
     (fontFwHome: FwPort) (fontFwApps: FwPort)
     (vmLiveImage: FrozenBuf) (minter: RboMinter) (recPlan: RecPlan)
-    (systemLinuxTriggerRing: int) (vmLiveUrl: bool) : unit =
+    (systemLinuxTriggerRing: int) (vmLiveUrl: bool)
+    (renderInstall: SendEndpoint) (scene: Render.Port option)
+    (machineRenders: Render.Factory option) : unit =
     if not (WifiMgr.prepare ()) then kernelPanic "Wi-Fi change subscriptions"
     let struct (displayClient, _) = displayLane
     let defaultSshCfg =
@@ -204,7 +209,10 @@ let startDesktopHome
           RecTrigger = recTrigger
           SystemLinuxTriggerRing = systemLinuxTriggerRing
           InitialUrl = initialUrl
-          SshCfg = defaultSshCfg }
+          SshCfg = defaultSshCfg
+          RenderInstall = renderInstall
+          Scene = scene
+          MachineRenders = machineRenders }
     DesktopHome.start bootEnv |> ignore
     // Desktop Home now has its own references, or the spawn failed.
     DesktopArt.releaseAll art
@@ -224,6 +232,28 @@ let private readGpuWorker () : FrozenBuf =
 /// image. The engine and Win32 profiles start their own worker instead.
 let startRenderWorker (gate: Ring3Gate) (count: int) : Render.Port[] =
     GpuWorkerHost.startLanes gate (readGpuWorker ()) count
+
+/// True if this machine boots an installed, signed desktop. Its render worker comes
+/// only from the running generation, never from fw_cfg.
+let renderEnrolled () : bool = PackageDeployment.enrolled ()
+
+/// Start the owner of the installed render worker, which waits for its signed image.
+/// Returns the provider's send end, the root compositor's lane, Desktop Home's, and
+/// the factory for more lanes, which only Desktop Home may hold.
+let startInstalledRender (gate: Ring3Gate)
+    : struct (SendEndpoint * Render.Port option * Render.Port option * Render.Factory option) =
+    GpuWorkerHost.startInstalled gate
+
+/// The virgl3d probe's one Render/1 frame, made by scripts/render_probe_3d.fsx.
+/// Empty if it is missing, malformed or over 64 KiB.
+let readRenderScene () : byte[] =
+    let source = fwBootObject "opt/fsc/render-scene" 65536
+    let length = bufFrozenLength source
+    let scene = if Render.validEnvelopeLength length then bufFrozenBytes source length else None
+    bufFrozenRelease source
+    match scene with
+    | Some bytes -> bytes
+    | None -> Array.zeroCreate<byte> 0
 
 // One outbound TCP destination for the engine: exactly 6 bytes, big-endian
 // IPv4 then port. Anything absent or malformed grants nothing.

@@ -190,6 +190,17 @@ let private log (what: string) (id: string) : unit =
     ignore id
 #endif
 
+/// An app was leased this root. For a disposable run it is the copy.
+let private logRoot (appId: string) (profileId: string) (root: string) : unit =
+#if !HOST_TEST
+    putS "[NT-BRANCH] acquired "; putS appId; putS "/"; putS profileId
+    putS " root="; putS root; nl ()
+#else
+    ignore appId
+    ignore profileId
+    ignore root
+#endif
+
 // ============================================================================
 // Metadata block
 // ============================================================================
@@ -791,6 +802,7 @@ let provide
                     match NtBranches.acquire opened root appId sectors req.IsCurrent with
                     | Error e -> Error e
                     | Ok lease ->
+                        logRoot appId vm.VmId root
                         slot.Leases <- slot.Leases + 1
                         Ok (releasing lease (fun () -> slot.Leases <- slot.Leases - 1))
             | AppRunner.Disposable ->
@@ -806,7 +818,9 @@ let provide
                         | Error e ->
                             discard owner copy |> ignore
                             Error e
-                        | Ok lease -> Ok (releasing lease (fun () -> discard owner copy |> ignore))
+                        | Ok lease ->
+                            logRoot appId vm.VmId copy
+                            Ok (releasing lease (fun () -> discard owner copy |> ignore))
 
     // ---- Profiles ----
 
@@ -1285,7 +1299,14 @@ let provide
         else
             let problem: string = nameProblem name
             if problem <> "" then Error problem
-            else createBranched cat name vm.VmMark (NtBranches.clone opened source) (limitAs vm)
+            else
+                createBranched cat name vm.VmMark (NtBranches.clone opened source) (fun (made: Vm) ->
+                    match limitAs vm made with
+                    | Error e -> Error e
+                    | Ok () ->
+                        // The last step, so the new machine is complete.
+                        log ("branched " + source + " to") made.VmId
+                        Ok ())
 
     let branch (vm: Vm) (name: string) : Result<string, string> =
         onRoots vm (fun (cat: BlockPool.Catalog) (opened: NtBranches.Store) ->
@@ -1621,30 +1642,53 @@ let private createNonce () : string option =
 /// Call in the process that owns the menu, registry and pool, after the menu's apps
 /// are installed. Pass only a durable pool. The machines last until the menu closes.
 /// Call the second result after RunnerMenu.close, which retires every worker, and
-/// before the pool closes. It closes the branch store.
+/// before the pool closes. It closes the branch store and the game installation.
+/// game adds its installation to every branch launch of the one app it names. That app's
+/// medium and the installation are read whole here, before any app runs. If they are not
+/// the ones that game names, the app's branch launches are refused. Machines with volumes
+/// of their own, and disposable machines, never get the installation.
 let create
     (menu: RunnerMenu.Menu)
     (appReg: AppRunner.Registry<GpuPort, ProcIdentity>)
     (durablePool: BlockPool.Catalog option)
+    (game: NtGameGrant.Plan option)
     (openWindow: string -> (int -> int -> GpuPort -> AppRunner.ArResult<ProcIdentity>) -> Result<string, string>)
     : MachineProtocol.Provider * (unit -> unit) =
     let store: Branches option =
         match durablePool with
         | Some cat -> Some (branches (fun () -> NtBranches.openStore cat StoreBlocks))
         | None -> None
+    // At most one, as app ids are unique.
+    let games: ResizeArray<NtGameGrant.Grant> = ResizeArray<NtGameGrant.Grant>()
     let installed (i: int) : Installed =
         let source: RunnerMenu.Provider = menu.Providers.[i]
         let host: NtRunner.Provider = source.Host
         let appId: string = source.Manifest.AppId
+        // Reads the whole medium, so only here, once per provider.
+        let medium: string option = NtRunner.mediaDigest host
+        // None if this app was not selected. Without branches nothing could use the game.
+        let selected: Result<NtGameGrant.Grant, string> option =
+            match game with
+            | Some plan when Option.isSome store && NtGameGrant.selects plan appId ->
+                Some (NtGameGrant.resolve plan medium)
+            | _ -> None
+        match selected with
+        | Some (Ok grant) -> games.Add grant
+        | _ -> ()
         { Manifest = source.Manifest
-          // Reads the whole medium, so only here, once per provider.
-          MediaId = NtRunner.mediaDigest host
+          MediaId =
+              match selected with
+              | None -> medium
+              | Some (Ok grant) -> Some (NtGameGrant.identity grant)
+              | Some (Error _) -> None
           Bind = fun (profileId: string) ->
               match durablePool with
               | Some cat -> NtRunner.bindProfile host appReg cat appId profileId
               | None -> false
           BindMachine = fun (profileId: string) (acquire: AppRunner.LaunchRequest -> int64 -> Result<NtBranches.Lease, string>) ->
-              NtRunner.bindMachine host appId profileId acquire
+              match selected with
+              | None -> NtRunner.bindMachine host appId profileId acquire
+              | Some result -> NtRunner.bindMachine host appId profileId (NtGameGrant.attach result acquire)
           Ready = fun (profileId: string) -> NtRunner.profileReady host profileId
           Forget = fun (profileId: string) -> NtRunner.forgetRetiredProfile host appReg profileId
           Workers = fun (token: AppRunner.ProfileToken) -> NtRunner.profileWorkers host token
@@ -1656,5 +1700,6 @@ let create
         match store with
         | Some opened -> closeBranches opened
         | None -> ()
+        for i = 0 to games.Count - 1 do NtGameGrant.close games.[i]
     (provider, close)
 #endif

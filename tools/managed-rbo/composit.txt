@@ -44,6 +44,8 @@ user/compositor/Server.fs
 ../rbt-renderer/Backend.fs
 ../rbt-renderer/Raster.fs
 ../rbt-renderer/Context.fs
+user/browser/WebFont.fs
+lib/graphics/guest_faces.fs
 ../rbt-wisp/Reactive.fs
 ../rbt-wisp/Layout.fs
 ../rbt-wisp/Theme.fs
@@ -66,6 +68,8 @@ user/compositor/Server.fs
 ../rbt-composit/src/Applets/FileChooser.fs
 ../rbt-composit/src/Applets/Tray.fs
 ../rbt-composit/src/Applets/Config.fs
+../rbt-composit/src/MotifShaderAssets.fs
+../rbt-composit/src/MotifShaders.fs
 ../rbt-composit/src/WindowDecorations.fs
 ../rbt-composit/src/Desktop/Window.fs
 ../rbt-composit/src/Desktop/Scene.fs

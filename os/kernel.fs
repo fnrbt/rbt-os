@@ -202,6 +202,13 @@ let private sshTerm = fwcfgFind "opt/fsc/ssh-target" <> 0
 let private dualGpuDemo = BootExt.dualGpu.IsSome && fwcfgFind "opt/fsc/gpu-dual-demo" <> 0
 let private bareMetalDesktop = fwcfgPresent () = 0 || fwcfgFind "opt/rbt-os/desktop-home" <> 0
 let private appDesktop = bareMetalDesktop || nativeApps || widget || web || home || directEditor || sshTerm || dualGpuDemo
+let private desktopHome = appDesktop && not nativeApps && not dualGpuDemo && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
+// An enrolled Desktop Home renders only with the signed worker of its running
+// generation. The render probes and GPU demos keep their explicit fw_cfg worker.
+let private installedDesktop =
+    desktopHome && BootExt.renderEnrolled () &&
+    fwcfgFind "opt/fsc/render-probe" = 0 && fwcfgFind "opt/rbt-os/native-window" = 0 &&
+    fwcfgFind "opt/fsc/compblit-test" = 0 && fwcfgFind "opt/fsc/compdemo" = 0
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
 let private homeGuest = home && (fwcfgFind "opt/fsc/home-nt" <> 0 || fwcfgFind "opt/fsc/home-dinah" <> 0)
 let private nativeWeb = (web || home) && fwcfgFind "opt/fsc/browser-image" <> 0
@@ -218,7 +225,7 @@ let private dinahRboProbe = fwcfgFind "opt/fsc/dinah-rbo-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock = if bareMetalDesktop || home || web || dualGpuDemo then BootExt.bootClock (ioPortOf 0x70) else 0L
 let private bootTests = stormLevel > 0 || fwcfgFind "opt/fsc/boot-tests" <> 0 || fwcfgFind "opt/fsc/user-divide" <> 0
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench || fwcfgFind "opt/fsc/gpu-worker" <> 0) stormLevel bootTests
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench || installedDesktop || fwcfgFind "opt/fsc/gpu-worker" <> 0) stormLevel bootTests
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -1086,7 +1093,6 @@ let private displayAudio =
 pageInitPatWc ()
 let private recPlan = BootExt.recPrepare ()
 let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (BootExt.recCaptureServer recPlan))
-let private desktopHome = appDesktop && not nativeApps && not dualGpuDemo && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
 let private rootDisplayLane = wireWindow "Desktop Home" 0 0 (desktopHome || dualGpuDemo)
 // Opt-in graphics lane for one trusted NT desktop client, apart from the guest scanouts.
 let private ntClientEnabled =
@@ -1126,6 +1132,13 @@ let private readThemeName () : string =
             pageFreeK tmp
             s
 let private uiThemeName = readThemeName ()
+// One worker, two lanes: the first is the root compositor's, the second Desktop
+// Home's. Its owner waits until Desktop Home's provider sends the image or closes.
+// The factory, also Desktop Home's, mints more lanes for machine window brokers.
+let private installedRender
+    : struct (SendEndpoint * Render.Port option * Render.Port option * Render.Factory option) =
+    if installedDesktop then BootExt.startInstalledRender userBoot.Gate
+    else struct (0L<sendendpoint>, None, None, None)
 let graphics =
     let struct (uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont) =
         if fontPack = noFrozenBuf then struct (noFrozenBuf, noFrozenBuf, noFrozenBuf, noFrozenBuf)
@@ -1198,8 +1211,17 @@ let graphics =
         ntClientEnabled || (winProbe && fwcfgFind "opt/fsc/win-left" = 0 && fwcfgFind "opt/fsc/win-right" = 0)
     // Called by gpuStart in this process, before it wires the GPU process.
     let startWorker (count: int) : Render.Port[] =
-        if guestWorker then [||] else BootExt.startRenderWorker userBoot.Gate count
-    gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestGrant guestDisplay0 guestDisplay1 mixedDesktop presentation startWorker renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
+        if guestWorker then [||]
+        elif installedDesktop then
+            // Without this lane the root composes on the CPU: fw_cfg is no fallback.
+            let struct (_, rootLane, _, _) = installedRender
+            match rootLane with
+            | Some lane when count = 1 -> [| lane |]
+            | _ ->
+                Option.iter Render.close rootLane
+                [||]
+        else BootExt.startRenderWorker userBoot.Gate count
+    gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestGrant guestDisplay0 guestDisplay1 mixedDesktop presentation startWorker BootExt.readRenderScene renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1556,7 +1578,8 @@ let private linuxTriggerRing =
         ring
     | _ -> 0
 if desktopHome then
-    BootExt.startDesktopHome rootDisplayLane uiThemeName userBoot.Gate wallClock network.web browserCa fontPack firmware.FontHome firmware.FontApps vmLiveImage bootRboMinter recPlan linuxTriggerRing vmLiveUrl
+    let struct (renderInstall, _, homeLane, machineRenders) = installedRender
+    BootExt.startDesktopHome rootDisplayLane uiThemeName userBoot.Gate wallClock network.web browserCa fontPack firmware.FontHome firmware.FontApps vmLiveImage bootRboMinter recPlan linuxTriggerRing vmLiveUrl renderInstall homeLane machineRenders
 else
     fwClosePort firmware.FontHome
     fwClosePort firmware.FontApps

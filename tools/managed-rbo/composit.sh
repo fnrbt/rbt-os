@@ -16,6 +16,7 @@ mkdir -p .cache
 work=$(mktemp -d "$PWD/.cache/composit-rbo.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 ulimit -c 0
+dotnet fsi --exec ../rbt-composit/tools/generate-motif-shaders.fsx --check
 mapfile -t sources < <(bash scripts/os_files.sh tools/managed-rbo/composit.txt)
 cd tools/managed-rbo
 dotnet build ManagedRbo.fsproj --artifacts-path "$work" -o "$work/host" -p:CompilerDir="$compiler" --nologo -v:q

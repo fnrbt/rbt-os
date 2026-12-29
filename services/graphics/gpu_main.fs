@@ -821,34 +821,6 @@ let private gfxSpawnDesktop outer (ports: GpuServerPort[]) w h themeName =
         gpuCloseServerPorts ports
     id
 
-// The virgl3d scene is one Render/1 frame made by scripts/render_probe_3d.fsx
-// and consumed only by gfxRunVirgl3dProbe. fwBootObject is compiled after this
-// file, so scan the fw_cfg directory here for the selector and length.
-let private gfxSceneMaxBytes = 65536
-
-let private gfxReadRenderScene () : byte[] =
-    let mutable key = 0
-    let mutable length = 0
-    if fwcfgPresent () <> 0 then
-        fwcfgSel 0x19
-        let count = fwcfgBE 4
-        let mutable i = 0
-        while i < count && i < 4096 do
-            let size = fwcfgBE 4
-            let selector = fwcfgBE 2
-            let _ = fwcfgBE 2
-            if fwcfgNameIs "opt/fsc/render-scene" = 1 && key = 0 then
-                key <- selector
-                length <- size
-            i <- i + 1
-    if key = 0 || not (Render.validEnvelopeLength length) || length > gfxSceneMaxBytes then Array.zeroCreate<byte> 0
-    else
-        let scene = Array.zeroCreate<byte> length
-        fwcfgSel key
-        for i = 0 to length - 1 do
-            scene.[i] <- byte (fwcfgByte ())
-        scene
-
 let private gfxChannelNear actual expected tol =
     let d = if actual > expected then actual - expected else expected - actual
     d <= tol
@@ -908,8 +880,9 @@ let private gfxCheckScene pixels w =
 // The render worker compiles the scene's RGIR shaders and draws two depth-tested
 // indexed triangles with a uniform tint. This process only submits the frame and
 // checks the readback: it builds no GPU commands. The frame presents nothing, so
-// its readback has no extent and drawReadback must check the byte length.
-let private gfxRunVirgl3dProbe (render: Render.Port option) =
+// its readback has no extent and drawReadback must check the byte length. `scene`
+// is that frame, read by the boot process, or empty.
+let private gfxRunVirgl3dProbe (render: Render.Port option) (scene: byte[]) =
     bufCapStrict ()
     let w = 320
     let h = 240
@@ -918,7 +891,6 @@ let private gfxRunVirgl3dProbe (render: Render.Port option) =
     // The worker renders in software without VirGL. That must not pass here.
     let accelerated = vgpuUsesVirgl ()
     if not accelerated then putS "[VIRGL3D] VirGL unavailable FAIL\n"
-    let scene = gfxReadRenderScene ()
     if scene.Length = 0 then putS "[VIRGL3D] render scene missing or invalid FAIL\n"
     let pixOk =
         match render with
@@ -985,7 +957,8 @@ let private gfxRenderProofStart outer (render: Render.Port option) mode renderEn
             0L<procidentity>
     let app =
         if nested <> 0L<procidentity> then
-            spawnWithEndpointWiring "render-probe" 0 (heapSize 1048576L<bytes>) 0L<bytes>
+            // Encoded frames carry shaders and texture pixels in managed arrays.
+            spawnWithEndpointWiring "render-probe" 0 (heapSize 8388608L<bytes>) 0L<bytes>
                 (fun owner ->
                     let client = gpuBindPort client owner
                     let wrong = gpuBindPort wrong owner
@@ -1075,7 +1048,7 @@ let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) (wm2TitleBuf: F
         nl ()
         Some { DesktopHost.Regular = regFace; DesktopHost.Bold = boldFace; DesktopHost.Wm2Title = wm2Opt; DesktopHost.Menu = menuOpt }
 
-let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render: Render.Port option, scene: Render.Port option, proof, deep, trace, renderEnv, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName) =
+let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render: Render.Port option, scene: Render.Port option, proof, probeScene: byte[], deep, trace, renderEnv, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName) =
     let audio = displayAudioState audioPort
     let uiFonts = loadUiFonts uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont
     putS "[GPU-P] detect + bind in the GPU proc\n"
@@ -1104,7 +1077,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
             // The display is bound, so the worker can now use the device. It
             // submits from its own process and never waits for gpuProc.
             if proof = RenderProbeVirgl3d then
-                gfxRunVirgl3dProbe render
+                gfxRunVirgl3dProbe render probeScene
                 syncUntil Never deadlineNever |> ignore
             elif proof = NativeGpuWindow && Option.isNone render then
                 // Never pass off a software window as the accelerated one.
@@ -1131,7 +1104,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
 
 type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort }
 
-let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guestGrant guest0 guest1 mixed presentation (startWorker: int -> Render.Port[]) renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (uiWm2TitleFont: FrozenBuf) (uiMenuFont: FrozenBuf) (themeName: string) =
+let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guestGrant guest0 guest1 mixed presentation (startWorker: int -> Render.Port[]) (readScene: unit -> byte[]) renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (uiWm2TitleFont: FrozenBuf) (uiMenuFont: FrozenBuf) (themeName: string) =
     let root = gpuDisplayRoot ()
     let proof = gfxRenderProbeMode ()
     let trace =
@@ -1150,6 +1123,8 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
             else
                 fwcfgSel key
                 fwcfgByte () = 50
+    // Read here, in the caller's process. The GPU process gets a bounded copy.
+    let probeScene : byte[] = if proof = RenderProbeVirgl3d then readScene () else Array.zeroCreate<byte> 0
     let presentation = if proof = RenderProbeOff then presentation else GpuApplicationDesktop
     let demo = presentation = GpuCompositorDemo
     let applications = presentation = GpuApplicationDesktop
@@ -1199,8 +1174,8 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         // The probe lane moves once more, to its client. The scene lane stays.
         let probeLane = Option.bind (Render.move owner true) render
         let sceneLane = Option.bind (Render.move owner false) scene
-        if Option.isSome probeLane <> Option.isSome render || Option.isSome sceneLane <> Option.isSome scene then
-            wired <- false
+        // A lost scene lane only means composing on the CPU, so it cannot stop boot.
+        if Option.isSome probeLane <> Option.isSome render then wired <- false
         let audio = if audioPort.Send = 0L<sendendpoint> then displayAudioAbsent else displayAudioMove audioPort owner
         let captured = Option.map (fun p -> captureMoveServer p owner) capture
         match fwMovePort firmware owner true with
@@ -1231,13 +1206,15 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
             if not menuOk then None
             else
                 let env = Option.map (fun worker -> CapRpc.wireClient worker owner true) renderEnv
-                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, probeLane, sceneLane, proof, deep, trace, env, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName)
+                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, probeLane, sceneLane, proof, probeScene, deep, trace, env, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName)
         | _ -> None
     // The process itself detects the display, so allow for a 4K output.
     let pid = spawnWithEndpointWiring "gpu" 0 (gpuDesktopHeap themeName 3840 2160) 524288L<bytes> wire gpuMain
     putS "[GPU] pid="
     putd (int (procIdentityPid pid))
     nl ()
+    // Closes only what did not move: the tokens of a moved lane are stale here.
+    Option.iter Render.close scene
     if pid = 0L<procidentity> then
         gpuCloseServerPorts ports
         gpuClosePort demoA
@@ -1248,7 +1225,6 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         gpuClosePort console
         gpuClosePort outer
         Option.iter Render.close render
-        Option.iter Render.close scene
         kernelPanic "GPU endpoint wiring"
     if appFile <> 0L then AppHost.start appClients (AppHost.readPages appFile) [||]
     { Guest0 = guestA; Guest1 = guestB; Linux = linux; Console = console }

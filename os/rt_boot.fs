@@ -67,8 +67,8 @@ let bootNativeLink () : KPtr = kptrOf (if bootNative () then rtBootRd 0xC8L else
 let bootNativeLinkBytes () : int<bytes> = (if bootNative () then int (rtBootRd 0xD0L) else 0) * 1<bytes>
 // Optional package admission, set by the host's composer from the signed OS it
 // selected: +0xF0 Notes digest (32 bytes), +0x110 OS generation, +0x118
-// Compositor digest (32 bytes). A zero generation means neither; a zero digest
-// means that package is absent.
+// Compositor digest (32 bytes), +0x140 app catalog digest (32 bytes). A zero
+// generation means none of them; a zero digest means that one is absent.
 /// Generation of the signed OS that admitted the packages; 0 = none, or not a native guest.
 let bootNativeGeneration () : int64 =
     let generation = if bootNative () then rtBootRd 0x110L else 0L
@@ -86,6 +86,10 @@ let private rtNativeDigest (off: int64) : byte[] =
 let bootNativeNotesDigest () : byte[] = rtNativeDigest 0xF0L
 /// The admitted Compositor package digest, on the same terms.
 let bootNativeCompositorDigest () : byte[] = rtNativeDigest 0x118L
+/// The digest of the admitted app catalog, on the same terms.
+let bootNativeCatalogDigest () : byte[] = rtNativeDigest 0x140L
+/// Unvalidated desktop size hint at +0x138 (ShellWire.decodeViewport); 0 = none.
+let bootNativeViewport () : int64 = if bootNative () then rtBootRd 0x138L else 0L
 /// 0 = unknown (ap.fs counts the MADT).
 let bootCpuCount () : int = if bootNative () then 1 else 0
 

@@ -70,6 +70,10 @@ let RENDER_GPU1_MAX_BUFFER_BYTES = 4 * 1024 * 1024
 // Page-rounded guest backing of one submission: all uploads plus the readback.
 let RENDER_GPU1_MAX_BACKED_BYTES = 64 * 1024 * 1024
 
+// A layered window frame: base pixels, this header, then application pixels.
+let RENDER_SCENE_HEADER = 2048
+let RENDER_SCENE_MAX_BYTES = 8 * 1024 * 1024
+
 // Persistent GPU-only attachments, per granted client.
 let RENDER_CACHE_SLOTS = 64
 let RENDER_CACHE_MAX_BYTES = 256 * 1024 * 1024
@@ -376,6 +380,40 @@ let renderValidateCreate (req: RenderCreateReq) =
 let renderValidateGpu1Create (req: RenderCreateReq) =
     renderValidateCreateWithin RENDER_GPU1_MAX_SIDE RENDER_GPU1_MAX_SIDE RENDER_GPU1_MAX_TEXTURE_BYTES
                                RENDER_GPU1_MAX_BUFFER_BYTES RENDER_GPU1_MAX_BUFFER_BYTES req
+
+// Bytes of a tightly packed BGRA8 Gpu/1 target, or 0 if its size is not allowed.
+// A readback of it has the same limit: its staging buffer is only copied, so the
+// bound on vertex, index and constant buffers does not apply.
+let renderGpu1TargetBytes (width: int) (height: int) =
+    if width < 1 || width > RENDER_GPU1_MAX_SIDE || height < 1 || height > RENDER_GPU1_MAX_SIDE then 0
+    else
+        let bytes = int64 width * int64 height * 4L
+        if bytes > int64 RENDER_GPU1_MAX_TEXTURE_BYTES then 0 else int bytes
+
+// Exact bytes of a layered frame, or 0 if either image or the total is too large.
+// Application rows are packed, whatever the stride of their source.
+let renderSceneBytes (width: int) (height: int) (appWidth: int) (appHeight: int) =
+    let size = renderGpu1TargetBytes width height
+    let app = renderGpu1TargetBytes appWidth appHeight
+    if size = 0 || app = 0 then 0
+    else
+        let total = int64 size + int64 RENDER_SCENE_HEADER + int64 app
+        if total > int64 RENDER_SCENE_MAX_BYTES then 0 else int total
+
+// A hosted output owns two spare frames. One is free while its parent holds no
+// reference to it. Returns the spare to send with `need` bytes, or -1.
+let renderPickSpare (need: int) (firstFree: bool) (firstCap: int) (secondFree: bool) (secondCap: int) =
+    if firstFree && firstCap >= need then 0
+    elif secondFree && secondCap >= need then 1
+    else -1
+
+// The free spare to enlarge before sending `need` bytes. -1 = none: one already
+// fits, or the parent holds both and the sender has to wait.
+let renderGrowSpare (need: int) (firstFree: bool) (firstCap: int) (secondFree: bool) (secondCap: int) =
+    if renderPickSpare need firstFree firstCap secondFree secondCap >= 0 then -1
+    elif firstFree then 0
+    elif secondFree then 1
+    else -1
 
 let private renderCreateWith (validate: RenderCreateReq -> int) (table: RenderTable) (client: int) (req: RenderCreateReq) (backingRef: int) =
     if not (renderClientValid table client) then struct (RENDER_ERR_BAD_CLIENT, -1)

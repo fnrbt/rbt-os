@@ -95,7 +95,30 @@ let private bootAppearance () =
         { current with Panel = Theme.motifTheme }
     else current
 
-let create server width height epoch stats catalog launch focus switch exit request =
+let private lendChunk (page: KPtr) op (call: int64 -> int64) role (data: byte[]) offset count =
+    kWr32 page 0<bytes> role
+    kWr32 page 4<bytes> data.Length
+    kWr32 page 8<bytes> offset
+    kWr32 page 12<bytes> count
+    kCopyArrayBytes (kAdd page (FaceHeaderBytes * 1<bytes>)) data offset count
+    int (call (pack op (int64 page)))
+
+/// Lend both UI faces to a guest through `page`, which must be free. Nothing is
+/// kept or shared: each chunk is copied by the guest before `call` returns. `op`
+/// is the guest's own number for ShellWire.Face. True if it adopted them.
+let lendFaces (page: KPtr) op (call: int64 -> int64) faces =
+    offerFaces faces (fun role data offset count -> lendChunk page op call role data offset count)
+
+/// Lend the optional code face in the same way, once lendFaces returned true and
+/// before the guest's Init. A refusal leaves the UI faces adopted.
+let lendMono (page: KPtr) op (call: int64 -> int64) (face: byte[] option) : bool =
+    offerMono face (fun role data offset count -> lendChunk page op call role data offset count)
+
+/// `uiFaces` is Inter regular and semibold, or None. It is only read here, during
+/// startup; a guest that refuses it draws with its embedded Noto.
+/// `epoch` is the local Unix ms at boot. A host without a civil clock passes zero or
+/// less: elapsed time still runs, but the guest shows no clock or calendar.
+let create server width height epoch stats catalog launch focus switch exit request (uiFaces: (byte[] * byte[]) option) =
     let page = pageAllocK ()
     if kIsNull page then None
     else
@@ -103,8 +126,10 @@ let create server width height epoch stats catalog launch focus switch exit requ
         let layer =
             { Server = server; Page = page; Epoch = epoch; ReadStats = stats; Sampled = now
               Launch = launch; Focus = focus; Switch = switch; Exit = exit; Request = request; Invalid = true }
-        // First: it borrows the page that Start's fields are about to fill.
+        // First: these borrow the page that Start's fields are about to fill.
         sendAppearance layer (bootAppearance ())
+        lendFaces page Face (CompositImage.invoke server) uiFaces |> ignore
+        if epoch <= 0L then CompositImage.invoke server (pack NoWallClock 0L) |> ignore
         kWr32 page 0<bytes> width
         kWr32 page 4<bytes> height
         kWr64 page 8<bytes> (epoch + now)

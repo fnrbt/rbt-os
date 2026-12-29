@@ -44,7 +44,13 @@ type BootEnv =
       SshCfg: SshTerm.Config.SshTargetConfig
       /// Private lane to the host Render provider, for one signed worker image.
       /// Zero if absent. `start` takes ownership.
-      RenderInstall: SendEndpoint }
+      RenderInstall: SendEndpoint
+      /// That provider's lane for the root desktop's own frames, which may not be
+      /// ready yet. `start` takes ownership.
+      Scene: Render.Port option
+      /// Mints that provider's lanes for the brokers of machine windows. Never give it
+      /// to a guest. None without an installed worker. `start` takes ownership.
+      MachineRenders: Render.Factory option }
 
 /// The one executable image that may open Notes: its medium, borrowed from the
 /// boot snapshot, and its sealed ImageRva >>> 16.
@@ -57,6 +63,9 @@ type private ProviderState =
       /// Size of the root desktop, which shows the machine windows.
       Width: int
       Height: int
+      /// The root desktop holds a render factory for machines. Only this fact comes
+      /// here, never the factory.
+      RendersMachines: bool
       WallClock: int64
       NetFactory: WebFactory
       BrowserCa: FrozenBuf
@@ -78,6 +87,8 @@ type private ProviderState =
       InitialUrl: string
       Profiles: AppManager.ProfileInfo[]
       mutable Media: RunnerMenu.Media[]
+      /// Names one app's game installation. Plain data: resolved only by MachinesNt.
+      Game: NtGameGrant.Plan option
       Notes: NotesBinding option
       TraceInput: bool
       InitialLanes: AppManager.Lane[]
@@ -220,6 +231,13 @@ let private loadUiFonts (fontPack: FrozenBuf) : DesktopHost.UiFonts option =
                                 Some { DesktopHost.Regular = regFace; DesktopHost.Bold = boldFace; DesktopHost.Wm2Title = lucBold; DesktopHost.Menu = lucReg }
         bufFrozenRelease fontPack
         result
+
+/// Raw Inter 400 and 600 for a managed guest. Unlike loadUiFonts, this only borrows
+/// the pack, which the caller still holds afterwards.
+let private guestFaces (fontPack: FrozenBuf) : (byte[] * byte[]) option =
+    match Fonts.openCatalog fontPack with
+    | None -> None
+    | Some catalog -> Fonts.uiFaces (Fonts.grant catalog (Fonts.filterByGenerics [Fonts.SansSerif]))
 
 type private ProfileSlot =
     { Id: string
@@ -663,7 +681,7 @@ let private providerRun (st: ProviderState) =
                 putS "[MACHINES] no durable NT installation; its pins last for this session\n"
                 struct (0x3000000000000000L ||| sessionTag, false)
         let (provider, close) =
-            MachinesNt.create menu appReg durablePool (MachineWindows.openFactory st.MachineWindows)
+            MachinesNt.create menu appReg durablePool st.Game (MachineWindows.openFactory st.MachineWindows)
         closeNt <- Some close
         delegateMachines token durable provider
     if st.Vm.IsSome then
@@ -671,7 +689,7 @@ let private providerRun (st: ProviderState) =
             (MachinesVm.create st.Vm (MachineWindows.openWindow st.MachineWindows))
     let environments =
         MachinesEnvironment.register pkgStoreOpt durablePool st.Gate st.MachineWindows
-            st.Width st.Height st.RboMinter delegateMachines
+            st.Width st.Height st.RendersMachines st.RboMinter delegateMachines
     putS "[MACHINES] providers ready count="; putd machineGrants.Count; nl ()
     let isDurable (token: int64) : bool =
         let mutable found = false
@@ -938,7 +956,7 @@ let private providerRun (st: ProviderState) =
                     0L<procidentity>
                 | Some img ->
                     let storeClient = ProfileServices.mintClient profileSvc profileId slot.Generation (Some grant) slot.DirGrant None
-                    let id = PkgAppHost.start handedPort w h img pkgRef storeClient
+                    let id = PkgAppHost.start handedPort w h img pkgRef storeClient (guestFaces st.FontPack) None None
                     // start releases the image on failure. On success the child
                     // holds its own reference; this drops ours.
                     if id <> 0L<procidentity> then PkgAppHost.release img
@@ -1611,7 +1629,12 @@ type private HomeArgs =
       AppMgr: AppManager.Client
       MachineWindows: RecvEndpoint
       Updates: SystemUpdates.Client option
-      UpdateFlags: int }
+      UpdateFlags: int
+      /// Only for composing this desktop's windows, never granted to a client.
+      Scene: Render.Port option
+      /// Opens render lanes for nested machines. Used only inside the compositor,
+      /// which owns it from here on and closes it; no client ever holds it.
+      MachineRenders: Render.Factory option }
 
 let private waylandWindowProc (gpuPort: GpuPort, id: int64, x: int, y: int, w: int, h: int) =
     bufCapStrict ()
@@ -1683,6 +1706,8 @@ let openWaylandWindow width height () : GpuServerPort option =
 
 let private desktopRun (args: HomeArgs) =
     bufCapStrict ()
+    // Before any slow work: without memory for it, the lane must close unused.
+    let machineWindows = MachineWindows.openReceiver args.MachineWindows
     let inheritedFonts =
         if args.FontPack <> noFrozenBuf && bufFrozenTake args.FontPack then args.FontPack
         else noFrozenBuf
@@ -1775,6 +1800,10 @@ let private desktopRun (args: HomeArgs) =
             putS "[DESKTOP-HOME] dynamic launch "; putS items.[idx].Id; nl ()
             launchWithArg idx (packed &&& 0xFFFF)
         else None
+    let machineWindowWake : Event * (int -> GpuServerPort option) =
+        match machineWindows with
+        | Some receiver -> (endpointRecvEvent args.MachineWindows, MachineWindows.receive receiver)
+        | None -> (Never, fun _ -> None)
     putS "[PANEL] userland OS panel enabled\n"
     // Pointer and keyboard activation share this mapping.
     let panelAction (action: OsPanel.Action) : HostedOverlayAction =
@@ -1877,10 +1906,11 @@ let private desktopRun (args: HomeArgs) =
                   putS "[DESKTOP-HOME] auto-open app-store\n"
                   [| first; launchOne (findProfileIndex items "app-store") |]
               else [| first |]
+          MachineRenders = args.MachineRenders
           Wakes =
               let wakes =
                   [| (endpointRecvEvent args.AppMgr.Resp, catalogChanged)
-                     (endpointRecvEvent args.MachineWindows, MachineWindows.receive args.MachineWindows)
+                     machineWindowWake
                      ((if args.PendingLaunchRing = 0 then Never else Recv args.PendingLaunchRing), requested)
                      (WifiMgr.changeEvent wifiRing, fun _ -> None)
                      ((if bridgeRing = 0 then Never else Recv bridgeRing), fun _ -> openWayland ()) |]
@@ -1888,14 +1918,14 @@ let private desktopRun (args: HomeArgs) =
               | Some lane -> Array.append wakes [| (endpointRecvEvent lane.Reply, updatesReplied) |]
               | None -> wakes }
     putS "[DESKTOP-HOME] ready\n"
-    gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName overlay
+    gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName overlay args.Scene
     DesktopArt.release ()
     hvWaylandBridgeWatch 0
     if bridgeRing <> 0 then ringFree bridgeRing
     WifiMgr.unsubscribe wifiRing
     Option.iter SystemUpdates.dispose panel.UpdatePanel
     Option.iter SystemUpdates.closeClient args.Updates
-    endpointCloseRecv args.MachineWindows |> ignore
+    Option.iter MachineWindows.closeReceiver machineWindows
     AppManager.closeClient args.AppMgr
 
 let start (env: BootEnv) : ProcIdentity =
@@ -1909,6 +1939,7 @@ let start (env: BootEnv) : ProcIdentity =
     let traceInput = PalProbe.readFwStringTrimmed "opt/rbt-os/ime-trace" 1 = "1"
     let media = RunnerMenu.load ()
     let notes = readNotes media
+    let game = NtGameGrant.boot ()
     let struct (deskC, deskL) = AppManager.wireDynamicLane 0L<procidentity> allProfiles
     // One private lane from the provider to the root desktop. If it cannot be
     // created, the moves below fail and so does the spawn.
@@ -1973,6 +2004,7 @@ let start (env: BootEnv) : ProcIdentity =
                     Some { Gate = env.Gate
                            Width = env.Width
                            Height = env.Height
+                           RendersMachines = env.MachineRenders.IsSome
                            WallClock = env.WallClock
                            NetFactory = movedWeb
                            BrowserCa = env.BrowserCa
@@ -1993,6 +2025,7 @@ let start (env: BootEnv) : ProcIdentity =
                            InitialUrl = env.InitialUrl
                            Profiles = allProfiles
                            Media = media
+                           Game = game
                            Notes = notes
                            TraceInput = traceInput
                            InitialLanes = [| movedDeskL |]
@@ -2009,6 +2042,8 @@ let start (env: BootEnv) : ProcIdentity =
 
     if int64 providerId = 0L then
         gpuClosePort env.Display
+        Option.iter Render.close env.Scene
+        Option.iter Render.closeFactory env.MachineRenders
         if fwPortValid env.FontFwHome then fwClosePort env.FontFwHome
         if fwPortValid env.FontFwApps then fwClosePort env.FontFwApps
         AppManager.closeClient deskC
@@ -2033,7 +2068,13 @@ let start (env: BootEnv) : ProcIdentity =
                     let movedFontFw = fwMovePort env.FontFwHome child false
                     let movedWindows = endpointMoveRecv windowsRx child false
                     let movedUpdates = updatesC |> Option.map (fun lane -> SystemUpdates.moveClient lane child)
-                    if not (gpuPortAvailable boundDisplay && AppManager.clientAvailable movedDeskC && int64 movedWindows <> 0L && fontOk && Option.isSome movedFontFw) then None
+                    // Optional: without the lane the desktop composes on the CPU.
+                    let movedScene = Option.bind (Render.move child false) env.Scene
+                    // Not optional once offered: the provider already counts on it,
+                    // and would grant machines a role that nobody serves.
+                    let movedRenders = Option.bind (Render.moveFactory child false) env.MachineRenders
+                    let rendersOk = env.MachineRenders.IsNone || movedRenders.IsSome
+                    if not (gpuPortAvailable boundDisplay && AppManager.clientAvailable movedDeskC && int64 movedWindows <> 0L && fontOk && Option.isSome movedFontFw && rendersOk) then None
                     else
                         Some { Display = boundDisplay
                                Width = env.Width
@@ -2050,8 +2091,13 @@ let start (env: BootEnv) : ProcIdentity =
                                AppMgr = movedDeskC
                                MachineWindows = movedWindows
                                Updates = movedUpdates
-                               UpdateFlags = updateFlags })
+                               UpdateFlags = updateFlags
+                               Scene = movedScene
+                               MachineRenders = movedRenders })
                 desktopRun homeAbort
+        // As for RenderInstall: this closes only what did not move.
+        Option.iter Render.close env.Scene
+        Option.iter Render.closeFactory env.MachineRenders
         if int64 homeId = 0L then
             gpuClosePort env.Display
             if fwPortValid env.FontFwHome then fwClosePort env.FontFwHome
