@@ -1745,9 +1745,10 @@ let private desktopRun (args: HomeArgs) =
                 else wireWindow title ox oy true
             if not (gpuPortAvailable clientPort) then None
             elif AppManager.queueLaunch args.AppMgr info.Id clientPort info.DefaultW info.DefaultH argCode then
-                // Only the trusted adapter sees the native client lane. An
+                // Only the trusted adapter hosts (NativeWindowHost and, for
+                // pkg-notes, PkgAppHost) see the native client lane. An
                 // app-supplied title cannot opt another surface into this path.
-                Some { serverPort with CanPresentCandidates = native }
+                Some { serverPort with CanPresentCandidates = native || info.Id = "pkg-notes" }
             else
                 gpuCloseServerPorts [| serverPort |]
                 None

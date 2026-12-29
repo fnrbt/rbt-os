@@ -385,7 +385,6 @@ type private ParentSurface =
       // The parent or the user asked for the end, rather than a failure.
       mutable Closed: bool
       mutable Focused: bool
-      InitialSource: int
       Reply: RecvEndpoint
       mutable Blocked: Event
       Present: int -> KPtr -> Slices.Set -> SceneSource option -> Event option }
@@ -496,9 +495,8 @@ type private GpuSurfaceState = {
     SceneLane: Render.Port option
     Drawing: Drawing.Target
     Parent: ParentSurface option
-    mutable InputSource: int
-    mutable SourceOffset: int
-    mutable SourceLease: int64
+    // This desktop's own input source, whatever output it is shown on.
+    InputSeat: SourceSeat.State
     mutable Candidate: CandidatePanel option
     Display: GraphicsCaps.IDisplay option
     mutable Width: int
@@ -579,9 +577,7 @@ let private gpuSurfaceState surfaces clients console drawing applicationDesktop 
       SceneLane = None
       Drawing = drawing
       Parent = parent
-      InputSource = (match parent with Some p -> p.InitialSource | None -> 0)
-      SourceOffset = 0
-      SourceLease = 0L
+      InputSeat = SourceSeat.create ()
       Candidate = None
       Display = None
       Width = width
@@ -1458,14 +1454,17 @@ let private gpuEventRing (state: GpuSurfaceState) sid =
     let owner = gpuSurfGet state sid 7
     if owner > 0 then state.Clients.[owner - 1].Port.Output else 0L<sendendpoint>
 
-let private gpuWantsSource state sid =
-    gpuSurfGet state sid gpuSurfFlags &&& COMP_F_INPUT_SOURCE <> 0
+// Input sessions and candidate panels need the composer's grant. A client cannot
+// ask for either, whatever flags its window has.
+let private gpuHasAdapter (state: GpuSurfaceState) sid =
+    let owner = gpuSurfGet state sid 7
+    owner > 0 && state.Clients.[owner - 1].Port.CanPresentCandidates
 
 let private gpuEventTarget (state: GpuSurfaceState) sid : DeliveryClient.Target =
     { Output = gpuEventRing state sid; Scratch = kAdd state.Surfaces 4032<bytes>
       Desktop = state.Desktop; Slot = sid
-      InputSource = if gpuWantsSource state sid then state.InputSource else -1
-      SourceLease = state.SourceLease }
+      InputSource = if gpuHasAdapter state sid then SourceSeat.current state.InputSeat else -1
+      SourceLease = SourceSeat.lease state.InputSeat }
 
 let private gpuFocusReady state sid = DeliveryWire.focusReady (gpuSurfGet state sid gpuSurfDelivery)
 let private gpuConfigPending state sid = DeliveryWire.configuring (gpuSurfGet state sid gpuSurfDelivery)
@@ -1491,13 +1490,19 @@ let private gpuQueueFocus state sid focused =
     let active = focused && (match state.Parent with None -> true | Some p -> p.Focused)
     // Any focus transition ends capture, including one caused by the parent.
     state.Relative <- RelativePointer.revoke state.Relative
-    if active then state.SourceLease <- int64 (cycles ())
-    else gpuDismissPanel state sid
+    // Either way the previous input session is over.
+    if active && gpuHasAdapter state sid then SourceSeat.grant state.InputSeat (int64 (cycles ()))
+    else SourceSeat.revoke state.InputSeat
+    if not active then gpuDismissPanel state sid
     gpuDeliverControl state sid (if active then DeliveryWire.FocusIn else DeliveryWire.FocusOut) 0
 let private gpuQueueConfigure state sid =
     gpuDeliverControl state sid DeliveryWire.Configure (gpuSurfGet state sid gpuSurfSerial)
 let private gpuQueueClose state sid =
     state.Relative <- RelativePointer.revokeSlot sid state.Relative
+    // A candidate already queued must not bring the panel back. The session is the
+    // focused window's, so closing another one leaves it alone.
+    if sid = WM.focused state.Desktop then SourceSeat.revoke state.InputSeat
+    gpuDismissPanel state sid
     gpuDeliverControl state sid DeliveryWire.Close 0
 
 
@@ -2107,16 +2112,17 @@ let private gpuForwardKey state code value stamp mods =
         gpuWindowFocus state -1
 
 let private gpuChangeSource (state: GpuSurfaceState) id =
-    if id >= 0 && id <= 4 && state.InputSource <> id then
-        state.InputSource <- id
+    if SourceSeat.select state.InputSeat id then
         let sid = WM.focused state.Desktop
-        state.SourceLease <- int64 (cycles ())
         gpuDismissPanel state sid
-        if sid >= 0 && gpuWantsSource state sid && gpuFocusReady state sid &&
+        if sid >= 0 && gpuHasAdapter state sid &&
            (match state.Parent with None -> true | Some p -> p.Focused) then
-            let target = gpuEventTarget state sid
-            if not (DeliveryClient.source target (LeaseClient.token state.Desktop sid)) then
-                gpuWindowFocus state -1
+            SourceSeat.grant state.InputSeat (int64 (cycles ()))
+            // A focus-in which is still queued will bring this session with it.
+            if gpuFocusReady state sid then
+                let target = gpuEventTarget state sid
+                if not (DeliveryClient.session target (LeaseClient.token state.Desktop sid)) then
+                    gpuWindowFocus state -1
 
 let private gpuPointerReady state sid =
     if gpuConfigPending state sid &&
@@ -2344,12 +2350,7 @@ let private gpuShowWindow (state: GpuSurfaceState) sid =
 let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction) =
     match act with
     | OverlayNone -> ()
-    | OverlaySelectSource id ->
-        if id >= 0 && id <= 4 then
-            // Preserve this desktop's own selection across parent focus changes.
-            // Each subsequent physical shortcut still advances by exactly one.
-            state.SourceOffset <- (state.SourceOffset + id - state.InputSource + 5) % 5
-            gpuChangeSource state id
+    | OverlaySelectSource id -> gpuChangeSource state id
     | OverlayFocusWindow sid ->
         if gpuSurfOk state sid = 1 && gpuSurfGet state sid gpuSurfWindow = 1 then
             gpuShowWindow state sid
@@ -2560,7 +2561,7 @@ let private gpuControlWait (state: GpuSurfaceState) (input: GpuReceive) controls
         mask <- mask &&& (mask - 1)
         let pending = gpuSurfGet state sid gpuSurfDelivery
         let words =
-            if pending &&& (DeliveryWire.FocusOut ||| DeliveryWire.FocusIn) = DeliveryWire.FocusIn && gpuWantsSource state sid then
+            if pending &&& (DeliveryWire.FocusOut ||| DeliveryWire.FocusIn) = DeliveryWire.FocusIn && gpuHasAdapter state sid then
                 DeliveryClient.focusWords
             else DeliveryWire.waitWords pending (gpuResizing state sid)
         if words > 0 && gpuSurfGet state sid 0 = 1 && gpuSurfGet state sid 7 > 0 then
@@ -2955,7 +2956,7 @@ let private gpuReap (state: GpuSurfaceState) slot disconnected =
         putd slot
         putS " gone: surfaces destroyed, bufs released\n"
 
-// The source notification's timestamp identifies one grant of focus. A
+// The lease identifies one input session: one grant of focus with one source. A
 // late paint cannot resurrect an old panel after a blur/refocus or switch.
 let private gpuCandidate (state: GpuSurfaceState) owner (q: Graphics.CandidateFrame) =
     let sid = gpuSurfResolve state owner q.Sid 1
@@ -2964,9 +2965,9 @@ let private gpuCandidate (state: GpuSurfaceState) owner (q: Graphics.CandidateFr
     let h = q.Height
     let valid =
         sid >= 0 && sid = WM.focused state.Desktop && gpuFocusReady state sid &&
-        gpuVisible state sid && gpuWantsSource state sid &&
+        gpuVisible state sid && gpuHasAdapter state sid &&
         (match state.Parent with Some parent -> parent.Focused | None -> true) &&
-        state.InputSource >= 1 && state.InputSource <= 3 && q.Lease = state.SourceLease &&
+        SourceSeat.authorizes state.InputSeat q.Lease &&
         q.Serial = gpuSurfGet state sid gpuSurfSerial &&
         WindowWire.tag q.Caret = WindowWire.caretTag &&
         WindowWire.width q.Caret > 0 && WindowWire.height q.Caret > 0 &&
@@ -3468,11 +3469,22 @@ let private gpuShortcut (state: GpuSurfaceState) code value mods =
             if handled then SeatClient.handled state.Desktop code
             handled
 
-// A nested compositor, framed or not, runs its own shortcuts. Its surface is
-// recognized by the pair of flags which gpuParentCreate always requests.
+// A nested compositor, framed or not, runs its own shortcuts. gpuParentCreate
+// always requests this flag. It grants nothing but its own Space chords as keys:
+// no input source, session or candidate panel crosses to or from a nested desktop.
 let private gpuNestedDesktop (state: GpuSurfaceState) sid =
-    let both = COMP_F_HIDE_POINTER ||| COMP_F_INPUT_SOURCE
-    (gpuSurfGet state sid gpuSurfFlags &&& both) = both
+    sid >= 0 && gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NESTED_SEAT <> 0
+
+// One physical key from the parent of this nested desktop.
+let private gpuParentKey (state: GpuSurfaceState) code value stamp mods =
+    let shell = state.Prism.On && (state.Layer.IsSome || state.OverlayKeys)
+    let nested = gpuNestedDesktop state (WM.focused state.Desktop)
+    match SourceSeat.route state.InputSeat code value mods shell nested with
+    | SourceSeat.Cycle -> gpuChangeSource state (SourceSeat.next state.InputSeat)
+    | SourceSeat.Drop -> ()
+    | SourceSeat.Nested -> gpuForwardKey state code value stamp mods
+    | SourceSeat.Pass ->
+        if not (gpuShortcut state code value mods) then gpuForwardKey state code value stamp mods
 
 // The same shortcuts on a physical output, for a window which it frames itself.
 // Desktop Home, nested compositors, fullscreen and capturing windows get their
@@ -3481,7 +3493,7 @@ let private gpuNestedDesktop (state: GpuSurfaceState) sid =
 let private gpuPhysicalShortcut (state: GpuSurfaceState) code mods =
     let sid = WM.focused state.Desktop
     if not state.Prism.On || state.Parent.IsSome || not state.ApplicationDesktop ||
-       (sid >= 0 && (not (gpuPrismMoves state sid) || gpuNestedDesktop state sid)) ||
+       (sid >= 0 && not (gpuPrismMoves state sid)) || gpuNestedDesktop state sid ||
        gpuRelativeCaptured state then false
     elif code = 15 && mods &&& 0x44 <> 0 then // Alt+Tab
         let next = WM.replacement state.Desktop sid (gpuEligible state)
@@ -3497,18 +3509,19 @@ let private gpuPhysicalShortcut (state: GpuSurfaceState) code mods =
         | _ when sid < 0 -> false
         | _ when code = 57 && not shift ->
             // There is no launcher here: Super+Space keeps its usual meaning.
-            gpuChangeSource state ((state.InputSource + 1) % 5)
+            gpuChangeSource state (SourceSeat.next state.InputSeat)
             true
         | _ -> gpuPrismShortcut state code shift
 
 let private gpuWindowKey (state: GpuSurfaceState) (source: GpuInputSource) header usage value stamp =
     let sid = WM.focused state.Desktop
-    // The seat leaves Super+Space and Super+Shift+Space to an opted-in output.
-    // Any other keeps cycling input sources, even if a desktop nested in it
-    // has opted in since: Super+D and Super+F still reach that desktop.
+    // A focused nested desktop gets every Space chord as a plain key, and cycles its
+    // own source. For any other window the seat cycles this desktop's source, except
+    // that an opted-in output takes Super+Space and Super+Shift+Space itself.
     let shellSpace = state.ApplicationDesktop && state.Prism.On
     let reply =
-        SeatClient.physicalKey state.Desktop source.Index usage value (sid >= 0) (not state.ApplicationDesktop) shellSpace
+        if gpuNestedDesktop state sid then SeatClient.nestedKey state.Desktop source.Index usage value
+        else SeatClient.physicalKey state.Desktop source.Index usage value (sid >= 0) (not state.ApplicationDesktop) shellSpace
     // Repeats and the release follow their press, on this source only and
     // whatever is focused by now. A new press is always judged afresh.
     let tracked = usage >= 0 && usage < source.Taken.Length
@@ -3523,7 +3536,7 @@ let private gpuWindowKey (state: GpuSurfaceState) (source: GpuInputSource) heade
     | SeatWire.Console -> inputSendAt state.ConsoleOutput header value (stamp * 1L<tsc>)
     | SeatWire.Unfocus -> gpuWindowFocus state -1
     | SeatWire.Fullscreen -> gpuWindowFullscreen state sid
-    | SeatWire.CycleSource -> gpuChangeSource state ((state.InputSource + 1) % 5)
+    | SeatWire.CycleSource -> gpuChangeSource state (SourceSeat.next state.InputSeat)
     | SeatWire.Forward ->
         if not (shortcut ()) then
             gpuForwardKey state (inputEvdevKey usage) value stamp (SeatWire.modifiers reply)
@@ -3574,9 +3587,6 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
             if q.Serial >= p.Serial then
                 p.Serial <- q.Serial
                 parentMarkDirty p 0 0 state.Width state.Height
-        elif gpuTypedMsg data length COMP_EV_SOURCE_SIZE COMP_EV_SOURCE_HDR then
-            let id = (kStruct<CompEvSource> data).Source
-            if id >= 0 && id <= 4 then gpuChangeSource state ((id + state.SourceOffset) % 5)
         elif gpuTypedMsg data length COMP_EV_FOCUS_SIZE COMP_EV_FOCUS_HDR then
             if source.Pending then gpuPointerApply state source ptrStamp
             let sid = WM.focused state.Desktop
@@ -3584,6 +3594,7 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
             p.Focused <- q.In = 1
             if not p.Focused then
                 SeatClient.blur state.Desktop
+                SourceSeat.blur state.InputSeat
                 Option.iter (fun (layer: Shell.Layer) -> Shell.dismiss layer) state.Layer
                 match state.Overlay with
                 | Some ov when state.OverlayKeys ->
@@ -3599,8 +3610,7 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
             if gpuTypedMsg data length COMP_EV_KEY_SIZE COMP_EV_KEY_HDR then
                 if source.Pending then gpuPointerApply state source ptrStamp
                 let q = kStruct<CompEvKey> data
-                if not (gpuShortcut state q.Code q.Value q.Mods) then
-                    gpuForwardKey state q.Code q.Value q.Tsc q.Mods
+                gpuParentKey state q.Code q.Value q.Tsc q.Mods
             elif gpuTypedMsg data length COMP_EV_POINTER_SIZE COMP_EV_POINTER_HDR then
                 let q = kStruct<CompEvPointer> data
                 source.Pending <- SeatClient.hostedMotion state.Desktop q.X q.Y
@@ -3633,7 +3643,7 @@ let private gpuStartShell state (desktop: DesktopShell) (parent: ParentSurface) 
                            if parent.Open then parent.Closed <- true
                            parent.Open <- false) request
                        (fun id -> if parent.Open && parent.Focused then gpuOverlayAction state (OverlaySelectSource id))
-                       state.InputSource desktop.UiFaces
+                       (SourceSeat.current state.InputSeat) desktop.UiFaces
     if state.Layer.IsNone then
         putS "[HOME] shell initialization failed\n"
         parent.Closed <- false
@@ -3656,7 +3666,7 @@ let private gpuTickShell state capture =
                 ov.SetWorkspace (WM.workspace state.Desktop)
                 ov.UpdateWindows (tabs.ToArray())
             let recording = match capture with Some (c: GpuCapture) -> c.Active | None -> false
-            if ov.Tick recording state.InputSource then
+            if ov.Tick recording (SourceSeat.current state.InputSeat) then
                 gpuComposeOverlay state ov
         | None -> ()
     | Some layer ->
@@ -3672,7 +3682,7 @@ let private gpuTickShell state capture =
                         { Id = sid; Title = title; AppId = title; Focused = sid = focused }
                     windows <- info :: windows
             Shell.updateWindows layer (WM.workspace state.Desktop) windows
-        if Shell.tick layer state.InputSource then
+        if Shell.tick layer (SourceSeat.current state.InputSeat) then
             layer.Invalid <- true
             Server.request state.Desktop
 
@@ -4177,7 +4187,7 @@ let private gpuParentPresent (client: GpuClient) sid buf serial boxes =
     trySubmitImage client payload size buf
 
 let private gpuParentCreate client w h decorated =
-    let flags = COMP_F_OPAQUE ||| COMP_F_HIDE_POINTER ||| COMP_F_INPUT_SOURCE ||| (if decorated then COMP_F_DECORATED else 0)
+    let flags = COMP_F_OPAQUE ||| COMP_F_HIDE_POINTER ||| COMP_F_NESTED_SEAT ||| (if decorated then COMP_F_DECORATED else 0)
     createWindow client w h flags 0 0 false
 
 // Append the scene to an exclusively owned frame whose base is up to date. The
@@ -4227,7 +4237,6 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorate
         else gpuParentCreate client w h decorated
     let mutable serial = -1
     let mutable focused = false
-    let mutable initialSource = 0
     let mutable closed = false
     let deadline = deadlineInMs 2000L<ms>
     let mutable waiting = sid >= 0
@@ -4244,8 +4253,6 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorate
                     serial <- q.Serial
             elif gpuTypedMsg data n COMP_EV_FOCUS_SIZE COMP_EV_FOCUS_HDR && kRd32 data 8<bytes> = sid then
                 focused <- (kStruct<CompEvFocus> data).In = 1
-            elif gpuTypedMsg data n COMP_EV_SOURCE_SIZE COMP_EV_SOURCE_HDR && kRd32 data 8<bytes> = sid then
-                initialSource <- (kStruct<CompEvSource> data).Source
             elif gpuTypedMsg data n COMP_EV_CLOSE_SIZE COMP_EV_CLOSE_HDR then waiting <- false
             msgRelease msg
     if serial < 0 then
@@ -4330,7 +4337,7 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorate
                 { Pixels = pixels; Layered = layered && renderSceneBytes w h 1 1 > 0; EnsureScene = ensureScene
                   RenderLane = scene; SceneSid = -1; SceneShows = 0L; SceneRetry = deadlineInMs 0L<ms>
                   Events = windowEvents outer; Sid = sid; Serial = serial; Open = true; Closed = false
-                  Dirty = kptrNull; Focused = focused; InitialSource = initialSource
+                  Dirty = kptrNull; Focused = focused
                   Reply = windowReplies outer
                   Blocked = Never; Present = presentFn }
             putS "[NEST] parent surface configured\n"

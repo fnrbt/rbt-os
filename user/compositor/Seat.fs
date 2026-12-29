@@ -28,18 +28,14 @@ let private suppress s code phase =
 let private updateMods mods modifier phase =
     if phase = 0 then mods &&& (~~~modifier) else mods ||| modifier
 
-// Super, optionally with Shift. Ctrl or Alt leaves the chord to the seat.
-let private shellChord mods = mods &&& 0x88 <> 0 && mods &&& 0x55 = 0
-
 let private physicalKey s usage phase target shellSpace =
     if suppress s usage phase then Suppress
     elif target = 2 && usage <= 255 then Console
     elif shellSpace && target = 1 && phase = 1 && usage = 0x2c && shellChord s.Mods then Forward
-    elif phase = 1 && usage = 0x2c &&
-         (s.Mods &&& 0x88 <> 0 || (s.Mods &&& 0x11 <> 0 && s.Mods &&& 0x22 <> 0)) then
+    elif target <> 3 && phase = 1 && usage = 0x2c && sourceChord s.Mods then
         s.EatKey <- usage
         CycleSource
-    elif target <> 1 then Suppress
+    elif target <> 1 && target <> 3 then Suppress
     elif phase = 1 && s.Mods &&& 0x44 <> 0 &&
          (usage = 0x28 || (usage = 0x29 && s.Mods &&& 0x11 <> 0)) then
         s.EatKey <- usage

@@ -13,7 +13,7 @@ let COMP_F_DECORATED    = 2      // title bar + close box drawn by the composito
 let COMP_F_RESIZABLE    = 4
 let COMP_F_HIDE_POINTER = 8      // no OS pointer while over / grabbed by this surface
 let COMP_F_NO_FOCUS     = 16     // never takes keyboard focus
-let COMP_F_INPUT_SOURCE = 32     // receive focused input source changes
+let COMP_F_NESTED_SEAT  = 32     // a desktop: its source shortcuts arrive as physical keys
 
 // Pixel formats
 let COMP_FMT_XRGB8888   = 1
@@ -140,15 +140,3 @@ type CompEvFrameDone = {
 let COMP_EV_FRAME_DONE_KIND = 0x0447
 let COMP_EV_FRAME_DONE_SIZE = 24
 let COMP_EV_FRAME_DONE_HDR = compHdr 0x0447 24 0xF637E575
-
-// CompEvSource: input source for the focused, opted-in window
-[<Struct; RawOverlay>]
-type CompEvSource = {
-    mutable Hdr: int64
-    mutable Sid: int
-    mutable Source: int
-    mutable Tsc: int64
-}
-let COMP_EV_SOURCE_KIND = 0x0448
-let COMP_EV_SOURCE_SIZE = 24
-let COMP_EV_SOURCE_HDR = compHdr 0x0448 24 0xBD4E07D5

@@ -108,6 +108,28 @@ for shell in [ false; true ] do
     // The console target keeps its keys whatever the flag says.
     phases shell false true [ super ] Console Console Console
 
+// A focused nested desktop gets every Space chord as keys, for its own source. The
+// physical seat keeps only the two shortcuts which act on that desktop's window.
+let nestedSeat held =
+    let desktop = Actor.create ()
+    check 0L (desktop (request Sources 0 1))
+    let send code value = desktop (nestedKey 0 code value)
+    for usage in held do check Forward (action (send usage 1))
+    send
+for held in [ []; [ super ]; [ rsuper ]; [ super; shift ]; [ ctrl; shift ]; [ rctrl; rshift ]; [ super; ctrl; shift ] ] do
+    let send = nestedSeat held
+    let mods = held |> List.fold (fun mask usage -> mask ||| (1 <<< (usage - 0xe0))) 0
+    for value in [ 1; 2; 0 ] do
+        let reply = send space value
+        check Forward (action reply)
+        check mods (modifiers reply)
+let window = nestedSeat [ alt ]
+check Fullscreen (action (window 0x28 1))
+check Suppress (action (window 0x28 0))
+check Forward (action (window ctrl 1))
+check Unfocus (action (window 0x29 1))
+check Suppress (action (window 0x29 0))
+
 // A cycled Space stays suppressed after its modifiers go up; the next press
 // is ordinary, and a later Super+Space still reaches the shell.
 let prism = chord true true false [ ctrl; shift ]

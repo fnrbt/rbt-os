@@ -261,7 +261,11 @@ type private TextState =
       mutable Composing: bool
       mutable Refused: bool } // the app itself replied with a fault
 
-type private TextInput = { Session: NativeInput.Session; State: TextState }
+/// The binding is the window's input session, which never reaches the app.
+type private TextInput =
+    { Session: NativeInput.Session
+      State: TextState
+      Binding: InputSession.Binding }
 
 let private live status = status = WindowWire.idle || status = WindowWire.redraw
 
@@ -269,7 +273,7 @@ let private live status = status = WindowWire.idle || status = WindowWire.redraw
 let private both first second =
     if live second && first = WindowWire.redraw then first else second
 
-let private openText (img: Image) (heap: ManagedWindow) (ctrl: KPtr) : TextInput option =
+let private openText (img: Image) (heap: ManagedWindow) (ctrl: KPtr) (binding: InputSession.Binding) : TextInput option =
     let state = { Marked = false; Composing = false; Refused = false }
     let send word =
         let kind = WindowWire.tag word
@@ -284,7 +288,7 @@ let private openText (img: Image) (heap: ManagedWindow) (ctrl: KPtr) : TextInput
         reply
     let target = send WindowWire.textTarget
     if target = WindowWire.textInactive || WindowWire.tag target = WindowWire.caretTag then
-        Some { Session = NativeInput.create send false; State = state }
+        Some { Session = NativeInput.create send false; State = state; Binding = binding }
     else None
 
 // A failed input method must not take the document with it. Cycling the focus drops a
@@ -317,20 +321,19 @@ let private textKey (text: TextInput) (raw: RawSurface.RawInput -> int64) (ev: R
     elif ev.Mods &&& 0xdd <> 0 || (navigation && not text.State.Composing) then afterText text raw ev
     else recover text (NativeInput.key text.Session code value ev.Mods)
 
-let private textEvent (text: TextInput) (surface: RawSurface.Client) (raw: RawSurface.RawInput -> int64)
-                      (ev: RawSurface.RawInput) : int64 =
-    let source () =
-        let struct (id, lease) = RawSurface.inputSource surface
-        NativeInput.source text.Session id lease WindowWire.idle
+let private textEvent (text: TextInput) (raw: RawSurface.RawInput -> int64) (ev: RawSurface.RawInput) : int64 =
+    let adopt () =
+        let struct (source, lease) = InputSession.current text.Binding
+        NativeInput.source text.Session source lease WindowWire.idle
     match ev.Scalar >>> 24 with
     | 0x01 -> textKey text raw ev
     | 0x03 when ev.Scalar &&& 0x10000 <> 0 -> afterText text raw ev
     | 0x05 when ev.Scalar &&& 1 <> 0 ->
-        // A source event read while the window opened is still kept by the surface.
-        let status = source ()
+        // The session may have begun while the window opened, before anyone polled.
+        let status = adopt ()
         if live status then NativeInput.focus text.Session true else status
     | 0x05 -> NativeInput.focus text.Session false
-    | 0x08 -> source ()
+    | _ when ev.Scalar = RawSurface.sessionTag -> adopt ()
     | _ -> raw ev
 
 /// Ask for the caret, and start or end the session to match.
@@ -357,13 +360,13 @@ let private acceptsSize (img: Image) (heap: ManagedWindow) (w: int) (h: int) =
     w * h * 4<bytes> <= UmSection.maxSize && // RawSurface bounds both by 4096
     callGuest img heap (pack opResize (int64 w ||| (int64 h <<< 16))) = 1L
 
-// What still reaches an app that refused the size of its window: focus, input sources
+// What still reaches an app that refused the size of its window: focus, input sessions
 // and button releases, so that no grab or lease outlives a missed event.
 let private unsized scalar =
     match scalar >>> 24 with
-    | 0x05 | 0x08 -> true
+    | 0x05 -> true
     | 0x03 -> scalar &&& 0x10000 = 0
-    | _ -> false
+    | _ -> scalar = RawSurface.sessionTag
 
 // Init control page: +0 width, +4 height, +8 generation, +12 blocks,
 // +16 version length (ASCII, 1..32; hosts without a version write 0),
@@ -407,13 +410,11 @@ let private runWindow (root: Root) =
                 ProfileServices.closeClient store
                 putS "[PKG-APP] FAIL missing entry root\n"
             else
-                // The window opens before the app can opt in, so all of them get sources.
+                // The window opens before the app can opt in to text, so each has a binding.
+                let binding = InputSession.create ()
                 let granted = int64 root.RenderSend <> 0L
                 let resizable = not granted && callGuest img heap (pack opResize 0L) = 1L
-                let opened =
-                    if resizable then RawSurface.openResizableSourceClient gpuPort safeW safeH
-                    else RawSurface.openSourceClient gpuPort safeW safeH
-                match opened with
+                match RawSurface.openAdapterClient gpuPort binding resizable safeW safeH with
                 | None ->
                     rtManagedClose heap
                     pageFreeK ctrl
@@ -463,7 +464,7 @@ let private runWindow (root: Root) =
                     if not initOk then
                         putS "[PKG-APP] FAIL guest init\n"
                     else
-                        let text = openText img heap ctrl
+                        let text = openText img heap ctrl binding
                         let paint w h = paintFrame img heap ctrl surface renderer text.IsSome w h
                         // A left press is also sent as the older Click. A guest
                         // handles one of the two ops and replies 0 to the other.
@@ -525,8 +526,8 @@ let private runWindow (root: Root) =
                                     elif not fits && not (unsized s) then 0L
                                     else
                                         match text with
-                                        | Some t -> textEvent t surface (raw px py) ev
-                                        | None -> if (s >>> 24) = 0x08 then 0L else raw px py ev
+                                        | Some t -> textEvent t (raw px py) ev
+                                        | None -> if s = RawSurface.sessionTag then 0L else raw px py ev
                                 let result =
                                     match text with
                                     | Some t when fits -> refreshText t w h handled

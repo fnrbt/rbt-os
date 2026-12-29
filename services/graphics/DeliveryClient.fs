@@ -10,6 +10,7 @@ type Target =
       Scratch: KPtr
       Desktop: CompositImage.Instance
       Slot: int
+      // Below zero unless the window's client is a trusted input adapter.
       InputSource: int
       SourceLease: int64 }
 
@@ -25,16 +26,14 @@ let private send target size =
     let tx = target.Output
     endpointTrySendRecordTo tx (endpointReceiverForSend tx) target.Scratch (size * 1<bytes>) = 1
 
-let source target token =
-    let mutable e = kStruct<CompEvSource> (compMsgInit target.Scratch COMP_EV_SOURCE_HDR)
-    e.Sid <- token
-    e.Source <- target.InputSource
-    e.Tsc <- target.SourceLease
-    send target COMP_EV_SOURCE_SIZE
+/// Begin an input session. The caller has checked that the client is an adapter.
+let session target token =
+    InputSession.write target.Scratch token target.InputSource target.SourceLease
+    send target InputSession.recordSize
 
-// Source + focus-in are a single ordered control transition. Reserve both
+// Session + focus-in are a single ordered control transition. Reserve both
 // records before publishing either, so no key can race a stale layout.
-let focusWords = 2 + (COMP_EV_SOURCE_SIZE + COMP_EV_FOCUS_SIZE) / 4
+let focusWords = 2 + (InputSession.recordSize + COMP_EV_FOCUS_SIZE) / 4
 
 let private focus target token focused =
     let mutable e = kStruct<CompEvFocus> (compMsgInit target.Scratch COMP_EV_FOCUS_HDR)
@@ -74,7 +73,7 @@ let deliver target reply width height states =
             let copied =
                 match action with
                 | FocusIn when target.InputSource >= 0 ->
-                    endpointSendRoom target.Output >= focusWords && source target token && focus target token true
+                    endpointSendRoom target.Output >= focusWords && session target token && focus target token true
                 | FocusOut | FocusIn -> focus target token (action = FocusIn)
                 | Configure -> configure target token width height (serial reply) states
                 | Close -> close target token

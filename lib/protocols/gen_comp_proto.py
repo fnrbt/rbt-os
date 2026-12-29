@@ -17,7 +17,6 @@ msgs=[
  ('CompEvButton',0x0445,'evdev BTN_*',[('Sid','int'),('Code','int'),('Tsc','int64'),('Value','int'),('Pad','int')]),
  ('CompEvAxis',0x0446,'',[('Sid','int'),('Wheel','int'),('Tsc','int64'),('HWheel','int'),('Pad','int')]),
  ('CompEvFrameDone',0x0447,'the present with this Serial is on screen',[('Sid','int'),('Serial','int'),('Tsc','int64')]),
- ('CompEvSource',0x0448,'input source for the focused, opted-in window',[('Sid','int'),('Source','int'),('Tsc','int64')]),
 ]
 out=[]
 for name,kind,cmt,fields in msgs:
@@ -43,7 +42,7 @@ A("let COMP_F_DECORATED    = 2      // title bar + close box drawn by the compos
 A("let COMP_F_RESIZABLE    = 4")
 A("let COMP_F_HIDE_POINTER = 8      // no OS pointer while over / grabbed by this surface")
 A("let COMP_F_NO_FOCUS     = 16     // never takes keyboard focus")
-A("let COMP_F_INPUT_SOURCE = 32     // receive focused input source changes\n")
+A("let COMP_F_NESTED_SEAT  = 32     // a desktop: its source shortcuts arrive as physical keys\n")
 A("// Pixel formats")
 A("let COMP_FMT_XRGB8888   = 1")
 A("let COMP_FMT_ARGB8888PM = 2      // premultiplied BGRA in memory\n")

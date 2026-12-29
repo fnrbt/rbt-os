@@ -346,6 +346,8 @@ type GpuServerPort = {
     // A guest desktop's own delegation to this window's owner. Never moves.
     RenderApp: RenderGuest.Delegation option
     Grant: Grant
+    // The client is a trusted NativeInput adapter: it gets input sessions and may
+    // present candidates. Only the composer sets this, never a client.
     CanPresentCandidates: bool
     AppTitle: string
     Marking: struct (string * uint32) option
@@ -795,7 +797,6 @@ let internal windowEventSize (header: int64) : int =
     elif header = COMP_EV_BUTTON_HDR then COMP_EV_BUTTON_SIZE
     elif header = COMP_EV_AXIS_HDR then COMP_EV_AXIS_SIZE
     elif header = COMP_EV_FRAME_DONE_HDR then COMP_EV_FRAME_DONE_SIZE
-    elif header = COMP_EV_SOURCE_HDR then COMP_EV_SOURCE_SIZE
     else 0
 
 // The hosted presenter uses its own nonblocking queue. No ordinary client

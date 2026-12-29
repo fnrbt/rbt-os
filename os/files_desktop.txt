@@ -111,6 +111,7 @@ drivers/graphics/intel/gt_compute.fs
 harness/probes/gt_test.fs
 drivers/graphics/amd/gpu_amd.fs
 lib/protocols/comp_proto.fs
+lib/protocols/InputSession.fs
 lib/graphics/gpu_frames.fs
 lib/graphics/RelativePointer.fs
 user/render.fs
@@ -193,6 +194,7 @@ lib/graphics/WindowPolicy.fs
 lib/graphics/desktop_host.fs
 os/overlay.fs
 lib/graphics/shell_client.fs
+services/input/SourceSeat.fs
 services/input/SeatClient.fs
 services/graphics/DeliveryClient.fs
 services/graphics/DrawClient.fs

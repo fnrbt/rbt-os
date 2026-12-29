@@ -46,10 +46,8 @@ type Client = private {
     mutable FocusRoot: int
     mutable Routed: RawInput
     Resizable: bool
-    // Opted in to input sources: the latest one and the lease of its focus grant.
-    Sourced: bool
-    mutable Source: int
-    mutable SourceLease: int64
+    // Only for a trusted input adapter, which owns it: the present input session.
+    Input: InputSession.Binding option
     mutable Width: int
     mutable Height: int
     mutable Stride: int
@@ -97,8 +95,8 @@ let private rootlessFlagSsd = 2
 // 06 close: stop using this surface; reset or retire it.
 // 07 resize: only for opt-in resizable clients; read the new size and
 // invalidate the raster and all per-slot damage histories before painting.
-// 08 input source: only for source clients; the source is in bits 0..2. Read
-// it and its lease from inputSource, also on focus-in.
+// 08 input session: only for adapter clients, and without data. The session is
+// in the adapter's binding, which a focus-in must also read.
 let private keyTag = 0x01000000
 let private pointerTag = 0x02000000
 let private buttonTag = 0x03000000
@@ -106,7 +104,7 @@ let private wheelTag = 0x04000000
 let private focusTag = 0x05000000
 let private closeTag = 0x06000000
 let resizeTag = 0x07000000
-let sourceTag = 0x08000000
+let internal sessionTag = 0x08000000
 
 let size (s: Client) = struct (s.Width, s.Height)
 
@@ -162,8 +160,7 @@ let private clearSurface (s: Client) =
     s.Configured <- false
     s.InitialFocus <- false
     s.CloseRequested <- false
-    s.Source <- 0
-    s.SourceLease <- 0L
+    Option.iter InputSession.clear s.Input
     releaseBuffers s.Buffers
     for i = 0 to s.Slots.Length - 1 do
         clearSlot s.Slots.[i]
@@ -277,8 +274,8 @@ let private noteInput (s: Client) stamp =
         putS " us="; putd (int (ticks / rate))
         putS " max-ready-us="; putd (int (int64 stats.MaxReadyTicks / rate)); nl ()
 
-// Too large a source window stays open, unpainted, until it is resized again.
-let private paintable (s: Client) = not s.Sourced || s.Length * 1<bytes> <= UmSection.maxSize
+// Too large an adapter window stays open, unpainted, until it is resized again.
+let private paintable (s: Client) = s.Input.IsNone || s.Length * 1<bytes> <= UmSection.maxSize
 
 let private decodeEvent (s: Client) p n =
     if n < 12 then scalar 0
@@ -291,11 +288,11 @@ let private decodeEvent (s: Client) p n =
                 let same = q.W = s.Width && q.H = s.Height
                 if q.Serial < 0 || q.Serial < s.Serial then scalar 0
                 // The same serial must not change the size.
-                elif s.Resizable && s.Sourced && q.Serial = s.Serial then scalar 0
+                elif s.Resizable && s.Input.IsSome && q.Serial = s.Serial then scalar 0
                 elif s.Resizable && (q.W <= 0 || q.W > 4096 || q.H <= 0 || q.H > 4096) then scalar -1
                 else
                     // A new serial drops any frame in flight, even at the same size.
-                    let renewed = s.Sourced && s.Serial >= 0 && q.Serial > s.Serial
+                    let renewed = s.Input.IsSome && s.Serial >= 0 && q.Serial > s.Serial
                     if s.Serial < 0 then s.InitialFocus <- (q.States &&& COMP_ST_FOCUSED) <> 0
                     s.Serial <- q.Serial
                     if not s.Resizable then
@@ -317,14 +314,8 @@ let private decodeEvent (s: Client) p n =
             elif n = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then scalar closeTag
             elif n = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then
                 let q = kStruct<CompEvFocus> p
+                if q.In = 0 then Option.iter InputSession.clear s.Input
                 if q.In = 0 || q.In = 1 then scalar (focusTag ||| q.In) else scalar 0
-            elif s.Sourced && n = COMP_EV_SOURCE_SIZE && compMsgOk p COMP_EV_SOURCE_HDR = 1 then
-                let q = kStruct<CompEvSource> p
-                if q.Source < 0 || q.Source > 4 then scalar 0
-                else
-                    s.Source <- q.Source
-                    s.SourceLease <- q.Tsc
-                    scalar (sourceTag ||| q.Source)
             elif n = COMP_EV_KEY_SIZE && compMsgOk p COMP_EV_KEY_HDR = 1 then
                 let q = kStruct<CompEvKey> p
                 if q.Code <= 0 || q.Code > 0xFFFF || q.Value < 0 || q.Value > 2 then scalar 0
@@ -343,7 +334,10 @@ let private decodeEvent (s: Client) p n =
             elif n = COMP_EV_AXIS_SIZE && compMsgOk p COMP_EV_AXIS_HDR = 1 then
                 let q = kStruct<CompEvAxis> p
                 scalar (wheelTag ||| (wheelBits (int64 q.HWheel) <<< 12) ||| wheelBits (-(int64 q.Wheel)))
-            else scalar 0
+            else
+                match s.Input with
+                | Some input when InputSession.accept input p n s.Sid -> scalar sessionTag
+                | _ -> scalar 0
         else
             let idx = findSlotByCompSid s evSid
             if idx < 0 then scalar 0
@@ -495,9 +489,7 @@ let private awaitSlotConfigure (s: Client) idx =
     slot.Configured && not s.CloseRequested
 
 let private createSurfaceAt (s: Client) (x: int) (y: int) (pad: int) =
-    let flags =
-        COMP_F_OPAQUE ||| COMP_F_DECORATED ||| (if s.Resizable then COMP_F_RESIZABLE else 0) |||
-        (if s.Sourced then COMP_F_INPUT_SOURCE else 0)
+    let flags = COMP_F_OPAQUE ||| COMP_F_DECORATED ||| (if s.Resizable then COMP_F_RESIZABLE else 0)
     s.Sid <- createWindow s.Gpu s.Width s.Height flags x y (pad = -1)
     if s.Sid < 0 then false
     elif awaitConfigure s then true
@@ -510,7 +502,7 @@ let private createSurface (s: Client) =
 
 // Takes ownership of the worker's bound, event-capable GPU port, including
 // on failure. Fixed clients keep their original backing size on resize.
-let private openWindow (port: GpuPort) x y pad resizable sourced (width: int) (height: int) : Client option =
+let private openWindow (port: GpuPort) x y pad resizable (input: InputSession.Binding option) (width: int) (height: int) : Client option =
     if width <= 0 || width > 4096 || height <= 0 || height > 4096 ||
        width * height * 4<bytes> > UmSection.maxSize then
         gpuClosePort port
@@ -527,7 +519,7 @@ let private openWindow (port: GpuPort) x y pad resizable sourced (width: int) (h
                   Stride = width * 4; Length = width * height * 4; Sid = -1; Serial = -1
                   Configured = false; InitialFocus = false; CloseRequested = false
                   Buffers = Array.zeroCreate slotCount
-                  Resizable = resizable; Sourced = sourced; Source = 0; SourceLease = 0L
+                  Resizable = resizable; Input = input
                   Rootless = false; BaseX = 0; BaseY = 0; VirtualW = width; VirtualH = height
                   Slots = [||]; HdrHandle = 0; HdrBuf = kptrNull; FocusedSlot = -1; FocusEpoch = 0L
                   PointerSurface = 0; PointerSid = -1; PointerSerial = -1; LastSlowInput = 0L<tsc> }
@@ -537,26 +529,22 @@ let private openWindow (port: GpuPort) x y pad resizable sourced (width: int) (h
                 None
 
 let openClientAt (port: GpuPort) (x: int) (y: int) (width: int) (height: int) : Client option =
-    openWindow port x y -1 false false width height
+    openWindow port x y -1 false None width height
 
 let openClient (port: GpuPort) (width: int) (height: int) : Client option =
-    openWindow port 96 96 0 false false width height
+    openWindow port 96 96 0 false None width height
 
 let openResizableClient (port: GpuPort) (width: int) (height: int) : Client option =
-    openWindow port 96 96 0 true false width height
+    openWindow port 96 96 0 true None width height
 
-/// A fixed-size client which also gets input source changes, for a trusted host
-/// that runs the input method itself.
-let openSourceClient (port: GpuPort) (width: int) (height: int) : Client option =
-    openWindow port 96 96 0 false true width height
-
-/// The same, but resizable. Its first size may already differ from the one asked for.
-/// resizeTag also reports a new configure of the same size, which needs a new frame.
-let openResizableSourceClient (port: GpuPort) (width: int) (height: int) : Client option =
-    openWindow port 96 96 0 true true width height
-
-/// The input source and the lease of its latest grant, zeros before the first.
-let inputSource (s: Client) : struct (int * int64) = struct (s.Source, s.SourceLease)
+/// For a trusted host that runs the input method itself. It keeps `input` private from
+/// its app; this client updates it. No session arrives unless the composer granted the
+/// port candidates. A resizable client's first size may already differ from the one
+/// asked for, and resizeTag also reports a new configure of the same size, which needs
+/// a new frame.
+let internal openAdapterClient (port: GpuPort) (input: InputSession.Binding) (resizable: bool)
+                               (width: int) (height: int) : Client option =
+    openWindow port 96 96 0 resizable (Some input) width height
 
 /// Settle finished frames, then call `action` with this client's lane, window and
 /// configure serial. False without calling it once the window is closing or lost.
@@ -598,7 +586,7 @@ let private openRootless (port: GpuPort) root (baseX: int) (baseY: int) (virtual
                       Stride = virtualW * 4; Length = virtualW * virtualH * 4; Sid = -1; Serial = -1
                       Configured = true; InitialFocus = false; CloseRequested = false
                       Buffers = [||]
-                      Resizable = false; Sourced = false; Source = 0; SourceLease = 0L
+                      Resizable = false; Input = None
                       Rootless = true; BaseX = baseX; BaseY = baseY; VirtualW = virtualW; VirtualH = virtualH
                       Slots = slots; HdrHandle = hdr
                       HdrBuf = (if hdr = 0 then kptrNull else bufAtPtr hdr 0 rootlessHdrSize)

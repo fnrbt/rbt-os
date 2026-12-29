@@ -46,7 +46,7 @@ let private Destroying = 4
 
 // Not COMP_F_RESIZABLE: a negotiated size could exceed the limits above.
 let private allowedFlags =
-    COMP_F_OPAQUE ||| COMP_F_DECORATED ||| COMP_F_HIDE_POINTER ||| COMP_F_NO_FOCUS ||| COMP_F_INPUT_SOURCE
+    COMP_F_OPAQUE ||| COMP_F_DECORATED ||| COMP_F_HIDE_POINTER ||| COMP_F_NO_FOCUS ||| COMP_F_NESTED_SEAT
 
 type Server = private {
     Gpu: GpuPort

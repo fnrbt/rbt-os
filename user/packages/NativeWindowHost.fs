@@ -163,6 +163,11 @@ let private serve instance client sid initialSerial initialStates initialWidth i
         match machines with
         | Some _ -> send (Wire.bind false)
         | None -> send (Wire.bindText (Option.isSome gpu))
+    // The input session stays in this adapter; the actor never sees a word of it.
+    let binding = InputSession.create ()
+    let adopt () =
+        let struct (source, lease) = InputSession.current binding
+        status <- NativeInput.source input source lease status
     // Exchange queued requests and replies between the actor and its scoped
     // machine client. This may turn an idle actor into a dirty or stopped one.
     let pump () =
@@ -210,15 +215,18 @@ let private serve instance client sid initialSerial initialStates initialWidth i
             if q.Sid = sid then status <- send (Wire.axis q.Wheel q.HWheel)
         elif n = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then
             let q = kStruct<CompEvFocus> p
-            if q.Sid = sid then status <- NativeInput.focus input (q.In = 1)
-        elif n = COMP_EV_SOURCE_SIZE && compMsgOk p COMP_EV_SOURCE_HDR = 1 then
-            let q = kStruct<CompEvSource> p
-            if q.Sid = sid then status <- NativeInput.source input q.Source q.Tsc status
+            if q.Sid = sid then
+                // A session precedes its focus-in; without one, no old source remains.
+                if q.In = 1 then adopt () else InputSession.clear binding
+                status <- NativeInput.focus input (q.In = 1)
         elif n = COMP_EV_FRAME_DONE_SIZE && compMsgOk p COMP_EV_FRAME_DONE_HDR = 1 then
             let q = kStruct<CompEvFrameDone> p
             if q.Sid = sid then status <- send (Wire.presented q.Serial)
         elif n = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then
-            if (kStruct<CompEvClose> p).Sid = sid then status <- send Wire.close
+            if (kStruct<CompEvClose> p).Sid = sid then
+                NativeInput.revoke input
+                status <- send Wire.close
+        elif InputSession.accept binding p n sid then adopt ()
     if status = Wire.idle then
         configure initialSerial initialStates initialWidth initialHeight
         if initialStates &&& COMP_ST_FOCUSED <> 0 && (status = Wire.idle || status = Wire.redraw) then
@@ -304,7 +312,7 @@ let private openWindow port render machines width height trace =
     bufCapStrict ()
     let client = gpuOpen port
     let gpu = Option.map NativeRender.connect render
-    let flags = COMP_F_OPAQUE ||| COMP_F_DECORATED ||| COMP_F_RESIZABLE ||| COMP_F_INPUT_SOURCE
+    let flags = COMP_F_OPAQUE ||| COMP_F_DECORATED ||| COMP_F_RESIZABLE
     let sid = createWindow client width height flags 0 0 false
     if sid >= 0 then
         run client sid -1 0 0 0 None 0 0 gpu machines false trace

@@ -64,8 +64,9 @@ let parentPointer (x: int) (y: int) =
 
 let private phase value = if value = 0 then 0 elif value = 1 then 1 else 2
 
-// Key data: usage in bits 0..15, phase in 16..17, target in 18..19. This bit
-// leaves Super+Space and Super+Shift+Space to the focused desktop.
+// Key data: usage in bits 0..15, phase in 16..17, target in 18..19 (0 none,
+// 1 window, 2 console, 3 nested desktop, which routes its own Space chords).
+// This bit leaves Super+Space and Super+Shift+Space to the focused desktop.
 [<Literal>]
 let ShellSpace = 0x100000
 
@@ -73,6 +74,17 @@ let key source usage value focused console shellSpace =
     let target = if focused then 0x40000 elif console then 0x80000 else 0
     let route = if shellSpace then ShellSpace else 0
     request Key source (usage ||| (phase value <<< 16) ||| target ||| route)
+
+/// A key whose focused window is a nested desktop.
+let nestedKey source usage value =
+    request Key source (usage ||| (phase value <<< 16) ||| 0xc0000)
+
+/// Held modifiers that make Space a source shortcut: Super, or Ctrl+Shift.
+let sourceChord (mods: int) =
+    mods &&& 0x88 <> 0 || (mods &&& 0x11 <> 0 && mods &&& 0x22 <> 0)
+
+/// Super, optionally with Shift. Ctrl or Alt leaves the chord to the seat.
+let shellChord (mods: int) = mods &&& 0x88 <> 0 && mods &&& 0x55 = 0
 
 let parentKey code value mods =
     request ParentKey ((mods &&& 255) ||| (phase value <<< 8)) code

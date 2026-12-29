@@ -103,6 +103,7 @@ lib/graphics/gt_client.fs
 drivers/graphics/intel/gt_compute.fs
 drivers/graphics/amd/gpu_amd.fs
 lib/protocols/comp_proto.fs
+lib/protocols/InputSession.fs
 lib/graphics/gpu_frames.fs
 user/render.fs
 lib/graphics/WindowTransport.fs
