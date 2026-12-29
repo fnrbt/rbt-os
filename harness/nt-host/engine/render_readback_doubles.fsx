@@ -6,12 +6,13 @@
 [<Measure>] type userva
 [<Measure>] type bufh
 [<Measure>] type ms
+[<Measure>] type tsc
 type KPtr = int64<kva>
 type PAddr = int64<paddr>
 type UserVa = int64<userva>
 
 let check condition msg = if not condition then failwith msg
-let memory = Array.zeroCreate<byte> (8 <<< 20)
+let memory = Array.zeroCreate<byte> (16 <<< 20)
 let kptrNull = 0L<kva>
 let kIsNull (p: KPtr) = p = kptrNull
 let kAdd (p: KPtr) (off: int<bytes>) : KPtr = p + int64 off * 1L<kva>
@@ -56,13 +57,23 @@ let mapPage root va flags : KPtr =
     kWr64 slot 0<bytes> (int64 frame ||| flags)
     frame
 
-let putS (_: string) = ()
-let putd (_: int) = ()
-let nl () = ()
+// The serial log.
+let wire = System.Text.StringBuilder()
+let putS (text: string) = wire.Append(text) |> ignore
+let putd (value: int) = wire.Append(value) |> ignore
+let putdU (value: int64) = wire.Append(value) |> ignore
+let nl () = wire.Append('\n') |> ignore
+let selfPid () = 5
+let pageTryFreeK (_: KPtr) = true
 
-// Deadlines run on a clock that only a wait moves.
+// Deadlines and timestamps run on a clock, in ms, that only a wait moves.
 type Deadline = int64
 let mutable clock = 0L
+let tscPerUs = 3
+let mutable timestamps = 0
+let cycles () : int64<tsc> =
+    timestamps <- timestamps + 1
+    clock * 1000L * int64 tscPerUs * 1L<tsc>
 let deadlineInMs (delay: int64<ms>) : Deadline = clock + int64 delay
 let deadlinePassed (deadline: Deadline) = clock >= deadline
 
@@ -97,9 +108,12 @@ let bufFreeze h =
 let bufFrozenRelease (FrozenBuf h) = if h > 0 then bufRelease h
 let bufFrozenLength (FrozenBuf h) = if h > 0 then bufLen h else 0
 
-// A lane's two rings. The worker answers a submission when the pager first waits, and
-// Answer returns the completion's kind and buffer, or None to stay silent.
+// A lane's two rings. The worker answers a submission when the pager first waits, which
+// takes Delay ms, or at once if Fast. Answer returns the completion's kind and buffer,
+// or None to stay silent.
 type Lane() =
+    member val Fast = false with get, set
+    member val Delay = 0L with get, set
     member val Open = true with get, set
     member val Queue = System.Collections.Generic.Queue<struct (int * byte[])>() with get
     member val Reply : struct (int * int * int) option = None with get, set
@@ -118,11 +132,19 @@ let endpointCloseRecv (l: Lane) =
     l.Reply <- None
     1
 let endpointTryRecv4 (_: Lane) = struct (NOT_READY, 0, 0, 0)
+/// The worker's turn: answer the oldest submission, if there is one.
+let work (l: Lane) =
+    l.Reply <-
+        if l.Queue.Count = 0 then None
+        else
+            let struct (serial, commands) = l.Queue.Dequeue()
+            l.Answer commands |> Option.map (fun (struct (kind, h)) -> struct (serial, kind, h))
 let mutable submitted = 0
 let bufFrozenSend4 (l: Lane) tag length (FrozenBuf h) serial =
     check (l.Open && tag = 1 && (buf h).Frozen && length = bufLen h) "malformed request"
     submitted <- submitted + 1
     l.Queue.Enqueue(struct (serial, Array.init length (fun i -> memory.[int (buf h).Pages.[i / 4096] + i % 4096])))
+    if l.Fast then work l
     true
 let endpointTryRecv (l: Lane) = if Option.isSome l.Reply then 8 else NOT_READY
 let endpointReadRecordBuf (l: Lane) body (_: int<bytes>) =
@@ -137,13 +159,8 @@ let msgPayloadK (_: int) = message
 let msgRelease (_: int) = ()
 type Event = EndpointReadable of Lane
 let syncUntil (EndpointReadable l) (deadline: Deadline) =
-    let answer =
-        if l.Queue.Count = 0 then None
-        else
-            let struct (serial, commands) = l.Queue.Dequeue()
-            l.Answer commands |> Option.map (fun (struct (kind, h)) -> struct (serial, kind, h))
-    l.Reply <- answer
-    if Option.isNone answer then clock <- deadline
+    work l
+    clock <- if Option.isNone l.Reply then deadline else clock + l.Delay
     1
 let sync event (_: int) = syncUntil event 0L
 
@@ -159,6 +176,9 @@ module UserProcess =
     let delegatedChildSerial child = child.Serial
     let delegatedThreadState thread = thread.State
     let delegatedTrapOpen thread ticket = thread.Ticket = ticket
+    let retireDelegatedThread (thread: DelegatedThread) = thread.Ticket <- 0L
+    let accountDelegatedPages (_: DelegatedChild) (_: int) (_: int) = ()
+    let revokeDelegatedChild (child: DelegatedChild) = child.Live <- false
     let takeDelegatedService thread ticket =
         let ok = thread.Ticket = ticket && not thread.Served
         if ok then thread.Served <- true
@@ -181,6 +201,9 @@ module UmSection =
 
 // The private word between the host and its pager, which runs submitRender.
 let mutable pager : unit -> bool = fun () -> false
+/// Set to end the session after the pager's work but before its reply.
+let mutable lostReply = false
 let umCall () word =
     check (word = 0x60000000L) "unexpected pager word"
-    if pager () then 0L else 1L
+    let served = pager ()
+    if lostReply then -1L elif served then 0L else 1L

@@ -6,6 +6,7 @@ an isolated image with the needed private DLLs, and boots it. Nothing is
 downloaded and copy protection is left alone.
 """
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -31,6 +32,14 @@ OWNED_ENV = re.compile(r'(RBT_NT_|CRYSIS_|NT_).*|WORKDIR|OS_EFI|ENGINE_PAGES|TIM
 FINISHED = re.compile(rb'!TimeDemo Run ([0-9]+) Finished\.')
 SCORE = re.compile(rb'[ \t]*Play Time: ([^\s,]+)s, Average FPS: ([^\s,]+)[ \t]*')
 NUMBER = re.compile(rb'[0-9]+(?:\.[0-9]+)?')
+# Each [NT-METRIC] snapshot is one line of each kind, in this order, with the same header.
+METRIC_HEADER = ('pid', 'id', 'root', 'end', 'presents')
+METRICS = {'app': ('nt', 'gui', 'submit', 'readback', 'bell', 'park', 'other'),
+           'gpu': ('queued', 'waits', 'wait_us'),
+           'exec': ('probe', 'reload', 'control', 'render', 'tcp', 'resource', 'other')}
+METRIC_LINES = {kind: re.compile((
+    rf'\[NT-METRIC\] {kind} ' + ' '.join(f'{name}=(0|[1-9][0-9]{{0,19}})' for name in (*METRIC_HEADER, *names))
+    + r'\r?\n').encode()) for kind, names in METRICS.items()}
 
 LIMITATIONS = f"""\
 requirements:
@@ -78,6 +87,14 @@ sound:
     bash user/win/dsound/build.sh /ABS/dsound   --dll /ABS/dsound/dsound.dll
   dsound.dll plays through winmm.dll. Granting them does not show that the game
   uses them; only the audio check does.
+
+diagnostics:
+  CRYSIS_NT_METRICS=1 in the environment (default off) makes the guest print
+  cumulative [NT-METRIC] counters. result.json then has "nt_metrics": trap and
+  GPU counts of the one app on the game's admitted root, in total and per
+  successful present, and engine-wide exec counts, in total and per present of the
+  whole engine, that are not attributed to the game. "partial" means that counts
+  may be missing. It never affects the checks.
 
 static check:
   Every run first checks the selected images and grants statically, and stops
@@ -191,6 +208,142 @@ def audio_status(vm):
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         status['error'] = f'{type(error).__name__}: {error}'
     return status
+
+
+def metric_record(line):
+    """Return (kind, header, counts) of one complete, valid [NT-METRIC] line, or None.
+
+    An app has a root token exactly once it has presented. The exec line names the
+    app's root but counts the presents of the whole engine, so there a zero root may
+    come with presents.
+    """
+    for kind, names in METRICS.items():
+        if match := METRIC_LINES[kind].fullmatch(line):
+            values = list(map(int, match.groups()))
+            header = dict(zip(METRIC_HEADER, values))
+            rooted, presented = header['root'] > 0, header['presents'] > 0
+            if (max(values) < 1 << 63 and header['pid'] and header['id'] and header['end'] <= 1
+                    and (rooted == presented or kind == 'exec' and presented)):
+                return kind, header, dict(zip(names, values[len(METRIC_HEADER):]))
+    return None
+
+
+def same_snapshot(snapshot, kind, header):
+    """Whether this gpu or exec header continues the snapshot that its app line began."""
+    if any(snapshot[name] != header[name] for name in METRIC_HEADER if name != 'presents'):
+        return False
+    if kind == 'exec':  # Engine-wide presents include the app's own.
+        return header['presents'] >= snapshot['presents']
+    return header['presents'] == snapshot['presents']
+
+
+def metric_conflict(old, new, engine):
+    """Say why a snapshot cannot follow its app's last one and its engine's last exec counts."""
+    def decreased(before, after):
+        return any(after[name] < before[name] for name in before)
+
+    if old:
+        if old['end']:
+            return 'after_end'
+        if old['root'] not in (0, new['root']):
+            return 'root_changed'
+        if new['presents'] < old['presents'] or decreased(old['app'], new['app']) or decreased(old['gpu'], new['gpu']):
+            return 'decreasing'
+    return 'decreasing' if engine and decreased(engine, new['exec']) else None
+
+
+def engine_summary(pid, presents, **counts):
+    """Report one engine's exec traps, in total and per present of the whole engine."""
+    total = sum(counts.values())
+    return {'pid': pid, 'presents': presents, 'total': total, 'counts': counts, 'per_present': {
+        'total': total / presents, 'counts': {name: count / presents for name, count in counts.items()},
+    } if presents else None}
+
+
+def nt_metrics(lines, root):
+    """Summarize [NT-METRIC] serial lines (bytes) for the app presenting on the admitted root.
+
+    Counters are cumulative, so only the last coherent snapshot of each (pid, id) is
+    kept. Invalid telemetry is counted in "issues" and never raises. An app that never
+    presented has root 0: it is listed in "apps" but is never the game. Neither is an
+    identity seen again after its end, as its lines may describe two apps.
+    """
+    root = root if type(root) is int and root > 0 else None
+    issues, pending, samples, engines, owners = Counter(), {}, {}, {}, set()
+    order, ended, reused = list(METRICS), {}, set()  # ended: key -> last line of its final snapshot
+    for line in lines:
+        if b'[NT-METRIC]' not in line:
+            continue
+        record = metric_record(line)
+        if record is None:  # It may have belonged to any unfinished snapshot.
+            issues['malformed'] += 1
+            issues['incomplete'] += len(pending)
+            pending.clear()
+            continue
+        kind, header, counts = record
+        key = header['pid'], header['id']
+        if header['root'] == root:
+            owners.add(key)  # Even an incomplete snapshot shows a second app on the root.
+        position = order.index(kind)
+        if key in ended and (not header['end'] or position <= ended[key]):
+            reused.add(key)  # Not a later line of the final snapshot.
+        if header['end']:
+            ended[key] = position
+        snapshot = pending.pop(key, None)
+        if kind == 'app':
+            issues['incomplete'] += snapshot is not None
+            pending[key] = {**header, kind: counts}
+            continue
+        if (snapshot is None or not same_snapshot(snapshot, kind, header)
+                or ('gpu' in snapshot) != (kind == 'exec')):
+            issues['incomplete'] += 1
+            continue
+        if kind == 'gpu':
+            pending[key] = {**snapshot, kind: counts}
+            continue
+        snapshot[kind] = {'presents': header['presents'], **counts}  # The engine's presents, not the app's.
+        old = samples.get(key)
+        if conflict := metric_conflict(old, snapshot, engines.get(header['pid'])):
+            issues[conflict] += 1
+            continue
+        engines[header['pid']] = snapshot.pop('exec')
+        samples[key] = {**snapshot, 'samples': old['samples'] + 1 if old else 1}
+    issues['incomplete'] += len(pending)
+    issues = dict(+issues)  # Drops the zero counts.
+
+    matches = [samples[key] for key in owners if key in samples and samples[key]['root'] == root]
+    game = None
+    if not samples:
+        status = 'no_metrics'
+    elif root is None:
+        status = 'no_root'
+    elif len(owners) > 1:
+        status = 'ambiguous_root'
+    elif owners & reused:
+        status = 'reused_identity'
+    elif not matches:
+        status = 'no_match'
+    else:
+        status, sample = 'attributed', matches[0]
+        totals = {'trap_total': sum(sample['app'].values()), 'traps': sample['app'], 'gpu': sample['gpu']}
+        presents = sample['presents']  # Positive, as the root is.
+        game = {**{name: sample[name] for name in (*METRIC_HEADER, 'samples')}, **totals, 'per_present': {
+            'trap_total': totals['trap_total'] / presents,
+            **{part: {name: count / presents for name, count in totals[part].items()} for part in ('traps', 'gpu')},
+        }}
+    unfinished = any(not sample['end'] for sample in ([game] if game else samples.values()))
+    return {'status': status, 'partial': bool(issues) or unfinished, 'issues': issues, 'root': root,
+            'game': game, 'apps': list(samples.values()),
+            'engine_exec': {'note': 'engine-wide totals by engine pid, not attributed to the game',
+                            'engines': [engine_summary(pid, **record) for pid, record in engines.items()]}}
+
+
+def reported_metrics(vm):
+    """Return the guest driver's nt_metrics; diagnostic only, so never raise for a bad report."""
+    try:
+        return json.loads((vm / 'progress.json').read_text())['nt_metrics']
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {'status': 'unavailable', 'error': f'{type(error).__name__}: {error}'}
 
 
 def engine_cache(cache):
@@ -321,15 +474,19 @@ def execute(args, ci, install, bin64, exe, work, result, save):
 
     stage('vm')
     vm = work / 'vm'
+    metrics = os.environ.get('CRYSIS_NT_METRICS') == '1'
     settings = {'WORKDIR': vm, 'OS_EFI': args.efi, 'ENGINE_PAGES': pages, 'CRYSIS_DISK': disk,
                 'WIN_GPU_WORKER': args.gpu_worker,
                 'CRYSIS_MODE': args.mode, 'CRYSIS_REFERENCE': args.reference,
                 'CRYSIS_INPUT': args.input, 'TIMEOUT': args.timeout,
-                'CRYSIS_REQUIRE_AUDIO': int(args.require_audio)}
+                'CRYSIS_REQUIRE_AUDIO': int(args.require_audio),
+                'CRYSIS_NT_METRICS': 1 if metrics else None}
     code = run(['bash', str(SCRIPTS / 'crysis_vm.sh')], work / 'vm.log',
                **{name: str(value) for name, value in settings.items() if value is not None})
 
     stage('collect')
+    if metrics:
+        result['nt_metrics'] = reported_metrics(vm)
     result['visual'] = visual_status(vm, args.mode, code)
     if benchmark:
         timedemo = result['timedemo'] = {'status': 'failed', 'error': None}

@@ -41,8 +41,8 @@ let thread : EngineThread =
 let app : EngineApp =
     { AppProcess = childProcess; AppChild = child; AppSource = kptrNull; AppRoot = kptrNull; AppDirectory = kptrNull
       AppEnd = 0; EngineEnd = 0; AppThreads = [| Some thread |]; AppMode = AppDesktop; AppOverlay = kptrNull
-      AppTurn = 0L; AppExtended = 0L }
-let apps : EngineApps = { AppSupervisor = Some 1; AppTable = [| Some app |] }
+      AppTurn = 0L; AppExtended = 0L; AppMetrics = None }
+let mutable apps : EngineApps = { AppSupervisor = Some 1; AppTable = [| Some app |]; EngineMetrics = None }
 let mutable lane = Lane()
 
 let reset () =
@@ -55,7 +55,15 @@ let reset () =
     UmSection.root <- child
     surface <- struct (token, 77, 32, 16)
     app.AppMode <- AppDesktop
+    app.AppThreads.[0] <- Some thread
+    apps.AppTable.[0] <- Some app
     childProcess.Live <- true
+    // Not measuring, as in a new staging page and the host that finds it so.
+    kWr64 renderPage metricsEnabledOff 0L
+    apps <- { apps with EngineMetrics = None }
+    timestamps <- 0
+    lostReply <- false
+    wire.Clear() |> ignore
     lostChunk <- -1
     submitted <- 0
     shown <- 0
@@ -274,4 +282,181 @@ plain "plain submission without a frame" (answering Render.completed [||] 0 0) 0
 // A generic readback is still no frame, and lengths in R8's high half no output.
 refuse failedCall 1 "generic result of a plain submission" (fun () -> stop 0x71000002L hwnd commandVa 128L outputVa)
 refuse badArgument 0 "output length in a plain submission" (fun () -> stop 0x71000002L hwnd commandVa (lengths 128 64) outputVa)
+
+// ---- syscall metrics --------------------------------------------------------
+let mutable engineCounts = metricsExecCreate ()
+let mutable appCounts = metricsAppCreate engineCounts delegation
+/// The next application takes the slot, with counts of its own.
+let install id =
+    appCounts <- metricsAppCreate engineCounts id
+    apps.AppTable.[0] <- Some { app with AppMetrics = Some appCounts }
+/// Set up as reset does, in a new engine that measures.
+let measure () =
+    reset ()
+    kWr64 renderPage metricsEnabledOff 1L
+    engineCounts <- metricsExecCreate ()
+    apps <- { apps with EngineMetrics = Some engineCounts }
+    install delegation
+/// End the application and vacate its slot, as the host does.
+let destroy () =
+    appDestroy (Option.get apps.AppTable.[0])
+    apps.AppTable.[0] <- None
+/// The application's counts before it did anything, beside the engine's current ones.
+let fresh () = metricsAppCreate engineCounts delegation
+
+/// The metric records logged since the last call.
+let reported () =
+    let lines = wire.ToString().Split('\n') |> Array.filter (fun line -> line.Contains("[NT-METRIC]"))
+    wire.Clear() |> ignore
+    lines
+let snapshot (owner: int64) (last: int) (presents: int) (total: int) appItems gpuItems execItems =
+    let head kind (n: int) = sprintf "[NT-METRIC] %s pid=5 id=%d root=7 end=%d presents=%d " kind owner last n
+    [| head "app" presents + appItems; head "gpu" presents + gpuItems; head "exec" total + execItems |]
+let expectReport name expected =
+    let lines = reported ()
+    check (lines = expected) (sprintf "%s: reported %A, not %A" name lines expected)
+
+let feedbackWords = [metricsRootOff; metricsQueuedOff; metricsWaitsOff; metricsCyclesOff]
+let feedback () = feedbackWords |> List.map (fun off -> kRd64 renderPage off)
+let staleFeedback () = for off in feedbackWords do kWr64 renderPage off 90L
+
+let countStop nr reason =
+    stop nr hwnd 0L 0L 0L
+    appCountStop (Option.get apps.AppTable.[0]) thread reason
+/// The stopped application's syscall, then the executive's to render for it.
+let serve () =
+    appCountStop (Option.get apps.AppTable.[0]) thread 1
+    match apps.EngineMetrics with
+    | Some counts -> metricsExecCall counts 0x71L 0L
+    | None -> ()
+    call ()
+let pixels = answering Render.readback (pattern (32 * 16 * 4)) 32 16
+let draw fast reply =
+    lane.Fast <- fast
+    lane.Answer <- reply
+    stop 0x71000002L hwnd commandVa 128L 0L
+    serve ()
+let drawOutput fast delay =
+    lane.Fast <- fast
+    lane.Delay <- delay
+    lane.Answer <- answering Render.readback (pattern 64) 0 0
+    readback 128 64
+    serve ()
+
+// Not measuring: the feedback words stay untouched, no time is taken, nothing is logged.
+reset ()
+check (not (metricsEnabled kptrNull) && not (metricsEnabled renderPage)) "measuring by default"
+staleFeedback ()
+check (draw false pixels = 0L && shown = 1 && drawOutput false 1L = 0L) "disabled: refused"
+check (draw false (fun _ -> None) = failedCall) "disabled: a silent worker"
+countStop 1L 1
+destroy ()
+check (feedback () = [90L; 90L; 90L; 90L] && timestamps = 0) "disabled: measured"
+expectReport "disabled" [||]
+
+// Every number is in one class, which depends on the kind of application.
+for name, desktop, numbers, expected in
+    [ "NT", true, [0L; 0xfffL], { fresh () with MetricNt = 2L }
+      "GUI", true, [0x1000L; 0x10b0L; 0x10b1L; 0x1fffL], { fresh () with MetricGui = 4L }
+      "doorbell", true, [0x71000000L], { fresh () with MetricBell = 1L }
+      "render", true, [0x71000002L], { fresh () with MetricSubmit = 1L }
+      "readback", true, [0x71000006L], { fresh () with MetricReadback = 1L }
+      "park", true, [0x71000005L], { fresh () with MetricPark = 1L }
+      "TCP, resource and unknown", true, [0x71000003L; 0x71000004L; 0x2000L; -1L], { fresh () with MetricOther = 4L }
+      "legacy NT", false, [0L; 0xfffL], { fresh () with MetricNt = 2L }
+      "legacy doorbell", false, [0x10b1L], { fresh () with MetricBell = 1L } ] do
+    let counts = fresh ()
+    for nr in numbers do metricsAppCall counts desktop nr
+    check (counts = expected) (sprintf "%s syscalls: %A" name counts)
+
+let execCounts = metricsExecCreate ()
+for nr, op in [0x70L, 4L; 0x70L, 5L; 0x70L, 9L; 0x70L, 1L; 0x70L, 10L; 0x70L, 12L
+               0x71L, 4L; 0x72L, 4L; 0x73L, 4L; 0x66L, 4L; 0x60L, 5L] do
+    metricsExecCall execCounts nr op
+check (execCounts = { ExecPresents = 0L; ExecProbe = 1L; ExecReload = 2L; ExecControl = 3L
+                      ExecRender = 1L; ExecTcp = 1L; ExecResource = 1L; ExecOther = 2L }) "executive syscalls"
+check (metricsWaitUs 7L 3 = 2L && metricsWaitUs 7L 0 = 0L) "cycles to microseconds"
+
+// Only a syscall stop counts, by the application's own mode.
+measure ()
+for reason in [2; 3; 1] do countStop 0x10b1L reason
+(Option.get apps.AppTable.[0]).AppMode <- AppLegacy
+countStop 0x10b1L 1
+check (appCounts = { fresh () with MetricGui = 1L; MetricBell = 1L }) "stops counted by reason and mode"
+// Parks that the worker served are added once.
+let workerPage = page ()
+kWr64 workerPage asyncParkCalls 5L
+let worker : EngineAsync = { AsyncPage = workerPage; AsyncApp = apps.AppTable.[0]; AsyncParksSeen = 2L }
+asyncCountParks worker
+asyncCountParks worker
+check (appCounts.MetricPark = 3L) "parks of the worker"
+
+// One application's life. Reports come at its 1st and 60th present, and at its end.
+measure ()
+staleFeedback ()
+for nr in [0x12L; 0x1000L; 0x10b0L; 0x10b1L; 0x71000000L; 0x71000005L; 0x71000003L] do countStop nr 1
+for nr, op in [0x70L, 4L; 0x70L, 5L; 0x70L, 9L; 0x70L, 1L; 0x72L, 0L; 0x73L, 0L; 0x60L, 0L] do
+    metricsExecCall engineCounts nr op
+let life last presents submits queued waits waitUs =
+    snapshot delegation last presents presents
+        (sprintf "nt=1 gui=3 submit=%d readback=1 bell=1 park=1 other=1" submits)
+        (sprintf "queued=%d waits=%d wait_us=%d" queued waits waitUs)
+        (sprintf "probe=1 reload=2 control=1 render=%d tcp=1 resource=1 other=1" (submits + 1))
+// Queued, but nothing presented: a failure, no frame, a frame of another size, a readback.
+check (draw true (answering Render.failed [||] 0 0) = failedCall) "measured failure"
+check (draw true (answering Render.completed [||] 0 0) = 0L) "measured batch without a frame"
+check (draw true (answering Render.readback (pattern 64) 4 4) = failedCall) "measured misfit"
+check (drawOutput true 0L = 0L) "measured readback"
+check (shown = 0 && feedback () = [0L; 0L; 0L; 0L]) "feedback left behind"
+expectReport "before the first present" [||]
+check (draw true pixels = 0L) "first present"
+check (timestamps = 0) "timed a result that was ready"
+expectReport "first present" (life 0 1 4 5 0 0)
+lane.Delay <- 2L
+check (draw false pixels = 0L && timestamps = 2) "a present that waits"
+for i in 3 .. 59 do check (draw true pixels = 0L) (sprintf "present %d" i)
+expectReport "presents 2 to 59" [||]
+check (draw true pixels = 0L) "present 60"
+expectReport "present 60" (life 0 60 63 64 1 2000)
+// A timeout is a wait of the whole 10 s. It costs the lane, which then queues nothing.
+check (draw false (fun _ -> None) = failedCall && draw false pixels = failedCall) "measured timeout"
+expectReport "after the timeout" [||]
+destroy ()
+expectReport "the end" (life 1 60 65 65 2 10002000)
+
+// A readback that waits is timed too.
+measure ()
+check (drawOutput false 1L = 0L && timestamps = 2) "a readback that waits"
+check (appCounts = { fresh () with MetricReadback = 1L; MetricQueued = 1L; MetricWaits = 1L; MetricWaitCycles = 3000L })
+      "counts of a readback that waits"
+
+// Without a reply nothing is collected, and no later call finds what was staged.
+measure ()
+lostReply <- true
+check (draw false pixels = failedCall && shown = 1) "a lost reply"
+check (kRd64 renderPage metricsRootOff = 7L && appCounts = { fresh () with MetricSubmit = 1L }) "collected without a reply"
+lostReply <- false
+kWr64 request 32<bytes> 78L
+check (draw true pixels = failedCall) "another surface, measured"
+check (appCounts = { fresh () with MetricSubmit = 2L }) "stale feedback collected"
+expectReport "after a lost reply" [||]
+
+// Applications of one engine share only the executive's counts; a new engine starts over.
+measure ()
+for _ in 1 .. 2 do check (draw true pixels = 0L) "first application"
+let firstCounts = appCounts
+reported () |> ignore
+install 4243L
+check (draw true pixels = 0L) "second application"
+expectReport "second application"
+    (snapshot 4243L 0 1 3 "nt=0 gui=0 submit=1 readback=0 bell=0 park=0 other=0" "queued=1 waits=0 wait_us=0"
+              "probe=0 reload=0 control=0 render=3 tcp=0 resource=0 other=0")
+check (firstCounts = { fresh () with MetricRoot = 7L; MetricPresents = 2L; MetricSubmit = 2L; MetricQueued = 2L })
+      "one application's counts changed another's"
+measure ()
+check (draw true pixels = 0L) "new engine"
+expectReport "new engine"
+    (snapshot delegation 0 1 1 "nt=0 gui=0 submit=1 readback=0 bell=0 park=0 other=0" "queued=1 waits=0 wait_us=0"
+              "probe=0 reload=0 control=0 render=1 tcp=0 resource=0 other=0")
 printfn "PASS: readback publishes exact bytes or none; ownership, ranges, envelopes, results and stale registers"
+printfn "PASS: syscall metrics count, time and report only while measuring"

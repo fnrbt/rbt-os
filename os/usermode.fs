@@ -222,6 +222,10 @@ let private umFreeImage (elf: KPtr) (length: int) =
 // Simulate the SysV function-entry alignment, with a zero return slot.
 let private umStackTop = int64 umStackVa + int64 pageBytes - 8L
 
+// opt/fsc/nt-metrics, read once at boot: a fw_cfg lookup is not safe against
+// another one. Constant from then on; every counter belongs to one engine host.
+let mutable private ntMetricsRequested = false
+
 // Call after procInit has installed the timer gate and before starting APs.
 let usermodeInit requireNx storm qualify =
     let probe = cpuIdOpen ()
@@ -238,6 +242,7 @@ let usermodeInit requireNx storm qualify =
     idtSetIst 8<vector> 1
     // Before any root exists, so every root is created with the same layout.
     if fwcfgFind "opt/fsc/engine-screen" <> 0 then NtSparse.enable ()
+    if fwcfgFind "opt/fsc/nt-metrics" <> 0 then ntMetricsRequested <- true
     if not qualify then
         { State = kptrNull; Root = kptrNull; Shared = kptrNull; Gate = gate; OwnsRoot = false
           WorkerImage = kptrNull; Report = 0L<sendendpoint>; Slots = None; DataFlags = dataFlags; Storm = storm }
@@ -684,6 +689,13 @@ let private appResourceCall = 0x71000004L
 let private appReadbackCall = 0x71000006L
 let private readbackMaxCommands = 1024L
 let private readbackMaxOutput = 262144L
+// The application's bounded wait for a reply: RDI = 1 (park), RSI = 1 (until
+// readable). Only a worker serves it; elsewhere it is an ordinary syscall.
+let private appParkCall = 0x71000005L
+// Ring doorbells: a desktop application's, and a legacy one's. The legacy
+// number is a GUI service in a desktop application.
+let private appDoorbellCall = 0x71000000L
+let private legacyDoorbellCall = 0x10b1L
 // A desktop application sees the code at RVA 0x17fe000 in place of the page
 // at RVA 0x17ff000. Both leaves are in this page table.
 let private appServiceIndex = 0x17ff000 >>> 21
@@ -703,6 +715,138 @@ type private EngineThread =
 // Fixed by the first successful entry, for the life of the child root.
 type private AppMode = AppUnset | AppLegacy | AppDesktop
 
+// ---- syscall volume (opt/fsc/nt-metrics) --------------------------------------
+//
+// Cumulative counts that exist only while measuring. The engine's host is their
+// one reader and writer. Every counted syscall is in exactly one class.
+
+// The executive's own syscalls, for all applications of one engine.
+type private NtExecMetrics =
+    { mutable ExecPresents: int64; mutable ExecProbe: int64; mutable ExecReload: int64
+      mutable ExecControl: int64; mutable ExecRender: int64; mutable ExecTcp: int64
+      mutable ExecResource: int64; mutable ExecOther: int64 }
+
+// One application's syscalls and GPU submissions. MetricRoot is the pager's
+// token for its root, or 0 before its first present.
+type private NtAppMetrics =
+    { MetricEngine: NtExecMetrics; MetricId: int64; mutable MetricRoot: int64
+      mutable MetricPresents: int64; mutable MetricNt: int64; mutable MetricGui: int64
+      mutable MetricSubmit: int64; mutable MetricReadback: int64; mutable MetricBell: int64
+      mutable MetricPark: int64; mutable MetricOther: int64
+      mutable MetricQueued: int64; mutable MetricWaits: int64; mutable MetricWaitCycles: int64 }
+
+let private metricsExecCreate () : NtExecMetrics =
+    { ExecPresents = 0L; ExecProbe = 0L; ExecReload = 0L; ExecControl = 0L
+      ExecRender = 0L; ExecTcp = 0L; ExecResource = 0L; ExecOther = 0L }
+
+let private metricsAppCreate (engine: NtExecMetrics) (id: int64) : NtAppMetrics =
+    { MetricEngine = engine; MetricId = id; MetricRoot = 0L; MetricPresents = 0L
+      MetricNt = 0L; MetricGui = 0L; MetricSubmit = 0L; MetricReadback = 0L
+      MetricBell = 0L; MetricPark = 0L; MetricOther = 0L
+      MetricQueued = 0L; MetricWaits = 0L; MetricWaitCycles = 0L }
+
+// Count one syscall of an application by its number. Only a desktop application
+// has GUI services and the 0x710000xx calls; a legacy one has just its doorbell.
+let private metricsAppCall (m: NtAppMetrics) (desktop: bool) (nr: int64) : unit =
+    if nr >= 0L && nr <= 0xfffL then m.MetricNt <- m.MetricNt + 1L
+    elif nr = (if desktop then appDoorbellCall else legacyDoorbellCall) then m.MetricBell <- m.MetricBell + 1L
+    elif not desktop then m.MetricOther <- m.MetricOther + 1L
+    elif nr >= 0x1000L && nr <= 0x1fffL then m.MetricGui <- m.MetricGui + 1L
+    elif nr = appRenderCall then m.MetricSubmit <- m.MetricSubmit + 1L
+    elif nr = appReadbackCall then m.MetricReadback <- m.MetricReadback + 1L
+    elif nr = appParkCall then m.MetricPark <- m.MetricPark + 1L
+    else m.MetricOther <- m.MetricOther + 1L
+
+// Count one syscall of the executive by its number and first argument.
+let private metricsExecCall (m: NtExecMetrics) (nr: int64) (op: int64) : unit =
+    if nr = 0x70L then
+        if op = 4L then m.ExecProbe <- m.ExecProbe + 1L
+        elif op = 5L || op = 9L then m.ExecReload <- m.ExecReload + 1L
+        else m.ExecControl <- m.ExecControl + 1L
+    elif nr = 0x71L then m.ExecRender <- m.ExecRender + 1L
+    elif nr = 0x72L then m.ExecTcp <- m.ExecTcp + 1L
+    elif nr = 0x73L then m.ExecResource <- m.ExecResource + 1L
+    else m.ExecOther <- m.ExecOther + 1L
+
+// Add one render call's feedback. A nonzero root means that it presented.
+// Returns whether that present is one to report: the 1st, 60th, 120th, ...
+let private metricsAddRender (m: NtAppMetrics) (root: int64) (queued: int64) (waits: int64) (waitCycles: int64) : bool =
+    m.MetricQueued <- m.MetricQueued + queued
+    m.MetricWaits <- m.MetricWaits + waits
+    m.MetricWaitCycles <- m.MetricWaitCycles + waitCycles
+    if root = 0L then false
+    else
+        m.MetricRoot <- root
+        m.MetricPresents <- m.MetricPresents + 1L
+        m.MetricEngine.ExecPresents <- m.MetricEngine.ExecPresents + 1L
+        m.MetricPresents = 1L || m.MetricPresents % 60L = 0L
+
+let private metricsWaitUs (waitCycles: int64) (perUs: int) : int64 =
+    if perUs > 0 then waitCycles / int64 perUs else 0L
+
+let private metricsItem name (value: int64) = putS name; putdU value
+
+let private metricsHead kind (m: NtAppMetrics) (pid: int64) (last: int64) (presents: int64) =
+    putS "[NT-METRIC] "; putS kind
+    metricsItem " pid=" pid
+    metricsItem " id=" m.MetricId
+    metricsItem " root=" m.MetricRoot
+    metricsItem " end=" last
+    metricsItem " presents=" presents
+
+// The three records, always together and in this order. last is 1 only for the
+// final report. The exec record covers the whole engine; its id and root only
+// name the application that caused the report.
+let private metricsReport (m: NtAppMetrics) (last: int64) =
+    let pid = int64 (selfPid ())
+    let exec = m.MetricEngine
+    metricsHead "app" m pid last m.MetricPresents
+    metricsItem " nt=" m.MetricNt
+    metricsItem " gui=" m.MetricGui
+    metricsItem " submit=" m.MetricSubmit
+    metricsItem " readback=" m.MetricReadback
+    metricsItem " bell=" m.MetricBell
+    metricsItem " park=" m.MetricPark
+    metricsItem " other=" m.MetricOther; nl ()
+    metricsHead "gpu" m pid last m.MetricPresents
+    metricsItem " queued=" m.MetricQueued
+    metricsItem " waits=" m.MetricWaits
+    metricsItem " wait_us=" (metricsWaitUs m.MetricWaitCycles tscPerUs); nl ()
+    metricsHead "exec" m pid last exec.ExecPresents
+    metricsItem " probe=" exec.ExecProbe
+    metricsItem " reload=" exec.ExecReload
+    metricsItem " control=" exec.ExecControl
+    metricsItem " render=" exec.ExecRender
+    metricsItem " tcp=" exec.ExecTcp
+    metricsItem " resource=" exec.ExecResource
+    metricsItem " other=" exec.ExecOther; nl ()
+
+// Words of the staging page that no request uses. The pager sets the first
+// before it launches the host, and never again. The host clears the others
+// before each render call, and the pager fills them in while it serves it.
+let private metricsEnabledOff = 80<bytes>
+let private metricsRootOff = 88<bytes>       // root token, only if it presented
+let private metricsQueuedOff = 96<bytes>     // 1 if the lane accepted the batch
+let private metricsWaitsOff = 104<bytes>     // 1 if its result was not ready at once
+let private metricsCyclesOff = 112<bytes>    // from then until it was, or timed out
+
+let private metricsEnabled (staging: KPtr) =
+    staging <> kptrNull && kRd64 staging metricsEnabledOff <> 0L
+
+let private metricsClear (staging: KPtr) =
+    kWr64 staging metricsRootOff 0L
+    kWr64 staging metricsQueuedOff 0L
+    kWr64 staging metricsWaitsOff 0L
+    kWr64 staging metricsCyclesOff 0L
+
+// Host side, once the pager has replied.
+let private metricsCollect (m: NtAppMetrics) (staging: KPtr) =
+    let due =
+        metricsAddRender m (kRd64 staging metricsRootOff) (kRd64 staging metricsQueuedOff)
+            (kRd64 staging metricsWaitsOff) (kRd64 staging metricsCyclesOff)
+    metricsClear staging
+    if due then metricsReport m 0L
+
 // One application per delegated child root, private to the engine's host. Its
 // threads share the root and the ring link. AppProcess owns AppRoot.
 type private EngineApp =
@@ -715,11 +859,13 @@ type private EngineApp =
       mutable AppOverlay: KPtr
       mutable AppTurn: int64
       // The child's extended-table count when that range was last aliased.
-      mutable AppExtended: int64 }
+      mutable AppExtended: int64
+      AppMetrics: NtAppMetrics option }
 
 // Without a supervisor there can be no application.
 type private EngineApps =
-    { AppSupervisor: UserProcess.DelegatedSupervisor option; AppTable: EngineApp option[] }
+    { AppSupervisor: UserProcess.DelegatedSupervisor option; AppTable: EngineApp option[]
+      EngineMetrics: NtExecMetrics option }
 
 let private windowIndex va =
     let offset = va - int64 umUserWindowBase
@@ -781,7 +927,7 @@ let private appCloseLink child appEnd engineEnd =
     UserProcess.accountDelegatedPages child 0 (first + second)
 
 // Fails unless the child's owner has delegated exactly this address space.
-let private appCreate supervisor child =
+let private appCreate supervisor child (metrics: NtExecMetrics option) =
     match UserProcess.spawnDelegatedChild supervisor child with
     | Error _ -> None
     | Ok (delegated: UserProcess.DelegatedChild) ->
@@ -808,7 +954,11 @@ let private appCreate supervisor child =
                        AppEnd = appEnd; EngineEnd = engineEnd
                        AppThreads = Array.create appThreadLimit None
                        AppMode = AppUnset; AppOverlay = kptrNull
-                       AppTurn = 0L; AppExtended = 0L }
+                       AppTurn = 0L; AppExtended = 0L
+                       AppMetrics =
+                           match metrics with
+                           | Some engine -> Some (metricsAppCreate engine (UserProcess.delegatedChildSerial delegated))
+                           | None -> None }
             else
                 appCloseLink delegated appEnd engineEnd
                 UserProcess.revokeDelegatedChild delegated
@@ -825,6 +975,9 @@ let private appRetire (app: EngineApp) (thread: EngineThread) =
 
 // Revoking the process frees its thread states and AppRoot, but no loan.
 let private appDestroy (app: EngineApp) =
+    match app.AppMetrics with
+    | Some counts -> metricsReport counts 1L
+    | None -> ()
     for i = 0 to app.AppThreads.Length - 1 do
         match app.AppThreads.[i] with
         | Some thread -> appRetire app thread
@@ -868,7 +1021,7 @@ let private appFor (apps: EngineApps) (root: KPtr) create =
                 if app.AppChild = root && UserProcess.delegatedChildLive app.AppProcess then found <- apps.AppTable.[i]
             | None -> if vacant < 0 then vacant <- i
         if Option.isNone found && create && vacant >= 0 then
-            found <- appCreate supervisor root
+            found <- appCreate supervisor root apps.EngineMetrics
             apps.AppTable.[vacant] <- found
         found
 
@@ -923,9 +1076,18 @@ let private appNextTicket (gate: Ring3Gate) =
     spinUnlockK lock
     ticket
 
+// Count the syscall a thread stopped in, whatever then becomes of it.
+let private appCountStop (app: EngineApp) (thread: EngineThread) reason =
+    match app.AppMetrics with
+    | Some counts when reason = 1 ->
+        let state = UserProcess.delegatedThreadState thread.Execution
+        if state <> kptrNull then metricsAppCall counts (app.AppMode = AppDesktop) (kRd64 state 0<bytes>)
+    | _ -> ()
+
 // Publish a stopped application to its executive. A vanished record ends
 // the execution: no ticket is issued, so nothing can resume it.
 let private appStopped (gate: Ring3Gate) (app: EngineApp) (thread: EngineThread) reason =
+    appCountStop app thread reason
     // Resolve again: the record must still be the private page validated when
     // this execution began.
     let desktop = app.AppMode = AppDesktop
@@ -1099,6 +1261,14 @@ let private appSerial (apps: EngineApps) (root: KPtr) =
     | Some app -> UserProcess.delegatedChildSerial app.AppProcess
     | None -> 0L
 
+let private appMetricsOf (apps: EngineApps) (root: KPtr) : NtAppMetrics option =
+    match apps.EngineMetrics with
+    | None -> None
+    | Some _ ->
+        match appFor apps root false with
+        | Some app -> app.AppMetrics
+        | None -> None
+
 // Service a desktop thread's first touch of an admitted image page without
 // stopping it. The caller must alias the root again before resuming.
 let private appImageFault (h: UmHost) (app: EngineApp) (thread: EngineThread) =
@@ -1157,10 +1327,6 @@ let private asyncScheduleStops = 176<bytes>
 let private asyncStartOff = 184<bytes>
 let private asyncCpuOff = 192<bytes>          // where it really runs
 let private asyncPollJobOff = 200<bytes>      // the job of its wait for a reply
-
-// The application's bounded wait for a reply: RDI = 1 (park), RSI = 1 (until
-// readable). Only a worker serves it; elsewhere it is an ordinary syscall.
-let private appParkCall = 0x71000005L
 
 let private asyncBump page off = kWr64 page off (kRd64 page off + 1L)
 let private asyncDeadline () = deadlineInUs (UserProcess.asyncParkUs * 1L<us>)
@@ -1352,13 +1518,15 @@ type private EngineAsync =
       mutable AsyncApp: EngineApp option
       mutable AsyncThread: EngineThread option
       mutable AsyncPaused: bool
+      // The worker's park count already attributed to an application.
+      mutable AsyncParksSeen: int64
       // Allocated once, with the worker.
       mutable AsyncCollectable: Event
       mutable AsyncQuiescent: Event }
 
 let private asyncCreate () : EngineAsync =
     { AsyncPage = kptrNull; AsyncWorker = 0L<procidentity>; AsyncApp = None; AsyncThread = None
-      AsyncPaused = false; AsyncCollectable = Never; AsyncQuiescent = Never }
+      AsyncPaused = false; AsyncParksSeen = 0L; AsyncCollectable = Never; AsyncQuiescent = Never }
 
 let private asyncActive (async: EngineAsync) = Option.isSome async.AsyncThread
 
@@ -1448,8 +1616,19 @@ let private asyncPause (async: EngineAsync) =
         asyncHoldWorker async UserProcess.asyncSuspend
         async.AsyncPaused <- true
 
+// Waits that the worker served never reach appStopped. Every job ends in
+// asyncForget, with the worker held, so all new ones are this application's.
+let private asyncCountParks (async: EngineAsync) =
+    match async.AsyncApp with
+    | Some { AppMetrics = Some counts } ->
+        let parks = kRd64 async.AsyncPage asyncParkCalls
+        counts.MetricPark <- counts.MetricPark + (parks - async.AsyncParksSeen)
+        async.AsyncParksSeen <- parks
+    | _ -> ()
+
 let private asyncForget (async: EngineAsync) =
     asyncHoldWorker async UserProcess.asyncHold
+    asyncCountParks async
     async.AsyncApp <- None
     async.AsyncThread <- None
     async.AsyncPaused <- false
@@ -1459,6 +1638,10 @@ let private asyncDiscard (async: EngineAsync) =
     match async.AsyncApp, async.AsyncThread with
     | Some app, Some thread ->
         asyncForget async
+        // It may have stopped in a syscall that nobody will collect.
+        let page = async.AsyncPage
+        if kRd64 page asyncStoppedOff = kRd64 page asyncJobOff then
+            appCountStop app thread (int (kRd64 page asyncReasonOff))
         appRetire app thread
     | _ -> ()
 
@@ -1648,8 +1831,16 @@ let private renderCall port (apps: EngineApps) root (staging: KPtr) (state: KPtr
             // holds or an earlier readback staged.
             kWr64 staging 48<bytes> (if readsBack then kRd64 app 72<bytes> else 0L)
             kWr64 staging 64<bytes> outputBytes
+            let metrics = appMetricsOf apps root
+            if Option.isSome metrics then metricsClear staging
             // Syscall 0x66 refuses bit 30, so no component can send this word.
-            if umCall port 0x60000000L = 0L then 0L else -5L
+            let reply = umCall port 0x60000000L
+            // A refused batch may still have been queued. Without a reply the
+            // pager may still be writing, and this session is over.
+            match metrics with
+            | Some counts when reply >= 0L -> metricsCollect counts staging
+            | _ -> ()
+            if reply = 0L then 0L else -5L
 
 // Forward one stopped application's private service. The executive supplies
 // only the ticket; every argument comes from the application's own registers.
@@ -1714,9 +1905,14 @@ let rec umNativeHostLoop (h: UmHost) =
         match h.Slots with
         | Some { Supervision = Some lease } -> Some (UserProcess.openDelegatedSupervisor lease)
         | _ -> None
+    let metrics =
+        match h.Slots with
+        | Some { Pager = true; Staging = staging } when metricsEnabled staging -> Some (metricsExecCreate ())
+        | _ -> None
     let apps : EngineApps =
         { AppSupervisor = supervisor
-          AppTable = Array.create (match supervisor with Some s -> UserProcess.delegatedChildLimit s | None -> 0) None }
+          AppTable = Array.create (match supervisor with Some s -> UserProcess.delegatedChildLimit s | None -> 0) None
+          EngineMetrics = metrics }
     // While set, the executive is stopped inside its supervision syscall.
     let mutable running : (EngineApp * EngineThread) option = None
     // An application thread that runs beside the executive; never with running.
@@ -1765,6 +1961,10 @@ let rec umNativeHostLoop (h: UmHost) =
                     | None -> umResumeWithTls h.Gate h.State gs fs remaining
                 irqRestore wasEnabled
                 asyncAfterSlice async
+                match metrics with
+                | Some counts when reason = 1 && Option.isNone running ->
+                    metricsExecCall counts (kRd64 h.State 0<bytes>) (kRd64 h.State 40<bytes>)
+                | _ -> ()
                 if Option.isSome running then
                     // Syscalls and faults belong to the stopped executive. The
                     // one exception is a desktop image page, which only the
@@ -3610,13 +3810,17 @@ let private renderSnapshot (tables: KPtr) va length requireNoOutput readsBack =
 
 // Submit one batch, and release the commands. Returns its kind and a buffer
 // that the caller owns, or 0. This wait and whatever the caller does with the
-// result must both end within umCall's reply deadline.
-let private renderRun (lane: Render.Port) commands : struct (int * int) =
+// result must both end within umCall's reply deadline. feedback is the staging
+// page while measuring, and otherwise null.
+let private renderRun (lane: Render.Port) commands (feedback: KPtr) : struct (int * int) =
     // An empty grant, like any invalid submission, has serial 0 and fails.
     let serial = Render.submit lane commands
     bufFrozenRelease commands
+    if feedback <> kptrNull && serial <> 0 then kWr64 feedback metricsQueuedOff 1L
     let deadline = deadlineInMs 10000L<ms>
     let struct (firstKind, firstResult) = Render.tryWait lane serial
+    let timed = feedback <> kptrNull && firstKind = Render.pending
+    let waitStart = if timed then cycles () else 0L<tsc>
     let mutable kind = firstKind
     let mutable result = firstResult
     while kind = Render.pending && not (deadlinePassed deadline) do
@@ -3624,14 +3828,17 @@ let private renderRun (lane: Render.Port) commands : struct (int * int) =
         let struct (nextKind, nextResult) = Render.tryWait lane serial
         kind <- nextKind
         result <- nextResult
+    if timed then
+        kWr64 feedback metricsWaitsOff 1L
+        kWr64 feedback metricsCyclesOff (max 0L (int64 (cycles () - waitStart)))
     // Nobody will collect a late result. Closing the lane releases it, and
     // the binding stays spent until the child retires.
     if kind = Render.pending then Render.close lane
     struct (kind, result)
 
 // Submit one frame and present what it produced.
-let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables root va length sid width height =
-    let struct (kind, result) = renderRun lane (renderSnapshot tables va length (sid = 0) false)
+let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables root va length sid width height (feedback: KPtr) =
+    let struct (kind, result) = renderRun lane (renderSnapshot tables va length (sid = 0) false) feedback
     if kind = Render.pending then false
     elif kind = Render.completed then true // accepted, with no frame to present
     else
@@ -3642,6 +3849,7 @@ let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables ro
         let presented = fits && RawSurface.presentChild display.Client root sid width height result
         if result > 0 then bufRelease result
         if presented then
+            if feedback <> kptrNull then kWr64 feedback metricsRootOff (int64 root)
             // A surface ID with the high bit set may print as negative.
             putS "[NT-GPU] presented root="; putd root; putS " surface="; putd sid
             putS " w="; putd width; putS " h="; putd height; nl ()
@@ -3672,7 +3880,7 @@ let private readbackPublish tables va (length: int) result =
 // ranges are checked before the worker sees anything. Only a generic readback
 // of exactly the requested length is accepted: presented pixels carry their
 // extent in the metadata. live tells whether the child is still the same one.
-let private renderReadback (lane: Render.Port) (live: unit -> bool) tables va length output outputBytes =
+let private renderReadback (lane: Render.Port) (live: unit -> bool) tables va length output outputBytes (feedback: KPtr) =
     // At most a page of commands, so childBufferValid names every page.
     let commands =
         if childBufferValid tables va length false && childRangeWritable tables output outputBytes then
@@ -3680,7 +3888,7 @@ let private renderReadback (lane: Render.Port) (live: unit -> bool) tables va le
         else noFrozenBuf
     if commands = noFrozenBuf then false
     else
-        let struct (kind, result) = renderRun lane commands
+        let struct (kind, result) = renderRun lane commands feedback
         let published =
             kind = Render.readback && result > 0 && bufLen result = outputBytes &&
             bufMetaGet result 0 = 0 && bufMetaGet result 1 = 0 &&
@@ -3940,15 +4148,16 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
                 let va = kRd64 renderPage 8<bytes>
                 let length = kRd32 renderPage 16<bytes>
                 let outputBytes = kRd32 renderPage 64<bytes>
+                let feedback = if metricsEnabled renderPage then renderPage else kptrNull
                 (if sid = 0 then width = 0 && height = 0
                  else RawSurface.childReady display.Client active sid width height) &&
-                (if outputBytes = 0 then renderPresent display lane space.Tables active va length sid width height
+                (if outputBytes = 0 then renderPresent display lane space.Tables active va length sid width height feedback
                  else
                      let live () =
                          match liveSpace () with
                          | Some now -> now.Token = space.Token && now.Delegation = space.Delegation
                          | None -> false
-                     renderReadback lane live space.Tables va length (kRd64 renderPage 48<bytes>) outputBytes)
+                     renderReadback lane live space.Tables va length (kRd64 renderPage 48<bytes>) outputBytes feedback)
             | _ -> false
         | _ -> false
     // Relative motion for the active render child; every denial is 0.
@@ -4546,6 +4755,7 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
                 // Supervisor-only: no root maps this page or frees it.
                 let frame = umTryNewPage ()
                 ready <- frame <> kptrNull
+                if ready && ntMetricsRequested then kWr64 frame metricsEnabledOff 1L
                 frame
             else kptrNull
         let instance = { instance with RenderPage = renderPage }

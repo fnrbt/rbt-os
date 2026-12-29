@@ -2,7 +2,7 @@
 # Host regression test of desktop GPU readback, app syscall 0x71000006. The pieces under
 # test are extracted from the sources as they stand: the executive's services from
 # split_desktop.inc, split.c and rbtcap.c, then the host's and pager's from
-# os/usermode.fs over the real user/render.fs. Needs a C compiler and dotnet: no engine
+# os/usermode.fs over the real user/render.fs, with their syscall metrics. Needs a C compiler and dotnet: no engine
 # build and no cache.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -51,17 +51,33 @@ um=$root/os/usermode.fs
     {
         cut_between "$um" '^let private engineExtended ' '^    .index >= 10 '
         cut_between "$um" '^let private appRenderCall ' '^let private readbackMaxOutput '
+        cut_between "$um" '^let private appParkCall ' '^let private legacyDoorbellCall '
         cut_between "$um" '^type private EngineThread =' '^$'
         cut_between "$um" '^type private AppMode ' '^$'
+        cut_between "$um" '^type private NtExecMetrics =' '^    if due then metricsReport '
         cut_between "$um" '^type private EngineApp =' '^$'
         cut_between "$um" '^type private EngineApps =' '^$'
         cut_between "$um" '^let private windowIndex ' '^$'
         cut_between "$um" '^let private appAddress ' '^$'
-        echo 'let appCreate (_: UserProcess.DelegatedSupervisor) (_: KPtr) : EngineApp option = failwith "a render call created an application"'
+        cat <<'FS'
+let appCreate (_: UserProcess.DelegatedSupervisor) (_: KPtr) (_: NtExecMetrics option) : EngineApp option =
+    failwith "a render call created an application"
+let appAlias (_: EngineApp) (_: bool) = ()
+let appCloseLink (_: UserProcess.DelegatedChild) (_: RingLink.End) (_: RingLink.End) = ()
+// The fields of the worker's record that counting its parks uses.
+type EngineAsync = { AsyncPage: KPtr; AsyncApp: EngineApp option; mutable AsyncParksSeen: int64 }
+
+FS
+        cut_between "$um" '^let private appRetire ' '^$'
+        cut_between "$um" '^let private appDestroy ' '^$'
         cut_between "$um" '^let private appFor ' '^$'
+        cut_between "$um" '^let private appCountStop ' '^$'
         cut_between "$um" '^let private appByTicket ' '^$'
         cut_between "$um" '^let private appServiceStop ' '^$'
         cut_between "$um" '^let private appSerial ' '^$'
+        cut_between "$um" '^let private appMetricsOf ' '^$'
+        cut_between "$um" '^let private asyncParkCalls ' '^let private asyncTimerSlices '
+        cut_between "$um" '^let private asyncCountParks ' '^$'
         cut_between "$um" '^let private renderCall ' '^$'
         cut_between "$um" '^let private componentLeaf ' '^$'
         cut_between "$um" '^let private childPage ' '^$'

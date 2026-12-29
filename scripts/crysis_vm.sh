@@ -10,6 +10,7 @@
 # WIN_GPU_WORKER is the prebuilt output of user/gpu-worker/build.sh.
 # GL=0 (default) uses the software GPU. GL=1 uses VirGL on the render node in
 # GL_DISPLAY (default egl-headless,rendernode=/dev/dri/renderD128).
+# CRYSIS_NT_METRICS=1 (default off) makes the guest print [NT-METRIC] counters.
 # Drivers must chdir to WORKDIR before starting QEMU (see engine_screen.run_session).
 set -euo pipefail
 umask 077
@@ -72,6 +73,10 @@ if [[ -n ${CRYSIS_DISK:-} ]]; then
           -fw_cfg name=opt/fsc/nt/disk0,string=FSCVM-nt-a
           -fw_cfg name=opt/fsc/nt/disk1,string=FSCVM-nt-b)
 fi
+metrics=()
+if [[ ${CRYSIS_NT_METRICS:-} == 1 ]]; then
+    metrics=(-fw_cfg name=opt/fsc/nt-metrics,string=1)
+fi
 
 source "$ROOT/scripts/hostfiles.sh"
 code=$(regular OVMF_CODE "$OVMF_CODE")
@@ -108,4 +113,4 @@ exec python3 -IB "$driver" "$work" "$seconds" \
     -fw_cfg name=opt/fsc/engine,string=1 \
     -fw_cfg name=opt/fsc/engine-screen,string=1 \
     -fw_cfg name=opt/fsc/engine-rootless,string=1 \
-    -fw_cfg name=opt/fsc/engine-wave,string=1
+    -fw_cfg name=opt/fsc/engine-wave,string=1 "${metrics[@]}"

@@ -55,6 +55,9 @@ audio completed, Crysis.exe exits or observation ends, and gives completed audio
 time to reach movie.wav. No input is sent once the CRYSIS_MODE stage matched. It
 does not affect the exit status: the caller must check the audio evidence.
 
+CRYSIS_NT_METRICS=1 (default off) adds "nt_metrics", the summary of the [NT-METRIC]
+lines in serial.log (see nt_metrics in crysis.py). It is diagnostic only.
+
 Exit status is 0 only if the CRYSIS_MODE stage matched, no failure was seen (for a
 benchmark, any nonzero Crysis.exe exit) and QEMU shut down cleanly. Without a
 reference a run collects evidence and then fails.
@@ -72,7 +75,7 @@ import time
 from PIL import Image, ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from crysis import valid_excerpt
+from crysis import nt_metrics, valid_excerpt
 from engine_screen import BAD, Drive, LAST, SCREEN, qmp, run_session
 
 
@@ -131,7 +134,21 @@ class Progress:
 
     def finish(self, status, error=None):
         self.data.update(status=status, error=error)
-        self.save()
+        self.save()  # Before the metrics, which must not put the outcome at risk.
+        if os.environ.get('CRYSIS_NT_METRICS') != '1':
+            return
+        try:
+            with open(self.path.with_name('serial.log'), 'rb') as serial:
+                metrics = nt_metrics(serial, self.data['presentation']['root'])
+        except OSError as exc:  # Malformed records are counted, not raised.
+            metrics = {'status': 'unavailable', 'error': f'{type(exc).__name__}: {exc}'}
+        self.data['nt_metrics'] = metrics
+        try:
+            self.save()
+        except OSError as exc:  # The report saved above stays in place.
+            with suppress(OSError):  # stderr may be a log on the same full disk.
+                print(f'Crysis: warning: nt_metrics not saved to {self.path}: {type(exc).__name__}: {exc}',
+                      file=sys.stderr)
 
 
 def load_json(name):

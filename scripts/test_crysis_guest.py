@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Guest-free checks: python3 -IB scripts/test_crysis_guest.py"""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -394,6 +394,85 @@ class CrysisGuestTest(unittest.TestCase):
         self.assertEqual([(m['stage'], m['wav_bytes']) for m in data['visual_matches']], [('first_frame', 144)])
         with Image.open(data['visual_matches'][0]['file']) as image:
             self.assertEqual(image.tobytes(), picture(2).tobytes())
+
+    def finish(self, value, status):
+        """The saved report of a run that ended with this status and CRYSIS_NT_METRICS value."""
+        progress = guest.Progress(self.work / 'progress.json')
+        progress.data['presentation']['root'] = 7
+        with mock.patch.dict(os.environ, {'CRYSIS_NT_METRICS': value}):
+            progress.finish(status, None if status == 'passed' else 'reason')
+        data = json.loads(progress.path.read_text())
+        self.assertEqual((data['status'], data['error']), (status, None if status == 'passed' else 'reason'))
+        return data
+
+    def test_metrics_are_reported_for_either_outcome(self):
+        header = b'pid=40 id=3 root=7 end=1 presents=2 '
+        (self.work / 'serial.log').write_bytes(
+            LAUNCH + b'[NT-METRIC] app ' + header + b'nt=4 gui=0 submit=2 readback=0 bell=0 park=0 other=0\r\n'
+            b'[NT-METRIC] gpu ' + header + b'queued=2 waits=0 wait_us=0\r\n'
+            b'[NT-METRIC] exec ' + header + b'probe=0 reload=0 control=0 render=9 tcp=0 resource=0 other=0\r\n')
+        for status in ('passed', 'failed'):
+            with self.subTest(status):
+                metrics = self.finish('1', status)['nt_metrics']
+                self.assertEqual((metrics['status'], metrics['partial']), ('attributed', False))
+                self.assertEqual(metrics['game']['per_present']['trap_total'], 3)
+                for value in ('', '0', 'yes'):
+                    self.assertNotIn('nt_metrics', self.finish(value, status))
+
+    def test_metrics_without_a_usable_game(self):
+        def snapshot(header):
+            return (b'[NT-METRIC] app %s nt=4 gui=0 submit=2 readback=0 bell=0 park=0 other=0\r\n'
+                    b'[NT-METRIC] gpu %s queued=2 waits=0 wait_us=0\r\n'
+                    b'[NT-METRIC] exec %s probe=0 reload=0 control=0 render=9 tcp=0 resource=0 other=0\r\n'
+                    % (header, header, header))
+
+        idle = snapshot(b'pid=40 id=3 root=0 end=1 presents=0')
+        final = snapshot(b'pid=40 id=3 root=7 end=1 presents=2')
+        for log, status, partial, root in ((idle, 'no_match', False, 0), (final * 2, 'reused_identity', True, 7)):
+            with self.subTest(status):
+                (self.work / 'serial.log').write_bytes(log)
+                metrics = self.finish('1', 'passed')['nt_metrics']
+                self.assertEqual((metrics['status'], metrics['partial'], metrics['game']), (status, partial, None))
+                self.assertEqual([app['root'] for app in metrics['apps']], [root])
+
+    def test_metrics_never_change_the_outcome(self):
+        for status in ('passed', 'failed'):  # There is no serial.log.
+            self.assertEqual(self.finish('1', status)['nt_metrics']['status'], 'unavailable')
+        (self.work / 'serial.log').write_bytes(b'\xff[NT-METRIC] app pid=')
+        self.assertEqual(self.finish('1', 'passed')['nt_metrics']['issues'], {'malformed': 1})
+
+    def test_failed_metrics_save_keeps_the_saved_outcome(self):
+        (self.work / 'serial.log').write_bytes(b'')
+        write_text, replace = Path.write_text, os.replace
+
+        def partial_write(path, text):
+            write_text(path, text[:10])
+            raise OSError('disk full')
+
+        failures = (
+            ('write', mock.patch.object(Path, 'write_text', autospec=True), write_text, partial_write),
+            ('replace', mock.patch.object(guest.os, 'replace'), replace, OSError('disk full')))
+        for name, patch, real, failure in failures:
+            for status in ('passed', 'failed'):
+                with self.subTest(name, status=status):
+                    calls = []
+
+                    def second_fails(*args):
+                        calls.append(args)
+                        if len(calls) == 1:
+                            return real(*args)
+                        if isinstance(failure, OSError):
+                            raise failure
+                        return failure(*args)
+
+                    stderr = io.StringIO()
+                    with patch as patched, redirect_stderr(stderr):
+                        patched.side_effect = second_fails
+                        data = self.finish('1', status)  # Also checks the saved status and error.
+                    self.assertEqual(len(calls), 2)
+                    self.assertNotIn('nt_metrics', data)
+                    self.assertIn('warning: nt_metrics not saved', stderr.getvalue())
+                    self.assertIn('OSError: disk full', stderr.getvalue())
 
     def test_cli_reports_errors_and_requires_fresh_workdir(self):
         command = [sys.executable, '-IB', guest.__file__, str(self.work), '5', 'unused-qemu']

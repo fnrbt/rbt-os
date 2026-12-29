@@ -4,7 +4,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +15,8 @@ import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import crysis  # noqa: E402
-from crysis import audio_status, inspect_audio, parse_args, parse_timedemo, valid_excerpt  # noqa: E402
+from crysis import (audio_status, inspect_audio, nt_metrics, parse_args, parse_timedemo,  # noqa: E402
+                    valid_excerpt)
 
 
 class GpuWorkerTest(unittest.TestCase):
@@ -197,6 +200,178 @@ class AudioTest(unittest.TestCase):
         self.assertEqual(self.status(PCM)['status'], 'failed')
 
 
+def triplet(presents, scale=1, pid=40, app=3, root=7, end=0, newline='\r\n', engine=None):
+    """The three lines of one snapshot, whose counters all grow with scale.
+
+    engine is the exec line's engine-wide present count, by default the app's own.
+    """
+    header = f'pid={pid} id={app} root={root} end={end} presents='
+    shown = {'exec': presents if engine is None else engine}
+    return [f'[NT-METRIC] {kind} {header}{shown.get(kind, presents)} {counts}{newline}'.encode() for kind, counts in (
+        ('app', f'nt={60 * scale} gui={30 * scale} submit={12 * scale} readback=0 bell=6 park=0 other=12'),
+        ('gpu', f'queued={12 * scale} waits={6 * scale} wait_us={600 * scale}'),
+        ('exec', f'probe=1 reload=2 control=3 render={100 * scale} tcp=0 resource=4 other=5'))]
+
+
+class MetricsTest(unittest.TestCase):
+    def check(self, lines, status, issues=(), root=7, partial=True):
+        report = nt_metrics(lines, root)
+        self.assertEqual((report['status'], set(report['issues']), report['partial']),
+                         (status, set(issues), partial))
+        self.assertEqual(report['game'] is not None, status == 'attributed')
+        json.dumps(report, allow_nan=False)
+        return report
+
+    def test_last_snapshot_is_reported_not_a_sum(self):
+        lines = [*triplet(0, root=0), b'other output\n', *triplet(1), *triplet(60, 2, newline='\n'),
+                 *triplet(60, 5, end=1)]
+        report = self.check(lines, 'attributed', partial=False)
+        game = report['game']
+        self.assertEqual([game[name] for name in ('pid', 'id', 'root', 'end', 'presents', 'samples')],
+                         [40, 3, 7, 1, 60, 4])
+        self.assertEqual(game['traps'], {'nt': 300, 'gui': 150, 'submit': 60, 'readback': 0, 'bell': 6,
+                                         'park': 0, 'other': 12})
+        self.assertEqual(game['trap_total'], 528)
+        self.assertEqual(game['gpu'], {'queued': 60, 'waits': 30, 'wait_us': 3000})
+        self.assertEqual((game['per_present']['trap_total'], game['per_present']['traps']['nt']), (8.8, 5))
+        self.assertEqual(game['per_present']['gpu'], {'queued': 1, 'waits': .5, 'wait_us': 50})
+        self.assertNotIn('exec', game)
+        engine, = report['engine_exec']['engines']
+        self.assertEqual((engine['pid'], engine['total'], engine['counts']['render']), (40, 515, 500))
+        self.assertIn('not attributed', report['engine_exec']['note'])
+
+    def test_unattributable(self):
+        self.check([], 'no_metrics', partial=False)
+        self.check([b'[NT-GPU] presented\n'], 'no_metrics', partial=False)
+        for root in (None, 0, -7, True, '7'):
+            for lines in (triplet(1, end=1), triplet(0, root=0, end=1)):
+                self.check(lines, 'no_root', root=root, partial=False)
+        self.check(triplet(1, end=1), 'no_match', root=8, partial=False)
+
+    def test_app_without_a_present_is_kept_raw(self):
+        # The exec line counts the engine's presents, so another app's may show there.
+        for engine in (0, 60):
+            with self.subTest(engine=engine):
+                idle = triplet(0, app=4, root=0, end=1, engine=engine)
+                app, = self.check(idle, 'no_match', partial=False)['apps']
+                self.assertEqual([app[name] for name in ('id', 'root', 'end', 'presents', 'samples')], [4, 0, 1, 0, 1])
+                self.assertEqual(app['app']['nt'], 60)
+                report = self.check(idle + triplet(1, end=1, engine=engine + 1), 'attributed', partial=False)
+                self.assertEqual((report['game']['id'], len(report['apps'])), (3, 2))
+
+    def test_exec_presents_are_engine_wide(self):
+        report = self.check(triplet(60, 5, end=1, engine=100), 'attributed', partial=False)
+        engine, = report['engine_exec']['engines']
+        self.assertEqual((engine['presents'], engine['total']), (100, 515))
+        self.assertNotIn('presents', engine['counts'])
+        self.assertEqual(engine['per_present'], {'total': 5.15, 'counts': {
+            'probe': .01, 'reload': .02, 'control': .03, 'render': 5, 'tcp': 0, 'resource': .04, 'other': .05}})
+        self.assertEqual((report['game']['presents'], report['game']['per_present']['trap_total']), (60, 8.8))
+        self.check(triplet(60, end=1, engine=59), 'no_metrics', ['incomplete'])
+
+    def test_engine_without_a_present_has_no_ratio(self):
+        report = self.check(triplet(0, root=0, end=1), 'no_match', partial=False)
+        engine, = report['engine_exec']['engines']
+        self.assertEqual((engine['presents'], engine['total'], engine['per_present']), (0, 115, None))
+
+    def test_engine_presents_never_decrease(self):
+        # Only the engine's presents go back: the app's own and every trap count do not.
+        report = self.check(triplet(1, engine=100) + triplet(2, 2, end=1, engine=99), 'attributed', ['decreasing'])
+        engine, = report['engine_exec']['engines']
+        self.assertEqual((engine['presents'], engine['counts']['render']), (100, 100))
+        self.assertEqual((report['game']['presents'], report['game']['samples']), (1, 1))
+        # Another app of the same engine is held to it, another engine is not.
+        other = triplet(1, app=4, root=8, end=1, engine=99)
+        self.check(triplet(1, end=1, engine=100) + other, 'attributed', ['decreasing'])
+        other = triplet(1, pid=41, root=8, end=1, engine=99)
+        report = self.check(triplet(1, end=1, engine=100) + other, 'attributed', partial=False)
+        self.assertEqual([engine['presents'] for engine in report['engine_exec']['engines']], [100, 99])
+
+    def test_root_exactly_when_presented(self):
+        self.check(triplet(0, end=1), 'no_metrics', ['malformed'])
+        self.check(triplet(1, root=0, end=1), 'no_metrics', ['malformed', 'incomplete'])
+        report = self.check(triplet(1) + triplet(0, 2, end=1), 'attributed', ['malformed'])
+        self.assertEqual(report['game']['presents'], 1)
+
+    def test_second_app_on_the_root_is_ambiguous(self):
+        for other in ({'app': 4}, {'pid': 41}):
+            with self.subTest(other):
+                report = self.check(triplet(1, end=1) + triplet(1, end=1, **other), 'ambiguous_root', partial=False)
+                self.assertEqual(len(report['apps']), 2)
+                self.check(triplet(1, end=1) + triplet(1, **other)[:1], 'ambiguous_root', ['incomplete'])
+                # On another root it is no obstacle, and may still be running.
+                self.check(triplet(1, end=1) + triplet(1, root=8, **other), 'attributed', partial=False)
+
+    def test_interleaved_apps(self):
+        pairs = zip(triplet(1, end=1), triplet(1, app=4, root=8, end=1))
+        self.check([line for pair in pairs for line in pair], 'attributed', partial=False)
+
+    def test_bad_snapshot_keeps_the_earlier_one(self):
+        app, gpu, execs = triplet(60, 2)
+        other_gpu = triplet(61, 2)[1]
+        for name, lines, issues in (
+                ('interrupted', [], []),
+                ('missing gpu', [app, execs], ['incomplete']),
+                ('missing app', [gpu, execs], ['incomplete']),
+                ('missing exec', [app, gpu], ['incomplete']),
+                ('wrong order', [gpu, app, execs], ['incomplete']),
+                ('restarted', [app, app, gpu], ['incomplete']),
+                ('header mismatch', [app, other_gpu, execs], ['incomplete']),
+                ('truncated', [app, gpu, execs[:-2]], ['malformed', 'incomplete']),
+                ('cut and joined', [app, gpu[:30] + execs], ['malformed', 'incomplete']),
+                ('decreasing', triplet(60, 0), ['decreasing']),
+                ('decreasing presents', triplet(1, 2), ['decreasing']),
+                ('root changed', triplet(60, 2, root=8), ['root_changed']),
+                ('root lost', triplet(0, 2, root=0), ['root_changed'])):
+            with self.subTest(name):
+                game = self.check(triplet(2) + lines, 'attributed', issues)['game']
+                self.assertEqual((game['presents'], game['traps']['nt'], game['samples']), (2, 60, 1))
+
+    def test_malformed_values(self):
+        app, gpu, execs = triplet(1)
+        for old, new in ((b'nt=60', b'nt=-1'), (b'nt=60', b'nt=060'), (b'nt=60', b'nt=0x3c'), (b'nt=60', b'nt='),
+                         (b'nt=60', b'nt=%d' % (1 << 63)), (b'nt=60', b'nt=' + b'9' * 5000),
+                         (b'pid=40', b'pid=0'), (b' id=3', b' id=0'), (b'root=7', b'root=0'),
+                         (b'presents=1', b'presents=0'),
+                         (b' gui', b'  gui'), (b'end=0', b'end=2'), (b'park=0 ', b''), (b'\r\n', b' x=1\r\n'),
+                         (b'[NT', b'x [NT')):
+            with self.subTest(new[:12]):
+                self.check([app.replace(old, new), gpu, execs], 'no_metrics', ['malformed', 'incomplete'])
+
+    def test_largest_counter(self):
+        app, gpu, execs = triplet(1, end=1)
+        largest = (1 << 63) - 1
+        report = self.check([app.replace(b'nt=60', b'nt=%d' % largest), gpu, execs], 'attributed', partial=False)
+        self.assertEqual(report['game']['traps']['nt'], largest)
+
+    def test_identity_reused_after_end_is_not_attributed(self):
+        final = triplet(1, end=1)
+        for name, lines, issues in (
+                ('repeated', final + final, ['after_end']),
+                ('running again', final + triplet(60, 2), ['after_end']),
+                ('not presented yet', final + triplet(0, 2, root=0), ['after_end']),
+                ('on another root', final + triplet(60, 2, root=8), ['after_end']),
+                ('first on another root', triplet(1, root=8, end=1) + triplet(60, 2), ['after_end']),
+                ('only an app line', final + final[:1], ['incomplete']),
+                ('only an exec line', final + final[2:], ['incomplete'])):
+            with self.subTest(name):
+                app, = self.check(lines, 'reused_identity', issues)['apps']
+                self.assertEqual((app['presents'], app['end'], app['samples']), (1, 1, 1))
+        with self.subTest('incomplete end'):
+            self.check(final[:1] + triplet(60, 2, end=1), 'reused_identity', ['incomplete'])
+        with self.subTest('damaged end is no reuse'):
+            self.check(triplet(1) + final[1:], 'attributed', ['incomplete'])
+        with self.subTest('unrelated app'):
+            other = triplet(1, app=4, root=8, end=1)
+            self.check(final + other + other, 'attributed', ['after_end'])
+
+    def test_exec_counts_belong_to_the_engine(self):
+        report = self.check(triplet(1, end=1) + triplet(1, 3, app=4, root=8, end=1), 'attributed', partial=False)
+        engine, = report['engine_exec']['engines']
+        self.assertEqual(engine['counts']['render'], 300)
+        self.assertEqual(report['game']['traps']['nt'], 60)
+
+
 PASSED = {'status': 'passed', 'findings': [], 'private_dlls': ['/a.dll', '/b.dll'], 'manifest': None,
           'expected_from_system': ['kernel32.dll'], 'absent_likely_runtime_dlls': []}
 BLOCKED = {**PASSED, 'status': 'blocked', 'absent_likely_runtime_dlls': ['crygame.dll'], 'findings': [
@@ -206,7 +381,7 @@ BLOCKED = {**PASSED, 'status': 'blocked', 'absent_likely_runtime_dlls': ['crygam
 class ExecuteCase(unittest.TestCase):
     """execute() with a stand-in for the install and for every tool it runs."""
     def execute(self, *extra, mode='benchmark', sound=False, visual='passed', runs=(0, 1, 2, 3),
-                preflight=PASSED):
+                preflight=PASSED, report=None):
         self.build = None
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -232,7 +407,7 @@ class ExecuteCase(unittest.TestCase):
                 game = [{'claim': 2, 'pid': 123, 'seq': 1, 'bytes': 4096, 'pcm': PCM.hex()}] if sound else []
                 (vm / 'progress.json').write_text(json.dumps({
                     'status': visual, 'error': None, 'mode': mode, 'process': {'state': 'exited', 'pid': 123},
-                    'visual_matches': [{'stage': mode}], 'audio': {'game': game}}))
+                    'visual_matches': [{'stage': mode}], 'audio': {'game': game}, **(report or {})}))
                 with wave.open(str(vm / 'movie.wav'), 'wb') as output:
                     output.setframerate(48000)
                     output.setsampwidth(2)
@@ -262,6 +437,69 @@ class PreflightTest(ExecuteCase):
         self.assertNotIn('stage', result)
         for name in ('private_dlls', 'expected_from_system', 'absent_likely_runtime_dlls'):
             self.assertEqual(result[name], BLOCKED[name])
+
+
+class MetricsOptInTest(ExecuteCase):
+    REPORT = {'nt_metrics': {'status': 'no_metrics'}}
+
+    def launch(self, value, **options):
+        with mock.patch.dict(os.environ, {'CRYSIS_NT_METRICS': value}):
+            return self.execute(mode='menu', **options)
+
+    def test_only_exactly_one_opts_in(self):
+        for value in ('', '0', '01', 'yes'):
+            with self.subTest(value):
+                result, error = self.launch(value, report=self.REPORT)
+                self.assertIsNone(error)
+                self.assertNotIn('CRYSIS_NT_METRICS', self.settings)
+                self.assertNotIn('nt_metrics', result)
+
+    def test_forwarded_to_the_vm_only_and_reported(self):
+        for visual in ('passed', 'failed'):
+            with self.subTest(visual):
+                result, error = self.launch('1', visual=visual, report=self.REPORT)
+                self.assertEqual(error is None, visual == 'passed')
+                self.assertEqual(self.settings['CRYSIS_NT_METRICS'], '1')
+                self.assertNotIn('CRYSIS_NT_METRICS', self.build)
+                self.assertEqual(result['nt_metrics'], self.REPORT['nt_metrics'])
+
+    def test_missing_report_does_not_fail_the_run(self):
+        result, error = self.launch('1')
+        self.assertIsNone(error)
+        self.assertEqual(result['nt_metrics']['status'], 'unavailable')
+        self.assertEqual(crysis.reported_metrics(Path('/nonexistent'))['status'], 'unavailable')
+
+
+class LauncherTest(unittest.TestCase):
+    """crysis_vm.sh alone in an empty tree, with a driver that only prints its arguments."""
+    def test_metrics_argument(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        (root / 'scripts').mkdir()
+        for name in ('crysis_vm.sh', 'hostfiles.sh'):
+            shutil.copy(crysis.SCRIPTS / name, root / 'scripts')
+        dummy, driver = root / 'dummy', root / 'driver.py'
+        dummy.write_bytes(b'x')
+        driver.write_text('import json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+
+        def launch(name, **extra):
+            # Nothing is inherited but PATH, so there is no build service, disk or GPU worker.
+            env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(root), 'WORKDIR': str(root / name),
+                   'GL': '0', 'QEMU_BIN': '/bin/true', 'CRYSIS_DRIVER': str(driver),
+                   **dict.fromkeys(('OVMF_CODE', 'OVMF_VARS', 'OS_EFI', 'ENGINE_PAGES'), str(dummy)), **extra}
+            result = subprocess.run(['bash', str(root / 'scripts/crysis_vm.sh')], env=env, cwd=root,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            work, *arguments = json.loads(result.stdout)
+            self.assertEqual(work, str(root / name))
+            return arguments
+
+        default = launch('default')
+        self.assertFalse([argument for argument in default if 'nt-metrics' in argument])
+        self.assertEqual(launch('zero', CRYSIS_NT_METRICS='0'), default)
+        self.assertEqual(launch('one', CRYSIS_NT_METRICS='1'),
+                         [*default, '-fw_cfg', 'name=opt/fsc/nt-metrics,string=1'])
 
 
 class RequireAudioTest(ExecuteCase):
