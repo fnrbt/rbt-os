@@ -86,3 +86,59 @@ let internal releaseUserPages (table: KPtr) (level: int) : int =
     if pageTryFreeK table then freed + 1 else freed
 
 let umFreeUserTable table level = releaseUserPages table level |> ignore
+
+// ---- private AP view of a frozen application root ----
+//
+// Two CPUs must not share a top level whose supervisor entries either may
+// refresh. The AP gets its own PML4 and PDPT; everything below is a loan.
+// The trusted holder:
+//   - passes only a prepared delegated application root, whose directory is
+//     already filtered, never the executive's or engine's child tables;
+//   - keeps the lease, that root, its loans and all its mappings frozen until
+//     both gates are quiescent and the AP has restored its kernel CR3;
+//   - charges two worker pages for each borrow, and runs
+//     umSyncSupervisorMappings on it before the AP enters it.
+
+// A present user table with exactly these RW, large and loan bits. Accessed
+// and dirty bits do not matter.
+let private umPairEntry (entry: int64) (flags: int64) : bool =
+    entry &&& (0x87L ||| umLoan) = flags && entry &&& umPageAddressMask <> 0L
+
+/// Free the two private pages, and no loan. Only after quiescence.
+let internal umReleasePairRoot (borrow: KPtr) : unit =
+    let upper = if borrow = kptrNull then 0L else kRd64 borrow 8<bytes>
+    if not (umPairEntry upper 7L) then kernelPanic "ring-3 pair root changed"
+    let pdpt = kvaOfPaddr (paddrOf (upper &&& umPageAddressMask))
+    if not (pageTryFreeK pdpt) || not (pageTryFreeK borrow) then kernelPanic "ring-3 pair root ownership"
+
+/// Null, with nothing allocated, if memory is short or the source is malformed.
+let internal umTryBorrowPairRoot (root: KPtr) : KPtr =
+    let upper = if root = kptrNull then 0L else kRd64 root 8<bytes>
+    if not (umPairEntry upper 7L) then kptrNull
+    else
+        let source = kvaOfPaddr (paddrOf (upper &&& umPageAddressMask))
+        let directory = kRd64 source 0<bytes>
+        // KUSER_SHARED_DATA. It may be read-only at this level. A supervisor
+        // entry is not borrowed: the new root has the kernel's own.
+        let shared = kRd64 root 0<bytes>
+        let lent = shared &&& 5L = 5L
+        if not (umPairEntry directory 7L) || (lent && not (umPairEntry (shared ||| 2L) (umLoan ||| 7L))) then kptrNull
+        else
+            let borrow = umTryCreateAddressSpace ()
+            if borrow = kptrNull then kptrNull
+            else
+                let pdpt = kvaOfPaddr (paddrOf (kRd64 borrow 8<bytes> &&& umPageAddressMask))
+                if lent then kWr64 borrow 0<bytes> shared
+                kWr64 pdpt 0<bytes> (directory ||| umLoan)
+                let mutable ok = true
+                for i in int ((pageSparseBase >>> 30) &&& 511L) .. int (((pageSparseLimit - 1L) >>> 30) &&& 511L) do
+                    // Inactive slots hold supervisor mappings, not loans.
+                    if pageSparsePdpt i then
+                        let off = (i * 8) * 1<bytes>
+                        let entry = kRd64 source off
+                        if umPairEntry entry (umLoan ||| 7L) then kWr64 pdpt off entry
+                        elif entry <> 0L then ok <- false
+                if ok then borrow
+                else
+                    umReleasePairRoot borrow
+                    kptrNull

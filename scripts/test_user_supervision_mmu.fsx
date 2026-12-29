@@ -32,6 +32,8 @@ let expectErr name expected res =
 
 boot ()
 rtMemoryInit (pageInit ())
+pageEnableSparse true
+equal "the sparse window is active" [ 4 .. 11 ] (List.filter pageSparsePdpt [ -1 .. 512 ])
 
 let entry index = index * 8<bytes>
 let tableOf (raw: int64) = kvaOfPaddr (paddrOf (raw &&& UmSection.umPageAddressMask))
@@ -235,6 +237,188 @@ let destroy app =
 let warm = build ()
 destroy warm
 check "the first run balances" (supervisionBalanced (retireSupervisionOwner warm.Owner))
+
+// ---- a second CPU's private view of a frozen application root ----------------------
+//
+// Nothing executes here, so every root is quiescent.
+
+let pairBefore = pageFreeCount ()
+let pairApp = build ()
+let appRoot = delegatedChildRoot pairApp.Child
+let appPdpt = tableOf (kRd64 appRoot 8<bytes>)
+let kernelRoot = kvaOfPaddr (addressSpaceCurrent ())
+let words (table: KPtr) = Array.init 512 (fun i -> kRd64 table (entry i))
+let appWords () = words appRoot, words appPdpt, words (tableOf (kRd64 appPdpt (entry 0)))
+let appBefore = appWords ()
+let kernelBefore = words kernelRoot
+let mutable borrows = 0
+
+/// Borrow, inspect and release, charging the worker as the holder must.
+let withPair name inspect =
+    let cost, pair = taking (fun () -> UserGate.umTryBorrowPairRoot appRoot)
+    check (name + ": borrowed") (pair <> kptrNull)
+    equal (name + ": two pages") 2 cost
+    accountSupervisionWorker pairApp.Holder 2 0
+    borrows <- borrows + 1
+    inspect pair (tableOf (kRd64 pair 8<bytes>))
+    let released, _ = taking (fun () -> UserGate.umReleasePairRoot pair)
+    equal (name + ": releases only its two pages") -2 released
+    accountSupervisionWorker pairApp.Holder 0 2
+
+let refuses name =
+    let cost, pair = taking (fun () -> UserGate.umTryBorrowPairRoot appRoot)
+    check (name + ": refused") (pair = kptrNull)
+    equal (name + ": leaks nothing") 0 cost
+
+/// Run with one entry of the application's tables replaced.
+let withEntry (table: KPtr) index value run =
+    let old = kRd64 table (entry index)
+    kWr64 table (entry index) value
+    run ()
+    kWr64 table (entry index) old
+
+let leafAt root address =
+    let slot = UmSection.umLeafSlot root address
+    if slot = kptrNull then 0L else kRd64 slot 0<bytes>
+let overlayVa = umUserWindowBase + int64 overlayIndex * 0x200000L * 1L<userva>
+let loan = UmSection.umLoan
+
+withPair "pair" (fun pair pdpt ->
+    check "private top levels" (pair <> appRoot && pdpt <> appPdpt)
+    equal "the target's frame" 0xAAAAL (marker pair)
+    equal "the overlay" pairApp.Overlay (UmSection.umLeafSlot pair overlayVa)
+    check "the application's ring" (leafAt pair linkVa <> 0L && leafAt pair linkVa = leafAt appRoot linkVa)
+    // The executive's own directory also has the frame, but not the other two.
+    check "the engine's ring is mapped in the target" (leafAt targetA peerVa <> 0L)
+    equal "but not in the pair" kptrNull (UmSection.umLeafSlot pair peerVa)
+    equal "the filtered directory, as a loan" (kRd64 appPdpt (entry 0) ||| loan) (kRd64 pdpt (entry 0)))
+equal "the application still sees its frame" 0xAAAAL (marker appRoot)
+equal "and its tables are unchanged" appBefore (appWords ())
+
+// Supervisor entries are refreshed on the pair alone, from a stand-in kernel root.
+let fakeRoot, fakePdpt = UmSection.umTryNewPage (), UmSection.umTryNewPage ()
+kCopy fakeRoot kernelRoot 4096<bytes>
+kWr64 fakeRoot (entry 1) (int64 (paddrOfKva fakePdpt) ||| 3L)
+kWr64 fakeRoot (entry 2) (link fakePdpt)
+kWr64 fakePdpt (entry 1) 0x40000083L
+kWr64 fakePdpt (entry 4) 0x40000083L
+withPair "refresh" (fun pair pdpt ->
+    UserGate.umSyncSupervisorMappings fakeRoot pair
+    equal "supervisor PML4 entry" (int64 (paddrOfKva fakePdpt) ||| 3L) (kRd64 pair (entry 2))
+    equal "supervisor PDPT entry" 0x40000083L (kRd64 pdpt (entry 1))
+    equal "no supervisor entry in the sparse window" 0L (kRd64 pdpt (entry 4))
+    equal "the loan survives a refresh" 0xAAAAL (marker pair)
+    equal "the application is not refreshed" appBefore (appWords ()))
+equal "the kernel root is not written" kernelBefore (words kernelRoot)
+pageFreeK fakePdpt
+pageFreeK fakeRoot
+
+// One temporary table stands for whatever an altered entry names.
+let spareTable = UmSection.umTryNewPage ()
+let lentTable = link spareTable ||| loan
+let kernelLow = kRd64 kernelRoot (entry 0) &&& ~~~4L
+
+for name, value in [ "writable", lentTable; "read-only", lentTable &&& ~~~2L; "accessed", lentTable ||| 0x20L ] do
+    withEntry appRoot 0 value (fun () ->
+        withPair ("KUSER " + name) (fun pair _ -> equal "KUSER entry" value (kRd64 pair (entry 0))))
+withEntry appRoot 0 (int64 (paddrOfKva spareTable) ||| 3L) (fun () ->
+    withPair "supervisor slot 0" (fun pair _ ->
+        equal "the kernel's entry, not the source's" kernelLow (kRd64 pair (entry 0))))
+
+withEntry appPdpt 4 lentTable (fun () ->
+    withEntry appPdpt 11 (lentTable ||| 0x60L) (fun () ->
+        withPair "sparse loans" (fun _ pdpt ->
+            equal "both ends of the window" (lentTable, lentTable ||| 0x60L) (kRd64 pdpt (entry 4), kRd64 pdpt (entry 11))
+            equal "absent slots stay absent" 0L (kRd64 pdpt (entry 5)))))
+
+withEntry appPdpt 2 (link spareTable) (fun () ->
+    withEntry appPdpt 12 lentTable (fun () ->
+        withEntry appRoot 3 lentTable (fun () ->
+            withPair "unrelated entries" (fun pair pdpt ->
+                equal "are not borrowed" (0L, 0L, kernelBefore.[3] &&& ~~~4L)
+                    (kRd64 pdpt (entry 2), kRd64 pdpt (entry 12), kRd64 pair (entry 3))))))
+
+for index in [ 4; 11 ] do
+    for name, value in
+        [ "owned", link spareTable; "read-only", lentTable &&& ~~~2L; "supervisor", lentTable &&& ~~~4L
+          "large", lentTable ||| 0x80L; "not present", lentTable &&& ~~~1L; "null", 7L ||| loan ] do
+        withEntry appPdpt index value (fun () -> refuses (sprintf "sparse %d %s" index name))
+for name, table, index in [ "PDPT", appRoot, 1; "directory", appPdpt, 0 ] do
+    let good = kRd64 table (entry index)
+    for fault, value in
+        [ "lent", good ||| loan; "read-only", good &&& ~~~2L; "supervisor", good &&& ~~~4L
+          "large", good ||| 0x80L; "absent", 0L; "null", 7L ] do
+        withEntry table index value (fun () -> refuses (name + " " + fault))
+for name, value in [ "owned", link spareTable; "large", lentTable ||| 0x80L; "null", 7L ||| loan ] do
+    withEntry appRoot 0 value (fun () -> refuses ("KUSER " + name))
+equal "a null root is refused" kptrNull (UserGate.umTryBorrowPairRoot kptrNull)
+pageFreeK spareTable
+
+for spare in 0 .. 1 do starved spare (fun () -> refuses (sprintf "%d free pages" spare)) |> ignore
+starved 2 (fun () -> withPair "two free pages" (fun pair _ -> equal "is enough" 0xAAAAL (marker pair))) |> ignore
+
+equal "every borrow left the application as it was" appBefore (appWords ())
+destroy pairApp
+let pairAccount = retireSupervisionOwner pairApp.Owner
+equal "the worker's page and two for each borrow" (int64 (1 + 2 * borrows)) pairAccount.WorkerCharged
+check "the borrows balance" (supervisionBalanced pairAccount)
+equal "and no page is lost" pairBefore (pageFreeCount ())
+targetsIntact "targets survive the borrows"
+
+// ---- paired reload, then withdrawal while the AP's borrow is outstanding -----------
+
+let leaseBefore = pageFreeCount ()
+let leaseApp = build ()
+let bsp, ap = leaseApp.First, leaseApp.Second
+let bspState, apState = delegatedThreadState bsp, delegatedThreadState ap
+check "both have registers of their own" (bspState <> kptrNull && apState <> kptrNull && bspState <> apState)
+let pairMayRun () = delegatedPairRunnable leaseApp.Child bsp ap
+check "the pair may run" (pairMayRun ())
+equal "both are interrupted" (1L, 2L) (trapDelegatedInterrupt bsp 1L, trapDelegatedInterrupt ap 2L)
+let ticketsOpen () = delegatedTrapOpen bsp 1L, delegatedTrapOpen ap 2L
+check "a stopped pair may not run" (not (pairMayRun ()))
+
+check "interrupts start enabled" VheapHost.interrupts
+check "a stale second ticket is refused" (not (reloadDelegatedPair leaseApp.Child bsp 1L ap 1L))
+check "and interrupts are enabled again" VheapHost.interrupts
+equal "and both tickets stay open" (true, true) (ticketsOpen ())
+check "and neither thread may run" (not (delegatedThreadRunnable bsp || delegatedThreadRunnable ap))
+
+let callerEnabled = irqSaveDisable ()
+let pairReloaded = reloadDelegatedPair leaseApp.Child bsp 1L ap 2L
+let enabledInside = VheapHost.interrupts
+irqRestore callerEnabled
+check "the pair reloads under the caller's mask" pairReloaded
+check "which the reload leaves in place" (callerEnabled && not enabledInside)
+check "until the caller restores it" VheapHost.interrupts
+equal "both tickets are consumed" (false, false) (ticketsOpen ())
+check "the pair may run again" (pairMayRun ())
+
+let loanCost, loanRoot = taking (fun () -> UserGate.umTryBorrowPairRoot (delegatedChildRoot leaseApp.Child))
+check "the AP's root is borrowed" (loanRoot <> kptrNull)
+equal "for two pages" 2 loanCost
+accountSupervisionWorker leaseApp.Holder 2 0
+let struct (apCell, apSlot, apSerial) = delegatedThreadLease ap
+/// Asked on the AP, as its worker does.
+let apDelegated () =
+    VheapHost.cpu <- 1
+    try asyncDelegationCurrent apCell apSlot apSerial finally VheapHost.cpu <- 0
+check "the AP sees its delegation" (apDelegated ())
+
+check "withdraw under the borrow" (withdrawChild leaseApp.Owner leaseApp.Serial)
+equal "neither CPU may start again" (false, false) (pairMayRun (), apDelegated ())
+equal "neither thread yields a ticket" (0L, 0L) (trapDelegatedInterrupt bsp 3L, trapDelegatedInterrupt ap 4L)
+// Withdrawal does not unmap: the AP may still be inside its slice.
+equal "the loan stays mapped until quiescence" 0xAAAAL (marker loanRoot)
+let loanReleased, _ = taking (fun () -> UserGate.umReleasePairRoot loanRoot)
+equal "release frees only the two pages" -2 loanReleased
+accountSupervisionWorker leaseApp.Holder 0 2
+destroy leaseApp
+let leaseAccount = retireSupervisionOwner leaseApp.Owner
+equal "the worker's page and the borrow" 3L leaseAccount.WorkerCharged
+check "the withdrawn pair balances" (supervisionBalanced leaseAccount)
+equal "and the allocator is level" leaseBefore (pageFreeCount ())
+targetsIntact "targets survive the withdrawal"
 
 let outstanding a =
     a.RootsCharged - a.RootsFreed, a.PagesCharged - a.PagesFreed, a.WorkerCharged - a.WorkerFreed

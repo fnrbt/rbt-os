@@ -891,13 +891,18 @@ let private supvAdmits (call: SupervisedCall) (ticket: int64) : bool =
     call.SupvCaller.Generation = call.SupvCallerGeneration &&
     supervisorEndpointActive call.SupvEndpoint
 
-/// The only way to answer a trap, and at most once. Anything else (stale, duplicate,
-/// undelivered, other endpoint) is counted and has no other effect.
+/// The only way to answer a trap. Call it only after `supvAdmits`, which no longer admits the
+/// call afterwards: that makes every ticket single-use.
+let private supvCommitReply (call: SupervisedCall) (result: int64) : unit =
+    call.SupvResult <- result
+    call.SupvPhase <- SupervisedPhase.Replied
+
+/// Answer one trap, at most once. Anything else (stale, duplicate, undelivered, other
+/// endpoint) is counted and has no other effect. `reloadDelegatedPair` answers two at once.
 let private supvConsume (ep: SupervisorEndpoint) (pending: SupervisedCall option) (ticket: int64) (result: int64) : bool =
     match pending with
     | Some call when supvAdmits call ticket ->
-        call.SupvResult <- result
-        call.SupvPhase <- SupervisedPhase.Replied
+        supvCommitReply call result
         true
     | _ ->
         ep.SupvRejected <- ep.SupvRejected + 1L
@@ -3701,7 +3706,7 @@ let trapDelegatedThread (thread: DelegatedThread) (nonce: int64) (syscall: bool)
     trapDelegated thread nonce (if syscall then trapSyscall else trapFault)
 
 /// Stop a running thread that neither made a SYSCALL nor faulted; see `trapDelegated`.
-/// Only `reloadDelegatedThread` makes it runnable again.
+/// Only `reloadDelegatedThread` or `reloadDelegatedPair` makes it runnable again.
 let trapDelegatedInterrupt (thread: DelegatedThread) (nonce: int64) : int64 =
     trapDelegated thread nonce trapInterrupted
 
@@ -3739,6 +3744,52 @@ let retryDelegatedFault (thread: DelegatedThread) (ticket: int64) : bool =
 /// Make any stopped thread runnable; the holder must load its registers before it runs.
 /// Consumes the ticket.
 let reloadDelegatedThread (thread: DelegatedThread) (ticket: int64) : bool = settleTrap thread ticket 0L
+
+/// Whether these are two different threads of exactly this child, which is still live.
+/// Liveness comes first: it fails off the BSP, before `sameEndpoint` touches a mark.
+let private delegatedPairOwned (child: DelegatedChild) (first: DelegatedThread) (second: DelegatedThread) : bool =
+    delegatedChildLive child &&
+    sameEndpoint child.ChildEndpoint first.TrapEndpoint &&
+    sameEndpoint child.ChildEndpoint second.TrapEndpoint &&
+#if !HOST_TEST
+    first.TrappedThread.HwState <> kptrNull &&
+    second.TrappedThread.HwState <> kptrNull &&
+    first.TrappedThread.HwState <> second.TrappedThread.HwState &&
+#endif
+    first.TrappedThread.Id <> second.TrappedThread.Id
+
+/// Whether both threads may enter ring 3 together, `bsp` on the BSP and `ap` on an AP. Ask on
+/// the BSP. The caller keeps its lease and the frozen root until both gates are quiescent.
+let internal delegatedPairRunnable (child: DelegatedChild) (bsp: DelegatedThread) (ap: DelegatedThread) : bool =
+    delegatedPairOwned child bsp ap && delegatedThreadRunnable bsp && delegatedThreadRunnable ap
+
+/// Make two interrupted threads of `child` runnable, consuming both tickets, or change nothing.
+/// The holder must load both threads' registers before they run.
+let internal reloadDelegatedPair (child: DelegatedChild) (first: DelegatedThread) (firstTicket: int64)
+                                 (second: DelegatedThread) (secondTicket: int64) : bool =
+    // Authorization changes only on the BSP, and only the BSP passes the checks. With its
+    // interrupts masked, the owner cannot withdraw between the checks and the commit. Nothing
+    // here blocks, allocates or fails part way, and a caller may already have masked them.
+#if !HOST_TEST
+    let wasEnabled = irqSaveDisable ()
+#endif
+    let mutable reloaded = false
+    if delegatedPairOwned child first second then
+        match first.TrappedThread.SupvPending with
+        | Some firstCall when firstCall.SupvReason = trapInterrupted && supvAdmits firstCall firstTicket ->
+            match second.TrappedThread.SupvPending with
+            | Some secondCall when secondCall.SupvReason = trapInterrupted && supvAdmits secondCall secondTicket ->
+                supvCommitReply firstCall 0L
+                supvCommitReply secondCall 0L
+                first.TrappedThread.SupvPending <- None
+                second.TrappedThread.SupvPending <- None
+                reloaded <- true
+            | _ -> ()
+        | _ -> ()
+#if !HOST_TEST
+    irqRestore wasEnabled
+#endif
+    reloaded
 
 /// Claim the one service that may be performed for a stopped SYSCALL before its reply.
 let takeDelegatedService (thread: DelegatedThread) (ticket: int64) : bool =

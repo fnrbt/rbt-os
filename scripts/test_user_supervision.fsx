@@ -171,6 +171,132 @@ let testTickets () =
     closeDelegatedSupervisor holder
     releaseSupervisionOwner owner
 
+// ---- two interrupted siblings, reloaded together or not at all ---------------
+
+let testPairReload () =
+    let owner, holder = pair 2 5
+    let serial = delegated "A" owner targetA 3
+    delegated "B" owner targetB 2 |> ignore
+    let a = expectOk "child A" (spawnDelegatedChild holder targetA)
+    let b = expectOk "child B" (spawnDelegatedChild holder targetB)
+    let a1 = expectOk "A1" (spawnDelegatedThread a)
+    let a2 = expectOk "A2" (spawnDelegatedThread a)
+    let a3 = expectOk "A3" (spawnDelegatedThread a)
+    let b1 = expectOk "B1" (spawnDelegatedThread b)
+    let b2 = expectOk "B2" (spawnDelegatedThread b)
+    let interrupted name thread nonce =
+        equal (name + " interrupted") nonce (trapDelegatedInterrupt thread nonce)
+    /// The reload failed, and all of these stops are still outstanding.
+    let denied name stops reloaded =
+        check (name + ": denied") (not reloaded)
+        check (name + ": every stop is still open")
+            (List.forall (fun (thread, ticket) ->
+                delegatedTrapOpen thread ticket && not (delegatedThreadRunnable thread)) stops)
+
+    check "running siblings" (delegatedPairRunnable a a1 a2 && delegatedPairRunnable a a2 a1)
+    check "one thread is not a pair" (not (delegatedPairRunnable a a1 a1))
+    check "another child's pair" (not (delegatedPairRunnable b a1 a2))
+    check "a foreign thread" (not (delegatedPairRunnable a a1 b1) && not (delegatedPairRunnable a b1 a1))
+    denied "nothing stopped" [] (reloadDelegatedPair a a1 0L a2 0L)
+    check "running siblings are undisturbed" (delegatedPairRunnable a a1 a2)
+
+    interrupted "A1" a1 1L
+    check "one stopped" (not (delegatedPairRunnable a a1 a2) && not (delegatedPairRunnable a a2 a1))
+    denied "one still running" [ a1, 1L ] (reloadDelegatedPair a a1 1L a2 2L)
+    interrupted "A2" a2 2L
+    // Tickets are per child, so B's can have the same numbers.
+    interrupted "B1" b1 1L
+    interrupted "B2" b2 2L
+    let stops = [ a1, 1L; a2, 2L; b1, 1L; b2, 2L ]
+    denied "same thread twice" stops (reloadDelegatedPair a a1 1L a1 1L)
+    denied "same thread, both tickets" stops (reloadDelegatedPair a a1 1L a1 2L)
+    denied "wrong child" stops (reloadDelegatedPair b a1 1L a2 2L)
+    denied "foreign second" stops (reloadDelegatedPair a a1 1L b2 2L)
+    denied "foreign first" stops (reloadDelegatedPair a b1 1L a2 2L)
+    denied "foreign pair" stops (reloadDelegatedPair a b1 1L b2 2L)
+    denied "wrong second ticket" stops (reloadDelegatedPair a a1 1L a2 99L)
+    denied "wrong first ticket" stops (reloadDelegatedPair a a1 99L a2 2L)
+    denied "swapped tickets" stops (reloadDelegatedPair a a1 2L a2 1L)
+
+    // A ticket from a rejected pair still works, once.
+    check "single reload" (reloadDelegatedThread a1 1L && delegatedThreadRunnable a1)
+    interrupted "A1 again" a1 3L
+    let stops = [ a1, 3L; a2, 2L; b1, 1L; b2, 2L ]
+    denied "stale first ticket" stops (reloadDelegatedPair a a1 1L a2 2L)
+    denied "stale second ticket" stops (reloadDelegatedPair a a2 2L a1 1L)
+
+    // Only interruptions are taken.
+    trapped "A3 syscall" a3 4L true
+    denied "syscall second" ((a3, 4L) :: stops) (reloadDelegatedPair a a1 3L a3 4L)
+    denied "syscall first" ((a3, 4L) :: stops) (reloadDelegatedPair a a3 4L a1 3L)
+    check "the syscall is still served and answered"
+        (takeDelegatedService a3 4L && replyDelegatedTrap a3 4L 0L)
+    trapped "A3 fault" a3 5L false
+    denied "fault second" ((a3, 5L) :: stops) (reloadDelegatedPair a a1 3L a3 5L)
+    denied "fault first" ((a3, 5L) :: stops) (reloadDelegatedPair a a3 5L a1 3L)
+    check "the fault is still retried" (retryDelegatedFault a3 5L)
+
+    interrupted "A3" a3 6L
+    check "reload both" (reloadDelegatedPair a a1 3L a2 2L)
+    check "both may run" (delegatedPairRunnable a a1 a2)
+    let others = [ a3, 6L; b1, 1L; b2, 2L ]
+    denied "replay" others (reloadDelegatedPair a a1 3L a2 2L)
+    refused "first ticket consumed" a1 3L
+    refused "second ticket consumed" a2 2L
+    check "replay does not stop them" (delegatedPairRunnable a a1 a2)
+
+    interrupted "A1 third" a1 7L
+    interrupted "A2 again" a2 8L
+    let stops = [ a1, 7L; a2, 8L ]
+    denied "replay on new stops" (stops @ others) (reloadDelegatedPair a a1 3L a2 2L)
+    retireDelegatedThread a3
+    denied "retired sibling" stops (reloadDelegatedPair a a1 7L a3 6L)
+
+    // Withdrawal while both are stopped.
+    check "withdraw" (withdrawChild owner serial)
+    let gone name =
+        check (name + ": no reload") (not (reloadDelegatedPair a a1 7L a2 8L))
+        check (name + ": not runnable") (not (delegatedPairRunnable a a1 a2))
+    gone "withdrawn"
+    let second = delegated "A again" owner targetA 3
+    gone "re-delegated"
+    revokeDelegatedChild a
+    let fresh = expectOk "fresh claim" (spawnDelegatedChild holder targetA)
+    let f1 = expectOk "F1" (spawnDelegatedThread fresh)
+    let f2 = expectOk "F2" (spawnDelegatedThread fresh)
+    interrupted "F1" f1 7L
+    interrupted "F2" f2 8L
+    let stops = [ f1, 7L; f2, 8L ]
+    gone "claimed again"
+    denied "old threads, new child" stops (reloadDelegatedPair fresh a1 7L a2 8L)
+    denied "old child, new threads" stops (reloadDelegatedPair a f1 7L f2 8L)
+
+    // Withdrawal after the reload, but before either runs.
+    check "reload the fresh pair" (reloadDelegatedPair fresh f1 7L f2 8L && delegatedPairRunnable fresh f1 f2)
+    check "withdraw again" (withdrawChild owner second)
+    check "a reloaded pair is stopped" (not (delegatedPairRunnable fresh f1 f2))
+    delegated "A third" owner targetA 3 |> ignore
+    check "and not revived" (not (delegatedPairRunnable fresh f1 f2))
+
+    // Revoking one child, whose target stays delegated.
+    check "B was never touched" (delegatedTrapOpen b1 1L && delegatedTrapOpen b2 2L)
+    revokeDelegatedChild b
+    check "revoked pair" (not (reloadDelegatedPair b b1 1L b2 2L) && not (delegatedPairRunnable b b1 b2))
+    let reclaimed = expectOk "reclaim B" (spawnDelegatedChild holder targetB)
+    check "reclaiming does not revive it"
+        (not (reloadDelegatedPair b b1 1L b2 2L) && not (reloadDelegatedPair reclaimed b1 1L b2 2L) &&
+         not (delegatedPairRunnable b b1 b2) && not (delegatedPairRunnable reclaimed b1 b2))
+
+    // Revoking the owner, with a live pair.
+    let r1 = expectOk "R1" (spawnDelegatedThread reclaimed)
+    let r2 = expectOk "R2" (spawnDelegatedThread reclaimed)
+    interrupted "R1" r1 1L
+    interrupted "R2" r2 2L
+    revokeSupervision owner
+    check "owner revoked" (not (reloadDelegatedPair reclaimed r1 1L r2 2L) && not (delegatedPairRunnable reclaimed r1 r2))
+    closeDelegatedSupervisor holder
+    releaseSupervisionOwner owner
+
 // ---- withdrawal while stopped ------------------------------------------------
 
 let testWithdrawalWhileStopped () =
@@ -883,6 +1009,7 @@ let testMailbox () =
 
 testDelegationAuthority ()
 testTickets ()
+testPairReload ()
 testWithdrawalWhileStopped ()
 testBudgets ()
 testOneChildTeardown ()
