@@ -34,6 +34,13 @@ STOPPED = re.compile(r'\[UPDATES\] stop-preview ok=[01][^\n]*\n')
 ROLLED_BACK = re.compile(r'\[UPDATES\] rollback ok=[01][^\n]*\n')
 RESTARTING = re.compile(r'\[UPDATES\] (?:restarting\n|restart ok=0[^\n]*\n)')
 PANIC = re.compile(r'KERNEL PANIC|\[PANIC\]')
+# After a warm reset the kernel prints the last 12 lines of the previous boot (os/page.fs). They can
+# hold an older end marker, so the last one within reach counts, but not one of the next boot: the
+# selector's own lines are never in the kernel's log. Without any end, all the rest is replay.
+_REPLAY_END = r'\[LOG\] ---- end of previous boot ----\n'
+REPLAY = re.compile(r'\[LOG\] ---- previous boot \(#\d+\), last lines ----\n'
+                    rf'(?:(?:(?!RBT-SELECTOR: start\n)[^\n]*\n){{0,12}}[^\n]*{_REPLAY_END}|.*?{_REPLAY_END}|.*)',
+                    re.DOTALL)
 
 # States that offer Install and Roll back, provided no trial generation is waiting.
 SETTLED = ('ready', 'failed', 'confirmed', 'rollback')
@@ -71,19 +78,26 @@ class Pointer:
 
 
 def read_log(serial):
-    return serial.read_bytes().decode('ascii', 'replace').replace('\r', '') if serial.exists() else ''
+    """Return the serial log with every replay of a previous boot blanked.
+
+    Blanking keeps the length, so an index into an earlier result stays valid as the log grows.
+    """
+    log = serial.read_bytes().decode('ascii', 'replace').replace('\r', '') if serial.exists() else ''
+    return REPLAY.sub(lambda replay: re.sub(r'[^\n]', ' ', replay[0]), log)
 
 
-def drive(stream, serial, action, deadline):
+def drive(stream, serial, action, deadline, *, since=0, approve=None):
     """Click Apps, System Updates, then `action`; return the serial line that proves it arrived.
 
     An action that the provider refuses still returns its line: the caller checks results.
     Raises if the popup does not offer the action. The serial log is never modified.
+    `since` is where the running boot starts in read_log(serial), if the log holds earlier ones.
+    `approve` is called with the popup's fresh status line just before the click, and may raise.
     """
     if action not in ACTIONS:
         raise ValueError(f'unknown System Updates action {action!r}')
 
-    def wait(marker, what, start=0, seconds=None):
+    def wait(marker, what, start=since, seconds=None):
         """Return the first match at or after `start`."""
         end = deadline if seconds is None else min(deadline, time.monotonic() + seconds)
         while True:
@@ -93,7 +107,7 @@ def drive(stream, serial, action, deadline):
             except (OSError, RuntimeError, ValueError) as error:
                 closed = error
             log = read_log(serial)  # After the query, so an exiting QEMU's last lines count.
-            if panic := PANIC.search(log):
+            if panic := PANIC.search(log, since):
                 raise RuntimeError(panic[0])
             if found := marker.search(log, start):
                 return found
@@ -129,6 +143,8 @@ def drive(stream, serial, action, deadline):
     if action in ('update', 'rollback', 'preview') and (status[2] not in SETTLED or ' trial=0 ' not in status[0]):
         raise RuntimeError(f'installed UI: {action} is not offered: {status[0].strip()}')
     time.sleep(RENDER_SECONDS)
+    if approve:
+        approve(status[0].strip())
 
     if action == 'update':
         result = click(INSTALL, INSTALLED, 'the update result', None)
