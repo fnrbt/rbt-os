@@ -1,0 +1,12 @@
+# Standalone Orbit (.rbo) package app sources, in compile order relative to repo root.
+# Intentionally NOT listed in os/files.txt. No fonts, rasterizer or storage: it only encodes Render/1.
+os/rbt_prelude.fs
+os/rc_attrs.fs
+os/units.fs
+os/raw.fs
+os/addr.fs
+lib/protocols/composit_wire.fs
+lib/protocols/shell_wire.fs
+../rbt-gpu/src/Render/Portable.fs
+user/apps/pkg_orbit/OrbitScene.fs
+user/apps/pkg_orbit/App.fs
