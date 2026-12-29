@@ -11,11 +11,23 @@
 //   blue   31 from registers that the shaders define themselves,
 //          + 32 for each iteration of the pixel shader's REP i3
 // so each register has its own bits. Nothing may appear in cell 11.
+//
+// By default this also checks that RBT rejects malformed shader tokens, and draws whose loop
+// constants are invalid. Other implementations may accept those, so reference.sh defines
+// SHADER_CONSTANTS_VALID_ONLY to leave out just these checks. Everything else, including
+// every valid state and draw, is the same in both builds.
 #define COBJMACROS
 #include <windows.h>
 #include <d3d9.h>
 
 int PipelineTest(HWND hwnd);
+
+// A constant, not #if around the checks, so that both builds compile them.
+#ifdef SHADER_CONSTANTS_VALID_ONLY
+enum { CheckRejections = 0 };
+#else
+enum { CheckRejections = 1 };
+#endif
 
 enum { Width = 320, Height = 200, CellWidth = 64, CellHeight = 49, RejectedCell = 11 };
 
@@ -233,7 +245,7 @@ int PipelineTest(HWND hwnd)
     OK(IDirect3DDevice9_CreatePixelShader(device, localCode, &localShader));
     CHECK(vertexCodeIs(vertexShader, vertexCode, sizeof vertexCode));
     CHECK(pixelCodeIs(pixelShader, pixelCode, sizeof pixelCode));
-    for (UINT i = 0; i < COUNT(badTokens); ++i) {
+    if (CheckRejections) for (UINT i = 0; i < COUNT(badTokens); ++i) {
         const DWORD code[] = {
             0xffff0300, badTokens[i][0], badTokens[i][1], badTokens[i][2], badTokens[i][3], 0x0000ffff
         };
@@ -272,20 +284,21 @@ int PipelineTest(HWND hwnd)
     VERTEX_B(5, FALSE);
     OK(draw(device, 7));
 
-    // What a loop cannot run is stored, but fails the draw.
-    for (UINT i = 0; i < COUNT(badLoops); ++i) {
+    // What a loop cannot run is stored, but fails the draw. The valid values set in between
+    // are also what cell 8 draws with, so both builds set them.
+    if (CheckRejections) for (UINT i = 0; i < COUNT(badLoops); ++i) {
         OK(IDirect3DDevice9_SetVertexShaderConstantI(device, 3, badLoops[i], 1));
         OK(IDirect3DDevice9_GetVertexShaderConstantI(device, 3, integers, 1));
         for (UINT j = 0; j < 4; ++j) CHECK(integers[j] == badLoops[i][j]);
         CHECK(draw(device, RejectedCell) == D3DERR_INVALIDCALL);
     }
     VERTEX_I(3, 8, 7, -1, 0); // aL = 7 .. 0
-    for (UINT i = 0; i < COUNT(badLoops); ++i) {
+    if (CheckRejections) for (UINT i = 0; i < COUNT(badLoops); ++i) {
         OK(IDirect3DDevice9_SetPixelShaderConstantI(device, 4, badLoops[i], 1));
         CHECK(draw(device, RejectedCell) == D3DERR_INVALIDCALL);
     }
     PIXEL_I(4, 5, 0, 0, 0);
-    for (UINT i = 0; i < COUNT(badCounts); ++i) {
+    if (CheckRejections) for (UINT i = 0; i < COUNT(badCounts); ++i) {
         OK(IDirect3DDevice9_SetPixelShaderConstantI(device, 3, badCounts[i], 1));
         CHECK(draw(device, RejectedCell) == D3DERR_INVALIDCALL);
     }

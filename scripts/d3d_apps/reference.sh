@@ -5,6 +5,8 @@
 # MODE:
 #   pipeline, multipass, hdr, mrt
 #                        user/win/d3d9/tests/MODE.c, or SOURCE.c if given
+#   shader-constants     likewise, but built with SHADER_CONSTANTS_VALID_ONLY: the same
+#                        frames, without the checks that RBT rejects invalid input
 #   custom               SOURCE.c, which provides PipelineTest(HWND)
 #   textures             Tutorial 05 at 320x200, t=1000
 #   textures-guest       Tutorial 05 at 292x272, t=0,22,172
@@ -25,8 +27,9 @@
 #                         WINEPREFIX.lock (default: a new private sibling of
 #                         OUTDIR, removed on exit)
 #   WIDTH, HEIGHT, TIMES  textures modes only; TIMES is a comma-separated list of ms
-#   EXPECTED_FRAMES       pipeline, multipass, hdr, mrt and custom only: exact number
-#                         of index.tsv lines (default: 2; custom: at least one)
+#   EXPECTED_FRAMES       pipeline, multipass, hdr, mrt, shader-constants and custom
+#                         only: exact number of index.tsv lines (default: 2; custom:
+#                         at least one)
 #   NK_ZERO_VERTICES=1    nuklear modes only: zero vertices before nk_convert;
 #                         OUTDIR/arm.txt says raw or zero-vertices
 #   NK_AUDIT_INPUTS=1     nuklear only, not nuklear-guest: save the NKINPUT
@@ -37,7 +40,8 @@ set -euo pipefail
 die() { echo "reference.sh: $*" >&2; exit 1; }
 usage() {
     echo "usage: [WINE_BIN=/absolute/path/wine] bash ${0##*/} MODE OUTDIR [SOURCE.c]" >&2
-    echo "modes: pipeline multipass hdr mrt custom textures textures-guest nuklear nuklear-guest" >&2
+    echo "modes: pipeline multipass hdr mrt shader-constants custom" \
+        "textures textures-guest nuklear nuklear-guest" >&2
     exit 2
 }
 
@@ -51,7 +55,7 @@ here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 variant=()
 expected=
 case $mode in
-pipeline | multipass | hdr | mrt)
+pipeline | multipass | hdr | mrt | shader-constants)
     source_file=${source_file:-$here/../../user/win/d3d9/tests/$mode.c}
     expected=${EXPECTED_FRAMES:-2}
     ;;
@@ -138,11 +142,13 @@ renames=(Direct3DCreate9=ReferenceCreate9)
 libraries=()
 app_flags=()
 case $mode in
-pipeline | multipass | hdr | mrt | custom)
+pipeline | multipass | hdr | mrt | shader-constants | custom)
     app_flags=(-std=c23)
     # PIPELINE_NATIVE replaces the guest's Sleep(1) query waits with 5000 spin
     # polls, which is too short for pipeline.c on stock WineD3D.
     [[ $mode == pipeline ]] || app_flags+=(-DPIPELINE_NATIVE)
+    # Stock WineD3D accepts some of the invalid input that RBT must reject.
+    [[ $mode != shader-constants ]] || app_flags+=(-DSHADER_CONSTANTS_VALID_ONLY)
     app=$out/consumer.o
     "${wincc[@]}" "${app_flags[@]}" -c "$source_file" -o "$app"
     ;;
