@@ -75,7 +75,7 @@ import time
 from PIL import Image, ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from crysis import nt_metrics, valid_excerpt
+from crysis import metric_record, nt_metrics, valid_excerpt
 from engine_screen import BAD, Drive, LAST, SCREEN, qmp, run_session
 
 
@@ -105,6 +105,8 @@ POLL = 1.0
 PERIOD = 10.0
 AUDIO_SETTLE = 2.0  # Completed PCM still has to pass the HDA ring and QEMU's mixer.
 SHUTDOWN_RESERVE = 10.0 # Observation ends this long before the session deadline.
+METRICS_WAIT = .5  # The guest logs the exit before its final [NT-METRIC] lines.
+METRICS_LOOKBACK = 1 << 16
 WAV = Path('movie.wav')
 # PNG limits per reason. Visual matches are always saved (at most one per stage).
 SHOTS = {'launch': 1, 'periodic': 40, 'input-before': 20, 'input-after': 20, 'failure': 1}
@@ -493,6 +495,32 @@ class Crysis(Drive):
                 self.update()
                 time.sleep(.03)
 
+    def await_metrics(self):
+        """Briefly let the guest finish the game's last [NT-METRIC] line, which follows its exit line.
+
+        Diagnostic only: what is read here is not evidence and never changes the outcome.
+        """
+        data = self.progress.data
+        root = data['presentation']['root']
+        if os.environ.get('CRYSIS_NT_METRICS') != '1' or data['process']['state'] != 'exited' or not root:
+            return
+        end = min(time.monotonic() + METRICS_WAIT, self.observe_until)
+        with suppress(OSError):
+            # The line may already have been read, in whole or in part, along with the exit.
+            start = max(0, self.serial.tell() - METRICS_LOOKBACK)
+            self.serial.seek(start)
+            tail = b'?' if start else b''  # Keeps a first line that may be cut from matching.
+            while True:
+                *lines, tail = (tail + self.serial.read()).split(b'\n')
+                for line in lines:
+                    record = metric_record(line + b'\n')
+                    if record and record[0] == 'exec' and record[1]['end'] and record[1]['root'] == root:
+                        return
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                time.sleep(min(.02, left))
+
     def run(self):
         try:
             self.collect()
@@ -500,7 +528,9 @@ class Crysis(Drive):
             # Best effort: show the state at failure, never match it.
             with suppress(OSError, RuntimeError, ValueError):
                 self.shoot(self.grab(), 'failure')
+            self.await_metrics()
             raise
+        self.await_metrics()
 
 
 def main():

@@ -29,6 +29,9 @@ CRASH = DESKTOP + b'crysis.exe exited status c0000005\n'
 PCM = bytes(range(1, 129)).hex().encode()
 SUBMIT = b'[COMP-LOG] 10: RBT Wave: submit claim=2 pid=123 seq=1 bytes=4096 pcm=' + PCM + b'\r\n'
 COMPLETE = b'[COMP-LOG] 10: RBT Wave: complete claim=2 pid=123 seq=1 bytes=4096\r\n'
+EXEC = (b'[NT-METRIC] exec pid=40 id=3 root=7 end=1 presents=900 '
+        b'probe=0 reload=0 control=1 render=443 tcp=0 resource=0 other=4600\r\n')
+EXEC_CUT = EXEC.index(b'cp=0')
 
 
 def picture(seed, size=SIZE):
@@ -473,6 +476,113 @@ class CrysisGuestTest(unittest.TestCase):
                     self.assertNotIn('nt_metrics', data)
                     self.assertIn('warning: nt_metrics not saved', stderr.getvalue())
                     self.assertIn('OSError: disk full', stderr.getvalue())
+
+    def run_logged(self, driver, log, later=(), value='1', left=100):
+        """Run driver on a fake clock; each sleep appends the next later bytes to serial.log.
+
+        collect() reads log at once, with left seconds of observation remaining.
+        Return the error, if any, and the sleeps.
+        """
+        path = self.work / 'serial.log'
+        path.write_bytes(log)
+        later, sleeps, start = iter(later), [], time.monotonic()
+        driver.observe_until = start + left
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            with path.open('ab') as output:
+                output.write(next(later, b''))
+
+        clock = mock.Mock(monotonic=lambda: start + sum(sleeps), sleep=sleep)
+        with path.open('rb') as serial:
+            def collect():
+                driver.feed(serial.read())
+                self.assertTrue(driver.finished(clock.monotonic()))
+
+            with mock.patch.dict(os.environ, {'CRYSIS_NT_METRICS': value}), \
+                    mock.patch.object(guest, 'time', clock), \
+                    mock.patch.multiple(driver, serial=serial, collect=collect, grab=mock.Mock(side_effect=OSError)):
+                try:
+                    driver.run()
+                except RuntimeError as exc:
+                    return str(exc), sleeps
+        return None, sleeps
+
+    def test_final_metrics_split_after_exit_are_awaited(self):
+        rest = EXEC[EXEC_CUT:]
+        self.assertTrue(EXEC[:EXEC_CUT].endswith(b'render=443 t'))
+        self.assertEqual(rest, b'cp=0 resource=0 other=4600\r\n')
+        lf = EXEC.replace(b'\r', b'')
+        for name, log, later, count in (
+                ('split', EXEC[:EXEC_CUT], [rest], 1),
+                ('split before newline', EXEC[:EXEC_CUT], [rest[:-2], b'\r', b'\n'], 3),
+                ('late', b'', [b'', EXEC], 2),
+                ('late LF', b'', [lf], 1),
+                ('already read', EXEC, [], 0),
+                ('evidence is not parsed again', b'', [b'KERNEL PANIC\r\n' + CRASH, EXEC], 2)):
+            with self.subTest(name, outcome='passed'):
+                driver = self.matched('menu')
+                error, sleeps = self.run_logged(driver, EXIT + log, later)
+                self.assertEqual((error, len(sleeps)), (None, count))
+                self.assertEqual(driver.progress.data['ended'], 'exit')
+                self.assertEqual(driver.progress.data['process']['status'], '00000000')
+            with self.subTest(name, outcome='failed'):
+                driver = self.driver()
+                error, sleeps = self.run_logged(driver, LAUNCH + ADMIT + EXIT + log, later)
+                self.assertRegex(error, 'before the visual goal')
+                self.assertEqual(len(sleeps), count)
+                self.assertEqual(driver.progress.data['process']['status'], '00000000')
+
+    def test_final_metrics_lookback_is_bounded(self):
+        noise = b'x' * 99 + b'\n'
+        blocks = guest.METRICS_LOOKBACK // len(noise)
+        for log, found in ((noise * 2 * blocks + EXIT + EXEC, True),
+                           (EXIT + EXEC + noise * 2 * blocks, False),
+                           # The window starts inside a line, just where a record seems to begin.
+                           (EXIT + b'x' * guest.METRICS_LOOKBACK + EXEC
+                            + b'x' * (guest.METRICS_LOOKBACK - len(EXEC)), False)):
+            error, sleeps = self.run_logged(self.matched('menu'), log)
+            self.assertIsNone(error)
+            self.assertEqual(not sleeps, found)
+
+    def test_final_metrics_wait_is_bounded(self):
+        for name, log in (('nothing', b''), ('unfinished', EXEC[:-1]),
+                          ('wrong root', EXEC.replace(b'root=7', b'root=70')),
+                          ('not final', EXEC.replace(b'end=1', b'end=0')),
+                          ('embedded', b'x' + EXEC), ('malformed', EXEC.replace(b'render=443', b'render=')),
+                          ('other kind', b'[NT-METRIC] gpu pid=40 id=3 root=7 end=1 presents=2 '
+                                         b'queued=2 waits=0 wait_us=0\r\n')):
+            for left, bound in ((100, guest.METRICS_WAIT), (.1, .1), (-1, 0)):
+                with self.subTest(name, left=left):
+                    error, sleeps = self.run_logged(self.matched('menu'), EXIT + log, left=left)
+                    self.assertIsNone(error)
+                    self.assertAlmostEqual(sum(sleeps), bound)
+                    self.assertLessEqual(len(sleeps), 30)
+
+    def test_final_metrics_are_awaited_only_after_a_game_exit_if_enabled(self):
+        cut = EXEC[:EXEC_CUT]
+        for value in ('', '0', 'yes'):
+            with self.subTest(value):
+                self.assertEqual(self.run_logged(self.matched('menu'), EXIT + cut, value=value), (None, []))
+                error, sleeps = self.run_logged(self.driver(), LAUNCH + ADMIT + EXIT + cut, value=value)
+                self.assertRegex(error, 'before the visual goal')
+                self.assertEqual(sleeps, [])
+        driver = self.matched('menu')
+        self.assertEqual(self.run_logged(driver, cut), (None, []))  # no exit
+        self.assertEqual(driver.progress.data['ended'], 'goal')
+        error, sleeps = self.run_logged(self.driver(), LAUNCH + EXIT + cut)  # no admitted root
+        self.assertRegex(error, 'before the visual goal')
+        self.assertEqual(sleeps, [])
+
+    def test_final_metrics_read_errors_are_ignored(self):
+        driver = self.matched('menu')
+        driver.feed(EXIT)
+        for name in ('tell', 'seek', 'read'):
+            serial = mock.Mock(**{'tell.return_value': 0, 'read.return_value': EXEC, f'{name}.side_effect': OSError})
+            with self.subTest(name), mock.patch.dict(os.environ, {'CRYSIS_NT_METRICS': '1'}), \
+                    mock.patch.multiple(driver, serial=serial, collect=mock.Mock()):
+                driver.run()
+                getattr(serial, name).assert_called_once()
 
     def test_cli_reports_errors_and_requires_fresh_workdir(self):
         command = [sys.executable, '-IB', guest.__file__, str(self.work), '5', 'unused-qemu']
