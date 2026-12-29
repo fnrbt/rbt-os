@@ -13,9 +13,12 @@ enum {
     // Pending draws: the commands inside their pass, then the envelope. Its commands are put
     // together right before the grant, which draws have already filled.
     PassCapacity = 16384, CommandSpace = 147712, GrantCapacity = 2 << 20, MaxBatchDraws = 64,
-    SamplerSlots = 20 // As in ProgramPacket.samplerMask: 16 of the pixel shader, 4 of the vertex shader
+    SamplerSlots = 20, // As in ProgramPacket.samplerMask: 16 of the pixel shader, 4 of the vertex shader
+    GeometrySlots = 8  // As in programs.c: the most geometry that is kept, and so new in one batch
 };
-_Static_assert(CommandSpace >= FrameCapacity + PassCapacity + 24 && CommandSpace % 256 == 0,
+// The header has four words and a length for each grant: the shared buffer and any new geometry.
+_Static_assert(CommandSpace >= FrameCapacity + PassCapacity + 16 + 4 * (1 + GeometrySlots) + 4 &&
+                   CommandSpace % 256 == 0,
                "both streams, the envelope header and padding fit before the grant");
 _Static_assert(CommandSpace + GrantCapacity <= 4 << 20, "the transport takes a whole batch");
 _Static_assert(PassCapacity >= MaxBatchDraws * 160 + 1024, "the pass holds all draws, Finish and the destroys");
@@ -69,6 +72,12 @@ static struct Engine {
     // Conservative totals for all pending draws; bufferLimit is for the resources of the last one.
     int64_t headroom, slots;
     int64_t work; // Corners times instances of all pending draws
+    // Kept geometry. Programs.fs has the table, at `geometry` once a draw has used it. What the
+    // batch creates fills the grant from its end down, in this order.
+    int64_t geometry, coldBytes, coldCount;
+    int64_t leases; // Mask of the table's entries that pending draws use
+    int64_t geometryClock;
+    int64_t coldHandles[GeometrySlots], coldSizes[GeometrySlots];
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
     .grant = batch + CommandSpace, .limit = FrameCapacity, .passFrame = pass, .passLimit = PassCapacity,
@@ -183,22 +192,29 @@ AT(struct Engine, colorFormat, 2480);
 AT(struct Engine, targetSecond, 2488);
 AT(struct Engine, passSecond, 2496);
 AT(struct Engine, packet, 2504);
-AT(struct Engine, batchPipeline, 2656);
-AT(struct Engine, batchColor, 2664);
-AT(struct Engine, batchSecond, 2672);
-AT(struct Engine, batchDepth, 2680);
-AT(struct Engine, resources, 2688);
-AT(struct Engine, indexed, 2696);
-AT(struct Engine, groupCount, 2704);
-AT(struct Engine, batchView, 2712);
-AT(struct Engine, batchClip, 2736);
-AT(struct Engine, batchViews, 2752);
-AT(struct Engine, batchSamplers, 2912);
-AT(struct Engine, groups, 3072);
-AT(struct Engine, headroom, 3584);
-AT(struct Engine, slots, 3592);
-AT(struct Engine, work, 3600);
-_Static_assert(sizeof(struct Engine) == 3608, "struct Engine");
+AT(struct Engine, batchPipeline, 2664);
+AT(struct Engine, batchColor, 2672);
+AT(struct Engine, batchSecond, 2680);
+AT(struct Engine, batchDepth, 2688);
+AT(struct Engine, resources, 2696);
+AT(struct Engine, indexed, 2704);
+AT(struct Engine, groupCount, 2712);
+AT(struct Engine, batchView, 2720);
+AT(struct Engine, batchClip, 2744);
+AT(struct Engine, batchViews, 2760);
+AT(struct Engine, batchSamplers, 2920);
+AT(struct Engine, groups, 3080);
+AT(struct Engine, headroom, 3592);
+AT(struct Engine, slots, 3600);
+AT(struct Engine, work, 3608);
+AT(struct Engine, geometry, 3616);
+AT(struct Engine, coldBytes, 3624);
+AT(struct Engine, coldCount, 3632);
+AT(struct Engine, leases, 3640);
+AT(struct Engine, geometryClock, 3648);
+AT(struct Engine, coldHandles, 3656);
+AT(struct Engine, coldSizes, 3720);
+_Static_assert(sizeof(struct Engine) == 3784, "struct Engine");
 _Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
 _Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");
@@ -230,7 +246,8 @@ AT(struct ProgramPacket, indices, 120);
 AT(struct ProgramPacket, indexCount, 128);
 AT(struct ProgramPacket, instanceMask, 136);
 AT(struct ProgramPacket, instanceCount, 144);
-_Static_assert(sizeof(struct ProgramPacket) == 152, "struct ProgramPacket");
+AT(struct ProgramPacket, leaseState, 152);
+_Static_assert(sizeof(struct ProgramPacket) == 160, "struct ProgramPacket");
 
 #define E ((int64_t)(uintptr_t)&engine)
 

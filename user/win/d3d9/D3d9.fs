@@ -416,6 +416,10 @@ let BufferPool = 64L
 let BufferLocks = 72L
 [<Literal>]
 let BufferLive = 80L
+/// Counts the buffers this entry has held and their locks for writing. It never goes back, so
+/// an entry and a version name the same contents for good, while no lock is held.
+[<Literal>]
+let BufferVersion = 88L
 
 // Object kinds, which are also indices into Iids
 [<Literal>]
@@ -1391,6 +1395,7 @@ let createBuffer (s: int64) (kind: int64) (length: int64) (usage: int64) (format
                 put buffer BufferFormat format
                 put buffer BufferPool pool
                 put buffer BufferLocks 0L
+                put buffer BufferVersion (get buffer BufferVersion + 1L)
                 put buffer BufferLive 1L
                 addBufferRef s buffer |> ignore
                 ptrWrite64 out buffer
@@ -1411,6 +1416,8 @@ let lockBuffer (s: int64) (buffer: int64) (offset: int64) (size: int64) (out: in
            ((flags &&& 0x2000L) <> 0L && (flags &&& 0x10L) <> 0L) then InvalidCall
         else
             put buffer BufferLocks (get buffer BufferLocks + 1L)
+            // Only READONLY promises not to write. NO_DIRTY_UPDATE does not.
+            if (flags &&& 0x10L) = 0L then put buffer BufferVersion (get buffer BufferVersion + 1L)
             ptrWrite64 out (bufferData s buffer + offset)
             Ok
 

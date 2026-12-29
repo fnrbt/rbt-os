@@ -79,6 +79,10 @@ struct ProgramPacket {
     // ascending v register. Divisors are already applied. An ordinary draw has mask 0 and count 1.
     // With mask 0, a larger count repeats the geometry. There are at most 2^31 corners in all.
     uint64_t instanceMask, instanceCount;
+    // For a draw whose packed geometry can be kept for later draws, the `p` that geometryHit and
+    // commitGeometry of Programs.fs take, or else 0. On a hit, the counts above are right, but what
+    // vertices and indices point at is only written by a call of packIndexed.
+    uint64_t leaseState;
 };
 
 // The SetStreamSourceFreq value of a stream below 16, initially 1. d3d9.c validates both arguments.

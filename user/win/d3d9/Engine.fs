@@ -1,5 +1,6 @@
 /// Direct3D 9 rendering. Consecutive draws with the same targets and pipeline share one Render/1
-/// batch, with one upload, one buffer and one pass. Textures and samplers may change between them
+/// batch, with one upload, one shared buffer and one pass. Static indexed geometry can have buffers of
+/// its own, which later batches use again. Textures and samplers may change between them
 /// while conservative totals stay within the limits of Gpu/1. The batch stays pending until
 /// something incompatible, EngineFlush, EngineDrain or EnginePresent sends it. Presenting is part
 /// of the pending batch, or a batch that renders nothing if there is none. Every full clear is a
@@ -10,7 +11,8 @@
 ///
 /// A pending batch has two streams: the frame has what precedes the pass, such as new shaders and
 /// bind groups, and another buffer has the pass. Vertices, indices and constants are copied to
-/// their final place in the grant at once. flushWith then joins the streams right before it.
+/// the grant at once: those for the shared buffer from its start up, new geometry to keep from its
+/// end down. flushWith then closes the gap and joins the streams right before the data.
 ///
 /// Commands are encoded as they are issued, as in ../d3d11/D3dStream.fs; opcodes and field
 /// orders are those of Rbt.Gpu.Render.Codec. engine.c owns the storage: `e` is the address of
@@ -248,45 +250,66 @@ let EPassSecond = 2496L
 let EPacket = 2504L
 // What all pending draws share
 [<Literal>]
-let BPipeline = 2656L
+let BPipeline = 2664L
 [<Literal>]
-let BColor = 2664L
+let BColor = 2672L
 [<Literal>]
-let BSecond = 2672L
+let BSecond = 2680L
 [<Literal>]
-let BDepth = 2680L
+let BDepth = 2688L
 /// Sampler mask, and the number of attachments from bit SamplerSlots. 0 before the first batch.
 [<Literal>]
-let BResources = 2688L
-/// Is any of the draws indexed?
+let BResources = 2696L
+/// Does any of the draws have indices in the shared buffer?
 [<Literal>]
-let BIndexed = 2696L
+let BIndexed = 2704L
 [<Literal>]
-let BGroupCount = 2704L
+let BGroupCount = 2712L
 /// EView, and the scissor in effect as in EClip, of the last draw
 [<Literal>]
-let BView = 2712L
+let BView = 2720L
 [<Literal>]
-let BClip = 2736L
+let BClip = 2744L
 /// Copies of EViews and ESamplers for the last draw
 [<Literal>]
-let BViews = 2752L
+let BViews = 2760L
 [<Literal>]
-let BSamplers = 2912L
+let BSamplers = 2920L
 /// i64[MaxBatchDraws]: the bind groups to destroy
 [<Literal>]
-let BGroups = 3072L
-/// Bytes that the textures of all pending draws leave for the buffer, before the limit of
-/// GrantCapacity. Every change of resources is charged in full, even for textures already counted.
+let BGroups = 3080L
+/// Bytes that the textures and kept geometry of all pending draws leave for the shared buffer, before
+/// the limit of GrantCapacity. Every change of resources is charged in full, even for textures
+/// already counted.
 [<Literal>]
-let BHeadroom = 3584L
-/// Resource slots charged to the batch: attachments, the buffer, and all samplers of the first draw
-/// and of every change of resources, even if they share textures
+let BHeadroom = 3592L
+/// Resource slots charged to the batch: attachments, the shared buffer, each kept geometry, and all
+/// samplers of the first draw and of every change of resources, even if they share textures
 [<Literal>]
-let BSlots = 3592L
+let BSlots = 3600L
 /// Corners times instances of all pending draws: at most MaxBatchWork
 [<Literal>]
-let BWork = 3600L
+let BWork = 3608L
+/// The leaseState of packets that have one, for the functions of Programs.fs, or 0 before the first
+[<Literal>]
+let EGeometry = 3616L
+/// Bytes and number of the geometry buffers that the batch creates. Their contents fill the grant
+/// from its end down, each below the one before.
+[<Literal>]
+let BColdBytes = 3624L
+[<Literal>]
+let BColdCount = 3632L
+/// Mask of the cache slots that pending draws use, which must not be evicted
+[<Literal>]
+let BLeases = 3640L
+/// The age of the cache slot used last
+[<Literal>]
+let EGeometryClock = 3648L
+/// i64[Programs.GeometrySlots] each
+[<Literal>]
+let BColdHandles = 3656L
+[<Literal>]
+let BColdSizes = 3720L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -365,8 +388,19 @@ let PInstanceMask = 136L
 /// At least 1
 [<Literal>]
 let PInstanceCount = 144L
+/// For static indexed geometry without instancing, what the functions of Programs.fs take, or else 0.
+/// After a geometryHit, PVertices and PIndices have no data until packIndexed.
 [<Literal>]
-let PacketBytes = 152L
+let PLeaseState = 152L
+[<Literal>]
+let PacketBytes = 160L
+
+// A cache slot of Programs.geometryAt
+/// 0 if the slot is free
+[<Literal>]
+let GeometryHandle = 0L
+[<Literal>]
+let GeometryAge = 8L
 
 // --- limits --------------------------------------------------------------------
 
@@ -425,9 +459,14 @@ let MaxSplitBatches = 4096L
 /// More than the commands of one draw, without its shaders.
 [<Literal>]
 let DrawCommandRoom = 4096L
-/// More than creating a buffer and a bind group takes.
+/// More than a draw takes outside the pass: at most 604 bytes for a bind group, 48 for the shared
+/// buffer and 36 to replace kept geometry. What is left has room for flushWith to write all of
+/// the new geometry, 22 bytes for each of at most 8.
 [<Literal>]
 let GroupCommandRoom = 1024L
+/// Gpu/1 backs each resource with whole pages.
+[<Literal>]
+let PageBytes = 4096L
 /// Shader command without the tokens
 [<Literal>]
 let ShaderOverhead = 32L
@@ -547,6 +586,11 @@ let forget (e: int64) : unit =
         i <- 0L
         while i < PipelineSlots do
             forgetField (get e EPipelines + i * EntryStride) 0L first
+            i <- i + 1L
+        let geometry = get e EGeometry
+        i <- 0L
+        while geometry <> 0L && i < Programs.GeometrySlots do
+            forgetField (Programs.geometryAt geometry i) GeometryHandle first
             i <- i + 1L
 
 /// Give up the batch being encoded, which has no pending draws, for the reason `status`.
@@ -677,20 +721,50 @@ let endPass (e: int64) : unit =
 
 // --- pending draws -------------------------------------------------------------
 
-/// Join the two streams of a batch right before its grant and send them. The provider reads
+/// Write the geometry buffers that the batch creates. Grants have to be used in the order of their
+/// memory: that of the shared buffer, if there is one, then the geometry from the last to the first.
+let writeGeometry (e: int64) : unit =
+    let mutable grant = flag (get e BBuffer <> 0L)
+    let mutable i = get e BColdCount
+    while i > 0L do
+        i <- i - 1L
+        handleCommand e 0x0003 (get e (BColdHandles + i * 8L)) // WriteBuffer
+        emit64 e 0L
+        emit32 e grant
+        grant <- grant + 1L
+
+/// Close the gap between the `size` bytes of the shared buffer and the `cold` bytes of new geometry at
+/// the end of the grant by moving the smaller part. Returns the address of the first grant.
+let joinGrants (e: int64) (size: int64) (cold: int64) : int64 =
+    let grant = get e EGrant
+    let gap = GrantCapacity - size - cold
+    if cold = 0L then grant
+    elif size <= cold then
+        move (grant + gap) grant size
+        grant + gap
+    else
+        move (grant + size) (grant + size + gap) cold
+        grant
+
+/// Join the two streams of a batch right before its grants and send them. The provider reads
 /// the envelope as words, so the label of the pass, otherwise empty, makes up for the odd sizes of
 /// commands. `waits` and `present` are as in flushWith.
 let sendBatch (e: int64) (pass: int64) (passBytes: int64) (waits: bool) (present: int64) : int64 =
     let size = get e BBytes
-    ptrWrite64 (get e BSizeAt) size
-    // CopyDst ||| Vertex ||| Uniform, and Index if used
-    write32 (get e BSizeAt + 8L) (if get e BIndexed <> 0L then 30L else 26L)
+    let shared = flag (get e BBuffer <> 0L)
+    if shared <> 0L then
+        ptrWrite64 (get e BSizeAt) size
+        // CopyDst ||| Vertex ||| Uniform, and Index if used
+        write32 (get e BSizeAt + 8L) (if get e BIndexed <> 0L then 30L else 26L)
+    let cold = get e BColdBytes
+    let coldCount = get e BColdCount
+    let firstGrant = joinGrants e size cold
     let frame = get e EFrame + StreamAt
     let frameBytes = get e EUsed - StreamAt
     let head = get e BPassHead
     let label = (0L - (frameBytes + passBytes)) &&& 3L
     let commands = frameBytes + passBytes + label
-    let stream = get e EGrant - commands
+    let stream = firstGrant - commands
     writeStreamHeader e frame
     move stream frame frameBytes
     let passAt = stream + frameBytes
@@ -701,13 +775,20 @@ let sendBatch (e: int64) (pass: int64) (passBytes: int64) (waits: bool) (present
         ptrWrite8 (passAt + head + i) 0x2D // "-"
         i <- i + 1L
     move (passAt + head + label) (pass + head) (passBytes - head)
-    let envelope = stream - StreamAt
+    let grants = shared + coldCount
+    let headerBytes = 16L + grants * 4L
+    let envelope = stream - headerBytes
     write32 envelope EnvelopeMagic
     write32 (envelope + 4L) commands
-    write32 (envelope + 8L) 1L // Grants
+    write32 (envelope + 8L) grants
     write32 (envelope + 12L) present
-    write32 (envelope + 16L) size
-    let bytes = StreamAt + commands + size
+    if shared <> 0L then write32 (envelope + 16L) size
+    // In the order of writeGeometry
+    i <- 0L
+    while i < coldCount do
+        write32 (stream - (i + 1L) * 4L) (get e (BColdSizes + i * 8L))
+        i <- i + 1L
+    let bytes = headerBytes + commands + size + cold
     if waits then sendFinalDraws envelope bytes else sendDraws envelope bytes
 
 /// Send the pending draws, if any, and start another batch. This allocates the handle of the
@@ -719,13 +800,14 @@ let flushWith (e: int64) (waits: bool) (present: int64) : int =
     if get e BOpen = 0L then Ok
     else
         put e BOpen 0L
+        writeGeometry e
         swapStreams e
         endPass e
         let mutable i = 0L
         while i < get e BGroupCount do
             handleCommand e 0x0011 (get e (BGroups + i * 8L)) // DestroyBindGroup
             i <- i + 1L
-        handleCommand e 0x0002 (get e BBuffer) // DestroyBuffer
+        if get e BBuffer <> 0L then handleCommand e 0x0002 (get e BBuffer) // DestroyBuffer
         let pass = get e EFrame
         let passBytes = get e EUsed
         swapStreams e
@@ -1260,12 +1342,14 @@ let projectBytes (used: int64) (inputs: int64) (vertexBytes: int64) (indexBytes:
     let pixelEnd = if pixelSize = 0L then vertexEnd else alignUp vertexEnd UniformAlignment + pixelSize
     alignUp pixelEnd 16L + vertexBytes + indexBytes
 
-/// Is there room for this packet after the pending draws? `headroom` is what BHeadroom would be
-/// with it.
-let batchFits (e: int64) (p: int64) (inputs: int64) (headroom: int64) : bool =
+/// Is there room for this packet after the pending draws? It would put `geometryBytes` of vertices
+/// and indices in the shared buffer and `coldBytes` in a new one. `headroom` is what BHeadroom would
+/// be with it.
+let batchFits (e: int64) (p: int64) (inputs: int64) (geometryBytes: int64) (coldBytes: int64) (headroom: int64) : bool =
+    let room = least (GrantCapacity - get e BColdBytes - coldBytes) headroom
     get e BDraws < MaxBatchDraws &&
     get e BWork + cornerCount p * get p PInstanceCount <= MaxBatchWork &&
-    projectBytes (get e BBytes) inputs (streamBytes p) (get p PIndexCount * 4L) <= least GrantCapacity headroom &&
+    projectBytes (get e BBytes) inputs geometryBytes 0L <= room &&
     get e EUsed + GroupCommandRoom <= FrameCapacity
 
 /// Let the pending draws continue with the current views and samplers, whose drawBudget is
@@ -1278,28 +1362,25 @@ let switchResources (e: int64) (budget: int64) (headroom: int64) (slots: int64) 
     put e BSlots slots
     put e BGroup 0L
 
+/// Slots that a batch starts with: attachments, the shared buffer and all samplers.
+let firstSlots (resources: int64) : int64 =
+    (resources >>> int SamplerSlots) + 1L + countBits (resources &&& SamplerBits)
+
 /// Start a batch for draws like the current one, whose drawBudget is `budget`, after what the frame
 /// may already create.
 let beginBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : unit =
-    let buffer = newHandle e
-    handleCommand e 0x0001 buffer // CreateBuffer
-    // sendBatch fills in the size and usage.
-    put e BSizeAt (get e EFrame + get e EUsed)
-    emit64 e 0L
-    emit32 e 0L
-    emit32 e 0L
-    handleCommand e 0x0003 buffer // WriteBuffer
-    emit64 e 0L
-    emit32 e 0L // The only grant
-    put e BBuffer buffer
+    put e BBuffer 0L // takeGrant creates it.
+    put e BColdBytes 0L
+    put e BColdCount 0L
+    put e BLeases 0L
     put e BPipeline (get e EPipeline)
     put e BColor (get e ETargetColor)
     put e BSecond (get e EPassSecond)
     put e BDepth depth
     put e BResources resources
-    // Attachments, the buffer and all samplers. If textures repeat, this can exceed MaxBatchSlots
-    // although drawBudget, which counts them once, accepts the draw. Then no other resources join.
-    switchResources e budget budget ((resources >>> int SamplerSlots) + 1L + countBits (resources &&& SamplerBits))
+    // If textures repeat, the slots can exceed MaxBatchSlots although drawBudget, which counts
+    // them once, accepts the draw. Then no other resources join.
+    switchResources e budget budget (firstSlots resources)
     put e BBytes 0L
     put e BVertexAt (-1L)
     put e BPixelAt (-1L)
@@ -1317,10 +1398,26 @@ let beginBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : un
     swapStreams e
     put e BOpen 1L
 
-/// Take space in the grant, which the caller fills, and return its offset. The gap that alignment
-/// leaves is zeroed: the memory still has the data of earlier batches. All sizes are multiples
-/// of 4.
+/// Create the buffer that pending draws share for constants and for geometry that is not kept.
+let createShared (e: int64) : unit =
+    let buffer = newHandle e
+    put e BBuffer buffer
+    handleCommand e 0x0001 buffer // CreateBuffer
+    // sendBatch fills in the size and usage.
+    put e BSizeAt (get e EFrame + get e EUsed)
+    emit64 e 0L
+    emit32 e 0L
+    emit32 e 0L
+    handleCommand e 0x0003 buffer // WriteBuffer
+    emit64 e 0L
+    emit32 e 0L // The first grant
+
+/// Take space in the shared buffer's grant, which the caller fills, and return its offset. The first
+/// use creates the buffer, so this must not come between the parts of a command. The gap that
+/// alignment leaves is zeroed: the memory still has the data of earlier batches. All sizes are
+/// multiples of 4, and none is 0.
 let takeGrant (e: int64) (bytes: int64) (alignment: int64) : int64 =
+    if get e BBuffer = 0L then createShared e
     let grant = get e EGrant
     let used = get e BBytes
     let at = alignUp used alignment
@@ -1388,18 +1485,19 @@ let emitClip (e: int64) : unit =
             emit32 e width
             emit32 e height
 
-/// Bind a part of the batch's buffer as a vertex buffer.
-let emitVertexBuffer (e: int64) (slot: int64) (offset: int64) : unit =
+/// Bind a buffer from an offset on as a vertex buffer.
+let emitVertexBuffer (e: int64) (slot: int64) (buffer: int64) (offset: int64) : unit =
     command e 0x0204 // SetVertexBuffer
     emit32 e slot
-    emit64 e (get e BBuffer)
+    emit64 e buffer
     emit64 e offset
 
 /// Add a packet to the pending draws, which match and have room. If `corners` is not 0, add only
 /// that many from `first`, without indices, and of the instances only `instances` from
-/// `firstInstance`. Otherwise these must be all.
+/// `firstInstance`. Otherwise these must be all. `kept` is a buffer with all vertices of the packet,
+/// followed by its indices, or 0 to put them in the shared one.
 let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: int64)
-               (firstInstance: int64) (instances: int64) : unit =
+               (firstInstance: int64) (instances: int64) (kept: int64) : unit =
     let vertexSize = vertexConstantSize inputs
     let newVertex = vertexSize <> 0L && uploadBank e BVertexAt (get p PVertexConstants) vertexSize
     let pixelSize = pixelConstantSize inputs
@@ -1413,7 +1511,8 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
         put e BGroup group
     let recordBytes = instanceStride p
     let verticesAt =
-        if corners = 0L then upload e (get p PVertices) (streamBytes p) 16L
+        if kept <> 0L then 0L
+        elif corners = 0L then upload e (get p PVertices) (streamBytes p) 16L
         else uploadCorners e p (vertexStride p inputs) first corners
     let recordsAt =
         if recordBytes = 0L then 0L
@@ -1423,14 +1522,18 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
             upload e (records + firstInstance * recordBytes) (instances * recordBytes) 16L
     let drawn = if corners = 0L then cornerCount p else corners
     let indexCount = if corners = 0L then get p PIndexCount else 0L
-    let indicesAt = if indexCount = 0L then 0L else upload e (get p PIndices) (indexCount * 4L) 4L
+    let indicesAt =
+        if indexCount = 0L then 0L
+        elif kept <> 0L then get p PVertexBytes
+        else upload e (get p PIndices) (indexCount * 4L) 4L
+    let buffer = if kept <> 0L then kept else get e BBuffer
     swapStreams e
     if regroup then
         command e 0x0203 // SetBindGroup
         emit32 e 0L
         emit64 e (get e BGroup)
-    emitVertexBuffer e 0L verticesAt
-    if recordBytes <> 0L then emitVertexBuffer e 1L recordsAt
+    emitVertexBuffer e 0L buffer verticesAt
+    if recordBytes <> 0L then emitVertexBuffer e 1L buffer recordsAt
     emitView e
     emitClip e
     if indexCount = 0L then
@@ -1440,9 +1543,9 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
         emit32 e 0L
         emit32 e 0L
     else
-        put e BIndexed 1L
+        if kept = 0L then put e BIndexed 1L
         command e 0x0205 // SetIndexBuffer
-        emit64 e (get e BBuffer)
+        emit64 e buffer
         emit8 e 1L // Uint32
         emit64 e indicesAt
         command e 0x020B // DrawIndexed
@@ -1522,7 +1625,7 @@ let drawChunks (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources: 
             result <- nextBatch e depth resources budget
             if result >= 0 then
                 let count = least chunk (corners - first)
-                appendDraw e p inputs first count instance together
+                appendDraw e p inputs first count instance together 0L
                 first <- first + count
         instance <- instance + together
     result
@@ -1542,6 +1645,117 @@ let splitInstances (p: int64) (inputs: int64) (room: int64) (chunk: int64) : int
         // Both rounded up
         let batches = countWhole (corners + chunk - 1L) chunk * countWhole (instances + group - 1L) group
         if instances > 1L && batches > MaxSplitBatches then 0L else group
+
+// --- kept geometry ---------------------------------------------------------------
+// The packed vertices and indices of static indexed draws stay in buffers of their own, which are
+// written once and whole, by the batch that creates them. Programs.fs has the table of these and
+// knows which one has the geometry of a draw. Keeping geometry is optional: a draw that has no room
+// for a buffer more than the shared one puts its geometry there, like all others.
+
+/// The cache slot for new geometry: a free one, or else the one unused for longest, but none that
+/// pending draws use. -1 if they use all.
+let findGeometrySlot (e: int64) (lease: int64) : int64 =
+    let busy = get e BLeases
+    let mutable best = -1L
+    let mutable oldest = 0L
+    let mutable i = 0L
+    while i < Programs.GeometrySlots do
+        if bit busy i = 0L then
+            let entry = Programs.geometryAt lease i
+            let age = if get entry GeometryHandle = 0L then -1L else get entry GeometryAge
+            if best < 0L || age < oldest then
+                best <- i
+                oldest <- age
+        i <- i + 1L
+    best
+
+/// Replace what a cache slot has with the packet's geometry, `bytes` in all. Pending draws do not use
+/// the slot, and the grant has room. writeGeometry fills the buffer.
+let createGeometry (e: int64) (p: int64) (lease: int64) (slot: int64) (bytes: int64) : unit =
+    let entry = Programs.geometryAt lease slot
+    let old = get entry GeometryHandle
+    if old <> 0L then
+        handleCommand e 0x0002 old // DestroyBuffer
+        put entry GeometryHandle 0L
+    let buffer = newHandle e
+    handleCommand e 0x0001 buffer // CreateBuffer
+    emit64 e bytes
+    emit32 e 14L // CopyDst ||| Vertex ||| Index; the transport keeps no buffer with Uniform
+    emit32 e 0L
+    let cold = get e BColdBytes + bytes
+    let count = get e BColdCount
+    let target = get e EGrant + GrantCapacity - cold
+    let vertexBytes = get p PVertexBytes
+    move target (get p PVertices) vertexBytes
+    move (target + vertexBytes) (get p PIndices) (bytes - vertexBytes)
+    put e (BColdHandles + count * 8L) buffer
+    put e (BColdSizes + count * 8L) bytes
+    put e BColdBytes cold
+    put e BColdCount (count + 1L)
+    Programs.commitGeometry lease slot buffer
+
+/// The buffer with the packet's geometry, for the next draw of the open batch: that of the cache slot
+/// `hit`, or a new one if this is -1. The first use in a batch is charged to it, `pages` in bytes.
+let useGeometry (e: int64) (p: int64) (lease: int64) (hit: int64) (bytes: int64) (pages: int64) : int64 =
+    let slot = if hit >= 0L then hit else findGeometrySlot e lease
+    if hit < 0L then createGeometry e p lease slot bytes
+    let used = get e BLeases
+    if bit used slot = 0L then
+        put e BLeases (used ||| (1L <<< int slot))
+        put e BHeadroom (get e BHeadroom - pages)
+        put e BSlots (get e BSlots + 1L)
+    let entry = Programs.geometryAt lease slot
+    let clock = get e EGeometryClock + 1L
+    put e EGeometryClock clock
+    put entry GeometryAge clock
+    get entry GeometryHandle
+
+/// Draw a packet that fits one batch, whose pipeline is prepared. In order of preference: join the
+/// pending draws with kept geometry, join them without, or start a batch, with kept geometry if that
+/// fits. So no draw starts a batch just to use kept geometry, but the slot and the pages charged for
+/// it leave less room for later changes of resources. `same` and `budget` are as in drawPacket.
+let placePacket (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources: int64) (budget: int64)
+                (same: bool) : int =
+    let lease = get p PLeaseState
+    if lease <> 0L then put e EGeometry lease
+    // Preparing may have retired the geometry. Then this packs it again and returns -1.
+    let hit = if lease = 0L then -1L else Programs.geometryHit lease
+    let bytes = streamBytes p + get p PIndexCount * 4L
+    let pages = alignUp bytes PageBytes
+    // Charge other views or samplers as if the batch had none of their textures yet.
+    let headroom = if same then get e BHeadroom else get e BHeadroom - (UploadCapacity - budget)
+    let slots = if same then get e BSlots else get e BSlots + countBits (resources &&& SamplerBits)
+    let matches =
+        get e BOpen <> 0L && (same || slots <= MaxBatchSlots) && batchMatches e depth resources
+    // Is the geometry already charged to the pending draws?
+    let charged = matches && hit >= 0L && bit (get e BLeases) hit <> 0L
+    let available = matches && lease <> 0L && (hit >= 0L || findGeometrySlot e lease >= 0L)
+    let joinsKept =
+        available && (charged || slots + 1L <= MaxBatchSlots) &&
+        batchFits e p inputs 0L (if hit >= 0L then 0L else bytes) (if charged then headroom else headroom - pages)
+    let joins = joinsKept || (matches && batchFits e p inputs bytes 0L headroom)
+    let kept =
+        if joins then joinsKept
+        else
+            lease <> 0L && firstSlots resources + 1L <= MaxBatchSlots &&
+            projectBytes 0L inputs 0L 0L <= least (GrantCapacity - bytes) (budget - pages)
+    // After a hit the packet has no data yet.
+    let packed = if kept || hit < 0L then Ok else Programs.packIndexed lease
+    if packed < 0 then packed
+    else
+        if joins && not same then switchResources e budget headroom slots
+        let ready = if joins then Ok else nextBatch e depth resources budget
+        if ready >= 0 then
+            let buffer = if kept then useGeometry e p lease hit bytes pages else 0L
+            appendDraw e p inputs 0L 0L 0L (get p PInstanceCount) buffer
+        ready
+
+/// Draw a packet in chunks, which look up its indices and so need its data even after a hit.
+let splitPacket (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources: int64) (budget: int64)
+                (chunk: int64) (group: int64) : int =
+    let lease = get p PLeaseState
+    let packed = if lease <> 0L && Programs.geometryHit lease >= 0L then Programs.packIndexed lease else Ok
+    if packed < 0 then packed else drawChunks e p inputs depth resources budget chunk group
 
 /// Add a valid packet to the pending draws, with the prepared targets, textures, viewport and clip.
 /// If it cannot join them, send them first. `alpha` is an alphaKey, or 0 for a clear. A packet
@@ -1565,17 +1779,8 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
     else
         let prepared = preparePrograms e p renderState usesDepth alpha inputs
         if prepared < 0 then prepared
-        elif not whole then drawChunks e p inputs depth resources budget chunk group
-        else
-            // Charge other views or samplers as if the batch had none of their textures yet.
-            let headroom = if same then get e BHeadroom else get e BHeadroom - (UploadCapacity - budget)
-            let slots = if same then 0L else get e BSlots + countBits samplers
-            let joins =
-                get e BOpen <> 0L && slots <= MaxBatchSlots && batchMatches e depth resources && batchFits e p inputs headroom
-            if joins && not same then switchResources e budget headroom slots
-            let ready = if joins then Ok else nextBatch e depth resources budget
-            if ready >= 0 then appendDraw e p inputs 0L 0L 0L (get p PInstanceCount)
-            ready
+        elif not whole then splitPacket e p inputs depth resources budget chunk group
+        else placePacket e p inputs depth resources budget same
 
 /// The inputs key of a programmable packet, or -1 if the packet is invalid.
 let packetInputs (p: int64) : int64 =
@@ -2029,6 +2234,18 @@ let destroyTargets (e: int64) : unit =
     put e EWidth 0L
     put e EHeight 0L
 
+/// Destroy all kept geometry, which frees its cache slots.
+let destroyGeometry (e: int64) : unit =
+    let geometry = get e EGeometry
+    let mutable i = 0L
+    while geometry <> 0L && i < Programs.GeometrySlots do
+        let entry = Programs.geometryAt geometry i
+        let handle = get entry GeometryHandle
+        if handle <> 0L then
+            handleCommand e 0x0002 handle // DestroyBuffer
+            put entry GeometryHandle 0L
+        i <- i + 1L
+
 /// Replace the default targets. Their contents start out as black, the far plane and stencil
 /// zero. `depthFormat` is a D3DFORMAT, or 0 for no depth.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreReset")>]
@@ -2040,6 +2257,7 @@ let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) :
     else
         start e
         put e EPassSecond 0L
+        destroyGeometry e
         destroyTargets e
         createTexture e EColor EColorView width height 2L 19L // BGRA8Unorm; CopySrc ||| CopyDst ||| RenderAttachment
         write32 (e + EDepthFormat) depthFormat
@@ -2070,6 +2288,7 @@ let enginePresent (e: int64) : int =
 let engineShutdown (e: int64) : int =
     flushBatch e |> ignore
     start e
+    destroyGeometry e
     destroyTargets e
     destroyField e 0x0009 ENullView
     destroyField e 0x0006 ENullTexture

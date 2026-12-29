@@ -41,6 +41,18 @@ static const IID *const iids[] = {
     &IID_IDirect3DVertexDeclaration9, &IID_IDirect3DQuery9
 };
 
+// Packed geometry that Engine.fs keeps in a buffer of its own, and all that its contents depend on:
+// arguments of the draw, and buffers by table offset and version. There are no pointers.
+enum { GeometrySlots = 8 };
+struct Geometry {
+    int64_t handle, age; // Written by Engine.fs. The entry is free if handle is 0.
+    int64_t vertexCount, indexCount;
+    // The key, up to the last input used
+    int64_t type, base, low, vertices, start, count; // As in State.drawType .. drawCount
+    int64_t inputCount, indexBuffer, indexVersion, indexFormat;
+    struct { int64_t buffer, version, offset, stride, type; } inputs[16];
+};
+
 // Everything Programs.fs keeps between calls. Its field literals are these offsets.
 static struct State {
     const void *vtables[4];
@@ -69,7 +81,11 @@ static struct State {
     uint32_t frequencies[MaxStreams]; // D3d9ProgramReset sets these to 1.
     int64_t instanceMask, instanceInputs, instanceCount;
     int64_t divisors[16];
+    int64_t geometryHit; // The entry of geometry that the last draw matches, or -1
+    // D3d9ProgramReset leaves these alone: Engine.fs has to retire the handles.
+    struct Geometry geometry[GeometrySlots], candidate; // candidate has the key of the last draw.
 } state = {
+    .geometryHit = -1,
     .frequencies = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
     .vtables = {&vertexMethods, &pixelMethods, &declarationMethods, &queryMethods}, .iids = iids,
     .objects = objects, .arena = arena, .vertices = vertices, .vertexCapacity = sizeof vertices,
@@ -119,7 +135,23 @@ AT(struct State, instanceMask, 9800);
 AT(struct State, instanceInputs, 9808);
 AT(struct State, instanceCount, 9816);
 AT(struct State, divisors, 9824);
-_Static_assert(sizeof(struct State) == 9952, "state");
+AT(struct State, geometryHit, 9952);
+AT(struct State, geometry, 9960);
+AT(struct State, candidate, 15976);
+_Static_assert(sizeof(struct State) == 16728, "state");
+AT(struct Geometry, age, 8);
+AT(struct Geometry, vertexCount, 16);
+AT(struct Geometry, indexCount, 24);
+AT(struct Geometry, type, 32);
+AT(struct Geometry, count, 72);
+AT(struct Geometry, inputCount, 80);
+AT(struct Geometry, indexBuffer, 88);
+AT(struct Geometry, indexVersion, 96);
+AT(struct Geometry, indexFormat, 104);
+AT(struct Geometry, inputs, 112);
+_Static_assert(sizeof(struct Geometry) == 752, "geometry");
+_Static_assert(offsetof(struct State, drawCount) - offsetof(struct State, drawType) ==
+               offsetof(struct Geometry, count) - offsetof(struct Geometry, type), "draw arguments");
 _Static_assert(PackSlots == 65536, "packing tables");
 AT(D3DVERTEXELEMENT9, Offset, 2);
 AT(D3DVERTEXELEMENT9, Type, 4);
@@ -132,7 +164,8 @@ AT(struct ProgramPacket, indices, 120);
 AT(struct ProgramPacket, indexCount, 128);
 AT(struct ProgramPacket, instanceMask, 136);
 AT(struct ProgramPacket, instanceCount, 144);
-_Static_assert(sizeof(struct ProgramPacket) == 152, "packet");
+AT(struct ProgramPacket, leaseState, 152);
+_Static_assert(sizeof(struct ProgramPacket) == 160, "packet");
 
 #define P(pointer) ((int64_t)(uintptr_t)(pointer))
 #define U(value) ((int64_t)(uint32_t)(value))

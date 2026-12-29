@@ -111,8 +111,8 @@ let PConstantsPI = 9312L
 let PConstantsVB = 9568L
 [<Literal>]
 let PConstantsPB = 9632L
-/// The end of the constants, which programReset clears. What follows, except for PFrequencies,
-/// describes the draw being packed, and its tables.
+/// The end of the constants, which programReset clears. What follows, except for PFrequencies
+/// and PGeometry, describes the draw being packed, and its tables.
 [<Literal>]
 let PStateBytes = 9696L
 /// u32[PackSlots]: the packed vertex of each corner
@@ -142,6 +142,54 @@ let PInstanceCount = 9816L
 /// i64[16]: how many instances share a record, for each input that advances per instance
 [<Literal>]
 let PDivisors = 9824L
+/// The entry of PGeometry that the last draw matched, or -1
+[<Literal>]
+let PGeometryHit = 9952L
+/// struct Geometry[GeometrySlots]: packed geometry that Engine.fs keeps
+[<Literal>]
+let PGeometry = 9960L
+/// struct Geometry: the key of the draw being packed
+[<Literal>]
+let PCandidate = 15976L
+
+[<Literal>]
+let GeometrySlots = 8L
+
+// --- struct Geometry. Engine.fs writes the first two fields: a handle, 0 for a free entry, and an age.
+
+[<Literal>]
+let GeometryBytes = 752L
+[<Literal>]
+let GeometryVertexCount = 16L
+[<Literal>]
+let GeometryIndexCount = 24L
+/// The key starts with a copy of PDrawType .. PDrawCount, and ends with the last input used.
+[<Literal>]
+let GeometryKey = 32L
+[<Literal>]
+let GeometryDrawBytes = 48L
+[<Literal>]
+let GeometryInputCount = 80L
+/// Buffers are named by their offset in the table of D3d9.fs.
+[<Literal>]
+let GeometryIndexBuffer = 88L
+[<Literal>]
+let GeometryIndexVersion = 96L
+[<Literal>]
+let GeometryIndexFormat = 104L
+/// 16 x { buffer, version, offset, stride, type }
+[<Literal>]
+let GeometryInputs = 112L
+[<Literal>]
+let GeometryInputBytes = 40L
+[<Literal>]
+let InputVersion = 8L
+[<Literal>]
+let InputOffset = 16L
+[<Literal>]
+let InputStride = 24L
+[<Literal>]
+let InputType = 32L
 
 /// Bits 30 and 31 of a stream frequency: D3DSTREAMSOURCE_INDEXEDDATA and _INSTANCEDATA
 [<Literal>]
@@ -1420,8 +1468,12 @@ let fetchElement (kind: int64) (src: int64) (dst: int64) : unit =
             (if i < channels then fetchChannel kind src i elif i = 3L then One32 else 0L)
         i <- i + 1L
 
-/// Locate the element's data. `extent` is the readable size of application memory.
-let resolveElement (p: int64) (s: int64) (element: int64) (source: int64) (extent: int64) : int =
+/// The key of the i-th input of the draw being packed
+let candidateInput (p: int64) (i: int64) : int64 = p + PCandidate + GeometryInputs + i * GeometryInputBytes
+
+/// Locate the element's data. `extent` is the readable size of application memory. For data in a
+/// buffer, `key` receives what identifies it.
+let resolveElement (p: int64) (s: int64) (element: int64) (source: int64) (key: int64) (extent: int64) : int =
     let stream = elementStream element
     let offset = elementOffset element
     let kind = elementType element
@@ -1446,6 +1498,13 @@ let resolveElement (p: int64) (s: int64) (element: int64) (source: int64) (exten
             put source SourceStride stride
             put source SourceRoom room
             put source SourceType kind
+            if buffer <> 0L then
+                // The version also covers the buffer's length, and so SourceRoom.
+                put key 0L (buffer - get s Buffers)
+                put key InputVersion (get buffer BufferVersion)
+                put key InputOffset (start + offset)
+                put key InputStride stride
+                put key InputType kind
             Ok
 
 /// The number of instances that the frequency of stream 0 asks for, or 0 if it is not valid for the
@@ -1481,13 +1540,15 @@ let resolveInputs (p: int64) (s: int64) (shader: int64) (extent: int64) : int =
                 write32 (p + PLocations + (inputs + instanceInputs) * 4L) n
                 // drawInstances has checked the frequency of stream 0, which is always per vertex.
                 if stream = 0L || frequency = 1L then
-                    result <- resolveElement p s element (p + PSources + inputs * SourceBytes) extent
+                    result <-
+                        resolveElement p s element (p + PSources + inputs * SourceBytes) (candidateInput p inputs) extent
                     inputs <- inputs + 1L
                 // Data per instance needs a stream 0 that says how many instances there are.
                 elif (frequency >>> 30) <> FrequencyInstance || (frequency &&& FrequencyValue) = 0L ||
                      read32 (p + PFrequencies) = 1L then result <- InvalidCall
                 else
-                    result <- resolveElement p s element (instanceSource p instanceInputs) extent
+                    // Instanced draws are never kept, so the next input can overwrite this key.
+                    result <- resolveElement p s element (instanceSource p instanceInputs) (candidateInput p inputs) extent
                     put p (PDivisors + instanceInputs * 8L) (frequency &&& FrequencyValue)
                     instanceInputs <- instanceInputs + 1L
                     instanceMask <- instanceMask ||| (1L <<< int n)
@@ -1585,6 +1646,82 @@ let packIndexed (p: int64) : int =
     put p PPackedIndexCount (if get p PPackedVertexCount = corners then 0L else corners)
     accept valid
 
+// --- kept geometry -------------------------------------------------------------------------------
+// Engine.fs can keep the packed vertices and indices of a draw in a buffer of its own. A later draw
+// with an equal key packs to the same bytes, and has passed the same checks of indices and sources.
+
+/// An entry of PGeometry: its handle is at 0 and its age at 8.
+let geometryAt (p: int64) (index: int64) : int64 = p + PGeometry + index * GeometryBytes
+
+/// Complete the key of a draw whose inputs and indices are resolved, and so not locked. False if
+/// its geometry is not worth keeping, or not covered by the key: it must be indexed, come from
+/// buffers that are not DYNAMIC, and have no instancing.
+let captureGeometry (p: int64) (s: int64) : bool =
+    if get p PDrawIndexed = 0L || get p PDrawData <> 0L || read32 (p + PFrequencies) <> 1L ||
+       get p PInstanceInputs <> 0L then false
+    else
+        let candidate = p + PCandidate
+        let buffers = get s Buffers
+        let indices = get s Indices
+        let inputs = get p PInputCount
+        let mutable immutable = (get indices BufferUsage &&& 0x200L) = 0L
+        let mutable i = 0L
+        while immutable && i < inputs do
+            immutable <- (get (buffers + get (candidateInput p i) 0L) BufferUsage &&& 0x200L) = 0L
+            i <- i + 1L
+        if immutable then
+            move (candidate + GeometryKey) (p + PDrawType) GeometryDrawBytes
+            put candidate GeometryInputCount inputs
+            put candidate GeometryIndexBuffer (indices - buffers)
+            put candidate GeometryIndexVersion (get indices BufferVersion)
+            put candidate GeometryIndexFormat (get indices BufferFormat)
+        immutable
+
+/// The end of the candidate's key, as an offset in struct Geometry
+let candidateEnd (p: int64) : int64 =
+    GeometryInputs + get (p + PCandidate) GeometryInputCount * GeometryInputBytes
+
+/// Does an entry have the candidate's key? The input counts are compared before any input.
+let sameGeometry (p: int64) (entry: int64) : bool =
+    let candidate = p + PCandidate
+    let finish = candidateEnd p
+    let mutable field = GeometryKey
+    while field < finish && get entry field = get candidate field do
+        field <- field + 8L
+    field >= finish
+
+/// Look for the candidate among the kept geometry, and pack it only if it is not there.
+let packKept (p: int64) : int =
+    let mutable i = 0L
+    while i < GeometrySlots && (get (geometryAt p i) 0L = 0L || not (sameGeometry p (geometryAt p i))) do
+        i <- i + 1L
+    if i = GeometrySlots then packIndexed p
+    else
+        put p PGeometryHit i
+        put p PPackedVertexCount (get (geometryAt p i) GeometryVertexCount)
+        put p PPackedIndexCount (get (geometryAt p i) GeometryIndexCount)
+        Ok
+
+/// For Engine.fs, during a draw with a leaseState: the entry that has its geometry, or -1. After -1
+/// the packed vertices and indices are there. If the entry was retired since the draw matched it,
+/// that takes packing them now.
+let geometryHit (p: int64) : int64 =
+    let hit = get p PGeometryHit
+    if hit >= 0L && get (geometryAt p hit) 0L = 0L then
+        put p PGeometryHit (-1L)
+        packIndexed p |> ignore // It succeeded when the entry was made.
+    get p PGeometryHit
+
+/// For Engine.fs, during a draw with a leaseState: `handle` now has its geometry. The caller has
+/// retired what the entry held, and sets its age.
+let commitGeometry (p: int64) (index: int64) (handle: int64) : unit =
+    let entry = geometryAt p index
+    move (entry + GeometryKey) (p + PCandidate + GeometryKey) (candidateEnd p - GeometryKey)
+    put entry GeometryVertexCount (get p PPackedVertexCount)
+    put entry GeometryIndexCount (get p PPackedIndexCount)
+    put entry 0L handle
+    put p PGeometryHit index
+
 /// Write a triangle list without indices to PVertices as it is.
 let packTriangles (p: int64) : int =
     let kind = get p PDrawType
@@ -1645,8 +1782,8 @@ let packInstances (p: int64) : int =
         i <- i + 1L
     accept valid
 
-/// struct ProgramPacket
-let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int64) : unit =
+/// struct ProgramPacket. `kept` tells whether captureGeometry accepted the draw.
+let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int64) (kept: bool) : unit =
     let arena = get p PArena
     let vertices = get p PPackedVertexCount
     let indices = get p PPackedIndexCount
@@ -1670,10 +1807,38 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 128L indices
     put out 136L (get p PInstanceMask)
     put out 144L (get p PInstanceCount)
+    put out 152L (if kept then p else 0L)
+
+/// Does the vs_3_0 shader declare every varying component that the ps_3_0 shader does, and do the
+/// two pack them alike? The numbers of the registers may differ, but semantics that share one in
+/// either shader must share one in the other. Semantics that only the vertex shader has are ignored.
+let varyingsMatch (vertexShader: int64) (pixelShader: int64) : bool =
+    let required = get pixelShader OOutputs &&& VaryingFields
+    let outputs = get vertexShader OInputs
+    let inputs = get pixelShader OInputs
+    if (required &&& get vertexShader OOutputs) <> required then false
+    elif ((outputs ||| inputs) &&& PackedVaryings) = 0L then true
+    else
+        // By register, in four bits: one more than its counterpart in the other shader, or 0
+        let mutable toInput = 0L
+        let mutable toOutput = 0L
+        let mutable matched = true
+        let mutable slot = 0L
+        while matched && slot < VaryingSlots do
+            if varyingField required slot <> 0L then
+                let output = varyingField outputs slot
+                let input = varyingField inputs slot
+                let knownInput = (toInput >>> int (output * 4L)) &&& 15L
+                let knownOutput = (toOutput >>> int (input * 4L)) &&& 15L
+                if knownInput = 0L && knownOutput = 0L then
+                    toInput <- toInput ||| ((input + 1L) <<< int (output * 4L))
+                    toOutput <- toOutput ||| ((output + 1L) <<< int (input * 4L))
+                elif knownInput <> input + 1L || knownOutput <> output + 1L then matched <- false
+            slot <- slot + 1L
+        matched
 
 /// Can the shaders form a pipeline? Their shader models must agree. In model 2, the vertex shader
-/// must write every t and v register that the pixel shader declares. Model 3 varyings are left to
-/// the renderer.
+/// must write every t and v register that the pixel shader declares. Model 3 links by semantic.
 let shadersMatch (p: int64) (vertexShader: int64) (pixelShader: int64) : bool =
     let arena = get p PArena
     let vertexVersion = read32 (arena + get vertexShader OOffset)
@@ -1729,15 +1894,18 @@ let programDraw (p: int64) (s: int64) : int =
             let pixelReady =
                 if vertexReady <> Ok then vertexReady
                 else specialize p pixelShader (p + PConstantsPI) (p + PConstantsPB)
+            put p PGeometryHit (-1L)
+            let kept = pixelReady = Ok && captureGeometry p s
             let vertices =
                 if pixelReady <> Ok then pixelReady
+                elif kept then packKept p
                 // Strips and fans share vertices even without indices.
                 elif indexed || kind <> 4L then packIndexed p
                 else packTriangles p
             let packed = if vertices <> Ok then vertices else packInstances p
             if packed <> Ok then packed
             else
-                writePacket p out vertexShader pixelShader
+                writePacket p out vertexShader pixelShader kept
                 // Direct3D leaves stream 0, and the indices if used, unset after a UP draw.
                 if data <> 0L then
                     setStream s 0L 0L 0L 0L |> ignore

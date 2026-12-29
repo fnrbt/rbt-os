@@ -83,7 +83,7 @@ static _Alignas(16) uint32_t frame[FrameBytes / 4];
 
 static struct Buffer {
     const void *vtable;
-    int64_t refs, bound, kind, offset, length, usage, format, pool, locks, live, reserved;
+    int64_t refs, bound, kind, offset, length, usage, format, pool, locks, live, version;
 } buffers[MaxBuffers];
 
 #ifdef D3D9_ENGINE
@@ -251,6 +251,7 @@ static struct State {
 _Static_assert(sizeof(struct Buffer) == 96, "buffers");
 AT(struct Buffer, offset, 32);
 AT(struct Buffer, live, 80);
+AT(struct Buffer, version, 88);
 AT(struct State, frame, 64);
 AT(struct State, arena, 72);
 AT(struct State, buffers, 80);
