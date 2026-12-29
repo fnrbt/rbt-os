@@ -17,6 +17,8 @@
  * cow_control.h has locks, notifications, oplocks and file system controls, and
  * cow_private.h the kernel's own files. */
 
+#include "cow_lease.h"
+
 extern LONG64 RbtCall(ULONG);
 
 /* True only for a file object of these drives which has not been cleaned up. */
@@ -32,18 +34,20 @@ extern BOOLEAN RbtCowFile(PFILE_OBJECT);
 #define COW_WINDOW ((PUCHAR)(ULONG_PTR)0x8000200000ULL)
 #define COW_WORD(at) (*(volatile LONG *)(COW_WINDOW + (at)))
 #define COW_WINDOW_MAGIC 0x3252544eu
-#define COW_WINDOW_VERSION 1
+/* 2: one call is one transaction. An authority of version 1 could commit only the
+ * start of a large write, and none of its windows has room for the largest. */
+#define COW_WINDOW_VERSION 2
+#define COW_TRANSFER_MAX 0x200000u /* 2 MiB: most file data in one call, and so in one IRP. */
 #define COW_WINDOW_MIN 0x20000u
-#define COW_WINDOW_MAX 0x200000u
+#define COW_WINDOW_MAX (COW_BULK + COW_TRANSFER_MAX) /* Any other size is a power of two. */
 #define COW_SUBMIT_TAIL 64
 #define COW_COMPLETE_TAIL 192
 #define COW_COMPLETE_HEAD 256
 #define COW_SUBMIT_RING 4096
 #define COW_COMPLETE_RING 8192
-#define COW_BULK 12288
+#define COW_BULK 12288u
 #define COW_ENTRIES 32u
-#define COW_BULK_PAGES ((COW_WINDOW_MAX - COW_BULK) / PAGE_SIZE)
-#define COW_TRANSFER_PAGES 256u /* 1 MiB: most file data in one call. */
+#define COW_BULK_PAGES (COW_TRANSFER_MAX / PAGE_SIZE)
 
 #define COW_UNIT 4096 /* The authority's allocation unit. */
 #define COW_SECTOR 512
@@ -184,14 +188,14 @@ static volatile LONG cow_state;
 
 static struct {
     KSPIN_LOCK Lock;  /* Covers everything below, and the ring entries. */
+    KGUARDED_MUTEX Gate; /* Held while taking a lease, and so while waiting for room. */
     KEVENT Room;      /* Set when a lease ends. */
     ULONG Posted;     /* This side's index in each ring. The copies in the */
     ULONG Reaped;     /* window are only written. */
     ULONG Pages;      /* In the bulk area. */
     ULONG64 Calls;
     BOOLEAN Dead;     /* The authority has gone, for good. */
-    RTL_BITMAP Slots, Bulk; /* Set bits are leased. */
-    ULONG SlotBits[1], BulkBits[(COW_BULK_PAGES + 31) / 32];
+    COW_LEASE_WORD Slots[COW_LEASE_WORDS(COW_ENTRIES)], Bulk[COW_LEASE_WORDS(COW_BULK_PAGES)];
     struct {
         ULONG64 Cookie;
         volatile BOOLEAN Done;
@@ -207,15 +211,15 @@ static BOOLEAN cow_prepare(VOID)
 {
     ULONG bytes = (ULONG)COW_WORD(16);
     if ((ULONG)COW_WORD(0) != COW_WINDOW_MAGIC || COW_WORD(4) != COW_WINDOW_VERSION ||
-        (ULONG)COW_WORD(8) != COW_ENTRIES || COW_WORD(12) != COW_BULK ||
-        bytes < COW_WINDOW_MIN || bytes > COW_WINDOW_MAX || (bytes & (bytes - 1))) return FALSE;
+        (ULONG)COW_WORD(8) != COW_ENTRIES || (ULONG)COW_WORD(12) != COW_BULK) return FALSE;
+    if (bytes != COW_WINDOW_MAX &&
+        (bytes < COW_WINDOW_MIN || bytes > COW_TRANSFER_MAX || (bytes & (bytes - 1)))) return FALSE;
     cow.Pages = (bytes - COW_BULK) / PAGE_SIZE;
     KeInitializeSpinLock(&cow.Lock);
+    KeInitializeGuardedMutex(&cow.Gate);
     KeInitializeEvent(&cow.Room, NotificationEvent, FALSE);
-    RtlInitializeBitMap(&cow.Slots, cow.SlotBits, COW_ENTRIES);
-    RtlInitializeBitMap(&cow.Bulk, cow.BulkBits, cow.Pages);
-    RtlClearAllBits(&cow.Slots);
-    RtlClearAllBits(&cow.Bulk);
+    RtlZeroMemory(cow.Slots, sizeof(cow.Slots));
+    RtlZeroMemory(cow.Bulk, sizeof(cow.Bulk));
     return TRUE;
 }
 
@@ -253,36 +257,41 @@ static VOID cow_request(COW_HEAD *head, ULONG op, const COW_OPEN *open)
     head->Request.Volume = open->Volume;
 }
 
-/* Wait for a slot and enough of the bulk area. A thread has at most one lease,
- * taken whole, and needs nothing else to end it, so this cannot deadlock. The
- * critical region keeps a thread from being suspended while others wait for it. */
+/* Wait for a slot and enough of the bulk area, which must have this many pages at
+ * all. A thread has at most one lease, taken whole, and needs nothing else to end it,
+ * so this cannot deadlock. A lease of the whole area needs every other to have ended:
+ * the gate keeps later threads from taking what the first one waits for. The critical
+ * region keeps a thread from being suspended while others wait for it. */
 static VOID cow_lease(COW_LEASE *lease, ULONG pages)
 {
     KIRQL irql;
+    ASSERT(pages && pages <= cow.Pages);
     lease->Pages = pages;
     FsRtlEnterFileSystem();
+    KeAcquireGuardedMutex(&cow.Gate);
     for (;;) {
         KeAcquireSpinLock(&cow.Lock, &irql);
-        lease->First = RtlFindClearBitsAndSet(&cow.Bulk, pages, 0);
-        lease->Slot = lease->First == MAXULONG ? MAXULONG : RtlFindClearBitsAndSet(&cow.Slots, 1, 0);
-        BOOLEAN leased = lease->Slot != MAXULONG;
+        lease->First = cow_lease_take(cow.Bulk, cow.Pages, pages);
+        lease->Slot = lease->First == COW_LEASE_NONE ? COW_LEASE_NONE : cow_lease_take(cow.Slots, COW_ENTRIES, 1);
+        BOOLEAN leased = lease->Slot != COW_LEASE_NONE;
         if (!leased) {
-            if (lease->First != MAXULONG) RtlClearBits(&cow.Bulk, lease->First, pages);
+            if (lease->First != COW_LEASE_NONE) cow_lease_release(cow.Bulk, lease->First, pages);
             /* Whatever ends a lease from here on sets it again. */
             KeClearEvent(&cow.Room);
         }
         KeReleaseSpinLock(&cow.Lock, irql);
-        if (leased) return;
+        if (leased) break;
         KeWaitForSingleObject(&cow.Room, Executive, KernelMode, FALSE, NULL);
     }
+    KeReleaseGuardedMutex(&cow.Gate);
 }
 
 static VOID cow_return(const COW_LEASE *lease)
 {
     KIRQL irql;
     KeAcquireSpinLock(&cow.Lock, &irql);
-    RtlClearBits(&cow.Slots, lease->Slot, 1);
-    RtlClearBits(&cow.Bulk, lease->First, lease->Pages);
+    cow_lease_release(cow.Slots, lease->Slot, 1);
+    cow_lease_release(cow.Bulk, lease->First, lease->Pages);
     KeReleaseSpinLock(&cow.Lock, irql);
     KeSetEvent(&cow.Room, IO_NO_INCREMENT, FALSE);
     FsRtlExitFileSystem();
@@ -339,10 +348,19 @@ static NTSTATUS cow_verdict(ULONG op, const COW_REPLY *reply)
     return STATUS_DRIVER_INTERNAL_ERROR;
 }
 
+/* The I/O manager can cancel an IRP at any time. `ending` is for a caller without one,
+ * whose request is pointless once its thread is ending. Cleanup and the memory manager
+ * have neither: their requests must go on even then. */
+static BOOLEAN cow_cancelled(PIRP irp, BOOLEAN ending)
+{
+    return (irp && *(volatile BOOLEAN *)&irp->Cancel) || (ending && PsIsThreadTerminating(PsGetCurrentThread()));
+}
+
 /* Send a request, whose payload is already in the leased pages, and replace it
  * with its reply. The reply's payload is then in the same pages, and its lengths
- * are within capacity, or zero after a failure here. */
-static NTSTATUS cow_call(const COW_LEASE *lease, COW_HEAD *head, ULONG capacity)
+ * are within capacity, or zero after a failure here. The request can be cancelled, as
+ * cow_cancelled says, until it is posted. After that only the reply counts. */
+static NTSTATUS cow_post(const COW_LEASE *lease, COW_HEAD *head, ULONG capacity, PIRP irp, BOOLEAN ending)
 {
     const COW_REPLY *reply = &head->Reply;
     const ULONG op = head->Request.Op;
@@ -353,7 +371,8 @@ static NTSTATUS cow_call(const COW_LEASE *lease, COW_HEAD *head, ULONG capacity)
     head->Request.Bulk = COW_BULK + lease->First * PAGE_SIZE;
     head->Request.BulkBytes = capacity;
     KeAcquireSpinLock(&cow.Lock, &irql);
-    BOOLEAN posted = !cow.Dead;
+    BOOLEAN cancelled = cow_cancelled(irp, ending);
+    BOOLEAN posted = !cancelled && !cow.Dead;
     if (posted) {
         head->Request.Cookie = ++cow.Calls * COW_ENTRIES + lease->Slot;
         cow.Entries[lease->Slot].Cookie = head->Request.Cookie;
@@ -380,7 +399,7 @@ static NTSTATUS cow_call(const COW_LEASE *lease, COW_HEAD *head, ULONG capacity)
     }
     if (!done) {
         RtlZeroMemory(head, sizeof(*head));
-        return STATUS_IO_DEVICE_ERROR;
+        return cancelled ? STATUS_CANCELLED : STATUS_IO_DEVICE_ERROR;
     }
 
     BOOLEAN valid = reply->Magic == COW_MAGIC && !(reply->NameBytes % sizeof(WCHAR)) &&
@@ -389,6 +408,11 @@ static NTSTATUS cow_call(const COW_LEASE *lease, COW_HEAD *head, ULONG capacity)
     /* Nor is there anything to use in a reply whose own status was replaced. */
     if (!valid || status != (NTSTATUS)reply->Status) RtlZeroMemory(head, sizeof(*head));
     return status;
+}
+
+static NTSTATUS cow_call(const COW_LEASE *lease, COW_HEAD *head, ULONG capacity)
+{
+    return cow_post(lease, head, capacity, NULL, FALSE);
 }
 
 /* Send a request with its payload, and replace both with the reply, in one call.
@@ -482,6 +506,99 @@ static NTSTATUS cow_buffer(PIRP irp, ULONG length, PUCHAR *buffer)
     }
     *buffer = irp->AssociatedIrp.SystemBuffer;
     return *buffer ? STATUS_SUCCESS : STATUS_INVALID_USER_BUFFER;
+}
+
+/* One read or write of file data, in one call and so in one transaction: all of a
+ * write is committed, or none of it. A write's data is resident memory. `access` is the
+ * kind of pin for a paging read, and otherwise the key of the caller's byte range locks.
+ * On success some bytes have moved, fewer than `length` only for a read that met the end
+ * of the file, and `at` is where in the file they are. The caller then has the lease,
+ * with what was read at its start, and must return it. After a failure there is none.
+ * The caller may hold a file's lock, but no other lease. */
+static NTSTATUS cow_transact_leased(const COW_OPEN *open, PIRP irp, BOOLEAN ending, ULONG op, ULONG access,
+                                    BOOLEAN append, LONGLONG offset, const UCHAR *data, ULONG length,
+                                    COW_LEASE *lease, PULONG moved, PLONGLONG at)
+{
+    BOOLEAN write = op == CowWrite;
+    COW_HEAD head;
+    const COW_REPLY *reply = &head.Reply;
+    *moved = 0;
+    /* No lease could ever be this large, and part of the request is no answer. */
+    if (length > cow.Pages * PAGE_SIZE) return STATUS_INSUFFICIENT_RESOURCES;
+
+    cow_request(&head, op, open);
+    head.Request.Access = access;
+    if (!append) head.Request.Offset = offset;
+    if (write) {
+        head.Request.DataBytes = length;
+        head.Request.Flag = append;
+    } else {
+        head.Request.Length = length;
+    }
+
+    cow_lease(lease, BYTES_TO_PAGES(length));
+    /* That may have taken a while. cow_post looks again, after the copy. */
+    NTSTATUS status = cow_cancelled(irp, ending) ? STATUS_CANCELLED : STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) {
+        if (write) RtlCopyMemory(cow_bulk(lease), data, length);
+        status = cow_post(lease, &head, length, irp, ending);
+    }
+    if (NT_SUCCESS(status)) {
+        ULONG count = write ? reply->Information : reply->DataBytes;
+        *at = append ? (LONGLONG)reply->Size - count : offset;
+        if (count > length || reply->NameBytes || *at < 0 || (write && count != length))
+            status = STATUS_DRIVER_INTERNAL_ERROR;
+        else if (!count) status = STATUS_END_OF_FILE;
+        else *moved = count;
+    }
+    if (!NT_SUCCESS(status)) cow_return(lease);
+    return status;
+}
+
+/* The same without the lease: what was read is copied, once, to resident memory. */
+static NTSTATUS cow_transact(const COW_OPEN *open, PIRP irp, ULONG op, ULONG access, BOOLEAN append,
+                             LONGLONG offset, PUCHAR data, ULONG length, PULONG moved, PLONGLONG at)
+{
+    COW_LEASE lease;
+    NTSTATUS status = cow_transact_leased(open, irp, FALSE, op, access, append, offset, data, length, &lease,
+                                          moved, at);
+    if (!NT_SUCCESS(status)) return status;
+    if (op != CowWrite) RtlCopyMemory(data, cow_bulk(&lease), *moved);
+    cow_return(&lease);
+    return status;
+}
+
+/* What a read or write IRP asks for. */
+typedef struct {
+    PUCHAR Buffer;
+    LONGLONG Offset; /* 0 for an append. */
+    ULONG Length, Key;
+    BOOLEAN Write, Append;
+} COW_IO;
+
+/* With a length of 0 there is no buffer, and nothing to do. */
+static NTSTATUS cow_io_begin(const COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack, COW_IO *io)
+{
+    BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
+    io->Write = write;
+    io->Offset = write ? stack->Parameters.Write.ByteOffset.QuadPart : stack->Parameters.Read.ByteOffset.QuadPart;
+    io->Length = write ? stack->Parameters.Write.Length : stack->Parameters.Read.Length;
+    io->Key = write ? stack->Parameters.Write.Key : stack->Parameters.Read.Key;
+    io->Buffer = NULL;
+    if (!(open->Access & (write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA))) return STATUS_ACCESS_DENIED;
+    /* -1 is FILE_WRITE_TO_END_OF_FILE. */
+    io->Append = write && (io->Offset == -1 || !(open->Access & FILE_WRITE_DATA));
+    if (io->Append) io->Offset = 0;
+    if (io->Offset < 0 || io->Offset > MAXLONGLONG - io->Length) return STATUS_INVALID_PARAMETER;
+    return io->Length ? cow_buffer(irp, io->Length, &io->Buffer) : STATUS_SUCCESS;
+}
+
+/* `end` is where in the file the bytes that moved end. */
+static NTSTATUS cow_io_end(PIRP irp, PFILE_OBJECT file, LONGLONG end, ULONG moved)
+{
+    if ((file->Flags & FO_SYNCHRONOUS_IO) && !(irp->Flags & IRP_PAGING_IO)) file->CurrentByteOffset.QuadPart = end;
+    irp->IoStatus.Information = moved;
+    return STATUS_SUCCESS;
 }
 
 #include "cow_control.h"
@@ -638,67 +755,67 @@ static VOID cow_close(PFILE_OBJECT file)
     ExFreePoolWithTag(open, COW_TAG);
 }
 
-/* One call for each 1 MiB, or for each bulk area if that is smaller. The data is
- * copied once, between the I/O manager's buffer and the window. The authority may
- * split a call into several transactions. If a later part fails, report the bytes
- * that did move: the next request will meet the error itself. */
+/* One IRP is one call, whatever its length. One that the window can't hold is refused
+ * whole, with STATUS_INSUFFICIENT_RESOURCES. */
 static NTSTATUS cow_transfer(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
 {
-    PFILE_OBJECT file = stack->FileObject;
-    BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
-    LONGLONG offset = write ? stack->Parameters.Write.ByteOffset.QuadPart : stack->Parameters.Read.ByteOffset.QuadPart;
-    ULONG length = write ? stack->Parameters.Write.Length : stack->Parameters.Read.Length, done = 0;
-    ULONG key = write ? stack->Parameters.Write.Key : stack->Parameters.Read.Key;
-    PUCHAR buffer;
+    COW_IO io;
+    ULONG moved;
+    LONGLONG at;
+    NTSTATUS status = cow_io_begin(open, irp, stack, &io);
+    if (!NT_SUCCESS(status) || !io.Length) return status;
+    status = cow_transact(open, irp, io.Write ? CowWrite : CowRead, io.Key, io.Append, io.Offset, io.Buffer,
+                          io.Length, &moved, &at);
+    return NT_SUCCESS(status) ? cow_io_end(irp, stack->FileObject, at + moved, moved) : status;
+}
 
-    if (!(open->Access & (write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA))) return STATUS_ACCESS_DENIED;
-    /* -1 is FILE_WRITE_TO_END_OF_FILE. */
-    BOOLEAN append = write && (offset == -1 || !(open->Access & FILE_WRITE_DATA));
-    if (append) offset = 0;
-    if (offset < 0 || offset > MAXLONGLONG - length) return STATUS_INVALID_PARAMETER;
-    if (!length) return STATUS_SUCCESS;
-    NTSTATUS status = cow_buffer(irp, length, &buffer);
+/* One attempt at a bulk read, in step with the file's views as in cow_mapped_io. On
+ * success the caller has the lease, which holds the bytes to publish, but no lock. */
+static NTSTATUS cow_read_leased(const COW_OPEN *open, LONGLONG offset, ULONG length, ULONG key, COW_LEASE *lease,
+                                PULONG moved)
+{
+    COW_FILE *node = open->Mapping;
+    COW_SPAN live = {0}, sent = {0};
+    LONGLONG at;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (node) {
+        KeAcquireGuardedMutex(&node->Lock);
+        if (!node->Shadow) { /* Nothing can be dirty. */
+            KeReleaseGuardedMutex(&node->Lock);
+            node = NULL;
+        }
+    }
+    if (node && cow_map_overlap(node, offset, length)) status = cow_map_reserve(node, &live, &sent);
+    if (NT_SUCCESS(status))
+        status = cow_transact_leased(open, NULL, TRUE, CowRead, key, FALSE, offset, NULL, length, lease, moved, &at);
+    if (NT_SUCCESS(status) && live.Base) cow_map_sync(node, FALSE, at, cow_bulk(lease), *moved, &live, &sent);
+    cow_window_close(&sent);
+    cow_window_close(&live);
+    if (node) KeReleaseGuardedMutex(&node->Lock);
+    return status;
+}
+
+NTSTATUS RbtCowReadBulk(PFILE_OBJECT file, LARGE_INTEGER offset, ULONG length, ULONG key,
+                        NTSTATUS (*publish)(PVOID context, const UCHAR *bytes, ULONG actual), PVOID context)
+{
+    COW_LEASE lease;
+    ULONG moved = 0, delay = COW_POLL_FIRST;
+    NTSTATUS status;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (offset.QuadPart < 0 || offset.QuadPart > MAXLONGLONG - length) return STATUS_INVALID_PARAMETER;
+    do {
+        /* The handle may have been closed during the wait. */
+        const COW_OPEN *open = cow_opened(file);
+        if (!open) return STATUS_FILE_CLOSED;
+        status = length ? cow_read_leased(open, offset.QuadPart, length, key, &lease, &moved) : STATUS_SUCCESS;
+    } while (status == STATUS_RETRY && (status = cow_await_break(NULL, &delay)) == STATUS_SUCCESS);
     if (!NT_SUCCESS(status)) return status;
 
-    ULONG limit = min(cow.Pages, COW_TRANSFER_PAGES) * PAGE_SIZE;
-    COW_HEAD head;
-    COW_REQUEST *request = &head.Request;
-    const COW_REPLY *reply = &head.Reply;
-    LONGLONG end = offset;
-    COW_LEASE lease;
-    cow_lease(&lease, BYTES_TO_PAGES(min(length, limit)));
-    PUCHAR bulk = cow_bulk(&lease);
-    while (done < length) {
-        ULONG part = min(length - done, limit);
-        cow_request(&head, write ? CowWrite : CowRead, open);
-        request->Access = key; /* Of the caller's byte range locks. */
-        if (!append) request->Offset = offset + done;
-        if (write) {
-            request->DataBytes = part;
-            request->Flag = append;
-            RtlCopyMemory(bulk, buffer + done, part);
-        } else {
-            request->Length = part;
-        }
-        status = cow_call(&lease, &head, part);
-        if (!NT_SUCCESS(status)) break;
-
-        ULONG moved = write ? reply->Information : reply->DataBytes;
-        if (moved > part || reply->NameBytes || (write && !moved)) {
-            status = STATUS_DRIVER_INTERNAL_ERROR;
-            break;
-        }
-        if (!write) RtlCopyMemory(buffer + done, bulk, moved);
-        done += moved;
-        end = append ? (LONGLONG)reply->Size : offset + done;
-        if (moved < part) break;
-    }
-    cow_return(&lease);
-
-    if (!done) return NT_SUCCESS(status) ? STATUS_END_OF_FILE : status;
-    if ((file->Flags & FO_SYNCHRONOUS_IO) && !(irp->Flags & IRP_PAGING_IO)) file->CurrentByteOffset.QuadPart = end;
-    irp->IoStatus.Information = done;
-    return STATUS_SUCCESS;
+    /* Outside the loop: whatever publish returns, it is not called again. */
+    status = publish(context, length ? cow_bulk(&lease) : NULL, moved);
+    if (length) cow_return(&lease);
+    return NT_SUCCESS(status) ? STATUS_SUCCESS : status;
 }
 
 /* With a payload buffer, it then holds the full path from the volume's root.

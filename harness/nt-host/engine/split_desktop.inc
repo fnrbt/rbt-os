@@ -428,6 +428,20 @@ static BOOLEAN split_extent(ULONG64 va, ULONG64 *start, ULONG64 *end)
     return found;
 }
 
+/* client_range and TRAP_PROBE without RbtFault, and without waiting for the lock: its
+ * holder may itself be waiting for CowFs, whose window the caller may hold. */
+static BOOLEAN split_resident(GUEST *guest, ULONG64 va, SIZE_T size, BOOLEAN write)
+{
+    const ULONG64 end = va + size;
+    PEPROCESS process = PsGetCurrentProcess();
+    if (!size || end <= va || end > MmUserProbeAddress ||
+        !KeTryToAcquireGuardedMutex(&process->AddressCreationLock)) return FALSE;
+    PMMVAD vad = MiLocateAddress((PVOID)va);
+    const BOOLEAN found = vad && (va >> PAGE_SHIFT) >= vad->StartingVpn && ((end - 1) >> PAGE_SHIFT) <= vad->EndingVpn;
+    KeReleaseGuardedMutex(&process->AddressCreationLock);
+    return found && !trap_exec(guest, TRAP_PROBE, va, size, write);
+}
+
 /* KiSwapContextResume counts each time this thread is switched to. */
 static ULONG split_switches(VOID)
 {
@@ -547,6 +561,18 @@ static VOID desktop_trace(ULONG service, NTSTATUS status)
     DbgPrint("[SPLIT] uncaptured svc=%lx status=%08lx\n", service, (ULONG)status);
 }
 
+/* Reports the first few reads, and the first few writes, that policy admitted but
+ * that could not be captured: the status and the length asked for, and nothing
+ * else. Call this before desktop_trace, whose line may end the consumer's run. */
+static VOID desktop_trace_transfer(ULONG service, NTSTATUS status, ULONG length)
+{
+    static ULONG lines[2];
+    const BOOLEAN write = service == SERVICE_WriteFile;
+    if ((!write && service != SERVICE_ReadFile) || lines[write] >= 16) return;
+    ++lines[write];
+    DbgPrint("[SPLIT] uncaptured %s status=%08lx length=%lx\n", write ? "write" : "read", (ULONG)status, length);
+}
+
 /* Reports each refused pair of message and FNID once, whether policy or capture
  * refused it. Neither changes these arguments. */
 static VOID desktop_trace_message(ULONG service, const ULONG64 *args, NTSTATUS status)
@@ -580,6 +606,7 @@ static VOID desktop_trace_window(const CAPTURE *cap, const KTRAP_FRAME *trap, UL
 }
 #else
 #define desktop_trace(service, status) ((VOID)0)
+#define desktop_trace_transfer(service, status, length) ((VOID)0)
 #define desktop_trace_message(service, args, status) ((VOID)0)
 #define desktop_trace_window(cap, trap, result) ((VOID)0)
 #endif
@@ -647,6 +674,7 @@ static NTSTATUS desktop_admit(GUEST *guest, PKTRAP_FRAME trap, ULONG *number, UL
             status = STATUS_ACCESS_DENIED;
         }
         if (status != STATUS_SUCCESS) {
+            desktop_trace_transfer(service, status, (ULONG)original[6]);
             desktop_trace(*number, status);
             return status;
         }
@@ -657,6 +685,7 @@ static NTSTATUS desktop_admit(GUEST *guest, PKTRAP_FRAME trap, ULONG *number, UL
         }
         split_discard(cap);
     }
+    desktop_trace_transfer(service, STATUS_RETRY, (ULONG)original[6]);
     desktop_trace(service, STATUS_RETRY);
     return STATUS_RETRY;
 }
@@ -802,7 +831,7 @@ PVOID NTAPI RbtSplitBegin(PKTRAP_FRAME trap)
         desktop_trace_message(service, args, status);
         return desktop_refusal(guest, asked, status);
     }
-    if (io_service(service)) return desktop_io;
+    if (io_service(split_find(PsGetCurrentThread(), trap), service, args)) return desktop_io;
     if (instead || service == GUI_GdiDeleteObjectApp) {
         /* The admitted call. Nothing has yielded since it was sealed. */
         CAPTURE *cap = split_find(PsGetCurrentThread(), trap);

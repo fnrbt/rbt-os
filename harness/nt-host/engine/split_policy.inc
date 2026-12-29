@@ -398,6 +398,18 @@ static ULONG policy_cow_prefix(PCUNICODE_STRING path)
     return 0;
 }
 
+/* The links that name the CowFs drives, and nothing below them. Win32 opens one to
+ * tell whether a path is the root of a volume, as in GetVolumeInformationW. */
+static BOOLEAN policy_drive_link(PCUNICODE_STRING path)
+{
+    static const PCWSTR links[] = {
+        L"\\??\\W:", L"\\??\\D:", L"\\??\\P:", L"\\DosDevices\\W:", L"\\DosDevices\\D:", L"\\DosDevices\\P:"
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(links); ++i)
+        if (path->Length == wcslen(links[i]) * sizeof(WCHAR) && policy_under(path, links[i])) return TRUE;
+    return FALSE;
+}
+
 /* Drives enforce their own capability grants. The raw disk, the capability
  * control device, pipes and \Device names are not reachable. */
 static BOOLEAN policy_file_path(PCUNICODE_STRING path)
@@ -455,7 +467,7 @@ static BOOLEAN policy_path(POLICY_KIND kind, PCUNICODE_STRING path, ACCESS_MASK 
         if (policy_named_objects(path)) return TRUE;
         return policy_under(path, L"\\KnownDlls") && !(access & ~(DIRECTORY_QUERY | DIRECTORY_TRAVERSE));
     case POLICY_LINK:
-        return policy_under(path, L"\\KnownDlls");
+        return policy_under(path, L"\\KnownDlls") || (access == SYMBOLIC_LINK_QUERY && policy_drive_link(path));
     case POLICY_FILE:
         return policy_file_path(path);
     case POLICY_KEY:
@@ -1004,6 +1016,17 @@ static NTSTATUS policy_map(GUEST *guest, const ULONG64 *args)
  * device and the file's context, never a name. */
 extern BOOLEAN RbtCowFile(PFILE_OBJECT file);
 
+#include "volume.h"
+
+/* Can this file lend its data to a bulk read? Only one on a CowFs volume can, or a
+ * file of the immutable boot volume that was opened for reading. */
+static BOOLEAN policy_bulk_source(PFILE_OBJECT file)
+{
+    const UCHAR *bytes;
+    ULONG count;
+    return RbtCowFile(file) || NT_SUCCESS(RbtImageWindow(file, 0, 0, &bytes, &count));
+}
+
 /* The largest list of extended attributes that W: takes: RBT_EA_MAX in ea.inc. */
 #define POLICY_EA_LIMIT 3968u
 
@@ -1082,33 +1105,18 @@ static NTSTATUS policy_set_ea(GUEST *guest, const ULONG64 *args)
  * asynchronous. It must be on a CowFs volume: no other device is ever asked. */
 #include "split_fsctl.h"
 
-/* Needs any one of these rights, or none if rights is zero. desktop_io judges the
- * object that it references by the same rule. */
-static NTSTATUS policy_io_file(ULONG64 handle, ACCESS_MASK rights)
+/* May the client make this call on the file that args[0] names? fsctl_admit
+ * decides, as it does again for the object that io_reference takes. */
+static NTSTATUS policy_io_file(ULONG service, const ULONG64 *args)
 {
-    ACCESS_MASK granted;
-    NTSTATUS status = policy_cow_handle(handle, STATUS_ACCESS_DENIED, &granted, NULL);
+    PVOID object;
+    OBJECT_HANDLE_INFORMATION information;
+    if (!policy_handle(args[0])) return STATUS_INVALID_HANDLE;
+    NTSTATUS status = ObReferenceObjectByHandle((HANDLE)args[0], 0, IoFileObjectType, UserMode, &object, &information);
     if (!NT_SUCCESS(status)) return status;
-    return !rights || (granted & rights) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
-}
-
-/* The rights for one of the four services, and whether its numbers make sense. */
-static NTSTATUS policy_io_rights(ULONG service, const ULONG64 *args, ACCESS_MASK *rights)
-{
-    switch (service) {
-    case SERVICE_LockFile:
-    case SERVICE_UnlockFile:
-        *rights = FILE_READ_DATA | FILE_WRITE_DATA;
-        return STATUS_SUCCESS;
-    case SERVICE_NotifyChangeDirectoryFile:
-        *rights = FILE_LIST_DIRECTORY;
-        return STATUS_SUCCESS;
-    case SERVICE_FsControlFile:
-        return fsctl_judge((ULONG)args[5], (ULONG)args[7], (ULONG)args[9], rights);
-    default:
-        *rights = 0;
-        return STATUS_ACCESS_DENIED;
-    }
+    status = fsctl_admit(service, args, RbtCowFile(object), information.GrantedAccess);
+    ObDereferenceObject(object);
+    return status;
 }
 
 /* All but NtUnlockFile start with a handle, an event, an APC routine, its context
@@ -1117,12 +1125,8 @@ static NTSTATUS policy_io(GUEST *guest, ULONG service, const ULONG64 *args)
 {
     const BOOLEAN unlock = service == SERVICE_UnlockFile;
     const ULONG64 block = args[unlock ? 1 : 4];
-    ACCESS_MASK rights;
-    NTSTATUS sized = policy_io_rights(service, args, &rights);
-    /* The volume first: about others, the client learns nothing more. */
-    NTSTATUS status = policy_io_file(args[0], rights);
+    NTSTATUS status = policy_io_file(service, args);
     if (!NT_SUCCESS(status)) return status;
-    if (!NT_SUCCESS(sized)) return sized;
     if (!unlock) {
         if (!policy_handle_opt(args[1])) return STATUS_INVALID_HANDLE;
         if (args[2]) return STATUS_NOT_SUPPORTED;
@@ -1148,7 +1152,7 @@ static NTSTATUS policy_io(GUEST *guest, ULONG service, const ULONG64 *args)
  * this file, and returns once all of that has been completed. */
 static NTSTATUS policy_cancel_io(GUEST *guest, const ULONG64 *args)
 {
-    NTSTATUS status = policy_io_file(args[0], 0);
+    NTSTATUS status = policy_io_file(SERVICE_CancelIoFile, args);
     if (!NT_SUCCESS(status)) return status;
     return policy_reach(policy_out(guest, args[1], sizeof(IO_STATUS_BLOCK)));
 }
@@ -1196,17 +1200,21 @@ static POLICY_DEVICE policy_device(const FILE_OBJECT *file)
 
 /* Handle, event, APC routine, APC context and status block of a transfer. An
  * asynchronous one would keep the client's addresses after this check, so the
- * file must be synchronous. */
-static NTSTATUS policy_transfer(GUEST *guest, const ULONG64 *args, POLICY_DEVICE *device)
+ * file must be synchronous. A read or write on a CowFs volume also needs its right
+ * here, before the capture. io_reference asks again. */
+static NTSTATUS policy_transfer(GUEST *guest, ULONG service, const ULONG64 *args, POLICY_DEVICE *device)
 {
     PVOID object;
+    OBJECT_HANDLE_INFORMATION information;
     if (!policy_handle_opt(args[1])) return STATUS_INVALID_HANDLE;
     if (args[2]) return STATUS_NOT_SUPPORTED;
     if (!policy_out(guest, args[4], sizeof(IO_STATUS_BLOCK))) return STATUS_ACCESS_VIOLATION;
-    NTSTATUS status = policy_reference(args[0], IoFileObjectType, &object);
+    if (!policy_handle(args[0])) return STATUS_INVALID_HANDLE;
+    NTSTATUS status = ObReferenceObjectByHandle((HANDLE)args[0], 0, IoFileObjectType, UserMode, &object, &information);
     if (!NT_SUCCESS(status)) return status;
-    const FILE_OBJECT *file = object;
+    PFILE_OBJECT file = object;
     if (!(file->Flags & FO_SYNCHRONOUS_IO)) status = STATUS_NOT_SUPPORTED;
+    else status = fsctl_grant(service, args, RbtCowFile(file), information.GrantedAccess);
     if (device) *device = policy_device(file);
     ObDereferenceObject(object);
     return status;
@@ -1215,7 +1223,7 @@ static NTSTATUS policy_transfer(GUEST *guest, const ULONG64 *args, POLICY_DEVICE
 static NTSTATUS policy_read_write(GUEST *guest, const ULONG64 *args, BOOLEAN read)
 {
     ULONG length = (ULONG)args[6];
-    NTSTATUS status = policy_transfer(guest, args, NULL);
+    NTSTATUS status = policy_transfer(guest, read ? SERVICE_ReadFile : SERVICE_WriteFile, args, NULL);
     if (!NT_SUCCESS(status)) return status;
     return policy_reach((read ? policy_out(guest, args[5], length) : policy_in(guest, args[5], length)) &&
                         policy_in_opt(guest, args[7], sizeof(LARGE_INTEGER)) &&
@@ -1229,7 +1237,7 @@ static NTSTATUS policy_ioctl(GUEST *guest, const ULONG64 *args)
     ULONG code = (ULONG)args[5], in = (ULONG)args[7], out = (ULONG)args[9];
     POLICY_DEVICE device;
     BOOLEAN sized;
-    NTSTATUS status = policy_transfer(guest, args, &device);
+    NTSTATUS status = policy_transfer(guest, SERVICE_DeviceIoControlFile, args, &device);
     if (!NT_SUCCESS(status)) return status;
     if (device == POLICY_WAVE && (code == POLICY_WAVE_PROBE || code == POLICY_WAVE_CLAIM)) {
         sized = !in && !out;
@@ -1253,7 +1261,7 @@ static NTSTATUS policy_ioctl(GUEST *guest, const ULONG64 *args)
 static NTSTATUS policy_directory_file(GUEST *guest, const ULONG64 *args)
 {
     UNICODE_STRING pattern;
-    NTSTATUS status = policy_transfer(guest, args, NULL);
+    NTSTATUS status = policy_transfer(guest, SERVICE_QueryDirectoryFile, args, NULL);
     if (!NT_SUCCESS(status)) return status;
     switch ((ULONG)args[7]) {
     case FileDirectoryInformation:

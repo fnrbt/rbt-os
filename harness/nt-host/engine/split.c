@@ -13,6 +13,7 @@
 #include "split.h"
 
 extern NTSTATUS NTAPI RbtFault(PVOID, BOOLEAN);
+extern NTSTATUS RbtCowFault(ULONG_PTR);
 
 /* The table's order is the service number, as in ntoskrnl's own MainSSDT. */
 #undef SVC_
@@ -426,14 +427,18 @@ static ULONG64 serve(GUEST *guest)
     return (ULONG)dispatch(guest, service);
 }
 
-#define FAULT_WRITE 2u
-#define FAULT_USER  4u
+#define FAULT_PRESENT 1u
+#define FAULT_WRITE   2u
+#define FAULT_USER    4u
 
 static NTSTATUS resolve(const SPLIT_FRAME *frame)
 {
     switch (frame->Vector) {
     case 14:
-        /* Demand-zero data only: no protection, reserved-bit or fetch fault. */
+        /* A write to a present page can only be resolved by copying the page. */
+        if (frame->Error == (FAULT_PRESENT | FAULT_WRITE | FAULT_USER))
+            return client_range(frame->FaultVa, 1) ? RbtCowFault(frame->FaultVa) : STATUS_ACCESS_VIOLATION;
+        /* Otherwise demand-zero data only: no protection, reserved-bit or fetch fault. */
         if ((frame->Error & ~(ULONG64)FAULT_WRITE) != FAULT_USER || !client_range(frame->FaultVa, 1))
             return STATUS_ACCESS_VIOLATION;
         return RbtFault((PVOID)frame->FaultVa, !!(frame->Error & FAULT_WRITE));

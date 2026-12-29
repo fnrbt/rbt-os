@@ -35,6 +35,7 @@ extern BOOLEAN NTAPI RbtServerRan(HANDLE, BOOLEAN);
 extern BOOLEAN NTAPI RbtCheckServer(HANDLE);
 extern BOOLEAN NTAPI RbtCreateClientThread(HANDLE, PHANDLE, PCWSTR, PCLIENT_ID);
 extern BOOLEAN NTAPI RbtProveClientTwins(const CLIENT_ID *);
+extern BOOLEAN RbtTakeBudget(PVOID);
 extern BOOLEAN NTAPI RbtInitPools(PVOID, SIZE_T, PVOID, SIZE_T);
 extern PVOID KiP0BootStack;
 C_ASSERT(FIELD_OFFSET(KIPCR, Irql) == 0x50);
@@ -719,6 +720,9 @@ unsigned NTAPI RbtBoot(unsigned instance)
     PKTHREAD thread = &KiInitialThread.Tcb;
     PKPROCESS process = &KiInitialProcess.Pcb;
     ULONG_PTR roots[2] = {0};
+    /* The host's launch record is in the last of the PCR's five pages. Take it
+     * before KiInitializePcr, which clears only sizeof(KIPCR). */
+    if (!RbtTakeBudget((PUCHAR)pcr + 4 * PAGE_SIZE)) return 23;
     identity = instance;
     tss.Rsp0 = (ULONG_PTR)KiP0BootStack;
     KiInitializePcr(pcr, 0, NULL, NULL, &tss, thread, NULL);

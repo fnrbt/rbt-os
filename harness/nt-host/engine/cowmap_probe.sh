@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # Build the desktop split's CowFs mapping and DLL proof:
-#   REACTOS_MODULE_CACHE=CACHE cowmap_probe.sh ABSOLUTE_OUT
+#   REACTOS_MODULE_CACHE=CACHE cowmap_probe.sh ABSOLUTE_OUT [bootscan]
 # Leaves only cowmap.exe in ABSOLUTE_OUT. Run it in the guest with one argument:
 # deny, or allow if the launcher grants execute on W:. cowmap_probe.c says what
 # each one proves. Its DLL and EXE are embedded as bytes and never left as files here,
 # so a package cannot pick them up. Uses the cache's pinned MinGW. The cache, such as
 # .cache/ntapps.MzM2qSqN, is only read.
+#
+# With bootscan it also makes three data files in ABSOLUTE_OUT/bootscan, for the
+# program's third mode. Grant exactly the first two when packaging it, with the
+# settings printed at the end. The third must stay on the host. Then run the package
+# with scripts/test_nt_cowmap.sh bootscan.
 set -euo pipefail
-if [[ $# != 1 || $1 != /* ]]; then
-    echo 'usage: REACTOS_MODULE_CACHE=CACHE cowmap_probe.sh ABSOLUTE_OUT' >&2
+if [[ $# != [12] || $1 != /* || ${2-bootscan} != bootscan ]]; then
+    echo 'usage: REACTOS_MODULE_CACHE=CACHE cowmap_probe.sh ABSOLUTE_OUT [bootscan]' >&2
     exit 2
 fi
 if [[ -z ${REACTOS_MODULE_CACHE:-} ]]; then
@@ -92,7 +97,21 @@ dlls=$(awk '/DLL Name:/ { print tolower($3) }' "$headers" | sort | tr '\n' ' ')
 for symbol in CreateFileW ReadFile WriteFile CloseHandle FlushFileBuffers GetFileSizeEx CreateFileMappingW \
               MapViewOfFile FlushViewOfFile UnmapViewOfFile VirtualProtect VirtualQuery LoadLibraryW \
               GetProcAddress GetModuleFileNameW FreeLibrary NtCreateSection NtSetInformationFile DbgPrint \
-              DuplicateHandle NtCreateFile NtMapViewOfSection; do
+              DuplicateHandle NtCreateFile NtMapViewOfSection FindFirstFileW FindNextFileW FindClose \
+              NtQueryDirectoryFile; do
     grep -Eq "[[:space:]]$symbol\$" "$headers" || die "does not import $symbol"
 done
+if [[ $# == 2 ]]; then
+    # The names, sizes and contents that cowmap_probe.c expects. test_nt_cowmap.sh
+    # refuses a package that holds the third file's text.
+    data=$out/bootscan
+    mkdir -p "$data"
+    head -c 5000 /dev/zero | tr '\0' A > "$data/BootScan-Alpha.dat"
+    head -c 123 /dev/zero | tr '\0' B > "$data/BootScan-Beta.dat"
+    echo 'cowmap bootscan: this file was never granted' > "$data/BootScan-Hidden.dat"
+fi
 mv "$stage/cowmap.exe" "$out/"
+if [[ $# == 2 ]]; then
+    printf '%s=%q\n' RBT_NT_APP "$out/cowmap.exe" RBT_NT_ARGS bootscan \
+        RBT_NT_DATA "$data/BootScan-Alpha.dat:$data/BootScan-Beta.dat"
+fi

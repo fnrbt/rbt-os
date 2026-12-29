@@ -5,6 +5,7 @@
 #include <debug.h>
 #define MODULE_INVOLVED_IN_ARM3
 #include <mm/ARM3/miarm.h>
+#include "projection.h"
 
 #define STACK_START 0x8006000000ULL
 #define STACK_END   0x8006400000ULL
@@ -54,6 +55,8 @@ BOOLEAN NTAPI RbtInitStacks(VOID)
         return FALSE;
     }
 
+    /* The host has allocated the whole arena, whichever stacks are in use. */
+    RbtChargeSection(LOAN_PAGES);
     InitializeSListHead(&MmDeadStackSListHead);
     return TRUE;
 }

@@ -40,8 +40,8 @@
 #define CAP_ALWAYS   8u /* Publish even if the service fails. */
 
 /* The paged pool is 4 MB for the whole executive. */
-#define CAPTURE_LIMIT    ((SIZE_T)1 << 20) /* One call. */
-#define CAPTURE_BUDGET   ((SIZE_T)2 << 20) /* All calls. */
+#define CAPTURE_LIMIT    ((SIZE_T)1 << 20) /* One call, unless it is a bulk write (split_bulk). */
+#define CAPTURE_BUDGET   ((SIZE_T)2 << 20) /* All calls, bulk writes and buffer headers included. */
 #define CAPTURE_BUFFERS  64u
 #define CAPTURE_FIELDS   16u /* The most any schema needs is 8. */
 #define CAPTURE_ATTEMPTS 16u
@@ -55,6 +55,9 @@
 static BOOLEAN split_extent(ULONG64 va, ULONG64 *start, ULONG64 *end);
 /* Changes whenever another thread may have run. */
 static ULONG split_switches(VOID);
+/* What admit asks, but of resident memory only: it takes no page fault and waits for
+ * nothing. FALSE may also mean "not now". */
+static BOOLEAN split_resident(GUEST *guest, ULONG64 va, SIZE_T size, BOOLEAN write);
 
 /* The private bytes follow the header. */
 typedef struct DECLSPEC_ALIGN(16) CAPTURE_BUFFER {
@@ -103,6 +106,10 @@ typedef struct CAPTURE {
     BOOLEAN ListGiven;      /* The client named a list, if only an empty one. */
     CAPTURE_BUFFER *FontData; /* The output that split_font_data cuts to its result, or null. */
     ULONG64 Accelerator; /* The table that this call translates with or destroys, or zero. */
+    PVOID File; /* A bulk transfer's file object, with a reference, or null for every other call. */
+    CAPTURE_BUFFER *Borrowed; /* A bulk read's destination (split_borrow): a header with no bytes. */
+    const UCHAR *Window;      /* What goes there, during split_lend only. */
+    SIZE_T Lent;              /* The bytes at Window. */
     SIZE_T Bytes;
     CAPTURE_BUFFER *Buffers;
     CAPTURE_FIELD Field[CAPTURE_FIELDS];
@@ -146,7 +153,10 @@ static VOID split_discard(CAPTURE *cap)
         cap->Buffers = buffer->Next;
         ExFreePool(buffer);
     }
+    PVOID file = cap->File;
     ExFreePool(cap);
+    /* Last, as this may close the file. */
+    if (file) ObDereferenceObject(file);
 }
 
 static CAPTURE *split_find(PVOID thread, PVOID trap)
@@ -192,6 +202,28 @@ static CAPTURE *split_open(GUEST *guest, PVOID trap, ULONG service)
     cap->Next = captures;
     captures = cap;
     return cap;
+}
+
+/* ---- Bulk transfers ---- */
+
+/* Let this call exceed CAPTURE_LIMIT, though never CAPTURE_BUDGET: it is a write
+ * that fsctl_bulk admits, on this file. The call takes over the caller's reference,
+ * so no other file can get the same address while it lasts. Call this before the
+ * first buffer. The buffers are paged, and the driver reads the data from there: a
+ * second copy would be outside the budget.
+ *
+ * A read that fsctl_bulk_read admits is tied to its file in the same way. Its data is
+ * never captured (split_borrow), so it does not need the higher limit. */
+static VOID split_bulk(CAPTURE *cap, PVOID file)
+{
+    cap->File = file;
+}
+
+/* May this call's data go to this file, or come from it? A bulk transfer's only if it
+ * was captured for this file, whatever its handle leads to by now. */
+static BOOLEAN split_bound(const CAPTURE *cap, PVOID file)
+{
+    return !cap->File || cap->File == file;
 }
 
 /* ---- Revocation ---- */
@@ -257,6 +289,7 @@ static BOOLEAN split_revoking(PVOID process, ULONG64 va, SIZE_T bytes)
 static CAPTURE_BUFFER *split_owner(const CAPTURE *cap, ULONG64 at, SIZE_T bytes)
 {
     for (CAPTURE_BUFFER *buffer = cap->Buffers; buffer; buffer = buffer->Next) {
+        if (buffer == cap->Borrowed) continue; /* It has no private bytes. */
         ULONG64 base = split_private(buffer);
         if (at >= base && at - base < buffer->Bytes && bytes <= buffer->Bytes - (at - base)) return buffer;
     }
@@ -266,8 +299,9 @@ static CAPTURE_BUFFER *split_owner(const CAPTURE *cap, ULONG64 at, SIZE_T bytes)
 /* Allocate, charge and link. */
 static CAPTURE_BUFFER *split_allocate(CAPTURE *cap, SIZE_T bytes)
 {
-    SIZE_T size = sizeof(CAPTURE_BUFFER) + bytes;
-    if (cap->Count >= CAPTURE_BUFFERS || bytes > CAPTURE_LIMIT || size > CAPTURE_LIMIT - cap->Bytes ||
+    const SIZE_T size = sizeof(CAPTURE_BUFFER) + bytes;
+    const SIZE_T limit = cap->File && !cap->Borrowed ? CAPTURE_BUDGET : CAPTURE_LIMIT;
+    if (cap->Count >= CAPTURE_BUFFERS || bytes > limit || size > limit - cap->Bytes ||
         captureBytes > CAPTURE_BUDGET || size > CAPTURE_BUDGET - captureBytes) return NULL;
     if (cap->NonPaged && (captureNonPaged > CAPTURE_NONPAGED || size > CAPTURE_NONPAGED - captureNonPaged))
         return NULL;
@@ -326,8 +360,10 @@ static NTSTATUS split_buffer(CAPTURE *cap, ULONG64 *slot, SIZE_T bytes, ULONG fl
     for (CAPTURE_BUFFER *other = cap->Buffers; other; other = other->Next) {
         if (!((other->Flags | flags) & CAP_OUT) ||
             !split_overlap(va, va + bytes, other->User, other->User + other->Bytes)) continue;
-        if (other->User == va && other->Bytes == bytes) buffer = other;
-        else if (other->Flags & flags & CAP_OUT) return STATUS_INVALID_PARAMETER;
+        if (other->User == va && other->Bytes == bytes) {
+            if (other == cap->Borrowed) return STATUS_INVALID_PARAMETER; /* There is no copy to share. */
+            buffer = other;
+        } else if (other->Flags & flags & CAP_OUT) return STATUS_INVALID_PARAMETER;
     }
     if (buffer) {
         if (buffer == parent) return STATUS_INVALID_PARAMETER;
@@ -349,6 +385,32 @@ static NTSTATUS split_buffer(CAPTURE *cap, ULONG64 *slot, SIZE_T bytes, ULONG fl
         parent->Nested = TRUE;
     }
     *slot = split_private(buffer);
+    return STATUS_SUCCESS;
+}
+
+/* Record the destination of a bulk read, which split_bulk has tied to its file. Only
+ * a header is allocated. It is what split_seal revokes, so the destination is watched
+ * from here on, but there is no copy: split_lend writes the data to it directly. The
+ * service gets no address at all. On failure the caller must discard the whole call. */
+static NTSTATUS split_borrow(CAPTURE *cap, ULONG64 *slot, SIZE_T bytes)
+{
+    if (!cap || cap->Sealed || cap->NonPaged || !cap->File || cap->Borrowed || !slot || !bytes)
+        return STATUS_INVALID_PARAMETER;
+    const ULONG64 va = *slot;
+    if (!va || va + bytes < va) return STATUS_ACCESS_VIOLATION;
+    /* Inputs are snapshots, but publishing two outputs has no order. */
+    for (const CAPTURE_BUFFER *other = cap->Buffers; other; other = other->Next)
+        if ((other->Flags & CAP_OUT) && split_overlap(va, va + bytes, other->User, other->User + other->Bytes))
+            return STATUS_INVALID_PARAMETER;
+    CAPTURE_BUFFER *buffer = split_allocate(cap, 0);
+    if (!buffer) return STATUS_INSUFFICIENT_RESOURCES;
+    cap->Borrowed = buffer;
+    if (split_revoking(cap->Process, va, bytes) || !admit(cap->Guest, va, bytes, TRUE))
+        return STATUS_ACCESS_VIOLATION;
+    buffer->User = va;
+    buffer->Bytes = bytes;
+    buffer->Flags = CAP_OUT;
+    *slot = 0;
     return STATUS_SUCCESS;
 }
 
@@ -422,6 +484,7 @@ static NTSTATUS split_unicode(CAPTURE *cap, ULONG64 *slot, ULONG flags)
 static ULONG64 split_relocate(const CAPTURE *cap, ULONG64 value)
 {
     for (const CAPTURE_BUFFER *buffer = cap->Buffers; buffer; buffer = buffer->Next) {
+        if (buffer == cap->Borrowed) continue;
         ULONG64 base = split_private(buffer);
         if (value >= base && value - base <= buffer->Bytes) return buffer->User + (value - base);
     }
@@ -467,15 +530,24 @@ static BOOLEAN split_publishes(const CAPTURE_BUFFER *buffer, BOOLEAN success)
     return (buffer->Flags & CAP_OUT) && (success || (buffer->Flags & CAP_ALWAYS));
 }
 
+/* How much goes to this destination. A borrowed one is judged as a whole, except by
+ * split_lend, which knows how much there is. */
+static SIZE_T split_extends(const CAPTURE *cap, const CAPTURE_BUFFER *buffer)
+{
+    return buffer == cap->Borrowed && cap->Window ? cap->Lent : buffer->Bytes;
+}
+
 /* Every destination must pass in one go: another thread may revoke any of them,
- * or its pages may leave, if this one yields. */
-static BOOLEAN split_ready(const CAPTURE *cap, BOOLEAN success)
+ * or its pages may leave, if this one yields. resident: take no page fault. */
+static BOOLEAN split_ready(const CAPTURE *cap, BOOLEAN success, BOOLEAN resident)
 {
     for (ULONG attempt = 0; attempt < CAPTURE_ATTEMPTS; ++attempt) {
         ULONG before = split_switches();
         for (const CAPTURE_BUFFER *buffer = cap->Buffers; buffer; buffer = buffer->Next) {
             if (!split_publishes(buffer, success)) continue;
-            if (buffer->Revoked || !admit(cap->Guest, buffer->User, buffer->Bytes, TRUE) || buffer->Revoked)
+            const SIZE_T bytes = split_extends(cap, buffer);
+            if (buffer->Revoked || !(resident ? split_resident(cap->Guest, buffer->User, bytes, TRUE)
+                                              : admit(cap->Guest, buffer->User, bytes, TRUE)) || buffer->Revoked)
                 return FALSE;
         }
         if (split_switches() == before) return TRUE;
@@ -484,12 +556,15 @@ static BOOLEAN split_ready(const CAPTURE *cap, BOOLEAN success)
 }
 
 /* All outputs or none. Nothing yields between the last check and the copies. */
-static BOOLEAN split_publish(const CAPTURE *cap, BOOLEAN success)
+static BOOLEAN split_publish(const CAPTURE *cap, BOOLEAN success, BOOLEAN resident)
 {
-    if (!split_ready(cap, success)) return FALSE;
-    for (const CAPTURE_BUFFER *buffer = cap->Buffers; buffer; buffer = buffer->Next)
-        if (split_publishes(buffer, success))
+    if (!split_ready(cap, success, resident)) return FALSE;
+    for (const CAPTURE_BUFFER *buffer = cap->Buffers; buffer; buffer = buffer->Next) {
+        if (!split_publishes(buffer, success)) continue;
+        if (buffer != cap->Borrowed)
             RtlCopyMemory((PVOID)buffer->User, (PVOID)split_private(buffer), buffer->Bytes);
+        else if (cap->Window) RtlCopyMemory((PVOID)buffer->User, cap->Window, cap->Lent);
+    }
     return TRUE;
 }
 
@@ -501,7 +576,7 @@ static ULONG64 split_finish(CAPTURE *cap, ULONG64 result, BOOLEAN gui)
     /* The result itself stays: it may be an LRESULT, which the client chooses, and
      * no admitted service returns a pointer that it was given. */
     split_restore(cap);
-    if (!split_publish(cap, success)) result = gui ? 0 : (ULONG)STATUS_ACCESS_VIOLATION;
+    if (!split_publish(cap, success, FALSE)) result = gui ? 0 : (ULONG)STATUS_ACCESS_VIOLATION;
     split_discard(cap);
     return result;
 }
@@ -519,7 +594,7 @@ static BOOLEAN split_detach(CAPTURE *cap)
         bytes += other->Bytes;
         ++calls;
     }
-    if (!cap->Sealed || bytes > DETACHED_BYTES || calls > DETACHED_CALLS) return FALSE;
+    if (!cap->Sealed || cap->Borrowed || bytes > DETACHED_BYTES || calls > DETACHED_CALLS) return FALSE;
     cap->Detached = TRUE;
     cap->Thread = cap->Trap = NULL;
     return TRUE;
@@ -538,6 +613,8 @@ static NTSTATUS split_complete(CAPTURE *cap, ULONG64 block, ULONG64 data, NTSTAT
 {
     CAPTURE_BUFFER *output = data ? split_owner(cap, data, 1) : NULL;
     IO_STATUS_BLOCK *result = (PVOID)block;
+    /* Only split_lend has anything for a borrowed destination. */
+    if (cap->Borrowed) cap->Borrowed->Flags &= ~CAP_OUT;
     if (output && !(output->Flags & CAP_OUT)) output = NULL;
     if (status == STATUS_PENDING || (output && information > output->Bytes)) {
         status = STATUS_DRIVER_INTERNAL_ERROR;
@@ -551,7 +628,7 @@ static NTSTATUS split_complete(CAPTURE *cap, ULONG64 block, ULONG64 data, NTSTAT
     while (deliver) {
         result->Pointer = (PVOID)(ULONG64)(ULONG)status; /* All eight bytes. */
         result->Information = information;
-        if (split_publish(cap, TRUE)) break;
+        if (split_publish(cap, TRUE, FALSE)) break;
         status = STATUS_ACCESS_VIOLATION;
         information = 0;
         if (!output || !(output->Flags & CAP_OUT)) break;
@@ -559,4 +636,96 @@ static NTSTATUS split_complete(CAPTURE *cap, ULONG64 block, ULONG64 data, NTSTAT
     }
     split_discard(cap);
     return status;
+}
+
+/* The same for a request that the driver has completed, by the way it ended. wait:
+ * the service waited for it. pended: the driver returned STATUS_PENDING. *signal
+ * says whether the client's event is due.
+ *
+ * NTFS fills in the status block of a synchronous request that fails: its status,
+ * and no information. The event stays clear, and no data goes out. A request that
+ * fails at once on an asynchronous file has only the returned status as a result.
+ * A request that never reached the driver must not come here. */
+static NTSTATUS split_conclude(CAPTURE *cap, ULONG64 block, ULONG64 data, NTSTATUS status, ULONG64 information,
+                               BOOLEAN wait, BOOLEAN pended, BOOLEAN deliver, BOOLEAN *signal)
+{
+    *signal = (ULONG)status >> 30 != 3 || (pended && !wait);
+    if (*signal) return split_complete(cap, block, data, status, information, deliver);
+    if (wait) return split_complete(cap, block, data, status, 0, deliver);
+    split_discard(cap);
+    return status;
+}
+
+/* ---- Completion of bulk reads ---- */
+
+typedef struct {
+    CAPTURE *Capture;
+    ULONG64 Block;   /* The private status block. */
+    ULONG Moved;     /* Not zero once the read has been published. */
+    BOOLEAN Refused; /* The last window was good, but some destination was not ready. */
+} CAPTURE_LOAN;
+
+/* The source of a bulk read has `actual` bytes at `bytes`, which stay good until this
+ * returns. Copy them and the status block out in one go, or change nothing. This is a
+ * callback: the source may hold what a page fault would need, so it takes none, and a
+ * page that has left since the last check is a refusal like any other. The status is
+ * never STATUS_RETRY, which CowFs takes for an oplock break. */
+static NTSTATUS split_lend(PVOID context, const UCHAR *bytes, ULONG actual)
+{
+    CAPTURE_LOAN *loan = context;
+    CAPTURE *cap = loan->Capture;
+    const CAPTURE_BUFFER *output = cap->Borrowed;
+    if (loan->Moved || !output || !(output->Flags & CAP_OUT) || !cap->Sealed || !bytes || !actual ||
+        actual > output->Bytes || !split_owner(cap, loan->Block, sizeof(IO_STATUS_BLOCK)) ||
+        /* Only the calling thread can ask about its memory, and only in its own process. */
+        cap->Thread != PsGetCurrentThread() || cap->Process != PsGetCurrentProcess())
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    IO_STATUS_BLOCK *result = (PVOID)loan->Block;
+    result->Pointer = (PVOID)(ULONG64)(ULONG)STATUS_SUCCESS; /* All eight bytes. */
+    result->Information = actual;
+    cap->Window = bytes;
+    cap->Lent = actual;
+    const BOOLEAN published = split_publish(cap, TRUE, TRUE);
+    cap->Window = NULL;
+    cap->Lent = 0;
+    if (!published) {
+        loan->Refused = TRUE;
+        return STATUS_ACCESS_VIOLATION;
+    }
+    loan->Moved = actual;
+    return STATUS_SUCCESS;
+}
+
+/* Reads once, and has split_lend called with this loan if there is any data. */
+typedef NTSTATUS CAPTURE_SOURCE(PVOID request, CAPTURE_LOAN *loan);
+
+/* Run a sealed bulk read, and end the call. *moved is the count that the client was
+ * told, or zero if it got an error: then only its status block has changed.
+ *
+ * The destination is made resident before each attempt, where a page fault does no
+ * harm. If a page leaves again before the data is there, the read is made anew: the
+ * client has seen none of it. The caller holds the file's lock throughout. */
+static NTSTATUS split_read(CAPTURE *cap, ULONG64 block, CAPTURE_SOURCE *source, PVOID request, ULONG *moved)
+{
+    CAPTURE_LOAN loan = { cap, block, 0, FALSE };
+    NTSTATUS status = STATUS_ACCESS_VIOLATION;
+    BOOLEAN signal;
+    for (ULONG attempt = 0; attempt < CAPTURE_ATTEMPTS; ++attempt) {
+        if (!split_ready(cap, TRUE, FALSE)) {
+            status = STATUS_ACCESS_VIOLATION;
+            break;
+        }
+        loan.Refused = FALSE;
+        status = source(request, &loan);
+        if (loan.Moved || !loan.Refused) break;
+    }
+    *moved = loan.Moved;
+    if (loan.Moved) {
+        /* The client has its answer, whatever the source has said since. */
+        split_discard(cap);
+        return STATUS_SUCCESS;
+    }
+    /* No error, but no data either. */
+    if ((ULONG)status >> 30 != 3) status = STATUS_DRIVER_INTERNAL_ERROR;
+    return split_conclude(cap, block, 0, status, 0, TRUE, FALSE, TRUE, &signal);
 }

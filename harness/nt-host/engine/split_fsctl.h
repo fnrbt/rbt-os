@@ -1,5 +1,5 @@
-/* Which file system controls, locks and notifications an isolated client may
- * send to a CowFs volume, and with what arguments. These functions look at numbers
+/* Which transfers, file system controls, locks and notifications an isolated client
+ * may send to a CowFs volume, and with what arguments. These functions look at numbers
  * and at private copies only, so capture_test.c runs them on the host too. */
 #pragma once
 
@@ -97,6 +97,103 @@ static NTSTATUS fsctl_reparse(const VOID *data, ULONG length, BOOLEAN deleting, 
     if (link && point->Flags) return STATUS_SUCCESS;
     target->Buffer = (WCHAR *)((const UCHAR *)data + FSCTL_REPARSE_HEADER + fields + point->SubstituteOffset);
     target->Length = target->MaximumLength = point->SubstituteBytes;
+    return STATUS_SUCCESS;
+}
+
+/* The rights for one of these services, and whether its numbers make sense. The
+ * handle needs any one of the rights, or none if *rights is zero. */
+static NTSTATUS fsctl_rights(ULONG service, const ULONG64 *args, ACCESS_MASK *rights)
+{
+    switch (service) {
+    case SERVICE_ReadFile:
+        *rights = FILE_READ_DATA;
+        return STATUS_SUCCESS;
+    case SERVICE_WriteFile:
+        *rights = FILE_WRITE_DATA | FILE_APPEND_DATA;
+        return STATUS_SUCCESS;
+    case SERVICE_LockFile:
+    case SERVICE_UnlockFile:
+        *rights = FILE_READ_DATA | FILE_WRITE_DATA;
+        return STATUS_SUCCESS;
+    case SERVICE_NotifyChangeDirectoryFile:
+        *rights = FILE_LIST_DIRECTORY;
+        return STATUS_SUCCESS;
+    case SERVICE_FsControlFile:
+        return fsctl_judge((ULONG)args[5], (ULONG)args[7], (ULONG)args[9], rights);
+    case SERVICE_CancelIoFile: /* NT asks for none: it reaches only the thread's own requests. */
+        *rights = 0;
+        return STATUS_SUCCESS;
+    default:
+        *rights = 0;
+        return STATUS_ACCESS_DENIED;
+    }
+}
+
+/* May a client make this call on a file that it holds with the rights `granted`?
+ * `cow` is RbtCowFile's answer for the file object, or policy_bulk_source's for a bulk
+ * read, which the boot volume serves too. The policy asks this first, and io_reference again about the object that gets the request. The volume and the
+ * rights come before the numbers: about other files, the client learns nothing. */
+static NTSTATUS fsctl_admit(ULONG service, const ULONG64 *args, BOOLEAN cow, ACCESS_MASK granted)
+{
+    ACCESS_MASK rights;
+    const NTSTATUS sized = fsctl_rights(service, args, &rights);
+    if (!cow || (rights && !(granted & rights))) return STATUS_ACCESS_DENIED;
+    return sized;
+}
+
+/* Do the handle's rights rule out this read or write, whatever its length? This is
+ * asked before anything is captured: a call that is denied must not fail for want of
+ * capture memory instead. Files on other devices, and other services, are not judged
+ * here. Success says nothing about them, and does not make a transfer a bulk one. */
+static NTSTATUS fsctl_grant(ULONG service, const ULONG64 *args, BOOLEAN cow, ACCESS_MASK granted)
+{
+    if (!cow || (service != SERVICE_ReadFile && service != SERVICE_WriteFile)) return STATUS_SUCCESS;
+    return fsctl_admit(service, args, cow, granted);
+}
+
+/* A longer write may not fit into CAPTURE_LIMIT together with its other arguments. */
+#define FSCTL_BULK_WRITE 0xff000u
+
+/* Is this a bulk write (split_bulk)? Only one on a CowFs volume, on a synchronous
+ * file, with a right to write. Any other call keeps the ordinary limit. */
+static BOOLEAN fsctl_bulk(ULONG service, const ULONG64 *args, BOOLEAN cow, BOOLEAN synchronous, ACCESS_MASK granted)
+{
+    return service == SERVICE_WriteFile && (ULONG)args[6] > FSCTL_BULK_WRITE && synchronous &&
+           fsctl_admit(service, args, cow, granted) == STATUS_SUCCESS;
+}
+
+/* The most that RbtCowReadBulk reads in one request. */
+#define FSCTL_BULK_READ_MOST 0x200000u
+
+/* Is this a bulk read (split_borrow)? `source` is policy_bulk_source's answer. */
+static BOOLEAN fsctl_bulk_read(ULONG service, const ULONG64 *args, BOOLEAN source, BOOLEAN synchronous,
+                               ACCESS_MASK granted)
+{
+    return service == SERVICE_ReadFile && (ULONG)args[6] > FSCTL_BULK_WRITE &&
+           (ULONG)args[6] <= FSCTL_BULK_READ_MOST && synchronous &&
+           fsctl_admit(service, args, source, granted) == STATUS_SUCCESS;
+}
+
+#define FSCTL_AT_END      (-1LL) /* FILE_WRITE_TO_END_OF_FILE */
+#define FSCTL_AT_POSITION (-2LL) /* FILE_USE_FILE_POINTER_POSITION */
+
+/* Where a transfer on a synchronous file starts, by the rules of the pinned
+ * NtReadFile and NtWriteFile. `given` is the client's offset, or null. `sector` is
+ * zero unless the file is open without buffering. If *position is set, the transfer
+ * starts at the file's own position, to be read once the file is locked. */
+static NTSTATUS fsctl_transfer(BOOLEAN write, const LONGLONG *given, ULONG length, ULONG sector,
+                               ACCESS_MASK granted, LONGLONG *offset, BOOLEAN *position)
+{
+    const LONGLONG start = given ? *given : 0;
+    const BOOLEAN special = start == FSCTL_AT_POSITION || (write && start == FSCTL_AT_END);
+    *offset = start;
+    *position = FALSE;
+    if (sector && (length % sector || (start % (LONGLONG)sector && !(write && special))))
+        return STATUS_INVALID_PARAMETER;
+    if (start < 0 && !special) return STATUS_INVALID_PARAMETER;
+    /* A handle that can only append does so whatever offset it was given. */
+    if (write && (granted & (FILE_WRITE_DATA | FILE_APPEND_DATA)) == FILE_APPEND_DATA) *offset = FSCTL_AT_END;
+    *position = !given || *offset == FSCTL_AT_POSITION;
     return STATUS_SUCCESS;
 }
 

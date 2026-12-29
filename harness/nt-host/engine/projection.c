@@ -7,16 +7,106 @@
 #define MODULE_INVOLVED_IN_ARM3
 #include <mm/ARM3/miarm.h>
 #include "projection.h"
+#include "memory_budget.h"
 
 #define APERTURE 0x8004000000ULL
 #define VIEWS    0x8005000000ULL
 #define LIMIT    0x800c000000ULL
 /* The last grant backs the guarded system-stack arena. */
 static PCONTROL_AREA grants[191];
+static ULONG grantPages[RTL_NUMBER_OF(grants)];
 extern LONG64 RbtCall(ULONG);
 extern NTSTATUS NTAPI MmSessionCreate(PULONG);
 extern VOID RbtReleaseGameSection(PCONTROL_AREA area);
 extern NTSTATUS NTAPI RbtGrowUserStack(PVOID address);
+
+/* NT's memory totals. Physical memory is what the host lets this instance have:
+ * the two pools, granted for good before boot, and the two budgets. A page counts
+ * as used and as committed from when the host charges it until it refunds it, so
+ * available and committed pages always add up to the total. There are no frame
+ * numbers to go with it: the PFN bounds stay empty. */
+C_ASSERT(sizeof(BUDGET_GRANT) == 24);
+static MEMORY_BUDGET sectionMemory, sparseMemory; /* Limits set once, by RbtTakeBudget. */
+static SIZE_T residentMemory;
+
+static VOID publish_memory(LONG committed)
+{
+    SIZE_T total = residentMemory + sectionMemory.Limit + sparseMemory.Limit;
+    MmNumberOfPhysicalPages = (PFN_COUNT)total;
+    MmTotalCommitLimit = total;
+    SharedUserData->NumberOfPhysicalPages = (ULONG)total;
+    MmAvailablePages = sectionMemory.Limit - sectionMemory.Used + sparseMemory.Limit - sparseMemory.Used;
+    UpdateTotalCommittedPages(committed);
+}
+
+/* The host has already accepted the request. If it does not fit, the two disagree
+ * about the limits or about who owns the pages. */
+static VOID charge_memory(MEMORY_BUDGET *budget, SIZE_T pages)
+{
+    if (!budget_charge(budget, pages)) __builtin_trap();
+    publish_memory((LONG)pages);
+}
+
+static VOID refund_memory(MEMORY_BUDGET *budget, SIZE_T pages)
+{
+    if (!budget_refund(budget, pages)) __builtin_trap();
+    publish_memory(-(LONG)pages);
+}
+
+/* Touches only the record and this file's data: there is no PCR yet. */
+BOOLEAN RbtTakeBudget(PVOID launch)
+{
+    return budget_take(launch, &sectionMemory, &sparseMemory);
+}
+
+BOOLEAN RbtInitMemory(SIZE_T resident)
+{
+    SIZE_T total;
+    if (!budget_total(resident, sectionMemory.Limit, sparseMemory.Limit, &total)) return FALSE;
+    residentMemory = resident;
+    publish_memory((LONG)resident);
+    return TRUE;
+}
+
+VOID RbtChargeSection(SIZE_T pages)
+{
+    charge_memory(&sectionMemory, pages);
+}
+
+/* A mapped copy-on-write view. The host charges a page when it gives the view its
+ * own copy, and refunds them all with the view. It does not say whether a fault
+ * made the copy or found one, so the pages are marked here. */
+typedef struct COPY_VIEW {
+    struct COPY_VIEW *Next;
+    PEPROCESS Process;
+    ULONG_PTR Vpn;
+    SIZE_T Pages, Copied;
+    ULONG Bits[];
+} COPY_VIEW;
+#define COPY_TAG 'pCbR'
+static COPY_VIEW *copyViews;
+
+static VOID count_copy(PEPROCESS process, ULONG_PTR vpn)
+{
+    COPY_VIEW *view = copyViews;
+    while (view && (view->Process != process || vpn < view->Vpn || vpn - view->Vpn >= view->Pages)) view = view->Next;
+    if (!view) __builtin_trap();
+    if (!copy_mark(view->Bits, vpn - view->Vpn)) return;
+    ++view->Copied;
+    charge_memory(&sectionMemory, 1);
+}
+
+static VOID drop_copies(PEPROCESS process, ULONG_PTR vpn)
+{
+    for (COPY_VIEW **link = &copyViews; *link; link = &(*link)->Next) {
+        COPY_VIEW *view = *link;
+        if (view->Process != process || view->Vpn != vpn) continue;
+        *link = view->Next;
+        refund_memory(&sectionMemory, view->Copied);
+        ExFreePoolWithTag(view, COPY_TAG);
+        return;
+    }
+}
 
 static ULONG slot(PCONTROL_AREA area)
 {
@@ -39,6 +129,8 @@ BOOLEAN RbtBack(PCONTROL_AREA area)
     if (i == RTL_NUMBER_OF(grants) || !count || count > 4096 ||
         RbtCall(0x12000000 | i << 16 | count)) return FALSE;
     grants[i] = area;
+    grantPages[i] = count;
+    charge_memory(&sectionMemory, count);
     return TRUE;
 }
 
@@ -49,6 +141,7 @@ VOID RbtRelease(PCONTROL_AREA area)
     ULONG i = slot(area);
     if (i >= RTL_NUMBER_OF(grants) || RbtCall(0x14000000 | i << 16)) __builtin_trap();
     grants[i] = NULL;
+    refund_memory(&sectionMemory, grantPages[i]);
 }
 
 static ULONG page(PVOID va)
@@ -59,6 +152,7 @@ static ULONG page(PVOID va)
 VOID RbtUnproject(PCONTROL_AREA area, PVOID va)
 {
     if (RbtCall(0x13000000 | slot(area) << 16 | page(va))) __builtin_trap();
+    drop_copies(PsGetCurrentProcess(), (ULONG_PTR)va >> PAGE_SHIFT);
 }
 
 VOID RbtCommit(PCONTROL_AREA area, PMMPTE first, SIZE_T pages)
@@ -84,11 +178,28 @@ NTSTATUS RbtProject(PCONTROL_AREA area, PVOID va, SIZE_T start, SIZE_T pages, UL
      * RBT data grants always impose NX, including on read-only aliases. */
     if (area->u.Flags.Based && protection == MM_EXECUTE_READWRITE) protection = MM_READWRITE;
     if (area->u.Flags.Based && protection == MM_EXECUTE_READ) protection = MM_READONLY;
-    /* These pages already are the view's own copy. */
-    if (protection == MM_WRITECOPY && RbtCowCopyArea(area)) protection = MM_READWRITE;
-    if (protection != MM_READONLY && protection != MM_READWRITE) return STATUS_INVALID_PAGE_PROTECTION;
-    if (RbtCall(0x10000000 | slot(area) << 16 | (protection == MM_READWRITE ? 0x8000 : 0) | page(va)) ||
-        RbtCall(0x11000000 | (ULONG)start << 12 | (ULONG)(pages - 1))) return STATUS_NO_MEMORY;
+    /* The host maps the section's own pages read-only, and lets RbtCowFault
+     * replace them in this view, one at a time. */
+    BOOLEAN copy = protection == MM_WRITECOPY && RbtCowMaster(area);
+    if (!copy && protection != MM_READONLY && protection != MM_READWRITE) return STATUS_INVALID_PAGE_PROTECTION;
+    COPY_VIEW *view = NULL;
+    if (copy) {
+        view = ExAllocatePoolZero(NonPagedPool, sizeof(*view) + COPY_WORDS(pages) * sizeof(view->Bits[0]), COPY_TAG);
+        if (!view) return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (RbtCall((copy ? 0x19000000 : 0x10000000) | slot(area) << 16 |
+                (protection == MM_READWRITE ? 0x8000 : 0) | page(va)) ||
+        RbtCall(0x11000000 | (ULONG)start << 12 | (ULONG)(pages - 1))) {
+        if (view) ExFreePoolWithTag(view, COPY_TAG);
+        return STATUS_NO_MEMORY;
+    }
+    if (view) {
+        view->Process = PsGetCurrentProcess();
+        view->Vpn = base >> PAGE_SHIFT;
+        view->Pages = pages;
+        view->Next = copyViews;
+        copyViews = view;
+    }
 
     /* A later view inherits only committed runs, including nonzero offsets. */
     PMMPTE ptes = area->Segment->PrototypePte;
@@ -99,6 +210,26 @@ NTSTATUS RbtProject(PCONTROL_AREA area, PVOID va, SIZE_T start, SIZE_T pages, UL
         RbtCommit(area, &ptes[run], i - run);
     }
     return STATUS_SUCCESS;
+}
+
+/* The VAD says whether the view may be written, and the host whether this page is
+ * still shared. Another thread may have been here first, which is success too. */
+NTSTATUS RbtCowFault(ULONG_PTR va)
+{
+    PEPROCESS process = PsGetCurrentProcess();
+    ULONG_PTR vpn = va >> PAGE_SHIFT;
+    BOOLEAN owned = process->AddressCreationLock.Owner == KeGetCurrentThread();
+    LONG64 reply = 1;
+    if (va < VIEWS || va >= LIMIT) return STATUS_ACCESS_VIOLATION;
+
+    if (!owned) MmLockAddressSpace(&process->Vm);
+    PMMVAD vad = process->VmDeleted ? NULL : MiLocateAddress((PVOID)va);
+    if (vad && vpn >= vad->StartingVpn && vpn <= vad->EndingVpn && !vad->u.VadFlags.PrivateMemory &&
+        vad->u.VadFlags.VadType == VadNone && vad->ControlArea && vad->u.VadFlags.Protection == MM_WRITECOPY)
+        reply = RbtCall(0x1a000000 | page((PVOID)va));
+    if (reply == 0) count_copy(process, vpn);
+    if (!owned) MmUnlockAddressSpace(&process->Vm);
+    return reply == 0 ? STATUS_SUCCESS : reply == 3 ? STATUS_NO_MEMORY : STATUS_ACCESS_VIOLATION;
 }
 
 /* Sparse private memory. Range requests take two words: the first page, then
@@ -211,11 +342,19 @@ static BOOLEAN sparse_run(PMMVAD vad, ULONG_PTR vpn, PULONG access, SIZE_T *page
     return TRUE;
 }
 
+/* Sparse pages that the host has just committed, or given back. */
 static VOID charge_process(SIZE_T pages)
 {
     PEPROCESS process = PsGetCurrentProcess();
     process->CommitCharge += pages;
     if (process->CommitCharge > process->CommitChargePeak) process->CommitChargePeak = process->CommitCharge;
+    charge_memory(&sparseMemory, pages);
+}
+
+static VOID refund_process(SIZE_T pages)
+{
+    PsGetCurrentProcess()->CommitCharge -= pages;
+    refund_memory(&sparseMemory, pages);
 }
 
 /* MiInsertVadEx has already charged a committed VAD, but not its process. */
@@ -236,7 +375,7 @@ NTSTATUS RbtSparseRelease(PMMVAD vad)
 {
     NTSTATUS status = sparse_range(SPARSE_RELEASE, vad->StartingVpn, vad->EndingVpn - vad->StartingVpn + 1, 0);
     if (!NT_SUCCESS(status)) return status;
-    PsGetCurrentProcess()->CommitCharge -= vad->u.VadFlags.CommitCharge;
+    refund_process(vad->u.VadFlags.CommitCharge);
     vad->u.VadFlags.CommitCharge = 0;
     set_guard(vad, 0);
     return status;
@@ -286,7 +425,7 @@ NTSTATUS RbtSparseDecommit(PMMVAD vad, ULONG_PTR start, ULONG_PTR end)
     NTSTATUS status = sparse_range(SPARSE_DECOMMIT, first, last - first + 1, 0);
     if (!NT_SUCCESS(status)) return status;
     vad->u.VadFlags.CommitCharge -= committed;
-    PsGetCurrentProcess()->CommitCharge -= committed;
+    refund_process(committed);
     update_guard(vad, first, last, 0);
     return status;
 }

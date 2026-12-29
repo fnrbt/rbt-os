@@ -1,5 +1,6 @@
-/* NtLockFile, NtUnlockFile, NtNotifyChangeDirectoryFile and NtFsControlFile for an
- * isolated client, on CowFs volumes. Included by split_desktop.inc.
+/* NtLockFile, NtUnlockFile, NtNotifyChangeDirectoryFile, NtFsControlFile, NtReadFile
+ * and NtWriteFile for an isolated client, on CowFs volumes. Included by
+ * split_desktop.inc.
  *
  * The genuine services will not do. They signal the client's event as soon as the
  * request completes, when its results are still in private copies. On an
@@ -16,6 +17,23 @@
  *  - the event is signaled after that. It is signaled even if the results could
  *    not be delivered, as in NT, or a waiter would hang.
  *
+ * Reads and writes, on synchronous files only, are here for another reason. If the
+ * driver fails one at once, the genuine service returns the status but leaves the
+ * status block alone, unlike NTFS. From outside, that looks just like a call that
+ * it refused itself, which must not touch the block. Here the two are distinct:
+ * only what the driver has completed gets to io_conclude.
+ *
+ * A write of nearly 1 MiB or more is a bulk write (split_bulk). It is one request
+ * under one hold of the file's lock, like any other, but the driver reads the data
+ * from the capture itself. The capture is tied to the file that it was judged for,
+ * so if the handle leads elsewhere by now, the data goes nowhere.
+ *
+ * A read of that size, up to 2 MiB, is a bulk read (split_borrow), and the boot volume
+ * serves those too. It has no IRP and no buffer. The capture knows only where the data
+ * is to go. The volume lends the bytes that it has read to split_lend, which copies as
+ * many as there are straight to the client. The volume is never given an address of the
+ * client's. Files on any other device keep the ordinary limit.
+ *
  * A request that was pended on an asynchronous file ends in a special kernel APC.
  * A normal one would not run in the critical region where NT rundown waits for a
  * thread's requests. Thread exit cancels them earlier (io_exit), while the thread
@@ -25,7 +43,11 @@
  * below and in any thread; return STATUS_PENDING if and only if it has marked the
  * IRP pending; promptly complete a pending IRP that is cancelled or whose file
  * object is cleaned up; report no more bytes than the output holds; and leave the
- * buffers, which are nonpaged and not its own, alone after completion. */
+ * buffers, which are not its own, alone after completion. They are nonpaged, but for
+ * the data of a bulk write: that is in paged pool, to be read below DISPATCH_LEVEL
+ * only, and never to be written. */
+
+#include "documents.h"
 
 #define IO_TAG 'oipS'
 
@@ -43,6 +65,10 @@ typedef struct {
     CAPTURE *Capture;
     ULONG64 Block, Output; /* Private addresses. Output may be zero. */
     LARGE_INTEGER Length;  /* Of a lock. The driver keeps a pointer to it. */
+    PVOID System;          /* The driver's own buffer for a read or write, or null. */
+    LARGE_INTEGER Offset;  /* Of a read or write, unless Position is set. */
+    IOP_TRANSFER_TYPE Transfer;
+    BOOLEAN Position;      /* It starts at the file's position. */
     volatile LONG State;   /* If Wait is not set. */
     BOOLEAN Wait;          /* The service itself waits for completion. */
     BOOLEAN Pended;
@@ -58,6 +84,7 @@ static VOID io_free(IO_CALL *call)
         KeLowerIrql(irql);
         IoFreeIrp(call->Irp);
     }
+    if (call->System) ExFreePoolWithTag(call->System, IO_TAG);
     if (call->Capture) split_discard(call->Capture);
     if (call->Event) ObDereferenceObject(call->Event);
     /* If this was the last reference, OB closes the file later, at PASSIVE_LEVEL. */
@@ -65,20 +92,24 @@ static VOID io_free(IO_CALL *call)
     ExFreePoolWithTag(call, IO_TAG);
 }
 
-/* The driver has completed the request. Publish first, then signal. As in NT, a
- * request that fails at once has only its status as a result, and so has one that
- * fails while the service waits. */
+/* The driver has completed the request. Publish first, then signal, if
+ * split_conclude finds that a signal is due. */
 static NTSTATUS io_conclude(IO_CALL *call, BOOLEAN deliver)
 {
     const IO_STATUS_BLOCK *result = &call->Irp->IoStatus;
     NTSTATUS status = result->Status;
     CAPTURE *cap = call->Capture;
+    BOOLEAN signal;
     call->Capture = NULL;
-    if (NT_ERROR(status) && (call->Wait || !call->Pended)) {
-        split_discard(cap);
-        return status;
+    /* What a read moved. split_complete refuses a count that is too large. */
+    if (call->System && call->Output && !NT_ERROR(status)) {
+        const CAPTURE_BUFFER *output = split_owner(cap, call->Output, 1);
+        if (output && result->Information <= output->Bytes)
+            RtlCopyMemory((PVOID)call->Output, call->System, result->Information);
     }
-    status = split_complete(cap, call->Block, call->Output, status, result->Information, deliver);
+    status = split_conclude(cap, call->Block, call->Output, status, result->Information,
+                            call->Wait, call->Pended, deliver, &signal);
+    if (!signal) return status;
     if (call->Event) KeSetEvent(call->Event, IO_NO_INCREMENT, FALSE);
     else if (!call->Wait) {
         /* The client may wait for the file itself. */
@@ -143,21 +174,35 @@ static NTSTATUS NTAPI io_done(PDEVICE_OBJECT device, PIRP irp, PVOID context)
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+static BOOLEAN io_transfer(ULONG service)
+{
+    return service == SERVICE_ReadFile || service == SERVICE_WriteFile;
+}
+
 /* The objects are looked up once more, and for good. Another thread may have
  * closed or replaced the handles since the policy looked at them. */
 static NTSTATUS io_reference(IO_CALL *call, ULONG service, const ULONG64 *args)
 {
     OBJECT_HANDLE_INFORMATION information;
-    ACCESS_MASK rights;
     PVOID object;
-    NTSTATUS status = policy_io_rights(service, args, &rights);
-    if (!NT_SUCCESS(status)) return status;
-    status = ObReferenceObjectByHandle((HANDLE)args[0], 0, IoFileObjectType, UserMode, &object, &information);
+    NTSTATUS status = ObReferenceObjectByHandle((HANDLE)args[0], 0, IoFileObjectType, UserMode, &object, &information);
     if (!NT_SUCCESS(status)) return status;
     call->File = object;
-    if (!RbtCowFile(call->File) || (rights && !(information.GrantedAccess & rights))) return STATUS_ACCESS_DENIED;
+    if (!split_bound(call->Capture, object)) return STATUS_INVALID_HANDLE;
+    const BOOLEAN volume = call->Capture->Borrowed ? policy_bulk_source(call->File) : RbtCowFile(call->File);
+    status = fsctl_admit(service, args, volume, information.GrantedAccess);
+    if (!NT_SUCCESS(status)) return status;
     /* No client can associate a completion port, and none would be told here. */
     if (call->File->CompletionContext) return STATUS_NOT_SUPPORTED;
+    if (io_transfer(service)) {
+        /* policy_transfer has asked this of the handle, as it was then. */
+        if (!(call->File->Flags & FO_SYNCHRONOUS_IO)) return STATUS_NOT_SUPPORTED;
+        const ULONG sector = call->File->Flags & FO_NO_INTERMEDIATE_BUFFERING ?
+                             IoGetRelatedDeviceObject(call->File)->SectorSize : 0;
+        status = fsctl_transfer(service == SERVICE_WriteFile, (const LONGLONG *)args[7], (ULONG)args[6], sector,
+                                information.GrantedAccess, &call->Offset.QuadPart, &call->Position);
+        if (!NT_SUCCESS(status)) return status;
+    }
     if (service == SERVICE_UnlockFile || !args[1]) return STATUS_SUCCESS;
     status = ObReferenceObjectByHandle((HANDLE)args[1], EVENT_MODIFY_STATE, ExEventObjectType, UserMode, &object, NULL);
     if (NT_SUCCESS(status)) call->Event = object;
@@ -232,6 +277,40 @@ static NTSTATUS io_build(IO_CALL *call, PDEVICE_OBJECT device, ULONG service, co
         }
         break;
     }
+    case SERVICE_ReadFile:
+    case SERVICE_WriteFile: {
+        const BOOLEAN write = service == SERVICE_WriteFile;
+        const ULONG length = (ULONG)args[6], key = args[8] ? *(const ULONG *)args[8] : 0;
+        /* As in NT, a nonpaged buffer for as long as the request lasts. The captures
+         * have too little nonpaged memory for transfers of any size. A bulk write has
+         * no second buffer: the capture stays until the request is done. */
+        const BOOLEAN bulk = call->Capture->File != NULL;
+        if (length && !bulk) {
+            call->System = ExAllocatePoolWithTag(NonPagedPool, length, IO_TAG);
+            if (!call->System) return STATUS_INSUFFICIENT_RESOURCES;
+            if (write) RtlCopyMemory(call->System, (PVOID)args[5], length);
+        }
+        call->Block = args[4];
+        call->Transfer = write ? IopWriteTransfer : IopReadTransfer;
+        irp->AssociatedIrp.SystemBuffer = bulk ? (PVOID)args[5] : call->System;
+        irp->Flags = IRP_BUFFERED_IO | (write ? IRP_WRITE_OPERATION : IRP_READ_OPERATION | IRP_INPUT_OPERATION);
+        if (call->File->Flags & FO_NO_INTERMEDIATE_BUFFERING) irp->Flags |= IRP_NOCACHE;
+        /* io_send sets the offset. */
+        if (write) {
+            stack->MajorFunction = IRP_MJ_WRITE;
+            if (call->File->Flags & FO_WRITE_THROUGH) stack->Flags = SL_WRITE_THROUGH;
+            stack->Parameters.Write.Length = length;
+            stack->Parameters.Write.Key = key;
+        } else {
+            /* If the data and the status block share one place, NT writes the
+             * block last. */
+            if (args[5] != args[4]) call->Output = args[5];
+            stack->MajorFunction = IRP_MJ_READ;
+            stack->Parameters.Read.Length = length;
+            stack->Parameters.Read.Key = key;
+        }
+        break;
+    }
     default:
         return STATUS_INVALID_SYSTEM_SERVICE;
     }
@@ -264,21 +343,35 @@ static NTSTATUS io_send(IO_CALL *call, PDEVICE_OBJECT device, ULONG service)
             return NT_SUCCESS(status) ? STATUS_CANCELLED : status;
         }
     }
+    if (io_transfer(service)) {
+        PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(call->Irp);
+        /* Only the lock keeps other transfers from moving it. */
+        if (call->Position) call->Offset = file->CurrentByteOffset;
+        if (service == SERVICE_WriteFile) stack->Parameters.Write.ByteOffset = call->Offset;
+        else stack->Parameters.Read.ByteOffset = call->Offset;
+    }
     /* Has the I/O manager tell the driver when this process closes its handle. */
     if (service == SERVICE_LockFile) file->LockOperation = TRUE;
     if (call->Event) KeClearEvent(call->Event);
     if (synchronous || !call->Wait) KeClearEvent(&file->Event);
-    IopUpdateOperationCount(IopOtherTransfer);
+    IopUpdateOperationCount(call->Transfer);
 
     if (call->Wait) {
         if (IoCallDriver(device, call->Irp) == STATUS_PENDING) {
             call->Pended = TRUE;
             io_wait(call);
         }
+        const IO_STATUS_BLOCK result = call->Irp->IoStatus;
+        const BOOLEAN failed = NT_ERROR(result.Status);
         status = io_conclude(call, TRUE);
+        if (io_transfer(service) && !failed) IopUpdateTransferCount(call->Transfer, (ULONG)result.Information);
         if (synchronous) {
-            file->FinalStatus = status;
-            KeSetEvent(&file->Event, IO_NO_INCREMENT, FALSE);
+            /* A transfer that fails at once leaves the file unsignaled, as it does
+             * in the genuine services. */
+            if (!io_transfer(service) || !failed || call->Pended) {
+                file->FinalStatus = status;
+                KeSetEvent(&file->Event, IO_NO_INCREMENT, FALSE);
+            }
             IopUnlockFileObject(file);
         }
         io_free(call);
@@ -295,6 +388,63 @@ static NTSTATUS io_send(IO_CALL *call, PDEVICE_OBJECT device, ULONG service)
     status = io_conclude(call, TRUE);
     io_free(call);
     return pended ? STATUS_PENDING : status;
+}
+
+typedef struct {
+    PFILE_OBJECT File;
+    LARGE_INTEGER Offset;
+    ULONG Length, Key;
+} IO_BULK_READ;
+
+/* A CAPTURE_SOURCE. */
+static NTSTATUS io_borrow(PVOID request, CAPTURE_LOAN *loan)
+{
+    const IO_BULK_READ *read = request;
+    const UCHAR *bytes;
+    ULONG count;
+    if (PsIsThreadTerminating(PsGetCurrentThread())) return STATUS_CANCELLED;
+    if (RbtCowFile(read->File))
+        return RbtCowReadBulk(read->File, read->Offset, read->Length, read->Key, split_lend, loan);
+    /* The boot volume has no byte range locks, and its bytes never change or move. */
+    NTSTATUS status = RbtImageWindow(read->File, read->Offset.QuadPart, read->Length, &bytes, &count);
+    return NT_SUCCESS(status) ? split_lend(loan, bytes, count) : status;
+}
+
+/* What io_build, io_send and io_conclude do for any other read. io_reference has judged
+ * the file and the handle. This frees the call. */
+static NTSTATUS io_bulk_read(IO_CALL *call, const ULONG64 *args)
+{
+    PFILE_OBJECT file = call->File;
+    CAPTURE *cap = call->Capture;
+    IO_BULK_READ read;
+    ULONG moved;
+    NTSTATUS status = IopLockFileObject(file, UserMode);
+    if (status != STATUS_SUCCESS) {
+        io_free(call);
+        /* As in io_send. */
+        return NT_SUCCESS(status) ? STATUS_CANCELLED : status;
+    }
+    read.File = file;
+    /* Only the lock keeps other transfers from moving it. */
+    read.Offset = call->Position ? file->CurrentByteOffset : call->Offset;
+    read.Length = (ULONG)args[6];
+    read.Key = args[8] ? *(const ULONG *)args[8] : 0;
+    if (call->Event) KeClearEvent(call->Event);
+    KeClearEvent(&file->Event);
+    IopUpdateOperationCount(IopReadTransfer);
+    call->Capture = NULL; /* split_read ends it. */
+    status = split_read(cap, args[4], io_borrow, &read, &moved);
+    if (moved) {
+        file->CurrentByteOffset.QuadPart = read.Offset.QuadPart + moved;
+        IopUpdateTransferCount(IopReadTransfer, moved);
+        if (call->Event) KeSetEvent(call->Event, IO_NO_INCREMENT, FALSE);
+        /* A read that fails leaves both unsignaled. */
+        file->FinalStatus = status;
+        KeSetEvent(&file->Event, IO_NO_INCREMENT, FALSE);
+    }
+    IopUnlockFileObject(file);
+    io_free(call);
+    return status;
 }
 
 /* RbtSplitBegin has admitted and captured the call, and has the arguments point to
@@ -318,10 +468,12 @@ static ULONG64 NTAPI desktop_io(VOID)
     RtlZeroMemory(call, sizeof(*call));
     KeInitializeEvent(&call->Done, NotificationEvent, FALSE);
     call->State = IO_ISSUED;
+    call->Transfer = IopOtherTransfer;
     call->Capture = cap;
 
     PDEVICE_OBJECT device = NULL;
     NTSTATUS status = io_reference(call, service, args);
+    if (NT_SUCCESS(status) && cap->Borrowed) return (ULONG)io_bulk_read(call, args);
     if (NT_SUCCESS(status)) {
         device = IoGetRelatedDeviceObject(call->File);
         status = io_build(call, device, service, args);
@@ -338,8 +490,14 @@ static ULONG64 NTAPI desktop_io(VOID)
     return (ULONG)io_send(call, device, service);
 }
 
-static BOOLEAN io_service(ULONG service)
+/* Does desktop_io run this admitted call? Transfers on any other device stay with
+ * the genuine services. If the handle changes after this, io_reference judges the
+ * file that it then leads to. A bulk transfer never goes to a genuine service, even if
+ * its handle has changed already: io_reference then refuses it. */
+static BOOLEAN io_service(const CAPTURE *cap, ULONG service, const ULONG64 *args)
 {
+    if (cap && cap->File) return TRUE;
+    if (io_transfer(service)) return NT_SUCCESS(policy_cow_handle(args[0], STATUS_ACCESS_DENIED, NULL, NULL));
     return service == SERVICE_LockFile || service == SERVICE_UnlockFile ||
            service == SERVICE_NotifyChangeDirectoryFile || service == SERVICE_FsControlFile;
 }

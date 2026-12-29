@@ -3,7 +3,8 @@
 // Drives the validation, hashing and disk composition of NtGameGrant, all of which
 // the OS runs too, over real NtBranches leases on a RAM disk. Only the raw partition
 // is a stand-in: sparse sectors in memory, which can fail and which record each load.
-// The last test hashes 13 GiB twice.
+// The last test hashes its installation twice: 13 MiB, or 13 GiB with
+// --define:FULL_GAME_TEST or FULL_GAME_TEST=1 in the environment.
 #load "../../lib/storage/BlockClient.fs" "../../lib/storage/block_tree.fs" "../../lib/storage/VfsScope.fs" "../../lib/storage/CowFs.fs"
 #load "../../services/storage/block_lease.fs" "../../services/storage/block_pool.fs" "../packages/app_runner.fs"
 #load "NtProfile.fs" "NtFileNames.fs" "NtFileService.fs" "NtFileVolume.fs" "NtBranches.fs" "NtGameGrant.fs"
@@ -221,6 +222,11 @@ run "header" (fun () ->
     equal "empty" (Some 1L) (size (header 0u 0u 1u 1u 0u) 1L)
     equal "most slots" (Some 131073L) (size (header 0u 131072u 131073u 131073u 0u) 131073L)
     equal "largest" (Some limit) (size (header 0u 3u (uint32 limit) 4u 0u) Int64.MaxValue)
+    // Sizes in bytes, and capacities in sectors, that do not fit in 32 bits.
+    let large = 13L * 1024L * 1024L * 1024L / 512L
+    equal "13 GiB" (Some large) (size (header 0u 3u (uint32 large) 4u 0u) large)
+    equal "13 GiB truncated" None (size (header 0u 3u (uint32 large) 4u 0u) (large - 1L))
+    equal "capacity above 32 bits" (Some 100L) (size (header 0u 3u 100u 4u 0u) 0x100000001L)
 
     let bad what bytes capacity = equal what None (size bytes capacity)
     bad "truncated" (header 0u 3u 100u 4u 0u) 99L
@@ -462,21 +468,31 @@ run "death during a read" (fun () ->
     NtGameGrant.close grant
     NtBranches.close store)
 
-run "13 GiB installation" (fun () ->
-    let total = 13L * 1024L * 1024L * 1024L / 512L
-    let fourGiB = 0x100000000L / 512L
+let fullSize =
+#if FULL_GAME_TEST
+    true
+#else
+    Environment.GetEnvironmentVariable "FULL_GAME_TEST" = "1"
+#endif
+
+// The same test at both sizes: 13 units, with sectors marked around multiples of 4. In
+// GiB, those are where byte offsets outgrow 32 bits.
+run (if fullSize then "13 GiB installation" else "13 MiB installation") (fun () ->
+    let unitBytes = if fullSize then 1024L * 1024L * 1024L else 1024L * 1024L
+    let total = 13L * unitBytes / 512L
+    let boundary = 4L * unitBytes / 512L
     let media = Media (total + 2048L)
     media.Put(0L, header 0u 3u (uint32 total) 4u 0u)
-    let marked = [ 1L; fourGiB - 1L; fourGiB; 2L * fourGiB + 5L; total - 1L ]
+    let marked = [ 1L; boundary - 1L; boundary; 2L * boundary + 5L; total - 1L ]
     for sector in marked do media.Put(sector, content sector)
     media.Put(total, content total)
 
     let plan = planFor (media.Digest total)
     let before = GC.GetAllocatedBytesForCurrentThread()
     let grant = NtGameGrant.openGrant plan (Some medium) (fun () -> Some media.Source) |> good "open"
-    // One window, not a copy.
+    // One window, not a copy: the limit is far below the size of either installation.
     let allocated = GC.GetAllocatedBytesForCurrentThread() - before
-    if allocated > 64L * 1024L * 1024L then failwithf "%d bytes allocated" allocated
+    if allocated > (if fullSize then 64L else 1L) * 1024L * 1024L then failwithf "%d bytes allocated" allocated
     let hashed = media.Loads |> Seq.skip 1 |> Seq.sumBy (fun (struct (_, count)) -> int64 count)
     equal "whole installation hashed" total hashed
 
@@ -489,7 +505,7 @@ run "13 GiB installation" (fun () ->
     let loads = media.Loads.Count
     for sector in marked do
         for lease in [ a; b ] do expect (sprintf "sector %d" sector) lease (installAt + sector) (content sector)
-    for sector in [ 2L; fourGiB - 2L; fourGiB + 1L; 2L * fourGiB; total - 2L ] do
+    for sector in [ 2L; boundary - 2L; boundary + 1L; 2L * boundary; total - 2L ] do
         expect (sprintf "hole %d" sector) a (installAt + sector) (zeros 512)
     equal "the padding is unreachable" (Error BlockClient.OutOfBounds) (a.Disk.Read (installAt + total) (zeros 512))
     // Launching and reading cost only the windows in use.

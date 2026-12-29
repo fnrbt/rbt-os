@@ -114,6 +114,36 @@ static ULONG committed_pages(PVOID section)
     return ((PSECTION)section)->Segment->NumberOfCommittedPages;
 }
 
+/* What GlobalMemoryStatusEx divides by and subtracts, from where it gets them. */
+static BOOLEAN query_memory(SIZE_T *available)
+{
+    SYSTEM_BASIC_INFORMATION basic;
+    SYSTEM_PERFORMANCE_INFORMATION performance;
+    PROVE(section_status("SystemBasicInformation", ZwQuerySystemInformation(SystemBasicInformation,
+                          &basic, sizeof(basic), NULL)));
+    PROVE(section_status("SystemPerformanceInformation", ZwQuerySystemInformation(SystemPerformanceInformation,
+                          &performance, sizeof(performance), NULL)));
+    PROVE(basic.NumberOfPhysicalPages && performance.AvailablePages <= basic.NumberOfPhysicalPages);
+    PROVE((SIZE_T)performance.AvailablePages + performance.CommittedPages == basic.NumberOfPhysicalPages);
+    PROVE(performance.CommitLimit == basic.NumberOfPhysicalPages);
+    *available = performance.AvailablePages;
+    return TRUE;
+}
+
+/* The whole backing is charged at once, even if it is only reserved. */
+static BOOLEAN prove_memory(SIZE_T size)
+{
+    SIZE_T before, during, after;
+    PVOID section;
+    PROVE(query_memory(&before));
+    PROVE(create_section(SEC_RESERVE, size, &section));
+    PROVE(query_memory(&during));
+    ObDereferenceObject(section);
+    PROVE(query_memory(&after));
+    PROVE(before - during == size / PAGE_SIZE && after == before);
+    return TRUE;
+}
+
 BOOLEAN NTAPI RbtProveSections(ULONG identity)
 {
     const SIZE_T offset = MM_VIRTMEM_GRANULARITY;
@@ -125,6 +155,7 @@ BOOLEAN NTAPI RbtProveSections(ULONG identity)
     PEPROCESS process = PsGetCurrentProcess();
     PVOID section, session, readOnly = NULL;
 
+    PROVE(prove_memory(size));
     PROVE(create_section(SEC_RESERVE | 1, size, &section));
     PROVE(map_session(section, size, &session));
     PROVE(map_readonly(section, process, 0, size, &readOnly));

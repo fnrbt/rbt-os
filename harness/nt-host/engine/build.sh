@@ -168,8 +168,9 @@ if [[ ${RBT_NT_DESKTOP_SPLIT:-0} == 1 ]]; then
     # below can read them. native.py's client_out selects this output; its
     # GUI_ARTIFACTS, NTDLL, CSRSS, KBDUS and DESKTOP_EXTRAS (except the
     # RBT-owned CAP_DLL) must all be listed here. client.cmake delays the same
-    # comdlg32 and shcore imports as apps.cmake. Their sources are stock, except
-    # for comdlg32's file dialogs if the package asks for private ones. Always
+    # comdlg32 and shcore imports as apps.cmake. The images' sources are stock,
+    # except for one expression that client.cmake corrects in kernel32's create.c,
+    # and comdlg32's file dialogs if the package asks for private ones. Always
     # pass that choice: this tree is shared, and its cache holds the last one.
     # wsock32 is built for probes that request it, not for the default image.
     private_dialogs=
@@ -229,7 +230,6 @@ extern NTSTATUS RbtMapGameSection(PSECTION, PEPROCESS, PVOID *, ULONG_PTR, SIZE_
                                   PLARGE_INTEGER, PSIZE_T, SECTION_INHERIT, ULONG, ULONG);\
 extern BOOLEAN RbtCowFile(PFILE_OBJECT);\
 extern BOOLEAN RbtIsCowSection(PVOID);\
-extern NTSTATUS RbtCowImageSection(PFILE_OBJECT);\
 extern NTSTATUS RbtCreateCowSection(PVOID *, ACCESS_MASK, POBJECT_ATTRIBUTES,\
                                     PLARGE_INTEGER, ULONG, ULONG, PFILE_OBJECT);\
 extern NTSTATUS RbtMapCowSection(PVOID, PEPROCESS, PVOID *, ULONG_PTR, SIZE_T,\
@@ -239,8 +239,14 @@ extern NTSTATUS RbtMapCowSection(PVOID, PEPROCESS, PVOID *, ULONG_PTR, SIZE_T,\
     if (RbtIsCowSection(SectionObject))\
         return RbtMapCowSection(SectionObject, Process, BaseAddress, ZeroBits, CommitSize,\
                                 SectionOffset, ViewSize, InheritDisposition, AllocationType, Protect);
+1045i\
+        /* A CowFs file stays pinned until its image is gone. */\
+        RbtReleaseCowImage(ImageSectionObject->FileObject);
 2695c\
-    Status = RbtReadImage(FileObject, &FileOffset, Buffer, BufferSize, &Iosb);
+    if (RbtCowImage(FileObject))\
+        Status = RbtReadCowImage(FileObject, &FileOffset, Buffer, BufferSize, &Iosb);\
+    else\
+        Status = RbtReadImage(FileObject, &FileOffset, Buffer, BufferSize, &Iosb);
 4073i\
     Section = SectionObject;\
     if (RbtIsGameSection(Section))\
@@ -256,12 +262,16 @@ extern NTSTATUS RbtMapCowSection(PVOID, PEPROCESS, PVOID *, ULONG_PTR, SIZE_T,\
             if (!(AllocationAttributes & SEC_IMAGE))\
                 return RbtCreateDataSection(Section, DesiredAccess, ObjectAttributes,\
                                             MaximumSize, SectionPageProtection,\
-                                            AllocationAttributes, FileObject);
+                                            AllocationAttributes, FileObject);\
+            /* An image of a CowFs file takes a handle, whose rights can be checked. */\
+            if (RbtCowFile(FileObject)) return STATUS_INVALID_FILE_FOR_SECTION;
 4747s/MmMakeFileAccess\[Protection\]/MmMakeFileAccess[Protection \& 7]/
 4759i\
             if (RbtCowFile(FileObject)) {\
                 if (AllocationAttributes & SEC_IMAGE)\
-                    Status = RbtCowImageSection(FileObject);\
+                    Status = RbtCowImageSection(Section, DesiredAccess, ObjectAttributes,\
+                                                MaximumSize, SectionPageProtection,\
+                                                AllocationAttributes, FileObject, FileHandle);\
                 else\
                     Status = RbtCreateCowSection(Section, DesiredAccess, ObjectAttributes,\
                                                  MaximumSize, SectionPageProtection,\
@@ -423,11 +433,11 @@ SED
                 armsection.c vadnode.c virtual.c session.c iomgr.c iofunc.c null.inc procsup.c stubs.c work.c process.c wslist.cpp pagfault.c; do
         stage "$unit.new" "$unit"
     done
-    for unit in boot.c pool.c loader.c registry.c hive.c hive.h processor.h platform.cmake delay.cmake projection.c projection.h proof.c \
+    for unit in boot.c pool.c loader.c registry.c hive.c hive.h processor.h platform.cmake delay.cmake projection.c projection.h memory_budget.h proof.c \
                 graphics.c client.c io.c ea.inc stacks.c roots.c workers.c child.c nls.c parameters.c interrupts.c \
                 video.c video_settings.c video_probe.c volume.c volume.h documents.c documents.h disk.c disk.h input.c input.h logon.c \
                 rbtcap.c rbtcap.h rootless.c rootless.h split.c split.h \
-                game_media.h game_volume.h cow_volume.h cow_private.h cow_control.h cow_section.h game_window.h wave.c wave.h; do
+                game_media.h game_volume.h cow_volume.h cow_lease.h cow_private.h cow_control.h cow_section.h game_window.h wave.c wave.h; do
         stage "$here/$unit" "$unit"
     done
     if [[ ${RBT_NT_DESKTOP_SPLIT:-0} == 1 ]]; then

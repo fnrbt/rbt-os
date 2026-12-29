@@ -9,8 +9,9 @@ let private umSharedVa = umUserWindowBase + 0x10000L<userva>
 let private umExchangeVa = umUserWindowBase + 0x30000L<userva>
 let private engineDiskVa = umUserWindowBase + 0x35000L<userva>
 let private engineWaveVa = umUserWindowBase + 0x36000L<userva>
-// The file window, at most 2 MiB: all of page directory entry 1. No image page can
-// lie there, and engineShared lends the entry to every child root.
+// The file window, at most 2 MiB and 12 KiB: all of page directory entry 1 and the
+// first three pages of entry 2. No image page can lie there, as an image leaves
+// 0x200000 to 0xE00000 free, and engineShared lends both entries to every child root.
 let private engineFileVa = umUserWindowBase + 0x200000L<userva>
 
 // Each PT_LOAD receives zeroed physical pages; the kernel copies through
@@ -3664,14 +3665,42 @@ let private resourceCopy tables va (page: KPtr) (length: int) publish =
 // No half record survives an error or can be completed by another caller.
 // Image admission is likewise two words: 0x35 selects a unit, 0x36 commits.
 
-let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[]) root target requests replies mode (peer: UmCall option) (screen: DesktopScreen option) image (spaces: EngineSpace option[]) disk diskPage wavePage (fileRings: NtFileWire.Rings option) renderPage (services: DesktopServices) =
+// What one engine may spend, in pages. serveEngine enforces exactly these values,
+// and the engine learns them from its launch record.
+type private EngineBudget =
+    { // Section backings and copy-on-write pages.
+      SectionPages: int
+      // Commitment of all children together. Zero without the sparse window.
+      SparsePages: int }
+
+let private engineBudget () : EngineBudget =
+    // As NtSparse.reserve: the whole window must be active, and NX enabled.
+    let mutable sparse = hwReadMsr 0xC0000080 &&& 0x800L <> 0L
+    for index = 4 to 11 do
+        if not (pageSparsePdpt index) then sparse <- false
+    // One bounded aperture per engine, including the CSR based heap, less both
+    // pool grants and their read-only twins.
+    { SectionPages = UmSection.apertureSize / pageBytes - 4096
+      SparsePages = if sparse then 262144 else 0 }
+
+// BUDGET_GRANT in harness/nt-host/engine/memory_budget.h: magic, version, size and
+// both limits. RbtBoot consumes it before its PCR takes the page, and stops if
+// anything differs. The frame is new, zeroed and private to this instance.
+let private writeEngineBudget (frame: KPtr) (budget: EngineBudget) =
+    kWr64 frame 0<bytes> 0x3147445542544252L // "RBTBUDG1"
+    kWr32 frame 8<bytes> 1
+    kWr32 frame 12<bytes> 24
+    kWr32 frame 16<bytes> budget.SectionPages
+    kWr32 frame 20<bytes> budget.SparsePages
+
+let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn: EngineSpace option[]) root target requests replies mode (peer: UmCall option) (screen: DesktopScreen option) image (spaces: EngineSpace option[]) disk diskPage wavePage (fileRings: NtFileWire.Rings option) renderPage (services: DesktopServices) =
     let mutable active = 0
     let mutable next = 1
     let mutable current = target
     let mutable imageFaults = 0
     let mutable imageCloses = 0
     // One sparse commitment budget for every child of this engine.
-    let counter = NtSparse.budget 262144
+    let counter = NtSparse.budget budget.SparsePages
     let allocate () =
         let mutable slot = 0
         while slot < spaces.Length && Option.isSome spaces.[slot] do slot <- slot + 1
@@ -3865,8 +3894,7 @@ let private serveEngine delegation (host: int) (withdrawn: EngineSpace option[])
     let diagnostic = Array.zeroCreate<byte> 512
     let mutable used = 0
     let mutable expected = 0
-    // One bounded aperture per engine, including the CSR based heap.
-    let mutable remaining = UmSection.apertureSize / pageBytes - 4096
+    let mutable remaining = budget.SectionPages
     // The DLL being read from the file volume, the submission index at the last
     // doorbell, and the units of packaged images once they are needed.
     let mutable stage : FileStage option = None
@@ -4377,7 +4405,7 @@ let private supervisionReport mode (account: UserProcess.SupervisionAccount) =
 let private mapFileWindow root (rings: NtFileWire.Rings) =
     let struct (start, length) = NtFileWire.ringMemory rings
     let mutable at = 0<bytes>
-    let mutable ok = true
+    let mutable ok = length <= NtFileWire.MaxWindowBytes * 1<bytes>
     while ok && at < length do
         ok <- umTryMapUserPage root (engineFileVa + int64 at * 1L<userva>) (paddrOfKva (kAdd start at)) (umNx ||| umLoan ||| 7L)
         at <- at + pageBytes
@@ -4388,11 +4416,16 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
     | None -> false
     | Some instance ->
         let frames = if mode >= 4 then 32 else 3
+        let budget = engineBudget ()
         let mutable ready = true
         if mode >= 8 then
             ready <- if mode >= 10 then engineSharedData instance.Root else ntSharedData instance.Root
             for page = 1 to (if mode >= 10 then 4 else 1) do
-                if ready then ready <- not (kIsNull (privatePage instance.Root (umExchangeVa + int64 page * 4096L<userva>)))
+                if ready then
+                    let frame = privatePage instance.Root (umExchangeVa + int64 page * 4096L<userva>)
+                    ready <- not (kIsNull frame)
+                    // Only an engine has a page 4, its last one.
+                    if ready && page = 4 then writeEngineBudget frame budget
             for page = 1 to 15 do
                 if ready then ready <- not (kIsNull (privatePage instance.Root (umStackVa - int64 page * 4096L<userva>)))
         if mode >= 4 && ready then
@@ -4474,7 +4507,7 @@ let private pageInstance gate image mode peer (grants: int<bytes>[] option) scre
                             | _ when not pinned -> false
                             | Some pages, _ -> servePages t pages requests replies mode frames peer
                             | None, None -> false
-                            | None, Some owner -> serveEngine owner (int (int64 job.Host >>> 32)) withdrawn instance.Root t requests replies mode peer screen image spaces disk diskPage wavePage fileRings renderPage services
+                            | None, Some owner -> serveEngine budget owner (int (int64 job.Host >>> 32)) withdrawn instance.Root t requests replies mode peer screen image spaces disk diskPage wavePage fileRings renderPage services
                         let forced = interrupted screen || stopRequested services
                         if forced || not protocol then
                             Option.iter UserProcess.revokeSupervision delegation
@@ -4795,7 +4828,13 @@ let private applicationWorker (gate, media, port, disk, files: NtFileWire.Port, 
 
 // Each page needs a layout record and frame pointer; each child root needs an
 // admission table spanning both image intervals.
-let private desktopHeap pages = heapSize ((4194304L + int64 pages * 256L) * 1L<bytes>)
+let private desktopHeapBytes pages = 4194304L + int64 pages * 256L
+let private desktopHeap pages = heapSize (desktopHeapBytes pages * 1L<bytes>)
+
+// For a desktop which may mount its volumes itself, and then serves its guest's file
+// calls on its own heap. A heap is two semispaces, and each needs the room.
+let private fileDesktopHeap pages =
+    heapSize ((desktopHeapBytes pages + 2L * int64 NtFileWire.ServiceHeapBytes) * 1L<bytes>)
 
 // Only the launching process can use this: the control right never moves.
 type UmApplication = private { Worker: ProcIdentity; Control: EndpointCtl }
@@ -4872,7 +4911,7 @@ let private pagePair gate (image: LoadedImage) profile grants displayA displayB 
                 | Some services when not (gpuPortAvailable graphics) || gpuPortAvailable display ->
                     Some (gate, image, mode, peer, result, grants, display, disk, services)
                 | _ -> None
-        let heap = if profile = 10 then desktopHeap image.Frames.Length else heapSize 1048576L<bytes>
+        let heap = if profile = 10 then fileDesktopHeap image.Frames.Length else heapSize 1048576L<bytes>
         let id = spawnWithEndpointWiring "page-pair" 0 heap 131072L<bytes> wire pageWorker
         if int64 id = 0L then putS "[PAGER] page worker launch failed\n"
         struct (ctl, recv, id)
@@ -5012,7 +5051,7 @@ let umPagerStart gate media (size: int<bytes>) profile left right (diskBoot: ((i
                 if moved = 0L<recvendpoint> then None
                 else Some (gate, media, size, profile, a, b, Some (labels, moved), services, units, grantTcp (), grantResources ())
             | None -> Some (gate, media, size, profile, a, b, None, services, units, grantTcp (), grantResources ())
-    let heap = if profile = 10 then desktopHeap (size / pageBytes) else heapSize 1048576L<bytes>
+    let heap = if profile = 10 then fileDesktopHeap (size / pageBytes) else heapSize 1048576L<bytes>
     let id = spawnWithEndpointWiring "page-owner" 0 heap 131072L<bytes> wire pagerComposer
     bufFrozenRelease media
     if int64 id = 0L then

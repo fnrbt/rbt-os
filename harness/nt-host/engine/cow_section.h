@@ -26,7 +26,8 @@
  *
  * Lock order: a process's address creation lock, COW_FILE.Lock, then the locks
  * inside MmMapViewInSystemSpaceEx, or a lease of the shared window. No kernel view
- * is opened or closed during a lease. Nothing touches user or pageable client
+ * is opened during a lease. A bulk read closes its views during one, which is safe as
+ * nothing waits for a lease inside those locks. Nothing touches user or pageable client
  * memory, or drops a file or section reference that could come back here, while it
  * holds COW_FILE.Lock. COW_FILE.ImageLock and cow_image_lock are taken without
  * COW_FILE.Lock, never both, and before a lease. */
@@ -39,6 +40,7 @@
 #define MODULE_INVOLVED_IN_ARM3
 #endif
 #include <mm/ARM3/miarm.h>
+#include "projection.h"
 
 #define COW_MAP_LIMIT (4096u * PAGE_SIZE) /* The largest backing that RbtBack reserves. */
 #define COW_MAP_WINDOW 65536u             /* The kernel's own views are temporary and this small. */
@@ -269,39 +271,13 @@ static NTSTATUS cow_map_size(PFILE_OBJECT file, ULONG kind, PLONGLONG size)
     return STATUS_SUCCESS;
 }
 
-/* One read or write of 1 to COW_MAP_WINDOW bytes of resident memory, which even the
- * smallest shared window can carry. `access` is the kind of pin for a paging read,
- * and otherwise the key of the caller's byte range locks. On success some bytes have
- * moved, and `at` is where in the file they are. */
-static NTSTATUS cow_map_move(PFILE_OBJECT file, ULONG op, ULONG access, BOOLEAN append, LONGLONG offset,
+/* cow_transact for a file object, which may already have been cleaned up. The memory
+ * manager's own requests have no IRP. They are at most COW_MAP_WINDOW bytes, which even
+ * the smallest shared window can carry. */
+static NTSTATUS cow_map_move(PFILE_OBJECT file, PIRP irp, ULONG op, ULONG access, BOOLEAN append, LONGLONG offset,
                              PUCHAR data, ULONG length, PULONG moved, PLONGLONG at)
 {
-    BOOLEAN write = op == CowWrite;
-    COW_HEAD head;
-    COW_LEASE lease;
-    cow_map_begin(&head, op, file);
-    head.Request.Access = access;
-    if (!append) head.Request.Offset = offset;
-    if (write) {
-        head.Request.DataBytes = length;
-        head.Request.Flag = append;
-    } else {
-        head.Request.Length = length;
-    }
-
-    cow_lease(&lease, BYTES_TO_PAGES(length));
-    if (write) RtlCopyMemory(cow_bulk(&lease), data, length);
-    NTSTATUS status = cow_call(&lease, &head, length);
-    ULONG count = write ? head.Reply.Information : head.Reply.DataBytes;
-    if (NT_SUCCESS(status)) {
-        *at = append ? (LONGLONG)head.Reply.Size - count : offset;
-        if (count > length || head.Reply.NameBytes || *at < 0) status = STATUS_DRIVER_INTERNAL_ERROR;
-        else if (!count) status = write ? STATUS_DRIVER_INTERNAL_ERROR : STATUS_END_OF_FILE;
-        else if (!write) RtlCopyMemory(data, cow_bulk(&lease), count);
-    }
-    cow_return(&lease);
-    *moved = NT_SUCCESS(status) ? count : 0;
-    return status;
+    return cow_transact(file->FsContext2, irp, op, access, append, offset, data, length, moved, at);
 }
 
 /* ---- Kernel views ---- */
@@ -363,6 +339,15 @@ static ULONG cow_map_overlap(const COW_FILE *node, LONGLONG offset, ULONG length
     return (ULONG)min((LONGLONG)length, node->Capacity - offset);
 }
 
+/* Put the bytes that differ between the two sets of pages over a copy of the file's. */
+static VOID cow_map_merge(PUCHAR bytes, const UCHAR *live, const UCHAR *sent, ULONG length)
+{
+    for (ULONG i = 0; i < length; ++i) {
+        const UCHAR value = ((const volatile UCHAR *)live)[i];
+        if (value != sent[i]) bytes[i] = value;
+    }
+}
+
 /* Put dirty bytes over what the authority returned. */
 static NTSTATUS cow_map_overlay(const COW_FILE *node, LONGLONG offset, PUCHAR bytes, ULONG length)
 {
@@ -371,28 +356,58 @@ static NTSTATUS cow_map_overlay(const COW_FILE *node, LONGLONG offset, PUCHAR by
     if (!length || !node->Shadow) return STATUS_SUCCESS;
     NTSTATUS status = cow_window_pair(node, (ULONG)offset, length, &live, &sent);
     if (!NT_SUCCESS(status)) return status;
-    for (ULONG i = 0; i < length; ++i) {
-        const UCHAR value = ((const volatile UCHAR *)live.Bytes)[i];
-        if (value != sent.Bytes[i]) bytes[i] = value;
-    }
+    cow_map_merge(bytes, live.Bytes, sent.Bytes, length);
     cow_window_close(&sent);
     cow_window_close(&live);
     return status;
 }
 
-/* The authority has taken these bytes from a file write. */
-static NTSTATUS cow_map_apply(const COW_FILE *node, LONGLONG offset, const UCHAR *bytes, ULONG length)
+/* Views of the first 64 KiB unit of a file with a master, for cow_map_sync to move
+ * along. Each has as many pages as any unit of the file. */
+static NTSTATUS cow_map_reserve(const COW_FILE *node, COW_SPAN *live, COW_SPAN *sent)
 {
-    COW_SPAN live, sent;
-    length = cow_map_overlap(node, offset, length);
-    if (!length) return STATUS_SUCCESS;
-    NTSTATUS status = cow_window_pair(node, (ULONG)offset, length, &live, &sent);
-    if (!NT_SUCCESS(status)) return status;
-    RtlCopyMemory(live.Bytes, bytes, length);
-    if (sent.Base) RtlCopyMemory(sent.Bytes, bytes, length);
-    cow_window_close(&sent);
-    cow_window_close(&live);
-    return status;
+    return cow_window_pair(node, 0, min(node->Capacity, COW_MAP_WINDOW), live, sent);
+}
+
+/* Make a reserved view show another unit, at the same address. The memory manager only
+ * knows that the address is taken, and by which section, and both stay true.
+ *
+ * This can't fail. The host needs a free view record of the section, one of this
+ * address space, and page tables for the address. Taking the old projection away frees
+ * the first two and leaves the third. At DISPATCH_LEVEL no other thread can use them in
+ * between. So a refusal means lost ownership, as in RbtCommit: never go on with it. */
+static VOID cow_window_slide(const COW_SPAN *window, PVOID section, ULONG unit, ULONG length)
+{
+    PCONTROL_AREA area = ((PSECTION)section)->Segment->ControlArea;
+    KIRQL irql;
+    KeRaiseIrql(DISPATCH_LEVEL, &irql);
+    RbtUnproject(area, window->Base);
+    if (!NT_SUCCESS(RbtProject(area, window->Base, unit >> PAGE_SHIFT, BYTES_TO_PAGES(length), MM_READWRITE)))
+        __builtin_trap();
+    KeLowerIrql(irql);
+}
+
+/* Bring the file's pages in step with what one call moved. After a write both sets get
+ * its bytes. After a read the dirty bytes go over those that the authority returned.
+ * The views come from cow_map_reserve, before the call. So nothing here can fail, and a
+ * committed write never leaves a stale view. This takes no lock, so there may be a lease. */
+static VOID cow_map_sync(const COW_FILE *node, BOOLEAN write, LONGLONG at, PUCHAR bytes, ULONG length,
+                         const COW_SPAN *live, const COW_SPAN *sent)
+{
+    length = cow_map_overlap(node, at, length);
+    for (ULONG done = 0, part; done < length; done += part) {
+        ULONG offset = (ULONG)at + done, skew = offset % COW_MAP_WINDOW, unit = offset - skew;
+        ULONG span = min(node->Capacity - unit, COW_MAP_WINDOW);
+        part = min(length - done, COW_MAP_WINDOW - skew);
+        cow_window_slide(live, node->Master, unit, span);
+        if (sent->Base) cow_window_slide(sent, node->Shadow, unit, span);
+        if (write) {
+            RtlCopyMemory(live->Bytes + skew, bytes + done, part);
+            if (sent->Base) RtlCopyMemory(sent->Bytes + skew, bytes + done, part);
+        } else if (sent->Base) {
+            cow_map_merge(bytes + done, live->Bytes + skew, sent->Bytes + skew, part);
+        }
+    }
 }
 
 /* ---- The pager. The caller holds the file's lock. ---- */
@@ -410,7 +425,7 @@ static NTSTATUS cow_map_fill(COW_FILE *node, PFILE_OBJECT holder, ULONG kind, UL
         for (ULONG done = 0; NT_SUCCESS(status) && done < data;) {
             ULONG moved;
             LONGLONG from;
-            status = cow_map_move(holder, CowPagingRead, kind, FALSE, (LONGLONG)at + done, live.Bytes + done,
+            status = cow_map_move(holder, NULL, CowPagingRead, kind, FALSE, (LONGLONG)at + done, live.Bytes + done,
                                   data - done, &moved, &from);
             done += moved;
         }
@@ -746,55 +761,32 @@ static BOOLEAN cow_mapped_io(PIRP irp, PIO_STACK_LOCATION stack, COW_OPEN *open,
 {
     COW_FILE *node = open->Mapping;
     PFILE_OBJECT file = stack->FileObject;
-    BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
-    LONGLONG offset = write ? stack->Parameters.Write.ByteOffset.QuadPart : stack->Parameters.Read.ByteOffset.QuadPart;
-    ULONG length = write ? stack->Parameters.Write.Length : stack->Parameters.Read.Length, done = 0;
-    ULONG key = write ? stack->Parameters.Write.Key : stack->Parameters.Read.Key;
-    PUCHAR buffer;
+    COW_SPAN live = {0}, sent = {0};
+    COW_IO io;
+    ULONG moved = 0;
+    LONGLONG at = 0;
 
-    if (!node || !length || !(open->Access & (write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA)))
-        return FALSE;
-    BOOLEAN append = write && (offset == -1 || !(open->Access & FILE_WRITE_DATA));
-    if (append) offset = 0;
-    if (offset < 0 || offset > MAXLONGLONG - length) return FALSE;
-
-    NTSTATUS status = cow_buffer(irp, length, &buffer);
-    if (!NT_SUCCESS(status)) {
-        *result = status;
-        return TRUE;
-    }
+    /* cow_transfer reports whatever is wrong with the request. */
+    if (!node || !NT_SUCCESS(cow_io_begin(open, irp, stack, &io)) || !io.Length) return FALSE;
 
     KeAcquireGuardedMutex(&node->Lock);
-    if (write ? !node->Master : !node->Shadow) {
-        if (write) *result = cow_transfer(open, irp, stack);
+    if (io.Write ? !node->Master : !node->Shadow) {
+        if (io.Write) *result = cow_transfer(open, irp, stack);
         KeReleaseGuardedMutex(&node->Lock);
-        return write;
+        return io.Write;
     }
-    LONGLONG end = offset;
-    while (done < length) {
-        ULONG part = min(length - done, COW_MAP_WINDOW), moved;
-        LONGLONG at;
-        status = cow_map_move(file, write ? CowWrite : CowRead, key, append, offset + done, buffer + done, part,
-                              &moved, &at);
-        if (!NT_SUCCESS(status)) break;
-        /* If a write can't reach the pages, stop there although the file has the
-         * bytes: its views would otherwise be stale in silence. */
-        status = write ? cow_map_apply(node, at, buffer + done, moved)
-                       : cow_map_overlay(node, at, buffer + done, moved);
-        if (!NT_SUCCESS(status)) break;
-        done += moved;
-        end = at + moved;
-        if (moved < part) break;
-    }
+    /* Have the views of cow_map_sync before the call. If there is no room for them, do
+     * nothing at all. Only the authority knows where an append will go. */
+    NTSTATUS status = STATUS_SUCCESS;
+    if (io.Append || cow_map_overlap(node, io.Offset, io.Length)) status = cow_map_reserve(node, &live, &sent);
+    if (NT_SUCCESS(status))
+        status = cow_map_move(file, irp, io.Write ? CowWrite : CowRead, io.Key, io.Append, io.Offset, io.Buffer,
+                              io.Length, &moved, &at);
+    if (NT_SUCCESS(status) && live.Base) cow_map_sync(node, io.Write, at, io.Buffer, moved, &live, &sent);
+    cow_window_close(&sent);
+    cow_window_close(&live);
     KeReleaseGuardedMutex(&node->Lock);
-
-    if (!done) {
-        *result = NT_SUCCESS(status) ? STATUS_END_OF_FILE : status;
-        return TRUE;
-    }
-    if ((file->Flags & FO_SYNCHRONOUS_IO) && !(irp->Flags & IRP_PAGING_IO)) file->CurrentByteOffset.QuadPart = end;
-    irp->IoStatus.Information = done;
-    *result = STATUS_SUCCESS;
+    *result = NT_SUCCESS(status) ? cow_io_end(irp, file, at + moved, moved) : status;
     return TRUE;
 }
 
@@ -1226,8 +1218,8 @@ NTSTATUS RbtReadCowFile(PFILE_OBJECT file, PVOID buffer, ULONG length, PIO_STATU
             PUCHAR bytes = (PUCHAR)buffer + done;
             ULONG moved;
             LONGLONG at;
-            status = cow_map_move(file, CowRead, 0, FALSE, done, bytes, min(length - done, COW_MAP_WINDOW), &moved,
-                                  &at);
+            status = cow_map_move(file, NULL, CowRead, 0, FALSE, done, bytes, min(length - done, COW_MAP_WINDOW),
+                                  &moved, &at);
             if (NT_SUCCESS(status)) status = cow_map_overlay(node, at, bytes, moved);
             if (!NT_SUCCESS(status)) break;
             done += moved;

@@ -388,6 +388,66 @@ static BOOLEAN run_win32(void)
     return TRUE;
 }
 
+#define BULK_MAX 0x200000
+#define BULK_EDGE 4096 /* The guard on each side of the buffer. */
+
+static UCHAR bulk[BULK_EDGE + BULK_MAX + BULK_EDGE];
+
+static BOOLEAN bulk_guarded(ULONG from, ULONG to)
+{
+    for (; from < to; ++from)
+        if (bulk[from] != GUARD) return FALSE;
+    return TRUE;
+}
+
+/* Extra fields: the digest of the bytes read, then whether the rest of the
+ * requested length, the guard before it, and everything after it are intact. */
+static void bulk_read(const char *key, HANDLE file, LONG64 at, ULONG length)
+{
+    LARGE_INTEGER offset = {.QuadPart = at};
+    UCHAR *buffer = bulk + BULK_EDGE;
+    /* Volatile, so that this does not become a call to memset. */
+    for (ULONG i = 0; i < sizeof(bulk); ++i) ((volatile UCHAR *)bulk)[i] = GUARD;
+    NTSTATUS status = NtReadFile(file, NULL, NULL, NULL, fresh(), buffer, length, &offset, NULL);
+    ULONG count = NT_SUCCESS(status) && io.Information <= length ? (ULONG)io.Information : 0;
+    SAY(key, (ULONG)status, (ULONG)io.Status, io.Information, digest(buffer, count),
+        bulk_guarded(BULK_EDGE + count, BULK_EDGE + length), bulk_guarded(0, BULK_EDGE),
+        bulk_guarded(BULK_EDGE + length, sizeof(bulk)));
+}
+
+/* Requests far longer than the file. 7za reads 1 MiB at a time. */
+static BOOLEAN eof_bulk(void)
+{
+    static const WCHAR path[] = AT(L"eof-bulk.bin");
+    static const struct {
+        const char *Key;
+        ULONG Offset, Length;
+    } cases[] = {
+        {"eof.bulk_1m_whole", 0, 0x100000},
+        {"eof.bulk_1m_cross_page", 4090, 0x100000},
+        {"eof.bulk_1m_tail", PART - 10, 0x100000},
+        {"eof.bulk_1m_end", PART, 0x100000},
+        {"eof.bulk_2m_whole", 0, BULK_MAX},
+        {"eof.bulk_2m_cross_page", 4090, BULK_MAX},
+        {"eof.bulk_2m_tail", PART - 10, BULK_MAX},
+        {"eof.bulk_2m_end", PART, BULK_MAX},
+    };
+    HANDLE file = create("eof.bulk_create", path);
+    if (!file) return FALSE;
+    BOOLEAN written = NT_SUCCESS(write_at("eof.bulk_write", file, 0, body, PART));
+    for (ULONG i = 0; written && i < ARRAYSIZE(cases); ++i)
+        bulk_read(cases[i].Key, file, cases[i].Offset, cases[i].Length);
+    shut(file);
+    if (!written) return FALSE;
+
+    file = reopen("eof.bulk_open_write_only", path, FILE_WRITE_DATA);
+    if (!file) return FALSE;
+    bulk_read("eof.bulk_1m_denied", file, 0, 0x100000);
+    bulk_read("eof.bulk_2m_denied", file, 0, BULK_MAX);
+    shut(file);
+    return TRUE;
+}
+
 static BOOLEAN run_eof(void)
 {
     HANDLE file = create("eof.create", AT(L"eof.bin"));
@@ -409,7 +469,7 @@ static BOOLEAN run_eof(void)
         standard("eof.standard", file);
     }
     shut(file);
-    return written;
+    return eof_bulk() && written; /* It runs whatever happened above. */
 }
 
 static const FILE_BASIC_INFORMATION stamps = {

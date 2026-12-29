@@ -1,4 +1,11 @@
 #pragma once
+/* NT's physical, available and committed pages (projection.c). RbtTakeBudget comes
+ * first and consumes the host's launch record. RbtInitMemory gives the pages of both
+ * pools and comes before every other charge. If either is FALSE, boot must stop. */
+BOOLEAN RbtTakeBudget(PVOID launch);
+BOOLEAN RbtInitMemory(SIZE_T resident);
+VOID RbtChargeSection(SIZE_T pages);
+
 BOOLEAN RbtBack(PCONTROL_AREA area);
 VOID RbtRelease(PCONTROL_AREA area);
 VOID RbtUnproject(PCONTROL_AREA area, PVOID va);
@@ -7,11 +14,16 @@ NTSTATUS RbtProject(PCONTROL_AREA area, PVOID va, SIZE_T start, SIZE_T pages, UL
 
 /* Views and sections of CowFs files (cow_section.h). The two BOOLEAN hooks for a
  * view return FALSE, and do nothing, if it is not of such a file. */
-BOOLEAN RbtCowCopyArea(PCONTROL_AREA area);
+BOOLEAN RbtCowMaster(PCONTROL_AREA area);
 VOID RbtReleaseCowSection(PCONTROL_AREA area);
 VOID RbtCowUnmapped(PCONTROL_AREA area);
 BOOLEAN RbtFlushCowView(PEPROCESS process, PVOID *base, PSIZE_T size, PIO_STATUS_BLOCK iosb, NTSTATUS *status);
 BOOLEAN RbtProtectCowView(PMMVAD vad, ULONG protection, PULONG old, NTSTATUS *status);
+
+/* A write to a present page of the current process. Gives the page a private copy
+ * if it is in a PAGE_WRITECOPY view, and fails for any other. Takes the address
+ * creation lock itself, unless this thread already has it. */
+NTSTATUS RbtCowFault(ULONG_PTR va);
 
 /* Private data of an external process, backed on demand by the host. The VAD
  * tree owns addresses and commit charge; the host owns per-page state. */

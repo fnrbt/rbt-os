@@ -50,6 +50,30 @@ enum {
 NTSTATUS RbtCowPrivate(ULONG volume, ULONG op, PULONG64 handle, ULONG64 offset,
                        PUCHAR data, ULONG length, PULONG transferred);
 
+/* In cow_volume.h. One read of up to 2 MiB from an open file on a CowFs drive, as one
+ * request to the authority. It allocates no buffer: publish gets the shared window's
+ * own bytes, with what mapped views have changed in them, and must be done with them
+ * when it returns. key is that of the caller's byte range locks.
+ *
+ * The caller has a reference to the file and the lock of a synchronous one. It has
+ * checked the handle's access, and updates the file position and any event itself.
+ * Offset is the actual one. Call this only at PASSIVE_LEVEL, without any lock that the
+ * holder of an oplock may need: the read can wait for one to be broken.
+ *
+ * - publish is called once if the read succeeds, and otherwise never, such as at the
+ *   end of the file or for a lock conflict. actual is less than length only where the
+ *   file ends. For a length of 0 it is called with NULL and 0, without a request.
+ * - The result is the read's own failure, or else that of publish, or STATUS_SUCCESS.
+ * - publish runs at PASSIVE_LEVEL in a critical region, and holds up other requests to
+ *   the authority. It must not use a CowFs file, nor wait for anyone who may. That
+ *   includes any process's address creation lock, which a thread can hold while it
+ *   writes back a mapped file. So the target must be resident: a fault on private
+ *   memory takes that lock.
+ * - STATUS_CANCELLED means that the thread is ending and nothing was published.
+ * - A length that the window can't hold gives STATUS_INSUFFICIENT_RESOURCES. */
+NTSTATUS RbtCowReadBulk(PFILE_OBJECT file, LARGE_INTEGER offset, ULONG length, ULONG key,
+                        NTSTATUS (*publish)(PVOID context, const UCHAR *bytes, ULONG actual), PVOID context);
+
 static inline NTSTATUS RbtCowOpen(ULONG volume, PUNICODE_STRING path, ULONG disposition, PULONG64 handle)
 {
     ULONG information = 0;

@@ -19,11 +19,17 @@ Each step is one manifest, and so one launch of one program:
     seven/extract.json       restore the asset to W:\\Restored
     seven/asset-test.json    test the restored zip/pk3 on W:
     seven/asset-extract.json extract it to W:\\Asset
+    seven/proof.json         with --sqlite, compare the restored asset to the original
+    seven-w/seed.json        with --sqlite, copy the asset to W: with SQLite and check it
+    seven-w/add.json         archive that copy, W:\\ASSET, as W:\\consumer.7z
+    seven-w/STEP.json        test, extract, asset-test and asset-extract, as in seven
+    seven-w/proof.json       as in seven, and check that W:\\ASSET is unchanged
     installer/install.json   run the installer with /S /D=W:\\Installed
     oracle/run.json          run coworacle.exe, without arguments
 
-The steps in a directory share one package ID, and so one durable volume. Only
-seven/add.json is granted the asset; the later steps depend on W: alone. SQLite's
+The steps in a directory share one package ID, and so one durable volume. Give
+seven and seven-w a fresh disk each. Only seven/add.json, seven-w/seed.json and the
+two proof.json steps are granted the asset; the others depend on W: alone. SQLite's
 steps exit nonzero on any mismatch, and write.json also if its table exists.
 
 OUTPUT/reports/STEP.json holds each step's own result: "accepted", or "rejected"
@@ -58,6 +64,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from typing import NamedTuple
@@ -86,6 +93,11 @@ CHECK = (f'INSERT INTO proof SELECT count(*)=1 AND min(integrity_check)=\'ok\' F
          f'AND sum(value=CASE WHEN id%3=0 THEN {SECOND} ELSE {FIRST} END)={ROWS} FROM consumer; '
          f'INSERT INTO proof SELECT readfile(\'{DATABASE}-journal\') IS NULL;')
 
+ARCHIVE = 'W:\\consumer.7z'
+# The characters that app.py rejects in a file name. Without them, a name can
+# neither leave its double quotes on a command line nor act as a wildcard.
+ILLEGAL = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+
 
 class Step(NamedTuple):
     folder: str  # Also the end of the package ID.
@@ -94,6 +106,35 @@ class Step(NamedTuple):
     arguments: str
     data: tuple[Path, ...] = ()
     noninteractive: bool = True
+
+
+def archive_steps(folder, seven, source, name, data=()):
+    """Return the 7za.exe steps that archive source, restore it and extract it, all on W:."""
+    restored = f'"W:\\Restored\\{name}"'
+    return [
+        # The asset is already compressed. Bound the encoder's threads and memory.
+        Step(folder, 'add', seven, f'a -t7z -mx=1 -mmt=1 -bd -y {ARCHIVE} "{source}"', data),
+        Step(folder, 'test', seven, f't -bd -y {ARCHIVE}'),
+        Step(folder, 'extract', seven, f'x -bd -y -oW:\\Restored {ARCHIVE}'),
+        Step(folder, 'asset-test', seven, f't -tzip -bd -y {restored}'),
+        Step(folder, 'asset-extract', seven, f'x -tzip -bd -y -oW:\\Asset {restored}')]
+
+
+def literal(text):
+    """Return text as an SQL string literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def readfile(path):
+    """Return SQL that reads a file as a blob, or as NULL if it cannot be opened."""
+    return f'readfile({literal(path)})'
+
+
+def proof_step(folder, name, args, conditions):
+    """Return a SQLite step, granted the asset, that fails unless every condition is true."""
+    # The proof column rejects NULL too, so a missing file cannot pass.
+    checks = ' '.join(f'INSERT INTO proof SELECT {condition};' for condition in conditions)
+    return Step(folder, name, args.sqlite, f'-batch -bail :memory: "{PROOF}" "{checks}"', (args.asset,))
 
 
 def steps(args):
@@ -105,16 +146,23 @@ def steps(args):
                    Step('sqlite', 'verify', args.sqlite, f'-batch -bail -readonly {DATABASE} "{PROOF}" "{CHECK}"')]
     if args.seven:
         name = args.asset.name
-        archive, restored = 'W:\\consumer.7z', f'"W:\\Restored\\{name}"'
         # The boot volume holds data files beside the program, in app.SYSTEM.
-        granted = f'"C:\\ReactOS\\System32\\{name}"'
-        result += [
-            # The asset is already compressed. Bound the encoder's threads and memory.
-            Step('seven', 'add', args.seven, f'a -t7z -mx=1 -mmt=1 -bd -y {archive} {granted}', (args.asset,)),
-            Step('seven', 'test', args.seven, f't -bd -y {archive}'),
-            Step('seven', 'extract', args.seven, f'x -bd -y -oW:\\Restored {archive}'),
-            Step('seven', 'asset-test', args.seven, f't -tzip -bd -y {restored}'),
-            Step('seven', 'asset-extract', args.seven, f'x -tzip -bd -y -oW:\\Asset {restored}')]
+        granted, seed = f'C:\\ReactOS\\System32\\{name}', f'W:\\{name}'
+        result += archive_steps('seven', args.seven, granted, name, (args.asset,))
+        if args.sqlite:
+            size = args.asset.stat().st_size
+            original, copied, restored = readfile(granted), readfile(seed), readfile(f'W:\\Restored\\{name}')
+            present = [f'{original} IS NOT NULL', f'{size}>0 AND length({original})={size}']
+            # A 7z archive without any files is only its 32-byte signature header.
+            final = [*present, f'length({restored})={size}', f'{restored}={original}',
+                     f'length({readfile(ARCHIVE)})>32']
+            result.append(proof_step('seven', 'proof', args, final))
+
+            # The same round trip, but 7za.exe reads its source from W: too.
+            write = f'writefile({literal(seed)}, {original})={size}'
+            result.append(proof_step('seven-w', 'seed', args, [*present, write, f'{copied}={original}']))
+            result += archive_steps('seven-w', args.seven, seed, name)
+            result.append(proof_step('seven-w', 'proof', args, [*final, f'{copied}={original}']))
     if args.installer:
         # 7zipInstall.c is a GUI program, whether built as x64 or PE32.
         result.append(Step('installer', 'install', args.installer, '/S /D=W:\\Installed', noninteractive=False))
@@ -207,6 +255,8 @@ def main():
         parser.error('--seven and --asset require each other')
     if args.asset and (args.asset.suffix.lower() not in ('.zip', '.pk3') or not zipfile.is_zipfile(args.asset)):
         parser.error(f'--asset: not a readable .zip or .pk3 archive: {args.asset}')
+    if args.asset and ILLEGAL.search(args.asset.name):
+        parser.error(f'--asset: not a Windows file name: {args.asset.name!r}')
     selected = steps(args)
     if not selected:
         parser.error('name at least one program')

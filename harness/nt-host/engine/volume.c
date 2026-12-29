@@ -12,6 +12,11 @@
 #define RBT_REACTOS_PATH L"\\ReactOS"
 #define RBT_GLOBALIZATION_PATH RBT_REACTOS_PATH L"\\Globalization"
 
+#define RBT_VOLUME_TAG 'loVR'
+
+/* As documents.c explains, ntoskrnl exports this as FsRtlIsNameInExpression. */
+extern BOOLEAN NTAPI RtlIsNameInExpression(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN, PWCH);
+
 C_ASSERT(sizeof(RBT_FILE) == 112);
 C_ASSERT(FIELD_OFFSET(RBT_MEDIA, Files) == 8);
 
@@ -53,6 +58,17 @@ typedef struct {
     ULONG DirectoryMask;
     RBT_VOLUME_NODE Nodes[];
 } RBT_VOLUME;
+
+/* The search of one directory file object, in nonpaged pool from create to close.
+ * Duplicates of a handle share it, and separate opens each have their own. Only
+ * opens with FILE_LIST_DIRECTORY get one, so opening a file allocates nothing. */
+typedef struct {
+    KGUARDED_MUTEX Lock;    /* Covers the other fields. */
+    BOOLEAN Searched;       /* The first query fixed the pattern. */
+    BOOLEAN IgnoreCase;
+    ULONG Next;             /* 0 is ".", 1 is "..", then each node after the root. */
+    UNICODE_STRING Pattern; /* Empty if every name matches. */
+} RBT_VOLUME_SEARCH;
 
 /* Only lent to the synchronous IoCreateDriver initializer by the boot thread. */
 static const RBT_MEDIA *volume_boot_media;
@@ -141,6 +157,27 @@ static BOOLEAN volume_init_files(RBT_VOLUME *volume, const RBT_MEDIA *media)
     return TRUE;
 }
 
+/* The one rule for what is visible in a directory. Opens and enumeration share it.
+ * If the node at this index is a direct child of parent, return its name there. */
+static BOOLEAN volume_child(const RBT_VOLUME *volume, ULONG parent, ULONG index, UNICODE_STRING *name)
+{
+    if (index >= VolumeDirectoryCount) {
+        const RBT_VOLUME_NODE *node = &volume->Nodes[index];
+        if (node->Directory != parent) return FALSE;
+        *name = node->Name;
+        return TRUE;
+    }
+    if (index == VolumeRoot || !(volume->DirectoryMask & (1u << index)) ||
+        volume_directories[index].Parent != parent)
+        return FALSE;
+
+    const UNICODE_STRING *prefix = &volume_directories[index].Prefix;
+    USHORT prefixLength = volume_directories[parent].Prefix.Length;
+    name->Length = name->MaximumLength = prefix->Length - prefixLength - sizeof(WCHAR);
+    name->Buffer = prefix->Buffer + prefixLength / sizeof(WCHAR);
+    return TRUE;
+}
+
 static NTSTATUS volume_lookup(PDEVICE_OBJECT device, PFILE_OBJECT file,
                               RBT_VOLUME_NODE **result)
 {
@@ -176,30 +213,12 @@ static NTSTATUS volume_lookup(PDEVICE_OBJECT device, PFILE_OBJECT file,
         ULONG parent = (ULONG)(node - volume->Nodes);
         node = NULL;
 
-        if (parent == VolumeSystem32 || parent == VolumeSorting || parent == VolumeFonts) {
-            RBT_VOLUME_NODE *child = &volume->Nodes[VolumeDirectoryCount];
-            RBT_VOLUME_NODE *end = child + volume->Count;
-            for (; child != end; ++child) {
-                if (child->Directory == parent &&
-                    RtlEqualUnicodeString(&component, &child->Name, ignoreCase)) {
-                    node = child;
-                    break;
-                }
-            }
-        } else {
-            USHORT prefixLength = volume_directories[parent].Prefix.Length;
-            for (ULONG i = VolumeReactOS; i < VolumeDirectoryCount; ++i) {
-                if (!(volume->DirectoryMask & (1u << i)) || volume_directories[i].Parent != parent)
-                    continue;
-
-                const UNICODE_STRING *prefix = &volume_directories[i].Prefix;
-                USHORT nameLength = prefix->Length - prefixLength - sizeof(WCHAR);
-                UNICODE_STRING name = {nameLength, nameLength,
-                                       prefix->Buffer + prefixLength / sizeof(WCHAR)};
-                if (RtlEqualUnicodeString(&component, &name, ignoreCase)) {
-                    node = &volume->Nodes[i];
-                    break;
-                }
+        for (ULONG i = VolumeReactOS; i < VolumeDirectoryCount + volume->Count; ++i) {
+            UNICODE_STRING name;
+            if (volume_child(volume, parent, i, &name) &&
+                RtlEqualUnicodeString(&component, &name, ignoreCase)) {
+                node = &volume->Nodes[i];
+                break;
             }
         }
 
@@ -251,16 +270,28 @@ static NTSTATUS volume_create(PDEVICE_OBJECT device, PIO_STACK_LOCATION stack)
         return STATUS_FILE_IS_A_DIRECTORY;
     }
 
+    RBT_VOLUME_SEARCH *search = NULL;
+    if (!node->File && (access & FILE_LIST_DIRECTORY)) {
+        search = ExAllocatePoolZero(NonPagedPool, sizeof(*search), RBT_VOLUME_TAG);
+        if (!search) return STATUS_INSUFFICIENT_RESOURCES;
+        KeInitializeGuardedMutex(&search->Lock);
+        search->IgnoreCase = !(file->Flags & FO_OPENED_CASE_SENSITIVE);
+    }
+
     if (access & (FILE_READ_DATA | FILE_EXECUTE)) {
         volume_lock(node);
         status = IoCheckShareAccess(access, stack->Parameters.Create.ShareAccess,
                                     file, &node->Shares, TRUE);
         volume_unlock(node);
-        if (!NT_SUCCESS(status)) return status;
+        if (!NT_SUCCESS(status)) {
+            if (search) ExFreePoolWithTag(search, RBT_VOLUME_TAG);
+            return status;
+        }
     }
 
+    /* A file keeps its rights here, and a directory its search or NULL. */
     file->FsContext = &node->Header;
-    file->FsContext2 = (PVOID)(ULONG_PTR)access;
+    file->FsContext2 = node->File ? (PVOID)(ULONG_PTR)access : search;
     if (node->File) file->SectionObjectPointer = &node->Sections;
     return STATUS_SUCCESS;
 }
@@ -289,27 +320,29 @@ const RBT_FILE *NTAPI RbtDataFile(PFILE_OBJECT file)
     return node && !node->File->ImageRva ? node->File : NULL;
 }
 
+NTSTATUS NTAPI RbtImageWindow(PFILE_OBJECT file, LONGLONG offset, ULONG length, const UCHAR **bytes, PULONG count)
+{
+    const RBT_VOLUME_NODE *node = volume_file(file, FILE_READ_DATA);
+    *bytes = NULL;
+    *count = 0;
+    if (!node) return STATUS_ACCESS_DENIED;
+    if (offset < 0) return STATUS_INVALID_PARAMETER;
+    if (!length) return STATUS_SUCCESS;
+    LONGLONG remaining = node->Header.FileSize.QuadPart - offset;
+    if (remaining <= 0) return STATUS_END_OF_FILE;
+    *bytes = (const UCHAR *)(ULONG_PTR)(RBT_VOLUME_BASE + node->File->Offset) + offset;
+    *count = remaining < length ? (ULONG)remaining : length;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS NTAPI RbtReadImage(PFILE_OBJECT file, PLARGE_INTEGER offset, PVOID buffer,
                             ULONG length, PIO_STATUS_BLOCK iosb)
 {
-    const RBT_VOLUME_NODE *node = volume_file(file, FILE_READ_DATA);
-    NTSTATUS status = STATUS_SUCCESS;
-    iosb->Information = 0;
-    if (!node) {
-        status = STATUS_ACCESS_DENIED;
-    } else if (offset->QuadPart < 0) {
-        status = STATUS_INVALID_PARAMETER;
-    } else if (length) {
-        LONGLONG remaining = node->Header.FileSize.QuadPart - offset->QuadPart;
-        if (remaining <= 0) {
-            status = STATUS_END_OF_FILE;
-        } else {
-            const UCHAR *bytes = (const UCHAR *)(ULONG_PTR)(RBT_VOLUME_BASE + node->File->Offset);
-            if (remaining < length) length = (ULONG)remaining;
-            RtlCopyMemory(buffer, bytes + offset->QuadPart, length);
-            iosb->Information = length;
-        }
-    }
+    const UCHAR *bytes;
+    ULONG count;
+    NTSTATUS status = RbtImageWindow(file, offset->QuadPart, length, &bytes, &count);
+    if (count) RtlCopyMemory(buffer, bytes, count);
+    iosb->Information = count;
     iosb->Status = status;
     return status;
 }
@@ -412,6 +445,148 @@ static NTSTATUS volume_query(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION
     }
 }
 
+/* The first query fixes the pattern for the life of the file object. */
+static NTSTATUS volume_capture(RBT_VOLUME_SEARCH *search, PCUNICODE_STRING pattern)
+{
+    if (pattern && pattern->Length && !(pattern->Length == sizeof(WCHAR) && pattern->Buffer[0] == L'*')) {
+        if (pattern->Length % sizeof(WCHAR)) return STATUS_OBJECT_NAME_INVALID;
+        PWCHAR chars = ExAllocatePoolWithTag(NonPagedPool, pattern->Length, RBT_VOLUME_TAG);
+        if (!chars) return STATUS_INSUFFICIENT_RESOURCES;
+        /* The matcher is only documented to fold the name. */
+        for (ULONG i = 0; i < pattern->Length / sizeof(WCHAR); ++i)
+            chars[i] = search->IgnoreCase ? RtlUpcaseUnicodeChar(pattern->Buffer[i]) : pattern->Buffer[i];
+        search->Pattern.Buffer = chars;
+        search->Pattern.Length = search->Pattern.MaximumLength = pattern->Length;
+    }
+    search->Searched = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/* Move the cursor to the next match, but not past it. NULL is the end. */
+static const RBT_VOLUME_NODE *volume_next(const RBT_VOLUME *volume, ULONG directory,
+                                          RBT_VOLUME_SEARCH *search, UNICODE_STRING *name)
+{
+    static const UNICODE_STRING dots[] = {RTL_CONSTANT_STRING(L"."), RTL_CONSTANT_STRING(L"..")};
+    const ULONG first = RTL_NUMBER_OF(dots);
+    const ULONG end = first + VolumeDirectoryCount - VolumeReactOS + volume->Count;
+    for (; search->Next < end; ++search->Next) {
+        ULONG index;
+        if (search->Next < first) {
+            if (directory == VolumeRoot) continue; /* As in NT, a root has none. */
+            *name = dots[search->Next];
+            index = search->Next ? volume_directories[directory].Parent : directory;
+        } else {
+            index = search->Next - first + VolumeReactOS;
+            if (!volume_child(volume, directory, index, name)) continue;
+        }
+        if (!search->Pattern.Length ||
+            RtlIsNameInExpression(&search->Pattern, name, search->IgnoreCase, NULL))
+            return &volume->Nodes[index];
+    }
+    return NULL;
+}
+
+C_ASSERT(FIELD_OFFSET(FILE_NAMES_INFORMATION, FileIndex) == FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileIndex));
+C_ASSERT(FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileNameLength) ==
+         FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileNameLength));
+C_ASSERT(FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileNameLength) ==
+         FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileNameLength));
+
+/* Fill in one entry of any class. The media has no times, short names, extended
+ * attributes or file IDs, so those fields stay zero. */
+static VOID volume_entry(PUCHAR buffer, FILE_INFORMATION_CLASS kind, ULONG fixed, const RBT_VOLUME_NODE *node,
+                         const UNICODE_STRING *name, ULONG copied, ULONG index)
+{
+    PFILE_DIRECTORY_INFORMATION info = (PVOID)buffer;
+    RtlZeroMemory(buffer, fixed);
+    info->FileIndex = index;
+    if (kind == FileNamesInformation) {
+        ((PFILE_NAMES_INFORMATION)buffer)->FileNameLength = name->Length;
+    } else {
+        /* The other classes all start with these fields. */
+        info->EndOfFile = node->Header.FileSize;
+        info->AllocationSize = node->Header.AllocationSize;
+        info->FileAttributes = node->File ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_DIRECTORY;
+        info->FileNameLength = name->Length;
+    }
+    RtlCopyMemory(buffer + fixed, name->Buffer, copied);
+}
+
+static NTSTATUS volume_enumerate(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION stack)
+{
+    const RBT_VOLUME *volume = device->DeviceExtension;
+    const RBT_VOLUME_NODE *directory = stack->FileObject->FsContext;
+    FILE_INFORMATION_CLASS kind = stack->Parameters.QueryDirectory.FileInformationClass;
+    ULONG length = stack->Parameters.QueryDirectory.Length, fixed, used = 0;
+    PULONG last = NULL; /* Every class starts with NextEntryOffset. */
+
+    if (stack->MinorFunction != IRP_MN_QUERY_DIRECTORY || !directory) return STATUS_INVALID_DEVICE_REQUEST;
+    if (directory->File) return STATUS_INVALID_PARAMETER;
+    switch (kind) {
+    case FileDirectoryInformation: fixed = FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName); break;
+    case FileFullDirectoryInformation: fixed = FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName); break;
+    case FileBothDirectoryInformation: fixed = FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName); break;
+    case FileIdFullDirectoryInformation: fixed = FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName); break;
+    case FileIdBothDirectoryInformation: fixed = FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName); break;
+    case FileNamesInformation: fixed = FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName); break;
+    default: return STATUS_INVALID_INFO_CLASS;
+    }
+    RBT_VOLUME_SEARCH *search = stack->FileObject->FsContext2;
+    if (!search) return STATUS_ACCESS_DENIED; /* Opened without FILE_LIST_DIRECTORY. */
+    if (length < fixed) return STATUS_INFO_LENGTH_MISMATCH;
+
+    /* The I/O manager's copy of the caller's buffer, or a kernel caller's MDL. */
+    PUCHAR buffer = irp->AssociatedIrp.SystemBuffer;
+    if (irp->MdlAddress) {
+        if (MmGetMdlByteCount(irp->MdlAddress) < length) return STATUS_INVALID_PARAMETER;
+        buffer = MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority);
+        if (!buffer) return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!buffer) return STATUS_INVALID_USER_BUFFER;
+
+    KeAcquireGuardedMutex(&search->Lock);
+    BOOLEAN first = !search->Searched;
+    NTSTATUS status = first ? volume_capture(search, stack->Parameters.QueryDirectory.FileName) : STATUS_SUCCESS;
+    if (!NT_SUCCESS(status)) goto done;
+    /* An index resumes after the entry that reported it, and outranks a restart. */
+    if (stack->Flags & SL_INDEX_SPECIFIED) search->Next = stack->Parameters.QueryDirectory.FileIndex;
+    else if (stack->Flags & SL_RESTART_SCAN) search->Next = 0;
+
+    for (;;) {
+        UNICODE_STRING name;
+        const RBT_VOLUME_NODE *node = volume_next(volume, (ULONG)(directory - volume->Nodes), search, &name);
+        if (!node) {
+            /* After some entries, the next query reports the end. */
+            if (!used) status = first ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+            break;
+        }
+
+        ULONG at = (used + 7) & ~7u, size = fixed + name.Length;
+        if (at > length || size > length - at) {
+            if (used) break;
+            /* Not even one fits. Return its start, and leave the cursor there so
+             * that a larger buffer gets all of it. */
+            ULONG part = (length - fixed) & ~(ULONG)(sizeof(WCHAR) - 1);
+            volume_entry(buffer, kind, fixed, node, &name, part, search->Next + 1);
+            irp->IoStatus.Information = fixed + part;
+            status = STATUS_BUFFER_OVERFLOW;
+            break;
+        }
+        RtlZeroMemory(buffer + used, at - used);
+        ++search->Next;
+        volume_entry(buffer + at, kind, fixed, node, &name, name.Length, search->Next);
+        if (last) *last = (ULONG)(buffer + at - (PUCHAR)last);
+        last = (PULONG)(buffer + at);
+        used = at + size;
+        irp->IoStatus.Information = used;
+        if (stack->Flags & SL_RETURN_SINGLE_ENTRY) break;
+    }
+
+done:
+    KeReleaseGuardedMutex(&search->Lock);
+    return status;
+}
+
 static VOID volume_cleanup(PFILE_OBJECT file)
 {
     RBT_VOLUME_NODE *node = file->FsContext;
@@ -428,6 +603,19 @@ static VOID volume_cleanup(PFILE_OBJECT file)
     } else {
         file->Flags |= FO_CLEANUP_COMPLETE;
     }
+}
+
+/* No request can still be using the search: each holds a reference to the file. */
+static VOID volume_close(PFILE_OBJECT file)
+{
+    const RBT_VOLUME_NODE *node = file->FsContext;
+    if (node && !node->File && file->FsContext2) {
+        RBT_VOLUME_SEARCH *search = file->FsContext2;
+        if (search->Pattern.Buffer) ExFreePoolWithTag(search->Pattern.Buffer, RBT_VOLUME_TAG);
+        ExFreePoolWithTag(search, RBT_VOLUME_TAG);
+    }
+    file->FsContext = file->FsContext2 = NULL;
+    file->SectionObjectPointer = NULL;
 }
 
 static NTSTATUS NTAPI volume_dispatch(PDEVICE_OBJECT device, PIRP irp)
@@ -447,12 +635,14 @@ static NTSTATUS NTAPI volume_dispatch(PDEVICE_OBJECT device, PIRP irp)
     case IRP_MJ_QUERY_INFORMATION:
         status = volume_query(device, irp, stack);
         break;
+    case IRP_MJ_DIRECTORY_CONTROL:
+        status = volume_enumerate(device, irp, stack);
+        break;
     case IRP_MJ_CLEANUP:
         volume_cleanup(stack->FileObject);
         break;
     case IRP_MJ_CLOSE:
-        stack->FileObject->FsContext = stack->FileObject->FsContext2 = NULL;
-        stack->FileObject->SectionObjectPointer = NULL;
+        volume_close(stack->FileObject);
         break;
     case IRP_MJ_WRITE:
         status = STATUS_MEDIA_WRITE_PROTECTED;
@@ -483,6 +673,7 @@ static NTSTATUS NTAPI volume_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING 
     driver->MajorFunction[IRP_MJ_CREATE] = volume_dispatch;
     driver->MajorFunction[IRP_MJ_READ] = volume_dispatch;
     driver->MajorFunction[IRP_MJ_QUERY_INFORMATION] = volume_dispatch;
+    driver->MajorFunction[IRP_MJ_DIRECTORY_CONTROL] = volume_dispatch;
     driver->MajorFunction[IRP_MJ_CLEANUP] = volume_dispatch;
     driver->MajorFunction[IRP_MJ_CLOSE] = volume_dispatch;
     driver->MajorFunction[IRP_MJ_WRITE] = volume_dispatch;

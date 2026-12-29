@@ -80,7 +80,7 @@ NTSTATUS NTAPI RbtFault(PVOID address, BOOLEAN write)
         RbtCommit(privateViews[i].section->Segment->ControlArea, pte, 1);
         return STATUS_SUCCESS;
     }
-    return STATUS_ACCESS_VIOLATION;
+    return write ? RbtCowFault((ULONG_PTR)address) : STATUS_ACCESS_VIOLATION;
 }
 
 NTSTATUS RbtPrivate(PMMVAD vad)
@@ -166,6 +166,13 @@ typedef struct {
     BOOLEAN loaded;
 } MODULE_VIEW;
 
+/* A view of a DLL or an EXE from W:, which has no place in the catalog. The host chose its
+ * address, and built its pages for this view alone. */
+typedef struct {
+    LIST_ENTRY link;
+    IMAGE_VIEW view;
+} FILE_VIEW;
+
 /* The immutable file catalog is shared; section references, live VADs
  * and temporary IAT protection belong to the process that mapped them. */
 typedef struct {
@@ -173,6 +180,7 @@ typedef struct {
     PEPROCESS process;
     ULONG views;
     BOOLEAN droppedWritable;
+    LIST_ENTRY files; /* Of FILE_VIEW, under clientsLock. */
     IMAGE_VIEW executable;
     MODULE_VIEW modules[];
 } CLIENT_IMAGES;
@@ -211,6 +219,30 @@ BOOLEAN RbtExternalProcess(PEPROCESS process)
            base < RBT_CLIENT_BASE + RBT_EXTERNAL_END;
 }
 
+/* The address creation lock of the process keeps a view that was found. */
+static FILE_VIEW *file_view(CLIENT_IMAGES *images, PMMVAD vad)
+{
+    FILE_VIEW *found = NULL;
+    KIRQL irql;
+    if (!images) return NULL;
+    KeAcquireSpinLock(&clientsLock, &irql);
+    for (PLIST_ENTRY link = images->files.Flink; !found && link != &images->files; link = link->Flink) {
+        FILE_VIEW *candidate = CONTAINING_RECORD(link, FILE_VIEW, link);
+        if (candidate->view.vad == vad) found = candidate;
+    }
+    KeReleaseSpinLock(&clientsLock, irql);
+    return found;
+}
+
+static VOID unlink_file_view(FILE_VIEW *file)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&clientsLock, &irql);
+    RemoveEntryList(&file->link);
+    KeReleaseSpinLock(&clientsLock, irql);
+    ExFreePoolWithTag(file, 'fIbR');
+}
+
 static IMAGE_VIEW *mapped_image(CLIENT_IMAGES *images, PMMVAD vad)
 {
     if (!images) return NULL;
@@ -218,7 +250,8 @@ static IMAGE_VIEW *mapped_image(CLIENT_IMAGES *images, PMMVAD vad)
     for (ULONG i = 0; i < RBT_BOOT_MEDIA->Count; ++i) {
         if (images->modules[i].view.vad == vad) return &images->modules[i].view;
     }
-    return NULL;
+    FILE_VIEW *file = file_view(images, vad);
+    return file ? &file->view : NULL;
 }
 
 extern LONG64 RbtCall(ULONG);
@@ -257,20 +290,40 @@ static VOID drop_image(PMMVAD vad)
     if (!view) return; /* NTDLL's boot grant has no mutable IAT view. */
 
     PSECTION section = view->section;
+    FILE_VIEW *file = file_view(images, vad);
     images->droppedWritable |= view->writable;
-    view->vad = NULL;
-    view->writable = FALSE;
-    view->section = NULL;
+    if (file) {
+        unlink_file_view(file);
+    } else {
+        view->vad = NULL;
+        view->writable = FALSE;
+        view->section = NULL;
+    }
     if (section)
         release_file_image(section, (ULONG)((vad->StartingVpn << PAGE_SHIFT) - RBT_CLIENT_BASE));
     release_client_view(images);
 }
 
+ULONG RbtImageProtection(PMMVAD vad, ULONG_PTR address);
+
+/* The caller holds the address creation lock, and has checked that the pages from
+ * start to end, inclusive, are in the view. */
 NTSTATUS RbtProtectImage(PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG access, PULONG old)
 {
     if (access != PAGE_READWRITE && access != PAGE_READONLY) return STATUS_INVALID_PAGE_PROTECTION;
-    IMAGE_VIEW *image = mapped_image(client_images(PsGetCurrentProcess(), FALSE), vad);
+    CLIENT_IMAGES *images = client_images(PsGetCurrentProcess(), FALSE);
+    IMAGE_VIEW *image = mapped_image(images, vad);
     if (!image) return STATUS_INVALID_PAGE_PROTECTION;
+    if (file_view(images, vad)) {
+        /* Some linkers put the imports in a writable section, or name no IAT, and
+         * Ldr then asks for what the pages allow anyway. */
+        ULONG_PTR at = start;
+        while (at <= end && RbtImageProtection(vad, at) == access) at += PAGE_SIZE;
+        if (at > end) {
+            *old = access;
+            return STATUS_SUCCESS;
+        }
+    }
     ULONG_PTR base = vad->StartingVpn << PAGE_SHIFT;
     PIMAGE_DATA_DIRECTORY iat = &RtlImageNtHeader((PVOID)base)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
     ULONG_PTR first = base + iat->VirtualAddress;
@@ -321,7 +374,9 @@ ULONG RbtImageProtection(PMMVAD vad, ULONG_PTR address)
         if (offset < section->VirtualAddress) break;
         if (offset - section->VirtualAddress >= max(section->Misc.VirtualSize, section->SizeOfRawData))
             continue;
-        if (section->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) break;
+        /* Packaged images leave these out. The host maps those of a DLL from W:. */
+        if ((section->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) &&
+            !file_view(client_images(PsGetCurrentProcess(), FALSE), vad)) break;
         if (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) return PAGE_EXECUTE_READ;
         return (section->Characteristics & IMAGE_SCN_MEM_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
     }
@@ -383,35 +438,45 @@ static NTSTATUS map_image(PEPROCESS process, PUCHAR base, SIZE_T size, PMMVAD *v
 }
 
 /* Already attached to the mapping process. The referenced SEC_IMAGE and
- * its parsed size authorize the first read of the relocated PE headers. */
-static NTSTATUS admit_file_image(PSECTION section, const RBT_FILE *file, BOOLEAN dllImage, PSIZE_T size)
+ * its parsed size authorize the first read of the relocated PE headers. An
+ * image that the host has loaded from W: is admitted already. This compares it
+ * with NT's own parse, and closes it if they differ. */
+static NTSTATUS admit_file_image(PSECTION section, ULONG rva, BOOLEAN dllImage, BOOLEAN loaded, PSIZE_T size)
 {
     PMM_IMAGE_SECTION_OBJECT image = (PMM_IMAGE_SECTION_OBJECT)section->Segment;
     const SECTION_IMAGE_INFORMATION *info = &image->ImageInformation;
-    ULONG rva = file->ImageRva;
     SIZE_T length = info->ImageFileSize;
     ULONG limit = rva >= RBT_EXTERNAL_START ? RBT_EXTERNAL_END : RBT_IMAGE_END;
     /* The window bounds the length: the low one is itself 0x4000 pages. */
     if (length < sizeof(IMAGE_NT_HEADERS) ||
         (rva & (MM_VIRTMEM_GRANULARITY - 1)) || rva >= limit ||
         PAGE_ROUND_UP(length) > limit - rva ||
-        !!(info->ImageCharacteristics & IMAGE_FILE_DLL) != dllImage)
+        !!(info->ImageCharacteristics & IMAGE_FILE_DLL) != dllImage) {
+        if (loaded) close_file_image(rva);
         return STATUS_INVALID_IMAGE_FORMAT;
-    if (*size && *size != length) return STATUS_INVALID_VIEW_SIZE;
+    }
+    if (*size && *size != length) {
+        if (loaded) close_file_image(rva);
+        return STATUS_INVALID_VIEW_SIZE;
+    }
 
     ULONG pages = BYTES_TO_PAGES(length);
     /* Select the image, then admit its full extent. */
-    if (RbtCall(0x35000000u | (rva >> 16)) || RbtCall(0x36000000u | (pages - 1)))
+    if (!loaded && (RbtCall(0x35000000u | (rva >> 16)) || RbtCall(0x36000000u | (pages - 1))))
         return STATUS_ACCESS_DENIED;
 
     PUCHAR base = (PUCHAR)(RBT_CLIENT_BASE + rva);
+    /* NT computed the entry point from the file's own base. Only an image from W: is
+     * anywhere else. */
+    ULONG_PTR entry = (ULONG_PTR)info->TransferAddress;
+    if (loaded) entry += (ULONG_PTR)base - (ULONG_PTR)image->BasedAddress;
     PIMAGE_NT_HEADERS nt;
     if (!NT_SUCCESS(RtlImageNtHeaderEx(0, base, length, &nt)) ||
         (SIZE_T)((PUCHAR)nt - base) > length - sizeof(*nt) ||
         nt->OptionalHeader.ImageBase != (ULONG_PTR)base ||
         nt->OptionalHeader.SizeOfImage != length || nt->FileHeader.Machine != info->Machine ||
         !!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) != dllImage ||
-        (!dllImage && base + nt->OptionalHeader.AddressOfEntryPoint != info->TransferAddress)) {
+        (!dllImage && (ULONG_PTR)base + nt->OptionalHeader.AddressOfEntryPoint != entry)) {
         close_file_image(rva);
         return STATUS_INVALID_IMAGE_FORMAT;
     }
@@ -457,6 +522,7 @@ NTSTATUS NTAPI RbtMapImage(PEPROCESS process, PVOID section, PVOID *out,
         images = ExAllocatePoolZero(NonPagedPool,
                                     sizeof(*images) + RBT_BOOT_MEDIA->Count * sizeof(MODULE_VIEW), 'mIbR');
         if (!images) goto fail;
+        InitializeListHead(&images->files);
     }
 
     KAPC_STATE apc;
@@ -466,7 +532,7 @@ NTSTATUS NTAPI RbtMapImage(PEPROCESS process, PVOID section, PVOID *out,
     BOOLEAN external = file && file->ImageRva >= RBT_EXTERNAL_START;
     BOOLEAN gpuDenied = FALSE;
     if (file) {
-        status = admit_file_image(section, file, FALSE, &length);
+        status = admit_file_image(section, file->ImageRva, FALSE, FALSE, &length);
     } else {
         PIMAGE_NT_HEADERS nt = RtlImageNtHeader(image->base);
         status = nt ? STATUS_SUCCESS : STATUS_INVALID_IMAGE_FORMAT;
@@ -513,12 +579,56 @@ fail:
     return status;
 }
 
+/* Map a DLL or an EXE from W:. Only the external program's process may: the host has
+ * a grant for that launch alone, and refuses any other root. Each view is loaded
+ * anew, already relocated to the address that the host picks. An EXE is a view like
+ * any other: it is not the root's executable, and RbtMapImage makes no process of it. */
+static NTSTATUS map_loaded_image(PSECTION section, PEPROCESS process, PVOID *out, PSIZE_T size)
+{
+    PMM_IMAGE_SECTION_OBJECT image = (PMM_IMAGE_SECTION_OBJECT)section->Segment;
+    PFILE_OBJECT source = image->FileObject;
+    BOOLEAN dllImage = (image->ImageInformation.ImageCharacteristics & IMAGE_FILE_DLL) != 0;
+    if (!RbtExternalProcess(process)) return STATUS_ACCESS_DENIED;
+    if (*out) return STATUS_CONFLICTING_ADDRESSES;
+
+    CLIENT_IMAGES *images = client_images(process, TRUE);
+    if (!images) return STATUS_ACCESS_DENIED;
+    FILE_VIEW *file = ExAllocatePoolZero(NonPagedPool, sizeof(*file), 'fIbR');
+    ULONG rva = 0;
+    SIZE_T length = *size;
+    NTSTATUS status = file ? RbtLoadCowImage(source, &rva) : STATUS_NO_MEMORY;
+    if (NT_SUCCESS(status)) status = admit_file_image(section, rva, dllImage, TRUE, &length);
+    if (NT_SUCCESS(status)) {
+        KIRQL irql;
+        PUCHAR base = (PUCHAR)(RBT_CLIENT_BASE + rva);
+        file->view.section = section;
+        KeAcquireSpinLock(&clientsLock, &irql);
+        InsertTailList(&images->files, &file->link);
+        KeReleaseSpinLock(&clientsLock, irql);
+        status = map_image(process, base, length, &file->view.vad);
+        if (NT_SUCCESS(status)) {
+            /* From here on an unmap may free the record. */
+            DbgPrint("Mapped %wZ at %p\n", &source->FileName, base);
+            *out = base;
+            *size = length;
+            return status;
+        }
+        unlink_file_view(file);
+        file = NULL;
+        release_file_image(section, rva);
+    }
+    if (file) ExFreePoolWithTag(file, 'fIbR');
+    release_client_view(images);
+    return status;
+}
+
 /* The file and the pre-relocated layout are two grants for the same PE.
  * Only a real file-backed image section parsed by NT can activate it. */
 NTSTATUS NTAPI RbtMapFileImage(PSECTION section, PEPROCESS process, PVOID *out, PSIZE_T size)
 {
     if (process != PsGetCurrentProcess() || !section->u.Flags.Image) return STATUS_ACCESS_DENIED;
     PMM_IMAGE_SECTION_OBJECT image = (PMM_IMAGE_SECTION_OBJECT)section->Segment;
+    if (RbtCowImage(image->FileObject)) return map_loaded_image(section, process, out, size);
     const RBT_FILE *file = RbtImageFile(image->FileObject);
     if (!file) return STATUS_ACCESS_DENIED;
     PUCHAR base = (PUCHAR)(RBT_CLIENT_BASE + file->ImageRva);
@@ -529,7 +639,7 @@ NTSTATUS NTAPI RbtMapFileImage(PSECTION section, PEPROCESS process, PVOID *out, 
     MODULE_VIEW *module = &images->modules[file - RBT_BOOT_MEDIA->Files];
     SIZE_T length = *size;
     NTSTATUS status = module->view.section ? STATUS_CONFLICTING_ADDRESSES :
-                      admit_file_image(section, file, TRUE, &length);
+                      admit_file_image(section, file->ImageRva, TRUE, FALSE, &length);
     if (NT_SUCCESS(status)) {
         /* Transfer the reserved view count and the admission before the VAD
          * becomes visible to the native unmap path. */

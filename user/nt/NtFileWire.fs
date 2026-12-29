@@ -29,9 +29,13 @@ module NtFileWire
 // NtFileService defines the operations: 1 to 32, and 40 to 43 for sections. Any other
 // is malformed. Op 18 queries volume space. It takes no Handle, and its reply gives the
 // total in Size and the free space in Allocation. Op 32 sets the allocation of a file
-// to Offset bytes. Ops 3, 4, 42 and 43 move file data,
-// as much as BulkBytes allows. The request of any other call has at most 64 KiB of
-// payload. A Length above what the call can carry is cut to that.
+// to Offset bytes. Ops 3 and 4 move file data, as much as BulkBytes allows, and 42 and
+// 43 up to 1 MiB. The request of any other call has at most 64 KiB of payload. A Length
+// above what the call can carry is cut to that.
+//
+// Each call is one request to NtFileService, and at most one transaction. A write is
+// committed as a whole or, whatever the error, not at all. A read which meets the end
+// of the file is short.
 //
 // Each Volume is a client of its own at the service. A Handle or Related from one means
 // nothing in another, even where all of them are parts of one CowFs volume.
@@ -59,8 +63,15 @@ let private OpPageOut = 43u
 [<Literal>]
 let private CallBytes = 65536u
 
+/// Most file data in one paging call. The kernel's own are at most 64 KiB. The service
+/// copies what such a write brings, so this keeps one within ServiceHeapBytes.
+[<Literal>]
+let private PagingBytes = 1048576u
+
 [<Literal>]
 let private StatusInvalidParameter = 0xC000000Du
+[<Literal>]
+let private StatusVolumeDismounted = 0xC000026Eu
 [<Literal>]
 let private StatusBufferOverflow = 0x80000005u
 
@@ -93,15 +104,17 @@ let private place (b: byte[]) (at: int) (part: byte[]) : unit =
 
 let private isOperation (op: uint32) : bool = (op >= 1u && op <= 32u) || (op >= 40u && op <= 43u)
 
-let private writesData (op: uint32) : bool = op = OpWrite || op = OpPageOut
-
-let private movesData (op: uint32) : bool = op = OpRead || op = OpPageIn || writesData op
+/// Most payload that a call with a range of size bytes can have.
+let private payloadLimit (op: uint32) (size: uint32) : uint32 =
+    if op = OpRead || op = OpWrite then size
+    else
+        let most = if op = OpPageIn || op = OpPageOut then PagingBytes else CallBytes
+        if size < most then size else most
 
 /// Allocates nothing until every length has been checked. The header must be private
-/// to the caller. fetch copies a range of the payload, which has limit bytes. Without
-/// withData, Data stays empty.
-let private decode (header: byte[]) (limit: uint32) (withData: bool) (fetch: int -> int -> byte[])
-                   : NtFileService.Request option =
+/// to the caller. fetch copies a range of the payload, which has limit bytes. A read
+/// has no use for any Data, so its Data is checked but stays empty.
+let private decode (header: byte[]) (limit: uint32) (fetch: int -> int -> byte[]) : NtFileService.Request option =
     let op = get32 header 4
     let nameBytes = get32 header 24
     let dataBytes = get32 header 28
@@ -131,7 +144,7 @@ let private decode (header: byte[]) (limit: uint32) (withData: bool) (fetch: int
               Change = get64 header 80
               Offset = get64 header 88
               Length = int bounded
-              Data = (if withData then fetch name (int dataBytes) else [||])
+              Data = (if op = OpRead || op = OpPageIn then [||] else fetch name (int dataBytes))
               Flag = (flag = 1u) }
         Some request
 
@@ -170,7 +183,7 @@ let transact (client: NtFileService.Client) (frame: byte[]) : bool =
     else
         let request =
             if get32 frame 100 <> 0u then None
-            else decode frame (uint32 PayloadBytes) true (fun at count -> slice frame (HeaderBytes + at) count)
+            else decode frame (uint32 PayloadBytes) (fun at count -> slice frame (HeaderBytes + at) count)
         // Nothing of the request may survive into the reply.
         clear frame
         match request with
@@ -200,6 +213,10 @@ let transact (client: NtFileService.Client) (frame: byte[]) : bool =
 // consumed the completion, which it knows by the Cookie, the call is in flight: it
 // must not reuse the range, nor have more than 32 such calls.
 //
+// Version 1 had the same layout, but split large transfers into several transactions,
+// and a write could then succeed in part. So each side refuses a window of the other's
+// version.
+//
 // The guest can write any of this at any time. So the service never relies on what
 // it wrote there, and checks a private copy of every header it reads. A bad call is
 // answered with STATUS_INVALID_PARAMETER. Impossible indices end the service.
@@ -207,17 +224,33 @@ let transact (client: NtFileService.Client) (frame: byte[]) : bool =
 [<Literal>]
 let WindowMagic = 0x3252544Eu
 [<Literal>]
-let WindowVersion = 1u
+let WindowVersion = 2u
 [<Literal>]
 let RingEntries = 32
 [<Literal>]
 let BulkStart = 12288
-/// A window is a power of two between these. Even the least can move 64 KiB in one
-/// call. The most can move 1 MiB, with nearly as much left for other calls.
+/// Most file data in one call, and so in one transaction and one managed array.
+[<Literal>]
+let MaxTransferBytes = 2097152
+/// Even the least window can move 64 KiB in one call.
 [<Literal>]
 let MinWindowBytes = 131072
+/// BulkStart + MaxTransferBytes: room for one call of the largest size, and no more. A
+/// window of any other size is a power of two, up to MaxTransferBytes. The guest must
+/// refuse a transfer for which such a window has no room.
 [<Literal>]
-let MaxWindowBytes = 2097152
+let MaxWindowBytes = 2109440
+
+let private windowSized (bytes: int) : bool =
+    bytes = MaxWindowBytes ||
+    (bytes >= MinWindowBytes && bytes <= MaxTransferBytes && (bytes &&& (bytes - 1)) = 0)
+
+/// What serving a window can add to the live heap of the process that owns the volumes:
+/// the data of the largest write, the copy which its transaction keeps until it is
+/// committed, and 512 KiB for the records of both. A heap must have this much to spare
+/// in each of its two semispaces, because one that cannot grow is fatal.
+[<Literal>]
+let ServiceHeapBytes = 4718592
 
 [<Literal>]
 let private SubmitTailAt = 64
@@ -231,10 +264,6 @@ let private CompleteHeadAt = 256
 let private SubmitRingAt = 4096
 [<Literal>]
 let private CompleteRingAt = 8192
-/// Most file data in one volume transaction, and so in one managed array: a guest
-/// must not be able to exhaust the owner's heap with a large transfer.
-[<Literal>]
-let private SliceBytes = 65536
 
 /// Most volumes behind one window: W, D, P and the hives.
 [<Literal>]
@@ -298,44 +327,6 @@ let private following (index: uint32) : uint32 =
 let private entryAt (ring: int) (index: uint32) : int =
     ring + int (index &&& uint32 (RingEntries - 1)) * HeaderBytes
 
-/// Move up to total bytes between the file and the window at start, with one
-/// transaction for each slice. If a later slice fails, the reply gives the bytes
-/// that did move, and the guest's next call meets the error itself. The reply's Data
-/// is empty: what was read is already in the window.
-let private transfer (w: Window) (client: NtFileService.Client) (live: unit -> bool)
-                     (r: NtFileService.Request) (start: int) (total: int) : NtFileService.Reply =
-    let write = writesData (uint32 r.Op)
-    // Each slice of an append goes to the end that the last one left. Paging never
-    // appends.
-    let atEnd = r.Op = int OpWrite && (r.Flag || r.Offset = 0xFFFFFFFFFFFFFFFFUL)
-    let run (moved: int) : NtFileService.Reply =
-        let offset = if atEnd then r.Offset else r.Offset + uint64 moved
-        // Later slices start on a block, so that no block is written twice.
-        let skew = if atEnd then 0 else int (offset &&& 4095UL)
-        let count = min (total - moved) (SliceBytes - skew)
-        let part : NtFileService.Request =
-            { r with
-                Offset = offset
-                Length = count
-                Data = (if write then w.Fetch (start + moved) count else [||]) }
-        NtFileService.dispatch client part
-    let mutable reply = run 0
-    let mutable moved = 0
-    let mutable more = reply.Status = 0u
-    while more do
-        // reply is the success of the slice at moved.
-        let count = if write then int reply.Information else reply.Data.Length
-        if not write then w.Store (start + moved) reply.Data
-        moved <- moved + count
-        more <- false
-        if count > 0 && moved < total && (write || r.Offset + uint64 moved < reply.Size) && live () then
-            let next = run moved
-            if next.Status = 0u then
-                reply <- next
-                more <- true
-    if reply.Status <> 0u then reply
-    else { reply with Information = uint32 moved; Name = [||]; Data = [||] }
-
 /// Serve one request header, already copied out of the ring, into a cleared reply
 /// header. Returns how much of the bulk budget the call used.
 let private complete (w: Window) (clients: NtFileService.Client[]) (live: unit -> bool)
@@ -346,32 +337,24 @@ let private complete (w: Window) (clients: NtFileService.Client[]) (live: unit -
     let size = get32 request 108
     let limit = uint32 w.Bytes
     let placed = size <= budget && bulk >= uint32 BulkStart && bulk <= limit && size <= limit - bulk
-    let moves = movesData op
     let decoded =
         if not placed || volume >= uint32 clients.Length then None
-        else
-            // File data is copied slice by slice instead, and never all at once.
-            let most = if moves || size < CallBytes then size else CallBytes
-            decode request most (not moves) (fun at count -> w.Fetch (int bulk + at) count)
+        else decode request (payloadLimit op size) (fun at count -> w.Fetch (int bulk + at) count)
     match decoded with
     | None ->
         put32 reply 0 Magic
         put32 reply 4 StatusInvalidParameter
+    // The copy may have taken a while. dispatch asks again whether the grant is alive.
+    | Some _ when not (live ()) ->
+        put32 reply 0 Magic
+        put32 reply 4 StatusVolumeDismounted
     | Some r ->
-        // Handles are looked up only among this client's own.
-        let client = clients.[int volume]
-        if writesData op then
-            let result = transfer w client live r (int bulk + r.Name.Length) (int (get32 request 28))
-            encode reply 0 result |> ignore
-        elif moves then
-            let result = transfer w client live r (int bulk) r.Length
-            encode reply 0 result |> ignore
-            if result.Status = 0u then put32 reply 92 result.Information
-        else
-            let result = NtFileService.dispatch client r
-            if encode reply (int size) result then
-                w.Store (int bulk) result.Name
-                w.Store (int bulk + result.Name.Length) result.Data
+        // Handles are looked up only among this client's own. From here on the reply
+        // stands, even if the service ends before it is published.
+        let result = NtFileService.dispatch clients.[int volume] r
+        if encode reply (int size) result then
+            w.Store (int bulk) result.Name
+            w.Store (int bulk + result.Name.Length) result.Data
     put64 reply 112 (get64 request 112)
     if placed then size else 0u
 
@@ -599,8 +582,7 @@ let private windowOver (start: KPtr) (bytes: int) : Window =
 
 // The caller holds buf. On true, that reference is the service's until it retires.
 let private adopt (service: Service) (buf: int) (bytes: int) : bool =
-    let sized = bytes >= MinWindowBytes && bytes <= MaxWindowBytes && (bytes &&& (bytes - 1)) = 0
-    if service.SvcBuffer <> 0 || not sized || bufLen buf <> bytes || bufIsContig buf <> 1 then false
+    if service.SvcBuffer <> 0 || not (windowSized bytes) || bufLen buf <> bytes || bufIsContig buf <> 1 then false
     else
         let start = bufAddrPtr buf
         if kIsNull start then false
@@ -630,7 +612,8 @@ let private pump (service: Service) : unit =
         let ok =
             match service.SvcWindow with
             | Some window when rung ->
-                serve window service.SvcCursor service.SvcClients (fun () -> current service)
+                serve window service.SvcCursor service.SvcClients
+                    (fun () -> current service && procSerialAlive sender = 1)
             | _ -> adopted
         let served = ok && current service && endpointTrySendTo service.SvcReplies sender 0 = 1
         service.SvcBusy <- false
@@ -730,10 +713,20 @@ let private ask (port: PortEnds) (header: int) (first: int) (buf: int) : bool =
     endpointTrySend4To port.PortRequests receiver header first 0 buf = 1 &&
     syncUntil (endpointRecvEvent port.PortReplies) deadlineNever = 0
 
-// The smaller windows are for when memory is short or fragmented.
+// The smaller windows are for when memory is short or fragmented. With one of them, the
+// guest fails the transfers that do not fit.
 let private allocateWindow () : struct (int * int) =
+    // Exact, as the next power of two would be nearly twice as much. Without one run of
+    // this size it may be a scatter list, which is no use here.
+    let whole = bufAllocFrameTry MaxWindowBytes
+    let mutable buf = whole
+    if whole <> 0 && bufIsContig whole <> 1 then
+        bufRelease whole
+        buf <- 0
     let mutable bytes = MaxWindowBytes
-    let mutable buf = bufAllocTry bytes
+    if buf = 0 then
+        bytes <- MaxTransferBytes
+        buf <- bufAllocTry bytes
     while buf = 0 && bytes > MinWindowBytes do
         bytes <- bytes / 2
         buf <- bufAllocTry bytes

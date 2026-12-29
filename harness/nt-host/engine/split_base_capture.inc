@@ -366,10 +366,40 @@ static NTSTATUS base_link_target(CAPTURE *cap, ULONG64 *a)
     return NT_SUCCESS(status) ? split_buffer(cap, &a[2], sizeof(ULONG), BASE_ALWAYS | CAP_OPTIONAL) : status;
 }
 
+C_ASSERT(FSCTL_BULK_WRITE == CAPTURE_LIMIT - PAGE_SIZE);
+
+/* If this is a bulk read or write, tie the call to the file. Otherwise change nothing:
+ * a length that is too large is then refused by split_buffer. policy_transfer has judged
+ * the rights, but the handle may lead to another CowFs file by now. If that one denies
+ * the call, say so here, before split_buffer finds the length too large. */
+static NTSTATUS base_bulk(CAPTURE *cap, const ULONG64 *a, BOOLEAN read)
+{
+    PVOID object;
+    OBJECT_HANDLE_INFORMATION information;
+    if ((ULONG)a[6] <= FSCTL_BULK_WRITE) return STATUS_SUCCESS;
+    if (!policy_handle(a[0])) return STATUS_INVALID_HANDLE;
+    NTSTATUS status = ObReferenceObjectByHandle((HANDLE)a[0], 0, IoFileObjectType, UserMode, &object, &information);
+    if (!NT_SUCCESS(status)) return status;
+    PFILE_OBJECT file = object;
+    const BOOLEAN synchronous = BooleanFlagOn(file->Flags, FO_SYNCHRONOUS_IO);
+    status = fsctl_grant(read ? SERVICE_ReadFile : SERVICE_WriteFile, a, RbtCowFile(file), information.GrantedAccess);
+    if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(object);
+        return status;
+    }
+    if (read ? fsctl_bulk_read(SERVICE_ReadFile, a, policy_bulk_source(file), synchronous, information.GrantedAccess)
+             : fsctl_bulk(SERVICE_WriteFile, a, RbtCowFile(file), synchronous, information.GrantedAccess))
+        split_bulk(cap, file);
+    else ObDereferenceObject(object);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS base_read_write(CAPTURE *cap, ULONG64 *a, BOOLEAN read)
 {
-    NTSTATUS status = base_status_block(cap, &a[4]);
-    if (NT_SUCCESS(status)) status = split_buffer(cap, &a[5], (ULONG)a[6], read ? BASE_OUT : CAP_IN);
+    NTSTATUS status = base_bulk(cap, a, read);
+    if (NT_SUCCESS(status)) status = base_status_block(cap, &a[4]);
+    if (NT_SUCCESS(status)) status = read && cap->File ? split_borrow(cap, &a[5], (ULONG)a[6]) :
+                                     split_buffer(cap, &a[5], (ULONG)a[6], read ? BASE_OUT : CAP_IN);
     if (NT_SUCCESS(status)) status = base_large(cap, &a[7]);
     if (NT_SUCCESS(status)) status = split_buffer(cap, &a[8], sizeof(ULONG), CAP_IN | CAP_OPTIONAL);
     return status;

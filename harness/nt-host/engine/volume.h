@@ -23,3 +23,19 @@ const RBT_FILE *NTAPI RbtImageFile(PFILE_OBJECT file);
 const RBT_FILE *NTAPI RbtDataFile(PFILE_OBJECT file);
 NTSTATUS NTAPI RbtReadImage(PFILE_OBJECT file, PLARGE_INTEGER offset, PVOID buffer,
                            ULONG length, PIO_STATUS_BLOCK iosb);
+/* The same read without the copy: where the bytes are, and how many there are. They
+ * stay there, unchanged, for the life of the volume. A length of zero only asks
+ * whether this is a file of the volume that was opened with FILE_READ_DATA. */
+NTSTATUS NTAPI RbtImageWindow(PFILE_OBJECT file, LONGLONG offset, ULONG length, const UCHAR **bytes, PULONG count);
+
+/* Images on W:, in cow_section.h. RbtCowImage is true for the file object of an image
+ * section made by RbtCowImageSection, also once all its handles are closed. The file
+ * can't change until RbtReleaseCowImage. RbtLoadCowImage has the host map a new view
+ * into the current process, and returns its offset from the client base; the caller
+ * then owns the view. */
+BOOLEAN RbtCowImage(PFILE_OBJECT file);
+NTSTATUS RbtCowImageSection(PVOID *result, ACCESS_MASK access, POBJECT_ATTRIBUTES attrs, PLARGE_INTEGER maximum,
+                            ULONG protection, ULONG allocation, PFILE_OBJECT file, HANDLE handle);
+NTSTATUS RbtReadCowImage(PFILE_OBJECT file, PLARGE_INTEGER offset, PVOID buffer, ULONG length, PIO_STATUS_BLOCK iosb);
+VOID RbtReleaseCowImage(PFILE_OBJECT file);
+NTSTATUS RbtLoadCowImage(PFILE_OBJECT file, PULONG rva);

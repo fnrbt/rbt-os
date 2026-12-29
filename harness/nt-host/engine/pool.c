@@ -5,6 +5,7 @@
 
 #define MODULE_INVOLVED_IN_ARM3
 #include <mm/ARM3/miarm.h>
+#include "projection.h"
 
 #define RBT_POOL_BYTES (4u * 1024u * 1024u)
 #define RBT_POOL_PAGES (RBT_POOL_BYTES / PAGE_SIZE)
@@ -137,6 +138,11 @@ RbtInitPools(PVOID NonPaged, SIZE_T NpBytes, PVOID Paged, SIZE_T PBytes)
     MmPagedPoolEnd = (PVOID)(Pp + PBytes - 1);
     MmSizeOfPagedPoolInBytes = PBytes;
     MmSizeOfPagedPoolInPages = RBT_POOL_PAGES;
+
+    /* A page freed here goes back to its pool and to nobody else, so both pools
+     * stay charged in full. Each twin maps the same pages again. */
+    if (!RbtInitMemory(2 * RBT_POOL_PAGES))
+        return FALSE;
 
     KeInitializeSpinLock(&RbtPoolLock);
     RbtPoolsReady = TRUE;
