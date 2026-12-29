@@ -122,6 +122,10 @@ let private observe (lane: Lane) : bool =
 
 // Copy a held buffer to our own window, or the peer's window to the buffer. Only
 // the snapshot's own bytes are touched, never the rest of the buffer's capacity.
+// Each buffer lookup checks ownership under the IPC lock and can trap on LAPIC
+// access in a VM, so look up once per contiguous span, not per page. The caller's
+// reference to the snapshot pins its pages, so the span stays valid after the
+// lookup drops the lock.
 let private copySnapshot (link: Link) (lane: Lane) (buffer: int) (bytes: int) (toWindow: bool) : bool =
     let large = HvLinkAbi.isBulk bytes
     let pages = if large then link.Bulk else link.Frames
@@ -132,14 +136,20 @@ let private copySnapshot (link: Link) (lane: Lane) (buffer: int) (bytes: int) (t
     let mutable offset = 0
     let mutable ok = true
     while ok && offset < bytes do
-        let count = min HvLinkAbi.pageSize (bytes - offset)
-        let local = bufAtPtr buffer offset count
+        let rest = bytes - offset
+        // Whole pages unless last. An invalid span fails the copy.
+        let span = if rest <= HvLinkAbi.pageSize then rest else min rest (bufSpan buffer offset)
+        let mutable local = if span <= 0 then kptrNull else bufAtPtr buffer offset span
         if kIsNull local then ok <- false
         else
-            let window = pages.[first + offset / HvLinkAbi.pageSize]
-            if toWindow then kCopy window local (count * 1<bytes>)
-            else kCopy local window (count * 1<bytes>)
-            offset <- offset + count
+            let stop = offset + span
+            while offset < stop do
+                let count = min HvLinkAbi.pageSize (stop - offset)
+                let window = pages.[first + offset / HvLinkAbi.pageSize]
+                if toWindow then kCopy window local (count * 1<bytes>)
+                else kCopy local window (count * 1<bytes>)
+                local <- kAdd local (count * 1<bytes>)
+                offset <- offset + count
     ok
 
 // Only with room for the record. The cursor store publishes everything before it.
