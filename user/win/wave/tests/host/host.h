@@ -28,3 +28,6 @@ void host_hold(void);
 
 // Critical sections the calling thread is in.
 int host_lock_depth(void);
+
+// Wait until exactly `count` threads are blocked in WaitForSingleObject. Zero if 30 seconds pass first.
+int host_await_blocked(unsigned count);

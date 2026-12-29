@@ -1,4 +1,4 @@
-// The part of the multimedia API that winmm.c implements, with the Win64 layout.
+// The part of the multimedia API that winmm.c and timer.c implement, with the Win64 layout.
 #pragma once
 #include "windows.h"
 
@@ -63,7 +63,22 @@ enum {
 #define WAVE_FORMAT_48S16 0x00008000
 #define WAVE_MAPPER ((UINT)-1)
 
+typedef struct {
+    UINT wPeriodMin, wPeriodMax;
+} TIMECAPS, *LPTIMECAPS;
+typedef void (*LPTIMECALLBACK)(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
+enum {
+    TIMERR_NOERROR = 0, TIMERR_NOCANDO = 97,
+    TIME_ONESHOT = 0, TIME_PERIODIC = 1, TIME_CALLBACK_FUNCTION = 0, TIME_CALLBACK_EVENT_SET = 0x10,
+    TIME_CALLBACK_EVENT_PULSE = 0x20, TIME_KILL_SYNCHRONOUS = 0x100,
+};
+
+MMRESULT timeBeginPeriod(UINT);
+MMRESULT timeEndPeriod(UINT);
+MMRESULT timeGetDevCaps(LPTIMECAPS, UINT);
 DWORD timeGetTime(void);
+MMRESULT timeKillEvent(UINT);
+MMRESULT timeSetEvent(UINT, UINT, LPTIMECALLBACK, DWORD_PTR, UINT);
 UINT waveOutGetNumDevs(void);
 MMRESULT waveOutGetDevCapsA(UINT_PTR, LPWAVEOUTCAPSA, UINT);
 MMRESULT waveOutGetDevCapsW(UINT_PTR, LPWAVEOUTCAPSW, UINT);

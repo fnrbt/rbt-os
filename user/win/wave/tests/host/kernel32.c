@@ -9,6 +9,9 @@
 struct Object {
     enum { Event, Thread, File } kind;
     bool manual, signaled;
+    bool closed;                // A thread closed while running, which frees the object when it ends.
+    unsigned waiters, released; // Auto-reset event: waits in progress, and those a pulse has ended.
+    unsigned pulses;            // Manual-reset event: each pulse ends all waits begun before it.
     LPTHREAD_START_ROUTINE entry;
     LPVOID argument;
 };
@@ -17,6 +20,8 @@ struct Host host = {.granted = true};
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER; // Guards objects and the device.
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t blockedChanged = PTHREAD_COND_INITIALIZER;
+static unsigned blocked;     // Threads blocked in WaitForSingleObject.
 static struct Object *owner; // File holding the claim.
 static DWORD pending[HostPeriods]; // Sizes of the host.depth outstanding periods, a ring from `oldest`.
 static DWORD oldest, polls;        // Polls of the oldest period so far.
@@ -32,6 +37,19 @@ void host_hold(void)
 }
 
 int host_lock_depth(void) { return lockDepth; }
+
+int host_await_blocked(unsigned count)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 30;
+    int status = 0;
+    pthread_mutex_lock(&mutex);
+    while (blocked != count && !status) status = pthread_cond_timedwait(&blockedChanged, &mutex, &deadline);
+    bool reached = blocked == count;
+    pthread_mutex_unlock(&mutex);
+    return reached;
+}
 
 static BOOL fail(DWORD error)
 {
@@ -64,6 +82,8 @@ static void finish_thread(void)
 {
     pthread_mutex_lock(&mutex);
     currentThread->signaled = true;
+    if (currentThread->closed) free(currentThread);
+    currentThread = NULL;
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&mutex);
 }
@@ -128,6 +148,21 @@ BOOL SetEvent(HANDLE handle)
     return TRUE;
 }
 
+// End the waits in progress, all or one according to the event's kind, and leave it not signaled.
+BOOL PulseEvent(HANDLE handle)
+{
+    struct Object *object = handle;
+    pthread_mutex_lock(&mutex);
+    // An earlier SetEvent whose waiter has not run yet has already ended that wait.
+    if (object->signaled && object->released < object->waiters) ++object->released;
+    if (object->released < object->waiters) ++object->released;
+    ++object->pulses;
+    object->signaled = false;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&mutex);
+    return TRUE;
+}
+
 DWORD WaitForSingleObject(HANDLE handle, DWORD milliseconds)
 {
     struct Object *object = handle;
@@ -139,11 +174,30 @@ DWORD WaitForSingleObject(HANDLE handle, DWORD milliseconds)
 
     int status = 0;
     pthread_mutex_lock(&mutex);
-    while (!object->signaled && !status)
+    unsigned pulses = object->pulses;
+    bool pulsed = false;
+    if (!object->manual) ++object->waiters;
+    // The mutex is held from here until the thread sleeps, so whoever sees the count finds it asleep.
+    bool blocks = !object->signaled;
+    if (blocks) {
+        ++blocked;
+        pthread_cond_broadcast(&blockedChanged);
+    }
+    while (!object->signaled && !pulsed && !status) {
         status = milliseconds == INFINITE ? pthread_cond_wait(&changed, &mutex)
                                           : pthread_cond_timedwait(&changed, &mutex, &deadline);
-    bool signaled = object->signaled;
-    if (signaled && !object->manual) object->signaled = false;
+        pulsed = object->manual ? object->pulses != pulses : object->released > 0;
+    }
+    if (blocks) {
+        --blocked;
+        pthread_cond_broadcast(&blockedChanged);
+    }
+    bool signaled = object->signaled || pulsed;
+    if (!object->manual) {
+        --object->waiters;
+        if (pulsed) --object->released;
+        else object->signaled = false;
+    }
     pthread_mutex_unlock(&mutex);
     return signaled ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
 }
@@ -237,6 +291,7 @@ BOOL CloseHandle(HANDLE handle)
     pthread_mutex_lock(&mutex);
     if (owner == object) owner = NULL; // As in wave.c, pending periods outlive their owner.
     bool running = object->kind == Thread && !object->signaled;
+    if (running) object->closed = true;
     pthread_mutex_unlock(&mutex);
     --host.handles;
     if (!running) free(object);

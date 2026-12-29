@@ -1,6 +1,11 @@
 LIBRARY winmm.dll
 EXPORTS
+    timeBeginPeriod
+    timeEndPeriod
+    timeGetDevCaps
     timeGetTime
+    timeKillEvent
+    timeSetEvent
     waveOutClose
     waveOutGetDevCapsA
     waveOutGetDevCapsW

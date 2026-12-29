@@ -16,6 +16,7 @@ EXPORTS
     GetTickCount
     InitializeCriticalSection
     LeaveCriticalSection
+    PulseEvent
     SetEvent
     SetThreadPriority
     Sleep

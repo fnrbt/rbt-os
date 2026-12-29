@@ -1,4 +1,4 @@
-// The part of KERNEL32 that winmm.c uses, implemented over pthreads by kernel32.c.
+// The part of KERNEL32 that winmm.c and timer.c use, implemented over pthreads by kernel32.c.
 // Compile with -fshort-wchar. DWORD stays 32 bits, as on Win64.
 #pragma once
 #include <pthread.h>
@@ -22,6 +22,7 @@ _Static_assert(sizeof(WCHAR) == 2, "compile with -fshort-wchar");
 #define FALSE 0
 #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
 #define INFINITE 0xffffffffu
+#define WAIT_FAILED 0xffffffffu
 #define GENERIC_READ 0x80000000u
 #define GENERIC_WRITE 0x40000000u
 enum {
@@ -49,6 +50,7 @@ BOOL GetModuleHandleExW(DWORD flags, LPCWSTR, HMODULE *);
 DWORD GetTickCount(void);
 void InitializeCriticalSection(CRITICAL_SECTION *);
 void LeaveCriticalSection(CRITICAL_SECTION *);
+BOOL PulseEvent(HANDLE);
 BOOL SetEvent(HANDLE);
 BOOL SetThreadPriority(HANDLE, int);
 void Sleep(DWORD);
