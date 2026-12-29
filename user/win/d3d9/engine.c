@@ -82,11 +82,19 @@ static struct Engine {
     // view handles.
     int64_t clearFlags, clearColor, clearSecond, clearDepth, clearDepthFormat;
     int64_t clearFill, clearZ, clearStencil;
-    // For draws with one application shader: what the pixel stage reads, the tokens of the engine's
-    // own stage, and the packet of a draw whose pixel stage is fixed-function
+    // For draws with one application shader: what a fixed-function pixel stage reads, the tokens of
+    // the engine's own stage, and the packet of a draw whose pixel stage is fixed-function
     int64_t linkedInputs;
-    uint32_t stageCode[34];
+    uint32_t stageCode[106];
     struct ProgramPacket linkedPacket;
+    // For fixed-function vertices with a pixel shader: their locations, the size of the vertex shader
+    // in stageCode, and where D3d9.fs finds what follows position and diffuse color
+    uint32_t linkedLocations[11];
+    int64_t linkedCodeBytes;
+    struct Attributes {
+        int64_t triangles; // That fit in one packet
+        struct { int64_t offset, channels; } entries[9]; // Specular color and eight coordinate sets
+    } attributes;
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
     .grant = batch + CommandSpace, .limit = FrameCapacity, .passFrame = pass, .passLimit = PassCapacity,
@@ -153,6 +161,7 @@ static struct Engine {
     }
 };
 
+#define COUNT(a) (sizeof(a) / sizeof *(a))
 #define AT(type, field, at) _Static_assert(offsetof(type, field) == (at), #type "." #field)
 _Static_assert(sizeof(struct Shader) == 32 && sizeof(struct EnginePipeline) == 48, "tables");
 AT(struct Engine, used, 24);
@@ -233,11 +242,19 @@ AT(struct Engine, clearZ, 3832);
 AT(struct Engine, clearStencil, 3840);
 AT(struct Engine, linkedInputs, 3848);
 AT(struct Engine, stageCode, 3856);
-AT(struct Engine, linkedPacket, 3992);
-_Static_assert(sizeof(struct Engine) == 4152, "struct Engine");
-_Static_assert(sizeof engine.stageCode >= sizeof engine.transformCode &&
-                   sizeof engine.stageCode >= sizeof engine.vertexCode,
-               "a copy of either template fits");
+AT(struct Engine, linkedPacket, 4280);
+AT(struct Engine, linkedLocations, 4440);
+AT(struct Engine, linkedCodeBytes, 4488);
+AT(struct Engine, attributes, 4496);
+AT(struct Attributes, entries, 8);
+_Static_assert(sizeof engine.attributes.entries == 9 * 16, "attribute entries");
+_Static_assert(sizeof(struct Engine) == 4648, "struct Engine");
+// Version, input and output declarations, two M4X4, a MOV for all but the position, end
+_Static_assert(COUNT(engine.stageCode) == 1 + 2 * 3 * COUNT(engine.linkedLocations) + 2 * 4 +
+                                              3 * (COUNT(engine.linkedLocations) - 1) + 1,
+               "the largest vertex shader for a pixel shader fits");
+_Static_assert(COUNT(engine.linkedLocations) == 2 + COUNT(engine.attributes.entries),
+               "position, diffuse color and all attributes have locations");
 _Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
 _Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");

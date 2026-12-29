@@ -20,6 +20,11 @@
 // what wantedDraw says. On success it reports one pass, on failure it leaves the count untouched.
 // It is checked separately from the draw's own result.
 //
+// Last, ps_2_0 reads the specular color and t0 to t7 from fixed-function vertices of many formats.
+// SPECULARENABLE must not affect it. With the fixed pixel stage instead, builtin adds the specular
+// color, and ours refuses the draw with D3DERR_NOTAVAILABLE until the state is off again.
+// One shader samples s0 at t0 and s3 at t7, which vary across the quad.
+//
 // Standard output belongs to the protocol of blit-submit.c, so reports go to standard error: a
 // line with all details for each case that fails, and summaries. The status is 1 if any failed.
 #define COBJMACROS
@@ -421,6 +426,18 @@ static HRESULT drawPanel(size_t i, IDirect3DVertexDeclaration9 *declaration, HRE
                                             panel->vertex == OnScreen ? (const void *)screen : unit, v->stride);
 }
 
+static IDirect3DTexture9 *createTexture(const D3DCOLOR texels[4])
+{
+    IDirect3DTexture9 *texture = NULL;
+    D3DLOCKED_RECT locked = {0};
+    OK(IDirect3DDevice9_CreateTexture(device, 2, 2, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture,
+                                      NULL));
+    OK(IDirect3DTexture9_LockRect(texture, 0, &locked, NULL, D3DLOCK_DISCARD));
+    for (int y = 0; y < 2; ++y) memcpy((BYTE *)locked.pBits + y * locked.Pitch, texels + y * 2, 8);
+    OK(IDirect3DTexture9_UnlockRect(texture, 0));
+    return texture;
+}
+
 static void setPanelState(IDirect3DTexture9 *texture)
 {
     OK(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)texture));
@@ -457,7 +474,6 @@ static BOOL runScene(void)
     IDirect3DVertexShader9 **vertex = &panelVertexStages[ByShader].shader;
     IDirect3DPixelShader9 **pixel = &panelPixelStages[Shaded].shader;
     IDirect3DVertexDeclaration9 *declaration = NULL;
-    IDirect3DTexture9 *texture = NULL;
     IDirect3DSurface9 *back = NULL, *memory = NULL;
     D3DLOCKED_RECT locked = {0};
     HRESULT results[COUNT(panels)], validations[COUNT(panels)];
@@ -470,11 +486,7 @@ static BOOL runScene(void)
     OK(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
     OK(IDirect3DDevice9_CreateOffscreenPlainSurface(device, Size, Size, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &memory,
                                                     NULL));
-    OK(IDirect3DDevice9_CreateTexture(device, 2, 2, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture,
-                                      NULL));
-    OK(IDirect3DTexture9_LockRect(texture, 0, &locked, NULL, D3DLOCK_DISCARD));
-    for (int y = 0; y < 2; ++y) memcpy((BYTE *)locked.pBits + y * locked.Pitch, panelTexels + y * 2, 8);
-    OK(IDirect3DTexture9_UnlockRect(texture, 0));
+    IDirect3DTexture9 *texture = createTexture(panelTexels);
     setPanelState(texture);
 
     OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, background, 1.f, 0));
@@ -539,6 +551,307 @@ static BOOL runScene(void)
     return !wrongResults && !wrongValidations && !wrongPixels;
 }
 
+// --- fixed-function varyings read by ps_2_0 ----------------------------------------------------
+
+static const DWORD readV1[] = {
+    0xffff0200,                         // ps_2_0
+    0x0200001f, 0x80000000, 0x900f0001, // dcl v1
+    0x02000001, 0x800f0000, 0x90e40001, // mov r0, v1
+    0x02000001, 0x800f0800, 0x80e40000, // mov oC0, r0
+    0x0000ffff                          // end
+};
+static const DWORD readT0[] = {
+    0xffff0200,                         // ps_2_0
+    0x0200001f, 0x80000000, 0xb00f0000, // dcl t0
+    0x02000001, 0x800f0000, 0xb0e40000, // mov r0, t0
+    0x02000001, 0x800f0800, 0x80e40000, // mov oC0, r0
+    0x0000ffff                          // end
+};
+static const DWORD readT7[] = {
+    0xffff0200,                         // ps_2_0
+    0x0200001f, 0x80000000, 0xb00f0007, // dcl t7
+    0x02000001, 0x800f0000, 0xb0e40007, // mov r0, t7
+    0x02000001, 0x800f0800, 0x80e40000, // mov oC0, r0
+    0x0000ffff                          // end
+};
+static const DWORD readSparse[] = {
+    0xffff0200,                         // ps_2_0
+    0x0200001f, 0x80000000, 0xb00f0000, // dcl t0
+    0x0200001f, 0x80000000, 0xb00f0007, // dcl t7
+    0x02000001, 0x80050000, 0xb0000000, // mov r0.xz, t0.x
+    0x02000001, 0x800a0000, 0xb0550007, // mov r0.yw, t7.y
+    0x02000001, 0x800f0800, 0x80e40000, // mov oC0, r0
+    0x0000ffff                          // end
+};
+static const DWORD readSampled[] = {
+    0xffff0200,                                     // ps_2_0
+    0x0200001f, 0x80000000, 0xb0030000,             // dcl t0.xy
+    0x0200001f, 0x80000000, 0xb0030007,             // dcl t7.xy
+    0x0200001f, 0x90000000, 0xa00f0800,             // dcl_2d s0
+    0x0200001f, 0x90000000, 0xa00f0803,             // dcl_2d s3
+    0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800, // texld r0, t0, s0
+    0x03000042, 0x800f0001, 0xb0e40007, 0xa0e40803, // texld r1, t7, s3
+    0x02000001, 0x800a0000, 0x80e40001,             // mov r0.yw, r1
+    0x02000001, 0x800f0800, 0x80e40000,             // mov oC0, r0
+    0x0000ffff                                      // end
+};
+static const DWORD readSum[] = {
+    0xffff0200,                                                             // ps_2_0
+    0x0200001f, 0x80000000, 0xb00f0000, 0x0200001f, 0x80000000, 0xb00f0001, // dcl t0, dcl t1
+    0x0200001f, 0x80000000, 0xb00f0002, 0x0200001f, 0x80000000, 0xb00f0003, // dcl t2, dcl t3
+    0x0200001f, 0x80000000, 0xb00f0004, 0x0200001f, 0x80000000, 0xb00f0005, // dcl t4, dcl t5
+    0x0200001f, 0x80000000, 0xb00f0006, 0x0200001f, 0x80000000, 0xb00f0007, // dcl t6, dcl t7
+    0x02000001, 0x800f0000, 0xb0e40000,                                     // mov r0, t0
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40001,                         // add r0, r0, t1
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40002,                         // add r0, r0, t2
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40003,                         // add r0, r0, t3
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40004,                         // add r0, r0, t4
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40005,                         // add r0, r0, t5
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40006,                         // add r0, r0, t6
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40007,                         // add r0, r0, t7
+    0x02000001, 0x800f0800, 0x80e40000,                                     // mov oC0, r0
+    0x0000ffff                                                              // end
+};
+static const DWORD readAll[] = {
+    0xffff0200,                                                             // ps_2_0
+    0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000000, 0x900f0001, // dcl v0, dcl v1
+    0x0200001f, 0x80000000, 0xb00f0000, 0x0200001f, 0x80000000, 0xb00f0001, // dcl t0, dcl t1
+    0x0200001f, 0x80000000, 0xb00f0002, 0x0200001f, 0x80000000, 0xb00f0003, // dcl t2, dcl t3
+    0x0200001f, 0x80000000, 0xb00f0004, 0x0200001f, 0x80000000, 0xb00f0005, // dcl t4, dcl t5
+    0x0200001f, 0x80000000, 0xb00f0006, 0x0200001f, 0x80000000, 0xb00f0007, // dcl t6, dcl t7
+    0x02000001, 0x800f0000, 0xb0e40000,                                     // mov r0, t0
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40001,                         // add r0, r0, t1
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40002,                         // add r0, r0, t2
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40003,                         // add r0, r0, t3
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40004,                         // add r0, r0, t4
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40005,                         // add r0, r0, t5
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40006,                         // add r0, r0, t6
+    0x03000002, 0x800f0000, 0x80e40000, 0xb0e40007,                         // add r0, r0, t7
+    0x03000005, 0x800f0000, 0x80e40000, 0x90e40000,                         // mul r0, r0, v0
+    0x03000005, 0x800f0000, 0x80e40000, 0x90e40001,                         // mul r0, r0, v1
+    0x02000001, 0x800f0800, 0x80e40000,                                     // mov oC0, r0
+    0x0000ffff                                                              // end
+};
+
+enum { V1, T0, T7, Sparse, Sampled, Sum, All, NoShader };
+static PixelStage varyingStages[] = {
+    {"v1", 2, readV1, NULL}, {"t0", 2, readT0, NULL}, {"t7", 2, readT7, NULL},
+    {"t0.x t7.y t0.x t7.y", 2, readSparse, NULL}, {"s0(t0).rb s3(t7).ga", 2, readSampled, NULL},
+    {"t0+..+t7", 2, readSum, NULL}, {"(t0+..+t7)*v0*v1", 2, readAll, NULL}, {"FF", 0, NULL, NULL}
+};
+
+// What the vertices lack reads as 0, except w of a set that has fewer than four components: 1.
+static const struct Varying {
+    int stage;
+    const char *sizes; // The number of components of each texture coordinate set, from set 0
+    BOOL specular;
+    D3DCOLOR want;
+} varyings[] = {
+    {V1,     "",         TRUE,  0x4d123456},
+    {V1,     "22222222", TRUE,  0x4d123456},
+    {V1,     "",         FALSE, 0x00000000},
+    {V1,     "22222222", FALSE, 0x00000000},
+    {T0,     "2",        FALSE, 0xff111200},
+    {T0,     "4",        FALSE, 0x14111213},
+    {T7,     "22222222", FALSE, 0xff818200},
+    {T7,     "44444444", FALSE, 0x84818283},
+    {T7,     "13222224", FALSE, 0x84818283},
+    {T7,     "2",        FALSE, 0x00000000},
+    {Sparse, "22222222", FALSE, 0x82118211},
+    {Sparse, "13222224", FALSE, 0x82118211},
+    {Sparse, "2",        FALSE, 0x00110011},
+    {Sampled, "22222222", FALSE, 0}, // sampledColor instead
+    {Sum,    "22222222", FALSE, 0xff79ae00},
+    {Sum,    "44444444", FALSE, 0xc079ae32},
+    {Sum,    "13222224", FALSE, 0xff79ae02},
+    {All,    "44444444", TRUE,  0xc0000032}, // Without v0 green would remain, without v1 red.
+    {All,    "13222224", TRUE,  0xff000002},
+    {NoShader, "",       TRUE,  diffuse} // With SPECULARENABLE: specularSum
+};
+static const D3DCOLOR specularSum = 0xc052b4ff; // diffuse + 0x123456, saturated, with the alpha of diffuse
+
+// In units of 1/255. Elsewhere component k of set i is 0x10 * (i + 1) + k + 1, but those sums saturate.
+static const BYTE sumTexcoords[8][4] = {
+    {1, 0, 3, 10}, {3, 5, 1, 13}, {7, 9, 4, 17}, {11, 14, 6, 21},
+    {16, 20, 8, 25}, {21, 30, 11, 31}, {28, 41, 16, 35}, {34, 55, 1, 40}
+};
+
+// Each draw covers the middle of its own cell of the image, and must leave the rest of it.
+enum { CellPitch = 8, CellLow = 2, CellHigh = 6, CellColumns = Size / CellPitch, Cells = CellColumns * CellColumns };
+
+// The texture in s3; s0 has panelTexels. In each channel these differ from each other, from all of
+// panelTexels, and from 0 and 255.
+static const D3DCOLOR sampledTexels[4] = {0x4d90e010, 0x87301050, 0xb3f070a0, 0xd25090d0};
+
+// t0 runs from 0 to 1 across the quad and t7 from 1 to 0, so t7 selects the opposite texel. Pixel
+// centers are at odd eighths, never between two texels. x and y are within the cell.
+static D3DCOLOR sampledColor(int x, int y)
+{
+    const int texel = (y >= CellPitch / 2) * 2 + (x >= CellPitch / 2);
+    return (panelTexels[texel] & 0x00ff00ff) | (sampledTexels[3 - texel] & 0xff00ff00);
+}
+
+static HRESULT drawVarying(const struct Varying *row, BOOL onScreen, int cell, HRESULT *validate, DWORD *passes)
+{
+    static const DWORD formats[] = {
+        0, D3DFVF_TEXTUREFORMAT1, D3DFVF_TEXTUREFORMAT2, D3DFVF_TEXTUREFORMAT3, D3DFVF_TEXTUREFORMAT4
+    };
+    const D3DCOLOR colors[2] = {row->stage == All ? 0xffff00ff : diffuse, row->stage == All ? 0xff00ffff : 0x4d123456};
+    const int sets = (int)strlen(row->sizes);
+    float vertices[4 * (4 + 2 + 8 * 4)] = {0}, *out = vertices;
+    DWORD fvf = (onScreen ? D3DFVF_XYZRHW : D3DFVF_XYZ) | D3DFVF_DIFFUSE | (row->specular ? D3DFVF_SPECULAR : 0) |
+                (DWORD)sets << D3DFVF_TEXCOUNT_SHIFT;
+    for (int i = 0; i < sets; ++i) fvf |= formats[row->sizes[i] - '0'] << (16 + 2 * i);
+
+    for (int corner = 0; corner < 4; ++corner) {
+        const float x = (float)(cell % CellColumns * CellPitch + (corner & 1 ? CellHigh : CellLow)) - .5f;
+        const float y = (float)(cell / CellColumns * CellPitch + (corner & 2 ? CellHigh : CellLow)) - .5f;
+        *out++ = onScreen ? x : CLIP(x);
+        *out++ = onScreen ? y : -CLIP(y);
+        *out++ = .5f;
+        if (onScreen) *out++ = 1.f;
+        for (int i = 0; i < 1 + !!row->specular; ++i) memcpy(out++, &colors[i], sizeof *colors);
+        for (int i = 0; i < sets; ++i)
+            for (int k = 0; k < row->sizes[i] - '0'; ++k)
+                if (row->stage == Sampled && (i == 0 || i == 7))
+                    *out++ = (float)((corner >> k & 1) ^ (i == 7));
+                else
+                    *out++ = (float)(row->stage >= Sum ? sumTexcoords[i][k] : 0x10 * (i + 1) + k + 1) / 255.f;
+    }
+
+    OK(IDirect3DDevice9_SetFVF(device, fvf));
+    OK(IDirect3DDevice9_SetPixelShader(device, varyingStages[row->stage].shader));
+    *passes = PASS_POISON;
+    *validate = IDirect3DDevice9_ValidateDevice(device, passes);
+    return IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, vertices,
+                                            (UINT)((out - vertices) / 4 * sizeof *vertices));
+}
+
+// Both DLLs must store the state, even though ours cannot draw with it without a pixel shader.
+static void setSpecular(BOOL enable)
+{
+    DWORD state = PASS_POISON;
+    CHECK(IDirect3DDevice9_SetRenderState(device, D3DRS_SPECULARENABLE, enable) == D3D_OK);
+    CHECK(IDirect3DDevice9_GetRenderState(device, D3DRS_SPECULARENABLE, &state) == D3D_OK);
+    CHECK(state == (DWORD)enable);
+}
+
+static BOOL runVaryings(void)
+{
+    static DWORD want[Size][Size];
+    struct {
+        const struct Varying *row;
+        BOOL onScreen, specular;
+        HRESULT wanted, draw, validate;
+        DWORD passes;
+    } cells[Cells] = {0};
+    IDirect3DSurface9 *back = NULL, *target = NULL, *memory = NULL;
+    D3DLOCKED_RECT locked = {0};
+    int count = 0, failed = 0;
+
+    // Alpha shows the fourth component. The back buffer has none, so draw to a target that does.
+    OK(IDirect3DDevice9_GetRenderTarget(device, 0, &back));
+    OK(IDirect3DDevice9_CreateRenderTarget(device, Size, Size, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &target,
+                                           NULL));
+    OK(IDirect3DDevice9_CreateOffscreenPlainSurface(device, Size, Size, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &memory,
+                                                    NULL));
+    for (size_t i = 0; i < COUNT(varyingStages); ++i)
+        if (varyingStages[i].code)
+            OK(IDirect3DDevice9_CreatePixelShader(device, varyingStages[i].code, &varyingStages[i].shader));
+    setFixedState();
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, FALSE));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE));
+    OK(IDirect3DDevice9_SetVertexShader(device, NULL));
+    IDirect3DTexture9 *const textures[2] = {createTexture(panelTexels), createTexture(sampledTexels)};
+    for (DWORD i = 0; i < 2; ++i) {
+        OK(IDirect3DDevice9_SetTexture(device, i * 3, (IDirect3DBaseTexture9 *)textures[i]));
+        OK(IDirect3DDevice9_SetSamplerState(device, i * 3, D3DSAMP_MINFILTER, D3DTEXF_POINT));
+        OK(IDirect3DDevice9_SetSamplerState(device, i * 3, D3DSAMP_MAGFILTER, D3DTEXF_POINT));
+    }
+    OK(IDirect3DDevice9_SetRenderTarget(device, 0, target));
+    for (int y = 0; y < Size; ++y)
+        for (int x = 0; x < Size; ++x) want[y][x] = background;
+
+    OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, background, 1.f, 0));
+    OK(IDirect3DDevice9_BeginScene(device));
+    for (int onScreen = 0; onScreen < 2; ++onScreen)
+        for (size_t i = 0; i < COUNT(varyings); ++i)
+            for (int turn = 0; turn < (varyings[i].stage == V1 || varyings[i].stage == NoShader ? 2 : 1); ++turn) {
+                const int left = count % CellColumns * CellPitch, top = count / CellColumns * CellPitch;
+                // Without a shader TRUE comes first: it is set while the last row's shader is still bound.
+                const BOOL fixed = varyings[i].stage == NoShader, specular = fixed ? !turn : turn;
+                const HRESULT wanted = fixed && specular && !builtin ? D3DERR_NOTAVAILABLE : D3D_OK;
+                CHECK(count < Cells);
+                cells[count].wanted = wanted;
+                cells[count].row = &varyings[i];
+                cells[count].onScreen = onScreen;
+                cells[count].specular = specular;
+                setSpecular(specular);
+                cells[count].draw = drawVarying(&varyings[i], onScreen, count, &cells[count].validate,
+                                                &cells[count].passes);
+                for (int y = CellLow; SUCCEEDED(wanted) && y < CellHigh; ++y)
+                    for (int x = CellLow; x < CellHigh; ++x)
+                        want[top + y][left + x] = fixed && specular ? specularSum
+                                                : varyings[i].stage == Sampled ? sampledColor(x, y) : varyings[i].want;
+                ++count;
+            }
+    setSpecular(FALSE);
+    OK(IDirect3DDevice9_EndScene(device));
+
+    // Read back over contents that are wrong everywhere.
+    OK(IDirect3DSurface9_LockRect(memory, &locked, NULL, 0));
+    for (int y = 0; y < Size; ++y)
+        for (int x = 0; x < Size; ++x) ((DWORD *)((BYTE *)locked.pBits + y * locked.Pitch))[x] = ~want[y][x];
+    OK(IDirect3DSurface9_UnlockRect(memory));
+    OK(IDirect3DDevice9_GetRenderTargetData(device, target, memory));
+    OK(IDirect3DSurface9_LockRect(memory, &locked, NULL, D3DLOCK_READONLY));
+    for (int cell = 0; cell < Cells; ++cell) {
+        int wrong = 0, wrongX = 0, wrongY = 0;
+        DWORD wrongPixel = 0;
+        for (int i = 0; i < CellPitch * CellPitch; ++i) {
+            const int x = cell % CellColumns * CellPitch + i % CellPitch;
+            const int y = cell / CellColumns * CellPitch + i / CellPitch;
+            const DWORD got = ((const DWORD *)((const BYTE *)locked.pBits + y * locked.Pitch))[x];
+            if (got == want[y][x] || wrong++) continue;
+            wrongX = x;
+            wrongY = y;
+            wrongPixel = got;
+        }
+        const BOOL drawn = cell < count;
+        if (!wrong && (!drawn || (cells[cell].draw == cells[cell].wanted &&
+                                  validatedAs(cells[cell].wanted, cells[cell].validate, cells[cell].passes)))) continue;
+        ++failed;
+        if (drawn)
+            fprintf(stderr, "FAIL %s varyings, %s, sizes \"%s\", specular color %d, enabled %d, %s: "
+                    "draw %08lx validate %08lx passes %08lx, want %08lx passes %08lx; ",
+                    dll(), cells[cell].onScreen ? "XYZRHW" : "XYZ", cells[cell].row->sizes, cells[cell].row->specular,
+                    cells[cell].specular, varyingStages[cells[cell].row->stage].name, (DWORD)cells[cell].draw,
+                    (DWORD)cells[cell].validate, cells[cell].passes, (DWORD)cells[cell].wanted,
+                    wantedPasses(cells[cell].wanted));
+        else
+            fprintf(stderr, "FAIL %s varyings, unused cell %d: ", dll(), cell);
+        fprintf(stderr, "%d wrong pixels", wrong);
+        if (wrong)
+            fprintf(stderr, ", first %d,%d: got %08lx, want %08lx", wrongX, wrongY, wrongPixel, want[wrongY][wrongX]);
+        fprintf(stderr, "\n");
+    }
+    OK(IDirect3DSurface9_UnlockRect(memory));
+    fprintf(stderr, "stage-pairs.c: %s: varyings: %d draws tried, %d failed cells\n", dll(), count, failed);
+
+    OK(IDirect3DDevice9_SetPixelShader(device, NULL));
+    OK(IDirect3DDevice9_SetRenderTarget(device, 0, back));
+    for (DWORD i = 0; i < 2; ++i) {
+        OK(IDirect3DDevice9_SetTexture(device, i * 3, NULL));
+        IDirect3DTexture9_Release(textures[i]);
+    }
+    for (size_t i = 0; i < COUNT(varyingStages); ++i)
+        if (varyingStages[i].shader) IDirect3DPixelShader9_Release(varyingStages[i].shader);
+    IDirect3DSurface9_Release(memory);
+    IDirect3DSurface9_Release(target);
+    IDirect3DSurface9_Release(back);
+    return !failed;
+}
+
 int main(void)
 {
     const char *overrides = getenv("WINEDLLOVERRIDES");
@@ -558,6 +871,7 @@ int main(void)
                                &pp, &device));
     runCases();
     const BOOL scene = runScene();
+    const BOOL varyingsExact = runVaryings();
     IDirect3DDevice9_Release(device);
     IDirect3D9_Release(d3d);
     DestroyWindow(window);
@@ -567,5 +881,5 @@ int main(void)
             dll(), tally.drawn, tally.invalid, tally.unavailable, tally.failed);
     const int cases = tally.drawn + tally.invalid + tally.unavailable + tally.failed;
     fprintf(stderr, "stage-pairs.c: %s: ValidateDevice as wanted in %d of %d cases\n", dll(), tally.validated, cases);
-    return tally.failed || !scene;
+    return tally.failed || !scene || !varyingsExact;
 }

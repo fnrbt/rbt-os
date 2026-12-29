@@ -252,20 +252,22 @@ let Lost = 1160L
 /// int64[16]: ViewX .. ColorWrite while a clear overrides them
 [<Literal>]
 let Saved = 1168L
-/// u32[210]: the render states of inertDefault, by D3DRENDERSTATETYPE. Engine.fs reads ALPHAREF
-/// and ALPHAFUNC; the others have no effect.
+/// u32[210]: the render states of inertDefault, by D3DRENDERSTATETYPE. Engine.fs reads ALPHAREF,
+/// ALPHAFUNC, SPECULARENABLE and COLORWRITEENABLE1; the others have no effect.
 [<Literal>]
 let InertStates = 1296L
-/// Does the current fixed-function draw sample a texture? Set by Engine.fs before each draw,
-/// and always zero in the compact DLL.
+/// What the vertices of the current fixed-function draw have besides position and color: 0 for
+/// nothing, SampledVertices or LinkedVertices. Set by Engine.fs before each draw, and always zero
+/// in the compact DLL.
 [<Literal>]
 let Textured = 2136L
-/// The texture coordinates in a source vertex: offset, or -1 if it has none, and channels.
+/// SampledVertices: the texture coordinates in a source vertex: offset, or -1 if it has none, and
+/// channels. LinkedVertices: the address of Engine.fs's own attribute table, and its entries.
 [<Literal>]
 let TexOffset = 2144L
 [<Literal>]
 let TexChannels = 2152L
-/// Bytes per vertex at Frame: VertexBytes or TexturedBytes
+/// Bytes per vertex at Frame, a multiple of 16: see packedStride
 [<Literal>]
 let PacketStride = 2160L
 /// D3DRS_SCISSORTESTENABLE; always zero in the compact DLL
@@ -466,6 +468,26 @@ let VertexBytes = 32L
 /// Position and color as in VertexBytes, then a float4 of texture coordinates
 [<Literal>]
 let TexturedBytes = 48L
+/// Textured: one set of coordinates, for texture stage 0
+[<Literal>]
+let SampledVertices = 1L
+/// Textured: a float4 for each entry of the attribute table, for a pixel shader
+[<Literal>]
+let LinkedVertices = 2L
+/// Each attribute after position and color, as packed
+[<Literal>]
+let AttributeBytes = 16L
+// The attribute table: i64 triangles that fit in Capacity, then for each attribute an i64 offset in
+// the source vertex and i64 channels: 1 to 4 floats, ColorChannels, or 0 if the vertex lacks it
+[<Literal>]
+let AttributeEntries = 8L
+[<Literal>]
+let AttributeStride = 16L
+[<Literal>]
+let AttributeChannels = 8L
+/// A D3DCOLOR
+[<Literal>]
+let ColorChannels = 5L
 [<Literal>]
 let TriangleBytes = 96L
 [<Literal>]
@@ -969,9 +991,11 @@ let fvfSize (fvf: int64) : int64 =
             i <- i + 1L
         size
 
-let diffuseOffset (fvf: int64) : int64 =
-    if (fvf &&& 0x40L) = 0L then -1L
-    else (if (fvf &&& 0x400EL) = 4L then 16L else 12L) + ((fvf >>> 4) &&& 1L) * 12L + ((fvf >>> 5) &&& 1L) * 4L
+/// Where the colors of a valid FVF start: after position, normal and point size
+let colorsOffset (fvf: int64) : int64 =
+    (if (fvf &&& 0x400EL) = 4L then 16L else 12L) + ((fvf >>> 4) &&& 1L) * 12L + ((fvf >>> 5) &&& 1L) * 4L
+
+let diffuseOffset (fvf: int64) : int64 = if (fvf &&& 0x40L) = 0L then -1L else colorsOffset fvf
 
 let matrixElement (s: int64) (which: int64) (row: int64) (column: int64) : float =
     readSingle (s + Transforms + which * 64L + (row * 4L + column) * 4L)
@@ -1077,11 +1101,15 @@ let writePosition (dst: int64) (x: float) (y: float) (z: float) (w: float) : boo
     write32 (dst + 12L) wBits
     finite32 xBits && finite32 yBits && finite32 zBits && finite32 wBits
 
-let writeColor (dst: int64) (color: int64) : unit =
-    write32 (dst + 16L) (channel color 16)
-    write32 (dst + 20L) (channel color 8)
-    write32 (dst + 24L) (channel color 0)
-    write32 (dst + 28L) (channel color 24)
+/// Expand a D3DCOLOR to float4 RGBA.
+let expandColor (color: int64) (dst: int64) : unit =
+    write32 dst (channel color 16)
+    write32 (dst + 4L) (channel color 8)
+    write32 (dst + 8L) (channel color 0)
+    write32 (dst + 12L) (channel color 24)
+
+/// Write the color of the vertex at `dst`.
+let writeColor (dst: int64) (color: int64) : unit = expandColor color (dst + 16L)
 
 let writeDiffuse (s: int64) (src: int64) (dst: int64) : unit =
     let offset = get s DiffuseOffset
@@ -1130,15 +1158,43 @@ let processVertex (s: int64) (src: int64) (dst: int64) : bool =
         let w = project s 3L x y z
         writePosition dst (project s 0L x y z + w / viewW) (project s 1L x y z - w / viewH) (project s 2L x y z) w
 
-/// Expand the texture coordinates to float4. Channels that the vertex lacks are 0, 0, 0, 1.
-let writeTexCoord (s: int64) (src: int64) (dst: int64) : unit =
-    let offset = get s TexOffset
-    let channels = if offset < 0L then 0L else get s TexChannels
+/// Expand this many floats to float4. The other channels are 0, 0, 0, 1.
+let expandFloats (src: int64) (channels: int64) (dst: int64) : unit =
     let mutable i = 0L
     while i < 4L do
         write32 (dst + i * 4L)
-            (if i < channels then read32 (src + offset + i * 4L) elif i = 3L then One32 else 0L)
+            (if i < channels then read32 (src + i * 4L) elif i = 3L then One32 else 0L)
         i <- i + 1L
+
+/// Write the texture coordinates for stage 0: 0, 0, 0, 1 if the vertex has none.
+let writeTexCoord (s: int64) (src: int64) (dst: int64) : unit =
+    let offset = get s TexOffset
+    expandFloats (src + offset) (if offset < 0L then 0L else get s TexChannels) dst
+
+/// Write what the attribute table lists. A pixel shader reads an attribute that the vertex lacks as
+/// zero, alpha or w included.
+let writeAttributes (s: int64) (src: int64) (dst: int64) : unit =
+    let entries = get s TexOffset + AttributeEntries
+    let count = get s TexChannels
+    let mutable i = 0L
+    while i < count do
+        let entry = entries + i * AttributeStride
+        let source = src + get entry 0L
+        let channels = get entry AttributeChannels
+        let target = dst + i * AttributeBytes
+        if channels = 0L then
+            ptrWrite64 target 0L
+            ptrWrite64 (target + 8L) 0L
+        elif channels = ColorChannels then expandColor (read32 source) target
+        else expandFloats source channels target
+        i <- i + 1L
+
+/// Bytes per packed vertex of the current draw
+let packedStride (s: int64) : int64 =
+    let kind = get s Textured
+    if kind = 0L then VertexBytes
+    elif kind = SampledVertices then TexturedBytes
+    else VertexBytes + get s TexChannels * AttributeBytes
 
 /// Vertices, or indices if there are any, that a draw reads.
 let elementCount (kind: int64) (primitives: int64) : int64 =
@@ -1180,9 +1236,9 @@ let currentPipeline (s: int64) : int64 =
 let writeTriangles (s: int64) (kind: int64) (first: int64) (count: int64) (target: int64) : unit =
     let vertices = get s DrawVertices
     let stride = get s DrawStride
-    let textured = get s Textured <> 0L
+    let extra = get s Textured
     let untransformed = gpuTransforms s
-    let bytes = if textured then TexturedBytes else VertexBytes
+    let bytes = packedStride s
     let mutable dst = target
     let mutable t = first
     while t < first + count do
@@ -1190,7 +1246,8 @@ let writeTriangles (s: int64) (kind: int64) (first: int64) (count: int64) (targe
         while corner < 3L do
             let src = vertices + vertexNumber s (cornerElement kind t corner) * stride
             if untransformed then copyVertex s src dst else processVertex s src dst |> ignore
-            if textured then writeTexCoord s src (dst + VertexBytes)
+            if extra = SampledVertices then writeTexCoord s src (dst + VertexBytes)
+            elif extra = LinkedVertices then writeAttributes s src (dst + VertexBytes)
             dst <- dst + bytes
             corner <- corner + 1L
         t <- t + 1L
@@ -1198,12 +1255,16 @@ let writeTriangles (s: int64) (kind: int64) (first: int64) (count: int64) (targe
 /// The next packet of the current draw, or Ok if there is none.
 let packetStep (s: int64) : int =
     let first = get s DrawNext
-    let textured = get s Textured <> 0L
-    let n = least (get s DrawCount - first) (if textured then TexturedTriangles else PacketTriangles)
+    let extra = get s Textured
+    let room =
+        if extra = 0L then PacketTriangles
+        elif extra = SampledVertices then TexturedTriangles
+        else get (get s TexOffset) 0L
+    let n = least (get s DrawCount - first) room
     if n <= 0L then Ok
     else
         writeTriangles s (get s DrawType) first n (get s Frame)
-        put s PacketStride (if textured then TexturedBytes else VertexBytes)
+        put s PacketStride (packedStride s)
         put s PacketVertices (n * 3L)
         put s DrawNext (first + n)
         NeedFlush
@@ -1702,7 +1763,8 @@ let stateField (key: int64) : int64 =
     elif key = 174L then ScissorTest
     else 0L
 
-/// The only value supported for a render state whose behavior is fixed, or -1 if unknown.
+/// The only value supported for a render state whose behavior is fixed, or -1 if unknown. The
+/// desktop DLL stores SPECULARENABLE instead: see inertDefault.
 let fixedState (key: int64) : int64 =
     if key = 8L then 3L      // FILLMODE: SOLID
     elif key = 9L then 2L    // SHADEMODE: GOURAUD
@@ -1726,9 +1788,11 @@ let fixedState (key: int64) : int64 =
 /// The default of a render state that is only stored here, or -1. Apart from ALPHAREF and
 /// ALPHAFUNC, which the engine uses, these only refine features whose enabling state is fixed to
 /// off, or lighting, which no draw can use. The desktop DLL stores them, since applications set
-/// them regardless.
+/// them regardless. SPECULARENABLE does not affect pixel shaders; Engine.fs refuses all other draws
+/// while it is on.
 let inertDefault (key: int64) : int64 =
     if key = 24L             // ALPHAREF
+       || key = 29L          // SPECULARENABLE
        || key = 34L          // FOGCOLOR
        || key = 35L          // FOGTABLEMODE
        || key = 36L          // FOGSTART
@@ -1764,6 +1828,7 @@ let inertDefault (key: int64) : int64 =
 let validInert (key: int64) (value: int64) : bool =
     if key = 24L then value <= 255L                 // ALPHAREF: 8 bits
     elif key = 25L then value >= 1L && value <= 8L  // ALPHAFUNC: NEVER .. ALWAYS
+    elif key = 29L then value <= 1L                 // SPECULARENABLE
     else inertDefault key >= 0L
 
 [<Literal>]
@@ -1788,10 +1853,11 @@ let setRenderState (s: int64) (key: int64) (value: int64) : int =
             put s field value
             Ok
         else InvalidCall
-    elif fixedState key = value then Ok
+    // Before fixedState, which also has SPECULARENABLE: turning that off must be stored too.
     elif isFull s && validInert key value then
         write32 (s + InertStates + key * 4L) value
         Ok
+    elif fixedState key = value then Ok
     else InvalidCall
 
 /// The current value of a render state, or -1 if it is unknown.

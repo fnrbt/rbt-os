@@ -70,6 +70,11 @@ let drawBudget (samplers: int64) (attachments: int64) : int64 = 0L
 /// Whole triangles of vertices with this stride that fit; 0 if `bytes` is negative.
 [<CompilerIntrinsic("win64:EngineTriangles")>]
 let countTriangles (bytes: int64) (stride: int64) : int64 = 0L
+/// The address of struct State, straight from d3d9.c. `unused` goes in rcx, which the C function, having
+/// no parameters, never reads. In the Windows x64 convention rcx is caller-saved and the caller
+/// reserves the home space either way, so the extra argument is harmless.
+[<CompilerIntrinsic("win64:D3d9State")>]
+let deviceState (unused: int64) : int64 = 0L
 /// How many whole `size`s fit in `total`, which must be small enough to multiply by 3
 let countWhole (total: int64) (size: int64) : int64 = countTriangles (3L * total) size
 
@@ -339,17 +344,30 @@ let CZ = 3832L
 [<Literal>]
 let CStencil = 3840L
 // Draws with one application shader of model 2 and one fixed-function stage
-/// What the pixel stage of the draw reads: TEXCOORD0..7 in bits 0 to 7, of which at most one is set,
-/// and COLOR0 in bit 8
+/// What the fixed-function pixel stage of the draw reads: TEXCOORD0..7 in bits 0 to 7, of which at
+/// most one is set, and COLOR0 in bit 8
 [<Literal>]
 let ELinkedInputs = 3848L
-/// u32[34]: tokens of the engine's own stage, written for each packet. The templates stay as they are.
+/// u32[106]: tokens of the engine's own stage, written once for each draw. The templates stay as they
+/// are.
 [<Literal>]
 let EStageCode = 3856L
 /// struct ProgramPacket: the application's packet, completed with the engine's pixel shader. It is not
 /// EPacket, since renderPacket takes the vertices of that one to have the half-pixel offset already.
 [<Literal>]
-let ELinkedPacket = 3992L
+let ELinkedPacket = 4280L
+/// u32[LinkedLocationCount]: the vertex locations 0 to 10, written by engineReset
+[<Literal>]
+let ELinkedLocations = 4440L
+/// Position, diffuse color, specular color and eight coordinate sets
+[<Literal>]
+let LinkedLocationCount = 11L
+/// Size of the vertex shader at EStageCode
+[<Literal>]
+let ELinkedCodeBytes = 4488L
+/// The attribute table for D3d9.fs, with room for the specular color and eight coordinate sets
+[<Literal>]
+let EAttributes = 4496L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -2128,6 +2146,13 @@ let resetStages (e: int64) : unit =
             key <- key + 1L
         stage <- stage + 1L
 
+/// Fill ELinkedLocations, which stays constant from then on.
+let resetLinkedLocations (e: int64) : unit =
+    let mutable location = 0L
+    while location < LinkedLocationCount do
+        write32 (e + ELinkedLocations + location * 4L) location
+        location <- location + 1L
+
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreSetStage")>]
 let engineSetStage (e: int64) (stage: int64) (key: int64) (value: int64) : int =
     if stage > 7L || stageDefault stage key < 0L || not (validStage key value) then InvalidCall
@@ -2186,8 +2211,10 @@ let supportedOperation (e: int64) (key: int64) : bool =
 /// only the diffuse color is left, or a negative error. That is the case for anything but one
 /// texture, the diffuse color, or a product of the two. Changes nothing.
 let fixedStatus (e: int64) (bound: int64) : int =
+    // SPECULARENABLE: this stage cannot add the specular color, which even a disabled stage 0 would need.
+    if read32 (deviceState 0L + InertStates + 116L) <> 0L then NotAvailable
     // This disables the whole stage, alpha included, and all later ones.
-    if stageState e 0L StageColorOp = 1L then 0
+    elif stageState e 0L StageColorOp = 1L then 0
     elif stageState e 1L StageColorOp <> 1L then TooManyOperations
     elif stageState e 0L StageResultArg <> 1L then ConflictingRenderState
     else
@@ -2212,17 +2239,19 @@ let fixedStatus (e: int64) (bound: int64) : int =
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreValidateFixed")>]
 let engineValidateFixed (e: int64) (bound: int64) : int = fixedStatus e bound
 
-/// Set Textured for the next draw, and what depends on it. NotAvailable if fixedStatus fails.
+/// Set Textured for the next draw, and what depends on it. If fixedStatus fails, NotAvailable, and
+/// nothing changes.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixed")>]
 let enginePrepareFixed (e: int64) (d: int64) (bound: int64) : int =
-    put d Textured 0L
     let combine = fixedStatus e bound
     if combine < 0 then NotAvailable
-    elif combine = 0 then Ok
+    elif combine = 0 then
+        put d Textured 0L
+        Ok
     else
         selectCoordinates d (stageState e 0L StageTexCoordIndex)
         put e ECombine (int64 combine)
-        put d Textured 1L
+        put d Textured SampledVertices
         Ok
 
 /// Register token of an operand: r0 holds the texel and v0 the diffuse color.
@@ -2293,6 +2322,8 @@ let engineDrawFixed (e: int64) (d: int64) (clearing: int64) : int =
 
 [<Literal>]
 let DiffuseInput = 0x100L
+[<Literal>]
+let SpecularInput = 0x200L
 
 /// The coordinate set in a mask with at most one, or 8 if there is none
 let coordinateSet (inputs: int64) : int64 =
@@ -2333,23 +2364,10 @@ let enginePrepareFixedPixel (e: int64) (bound: int64) (outputs: int64) : int =
         put e ELinkedInputs (int64 inputs)
         Ok
 
-/// Can fixed-function vertices supply these pixel shader inputs? They have the diffuse color and room
-/// for one coordinate set. Changes nothing.
+/// Can fixed-function vertices supply these pixel shader inputs? They can supply all ten that ps_2_0
+/// has. Changes nothing.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreValidateFixedVertex")>]
-let engineValidateFixedVertex (inputs: int64) : int =
-    if (inputs >>> 9) <> 0L || countBits (inputs &&& 0xFFL) > 1L then NotAvailable else Ok
-
-/// Tell D3d9.fs which coordinates the pixel shader reads, whatever the texture stages say, and set
-/// ELinkedInputs for engineDrawFixedPixelShader.
-[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixedVertex")>]
-let enginePrepareFixedVertex (e: int64) (d: int64) (inputs: int64) : int =
-    let status = engineValidateFixedVertex inputs
-    if status >= 0 then
-        let set = coordinateSet inputs
-        if set < 8L then selectCoordinates d set
-        put d Textured (flag (set < 8L))
-        put e ELinkedInputs inputs
-    status
+let engineValidateFixedVertex (inputs: int64) : int = if (inputs >>> 10) <> 0L then NotAvailable else Ok
 
 /// Write a DCL and return the address after it.
 let writeDeclaration (at: int64) (info: int64) (register: int64) : int64 =
@@ -2386,43 +2404,99 @@ let writeLinkedPixel (e: int64) : int64 =
     write32 (at + 12L) 0xFFFFL
     at + 16L - code
 
-/// Write a vertex shader for ELinkedInputs at EStageCode and return its size: ETransformCode, or
-/// EVertexCode if not `transforms`, with the coordinates as TEXCOORDn, or without them. The
-/// arithmetic is that of other fixed-function draws, so that positions agree to the last bit. The
-/// color is always there as COLOR0. The parts of both templates, in bytes:
-///   0 version, position and color inputs    28 coordinate input     40 position and color outputs
-///   64 coordinate output, usage at 68       76 instructions, the last of which moves the coordinates
-let writeLinkedVertex (e: int64) (transforms: bool) : int64 =
-    let code = e + EStageCode
-    let template = e + (if transforms then ETransformCode else EVertexCode)
-    let size = if transforms then TransformCodeBytes else VertexCodeBytes
-    let set = coordinateSet (get e ELinkedInputs)
-    if set < 8L then
-        move code template size
-        write32 (code + 68L) (0x80000005L ||| (set <<< 16))
-        size
-    else
-        // The last MOV and the end token take 16 bytes.
-        let body = size - 76L - 16L
-        move code template 28L
-        move (code + 28L) (template + 40L) 24L
-        move (code + 52L) (template + 76L) body
-        write32 (code + 52L + body) 0xFFFFL
-        56L + body
+// What fixed-function vertices pass to a pixel shader, in the order of their registers and locations:
+// position, diffuse color, then of the rest only what the shader reads: specular color, TEXCOORD0..7.
 
-/// Draw the packet that D3d9.fs left at Frame with the pixel shader fields of `source`.
+/// Set the next entry of the attribute table, number `index`, and return the number after it.
+let addAttribute (e: int64) (index: int64) (offset: int64) (channels: int64) : int64 =
+    let entry = e + EAttributes + AttributeEntries + index * AttributeStride
+    put entry 0L offset
+    put entry AttributeChannels channels
+    index + 1L
+
+/// Fill the attribute table from the FVF and return the number of entries.
+let locateAttributes (e: int64) (fvf: int64) (inputs: int64) : int64 =
+    let specularAt = colorsOffset fvf + ((fvf >>> 6) &&& 1L) * 4L
+    let hasSpecular = (fvf >>> 7) &&& 1L
+    let sets = (fvf >>> 8) &&& 15L
+    let mutable count =
+        if (inputs &&& SpecularInput) = 0L then 0L else addAttribute e 0L specularAt (hasSpecular * ColorChannels)
+    let mutable offset = specularAt + hasSpecular * 4L
+    let mutable set = 0L
+    while set < 8L do
+        let bytes = if set < sets then coordinateBytes fvf set else 0L
+        if bit inputs set <> 0L then count <- addAttribute e count offset (bytes >>> 2)
+        offset <- offset + bytes
+        set <- set + 1L
+    count
+
+/// Declare the inputs or outputs of the vertex shader, and return the address after them. `first` is
+/// the token of v0 or o0.
+let writeLinkedDeclarations (start: int64) (inputs: int64) (first: int64) : int64 =
+    let mutable at = writeDeclaration start 0x80000000L first // dcl_position
+    at <- writeDeclaration at 0x8000000AL (first + 1L)        // dcl_color
+    let mutable register = first + 2L
+    if (inputs &&& SpecularInput) <> 0L then
+        at <- writeDeclaration at 0x8001000AL register        // dcl_color1
+        register <- register + 1L
+    let mutable set = 0L
+    while set < 8L do
+        if bit inputs set <> 0L then
+            at <- writeDeclaration at (0x80000005L ||| (set <<< 16)) register // dcl_texcoordn
+            register <- register + 1L
+        set <- set + 1L
+    at
+
+/// Write the vertex shader at EStageCode, with `count` registers on each side, and return its size.
+/// Its instructions for the position are those of ETransformCode, or of EVertexCode if not
+/// `transforms`, so that positions agree with other fixed-function draws to the last bit. With all 11
+/// registers it has 106 tokens: the version, 22 declarations, 8 for the position, 10 MOVs and the end.
+let writeLinkedVertex (e: int64) (transforms: bool) (inputs: int64) (count: int64) : int64 =
+    let code = e + EStageCode
+    write32 code 0xFFFE0300L
+    let outputsAt = writeLinkedDeclarations (code + 4L) inputs 0x900F0000L
+    let positionAt = writeLinkedDeclarations outputsAt inputs 0xE00F0000L
+    // Both templates have 76 bytes of version and declarations, then two M4X4 or one MOV.
+    let positionBytes = if transforms then 32L else 12L
+    move positionAt (e + (if transforms then ETransformCode else EVertexCode) + 76L) positionBytes
+    let mutable at = positionAt + positionBytes
+    let mutable register = 1L
+    while register < count do
+        write32 at 0x02000001L // mov on, vn
+        write32 (at + 4L) (0xE00F0000L ||| register)
+        write32 (at + 8L) (0x90E40000L ||| register)
+        at <- at + 12L
+        register <- register + 1L
+    write32 at 0xFFFFL
+    at + 4L - code
+
+/// Tell D3d9.fs what else the pixel shader reads, whatever the texture stages say, and write the vertex
+/// shader for all packets of the draw. The FVF is already that of the draw.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixedVertex")>]
+let enginePrepareFixedVertex (e: int64) (d: int64) (inputs: int64) : int =
+    let status = engineValidateFixedVertex inputs
+    if status >= 0 then
+        let count = locateAttributes e (get d Fvf) inputs
+        put e EAttributes (countTriangles Capacity (VertexBytes + count * AttributeBytes))
+        put d TexOffset (e + EAttributes)
+        put d TexChannels count
+        put d Textured (if count = 0L then 0L else LinkedVertices)
+        put e ELinkedCodeBytes (writeLinkedVertex e (gpuTransforms d) inputs (count + 2L))
+    status
+
+/// Draw the packet that D3d9.fs left at Frame with the vertex shader of enginePrepareFixedVertex and the
+/// pixel shader fields of `source`.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDrawFixedPixelShader")>]
 let engineDrawFixedPixelShader (e: int64) (d: int64) (source: int64) : int =
     if source = 0L then InvalidCall
     elif get source PPixelShader = 0L then NotAvailable
     else
         let p = e + EPacket
-        let transforms = gpuTransforms d
-        beginFixedPacket e d transforms
+        beginFixedPacket e d (gpuTransforms d)
         put p PVertexShader (e + EStageCode)
-        put p PVertexShaderBytes (writeLinkedVertex e transforms)
-        put p PInputCount (if get d PacketStride = TexturedBytes then 3L else 2L)
-        put p PInputLocations (e + ELocations)
+        put p PVertexShaderBytes (get e ELinkedCodeBytes)
+        put p PInputCount (get d PacketStride >>> 4) // All are float4.
+        put p PInputLocations (e + ELinkedLocations)
         put p PPixelShader (get source PPixelShader)
         put p PPixelShaderBytes (get source PPixelShaderBytes)
         put p PPixelConstants (get source PPixelConstants)
@@ -2547,6 +2621,7 @@ let destroyGeometry (e: int64) : unit =
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreReset")>]
 let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) : int =
     resetStages e
+    resetLinkedLocations e
     // What is pending is for targets that are about to go. If it fails, that is no reason not to reset.
     flushAll e false 0L |> ignore
     if width < 1L || height < 1L || width > MaxTargetExtent || height > MaxTargetExtent then InvalidCall

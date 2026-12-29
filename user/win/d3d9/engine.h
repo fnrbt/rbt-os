@@ -82,8 +82,9 @@ HRESULT EngineDrawFixed(BOOL clearing);
 HRESULT EngineValidateFixedPixel(BOOL bound, UINT outputs, UINT *samplerMask);
 HRESULT EnginePrepareFixedPixel(BOOL bound, UINT outputs);
 
-// A pixel shader with fixed-function vertices, which have the diffuse color and any one set of texture
-// coordinates: D3DERR_NOTAVAILABLE for more sets or the specular color. The texture stages do not
+// A pixel shader with fixed-function vertices, which can supply both colors and all eight sets of texture
+// coordinates: D3DERR_NOTAVAILABLE only for bits above 9. Without a diffuse color in the FVF, v0 is
+// white; a specular color or set that it lacks is zero in all components. The texture stages do not
 // matter. Prepare each draw after the FVF is set and before D3d9.fs starts it.
 HRESULT EngineValidateFixedVertex(UINT inputs);
 HRESULT EnginePrepareFixedVertex(UINT inputs);
