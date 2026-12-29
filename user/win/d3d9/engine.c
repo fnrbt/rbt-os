@@ -78,6 +78,10 @@ static struct Engine {
     int64_t leases; // Mask of the table's entries that pending draws use
     int64_t geometryClock;
     int64_t coldHandles[GeometrySlots], coldSizes[GeometrySlots];
+    // The pending clear of whole targets, as it was issued: none if clearFlags is 0. The targets are
+    // view handles.
+    int64_t clearFlags, clearColor, clearSecond, clearDepth, clearDepthFormat;
+    int64_t clearFill, clearZ, clearStencil;
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
     .grant = batch + CommandSpace, .limit = FrameCapacity, .passFrame = pass, .passLimit = PassCapacity,
@@ -214,7 +218,15 @@ AT(struct Engine, leases, 3640);
 AT(struct Engine, geometryClock, 3648);
 AT(struct Engine, coldHandles, 3656);
 AT(struct Engine, coldSizes, 3720);
-_Static_assert(sizeof(struct Engine) == 3784, "struct Engine");
+AT(struct Engine, clearFlags, 3784);
+AT(struct Engine, clearColor, 3792);
+AT(struct Engine, clearSecond, 3800);
+AT(struct Engine, clearDepth, 3808);
+AT(struct Engine, clearDepthFormat, 3816);
+AT(struct Engine, clearFill, 3824);
+AT(struct Engine, clearZ, 3832);
+AT(struct Engine, clearStencil, 3840);
+_Static_assert(sizeof(struct Engine) == 3848, "struct Engine");
 _Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
 _Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");
@@ -284,8 +296,8 @@ int64_t EngineSendDraw(int64_t data, int64_t bytes)
     return D3d9SendDraw((const UINT *)(uintptr_t)data, (UINT)bytes);
 }
 
-// Draws that are waited for. The calls that issued them have already succeeded, so a failure
-// loses the device, as in D3d9SendDraw, even if no earlier draws are in flight.
+// Draws, or a clear, that are waited for. The calls that issued them have already succeeded, so a
+// failure loses the device, as in D3d9SendDraw, even if no earlier draws are in flight.
 int64_t EngineSendFinalDraw(int64_t data, int64_t bytes)
 {
     const HRESULT hr = D3d9Send((const UINT *)(uintptr_t)data, (UINT)bytes);

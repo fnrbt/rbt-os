@@ -3,8 +3,12 @@
 /// its own, which later batches use again. Textures and samplers may change between them
 /// while conservative totals stay within the limits of Gpu/1. The batch stays pending until
 /// something incompatible, EngineFlush, EngineDrain or EnginePresent sends it. Presenting is part
-/// of the pending batch, or a batch that renders nothing if there is none. Every full clear is a
-/// batch of its own, sent at once.
+/// of the pending batch, or a batch that renders nothing if there is none.
+///
+/// A clear of whole targets sends the pending draws and then stays pending itself, in the C fields.
+/// The pass of the next batch does it as it loads its attachments, if those are the cleared ones.
+/// Otherwise it is sent before anything that must follow it, as a batch of its own. So there is never
+/// both a pending clear and a pending draw. Clears of a part are draws, sent at once.
 ///
 /// Draws and clears are sent in order without waiting for them. EngineDrain and EnginePresent
 /// wait for the batch they send, and so for all before it.
@@ -21,9 +25,9 @@
 /// Shaders and pipelines are cached by content. The buffer and bind groups of draws are
 /// destroyed by the batch that uses them. The provider wants handles in increasing order, so
 /// code that may allocate handles elsewhere (TexTargets, TexPrepare) runs before a draw adds any,
-/// and flushes pending draws before it allocates or sends anything: flushing allocates the handle
-/// of the command buffer. It reads only fields that belong to the batch, since it may happen
-/// inside those calls.
+/// and flushes pending draws or a pending clear before it allocates or sends anything: flushing
+/// allocates the handle of the command buffer. It depends only on fields that belong to the batch or
+/// the clear, and leaves those of the current operation alone, since it may happen inside those calls.
 module Engine
 
 open D3d9
@@ -37,7 +41,7 @@ let sendFrame (data: int64) (bytes: int64) : int64 = 0L
 /// Does not wait. Any failure loses the device.
 [<CompilerIntrinsic("win64:EngineSendDraw")>]
 let sendDraws (data: int64) (bytes: int64) : int64 = 0L
-/// Waits for these draws and all before them. Any failure loses the device.
+/// Waits for these draws, or this clear, and all before them. Any failure loses the device.
 [<CompilerIntrinsic("win64:EngineSendFinalDraw")>]
 let sendFinalDraws (data: int64) (bytes: int64) : int64 = 0L
 [<CompilerIntrinsic("win64:EngineNextHandle")>]
@@ -310,6 +314,30 @@ let EGeometryClock = 3648L
 let BColdHandles = 3656L
 [<Literal>]
 let BColdSizes = 3720L
+// The pending clear: values only, as they were when it was issued
+/// D3DCLEAR flags, or 0 if no clear is pending
+[<Literal>]
+let CFlags = 3784L
+/// The views to attach. The second is 0 unless the clear includes render target 1, and depth is 0
+/// unless it includes depth or stencil.
+[<Literal>]
+let CColor = 3792L
+[<Literal>]
+let CSecond = 3800L
+[<Literal>]
+let CDepth = 3808L
+/// EDepthFormat, which goes with CDepth
+[<Literal>]
+let CDepthFormat = 3816L
+/// D3DCOLOR
+[<Literal>]
+let CFill = 3824L
+/// f32 bits
+[<Literal>]
+let CZ = 3832L
+/// As beginPass takes it: -1 to keep stencil
+[<Literal>]
+let CStencil = 3840L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -605,8 +633,9 @@ let writeStreamHeader (e: int64) (at: int64) : unit =
     write32 (at + 8L) (get e ECommands)
 
 /// Send the batch, which has no pending draws, and start another. `present` is a texture to
-/// show, or 0. Without `waits` the batch goes the way of draws, and a failure loses the device.
-let sendWith (e: int64) (present: int64) (waits: bool) : int =
+/// show, which requires waiting, or 0. `deferred` tells that the call that issued the contents has
+/// already succeeded, so that a failure loses the device. It always does without `waits`.
+let sendWith (e: int64) (present: int64) (waits: bool) (deferred: bool) : int =
     let frame = get e EFrame
     let used = get e EUsed
     let mutable finish = used
@@ -622,13 +651,16 @@ let sendWith (e: int64) (present: int64) (waits: bool) : int =
             ptrWrite8 (frame + finish) 0
             finish <- finish + 1L
         let bytes = frame + finish - header
-        let result = if waits then sendFrame header bytes else sendDraws header bytes
+        let result =
+            if not waits then sendDraws header bytes
+            elif deferred then sendFinalDraws header bytes
+            else sendFrame header bytes
         if result < 0L then forget e
         start e
         if result < 0L then int result else Ok
 
 /// Send the batch and wait for it.
-let send (e: int64) (present: int64) : int = sendWith e present true
+let send (e: int64) (present: int64) : int = sendWith e present true false
 
 /// Make room for `bytes` more, if necessary by sending what there is. Only between commands
 /// that are outside an encoder, and without pending draws.
@@ -819,15 +851,47 @@ let flushWith (e: int64) (waits: bool) (present: int64) : int =
                 start e
                 Ok
 
-/// Send the pending draws, if any, without waiting for them.
+/// Send the pending draws, if any, without waiting for them. A pending clear stays: what the frame
+/// creates for a draw may go before it, and the draw may still take it over.
 let flushBatch (e: int64) : int = flushWith e false 0L
 
-[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreFlush")>]
-let engineFlush (e: int64) : int = flushBatch e
+/// Begin a pass that does the pending clear, which then is no longer pending. EPassSecond and
+/// EDepthFormat must be those of the clear. `depth` is CDepth, or if that is 0, any view to load.
+let beginClear (e: int64) (depth: int64) : unit =
+    let flags = get e CFlags
+    put e CFlags 0L
+    beginPass e (get e CColor) (flags &&& 1L) (get e CFill)
+        depth (flag ((flags &&& 2L) <> 0L)) (get e CZ) (get e CStencil)
 
-/// Send the pending draws, if any, and wait for them. If there are none, this waits for nothing.
+/// Send the pending clear, if any, as a batch of its own. Like flushWith, whose parameters it has,
+/// this allocates a handle and leaves the state of the current operation alone. It drops what the
+/// frame holds, so call it before encoding anything.
+let flushClear (e: int64) (waits: bool) (present: int64) : int =
+    if get e CFlags = 0L then Ok
+    else
+        let second = get e EPassSecond
+        let format = read32 (e + EDepthFormat)
+        start e
+        put e EPassSecond (get e CSecond)
+        write32 (e + EDepthFormat) (get e CDepthFormat)
+        beginClear e (get e CDepth)
+        endPass e
+        put e EPassSecond second
+        write32 (e + EDepthFormat) format
+        sendWith e present waits true
+
+/// Send whatever is pending: a clear, draws or nothing, but never both. As in flushClear, nothing
+/// else may be encoded yet.
+let flushAll (e: int64) (waits: bool) (present: int64) : int =
+    if get e CFlags <> 0L then flushClear e waits present else flushWith e waits present
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreFlush")>]
+let engineFlush (e: int64) : int = flushAll e false 0L
+
+/// Send the pending draws or clear, if any, and wait for them. If there are none, this waits for
+/// nothing.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDrain")>]
-let engineDrain (e: int64) : int = flushWith e true 0L
+let engineDrain (e: int64) : int = flushAll e true 0L
 
 /// Create the texture and sampler that stand in for unbound ones.
 let prepareNull (e: int64) : unit =
@@ -1331,6 +1395,13 @@ let batchMatches (e: int64) (depth: int64) (resources: int64) : bool =
     get e BPipeline = get e EPipeline && get e BColor = get e ETargetColor &&
     get e BSecond = get e EPassSecond && get e BDepth = depth && get e BResources = resources
 
+/// Can a pass for the current draw do the pending clear? It must attach exactly the cleared color
+/// targets, and any cleared depth target. If the clear left depth alone, the pass may add it. The
+/// scissor and write masks do not matter: they affect only draws.
+let clearMatches (e: int64) (depth: int64) : bool =
+    get e CColor = get e ETargetColor && get e CSecond = get e EPassSecond &&
+    (get e CDepth = 0L || (get e CDepth = depth && get e CDepthFormat = read32 (e + EDepthFormat)))
+
 let alignUp (value: int64) (alignment: int64) : int64 = (value + alignment - 1L) &&& (0L - alignment)
 
 /// What BBytes becomes when appendDraw adds this much after `used` bytes, if all constants are new.
@@ -1367,7 +1438,8 @@ let firstSlots (resources: int64) : int64 =
     (resources >>> int SamplerSlots) + 1L + countBits (resources &&& SamplerBits)
 
 /// Start a batch for draws like the current one, whose drawBudget is `budget`, after what the frame
-/// may already create.
+/// may already create. Its pass does the pending clear, if any: drawPacket has sent one that does not
+/// match.
 let beginBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : unit =
     put e BBuffer 0L // takeGrant creates it.
     put e BColdBytes 0L
@@ -1392,7 +1464,8 @@ let beginBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : un
     put e (BClip + 8L) 0L
     put e EPassUsed 0L
     swapStreams e
-    beginPass e (get e BColor) 0L 0L depth 0L One32 (-1L)
+    if get e CFlags <> 0L then beginClear e depth
+    else beginPass e (get e BColor) 0L 0L depth 0L One32 (-1L)
     put e BPassHead (get e EUsed)
     handleCommand e 0x0201 (get e BPipeline) // SetRenderPipeline
     swapStreams e
@@ -1599,7 +1672,7 @@ let preparePrograms (e: int64) (p: int64) (renderState: int64) (usesDepth: bool)
         let prepared = preparePipeline e vertex pixel state inputs
         if prepared < 0 then abandon e prepared else Ok
 
-/// Send the pending draws, if any, and begin a batch.
+/// Send the pending draws, if any, and begin a batch. If that fails, a pending clear stays pending.
 let nextBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : int =
     let flushed = flushBatch e
     let room = if flushed < 0 then flushed else ensureRoom e GroupCommandRoom
@@ -1777,7 +1850,9 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
     let group = if whole then 0L else splitInstances p inputs room chunk
     if not whole && group = 0L then OutOfVideoMemory
     else
-        let prepared = preparePrograms e p renderState usesDepth alpha inputs
+        // A clear that the draw's pass cannot do goes first, before the draw allocates any handles.
+        let settled = if get e CFlags = 0L || clearMatches e depth then Ok else flushClear e false 0L
+        let prepared = if settled < 0 then settled else preparePrograms e p renderState usesDepth alpha inputs
         if prepared < 0 then prepared
         elif not whole then splitPacket e p inputs depth resources budget chunk group
         else placePacket e p inputs depth resources budget same
@@ -1893,7 +1968,7 @@ let clearSecond (e: int64) (p: int64) (state: int64) (inputs: int64) (first: int
         put e ETargetColor (get e ETargetSecond)
         drawPacket e p state 0L inputs
 
-/// Send the draws of a clear, which ended with `result`: no clear stays pending.
+/// Send the draws of a partial clear, which ended with `result`: they do not stay pending.
 let finishClear (e: int64) (result: int) : int =
     let flushed = flushBatch e
     if result < 0 then result else flushed
@@ -1947,7 +2022,9 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                     else
                         let samplers = samplersOf inputs
                         let textures = prepareTextures e samplers
-                        let ready = if textures > 0 then fillNull e samplers else textures
+                        let filled = if textures > 0 then fillNull e samplers else textures
+                        // The draws of a clear do not take over a pending one.
+                        let ready = if filled >= 0 && clearing then flushClear e false 0L else filled
                         if ready < 0 then ready
                         else
                             // Direct3D 9 pixel centers are at integers, the renderer's at halves.
@@ -2243,7 +2320,8 @@ let engineClear (e: int64) (d: int64) (flags: int64) (fill: int64) (depth: int64
     let z = if depth = 0x80000000L then 0L else depth
     let clearsDepth = (flags &&& 2L) <> 0L
     let clearsStencil = (flags &&& 4L) <> 0L
-    let flushed = flushBatch e
+    // Clears are done in order, so an earlier one goes too.
+    let flushed = flushAll e false 0L
     if flushed < 0 then flushed
     elif flags < 1L || flags > 7L || (clearsDepth && not (unit32 z)) ||
        (clearsStencil && not (stencilBound e)) then InvalidCall
@@ -2258,14 +2336,16 @@ let engineClear (e: int64) (d: int64) (flags: int64) (fill: int64) (depth: int64
             // A draw cannot clear stencil. stencilClearable has already refused this.
             if clearsStencil then NotAvailable else clearView e d flags fill z
         else
-            start e
-            if (flags &&& 1L) <> 0L then put e EPassSecond (get e ETargetSecond)
-            beginPass e (get e ETargetColor) (flags &&& 1L) fill
-                (if attached then get e ETargetDepth else 0L) (flag clearsDepth) (if clearsDepth then z else One32)
-                (if clearsStencil then stencil &&& 255L else -1L)
-            endPass e
-            // At once and in order, but like the draws of a partial clear without waiting
-            sendWith e 0L false
+            // The next batch does it, or else flushClear. Both run after other state may have changed.
+            put e CColor (get e ETargetColor)
+            put e CSecond (if (flags &&& 1L) <> 0L then get e ETargetSecond else 0L)
+            put e CDepth (if attached then get e ETargetDepth else 0L)
+            put e CDepthFormat (read32 (e + EDepthFormat))
+            put e CFill fill
+            put e CZ (if clearsDepth then z else One32)
+            put e CStencil (if clearsStencil then stencil &&& 255L else -1L)
+            put e CFlags flags
+            Ok
 
 // --- lifetime ------------------------------------------------------------------
 
@@ -2294,8 +2374,8 @@ let destroyGeometry (e: int64) : unit =
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreReset")>]
 let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) : int =
     resetStages e
-    // The draws are for targets that are about to go. If they fail, that is no reason not to reset.
-    flushBatch e |> ignore
+    // What is pending is for targets that are about to go. If it fails, that is no reason not to reset.
+    flushAll e false 0L |> ignore
     if width < 1L || height < 1L || width > MaxTargetExtent || height > MaxTargetExtent then InvalidCall
     else
         start e
@@ -2315,21 +2395,21 @@ let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) :
         endPass e
         send e 0L
 
-/// Show the default color target, in the batch of the pending draws if there are any.
+/// Show the default color target, in the batch of the pending draws or clear if there are any.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePresent")>]
 let enginePresent (e: int64) : int =
     let color = get e EColor
     if color = 0L then
-        let flushed = flushBatch e
+        let flushed = flushAll e false 0L
         if flushed < 0 then flushed else InvalidCall
-    elif get e BOpen <> 0L then flushWith e true color
+    elif get e BOpen <> 0L || get e CFlags <> 0L then flushAll e true color
     else
         start e
         send e color
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreShutdown")>]
 let engineShutdown (e: int64) : int =
-    flushBatch e |> ignore
+    flushAll e false 0L |> ignore
     start e
     destroyGeometry e
     destroyTargets e

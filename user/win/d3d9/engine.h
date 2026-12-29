@@ -1,7 +1,8 @@
 // Direct3D 9 rendering. Include after windows.h and d3d9.h. Consecutive draws with the same
 // targets and pipeline collect in one batch, as long as all their textures fit, which the next
-// incompatible operation, EngineFlush, EngineDrain or EnginePresent sends. Clears are sent at once.
-// Neither draws nor clears are waited for, but presents are.
+// incompatible operation, EngineFlush, EngineDrain or EnginePresent sends. A clear of whole targets
+// also stays pending: the first batch of draws to the same targets includes it, and anything else
+// sends it on its own. Neither draws nor clears are waited for, but presents are.
 #ifndef ENGINE_H
 #define ENGINE_H
 
@@ -21,8 +22,9 @@ void EngineShutdown(void);
 
 // Clear the viewport of the current targets, within the scissor if its test is on. Flags:
 // D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DCLEAR_STENCIL. Stencil needs a D24S8 surface and a
-// viewport that covers the target; otherwise nothing is cleared. Its low 8 bits count. The clear
-// goes to D3d9SendDraw, after any pending draws, and does not stay pending.
+// viewport that covers the target; otherwise nothing is cleared. Its low 8 bits count. Whatever was
+// pending goes to D3d9SendDraw first. A clear of all of the targets then stays pending, so that its
+// failure may show only later, as for draws. One of a part goes to D3d9SendDraw at once.
 HRESULT EngineClear(DWORD flags, D3DCOLOR fill, float z, DWORD stencil);
 
 // Draw a triangle list with the render states and scissor of d3d9.c. With neither shader, the vertices
@@ -30,17 +32,18 @@ HRESULT EngineClear(DWORD flags, D3DCOLOR fill, float z, DWORD stencil);
 // of the pixel shader module that the engine creates. The packet and what it points at are copied.
 // vsConstantUsed and psConstantUsed are the numbers of float4 registers that the shaders need, from
 // c0 on: up to 256 and 224, or 0 for none. Only that many are read.
-// The draw may stay pending; a failure of earlier pending draws can also be returned here.
+// The draw may stay pending; a failure of earlier pending draws or a pending clear can also be
+// returned here. A draw that is rejected leaves a pending clear in effect.
 HRESULT EngineDraw(const struct ProgramPacket *packet);
 
-// Hand pending draws to D3d9SendDraw, without waiting for them. It allocates a fresh handle
-// for Finish, and handles must increase in submission order, so call it before allocating any
-// handle outside the engine or sending any other commands, and before destroying or reading what
-// draws may use. Does nothing if no draw is pending.
+// Hand pending draws, or a pending clear, to D3d9SendDraw, without waiting for them. It allocates a
+// fresh handle for Finish, and handles must increase in submission order, so call it before
+// allocating any handle outside the engine or sending any other commands, and before destroying or
+// reading what draws or clears may use. Does nothing if nothing is pending.
 HRESULT EngineFlush(void);
 
-// The same, but wait for the pending draws, and so for everything submitted before them. Does
-// nothing if no draw is pending: earlier submissions may then still be in flight.
+// The same, but wait for what was pending, and so for everything submitted before it. Does
+// nothing if nothing is pending: earlier submissions may then still be in flight.
 HRESULT EngineDrain(void);
 
 // Texture stage states of the fixed-function pipeline. EngineReset restores the defaults.
@@ -65,7 +68,8 @@ HRESULT EngineValidateSecond(UINT colorMask, BOOL secondBound);
 // belongs to a clear, which the alpha test does not affect.
 HRESULT EngineDrawFixed(BOOL clearing);
 
-// Show the default color target after any pending draws, in the same submission, and wait for it.
+// Show the default color target after any pending draws or clear, in the same submission, and wait
+// for it.
 HRESULT EnginePresent(void);
 
 // Texture of the default color target, or 0 if there is none. EngineReset replaces it.

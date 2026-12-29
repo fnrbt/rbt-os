@@ -4,8 +4,9 @@
 //
 // By default this is all of the compact DLL. With D3D9_ENGINE it is the center of
 // the desktop DLL: textures.c, programs.c and engine.c add shaders, textures and
-// a renderer, which submits clears at once but may queue draws until EngineFlush,
-// EngineDrain or EnginePresent.
+// a renderer, which may keep draws or a clear of whole targets pending until
+// something that must follow them, EngineFlush, EngineDrain or EnginePresent. The
+// pass of a later draw does a pending clear if it attaches the cleared targets.
 #define CONST_VTABLE
 #define INITGUID
 #define WIN32_LEAN_AND_MEAN
@@ -497,13 +498,15 @@ static void discardRecording(void)
     state.recording = NULL;
 }
 
-// Draws reach the renderer in two steps: the engine queues them, and EngineFlush submits what
-// it has queued through D3d9SendDraw, which need not wait. Clears and updates of sampled textures
-// may use D3d9SendDraw too. All other submissions, including the queued draws that EngineDrain and
-// EnginePresent submit, wait for everything before them, and also fail if earlier draws did.
+// Draws and clears of whole targets reach the renderer in two steps: the engine queues them, and
+// EngineFlush, or an operation that must follow them, submits what is queued through D3d9SendDraw,
+// which need not wait. A queued clear can instead become the load operation of a later draw's pass.
+// Partial clears and updates of sampled textures may use D3d9SendDraw too. All other submissions,
+// including the queued draws or clear that EngineDrain and EnginePresent submit, wait for everything
+// before them, and also fail if earlier draws or clears did.
 // None of the functions that submit may flush, since the engine calls them while it does.
 //
-// A draw can thus fail after its call has succeeded. Its results are gone, so the device is
+// A draw or clear can thus fail after its call has succeeded. Its results are gone, so the device is
 // then lost: that is how a failure noticed where none can be returned, such as in a Release,
 // reaches the application. Reset recovers. The same goes for all that D3d9SendDraw submits.
 
@@ -512,7 +515,7 @@ static BOOL drawsInFlight;
 
 void D3d9Lose(void) { state.lost = TRUE; }
 
-// The result of a submission that waits. If it failed, it may be draws before it that did.
+// The result of a submission that waits. If it failed, it may be draws or clears before it that did.
 static HRESULT waited(BOOL succeeded)
 {
     if (succeeded) drawsInFlight = FALSE;
@@ -555,8 +558,8 @@ static HRESULT fence(void)
     return drawsInFlight ? D3d9Send(empty, sizeof empty) : D3D_OK;
 }
 
-// Submit the pending draws and wait for everything. Draws that EngineDrain has waited for leave
-// nothing in flight, so the fence is only for when none were pending, or they failed.
+// Submit the pending draws or clear and wait for everything. What EngineDrain has waited for leaves
+// nothing in flight, so the fence is only for when nothing was pending, or it failed.
 HRESULT D3d9Drain(void)
 {
     if (FAILED(EngineDrain())) D3d9Lose();
@@ -620,10 +623,18 @@ static HRESULT syncDepth(void)
     return D3D_OK;
 }
 
-// Draw the fixed-function vertices that D3d9.fs has left in frame. Clears have their own call.
-static HRESULT submit(BOOL) { return rendered(EngineDrawFixed(FALSE)); }
+// The pixel shader of the current draw if it has no vertex shader. prepareFixedVertex fills this once
+// for all packets of the draw.
+static struct ProgramPacket pixelPacket;
 
-// Only draws with shaders can be instanced.
+// Draw the fixed-function vertices that D3d9.fs has left in frame, with the pixel shader if one is
+// bound: draws with a vertex shader do not come here. Clears have their own call, and never use it.
+static HRESULT submit(BOOL)
+{
+    return rendered(ProgramActive() ? EngineDrawFixedPixelShader(&pixelPacket) : EngineDrawFixed(FALSE));
+}
+
+// Only draws with a vertex shader can be instanced.
 static HRESULT checkFixedFrequency(void) { return ProgramFrequency(0) == 1 ? D3D_OK : D3DERR_NOTAVAILABLE; }
 
 // Engine.fs evaluates the texture stages. It fails for what it cannot draw.
@@ -633,6 +644,24 @@ static HRESULT prepareFixed(void)
     return SUCCEEDED(hr) ? EnginePrepareFixed(TexFixedBound()) : hr;
 }
 
+// Before a draw with only a pixel shader, whose vertices D3d9.fs processes.
+static HRESULT prepareFixedVertex(void)
+{
+    if (!state.inScene) return D3DERR_INVALIDCALL;
+    UINT inputs = 0;
+    HRESULT hr = checkFixedFrequency();
+    if (SUCCEEDED(hr)) hr = ProgramFixedVertex(&pixelPacket, &inputs);
+    return SUCCEEDED(hr) ? EnginePrepareFixedVertex(inputs) : hr;
+}
+
+// Before a draw with only a vertex shader: EngineDraw supplies the pixel stage that this prepares.
+static HRESULT prepareFixedPixel(void)
+{
+    UINT samplerMask, colorMask; // Only for ValidateDevice
+    const HRESULT hr = ProgramValidate(&samplerMask, &colorMask);
+    return SUCCEEDED(hr) ? EnginePrepareFixedPixel(TexFixedBound(), ProgramVertexOutputs()) : hr;
+}
+
 // Can the current shaders or texture stages draw with the current textures and targets? Needs no
 // scene or vertices, and changes nothing: not even what a draw would upload or create.
 static HRESULT WINAPI validateDevice(Device *, DWORD *passes)
@@ -640,11 +669,15 @@ static HRESULT WINAPI validateDevice(Device *, DWORD *passes)
     if (!passes) return D3DERR_INVALIDCALL;
     if (state.lost) return D3DERR_DEVICELOST;
     UINT samplerMask = 0, colorMask = 1; // The fixed-function pipeline writes only target 0.
-    HRESULT hr;
-    if (ProgramActive()) hr = ProgramValidate(&samplerMask, &colorMask);
-    else {
-        hr = checkFixedFrequency();
-        if (SUCCEEDED(hr)) hr = EngineValidateFixed(TexFixedBound(), &samplerMask);
+    const UINT active = ProgramActive();
+    HRESULT hr = active ? ProgramValidate(&samplerMask, &colorMask) : D3D_OK;
+    if (SUCCEEDED(hr) && !(active & ProgramVertex)) hr = checkFixedFrequency();
+    if (SUCCEEDED(hr)) {
+        if (!active) hr = EngineValidateFixed(TexFixedBound(), &samplerMask);
+        // A lone vertex shader is of model 2, which has no samplers: the mask is that of stage 0.
+        else if (active == ProgramVertex)
+            hr = EngineValidateFixedPixel(TexFixedBound(), ProgramVertexOutputs(), &samplerMask);
+        else if (active == ProgramPixel) hr = EngineValidateFixedVertex(ProgramPixelInputs());
     }
     if (SUCCEEDED(hr)) hr = TexValidate(samplerMask);
     if (SUCCEEDED(hr) && (colorMask & 2)) {
@@ -657,14 +690,17 @@ static HRESULT WINAPI validateDevice(Device *, DWORD *passes)
     return D3D_OK;
 }
 
+// Draw with a vertex shader. `active` is ProgramActive(): the pixel stage may be fixed-function.
 // ProgramDraw also unbinds what a UP draw must leave unset.
-static HRESULT drawProgram(D3DPRIMITIVETYPE type, INT base, UINT low, UINT vertices, UINT start, UINT count,
-                           BOOL indexed, const void *up, UINT stride, const void *indices, D3DFORMAT format)
+static HRESULT drawProgram(UINT active, D3DPRIMITIVETYPE type, INT base, UINT low, UINT vertices, UINT start,
+                           UINT count, BOOL indexed, const void *up, UINT stride, const void *indices,
+                           D3DFORMAT format)
 {
     static struct ProgramPacket packet;
     if (!state.inScene) return D3DERR_INVALIDCALL;
-    const HRESULT hr = ProgramDraw(type, base, low, vertices, start, count, indexed, up, stride, indices, format,
-                                   &packet);
+    HRESULT hr = active & ProgramPixel ? D3D_OK : prepareFixedPixel();
+    if (SUCCEEDED(hr))
+        hr = ProgramDraw(type, base, low, vertices, start, count, indexed, up, stride, indices, format, &packet);
     return SUCCEEDED(hr) ? rendered(EngineDraw(&packet)) : hr;
 }
 // Drawing cannot go on after draws were lost in the middle of a scene: the renderer may lack
