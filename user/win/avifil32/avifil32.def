@@ -1,0 +1,11 @@
+LIBRARY avifil32.dll
+EXPORTS
+    AVIFileGetStream
+    AVIFileInit
+    AVIFileOpenA
+    AVIFileRelease
+    AVIStreamGetFrame
+    AVIStreamGetFrameClose
+    AVIStreamGetFrameOpen
+    AVIStreamInfoA
+    AVIStreamRelease

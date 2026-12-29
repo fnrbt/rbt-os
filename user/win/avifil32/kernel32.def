@@ -1,0 +1,12 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateFileA
+    DisableThreadLibraryCalls
+    GetFileSize
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    ReadFile
+    VirtualAlloc
+    VirtualFree
