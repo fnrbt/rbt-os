@@ -1,11 +1,14 @@
-// d3dx9_34.dll: only the fourteen exports in d3dx9_34.def. D3dx934.fs parses shaders, adjusts texture
-// requests and stores texels; this file is the Win64 ABI, the calls to Direct3D and to the fill
-// callback, and ID3DXBuffer. D3DXDisassembleShader is in disassembly.c and Disassembly.fs. Loading
-// surfaces and filtering textures are in surfaces.c and Surfaces.fs. D3DXGetShaderConstantTable is in
-// constants.c and Constants.fs. Saving surfaces and textures is in save.c, SaveJpeg.fs and Save.fs.
+// d3dx9_34.dll: only the fourteen exports in d3dx9_34.def, and D3DXCompileShader if build.sh is given
+// --compile. D3dx934.fs parses shaders, adjusts texture requests and stores texels; this file is the
+// Win64 ABI, the calls to Direct3D and to the fill callback, and ID3DXBuffer. D3DXDisassembleShader is
+// in disassembly.c and Disassembly.fs. Loading surfaces and filtering textures are in surfaces.c and
+// Surfaces.fs. D3DXGetShaderConstantTable is in constants.c and Constants.fs. Saving surfaces and
+// textures is in save.c, SaveJpeg.fs and Save.fs. D3DXCompileShader is in compile.c.
 //
-// The DLL has no entry point and no state of its own. It imports only the functions in kernel32.def:
-// those of the process heap, and those that save.c writes files with.
+// The DLL has no entry point. By default it has no state of its own either, and imports only the
+// functions in kernel32.def: those of the process heap, and those that save.c writes files with. With
+// --compile it also contains vkd3d-shader, which has static data and imports msvcrt.dll and a little
+// more of KERNEL32; see compile.sh.
 //
 // References, for behavior only:
 //   https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxgetshaderinputsemantics
