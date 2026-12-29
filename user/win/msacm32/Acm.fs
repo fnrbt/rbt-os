@@ -38,27 +38,59 @@ let private load (at: int64) (bits: int64) : int64 =
 let private store (at: int64) (bits: int64) (value: int64) : unit =
     if bits = 8L then write8 at ((value >>> 8) + 128L) else write16 at value
 
+/// Convert one frame, whatever the rates.
+let private convertFrame (from: int64) (into: int64) (sourceChannels: int64) (sourceBits: int64)
+                         (targetChannels: int64) (targetBits: int64) : unit =
+    let left = load from sourceBits
+    let right = if sourceChannels = 2L then load (from + (sourceBits >>> 3)) sourceBits else left
+    if targetChannels = 2L then
+        store into targetBits left
+        store (into + (targetBits >>> 3)) targetBits right
+    elif sourceChannels = 2L then store into targetBits (saturate (left + right)) // As Windows: not the average.
+    else store into targetBits left
+
+/// Between equal rates.
 [<UnmanagedCallersOnly(EntryPoint = "RbtAcmPcm")>]
 let pcm (source: int64) (target: int64) (frames: int64) (sourceChannels: int64) (sourceBits: int64)
         (targetChannels: int64) (targetBits: int64) : unit =
-    let sourceBytes = if sourceBits = 8L then 1L else 2L
-    let targetBytes = if targetBits = 8L then 1L else 2L
-    let sourceAlign = sourceChannels * sourceBytes
-    let targetAlign = targetChannels * targetBytes
+    let sourceAlign = sourceChannels * (sourceBits >>> 3)
+    let targetAlign = targetChannels * (targetBits >>> 3)
     let mutable from = source
     let mutable into = target
     let mutable i = 0L
     while i < frames do
-        let left = load from sourceBits
-        let right = if sourceChannels = 2L then load (from + sourceBytes) sourceBits else left
-        if targetChannels = 2L then
-            store into targetBits left
-            store (into + targetBytes) targetBits right
-        elif sourceChannels = 2L then store into targetBits (saturate (left + right)) // As Windows: not the average.
-        else store into targetBits left
+        convertFrame from into sourceChannels sourceBits targetChannels targetBits
         from <- from + sourceAlign
         into <- into + targetAlign
         i <- i + 1L
+
+/// Between unequal rates, by repeating or dropping frames. Returns the number of source frames consumed in the
+/// low 32 bits, and of target frames written in the high 32, both unsigned: `frames` and `room` are below 2^32.
+/// Fewer than `frames` are consumed only if the target filled up before all repeats of the next one were written.
+/// Rates are below 2^32, so `phase` never exceeds 2^33.
+[<UnmanagedCallersOnly(EntryPoint = "RbtAcmResample")>]
+let resample (source: int64) (target: int64) (frames: int64) (room: int64) (sourceRate: int64) (targetRate: int64)
+             (sourceChannels: int64) (sourceBits: int64) (targetChannels: int64) (targetBits: int64) : int64 =
+    let sourceAlign = sourceChannels * (sourceBits >>> 3)
+    let targetAlign = targetChannels * (targetBits >>> 3)
+    let mutable from = source
+    let mutable into = target
+    let mutable written = 0L
+    let mutable consumed = 0L
+    let mutable phase = sourceRate / 2L
+    let mutable full = false
+    while consumed < frames && not full do
+        phase <- phase + targetRate
+        while phase > sourceRate && written < room do
+            convertFrame from into sourceChannels sourceBits targetChannels targetBits
+            into <- into + targetAlign
+            written <- written + 1L
+            phase <- phase - sourceRate
+        if phase > sourceRate then full <- true
+        else
+            from <- from + sourceAlign
+            consumed <- consumed + 1L
+    consumed ||| (written <<< 32)
 
 // --- Microsoft ADPCM --------------------------------------------------------
 

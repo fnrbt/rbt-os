@@ -360,6 +360,108 @@ static void check_partial_conversions(void)
     }
 }
 
+// --- sample rates -----------------------------------------------------------
+
+static WAVEFORMATEX at_rate(WAVEFORMATEX format, DWORD rate)
+{
+    format.nSamplesPerSec = rate;
+    format.nAvgBytesPerSec = rate * format.nBlockAlign;
+    return format;
+}
+
+// One call with its own header and buffers, of `given` and `room` bytes. All of `expected` is written.
+static void resample(HACMSTREAM stream, DWORD flags, const void *input, DWORD given, DWORD room,
+                     DWORD consumed, const void *expected, DWORD written)
+{
+    const Buffer source = guarded_copy(input, given), target = guarded(room);
+    ACMSTREAMHEADER header = make_header(source, target);
+    OK(acmStreamPrepareHeader(stream, &header, 0));
+    convert(stream, &header, flags, consumed, written);
+    check_output(target, expected, written);
+    check_output(source, input, given);
+    OK(acmStreamUnprepareHeader(stream, &header, 0));
+    release(source);
+    release(target);
+}
+
+static void check_rate_conversions(void)
+{
+    enum {
+        Start = ACM_STREAMCONVERTF_START, End = ACM_STREAMCONVERTF_END, Align = ACM_STREAMCONVERTF_BLOCKALIGN,
+        Count = 14, Longer = Count + 1,
+    };
+    static const int16_t input[Count] = {-32768, -7001, -513, -1, 0, 1, 255, 256, 1234, 4097, 9999, 16385, 30000, 32767};
+    WAVEFORMATEX mono22 = pcm(1, 16), mono44 = at_rate(mono22, 44100), mono48 = at_rate(mono22, 48000);
+
+    // Every frame twice. A frame whose repeat does not fit is not consumed, and the next call repeats it in full.
+    static const int16_t twice[] = {-32768, -32768, -7001, -7001, -513, -513, -1, -1};
+    OK(query(&mono22, &mono44));
+    HACMSTREAM stream = open_stream(&mono22, &mono44);
+    resample(stream, 0, input, 8, 16, 8, twice, 16);
+    resample(stream, Start | Align, input, 8, 6, 2, twice, 6);
+    resample(stream, Align, input + 1, 7, 7, 2, twice + 2, 6);
+    resample(stream, End, input + 3, 2, 9, 2, twice + 6, 4);
+    OK(acmStreamClose(stream, 0));
+
+    // Every other frame, from the second. A lone frame is lost, whatever came before it.
+    static const int16_t half[] = {-7001, -1, 1, 256};
+    stream = open_stream(&mono44, &mono22);
+    resample(stream, 0, input, 16, 16, 16, half, 8);
+    resample(stream, Start, input, 16, 4, 10, half, 4);
+    resample(stream, 0, input, 2, 4, 2, NULL, 0);
+    resample(stream, Align, input + 1, 3, 4, 2, NULL, 0);
+    resample(stream, End, input + 2, 2, 4, 2, NULL, 0);
+    OK(acmStreamClose(stream, 0));
+
+    // In two calls, each begins anew: the second repeats or skips a frame that a single call does not.
+    static const int16_t longer[] = {-32768, -7001, -513, -1, 0, 1, 1, 255, 256, 1234, 4097, 9999, 16385, 30000, 32767};
+    static const int16_t longerSecond[] = {256, 1234, 4097, 9999, 16385, 30000, 30000, 32767};
+    stream = open_stream(&mono44, &mono48);
+    resample(stream, 0, input, 28, 40, 28, longer, 30);
+    resample(stream, Start | Align, input, 15, 17, 14, longer, 16);
+    resample(stream, Align, input + 7, 14, 17, 14, longerSecond, 16);
+    resample(stream, End, input + 7, 14, 40, 14, longerSecond, 16);
+    resample(stream, Start | Align | End, input, 28, 30, 28, longer, 30);
+    OK(acmStreamClose(stream, 0));
+
+    static const int16_t shorter[] = {-32768, -7001, -513, -1, 0, 1, 256, 1234, 4097, 9999, 16385, 30000, 32767};
+    stream = open_stream(&mono48, &mono44);
+    resample(stream, 0, input, 28, 40, 28, shorter, 26);
+    resample(stream, Start | Align, input, 15, 17, 14, shorter, 12);
+    resample(stream, End, input + 7, 14, 17, 14, shorter + 6, 12);
+    OK(acmStreamClose(stream, 0));
+
+    // Literal values of other formats, then all combinations.
+    static const int16_t pairs[][2] = {{0, 0}, {100, 300}, {1, 1}, {32767, 1}, {5, 5}, {-32768, -1}};
+    static const BYTE mixed[] = {129, 255, 0}, bytes[] = {0, 129, 255};
+    static const int16_t widened[] = {-32768, -32768, -32768, -32768, 256, 256, 256, 256, 32512, 32512, 32512, 32512};
+    WAVEFORMATEX from = at_rate(pcm(2, 16), 44100), to = pcm(1, 8);
+    stream = open_stream(&from, &to);
+    resample(stream, 0, pairs, sizeof(pairs), 5, sizeof(pairs), mixed, sizeof(mixed));
+    OK(acmStreamClose(stream, 0));
+    from = pcm(1, 8);
+    to = at_rate(pcm(2, 16), 44100);
+    stream = open_stream(&from, &to);
+    resample(stream, 0, bytes, sizeof(bytes), sizeof(widened) + 3, sizeof(bytes), widened, sizeof(widened));
+    OK(acmStreamClose(stream, 0));
+
+    static const BYTE origins[Longer] = {0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+    for (int i = 0; i < 16; ++i) {
+        combine(i, &from, &to);
+        from = at_rate(from, 44100);
+        to = at_rate(to, 48000);
+        const DWORD in = from.nBlockAlign, out = to.nBlockAlign;
+        BYTE frames[(Count + 1) * 4] = {0}, converted[Count * 4] = {0}, expected[Longer * 4] = {0};
+        for (DWORD j = 0; j < Count * from.nChannels; ++j) store(frames, from.wBitsPerSample, j, (int16_t)(j * 4099));
+        make_expected(converted, &to, frames, &from, Count);
+        for (DWORD j = 0; j < Longer; ++j) memcpy(expected + j * out, converted + origins[j] * out, out);
+        stream = open_stream(&from, &to);
+        // With a partial frame at the end of both buffers
+        resample(stream, 0, frames, Count * in + in - 1, Longer * out + out - 1, Count * in, expected, Longer * out);
+        OK(acmStreamClose(stream, 0));
+    }
+}
+
 // --- sizes ------------------------------------------------------------------
 
 static void check_size(HACMSTREAM stream, DWORD given, DWORD flags, DWORD expected)
@@ -376,6 +478,31 @@ static void check_no_size(HACMSTREAM stream, DWORD given, DWORD flags)
     DWORD bytes = 0xdeadbeef;
     REJECTED(acmStreamSize(stream, given, &bytes, flags));
     CHECK(bytes == 0);
+}
+
+static void check_rate_sizes(bool reference)
+{
+    static const DWORD up[][2] = {{0, 0}, {1, 0}, {15, 16}, {16, 18}, {101, 108}, {103, 112}, {882, 960}};
+    static const DWORD down[][2] = {{15, 12}, {16, 14}, {960, 882}};
+    WAVEFORMATEX mono44 = at_rate(pcm(1, 16), 44100), mono48 = at_rate(mono44, 48000);
+    WAVEFORMATEX narrow = at_rate(pcm(2, 8), 44100), wide = at_rate(pcm(2, 16), 48000);
+    HACMSTREAM stream = open_stream(&mono44, &mono48);
+    for (size_t i = 0; i < COUNT(up); ++i) check_size(stream, up[i][0], ACM_STREAMSIZEF_SOURCE, up[i][1]);
+    for (size_t i = 0; i < COUNT(down); ++i) check_size(stream, down[i][0], ACM_STREAMSIZEF_DESTINATION, down[i][1]);
+    if (!reference) {
+        // The last size that fits in a DWORD, and the first that does not
+        check_size(stream, 3946001203, ACM_STREAMSIZEF_SOURCE, 0xfffffffe);
+        check_no_size(stream, 3946001204, ACM_STREAMSIZEF_SOURCE);
+        check_no_size(stream, MAXDWORD, ACM_STREAMSIZEF_SOURCE);
+    }
+    OK(acmStreamClose(stream, 0));
+    stream = open_stream(&mono48, &mono44);
+    for (size_t i = 0; i < COUNT(down); ++i) check_size(stream, down[i][0], ACM_STREAMSIZEF_SOURCE, down[i][1]);
+    OK(acmStreamClose(stream, 0));
+    stream = open_stream(&narrow, &wide);
+    check_size(stream, 15, ACM_STREAMSIZEF_SOURCE, 28);
+    check_size(stream, 882, ACM_STREAMSIZEF_SOURCE, 1920);
+    OK(acmStreamClose(stream, 0));
 }
 
 // Partial units count as whole ones.
@@ -514,7 +641,14 @@ static void check_suggestions(void)
     OK(acmFormatSuggest(NULL, &stereo, &format.wfx, sizeof(format), ACM_FORMATSUGGESTF_NSAMPLESPERSEC));
     check_pcm(&format.wfx, 2, 16, Rate);
 
-    wanted.nSamplesPerSec = 2 * Rate;
+    format = (AnyFormat){.wfx = {.nSamplesPerSec = 48000}};
+    OK(acmFormatSuggest(NULL, &stereo, &format.wfx, sizeof(format), ACM_FORMATSUGGESTF_NSAMPLESPERSEC));
+    check_pcm(&format.wfx, 2, 16, 48000);
+    check_negotiated(&stereo, &format.wfx);
+
+    wanted.nSamplesPerSec = 0;
+    IMPOSSIBLE(suggest(&stereo, wanted, ACM_FORMATSUGGESTF_NSAMPLESPERSEC));
+    wanted.nSamplesPerSec = 0x40000000; // Too many bytes per second for a DWORD
     IMPOSSIBLE(suggest(&stereo, wanted, ACM_FORMATSUGGESTF_NSAMPLESPERSEC));
     wanted.nChannels = 3;
     IMPOSSIBLE(suggest(&stereo, wanted, ACM_FORMATSUGGESTF_NCHANNELS));
@@ -531,6 +665,7 @@ static void check_suggestions(void)
                    ACM_FORMATSUGGESTF_NSAMPLESPERSEC | ACM_FORMATSUGGESTF_WBITSPERSAMPLE));
         IMPOSSIBLE(suggest(&packed.wfx, pcm(3 - channels, 16), ACM_FORMATSUGGESTF_NCHANNELS));
         IMPOSSIBLE(suggest(&packed.wfx, pcm(channels, 8), ACM_FORMATSUGGESTF_WBITSPERSAMPLE));
+        IMPOSSIBLE(suggest(&packed.wfx, at_rate(pcm(channels, 16), 2 * Rate), ACM_FORMATSUGGESTF_NSAMPLESPERSEC));
         IMPOSSIBLE(suggest(&packed.wfx, packed.wfx, ACM_FORMATSUGGESTF_WFORMATTAG));
     }
 
@@ -554,8 +689,10 @@ static void refuse(WAVEFORMATEX *from, WAVEFORMATEX *to)
 static void check_unsupported(void)
 {
     WAVEFORMATEX mono = pcm(1, 16), stereo = pcm(2, 16), bytes = pcm(1, 8), other = mono;
-    other.nSamplesPerSec *= 2;
-    other.nAvgBytesPerSec *= 2;
+    other.nSamplesPerSec *= 2; // Contradicts nAvgBytesPerSec
+    refuse(&mono, &other);
+    refuse(&other, &mono);
+    other = at_rate(mono, 0);
     refuse(&mono, &other);
     refuse(&other, &mono);
     other = pcm(1, 24);
@@ -589,9 +726,9 @@ static void check_unsupported(void)
         refuse(&bad.wfx, &other);
         other = pcm(channels, 8);
         refuse(&bad.wfx, &other);
-        other = to;
-        other.nSamplesPerSec /= 2;
-        other.nAvgBytesPerSec /= 2;
+        other = at_rate(to, Rate / 2);
+        refuse(&bad.wfx, &other);
+        other = at_rate(to, Rate * 2);
         refuse(&bad.wfx, &other);
 
 #define MALFORMED(change) do { \
@@ -989,6 +1126,9 @@ int main(int argc, char **argv)
     passed("PCM suggestions");
     check_pcm_conversions();
     passed("PCM conversions");
+    check_rate_conversions();
+    check_rate_sizes(reference);
+    passed("PCM sample rates");
     if (reference) return 0;
 
     check_suggestions();

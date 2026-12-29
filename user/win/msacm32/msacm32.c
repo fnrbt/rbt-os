@@ -1,11 +1,13 @@
 // msacm32.dll: synchronous audio conversion by one built-in driver, the default one.
 //
 // Acm.fs has the sample arithmetic. This file validates everything that it relies on, and has the
-// streams and their prepared headers. Conversions keep the sample rate, and are
-//   PCM of 8 or 16 bits, mono or stereo, to any of the same;
-//   Microsoft ADPCM with the standard coefficients, mono or stereo, to 16-bit PCM of as many channels.
-// Only whole units are converted: a PCM frame, or an ADPCM block. As each is independent of the others,
-// a stream has no state to start or end. There are no other codecs, filters, drivers or async streams.
+// streams and their prepared headers. Conversions are
+//   PCM of 8 or 16 bits, mono or stereo, to any of the same, at any sample rates;
+//   Microsoft ADPCM with the standard coefficients, mono or stereo, to 16-bit PCM of as many channels and
+//   the same sample rate.
+// Only whole units are converted: a PCM frame, or an ADPCM block. Sample rates change by repeating or dropping
+// frames, without interpolation, and each call starts afresh. So a stream has no state to start or end.
+// There are no other codecs, filters, drivers or async streams.
 #define WIN32_LEAN_AND_MEAN
 #include <stddef.h>
 #include <stdint.h>
@@ -24,10 +26,17 @@ _Static_assert(sizeof(PCMWAVEFORMAT) == 16 && offsetof(WAVEFORMATEX, cbSize) == 
 
 void WINAPI RbtAcmPcm(const BYTE *src, BYTE *dst, int64_t frames, int64_t srcChannels, int64_t srcBits,
                       int64_t dstChannels, int64_t dstBits);
+// Returns the number of source frames consumed in the low 32 bits, and of `dst` frames written in the high 32, both
+// unsigned. `frames` and `room`, that of `dst` in frames, are DWORDs and may be 0.
+uint64_t WINAPI RbtAcmResample(const BYTE *src, BYTE *dst, int64_t frames, int64_t room, int64_t srcRate,
+                               int64_t dstRate, int64_t srcChannels, int64_t srcBits, int64_t dstChannels,
+                               int64_t dstBits);
 void WINAPI RbtAcmAdpcm(const BYTE *src, BYTE *dst, int64_t blocks, int64_t channels, int64_t blockBytes);
 
 struct Format { BOOL adpcm; DWORD channels, rate, bits, align, samples; }; // `samples` are per unit.
-struct Plan { BOOL adpcm; DWORD srcChannels, srcBits, dstChannels, dstBits, srcUnit, dstUnit; };
+
+// If the rates are equal, each `srcUnit` bytes become `dstUnit` bytes. Otherwise these are single PCM frames.
+struct Plan { BOOL adpcm; DWORD srcChannels, srcBits, dstChannels, dstBits, srcUnit, dstUnit, srcRate, dstRate; };
 
 // What is used of an ACMSTREAMHEADER, as read once under the lock.
 struct Header { BYTE *src, *dst; DWORD srcLength, dstLength, status; };
@@ -95,10 +104,10 @@ static BOOL parse(const WAVEFORMATEX *format, struct Format *out)
 
 static BOOL make_plan(const struct Format *src, const struct Format *dst, struct Plan *out)
 {
-    if (dst->adpcm || src->rate != dst->rate) return FALSE;
-    if (src->adpcm && (dst->bits != 16 || dst->channels != src->channels)) return FALSE;
+    if (dst->adpcm) return FALSE;
+    if (src->adpcm && (dst->bits != 16 || dst->channels != src->channels || dst->rate != src->rate)) return FALSE;
     *out = (struct Plan){src->adpcm, src->channels, src->bits, dst->channels, dst->bits,
-                         src->align, src->samples * dst->align};
+                         src->align, src->samples * dst->align, src->rate, dst->rate};
     return TRUE;
 }
 
@@ -217,24 +226,36 @@ MMRESULT ACMAPI acmStreamClose(HACMSTREAM has, DWORD fdwClose)
     return result;
 }
 
-// In both directions, a partial unit of input counts as a whole one.
+// In both directions, a partial unit of input counts as a whole one if the rates are equal, and is ignored
+// otherwise. With unequal rates, the scaled size is rounded up to a byte, then down to a frame. As in Wine, a
+// result of 0 is a success then, but is refused with equal rates.
 MMRESULT ACMAPI acmStreamSize(HACMSTREAM has, DWORD cbInput, LPDWORD pdwOutputBytes, DWORD fdwSize)
 {
     if (!pdwOutputBytes) return MMSYSERR_INVALPARAM;
     *pdwOutputBytes = 0;
-    DWORD from = 0, to = 0;
+    DWORD from = 0, to = 0, fromRate = 0, toRate = 0;
     EnterCriticalSection(&lock);
     const struct Stream *stream = find_stream(has);
     if (stream) {
         const BOOL forward = fdwSize == ACM_STREAMSIZEF_SOURCE;
         from = forward ? stream->plan.srcUnit : stream->plan.dstUnit;
         to = forward ? stream->plan.dstUnit : stream->plan.srcUnit;
+        fromRate = forward ? stream->plan.srcRate : stream->plan.dstRate;
+        toRate = forward ? stream->plan.dstRate : stream->plan.srcRate;
     }
     LeaveCriticalSection(&lock);
     if (!from) return MMSYSERR_INVALHANDLE;
     if (fdwSize != ACM_STREAMSIZEF_SOURCE && fdwSize != ACM_STREAMSIZEF_DESTINATION) return MMSYSERR_INVALFLAG;
-    const uint64_t bytes = ((uint64_t)cbInput + from - 1) / from * to;
-    if (!bytes || bytes > UINT32_MAX) return ACMERR_NOTPOSSIBLE; // Success never reports 0.
+    uint64_t bytes;
+    if (fromRate == toRate) bytes = ((uint64_t)cbInput + from - 1) / from * to;
+    else {
+        // make_pcm has checked that toRate * to fits in a DWORD, so the sum is at most
+        // (2^32 - 1)^2 + 2^32 - 2, which is below 2^64.
+        const uint64_t scaled = (uint64_t)(cbInput / from) * (toRate * to);
+        bytes = (scaled + fromRate - 1) / fromRate;
+        bytes -= bytes % to;
+    }
+    if ((!bytes && fromRate == toRate) || bytes > UINT32_MAX) return ACMERR_NOTPOSSIBLE;
     *pdwOutputBytes = (DWORD)bytes;
     return MMSYSERR_NOERROR;
 }
@@ -348,7 +369,8 @@ static BOOL are_blocks_valid(const BYTE *block, DWORD count, DWORD channels, DWO
     return TRUE;
 }
 
-// ACM_STREAMCONVERTF_BLOCKALIGN, START and END change nothing: units are always whole and independent.
+// ACM_STREAMCONVERTF_BLOCKALIGN, START and END change nothing: units are always whole, and no call depends on
+// an earlier one.
 MMRESULT ACMAPI acmStreamConvert(HACMSTREAM has, LPACMSTREAMHEADER pash, DWORD fdwConvert)
 {
     const DWORD known = ACM_STREAMCONVERTF_BLOCKALIGN | ACM_STREAMCONVERTF_START | ACM_STREAMCONVERTF_END;
@@ -372,20 +394,27 @@ MMRESULT ACMAPI acmStreamConvert(HACMSTREAM has, LPACMSTREAMHEADER pash, DWORD f
     if (result != MMSYSERR_NOERROR) return result;
 
     const DWORD available = now.srcLength / plan.srcUnit, room = now.dstLength / plan.dstUnit;
-    DWORD units = available < room ? available : room;
+    const DWORD units = available < room ? available : room;
+    DWORD consumed = units, written = units;
     DWORD status = now.status & ~(DWORD)ACMSTREAMHEADER_STATUSF_DONE;
     if (plan.adpcm && !are_blocks_valid(now.src, units, plan.srcChannels, plan.srcUnit)) {
         result = ACMERR_NOTPOSSIBLE;
-        units = 0;
+        consumed = written = 0;
     } else {
-        if (units && plan.adpcm) RbtAcmAdpcm(now.src, now.dst, units, plan.srcChannels, plan.srcUnit);
+        if (plan.srcRate != plan.dstRate) {
+            // If `dst` fills up, it may end with some repeats of a frame not consumed.
+            const uint64_t counts = RbtAcmResample(now.src, now.dst, available, room, plan.srcRate, plan.dstRate,
+                                                   plan.srcChannels, plan.srcBits, plan.dstChannels, plan.dstBits);
+            consumed = (DWORD)counts;
+            written = (DWORD)(counts >> 32);
+        } else if (units && plan.adpcm) RbtAcmAdpcm(now.src, now.dst, units, plan.srcChannels, plan.srcUnit);
         else if (units) RbtAcmPcm(now.src, now.dst, units, plan.srcChannels, plan.srcBits, plan.dstChannels, plan.dstBits);
         status |= ACMSTREAMHEADER_STATUSF_DONE;
     }
 
     EnterCriticalSection(&lock);
-    pash->cbSrcLengthUsed = units * plan.srcUnit; // Neither exceeds its buffer's length.
-    pash->cbDstLengthUsed = units * plan.dstUnit;
+    pash->cbSrcLengthUsed = consumed * plan.srcUnit; // Neither exceeds its buffer's length.
+    pash->cbDstLengthUsed = written * plan.dstUnit;
     pash->fdwStatus = status;
     entry->busy = FALSE;
     LeaveCriticalSection(&lock);
