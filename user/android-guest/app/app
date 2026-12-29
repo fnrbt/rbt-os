@@ -1,0 +1,241 @@
+#!/system/bin/sh
+# Launch and verify the one guest app. Started as root by rbt.rc; takes no input
+# except the optional ABI probe staged by the trusted build at $APK.
+# Results go to the kernel log. Any failure resets waydroid.active_apps to none.
+
+export PATH=/system/bin:/system/xbin:/vendor/bin
+set -uf
+NL=$'\n'
+IFS=$NL                 # unquoted expansions split into lines only
+APK=/run/rbt/app.apk
+DEADLINE=165            # report before init's 180 s kill
+
+emit() {
+    printf '<4>RBT-ANDROID %s\n' "$1" > /dev/kmsg
+}
+
+fail() {
+    setprop waydroid.active_apps none
+    emit "fail stage=$1"
+    exit 1
+}
+
+# run <seconds> <command...>: also bounded by the overall deadline.
+run() {
+    local limit=$1 left=$((DEADLINE - SECONDS))
+    shift
+    [ $left -gt 0 ] || return 124
+    [ $limit -le $left ] || limit=$left
+    timeout -k 1 $limit "$@" 2> /dev/null
+}
+
+# wait_for <stage> <seconds> <predicate>
+wait_for() {
+    local end=$((SECONDS + $2))
+    [ $end -le $DEADLINE ] || end=$DEADLINE
+    until $3; do
+        [ $SECONDS -lt $end ] || fail "$1"
+        sleep 1
+    done
+}
+
+# has_line <text> <exact line>
+has_line() {
+    case "$NL$1$NL" in *"$NL$2$NL"*) return 0 ;; esac
+    return 1
+}
+
+framework_ready() {
+    [ "$(getprop sys.boot_completed)" = 1 ] || return 1
+    [ "$(run 10 cmd activity get-started-user-state 0)" = RUNNING_UNLOCKED ] || return 1
+    case "$(run 10 cmd package path --user 0 android)" in
+        package:/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Prints the physical size (e.g. 400x640), or "unknown". Ignores any override.
+display_size() {
+    local line
+    for line in $(run 10 cmd window size); do
+        case $line in
+            'Physical size: '[0-9]*x[0-9]*) echo "${line#Physical size: }"; return ;;
+        esac
+    done
+    echo unknown
+}
+
+# Prints SurfaceFlinger's own "GLES: vendor, renderer, version" line, if any.
+gles_renderer() {
+    run 10 dumpsys SurfaceFlinger | grep -m 1 -o 'GLES: .*'
+}
+
+check_probe_abi() {
+    local bridge=$(getprop ro.dalvik.vm.native.bridge)
+    case "$(getprop ro.product.cpu.abi)" in
+        x86_64)
+            [ "$bridge" = libberberis_arm64.so ] &&
+            [ "$(getprop ro.product.cpu.abilist64)" = x86_64,arm64-v8a ] &&
+            [ "$(getprop ro.dalvik.vm.isa.arm64)" = x86_64 ]
+            ;;
+        arm64-v8a) [ -z "$bridge" ] || [ "$bridge" = 0 ] ;;
+        *) return 1 ;;
+    esac
+}
+
+install_probe() {
+    local size out
+    [ -f "$APK" ] && [ ! -L "$APK" ] || return 1
+    size=$(stat -c %s "$APK") && [ "$size" -gt 0 ] || return 1
+    out=$(run 90 cmd package install --user 0 -S "$size" - < "$APK") || return 1
+    has_line "$out" Success
+}
+
+# Every APK of the package must be in the expected location.
+check_path() {
+    local paths line
+    paths=$(run 10 cmd package path --user 0 "$package") || return 1
+    [ -n "$paths" ] || return 1
+    for line in $paths; do
+        case "$probe:${line#package:}" in
+            0:/system/*|0:/system_ext/*|0:/product/*|0:/vendor/*) ;;
+            1:/data/app/*) ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+check_launcher() {
+    [ "$(run 10 cmd package resolve-activity --components --user 0 \
+        -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+        -p "$package")" = "$component" ]
+}
+
+# Sets uid.
+find_uid() {
+    local list line
+    list=$(run 10 cmd package list packages -U --user 0 "$package") || return 1
+    uid=
+    for line in $list; do
+        case $line in "package:$package uid:"*) uid=${line##*uid:} ;; esac
+    done
+    case $uid in 1[0-9][0-9][0-9][0-9]) return 0 ;; esac
+    return 1
+}
+
+start_app() {
+    local out
+    out=$(run 60 cmd activity start-activity -W --user 0 \
+        -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+        -n "$component") || return 1
+    has_line "$out" 'Status: ok'
+}
+
+is_top() {
+    local dump line
+    dump=$(run 10 dumpsys activity activities) || return 1
+    for line in $dump; do
+        case $line in
+            *topResumedActivity=*' f}'*) ;;    # finishing
+            *topResumedActivity=ActivityRecord\{+([0-9a-f])" u0 $component"[\ \}]*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Sets pid.
+app_resumed() {
+    local key real effective saved fs
+    is_top || return 1
+    pid=$(pidof "$package")
+    case $pid in ''|*[!0-9]*) return 1 ;; esac
+    while IFS=$' \t' read -r key real effective saved fs; do
+        [ "$key" = Uid: ] || continue
+        [ "$real $effective $saved $fs" = "$uid $uid $uid $uid" ]
+        return
+    done 2> /dev/null < "/proc/$pid/status"
+    return 1
+}
+
+# The probe logs one result per tap. Emits each new one; true after the second.
+jni_done() {
+    local log line n=0 prefix='package=org.rbt.abi abi='
+    log=$(run 10 logcat -d -b main --pid="$pid" -v raw -s RbtAbi:I) || return 1
+    for line in $log; do
+        case $line in '--------- '*) continue ;; esac
+        n=$((n + 1))
+        [ $n -gt $jni_seen ] || continue
+        case "$n:$line" in
+            "1:${prefix}arm64-v8a challenge=17 result=823")
+                jni_next="${prefix}arm64-v8a challenge=29 result=1747" ;;
+            "1:${prefix}x86_64 challenge=17 result=827")
+                jni_next="${prefix}x86_64 challenge=29 result=1751" ;;
+            "2:$jni_next") ;;
+            *) fail jni-message ;;
+        esac
+        jni_seen=$n
+        emit "jni $line"
+        [ $n -lt 2 ] || return 0
+    done
+    [ -d "/proc/$pid" ] || fail jni-exit
+    return 1
+}
+
+# Sets adbd and console. pidof must exit 1 (no match); other failures don't pass.
+check_isolation() {
+    local out rc=0
+    adbd=$(getprop init.svc.adbd) || return 1
+    console=$(getprop init.svc.console) || return 1
+    case $adbd in ''|stopped) ;; *) return 1 ;; esac
+    case $console in ''|stopped) ;; *) return 1 ;; esac
+    out=$(pidof adbd) || rc=$?
+    [ $rc = 1 ] && [ -z "$out" ] && [ "$(getprop ro.debuggable)" = 0 ]
+}
+
+trap 'fail signal' HUP INT TERM
+setprop waydroid.active_apps none
+
+wait_for framework $DEADLINE framework_ready
+emit 'framework boot_completed=1 unlocked=1'
+
+init=$(readlink /proc/1/exe) || fail init
+emit "system init=$init gralloc=$(getprop ro.hardware.gralloc) egl=$(getprop ro.hardware.egl) vulkan=$(getprop ro.hardware.vulkan) display=$(display_size)"
+renderer=$(gles_renderer)
+[ -z "$renderer" ] || emit "renderer $renderer"
+check_isolation || fail isolation
+
+if [ -e "$APK" ] || [ -L "$APK" ]; then
+    probe=1
+    package=org.rbt.abi
+    component=$package/.MainActivity
+    check_probe_abi || fail abi
+    install_probe || fail install
+else
+    probe=0
+    package=com.android.calculator2
+    component=$package/.Calculator
+fi
+
+check_path || fail path
+check_launcher || fail resolve
+find_uid || fail uid
+
+# Like Waydroid's app_manager.py, set this before launch: HWC reads it in each
+# frame's prepare, and changing it does not redraw an already drawn activity.
+# It selects the HWC mode and is NOT an allowlist; the host separately filters
+# on the exact Wayland app_id.
+setprop waydroid.active_apps "$package"
+[ "$(getprop waydroid.active_apps)" = "$package" ] || fail expose
+
+start_app || fail start
+wait_for resumed 30 app_resumed
+check_isolation || fail isolation
+emit "isolated adbd=${adbd:-absent} adbd_pid=none console=${console:-absent} debuggable=0"
+emit "resumed package=$package uid=$uid pid=$pid activity=$component"
+
+if [ $probe = 1 ]; then
+    jni_seen=0
+    jni_next=
+    wait_for jni $DEADLINE jni_done
+fi
+exit 0
