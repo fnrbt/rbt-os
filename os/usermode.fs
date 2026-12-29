@@ -224,9 +224,12 @@ let private umStackTop = int64 umStackVa + int64 pageBytes - 8L
 
 // opt/fsc/nt-metrics, read once at boot: a fw_cfg lookup is not safe against
 // another one. Constant from then on; every counter belongs to one engine host.
+let mutable private ntWaitProfileRequested = false
 let mutable private ntMetricsRequested = false
 // opt/fsc/supervision-pair, read once at boot for the same reason.
 let mutable private supervisionPairRequested = false
+// opt/fsc/supervision-withdraw, likewise. The two fixtures exclude each other.
+let mutable private supervisionWithdrawRequested = false
 
 // Call after procInit has installed the timer gate and before starting APs.
 let usermodeInit requireNx storm qualify =
@@ -244,8 +247,10 @@ let usermodeInit requireNx storm qualify =
     idtSetIst 8<vector> 1
     // Before any root exists, so every root is created with the same layout.
     if fwcfgFind "opt/fsc/engine-screen" <> 0 then NtSparse.enable ()
+    if fwcfgFind "opt/fsc/nt-wait-profile" <> 0 then ntWaitProfileRequested <- true
     if fwcfgFind "opt/fsc/nt-metrics" <> 0 then ntMetricsRequested <- true
     if fwcfgFind "opt/fsc/supervision-pair" <> 0 then supervisionPairRequested <- true
+    if fwcfgFind "opt/fsc/supervision-withdraw" <> 0 then supervisionWithdrawRequested <- true
     if not qualify then
         { State = kptrNull; Root = kptrNull; Shared = kptrNull; Gate = gate; OwnsRoot = false
           WorkerImage = kptrNull; Report = 0L<sendendpoint>; Slots = None; DataFlags = dataFlags; Storm = storm }
@@ -1984,6 +1989,179 @@ let private tcpCall port apps root staging state =
 let private resourceCall port apps root staging state =
     forwardCall appResourceCall 0x62000000L -1L port apps root staging state
 
+// ---- desktop wait attribution (opt/fsc/nt-wait-profile, with nt-metrics) --------
+//
+// Where one engine host's time goes between a desktop application's syscall and the
+// next synchronous application entry, of any thread. All times are wall time in TSC
+// ticks. The categories never overlap, except that polls are part of the pager calls.
+// Without a trace nothing here reads a clock, samples the scheduler or allocates.
+
+// Offsets into one span. Yield, exec, probe, prep, rpc and poll are each a count
+// followed by its ticks.
+let private waitStart = 0
+let private waitFinish = 1
+let private waitSwitches = 2
+let private waitRun = 3
+let private waitYield = 4
+let private waitExec = 6
+let private waitTimers = 8
+let private waitProbe = 9
+let private waitPrep = 11
+let private waitRpc = 13
+let private waitPoll = 15
+let private waitQpc = 17
+let private waitFields = 18
+// The most spans kept, in 72 KiB. A new one replaces the oldest.
+let private waitCap = 512
+
+// Printed by the application through its host, so it says nothing about waiting.
+let private appDebugCall = 0x71000001L
+
+type private NtWaitTrace =
+    { WaitRing: int64[]
+      // The open span. It enters the ring only when it is complete.
+      WaitSpan: int64[]
+      mutable WaitOpen: bool
+      // Spans completed so far, which is also the last one's sequence number.
+      mutable WaitClosed: int64
+      // The host's scheduler counters when the open span began.
+      mutable WaitDispatches: int64
+      mutable WaitRunTicks: int64 }
+
+let private waitCreate requested : NtWaitTrace option =
+    if not requested then None
+    else
+        Some { WaitRing = Array.create (waitCap * waitFields) 0L; WaitSpan = Array.create waitFields 0L
+               WaitOpen = false; WaitClosed = 0L; WaitDispatches = 0L; WaitRunTicks = 0L }
+
+// The time if a span is open, and otherwise -1, which waitCharge ignores.
+let private waitClock (trace: NtWaitTrace option) : int64<tsc> =
+    match trace with
+    | Some t when t.WaitOpen -> cycles ()
+    | _ -> -1L<tsc>
+
+let private waitCount (trace: NtWaitTrace option) at =
+    match trace with
+    | Some t when t.WaitOpen -> t.WaitSpan.[at] <- t.WaitSpan.[at] + 1L
+    | _ -> ()
+
+let private waitAdd (t: NtWaitTrace) at (elapsed: int64<tsc>) =
+    t.WaitSpan.[at] <- t.WaitSpan.[at] + 1L
+    t.WaitSpan.[at + 1] <- t.WaitSpan.[at + 1] + int64 elapsed
+
+let private waitCharge (trace: NtWaitTrace option) at (began: int64<tsc>) =
+    match trace with
+    | Some t when began >= 0L<tsc> -> waitAdd t at (cycles () - began)
+    | _ -> ()
+
+// After a synchronous slice, with interrupts restored. state holds the stopped
+// application's registers. The clock comes before the scheduler's counters here, and
+// after them in waitSample and waitClose, so that run never exceeds the span.
+let private waitBegin (trace: NtWaitTrace option) (mode: AppMode) reason (state: KPtr) =
+    match trace with
+    | Some t when reason = 1 && mode = AppDesktop && kRd64 state 0<bytes> <> appDebugCall ->
+        let started = cycles ()
+        for i = 0 to waitFields - 1 do t.WaitSpan.[i] <- 0L
+        t.WaitSpan.[waitStart] <- int64 started
+        let now = rtProcSchedSnapshot (selfPid ())
+        t.WaitDispatches <- now.Dispatches
+        t.WaitRunTicks <- int64 now.RunTicks
+        t.WaitOpen <- true
+    | _ -> ()
+
+// Before an application may be entered, while interrupts are still enabled: the
+// snapshot takes a lock. If the turn then ends first, the next one samples again.
+let private waitSample (trace: NtWaitTrace option) (deadline: int64<tsc>) =
+    match trace with
+    | Some t when t.WaitOpen && cycles () < deadline ->
+        let now = rtProcSchedSnapshot (selfPid ())
+        t.WaitSpan.[waitSwitches] <- now.Dispatches - t.WaitDispatches
+        t.WaitSpan.[waitRun] <- int64 now.RunTicks - t.WaitRunTicks
+    | _ -> ()
+
+// At the entry itself. The caller masks interrupts, so this only copies one span.
+let private waitClose (trace: NtWaitTrace option) =
+    match trace with
+    | Some t when t.WaitOpen ->
+        let slot = int (t.WaitClosed % int64 waitCap) * waitFields
+        for i = 0 to waitFields - 1 do t.WaitRing.[slot + i] <- t.WaitSpan.[i]
+        t.WaitClosed <- t.WaitClosed + 1L
+        t.WaitOpen <- false
+        // Last, so that the span covers its own bookkeeping.
+        t.WaitRing.[slot + waitFinish] <- int64 (cycles ())
+    | _ -> ()
+
+let private waitSyncRoot trace root =
+    let began = waitClock trace
+    umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) root
+    waitCharge trace waitPrep began
+
+let private waitPrepareApp trace (app: EngineApp) turn =
+    let began = waitClock trace
+    appPrepare app turn
+    waitCharge trace waitPrep began
+
+// One slice of the executive. The caller masks interrupts.
+let private waitResume trace (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) remaining =
+    let began = waitClock trace
+    let reason = umResumeWithTls gate state teb fs remaining
+    waitCharge trace waitExec began
+    if reason = 2 then waitCount trace waitTimers
+    reason
+
+// A call that syscall 0x66 forwards to the pager. Calls that the host makes for a
+// probe, a submission or another service are not among these.
+let private waitCall (trace: NtWaitTrace option) (port: UmCall) word =
+    let began = waitClock trace
+    let result = umCall port word
+    match trace with
+    | Some t when began >= 0L<tsc> ->
+        let elapsed = cycles () - began
+        waitAdd t waitRpc elapsed
+        if word = 0x39000000L || word >>> 8 = 0x390001L then waitAdd t waitPoll elapsed
+    | _ -> ()
+    result
+
+let private waitYieldTurn trace =
+    let began = waitClock trace
+    yield_ ()
+    waitCharge trace waitYield began
+
+// Once, when the host has left its loop. A span is one row of plain decimals:
+//   [NT-WAIT] span pid seq start end switches run yield_n yield_t exec_n exec_t timers
+//                  probe_n probe_t prep_n prep_t rpc_n rpc_t poll_n poll_t qpc_n
+// start and end are raw TSC values; run and *_t are TSC ticks; the others are counts.
+// After pid and seq this is the order of the ring. desktop_wait_trace.py reads it.
+// Such a row fits a process's line buffer, so the console emits it whole. The yield
+// after it lets the serial worker send; if output is dropped even so, the console
+// marks the gap and the reader rejects the log.
+let private waitReport (trace: NtWaitTrace option) =
+    match trace with
+    | None -> ()
+    | Some t ->
+        let pid = int64 (selfPid ())
+        let kept = min t.WaitClosed (int64 waitCap)
+        let dropped = t.WaitClosed - kept
+        putS "[NT-WAIT] begin"
+        metricsItem " pid=" pid
+        metricsItem " per_us=" (int64 tscPerUs)
+        metricsItem " kept=" kept
+        metricsItem " dropped=" dropped
+        metricsItem " unfinished=" (if t.WaitOpen then 1L else 0L); nl ()
+        for i = 0 to int kept - 1 do
+            let before = dropped + int64 i
+            let slot = int (before % int64 waitCap) * waitFields
+            putS "[NT-WAIT] span"
+            metricsItem " " pid
+            metricsItem " " (before + 1L)
+            for field = 0 to waitFields - 1 do metricsItem " " t.WaitRing.[slot + field]
+            nl ()
+            yield_ ()
+        putS "[NT-WAIT] end"
+        metricsItem " pid=" pid
+        metricsItem " kept=" kept
+        metricsItem " dropped=" dropped; nl ()
+
 let rec umNativeHostLoop (h: UmHost) =
     let mutable child = 0<pid>
     let mutable completion = 0L<recvendpoint>
@@ -2032,6 +2210,7 @@ let rec umNativeHostLoop (h: UmHost) =
         match h.Slots with
         | Some { Pager = true; Staging = staging } when metricsEnabled staging -> Some (metricsExecCreate ())
         | _ -> None
+    let trace = waitCreate (ntWaitProfileRequested && Option.isSome metrics)
     let apps : EngineApps =
         { AppSupervisor = supervisor
           AppTable = Array.create (match supervisor with Some s -> UserProcess.delegatedChildLimit s | None -> 0) None
@@ -2045,10 +2224,10 @@ let rec umNativeHostLoop (h: UmHost) =
     let mutable status = 0
     let mutable finished = false
     while not finished do
-        umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) (currentRoot h)
+        waitSyncRoot trace (currentRoot h)
         turn <- turn + 1L
         match running with
-        | Some (app, _) -> appPrepare app turn
+        | Some (app, _) -> waitPrepareApp trace app turn
         | None -> asyncTurn async resolving turn
         let mutable deadline = cycles () + int64 tscPerUs * 500L * 1L<tsc>
         let mutable doneTurn = false
@@ -2065,6 +2244,7 @@ let rec umNativeHostLoop (h: UmHost) =
                 kWr64 h.State 0<bytes> -1L
                 running <- None
             | _ -> ()
+            if Option.isSome running then waitSample trace deadline
             // Do not let the one-shot expire in kernel mode before IRET enters ring 3.
             let wasEnabled = irqSaveDisable ()
             let remaining = deadline - cycles ()
@@ -2081,8 +2261,10 @@ let rec umNativeHostLoop (h: UmHost) =
             else
                 let reason =
                     match running with
-                    | Some (app, thread) -> appRunSlice h.Gate run app thread appState appRoot remaining
-                    | None -> umResumeWithTls h.Gate h.State gs fs remaining
+                    | Some (app, thread) ->
+                        waitClose trace
+                        appRunSlice h.Gate run app thread appState appRoot remaining
+                    | None -> waitResume trace h.Gate h.State gs fs remaining
                 irqRestore wasEnabled
                 asyncAfterSlice async
                 match metrics with
@@ -2093,6 +2275,7 @@ let rec umNativeHostLoop (h: UmHost) =
                     if reason < 1 || reason > 3 then kernelPanic "unexpected supervised exit"
                     match running with
                     | Some (app, thread) ->
+                        waitBegin trace app.AppMode reason appState
                         // An unfinished run goes on in the next turn, which
                         // aliases the application's pages again.
                         if appRunSettle h run app thread reason then running <- None
@@ -2116,6 +2299,7 @@ let rec umNativeHostLoop (h: UmHost) =
                     let nr = kRd64 h.State 0<bytes>
                     let arg = kRd64 h.State 40<bytes>
                     let mutable result = 0L
+                    let probing = if nr = 0x70L && arg = 4L then waitClock trace else -1L<tsc>
                     match nr with
                     | _ when not (asyncAllows async nr arg) -> result <- -16L // EBUSY
                     | 0x1006cL ->
@@ -2145,7 +2329,7 @@ let rec umNativeHostLoop (h: UmHost) =
                             // one that starts at once to serve what woke it.
                             if slept then
                                 turn <- turn + 1L
-                                umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) (currentRoot h)
+                                waitSyncRoot trace (currentRoot h)
                                 deadline <- cycles () + int64 tscPerUs * 500L * 1L<tsc>
                         // A legacy caller's RDX means nothing here.
                         | Some app when arg = 5L && app.AppMode = AppDesktop && not (UserProcess.asyncBudgetValid (kRd64 h.State 24<bytes>)) ->
@@ -2161,7 +2345,7 @@ let rec umNativeHostLoop (h: UmHost) =
                                 if result = 0L then asyncBump async.AsyncPage asyncJobs
                             | Some thread ->
                                 appRunBegin run app arg (kRd64 h.State 24<bytes>)
-                                appPrepare app turn
+                                waitPrepareApp trace app turn
                                 running <- Some (app, thread)
                             | None -> ()
                         | None -> result <- -1L
@@ -2189,23 +2373,24 @@ let rec umNativeHostLoop (h: UmHost) =
                         match h.Slots with
                         | Some { Pager = true } when arg >= 0x40000000L -> result <- -22L
                         | Some { Pager = true; Call = Some _; Native = None; Supervision = Some _ } when arg = qpcRequest ->
+                            waitCount trace waitQpc
                             result <- qpcAdvance run
                         // The pager does not know this word.
                         | Some { Pager = true } when arg = qpcRequest -> result <- -1L
                         | Some { Pager = true; Call = Some port } when arg >>> 24 = 0x18L ->
                             // The owner alone decides whether to withdraw a child.
                             // A refused request leaves every application intact.
-                            result <- umCall port arg
+                            result <- waitCall trace port arg
                             appSweep apps
                         | Some { Pager = true; Call = Some port } when arg >>> 24 = 0x17L ->
                             if resolving then result <- -22L
                             else
-                                result <- umCall port arg
+                                result <- waitCall trace port arg
                                 if result = 0L then
                                     let selected = currentRoot h
                                     umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) selected
                                     ring3SetCr3 h.State (paddrOfKva selected)
-                        | Some { Call = Some port; Native = None } -> result <- umCall port arg
+                        | Some { Call = Some port; Native = None } -> result <- waitCall trace port arg
                         | _ -> result <- -1L
                     | 0x67L ->
                         match h.Slots with
@@ -2264,6 +2449,7 @@ let rec umNativeHostLoop (h: UmHost) =
                             child <- 0<pid>
                             doneTurn <- true
                     | _ -> result <- -38L // ENOSYS
+                    waitCharge trace waitProbe probing
                     kWr64 h.State 0<bytes> result
                 elif reason = 2 then
                     let n = kRd64 h.State umNativePreemptsOff + 1L
@@ -2306,9 +2492,10 @@ let rec umNativeHostLoop (h: UmHost) =
         if not finished then
             // Involuntary switches must not publish a partial line.
             kWr64 h.State umNativeTurnsOff (kRd64 h.State umNativeTurnsOff + 1L)
-            yield_ ()
+            waitYieldTurn trace
 
     putFlushRing3 ()
+    waitReport trace
     asyncClose supervisor async
     // Child roots outlive this host; the pager frees them after joining it.
     appClose apps
@@ -2677,6 +2864,7 @@ let private exerciseImage gate layout =
 // the host exchanges run into it, and the worker takes whatever it holds. So a
 // GO is either taken once or withdrawn, and neither side enters on a late one.
 let private pairHostPhaseOff = 208<bytes>     // the host's own claim, as asyncPhaseOff
+let private pairSeenOff = 216<bytes>          // 1 if the worker's timer stop found the target withdrawn
 let private pairTaken = 4L                    // wanted word: the worker takes no other GO
 let private pairEntered = 3L                  // start word: the worker is about to dispatch
 let private pairArmUs = 20000L<us>            // the host's wait for an armed worker
@@ -2706,6 +2894,8 @@ let private pairWorker (root: AsyncWorkerRoot) =
         if go && cycles () < until && asyncDelegated page then
             kXchg64 page asyncStartOff pairEntered |> ignore
             reason <- umSupervisedSlice gate (kRdPtr page asyncStateOff) borrow 0L<userva> (pairCycles pairSliceUs)
+            // Still inside the claim. Only the withdrawal fixture reads this.
+            if reason = 2 && not (asyncDelegated page) then kXchg64 page pairSeenOff 1L |> ignore
     kWr64 page asyncReasonOff (int64 reason)
     if reason = 0 then kXchg64 page asyncStartOff UserProcess.asyncRefused |> ignore
     kXchg64 page asyncPhaseOff 0L |> ignore
@@ -2730,15 +2920,15 @@ let private pairHostSlice gate child first second page : int =
     irqRestore wasEnabled
     reason
 
-// Run first on the BSP in the child's root, and second on an AP in borrow. The
-// caller owns every resource, and has them all back when this returns. Returns
-// both exit reasons (0 if not dispatched), the worker's CPU, and whether both
-// threads ran and both claims were released.
-let private pairEpoch (gate: Ring3Gate) (child: UserProcess.DelegatedChild) (first: UserProcess.DelegatedThread)
-                      (second: UserProcess.DelegatedThread) (borrow: KPtr) (page: KPtr) : struct (int * int * int * bool) =
+// Run second on an AP in borrow, with host on the BSP once the worker is armed.
+// The caller has authorized second and owns every resource. It has them all back
+// when this returns, because the worker has retired. Returns host's result, the
+// worker's exit reason and CPU, and whether both claims were released.
+let private pairLaunch (gate: Ring3Gate) (child: UserProcess.DelegatedChild) (authorized: bool)
+                       (second: UserProcess.DelegatedThread) (borrow: KPtr) (page: KPtr)
+                       (host: unit -> int) : struct (int * int * int * bool) =
     let allowed =
-        if cpuIndex () <> 0 || borrow = kptrNull || page = kptrNull ||
-           not (UserProcess.delegatedPairRunnable child first second) ||
+        if cpuIndex () <> 0 || borrow = kptrNull || page = kptrNull || not authorized ||
            borrow = UserProcess.delegatedChildRoot child then 0
         else UserProcess.asyncPlacement rtOnlineCpus (fun cpu -> Option.isSome (trySupervisionGate gate cpu))
     if allowed = 0 then struct (0, 0, 0, false)
@@ -2763,17 +2953,25 @@ let private pairEpoch (gate: Ring3Gate) (child: UserProcess.DelegatedChild) (fir
             // Poll: an armed worker waits for less time than a wakeup may take.
             let until = deadlineInUs pairArmUs
             while kRd64 page asyncStartOff = UserProcess.asyncStarting && not (deadlinePassed until) do cpuRelax ()
-            let bspReason =
-                if kRd64 page asyncStartOff = UserProcess.asyncStarted then pairHostSlice gate child first second page
+            let result =
+                if kRd64 page asyncStartOff = UserProcess.asyncStarted then host ()
                 else
                     kXchg64 page asyncWantOff UserProcess.asyncQuit |> ignore
                     0
             while not (waitRetired worker (asyncDeadline ())) do ()
-            let apReason = int (kRd64 page asyncReasonOff)
             let released =
-                bspReason <> 0 && apReason <> 0 &&
-                kRd64 page asyncPhaseOff = 0L && kRd64 page pairHostPhaseOff = 0L
-            struct (bspReason, apReason, int (kRd64 page asyncCpuOff), released)
+                rtProcRetired worker && kRd64 page asyncPhaseOff = 0L && kRd64 page pairHostPhaseOff = 0L
+            struct (result, int (kRd64 page asyncReasonOff), int (kRd64 page asyncCpuOff), released)
+
+// Run first on the BSP in the child's root, and second on an AP in borrow.
+// Returns both exit reasons (0 if not dispatched), the worker's CPU, and whether
+// both threads ran and both claims were released.
+let private pairEpoch (gate: Ring3Gate) (child: UserProcess.DelegatedChild) (first: UserProcess.DelegatedThread)
+                      (second: UserProcess.DelegatedThread) (borrow: KPtr) (page: KPtr) : struct (int * int * int * bool) =
+    let struct (left, right, cpu, released) =
+        pairLaunch gate child (UserProcess.delegatedPairRunnable child first second) second borrow page
+            (fun () -> pairHostSlice gate child first second page)
+    struct (left, right, cpu, left <> 0 && right <> 0 && released)
 
 // ---- paired supervision fixture (opt/fsc/supervision-pair) ---------------------
 //
@@ -2952,10 +3150,109 @@ let private pairEpochs (f: PairFixture) (owner: UserProcess.SupervisionOwner) se
     not (UserProcess.reloadDelegatedThread f.PairFirst first) &&
     not (UserProcess.reloadDelegatedThread f.PairSecond second)
 
-// Lend the AP its root and job page. pairEpoch joins its worker before it
+// ---- withdrawal under an active claim (opt/fsc/supervision-withdraw) -----------
+//
+// The same owner, child and threads, but the owner withdraws the target while the
+// AP runs the second thread inside its claim. Every field is an observation.
+type private PairWithdrawal =
+    { mutable WdSerial: int64; mutable WdBsp: int; mutable WdAp: int
+      mutable WdFirst: int64; mutable WdSecond: int64
+      mutable WdActive: bool; mutable WdWord1: int; mutable WdRight: int
+      mutable WdReleased: bool; mutable WdStale: bool
+      mutable WdRetired: bool; mutable WdBalanced: bool }
+
+// The first thread is stopped on its ticket, and only the second may run.
+let private pairHeld (f: PairFixture) serial firstTicket =
+    cpuIndex () = 0 && UserProcess.delegatedChildLive f.PairChild &&
+    UserProcess.delegatedChildSerial f.PairChild = serial &&
+    UserProcess.delegatedTrapOpen f.PairFirst firstTicket &&
+    UserProcess.delegatedThreadRunnable f.PairSecond
+
+// The host's half: runs no thread, but withdraws once the second one has written
+// its word. Returns 1 only if the worker still had its claim after that.
+let private pairHostWithdraw (f: PairFixture) (owner: UserProcess.SupervisionOwner) serial firstTicket : int =
+    let page = f.PairPage
+    let mutable active = 0
+    let wasEnabled = irqSaveDisable ()
+    kXchg64 page pairHostPhaseOff 1L |> ignore
+    if pairHeld f serial firstTicket && asyncDelegated page &&
+       kXchg64 page asyncWantOff UserProcess.asyncRun = UserProcess.asyncHold then
+        let running () =
+            kRd32 f.PairShared 64<bytes> = 1 && kRd64 page asyncStartOff = pairEntered && kRd64 page asyncPhaseOff = 1L
+        let until = cycles () + pairCycles pairGoUs
+        while not (running ()) && cycles () < until do cpuRelax ()
+        if running () && UserProcess.withdrawChild owner serial then
+            // Orders the withdrawal before the test of the worker's claim.
+            kXchg64 page pairHostPhaseOff 1L |> ignore
+            if kRd64 page asyncPhaseOff = 1L then active <- 1
+    kXchg64 page asyncWantOff UserProcess.asyncQuit |> ignore
+    kXchg64 page pairHostPhaseOff 0L |> ignore
+    irqRestore wasEnabled
+    active
+
+// One ordinary epoch, then the withdrawal. A failure only skips later steps of the
+// proof: the callers tear everything down in either case.
+let private pairWithdraw (f: PairFixture) (owner: UserProcess.SupervisionOwner) serial (w: PairWithdrawal) =
+    let child = f.PairChild
+    let share () =
+        kZero f.PairShared pageBytes
+        kWr32 f.PairShared 128<bytes> 2
+    w.WdBsp <- cpuIndex ()
+    w.WdSerial <- UserProcess.delegatedChildSerial child
+    let struct (left, right, ap, released) =
+        if w.WdBsp <> 0 || w.WdSerial <> serial ||
+           not (UserProcess.delegatedPairRunnable child f.PairFirst f.PairSecond) then struct (0, 0, 0, false)
+        else
+            share ()
+            pairLoad f f.PairFirst 0L
+            pairLoad f f.PairSecond 1L
+            pairEpoch f.PairGate child f.PairFirst f.PairSecond f.PairBorrow f.PairPage
+    if released && left = 2 && right = 2 && ap > 0 &&
+       kRd32 f.PairShared 0<bytes> = 1 && kRd32 f.PairShared 64<bytes> = 1 &&
+       UserProcess.delegatedChildLive child && UserProcess.delegatedChildSerial child = serial then
+        w.WdFirst <- pairTicket f.PairGate f.PairFirst left
+        w.WdSecond <- pairTicket f.PairGate f.PairSecond right
+    let first = w.WdFirst
+    let second = w.WdSecond
+    // Answer only the second ticket. The first stays outstanding.
+    let held =
+        first > 0L && second > first &&
+        UserProcess.delegatedTrapOpen f.PairFirst first && UserProcess.delegatedTrapOpen f.PairSecond second &&
+        not (UserProcess.delegatedTrapOpen f.PairFirst second) &&
+        not (UserProcess.delegatedTrapOpen f.PairSecond first) &&
+        UserProcess.reloadDelegatedThread f.PairSecond second &&
+        not (UserProcess.delegatedTrapOpen f.PairSecond second) &&
+        pairHeld f serial first
+    if held then
+        share ()
+        pairLoad f f.PairSecond 1L
+        let struct (active, reason, cpu, quiet) =
+            pairLaunch f.PairGate child (pairHeld f serial first) f.PairSecond f.PairBorrow f.PairPage
+                (fun () -> pairHostWithdraw f owner serial first)
+        // The worker has retired: nothing is running from here on.
+        w.WdActive <- active = 1
+        w.WdRight <- reason
+        w.WdAp <- cpu
+        w.WdWord1 <- kRd32 f.PairShared 64<bytes>
+        w.WdReleased <- quiet && kRd64 f.PairPage pairSeenOff = 1L
+        // The last test offers the AP's timer stop under a fresh, unused nonce.
+        w.WdStale <-
+            w.WdActive && not (UserProcess.delegatedChildLive child) &&
+            not (UserProcess.delegatedTrapOpen f.PairFirst first) &&
+            not (UserProcess.delegatedTrapOpen f.PairSecond second) &&
+            not (UserProcess.reloadDelegatedThread f.PairFirst first) &&
+            not (UserProcess.reloadDelegatedThread f.PairSecond second) &&
+            not (UserProcess.delegatedPairRunnable child f.PairFirst f.PairSecond) &&
+            not (UserProcess.delegatedThreadRunnable f.PairSecond) &&
+            UserProcess.trapDelegatedInterrupt f.PairSecond (appNextTicket f.PairGate) = 0L
+    w.WdActive && w.WdAp > 0 && w.WdRight = 2 && w.WdReleased && w.WdStale &&
+    w.WdWord1 = 1 && kRd32 f.PairShared 0<bytes> = 0
+
+// Lend the AP its root and job page. pairLaunch joins its worker before it
 // returns, so both are idle again when they are freed.
 let private pairWithWorker gate owner serial (holder: UserProcess.DelegatedSupervisor) (child: UserProcess.DelegatedChild)
-                           (first: UserProcess.DelegatedThread) (second: UserProcess.DelegatedThread) shared =
+                           (first: UserProcess.DelegatedThread) (second: UserProcess.DelegatedThread) shared
+                           (withdrawal: PairWithdrawal option) =
     let borrow = umTryBorrowPairRoot (UserProcess.delegatedChildRoot child)
     if borrow = kptrNull then false
     else
@@ -2967,7 +3264,10 @@ let private pairWithWorker gate owner serial (holder: UserProcess.DelegatedSuper
             let fixture =
                 { PairGate = gate; PairChild = child; PairFirst = first; PairSecond = second
                   PairShared = shared; PairBorrow = borrow; PairPage = page }
-            ok <- pairEpochs fixture owner serial
+            ok <-
+                (match withdrawal with
+                 | None -> pairEpochs fixture owner serial
+                 | Some w -> pairWithdraw fixture owner serial w)
             if pageTryFreeK page then UserProcess.accountSupervisionWorker holder 0 1
         // Returns only if the allocator took both pages back.
         umReleasePairRoot borrow
@@ -2976,7 +3276,7 @@ let private pairWithWorker gate owner serial (holder: UserProcess.DelegatedSuper
 
 // Give the child's root a directory of its own, holding only a loan of the
 // target's page table. Revoking the child frees the directory and the threads.
-let private pairWithChild gate owner serial holder (child: UserProcess.DelegatedChild) target shared =
+let private pairWithChild gate owner serial holder (child: UserProcess.DelegatedChild) target shared withdrawal =
     let directory = umTryNewPage ()
     if directory = kptrNull then false
     else
@@ -2992,9 +3292,9 @@ let private pairWithChild gate owner serial holder (child: UserProcess.Delegated
             match UserProcess.spawnDelegatedThread child with
             | Error _ -> false
             | Ok (second: UserProcess.DelegatedThread) ->
-                pairWithWorker gate owner serial holder child first second shared
+                pairWithWorker gate owner serial holder child first second shared withdrawal
 
-let private pairWithOwner gate (owner: UserProcess.SupervisionOwner) target shared =
+let private pairWithOwner gate (owner: UserProcess.SupervisionOwner) target shared (withdrawal: PairWithdrawal option) =
     match UserProcess.leaseSupervision owner with
     | None -> false
     | Some lease ->
@@ -3005,29 +3305,71 @@ let private pairWithOwner gate (owner: UserProcess.SupervisionOwner) target shar
             match UserProcess.spawnDelegatedChild holder target with
             | Error _ -> ()
             | Ok (child: UserProcess.DelegatedChild) ->
-                ok <- pairWithChild gate owner serial holder child target shared
+                ok <- pairWithChild gate owner serial holder child target shared withdrawal
                 UserProcess.revokeDelegatedChild child
+                match withdrawal with
+                | None -> ()
+                | Some w ->
+                    let struct (used, _) = UserProcess.delegatedSupervisorPages holder
+                    w.WdRetired <- ok && UserProcess.delegatedChildRoot child = kptrNull && used = 0
             // Already withdrawn if the epochs ran.
             UserProcess.withdrawChild owner serial |> ignore
         UserProcess.closeDelegatedSupervisor holder
         ok
 
+let private pairNoAp (gate: Ring3Gate) =
+    UserProcess.asyncPlacement rtOnlineCpus (fun cpu -> Option.isSome (trySupervisionGate gate cpu)) = 0
+
+// Create, run and free the whole fixture. Without a withdrawal, run the epochs.
+let private pairFixture gate (withdrawal: PairWithdrawal option) : bool =
+    let struct (target, shared) = pairTargetCreate ()
+    let mutable ok = false
+    let mutable charged = false
+    if target <> kptrNull then
+        match UserProcess.createSupervisionOwner 1 2 with
+        | None -> ()
+        | Some owner ->
+            let passed = pairWithOwner gate owner target shared withdrawal
+            let account = UserProcess.retireSupervisionOwner owner
+            ok <- UserProcess.supervisionBalanced account && passed
+            charged <- account.WorkerCharged > 0L && account.RootsCharged > 0L
+        // The target outlives everything that borrowed from it.
+        let freed = releaseUserPages target 4
+        match withdrawal with
+        | None -> ()
+        // Four frames, their page table and directory, the PDPT and the PML4.
+        | Some w -> w.WdBalanced <- ok && charged && freed = 8
+    ok
+
 let private supervisionPair (gate: Ring3Gate) =
-    if UserProcess.asyncPlacement rtOnlineCpus (fun cpu -> Option.isSome (trySupervisionGate gate cpu)) = 0 then
-        putS "[SUPERVISION-PAIR] DENIED no-ap\n"
+    if pairNoAp gate then putS "[SUPERVISION-PAIR] DENIED no-ap\n"
     else
-        let struct (target, shared) = pairTargetCreate ()
-        let mutable ok = false
-        if target <> kptrNull then
-            match UserProcess.createSupervisionOwner 1 2 with
-            | None -> ()
-            | Some owner ->
-                let passed = pairWithOwner gate owner target shared
-                let account = UserProcess.retireSupervisionOwner owner
-                ok <- UserProcess.supervisionBalanced account && passed
-            // The target outlives everything that borrowed from it.
-            umFreeUserTable target 4
+        let ok = pairFixture gate None
         putS (if ok then "[SUPERVISION-PAIR] PASS balanced=1\n" else "[SUPERVISION-PAIR] FAIL\n")
+
+let private supervisionWithdraw (gate: Ring3Gate) =
+    if pairNoAp gate then putS "[SUPERVISION-WITHDRAW] DENIED no-ap\n"
+    else
+        let w =
+            { WdSerial = 0L; WdBsp = -1; WdAp = 0; WdFirst = 0L; WdSecond = 0L
+              WdActive = false; WdWord1 = 0; WdRight = 0; WdReleased = false; WdStale = false
+              WdRetired = false; WdBalanced = false }
+        let passed = pairFixture gate (Some w)
+        if not (passed && w.WdRetired && w.WdBalanced) then putS "[SUPERVISION-WITHDRAW] FAIL\n"
+        else
+            putS "[SUPERVISION-WITHDRAW] serial="; putdU w.WdSerial
+            putS " bsp="; putd w.WdBsp
+            putS " ap="; putd w.WdAp
+            putS " first="; putdU w.WdFirst
+            putS " second="; putdU w.WdSecond
+            putS " active="; putd (if w.WdActive then 1 else 0)
+            putS " word1="; putd w.WdWord1
+            putS " right="; putd w.WdRight
+            putS " released="; putd (if w.WdReleased then 1 else 0)
+            putS " stale="; putd (if w.WdStale then 1 else 0)
+            putS " retired="; putd (if w.WdRetired then 1 else 0)
+            putS " balanced="; putd (if w.WdBalanced then 1 else 0)
+            putS " PASS\n"
 
 let private componentComposer gate =
     let unixOk = exerciseImage gate (ComponentImages.unix ())
@@ -3036,7 +3378,10 @@ let private componentComposer gate =
     if winOk then putS "[COMP] PE Win64 PASS\n"
     let ringLinkOk = RingLinkProbe.run gate umTryCreateAddressSpace umFreeUserTable umInitState
     if unixOk && winOk && ringLinkOk then putS "[COMP] isolation PASS\n" else putS "[COMP] isolation FAIL\n"
-    if supervisionPairRequested then supervisionPair gate
+    if supervisionPairRequested && supervisionWithdrawRequested then
+        putS "[SUPERVISION-PAIR] FAIL\n[SUPERVISION-WITHDRAW] FAIL\n"
+    elif supervisionPairRequested then supervisionPair gate
+    elif supervisionWithdrawRequested then supervisionWithdraw gate
 
 let umComponentStart gate =
     let pid = spawnWith "component-owner" 0 (heapSize 1048576L<bytes>) 131072L<bytes> gate componentComposer
