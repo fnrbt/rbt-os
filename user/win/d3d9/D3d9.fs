@@ -283,7 +283,8 @@ let TargetStencil = 2192L
 let Scissor = 2200L
 
 // struct StateBlock: vtable pointer, i64 references, then for each cell a byte that tells
-// whether the block contains it, and its u32 value
+// whether the block contains it, and its u32 value. What d3d9.c keeps after these, for the vertex
+// samplers, is its own.
 [<Literal>]
 let BlockRefs = 8L
 [<Literal>]

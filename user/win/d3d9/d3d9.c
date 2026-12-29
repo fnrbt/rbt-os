@@ -91,10 +91,10 @@ static struct Buffer {
 // texture stage and sampler states, which exchange() moves to and from their owners.
 enum {
     RenderStates = 210, StageCount = 8, StageStates = D3DTSS_CONSTANT + 1,
-    SamplerCount = 16, SamplerStates = D3DSAMP_DMAPOFFSET + 1,
+    SamplerStates = D3DSAMP_DMAPOFFSET + 1,
     CellStages = RenderStates,
-    CellSamplers = CellStages + StageCount * StageStates,
-    CellViewport = CellSamplers + SamplerCount * SamplerStates,
+    CellSamplers = CellStages + StageCount * StageStates, // Pixel samplers only
+    CellViewport = CellSamplers + TexPixelStages * SamplerStates,
     CellScissor = CellViewport + 6,
     CellTransforms = CellScissor + 4,
     CellFvf = CellTransforms + 3 * 16,
@@ -105,6 +105,10 @@ struct StateBlock {
     int64_t refs;
     _Alignas(8) BYTE marks[CellCount];
     _Alignas(8) DWORD values[CellCount];
+    // The vertex samplers, which D3d9.fs does not know. They come last because the compact DLL
+    // shares its offsets.
+    BYTE vertexMarks[TexVertexStages][SamplerStates];
+    DWORD vertexValues[TexVertexStages][SamplerStates];
 };
 #endif
 static Factory factory = {&factoryMethods};
@@ -127,8 +131,9 @@ static const D3DCAPS9 caps = {
     .Caps2 = D3DCAPS2_DYNAMICTEXTURES,
     // No shader version is claimed: 0.0, with the tag of its stage. Shaders of models 2 and 3 can
     // be created, but support for both is partial: subroutines and some sampler types are missing,
-    // for example, as are the vertex textures of model 3 and more than two targets. Integer and
-    // boolean constants do work: Programs.fs defines them in the shader for each draw.
+    // for example, as are more than two targets. Integer and boolean constants do work: Programs.fs
+    // defines them in the shader for each draw. The four vertex samplers can be set, but neither
+    // VertexTextureFilterCaps nor CheckDeviceFormat reports vertex textures.
     // Two targets need the same size and format, and share the blending states and
     // COLORWRITEENABLE: none of the MRT bits of PrimitiveMiscCaps is claimed.
     // Neither are cube maps, mipmaps or lighting. The fixed-function pipeline has one
@@ -294,7 +299,10 @@ AT(struct StateBlock, refs, 8);
 AT(struct StateBlock, marks, 16);
 AT(struct StateBlock, values, 776);
 _Static_assert(RenderStates == COUNT(state.inertStates) && CellViewport == 698 && CellScissor == 704 &&
-               CellTransforms == 708 && CellFvf == 756, "state block cells");
+               CellTransforms == 708 && CellFvf == 756 && CellCount == 757, "state block cells");
+AT(struct StateBlock, vertexMarks, 3804);
+AT(struct StateBlock, vertexValues, 3860);
+_Static_assert(sizeof(struct StateBlock) <= 4096, "a state block fits its page");
 #endif
 AT(D3DPRESENT_PARAMETERS, SwapEffect, 24);
 AT(D3DPRESENT_PARAMETERS, hDeviceWindow, 32);
@@ -453,12 +461,26 @@ BOOL D3d9RefuseRecording(void)
 #define NOT_RECORDED() do { if (D3d9RefuseRecording()) return D3DERR_NOTAVAILABLE; } while (0)
 
 static int64_t stageCell(DWORD stage, DWORD type) { return CellStages + (int64_t)stage * StageStates + type; }
-static int64_t samplerCell(DWORD stage, DWORD type) { return CellSamplers + (int64_t)stage * SamplerStates + type; }
 
+// Where a block keeps a sampler state, by compact stage.
+struct SamplerCell { BYTE *mark; DWORD *value; };
+static struct SamplerCell samplerCell(struct StateBlock *block, UINT stage, DWORD type)
+{
+    if (stage >= TexPixelStages) {
+        const UINT vertex = stage - TexPixelStages;
+        return (struct SamplerCell){&block->vertexMarks[vertex][type], &block->vertexValues[vertex][type]};
+    }
+    const UINT cell = CellSamplers + stage * SamplerStates + type;
+    return (struct SamplerCell){&block->marks[cell], &block->values[cell]};
+}
+
+// textures.c has checked the arguments.
 BOOL D3d9RecordSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD value)
 {
     if (!state.recording) return FALSE;
-    D3d9RecordCell(S, samplerCell(stage, (DWORD)key), U(value));
+    const struct SamplerCell cell = samplerCell(state.recording, TexCompactStage(stage), (DWORD)key);
+    *cell.value = value;
+    *cell.mark = 1;
     return TRUE;
 }
 
@@ -1097,13 +1119,13 @@ static HRESULT exchange(struct StateBlock *block, BOOL capture)
             hr = capture ? EngineGetStage(stage, type, &block->values[cell])
                          : EngineSetStage(stage, type, block->values[cell]);
         }
-    for (DWORD stage = 0; stage < SamplerCount; ++stage)
+    for (UINT stage = 0; stage < TexStages; ++stage)
         for (DWORD type = 0; type < SamplerStates && SUCCEEDED(hr); ++type) {
-            const int64_t cell = samplerCell(stage, type);
+            const struct SamplerCell cell = samplerCell(block, stage, type);
             const D3DSAMPLERSTATETYPE key = (D3DSAMPLERSTATETYPE)type;
-            if (!block->marks[cell]) continue;
-            hr = capture ? TexReadSampler(stage, key, &block->values[cell])
-                         : TexDeviceSetSamplerState(&device, stage, key, block->values[cell]);
+            if (!*cell.mark) continue;
+            hr = capture ? TexReadSampler(TexPublicStage(stage), key, cell.value)
+                         : TexDeviceSetSamplerState(&device, TexPublicStage(stage), key, *cell.value);
         }
     return hr;
 }

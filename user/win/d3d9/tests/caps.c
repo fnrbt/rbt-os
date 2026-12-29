@@ -63,7 +63,7 @@ static const DWORD pixelCode2[] = {
     0x02000001, 0x800f0800, 0xa0e40000, // mov oC0, c0
     0x0000ffff
 };
-// A valid shader that ours does not support.
+// Both must accept this, although ours does not report vertex textures.
 static const DWORD vertexTextureCode[] = {
     0xfffe0300,                                     // vs_3_0
     0x0200001f, 0x80000000, 0x900f0000,             // dcl_position v0
@@ -258,8 +258,16 @@ static void testUnsupportedObjects(void)
                                                     D3DPOOL_MANAGED, &texture, NULL), D3DERR_NOTAVAILABLE);
     UNSUPPORTED(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MIPFILTER, D3DTEXF_POINT));
     UNSUPPORTED(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR));
-    UNSUPPORTED(IDirect3DDevice9_SetSamplerState(device, D3DVERTEXTEXTURESAMPLER0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
-    UNSUPPORTED(IDirect3DDevice9_SetTexture(device, D3DVERTEXTEXTURESAMPLER0, NULL));
+    UNSUPPORTED(IDirect3DDevice9_SetSamplerState(device, D3DVERTEXTEXTURESAMPLER0, D3DSAMP_MIPFILTER, D3DTEXF_POINT));
+    UNSUPPORTED(IDirect3DDevice9_SetSamplerState(device, D3DDMAPSAMPLER, D3DSAMP_MINFILTER, D3DTEXF_POINT));
+    UNSUPPORTED(IDirect3DDevice9_SetTexture(device, D3DDMAPSAMPLER, NULL));
+
+    // The stages just outside the pixel and vertex samplers
+    static const DWORD stages[] = {16, D3DDMAPSAMPLER - 1, D3DVERTEXTEXTURESAMPLER3 + 1};
+    for (size_t i = 0; i < COUNT(stages); ++i) {
+        INVALID(IDirect3DDevice9_SetSamplerState(device, stages[i], D3DSAMP_MINFILTER, D3DTEXF_POINT));
+        INVALID(IDirect3DDevice9_SetTexture(device, stages[i], NULL));
+    }
 
     // Why D32F_LOCKABLE is not reported: it can be created, but not locked.
     D3DLOCKED_RECT locked = {.Pitch = 1, .pBits = (void *)1};
@@ -285,16 +293,30 @@ static void testShaderModel2(void)
     CHECK(IDirect3DPixelShader9_Release(pixel) == 0);
 }
 
-// Wine accepts this shader, so it is valid. Ours must refuse it.
+// Vertex samplers for 2D textures, and for the types that ours must refuse. vertex-texture.c draws
+// with the former.
 static void testVertexTextureShader(void)
 {
-    IDirect3DVertexShader9 *vertex = NULL;
-    if (builtin) {
-        OK(IDirect3DDevice9_CreateVertexShader(device, vertexTextureCode, &vertex));
-        CHECK(vertex);
-        CHECK(IDirect3DVertexShader9_Release(vertex) == 0);
-    } else {
-        REFUSED(vertex, IDirect3DDevice9_CreateVertexShader(device, vertexTextureCode, &vertex), D3DERR_NOTAVAILABLE);
+    enum { Info = 5 }; // the first operand of dcl_2d s0
+    static const struct { const char *name; DWORD info; HRESULT wanted; } cases[] = {
+        {"dcl_2d", 0x90000000, D3D_OK},
+        {"dcl_cube", 0x98000000, D3DERR_NOTAVAILABLE},
+        {"dcl_volume", 0xa0000000, D3DERR_NOTAVAILABLE}
+    };
+    DWORD code[COUNT(vertexTextureCode)];
+    memcpy(code, vertexTextureCode, sizeof code);
+    CHECK(code[Info] == 0x90000000);
+    for (size_t i = 0; i < COUNT(cases); ++i) {
+        IDirect3DVertexShader9 *vertex = NULL;
+        fprintf(stderr, "caps.c: vertex sampler declaration: %s\n", cases[i].name);
+        code[Info] = cases[i].info;
+        if (builtin || cases[i].wanted == D3D_OK) {
+            OK(IDirect3DDevice9_CreateVertexShader(device, code, &vertex));
+            CHECK(vertex);
+            CHECK(IDirect3DVertexShader9_Release(vertex) == 0);
+        } else {
+            REFUSED(vertex, IDirect3DDevice9_CreateVertexShader(device, code, &vertex), cases[i].wanted);
+        }
     }
 }
 

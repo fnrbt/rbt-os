@@ -2,6 +2,28 @@
 // Include after windows.h and d3d9.h.
 #pragma once
 
+// --- sampler stages -----------------------------------------------------------
+
+// Direct3D numbers the pixel samplers 0 to 15 and the vertex samplers 257 to 260
+// (D3DVERTEXTEXTURESAMPLER0 to 3). Compact stages are 0 to 15 and 16 to 19. The IDirect3DDevice9
+// methods, D3d9RecordSampler and TexReadSampler take Direct3D's numbers; TexPrepare,
+// TexPrepareSubresource and TexDrawBudget take compact ones.
+enum { TexPixelStages = 16, TexVertexStages = 4, TexStages = TexPixelStages + TexVertexStages };
+
+// The compact stage, or TexStages if there is none.
+static inline UINT TexCompactStage(DWORD stage)
+{
+    if (stage < TexPixelStages) return (UINT)stage;
+    const DWORD vertex = stage - (DWORD)D3DVERTEXTEXTURESAMPLER0; // wraps around below it
+    return vertex < TexVertexStages ? TexPixelStages + (UINT)vertex : TexStages;
+}
+
+// The inverse, for a valid compact stage.
+static inline DWORD TexPublicStage(UINT stage)
+{
+    return stage < TexPixelStages ? stage : (DWORD)D3DVERTEXTEXTURESAMPLER0 + (stage - TexPixelStages);
+}
+
 // --- provided by the device ---------------------------------------------------
 
 UINT64 D3d9NextHandle(void);
@@ -31,7 +53,7 @@ void D3d9TargetChanged(UINT width, UINT height);
 // fails; GetTexture, which returns a COM interface, setters and draws are unaffected.
 BOOL D3d9Pure(void);
 // Called by SetSamplerState with a valid change. TRUE means that a state block being
-// recorded took it, so it is not applied; FALSE means to apply it.
+// recorded took it, so it is not applied; FALSE means to apply it. stage is Direct3D's number.
 BOOL D3d9RecordSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD value);
 
 // --- called by the device -------------------------------------------------------
@@ -60,7 +82,7 @@ HRESULT TexColorFormat(D3DFORMAT *format);
 // GetSamplerState for the device's own use, such as state blocks: works when pure too.
 HRESULT TexReadSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD *out);
 
-// What a draw samples at a stage, uploading it first if it changed. Both outputs
+// What a draw samples at a compact stage, uploading it first if it changed. Both outputs
 // are 0 if nothing is bound. The handles stay valid until TexFrameDone, and for draws that the
 // engine has queued by then until it flushes them. An upload flushes earlier draws. Returns
 // D3DERR_OUTOFVIDEOMEMORY when a frame uses too many: finish it and try again.
@@ -70,11 +92,11 @@ HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UIN
 // Bytes that Gpu/1 leaves for the one buffer that holds the vertices, indices and uniforms of a
 // run of compatible draws, or 0 if the run cannot fit. Always a multiple of the 4096-byte page.
 // Call this before the draw, after TexPrepare has succeeded for every stage in samplerMask (bit n
-// is stage n; bits from 16 up give 0), with the bindings and LODs unchanged since. attachments
-// counts the active color and depth targets.
+// is compact stage n; bits from 20 up give 0), with the bindings and LODs unchanged since.
+// attachments counts the active color and depth targets.
 //
 // Gpu/1 allows 16 resources: the attachments, the buffer and each distinct texture, whatever its
-// views. It also allows 64 MiB of page-rounded uploads. Each texture is assumed to need its
+// views and however many pixel and vertex stages share it. It also allows 64 MiB of page-rounded uploads. Each texture is assumed to need its
 // selected level as RGBA8, even if already uploaded; render targets need no upload. Unbound
 // stages share one 1x1 black texture, of one page. This has no side effects.
 UINT TexDrawBudget(UINT samplerMask, UINT attachments);

@@ -61,7 +61,7 @@ struct ProgramPacket {
     uint64_t vsConstants, psConstants; // float[256][4] and float[224][4]
     uint64_t vertices, vertexBytes, vertexCount; // float4[inputCount] each; a triangle list without indices
     uint64_t inputCount, inputLocations; // uint32_t[inputCount]: ascending v registers
-    uint64_t samplerMask; // Samplers that the pixel shader declares
+    uint64_t samplerMask; // Declared samplers: s0-s15 of the pixel shader, then s0-s3 of the vertex shader in bits 16-19
     // Counts: one more than the highest c register that the shader reads but does not define, or 0
     // if there is none. 256 if a vertex shader addresses c registers relatively. The coefficients
     // of a shader model 2 SINCOS are not included.

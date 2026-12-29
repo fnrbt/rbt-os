@@ -32,7 +32,6 @@ enum {
     TexMaxBytes = 16 << 20, // CPU storage of one subresource
     TexMaxHdrBytes = 64 << 20, // one HDR target: the transport cap of VirGL's GPU/1
     TexHdrUnit = 8,         // bytes per HDR pixel
-    TexStages = 16,
     TexTargetCount = 2,     // as in D3DCAPS9.NumSimultaneousRTs
     TexSamplerStates = D3DSAMP_DMAPOFFSET + 1,
     TexSamplers = 3 * 3 * 3 * 2 * 2, // address u, v, w; magnification, minification
@@ -93,7 +92,7 @@ static struct {
     struct TexResource *all;
     struct TexResource *implicitColor, *implicitDepth;
     struct TexSurface *color, *second, *depth; // second is render target 1
-    struct TexResource *textures[TexStages];
+    struct TexResource *textures[TexStages]; // by compact stage, as are the states
     DWORD states[TexStages][TexSamplerStates];
     UINT64 samplers[TexSamplers];
     // Replaced or released handles that the current operation still uses. The engine's queued
@@ -1207,20 +1206,25 @@ HRESULT WINAPI TexDeviceColorFill(IDirect3DDevice9 *, IDirect3DSurface9 *surface
 
 // --- textures and samplers of the device --------------------------------------------------------
 
-// Displacement and vertex samplers exist in the API, but not here.
-static HRESULT texCheckStage(DWORD stage)
+_Static_assert(D3DDMAPSAMPLER == 256 && D3DVERTEXTEXTURESAMPLER0 == 257 &&
+               D3DVERTEXTEXTURESAMPLER3 == D3DVERTEXTEXTURESAMPLER0 + TexVertexStages - 1, "sampler stages");
+
+// Convert Direct3D's number of a stage. The displacement sampler exists in the API, but not here.
+static HRESULT texFindStage(DWORD stage, UINT *index)
 {
-    if (stage < TexStages) return S_OK;
-    return stage >= D3DDMAPSAMPLER && stage <= D3DVERTEXTEXTURESAMPLER3 ? D3DERR_NOTAVAILABLE : D3DERR_INVALIDCALL;
+    *index = TexCompactStage(stage);
+    if (*index < TexStages) return S_OK;
+    return stage == D3DDMAPSAMPLER ? D3DERR_NOTAVAILABLE : D3DERR_INVALIDCALL;
 }
 
 HRESULT WINAPI TexDeviceSetTexture(IDirect3DDevice9 *, DWORD stage, IDirect3DBaseTexture9 *texture)
 {
-    const HRESULT hr = texCheckStage(stage);
+    UINT index;
+    const HRESULT hr = texFindStage(stage, &index);
     if (FAILED(hr)) return hr;
     struct TexResource *r = texCheckTexture(texture);
     if (texture && (!r || r->pool == D3DPOOL_SYSTEMMEM || r->pool == D3DPOOL_SCRATCH)) return D3DERR_INVALIDCALL;
-    texBindTexture(stage, r);
+    texBindTexture(index, r);
     return S_OK;
 }
 
@@ -1230,9 +1234,10 @@ HRESULT WINAPI TexDeviceGetTexture(IDirect3DDevice9 *, DWORD stage, IDirect3DBas
 {
     if (!out) return D3DERR_INVALIDCALL;
     *out = NULL;
-    const HRESULT hr = texCheckStage(stage);
+    UINT index;
+    const HRESULT hr = texFindStage(stage, &index);
     if (FAILED(hr)) return hr;
-    struct TexResource *r = tex.textures[stage];
+    struct TexResource *r = tex.textures[index];
     if (r) {
         texAddRef(r);
         *out = &r->com.base;
@@ -1268,21 +1273,23 @@ static HRESULT texCheckState(D3DSAMPLERSTATETYPE type, DWORD value)
 
 HRESULT WINAPI TexDeviceSetSamplerState(IDirect3DDevice9 *, DWORD stage, D3DSAMPLERSTATETYPE type, DWORD value)
 {
-    HRESULT hr = texCheckStage(stage);
+    UINT index;
+    HRESULT hr = texFindStage(stage, &index);
     if (SUCCEEDED(hr)) hr = texCheckState(type, value);
     if (FAILED(hr)) return hr;
     // While a state block is being recorded, the change belongs to it alone.
-    if (!D3d9RecordSampler(stage, type, value)) tex.states[stage][type] = value;
+    if (!D3d9RecordSampler(stage, type, value)) tex.states[index][type] = value;
     return S_OK;
 }
 
 HRESULT TexReadSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD *out)
 {
     if (!out) return D3DERR_INVALIDCALL;
-    const HRESULT hr = texCheckStage(stage);
+    UINT index;
+    const HRESULT hr = texFindStage(stage, &index);
     if (FAILED(hr)) return hr;
     if (key < D3DSAMP_ADDRESSU || key > D3DSAMP_DMAPOFFSET) return D3DERR_INVALIDCALL;
-    *out = tex.states[stage][key];
+    *out = tex.states[index][key];
     return S_OK;
 }
 

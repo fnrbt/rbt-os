@@ -136,152 +136,152 @@ let ELayout = 224L
 /// f32 x, y, width, height, near, far
 [<Literal>]
 let EView = 232L
-/// u64[16] each
+/// u64[SamplerSlots] each
 [<Literal>]
 let EViews = 256L
 [<Literal>]
-let ESamplers = 384L
+let ESamplers = 416L
 /// Where the uniforms, vertices and indices of pending draws go
 [<Literal>]
-let EGrant = 512L
+let EGrant = 576L
 /// Size of the buffer at EFrame
 [<Literal>]
-let ELimit = 520L
+let ELimit = 584L
 /// EFrame, EUsed and ELimit of the stream that is not selected. That is the pass, except while
 /// draws write to it.
 [<Literal>]
-let EPassFrame = 528L
+let EPassFrame = 592L
 [<Literal>]
-let EPassUsed = 536L
+let EPassUsed = 600L
 [<Literal>]
-let EPassLimit = 544L
+let EPassLimit = 608L
 /// Are draws pending?
 [<Literal>]
-let BOpen = 552L
+let BOpen = 616L
 [<Literal>]
-let BBuffer = 560L
+let BBuffer = 624L
 /// drawBudget of the last draw's resources alone, whatever else its batch uses. Like BResources,
 /// BViews and BSamplers it outlives the batch, so that draws with the same resources need not ask
 /// for it again. BHeadroom is what limits a pending batch.
 [<Literal>]
-let BLimit = 568L
+let BLimit = 632L
 /// Address of the size, then the usage, in the CreateBuffer command
 [<Literal>]
-let BSizeAt = 576L
+let BSizeAt = 640L
 /// Size of the commands that begin the pass. They end with its empty label.
 [<Literal>]
-let BPassHead = 584L
+let BPassHead = 648L
 /// Bytes of the grant in use
 [<Literal>]
-let BBytes = 592L
+let BBytes = 656L
 /// Offsets of the last uniforms, or -1, and the bind group with them, or 0
 [<Literal>]
-let BVertexAt = 600L
+let BVertexAt = 664L
 [<Literal>]
-let BPixelAt = 608L
+let BPixelAt = 672L
 [<Literal>]
-let BGroup = 616L
+let BGroup = 680L
 [<Literal>]
-let BDraws = 624L
+let BDraws = 688L
 /// Vertices of a partial clear
 [<Literal>]
-let EQuad = 632L
+let EQuad = 696L
 /// u32[8][33]: texture stage states, by stage and D3DTEXTURESTAGESTATETYPE
 [<Literal>]
-let EStages = 824L
+let EStages = 888L
 /// How the current draw combines texture and diffuse: color, then alpha in bits 4 to 7. Each
 /// is one operand, or two to multiply, in two bits each.
 [<Literal>]
-let ECombine = 1880L
+let ECombine = 1944L
 /// u32[4]: the vertex locations 0, 1 and 2
 [<Literal>]
-let ELocations = 1888L
+let ELocations = 1952L
 /// Shader model 3 tokens for textured fixed-function draws, and their sizes. The pixel shader
 /// is complete up to its combining instructions.
 [<Literal>]
-let EVertexCode = 1904L
+let EVertexCode = 1968L
 [<Literal>]
 let VertexCodeBytes = 116L
 [<Literal>]
-let EPixelCode = 2020L
+let EPixelCode = 2084L
 [<Literal>]
 let PixelPrefixBytes = 56L
 /// u32 D3DFORMAT of the current operation's depth target
 [<Literal>]
-let EDepthFormat = 2112L
+let EDepthFormat = 2176L
 /// RECT as the application set it
 [<Literal>]
-let EScissor = 2116L
+let EScissor = 2180L
 /// u32 x, y, width, height of the scissor of the current draw or clear. Zero width means there
 /// is none.
 [<Literal>]
-let EClip = 2132L
+let EClip = 2196L
 /// Shader model 3 tokens of the pixel shader for untextured draws that the GPU transforms or that
 /// have an alpha test
 [<Literal>]
-let EPlainCode = 2148L
+let EPlainCode = 2212L
 [<Literal>]
 let PlainCodeBytes = 32L
 /// Shader model 3 tokens of the vertex shaders that transform, for textured and untextured draws
 [<Literal>]
-let ETransformCode = 2180L
+let ETransformCode = 2244L
 [<Literal>]
 let TransformCodeBytes = 136L
 [<Literal>]
-let EPlainTransformCode = 2316L
+let EPlainTransformCode = 2380L
 [<Literal>]
 let PlainTransformCodeBytes = 100L
 /// u32 D3DFORMAT of the current operation's color target, and so of render target 1
 [<Literal>]
-let EColorFormat = 2416L
+let EColorFormat = 2480L
 /// Render target 1 of the current operation, or 0. It has the size and format of ETargetColor.
 [<Literal>]
-let ETargetSecond = 2424L
+let ETargetSecond = 2488L
 /// The view that beginPass attaches as the second color target, or 0: ETargetSecond while a pass
 /// clears both, or draws with a shader that writes both.
 [<Literal>]
-let EPassSecond = 2432L
+let EPassSecond = 2496L
 /// struct ProgramPacket of engineDrawFixed and partial clears
 [<Literal>]
-let EPacket = 2440L
+let EPacket = 2504L
 // What all pending draws share
 [<Literal>]
-let BPipeline = 2576L
+let BPipeline = 2640L
 [<Literal>]
-let BColor = 2584L
+let BColor = 2648L
 [<Literal>]
-let BSecond = 2592L
+let BSecond = 2656L
 [<Literal>]
-let BDepth = 2600L
-/// Sampler mask, and the number of attachments from bit 16. 0 before the first batch.
+let BDepth = 2664L
+/// Sampler mask, and the number of attachments from bit SamplerSlots. 0 before the first batch.
 [<Literal>]
-let BResources = 2608L
+let BResources = 2672L
 /// Is any of the draws indexed?
 [<Literal>]
-let BIndexed = 2616L
+let BIndexed = 2680L
 [<Literal>]
-let BGroupCount = 2624L
+let BGroupCount = 2688L
 /// EView, and the scissor in effect as in EClip, of the last draw
 [<Literal>]
-let BView = 2632L
+let BView = 2696L
 [<Literal>]
-let BClip = 2656L
+let BClip = 2720L
 /// Copies of EViews and ESamplers for the last draw
 [<Literal>]
-let BViews = 2672L
+let BViews = 2736L
 [<Literal>]
-let BSamplers = 2800L
+let BSamplers = 2896L
 /// i64[MaxBatchDraws]: the bind groups to destroy
 [<Literal>]
-let BGroups = 2928L
+let BGroups = 3056L
 /// Bytes that the textures of all pending draws leave for the buffer, before the limit of
 /// GrantCapacity. Every change of resources is charged in full, even for textures already counted.
 [<Literal>]
-let BHeadroom = 3440L
+let BHeadroom = 3568L
 /// Resource slots charged to the batch: attachments, the buffer, and all samplers of the first draw
 /// and of every change of resources, even if they share textures
 [<Literal>]
-let BSlots = 3448L
+let BSlots = 3576L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -376,6 +376,15 @@ let UploadCapacity = 67108864L
 /// Resources per submission in Gpu/1: textures, attachments and the buffer
 [<Literal>]
 let MaxBatchSlots = 16L
+/// Samplers of a draw, numbered as in PSamplerMask and textures.c: those of the pixel shader, then
+/// from PixelSamplers on the four of the vertex shader
+[<Literal>]
+let SamplerSlots = 20L
+[<Literal>]
+let PixelSamplers = 16L
+/// A bit for each of SamplerSlots
+[<Literal>]
+let SamplerBits = 0xFFFFFL
 /// Uniform offsets are multiples of this.
 [<Literal>]
 let UniformAlignment = 256L
@@ -383,9 +392,9 @@ let UniformAlignment = 256L
 /// - Pass stream, 16384 bytes: a draw takes less than 160, with destroying its bind group, and
 ///   beginning and ending the pass, with Finish and destroying the buffer, less than 1024.
 /// - VirGL objects, 128 per submission: 4 fixed states, 2 shaders and 3 attachments, and a view and
-///   a sampler for each of 16 stages. That is 41, however many draws share them. Batches that change
-///   resources have fewer: BSlots counts each stage of each change, and stays within 16.
-/// - VirGL words, 16376 per submission: at most 128 per draw (uniforms 12, views and samplers 38,
+///   a sampler for each of SamplerSlots. That is 49, however many draws share them. Batches that change
+///   resources have fewer: BSlots counts each slot of each change, and stays within 16.
+/// - VirGL words, 16376 per submission: at most 128 per draw (uniforms 12, views and samplers 52,
 ///   buffers 8, viewport, correction and scissor 20, draw 15) and 1024 of setup. 64 draws leave
 ///   more than 6144 for shader text. The backend splits batches whose shaders need more.
 /// - Work, 2^32 per submission: a draw has at most 65536 vertices and as many indices, and each
@@ -899,7 +908,7 @@ let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: 
 // A16B16G16R16F target 1, two color targets 1. drawPacket adds the last three, D24S8 only with
 // depth state. Two targets have the same format, blending and color mask.
 //
-// Inputs key: vertex locations 16 bits, samplers 16, vertex constants 1, pixel constants 1,
+// Inputs key: vertex locations 16 bits, samplers 20, vertex constants 1, pixel constants 1,
 // number of vertex constant registers 9, of pixel constant registers 8. Draws that share a batch
 // have the same key, so the sizes of their constants are the same.
 // Locations ascend and are all float4, so their set determines the vertex layout.
@@ -920,12 +929,17 @@ let countBits (value: int64) : int64 =
         count <- count + 1L
     count
 
-let samplersOf (inputs: int64) : int64 = (inputs >>> 16) &&& 0xFFFFL
-let bindingCount (inputs: int64) : int64 = 2L * countBits (samplersOf inputs) + bit inputs 32L + bit inputs 33L
+let samplersOf (inputs: int64) : int64 = (inputs >>> 16) &&& SamplerBits
+let bindingCount (inputs: int64) : int64 = 2L * countBits (samplersOf inputs) + bit inputs 36L + bit inputs 37L
 
 /// Sizes of the constants in bytes, or 0 without any
-let vertexConstantSize (inputs: int64) : int64 = ((inputs >>> 34) &&& 0x1FFL) * RegisterBytes
-let pixelConstantSize (inputs: int64) : int64 = ((inputs >>> 43) &&& 0xFFL) * RegisterBytes
+let vertexConstantSize (inputs: int64) : int64 = ((inputs >>> 38) &&& 0x1FFL) * RegisterBytes
+let pixelConstantSize (inputs: int64) : int64 = ((inputs >>> 47) &&& 0xFFL) * RegisterBytes
+
+// Bindings of a sampler slot, as Gpu.D3D9Reader assigns them: textures from 8, and from 24 for the
+// vertex shader; samplers from 136, and from 154. The constants have 152 and 153 in between.
+let textureBinding (slot: int64) : int64 = 8L + slot
+let samplerBinding (slot: int64) : int64 = if slot < PixelSamplers then 136L + slot else 154L + slot - PixelSamplers
 
 /// Wire tag of a D3DBLEND. The default target is X8R8G8B8: its alpha reads as one.
 let factorTag (factor: int64) (opaque: bool) : int64 =
@@ -959,13 +973,14 @@ let createLayout (e: int64) (inputs: int64) : int64 =
     emit32 e (bindingCount inputs)
     let samplers = samplersOf inputs
     let mutable i = 0L
-    while i < 16L do
+    while i < SamplerSlots do
         if bit samplers i <> 0L then
-            emitLayoutEntry e (8L + i) 2L 3L // Fragment, SampledTexture
-            emitLayoutEntry e (136L + i) 2L 2L // Fragment, Sampler
+            let stage = if i < PixelSamplers then 2L else 1L // Fragment, Vertex
+            emitLayoutEntry e (textureBinding i) stage 3L // SampledTexture
+            emitLayoutEntry e (samplerBinding i) stage 2L // Sampler
         i <- i + 1L
-    if bit inputs 32L <> 0L then emitLayoutEntry e 152L 1L 0L // Vertex, UniformBuffer
-    if bit inputs 33L <> 0L then emitLayoutEntry e 153L 2L 0L // Fragment, UniformBuffer
+    if bit inputs 36L <> 0L then emitLayoutEntry e 152L 1L 0L // Vertex, UniformBuffer
+    if bit inputs 37L <> 0L then emitLayoutEntry e 153L 2L 0L // Fragment, UniformBuffer
     emit32 e 0L
     layout
 
@@ -1150,12 +1165,12 @@ let createGroup (e: int64) (inputs: int64) : int64 =
     emit32 e (bindingCount inputs)
     let samplers = samplersOf inputs
     let mutable i = 0L
-    while i < 16L do
+    while i < SamplerSlots do
         if bit samplers i <> 0L then
-            emit32 e (8L + i)
+            emit32 e (textureBinding i)
             emit8 e 2L // TextureViewBinding
             emit64 e (get e (EViews + i * 8L))
-            emit32 e (136L + i)
+            emit32 e (samplerBinding i)
             emit8 e 1L // SamplerBinding
             emit64 e (get e (ESamplers + i * 8L))
         i <- i + 1L
@@ -1184,7 +1199,7 @@ let cornerCount (p: int64) : int64 =
 let sameResources (e: int64) (resources: int64) : bool =
     let mutable same = get e BResources = resources
     let mutable i = 0L
-    while same && i < 16L do
+    while same && i < SamplerSlots do
         if bit resources i <> 0L &&
            (get e (BViews + i * 8L) <> get e (EViews + i * 8L) ||
             get e (BSamplers + i * 8L) <> get e (ESamplers + i * 8L)) then same <- false
@@ -1219,7 +1234,7 @@ let batchFits (e: int64) (p: int64) (inputs: int64) (headroom: int64) : bool =
 /// `budget`. The caller has checked that `headroom` and `slots`, the new totals, are within the
 /// limits. The next draw binds a new group, even if its constants are the last ones.
 let switchResources (e: int64) (budget: int64) (headroom: int64) (slots: int64) : unit =
-    move (e + BViews) (e + EViews) 256L // And the samplers
+    move (e + BViews) (e + EViews) (SamplerSlots * 16L) // And the samplers
     put e BLimit budget
     put e BHeadroom headroom
     put e BSlots slots
@@ -1246,7 +1261,7 @@ let beginBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : un
     put e BResources resources
     // Attachments, the buffer and all samplers. If textures repeat, this can exceed MaxBatchSlots
     // although drawBudget, which counts them once, accepts the draw. Then no other resources join.
-    switchResources e budget budget ((resources >>> 16) + 1L + countBits (resources &&& 0xFFFFL))
+    switchResources e budget budget ((resources >>> int SamplerSlots) + 1L + countBits (resources &&& SamplerBits))
     put e BBytes 0L
     put e BVertexAt (-1L)
     put e BPixelAt (-1L)
@@ -1459,7 +1474,7 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
     let depth = if usesDepth then get e ETargetDepth else 0L
     let attachments = 1L + flag (depth <> 0L) + flag (get e EPassSecond <> 0L)
     let samplers = samplersOf inputs
-    let resources = samplers ||| (attachments <<< 16)
+    let resources = samplers ||| (attachments <<< int SamplerSlots)
     let same = sameResources e resources
     let budget = if same then get e BLimit else drawBudget samplers attachments
     let limit = least GrantCapacity budget
@@ -1490,7 +1505,7 @@ let packetInputs (p: int64) : int64 =
     let samplers = get p PSamplerMask
     let vertexRegisters = get p PVertexConstantUsed
     let pixelRegisters = get p PPixelConstantUsed
-    if count < 1L || count > 16L || locations = 0L || (samplers &&& 0xFFFFL) <> samplers ||
+    if count < 1L || count > 16L || locations = 0L || (samplers &&& SamplerBits) <> samplers ||
        vertexRegisters < 0L || vertexRegisters > MaxVertexRegisters ||
        pixelRegisters < 0L || pixelRegisters > MaxPixelRegisters ||
        (vertexRegisters <> 0L && get p PVertexConstants = 0L) ||
@@ -1512,15 +1527,15 @@ let packetInputs (p: int64) : int64 =
             i <- i + 1L
         if last > 15L then -1L
         else
-            mask ||| (samplers <<< 16) ||| (flag (vertexRegisters <> 0L) <<< 32) ||| (flag (pixelRegisters <> 0L) <<< 33) |||
-            (vertexRegisters <<< 34) ||| (pixelRegisters <<< 43)
+            mask ||| (samplers <<< 16) ||| (flag (vertexRegisters <> 0L) <<< 36) ||| (flag (pixelRegisters <> 0L) <<< 37) |||
+            (vertexRegisters <<< 38) ||| (pixelRegisters <<< 47)
 
 /// Fill EViews and ESamplers. Zeros remain where the opaque black texture or the default
 /// sampler must stand in; the result tells whether any do, or is a negative HRESULT.
 let prepareTextures (e: int64) (samplers: int64) : int =
     let mutable result = 0
     let mutable i = 0L
-    while result >= 0 && i < 16L do
+    while result >= 0 && i < SamplerSlots do
         if bit samplers i <> 0L then
             let view = EViews + i * 8L
             let sampler = ESamplers + i * 8L
@@ -1546,7 +1561,7 @@ let fillNull (e: int64) (samplers: int64) : int =
             send e 0L
     if sent >= 0 then
         let mutable i = 0L
-        while i < 16L do
+        while i < SamplerSlots do
             if bit samplers i <> 0L then
                 if get e (EViews + i * 8L) = 0L then put e (EViews + i * 8L) (get e ENullView)
                 if get e (ESamplers + i * 8L) = 0L then put e (ESamplers + i * 8L) (get e ENullSampler)

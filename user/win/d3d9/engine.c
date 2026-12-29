@@ -12,7 +12,8 @@ enum {
     ShaderSlots = 64, PipelineSlots = 64, FrameCapacity = 131072,
     // Pending draws: the commands inside their pass, then the envelope. Its commands are put
     // together right before the grant, which draws have already filled.
-    PassCapacity = 16384, CommandSpace = 147712, GrantCapacity = 2 << 20, MaxBatchDraws = 64
+    PassCapacity = 16384, CommandSpace = 147712, GrantCapacity = 2 << 20, MaxBatchDraws = 64,
+    SamplerSlots = 20 // As in ProgramPacket.samplerMask: 16 of the pixel shader, 4 of the vertex shader
 };
 _Static_assert(CommandSpace >= FrameCapacity + PassCapacity + 24 && CommandSpace % 256 == 0,
                "both streams, the envelope header and padding fit before the grant");
@@ -38,7 +39,7 @@ static struct Engine {
     uint32_t extent[2];
     int64_t pipeline, layout;
     uint32_t view[6];
-    uint64_t views[16], samplers[16];
+    uint64_t views[SamplerSlots], samplers[SamplerSlots];
     // The batch of pending draws. passFrame, passUsed and passLimit describe the stream that is
     // not selected; frame, used and limit the one that is.
     BYTE *grant;
@@ -63,7 +64,7 @@ static struct Engine {
     int64_t batchPipeline, batchColor, batchSecond, batchDepth;
     int64_t resources, indexed, groupCount;
     uint32_t batchView[6], batchClip[4];
-    uint64_t batchViews[16], batchSamplers[16];
+    uint64_t batchViews[SamplerSlots], batchSamplers[SamplerSlots];
     int64_t groups[MaxBatchDraws];
     // Conservative totals for all pending draws; bufferLimit is for the resources of the last one.
     int64_t headroom, slots;
@@ -149,53 +150,53 @@ AT(struct Engine, pipeline, 216);
 AT(struct Engine, layout, 224);
 AT(struct Engine, view, 232);
 AT(struct Engine, views, 256);
-AT(struct Engine, samplers, 384);
-AT(struct Engine, grant, 512);
-AT(struct Engine, limit, 520);
-AT(struct Engine, passFrame, 528);
-AT(struct Engine, passUsed, 536);
-AT(struct Engine, passLimit, 544);
-AT(struct Engine, open, 552);
-AT(struct Engine, buffer, 560);
-AT(struct Engine, bufferLimit, 568);
-AT(struct Engine, sizeAt, 576);
-AT(struct Engine, passHead, 584);
-AT(struct Engine, bytes, 592);
-AT(struct Engine, vertexAt, 600);
-AT(struct Engine, pixelAt, 608);
-AT(struct Engine, group, 616);
-AT(struct Engine, draws, 624);
-AT(struct Engine, quad, 632);
-AT(struct Engine, stages, 824);
-AT(struct Engine, combine, 1880);
-AT(struct Engine, locations, 1888);
-AT(struct Engine, vertexCode, 1904);
-AT(struct Engine, pixelCode, 2020);
-AT(struct Engine, depthFormat, 2112);
-AT(struct Engine, scissor, 2116);
-AT(struct Engine, clip, 2132);
-AT(struct Engine, plainCode, 2148);
-AT(struct Engine, transformCode, 2180);
-AT(struct Engine, plainTransformCode, 2316);
-AT(struct Engine, colorFormat, 2416);
-AT(struct Engine, targetSecond, 2424);
-AT(struct Engine, passSecond, 2432);
-AT(struct Engine, packet, 2440);
-AT(struct Engine, batchPipeline, 2576);
-AT(struct Engine, batchColor, 2584);
-AT(struct Engine, batchSecond, 2592);
-AT(struct Engine, batchDepth, 2600);
-AT(struct Engine, resources, 2608);
-AT(struct Engine, indexed, 2616);
-AT(struct Engine, groupCount, 2624);
-AT(struct Engine, batchView, 2632);
-AT(struct Engine, batchClip, 2656);
-AT(struct Engine, batchViews, 2672);
-AT(struct Engine, batchSamplers, 2800);
-AT(struct Engine, groups, 2928);
-AT(struct Engine, headroom, 3440);
-AT(struct Engine, slots, 3448);
-_Static_assert(sizeof(struct Engine) == 3456, "struct Engine");
+AT(struct Engine, samplers, 416);
+AT(struct Engine, grant, 576);
+AT(struct Engine, limit, 584);
+AT(struct Engine, passFrame, 592);
+AT(struct Engine, passUsed, 600);
+AT(struct Engine, passLimit, 608);
+AT(struct Engine, open, 616);
+AT(struct Engine, buffer, 624);
+AT(struct Engine, bufferLimit, 632);
+AT(struct Engine, sizeAt, 640);
+AT(struct Engine, passHead, 648);
+AT(struct Engine, bytes, 656);
+AT(struct Engine, vertexAt, 664);
+AT(struct Engine, pixelAt, 672);
+AT(struct Engine, group, 680);
+AT(struct Engine, draws, 688);
+AT(struct Engine, quad, 696);
+AT(struct Engine, stages, 888);
+AT(struct Engine, combine, 1944);
+AT(struct Engine, locations, 1952);
+AT(struct Engine, vertexCode, 1968);
+AT(struct Engine, pixelCode, 2084);
+AT(struct Engine, depthFormat, 2176);
+AT(struct Engine, scissor, 2180);
+AT(struct Engine, clip, 2196);
+AT(struct Engine, plainCode, 2212);
+AT(struct Engine, transformCode, 2244);
+AT(struct Engine, plainTransformCode, 2380);
+AT(struct Engine, colorFormat, 2480);
+AT(struct Engine, targetSecond, 2488);
+AT(struct Engine, passSecond, 2496);
+AT(struct Engine, packet, 2504);
+AT(struct Engine, batchPipeline, 2640);
+AT(struct Engine, batchColor, 2648);
+AT(struct Engine, batchSecond, 2656);
+AT(struct Engine, batchDepth, 2664);
+AT(struct Engine, resources, 2672);
+AT(struct Engine, indexed, 2680);
+AT(struct Engine, groupCount, 2688);
+AT(struct Engine, batchView, 2696);
+AT(struct Engine, batchClip, 2720);
+AT(struct Engine, batchViews, 2736);
+AT(struct Engine, batchSamplers, 2896);
+AT(struct Engine, groups, 3056);
+AT(struct Engine, headroom, 3568);
+AT(struct Engine, slots, 3576);
+_Static_assert(sizeof(struct Engine) == 3584, "struct Engine");
 _Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
 _Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");

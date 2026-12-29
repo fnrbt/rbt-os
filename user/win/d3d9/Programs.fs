@@ -173,6 +173,7 @@ let OInputs = 48L
 /// oPos from bit PositionComponents. The first two match OInputs of a ps_2_0 shader.
 [<Literal>]
 let OOutputs = 56L
+/// Shader: declared s registers of its own stage
 [<Literal>]
 let OSamplers = 64L
 /// One more than the highest c register that the shader reads but does not define, or 0 if there
@@ -386,6 +387,10 @@ let inputLimit (version: int64) (kind: int64) : int64 =
     elif kind = 3L then 8L
     else 2L
 
+/// s registers; vs_2_0 has none.
+let samplerLimit (version: int64) : int64 =
+    if isPixel version then 16L elif isModel2 version then 0L else 4L
+
 /// The bit of an input register in OInputs
 let inputBit (version: int64) (kind: int64) (n: int64) : int64 =
     if isPixel version && isModel2 version && kind = 1L then ColorVaryings + n else n
@@ -513,8 +518,10 @@ let checkSource (p: int64) (o: int64) (version: int64) (op: int64) (index: int64
                   (isScalarSource op index && not (isReplicate token))) then
         InvalidCall
     elif index = 1L && (op = 66L || op = 93L || op = 95L) then
-        accept (kind = 10L && not relative && n < 16L && hasBit (o + OSamplers) n &&
-                (not model2 || (token &&& 0xFFF0000L) = 0xE40000L))
+        // Only shader model 3 can swizzle the result, and none can modify the sampler.
+        accept (kind = 10L && not relative && n < samplerLimit version && hasBit (o + OSamplers) n &&
+                not (hasReserved token) && sourceModifier token = 0L &&
+                (not model2 || (token &&& 0xFF0000L) = 0xE40000L))
     // The coefficients of SINCOS have prescribed values, which the renderer does not read. So they
     // do not count as constants that the application must supply.
     elif model2 && op = 37L && index > 0L then
@@ -560,6 +567,8 @@ let checkDestination (o: int64) (version: int64) (op: int64) (token: int64) : in
     // TEXKILL has no result to saturate, and oDepth is its x component.
     elif model2 && (not (validWriteMask2 op mask) || (op = 65L && (token &&& 0x100000L) <> 0L) ||
                     (pixel && kind = 9L && (mask &&& 1L) = 0L)) then InvalidCall
+    // A vertex texture fetch can saturate, but has no shift, partial precision or centroid.
+    elif op = 95L && not pixel && (hasReserved token || (token &&& 0xF600000L) <> 0L) then InvalidCall
     elif op = 94L then accept (kind = 19L && n = 0L && not relative) // SETP writes p0.
     elif op = 46L then accept (kind = 3L && n = 0L && not relative)  // MOVA writes a0.
     elif kind = 0L then accept (n < tempLimit version && not relative)
@@ -713,11 +722,12 @@ let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : i
         elif kind = 10L then
             let texture = (info >>> 27) &&& 15L // 2D, CUBE or VOLUME
             // The other bits of the info token are reserved, and a sampler has no partial write mask.
-            if n >= 16L || texture < 2L || texture > 4L || (info &&& 0x7FFFFFFL) <> 0L ||
+            if n >= samplerLimit version || texture < 2L || texture > 4L || (info &&& 0x7FFFFFFL) <> 0L ||
                (token &&& 0xF0000L) <> 0xF0000L ||
-               (model2 && (not pixel || hasBit (o + OSamplers) n)) then InvalidCall
-            // There is no vertex texture fetch, and the renderer samples only 2D textures.
-            elif not pixel || texture <> 2L then NotAvailable
+               ((model2 || not pixel) && hasBit (o + OSamplers) n) ||
+               (not pixel && (hasReserved token || (token &&& 0xFF00000L) <> 0L)) then InvalidCall
+            // The renderer samples only 2D textures.
+            elif texture <> 2L then NotAvailable
             else
                 setBit (o + OSamplers) n
                 Ok
@@ -1325,7 +1335,7 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 64L vertices
     put out 72L inputs
     put out 80L (p + PLocations)
-    put out 88L (get pixelShader OSamplers)
+    put out 88L (get pixelShader OSamplers ||| (get vertexShader OSamplers <<< 16))
     put out 96L (get vertexShader OConstants)
     put out 104L (get pixelShader OConstants)
     put out 112L (get pixelShader OColors)
