@@ -413,6 +413,8 @@ let private runClient (s: Supervisor) (port: Port) (channel: Wire.Channel<unit>)
         fault
     | Job.Window ->
         let epoch = port.Epoch
+        // While this proc still holds the channel, which runService moves.
+        HvLinkGuest.bindWindow s.Link channel
         runService s Job.Window port.Role (desktopGrants channel companions)
             (awaitDesktop s (fun () -> port.Epoch <> epoch))
     | Job.Render ->

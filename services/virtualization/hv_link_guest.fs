@@ -54,12 +54,26 @@ type private Lane = {
     mutable OfferEnd: int           // cursor after the grant on slot 1
 }
 
+// What our bulk half still holds of the guest's one window. See "window frames".
+type private WindowBase = {
+    mutable Slot: int       // the lane of the Window role; 0 = none, every copy is full
+    mutable Width: int      // of the last Open sent, in pixels
+    mutable Height: int
+    mutable Opening: bool   // that Open awaits its reply
+    mutable Opened: bool
+    mutable Waiting: int    // requests without a reply
+    mutable RequestEnd: int // cursor after the last request
+    mutable Serial: int     // configuration of the frame in the bulk half; -1 = none
+    mutable Accepted: bool  // the provider has accepted that frame
+}
+
 type Link = private {
     Host: bool
     Frames: KPtr[]
     Bulk: KPtr[]            // guest half, then host half; empty without the aperture
     Lanes: Lane[]
     Copies: int[]           // imported buffers: one small per lane, then the large ones
+    Window: WindowBase
     mutable BulkSlot: int   // slot whose record last used our bulk half; 0 = none
     mutable Released: bool  // the shared pages may be gone; only Copies is still used
 }
@@ -187,23 +201,165 @@ let private bulkFree (link: Link) : bool =
         if not lane.Bulk || ended || grantLost link lane then link.BulkSlot <- 0
     link.BulkSlot = 0
 
+// ---- window frames ----------------------------------------------------------------
+// Only this side writes its bulk half, so after a window frame was accepted, its
+// base (the window's own pixels) is still there. If the next bulk snapshot is a
+// frame of the same window, only its damaged pixels and everything behind the
+// base are copied. The peer still takes a complete snapshot and cannot tell.
+// Any doubt means a full copy. A reply only permits reuse; it is never a source
+// of pixels or geometry.
+
+let private forgetBase (w: WindowBase) =
+    w.Serial <- -1
+    w.Accepted <- false
+
+// A damage box packs x0, y0, x1, y1 as unsigned 16-bit words, lowest first.
+let private regionBox (q: Graphics.Regions) (i: int) : int64 =
+    match i with
+    | 0 -> q.A
+    | 1 -> q.B
+    | 2 -> q.C
+    | 3 -> q.D
+    | _ -> q.E
+
+let private corner (box: int64) (i: int) : int = int (box >>> (16 * i)) &&& 65535
+
+// Pixels in the boxes, or 0 if the compositor would refuse them (gpuDecodeDamage).
+let private regionArea (q: Graphics.Regions) (width: int) (height: int) : int =
+    let mutable valid = q.A <> 0L
+    let mutable finished = false
+    let mutable area = 0
+    for i = 0 to 4 do
+        let box = regionBox q i
+        if box = 0L then finished <- true
+        elif valid then
+            let w = corner box 2 - corner box 0
+            let h = corner box 3 - corner box 1
+            valid <- not finished && w > 0 && h > 0 && corner box 2 <= width && corner box 3 <= height
+            if valid then area <- area + w * h
+    if valid then area else 0
+
+// Copy snapshot bytes [first, last) to our bulk half. local maps offset start.
+let private copyToBulk (link: Link) (local: KPtr) (start: int) (first: int) (last: int) =
+    let page = HvLinkAbi.bulkPage link.Host
+    let mutable offset = first
+    while offset < last do
+        let within = offset % HvLinkAbi.pageSize
+        let count = min (HvLinkAbi.pageSize - within) (last - offset)
+        kCopy (kAdd link.Bulk.[page + offset / HvLinkAbi.pageSize] (within * 1<bytes>))
+              (kAdd local ((offset - start) * 1<bytes>)) (count * 1<bytes>)
+        offset <- offset + count
+
+// Copy the boxes, which regionArea has checked, and all bytes behind the base.
+// One buffer lookup per contiguous span, as in copySnapshot.
+let private copyRegions (link: Link) (q: Graphics.Regions) (buffer: int) (bytes: int) : bool =
+    let stride = link.Window.Width * 4
+    let size = stride * link.Window.Height
+    let mutable start = 0
+    let mutable ok = true
+    while ok && start < bytes do
+        let span = min (bytes - start) (bufSpan buffer start)
+        let local = if span <= 0 then kptrNull else bufAtPtr buffer start span
+        if kIsNull local then ok <- false
+        else
+            let stop = start + span
+            for i = 0 to 4 do
+                let box = regionBox q i
+                // The rows of this box that touch the span; none for an unused box.
+                let top = max (corner box 1) (start / stride)
+                let bottom = min (corner box 3) ((stop + stride - 1) / stride)
+                for row = top to bottom - 1 do
+                    let offset = row * stride
+                    copyToBulk link local start (max start (offset + corner box 0 * 4))
+                               (min stop (offset + corner box 2 * 4))
+            copyToBulk link local start (max start size) stop
+            start <- stop
+    ok
+
+// The regions of a frame that holds the whole base of the open window. Such a
+// frame always takes the bulk half: see windowSent.
+let private windowRegions (w: WindowBase) (frame: Wire.Frame) (bytes: int) : Graphics.Regions option =
+    if not w.Opened || bytes < w.Width * w.Height * 4 then None
+    else
+        match Graphics.RequestCodec.tryDecode frame with
+        | Some (Graphics.PresentRegions q) when q.Sid = 0 && q.Serial >= 0 -> Some q
+        | _ -> None
+
+let private reusesBase (w: WindowBase) (q: Graphics.Regions) : bool =
+    let area = if w.Accepted && q.Serial = w.Serial then regionArea q w.Width w.Height else 0
+    area > 0 && area < w.Width * w.Height
+
+// After each request sent on the window's lane. sendSnapshot has already dealt
+// with the base of a frame. The adapter forwards only Open and Destroy without
+// one, and both end the window known so far.
+let private windowSent (w: WindowBase) (lane: Lane) (frame: Wire.Frame) =
+    w.Waiting <- w.Waiting + 1
+    w.RequestEnd <- lane.TxHead
+    if Wire.kind frame = HvLinkAbi.plain then
+        forgetBase w
+        w.Opening <- false
+        w.Opened <- false
+        match Graphics.RequestCodec.tryDecode frame with
+        // The provider's limits. The base must be too large for a lane's window.
+        | Some (Graphics.Open spec) when spec.W >= 1 && spec.W <= 1920 && spec.H >= 1 && spec.H <= 1080 &&
+                                         HvLinkAbi.isBulk (spec.W * spec.H * 4) ->
+            w.Width <- spec.W
+            w.Height <- spec.H
+            w.Opening <- true
+        | _ -> ()
+
+// After each frame received on the window's lane, whose cursors are then fresh.
+// A reply counts only if it can answer nothing but the last request.
+let private windowReceived (w: WindowBase) (lane: Lane) (frame: Wire.Frame) =
+    match EnvWindow.ResponseCodec.tryDecode frame with
+    | Some (EnvWindow.Event _) -> ()
+    | response ->
+        let value =
+            match response with
+            | Some (EnvWindow.Reply value) -> value
+            | _ -> -1
+        let ordered = w.Waiting = 1 && HvLinkAbi.consumed w.RequestEnd lane.TxTail
+        if w.Waiting > 0 then w.Waiting <- w.Waiting - 1
+        if w.Opening then
+            w.Opening <- false
+            w.Opened <- ordered && value = 0
+        if ordered && w.Serial >= 0 && (value = 1 || value = 2) then w.Accepted <- true
+        else forgetBase w
+
 let private sendSnapshot (link: Link) (index: int) (frame: Wire.Frame) (buffer: int) (ticket: int) : int =
     let lane = link.Lanes.[index]
     let bytes = bufLen buffer
     let large = HvLinkAbi.isBulk bytes
     if not (HvLinkAbi.validSnapshotIn (hasBulk link) bytes) then HvLinkAbi.errMessageSize
     elif (if large then not (bulkFree link) else lane.Snapshot) then 0
-    elif not (copySnapshot link lane buffer bytes true) then HvLinkAbi.errFault
     else
-        publish lane frame ticket bytes 0
-        if large then
-            link.BulkSlot <- index + 1
-            lane.Bulk <- true
-            lane.BulkEnd <- lane.TxHead
+        let window = link.Window
+        let ours = window.Slot = index + 1
+        let regions = if ours then windowRegions window frame bytes else None
+        let reuse =
+            match regions with
+            | Some q -> reusesBase window q
+            | None -> false
+        // Before the first byte changes, whichever lane writes.
+        if large || ours then forgetBase window
+        let copied =
+            match regions with
+            | Some q when reuse -> copyRegions link q buffer bytes
+            | _ -> copySnapshot link lane buffer bytes true
+        if not copied then HvLinkAbi.errFault
         else
-            lane.Snapshot <- true
-            lane.SnapshotEnd <- lane.TxHead
-        1
+            publish lane frame ticket bytes 0
+            if large then
+                link.BulkSlot <- index + 1
+                lane.Bulk <- true
+                lane.BulkEnd <- lane.TxHead
+            else
+                lane.Snapshot <- true
+                lane.SnapshotEnd <- lane.TxHead
+            match regions with
+            | Some q -> window.Serial <- q.Serial
+            | None -> ()
+            1
 
 let private freshSlot (link: Link) : int =
     let mutable found = 0
@@ -410,7 +566,11 @@ let private pumpLane (link: Link) (index: int) : bool =
     let author = if lane.State = Bridged && lane.Pin = 0 then endpointSenderForRecv lane.Rx else 0
     let split = reader > 0 && author > 0 && author <> reader
 
-    if lane.State = Bridged && lane.ToLocal.IsNone then lane.ToLocal <- receiveFrame link index false
+    if lane.State = Bridged && lane.ToLocal.IsNone then
+        lane.ToLocal <- receiveFrame link index false
+        match lane.ToLocal with
+        | Some frame when link.Window.Slot = index + 1 -> windowReceived link.Window lane frame
+        | _ -> ()
     if lane.State = Bridged && not split then
         match lane.ToLocal with
         | None -> ()
@@ -440,6 +600,7 @@ let private pumpLane (link: Link) (index: int) : bool =
         | None -> ()
         | Some frame ->
             let sent = sendFrame link index frame
+            if sent = 1 && link.Window.Slot = index + 1 then windowSent link.Window lane frame
             // After a close by the peer, keep draining what it sent before.
             if sent = 1 || sent = HvLinkAbi.errClosed then
                 lane.ToLane <- None
@@ -476,8 +637,11 @@ let internal makeWithBulk (host: bool) (frames: KPtr[]) (bulk: KPtr[]) : Link =
     let lanes = Array.init (frames.Length / HvLinkAbi.lanePages) lane
     if host && bulk.Length <> 0 then
         setControl lanes.[0].Own HvLinkAbi.bulkOffset HvLinkAbi.bulkMagic
+    let window : WindowBase =
+        { Slot = 0; Width = 0; Height = 0; Opening = false; Opened = false
+          Waiting = 0; RequestEnd = 0; Serial = -1; Accepted = false }
     { Host = host; Frames = frames; Bulk = bulk; Lanes = lanes
-      Copies = Array.zeroCreate (lanes.Length + HvLinkAbi.bulkCopies); BulkSlot = 0
+      Copies = Array.zeroCreate (lanes.Length + HvLinkAbi.bulkCopies); Window = window; BulkSlot = 0
       Released = false }
 
 /// A link without the bulk aperture.
@@ -532,6 +696,27 @@ let internal bind (link: Link) (slot: int) (tx: SendEndpoint) (rx: RecvEndpoint)
     let peer = if isDirect link slot then pairPeer tx rx else 0
     if peer > 0 then bridge link.Lanes.[slot - 1] tx rx peer
     peer > 0
+
+/// Guest side: name the granted channel that carries the Window role, so that its
+/// frames may reuse the pixels still in the bulk half. Call it while the caller
+/// holds both halves, before their first use. If no unused lane belongs to exactly
+/// this pair, every snapshot is still copied in full.
+let internal bindWindow (link: Link) (channel: Wire.Channel<unit>) : unit =
+    let struct (tx, rx) = WireIpc.endpoints channel
+    // Both are 0 unless the calling proc holds that half.
+    let request = endpointSendChannel tx
+    let reply = endpointRecvChannel rx
+    let w = link.Window
+    forgetBase w
+    w.Slot <- 0
+    w.Opening <- false
+    w.Opened <- false
+    w.Waiting <- 0
+    if not link.Host && hasBulk link && request <> 0L && reply <> 0L then
+        for i = 0 to link.Lanes.Length - 1 do
+            let lane = link.Lanes.[i]
+            if lane.State = Bridged && lane.Pin = 0 &&
+               int64 lane.RequestCtl = request && int64 lane.ReplyCtl = reply then w.Slot <- i + 1
 
 /// Move bridged frames without blocking. False once slot 1 and every channel
 /// have closed; an unread final frame keeps a direct slot 1 open.
