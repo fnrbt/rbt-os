@@ -479,9 +479,11 @@ type private Open = {
 
 type private Token = { Value: uint64; Rights: uint32; Target: Open; mutable Cleaned: bool }
 
-/// A byte range lock, held or wanted. Its owner is a file object and a key.
+/// A byte range lock, held or wanted. As in NT its owner is a file object, a process
+/// and a key: processes which share a file object do not share its locks.
 type private Range = {
     LockOpen: uint64 // Serial of the file object
+    LockProcess: uint64 // the client's word for it, only compared
     LockParty: uint64
     LockStream: int64
     LockKey: uint32
@@ -1014,7 +1016,8 @@ let private findRelated (b: Binding) (value: uint64) : Result<Open option, uint3
 // ---------------------------------------------------------------------------
 
 let private noRange : Range =
-    { LockOpen = 0UL; LockParty = 0UL; LockStream = 0L; LockKey = 0u; From = 0UL; Span = 0UL; Alone = false }
+    { LockOpen = 0UL; LockProcess = 0UL; LockParty = 0UL; LockStream = 0L; LockKey = 0u
+      From = 0UL; Span = 0UL; Alone = false }
 
 /// Whether a client has as many tickets as it may.
 let private crowded (v: Volume) (party: uint64) : bool =
@@ -1100,11 +1103,15 @@ let private overlaps (a: uint64) (aSpan: uint64) (b: uint64) (bSpan: uint64) : b
 let private meets (a: Range) (b: Range) : bool =
     a.LockStream = b.LockStream && overlaps a.From a.Span b.From b.Span
 
+/// Whether a lock belongs to a file object, as used by one process under one key.
+let private ownedBy (x: Range) (serial: uint64) (user: uint64) (key: uint32) : bool =
+    x.LockOpen = serial && x.LockProcess = user && x.LockKey = key
+
 /// Whether a lock held refuses another. As in NT, an owner may add a shared lock
 /// to its own exclusive one, but nobody an exclusive lock to any other.
 let private bars (held: Range) (want: Range) : bool =
     meets held want &&
-    (want.Alone || (held.Alone && not (held.LockOpen = want.LockOpen && held.LockKey = want.LockKey)))
+    (want.Alone || (held.Alone && not (ownedBy held want.LockOpen want.LockProcess want.LockKey)))
 
 let private anyLock (v: Volume) (test: Range -> bool) : bool =
     let mutable i = 0
@@ -1113,11 +1120,13 @@ let private anyLock (v: Volume) (test: Range -> bool) : bool =
 
 /// Whether a lock may be granted now, before = the number of tickets ahead of it.
 /// It waits its turn behind those which conflict with it, so that a stream of
-/// shared locks cannot starve an exclusive one. A file object with a lock there
-/// already does not queue: those ahead may be waiting for that very lock.
+/// shared locks cannot starve an exclusive one. A process with a lock there already,
+/// by the same file object and any key, does not queue: those ahead may be waiting
+/// for that very lock.
 let private grantable (v: Volume) (want: Range) (before: int) : bool =
     if anyLock v (fun held -> bars held want) then false
-    elif anyLock v (fun held -> held.LockOpen = want.LockOpen && meets held want) then true
+    elif anyLock v (fun held ->
+            held.LockOpen = want.LockOpen && held.LockProcess = want.LockProcess && meets held want) then true
     else
         let mutable i = 0
         while i < before &&
@@ -1134,12 +1143,12 @@ let private serveLocks (v: Volume) (stream: int64) : unit =
             conclude x noReply
 
 /// Refuse a transfer which a lock forbids. A shared lock stops all writes, even
-/// its owner's.
-let private checkLocks (w: Work) (o: Open) (key: uint32) (offset: int64) (count: int64) (write: bool) : unit =
+/// its owner's. Access of the request is the caller's key, and Related its process.
+let private checkLocks (w: Work) (o: Open) (r: Request) (offset: int64) (count: int64) (write: bool) : unit =
     if count > 0L then
         need w (not (anyLock w.Vol (fun held ->
             held.LockStream = o.Stream && overlaps held.From held.Span (uint64 offset) (uint64 count) &&
-            (if held.Alone then held.LockOpen <> o.Serial || held.LockKey <> key else write)))) FileLockConflict
+            (if held.Alone then not (ownedBy held o.Serial r.Related r.Access) else write)))) FileLockConflict
 
 // ---------------------------------------------------------------------------
 // Section pins held
@@ -1824,7 +1833,6 @@ let private fetch (v: Volume) (b: Binding) (o: Open) (r: Request) (check: Work -
                 Size = uint64 size
                 Data = data }))
 
-/// Access is the key of the caller's byte range locks, here and in writeData.
 let private readData (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
     let o = t.Target
     if isFolderOpen o then refuse InvalidDeviceRequest
@@ -1832,7 +1840,7 @@ let private readData (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
     else
         fetch v b o r (fun w ->
             yieldTo w o.Serial (fun x -> x.Lender.Stream = o.Stream && x.Level <> LevelFilter) ToLevelTwo false
-            checkLocks w o r.Access (int64 r.Offset) (int64 r.Length) false)
+            checkLocks w o r (int64 r.Offset) (int64 r.Length) false)
 
 let private writeData (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
     let o = t.Target
@@ -1850,7 +1858,7 @@ let private writeData (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
             if count > 0 then
                 need w (not (streamImaged v o.Stream)) UserMappedFile
                 yieldWrite w o
-                checkLocks w o r.Access offset (int64 count) true
+                checkLocks w o r offset (int64 count) true
             if count > 0 && not (failed w) then
                 take w () (CowFs.writeStream w.Tx o.Stream offset r.Data)
                 touchData w o (offset + int64 count > size)
@@ -2346,7 +2354,7 @@ let private FailImmediately = 1u
 let private Exclusive = 2u
 
 let private wantedRange (o: Open) (r: Request) : Range =
-    { LockOpen = o.Serial; LockParty = o.Party; LockStream = o.Stream; LockKey = r.Access
+    { LockOpen = o.Serial; LockProcess = r.Related; LockParty = o.Party; LockStream = o.Stream; LockKey = r.Access
       From = r.Offset; Span = r.Creation; Alone = hasAny r.Options Exclusive }
 
 /// A status, or 0.
@@ -2391,7 +2399,7 @@ let private unlockRange (v: Volume) (t: Token) (r: Request) : Reply =
         let mutable found = -1
         for i = v.Locks.Count - 1 downto 0 do
             let held = v.Locks.[i]
-            if held.LockOpen = want.LockOpen && held.LockKey = want.LockKey &&
+            if ownedBy held want.LockOpen want.LockProcess want.LockKey &&
                held.From = want.From && held.Span = want.Span &&
                (found < 0 || held.Alone || not v.Locks.[found].Alone) then found <- i
         if found < 0 then refuse RangeNotLocked
@@ -2641,7 +2649,7 @@ let private zeroData (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
             if length > 0L && start < size then
                 need w (not (streamPinned v o.Stream)) UserMappedFile
                 yieldWrite w o
-                checkLocks w o r.Access start length true
+                checkLocks w o r start length true
                 if not (failed w) then take w () (CowFs.zeroRange w.Tx o.Stream start length)
                 touchData w o false
             { noReply with Size = uint64 size }))

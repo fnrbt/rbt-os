@@ -7,7 +7,9 @@
  *
  * The authority owns names, sharing, delete state, attributes and bytes. Each
  * file object has one authority handle, whatever number of NT handles refer to
- * it, and nothing that identifies an NT object or a caller's address is sent.
+ * it, and no address of an NT object or of a caller is sent. Processes can share a
+ * file object, but not its byte range locks. So whatever takes, drops or must heed
+ * those locks also names its process, by id: see cow_owner.
  *
  * A call leases a slot and a range of the window's bulk area, posts a header to
  * the submission ring, and rings the doorbell unless another thread's doorbell
@@ -508,6 +510,22 @@ static NTSTATUS cow_buffer(PIRP irp, ULONG length, PUCHAR *buffer)
     return *buffer ? STATUS_SUCCESS : STATUS_INVALID_USER_BUFFER;
 }
 
+/* The process that a request is made for, without a reference. An IRP names its thread,
+ * whose process counts even while it is attached to another. Without an IRP it is the
+ * current thread. NULL if the IRP has no thread. Only for the dispatching thread. */
+static PEPROCESS cow_requestor(PIRP irp)
+{
+    return irp ? IoGetRequestorProcess(irp) : IoThreadToProcess(PsGetCurrentThread());
+}
+
+/* A process as the owner of byte range locks, for Request.Related. The id comes from
+ * the process object, never from a caller. It isn't used again while a reference to
+ * the process is held, as every COW_WAIT of a lock does. */
+static ULONG64 cow_owner(PEPROCESS process)
+{
+    return process ? (ULONG_PTR)PsGetProcessId(process) : 0;
+}
+
 /* One read or write of file data, in one call and so in one transaction: all of a
  * write is committed, or none of it. A write's data is resident memory. `access` is the
  * kind of pin for a paging read, and otherwise the key of the caller's byte range locks.
@@ -528,6 +546,8 @@ static NTSTATUS cow_transact_leased(const COW_OPEN *open, PIRP irp, BOOLEAN endi
 
     cow_request(&head, op, open);
     head.Request.Access = access;
+    /* Paging heeds no locks, and so has no owner. */
+    if (op == CowRead || op == CowWrite) head.Request.Related = cow_owner(cow_requestor(irp));
     if (!append) head.Request.Offset = offset;
     if (write) {
         head.Request.DataBytes = length;

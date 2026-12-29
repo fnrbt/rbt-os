@@ -11,8 +11,10 @@
  * There is no thread of our own. While nothing is pended, no timer is set and no
  * work is queued, so nothing here can hold up the guest's shutdown.
  *
- * The authority knows a file object, but not which process is using it. The locks
- * granted here are therefore also listed here, with their owners. */
+ * A lock belongs to a process, a file object and a key. The authority can release only
+ * one lock at a time, and is not told when a process closes its last handle to a file
+ * object that others still use. The locks granted here are therefore also listed here,
+ * with their owners. */
 
 enum {
     CowControlLock = 19,
@@ -80,7 +82,8 @@ typedef struct {
     PUCHAR Data;        /* The payload. The IRP owns it if it is Buffer. */
     ULONG Capacity;
 
-    PEPROCESS Process;  /* Lock: only compared. Last close unlocks all of it. */
+    PEPROCESS Process;  /* Lock: its owner, or NULL. The reference, which cow_wait_free
+                         * drops, keeps its id from being given to another process. */
     ULONG64 Start, Length;
     ULONG Key;
     BOOLEAN Exclusive;
@@ -157,8 +160,10 @@ static COW_WAIT *cow_wait(const COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION sta
     return wait;
 }
 
+/* At PASSIVE_LEVEL and without cow_control_lock: this can be a process's last reference. */
 static VOID cow_wait_free(COW_WAIT *wait)
 {
+    if (wait->Process) ObDereferenceObject(wait->Process);
     if (wait->Data && wait->Data != wait->Buffer) ExFreePoolWithTag(wait->Data, COW_TAG);
     ExFreePoolWithTag(wait, COW_TAG);
 }
@@ -253,6 +258,8 @@ static NTSTATUS cow_unlock(const COW_WAIT *lock)
 {
     COW_HEAD head;
     cow_control_begin(&head, CowControlUnlock, lock->Handle, lock->Volume);
+    /* The worker may be running this, so not the current process. */
+    head.Request.Related = cow_owner(lock->Process);
     head.Request.Offset = lock->Start;
     head.Request.Creation = lock->Length;
     head.Request.Access = lock->Key;
@@ -500,7 +507,7 @@ static COW_WAIT *cow_take_lock(PFILE_OBJECT file, PEPROCESS process, const ULONG
 static NTSTATUS cow_lock_control(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
 {
     PFILE_OBJECT file = stack->FileObject;
-    PEPROCESS process = IoGetRequestorProcess(irp);
+    PEPROCESS process = cow_requestor(irp);
     ULONG key = stack->Parameters.LockControl.Key;
     ULONG64 start = stack->Parameters.LockControl.ByteOffset.QuadPart, length;
     NTSTATUS status;
@@ -516,12 +523,14 @@ static NTSTATUS cow_lock_control(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION st
         if (length && start + (length - 1) < start) return STATUS_INVALID_LOCK_RANGE;
         lock = cow_wait(open, irp, stack, CowControlLock);
         if (!lock) return STATUS_INSUFFICIENT_RESOURCES;
+        if (process) ObReferenceObject(process);
         lock->Process = process;
         lock->Start = start;
         lock->Length = length;
         lock->Key = key;
         lock->Exclusive = (stack->Flags & SL_EXCLUSIVE_LOCK) != 0;
         cow_control_begin(&head, CowControlLock, open->Handle, open->Volume);
+        head.Request.Related = cow_owner(process);
         head.Request.Offset = start;
         head.Request.Creation = length;
         head.Request.Access = key;
@@ -764,6 +773,7 @@ static NTSTATUS cow_zero(COW_OPEN *open, PIRP irp, PIO_STACK_LOCATION stack)
         range[0].QuadPart < 0 || range[1].QuadPart < range[0].QuadPart) return STATUS_INVALID_PARAMETER;
     if (range[0].QuadPart == range[1].QuadPart) return STATUS_SUCCESS;
     cow_control_begin(&head, CowControlZero, open->Handle, open->Volume);
+    head.Request.Related = cow_owner(cow_requestor(irp));
     head.Request.Offset = range[0].QuadPart;
     head.Request.Creation = range[1].QuadPart - range[0].QuadPart;
     NTSTATUS status = cow_exchange(&head, NULL);

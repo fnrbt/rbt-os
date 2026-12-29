@@ -1591,6 +1591,71 @@ let ringEnd () =
         consumeRefused "ended before dispatch" volumeDismounted ring
         expectFile "ended before dispatch" client handle [| 1uy |])
 
+/// Two processes with one file object. The process id in Related must reach the
+/// service whole, on both transports, for every call which locks concern.
+let processLocks () =
+    withVolume "process locks" (fun _ client ->
+        let opUnlock, opPoll, opZero = 20u, 24u, 30u
+        let rangeNotLocked = 0xC000007Eu
+        let ring = newRing 131072 [| client |]
+        let contents = pattern 63 64
+        let handle = openFile "process locks" client "\\locked" fileCreated
+        write "process locks" client handle 0 contents
+
+        // Creation, at 56, is the length of a range.
+        let ranged op (length: uint32) (r: Request) = { r with Op = op }, [ 56, length ]
+        let lock options = ranged opLock 8u { request opLock handle with Options = options }
+        let unlock = ranged opUnlock 8u (request opUnlock handle)
+        let zero = ranged opZero 1u (request opZero handle)
+        let read = readRequest handle 0 8, []
+        let overwrite = writeRequest handle 0 [| contents.[0] |], []
+
+        let byFrame name (r: Request) (fields: (int * uint32) list) : uint32 * uint64 * byte[] =
+            let frame = patched fields r
+            let reply = transact name client frame
+            reply.Status, get64 frame 24, reply.Data
+        let byRing name (r: Request) (fields: (int * uint32) list) : uint32 * uint64 * byte[] =
+            // Where the completion will be, which has the ticket.
+            let at = completeRingAt + int (ring.Head % ringEntries) * payloadStart
+            submitPatched fields ring 0u bulkStart 1024 r
+            ringUp name ring
+            let reply = consume name ring
+            reply.Status, get64 ring.Memory (at + 24), reply.Data
+
+        for transport, call in [ "frame", byFrame; "ring", byRing ] do
+            let ask what (user: uint64) (r: Request, fields: (int * uint32) list) =
+                call (sprintf "%s, %s" transport what) { r with Related = user } fields
+            let expect what (status: uint32) user r =
+                let (found, _, _) = ask what user r
+                equal (sprintf "%s, %s, status" transport what) status found
+            // Each differs from the owner in one half only.
+            let owner = 0x0000000100001234UL
+            let others = [ 0x0000000100005678UL; 0x0000000200001234UL; 0UL ]
+            expect "lock" 0u owner (lock 3u)
+            for other in others do
+                expect "other reads" lockConflict other read
+                expect "other writes" lockConflict other overwrite
+                expect "other zeroes" lockConflict other zero
+                expect "other unlocks" rangeNotLocked other unlock
+            let (status, _, data) = ask "owner reads" owner read
+            equal (transport + ", owner reads, status") 0u status
+            equalBytes (transport + ", owner reads") (Array.sub contents 0 8) data
+            expect "owner zeroes" 0u owner zero
+            expect "owner writes" 0u owner overwrite
+
+            // Handed over to another process by the same handle. Related of the poll is
+            // the ticket.
+            let next = others.Head
+            let (status, ticket, _) = ask "wait" next (lock 2u)
+            equal (transport + ", wait, status") 0x103u status
+            expect "poll" 0x103u ticket (request opPoll handle, [])
+            expect "owner unlocks" 0u owner unlock
+            expect "handed over" 0u ticket (request opPoll handle, [])
+            expect "old owner reads" lockConflict owner read
+            expect "new owner reads" 0u next read
+            expect "new owner unlocks" 0u next unlock
+            expectFile transport client handle contents)
+
 /// The consumer's own throughput over a RAM disk. It asserts bytes and calls, never
 /// times. A native guest hands off once for each serve call counted here.
 let ringBenchmark () =
@@ -1652,6 +1717,7 @@ run "malformed ring calls" ringMalformed
 run "ring and disk quotas" ringQuotas
 run "ring volumes are isolated and revocable" ringVolumes
 run "ring service ends before and between calls" ringEnd
+run "locks of processes sharing a file object" processLocks
 run "ring benchmark" ringBenchmark
 
 printfn "nt file wire: all PASS"

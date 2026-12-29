@@ -345,6 +345,105 @@ let waitingLocks () =
     tryLock a h 0u exclusive 0UL 4UL |> ok "nobody else took it"
     drop a h
 
+/// Two processes with one file object, as after DuplicateHandle or inheritance. A
+/// process is named in Related, whichever handle it uses.
+let processLocks () =
+    let _, volume = fresh ()
+    let a = full volume 1UL
+    let original = pattern 3 100
+    put a "f" original
+    let access = readData ||| writeData
+    let h = hold a "f" access
+    let copy = (send a { req opDuplicate with Handle = h } |> good "duplicate").Handle
+    let owner, other = 0x1234UL, 0x5678UL
+    let by user (r: Request) : Reply = send a { r with Related = user }
+    let range op handle key options start length : Request =
+        { req op with Handle = handle; Access = key; Options = options; Offset = start; Creation = length }
+    let take user handle key kind start length = by user (range opLock handle key (kind ||| failNow) start length)
+    let wait user handle key kind start length = by user (range opLock handle key kind start length)
+    let release user handle key start length = by user (range opUnlock handle key 0u start length)
+    let read user handle key start count =
+        by user { req opRead with Handle = handle; Access = key; Offset = start; Length = count }
+    let write user handle key start data =
+        by user { req opWrite with Handle = handle; Access = key; Offset = start; Data = data }
+    let zeroBy user handle start length = by user (range opZero handle 0u 0u start length)
+
+    // The process counts, and not the handle. An unnamed one is no exception.
+    take owner h 0u exclusive 10UL 10UL |> ok "exclusive"
+    for what, user in [ "other process", other; "unnamed process", 0UL ] do
+        for handle in [ h; copy ] do
+            for start, count in [ 10UL, 1; 19UL, 1; 0UL, 100 ] do
+                status (what + " reads") fileLockConflict (read user handle 0u start count)
+                status (what + " writes") fileLockConflict (write user handle 0u start (Array.zeroCreate count))
+                status (what + " zeroes") fileLockConflict (zeroBy user handle start (uint64 count))
+            for kind in [ shared; exclusive ] do
+                status (what + " locks") lockNotGranted (take user handle 0u kind 19UL 5UL)
+            status (what + " unlocks") rangeNotLocked (release user handle 0u 10UL 10UL)
+            sameBytes (what + " reads beside") (Array.take 10 original) (read user handle 0u 0UL 10 |> good what).Data
+    for handle in [ h; copy ] do
+        status "the owner's other key" fileLockConflict (read owner handle 1u 10UL 1)
+        sameBytes "refusals changed nothing" original (read owner handle 0u 0UL 100 |> good "owner reads").Data
+        write owner handle 0u 10UL (Array.sub original 10 10) |> ok "owner writes"
+    zeroBy owner copy 10UL 2UL |> ok "owner zeroes"
+    write owner h 0u 10UL (Array.sub original 10 2) |> ok "owner restores"
+
+    // Only the owner may lay a shared lock over its exclusive one. The exclusive one
+    // goes first, and what is left admits every reader and no writer.
+    take owner copy 0u shared 10UL 10UL |> ok "layered"
+    status "layered by the other process" lockNotGranted (take other h 0u shared 10UL 10UL)
+    release owner h 0u 10UL 10UL |> ok "unlock the exclusive one"
+    sameBytes "read under the shared one" original (read other h 0u 0UL 100 |> good "shared").Data
+    for user in [ owner; other ] do
+        status "write under the shared one" fileLockConflict (write user h 0u 10UL [| 0uy |])
+        status "zero under the shared one" fileLockConflict (zeroBy user h 10UL 1UL)
+
+    // Equal locks of two processes are told apart when released.
+    take other h 0u shared 10UL 10UL |> ok "both share"
+    release owner h 0u 10UL 10UL |> ok "owner unlocks"
+    status "owner unlocks twice" rangeNotLocked (release owner h 0u 10UL 10UL)
+    status "the other lock stays" fileLockConflict (write owner h 0u 10UL [| 0uy |])
+    release other copy 0u 10UL 10UL |> ok "other unlocks"
+
+    // A lock which had to wait belongs to the process that asked, whoever polls.
+    take owner h 0u exclusive 0UL 4UL |> ok "lock"
+    let id = wait other h 0u exclusive 0UL 4UL |> ticket "other waits"
+    waiting "other" a h id
+    status "waiting is not owning" rangeNotLocked (release other h 0u 0UL 4UL)
+    release owner h 0u 0UL 4UL |> ok "hand over"
+    completed "handed over" a copy id |> ok "handed over"
+    status "the old owner reads" fileLockConflict (read owner h 0u 0UL 1)
+    status "the old owner unlocks" rangeNotLocked (release owner h 0u 0UL 4UL)
+    read other h 0u 0UL 1 |> ok "the new owner reads"
+    release other h 0u 0UL 4UL |> ok "the new owner unlocks"
+
+    // A holder goes ahead of a waiter, or it could wait for itself. A process which
+    // only shares its file object takes its turn.
+    let hb = hold a "f" access
+    take owner h 0u shared 0UL 4UL |> ok "holder"
+    let first = by other (range opLock hb 0u exclusive 0UL 4UL) |> ticket "exclusive waiter"
+    let second = wait other h 0u shared 0UL 4UL |> ticket "shared waiter"
+    wait owner h 0u shared 0UL 4UL |> ok "the holder does not queue"
+    cancel "cancelled waiter" a h second
+    for _ in 1 .. 2 do release owner h 0u 0UL 4UL |> ok "holder unlocks"
+    completed "exclusive waiter" a hb first |> ok "exclusive waiter"
+    release other hb 0u 0UL 4UL |> ok "waiter unlocks"
+    take owner h 0u exclusive 0UL 4UL |> ok "the cancelled waiter got nothing"
+
+    // Paging heeds no lock, whoever asks. The last cleanup drops every process's.
+    take other h 0u exclusive 50UL 4UL |> ok "second owner"
+    send a { req opPin with Handle = h; Access = 1u } |> ok "pin"
+    let out : Request = { req opPageOut with Handle = h; Access = 1u; Data = original }
+    let back : Request = { req opPageIn with Handle = h; Access = 1u; Length = 100 }
+    for user in [ 0UL; owner; other ] do
+        by user out |> ok "page out"
+        sameBytes "page in" original (by user back |> good "page in").Data
+    drop a copy
+    status "a lock outlives a duplicate" fileLockConflict (read owner hb 0u 50UL 1)
+    cleanup a h
+    sameBytes "cleanup drops all" original (read 0UL hb 0u 0UL 100 |> good "after cleanup").Data
+    close a h
+    drop a hb
+
 // ---- Change notification ----
 
 let added, removed, modified, renamedOld, renamedNew = 1u, 2u, 3u, 4u, 5u
@@ -1263,6 +1362,7 @@ let quiescence () =
 for name, test in
     [ "range locks", rangeLocks
       "waiting locks", waitingLocks
+      "locks of processes sharing a file object", processLocks
       "notification", notification
       "notification overflow", notifyOverflow
       "oplocks", oplocks

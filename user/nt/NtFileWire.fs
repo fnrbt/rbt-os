@@ -33,11 +33,18 @@ module NtFileWire
 // 43 up to 1 MiB. The request of any other call has at most 64 KiB of payload. A Length
 // above what the call can carry is cut to that.
 //
+// For ops 3, 4, 19, 20 and 30, which take, drop or heed byte range locks, Access is the
+// key and Related the id of the process that asks, or 0 if there is none to name. The
+// two and the file object behind Handle are the owner of a lock. The executive gets the
+// id from its own process object, and keeps it from being reused while such a lock is
+// held or waited for. The service only compares it. For ops 24 and 25 Related is a
+// ticket, and for the others which use it a handle.
+//
 // Each call is one request to NtFileService, and at most one transaction. A write is
 // committed as a whole or, whatever the error, not at all. A read which meets the end
 // of the file is short.
 //
-// Each Volume is a client of its own at the service. A Handle or Related from one means
+// Each Volume is a client of its own at the service. A handle or ticket from one means
 // nothing in another, even where all of them are parts of one CowFs volume.
 
 [<Literal>]
