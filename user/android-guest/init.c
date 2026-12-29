@@ -8,11 +8,14 @@
  * requirement is reported on the console and powers the VM off.
  *
  * Build: cc -std=c11 -O2 -Wall -Wextra -Werror -static init.c -o init
+ * Add -DRBT_VIRGL=1 (x86_64 only) for a VM with an accelerated virtio-gpu.
  */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+
+#include "boot.h"
 
 #include <elf.h>
 #include <errno.h>
@@ -26,14 +29,10 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
-#include <sys/reboot.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <termios.h>
-#include <time.h>
 #include <unistd.h>
 
 #if defined(__x86_64__)
@@ -44,93 +43,12 @@
 #error "unsupported guest architecture"
 #endif
 
-#define HOST_ID          5900  /* waydroid.host.uid / waydroid.host.gid */
 #define AID_SYSTEM       1000
-#define DEVICE_WAIT_MS   10000
+#define AID_GRAPHICS     1003
 #define SHIM_WAIT_MS     5000
 
 #define SHIM_PATH        "/run/rbt_wl_shim"
 #define WAYLAND_SOCKET   "/run/xdg/wayland-0"
-
-#define NO_SUID_DEV      (MS_NOSUID | MS_NODEV)
-#define NO_SUID_DEV_EXEC (MS_NOSUID | MS_NODEV | MS_NOEXEC)
-
-/* Exceptional diagnostics only: normal startup records must use GATE. */
-#define LOG(...) ((void)dprintf(STDERR_FILENO, "rbt-android: " __VA_ARGS__))
-
-/* err is an errno value, or 0 when an input is present but unacceptable. */
-static _Noreturn void die(const char *op, const char *what, int err) {
-    LOG("FATAL: %s %s: %s\n", op, what, err ? strerror(err) : "invalid");
-    (void)tcdrain(STDERR_FILENO);
-    sync();
-    (void)reboot(RB_POWER_OFF);
-    for (;;) {
-        (void)pause();
-    }
-}
-
-static long long now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        die("clock", "monotonic", errno);
-    }
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-/*
- * All normal startup records go through printk, one write(2) per record, because
- * direct console writes interleave with kernel messages on the UART and can
- * split an adjacent gate. /dev/kmsg is rate-limited per open file (10 records
- * per burst); a boot writes at most 7 here, including the native bridge record.
- */
-static int gate_fd = -1;
-
-static void open_gates(void) {
-    gate_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
-    if (gate_fd < 0) {
-        die("open", "/dev/kmsg", errno);
-    }
-}
-
-static void write_gate(const char *record, size_t len) {
-    ssize_t n = write(gate_fd, record, len);
-    if (n != (ssize_t)len) {
-        die("write", "/dev/kmsg", n < 0 ? errno : EIO);
-    }
-}
-
-/* text must be a string literal; <4> is KERN_WARNING. */
-#define GATE(text) \
-    write_gate("<4>rbt-android: " text "\n", \
-               sizeof("<4>rbt-android: " text "\n") - 1)
-
-/* Require a real object of the given S_IFMT type, never a symlink. */
-static struct stat need(const char *path, mode_t type) {
-    struct stat st;
-    if (lstat(path, &st) != 0) {
-        die("require", path, errno);
-    }
-    if ((st.st_mode & S_IFMT) != type) {
-        die("file type", path, 0);
-    }
-    return st;
-}
-
-static void own(const char *path, mode_t mode, uid_t uid, gid_t gid) {
-    if (chown(path, uid, gid) != 0) {
-        die("chown", path, errno);
-    }
-    if (chmod(path, mode) != 0) {
-        die("chmod", path, errno);
-    }
-}
-
-static void make_dir(const char *path, mode_t mode) {
-    if (mkdir(path, mode) != 0 && errno != EEXIST) {
-        die("mkdir", path, errno);
-    }
-    (void)need(path, S_IFDIR);
-}
 
 static void make_file(const char *path, mode_t mode) {
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
@@ -138,24 +56,6 @@ static void make_file(const char *path, mode_t mode) {
         die("create", path, errno);
     }
     close(fd);
-}
-
-/*
- * Until switch_root, an absolute symlink in an image would resolve against the
- * initramfs, so a mount target must never itself be a symlink.
- */
-static void do_mount(const char *src, const char *dst, const char *type,
-                     unsigned long flags, const char *data) {
-    struct stat st;
-    if (lstat(dst, &st) != 0) {
-        die("mountpoint", dst, errno);
-    }
-    if (S_ISLNK(st.st_mode)) {
-        die("mountpoint is a symlink", dst, 0);
-    }
-    if (mount(src, dst, type, flags, data) != 0) {
-        die("mount", dst, errno);
-    }
 }
 
 /* The remount replaces the per-mount flags inherited from the source. */
@@ -168,80 +68,6 @@ static void detach(const char *path) {
     if (umount2(path, MNT_DETACH) != 0) {
         die("detach", path, errno);
     }
-}
-
-static void setup_console(void) {
-    int fd;
-    int i;
-
-    do_mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC,
-             "mode=0755");
-    fd = open("/dev/console", O_RDWR | O_NOCTTY);
-    if (fd < 0) {
-        die("open", "/dev/console", errno);
-    }
-    for (i = 0; i <= 2; i++) {
-        if (dup2(fd, i) < 0) {
-            die("dup2", "/dev/console", errno);
-        }
-    }
-    if (fd > 2) {
-        close(fd);
-    }
-}
-
-/*
- * The explicit dependency order mirrors scripts/waydroid_kernel.py. Android
- * netd requires NETLINK_NETFILTER (nfnetlink, nfnetlink_log) for its local
- * diagnostics even though this VM has no network interface.
- */
-static void load_modules(void) {
-    static const char *const modules[] = {
-        "/modules/00-vsock.ko",
-        "/modules/01-vmw_vsock_virtio_transport_common.ko",
-        "/modules/02-vmw_vsock_virtio_transport.ko",
-        "/modules/03-binder_linux.ko",
-        "/modules/04-overlay.ko",
-        "/modules/05-nfnetlink.ko",
-        "/modules/06-nfnetlink_log.ko",
-    };
-    const int count = (int)(sizeof(modules) / sizeof(modules[0]));
-    _Static_assert(sizeof(modules) / sizeof(modules[0]) == 7,
-                   "update the modules loaded gate");
-    int i;
-
-    for (i = 0; i < count; i++) {
-        const char *path = modules[i];
-        int fd;
-
-        (void)need(path, S_IFREG);
-        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) {
-            die("open", path, errno);
-        }
-        if (syscall(SYS_finit_module, fd, "", 0) != 0) {
-            die("finit_module", path, errno);
-        }
-        close(fd);
-    }
-    GATE("modules loaded: 7");
-}
-
-static void wait_device(const char *path, mode_t type) {
-    const struct timespec delay = { .tv_sec = 0, .tv_nsec = 20 * 1000000L };
-    long long deadline = now_ms() + DEVICE_WAIT_MS;
-    struct stat st;
-
-    while (lstat(path, &st) != 0) {
-        if (errno != ENOENT) {
-            die("wait", path, errno);
-        }
-        if (now_ms() >= deadline) {
-            die("wait", path, ETIMEDOUT);
-        }
-        (void)nanosleep(&delay, NULL);
-    }
-    (void)need(path, type);
 }
 
 /* Autoclear releases the loop device with its last user, i.e. the mount. */
@@ -470,6 +296,10 @@ static void setup_dev(void) {
      */
     setup_sw_sync();
     setup_binder();
+#ifdef RBT_VIRGL
+    /* Mode and owner match the stock SDK 33 ueventd.rc render node rule. */
+    expose_render_node(0666, 0, AID_GRAPHICS);
+#endif
 }
 
 static void setup_filesystems(void) {
@@ -546,7 +376,11 @@ static void switch_root(void) {
 /* Child side: must never return, and must never power off the VM itself. */
 static _Noreturn void exec_shim(int ready_fd) {
     char *const argv[] = { "rbt_wl_shim", "--listen", WAYLAND_SOCKET,
-                           "--ready-stdout", NULL };
+                           "--ready-stdout",
+#ifdef RBT_VIRGL
+                           "--virgl",
+#endif
+                           NULL };
     char *const envp[] = { NULL };
     int null_fd;
 

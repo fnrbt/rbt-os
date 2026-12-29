@@ -1,0 +1,49 @@
+# Pure checks for the accelerated profile, sourced by app and test-virgl.sh.
+# POSIX sh only. Subshell bodies keep variables out of the caller.
+
+# virgl_renderer <line>: true only for Mesa's virgl driver, given SurfaceFlinger's
+# "GLES: vendor, renderer, version" line. The host GPU description is optional.
+virgl_renderer() (
+    [ $# = 1 ] || exit 1
+    case $1 in
+        *'
+'*) exit 1 ;;
+        *'), '*'), '*) exit 1 ;;    # an extra field after the description
+    esac
+    lower=$(printf '%s\n' "$1" | LC_ALL=C tr 'A-Z' 'a-z') || exit 1
+    case $lower in
+        ''|*llvmpipe*|*softpipe*|*swrast*|*swiftshader*|*angle*|*lavapipe*|*software*|*zink*)
+            exit 1 ;;
+    esac
+    printf '%s\n' "$1" | LC_ALL=C grep -q -E \
+        '^GLES: Mesa, virgl( \([!-~][ -~]*\))?, OpenGL ES [23]\.[0-9] Mesa [0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?( \(git-[0-9a-f]+\))?$'
+)
+
+# virgl_frames <pid> <package>: reads only the header, Pipeline and Total frames
+# lines of dumpsys gfxinfo on stdin. Prints the first positive frame count; any
+# other line, process or pipeline fails.
+virgl_frames() (
+    [ $# = 2 ] || exit 1
+    case $1 in ''|0*|*[!0-9]*) exit 1 ;; esac
+    case $2 in ''|*[!A-Za-z0-9._]*) exit 1 ;; esac
+    header= pipeline= frames=
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+            "** Graphics info for pid $1 [$2] **")
+                [ -z "$header" ] || exit 1
+                header=1 ;;
+            'Pipeline=Skia (OpenGL)')
+                [ -n "$header" ] || exit 1
+                pipeline=1 ;;
+            'Total frames rendered: '*)
+                [ -n "$header" ] || exit 1
+                count=${line#'Total frames rendered: '}
+                # At most 9 digits: mksh integers are 32-bit.
+                case $count in ''|0?*|*[!0-9]*|??????????*) exit 1 ;; esac
+                [ "$count" = 0 ] || frames=${frames:-$count} ;;
+            *) exit 1 ;;
+        esac
+    done
+    [ -n "$pipeline" ] && [ -n "$frames" ] || exit 1
+    printf '%s\n' "$frames"
+)

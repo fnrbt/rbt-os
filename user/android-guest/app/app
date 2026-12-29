@@ -8,6 +8,8 @@ set -uf
 NL=$'\n'
 IFS=$NL                 # unquoted expansions split into lines only
 APK=/run/rbt/app.apk
+VIRGL_CHECK=/run/rbt/virgl-check    # only in the accelerated image
+RENDER_NODE=/dev/dri/renderD128
 DEADLINE=165            # report before init's 180 s kill
 
 emit() {
@@ -211,6 +213,51 @@ check_isolation() {
     case $console in ''|stopped) ;; *) return 1 ;; esac
     out=$(pidof adbd) || rc=$?
     [ $rc = 1 ] && [ -z "$out" ] && [ "$(getprop ro.debuggable)" = 0 ]
+}
+
+# Sets accel=1 for the accelerated Calculator image, 0 for a software image.
+# Fails if the image is only partly one or the other.
+check_virgl_profile() {
+    local marker=$(getprop ro.rbt.virgl)
+    accel=0
+    if [ -z "$marker" ]; then
+        [ ! -e "$VIRGL_CHECK" ] && [ ! -L "$VIRGL_CHECK" ]
+        return
+    fi
+    [ "$marker" = 1 ] &&
+    [ -f "$VIRGL_CHECK" ] && [ ! -L "$VIRGL_CHECK" ] && [ -r "$VIRGL_CHECK" ] &&
+    [ ! -e "$APK" ] && [ ! -L "$APK" ] &&
+    [ "$(getprop ro.product.cpu.abi)" = x86_64 ] &&
+    [ "$(getprop ro.hardware.gralloc)" = minigbm_gbm_mesa ] &&
+    [ "$(getprop gralloc.gbm.device)" = "$RENDER_NODE" ] &&
+    [ -c "$RENDER_NODE" ] && [ ! -L "$RENDER_NODE" ] &&
+    [ "$(getprop ro.hardware.egl)" = mesa ] &&
+    [ -z "$(getprop ro.hardware.vulkan)" ] || return 1
+    accel=1
+}
+
+# Sets frames once HWUI reports that this process has drawn with SkiaGL.
+virgl_drawn() {
+    frames=$(set -o pipefail
+        run 5 dumpsys gfxinfo "$pid" |
+        grep -E '^(\*\* Graphics info for pid |Pipeline=|Total frames rendered:)' |
+        virgl_frames "$pid" "$package")
+}
+
+# The app process itself has Mesa's drivers mapped and the render node open.
+virgl_process() {
+    grep -q -E ' /vendor/lib64/egl/libEGL_mesa\.so$' "/proc/$pid/maps" 2> /dev/null &&
+    grep -q -E ' /vendor/lib64/libgallium_dri\.so$' "/proc/$pid/maps" 2> /dev/null &&
+    run 5 ls -l "/proc/$pid/fd" | grep -q -E " -> $RENDER_NODE\$"
+}
+
+# Shows that the app drew through Mesa, not that the host GPU completed the work.
+verify_virgl() {
+    local first=$pid
+    wait_for virgl-draw 15 virgl_drawn
+    virgl_process || fail virgl-process
+    app_resumed && [ "$pid" = "$first" ] || fail virgl-app
+    emit "virgl verified package=$package pid=$pid node=${RENDER_NODE##*/} pipeline=SkiaGL frames=$frames"
 }
 
 # late_log <logcat args...>: bounded, sanitized log lines.
@@ -464,6 +511,12 @@ renderer=$(gles_renderer)
 [ -z "$renderer" ] || emit "renderer ${renderer:0:164}"
 check_isolation || fail isolation
 
+check_virgl_profile || fail virgl-profile
+if [ $accel = 1 ]; then
+    . /run/rbt/virgl-check || fail virgl-profile
+    virgl_renderer "$renderer" || fail virgl-renderer
+fi
+
 if [ -e "$APK" ] || [ -L "$APK" ]; then
     probe=1
     package=org.rbt.abi
@@ -489,6 +542,7 @@ setprop waydroid.active_apps "$package"
 
 start_app || fail start
 wait_for resumed 30 app_resumed
+[ $accel = 0 ] || verify_virgl
 check_isolation || fail isolation
 emit "isolated adbd=${adbd:-absent} adbd_pid=none console=${console:-absent} debuggable=0"
 emit "resumed package=$package uid=$uid pid=$pid activity=$component"

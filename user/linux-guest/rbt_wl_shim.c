@@ -5,6 +5,10 @@
  * Pure dumb transport: zero compositor / window-manager policy inside the guest.
  * Forwards raw Wayland wire bytes as RBT_WL_FRAME_WIRE and mirrors wl_shm pool
  * lifecycle + dirty/chunked (<= 64 KiB) pixel bytes as RBT_WL_FRAME_SHM_*.
+ *
+ * --virgl additionally accepts linux-dmabuf buffers backed by this guest's own
+ * virtio-gpu device: params.add is forwarded with the resource ID in place of
+ * its fd, and their pixels are never read here.
  */
 
 #define _GNU_SOURCE
@@ -21,10 +25,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
 
@@ -39,6 +47,7 @@
 #define WL_DISPLAY_ID                 1u
 #define WL_DISPLAY_OP_SYNC            0u
 #define WL_DISPLAY_OP_GET_REGISTRY    1u
+#define WL_DISPLAY_EV_DELETE_ID       1u
 
 #define WL_REGISTRY_OP_BIND           0u
 
@@ -164,6 +173,7 @@ typedef struct rbt_wl_conn {
     uint8_t       *wire_buf;
     size_t         wire_len;
     size_t         wire_cap;
+    struct rbt_wl_dma *dma; /* NULL unless --virgl */
 #ifdef RBT_WL_PASTE
     struct rbt_wl_paste *paste; /* NULL unless this connection opted in */
 #endif
@@ -839,6 +849,625 @@ static int rbt_wl_send_xkb_keymap(int client_fd, uint32_t kbd_id) {
     return 0;
 }
 
+/* ---------- Opt-in dma-buf transport (--virgl) ---------- */
+
+#define RBT_WL_DMA_NODE        "/dev/dri/renderD128"
+#define RBT_WL_DMA_MAX_OBJS    512u /* each holds at most one fd */
+#define RBT_WL_DMA_MAX_WIDTH   1280u
+#define RBT_WL_DMA_MAX_HEIGHT  800u
+#define RBT_WL_DMA_SYNC_MS     2000
+#define RBT_WL_DMA_MAX_EINTR   8u
+#define RBT_WL_DMA_FS_MAGIC    0x444D4142u /* DMA_BUF_MAGIC, linux/magic.h */
+#define RBT_WL_DMA_FMT_AB24    0x34324241u
+#define RBT_WL_DMA_FMT_XB24    0x34324258u
+#define RBT_WL_DMA_MOD_HI      0x00FFFFFFu /* DRM_FORMAT_MOD_INVALID */
+#define RBT_WL_DMA_MOD_LO      0xFFFFFFFFu
+#define RBT_WL_DMA_ADD_SIZE    28u /* params.add from the client */
+#define RBT_WL_DMA_ADD_OUT     32u /* params.add to the host */
+#define RBT_WL_SERVER_ID_FIRST 0xFF000000u
+#define RBT_WL_DMA_STALE       UINT32_MAX /* never a client's object ID */
+
+/* Local copies of the drm.h and virtgpu_drm.h ABI, so no libdrm is needed. */
+struct rbt_drm_version {
+    int32_t  ver_major;
+    int32_t  ver_minor;
+    int32_t  ver_patch;
+    uint32_t pad;
+    uint64_t name_len;
+    uint64_t name;
+    uint64_t date_len;
+    uint64_t date;
+    uint64_t desc_len;
+    uint64_t desc;
+};
+
+struct rbt_drm_prime_handle {
+    uint32_t handle;
+    uint32_t flags;
+    int32_t  fd;
+};
+
+struct rbt_drm_virtgpu_resource_info {
+    uint32_t bo_handle;
+    uint32_t res_handle;
+    uint32_t size;
+    uint32_t blob_mem;
+};
+
+struct rbt_drm_gem_close {
+    uint32_t handle;
+    uint32_t pad;
+};
+
+#define RBT_DRM_IOCTL_VERSION \
+    _IOWR(0x64, 0x00, struct rbt_drm_version)
+#define RBT_DRM_IOCTL_GEM_CLOSE \
+    _IOW(0x64, 0x09, struct rbt_drm_gem_close)
+#define RBT_DRM_IOCTL_PRIME_FD_TO_HANDLE \
+    _IOWR(0x64, 0x2E, struct rbt_drm_prime_handle)
+#define RBT_DRM_IOCTL_VIRTGPU_RESOURCE_INFO \
+    _IOWR(0x64, 0x40 + 0x05, struct rbt_drm_virtgpu_resource_info)
+
+_Static_assert(RBT_DRM_IOCTL_VERSION == 0xC0406400u, "DRM_IOCTL_VERSION ABI");
+_Static_assert(RBT_DRM_IOCTL_GEM_CLOSE == 0x40086409u, "DRM_IOCTL_GEM_CLOSE ABI");
+_Static_assert(RBT_DRM_IOCTL_PRIME_FD_TO_HANDLE == 0xC00C642Eu,
+               "DRM_IOCTL_PRIME_FD_TO_HANDLE ABI");
+_Static_assert(RBT_DRM_IOCTL_VIRTGPU_RESOURCE_INFO == 0xC0106445u,
+               "DRM_IOCTL_VIRTGPU_RESOURCE_INFO ABI");
+
+typedef enum rbt_wl_dma_kind {
+    RBT_WL_DMA_REGISTRY,
+    RBT_WL_DMA_COMPOSITOR,
+    RBT_WL_DMA_SURFACE,
+    RBT_WL_DMA_SHM,
+    RBT_WL_DMA_FACTORY, /* zwp_linux_dmabuf_v1 */
+    RBT_WL_DMA_PARAMS,  /* zwp_linux_buffer_params_v1 */
+    RBT_WL_DMA_BUFFER   /* wl_buffer from create_immed */
+} rbt_wl_dma_kind_t;
+
+typedef struct rbt_wl_dma_obj {
+    uint32_t          id;
+    rbt_wl_dma_kind_t kind;
+    int               fd;       /* PARAMS with a plane, or BUFFER; else -1 */
+    uint32_t          handle;   /* GEM handle that goes with fd, or 0 */
+    uint32_t          stride;   /* PARAMS with a plane */
+    uint32_t          bytes;    /* PARAMS with a plane: size of its resource */
+    bool              used;     /* PARAMS: create_immed was sent */
+    bool              dying;    /* destroyed; awaiting the host's delete_id */
+    uint32_t          attached; /* SURFACE: dma-buf wl_buffer awaiting commit,
+                                 * STALE if since destroyed, or 0 */
+} rbt_wl_dma_obj_t;
+
+/*
+ * Every registry, and so every dmabuf factory, params and surface the host
+ * knows about, is tracked here. An object that cannot be tracked ends the
+ * connection, so the host never sees an unsynchronized dma-buf commit.
+ *
+ * A destroyed object keeps its entry, fd and GEM handle until the host's
+ * delete_id: the host may still be working through earlier commits, and needs
+ * the resource attached to a context, which the handle provides.
+ */
+typedef struct rbt_wl_dma {
+    rbt_wl_dma_obj_t objs[RBT_WL_DMA_MAX_OBJS];
+    size_t           count;
+    int              node; /* private render node, opened by the first import */
+} rbt_wl_dma_t;
+
+/* Resource IDs only mean something to this VM's own host, reached over vsock. */
+bool rbt_wl_virgl_allowed(const char *host_unix) {
+#ifdef RBT_WL_PASTE
+    if (getenv("RBT_PORTAL_SOCKET")) {
+        return false;
+    }
+#endif
+    return host_unix == NULL;
+}
+
+/* Call once, before any traffic. */
+int rbt_wl_conn_enable_dmabuf(rbt_wl_conn_t *c) {
+    if (!c || c->dma) {
+        return -1;
+    }
+#ifdef RBT_WL_PASTE
+    if (c->paste) {
+        return -1;
+    }
+#endif
+    c->dma = (rbt_wl_dma_t *)calloc(1u, sizeof(*c->dma));
+    if (!c->dma) {
+        return -1;
+    }
+    c->dma->node = -1;
+    return 0;
+}
+
+static rbt_wl_dma_obj_t *rbt_wl_dma_find(rbt_wl_dma_t *d, uint32_t id) {
+    size_t i;
+    for (i = 0u; i < d->count; i++) {
+        if (d->objs[i].id == id) {
+            return &d->objs[i];
+        }
+    }
+    return NULL;
+}
+
+static rbt_wl_dma_obj_t *rbt_wl_dma_track(rbt_wl_conn_t *c, uint32_t id,
+                                          rbt_wl_dma_kind_t kind) {
+    rbt_wl_dma_t *d = c->dma;
+    rbt_wl_dma_obj_t *obj;
+    size_t i;
+
+    if (id <= WL_DISPLAY_ID || id >= RBT_WL_SERVER_ID_FIRST ||
+        d->count >= RBT_WL_DMA_MAX_OBJS || rbt_wl_dma_find(d, id) ||
+        rbt_wl_find_pool(c, id)) {
+        return NULL;
+    }
+    for (i = 0u; i < c->buffer_count; i++) {
+        if (c->buffers[i].id == id) {
+            return NULL;
+        }
+    }
+    obj = &d->objs[d->count++];
+    memset(obj, 0, sizeof(*obj));
+    obj->id = id;
+    obj->kind = kind;
+    obj->fd = -1;
+    return obj;
+}
+
+/*
+ * Closes the object's fd, and its GEM handle unless another entry has the same
+ * one: importing a dma-buf twice yields one handle with no extra reference.
+ * The entry goes first and the ioctl is not retried, so no handle is closed
+ * twice. Moves the last entry, so other pointers go stale. Failure must end
+ * the connection.
+ */
+static int rbt_wl_dma_remove(rbt_wl_dma_t *d, rbt_wl_dma_obj_t *obj) {
+    struct rbt_drm_gem_close gem = {obj->handle, 0u};
+    size_t i;
+
+    if (obj->fd >= 0) {
+        close(obj->fd);
+    }
+    *obj = d->objs[--d->count];
+    if (gem.handle == 0u) {
+        return 0;
+    }
+    for (i = 0u; i < d->count; i++) {
+        if (d->objs[i].handle == gem.handle) {
+            return 0;
+        }
+    }
+    return ioctl(d->node, RBT_DRM_IOCTL_GEM_CLOSE, &gem) == 0 ? 0 : -1;
+}
+
+/* Closing the node drops every remaining GEM handle. */
+static void rbt_wl_dma_free(rbt_wl_dma_t *d) {
+    size_t i;
+    if (!d) {
+        return;
+    }
+    for (i = 0u; i < d->count; i++) {
+        if (d->objs[i].fd >= 0) {
+            close(d->objs[i].fd);
+        }
+    }
+    if (d->node >= 0) {
+        close(d->node);
+    }
+    free(d);
+}
+
+static int rbt_wl_dma_ioctl(int fd, unsigned long request, void *arg) {
+    unsigned tries;
+    for (tries = 0u; tries <= RBT_WL_DMA_MAX_EINTR; tries++) {
+        if (ioctl(fd, request, arg) == 0) {
+            return 0;
+        }
+        if (errno != EINTR) {
+            break;
+        }
+    }
+    return -1;
+}
+
+/* Open the connection's render node if needed, and check it is virtio-gpu's. */
+static int rbt_wl_dma_open_node(rbt_wl_dma_t *d) {
+    static const char driver[] = "virtio_gpu";
+    struct stat st;
+    struct rbt_drm_version version;
+    char name[32];
+    int node;
+
+    if (d->node >= 0) {
+        return 0;
+    }
+    node = open(RBT_WL_DMA_NODE, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (node < 0) {
+        return -1;
+    }
+    memset(&version, 0, sizeof(version));
+    memset(name, 0, sizeof(name));
+    version.name = (uint64_t)(uintptr_t)name;
+    version.name_len = sizeof(name);
+    if (fstat(node, &st) != 0 || !S_ISCHR(st.st_mode) ||
+        st.st_rdev != makedev(226, 128) ||
+        rbt_wl_dma_ioctl(node, RBT_DRM_IOCTL_VERSION, &version) != 0 ||
+        version.name_len != sizeof(driver) - 1u ||
+        memcmp(name, driver, sizeof(driver) - 1u) != 0) {
+        close(node);
+        return -1;
+    }
+    d->node = node;
+    return 0;
+}
+
+/*
+ * Look up the virtio-gpu resource behind a dma-buf. Anything that is not a
+ * dma-buf is refused before the render node is opened. On success the caller
+ * owns *handle, which keeps the resource attached to the node's context. On
+ * failure a handle may remain, possibly shared with a live object: the caller
+ * must end the connection, which closes the node.
+ */
+static int rbt_wl_dma_import(rbt_wl_dma_t *d, int fd, uint32_t *handle,
+                             uint32_t *res_handle, uint32_t *bytes) {
+    struct statfs fs;
+    struct rbt_drm_prime_handle prime;
+    struct rbt_drm_virtgpu_resource_info info;
+
+    if (fstatfs(fd, &fs) != 0 || (uint64_t)fs.f_type != RBT_WL_DMA_FS_MAGIC ||
+        rbt_wl_dma_open_node(d) != 0) {
+        return -1;
+    }
+    memset(&prime, 0, sizeof(prime));
+    prime.fd = fd;
+    if (rbt_wl_dma_ioctl(d->node, RBT_DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) != 0 ||
+        prime.handle == 0u) {
+        return -1;
+    }
+    memset(&info, 0, sizeof(info));
+    info.bo_handle = prime.handle;
+    /* A blob's size says nothing about its layout, so take none. */
+    if (rbt_wl_dma_ioctl(d->node, RBT_DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &info) != 0 ||
+        info.res_handle == 0u || info.size == 0u || info.blob_mem != 0u) {
+        return -1;
+    }
+    *handle = prime.handle;
+    *res_handle = info.res_handle;
+    *bytes = info.size;
+    return 0;
+}
+
+/* Wait for the dma-buf's pending writes (its implicit fences) to finish. */
+static int rbt_wl_dma_wait(int fd, int timeout_ms) {
+    struct timespec start;
+    struct timespec now;
+    int left = timeout_ms;
+    unsigned tries;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        return -1;
+    }
+    for (tries = 0u; tries <= RBT_WL_DMA_MAX_EINTR; tries++) {
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int64_t elapsed;
+        int pr = poll(&pfd, 1, left);
+        if (pr > 0) {
+            return pfd.revents == POLLIN ? 0 : -1;
+        }
+        if (pr == 0 || errno != EINTR || clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return -1;
+        }
+        elapsed = ((int64_t)now.tv_sec - (int64_t)start.tv_sec) * 1000 +
+                  ((int64_t)now.tv_nsec - (int64_t)start.tv_nsec) / 1000000;
+        if (elapsed >= timeout_ms) {
+            return -1;
+        }
+        left = timeout_ms - (int)elapsed;
+    }
+    return -1;
+}
+
+/* wl_registry.bind(uint name, string interface, uint version, new_id id) */
+static int rbt_wl_dma_bind(rbt_wl_conn_t *c, const uint8_t *msg, uint32_t size) {
+    const char *iface = (const char *)(msg + 16);
+    uint32_t slen;
+    uint32_t padded;
+    uint32_t version;
+    uint32_t id;
+    bool ok;
+
+    if (size < 28u) {
+        return -1;
+    }
+    slen = rbt_get_le32(msg + 12);
+    if (slen == 0u || slen > 256u) {
+        return -1;
+    }
+    padded = (slen + 3u) & ~3u;
+    if (size != 24u + padded || memchr(iface, '\0', slen) != iface + slen - 1u) {
+        return -1;
+    }
+    version = rbt_get_le32(msg + 16u + padded);
+    id = rbt_get_le32(msg + 20u + padded);
+    if (strcmp(iface, "zwp_linux_dmabuf_v1") == 0) {
+        /* create_immed needs v2; v4 feedback needs an fd from the host. */
+        ok = version >= 2u && version <= 3u &&
+             rbt_wl_dma_track(c, id, RBT_WL_DMA_FACTORY) != NULL;
+    } else if (strcmp(iface, "wl_compositor") == 0) {
+        ok = rbt_wl_dma_track(c, id, RBT_WL_DMA_COMPOSITOR) != NULL;
+    } else if (strcmp(iface, "wl_shm") == 0) {
+        ok = rbt_wl_dma_track(c, id, RBT_WL_DMA_SHM) != NULL;
+    } else {
+        ok = rbt_wl_dma_find(c->dma, id) == NULL;
+    }
+    if (!ok) {
+        return -1;
+    }
+    rbt_wl_inspect_registry_bind(c, msg, size);
+    return 0;
+}
+
+/* params.add(fd, plane_idx, offset, stride, modifier_hi, modifier_lo) */
+static bool rbt_wl_dma_add_valid(const rbt_wl_dma_obj_t *params,
+                                 const uint8_t *msg, uint32_t size) {
+    uint32_t stride;
+    uint32_t mod_hi;
+    uint32_t mod_lo;
+
+    if (size != RBT_WL_DMA_ADD_SIZE || params->used || params->fd >= 0) {
+        return false;
+    }
+    stride = rbt_get_le32(msg + 16);
+    mod_hi = rbt_get_le32(msg + 20);
+    mod_lo = rbt_get_le32(msg + 24);
+    return rbt_get_le32(msg + 8) == 0u && rbt_get_le32(msg + 12) == 0u &&
+           stride != 0u && (stride & 3u) == 0u &&
+           stride <= RBT_WL_DMA_MAX_WIDTH * 4u &&
+           ((mod_hi == 0u && mod_lo == 0u) ||
+            (mod_hi == RBT_WL_DMA_MOD_HI && mod_lo == RBT_WL_DMA_MOD_LO));
+}
+
+/*
+ * Give params an imported plane, with its fd and GEM handle, and forward its
+ * add. The host's form is the client's words followed by the resource ID that
+ * stands in for the fd.
+ */
+static int rbt_wl_dma_set_plane(rbt_wl_conn_t *c, rbt_wl_dma_obj_t *params,
+                                const uint8_t *msg, int fd, uint32_t handle,
+                                uint32_t res_handle, uint32_t bytes) {
+    uint8_t out[RBT_WL_DMA_ADD_OUT];
+
+    params->fd = fd;
+    params->handle = handle;
+    params->stride = rbt_get_le32(msg + 16);
+    params->bytes = bytes;
+    memcpy(out, msg, RBT_WL_DMA_ADD_SIZE);
+    rbt_put_le32(out + 4, (RBT_WL_DMA_ADD_OUT << 16) | 1u);
+    rbt_put_le32(out + 28, res_handle);
+    return rbt_wl_send_frame(c->host_fd, RBT_WL_FRAME_WIRE, out, sizeof(out));
+}
+
+static int rbt_wl_dma_add(rbt_wl_conn_t *c, rbt_wl_dma_obj_t *params,
+                          const uint8_t *msg, uint32_t size) {
+    uint32_t handle = 0u;
+    uint32_t res_handle = 0u;
+    uint32_t bytes = 0u;
+    int fd = rbt_wl_pop_fd(c);
+
+    if (fd < 0) {
+        return -1;
+    }
+    if (!rbt_wl_dma_add_valid(params, msg, size) ||
+        rbt_wl_dma_import(c->dma, fd, &handle, &res_handle, &bytes) != 0) {
+        close(fd);
+        return -1;
+    }
+    return rbt_wl_dma_set_plane(c, params, msg, fd, handle, res_handle, bytes);
+}
+
+/* params.create_immed(new_id buffer, width, height, format, flags) */
+static int rbt_wl_dma_create_immed(rbt_wl_conn_t *c, rbt_wl_dma_obj_t *params,
+                                   const uint8_t *msg, uint32_t size) {
+    rbt_wl_dma_obj_t *buffer;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+
+    if (size != 28u || params->used || params->fd < 0) {
+        return -1;
+    }
+    width = rbt_get_le32(msg + 12);
+    height = rbt_get_le32(msg + 16);
+    format = rbt_get_le32(msg + 20);
+    if (width == 0u || width > RBT_WL_DMA_MAX_WIDTH ||
+        height == 0u || height > RBT_WL_DMA_MAX_HEIGHT ||
+        (format != RBT_WL_DMA_FMT_AB24 && format != RBT_WL_DMA_FMT_XB24) ||
+        rbt_get_le32(msg + 24) != 0u ||
+        params->stride != width * 4u || params->stride * height > params->bytes) {
+        return -1;
+    }
+    buffer = rbt_wl_dma_track(c, rbt_get_le32(msg + 8), RBT_WL_DMA_BUFFER);
+    if (!buffer) {
+        return -1;
+    }
+    buffer->fd = params->fd;
+    buffer->handle = params->handle;
+    params->fd = -1;
+    params->handle = 0u;
+    params->used = true;
+    return 0;
+}
+
+/* The host has seen the destroy once it sends delete_id, and not before. */
+static void rbt_wl_dma_destroy(rbt_wl_dma_t *d, rbt_wl_dma_obj_t *obj) {
+    size_t i;
+    obj->dying = true;
+    for (i = 0u; obj->kind == RBT_WL_DMA_BUFFER && i < d->count; i++) {
+        if (d->objs[i].attached == obj->id) {
+            d->objs[i].attached = RBT_WL_DMA_STALE;
+        }
+    }
+}
+
+/* Check that a host payload is whole messages, and act on each delete_id. */
+static int rbt_wl_dma_host(rbt_wl_dma_t *d, const uint8_t *buf, size_t len) {
+    while (len > 0u) {
+        rbt_wl_dma_obj_t *obj;
+        uint32_t size_op;
+        uint32_t size;
+
+        if (len < 8u) {
+            return -1;
+        }
+        size_op = rbt_get_le32(buf + 4);
+        size = size_op >> 16;
+        if (size < 8u || (size & 3u) != 0u || size > len) {
+            return -1;
+        }
+        if (rbt_get_le32(buf) == WL_DISPLAY_ID &&
+            (size_op & 0xFFFFu) == WL_DISPLAY_EV_DELETE_ID) {
+            if (size != 12u) {
+                return -1;
+            }
+            obj = rbt_wl_dma_find(d, rbt_get_le32(buf + 8));
+            if (obj && (!obj->dying || rbt_wl_dma_remove(d, obj) != 0)) {
+                return -1;
+            }
+        }
+        buf += size;
+        len -= size;
+    }
+    return 0;
+}
+
+/* Returns 1 if the request was handled here, 0 for the usual path, -1 on error. */
+static int rbt_wl_dma_client(rbt_wl_conn_t *c, const uint8_t *msg, uint32_t size) {
+    rbt_wl_dma_t *d = c->dma;
+    uint32_t id = rbt_get_le32(msg);
+    uint32_t opcode = rbt_get_le32(msg + 4) & 0xFFFFu;
+    uint32_t arg = size >= 12u ? rbt_get_le32(msg + 8) : 0u;
+    rbt_wl_dma_obj_t *obj;
+    rbt_wl_dma_obj_t *other;
+    bool destroy = false;
+
+    if (id == WL_DISPLAY_ID) {
+        if (opcode == WL_DISPLAY_OP_GET_REGISTRY
+                ? size != 12u || !rbt_wl_dma_track(c, arg, RBT_WL_DMA_REGISTRY)
+                : rbt_wl_dma_find(d, arg) != NULL) { /* sync(new_id) */
+            return -1;
+        }
+        return 0;
+    }
+    obj = rbt_wl_dma_find(d, id);
+    if (obj && obj->dying) {
+        return -1;
+    }
+    if (!obj) {
+        /* An add, real or forged, on something that is not a live params. A
+         * request of this size that starts with a string has arg > 12. */
+        if (opcode == 1u && arg < 4u &&
+            (size == RBT_WL_DMA_ADD_SIZE || size == RBT_WL_DMA_ADD_OUT)) {
+            return -1;
+        }
+        if (opcode == WL_SHM_POOL_OP_CREATE_BUFFER && rbt_wl_find_pool(c, id) &&
+            rbt_wl_dma_find(d, arg)) {
+            return -1;
+        }
+        return 0;
+    }
+
+    switch (obj->kind) {
+    case RBT_WL_DMA_REGISTRY:
+        if (opcode != WL_REGISTRY_OP_BIND || rbt_wl_dma_bind(c, msg, size) != 0) {
+            return -1;
+        }
+        break;
+    case RBT_WL_DMA_COMPOSITOR:
+        if (opcode == WL_COMPOSITOR_OP_CREATE_SURF
+                ? size != 12u || !rbt_wl_dma_track(c, arg, RBT_WL_DMA_SURFACE)
+                : rbt_wl_dma_find(d, arg) != NULL) { /* create_region(new_id) */
+            return -1;
+        }
+        break;
+    case RBT_WL_DMA_SURFACE:
+        if (opcode == WL_SURFACE_OP_DESTROY) {
+            destroy = true;
+        } else if (opcode == 1u) { /* attach(buffer, x, y) */
+            other = rbt_wl_dma_find(d, arg);
+            if (size != 20u ||
+                (other && (other->kind != RBT_WL_DMA_BUFFER || other->dying))) {
+                return -1;
+            }
+            obj->attached = other ? arg : 0u;
+        } else if (opcode == 3u) { /* frame(new_id) */
+            if (rbt_wl_dma_find(d, arg)) {
+                return -1;
+            }
+        } else if (opcode == WL_SURFACE_OP_COMMIT) {
+            /* STALE is never found. The host refuses such a commit too. */
+            other = rbt_wl_dma_find(d, obj->attached);
+            if (size != 8u ||
+                (obj->attached != 0u &&
+                 (!other || rbt_wl_dma_wait(other->fd, RBT_WL_DMA_SYNC_MS) != 0)) ||
+                rbt_wl_flush_all_pools(c) != 0) {
+                return -1;
+            }
+            obj->attached = 0u;
+        }
+        break;
+    case RBT_WL_DMA_SHM:
+        if (opcode == WL_SHM_OP_CREATE_POOL) {
+            return !rbt_wl_dma_find(d, arg) &&
+                   rbt_wl_handle_create_pool(c, msg, size) == 0 ? 1 : -1;
+        }
+        if (opcode != 1u) { /* release */
+            return -1;
+        }
+        if (c->shm_id == id) {
+            c->shm_id = 0u;
+        }
+        destroy = true;
+        break;
+    case RBT_WL_DMA_FACTORY:
+        if (opcode == 0u) {
+            destroy = true;
+        } else if (opcode != 1u || size != 12u || /* create_params */
+                   !rbt_wl_dma_track(c, arg, RBT_WL_DMA_PARAMS)) {
+            return -1;
+        }
+        break;
+    case RBT_WL_DMA_PARAMS:
+        if (opcode == 1u) {
+            return rbt_wl_dma_add(c, obj, msg, size) == 0 ? 1 : -1;
+        }
+        if (opcode == 0u) {
+            destroy = true;
+        } else if (opcode != 3u || /* the asynchronous create is unsupported */
+                   rbt_wl_dma_create_immed(c, obj, msg, size) != 0) {
+            return -1;
+        }
+        break;
+    case RBT_WL_DMA_BUFFER:
+        if (opcode != 0u) {
+            return -1;
+        }
+        destroy = true;
+        break;
+    default:
+        return -1;
+    }
+
+    if ((destroy && size != 8u) ||
+        rbt_wl_send_frame(c->host_fd, RBT_WL_FRAME_WIRE, msg, size) != 0) {
+        return -1;
+    }
+    if (destroy) {
+        rbt_wl_dma_destroy(d, obj);
+    }
+    return 1;
+}
+
 static int rbt_wl_process_message(rbt_wl_conn_t *c, const uint8_t *msg,
                                   uint32_t msg_size) {
     uint32_t obj_id = rbt_get_le32(msg + 0);
@@ -854,6 +1483,12 @@ static int rbt_wl_process_message(rbt_wl_conn_t *c, const uint8_t *msg,
         }
     }
 #endif
+    if (c->dma) {
+        int rc = rbt_wl_dma_client(c, msg, msg_size);
+        if (rc != 0) {
+            return rc < 0 ? -1 : 0;
+        }
+    }
 
     if (obj_id == WL_DISPLAY_ID) {
         if (opcode == WL_DISPLAY_OP_GET_REGISTRY && msg_size == 12u) {
@@ -972,6 +1607,8 @@ void rbt_wl_conn_destroy(rbt_wl_conn_t *c) {
     rbt_wl_paste_free(c->paste);
     c->paste = NULL;
 #endif
+    rbt_wl_dma_free(c->dma);
+    c->dma = NULL;
     for (i = 0; i < RBT_WL_MAX_POOLS; i++) {
         if (c->pools[i].active) {
             if (c->send_close_on_destroy && c->host_fd >= 0) {
@@ -1082,6 +1719,7 @@ int rbt_wl_handle_client_readable(rbt_wl_conn_t *c) {
     struct iovec iov;
     struct msghdr msg;
     struct cmsghdr *cm;
+    bool overflow = false;
     ssize_t n;
 
     iov.iov_base = buf;
@@ -1112,13 +1750,14 @@ int rbt_wl_handle_client_readable(rbt_wl_conn_t *c) {
             for (i = 0; i < fd_count; i++) {
                 int rfd;
                 memcpy(&rfd, CMSG_DATA(cm) + i * sizeof(int), sizeof(int));
+                /* On overflow this closes rfd; do the same for all the rest. */
                 if (rbt_wl_push_fd(c, rfd) != 0) {
-                    return -1;
+                    overflow = true;
                 }
             }
         }
     }
-    if ((msg.msg_flags & MSG_CTRUNC) != 0) {
+    if (overflow || (msg.msg_flags & MSG_CTRUNC) != 0) {
         return -1;
     }
 
@@ -1159,6 +1798,11 @@ int rbt_wl_handle_host_readable(rbt_wl_conn_t *c) {
             return rc;
         }
 #endif
+        /* Before the client can see a delete_id, and reuse the ID. */
+        if (c->dma && rbt_wl_dma_host(c->dma, payload, hdr.payload_len) != 0) {
+            free(payload);
+            return -1;
+        }
         if (rbt_wl_write_all(c->client_fd, payload, hdr.payload_len) != 0) {
             free(payload);
             return -1;
@@ -1367,6 +2011,7 @@ int main(int argc, char **argv) {
     uint32_t vsock_port = RBT_WL_VSOCK_PORT;
     bool once = false;
     bool notify = false;
+    bool virgl = false;
     int listen_fd;
     int i;
 
@@ -1389,13 +2034,20 @@ int main(int argc, char **argv) {
             notify = true;
         } else if (strcmp(argv[i], "--once") == 0) {
             once = true;
+        } else if (strcmp(argv[i], "--virgl") == 0) {
+            virgl = true;
         } else {
             fprintf(stderr,
                     "usage: %s [--listen PATH] [--host-unix PATH | "
-                    "--vsock-cid N --vsock-port N] [--once] [--ready-stdout]\n",
+                    "--vsock-cid N --vsock-port N] [--once] [--ready-stdout] "
+                    "[--virgl]\n",
                     argv[0]);
             return 2;
         }
+    }
+    if (virgl && !rbt_wl_virgl_allowed(host_unix)) {
+        fprintf(stderr, "rbt_wl_shim: --virgl excludes --host-unix and paste\n");
+        return 2;
     }
 
     listen_fd = rbt_wl_listen_unix(listen_path, !notify);
@@ -1473,7 +2125,8 @@ int main(int argc, char **argv) {
             _exit(1);
         }
 
-        rc = rbt_wl_conn_run(&conn);
+        rc = virgl && rbt_wl_conn_enable_dmabuf(&conn) != 0
+                 ? -1 : rbt_wl_conn_run(&conn);
         rbt_wl_conn_destroy(&conn);
         close(host_fd);
         close(client_fd);

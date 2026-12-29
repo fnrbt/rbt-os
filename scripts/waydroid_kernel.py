@@ -11,16 +11,23 @@ prepare creates the new directory OUT from Ubuntu packages; check verifies one:
   OUT/modules/04-overlay.ko
   OUT/modules/05-nfnetlink.ko
   OUT/modules/06-nfnetlink_log.ko
+and, only with --virgl:
+  OUT/modules/07-virtio_dma_buf.ko
+  OUT/modules/08-virtio-gpu.ko
 The numbers are the load order.  The modules are uncompressed and still signed.
 The kernel is a bzImage for x86_64 and an uncompressed Image for aarch64.
 
 Usage:
-  python3 -I -B scripts/waydroid_kernel.py prepare ARCH OUT [--packages DIR]
-  python3 -I -B scripts/waydroid_kernel.py check ARCH OUT
-  python3 -I -B scripts/waydroid_kernel.py stage-modules ARCH MODULES_DIR DEST_DIR
+  python3 -I -B scripts/waydroid_kernel.py prepare ARCH OUT [--packages DIR] [--virgl]
+  python3 -I -B scripts/waydroid_kernel.py check ARCH OUT [--virgl]
+  python3 -I -B scripts/waydroid_kernel.py stage-modules ARCH MODULES_DIR DEST_DIR [--virgl]
 stage-modules verifies a directory of exactly the modules above, without needing the
 kernel or config, and writes the verified bytes, mode 0444, into DEST_DIR, which must
 exist and be empty.  Neither directory may be a symlink.
+
+--virgl is only for a guest that is explicitly given a delegated renderer.  It must match
+the staged directory: seven modules without it, nine with it.  That the virtio-gpu driver
+loads does not show that rendering is accelerated.
 
 Works offline.  Download the packages yourself, from Ubuntu noble-updates/main, and
 keep their file names.  Put both in the parent of OUT, or name their directory with
@@ -37,7 +44,7 @@ the packages is run.
 """
 import argparse
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import os
 from pathlib import Path
@@ -70,6 +77,11 @@ MODULAR = frozenset('''
     ANDROID_BINDER_IPC ANDROID_BINDERFS VSOCKETS VIRTIO_VSOCKETS VIRTIO_VSOCKETS_COMMON OVERLAY_FS
     NETFILTER_NETLINK NETFILTER_NETLINK_LOG
 '''.split())
+# Added by --virgl.
+VIRGL_BUILTIN = frozenset('''
+    DMA_SHARED_BUFFER DRM DRM_KMS_HELPER DRM_GEM_SHMEM_HELPER DRM_VIRTIO_GPU_KMS
+'''.split())
+VIRGL_MODULAR = frozenset({'VIRTIO_DMA_SHARED_BUFFER', 'DRM_VIRTIO_GPU'})
 
 
 def check_bzimage(data, release):
@@ -125,6 +137,7 @@ class Guest:
     builtin: frozenset[str]
     check_kernel: Callable[[bytes, str], None]  # Takes the first KERNEL_HEAD bytes and the release.
     zboot: bool = False  # The packaged kernel is EFI zboot; stage its decompressed payload.
+    modular: frozenset[str] = MODULAR
 
     def module_outputs(self):
         return {source: f'modules/{index:02}-{source.rpartition("/")[2]}.ko'
@@ -210,12 +223,39 @@ GUESTS = {
         zboot=True),
 }
 
+# Only for a guest with an explicitly delegated renderer; loading the driver does not assert
+# acceleration.  From the same modules packages.  virtio-gpu depends only on virtio_dma_buf,
+# so it loads after it.
+VIRGL_MODULES = {
+    'x86_64': {
+        'drivers/virtio/virtio_dma_buf':
+            '41ae89e5fe4c0befb026774a6339f7b3aa5140aacec86c037b18fb11f373dbf8',
+        'drivers/gpu/drm/virtio/virtio-gpu':
+            '8609b112a037707b477b4f499eed5d763ba6dcca246f7e968b522c78e6ff6422',
+    },
+    'aarch64': {
+        'drivers/virtio/virtio_dma_buf':
+            'cff89f94b98ffa94394c542577559beaa6a1672b7cdb8db6f8c61d731dcc8cc2',
+        'drivers/gpu/drm/virtio/virtio-gpu':
+            'f9f0d4b5b31866bbb72f263e76f94c7941e3b94f9ae92505a82d18f0aa391ecd',
+    },
+}
 
-def check_config(data, builtin):
+
+def select_guest(arch, virgl):
+    guest = GUESTS[arch]
+    if not virgl:
+        return guest
+    return replace(guest, modules={**guest.modules, **VIRGL_MODULES[arch]},
+                   builtin=guest.builtin | VIRGL_BUILTIN, modular=guest.modular | VIRGL_MODULAR)
+
+
+def check_config(data, guest):
     """Require the features that the guest needs, reporting every missing one."""
     config = dict(line.split('=', 1) for line in data.decode().splitlines()
                   if line.startswith('CONFIG_') and '=' in line)
-    wanted = {**dict.fromkeys(builtin, 'y'), **dict.fromkeys(MODULAR, 'm'), 'ANDROID_BINDER_DEVICES': '""'}
+    wanted = {**dict.fromkeys(guest.builtin, 'y'), **dict.fromkeys(guest.modular, 'm'),
+              'ANDROID_BINDER_DEVICES': '""'}
     problems = [f'CONFIG_{name} is {config.get(f"CONFIG_{name}", "not set")}, need {value}'
                 for name, value in sorted(wanted.items()) if config.get(f'CONFIG_{name}') != value]
     # Waydroid's patched init needs SELinux inactive.  Ubuntu compiles it in but does not
@@ -285,7 +325,7 @@ def check(out, guest):
     check_directory(out / 'modules')
     check_names(out, {str(path.relative_to(out)) for path in out.rglob('*')}, {'modules', *guest.files()})
     guest.check_kernel(read_pinned(out / 'kernel', 'kernel', guest.kernel_sha256, KERNEL_HEAD), guest.release)
-    check_config(read_pinned(out / 'config', 'config', guest.config_sha256), guest.builtin)
+    check_config(read_pinned(out / 'config', 'config', guest.config_sha256), guest)
     read_modules(out / 'modules', guest)
 
 
@@ -382,12 +422,14 @@ def main(argv=None):
                         help='existing empty directory, only for stage-modules')
     parser.add_argument('--packages', type=Path, metavar='DIR',
                         help='where prepare finds the .deb files (default: the parent of OUT)')
+    parser.add_argument('--virgl', action='store_true',
+                        help='require the two virtio-gpu modules too, only for a guest with a delegated renderer')
     args = parser.parse_args(argv)
     if args.command != 'prepare' and args.packages is not None:
         parser.error('--packages is only for prepare')
     if (args.command == 'stage-modules') != (args.dest is not None):
         parser.error('stage-modules requires MODULES_DIR and DEST_DIR; the other commands take only OUT')
-    out, guest = args.out.absolute(), GUESTS[args.arch]
+    out, guest = args.out.absolute(), select_guest(args.arch, args.virgl)
     try:
         if args.command == 'prepare':
             prepare(out, guest, (args.packages or out.parent).absolute())

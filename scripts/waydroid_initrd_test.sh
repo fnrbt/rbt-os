@@ -4,10 +4,16 @@ set -euo pipefail
 # Packaging tests for scripts/waydroid_initrd.sh. Builds natively with CC=cc
 # (static libc required) from the real app sources. Never runs guest binaries.
 #
-# Usage: bash scripts/waydroid_initrd_test.sh KERNEL_ROOT
+# Usage: bash scripts/waydroid_initrd_test.sh KERNEL_ROOT [VIRGL_MODULES_DIR [PROBE_DIR]]
 #
 # KERNEL_ROOT/{x86_64,aarch64}/modules must both hold the pinned modules staged
 # by scripts/waydroid_kernel.py. They are only read; mutations use copies.
+#
+# The optional arguments need a native x86_64 host and are also only read.
+# VIRGL_MODULES_DIR holds the nine x86_64 modules staged with --virgl, and
+# enables the --virgl checks. PROBE_DIR is the approved Mesa probe tree, with
+# its manifest in PROBE_DIR.sha256, and enables the --mesa-probe checks. Those
+# build the large real archive once, below TMPDIR.
 
 export LC_ALL=C
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,7 +36,8 @@ for file in "$ROOT/user/android-guest/init.c" "$SHIM_SRC" \
     [[ -f $file ]] || fail "missing prerequisite: $file"
 done
 
-[[ $# == 1 && -n $1 ]] || fail "usage: bash scripts/waydroid_initrd_test.sh KERNEL_ROOT"
+[[ $# -ge 1 && $# -le 3 && -n $1 && -n ${2-unset} && -n ${3-unset} ]] ||
+    fail "usage: bash scripts/waydroid_initrd_test.sh KERNEL_ROOT [VIRGL_MODULES_DIR [PROBE_DIR]]"
 KERNEL_ROOT="$(realpath -e -- "$1")" || fail "missing KERNEL_ROOT: $1"
 MODULE_NAMES=(
     00-vsock.ko
@@ -49,6 +56,29 @@ for arch in x86_64 aarch64; do
 done
 MODULES="$KERNEL_ROOT/$NATIVE/modules"
 FOREIGN_MODULES="$KERNEL_ROOT/$FOREIGN/modules"
+
+VIRGL_MODULES=""
+PROBE_DIR=""
+VIRGL_MODULE_NAMES=("${MODULE_NAMES[@]}" 07-virtio_dma_buf.ko 08-virtio-gpu.ko)
+if [[ $# -ge 2 ]]; then
+    [[ $NATIVE == x86_64 ]] || fail "accelerated checks need a native x86_64 host"
+    VIRGL_MODULES="$(realpath -e -- "$2")" || fail "missing VIRGL_MODULES_DIR: $2"
+    for name in "${VIRGL_MODULE_NAMES[@]}"; do
+        file="$VIRGL_MODULES/$name"
+        [[ -f $file && ! -L $file ]] || fail "missing staged module: $file"
+    done
+    for name in virgl.prop virgl-check; do
+        [[ -f $APP_SRC/$name ]] || fail "missing prerequisite: $APP_SRC/$name"
+    done
+fi
+if [[ $# == 3 ]]; then
+    PROBE_DIR="$(realpath -e -- "$3")" || fail "missing PROBE_DIR: $3"
+    [[ -f $PROBE_DIR/probe && -f $PROBE_DIR.sha256 ]] ||
+        fail "missing probe or manifest: $PROBE_DIR"
+    # The producer lists plain relative paths, as seal_probe does below.
+    grep -qE '^[0-9a-f]{64}  probe$' "$PROBE_DIR.sha256" ||
+        fail "manifest does not list probe: $PROBE_DIR.sha256"
+fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -72,36 +102,44 @@ chmod 0755 "$WORK/cc"
 
 build() {
     TMPDIR="$WORK.missing" TEST_WORK="$WORK" CC="$WORK/cc" CFLAGS='' \
-        timeout 120 bash "$BUILDER" "$@"
+        timeout "${BUILD_TIMEOUT:-120}" bash "$BUILDER" "$@"
 }
 
 archive_file() {
     gzip -dc -- "$1" | cpio --extract --to-stdout --quiet "$2"
 }
 
-# Reset $WORK/bad to a writable copy of the native pinned modules.
+# Reset $WORK/bad to a writable copy of the native pinned modules, or of $1.
 fresh_modules() {
     rm -rf -- "$WORK/bad"
     mkdir "$WORK/bad"
-    cp -- "$MODULES"/*.ko "$WORK/bad/"
+    cp -- "${1:-$MODULES}"/*.ko "$WORK/bad/"
     chmod u+w "$WORK/bad"/*.ko
 }
 
 # expect_rejected LABEL MESSAGE ARGS...: the build must fail with MESSAGE, keep
-# the good output intact and leave no temporary files behind.
+# the good output intact and leave no temporary files behind. An empty MESSAGE
+# accepts any diagnostic of the builder's own, and prints it for review, but not
+# a timeout, a silent failure or an option that the builder does not know.
 expect_rejected() {
-    local label="$1" message="$2"
+    local label="$1" message="$2" status=0 reason=""
     shift 2
-    if build "$@" --output "$GOOD" >"$WORK/log" 2>&1; then
-        fail "$label: accepted"
-    fi
-    if ! grep -qF -- "$message" "$WORK/log"; then
+    build "$@" --output "$GOOD" >"$WORK/log" 2>&1 || status=$?
+    [[ $status != 0 ]] || fail "$label: accepted"
+    if [[ -z $message ]]; then
+        reason="$(grep -m 1 '^waydroid_initrd: ' "$WORK/log")" || reason=""
+        if [[ $status != 1 || -z $reason || $reason == *"unknown argument"* ]]; then
+            cat "$WORK/log" >&2
+            fail "$label: not a controlled rejection (status $status)"
+        fi
+        reason=" ($reason)"
+    elif ! grep -qF -- "$message" "$WORK/log"; then
         cat "$WORK/log" >&2
         fail "$label: expected message: $message"
     fi
     cmp -- "$REFERENCE" "$GOOD" || fail "$label: replaced good output"
     [[ $(ls -A "$WORK/out") == good.cpio.gz ]] || fail "$label: left temporary files"
-    printf 'ok: rejects %s\n' "$label"
+    printf 'ok: rejects %s%s\n' "$label" "$reason"
 }
 
 # Reproducibility, including different input times, modes and caller umask.
@@ -269,5 +307,232 @@ for mode in 4755 2755; do
     chmod "$mode" "$WORK/bridge/system/bin/tool"
     bad_bridge "bridge file with mode $mode" "setuid or setgid"
 done
+
+check_accelerated_init() {
+    local segments
+    segments="$(readelf -lW "$1")"
+    [[ $segments != *INTERP* ]] || fail "accelerated init has PT_INTERP"
+}
+
+# Reset $WORK/virgl-app to a private copy of all --virgl app inputs.
+fresh_virgl_app() {
+    rm -rf -- "$WORK/virgl-app"
+    cp -R -- "$WORK/app" "$WORK/virgl-app"
+    cp -- "$APP_SRC/virgl.prop" "$APP_SRC/virgl-check" "$WORK/virgl-app/"
+    chmod u+w "$WORK/virgl-app"/*
+}
+
+# bad_virgl_app LABEL [MESSAGE]
+bad_virgl_app() {
+    expect_rejected "--virgl with $1" "${2-}" --arch x86_64 --virgl \
+        --app-dir "$WORK/virgl-app" --modules-dir "$VIRGL_MODULES"
+    fresh_virgl_app
+}
+
+test_virgl() {
+    local archive="$WORK/virgl.cpio.gz" name
+    local common=(--arch x86_64 --app-dir "$WORK/virgl-app")
+    local properties=(
+        ro.hardware.gralloc=minigbm_gbm_mesa
+        gralloc.gbm.device=/dev/dri/renderD128
+        ro.hardware.egl=mesa
+        debug.hwui.renderer=skiagl
+        debug.renderengine.backend=skiagl
+        ro.rbt.virgl=1
+    )
+    fresh_virgl_app
+    build "${common[@]}" --virgl --modules-dir "$VIRGL_MODULES" --output "$archive"
+
+    # The baseline listing plus exactly two modules and the check.
+    gzip -dc -- "$archive" | cpio --list --verbose --numeric-uid-gid --quiet |
+        awk '{ print $1, $3, $4, $NF }' | sort >"$WORK/virgl-listing"
+    {
+        cat "$WORK/expected"
+        echo "-r--r--r-- 0 0 modules/07-virtio_dma_buf.ko"
+        echo "-r--r--r-- 0 0 modules/08-virtio-gpu.ko"
+        echo "-r-------- 0 0 rbt/virgl-check"
+    } | sort | diff -u - "$WORK/virgl-listing" || fail "unexpected virgl listing"
+    for name in "${VIRGL_MODULE_NAMES[@]}"; do
+        archive_file "$archive" "modules/$name" | cmp - "$VIRGL_MODULES/$name" ||
+            fail "virgl modules/$name differs from its source"
+    done
+    archive_file "$archive" rbt/virgl-check | cmp - "$APP_SRC/virgl-check" ||
+        fail "rbt/virgl-check differs from its source"
+    archive_file "$archive" init >"$WORK/binary"
+    check_accelerated_init "$WORK/binary"
+
+    # Exact assignments: the baseline without its software graphics, plus each
+    # virgl one once. So no swiftshader, GLES version or Vulkan override.
+    archive_file "$archive" rbt/waydroid.prop >"$WORK/virgl-prop"
+    {
+        grep -vE '^[[:space:]]*(#|$)|^ro\.(hardware\.(gralloc|egl)|opengles\.version)=' \
+            "$APP_SRC/waydroid.prop"
+        printf '%s\n' "${properties[@]}"
+    } | sort >"$WORK/expected-prop"
+    grep -vE '^[[:space:]]*(#|$)' "$WORK/virgl-prop" | sort |
+        diff -u "$WORK/expected-prop" - || fail "unexpected virgl properties"
+    echo "ok: virgl contents, permissions and properties"
+
+    # Nothing is accelerated without --virgl, even next to its inputs.
+    build "${common[@]}" --modules-dir "$MODULES" --output "$WORK/second.cpio.gz"
+    cmp -- "$REFERENCE" "$WORK/second.cpio.gz" || fail "virgl inputs changed the baseline"
+    expect_rejected "baseline with GPU modules" "$STAGING_FAILED" \
+        "${common[@]}" --modules-dir "$VIRGL_MODULES"
+
+    expect_rejected "--virgl with baseline modules" "" \
+        "${common[@]}" --virgl --modules-dir "$MODULES"
+    fresh_modules "$VIRGL_MODULES"
+    rm -- "$WORK/bad/07-virtio_dma_buf.ko"
+    expect_rejected "--virgl without virtio_dma_buf" "" \
+        "${common[@]}" --virgl --modules-dir "$WORK/bad"
+    fresh_modules "$VIRGL_MODULES"
+    truncate -s -1 "$WORK/bad/08-virtio-gpu.ko"
+    expect_rejected "--virgl with truncated virtio-gpu" "" \
+        "${common[@]}" --virgl --modules-dir "$WORK/bad"
+
+    for name in virgl.prop virgl-check; do
+        rm -- "$WORK/virgl-app/$name"
+        bad_virgl_app "missing $name"
+        ln -sf "$APP_SRC/$name" "$WORK/virgl-app/$name"
+        bad_virgl_app "symlink $name"
+        echo "# changed" >>"$WORK/virgl-app/$name"
+        bad_virgl_app "tampered $name"
+    done
+    echo "ro.opengles.version=196610" >>"$WORK/virgl-app/virgl.prop"
+    bad_virgl_app "GLES version override"
+    sed -i 's/^ro\.hardware\.egl=.*/ro.hardware.egl=swiftshader/' "$WORK/virgl-app/virgl.prop"
+    bad_virgl_app "swiftshader"
+    # Only the system image's Calculator is supported, so any app.apk is an error.
+    echo x >"$WORK/virgl-app/app.apk"
+    bad_virgl_app "an app.apk" "does not take $WORK/virgl-app/app.apk"
+    ln -s missing "$WORK/virgl-app/app.apk"
+    bad_virgl_app "a dangling app.apk symlink" "does not take $WORK/virgl-app/app.apk"
+
+    expect_rejected "--virgl without --app-dir" "" \
+        --arch x86_64 --virgl --modules-dir "$VIRGL_MODULES"
+    expect_rejected "duplicate --virgl" "" \
+        "${common[@]}" --virgl --virgl --modules-dir "$VIRGL_MODULES"
+    expect_rejected "--virgl on aarch64" "" --arch aarch64 --virgl \
+        --app-dir "$WORK/virgl-app" --modules-dir "$VIRGL_MODULES"
+    # Naming the option shows that the bridge contents were not the reason.
+    expect_rejected "--virgl with a bridge" "--bridge-dir" "${common[@]}" --virgl \
+        --modules-dir "$VIRGL_MODULES" --bridge-dir "$WORK/bridge"
+    expect_rejected "--virgl with --mesa-probe" "" "${common[@]}" --virgl \
+        --modules-dir "$VIRGL_MODULES" --mesa-probe "${PROBE_DIR:-$WORK/app}"
+}
+
+# seal_probe PATH...: list files of the tiny tree in its manifest.
+seal_probe() {
+    (cd "$WORK/probe" && sha256sum -- "$@") >"$WORK/probe.sha256"
+}
+
+# Reset the tiny tree. It is only ever an invalid input, and never executed.
+fresh_probe() {
+    rm -rf -- "$WORK/probe" "$WORK/probe.sha256"
+    mkdir -p "$WORK/probe/lib"
+    cp -L -- /bin/true "$WORK/probe/probe"
+    chmod 0755 "$WORK/probe/probe"
+    seal_probe probe
+}
+
+bad_probe() {
+    expect_rejected "probe with $1" "" --arch x86_64 \
+        --modules-dir "$VIRGL_MODULES" --mesa-probe "$WORK/probe"
+    fresh_probe
+}
+
+test_mesa_probe() {
+    local archive="$WORK/mesa.cpio" tree="$WORK/mesa" name mode bad
+    local common=(--modules-dir "$VIRGL_MODULES" --mesa-probe "$PROBE_DIR")
+
+    # The only full build of the real tree. Decompress it once.
+    BUILD_TIMEOUT=90 build --arch x86_64 "${common[@]}" --output "$archive.gz"
+    gzip -dc -- "$archive.gz" >"$archive"
+    rm -- "$archive.gz"
+    cpio --list --verbose --numeric-uid-gid --quiet <"$archive" |
+        awk '{ print $1, $3, $4, $NF }' >"$WORK/mesa-listing"
+    bad="$(awk '$2 != 0 || $3 != 0 || $1 ~ /^[^d-]|[sS]/ ||
+        ($4 ~ /^modules\// && $1 != "-r--r--r--")' "$WORK/mesa-listing")"
+    [[ -z $bad ]] || fail "unexpected owner, type or mode in probe archive: $bad"
+    if grep -E ' (rbt|bridge|mask|rbt_wl_shim)(/|$)' "$WORK/mesa-listing"; then
+        fail "Android content in probe archive"
+    fi
+    # Init, the modules and the approved tree are the only files.
+    {
+        echo init
+        printf 'modules/%s\n' "${VIRGL_MODULE_NAMES[@]}"
+        find "$PROBE_DIR" -type f -printf 'new/%P\n'
+    } | sort >"$WORK/mesa-expected"
+    awk '$1 ~ /^-/ { print $4 }' "$WORK/mesa-listing" | sort |
+        diff -u "$WORK/mesa-expected" - || fail "unexpected files in probe archive"
+    mkdir "$tree"
+    (cd "$tree" && cpio --extract --make-directories --quiet \
+        init 'modules/*' new/probe <"$archive")
+    rm -- "$archive"
+    for name in "${VIRGL_MODULE_NAMES[@]}"; do
+        cmp -- "$tree/modules/$name" "$VIRGL_MODULES/$name" ||
+            fail "probe modules/$name differs from its source"
+    done
+    cmp -- "$tree/new/probe" "$PROBE_DIR/probe" || fail "new/probe differs from its source"
+    check_accelerated_init "$tree/init"
+    echo "ok: probe contents and permissions"
+
+    # Options, with the approved tree so that only the options are wrong.
+    expect_rejected "--mesa-probe with --app-dir" "" \
+        --arch x86_64 "${common[@]}" --app-dir "$WORK/app"
+    expect_rejected "--mesa-probe with --virgl" "" --arch x86_64 "${common[@]}" --virgl
+    expect_rejected "duplicate --mesa-probe" "" \
+        --arch x86_64 "${common[@]}" --mesa-probe "$PROBE_DIR"
+    expect_rejected "--mesa-probe on aarch64" "" --arch aarch64 "${common[@]}"
+    expect_rejected "--mesa-probe with a bridge" "--bridge-dir" \
+        --arch x86_64 "${common[@]}" --bridge-dir "$WORK/bridge"
+    expect_rejected "--mesa-probe with baseline modules" "" \
+        --arch x86_64 --modules-dir "$MODULES" --mesa-probe "$PROBE_DIR"
+
+    # Manifest and tree. Except where noted, the manifest matches the tree.
+    fresh_probe
+    rm -- "$WORK/probe.sha256"
+    bad_probe "no manifest"
+    echo x >"$WORK/probe/lib/gone.so"
+    seal_probe probe lib/gone.so
+    rm -- "$WORK/probe/lib/gone.so"
+    bad_probe "a missing file"
+    echo x >>"$WORK/probe/probe"
+    bad_probe "a changed file"
+    echo x >"$WORK/probe/lib/extra.so"
+    bad_probe "an unlisted file"
+    seal_probe probe probe
+    bad_probe "a duplicate manifest entry"
+    ln -s ../probe "$WORK/probe/lib/link.so"
+    seal_probe probe lib/link.so
+    bad_probe "a symlink"
+    echo x >"$WORK/outside"
+    seal_probe probe ../outside
+    bad_probe "a path outside the tree"
+    seal_probe lib/../probe
+    bad_probe "a path that is not canonical"
+    mkdir "$WORK/probe/etc"
+    echo x >"$WORK/probe/etc/config"
+    seal_probe probe etc/config
+    bad_probe "a file outside the library directories"
+    for mode in 4755 2755; do
+        chmod "$mode" "$WORK/probe/probe"
+        bad_probe "mode $mode"
+    done
+    # Only e_machine changes, to EM_AARCH64.
+    printf '\xb7\x00' |
+        dd of="$WORK/probe/probe" bs=1 seek=18 conv=notrunc status=none
+    seal_probe probe
+    bad_probe "a foreign ELF machine"
+    cat "$MODULES/00-vsock.ko" >"$WORK/probe/probe"
+    seal_probe probe
+    bad_probe "a relocatable ELF file"
+    echo "not an ELF file" >"$WORK/probe/probe"
+    seal_probe probe
+    bad_probe "a file that is not ELF"
+}
+
+if [[ -n $VIRGL_MODULES ]]; then test_virgl; fi
+if [[ -n $PROBE_DIR ]]; then test_mesa_probe; fi
 
 echo "PASS: waydroid initrd packaging"

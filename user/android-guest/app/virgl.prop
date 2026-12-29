@@ -1,0 +1,7 @@
+# GLES version is reported by the real driver, not overridden.
+ro.hardware.gralloc=minigbm_gbm_mesa
+gralloc.gbm.device=/dev/dri/renderD128
+ro.hardware.egl=mesa
+debug.hwui.renderer=skiagl
+debug.renderengine.backend=skiagl
+ro.rbt.virgl=1
