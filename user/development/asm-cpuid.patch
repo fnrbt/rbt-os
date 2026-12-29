@@ -1,0 +1,19 @@
+--- a/compiler/Asm/X64Masm.fs
++++ b/compiler/Asm/X64Masm.fs
+@@ -902,9 +902,14 @@
+ let private checkCpuBaseline =
+     lazy
+         (if System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture = System.Runtime.InteropServices.Architecture.X64 then
++            // CoreCLR can withhold scalar intrinsics when AVX state is unavailable.
++            // The assembler emits these GPR instructions directly, so check the CPU.
++            let cpuid leaf = System.Runtime.Intrinsics.X86.X86Base.CpuId(leaf, 0)
++            let struct (_, _, ext, _) = cpuid (int 0x80000001u)
++            let struct (_, features, _, _) = cpuid 7
+             let missing =
+-                [ if not System.Runtime.Intrinsics.X86.Lzcnt.IsSupported then "LZCNT"
+-                  if not System.Runtime.Intrinsics.X86.Bmi1.IsSupported then "BMI1"
++                [ if ext &&& (1 <<< 5) = 0 then "LZCNT"
++                  if features &&& (1 <<< 3) = 0 then "BMI1"
+                   if not System.Runtime.Intrinsics.X86.Popcnt.IsSupported then "POPCNT"
+                   if not System.Runtime.Intrinsics.X86.Sse41.IsSupported then "SSE4.1" ]
+             if not missing.IsEmpty then

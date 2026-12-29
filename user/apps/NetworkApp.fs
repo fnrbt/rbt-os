@@ -198,23 +198,20 @@ let private loadFonts (fontPack: FrozenBuf) : Text.FontData list * Text.FontData
             | Some cat ->
                 let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
                 let registry = WebFont.create ()
-                let loadWeight weight =
-                    match Fonts.defaultFace view with
+                let loadFace bold =
+                    match Fonts.desktopFace view bold with
                     | None -> None
-                    | Some defInfo ->
-                        match Fonts.matchQuery view defInfo.Family weight false with
+                    | Some info ->
+                        match Fonts.readFace view info.Handle with
                         | None -> None
-                        | Some info ->
-                            match Fonts.readFace view info.Handle with
-                            | None -> None
-                            | Some bytes ->
-                                let h = WebFont.register registry bytes
-                                let face = if h >= 3 then WebFont.scalableFace registry h else None
-                                if face.IsSome then
-                                    putS "[NETWORK-APP] font "; putd weight; putS ": "; putS info.Family
-                                    putS " weight="; putd info.Weight; putS " fallback=Noto Sans\n"
-                                face
-                match loadWeight 400, loadWeight 700 with
+                        | Some bytes ->
+                            let h = WebFont.register registry bytes
+                            let face = if h >= 3 then WebFont.scalableFace registry h else None
+                            if face.IsSome then
+                                putS "[NETWORK-APP] font "; putS (if bold then "bold" else "regular"); putS ": "; putS info.Family
+                                putS " weight="; putd info.Weight; putS " fallback=Noto Sans\n"
+                            face
+                match loadFace false, loadFace true with
                 | Some r, Some b -> [ r; notoReg ], [ b; notoBold ]
                 | Some r, None ->
                     putS "[NETWORK-APP] bold unavailable; reusing regular\n"

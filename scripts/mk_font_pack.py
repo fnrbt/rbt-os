@@ -15,11 +15,23 @@ Format (little-endian):
     dataLen:    u32 byte length of TTF payload
     familyUtf8: familyLen bytes
     ttfBytes:   dataLen bytes
+
+Distribute a pack only together with the licenses of its fonts. For --desktop these are
+Inter-LICENSE.txt, JetBrainsMono-OFL.txt and Lucida-LICENSE.txt in assets/fonts/.
+
+Notices to the end user, as Lucida-LICENSE.txt requires:
+
+  (c) Copyright 1989 Sun Microsystems, Inc. Sun design patents pending in the U.S. and
+  foreign countries. OPEN LOOK is a trademark of AT&T. Used by written permission of the
+  owners.
+
+  (c) Copyright Bigelow & Holmes 1986, 1985. Lucida is a registered trademark of Bigelow &
+  Holmes. Permission to use the Lucida trademark is hereby granted only in association with
+  the images and fonts described in this file.
 """
 import argparse
 import gzip
 import struct
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,14 +57,48 @@ def find_lucida(name: str) -> Path | None:
     return None
 
 
+LIBERATION_DIRS = (
+    Path("/usr/share/fonts/truetype/liberation"),
+    Path("/usr/share/fonts/truetype/liberation2"),
+    Path("/usr/share/fonts/liberation"),
+)
+
+
+def find_liberation(name: str) -> str:
+    for directory in LIBERATION_DIRS:
+        if (directory / name).is_file():
+            return str(directory / name)
+    return str(LIBERATION_DIRS[0] / name)  # Reported as missing when packed.
+
+
 DEFAULT_FACES = [
-    ("Liberation Sans", "sans-serif", 400, 0, "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
-    ("Liberation Sans", "sans-serif", 700, 0, "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
-    ("Liberation Sans", "sans-serif", 400, 1, "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf"),
-    ("Liberation Serif", "serif", 400, 0, "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
-    ("Liberation Serif", "serif", 700, 0, "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"),
-    ("Liberation Mono", "monospace", 400, 0, "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
+    ("Liberation Sans", "sans-serif", 400, 0, find_liberation("LiberationSans-Regular.ttf")),
+    ("Liberation Sans", "sans-serif", 700, 0, find_liberation("LiberationSans-Bold.ttf")),
+    ("Liberation Sans", "sans-serif", 400, 1, find_liberation("LiberationSans-Italic.ttf")),
+    ("Liberation Serif", "serif", 400, 0, find_liberation("LiberationSerif-Regular.ttf")),
+    ("Liberation Serif", "serif", 700, 0, find_liberation("LiberationSerif-Bold.ttf")),
+    ("Liberation Mono", "monospace", 400, 0, find_liberation("LiberationMono-Regular.ttf")),
 ]
+
+# Vendored, see assets/fonts/PROVENANCE.json. Appended last by default:
+# the guest breaks score ties by pack order, so earlier faces stay preferred.
+DESKTOP_FACES = [
+    ("Inter", "sans-serif", 400, 0, str(ROOT / "assets/fonts/Inter-Regular.ttf")),
+    ("Inter", "sans-serif", 600, 0, str(ROOT / "assets/fonts/Inter-SemiBold.ttf")),
+    ("JetBrains Mono", "monospace", 400, 0, str(ROOT / "assets/fonts/JetBrainsMono-Regular.ttf")),
+]
+
+# For wm2, in --desktop packs. Never the host's copies, so that these packs are the same everywhere.
+VENDORED_LUCIDA_FACES = [
+    ("Lucida", "other", 400, 0, str(ROOT / "assets/fonts/luRS14.pcf")),
+    ("Lucida", "other", 700, 0, str(ROOT / "assets/fonts/luBS14.pcf")),
+]
+
+# Guest limits (lib/graphics/fonts.fs); exceeding any rejects the whole pack.
+MAX_FACES = 64
+MAX_FACE_BYTES = 2 * 1024 * 1024
+MAX_PACK_BYTES = 8 * 1024 * 1024
+MAX_FAMILY_BYTES = 256
 
 for _w, _stem in ((400, "luRS14"), (700, "luBS14")):
     _p = find_lucida(_stem)
@@ -87,30 +133,48 @@ def validate_font(data: bytes, path: Path):
         raise ValueError(f"{path}: unsupported font magic be=0x{sfnt_be:08x} le=0x{magic_le:08x} (expected TrueType or PCF)")
 
 
-def build_pack(entries, out_path: Path):
+def pack_bytes(entries) -> bytes:
+    if not 1 <= len(entries) <= MAX_FACES:
+        raise ValueError(f"pack has {len(entries)} faces (expected 1..{MAX_FACES})")
     buf = bytearray()
     buf += struct.pack("<4sII", b"RBTF", 1, len(entries))
     for family, gen, weight, italic, path in entries:
         data = read_font_payload(path)
         validate_font(data, path)
+        if len(data) > MAX_FACE_BYTES:
+            raise ValueError(f"{path}: {len(data)} bytes exceeds {MAX_FACE_BYTES} per face")
         fam = family.encode("utf-8")
+        if not 1 <= len(fam) <= MAX_FAMILY_BYTES:
+            raise ValueError(f"{path}: family name must be 1..{MAX_FAMILY_BYTES} bytes")
         buf += struct.pack("<BBHHHI", gen, italic, weight, len(fam), 0, len(data))
         buf += fam
         buf += data
+    if len(buf) > MAX_PACK_BYTES:
+        raise ValueError(f"pack is {len(buf)} bytes, exceeds {MAX_PACK_BYTES}")
+    return bytes(buf)
+
+
+def build_pack(entries, out_path: Path):
+    buf = pack_bytes(entries)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(buf)
     print(f"wrote {out_path}: {len(entries)} faces, {len(buf)} bytes")
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("output", type=Path)
-    p.add_argument("--add", action="append", default=[], metavar="FAMILY:GENERIC:WEIGHT:ITALIC:PATH")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--add", action="append", default=[], metavar="FAMILY:GENERIC:WEIGHT:ITALIC:PATH",
+                      help="pack only the given faces, in order (repeatable)")
+    mode.add_argument("--desktop", action="store_true",
+                      help="pack only the vendored Inter, JetBrains Mono and Lucida faces; needs no system fonts")
     args = p.parse_args()
     if args.add:
         entries = [parse_spec(s) for s in args.add]
     else:
-        entries = [(f, GENERIC[g], w, it, Path(path)) for (f, g, w, it, path) in DEFAULT_FACES]
+        faces = DESKTOP_FACES + VENDORED_LUCIDA_FACES if args.desktop else DEFAULT_FACES + DESKTOP_FACES
+        entries = [(f, GENERIC[g], w, it, Path(path)) for (f, g, w, it, path) in faces]
     build_pack(entries, args.output)
 
 

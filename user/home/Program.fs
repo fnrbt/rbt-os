@@ -27,6 +27,8 @@ let private item row flags =
     | 17 -> if available 11 then 42L else 0L // choose document
     | 18 -> if available 11 then 43L else 0L // revoke
     | 19 -> if available 12 then window 11 144 208 else 0L
+    | 20 -> if available 13 then window 12 64 96 else 0L
+    | 21 -> if available 14 then window 13 96 128 else 0L
     | _ -> 0L
 
 let main () =

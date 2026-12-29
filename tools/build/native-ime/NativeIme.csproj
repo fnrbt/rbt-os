@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Restore only: tools/build/b compiles the package's native/ sources and passes RbtLangVersion (IME_VERSION there, pinned with the archive's SHA256). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <DisableTransitiveFrameworkReferenceDownloads>true</DisableTransitiveFrameworkReferenceDownloads>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageDownload Include="Rbt.Lang" Version="[$(RbtLangVersion)]" />
+  </ItemGroup>
+</Project>

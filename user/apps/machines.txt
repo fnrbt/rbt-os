@@ -1,0 +1,14 @@
+lib/graphics/UiTextMetrics.fs
+../rbt-platform/src/TextInputContract.fs
+../rbt-platform/src/NativeWindow.fs
+../rbt-wisp/native/Reactive.fs
+../rbt-wisp/TextInput.fs
+../rbt-wisp/native/Controls.fs
+../rbt-wisp/tk86/Button.fs
+../rbt-wisp/tk86/Editors.fs
+user/machines/MachineProtocol.fs
+../rbt-wisp/editor/KeyMap.fs
+user/apps/MachinesWidgets.fs
+user/apps/MachinesModel.fs
+user/apps/MachinesView.fs
+user/apps/Machines.fs

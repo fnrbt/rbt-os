@@ -4,7 +4,7 @@ module DesktopHome
 //
 // Receives only a generic BootEnv (one full-screen undecorated Display GpuPort
 // plus generic root capabilities), builds the root AppManager/1 provider,
-// runs the wm2 hosted compositor + dynamic OsPanel, and launches apps (including
+// runs the hosted compositor + dynamic OsPanel, and launches apps (including
 // recursive MobileHome) strictly by passing dynamically minted GpuPorts through
 // AppManager/1.
 
@@ -26,27 +26,45 @@ type BootEnv =
       NetFactory: WebFactory
       BrowserCa: FrozenBuf
       FontPack: FrozenBuf
+      /// Optional wallpaper art, for desktop-home only. The caller releases it.
+      Art: FrozenBuf[]
       FontFwHome: FwPort
       FontFwApps: FwPort
       VmImage: FrozenBuf
+      /// Authority to run boot-supplied VMs. Unrelated to the browser's VmImage.
+      Vm: MachinesVm.Plan option
       SeedPackage: FrozenBuf
       DotnetAppElf: FrozenBuf
       DotnetAppPkg: FrozenBuf
       DotnetAppTitle: string
       RboMinter: RboMinter
       RecTrigger: int
-      CoKernelTriggerRing: int
+      SystemLinuxTriggerRing: int
       InitialUrl: string
-      SshCfg: SshTerm.Config.SshTargetConfig }
+      SshCfg: SshTerm.Config.SshTargetConfig
+      /// Private lane to the host Render provider, for one signed worker image.
+      /// Zero if absent. `start` takes ownership.
+      RenderInstall: SendEndpoint }
+
+/// The one executable image that may open Notes: its medium, borrowed from the
+/// boot snapshot, and its sealed ImageRva >>> 16.
+type private NotesBinding =
+    { NotesMedia: FrozenBuf
+      NotesUnit: int }
 
 type private ProviderState =
     { Gate: Ring3Gate
+      /// Size of the root desktop, which shows the machine windows.
+      Width: int
+      Height: int
       WallClock: int64
       NetFactory: WebFactory
       BrowserCa: FrozenBuf
       mutable FontPack: FrozenBuf
       FontFw: FwPort
       VmImage: FrozenBuf
+      /// Authority to run boot-supplied VMs. Unrelated to the browser's VmImage.
+      Vm: MachinesVm.Plan option
       SeedPackage: FrozenBuf
       DotnetAppElf: FrozenBuf
       DotnetAppPkg: FrozenBuf
@@ -56,29 +74,58 @@ type private ProviderState =
       SshCfg: SshTerm.Config.SshTargetConfig
       BrowserNavRing: int
       PendingLaunchRing: int
-      CoKernelTriggerRing: int
+      SystemLinuxTriggerRing: int
       InitialUrl: string
-      InitialLanes: AppManager.Lane[] }
+      Profiles: AppManager.ProfileInfo[]
+      mutable Media: RunnerMenu.Media[]
+      Notes: NotesBinding option
+      TraceInput: bool
+      InitialLanes: AppManager.Lane[]
+      /// Hands compositor server grants for machine windows to the root desktop.
+      MachineWindows: SendEndpoint
+      Updates: SystemUpdates.Server option
+      /// Zero if absent. Used once and closed at startup, never granted to a client.
+      RenderInstall: SendEndpoint }
 
 let private panelProfiles : AppManager.ProfileInfo[] =
-    [| { Id = "browser"; Label = "Browser"; Badge = "Net · TLS"; DefaultW = 800; DefaultH = 590 }
-       { Id = "network"; Label = "Network"; Badge = "Wi-Fi"; DefaultW = NetworkApp.WinW; DefaultH = NetworkApp.WinH }
-       { Id = "app-store"; Label = "App Store"; Badge = "Flathub"; DefaultW = AppStoreApp.StoreWinW; DefaultH = AppStoreApp.StoreWinH }
-       { Id = "containers"; Label = "Containers"; Badge = "Containers/1"; DefaultW = 740; DefaultH = 480 }
-       { Id = "dinah-repl"; Label = "Dinah REPL"; Badge = "CapRpc"; DefaultW = 760; DefaultH = 480 }
-       { Id = "ssh-term"; Label = "SSH Terminal"; Badge = "SSH · PTY"; DefaultW = 760; DefaultH = 490 }
-       { Id = "linux-mgr"; Label = "Linux Mgr"; Badge = "LinuxRun/1"; DefaultW = 780; DefaultH = 520 }
-       { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH }
-       { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 }
-       { Id = "logs"; Label = "Logs"; Badge = "System"; DefaultW = LogsApp.WinW; DefaultH = LogsApp.WinH } |]
+    [| { Id = "browser"; Label = "Browser"; Badge = "Net · TLS"; DefaultW = 800; DefaultH = 590; WindowFactory = false }
+       { Id = "network"; Label = "Network"; Badge = "Wi-Fi"; DefaultW = NetworkApp.WinW; DefaultH = NetworkApp.WinH; WindowFactory = false }
+       { Id = "app-store"; Label = "App Store"; Badge = "Flathub"; DefaultW = AppStoreApp.StoreWinW; DefaultH = AppStoreApp.StoreWinH; WindowFactory = false }
+       { Id = "containers"; Label = "Containers"; Badge = "Containers/1"; DefaultW = 740; DefaultH = 480; WindowFactory = false }
+       { Id = "dinah-repl"; Label = "Dinah REPL"; Badge = "CapRpc"; DefaultW = 760; DefaultH = 480; WindowFactory = false }
+       { Id = "ssh-term"; Label = "SSH Terminal"; Badge = "SSH · PTY"; DefaultW = 760; DefaultH = 490; WindowFactory = false }
+       { Id = "machines"; Label = "Machines"; Badge = "Machines"; DefaultW = 940; DefaultH = 620; WindowFactory = false }
+       { Id = "development"; Label = "Development"; Badge = "F#"; DefaultW = 800; DefaultH = 540; WindowFactory = false }
+       { Id = "development-c"; Label = "C Development"; Badge = "Podman"; DefaultW = 800; DefaultH = 540; WindowFactory = false }
+       { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH; WindowFactory = false }
+       { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380; WindowFactory = false }
+       { Id = "logs"; Label = "Logs"; Badge = "System"; DefaultW = LogsApp.WinW; DefaultH = LogsApp.WinH; WindowFactory = false } |]
 
 [<Literal>]
 let private CrashLogArg = 3
 
-let private allProfiles : AppManager.ProfileInfo[] =
-    panelProfiles
+// The linked native app is independent of this image's kernel. Its boot
+// title labels the optional catalog slot, never a grant or an actor ID.
+let private profilesForBoot width height =
+    let profiles =
+        Array.init panelProfiles.Length (fun i ->
+            let info = panelProfiles.[i]
+            if info.Id <> "machines" then info
+            else
+                // Fit small desktops, as for the native app below.
+                { info with DefaultW = max 24 (min info.DefaultW (width - 48))
+                            DefaultH = max 24 (min info.DefaultH (height - 100)) })
+    let title = PalProbe.readFwStringTrimmed "opt/rbt-os/native-app-title" 40
+    if title = "" then profiles
+    else
+        let app: AppManager.ProfileInfo =
+            { Id = "native-app"; Label = title; Badge = "Native"
+              DefaultW = max 24 (min 760 (width - 48))
+              DefaultH = max 24 (min 420 (height - 100))
+              WindowFactory = false }
+        Array.append profiles [| app |]
 
-let private findAllProfileIndex (profileId: string) : int =
+let private findProfileIndex (allProfiles: AppManager.ProfileInfo[]) (profileId: string) : int =
     let mutable found = -1
     let mutable i = 0
     while found < 0 && i < allProfiles.Length do
@@ -91,8 +138,8 @@ let private findAllProfileIndex (profileId: string) : int =
 // AppManager.allowAll lanes minted dynamically on launch.
 let private isBrowserOnly (p: AppManager.ProfileInfo) = p.Id = "browser"
 
-let private panelBadge (id: string) : string =
-    match id with
+let private panelBadge (info: AppManager.ProfileInfo) : string =
+    match info.Id with
     | "browser" -> "Web"
     | "network" -> "Wi-Fi"
     | "logs" -> "System"
@@ -100,12 +147,15 @@ let private panelBadge (id: string) : string =
     | "containers" -> "Dinah"
     | "dinah-repl" -> "CapRpc"
     | "ssh-term" -> "Linux"
-    | "linux-mgr" -> "Linux"
+    | "machines" -> "Machines"
+    | "development" -> "F#"
+    | "development-c" -> "Podman"
     | "mobile-home" -> "Nested"
     | "pkg-notes" -> "RBO"
     | "dotnet-app" -> ".NET"
+    | "native-app" -> "Native"
     | p when p.StartsWith("pwa:") -> "PWA"
-    | _ -> "App"
+    | _ -> if info.Badge = "" then "App" else info.Badge
 
 let private windowOrigin (id: string) : struct (int * int) =
     match id with
@@ -115,35 +165,13 @@ let private windowOrigin (id: string) : struct (int * int) =
     | "containers" -> struct (480, 60)
     | "dinah-repl" -> struct (240, 180)
     | "ssh-term" -> struct (420, 40)
-    | "linux-mgr" -> struct (320, 80)
+    | "development" -> struct (100, 60)
+    | "development-c" -> struct (140, 90)
     | "mobile-home" -> struct (860, 32)
     | "pkg-notes" -> struct (120, 90)
     | "dotnet-app" -> struct (160, 60)
     | p when p.StartsWith("pwa:") -> struct (200, 52)
     | _ -> struct (0, 0)
-
-// Non-capturing action sink so zero parent-heap pointers cross into linux-manager.
-let private logLinuxAction (action: LinuxManagerApp.UiAction) : unit =
-    match action with
-    | LinuxManagerApp.CreatePersistent -> putS "[LINUX-MGR] action create_persistent\n"
-    | LinuxManagerApp.CreateEphemeral -> putS "[LINUX-MGR] action create_ephemeral\n"
-    | LinuxManagerApp.StartCompartment id -> putS "[LINUX-MGR] action start id="; putd id; nl ()
-    | LinuxManagerApp.StopCompartment id -> putS "[LINUX-MGR] action stop id="; putd id; nl ()
-    | LinuxManagerApp.RollbackCompartment id -> putS "[LINUX-MGR] action rollback id="; putd id; nl ()
-    | LinuxManagerApp.DeleteCompartment id -> putS "[LINUX-MGR] action delete id="; putd id; nl ()
-    | LinuxManagerApp.SetMarkingColor (id, _) -> putS "[LINUX-MGR] action set_marking id="; putd id; nl ()
-    | LinuxManagerApp.ToggleShareNix (id, _) -> putS "[LINUX-MGR] action toggle_share_nix id="; putd id; nl ()
-    | LinuxManagerApp.ToggleToolchain (id, _, _) -> putS "[LINUX-MGR] action toggle_toolchain id="; putd id; nl ()
-    | LinuxManagerApp.SyncNixClosures id -> putS "[LINUX-MGR] action sync_nix id="; putd id; nl ()
-    | LinuxManagerApp.SetNetPolicy (id, _) -> putS "[LINUX-MGR] action set_net id="; putd id; nl ()
-    | LinuxManagerApp.ToggleAudio (id, _) -> putS "[LINUX-MGR] action toggle_audio id="; putd id; nl ()
-    | LinuxManagerApp.ToggleClipboard (id, _) -> putS "[LINUX-MGR] action toggle_clipboard id="; putd id; nl ()
-    | LinuxManagerApp.GrantVfs (id, _, _) -> putS "[LINUX-MGR] action grant_vfs id="; putd id; nl ()
-    | LinuxManagerApp.RevokeVfs (id, _) -> putS "[LINUX-MGR] action revoke_vfs id="; putd id; nl ()
-    | LinuxManagerApp.LaunchFlatpak (appId, _) -> putS "[LINUX-MGR] action launch_flatpak "; putS appId; nl ()
-    | LinuxManagerApp.NewFlatpakProfile appId -> putS "[LINUX-MGR] action new_flatpak_profile "; putS appId; nl ()
-    | LinuxManagerApp.ResetFlatpakProfile (appId, _) -> putS "[LINUX-MGR] action reset_flatpak_profile "; putS appId; nl ()
-    | LinuxManagerApp.OpenContainersApp -> putS "[LINUX-MGR] action open_containers\n"
 
 let private loadUiFonts (fontPack: FrozenBuf) : DesktopHost.UiFonts option =
     if fontPack = noFrozenBuf then None
@@ -163,7 +191,7 @@ let private loadUiFonts (fontPack: FrozenBuf) : DesktopHost.UiFonts option =
                     | None -> None
                 let lucBold = loadPcfQuery "Lucida" 700 false
                 let lucReg = loadPcfQuery "Lucida" 400 false
-                match Fonts.defaultFace view with
+                match Fonts.desktopFace view false with
                 | None -> None
                 | Some regInfo ->
                     match Fonts.readFace view regInfo.Handle with
@@ -177,7 +205,7 @@ let private loadUiFonts (fontPack: FrozenBuf) : DesktopHost.UiFonts option =
                             | None -> None
                             | Some regFace ->
                                 let boldFace =
-                                    match Fonts.matchQuery view regInfo.Family 700 false with
+                                    match Fonts.desktopFace view true with
                                     | Some bi ->
                                         match Fonts.readFace view bi.Handle with
                                         | Some bb ->
@@ -195,10 +223,9 @@ let private loadUiFonts (fontPack: FrozenBuf) : DesktopHost.UiFonts option =
 
 type private ProfileSlot =
     { Id: string
-      mutable Provisioned: bool
+      mutable Owner: BlockLease.OwnerGrant option
       mutable Generation: int
       mutable ExtraCount: int
-      mutable VolumeName: string
       mutable DirGrant: VfsScope.Grant option }
 
 let private findSlot (slots: ResizeArray<ProfileSlot>) (profileId: string) : ProfileSlot option =
@@ -209,22 +236,21 @@ let private findSlot (slots: ResizeArray<ProfileSlot>) (profileId: string) : Pro
         i <- i + 1
     found
 
-let private openDesktopDiskAdmin () : DiskAdmin.Registry * (unit -> unit) =
-    let reg = DiskAdmin.createRegistry ()
-    let cleanups = ResizeArray<unit -> unit>()
-    let rootPartIdx = if partScanDone <> 0 then partFind PART_ROOT_JFS 0 else -1
-    let rootDev = if rootPartIdx >= 0 then partDev rootPartIdx else -1
-    for devIdx = 0 to bdevCount - 1 do
-        let isRoot = (devIdx = rootDev) || (partScanDone = 0 && devIdx = 0)
-        match DiskAdmin.ofRawBdev reg devIdx isRoot with
-        | Some (_, cleanup) -> cleanups.Add cleanup
-        | None -> ()
-    let cleanupAll () =
-        let mutable i = 0
-        while i < cleanups.Count do
-            cleanups.[i] ()
-            i <- i + 1
-    (reg, cleanupAll)
+/// The font pack and the load status, which is positive on success.
+let private loadFontFile (tag: string) (client: FwClient) : struct (FrozenBuf * int) =
+    let h = fwLoad client "fonts.rbtf" 30000000
+    if h > 0 then
+        let fb = bufFreeze h
+        if fb <> noFrozenBuf then
+            putS tag; putS " loaded fonts.rbtf ("
+            putd (bufFrozenLength fb); putS " B)\n"
+        else
+            putS tag; putS " fonts.rbtf freeze failed\n"
+            bufRelease h
+        struct (fb, h)
+    else
+        putS tag; putS " fonts.rbtf load failed err="; putd h; nl ()
+        struct (noFrozenBuf, h)
 
 let private loadEspFonts (tag: string) (existing: FrozenBuf) (fw: FwPort) : FrozenBuf =
     if existing <> noFrozenBuf then
@@ -232,22 +258,184 @@ let private loadEspFonts (tag: string) (existing: FrozenBuf) (fw: FwPort) : Froz
         existing
     elif not (fwPortValid fw) then noFrozenBuf
     else
-        let client = fwClientOpen fw
-        let h = fwLoad client "fonts.rbtf" 30000000
+        let struct (fonts, _) = loadFontFile tag (fwClientOpen fw)
         fwClosePort fw
-        if h > 0 then
-            let fb = bufFreeze h
-            if fb <> noFrozenBuf then
-                putS tag; putS " loaded fonts.rbtf ("
-                putd (bufFrozenLength fb); putS " B)\n"
-                fb
+        fonts
+
+/// The connection or its volumes are gone, so asking for another file is
+/// pointless. A timed-out client may still have a reply in flight.
+let private firmwareGone (status: int) : bool =
+    status = FW_ENOTCONN || status = FW_ETIMEDOUT || status = FW_ENOESP
+
+/// Fetch the art which boot did not supply. It is decoration, so all files
+/// together may delay the desktop only briefly.
+let private loadEspArt (client: FwClient) : unit =
+    let deadline = deadlineInMs 3000L<ms>
+    let mutable art = 0
+    while art < DesktopArt.count do
+        if not (DesktopArt.has art) then
+            // fwLoad takes a timeout of zero to mean forever.
+            let left = int (remainingUs deadline)
+            let h = if left > 0 then fwLoad client (DesktopArt.fileName art) left else FW_ETIMEDOUT
+            if h > 0 then
+                let mutable source = noFrozenBuf
+                if bufLen h = DesktopArt.sourceBytes then
+                    source <- bufFreeze h
+                    // The service drops its own reference just after replying,
+                    // and only a sole owner may freeze.
+                    let mutable tries = 0
+                    while source = noFrozenBuf && tries < 20 do
+                        syncUntil Never (deadlineInMs 1L<ms>) |> ignore
+                        source <- bufFreeze h
+                        tries <- tries + 1
+                if source = noFrozenBuf then
+                    putS "[DESKTOP-HOME] unusable "; putS (DesktopArt.fileName art); nl ()
+                    bufRelease h
+                else DesktopArt.adopt art source |> ignore
+            elif firmwareGone h then art <- DesktopArt.count
+        art <- art + 1
+
+/// Fonts first, then art, on one client: its state tracks the reply in flight.
+let private loadHomeFiles (inheritedFonts: FrozenBuf) (fw: FwPort) : FrozenBuf =
+    if not (fwPortValid fw) then inheritedFonts
+    else
+        let client = fwClientOpen fw
+        let struct (fonts, status) =
+            if inheritedFonts <> noFrozenBuf then struct (inheritedFonts, 0)
+            else loadFontFile "[DESKTOP-HOME]" client
+        if not (firmwareGone status) then loadEspArt client
+        fwClosePort fw
+        fonts
+
+/// True when pkg-notes is bound to exactly `r` and nothing else.
+let private notesBoundTo (store: Packages.PackageStore) (r: Packages.PackageRef) : bool =
+    match Packages.profileRefs store "pkg-notes" with
+    | Packages.Ok refs ->
+        refs.Length = 1
+        && refs.[0].Name = r.Name
+        && refs.[0].Version = r.Version
+        && refs.[0].DigestHex = r.DigestHex
+    | Packages.Err _ -> false
+
+/// Stage this boot's local seed and bind pkg-notes to its canonical ref. The
+/// store may persist, so only the returned ref authorizes a native launch;
+/// None means whatever an earlier boot left bound must not run.
+let private stageSeedNotes (store: Packages.PackageStore) (seed: FrozenBuf) : Packages.PackageRef option =
+    let failed (step: string) : Packages.PackageRef option =
+        putS "[PACKAGES] WARN "; putS step; putS " failed\n"
+        None
+    if seed = noFrozenBuf then None
+    else
+        match bufFrozenBytes seed (bufFrozenLength seed) with
+        | None -> failed "seed read"
+        | Some rboBytes ->
+            match Packages.beginStage store "pkg-notes" "1.0.0" Packages.TrustedManagedRbo [||] [| "app.rbo" |] with
+            | Packages.Err _ -> failed "beginStage"
+            | Packages.Ok stage ->
+                match Packages.addAsset stage "app.rbo" rboBytes with
+                | Packages.Err _ -> failed "addAsset"
+                | Packages.Ok () ->
+                    // The digest is recomputed from the seed bytes, even if already installed.
+                    match Packages.commitStage stage with
+                    | Packages.Err _ -> failed "commitStage"
+                    | Packages.Ok pkgRef ->
+                        // An exact binding needs no index write.
+                        let bound =
+                            notesBoundTo store pkgRef
+                            || (match Packages.bindProfile store "pkg-notes" [| pkgRef |] with
+                                | Packages.Ok _ -> true
+                                | Packages.Err _ -> false)
+                        if not bound then failed "bindProfile"
+                        else
+                            putS "[PACKAGES] committed pkg-notes@1.0.0 sha256="
+                            putS (if pkgRef.DigestHex.Length > 12 then pkgRef.DigestHex.Substring(0, 12) else pkgRef.DigestHex)
+                            putS " (TrustedManagedRbo)\n"
+                            Some pkgRef
+
+/// Boot parent only: fw_cfg has one shared cursor. The trusted launcher that wrote
+/// the catalog may also write opt/fsc/home-notes (see HomeActivation.selectNotes).
+/// The ID is resolved here, once, against the media of the same boot.
+let private readNotes (media: RunnerMenu.Media[]) : NotesBinding option =
+    let file = hvFwcfgFile "opt/fsc/home-notes"
+    if file = 0L then None
+    else
+        let size = file >>> 16
+        let selector =
+            if size > int64 HomeActivation.maxSelector then Array.zeroCreate<byte> 0
             else
-                putS tag; putS " fonts.rbtf freeze failed\n"
-                bufRelease h
-                noFrozenBuf
+                fwcfgSel (int (file &&& 0xFFFFL))
+                let data = Array.zeroCreate<byte> (int size)
+                for i = 0 to data.Length - 1 do data.[i] <- byte (fwcfgByte ())
+                data
+        let ids = Array.init media.Length (fun i -> let (id, _, _) = media.[i] in id)
+        match HomeActivation.selectNotes selector ids with
+        | Some (struct (index, imageUnit)) ->
+            let (id, _, data) = media.[index]
+            putS "[HOME] Notes activation for "; putS id; putS " unit="; putd imageUnit; nl ()
+            Some { NotesMedia = data; NotesUnit = imageUnit }
+        | None ->
+            putS "[HOME] invalid home-notes selector ignored\n"
+            None
+
+/// Runs in the NT worker, at most once. A separate function, so that the closure
+/// copied into the worker can hold nothing but the worker's own client.
+let private notesResources (client: AppManager.Client) : (unit -> int64) -> NtResources.Grant =
+    NtResources.singleUse (fun _ ->
+        let struct (shell, _) = HomeActivation.createWithNotes (ShellActivation.create ()) client
+        let providers: NtResources.Providers =
+            { Pad = None; Shell = Some shell; Print = None; Trust = None; Web = None }
+        NtResources.create providers)
+
+/// Runs in the provider, for each private launch of the bound medium. The lane can
+/// only activate pkg-notes, and closes when the launch is revoked or retires.
+let private notesWire (srv: AppManager.Server) (imageUnit: int) : NtRunner.LaunchWire =
+    fun current onClose worker ->
+        let struct (client, revoke) = AppManager.mintActivation srv "pkg-notes" current
+        if not (AppManager.clientAvailable client) then [||]
         else
-            putS tag; putS " fonts.rbtf load failed err="; putd h; nl ()
-            noFrozenBuf
+            // Registered first, so that a failed move cannot leave the lane open.
+            onClose revoke
+            let moved = AppManager.moveClient client worker
+            if not (AppManager.clientAvailable moved) then [||]
+            else
+                let grant: Usermode.UmLaunchGrant =
+                    { ImageUnit = imageUnit
+                      Tcp = None
+                      Resources = Some (notesResources moved)
+                      SharedGroup = 0 }
+                [| grant |]
+
+/// Send the running generation's GPU worker to the host Render provider, at most
+/// once. Always closes the lane, so the receiver sees EOF if nothing was sent.
+/// Only a verified signed generation can supply the worker; there is no fallback.
+let private installRenderWorker (tx: SendEndpoint) (storeOpt: Packages.PackageStore option) : unit =
+    if int64 tx <> 0L then
+        try
+            let worker : (Packages.PackageRef * byte[]) option =
+                match storeOpt with
+                | Some store when PackageDeployment.requiresGeneration () ->
+                    match PackageDeployment.runningGeneration store with
+                    | None -> None
+                    | Some os ->
+                        // The bytes are a private copy, so the lease can end here.
+                        try
+                            GenerationLoader.gpuWorker os
+                        finally
+                            InstalledDeployment.closeGeneration os
+                | Some _ | None -> None
+            match worker with
+            | None -> putS "[RENDER-INSTALL] no signed worker\n"
+            | Some (package, bytes) ->
+                let image = CapRpc.freezeBytes bytes
+                // A queued frame holds its own reference.
+                let sent = image <> noFrozenBuf && bufFrozenSend4 tx 1 0 image 0
+                if image <> noFrozenBuf then bufFrozenRelease image
+                if sent then
+                    putS "[RENDER-INSTALL] worker version="; putS package.Version
+                    putS " bytes="; putd bytes.Length; nl ()
+                else putS "[RENDER-INSTALL] WARN worker not delivered\n"
+        finally
+            endpointCloseSend tx |> ignore
 
 let private providerRun (st: ProviderState) =
     bufCapStrict ()
@@ -257,54 +445,108 @@ let private providerRun (st: ProviderState) =
     if st.FontPack <> noFrozenBuf then bufFrozenTake st.FontPack |> ignore
     st.FontPack <- loadEspFonts "[PROFILES]" st.FontPack st.FontFw
     if st.VmImage <> noFrozenBuf then bufFrozenTake st.VmImage |> ignore
+    MachinesVm.take st.Vm
     if st.SeedPackage <> noFrozenBuf then bufFrozenTake st.SeedPackage |> ignore
     if st.DotnetAppElf <> noFrozenBuf then bufFrozenTake st.DotnetAppElf |> ignore
     if st.DotnetAppPkg <> noFrozenBuf then bufFrozenTake st.DotnetAppPkg |> ignore
+    // All or none: after a failed take there is nothing to install or release.
+    if not (RunnerMenu.take st.Media) then
+        putS "[APP-MGR] WARN runner media unavailable\n"
+        st.Media <- [||]
 
-    let me = currentProcIdentity ()
+    let me =currentProcIdentity ()
+    let allProfiles = st.Profiles
     let srv = AppManager.createServer me allProfiles st.InitialLanes
     let profileSvc = ProfileServices.createServer me
-    if st.DotnetAppElf <> noFrozenBuf then
+    let compilerInstalled = st.DotnetAppTitle = "rbtc" && st.DotnetAppElf <> noFrozenBuf && st.DotnetAppPkg <> noFrozenBuf
+    if st.DotnetAppElf <> noFrozenBuf && st.DotnetAppTitle <> "rbtc" then
         let label = if st.DotnetAppTitle.Length > 0 then st.DotnetAppTitle else "Avalonia"
         AppManager.addCatalogItem srv
             { Id = "dotnet-app"
               Label = label
               Badge = ".NET"
               DefaultW = 960
-              DefaultH = 640 }
+              DefaultH = 640
+              WindowFactory = false }
         putS "[DOTNET-APP] registered menu item "; putS label; nl ()
+    // Only the provider owns the volume connection. Mount on first use,
+    // after discovery; a failed persistent mount must not look like an empty project.
+    let mutable projects: VfsScope.Grant option = None
+    let openProject (id: string) =
+        if projects.IsNone then
+            let provider =
+                if not developmentJfs then Some (VfsScope.createMemProvider ())
+                elif partWaitScan (deadlineInMs 10000L<ms>) then RootVolume.mount () |> Option.map VolumeStore.volumeProvider
+                else None
+            match provider with
+            | None -> putS "[DEV] workspace volume unavailable\n"
+            | Some p ->
+                match VfsScope.issueRootGrant p 1L "" VfsScope.ReadWrite 1073741824L 100000 with
+                | VfsScope.Ok root ->
+                    VfsScope.mkdir root "projects" |> ignore
+                    match VfsScope.narrow root 2L "projects" VfsScope.ReadWrite 1073741824L 100000 with
+                    | VfsScope.Ok grant -> projects <- Some grant
+                    | VfsScope.Err _ -> putS "[DEV] cannot open projects directory\n"
+                | VfsScope.Err _ -> putS "[DEV] workspace root unavailable\n"
+        match projects with
+        | None -> None
+        | Some root ->
+            VfsScope.mkdir root id |> ignore
+            match VfsScope.narrow root 3L id VfsScope.ReadWrite 268435456L 50000 with
+            | VfsScope.Ok grant -> Some grant
+            | VfsScope.Err _ -> None
     let linuxStore = LinuxCompartments.createStore ()
     LinuxCompartments.seedDefaultCompartments linuxStore
-    let mutable coKernelWoken = false
+    let mutable systemLinuxWoken = false
     let installRing = ringCreate 2
-    let coKernelHookOpt : LinuxCompartments.CoKernelHook option =
-        if st.CoKernelTriggerRing = 0 && kIsNull (hvCoKernelBridgeGetActive ()) then None
+    let systemLinuxHookOpt : LinuxCompartments.SystemLinuxHook option =
+        if st.SystemLinuxTriggerRing = 0 && kIsNull (hvSystemLinuxBridgeGetActive ()) then None
         else
             Some
-                { EnsureConnected = fun () ->
-                      let ctl = hvCoKernelBridgeGetActive ()
-                      if hvCoKernelBridgeConnected ctl then true
+                { OpenBuildProject = fun id ->
+                      if id = "development-c" then openProject id |> Option.map LinuxCompartments.createPortalVfsFromScope
+                      else None
+                  SetVmRunning = fun spec start ->
+                      let op =
+                          match spec.Mode with
+                          | LinuxCompartments.Persistent -> if start then 2 else 4
+                          | LinuxCompartments.Ephemeral -> if start then 3 else 5
+                          | LinuxCompartments.SystemLinux -> 0
+                      op <> 0 && st.SystemLinuxTriggerRing <> 0 &&
+                          HvCompose.triggerLinux st.SystemLinuxTriggerRing op spec.Id spec.Marking.Label spec.Marking.AccentRgb
+                  // None means unknown, never stopped.
+                  IsVmRunning = fun spec ->
+                      if st.SystemLinuxTriggerRing = 0 || spec.Mode = LinuxCompartments.SystemLinux then None
                       else
-                          if st.CoKernelTriggerRing <> 0 && not coKernelWoken then
-                              coKernelWoken <- true
-                              putS "[APP-MGR] waking lazy Linux co-kernel\n"
-                              ringTryWriteWake st.CoKernelTriggerRing 1 |> ignore
-                          putS "[APP-MGR] waiting for lazy co-kernel port 5002...\n"
-                          let ready = hvCoKernelWaitConnected (deadlineInMs 35000L<ms>)
-                          putS (if ready then "[APP-MGR] co-kernel port 5002 CONNECTED\n" else "[APP-MGR] co-kernel port 5002 TIMEOUT\n")
+                          let op = if spec.Mode = LinuxCompartments.Persistent then 7 else 8
+                          HvCompose.queryLinux st.SystemLinuxTriggerRing op spec.Id spec.Marking.Label spec.Marking.AccentRgb
+                  TryRollback = fun spec ->
+                      spec.Mode = LinuxCompartments.Persistent && st.SystemLinuxTriggerRing <> 0 &&
+                          HvCompose.triggerLinux st.SystemLinuxTriggerRing 6 spec.Id spec.Marking.Label spec.Marking.AccentRgb
+                  EnsureConnected = fun () ->
+                      let ctl = hvSystemLinuxBridgeGetActive ()
+                      if hvSystemLinuxBridgeConnected ctl then true
+                      else
+                          if st.SystemLinuxTriggerRing <> 0 && not systemLinuxWoken then
+                              systemLinuxWoken <- true
+                              putS "[APP-MGR] waking lazy System Linux\n"
+                              ringTryWriteWake st.SystemLinuxTriggerRing 1 |> ignore
+                          putS "[APP-MGR] waiting for lazy System Linux port 5002...\n"
+                          let ready = hvSystemLinuxWaitConnected (deadlineInMs 35000L<ms>)
+                          putS (if ready then "[APP-MGR] System Linux port 5002 CONNECTED\n" else "[APP-MGR] System Linux port 5002 TIMEOUT\n")
                           ready
                   ArmInstall = fun () ->
-                      let ctl = hvCoKernelBridgeGetActive ()
+                      let ctl = hvSystemLinuxBridgeGetActive ()
                       if installRing = 0 || kIsNull ctl then false
                       else
-                          hvCoKernelInstallSubscribe ctl installRing
+                          hvSystemLinuxInstallSubscribe ctl installRing
                           true
-                  TakeInstall = fun () -> hvCoKernelInstallTake installRing
+                  TakeInstall = fun () -> hvSystemLinuxInstallTake installRing
                   Transact = fun json timeoutMs ->
-                      let ctl = hvCoKernelBridgeGetActive ()
-                      if kIsNull ctl then LinuxCompartments.Err "co-kernel not connected"
+                      let ctl = hvSystemLinuxBridgeGetActive ()
+                      if kIsNull ctl then LinuxCompartments.Err "System Linux not connected"
                       else
-                          match hvCoKernelBridgeTransact ctl json timeoutMs with
+                          match hvSystemLinuxBridgeTransact ctl json timeoutMs with
                           | Ok s -> LinuxCompartments.Ok s
                           | Error e -> LinuxCompartments.Err e
                   CloseWindow = fun () ->
@@ -318,18 +560,11 @@ let private providerRun (st: ProviderState) =
                           hvWaylandBridgePushInput ctl 0x0100001D
                           hvWaylandBridgeWaitClose ctl (deadlineInMs 1500L<ms>)
                           true }
-    let linuxRpc = LinuxCompartments.createRpcServerWithCoKernel me linuxStore true coKernelHookOpt
+    let linuxRpc = LinuxCompartments.createRpcServerWithSystemLinux me linuxStore true systemLinuxHookOpt
     putS "[APP-MGR] LinuxRun/1 CapRpc server ready\n"
     let svcScratch = pageAllocK ()
 
-    let blockPoolOpt =
-        match BlockPool.formatAndOpen (BlockLease.createRamBackend 256) 32 with
-        | BlockPool.Ok cat ->
-            putS "[APP-MGR] BlockPool ready (256 blocks, max 32 volumes)\n"
-            Some cat
-        | BlockPool.Err _ ->
-            putS "[APP-MGR] WARN BlockPool init failed\n"
-            None
+    let blockPoolOpt, closePool = AppStorage.openPool ()
 
     let vfsProvider = VfsScope.createProvider (VfsScope.memStore ())
     let vfsRootOpt =
@@ -340,86 +575,184 @@ let private providerRun (st: ProviderState) =
         | VfsScope.Err _ -> None
 
     // Root Packages/1 store backing dynamic .rbo apps (trusted provenance gate).
-    let pkgStoreOpt =
-        match Packages.createStore (BlockLease.createRamBackend 1280) 16 with
-        | Packages.Ok store ->
-            if st.SeedPackage <> noFrozenBuf then
-                let pkgLen = bufFrozenLength st.SeedPackage
-                match bufFrozenBytes st.SeedPackage pkgLen with
-                | Some rboBytes ->
-                    match Packages.beginStage store "pkg-notes" "1.0.0" Packages.TrustedManagedRbo [||] [| "app.rbo" |] with
-                    | Packages.Ok stage ->
-                        match Packages.addAsset stage "app.rbo" rboBytes with
-                        | Packages.Ok () ->
-                            match Packages.commitStage stage with
-                            | Packages.Ok pkgRef ->
-                                match Packages.bindProfile store "pkg-notes" [| pkgRef |] with
-                                | Packages.Ok _ ->
-                                    let prefix =
-                                        if pkgRef.DigestHex.Length > 12 then pkgRef.DigestHex.Substring(0, 12)
-                                        else pkgRef.DigestHex
-                                    putS "[PACKAGES] committed pkg-notes@1.0.0 sha256="
-                                    putS prefix
-                                    putS " (TrustedManagedRbo)\n"
-                                | Packages.Err _ -> putS "[PACKAGES] WARN bindProfile failed\n"
-                            | Packages.Err _ -> putS "[PACKAGES] WARN commitStage failed\n"
-                        | Packages.Err _ -> putS "[PACKAGES] WARN addAsset failed\n"
-                    | Packages.Err _ -> putS "[PACKAGES] WARN beginStage failed\n"
-                | None -> ()
-            Some store
-        | Packages.Err _ ->
-            putS "[PACKAGES] WARN Packages/1 init failed\n"
-            None
+    // Only the local seed is trusted here; imports get no automatic trust.
+    let pkgStoreOpt, closePackages = PackageDeployment.openStore st.NetFactory
+    installRenderWorker st.RenderInstall pkgStoreOpt
+    // Signed OS generations carry their own Notes, so a seed is never staged.
+    let seedNotesRef =
+        if PackageDeployment.requiresGeneration () then None
+        else pkgStoreOpt |> Option.bind (fun store -> stageSeedNotes store st.SeedPackage)
 
-    let appReg = AppRunner.createRegistry ()
-    let pwaHost : AppRunner.IPwaHost<GpuPort, ProcIdentity> =
+    let appReg : AppRunner.Registry<GpuPort, ProcIdentity> = AppRunner.createRegistry ()
+    let browserPwaHost : AppRunner.IPwaHost<GpuPort, ProcIdentity> =
         BrowserApp.createPwaHost st.Gate st.WallClock st.NetFactory st.BrowserCa st.FontPack st.VmImage
+    // Same host authority; only adds the launch log.
+    let pwaHost : AppRunner.IPwaHost<GpuPort, ProcIdentity> =
+        { HostId = browserPwaHost.HostId
+          SupportsMinimalChrome = browserPwaHost.SupportsMinimalChrome
+          SupportsOriginLock = browserPwaHost.SupportsOriginLock
+          LaunchPwa = fun (req: AppRunner.PwaLaunchRequest) (port: GpuPort) ->
+              let pid = browserPwaHost.LaunchPwa req port
+              putS "[APP-MGR] launched PWA "; putS req.AppId
+              putS " host="; putS browserPwaHost.HostId
+              putS " profile="; putS req.ProfileId
+              putS " gen="; putd req.Generation
+              putS " storage="; putS req.StorageVfsRoot
+              putS " origins="; putd req.AllowedOrigins.Length; nl ()
+              pid }
+    let pwaRunner = AppRunner.pwaRunner pwaHost
+
+    // Runner entries have no ProfileSlot: their provider owns their storage.
+    // Only a persistent pool has a close; the temporary RAM pool is not durable.
+    let durablePool = if closePool.IsSome then blockPoolOpt else None
+    // Matched by the medium itself. No other medium's launches are wired.
+    let notesFor (medium: FrozenBuf) : NtRunner.LaunchWire option =
+        match st.Notes with
+        | Some notes when notes.NotesMedia = medium -> Some (notesWire srv notes.NotesUnit)
+        | _ -> None
+    let menu = RunnerMenu.installWithGrants notesFor st.Gate st.WallClock st.Media appReg durablePool
+    for i = 0 to menu.Entries.Length - 1 do
+        AppManager.addCatalogItem srv menu.Entries.[i].Info
+
+    let queueProfile (profileId: string) (argCode: int) : bool =
+        if st.PendingLaunchRing = 0 then false
+        else
+            let idx = findProfileIndex allProfiles profileId
+            if idx >= 0 then
+                putS "[APP-MGR] queued launch "; putS profileId; nl ()
+                ringTryWriteWake st.PendingLaunchRing ((idx <<< 16) ||| (argCode &&& 0xFFFF)) = 1
+            else false
+
+    // Machines/1: this process composes the providers it has authority for.
+    // Clients name a machine's provider only by its token, never by a label.
+    let machineGrants = ResizeArray<struct (int64 * MachineProtocol.Provider)>()
+    // Tokens which name the same authority after a reboot. Only their pins are saved.
+    let durableTokens = ResizeArray<int64>()
+    let delegateMachines (token: int64) (durable: bool) (provider: MachineProtocol.Provider) : unit =
+        machineGrants.Add (struct (token, provider))
+        if durable then durableTokens.Add token
+        putS "[MACHINES] delegated "; putS provider.Label; nl ()
+    // Process serials are positive and not reused within a boot. The top bits
+    // keep each kind of grant in its own range.
+    let sessionTag = int64 me >>> 32
+    let openContainers () = queueProfile "containers" 0
+    delegateMachines (0x1000000000000000L ||| sessionTag) false
+        (MachinesLinux.create linuxStore systemLinuxHookOpt openContainers)
+    let mutable closeNt: (unit -> unit) option = None
+    if menu.Providers.Length > 0 then
+        // The volume's ID identifies this installation. Only a missing volume is
+        // created; after any other error the grant lasts for this session.
+        let installation =
+            match durablePool with
+            | None -> None
+            | Some cat ->
+                let name = "machines/nt-installation"
+                let opened =
+                    match BlockPool.openOwner cat name with
+                    | BlockPool.Err BlockPool.NotFound -> BlockPool.provisionVolume cat name 1 1
+                    | other -> other
+                match opened with
+                | BlockPool.Ok owner ->
+                    let id = BlockLease.volumeId owner
+                    if id > 0L && id < 0x1000000000000000L then Some id else None
+                | BlockPool.Err _ -> None
+        let struct (token, durable) =
+            match installation with
+            | Some id -> struct (0x2000000000000000L ||| id, true)
+            | None ->
+                putS "[MACHINES] no durable NT installation; its pins last for this session\n"
+                struct (0x3000000000000000L ||| sessionTag, false)
+        let (provider, close) =
+            MachinesNt.create menu appReg durablePool (MachineWindows.openFactory st.MachineWindows)
+        closeNt <- Some close
+        delegateMachines token durable provider
+    if st.Vm.IsSome then
+        delegateMachines (MachinesVm.grantToken st.Vm) (MachinesVm.durableGrant st.Vm)
+            (MachinesVm.create st.Vm (MachineWindows.openWindow st.MachineWindows))
+    let environments =
+        MachinesEnvironment.register pkgStoreOpt durablePool st.Gate st.MachineWindows
+            st.Width st.Height st.RboMinter delegateMachines
+    putS "[MACHINES] providers ready count="; putd machineGrants.Count; nl ()
+    let isDurable (token: int64) : bool =
+        let mutable found = false
+        for i = 0 to durableTokens.Count - 1 do
+            if durableTokens.[i] = token then found <- true
+        found
+    let pins = MachinePins.create srv durablePool isDurable
+    let machines = MachineServer.create (machineGrants.ToArray()) (Some (MachinePins.service pins))
+    MachinesEnvironment.bindLifetime environments machines
+    let refreshPins () = MachinePins.refresh pins (MachineServer.pins machines)
+    MachineServer.onChanged machines refreshPins
+    refreshPins ()
+
+    // Ids installed through registerPwa. Other registry entries and built-in
+    // profiles never count as an already-installed PWA.
+    let installedPwas = ResizeArray<string>()
+    let isInstalledPwa (appId: string) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while not found && i < installedPwas.Count do
+            if installedPwas.[i] = appId then found <- true
+            i <- i + 1
+        found
 
     let profileSlots = ResizeArray<ProfileSlot>()
     for i = 0 to allProfiles.Length - 1 do
         profileSlots.Add
             { Id = allProfiles.[i].Id
-              Provisioned = false
-              Generation = 0
+              Owner = None
+              Generation = 1
               ExtraCount = 0
-              VolumeName = ""
               DirGrant = None }
 
+    // Grants come from the installed manifest, which registration canonicalized.
+    // Only new profiles get them; a reset profile stays without grants.
+    let createPwaProfile (app: AppRunner.AppManifest) (profileId: string) (displayName: string) =
+        AppRunner.createProfileWithPolicy appReg app.AppId profileId displayName app.DeclaredCaps ("origins:" + app.OriginAllowlist.[0])
+
     let registerPwa (appId: string) (name: string) (startUrl: string) (origin: string) : bool =
-        match AppRunner.getApp appReg appId with
-        | Some existing -> existing.Runner = AppRunner.Pwa
-        | None ->
+        if isInstalledPwa appId then true
+        elif (AppRunner.getApp appReg appId).IsSome || (findSlot profileSlots appId).IsSome then
+            putS "[APP-MGR] WARN PWA register failed: app id already in use"; nl ()
+            false
+        else
             let manifest : AppRunner.AppManifest =
                 { AppId = appId
                   Name = name
-                  Runner = AppRunner.Pwa
+                  Requirement = AppRunner.PwaRequirement
                   ArtifactRef = startUrl
                   DeclaredCaps = [| "Net"; "VfsScope"; "Fonts/1" |]
                   OriginAllowlist = [| origin |]
-                  MinimalChrome = true }
-            match AppRunner.registerApp appReg manifest with
+                  MinimalChrome = true
+                  PackageVersion = None }
+            match AppRunner.registerApp appReg pwaRunner manifest with
             | AppRunner.Err e ->
                 putS "[APP-MGR] WARN PWA register failed: "; putS e; nl ()
                 false
             | AppRunner.Ok _ ->
-                match AppRunner.createProfile appReg appId "default" "Default" with
+                let created =
+                    match AppRunner.getApp appReg appId with
+                    | Some app -> createPwaProfile app "default" "Default"
+                    | None -> AppRunner.Err "app not found"
+                match created with
                 | AppRunner.Err e ->
                     putS "[APP-MGR] WARN PWA default profile failed: "; putS e; nl ()
                     false
                 | AppRunner.Ok spec ->
+                    installedPwas.Add appId
                     profileSlots.Add
                         { Id = appId
-                          Provisioned = false
-                          Generation = 0
+                          Owner = None
+                          Generation = 1
                           ExtraCount = 0
-                          VolumeName = ""
                           DirGrant = None }
                     AppManager.addCatalogItem srv
                         { Id = appId
                           Label = name
                           Badge = "PWA"
                           DefaultW = 820
-                          DefaultH = 600 }
+                          DefaultH = 600
+                          WindowFactory = false }
                     putS "[APP-MGR] installed PWA "; putS appId
                     putS " name=\""; putS name
                     putS "\" url="; putS startUrl
@@ -430,18 +763,14 @@ let private providerRun (st: ProviderState) =
     let mutable browserLaunched = false
 
     let ensureDefaultProvisioned (profileId: string) =
-        match findSlot profileSlots profileId with
-        | Some slot ->
-            if not slot.Provisioned then
-                slot.Provisioned <- true
-                if slot.Generation < 1 then slot.Generation <- 1
-                let volName = profileId + "/gen" + string slot.Generation
-                match blockPoolOpt with
-                | Some cat ->
-                    match BlockPool.provisionVolume cat volName 4 16 with
-                    | BlockPool.Ok _ -> slot.VolumeName <- volName
-                    | BlockPool.Err _ -> ()
-                | None -> ()
+        match findSlot profileSlots profileId, blockPoolOpt with
+        | Some slot, Some cat when slot.Owner.IsNone ->
+            let volName = AppStorage.defaultName profileId
+            match AppStorage.openAppVolume cat volName with
+            | BlockPool.Err _ ->
+                putS "[APP-MGR] cannot open profile blocks "; putS volName; nl ()
+            | BlockPool.Ok owner ->
+                slot.Owner <- Some owner
                 match vfsRootOpt with
                 | Some root ->
                     let appDir = "profiles/" + profileId
@@ -450,21 +779,22 @@ let private providerRun (st: ProviderState) =
                     VfsScope.mkdir root genDir |> ignore
                     match VfsScope.narrow root (int64 slot.Generation + 10L) genDir VfsScope.ReadWrite (64L * 1024L) 32 with
                     | VfsScope.Ok g ->
-                        ProfileServices.writeConfigKv g profileId slot.Generation 0 |> ignore
                         slot.DirGrant <- Some g
                     | VfsScope.Err _ -> ()
                 | None -> ()
-                putS "[APP-MGR] provisioned default profile "
+                putS "[APP-MGR] opened default profile "
                 putS profileId
                 putS " gen="
                 putd slot.Generation
                 putS " vol="
                 putS volName
-                putS " blocks=4\n"
-        | None -> ()
+                nl ()
+        | _ -> ()
 
     let launchProfile (profileId: string) (handedPort: GpuPort) (w: int) (h: int) (argCode: int) : ProcIdentity =
         match profileId with
+        | "native-app" ->
+            NativeWindowHost.spawn handedPort None w h st.TraceInput
         | "browser" ->
             ensureDefaultProvisioned profileId
             let navRing = if not browserLaunched then st.BrowserNavRing else 0
@@ -526,18 +856,12 @@ let private providerRun (st: ProviderState) =
             let pClient = AppManager.mintClient srv AppManager.allowAll
             let sEnv: AppStoreApp.Env =
                 { RpcClient = if LinuxCompartments.rpcClientAvailable rpcClient then Some rpcClient.Channel else None
-                  InstallRing = if coKernelHookOpt.IsSome then installRing else 0
+                  InstallRing = if systemLinuxHookOpt.IsSome then installRing else 0
                   AppMgr = pClient
                   FontsBuf = st.FontPack }
             AppStoreApp.start handedPort w h sEnv
-        | "linux-mgr" ->
-            ensureDefaultProvisioned profileId
-            let rpcClient = LinuxCompartments.mintRpcClient linuxRpc
-            let lEnv: LinuxManagerApp.Env =
-                { DispatchAction = logLinuxAction
-                  RpcClient = if LinuxCompartments.rpcClientAvailable rpcClient then Some rpcClient.Channel else None
-                  FontsBuf = st.FontPack }
-            LinuxManagerApp.start handedPort w h lEnv
+        | "machines" ->
+            NativeWindowHost.spawnMachines handedPort (MachineServer.mint machines) w h
         | "mobile-home" ->
             ensureDefaultProvisioned profileId
             let pClient = AppManager.mintClient srv AppManager.allowAll
@@ -548,62 +872,105 @@ let private providerRun (st: ProviderState) =
             MobileHome.start handedPort mEnv
         | "pkg-notes" ->
             ensureDefaultProvisioned profileId
-            match pkgStoreOpt with
-            | None ->
-                putS "[PKG-APP] FAIL no Packages/1 store\n"
-                gpuClosePort handedPort
-                0L<procidentity>
-            | Some store ->
+            let session =
+                match findSlot profileSlots profileId with
+                | Some slot ->
+                    match slot.Owner with
+                    | Some owner ->
+                        match BlockLease.delegateSession owner true with
+                        | BlockLease.Ok grant -> Some (slot, grant)
+                        | BlockLease.Err _ -> None
+                    | None -> None
+                | None -> None
+            let signed = PackageDeployment.requiresGeneration ()
+            // A persisted binding alone is not authority to run native code.
+            let seedCurrent =
+                match pkgStoreOpt, seedNotesRef with
+                | Some store, Some seedRef -> notesBoundTo store seedRef
+                | _ -> false
+            let refuse (reason: string) : (Packages.PackageRef * TrustedRbo) option =
+                putS "[PKG-APP] FAIL "
+                putS reason
+                putS "\n"
+                None
+            // Verify the running generation again for each launch. Nothing else
+            // authorizes native code here, and a failure never falls back.
+            let admitSigned (store: Packages.PackageStore) : (Packages.PackageRef * TrustedRbo) option =
+                match PackageDeployment.runningGeneration store with
+                | None -> refuse "no verified running generation"
+                | Some os ->
+                    // The minted handle is a private copy, so the lease can end here.
+                    let minted =
+                        try
+                            GenerationLoader.mintNotes st.RboMinter os
+                        finally
+                            InstalledDeployment.closeGeneration os
+                    match minted with
+                    | Some _ -> minted
+                    | None -> refuse "no valid pkg-notes in the running generation"
+            let admitSeed (store: Packages.PackageStore) : (Packages.PackageRef * TrustedRbo) option =
                 match Packages.delegateClosure store "pkg-notes" with
-                | Packages.Err _ ->
-                    putS "[PKG-APP] FAIL no pkg-notes package committed\n"
-                    gpuClosePort handedPort
-                    0L<procidentity>
+                | Packages.Err _ -> refuse "no pkg-notes package committed"
                 | Packages.Ok closure ->
                     match Packages.resolve closure "pkg-notes" with
-                    | Packages.Err _ ->
-                        putS "[PKG-APP] FAIL resolve pkg-notes\n"
-                        gpuClosePort handedPort
-                        0L<procidentity>
+                    | Packages.Err _ -> refuse "resolve pkg-notes"
                     | Packages.Ok view ->
-                        match Packages.requireTrustedRboHandle st.RboMinter view "app.rbo" with
-                        | Packages.Err _ ->
-                            putS "[PKG-APP] FAIL untrusted or missing app.rbo\n"
-                            gpuClosePort handedPort
-                            0L<procidentity>
-                        | Packages.Ok rbo ->
-                            let imgOpt = PkgAppHost.loadTrusted rbo
-                            rboRelease rbo
-                            match imgOpt with
-                            | None ->
-                                putS "[PKG-APP] FAIL RBP1 link rejected\n"
-                                gpuClosePort handedPort
-                                0L<procidentity>
-                            | Some img ->
-                                let slotOpt = findSlot profileSlots profileId
-                                let gen = match slotOpt with Some s -> s.Generation | None -> 1
-                                let dirOpt = match slotOpt with Some s -> s.DirGrant | None -> None
-                                let blkOpt =
-                                    match slotOpt, blockPoolOpt with
-                                    | Some s, Some cat when s.VolumeName.Length > 0 ->
-                                        match BlockPool.openOwner cat s.VolumeName with
-                                        | BlockPool.Ok owner ->
-                                            match BlockLease.delegateSession owner true with
-                                            | BlockLease.Ok sess -> Some sess
-                                            | BlockLease.Err _ -> None
-                                        | BlockPool.Err _ -> None
-                                    | _ -> None
-                                let digestPrefix =
-                                    match Packages.manifest view with
-                                    | Packages.Ok m ->
-                                        let d = m.Ref.DigestHex
-                                        if d.Length > 12 then d.Substring(0, 12) else d
-                                    | Packages.Err _ -> "unknown"
-                                let storeClient = ProfileServices.mintClient profileSvc profileId gen blkOpt dirOpt
-                                PkgAppHost.start handedPort w h img digestPrefix storeClient
+                        match Packages.manifest view with
+                        | Packages.Err _ -> refuse "pkg-notes manifest"
+                        | Packages.Ok m ->
+                            match Packages.requireTrustedRboHandle st.RboMinter view "app.rbo" with
+                            | Packages.Err _ -> refuse "untrusted or missing app.rbo"
+                            | Packages.Ok rbo -> Some (m.Ref, rbo)
+            let admitted =
+                match pkgStoreOpt, session with
+                | Some _, _ when not signed && not seedCurrent -> refuse "no pkg-notes seed admitted this boot"
+                | _, None -> refuse "profile block store unavailable"
+                | None, _ -> refuse "no Packages/1 store"
+                | Some store, Some _ -> if signed then admitSigned store else admitSeed store
+            match admitted, session with
+            | Some (pkgRef, rbo), Some (slot, grant) ->
+                let imgOpt = PkgAppHost.loadTrusted rbo
+                rboRelease rbo
+                match imgOpt with
+                | None ->
+                    putS "[PKG-APP] FAIL RBP1 link rejected\n"
+                    gpuClosePort handedPort
+                    0L<procidentity>
+                | Some img ->
+                    let storeClient = ProfileServices.mintClient profileSvc profileId slot.Generation (Some grant) slot.DirGrant None
+                    let id = PkgAppHost.start handedPort w h img pkgRef storeClient
+                    // start releases the image on failure. On success the child
+                    // holds its own reference; this drops ours.
+                    if id <> 0L<procidentity> then PkgAppHost.release img
+                    id
+            | _ ->
+                gpuClosePort handedPort
+                0L<procidentity>
+        | "development" | "development-c" ->
+            match openProject profileId with
+            | None ->
+                gpuClosePort handedPort
+                0L<procidentity>
+            | Some project ->
+                let isC = profileId = "development-c"
+                let build () =
+                    match systemLinuxHookOpt with
+                    | None -> Error "System Linux unavailable"
+                    | Some hook ->
+                        let openGrant id =
+                            if id = profileId then Some (LinuxCompartments.createPortalVfsFromScope project)
+                            else None
+                        match LinuxCompartments.buildPodmanProject openGrant hook.EnsureConnected hook.Transact profileId with
+                        | LinuxCompartments.Ok row -> Ok row
+                        | LinuxCompartments.Err reason -> Error reason
+                let kind = if isC then ProfileServices.PodmanC build else ProfileServices.FSharp
+                let client = ProfileServices.mintClient profileSvc profileId 1 None (Some project) (Some kind)
+                let host = if compilerInstalled && not isC then st.DotnetAppElf else noFrozenBuf
+                let pkg = if compilerInstalled && not isC then st.DotnetAppPkg else noFrozenBuf
+                DevelopmentApp.start st.Gate handedPort w h host pkg client isC st.FontPack
         | "dotnet-app" ->
-            if st.DotnetAppElf = noFrozenBuf then
-                putS "[DOTNET-APP] FAIL no opt/fsc/dotnet-app ELF\n"
+            if st.DotnetAppElf = noFrozenBuf || st.DotnetAppTitle = "rbtc" then
+                putS "[DOTNET-APP] FAIL no application ELF\n"
                 gpuClosePort handedPort
                 0L<procidentity>
             else
@@ -679,7 +1046,7 @@ let private providerRun (st: ProviderState) =
                             bufFrozenRelease pkg
                             b
                         else None
-                    let (diskReg, cleanupDisks) = openDesktopDiskAdmin ()
+                    let (diskReg, cleanupDisks) = AppStorage.openDiskAdmin ()
                     let cleanupCaps () =
                         cleanupDisks ()
                         AppManager.closeClient appsCli
@@ -1003,63 +1370,51 @@ let private providerRun (st: ProviderState) =
                         else Some (st.Gate, st.DotnetAppElf, st.DotnetAppPkg, st.FontPack, st.WallClock, movedApps, movedLinux, mp, w, h))
                     dnWorker dnAbort
         | _ ->
-            match AppRunner.getApp appReg profileId with
-            | Some app when app.Runner = AppRunner.Pwa ->
-                ensureDefaultProvisioned profileId
-                match AppRunner.resolveLaunch appReg profileId "default" w h with
-                | AppRunner.Err e ->
-                    putS "[APP-MGR] FAIL PWA resolveLaunch "; putS profileId; putS ": "; putS e; nl ()
+            match RunnerMenu.find menu profileId with
+            | Some entry ->
+                // Hand over the window only; no profile blocks or directories.
+                match entry.Launch w h handedPort with
+                | AppRunner.Ok pid when int64 pid <> 0L ->
+                    putS "[APP-MGR] launched runner app "; putS profileId; nl ()
+                    pid
+                | result ->
+                    putS "[APP-MGR] FAIL runner launch "; putS profileId; putS ": "
+                    putS (match result with AppRunner.Err e -> e | AppRunner.Ok _ -> "no process"); nl ()
                     gpuClosePort handedPort
                     0L<procidentity>
-                | AppRunner.Ok plan ->
-                    match AppRunner.launchPwaViaHost pwaHost app plan handedPort w h with
-                    | AppRunner.Ok pid ->
-                        match plan with
-                        | AppRunner.PwaLaunch (_, allowed, storageRoot, _, pwaPid, gen) ->
-                            putS "[APP-MGR] launched PWA "; putS app.AppId
-                            putS " host="; putS pwaHost.HostId
-                            putS " profile="; putS pwaPid
-                            putS " gen="; putd gen
-                            putS " storage="; putS storageRoot
-                            putS " origins="; putd allowed.Length; nl ()
-                        | _ -> ()
-                        pid
+            | None ->
+                match AppRunner.getApp appReg profileId with
+                | Some _ ->
+                    ensureDefaultProvisioned profileId
+                    match AppRunner.launch appReg profileId "default" w h handedPort with
+                    | AppRunner.Ok pid -> pid
                     | AppRunner.Err e ->
-                        putS "[APP-MGR] FAIL PWA launchViaHost "; putS profileId; putS ": "; putS e; nl ()
+                        putS (if isInstalledPwa profileId then "[APP-MGR] FAIL PWA launchViaHost " else "[APP-MGR] FAIL app launch ")
+                        putS profileId; putS ": "; putS e; nl ()
                         gpuClosePort handedPort
                         0L<procidentity>
-            | _ ->
-                gpuClosePort handedPort
-                0L<procidentity>
+                | None ->
+                    gpuClosePort handedPort
+                    0L<procidentity>
 
     let activateProfile (profileId: string) (argCode: int) : bool =
-        if profileId = "browser" && st.BrowserNavRing <> 0 then
+        if MachinePins.activate pins profileId then true
+        elif profileId = "browser" && st.BrowserNavRing <> 0 then
             ringTryWriteWake st.BrowserNavRing argCode = 1
-        elif st.PendingLaunchRing <> 0 then
-            let idx = findAllProfileIndex profileId
-            if idx >= 0 then
-                putS "[APP-MGR] queued launch "; putS profileId; nl ()
-                ringTryWriteWake st.PendingLaunchRing ((idx <<< 16) ||| (argCode &&& 0xFFFF)) = 1
-            else false
-        else false
+        else queueProfile profileId argCode
 
-    let resetProfile (profileId: string) : bool =
+    let resetSlotProfile (profileId: string) : bool =
         match findSlot profileSlots profileId with
-        | Some slot ->
+        | Some slot when AppStorage.removeDefault blockPoolOpt profileId ->
             ProfileServices.revokeForProfile profileSvc profileId
             match slot.DirGrant with
             | Some g -> VfsScope.revoke g
             | None -> ()
             slot.DirGrant <- None
-            if slot.VolumeName.Length > 0 then
-                match blockPoolOpt with
-                | Some cat -> BlockPool.uninstallVolume cat slot.VolumeName |> ignore
-                | None -> ()
-            slot.VolumeName <- ""
+            slot.Owner <- None
             slot.Generation <- slot.Generation + 1
-            slot.Provisioned <- false
             match AppRunner.getApp appReg profileId with
-            | Some app when app.Runner = AppRunner.Pwa ->
+            | Some _ ->
                 match AppRunner.resetProfile appReg profileId "default" with
                 | AppRunner.Ok updated ->
                     putS "[APP-MGR] reset PWA "; putS profileId
@@ -1069,28 +1424,47 @@ let private providerRun (st: ProviderState) =
                     putS " net="; putS updated.NetPolicy; nl ()
                 | AppRunner.Err e ->
                     putS "[APP-MGR] WARN PWA reset failed: "; putS e; nl ()
-            | _ -> ()
+            | None -> ()
             putS "[APP-MGR] reset profile "
             putS profileId
             putS " gen="
             putd slot.Generation
             putS " (blocks zeroed)\n"
             true
+        | _ -> false
+
+    // A runner entry never falls through to the profile slots, even when it has
+    // nothing to reset.
+    let resetProfile (profileId: string) : bool =
+        match RunnerMenu.find menu profileId with
+        | Some entry ->
+            match entry.Reset with
+            | Some reset ->
+                let ok = reset ()
+                putS (if ok then "[APP-MGR] reset runner app " else "[APP-MGR] FAIL runner reset ")
+                putS profileId; nl ()
+                if ok then refreshPins ()
+                ok
+            | None ->
+                putS "[APP-MGR] runner app has no reset: "; putS profileId; nl ()
+                false
+        | None -> resetSlotProfile profileId
+
+    let newExtra (slot: ProfileSlot) cat =
+        match AppStorage.createExtra cat slot.Id slot.ExtraCount with
         | None -> false
+        | Some next ->
+            slot.ExtraCount <- next
+            true
 
     let createProfile (appId: string) : int =
-        match findSlot profileSlots appId with
-        | Some slot ->
-            slot.ExtraCount <- slot.ExtraCount + 1
-            let volName = appId + "/extra-" + string slot.ExtraCount
-            match blockPoolOpt with
-            | Some cat -> BlockPool.provisionVolume cat volName 4 16 |> ignore
-            | None -> ()
+        match findSlot profileSlots appId, blockPoolOpt with
+        | Some slot, Some cat when newExtra slot cat ->
             match AppRunner.getApp appReg appId with
-            | Some app when app.Runner = AppRunner.Pwa ->
-                let extraProfileId = "extra-" + string slot.ExtraCount
+            | Some app ->
+                let extraProfileId = AppStorage.extraId slot.ExtraCount
                 let extraDisplay = "Profile " + string slot.ExtraCount
-                match AppRunner.createProfile appReg appId extraProfileId extraDisplay with
+                match createPwaProfile app extraProfileId extraDisplay with
                 | AppRunner.Ok spec ->
                     putS "[APP-MGR] created PWA profile "; putS appId
                     putS "/"; putS extraProfileId
@@ -1098,16 +1472,75 @@ let private providerRun (st: ProviderState) =
                     putS " storage="; putS spec.VfsRootPath; putS "/pwa-storage\n"
                 | AppRunner.Err e ->
                     putS "[APP-MGR] WARN PWA createProfile failed: "; putS e; nl ()
-            | _ -> ()
+            | None -> ()
             putS "[APP-MGR] created extra profile "
             putS appId
             putS " #"
             putd slot.ExtraCount
-            putS " vol="
-            putS volName
-            putS " blocks=4\n"
+            nl ()
             slot.ExtraCount
-        | None -> 0
+        | _ -> 0
+
+    // Reached only over the root desktop's private lane. AppManager/1 clients
+    // cannot name these operations.
+    let withStore (run: Packages.PackageStore -> bool) : bool =
+        match pkgStoreOpt with
+        | Some store -> run store
+        | None ->
+            putS "[UPDATES] no package store\n"
+            false
+    // A previously seen candidate is never an invitation to fetch again,
+    // even if the disk becomes unreadable. Promotion reopens and verifies it.
+    let mutable retainedId = 0L
+    let candidateId () =
+        if not (PackageDeployment.requiresGeneration ()) then -1L
+        else
+            if retainedId = 0L then
+                let struct (_, _, candidate) = PackageDeployment.generationIds ()
+                retainedId <- candidate
+            retainedId
+    let withCandidate expected consume =
+        withStore (fun store ->
+            match PackageDeployment.candidateGeneration store with
+            | None -> false
+            | Some g ->
+                if InstalledDeployment.generation g = expected then consume store g
+                else
+                    InstalledDeployment.closeGeneration g
+                    false)
+    let updateOps: SystemUpdates.Operations =
+        { Status = PackageDeployment.status
+          Candidate = candidateId
+          PreviewActive = MachinesEnvironment.previewActive environments
+          Retain = fun () -> withStore (PackageDeployment.retain st.NetFactory)
+          Preview = fun expected ->
+              withCandidate expected (fun _ g ->
+                  // The VM owner consumes the lease even on launch refusal.
+                  match MachinesEnvironment.openPreview environments g with
+                  | Ok _ -> true
+                  | Error reason ->
+                      putS "[UPDATES] preview refused: "; putS reason; nl ()
+                      false)
+          CancelPreview = MachinesEnvironment.cancelPreview environments
+          Promote = fun expected ->
+              withCandidate expected (fun store g ->
+                  try
+                      let staged = PackageDeployment.promote store g
+                      if staged then retainedId <- 0L
+                      staged
+                  finally
+                      InstalledDeployment.closeGeneration g)
+          UpdateSlots = fun () -> withStore (PackageDeployment.update st.NetFactory)
+          Revert = fun () -> withStore PackageDeployment.rollback
+          Confirm = fun () -> withStore PackageDeployment.confirm
+          Reboot = fun () ->
+              withStore (fun _ ->
+                  putS "[UPDATES] restarting\n"
+                  match closePackages with
+                  | Some close -> close ()
+                  | None -> ()
+                  acpiReboot ()
+                  false) }
 
     let handlers: AppManager.ServeHandlers =
         { OnLaunch = launchProfile
@@ -1117,20 +1550,47 @@ let private providerRun (st: ProviderState) =
           OnRegisterPwa = registerPwa
           AddServices = fun events ->
               if not (kIsNull svcScratch) then ProfileServices.addRequests profileSvc svcScratch events
-              LinuxCompartments.addRpcRequests linuxRpc events }
+              LinuxCompartments.addRpcRequests linuxRpc events
+              RunnerMenu.addRequests menu events
+              MachineServer.addRpcRequests machines events
+              match st.Updates with
+              | Some lane -> SystemUpdates.addRequests lane updateOps events
+              | None -> ()
+              MachinesEnvironment.addRequests environments events }
 
     putS "[APP-MGR] provider ready (AppManager/1)\n"
     AppManager.serveLoop srv handlers
 
+    // Before the runners, pools and stores which the machine providers use.
+    MachineServer.closeServer machines
+    MachinePins.close pins
+    // Joins every runner process, so nothing uses the media afterwards.
+    RunnerMenu.close menu
+    match closeNt with
+    | Some close -> close ()
+    | None -> ()
+    RunnerMenu.release st.Media
+    endpointCloseSend st.MachineWindows |> ignore
+    match st.Updates with
+    | Some lane -> SystemUpdates.closeServer lane
+    | None -> ()
     LinuxCompartments.closeRpcServer linuxRpc
+    if st.SystemLinuxTriggerRing <> 0 then ringTryWriteWake st.SystemLinuxTriggerRing 0 |> ignore
     if installRing <> 0 then
-        hvCoKernelInstallSubscribe (hvCoKernelBridgeGetActive ()) 0
+        hvSystemLinuxInstallSubscribe (hvSystemLinuxBridgeGetActive ()) 0
         ringFree installRing
     ProfileServices.closeAll profileSvc
+    match closePackages with
+    | Some close -> close ()
+    | None -> ()
+    match closePool with
+    | Some close -> close ()
+    | None -> ()
     if not (kIsNull svcScratch) then pageFreeK svcScratch
     if st.BrowserCa <> noFrozenBuf then bufFrozenRelease st.BrowserCa
     if st.FontPack <> noFrozenBuf then bufFrozenRelease st.FontPack
     if st.VmImage <> noFrozenBuf then bufFrozenRelease st.VmImage
+    MachinesVm.release st.Vm
     if st.SeedPackage <> noFrozenBuf then bufFrozenRelease st.SeedPackage
     if st.DotnetAppElf <> noFrozenBuf then bufFrozenRelease st.DotnetAppElf
     if st.DotnetAppPkg <> noFrozenBuf then bufFrozenRelease st.DotnetAppPkg
@@ -1144,25 +1604,30 @@ type private HomeArgs =
       RecTrigger: int
       PendingLaunchRing: int
       AutoOpenStore: bool
+      InitialProfile: string
       FontPack: FrozenBuf
+      Art: FrozenBuf[]
       FontFw: FwPort
-      AppMgr: AppManager.Client }
+      AppMgr: AppManager.Client
+      MachineWindows: RecvEndpoint
+      Updates: SystemUpdates.Client option
+      UpdateFlags: int }
 
-let private waylandWindowProc (gpuPort: GpuPort, id: int64, w: int, h: int) =
+let private waylandWindowProc (gpuPort: GpuPort, id: int64, x: int, y: int, w: int, h: int) =
     bufCapStrict ()
-    match RawSurface.openClient gpuPort w h with
+    match RawSurface.openClientAt gpuPort x y w h with
     | None ->
         putS "[WAYLAND-WIN] FAIL openClient\n"
     | Some surface ->
         let mutable last = -1L
         let mutable running = true
-        let closed = hvWaylandBridgeClosed id
         let mutable frames = 0
         putS "[WAYLAND-WIN] ready "; putd w; putS "x"; putd h; nl ()
-        while running && not (evtReady closed) do
-            let epoch = hvWaylandBridgeEpoch ()
+        while running do
+            let struct (epoch, windows, sequence) = hvWaylandBridgeState id
             let mutable pressure = Never
-            if epoch <> last then
+            if epoch < 0L then running <- false
+            elif epoch <> last then
                 let buffers = bufGeneration ()
                 let messages = msgGeneration ()
                 let mutable copied = last
@@ -1175,172 +1640,262 @@ let private waylandWindowProc (gpuPort: GpuPort, id: int64, w: int, h: int) =
                     if frames <= 2 then
                         putS "[WAYLAND-WIN] frame seq="; putd (int last); nl ()
                 else pressure <- Choose (BuffersChanged buffers, MessagesChanged messages)
-            let wake = Choose (closed, Choose (hvWaylandBridgeFrame epoch, pressure))
-            syncUntil (Choose (RawSurface.inputReady surface, wake)) deadlineNever |> ignore
-            let ev = RawSurface.tryPoll surface
-            match ev.Scalar with
-            | -1 | 0x06000000 ->
-                hvWaylandBridgePushInput id 0x06000000
-                running <- false
-            | 0 -> ()
-            | s -> hvWaylandBridgePushInput id s
+            if running then
+                let wake = Choose (hvWaylandBridgeChanged windows sequence, pressure)
+                syncUntil (Choose (RawSurface.inputReady surface, wake)) deadlineNever |> ignore
+                let ev = RawSurface.tryPoll surface
+                match ev.Scalar with
+                | -1 | 0x06000000 ->
+                    hvWaylandBridgePushInput id 0x06000000
+                    running <- false
+                | 0 -> ()
+                | s -> hvWaylandBridgePushInput id s
         RawSurface.retire surface
         putS "[WAYLAND-WIN] closed\n"
+
+let openWaylandWindow width height () : GpuServerPort option =
+    match hvWaylandBridgeTryPopOpen () with
+    | Some (id, wlW, wlH, wlTitle, label, accent) ->
+        let maxFitW = min HvVmm.wlBridgeMaxW (max 320 (width - 28))
+        let maxFitH = min HvVmm.wlBridgeMaxH (max 240 (height - 56))
+        let safeW = min (max 64 wlW) maxFitW
+        let safeH = min (max 64 wlH) maxFitH
+        let wx = max 16 (min (width - safeW - 12) ((width - safeW) / 2))
+        let wy = max 12 (min 24 (height - safeH - 44))
+        let struct (clientPort, serverPort) = wireWindow wlTitle wx wy true
+        let serverPort = gpuMarkLinuxPort serverPort label accent
+        if not (gpuPortAvailable clientPort) then None
+        else
+            let pid =
+                spawnWithWiring "wayland-window" 0 (heapSize 8388608L<bytes>) 65536L<bytes>
+                    (fun child ->
+                        let moved = gpuMovePort clientPort child
+                        if gpuPortAvailable moved then Some (moved, id, wx, wy, safeW, safeH) else None)
+                    waylandWindowProc endpointAbort
+            if int64 pid <> 0L then
+                putS "[DESKTOP-HOME] attached real Wayland window title="; putS wlTitle; putS " origin="; putd wx; putS ","; putd wy; putS " "; putd safeW; putS "x"; putd safeH; nl ()
+                Some serverPort
+            else
+                gpuClosePort clientPort
+                gpuCloseServerPorts [| serverPort |]
+                None
+    | None -> None
 
 let private desktopRun (args: HomeArgs) =
     bufCapStrict ()
     let inheritedFonts =
         if args.FontPack <> noFrozenBuf && bufFrozenTake args.FontPack then args.FontPack
         else noFrozenBuf
-    let fontPack = loadEspFonts "[DESKTOP-HOME]" inheritedFonts args.FontFw
+    DesktopArt.take args.Art
+    let fontPack = loadHomeFiles inheritedFonts args.FontFw
     let uiFonts = loadUiFonts fontPack
     if uiFonts.IsNone then putS "[DESKTOP-HOME] panel fallback=Noto Sans bitmap\n"
     if not (AppManager.watchCatalog args.AppMgr 0) then putS "[DESKTOP-HOME] catalog unavailable\n"
     let mutable items = AppManager.list args.AppMgr
-    let mutable menuItems = Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i].Id))
+    // A factory client owns several windows, so its label must not steer focus
+    // to any one of them. An activate-only item has no window under its label.
+    // An empty title makes the compositor always open.
+    let focusTitle (info: AppManager.ProfileInfo) =
+        if info.WindowFactory || AppManager.activateOnly args.AppMgr info.Id then "" else info.Label
+    let mutable menuItems = Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i]))
     let launchWithArg (idx: int) (argCode: int) : GpuServerPort option =
         if idx < 0 || idx >= items.Length then None
+        elif AppManager.activateOnly args.AppMgr items.[idx].Id then
+            // The provider opens any window itself.
+            AppManager.queueActivate args.AppMgr items.[idx].Id 0 |> ignore
+            None
         else
             let info = items.[idx]
-            let struct (ox, oy) = windowOrigin info.Id
+            let native = info.Id = "native-app"
+            let struct (ox, oy) =
+                if native || info.Id = "machines" then struct ((args.Width - info.DefaultW) / 2, (args.Height - info.DefaultH) / 2)
+                else windowOrigin info.Id
             let title =
                 if info.Id = "logs" && argCode = NetworkApp.WifiLogArg then "Logs - Wi-Fi"
                 elif info.Id = "logs" && argCode = CrashLogArg then "Logs - Crash"
                 else info.Label
-            let struct (clientPort, serverPort) = gpuWirePort true false false title ox oy true
+            // Provider metadata selects the grant, never a title, badge or ID.
+            let struct (clientPort, serverPort) =
+                if info.WindowFactory then wireWindowFactory title ox oy true
+                else wireWindow title ox oy true
             if not (gpuPortAvailable clientPort) then None
             elif AppManager.queueLaunch args.AppMgr info.Id clientPort info.DefaultW info.DefaultH argCode then
-                Some serverPort
+                // Only the trusted adapter sees the native client lane. An
+                // app-supplied title cannot opt another surface into this path.
+                Some { serverPort with CanPresentCandidates = native }
             else
                 gpuCloseServerPorts [| serverPort |]
                 None
     let launchOne idx = launchWithArg idx 0
+    // The panel takes its layout from the active theme.
+    gpuApplyTheme args.ThemeName |> ignore
     let panel = OsPanel.create args.Width args.Height args.WallClock uiFonts args.RecTrigger menuItems
     panel.CrashNotice <- LogReader.bootId LogReader.crash <> 0L
+    match args.Updates with
+    | Some lane ->
+        OsPanel.enableUpdates panel (SystemUpdates.send lane)
+        match panel.UpdatePanel with
+        | Some updates -> SystemUpdates.configure updates args.UpdateFlags (fun line -> putS (line + "\n"))
+        | None -> ()
+        putS "[UPDATES] panel enrolled\n"
+    | None -> ()
     let wifiRing = WifiMgr.subscribe ()
     let bridgeRing = ringCreate 4
     hvWaylandBridgeWatch bridgeRing
     let catalogChanged n =
         if AppManager.receiveCatalog args.AppMgr n then
             items <- AppManager.list args.AppMgr
-            menuItems <- Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i].Id))
+            menuItems <- Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i]))
             OsPanel.setItems panel menuItems
+            match panel.UpdatePanel with
+            | Some updates when items.Length > 0 -> SystemUpdates.catalogReady updates
+            | _ -> ()
         None
+    let updatesReplied len : GpuServerPort option =
+        match args.Updates, panel.UpdatePanel with
+        | Some lane, Some updates ->
+            match SystemUpdates.readReply lane len with
+            | Some reply -> SystemUpdates.replied updates reply
+            | None ->
+                // The next tick sees the closed lane.
+                putS "[UPDATES] invalid reply\n"
+                SystemUpdates.closeClient lane
+        | _ -> ()
+        None
+    // A child inherits its parent's per-process heap values. Keep the updates
+    // popup's elements and fonts out of the Wayland window's small heap, and
+    // always the wallpaper and the compositor behind the appearance callback.
+    let openWayland () =
+        Composit.Shell.Services.withoutDesktop (fun () ->
+            if args.Updates.IsSome then Wisp.Host.withoutDesktop (openWaylandWindow args.Width args.Height)
+            else openWaylandWindow args.Width args.Height ())
     let requested packed =
         let idx = (packed >>> 16) &&& 0xFFFF
         if idx >= 0 && idx < items.Length then
             putS "[DESKTOP-HOME] dynamic launch "; putS items.[idx].Id; nl ()
             launchWithArg idx (packed &&& 0xFFFF)
         else None
-    putS "[PANEL] userland wm2 OS panel enabled\n"
+    putS "[PANEL] userland OS panel enabled\n"
+    // Pointer and keyboard activation share this mapping.
+    let panelAction (action: OsPanel.Action) : HostedOverlayAction =
+        match action with
+        | OsPanel.NoAction -> OverlayNone
+        | OsPanel.FocusWindow sid -> OverlayFocusWindow sid
+        | OsPanel.SelectSource id -> OverlaySelectSource id
+        | OsPanel.SwitchWorkspace workspace -> OverlaySwitchWorkspace workspace
+        | OsPanel.ViewCrash ->
+            // Always open the crash source, regardless of existing window titles.
+            OverlayFocusOrOpen(
+                "",
+                (fun () -> ()),
+                (fun () ->
+                    let res = launchWithArg (findProfileIndex items "logs") CrashLogArg
+                    if res.IsSome then panel.CrashNotice <- false
+                    res))
+        | OsPanel.OpenNetwork ->
+            let netIdx = findProfileIndex items "network"
+            if netIdx >= 0 then
+                OverlayFocusOrOpen(
+                    "Network",
+                    (fun () -> ()),
+                    (fun () ->
+                        let res = launchOne netIdx
+                        if res.IsSome then putS "[PANEL] launch Network\n"
+                        res))
+            else OverlayNone
+        | OsPanel.LaunchApp idx ->
+            if idx >= 0 && idx < menuItems.Length then
+                let title = fst menuItems.[idx]
+                OverlayFocusOrOpen(
+                    (if idx < items.Length then focusTitle items.[idx] else ""),
+                    (fun () ->
+                        if idx < items.Length && items.[idx].Id = "browser" then
+                            AppManager.queueActivate args.AppMgr "browser" 1 |> ignore),
+                    (fun () ->
+                        if idx < items.Length && items.[idx].Id = "browser" then
+                            AppManager.queueActivate args.AppMgr "browser" 1 |> ignore
+                            None
+                        else
+                            let res = launchOne idx
+                            if res.IsSome then putS "[PANEL] launch "; putS title; nl ()
+                            res))
+            else OverlayNone
+        | OsPanel.ToggleRecord ->
+            if panel.RecTrigger <> 0 && not panel.Recording then
+                if ringTryWriteWake panel.RecTrigger 1 = 1 then
+                    OsPanel.setRecording panel true
+                    putS "[PANEL] screen recording started\n"
+                else
+                    putS "[PANEL] recorder trigger queue full\n"
+            elif panel.Recording then
+                putS "[PANEL] screen recording active\n"
+            else
+                putS "[PANEL] recorder not armed (pass opt/fsc/record-wait=1)\n"
+            OverlayNone
     let overlay: HostedOverlay =
-        { TopInset = OsPanel.height
+        { TopInset = fun () -> OsPanel.reservedTop panel
           PopupBounds = fun () -> OsPanel.popupBounds panel
-          Blit = fun fb stride cx0 cy0 cx1 cy1 -> OsPanel.blit panel fb stride cx0 cy0 cx1 cy1
+          Blit = fun fb stride cx0 cy0 cx1 cy1 ->
+              OsPanel.blit panel fb stride cx0 cy0 cx1 cy1
+              match panel.UpdatePanel with
+              | Some updates when panel.BarFrame.IsSome && cx0 < cx1 && cy0 < cy1 && cy0 < OsPanel.reservedTop panel && cy1 > 0 ->
+                  SystemUpdates.painted updates
+              | _ -> ()
           Captures = fun x y -> OsPanel.captures panel x y
           Move = fun x y -> OsPanel.move panel x y
-          Button = fun x y isDown ->
-              match OsPanel.button panel x y isDown with
-              | OsPanel.NoAction -> OverlayNone
-              | OsPanel.FocusWindow sid -> OverlayFocusWindow sid
-              | OsPanel.ViewCrash ->
-                  // Always open the crash source, regardless of existing window titles.
-                  OverlayFocusOrOpen(
-                      "",
-                      (fun () -> ()),
-                      (fun () ->
-                          let res = launchWithArg (findAllProfileIndex "logs") CrashLogArg
-                          if res.IsSome then panel.CrashNotice <- false
-                          res))
-              | OsPanel.OpenNetwork ->
-                  let netIdx = findAllProfileIndex "network"
-                  if netIdx >= 0 then
-                      OverlayFocusOrOpen(
-                          "Network",
-                          (fun () -> ()),
-                          (fun () ->
-                              let res = launchOne netIdx
-                              if res.IsSome then putS "[PANEL] launch Network\n"
-                              res))
-                  else OverlayNone
-              | OsPanel.LaunchApp idx ->
-                  if idx >= 0 && idx < menuItems.Length then
-                      let title = fst menuItems.[idx]
-                      OverlayFocusOrOpen(
-                          title,
-                          (fun () ->
-                              if idx < items.Length && items.[idx].Id = "browser" then
-                                  AppManager.queueActivate args.AppMgr "browser" 1 |> ignore),
-                          (fun () ->
-                              if idx < items.Length && items.[idx].Id = "browser" then
-                                  AppManager.queueActivate args.AppMgr "browser" 1 |> ignore
-                                  None
-                              else
-                                  let res = launchOne idx
-                                  if res.IsSome then putS "[PANEL] launch "; putS title; nl ()
-                                  res))
-                  else OverlayNone
-              | OsPanel.ToggleRecord ->
-                  if panel.RecTrigger <> 0 && not panel.Recording then
-                      if ringTryWriteWake panel.RecTrigger 1 = 1 then
-                          OsPanel.setRecording panel true
-                          putS "[PANEL] screen recording started\n"
-                      else
-                          putS "[PANEL] recorder trigger queue full\n"
-                  elif panel.Recording then
-                      putS "[PANEL] screen recording active\n"
-                  else
-                      putS "[PANEL] recorder not armed (pass opt/fsc/record-wait=1)\n"
-                  OverlayNone
+          Button = fun x y isDown -> panelAction (OsPanel.button panel x y isDown)
+          Key = fun code pressed ->
+              match OsPanel.key panel code pressed with
+              | Some action -> Some (panelAction action)
+              | None -> None
+          ToggleLauncher = fun () -> OsPanel.toggleLauncher panel
+          ToggleAppearance = fun () -> OsPanel.toggleAppearance panel
+          SetWorkspace = fun workspace -> OsPanel.setWorkspace panel workspace
+          SetReducedMotion = fun reduced -> OsPanel.setReducedMotion panel reduced
           Dismiss = fun () -> OsPanel.dismiss panel
           Resize = fun w h -> OsPanel.setSize panel w h
           UpdateWindows = fun rawTabs ->
               let tabs = Array.init rawTabs.Length (fun i -> let (sid, title, focused) = rawTabs.[i] in ({ Sid = sid; Title = title; Focused = focused }: OsPanel.WindowTab))
               OsPanel.updateWindows panel tabs
-          Tick = fun recording ->
+          Tick = fun recording source ->
+              OsPanel.setSource panel source
               OsPanel.setRecording panel recording
+              match args.Updates, panel.UpdatePanel with
+              | Some lane, Some updates -> SystemUpdates.tick updates (SystemUpdates.connected lane)
+              | _ -> ()
               OsPanel.tick panel || panel.Dirty
+          IsAnimating = fun () -> OsPanel.isAnimating panel
           OnBoot = fun () ->
-              let first = launchOne 0
+              let first =
+                  if args.InitialProfile = "desktop" then None
+                  elif args.InitialProfile = "" then launchOne 0
+                  else
+                      let index = findProfileIndex items args.InitialProfile
+                      if index < 0 then putS "[DESKTOP-HOME] unknown initial profile\n"
+                      launchOne index
               if args.AutoOpenStore then
                   putS "[DESKTOP-HOME] auto-open app-store\n"
-                  [| first; launchOne (findAllProfileIndex "app-store") |]
+                  [| first; launchOne (findProfileIndex items "app-store") |]
               else [| first |]
           Wakes =
-              [| (endpointRecvEvent args.AppMgr.Resp, catalogChanged)
-                 ((if args.PendingLaunchRing = 0 then Never else Recv args.PendingLaunchRing), requested)
-                 (WifiMgr.changeEvent wifiRing, fun _ -> None)
-                 ((if bridgeRing = 0 then Never else Recv bridgeRing), fun _ ->
-                      match hvWaylandBridgeTryPopOpen () with
-                      | Some (id, wlW, wlH, wlTitle) ->
-                          let maxFitW = min HvVmm.wlBridgeMaxW (max 320 (args.Width - 28))
-                          let maxFitH = min HvVmm.wlBridgeMaxH (max 240 (args.Height - 56))
-                          let safeW = min (max 64 wlW) maxFitW
-                          let safeH = min (max 64 wlH) maxFitH
-                          let wx = max 16 (min (args.Width - safeW - 12) ((args.Width - safeW) / 2))
-                          let wy = max 12 (min 24 (args.Height - safeH - 44))
-                          let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle wx wy true
-                          if not (gpuPortAvailable clientPort) then None
-                          else
-                              let pid =
-                                  spawnWithWiring "wayland-window" 0 (heapSize 8388608L<bytes>) 65536L<bytes>
-                                      (fun child ->
-                                          let moved = gpuMovePort clientPort child
-                                          if gpuPortAvailable moved then Some (moved, id, safeW, safeH) else None)
-                                      waylandWindowProc endpointAbort
-                              if int64 pid <> 0L then
-                                  putS "[DESKTOP-HOME] attached real Wayland window title="; putS wlTitle; putS " origin="; putd wx; putS ","; putd wy; putS " "; putd safeW; putS "x"; putd safeH; nl ()
-                                  Some serverPort
-                              else
-                                  gpuClosePort clientPort
-                                  gpuCloseServerPorts [| serverPort |]
-                                  None
-                      | None -> None) |] }
+              let wakes =
+                  [| (endpointRecvEvent args.AppMgr.Resp, catalogChanged)
+                     (endpointRecvEvent args.MachineWindows, MachineWindows.receive args.MachineWindows)
+                     ((if args.PendingLaunchRing = 0 then Never else Recv args.PendingLaunchRing), requested)
+                     (WifiMgr.changeEvent wifiRing, fun _ -> None)
+                     ((if bridgeRing = 0 then Never else Recv bridgeRing), fun _ -> openWayland ()) |]
+              match args.Updates with
+              | Some lane -> Array.append wakes [| (endpointRecvEvent lane.Reply, updatesReplied) |]
+              | None -> wakes }
     putS "[DESKTOP-HOME] ready\n"
     gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName overlay
+    DesktopArt.release ()
     hvWaylandBridgeWatch 0
     if bridgeRing <> 0 then ringFree bridgeRing
     WifiMgr.unsubscribe wifiRing
+    Option.iter SystemUpdates.dispose panel.UpdatePanel
+    Option.iter SystemUpdates.closeClient args.Updates
+    endpointCloseRecv args.MachineWindows |> ignore
     AppManager.closeClient args.AppMgr
 
 let start (env: BootEnv) : ProcIdentity =
@@ -1349,39 +1904,82 @@ let start (env: BootEnv) : ProcIdentity =
     let browserNavRing = ringCreate 8
     let pendingLaunchRing = ringCreate 8
     let autoOpenStore = fwcfgFind "opt/fsc/auto-open-store" <> 0
+    let initialProfile = PalProbe.readFwStringTrimmed "opt/fsc/start-profile" 63
+    let allProfiles = profilesForBoot env.Width env.Height
+    let traceInput = PalProbe.readFwStringTrimmed "opt/rbt-os/ime-trace" 1 = "1"
+    let media = RunnerMenu.load ()
+    let notes = readNotes media
     let struct (deskC, deskL) = AppManager.wireDynamicLane 0L<procidentity> allProfiles
+    // One private lane from the provider to the root desktop. If it cannot be
+    // created, the moves below fail and so does the spawn.
+    let struct (_, windowsTx, windowsRx) = endpointCreate 128
+    // Not an AppManager profile: one private lane from the provider to the
+    // root desktop, and only on an enrolled machine.
+    let enrolled = PackageDeployment.enrolled ()
+    let updatesC, updatesL =
+        match (if enrolled then SystemUpdates.wire () else None) with
+        | Some (client, server) -> Some client, Some server
+        | None -> None, None
+    // Host fixture controls, read only on an enrolled machine.
+    let updateFlags =
+        if updatesC.IsNone then 0
+        else
+            let flag name bit = if PalProbe.readFwStringTrimmed name 1 = "1" then bit else 0
+            flag "opt/fsc/boot-update" SystemUpdates.FlagUpdate
+            ||| flag "opt/fsc/boot-rollback" SystemUpdates.FlagRollback
+            ||| flag "opt/fsc/boot-no-confirm" SystemUpdates.FlagNoConfirm
 
     let providerAbort child =
         endpointAbort child
         if env.BrowserCa <> noFrozenBuf then bufFrozenReclaim env.BrowserCa child
         if env.FontPack <> noFrozenBuf then bufFrozenReclaim env.FontPack child
         if env.VmImage <> noFrozenBuf then bufFrozenReclaim env.VmImage child
+        MachinesVm.reclaim env.Vm child
         if env.SeedPackage <> noFrozenBuf then bufFrozenReclaim env.SeedPackage child
         if env.DotnetAppElf <> noFrozenBuf then bufFrozenReclaim env.DotnetAppElf child
         if env.DotnetAppPkg <> noFrozenBuf then bufFrozenReclaim env.DotnetAppPkg child
+        RunnerMenu.reclaim media child
 
+    // On an enrolled machine each GC semispace must hold the incoming, decoded,
+    // and verified copies of an 8 MiB compositor at once, plus provider state.
+    let providerHeap = if enrolled then 134217728L<bytes> else 33554432L<bytes>
     let providerId =
-        spawnWithWiring "profiles-provider" 0 (heapSize 33554432L<bytes>) 524288L<bytes>
+        spawnWithWiring "profiles-provider" 0 (heapSize providerHeap) 524288L<bytes>
             (fun child ->
                 let movedDeskL = AppManager.moveLane deskL child
+                let movedWindows = endpointMoveSend windowsTx child false
+                let movedUpdates = updatesL |> Option.map (fun lane -> SystemUpdates.moveServer lane child)
+                // Optional: if the move fails, the provider starts without the lane.
+                let movedRender =
+                    if int64 env.RenderInstall = 0L then env.RenderInstall
+                    else endpointMoveSend env.RenderInstall child false
                 let sharesOk =
                     (env.BrowserCa = noFrozenBuf || bufFrozenShare env.BrowserCa child) &&
                     (env.FontPack = noFrozenBuf || bufFrozenShare env.FontPack child) &&
                     (env.VmImage = noFrozenBuf || bufFrozenShare env.VmImage child) &&
                     (env.SeedPackage = noFrozenBuf || bufFrozenShare env.SeedPackage child) &&
                     (env.DotnetAppElf = noFrozenBuf || bufFrozenShare env.DotnetAppElf child) &&
-                    (env.DotnetAppPkg = noFrozenBuf || bufFrozenShare env.DotnetAppPkg child)
+                    (env.DotnetAppPkg = noFrozenBuf || bufFrozenShare env.DotnetAppPkg child) &&
+                    RunnerMenu.share media child
                 let movedFontFw = fwMovePort env.FontFwApps child false
                 let movedWeb = netMoveWebFactory env.NetFactory child false
-                if not (AppManager.laneValid movedDeskL && sharesOk && netWebFactoryValid movedWeb && Option.isSome movedFontFw) then None
+                if not (AppManager.laneValid movedDeskL && int64 movedWindows <> 0L && sharesOk && netWebFactoryValid movedWeb && Option.isSome movedFontFw) then None
                 else
+                    // None if the child cannot be given the plan: no VM authority.
+                    let boundVm = MachinesVm.bind env.Vm child
+                    // A failed bind may leave a partial share; a bound child is
+                    // reclaimed only by providerAbort.
+                    if env.Vm.IsSome && boundVm.IsNone then MachinesVm.reclaim env.Vm child
                     Some { Gate = env.Gate
+                           Width = env.Width
+                           Height = env.Height
                            WallClock = env.WallClock
                            NetFactory = movedWeb
                            BrowserCa = env.BrowserCa
                            FontPack = env.FontPack
                            FontFw = movedFontFw.Value
                            VmImage = env.VmImage
+                           Vm = boundVm
                            SeedPackage = env.SeedPackage
                            DotnetAppElf = env.DotnetAppElf
                            DotnetAppPkg = env.DotnetAppPkg
@@ -1391,30 +1989,51 @@ let start (env: BootEnv) : ProcIdentity =
                            SshCfg = env.SshCfg
                            BrowserNavRing = browserNavRing
                            PendingLaunchRing = pendingLaunchRing
-                           CoKernelTriggerRing = env.CoKernelTriggerRing
+                           SystemLinuxTriggerRing = env.SystemLinuxTriggerRing
                            InitialUrl = env.InitialUrl
-                           InitialLanes = [| movedDeskL |] })
+                           Profiles = allProfiles
+                           Media = media
+                           Notes = notes
+                           TraceInput = traceInput
+                           InitialLanes = [| movedDeskL |]
+                           MachineWindows = movedWindows
+                           Updates = movedUpdates
+                           RenderInstall = movedRender })
             providerRun providerAbort
+    // The provider now holds its own references, or the spawn failed.
+    RunnerMenu.release media
+    MachinesVm.release env.Vm
+    // Closes the lane if its move or the spawn failed. After a successful move
+    // this token is stale and the close does nothing.
+    if int64 env.RenderInstall <> 0L then endpointCloseSend env.RenderInstall |> ignore
 
     if int64 providerId = 0L then
         gpuClosePort env.Display
         if fwPortValid env.FontFwHome then fwClosePort env.FontFwHome
         if fwPortValid env.FontFwApps then fwClosePort env.FontFwApps
         AppManager.closeClient deskC
+        endpointCloseSend windowsTx |> ignore
+        endpointCloseRecv windowsRx |> ignore
+        Option.iter SystemUpdates.closeClient updatesC
+        Option.iter SystemUpdates.closeServer updatesL
         putS "[DESKTOP-HOME] FAIL profiles-provider spawn\n"
         0L<procidentity>
     else
         let homeAbort child =
             endpointAbort child
             if env.FontPack <> noFrozenBuf then bufFrozenReclaim env.FontPack child
+            DesktopArt.reclaim env.Art child
         let homeId =
-            spawnWithWiring "desktop-home" 0 (heapSize 33554432L<bytes>) 524288L<bytes>
+            spawnWithWiring "desktop-home" 0 (gpuLiveDesktopHeap 0L env.Width env.Height) 524288L<bytes>
                 (fun child ->
                     let boundDisplay = gpuMovePort env.Display child
                     let movedDeskC = AppManager.moveClient { deskC with Provider = providerId } child
                     let fontOk = env.FontPack = noFrozenBuf || bufFrozenShare env.FontPack child
+                    let art = DesktopArt.share env.Art child
                     let movedFontFw = fwMovePort env.FontFwHome child false
-                    if not (gpuPortAvailable boundDisplay && AppManager.clientAvailable movedDeskC && fontOk && Option.isSome movedFontFw) then None
+                    let movedWindows = endpointMoveRecv windowsRx child false
+                    let movedUpdates = updatesC |> Option.map (fun lane -> SystemUpdates.moveClient lane child)
+                    if not (gpuPortAvailable boundDisplay && AppManager.clientAvailable movedDeskC && int64 movedWindows <> 0L && fontOk && Option.isSome movedFontFw) then None
                     else
                         Some { Display = boundDisplay
                                Width = env.Width
@@ -1424,13 +2043,20 @@ let start (env: BootEnv) : ProcIdentity =
                                RecTrigger = env.RecTrigger
                                PendingLaunchRing = pendingLaunchRing
                                AutoOpenStore = autoOpenStore
+                               InitialProfile = initialProfile
                                FontPack = env.FontPack
+                               Art = art
                                FontFw = movedFontFw.Value
-                               AppMgr = movedDeskC })
+                               AppMgr = movedDeskC
+                               MachineWindows = movedWindows
+                               Updates = movedUpdates
+                               UpdateFlags = updateFlags })
                 desktopRun homeAbort
         if int64 homeId = 0L then
             gpuClosePort env.Display
             if fwPortValid env.FontFwHome then fwClosePort env.FontFwHome
             AppManager.closeClient deskC
+            endpointCloseRecv windowsRx |> ignore
+            Option.iter SystemUpdates.closeClient updatesC
             putS "[DESKTOP-HOME] FAIL desktop-home spawn\n"
         homeId

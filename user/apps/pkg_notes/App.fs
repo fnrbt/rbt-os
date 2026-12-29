@@ -9,7 +9,7 @@ module PkgNotesApp
 // launch time via ManagedLink + rtManagedOpenSized.
 //
 // Zero ambient authority: communicates strictly with its host's control page
-// (Init / Paint / Click) and knows nothing about AppManager/1 or profiles.
+// (Init / Paint / Click / StoreResult) and has no AppManager/1 authority.
 // ============================================================================
 
 open Managed.Api
@@ -23,14 +23,20 @@ let private opInit = 1
 let private opPaint = 2
 [<Literal>]
 let private opClick = 3
+[<Literal>]
+let private opStoreResult = 4
 
 type private State =
     { mutable W: int
       mutable H: int
       mutable Gen: int
       mutable Blocks: int
+      mutable Scratch: KPtr
+      mutable Pending: ManagedBlocks.Event<int> option
       mutable Counter: int
+      mutable SaveFailed: bool
       mutable Digest: string
+      mutable PackageVersion: string option
       mutable RegFonts: Text.FontData list
       mutable BoldFonts: Text.FontData list
       mutable Raster: Backend option
@@ -46,6 +52,25 @@ let private roundedBox x y w h r fill border =
     [ FillRoundedRect(rect (float x) (float y) (float w) (float h), r * 1.0<px>, border)
       FillRoundedRect(rect (float (x + 1)) (float (y + 1)) (float (w - 2)) (float (h - 2)), max 1.0 (r - 1.0) * 1.0<px>, fill) ]
 
+let private advance st ev success =
+    match ManagedBlocks.advance ev success with
+    | ManagedBlocks.Request word -> word
+    | ManagedBlocks.Complete n ->
+        st.Pending <- None
+        st.Counter <- n
+        st.Ready <- true
+        st.SaveFailed <- false
+        1L
+    | ManagedBlocks.Failed ->
+        st.Pending <- None
+        st.SaveFailed <- true
+        if st.Ready then 1L else 0L
+
+let private beginEvent st op =
+    let ev = ManagedBlocks.start st.Scratch st.Blocks (fun device -> ProfileDatabase.run device op)
+    st.Pending <- Some ev
+    advance st ev true
+
 let private handleInit (st: State) (page: KPtr) : int64 =
     let w = kRd32 page 0<bytes>
     let h = kRd32 page 4<bytes>
@@ -55,20 +80,27 @@ let private handleInit (st: State) (page: KPtr) : int64 =
         st.H <- h
         st.Gen <- kRd32 page 8<bytes>
         st.Blocks <- kRd32 page 12<bytes>
-        st.Counter <- kRd32 page 16<bytes>
+        st.Scratch <- kRdPtr page 88<bytes>
         let digestLen = kRd32 page 20<bytes>
         st.Digest <-
             if digestLen > 0 && digestLen <= 64 then
                 strFromBytes (kAdd page 24<bytes>) (digestLen * 1<bytes>)
             else "unknown"
+        // +16 ASCII length, +96 text; older hosts write length 0.
+        let versionLen = kRd32 page 16<bytes>
+        st.PackageVersion <-
+            if versionLen >= 1 && versionLen <= 32 then
+                Some (strFromBytes (kAdd page 96<bytes>) (versionLen * 1<bytes>))
+            else None
         if not st.Ready then
             let reg = NotoSans.regular ()
             let bold = NotoSans.bold ()
             st.RegFonts <- [ reg; bold ]
             st.BoldFonts <- [ bold; reg ]
             st.Raster <- Some (Raster.create ())
-            st.Ready <- true
-        1L
+        // A repeated Init binds a new store; the previous value is no longer valid.
+        st.Ready <- false
+        if st.Scratch = kptrOf 0L then 0L else beginEvent st ProfileDatabase.Load
 
 let private handlePaint (st: State) (page: KPtr) : int64 =
     let target = kRd64 page 0<bytes>
@@ -92,6 +124,15 @@ let private handlePaint (st: State) (page: KPtr) : int64 =
             let slateBtn = Color.rgb 51uy 65uy 85uy
             let slateBorder = Color.rgb 100uy 116uy 139uy
             let fw = float w
+            let title =
+                match st.PackageVersion with
+                | Some version -> "Notes · " + version
+                | None -> "Notes · Dynamic .rbo Package"
+            // Long versions shrink so all 32 characters fit the default 540px window.
+            let titleSize =
+                match st.PackageVersion with
+                | Some version when version.Length > 16 -> 13.0
+                | _ -> 19.0
 
             let mutCmds =
                 [ Clear bg
@@ -99,7 +140,7 @@ let private handlePaint (st: State) (page: KPtr) : int64 =
                   FillRect(rect 0.0 0.0 fw 4.0, emerald) ]
                 // Header card
                 @ roundedBox 20 18 (w - 40) 76 12.0 cardBg cardBorder
-                @ emitText st.BoldFonts 19.0 36.0 49.0 white "Notes · Dynamic .rbo Package"
+                @ emitText st.BoldFonts titleSize 36.0 49.0 white title
                 @ [ FillRoundedRect(rect 36.0 60.0 218.0 20.0, 10.0<px>, emeraldBg) ]
                 @ emitText st.BoldFonts 10.5 47.0 73.5 emerald "Packages/1 · TrustedManagedRbo"
                 @ emitText st.RegFonts 11.0 266.0 74.0 muted ("sha256: " + st.Digest)
@@ -107,10 +148,10 @@ let private handlePaint (st: State) (page: KPtr) : int64 =
                 @ roundedBox 20 108 (w - 40) 64 12.0 cardBg cardBorder
                 @ emitText st.BoldFonts 11.5 36.0 130.0 emerald "VIRTUALIZED OS SERVICES (PROFILE-SCOPED)"
                 @ emitText st.RegFonts 12.0 36.0 154.0 white
-                    ("BlockLease: " + string st.Blocks + " x 4 KiB · VfsScope: private dir · Config: config.kv · gen=" + string st.Gen)
+                    ("Block/1: " + string st.Blocks + " x 4 KiB · Embedded database · gen=" + string st.Gen)
                 // Persisted counter display card
                 @ roundedBox 20 186 (w - 40) 88 12.0 (Color.rgb 19uy 29uy 49uy) cardBorder
-                @ emitText st.RegFonts 12.0 36.0 214.0 muted "PERSISTED STATE (BLOCK 0 + CONFIG.KV)"
+                @ emitText st.RegFonts 12.0 36.0 214.0 muted (if st.SaveFailed then "SAVE FAILED - SHOWING LAST CONFIRMED VALUE" else "PROFILE DATABASE")
                 @ emitText st.BoldFonts 30.0 36.0 254.0 white ("Persisted Counter: " + string st.Counter)
                 // Primary button: [+1 Save to Blocks] at (28, 290, 220, 44)
                 @ roundedBox 28 290 220 44 10.0 accent accentBorder
@@ -140,11 +181,9 @@ let private handleClick (st: State) (p: int64) : int64 =
     let x = int (p &&& 0xFFFFL)
     let y = int ((p >>> 16) &&& 0xFFFFL)
     if x >= 28 && x < 248 && y >= 290 && y < 334 then
-        st.Counter <- st.Counter + 1
-        (1L <<< 32) ||| (int64 st.Counter &&& 0xFFFFFFFFL)
+        beginEvent st ProfileDatabase.Increment
     elif x >= 268 && x < 408 && y >= 290 && y < 334 then
-        st.Counter <- 0
-        (1L <<< 32)
+        beginEvent st (ProfileDatabase.Set 0)
     else
         0L
 
@@ -154,8 +193,12 @@ let main (slot: int64) =
           H = 0
           Gen = 0
           Blocks = 0
+          Scratch = kptrOf 0L
+          Pending = None
           Counter = 0
+          SaveFailed = false
           Digest = ""
+          PackageVersion = None
           RegFonts = []
           BoldFonts = []
           Raster = None
@@ -166,6 +209,10 @@ let main (slot: int64) =
         elif op = opInit then handleInit st (kptrOf (payload word))
         elif op = opPaint then handlePaint st (kptrOf (payload word))
         elif op = opClick then handleClick st (payload word)
+        elif op = opStoreResult then
+            match st.Pending with
+            | Some ev -> advance st ev (payload word = 1L)
+            | None -> 0L
         else 0L
     publish slot run
     collect ()

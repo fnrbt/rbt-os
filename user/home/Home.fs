@@ -7,7 +7,7 @@ open CapRpc
 type Resources =
     { Gate: Ring3Gate
       Linux: HvCompose.Linux option
-      Nt: FrozenBuf
+      Media: RunnerMenu.Media[]
       Browser: FrozenBuf
       Web: WebHost.Grants option
       Widget: byte[] * byte[] * byte[]
@@ -20,6 +20,7 @@ type private Compositor =
     | Linked of CompositImage.Image
 type private Session =
     { Display: GpuPort
+      ThemeName: string
       Width: int
       Height: int
       Depth: int
@@ -76,7 +77,7 @@ let private launchApp port kind pages vault index start =
         | Remote _ as route -> start port kind pages (Some route)
         | _ -> gpuClosePort port; 0L<procidentity>
 
-let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width height depth childLimit vault resources program compositor clock poolPages =
+let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width height depth childLimit vault resources program compositor clock poolPages themeName =
     let wire child =
         // A failed policy load delegates this lane once to the recovery app.
         let display = gpuMovePort port child
@@ -87,7 +88,7 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
                 | Some r ->
                     let web = Option.map (fun w -> WebHost.move w child) r.Web
                     Some { r with Linux = HvCompose.bindLinux r.Linux child; Web = web }
-            let nt = match resources with Some r -> r.Nt | _ -> noFrozenBuf
+            let media = match resources with Some r -> r.Media | _ -> [||]
             let browser = match resources with Some r -> r.Browser | _ -> noFrozenBuf
             let shared =
                 match compositor with
@@ -96,10 +97,10 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
                 | Linked code -> CompositImage.share code child
             let decoder = match bound with Some { Web = Some w } -> w.Decoder | _ -> noFrozenBuf
             let trust = match bound with Some { Web = Some w } -> w.TrustAnchors | _ -> noFrozenBuf
-            if not (shared && bufFrozenShare nt child && bufFrozenShare browser child && bufFrozenShare decoder child && bufFrozenShare trust child) then None
+            if not (shared && RunnerMenu.share media child && bufFrozenShare browser child && bufFrozenShare decoder child && bufFrozenShare trust child) then None
             elif (match program with Some code -> not (boxShare code child) | _ -> false) then None
             else
-                Some { Display = display; Width = width; Height = height; Depth = depth; ChildLimit = childLimit; Vault = env
+                Some { Display = display; ThemeName = themeName; Width = width; Height = height; Depth = depth; ChildLimit = childLimit; Vault = env
                        Resources = bound; Program = program; Compositor = compositor; Clock = clock; PoolPages = poolPages }
         if not (gpuPortAvailable display) then None
         else
@@ -113,7 +114,7 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
         | Linked code -> CompositImage.reclaim code child
         Option.iter (fun code -> boxReclaim code child) program
         Option.iter (fun r ->
-            bufFrozenReclaim r.Nt child
+            RunnerMenu.reclaim r.Media child
             bufFrozenReclaim r.Browser child
             Option.iter (fun (w: WebHost.Grants) ->
                 bufFrozenReclaim w.Decoder child
@@ -122,7 +123,10 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
     // Wisp and its framebuffer live in the package's separate moving heap.
     // The adapter needs one package during linking, then only cached chrome.
     let window = 2 * (CompositImage.maxBytes + 2 * 1024 * 1024)
-    spawnWithWiring "desktop" 0 (heapSize (int64 window * 1L<bytes>)) 524288L<bytes> wire entry abort
+    // The user may also choose a wallpaper here whatever the initial theme, so
+    // reserve address space for it. Nothing is committed until one is painted.
+    let heap = gpuLiveDesktopHeap (int64 window) width height
+    spawnWithWiring "desktop" 0 heap 524288L<bytes> wire entry abort
 
 let private resolve vault =
     match vault with
@@ -148,7 +152,7 @@ let rec private run (session: Session) =
     bufCapStrict ()
     match session.Resources with
     | Some r ->
-        if not (bufFrozenTake r.Nt) then failwith "NT media"
+        if not (RunnerMenu.take r.Media) then failwith "runner media"
         if not (bufFrozenTake r.Browser) then failwith "browser media"
         Option.iter (fun (w: WebHost.Grants) ->
             if not (bufFrozenTake w.Decoder) then failwith "decoder media"
@@ -197,7 +201,7 @@ let rec private run (session: Session) =
         Option.iter boxRelease code
         Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
     Option.iter (fun r ->
-        bufFrozenRelease r.Nt
+        RunnerMenu.release r.Media
         bufFrozenRelease r.Browser
         Option.iter (fun (w: WebHost.Grants) ->
             bufFrozenRelease w.Decoder
@@ -206,8 +210,38 @@ let rec private run (session: Session) =
 and private desktop (session: Session) instance initial target (bindings: byte[]) =
     let mutable image = initial
     let mutable revision = version image
-    let labels = [| ""; "F# editor"; "Wasm Lights"; "Image editor"; "Home"; "F# editor (private)";
-                    "NT desktop"; "Linux"; "Browser"; "Dinah"; "PDF viewer"; "Private Browser" |]
+    // Slot 6 only marks where the program wants the runner entries.
+    let builtin = [| ""; "F# editor"; "Wasm Lights"; "Image editor"; "Home"; "F# editor (private)";
+                     ""; "System Linux"; "Browser"; "Dinah"; "PDF viewer"; "Private Browser"
+                     "Component Linux"; "Ephemeral Linux" |]
+    // Media and its registry belong to this desktop alone. Nested desktops
+    // have no resources, hence no runner entries. The durable pool is opened
+    // only for runner media, and by the process which owns their providers.
+    let poolOpt, closePool =
+        match session.Resources with
+        | Some r when r.Media.Length > 0 ->
+            match AppStorage.openPersistentPool () with
+            | Some (cat, close) -> Some cat, Some close
+            | None -> None, None
+        | _ -> None, None
+    let menu =
+        match session.Resources with
+        | Some r ->
+            let registry : AppRunner.Registry<GpuPort, ProcIdentity> = AppRunner.createRegistry ()
+            Some (RunnerMenu.install r.Gate session.Clock r.Media registry poolOpt)
+        | None -> None
+    let runners = match menu with Some m -> m.Entries | None -> [||]
+    // Launch slots share the command byte with control opcodes, from 32 up.
+    let runnerCount = min runners.Length (32 - builtin.Length)
+    let labels =
+        Array.init (builtin.Length + runnerCount) (fun i ->
+            if i < builtin.Length then builtin.[i] else runners.[i - builtin.Length].Info.Label)
+    let linuxKind slot =
+        match slot with
+        | 7 -> Some SystemLinux
+        | 12 -> Some ComponentLinux
+        | 13 -> Some EphemeralLinux
+        | _ -> None
     let children = Array.create labels.Length 0L<procidentity>
     let live i = int64 children.[i] <> 0L && not (rtProcRetired children.[i])
     let mutable exchange : Worker option = None
@@ -224,8 +258,10 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         match session.Resources with
         | Some r ->
             let elf, _, _ = r.Widget
-            if r.Nt <> noFrozenBuf then bits <- bits ||| 64
-            if r.Linux.IsSome then bits <- bits ||| 128
+            if runnerCount > 0 then bits <- bits ||| 64
+            if HvCompose.linuxAvailable r.Linux SystemLinux then bits <- bits ||| 128
+            if HvCompose.linuxAvailable r.Linux ComponentLinux then bits <- bits ||| 8192
+            if HvCompose.linuxAvailable r.Linux EphemeralLinux then bits <- bits ||| 16384
             if r.Browser <> noFrozenBuf then bits <- bits ||| 256
             if elf.Length > 0 then bits <- bits ||| 512
             if r.Pages.Length > 0 then bits <- bits ||| 1024
@@ -258,13 +294,23 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         documents <- match request "documents" 0L with Word n -> int n | _ -> 0
         let mutable bits = if documents > 0 then flags ||| 2048 else flags
         for i = 1 to 4 do bits <- bits ||| (int bindings.[i] <<< (i - 1))
-        let items = Array.zeroCreate<int64> 20
+        let rows = 22
+        let items = Array.zeroCreate<int64> (rows + runnerCount)
         let mutable count = 0
-        for row = 0 to items.Length - 1 do
+        let mutable expanded = false
+        for row = 0 to rows - 1 do
             match boxCall image (int64 ((bits <<< 8) ||| row)) with
             | Some v when v > 0L ->
                 let op = int (v &&& 255L)
-                if (op <> 42 && op <> 43 || documents &&& 1 <> 0) && caption op <> "" then
+                if op = 6 then
+                    // Every runner entry opens at the marker's coordinates.
+                    if not expanded then
+                        expanded <- true
+                        for i = 0 to runnerCount - 1 do
+                            items.[count] <- (v - int64 op) ||| int64 (builtin.Length + i)
+                            count <- count + 1
+                // The program cannot name a runner slot itself.
+                elif (op < builtin.Length || op >= 32) && (op <> 42 && op <> 43 || documents &&& 1 <> 0) && caption op <> "" then
                     items.[count] <- v
                     count <- count + 1
             | _ -> ()
@@ -279,12 +325,15 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             putS "[HOME] FAIL saving catalog\n"
         else
             putS "[HOME] binding "; putd index; putc 32; putd (int value); nl ()
+    // Launches run detached from this desktop's own theme state, so the current
+    // appearance is kept here for nested desktops.
+    let appearance = ref session.ThemeName
     let childDesktop client =
         let startChild vault =
             spawnDesktop run client (min 720 (session.Width - 40)) (min 512 (session.Height - 80))
                 (session.Depth - 1) (min 2 session.ChildLimit) vault None (if vault.IsNone then Some image else None)
                 (if vault.IsSome then FromProvider else Linked (Option.get (CompositImage.image instance)))
-                session.Clock session.PoolPages
+                session.Clock session.PoolPages appearance.Value
         match session.Vault with
         | None -> startChild None
         | Some parent ->
@@ -294,7 +343,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 if int64 child = 0L then release route |> ignore
                 child
             | _ -> 0L<procidentity>
-    let start slot client =
+    let startBuiltin slot client =
         let app kind pages index vault = launchApp client kind pages vault index AppHost.launch
         let vault = if slot <= 3 && bindings.[slot] = 1uy then session.Vault else None
         match slot, session.Resources with
@@ -303,10 +352,10 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         | 3, _ -> app 0 [||] 2 vault
         | 4, _ when session.Depth > 0 -> childDesktop client
         | 5, _ -> app 2 [||] 0 None
-        | 6, Some r -> umLaunchDesktop r.Gate r.Nt client 11 None
         | 7, Some r ->
             exchange <- if r.Document.IsSome || r.Clipboard.IsSome then RootEnv.exchange r.Document r.Clipboard else None
-            HvCompose.launchLinux r.Linux client (Option.map remote exchange)
+            HvCompose.launchLinux r.Linux SystemLinux client (Option.map remote exchange)
+        | (12 | 13), Some r -> HvCompose.launchLinux r.Linux (Option.get (linuxKind slot)) client None
         | 8, Some r ->
             let index = if r.Web.IsSome then 6 else 4
             launchApp client 0 [||] session.Vault index (fun port _ _ env -> BrowserApp.startGuest r.Gate session.Clock port env r.Browser r.Web)
@@ -315,10 +364,26 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         | 9, Some r -> ForeignApp.launchWidget r.Gate client r.Widget
         | 10, Some r -> app 1 r.Pages 5 session.Vault
         | _ -> 0L<procidentity>
+    // On failure the caller still owns the window.
+    let start slot client =
+        if slot < builtin.Length then startBuiltin slot client
+        else
+            let entry = runners.[slot - builtin.Length]
+            match entry.Launch entry.Info.DefaultW entry.Info.DefaultH client with
+            | AppRunner.Ok id -> id
+            | AppRunner.Err e ->
+                putS "[HOME] runner: "; putS e; nl ()
+                0L<procidentity>
+    let linux = match session.Resources with Some r -> r.Linux | None -> None
     let launch slot x y =
         let title = labels.[slot]
-        let struct (client, server) = gpuWirePort true false false title x y true
-        let id = if gpuPortAvailable client then start slot client else 0L<procidentity>
+        let kind = linuxKind slot
+        let window = kind.IsNone || HvCompose.linuxUsesGpu linux
+        let factory = slot >= builtin.Length && runners.[slot - builtin.Length].Info.WindowFactory
+        let struct (client, server) =
+            if factory then wireWindowFactory title x y window
+            else wireWindow title x y window
+        let id = if not window || gpuPortAvailable client then start slot client else 0L<procidentity>
         if int64 id = 0L then
             gpuClosePort client
             gpuCloseServerPorts [| server |]
@@ -328,22 +393,28 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         else
             children.[slot] <- id
             putS "[HOME] launch "; putS title; nl ()
-            Some server
+            match kind with
+            | Some role when window ->
+                let marking = HvCompose.linuxMarking linux role
+                Some (gpuMarkLinuxPort server marking.Label marking.AccentRgb)
+            | Some _ -> None
+            | None -> Some server
     let showMonitor () =
-        let rows = Array.create children.Length ""
-        rows.[0] <- "Back to Apps"
+        let rows = ResizeArray<string>()
+        rows.Add "Back to Apps"
         for i = 1 to children.Length - 1 do
             let pages = rtProcWindowPages children.[i]
             if pages > 0 then
                 let stats = rtProcScopedStats children.[i]
-                rows.[i] <- labels.[i] + " " + string pages + "p " + string (int stats.Dispatches) + " runs"
+                rows.Add (labels.[i] + " " + string pages + "p " + string (int stats.Dispatches) + " runs")
                 putS "[HOME] child "; putd i; putS " pages "; putd pages; nl ()
-            else rows.[i] <- labels.[i] + " - stopped"
+            elif labels.[i] <> "" then rows.Add (labels.[i] + " - stopped")
         monitor <- true
-        panel <- rows
+        panel <- rows.ToArray()
     let report () =
         putS "[HOME] implementation "; putd revision; nl ()
     let select row =
+        Option.iter RunnerMenu.pump menu
         if monitor then
             monitor <- false
             panel <- model ()
@@ -355,7 +426,11 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 let mutable active = 0
                 for i = 1 to children.Length - 1 do
                     if live i then active <- active + 1
-                if live op then None
+                if live op then
+                    match linuxKind op with
+                    | Some role when not (HvCompose.linuxUsesGpu linux) -> HvCompose.stopLinux linux role
+                    | _ -> ()
+                    None
                 elif active >= session.ChildLimit then
                     putS "[HOME] child limit "; putd session.ChildLimit; nl ()
                     None
@@ -392,10 +467,52 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 if not monitor then panel <- model ()
                 None
     report ()
-    gpuDesktopProc session.Display session.Width session.Height
-        { Server = instance; Launch = select; Current = (fun () -> panel)
-          Clock = session.Clock; PoolPages = session.PoolPages; Reopen = (fun () -> monitor); Pending = -1 }
+    // A nested Home has no VM grants and must not replace the root watcher.
+    let bridge =
+        match session.Resources with
+        | Some r when r.Linux.IsSome -> ringCreate 8
+        | _ -> 0
+    let wayland =
+        if bridge = 0 then None
+        else
+            hvWaylandBridgeWatch bridge
+            Some (Recv bridge, DesktopHome.openWaylandWindow session.Width session.Height)
+    let addServices =
+        match menu with
+        | Some m when m.Providers.Length > 0 -> Some (fun (events: ResizeArray<Event>) -> RunnerMenu.addRequests m events)
+        | _ -> None
+    let mutable previousBusy = 0L
+    let mutable previousTotal = 0L
+    let stats () : Composit.Shell.Services.Stats =
+        let mutable busy = 0L
+        let mutable total = 0L
+        for cpu = 0 to rtOnlineCpus - 1 do
+            let counters = rtCpuSchedSnapshot cpu
+            busy <- busy + int64 counters.BusyTicks
+            total <- total + int64 counters.OnlineTicks
+        let elapsed = total - previousTotal
+        let usage = if elapsed <= 0L then 0.0 else float (busy - previousBusy) / float elapsed
+        previousBusy <- busy
+        previousTotal <- total
+        { CpuUsage = usage; Uptime = int64 (nowMs ()) / 1000L
+          MemUsed = int64 (session.PoolPages - pageFreeCount ()) * pageSizeL
+          MemTotal = int64 session.PoolPages * pageSizeL }
+    gpuDesktopProc session.Display session.Width session.Height session.ThemeName
+        { Server = instance; Launch = select; Current = (fun () -> panel); Wayland = wayland; AddServices = addServices
+          Restyled = Some (fun spec -> appearance.Value <- spec)
+          Clock = session.Clock; Stats = stats; Reopen = (fun () -> monitor); Pending = -1
+          Ready = (fun () -> putS "[HOME] ready "; putd session.Width; putc 32; putd session.Height; nl ()) }
+        |> ignore
+    if bridge <> 0 then
+        hvWaylandBridgeWatch 0
+        ringFree bridge
     CompositImage.close instance
+    // Providers end their own instances; the wait below needs them ended.
+    Option.iter RunnerMenu.close menu
+    // No runner volume is leased any more.
+    match closePool with
+    | Some close -> close ()
+    | None -> ()
     Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
     for i = 1 to children.Length - 1 do
         if int64 children.[i] <> 0L then Proc.waitRetired children.[i] deadlineNever |> ignore
@@ -413,25 +530,25 @@ let private seed name =
         fwcfgSel (int (file &&& 65535L))
         Some (Array.init (int length) (fun _ -> byte (fwcfgByte ())))
 
-let start client directEditor vault gate linux browser web clock poolPages =
+let start client directEditor vault gate linux browser web clock poolPages themeName =
     let id =
         if directEditor then
             spawnWithEndpointWiring "launcher" 0 (heapSize 1048576L<bytes>) 131072L<bytes>
                 (fun child -> Some (gpuMovePort client child, Option.map (fun v -> remote (wireClient v child false)) vault)) direct
         else
-            let struct (nt, _) = fwBootPages "opt/fsc/home-nt" 16392<pages>
+            let media = RunnerMenu.load ()
             let pdf = hvFwcfgFile "opt/fsc/home-pdf"
             let resources =
-                { Gate = gate; Linux = linux; Nt = nt; Browser = browser; Web = web
+                { Gate = gate; Linux = linux; Media = media; Browser = browser; Web = web
                   Widget = ForeignApp.widgetFiles (); Pages = if pdf = 0L then [||] else AppHost.readPages pdf
                   Document = seed "opt/fsc/home-document"; Clipboard = seed "opt/fsc/home-clipboard" }
             let image = if vault.IsSome then None else seed "opt/fsc/home" |> Option.bind Rbo.load
             let package = if vault.IsSome then noFrozenBuf else fwBootObject "opt/fsc/compositor" CompositImage.maxBytes
             let compositor = if vault.IsSome then FromProvider else BootObject package
-            let child = spawnDesktop run client 1024 768 2 8 (Option.map remote vault) (Some resources) image compositor clock poolPages
+            let child = spawnDesktop run client 1024 768 2 8 (Option.map remote vault) (Some resources) image compositor clock poolPages themeName
             bufFrozenRelease package
             Option.iter boxRelease image
-            bufFrozenRelease nt
+            RunnerMenu.release media
             HvCompose.closeLinux linux
             child
     if int64 id = 0L then kernelPanic "initial app unavailable"

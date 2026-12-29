@@ -22,8 +22,9 @@ let private mix background foreground level =
         let src = (uint32 alpha <<< 24) ||| channel 16 ||| channel 8 ||| channel 0
         int (PixelRaster.blend src (0xFF000000u ||| uint32 background) &&& 0xFFFFFFu)
 
-let private rounded plot left top width height radius background foreground level =
-    let color = mix background foreground level
+// The surface is write-only and its background unknown here, so an outer corner
+// pixel is either filled or left alone. Partial coverage needs that background.
+let private rounded plot left top width height radius color =
     // Pixel centers in doubled coordinates. Both corners of a scanline
     // have the same inset, and interior rows need no distance checks.
     let limit = 4 * radius * radius
@@ -37,12 +38,44 @@ let private rounded plot left top width height radius background foreground leve
                 dx <- dx - 2
         for x = left + inset to left + width - 1 - inset do plot x (top + y) color
 
-let private line plot x0 y0 x1 y1 width () =
-    PixelRaster.line x0 y0 x1 y1 (width / 2) (fun x y -> plot x y 0xF8FAFD)
+/// Strokes of one mark over face.[0], the opaque fill painted beneath them.
+/// A pixel keeps the greatest coverage of any stroke, always composited over
+/// the fill, so strokes meeting at a join neither erase nor darken each other.
+let private strokes scale (face: int[]) (plot: int -> int -> int -> unit) =
+    // Every mark spans less than one checkbox side, so wrapped coordinates
+    // identify its pixels wherever the control is placed.
+    let side = Checkbox.side scale
+    let cover = Array.zeroCreate<byte> (side * side)
+    // End point of the previous stroke, then the signs of its direction.
+    let last = [| -1; -1; 0; 0 |]
+    let deposit x y (coverage: byte) =
+        let i = (y % side) * side + x % side
+        if coverage > cover.[i] then
+            cover.[i] <- coverage
+            let ink = PixelRaster.tint 0xFFF8FAFDu coverage
+            plot x y (int (PixelRaster.blend ink (0xFF000000u ||| uint32 face.[0]) &&& 0xFFFFFFu))
+    fun (x0: int) (y0: int) (x1: int) (y1: int) (width: int) () ->
+        let joined = x0 = last.[0] && y0 = last.[1]
+        // Butt ends leave a notch outside the bend. The checkbox's first
+        // stroke is diagonal and nearly perpendicular to the second, so
+        // running it on to the second's far edge makes the miter.
+        let miter = width / 4
+        if joined && miter > 0 then
+            PixelRaster.lineAA x0 y0 (x0 + miter * last.[2]) (y0 + miter * last.[3]) width deposit
+        // A second stroke of no length yet would add a square, not a line.
+        if not joined || x0 <> x1 || y0 <> y1 then
+            PixelRaster.lineAA x0 y0 x1 y1 width deposit
+        last.[0] <- x1
+        last.[1] <- y1
+        last.[2] <- max -1 (min 1 (x1 - x0))
+        last.[3] <- max -1 (min 1 (y1 - y0))
 
 let paint scale level (plot: int -> int -> int -> unit) =
-    let fill side radius progress = rounded plot 0 0 side side radius 0x2C2E34 0x5C9AE8 progress
-    Checkbox.paintAt scale level fill (line plot)
+    let face = [| 0 |]
+    let fill side radius progress =
+        face.[0] <- mix 0x2C2E34 0x5C9AE8 progress
+        rounded plot 0 0 side side radius face.[0]
+    Checkbox.paintAt scale level fill (strokes scale face plot)
 
 // The surface port has an 8x16 fixed-pitch font. Text-free controls can
 // choose any supported device scale. Metrics: thumb : 8, height : 8, width : 12.
@@ -84,5 +117,11 @@ let control word characters plot ink =
     let y = topOf word
     let pixel px py color = plot (x + px) (y + py) color
     let text px py color = ink (x + px) (y + py) color
-    Controls.paint (kindOf word) (scaleOf word) (widthOf word) (heightOf word) (characters * 8) 16
-        (levelOf word) (rounded pixel) (line pixel) text
+    // Checkbox and menu strokes both lie wholly on the last fill before them.
+    let face = [| 0 |]
+    let fill left top width height radius background foreground level =
+        face.[0] <- mix background foreground level
+        rounded pixel left top width height radius face.[0]
+    let scale = scaleOf word
+    Controls.paint (kindOf word) scale (widthOf word) (heightOf word) (characters * 8) 16
+        (levelOf word) fill (strokes scale face pixel) text

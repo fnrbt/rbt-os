@@ -44,6 +44,7 @@ let slotCount = 5
 type private ChildState =
     { mutable Port: GpuServerPort
       mutable Sender: int
+      mutable Generation: int
       mutable Sid: int
       mutable Buf: int
       mutable Stride: int
@@ -81,7 +82,7 @@ let private loadFonts (fontPack: FrozenBuf) : (Text.FontData list * Text.FontDat
         | None -> fallback ()
         | Some cat ->
             let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
-            match Fonts.defaultFace view with
+            match Fonts.desktopFace view false with
             | None -> fallback ()
             | Some regInfo ->
                 match Fonts.readFace view regInfo.Handle with
@@ -95,7 +96,7 @@ let private loadFonts (fontPack: FrozenBuf) : (Text.FontData list * Text.FontDat
                         | None -> fallback ()
                         | Some regFace ->
                             let boldFace =
-                                match Fonts.matchQuery view regInfo.Family 700 false with
+                                match Fonts.desktopFace view true with
                                 | Some bi ->
                                     match Fonts.readFace view bi.Handle with
                                     | Some bb ->
@@ -104,7 +105,7 @@ let private loadFonts (fontPack: FrozenBuf) : (Text.FontData list * Text.FontDat
                                         else regFace
                                     | None -> regFace
                                 | None -> regFace
-                            [ regFace; boldFace ], [ boldFace; regFace ]
+                            [ regFace; boldFace; NotoSans.regular () ], [ boldFace; regFace; NotoSans.bold () ]
 
 let private emitText fonts size x baselineY color (text: string) =
     if text.Length = 0 then []
@@ -301,7 +302,7 @@ let private serveChild (c: ChildState) (scratch: KPtr) (length: int) : bool =
         let sender = endpointSenderForRecv (gpuServerReq port)
         let replyTo = endpointReceiverForSend (gpuServerResp port)
         if length = 0 then
-            if sender > 0 && sender = replyTo && c.Sender = 0 then
+            if sender > 0 && sender = replyTo && sender = endpointReceiverForSend (gpuServerOutput port) && c.Sender = 0 then
                 c.Sender <- sender
                 c.EvRx <- gpuServerOutput port
                 c.EventsReady <- true
@@ -312,20 +313,26 @@ let private serveChild (c: ChildState) (scratch: KPtr) (length: int) : bool =
             false
         else
             let struct (status, grant) = endpointReadRecordBuf (gpuServerReq port) scratch (length * 1<bytes>)
-            if status <> 1 then false
+            if status <> 1 || c.Sender <= 0 || c.Sender <> sender || sender <> replyTo then
+                if grant <> 0 then bufRelease grant
+                false
             else
                 let mutable rc = 0
                 let mutable dirty = false
-                if length = COMP_SURF_CREATE_SIZE && compMsgOk scratch COMP_SURF_CREATE_HDR = 1 then
-                    if grant <> 0 then bufRelease grant
-                    c.Sid <- 1
-                    c.W <- appW
-                    c.H <- appH
-                    sendConfigure c
-                    rc <- 1
-                elif length = COMP_SURF_PRESENT_SIZE && compMsgOk scratch COMP_SURF_PRESENT_HDR = 1 then
-                    let q = kStruct<CompSurfPresent> scratch
-                    if grant <> 0 && q.Sid = c.Sid && q.Stride > 0 then
+                match GpuFrames.decode scratch length grant with
+                | Some (Graphics.Open q) when q.Placement = 0 || q.Placement = -1 ->
+                    if c.Sid >= 0 || c.Generation >= 0x7ffffffd then rc <- -1
+                    else
+                        c.Generation <- c.Generation + 1
+                        c.Sid <- c.Generation
+                        c.W <- appW
+                        c.H <- appH
+                        sendConfigure c
+                        rc <- c.Sid
+                | Some (Graphics.Present q) ->
+                    if c.Sid >= 0 && q.Sid = c.Sid && q.Serial = 1 &&
+                       Presentation.fits (bufCap grant) q.Stride c.W c.H &&
+                       Presentation.damageFits c.W c.H q.Dx q.Dy q.Dw q.Dh then
                         if c.Buf <> 0 then bufRelease c.Buf
                         else
                             putS "[MOBILE-HOME] child frame ready\n"
@@ -336,15 +343,15 @@ let private serveChild (c: ChildState) (scratch: KPtr) (length: int) : bool =
                     else
                         if grant <> 0 then bufRelease grant
                         rc <- 0
-                elif length = COMP_SURF_DESTROY_SIZE && compMsgOk scratch COMP_SURF_DESTROY_HDR = 1 then
+                | Some (Graphics.Destroy sid) ->
+                    if c.Sid >= 0 && sid = c.Sid then
+                        if c.Buf <> 0 then bufRelease c.Buf; c.Buf <- 0
+                        c.Sid <- -1
+                        rc <- 1
+                        dirty <- true
+                | Some (Graphics.Open _) | Some (Graphics.Create _) | Some (Graphics.Brightness _) -> rc <- -1
+                | _ ->
                     if grant <> 0 then bufRelease grant
-                    if c.Buf <> 0 then bufRelease c.Buf; c.Buf <- 0
-                    c.Sid <- -1
-                    rc <- 1
-                    dirty <- true
-                else
-                    if grant <> 0 then bufRelease grant
-                    rc <- 1
                 endpointTrySendTo (gpuServerResp port) sender (rc + 2) |> ignore
                 dirty
 
@@ -379,7 +386,7 @@ let private presentPhone (surface: RawSurface.Client) (chromeFb: Framebuffer) (c
 let private launchSlot (appMgr: AppManager.Client) (items: AppManager.ProfileInfo[]) (children: ChildState[]) (slot: int) (tag: string) =
     if slot >= 0 && slot < items.Length && not children.[slot].Launched && AppManager.clientAvailable appMgr then
         let info = items.[slot]
-        let struct (childClient, childServer) = gpuWirePort true false false info.Label 0 0 true
+        let struct (childClient, childServer) = wireWindow info.Label 0 0 true
         if gpuPortAvailable childClient then
             if AppManager.launch appMgr info.Id childClient appW appH then
                 children.[slot].Port <- childServer
@@ -405,7 +412,7 @@ let private run (outerPort, env: Env) =
         let children =
             Array.init slotCount (fun _ ->
                 { Port = gpuEmptyServerPort
-                  Sender = 0; Sid = -1; Buf = 0; Stride = 0; W = appW; H = appH
+                  Sender = 0; Generation = 0; Sid = -1; Buf = 0; Stride = 0; W = appW; H = appH
                   Launched = false; Retired = false; EventsReady = false; EvRx = 0L<sendendpoint> })
         let mutable activeSlot = -1
         let mutable hoverSlot = -1

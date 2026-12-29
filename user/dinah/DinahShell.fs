@@ -9,7 +9,7 @@ module DinahShell
 //   scratch[0..63]                  -> 64-byte inline text / chunked transfer
 //   scratch[64]                     -> read-only status byte returned in RDX
 //
-// Extensions over os/foreign_app.fs's minimal bridge:
+// Extensions over user/components/foreign_app.fs's minimal bridge:
 //   1. Capability argument passing (input == 4, flagCapArg): resolves a
 //      caller-local ticket into the referenced capability (root ticket 0 is
 //      explicitly denied so a shell command never leaks ambient authority).

@@ -835,7 +835,7 @@ let private launchCodeOf (name: string) : (string * string) option =
     | "containers" | "wisp" | "podman" -> Some ("containers", "containers")
     | "dinah" | "dinah-repl" | "repl" -> Some ("dinah-repl", "dinah-repl")
     | "ssh" | "term" | "terminal" -> Some ("ssh-term", "ssh")
-    | "linux" | "linux-mgr" | "compartments" | "flatpak" -> Some ("linux-mgr", "Linux Mgr")
+    | "machines" | "linux" | "compartments" | "flatpak" -> Some ("machines", "Machines")
     | "store" | "app-store" | "apps" | "flathub" -> Some ("app-store", "App Store")
     | "mobile" | "home" | "mobile-home" -> Some ("mobile-home", "mobile-home")
     | "notes" | "pkg-notes" -> Some ("pkg-notes", "Notes (.rbo)")
@@ -902,8 +902,8 @@ let private evalCommand
             addLine lines "  ctrs.inspect(\"name\") | ctrs.logs(\"name\")" ToneOutput
             addLine lines "  ctrs.restart(\"name\")" ToneOutput
             addLine lines "  sshfs.ls(\"/\") | sshfs.cat(\"/README.txt\")" ToneOutput
-            addLine lines "  apps.list() | apps.open(\"browser\"|\"containers\"|\"ssh\"|\"linux\"|\"mobile\")" ToneOutput
-            addLine lines "  linux  (open Linux Mgr — LinuxRun/1 compartments & Flatpak)" ToneOutput
+            addLine lines "  apps.list() | apps.open(\"browser\"|\"containers\"|\"ssh\"|\"machines\"|\"mobile\")" ToneOutput
+            addLine lines "  machines  (open Machines — Linux, NT & VM environments)" ToneOutput
             addLine lines "  store  (open App Store — Flathub & Packages/1)" ToneOutput
             addLine lines "  apps.reset(\"name\") | apps.create(\"name\")" ToneOutput
             addLine lines "  let x = 2 + 3  (simple bindings & arith)" ToneOutput
@@ -1167,16 +1167,16 @@ let private evalCommand
                             addLine lines ("AppManager/1 create denied: " + profileId) ToneWarn
                             "denied", false
 
-        elif lo = "linux" then
+        elif lo = "machines" then
             negCount.Count <- negCount.Count + 1
             if not (AppManager.clientAvailable appMgr) then
                 addLine lines "ERR: AppManager/1 not wired" ToneErr
                 "no appmgr", false
-            elif AppManager.activate appMgr "linux-mgr" 1 then
-                addLine lines "Activated Linux Mgr (AppManager/1)" ToneOk
-                "activated linux-mgr", true
+            elif AppManager.activate appMgr "machines" 1 then
+                addLine lines "Activated Machines (AppManager/1)" ToneOk
+                "activated machines", true
             else
-                addLine lines "Linux Mgr unavailable via AppManager/1" ToneWarn
+                addLine lines "Machines unavailable via AppManager/1" ToneWarn
                 "unavailable", false
 
         elif lo = "store" then
@@ -1207,7 +1207,7 @@ let private evalCommand
                     else firstRaw
                 match launchCodeOf appRaw with
                 | None ->
-                    addLine lines ("unknown app: " + appRaw + " (try browser, containers, ssh, linux, mobile)") ToneErr
+                    addLine lines ("unknown app: " + appRaw + " (try browser, containers, ssh, machines, mobile)") ToneErr
                     "unknown app", false
                 | Some (profileId, label) ->
                     if not (AppManager.clientAvailable appMgr) then

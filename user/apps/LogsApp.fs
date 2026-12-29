@@ -14,6 +14,14 @@ let private groups =
 
 let private lower c = if c >= 'A' && c <= 'Z' then char (int c + 32) else c
 
+/// True when index i falls between the two halves of a surrogate pair.
+let private splitsPair (s: string) i =
+    if i <= 0 || i >= s.Length then false
+    else
+        let high = int s.[i-1]
+        let low = int s.[i]
+        high >= 0xD800 && high <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF
+
 let private contains (s: string) (query: string) =
     let mutable i = 0
     let mutable found = false
@@ -417,7 +425,7 @@ let private key st code mods =
         | 46 -> copySelection st
         | 47 when logs && st.Search && clipCount st > 0 ->
             let s = if st.Clipboard.Length > 0 then st.Clipboard.[0] else st.ClipRecords.[0].Text
-            editSearch st (if s.Length > 128 then s.Substring(0,128) else s)
+            editSearch st (if s.Length > 128 then s.Substring(0, (if splitsPair s 128 then 127 else 128)) else s)
         | 31 ->
             if not logs then openTab st 0
             st.Menu <- 1
@@ -442,7 +450,8 @@ let private key st code mods =
             dirty st rows
         | 57 when logs && not st.Search -> pause st
         | 14 when st.Search && st.Log.Query.Length > 0 ->
-            editSearch st (st.Log.Query.Substring(0, st.Log.Query.Length - 1))
+            let q = st.Log.Query
+            editSearch st (q.Substring(0, q.Length - (if splitsPair q (q.Length - 1) then 2 else 1)))
         | _ when st.Search && st.Log.Query.Length < 128 ->
             match KeyMap.translate (code + 8) shift with
             | Some k when k.Length = 1 -> editSearch st (st.Log.Query + k)
@@ -469,7 +478,9 @@ let private draw cmds x y color runs =
     DrawGlyphs(vec2 (float x) (float y), runs, Solid color) :: cmds
 
 let private shape fonts text = Text.layoutWithFallback fonts 12.0 text
-let private measure fonts text = int (Text.measureWidthWithFallback fonts 12.0 text)
+// Advances are fractional, so round up: a width must hold what is painted.
+let private measure fonts text = int (ceil (Text.measureWidthWithFallback fonts 12.0 text))
+/// Longest prefix within a pixel width, never ending inside a surrogate pair.
 let private fit fonts width (s: string) =
     let mutable a = 0
     let mutable b = min s.Length (max 0 width)
@@ -478,13 +489,15 @@ let private fit fonts width (s: string) =
         while a < b do
             let mid = (a + b + 1) / 2
             if measure fonts (s.Substring(0, mid)) <= width then a <- mid else b <- mid - 1
-        a
+        if splitsPair s a then a - 1 else a
 
 let private clipped fonts width (s: string) =
     let n = fit fonts width s
     if n = s.Length then s
-    elif n < 4 then ""
-    else s.Substring(0, fit fonts (width-12) (s.Substring(0,n))) + "..."
+    else
+        let dots = measure fonts "..."
+        if n < 4 || dots > width then ""
+        else s.Substring(0, fit fonts (width-dots) (s.Substring(0,n))) + "..."
 
 let private label cmds fonts x y color text = draw cmds x y color (shape fonts text)
 
@@ -493,7 +506,8 @@ let private button c fonts x y width active text =
     let fg = if active then Color.white else ink
     let mutable cmds = fill c x y width 26 (if active then blue else border)
     cmds <- fill cmds (x+1) (y+1) (width-2) 24 bg
-    label cmds fonts (x + (width - measure fonts text) / 2) (y+17) fg text
+    let shown = clipped fonts (width-4) text
+    label cmds fonts (x + (width - measure fonts shown) / 2) (y+17) fg shown
 
 let private sourceLabel i =
     if i = 0 then "Current"
@@ -544,6 +558,7 @@ let private renderToolbar st =
                     let mid = (start + limit) / 2
                     if measure f (text.Substring(mid,text.Length-mid)) <= r-sx-12 then limit <- mid
                     else start <- mid+1
+                if splitsPair text start then start <- start+1
             let s = if start > 0 then text.Substring(start,text.Length-start) else text
             c <- label c f (sx+6) 56 (if prompt then muted else ink) (clipped f (r-sx-12) s)
             let bw = if compact then 30 else 50
@@ -560,7 +575,9 @@ let private renderToolbar st =
             c <- button c f 8 39 138 true (LogDiagnostics.sections.[st.Section] + " >")
             c <- button c f 154 39 110 false "Refresh  (F5)"
         else c <- label c f 14 56 muted "Local clipboard   |   Ctrl+V to paste into search"
-        if w >= 630 then c <- label c f (w-231) 56 muted "Left / Right to scroll across lines"
+        if w >= 630 then
+            let hint = "Left / Right to scroll across lines"
+            c <- label c f (w - 14 - measure f hint) 56 muted hint
     c <- fill c 0 (top-1) w 1 border
     List.rev c
 
@@ -587,17 +604,26 @@ let private renderSide st =
             elif i = 0 then "All messages" elif i = 1 then "Errors" elif i = 2 then "Warnings" else groups.[group]
         let color = if st.Tab = 0 && level >= 0 then tone level elif active then blue else ink
         if active then c <- fill c 4 y (w-9) lineH selected
-        c <- label c (if active then ui.Bold else ui.Regular) 10 (y+14) color name
+        let fonts = if active then ui.Bold else ui.Regular
+        let mutable right = w - 11
         if st.Tab = 0 then
             let n = if level >= 0 then levelCount index level else index.Groups.[group]
             let count = string n
-            c <- label c ui.Regular (w - 11 - measure ui.Regular count) (y+14) color count
+            right <- right - measure ui.Regular count
+            c <- label c ui.Regular right (y+14) color count
+            right <- right - 6
+        c <- label c fonts 10 (y+14) color (clipped fonts (right-10) name)
     if st.Tab = 0 && sidePage st < sideCount st then c <- label c ui.Regular 86 (top+16) muted "Scroll"
     List.rev c
 
 let private timestamp us =
     let part = string (1000000L + us % 1000000L)
     string (us / 1000000L) + "." + part.Substring(1,6)
+
+/// A long uptime gives up microseconds before it gives up digits to an ellipsis.
+let private timeCell fonts width us =
+    let s = timestamp us
+    if measure fonts s <= width then s else clipped fonts width (s.Substring(0, s.Length-3))
 
 let private messageX st = sideW st + (if sideW st = 0 then 202 else 246)
 let private row st i (e: LogReader.Entry) =
@@ -609,7 +635,7 @@ let private row st i (e: LogReader.Entry) =
         let slim = sideW st = 0
         let r =
             { Seq = e.Seq
-              Time = shape ui.Regular (clipped ui.Regular (if slim then 72 else 88) (timestamp e.Us))
+              Time = shape ui.Regular (timeCell ui.Regular (if slim then 72 else 88) e.Us)
               Severity = shape ui.Bold (LogReader.levelName e.Level)
               Name = shape ui.Regular (clipped ui.Regular (if slim then 54 else 79) e.Source)
               Message = shape ui.Regular (clipped ui.Regular (ui.Width - messageX st - 21) e.Text) }
@@ -658,7 +684,8 @@ let private renderRows st =
         else
             let line = otherLine st i
             if st.Offset < line.Length then
-                let s = if st.Offset = 0 then line else line.Substring(st.Offset,line.Length-st.Offset)
+                let start = if splitsPair line st.Offset then st.Offset+1 else st.Offset
+                let s = if start = 0 then line else line.Substring(start,line.Length-start)
                 c <- label c ui.Regular (x+10) (y+14) ink (clipped ui.Regular (width-27) s)
     if n > page st then
         let track = height-24
@@ -674,10 +701,12 @@ let private wrapText fonts width (text: string) =
     while i < text.Length do
         let rest = text.Substring(i, min (text.Length-i) width)
         let mutable n = max 1 (fit fonts width rest)
+        // rest itself may end inside a pair. Always advance by a whole scalar.
+        if splitsPair text (i+n) then n <- if n > 1 then n-1 else 2
         let mutable j = 0
-        while j < n && rest.[j] <> '\n' do j <- j+1
+        while j < n && text.[i+j] <> '\n' do j <- j+1
         if j < n then n <- j+1
-        lines.Add(rest.Substring(0,n))
+        lines.Add(text.Substring(i,n))
         i <- i+n
     lines.ToArray()
 
@@ -696,8 +725,11 @@ let private renderDetails st =
     else
         let e = entry st.Log st.Records.Focus
         let info = "#" + string e.Seq + "    Boot " + string e.Boot + "    CPU " + string e.Cpu + "    PID " + string e.Pid + "    Event " + string e.EventId + "    " + timestamp e.Us + " s    " + e.Source
-        c <- label c ui.Bold (x+10) (y+18) ink (clipped ui.Bold (width-46) info)
         if st.Details.Length = 0 then st.Details <- wrapText ui.Regular (width-35) e.Text
+        let position =
+            if st.Details.Length > previewRows st then string (st.DetailTop+1) + "/" + string st.Details.Length else ""
+        let positionX = ui.Width - 10 - measure ui.Regular position
+        c <- label c ui.Bold (x+10) (y+18) ink (clipped ui.Bold (min (width-46) (positionX-x-18)) info)
         let a = min st.TextStart st.TextEnd
         let b = max st.TextStart st.TextEnd
         let mutable offset = 0
@@ -711,8 +743,7 @@ let private renderDetails st =
                     c <- fill c (x+10+left) (yy-12) (right-left) 15 selected
                 c <- label c ui.Regular (x+10) yy (if e.Level >= 3 then tone e.Level else ink) line
             offset <- offset+line.Length
-        if st.Details.Length > previewRows st then
-            c <- label c ui.Regular (ui.Width-36) (y+18) muted (string (st.DetailTop+1) + "/" + string st.Details.Length)
+        if position.Length > 0 then c <- label c ui.Regular positionX (y+18) muted position
     List.rev c
 
 let private renderFooter st =
@@ -910,22 +941,19 @@ let private loadFonts (pack: FrozenBuf) =
             | None -> [regular], [bold]
             | Some cat ->
                 let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
-                match Fonts.defaultFace view with
-                | None -> [regular], [bold]
-                | Some face ->
-                    let registry = WebFont.create ()
-                    let load weight fallback =
-                        match Fonts.matchQuery view face.Family weight false with
+                let registry = WebFont.create ()
+                let load strong fallback =
+                    match Fonts.desktopFace view strong with
+                    | None -> [fallback]
+                    | Some info ->
+                        match Fonts.readFace view info.Handle with
                         | None -> [fallback]
-                        | Some info ->
-                            match Fonts.readFace view info.Handle with
+                        | Some bytes ->
+                            let handle = WebFont.register registry bytes
+                            match (if handle >= 3 then WebFont.scalableFace registry handle else None) with
+                            | Some font -> [font; fallback]
                             | None -> [fallback]
-                            | Some bytes ->
-                                let handle = WebFont.register registry bytes
-                                match (if handle >= 3 then WebFont.scalableFace registry handle else None) with
-                                | Some font -> [font; fallback]
-                                | None -> [fallback]
-                    load 400 regular, load 700 bold
+                load false regular, load true bold
         bufFrozenRelease pack
         fonts
 

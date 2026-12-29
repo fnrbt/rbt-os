@@ -168,10 +168,10 @@ let private loadUiFonts (fontsBuf: FrozenBuf) : Text.FontData list * Text.FontDa
         let regOut, boldOut =
             match Fonts.openCatalog fontsBuf with
             | Some cat ->
-                let view = Fonts.grant cat Fonts.allowAll
+                let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
                 let registry = WebFont.create ()
-                let loadFace (weight: int) : Text.FontData option =
-                    match Fonts.matchQuery view "sans-serif" weight false with
+                let loadFace (bold: bool) : Text.FontData option =
+                    match Fonts.desktopFace view bold with
                     | None -> None
                     | Some info ->
                         match Fonts.readFace view info.Handle with
@@ -179,8 +179,8 @@ let private loadUiFonts (fontsBuf: FrozenBuf) : Text.FontData list * Text.FontDa
                         | Some bytes ->
                             let h = WebFont.register registry bytes
                             if h >= 3 then WebFont.scalableFace registry h else None
-                let rOpt = loadFace 400
-                let bOpt = loadFace 700
+                let rOpt = loadFace false
+                let bOpt = loadFace true
                 match rOpt, bOpt with
                 | Some r, Some b -> [ r; notoReg ], [ b; notoBold ]
                 | Some r, None -> [ r; notoReg ], [ notoBold; r ]

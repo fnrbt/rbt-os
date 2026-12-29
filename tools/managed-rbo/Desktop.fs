@@ -17,6 +17,12 @@ type private Session =
       mutable Now: int64
       mutable Stats: Services.Stats
       mutable Repaint: bool
+      // The current operation is user input, so a theme change is the user's.
+      mutable Activated: bool
+      // The theme changed during this operation: refresh once it has finished.
+      mutable Restyled: bool
+      // Last theme seen, to ignore commits that change nothing.
+      mutable Spec: string
       Commands: ResizeArray<int64> }
 
 let private readStats page : Services.Stats =
@@ -41,6 +47,49 @@ let private setCatalog session page =
         names.[i] <- name
         offset <- next
     Panel.setCatalog names (enqueue session Launch)
+
+let private setAppearance page =
+    let n = kRd32 page 0<bytes>
+    if n <= 0 || n > MaxAppearanceBytes then 0L
+    else
+        let struct (spec, _) = readString page 0
+        match Theme.parseAppearance spec with
+        | None -> 0L
+        | Some next ->
+            if Theme.appearanceSpec next <> Theme.appearanceSpec (Theme.currentAppearance ()) then
+                Theme.setAppearance next
+            1L
+
+let private readAppearance page =
+    let spec = Theme.appearanceSpec (Theme.currentAppearance ())
+    let n = strByteLen spec
+    if int n > MaxAppearanceBytes then 0L
+    else
+        kWr32 page 0<bytes> (int n)
+        strCopyBytes spec (kAdd page 4<bytes>) n |> ignore
+        1L
+
+/// Theme.onChanged: runs for the host's changes and the settings popup's, often
+/// inside a pointer handler. Only the latter are reported to the host.
+let private appearanceChanged session =
+    let current = Theme.currentAppearance ()
+    let spec = Theme.appearanceSpec current
+    if spec <> session.Spec then
+        session.Spec <- spec
+        // The host draws the wallpaper; this heap has no room for a copy. With
+        // no backdrop selected, glass falls back to the public ink.
+        PrismSurface.configure current.Wallpaper.Name current.Panel.Name
+        session.Restyled <- true
+        session.Repaint <- true
+        if session.Activated then enqueue session AppearanceChanged 0
+
+/// Panel height, popup origins and glass all follow the theme.
+let private restyle (shell: Render.Desktop) =
+    shell.PanelGlass <- None
+    shell.LauncherGlass <- None
+    shell.MeasuredWidth <- 0
+    for window in shell.Windows do window.NeedsRedraw <- true
+    Render.syncGeometry shell shell.Width shell.Height
 
 let private updateWindows desktop page =
     let mutable offset = 8
@@ -131,13 +180,19 @@ let private dispatch session desktop op word =
     | Launcher -> Render.launcher shell; 1L
     | Help -> Render.toggleHelp shell; 1L
     | Dismiss -> Render.dismiss shell; 1L
+    | SetReducedMotion -> Panel.setReducedMotion (arg <> 0); 1L
+    | IsAnimating -> Panel.isAnimating () |> result
+    | ReadAppearance -> readAppearance (kptrOf (payload word))
+    | ToggleAppearance -> Render.toggleAppearance shell; 1L
     | Dispose -> Render.disposeDesktop shell; session.Desktop <- None; 1L
     | _ -> 0L
 
 let create () =
     let session =
         { Desktop = None; Now = 0L; Repaint = false; Commands = ResizeArray<int64>()
+          Activated = false; Restyled = false; Spec = Theme.appearanceSpec (Theme.currentAppearance ())
           Stats = { CpuUsage = 0.0; Uptime = 0L; MemUsed = 0L; MemTotal = 0L } }
+    Theme.onChanged <- fun _ -> appearanceChanged session
     let run (word: int64) =
         let op = int (word >>> 56)
         if op = Poll then
@@ -147,12 +202,19 @@ let create () =
                 session.Commands.RemoveAt 0
                 command
         else
+            session.Activated <- op = Press || op = Release || op = Scroll || op = Key
             let value =
                 if op = Start then start session (kptrOf (payload word))
+                elif op = SetAppearance then setAppearance (kptrOf (payload word))
                 else
                     match session.Desktop with
                     | Some desktop -> dispatch session desktop op word
                     | None -> 0L
+            if session.Restyled then
+                session.Restyled <- false
+                match session.Desktop with
+                | Some desktop -> restyle desktop.Shell
+                | None -> ()
             let repaint = if session.Repaint then Repaint else 0L
             session.Repaint <- false
             value ||| repaint ||| (if session.Commands.Count <> 0 then Pending else 0L)

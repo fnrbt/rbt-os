@@ -1,0 +1,11 @@
+lib/graphics/UiTextMetrics.fs
+../rbt-platform/src/TextInputContract.fs
+../rbt-platform/src/NativeWindow.fs
+../rbt-wisp/native/Reactive.fs
+../rbt-wisp/TextInput.fs
+../rbt-wisp/native/Controls.fs
+../rbt-wisp/tk86/Button.fs
+../rbt-wisp/tk86/Editors.fs
+../rbt-wisp/native/NativeHost.fs
+../rbt-wisp/demo/Write/App.fs
+user/apps/Write.fs

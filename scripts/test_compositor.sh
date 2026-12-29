@@ -102,16 +102,16 @@ run_native() (
     source "$HERE/hostfiles.sh" || exit 1
     source "$HERE/timescale.sh"
     ts_scale TIMEOUT
-    local d sock qpid status=0 machine=q35
-    # Use the existing host-acceleration path when accessible.
-    if [[ -r /dev/kvm && -w /dev/kvm ]]; then machine+=,accel=kvm; fi
+    local d sock qpid status=0 machine=q35 cpu=max
+    # Match the desktop probes' CPU features, including on the headless path.
+    if [[ -r /dev/kvm && -w /dev/kvm ]]; then machine+=,accel=kvm; cpu=host; fi
     d=$(mktemp -d "$WORKDIR/native.XXXXXX") || exit 1
     sock="$(sock_dir "$d")/qmp.sock"
     cd "$d" || exit 1
-    mkdir -p esp/EFI/BOOT && cp "$efi" esp/EFI/BOOT/BOOTX64.EFI || exit 1
+    install -Dm644 "$efi" esp/EFI/BOOT/BOOTX64.EFI || exit 1
     echo "compositor: native $machine virtio-gpu, artifacts $d"
     "$ROOT/tools/build/b" vm --max "$TIMEOUT" --tag compositor-native -- \
-        "${QEMU:-/usr/bin/qemu-system-x86_64}" -machine "$machine" -smp 1 -m 512 \
+        "${QEMU:-/usr/bin/qemu-system-x86_64}" -machine "$machine" -cpu "$cpu" -smp 1 -m 512 \
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF:-$OVMF_CODE}" \
         -drive format=raw,file=fat:rw:esp -vga none -device virtio-gpu-pci \
         -display none -net none -serial file:serial.log -no-reboot \

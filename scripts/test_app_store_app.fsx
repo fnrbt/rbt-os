@@ -265,7 +265,7 @@ checkEq "Flathub app has NO fake AppManager profile" (appManagerProfileFor "org.
 checkEq "GIMP Flathub app has NO fake AppManager profile" (appManagerProfileFor "org.gimp.GIMP" "Flathub") ""
 checkEq "AppManager profile for Notes" (appManagerProfileFor "rbt.os.Notes" "Packages/1") "pkg-notes"
 checkEq "AppManager profile for Dinah REPL" (appManagerProfileFor "rbt.os.DinahRepl" "Packages/1") "dinah-repl"
-checkEq "AppManager profile for Linux Mgr" (appManagerProfileFor "rbt.os.LinuxMgr" "Packages/1") "linux-mgr"
+checkEq "AppManager profile for Machines" (appManagerProfileFor "rbt.os.Machines" "Packages/1") "machines"
 
 // ---------------------------------------------------------------------------
 // 6. Honest Remove (uninstall) & Error flow

@@ -437,14 +437,14 @@ let defaultItems () : StoreItem[] =
          SizeMb = 3
          Capabilities = [| "Display"; "CapRpc"; "No Ambient FS" |]
          Installed = true }
-       { AppId = "rbt.os.LinuxMgr"
-         Name = "Linux Mgr"
+       { AppId = "rbt.os.Machines"
+         Name = "Machines"
          Origin = "Packages/1"
          Category = "System"
-         Summary = "Manage Linux compartments, Nix closures, and Flatpaks"
+         Summary = "Manage Linux, NT, and VM environments"
          Version = "1.0.0"
          SizeMb = 4
-         Capabilities = [| "Display"; "LinuxRun/1"; "No Ambient FS" |]
+         Capabilities = [| "Display"; "Machines/1"; "No Ambient FS" |]
          Installed = true } |]
 
 let private emptyStoreItem : StoreItem =
@@ -492,7 +492,7 @@ let appManagerProfileFor (appId: string) (origin: string) : string =
     if origin = "Packages/1" then
         if appId = "rbt.os.Notes" then "pkg-notes"
         elif appId = "rbt.os.DinahRepl" then "dinah-repl"
-        elif appId = "rbt.os.LinuxMgr" then "linux-mgr"
+        elif appId = "rbt.os.Machines" then "machines"
         else "app-store"
     else
         ""
@@ -506,7 +506,7 @@ let initialModel (w: int) (h: int) : Model =
       SearchFocused = false
       HoverTarget = None
       PressedTarget = None
-      StatusText = "Search Flathub (e.g. gimp) — co-kernel starts on demand"
+      StatusText = "Search Flathub (e.g. gimp) — System Linux starts on demand"
       StatusOk = true
       RpcConnected = false
       ScrollRow = 0
@@ -853,7 +853,7 @@ let layoutAndRender (m: Model) : HitBox list * RenderCmd list =
     if visible.Length = 0 then
         if m.Items.Length = 0 && m.Query.Length = 0 then
             cmds <- Text(inX + 16, rowStartY + 34, 13, true, ColInk, "Search Flathub above") :: cmds
-            cmds <- Text(inX + 16, rowStartY + 56, 12, false, ColMuted, "The Linux co-kernel starts lazily on first search, install, or launch.") :: cmds
+            cmds <- Text(inX + 16, rowStartY + 56, 12, false, ColMuted, "The System Linux starts lazily on first search, install, or launch.") :: cmds
         else
             cmds <- Text(inX + 16, rowStartY + 34, 13, true, ColInk, "No matching applications") :: cmds
             cmds <- Text(inX + 16, rowStartY + 56, 12, false, ColMuted, "Try clearing the search query or switching filter tabs.") :: cmds
@@ -1218,7 +1218,7 @@ let private loadUiFonts (fontsBuf: FrozenBuf) : Text.FontData list * Text.FontDa
             | None -> fallback ()
             | Some cat ->
                 let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
-                match Fonts.defaultFace view with
+                match Fonts.desktopFace view false with
                 | None -> fallback ()
                 | Some regInfo ->
                     match Fonts.readFace view regInfo.Handle with
@@ -1232,7 +1232,7 @@ let private loadUiFonts (fontsBuf: FrozenBuf) : Text.FontData list * Text.FontDa
                             | None -> fallback ()
                             | Some regFace ->
                                 let boldFace =
-                                    match Fonts.matchQuery view regInfo.Family 700 false with
+                                    match Fonts.desktopFace view true with
                                     | Some bi ->
                                         match Fonts.readFace view bi.Handle with
                                         | Some bb ->
@@ -1241,7 +1241,7 @@ let private loadUiFonts (fontsBuf: FrozenBuf) : Text.FontData list * Text.FontDa
                                             else regFace
                                         | None -> regFace
                                     | None -> regFace
-                                [ regFace; boldFace ], [ boldFace; regFace ]
+                                [ regFace; boldFace; NotoSans.regular () ], [ boldFace; regFace; NotoSans.bold () ]
         bufFrozenRelease fontsBuf
         result
 
@@ -1313,7 +1313,7 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                 Items = [||]
                 RpcConnected = rpcOpt.IsSome
                 StatusText =
-                    if rpcOpt.IsSome then "Search Flathub (e.g. gimp) — co-kernel starts on demand"
+                    if rpcOpt.IsSome then "Search Flathub (e.g. gimp) — System Linux starts on demand"
                     else "Offline: LinuxRun/1 disconnected" }
         let refreshCatalog (query: string) =
             match rpcOpt with
@@ -1331,7 +1331,7 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                 putS "[APP-STORE] search="; putS query; putS " (offline)\n"
                 model <- applyRpcDisconnected model "store_search"
 
-        // Do not call store_search on open: the Linux co-kernel starts lazily
+        // Do not call store_search on open: the System Linux starts lazily
         // on the first user search / install / update / open request.
 
         let present () =
@@ -1444,7 +1444,7 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                     if submitSearch then
                         let searchMsg =
                             if model.RpcConnected then "Searching Flathub for '" + q + "'..."
-                            else "Waking Linux co-kernel & searching Flathub..."
+                            else "Waking System Linux & searching Flathub..."
                         model <- { model with StatusText = searchMsg; StatusOk = true }
                         present ()
                         refreshCatalog q

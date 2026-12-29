@@ -13,11 +13,24 @@
     <Reference Include="$(CompilerDir)/Compiler*.dll" />
     <Compile Include="../../os/rbo.fs" />
     <Compile Include="../../os/managed_link.fs" />
-    <Compile Include="../../os/composit_wire.fs" />
-    <Compile Include="../../os/shell_wire.fs" />
-    <Compile Include="../../os/composit_image.fs" />
+    <Compile Include="../../lib/protocols/composit_wire.fs" />
+    <Compile Include="../../lib/protocols/LoopWire.fs" />
+    <Compile Include="../../lib/protocols/shell_wire.fs" />
+    <Compile Include="../../lib/protocols/SeatWire.fs" />
+    <Compile Include="../../lib/protocols/DeliveryWire.fs" />
+    <Compile Include="../../lib/protocols/DrawWire.fs" />
+    <Compile Include="../../services/graphics/composit_image.fs" />
+    <Compile Include="../../lib/protocols/SceneClient.fs" />
+    <Compile Include="../../lib/protocols/LeaseWire.fs" />
+    <Compile Include="../../lib/protocols/FrameWire.fs" />
+    <Compile Include="../../lib/protocols/LeaseClient.fs" />
+    <Compile Include="../../lib/protocols/FrameClient.fs" />
     <Compile Include="Compile.fs" />
     <Compile Include="Image.fs" />
+    <Compile Include="../../lib/storage/BlockClient.fs" />
+    <Compile Include="../../lib/storage/block_tree.fs" />
+    <Compile Include="../../lib/database/database.fs" />
+    <Compile Include="../../user/apps/pkg_notes/ProfileDatabase.fs" />
     <Compile Include="Test.fs" />
   </ItemGroup>
 </Project>
