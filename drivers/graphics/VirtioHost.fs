@@ -47,6 +47,14 @@ let mutable private vgpuBlocked = false
 let private vgpuActive () = kAdd vgpuCmdBuf (vgpuLockOff + 64<bytes>)
 let private vgpuPending () = kAdd (vgpuActive ()) gpuRegionBytes
 
+// Then the destinations of the last composed desktop images: a count (0 =
+// unknown) and x, y, w, h for each layer. While it is set, the desktop is the
+// scanout and holds the framebuffer around these boxes. Guarded by vgpuLock.
+let private vgpuFootprint () = kAdd (vgpuPending ()) gpuRegionBytes
+let private vgpuFootprintMax =
+    (vgpuExportOff - vgpuLockOff - 68<bytes> - 2 * gpuRegionBytes) / 16<bytes>
+let private vgpuFootprintClear () = kWr32 (vgpuFootprint ()) 0<bytes> 0
+
 // Explicit VirGL/PalHost clients can enter from another proc. Never hold a
 // spinlock across a frame copy, DMA wait or yield, and never make the display
 // event loop wait for the control client. Only synchronous callers queue here.
@@ -311,6 +319,7 @@ let private vgpuReportFailure (command: string) (response: int) =
     nl ()
 
 let private vgpuResetBatch () =
+    vgpuFootprintClear ()
     gpuRegionClear (vgpuActive ())
     gpuRegionClear (vgpuPending ())
     vgpuIndex <- 0
@@ -425,6 +434,7 @@ let vgpuQueueDirty () =
         0
     else
         vgpuBlocked <- false
+        vgpuFootprintClear ()
         let pending = vgpuPending ()
         for i = 0 to gpuDirtyCount () - 1 do
             let struct (x, y, x1, y1) = gpuDirtyBox i
@@ -467,6 +477,7 @@ let private vgpuAttach resource (fb: KPtr) (fbBytes: int<bytes>) =
     status = vgpuOk
 
 let private vgpuSetScanout resource w h =
+    vgpuFootprintClear ()
     let status = vgpuCmd (vgpuPrepare V.scanout resource w h 0 0 0) 24<bytes>
     if status <> vgpuOk then vgpuReportFailure "SET_SCANOUT" status
     status = vgpuOk
@@ -1675,6 +1686,7 @@ let private vgpuPresentRegion flow resource x y w h =
 let private vgpuImageFields = 7
 let private vgpuBlitWords = RENDER_IMAGE_BLIT_WORDS
 let mutable private vgpuImageSeen = false
+let mutable private vgpuRetainSeen = false
 let mutable private vgpuImageError = 0
 
 // A broken layer can recur every frame. Report only a change of reason, and
@@ -1746,6 +1758,68 @@ let private vgpuImageDraw (ids: int[]) (words: int[]) =
         elif not closed then vgpuImageFail 9 "context teardown" -1
         else true
 
+let private vgpuFootprintSave (layers: int[]) count =
+    if count <= vgpuFootprintMax then
+        let r = vgpuFootprint ()
+        for i = 0 to count - 1 do
+            for j = 0 to 3 do
+                kWr32 r (4<bytes> + i * 16<bytes> + j * 4<bytes>) layers.[i * vgpuImageFields + 3 + j]
+        kWr32 r 0<bytes> count
+
+// The number of saved destinations, or 0 if they are unknown.
+let private vgpuFootprintCount () =
+    let count = kRd32 (vgpuFootprint ()) 0<bytes>
+    if count > 0 && count <= vgpuFootprintMax then count else 0
+
+// A saved destination as a half-open box. The caller checks its bounds.
+let private vgpuFootprintBox i =
+    let r = kAdd (vgpuFootprint ()) (4<bytes> + i * 16<bytes>)
+    let x = kRd32 r 0<bytes>
+    let y = kRd32 r 4<bytes>
+    struct (x, y, x + kRd32 r 8<bytes>, y + kRd32 r 12<bytes>)
+
+// Pure: is this half-open box inside the destination of one opaque layer?
+let private vgpuBoxCovered (layers: int[]) count x y x1 y1 =
+    let mutable covered = false
+    let mutable i = 0
+    while not covered && i < count do
+        let p = i * vgpuImageFields
+        let dx = layers.[p + 3]
+        let dy = layers.[p + 4]
+        covered <- x >= dx && y >= dy && x1 <= dx + layers.[p + 5] && y1 <= dy + layers.[p + 6]
+        i <- i + 1
+    covered
+
+// Pure: extend the upload (empty if its right edge is 0) by an uncovered box.
+let private vgpuUploadAdd (layers: int[]) count (struct (left, top, right, bottom)) x y x1 y1 =
+    if vgpuBoxCovered layers count x y x1 y1 then struct (left, top, right, bottom)
+    elif right = 0 then struct (x, y, x1, y1)
+    else struct (min left x, min top y, max right x1, max bottom y1)
+
+// struct (reuse, x, y, x1, y1): the box of the framebuffer to upload before all
+// layers are replayed. Without reuse it is the whole desktop. The previous
+// destinations hold old image pixels, so they are damage too: layers may move,
+// change order or disappear. Both layer counts are bounded by the footprint.
+// Call this after vgpuTakeControl and before vgpuResetBatch, on layers that
+// were encoded.
+let private vgpuImageUpload (layers: int[]) count w h =
+    let boxes = gpuDirtyCount ()
+    let previous = vgpuFootprintCount ()
+    let mutable reuse =
+        boxes > 0 && previous > 0 && count > 0 && count <= vgpuFootprintMax &&
+        gpuRegionCount (vgpuActive ()) = 0 && gpuRegionCount (vgpuPending ()) = 0
+    let mutable upload = struct (0, 0, 0, 0)
+    let mutable i = 0
+    while reuse && i < boxes + previous do
+        let struct (x, y, x1, y1) = if i < boxes then gpuDirtyBox i else vgpuFootprintBox (i - boxes)
+        if x < 0 || y < 0 || x1 <= x || y1 <= y || x1 > w || y1 > h then reuse <- false
+        else upload <- vgpuUploadAdd layers count upload x y x1 y1
+        i <- i + 1
+    if reuse then
+        let struct (x, y, x1, y1) = upload
+        struct (true, x, y, x1, y1)
+    else struct (false, 0, 0, w, h)
+
 let private vgpuComposeImagesLocked (layers: int[]) count =
     if not vgpuControlLive || not vgpuVirgl then vgpuImageFail 10 "VirGL unavailable" -1
     elif count < 1 || count > layers.Length / vgpuImageFields ||
@@ -1761,22 +1835,48 @@ let private vgpuComposeImagesLocked (layers: int[]) count =
         else
             let w = gpuFbWidth
             let h = gpuFbHeight
-            // This full snapshot supersedes the active and pending batches.
-            // Left queued, they would later paint placeholders over the images.
+            let struct (reuse, x, y, x1, y1) = vgpuImageUpload layers count w h
+            // A full snapshot supersedes the active and pending batches; reuse
+            // requires them empty. Left queued, they would later paint
+            // placeholders over the images. This also forgets the footprint
+            // until the whole composition succeeds.
             vgpuResetBatch ()
-            vgpuSnapshot vgpuBacking (gpuFbK ()) vgpuPitch 0 0 w h
-            let status = vgpuCmd (vgpuRect false vgpuResource 0 0 w h) 24<bytes>
+            let status =
+                if x1 = 0 then vgpuOk // the layers cover all damage
+                else
+                    vgpuSnapshot vgpuBacking (gpuFbK ()) vgpuPitch x y (x1 - x) (y1 - y)
+                    vgpuCmd (vgpuRect false vgpuResource x y (x1 - x) (y1 - y)) 24<bytes>
             let ok =
                 if status <> vgpuOk then
                     vgpuReportFailure "desktop upload" status
                     vgpuImageFail 14 "desktop upload" -1
                 elif not (vgpuImageDraw ids words) then false
+                elif reuse then
+                    // The footprint proves that the desktop is still selected.
+                    let flushed = vgpuCmd (vgpuRect true vgpuResource 0 0 w h) 24<bytes>
+                    if flushed = vgpuOk then true
+                    else
+                        vgpuReportFailure "desktop flush" flushed
+                        vgpuImageFail 15 "scanout flush" -1
                 // Select the desktop in case a direct scanout replaced it. This
                 // flow flushes without another CPU transfer over the images.
                 elif not (vgpuPresentRegion V.scanResource vgpuResource 0 0 w h) then
                     vgpuImageFail 15 "scanout flush" -1
                 else true
-            if not ok && vgpuControlLive && vgpuAsync then
+            if ok then
+                vgpuFootprintSave layers count
+                if reuse && not vgpuRetainSeen then
+                    vgpuRetainSeen <- true
+                    putS "[GPU-IMAGE] retained upload="
+                    putd (x1 - x)
+                    putS "x"
+                    putd (y1 - y)
+                    putS " desktop="
+                    putd w
+                    putS "x"
+                    putd h
+                    nl ()
+            elif vgpuControlLive && vgpuAsync then
                 // The discarded damage still has to reach the display.
                 gpuRegionAdd (vgpuPending ()) 0 0 w h
                 vgpuDue <- deadlineInUs 0L<us>
@@ -1795,10 +1895,12 @@ let vgpuComposeImages (layers: int[]) (count: int) : int =
             putS "[GPU-IMAGE] composed count="
             putd count
             nl ()
+    elif not (kIsNull vgpuCmdBuf) then vgpuFootprintClear ()
     vgpuUnlock ()
     if ok then 1 else 0
 
 let private vgpuDoFlushUnlocked x y w h =
+    vgpuFootprintClear ()
     if not (vgpuTakeControl ()) then 0
     else
         vgpuSnapshot vgpuBacking (gpuFbK ()) vgpuPitch x y w h
@@ -1895,6 +1997,8 @@ let private vgpuDrawBgra32 (pixels: byte[]) (w: int) (h: int) : bool =
 let vgpuPresentBgra32 pixels w h =
     if not vgpuControlLive || not (vgpuTryLock ()) then false
     else
+        // This draws into the framebuffer without marking damage.
+        vgpuFootprintClear ()
         let ok = vgpuDrawBgra32 pixels w h
         vgpuUnlock ()
         ok
