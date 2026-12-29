@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """gptmake.py IMG TOTAL_MIB SECTOR_SIZE name:type:start_mib:size_mib ...
 Writes protective MBR + primary/backup GPT (UEFI 2.x) into IMG (created/extended).
-type: esp | data | linux.  Prints partition byte offsets as name=offset:size."""
+type: esp | data | linux | app-blocks | package-blocks.  Prints partition byte offsets as name=offset:size."""
 import sys, struct, uuid, zlib, os
 T = {'esp': 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B',
+     'app-blocks': '31425041-4252-4B54-8169-532B48613337',
+     'package-blocks': '5E0C7A31-6D2F-4C83-9A17-3B64F1D20E5C',
      'data': 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7',
      'linux': '0FC63DAF-8483-4772-8E79-3D69D8477DE4'}
 img, total_mib, ss = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])

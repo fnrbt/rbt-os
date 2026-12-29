@@ -55,8 +55,10 @@ j=0
 if [ -n "$AHCI" ]; then
   if [ "$MACH" = q35 ]; then bus=ide; else A+=(-device ahci,id=ahci0); bus=ahci0; fi
   for d in $AHCI; do
-    add_disk "$d" "sd$j"
-    A+=(-device ide-hd,drive=sd$j,bus=$bus.$j$([ $j = 0 ] && echo "$AHBOOT"))
+    # QEMU reserves sd0 for the default SD BlockBackend, including when
+    # -blockdev supplies the stalled AHCI disk rather than -drive.
+    add_disk "$d" "ata_disk$j"
+    A+=(-device ide-hd,drive=ata_disk$j,bus=$bus.$j$([ $j = 0 ] && echo "$AHBOOT"))
     j=$((j+1))
   done
 fi
@@ -69,6 +71,9 @@ fi
 : > "$W/serial.raw"
 # The session deadline starts after VM admission. STOP='' waits for QEMU exit.
 STOP=${STOP-"[STOR] DONE|[FW] self-test"}
+if [[ $STOP == *"[FW] self-test"* ]]; then
+  A+=(-fw_cfg name=opt/fsc/fw-selftest,string=1)
+fi
 "$S/../../tools/build/b" vm --weight "$SMP" --mem "$MEM" --max "$T" -- \
   python3 -I "$S/qemu_session.py" "$W" "$T" "$STOP" "$stall" "$fault_image" \
   "${QEMU_BIN:-qemu-system-x86_64}" "${A[@]}" -smp "$SMP" -m "$MEM" -display none -vga none -net none \

@@ -60,12 +60,20 @@ mount -t sysfs sysfs /sys
 mount -t proc proc /proc
 . /config
 . /load
-for _ in $(seq 1 50); do
-    [ ! -b "$disk" ] || break
-    sleep 0.1
-done
-[ -b "$disk" ]
-[ "$(cat /sys/class/block/${disk##*/}/queue/logical_block_size)" = "$bs" ]
+wait_disk() {
+    # A SCSI scan returns before sd has finished attaching. Even devtmpfs
+    # can expose the node while opening it still returns ENXIO.
+    for _ in $(seq 1 50); do
+        if [ -b "$disk" ] && ( : < "$disk" ) 2>/dev/null; then
+            [ "$(cat /sys/class/block/${disk##*/}/queue/logical_block_size)" = "$bs" ]
+            return
+        fi
+        sleep 0.1
+    done
+    echo "Timed out waiting for $disk" >&2
+    return 1
+}
+wait_disk
 start=$((1048576 / bs))
 for lba in 8 24 40 56 128 256; do
     dd if="/data/$lba" of="$disk" bs="$bs" seek="$((start + lba))" conv=notrunc,fsync
@@ -78,6 +86,7 @@ else
     echo 1 > /sys/class/block/sda/device/delete
     echo '- - -' > "/sys/class/scsi_host/$host/scan"
 fi
+wait_disk
 for lba in 8 24 40 56 128 256; do
     count=$(( $(wc -c < "/data/$lba") / bs ))
     dd if="$disk" of=/readback bs="$bs" skip="$((start + lba))" count="$count" iflag=direct

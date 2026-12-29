@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <NuGetAudit>false</NuGetAudit>
+    <DefineConstants>$(DefineConstants);RBO_HOST</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../../os/rbo.fs" />
+    <Compile Include="../../os/managed_link.fs" />
+    <Compile Include="../../lib/storage/VfsScope.fs" />
+    <Compile Include="../../services/storage/block_lease.fs" />
+    <Compile Include="../../services/storage/block_pool.fs" />
+    <Compile Include="../../user/packages/packages.fs" />
+    <Compile Include="../../user/packages/package_release.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+</Project>

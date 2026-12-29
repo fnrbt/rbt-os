@@ -127,7 +127,12 @@ def supervise(proc, deadline, stop, fault, stream, image, expected):
         if fault and at_probe >= 0 and before is None:
             before = len(re.findall(RESET[fault], Path('qemu.out').read_bytes()))
         if fault and before is not None and not resumed:
-            if re.search(TIMEOUT[fault], log[at_probe + len(probe):]):
+            # NVMe disable drains outstanding requests synchronously. On a
+            # single vCPU the serial worker cannot emit the queued timeout
+            # until we let that reset finish. Observe CC.EN directly, then
+            # still require the guest timeout report before accepting the run.
+            resetting = fault == 'nvme' and len(re.findall(RESET[fault], Path('qemu.out').read_bytes())) > before
+            if resetting or re.search(TIMEOUT[fault], log[at_probe + len(probe):]):
                 if expected:
                     check_writers_held(image)
                     # Arm a second breakpoint before resuming the first one:
@@ -148,6 +153,8 @@ def supervise(proc, deadline, stop, fault, stream, image, expected):
         if stop and all(marker in log for marker in stop):
             if fault:
                 resets = len(re.findall(RESET[fault], Path('qemu.out').read_bytes()))
+                if at_probe < 0 or not re.search(TIMEOUT[fault], log[at_probe + len(probe):]):
+                    raise RuntimeError(f'{fault}: missing guest command timeout')
                 if not resumed or resets != before + 1:
                     raise RuntimeError(f'{fault}: expected one runtime reset; '
                                        f'observed {before} -> {resets} total')
