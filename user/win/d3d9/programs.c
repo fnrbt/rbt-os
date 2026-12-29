@@ -157,8 +157,13 @@ AT(D3DVERTEXELEMENT9, Offset, 2);
 AT(D3DVERTEXELEMENT9, Type, 4);
 AT(D3DVERTEXELEMENT9, Usage, 6);
 _Static_assert(sizeof(D3DVERTEXELEMENT9) == 8, "vertex elements");
+AT(struct ProgramPacket, ps, 16);
+AT(struct ProgramPacket, psBytes, 24);
+AT(struct ProgramPacket, psConstants, 40);
 AT(struct ProgramPacket, vertices, 48);
 AT(struct ProgramPacket, inputLocations, 80);
+AT(struct ProgramPacket, samplerMask, 88);
+AT(struct ProgramPacket, psConstantUsed, 104);
 AT(struct ProgramPacket, colorMask, 112);
 AT(struct ProgramPacket, indices, 120);
 AT(struct ProgramPacket, indexCount, 128);
@@ -180,7 +185,10 @@ int32_t D3d9ProgramGetDevice(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramSetShader(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramGetBinding(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramActive(int64_t);
+int32_t D3d9ProgramVertexOutputs(int64_t);
 int32_t D3d9ProgramValidate(int64_t, int64_t, int64_t);
+int32_t D3d9ProgramPixelInputs(int64_t);
+int32_t D3d9ProgramFixedVertex(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramCreateShader(int64_t, int64_t, int64_t, int64_t);
 int32_t D3d9ProgramGetFunction(int64_t, int64_t, int64_t, int64_t);
 int32_t D3d9ProgramSetConstants(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
@@ -200,10 +208,16 @@ int32_t D3d9ProgramDraw(int64_t, int64_t);
 // --- called by d3d9.c -----------------------------------------------------------
 
 void ProgramReset(void) { D3d9ProgramReset(S); }
-int ProgramActive(void) { return D3d9ProgramActive(S); }
+UINT ProgramActive(void) { return (UINT)D3d9ProgramActive(S); }
+UINT ProgramVertexOutputs(void) { return (UINT)D3d9ProgramVertexOutputs(S); }
 HRESULT ProgramValidate(UINT *samplerMask, UINT *colorMask)
 {
     return D3d9ProgramValidate(S, P(samplerMask), P(colorMask));
+}
+UINT ProgramPixelInputs(void) { return (UINT)D3d9ProgramPixelInputs(S); }
+HRESULT ProgramFixedVertex(struct ProgramPacket *packet, UINT *inputs)
+{
+    return D3d9ProgramFixedVertex(S, P(packet), P(inputs));
 }
 void ProgramClearDecl(void) { D3d9ProgramClearDecl(S); }
 UINT ProgramFrequency(UINT stream) { return state.frequencies[stream]; }

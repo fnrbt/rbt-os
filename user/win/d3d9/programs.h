@@ -92,17 +92,36 @@ void ProgramSetFrequency(UINT stream, UINT frequency);
 // Unbind shaders, declaration and streams 1 to 15, zero the constants, and set all stream
 // frequencies to 1.
 void ProgramReset(void);
-// Is a shader of either stage bound?
-int ProgramActive(void);
+// The stages that have a shader bound, or 0 if neither does
+enum { ProgramVertex = 1, ProgramPixel = 2 };
+UINT ProgramActive(void);
+// What the bound vs_2_0 shader writes for the pixel stage: oT0-oT7 in bits 0-7, oD0 and oD1 in bits
+// 8 and 9. 0 without a vertex shader. Only for a fixed-function pixel stage, so not for vs_3_0.
+UINT ProgramVertexOutputs(void);
 // The shader part of ValidateDevice, for when ProgramActive: can the bound shaders draw together?
-// D3DERR_NOTAVAILABLE if a stage has none, D3DERR_INVALIDCALL if the two do not match. The masks
-// are those of struct ProgramPacket. Both pointers must be valid; they are only written on success.
+// D3DERR_INVALIDCALL if there are two that do not match, D3DERR_NOTAVAILABLE if there is only one
+// and it is not of shader model 2. The masks are those of struct ProgramPacket. With only one
+// shader, the caller has to check that the fixed-function stage links with it, and to add the
+// samplers of a fixed-function pixel stage, whose color mask is 1.
+// Both pointers must be valid; they are only written on success.
 HRESULT ProgramValidate(UINT *samplerMask, UINT *colorMask);
+// What the bound ps_2_0 shader declares, in the bits of ProgramVertexOutputs: t0-t7 in bits 0-7, v0
+// and v1 (diffuse and specular) in bits 8 and 9. 0 without a pixel shader, or for a ps_3_0 one.
+UINT ProgramPixelInputs(void);
+// For a draw with a pixel shader but no vertex shader, whose vertices D3d9.fs processes: validate the
+// shader as ProgramValidate does, and prepare it with the current constants. Call it once per draw.
+// On success, *packet has ps, psBytes, psConstants, psConstantUsed, colorMask and samplerMask, and is
+// otherwise zeroed, and *inputs is ProgramPixelInputs(). Neither is written on failure, which is
+// D3DERR_NOTAVAILABLE if the bound shaders are for ProgramDraw instead.
+HRESULT ProgramFixedVertex(struct ProgramPacket *packet, UINT *inputs);
 // For a successful SetFVF.
 void ProgramClearDecl(void);
 
 // `up` is null to use the bound streams and indices. `start` is the first vertex,
 // or the first index of an indexed draw. `out` is only written on success.
+// Needs a vertex shader: D3DERR_NOTAVAILABLE without one, for which see ProgramFixedVertex. With a
+// vs_2_0 shader alone, ps, psBytes, psConstants and psConstantUsed are 0, colorMask is 1, and
+// samplerMask lacks the samplers of the fixed-function pixel stage. Linking is up to the caller.
 HRESULT ProgramDraw(D3DPRIMITIVETYPE type, INT base, UINT min, UINT num, UINT start, UINT primitiveCount,
                     BOOL indexed, const void *up, UINT stride, const void *indices, D3DFORMAT format,
                     struct ProgramPacket *out);

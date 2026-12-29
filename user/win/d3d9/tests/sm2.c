@@ -1,5 +1,6 @@
 // Shader model 2 consumer, written against the SDK's Direct3D 9 headers: vs_2_0 and ps_2_0
-// linked through oT0 and oD0, before and after a fixed-function draw in the same scene.
+// linked through oT0 and oD0, before and after draws in the same scene in which one stage or both
+// are fixed function.
 //
 // "blit.sh sm2" runs this program with Wine's builtin d3d9.dll and then with ours. Standard
 // output belongs to the protocol of blit-submit.c, so all messages go to standard error. The
@@ -27,7 +28,6 @@ static void expect(int line, const char *what, HRESULT got, HRESULT wanted)
     exit(1);
 }
 #define OK(call) expect(__LINE__, #call, (call), D3D_OK)
-#define UNSUPPORTED(call) expect(__LINE__, #call, (call), D3DERR_NOTAVAILABLE)
 #define CHECK(condition) expect(__LINE__, #condition, (condition) ? D3D_OK : E_FAIL, D3D_OK)
 // The call must fail in this way and clear its output pointer.
 #define REFUSED(out, call, wanted) \
@@ -224,8 +224,14 @@ static const struct { int left, top, right, bottom; DWORD color; } expected[] = 
     // Third panel: green and blue
     { 24, 132,  56, 156, 0x00141e}, { 56, 132,  88, 156, 0x00505a},
     { 24, 156,  56, 180, 0x0028f0}, { 56, 156,  88, 180, 0x003c4b},
+    // Fixed-function vertices with the pixel shader: green and blue
+    {112,  12, 144,  36, 0x00141e}, {144,  12, 176,  36, 0x00505a},
+    {112,  36, 144,  60, 0x0028f0}, {144,  36, 176,  60, 0x003c4b},
     // Fixed function
     {112,  84, 176, 116, 0x2060a0},
+    // The vertex shader with fixed-function pixels: all channels, as c3 does not apply
+    {112, 132, 144, 156, 0x78141e}, {144, 132, 176, 156, 0x1e505a},
+    {112, 156, 144, 180, 0x3c28f0}, {144, 156, 176, 180, 0x963c4b},
     // Last panel: green and blue
     {200, 124, 232, 148, 0x00141e}, {232, 124, 264, 148, 0x00505a},
     {200, 148, 232, 172, 0x0028f0}, {232, 148, 264, 172, 0x003c4b}
@@ -269,6 +275,7 @@ static void verify(IDirect3DSurface9 *target)
 
 typedef struct { float position[4], texcoord[2]; D3DCOLOR color; } PanelVertex;
 typedef struct { float x, y, z, rhw; D3DCOLOR color; } ScreenVertex;
+typedef struct { float x, y, z, rhw; D3DCOLOR color; float u, v; } ScreenPanelVertex;
 
 // Pixel centers are at integers. Edges are at an integer plus a quarter, so that no center is on
 // an edge or between two texels.
@@ -308,6 +315,20 @@ static HRESULT drawScreen(int left, int top, int right, int bottom, D3DCOLOR col
         vertices[i] = (ScreenVertex){
             (float)(i & 1 ? right : left) - .75f, (float)(i & 2 ? bottom : top) - .75f, .5f, 1.f, color
         };
+    return IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, vertices, sizeof *vertices);
+}
+
+// The panel in screen coordinates, for D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1
+static HRESULT drawScreenPanel(int left, int top)
+{
+    ScreenPanelVertex vertices[4];
+    for (int i = 0; i < 4; ++i) {
+        const int x = i & 1, y = i >> 1;
+        vertices[i] = (ScreenPanelVertex){
+            (float)(left + x * PanelWidth) - .75f, (float)(top + y * PanelHeight) - .75f, .5f, 1.f, tint,
+            (float)x, (float)y
+        };
+    }
     return IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, vertices, sizeof *vertices);
 }
 
@@ -371,8 +392,8 @@ static void testPairs(IDirect3DVertexShader9 *vertex, IDirect3DPixelShader9 *pix
     CHECK(IDirect3DPixelShader9_Release(pixel3) == 0);
 }
 
-// One scene without a flush or readback until its end. On ours, draws with only one stage bound
-// are refused on the way from shaders to fixed function and back.
+// One scene without a flush or readback until its end. On the way from shaders to fixed function
+// and back, it draws with only one shader bound, each time in a place of its own.
 static void drawScene(IDirect3DVertexDeclaration9 *declaration, IDirect3DVertexShader9 *vertex,
                       IDirect3DPixelShader9 *pixel, IDirect3DTexture9 *texture)
 {
@@ -388,9 +409,12 @@ static void drawScene(IDirect3DVertexDeclaration9 *declaration, IDirect3DVertexS
     OK(drawPanel());
 
     OK(IDirect3DDevice9_SetVertexShader(device, NULL));
+    OK(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1));
+    checkBound(NULL, pixel);
+    OK(drawScreenPanel(112, 12)); // pixel shader only; c3 stays
+
     OK(IDirect3DDevice9_SetTexture(device, 0, NULL));
     OK(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
-    if (!builtin) UNSUPPORTED(drawScreen(0, 0, Width, Height, 0xffff00ff)); // pixel shader only
     OK(IDirect3DDevice9_SetPixelShader(device, NULL));
     checkBound(NULL, NULL);
     OK(drawScreen(112, 84, 176, 116, fixedColor));
@@ -398,10 +422,16 @@ static void drawScene(IDirect3DVertexDeclaration9 *declaration, IDirect3DVertexS
     OK(IDirect3DDevice9_SetVertexDeclaration(device, declaration));
     OK(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)texture));
     OK(IDirect3DDevice9_SetVertexShader(device, vertex));
-    if (!builtin) UNSUPPORTED(drawPanel()); // vertex shader only, over the third panel
+    checkBound(vertex, NULL);
+    // Multiply as the pixel shader does, but without c3.
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_MODULATE));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG2, D3DTA_TEXTURE));
+    placePanel(112, 132);
+    OK(drawPanel()); // vertex shader only
+
     OK(IDirect3DDevice9_SetPixelShader(device, pixel));
     checkBound(vertex, pixel);
-    placePanel(200, 124); // c3 stays, across the fixed-function draw
+    placePanel(200, 124); // c3 stays, across the draws without a pixel shader
     OK(drawPanel());
     OK(IDirect3DDevice9_EndScene(device));
 }
@@ -440,7 +470,7 @@ static void testShaders(void)
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHABLENDENABLE, FALSE));
-    // For the fixed-function draw
+    // For the draw with both stages fixed function. drawScene changes it for the vertex shader alone.
     OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
     OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE));
     OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1));

@@ -441,9 +441,17 @@ let programGetBinding (p: int64) (kind: int64) (out: int64) : int =
         ptrWrite64 out o
         Ok
 
+/// The stages that have a shader: 1 for vertex, 2 for pixel (ProgramVertex and ProgramPixel)
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramActive")>]
 let programActive (p: int64) : int =
-    if get p PVertexShader <> 0L || get p PPixelShader <> 0L then 1 else 0
+    (if get p PVertexShader <> 0L then 1 else 0) ||| (if get p PPixelShader <> 0L then 2 else 0)
+
+/// The oT registers, and oD registers from bit ColorVaryings, that the bound vs_2_0 shader writes,
+/// or 0 without a vertex shader. The bits mean something else in shader model 3.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramVertexOutputs")>]
+let programVertexOutputs (p: int64) : int =
+    let vertexShader = get p PVertexShader
+    if vertexShader = 0L then 0 else int (get vertexShader OOutputs &&& 0x3FFL)
 
 // --- shader validation -----------------------------------------------------------
 // The tokens are checked for structure, register use and nesting, so that whoever
@@ -1782,11 +1790,26 @@ let packInstances (p: int64) : int =
         i <- i + 1L
     accept valid
 
-/// The samplers of both stages, as in ProgramPacket.samplerMask
+/// The samplers of the shaders, either of which may be 0, as in ProgramPacket.samplerMask. Those of
+/// a fixed-function stage are not included.
 let packSamplers (vertexShader: int64) (pixelShader: int64) : int64 =
-    get pixelShader OSamplers ||| (get vertexShader OSamplers <<< 16)
+    (if pixelShader = 0L then 0L else get pixelShader OSamplers) |||
+    (if vertexShader = 0L then 0L else get vertexShader OSamplers <<< 16)
 
-/// struct ProgramPacket. `kept` tells whether captureGeometry accepted the draw.
+/// The color outputs of a pixel shader. Without one, the fixed-function stage writes oC0.
+let packColors (pixelShader: int64) : int64 = if pixelShader = 0L then 1L else get pixelShader OColors
+
+/// The pixel shader's fields of struct ProgramPacket, except for samplerMask. Without a shader they
+/// are 0, but for the color mask.
+let writePixelStage (p: int64) (out: int64) (pixelShader: int64) : unit =
+    let bound = pixelShader <> 0L
+    put out 16L (if bound then get p PArena + get pixelShader OOffset else 0L)
+    put out 24L (if bound then get pixelShader OLength else 0L)
+    put out 40L (if bound then p + PConstantsPF else 0L)
+    put out 104L (if bound then get pixelShader OConstants else 0L)
+    put out 112L (packColors pixelShader)
+
+/// struct ProgramPacket. `kept` tells whether captureGeometry accepted the draw. `pixelShader` may be 0.
 let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int64) (kept: bool) : unit =
     let arena = get p PArena
     let vertices = get p PPackedVertexCount
@@ -1794,10 +1817,8 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     let inputs = get p PInputCount
     put out 0L (arena + get vertexShader OOffset)
     put out 8L (get vertexShader OLength)
-    put out 16L (arena + get pixelShader OOffset)
-    put out 24L (get pixelShader OLength)
+    writePixelStage p out pixelShader
     put out 32L (p + PConstantsVF)
-    put out 40L (p + PConstantsPF)
     put out 48L (get p PVertices)
     put out 56L (vertices * inputs * 16L)
     put out 64L vertices
@@ -1805,8 +1826,6 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 80L (p + PLocations)
     put out 88L (packSamplers vertexShader pixelShader)
     put out 96L (get vertexShader OConstants)
-    put out 104L (get pixelShader OConstants)
-    put out 112L (get pixelShader OColors)
     put out 120L (if indices = 0L then 0L else get p PPackedIndices)
     put out 128L indices
     put out 136L (get p PInstanceMask)
@@ -1852,14 +1871,16 @@ let shadersMatch (p: int64) (vertexShader: int64) (pixelShader: int64) : bool =
     (if isModel2 vertexVersion then (inputs &&& get vertexShader OOutputs) = inputs
      else varyingsMatch vertexShader pixelShader)
 
-/// Can the bound shaders, either of which may be 0, draw together? The fixed-function half of a
-/// mixed pipeline does not exist.
+/// Can the bound shaders, either of which may be 0, draw together? A single one needs shader model 2
+/// to work with the fixed-function stage; whether the two link is up to the caller.
 let validateShaders (p: int64) (vertexShader: int64) (pixelShader: int64) : int =
-    if vertexShader = 0L || pixelShader = 0L then NotAvailable
-    else accept (shadersMatch p vertexShader pixelShader)
+    if vertexShader <> 0L && pixelShader <> 0L then accept (shadersMatch p vertexShader pixelShader)
+    else
+        let shader = vertexShader ||| pixelShader
+        if shader <> 0L && isModel2 (read32 (get p PArena + get shader OOffset)) then Ok else NotAvailable
 
 /// The shader part of ValidateDevice. The masks are u32, as in struct ProgramPacket, and only
-/// written on success.
+/// written on success. They leave out the samplers of a fixed-function pixel stage, which writes oC0.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramValidate")>]
 let programValidate (p: int64) (samplerMask: int64) (colorMask: int64) : int =
     let vertexShader = get p PVertexShader
@@ -1867,11 +1888,44 @@ let programValidate (p: int64) (samplerMask: int64) (colorMask: int64) : int =
     let result = validateShaders p vertexShader pixelShader
     if result = Ok then
         write32 samplerMask (packSamplers vertexShader pixelShader)
-        write32 colorMask (get pixelShader OColors)
+        write32 colorMask (packColors pixelShader)
     result
 
+/// The t registers, and v registers from bit ColorVaryings, that the bound ps_2_0 shader declares,
+/// or 0 without one. The bits match those of programVertexOutputs.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramPixelInputs")>]
+let programPixelInputs (p: int64) : int =
+    let pixelShader = get p PPixelShader
+    if pixelShader = 0L || not (isModel2 (read32 (get p PArena + get pixelShader OOffset))) then 0
+    else int (get pixelShader OInputs &&& 0x3FFL)
+
+/// Prepare the bound ps_2_0 shader for a draw with fixed-function vertices. On success, `out` has
+/// the pixel shader's fields of struct ProgramPacket and is otherwise 0, and the u32 `inputs` has
+/// what programPixelInputs returns. A failure writes neither.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramFixedVertex")>]
+let programFixedVertex (p: int64) (out: int64) (inputs: int64) : int =
+    let vertexShader = get p PVertexShader
+    let pixelShader = get p PPixelShader
+    let valid = validateShaders p vertexShader pixelShader
+    let ready =
+        if valid <> Ok then valid
+        elif vertexShader <> 0L || pixelShader = 0L then NotAvailable // This is a draw for programDraw.
+        elif out = 0L || inputs = 0L then InvalidCall
+        else specialize p pixelShader (p + PConstantsPI) (p + PConstantsPB)
+    if ready = Ok then
+        let mutable field = 0L
+        while field < 160L do // sizeof(struct ProgramPacket)
+            put out field 0L
+            field <- field + 8L
+        writePixelStage p out pixelShader
+        put out 88L (packSamplers 0L pixelShader)
+        // validateShaders accepts a lone shader only if it is of shader model 2.
+        write32 inputs (get pixelShader OInputs &&& 0x3FFL)
+    ready
+
 /// Validate the draw in PDrawType .. PDrawOut and pack it. A rejected draw leaves the packet
-/// and all bindings as they were.
+/// and all bindings as they were. The pixel stage may be fixed-function, but not the vertex stage:
+/// see programFixedVertex.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramDraw")>]
 let programDraw (p: int64) (s: int64) : int =
     let kind = get p PDrawType
@@ -1893,7 +1947,9 @@ let programDraw (p: int64) (s: int64) : int =
         // vertex shader.
         elif kind < 4L || (declaration <> 0L && get declaration OInputs <> 0L) ||
              (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
-        else validateShaders p vertexShader pixelShader
+        else
+            let valid = validateShaders p vertexShader pixelShader
+            if valid = Ok && vertexShader = 0L then NotAvailable else valid
     if ready <> Ok then ready
     // Even if no vertex is reused, the draw must fit. This also bounds its corners by PackSlots.
     // With instancing, some inputs may not be per vertex: checkSize decides once they are known.
@@ -1915,7 +1971,7 @@ let programDraw (p: int64) (s: int64) : int =
             let vertexReady =
                 if sized <> Ok then sized else specialize p vertexShader (p + PConstantsVI) (p + PConstantsVB)
             let pixelReady =
-                if vertexReady <> Ok then vertexReady
+                if vertexReady <> Ok || pixelShader = 0L then vertexReady
                 else specialize p pixelShader (p + PConstantsPI) (p + PConstantsPB)
             put p PGeometryHit (-1L)
             let kept = pixelReady = Ok && captureGeometry p s

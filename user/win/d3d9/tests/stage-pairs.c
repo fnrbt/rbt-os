@@ -4,15 +4,14 @@
 // WINEDLLOVERRIDES tells which d3d9.dll this runs with, as in sm2.c. Draws must return:
 //                                          builtin   ours
 //   2+2, 3+3, FF+FF (the controls)         D3D_OK    D3D_OK
+//   2+FF, FF+2                             D3D_OK    D3D_OK
 //   2+3, 3+2                               D3D_OK    D3DERR_INVALIDCALL
-//   one programmable stage, the other FF   D3D_OK    D3DERR_NOTAVAILABLE
+//   3+FF, FF+3                             D3D_OK    D3DERR_NOTAVAILABLE
 // A draw that succeeds must leave exactly its own pixels, and a rejected one must change none.
 //
-// The two rejections differ in kind. Hardware does not allow model 3 to be mixed with another
-// shader model, so refusing 2+3 and 3+2 is correct, although Wine is lenient and draws them:
+// Model 2 with a fixed-function stage is legal. Model 3 must not be mixed with anything else, so
+// ours refuses all of its mixes, although Wine is lenient and draws them:
 // https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/shader-model-3
-// Model 2 with a fixed-function stage is legal, and genuinely missing from ours. Whoever adds it
-// must change wantedDraw.
 //
 // After these cases, one scene switches between model 2 and fixed function draw by draw, with a
 // texture, constants, transforms, scissor, alpha test and blending. wantedDraw decides there too.
@@ -144,6 +143,7 @@ static const char *const alphaNames[AlphaCount] = {"off", "pass", "fail"};
 static HRESULT wantedDraw(const VertexStage *v, const PixelStage *p)
 {
     if (builtin || v->model == p->model) return D3D_OK;
+    if (v->model != 3 && p->model != 3) return D3D_OK; // model 2 with fixed function
     return v->model && p->model ? D3DERR_INVALIDCALL : D3DERR_NOTAVAILABLE;
 }
 

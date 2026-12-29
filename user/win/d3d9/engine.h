@@ -34,6 +34,8 @@ HRESULT EngineClear(DWORD flags, D3DCOLOR fill, float z, DWORD stencil);
 // c0 on: up to 256 and 224, or 0 for none. Only that many are read.
 // The draw may stay pending; a failure of earlier pending draws or a pending clear can also be
 // returned here. A draw that is rejected leaves a pending clear in effect.
+// With a vs_2_0 shader but no pixel shader, the texture stages take its place. EnginePrepareFixedPixel
+// must have succeeded for this draw. samplerMask then does not include stage 0, and colorMask is 1.
 HRESULT EngineDraw(const struct ProgramPacket *packet);
 
 // Hand pending draws, or a pending clear, to D3d9SendDraw, without waiting for them. It allocates a
@@ -67,6 +69,28 @@ HRESULT EngineValidateSecond(UINT colorMask, BOOL secondBound);
 // Draw the fixed-function packet that D3d9.fs has left in its frame. `clearing` tells that it
 // belongs to a clear, which the alpha test does not affect.
 HRESULT EngineDrawFixed(BOOL clearing);
+
+// Draws with one shader of model 2 and one fixed-function stage. `outputs` is ProgramVertexOutputs()
+// and `inputs` is ProgramPixelInputs(): texture coordinates in bits 0-7, colors in bits 8 and 9.
+// The Validate functions change nothing. Their Prepare counterparts accept exactly the same, but fail
+// only with D3DERR_NOTAVAILABLE.
+
+// A vertex shader with the texture stages. They need its oD0 if they use the diffuse color, as they do
+// when disabled, and if they sample, the oTn that D3DTSS_TEXCOORDINDEX selects: without these,
+// D3DERR_NOTAVAILABLE. Other errors, `bound` and the mask are as in EngineValidateFixed, but the mask
+// is 1 only if a combination really uses the texture. Prepare each draw before its EngineDraw.
+HRESULT EngineValidateFixedPixel(BOOL bound, UINT outputs, UINT *samplerMask);
+HRESULT EnginePrepareFixedPixel(BOOL bound, UINT outputs);
+
+// A pixel shader with fixed-function vertices, which have the diffuse color and any one set of texture
+// coordinates: D3DERR_NOTAVAILABLE for more sets or the specular color. The texture stages do not
+// matter. Prepare each draw after the FVF is set and before D3d9.fs starts it.
+HRESULT EngineValidateFixedVertex(UINT inputs);
+HRESULT EnginePrepareFixedVertex(UINT inputs);
+// In place of EngineDrawFixed(FALSE), for every packet of such a draw. Of `packet`, which
+// ProgramFixedVertex fills, this uses ps, psBytes, psConstants, psConstantUsed, colorMask and
+// samplerMask.
+HRESULT EngineDrawFixedPixelShader(const struct ProgramPacket *packet);
 
 // Show the default color target after any pending draws or clear, in the same submission, and wait
 // for it.

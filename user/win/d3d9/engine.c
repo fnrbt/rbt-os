@@ -82,6 +82,11 @@ static struct Engine {
     // view handles.
     int64_t clearFlags, clearColor, clearSecond, clearDepth, clearDepthFormat;
     int64_t clearFill, clearZ, clearStencil;
+    // For draws with one application shader: what the pixel stage reads, the tokens of the engine's
+    // own stage, and the packet of a draw whose pixel stage is fixed-function
+    int64_t linkedInputs;
+    uint32_t stageCode[34];
+    struct ProgramPacket linkedPacket;
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
     .grant = batch + CommandSpace, .limit = FrameCapacity, .passFrame = pass, .passLimit = PassCapacity,
@@ -226,7 +231,13 @@ AT(struct Engine, clearDepthFormat, 3816);
 AT(struct Engine, clearFill, 3824);
 AT(struct Engine, clearZ, 3832);
 AT(struct Engine, clearStencil, 3840);
-_Static_assert(sizeof(struct Engine) == 3848, "struct Engine");
+AT(struct Engine, linkedInputs, 3848);
+AT(struct Engine, stageCode, 3856);
+AT(struct Engine, linkedPacket, 3992);
+_Static_assert(sizeof(struct Engine) == 4152, "struct Engine");
+_Static_assert(sizeof engine.stageCode >= sizeof engine.transformCode &&
+                   sizeof engine.stageCode >= sizeof engine.vertexCode,
+               "a copy of either template fits");
 _Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
 _Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");
@@ -284,6 +295,11 @@ int32_t EngineCorePrepareFixed(int64_t, int64_t, int64_t);
 int32_t EngineCoreValidateFixed(int64_t, int64_t);
 int32_t EngineCoreValidateSecond(int64_t, int64_t, int64_t);
 int32_t EngineCoreDrawFixed(int64_t, int64_t, int64_t);
+int32_t EngineCoreValidateFixedPixel(int64_t, int64_t, int64_t);
+int32_t EngineCorePrepareFixedPixel(int64_t, int64_t, int64_t);
+int32_t EngineCoreValidateFixedVertex(int64_t);
+int32_t EngineCorePrepareFixedVertex(int64_t, int64_t, int64_t);
+int32_t EngineCoreDrawFixedPixelShader(int64_t, int64_t, int64_t);
 
 // Imported by Engine.fs as win64:NAME. HRESULTs are sign-extended.
 int64_t EngineSend(int64_t data, int64_t bytes)
@@ -379,3 +395,24 @@ HRESULT EngineValidateSecond(UINT colorMask, BOOL secondBound)
 }
 
 HRESULT EngineDrawFixed(BOOL clearing) { return EngineCoreDrawFixed(E, D3d9State(), clearing != 0); }
+
+HRESULT EngineValidateFixedPixel(BOOL bound, UINT outputs, UINT *samplerMask)
+{
+    const int32_t inputs = EngineCoreValidateFixedPixel(E, bound != 0, outputs); // Bits 0-7 are coordinates
+    if (inputs < 0) return inputs;
+    *samplerMask = (inputs & 0xff) != 0;
+    return S_OK;
+}
+
+HRESULT EnginePrepareFixedPixel(BOOL bound, UINT outputs)
+{
+    return EngineCorePrepareFixedPixel(E, bound != 0, outputs);
+}
+
+HRESULT EngineValidateFixedVertex(UINT inputs) { return EngineCoreValidateFixedVertex(inputs); }
+HRESULT EnginePrepareFixedVertex(UINT inputs) { return EngineCorePrepareFixedVertex(E, D3d9State(), inputs); }
+
+HRESULT EngineDrawFixedPixelShader(const struct ProgramPacket *packet)
+{
+    return EngineCoreDrawFixedPixelShader(E, D3d9State(), (int64_t)(uintptr_t)packet);
+}

@@ -707,8 +707,9 @@ static HRESULT drawProgram(UINT active, D3DPRIMITIVETYPE type, INT base, UINT lo
 // objects that they were to create. A failed Reset has ended the scene.
 #define DRAW_PROGRAM(...) do { \
         if (state.lost && state.inScene) return D3DERR_DEVICELOST; \
-        if (ProgramActive()) return drawProgram(__VA_ARGS__); \
-        const HRESULT ready = prepareFixed(); \
+        const UINT active = ProgramActive(); \
+        if (active & ProgramVertex) return drawProgram(active, __VA_ARGS__); \
+        const HRESULT ready = active ? prepareFixedVertex() : prepareFixed(); \
         if (FAILED(ready)) return ready; \
     } while (0)
 #else

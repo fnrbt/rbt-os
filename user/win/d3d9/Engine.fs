@@ -249,7 +249,7 @@ let ETargetSecond = 2488L
 /// clears both, or draws with a shader that writes both.
 [<Literal>]
 let EPassSecond = 2496L
-/// struct ProgramPacket of engineDrawFixed and partial clears
+/// struct ProgramPacket of partial clears and of all draws with fixed-function vertices
 [<Literal>]
 let EPacket = 2504L
 // What all pending draws share
@@ -338,6 +338,18 @@ let CZ = 3832L
 /// As beginPass takes it: -1 to keep stencil
 [<Literal>]
 let CStencil = 3840L
+// Draws with one application shader of model 2 and one fixed-function stage
+/// What the pixel stage of the draw reads: TEXCOORD0..7 in bits 0 to 7, of which at most one is set,
+/// and COLOR0 in bit 8
+[<Literal>]
+let ELinkedInputs = 3848L
+/// u32[34]: tokens of the engine's own stage, written for each packet. The templates stay as they are.
+[<Literal>]
+let EStageCode = 3856L
+/// struct ProgramPacket: the application's packet, completed with the engine's pixel shader. It is not
+/// EPacket, since renderPacket takes the vertices of that one to have the half-pixel offset already.
+[<Literal>]
+let ELinkedPacket = 3992L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -1984,7 +1996,7 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
         let pixel = get p PPixelShader
         let count = get p PVertexCount
         let fixedFunction = vertex = 0L && pixel = 0L
-        // Is this a packet of engineDrawFixed? They may come with the engine's own shaders.
+        // Does D3d9.fs process the vertices? Such packets may come with shaders.
         let own = p = e + EPacket
         let processed = fixedFunction || own
         if (vertex = 0L) <> (pixel = 0L) then NotAvailable
@@ -2045,9 +2057,6 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                             let drawn = drawPacket e p (if retained then state ||| RetainDepth else state) alpha inputs
                             if clearing then finishClear e (clearSecond e p (stateKey d false opaque) inputs drawn)
                             else drawn
-
-[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDraw")>]
-let engineDraw (e: int64) (d: int64) (p: int64) : int = renderPacket e d p (alphaKey d) false
 
 /// Zero a packet of the engine's own, which has one instance and nothing that advances with it.
 let clearPacket (p: int64) : unit =
@@ -2239,20 +2248,28 @@ let writePixelCode (e: int64) : int64 =
     write32 finish 0xFFFFL
     finish + 4L - code
 
+/// Start EPacket with the vertices that D3d9.fs left at Frame, and with the constants of
+/// packTransforms if the GPU `transforms` them. It has no shaders yet.
+let beginFixedPacket (e: int64) (d: int64) (transforms: bool) : unit =
+    let p = e + EPacket
+    let count = get d PacketVertices
+    clearPacket p
+    put p PVertices (get d Frame)
+    put p PVertexBytes (count * get d PacketStride)
+    put p PVertexCount count
+    if transforms then
+        put p PVertexConstants (d + Args)
+        put p PVertexConstantUsed TransformRegisters
+
 /// Draw the packet that D3d9.fs left at Frame: a step of a draw, or if `clearing` of a clear,
 /// which is never textured or alpha tested. Like the fixed shaders for RGIR, the tokens take +Y up: the worker negates y.
 /// Vertices of clears and pretransformed ones are in clip space. The GPU transforms all others.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDrawFixed")>]
 let engineDrawFixed (e: int64) (d: int64) (clearing: int64) : int =
     let p = e + EPacket
-    let count = get d PacketVertices
-    let stride = get d PacketStride
     let transforms = clearing = 0L && gpuTransforms d
-    clearPacket p
-    put p PVertices (get d Frame)
-    put p PVertexBytes (count * stride)
-    put p PVertexCount count
-    if stride = TexturedBytes then
+    beginFixedPacket e d transforms
+    if get d PacketStride = TexturedBytes then
         put p PVertexShader (e + (if transforms then ETransformCode else EVertexCode))
         put p PVertexShaderBytes (if transforms then TransformCodeBytes else VertexCodeBytes)
         put p PPixelShader (e + EPixelCode)
@@ -2267,10 +2284,166 @@ let engineDrawFixed (e: int64) (d: int64) (clearing: int64) : int =
         put p PPixelShaderBytes PlainCodeBytes
         put p PInputCount 2L
         put p PInputLocations (e + ELocations)
-    if transforms then
-        put p PVertexConstants (d + Args)
-        put p PVertexConstantUsed TransformRegisters
     renderPacket e d p (if clearing <> 0L then 0L else alphaKey d) (clearing <> 0L)
+
+// --- one application shader ------------------------------------------------------
+// A vs_2_0 or ps_2_0 shader of the application draws with the fixed-function stage in place of the
+// other. The worker links stages by semantic: oTn and tn are TEXCOORDn, oDn and vn are COLORn. Masks
+// of them have TEXCOORD0..7 in bits 0 to 7 and COLOR0..1 in bits 8 and 9, as in programs.h.
+
+[<Literal>]
+let DiffuseInput = 0x100L
+
+/// The coordinate set in a mask with at most one, or 8 if there is none
+let coordinateSet (inputs: int64) : int64 =
+    let mutable set = 0L
+    while set < 8L && bit inputs set = 0L do
+        set <- set + 1L
+    set
+
+/// The combination for a result of fixedStatus, where 0 leaves only the diffuse color
+let wholeCombine (combine: int64) : int64 = if combine = 0L then Diffuse ||| (Diffuse <<< 4) else combine
+
+/// Is this one of the four operands of a combination? Absent ones are 0.
+let combines (combination: int64) (operand: int64) : bool =
+    (combination &&& 3L) = operand || ((combination >>> 2) &&& 3L) = operand ||
+    ((combination >>> 4) &&& 3L) = operand || ((combination >>> 6) &&& 3L) = operand
+
+/// The mask of what the texture stages read, given the `outputs` of the vertex shader, or a negative
+/// error: that of fixedStatus, or NotAvailable if an output is missing. Changes nothing.
+let fixedPixelStatus (e: int64) (bound: int64) (outputs: int64) : int =
+    let combine = fixedStatus e bound
+    if combine < 0 then combine
+    else
+        let combination = wholeCombine (int64 combine)
+        let coordinates = if combines combination Texel then 1L <<< int (stageState e 0L StageTexCoordIndex) else 0L
+        let inputs = (if combines combination Diffuse then DiffuseInput else 0L) ||| coordinates
+        if (outputs &&& inputs) <> inputs then NotAvailable else int inputs
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreValidateFixedPixel")>]
+let engineValidateFixedPixel (e: int64) (bound: int64) (outputs: int64) : int = fixedPixelStatus e bound outputs
+
+/// Set ECombine, 0 for untextured, and ELinkedInputs for the next engineDraw without a pixel shader.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixedPixel")>]
+let enginePrepareFixedPixel (e: int64) (bound: int64) (outputs: int64) : int =
+    let inputs = fixedPixelStatus e bound outputs
+    if inputs < 0 then NotAvailable
+    else
+        put e ECombine (int64 (fixedStatus e bound))
+        put e ELinkedInputs (int64 inputs)
+        Ok
+
+/// Can fixed-function vertices supply these pixel shader inputs? They have the diffuse color and room
+/// for one coordinate set. Changes nothing.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreValidateFixedVertex")>]
+let engineValidateFixedVertex (inputs: int64) : int =
+    if (inputs >>> 9) <> 0L || countBits (inputs &&& 0xFFL) > 1L then NotAvailable else Ok
+
+/// Tell D3d9.fs which coordinates the pixel shader reads, whatever the texture stages say, and set
+/// ELinkedInputs for engineDrawFixedPixelShader.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixedVertex")>]
+let enginePrepareFixedVertex (e: int64) (d: int64) (inputs: int64) : int =
+    let status = engineValidateFixedVertex inputs
+    if status >= 0 then
+        let set = coordinateSet inputs
+        if set < 8L then selectCoordinates d set
+        put d Textured (flag (set < 8L))
+        put e ELinkedInputs inputs
+    status
+
+/// Write a DCL and return the address after it.
+let writeDeclaration (at: int64) (info: int64) (register: int64) : int64 =
+    write32 at 0x0200001FL
+    write32 (at + 4L) info
+    write32 (at + 8L) register
+    at + 12L
+
+/// Write the ps_2_0 shader for ECombine at EStageCode, with only the inputs that it reads, and return
+/// its size. At most 26 tokens.
+let writeLinkedPixel (e: int64) : int64 =
+    let code = e + EStageCode
+    let combination = wholeCombine (get e ECombine)
+    let inputs = get e ELinkedInputs
+    let set = coordinateSet inputs
+    let mutable at = code + 4L
+    write32 code 0xFFFF0200L
+    // Two components: a vertex shader need not write the others.
+    if set < 8L then at <- writeDeclaration at 0x80000000L (0xB0030000L ||| set)               // dcl tn.xy
+    if (inputs &&& DiffuseInput) <> 0L then at <- writeDeclaration at 0x80000000L 0x900F0000L // dcl v0
+    if set < 8L then
+        at <- writeDeclaration at 0x90000000L 0xA00F0800L // dcl_2d s0
+        write32 at 0x03000042L                            // texld r0, tn, s0
+        write32 (at + 4L) 0x800F0000L
+        write32 (at + 8L) (0xB0E40000L ||| set)
+        write32 (at + 12L) 0xA0E40800L
+        at <- at + 16L
+    // Unlike ps_3_0, this has to write all of oC0 at once.
+    at <- writeCombine at 0x80070001L (combination &&& 15L) // r1.xyz
+    at <- writeCombine at 0x80080001L (combination >>> 4)   // r1.w
+    write32 at 0x02000001L                                  // mov oC0, r1
+    write32 (at + 4L) 0x800F0800L
+    write32 (at + 8L) 0x80E40001L
+    write32 (at + 12L) 0xFFFFL
+    at + 16L - code
+
+/// Write a vertex shader for ELinkedInputs at EStageCode and return its size: ETransformCode, or
+/// EVertexCode if not `transforms`, with the coordinates as TEXCOORDn, or without them. The
+/// arithmetic is that of other fixed-function draws, so that positions agree to the last bit. The
+/// color is always there as COLOR0. The parts of both templates, in bytes:
+///   0 version, position and color inputs    28 coordinate input     40 position and color outputs
+///   64 coordinate output, usage at 68       76 instructions, the last of which moves the coordinates
+let writeLinkedVertex (e: int64) (transforms: bool) : int64 =
+    let code = e + EStageCode
+    let template = e + (if transforms then ETransformCode else EVertexCode)
+    let size = if transforms then TransformCodeBytes else VertexCodeBytes
+    let set = coordinateSet (get e ELinkedInputs)
+    if set < 8L then
+        move code template size
+        write32 (code + 68L) (0x80000005L ||| (set <<< 16))
+        size
+    else
+        // The last MOV and the end token take 16 bytes.
+        let body = size - 76L - 16L
+        move code template 28L
+        move (code + 28L) (template + 40L) 24L
+        move (code + 52L) (template + 76L) body
+        write32 (code + 52L + body) 0xFFFFL
+        56L + body
+
+/// Draw the packet that D3d9.fs left at Frame with the pixel shader fields of `source`.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDrawFixedPixelShader")>]
+let engineDrawFixedPixelShader (e: int64) (d: int64) (source: int64) : int =
+    if source = 0L then InvalidCall
+    elif get source PPixelShader = 0L then NotAvailable
+    else
+        let p = e + EPacket
+        let transforms = gpuTransforms d
+        beginFixedPacket e d transforms
+        put p PVertexShader (e + EStageCode)
+        put p PVertexShaderBytes (writeLinkedVertex e transforms)
+        put p PInputCount (if get d PacketStride = TexturedBytes then 3L else 2L)
+        put p PInputLocations (e + ELocations)
+        put p PPixelShader (get source PPixelShader)
+        put p PPixelShaderBytes (get source PPixelShaderBytes)
+        put p PPixelConstants (get source PPixelConstants)
+        put p PPixelConstantUsed (get source PPixelConstantUsed)
+        put p PColorMask (get source PColorMask)
+        put p PSamplerMask (get source PSamplerMask)
+        renderPacket e d p (alphaKey d) false
+
+/// Draw an application's packet. Without a pixel shader, it gets the one for the texture stages that
+/// enginePrepareFixedPixel has accepted, which needs a vs_2_0 shader. The packet itself stays as it is.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDraw")>]
+let engineDraw (e: int64) (d: int64) (p: int64) : int =
+    if p = 0L || get p PVertexShader = 0L || get p PPixelShader <> 0L then renderPacket e d p (alphaKey d) false
+    elif read32 (get p PVertexShader) <> 0xFFFE0200L then NotAvailable
+    else
+        let linked = e + ELinkedPacket
+        move linked p PacketBytes
+        put linked PPixelShader (e + EStageCode)
+        put linked PPixelShaderBytes (writeLinkedPixel e)
+        if coordinateSet (get e ELinkedInputs) < 8L then put linked PSamplerMask (get p PSamplerMask ||| 1L)
+        renderPacket e d linked (alphaKey d) false
 
 // --- clears --------------------------------------------------------------------
 
