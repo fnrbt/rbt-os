@@ -30,8 +30,14 @@ compositors logged, and "moves" where the frames show each window: "seen" is eve
 what spring_timing measured, in seconds, and its budget.
 "wallpaper_strips" has the SHA256 of the host's wallpaper beside the folded guests, in setup-01-desktop and in
 host-folded, which must be equal. After a failure the footage, if any, is failed-tour.mp4, and the failed phase leaves its last frames as shots/failed-*.
+
+While recording, each frame is read whole from the scanout. A thread converts and writes those which differ from the
+one before. "screendump_ms" has the time for the reading, the comparison and any wait for that thread. If it fails, so
+does the run: the footage then ends before the first frame without a file, and "lost_frames" has the error.
 """
 import argparse
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import chdir, contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -46,13 +52,13 @@ import sys
 import tempfile
 import time
 
-from PIL import ImageChops
+from PIL import Image, ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import record_twins_vst as twins
-from d3d9_check import egl_scanout, scanout_session
-from record_prism_vst import (QEMU, ROOT, VIDEO_FILTER, check_host, cli, firmware, frame_bytes, launch, new_output,
-                              session)
+from d3d9_check import egl_scanout, raw_scanout_session, save_frame
+from record_prism_vst import (PERIOD, QEMU, ROOT, VIDEO_FILTER, check_host, cli, firmware, frame_bytes, launch,
+                              new_output, ppm_header, session)
 from record_twins_vst import (APPS, BOTH, EDITOR, END, GUEST, HOST, LABELS, LATENCY, LINES, NAMES, PARKED, RUN_KEYS,
                               RUNS, SIZE, SNAPSHOT, WRITE, Twins, Window, add, changed_pixels, check, picture,
                               pixels_within, press)
@@ -60,6 +66,7 @@ from record_twins_vst import (APPS, BOTH, EDITOR, END, GUEST, HOST, LABELS, LATE
 THEME = 'p:s:v:l:1:0:12'        # Base Prism, panel Sumi, frames Spine, wallpaper Solstice; motion, floating, gap 12.
 SESSION_SECONDS = 900
 TOUR_SECONDS, TOUR_FPS = 60, 30 # Generous estimates, for the space check.
+UNWRITTEN = 2                   # The most frames which wait for the writer or are in its hands.
 
 # Pace.
 DRAG_SECONDS = 1
@@ -214,11 +221,65 @@ def spring_timing(way, primary, reached, settled, start, goal, trigger, last):
             'budget': {'most': SPRING_BUDGET, 'least': {'final_rest': FINAL_REST}}}
 
 
+class FrameWriter:
+    """Take whole frames, and leave the conversion and writing of the changed ones to one thread, in order.
+
+    Once that has failed, every `take` and `settle` raises its error, so no later frame can replace a lost one.
+    """
+    def __init__(self, read_frame, size):
+        self.read_frame, self.size, self.header = read_frame, size, ppm_header(size)
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.jobs = deque()         # Futures, at most UNWRITTEN.
+        self.raw = None             # The pixels of the last frame, to compare the next one with.
+        self.error = None           # The first of the thread.
+
+    def take(self, path):
+        """Read a frame now. If it differs from the last, return the future PPM, once written to `path`, else None."""
+        self.settle(UNWRITTEN)
+        size, raw = self.read_frame()
+        if size != self.size:
+            raise RuntimeError('the scanout is no longer {}x{}: {}x{}'.format(*self.size, *size))
+        if raw == self.raw:
+            return None
+        self.settle(UNWRITTEN - 1)
+        job = self.pool.submit(self.write, path, raw)
+        self.jobs.append(job)
+        self.raw = raw
+        return job
+
+    def write(self, path, raw):
+        data = self.header + Image.frombytes('RGB', self.size, raw, 'raw', 'BGRX').tobytes()
+        try:
+            path.write_bytes(data)
+        except BaseException:
+            with suppress(OSError):
+                path.unlink()       # A part must not pass for a frame.
+            raise
+        return data
+
+    def settle(self, most):
+        """Wait until at most `most` jobs are left, and drop all finished ones."""
+        while self.jobs and (len(self.jobs) > most or self.jobs[0].done()):
+            error = self.jobs[0].exception()  # Waits for it.
+            self.jobs.popleft()
+            self.error = self.error or error
+        if self.error:
+            raise self.error
+
+    def close(self):
+        """Finish every job and release the frames. An error is only kept in `error`."""
+        self.pool.shutdown()
+        with suppress(Exception):
+            self.settle(0)
+        self.raw = None
+
+
 class WindowTour(Twins):
     def __init__(self, output, *args):
         super().__init__(output, *args)
         self.video_filter = labels_filter()
-        self.scanout = egl_scanout  # During the recording, the capture of one lasting connection.
+        self.scanout = egl_scanout  # During the recording, the capture of one lasting connection,
+        self.writer = None          # and the FrameWriter on it.
         self.homes = [None, None]   # Per guest: where its pixels are on the host,
         self.views = [None, None]   # the viewport (x, y, w, h) which the host logged,
         self.walls = [None, None]   # its WALL,
@@ -232,14 +293,62 @@ class WindowTour(Twins):
     def capture(self, path):
         self.scanout(path)
 
+    @property
+    def last(self):
+        """The PPM of the latest frame. Waits for the writer to finish it. The same object until a frame differs."""
+        return self.newest.result() if isinstance(self.newest, Future) else self.newest
+
+    @last.setter
+    def last(self, data):           # Recorder.__init__ also uses this.
+        self.newest = data
+
+    def frame(self):
+        """As Recorder.frame, but do not wait until the frame is written. This tour has no Orbit to watch."""
+        stamp = time.monotonic_ns()
+        written = self.writer.take(Path(f'frames/{self.files:05d}.ppm'))
+        took = time.monotonic_ns() - stamp
+        if written:                 # Otherwise the video repeats the earlier, identical file.
+            self.newest = written
+            self.files += 1
+        self.frames.append((stamp, self.files - 1, took))
+        self.next += ((stamp - self.next) // PERIOD + 1) * PERIOD
+
+    def finish(self):
+        super().finish()            # Sets the end, before this wait.
+        self.writer.settle(0)
+
     @contextmanager
     def one_connection(self):
-        """Capture over one connection in the body. The resolution must not change meanwhile."""
-        try:
-            with scanout_session() as self.scanout:
+        """Capture over one connection in the body. The resolution must not change meanwhile.
+
+        Afterwards every frame is written, also if the body failed.
+        """
+        with raw_scanout_session() as read_frame:
+            self.writer = FrameWriter(read_frame, self.size)
+            self.scanout = lambda path: save_frame(path, *read_frame())
+            try:
                 yield
-        finally:
-            self.scanout = egl_scanout
+                self.writer.settle(0)
+            except Exception:
+                if self.recording:  # The footage ends here, not when the last frames are written.
+                    self.recording, self.end = False, time.monotonic_ns()
+                raise
+            finally:
+                self.writer.close()
+                self.scanout, self.newest = egl_scanout, None
+                if self.writer.error:
+                    self.cut_lost(self.writer.error)
+
+    def cut_lost(self, error):
+        """End the footage of a failed run before the first frame which has no file."""
+        first = next((n for n, (_, file, _) in enumerate(self.frames) if not Path(f'frames/{file:05d}.ppm').exists()),
+                     len(self.frames))
+        lost = self.frames[first:]
+        self.evidence['lost_frames'] = {'count': len(lost), 'error': str(error) or type(error).__name__}
+        if lost:
+            self.end = lost[0][0]
+            del self.frames[first:]
+            self.files = self.frames[-1][1] + 1 if self.frames else 0
 
     # ---- input ----
 
@@ -689,8 +798,6 @@ class WindowTour(Twins):
                 self.finish()
             check(b'[WIN-GPU] backend=software' not in self.log, 'the render worker used its software backend')
         except Exception:
-            if self.recording:  # The footage ends here.
-                self.recording, self.end = False, time.monotonic_ns()
             self.verify()  # Only for the report: the first failure matters more.
             raise
         print(f'Recorded {(self.end - self.frames[0][0]) / 1e9:.1f} s, now checking its frames', flush=True)

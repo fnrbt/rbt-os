@@ -15,7 +15,7 @@ import unittest
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from d3d9_check import egl_scanout, scanout_session
+from d3d9_check import egl_scanout, raw_scanout_session, scanout_session
 
 SIZE = WIDTH, HEIGHT = 2, 2
 FIRST = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (10, 20, 30)]
@@ -121,6 +121,33 @@ class ScanoutTest(unittest.TestCase):
                     capture('short.ppm')
             self.assert_frame('first.ppm', FIRST)
             self.assertFalse(Path('short.ppm').exists())
+
+    def test_raw_frames(self):
+        with self.server(update(FIRST), update(SECOND)):
+            with raw_scanout_session() as read_frame:
+                first, second = read_frame(), read_frame()
+            for (size, pixels), colours in ((first, FIRST), (second, SECOND)):
+                self.assertEqual(size, SIZE)
+                self.assertIs(type(pixels), bytes)
+                self.assertEqual(pixels, b''.join(bytes([b, g, r, 0xaa]) for r, g, b in colours))
+            with self.assertRaises(OSError):
+                read_frame()
+
+    def test_raw_partial_rectangle(self):
+        with self.server(update(FIRST[:WIDTH], height=1)):
+            with raw_scanout_session() as read_frame:
+                with self.assertRaisesRegex(RuntimeError, 'expected a full raw VNC frame'):
+                    read_frame()
+                with self.assertRaises(OSError):
+                    read_frame()
+
+    def test_raw_missing_pixels(self):
+        with self.server(update(FIRST[:-1])):
+            with raw_scanout_session() as read_frame:
+                with self.assertRaisesRegex(RuntimeError, 'short VNC scanout read'):
+                    read_frame()
+                with self.assertRaises(OSError):
+                    read_frame()
 
 
 if __name__ == '__main__':

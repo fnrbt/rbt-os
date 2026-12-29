@@ -129,10 +129,12 @@ def locate(image, color):
 
 
 @contextmanager
-def scanout_session():
-    """Yield capture(path), which saves complete frames over one connection.
+def raw_scanout_session():
+    """Yield read_frame(), which returns complete frames over one connection.
 
-    After a failed read, or once the context exits, capture only raises.
+    Each is ((width, height), pixels), whose immutable bytes are BGRX rows from
+    the top, without padding between them. X is undefined. After a failed read,
+    or once the context exits, read_frame only raises.
     """
     # QMP screendump has no DisplaySurface on a GL texture console. QEMU's
     # EGL listener blits that texture to its 2D listeners, including VNC.
@@ -164,7 +166,7 @@ def scanout_session():
                                      255, 255, 255, 16, 8, 0))
             sock.sendall(struct.pack('>BxHi', 2, 1, 0))
 
-            def capture(path):
+            def read_frame():
                 try:
                     # Not incremental: every frame must stand on its own.
                     sock.sendall(struct.pack('>BBHHHH', 3, 0, 0, 0, w, h))
@@ -172,15 +174,29 @@ def scanout_session():
                     update = struct.unpack('>BxHHHHHi', read(16))
                     if update != (0, 1, 0, 0, w, h, 0):
                         raise RuntimeError(f'expected a full raw VNC frame, got {update}')
-                    pixels = read(w*h*4)
+                    return (w, h), read(w*h*4)
                 except BaseException:
                     # The rest of this reply must not pass for the next one.
                     stream.close()
                     sock.close()
                     raise
-                Image.frombytes('RGB', (w, h), pixels, 'raw', 'BGRX').save(path)
 
-            yield capture
+            yield read_frame
+
+
+def save_frame(path, size, pixels):
+    """Save what read_frame() returned."""
+    Image.frombytes('RGB', size, pixels, 'raw', 'BGRX').save(path)
+
+
+@contextmanager
+def scanout_session():
+    """Yield capture(path), which saves complete frames over one connection.
+
+    After a failed read, or once the context exits, capture only raises.
+    """
+    with raw_scanout_session() as read_frame:
+        yield lambda path: save_frame(path, *read_frame())
 
 
 def egl_scanout(path):

@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""Test the timing gate of record_tiles_vst.py on synthetic recordings, without a VM.
+"""Test the timing gate and the frame writer of record_tiles_vst.py on synthetic recordings, without a VM.
 
 python3 -IB scripts/test_record_tiles_vst.py
 """
+from concurrent.futures import Future
+from contextlib import chdir, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 import re
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import record_tiles_vst as tiles
+from record_prism_vst import PERIOD, frame_bytes, ppm_header
 from record_tiles_vst import (APP_TRAVEL, EDITOR_DROP, FINAL_REST, SNAPS, SPINE_GRIP, SPRING_BUDGET, TILES, WindowTour,
                               add)
 
@@ -136,6 +144,196 @@ class SpringTiming(unittest.TestCase):
         self.assertIn('not at its goal', error)
         self.assertIsNone(move['timing']['trigger_to_goal'])
         self.assertIsNone(move['timing']['final_rest'])
+
+
+PICTURE = 2, 1                  # The size of the frames below, each of which is a tuple of RGB pixels.
+RED, GREEN, BLUE = (((255, 0, 0), (1, 2, 3)), ((0, 255, 0), (4, 5, 6)), ((0, 0, 255), (7, 8, 9)))
+
+
+def bgrx(picture):
+    return b''.join(bytes([b, g, r, 0xaa]) for r, g, b in picture)
+
+
+def ppm(picture):
+    return b'P6\n2 1\n255\n' + b''.join(map(bytes, picture))
+
+
+def file(number):
+    return Path(f'frames/{number:05d}.ppm')
+
+
+class Later(Future):
+    """A job which runs only once something waits for it."""
+    def __init__(self, work):
+        super().__init__()
+        self.work = work
+
+    def run(self):
+        if not self.done():
+            try:
+                self.set_result(self.work())
+            except Exception as exc:
+                self.set_exception(exc)
+
+    def result(self, timeout=None):
+        self.run()
+        return super().result(timeout)
+
+    def exception(self, timeout=None):
+        self.run()
+        return super().exception(timeout)
+
+
+def lazy_pool(max_workers):
+    assert max_workers == 1
+    return SimpleNamespace(submit=lambda work, *args: Later(partial(work, *args)), shutdown=lambda: None)
+
+
+class Writing(unittest.TestCase):
+    @contextmanager
+    def tour(self, *shown, lazy=True):
+        """Yield a tour in a new current directory. Its connection has these pictures, sized frames or errors."""
+        self.reads, shown = 0, iter(shown)
+
+        def read_frame():
+            self.reads += 1
+            item = next(shown)
+            if isinstance(item, Exception):
+                raise item
+            return item if isinstance(item[1], bytes) else (PICTURE, bgrx(item))
+
+        tour = WindowTour.__new__(WindowTour)
+        tour.size, tour.header, tour.frame_bytes = PICTURE, ppm_header(PICTURE), frame_bytes(PICTURE)
+        tour.files, tour.last = 0, None     # As in Recorder.__init__.
+        self.assertIsNone(tour.last)
+        tour.frames, tour.recording, tour.next, tour.end, tour.evidence = [], True, 0, None, {}
+        with (tempfile.TemporaryDirectory() as name, chdir(name),
+              mock.patch.object(tiles, 'raw_scanout_session', lambda: nullcontext(read_frame)),
+              mock.patch.object(tiles, 'ThreadPoolExecutor', lazy_pool if lazy else tiles.ThreadPoolExecutor)):
+            Path('frames').mkdir()
+            yield tour
+
+    def full_disk(self, number):
+        """Let the write of one file fail when it has begun."""
+        real = Path.write_bytes
+
+        def write(path, data):
+            if path == file(number):
+                real(path, data[:5])
+                raise OSError('disk full')
+            return real(path, data)
+
+        return mock.patch.object(Path, 'write_bytes', write)
+
+    def test_files_and_repeats(self):
+        for lazy in (True, False):
+            with self.subTest(lazy=lazy), self.tour(RED, RED, GREEN, RED, lazy=lazy) as tour:
+                with tour.one_connection():
+                    for _ in range(4):
+                        tour.frame()
+                        stamp = tour.frames[-1][0]
+                        self.assertEqual(tour.next % PERIOD, 0)     # On the grid,
+                        self.assertTrue(stamp < tour.next <= stamp + PERIOD)    # at its next tick.
+                self.assertEqual([number for _, number, _ in tour.frames], [0, 0, 1, 2])
+                self.assertEqual((tour.files, self.reads), (3, 4))
+                self.assertEqual([file(n).read_bytes() for n in range(3)], [ppm(RED), ppm(GREEN), ppm(RED)])
+                self.assertEqual(len(list(Path('frames').iterdir())), 3)
+                Path('usual').touch()
+                self.assertEqual({file(n).stat().st_mode for n in range(3)}, {Path('usual').stat().st_mode})
+                self.assertIsNone(tour.last)        # Nothing large is left.
+                self.assertIsNone(tour.writer.raw)
+                self.assertFalse(tour.writer.jobs)
+                self.assertIs(tour.scanout, tiles.egl_scanout)
+                self.assertNotIn('lost_frames', tour.evidence)
+
+    def test_latest_picture(self):
+        with self.tour(RED, RED, GREEN, BLUE) as tour, tour.one_connection():
+            tour.frame()
+            self.assertFalse(file(0).exists())      # Only on demand here.
+            first = tour.screen()
+            self.assertEqual(first, ppm(RED))
+            tour.frame()
+            self.assertIs(tour.screen(), first)     # `still` relies on this.
+            tour.frame()
+            self.assertEqual(tour.screen(), ppm(GREEN))
+            self.assertEqual(self.reads, 3)         # None for `screen`.
+            tour.capture('probe.ppm')               # Over the same connection.
+            self.assertEqual(Path('probe.ppm').read_bytes(), ppm(BLUE))
+            self.assertEqual((len(tour.frames), tour.files), (3, 2))
+
+    def test_backlog(self):
+        with self.tour(RED, GREEN, BLUE, BLUE, RED) as tour:
+            with tour.one_connection():
+                for unwritten, written in (1, 0), (2, 0), (2, 1), (2, 1), (2, 2):
+                    tour.frame()
+                    self.assertEqual(len(tour.writer.jobs), unwritten)
+                    self.assertEqual([file(n).exists() for n in range(4)], [n < written for n in range(4)])
+            self.assertEqual([file(n).read_bytes() for n in range(4)], [ppm(p) for p in (RED, GREEN, BLUE, RED)])
+
+    def test_failed_write(self):
+        with self.tour(RED, GREEN, BLUE) as tour, self.full_disk(1):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                with tour.one_connection():
+                    for _ in range(3):
+                        tour.frame()
+                    stamps = [stamp for stamp, _, _ in tour.frames]
+            self.assertFalse(file(1).exists())      # Nor a part of it.
+            self.assertEqual([frame[:2] for frame in tour.frames], [(stamps[0], 0)])
+            self.assertEqual((tour.files, tour.end), (1, stamps[1]))
+            self.assertEqual(tour.evidence['lost_frames'], {'count': 2, 'error': 'disk full'})
+
+    def test_no_frames_after_a_failed_write(self):
+        with self.tour(RED, GREEN) as tour, self.full_disk(0):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                with tour.one_connection():
+                    tour.frame()
+                    with self.assertRaisesRegex(OSError, 'disk full'):
+                        tour.screen()
+                    for _ in range(2):
+                        with self.assertRaisesRegex(OSError, 'disk full'):
+                            tour.frame()
+                    self.assertEqual((self.reads, len(tour.frames)), (1, 1))
+            self.assertEqual((tour.frames, tour.files), ([], 0))
+
+    def test_first_failure_is_kept(self):
+        with self.tour(RED, GREEN) as tour, self.full_disk(1):
+            with self.assertRaisesRegex(RuntimeError, 'lost the guest'):
+                with tour.one_connection():
+                    tour.frame()
+                    tour.frame()
+                    raise RuntimeError('lost the guest')
+            self.assertEqual(tour.evidence['lost_frames'], {'count': 1, 'error': 'disk full'})
+            self.assertEqual(file(0).read_bytes(), ppm(RED))
+
+    def test_failed_tour_is_written_before_its_checks(self):
+        with self.tour(RED, GREEN) as tour:
+            found = []
+
+            def play():
+                tour.frame()
+                self.assertFalse(file(1).exists())
+                raise RuntimeError('lost the guest')
+
+            tour.prepare, tour.start, tour.play_host = lambda: None, tour.frame, play
+            tour.verify = lambda: found.extend(file(n).read_bytes() for n in range(2))
+            with self.assertRaisesRegex(RuntimeError, 'lost the guest'):
+                tour.tour()
+            self.assertEqual(found, [ppm(RED), ppm(GREEN)])
+            self.assertFalse(tour.recording)
+            self.assertGreaterEqual(tour.end, tour.frames[-1][0])
+            self.assertEqual(len(tour.frames), 2)
+
+    def test_bad_frames(self):
+        partial_update = RuntimeError('expected a full raw VNC frame')
+        for bad, message in ((partial_update, 'full raw VNC frame'), (((1, 1), bytes(4)), 'no longer 2x1: 1x1')):
+            with self.subTest(message), self.tour(RED, bad) as tour:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    with tour.one_connection():
+                        tour.frame()
+                        tour.frame()
+                self.assertEqual((len(tour.frames), tour.files), (1, 1))
+                self.assertEqual([path.name for path in Path('frames').iterdir()], ['00000.ppm'])
+                self.assertEqual(file(0).read_bytes(), ppm(RED))
 
 
 if __name__ == '__main__':
