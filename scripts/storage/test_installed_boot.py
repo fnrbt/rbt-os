@@ -47,12 +47,24 @@ generation, still run. --retain-candidate also preloads g2 into the disk's packa
 the update candidate. The one offline boot must open the Notes window from g1, at its version, and
 leave the boot record alone. No Notes seed file exists in OUTDIR or is given to QEMU. Needs Pillow.
 
+Generation upgrade mode: update that disk to g2 over loopback, then roll it back:
+     tools/build/b run python3 scripts/storage/test_installed_boot.py run-generation-upgrade OUTDIR
+OUTDIR comes from prepare-generation, WITHOUT --retain-candidate, which would leave nothing to download,
+and WITHOUT --package-version pkg-notes:VERSION, which would make both releases the same. The envelopes
+must be version 2. The update must request the signed metadata and the new pkg-notes and rbt-apps once
+each, and no shared package or EFI chunk. A Notes counter changed on g1 must show on g2, and changed
+again there, must show on g1 after the offline rollback. A replay of g2 must then be refused from its
+metadata alone. Eight cold boots; needs what run-generation needs. The offline checks of its fixture and
+request rules, which need only OpenSSL 3:
+     python3 scripts/storage/test_generation_upgrade.py
+
 The other modes sign version 1 envelopes, which the kernels they start from need. Loading any release
 checks both of its signatures, so every command also needs OpenSSL 3.
 
 Every boot shares one private copy of the disk image, the only disk; OUTDIR and LEGACY_RAW are
 never modified.
 """
+from collections import Counter
 from contextlib import ExitStack, chdir, contextmanager
 from pathlib import Path
 import argparse
@@ -352,6 +364,11 @@ def check_shared(out, first, second, ours, theirs):
 
 def load_generations(out):
     """Return g1 of a generation fixture, after checking how g2 differs from it."""
+    return load_generation_pair(out)[0]
+
+
+def load_generation_pair(out):
+    """Return g1 and g2 of a generation fixture, after checking how they differ."""
     check(not os.path.lexists(out / 'notes.rbo'), f'{out}: a generation fixture must not hold a Notes seed')
     first, second = (BootRelease(out / f'g{generation}', generation) for generation in (1, 2))
     check(first.indexed == second.indexed, f'{out}: g1 and g2 have different boot envelope versions')
@@ -373,7 +390,33 @@ def load_generations(out):
         allowed |= present
     check(ours.keys() == allowed,
           f'{out}: missing packages {sorted(allowed - ours.keys())}, unexpected {sorted(ours.keys() - allowed)}')
-    return first
+    return first, second
+
+
+def upgrade_plan(first, second):
+    """Return the Notes versions of g1 and g2 by generation, and the paths an update to g2 must request.
+
+    Takes the result of load_generation_pair, and refuses a pair that differs in anything but the
+    version of Notes and so the catalog, or not at all.
+    """
+    check(first.indexed and second.indexed, 'an upgrade fixture needs version 2 boot envelopes')
+    check((first.digest, first.length) == (second.digest, second.length), 'g1 and g2 must carry the same EFI image')
+    ours, theirs = (package_refs(release_packages(release)) for release in (first, second))
+    versions = {release.generation: refs[NOTES_PACKAGE][0] for release, refs in ((first, ours), (second, theirs))}
+    check(ours[NOTES_PACKAGE][0] != theirs[NOTES_PACKAGE][0],
+          f'g1 and g2 both hold {NOTES_PACKAGE} {ours[NOTES_PACKAGE][0]}: '
+          f'prepare the fixture without --package-version {NOTES_PACKAGE}:VERSION')
+    changed = {name for name in ours.keys() | theirs.keys() if ours.get(name) != theirs.get(name)}
+    check(changed == {NOTES_PACKAGE, CATALOG_PACKAGE},
+          f'g1 and g2 must differ in exactly {NOTES_PACKAGE} and {CATALOG_PACKAGE}, not in {sorted(changed)}')
+    return versions, METADATA | {f'/objects/{theirs[name][1]}' for name in changed}
+
+
+def check_requests(requests, paths):
+    """Require one successful GET of each of `paths`, in any order, and no other request."""
+    expected, found = Counter(('GET', path, 200) for path in paths), Counter(requests)
+    check(found == expected, f'missing requests: {sorted((expected - found).elements())}; '
+                             f'unexpected or repeated: {sorted((found - expected).elements())}')
 
 
 def check_generation(disk, release):
@@ -468,7 +511,8 @@ def check_started(serial, version):
 
 
 def boot(root, label, active, states, record, release=None, action=None, marker=None, ui=False,
-         build=None, notes=None, click=False, generation=False, demo_probe=True, notes_version=None):
+         build=None, notes=None, click=False, generation=False, demo_probe=True, notes_version=None,
+         fetched=None):
     """Cold boot the shared disk, stop QEMU, then check the disk.
 
     `active` is the generation that must run, `states` its (trial, high, state) reports and
@@ -478,7 +522,8 @@ def boot(root, label, active, states, record, release=None, action=None, marker=
     `generation` means a version 2 disk: Notes gets no seed, so it must come from the signed
     generation `active`, and there is no demo.bin to probe. It must then report `notes_version`,
     or `active` if that is None. `demo_probe=False` likewise skips
-    the probe, for version 1 releases without the demo package.
+    the probe, for version 1 releases without the demo package. `fetched` gives the paths of
+    `release` that must be requested, exactly once each, instead of the usual rules.
     """
     print(f'== {label}', flush=True)
     disk, serial = root / 'disk.raw', root / f'{label}.log'
@@ -549,7 +594,9 @@ def boot(root, label, active, states, record, release=None, action=None, marker=
             bad = [request for request in server.requests if request[0] != 'GET' or request[2] != 200]
             check(not bad, f'unsuccessful requests: {bad}')
             paths = {path for _, path, _ in server.requests}
-            if refused:
+            if fetched is not None:
+                check_requests(server.requests, fetched)
+            elif refused:
                 check('/boot.sig' in paths and paths <= METADATA,
                       f'a refused release must fetch only metadata, got {sorted(paths)}')
             else:
@@ -599,6 +646,48 @@ def run_generation(out):
         after = check_generation(disk, release)
         check(after == before, f'the boot changed the boot record: {before} -> {after}')
     print(f'PASS: signed generation 1 booted offline; Notes version {version} started from it; boot record unchanged')
+
+
+def run_generation_upgrade(out):
+    """Update a version 2 disk from g1 to g2 and roll it back, with Notes data changed on both."""
+    out = out.absolute()
+    source = regular(out / 'disk.raw')
+    inputs = ('package.pub', 'boot.pub')
+    for name in inputs:
+        regular(out / name)
+    first, second = load_generation_pair(out)
+    versions, requests = upgrade_plan(first, second)
+    host_files()
+    with private_copy(source, out, inputs) as root:
+        check_generation(root / 'disk.raw', first)
+
+        def step(label, active, *args, **options):
+            return boot(root, label, active, *args, generation=True, **options)
+
+        def notes(label, active, high, record, click=False):
+            """Start Notes offline. Return its counter card, or (before, after) if click."""
+            return step(label, active, [(0, high, 'ready')], record, marker=PERSISTENT,
+                        notes=label, click=click, notes_version=versions[active])
+
+        empty, saved = notes('01-g1-notes-change', 1, 1, (1, 0, STABLE), click=True)
+        step('02-stage-g2', 1, [(0, 1, 'ready'), (2, 2, 'staged')], (2, 0, PENDING),
+             second, 'boot-update', fetched=requests)
+        step('03-confirm-g2', 2, [(2, 2, 'trial'), (0, 2, 'confirmed')], (2, 1, STABLE))
+        kept, edited = notes('04-g2-notes-change', 2, 2, (2, 1, STABLE), click=True)
+        check(kept == saved, '04-g2-notes-change: the Notes counter saved on g1 changed across the update')
+        check(edited not in (empty, saved), '04-g2-notes-change: the second click did not give a new counter')
+
+        step('05-rollback-to-g1', 2, [(0, 2, 'ready'), (1, 2, 'rollback')], (2, 1, PENDING),
+             action='boot-rollback')
+        step('06-confirm-g1', 1, [(1, 2, 'trial'), (0, 2, 'confirmed')], (2, 0, STABLE))
+        card = notes('07-g1-notes-kept', 1, 2, (2, 0, STABLE))
+        check(card != saved, '07-g1-notes-kept: the rollback brought back the stale Notes counter of g1')
+        check(card == edited, '07-g1-notes-kept: the Notes counter saved on g2 changed across the rollback')
+        step('08-replay-g2', 1, [(0, 2, 'ready'), (0, 2, 'failed')], (2, 0, STABLE),
+             second, 'boot-update', FAILED, fetched=METADATA)
+    print(f'PASS: signed g1 updated to g2 with {len(requests)} requests, only for metadata, {NOTES_PACKAGE} and '
+          f'{CATALOG_PACKAGE}; Notes {versions[1]} and {versions[2]} shared their data both ways across '
+          'update and rollback; replay refused')
 
 
 def run(out, legacy=None):
@@ -708,6 +797,10 @@ def main():
                          help='also preload generation 2 on the disk as the update candidate')
     command = commands.add_parser('run-generation', help='start Notes from the signed generation, on a copy')
     command.add_argument('out', type=Path, metavar='OUTDIR', help='from prepare-generation')
+    command = commands.add_parser('run-generation-upgrade',
+                                  help='update a copy to generation 2 and roll it back, keeping Notes data')
+    command.add_argument('out', type=Path, metavar='OUTDIR',
+                         help='from prepare-generation, without --retain-candidate or a version for pkg-notes')
     args = parser.parse_args()
     if args.command == 'prepare':
         prepare(args.selector, args.desktop, args.out, args.candidate, args.notes)
@@ -717,6 +810,8 @@ def main():
                            args.desktop_fonts, args.app, args.package_version)
     elif args.command == 'run-generation':
         run_generation(args.out)
+    elif args.command == 'run-generation-upgrade':
+        run_generation_upgrade(args.out)
     elif args.command == 'run-legacy':
         run(args.out, args.legacy)
     else:
