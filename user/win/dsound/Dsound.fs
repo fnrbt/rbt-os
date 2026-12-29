@@ -1,8 +1,8 @@
 /// DirectSound mixer, cursors and lock geometry for dsound.dll, without a heap.
 ///
-/// dsound.c owns all storage and serializes every call here except RbtDsFormat. Voice, Span and
-/// Consumed below are byte offsets of its structs, which it checks. Every argument is an int64:
-/// pointers and signed values as such, DWORDs zero-extended.
+/// dsound.c owns all storage and serializes every call here that reads or writes shared state. Voice,
+/// Span, Consumed, Region and Storage below are byte offsets of its structs, which it checks. Every
+/// argument is an int64: pointers and signed values as such, DWORDs zero-extended.
 ///
 /// A voice has two positions, each a frame plus a fraction in 1/48000 frame, so resampling is exact
 /// at any rate. Mix is what has been rendered. Play is what the device has consumed, and only
@@ -62,6 +62,22 @@ let [<Literal>] FromFrame = 0L
 let [<Literal>] FromFresh = 8L
 let [<Literal>] Moved = 16L
 let [<Literal>] Stopped = 24L
+
+// struct Region: one outstanding Lock. Its second part, if any, starts at 0.
+let [<Literal>] RegionNext = 0L
+let [<Literal>] RegionOffset = 8L
+let [<Literal>] FirstBytes = 16L
+let [<Literal>] SecondBytes = 24L
+let [<Literal>] RegionOwner = 32L
+
+// struct Storage
+let [<Literal>] Regions = 8L // The outstanding ones, of all duplicates
+let [<Literal>] Deferred = 16L // May any mark be set?
+let [<Literal>] Staging = 24L
+// A bit for each byte that was unlocked but is not published yet. 0 until two nonempty regions have
+// been outstanding at once: before that no byte is ever deferred, so nothing here uses it.
+let [<Literal>] Marks = 32L
+let [<Literal>] Samples = 48L // In place, unlike the others
 
 let [<Literal>] OutputRate = 48000L
 let [<Literal>] Periods = 4L // As in dsound.c, which checks this and LeadFrames.
@@ -317,28 +333,156 @@ let crossed (consumed: int64) (offset: int64) (align: int64) (size: int64) : int
 
 // --- locks ------------------------------------------------------------------
 
-/// Resolve a Lock into out = { offset, first bytes, second bytes }. Without `wraps` the region is
-/// cut at the end of the buffer. Returns 0 for invalid arguments.
+/// Resolve a Lock into the geometry of `region`. Without `wraps` it is cut at the end of the buffer.
+/// It may be empty. Returns 0 for invalid arguments, and then leaves `region` alone.
 [<UnmanagedCallersOnly(EntryPoint = "RbtDsLock")>]
 let lockRegion (size: int64) (offset: int64) (bytes: int64) (flags: int64) (cursor: int64) (wraps: int64)
-               (out: int64) : int64 =
+               (region: int64) : int64 =
     let at = if (flags &&& 1L) <> 0L then cursor else offset
     let length = if (flags &&& 2L) <> 0L then size else bytes
-    if flags > 3L || at >= size || length = 0L || length > size then 0L
+    if flags > 3L || at >= size || length > size then 0L
     else
         let room = size - at
         let first = if length < room then length else room
-        put out 0L at
-        put out 8L first
-        put out 16L (if wraps <> 0L then length - first else 0L)
+        put region RegionOffset at
+        put region FirstBytes first
+        put region SecondBytes (if wraps <> 0L then length - first else 0L)
         1L
 
+/// The region that an Unlock by `owner` ends: one of exactly these lengths if there is one, otherwise
+/// one that is at least as long. Returns 0 if there is neither.
+[<UnmanagedCallersOnly(EntryPoint = "RbtDsFind")>]
+let findRegion (regions: int64) (owner: int64) (offset: int64) (first: int64) (second: int64) : int64 =
+    let mutable found = 0L
+    let mutable exact = 0L
+    let mutable region = regions
+    while region <> 0L && exact = 0L do
+        let firstRoom = get region FirstBytes
+        let secondRoom = get region SecondBytes
+        if get region RegionOwner = owner && get region RegionOffset = offset
+           && first <= firstRoom && second <= secondRoom then
+            if first = firstRoom && second = secondRoom then
+                found <- region
+                exact <- 1L
+            elif found = 0L then found <- region
+        region <- get region RegionNext
+    found
+
+let private copyBytes (target: int64) (source: int64) (bytes: int64) : unit =
+    let mutable output = target
+    let mutable input = source
+    let mutable left = bytes
+    while left >= 32L do
+        ptrWrite64 output (ptrRead64 input)
+        ptrWrite64 (output + 8L) (ptrRead64 (input + 8L))
+        ptrWrite64 (output + 16L) (ptrRead64 (input + 16L))
+        ptrWrite64 (output + 24L) (ptrRead64 (input + 24L))
+        output <- output + 32L
+        input <- input + 32L
+        left <- left - 32L
+    while left >= 8L do
+        ptrWrite64 output (ptrRead64 input)
+        output <- output + 8L
+        input <- input + 8L
+        left <- left - 8L
+    while left > 0L do
+        ptrWrite8 output (ptrRead8 input)
+        output <- output + 1L
+        input <- input + 1L
+        left <- left - 1L
+
 [<UnmanagedCallersOnly(EntryPoint = "RbtDsCopy")>]
-let copy (target: int64) (source: int64) (bytes: int64) : unit =
-    let mutable i = 0L
-    while i + 8L <= bytes do
-        ptrWrite64 (target + i) (ptrRead64 (source + i))
-        i <- i + 8L
-    while i < bytes do
-        ptrWrite8 (target + i) (ptrRead8 (source + i))
-        i <- i + 1L
+let copy (target: int64) (source: int64) (bytes: int64) : unit = copyBytes target source bytes
+
+/// Where the outstanding regions that contain byte `at` end, or `at` itself if none does.
+let private coveredUntil (regions: int64) (at: int64) : int64 =
+    let mutable last = at
+    let mutable region = regions
+    while region <> 0L do
+        let first = get region RegionOffset
+        let firstEnd = first + get region FirstBytes
+        let secondEnd = get region SecondBytes // This part starts at 0.
+        if first <= at && firstEnd > last then last <- firstEnd
+        if secondEnd > last then last <- secondEnd
+        region <- get region RegionNext
+    last
+
+/// Where the first outstanding region after the uncovered byte `at` starts, but at most `stop`.
+let private freeUntil (regions: int64) (at: int64) (stop: int64) : int64 =
+    let mutable last = stop
+    let mutable region = regions
+    while region <> 0L do
+        let first = get region RegionOffset
+        if first > at && first < last then last <- first
+        region <- get region RegionNext
+    last
+
+/// 1 <<< (at &&& 7)
+let private markOf (at: int64) : int64 =
+    (if (at &&& 1L) <> 0L then 2L else 1L)
+    * (if (at &&& 2L) <> 0L then 4L else 1L)
+    * (if (at &&& 4L) <> 0L then 16L else 1L)
+
+/// Mark bytes as unlocked but not published.
+let private defer (s: int64) (start: int64) (stop: int64) : unit =
+    let marks = get s Marks
+    let mutable at = start
+    while at < stop do
+        let address = marks + (at >>> 3)
+        if (at &&& 7L) = 0L && at + 8L <= stop then
+            ptrWrite8 address 255
+            at <- at + 8L
+        else
+            let marked = int64 (ptrRead8 address) &&& 0xFFL
+            ptrWrite8 address (int (marked ||| markOf at))
+            at <- at + 1L
+    put s Deferred 1L
+
+/// Publish the marked bytes among these, and clear their marks.
+let private publish (s: int64) (start: int64) (stop: int64) : unit =
+    let marks = get s Marks
+    let staging = get s Staging
+    let data = s + Samples
+    let mutable at = start
+    while at < stop do
+        let address = marks + (at >>> 3)
+        let marked = int64 (ptrRead8 address) &&& 0xFFL
+        let whole = (at &&& 7L) = 0L && at + 8L <= stop
+        if whole && marked = 0L then at <- at + 8L
+        elif whole && marked = 255L then
+            ptrWrite64 (data + at) (ptrRead64 (staging + at))
+            ptrWrite8 address 0
+            at <- at + 8L
+        else
+            let mark = markOf at
+            if (marked &&& mark) <> 0L then
+                ptrWrite8 (data + at) (ptrRead8 (staging + at))
+                ptrWrite8 address (int (marked - mark))
+            at <- at + 1L
+
+/// One part of a region that is no longer outstanding, of which the bytes before `written` were
+/// reported as written.
+let private settlePart (s: int64) (start: int64) (written: int64) (stop: int64) : unit =
+    let regions = get s Regions
+    let mutable at = start
+    while at < stop do
+        let covered = coveredUntil regions at
+        let next = if covered > at then covered else freeUntil regions at stop
+        let last = if written < next then written else next
+        if covered > at then
+            if last > at then defer s at last
+        elif get s Deferred = 0L then
+            if last > at then copyBytes (s + Samples + at) (get s Staging + at) (last - at)
+        else
+            if last > at then defer s at last
+            publish s at next
+        at <- next
+
+/// `region` has left the list of outstanding ones. Publish what was written there, now or in earlier
+/// regions, except where another outstanding region lets the application write: those bytes are not
+/// even read, and wait until the last such region ends.
+[<UnmanagedCallersOnly(EntryPoint = "RbtDsSettle")>]
+let settle (s: int64) (region: int64) (first: int64) (second: int64) : unit =
+    let offset = get region RegionOffset
+    settlePart s offset (offset + first) (offset + get region FirstBytes)
+    settlePart s 0L second (get region SecondBytes)

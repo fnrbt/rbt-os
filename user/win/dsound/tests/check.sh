@@ -22,13 +22,21 @@ export TMPDIR=$work ZIG_LOCAL_CACHE_DIR=$work/zig-local ZIG_GLOBAL_CACHE_DIR=$wo
 cd "$(dirname "$0")"
 rbtc=${rbtc:-$PWD/../../../../../rbt-compiler-shared/rbtc/bin/Debug/net10.0/rbtc}
 
-sdk=$(zig env | python3 -c 'import json,sys; print(json.load(sys.stdin)["lib_dir"])')/libc/include
+# As in ../build.sh: Zig's MinGW headers if it is installed, or else the system's.
+if command -v zig >/dev/null; then
+    sdk=$(zig env | python3 -c 'import json,sys; print(json.load(sys.stdin)["lib_dir"])')/libc/include
+    headers=(-isystem "$sdk/x86_64-windows-gnu" -isystem "$sdk/any-windows-any")
+else
+    sdk=/usr/x86_64-w64-mingw32/include
+    [[ -f $sdk/windows.h ]] || { echo "need zig or the MinGW x86_64 headers in $sdk" >&2; exit 2; }
+    headers=(-isystem "$sdk" -Wno-inconsistent-dllimport)
+fi
 # compile SOURCE OBJECT [OPTION...]
 compile() {
     # Freestanding, since there is no CRT: Clang must not turn loops into memset calls.
-    clang --target=x86_64-w64-windows-gnu -ffreestanding -fno-stack-protector -O2 -fms-extensions -fwrapv -std=c23 \
+    clang --target=x86_64-w64-windows-gnu -ffreestanding -fno-stack-protector -O2 -fms-extensions -fwrapv -std=c2x \
         -Wall -Wextra -Werror -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
-        -isystem "$sdk/x86_64-windows-gnu" -isystem "$sdk/any-windows-any" -c "$1" -o "$2" "${@:3}"
+        "${headers[@]}" -c "$1" -o "$2" "${@:3}"
 }
 compile consumer.c "$work/consumer.obj"
 compile bridge.c "$work/bridge.obj"
@@ -46,7 +54,7 @@ lld-link /machine:x64 /subsystem:windows /nodefaultlib /fixed /nxcompat /timesta
     "$work/consumer.obj" "$work/bridge.obj" "$built/obj/dsound-abi.obj" "$built/obj/dsound-fs.obj" \
     "$work"/{winmm,wavein,mci,wave}.obj
 python3 -s -B ../../dinput8/tests/flatten.py "$work/consumer.exe" "$work/consumer.image"
-"${CC:-cc}" -std=gnu23 -O1 -g -fshort-wchar -pthread -Wall -Wextra -Werror -I../../wave/tests/host \
+"${CC:-cc}" -std=gnu2x -O1 -g -fshort-wchar -pthread -Wall -Wextra -Werror -I../../wave/tests/host \
     runner.c ../../wave/tests/host/kernel32.c -o "$work/runner"
 
 status=0

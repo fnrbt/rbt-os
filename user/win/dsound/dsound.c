@@ -56,22 +56,41 @@ int64_t WINAPI RbtDsMix(struct Voice *, int64_t *target, int64_t frames, int64_t
 void WINAPI RbtDsFinish(const int64_t *source, int16_t *target, int64_t frames, int64_t left, int64_t right);
 int64_t WINAPI RbtDsConsume(struct Voice *, int64_t period, struct Consumed *);
 int64_t WINAPI RbtDsCrossed(const struct Consumed *, int64_t offset, int64_t align, int64_t size);
+
+// One outstanding Lock. The second part, if any, starts at 0.
+struct Region {
+    struct Region *next;
+    int64_t offset, first, second;
+    struct Buffer *owner; // NULL in a buffer's own region while that is unused
+};
+
+// Sample memory, shared by duplicates. Every Lock gives pointers into `staging`, which always holds
+// what the application wrote last. The mixer reads only `data`. Unlock copies from the one to the
+// other, but bytes that another outstanding region contains are marked instead, and copied when the
+// last such region ends.
+struct Storage {
+    LONG refs;
+    struct Region *regions;
+    int64_t deferred;
+    BYTE *staging;
+    BYTE *marks; // On the heap from when two nonempty regions first coexist; NULL before.
+    _Alignas(16) BYTE data[];
+};
+_Static_assert(offsetof(struct Region, offset) == 8 && offsetof(struct Region, first) == 16 &&
+               offsetof(struct Region, second) == 24 && offsetof(struct Region, owner) == 32 &&
+               offsetof(struct Storage, regions) == 8 && offsetof(struct Storage, deferred) == 16 &&
+               offsetof(struct Storage, staging) == 24 && offsetof(struct Storage, marks) == 32 &&
+               offsetof(struct Storage, data) == 48, "Dsound.fs lock layouts");
+
 int64_t WINAPI RbtDsLock(int64_t size, int64_t offset, int64_t bytes, int64_t flags, int64_t cursor,
-                         int64_t wraps, int64_t *out);
+                         int64_t wraps, struct Region *);
+struct Region *WINAPI RbtDsFind(struct Region *regions, const struct Buffer *owner, int64_t offset, int64_t first,
+                                int64_t second);
+void WINAPI RbtDsSettle(struct Storage *, const struct Region *, int64_t first, int64_t second);
 void WINAPI RbtDsCopy(void *target, const void *source, int64_t bytes);
 
 typedef IDirectSound8 Sound;
 typedef IDirectSoundBuffer8 Buf;
-
-// Sample memory, shared by duplicates. The application writes to `staging`, which holds valid data
-// only inside a locked region; Unlock copies it to `data`, which is what the mixer reads.
-struct Storage {
-    LONG refs;
-    struct Buffer *locker;
-    int64_t region[3]; // Offset, first bytes, second bytes
-    BYTE *staging;
-    _Alignas(16) BYTE data[];
-};
 
 struct Notify { const IDirectSoundNotifyVtbl *methods; struct Buffer *owner; };
 
@@ -81,6 +100,7 @@ struct Buffer {
     LONG refs;
     struct Buffer *next;
     struct Storage *storage; // NULL in the primary buffer, whose voice has only gains and flags.
+    struct Region region; // For the first lock; more at the same time are on the heap.
     struct Voice voice;
     WAVEFORMATEXTENSIBLE format; // Only the first format_size() bytes are meaningful.
     DWORD flags, bytes;
@@ -384,10 +404,33 @@ static ULONG WINAPI bufferAddRef(Buf *self)
     return (ULONG)refs;
 }
 
+// Lock held. Ends all locks of a buffer that is going away, and returns them. What was written there
+// is not published, but other buffers' bytes that waited for these locks are.
+static struct Region *abandon(struct Buffer *buffer)
+{
+    struct Storage *storage = buffer->storage;
+    struct Region *dropped = NULL;
+    for (struct Region **link = &storage->regions; *link;) {
+        struct Region *region = *link;
+        if (region->owner != buffer) {
+            link = &region->next;
+            continue;
+        }
+        *link = region->next;
+        region->next = dropped;
+        dropped = region;
+    }
+    // Only now, as they may overlap each other. Each publishes what no remaining region contains.
+    for (const struct Region *region = dropped; region; region = region->next) RbtDsSettle(storage, region, 0, 0);
+    if (!storage->regions) storage->deferred = 0; // Every mark was in some outstanding region.
+    return dropped;
+}
+
 static ULONG WINAPI bufferRelease(Buf *self)
 {
     struct Buffer *buffer = bufferOf(self);
     struct Storage *unused = NULL;
+    struct Region *dropped = NULL;
     EnterCriticalSection(&lock);
     const LONG refs = --buffer->refs;
     if (!refs) {
@@ -396,12 +439,18 @@ static ULONG WINAPI bufferRelease(Buf *self)
         *link = buffer->next;
         struct Storage *storage = buffer->storage;
         if (storage) {
-            if (storage->locker == buffer) storage->locker = NULL;
+            dropped = abandon(buffer);
             if (!--storage->refs) unused = storage;
         }
     }
     LeaveCriticalSection(&lock);
     if (!refs) {
+        while (dropped) {
+            struct Region *region = dropped;
+            dropped = region->next;
+            if (region != &buffer->region) release(region);
+        }
+        if (unused) release(unused->marks);
         release(unused);
         release(buffer->positions);
         release(buffer);
@@ -522,6 +571,17 @@ static HRESULT WINAPI getStatus(Buf *self, DWORD *out)
 
 static HRESULT WINAPI bufferInitialize(Buf *, IDirectSound *, const DSBUFFERDESC *) { return DSERR_ALREADYINITIALIZED; }
 
+// Lock held. Would this be the first region to coexist with another one, neither of them empty? The
+// scan ends early: without marks, at most one outstanding region is not empty.
+static BOOL needs_marks(const struct Storage *storage, const struct Region *region)
+{
+    if (storage->marks || !region->first) return FALSE; // `second` is 0 if `first` is.
+    const struct Region *other = storage->regions;
+    while (other && !other->first) other = other->next;
+    return other != NULL;
+}
+
+// Locks may overlap, repeat or be empty, in one buffer and among duplicates. Each needs its own Unlock.
 static HRESULT WINAPI lockBuffer(Buf *self, DWORD offset, DWORD bytes, void **first, DWORD *firstBytes,
                                  void **second, DWORD *secondBytes, DWORD flags)
 {
@@ -534,27 +594,61 @@ static HRESULT WINAPI lockBuffer(Buf *self, DWORD offset, DWORD bytes, void **fi
     if (!first || !firstBytes || (second && !secondBytes)) return DSERR_INVALIDPARAM;
     if (!storage) return DSERR_PRIOLEVELNEEDED; // DSSCL_WRITEPRIMARY is never granted.
 
-    HRESULT hr = DS_OK;
-    int64_t region[3];
+    HRESULT hr;
+    struct Region *region, *spare = NULL;
+    BYTE *marks = NULL;
     EnterCriticalSection(&lock);
-    if (buffer->lost) hr = DSERR_BUFFERLOST;
-    else if (storage->locker) hr = DSERR_INVALIDCALL;
-    else if (!RbtDsLock(buffer->bytes, offset, bytes, flags, RbtDsWriteCursor(&buffer->voice), second != NULL, region))
-        hr = DSERR_INVALIDPARAM;
-    else {
-        storage->locker = buffer;
-        for (int i = 0; i < 3; ++i) storage->region[i] = region[i];
-        RbtDsCopy(storage->staging + region[0], storage->data + region[0], region[1]);
-        RbtDsCopy(storage->staging, storage->data, region[2]);
-        *first = storage->staging + region[0];
-        *firstBytes = (DWORD)region[1];
-        if (region[2]) {
+    for (;;) {
+        region = buffer->region.owner ? spare : &buffer->region;
+        if (region) {
+            hr = DS_OK;
+            if (buffer->lost) hr = DSERR_BUFFERLOST;
+            else if (!RbtDsLock(buffer->bytes, offset, bytes, flags,
+                                flags & DSBLOCK_FROMWRITECURSOR ? RbtDsWriteCursor(&buffer->voice) : 0,
+                                second != NULL, region))
+                hr = DSERR_INVALIDPARAM;
+            if (hr != DS_OK || marks || !needs_marks(storage, region)) break;
+        }
+        // Do not make the mixer wait for the heap. Anything may change meanwhile, so start over. Each of
+        // the two is allocated at most once here.
+        LeaveCriticalSection(&lock);
+        if (region) marks = allocate((buffer->bytes + 7) / 8);
+        else spare = allocate(sizeof *spare);
+        if (region ? !marks : !spare) {
+            release(marks);
+            release(spare);
+            return DSERR_OUTOFMEMORY;
+        }
+        EnterCriticalSection(&lock);
+    }
+    if (hr == DS_OK) {
+        if (marks && !storage->marks) { // Otherwise another thread was first.
+            storage->marks = marks;
+            marks = NULL;
+        }
+        region->owner = buffer;
+        region->next = storage->regions;
+        storage->regions = region;
+        if (region == spare) spare = NULL;
+        *first = storage->staging + region->offset;
+        *firstBytes = (DWORD)region->first;
+        if (region->second) {
             *second = storage->staging;
-            *secondBytes = (DWORD)region[2];
+            *secondBytes = (DWORD)region->second;
         }
     }
     LeaveCriticalSection(&lock);
+    release(marks);
+    release(spare);
     return hr;
+}
+
+// Lock held.
+static BOOL has_region(const struct Buffer *buffer)
+{
+    const struct Region *region = buffer->storage->regions;
+    while (region && region->owner != buffer) region = region->next;
+    return region != NULL;
 }
 
 // Commits even if the buffer was lost meanwhile: its memory was not.
@@ -564,16 +658,23 @@ static HRESULT WINAPI unlockBuffer(Buf *self, void *first, DWORD firstBytes, voi
     struct Storage *storage = buffer->storage;
     if (!storage) return DSERR_PRIOLEVELNEEDED;
     HRESULT hr = DS_OK;
+    struct Region *region = NULL, *unused = NULL;
+    const int64_t offset = (int64_t)((uintptr_t)first - (uintptr_t)storage->staging);
     EnterCriticalSection(&lock);
-    if (storage->locker != buffer) hr = DSERR_INVALIDCALL;
-    else if (first != storage->staging + storage->region[0] || firstBytes > storage->region[1] ||
-             secondBytes > storage->region[2] || (secondBytes && second != storage->staging)) hr = DSERR_INVALIDPARAM;
+    if (!secondBytes || second == storage->staging)
+        region = RbtDsFind(storage->regions, buffer, offset, firstBytes, secondBytes);
+    if (!region) hr = has_region(buffer) ? DSERR_INVALIDPARAM : DSERR_INVALIDCALL;
     else {
-        RbtDsCopy(storage->data + storage->region[0], first, firstBytes);
-        RbtDsCopy(storage->data, storage->staging, secondBytes);
-        storage->locker = NULL;
+        struct Region **link = &storage->regions;
+        while (*link != region) link = &(*link)->next;
+        *link = region->next;
+        RbtDsSettle(storage, region, firstBytes, secondBytes);
+        if (!storage->regions) storage->deferred = 0; // Every mark was in some outstanding region.
+        if (region == &buffer->region) region->owner = NULL;
+        else unused = region;
     }
     LeaveCriticalSection(&lock);
+    release(unused);
     return hr;
 }
 
@@ -719,7 +820,8 @@ static HRESULT WINAPI notifyQuery(IDirectSoundNotify *self, REFIID iid, void **o
 static ULONG WINAPI notifyAddRef(IDirectSoundNotify *self) { return bufferAddRef((Buf *)ownerOf(self)); }
 static ULONG WINAPI notifyRelease(IDirectSoundNotify *self) { return bufferRelease((Buf *)ownerOf(self)); }
 
-// Replaces all earlier positions. The events still belong to the application.
+// Replaces all earlier positions at once, even while playing: from then on only the new events are
+// signaled. The events still belong to the application.
 static HRESULT WINAPI setPositions(IDirectSoundNotify *self, DWORD count, const DSBPOSITIONNOTIFY *positions)
 {
     struct Buffer *buffer = ownerOf(self);
@@ -737,16 +839,12 @@ static HRESULT WINAPI setPositions(IDirectSoundNotify *self, DWORD count, const 
             return DSERR_INVALIDPARAM;
         }
     EnterCriticalSection(&lock);
-    const BOOL playing = buffer->voice.playing != 0;
-    if (!playing) {
-        DSBPOSITIONNOTIFY *old = buffer->positions;
-        buffer->positions = copy;
-        buffer->positionCount = count;
-        copy = old;
-    }
+    DSBPOSITIONNOTIFY *old = buffer->positions;
+    buffer->positions = copy;
+    buffer->positionCount = count;
     LeaveCriticalSection(&lock);
-    release(copy); // Whichever array is not in use
-    return playing ? DSERR_INVALIDCALL : DS_OK;
+    release(old);
+    return DS_OK;
 }
 
 static const IDirectSoundNotifyVtbl notifyMethods = {
@@ -837,8 +935,8 @@ static HRESULT create_secondary(const DSBUFFERDESC *desc, IDirectSoundBuffer **o
     }
     storage->refs = 1;
     storage->staging = storage->data + bytes;
-    if (format->wBitsPerSample == 8)
-        for (DWORD i = 0; i < bytes; ++i) storage->data[i] = 0x80;
+    if (format->wBitsPerSample == 8) // Silence, in both `data` and `staging`
+        for (DWORD i = 0; i < bytes * 2; ++i) storage->data[i] = 0x80;
     buffer->storage = storage;
     struct Voice *voice = &buffer->voice;
     voice->data = storage->data;
