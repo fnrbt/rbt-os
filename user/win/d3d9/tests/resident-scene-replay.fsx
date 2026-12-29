@@ -30,6 +30,9 @@
 // presents for the teardown), its route, wire bytes, present ID (0 unless the request itself
 // presents), grant and readback bytes, and its commands in order. "Name*3" is a run of three, and "WriteBuffer(96)" writes a grant of 96 bytes. It holds
 // no contents, and is written outside the time that software_replay_us measures.
+// It also writes frames.bin there, the input of scripts/d3d_diff/Replay.fsx: each accepted
+// request as a little-endian uint32 length and the whole frame, grants included, without
+// the pipe's read length.
 #load "../../../../../rbt-gpu/src/Core/Ir.fs" "../../../../../rbt-gpu/src/Core/IrBinary.fs" "../../../../../rbt-gpu/src/Core/Device.fs"
 #load "../../../../../rbt-gpu/src/Frontends/DxbcFormat.fs" "../../../../../rbt-gpu/src/Frontends/DxbcAlu.fs" "../../../../../rbt-gpu/src/Frontends/DxbcReader.fs"
 #load "../../../../../rbt-gpu/src/Frontends/D3D9Format.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Alu.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Reader.fs"
@@ -122,9 +125,15 @@ let describe (batch: Protocol.Batch) (commands: Protocol.Command[]) =
             start <- i
     String.Join(" ", runs)
 
+let tracing = Environment.GetEnvironmentVariable "RESIDENT_TRACE" = "1"
+
+/// The file of whole frames, or null unless RESIDENT_TRACE is 1.
+let openFrames () : BinaryWriter =
+    if tracing then new BinaryWriter(File.Create "frames.bin") else null
+
 /// The trace file, or null unless RESIDENT_TRACE is 1.
 let openTrace () : StreamWriter =
-    if Environment.GetEnvironmentVariable "RESIDENT_TRACE" = "1" then
+    if tracing then
         let trace = new StreamWriter("resident-trace.tsv")
         trace.WriteLine "serial\tpresent\troute\twire_bytes\tpresent_id\tgrant_bytes\tread_bytes\tcommands"
         trace
@@ -161,6 +170,7 @@ let matches index (expected: byte[]) (actual: byte[]) =
 let serve (timing: bool) (session: Service.Session) (requests: Stream) (replies: Stream) (present: int -> byte[] -> unit) : int =
     let expected = if timing then TimingPresents else Presents
     use trace = openTrace ()
+    use frames = openFrames ()
     let mutable serial = 0UL
     let mutable presents = 0
     let mutable cost = Cost()
@@ -192,7 +202,9 @@ let serve (timing: bool) (session: Service.Session) (requests: Stream) (replies:
         let ticks = Stopwatch.GetTimestamp() - started
         let struct (output, width, height) = unwrap label result
         cost.Add(frame, batch, commands, isAsync, int wanted, ticks)
-        if not (isNull trace) then
+        if tracing then
+            frames.Write length
+            frames.Write frame
             let grantBytes = batch.Grants |> Array.sumBy (fun grant -> int64 grant.Length)
             trace.WriteLine(sprintf "%d\t%d\t%s\t%d\t%d\t%d\t%d\t%s" serial presents (if isAsync then "async" else "sync")
                                 frame.Length presentId grantBytes wanted (describe batch commands))

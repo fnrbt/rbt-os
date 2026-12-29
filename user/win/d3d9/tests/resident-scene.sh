@@ -4,7 +4,9 @@
 # blit-submit.c in place of rbt_submit_desktop.c; resident-scene-replay.fsx executes its
 # frames on the software renderer and checks each presented image against the reference.
 #   WINE=/absolute/wine WINEPREFIX=/absolute/private/directory \
-#       xvfb-run -a bash resident-scene.sh /absolute/new/directory [--timing /absolute/guest.exe]
+#       xvfb-run -a bash resident-scene.sh /absolute/new/directory \
+#           [--hazards | --timing /absolute/guest.exe]
+# --hazards runs resident-scene-hazards.c instead, with the same checks as the default.
 # --timing checks the 9 unkeyed frames instead. Ours then runs an exact copy of guest.exe, an
 # already built SCENE_TIMING guest. As that reads back only its first frame, the reference is
 # the same source linked with scripts/d3d_apps/reference.c, which saves every presented image.
@@ -16,7 +18,7 @@
 #   engine/     0.bgra 1.bgra 2.bgra, d3d9.dll, replay.log, present-0.bgra to present-2.bgra
 # With --timing, reference/ has 0.bgra to 8.bgra and index.tsv, and engine/ has only the
 # present-0.bgra to present-8.bgra of the replay. RESIDENT_TRACE=1 adds
-# engine/resident-trace.tsv, which resident-scene-replay.fsx describes.
+# engine/resident-trace.tsv and engine/frames.bin, which resident-scene-replay.fsx describes.
 #
 # RBTC overrides the F# compiler: a command name or a path. RBT_GPU, an absolute path,
 # overrides the rbt-gpu checkout beside this repository. D3D9_SOURCE, an absolute path,
@@ -27,9 +29,11 @@
 set -euo pipefail
 usage() { echo "resident-scene.sh: $*" >&2; exit 2; }
 fail() { echo "resident-scene.sh: $*" >&2; exit 1; }
-[[ ${1:-} == /* && ( $# == 1 || ( $# == 3 && $2 == --timing && $3 == /* ) ) ]] ||
-    usage 'takes the absolute path of a new output directory, then optionally --timing ABSOLUTE_GUEST_EXE'
+[[ ${1:-} == /* && ( $# == 1 || ( $# == 2 && $2 == --hazards ) || ( $# == 3 && $2 == --timing && $3 == /* ) ) ]] ||
+    usage 'takes the absolute path of a new output directory, then optionally --hazards or --timing ABSOLUTE_GUEST_EXE'
 out=$1
+fixture=resident-scene.c
+[[ ${2:-} != --hazards ]] || fixture=resident-scene-hazards.c
 guest=${3:-}
 frames=3
 [[ -z $guest ]] || frames=9
@@ -40,6 +44,7 @@ frames=3
 [[ ! $WINEPREFIX -ef ${HOME:-}/.wine ]] || usage 'WINEPREFIX must not be the default prefix'
 [[ -n ${DISPLAY:-} ]] || usage 'DISPLAY is not set'
 here=$(cd "$(dirname "$0")" && pwd)
+[[ -f $here/$fixture ]] || usage "$here/$fixture is missing"
 root=$(cd "$here/../../../.." && pwd)
 d3d9=${D3D9_SOURCE:-$(dirname "$here")}
 [[ $d3d9 == /* && -f $d3d9/d3d9.c && -f $d3d9/../win_protocol.h && -f $d3d9/../../gpu-worker/Dxbc.fs ]] ||
@@ -85,7 +90,7 @@ if [[ -n $guest ]]; then
     inputs+=("$work/reference.obj" "${library[msvcrt]}")
 fi
 "${cc[@]}" -DFIXTURE_GUEST -include "$here/guest.h" "${scene[@]}" \
-    -c "$here/resident-scene.c" -o "$work/resident-scene.obj"
+    -c "$here/$fixture" -o "$work/resident-scene.obj"
 "${link[@]}" /subsystem:console /entry:PipelineMain /out:"$out/reference/resident-scene.exe" "${inputs[@]}"
 cp "${guest:-$out/reference/resident-scene.exe}" "$out/engine/resident-scene.exe"
 
@@ -124,7 +129,7 @@ run() {
     if [[ -n $code && $status != 124 && $status != 137 ]]; then
         echo "resident-scene.sh: if the program exited with $code, the failed line is one of:" >&2
         awk -v code="$code" 'FNR % 256 == code && NF { print FILENAME ":" FNR ": " $0 }' \
-            "$here/resident-scene.c" "$here/guest.h" >&2
+            "$here/$fixture" "$here/guest.h" >&2
     fi
     fail "$name: failed with status $status (124 or 137: timeout); see $log"
 }
@@ -169,7 +174,7 @@ for index in range(frames):
 if len(images) != frames:
     sys.exit("resident-scene.sh: the reference frames are not all different")
 EOF
-echo 'PASS: resident-scene.c with builtin d3d9.dll'
+echo "PASS: $fixture with builtin d3d9.dll"
 
 run engine replay.log env "WINEDLLOVERRIDES=d3d9,*d3d9=n;mscoree,mshtml=" WINEDEBUG=-all \
     dotnet fsi --quiet --nologo "$stage/win/d3d9/tests/resident-scene-replay.fsx" \
@@ -183,4 +188,4 @@ if [[ -z $guest ]]; then
     done
     [[ -z $different ]] || fail "readback differs from the reference in frames:$different"
 fi
-echo "PASS: resident-scene.c with our d3d9.dll; evidence in $out"
+echo "PASS: $fixture with our d3d9.dll; evidence in $out"
