@@ -1,5 +1,9 @@
 // Texture and sampler batches for the renderer. Included at the end of textures.c, after
 // textures.h has declared D3d9NextHandle and D3d9Send.
+//
+// With the engine, every operation starts with D3d9FlushDraws: draws that the application
+// issued earlier must come first, and so must the handles that they create. No draw can be
+// queued before the operation ends, so once is enough.
 #include "texture-upload.h"
 
 // Command templates encoded by the renderer's own codec at build time.
@@ -135,6 +139,10 @@ HRESULT TxUpload(UINT64 *texture, UINT64 *view, UINT width, UINT height, D3DFORM
     const UINT rowBytes = width * 4;
     const UINT bytes = rowBytes * height;
     const BOOL direct = data && bytes <= TxPayloadBytes;
+#ifdef D3D9_ENGINE
+    const HRESULT flushed = D3d9FlushDraws();
+    if (FAILED(flushed)) return flushed;
+#endif
     // The renderer requires new handles to increase in the order of their commands.
     const UINT64 newTexture = D3d9NextHandle();
     const UINT64 newView = D3d9NextHandle();
@@ -178,6 +186,10 @@ HRESULT TxSrgbView(UINT64 texture, BOOL colorTarget, UINT64 *view)
     if (!view) return D3DERR_INVALIDCALL;
     *view = 0;
     if (!texture) return D3DERR_INVALIDCALL;
+#ifdef D3D9_ENGINE
+    const HRESULT flushed = D3d9FlushDraws();
+    if (FAILED(flushed)) return flushed;
+#endif
     const UINT64 created = D3d9NextHandle();
     txBegin(FALSE);
     if (colorTarget) TX_EMIT(TxCreateTargetSrgbView, created, texture);
@@ -198,6 +210,10 @@ HRESULT TxSampler(UINT64 *sampler, DWORD u, DWORD v, DWORD w, DWORD mag, DWORD m
     if (u - 1 >= sizeof TxAddressTags || v - 1 >= sizeof TxAddressTags || w - 1 >= sizeof TxAddressTags ||
         mag - 1 >= sizeof TxFilterTags || min - 1 >= sizeof TxFilterTags || mip - 1 >= sizeof TxFilterTags)
         return D3DERR_INVALIDCALL;
+#ifdef D3D9_ENGINE
+    const HRESULT flushed = D3d9FlushDraws();
+    if (FAILED(flushed)) return flushed;
+#endif
     const UINT64 created = D3d9NextHandle();
     txBegin(FALSE);
     TX_EMIT(TxCreateSampler, created, TxAddressTags[u - 1], TxAddressTags[v - 1], TxAddressTags[w - 1],
@@ -211,12 +227,21 @@ HRESULT TxSampler(UINT64 *sampler, DWORD u, DWORD v, DWORD w, DWORD mag, DWORD m
 void TxDestroy(UINT64 texture, UINT64 view, UINT64 srgbView, UINT64 sampler)
 {
     if (!texture && !view && !srgbView && !sampler) return;
+#ifdef D3D9_ENGINE
+    // Queued draws may use these. If they fail, the device is lost and nothing uses them any
+    // more, but they still exist.
+    (void)D3d9FlushDraws();
+#endif
     txBegin(FALSE);
     if (srgbView) TX_EMIT(TxDestroyView, srgbView);
     if (view) TX_EMIT(TxDestroyView, view);
     if (texture) TX_EMIT(TxDestroyTexture, texture);
     if (sampler) TX_EMIT(TxDestroySampler, sampler);
+#ifdef D3D9_ENGINE
+    if (FAILED(txSend(0))) D3d9Lose();
+#else
     (void)txSend(0);
+#endif
 }
 
 #ifdef D3D9_ENGINE
@@ -224,9 +249,12 @@ _Static_assert(sizeof TxHeaderBytes + sizeof TxReadRowsBytes <= TxCommandBytes &
                sizeof TxHeaderBytes + sizeof TxCopyTextureBytes <= TxCommandBytes,
                "pixel batches fit their command space");
 
-// Create a staging buffer for as many rows as fit a chunk, at most height.
+// Start to read or write pixels: flush, then create a staging buffer for as many rows as fit a
+// chunk, at most height.
 static HRESULT txCreateStaging(UINT rowBytes, UINT height, UINT64 *staging, UINT *chunk)
 {
+    const HRESULT flushed = D3d9FlushDraws();
+    if (FAILED(flushed)) return flushed;
     const UINT most = TxPayloadBytes / rowBytes;
     *chunk = height < most ? height : most;
     *staging = D3d9NextHandle();
@@ -279,6 +307,8 @@ HRESULT TxWritePixels(UINT64 texture, UINT x, UINT y, UINT width, UINT height, c
 
 HRESULT TxCopyTarget(UINT64 src, UINT64 dst, UINT width, UINT height)
 {
+    const HRESULT flushed = D3d9FlushDraws();
+    if (FAILED(flushed)) return flushed;
     const UINT64 commandBuffer = D3d9NextHandle();
     txBegin(FALSE);
     TX_EMIT(TxCopyTexture, src, dst, width, height, commandBuffer);

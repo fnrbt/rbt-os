@@ -9,6 +9,13 @@ HRESULT D3d9Send(const UINT *data, UINT byteCount);
 #ifdef D3D9_ENGINE
 // Submit an envelope that reads back outputBytes bytes, and wait for them.
 HRESULT D3d9Read(const UINT *data, UINT byteCount, void *output, UINT outputBytes);
+// Submit the draws that the engine has queued. Call this before D3d9NextHandle, since the
+// renderer must see their handles before any newer ones, and before anything that queued draws
+// must precede: D3d9Send and D3d9Read do not flush. Fails if the device is lost, which a failed
+// flush makes it.
+HRESULT D3d9FlushDraws(void);
+// Report a failure that cannot be returned: the device is lost until it is reset.
+void D3d9Lose(void);
 #endif
 // Called when a resource gains its first external reference (TRUE) or loses its
 // last (FALSE). Dropping the last device reference may call TexShutdown.
@@ -50,12 +57,27 @@ HRESULT TexColorFormat(D3DFORMAT *format);
 HRESULT TexReadSampler(DWORD stage, D3DSAMPLERSTATETYPE key, DWORD *out);
 
 // What a draw samples at a stage, uploading it first if it changed. Both outputs
-// are 0 if nothing is bound. The handles stay valid until TexFrameDone. Returns
+// are 0 if nothing is bound. The handles stay valid until TexFrameDone, and for draws that the
+// engine has queued by then until it flushes them. An upload flushes earlier draws. Returns
 // D3DERR_OUTOFVIDEOMEMORY when a frame uses too many: finish it and try again.
 HRESULT TexPrepare(UINT stage, UINT64 *view, UINT64 *sampler);
 HRESULT TexPrepareSubresource(UINT stage, UINT face, UINT mip, UINT64 *view, UINT64 *sampler);
+#ifdef D3D9_ENGINE
+// Bytes that Gpu/1 leaves for the one buffer that holds the vertices, indices and uniforms of a
+// run of compatible draws, or 0 if the run cannot fit. Always a multiple of the 4096-byte page.
+// Call this before the draw, after TexPrepare has succeeded for every stage in samplerMask (bit n
+// is stage n; bits from 16 up give 0), with the bindings and LODs unchanged since. attachments
+// counts the active color and depth targets.
+//
+// Gpu/1 allows 16 resources: the attachments, the buffer and each distinct texture, whatever its
+// views. It also allows 64 MiB of page-rounded uploads. Each texture is assumed to need its
+// selected level as RGBA8, even if already uploaded; render targets need no upload. Unbound
+// stages share one 1x1 black texture, of one page. This has no side effects.
+UINT TexDrawBudget(UINT samplerMask, UINT attachments);
+#endif
 
-// The queued frame has been consumed (or dropped): destroy what only it still used.
+// The current operation has taken its handles (or failed): destroy what only it still used,
+// after flushing the engine's queued draws. Failures lose the device.
 void TexFrameDone(void);
 
 // For CheckDeviceFormat. Reports D3DFMT_D24S8 as a depth-stencil surface: stencil can be

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Build the desktop split's asynchronous service proofs:
+# Build the desktop split's service, preemption and cancellation proofs:
 #   REACTOS_MODULE_CACHE=CACHE async_probe.sh ABSOLUTE_OUT
 # Leaves asyncproof and asynccancel in ABSOLUTE_OUT, each as an .exe and its .json
 # package manifest. Run each in its own instance, with --desktop and
-#   RBT_NT_SPLIT=1 RBT_NT_ASYNC=1 RBT_NT_PACKAGE=ABSOLUTE_OUT/NAME.json
+#   RBT_NT_SPLIT=1 RBT_NT_PACKAGE=ABSOLUTE_OUT/NAME.json
+# asyncproof does not need RBT_NT_ASYNC: it must pass with the flag and without.
+# asynccancel is for RBT_NT_ASYNC=1 only.
 # A package's desktop exits with its program, so the host worker retires and
 # prints its [SUPERVISION] park/wake stats; RBT_NT_APP would leave it running.
 # async_probe.c says what the log must show; the executive has to end
@@ -45,6 +47,8 @@ die() {
 # manifest, $stage/NAME.json.
 build() {
     local name=$1 headers=$stage/$1.headers fixups symbol dlls
+    local symbols=(NtQuerySystemTime DbgPrint ExitProcess Sleep)
+    if [[ $name == asyncproof ]]; then symbols+=(CreateThread WaitForSingleObject CloseHandle); fi
     shift
     x86_64-w64-mingw32-gcc -std=gnu11 -ffreestanding -fno-stack-protector -O2 -Wall -Wextra -Werror "$@" \
         -I "$stage" -c "$here/async_probe.c" -o "$stage/$name.o"
@@ -54,14 +58,14 @@ build() {
         -o "$stage/$name.exe" "$stage/$name.o" "$lib/libntdll.a" "$lib/libkernel32.a"
 
     x86_64-w64-mingw32-objdump -p "$stage/$name.exe" > "$headers"
-    # At least the stage table's four pointers; the linker may add its own. The
+    # Each stage table has at least four pointers; the linker may add its own. The
     # guest checks the relocated table itself.
     fixups=$(grep -c 'DIR64' "$headers" || true)
     if ((fixups < 4)) || grep -q 'relocations stripped' "$headers"; then
         die "$name.exe: $fixups DIR64 relocations, need at least 4 in a relocatable image"
     fi
     grep -q 'DYNAMIC_BASE' "$headers" || die "$name.exe: not marked relocatable"
-    for symbol in NtQuerySystemTime DbgPrint ExitProcess Sleep; do
+    for symbol in "${symbols[@]}"; do
         grep -Eq "[[:space:]]$symbol\$" "$headers" || die "$name.exe: does not import $symbol"
     done
     dlls=$(awk '/DLL Name:/ { print tolower($3) }' "$headers" | sort | tr '\n' ' ')

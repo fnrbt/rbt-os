@@ -11,6 +11,9 @@
 ULONG D3d9DeviceRef(BOOL add);
 IDirect3DDevice9 *D3d9Device(void);
 int64_t D3d9State(void);
+// Submit the queued draws and wait for all submitted ones. Fails if any of them did, or if the
+// device is lost.
+HRESULT D3d9Drain(void);
 
 // --- device methods -----------------------------------------------------------
 
@@ -56,11 +59,14 @@ D3D9_PROGRAM_DEVICE_METHODS(D3D9_PROGRAM_PROTOTYPE)
 struct ProgramPacket {
     uint64_t vs, vsBytes, ps, psBytes; // Whole token streams, from version to END
     uint64_t vsConstants, psConstants; // float[256][4] and float[224][4]
-    uint64_t vertices, vertexBytes, vertexCount; // A triangle list of float4[inputCount]
+    uint64_t vertices, vertexBytes, vertexCount; // float4[inputCount] each; a triangle list without indices
     uint64_t inputCount, inputLocations; // uint32_t[inputCount]: ascending v registers
     uint64_t samplerMask; // Samplers that the pixel shader declares
     uint64_t vsConstantUsed, psConstantUsed; // Reads a c register that it does not define
     uint64_t colorMask; // Color outputs that the pixel shader writes: 1 for oC0, 3 for oC0 and oC1
+    // uint32_t[indexCount]: a triangle list of indices below vertexCount, or both 0. With
+    // indices, vertexCount can be anything from 1. indexCount vertices would fit 1 MiB.
+    uint64_t indices, indexCount;
 };
 
 // Unbind shaders, declaration and streams 1 to 15, and zero the constants.

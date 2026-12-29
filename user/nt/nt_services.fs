@@ -94,11 +94,23 @@ type DesktopDisk = {
     Flush: unit -> bool
 }
 
+// A window is one installation read of up to 64 sectors into the stage, handed
+// out in order through the one-page exchange, 8 sectors at a time.
+let private desktopWindowSectors = 64
+let private desktopPageSectors = 8
+
 // Installation media keeps only its read capability; there is no write or
-// flush here for a request to reach.
+// flush here for a request to reach. The Window fields describe the part of
+// the last window not yet handed out; WindowLeft is zero if there is none.
+// Copies of an environment share this record, so they share its state too.
 type DesktopInstall = private {
     InstallCapacity: int64
-    InstallRead: int64 -> BufH -> bool
+    InstallRead: int64 -> int -> BufH -> bool // first sector, count, stage
+    InstallLive: unit -> bool                 // may staged data be handed out?
+    mutable WindowStage: BufH
+    mutable WindowNext: int64                 // installation LBA
+    mutable WindowAt: int                     // sector within the stage
+    mutable WindowLeft: int
 }
 
 // The legacy hive and profile slices exist only to be migrated from. Like the
@@ -115,7 +127,8 @@ type DesktopEnvironment = private {
     Install: DesktopInstall option
     Vfs: NtVfsBridge.NtVfsSession option
     Stage: BufH
-    Buffer: KPtr
+    Buffer: KPtr      // null unless a usable stage is bound
+    StageSectors: int // whole sectors in the bound stage
 }
 
 let private desktopLegacy (disk: DesktopDisk) : DesktopLegacy =
@@ -128,20 +141,36 @@ let desktopEnvironment (disk: DesktopDisk option) (hive: DesktopDisk option) : D
         | Some source -> Some (desktopLegacy source)
         | None -> None
     { Disk = disk; Hive = legacy; Profile = None; Install = None
-      Vfs = None; Stage = 0<bufh>; Buffer = kptrNull }
+      Vfs = None; Stage = 0<bufh>; Buffer = kptrNull; StageSectors = 0 }
+
+let private desktopWindowDrop (media: DesktopInstall) : unit =
+    media.WindowStage <- 0<bufh>
+    media.WindowNext <- 0L
+    media.WindowAt <- 0
+    media.WindowLeft <- 0
+
+/// Forget any installation window still being handed out. Call this between
+/// engines, so that one never continues a read started by another.
+let desktopDiskReset (env: DesktopEnvironment) : unit =
+    match env.Install with
+    | Some media -> desktopWindowDrop media
+    | None -> ()
 
 /// Attach the optional private media. A slice outside its size limit is
-/// treated as absent. Both slices lose their write and flush here.
+/// treated as absent. The profile loses its write and flush here; the
+/// installation never had them.
 let desktopAttachMedia (env: DesktopEnvironment) (profile: DesktopDisk option)
-                       (install: DesktopDisk option) : DesktopEnvironment =
+                       (install: DesktopInstall option) : DesktopEnvironment =
+    desktopDiskReset env
     let legacy =
         match profile with
         | Some disk when NtVfsBridge.profileCapacityOk disk.Capacity -> Some (desktopLegacy disk)
         | _ -> None
     let readable =
         match install with
-        | Some disk when NtVfsBridge.installCapacityOk disk.Capacity ->
-            Some { InstallCapacity = disk.Capacity; InstallRead = disk.ReadSector }
+        | Some media when NtVfsBridge.installCapacityOk media.InstallCapacity ->
+            desktopWindowDrop media
+            Some media
         | _ -> None
     { env with Profile = legacy; Install = readable }
 
@@ -169,6 +198,23 @@ let desktopBlockSlice port first count =
                ReadSector = transfer HV_DISK_READ
                WriteSector = transfer HV_DISK_WRITE
                Flush = fun () -> hvDiskIo port HV_DISK_FLUSH 0L 0 0 }
+
+/// A read-only installation slice. Each read is exactly one provider request
+/// for 1..64 sectors, into a contiguous stage that can hold all of them.
+let desktopInstallSlice port first count : DesktopInstall option =
+    if first < 0L || count <= 0L || count > hvDiskCapacity port - first then None
+    else
+        let read (lba: int64) (sectors: int) (stage: BufH) =
+            let raw = bufRaw stage
+            sectors >= 1 && sectors <= desktopWindowSectors &&
+            // Subtracting from the positive count cannot overflow.
+            lba >= 0L && lba <= count - int64 sectors &&
+            raw <> 0 && bufIsContig raw = 1 && bufLen raw >= sectors * int HV_DISK_SECTOR &&
+            hvDiskIo port HV_DISK_READ (first + lba) sectors raw
+        Some { InstallCapacity = count
+               InstallRead = read
+               InstallLive = fun () -> hvDiskWindowLive port
+               WindowStage = 0<bufh>; WindowNext = 0L; WindowAt = 0; WindowLeft = 0 }
 
 // Adapt 4 KiB block callbacks (e.g. a BlockLease grant) to a 512-byte DesktopDisk.
 let desktopDiskFromBlocks
@@ -225,24 +271,112 @@ let desktopDiskFromBlockGrant (grant: BlockLease.SessionGrant) : DesktopDisk =
         | BlockLease.Err _ -> false
     desktopDiskFromBlocks blocks read4k write4k flush4k
 
+let private desktopStageUsable (stage: int) : bool =
+    stage <> 0 && bufIsContig stage = 1 && bufLen stage >= int HV_DISK_SECTOR &&
+    not (kIsNull (bufAddrPtr stage))
+
+// Zero if no contiguous buffer of this size is available.
+let private desktopStageTry (bytes: int) : int =
+    let stage = bufAllocTry bytes
+    if desktopStageUsable stage then stage
+    else
+        if stage <> 0 then bufRelease stage
+        0
+
+/// Allocate a stage for a desktop with installation media: a whole window if
+/// possible, else one page, which offers only the 1..8 sector reads. Zero if
+/// neither is available. The caller owns the result, and must keep it until
+/// the disk provider has retired.
+let desktopMediaStage () : int =
+    let window = desktopStageTry (desktopWindowSectors * int HV_DISK_SECTOR)
+    if window <> 0 then window
+    else desktopStageTry (desktopPageSectors * int HV_DISK_SECTOR)
+
 // The bound caller owns and retains this contiguous sector staging buffer.
 // Only its grant, never the NT exchange frame, goes to the disk provider.
+// Without at least one contiguous sector nothing is bound, so all I/O fails.
 let desktopDiskBind (env: DesktopEnvironment) (stage: int) : DesktopEnvironment =
-    let handle = bufH stage
-    { env with Stage = handle; Buffer = bufAddrK handle }
+    desktopDiskReset env
+    if desktopStageUsable stage then
+        let handle = bufH stage
+        { env with Stage = handle; Buffer = bufAddrK handle
+                   StageSectors = bufLen stage / int HV_DISK_SECTOR }
+    else { env with Stage = 0<bufh>; Buffer = kptrNull; StageSectors = 0 }
 
-// Read contiguous installation sectors into the one-page exchange frame.
-// Fetch the shared LBA once, before the first sector overwrites it.
+// Copy staged sectors to the start of the one-page exchange frame.
+let private desktopStageCopy (env: DesktopEnvironment) (exchange: KPtr) (at: int) (count: int) : unit =
+    kCopy exchange (kAdd env.Buffer (at * HV_DISK_SECTOR)) (count * HV_DISK_SECTOR)
+
+// Whether windows can be offered: only on a whole-window stage, and only from
+// a provider whose identity can be checked again before each later copy.
+let private desktopWindowReady (env: DesktopEnvironment) (media: DesktopInstall) : bool =
+    not (kIsNull env.Buffer) && env.StageSectors >= desktopWindowSectors && media.InstallLive ()
+
+// Read 1..8 installation sectors into the exchange frame with one request.
+// All three requests below fetch the shared LBA once, before data replaces it.
 let private desktopInstallRead (env: DesktopEnvironment) (media: DesktopInstall)
                                (exchange: KPtr) (count: int) : int =
     let first = int64 (kRd32 exchange 0<bytes>)
-    if not (NtVfsBridge.installRangeOk media.InstallCapacity first count) then 1
+    if count > env.StageSectors ||
+       not (NtVfsBridge.installRangeOk media.InstallCapacity first count) ||
+       not (media.InstallRead first count env.Stage) then 1
     else
-        let mutable i = 0
-        while i < count && media.InstallRead (first + int64 i) env.Stage do
-            kCopy (kAdd exchange (i * 512<bytes>)) env.Buffer HV_DISK_SECTOR
-            i <- i + 1
-        if i = count then 0 else 1
+        desktopStageCopy env exchange 0 count
+        0
+
+// Read a window of exactly total sectors and hand out its first page.
+let private desktopWindowStart (env: DesktopEnvironment) (media: DesktopInstall)
+                               (exchange: KPtr) (total: int) : int =
+    let first = int64 (kRd32 exchange 0<bytes>)
+    if total <= desktopPageSectors || total > desktopWindowSectors ||
+       first < 0L || first > media.InstallCapacity - int64 total ||
+       not (desktopWindowReady env media) ||
+       not (media.InstallRead first total env.Stage) ||
+       // The provider may have been revoked during the read.
+       not (media.InstallLive ()) then 1
+    else
+        desktopStageCopy env exchange 0 desktopPageSectors
+        media.WindowStage <- env.Stage
+        media.WindowNext <- first + int64 desktopPageSectors
+        media.WindowAt <- desktopPageSectors
+        media.WindowLeft <- total - desktopPageSectors
+        0
+
+// Hand out the next page of the window. The window is dropped first, and only
+// a success that leaves sectors over puts the rest back.
+let private desktopWindowContinue (env: DesktopEnvironment) (media: DesktopInstall)
+                                  (exchange: KPtr) (remaining: int) : int =
+    let first = int64 (kRd32 exchange 0<bytes>)
+    let stage = media.WindowStage
+    let next = media.WindowNext
+    let at = media.WindowAt
+    let left = media.WindowLeft
+    desktopWindowDrop media
+    if remaining < 1 || remaining > desktopWindowSectors - desktopPageSectors ||
+       remaining <> left || first <> next || stage <> env.Stage ||
+       not (desktopWindowReady env media) then 1
+    else
+        let count = if left < desktopPageSectors then left else desktopPageSectors
+        desktopStageCopy env exchange at count
+        if left > count then
+            media.WindowStage <- stage
+            media.WindowNext <- next + int64 count
+            media.WindowAt <- at + count
+            media.WindowLeft <- left - count
+        0
+
+// The top two payload bits select a short read, a continuation or a start.
+// Anything but a continuation ends the current window.
+let private desktopInstallRequest (env: DesktopEnvironment) (media: DesktopInstall)
+                                  (exchange: KPtr) (payload: int) : int =
+    let kind = payload >>> 18
+    if kind = 1 then desktopWindowContinue env media exchange (payload &&& 0x3ffff)
+    else
+        desktopWindowDrop media
+        if kind = 2 then desktopWindowStart env media exchange (payload &&& 0x3ffff)
+        else
+            let count = NtVfsBridge.installCount payload
+            if count > 0 then desktopInstallRead env media exchange count else 1
 
 // Read one legacy sector into the exchange frame. The caller checks the range.
 let private desktopLegacyRead (env: DesktopEnvironment) (media: DesktopLegacy)
@@ -255,18 +389,27 @@ let private desktopLegacyRead (env: DesktopEnvironment) (media: DesktopLegacy)
 // Private media, in the 0x3d namespace only:
 //   0x3d500000 | (count - 1): read 1..8 installation sectors; the exchange
 //                             frame holds the u32 LBA, then the data
+//   0x3d580000 | total: read a window of 9..64 installation sectors at that
+//                       LBA; the frame then holds the first 8
+//   0x3d540000 | remaining: the next min(8, remaining) sectors of the window;
+//                           the frame holds their LBA, then the data. Both
+//                           must be exactly what the window has left (1..56)
 //   0x3d600000 | lba: read one legacy profile sector
 //   0x3d700000 | lba, 0x3d800000: obsolete profile write, flush; always fail
 //   0x3d900000, 0x3d900001: installation, profile capacity (0 if absent)
-// I/O returns 0 on success or 1 on failure.
+//   0x3d900040: the largest window, 64, or 0 if windows are not offered
+// I/O returns 0 on success or 1 on failure. A failure leaves the frame alone.
+// Any other disk, hive or media request, valid or not, ends the window, as
+// does a failed continuation. Its data is never handed out twice.
 let private desktopMediaRequest (env: DesktopEnvironment) (exchange: KPtr)
                                 (selector: int) (payload: int) : int =
     match selector with
     | 5 ->
         match env.Install with
-        | Some media when NtVfsBridge.installCount payload > 0 && not (kIsNull env.Buffer) ->
-            desktopInstallRead env media exchange (NtVfsBridge.installCount payload)
-        | _ -> 1
+        | Some media when not (kIsNull env.Buffer) -> desktopInstallRequest env media exchange payload
+        | _ ->
+            desktopDiskReset env
+            1
     | 6 ->
         match env.Profile with
         | Some media when NtVfsBridge.profileLbaOk media.LegacyCapacity payload && not (kIsNull env.Buffer) ->
@@ -282,6 +425,10 @@ let private desktopMediaRequest (env: DesktopEnvironment) (exchange: KPtr)
             match env.Profile with
             | Some media -> int media.LegacyCapacity
             | None -> 0
+        | 0x40 ->
+            match env.Install with
+            | Some media when desktopWindowReady env media -> desktopWindowSectors
+            | _ -> 0
         | _ -> 0
     | _ -> 1
 
@@ -324,6 +471,9 @@ let private desktopHiveRequest (env: DesktopEnvironment) (exchange: KPtr)
 let desktopDiskRequest (env: DesktopEnvironment) (exchange: KPtr) (word: int) : int =
     let selector = (word >>> 20) &&& 15
     let payload = word &&& 0xfffff
+    // Every other request may reuse the stage, so it ends any installation
+    // window. Installation reads decide that for themselves.
+    if not (NtVfsBridge.isMediaWord word && selector = 5) then desktopDiskReset env
     // A word outside every namespace gets no provider, never the host disk.
     let provider = if NtVfsBridge.isDiskWord word then env.Disk else None
     // Do not advertise a provider whose full capacity cannot be addressed.

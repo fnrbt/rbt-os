@@ -92,7 +92,7 @@ let PLocations = 1200L
 /// D3DVERTEXELEMENT9[14], the elements of the current FVF
 [<Literal>]
 let PFvfElements = 1264L
-/// Shader constants, up to the end of the struct
+/// Shader constants, up to PStateBytes
 [<Literal>]
 let PConstantsVF = 1376L
 [<Literal>]
@@ -107,8 +107,28 @@ let PConstantsPI = 9312L
 let PConstantsVB = 9568L
 [<Literal>]
 let PConstantsPB = 9632L
+/// The end of the application's state, which programReset clears. What follows describes the
+/// draw being packed, and its tables.
 [<Literal>]
 let PStateBytes = 9696L
+/// u32[PackSlots]: the packed vertex of each corner
+[<Literal>]
+let PPackedIndices = 9696L
+/// i64[PackSlots]: the vertex number of each packed vertex
+[<Literal>]
+let PPackedNumbers = 9704L
+/// u32[PackSlots]: by the low bits of a vertex number, the packed vertex that last had them
+[<Literal>]
+let PPackedSlots = 9712L
+[<Literal>]
+let PPackedVertexCount = 9720L
+/// 0 if the packed vertices are a triangle list already
+[<Literal>]
+let PPackedIndexCount = 9728L
+
+/// A power of two, and at least the corners of the largest draw: PVertexCapacity / 16
+[<Literal>]
+let PackSlots = 65536L
 
 [<Literal>]
 let SlotBytes = 24L
@@ -916,15 +936,17 @@ let programCreateQuery (p: int64) (kind: int64) (out: int64) : int =
             publish p o KindQuery out
             Ok
 
-/// An event has no beginning, only D3DISSUE_END.
+/// An event has no beginning, only D3DISSUE_END. For that, the thunk has already waited for all
+/// earlier draws, and `drained` is the HRESULT of doing so. If they failed, the event has no
+/// result, not even that of an earlier issue.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramIssue")>]
-let programIssue (o: int64) (flags: int64) : int =
+let programIssue (o: int64) (flags: int64) (drained: int64) : int =
     if flags <> 1L then InvalidCall
     else
-        put o OCount 1L
-        Ok
+        put o OCount (flag (drained >= 0L))
+        if drained < 0L then int drained else Ok
 
-/// Submissions are synchronous, so nothing is ever in flight once the event has been issued.
+/// Issuing waits, so nothing that the event covers is still in flight once it has been issued.
 /// Before that there is no result to wait for: S_FALSE would make a polling loop spin forever.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetData")>]
 let programGetData (o: int64) (data: int64) (size: int64) (flags: int64) : int =
@@ -1080,7 +1102,45 @@ let fetchVertex (p: int64) (vertex: int64) (dst: int64) : bool =
         i <- i + 1L
     valid
 
-/// Write the draw to PVertices as a triangle list.
+/// The packed vertex for a vertex number, which is packed on its first use, or -1 if any source
+/// lacks it. Slots are never cleared: one counts only if the packed vertex it names belongs to
+/// this draw and has this number. When numbers a multiple of PackSlots apart evict each other,
+/// a vertex may be packed again, but never more often than corners use it.
+let packVertex (p: int64) (vertex: int64) : int64 =
+    let slot = get p PPackedSlots + (vertex &&& (PackSlots - 1L)) * 4L
+    let numbers = get p PPackedNumbers
+    let count = get p PPackedVertexCount
+    let known = read32 slot
+    if known < count && ptrRead64 (numbers + known * 8L) = vertex then known
+    elif not (fetchVertex p vertex (get p PVertices + count * get p PInputCount * 16L)) then -1L
+    else
+        ptrWrite64 (numbers + count * 8L) vertex
+        write32 slot count
+        put p PPackedVertexCount (count + 1L)
+        count
+
+/// Write the vertices that the draw uses to PVertices, and a triangle list of indices to them.
+let packIndexed (p: int64) : int =
+    let kind = get p PDrawType
+    let triangles = get p PDrawCount
+    put p PPackedVertexCount 0L
+    let mutable dst = get p PPackedIndices
+    let mutable valid = true
+    let mutable t = 0L
+    while valid && t < triangles do
+        let mutable corner = 0L
+        while valid && corner < 3L do
+            let packed = packVertex p (elementVertex p (cornerElement kind t corner))
+            if packed < 0L then valid <- false else write32 dst packed
+            dst <- dst + 4L
+            corner <- corner + 1L
+        t <- t + 1L
+    // Vertices are packed in order of first use. If none was reused, the indices are 0, 1, 2, ...
+    let corners = triangles * 3L
+    put p PPackedIndexCount (if get p PPackedVertexCount = corners then 0L else corners)
+    accept valid
+
+/// Write a triangle list without indices to PVertices as it is.
 let packTriangles (p: int64) : int =
     let kind = get p PDrawType
     let triangles = get p PDrawCount
@@ -1095,12 +1155,15 @@ let packTriangles (p: int64) : int =
             dst <- dst + bytes
             corner <- corner + 1L
         t <- t + 1L
+    put p PPackedVertexCount (triangles * 3L)
+    put p PPackedIndexCount 0L
     accept valid
 
 /// struct ProgramPacket
 let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int64) : unit =
     let arena = get p PArena
-    let vertices = get p PDrawCount * 3L
+    let vertices = get p PPackedVertexCount
+    let indices = get p PPackedIndexCount
     let inputs = get p PInputCount
     put out 0L (arena + get vertexShader OOffset)
     put out 8L (get vertexShader OLength)
@@ -1117,6 +1180,8 @@ let writePacket (p: int64) (out: int64) (vertexShader: int64) (pixelShader: int6
     put out 96L (get vertexShader OConstants)
     put out 104L (get pixelShader OConstants)
     put out 112L (get pixelShader OColors)
+    put out 120L (if indices = 0L then 0L else get p PPackedIndices)
+    put out 128L indices
 
 /// Validate the draw in PDrawType .. PDrawOut and pack it. A rejected draw leaves the packet
 /// and all bindings as they were.
@@ -1140,6 +1205,7 @@ let programDraw (p: int64) (s: int64) : int =
     elif kind < 4L || vertexShader = 0L || pixelShader = 0L ||
          (declaration <> 0L && get declaration OInputs <> 0L) ||
          (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
+    // Even if no vertex is reused, the draw must fit. This also bounds its corners by PackSlots.
     elif primitives * 48L * get vertexShader OCount > get p PVertexCapacity then OutOfVideoMemory
     else
         if declaration = 0L then expandFvf p fvf
@@ -1157,7 +1223,11 @@ let programDraw (p: int64) (s: int64) : int =
             let pixelReady =
                 if vertexReady <> Ok then vertexReady
                 else specialize p pixelShader (p + PConstantsPI) (p + PConstantsPB)
-            let packed = if pixelReady <> Ok then pixelReady else packTriangles p
+            let packed =
+                if pixelReady <> Ok then pixelReady
+                // Strips and fans share vertices even without indices.
+                elif indexed || kind <> 4L then packIndexed p
+                else packTriangles p
             if packed <> Ok then packed
             else
                 writePacket p out vertexShader pixelShader

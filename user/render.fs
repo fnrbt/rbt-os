@@ -197,6 +197,81 @@ let close (port: Port) =
         port.Handles.[slot] <- 0
         port.Kinds.[slot] <- free
 
+// ---- deferred batches: submissions that nobody waits for ---------------------
+//
+// The owner of a lane may go on without the result of a batch that returns
+// nothing. Such a batch must complete with no buffer; anything else retires the
+// lane, because later batches may depend on it. Before a submission whose result
+// it does wait for, the owner drains the queue, so results keep their order.
+
+/// Bytes that bufAllocTry may hold for the deferred envelopes whose results are not
+/// collected. Its contiguous runs are whole powers of two pages. An envelope over
+/// 2 MiB is therefore charged the whole budget, and is the only one queued. Only that
+/// one can fall back to a scatter list, whose single list page comes on top: at most
+/// one page per lane, which the IPC quota charges separately.
+let deferredBudget = 0x400000
+
+/// Bookkeeping over one lane. The deferred batches are always the newest Queued
+/// serials of the lane: any other submission finds the queue drained, and its
+/// result is collected before the next one.
+type Deferred =
+    { Lane: Port
+      Charges: int[]       // indexed as in Port
+      mutable Queued: int
+      mutable Charged: int }
+
+let createDeferred (port: Port) : Deferred =
+    { Lane = port; Charges = Array.create maxOutstanding 0; Queued = 0; Charged = 0 }
+
+/// What an envelope of this length costs the budget: the allocator's full run.
+let deferredCharge (length: int) : int = (1 <<< bufOrderOf ((length + 4095) / 4096)) * 4096
+
+/// admits for a charge already computed, as in a loop.
+let admitsCharge (queue: Deferred) (charge: int) : bool =
+    queue.Queued < maxOutstanding && queue.Charged + charge <= deferredBudget
+
+/// True if a batch of this length may be queued now. The whole deferredBudget
+/// fits only a drained queue, since every envelope is charged at least a page.
+let admits (queue: Deferred) (length: int) : bool = admitsCharge queue (deferredCharge length)
+
+/// Close the lane for good, and release everything outstanding on it.
+let retire (queue: Deferred) : unit =
+    close queue.Lane
+    queue.Queued <- 0
+    queue.Charged <- 0
+
+/// Collect the results that are ready, oldest first, without blocking. Returns
+/// false once the lane has ended. Failure of any deferred batch ends it.
+let reap (queue: Deferred) : bool =
+    let mutable more = true
+    while more && queue.Queued > 0 do
+        let serial = queue.Lane.Next - queue.Queued
+        let struct (kind, handle) = tryWait queue.Lane serial
+        if kind = pending then more <- false
+        elif kind = completed then
+            queue.Queued <- queue.Queued - 1
+            queue.Charged <- queue.Charged - queue.Charges.[serial % maxOutstanding]
+        else
+            if handle > 0 then bufRelease handle
+            retire queue
+    not queue.Lane.Closed
+
+/// Queue a frozen envelope, which stays owned by the caller, without waiting for
+/// its result. Returns its serial, or 0 as submit does, or if admits is false. A
+/// lane that serves but does not take an admitted envelope is retired.
+let defer (queue: Deferred) (commands: FrozenBuf) : int =
+    let length = bufFrozenLength commands
+    let charge = deferredCharge length
+    if not (validEnvelopeLength length) || not (admitsCharge queue charge) then 0
+    else
+        let serial = submit queue.Lane commands
+        if serial <> 0 then
+            queue.Charges.[serial % maxOutstanding] <- charge
+            queue.Charged <- queue.Charged + charge
+            queue.Queued <- queue.Queued + 1
+        elif queue.Lane.Ready then retire queue
+        serial
+
 // ---- factory: more lanes on the installed worker ----------------------------
 //
 // A factory is the authority to ask the installed worker's owner for a lane. Only

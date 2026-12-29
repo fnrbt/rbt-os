@@ -1,13 +1,22 @@
-/// Synchronous Direct3D 9 rendering: every clear and draw is a Render/1 batch of its own, and
-/// presenting is a separate batch that renders nothing.
+/// Direct3D 9 rendering. Every full clear is a Render/1 batch of its own, and presenting is a
+/// separate batch that renders nothing. Consecutive draws with the same targets, pipeline,
+/// textures and samplers share one batch, with one upload, one buffer and one pass. It stays
+/// pending until something incompatible, or EngineFlush, sends it.
+///
+/// A pending batch has two streams: the frame has what precedes the pass, such as new shaders and
+/// bind groups, and another buffer has the pass. Vertices, indices and constants are copied to
+/// their final place in the grant at once. flushBatch then joins the streams right before it.
 ///
 /// Commands are encoded as they are issued, as in ../d3d11/D3dStream.fs; opcodes and field
 /// orders are those of Rbt.Gpu.Render.Codec. engine.c owns the storage: `e` is the address of
 /// struct Engine there, `d` that of struct State in d3d9.c, and `p` a struct ProgramPacket.
 ///
-/// Shaders and pipelines are cached by content. The buffer and bind group of a draw are
+/// Shaders and pipelines are cached by content. The buffer and bind groups of draws are
 /// destroyed by the batch that uses them. The provider wants handles in increasing order, so
-/// code that may allocate handles elsewhere (TexTargets, TexPrepare) runs before a batch starts.
+/// code that may allocate handles elsewhere (TexTargets, TexPrepare) runs before a draw adds any,
+/// and flushes pending draws before it allocates or sends anything: flushing allocates the handle
+/// of the command buffer. It reads only fields that belong to the batch, since it may happen
+/// inside those calls.
 module Engine
 
 open D3d9
@@ -18,6 +27,8 @@ let ptrWrite16 (address: int64) (value: int) : unit = ()
 // Bridges in engine.c. HRESULTs arrive sign-extended.
 [<CompilerIntrinsic("win64:EngineSend")>]
 let sendFrame (data: int64) (bytes: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:EngineSendDraw")>]
+let sendDraws (data: int64) (bytes: int64) : int64 = 0L
 [<CompilerIntrinsic("win64:EngineNextHandle")>]
 let allocateHandle (unused: int64) : int64 = 0L
 [<CompilerIntrinsic("win64:EngineTargets")>]
@@ -36,6 +47,12 @@ let getColorFormat (format: int64) : int64 = 0L
 /// Writes the RECT, and returns zero while the scissor test is off.
 [<CompilerIntrinsic("win64:EngineScissor")>]
 let getScissor (rect: int64) : int64 = 0L
+/// TexDrawBudget: bytes that Gpu/1 leaves for the buffer of a batch, or 0 if it cannot be drawn.
+[<CompilerIntrinsic("win64:EngineDrawBudget")>]
+let drawBudget (samplers: int64) (attachments: int64) : int64 = 0L
+/// Whole triangles of vertices with this stride that fit; 0 if `bytes` is negative.
+[<CompilerIntrinsic("win64:EngineTriangles")>]
+let countTriangles (bytes: int64) (stride: int64) : int64 = 0L
 
 // --- struct Engine -------------------------------------------------------------
 
@@ -113,9 +130,48 @@ let EView = 232L
 let EViews = 256L
 [<Literal>]
 let ESamplers = 384L
-/// struct ProgramPacket and the vertices of a partial clear
+/// Where the uniforms, vertices and indices of pending draws go
 [<Literal>]
-let EPacket = 512L
+let EGrant = 512L
+/// Size of the buffer at EFrame
+[<Literal>]
+let ELimit = 520L
+/// EFrame, EUsed and ELimit of the stream that is not selected. That is the pass, except while
+/// draws write to it.
+[<Literal>]
+let EPassFrame = 528L
+[<Literal>]
+let EPassUsed = 536L
+[<Literal>]
+let EPassLimit = 544L
+/// Are draws pending?
+[<Literal>]
+let BOpen = 552L
+[<Literal>]
+let BBuffer = 560L
+/// Largest size of the buffer. Like BResources, BViews and BSamplers it outlives the batch, so
+/// that draws with the same resources need not ask for it again.
+[<Literal>]
+let BLimit = 568L
+/// Address of the size, then the usage, in the CreateBuffer command
+[<Literal>]
+let BSizeAt = 576L
+/// Size of the commands that begin the pass. They end with its empty label.
+[<Literal>]
+let BPassHead = 584L
+/// Bytes of the grant in use
+[<Literal>]
+let BBytes = 592L
+/// Offsets of the last uniforms, or -1, and the bind group with them, or 0
+[<Literal>]
+let BVertexAt = 600L
+[<Literal>]
+let BPixelAt = 608L
+[<Literal>]
+let BGroup = 616L
+[<Literal>]
+let BDraws = 624L
+/// Vertices of a partial clear
 [<Literal>]
 let EQuad = 632L
 /// u32[8][33]: texture stage states, by stage and D3DTEXTURESTAGESTATETYPE
@@ -173,6 +229,39 @@ let ETargetSecond = 2424L
 /// clears both, or draws with a shader that writes both.
 [<Literal>]
 let EPassSecond = 2432L
+/// struct ProgramPacket of engineDrawFixed and partial clears
+[<Literal>]
+let EPacket = 2440L
+// What all pending draws share
+[<Literal>]
+let BPipeline = 2576L
+[<Literal>]
+let BColor = 2584L
+[<Literal>]
+let BSecond = 2592L
+[<Literal>]
+let BDepth = 2600L
+/// Sampler mask, and the number of attachments from bit 16. 0 before the first batch.
+[<Literal>]
+let BResources = 2608L
+/// Is any of the draws indexed?
+[<Literal>]
+let BIndexed = 2616L
+[<Literal>]
+let BGroupCount = 2624L
+/// EView, and the scissor in effect as in EClip, of the last draw
+[<Literal>]
+let BView = 2632L
+[<Literal>]
+let BClip = 2656L
+/// Copies of EViews and ESamplers
+[<Literal>]
+let BViews = 2672L
+[<Literal>]
+let BSamplers = 2800L
+/// i64[MaxBatchDraws]: the bind groups to destroy
+[<Literal>]
+let BGroups = 2928L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -236,8 +325,13 @@ let PVertexConstantUsed = 96L
 let PPixelConstantUsed = 104L
 [<Literal>]
 let PColorMask = 112L
+/// u32 indices of the vertices, and their number: 0 for a draw without indices
 [<Literal>]
-let PacketBytes = 120L
+let PIndices = 120L
+[<Literal>]
+let PIndexCount = 128L
+[<Literal>]
+let PacketBytes = 136L
 
 // --- limits --------------------------------------------------------------------
 
@@ -249,13 +343,32 @@ let FrameCapacity = 131072L
 let StreamAt = 20L
 [<Literal>]
 let CommandsAt = 32L
-/// Largest buffer of a draw: the graphics service allows vertex buffers no more than this
-/// (RENDER_MAX_VERTEX_BYTES). Longer draws become several batches, in order.
+/// Largest buffer of a batch, and so its upload. Any one packet fits: at most 1 MiB of vertices,
+/// 256 KiB of indices and two sets of constants. The device takes buffers up to 4 MiB
+/// (RENDER_GPU1_MAX_BUFFER_BYTES). Very large textures can leave less: see BLimit.
 [<Literal>]
-let MaxDrawBuffer = 65536L
+let GrantCapacity = 2097152L
+/// Uniform offsets are multiples of this.
+[<Literal>]
+let UniformAlignment = 256L
+/// As in engine.c. This alone keeps a batch within all limits but those on bytes:
+/// - Pass stream, 16384 bytes: a draw takes less than 160, with destroying its bind group, and
+///   beginning and ending the pass, with Finish and destroying the buffer, less than 1024.
+/// - VirGL objects, 128 per submission: 4 fixed states, 2 shaders and 3 attachments, and a view and
+///   a sampler for each of 16 stages. That is 41, however many draws share them.
+/// - VirGL words, 16376 per submission: at most 128 per draw (uniforms 12, views and samplers 38,
+///   buffers 8, viewport, correction and scissor 20, draw 15) and 1024 of setup. 64 draws leave
+///   more than 6144 for shader text. The backend splits batches whose shaders need more.
+/// - Work, 2^32 per submission: a draw has at most 65536 vertices and as many indices, and each
+///   command, shader and attachment adds a fixed amount once.
+[<Literal>]
+let MaxBatchDraws = 64L
 /// More than the commands of one draw, without its shaders.
 [<Literal>]
 let DrawCommandRoom = 4096L
+/// More than creating a buffer and a bind group takes.
+[<Literal>]
+let GroupCommandRoom = 1024L
 /// Shader command without the tokens
 [<Literal>]
 let ShaderOverhead = 32L
@@ -275,10 +388,6 @@ let PixelConstantBytes = 3584L
 /// c0 to c7, all that the engine's own vertex shaders read
 [<Literal>]
 let TransformBytes = 128L
-/// The pixel constants take this much of the buffer. They follow the 4096 bytes of a program's
-/// vertex constants, if any, so uniform offsets are aligned.
-[<Literal>]
-let ConstantStride = 4096L
 [<Literal>]
 let MaxTargetExtent = 16384L
 [<Literal>]
@@ -292,6 +401,7 @@ let FormatA16B16G16R16F = 113L
 
 // --- stream --------------------------------------------------------------------
 
+/// Drop what the frame holds and start a batch. Never while draws are pending.
 let start (e: int64) : unit =
     put e EUsed CommandsAt
     put e ECommands 0L
@@ -301,7 +411,7 @@ let start (e: int64) : unit =
 /// Address of the next `count` bytes, or 0 if they do not fit.
 let reserve (e: int64) (count: int64) : int64 =
     let used = get e EUsed
-    if get e EFailed <> 0L || used + count > FrameCapacity then
+    if get e EFailed <> 0L || used + count > get e ELimit then
         put e EFailed 1L
         0L
     else
@@ -340,6 +450,17 @@ let emitMain (e: int64) : unit =
     emit32 e 4L
     emit32 e 0x6E69616DL
 
+let exchange (e: int64) (a: int64) (b: int64) : unit =
+    let value = get e a
+    put e a (get e b)
+    put e b value
+
+/// Select the other stream: the pass, or the frame again. ECommands counts both.
+let swapStreams (e: int64) : unit =
+    exchange e EFrame EPassFrame
+    exchange e EUsed EPassUsed
+    exchange e ELimit EPassLimit
+
 let forgetField (e: int64) (field: int64) (first: int64) : unit =
     if get e field >= first then put e field 0L
 
@@ -366,26 +487,31 @@ let forget (e: int64) : unit =
             forgetField (get e EPipelines + i * EntryStride) 0L first
             i <- i + 1L
 
-/// Send the batch, with the `grant` bytes that the caller wrote after the commands, and start
-/// another. `present` is a texture to show, or 0.
-let send (e: int64) (grant: int64) (present: int64) : int =
+/// Give up the batch being encoded, which has no pending draws, for the reason `status`.
+let abandon (e: int64) (status: int) : int =
+    forget e
+    start e
+    status
+
+let writeStreamHeader (e: int64) (at: int64) : unit =
+    write32 at 0x53434752L // "RGCS"
+    write32 (at + 4L) 1L // Version 1, no flags
+    write32 (at + 8L) (get e ECommands)
+
+/// Send the batch, which has no pending draws, and start another. `present` is a texture to
+/// show, or 0.
+let send (e: int64) (present: int64) : int =
     let frame = get e EFrame
     let used = get e EUsed
-    let mutable finish = used + grant
-    if get e EFailed <> 0L || finish + 3L > FrameCapacity then
-        forget e
-        start e
-        OutOfVideoMemory
+    let mutable finish = used
+    if get e EFailed <> 0L || finish + 3L > FrameCapacity then abandon e OutOfVideoMemory
     else
-        let header = if grant > 0L then frame else frame + 4L
+        let header = frame + 4L
         write32 header EnvelopeMagic
         write32 (header + 4L) (used - StreamAt)
-        write32 (header + 8L) (flag (grant > 0L))
+        write32 (header + 8L) 0L // No grants
         write32 (header + 12L) present
-        if grant > 0L then write32 (header + 16L) grant
-        write32 (frame + StreamAt) 0x53434752L // "RGCS"
-        write32 (frame + StreamAt + 4L) 1L // Version 1, no flags
-        write32 (frame + StreamAt + 8L) (get e ECommands)
+        writeStreamHeader e (frame + StreamAt)
         while (finish &&& 3L) <> 0L do
             ptrWrite8 (frame + finish) 0
             finish <- finish + 1L
@@ -395,11 +521,11 @@ let send (e: int64) (grant: int64) (present: int64) : int =
         if result < 0L then int result else Ok
 
 /// Make room for `bytes` more, if necessary by sending what there is. Only between commands
-/// that are outside an encoder.
+/// that are outside an encoder, and without pending draws.
 let ensureRoom (e: int64) (bytes: int64) : int =
     if get e EUsed + bytes <= FrameCapacity then Ok
     elif get e ECommands = 0L || CommandsAt + bytes > FrameCapacity then OutOfVideoMemory
-    else send e 0L 0L
+    else send e 0L
 
 // --- objects -------------------------------------------------------------------
 
@@ -474,13 +600,76 @@ let beginPass (e: int64) (color: int64) (clearColor: int64) (fill: int64)
             emit32 e 0L
     emit32 e 0L
 
+/// End the pass and submit it.
 let endPass (e: int64) : unit =
-    command e 0x0105 // EndRenderPass
     let commands = newHandle e
+    command e 0x0105 // EndRenderPass
     handleCommand e 0x0102 commands // Finish
     command e 0x0301 // Submit
     emit32 e 1L
     emit64 e commands
+
+// --- pending draws -------------------------------------------------------------
+
+/// Join the two streams of a batch right before its grant and send them. The provider reads
+/// the envelope as words, so the label of the pass, otherwise empty, makes up for the odd sizes of
+/// commands.
+let sendBatch (e: int64) (pass: int64) (passBytes: int64) : int64 =
+    let size = get e BBytes
+    ptrWrite64 (get e BSizeAt) size
+    // CopyDst ||| Vertex ||| Uniform, and Index if used
+    write32 (get e BSizeAt + 8L) (if get e BIndexed <> 0L then 30L else 26L)
+    let frame = get e EFrame + StreamAt
+    let frameBytes = get e EUsed - StreamAt
+    let head = get e BPassHead
+    let label = (0L - (frameBytes + passBytes)) &&& 3L
+    let commands = frameBytes + passBytes + label
+    let stream = get e EGrant - commands
+    writeStreamHeader e frame
+    move stream frame frameBytes
+    let passAt = stream + frameBytes
+    move passAt pass head
+    write32 (passAt + head - 4L) label
+    let mutable i = 0L
+    while i < label do
+        ptrWrite8 (passAt + head + i) 0x2D // "-"
+        i <- i + 1L
+    move (passAt + head + label) (pass + head) (passBytes - head)
+    let envelope = stream - StreamAt
+    write32 envelope EnvelopeMagic
+    write32 (envelope + 4L) commands
+    write32 (envelope + 8L) 1L // Grants
+    write32 (envelope + 12L) 0L // Nothing to present
+    write32 (envelope + 16L) size
+    sendDraws envelope (StreamAt + commands + size)
+
+/// Send the pending draws, if any, and start another batch. This allocates the handle of the
+/// command buffer, so callers must not hold new handles that they have yet to send. It uses no
+/// state of the current operation, since textures.c may call it in the middle of one.
+let flushBatch (e: int64) : int =
+    if get e BOpen = 0L then Ok
+    else
+        put e BOpen 0L
+        swapStreams e
+        endPass e
+        let mutable i = 0L
+        while i < get e BGroupCount do
+            handleCommand e 0x0011 (get e (BGroups + i * 8L)) // DestroyBindGroup
+            i <- i + 1L
+        handleCommand e 0x0002 (get e BBuffer) // DestroyBuffer
+        let pass = get e EFrame
+        let passBytes = get e EUsed
+        swapStreams e
+        if get e EFailed <> 0L then abandon e OutOfVideoMemory
+        else
+            let result = sendBatch e pass passBytes
+            if result < 0L then abandon e (int result)
+            else
+                start e
+                Ok
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreFlush")>]
+let engineFlush (e: int64) : int = flushBatch e
 
 /// Create the texture and sampler that stand in for unbound ones.
 let prepareNull (e: int64) : unit =
@@ -606,7 +795,8 @@ let alphaKey (d: int64) : int64 =
     if get d AlphaTest = 0L then 0L
     else read32 (d + InertStates + 100L) ||| (read32 (d + InertStates + 96L) <<< 4) // ALPHAFUNC, ALPHAREF
 
-/// The provider's module for these tokens, or 0 with EStatus set. `alpha` is the alphaKey to
+/// The provider's module for these tokens, or 0 with EStatus set. A new one is created in the
+/// batch being encoded, after sending pending draws. `alpha` is the alphaKey to
 /// compile into a pixel shader, and 0 for a vertex shader. `keep` is a module that the draw also
 /// needs. The application may reuse the memory of a released shader, so entries are identified
 /// by their contents: two 64-bit hashes, the length and the alpha key.
@@ -625,7 +815,8 @@ let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: 
     if found <> 0L then found
     else
         let payload = if alpha = 0L then bytes else AlphaPrefixBytes + bytes
-        let room = ensureRoom e (payload + ShaderOverhead)
+        let flushed = flushBatch e
+        let room = if flushed < 0 then flushed else ensureRoom e (payload + ShaderOverhead)
         if room < 0 then
             put e EStatus (int64 room)
             0L
@@ -685,14 +876,11 @@ let countBits (value: int64) : int64 =
 let samplersOf (inputs: int64) : int64 = (inputs >>> 16) &&& 0xFFFFL
 let bindingCount (inputs: int64) : int64 = 2L * countBits (samplersOf inputs) + bit inputs 32L + bit inputs 33L
 
-/// Size of the vertex constants, which are at the start of a draw's buffer
+/// Size of the vertex constants
 let vertexConstantSize (inputs: int64) : int64 =
     if bit inputs 32L = 0L then 0L
     elif bit inputs 34L <> 0L then TransformBytes
     else VertexConstantBytes
-
-/// Offset of the vertices in a draw's buffer. It only needs the alignment of a float.
-let verticesOffset (inputs: int64) : int64 = vertexConstantSize inputs + bit inputs 33L * ConstantStride
 
 /// Wire tag of a D3DBLEND. The default target is X8R8G8B8: its alpha reads as one.
 let factorTag (factor: int64) (opaque: bool) : int64 =
@@ -793,8 +981,9 @@ let createPipeline (e: int64) (layout: int64) (vertex: int64) (pixel: int64) (st
     emit32 e 0L
     pipeline
 
-/// Set EPipeline and ELayout, which is 0 if nothing is bound.
-let preparePipeline (e: int64) (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) : unit =
+/// Set EPipeline and ELayout, which is 0 if nothing is bound. As in prepareShader, a new pipeline
+/// follows the pending draws.
+let preparePipeline (e: int64) (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) : int =
     let table = get e EPipelines
     let mutable found = 0L
     let mutable i = 0L
@@ -803,29 +992,34 @@ let preparePipeline (e: int64) (vertex: int64) (pixel: int64) (state: int64) (in
         if get entry 0L <> 0L && get entry EntryVertex = vertex && get entry EntryPixel = pixel &&
            get entry EntryState = state && get entry EntryInputs = inputs then found <- entry
         i <- i + 1L
-    if found = 0L then
-        let slot = get e ENextPipeline
-        put e ENextPipeline ((slot + 1L) &&& (PipelineSlots - 1L))
-        found <- table + slot * EntryStride
-        if get found 0L <> 0L then
-            handleCommand e 0x0013 (get found 0L) // DestroyRenderPipeline
-            if get found EntryLayout <> 0L then
-                handleCommand e 0x000F (get found EntryLayout) // DestroyBindGroupLayout
-        let layout = if bindingCount inputs = 0L then 0L else createLayout e inputs
-        let pipeline = createPipeline e layout vertex pixel state inputs
-        put found 0L pipeline
-        put found EntryLayout layout
-        put found EntryVertex vertex
-        put found EntryPixel pixel
-        put found EntryState state
-        put found EntryInputs inputs
-    put e EPipeline (get found 0L)
-    put e ELayout (get found EntryLayout)
+    let flushed = if found = 0L then flushBatch e else Ok
+    let room = if found = 0L && flushed >= 0 then ensureRoom e DrawCommandRoom else flushed
+    if room < 0 then room
+    else
+        if found = 0L then
+            let slot = get e ENextPipeline
+            put e ENextPipeline ((slot + 1L) &&& (PipelineSlots - 1L))
+            found <- table + slot * EntryStride
+            if get found 0L <> 0L then
+                handleCommand e 0x0013 (get found 0L) // DestroyRenderPipeline
+                if get found EntryLayout <> 0L then
+                    handleCommand e 0x000F (get found EntryLayout) // DestroyBindGroupLayout
+            let layout = if bindingCount inputs = 0L then 0L else createLayout e inputs
+            let pipeline = createPipeline e layout vertex pixel state inputs
+            put found 0L pipeline
+            put found EntryLayout layout
+            put found EntryVertex vertex
+            put found EntryPixel pixel
+            put found EntryState state
+            put found EntryInputs inputs
+        put e EPipeline (get found 0L)
+        put e ELayout (get found EntryLayout)
+        Ok
 
 // --- targets -------------------------------------------------------------------
 
 /// Set the ETarget fields from TexTargets, EDepthFormat and EColorFormat. Call it before the
-/// batch has any handles. Passes then have one color target until EPassSecond is set.
+/// operation allocates any handles. Passes then have one color target until EPassSecond is set.
 let resolveTargets (e: int64) : int =
     put e EPassSecond 0L
     let targets = getTargets (e + ETargetColor) (e + ETargetDepth) (e + EExtent) (e + EExtent + 4L)
@@ -902,7 +1096,9 @@ let emitBufferEntry (e: int64) (binding: int64) (buffer: int64) (offset: int64) 
     emit64 e offset
     emit64 e size
 
-let createGroup (e: int64) (buffer: int64) (inputs: int64) : int64 =
+/// Bind the current textures and samplers, and the last uniforms.
+let createGroup (e: int64) (inputs: int64) : int64 =
+    let buffer = get e BBuffer
     let group = newHandle e
     handleCommand e 0x0010 group // CreateBindGroup
     emit64 e (get e ELayout)
@@ -919,89 +1115,244 @@ let createGroup (e: int64) (buffer: int64) (inputs: int64) : int64 =
             emit64 e (get e (ESamplers + i * 8L))
         i <- i + 1L
     let vertexSize = vertexConstantSize inputs
-    if vertexSize <> 0L then emitBufferEntry e 152L buffer 0L vertexSize
-    if bit inputs 33L <> 0L then emitBufferEntry e 153L buffer vertexSize PixelConstantBytes
+    if vertexSize <> 0L then emitBufferEntry e 152L buffer (get e BVertexAt) vertexSize
+    if bit inputs 33L <> 0L then emitBufferEntry e 153L buffer (get e BPixelAt) PixelConstantBytes
     emit32 e 0L
     group
 
-/// Render some of a packet's vertices in one batch. Its only grant fills one buffer: vertex
-/// constants, pixel constants, then vertices.
-let drawChunk (e: int64) (p: int64) (inputs: int64) (depth: int64) (first: int64) (count: int64) (stride: int64) : int =
-    let pixelAt = vertexConstantSize inputs
-    let verticesAt = verticesOffset inputs
-    let size = verticesAt + count * stride
-    let room = ensureRoom e (DrawCommandRoom + size)
-    if room < 0 then room
+/// Are these regions equal? The size is a multiple of 8.
+let sameBytes (a: int64) (b: int64) (size: int64) : bool =
+    let mutable i = 0L
+    while i < size && ptrRead64 (a + i) = ptrRead64 (b + i) do
+        i <- i + 8L
+    i >= size
+
+/// Indices, or vertices without them, that a packet draws
+let cornerCount (p: int64) : int64 =
+    let indices = get p PIndexCount
+    if indices <> 0L then indices else get p PVertexCount
+
+/// Does the current draw have the textures, samplers and number of attachments of the last batch,
+/// pending or not? Then BLimit applies to it. A view belongs to one level of one texture, and
+/// handles are never reused, so equal views need equal storage. `resources` is as in BResources.
+let sameResources (e: int64) (resources: int64) : bool =
+    let mutable same = get e BResources = resources
+    let mutable i = 0L
+    while same && i < 16L do
+        if bit resources i <> 0L &&
+           (get e (BViews + i * 8L) <> get e (EViews + i * 8L) ||
+            get e (BSamplers + i * 8L) <> get e (ESamplers + i * 8L)) then same <- false
+        i <- i + 1L
+    same
+
+/// Do the pending draws, whose resources are the same, have the pipeline and targets of the current
+/// one? The pipeline determines the inputs and the formats.
+let batchMatches (e: int64) (depth: int64) : bool =
+    get e BPipeline = get e EPipeline && get e BColor = get e ETargetColor &&
+    get e BSecond = get e EPassSecond && get e BDepth = depth
+
+let alignUp (value: int64) (alignment: int64) : int64 = (value + alignment - 1L) &&& (0L - alignment)
+
+/// What BBytes becomes when appendDraw adds this much after `used` bytes, if all constants are new.
+/// Constants that are not only make it smaller.
+let projectBytes (used: int64) (inputs: int64) (vertexBytes: int64) (indexBytes: int64) : int64 =
+    let vertexSize = vertexConstantSize inputs
+    let vertexEnd = if vertexSize = 0L then used else alignUp used UniformAlignment + vertexSize
+    let pixelEnd =
+        if bit inputs 33L = 0L then vertexEnd else alignUp vertexEnd UniformAlignment + PixelConstantBytes
+    alignUp pixelEnd 16L + vertexBytes + indexBytes
+
+/// Is there room for this packet after the pending draws?
+let batchFits (e: int64) (p: int64) (inputs: int64) : bool =
+    get e BDraws < MaxBatchDraws &&
+    projectBytes (get e BBytes) inputs (get p PVertexBytes) (get p PIndexCount * 4L) <= get e BLimit &&
+    get e EUsed + GroupCommandRoom <= FrameCapacity
+
+/// Start a batch for draws like the current one, after what the frame may already create. Its
+/// buffer may have up to `limit` bytes.
+let beginBatch (e: int64) (depth: int64) (resources: int64) (limit: int64) : unit =
+    let buffer = newHandle e
+    handleCommand e 0x0001 buffer // CreateBuffer
+    // sendBatch fills in the size and usage.
+    put e BSizeAt (get e EFrame + get e EUsed)
+    emit64 e 0L
+    emit32 e 0L
+    emit32 e 0L
+    handleCommand e 0x0003 buffer // WriteBuffer
+    emit64 e 0L
+    emit32 e 0L // The only grant
+    put e BBuffer buffer
+    put e BPipeline (get e EPipeline)
+    put e BColor (get e ETargetColor)
+    put e BSecond (get e EPassSecond)
+    put e BDepth depth
+    move (e + BViews) (e + EViews) 256L // And the samplers
+    put e BResources resources
+    put e BLimit limit
+    put e BBytes 0L
+    put e BVertexAt (-1L)
+    put e BPixelAt (-1L)
+    put e BGroup 0L
+    put e BGroupCount 0L
+    put e BDraws 0L
+    put e BIndexed 0L
+    put e BClip 0L
+    put e (BClip + 8L) 0L
+    put e EPassUsed 0L
+    swapStreams e
+    beginPass e (get e BColor) 0L 0L depth 0L One32 (-1L)
+    put e BPassHead (get e EUsed)
+    handleCommand e 0x0201 (get e BPipeline) // SetRenderPipeline
+    swapStreams e
+    put e BOpen 1L
+
+/// Take space in the grant, which the caller fills, and return its offset. The gap that alignment
+/// leaves is zeroed: the memory still has the data of earlier batches. All sizes are multiples
+/// of 4.
+let takeGrant (e: int64) (bytes: int64) (alignment: int64) : int64 =
+    let grant = get e EGrant
+    let used = get e BBytes
+    let at = alignUp used alignment
+    let mutable i = used
+    while i < at do
+        write32 (grant + i) 0L
+        i <- i + 4L
+    put e BBytes (at + bytes)
+    at
+
+/// Copy data to the grant and return its offset there.
+let upload (e: int64) (source: int64) (bytes: int64) (alignment: int64) : int64 =
+    let at = takeGrant e bytes alignment
+    move (get e EGrant + at) source bytes
+    at
+
+/// Upload the vertices of `count` corners of a packet from `first`, looking up any indices.
+let uploadCorners (e: int64) (p: int64) (stride: int64) (first: int64) (count: int64) : int64 =
+    let vertices = get p PVertices
+    if get p PIndexCount = 0L then upload e (vertices + first * stride) (count * stride) 16L
     else
-        let buffer = newHandle e
-        handleCommand e 0x0001 buffer // CreateBuffer
-        emit64 e size
-        emit32 e 26L // CopyDst ||| Vertex ||| Uniform
-        emit32 e 0L
-        handleCommand e 0x0003 buffer // WriteBuffer
-        emit64 e 0L
-        emit32 e 0L
-        let group = if get e ELayout = 0L then 0L else createGroup e buffer inputs
-        beginPass e (get e ETargetColor) 0L 0L depth 0L One32 (-1L)
-        handleCommand e 0x0201 (get e EPipeline) // SetRenderPipeline
-        if group <> 0L then
-            command e 0x0203 // SetBindGroup
-            emit32 e 0L
-            emit64 e group
-        command e 0x0204 // SetVertexBuffer
-        emit32 e 0L
-        emit64 e buffer
-        emit64 e verticesAt
+        let at = takeGrant e (count * stride) 16L
+        let target = get e EGrant + at
+        let indices = get p PIndices + first * 4L
+        let mutable i = 0L
+        while i < count do
+            move (target + i * stride) (vertices + read32 (indices + i * 4L) * stride) stride
+            i <- i + 1L
+        at
+
+/// Upload constants unless they equal the last ones, whose offset is in `field`. Were they new?
+let uploadBank (e: int64) (field: int64) (source: int64) (size: int64) : bool =
+    let last = get e field
+    if last >= 0L && sameBytes (get e EGrant + last) source size then false
+    else
+        put e field (upload e source size UniformAlignment)
+        true
+
+let emitView (e: int64) : unit =
+    if get e BDraws = 0L || not (sameBytes (e + BView) (e + EView) 24L) then
+        move (e + BView) (e + EView) 24L
         command e 0x0206 // SetViewport
         let mutable i = 0L
         while i < 6L do
             emit32 e (read32 (e + EView + i * 4L))
             i <- i + 1L
-        if read32 (e + EClip + 8L) <> 0L then
-            command e 0x0207 // SetScissorRect
-            i <- 0L
-            while i < 4L do
-                emit32 e (read32 (e + EClip + i * 4L))
-                i <- i + 1L
-        command e 0x020A // Draw
-        emit32 e count
-        emit32 e 1L
-        emit32 e 0L
-        emit32 e 0L
-        endPass e
-        if group <> 0L then handleCommand e 0x0011 group // DestroyBindGroup
-        handleCommand e 0x0002 buffer // DestroyBuffer
-        let used = get e EUsed
-        if get e EFailed = 0L && used + size <= FrameCapacity then
-            let grant = get e EFrame + used
-            if pixelAt <> 0L then move grant (get p PVertexConstants) pixelAt
-            if bit inputs 33L <> 0L then
-                move (grant + pixelAt) (get p PPixelConstants) PixelConstantBytes
-                let mutable at = grant + pixelAt + PixelConstantBytes
-                while at < grant + verticesAt do
-                    ptrWrite64 at 0L
-                    at <- at + 8L
-            move (grant + verticesAt) (get p PVertices + first * stride) (count * stride)
-        send e size 0L
 
-/// Render a valid packet with the prepared targets, textures, viewport and clip. `alpha` is an
-/// alphaKey, or 0 for a clear.
-let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs: int64) : int =
-    start e
-    let usesDepth = ((renderState >>> 2) &&& 15L) <> 0L
+/// Without a scissor, a pass that has had one gets the whole target instead.
+let emitClip (e: int64) : unit =
+    let off = read32 (e + EClip + 8L) = 0L
+    if not off || read32 (e + BClip + 8L) <> 0L then
+        let x = if off then 0L else read32 (e + EClip)
+        let y = if off then 0L else read32 (e + EClip + 4L)
+        let width = if off then get e ETargetWidth else read32 (e + EClip + 8L)
+        let height = if off then get e ETargetHeight else read32 (e + EClip + 12L)
+        if read32 (e + BClip) <> x || read32 (e + BClip + 4L) <> y ||
+           read32 (e + BClip + 8L) <> width || read32 (e + BClip + 12L) <> height then
+            write32 (e + BClip) x
+            write32 (e + BClip + 4L) y
+            write32 (e + BClip + 8L) width
+            write32 (e + BClip + 12L) height
+            command e 0x0207 // SetScissorRect
+            emit32 e x
+            emit32 e y
+            emit32 e width
+            emit32 e height
+
+/// Add a packet to the pending draws, which match and have room. If `corners` is not 0, add only
+/// that many from `first`, without indices.
+let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: int64) : unit =
+    let vertexSize = vertexConstantSize inputs
+    let newVertex = vertexSize <> 0L && uploadBank e BVertexAt (get p PVertexConstants) vertexSize
+    let newPixel = bit inputs 33L <> 0L && uploadBank e BPixelAt (get p PPixelConstants) PixelConstantBytes
+    let regroup = get e ELayout <> 0L && (get e BGroup = 0L || newVertex || newPixel)
+    if regroup then
+        let group = createGroup e inputs
+        let count = get e BGroupCount
+        put e (BGroups + count * 8L) group
+        put e BGroupCount (count + 1L)
+        put e BGroup group
+    let verticesAt =
+        if corners = 0L then upload e (get p PVertices) (get p PVertexBytes) 16L
+        else uploadCorners e p (countBits (inputs &&& 0xFFFFL) * 16L) first corners
+    let indexCount = if corners = 0L then get p PIndexCount else 0L
+    let indicesAt = if indexCount = 0L then 0L else upload e (get p PIndices) (indexCount * 4L) 4L
+    swapStreams e
+    if regroup then
+        command e 0x0203 // SetBindGroup
+        emit32 e 0L
+        emit64 e (get e BGroup)
+    command e 0x0204 // SetVertexBuffer
+    emit32 e 0L
+    emit64 e (get e BBuffer)
+    emit64 e verticesAt
+    emitView e
+    emitClip e
+    if indexCount = 0L then
+        command e 0x020A // Draw
+        emit32 e (if corners = 0L then get p PVertexCount else corners)
+        emit32 e 1L // Instances
+        emit32 e 0L
+        emit32 e 0L
+    else
+        put e BIndexed 1L
+        command e 0x0205 // SetIndexBuffer
+        emit64 e (get e BBuffer)
+        emit8 e 1L // Uint32
+        emit64 e indicesAt
+        command e 0x020B // DrawIndexed
+        emit32 e indexCount
+        emit32 e 1L // Instances
+        emit32 e 0L // First index
+        emit32 e 0L // Base vertex
+        emit32 e 0L
+    swapStreams e
+    put e BDraws (get e BDraws + 1L)
+
+/// Create the fixed shaders that a draw needs and that do not exist yet.
+let prepareFixedShaders (e: int64) (pixel: bool) : int =
+    if get e EFixedVertex <> 0L && (not pixel || get e EFixedPixel <> 0L) then Ok
+    else
+        let flushed = flushBatch e
+        if flushed >= 0 then
+            createFixedShader e EFixedVertex true
+            if pixel then createFixedShader e EFixedPixel false
+        flushed
+
+/// Prepare the shaders and the pipeline of a packet. `usesDepth` tells whether `renderState` has
+/// depth state. After a failure no draws are pending.
+let preparePrograms (e: int64) (p: int64) (renderState: int64) (usesDepth: bool) (alpha: int64) (inputs: int64) : int =
+    if get e BOpen = 0L then start e
     let depthState = if usesDepth && hasStencil e then renderState ||| (1L <<< 23) else renderState
     // The pass and the pipeline must agree on the color format.
     let hdr = read32 (e + EColorFormat) = FormatA16B16G16R16F
     let colorState = if hdr then depthState ||| (1L <<< 24) else depthState
     // So must the number of color targets.
     let state = if get e EPassSecond <> 0L then colorState ||| (1L <<< 25) else colorState
-    let stride = countBits (inputs &&& 0xFFFFL) * 16L
     let fixedFunction = get p PVertexShader = 0L
-    if fixedFunction then
-        createFixedShader e EFixedVertex true
-        if alpha = 0L then createFixedShader e EFixedPixel false
+    let fixedStatus = if fixedFunction then prepareFixedShaders e (alpha = 0L) else Ok
+    if fixedStatus < 0 then put e EStatus (int64 fixedStatus)
     let vertex =
-        if fixedFunction then get e EFixedVertex
+        if fixedStatus < 0 then 0L
+        elif fixedFunction then get e EFixedVertex
         else prepareShader e (get p PVertexShader) (get p PVertexShaderBytes) 0L 0L
     let pixel =
         if vertex = 0L then 0L
@@ -1009,30 +1360,63 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
         elif alpha = 0L then get e EFixedPixel
         // The worker adds alpha tests to shader model 3 tokens only, not to RGIR.
         else prepareShader e (e + EPlainCode) PlainCodeBytes alpha 0L
-    if vertex = 0L || pixel = 0L then int (get e EStatus)
+    // Whatever fails below has sent the pending draws first. Forget what the frame would have
+    // created, which was never sent.
+    if vertex = 0L || pixel = 0L then abandon e (int (get e EStatus))
     else
-        let room = ensureRoom e DrawCommandRoom
-        if room < 0 then room
+        let prepared = preparePipeline e vertex pixel state inputs
+        if prepared < 0 then abandon e prepared else Ok
+
+/// Send the pending draws, if any, and begin a batch.
+let nextBatch (e: int64) (depth: int64) (resources: int64) (limit: int64) : int =
+    let flushed = flushBatch e
+    let room = if flushed < 0 then flushed else ensureRoom e GroupCommandRoom
+    if room < 0 then abandon e room
+    else
+        beginBatch e depth resources limit
+        Ok
+
+/// Draw a packet that is too large for one buffer in several batches, each with at most `chunk`
+/// corners, a multiple of 3. The packet and its data belong to the device, not the application,
+/// and sending a batch leaves them alone. The last batch stays pending.
+let drawChunks (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources: int64) (limit: int64) (chunk: int64) : int =
+    let corners = cornerCount p
+    let mutable first = 0L
+    let mutable result = Ok
+    while result >= 0 && first < corners do
+        result <- nextBatch e depth resources limit
+        if result >= 0 then
+            let count = least chunk (corners - first)
+            appendDraw e p inputs first count
+            first <- first + count
+    result
+
+/// Add a valid packet to the pending draws, with the prepared targets, textures, viewport and clip.
+/// If it cannot join them, send them first. `alpha` is an alphaKey, or 0 for a clear. A packet
+/// that Gpu/1 has no memory for is rejected before anything changes.
+let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs: int64) : int =
+    // The pass and the pipeline must agree on whether there is depth.
+    let usesDepth = ((renderState >>> 2) &&& 15L) <> 0L
+    let depth = if usesDepth then get e ETargetDepth else 0L
+    let attachments = 1L + flag (depth <> 0L) + flag (get e EPassSecond <> 0L)
+    let samplers = samplersOf inputs
+    let resources = samplers ||| (attachments <<< 16)
+    let same = sameResources e resources
+    let limit = if same then get e BLimit else least GrantCapacity (drawBudget samplers attachments)
+    let whole = projectBytes 0L inputs (get p PVertexBytes) (get p PIndexCount * 4L) <= limit
+    let chunk =
+        if whole then 0L
+        else 3L * countTriangles (limit - projectBytes 0L inputs 0L 0L) (countBits (inputs &&& 0xFFFFL) * 16L)
+    if not whole && chunk = 0L then OutOfVideoMemory
+    else
+        let prepared = preparePrograms e p renderState usesDepth alpha inputs
+        if prepared < 0 then prepared
+        elif not whole then drawChunks e p inputs depth resources limit chunk
         else
-            preparePipeline e vertex pixel state inputs
-            // The pass and the pipeline must agree on whether there is depth.
-            let depth = if usesDepth then get e ETargetDepth else 0L
-            let space = MaxDrawBuffer - verticesOffset inputs
-            // Whole triangles per batch, counted without a variable divisor (see drawFits).
-            let triangle = stride * 3L
-            let mutable most = 0L
-            let mutable bytes = triangle
-            while bytes <= space do
-                most <- most + 3L
-                bytes <- bytes + triangle
-            let count = get p PVertexCount
-            let mutable first = 0L
-            let mutable result = Ok
-            while result = Ok && first < count do
-                let n = least most (count - first)
-                result <- drawChunk e p inputs depth first n stride
-                first <- first + n
-            result
+            let joins = get e BOpen <> 0L && same && batchMatches e depth && batchFits e p inputs
+            let ready = if joins then Ok else nextBatch e depth resources limit
+            if ready >= 0 then appendDraw e p inputs 0L 0L
+            ready
 
 /// The inputs key of a programmable packet, or -1 if the packet is invalid.
 let packetInputs (p: int64) : int64 =
@@ -1083,9 +1467,14 @@ let prepareTextures (e: int64) (samplers: int64) : int =
     result
 
 let fillNull (e: int64) (samplers: int64) : int =
-    start e
-    prepareNull e
-    let sent = if get e ECommands = 0L then Ok else send e 0L 0L
+    let missing = get e ENullView = 0L || get e ENullSampler = 0L
+    let flushed = if missing then flushBatch e else Ok
+    let sent =
+        if not missing || flushed < 0 then flushed
+        else
+            start e
+            prepareNull e
+            send e 0L
     if sent >= 0 then
         let mutable i = 0L
         while i < 16L do
@@ -1112,6 +1501,11 @@ let clearSecond (e: int64) (p: int64) (state: int64) (inputs: int64) (first: int
         put e ETargetColor (get e ETargetSecond)
         drawPacket e p state 0L inputs
 
+/// Send the draws of a clear, which ended with `result`: no clear stays pending.
+let finishClear (e: int64) (result: int) : int =
+    let flushed = flushBatch e
+    if result < 0 then result else flushed
+
 /// Check and render a packet of a draw or of a clear: the scissor test applies to both, but the
 /// alpha test only to draws. `alpha` is as in drawPacket. A draw without a depth test still
 /// attaches the bound depth target, if there is one, and leaves its contents alone. Only a draw
@@ -1135,8 +1529,13 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
             let transforms = if own && get p PVertexConstantUsed <> 0L then 1L <<< 34 else 0L
             let inputs = if fixedFunction then 3L else packetInputs p ||| transforms
             let stride = countBits (inputs &&& 0xFFFFL) * 16L
-            if inputs < 0L || get p PVertices = 0L || count < 3L || count > MaxPacketVertexBytes || count % 3L <> 0L ||
-               count * stride <> get p PVertexBytes || count * stride > MaxPacketVertexBytes then InvalidCall
+            // With indices there may be fewer vertices than corners. The indices are already checked.
+            let elements = cornerCount p
+            let indexed = get p PIndexCount <> 0L
+            if inputs < 0L || get p PVertices = 0L || count < 1L || count > MaxPacketVertexBytes ||
+               count * stride <> get p PVertexBytes || count * stride > MaxPacketVertexBytes ||
+               elements < 3L || elements > MaxPacketVertexBytes || elements % 3L <> 0L ||
+               elements * stride > MaxPacketVertexBytes || (indexed && get p PIndices = 0L) then InvalidCall
             else
                 let resolved = resolveTargets e
                 let targets = if resolved < 0 then resolved else checkSecond e d (get p PColorMask)
@@ -1170,7 +1569,8 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                             let state = stateKey d depth opaque
                             let retained = not clearing && not depth && get e ETargetDepth <> 0L
                             let drawn = drawPacket e p (if retained then state ||| RetainDepth else state) alpha inputs
-                            if clearing then clearSecond e p (stateKey d false opaque) inputs drawn else drawn
+                            if clearing then finishClear e (clearSecond e p (stateKey d false opaque) inputs drawn)
+                            else drawn
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDraw")>]
 let engineDraw (e: int64) (d: int64) (p: int64) : int = renderPacket e d p (alphaKey d) false
@@ -1407,7 +1807,7 @@ let clearView (e: int64) (d: int64) (flags: int64) (fill: int64) (z: int64) : in
     // No culling or blending; depth is ALWAYS with writes.
     let color = if (flags &&& 1L) <> 0L then 15L <<< 7 else 0L
     let state = if (flags &&& 2L) <> 0L then color ||| (8L <<< 2) ||| (1L <<< 6) else color
-    clearSecond e p color 3L (drawPacket e p state 0L 3L)
+    finishClear e (clearSecond e p color 3L (drawPacket e p state 0L 3L))
 
 /// Is D24S8 bound?
 let stencilBound (e: int64) : bool = getDepthFormat (e + EDepthFormat) >= 0L && hasStencil e
@@ -1425,7 +1825,9 @@ let engineClear (e: int64) (d: int64) (flags: int64) (fill: int64) (depth: int64
     let z = if depth = 0x80000000L then 0L else depth
     let clearsDepth = (flags &&& 2L) <> 0L
     let clearsStencil = (flags &&& 4L) <> 0L
-    if flags < 1L || flags > 7L || (clearsDepth && not (unit32 z)) ||
+    let flushed = flushBatch e
+    if flushed < 0 then flushed
+    elif flags < 1L || flags > 7L || (clearsDepth && not (unit32 z)) ||
        (clearsStencil && not (stencilBound e)) then InvalidCall
     elif clearsStencil && not (stencilClearable e d) then NotAvailable
     else
@@ -1444,7 +1846,7 @@ let engineClear (e: int64) (d: int64) (flags: int64) (fill: int64) (depth: int64
                 (if attached then get e ETargetDepth else 0L) (flag clearsDepth) (if clearsDepth then z else One32)
                 (if clearsStencil then stencil &&& 255L else -1L)
             endPass e
-            send e 0L 0L
+            send e 0L
 
 // --- lifetime ------------------------------------------------------------------
 
@@ -1461,6 +1863,8 @@ let destroyTargets (e: int64) : unit =
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreReset")>]
 let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) : int =
     resetStages e
+    // The draws are for targets that are about to go. If they fail, that is no reason not to reset.
+    flushBatch e |> ignore
     if width < 1L || height < 1L || width > MaxTargetExtent || height > MaxTargetExtent then InvalidCall
     else
         start e
@@ -1477,17 +1881,20 @@ let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) :
         if get e EColor > 0xFFFFFFFFL then put e EFailed 1L
         beginPass e (get e EColorView) 1L 0xFF000000L (get e EDepthView) 1L One32 0L
         endPass e
-        send e 0L 0L
+        send e 0L
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePresent")>]
 let enginePresent (e: int64) : int =
-    if get e EColor = 0L then InvalidCall
+    let flushed = flushBatch e
+    if flushed < 0 then flushed
+    elif get e EColor = 0L then InvalidCall
     else
         start e
-        send e 0L (get e EColor)
+        send e (get e EColor)
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreShutdown")>]
 let engineShutdown (e: int64) : int =
+    flushBatch e |> ignore
     start e
     destroyTargets e
     destroyField e 0x0009 ENullView
@@ -1510,4 +1917,4 @@ let engineShutdown (e: int64) : int =
             handleCommand e 0x000D (get entry 0L)
             put entry 0L 0L
         i <- i + 1L
-    if get e ECommands = 0L then Ok else send e 0L 0L
+    if get e ECommands = 0L then Ok else send e 0L

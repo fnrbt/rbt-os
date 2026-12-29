@@ -1,6 +1,7 @@
 // Desktop RbtSubmitGpu for d3d9.c and d3d11: hands one encoded GPU frame to the
-// kernel with a direct NT system call. RbtReadGpu, for the D3D9 engine only, also
-// returns what the frame read back. Freestanding Win64, with no imports.
+// kernel with a direct NT system call, and waits for it and all earlier ones. For the
+// D3D9 engine only, RbtSubmitDrawGpu need not wait, and RbtReadGpu also returns what the
+// frame read back. Freestanding Win64, with no imports.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -47,6 +48,18 @@ enum {
     EnvelopeMagic = 0x31444e52,
     EnvelopeHeader = 16
 };
+
+// Marks a submission of RbtSubmitGpu's call as draws, in the upper half of its lengths.
+#define DRAW_SUBMISSION ((uint64_t)1 << 32)
+
+// Submit draws, which may still be running, or waiting to, on return. A later failure is
+// reported by the next RbtSubmitGpu or RbtReadGpu, both of which wait for them. The frame has
+// been copied by then. It cannot present a texture.
+BOOL WINAPI RbtSubmitDrawGpu(HWND window, const uint32_t *frame, UINT bytes) {
+    if (!window || !frame || bytes < SubmitMinBytes || bytes > SubmitMaxBytes || (bytes & 3) || frame[3])
+        return FALSE;
+    return gpuCall(SubmitGpuCall, window, frame, DRAW_SUBMISSION | bytes, NULL);
+}
 
 // Run one batch that ends in a readback and wait for its bytes. The envelope is
 // magic, command bytes, grant count, presented texture, then the padded commands.

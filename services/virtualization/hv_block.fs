@@ -8,6 +8,9 @@ type HvDiskPort = private {
     Request: SendEndpoint
     Reply: RecvEndpoint
     Capacity: int64
+    // The provider spawned for a direct grant, zero for any other port. It is
+    // only compared with, and never leaves this private record.
+    WindowProvider: ProcIdentity
 }
 
 // Provider is zero for a prebound port, whose service this lease does not own.
@@ -40,6 +43,19 @@ let HV_DISK_FLUSH = 3
 
 let hvDiskCapacity (port: HvDiskPort) = port.Capacity
 let hvDiskForChild (lease: HvDiskLease) = lease.Port
+
+/// Whether a direct grant is still served by the provider it was opened with,
+/// so data already read from it may still be handed out. Both endpoint lookups
+/// fail once the port is revoked, moved on or reused. Always false for a COW
+/// or prebound port. This only observes the port; it permits no I/O.
+/// It runs for every page handed out, so it checks the provider's own process
+/// slot for the same generation instead of searching the process table.
+let hvDiskWindowLive (port: HvDiskPort) : bool =
+    let serial = int (int64 port.WindowProvider >>> 32)
+    serial > 0 &&
+    endpointReceiverForSend port.Request = serial &&
+    endpointSenderForRecv port.Reply = serial &&
+    ipcSerialOfPid (int (procIdentityPid port.WindowProvider)) = serial
 
 let hvDiskMove (port: HvDiskPort) identity keepTransfer =
     let tx = endpointMoveSend port.Request identity keepTransfer
@@ -193,7 +209,11 @@ let private hvDiskSpawn (grant: HvDiskGrant) =
                 | Direct backing -> bdevPartitionBlocks backing
                 | CowView (baseView, _) -> bdevPartitionBlocks baseView - 1L
                 | Prebound bound -> bound.Capacity
-            let port = { Request = reqTx; Reply = respRx; Capacity = capacity }
+            let windowProvider =
+                match grant with
+                | Direct _ -> provider
+                | CowView _ | Prebound _ -> 0L<procidentity>
+            let port = { Request = reqTx; Reply = respRx; Capacity = capacity; WindowProvider = windowProvider }
             Some { Port = port; RequestCtl = reqCtl; ReplyCtl = respCtl; Provider = provider }
 
 let hvDiskOpen (grant: HvDiskGrant) =
@@ -398,7 +418,7 @@ let hvRamAttach (store: HvRamStore) : HvDiskGrant option =
             store.RamReplyCtl <- replyCtl
             store.RamPhase <- hvRamLeased
             if syncUntil (endpointRecvEvent replyRx) (deadlineInMs 5000L<ms>) = 0 then
-                Some (Prebound { Request = requestTx; Reply = replyRx; Capacity = store.RamSectors })
+                Some (Prebound { Request = requestTx; Reply = replyRx; Capacity = store.RamSectors; WindowProvider = 0L<procidentity> })
             else
                 putS "[HV] volatile disk attachment was not ready\n"
                 hvRamDetach store
@@ -446,7 +466,7 @@ let hvDiskBind (device: BlockClient.Device) : (HvDiskService * HvDiskGrant) opti
                   SvcRequestCtl = requestCtl; SvcReplyCtl = replyCtl
                   SvcBlock = Array.zeroCreate<byte> (int HV_DISK_SECTOR)
                   SvcLive = true; SvcBusy = false; SvcOmitted = false }
-            Some (service, Prebound { Request = requestTx; Reply = replyRx; Capacity = device.Capacity })
+            Some (service, Prebound { Request = requestTx; Reply = replyRx; Capacity = device.Capacity; WindowProvider = 0L<procidentity> })
 
 /// Revoke both endpoints. A waiting client sees EOF. Harmless when repeated,
 /// and safe from inside a device callback.

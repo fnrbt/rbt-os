@@ -1,4 +1,6 @@
-// Synchronous Direct3D 9 rendering. Include after windows.h and d3d9.h.
+// Direct3D 9 rendering. Include after windows.h and d3d9.h. Clears and presents are synchronous.
+// Consecutive draws with the same targets, pipeline and textures collect in one batch, which the
+// next incompatible operation or EngineFlush sends.
 #ifndef ENGINE_H
 #define ENGINE_H
 
@@ -23,8 +25,15 @@ HRESULT EngineClear(DWORD flags, D3DCOLOR fill, float z, DWORD stencil);
 
 // Draw a triangle list with the render states and scissor of d3d9.c. With neither shader, the vertices
 // are the 32-byte clip-space position and color that D3d9.fs produces. The alpha test is part
-// of the pixel shader module that the engine creates.
+// of the pixel shader module that the engine creates. The packet and what it points at are copied.
+// The draw may stay pending; a failure of earlier pending draws can also be returned here.
 HRESULT EngineDraw(const struct ProgramPacket *packet);
+
+// Hand pending draws to D3d9SendDraw, without waiting for them. It allocates a fresh handle
+// for Finish, and handles must increase in submission order, so call it before allocating any
+// handle outside the engine or sending any other commands, and before destroying or reading what
+// draws may use. Does nothing if no draw is pending.
+HRESULT EngineFlush(void);
 
 // Texture stage states of the fixed-function pipeline. EngineReset restores the defaults.
 // Every valid state is stored; EnginePrepareFixed rejects what cannot be drawn.
@@ -49,6 +58,9 @@ UINT64 EngineBackTexture(void);
 
 // Submit one Render/1 envelope and wait for it. A failure may lose the objects it creates.
 HRESULT D3d9Send(const UINT *data, UINT byteCount);
+// Submit an envelope that only draws. The data may be overwritten as soon as this returns. It must
+// not call back into the engine.
+HRESULT D3d9SendDraw(const UINT *data, UINT byteCount);
 // Handles increase, across all users of the provider connection.
 UINT64 D3d9NextHandle(void);
 // Address of struct State.

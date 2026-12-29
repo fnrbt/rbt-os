@@ -2,6 +2,9 @@
 // blit-replay.fsx, which executes it at once, and receives readbacks on standard input.
 // A request is uint32 frame bytes, uint32 readback bytes (0: none), then the frame.
 // Only a readback has a reply, which is exactly its bytes.
+//
+// With D3D9_TRACE_ASYNC, for resident-scene-replay.fsx, bit 31 of the readback bytes marks
+// the frames of RbtSubmitDrawGpu. blit-replay.fsx does not know that bit.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -12,6 +15,11 @@ enum {
     ReadMaxBytes = 1024, ReadMaxOutput = 262144,
     EnvelopeMagic = 0x31444e52, EnvelopeHeader = 16
 };
+#ifdef D3D9_TRACE_ASYNC
+#define DRAW_ROUTE 0x80000000u
+#else
+#define DRAW_ROUTE 0u
+#endif
 
 static BOOL put(const void *data, DWORD size)
 {
@@ -49,6 +57,12 @@ BOOL WINAPI RbtSubmitGpu(HWND window, const uint32_t *frame, UINT bytes)
 {
     if (!window || !frame || bytes < SubmitMinBytes || bytes > SubmitMaxBytes || (bytes & 3)) return FALSE;
     return request(frame, bytes, 0);
+}
+
+BOOL WINAPI RbtSubmitDrawGpu(HWND window, const uint32_t *frame, UINT bytes)
+{
+    if (!window || !frame || bytes < SubmitMinBytes || bytes > SubmitMaxBytes || (bytes & 3) || frame[3]) return FALSE;
+    return request(frame, bytes, DRAW_ROUTE);
 }
 
 BOOL WINAPI RbtReadGpu(HWND window, const uint32_t *frame, UINT bytes, void *output, UINT outputBytes)

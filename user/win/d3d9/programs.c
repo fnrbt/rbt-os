@@ -29,7 +29,12 @@ static struct Object {
     int64_t externals, definitions;
 } objects[MaxObjects];
 static _Alignas(16) BYTE arena[ArenaBytes]; // Shader code and declarations
-static _Alignas(16) BYTE vertices[VertexCapacity]; // The last draw
+// The last draw. A vertex has at least one float4, which bounds the corners of a draw, and so
+// its indices and distinct vertices.
+enum { PackSlots = VertexCapacity / 16 };
+static _Alignas(16) BYTE vertices[VertexCapacity];
+static uint32_t packedIndices[PackSlots], packedSlots[PackSlots];
+static int64_t packedNumbers[PackSlots];
 
 static const IID *const iids[] = {
     &IID_IUnknown, &IID_IDirect3DVertexShader9, &IID_IDirect3DPixelShader9,
@@ -56,9 +61,15 @@ static struct State {
     float vertexF[256][4], pixelF[224][4];
     int vertexI[16][4], pixelI[16][4];
     BOOL vertexB[16], pixelB[16];
+    // D3d9ProgramReset clears the constants, up to here.
+    uint32_t *packedIndices;
+    int64_t *packedNumbers;
+    uint32_t *packedSlots;
+    int64_t packedVertexCount, packedIndexCount;
 } state = {
     .vtables = {&vertexMethods, &pixelMethods, &declarationMethods, &queryMethods}, .iids = iids,
-    .objects = objects, .arena = arena, .vertices = vertices, .vertexCapacity = sizeof vertices
+    .objects = objects, .arena = arena, .vertices = vertices, .vertexCapacity = sizeof vertices,
+    .packedIndices = packedIndices, .packedNumbers = packedNumbers, .packedSlots = packedSlots
 };
 
 // The layouts Programs.fs relies on.
@@ -94,7 +105,13 @@ AT(struct State, vertexI, 9056);
 AT(struct State, pixelI, 9312);
 AT(struct State, vertexB, 9568);
 AT(struct State, pixelB, 9632);
-_Static_assert(sizeof(struct State) == 9696, "state");
+AT(struct State, packedIndices, 9696);
+AT(struct State, packedNumbers, 9704);
+AT(struct State, packedSlots, 9712);
+AT(struct State, packedVertexCount, 9720);
+AT(struct State, packedIndexCount, 9728);
+_Static_assert(sizeof(struct State) == 9736, "state");
+_Static_assert(PackSlots == 65536, "packing tables");
 AT(D3DVERTEXELEMENT9, Offset, 2);
 AT(D3DVERTEXELEMENT9, Type, 4);
 AT(D3DVERTEXELEMENT9, Usage, 6);
@@ -102,7 +119,9 @@ _Static_assert(sizeof(D3DVERTEXELEMENT9) == 8, "vertex elements");
 AT(struct ProgramPacket, vertices, 48);
 AT(struct ProgramPacket, inputLocations, 80);
 AT(struct ProgramPacket, colorMask, 112);
-_Static_assert(sizeof(struct ProgramPacket) == 120, "packet");
+AT(struct ProgramPacket, indices, 120);
+AT(struct ProgramPacket, indexCount, 128);
+_Static_assert(sizeof(struct ProgramPacket) == 136, "packet");
 
 #define P(pointer) ((int64_t)(uintptr_t)(pointer))
 #define U(value) ((int64_t)(uint32_t)(value))
@@ -129,7 +148,7 @@ int32_t D3d9ProgramSetStream(int64_t, int64_t, int64_t, int64_t, int64_t, int64_
 int32_t D3d9ProgramGetStream(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 void D3d9ProgramReset(int64_t);
 int32_t D3d9ProgramCreateQuery(int64_t, int64_t, int64_t);
-int32_t D3d9ProgramIssue(int64_t, int64_t);
+int32_t D3d9ProgramIssue(int64_t, int64_t, int64_t);
 int32_t D3d9ProgramGetData(int64_t, int64_t, int64_t, int64_t);
 int32_t D3d9ProgramDraw(int64_t, int64_t);
 
@@ -203,7 +222,14 @@ static HRESULT WINAPI declarationElements(Declaration *self, D3DVERTEXELEMENT9 *
 
 static D3DQUERYTYPE WINAPI queryType(Query *) { return D3DQUERYTYPE_EVENT; }
 static DWORD WINAPI queryDataSize(Query *) { return sizeof(BOOL); }
-static HRESULT WINAPI queryIssue(Query *self, DWORD flags) { return D3d9ProgramIssue(P(self), U(flags)); }
+
+// The event is complete as soon as it has been issued, so wait here for the draws before it.
+static HRESULT WINAPI queryIssue(Query *self, DWORD flags)
+{
+    const HRESULT drained = flags == D3DISSUE_END ? D3d9Drain() : D3D_OK;
+    return D3d9ProgramIssue(P(self), U(flags), I(drained));
+}
+
 static HRESULT WINAPI queryData(Query *self, void *data, DWORD size, DWORD flags)
 {
     return D3d9ProgramGetData(P(self), P(data), U(size), U(flags));

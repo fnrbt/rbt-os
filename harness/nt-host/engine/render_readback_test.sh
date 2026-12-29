@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Host regression test of desktop GPU readback, app syscall 0x71000006. The pieces under
-# test are extracted from the sources as they stand: the executive's services from
-# split_desktop.inc, split.c and rbtcap.c, then the host's and pager's from
-# os/usermode.fs over the real user/render.fs, with their syscall metrics. Needs a C compiler and dotnet: no engine
-# build and no cache.
+# Host regression test of desktop GPU readback, app syscall 0x71000006, and of plain and
+# deferred submissions, 0x71000002. The pieces under test are extracted from the sources as
+# they stand: the executive's services from split_desktop.inc, split.c and rbtcap.c, then
+# the host's and pager's from os/usermode.fs over the real user/render.fs, with their
+# syscall metrics. The MODELED lines it prints compare synchronous and deferred frames on
+# a simulated clock. Needs a C compiler and dotnet: no engine build and no cache.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
@@ -45,6 +46,8 @@ cut_between() {
 um=$root/os/usermode.fs
 {
     cat "$here/render_readback_doubles.fsx"
+    # The real allocator's rounding, which the deferred budget charges.
+    cut_between "$root/os/ipc.fs" '^let bufOrderOf ' '^$'
     echo 'module Render ='
     # Without moving lanes and the lane factory, which readback does not use.
     sed '1d; /^let move /,/^$/d; /^\/\/ ---- factory/,$d; s/^/    /' "$root/user/render.fs"
@@ -84,6 +87,9 @@ FS
         cut_between "$um" '^let private childBufferValid ' '^$'
         cut_between "$um" '^let private childRangeWritable ' '^$'
         cut_between "$um" '^let private renderSnapshot ' '^$'
+        cut_between "$um" '^let private renderPause ' '^$'
+        cut_between "$um" '^let private renderDrain ' '^$'
+        cut_between "$um" '^let private renderDefer ' '^$'
         cut_between "$um" '^let private renderRun ' '^$'
         cut_between "$um" '^let private renderPresent ' '^$'
         cut_between "$um" '^let private readbackPublish ' '^$'
@@ -92,7 +98,7 @@ FS
 // The state of serveEngine that its local functions close over.
 type EngineSpace = { Token: int; Tables: KPtr; Delegation: int64 }
 let spaces : EngineSpace option[] = Array.create 3 None
-let renders : Render.Port option[] = Array.create 3 None
+let renders : Render.Deferred option[] = Array.create 3 None
 let exited : int[] = Array.zeroCreate 3
 let mutable active = 0
 let mutable screen : DesktopScreen option = Some { Client = 1 }
@@ -100,6 +106,7 @@ let target = 1
 let renderPage = page ()
 FS
         cut_between "$um" '^    let find token =' '^        i$' | sed 's/^    //'
+        cut_between "$um" '^    let detachRender ' '^        [|] _ -> [(][)]' | sed 's/^    //'
         cut_between "$um" '^    let liveSpace ' '^            [|] _ -> None' | sed 's/^    //'
         cut_between "$um" '^    let submitRender ' '^        [|] _ -> false' | sed 's/^    //'
     } | sed 's/^let private /let /; s/^type private /type /'

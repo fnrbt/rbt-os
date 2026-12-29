@@ -47,7 +47,7 @@ struct TexSurface {
     int64_t pitch, bytes;
     UINT64 texture, view;  // renderer handles, or 0
     UINT64 srgbView;       // of the same texture, created when first sampled as sRGB
-    UINT64 frame;          // the last frame that used these handles
+    UINT64 frame;          // the last operation that used these handles; see TexFrameDone
     RECT dirty;            // for UpdateTexture; right is 0 if clean
     UINT width, height;
     DWORD lockFlags;
@@ -92,10 +92,11 @@ static struct {
     struct TexResource *textures[TexStages];
     DWORD states[TexStages][TexSamplerStates];
     UINT64 samplers[TexSamplers];
-    // Replaced or released handles that the queued frame still uses.
+    // Replaced or released handles that the current operation still uses. The engine's queued
+    // draws may use any handle: TxDestroy flushes them.
     struct { UINT64 texture, view, srgbView; } deferred[TexMaxRetained];
     UINT deferredCount;
-    // Handles the queued frame uses, deferred ones included. Reserving the room when
+    // Handles the operation uses, deferred ones included. Reserving the room when
     // a handle is first used means that deferring it later cannot fail.
     UINT retained;
 } tex;
@@ -468,7 +469,8 @@ static BOOL texIsBeingWritten(const struct TexSurface *s)
     return s->locked && !(s->lockFlags & D3DLOCK_READONLY);
 }
 
-// PreLoad cannot report a failure; the draw will try again and does.
+// PreLoad cannot report a failure; the draw will try again and does. If the upload finds that
+// earlier draws failed, the device is lost.
 static void texPreLoad(struct TexSurface *s)
 {
     const struct TexResource *r = s->parent;
@@ -796,7 +798,11 @@ HRESULT WINAPI TexDeviceEvictManagedResources(IDirect3DDevice9 *)
     for (struct TexResource *r = tex.all; r; r = r->next)
         if (r->pool == D3DPOOL_MANAGED)
             for (UINT i = 0; i < r->faces * r->levels; ++i) texRetire(&r->surfaces[i]);
+#ifdef D3D9_ENGINE
+    return D3d9FlushDraws(); // Fails if destroying a texture lost the device.
+#else
     return S_OK;
+#endif
 }
 
 // --- render targets -------------------------------------------------------------------------
@@ -987,8 +993,8 @@ HRESULT WINAPI TexDeviceUpdateTexture(IDirect3DDevice9 *, IDirect3DBaseTexture9 
 #ifdef D3D9_ENGINE
 // --- readback, stretching and fills -------------------------------------------------------------
 
-// Rendering is synchronous, so the renderer's copy of a target is always current. It is the
-// only one: pixels pass through temporary memory.
+// The only copy of a target is the renderer's: pixels pass through temporary memory. The Tx
+// functions flush queued draws first, and then wait for all of them, so it is current.
 
 static BOOL texIsTarget(const struct TexSurface *s) { return (s->parent->usage & D3DUSAGE_RENDERTARGET) != 0; }
 
@@ -1276,6 +1282,31 @@ HRESULT TexPrepare(UINT stage, UINT64 *view, UINT64 *sampler)
     // the LOD of a managed texture selects a level; texSetLod has clamped it.
     return TexPrepareSubresource(stage, 0, r->lod, view, sampler);
 }
+
+#ifdef D3D9_ENGINE
+UINT TexDrawBudget(UINT samplerMask, UINT attachments)
+{
+    enum { MaxResources = 16, MaxBytes = 64 << 20, Page = 4096 }; // limits of Gpu/1
+    if (samplerMask >> TexStages || attachments >= MaxResources) return 0;
+    const struct TexResource *seen[TexStages]; // NULL is the shared black texture
+    UINT count = 0, available = MaxBytes;
+    for (UINT mask = samplerMask; mask; mask &= mask - 1) {
+        const struct TexResource *r = tex.textures[__builtin_ctz(mask)];
+        UINT i = 0;
+        while (i < count && seen[i] != r) ++i;
+        if (i < count) continue;
+        seen[count++] = r;
+        if (attachments + 1 + count > MaxResources) return 0; // 1 for the shared buffer
+        if (r && (r->usage & D3DUSAGE_RENDERTARGET)) continue; // lives in the renderer
+        // The level that TexPrepare selects. Sides are at most TexMaxSide, so this cannot overflow.
+        const struct TexSurface *s = r ? &r->surfaces[r->lod] : NULL;
+        const UINT bytes = s ? (s->width * s->height * 4 + Page - 1) & ~(UINT)(Page - 1) : Page;
+        if (bytes >= available) return 0; // leaves nothing for the buffer
+        available -= bytes;
+    }
+    return available;
+}
+#endif
 
 // --- device lifetime -------------------------------------------------------------------------------
 

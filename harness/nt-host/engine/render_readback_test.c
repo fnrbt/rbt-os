@@ -212,6 +212,8 @@ static void test_lengths(void)
     static const ULONG bad[][2] = {
         { 0, 64 }, { 24, 64 }, { 126, 64 }, { 1028, 64 }, { 4194304, 64 }, { 0xfffffffc, 64 },
         { 128, 0 }, { 128, 2 }, { 128, 66 }, { 128, 262148 }, { 128, 0xfffffffc },
+        /* The plain service's deferred bit is an output length here. */
+        { 128, 1 },
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         reset();
@@ -267,6 +269,44 @@ static void test_plain(void)
     CHECK(!renders);
 }
 
+/* Bit 32 of the plain service's length marks a draw that the host may defer. The
+ * executive checks the length without it, and passes nothing of it to the host, which
+ * reads the caller's register itself. */
+static void test_deferred(void)
+{
+    const ULONG64 mark = 1ull << 32;
+    static const ULONG sizes[] = { 28, 128, 4096 };
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        reset();
+        CHECK(invoke(0x71000002, WINDOW, COMMANDS, mark | sizes[i], 0) == STATUS_SUCCESS);
+        const ULONG64 call[] = { TICKET, 77, 32, 16, WINDOW };
+        CHECK(renders == 1 && safepoints == 1 && !memcmp(rendered, call, sizeof(call)));
+        /* Exactly the commands were made resident. */
+        ULONG64 pages = ((COMMANDS + sizes[i] - 1) >> PAGE_SHIFT) - (COMMANDS >> PAGE_SHIFT) + 1;
+        for (ULONG64 p = 0; p < PAGES; ++p) CHECK(areas[0].Resident[p] == (p < pages) && !areas[1].Resident[p]);
+    }
+    /* Any other high bit, with or without the mark, and lengths that are bad without it. */
+    for (int bit = 33; bit < 64; ++bit)
+        for (int marked = 0; marked < 2; ++marked) {
+            reset();
+            CHECK(invoke(0x71000002, WINDOW, COMMANDS, 1ull << bit | (marked ? mark : 0) | 128, 0) ==
+                  STATUS_INVALID_PARAMETER);
+            CHECK(!renders && !faults);
+        }
+    static const ULONG bad[] = { 0, 24, 126, 4194308, 0xfffffffc };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        reset();
+        CHECK(invoke(0x71000002, WINDOW, COMMANDS, mark | bad[i], 0) == STATUS_INVALID_PARAMETER && !renders);
+    }
+    reset();
+    CHECK(invoke(0x71000002, WINDOW, EXECUTIVE, mark | 128, 0) == STATUS_ACCESS_VIOLATION && !renders);
+    reset();
+    CHECK(invoke(0x71000002, WINDOW + 1, COMMANDS, mark | 128, 0) == STATUS_ACCESS_DENIED && !renders);
+    reset();
+    host = -5;
+    CHECK(invoke(0x71000002, WINDOW, COMMANDS, mark | 128, 0) == STATUS_UNSUCCESSFUL && renders == 1 && !safepoints);
+}
+
 int main(void)
 {
     /* RbtDesktopRender finds the window manager's resolver at a fixed address. */
@@ -279,7 +319,8 @@ int main(void)
     test_ranges();
     test_owner();
     test_plain();
+    test_deferred();
     CHECK(!select_service(0x71000005) && !select_service(0x71000007));
-    puts("PASS: executive readback admission, ownership and plain submissions");
+    puts("PASS: executive readback admission, ownership, plain and deferred submissions");
     return 0;
 }

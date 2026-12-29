@@ -18,6 +18,14 @@
 #define RBT_PROFILE_MAX_SECTORS 262144u
 #define RBT_INSTALL_BATCH 8u /* One grant page. */
 
+/* If the pager offers windows, one read of 9..64 sectors is staged there and
+ * then collected a grant page at a time. Each command takes its LBA in the
+ * grant. Any other disk command in between discards what is left. */
+#define RBT_INSTALL_WINDOW_QUERY 0x3d900040u
+#define RBT_INSTALL_WINDOW 64u
+#define RBT_INSTALL_START 0x3d580000u /* | total; yields the first page */
+#define RBT_INSTALL_CONTINUE 0x3d540000u /* | sectors left; yields the next page */
+
 extern LONG64 RbtCall(ULONG);
 
 typedef struct {
@@ -26,6 +34,7 @@ typedef struct {
     ULONG Sectors; /* Visible sectors; the next LBA is reserved. */
     ULONG Read, Write, Flush;
     ULONG InstallSectors, ProfileSectors; /* Zero if absent. */
+    BOOLEAN InstallWindow; /* The pager offers windowed installation reads. */
 } RBT_DISK;
 
 /* Set once at driver init. Game media shares this disk's grant and IoLock. */
@@ -123,15 +132,25 @@ NTSTATUS RbtGameTransfer(BOOLEAN profile, BOOLEAN write, ULONG lba, ULONG count,
 
     PUCHAR buffer = bytes;
     NTSTATUS status = STATUS_SUCCESS;
+    ULONG staged = 0; /* Sectors of the current window not yet collected. */
     KeAcquireGuardedMutex(&game_disk->IoLock);
     while (count) {
-        ULONG batch = profile ? 1 : min(count, RBT_INSTALL_BATCH);
+        ULONG batch = profile ? 1 : min(staged ? staged : count, RBT_INSTALL_BATCH);
         ULONG length = batch * RBT_DISK_SECTOR_SIZE;
         ULONG command;
         if (profile) {
             command = RBT_PROFILE_READ | lba;
         } else {
-            command = RBT_INSTALL_READ | (batch - 1);
+            if (staged) {
+                command = RBT_INSTALL_CONTINUE | staged;
+                staged -= batch;
+            } else if (game_disk->InstallWindow && count > RBT_INSTALL_BATCH) {
+                ULONG total = min(count, RBT_INSTALL_WINDOW);
+                command = RBT_INSTALL_START | total;
+                staged = total - batch;
+            } else {
+                command = RBT_INSTALL_READ | (batch - 1);
+            }
             *(volatile ULONG *)RBT_DISK_GRANT = lba;
         }
         if (RbtCall(command)) {
@@ -275,6 +294,8 @@ static NTSTATUS NTAPI disk_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING re
     ULONG install, profile;
     if (!media_capacity(RBT_INSTALL_CAPACITY, RBT_INSTALL_MAX_SECTORS, &install) ||
         !media_capacity(RBT_PROFILE_CAPACITY, RBT_PROFILE_MAX_SECTORS, &profile)) return STATUS_INVALID_PARAMETER;
+    /* Any other answer, such as an older pager's zero, means short reads only. */
+    BOOLEAN window = install && RbtCall(RBT_INSTALL_WINDOW_QUERY) == RBT_INSTALL_WINDOW;
 
     driver->Flags |= DRVO_LEGACY_DRIVER;
     driver->MajorFunction[IRP_MJ_CREATE] = disk_dispatch;
@@ -299,6 +320,7 @@ static NTSTATUS NTAPI disk_driver_init(PDRIVER_OBJECT driver, PUNICODE_STRING re
     disk->Flush = selector[3];
     disk->InstallSectors = install;
     disk->ProfileSectors = profile;
+    disk->InstallWindow = window;
     game_disk = disk;
     device->SectorSize = RBT_DISK_SECTOR_SIZE;
     device->Flags |= DO_BUFFERED_IO;

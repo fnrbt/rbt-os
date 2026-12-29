@@ -24,11 +24,10 @@ extern NTSTATUS NTAPI RbtDesktopRender(ULONG_PTR hwnd, const VOID *cmd, ULONG by
 /* boot.c: run the desktop pump here if it is overdue. Can switch threads, and
  * does not return once the desktop is closing. */
 extern VOID NTAPI RbtDesktopSafePoint(VOID);
-#if RBT_NT_ASYNC
-/* boot.c: deliver the clock interrupts owed for a client's run. Can switch
- * threads. Call at PASSIVE_LEVEL, with no client running. */
-extern VOID NTAPI RbtDesktopCollected(VOID);
-#endif
+/* boot.c: deliver the clock interrupts owed for a client's run, then do the same.
+ * trap is the client's, and linked. stamp is the host's clock at the stop, or
+ * MAXULONG to read the clock. Call at PASSIVE_LEVEL, with no client running. */
+extern VOID NTAPI RbtDesktopCollected(PKTRAP_FRAME trap, ULONG stamp);
 
 /* static NTSTATUS desktop_policy(GUEST *guest, ULONG service, const ULONG64 *args, ULONG count)
  * STATUS_SUCCESS admits the call. It uses client_range, admit and capture. */
@@ -51,13 +50,16 @@ extern VOID NTAPI RbtSplitReturn(PKTRAP_FRAME trap, ULONG64 result);
  * running client by its record alone. */
 enum { TRAP_ENTER_DESKTOP = 8, TRAP_LOAD, TRAP_COLLECT, TRAP_CANCEL, TRAP_WAIT };
 #define TRAP_PENDING (-11)
-/* The client's quantum has expired between two of its instructions. */
-#define REASON_QUANTUM 2
 /* In microseconds, for the first two. Zero would mean no such stop. */
 #define TRAP_QUANTUM 16000
 #else
+/* Both return with the client stopped. Unless it faulted, the record's Vector is
+ * then the host's clock at the stop, in the units of boot.c's desktop_clock. */
 enum { TRAP_LOAD = 5, TRAP_ENTER_DESKTOP = 7 };
+#define TRAP_QUANTUM 1000 /* Also in microseconds: one NT clock interrupt. */
 #endif
+/* The client's quantum has expired between two of its instructions. */
+#define REASON_QUANTUM 2
 #define TRAP_NO_TICKET (-1)
 
 /* Outside both NT service tables. They match probe_fast.S and the kernel. */
@@ -301,6 +303,9 @@ static ULONG64 render_submit(GUEST *guest, ULONG64 hwnd, ULONG64 commands, ULONG
 static ULONG64 NTAPI desktop_render(ULONG64 hwnd, ULONG64 commands, ULONG64 bytes)
 {
     GUEST *guest = desktop_guest();
+    /* A hint that drawing may be deferred. The host reads it from the stopped
+     * caller's registers. */
+    bytes &= ~(1ULL << 32);
     if (bytes < RENDER_LEAST || bytes > RENDER_MOST) return (ULONG)STATUS_INVALID_PARAMETER;
     if (!admit(guest, commands, bytes, FALSE)) return (ULONG)STATUS_ACCESS_VIOLATION;
     return render_submit(guest, hwnd, commands, bytes);
@@ -776,28 +781,32 @@ static PVOID desktop_refusal(GUEST *guest, ULONG service, NTSTATUS status)
     return desktop_refuse;
 }
 
-#if RBT_NT_ASYNC
-/* Charge the run that has just ended to NT's clock, once. This can switch
- * threads, and then deliver kernel APCs, so the thread's trap frame must be
- * linked. */
-static VOID async_charge(GUEST *guest)
+/* Charge the run that has just ended to NT's clock, once, and pump the desktop if
+ * that is due. This can switch threads, and then deliver kernel APCs, so the
+ * thread's trap frame must be linked. Nothing has dispatched since the stop, so
+ * the host's stamp, where there is one, is still the present. */
+static VOID desktop_charge(GUEST *guest, PKTRAP_FRAME trap)
 {
-    if (!guest->Async.Due) return;
-    guest->Async.Due = FALSE;
+    ULONG stamp = MAXULONG;
+    if (!guest->Due) return;
+    guest->Due = FALSE;
+#if RBT_NT_ASYNC
     ++guest->Async.Charges;
-    RbtDesktopCollected();
+#else
+    if (guest->Frame.Reason != REASON_FAULT) stamp = (ULONG)guest->Frame.Vector;
+#endif
+    RbtDesktopCollected(trap, stamp);
 }
 
 /* The same where no service entry has linked the trap frame. */
-static VOID async_charge_at(GUEST *guest, PKTRAP_FRAME trap)
+static VOID desktop_charge_at(GUEST *guest, PKTRAP_FRAME trap)
 {
     PKTHREAD thread = KeGetCurrentThread();
     trap->TrapFrame = (ULONG64)thread->TrapFrame;
     thread->TrapFrame = trap;
-    async_charge(guest);
+    desktop_charge(guest, trap);
     thread->TrapFrame = KiGetLinkedTrapFrame(trap);
 }
-#endif
 
 /* Called before KiSystemCallHandler, and again if the thread has just become a
  * GUI thread. A result replaces both that handler and the NT service. Otherwise
@@ -821,12 +830,10 @@ PVOID NTAPI RbtSplitBegin(PKTRAP_FRAME trap)
 
     ULONG service = (ULONG)trap->Rax;
     ULONG64 stack = trap->Rsp;
-#if RBT_NT_ASYNC
     /* Before the service, so that its timeouts start from the present. Another
      * thread may set this one's context meanwhile, but that is for the return:
      * this call keeps the registers it was made with. */
-    async_charge(guest);
-#endif
+    desktop_charge(guest, trap);
     switch (service) {
     case DESKTOP_DOORBELL: return desktop_ring;
     case DESKTOP_DEBUG: return desktop_debug;
@@ -967,10 +974,18 @@ PVOID NTAPI RbtSplitSeed(PKTRAP_FRAME trap)
     return &guest->Frame;
 }
 
-#if RBT_NT_ASYNC
 /* In probe_fast.S, on the immutable page that every client has here. */
+#if RBT_NT_ASYNC
 #define ASYNC_STORE   0x80017ff300ULL
 #define ASYNC_REFUSED 0x80017ff310ULL
+#else
+/* The fast performance counter's RDTSC, which CR4.TSD may forbid, its only two
+ * stores to its caller's memory, and the code that makes the call with the full
+ * NT service instead. */
+#define QPC_RDTSC           0x80017ff49cULL
+#define QPC_STORE_COUNTER   0x80017ff610ULL
+#define QPC_STORE_FREQUENCY 0x80017ff620ULL
+#define QPC_SERVICE         0x80017ff630ULL
 #endif
 
 /* Every stop but a service. Only a first touch of the client's own memory is
@@ -982,15 +997,25 @@ VOID NTAPI RbtSplitFault(PKTRAP_FRAME trap)
 {
     GUEST *guest = desktop_guest();
     const SPLIT_FRAME *frame = &guest->Frame;
-    UNREFERENCED_PARAMETER(trap);
 #if RBT_NT_ASYNC
     ULONG64 before = KeQueryInterruptTime();
-    async_charge_at(guest, trap);
+#endif
+    desktop_charge_at(guest, trap);
     if (frame->Reason == REASON_QUANTUM) {
+#if RBT_NT_ASYNC
         if (++guest->Async.Quanta == 1)
             DbgPrint("[NT-ASYNC] %p.%p first quantum stop: rip=%p, NT time then advanced %I64u x 100ns\n",
                      guest->Id.UniqueProcess, guest->Id.UniqueThread, (PVOID)frame->Rip,
                      KeQueryInterruptTime() - before);
+#endif
+        return;
+    }
+    const BOOLEAN store = frame->Vector == 13 || (frame->Vector == 14 && (frame->Error & FAULT_WRITE));
+#if !RBT_NT_ASYNC
+    if ((store && (frame->Rip == QPC_STORE_COUNTER || frame->Rip == QPC_STORE_FREQUENCY)) ||
+        (frame->Vector == 13 && frame->Rip == QPC_RDTSC)) {
+        /* Unless another thread has set this one's context since the stop. */
+        if (trap->Rip == frame->Rip) trap->Rip = QPC_SERVICE;
         return;
     }
 #endif
@@ -999,8 +1024,7 @@ VOID NTAPI RbtSplitFault(PKTRAP_FRAME trap)
 #if RBT_NT_ASYNC
     /* NTDLL's entry stores a ring reply itself, with this one instruction. The
      * code at ASYNC_REFUSED returns STATUS_ACCESS_VIOLATION to its caller. */
-    if (frame->Rip == ASYNC_STORE &&
-        (frame->Vector == 13 || (frame->Vector == 14 && (frame->Error & FAULT_WRITE)))) {
+    if (frame->Rip == ASYNC_STORE && store) {
         /* Unless another thread has set this one's context since the stop. */
         if (trap->Rip == ASYNC_STORE) trap->Rip = ASYNC_REFUSED;
         return;
@@ -1219,19 +1243,15 @@ DECLSPEC_NORETURN VOID NTAPI RbtSplitResume(PKTRAP_FRAME trap)
     frame->Gs = (ULONG64)thread->Teb;
     frame->Ticket = 0;
 
-#if RBT_NT_ASYNC
     LONG64 result = trap_exec(guest, op, TRAP_QUANTUM, 0, 0);
-#else
-    LONG64 result = trap_exec(guest, op, 0, 0, 0);
-#endif
 #if RBT_NT_ASYNC
     if (!result) {
         guest->Ticket = 0; /* Consumed. The stop brings a fresh one. */
         result = desktop_async(guest);
-        guest->Async.Due = TRUE;
+        guest->Due = TRUE;
         /* After a stop, RbtSplitEntry builds a trap frame for it first. A retired
          * client gets none, and this one still describes its thread. */
-        if (result) async_charge_at(guest, trap);
+        if (result) desktop_charge_at(guest, trap);
         if (result == ASYNC_PROTOCOL) desktop_fail("ring protocol", STATUS_PORT_DISCONNECTED);
     }
 #endif
@@ -1244,13 +1264,11 @@ DECLSPEC_NORETURN VOID NTAPI RbtSplitResume(PKTRAP_FRAME trap)
         desktop_fail("switch", STATUS_UNSUCCESSFUL);
     }
     guest->Ticket = frame->Ticket;
-    if (frame->Reason != REASON_SYSCALL && frame->Reason != REASON_FAULT
-#if RBT_NT_ASYNC
-        && frame->Reason != REASON_QUANTUM
-#endif
-        )
+    if (frame->Reason != REASON_SYSCALL && frame->Reason != REASON_FAULT && frame->Reason != REASON_QUANTUM)
         desktop_fail("unknown stop", STATUS_UNSUCCESSFUL);
-#if RBT_NT_ASYNC
+#if !RBT_NT_ASYNC
+    guest->Due = TRUE; /* RbtSplitBegin or RbtSplitFault charges it. */
+#else
     if (!guest->Async.Shown && guest->Async.Idle >= ASYNC_LONG) {
         guest->Async.Shown = TRUE;
         DbgPrint("[NT-ASYNC] %p.%p ran through %I64u waits without a request, then stopped: reason=%lu\n",

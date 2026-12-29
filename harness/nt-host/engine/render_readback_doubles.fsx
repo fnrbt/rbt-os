@@ -12,7 +12,7 @@ type PAddr = int64<paddr>
 type UserVa = int64<userva>
 
 let check condition msg = if not condition then failwith msg
-let memory = Array.zeroCreate<byte> (16 <<< 20)
+let memory = Array.zeroCreate<byte> (32 <<< 20)
 let kptrNull = 0L<kva>
 let kIsNull (p: KPtr) = p = kptrNull
 let kAdd (p: KPtr) (off: int<bytes>) : KPtr = p + int64 off * 1L<kva>
@@ -29,10 +29,17 @@ let kCopy (dst: KPtr) (src: KPtr) (n: int<bytes>) =
 let paddrOf (raw: int64) : PAddr = raw * 1L<paddr>
 let kvaOfPaddr (p: PAddr) : KPtr = int64 p * 1L<kva>
 let mutable nextPage = 4096L<kva>
-/// A page of stale bytes, never next to the previous one.
+/// Pages of released buffers, which the next owner overwrites.
+let freePages = System.Collections.Generic.Stack<KPtr>()
+/// A page of stale bytes, never next to another one.
 let page () : KPtr =
-    let p = nextPage
-    nextPage <- nextPage + 8192L<kva>
+    let p =
+        if freePages.Count > 0 then freePages.Pop()
+        else
+            let fresh = nextPage
+            check (int fresh + 4096 <= memory.Length) "the test ran out of modeled memory"
+            nextPage <- nextPage + 8192L<kva>
+            fresh
     System.Array.Fill(memory, 0xEEuy, int p, 4096)
     p
 
@@ -42,7 +49,7 @@ module NtSparse =
     let contains (va: int64) = va >= 0x8100000000L && va < 0x8300000000L
 // One leaf entry per mapped page of each root.
 let leaves = System.Collections.Generic.Dictionary<struct (KPtr * int64), KPtr>()
-let leafStorage = page ()
+let mutable leafStorage = page ()
 let umLeafSlot (root: KPtr) (va: UserVa) : KPtr =
     match leaves.TryGetValue(struct (root, int64 va &&& ~~~4095L)) with
     | true, slot -> slot
@@ -50,11 +57,16 @@ let umLeafSlot (root: KPtr) (va: UserVa) : KPtr =
 let protect root va (flags: int64) =
     let slot = umLeafSlot root (va * 1L<userva>)
     kWr64 slot 0<bytes> ((kRd64 slot 0<bytes> &&& umPageAddressMask) ||| flags)
-let mapPage root va flags : KPtr =
-    let frame = page ()
-    let slot = kAdd leafStorage (leaves.Count * 8<bytes>)
+let mapFrame root va (frame: KPtr) flags =
+    // The count numbers the slots, so an address is mapped once. A frame may have several.
+    check (not (leaves.ContainsKey(struct (root, va)))) "an address was mapped twice"
+    if leaves.Count > 0 && leaves.Count % 512 = 0 then leafStorage <- page ()
+    let slot = kAdd leafStorage (leaves.Count % 512 * 8<bytes>)
     leaves.[struct (root, va)] <- slot
     kWr64 slot 0<bytes> (int64 frame ||| flags)
+let mapPage root va flags : KPtr =
+    let frame = page ()
+    mapFrame root va frame flags
     frame
 
 // The serial log.
@@ -66,7 +78,7 @@ let nl () = wire.Append('\n') |> ignore
 let selfPid () = 5
 let pageTryFreeK (_: KPtr) = true
 
-// Deadlines and timestamps run on a clock, in ms, that only a wait moves.
+// Deadlines and timestamps run on a clock, in ms, that only a wait or produce moves.
 type Deadline = int64
 let mutable clock = 0L
 let tscPerUs = 3
@@ -84,6 +96,7 @@ let buf h : Buffer =
     check (h > 0 && buffers.[h - 1].Refs > 0) "use of a released buffer"
     buffers.[h - 1]
 let liveBuffers () = buffers |> Seq.filter (fun b -> b.Refs > 0) |> Seq.length
+let livePages () = buffers |> Seq.sumBy (fun b -> if b.Refs > 0 then b.Pages.Length else 0)
 /// Page of a result which cannot be read, or -1.
 let mutable lostChunk = -1
 let bufAllocTry length =
@@ -97,57 +110,135 @@ let bufAtK (h: int<bufh>) off n : KPtr =
     let h = int h
     if n > bufSpan h off || off / 4096 = lostChunk then kptrNull
     else kAdd (buf h).Pages.[off / 4096] (off % 4096 * 1<bytes>)
-let bufRelease h =
+/// Give back one reference. The last one returns the pages, whose next owner overwrites them.
+let bufDrop h =
     let b = buf h
     b.Refs <- b.Refs - 1
+    if b.Refs = 0 then
+        for p in b.Pages do freePages.Push p
+let bufRelease h =
+    check (not (buf h).Frozen) "a frozen buffer released as an ordinary one"
+    bufDrop h
 type FrozenBuf = FrozenBuf of int
 let noFrozenBuf = FrozenBuf 0
 let bufFreeze h =
+    check ((buf h).Refs = 1) "a shared buffer was frozen"
     (buf h).Frozen <- true
     FrozenBuf h
-let bufFrozenRelease (FrozenBuf h) = if h > 0 then bufRelease h
+let bufFrozenRelease (FrozenBuf h) =
+    if h > 0 then
+        check (buf h).Frozen "an ordinary buffer released as a frozen one"
+        bufDrop h
 let bufFrozenLength (FrozenBuf h) = if h > 0 then bufLen h else 0
 
-// A lane's two rings. The worker answers a submission when the pager first waits, which
-// takes Delay ms, or at once if Fast. Answer returns the completion's kind and buffer,
-// or None to stay silent.
+// A lane's two rings, and the worker behind them. A queued request holds a reference to
+// its frozen commands, which the worker reads and gives back only when it starts the
+// batch. It runs one batch at a time, for Delay ms each. The reply ring has room for one
+// completion: while that is unread, the worker keeps the next one and starts nothing.
+//
+// The worker only gets a turn while the client waits or computes, or at once if Fast.
+// Answer returns the completion's kind and buffer, or None to stay silent for good.
 type Lane() =
     member val Fast = false with get, set
     member val Delay = 0L with get, set
-    member val Open = true with get, set
-    member val Queue = System.Collections.Generic.Queue<struct (int * byte[])>() with get
-    member val Reply : struct (int * int * int) option = None with get, set
+    /// Added to the serial of a completion.
+    member val Skew = 0 with get, set
     member val Answer : byte[] -> struct (int * int) option = (fun _ -> None) with get, set
+    /// The client's halves.
+    member val Open = true with get, set
+    member val Listening = true with get, set
+    /// Serial, time of submission and commands.
+    member val Queue = System.Collections.Generic.Queue<struct (int * int64 * int)>() with get
+    /// Serial, commands and end of the batch that runs.
+    member val Running : struct (int * byte[] * int64) option = None with get, set
+    member val Owed : struct (int * int * int) option = None with get, set
+    member val Reply : struct (int * int * int) option = None with get, set
+    /// When the worker could last start a batch.
+    member val Since = 0L with get, set
+    member val Hung = false with get, set
+    member val Ended = false with get, set
 type SendEndpoint = Lane
 type RecvEndpoint = Lane
 let NOT_READY = -11
 let ENDPOINT_CLOSED = -5
+let dropReply (reply: struct (int * int * int) option) =
+    match reply with
+    | Some (struct (_, _, h)) when h > 0 -> bufDrop h
+    | _ -> ()
+/// The worker's halves close. A completion already sent stays readable.
+let endWorker (l: Lane) =
+    l.Ended <- true
+    dropReply l.Owed
+    l.Owed <- None
+    l.Running <- None
+    while l.Queue.Count > 0 do
+        let struct (_, _, h) = l.Queue.Dequeue()
+        bufDrop h
+// Requests already queued outlive the client's sending half.
 let endpointCloseSend (l: Lane) =
     l.Open <- false
     1
 let endpointCloseRecv (l: Lane) =
-    match l.Reply with
-    | Some (struct (_, _, h)) when h > 0 -> bufRelease h
-    | _ -> ()
+    l.Listening <- false
+    dropReply l.Reply
     l.Reply <- None
     1
 let endpointTryRecv4 (_: Lane) = struct (NOT_READY, 0, 0, 0)
-/// The worker's turn: answer the oldest submission, if there is one.
-let work (l: Lane) =
-    l.Reply <-
-        if l.Queue.Count = 0 then None
-        else
-            let struct (serial, commands) = l.Queue.Dequeue()
-            l.Answer commands |> Option.map (fun (struct (kind, h)) -> struct (serial, kind, h))
+/// Everything the worker does up to this time.
+let rec work (l: Lane) (now: Deadline) : unit =
+    match l.Owed, l.Running with
+    | Some _, _ ->
+        if not l.Listening then endWorker l
+        elif Option.isNone l.Reply then
+            l.Reply <- l.Owed
+            l.Owed <- None
+            work l now
+    | None, Some (struct (serial, commands, finish)) ->
+        if finish <= now then
+            l.Running <- None
+            l.Since <- finish
+            match l.Answer commands with
+            | Some (struct (kind, h)) ->
+                l.Owed <- Some (struct (serial + l.Skew, kind, h))
+                work l now
+            | None -> l.Hung <- true
+    | None, None ->
+        if l.Hung then ()
+        elif l.Queue.Count > 0 then
+            let struct (serial, sent, h) = l.Queue.Dequeue()
+            let b = buf h
+            let commands = Array.zeroCreate<byte> b.Len
+            for i in 0 .. b.Pages.Length - 1 do
+                System.Array.Copy(memory, int b.Pages.[i], commands, i * 4096, min 4096 (b.Len - i * 4096))
+            bufDrop h
+            let finish = max l.Since sent + (if l.Fast then 0L else l.Delay)
+            l.Running <- Some (struct (serial, commands, finish))
+            work l now
+        elif not l.Open then endWorker l
+/// The client computes for some ms, beside this lane's worker.
+let produce (l: Lane) (ms: int64) =
+    clock <- clock + ms
+    work l clock
 let mutable submitted = 0
+let mutable sentBytes = 0L
 let bufFrozenSend4 (l: Lane) tag length (FrozenBuf h) serial =
     check (l.Open && tag = 1 && (buf h).Frozen && length = bufLen h) "malformed request"
-    submitted <- submitted + 1
-    l.Queue.Enqueue(struct (serial, Array.init length (fun i -> memory.[int (buf h).Pages.[i / 4096] + i % 4096])))
-    if l.Fast then work l
-    true
-let endpointTryRecv (l: Lane) = if Option.isSome l.Reply then 8 else NOT_READY
+    if l.Ended then false
+    else
+        submitted <- submitted + 1
+        sentBytes <- sentBytes + int64 length
+        (buf h).Refs <- (buf h).Refs + 1
+        l.Queue.Enqueue(struct (serial, clock, h))
+        if l.Fast then work l clock
+        true
+let endpointTryRecv (l: Lane) =
+    if Option.isSome l.Reply then 8
+    elif l.Ended || not l.Listening then ENDPOINT_CLOSED
+    else NOT_READY
 let endpointReadRecordBuf (l: Lane) body (_: int<bytes>) =
+    // A batch that ended before now has found the ring full, and the worker idle since.
+    work l clock
+    if Option.isSome l.Owed then l.Since <- clock
     let struct (serial, kind, h) = l.Reply.Value
     l.Reply <- None
     kWr32 body 0<bytes> serial
@@ -158,11 +249,24 @@ let msgAlloc (_: int) = 1
 let msgPayloadK (_: int) = message
 let msgRelease (_: int) = ()
 type Event = EndpointReadable of Lane
+/// Waits that found nothing to read, and the time that all waits took.
+let mutable blocked = 0
+let mutable blockedMs = 0L
 let syncUntil (EndpointReadable l) (deadline: Deadline) =
-    work l
-    clock <- if Option.isNone l.Reply then deadline else clock + l.Delay
+    let start = clock
+    if endpointTryRecv l = NOT_READY then blocked <- blocked + 1
+    work l clock
+    while endpointTryRecv l = NOT_READY && clock < deadline do
+        // Until the running batch ends. Without one, nothing will come.
+        let next =
+            match l.Running with
+            | Some (struct (_, _, finish)) -> min finish deadline
+            | None -> deadline
+        clock <- next
+        work l clock
+    blockedMs <- blockedMs + (clock - start)
     1
-let sync event (_: int) = syncUntil event 0L
+let sync event (_: int) = syncUntil event System.Int64.MaxValue
 
 // Supervision: one stop has one ticket and gives one service.
 type ProcIdentity = int
@@ -194,6 +298,7 @@ module RawSurface =
         let ok = childReady client root sid width height
         if ok then shown <- shown + 1
         ok
+    let detachChild (_: int) (_: int) = ()
 let vgpuImageFits (_: int) (w: int) (h: int) = w > 0 && h > 0
 module UmSection =
     let mutable root = kptrNull

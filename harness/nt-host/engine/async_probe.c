@@ -1,9 +1,12 @@
 /* asyncproof.exe: an ordinary external Win64 program for the desktop split.
  * It compares NTDLL's NtQuerySystemTime, which may use the ring, with the same
  * service through a syscall instruction, computes without any service between
- * two debug lines, and sleeps. NT's time must advance across both. Each kind of
- * failure has its own exit code and prints one "ASYNC-PROOF: FAIL" line. Success
- * prints "ASYNC-PROOF: PASS" and exits with 0.
+ * two debug lines, and sleeps. NT's time must advance across both. Last, it
+ * trades turns with a second thread while both only compute, so each must be
+ * preempted: "ASYNC-PROOF: ok preempt". Each kind of failure has its own exit
+ * code and prints one "ASYNC-PROOF: FAIL" line. Success prints
+ * "ASYNC-PROOF: PASS" and exits with 0. All of it must hold with RBT_NT_ASYNC
+ * and without.
  *
  * With ASYNC_CANCEL this is asynccancel.exe instead. After some valid requests
  * it breaks the protocol of its own ring and computes without any service. The
@@ -55,6 +58,9 @@ enum {
     COMPUTE_TEB = 40, COMPUTE_CLOCK, COMPUTE_CHECKSUM, COMPUTE_TIME,
     SLEEP_TIME = 50,
     RING_UNUSED = 60, RING_BUSY, NOT_CANCELLED,
+    PREEMPT_CREATE = 70, PREEMPT_READY, PREEMPT_LIMIT, PREEMPT_JOIN, PREEMPT_CLOSE,
+    PREEMPT_TEB, PREEMPT_CHECKSUM, PREEMPT_CLOCK, PREEMPT_TIME,
+    PEER_TEB = 80, PEER_START, PEER_QUERY, PEER_TIME, PEER_ORDER, PEER_LIMIT, PEER_CHECKSUM,
 };
 
 typedef NTSTATUS QUERY(LONG64 *);
@@ -238,7 +244,167 @@ static void run_sleep(void)
              SLEEP_MS, after - before, elapsed);
 }
 
-#define STAGES(X) X(0, run_sequential) X(1, run_denied) X(2, run_compute) X(3, run_sleep)
+/* Preemption. NT has one processor here, so while one thread computes, the other
+ * runs only if NT takes the CPU away. This thread's side of the exchange has no
+ * call from its first turn to the last. The peer first sees that turn, sleeps on
+ * NT's clock and answers; after that it requests no service either. Each then
+ * waits for the other by computing, so both must be preempted repeatedly. */
+__declspec(dllimport) void *CreateThread(void *, ULONG64, ULONG (*)(void *), void *, ULONG, ULONG *);
+__declspec(dllimport) ULONG WaitForSingleObject(void *, ULONG);
+__declspec(dllimport) int CloseHandle(void *);
+
+/* The turn only counts up. This thread makes the odd ones, the peer the even. */
+#define TURN_BUSY 1u  /* This thread has begun to compute. */
+#define TURN_WOKE 2u  /* The peer saw that, and has slept since. */
+#define TURN_LAST 10u /* Four more turns each. */
+
+/* Limits count work or sleeps, never cycles or time. A thread uses up its chunks
+ * only while it runs: about 5 s of its own CPU at 3.2 GHz, for a fraction of a
+ * second's need. */
+#define PREEMPT_CHUNKS 1000000u
+#define POLLS          10000u /* Of at least 1 ms each. */
+#define JOIN_MS        60000u
+
+static struct {
+    ULONG ready, turn, stop; /* Atomic. */
+    ULONG code;              /* Atomic: the peer's failure, after what and value. */
+    const char *what;
+    ULONG64 value;
+    ULONG64 teb;             /* This thread's, for the peer to compare. */
+    LONG64 before, after;    /* NT time around the peer's sleep. */
+    ULONG64 chunks;          /* The peer's work. */
+} peer;
+
+static inline ULONG get(ULONG *flag) { return __atomic_load_n(flag, __ATOMIC_ACQUIRE); }
+static inline void set(ULONG *flag, ULONG value) { __atomic_store_n(flag, value, __ATOMIC_RELEASE); }
+
+static inline __attribute__((always_inline)) ULONG64 compute_chunk(ULONG64 state)
+{
+    for (ULONG i = 0; i < CHUNK; ++i) {
+        state = state * MULTIPLIER + INCREMENT;
+        __asm__("" : "+r"(state)); /* Keep every step. */
+    }
+    return state;
+}
+
+/* The peer only records a failure. The other thread reports it after the join. */
+static ULONG peer_fail(ULONG code, const char *what, ULONG64 value)
+{
+    peer.what = what;
+    peer.value = value;
+    set(&peer.code, code);
+    return code;
+}
+
+static ULONG peer_main(void *argument)
+{
+    ULONG64 teb = teb_word(0x30), here = (ULONG64)__builtin_frame_address(0);
+    ULONG64 first = ~seed, state = first, chunks = 0, moved = 0;
+    LONG64 before = -1, after = -1;
+    (void)argument;
+    if (!teb || teb == peer.teb || *(volatile ULONG64 *)(teb + 0x30) != teb ||
+        here >= teb_word(0x08) || here < teb_word(0x10))
+        return peer_fail(PEER_TEB, "peer's TEB", teb);
+
+    set(&peer.ready, 1);
+    for (ULONG i = 0; get(&peer.turn) != TURN_BUSY; ++i) {
+        if (get(&peer.stop)) return 0;
+        if (i == POLLS) return peer_fail(PEER_START, "peer saw no computing", i);
+        Sleep(1);
+    }
+
+    /* The other thread is computing now, and stays at it until the last turn. So
+     * this timeout can only expire if NT's clock runs meanwhile. */
+    NTSTATUS status = NtQuerySystemTime(&before);
+    if (status != STATUS_SUCCESS) return peer_fail(PEER_QUERY, "peer's time", (ULONG)status);
+    Sleep(1);
+    status = NtQuerySystemTime(&after);
+    if (status != STATUS_SUCCESS) return peer_fail(PEER_QUERY, "peer's time", (ULONG)status);
+    if (before < 0 || after <= before) return peer_fail(PEER_TIME, "NT time did not advance in peer", (ULONG64)after);
+    peer.before = before;
+    peer.after = after;
+    if (get(&peer.stop)) return 0;
+    if (get(&peer.turn) != TURN_BUSY) return peer_fail(PEER_ORDER, "turn changed during sleep", get(&peer.turn));
+    set(&peer.turn, TURN_WOKE);
+
+    /* No service until the last turn, unless this fails. */
+    for (ULONG turn = TURN_WOKE + 1; turn < TURN_LAST; turn += 2) {
+        do {
+            if (get(&peer.stop)) return 0;
+            if (chunks == PREEMPT_CHUNKS) return peer_fail(PEER_LIMIT, "peer was not preempted, turn", get(&peer.turn));
+            state = compute_chunk(state);
+            ++chunks;
+            moved |= teb_word(0x30) ^ teb;
+        } while (get(&peer.turn) != turn);
+        if (turn == TURN_LAST - 1) {
+            /* Before the last turn, which publishes the result. */
+            if (moved) return peer_fail(PEER_TEB, "GS changed in peer", moved);
+            if (state != skip(first, chunks * CHUNK))
+                return peer_fail(PEER_CHECKSUM, "peer's checksum", state);
+            peer.chunks = chunks;
+        }
+        set(&peer.turn, turn + 1);
+    }
+    return 0;
+}
+
+static void run_preempt(void)
+{
+    ULONG64 first = seed, state = first, teb = teb_word(0x30), chunks = 0, moved = 0;
+    ULONG turn = 0, code;
+
+    peer.teb = teb;
+    set(&peer.turn, 0); /* The first write may fault, so not during the exchange. */
+    void *thread = CreateThread(0, 0, peer_main, 0, 0, 0);
+    if (!thread) fail(PREEMPT_CREATE, "CreateThread, last error", (ULONG)teb_word(0x68));
+    for (ULONG i = 0; !get(&peer.ready) && !get(&peer.code); ++i) {
+        if (i == POLLS) fail(PREEMPT_READY, "peer did not start", i);
+        Sleep(1);
+    }
+
+    ring_query();
+    LONG64 before = latest;
+    DbgPrint("ASYNC-PROOF: BEGIN preempt turns=%lu seed=%p\n", TURN_LAST, (void *)first);
+    /* No call and no service until END. The peer cannot answer before this turn. */
+    ULONG64 start = cycles();
+    set(&peer.turn, TURN_BUSY);
+    while (chunks < PREEMPT_CHUNKS) {
+        state = compute_chunk(state);
+        ++chunks;
+        moved |= teb_word(0x30) ^ teb;
+        turn = get(&peer.turn);
+        if (turn == TURN_LAST || get(&peer.code)) break;
+        if (!(turn & 1)) set(&peer.turn, turn + 1);
+    }
+    ULONG64 elapsed = cycles() - start;
+    set(&peer.stop, 1);
+    DbgPrint("ASYNC-PROOF: END preempt turn=%lu checksum=%p cycles=%I64u\n", turn, (void *)state, elapsed);
+
+    ring_query();
+    LONG64 after = latest;
+    ULONG wait = WaitForSingleObject(thread, JOIN_MS);
+    if (wait) fail(PREEMPT_JOIN, "peer did not exit, wait", wait);
+    if (!CloseHandle(thread)) fail(PREEMPT_CLOSE, "CloseHandle, last error", (ULONG)teb_word(0x68));
+
+    code = get(&peer.code);
+    if (code) fail(code, peer.what, peer.value);
+    /* The turn as the loop last saw it: a later answer does not count. */
+    if (turn != TURN_LAST) fail(PREEMPT_LIMIT, "not preempted while computing, turn", turn);
+    if (moved) fail(PREEMPT_TEB, "GS changed during preemption", moved);
+    if (state != skip(first, chunks * CHUNK)) fail(PREEMPT_CHECKSUM, "checksum after preemption", state);
+    /* The span is only reported, but the counter must have gone forward. */
+    if (!elapsed || elapsed >> 63) fail(PREEMPT_CLOCK, "implausible cycle count", elapsed);
+    /* The peer's sleep lies within the exchange, so its time must too. */
+    if (after <= before || peer.before < before || peer.after > after)
+        fail(PREEMPT_TIME, "NT time did not span the peer's sleep", (ULONG64)after);
+    direct_query();
+    DbgPrint("ASYNC-PROOF: ok preempt turns=%lu, NT time advanced %I64d x 100 ns, peer slept %I64d x 100 ns, "
+             "cycles=%I64u chunks=%I64u+%I64u\n",
+             turn, after - before, peer.after - peer.before, elapsed, chunks, peer.chunks);
+}
+
+#define STAGES(X) \
+    X(0, run_sequential) X(1, run_denied) X(2, run_compute) X(3, run_sleep) X(4, run_preempt)
 
 #else /* ASYNC_CANCEL */
 

@@ -81,6 +81,7 @@ typedef struct DECLSPEC_ALIGN(PAGE_SIZE) {
     PVOID Result;     /* Pool copy of the last callback result. */
     NTSTATUS Refusal; /* What the refusing handler returns. */
     BOOLEAN Bridge;   /* KiSystemCallHandler is reading Args. */
+    BOOLEAN Due;      /* A run has ended and its time is not charged yet. */
     /* Memory DCs that this thread got when it asked for the screen's. GDI owns
      * them. Zero is a free slot. */
     ULONG64 PrivateDcs[16];
@@ -97,7 +98,6 @@ typedef struct DECLSPEC_ALIGN(PAGE_SIZE) {
         ULONG64 Run;       /* Pending waits since a request or another kind of stop. */
         ULONG64 Idle;      /* The most that Run has been. */
         ULONG64 Doorbells; /* Must stay zero. */
-        BOOLEAN Due;       /* A run has ended and its time is not charged yet. */
         BOOLEAN Shown;     /* The first long idle run has been logged. */
     } Async;
 #endif

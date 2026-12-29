@@ -4,7 +4,7 @@
 //
 // By default this is all of the compact DLL. With D3D9_ENGINE it is the center of
 // the desktop DLL: textures.c, programs.c and engine.c add shaders, textures and
-// a renderer that executes every clear and draw at once.
+// a renderer, which executes clears at once but may queue draws until EngineFlush.
 #define CONST_VTABLE
 #define INITGUID
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +21,7 @@ int _fltused;
 #include "engine.h"
 // Linked into this DLL: rbt_submit_desktop.c.
 BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
+BOOL WINAPI RbtSubmitDrawGpu(HWND, const uint32_t *, UINT);
 BOOL WINAPI RbtReadGpu(HWND, const uint32_t *, UINT, void *, UINT);
 #else
 __declspec(dllimport) BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
@@ -462,15 +463,68 @@ static void discardRecording(void)
     state.recording = NULL;
 }
 
+// Draws reach the renderer in two steps: the engine queues them, and EngineFlush submits what
+// it has queued through D3d9SendDraw, which need not wait. All other submissions wait for
+// everything before them, and also fail if earlier draws did. None of the functions that
+// submit may flush, since the engine calls them while it does.
+//
+// A draw can thus fail after its call has succeeded. Its results are gone, so the device is
+// then lost: that is how a failure noticed where none can be returned, such as in a Release,
+// reaches the application. Reset recovers.
+
+// Has any draw been submitted since the last submission that waited and succeeded?
+static BOOL drawsInFlight;
+
+void D3d9Lose(void) { state.lost = TRUE; }
+
+// The result of a submission that waits. If it failed, it may be draws before it that did.
+static HRESULT waited(BOOL succeeded)
+{
+    if (succeeded) drawsInFlight = FALSE;
+    else if (drawsInFlight) D3d9Lose();
+    return succeeded ? D3D_OK : D3DERR_DEVICELOST;
+}
+
 HRESULT D3d9Send(const UINT *data, UINT byteCount)
 {
-    return submitWindow && RbtSubmitGpu(submitWindow, data, byteCount) ? D3D_OK : D3DERR_DEVICELOST;
+    return waited(submitWindow && RbtSubmitGpu(submitWindow, data, byteCount));
 }
 
 HRESULT D3d9Read(const UINT *data, UINT byteCount, void *output, UINT outputBytes)
 {
-    return submitWindow && RbtReadGpu(submitWindow, data, byteCount, output, outputBytes) ? D3D_OK
-                                                                                        : D3DERR_DEVICELOST;
+    return waited(submitWindow && RbtReadGpu(submitWindow, data, byteCount, output, outputBytes));
+}
+
+HRESULT D3d9SendDraw(const UINT *data, UINT byteCount)
+{
+    // Even a submission that fails may have started.
+    drawsInFlight = TRUE;
+    if (submitWindow && RbtSubmitDrawGpu(submitWindow, data, byteCount)) return D3D_OK;
+    D3d9Lose();
+    return D3DERR_DEVICELOST;
+}
+
+HRESULT D3d9FlushDraws(void)
+{
+    if (FAILED(EngineFlush())) D3d9Lose();
+    return state.lost ? D3DERR_DEVICELOST : D3D_OK;
+}
+
+// Wait for the draws in flight, if any, with a batch of no commands.
+static HRESULT fence(void)
+{
+    static const UINT empty[] = {
+        0x31444e52, 12, 0, 0, // Envelope: 12 bytes of commands, no grant, nothing to present
+        0x53434752, 1, 0      // "RGCS", version 1, no commands
+    };
+    return drawsInFlight ? D3d9Send(empty, sizeof empty) : D3D_OK;
+}
+
+HRESULT D3d9Drain(void)
+{
+    const HRESULT flushed = D3d9FlushDraws();
+    const HRESULT fenced = fence();
+    return FAILED(flushed) ? flushed : fenced;
 }
 
 // Call after anything that may have dropped the last device reference. That can
@@ -483,6 +537,9 @@ static void retire(void)
     ProgramReset();
     TexShutdown();
     EngineShutdown();
+    // The next device uses the same connection. It must not be the one to learn that draws of
+    // this one failed, and there is no longer a device to report that.
+    (void)fence();
     if (state.arena) VirtualFree(state.arena, 0, MEM_RELEASE);
     state.arena = NULL;
     state.arenaBytes = 0;
@@ -497,12 +554,13 @@ ULONG D3d9DeviceRef(BOOL add)
     return refs;
 }
 
-// Rendering is synchronous: whatever became of it, the renderer is done with the
-// textures it used.
+// The engine has executed or queued an operation, or failed to, and has taken what it needs
+// from textures.c. Textures that this replaced can go: destroying one flushes the draws that
+// still use it, which may lose the device.
 static HRESULT rendered(HRESULT hr)
 {
     TexFrameDone();
-    return hr;
+    return SUCCEEDED(hr) && state.lost ? D3DERR_DEVICELOST : hr;
 }
 
 // Every successful SetRenderTarget resets the viewport and scissor rectangle, even for the
@@ -548,7 +606,10 @@ static HRESULT drawProgram(D3DPRIMITIVETYPE type, INT base, UINT low, UINT verti
                                    &packet);
     return SUCCEEDED(hr) ? rendered(EngineDraw(&packet)) : hr;
 }
+// Drawing cannot go on after draws were lost in the middle of a scene: the renderer may lack
+// objects that they were to create. A failed Reset has ended the scene.
 #define DRAW_PROGRAM(...) do { \
+        if (state.lost && state.inScene) return D3DERR_DEVICELOST; \
         if (ProgramActive()) return drawProgram(__VA_ARGS__); \
         const HRESULT ready = prepareFixed(); \
         if (FAILED(ready)) return ready; \
@@ -724,6 +785,8 @@ static HRESULT startTargets(const D3DPRESENT_PARAMETERS *pp)
     ProgramReset();
     HRESULT hr = TexReset(&device, width, height, pp->BackBufferFormat, depth);
     if (SUCCEEDED(hr)) hr = EngineReset(width, height, depth);
+    // D3d9.fs has cleared this, so it is set if destroying the old textures failed.
+    if (SUCCEEDED(hr) && state.lost) hr = D3DERR_DEVICELOST;
     state.lost = FAILED(hr);
     return hr;
 }
@@ -750,6 +813,14 @@ static HRESULT WINAPI createDevice(Factory *, UINT adapter, D3DDEVTYPE type, HWN
 
 static HRESULT WINAPI reset(Device *, D3DPRESENT_PARAMETERS *pp)
 {
+    // Finish the old frame first. If its draws turn out to have failed, this Reset reports that
+    // the device is lost, and the next one recovers. A device already lost has nothing to add.
+    const BOOL wasLost = state.lost != 0;
+    const HRESULT drained = D3d9Drain();
+    if (FAILED(drained) && !wasLost) {
+        state.inScene = FALSE;
+        return drained;
+    }
     measure(state.window);
     const HRESULT hr = D3d9Reset(S, P(pp));
     if (SUCCEEDED(hr)) {

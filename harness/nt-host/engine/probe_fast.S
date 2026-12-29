@@ -29,10 +29,22 @@
 #ifdef RBT_NT_ASYNC
 #define RINGLINK    0x71000005  /* RDI = 1, park; RSI = 1, until readable. */
 #define SPINS       128
-#define WINDOW      0x40000     /* 0x8000000000 in 2 MiB units. */
 #else
 #define DOORBELL    0x71000000
+/* The kernel's clock, in the status page. It writes these only while no client
+ * runs. SEQ changes on every slice, and is 0 when the clock is unavailable. */
+#define SEQ         64
+#define TSC0        72          /* TSC at microsecond 0. */
+#define RATE        80          /* TSC ticks per microsecond. */
+#define SLICE       88          /* TSC at the start of this slice. */
+#define VERSION     96          /* QPC1, only if all of this is valid. */
+#define FLOOR       104         /* The count already reached, in microseconds. */
+#define QPC1        0x31435051
+#define FREQUENCY   1000000
+#define MAX_RATE    1000000
+#define MAX_AGE     5000        /* Microseconds since SLICE. */
 #endif
+#define WINDOW      0x40000     /* 0x8000000000 in 2 MiB units. */
 #define DEBUG       0x71000001
 #define OWNER       0x100       /* Page 0, bit 0: a thread owns the ring. */
 #else
@@ -41,6 +53,26 @@
 
     .text
 #ifdef RBT_NT_DESKTOP_SPLIT
+/* Go to \client if RCX is in a range that os/usermode.fs (engineClient) or
+ * os/nt_sparse.fs gives to clients, which excludes the ring's own pages. Fall
+ * through if it is in the last one, and otherwise go direct. Uses R10 and R11. */
+.macro client_range client
+    mov %rcx, %r10
+    shr $21, %r10
+    lea -WINDOW-10(%r10), %r11      /* 10..31 */
+    cmp $22, %r11
+    jb \client
+    lea -WINDOW-52(%r10), %r11      /* 52..95 */
+    cmp $44, %r11
+    jb \client
+    lea -WINDOW-129(%r10), %r11     /* 129..509 */
+    cmp $381, %r11
+    jb \client
+    lea -WINDOW-2048(%r10), %r11    /* Sparse: 0x8100000000, 8 GiB. */
+    cmp $4096, %r11
+    jae .Ldirect
+.endm
+
 /* The desktop split's isolated page. It is packed at RVA 0x17fe000 and mapped
  * at 0x80017ff000 only in an isolated root, over the trusted trampoline. The
  * entries at +0 and +32 match that trampoline's. Nothing here may refer to the
@@ -70,29 +102,15 @@
 
 #ifdef RBT_NT_ASYNC
 /* Only R10, R11 and flags change before a call goes direct, so its frame is
- * intact. RCX must name eight bytes within one page, in a range that
- * os/usermode.fs (engineClient) or os/nt_sparse.fs gives to clients. This
- * excludes the ring's own pages. Whether the page is mapped and writable is
- * left to the store. pack.py checks these bytes up to the first ring access. */
+ * intact. RCX must name eight bytes within one page, in a client range.
+ * Whether the page is mapped and writable is left to the store. pack.py checks
+ * these bytes up to the first ring access. */
 .Lring:
     mov %ecx, %r11d
     and $0xfff, %r11d
     cmp $0xff8, %r11d
     ja .Ldirect
-    mov %rcx, %r10
-    shr $21, %r10
-    lea -WINDOW-10(%r10), %r11      /* 10..31 */
-    cmp $22, %r11
-    jb .Lclient
-    lea -WINDOW-52(%r10), %r11      /* 52..95 */
-    cmp $44, %r11
-    jb .Lclient
-    lea -WINDOW-129(%r10), %r11     /* 129..509 */
-    cmp $381, %r11
-    jb .Lclient
-    lea -WINDOW-2048(%r10), %r11    /* Sparse: 0x8100000000, 8 GiB. */
-    cmp $4096, %r11
-    jae .Ldirect
+    client_range .Lclient
 
 .Lclient:
     movabs $RING, %r10
@@ -268,4 +286,91 @@
 
 .Lfatal:
     ud2
+
+#ifdef RBT_NT_DESKTOP_SPLIT
+/* NtQueryPerformanceCounter(counter, frequency). NTDLL's veneer for this one
+ * service jumps here, where the trusted trampoline has another jump to the
+ * executive. It answers from the kernel's clock without a trap, never touches
+ * OWNER or the ring, and gives anything unusual to .Ldirect with EAX, RCX and
+ * RDX as they came. pack.py checks every byte from here on.
+ *
+ * Both outputs must be aligned, distinct and in one client page, so they are
+ * writable together or not at all. */
+    .org 0x400, 0xcc
+    mov %rcx, %r10
+    xor %rdx, %r10
+    je .Ldirect
+    cmp $0xfff, %r10
+    ja .Ldirect
+    mov %ecx, %r11d
+    or %edx, %r11d
+    test $7, %r11b
+    jne .Ldirect
+    client_range .Lqpc_client
+
+.Lqpc_client:
+    movabs $RING+CLOSED, %r11
+    mov SEQ(%r11), %r10
+    test %r10, %r10
+    je .Ldirect
+    cmpl $QPC1, VERSION(%r11)
+    jne .Ldirect
+    mov %eax, %r8d              /* The service and RDX, for the fallback. */
+    mov %rdx, %r9
+    lfence                      /* Sample after SEQ, and before the rest. */
+    rdtsc
+    lfence
+    shl $32, %rdx
+    or %rdx, %rax
+
+    /* The TSC need not be invariant or agree between CPUs. The kernel vouches
+     * for it only on this CPU and only for a short slice. */
+    cmp SLICE(%r11), %rax
+    jb .Lqpc_fallback
+    imul $MAX_AGE, RATE(%r11), %rdx
+    add SLICE(%r11), %rdx
+    cmp %rdx, %rax
+    ja .Lqpc_fallback
+    sub TSC0(%r11), %rax
+    js .Lqpc_fallback
+
+    /* A new slice may change RATE between loads, so divide by the very value
+     * that was checked. With RDX = 0 and R11 > 0, DIV cannot fault. */
+    mov RATE(%r11), %r11
+    lea -1(%r11), %rdx
+    cmp $MAX_RATE-1, %rdx
+    ja .Lqpc_fallback
+    xor %edx, %edx
+    div %r11
+    movabs $RING+CLOSED, %r11
+    mov FLOOR(%r11), %rdx
+    cmp %rdx, %rax
+    cmovl %rdx, %rax
+
+    /* Every load above came from one slice only if SEQ has not changed. x86
+     * keeps loads in order. */
+    cmpl $QPC1, VERSION(%r11)
+    jne .Lqpc_fallback
+    cmp SEQ(%r11), %r10
+    jne .Lqpc_fallback
+    jmp .Lqpc_counter
+
+/* The only accesses to client memory. The executive knows these two addresses:
+ * a fault at either resumes at +0x630, which makes the call direct instead. The
+ * counter goes first, so its fault leaves the frequency untouched. */
+    .org 0x610, 0xcc
+.Lqpc_counter:
+    mov %rax, (%rcx)
+    jmp .Lqpc_frequency
+    .org 0x620, 0xcc
+.Lqpc_frequency:
+    movq $FREQUENCY, (%r9)
+    xor %eax, %eax              /* STATUS_SUCCESS */
+    ret
+    .org 0x630, 0xcc
+.Lqpc_fallback:
+    mov %r8d, %eax
+    mov %r9, %rdx
+    jmp .Ldirect
+#endif
 #endif

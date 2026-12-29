@@ -27,6 +27,13 @@ BOOL WINAPI RbtSubmitGpu(HWND window, const uint32_t *frame, UINT bytes)
     return put(Stdout, &bytes, sizeof bytes) && put(Stdout, frame, bytes);
 }
 
+// The capture keeps the order of submission, which is all that replay needs.
+BOOL WINAPI RbtSubmitDrawGpu(HWND window, const uint32_t *frame, UINT bytes)
+{
+    if (!window || !frame || bytes < 28 || frame[3]) return FALSE; // Draws cannot present.
+    return RbtSubmitGpu(window, frame, bytes);
+}
+
 // Capture is one way: nothing executes the frame until replay, so no bytes can come
 // back. Always fails, leaving the output and the captured frames untouched.
 BOOL WINAPI RbtReadGpu(HWND window, const uint32_t *frame, UINT bytes, void *output, UINT outputBytes)

@@ -71,28 +71,15 @@ static DECLSPEC_NORETURN void exit_instance(ULONG status)
     __builtin_unreachable();
 }
 
-static ULONG counter_half(ULONG word)
-{
-    LONG64 value = RbtCall(word);
-    if (value < 0 || value > 0x3fffffff) exit_instance(109);
-    return (ULONG)value;
-}
-
-/* The kernel's KeQueryPerformanceCounter import. The host supplies its
- * monotonic microsecond count as two 30-bit halves, before any display joins.
- * Reread the high half so that a carry cannot tear the count. */
+/* The kernel's KeQueryPerformanceCounter import. The host supplies its whole
+ * 64-bit monotonic microsecond count in one call, before any display joins.
+ * probe_fast.S computes the same count without a trap. */
 LARGE_INTEGER NTAPI RbtQueryPerformanceCounter(PLARGE_INTEGER frequency)
 {
     LARGE_INTEGER count;
-    ULONG high = counter_half(0x39000005), low, again;
-    for (;;) {
-        low = counter_half(0x39000004);
-        again = counter_half(0x39000005);
-        if (again == high) break;
-        high = again;
-    }
+    count.QuadPart = RbtCall(0x39000004);
+    if (count.QuadPart < 0) exit_instance(109);
     if (frequency) frequency->QuadPart = 1000000;
-    count.QuadPart = ((LONG64)high << 30) | low;
     return count;
 }
 
@@ -177,12 +164,14 @@ BOOLEAN NTAPI RbtRefreshRootless(VOID)
 
 extern VOID FASTCALL KeUpdateSystemTime(PKTRAP_FRAME, ULONG, KIRQL);
 
-#define DESKTOP_CLOCK      0x39000002u
 #define DESKTOP_CLOCK_MASK 0x3fffffffu
+#define DESKTOP_NOW        MAXULONG    /* No stamp: sample the clock. */
+#define DESKTOP_TICK       10000u      /* One clock interrupt, 1 ms, in units of 100 ns. */
 #define DESKTOP_POLL       0x39000100u /* | milliseconds to wait */
 #define DESKTOP_CLOSE      0x06000000
 #define DESKTOP_CADENCE    8u /* Least time between a client's pumps, in ms. */
 #define DESKTOP_BURST      8u /* Most input events in one of them. */
+#define DESKTOP_FRAME      8u /* From input, or a frame, to a post-input frame, in ms. */
 
 enum { DESKTOP_IDLE, DESKTOP_OPEN, DESKTOP_CLOSING };
 
@@ -196,8 +185,10 @@ static struct {
     volatile ULONG State;
     ULONG Clock;    /* Host time already accounted for, in ms. */
     ULONG Owed;     /* Clock interrupts up to then, not yet delivered. */
+    ULONG Pumped;   /* Clock when the host was last polled. A client's stop only ticks. */
     LONG64 Event;   /* Polled but not yet delivered, or zero. */
     ULONG Painted;  /* Clock at the last refresh. */
+    ULONG Moved;    /* Clock at the last input or refresh, whichever is later. */
     ULONG Interval; /* Longest time between refreshes. */
     ULONG Frames;   /* Refreshes still due after input. */
     BOOLEAN Rootless;
@@ -205,18 +196,22 @@ static struct {
     PVOID Input;
     KEVENT Parked;  /* Never signaled. */
 #if RBT_NT_ASYNC
-    ULONG Pumped;     /* Clock when a pump last polled; a collect only ticks. */
     ULONG FirstClock; /* Clock and NT's interrupt time at desktop_open, for */
     ULONG64 FirstInterrupt; /* desktop_audit only. */
     BOOLEAN Audited;  /* The evidence is in the log. */
 #endif
 } desktop;
 
+/* The performance counter in ms. The host stamps a client's stops from the same
+ * count, so the two can be compared. */
 static ULONG desktop_clock(VOID)
 {
-    LONG64 now = RbtCall(DESKTOP_CLOCK);
-    if (now < 0) exit_instance(102);
-    return (ULONG)now;
+    return (ULONG)(RbtQueryPerformanceCounter(NULL).QuadPart / 1000) & DESKTOP_CLOCK_MASK;
+}
+
+static ULONG desktop_since(ULONG then)
+{
+    return (desktop.Clock - then) & DESKTOP_CLOCK_MASK;
 }
 
 static VOID desktop_open(PVOID input, PDEVICE_OBJECT display, BOOLEAN rootlessMode)
@@ -226,17 +221,15 @@ static VOID desktop_open(PVOID input, PDEVICE_OBJECT display, BOOLEAN rootlessMo
     desktop.Display = display;
     desktop.Rootless = rootlessMode;
     desktop.Interval = rootlessMode ? 33 : 100;
-    desktop.Clock = desktop.Painted = desktop_clock();
+    desktop.Clock = desktop.Painted = desktop.Moved = desktop.Pumped = desktop_clock();
 #if RBT_NT_ASYNC
-    desktop.Pumped = desktop.FirstClock = desktop.Clock;
+    desktop.FirstClock = desktop.Clock;
     desktop.FirstInterrupt = KeQueryInterruptTime();
 #endif
     desktop.State = DESKTOP_OPEN;
 }
 
 #if RBT_NT_ASYNC
-#define DESKTOP_TICK 10000u /* One clock interrupt, 1 ms, in units of 100 ns. */
-
 /* NT's own interrupt time since desktop_open, plus the ticks still owed, must be
  * exactly the host time accounted for, modulo the host's 30-bit clock. Each tick
  * leaves Owed and enters interrupt time without a dispatch between, so this
@@ -258,26 +251,40 @@ static VOID desktop_audit(VOID)
 #define desktop_audit() ((VOID)0)
 #endif
 
-/* Deliver clock interrupts at a pump's safe point, not inside a page grant
- * transaction or another NT interrupt. Each can switch threads. Whoever pumps
- * next delivers what is still owed, so no tick is lost or repeated. */
-static VOID desktop_ticks(VOID)
+/* What a pump's clock interrupts interrupt: kernel code. All zero, and NT only
+ * reads it. */
+static KTRAP_FRAME kernelTrap;
+
+/* Account for host time up to now. The clock never goes back: a sample that is
+ * behind it adds nothing, and the next one makes up for that. */
+static VOID desktop_advance(ULONG now)
 {
-    KTRAP_FRAME frame = {0};
-    frame.PreviousMode = KernelMode;
-    ULONG now = desktop_clock();
-    desktop.Owed += (now - desktop.Clock) & DESKTOP_CLOCK_MASK;
-    desktop.Clock = now;
+    ULONG passed = (now - desktop.Clock) & DESKTOP_CLOCK_MASK;
+    if (passed > DESKTOP_CLOCK_MASK / 2) return;
+    desktop.Owed += passed;
+    desktop.Clock = (desktop.Clock + passed) & DESKTOP_CLOCK_MASK;
+}
+
+/* Deliver clock interrupts at a safe point, not inside a page grant transaction
+ * or another NT interrupt. Each can switch threads. Whoever gets here next
+ * delivers what is still owed, so no tick is lost or repeated. NT charges each
+ * to user or kernel time by the trap frame. FALSE if there were none, in which
+ * case no other thread has run. */
+static BOOLEAN desktop_ticks(PKTRAP_FRAME trap)
+{
+    BOOLEAN ticked = FALSE;
     desktop_audit();
     while (desktop.Owed) {
         KIRQL old;
         --desktop.Owed;
+        ticked = TRUE;
         KeRaiseIrql(CLOCK_LEVEL, &old);
-        KeUpdateSystemTime(&frame, KeMaximumIncrement, old);
+        KeUpdateSystemTime(trap, KeMaximumIncrement, old);
         KeLowerIrql(old);
         /* Other threads may have run here, and pumped. */
         desktop_audit();
     }
+    return ticked;
 }
 
 /* Poll, advance time and deliver at most one event. TRUE if there was one. Call
@@ -286,12 +293,12 @@ static VOID desktop_ticks(VOID)
 static BOOLEAN desktop_step(ULONG delay)
 {
     if (desktop.State != DESKTOP_OPEN) return FALSE;
-    if (!desktop.Event) desktop.Event = RbtCall(DESKTOP_POLL | delay);
+    BOOLEAN poll = !desktop.Event;
+    if (poll) desktop.Event = RbtCall(DESKTOP_POLL | delay);
     if (desktop.Event < 0) exit_instance(76);
-    desktop_ticks();
-#if RBT_NT_ASYNC
-    desktop.Pumped = desktop.Clock;
-#endif
+    desktop_advance(desktop_clock());
+    if (poll) desktop.Pumped = desktop.Clock;
+    desktop_ticks(&kernelTrap);
 
     /* Another pump may have delivered it, and even polled a later one. */
     LONG64 event = desktop.Event;
@@ -299,7 +306,10 @@ static BOOLEAN desktop_step(ULONG delay)
     desktop.Event = 0;
     BOOLEAN closing = event == DESKTOP_CLOSE;
     if (closing) desktop.State = DESKTOP_CLOSING;
-    else desktop.Frames = 2;
+    else {
+        desktop.Frames = 2;
+        desktop.Moved = desktop.Clock;
+    }
 
     /* RbtInput can take both ports' reads before completing either. Do not
      * switch between the two: a preempted boot thread may not run again. */
@@ -311,13 +321,18 @@ static BOOLEAN desktop_step(ULONG delay)
     return TRUE;
 }
 
-/* Refresh if it is due now, or if the deadline has passed. The claim comes
- * first, because presenting can switch threads. */
-static VOID desktop_refresh(BOOLEAN due)
+static BOOLEAN desktop_frame_due(VOID)
+{
+    return desktop.Frames && desktop_since(desktop.Moved) >= DESKTOP_FRAME;
+}
+
+/* Refresh if the deadline has passed or a post-input frame is due, whichever
+ * thread pumps. The claim comes first, because presenting can switch threads. */
+static VOID desktop_refresh(VOID)
 {
     if (desktop.State != DESKTOP_OPEN) return;
-    if (!due && ((desktop.Clock - desktop.Painted) & DESKTOP_CLOCK_MASK) < desktop.Interval) return;
-    desktop.Painted = desktop.Clock;
+    if (!desktop_frame_due() && desktop_since(desktop.Painted) < desktop.Interval) return;
+    desktop.Painted = desktop.Moved = desktop.Clock;
     if (desktop.Frames) --desktop.Frames;
     BOOLEAN ok = desktop.Rootless ? RbtRefreshRootless() : RbtPresentVideo(desktop.Display);
     /* Closing retires the rootless display, perhaps while this one waited. */
@@ -367,6 +382,32 @@ static VOID application_release(VOID)
 }
 #endif
 
+/* How long the boot thread may wait for input, in ms: until a refresh is due or
+ * an NT timer can expire. Call with the clock current, nothing owed and no
+ * dispatch since. Nothing here dispatches. */
+C_ASSERT(TIMER_TABLE_SIZE > 100); /* The longest wait looks at no entry twice. */
+static ULONG desktop_delay(VOID)
+{
+    ULONG painted = desktop_since(desktop.Painted), moved = desktop_since(desktop.Moved);
+    ULONG wait = painted < desktop.Interval ? desktop.Interval - painted : 0;
+    if (desktop.Frames) wait = min(wait, moved < DESKTOP_FRAME ? DESKTOP_FRAME - moved : 0);
+
+    /* The nth tick from now looks at the table entries n - 1 and n after the
+     * current one, so entry i cannot expire before tick i, nor before its due
+     * time. An empty entry is never due. Even an overdue one needs a tick, so
+     * this never turns a wait into none. */
+    const ULONG64 now = KeQueryInterruptTime();
+    const ULONG hand = KeTickCount.LowPart;
+    for (ULONG i = 0; i < wait; ++i) {
+        ULONG64 due = KiTimerTableListHead[(hand + i) & (TIMER_TABLE_SIZE - 1)].Time.QuadPart;
+        ULONG64 left = due > now ? due - now : 0;
+        if (left >= (ULONG64)wait * DESKTOP_TICK) continue;
+        ULONG ticks = (ULONG)((left + DESKTOP_TICK - 1) / DESKTOP_TICK), least = max(i, 1);
+        wait = max(ticks, least);
+    }
+    return wait;
+}
+
 /* The boot thread's pump. Returns once the desktop is closing, whichever thread
  * received that event, or once the external program has exited. */
 static VOID desktop_run(VOID)
@@ -375,40 +416,35 @@ static VOID desktop_run(VOID)
 #ifdef RBT_NT_EXTERNAL
         application_poll();
 #endif
-        /* The transport-only guest waits indefinitely. This guest also owns a
-         * video refresh deadline and two post-input frames; time spent
-         * dispatching input counts toward it. */
-        ULONG elapsed = (desktop.Clock - desktop.Painted) & DESKTOP_CLOCK_MASK;
-        ULONG delay = elapsed < desktop.Interval ? desktop.Interval - elapsed : 0;
-        if (desktop.Frames && delay > 8) delay = 8;
-        BOOLEAN idle = !desktop_step(delay);
-        desktop_refresh(idle && desktop.Frames);
+        /* Any tick may have let other threads run, for any length of time. Then
+         * only look for input, and come back with a current clock. Wait only if
+         * nothing can have changed since the clock was read. */
+        desktop_advance(desktop_clock());
+        desktop_step(desktop_ticks(&kernelTrap) ? 0 : desktop_delay());
+        desktop_refresh();
     }
 }
 
 #ifdef RBT_NT_EXTERNAL
-/* Called by a client's thread after the host accepted its work, with no lock
- * held. A client that always has more work would otherwise keep the boot thread
- * from ever running, and with it the clock, input and refreshes. This never
- * waits for the host. The ticks also end the thread's quantum, so its peers
- * run too. */
-VOID NTAPI RbtDesktopSafePoint(VOID)
+/* Pump on a client's thread, with no lock held, if that is due. A client that
+ * always has more work would otherwise keep the boot thread from ever running,
+ * and with it input and refreshes. This never waits for input. With fresh, sample
+ * the host's clock first. Without, ask the host nothing until a pump is due. */
+static VOID desktop_safe_point(BOOLEAN fresh)
 {
     KAPC_STATE apc;
-    if (desktop.State == DESKTOP_IDLE || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        KeAreApcsDisabled() || KeIsAttachedProcess()) return;
+    if (desktop.State == DESKTOP_IDLE) return;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreApcsDisabled() || KeIsAttachedProcess()) return;
     if (desktop.State == DESKTOP_OPEN) {
-#if RBT_NT_ASYNC
-        /* Collects keep Clock fresh without polling, so it cannot tell. */
-        ULONG pumped = desktop.Pumped;
-#else
-        ULONG pumped = desktop.Clock;
-#endif
-        if (((desktop_clock() - pumped) & DESKTOP_CLOCK_MASK) < DESKTOP_CADENCE) return;
+        /* If no pump is due, the next stop or pump delivers the ticks this adds. */
+        if (fresh) desktop_advance(desktop_clock());
+        if (desktop_since(desktop.Pumped) < DESKTOP_CADENCE && !desktop_frame_due()) return;
         /* The boot thread's own root, for the input driver and the display. */
         KeStackAttachProcess(&PsInitialSystemProcess->Pcb, &apc);
+        /* A frame already due goes first: more input would put it off again. */
+        desktop_refresh();
         for (ULONG i = 0; i < DESKTOP_BURST && desktop_step(0); ++i) {}
-        desktop_refresh(FALSE);
+        desktop_refresh();
         KeUnstackDetachProcess(&apc);
     }
     /* Only the boot thread can save the hives and end the instance, and it needs
@@ -416,19 +452,32 @@ VOID NTAPI RbtDesktopSafePoint(VOID)
     if (desktop.State == DESKTOP_CLOSING)
         KeWaitForSingleObject(&desktop.Parked, Executive, KernelMode, FALSE, NULL);
 }
-#endif
 
-#if RBT_NT_ASYNC
-/* Called by a client's own thread once the host has collected or cancelled its
- * run, so that no client is running. Delivers the time that passed meanwhile,
- * from the pump's clock and debt, and nothing else: no input and no refresh.
- * Can switch threads. As in the pump, time stops once the desktop is closing. */
-VOID NTAPI RbtDesktopCollected(VOID)
+/* Called after the host accepted a client's work, with no lock held. That may
+ * have taken long, so the clock of the stop that led here is out of date. */
+VOID NTAPI RbtDesktopSafePoint(VOID)
+{
+    desktop_safe_point(TRUE);
+}
+
+/* Called once by a client's own thread for each run that has ended, so that no
+ * client is running. Delivers the time that passed meanwhile, which also ends
+ * the thread's quantum so that its peers run, and then pumps if that is due.
+ * trap is the thread's linked user trap frame. stamp is the host's clock at the
+ * stop, if nothing has dispatched since, or DESKTOP_NOW. Can switch threads. As
+ * in the pump, time stops once the desktop is closing. */
+VOID NTAPI RbtDesktopCollected(PKTRAP_FRAME trap, ULONG stamp)
 {
     /* Byte 0xc0 of the PCR is the hosted interrupt mask (interrupts.c). */
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || __readgsbyte(0xc0) || KeIsAttachedProcess())
         exit_instance(116);
-    if (desktop.State == DESKTOP_OPEN) desktop_ticks();
+    if (desktop.State == DESKTOP_OPEN) {
+        desktop_advance(stamp == DESKTOP_NOW ? desktop_clock() : stamp);
+        desktop_ticks(trap);
+    }
+    /* Another thread may have pumped, or closed the desktop, during those ticks.
+     * Decide only now, and by the clock as it is: do not sample it again. */
+    desktop_safe_point(FALSE);
 }
 #endif
 

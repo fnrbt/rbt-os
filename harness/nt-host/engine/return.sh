@@ -274,8 +274,8 @@ PUBLIC RbtSplitEntry
     movaps xmm14, [rax + 576]
     movaps xmm15, [rax + 592]
 
-    /* RbtSplitResume admits only a syscall (1), a fault (3) or, with
-       RBT_NT_ASYNC, the end of a quantum (2). RbtSplitFault takes the last two */
+    /* RbtSplitResume admits only a syscall (1), the end of a quantum (2) or a
+       fault (3), with RBT_NT_ASYNC or without. RbtSplitFault takes the last two */
     cmp qword ptr [rax + 160], 1
     je RbtSplitServiceEntry
 

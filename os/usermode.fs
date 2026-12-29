@@ -683,6 +683,8 @@ let private appThreadLimit = 64
 // Live child roots of one engine, each of which may run one application.
 let private engineChildLimit = 8
 let private appRenderCall = 0x71000002L
+// In that call's length: the batch only draws, so the caller does not wait for it.
+let private renderDeferredBit = 0x100000000L
 let private appTcpCall = 0x71000003L
 let private appResourceCall = 0x71000004L
 // Render one small batch without presenting, and return exactly what it read back.
@@ -827,8 +829,8 @@ let private metricsReport (m: NtAppMetrics) (last: int64) =
 let private metricsEnabledOff = 80<bytes>
 let private metricsRootOff = 88<bytes>       // root token, only if it presented
 let private metricsQueuedOff = 96<bytes>     // 1 if the lane accepted the batch
-let private metricsWaitsOff = 104<bytes>     // 1 if its result was not ready at once
-let private metricsCyclesOff = 112<bytes>    // from then until it was, or timed out
+let private metricsWaitsOff = 104<bytes>     // times it slept for a result, also an earlier batch's
+let private metricsCyclesOff = 112<bytes>    // spent in those waits, together
 
 let private metricsEnabled (staging: KPtr) =
     staging <> kptrNull && kRd64 staging metricsEnabledOff <> 0L
@@ -852,6 +854,8 @@ let private metricsCollect (m: NtAppMetrics) (staging: KPtr) =
 type private EngineApp =
     { AppProcess: UserProcess.DelegatedChild; AppChild: KPtr; AppSource: KPtr
       AppRoot: KPtr; AppDirectory: KPtr
+      // The link's status page, or null if clients must ask for the time.
+      AppClock: KPtr
       AppEnd: RingLink.End; EngineEnd: RingLink.End
       AppThreads: EngineThread option[]
       mutable AppMode: AppMode
@@ -926,6 +930,43 @@ let private appCloseLink child appEnd engineEnd =
     let second = RingLink.closeCounted engineEnd
     UserProcess.accountDelegatedPages child 0 (first + second)
 
+// The clock of a synchronous desktop client, in the link's status page. Both guest
+// views of that page are read-only, and it lives as long as the link. probe_fast.S
+// reads these words, and only this host writes them, while no client runs.
+let private clockSequenceOff = 64<bytes>    // changes with every slice; never 0 once used
+let private clockTsc0Off = 72<bytes>        // TSC at microsecond 0
+let private clockRateOff = 80<bytes>        // TSC ticks per microsecond
+let private clockSliceOff = 88<bytes>       // TSC at the start of the slice
+let private clockVersionOff = 96<bytes>     // clockVersion, or 0 while the rest is unusable
+let private clockFloorOff = 104<bytes>      // microseconds already reached
+let private clockVersion = 0x31435051       // "QPC1"
+
+// Null unless the bound page is exactly the read-only loan that the link maps.
+let private appClockAt root : KPtr =
+    let slot = umLeafSlot root (appLinkVa + 0x2000L<userva>)
+    let leaf = if slot = kptrNull then 0L else kRd64 slot 0<bytes>
+    if leaf &&& (umNx ||| umLoan ||| 7L) <> (umNx ||| umLoan ||| 5L) then kptrNull
+    else kvaOfPaddr (paddrOf (leaf &&& umPageAddressMask))
+
+let private appClockClose (clock: KPtr) : unit =
+    if clock <> kptrNull then kWr32 clock clockVersionOff 0
+
+// The caller masks interrupts until the slice ends. The client reads the TSC itself, so
+// it must run on the CPU that calibrated it, and CR4.TSD must allow that.
+let private appClockOpen (clock: KPtr) (floor: int64) : unit =
+    if clock <> kptrNull then
+        appClockClose clock
+        let next = kRd64 clock clockSequenceOff + 1L
+        kWr64 clock clockSequenceOff (if next = 0L then 1L else next)
+        let rate = lyrTimeTscPerUs
+        if rate > 0L && cpuIndex () = 0 && hwReadCr4 () &&& 4L = 0L then
+            kWr64 clock clockTsc0Off lyrTimeTsc0
+            kWr64 clock clockRateOff rate
+            kWr64 clock clockFloorOff floor
+            kWr64 clock clockSliceOff (int64 (cycles ()))
+            // Last: it vouches for all the others.
+            kWr32 clock clockVersionOff clockVersion
+
 // Fails unless the child's owner has delegated exactly this address space.
 let private appCreate supervisor child (metrics: NtExecMetrics option) =
     match UserProcess.spawnDelegatedChild supervisor child with
@@ -950,7 +991,7 @@ let private appCreate supervisor child (metrics: NtExecMetrics option) =
                 UserProcess.accountDelegatedPages delegated (1 + tables) 0
             if ok then
                 Some { AppProcess = delegated; AppChild = child; AppSource = engineDirectory child
-                       AppRoot = root; AppDirectory = directory
+                       AppRoot = root; AppDirectory = directory; AppClock = appClockAt root
                        AppEnd = appEnd; EngineEnd = engineEnd
                        AppThreads = Array.create appThreadLimit None
                        AppMode = AppUnset; AppOverlay = kptrNull
@@ -1085,8 +1126,9 @@ let private appCountStop (app: EngineApp) (thread: EngineThread) reason =
     | _ -> ()
 
 // Publish a stopped application to its executive. A vanished record ends
-// the execution: no ticket is issued, so nothing can resume it.
-let private appStopped (gate: Ring3Gate) (app: EngineApp) (thread: EngineThread) reason =
+// the execution: no ticket is issued, so nothing can resume it. stamp takes the
+// place of the vector unless the thread faulted.
+let private appStopped (gate: Ring3Gate) (app: EngineApp) (thread: EngineThread) reason (stamp: int64) =
     appCountStop app thread reason
     // Resolve again: the record must still be the private page validated when
     // this execution began.
@@ -1110,7 +1152,7 @@ let private appStopped (gate: Ring3Gate) (app: EngineApp) (thread: EngineThread)
         if desktop then kCopy (kAdd frame desktopFxOff) (kAdd state stateFxOff) 512<bytes>
         kWr64 frame 144<bytes> (int64 thread.ThreadGs)
         kWr64 frame 160<bytes> (int64 reason)
-        kWr64 frame 168<bytes> vector
+        kWr64 frame 168<bytes> (if reason = 3 then vector else stamp)
         kWr64 frame 176<bytes> (if paging then kRd64 state faultAddress else 0L)
         kWr64 frame 184<bytes> (if paging then kRd64 state faultError else 0L)
         // Last: a nonzero ticket names a complete record.
@@ -1192,8 +1234,9 @@ let private appEnter (gate: Ring3Gate) (app: EngineApp) mode va frame : struct (
 //   3 retry       4 probe value, R9 bytes, R10 = write  5 load the record
 //   6 link call   7 enter a desktop thread
 //   8 as 7, and 9 as 5 for a desktop thread, but the caller submits the thread
-//     RDX = 0, or 1..1000000 us from now until it is stopped with reason 2
-//   10 collect    11 cancel     12 collect, waiting at most 500 us
+//     7 to 9, and 5 for a desktop thread, take RDX = 0, or 1..1000000 us from now
+//     until it is stopped with reason 2
+//   10 collect   11 cancel     12 collect, waiting at most 500 us
 // 10 to 12 name the submitted thread by record and never reach this function.
 // Returns the executive's result and the thread to run next, if any.
 let private appRequest (h: UmHost) (app: EngineApp) : struct (int64 * EngineThread option) =
@@ -1275,6 +1318,66 @@ let private appImageFault (h: UmHost) (app: EngineApp) (thread: EngineThread) =
     let state = UserProcess.delegatedThreadState thread.Execution
     kRd64 state umNativeFaultOff = 14L &&
     retryAppImage h app (kRd64 state faultAddress * 1L<userva>) (kRd64 state faultError)
+
+// ---- synchronous supervision -------------------------------------------------
+//
+// The host runs one thread itself while its executive waits, in as many slices and
+// turns as it takes. This is the state of that run, and the host's clock.
+type private AppRun =
+    { // The latest count that a client or the executive may have seen.
+      mutable QpcFloorUs: int64
+      // Set once per submission; neither a new turn nor an image fault moves it.
+      mutable RunUntil: Deadline
+      // Submitted by operation 5 or 7 for a desktop thread.
+      mutable RunTimed: bool }
+
+let private appRunCreate () : AppRun = { QpcFloorUs = 0L; RunUntil = deadlineNever; RunTimed = false }
+
+// Syscall 0x66 with this word returns the monotonic count, in microseconds.
+let private qpcRequest = 0x39000004L
+
+let private qpcAdvance (run: AppRun) : int64 =
+    let now = int64 (nowUs ())
+    if now > run.QpcFloorUs then run.QpcFloorUs <- now
+    run.QpcFloorUs
+
+// The caller has validated the budget.
+let private appDeadline (budget: int64) : Deadline =
+    if budget = 0L then deadlineNever else deadlineInUs (budget * 1L<us>)
+
+let private appRunBegin (run: AppRun) (app: EngineApp) (op: int64) (budget: int64) : unit =
+    run.RunTimed <- app.AppMode = AppDesktop && (op = 5L || op = 7L)
+    run.RunUntil <- if run.RunTimed then appDeadline budget else deadlineNever
+
+// End the slice with the budget. One already spent, by a slow page or another proc's
+// turn, still gets the rest of this turn: every submission makes progress.
+let private appRunCycles (run: AppRun) (remaining: int64<tsc>) : int64<tsc> =
+    let left = int64 (remainingUs run.RunUntil)
+    if left <= 0L then remaining
+    else min remaining (usToCycles (UserProcess.asyncWaitUs left * 1L<us>))
+
+// Run one slice. The caller masks interrupts and has computed what remains of its turn.
+let private appRunSlice (gate: Ring3Gate) (run: AppRun) (app: EngineApp) (thread: EngineThread) state root (remaining: int64<tsc>) : int =
+    if app.AppMode <> AppDesktop then umSupervisedSlice gate state root thread.ThreadGs remaining
+    else
+        let slice = appRunCycles run remaining
+        appClockOpen app.AppClock run.QpcFloorUs
+        let reason = umSupervisedSlice gate state root thread.ThreadGs slice
+        qpcAdvance run |> ignore
+        reason
+
+// After a slice. True if the run is over, with the executive's result in its RAX.
+// Syscalls and faults belong to the stopped executive. The one exception is a desktop
+// image page, which only the pager can supply.
+let private appRunSettle (h: UmHost) (run: AppRun) (app: EngineApp) (thread: EngineThread) reason : bool =
+    let over =
+        match UserProcess.asyncSliceOutcome reason false (int64 (remainingUs run.RunUntil)) with
+        | UserProcess.AsyncOutcome.Continue -> false
+        | _ -> not (reason = 3 && appImageFault h app thread)
+    if over then
+        let stamp = if run.RunTimed then (run.QpcFloorUs / 1000L) &&& 0x3fffffffL else 0L
+        kWr64 h.State 0<bytes> (appStopped h.Gate app thread reason stamp)
+    over
 
 // ---- asynchronous supervision ------------------------------------------------
 //
@@ -1655,6 +1758,8 @@ let private asyncSubmit (async: EngineAsync) (app: EngineApp) (thread: EngineThr
         -1L
     else
         appPrepare app turn
+        // The worker may be on another CPU, and does not publish the clock.
+        appClockClose app.AppClock
         let page = async.AsyncPage
         kWrPtr page asyncStateOff state
         kWrPtr page asyncRootOff root
@@ -1704,6 +1809,8 @@ let private asyncAllows (async: EngineAsync) (nr: int64) (arg: int64) =
     else
         match nr with
         | 0x60L | 0x62L | 0x65L | 0x6fL -> true
+        // Answered by the host itself, without the pager.
+        | 0x66L -> arg = qpcRequest
         | 0x70L -> arg >= 10L && arg <= 12L
         | 0x10B0L -> arg = 2L
         | _ -> false
@@ -1741,7 +1848,7 @@ let private asyncCollect (h: UmHost) (async: EngineAsync) (app: EngineApp) (thre
         // and aliases the child again. The first submission's budget still runs.
         elif reason = 3 && appImageFault h app thread then
             if asyncSubmit async app thread turn (kRdDeadline page asyncBudgetOff) = 0L then UserProcess.asyncPending else -1L
-        elif appStopped h.Gate app thread reason = 0L then
+        elif appStopped h.Gate app thread reason 0L = 0L then
             if reason = UserProcess.asyncReasonInterrupted then asyncBump page asyncScheduleStops
             0L
         else -1L
@@ -1809,7 +1916,13 @@ let private renderCall port (apps: EngineApps) root (staging: KPtr) (state: KPtr
         let hwnd = kRd64 app 80<bytes>
         // A readback packs both lengths into R8: commands low, output high.
         let lengths = kRd64 app 64<bytes>
-        let length = if readsBack then lengths &&& 0xffffffffL else lengths
+        // Otherwise one high bit may mark a deferred draw. Any other high bit
+        // leaves a length that is out of range.
+        let deferred = not readsBack && lengths &&& renderDeferredBit <> 0L
+        let length =
+            if readsBack then lengths &&& 0xffffffffL
+            elif deferred then lengths ^^^ renderDeferredBit
+            else lengths
         let outputBytes = if readsBack then lengths >>> 32 else 0L
         // All zero: a submission with no output.
         let noOutput = surface = 0L && width = 0L && height = 0L
@@ -1831,6 +1944,8 @@ let private renderCall port (apps: EngineApps) root (staging: KPtr) (state: KPtr
             // holds or an earlier readback staged.
             kWr64 staging 48<bytes> (if readsBack then kRd64 app 72<bytes> else 0L)
             kWr64 staging 64<bytes> outputBytes
+            // Always written too, and only from the application's own register.
+            kWr64 staging 72<bytes> (if deferred then 1L else 0L)
             let metrics = appMetricsOf apps root
             if Option.isSome metrics then metricsClear staging
             // Syscall 0x66 refuses bit 30, so no component can send this word.
@@ -1915,6 +2030,7 @@ let rec umNativeHostLoop (h: UmHost) =
           EngineMetrics = metrics }
     // While set, the executive is stopped inside its supervision syscall.
     let mutable running : (EngineApp * EngineThread) option = None
+    let run = appRunCreate ()
     // An application thread that runs beside the executive; never with running.
     let async = asyncCreate ()
     let mutable turn = 0L
@@ -1957,7 +2073,7 @@ let rec umNativeHostLoop (h: UmHost) =
             else
                 let reason =
                     match running with
-                    | Some (_, thread) -> umSupervisedSlice h.Gate appState appRoot thread.ThreadGs remaining
+                    | Some (app, thread) -> appRunSlice h.Gate run app thread appState appRoot remaining
                     | None -> umResumeWithTls h.Gate h.State gs fs remaining
                 irqRestore wasEnabled
                 asyncAfterSlice async
@@ -1966,19 +2082,14 @@ let rec umNativeHostLoop (h: UmHost) =
                     metricsExecCall counts (kRd64 h.State 0<bytes>) (kRd64 h.State 40<bytes>)
                 | _ -> ()
                 if Option.isSome running then
-                    // Syscalls and faults belong to the stopped executive. The
-                    // one exception is a desktop image page, which only the
-                    // pager can supply. The next turn aliases it and resumes.
-                    if reason = 2 then doneTurn <- true
-                    elif reason = 1 || reason = 3 then
-                        match running with
-                        | Some (app, thread) ->
-                            if reason = 3 && appImageFault h app thread then doneTurn <- true
-                            else
-                                kWr64 h.State 0<bytes> (appStopped h.Gate app thread reason)
-                                running <- None
-                        | None -> ()
-                    else kernelPanic "unexpected supervised exit"
+                    if reason < 1 || reason > 3 then kernelPanic "unexpected supervised exit"
+                    match running with
+                    | Some (app, thread) ->
+                        // An unfinished run goes on in the next turn, which
+                        // aliases the application's pages again.
+                        if appRunSettle h run app thread reason then running <- None
+                        else doneTurn <- true
+                    | None -> ()
                 elif reason = 1 && resolving && kRd64 h.State 0<bytes> = 0x6eL then
                     let result = kRd64 h.State 40<bytes>
                     if result = 0L && mappedForFault h then
@@ -2015,7 +2126,7 @@ let rec umNativeHostLoop (h: UmHost) =
                             result <- -22L
                         else gs <- arg * 1L<userva>
                     // Refused before a child is created or a ticket consumed.
-                    | 0x70L when Option.isSome pager && (arg = 8L || arg = 9L) && not (UserProcess.asyncBudgetValid (kRd64 h.State 24<bytes>)) ->
+                    | 0x70L when Option.isSome pager && (arg = 7L || arg = 8L || arg = 9L) && not (UserProcess.asyncBudgetValid (kRd64 h.State 24<bytes>)) ->
                         result <- -22L
                     | 0x70L when Option.isSome pager ->
                         match (if resolving then None else appFor apps (currentRoot h) (arg = 0L || arg = 7L || arg = 8L)) with
@@ -2028,6 +2139,9 @@ let rec umNativeHostLoop (h: UmHost) =
                                 turn <- turn + 1L
                                 umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) (currentRoot h)
                                 deadline <- cycles () + int64 tscPerUs * 500L * 1L<tsc>
+                        // A legacy caller's RDX means nothing here.
+                        | Some app when arg = 5L && app.AppMode = AppDesktop && not (UserProcess.asyncBudgetValid (kRd64 h.State 24<bytes>)) ->
+                            result <- -22L
                         // Start the worker before the request consumes a ticket.
                         | Some _ when (arg = 8L || arg = 9L) && not (asyncLaunch h.Gate stopped supervisor async) -> result <- -12L
                         | Some app ->
@@ -2035,11 +2149,10 @@ let rec umNativeHostLoop (h: UmHost) =
                             result <- reply
                             match next with
                             | Some thread when arg = 8L || arg = 9L ->
-                                let budget = kRd64 h.State 24<bytes>
-                                let until = if budget = 0L then deadlineNever else deadlineInUs (budget * 1L<us>)
-                                result <- asyncSubmit async app thread turn until
+                                result <- asyncSubmit async app thread turn (appDeadline (kRd64 h.State 24<bytes>))
                                 if result = 0L then asyncBump async.AsyncPage asyncJobs
                             | Some thread ->
+                                appRunBegin run app arg (kRd64 h.State 24<bytes>)
                                 appPrepare app turn
                                 running <- Some (app, thread)
                             | None -> ()
@@ -2067,6 +2180,10 @@ let rec umNativeHostLoop (h: UmHost) =
                     | 0x66L ->
                         match h.Slots with
                         | Some { Pager = true } when arg >= 0x40000000L -> result <- -22L
+                        | Some { Pager = true; Call = Some _; Native = None; Supervision = Some _ } when arg = qpcRequest ->
+                            result <- qpcAdvance run
+                        // The pager does not know this word.
+                        | Some { Pager = true } when arg = qpcRequest -> result <- -1L
                         | Some { Pager = true; Call = Some port } when arg >>> 24 = 0x18L ->
                             // The owner alone decides whether to withdraw a child.
                             // A refused request leaves every application intact.
@@ -3808,37 +3925,65 @@ let private renderSnapshot (tables: KPtr) va length requireNoOutput readsBack =
     if handle <> 0 && commands = noFrozenBuf then bufRelease handle
     commands
 
+// Sleep until a pending result may be ready. feedback is the staging page while
+// measuring, and otherwise null; one call may add several waits to it.
+let private renderPause (lane: Render.Port) (deadline: Deadline) (feedback: KPtr) : unit =
+    if feedback = kptrNull then syncUntil (Render.ready lane) deadline |> ignore
+    else
+        let start = cycles ()
+        syncUntil (Render.ready lane) deadline |> ignore
+        let spent = max 0L (int64 (cycles () - start))
+        kWr64 feedback metricsWaitsOff (kRd64 feedback metricsWaitsOff + 1L)
+        kWr64 feedback metricsCyclesOff (kRd64 feedback metricsCyclesOff + spent)
+
+// Collect earlier deferred draws until a batch of this length is admitted, which
+// for the whole budget means all of them. False if one failed or the deadline
+// passed. The lane is then retired, and stays spent until the child retires.
+// Room that a wait finds only at the deadline is too late: nothing more is sent.
+let private renderDrain (queue: Render.Deferred) (length: int) (deadline: Deadline) (feedback: KPtr) : bool =
+    let charge = Render.deferredCharge length
+    let mutable ok = Render.reap queue
+    // Without a wait, the clock is not read.
+    while ok && not (Render.admitsCharge queue charge) do
+        renderPause queue.Lane deadline feedback
+        ok <- Render.reap queue && not (deadlinePassed deadline)
+    if not ok then Render.retire queue
+    ok
+
+// Queue one draw that returns nothing, for which renderDrain has made room. The
+// worker gets a private snapshot, so the child may reuse its memory at once.
+let private renderDefer (queue: Render.Deferred) tables va length (feedback: KPtr) : bool =
+    let commands = renderSnapshot tables va length true false
+    // An empty grant is refused with serial 0, and costs no earlier draw.
+    let serial = Render.defer queue commands
+    bufFrozenRelease commands
+    if feedback <> kptrNull && serial <> 0 then kWr64 feedback metricsQueuedOff 1L
+    serial <> 0
+
 // Submit one batch, and release the commands. Returns its kind and a buffer
-// that the caller owns, or 0. This wait and whatever the caller does with the
-// result must both end within umCall's reply deadline. feedback is the staging
-// page while measuring, and otherwise null.
-let private renderRun (lane: Render.Port) commands (feedback: KPtr) : struct (int * int) =
+// that the caller owns, or 0. The deadline is the whole render call's, so that
+// the call and whatever follows this wait end within umCall's reply deadline.
+let private renderRun (lane: Render.Port) commands (deadline: Deadline) (feedback: KPtr) : struct (int * int) =
     // An empty grant, like any invalid submission, has serial 0 and fails.
     let serial = Render.submit lane commands
     bufFrozenRelease commands
     if feedback <> kptrNull && serial <> 0 then kWr64 feedback metricsQueuedOff 1L
-    let deadline = deadlineInMs 10000L<ms>
     let struct (firstKind, firstResult) = Render.tryWait lane serial
-    let timed = feedback <> kptrNull && firstKind = Render.pending
-    let waitStart = if timed then cycles () else 0L<tsc>
     let mutable kind = firstKind
     let mutable result = firstResult
     while kind = Render.pending && not (deadlinePassed deadline) do
-        syncUntil (Render.ready lane) deadline |> ignore
+        renderPause lane deadline feedback
         let struct (nextKind, nextResult) = Render.tryWait lane serial
         kind <- nextKind
         result <- nextResult
-    if timed then
-        kWr64 feedback metricsWaitsOff 1L
-        kWr64 feedback metricsCyclesOff (max 0L (int64 (cycles () - waitStart)))
     // Nobody will collect a late result. Closing the lane releases it, and
     // the binding stays spent until the child retires.
     if kind = Render.pending then Render.close lane
     struct (kind, result)
 
 // Submit one frame and present what it produced.
-let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables root va length sid width height (feedback: KPtr) =
-    let struct (kind, result) = renderRun lane (renderSnapshot tables va length (sid = 0) false) feedback
+let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables root va length sid width height (deadline: Deadline) (feedback: KPtr) =
+    let struct (kind, result) = renderRun lane (renderSnapshot tables va length (sid = 0) false) deadline feedback
     if kind = Render.pending then false
     elif kind = Render.completed then true // accepted, with no frame to present
     else
@@ -3880,7 +4025,7 @@ let private readbackPublish tables va (length: int) result =
 // ranges are checked before the worker sees anything. Only a generic readback
 // of exactly the requested length is accepted: presented pixels carry their
 // extent in the metadata. live tells whether the child is still the same one.
-let private renderReadback (lane: Render.Port) (live: unit -> bool) tables va length output outputBytes (feedback: KPtr) =
+let private renderReadback (lane: Render.Port) (live: unit -> bool) tables va length output outputBytes (deadline: Deadline) (feedback: KPtr) =
     // At most a page of commands, so childBufferValid names every page.
     let commands =
         if childBufferValid tables va length false && childRangeWritable tables output outputBytes then
@@ -3888,7 +4033,7 @@ let private renderReadback (lane: Render.Port) (live: unit -> bool) tables va le
         else noFrozenBuf
     if commands = noFrozenBuf then false
     else
-        let struct (kind, result) = renderRun lane commands feedback
+        let struct (kind, result) = renderRun lane commands deadline feedback
         let published =
             kind = Render.readback && result > 0 && bufLen result = outputBytes &&
             bufMetaGet result 0 = 0 && bufMetaGet result 1 = 0 &&
@@ -4020,7 +4165,8 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             true
         | _ -> false
     // Render lanes, parallel to spaces. A lane pair serves one child only.
-    let renders : Render.Port option[] = Array.create spaces.Length None
+    // Deferred draws and their failure belong to the lane, and end with it.
+    let renders : Render.Deferred option[] = Array.create spaces.Length None
     // Token of the last exited process in each slot. Tokens are never reused,
     // so a new child in the same slot is unaffected.
     let exited : int[] = Array.zeroCreate spaces.Length
@@ -4033,15 +4179,15 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             services.NextLane <- lane + 1
             // This consumes the window port, also on failure.
             let bound = RawSurface.attachChild display.Client active services.Clients.[lane]
-            if bound then renders.[index] <- Some services.Lanes.[lane]
+            if bound then renders.[index] <- Some (Render.createDeferred services.Lanes.[lane])
             else Render.close services.Lanes.[lane]
             bound
         | _ -> false
     let detachRender index =
         match screen, spaces.[index], renders.[index] with
-        | Some display, Some space, Some lane ->
+        | Some display, Some space, Some queue ->
             renders.[index] <- None
-            Render.close lane
+            Render.retire queue
             RawSurface.detachChild display.Client space.Token
         | _ -> ()
     // The live child whose exact tables are active, if it has not exited.
@@ -4141,23 +4287,30 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
         match screen with
         | Some display when index < spaces.Length ->
             match spaces.[index], renders.[index] with
-            | Some space, Some lane when space.Delegation = serial && UmSection.activeRoot target = space.Tables ->
+            | Some space, Some queue when space.Delegation = serial && UmSection.activeRoot target = space.Tables ->
                 let sid = kRd32 renderPage 24<bytes>
                 let width = kRd32 renderPage 32<bytes>
                 let height = kRd32 renderPage 40<bytes>
                 let va = kRd64 renderPage 8<bytes>
                 let length = kRd32 renderPage 16<bytes>
                 let outputBytes = kRd32 renderPage 64<bytes>
+                let deferred = kRd64 renderPage 72<bytes> <> 0L
                 let feedback = if metricsEnabled renderPage then renderPage else kptrNull
+                // One deadline for every wait of this call, for earlier draws too.
+                let deadline = deadlineInMs 10000L<ms>
                 (if sid = 0 then width = 0 && height = 0
                  else RawSurface.childReady display.Client active sid width height) &&
-                (if outputBytes = 0 then renderPresent display lane space.Tables active va length sid width height feedback
+                // Room comes before the snapshot, which would exceed the budget.
+                renderDrain queue (if deferred then length else Render.deferredBudget) deadline feedback &&
+                (if deferred then renderDefer queue space.Tables va length feedback
+                 elif outputBytes = 0 then
+                     renderPresent display queue.Lane space.Tables active va length sid width height deadline feedback
                  else
                      let live () =
                          match liveSpace () with
                          | Some now -> now.Token = space.Token && now.Delegation = space.Delegation
                          | None -> false
-                     renderReadback lane live space.Tables va length (kRd64 renderPage 48<bytes>) outputBytes feedback)
+                     renderReadback queue.Lane live space.Tables va length (kRd64 renderPage 48<bytes>) outputBytes deadline feedback)
             | _ -> false
         | _ -> false
     // Relative motion for the active render child; every denial is 0.
@@ -4477,13 +4630,11 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
                 ok <- false
                 serving <- false
         elif pending < 0 && expected = 0 && not complete &&
-             ((word >= 0x39000000 && word <= 0x39000005) || (word >>> 8) = 0x390001) then
+             ((word >= 0x39000000 && word <= 0x39000003) || (word >>> 8) = 0x390001) then
+            // 0x39000004, the clock in microseconds, never leaves the engine's host.
             let response =
                 if word = 0x39000003 then
                     if rootlessDesktop services then 1 else 0
-                // Monotonic microseconds in two 30-bit halves, low then high.
-                elif word = 0x39000004 then int (int64 (nowUs ()) &&& 0x3fffffffL)
-                elif word = 0x39000005 then int ((int64 (nowUs ()) >>> 30) &&& 0x3fffffffL)
                 else
                     match screen with
                     | Some display ->
@@ -4950,6 +5101,7 @@ let private runPageWorker gate image mode peer grants port disk (volumes: Deskto
         while running do
             let display = desktopScreen (Option.isSome peer && Option.isNone services.Stop) client
             ok <- scopedInstance gate image mode next grants (Some display) disk volumes allowWExecute current
+            desktopDiskReset disk
             // The owner's cursor only advances: a replacement continues with
             // unused lanes, and the wave pipe closed with its first engine.
             services.NextLane <- current.NextLane
@@ -4980,7 +5132,7 @@ let private runDiskDesktop gate image mode peer grants port (diskPort: HvDiskPor
     // The primary desktop may also carry a profile and install volume.
     let extra = sectors - engineDiskSectors - engineHiveSectors
     let media = mode = 10 && extra > 262144L && extra <= 0x7fffffffL
-    let stage = if extra = 0L || media then bufAllocTry (int HV_DISK_SECTOR) else 0
+    let stage = if media then desktopMediaStage () elif extra = 0L then bufAllocTry (int HV_DISK_SECTOR) else 0
     let buffer = if stage <> 0 then bufAddrPtr stage else kptrNull
     let ran =
         if buffer = kptrNull then
@@ -4994,7 +5146,7 @@ let private runDiskDesktop gate image mode peer grants port (diskPort: HvDiskPor
                 if media then
                     let start = engineDiskSectors + engineHiveSectors
                     let profile = desktopBlockSlice diskPort start 262144L
-                    let install = desktopBlockSlice diskPort (start + 262144L) (extra - 262144L)
+                    let install = desktopInstallSlice diskPort (start + 262144L) (extra - 262144L)
                     desktopAttachMedia env profile install
                 else env
             runPageWorker gate image mode peer grants port env volumes services

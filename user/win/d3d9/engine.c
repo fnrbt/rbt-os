@@ -8,9 +8,20 @@
 #include "programs.h"
 #include "textures.h"
 
-enum { ShaderSlots = 64, PipelineSlots = 64, FrameCapacity = 131072 };
+enum {
+    ShaderSlots = 64, PipelineSlots = 64, FrameCapacity = 131072,
+    // Pending draws: the commands inside their pass, then the envelope. Its commands are put
+    // together right before the grant, which draws have already filled.
+    PassCapacity = 16384, CommandSpace = 147712, GrantCapacity = 2 << 20, MaxBatchDraws = 64
+};
+_Static_assert(CommandSpace >= FrameCapacity + PassCapacity + 24 && CommandSpace % 256 == 0,
+               "both streams, the envelope header and padding fit before the grant");
+_Static_assert(CommandSpace + GrantCapacity <= 4 << 20, "the transport takes a whole batch");
+_Static_assert(PassCapacity >= MaxBatchDraws * 160 + 1024, "the pass holds all draws, Finish and the destroys");
 
 static _Alignas(16) BYTE frame[FrameCapacity];
+static _Alignas(16) BYTE pass[PassCapacity];
+static _Alignas(16) BYTE batch[CommandSpace + GrantCapacity];
 static struct Shader { int64_t handle, bytes, hashA, hashB; } shaders[ShaderSlots];
 static struct EnginePipeline { int64_t handle, layout, vertex, pixel, state, inputs; } pipelines[PipelineSlots];
 
@@ -28,7 +39,13 @@ static struct Engine {
     int64_t pipeline, layout;
     uint32_t view[6];
     uint64_t views[16], samplers[16];
-    struct ProgramPacket packet;
+    // The batch of pending draws. passFrame, passUsed and passLimit describe the stream that is
+    // not selected; frame, used and limit the one that is.
+    BYTE *grant;
+    int64_t limit;
+    BYTE *passFrame;
+    int64_t passUsed, passLimit;
+    int64_t open, buffer, bufferLimit, sizeAt, passHead, bytes, vertexAt, pixelAt, group, draws;
     uint32_t quad[6][8];
     uint32_t stages[8][33]; // By D3DTEXTURESTAGESTATETYPE
     int64_t combine;
@@ -41,8 +58,16 @@ static struct Engine {
     uint32_t transformCode[34], plainTransformCode[25];
     uint32_t colorFormat;
     int64_t targetSecond, passSecond;
+    struct ProgramPacket packet;
+    // What the pending draws have in common, and the state of the last one
+    int64_t batchPipeline, batchColor, batchSecond, batchDepth;
+    int64_t resources, indexed, groupCount;
+    uint32_t batchView[6], batchClip[4];
+    uint64_t batchViews[16], batchSamplers[16];
+    int64_t groups[MaxBatchDraws];
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
+    .grant = batch + CommandSpace, .limit = FrameCapacity, .passFrame = pass, .passLimit = PassCapacity,
     // Shader model 3 for textured fixed-function draws. Opcodes carry their operand
     // count in bits 24-27.
     .locations = {0, 1, 2},
@@ -123,7 +148,21 @@ AT(struct Engine, layout, 224);
 AT(struct Engine, view, 232);
 AT(struct Engine, views, 256);
 AT(struct Engine, samplers, 384);
-AT(struct Engine, packet, 512);
+AT(struct Engine, grant, 512);
+AT(struct Engine, limit, 520);
+AT(struct Engine, passFrame, 528);
+AT(struct Engine, passUsed, 536);
+AT(struct Engine, passLimit, 544);
+AT(struct Engine, open, 552);
+AT(struct Engine, buffer, 560);
+AT(struct Engine, bufferLimit, 568);
+AT(struct Engine, sizeAt, 576);
+AT(struct Engine, passHead, 584);
+AT(struct Engine, bytes, 592);
+AT(struct Engine, vertexAt, 600);
+AT(struct Engine, pixelAt, 608);
+AT(struct Engine, group, 616);
+AT(struct Engine, draws, 624);
 AT(struct Engine, quad, 632);
 AT(struct Engine, stages, 824);
 AT(struct Engine, combine, 1880);
@@ -139,6 +178,20 @@ AT(struct Engine, plainTransformCode, 2316);
 AT(struct Engine, colorFormat, 2416);
 AT(struct Engine, targetSecond, 2424);
 AT(struct Engine, passSecond, 2432);
+AT(struct Engine, packet, 2440);
+AT(struct Engine, batchPipeline, 2576);
+AT(struct Engine, batchColor, 2584);
+AT(struct Engine, batchSecond, 2592);
+AT(struct Engine, batchDepth, 2600);
+AT(struct Engine, resources, 2608);
+AT(struct Engine, indexed, 2616);
+AT(struct Engine, groupCount, 2624);
+AT(struct Engine, batchView, 2632);
+AT(struct Engine, batchClip, 2656);
+AT(struct Engine, batchViews, 2672);
+AT(struct Engine, batchSamplers, 2800);
+AT(struct Engine, groups, 2928);
+_Static_assert(sizeof(struct Engine) == 3440, "struct Engine");
 _Static_assert(D3DRS_COLORWRITEENABLE1 == 190, "color write masks");
 _Static_assert(sizeof(D3DFORMAT) == 4 && D3DFMT_UNKNOWN == 0 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_D24S8 == 75 &&
                D3DFMT_A16B16G16R16F == 113, "D3DFORMAT");
@@ -166,7 +219,9 @@ AT(struct ProgramPacket, samplerMask, 88);
 AT(struct ProgramPacket, vsConstantUsed, 96);
 AT(struct ProgramPacket, psConstantUsed, 104);
 AT(struct ProgramPacket, colorMask, 112);
-_Static_assert(sizeof(struct ProgramPacket) == 120, "struct ProgramPacket");
+AT(struct ProgramPacket, indices, 120);
+AT(struct ProgramPacket, indexCount, 128);
+_Static_assert(sizeof(struct ProgramPacket) == 136, "struct ProgramPacket");
 
 #define E ((int64_t)(uintptr_t)&engine)
 
@@ -175,6 +230,7 @@ int32_t EngineCoreReset(int64_t, int64_t, int64_t, int64_t);
 int32_t EngineCoreShutdown(int64_t);
 int32_t EngineCoreClear(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int32_t EngineCoreDraw(int64_t, int64_t, int64_t);
+int32_t EngineCoreFlush(int64_t);
 int32_t EngineCorePresent(int64_t);
 int32_t EngineCoreSetStage(int64_t, int64_t, int64_t, int64_t);
 int32_t EngineCoreGetStage(int64_t, int64_t, int64_t, int64_t);
@@ -185,6 +241,11 @@ int32_t EngineCoreDrawFixed(int64_t, int64_t, int64_t);
 int64_t EngineSend(int64_t data, int64_t bytes)
 {
     return D3d9Send((const UINT *)(uintptr_t)data, (UINT)bytes);
+}
+
+int64_t EngineSendDraw(int64_t data, int64_t bytes)
+{
+    return D3d9SendDraw((const UINT *)(uintptr_t)data, (UINT)bytes);
 }
 
 int64_t EngineNextHandle(int64_t unused)
@@ -209,12 +270,20 @@ int64_t EnginePrepare(int64_t stage, int64_t view, int64_t sampler)
 int64_t EngineDepthFormat(int64_t format) { return TexDepthFormat((D3DFORMAT *)(uintptr_t)format); }
 int64_t EngineColorFormat(int64_t format) { return TexColorFormat((D3DFORMAT *)(uintptr_t)format); }
 int64_t EngineScissor(int64_t rect) { return D3d9Scissor((RECT *)(uintptr_t)rect) != FALSE; }
+int64_t EngineDrawBudget(int64_t samplers, int64_t attachments)
+{
+    return TexDrawBudget((UINT)samplers, (UINT)attachments);
+}
+
+// F# has no division by a variable.
+int64_t EngineTriangles(int64_t bytes, int64_t stride) { return bytes > 0 ? bytes / (3 * stride) : 0; }
 
 HRESULT EngineReset(UINT width, UINT height, D3DFORMAT depthFormat)
 {
     return EngineCoreReset(E, width, height, (uint32_t)depthFormat);
 }
 void EngineShutdown(void) { EngineCoreShutdown(E); }
+HRESULT EngineFlush(void) { return EngineCoreFlush(E); }
 HRESULT EnginePresent(void) { return EngineCorePresent(E); }
 UINT64 EngineBackTexture(void) { return (UINT64)engine.color; }
 

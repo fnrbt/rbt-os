@@ -41,7 +41,7 @@ let thread : EngineThread =
 let app : EngineApp =
     { AppProcess = childProcess; AppChild = child; AppSource = kptrNull; AppRoot = kptrNull; AppDirectory = kptrNull
       AppEnd = 0; EngineEnd = 0; AppThreads = [| Some thread |]; AppMode = AppDesktop; AppOverlay = kptrNull
-      AppTurn = 0L; AppExtended = 0L; AppMetrics = None }
+      AppTurn = 0L; AppExtended = 0L; AppClock = kptrNull; AppMetrics = None }
 let mutable apps : EngineApps = { AppSupervisor = Some 1; AppTable = [| Some app |]; EngineMetrics = None }
 let mutable lane = Lane()
 
@@ -49,7 +49,7 @@ let reset () =
     lane <- Lane()
     lane.Answer <- answering Render.readback (pattern 64) 0 0
     spaces.[1] <- Some { Token = token; Tables = child; Delegation = delegation }
-    renders.[1] <- Some (Render.create lane lane)
+    renders.[1] <- Some (Render.createDeferred (Render.create lane lane))
     exited.[1] <- 0
     active <- token
     UmSection.root <- child
@@ -66,6 +66,9 @@ let reset () =
     wire.Clear() |> ignore
     lostChunk <- -1
     submitted <- 0
+    sentBytes <- 0L
+    blocked <- 0
+    blockedMs <- 0L
     shown <- 0
     copies <- 0
     for i in 0L .. 66L do
@@ -152,7 +155,8 @@ expectAt noStop 1 "a spent stop"
 
 // Lengths. Each is refused before anything is staged or sent.
 for commands, output in [24, 64; 0, 64; 126, 64; 1028, 64; 4194304, 64; -4, 64
-                         128, 0; 128, 2; 128, 66; 128, 262148; 128, -4; 128, 0x40000000] do
+                         // An output of 1 is the deferred bit of a plain submission.
+                         128, 0; 128, 1; 128, 2; 128, 66;128, 262148; 128, -4; 128, 0x40000000] do
     refuse badArgument 0 (sprintf "lengths %d %d" commands output) (fun () ->
         stop 0x71000006L hwnd commandVa ((int64 output <<< 32) ||| (int64 commands &&& 0xffffffffL)) outputVa)
 reset ()
@@ -458,5 +462,423 @@ check (draw true pixels = 0L) "new engine"
 expectReport "new engine"
     (snapshot delegation 0 1 1 "nt=0 gui=0 submit=1 readback=0 bell=0 park=0 other=0" "queued=1 waits=0 wait_us=0"
               "probe=0 reload=0 control=0 render=1 tcp=0 resource=0 other=0")
+
+// ---- deferred draws ---------------------------------------------------------
+// The mark is bit 32 of a plain submission's length. The worker here runs beside the
+// client, on the modeled clock, and only while the client computes or waits.
+let deferredMark = 1L <<< 32
+/// A Render/1 frame that presents and exports nothing, with a number to tell it apart.
+let drawing (number: int) total =
+    let frame = envelope (total - 16) total
+    System.BitConverter.GetBytes(number).CopyTo(frame, 16)
+    frame
+/// The same with an exported texture to present.
+let presenting number =
+    let frame = drawing number 128
+    (words [1; 5]).CopyTo(frame, 8)
+    frame
+let numberOf (commands: byte[]) = System.BitConverter.ToInt32(commands, 16)
+
+/// What the worker ran, latest first.
+let mutable batches : byte[] list = []
+let ran () = batches |> List.rev |> List.map numberOf
+let good (commands: byte[]) =
+    if System.BitConverter.ToInt32(commands, 12) <> 0 then pixels commands
+    else answering Render.completed [||] 0 0 commands
+let serveWith (reply: byte[] -> struct (int * int) option) =
+    batches <- []
+    lane.Answer <- fun commands ->
+        batches <- commands :: batches
+        reply commands
+
+let queued () = (Option.get renders.[1]).Queued
+/// One plain submission of these commands, with R8 as given.
+let send (commands: byte[]) lengths =
+    poke commandVa commands
+    stop 0x71000002L hwnd commandVa lengths 0L
+    serve ()
+let deferDraw number = send (drawing number 128) (deferredMark ||| 128L)
+let publish number = send (presenting number) 128L
+/// The smallest unmarked batch: it returns nothing, but the client waits for it.
+let fence number = send (drawing number 28) 28L
+let readBack number =
+    poke commandVa (drawing number 128)
+    readback 128 64
+    serve ()
+
+/// Run one case on a new lane, then detach the lane as the child's exit does. Once the
+/// worker has noticed, nothing is allocated, whatever the case left behind.
+let deferredCase (start: unit -> unit) (name: string) (body: unit -> unit) =
+    start ()
+    serveWith good
+    let held = liveBuffers ()
+    body ()
+    detachRender 1
+    check (Option.isNone renders.[1] && not lane.Open) (name + ": the lane outlived its child")
+    produce lane 1000000L
+    if lane.Hung then endWorker lane
+    check (liveBuffers () = held) (sprintf "%s: leaked %d buffers" name (liveBuffers () - held))
+
+for start in [reset; measure] do
+    deferredCase start "order" (fun () ->
+        lane.Delay <- 5L
+        let begun = clock
+        for number in 1 .. 3 do check (deferDraw number = 0L) "a deferred draw failed"
+        check (submitted = 3 && queued () = 3 && ran () = [] && clock = begun) "a deferred draw waited"
+        // The present comes last, and only after every draw has succeeded.
+        check (publish 4 = 0L && shown = 1 && ran () = [1 .. 4]) "present after deferred draws"
+        check (queued () = 0 && clock - begun = 20L) "time of a present after deferred draws"
+        for number in 5 .. 6 do check (deferDraw number = 0L) "a deferred draw after a present"
+        check (fence 7 = 0L && ran () = [1 .. 7] && queued () = 0) "a fence returned early"
+        check (deferDraw 8 = 0L) "a deferred draw after a fence"
+        lane.Answer <- fun commands ->
+            batches <- commands :: batches
+            if numberOf commands = 9 then answering Render.readback (pattern 64) 0 0 commands else good commands
+        check (readBack 9 = 0L && peek outputVa 64 = pattern 64 && ran () = [1 .. 9]) "readback after a deferred draw"
+        check (submitted = 9 && shown = 1) "a deferred draw presented")
+
+// The worker sees what the child had at the call, whatever it does to its memory later.
+deferredCase reset "snapshot" (fun () ->
+    lane.Delay <- 5L
+    let before = liveBuffers ()
+    check (deferDraw 1 = 0L && deferDraw 2 = 0L) "snapshots refused"
+    check (liveBuffers () = before + 2) "one snapshot is held for each queued draw"
+    poke commandVa (Array.create 128 0xFFuy)
+    for i in 0L .. 1L do protect child (0x8001500000L + i * 4096L) 0L
+    // The worker gives a snapshot back once it has read it, before the draw ends.
+    produce lane 5L
+    check (List.length batches = 1 && liveBuffers () = before) "a snapshot outlived its use"
+    produce lane 5L
+    for i in 0L .. 1L do protect child (0x8001500000L + i * 4096L) readOnly
+    check (publish 3 = 0L) "present after the snapshots"
+    check (List.rev batches = [drawing 1 128; drawing 2 128; presenting 3]) "the worker saw later writes")
+
+// Any result but plain success ends the lane, whichever draw it belongs to. Nothing
+// after that is submitted, presented or read back, and it stays so.
+let badResults =
+    [ "failed", 0, answering Render.failed [||] 0 0
+      "a readback", 0, answering Render.readback (pattern 64) 0 0
+      "a frame", 0, pixels
+      "an image", 0, answering Render.image (pattern 4) 0 0
+      "success with a buffer", 0, answering Render.completed (pattern 4) 0 0
+      "failure with a buffer", 0, answering Render.failed (pattern 4) 0 0
+      "a readback without its buffer", 0, answering Render.readback [||] 0 0
+      "an unknown kind", 0, answering 9 [||] 0 0
+      "an unknown kind with a buffer", 0, answering 9 (pattern 4) 0 0
+      "an earlier serial", -1, answering Render.completed [||] 0 0
+      "a later serial", 1, answering Render.completed [||] 0 0
+      "a later serial with a buffer", 1, answering Render.image (pattern 4) 0 0 ]
+for name, skew, reply in badResults do
+    for position in 1 .. 3 do
+        for followName, follow in ["present", publish; "fence", fence; "readback", readBack] do
+            let name = sprintf "%s for draw %d, then a %s" name position followName
+            deferredCase reset name (fun () ->
+                lane.Delay <- 2L
+                serveWith (fun commands ->
+                    let spoiled = numberOf commands = position
+                    lane.Skew <- if spoiled then skew else 0
+                    if spoiled then reply commands else good commands)
+                for number in 1 .. 3 do check (deferDraw number = 0L) (name + ": draw refused")
+                let untouched = peek outputVa 64
+                check (follow 4 = failedCall) (name + ": succeeded")
+                check (not lane.Open && queued () = 0) (name + ": kept the lane")
+                serveWith good
+                lane.Skew <- 0
+                check (publish 5 = failedCall && deferDraw 6 = failedCall && readBack 7 = failedCall) (name + ": forgotten")
+                check (submitted = 3 && shown = 0 && peek outputVa 64 = untouched) (name + ": had an effect"))
+
+// A later deferred draw also reports the failure, once it is there to collect.
+deferredCase reset "failure seen by a draw" (fun () ->
+    lane.Delay <- 2L
+    serveWith (answering Render.failed [||] 0 0)
+    check (deferDraw 1 = 0L && deferDraw 2 = 0L) "failure collected before it happened"
+    produce lane 3L
+    check (deferDraw 3 = failedCall && blocked = 0 && submitted = 2) "failure not reported by the next draw")
+deferredCase reset "end of the worker" (fun () ->
+    lane.Delay <- 2L
+    for number in 1 .. 3 do check (deferDraw number = 0L) "draw before the worker ended"
+    produce lane 3L
+    endWorker lane
+    // The first result was sent before the end, and does not save the others.
+    check (publish 4 = failedCall && shown = 0 && submitted = 3 && blocked = 0) "present after the worker ended")
+
+// Refused before anything is sent. The draw queued earlier is unaffected.
+let refusedDraw name status lengths change =
+    deferredCase reset name (fun () ->
+        lane.Delay <- 2L
+        check (deferDraw 1 = 0L) (name + ": first draw")
+        let commands : byte[] = drawing 2 128
+        change commands
+        let status' = send commands lengths
+        check (status' = status) (sprintf "%s: status %d" name status')
+        for i in 0L .. 1L do protect child (0x8001500000L + i * 4096L) readOnly
+        check (submitted = 1 && queued () = 1 && lane.Open) (name + ": sent, or cost the lane")
+        check (publish 3 = 0L && shown = 1 && ran () = [1; 3]) (name + ": later present"))
+for bit in 33 .. 63 do
+    for mark in [0L; deferredMark] do
+        refusedDraw (sprintf "high bit %d with mark %x" bit mark) badArgument ((1L <<< bit) ||| mark ||| 128L) ignore
+for length in [0L; 24L; 126L; 4194308L; 0xfffffffcL] do
+    refusedDraw (sprintf "deferred length %d" length) badArgument (deferredMark ||| length) ignore
+for name, at, value in ["a presented texture", 12, 5; "an export", 8, 0x80000000; "an export among grants", 8, 0x80000001
+                        "another magic", 0, 0x31444e53] do
+    refusedDraw ("deferred draw with " + name) failedCall (deferredMark ||| 128L)
+        (fun commands -> System.BitConverter.GetBytes(value).CopyTo(commands, at))
+refusedDraw "deferred draw from an absent page" failedCall (deferredMark ||| 128L) (fun _ -> protect child 0x8001501000L 0L)
+// Grants alone are a draw's own business.
+deferredCase reset "grants" (fun () ->
+    let commands = drawing 1 128
+    (words [2]).CopyTo(commands, 8)
+    check (send commands (deferredMark ||| 128L) = 0L && publish 2 = 0L && ran () = [1; 2]) "deferred draw with grants")
+
+// A client that computes between its draws never waits, however many it makes.
+deferredCase reset "reaping" (fun () ->
+    lane.Delay <- 2L
+    for number in 1 .. 40 do
+        check (deferDraw number = 0L && queued () = 1) (sprintf "reaping: draw %d" number)
+        produce lane 3L
+    check (blocked = 0 && submitted = 40 && ran () = [1 .. 40]) "reaping: waited or lost a draw")
+
+// One that does not finds the queue full, and then waits for one draw at a time. The
+// serials pass through every slot several times.
+deferredCase measure "slots" (fun () ->
+    lane.Delay <- 4L
+    for number in 1 .. Render.maxOutstanding do check (deferDraw number = 0L) "slots: draw"
+    check (blocked = 0 && queued () = 8) "slots: waited with room left"
+    check (deferDraw 9 = 0L && blocked = 1 && blockedMs = 4L && queued () = 8) "slots: the ninth draw"
+    check (appCounts = { fresh () with MetricSubmit = 9L; MetricQueued = 9L; MetricWaits = 1L; MetricWaitCycles = 12000L })
+          "slots: the wait for an earlier draw is counted"
+    for number in 10 .. 40 do
+        check (deferDraw number = 0L && queued () = 8) (sprintf "slots: draw %d" number)
+    check (publish 41 = 0L && shown = 1 && queued () = 0 && ran () = [1 .. 41]) "slots: order")
+// The queue itself refuses what does not fit, without harm to the lane. Its requests
+// share one grant, which outlives the caller's own reference.
+deferredCase reset "full queue" (fun () ->
+    let grant = bufFreeze (result (drawing 1 28) 0 0)
+    let queue = Option.get renders.[1]
+    let serials = [for _ in 1 .. 9 -> Render.defer queue grant]
+    bufFrozenRelease grant
+    check (serials = [1; 2; 3; 4; 5; 6; 7; 8; 0] && lane.Open) "full queue: serials"
+    check (publish 2 = 0L && ran () = [1; 1; 1; 1; 1; 1; 1; 1; 2]) "full queue: a shared grant")
+
+// Backpressure by size: 4 MiB in the allocator's runs, whole powers of two pages. Only the
+// first page of the commands has a frame of its own; the snapshots are real.
+let largeVa = 0x8200000000L
+mapPage child largeVa readOnly |> ignore
+let sharedFrame = page ()
+for i in 1L .. 1023L do mapFrame child (largeVa + i * 4096L) sharedFrame readOnly
+poke largeVa (drawing 100 4096)
+let deferLarge (length: int) =
+    stop 0x71000002L hwnd largeVa (deferredMark ||| int64 length) 0L
+    serve ()
+let mebibyte = 1048576
+for last in [mebibyte; mebibyte - 4092] do
+    deferredCase reset (sprintf "size with %d last" last) (fun () ->
+        lane.Delay <- 7L
+        let before = livePages ()
+        for length in [mebibyte; mebibyte; mebibyte; last] do check (deferLarge length = 0L) "size: refused a batch that fits"
+        check (blocked = 0 && queued () = 4) "size: waited for a batch that fits"
+        check (livePages () - before = 1024) "size: pages held"
+        // Even the smallest one needs a page, and finds it when the first is done.
+        check (send (drawing 5 28) (deferredMark ||| 28L) = 0L && blocked = 1 && blockedMs = 7L && queued () = 4) "size: a full budget"
+        check (publish 6 = 0L && ran () = [100; 100; 100; 100; 5; 6]) "size: order")
+/// Pages that bufAllocTry takes for the live buffers, by its own order. The doubles only
+/// store the pages that the bytes need.
+let allocatedPages () =
+    buffers |> Seq.sumBy (fun b -> if b.Refs > 0 then 1 <<< bufOrderOf b.Pages.Length else 0)
+// One word over a power of two pages takes the next one. Counting bytes, whole pages, or
+// the order of the full pages alone would each let in one batch more than fits.
+for length, run in [mebibyte + 4, 512; mebibyte / 2 + 4, 256] do
+    let name = sprintf "rounded size %d" length
+    deferredCase reset name (fun () ->
+        lane.Delay <- 7L
+        let before, pagesBefore = allocatedPages (), livePages ()
+        let held = ResizeArray<int>()
+        serveWith (fun commands ->
+            held.Add(allocatedPages () - before)
+            good commands)
+        let fit = 1024 / run
+        for _ in 1 .. fit do check (deferLarge length = 0L) (name + ": refused a batch that fits")
+        check (blocked = 0 && queued () = fit) (name + ": waited for a batch that fits")
+        check (allocatedPages () - before = 1024) (name + ": pages allocated")
+        check (livePages () - pagesBefore + run / 2 + 1 <= 1024) (name + ": page rounding alone would refuse one more")
+        let queue = Option.get renders.[1]
+        check (not (Render.admits queue length) && not (Render.admits queue 28)) (name + ": admitted beyond the budget")
+        check (deferLarge length = 0L && blocked = 1 && blockedMs = 7L && queued () = fit) (name + ": a full budget")
+        // While the client waited, only the batches queued earlier had snapshots.
+        check (List.ofSeq held = [(fit - 1) * run]) (name + ": a snapshot was taken before there was room")
+        check (publish 6 = 0L && ran () = List.replicate (fit + 1) 100 @ [6]) (name + ": order"))
+// Two runs of 2 MiB fill the budget. One word more takes all of it.
+deferredCase reset "half of the budget" (fun () ->
+    lane.Delay <- 7L
+    for _ in 1 .. 2 do check (deferLarge (2 * mebibyte) = 0L) "half: refused"
+    check (blocked = 0 && queued () = 2) "half: waited for a batch that fits")
+deferredCase reset "over half of the budget" (fun () ->
+    lane.Delay <- 7L
+    check (deferLarge (2 * mebibyte + 4) = 0L && blocked = 0) "over half: refused"
+    check (deferDraw 2 = 0L && blocked = 1 && queued () = 1) "over half: left room"
+    check (publish 3 = 0L && ran () = [100; 2; 3]) "over half: order")
+deferredCase reset "largest" (fun () ->
+    lane.Delay <- 7L
+    check (deferDraw 1 = 0L && deferLarge (4 * mebibyte) = 0L) "largest: refused"
+    check (blocked = 1 && queued () = 1) "largest: did not wait for all of the budget"
+    check (deferDraw 2 = 0L && blocked = 2 && queued () = 1) "largest: left room"
+    check (publish 3 = 0L && ran () = [1; 100; 2; 3]) "largest: order")
+
+// One call has 10 s for all of its waits, whichever batches they are for.
+let timed name delay draws status sent waits elapsed =
+    deferredCase measure name (fun () ->
+        lane.Delay <- delay
+        for number in 1 .. draws do check (deferDraw number = 0L) (name + ": draw")
+        let begun = clock
+        check (publish 100 = status) (name + ": status")
+        check (clock - begun = elapsed && blocked = waits) (sprintf "%s: %d ms in %d waits" name (clock - begun) blocked)
+        check (appCounts.MetricWaits = int64 waits && metricsWaitUs appCounts.MetricWaitCycles tscPerUs = elapsed * 1000L)
+              (name + ": charged time")
+        check (submitted = sent && shown = (if status = 0L then 1 else 0)) (name + ": effect")
+        if status <> 0L then
+            // The lane is lost, so later calls fail at once.
+            check (not lane.Open && publish 101 = failedCall && submitted = sent && blocked = waits) (name + ": later call"))
+timed "in time" 3000L 2 0L 3 3 9000L
+timed "timeout of the present" 4000L 2 failedCall 3 3 10000L
+timed "timeout of a drain" 6000L 3 failedCall 3 2 10000L
+// The last draw succeeds, but leaves the present no time: it is not even sent.
+timed "a drain that ends at the deadline" 5000L 2 failedCall 2 2 10000L
+for delay, status, sent in [9999L, 0L, 9; 10000L, failedCall, 8] do
+    let name = sprintf "room after %d ms" delay
+    deferredCase reset name (fun () ->
+        lane.Delay <- delay
+        for number in 1 .. 8 do check (deferDraw number = 0L) (name + ": draw")
+        let begun = clock
+        check (deferDraw 9 = status && clock - begun = delay && blocked = 1) (name + ": status")
+        check (submitted = sent && lane.Open = (status = 0L) && queued () = (if status = 0L then 8 else 0)) (name + ": effect"))
+deferredCase reset "silent worker" (fun () ->
+    serveWith (fun _ -> None)
+    for number in 1 .. 8 do check (deferDraw number = 0L) "silent worker: draw"
+    let begun = clock
+    check (deferDraw 9 = failedCall && clock - begun = 10000L && submitted = 8 && not lane.Open) "silent worker: full queue")
+
+// Teardown at every stage: queued, running, sent and waiting for the reply ring, the
+// last two with buffers. deferredCase checks that all of it is released.
+for name, reply in ["results", good; "unexpected buffers", answering Render.image (pattern 4) 0 0] do
+    for elapsed in [0L; 2L; 3L; 6L; 9L; 100L] do
+        deferredCase reset (sprintf "teardown with %s after %d ms" name elapsed) (fun () ->
+            lane.Delay <- 3L
+            serveWith reply
+            for number in 1 .. 4 do check (deferDraw number = 0L) "teardown: draw"
+            produce lane elapsed
+            detachRender 1
+            check (deferDraw 5 = failedCall && publish 6 = failedCall && submitted = 4 && shown = 0) "a draw after teardown")
+
+// Two applications, each with a lane, take turns.
+let otherToken, otherDelegation, otherTicket = 8, 4343L, 101L
+let otherChild = page ()
+for i in 0L .. 1L do mapPage otherChild (0x8001500000L + i * 4096L) readOnly |> ignore
+let otherExecution : UserProcess.DelegatedThread = { State = page (); Ticket = otherTicket; Served = false }
+let otherProcess : UserProcess.DelegatedChild = { Live = true; Serial = otherDelegation }
+let otherApp : EngineApp =
+    { app with AppProcess = otherProcess; AppChild = otherChild
+               AppThreads = [| Some { thread with Execution = otherExecution } |] }
+let submitAs second (commands: byte[]) mark =
+    let root = if second then otherChild else child
+    let run = if second then otherExecution else execution
+    active <- (if second then otherToken else token)
+    UmSection.root <- root
+    surface <- struct (active, 77, 32, 16)
+    kWr64 request 40<bytes> run.Ticket
+    commands |> Array.iteri (fun i b ->
+        let va = commandVa + int64 i
+        let frame = kRd64 (umLeafSlot root (va * 1L<userva>)) 0<bytes> &&& umPageAddressMask
+        memory.[int frame + int (va &&& 4095L)] <- b)
+    kWr64 run.State 0<bytes> 0x71000002L
+    kWr64 run.State 80<bytes> hwnd
+    kWr64 run.State 24<bytes> commandVa
+    kWr64 run.State 64<bytes> (mark ||| int64 commands.Length)
+    kWr64 run.State 72<bytes> 0L
+    run.Served <- false
+    renderCall () apps root renderPage request
+reset ()
+let isolatedFrom = liveBuffers ()
+let otherLane = Lane()
+let mutable otherRan : int list = []
+lane.Delay <- 5L
+otherLane.Delay <- 5L
+serveWith (fun commands -> if numberOf commands = 1 then answering Render.failed [||] 0 0 commands else good commands)
+otherLane.Answer <- fun commands ->
+    otherRan <- numberOf commands :: otherRan
+    good commands
+spaces.[2] <- Some { Token = otherToken; Tables = otherChild; Delegation = otherDelegation }
+renders.[2] <- Some (Render.createDeferred (Render.create otherLane otherLane))
+apps <- { apps with AppTable = [| Some app; Some otherApp |] }
+for number in 1 .. 8 do check (submitAs false (drawing number 128) deferredMark = 0L) "isolation: draws of the first"
+// The first one's queue is full, which is nothing to the second.
+check (submitAs true (drawing 21 128) deferredMark = 0L && blocked = 0) "isolation: the second waited for the first's room"
+check (submitAs true (presenting 22) 0L = 0L && shown = 1) "isolation: present of the second"
+check (blockedMs = 10L && queued () = 8 && lane.Open) "isolation: the second drained the first"
+// The first one's failure is its own, and so is its end.
+check (submitAs false (presenting 9) 0L = failedCall && shown = 1 && not lane.Open) "isolation: failure of the first"
+check (submitAs true (drawing 23 128) deferredMark = 0L) "isolation: the second failed too"
+detachRender 1
+check (submitAs true (presenting 24) 0L = 0L && shown = 2 && List.rev otherRan = [21 .. 24]) "isolation: the second ended too"
+detachRender 2
+for ended in [lane; otherLane] do produce ended 1000L
+check (liveBuffers () = isolatedFrom) "isolation: leaked a buffer"
+spaces.[2] <- None
+apps <- { apps with AppTable = [| Some app |] }
+
+// ---- modeled overlap --------------------------------------------------------
+// The same frames, with their draws marked or not. Everything is counted from what the
+// client, the production code and the worker did; only the times of the client's work
+// and of a batch are chosen. They model overlap, and measure no real machine.
+type Cost =
+    { Requests: int; Payload: int64; Waits: int; Elapsed: int64; Blocked: int64; ChargedUs: int64; Peak: int; Ran: byte[] list }
+let framesOf mark draws think service =
+    measure ()
+    serveWith good
+    lane.Delay <- service
+    let mutable peak = 0
+    let frame number =
+        for i in 1 .. draws do
+            produce lane think
+            check (send (drawing (number * 100 + i) 128) (mark ||| 128L) = 0L) "modeled draw"
+            peak <- max peak (queued ())
+        produce lane think
+        check (publish (number * 100) = 0L) "modeled present"
+    // The first frame warms up, and is not counted.
+    frame 0
+    peak <- 0
+    let requests, payload, waits, begun, slept = submitted, sentBytes, blocked, clock, blockedMs
+    let chargedWaits, chargedCycles = appCounts.MetricWaits, appCounts.MetricWaitCycles
+    batches <- []
+    let frames = 3
+    for number in 1 .. frames do frame number
+    check (shown = frames + 1) "modeled frames were not all presented"
+    let cost =
+        { Requests = submitted - requests; Payload = sentBytes - payload; Waits = blocked - waits
+          Elapsed = clock - begun; Blocked = blockedMs - slept
+          ChargedUs = metricsWaitUs (appCounts.MetricWaitCycles - chargedCycles) tscPerUs
+          Peak = peak; Ran = List.rev batches }
+    // The production metrics charge the client with exactly the waits it had.
+    check (appCounts.MetricWaits - chargedWaits = int64 cost.Waits && cost.ChargedUs = cost.Blocked * 1000L) "modeled waits charged"
+    check (cost.Elapsed = cost.Blocked + int64 (frames * (draws + 1)) * think) "modeled time unaccounted for"
+    cost
+let compareCosts name draws think service =
+    let plain = framesOf 0L draws think service
+    let marked = framesOf deferredMark draws think service
+    for kind, cost in ["synchronous", plain; "deferred", marked] do
+        printfn "MODELED %s, %s: requests=%d payload_bytes=%d blocking_waits=%d elapsed_ms=%d blocked_ms=%d charged_us=%d peak_queued=%d"
+                name kind cost.Requests cost.Payload cost.Waits cost.Elapsed cost.Blocked cost.ChargedUs cost.Peak
+    check (marked.Requests = plain.Requests && marked.Payload = plain.Payload && marked.Ran = plain.Ran)
+          (name + ": deferring changed the work")
+    check (plain.Peak = 0 && marked.Waits < plain.Waits && marked.Blocked < plain.Blocked && marked.Elapsed < plain.Elapsed)
+          (name + ": deferring saved nothing")
+    marked
+let light = compareCosts "warm frames" 6 3L 2L
+check (light.Peak < Render.maxOutstanding) "warm frames: the queue filled up"
+// Batches slower than the client: the queue fills, and the client waits for the worker.
+let pressed = compareCosts "warm frames under pressure" 20 1L 8L
+check (pressed.Peak = Render.maxOutstanding && pressed.Waits > light.Waits && pressed.Blocked > light.Blocked)
+      "warm frames under pressure: no backpressure"
+
 printfn "PASS: readback publishes exact bytes or none; ownership, ranges, envelopes, results and stale registers"
 printfn "PASS: syscall metrics count, time and report only while measuring"
+printfn "PASS: deferred draws keep order, snapshots, bounds and isolation; any failure ends the lane unpublished"

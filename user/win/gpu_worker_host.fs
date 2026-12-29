@@ -42,6 +42,7 @@ type private Lane =
       mutable Active: bool // the worker may hold a session for this lane
       mutable Spare: bool  // a new client may take this tag
       mutable Exported: bool // this session's first image has been logged
+      mutable Backend: int // last one logged for this session, or 0
       mutable Serial: int  // last request accepted
       mutable Owed: bool   // Kind and Handle have not been delivered yet
       mutable Kind: int
@@ -55,7 +56,7 @@ type private Issuer =
 
 let private newLane index requests replies replyWords : Lane =
     { Tag = uint32 (index + 1); Requests = requests; Replies = replies; ReplyWords = replyWords
-      Open = true; Active = false; Spare = false; Exported = false
+      Open = true; Active = false; Spare = false; Exported = false; Backend = 0
       Serial = 0; Owed = false; Kind = Render.failed; Handle = 0 }
 
 // A tag that has no client yet.
@@ -192,8 +193,11 @@ let private finishRender worker link (lane: Lane) : Result<struct (int * int), s
             let result = takeResult worker lane.Serial kind value
             match result with
             | Ok (struct (outcome, _)) when outcome <> Render.failed ->
-                if backend = 2 then putS "[WIN-GPU] backend=virgl\n"
-                else putS "[WIN-GPU] backend=software\n"
+                // Not for every batch: only the first success, and any change.
+                if backend <> lane.Backend then
+                    lane.Backend <- backend
+                    if backend = 2 then putS "[WIN-GPU] backend=virgl\n"
+                    else putS "[WIN-GPU] backend=software\n"
                 // Once per session. The ticket is the worker's, not a host handle.
                 if outcome = Render.image && not lane.Exported then
                     lane.Exported <- true

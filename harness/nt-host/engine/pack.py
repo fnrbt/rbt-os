@@ -34,6 +34,7 @@ CLOCK = 0xe01000
 POOL_GRANTS = (4 << 20, 4 << 20)
 CLIENT_LIMIT = 0x1800000
 FAST = 0x17ff000  # The isolated NTDLL's ring entry, in that window's last page.
+FAST_QPC = 0x400  # NtQueryPerformanceCounter's own entry there, in a synchronous desktop split.
 RING_ARGUMENTS = 5
 LAUNCHES = 'launches'  # In WORK, only after a successful RBT_NT_DOMAIN_PROOF pack.
 
@@ -122,11 +123,47 @@ def map_fast(stage, pages):
             # +43: mov r10, ring; lock bts dword [r10+256], 0; jc +7
             # Then one doorbell, mov eax, 0x71000000; syscall, and one release,
             # mov dword [r10+256], 0; ret.
+            # +0x400 is checked whole: it holds no syscall, no ring access and
+            # no store but the two below, and leaves only for +7 or +0x630.
+            qpc = bytes.fromhex(
+                # Unless rcx and rdx are distinct, aligned and in one page: +7
+                '49 89 ca 49 31 d2 0f 84 fb fb ff ff'
+                '49 81 fa ff 0f 00 00 0f 87 ee fb ff ff'
+                '41 89 cb 41 09 d3 41 f6 c3 07 0f 85 de fb ff ff'
+                # Unless in a client window, as for the asynchronous +43: +7
+                '49 89 ca 49 c1 ea 15'
+                '4d 8d 9a f6 ff fb ff 49 83 fb 16 72 31'
+                '4d 8d 9a cc ff fb ff 49 83 fb 2c 72 24'
+                '4d 8d 9a 7f ff fb ff 49 81 fb 7d 01 00 00 72 14'
+                '4d 8d 9a 00 f8 fb ff 49 81 fb 00 10 00 00 0f 83 99 fb ff ff'
+                # mov r11, ring+0x2000; r10 = [r11+64], nonzero; [r11+96] == 'QPC1'
+                '49 bb 00 20 00 0c 80 00 00 00 4d 8b 53 40 4d 85 d2 0f 84 82 fb ff ff'
+                '41 81 7b 60 51 50 43 31 0f 85 74 fb ff ff'
+                # Save eax and rdx in r8d and r9; lfence; rdtsc; lfence
+                '41 89 c0 49 89 d1 0f ae e8 0f 31 0f ae e8 48 c1 e2 20 48 09 d0'
+                # Unless [r11+88] <= rax <= [r11+88] + 5000 * [r11+80]: +0x630
+                '49 3b 43 58 0f 82 7e 01 00 00 49 69 53 50 88 13 00 00 49 03 53 58'
+                '48 39 d0 0f 87 69 01 00 00'
+                # rax -= [r11+72], not negative; r11 = [r11+80], 1..1000000; div r11
+                '49 2b 43 48 0f 88 5f 01 00 00'
+                '4d 8b 5b 50 49 8d 53 ff 48 81 fa 3f 42 0f 00 0f 87 4a 01 00 00 31 d2 49 f7 f3'
+                # rax = max(rax, [r11+104]); recheck [r11+96] and r10; jmp +0x610
+                '49 bb 00 20 00 0c 80 00 00 00 49 8b 53 68 48 39 d0 48 0f 4c c2'
+                '41 81 7b 60 51 50 43 31 0f 85 22 01 00 00 4d 3b 53 40 0f 85 18 01 00 00'
+                'e9 f3 00 00 00').ljust(0x610 - FAST_QPC, b'\xcc')
+            # The executive knows these addresses.
+            # +0x610: mov [rcx], rax; jmp +0x620
+            # +0x620: mov qword [r9], 1000000; xor eax, eax; ret
+            # +0x630: mov eax, r8d; mov rdx, r9; jmp +7
+            qpc += bytes.fromhex('48 89 01 eb 0b').ljust(16, b'\xcc')
+            qpc += bytes.fromhex('49 c7 01 40 42 0f 00 31 c0 c3').ljust(16, b'\xcc')
+            qpc += bytes.fromhex('44 89 c0 4c 89 ca e9 cc f9 ff ff')
             valid = (valid
                      and data[43:65] == bytes.fromhex('49 ba 00 00 00 0c 80 00 00 00'
                                                       'f0 41 0f ba aa 00 01 00 00 00 72 c6')
                      and data.count(doorbell + b'\x0f\x05') == 1
-                     and data.count(release + b'\xc3') == 1)
+                     and data.count(release + b'\xc3') == 1
+                     and data[FAST_QPC:] == qpc)
         if not valid:
             raise ValueError('unexpected isolated NTDLL entry layout')
         data = bytearray(data)
@@ -141,8 +178,10 @@ def bind_client(cache, symbols, record, pages, split=False):
     # A desktop split shares one NTDLL between both kinds of root. Every veneer
     # enters FAST, where a trusted root has jumps to the executive and an
     # isolated root has map_fast's page instead. The returned entry is the one
-    # the GUI veneers must use too.
+    # the GUI veneers must use too. Without RBT_NT_ASYNC, the veneer of
+    # NtQueryPerformanceCounter alone enters FAST + FAST_QPC, in either root.
     desktop = os.getenv('RBT_NT_DESKTOP_SPLIT') == '1'
+    fast_counter = desktop and os.getenv('RBT_NT_ASYNC') != '1'
     if desktop and (not split or FAST in pages or pages.get(FAST - PAGE, (0,))[0] != 2):
         raise ValueError('a desktop split requires RBT_NT_SPLIT=1 and map_fast before bind_client')
     # An unsplit build never runs map_fast, which checks this otherwise.
@@ -164,7 +203,8 @@ def bind_client(cache, symbols, record, pages, split=False):
         client = {'base': base, 'preferred_base': dll.OPTIONAL_HEADER.ImageBase, 'size': len(image)}
         if desktop:
             trusted = bytearray(b'\xcc' * PAGE)
-            for offset, destination in ((0, entry), (32, output)):
+            jumps = [(0, entry), (32, output)] + ([(FAST_QPC, entry)] if fast_counter else [])
+            for offset, destination in jumps:
                 struct.pack_into('<Bi', trusted, offset, 0xe9, destination - (BASE + FAST + offset + 5))
             pages[FAST] = (2, trusted)
         if desktop or not split:
@@ -199,13 +239,17 @@ def bind_client(cache, symbols, record, pages, split=False):
             service, = [i for i, item in enumerate(services) if item == ('QuerySystemTime', '1')]
             struct.pack_into('<I', pages[FAST - PAGE][1], 1, service)
         target = BASE + FAST if split else entry
+        counter = None
+        if fast_counter:
+            counter, = [i for i, item in enumerate(services) if item == ('QueryPerformanceCounter', '2')]
         for rva, index in entries.items():
             # A ring request holds five arguments. Leave wider services as
             # stock syscalls instead of silently dropping their stack tail.
             # A desktop split's FAST page keeps the whole frame for any width.
             if split and not desktop and int(services[index][1]) > RING_ARGUMENTS:
                 continue
-            struct.pack_into('<BiB', image, rva + 5, 0xe9, target - (base + rva + 10), 0xcc)
+            destination = target + FAST_QPC if index == counter else target
+            struct.pack_into('<BiB', image, rva + 5, 0xe9, destination - (base + rva + 10), 0xcc)
     return target if desktop else entry
 
 
