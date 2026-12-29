@@ -134,9 +134,10 @@ let start
                       OsPanel.tick panel || panel.Dirty
                   IsAnimating = fun () -> OsPanel.isAnimating panel
                   OnBoot = fun () -> [| Some srv0; Some srv1 |]
-                  Wakes = [||] }
+                  Wakes = [||]
+                  MachineRenders = None }
             putS "[DUAL-DEMO] desktop ready\n"
-            gpuHostedDesktop disp 1280 800 false uiFonts theme overlay
+            gpuHostedDesktop disp 1280 800 false uiFonts theme overlay None
         let deskAbort child =
             endpointAbort child
             if fontPack <> noFrozenBuf then bufFrozenReclaim fontPack child
