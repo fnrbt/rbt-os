@@ -85,6 +85,10 @@ typedef struct DECLSPEC_ALIGN(PAGE_SIZE) {
     /* Memory DCs that this thread got when it asked for the screen's. GDI owns
      * them. Zero is a free slot. */
     ULONG64 PrivateDcs[16];
+    /* The inputs of a wait made outside any user callback (desktop_admit_wait). NT
+     * copies them on entry. A wait inside a callback must leave them alone. */
+    LARGE_INTEGER WaitTimeout;
+    ULONG64 WaitHandles[MAXIMUM_WAIT_OBJECTS];
 #if RBT_NT_ASYNC
     struct {
         ULONG64 Served;    /* Requests completed through the ring. */

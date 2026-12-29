@@ -1564,9 +1564,12 @@ static NTSTATUS policy_atom_information(GUEST *guest, const ULONG64 *args)
                         policy_out_opt(guest, args[4], sizeof(ULONG)));
 }
 
+/* Outside a callback, the handles checked here are the ones that the service gets
+ * (desktop_admit_wait). Inside one, that storage is not this call's to use. */
 static NTSTATUS policy_wait_many(GUEST *guest, const ULONG64 *args)
 {
-    ULONG64 handles[MAXIMUM_WAIT_OBJECTS];
+    ULONG64 local[MAXIMUM_WAIT_OBJECTS];
+    ULONG64 *handles = KeGetCurrentThread()->CallbackStack ? local : guest->WaitHandles;
     ULONG count = (ULONG)args[0];
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
     if (!capture(guest, handles, args[1], count * sizeof(handles[0])) ||

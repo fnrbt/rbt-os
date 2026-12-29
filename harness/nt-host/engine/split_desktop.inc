@@ -666,6 +666,68 @@ static BOOLEAN desktop_classes_root(const OBJECT_ATTRIBUTES *attributes)
            RtlEqualUnicodeString(attributes->ObjectName, &classes, TRUE);
 }
 
+/* May this call do without a CAPTURE, outside any user callback? Either it is a wait,
+ * which only takes inputs and copies them all on entry: *timeout is then the argument
+ * that holds its timeout. Or it is a signal that is given no pointer at all, and
+ * *timeout stays zero. */
+static BOOLEAN desktop_direct(ULONG service, const ULONG64 *args, ULONG *timeout)
+{
+    switch (service) {
+    case SERVICE_DelayExecution: *timeout = 1; return TRUE;
+    case SERVICE_WaitForSingleObject: *timeout = 2; return TRUE;
+    case SERVICE_SignalAndWaitForSingleObject:
+    case SERVICE_WaitForKeyedEvent:
+    case SERVICE_ReleaseKeyedEvent: *timeout = 3; return TRUE;
+    case SERVICE_WaitForMultipleObjects: *timeout = 4; return TRUE;
+
+    /* Their only pointer is the optional output for the previous state or count. */
+    case SERVICE_SetEvent:
+    case SERVICE_ResetEvent:
+    case SERVICE_PulseEvent:
+    case SERVICE_ReleaseMutant:
+    case SERVICE_CancelTimer: return !args[1];
+    case SERVICE_ReleaseSemaphore: return !args[2];
+    case SERVICE_ClearEvent: return TRUE;
+    }
+    return FALSE;
+}
+
+/* desktop_admit for those signals. All that is judged is in args already, and no client
+ * memory is read, so a thread switch cannot make the verdict stale: no retry. */
+static NTSTATUS desktop_admit_signal(GUEST *guest, PKTRAP_FRAME trap, ULONG service, const ULONG64 *args, ULONG count)
+{
+    /* As in split_open: RbtSplitReturn must not find an abandoned call here. */
+    split_unwind(PsGetCurrentThread(), (ULONG64)trap);
+    NTSTATUS status = desktop_policy(guest, service, args, count);
+    return status != STATUS_SUCCESS && NT_SUCCESS(status) ? STATUS_ACCESS_DENIED : status;
+}
+
+/* desktop_admit for those waits, outside any user callback. The inputs go to the
+ * thread's own record, so there is no CAPTURE, no pool and nothing to publish.
+ * args changes only on success. */
+static NTSTATUS desktop_admit_wait(GUEST *guest, PKTRAP_FRAME trap, ULONG service, ULONG64 *args, ULONG count,
+                                   ULONG timeout)
+{
+    /* As in split_open: RbtSplitReturn must not find an abandoned call here. */
+    split_unwind(PsGetCurrentThread(), (ULONG64)trap);
+    for (ULONG attempt = 0; attempt < CAPTURE_ATTEMPTS; ++attempt) {
+        ULONG before = split_switches();
+        NTSTATUS status = desktop_policy(guest, service, args, count);
+        if (status != STATUS_SUCCESS) return NT_SUCCESS(status) ? STATUS_ACCESS_DENIED : status;
+        if (split_switches() != before) continue;
+        /* Nothing below yields, so what was admitted still holds. */
+        if (args[timeout]) {
+            RtlCopyMemory(&guest->WaitTimeout, (PVOID)args[timeout], sizeof(guest->WaitTimeout));
+            args[timeout] = (ULONG64)&guest->WaitTimeout;
+        }
+        /* policy_wait_many has put the handles that it checked there. */
+        if (service == SERVICE_WaitForMultipleObjects) args[1] = (ULONG64)guest->WaitHandles;
+        return STATUS_SUCCESS;
+    }
+    desktop_trace(service, STATUS_RETRY);
+    return STATUS_RETRY;
+}
+
 /* Judge the call and capture what was judged. Both may yield on a lock or a page
  * fault, and another client thread could then change memory between them. If
  * this thread was switched out, start again: the pages are resident by now.
@@ -674,6 +736,10 @@ static NTSTATUS desktop_admit(GUEST *guest, PKTRAP_FRAME trap, ULONG *number, UL
 {
     ULONG64 original[GUEST_ARGS];
     ULONG service = *number;
+    ULONG timeout = 0;
+    if (desktop_direct(service, args, &timeout) && !KeGetCurrentThread()->CallbackStack)
+        return timeout ? desktop_admit_wait(guest, trap, service, args, count, timeout)
+                       : desktop_admit_signal(guest, trap, service, args, count);
     const BOOLEAN classes = service == SERVICE_CreateKey;
     if (classes) {
         if (!desktop_classes_open(args)) {
@@ -746,8 +812,8 @@ static VOID desktop_forget_dc(ULONG64 dc)
 
 /* The NT service, or whatever ran in its place, has returned to
  * KiSystemCallEntry64, and no user APC has been looked at. This may change the
- * result in the trap frame. Trusted threads and private services have no call
- * to finish. */
+ * result in the trap frame. Trusted threads, private services, and the waits and
+ * signals that desktop_direct admits without a CAPTURE have no call to finish. */
 VOID NTAPI RbtSplitReturn(PKTRAP_FRAME trap, ULONG64 result)
 {
     CAPTURE *cap = split_find(PsGetCurrentThread(), trap);
