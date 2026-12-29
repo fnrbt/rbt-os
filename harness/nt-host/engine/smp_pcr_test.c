@@ -1,5 +1,5 @@
-/* Hosted test of two processor blocks over the pinned NT scheduler: startup, and the
- * functions that consume what startup leaves. Built and run by smp_pcr_test.sh, under a
+/* Hosted test of two processor blocks over the pinned NT scheduler: startup, ready queuing,
+ * affinity, and interrupts between processors. Built and run by smp_pcr_test.sh, under a
  * private 64-bit Wine. smp_pcr.inc says what is real and what is replaced.
  *
  * It creates NT threads but never runs one, and has a single host thread throughout. */
@@ -56,14 +56,15 @@ typedef struct {
     DECLSPEC_ALIGN(64) ETHREAD Idle;
 } PROCESSOR;
 
-/* Two pinned threads, and two that may run on either processor. */
-enum { ON_0, ON_1, EITHER_A, EITHER_B, THREADS };
+/* Two pinned threads, and four that may run on either processor. */
+enum { ON_0, ON_1, EITHER_A, EITHER_B, EITHER_C, EITHER_D, THREADS };
 
 static PROCESSOR processors[SMP_PROCESSORS];
 static STACK idleStacks[SMP_PROCESSORS], dpcStacks[SMP_PROCESSORS], threadStacks[THREADS];
 static DECLSPEC_ALIGN(64) EPROCESS processes[3]; /* Affinity 1, 2 and 3. */
 static DECLSPEC_ALIGN(64) ETHREAD threads[THREADS];
 static ULONG contexts[THREADS]; /* Only their addresses matter. */
+static PKTHREAD pinned[SMP_PROCESSORS], either[SMP_PROCESSORS][2]; /* By ideal processor. */
 
 static PVOID stack_top(STACK *stack) { return stack->Bytes + sizeof(stack->Bytes); }
 static PKPROCESS process_of(ULONG t) { return &processes[t < 2 ? t : 2].Pcb; }
@@ -258,10 +259,17 @@ static VOID test_threads(VOID)
     }
 
     CHECK(threads[ON_0].Tcb.IdealProcessor == 0 && threads[ON_1].Tcb.IdealProcessor == 1);
+    pinned[0] = &threads[ON_0].Tcb;
+    pinned[1] = &threads[ON_1].Tcb;
     /* The seed rotates over the node's processors. */
-    CHECK(threads[EITHER_A].Tcb.IdealProcessor != threads[EITHER_B].Tcb.IdealProcessor);
+    ULONG found[SMP_PROCESSORS] = {0};
+    for (ULONG t = EITHER_A; t < THREADS; ++t) {
+        const ULONG ideal = threads[t].Tcb.IdealProcessor;
+        CHECK(found[ideal] < 2);
+        either[ideal][found[ideal]++] = &threads[t].Tcb;
+    }
     CHECK(processes[0].Pcb.StackCount == 1 && processes[1].Pcb.StackCount == 1);
-    CHECK(processes[2].Pcb.StackCount == 2);
+    CHECK(processes[2].Pcb.StackCount == 4);
     CHECK(processes[2].Pcb.ThreadListHead.Flink == &threads[EITHER_A].Tcb.ThreadListEntry);
     CHECK(smp_locks.Completed == before + THREADS && !smp_locks.Owner && !KiDispatcherLock);
     for (ULONG i = 0; i < 3; ++i) CHECK(!processes[i].Pcb.ProcessLock);
@@ -283,7 +291,7 @@ static VOID test_processor_choice(VOID)
         /* The other processor being idle never moves a pinned thread. */
         CHECK(KiSelectNextProcessor(&threads[ON_0].Tcb) == 0);
         CHECK(KiSelectNextProcessor(&threads[ON_1].Tcb) == 1);
-        for (ULONG t = EITHER_A; t <= EITHER_B; ++t) {
+        for (ULONG t = EITHER_A; t < THREADS; ++t) {
             const ULONG ideal = threads[t].Tcb.IdealProcessor;
             const ULONG expected = idle == 1 ? 0 : idle == 2 ? 1 : ideal;
             CHECK(KiSelectNextProcessor(&threads[t].Tcb) == expected);
@@ -293,78 +301,308 @@ static VOID test_processor_choice(VOID)
     print("choice: a lone idle processor beats the ideal one, and affinity beats both\n");
 }
 
-/* The test's own insertion, on the processor NT chose. Real queuing is the next phase. */
-static VOID arrange_ready(ULONG t, SCHAR priority, ULONG expected)
+/* ---- Queuing ---- */
+
+static VOID enter(ULONG n)
 {
-    PKTHREAD thread = &threads[t].Tcb;
-    const ULONG target = KiSelectNextProcessor(thread);
-    CHECK(target == expected);
-    PKPRCB prcb = KiProcessorBlock[target];
-    thread->NextProcessor = (UCHAR)target;
-    thread->Priority = priority;
-    thread->State = Ready;
-    InsertTailList(&prcb->DispatcherReadyListHead[(ULONG)priority], &thread->WaitListEntry);
-    prcb->ReadySummary |= 1ul << priority;
+    smp_select(n);
+    smp_enter_scheduler();
 }
 
+static VOID leave(VOID)
+{
+    smp_leave_scheduler();
+    CHECK(smp_unlocked() && KeGetCurrentIrql() == PASSIVE_LEVEL);
+    for (ULONG t = 0; t < THREADS; ++t) CHECK(!threads[t].Tcb.ThreadLock);
+}
+
+/* On the current processor's deferred list, which is last in, first out. */
+static VOID defer(PKTHREAD thread, SCHAR priority)
+{
+    thread->Priority = priority;
+    KiInsertDeferredReadyList(thread);
+    CHECK(thread->State == DeferredReady && thread->DeferredProcessor == KeGetCurrentPrcb()->Number);
+}
+
+static VOID queue(PKTHREAD thread, SCHAR priority)
+{
+    defer(thread, priority);
+    smp_process_deferred();
+}
+
+static BOOLEAN standby_on(ULONG n, PKTHREAD thread)
+{
+    return thread->State == Standby && thread->NextProcessor == n && KiProcessorBlock[n]->NextThread == thread;
+}
+
+static BOOLEAN ready_on(ULONG n, PKTHREAD thread)
+{
+    PKPRCB prcb = KiProcessorBlock[n];
+    PLIST_ENTRY head = &prcb->DispatcherReadyListHead[(ULONG)thread->Priority];
+    ULONG found = 0;
+    for (PLIST_ENTRY entry = head->Flink; entry != head; entry = entry->Flink)
+        found += entry == &thread->WaitListEntry;
+    return thread->State == Ready && thread->NextProcessor == n && found == 1 &&
+           (prcb->ReadySummary & (1ul << thread->Priority));
+}
+
+/* Between tests: take back every interrupt and thread. Discarding NextThread is the test's
+ * own reset; it stands for no NT operation, and in particular not for a switch. */
+static VOID withdraw(VOID)
+{
+    for (ULONG n = 0; n < SMP_PROCESSORS; ++n) {
+        PKPRCB prcb = KiProcessorBlock[n];
+        smp_select(n);
+        smp_drain();
+        enter(n);
+        while (prcb->ReadySummary) smp_next_thread(prcb)->State = Initialized;
+        if (prcb->NextThread) prcb->NextThread->State = Initialized;
+        prcb->NextThread = NULL;
+        smp_refresh_idle();
+        leave();
+        CHECK(!SMP_IRR(KeGetCurrentPcr()));
+    }
+    CHECK(KiIdleSummary == 3 && KiProcessorBlock[0]->IdleSchedule && KiProcessorBlock[1]->IdleSchedule);
+}
+
+/* Until the idle threads leave HIGH_PRIORITY nothing can preempt them, so all threads queue. */
 static VOID test_selection(VOID)
 {
     PKPRCB first = KiProcessorBlock[0], second = KiProcessorBlock[1];
+    const ULONG sent = smp_ipi.Count;
 
-    /* Nothing is ready: only the processor that looked becomes idle. */
-    smp_select(1);
-    CHECK(KiSelectNextThread(KeGetCurrentPrcb()) == &processors[1].Idle.Tcb);
-    CHECK(KiIdleSummary == 2 && second->IdleSchedule && !first->IdleSchedule);
-
-    /* That draws both unpinned threads to it, and not the one pinned elsewhere. */
-    arrange_ready(ON_0, 10, 0);
-    arrange_ready(ON_1, 8, 1);
-    arrange_ready(EITHER_A, 12, 1);
-    arrange_ready(EITHER_B, 8, 1);
+    enter(0);
+    queue(pinned[0], 10);
+    queue(either[1][0], 12);
+    defer(either[1][1], 8);
+    defer(pinned[1], 8); /* Deferred last, so queued first. */
+    smp_process_deferred();
+    CHECK(ready_on(0, pinned[0]) && ready_on(1, pinned[1]));
+    CHECK(ready_on(1, either[1][0]) && ready_on(1, either[1][1]));
     CHECK(first->ReadySummary == 1ul << 10 && second->ReadySummary == (1ul << 12 | 1ul << 8));
+    CHECK(!first->NextThread && !second->NextThread && !KiIdleSummary && smp_ipi.Count == sent);
+    leave();
 
     /* Highest priority first, then in order of arrival. */
-    CHECK(KiSelectNextThread(second) == &threads[EITHER_A].Tcb && second->ReadySummary == 1ul << 8);
-    CHECK(IsListEmpty(&second->DispatcherReadyListHead[12]));
-    CHECK(KiIdleSummary == 2 && second->IdleSchedule);
-    print("note: upstream leaves KiIdleSummary and IdleSchedule stale once a thread is selected\n");
-    CHECK(KiSelectNextThread(second) == &threads[ON_1].Tcb && second->ReadySummary == 1ul << 8);
-    CHECK(KiSelectNextThread(second) == &threads[EITHER_B].Tcb && !second->ReadySummary);
-    CHECK(IsListEmpty(&second->DispatcherReadyListHead[8]));
-    CHECK(KiSelectNextThread(second) == &processors[1].Idle.Tcb);
+    enter(1);
+    CHECK(smp_next_thread(second) == either[1][0] && second->ReadySummary == 1ul << 8);
+    CHECK(smp_next_thread(second) == pinned[1] && second->ReadySummary == 1ul << 8);
+    CHECK(smp_next_thread(second) == either[1][1] && !second->ReadySummary);
+    CHECK(IsListEmpty(&second->DispatcherReadyListHead[12]) && IsListEmpty(&second->DispatcherReadyListHead[8]));
+    leave();
 
-    /* None of it touched the first processor's queue. */
-    CHECK(first->ReadySummary == 1ul << 10 && !first->IdleSchedule && KiIdleSummary == 2);
-    smp_select(0);
-    CHECK(KiSelectNextThread(KeGetCurrentPrcb()) == &threads[ON_0].Tcb && !first->ReadySummary);
-    CHECK(KiIdleSummary == 2);
-    CHECK(KiSelectNextThread(KeGetCurrentPrcb()) == &processors[0].Idle.Tcb);
-    CHECK(KiIdleSummary == 3 && first->IdleSchedule);
+    CHECK(first->ReadySummary == 1ul << 10); /* None of it touched the first one's queue. */
+    enter(0);
+    CHECK(smp_next_thread(first) == pinned[0] && !first->ReadySummary && !KiIdleSummary);
+    leave();
+    print("selection: real ready queues, by affinity, ideal processor, priority and arrival\n");
+}
 
-    CHECK(!KiIdleSchedule(first) && !KiIdleSchedule(second));
+static VOID test_idle(VOID)
+{
+    for (ULONG n = 0; n < SMP_PROCESSORS; ++n) {
+        enter(n);
+        smp_enter_idle();
+        leave();
+        CHECK(KiIdleSummary == ((ULONG)2 << n) - 1 && KiProcessorBlock[n]->IdleSchedule);
+    }
+    for (ULONG n = 0; n < SMP_PROCESSORS; ++n) CHECK(!KiIdleSchedule(KiProcessorBlock[n]));
     print("note: upstream KiIdleSchedule is unimplemented and returns no thread\n");
-    print("selection: each processor consumes its own queue by priority and arrival, then idles\n");
+    print("idle: each processor becomes idle for itself, once its idle thread's priority drops\n");
+}
+
+static VOID test_stale_idle(VOID)
+{
+    PKPRCB first = KiProcessorBlock[0], second = KiProcessorBlock[1];
+    PKTHREAD peer = either[1][0], other = either[1][1];
+    ULONG sent = smp_ipi.Count;
+
+    /* The defect: NT alone reserves processor 1, and still calls it idle. */
+    enter(0);
+    defer(pinned[1], 8);
+    KiProcessDeferredReadyList(first);
+    CHECK(standby_on(1, pinned[1]) && smp_ipi.Count == ++sent);
+    CHECK(KiIdleSummary == 3 && second->IdleSchedule);
+    CHECK(KiSelectNextProcessor(peer) == 1);
+    print("note: upstream leaves a reserved processor idle, and sends it the next thread as well\n");
+
+    /* The repair: the peer gets the processor that is still idle, though not its ideal. */
+    smp_refresh_idle();
+    CHECK(KiIdleSummary == 1 && first->IdleSchedule && !second->IdleSchedule);
+    CHECK(KiSelectNextProcessor(peer) == 0);
+    queue(peer, 8);
+    CHECK(standby_on(0, peer) && standby_on(1, pinned[1]) && !KiIdleSummary && smp_ipi.Count == sent);
+
+    /* A displaced thread with nowhere else to go returns to its own ready queue. */
+    queue(other, 9);
+    CHECK(standby_on(1, other) && ready_on(1, pinned[1]) && standby_on(0, peer));
+    CHECK(second->ReadySummary == 1ul << 8 && !first->ReadySummary && !KiIdleSummary);
+
+    /* The reservation is apart from the ready queue, and outlives an empty one. */
+    CHECK(smp_next_thread(second) == pinned[1] && standby_on(1, other));
+    CHECK(smp_next_thread(second) == &processors[1].Idle.Tcb && standby_on(1, other));
+    CHECK(!KiIdleSummary && !second->IdleSchedule && smp_ipi.Count == sent);
+    leave();
+    withdraw();
+
+    /* The recursive choice is fresh too: the displaced thread moves to the idle processor. */
+    enter(0);
+    queue(peer, 8);
+    CHECK(standby_on(1, peer) && KiIdleSummary == 1 && smp_ipi.Count == ++sent);
+    queue(pinned[1], 9);
+    CHECK(standby_on(1, pinned[1]) && standby_on(0, peer) && !KiIdleSummary);
+    CHECK(!first->ReadySummary && !second->ReadySummary && smp_ipi.Count == sent);
+    leave();
+    withdraw();
+    print("repair: threads, displaced ones included, go to processors that are really idle\n");
+}
+
+static VOID test_affinity(VOID)
+{
+    PKPRCB first = KiProcessorBlock[0], second = KiProcessorBlock[1];
+    PKTHREAD thread = either[0][0];
+
+    CHECK(thread->ApcState.Process->Affinity == 3); /* So every mask below is valid. */
+    enter(0);
+    queue(pinned[0], 10);
+    queue(pinned[1], 10);
+    queue(thread, 8);
+    CHECK(standby_on(0, pinned[0]) && standby_on(1, pinned[1]) && ready_on(0, thread));
+
+    CHECK(KiSetAffinityThread(thread, 1) == 3);
+    smp_process_deferred();
+    CHECK(thread->Affinity == 1 && thread->UserAffinity == 1);
+    CHECK(ready_on(0, thread) && !second->ReadySummary);
+
+    CHECK(KiSetAffinityThread(thread, 2) == 1);
+    smp_process_deferred();
+    CHECK(thread->Affinity == 2 && thread->UserAffinity == 2);
+    CHECK(ready_on(1, thread) && !first->ReadySummary);
+    CHECK(standby_on(0, pinned[0]) && standby_on(1, pinned[1]));
+    leave();
+    withdraw();
+
+    /* An idle processor outside the mask is not eligible. */
+    enter(0);
+    queue(pinned[1], 10);
+    CHECK(KiIdleSummary == 1 && KiSelectNextProcessor(thread) == 1);
+    queue(thread, 8);
+    CHECK(ready_on(1, thread) && !first->NextThread && !first->ReadySummary && KiIdleSummary == 1);
+    leave();
+    withdraw();
+
+    enter(0);
+    CHECK(KiSetAffinityThread(thread, 3) == 2 && thread->Affinity == 3 && thread->UserAffinity == 3);
+    smp_process_deferred();
+    leave();
+    print("affinity: a ready thread follows its mask, and never to an ineligible processor\n");
+}
+
+/* ---- Interrupts ---- */
+
+#define APC_BIT (1u << APC_LEVEL)
+#define DPC_BIT (1u << DISPATCH_LEVEL)
+
+/* Drain the current processor, and expect these levels, in this order. */
+static VOID check_drain(ULONG count, KIRQL level0, KIRQL level1)
+{
+    const KIRQL levels[2] = { level0, level1 };
+    smp_drain();
+    CHECK(smp_delivered.Count == count && !smp_delivered.Arrival);
+    for (ULONG i = 0; i < count; ++i) {
+        CHECK(smp_delivered.Log[i].Processor == KeGetCurrentProcessorNumber());
+        CHECK(smp_delivered.Log[i].Level == levels[i]);
+    }
+}
+
+static VOID send(ULONG sender, ULONG request)
+{
+    const KAFFINITY target = KiProcessorBlock[1 - sender]->SetMember;
+    const ULONG sent = smp_ipi.Count;
+    smp_select(sender);
+    KiIpiSend(target, request);
+    CHECK(smp_ipi.Count == sent + 1 && smp_ipi.Sender == &processors[sender].Pcr);
+    CHECK(smp_ipi.Targets == target);
+    CHECK(smp_ipi.Level == (request == IPI_APC ? APC_LEVEL : DISPATCH_LEVEL));
+}
+
+static VOID test_delivery(ULONG sender)
+{
+    const ULONG target = 1 - sender;
+    PKIPCR from = &processors[sender].Pcr, to = &processors[target].Pcr;
+    const ULONG sent = smp_ipi.Count;
+
+    /* A thread queued remotely: pending there, and only there, until the target drains. */
+    enter(sender);
+    queue(pinned[target], 8);
+    CHECK(smp_ipi.Count == sent + 1 && smp_ipi.Sender == from && smp_ipi.Level == DISPATCH_LEVEL);
+    leave();
+    CHECK(standby_on(target, pinned[target]) && SMP_IRR(to) == DPC_BIT && !SMP_IRR(from));
+    check_drain(0, 0, 0);
+    CHECK(SMP_IRR(to) == DPC_BIT);
+    smp_select(target);
+    check_drain(1, DISPATCH_LEVEL, 0);
+    CHECK(!SMP_IRR(to) && standby_on(target, pinned[target]));
+    CHECK(to->Prcb.CurrentThread == to->Prcb.IdleThread);
+    withdraw();
+
+    /* Repeated requests coalesce, and the DPC goes first. */
+    send(sender, IPI_APC);
+    send(sender, IPI_DPC);
+    send(sender, IPI_DPC);
+    send(sender, IPI_APC);
+    CHECK(SMP_IRR(to) == (APC_BIT | DPC_BIT) && !SMP_IRR(from));
+    smp_select(target);
+    check_drain(2, DISPATCH_LEVEL, APC_LEVEL);
+    check_drain(0, 0, 0);
+
+    /* The interrupt mask holds back both, and so does DISPATCH_LEVEL. APC_LEVEL: one. */
+    send(sender, IPI_APC);
+    send(sender, IPI_DPC);
+    smp_select(target);
+    SMP_MASKED(to) = 1;
+    check_drain(0, 0, 0);
+    SMP_MASKED(to) = 0;
+    to->Irql = DISPATCH_LEVEL;
+    check_drain(0, 0, 0);
+    CHECK(SMP_IRR(to) == (APC_BIT | DPC_BIT));
+    to->Irql = APC_LEVEL;
+    check_drain(1, DISPATCH_LEVEL, 0);
+    CHECK(SMP_IRR(to) == APC_BIT);
+    to->Irql = PASSIVE_LEVEL;
+    check_drain(1, APC_LEVEL, 0);
+
+    /* One that arrives while a handler runs is taken after it, even at the same level. */
+    static const KIRQL levels[] = { APC_LEVEL, DISPATCH_LEVEL };
+    for (ULONG i = 0; i < 4; ++i) {
+        const KIRQL running = levels[i & 1], arriving = levels[i >> 1];
+        send(sender, running == APC_LEVEL ? IPI_APC : IPI_DPC);
+        smp_select(target);
+        smp_delivered.Arrival = arriving;
+        check_drain(2, running, arriving);
+    }
+    CHECK(!SMP_IRR(to) && !SMP_MASKED(to) && !SMP_IRR(from) && !SMP_MASKED(from));
 }
 
 static VOID test_ipi(VOID)
 {
-    static const struct { ULONG Request; KIRQL Level; } requests[] = {
-        { IPI_APC, APC_LEVEL }, { IPI_DPC, DISPATCH_LEVEL },
+    static const ULONG levels[] = {
+        PASSIVE_LEVEL, DISPATCH_LEVEL + 1, SYNCH_LEVEL, HIGH_LEVEL, 32 + DISPATCH_LEVEL,
     };
-    ULONG sent = 0;
+    for (ULONG sender = 0; sender < SMP_PROCESSORS; ++sender) test_delivery(sender);
+
+    /* Refused whole: no target, the sender, an absent processor, or another level. */
     for (ULONG sender = 0; sender < SMP_PROCESSORS; ++sender) {
-        const KAFFINITY target = KiProcessorBlock[1 - sender]->SetMember;
-        for (ULONG i = 0; i < RTL_NUMBER_OF(requests); ++i) {
-            smp_select(sender);
-            KiIpiSend(target, requests[i].Request);
-            CHECK(smp_ipi.Count == ++sent && smp_ipi.Sender == &processors[sender].Pcr);
-            CHECK(smp_ipi.Targets == target && smp_ipi.Level == requests[i].Level);
-            /* Observed at the HAL, and pending nowhere. */
-            for (ULONG n = 0; n < SMP_PROCESSORS; ++n)
-                CHECK(!SMP_IRR(&processors[n].Pcr) && processors[n].Pcr.Irql == PASSIVE_LEVEL);
-        }
+        PKIPCR from = &processors[sender].Pcr;
+        const KAFFINITY self = from->Prcb.SetMember, remote = 3 & ~self;
+        const KAFFINITY masks[] = { 0, self, 3, 4, remote | 4, ~(KAFFINITY)0 };
+        for (ULONG i = 0; i < RTL_NUMBER_OF(masks); ++i)
+            CHECK(!smp_latch(from, masks[i], APC_LEVEL) && !smp_latch(from, masks[i], DISPATCH_LEVEL));
+        for (ULONG i = 0; i < RTL_NUMBER_OF(levels); ++i) CHECK(!smp_latch(from, remote, levels[i]));
+        for (ULONG n = 0; n < SMP_PROCESSORS; ++n) CHECK(!SMP_IRR(&processors[n].Pcr));
     }
-    print("ipi: KiIpiSend names the remote processor and the level; nothing is delivered\n");
+    print("ipi: pending on the target alone, coalesced, and taken there by the engine's drain\n");
+    print("note: delivery stops at the entries of KiDpcInterruptHandler and KiDeliverApc\n");
     print("note: no generic rendezvous: KeIpiGenericCall is unimplemented upstream and not run\n");
 }
 
@@ -375,9 +613,12 @@ DECLSPEC_NORETURN VOID NTAPI SmpPcrEntry(VOID)
     test_threads();
     test_processor_choice();
     test_selection();
+    test_idle();
+    test_stale_idle();
+    test_affinity();
     test_ipi();
-    CHECK(!smp_locks.Owner && !KiDispatcherLock);
+    CHECK(smp_unlocked());
     print("note: one host thread played both processors; no NT thread ran\n");
-    print("PASS: pinned NT scheduler startup and consumers on two processor blocks\n");
+    print("PASS: pinned NT scheduler startup, queuing and interrupts on two processor blocks\n");
     ExitProcess(0);
 }

@@ -24,13 +24,15 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 # Extract whole definitions. The bytes that are checked are the bytes that are used.
-python3 -I - "$cache/src/ntoskrnl/ke" "$work/smp_pcr_upstream.inc" <<'PY'
+python3 -I - "$cache/src/ntoskrnl/ke" "$work/smp_pcr_upstream.inc" \
+    "$here/interrupts.c" "$work/smp_pcr_drain.inc" <<'PY'
 import hashlib
 import pathlib
 import re
 import sys
 
-root, out = map(pathlib.Path, sys.argv[1:])
+root, out, interrupts, drain_out = map(pathlib.Path, sys.argv[1:])
+KE_X = '../include/internal/ke_x.h'
 
 PINS = {
     'amd64/kiinit.c': 'ba4b44b8002f1903842545cf3cf73790597be9c4749f1afc9cf0f4c81b49deb3',
@@ -45,6 +47,7 @@ PINS = {
     'amd64/krnlinit.c': '3a29839a4c8290706c3df299db997262b7ab8629e4f707ece07605be0e4605f3',
     'thrdschd.c': '26667a43f550eeedfc3350f8db0db378ff3f3fe38d28abd8bf8f05fd21e7ee2c',
     'amd64/ipi.c': '61a0e87bf2ca20ee7d902ab58519d2d5d2166966520e2fc66de03fd36bee6129',
+    KE_X: 'c581d61388d72a3cc17fd6e7f6b931f4865d0074318852afc47b2a8e7b49febd',
 }
 
 
@@ -156,10 +159,36 @@ functions('thrdschd.c', 'KiFindIdealProcessor')
 functions('thrdobj.c', 'KeStartThread', 'KeInitThread', 'KeInitializeThread')
 functions('procobj.c', 'KeInitializeProcess')
 functions('amd64/krnlinit.c', 'KiInitializeHandBuiltThread')
+
+# The SMP definition; the header has a UP one of the same name. smp_pcr.inc renames this
+# copy, so that it finds the PRCB through the selection and not through GS.
+first, last = 388, 400
+insert = sources[KE_X][first:last + 1]
+if (insert[0].strip() != 'FORCEINLINE' or not insert[2].startswith('KiInsertDeferredReadyList(')
+        or [i for i, s in enumerate(insert) if s.startswith('}')] != [last - first]):
+    fail(f'{KE_X}: KiInsertDeferredReadyList is not at lines {first + 1}-{last + 1}')
+emit(KE_X, first, last)
+
 functions('thrdschd.c', 'KiIdleSchedule', 'KiSelectNextProcessor', 'KiSelectNextThread')
+# Only this function's calls go through the hosted selector, which calls the real one.
+text.append('#define KiSelectNextProcessor smp_select_next_processor')
+functions('thrdschd.c', 'KiDeferredReadyThread')
+text.append('#undef KiSelectNextProcessor')
+functions('thrdschd.c', 'KiProcessDeferredReadyList', 'KiUpdateEffectiveAffinityThread', 'KiSetAffinityThread')
 functions('amd64/ipi.c', 'KiIpiSend')
 
 out.write_bytes(('\n'.join(text) + '\n').encode('utf-8', 'surrogateescape'))
+
+# The engine's own interrupt loop, as it stands in this tree.
+lines = interrupts.read_text().splitlines()
+starts = [i for i, s in enumerate(lines) if s == 'static VOID drain(VOID)']
+if len(starts) != 1:
+    fail(f'{interrupts}: need exactly one drain, found {len(starts)}')
+first = starts[0]
+last = next((i for i in range(first, len(lines)) if lines[i].startswith('}')), None)
+if last is None:
+    fail(f'{interrupts}: drain has no end')
+drain_out.write_text('\n'.join([f'#line {first + 1} "interrupts.c"', *lines[first:last + 1]]) + '\n')
 PY
 
 # The kernel's own flags for one of these units, less its output, dependencies and PCH.
